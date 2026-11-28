@@ -22,7 +22,9 @@ const defaultRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 // ── 扫描范围与排除 ──
 const SCANNED_EXTS = ['.ts', '.tsx', '.mts', '.mjs', '.cjs', '.js'];
-const EXCLUDED_DIRS = new Set(['node_modules', 'lib', 'assets', 'screenshots']);
+// dist 与 lib 同理是编译产物（gateway-server/dist 由子包 tsc 生成且被 .gitignore 排除），
+// 产物里的注释随源码裁决，不重复扫（ZR-8-merge 实证：dev 上 gateway 构建后 dist 残留触发误拦）。
+const EXCLUDED_DIRS = new Set(['node_modules', 'lib', 'dist', 'assets', 'screenshots']);
 const EXCLUDED_FILES = new Set([
   // 本守卫自身含关键词字面量，永远豁免
   'scripts/check-excuse-comments.mjs',
