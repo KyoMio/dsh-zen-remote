@@ -623,6 +623,10 @@ export function createAdminHandler(options: AdminHandlerOptions): AdminHandler {
         }
         if (method === 'POST') {
           // The deliberate exception to the marker wall (see the module
+          // comment): the Web application端 behind the gateway may toggle
+          // sharing, so a via-gateway POST is NOT refused here. Same-origin
+          // still applies — a forwarded request passes it because the
+          // gateway rewrites Origin/Host onto the upstream origin.
           if (!sameOriginPost(req)) {
             responseJson(res, 403, {
               ok: false,
