@@ -17,8 +17,6 @@ const PERM = `${ROW} > [class$="_tools"] > [class$="_modes"]`
 const PORTAL_RULE = 'body > div[role="menu"][data-zen-sheet="perm"]'
 const WS_RULE = 'body > div[role="menu"][data-zen-sheet="workspace"]'
 
-// -- the stylesheet ------------------------------------------------------------
-
 test('T70/UX-3 css: portaled perm & workspace sheets, 44pt rows, :has gates, switch lock, phone-only', async () => {
   const { COMPOSER_CSS: sheet } = await loadComposerCss()
 
@@ -60,8 +58,6 @@ test('T70/UX-3 css: portaled perm & workspace sheets, 44pt rows, :has gates, swi
   assert.ok(rowRule.includes(`${MODEL_MENU} [role="menuitem"],`))
   assert.ok(rowRule.includes(`${MODEL_MENU} [class$="_option"],`))
 })
-
-// -- pure marking decisions ----------------------------------------------------
 
 const candidate = (over = {}) => ({
   matches: () => true,
@@ -124,8 +120,6 @@ test('T70/UX-3 pure marking decisions', async () => {
   assert.deepEqual(decideNewSessionAction(undefined, ['only']), { kind: 'start', workspaceId: 'only' })
   assert.deepEqual(decideNewSessionAction(undefined, ['a', 'b']), { kind: 'pick-workspace' })
 })
-
-// -- behavioral Fake DOM -------------------------------------------------------
 
 async function bootSim({ session = null, placeholder = false } = {}) {
   const state = {

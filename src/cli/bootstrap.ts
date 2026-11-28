@@ -1,21 +1,3 @@
-/**
- * CLI-2 bootstrap: everything a CLI session needs BEFORE any subcommand
- * logic runs — interactive prompting, candidate-profile scanning with the
- * multi-select plugin install, and bringing a DSH instance up.
- *
- * Three injectable seams keep this testable without a real terminal or a
- * real daemon (SPEC's test seam three): a `CliPrompter` the tests replace
- * with fakes, a `spawnCommand` the tests record instead of running
- * `dsh plugin add`, and an `execProbe` the tests substitute for systemctl /
- * launchctl / open. The real implementations sit next to them in this file
- * and exercise the very same code paths.
- *
- * The non-interactive iron rule lives here: with `!isTTY` or `--yes`, a
- * question with no command-line answer throws `MissingRequiredOptionError`
- * IMMEDIATELY — a headless run must fail fast and legibly, never hang on a
- * stdin read nothing will ever answer.
- */
-
 import { execFile } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -27,14 +9,8 @@ import type { CliIpcClient, CliPingResponse, DiscoveredLive, DiscoveredSockets }
 import { createTranslator, resolveCliLang } from './i18n.js'
 import type { CliTranslator } from './i18n.js'
 
-// ===========================================================================
-// Interactive prompting
-// ===========================================================================
-
 export interface CliMultiSelection {
-  /** Indices into the `choices` array, in the order the user entered them. */
   indices: number[]
-  /** Names typed via the manual-input entry (`a`). */
   customNames: string[]
 }
 
@@ -60,18 +36,10 @@ export class MissingRequiredOptionError extends Error {
   }
 }
 
-/** The interactivity verdict every prompt flows through: a TTY and no
- * `--yes`. One function so the rule has exactly one home. */
 export function isInteractiveSession(args: { options: { yes: boolean } }, isTty: boolean): boolean {
   return isTty && !args.options.yes
 }
 
-/**
- * One ask-everything funnel: a command-line-provided (or caller-default)
- * value answers directly; otherwise interactive runs prompt, and
- * non-interactive runs throw {@link MissingRequiredOptionError} naming the
- * option — before any await that could hang.
- */
 export async function promptOrFail<T>(params: {
   optionName: string
   interactive: boolean
@@ -83,11 +51,6 @@ export async function promptOrFail<T>(params: {
   return params.ask()
 }
 
-/**
- * The default `CliPrompter` over `node:readline/promises`. Scaffold strings
- * (the "pick a number" hints) go through the translator like everything
- * else; questions and choices arrive pre-translated from the callers.
- */
 export function createReadlinePrompter(input?: Readable, output?: Writable, t?: CliTranslator): CliPrompter {
   const translator = t ?? createTranslator(resolveCliLang(undefined))
   const out = output ?? process.stdout
@@ -214,18 +177,11 @@ export function createReadlinePrompter(input?: Readable, output?: Writable, t?: 
   }
 }
 
-// ===========================================================================
-// Candidate profiles & multi-select plugin install
-// ===========================================================================
-
 export interface CandidateProfile {
   name: string
   installed: boolean
 }
 
-/** Does this profile's package.json carry the plugin — either as a plain
- * dependency or in `dsh.profile.bundles` (array or name-keyed map)? A
- * missing or unparsable package.json is simply "not installed". */
 function profileHasPlugin(profileDir: string): boolean {
   try {
     const parsed: unknown = JSON.parse(readFileSync(join(profileDir, 'package.json'), 'utf8'))
@@ -238,23 +194,16 @@ function profileHasPlugin(profileDir: string): boolean {
     const bundles = pkg.dsh?.profile?.bundles
     if (Array.isArray(bundles) && bundles.includes('dsh-zen-remote')) return true
     if (bundles !== null && typeof bundles === 'object' && !Array.isArray(bundles) && 'dsh-zen-remote' in bundles) return true
-  } catch { /* no package.json or unreadable — not installed */ }
+  } catch {}
   return false
 }
 
-/**
- * The installable profiles under `<dshHome>/profiles/`: real directories,
- * excluding `desktop` (the DSH app manages it and `dsh plugin` must not
- * touch it), `node_modules`, and dot-hidden entries. `web` is ALWAYS at
- * index 0 — synthesized when the directory does not exist yet — so both the
- * prompt's default check and the preferred-profile rule can rely on it.
- */
 export function scanCandidateProfiles(dshHome: string): CandidateProfile[] {
   const found: CandidateProfile[] = []
   let entries: ReadonlyArray<{ name: string; isDirectory(): boolean }> = []
   try {
     entries = readdirSync(join(dshHome, 'profiles'), { withFileTypes: true })
-  } catch { /* no profiles directory — only the synthesized web remains */ }
+  } catch {}
   for (const entry of entries) {
     if (!entry.isDirectory()) continue
     if (entry.name === 'desktop' || entry.name === 'node_modules' || entry.name.startsWith('.')) continue
@@ -274,8 +223,6 @@ function pickPreferredProfile(profiles: readonly string[]): string | undefined {
   return profiles.includes('web') ? 'web' : profiles[0]
 }
 
-/** The real `dsh plugin add` runner: exit code as a number, spawn failures
- * (ENOENT — no `dsh` on PATH) count as code 1. */
 export function spawnDshPluginAdd(command: string, args: readonly string[]): Promise<number> {
   return new Promise((resolve) => {
     execFile(command, [...args], { timeout: 120_000 }, (error) => {
@@ -291,13 +238,9 @@ export function spawnDshPluginAdd(command: string, args: readonly string[]): Pro
 
 export interface EnsurePluginInstalledOptions {
   dshHome: string
-  /** Explicit `--profile p1,p2` targets; skips the scan-and-ask flow and
-   * installs even over already-installed profiles (idempotent add). */
   profileFlag?: readonly string[]
-  /** TTY && !`--yes`, decided by the caller (see isInteractiveSession). */
   interactive?: boolean
   prompter?: CliPrompter
-  /** Injectable runner for `dsh plugin … add` — tests record instead of run. */
   spawnCommand?: (command: string, args: readonly string[]) => Promise<number>
   stdout?: { write(text: string): void }
   t?: CliTranslator
@@ -306,11 +249,8 @@ export interface EnsurePluginInstalledOptions {
 export interface EnsurePluginInstalledResult {
   ok: boolean
   code: 'ok' | 'desktop-refused' | 'install-failed' | 'no-profiles'
-  /** Every profile this step decided is (or should now be) installed. */
   targets: string[]
-  /** `web` when the targets include it, else the first target. */
   preferredProfile: string | undefined
-  /** Profiles the install actually ran for, in order. */
   installedNow: string[]
   selectedBy: 'flag' | 'prompt' | 'default' | 'already-installed'
   failedProfile?: string
@@ -397,10 +337,6 @@ export async function ensurePluginInstalled(options: EnsurePluginInstalledOption
   return { ok: true, code: 'ok', targets, preferredProfile: pickPreferredProfile(targets), installedNow, selectedBy }
 }
 
-// ===========================================================================
-// DSH discovery & daemon launch
-// ===========================================================================
-
 export interface ExecProbeResult {
   code: number
   stdout: string
@@ -410,26 +346,15 @@ export type ExecProbe = (command: string, args: readonly string[]) => Promise<Ex
 
 export interface EnsureDshRunningOptions {
   dshHome: string
-  /** Among several live instances prefer the one serving this role. */
   targetRole?: 'host' | 'client'
-  /** Feeds the manual-start guidance and (nothing spawns daemons per-profile
-   * today) future per-profile daemons. */
   preferredProfile?: string
-  /** Poll budget after a daemon trigger; default 20s. */
   waitSeconds?: number
-  /** Probe only this socket instead of the candidate walk. */
   explicitSocket?: string
-  /** Platform override (tests pin every branch on one machine). */
   platform?: NodeJS.Platform
-  /** uid for the launchd `gui/<uid>/…` target; default process.getuid(). */
   uid?: number
-  /** Injectable command runner for the daemon probes/triggers. */
   execProbe?: ExecProbe
-  /** Injectable discovery (tests can stage socket states per call). */
   discover?: typeof discoverCliSockets
-  /** macOS app bundle path; tests relocate it off the real /Applications. */
   macosAppPath?: string
-  /** System systemd unit dir; tests relocate it off the real /etc. */
   systemUnitDir?: string
   stdout?: { write(text: string): void }
   t?: CliTranslator
@@ -460,13 +385,12 @@ export function execProbeReal(command: string, args: readonly string[]): Promise
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
-/** First `dsh*.service` name in a systemd unit directory, or `undefined`. */
 function listSystemUnits(dir: string): string | undefined {
   try {
     for (const name of readdirSync(dir)) {
       if (/^dsh[\w@.-]*\.service$/u.test(name)) return name
     }
-  } catch { /* no system unit dir on this machine */ }
+  } catch {}
   return undefined
 }
 
@@ -525,14 +449,6 @@ async function triggerDaemon(platform: NodeJS.Platform, ctx: DaemonTriggerContex
   return false
 }
 
-/**
- * Find (or launch) a DSH this CLI can drive: discovery first — a live
- * version-matching socket answers immediately (preferring the target role
- * among multiple instances); EACCES / EPERM reports the cross-user hint and
- * stops; otherwise the platform's daemon triggers fire and discovery polls
- * until a socket appears or `waitSeconds` run out. Windows and daemon-less
- * machines get the manual-start guidance and a structured `no-daemon` result.
- */
 export async function ensureDshRunning(options: EnsureDshRunningOptions): Promise<EnsureDshRunningResult> {
   const t = options.t ?? createTranslator(resolveCliLang(undefined))
   const out = options.stdout ?? process.stdout

@@ -30,7 +30,6 @@ const CODE_PATTERN = /^[A-Za-z0-9]{8}$/u
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
-/** The servers rows of a client/status answer, defensively filtered. */
 function serversOf(body: ServerRow | null): ServerRow[] {
   const rows = body === null ? [] : Array.isArray(body.servers) ? body.servers : []
   return rows
@@ -61,8 +60,6 @@ async function requireConnectsRole(ctx: CliExecutionContext): Promise<boolean> {
   return false
 }
 
-/** One ask-text-or-throw: interactive runs prompt through the prompter,
- * anything else raises the structured missing-option error. */
 async function askText(ctx: CliExecutionContext, optionName: string, question: string, validate?: (value: string) => string | undefined): Promise<string> {
   return await promptOrFail({
     optionName,
@@ -74,10 +71,6 @@ async function askText(ctx: CliExecutionContext, optionName: string, question: s
     },
   })
 }
-
-// ===========================================================================
-// client list
-// ===========================================================================
 
 /**
  * `client list [--json]` — the paired-host table. `--json` echoes the pool
@@ -112,10 +105,6 @@ export async function runClientListCommand(ctx: CliExecutionContext): Promise<nu
   return 0
 }
 
-// ===========================================================================
-// client pair
-// ===========================================================================
-
 /** Local pre-validation of the address (SPEC: the claim route would refuse
  * it anyway — failing here saves the round-trip). Interactive runs re-ask;
  * a refused PROVIDED address ends the run with the reason on record. */
@@ -132,7 +121,7 @@ async function resolveHostUrl(ctx: CliExecutionContext): Promise<string | null> 
     if (normalized.ok) return normalized.url
     ctx.stdout.write(`${t(normalized.reason === 'insecure-http' ? 'client.error.insecureHttp' : 'client.error.urlInvalid')}\n`)
     if (!ctx.interactive || provided !== undefined) return null
-    provided = undefined // interactive: back to the address question
+    provided = undefined
   }
 }
 
@@ -154,8 +143,6 @@ async function resolveCode(ctx: CliExecutionContext, ignoreProvided = false): Pr
   }
 }
 
-/** The shared tail of a successful claim: wait (bounded) for the new entry
- * to reach `online`, then the three lights and the peer's name. */
 async function finishPair(ctx: CliExecutionContext, serverUrl: string, claimBody: ServerRow): Promise<number> {
   const { t } = ctx
   const out = ctx.stdout
@@ -253,7 +240,6 @@ export async function runClientPairCommand(ctx: CliExecutionContext): Promise<nu
   }
 }
 
-/** One classified claim refusal → the bilingual line. */
 function claimFailureText(t: CliTranslator, status: number, body: ServerRow): string {
   switch (body.code) {
     case 'limit-reached': return t('client.limitReached')
@@ -272,10 +258,6 @@ function claimFailureText(t: CliTranslator, status: number, body: ServerRow): st
     default: return status >= 200 && status < 300 ? t('client.error.unexpected') : t('client.error.unreachable')
   }
 }
-
-// ===========================================================================
-// client unpair
-// ===========================================================================
 
 /** POST one removal and report it. `removed: 0` is the not-found verdict. */
 async function unpairEntry(ctx: CliExecutionContext, entry: ServerRow): Promise<number> {

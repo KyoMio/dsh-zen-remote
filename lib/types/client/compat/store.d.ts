@@ -1,20 +1,8 @@
 import type { ActionsDecl, StoreHandle, StoreSpec } from '@deepseek-ai/dsh-client-ui-slots';
-/** Writable snapshot source: read + subscribe + mutate/wholesale-set. */
 export interface SnapshotStore<T> {
-    /** Read the current state. Same reference every time until an update. */
     getSnapshot(): T;
-    /**
-     * Subscribe to state changes.
-     * @param fn - invalidation callback.
-     * @returns unsubscribe function.
-     */
     subscribe(fn: () => void): () => void;
-    /**
-     * Mutate the state through a draft.
-     * @param mutator - draft mutator.
-     */
     update(mutator: (draft: T) => void): void;
-    /** Replace the state wholesale. @param next - next state. */
     set(next: T): void;
 }
 /**

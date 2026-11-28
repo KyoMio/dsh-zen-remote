@@ -1,33 +1,7 @@
-// dsh-zen-remote · dsh-push.mjs — mobile push host plugin (OPTIONAL)
-//
-// Two-legged notification policy (docs/push-policy.md):
-//
-//   Event leg (deterministic, always fires) — the things that BLOCK the user:
-//     · a tool approval is waiting on a human  (session event `approval/asked`
-//       with no `approval/decided` within APPROVAL_PENDING_MS)
-//     · a question is waiting on a human       (session event `tool/call` for
-//       `ask_user_question`)
-//   Model leg (judgement call) — the `push_notify` tool.
-//   Turn end is OPT-IN (DSH_PUSH_TURN_END=1). Finishing a turn is not by
-//   itself a reason to buzz someone's pocket.
-//
-// Deliberately minimal and defensive:
 //   - inject: [] — only the Cordis event bus (ctx.on), no hard service deps,
 //     so 0811 strict injection can never block loading. The push_notify tool
 //     and the system-prompt reinforcement are attached via ctx.inject() and
 //     no-op when the host provides no such service.
-//   - Only top-level sessions notify on turn end: the session header's
-//     `delegationDepth` is ABSENT for a top-level session and parent+1 for a
-//     subagent child (see @deepseek-ai/dsh-session SessionHeader), so the test
-//     is `(delegationDepth ?? 0) === 0`. Subagent turn ends never push.
-//   - Debounced (DSH_PUSH_DEBOUNCE_MS, default 15s) across the turn-end and
-//     model legs. Approval/question notifications are NEVER swallowed by it —
-//     those are exactly the ones you cannot afford to miss.
-//   - By default the notification carries NO conversation content. Set
-//     DSH_PUSH_SUMMARY=1 to include the turn's final TEXT output (reasoning
-//     excluded) or the pending question. The payload is aes128gcm-encrypted
-//     end-to-end, so the push service (FCM/APNs/Mozilla) only ever sees
-//     ciphertext — the remaining exposure is your own lock screen.
 export const name = 'dsh-zen-remote-push'
 export const inject = []
 
@@ -35,11 +9,6 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
-// Config arrives as apply(ctx, config)'s already-resolved values — every
-// field merged from env > plugin row > lan-gate.config.json > defaults
-// (src/config.ts). Standalone loads (old single-row setups, tests) resolve
-// the same way on the spot. No module-top-level config constants: everything
-// below is computed per apply() call and passed down as arguments.
 import { readFileConfig, resolveConfig } from './lib/config.js'
 
 // Notification language. The gateway resolves the same `lang` key to the
@@ -84,7 +53,6 @@ const ASK_USER_TOOL = 'ask_user_question'
 // @deepseek-ai/dsh-user-approval appends `approval/asked` before consulting
 // the answerer chain and `approval/decided` after — so only an ask still
 // undecided after this grace period is actually waiting on a human.
-//
 // The window used to be 1500ms on the assumption that "a policy-resolved or
 // hook-answered request settles in the same tick". That held while every
 // answerer was synchronous. A model-backed answerer (dsh-auto-approve and
@@ -92,7 +60,6 @@ const ASK_USER_TOOL = 'ask_user_question'
 // small model, and more on a slower one. At 1500ms the timer won the race and
 // pushed "waiting for your approval" for requests that were auto-approved a
 // second later — the notification arrived, the prompt never did.
-//
 // 5000ms covers a machine answerer with margin while still reaching a phone
 // promptly when a human really is needed. Raise it if your answerer is slower
 // than that; the cost of a longer window is only that genuine prompts notify
@@ -123,11 +90,6 @@ function resolveGatewayPort(fallbackPort) {
   }
 }
 
-// Low-level sender shared by every leg: POSTs to the gateway's local
-// /pwa/push/send, which does the actual VAPID + aes128gcm encrypted delivery
-// to every subscribed device and replies { ok, sent, failed }.
-// gatewayPort comes from the resolved config's `port` (default 3088),
-// dynamically refined from <DSH_HOME>/lan-gate-runtime.json if bound elsewhere.
 async function sendPush(title, body, gatewayPort) {
   const livePort = resolveGatewayPort(gatewayPort)
   const res = await fetch(`http://127.0.0.1:${livePort}/pwa/push/send`, {
@@ -149,10 +111,6 @@ const clip = (s) => String(s).replace(/\s+/g, ' ').trim().slice(0, SUMMARY_MAX)
 const SESSION_TITLE_MAX = 40
 const clipTitle = (s) => String(s).replace(/\s+/g, ' ').trim().slice(0, SESSION_TITLE_MAX)
 
-// Read a live session's title directly from DSH's `sessionProjections` service
-// via Cordis reflection (no inject dependency), avoiding full `snapshotEvents()`
-// copies. Returns `{ hit: true, title }` whenever `values` explicitly owns a
-// `title` key (including explicit `null` -> ''), or `{ hit: false, title: '' }`.
 function titleFromProjections(ctx, session) {
   try {
     const projections = ctx && ctx.reflect && typeof ctx.reflect.get === 'function'
@@ -195,13 +153,6 @@ export function sessionTitle(events) {
   return ''
 }
 
-// ---------------------------------------------------------------------------
-// Pure decision layer. Everything below this line up to `apply()` is a pure
-// function of its arguments — that is the only way to test push timing
-// without creating a real DSH session (workspace hard rule). See
-// test/push-policy.test.cjs.
-// ---------------------------------------------------------------------------
-
 // Model-facing TEXT of one assistant message: `type: 'text'` blocks only.
 // Reasoning arrives as `{ type: 'reasoning', text }` blocks on the very same
 // message (@deepseek-ai/dsh-llm ContentBlockMap) — taking every part that
@@ -231,7 +182,6 @@ export function turnSummary(events, turn, lang) {
   for (let i = events.length - 1; i >= 0; i--) {
     const ev = events[i]
     if (!ev || !ev.data) continue
-    // Stop at the turn boundary instead of reaching back into older turns.
     if (turn !== undefined && ev.data.turn !== undefined && ev.data.turn !== turn) break
     if (ev.type === 'assistant/message') {
       const text = assistantText(ev.data.message)
@@ -243,8 +193,6 @@ export function turnSummary(events, turn, lang) {
   return lastTool ? copy.lastTool.replace('{tool}', lastTool) : ''
 }
 
-// First question of an ask_user_question call, from the raw (unparsed)
-// arguments string the model produced. Best-effort: garbage in, '' out.
 export function pendingQuestionText(rawArguments) {
   try {
     const q = JSON.parse(String(rawArguments)).questions
@@ -298,16 +246,10 @@ const skip = (reason) => ({ shouldNotify: false, title: '', body: '', reason })
  * @returns {{shouldNotify: boolean, title: string, body: string, reason: string}}
  */
 export function decideNotification(input, cfg) {
-  // The master switch (P55-1) wins over every leg, the never-swallowed
-  // approval leg included — turning notifications off means OFF.
   if (cfg && cfg.pushEnabled === false) return skip('push-disabled')
   const copy = COPY[resolveLang(cfg.lang)]
   const debounced = (input.now - input.lastSent) < cfg.debounceMs
 
-  // The optional first body line: `来源会话：<名>` / `Session: <name>`, then
-  // the kind's own body on the second line. Only when the switch is on AND
-  // the caller resolved a non-empty name — otherwise the body stays exactly
-  // the pre-P55-1 single line.
   const withSessionName = (coreBody) => {
     if (cfg && cfg.includeSessionName === true && typeof input.sessionName === 'string') {
       const name = clipTitle(input.sessionName)
@@ -317,8 +259,6 @@ export function decideNotification(input, cfg) {
   }
 
   switch (input.kind) {
-    // Event leg. Exempt from the debounce on purpose: "a tool is waiting for
-    // your OK" is the one notification that must never be swallowed.
     case 'approval':
       return {
         shouldNotify: true,
@@ -334,10 +274,6 @@ export function decideNotification(input, cfg) {
         reason: 'question-pending'
       }
 
-    // Turn end. Opt-in, top-level only, debounced. includeSummary reads
-    // three-valued: undefined (legacy callers that pass input.summary
-    // directly) behaves like true, only an explicit false blanks it —
-    // apply() passes '' unless the summary leg is on anyway.
     case 'turn-end':
       if (!cfg.turnEndEnabled) return skip('turn-end-disabled')
       if ((input.delegationDepth ?? 0) !== 0) return skip('subagent')
@@ -354,14 +290,6 @@ export function decideNotification(input, cfg) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// push_notify (model leg)
-// ---------------------------------------------------------------------------
-
-// THE single source of "when should you notify me". Both the tool description
-// and the system-prompt reinforcement below embed this exact string, so the
-// two can never drift apart. Listing only the when-to-call half is what turns
-// push_notify into a per-turn reflex — the when-NOT-to half is load-bearing.
 export const PUSH_NOTIFY_GUIDANCE =
   'Notify the user when: (1) they asked to be told once something is finished or a result is ready; ' +
   '(2) you cannot go on without them — a question that needs answering, an operation that needs ' +
@@ -382,25 +310,16 @@ const PUSH_NOTIFY_DESCRIPTION =
   'screen / notification center. Sends to every device the user has paired and subscribed; returns how many ' +
   'actually received it, or throttled:true if the rate limit dropped the call before sending.'
 
-// Same guidance, restated as standing context: a tool description sitting far
-// up a long conversation gets diluted, and the failure mode that costs the
-// user is a model that quietly stops notifying at all.
 export const PUSH_NOTIFY_SECTION =
   'Reaching the user away from the screen: this deployment can push to the user\'s phone lock screen ' +
   'with the `push_notify` tool. ' + PUSH_NOTIFY_GUIDANCE +
   ' The harness already pushes on its own whenever a tool is waiting for authorization or an ' +
   '`ask_user_question` is unanswered, so you never need `push_notify` for those two.'
 
-// Rate limits for the push_notify tool. Fixed on purpose (not config knobs)
-// — these exist to keep pushes meaningful, not to be tuned per-deployment.
 const PUSH_TOOL_SESSION_WINDOW_MS = 60_000
 const PUSH_TOOL_GLOBAL_WINDOW_MS = 60 * 60_000
 const PUSH_TOOL_GLOBAL_MAX = 20
 
-// Registers the push_notify model tool against ctx.tools, if present and not
-// disabled. Throttle state lives in this closure (fresh per apply() call, so
-// tests get isolated state without needing a fresh module import). Both the
-// enabled flag and the gateway port arrive from apply()'s resolved config.
 function registerPushTool(ctx, gate, pushToolEnabled, gatewayPort) {
   if (!pushToolEnabled) {
     console.log('[dsh-zen-remote-push] push_notify disabled (DSH_PUSH_TOOL=0 / pushTool:false)')
@@ -414,8 +333,6 @@ function registerPushTool(ctx, gate, pushToolEnabled, gatewayPort) {
   // gracefully: hosts without a tools service simply never fire it.
   ctx.inject(['tools'], (toolsCtx) => registerPushToolWith(toolsCtx, toolsCtx.tools, gate, gatewayPort))
 
-  // Standing reinforcement of the same guidance. Order 150 is the documented
-  // tool-guidance band (@deepseek-ai/dsh-system-prompt PromptSection.order).
   ctx.inject(['systemPrompt'], (promptCtx) => {
     if (!promptCtx.systemPrompt) return
     try {
@@ -433,8 +350,8 @@ function registerPushToolWith(ctx, tools, gate, gatewayPort) {
     return
   }
 
-  const lastSentBySession = new Map() // sessionId -> timestamp of last accepted call
-  let globalSends = [] // timestamps of accepted calls within the last hour
+  const lastSentBySession = new Map()
+  let globalSends = []
 
   const isThrottled = (sessionId, now) => {
     const last = lastSentBySession.get(sessionId)
@@ -491,11 +408,6 @@ function registerPushToolWith(ctx, tools, gate, gatewayPort) {
       const now = Date.now()
       if (isThrottled(sessionId, now)) return { delivered: 0, throttled: true }
       reserve(sessionId, now)
-      // Counts toward the shared debounce clock, so an automatic turn-end
-      // push landing right behind this one is suppressed. Not gated BY it:
-      // this leg's own 1-per-60s-per-session limit is already stricter than
-      // the 15s window, and stacking both would only make the tool lie about
-      // why it dropped a call.
       gate.arm(now)
       try {
         const result = await sendPush(args.title, args.body, gatewayPort)
@@ -509,20 +421,8 @@ function registerPushToolWith(ctx, tools, gate, gatewayPort) {
   console.log('[dsh-zen-remote-push] push_notify tool registered')
 }
 
-// ---------------------------------------------------------------------------
-
 export function apply(ctx, config) {
-  // The input is ALWAYS re-resolved, whatever it is: the main entry passes
-  // its already-resolved effective values (idempotent — legal values stay
-  // put), while an old-style standalone load passing `{}` or a partial row
-  // still gets env and lan-gate.config.json their say instead of being
-  // masked by whatever the object happened to contain. Precedence:
-  // env > row > lan-gate.config.json > defaults (src/config.ts).
   const values = resolveConfig(config ?? {}, readFileConfig(), process.env).values
-  // The master switch (P55-1): off means the whole push half never wires —
-  // no turn-end listeners, no approval/question leg, no push_notify tool,
-  // no system-prompt section, and therefore nothing can push at all.
-  // Absent reads as on, so legacy rows keep their behavior.
   const pushEnabled = values.pushEnabled !== false
   if (!pushEnabled) {
     console.log('[dsh-zen-remote-push] notifications disabled (DSH_PUSH_ENABLED=0 / pushEnabled:false)')
@@ -531,23 +431,16 @@ export function apply(ctx, config) {
   const gatewayPort = Number(values.port ?? 3088)
   const events = String(values.pushEvents ?? 'agent/turn-stopping').split(',').map((s) => s.trim()).filter(Boolean)
   const lang = resolveLang(values.lang)
-  // Legacy knob, deliberately outside the T12 config table: honored from
-  // env/file exactly as before so existing files keep working.
   const graceMs = approvalPendingMs(readFileConfig())
   const cfg = {
     turnEndEnabled: values.pushTurnEnd === true,
     debounceMs: Number(values.pushDebounceMs ?? 15000),
     includeSummary: values.pushSummary === true,
-    // Always true here (the disabled case returned above) — decideNotification
-    // still reads it so a direct policy call honors the switch.
     pushEnabled: true,
     includeSessionName: values.pushSessionName === true,
     lang
   }
 
-  // Session-title cache (P55-1): sessionId -> clipped title (or '' negative
-  // cache for untitled sessions). Warm from `session/title` or on first read
-  // so approval/question/turn-end legs never re-walk the event log.
   const MAX_TITLE_CACHE = 500
   const titlesBySession = new Map()
   const cacheSessionTitle = (sessionId, title) => {
@@ -575,8 +468,6 @@ export function apply(ctx, config) {
     return extracted
   }
 
-  // The one piece of mutable state: when the last push went out. Wrapped so
-  // every leg runs the same pure decision and shares the same debounce clock.
   let lastSent = 0
   const gate = {
     decide(input) {
@@ -588,12 +479,10 @@ export function apply(ctx, config) {
   }
   const fire = (input) => {
     const decision = gate.decide(input)
-    // Best-effort; never raise into the host.
     if (decision.shouldNotify) sendPush(decision.title, decision.body, gatewayPort).catch(() => {})
     return decision
   }
 
-  // --- Turn-end leg (opt-in) -----------------------------------------------
   const onTurnEnd = (payload) => {
     if (!cfg.turnEndEnabled) return
     const session = payload && payload.agent && payload.agent.session
@@ -607,8 +496,6 @@ export function apply(ctx, config) {
     if (!header) return
     if ((header.delegationDepth ?? 0) !== 0) return
     if (Date.now() - lastSent < cfg.debounceMs) return
-    // Only snapshot events once when summary is enabled; resolveSessionName
-    // reuses `evs` on cache/projection miss so both legs share one log read.
     const evs = cfg.includeSummary ? sessionEvents(session) : undefined
     fire({
       kind: 'turn-end',
@@ -625,11 +512,10 @@ export function apply(ctx, config) {
     }
   }
 
-  // --- Event leg: approvals and questions ----------------------------------
   // `session/event` is the post-commit append feed for EVERY session, subagent
   // children included — those notify through here, they just never notify on
   // turn end.
-  const armed = new Map() // ApprovalRequestId -> grace timer
+  const armed = new Map()
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => () => {
       for (const t of armed.values()) clearTimeout(t)
@@ -639,9 +525,6 @@ export function apply(ctx, config) {
   try {
     ctx.on('session/event', (_session, event) => {
       if (!event || !event.data) return
-      // P55-1: warm the title cache the moment a rename lands, so a later
-      // approval/question push names the session it came from. Blank titles
-      // never overwrite an existing non-empty cached title.
       if (event.type === 'session/title' && typeof event.data.title === 'string' && _session && _session.id) {
         const clipped = clipTitle(event.data.title)
         if (clipped !== '') cacheSessionTitle(_session.id, clipped)

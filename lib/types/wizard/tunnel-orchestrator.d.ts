@@ -21,18 +21,11 @@
  *     orchestration's own reasons), unknown ones degrade to `api`.
  */
 import { type CloudflareApi, type CloudflareTunnelSummary } from './cloudflare.js';
-/** The tunnel name the wizard mints and looks for. */
 export declare const TUNNEL_NAME = "dsh-zen-remote";
 export interface TunnelOrchestratorOptions {
     dshHome: string;
-    /** The stored Cloudflare token (token-store); absent → `no-token`. */
     readToken: () => string | undefined;
-    /** The gateway's ACTUAL port (the ingress service target); may probe
-     * asynchronously (the wiring re-reads /lan-gate/status per setup). */
     gatewayPort: () => number | Promise<number>;
-    /** The client factory; injectable so the tests drive the orchestration
-     * against a scripted CloudflareApi without any HTTP. Defaults to
-     * createCloudflareApi over the injected fetch. */
     apiFactory?: (token: string) => CloudflareApi;
     cloudflared: {
         start: (input: {
@@ -43,15 +36,12 @@ export interface TunnelOrchestratorOptions {
             ok: false;
             error: string;
         }>;
-        /** 模式切换：starting the tunnel stops the managed Caddy first. */
         stopCaddy: () => void;
     };
     fetchImpl?: typeof fetch;
 }
 export interface TunnelSetupInput {
-    /** The public domain (bare hostname; may be a subdomain of the zone). */
     domain: string;
-    /** Adopt this existing tunnel instead of creating one (the conflict path). */
     tunnelId?: string;
 }
 export type TunnelSetupResult = {
@@ -63,19 +53,10 @@ export type TunnelSetupResult = {
     ok: false;
     reason: 'no-token' | 'bad-domain' | 'zone-not-found' | 'tunnel-conflict' | 'dns-conflict' | 'auth' | 'network' | 'api' | 'spawn-failed';
     detail?: string;
-    /** The same-name tunnels, for `tunnel-conflict`. */
     existing?: CloudflareTunnelSummary[];
-    /** The manual-install page, for `spawn-failed`. */
     installUrl?: string;
 };
-/**
- * Drive the whole tunnel setup. Throws nothing — every outcome is a value.
- */
 export declare function setupTunnel(options: TunnelOrchestratorOptions, input: TunnelSetupInput): Promise<TunnelSetupResult>;
-/**
- * The check-domain probe the migration card's 重新检查 drives: does any
- * ancestor of the domain name a zone on the token's accounts?
- */
 export type TunnelCheckResult = {
     ok: true;
     onCloudflare: boolean;

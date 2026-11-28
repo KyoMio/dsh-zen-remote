@@ -81,8 +81,6 @@ test('push_notify: registered with the expected name, parameter schema and outpu
   assert.strictEqual(tool.output.schema.properties.delivered.type, 'integer')
   assert.strictEqual(tool.output.schema.properties.throttled.type, 'boolean')
 
-  // Usage discipline must be spelled out for the model: when to use it, and
-  // the throttle numbers, so it doesn't call this on every minor step.
   assert.match(tool.description, /Do NOT call this/)
   assert.match(tool.description, /60 seconds/)
   assert.match(tool.description, /20 total per hour/)
@@ -255,8 +253,6 @@ test('pushEnabled:false via DSH_PUSH_ENABLED=0 behaves the same as the row value
       effect: (fn) => fn()
     }
     await withMockFetch(() => ({ ok: true, status: 200, json: async () => ({ ok: true, sent: 1 }) }), async (calls) => {
-      // pushTurnEnd: true on the row proves the master switch wins over the
-      // opt-in leg being on — nothing may push regardless.
       mod.apply(ctx, { pushTurnEnd: true, pushTool: true })
       assert.deepStrictEqual(wiredEvents, [])
       assert.deepStrictEqual(injectedDeps, [])

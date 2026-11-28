@@ -42,8 +42,6 @@ function fakeTimers() {
   }
 }
 
-// --- restartKey -------------------------------------------------------------
-
 test('restartKey is sensitive to exactly the restart-required fields', async () => {
   const { restartKey, RESTART_FIELDS } = await load()
   const base = {
@@ -87,8 +85,6 @@ test('restartKey is independent of key order and of extra unknown fields', async
   assert.equal(restartKey({ port: 1, role: 'host', extra: 'x' }), restartKey({ role: 'host', port: 1 }), 'unknown fields ignored')
 })
 
-// --- startRestartWatcher: the poll trigger -----------------------------------
-
 test('the watcher polls at the configured interval and fires only on a restart-field change', async () => {
   const { startRestartWatcher } = await load()
   const clock = fakeTimers()
@@ -103,7 +99,7 @@ test('the watcher polls at the configured interval and fires only on a restart-f
   })
   assert.equal(clock.lastMs(), 2000)
 
-  clock.tick() // unchanged
+  clock.tick()
   assert.equal(fires, 0)
   values.serverName = 'after' // live-read field: the fingerprint must not move
   clock.tick()
@@ -113,7 +109,6 @@ test('the watcher polls at the configured interval and fires only on a restart-f
   clock.tick()
   assert.equal(fires, 1, 'a port change triggers exactly once')
 
-  // After firing, the poll is done: more ticks, more changes — nothing.
   values.port = 4001
   clock.tick()
   clock.tick()
@@ -136,7 +131,6 @@ test('a changed non-restart field never fires; cleanup silences later changes', 
     clearIntervalImpl: clock.clearIntervalImpl,
   })
 
-  // Cleanup before anything changed: later restart-field moves must not fire.
   stop()
   values.port = 4000
   values.lang = 'zh'
@@ -195,8 +189,6 @@ test('the watcher fires exactly once even when the change lands across two ticks
   stop()
 })
 
-// --- startRestartWatcher: the immediate trigger (T17b) ------------------------
-
 test('checkNow fires without waiting for a poll tick (the loader/volatile-update path)', async () => {
   const { startRestartWatcher } = await load()
   const clock = fakeTimers()
@@ -217,7 +209,6 @@ test('checkNow fires without waiting for a poll tick (the loader/volatile-update
   assert.equal(fires, 1, 'fired synchronously, no tick driven')
   assert.equal(clock.anyCleared(), true, 'the poll was disarmed by the immediate fire')
 
-  // Exactly once: neither further dispatches nor leftover ticks re-fire.
   values.port = 4001
   checkNow()
   clock.tick()
@@ -246,7 +237,6 @@ test('checkNow ignores live-read-only changes and waits for the poll to cover fi
   assert.equal(fires, 0, 'a live-read-only change never fires')
   assert.equal(clock.anyCleared(), false, 'the poll stays armed')
 
-  // The poll trigger still works afterwards.
   values.port = 4000
   clock.tick()
   assert.equal(fires, 1, 'the poll fires on the restart-field move')

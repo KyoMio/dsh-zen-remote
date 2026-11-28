@@ -75,8 +75,6 @@ const api = (overrides = {}) => cloudflare.createCloudflareApi({
   ...overrides,
 })
 
-// --- Cloudflare API client ----------------------------------------------------
-
 test('listAccounts returns the account ids with the Bearer header', async () => {
   const accounts = await api().listAccounts()
   assert.deepEqual(accounts, ['acc-1', 'acc-2'])
@@ -218,8 +216,6 @@ test('cloudflare error classification: 401, tunnel/DNS conflicts, generic, netwo
     }
   }
 })
-
-// --- Tunnel orchestrator ------------------------------------------------------
 
 function fakeApi(overrides = {}) {
   const calls = []

@@ -31,8 +31,6 @@ const CFG = { turnEndEnabled: false, debounceMs: 15000, includeSummary: false }
 const cfg = (over) => ({ ...CFG, ...over })
 const at = (input) => ({ now: 1_700_000_000_000, lastSent: 0, ...input })
 
-// --- turn end -------------------------------------------------------------
-
 test('turn end: opt-in — off by default, on with turnEndEnabled', async () => {
   const { decideNotification } = await freshImport()
 
@@ -77,8 +75,6 @@ test('turn end: debounced, and carries the summary when one was extracted', asyn
   assert.strictEqual(ok.body, '改完了三个文件')
 })
 
-// --- language --------------------------------------------------------------
-
 test('notification copy follows DSH_PUSH_LANG; zh is the default', async () => {
   const zh = await freshImport()
   assert.match(zh.decideNotification(at({ kind: 'approval', toolName: 'bash' }), cfg()).body, /需要授权/)
@@ -92,13 +88,10 @@ test('notification copy follows DSH_PUSH_LANG; zh is the default', async () => {
   } finally { delete process.env.DSH_PUSH_LANG }
 })
 
-// --- approvals and questions ---------------------------------------------
-
 test('approval: always notifies, at any delegation depth, debounce or not', async () => {
   const { decideNotification } = await freshImport()
   const now = 1_700_000_000_000
 
-  // Squarely inside the debounce window and from a deep subagent: still fires.
   const d = decideNotification({ kind: 'approval', now, lastSent: now - 1, toolName: 'bash', delegationDepth: 3 }, cfg())
   assert.strictEqual(d.shouldNotify, true, 'an approval must never be swallowed by the debounce')
   assert.strictEqual(d.reason, 'approval-pending')
@@ -130,12 +123,9 @@ test('an unknown kind is inert rather than a mystery push', async () => {
   assert.strictEqual(d.reason, 'unknown-kind')
 })
 
-// --- summary extraction (P1: reasoning leaked into the notification body) --
-
 test('summary takes the final TEXT output and never the reasoning that precedes it', async () => {
   const { assistantText, turnSummary } = await freshImport()
 
-  // A single assembled assistant message carries both block kinds.
   const message = {
     content: [
       { type: 'reasoning', text: 'Let me think. Maybe the user wants X, or maybe Y...' },
@@ -193,8 +183,6 @@ test('pendingQuestionText reads the first question out of raw tool arguments', a
   assert.strictEqual(pendingQuestionText(undefined), '')
 })
 
-// --- guidance text: one source for the tool description and the prompt -----
-
 test('the push_notify guidance is one shared constant, and says when NOT to call', async () => {
   const mod = await freshImport()
   const { PUSH_NOTIFY_GUIDANCE, PUSH_NOTIFY_SECTION } = mod
@@ -203,7 +191,6 @@ test('the push_notify guidance is one shared constant, and says when NOT to call
   assert.match(PUSH_NOTIFY_GUIDANCE, /ordinary end of turn/)
   assert.ok(PUSH_NOTIFY_SECTION.includes(PUSH_NOTIFY_GUIDANCE), 'session context must embed the same source string')
 
-  // …and so must the tool description, so the two cannot drift.
   const registered = []
   const tools = { register: (t) => { registered.push(t); return () => {} } }
   const ctx = {
@@ -234,12 +221,9 @@ test('apply registers the standing prompt section, and survives a host without o
   assert.strictEqual(sections[0].order, 150)
   assert.strictEqual(sections[0].text, mod.PUSH_NOTIFY_SECTION)
 
-  // A host that never provides systemPrompt must not blow up the plugin.
   const bare = { on: () => {}, inject: (deps, cb) => { if (deps.includes('systemPrompt')) return; cb(Object.assign(Object.create(bare), { tools })) }, effect: (fn) => fn() }
   assert.doesNotThrow(() => mod.apply(bare))
 })
-
-// --- wiring: the event leg reaches the pure layer with the right kinds -----
 
 test('session/event wiring: a decided approval is not pushed, an undecided one is', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
@@ -260,14 +244,11 @@ test('session/event wiring: a decided approval is not pushed, an undecided one i
   const original = global.fetch
   global.fetch = async (url, opts) => { sent.push(JSON.parse(opts.body)); return { ok: true, status: 200, json: async () => ({ ok: true, sent: 1 }) } }
   try {
-    // Auto-resolved approval: asked then immediately decided → no push.
     onSessionEvent({}, { type: 'approval/asked', data: { id: 'a1', toolName: 'bash' } })
     onSessionEvent({}, { type: 'approval/decided', data: { id: 'a1', outcome: 'allowed-once' } })
 
-    // Genuinely pending approval: asked, never decided → pushes after the grace.
     onSessionEvent({}, { type: 'approval/asked', data: { id: 'a2', toolName: 'write_file' } })
 
-    // A question needs no grace period — nothing auto-answers a human.
     onSessionEvent({}, { type: 'tool/call', data: { turn: 1, name: 'ask_user_question', arguments: '{"questions":[{"id":"q","question":"ok?"}]}' } })
     onSessionEvent({}, { type: 'tool/call', data: { turn: 1, name: 'bash', arguments: '{}' } })
 
@@ -293,7 +274,6 @@ test('a machine answerer that takes seconds must not trigger a notification', as
   global.fetch = async (url, opts) => { sent.push(JSON.parse(opts.body)); return { ok: true, status: 200, json: async () => ({ ok: true, sent: 1 }) } }
   try {
     onSessionEvent({}, { type: 'approval/asked', data: { id: 'slow', toolName: 'bash' } })
-    // Answerer takes a while, but still lands inside the grace window.
     t.mock.timers.tick(250)
     onSessionEvent({}, { type: 'approval/decided', data: { id: 'slow', outcome: 'allowed-once' } })
     t.mock.timers.tick(400)
@@ -357,12 +337,9 @@ test('turn-end: an unreadable session header stays quiet instead of assuming top
   assert.match(listener[1], /if \(!header\) return/, 'bail out before firing when the header is missing')
 })
 
-// --- session title (P55-1) ---------------------------------------------------
-
 test('sessionTitle extracts the newest session/title, skips blank titles, clips to 40', async () => {
   const { sessionTitle } = await freshImport()
 
-  // Scanned from the end: the LAST title event wins, whitespace collapsed.
   const events = [
     { type: 'session/title', data: { title: 'First name' } },
     { type: 'assistant/message', data: { turn: 1 } },
@@ -370,17 +347,14 @@ test('sessionTitle extracts the newest session/title, skips blank titles, clips 
   ]
   assert.strictEqual(sessionTitle(events), 'Renamed later')
 
-  // A blank title does not win — an older named one still answers.
   assert.strictEqual(
     sessionTitle([{ type: 'session/title', data: { title: '   ' } }, { type: 'session/title', data: { title: 'real' } }]),
     'real',
   )
   assert.strictEqual(sessionTitle([{ type: 'session/title', data: { title: '\n\t' } }]), '')
 
-  // Clipped to SESSION_TITLE_MAX (40) characters.
   assert.strictEqual(sessionTitle([{ type: 'session/title', data: { title: 'x'.repeat(60) } }]).length, 40)
 
-  // Garbage in, '' out.
   assert.strictEqual(sessionTitle(undefined), '')
   assert.strictEqual(sessionTitle('nope'), '')
   assert.strictEqual(sessionTitle([]), '')
@@ -412,7 +386,6 @@ test('includeSessionName prefixes a second body line on every kind; titles uncha
   const unnamed = (over) => cfg(over)
   const input = (over) => at({ sessionName: NAME, toolName: 'bash', question: '要用 A 还是 B？', summary: '改完了', delegationDepth: 0, ...over })
 
-  // --- turn-end (opt-in on, not debounced) ---
   const turnEndTitle = decideNotification(input({ kind: 'turn-end' }), unnamed({ turnEndEnabled: true })).title
   assert.strictEqual(turnEndTitle, 'DSH 任务完成')
   const quads = [
@@ -428,7 +401,6 @@ test('includeSessionName prefixes a second body line on every kind; titles uncha
     assert.strictEqual(d.body, q.body, `turn-end quadrant name:${q.name} summary:${q.summary}`)
   }
 
-  // --- approval ---
   const approvalTitle = decideNotification(input({ kind: 'approval' }), unnamed()).title
   assert.strictEqual(approvalTitle, 'DSH 等你授权')
   const approvalQuads = [
@@ -442,7 +414,6 @@ test('includeSessionName prefixes a second body line on every kind; titles uncha
     assert.strictEqual(d.body, q.body, `approval quadrant name:${q.name} summary:${q.summary}`)
   }
 
-  // --- question ---
   const questionTitle = decideNotification(input({ kind: 'question' }), unnamed()).title
   assert.strictEqual(questionTitle, 'DSH 等你回答')
   const questionQuads = [
@@ -466,16 +437,12 @@ test('sessionName: English copy reads "Session: <name>", a blank or non-string n
     const enNamed = decideNotification(at({ kind: 'approval', toolName: 'bash', sessionName: 'refactor login' }), cfg({ includeSessionName: true }))
     assert.strictEqual(enNamed.body, 'Session: refactor login\nbash needs approval to continue')
 
-    // A whitespace-only name is clipped to '' — no empty prefix line.
     const blank = decideNotification(at({ kind: 'approval', toolName: 'bash', sessionName: '   ' }), cfg({ includeSessionName: true }))
     assert.strictEqual(blank.body, 'bash needs approval to continue')
 
-    // A non-string sessionName (the field never made it into the fire input)
-    // degrades to the plain single-line body.
     const absent = decideNotification(at({ kind: 'approval', toolName: 'bash', sessionName: undefined }), cfg({ includeSessionName: true }))
     assert.strictEqual(absent.body, 'bash needs approval to continue')
 
-    // A legacy caller without includeSessionName at all stays single-line.
     const legacy = decideNotification(at({ kind: 'approval', toolName: 'bash', sessionName: 'refactor login' }), cfg())
     assert.strictEqual(legacy.body, 'bash needs approval to continue')
   } finally { delete process.env.DSH_PUSH_LANG }
@@ -499,9 +466,7 @@ test('wiring: sessionName rides fire() into the body, resolved from the session 
   global.fetch = async (url, opts) => { sent.push(JSON.parse(opts.body)); return { ok: true, status: 200, json: async () => ({ ok: true, sent: 1 }) } }
   try {
     const session = { id: 's-named', events: [{ type: 'session/title', data: { title: '  排查 \n 推送 ' } }] }
-    // Question leg fires immediately — no grace timer involved.
     onSessionEvent(session, { type: 'tool/call', data: { name: 'ask_user_question', arguments: '{"questions":[{"question":"继续吗？"}]}' } })
-    // Approval leg fires after the (shrunk) grace period.
     onSessionEvent(session, { type: 'approval/asked', data: { id: 'w-named', toolName: 'bash' } })
     t.mock.timers.tick(60)
     await Promise.resolve()
@@ -510,8 +475,6 @@ test('wiring: sessionName rides fire() into the body, resolved from the session 
     assert.strictEqual(sent[1].body, '来源会话：排查 推送\nbash 需要授权才能继续')
   } finally { global.fetch = original; delete process.env.DSH_PUSH_APPROVAL_GRACE_MS }
 })
-
-// ---- sessionEvents: the turn-summary event log read, both DSH versions (merged from push.test.cjs) ----
 
 test('sessionEvents: 0.1.1 array form feeds turnSummary identically to a bare array', async () => {
   const { sessionEvents, turnSummary } = await freshImport()
@@ -559,7 +522,6 @@ test('T9: dsh-push honors lan-gate-runtime.json port, rejects NaN approval grace
     try { fs.rmSync(home, { recursive: true, force: true }) } catch (e) {}
   })
 
-  // Start mock gateway push receiver on ephemeral port while configured port is different
   const received = []
   const srv = http.createServer((req, res) => {
     let body = ''
@@ -598,7 +560,6 @@ test('T9: dsh-push honors lan-gate-runtime.json port, rejects NaN approval grace
   await new Promise((r) => setTimeout(r, 40))
   assert.strictEqual(received.length, 0, 'invalid DSH_PUSH_APPROVAL_GRACE_MS must fall back to 5000ms, not fire in 1ms as NaN')
 
-  // Disposal clears pending armed timers
   for (const stop of cleanups) stop()
 
   // Question event still uses actualPort from lan-gate-runtime.json instead of stale configured 19999
@@ -606,8 +567,6 @@ test('T9: dsh-push honors lan-gate-runtime.json port, rejects NaN approval grace
   await new Promise((r) => setTimeout(r, 60))
   assert.strictEqual(received.length, 1, 'push must reach actual listening port from lan-gate-runtime.json')
 })
-
-// ---- Issue #61 T3: push-event-snapshot-avoidance --------------------------
 
 function makePushTestCtx(t, options = {}) {
   const listeners = new Map()
@@ -620,7 +579,7 @@ function makePushTestCtx(t, options = {}) {
   }
   t.after(() => {
     for (const stop of cleanups) {
-      try { stop() } catch { /* ignore */ }
+      try { stop() } catch {}
     }
     global.fetch = prevFetch
   })
@@ -684,7 +643,6 @@ test('T3 push: subagent turn-end and debounce window short-circuit with 0 snapsh
   assert.strictEqual(subCalls, 0)
   assert.strictEqual(sent.length, 0)
 
-  // First top-level turn-end sends and arms debounce clock.
   let topCalls = 0
   const topSession = {
     id: 's-top',
@@ -804,9 +762,7 @@ test('T3 push: negative title cache avoids repeated snapshotEvents(); blank titl
     },
   }
   const onEvent = listeners.get('session/event')
-  // First question scans once and negative-caches ''.
   onEvent(session, { type: 'tool/call', data: { name: 'ask_user_question', arguments: '{"questions":[{"question":"q1?"}]}' } })
-  // Second question + approval hit negative cache -> 0 additional snapshotEvents() calls.
   onEvent(session, { type: 'tool/call', data: { name: 'ask_user_question', arguments: '{"questions":[{"question":"q2?"}]}' } })
   onEvent(session, { type: 'approval/asked', data: { id: 'a1', toolName: 'bash' } })
   t.mock.timers.tick(50)

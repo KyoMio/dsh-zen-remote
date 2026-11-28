@@ -35,8 +35,6 @@ const importLib = async (name) => import(pathToFileURL(path.join(__dirname, '..'
 const SERVER_ID = 'abcd1234'
 const virtual = (id) => `zr~${SERVER_ID}~${id}`
 
-// ---- 1. PB-18: the surface extractor — same wire, same digest ----------------
-
 test('PB-18: extractBetterSidebarSurface is deterministic and groups synthetic sources by wire surface', async () => {
   const methodsMod = await importLib('adapters/dsh-better-sidebar/methods.js')
   const mod = await importLib('adapters/dsh-better-sidebar/surface.js')
@@ -61,8 +59,6 @@ test('PB-18: extractBetterSidebarSurface is deterministic and groups synthetic s
   )
   assert.equal(mod.surfaceLooksHealthy(mod.extractBetterSidebarSurface('')), false)
 })
-
-// ---- PB-19: the surfaces whitelist — version unlisted, wire surface known ------
 
 test('PB-19: an unlisted version registers through its surface digest; a miss, an unknown digest and the plain two-argument call refuse', async () => {
   const core = await importLib('plugin-adapter-core.js')
@@ -133,8 +129,6 @@ test('PB-15: the 0.26.0 additions carry the right dispositions; both versions no
   assert.equal(write.local, false, 'it forwards — that is its whole point')
   assert.equal(write.upgrade, false)
 })
-
-// ---- shared fixtures -----------------------------------------------------------
 
 /** Minimal RFC 6455 helpers (text frames only): the unmasked server-frame
  * encoder and the masked client-frame decoder — the same shapes the e2e
@@ -360,8 +354,6 @@ async function installedIntercept(host, relay, adapter, { currentSession } = {})
   })
 }
 
-// ---- 2. the client half --------------------------------------------------------
-
 test('PB-12 client: a read and a write forward with real ids; settings stays local; open.external refuses for a remote panel', async () => {
   const host = await startFakeHost()
   const relay = fakeRelayClient()
@@ -381,7 +373,6 @@ test('PB-12 client: a read and a write forward with real ids; settings stays loc
     assert.equal(readBody.sessionId, 'session-a', 'the id arrived REAL')
     assert.equal(relay.forwarded[0].path, '/sidebar/api/fs.tree')
 
-    // A WRITE: git.commit with only the session field.
     await host.get('/sidebar/api/git.commit', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ sessionId: virtual('session-a'), message: 'ship' }),
@@ -389,7 +380,6 @@ test('PB-12 client: a read and a write forward with real ids; settings stays loc
     assert.equal(relay.forwarded.length, 2)
     assert.equal(JSON.parse(relay.forwarded[1].body).message, 'ship')
 
-    // A rootSessionId call forwards the same way.
     await host.get('/sidebar/api/subagents.live', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ rootSessionId: virtual('session-a') }),
@@ -485,13 +475,11 @@ test('PB-12 client: an unknown method refuses; a duplicated query id refuses', a
     assert.equal((await unknown.json()).error.reason, 'adapter-method-unknown')
     assert.equal(host.hits.local, 0, 'the unknown method never reached the local plugin')
 
-    // The file route with a duplicated sessionId → bad-query, no forward.
     const dupe = await host.get(`/sidebar/file?sessionId=${encodeURIComponent(virtual('a'))}&sessionId=${encodeURIComponent(virtual('b'))}&path=x`)
     assert.equal(dupe.status, 503)
     assert.equal((await dupe.json()).error.reason, 'bad-query')
     assert.equal(relay.forwarded.length, 0)
 
-    // The archive download forwards as a plain GET with the rewritten id.
     const archive = await host.get(`/sidebar/archive?sessionId=${encodeURIComponent(virtual('session-a'))}&id=ar-1`)
     assert.equal(archive.status, 200)
     assert.equal(relay.forwarded.length, 1)
@@ -578,8 +566,6 @@ test('PB-12 client: the three response rewrites — session.cwd, subagents.live 
   }
 })
 
-// ---- 3. the server half --------------------------------------------------------
-
 async function startServerSide({ consent = true, loopbackHits, loopbackHeaders, parentOf } = {}) {
   const relayServerMod = await importLib('relay-server.js')
   const shareStoreMod = await importLib('share-store.js')
@@ -657,7 +643,6 @@ test('PB-12 server: the cwd is stripped from the api body AND the file/upload qu
   const loopbackHits = []
   const server = await startServerSide({ loopbackHits })
   try {
-    // The api body's cwd goes; everything else stays.
     const api = await server.pluginPost('/sidebar/api/fs.tree', '', {
       body: JSON.stringify({ sessionId: 'session-a', cwd: '/home/me/leaked', path: 'src' }),
     })
@@ -668,7 +653,6 @@ test('PB-12 server: the cwd is stripped from the api body AND the file/upload qu
     assert.equal(apiBody.sessionId, 'session-a')
     assert.equal(apiBody.path, 'src')
 
-    // The file route's query cwd goes; sessionId and path stay.
     const file = await server.pluginPost('/sidebar/file', `sessionId=session-a&path=p.png&cwd=${encodeURIComponent('/home/me/leaked')}`, { method: 'GET' })
     assert.equal(file.status, 200)
     assert.equal(loopbackHits.length, 2)
@@ -676,7 +660,6 @@ test('PB-12 server: the cwd is stripped from the api body AND the file/upload qu
     assert.ok(loopbackHits[1].query.includes('sessionId=session-a'))
     assert.ok(loopbackHits[1].query.includes('path=p.png'))
 
-    // The upload route's query cwd goes too.
     const upload = await server.pluginPost('/sidebar/upload', `sessionId=session-a&dir=assets&relativePath=a.png&cwd=${encodeURIComponent('/leaked')}`, { body: Buffer.from([1, 2, 3]).toString('binary') })
     assert.equal(upload.status, 200)
     assert.equal(loopbackHits.length, 3)
@@ -748,8 +731,6 @@ test('PB-12: the upload route rides the shared relay budget; the api route admit
   assert.deepEqual(image.methods, ['GET'])
   assert.deepEqual(image.locator, { in: 'query', name: 'childId' })
 })
-
-// ---- PB-13: the two WebSockets and the sidechat loop ---------------------------
 
 test('PB-13/PB-26b: the WS routes are in the declaration table as upgrades; the sidechat frame gate reads its locator off the registry', async () => {
   const { adapter } = await loadAdapter()
@@ -844,8 +825,6 @@ test('PB-13 sidechat loop: start forwards and virtualizes the childId; prompt ta
     await server.stop()
   }
 })
-
-// ---- PB-26b: the sidechat WebSocket (json-body upgrade) ------------------------
 
 test('PB-26b core: the sidechat watch frame locates, classifies and rewrites its threadIds as a batch', async () => {
   const core = await importLib('plugin-adapter-core.js')

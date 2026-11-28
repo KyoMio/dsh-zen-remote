@@ -36,19 +36,13 @@ import { createLatestGate } from './settings-form.ts'
 import { fromVirtual, isVirtual } from '../virtual-id.ts'
 import { zh } from '../client/locales.ts'
 
-/** Same-origin client route feeding this store (host half: T34,
- * src/client-routes.ts). */
 export const REMOTE_STATUS_ROUTE = '/_dsh/zen-remote/client/remote-status'
-/** the browser's network-restored hint (POST). */
 export const NETWORK_HINT_ROUTE = '/_dsh/zen-remote/client/network-hint'
 
-/** Same-origin client route closing one remote session from this machine. */
 export const CLIENT_UNSHARE_ROUTE = '/_dsh/zen-remote/client/unshare'
 
-/** The relay's serving state, as the route words it. */
 export type RemoteStatusState = 'online' | 'offline' | 'revoked' | 'unpaired'
 
-/** Why the server closed a session's remote access. */
 export type RemoteClosedReason = 'manual' | 'client' | 'idle'
 
 /**
@@ -62,11 +56,9 @@ export interface RemoteServerStatusView {
   state: RemoteStatusState
   versionMismatch: boolean
   serverName: string
-  /** The plugins whose bridge verdict is bridged RIGHT NOW on THIS server. */
   bridgedPlugins: readonly string[]
 }
 
-/** One parsed status body, stamped with the parse time for future decay. */
 export interface RemoteStatusView {
   state: RemoteStatusState
   versionMismatch: boolean
@@ -85,9 +77,7 @@ export interface RemoteStatusView {
   asOf: number
 }
 
-/** Everything the parts read off the store, one frozen object per change. */
 export interface RemoteStatusSnapshot {
-  /** One GET has answered ok — parts render nothing before this. */
   ready: boolean
   view: RemoteStatusView | undefined
 }
@@ -137,8 +127,6 @@ export function parseRemoteStatusBody(body: unknown, now: number): RemoteStatusV
   }
 }
 
-// --- the bridge stamp (PB-14) -----------------------------------------------
-
 /**
  * Whether ONE plugin's bridge verdict is bridged RIGHT NOW, judged off the
  * `bridgedPlugins` list the remote-status body carries. Tolerant by the
@@ -175,7 +163,6 @@ export function resolveServerStatusView(
       if (server !== undefined) return server
     }
   }
-  // RemoteStatusView structurally carries every RemoteServerStatusView field.
   return view
 }
 
@@ -195,13 +182,9 @@ export function shouldStampBridgeForSession(
   return shouldStampBridgeAttribute(resolveServerStatusView(view, sessionId)?.bridgedPlugins, plugin)
 }
 
-/** The plugin the bridge stamp names. */
 export const BRIDGE_STAMP_PLUGIN = 'dsh-better-sidebar'
 
-/** The html attribute the stamp writes (`data-zr-bridge-dsh-better-sidebar`). */
 export const BRIDGE_STAMP_ATTRIBUTE = `data-zr-bridge-${BRIDGE_STAMP_PLUGIN}`
-
-// --- the icon's states -------------------------------------------------------
 
 /** The locale keys `describeRemoteStatus` needs. */
 export type RemoteStatusTextKey =
@@ -251,8 +234,6 @@ export function describeRemoteStatus(
   return { state: 'offline', hoverText: t('remoteStatusOffline') }
 }
 
-// --- the composer banner copy ------------------------------------------------
-
 /** The locale keys `bannerText` needs. */
 export type RemoteBannerTextKey =
   | 'remoteBannerOffline'
@@ -286,7 +267,6 @@ export function bannerText(
   if (reason === 'idle') return t('remoteBannerClosedIdle')
   if (reason === 'client') return t('remoteBannerClosedClient')
   // 'manual' — and any word this build does not know (a newer server's
-  // vocabulary): a closure with no certain reason reads as the manual close.
   if (reason !== undefined) return t('remoteBannerClosedManual')
   // MS-6: the link-level line reads the SESSION'S OWN server, not the page's
   // first-entry mirror.
@@ -300,8 +280,6 @@ export function bannerText(
   }
   return undefined
 }
-
-// --- the store ---------------------------------------------------------------
 
 /** Whether the page is currently visible — the same seam shares.ts uses to
  * keep the poll cadence visibility-shaped (testable via injection). */
@@ -321,8 +299,6 @@ export const documentVisibility: VisibilitySource = {
   },
 }
 
-// --- the NETWORK-RESTORED hint source ---------------
-
 /**
  * the browser-side signal that a previously broken
  * link MAY be back. Two triggers, both cheap and event-driven (never polled):
@@ -341,7 +317,6 @@ export const documentVisibility: VisibilitySource = {
  * would only produce refused round-trips.
  */
 export interface NetworkHintSource {
-  /** Attach; the returned function detaches. */
   subscribe(listener: () => void): () => void
 }
 
@@ -371,10 +346,7 @@ export type RemoteUnshareOutcome =
 
 /** The store face the two T34 parts share. */
 export interface RemoteStatusStore {
-  /** The current snapshot — a stable frozen reference until the next change. */
   getSnapshot(): RemoteStatusSnapshot
-  /** Observe snapshot replacements; polling runs while at least one listener
-   * is attached AND the page is visible. */
   subscribe(listener: () => void): () => void
   /** GET now (latest-wins). @returns whether an ok body landed. */
   refresh(): Promise<boolean>
@@ -499,7 +471,6 @@ export function createRemoteStatusStore(
     }
   }
 
-  /** Reconcile the poll machinery with (listeners, visibility). */
   const syncPolling = (): void => {
     if (listeners.size === 0) {
       stopTimer()
@@ -522,14 +493,11 @@ export function createRemoteStatusStore(
     }
   }
 
-  // ONE controlled round per hint.
-  //
   // The chain is: hint → POST client/network-hint → host runs probeHealth()
   // (authenticated GET /ping) → only a reachable host advances to
   // networkRestored() (which is itself offline-only + 3s-gapped) → the next
   // status poll reflects the new state, and the intercept layer's $zr/events
   // leg reopens on its own once the relay reads online.
-  //
   // THREE client-side guards keep a flapping machine from turning the hint
   // into a poll: a healthy-link gate (the last status read said `online` —
   // nothing to retire), an in-flight slot (one hint at a time), and a
@@ -585,7 +553,6 @@ export function createRemoteStatusStore(
     },
     refresh,
     unshare,
-    /** explicit hint trigger (tests / manual probe). */
     notifyNetworkRestored: () => { void sendNetworkHint() },
   }
 }
@@ -608,11 +575,6 @@ export function subscribeIfVirtual(store: RemoteStatusStore, sessionId: string, 
  * matter how many of the icon and banner parts are mounted at once. Created
  * lazily over the real fetch, so check scripts never construct it. */
 export function getRemoteStatusStore(): RemoteStatusStore {
-  // the REAL entry wiring. The network-hint source is
-  // passed here and nowhere else, so every mounted remote part (icon + banner)
-  // shares ONE store and therefore ONE hint subscription — no per-component
-  // listeners, no duplicate POSTs.
-  //
   // Node / SSR: `windowNetworkHint.subscribe` returns a no-op detacher and
   // never fires (there is no `window`), so a host mount is unaffected.
   singleton ??= createRemoteStatusStore(

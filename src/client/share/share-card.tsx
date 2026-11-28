@@ -27,12 +27,10 @@ import { BASE_CARD_WIDTH, USER_BUBBLE_MAX_RATIO, USER_BUBBLE_PAD_X } from './sha
  * is the contract; the two definitions drift together only through the
  * integration test on the host side. */
 
-/** One exportable content block of a transcript row. */
 export type ShareBlock =
   | { kind: 'text'; text: string }
   | { kind: 'image' }
 
-/** One transcript row; `seq` (log position) doubles as the React key. */
 export interface ShareTurn {
   role: 'user' | 'assistant'
   seq: number
@@ -50,33 +48,20 @@ export interface ShareTurn {
  * 0.1.5-rc.2) so the card still renders sanely where the variables are
  * unreadable. */
 
-/** Concrete colors/fonts the template bakes into its inline styles. */
 export interface ShareTheme {
-  /** Primary prose color (--dsw-alias-label-primary). */
   text: string
-  /** Header meta / secondary text (--dsw-alias-label-secondary). */
   textSecondary: string
-  /** Footer / caption text (--dsw-alias-label-tertiary). */
   textTertiary: string
-  /** Card background (--dsw-alias-bg-base). */
   cardBg: string
-  /** Code/table block background (--dsw-alias-markdown-code-block). */
   codeBg: string
-  /** User-bubble fill (--dsw-alias-brand-primary). */
   bubbleBg: string
-  /** User-bubble text (--dsw-alias-label-primary-foreground). */
   bubbleText: string
-  /** Brand accent (--dsw-alias-state-business-primary, DeepSeek blue). */
   accent: string
-  /** Hairline color (--dsw-alias-border-l2). */
   border: string
-  /** Sans font stack (--dsw-font-family). */
   fontFamily: string
-  /** Mono font stack (--ds-font-family-code). */
   monoFamily: string
 }
 
-/** Light-palette fallback (resolved values from the host theme package). */
 export const DEFAULT_SHARE_THEME: ShareTheme = {
   text: '#0f1115',
   textSecondary: '#61666b',
@@ -124,29 +109,18 @@ export function readShareTheme(): ShareTheme {
   }
 }
 
-/** Localizable strings baked into the shared image (via locales `t`). */
 export interface ShareCardCopy {
-  /** Header turn count, e.g. "3 轮对话". */
   turnsLabel: (count: number) => string
-  /** Footer attribution, e.g. "由 DeepSeek Harness 生成". */
   generatedBy: string
-  /** Image-attachment placeholder caption. */
   image: string
 }
 
-/** ShareCard props. All style decisions are internal; data in, pixels out. */
 export interface ShareCardProps {
-  /** Session display title (header strip). */
   title: string
-  /** Optional second header line (agent preset / model). */
   subtitle?: string
-  /** Session creation time (epoch ms); omitted from the header when missing. */
   createdAt?: number
-  /** Transcript rows in conversation order. */
   turns: readonly ShareTurn[]
-  /** Logical width in px (default 390; ticket 04 passes wider for wide slices). */
   width?: number
-  /** Localized strings, see {@link ShareCardCopy}. */
   copy: ShareCardCopy
 }
 
@@ -158,7 +132,6 @@ export interface ShareCardProps {
  */
 const USER_BUBBLE_MAX_WIDTH = `${Math.round(USER_BUBBLE_MAX_RATIO * 100)}%`
 
-/** Locale-following short date+time; the share image is dated content. */
 function formatStamp(ms: number): string {
   const date = new Date(ms)
   try {
@@ -182,8 +155,6 @@ function formatStamp(ms: number): string {
 export function ShareCard({ title, subtitle, createdAt, turns, width, copy }: ShareCardProps): ReactNode {
   const theme = readShareTheme()
   const logicalWidth = width ?? BASE_CARD_WIDTH
-  // "N 轮" counts user anchors (one exchange = user prompt + its answers),
-  // matching how the host route counts turns for range=last.
   const turnCount = turns.filter((turn) => turn.role === 'user').length
   const stamp = createdAt !== undefined && Number.isFinite(createdAt) ? formatStamp(createdAt) : undefined
   const metaParts = [
@@ -249,7 +220,6 @@ export function ShareCard({ title, subtitle, createdAt, turns, width, copy }: Sh
                   background: theme.bubbleBg,
                   color: theme.bubbleText,
                   borderRadius: '16px',
-                  // Sharp corner on the trailing edge = the chat-bubble tail.
                   borderBottomRightRadius: '4px',
                   overflow: 'visible',
                 }}
@@ -286,7 +256,6 @@ export function ShareCard({ title, subtitle, createdAt, turns, width, copy }: Sh
   )
 }
 
-/** Render one row's blocks in order (text flows, images become badges). */
 function ShareBlocks({ blocks, role, theme, copy }: { blocks: readonly ShareBlock[]; role: 'user' | 'assistant'; theme: ShareTheme; copy: ShareCardCopy }): ReactNode {
   return (
     <>
@@ -305,7 +274,6 @@ function ShareBlocks({ blocks, role, theme, copy }: { blocks: readonly ShareBloc
   )
 }
 
-/** User-message typesetting: the plain-text fold of ticket 03, unchanged. */
 function ShareText({ text, theme }: { text: string; theme: ShareTheme }): ReactNode {
   const segments = segmentShareText(text)
   if (segments.length === 0) return null
@@ -370,7 +338,6 @@ function ShareSegment({ segment, theme }: { segment: ShareTextSegment; theme: Sh
  * table cells keep their natural width so the rasterizer's width probe can
  * lift the slice (inline emphasis wraps instead, which changes nothing). */
 
-/** Assistant text block → parsed blocks → self-styled Markdown rendering. */
 function ShareMarkdown({ text, theme, copy }: { text: string; theme: ShareTheme; copy: ShareCardCopy }): ReactNode {
   const blocks = parseMarkdown(text)
   if (blocks.length === 0) return null
@@ -383,7 +350,6 @@ function ShareMarkdown({ text, theme, copy }: { text: string; theme: ShareTheme;
   )
 }
 
-/** Heading ladder over the card's 15px body; h6 demotes to the secondary tone. */
 function mdHeadingStyle(level: number, theme: ShareTheme): CSSProperties {
   switch (level) {
     case 1: return { fontSize: '20px', fontWeight: 700, lineHeight: 1.4 }
@@ -395,7 +361,6 @@ function mdHeadingStyle(level: number, theme: ShareTheme): CSSProperties {
   }
 }
 
-/** One markdown block. Every branch keeps `overflow: 'visible'` (file header). */
 function MdBlockView({ block, theme, copy }: { block: MdBlock; theme: ShareTheme; copy: ShareCardCopy }): ReactNode {
   switch (block.kind) {
     case 'heading':
@@ -473,7 +438,6 @@ function MdBlockView({ block, theme, copy }: { block: MdBlock; theme: ShareTheme
   }
 }
 
-/** List rows; one nesting indent under the parent item's content column. */
 function MdListView({ items, depth, theme }: { items: readonly MdListItem[]; depth: number; theme: ShareTheme }): ReactNode {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', ...(depth > 0 ? { marginLeft: '18px' } : null) }}>
@@ -485,7 +449,6 @@ function MdListView({ items, depth, theme }: { items: readonly MdListItem[]; dep
               style={{
                 flexShrink: 0,
                 color: theme.textTertiary,
-                // A fixed marker column keeps 1.–9. dots right-aligned.
                 minWidth: ordered ? '20px' : undefined,
                 textAlign: ordered ? 'right' : undefined,
               }}
@@ -505,14 +468,12 @@ function MdListView({ items, depth, theme }: { items: readonly MdListItem[]; dep
   )
 }
 
-/** Column alignment → CSS text-align ('start' keeps the card's direction). */
 function mdAlignText(align: MdAlign): 'start' | 'center' | 'right' {
   if (align === 'center') return 'center'
   if (align === 'right') return 'right'
   return 'start'
 }
 
-/** GFM table as a natural-width grid: nowrap cells, hairline borders. */
 function MdTableView({ block, theme }: { block: Extract<MdBlock, { kind: 'table' }>; theme: ShareTheme }): ReactNode {
   const cellBase: CSSProperties = { padding: '6px 10px', border: `1px solid ${theme.border}` }
   return (
@@ -560,7 +521,6 @@ function MdTableView({ block, theme }: { block: Extract<MdBlock, { kind: 'table'
   )
 }
 
-/** Render an inline span sequence (raw strings for plain text). */
 function MdSpans({ spans, theme }: { spans: readonly MdSpan[]; theme: ShareTheme }): ReactNode {
   if (spans.length === 0) return null
   return (
@@ -608,7 +568,6 @@ function MdSpanView({ span, theme }: { span: MdSpan; theme: ShareTheme }): React
   }
 }
 
-/** Image attachments stay placeholders in v1 (files live on the host disk). */
 function ImageBadge({ theme, label }: { theme: ShareTheme; label: string }): ReactNode {
   return (
     <div

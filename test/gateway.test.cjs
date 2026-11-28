@@ -546,8 +546,6 @@ test('manifest + icons are readable without the device cookie (credential-less b
   assert.notEqual(sw.status, 200, 'sw.js still requires pairing')
 })
 
-// ---- 0.1.2 browser-auth exchange (M3) ----------------------------------------
-
 async function bootAuth(opts) {
   const target = await startMockAuthTarget(0, opts)
   const targetPort = target.server.address().port
@@ -571,19 +569,16 @@ test('auth exchange: a cookie-less HTML GET is swapped for the upstream token, t
     assert.strictEqual(second.status, 200, 'following the redirect with the cookie reaches the page')
     assert.ok(second.body.includes('/pwa/app.css'), 'the served page carries the gateway injection')
 
-    // Marked request still 401ing (no cookie) serves the tap-through page, never a redirect loop.
     const third = await request(port, { path: first.headers.location, headers: { accept: 'text/html' } })
     assert.strictEqual(third.status, 200, 'a marked 401 is served the tap-through page, not redirected')
     assert.ok(third.body.indexOf('href="') >= 0, 'the tap-through page carries a same-site link')
     assert.strictEqual(third.headers['location'], undefined, 'no third redirect')
 
-    // /api 401 passes through untouched.
     const apiRes = await request(port, { path: '/api/x', headers: { accept: 'text/html' } })
     assert.strictEqual(apiRes.status, 401)
     assert.strictEqual(apiRes.headers['set-cookie'], undefined, 'no cookie minted for an API call')
     assert.strictEqual(apiRes.headers['location'], undefined, 'no redirect for an API call')
 
-    // Exchange request reached upstream with loopback Host.
     const exchange = target.seen.find((r) => r.method === 'GET' && String(r.path).indexOf('token=') >= 0)
     assert.ok(exchange, 'the gateway performed one token exchange')
     assert.strictEqual(exchange.headers.host, '127.0.0.1:' + targetPort, 'exchange Host is the loopback target, not the public domain')
@@ -612,8 +607,6 @@ test('auth exchange guard: an upstream that rejects even the token gets the tap-
     assert.strictEqual(res.headers['location'], undefined)
   } finally { await stop() }
 })
-
-// ---- GW-5: untrusted reverse-proxy detection -----------------------------------
 
 test('GW-5: a proxy signature from an untrusted socket is recorded as lastForwardedSource', async (t) => {
   let lan
@@ -647,11 +640,9 @@ test('GW-5: a proxy signature from an untrusted socket is recorded as lastForwar
     assert.strictEqual(final.lastForwardedSource.ip, lan, 'the last detection survives headerless traffic')
   } finally {
     await stopAll(target, gw.child)
-    try { fs.rmSync(home, { recursive: true, force: true }) } catch { /* best effort */ }
+    try { fs.rmSync(home, { recursive: true, force: true }) } catch {}
   }
 })
-
-// ---- GW-9: web-claim cookie-safety record ----------------------------------------
 
 test('GW-9: a web claim records lastWebClaim; a proxy that drops X-Forwarded-Proto reads secure:false', async () => {
   const first = await pairDevice(SHARED_PORT, 'phone-a')
@@ -675,8 +666,6 @@ test('GW-9: a web claim records lastWebClaim; a proxy that drops X-Forwarded-Pro
   assert.strictEqual(s2.lastWebClaim.secure, false)
   assert.ok(s2.lastWebClaim.at >= s1.lastWebClaim.at)
 })
-
-// ---- Web Push E2E (merged from push.test.cjs:1-101) ----------------------------
 
 function fakeSubscription(pushPort) {
   const ecdh = crypto.createECDH('prime256v1')

@@ -46,19 +46,11 @@ export interface SubprocessServiceLike {
     }): SubprocessHandleLike;
 }
 export interface CaddyManagerOptions {
-    /** The host's subprocess service (ctx.subprocess). */
     subprocess: SubprocessServiceLike;
-    /** `<DSH_HOME>` — binaries, Caddyfile and caddy-data all live under it. */
     dshHome: string;
-    /** Injected transport for the one-time binary download (tests point it
-     * at a mock server). */
     fetchImpl?: typeof fetch;
-    /** Forced platform mapping (tests). */
     platform?: BinaryPlatform;
-    /** Download progress relay (bytes, declared total or null). */
     onProgress?: DownloadProgress;
-    /** Stdio byte caps for the child, both streams. Default 64 KiB — enough
-     * for the startup banner and an error or two. */
     maxLogBytes?: number;
 }
 export type CaddyStartResult = {
@@ -69,33 +61,18 @@ export type CaddyStartResult = {
 } | {
     ok: false;
     error: 'already-running' | 'missing-token' | 'bad-config' | 'download-failed' | 'validate-failed' | 'spawn-failed';
-    /** The generateCaddyfile error code for `bad-config`, or a short
-     * human-readable line for the transport/spawn failures. */
     detail?: string;
-    /** Official manual-install link, present for `download-failed`. */
     installUrl?: string;
 };
 export interface CaddyManager {
-    /**
-     * Idempotent front door: a live Caddy refuses a second start (stop
-     * first to switch configuration). Throws nothing — every failure is a
-     * value. The storage directory is this manager's own (under dshHome) —
-     * callers supply only the user-facing fields.
-     */
     start(input: Omit<CaddyfileInput, 'storageDir'> & {
         cfToken: unknown;
     }): Promise<CaddyStartResult>;
-    /** Idempotent terminate; safe before any start. */
     stop(): void;
-    /** Whether a child is currently held (true between spawn and exit). */
     isRunning(): boolean;
-    /** The live child's Caddyfile path, or undefined. */
     runningCaddyfile(): string | undefined;
-    /** Whether any start has succeeded in this manager's lifetime. */
     hasStarted(): boolean;
 }
 export declare function createCaddyManager(options: CaddyManagerOptions): CaddyManager;
-/** Re-exported so the wiring (and later the routes) need one import for
- * the whole ingress-directory layout. */
 export { caddyDataDir, caddyfilePath, ingressDir };
 //# sourceMappingURL=caddy-process.d.ts.map

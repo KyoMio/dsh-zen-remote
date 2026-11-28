@@ -195,7 +195,6 @@ test('dual-tier LRU evicts prewarmed before visited across global, per-server, a
   assert.equal(cache.getSnapshot('srv-1', 'p-1'), undefined, 'oldest prewarmed is evicted first')
   assert.ok(cache.getSnapshot('srv-1', 'p-2'))
 
-  // Per-server maxSessionsPerServer cap
   const countCache = createSessionHistoryCache({ maxSessionsPerServer: 2 })
   assert.equal(countCache.putSnapshot('srv-1', 's1', s('s1'), 'visited'), true)
   assert.equal(countCache.putSnapshot('srv-1', 's2', s('s2'), 'prewarmed'), true)
@@ -204,7 +203,6 @@ test('dual-tier LRU evicts prewarmed before visited across global, per-server, a
   assert.ok(countCache.getSnapshot('srv-1', 's1'))
   assert.ok(countCache.getSnapshot('srv-1', 's3'))
 
-  // Adding 4th visited evicts LRU visited (s1 was accessed above before s3? wait: s1 accessed, so s3 is older or s1?)
   // Touch s1 explicitly so s3 is LRU visited; peekSnapshotMeta on s3 must NOT perturb LRU order
   countCache.getSnapshot('srv-1', 's1')
   assert.deepEqual(countCache.peekSnapshotMeta('srv-1', 's3'), { cursor: 1, stale: false, tier: 'visited' })
@@ -300,7 +298,6 @@ test('session/page cache ignores throughSeq in key and enforces independent maxP
   assert.equal(cache.putPage('srv-1', 's-1', { beforeSeq: 30, maxMessages: 20, minMessages: 5, minTurns: 1 }, p1), true)
   // Touch first page so second becomes LRU
   cache.getPage('srv-1', 's-1', { beforeSeq: 50, maxMessages: 20, minMessages: 5, minTurns: 1 })
-  // 3rd page triggers maxPages=2 eviction -> beforeSeq:30 evicted
   assert.equal(cache.putPage('srv-1', 's-1', { beforeSeq: 10, maxMessages: 20, minMessages: 5, minTurns: 1 }, p1), true)
   assert.equal(cache.getPage('srv-1', 's-1', { beforeSeq: 30, maxMessages: 20, minMessages: 5, minTurns: 1 }), undefined)
   assert.deepEqual(cache.getPage('srv-1', 's-1', { beforeSeq: 50, maxMessages: 20, minMessages: 5, minTurns: 1 }), p1)
@@ -415,7 +412,6 @@ test('childrenOf recursion, deleteServer, updateProjections, markStale, maxPageB
   clock.advance(5000)
   assert.equal(cleanedSecond, 0)
 
-  // 2. deleteSessionFamily with transitive childrenOf callback + deleteServer
   cache.putSnapshot('srv-1', 'root-a', makeSnapshot(1, [makeRecord(1)]), 'visited')
   cache.putSnapshot('srv-1', 'child-a1', makeSnapshot(1, [makeRecord(1)]), 'visited')
   cache.putSnapshot('srv-1', 'grandchild-a1', makeSnapshot(1, [makeRecord(1)]), 'visited')
@@ -430,7 +426,6 @@ test('childrenOf recursion, deleteServer, updateProjections, markStale, maxPageB
   assert.ok(cache.getSnapshot('srv-1', 'other-a'))
   assert.ok(cache.getSnapshot('srv-2', 'root-b'))
 
-  // updateProjections & markStale
   const bytesBeforeProj = cache.stats().totalBytes
   assert.equal(cache.updateProjections('srv-1', 'other-a', { asOfSeq: 5, values: { summary: 'x'.repeat(200) } }), true)
   assert.ok(cache.stats().totalBytes > bytesBeforeProj)
@@ -453,8 +448,6 @@ test('childrenOf recursion, deleteServer, updateProjections, markStale, maxPageB
   assert.equal(cache.putPage('srv-2', 'p', { beforeSeq: 40 }, pageNearCap), true)
   assert.ok(cache.stats().pageBytes <= singlePageCap * 2)
 })
-
-// ---- T5: auto-prewarm-scheduler --------------------------------------------
 
 test('T5 prewarm: picks Top 16 root sessions by updatedAt desc, skips subagents, and enforces concurrency=1', async () => {
   const clock = fakeClock()

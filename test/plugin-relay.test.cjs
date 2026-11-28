@@ -241,8 +241,6 @@ test('PB-3: the refusal codes each get their case, and every refusal carries the
   } finally { await wiring.stop() }
 })
 
-// ---- PB-23: prefix routes ------------------------------------------------------
-
 test('PB-23: a prefix-declared route admits its sub-paths — the loopback sees the raw x-zr-path; exact stays exact; the walls read the hit route', async () => {
   const wiring = await makeWiring('prefix-routes', { registryOverride: createBridgeRegistry() })
   try {
@@ -374,8 +372,6 @@ test('PB-23b: an illegal prefix tail refuses 400 bad-request before the loopback
   } finally { await wiring.stop() }
 })
 
-// ---- PB-24: declaration-v2 locator refusals ------------------------------------
-
 test("PB-24: the v2 locator's server-side walls each refuse before the loopback — the tunnel open included", async () => {
   const wiring = await makeWiring('v2-refusals', { registryOverride: createBridgeRegistry(), withTunnel: true })
   try {
@@ -414,7 +410,6 @@ test("PB-24: the v2 locator's server-side walls each refuse before the loopback 
       // convention, still pluginFetch's default) cannot satisfy a json-body
       // route.
       ['bad-request', 400, { zrPath: '/notes/body', body: '', headers: { 'x-zr-method': 'POST' } }],
-      // A body without any declared field locates nothing either.
       ['bad-request', 400, { zrPath: '/notes/body', body: '{"other":"x"}', headers: { 'x-zr-method': 'POST' } }],
     ]
     for (const [code, status, overrides] of cases) {
@@ -512,8 +507,6 @@ test("PB-3: consent gates only scope:'server' routes, read LIVE per request", as
   } finally { await wiring.stop() }
 })
 
-// ---- PB-9: write requests -----------------------------------------------------
-
 test('PB-9 POST round-trip: the plugin receives the VERBATIM bytes and content type; undeclared method 405; bodyless GET with a body 400', async () => {
   const wiring = await makeWiring('post-write', { registryOverride: createBridgeRegistry() })
   try {
@@ -544,8 +537,6 @@ test('PB-9 POST round-trip: the plugin receives the VERBATIM bytes and content t
     assert.equal(seen.body, body, 'the exact bytes reached the plugin')
     assert.equal(seen.contentType, 'application/json; charset=utf-8', 'the content type rode the passthrough')
 
-    // A method the route did NOT declare answers 405 method-undeclared, and
-    // the plugin never sees it.
     const before = wiring.pluginServer.state.requests.length
     const undeclared = await wiring.pluginFetch(ROUTE, {
       zrPath: '/panel/write',
@@ -569,7 +560,6 @@ test('PB-9 POST round-trip: the plugin receives the VERBATIM bytes and content t
     })
     assert.equal(postOnGet.status, 405)
 
-    // GET/HEAD stay bodyless: a body on them is a shape violation.
     const getWithBody = await wiring.pluginFetch(ROUTE, {
       zrPath: '/panel/data',
       headers: { 'content-type': 'application/json' },
@@ -595,7 +585,6 @@ test('PB-9 body gates: a declared over-max content-length refuses 413 before for
     wiring.registry.register(GATE_DECL)
     wiring.consentBox.map = {}
 
-    // Declared length over the cap: refused before a byte moves.
     const before = wiring.pluginServer.state.requests.length
     const pre = await wiring.pluginFetch(ROUTE, {
       zrPath: '/panel/write',
@@ -669,7 +658,6 @@ test("PB-3-fix: a THROWN consent source reads as no consent — the server-scope
     })
     assert.equal(res.status, 403)
     assert.equal(res.headers.get('x-zen-remote-error'), 'consent-off', 'unknown consent is NO consent')
-    // The session-scoped route is untouched by the broken source.
     const sessionRoute = await fetch(`http://127.0.0.1:${port}${ROUTE}`, {
       method: 'POST',
       headers: { ...AUTH, 'x-zr-plugin': 'test-panel', 'x-zr-plugin-version': '1.0.0', 'x-zr-plugin-digest': declared.digest, 'x-zr-path': '/panel/data', 'x-zr-query': 'sessionId=session-shared' },
@@ -705,7 +693,6 @@ test('PB-3: the per-device budget holds 8, refuses the 9th with busy, and recove
     const otherDevice = await wiring.pluginFetch(ROUTE, { zrPath: '/panel/data', device: 'device-2' })
     assert.equal(otherDevice.status, 200)
     await otherDevice.text()
-    // One slot frees; the same device is served again.
     wiring.pluginServer.releaseOne()
     await Promise.all(held)
     const recovered = await wiring.pluginFetch(ROUTE, { zrPath: '/panel/data', query: 'sessionId=session-shared&i=10' })

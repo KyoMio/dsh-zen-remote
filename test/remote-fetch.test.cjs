@@ -33,7 +33,6 @@ test('rewrite: the two exact /api routes with a virtual sessionId rewrite to the
     `${CLIENT_HTTP_ROUTE_PREFIX}changes.diff?sessionId=zr~abcd1234~s~x&seq=3&index=0`,
     'the remainder after the second ~ stays verbatim (virtual-id parsing)',
   )
-  // URL inputs rewrite too.
   assert.equal(
     rewriteRemoteApiUrl(new URL('/api/changes.summary?sessionId=zr~abcd1234~session-1&seq=1', BASE), 'GET', BASE),
     `${CLIENT_HTTP_ROUTE_PREFIX}changes.summary?sessionId=zr~abcd1234~session-1&seq=1`,
@@ -160,7 +159,6 @@ test('install: a reload interleave (new apply adopts, old dispose cannot undo) k
   // works and the layer depth is unchanged.
   const rewritten = await host.fetch(`api/changes.summary?sessionId=${VIRTUAL_ID}&seq=1`)
   assert.equal(rewritten.input, `${CLIENT_HTTP_ROUTE_PREFIX}changes.summary?sessionId=${VIRTUAL_ID}&seq=1`, 'A dispose left B wrap alone')
-  // B's own dispose is the one that unwraps.
   disposeB()
   assert.equal(host.fetch, original)
   const after = await host.fetch(`api/changes.summary?sessionId=${VIRTUAL_ID}&seq=1`)
@@ -176,7 +174,6 @@ test('install: an uninstalled wrapper still held by an outer wrapper passes thro
   }
   const host = { location: { href: BASE }, fetch: original }
   const dispose = installRemoteApiFetch(host)
-  // Another plugin wraps over ours, capturing our wrapper function.
   const ours = host.fetch
   host.fetch = async (input, init) => ours(input, init)
   dispose()

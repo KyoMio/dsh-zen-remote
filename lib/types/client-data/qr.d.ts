@@ -12,9 +12,5 @@
  * [6,18]/[6,22]/[6,26]/[6,30], Galois field 0x11d, format-info generator
  * 0x537 XOR-mask 0x5412.
  */
-/**
- * The QR matrix for `text` (UTF-8, byte mode), or null when it does not fit
- * into a version-5-L symbol (106 bytes).
- */
 export declare function qrMatrix(text: string): boolean[][] | null;
 //# sourceMappingURL=qr.d.ts.map

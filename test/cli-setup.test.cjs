@@ -34,7 +34,7 @@ function makeHome(tag) {
 }
 
 function cleanup(home) {
-  try { fs.rmSync(home, { recursive: true, force: true }) } catch { /* best effort */ }
+  try { fs.rmSync(home, { recursive: true, force: true }) } catch {}
 }
 
 function mkdirIn(home, ...parts) {
@@ -57,8 +57,6 @@ async function loadModules() {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
-// ---- 罐头 delegate 与 IPC 服务端 -----------------------------------------------
 
 /** 罐装 delegate：admin/wizard/client 三张路由表，表项是 `{ status, body }` 或
  * `(res, seen) => void`；所有请求（含 POST 体）都记进 requests 供断言。
@@ -146,8 +144,6 @@ function fakePrompter({ inputs = [], confirms = [], selects = [], multi = { indi
   }
 }
 
-// ---- 罐头数据 ----------------------------------------------------------------
-
 const WIZARD_STOPS = {
   '/_dsh/zen-remote/admin/wizard/caddy/stop': { body: { ok: true, state: 'never-started' } },
   '/_dsh/zen-remote/admin/wizard/tunnel/stop': { body: { ok: true, state: 'never-started' } },
@@ -230,8 +226,6 @@ const ONLINE_ROW = {
   state: 'online', compat: { different: [] }, pluginBridge: [],
 }
 
-// ---- runCli 公共入口 ----------------------------------------------------------
-
 /** 组装 runCli 注入项：真实 stdout 捕获 + 可选 prompter / 各类替身。 */
 function runOpts({ home, stdout, prompter, isTty = false, spawnCalls, pollIntervalMs, extra = {} } = {}) {
   return {
@@ -245,10 +239,6 @@ function runOpts({ home, stdout, prompter, isTty = false, spawnCalls, pollInterv
     ...extra,
   }
 }
-
-// ===========================================================================
-// 验收 1：无参运行、--help、--version、--role peer 拦截
-// ===========================================================================
 
 test('main: 无参运行与 --help 输出双语完整命令树返回 0，不进交互向导', async () => {
   const { runCli } = await loadModules()
@@ -291,7 +281,6 @@ test('main: 非法角色直接拦截退出码 1；--role peer 自 PG-10 起合�
   await runCli(['--lang', 'en', 'setup', '--role', 'wizard'], runOpts({ stdout: en }))
   assert.match(en.text(), /Unknown role: wizard/u)
 
-  // peer 是合法角色：解析层不再标 issue（完整向导流程由 cli-peer-commands.test.cjs 覆盖）。
   for (const argv of [['--role', 'peer', 'setup'], ['setup', '--role', 'peer'], ['status', '--role', 'peer']]) {
     assert.equal(parseCliArgs(argv).options.roleIssue, undefined, `peer parses clean for ${argv.join(' ')}`)
   }
@@ -318,10 +307,6 @@ test('main: 未知命令与非交互缺必填参数——结构化双语错误�
     cleanup(home)
   }
 })
-
-// ===========================================================================
-// 验收 2：全新机器首次 setup 全流程（安装 → 拉起 → 选 host → 选 lan → 三灯）
-// ===========================================================================
 
 test('setup 全新机器：多选安装 web → open -a 拉起 DSH → 选 host → 选 lan → 三灯全亮 + 二维码 + 摘要', { timeout: 30000 }, async () => {
   const mods = await loadModules()
@@ -367,7 +352,6 @@ test('setup 全新机器：多选安装 web → open -a 拉起 DSH → 选 host 
     }))
     assert.equal(code, 0, `the fresh-machine run succeeds (${out.text()})`)
 
-    // 安装：代跑一次 dsh plugin add，目标是默认勾选的 web。
     assert.deepEqual(spawnCalls, [['dsh', ['plugin', '--profile', 'web', 'add', 'dsh-zen-remote']]])
     const multi = prompter.calls.find((c) => c.kind === 'multi')
     assert.ok(multi, 'the install multi-select was asked')
@@ -375,19 +359,16 @@ test('setup 全新机器：多选安装 web → open -a 拉起 DSH → 选 host 
     assert.deepEqual(multi.defaultIndices, [0])
     assert.equal(multi.allowCustomInput, true)
 
-    // 第 1 步角色选择：host/client 两项，当前 host 默认高亮第 1 项。
     const roleSelect = prompter.calls.find((c) => c.kind === 'select' && c.question === mods.createTranslator('zh')('setup.roleQuestion'))
     assert.ok(roleSelect, 'the role question was asked')
     assert.match(roleSelect.choices[0], /host/u)
     assert.match(roleSelect.choices[1], /client/u)
     assert.equal(roleSelect.defaultIndex, 0)
 
-    // 第 2 步接入方式：全新机器没有"保持当前"项，四路 + 推荐漏斗。
     const ingressSelect = prompter.calls.filter((c) => c.kind === 'select').at(-1)
     assert.equal(ingressSelect.choices.length, 5, 'four modes + the recommend funnel')
     assert.equal(ingressSelect.choices.find((label) => label === mods.createTranslator('zh')('setup.ingressKeep')), undefined)
 
-    // 第 3 步三灯 + 二维码 + 配对码。
     const text = out.text()
     assert.match(text, /第 1 盏：本地网关就绪 —— 完成/u)
     assert.match(text, /第 2 盏：公开地址可达 —— 完成/u)
@@ -398,7 +379,6 @@ test('setup 全新机器：多选安装 web → open -a 拉起 DSH → 选 host 
     assert.match(text, /配对完成，三灯全亮。/u)
     assert.match(text, /配置完成/u, 'the completion summary is printed')
 
-    // lan 模式的配置写入：0.0.0.0 + ingressMode off + 局域网地址；verify 又持久化一次地址。
     const sets = state.canned.writes.map((w) => w.set)
     assert.ok(sets.some((s) => s.role === 'host' && s.host === '0.0.0.0' && s.ingressMode === 'off' && s.ingressPublicUrl === 'http://10.0.0.5:3088'),
       `the lan config write is present (${JSON.stringify(sets)})`)
@@ -412,10 +392,6 @@ test('setup 全新机器：多选安装 web → open -a 拉起 DSH → 选 host 
     cleanup(path.dirname(fakeApp))
   }
 })
-
-// ===========================================================================
-// 验收 3：角色切换 setup
-// ===========================================================================
 
 test('setup host→client：先停 Caddy/Tunnel 再写 client 配置并轮询就绪，随后配对远端 host 点亮三盏灯', async () => {
   const mods = await loadModules()
@@ -443,8 +419,8 @@ test('setup host→client：先停 Caddy/Tunnel 再写 client 配置并轮询就
   })
   try {
     const prompter = fakePrompter({
-      inputs: ['http://192.168.1.2:3080', 'ABCD2345'], // 配对地址 + 8 位码
-      confirms: [false], // 不继续添加下一台
+      inputs: ['http://192.168.1.2:3080', 'ABCD2345'],
+      confirms: [false],
     })
     const out = captureStdout()
     const code = await mods.runCli(['--lang', 'zh', 'setup', '--role', 'client'], runOpts({
@@ -460,7 +436,6 @@ test('setup host→client：先停 Caddy/Tunnel 再写 client 配置并轮询就
     assert.ok(stopCaddyAt !== -1 && stopTunnelAt !== -1, 'both managed processes are stopped')
     assert.ok(stopCaddyAt < roleWrite.seq && stopTunnelAt < roleWrite.seq, 'the stops precede the config write')
 
-    // 配对流程走完，claim 请求体正确，三盏客户端状态灯点亮。
     const claim = canned.requests.find((r) => r.path === ROUTES.clientClaim)
     assert.deepEqual(claim.body, { serverUrl: 'http://192.168.1.2:3080', code: 'ABCD2345' })
     const text = out.text()
@@ -508,10 +483,6 @@ test('setup client→host：--yes 非交互写 role host 并等待网关就绪�
   }
 })
 
-// ===========================================================================
-// 验收 4：已配好 host 再次运行 setup —— 默认"保持当前接入配置"
-// ===========================================================================
-
 test('setup 已配好 host：第 2 步第 0 项默认"保持当前接入配置"，选中后直达验证，不碰托管进程', async () => {
   const mods = await loadModules()
   const home = makeHome('keep-config')
@@ -552,10 +523,6 @@ test('setup 已配好 host：第 2 步第 0 项默认"保持当前接入配置"�
   }
 })
 
-// ===========================================================================
-// 验收 4b：推荐漏斗（两个问题 → cloudflared）
-// ===========================================================================
-
 test('setup 推荐漏斗：无公网 IP + 域名在 Cloudflare → 推荐 cloudflared 并按其流程配置', async () => {
   const mods = await loadModules()
   const home = makeHome('funnel')
@@ -585,10 +552,6 @@ test('setup 推荐漏斗：无公网 IP + 域名在 Cloudflare → 推荐 cloudf
     cleanup(home)
   }
 })
-
-// ===========================================================================
-// 验收 4c：验证失败时的交互重试
-// ===========================================================================
 
 test('setup 验证失败：交互可选重试验证，第二次通过后正常收尾', async () => {
   const mods = await loadModules()
@@ -644,14 +607,9 @@ test('setup 验证失败：交互可选重试验证，第二次通过后正常�
   }
 })
 
-// ===========================================================================
-// 验收 5：参数化非交互模式（--yes 全自动零提问；缺参立即报错）
-// ===========================================================================
-
 test('setup --yes 参数化：host + lan 与 client + host-url/code 两条全自动路径零提问跑通', async () => {
   const mods = await loadModules()
 
-  // (a) host 侧。
   const hostHome = makeHome('param-host')
   const host1 = await startIpcServer(hostHome, { role: 'host', wizard: { ...WIZARD_OFF, ...VERIFY_PASS }, admin: ADMIN_OK })
   try {
@@ -668,7 +626,6 @@ test('setup --yes 参数化：host + lan 与 client + host-url/code 两条全自
     cleanup(hostHome)
   }
 
-  // (b) client 侧：--host-url + --code 直接执行配对。
   const clientHome = makeHome('param-client')
   let claimed = false
   const client2 = await startIpcServer(clientHome, {
@@ -728,10 +685,6 @@ test('setup --yes 缺必填参数：缺 role / 缺 host-url / 缺 domain 都立�
   }
 })
 
-// ===========================================================================
-// 验收 5b：client 多台管理菜单（N>0 菜单 / 满 8 台置顶重配 / 继续添加）
-// ===========================================================================
-
 test('setup client 菜单：已配 1 台时列出菜单并可选移除后完成退出', async () => {
   const mods = await loadModules()
   const home = makeHome('client-menu')
@@ -775,10 +728,6 @@ test('setup client 菜单：已配 1 台时列出菜单并可选移除后完成�
     cleanup(home)
   }
 })
-
-// ===========================================================================
-// CLI-5-fix 1：真实 SIGINT 接线（process.emit 触发，无监听泄漏）
-// ===========================================================================
 
 test('setup 验证等待响应真实 SIGINT：process.emit 跳过第 3 盏灯等待退出码 0，结束后无监听泄漏', { timeout: 20000 }, async () => {
   const mods = await loadModules()
@@ -831,10 +780,6 @@ test('setup 验证等待响应真实 SIGINT：process.emit 跳过第 3 盏灯等
   }
 })
 
-// ===========================================================================
-// CLI-5-fix 2：setup 位置参数 hostUrl
-// ===========================================================================
-
 test('setup 位置参数 hostUrl：setup <hostUrl> --code … --yes 与 --host-url 等价', async () => {
   const mods = await loadModules()
   const home = makeHome('positional-url')
@@ -870,10 +815,6 @@ test('setup 位置参数 hostUrl：setup <hostUrl> --code … --yes 与 --host-u
   }
 })
 
-// ===========================================================================
-// CLI-5-fix 3：preflight 把 preferredProfile 透传给 ensureDshRunning
-// ===========================================================================
-
 test('setup 预检：安装时选中的 preferredProfile 透传——无守护时手动指引点名所选 profile 而非缺省 web', { timeout: 20000 }, async () => {
   const mods = await loadModules()
   const home = makeHome('preferred-profile')
@@ -901,10 +842,6 @@ test('setup 预检：安装时选中的 preferredProfile 透传——无守护�
     cleanup(path.dirname(emptyUnitDir))
   }
 })
-
-// ===========================================================================
-// 验收 6：真实子进程跑 bin/zen-remote.mjs
-// ===========================================================================
 
 function execNode(args, env, timeoutMs = 20000) {
   return new Promise((resolve, reject) => {

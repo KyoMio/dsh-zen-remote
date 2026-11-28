@@ -1,32 +1,3 @@
-/**
- * Share-range bottom sheet (ticket 05, PLAN §6): the small picker that opens
- * from the session-info sheet's 分享图 action — whole conversation or one of
- * the last-N-turns presets (3/5/10, no free input).
- *
- * Mounts INSIDE the info layer's DOM as a DIRECT child of
- * `[data-mobile-nav="info-layer"]` — a sibling of the info card, never a
- * child of the card itself (a card-internal mount clipped this sheet's mask
- * to the card's box, anchored its bottom to the card's scrollable area, and
- * let taps outside the card reach the info mask underneath — closing both
- * layers at once and stranding the share layer's history entry; review
- * 2026-09-10). That placement buys three things for free: the ≥768px
- * `display:none` of info.css.ts keeps the desktop pixel-identical no-op
- * (this feature adds no page CSS, PLAN §9.4), the sheet paints in the
- * header's z:70 promotion while the info sheet is open, and the info layer
- * (itself a fixed stacking context, inset:0) is the containing block — so
- * this sheet's own absolute inset:0 overlay is a fullscreen mask and its
- * bottom anchor is the viewport safe area, exactly like the info card's.
- * The back stack is the caller's business: the caller pushes one SHARE_LAYER
- * entry on top of the info layer's, so a back gesture closes exactly this
- * sheet — one layer per press, same discipline as history-nav.ts demands.
- *
- * All-inline styles like everything else in the share feature; theme values
- * read the host CSS variables with the same fallbacks info.css.ts declares,
- * and the entry animations reuse base.css.ts's existing keyframes (referenced
- * from inline `animation`, which adds no stylesheet rules). Reduced-motion is
- * honored by checking the media query at mount — inline styles cannot carry
- * a media query themselves.
- */
 import { useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
@@ -49,7 +20,6 @@ export type ShareRangeSheetProps =
     onClose: () => void
   }
 
-/** One-time page-load probe: skip the entry animations when the user asks for less motion. */
 function prefersReducedMotion(): boolean {
   return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
     && window.matchMedia('(prefers-reduced-motion: reduce)').matches
@@ -178,7 +148,6 @@ export function ShareRangeSheet({ busy, onConfirm, onClose, t }: ShareRangeSheet
           </button>
         </div>
 
-        {/* A plain radio group: label + options, aria-checked per row. */}
         <div role="radiogroup" aria-label={t('sharePickerTitle')} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
           {options.map((option) => {
             const selected = preset === option.value

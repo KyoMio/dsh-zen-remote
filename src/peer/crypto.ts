@@ -1,40 +1,3 @@
-/**
- * Peer-gateway node crypto (PG-1, tasks/peer-gateway/PG-1.md). Pure
- * functions over `node:crypto` only — no I/O, no third-party deps, every
- * public function deterministic except the key generators.
- *
- * Three layers, each independent:
- *
- * 1. Self-certifying Ed25519 identity. A node's id is NOT chosen — it is
- *    `sha256(publicKey)[0..8]`, so anyone who sees a (nodeId, publicKey)
- *    pair can verify the binding with one hash and no PKI. Impersonation
- *    would require finding a key whose hash matches the victim's id
- *    (birthday-bound at 32 bits against offline enumeration, and useless
- *    without the private key anyway).
- *
- * 2. Gateway admission. A node joins a network by answering a gateway
- *    challenge with an Ed25519 signature over a domain-separated message
- *    and proving knowledge of the invite's join key with an HMAC — the
- *    key never travels, only its proof does.
- *
- * 3. Forward-secret peer sessions. Two nodes exchange ONE ephemeral
- *    X25519 key pair each (signed by their long-term identities), derive
- *    HKDF from the DH shared secret into TWO direction keys, and talk
- *    aes-256-gcm (natively hardware-accelerated in both Node OpenSSL and
- *    Electron BoringSSL, where EVP_get_cipherbyname lacks chacha20-poly1305).
- *    Strict dual-simplex: what A uses to encrypt is
- *    exactly what B uses to decrypt and never anything else, so a key is
- *    never used in both directions. The receiver keeps a WireGuard-style
- *    64-entry sliding replay window whose state ONLY advances on an
- *    authenticated packet — a forged packet can never push the window
- *    forward and lock out the legitimate high-water mark.
- *
- * Canonicalization: every hex string that flows into a signed/HMAC'd
- * message is lowercased first. Two honest sides that disagree on letter
- * case would otherwise sign different byte strings; lowercasing makes
- * the message a function of the VALUE, not of its spelling.
- */
-
 import {
   createCipheriv,
   createDecipheriv,
@@ -51,15 +14,10 @@ import {
 } from 'node:crypto'
 import type { KeyObject } from 'node:crypto'
 
-// -- shared hex plumbing ---------------------------------------------------------
-
 const LOWER_HEX = /^[0-9a-f]+$/
-/** 8 lowercase hex chars — the `nodeId` shape everywhere. */
 const NODE_ID_PATTERN = /^[0-9a-f]{8}$/
-/** 16 lowercase hex chars (either case accepted on input) — the `networkId` shape. */
 const NETWORK_ID_PATTERN = /^[0-9a-fA-F]{16}$/
 
-/** Validate `value` as exactly `bytes` bytes of hex (any case) and return it lowercased. */
 function requireHex(value: unknown, bytes: number, name: string): string {
   if (typeof value !== 'string' || value.length !== bytes * 2 || !LOWER_HEX.test(value.toLowerCase())) {
     throw new TypeError(`${name} must be ${bytes * 2} hex characters (${bytes} bytes)`)
@@ -78,7 +36,6 @@ function requireNetworkId(value: unknown, name: string): string {
   return value.toLowerCase()
 }
 
-/** A hex string of arbitrary even length ≥ 2 (challenge material), lowercased. */
 function requireChallengeHex(value: unknown, name: string): string {
   if (typeof value !== 'string' || value.length === 0 || value.length % 2 !== 0 || !LOWER_HEX.test(value.toLowerCase())) {
     throw new TypeError(`${name} must be a non-empty even-length hex string`)
@@ -93,24 +50,17 @@ function requireTimestamp(value: unknown, name: string): number {
   return value
 }
 
-/** Zero-copy Buffer view over any Uint8Array (wire frames arrive as views). */
 function asBufferView(bytes: Uint8Array): Buffer {
   return Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
 }
 
-/** Decode a validated 32-byte raw hex key into bytes. */
 function rawKeyBytes(hex: string): Buffer {
   return Buffer.from(hex, 'hex')
 }
 
-// -- 1. Ed25519 identity ---------------------------------------------------------
-
 export interface PeerIdentityKeyPair {
-  /** 32-byte raw Ed25519 public key, 64 lowercase hex chars. */
   publicKeyHex: string
-  /** 32-byte raw Ed25519 private seed, 64 lowercase hex chars. */
   privateKeyHex: string
-  /** `sha256(publicKeyHex bytes)` first 8 hex chars — self-certifying node id. */
   nodeId: string
 }
 
@@ -138,7 +88,6 @@ function ed25519PrivateFromRaw(publicKeyHex: string, privateKeyHex: string): Key
   })
 }
 
-/** Generate a fresh long-term node identity (crypto-secure, nondeterministic). */
 export function generatePeerIdentity(): PeerIdentityKeyPair {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519')
   const jwk = publicKey.export({ format: 'jwk' }) as { kty: string; crv: string; x: string }
@@ -171,28 +120,6 @@ export function verifySelfCertifyingNodeId(nodeId: string, publicKeyHex: string)
   }
 }
 
-// -- 2. invite URIs ---------------------------------------------------------------
-
-/**
- * A parsed `zr-net://<host[:port]>/<networkId>[?tls=0|1][#<joinKey>]` invite.
- *
- * `defaultTls` says which transport to connect with (GC-1a: one canonical
- * `zr-net://` scheme; the transport rides an explicit `?tls=0|1` query, and
- * the legacy read-only prefixes keep parsing for backward compatibility):
- * - `zr-nets://` forces TLS (wss/https) regardless of the host;
- * - `zr-net+insecure://` explicitly selects plaintext for gateways without TLS;
- * - plain `zr-net://` with `?tls=0|1` uses that flag verbatim (the ONLY query
- *   the scheme accepts — anything else on the `?` is malformed);
- * - plain `zr-net://` without a query infers from the host: loopback /
- *   private v4 / ULA / link-local / Tailscale CGNAT (100.64.0.0/10) /
- *   mDNS-and-home suffixes (`.local`, `.lan`) → plaintext, anything publicly
- *   routable → TLS, because a public path needs the reverse proxy's
- *   certificate to be meaningful.
- *
- * `rawHost` is the host token exactly as written (brackets kept for IPv6);
- * `hostname` is the bracket-stripped lowercase address. `port` defaults to
- * 19393 and both URLs carry it explicitly.
- */
 export interface ParsedInviteUri {
   rawHost: string
   hostname: string
@@ -207,7 +134,6 @@ export interface ParsedInviteUri {
 export const PEER_INVITE_DEFAULT_PORT = 19393
 
 const INVITE_SCHEME_PATTERN = /^(zr-net\+insecure|zr-nets|zr-net):\/\//i
-/** Plain hostname: letters/digits/dots/hyphens/underscores, no colons (IPv6 must be bracketed). */
 const HOSTNAME_PATTERN = /^[A-Za-z0-9._\-]+$/
 const BRACKETED_IPV6_PATTERN = /^\[[0-9A-Fa-f:.]+\]$/
 const PORT_PATTERN = /^\d+$/
@@ -233,12 +159,6 @@ export function isLoopbackOrPrivateHostname(hostname: string): boolean {
   return false
 }
 
-/**
- * Split the invite authority into (rawHost, hostname, port). `null` for
- * anything malformed: unclosed brackets, empty host, port 0/65536+/non-
- * numeric, or unbracketed multi-colon IPv6 (ambiguous with host:port —
- * rejected, never guessed).
- */
 function parseInviteAuthority(authority: string, defaultPort: number = PEER_INVITE_DEFAULT_PORT): { rawHost: string; hostname: string; port: number } | null {
   let rawHost: string
   let portPart: string | undefined
@@ -272,24 +192,10 @@ function parsePortOr(portPart: string | undefined, defaultPort: number = PEER_IN
   // Only a fully ABSENT `:port` falls back to the default; an explicit
   // empty port (`host:/id`) is malformed, never guessed.
   if (portPart === undefined) return defaultPort
-  if (!PORT_PATTERN.test(portPart)) return -1 // sentinel: invalid, caught by the caller's range check
+  if (!PORT_PATTERN.test(portPart)) return -1
   return Number(portPart)
 }
 
-/**
- * Parse an invite URI. Returns `null` for ANY malformed input — never
- * throws, because the string arrives from QR codes, copy-paste, and other
- * users. Blank runs are trimmed; schemes are matched case-insensitively;
- * the networkId may be mixed-case hex and is normalized to lowercase; the
- * joinKey is percent-decoded when it decodes, kept raw when it does not.
- *
- * GC-1a: the tail is split at the FIRST `#` (fragment = join key) and the
- * part before it at the FIRST `?`. The query is only accepted on plain
- * `zr-net://` and must be EXACTLY `tls=0` or `tls=1` — any other query
- * content (extra parameters, other values, a bare `?`) is malformed. The
- * legacy `zr-nets://` / `zr-net+insecure://` prefixes keep parsing but
- * reject every query.
- */
 export function parseInviteUri(input: string): ParsedInviteUri | null {
   if (typeof input !== 'string') return null
   const trimmed = input.trim()
@@ -304,7 +210,6 @@ export function parseInviteUri(input: string): ParsedInviteUri | null {
   if (authority.length === 0) return null
   const address = parseInviteAuthority(authority)
   if (!address || address.port < 1 || address.port > 65535) return null
-  // tail = `<networkId>[?tls=0|1][#<joinKey>]` — no further path segments.
   const hash = tail.indexOf('#')
   const beforeHash = hash === -1 ? tail : tail.slice(0, hash)
   const joinKeyPart = hash === -1 ? undefined : tail.slice(hash + 1)
@@ -348,18 +253,6 @@ export function parseInviteUri(input: string): ParsedInviteUri | null {
   }
 }
 
-/**
- * Build an invite URI (the inverse of {@link parseInviteUri}). Throws on
- * malformed params — the caller composes it from its own validated state.
- *
- * GC-1a: the output is ALWAYS `zr-net://` — the transport rides `?tls=0|1`
- * when the desired TLS differs from what the host implies, so a single
- * scheme parses everywhere. The legacy `scheme` values are still accepted
- * and only steer that desired TLS (`zr-nets` → true, `zr-net+insecure` →
- * false). `host` is validated with {@link parseInviteAuthority} (so an
- * optional `:port` in 1..65535 is legal) and kept verbatim — a port-less
- * host stays port-less.
- */
 export function formatInviteUri(params: {
   host: string
   networkId: string
@@ -402,12 +295,6 @@ export type ParsedGatewayJoinInput =
 
 const GATEWAY_URL_SCHEME_PATTERN = /^(https?|wss?):\/\//i
 
-/**
- * Parse user input for joining a peer network: either a full `zr-net://...`
- * invite URI OR a gateway address (`http://host[:port]`, `https://host[:port]`,
- * `ws(s)://...`, or bare `host[:port]` defaulting to port 19393, optionally
- * carrying `/<16-hex-networkId>`) for gateway-side manual approval.
- */
 export function parseGatewayJoinInput(input: string): ParsedGatewayJoinInput | null {
   if (typeof input !== 'string') return null
   const trimmed = input.trim()
@@ -418,7 +305,6 @@ export function parseGatewayJoinInput(input: string): ParsedGatewayJoinInput | n
     return { kind: 'invite', inviteUri: trimmed, parsed: asInvite }
   }
 
-  // Reject unknown schemes (e.g. `ftp://`, malformed `zr-net://` missing networkId).
   const schemeMatch = GATEWAY_URL_SCHEME_PATTERN.exec(trimmed)
   if (!schemeMatch && /^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(trimmed)) {
     return null
@@ -435,7 +321,6 @@ export function parseGatewayJoinInput(input: string): ParsedGatewayJoinInput | n
     rest = trimmed.slice(schemeMatch[0].length)
   }
 
-  // Strip empty trailing `#` (common when copying console SPA URLs), reject non-empty query/hash.
   if (rest.includes('?')) return null
   const hashIdx = rest.indexOf('#')
   if (hashIdx !== -1) {
@@ -471,12 +356,6 @@ export function parseGatewayJoinInput(input: string): ParsedGatewayJoinInput | n
   }
 }
 
-/**
- * Construct a canonical keyless invite URI that round-trips through
- * {@link parseInviteUri} to the exact `tls` transport and `rawHost:port`.
- * GC-1a: always `zr-net://` — a transport that differs from what the host
- * implies rides `?tls=0|1`; a matching one emits no query at all.
- */
 export function buildKeylessInviteUri(params: {
   rawHost: string
   hostname: string
@@ -492,16 +371,6 @@ export function buildKeylessInviteUri(params: {
 
 export type AssembleInviteErrorCode = 'bad-adv-gateway' | 'bad-adv-network-id' | 'bad-adv-join-key'
 
-/**
- * Assemble a canonical `zr-net://` invite URI from split advanced-form parts
- * (`gatewayAddress` + `networkId` + optional verbatim `joinKey`), reusing
- * `parseGatewayJoinInput` and `isLoopbackOrPrivateHostname` as the single
- * source of truth. Leading/trailing whitespace in `joinKey` is preserved
- * verbatim; lone UTF-16 surrogates are rejected locally as `bad-adv-join-key`.
- * GC-1a: the transport stated by the address scheme (`https`/`wss` → TLS,
- * `http`/`ws` → plaintext, bare host → the host's own default) rides
- * `?tls=0|1` when it differs from that default — never a legacy prefix.
- */
 export function assembleInviteUri(input: {
   gatewayAddress: string
   networkId: string
@@ -548,8 +417,6 @@ export function assembleInviteUri(input: {
   return { ok: true, inviteUri: `zr-net://${parsed.rawHost}:${parsed.port}/${networkId}${query}${fragment}` }
 }
 
-// -- 3. gateway challenge + join-key proof -----------------------------------------
-
 const GATEWAY_AUTH_DOMAIN = 'zr-gw-auth-v1'
 const GATEWAY_LEAVE_DOMAIN = 'zr-gw-leave-v1'
 const JOIN_PROOF_DOMAIN = 'zr-join-v1'
@@ -561,7 +428,6 @@ interface GatewayChallengeMessageParams {
   timestamp: number
 }
 
-/** The canonical byte string both gateway sides sign/verify over. */
 function gatewayAuthMessage(params: GatewayChallengeMessageParams): Buffer {
   const networkId = requireNetworkId(params.networkId, 'networkId')
   const nodeId = requireHex(params.nodeId, 4, 'nodeId')
@@ -570,7 +436,6 @@ function gatewayAuthMessage(params: GatewayChallengeMessageParams): Buffer {
   return Buffer.from(`${GATEWAY_AUTH_DOMAIN}|${networkId}|${nodeId}|${challengeHex}|${timestamp}`, 'utf8')
 }
 
-/** Sign one gateway admission challenge with the node's long-term identity (64-byte signature → 128 hex). */
 export function signGatewayChallenge(params: {
   privateKeyHex: string
   publicKeyHex: string
@@ -614,7 +479,6 @@ export function verifyGatewayChallenge(params: {
   }
 }
 
-/** The canonical byte string signed/verified for proactive gateway leave (`PAS-3`). */
 export function gatewayLeaveMessage(params: { networkId: string; nodeId: string; timestamp: number }): Buffer {
   const networkId = requireNetworkId(params.networkId, 'networkId')
   const nodeId = requireHex(params.nodeId, 4, 'nodeId')
@@ -622,7 +486,6 @@ export function gatewayLeaveMessage(params: { networkId: string; nodeId: string;
   return Buffer.from(`${GATEWAY_LEAVE_DOMAIN}|${networkId}|${nodeId}|${timestamp}`, 'utf8')
 }
 
-/** Sign one proactive `POST /peer/v1/leave` request with the node's Ed25519 identity. */
 export function signGatewayLeave(params: {
   privateKeyHex: string
   publicKeyHex: string
@@ -645,11 +508,6 @@ function joinKeyProofMessage(params: { networkId: string; nodeId: string; challe
   return Buffer.from(`${JOIN_PROOF_DOMAIN}|${networkId}|${nodeId}|${challengeHex}`, 'utf8')
 }
 
-/**
- * Prove knowledge of the invite join key WITHOUT sending it:
- * HMAC-SHA256(key = joinKey bytes) over the domain-separated challenge
- * context. The gateway recomputes from the join key it holds.
- */
 export function computeJoinKeyProof(params: {
   joinKey: string
   challengeHex: string
@@ -679,25 +537,19 @@ export function verifyJoinKeyProof(params: {
   }
 }
 
-// -- 4. PFS handshake + dual-simplex AEAD ------------------------------------------
-
 const PEER_HS_DOMAIN = 'zr-peer-hs-v2'
-/** HKDF salt carries the canonical (low,high) node pair + their ephemeral keys; info splits the output. */
 const PEER_KDF_SALT_DOMAIN = 'zr-peer-kdf-v1'
 const PEER_KDF_INFO = Buffer.from('zr-peer-txrx-v1', 'utf8')
 const KEY_BYTES = 32
 const PEER_KDF_OUTPUT_BYTES = 64
 const REPLAY_WINDOW_BITS = 64n
 const REPLAY_WINDOW_MASK = (1n << REPLAY_WINDOW_BITS) - 1n
-/** seq is a u64: nonce = 4 zero bytes + big-endian seq (12 bytes total for aes-256-gcm). */
 const SEQ_MAX = (1n << 64n) - 1n
 const HEADER_BYTES = 28
 const AEAD_TAG_BYTES = 16
 
 export interface PeerEphemeralKeyPair {
-  /** 32-byte raw X25519 public key, 64 lowercase hex chars. */
   publicKeyHex: string
-  /** 32-byte raw X25519 private key, 64 lowercase hex chars. */
   privateKeyHex: string
 }
 
@@ -720,7 +572,6 @@ function x25519PrivateFromRaw(publicKeyHex: string, privateKeyHex: string): KeyO
   })
 }
 
-/** Generate one ephemeral X25519 key pair for a PFS session (nondeterministic). */
 export function generateEphemeralX25519(): PeerEphemeralKeyPair {
   const { publicKey, privateKey } = generateKeyPairSync('x25519')
   const jwk = publicKey.export({ format: 'jwk' }) as { kty: string; crv: string; x: string }
@@ -761,12 +612,6 @@ function peerHandshakeMessage(params: PeerHandshakeMessageParams): Buffer {
   )
 }
 
-/**
- * Sign one peer handshake message (hello or ack) with the long-term
- * identity, binding it to the network, both node ids, BOTH ephemeral
- * public keys, the challenge nonce and the timestamp — a replayed or
- * substituted ephemeral key or nonce breaks the signature.
- */
 export function signPeerHandshake(params: PeerHandshakeMessageParams & {
   identityPrivateKeyHex: string
   identityPublicKeyHex: string
@@ -779,7 +624,6 @@ export function signPeerHandshake(params: PeerHandshakeMessageParams & {
   return sign(null, message, privateKey).toString('hex')
 }
 
-/** Verify a peer handshake; the srcNodeId must be self-certifying for the presented identity. Never throws. */
 export function verifyPeerHandshake(params: PeerHandshakeMessageParams & {
   identityPublicKeyHex: string
   signatureHex: string
@@ -797,18 +641,8 @@ export function verifyPeerHandshake(params: PeerHandshakeMessageParams & {
   }
 }
 
-/**
- * WireGuard-style sliding replay window over u64 sequence numbers, at
- * most 64 packets back from the highest AUTHENTICATED seq. `admit` is the
- * precheck (already-seen / too-old → reject BEFORE spending CPU on AEAD);
- * `commit` marks a seq received and slides the window — it runs ONLY
- * after the auth tag verified, so an attacker spraying forged packets
- * with huge seqs can never move the window or mark anything.
- */
 class ReplayWindow {
-  /** Highest authenticated seq so far; `null` until the first packet authenticates. */
   private highest: bigint | null = null
-  /** Bit `i` set = `highest - i` was received (i in 0..63). */
   private bits = 0n
 
   admit(seq: bigint): boolean {
@@ -835,28 +669,13 @@ class ReplayWindow {
   }
 }
 
-/** One direction of a peer session: seal on the transmit key, open (with its own replay window) on the receive key. */
 export interface PeerDirectionCiphers {
-  /**
-   * Encrypt `plaintext` bound to the 28-byte frame header as AAD.
-   * Returns `ciphertext || tag(16B)`. The seq selects the nonce and MUST
-   * equal the seq in `header28` — the caller (wire.ts) assembles both.
-   */
   seal(header28: Uint8Array, plaintext: Uint8Array, seq: bigint): Uint8Array
-  /**
-   * Open a `ciphertext || tag` payload under the same header/seq.
-   * Returns the plaintext or `null` for: replayed/too-old seqs (precheck),
-   * any AEAD failure, malformed input. The window advances only on
-   * success. Never throws.
-   */
   open(header28: Uint8Array, sealedPayload: Uint8Array, seq: bigint): Uint8Array | null
 }
 
-/** Both directions of one peer session plus the raw key material for tests/telemetry. */
 export interface PeerSessionCiphers extends PeerDirectionCiphers {
-  /** The `myNodeId -> peerNodeId` key: what `seal` encrypts with. */
   txKeyHex: string
-  /** The `peerNodeId -> myNodeId` key: what `open` decrypts with. */
   rxKeyHex: string
 }
 
@@ -910,7 +729,6 @@ export function derivePeerSessionCiphers(params: {
   const highPub = myNodeId === lowId ? peerEphPublicKeyHex : myEphPublicKeyHex
   const salt = Buffer.from(`${PEER_KDF_SALT_DOMAIN}|${networkId}|${lowId}|${highId}|${lowPub}|${highPub}`, 'utf8')
   const okm = Buffer.from(hkdfSync('sha256', shared, salt, PEER_KDF_INFO, PEER_KDF_OUTPUT_BYTES))
-  // First half = low→high direction, second half = high→low direction.
   const lowToHigh = okm.subarray(0, KEY_BYTES)
   const highToLow = okm.subarray(KEY_BYTES, PEER_KDF_OUTPUT_BYTES)
   const txKey = myNodeId === lowId ? lowToHigh : highToLow
@@ -964,8 +782,6 @@ export function derivePeerSessionCiphers(params: {
   }
 }
 
-// -- 5. handshake envelope contract (zr-peer-hs-v2) --------------------------------
-//
 // UDP 打洞（punch.ts）与网关 WS 中转（mux.ts）共用这一份 v2 握手信封契约：
 // 每个 HELLO/ACK 只发单一签名 `sigHex`（`zr-peer-hs-v2`，绑定角色、网络、
 // 双方 nodeId、双方临时钥、挑战 nonce 与时间戳），线上传输零未签名字段，绝不
@@ -978,23 +794,13 @@ export interface PeerHandshakeEnvelopeParams {
   kind: 'hello' | 'ack'
   networkId: string
   identity: PeerIdentityKeyPair
-  /** 本端一次性 X25519 公钥（= v2 串的 srcEphPubHex）。 */
   selfEphPubHex: string
-  /** 本信封指名的对端 nodeId（HELLO=应答方；ACK=被应答的发起方）。 */
   peerNodeId: string
-  /**
-   * HELLO 必须传 `null`（函数内落零占位——调用方没有机会「假装已知」）；
-   * ACK 必须传被应答 HELLO 的临时钥原样值。
-   */
   peerEphPubHex: string | null
   nonce: string
   timestamp: number
 }
 
-/**
- * 构造 v2 握手信封（HELLO/ACK 通吃）：全部字段纳入 `zr-peer-hs-v2` 单一签名
- * `sigHex`，并带 `hs: 2` 版本标记。
- */
 export function buildPeerHandshakeEnvelope(params: PeerHandshakeEnvelopeParams): Buffer {
   if (params.kind !== 'hello' && params.kind !== 'ack') {
     throw new TypeError(`kind must be 'hello' or 'ack', got ${String(params.kind)}`)
@@ -1055,33 +861,21 @@ export function buildPeerHandshakeEnvelope(params: PeerHandshakeEnvelopeParams):
 }
 
 export interface PeerHandshakeEnvelopeParseOptions {
-  /** 本机网络的 16 hex id；信封 networkId 必须与之完全相等（含大小写）。 */
   networkId: string
-  /** 本机 nodeId：拒绝自源信封，并作为 v2 信封指名对象（peerNodeId）的核对基准。 */
   selfNodeId: string
   nowMs: number
-  /**
-   * 时间戳新鲜度窗半宽（毫秒）。WS 中转路径传 30_000（既有值不变）；UDP 打洞
-   * 路径传 0 = 不检查新鲜度（timestamp 只进签名）。
-   */
   timeWindowMs: number
 }
 
 export interface ParsedPeerHandshakeEnvelope {
   kind: 'hello' | 'ack'
   networkId: string
-  /** 发送方 nodeId（小写化；自证明绑定已核验）。 */
   nodeId: string
-  /** 发送方长期 Ed25519 公钥（小写化）。 */
   publicKeyHex: string
-  /** 发送方一次性 X25519 公钥（小写化）。 */
   ephPubHex: string
-  /** 16 位挑战 nonce（小写化）。 */
   nonce: string
   timestamp: number
-  /** 指名对象（恒等于接收方本机 nodeId，小写化）。 */
   peerNodeId: string
-  /** HELLO 的零占位 / ACK 回绑的发起方临时钥（小写化）。 */
   peerEphPubHex: string
 }
 

@@ -1,12 +1,3 @@
-/**
- * Rewrite the version strings embedded in both READMEs to match package.json,
- * and synchronize root `package.json#gatewayVersion` from
- * `gateway-server/package.json#version` when the gateway subpackage is present.
- *
- * Runs before `build` and during `npm version` (before the release commit),
- * and runs with `--check` at the end of `pnpm test` to fail loudly on drift.
- */
-
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -22,7 +13,6 @@ const checkOnly = process.argv.includes('--check')
 const missing = []
 const drifted = []
 
-// 1. Sync / verify root package.json#gatewayVersion <-> gateway-server/package.json#version
 const gatewayPkgPath = join(root, 'gateway-server', 'package.json')
 let nextRootPkgRaw = null
 
@@ -53,7 +43,6 @@ if (existsSync(gatewayPkgPath)) {
       nextRootPkgRaw = JSON.stringify(updated, null, 2) + trailingNl
     }
 
-    // Warn only during explicit release checks / `npm version` if gateway-v<ver> is missing or has unreleased commits
     const releaseCheck = process.argv.includes('--release-check') || process.env.npm_lifecycle_event === 'version'
     if (releaseCheck) {
       const inRepo = spawnSync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: root, encoding: 'utf8' })
@@ -84,7 +73,6 @@ if (existsSync(gatewayPkgPath)) {
   }
 }
 
-// 2. Sync / verify README dependency markers
 const targets = ['README.md', 'README.zh-CN.md'].flatMap((file) => [
   {
     file,

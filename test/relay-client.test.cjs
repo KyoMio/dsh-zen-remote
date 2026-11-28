@@ -56,8 +56,6 @@ function startFakeRelay() {
   const server = http.createServer((req, res) => {
     // T51-fix: the uploadStart hook fires when the HEADERS arrive — the only
     // place a mid-SEND connection reset can be staged (the end-gated
-    // dispatch below runs after the body, where a destroy never rejects the
-    // pending fetch; only the round-trip budget would, minutes later).
     if (String(req.url).split('?')[0] === UPLOAD && scenario.uploadStart !== undefined) scenario.uploadStart(req)
     const chunks = []
     req.on('data', (c) => chunks.push(c))
@@ -165,8 +163,6 @@ async function collect(iterable) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-// ---- credentials ------------------------------------------------------------
-
 test('unpaired: no token, no address — every entry point throws without touching the network', async () => {
   const relay = await startFakeRelay()
   try {
@@ -185,8 +181,6 @@ test('unpaired: no token, no address — every entry point throws without touchi
     assert.equal(relay.seen.length, 0, 'not one request left the client')
   } finally { await relay.stop() }
 })
-
-// ---- handshake --------------------------------------------------------------
 
 test('handshake: success stores the info and walks unpaired → connecting → online', async () => {
   const relay = await startFakeRelay()
@@ -217,8 +211,6 @@ test('handshake: a foreign relayProtocol is incompatible and the state says so',
     assert.equal(client.handshakeInfo, undefined)
   } finally { await relay.stop() }
 })
-
-// ---- T23a-fix ----------------------------------------------------------------
 
 test('T23a-fix: the request timeout only bounds the headers — a pinged stream outlives it', async () => {
   const relay = await startFakeRelay()
@@ -258,13 +250,11 @@ test('T23a-fix: connect failures that change no state restore the entry state in
     await assert.rejects(() => first.client.connect(), (error) => error.code === 'relay-unauthorized')
     assert.equal(first.client.state, 'offline', 'a failed first attempt with credentials is offline, not unpaired')
 
-    // ...the same for a status-less 404...
     relay.scenario.handshake = () => [404, { ok: false }]
     const second = makeClient(relay.port)
     await assert.rejects(() => second.client.connect(), (error) => error.code === 'http-404')
     assert.equal(second.client.state, 'offline', 'a 404 handshake strands the client on neither connecting nor unpaired')
 
-    // ...and a LATER attempt from online keeps 'online'.
     relay.scenario.handshake = HANDSHAKE_OK
     const third = makeClient(relay.port)
     await third.client.connect()
@@ -346,8 +336,6 @@ test('T23a-fix: the recorded digest tracks exactly the credentials the handshake
     assert.equal(client.lastHandshakeDigest, relayCredentialsDigest(`http://127.0.0.1:${relay.port}`, 'tok-2'), 'a re-pair re-digests')
   } finally { await relay.stop() }
 })
-
-// ---- invoke + the state map ---------------------------------------------------
 
 test('invoke: the value rides out, the request carries bearer + json + the verbatim body', async () => {
   const relay = await startFakeRelay()
@@ -531,8 +519,6 @@ test('invoke: a caller abort is an aborted error, not offline', async () => {
   } finally { await relay.stop() }
 })
 
-// ---- T51: the binary upload channel ---------------------------------------------
-
 const RECEIPT_ENVELOPE = { ok: true, value: { status: 200, contentType: 'application/json; charset=utf-8', body: JSON.stringify({ ok: true, value: { receiptId: 'r-1', file: { attachmentId: 'att-1', name: 'note.txt', bytes: 5 } } }) } }
 
 function byteStreamOf(buffer, chunkSize = 3) {
@@ -601,7 +587,7 @@ test('upload: 413 payload-too-large answers its body code without a state change
 
 test('upload: a timeout fails the CALL and leaves the connection state alone (the T31-fix rule)', async () => {
   const relay = await startFakeRelay()
-  relay.scenario.upload = () => undefined // stalls forever
+  relay.scenario.upload = () => undefined
   try {
     const { client } = makeClient(relay.port, { requestTimeoutMs: 80 })
     await client.connect()
@@ -694,8 +680,6 @@ test('upload (T51-fix): a mid-flight transport death fails the CALL and leaves t
   } finally { await relay.stop() }
 })
 
-// ---- PC-05: the peer-virtual upload recovery margin -----------------------------
-
 test('PC-05 contract: uploadBudgetMs adds ONE recovery margin to KNOWN lengths, never past the 900 s cap', () => {
   const MIB = 1024 * 1024
   // The production margin figure comes from the pool's virtual mount (the
@@ -739,7 +723,7 @@ test('PC-05: a virtual client\'s known-length upload rides out the recovery wind
 
 test('PC-05: the margin is armed once — a stalled virtual upload fails bounded at base+margin, one fetch, no retry', async () => {
   const relay = await startFakeRelay()
-  relay.scenario.upload = () => undefined // stalls forever
+  relay.scenario.upload = () => undefined
   try {
     const { client } = makeClient(relay.port, { requestTimeoutMs: 100, uploadRecoveryMarginMs: 400 })
     await client.connect()
@@ -760,7 +744,7 @@ test('PC-05: the margin is armed once — a stalled virtual upload fails bounded
 
 test('PC-05: an active cancel still lands immediately — the margin never delays a caller abort', async () => {
   const relay = await startFakeRelay()
-  relay.scenario.upload = () => undefined // stalls forever
+  relay.scenario.upload = () => undefined
   try {
     const { client } = makeClient(relay.port, { requestTimeoutMs: 100, uploadRecoveryMarginMs: 1500 })
     await client.connect()
@@ -788,8 +772,6 @@ test('invoke: a transport failure still judges the link offline (the T51-fix upl
   } finally { await reset.close() }
 })
 
-// ---- subscribe ----------------------------------------------------------------
-
 test('subscribe: a throwing listener never blocks the others; unsubscribe detaches', async () => {
   const relay = await startFakeRelay()
   const reset = await startResetServer()
@@ -813,22 +795,19 @@ test('subscribe: a throwing listener never blocks the others; unsubscribe detach
   }
 })
 
-// ---- openStream: the NDJSON parser --------------------------------------------
-
 test('stream: split lines, multi-line chunks, damaged lines, pings and a bare tail all parse', async () => {
   const relay = await startFakeRelay()
   relay.scenario.stream = (req, res) => {
     res.writeHead(200, { 'content-type': 'application/x-ndjson' })
     res.write('{"type":"fra')
     setTimeout(() => {
-      // One chunk finishes line 1 AND carries line 2 whole.
       res.write('me","frame":{"n":1}}\n{"type":"frame","frame":{"n":2}}\n')
       res.write('{"type":"frame","frame":{"n":bro')
       setTimeout(() => {
-        res.write('ken}}\n') // completes into unparsable JSON — skipped
+        res.write('ken}}\n')
         res.write('{"type":"frame","frame":{"n":3}}\n{"type":"ping"}\n')
         setTimeout(() => {
-          res.end('{"type":"frame","frame":{"n":4}}') // no trailing newline
+          res.end('{"type":"frame","frame":{"n":4}}')
         }, 20)
       }, 20)
     }, 20)
@@ -863,7 +842,7 @@ test('stream: an error line throws its code and message as a RelayError', async 
 
 test('stream: a refusal (403 not-shared shape) throws at the first pull and keeps the state', async () => {
   const relay = await startFakeRelay()
-  relay.scenario.stream = undefined // the default answers 403 forbidden-method
+  relay.scenario.stream = undefined
   try {
     const { client } = makeClient(relay.port)
     await client.connect()
@@ -875,8 +854,6 @@ test('stream: a refusal (403 not-shared shape) throws at the first pull and keep
     assert.equal(client.state, 'online', 'a per-call refusal does not move the state')
   } finally { await relay.stop() }
 })
-
-// ---- openStream: lifecycle ------------------------------------------------------
 
 test('stream: silence beyond the idle timeout aborts the request and reports offline', async () => {
   const relay = await startFakeRelay()
@@ -934,7 +911,7 @@ test('stream: a caller abort ends the iteration normally and closes the request'
     res.writeHead(200, { 'content-type': 'application/x-ndjson' })
     res.write('{"type":"frame","frame":{"n":1}}\n')
     const timer = setInterval(() => { try { res.write('{"type":"ping"}\n') } catch { clearInterval(timer) } }, 30)
-    res.on('close', () => { clearInterval(timer); try { res.destroy() } catch { /* gone */ } })
+    res.on('close', () => { clearInterval(timer); try { res.destroy() } catch {} })
   }
   try {
     const { client } = makeClient(relay.port)
@@ -956,7 +933,7 @@ test('stream: breaking out of for-await aborts the underlying request', async ()
     res.writeHead(200, { 'content-type': 'application/x-ndjson' })
     res.write('{"type":"frame","frame":{"n":1}}\n')
     const timer = setInterval(() => { try { res.write('{"type":"ping"}\n') } catch { clearInterval(timer) } }, 30)
-    res.on('close', () => { clearInterval(timer); try { res.destroy() } catch { /* gone */ } })
+    res.on('close', () => { clearInterval(timer); try { res.destroy() } catch {} })
   }
   try {
     const { client } = makeClient(relay.port)
@@ -971,8 +948,6 @@ test('stream: breaking out of for-await aborts the underlying request', async ()
   } finally { await relay.stop() }
 })
 
-// ---- dispatcher-managed headers -------------------------------------------------
-//
 // DSH's process replaces the global fetch dispatcher with its own undici,
 // and that undici REJECTS a request carrying a hand-set content-length
 // (fetch failed / UND_ERR_INVALID_ARG). The client therefore ships only
@@ -1024,8 +999,6 @@ test('request headers stay dispatcher-safe: no content-length or connection-mana
   ])
 })
 
-// ---- T43: the automatic reconnect ladder ---------------------------------------
-//
 // The whole ladder runs on an INJECTED clock: no real waiting, every wait is
 // asserted as the exact nextRetryAt timestamp the machinery arms. The
 // handshake scenario answers 502 (the reverse-proxy-down shape) to keep the
@@ -1074,7 +1047,6 @@ test('T43: the ladder walks 1/2/5/10/30/30s and resets to 1s after a success', a
   relay.scenario.handshake = OFFLINE_502
   const { client } = makeClient(relay.port, { clock })
   try {
-    // The FIRST failure arms the first step.
     await assert.rejects(() => client.connect(), (error) => error.code === 'offline')
     assert.equal(client.state, 'offline')
     assert.equal(client.nextRetryAt, clock.now() + 1000)
@@ -1083,8 +1055,6 @@ test('T43: the ladder walks 1/2/5/10/30/30s and resets to 1s after a success', a
     const steps = [1000, 2000, 5000, 10000, 30000, 30000]
     for (const [index, step] of steps.entries()) {
       clock.advance(step)
-      // The fired attempt runs a real round-trip; wait for its failure to
-      // have armed the next wait.
       await waitFor(() => clock.pending === 1 && client.state === 'offline', 3000)
       const next = steps[index + 1]
       if (next !== undefined) {
@@ -1104,7 +1074,6 @@ test('T43: the ladder walks 1/2/5/10/30/30s and resets to 1s after a success', a
     assert.equal(client.lastError, undefined)
     assert.equal(clock.pending, 0)
 
-    // A failure after a success starts over at the FIRST step.
     relay.scenario.handshake = OFFLINE_502
     await assert.rejects(() => client.connect(), (error) => error.code === 'offline')
     assert.equal(client.nextRetryAt, clock.now() + 1000, 'the ladder reset — the first wait is 1s again')
@@ -1117,11 +1086,11 @@ test('T43: the jitter adds 0–20% to each wait', async () => {
   relay.scenario.handshake = OFFLINE_502
   const { client } = makeClient(relay.port, { clock })
   try {
-    clock.setRandom(1) // the boundary: exactly +20%
+    clock.setRandom(1)
     await assert.rejects(() => client.connect())
     assert.equal(client.nextRetryAt, clock.now() + 1200, '1000 ms + 20%')
 
-    clock.setRandom(0.5) // +10%
+    clock.setRandom(0.5)
     clock.advance(1200)
     await waitFor(() => clock.pending === 1 && client.state === 'offline', 3000)
     assert.equal(client.nextRetryAt, clock.now() + 2200, '2000 ms + 10%')
@@ -1131,7 +1100,6 @@ test('T43: the jitter adds 0–20% to each wait', async () => {
 test('T43-fix: revoked cancels an ARMED ladder — the wall lands mid-retry, the timer dies', async () => {
   const relay = await startFakeRelay()
   const clock = fakeClock()
-  // First the client is merely offline WITH a retry armed...
   relay.scenario.handshake = OFFLINE_502
   const { client } = makeClient(relay.port, { clock })
   try {
@@ -1208,7 +1176,6 @@ test('T43: changed credentials cancel the wait and dial the new values at once',
     await assert.rejects(() => client.connect())
     assert.equal(clock.pending, 1)
 
-    // The same credentials are a no-op: the wait stays armed, nothing dials.
     client.credentialsChanged()
     assert.equal(clock.pending, 1)
     assert.equal(handshakeHits(relay), 1)
@@ -1275,7 +1242,6 @@ test('T43: the retry readout never carries credential material', async () => {
     const readout = JSON.stringify({ state: client.state, nextRetryAt: client.nextRetryAt, lastError: client.lastError })
     assert.equal(readout.includes('tok-1'), false, 'no token in the readout')
     assert.equal(readout.includes('127.0.0.1'), false, 'no URL in the readout')
-    // Same after the timer walked and the transport error was recorded.
     setUrl(`http://127.0.0.1:${reset.port}`)
     client.credentialsChanged()
     await waitFor(() => clock.pending === 1, 3000)
@@ -1287,8 +1253,6 @@ test('T43: the retry readout never carries credential material', async () => {
     await relay.stop()
   }
 })
-
-// ---- T43-fix: sanitization, in-flight credentials, concurrent joins ------------
 
 test('T43-fix: a server "code" outside the diagnostics vocabulary reads unexpected', async () => {
   const relay = await startFakeRelay()
@@ -1324,7 +1288,7 @@ test('T43-fix: credentialsChanged during an in-flight connect follows up ONCE wi
     let release = () => {}
     relay.scenario.handshake = (req, res) => {
       release = () => sendJson(res, 200, { ok: true, relayProtocol: 1, serverId: 'abcd1234', serverName: '补连', dshVersion: 'v', fingerprints: {} })
-      return undefined // answered by release()
+      return undefined
     }
     const first = client.connect()
     await waitFor(() => relay.seen.length === 1)
@@ -1380,8 +1344,6 @@ test('T43-fix: concurrent connects while a retry is armed join into ONE handshak
   } finally { await relay.stop() }
 })
 
-// ---- #56: a joiner's failure must re-arm the ladder -----------------------------
-//
 // The killer timeline: a fired retry's connect() JOINED an in-flight
 // handshake (the connectInFlight dedupe), and a concurrent business
 // request's transport failure moved the state back to 'offline' while that
@@ -1409,8 +1371,8 @@ test('#56: a retry that joined an in-flight handshake re-arms the ladder when it
     // T1 fires: the handshake STALLS on the wire, state 'connecting'.
     let killStalled = () => {}
     relay.scenario.handshake = (req, res) => {
-      killStalled = () => { try { res.destroy() } catch { /* gone */ } }
-      return undefined // never answers on its own
+      killStalled = () => { try { res.destroy() } catch {} }
+      return undefined
     }
     setUrl(`http://127.0.0.1:${relay.port}`)
     clock.advance(1000)
@@ -1465,7 +1427,7 @@ test('#56: a manual reconnect that joined an in-flight handshake re-arms the lad
     await assert.rejects(() => client.invoke('session', 'page', {}), (error) => error.code === 'offline')
     let killStalled = () => {}
     relay.scenario.handshake = (req, res) => {
-      killStalled = () => { try { res.destroy() } catch { /* gone */ } }
+      killStalled = () => { try { res.destroy() } catch {} }
       return undefined
     }
     setUrl(`http://127.0.0.1:${relay.port}`)
@@ -1491,8 +1453,6 @@ test('#56: a manual reconnect that joined an in-flight handshake re-arms the lad
     await relay.stop()
   }
 })
-
-// ---- interface compatibility (T42) --------------------------------------------
 
 test('compat: matching fingerprints compare identical; differing groups are named', async () => {
   const relay = await startFakeRelay()
@@ -1559,7 +1519,6 @@ test('compat: a verdict change rides the next handshake\u2019s state notificatio
 test('compat: unpairing and revocation clear the verdict (T42-fix)', async () => {
   const relay = await startFakeRelay()
   try {
-    // Unpair path: a stored verdict, then the credentials vanish.
     const holder = makeClient(relay.port, { computeOwnFingerprints: () => ({ algo: 'sha256' }) })
     await holder.client.connect()
     assert.deepEqual(holder.client.compat?.identical, ['algo'])
@@ -1601,8 +1560,6 @@ test('compat: a credential change clears the verdict even while online (T23b2-fi
     assert.deepEqual(client.compat?.identical, ['algo'], 'the new handshake earned a fresh verdict')
   } finally { await relay.stop() }
 })
-
-// ---- T34: unshare + the structured error reason ------------------------------------
 
 test('T34 unshare: the original sessionId rides POST relay/v1/unshare with the bearer token; success resolves', async () => {
   const relay = await startFakeRelay()
@@ -1664,8 +1621,6 @@ test('T34 stream: the error line carries the structured reason on RelayError (an
     assert.equal(junk.error.reason, undefined, 'a non-string reason is dropped')
   } finally { await relay.stop() }
 })
-
-// ---- T59: the device-name sync -----------------------------------------------
 
 test('T59 handshake: the server\'s record of this device rides the reply when sent', async () => {
   const relay = await startFakeRelay()
@@ -1893,7 +1848,6 @@ test('PB-2-fix: an UNCHANGED plugins table refreshes silently — no notify, sam
       plugins: { 'some-panel': { version: '1.0.0', digest: 'digest-a', serverScopeConsent: false } },
     }]
     await client.connect()
-    // Counted AFTER connect: only refresh-driven wakes interest this test.
     let notifications = 0
     client.subscribe(() => { notifications += 1 })
     const tableBefore = client.handshakeInfo.plugins
@@ -1925,8 +1879,6 @@ test('PB-2-fix: an UNCHANGED plugins table refreshes silently — no notify, sam
     assert.equal(client.handshakeInfo.plugins['some-panel'].serverScopeConsent, true)
   } finally { await relay.stop() }
 })
-
-// ---- T59-fix: the follow-race hardening ---------------------------------------
 
 test('T59-fix: volatileUpdateTouchesServerName picks the device field out of the announcement', () => {
   assert.equal(volatileUpdateTouchesServerName([['idleHours'], ['lang']]), false, 'an unrelated knob never queues a push')
@@ -2048,8 +2000,6 @@ test('T59-fix: refreshInfo moves ONLY the two names — serverId, version and fi
   } finally { await relay.stop() }
 })
 
-// ---- T59-fix2: the two missed endings of a rename push ------------------------
-
 test('T59-fix2: a FAILED push with the link still up retries on the refresh cadence', async () => {
   const clock = fakeClock()
   const relay = await startFakeRelay()
@@ -2117,8 +2067,6 @@ test('T59-fix2: a push whose connection dies MID-FLIGHT re-queues instead of dro
   } finally { await relay.stop() }
 })
 
-// ---- TA-1: openStream duplex uplink (terminal/attach, DSH 0.2.2+) -----------------
-
 /** A test-side uplink source shaped like the host's UplinkInbox: push() feeds
  * frames, end() finishes it, `returned` records a return() call — the pump's
  * release discipline is observable. The waiter is a SINGLE-SHOT handoff: one
@@ -2175,7 +2123,7 @@ test('TA-1 uplink: early frames survive, in-flight frames batch, seq counts 1,2,
     res.write(JSON.stringify({ type: 'uplink', streamId: 'srv-stream-1' }) + '\n')
     res.write(JSON.stringify({ type: 'frame', frame: { type: 'snapshot' } }) + '\n')
     const timer = setInterval(() => { try { res.write('{"type":"ping"}\n') } catch { clearInterval(timer) } }, 30)
-    res.on('close', () => { clearInterval(timer); try { res.destroy() } catch { /* gone */ } })
+    res.on('close', () => { clearInterval(timer); try { res.destroy() } catch {} })
   }
   // The FIRST uplink post stalls 150ms in flight — the batching window.
   let firstUplink = true
@@ -2183,14 +2131,14 @@ test('TA-1 uplink: early frames survive, in-flight frames batch, seq counts 1,2,
     if (firstUplink) {
       firstUplink = false
       setTimeout(() => { if (!res.destroyed) sendJson(res, 200, { ok: true }) }, 150)
-      return undefined // answered asynchronously
+      return undefined
     }
     if (body && body.end === true) {
       // The end accepted → the server detaches the terminal: the downstream
       // gets its end line, and the pump's release discipline is observable.
       setTimeout(() => {
         if (!res.destroyed) sendJson(res, 200, { ok: true })
-        try { downstreamRes.end('{"type":"end"}\n') } catch { /* gone */ }
+        try { downstreamRes.end('{"type":"end"}\n') } catch {}
       }, 10)
       return undefined
     }
@@ -2249,7 +2197,7 @@ test('TA-1 uplink: a refused uplink post surfaces its code to the stream consume
     res.writeHead(200, { 'content-type': 'application/x-ndjson' })
     res.write(JSON.stringify({ type: 'uplink', streamId: 'srv-stream-2' }) + '\n')
     const timer = setInterval(() => { try { res.write('{"type":"ping"}\n') } catch { clearInterval(timer) } }, 30)
-    res.on('close', () => { clearInterval(timer); try { res.destroy() } catch { /* gone */ } })
+    res.on('close', () => { clearInterval(timer); try { res.destroy() } catch {} })
   }
   relay.scenario.streamUplink = () => [409, { ok: false, error: { code: 'out-of-order' } }]
   try {
@@ -2417,13 +2365,11 @@ test('pluginTunnelOpen: caller abort before headers throws RelayError(aborted) w
     assert.equal(client.state, 'online', 'caller abort on session switch must NOT mark RelayClient offline')
     assert.deepEqual(states, [])
   } finally {
-    for (const s of stalledReqs) { try { s.res.destroy() } catch { /* ignore */ } }
+    for (const s of stalledReqs) { try { s.res.destroy() } catch {} }
     virtualServer.closeAllConnections()
     await new Promise((r) => virtualServer.close(r))
   }
 })
-
-// ---- network-restore fast path & health probe (merged from relay-network-restore.test.cjs) ----
 
 function startFakePingRelay(options = {}) {
   const state = {
@@ -2574,8 +2520,6 @@ test('networkRestored: the anti-storm gap refuses an immediate second hint', asy
   }
 })
 
-// ---- T1 (relay-line-gzip): O(N) byte line splitting & negotiated gzip ------
-
 test('T1 streamLines: O(N) byte splitting decodes >2 MiB snapshot in 1100 B chunks with cross-chunk UTF-8 and CRLF', async () => {
   const repeated = '中文片段🔥-abcdefghijklmnopqrstuvwxyz0123456789-'
   const bigText = repeated.repeat(Math.ceil((2.2 * 1024 * 1024) / Buffer.byteLength(repeated, 'utf8')))
@@ -2628,7 +2572,7 @@ test('T1 streamLines: O(N) byte splitting decodes >2 MiB snapshot in 1100 B chun
 
 test('T1 streamLines: line exceeding 64 MiB aborts stream with RelayError(line-too-large) without marking offline', async () => {
   const MAX_LINE = 64 * 1024 * 1024
-  const oneMiB = Buffer.alloc(1024 * 1024, 0x61) // 'a', no newline
+  const oneMiB = Buffer.alloc(1024 * 1024, 0x61)
   const fetchImpl = async (url) => {
     const pathname = new URL(String(url)).pathname
     if (pathname.endsWith('/v1/handshake')) {
@@ -2644,7 +2588,7 @@ test('T1 streamLines: line exceeding 64 MiB aborts stream with RelayError(line-t
           controller.enqueue(oneMiB)
           sent += oneMiB.byteLength
         } else {
-          controller.enqueue(Buffer.from('b')) // 64 MiB + 1 byte without newline
+          controller.enqueue(Buffer.from('b'))
           controller.close()
         }
       },
@@ -2673,7 +2617,6 @@ test('T1 invoke: sends x-zr-accept-encoding: gzip, gunzips response, and rejects
   const largeValue = { items: Array.from({ length: 200 }, (_, i) => ({ id: i, text: 'payload-'.repeat(8) })) }
   const plainJson = JSON.stringify({ ok: true, value: largeValue })
   const gzipped = zlib.gzipSync(Buffer.from(plainJson, 'utf8'), { level: 1 })
-  // 65 MiB of zeros compresses to ~65 KiB: gzip bomb exceeding 64 MiB maxOutputLength
   const bombGz = zlib.gzipSync(Buffer.alloc(65 * 1024 * 1024, 0x78), { level: 1 })
 
   let mode = 'valid-gz'
@@ -2753,7 +2696,6 @@ test('T1 streamLines: decodes {"type":"gz","b64":"..."} lines and rejects corrup
   })
   await client.connect()
 
-  // Valid gz + plain + trailing gz without newline
   streamBody = [
     JSON.stringify({ type: 'gz', b64: gzB64 }),
     JSON.stringify({ type: 'frame', frame: { type: 'event', seq: 5 } }),
@@ -2763,22 +2705,18 @@ test('T1 streamLines: decodes {"type":"gz","b64":"..."} lines and rejects corrup
   assert.equal(ok.error, undefined)
   assert.deepEqual(ok.frames, [bigFrame, { type: 'event', seq: 5 }, { type: 'event', seq: 9 }])
 
-  // Corrupt gz frame must fail stream with RelayError, not silently skip or flip offline
   streamBody = JSON.stringify({ type: 'gz', b64: Buffer.from('corrupt').toString('base64') }) + '\n'
   const corrupt = await collect(client.openStream('session', 'follow', {}))
   assert.ok(corrupt.error instanceof RelayError)
   assert.ok(corrupt.error.code === 'bad-response' || corrupt.error.code === 'internal')
   assert.equal(client.state, 'online')
 
-  // Gzip bomb (> 64 MiB) must fail stream with RelayError, not flip offline
   streamBody = JSON.stringify({ type: 'gz', b64: bombB64 }) + '\n'
   const bomb = await collect(client.openStream('session', 'follow', {}))
   assert.ok(bomb.error instanceof RelayError)
   assert.ok(bomb.error.code === 'bad-response' || bomb.error.code === 'internal')
   assert.equal(client.state, 'online')
 })
-
-// ---- T3 (relay-snapshot-delta): fetchSessionSnapshot & knownCursor ----------
 
 test('T3 client: openStream forwards knownCursor and fetchSessionSnapshot handles gzip, 404 downgrade/reset, and 403', async () => {
   const seen = []
@@ -2825,12 +2763,10 @@ test('T3 client: openStream forwards knownCursor and fetchSessionSnapshot handle
   })
   await client.connect()
 
-  // 1. openStream forwards valid knownCursor
   await collect(client.openStream('session', 'follow', { request: { address: { kind: 'session', sessionId: 's-1' } } }, undefined, { knownCursor: 42 }))
   const streamCall = seen.find((s) => s.pathname.endsWith('/v1/stream'))
   assert.equal(streamCall.body.knownCursor, 42)
 
-  // 2. fetchSessionSnapshot receives gzipped full snapshot
   const resFull = await client.fetchSessionSnapshot({ address: { kind: 'session', sessionId: 's-1' } })
   assert.equal(resFull.ok, true)
   assert.equal(resFull.mode, 'full')
@@ -2838,12 +2774,10 @@ test('T3 client: openStream forwards knownCursor and fetchSessionSnapshot handle
   const snapCall = seen.filter((s) => s.pathname.endsWith('/v1/session-snapshot')).at(-1)
   assert.equal(snapCall.headers['x-zr-accept-encoding'], 'gzip')
 
-  // 3. 403 not-shared throws RelayError('not-shared') without marking offline
   snapStatus = 403
   await assert.rejects(() => client.fetchSessionSnapshot({ address: { kind: 'session', sessionId: 's-1' } }), (e) => e instanceof RelayError && e.code === 'not-shared')
   assert.equal(client.state, 'online')
 
-  // 4. 404 remembers unsupported and short-circuits subsequent calls without hitting wire; resets on connect() / credentialsChanged()
   snapStatus = 404
   const countBefore404 = seen.length
   const res404 = await client.fetchSessionSnapshot({ address: { kind: 'session', sessionId: 's-1' } })
@@ -2855,7 +2789,6 @@ test('T3 client: openStream forwards knownCursor and fetchSessionSnapshot handle
   assert.deepEqual(resCachedUnsupported, { ok: false, reason: 'unsupported' })
   assert.equal(seen.length, countBefore404 + 1, 'cached unsupported short-circuits without network RTT')
 
-  // Re-connect resets snapshotUnsupported
   snapStatus = 200
   snapMode = 'unchanged'
   await client.connect()
@@ -2864,7 +2797,6 @@ test('T3 client: openStream forwards knownCursor and fetchSessionSnapshot handle
   assert.equal(resAfterReconnect.mode, 'unchanged')
   assert.equal(resAfterReconnect.cursor, 42)
 
-  // credentialsChanged also resets snapshotUnsupported
   snapStatus = 404
   await client.fetchSessionSnapshot({ address: { kind: 'session', sessionId: 's-1' } })
   token = 'tok-b'
@@ -2877,7 +2809,6 @@ test('T3 client: openStream forwards knownCursor and fetchSessionSnapshot handle
 })
 
 test('T3 openStream: firstFrameTimeoutMs aborts ping-only streams without renewal and disarms once first semantic frame arrives', { timeout: 1000 }, async (t) => {
-  // 1. Ping-only stream (including info pings with serverName) must NOT renew firstFrameTimer.
   {
     let aborted = false
     let interval
@@ -2918,7 +2849,6 @@ test('T3 openStream: firstFrameTimeoutMs aborts ping-only streams without renewa
     assert.equal(client.state, 'offline')
   }
 
-  // 2. Receiving first semantic frame disarms firstFrameTimer so long silence with ping stays alive past firstFrameTimeoutMs.
   {
     const client = createRelayClient({
       getServerUrl: () => 'http://127.0.0.1:1',
@@ -3104,23 +3034,18 @@ test('T4 peerRecoveryMarginMs: covers all 8 additional paths while probeHealth k
   })
   t.after(() => client.stop())
 
-  // 1. connect()
   const handshake = await client.connect()
   assert.equal(handshake.serverId, 'abcd1234')
   assert.equal(client.state, 'online')
 
-  // 2. postEventResult()
   assert.deepEqual(await client.postEventResult('evt-1', { approved: true }), { ok: true })
 
-  // 3. unshare()
   await client.unshare('sess-1')
 
-  // 4. http()
   const httpRes = await client.http('/api/test', 'a=1')
   assert.equal(httpRes.status, 200)
   assert.equal(httpRes.body, '{"ok":true}')
 
-  // 5. pluginRequest() (bodyless and with body)
   const pluginGet = await client.pluginRequest({ plugin: 'p', version: '1.0.0', digest: 'd', path: '/p', query: '' })
   assert.equal(pluginGet.status, 200)
   assert.equal(await pluginGet.text(), '{"plugin":true}')
@@ -3137,7 +3062,6 @@ test('T4 peerRecoveryMarginMs: covers all 8 additional paths while probeHealth k
   assert.equal(pluginPost.status, 200)
   await pluginPost.text()
 
-  // 6. pluginTunnelOpen()
   const opened = await client.pluginTunnelOpen({
     plugin: 'p',
     version: '1.0.0',
@@ -3149,7 +3073,6 @@ test('T4 peerRecoveryMarginMs: covers all 8 additional paths while probeHealth k
   assert.equal(opened.tunnel, 'tun-t4')
   for await (const _chunk of opened.frames) { /* drain */ }
 
-  // 7. pluginTunnelSend()
   await client.pluginTunnelSend('tun-t4', 0, Buffer.from('hello'))
 
   // 8. streamLines() uplink (stream stays open until uplink completes 110ms delayed POST)
@@ -3163,7 +3086,6 @@ test('T4 peerRecoveryMarginMs: covers all 8 additional paths while probeHealth k
   assert.ok(uplinkCompleted >= 1, `expected uplink POST to complete before stream ended, got ${uplinkCompleted}`)
   assert.deepEqual(streamOut, [{ n: 1 }])
 
-  // 8b. Control: without peerRecoveryMarginMs, streamLines() uplink times out at 60ms < 110ms
   uplinkCompleted = 0
   finishStream = undefined
   const noMarginFetch = makeFetch()
@@ -3258,7 +3180,6 @@ test('Task 2: invoke scales at 10s/MiB and body-read timeout with timeoutSetsOff
           }, { once: true })
         })
       }
-      // mode === 'stalled-body': headers arrive immediately with small Content-Length, body never finishes
       const body = new ReadableStream({
         start(controller) {
           controller.enqueue(Buffer.from('{"ok":'))
@@ -3519,14 +3440,12 @@ test('Slice 2: relay-client negotiates x-zr-binary-envelope=1 for binary methods
   t.after(() => client.stop())
   await client.connect()
 
-  // 1. Binary method sends x-zr-binary-envelope: 1 and decodes binary-envelope to Uint8Array
   const binOut = await client.invoke('workspaceFiles', 'readBytes', { workspaceFileScopeId: 's1', path: 'a.png' })
   assert.equal(capturedHeaders[0].headers[BINARY_ENVELOPE_REQUEST_HEADER], '1')
   assert.ok(binOut.data instanceof Uint8Array)
   assert.deepEqual(Array.from(binOut.data), Array.from(sampleBytes))
   assert.equal(binOut.mimeType, 'image/png')
 
-  // 2. Non-binary method does NOT send x-zr-binary-envelope: 1
   mode = 'legacy'
   await client.invoke('session', 'page', { id: 's1' })
   assert.equal(capturedHeaders[1].headers[BINARY_ENVELOPE_REQUEST_HEADER], undefined)
@@ -3582,13 +3501,11 @@ test('Slice 3: relay-client PreviewCache sends x-zr-if-version, reuses cached by
   t.after(() => client.stop())
   await client.connect()
 
-  // 1. First read: cache miss -> full transfer, caches under version='ver-1'
   const r1 = await client.invoke('workspaceFiles', 'readBytes', { workspaceFileScopeId: 's1', path: 'pic.png' })
   assert.equal(seenIfVersions[0], undefined)
   assert.equal(fullTransfers, 1)
   assert.deepEqual(Array.from(r1.data), Array.from(bytesV1))
 
-  // 2. Second read with different key order: sends x-zr-if-version='ver-1', gets notModified, returns cached copy
   const r2 = await client.invoke('workspaceFiles', 'readBytes', { path: 'pic.png', workspaceFileScopeId: 's1' })
   assert.equal(seenIfVersions[1], 'ver-1')
   assert.equal(fullTransfers, 1, 'notModified avoided redundant payload transfer')
@@ -3596,20 +3513,17 @@ test('Slice 3: relay-client PreviewCache sends x-zr-if-version, reuses cached by
   // Mutating r2 must not poison cache
   r2.data[0] = 77
 
-  // 3. Host file changes to ver-2 -> full transfer, cache updates
   serverVersion = 'ver-2'
   const r3 = await client.invoke('workspaceFiles', 'readBytes', { workspaceFileScopeId: 's1', path: 'pic.png' })
   assert.equal(seenIfVersions[2], 'ver-1')
   assert.equal(fullTransfers, 2)
   assert.deepEqual(Array.from(r3.data), Array.from(bytesV2))
 
-  // 4. Fourth read sends ver-2 and hits cache again
   const r4 = await client.invoke('workspaceFiles', 'readBytes', { workspaceFileScopeId: 's1', path: 'pic.png' })
   assert.equal(seenIfVersions[3], 'ver-2')
   assert.equal(fullTransfers, 2)
   assert.deepEqual(Array.from(r4.data), Array.from(bytesV2))
 
-  // 5. Credential change clears PreviewCache -> next call omits x-zr-if-version
   token = 'tok-b'
   client.credentialsChanged()
   await client.connect()
@@ -3617,7 +3531,6 @@ test('Slice 3: relay-client PreviewCache sends x-zr-if-version, reuses cached by
   assert.equal(seenIfVersions[4], undefined, 'credentialsChanged cleared PreviewCache')
   assert.equal(fullTransfers, 3)
 
-  // 6. stop() clears PreviewCache
   client.stop()
   await client.invoke('workspaceFiles', 'readBytes', { workspaceFileScopeId: 's1', path: 'pic.png' })
   assert.equal(seenIfVersions[5], undefined, 'stop() cleared PreviewCache')

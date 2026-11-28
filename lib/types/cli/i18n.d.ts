@@ -12,7 +12,6 @@
  */
 export type CliLang = 'zh' | 'en';
 export type CliTranslator = ((key: string, params?: Record<string, string | number>) => string) & {
-    /** The language's raw table, for tests and for key inventory checks. */
     readonly keys: Readonly<Record<string, string>>;
 };
 /**

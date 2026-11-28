@@ -21,10 +21,7 @@
  * session headers, and the tracker touches every ancestor along the chain.
  */
 import type { ShareStore } from './share-store.js';
-/** What `createActivityTracker` hands back: one call per session event. */
 export interface ActivityTracker {
-    /** Report one session event. No-op for unshared sessions (share-store
-     * ignores strangers) and for the `session/end-seed` marker. */
     onEvent(sessionId: string, eventType: string): void;
 }
 /** Map one DSH session event onto the shared table's clock rules. `parentOf`
@@ -44,14 +41,8 @@ export interface ObservableSession {
         parentSession?: unknown;
     } | undefined;
 }
-/** Remembers which sessions are subagents of which, as reported by
- * {@link ParentIndex.observe}. */
 export interface ParentIndex {
-    /** Record one session's parent link when it IS a subagent; every other
-     * shape (top-level sessions, id-less or header-less stubs, undefined) is
-     * a no-op. */
     observe(session: ObservableSession | undefined): void;
-    /** The recorded parent of `id`, or undefined when unknown. */
     parentOf(id: string): string | undefined;
 }
 /**
@@ -90,15 +81,9 @@ export declare function seedParentIndexFromSnapshots(index: ParentIndex, snapsho
 type StartInterval = (callback: () => void, ms: number) => unknown;
 type ClearInterval = (handle: unknown) => void;
 export interface SweeperOptions {
-    /** The shared table to sweep. */
     store: ShareStore;
-    /** Read fresh before EVERY sweep: `idleHours` is a volatile row setting
-     * that can change without a restart, so it is never snapshotted here. */
     getIdleHours: () => number;
-    /** Sweep cadence in ms. Default 60_000 — a minute late is fine for a
-     * threshold measured in hours. */
     intervalMs?: number;
-    /** Injectable timer halves (tests drive ticks by hand). */
     setIntervalImpl?: StartInterval;
     clearIntervalImpl?: ClearInterval;
 }

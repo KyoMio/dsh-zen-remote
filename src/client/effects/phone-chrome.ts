@@ -158,7 +158,7 @@ export function installViewportHeal(ctx: ClientContext): void {
       const scrollTop = scroller?.scrollTop ?? 0
       const previous = frame.style.display
       frame.style.display = 'none'
-      void frame.offsetHeight /* forces the synchronous reflow that re-measures */
+      void frame.offsetHeight
       frame.style.display = previous
       if (scroller !== null) scroller.scrollTop = scrollTop
       strikes[kind] = ceiling() - window.innerHeight > 4 ? strikes[kind] + 1 : 0

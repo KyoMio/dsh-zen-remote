@@ -23,20 +23,15 @@
 
 import { hostOf } from '../config.js'
 
-/** The default environment variable the Cloudflare token rides in on. */
 export const CF_TOKEN_ENV_DEFAULT = 'CF_API_TOKEN'
 
 export interface CaddyfileInput {
-  /** Public ingress domain, bare hostname (validated like the row field). */
   domain: unknown
-  /** HTTPS port the managed Caddy listens on. [1, 65535]. */
   httpsPort: unknown
   /** The gateway's ACTUAL listening port — the caller reads it from the
    * running gateway, never the configured one (it may have retried). */
   gatewayPort: unknown
-  /** Caddy storage directory (certificates + ACME account). */
   storageDir: unknown
-  /** Environment variable name the Cloudflare token arrives in. */
   cfTokenEnvName?: unknown
 }
 
@@ -44,7 +39,6 @@ export type CaddyfileResult =
   | { ok: true; caddyfile: string; domain: string; httpsPort: number; gatewayPort: number }
   | { ok: false; error: 'bad-domain' | 'bad-https-port' | 'bad-gateway-port' | 'bad-storage' | 'bad-token-env' }
 
-/** Integers in [1, 65535] only. */
 function portOf(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 65535 ? value : undefined
 }
@@ -59,13 +53,8 @@ function storageDirOf(value: unknown): string | undefined {
   return value
 }
 
-/** Env names: POSIX uppercase convention, strictly. */
 const ENV_NAME_PATTERN = /^[A-Z_][A-Z0-9_]*$/
 
-/**
- * Build the complete Caddyfile for the managed Caddy. Refuses (typed)
- * instead of throwing so the caller can map each refusal to a form error.
- */
 export function generateCaddyfile(input: CaddyfileInput): CaddyfileResult {
   const domain = hostOf(input.domain)
   if (domain === undefined) return { ok: false, error: 'bad-domain' }

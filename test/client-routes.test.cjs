@@ -61,8 +61,6 @@ test('a successful claim forwards {code, name} and returns the token plus the no
   }
 })
 
-// ---- T17-cl: no hand-set transport headers on the outbound fetches ----------
-
 test('T17-cl: the claim fetch hands fetchImpl no content-length (nor host/connection/transfer-encoding)', async () => {
   // DSH's dsh-http-proxy replaces the global fetch dispatcher with its
   // bundled undici 8.x, which REFUSES a fetch carrying a hand-set
@@ -95,7 +93,6 @@ test('T17-cl: the claim fetch hands fetchImpl no content-length (nor host/connec
     await closeServer(server)
   }
 })
-
 
 test('claim failures classify in place: role mismatch (message kept), bad code, lockout', async () => {
   const row = makeRow()
@@ -250,8 +247,6 @@ test('a bad claim body is refused locally: not JSON, not an object, oversized', 
   }
 })
 
-// ---- status ------------------------------------------------------------------
-
 test('status: no token in the row means unpaired and probes nothing', async () => {
   const { server, port } = await startClientServer(makeRow({ deviceToken: '' }))
   try {
@@ -404,7 +399,6 @@ test('T16-fix: a bug answers a bare 500 internal without echoing a message', asy
     assert.equal(body.error.code, 'internal')
     assert.equal(body.error.message, undefined, 'internal error text never reaches the browser')
     assert.equal(res.body.includes('boom'), false)
-    // The known refusals still carry their message.
     const bad = await request(port, { method: 'POST', path: routes.CLIENT_CLAIM_ROUTE, headers: sameOrigin(port), body: 'not json' })
     assert.equal(bad.status, 400)
     assert.equal(JSON.parse(bad.body).error.code, 'bad-request')
@@ -448,7 +442,6 @@ test('status reads the volatile row PER REQUEST: a re-pair without re-apply is v
     await reset.close()
   }
 })
-
 
 test('T23a-fix status: an online relay over UNCHANGED credentials answers state + serverName and never probes', async () => {
   const row = makeRow()
@@ -573,8 +566,6 @@ test('T23a-fix status: live-connect failures map — relay-unauthorized is unexp
   }
 })
 
-// ---- T43: the diagnostics readout + the reconnect route ----------------------
-
 test('T43 status: a failed live connect carries nextRetryAt + lastError, never the token', async () => {
   const TOKEN = 'super-secret-token-value'
   const row = makeRow({ deviceToken: TOKEN })
@@ -595,7 +586,6 @@ test('T43 status: a failed live connect carries nextRetryAt + lastError, never t
     await closeServer(failServer.server)
   }
 
-  // An online verdict carries neither field.
   const online = fakeRelay({
     state: 'online',
     handshakeInfo: INFO('在线'),
@@ -737,8 +727,6 @@ test('T23a-fix probe: a 401 relay-unauthorized classifies as unexpected — only
   }
 })
 
-// ---- T23a-fix2 ----------------------------------------------------------------
-
 test('T23a-fix2 status: a second status during an unsettled connect joins it — one connect, both answer online', async () => {
   const row = makeRow()
   const relay = fakeRelay({
@@ -814,8 +802,6 @@ test('an injected fetch sees the exact probe request: bearer header, ping path, 
     await closeServer(server)
   }
 })
-
-// ---- T42: the compat diagnostics ----------------------------------------------
 
 const { createRelayClient } = require('../lib/relay-client.js')
 
@@ -916,8 +902,6 @@ test('T42 status: the interceptor\u2019s incompatible calls flow into compat', a
   } finally { await closeServer(server) }
 })
 
-// ---- T34: remote-status + client/unshare -----------------------------------------
-
 const T34_SERVER_ID = 'abcd1234'
 const T34_VIRTUAL = toVirtual(T34_SERVER_ID, 'session-a')
 
@@ -990,8 +974,6 @@ test('T34 remote-status: no relay client reads unpaired; an offline relay reads 
     assert.equal(body.versionMismatch, false, 'no compat verdict — no mismatch claim')
   } finally { await closeServer(second.server) }
 })
-
-// ---- PB-2: the plugin bridge fields on the two status routes ------------------
 
 test('PB-2 status: pluginBridge rides EVERY answer and is computed live per request', async () => {
   const row = makeRow()
@@ -1138,8 +1120,6 @@ test('T41a-fix2 remoteStatusOnly: the host mount serves remote-status alone — 
     assert.equal(refused.status, 401, 'admit still runs before the route gate')
   } finally { await closeServer(unadmitted.server) }
 
-  // Every other route under the prefix answers the unknown-path 404 — the
-  // claim surface in particular must not exist on a host.
   const second = await startClientServer(row, { remoteStatusOnly: true })
   try {
     for (const [method, route, body] of [
@@ -1154,8 +1134,6 @@ test('T41a-fix2 remoteStatusOnly: the host mount serves remote-status alone — 
     }
   } finally { await closeServer(second.server) }
 })
-
-// ---- T41b: the plain-HTTP relay route (client/http/<route>) --------------------
 
 /** A virtual id shaped for the fake relay's server id (INFO's abcd1234). */
 const VIRTUAL = 'zr~abcd1234~session-1'
@@ -1278,7 +1256,6 @@ test('T41b-fix http: only application/json keeps its content type; anything else
   } finally {
     await closeServer(server)
   }
-  // JSON keeps its own type, whatever the parameter spelling or case.
   for (const contentType of ['application/json', 'APPLICATION/JSON', 'application/json;charset=utf-8', 'application/json; charset=UTF-8']) {
     const jsonRelay = fakeRelay({ state: 'online', handshakeInfo: INFO('书房'), http: async () => ({ status: 200, contentType, body: '{}' }) })
     const second = await startClientServer(makeRow(), { getRelayClient: () => jsonRelay })
@@ -1289,7 +1266,6 @@ test('T41b-fix http: only application/json keeps its content type; anything else
       await closeServer(second.server)
     }
   }
-  // A missing content type downgrades too.
   const bare = fakeRelay({ state: 'online', handshakeInfo: INFO('书房'), http: async () => ({ status: 200, contentType: undefined, body: '{}' }) })
   const third = await startClientServer(makeRow(), { getRelayClient: () => bare })
   try {
@@ -1313,7 +1289,6 @@ test('T59 status: the device\'s own name rides the online answer from the handsh
     assert.equal(body.state, 'online')
     assert.equal(body.deviceName, '书房的台式机', 'the SERVER\'s record of this device — what the settings page follows')
 
-    // The fresh-connect path answers it too.
     const relay2 = fakeRelay({
       state: 'offline',
       lastHandshakeDigest: 'stale',
@@ -1358,8 +1333,6 @@ test('T59-fix status: an in-flight or queued rename answers an EMPTY deviceName 
     await closeServer(server)
   }
 })
-
-// -- T62: the current-session report route ------------------------------------------
 
 test('T62 current-session: a same-origin POST stores the report — an id opens, null clears', async () => {
   const row = makeRow()
@@ -1434,7 +1407,6 @@ test('T62 current-session: GET, cross-origin, missing, wrong-type, blank and ove
 
 test('T62 current-session: no sink (host role / remoteStatusOnly, or a sinkless client mount) answers 404', async () => {
   const row = makeRow()
-  // Host mount: the remoteStatusOnly wall 404s the route before anything else.
   const host = await startClientServer(row, { remoteStatusOnly: true, onCurrentSession: () => {} })
   try {
     const hostRes = await request(host.port, {
@@ -1447,7 +1419,6 @@ test('T62 current-session: no sink (host role / remoteStatusOnly, or a sinkless 
   } finally {
     await closeServer(host.server)
   }
-  // A client mount without the sink answers the unknown-path 404 too.
   const sinkless = await startClientServer(row)
   try {
     const res = await request(sinkless.port, {
@@ -1463,8 +1434,6 @@ test('T62 current-session: no sink (host role / remoteStatusOnly, or a sinkless 
   }
 })
 
-// ---- PR29: client/network-hint ---------------------------------------------------
-//
 // The network-restored fast path's glue: the browser POSTs a hint, the route
 // asks the relay client's probeHealth() (one authenticated GET /ping) and
 // only a reachable host earns networkRestored(). The fakes below give the
@@ -1570,8 +1539,6 @@ test('PR29 network-hint: the route reads the relay client LIVE — the getter is
     assert.deepEqual(JSON.parse(appeared.body), { ok: true, reachable: true, reconnected: true })
   } finally { await closeServer(server) }
 })
-
-// ---- CU-3: the debug-report route ------------------------------------------------
 
 test('CU-2 drift pin: the redactor address classes agree with the pairing normalizer ranges', () => {
   // src/debug-redact.ts restates the private ranges (it must import nothing
@@ -1791,8 +1758,6 @@ test('CU-fix S2: a rejected upload reaches the log ring through the warn the rou
   const call = source.slice(source.lastIndexOf('return handleUpload(', anchor), anchor)
   assert.match(call, /admit\(admitReq\),\s*logWarn,\s*\)/u, 'the route passes logWarn as the warn argument')
 })
-
-// ---- MS-5: the pool mode (multi-server sub-client) ----------------------------
 
 const UNPAIR_ROUTE = '/_dsh/zen-remote/client/unpair'
 
@@ -2047,7 +2012,6 @@ test('MS-5 status pool mode: servers array in pairing order, no token anywhere, 
     ])
     assert.equal(JSON.parse(res.body).token, undefined)
     assert.ok(!res.body.includes('tok'), 'no credential material anywhere in the body')
-    // Diagnostics fields stay at the top level, per-server compat/pluginBridge ride the items.
     assert.deepEqual(body.pluginBridge, [{ plugin: 'bridge-abcd1234-online', bridged: true }], 'top-level pluginBridge mirrors the first entry')
     assert.deepEqual(body.compat, { identical: ['g1'], different: ['g2'], unavailable: [], incompatibleCalls: [] })
   } finally {
@@ -2070,8 +2034,6 @@ test('MS-5 status pool mode: an empty pool answers unpaired with maxServers', as
     await closeServer(server)
   }
 })
-
-// ---- PG-2: the status/claim routes read the LIVE maxServers --------------------
 
 test('PG-2 status pool mode: maxServers follows the live getter, not the constant', async () => {
   let configured = 16
@@ -2135,13 +2097,6 @@ test('PG-2 claim pool mode: a lowered cap refuses below 8 too', async () => {
     await closeServer(server)
   }
 })
-
-// ---- PG-2-fix: status / claim pre-check follow pool.maxServers(), not the raw config ----
-// The pool's maxServers() is the ONE synthesis point that folds the peer
-// mode's network-reported maxPeersFromGateway into the configured value, and
-// pool.pair() enforces exactly that number. The routes must answer the same
-// number — a config-raw read would split the cap into two truths in peer
-// mode (the pre-check admits what pair refuses, or the reverse).
 
 test('PG-2-fix status: maxServers reports pool.maxServers() over a diverging config value', async () => {
   // Config getter says 8, the pool synthesizes 12 (peer mode, gateway cap).
@@ -2269,7 +2224,6 @@ test('MS-5 remote-status pool mode: per-serverId map with state/versionMismatch/
       abcd1234: { state: 'online', versionMismatch: true, serverName: 'A', bridgedPlugins: ['aaa-first', 'zzz-later'] },
       ffffffff: { state: 'revoked', versionMismatch: false, serverName: 'B', bridgedPlugins: [] },
     }, 'an entry without a handshake serverId is not addressable and is skipped')
-    // The top-level compatibility fields survive, mirroring the FIRST entry.
     assert.equal(body.state, 'online')
     assert.equal(body.versionMismatch, true)
     assert.equal(body.serverName, 'A')
@@ -2342,4 +2296,3 @@ test('MS-5 network-hint pool mode: one probe-and-restore sweep answers the hint'
     await closeServer(server)
   }
 })
-

@@ -1,21 +1,3 @@
-/**
- * CU-1: the plugin's in-process diagnostic log ring (SPEC §方案 C). A bounded
- * FIFO of the plugin row's own log lines, kept in memory only — the desktop
- * app writes no log file, so this is the one artifact the debug report (CU-2)
- * can read on either role. Deliberately NOT a file, and deliberately only
- * this plugin's lines: DSH's own log stream stays untouched.
- *
- * Pure module: no DSH imports, no I/O, no clocks beyond the timestamp it
- * stamps entries with. The wiring lives in src/index.ts, which funnels its
- * `logWarn` / `logInfo` through {@link createPluginLog} so existing call
- * sites enter the ring unchanged (double write: logger first, ring second),
- * and pushes the handful of lifecycle events (row apply/reload, gateway
- * spawn/exit, relay link flips, fetch-route installs) by hand.
- *
- * One discipline the debug report leans on: ring lines carry event codes,
- * id shapes and counters — never payloads. The redactor (debug-redact.ts)
- * is the second layer, not the license to log secrets here.
- */
 /** Severity of one ring entry. `debug` joined info/warn for the
  * logLevel threshold (peer-resilience T2): per-request noise lines use it
  * and drop out at the default `'info'` threshold. */

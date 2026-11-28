@@ -26,24 +26,13 @@
  * runtime, -ui-conversation and -ui-layout, 2026-08-20), so this is
  * uncontested ground.
  */
-/** One dismissible surface. `close` must be idempotent. */
 export interface HistoryLayer {
-    /** Stable id, unique among currently-open layers. */
     id: string;
-    /** Runs when the back gesture (or {@link popLayer}) rewinds past it. */
     close: () => void;
 }
-/** Open a layer: remember how to close it, and give back one entry to spend. */
 export declare function pushLayer(layer: HistoryLayer): void;
-/**
- * Close a layer the app-side way (a close button, a nav action). Rewinds
- * history instead of flipping state, so the two never diverge.
- */
 export declare function popLayer(id: string): void;
-/** Whether a layer is currently open. */
 export declare function hasLayer(id: string): boolean;
-/** Test seam: current depth. */
 export declare function layerDepth(): number;
-/** Test seam: drop everything without touching history. */
 export declare function resetLayers(): void;
 //# sourceMappingURL=history-nav.d.ts.map

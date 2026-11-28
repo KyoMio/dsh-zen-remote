@@ -75,11 +75,9 @@ export declare const PEER_UPLOAD_RECOVERY_MARGIN_MS = 20000;
  * must never keep the host process alive on its own.
  */
 export interface RelayClock {
-    /** Epoch milliseconds. */
     now(): number;
     setTimeout(fn: () => void, ms: number): unknown;
     clearTimeout(handle: unknown): void;
-    /** One random sample in [0, 1] — the jitter source. */
     random(): number;
 }
 /**
@@ -88,8 +86,6 @@ export interface RelayClock {
  * the SAME clock face — one injectable seam for tests instead of two.
  */
 export declare const defaultClock: RelayClock;
-/** The connection states the settings surface renders (and `subscribe`
- * listeners react to). */
 export type RelayState = 'unpaired' | 'connecting' | 'online' | 'offline' | 'revoked' | 'incompatible';
 /** The handshake reply, verbatim from `POST relay/v1/handshake`. */
 export interface RelayHandshake {
@@ -144,16 +140,9 @@ export interface CreateRelayClientOptions {
     /** The pairing token, read live per request; `undefined` counts as
      * unpaired. */
     getToken: () => string | undefined;
-    /** Outbound fetch, defaulting to the global one. */
     fetchImpl?: typeof fetch;
-    /** How long a stream may go without receiving ANY line (frames and
-     * `ping`s alike) before it is judged dead and aborted; default 45000. */
     idleTimeoutMs?: number;
-    /** How long one request/response round-trip (handshake, invoke — and the
-     * headers of a stream open) may take; default 15000. */
     requestTimeoutMs?: number;
-    /** Clock/timers/jitter for the reconnect backoff; defaults to the real
-     * ones (timers `unref()`ed). Tests inject a manual clock. */
     clock?: RelayClock;
     /**
      * How often an ONLINE client re-runs the handshake to refresh the two
@@ -175,14 +164,11 @@ export interface CreateRelayClientOptions {
      * client-side request timeouts prematurely.
      */
     peerRecoveryMarginMs?: number;
-    /** Legacy alias for {@link peerRecoveryMarginMs}; kept for backwards compatibility. */
     uploadRecoveryMarginMs?: number;
-    /** Override for the stream pre-first-frame deadline (default `max(requestTimeoutMs, 30_000) + peerRecoveryMarginMs`). */
     firstFrameTimeoutMs?: number;
 }
 export interface RelayClient {
     readonly state: RelayState;
-    /** The last completed handshake, undefined until one succeeds. */
     readonly handshakeInfo: RelayHandshake | undefined;
     /** Digest ({@link relayCredentialsDigest}) of the address+token the last
      * completed handshake actually used, undefined until one succeeds. The
@@ -221,7 +207,6 @@ export interface RelayClient {
      * in-flight answer could still carry the pre-push record, and the page
      * following it would bounce the fresh save back to the old name. */
     readonly deviceNameSyncing: boolean;
-    /** Run the handshake; success resolves with it and leaves `online`. */
     connect(): Promise<RelayHandshake>;
     /** One immediate connection attempt from `offline`, resetting the backoff
      * ladder (the settings page's 立即重连). Answers whether an attempt was
@@ -336,10 +321,7 @@ export interface RelayPluginRequest {
     plugin: string;
     version: string;
     digest: string;
-    /** The declared route path, verbatim (never decoded). */
     path: string;
-    /** The re-serialized query string, session id already restored to its
-     * ORIGINAL form. */
     query: string;
     /** The request method (PB-9); defaults to GET. Must be one the route
      * declared — the server answers 405 `method-undeclared` otherwise. */
@@ -348,22 +330,14 @@ export interface RelayPluginRequest {
      * no body. A streaming body rides chunked (undici forbids hand-set length
      * headers), so the server's streaming byte count is the size gate. */
     body?: ReadableStream<Uint8Array> | null;
-    /** The body's content type, passed through to the plugin when set. */
     contentType?: string;
-    /** The declared body size, when the local request carried one — sizes the
-     * header-wait budget and nothing else (a streaming body goes chunked). */
     contentLength?: number;
-    /** The one request header passed through to the plugin beside `range`. */
     accept?: string;
     range?: string;
 }
-/** The inputs of one {@link RelayClient.upload} round-trip. */
 export interface RelayUploadOptions {
-    /** The ORIGINAL (non-virtual) session id, already restored by the caller. */
     sessionId: string;
-    /** The file's display name, when the local request carried one. */
     name?: string;
-    /** Optional MIME type hint forwarded when the local upload query carried one. */
     mediaType?: string;
     /** The raw request body. `null` (a bodyless upload — the host route would
      * answer its own empty-stream business failure) forwards as an empty
@@ -373,14 +347,9 @@ export interface RelayUploadOptions {
      * readable — sizes the round-trip budget and nothing else. */
     bytes?: number;
 }
-/** The upstream answer one {@link RelayClient.http} round-trip carries. */
 export interface RelayHttpResult {
-    /** The underlying `/api` route's HTTP status. */
     status: number;
-    /** The underlying response's content type, when it sent one. */
     contentType: string | undefined;
-    /** The underlying response body, decoded as text (both registered routes
-     * answer buffered JSON). */
     body: string;
 }
 /**
@@ -399,9 +368,7 @@ export interface RelayStreamOptions {
         maxBytes: number;
         frameOverheadBytes: number;
     };
-    /** Optional cached cursor for `session/follow` `snapshot-sync` negotiation. */
     knownCursor?: number;
-    /** Optional per-stream override for the pre-first-frame timeout (used in tests). */
     firstFrameTimeoutMs?: number;
 }
 export interface SessionSnapshotRequest {

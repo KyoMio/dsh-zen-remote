@@ -1,31 +1,3 @@
-/**
- * Cloudflare API v4 client (GW-7) — the whole tunnel path (路 C) talks to
- * this module: account lookup, zone lookup, tunnel create/list, ingress
- * configuration, the CNAME that points the public hostname at the tunnel,
- * and the composed "is this domain on Cloudflare already" check.
- *
- * Transport rules the ticket pins down:
- *
- *   - Plain `fetch`, no third-party dependency; the token rides the
- *     `Authorization: Bearer` header and is NEVER logged, echoed into an
- *     error, or written into any returned structure.
- *   - Every failure is a typed {@link CloudflareError} whose `code` the UI
- *     classifies on (`cf-auth-failed`, `cf-zone-not-found`,
- *     `cf-tunnel-conflict`, `cf-dns-conflict`, `cf-network`, and the
- *     catch-all `cf-api`). Raw response bodies never pass through — the
- *     message carries only the API's short error summary, truncated,
- *     which is what the design's 「兜底显示原始错误码」 wants.
- *   - The client is stateless: a factory binds the token (plus injectable
- *     `fetchImpl` / `baseUrl` for the mock-server tests); every method
- *     takes the ids it needs. The module-level `cf*` wrappers are one-call
- *     conveniences over the factory.
- *
- * Conflict classification matches the well-known numeric codes where they
- * exist and falls back to the API's error text (`already exists`
- * wordings), so an upstream renumber degrades to the generic envelope
- * instead of a wrong verdict.
- */
-
 import { hostOf } from '../config.js'
 
 export const CLOUDFLARE_API_BASE = 'https://api.cloudflare.com/client/v4'
@@ -38,14 +10,9 @@ export type CloudflareErrorCode =
   | 'cf-network'
   | 'cf-api'
 
-/**
- * One refused API call. Fields are assigned in the constructor body (the
- * check scripts' strip-only type stripping rejects parameter properties).
- */
 export class CloudflareError extends Error {
   readonly code: CloudflareErrorCode
   readonly status: number | null
-  /** The API's own numeric error code(s), when the envelope carried any. */
   readonly apiCodes: readonly number[]
 
   constructor(code: CloudflareErrorCode, message: string, status: number | null = null, apiCodes: readonly number[] = [], options?: { cause?: unknown }) {
@@ -70,8 +37,6 @@ function isDnsConflict(apiCodes: readonly number[], text: string): boolean {
   return apiCodes.includes(81053) || apiCodes.includes(81057) || (/record/i.test(text) && /already exists/i.test(text))
 }
 
-/** The API's error summary: message strings only, joined, truncated —
- * never the raw body, never the request's token. */
 function summarize(errors: readonly unknown[], fallback: string): { text: string; codes: number[] } {
   const codes: number[] = []
   const parts: string[] = []
@@ -97,7 +62,6 @@ export interface CloudflareTunnelSummary {
   status: string
 }
 
-/** One DNS record summary (the id/content the tunnel setup compares). */
 export interface CloudflareDnsRecord {
   id: string
   name: string
@@ -111,9 +75,7 @@ export interface CloudflareDomainCheck {
 }
 
 export interface CloudflareApi {
-  /** Every account id the token can see. */
   listAccounts(): Promise<string[]>
-  /** The zone id whose name EXACTLY equals `domain`, within one account. */
   getZone(accountId: string, domain: string): Promise<string>
   /** One new named tunnel; `token` is the connector secret cloudflared runs with. */
   createTunnel(accountId: string, name: string): Promise<{ id: string; token: string }>
@@ -133,29 +95,15 @@ export interface CloudflareApi {
   checkDomainOnCloudflare(domain: string): Promise<CloudflareDomainCheck>
 }
 
-/** Tunnel names we mint: short, safe in a URL path. */
 const TUNNEL_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{0,62}$/
 
-/** A `service:` URL inside a tunnel ingress: http(s) to host[:port]. */
 const SERVICE_URL_PATTERN = /^https?:\/\/[A-Za-z0-9.[\]:-]+$/
 
-/** Path segments are ids we received from the API or names we minted —
- * encoded anyway, so a hostile value cannot change the request shape. */
 const seg = (value: string): string => encodeURIComponent(value)
 
-/** Page-size + page ceiling for the two list endpoints: 5 pages of 50 is
- * 250 accounts/tunnels — far past anything a wizard user has, and the hard
- * stop means a broken pagination answer can never loop forever. */
 const PAGE_SIZE = 50
 const PAGE_LIMIT = 5
 
-/**
- * The ancestor chain of one hostname, itself first: `dsh.example.com` →
- * `dsh.example.com`, `example.com`, `com`. Cloudflare zones are apex
- * domains, so a wizard lookup for `dsh.example.com` must find the zone
- * named `example.com` (GW-fix-2/H1) — exact-name matching walks this chain
- * level by level.
- */
 export function ancestorHosts(domain: string): string[] {
   const labels = domain.split('.')
   const chain: string[] = []
@@ -172,9 +120,6 @@ export function createCloudflareApi(options: CloudflareApiOptions): CloudflareAp
     throw new CloudflareError('cf-auth-failed', 'no Cloudflare API token')
   }
 
-  /** One authenticated v4 call: Bearer header, envelope unwrapping, typed
-   * failures. The token never appears in any error path. Returns the
-   * result PLUS the pagination envelope (the list endpoints page). */
   const call = async (method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown): Promise<{ result: unknown; totalPages: number }> => {
     let response: Response
     try {
@@ -207,8 +152,6 @@ export function createCloudflareApi(options: CloudflareApiOptions): CloudflareAp
       else if (isDnsConflict(summary.codes, summary.text)) code = 'cf-dns-conflict'
       throw new CloudflareError(code, summary.text, response.status, summary.codes)
     }
-    // A missing or junk total_pages reads as a single page — old mocks and
-    // tolerant callers keep working, pagination simply never continues.
     const totalPages = typeof envelope.result_info?.total_pages === 'number' && envelope.result_info.total_pages >= 1
       ? envelope.result_info.total_pages
       : 1
@@ -345,9 +288,6 @@ export function createCloudflareApi(options: CloudflareApiOptions): CloudflareAp
     async checkDomainOnCloudflare(domain) {
       const host = hostOf(domain)
       if (host === undefined) throw new CloudflareError('cf-api', 'the domain is not a bare hostname')
-      // Zones are APEX domains: the user's `dsh.example.com` lives in the
-      // zone named `example.com`, so the exact-name lookup walks the
-      // ancestor chain (GW-fix-2/H1). First hit wins.
       const chain = ancestorHosts(host)
       for (const accountId of await this.listAccounts()) {
         for (const candidate of chain) {
@@ -364,8 +304,6 @@ export function createCloudflareApi(options: CloudflareApiOptions): CloudflareAp
     },
   }
 }
-
-// --- module-level one-call wrappers (the ticket's cf* naming) ----------------
 
 type CfCallOptions = Partial<Pick<CloudflareApiOptions, 'fetchImpl' | 'baseUrl'>>
 

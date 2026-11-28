@@ -18,25 +18,18 @@ export type CliCommand = 'help' | 'version' | 'unknown' | 'setup' | 'status' | '
  * or `peer` — all three are legal since PG-10. */
 export type CliRoleIssue = 'invalid';
 export interface CliOptions {
-    /** Raw `--lang` value — `resolveCliLang` (i18n.ts) interprets it later. */
     lang?: string;
     json: boolean;
     yes: boolean;
     noWait: boolean;
     /** Explicit IPC socket path; discovery probes only this when present. */
     socket?: string;
-    /** Seconds to wait for DSH to come up; default 20. */
     wait: number;
-    /** `status --debug` without a path: write the default filename. */
     debug: boolean;
-    /** `status --debug <outPath>`: the exact output file. */
     debugPath?: string;
-    /** Raw `--role` value, preserved verbatim. */
     role?: string;
     roleIssue?: CliRoleIssue;
-    /** `--profile p1,p2` split on commas, trimmed, empties dropped. */
     profile?: string[];
-    /** `--ingress` value (caddy | cloudflared | external | lan). */
     ingress?: string;
     /** `--mode` — a synonym of `--ingress`, kept separately for callers that
      * want to know which spelling the user used. */
@@ -69,7 +62,6 @@ export interface ParsedCliArgs {
      * URL, an entry id). `--all` as the revoke/unpair target becomes
      * `options.all` instead. */
     target?: string;
-    /** The unrecognized command words, joined for the error message. */
     unknownCommand?: string;
 }
 /**

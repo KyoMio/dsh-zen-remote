@@ -56,8 +56,6 @@ export function headingTextOf(section: Element, getElementById: (id: string) => 
   return null
 }
 
-/** Does this mutation involve a group section, inside or as a node? Groups
- * are rare; everything else (streaming text, composer typing) bails here. */
 function touchesGroup(mutation: MutationRecord): boolean {
   if (mutation.type === 'childList') {
     for (const node of mutation.addedNodes) if (isGroupish(node)) return true

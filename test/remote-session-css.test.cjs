@@ -104,8 +104,6 @@ test('T51: the export menu-item rule is gated on the session attribute and locke
   )
 })
 
-// ---- PB-14: the T53 rules key on the bridge stamp -----------------------------
-
 /** Every T53 target the hiding applies to while better-sidebar is NOT
  * bridged. The four display regimes follow from the selector shape alone:
  *  - LOCAL SESSION / NO ATTRIBUTE — no `data-zr-remote-session` on <html>,
@@ -133,13 +131,11 @@ const T53_TARGETS = [
 
 test('PB-14: every T53 rule sits behind the bridge stamp and fires only while unbridged', () => {
   for (const target of T53_TARGETS) {
-    // The gate prefix must sit immediately before the target, in order.
     assert.ok(
       sheet.includes(`html[data-zr-remote-session="1"]:not([data-zr-bridge-dsh-better-sidebar="1"]) ${target}`),
       `the ${target} rule must sit behind the bridge stamp`,
     )
   }
-  // The --dsh-sidebar-height zeroing is an html-level rule with the same gate.
   assert.match(
     sheet,
     /html\[data-zr-remote-session="1"\]:not\(\[data-zr-bridge-dsh-better-sidebar="1"\]\) \{\s*--dsh-sidebar-height: 0px !important;/,
@@ -161,13 +157,10 @@ test('PB-14: every T53 rule sits behind the bridge stamp and fires only while un
 })
 
 test('PB-14: the unbridged tab body spends the note variable as its ::before', () => {
-  // The empty tab body hides the plugin's own content…
   assert.match(
     sheet,
     /html\[data-zr-remote-session="1"\]:not\(\[data-zr-bridge-dsh-better-sidebar="1"\]\) \[data-dsh-native-tab-host\] > \* \{\s*display: none !important;/,
   )
-  // …and spends the note copy the stamp effect writes on <html> (a CSS
-  // variable, because ::before's attr() reads only the element itself).
   assert.match(
     sheet,
     /html\[data-zr-remote-session="1"\]:not\(\[data-zr-bridge-dsh-better-sidebar="1"\]\) \[data-dsh-native-tab-host\]::before \{\s*content: var\(--zr-bridge-note\);/,

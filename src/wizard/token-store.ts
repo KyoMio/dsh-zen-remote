@@ -15,7 +15,6 @@ import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } 
 import { join } from 'node:path'
 import { ingressDir } from './binary.js'
 
-/** `<DSH_HOME>/zen-remote-ingress/cf-api-token`. */
 export function cfTokenPath(dshHome: string): string {
   return join(ingressDir(dshHome), 'cf-api-token')
 }
@@ -62,8 +61,6 @@ export function cfTokenConfigured(dshHome: string): boolean {
   }
 }
 
-/** Delete the stored token (the DELETE route; callers stop the processes
- * that consume it first). */
 export function deleteCfTokenFile(dshHome: string): void {
   rmSync(cfTokenPath(dshHome), { force: true })
 }

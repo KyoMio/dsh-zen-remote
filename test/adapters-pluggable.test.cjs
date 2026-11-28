@@ -128,7 +128,6 @@ test('PB-11 pluggable: the cooperative bridge runs COMPLETELY with an empty adap
     },
   })
 
-  // The fake relay: answers every v1/plugin with the canned remote body.
   const relayServer = http.createServer((req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ remote: true, sessionId: 'session-a' }))
@@ -154,7 +153,6 @@ test('PB-11 pluggable: the cooperative bridge runs COMPLETELY with an empty adap
     relay,
     getServerId: () => 'abcd1234',
     getStatus: () => bridgeMod.compareBridges(registry.list(), { 'coop-plugin': { version: '9.9.9', digest: declared.digest, serverScopeConsent: true } }, true),
-    // adapters deliberately ABSENT — the pluggable default.
   })
   try {
     const answer = await fetch(`http://127.0.0.1:${port}/coop/data?sessionId=${encodeURIComponent('zr~abcd1234~session-a')}`)

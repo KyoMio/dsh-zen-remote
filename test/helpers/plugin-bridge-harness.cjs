@@ -55,7 +55,7 @@ function startFakeHost(initialHits, registerLocal) {
       }
       res.writeHead(404)
       res.end()
-    }).catch(() => { try { res.destroy() } catch { /* gone */ } })
+    }).catch(() => { try { res.destroy() } catch {} })
   })
   server.on('upgrade', (req, socket, head) => {
     const rawPath = new URL(req.url ?? '/', 'http://x').pathname

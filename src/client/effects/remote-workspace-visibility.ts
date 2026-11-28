@@ -46,7 +46,6 @@ function currentMainSessionIdOf(ctx: ClientContext): string | undefined {
     : mainSessionIdOf(byId)
 }
 
-/** Walk up from one workspace row to its `groupSection` container directly under `[role="tree"]` or `[role="group"]`. */
 function groupSectionOf(row: Element): Element | null {
   let node: Element | null = row.parentElement
   while (node !== null) {
@@ -57,7 +56,6 @@ function groupSectionOf(row: Element): Element | null {
   return null
 }
 
-/** True when DSH currently renders direct session rows inside this group (e.g. "Show archived" mode). */
 function groupHasRenderedSessions(row: Element): boolean {
   const section = groupSectionOf(row)
   const container = section?.parentElement ?? null
@@ -69,9 +67,7 @@ function groupHasRenderedSessions(row: Element): boolean {
 }
 
 export interface RemoteWorkspaceVisibilityOptions {
-  /** Override role probe (tests). */
   probeRole?: () => Promise<'host' | 'client' | 'peer' | undefined>
-  /** Override client config reader (tests). */
   readConfig?: () => Promise<{ hideInactiveRemoteWorkspaces: boolean }>
 }
 

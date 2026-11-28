@@ -1,25 +1,3 @@
-/**
- * The plugin bridge's registration and comparison half (PB-1).
- *
- * Other DSH plugins can hand zen-remote a "bridge declaration": the list of
- * THEIR OWN HTTP routes that may be forwarded to the main server inside a
- * remote session (docs/adr/0001). A plugin counts as "bridged" only when
- * BOTH ends agree on the plugin name, the exact version AND the declaration
- * digest — everything here is the pure logic behind that agreement: the
- * declaration shape and its validation ({@link normalizeDeclaration}), the
- * per-process registry backing the `zenRemote` service
- * ({@link createBridgeRegistry}), and the local-vs-server comparison that a
- * later task feeds handshake data into ({@link compareBridges}).
- *
- * Pure logic by design: no DSH imports (the one exception is the
- * pure-constants src/upload-limits.ts, itself zero-import), no I/O, no
- * clocks — the digest is
- * the only place node:crypto appears, which is fine because this module only
- * ever runs in the backend process. Nothing here talks to the relay or the
- * network; the handshake side and the request rewrite side are later tasks
- * that consume a {@link BridgeRegistry} through src/index.ts.
- */
-
 import { createHash } from 'node:crypto'
 import { MAX_UPLOAD_BYTES } from './upload-limits.js'
 
@@ -33,14 +11,6 @@ export type BridgeScope = 'session' | 'server'
  * only; the write methods arrived with the `methods` field. */
 export const BRIDGE_METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'] as const
 
-/** The body cap a route may declare (`maxBody`), in bytes. This is the SAME
- * single 500 MiB ceiling {@link MAX_UPLOAD_BYTES} defines in
- * src/upload-limits.ts, re-exported under the bridge-local name so existing
- * consumers stay untouched: three ceilings that used to be three numbers —
- * the relay's `/v1/upload` route, the sub-client's streaming upload forward
- * (both reading upload-limits.ts directly) and this bridge `maxBody` cap
- * (hand-copied 64 MiB before declaration-v2) — now share one definition, so
- * they can never drift apart again. */
 export { MAX_UPLOAD_BYTES as MAX_ROUTE_BODY_BYTES }
 
 /** The body cap a route gets when it declares none: 1 MiB. */
@@ -203,34 +173,20 @@ export interface NormalizedDeclaration {
   digest: string
 }
 
-/** Longest legal `plugin` — the npm package name cap. */
 const MAX_PLUGIN_LENGTH = 214
 
-/** Most routes one declaration may carry. */
 const MAX_ROUTES = 64
 
-/** npm package name shape: lowercase, URL-safe run of `[a-z0-9._-]` that
- * starts with a letter or digit, optionally `@scope/name` with the same body
- * rules on both halves. Not the full official validator (reserved names,
- * edge punctuation) — enough that a typo'd string cannot masquerade as a
- * package name and that the two ends normalize identically. */
 const PLUGIN_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/u
 
-/** Query-parameter name carrying the session id. */
 const SESSION_PARAM_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,63}$/u
 
-/** One dot-path segment of a `rewriteIds: { fields }` declaration (PB-25a):
- * `[A-Za-z0-9_-]`, non-empty. The full path splits on `.`; a segment of
- * ONLY digits is an array index and refused separately below — array
- * elements are the value deep-scan's business, and a declaration that could
- * never match (the position rewrite walks objects only) must not register. */
 const REWRITE_FIELD_SEGMENT_PATTERN = /^[A-Za-z0-9_-]+$/u
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** Every rejection says WHICH field failed and why. */
 function fail(field: string, detail: string): never {
   throw new Error(`invalid bridge declaration, ${field}: ${detail}`)
 }
@@ -294,13 +250,6 @@ export function normalizeDeclaration(input: unknown): NormalizedDeclaration {
     if (typeof streamFlag !== 'boolean') fail(`routes[${index}].stream`, 'must be a boolean')
     if (seen.has(path)) fail(`routes[${index}].path`, `duplicate path "${path}"`)
     seen.add(path)
-    // PB-9: the forwardable methods — uppercase members of the fixed
-    // vocabulary only (method names are case-sensitive on the wire; a
-    // lowercase or mixed-case entry is exactly the typo the strictness
-    // exists to catch), deduplicated and sorted so order never moves the
-    // digest. Omitted stays `undefined` — the digest-preserving choice: a
-    // 2.1-era declaration must hash EXACTLY as it did before this field
-    // existed, so defaults never enter the canonical form.
     let normalizedMethods: string[] | undefined
     if (methods !== undefined) {
       if (!Array.isArray(methods) || methods.length === 0) {
@@ -316,10 +265,6 @@ export function normalizeDeclaration(input: unknown): NormalizedDeclaration {
       upper.sort()
       normalizedMethods = upper
     }
-    // PB-9: the body cap — a positive integer, at most
-    // {@link MAX_ROUTE_BODY_BYTES}. Same digest rule as `methods`: only an
-    // EXPLICIT maxBody enters the canonical form, even when it equals the
-    // default.
     let normalizedMaxBody: number | undefined
     if (maxBody !== undefined) {
       if (typeof maxBody !== 'number' || !Number.isInteger(maxBody) || maxBody <= 0 || maxBody > MAX_UPLOAD_BYTES) {
@@ -327,14 +272,6 @@ export function normalizeDeclaration(input: unknown): NormalizedDeclaration {
       }
       normalizedMaxBody = maxBody
     }
-    // PB-10: the WebSocket tunnel mark. Only `true` is legal (this is a
-    // declaration, not a toggle), it cannot coexist with `stream` (a route
-    // is one thing), and it is GET-only — an explicit `methods` naming
-    // anything else cannot be an upgrade route.
-    // PB-20: `prefix` — a declaration that the route admits its variable
-    // path tail (sub-paths under `path`), required by a `path-segment`
-    // locator below and refused next to `upgrade` (checked in the upgrade
-    // block). Only `true` is legal — this is a declaration, not a toggle.
     let normalizedPrefix: true | undefined
     if (prefix !== undefined) {
       if (prefix !== true) fail(`routes[${index}].prefix`, 'must be true or omitted')
@@ -352,11 +289,6 @@ export function normalizeDeclaration(input: unknown): NormalizedDeclaration {
       }
       normalizedUpgrade = true
     }
-    // PB-20: `locator` — where the session id lives, REPLACING the
-    // query-parameter convention (so the two fields can never coexist; a
-    // route without one keeps `sessionParam`'s 2.1 semantics). Shapes and
-    // the path-segment/prefix pairing mirror the adapter core's locator
-    // (PB-11) so the two ends read identically.
     let normalizedLocator: BridgeLocator | undefined
     if (locator !== undefined) {
       if (sessionParam !== undefined) {
@@ -385,21 +317,11 @@ export function normalizeDeclaration(input: unknown): NormalizedDeclaration {
         fail(`routes[${index}].locator.in`, 'must be "query", "path-segment" or "json-body"')
       }
     }
-    // PB-20: `deny` — the route must refuse a REMOTE session (its data is
-    // local-only). Only `true` is legal.
     let normalizedDeny: true | undefined
     if (deny !== undefined) {
       if (deny !== true) fail(`routes[${index}].deny`, 'must be true or omitted')
       normalizedDeny = true
     }
-    // PB-20/PB-25a: `rewriteIds` — the sub-client rewrites real↔virtual
-    // session ids while forwarding. Two forms: `true` (the 2.4 echo shape —
-    // the value deep-scan over the request's own ids) and `{ fields }`
-    // (PB-25a — adds the position rewrite where NEWLY-CREATED ids sit).
-    // Never legal on a stream route: a streaming response is never buffered,
-    // so there is nothing to rewrite. The two forms hash DIFFERENTLY (see
-    // the canonical form below); an old `true` declaration's digest is
-    // bit-for-bit what it always was.
     let normalizedRewriteIds: BridgeRewriteIds | undefined
     if (rewriteIds !== undefined) {
       if (rewriteIds === true) {
@@ -427,10 +349,6 @@ export function normalizeDeclaration(input: unknown): NormalizedDeclaration {
       }
       if (streamFlag) fail(`routes[${index}].rewriteIds`, 'cannot be combined with stream — a streaming response is never buffered, so there are no ids to rewrite')
     }
-    // Explicit-only (digest rule): the four v2 fields attach to the
-    // normalized route ONLY when declared — an absent key, not an
-    // `undefined` one, so the canonical form and the deep-equality shape of
-    // 2.1-era routes stay byte-for-byte what they were.
     return {
       path,
       scope,
@@ -447,12 +365,6 @@ export function normalizeDeclaration(input: unknown): NormalizedDeclaration {
   })
   normalizedRoutes.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
 
-  // Fixed key order = the canonical form both ends hash; insertion order of
-  // the object literal IS the contract, JSON.stringify never sorts. The
-  // route entries carry `methods` / `maxBody` / `upgrade` and the four v2
-  // fields ONLY when the plugin declared them — `JSON.stringify` drops
-  // `undefined` values, but the explicit conditional documents the intent
-  // and keeps the PB-1 compatibility visible instead of incidental.
   const canonical = JSON.stringify({
     plugin,
     version,
@@ -532,9 +444,6 @@ export function createBridgeRegistry(options: CreateBridgeRegistryOptions = {}):
   const byPlugin = new Map<string, NormalizedDeclaration>()
   const listeners = new Set<() => void>()
   const warn = options.warn
-  // A throwing listener must not break the register/remove that invoked it —
-  // registration is bookkeeping other plugins depend on, a bad observer is
-  // that observer's problem. Failures surface through warn when there is one.
   const emit = (): void => {
     for (const listener of [...listeners]) {
       try {

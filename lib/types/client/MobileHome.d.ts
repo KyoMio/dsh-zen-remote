@@ -2,15 +2,10 @@ import type { PropsLocale, PropsRuntime, PropsStore } from '@deepseek-ai/dsh-cli
 import type { SessionId, UsePendingInteractions, WorkspaceId } from './compat/types.ts';
 import { NS } from './locales.ts';
 import type { createNavStore } from './nav-store.ts';
-/** Full props for the phone home screen (shell.overlay entry). */
 export type MobileHomeProps = PropsRuntime<'shell.overlay'> & PropsStore<ReturnType<typeof createNavStore>> & PropsLocale<typeof NS> & {
-    /** Bound ctx.uiWorkspace.openSession(id). */
     openSession: (id: SessionId) => void;
-    /** Bound ctx.workspaces.startSession(workspaceId?). */
     startSession: (workspaceId?: WorkspaceId) => void;
-    /** Bound ctx.sessionLogDownload.download() — the session-log chip (S5). */
     downloadSessionLog: (id: SessionId) => void;
-    /** Bound ctx.workspaces.archiveSession(id) — the row swipe action. */
     archiveSession: (id: SessionId) => Promise<void>;
     /**
      * 0.1.2 的待处理交互选择器标准 prop；0.1.1 没有这个 prop，运行时读到

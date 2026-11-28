@@ -39,13 +39,10 @@ export const DOWNLOAD_CHUNK_BYTES = 2 * 1024 * 1024
  * answering the same bytes forever) hanging the button in `busy`. */
 const MAX_DOWNLOAD_CHUNKS = 2048
 
-/** One byte window's answer, as the client Remote face delivers it. Only the
- * fields this module reads are mirrored. */
 export type RemoteByteWindow =
   | { ok: true; value: { data: Uint8Array; eof: boolean } }
   | { ok: false; error: { code?: string; details?: { limit?: number } } }
 
-/** One ranged read bound to (session, path); the caller owns the closure. */
 export type RemoteByteRead = (range: { offset: number; length: number }) => Promise<RemoteByteWindow>
 
 /**
@@ -61,8 +58,6 @@ export function downloadFileNameOf(path: string): string {
   return name === '' ? 'download' : name
 }
 
-/** The three DOM reads {@link downloadPathFromCard} performs — structural so
- * tests can pass fake nodes (a real Element satisfies it). */
 export interface DownloadCardNode {
   closest(selector: string): DownloadCardNode | null
   querySelector(selector: string): DownloadCardNode | null
@@ -155,11 +150,8 @@ export async function collectRemoteFile(
   return out
 }
 
-/** Save one file from a remote session to this machine. */
 export type SaveRemoteFile = (sessionId: SessionId, path: string) => Promise<void>
 
-/** The slice of the client `remote` service this module needs (the real one
- * carries the whole workspaceFiles namespace; only readBytes is used). */
 interface RemoteFilesFace {
   readBytes(
     sessionId: SessionId,
@@ -169,7 +161,6 @@ interface RemoteFilesFace {
   ): Promise<RemoteByteWindow>
 }
 
-/** Hand a finished byte array to the browser's download machinery. */
 function saveBytes(data: Uint8Array, fileName: string): void {
   // `new Uint8Array(length)` always owns a plain ArrayBuffer; the cast only
   // satisfies the BlobPart union in DOM typings that predate generic views.

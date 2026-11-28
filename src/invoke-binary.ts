@@ -16,16 +16,12 @@
 /** 标记键。线上只会出现服务端写入的标记；客户端只认这个键。 */
 export const BINARY_MARKER = '$zr-u8'
 
-/** 请求头：客户端声明支持 `binary-envelope` 原始二进制响应封包。 */
 export const BINARY_ENVELOPE_REQUEST_HEADER = 'x-zr-binary-envelope'
 
-/** 响应头 `x-zr-content-encoding` 值：二进制封包协议标记。 */
 export const BINARY_ENVELOPE_ENCODING = 'binary-envelope'
 
-/** 二进制封包总字节上限（128 MiB）。 */
 export const MAX_BINARY_ENVELOPE_BYTES = 128 * 1024 * 1024
 
-/** 单次二进制封包允许的最大附件数。 */
 export const MAX_BINARY_ENVELOPE_ATTACHMENTS = 64
 
 const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype'])
@@ -51,7 +47,6 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
 const isTypedArray = (value: unknown): value is ArrayBufferView =>
   ArrayBuffer.isView(value) === true && !(value instanceof DataView)
 
-/** 深度遍历，把 typed array（含 Buffer）换成 `{ $zr-u8: base64 }` 标记。 */
 export function markInvokeBinary(value: unknown, depth = 0): unknown {
   if (depth >= MAX_DEPTH) return value
   if (isTypedArray(value)) return { [BINARY_MARKER]: Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('base64') }
@@ -78,10 +73,6 @@ export function markInvokeBinary(value: unknown, depth = 0): unknown {
   return value
 }
 
-/** 深度遍历，把 `{ $zr-u8: base64 }` 标记还原成 `Uint8Array`。
- *  标记只会是本模块的 `markInvokeBinary` 写下的（键名即凭据），base64
- *  恒有效；万一混入同键的怪值，`Buffer.from(..., 'base64')` 的宽容解码
- *  也不会抛。非标记对象原样返回（同一引用，不惊动浅比较的调用方）。 */
 export function restoreInvokeBinary(value: unknown, depth = 0): unknown {
   if (depth >= MAX_DEPTH) return value
   if (Array.isArray(value)) {
@@ -95,8 +86,6 @@ export function restoreInvokeBinary(value: unknown, depth = 0): unknown {
   }
   if (isPlainObject(value)) {
     const marked = value[BINARY_MARKER]
-    // 空串也是合法标记（base64 空串 = 0 字节，mark 自己写下的）；
-    // 只排除非字符串与带兄弟键的诱饵形状。
     if (typeof marked === 'string' && Object.keys(value).length === 1) {
       return new Uint8Array(Buffer.from(marked, 'base64'))
     }
@@ -121,8 +110,6 @@ export interface ResultAttachment {
   bytes: Uint8Array
 }
 
-/** 把（已还原的）结果值里的 Uint8Array 抽成附件；值内原位置置 null。
- *  没有 typed array 时 value 原引用返回、attachments 为空数组。 */
 export function extractResultAttachments(value: unknown): { value: unknown; attachments: ResultAttachment[] } {
   const attachments: ResultAttachment[] = []
   const walk = (input: unknown, path: (string | number)[], depth: number): unknown => {
@@ -224,10 +211,6 @@ function attachAtPath(root: unknown, path: (string | number)[], bytes: Uint8Arra
   return root
 }
 
-/**
- * 把带 Uint8Array 的响应值编码为 `[4B UInt32BE jsonLen][UTF-8 JSON][raw bytes...]`。
- * 不含任何 typed array 时返回 `null`（调用方回落普通 JSON / gzip 路径）。
- */
 export function encodeBinaryEnvelope(value: unknown): Buffer | null {
   const { value: stripped, attachments } = extractResultAttachments(value)
   if (attachments.length === 0) return null
@@ -257,10 +240,6 @@ export function encodeBinaryEnvelope(value: unknown): Buffer | null {
   return out
 }
 
-/**
- * 解码 `[4B UInt32BE jsonLen][UTF-8 JSON][raw bytes...]` 二进制封包并还原
- * `Uint8Array` 附件；严格校验长度边界、附件计数与原型污染键。
- */
 export function decodeBinaryEnvelope(bytes: Uint8Array): Record<string, unknown> {
   if (!(bytes instanceof Uint8Array)) {
     throw new TypeError('binary envelope payload must be a Uint8Array')

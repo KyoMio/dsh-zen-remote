@@ -51,8 +51,6 @@ function recorder(store) {
   return events
 }
 
-// ---- 1. share / repeat share / unshare / repeat unshare: returns + events ----
-
 test('share and unshare return values and events', (t) => {
   const clock = makeClock(T0)
   const store = createShareStore({ file: tempFile(t), idleHours: 48, now: clock.now })
@@ -65,7 +63,6 @@ test('share and unshare return values and events', (t) => {
   assert.equal(store.share('a'), false, 'repeat share returns false')
   assert.equal(store.isShared('a'), true)
   assert.deepEqual(store.list(), [
-    // sharedAt frozen at the FIRST share, lastActivityAt refreshed to now.
     { sessionId: 'a', sharedAt: T0, lastActivityAt: T0 + 1_000, busy: false },
   ])
   assert.deepEqual(events, [{ type: 'shared', sessionId: 'a' }], 'repeat share emits nothing')
@@ -89,8 +86,6 @@ test('a virtual id (`zr~…`) never enters the table (MS-1 guard)', (t) => {
   assert.equal(store.isShared('zr~12345678~s1'), false, 'and it never lands in the table')
   assert.deepEqual(store.list(), [], 'the file-side table stays empty')
 })
-
-// ---- 2. idle expiry, touch pushes the deadline, touch ignores strangers ----
 
 test('idle expiry: sweep closes exactly at idleMs, touch defers', (t) => {
   const clock = makeClock(T0)
@@ -134,8 +129,6 @@ test('touch on an unshared session is a no-op', (t) => {
   assert.deepEqual(events, [])
 })
 
-// ---- 3. busy never idles out; clock restarts when busy ends ----
-
 test('busy sessions never expire; unbusying restarts the clock', (t) => {
   const clock = makeClock(T0)
   const store = createShareStore({ file: tempFile(t), idleHours: 48, now: clock.now })
@@ -166,16 +159,14 @@ test('setBusy is idempotent and ignores unshared sessions', (t) => {
 
   store.share('a')
   store.setBusy('a', true)
-  store.setBusy('a', true) // repeat true: no state change, must not restart clock
+  store.setBusy('a', true)
   clock.advance(IDLE_MS)
-  store.setBusy('a', false) // ends NOW, so the clock restarts here
+  store.setBusy('a', false)
   assert.equal(store.remainingMs('a'), IDLE_MS, 'the duplicate setBusy did not shift anything')
 
-  store.setBusy('ghost', true) // must not throw or create anything
+  store.setBusy('ghost', true)
   assert.equal(store.isShared('ghost'), false)
 })
-
-// ---- 4. setIdleHours takes effect immediately; invalid values ignored ----
 
 test('setIdleHours shrinks the budget and the next sweep applies it', (t) => {
   const clock = makeClock(T0)
@@ -200,8 +191,6 @@ test('invalid idleHours values are ignored (constructor falls back to 48)', (t) 
   for (const bad of [0, -5, 9000, Number.NaN, '3', null, Infinity]) store.setIdleHours(bad)
   assert.equal(store.remainingMs('b'), before, 'every invalid value left the 2h budget in place')
 })
-
-// ---- 5. inheritance through parentOf ----
 
 test('accessibility is inherited from a shared ancestor', (t) => {
   const clock = makeClock(T0)
@@ -257,8 +246,6 @@ test('isAccessible: cycles, depth cap, and throwing parentOf all return false', 
     'a throwing parentOf counts as "no parent"',
   )
 })
-
-// ---- 6. persistence across restarts + corruption handling ----
 
 test('state and timing survive a restart; busy does not', (t) => {
   const clock = makeClock(T0)
@@ -373,15 +360,13 @@ test('an id of "__proto__" survives the persist round-trip', (t) => {
   assert.equal(second.isShared('__proto__'), true, 'reloaded from the same file')
 })
 
-// ---- 7. touch write throttle: at most one disk write per 60s per session ----
-
 test('touch flushes to disk at most once per 60 seconds', (t) => {
   const clock = makeClock(T0)
   const file = tempFile(t)
   const store = createShareStore({ file, idleHours: 48, now: clock.now })
   const flushedAt = () => JSON.parse(fs.readFileSync(file, 'utf8')).sessions.a.lastActivityAt
 
-  store.share('a') // structural write, not throttled: lands immediately
+  store.share('a')
   assert.equal(flushedAt(), T0)
 
   clock.advance(30_000)
@@ -389,16 +374,14 @@ test('touch flushes to disk at most once per 60 seconds', (t) => {
   store.touch('a')
   assert.equal(flushedAt(), T0, 'inside the 60s window: memory updated, disk untouched')
 
-  clock.advance(31_000) // 61s since the share write
+  clock.advance(31_000)
   store.touch('a')
   assert.equal(flushedAt(), T0 + 61_000, 'past the window: the next touch writes')
 
-  clock.advance(10_000) // only 10s since the flush above
+  clock.advance(10_000)
   store.touch('a')
   assert.equal(flushedAt(), T0 + 61_000, 'throttled again')
 })
-
-// ---- 8. listener isolation + unsubscribe ----
 
 test('a throwing listener does not hurt the others or the operation', (t) => {
   const clock = makeClock(T0)
@@ -425,8 +408,6 @@ test('a throwing listener does not hurt the others or the operation', (t) => {
   ])
 })
 
-// ---- 9. hostile session ids are rejected everywhere ----
-
 test('invalid session ids are rejected by every method', (t) => {
   const clock = makeClock(T0)
   const store = createShareStore({ file: tempFile(t), idleHours: 48, now: clock.now })
@@ -439,7 +420,7 @@ test('invalid session ids are rejected by every method', (t) => {
     assert.equal(store.isShared(id), false)
     assert.equal(store.isAccessible(id, () => 'parent'), false)
     assert.equal(store.remainingMs(id), undefined)
-    store.touch(id) // must not throw, must not create
+    store.touch(id)
     store.setBusy(id, true)
   }
   assert.deepEqual(store.list(), [], 'nothing leaked into the table')

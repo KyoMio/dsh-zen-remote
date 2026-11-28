@@ -10,11 +10,8 @@
  * keep in sync — the user deleting the token by hand, or the official send
  * clearing the draft, makes the chips disappear on their own.
  */
-/** Exact host route registered by the node half (src/index.ts). */
 export declare const UPLOAD_ROUTE = "/_dsh/mobile-nav/upload";
-/** Workspace-relative directory uploads land in; also the `@` mention prefix. */
 export declare const UPLOAD_DIR = ".dsh-uploads";
-/** HTTP/error-code-preserving error thrown when the upload endpoint rejects a request. */
 export declare class UploadHttpError extends Error {
     readonly status: number;
     readonly code?: string;
@@ -106,7 +103,6 @@ export declare function writeMention(actions: DraftWriter, base: string, relPath
  * @returns the next draft; whitespace-only collapses to empty.
  */
 export declare function draftWithoutMention(draft: string, relPath: string): string;
-/** The filename part of a workspace-relative path. */
 export declare function leafOf(relPath: string): string;
 /**
  * Shorten a filename from the MIDDLE, so both the stem and the extension stay

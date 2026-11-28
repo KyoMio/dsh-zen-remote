@@ -1,18 +1,3 @@
-/* dsh-zen-remote · peer-gateway PG-1 (tasks/peer-gateway/PG-1.md)
- *
- * Two pure host-side modules, zero third-party deps, no I/O:
- *   - src/peer/crypto.ts  self-certifying Ed25519 identity, invite URIs,
- *     gateway challenge signing, join-key HMAC, ephemeral X25519 handshake
- *     with HKDF-derived dual-simplex AEAD ciphers and a 64-entry replay
- *     window that only ever advances on an AUTHENTICATED packet.
- *   - src/peer/wire.ts    the 28-byte big-endian routing header and the
- *     ≤1200B chacha20-poly1305 sealed frame built on those ciphers (the
- *     header rides as AAD, so a relay that only reads the plaintext
- *     header cannot flip a single routing bit undetected).
- *
- * Everything here drives the BUILT lib/peer/*.js like every other wiring
- * test in this repo.
- */
 'use strict'
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
@@ -81,8 +66,6 @@ function freshPeerSession(networkId = 'abcdef0123456789') {
   return { A, B, aEph, bEph, networkId, ciphersA, ciphersB }
 }
 
-// -- 1. Ed25519 self-certifying identity ---------------------------------------
-
 test('identity: raw 32B key halves + 8-hex self-certifying nodeId', () => {
   const id = generatePeerIdentity()
   assert.equal(typeof id.publicKeyHex, 'string')
@@ -90,7 +73,6 @@ test('identity: raw 32B key halves + 8-hex self-certifying nodeId', () => {
   assert.ok(looksLikeHex(id.publicKeyHex, 64), 'publicKeyHex is 64 lowercase hex chars')
   assert.ok(looksLikeHex(id.privateKeyHex, 64), 'privateKeyHex is 64 lowercase hex chars')
   assert.ok(looksLikeHex(id.nodeId, 8), 'nodeId is 8 lowercase hex chars')
-  // Self-certifying: nodeId = sha256(raw public key bytes), first 8 hex.
   const expected = createHash('sha256').update(Buffer.from(id.publicKeyHex, 'hex')).digest('hex').slice(0, 8)
   assert.equal(id.nodeId, expected)
 })
@@ -105,11 +87,10 @@ test('identity: two generations differ', () => {
 test('deriveNodeIdFromPublicKey: matches sha256 and rejects malformed input', () => {
   const id = generatePeerIdentity()
   assert.equal(deriveNodeIdFromPublicKey(id.publicKeyHex), id.nodeId)
-  // Malformed input must throw TypeError, never return a nodeId.
   assert.throws(() => deriveNodeIdFromPublicKey('not hex'), TypeError)
-  assert.throws(() => deriveNodeIdFromPublicKey('abcd'), TypeError) // too short
-  assert.throws(() => deriveNodeIdFromPublicKey(`${id.publicKeyHex}00`), TypeError) // too long
-  assert.throws(() => deriveNodeIdFromPublicKey(`${id.publicKeyHex.slice(0, 63)}g`), TypeError) // non-hex
+  assert.throws(() => deriveNodeIdFromPublicKey('abcd'), TypeError)
+  assert.throws(() => deriveNodeIdFromPublicKey(`${id.publicKeyHex}00`), TypeError)
+  assert.throws(() => deriveNodeIdFromPublicKey(`${id.publicKeyHex.slice(0, 63)}g`), TypeError)
   assert.throws(() => deriveNodeIdFromPublicKey(undefined), TypeError)
   assert.throws(() => deriveNodeIdFromPublicKey(null), TypeError)
 })
@@ -117,20 +98,15 @@ test('deriveNodeIdFromPublicKey: matches sha256 and rejects malformed input', ()
 test('verifySelfCertifyingNodeId: accepts the true pair, rejects tampering', () => {
   const id = generatePeerIdentity()
   assert.equal(verifySelfCertifyingNodeId(id.nodeId, id.publicKeyHex), true)
-  // Forged nodeId (valid shape, wrong binding).
   assert.equal(verifySelfCertifyingNodeId('deadbeef', id.publicKeyHex), false)
   assert.equal(verifySelfCertifyingNodeId('00000000', id.publicKeyHex), false)
-  // Tampered public key (one bit flipped keeps the shape, breaks the binding).
   const flipped = (BigInt('0x' + id.publicKeyHex) ^ 1n).toString(16).padStart(64, '0')
   assert.equal(verifySelfCertifyingNodeId(id.nodeId, flipped), false)
-  // Shape violations.
-  assert.equal(verifySelfCertifyingNodeId('ABCDEF01', id.publicKeyHex), false) // not lowercase
+  assert.equal(verifySelfCertifyingNodeId('ABCDEF01', id.publicKeyHex), false)
   assert.equal(verifySelfCertifyingNodeId(id.nodeId, 'zz'), false)
   assert.equal(verifySelfCertifyingNodeId('', id.publicKeyHex), false)
   assert.equal(verifySelfCertifyingNodeId(id.nodeId, ''), false)
 })
-
-// -- 2. invite URI parse/format -------------------------------------------------
 
 test('parseInviteUri: public domain defaults to wss/https on port 19393', () => {
   const p = parseInviteUri('zr-net://peer.example.com/0123456789abcdef')
@@ -203,20 +179,20 @@ test('parseInviteUri: invalid inputs return null, never throw', () => {
   const bad = [
     '',
     'not a uri',
-    'https://peer.example.com/0123456789abcdef', // wrong scheme
-    'zr-net://peer.example.com', // no path
-    'zr-net:///0123456789abcdef', // empty host
-    'zr-net://peer.example.com', // (no networkId segment)
-    'zr-net://peer.example.com/short', // networkId too short
-    'zr-net://peer.example.com/0123456789abcdef0', // networkId too long
-    'zr-net://peer.example.com/0123456789abcg', // non-hex networkId
-    'zr-net://peer.example.com/0123456789abcdef/extra', // extra path segment
-    'zr-net://peer.example.com:0/0123456789abcdef', // port 0
-    'zr-net://peer.example.com:65536/0123456789abcdef', // port too big
-    'zr-net://peer.example.com:abc/0123456789abcdef', // non-numeric port
-    'zr-net://peer.example.com:/0123456789abcdef', // empty port
-    'zr-net://peer example.com/0123456789abcdef', // space inside host
-    'zr-net://[::1/0123456789abcdef', // unclosed bracket
+    'https://peer.example.com/0123456789abcdef',
+    'zr-net://peer.example.com',
+    'zr-net:///0123456789abcdef',
+    'zr-net://peer.example.com',
+    'zr-net://peer.example.com/short',
+    'zr-net://peer.example.com/0123456789abcdef0',
+    'zr-net://peer.example.com/0123456789abcg',
+    'zr-net://peer.example.com/0123456789abcdef/extra',
+    'zr-net://peer.example.com:0/0123456789abcdef',
+    'zr-net://peer.example.com:65536/0123456789abcdef',
+    'zr-net://peer.example.com:abc/0123456789abcdef',
+    'zr-net://peer.example.com:/0123456789abcdef',
+    'zr-net://peer example.com/0123456789abcdef',
+    'zr-net://[::1/0123456789abcdef',
   ]
   for (const input of bad) {
     assert.equal(parseInviteUri(input), null, JSON.stringify(input))
@@ -318,8 +294,6 @@ test('GC-1a parseInviteUri: ?tls=0|1 on plain zr-net overrides host inference; l
   assert.equal(parseInviteUri('zr-net+insecure://peer.example.com/0123456789abcdef')?.defaultTls, false)
 })
 
-// -- 3. gateway challenge signature + join-key HMAC ------------------------------
-
 const GW = (() => {
   const identity = generatePeerIdentity()
   const params = {
@@ -376,8 +350,6 @@ test('computeJoinKeyProof/verifyJoinKeyProof: HMAC-SHA256 as specified', () => {
   assert.equal(verifyJoinKeyProof({ joinKey, challengeHex, networkId, nodeId, proofHex: 'aa' }), false, 'wrong length')
   assert.equal(verifyJoinKeyProof({ joinKey, challengeHex, networkId, nodeId, proofHex: undefined }), false)
 })
-
-// -- 4. PFS handshake + dual-simplex AEAD ciphers --------------------------------
 
 const SESSION = (() => {
   const A = generatePeerIdentity()
@@ -493,8 +465,6 @@ test('dual-simplex ciphers: A.tx === B.rx, B.tx === A.rx, tx !== rx', () => {
   }), TypeError)
 })
 
-// -- 5. wire: 28B header codec ----------------------------------------------------
-
 test('wire constants match the spec', () => {
   assert.equal(PEER_FRAME_MAGIC, 0x5a52)
   assert.equal(PEER_FRAME_VERSION, 0x01)
@@ -571,8 +541,6 @@ test('decodeFrameHeader: never throws, null on any malformed prefix', () => {
   assert.equal(decodeFrameHeader('not bytes'), null, 'non-buffer input')
 })
 
-// -- 5/6. sealed frames: AAD integrity + replay window ----------------------------
-
 const ROUTING_HEADER = (over) => ({
   frameType: PeerFrameType.DATA,
   srcNodeId: SESSION.A.nodeId,
@@ -593,14 +561,12 @@ test('pack/unpack round-trip; oversized plaintext throws RangeError; 1200B exact
   assert.equal(out.header.frameType, PeerFrameType.DATA)
   assert.equal(out.header.streamId, 42)
   assert.equal(out.header.seq, 1n)
-  // Maximum legal plaintext: exactly 1156 → frame exactly 1200.
   const maxFrame = packEncryptedFrame(ROUTING_HEADER({ seq: 2n }), Buffer.alloc(PEER_MAX_PLAINTEXT_BYTES, 7), SESSION.ciphersA)
   assert.equal(maxFrame.length, PEER_MAX_FRAME_BYTES)
   const maxOut = unpackEncryptedFrame(maxFrame, SESSION.ciphersB)
   assert.ok(maxOut)
   assert.deepEqual(Buffer.from(maxOut.plaintext), Buffer.alloc(PEER_MAX_PLAINTEXT_BYTES, 7))
   assert.throws(() => packEncryptedFrame(ROUTING_HEADER({ seq: 3n }), Buffer.alloc(PEER_MAX_PLAINTEXT_BYTES + 1), SESSION.ciphersA), RangeError)
-  // Empty plaintext is legal (pure-ack style frames).
   const empty = packEncryptedFrame(ROUTING_HEADER({ seq: 4n }), new Uint8Array(0), SESSION.ciphersA)
   assert.equal(empty.length, 44)
   assert.deepEqual(unpackEncryptedFrame(empty, SESSION.ciphersB).plaintext, new Uint8Array(0))
@@ -612,7 +578,7 @@ test('unpackEncryptedFrame: null on malformed envelope, never throws', () => {
   assert.equal(unpackEncryptedFrame(new Uint8Array(PEER_MAX_FRAME_BYTES + 1), SESSION.ciphersB), null, 'above 1200 bytes')
   assert.equal(unpackEncryptedFrame(frame, SESSION.ciphersA), null, 'opened with the WRONG direction (A rx is a different key)')
   const garbage = Buffer.from(frame)
-  garbage[30] ^= 0xff // flip one ciphertext byte
+  garbage[30] ^= 0xff
   assert.equal(unpackEncryptedFrame(garbage, SESSION.ciphersB), null, 'tampered ciphertext')
 })
 
@@ -625,17 +591,15 @@ test('AAD integrity: any tampered header byte fails to open, legit frame still o
     copy[index] ^= 0x01
     return copy
   }
-  const dstIndex = 8 // dstNodeId first byte
-  const streamIndex = 12 // streamId first byte
-  const typeIndex = 3 // frameType
+  const dstIndex = 8
+  const streamIndex = 12
+  const typeIndex = 3
   assert.equal(unpackEncryptedFrame(tamper(dstIndex), SESSION.ciphersB), null, 'tampered dstNodeId')
   assert.equal(unpackEncryptedFrame(tamper(streamIndex), SESSION.ciphersB), null, 'tampered streamId')
   assert.equal(unpackEncryptedFrame(tamper(typeIndex), SESSION.ciphersB), null, 'tampered frameType')
-  // The relay can READ the plaintext header for routing...
   const routed = decodeFrameHeader(frame)
   assert.equal(routed.srcNodeId, SESSION.A.nodeId)
   assert.equal(routed.dstNodeId, SESSION.B.nodeId)
-  // ...but flipping a routing bit mid-flight is still detected on open.
   const legit = unpackEncryptedFrame(frame, SESSION.ciphersB)
   assert.ok(legit)
   assert.equal(Buffer.from(legit.plaintext).toString(), 'payload')
@@ -656,7 +620,6 @@ test('replay window: sequential + in-window reorder OK, replay/expiry null, forg
     const out = unpackEncryptedFrame(send(seq), rx)
     return out ? Buffer.from(out.plaintext).toString() : null
   }
-  // Sequential.
   for (let seq = 0; seq <= 5; seq++) assert.equal(recv(seq), `msg-${seq}`, `sequential seq=${seq}`)
   // The classic reorder: a jump to 10 lands first, then the still-unseen
   // seq=7 arrives from behind and opens (in-window gap fill).
@@ -846,8 +809,6 @@ test('Electron BoringSSL AEAD compatibility: session seal/open uses aes-256-gcm 
   assert.deepEqual(openedByAesGcm, plaintext)
 })
 
-// -- 7. handshake envelope contract: pure zr-peer-hs-v2 (PS-1) ------------------
-//
 // PS-1：UDP 与 WS 共用单一 v2 签名信封（zr-peer-hs-v2，含 nonce）：
 //   - 仅保留 hs: 2 与单一 sigHex（绝不再发或降级旧 zr-punch-v1 / sig2Hex）；
 //   - UDP 不设时间窗（timeWindowMs=0），WS 保持 ±30s——差异以路径参数表达；
@@ -943,7 +904,6 @@ test('PS-1 build: HELLO carries single zr-peer-hs-v2 sigHex and hs: 2 without si
     true,
     'sigHex verifies under zr-peer-hs-v2 including nonce',
   )
-  // A HELLO cannot pretend the peer ephemeral is known.
   assert.throws(() => buildPeerHandshakeEnvelope({
     kind: 'hello',
     networkId: ENV.networkId,
@@ -986,7 +946,6 @@ test('PS-1 build: ACK binds both node ids, both ephemerals, nonce and ts under s
     }),
     true,
   )
-  // An ACK must bind a real ephemeral — null and the zero placeholder are both rejected.
   assert.throws(() => buildPeerHandshakeEnvelope({
     kind: 'ack', networkId: ENV.networkId, identity: ENV.B, selfEphPubHex: ENV.bEph.publicKeyHex,
     peerNodeId: ENV.A.nodeId, peerEphPubHex: null, nonce: ENV.nonce, timestamp: ENV.timestamp,
@@ -1047,7 +1006,6 @@ test('PS-1 no-fallback: tampered fields, wrong hs marker, or legacy zr-punch-v1 
   assert.equal(parseAs(mutate({ timestamp: ENV.timestamp + 1 }), ENV.B.nodeId), null, 'tampered timestamp rejected')
   assert.equal(parseAs(mutate({ ephPubHex: ENV.bEph.publicKeyHex }), ENV.B.nodeId), null, 'tampered ephPubHex rejected')
 
-  // Even a validly signed HELLO carrying an all-zero sender ephemeral key is rejected on parse.
   const zeroSenderHello = buildPeerHandshakeEnvelope({
     kind: 'hello', networkId: ENV.networkId, identity: ENV.A, selfEphPubHex: PEER_HS_ZERO_EPH_PUB,
     peerNodeId: ENV.B.nodeId, peerEphPubHex: null, nonce: ENV.nonce, timestamp: ENV.timestamp,
@@ -1099,7 +1057,6 @@ test('PC-12 parse: malformed input returns null and never throws; WS zero-paddin
   const padded = Buffer.concat([good, Buffer.alloc(20)])
   const unpadded = parseAs(good, ENV.B.nodeId)
   assert.deepEqual(parseAs(padded, ENV.B.nodeId), unpadded)
-  // 形形色色的坏输入：null、不抛。
   assert.equal(parseAs(Buffer.alloc(0), ENV.B.nodeId), null)
   assert.equal(parseAs(Buffer.from('not json at all', 'utf8'), ENV.B.nodeId), null)
   assert.equal(parseAs(Buffer.from('[]', 'utf8'), ENV.B.nodeId), null)
@@ -1127,8 +1084,6 @@ test('PC-12 size: a real dual ACK measures inside the 1200B gateway frame budget
   assert.ok(bytes.length <= 900, `dual ACK measures ${bytes.length}B — ≥272B headroom under the 1172B payload budget`)
   assert.ok(helloBytes.length <= bytes.length, 'HELLO is no larger than ACK')
 })
-
-// ---- PS-4a: backend invite assembler (migrated from check-wizard-ui.mjs) ------
 
 test('PS-4a assembleInviteUri: positive samples round-trip through parseInviteUri', () => {
   const bare = assembleInviteUri({ gatewayAddress: 'gw.example.com', networkId: '0123456789ABCDEF' })
@@ -1158,16 +1113,13 @@ test('PS-4a assembleInviteUri: positive samples round-trip through parseInviteUr
     assert.equal(plain.ok, true, address)
     const parsed = parseInviteUri(plain.inviteUri)
     assert.equal(parsed?.defaultTls, false, address)
-    // GC-1a: unified zr-net:// with the plaintext flag riding ?tls=0.
     assert.ok(plain.inviteUri.startsWith('zr-net://') && plain.inviteUri.endsWith('?tls=0'), address)
   }
 
-  // GC-1a: an explicit https scheme on a private host rides ?tls=1 instead of zr-nets://.
   const lanTls = assembleInviteUri({ gatewayAddress: 'https://10.0.0.1:4088', networkId: '0123456789abcdef' })
   assert.equal(lanTls.inviteUri, 'zr-net://10.0.0.1:4088/0123456789abcdef?tls=1')
   assert.equal(parseInviteUri(lanTls.inviteUri)?.defaultTls, true, 'the explicit TLS flag overrides the private-host default')
 
-  // GC-1a: mDNS / home-network suffixes count as private — no query needed.
   const mdns = assembleInviteUri({ gatewayAddress: 'nas.local:19393', networkId: '0123456789abcdef' })
   assert.equal(mdns.inviteUri, 'zr-net://nas.local:19393/0123456789abcdef')
   assert.equal(parseInviteUri(mdns.inviteUri)?.defaultTls, false, 'an mDNS name infers plaintext')

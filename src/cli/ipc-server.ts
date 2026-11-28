@@ -39,13 +39,10 @@ import { WIZARD_ROUTE_PREFIX } from '../wizard/routes.js'
  * upgrade the plugin). */
 export const CLI_PROTOCOL_VERSION = 1
 
-/** The protocol handshake route. */
 export const CLI_PING_ROUTE = '/_dsh/zen-remote/cli/ping'
 
-/** The config-write route (POST `{set, unset}` → the anti-shadowing writer). */
 export const CLI_CONFIG_ROUTE = '/_dsh/zen-remote/cli/config'
 
-/** Socket file / pipe basename: `zen-remote-cli.sock`, `-2.sock`, … */
 export const CLI_SOCKET_BASENAME = 'zen-remote-cli'
 
 /** How long a fully-released IPC server waits for a re-acquire (the hot
@@ -53,10 +50,8 @@ export const CLI_SOCKET_BASENAME = 'zen-remote-cli'
  * refcount 0 is momentary during every reload). Exported for tests. */
 export const CLI_CLOSE_GRACE_MS = 250
 
-/** Inbound config body cap — the CLI writes a few fields at a time. */
 const MAX_BODY_BYTES = 16 * 1024
 
-/** Socket paths the process still holds, for the exit-time cleanup. */
 const boundSocketFiles = new Set<string>()
 let exitHookInstalled = false
 
@@ -67,7 +62,7 @@ function ensureExitHook(): void {
     for (const path of boundSocketFiles) {
       try {
         unlinkSync(path)
-      } catch { /* already gone */ }
+      } catch {}
     }
   })
 }
@@ -91,19 +86,12 @@ export function candidateSocketPaths(dshHome: string, platform: NodeJS.Platform 
   return out
 }
 
-/** One role-gated handler set the IPC server forwards to — the row-scoped
- * closures src/index.ts builds per apply (per role branch). */
 export interface CliIpcDelegate {
   /** The CURRENT effective role, re-read per request (a volatile row field). */
   role(): 'host' | 'client' | 'peer'
-  /** The row's display name (this device's name on a client). */
   serverName(): string
-  /** The profile context's name, when the composition has one. */
   profileName(): string | undefined
-  /** This package's version, for the handshake header and ping body. */
   pluginVersion(): string
-  /** The anti-shadowing config write (src/cli/config-writer.ts, wired with
-   * the row object and the restart watcher's checkNow). */
   writeConfig(input: { set?: Record<string, unknown>; unset?: readonly string[] }):
     | { ok: true; values: ZenRemoteConfig }
     | { ok: false; code: 'env-shadowed'; field: string; envVar: string }
@@ -121,16 +109,12 @@ export type CliRouteHandler = (req: IncomingMessage, res: ServerResponse) => voi
 export interface CliIpcServerOptions {
   dshHome: string
   delegate: CliIpcDelegate
-  /** Bind-shape override (tests pin both platforms' candidate lists). */
   platform?: NodeJS.Platform
 }
 
 export interface CliIpcServer {
-  /** The candidate path this instance actually bound. */
   readonly socketPath: string
-  /** Hot reload: replace the delegate without touching the socket. */
   swapDelegate(delegate: CliIpcDelegate): void
-  /** Close the server, clean the socket file, and answer once drained. */
   close(): Promise<void>
 }
 
@@ -216,7 +200,7 @@ export async function createCliIpcServer(options: CliIpcServerOptions): Promise<
       try {
         unlinkSync(candidate)
       } catch {
-        continue // unwritable squatter — try the next name
+        continue
       }
     }
     const server = createServer(routeListener)
@@ -229,8 +213,6 @@ export async function createCliIpcServer(options: CliIpcServerOptions): Promise<
       socketPath = candidate
       break
     } catch (error) {
-      // EADDRINUSE (another process won the race) or any other bind failure
-      // — the remaining candidates are the fallback, never a crash.
       server.close()
       if (!isErrnoCode(error, 'EADDRINUSE')) void error
       continue
@@ -242,9 +224,8 @@ export async function createCliIpcServer(options: CliIpcServerOptions): Promise<
   if (!isWin) {
     try {
       chmodSync(socketPath, 0o600)
-    } catch { /* exotic filesystems — the 0700 home is the outer wall */ }
+    } catch {}
   } else {
-    // Named pipes carry no unlinkable file; nothing to register for exit.
   }
   if (!isWin) {
     boundSocketFiles.add(socketPath)
@@ -275,7 +256,7 @@ export async function createCliIpcServer(options: CliIpcServerOptions): Promise<
           if (!isWin) {
             try {
               unlinkSync(socketPath)
-            } catch { /* the server's own close unlink usually got here first */ }
+            } catch {}
           }
           resolve()
         }
@@ -399,9 +380,6 @@ async function handleCliRequest(
 
     responseJson(res, 404, { ok: false, error: { code: 'not-found', message: 'Unknown CLI route' } })
   } catch (error) {
-    // A malformed req.url (`new URL` throwing) or a broken delegate must
-    // never escape as an unhandled rejection — the handler owns the whole
-    // response lifecycle.
     if (!res.headersSent) {
       responseJson(res, 500, { ok: false, error: { code: 'internal', message: error instanceof Error ? error.message : String(error) } })
     } else {
@@ -433,8 +411,6 @@ function wrongRole(res: ServerResponse, role: 'host' | 'client' | 'peer', requir
   responseJson(res, 409, { ok: false, error: { code: 'wrong-role', role, required } })
 }
 
-// --- module-level reuse coordinator (hot reload) -----------------------------
-//
 // One server per process per dshHome. apply() acquires with ITS delegate;
 // the next apply swaps; the refcount only reaches zero across a reload
 // momentarily, and the grace period eats that moment instead of tearing the
@@ -511,8 +487,6 @@ export function acquireCliIpcServer(dshHome: string, delegate: CliIpcDelegate): 
         if (created.pendingDelegate !== undefined) server.swapDelegate(created.pendingDelegate)
       })
       .catch(() => {
-        // Every candidate was taken by live instances — drop the slot so a
-        // later acquire can retry from scratch.
         if (acquisitions.get(dshHome) === created) acquisitions.delete(dshHome)
       })
   }

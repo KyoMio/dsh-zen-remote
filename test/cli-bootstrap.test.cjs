@@ -34,7 +34,7 @@ function makeHome(tag) {
 }
 
 function cleanup(home) {
-  try { fs.rmSync(home, { recursive: true, force: true }) } catch { /* best effort */ }
+  try { fs.rmSync(home, { recursive: true, force: true }) } catch {}
 }
 
 function mkdirIn(home, ...parts) {
@@ -98,10 +98,6 @@ function captureStdout() {
   return { lines, write: (text) => lines.push(text), text: () => lines.join('') }
 }
 
-// ===========================================================================
-// 验收 1：args.ts 参数解析
-// ===========================================================================
-
 test('args: 命令路由全表——help/version/未知命令/host·client 子命令族与 target', async () => {
   const { parseCliArgs } = await import(ARGS_URL)
   const cases = [
@@ -140,7 +136,6 @@ test('args: 命令路由全表——help/version/未知命令/host·client 子�
     if (c.target !== undefined) assert.equal(parsed.target, c.target, `target of ${JSON.stringify(c.argv)}`)
     if (c.all === true) assert.equal(parsed.options.all, true, `--all of ${JSON.stringify(c.argv)}`)
   }
-  // 不带 target 的命令 target 为 undefined。
   assert.equal(parseCliArgs(['client', 'unpair']).target, undefined)
   assert.equal(parseCliArgs(['client', 'list']).target, undefined)
 })
@@ -167,7 +162,6 @@ test('args: 全局参数默认值与显式值；全局 flag 可放在命令之�
   assert.equal(full.options.yes, true)
   assert.equal(full.options.noWait, true)
 
-  // 缺值 / 非法值的 --wait 退回默认 20；未知 flag 被记录不炸。
   assert.equal(parseCliArgs(['status', '--wait']).options.wait, 20)
   assert.equal(parseCliArgs(['status', '--wait', 'abc']).options.wait, 20)
   const unknownFlag = parseCliArgs(['status', '--wat', '--json'])
@@ -217,10 +211,8 @@ test('args: setup 的全套参数与 --role peer / 非法角色识别', async ()
   assert.equal(o.name, '茶壶机')
   assert.equal(o.all, true)
 
-  // --mode 与 --ingress 同义。
   assert.equal(parseCliArgs(['setup', '--mode', 'lan']).options.mode, 'lan')
 
-  // peer：PG-10 起正式启用——合法角色不再标记 issue；非法值标记 invalid。
   const peer = parseCliArgs(['setup', '--role', 'peer'])
   assert.equal(peer.options.role, 'peer', 'the raw value survives')
   assert.equal(peer.options.roleIssue, undefined, 'peer is an accepted role since PG-10')
@@ -229,7 +221,6 @@ test('args: setup 的全套参数与 --role peer / 非法角色识别', async ()
   assert.equal(bad.options.roleIssue, 'invalid')
   assert.equal(parseCliArgs(['setup', '--role', 'client']).options.roleIssue, undefined)
 
-  // --https-port 非法值 → undefined。
   assert.equal(parseCliArgs(['setup', '--https-port', 'x']).options.httpsPort, undefined)
 })
 
@@ -248,10 +239,6 @@ test('args: status 的 --debug 形态——带路径 / 纯开关 / 后跟 flag',
   assert.equal(followedByFlag.options.debugPath, undefined)
   assert.equal(followedByFlag.options.json, true, 'the following flag is still parsed as an option')
 })
-
-// ===========================================================================
-// 验收 2：i18n.ts 语言解析与双语词典
-// ===========================================================================
 
 test('i18n: resolveCliLang 按 --lang > ZEN_REMOTE_LANG > LC_ALL/LC_MESSAGES/LANG 解析', async () => {
   const { resolveCliLang } = await import(I18N_URL)
@@ -299,13 +286,8 @@ test('i18n: createTranslator 双语输出、参数插值、缺键回退，且文
   assert.match(zh('err.roleGate.peerCommands'), /[\u4e00-\u9fff]/u, 'the zh copy is Chinese')
   assert.doesNotMatch(en('err.roleGate.peerCommands'), /[\u4e00-\u9fff]/u, 'the en copy is free of Chinese')
 
-  // 缺键回退：返回键名本身，不打空字符串。
   assert.equal(zh('no.such.key'), 'no.such.key')
 })
-
-// ===========================================================================
-// 验收 3：qr-terminal.ts 终端二维码
-// ===========================================================================
 
 test('qr-terminal: 配对 URL 渲染出非空半高块矩阵（等宽行、静区、限定字符集）；超长串返回 null', async () => {
   const { renderTerminalQr } = await import(QR_URL)
@@ -321,15 +303,10 @@ test('qr-terminal: 配对 URL 渲染出非空半高块矩阵（等宽行、静�
   assert.match(lines[lines.length - 1], /^ +$/u, 'the bottom quiet zone is blank')
   assert.ok(rendered.includes('█') || rendered.includes('▀') || rendered.includes('▄'), 'dark modules exist')
 
-  // 容量边界：v5-L 恰好 106 字节可以，107 起返回 null。
   assert.ok(renderTerminalQr('x'.repeat(106)), '106 bytes still fits')
   assert.equal(renderTerminalQr('x'.repeat(107)), null, '107 bytes is over capacity')
   assert.equal(renderTerminalQr('https://x.example/?' + 'a'.repeat(100)), null)
 })
-
-// ===========================================================================
-// 验收 4：scanCandidateProfiles 候选扫描
-// ===========================================================================
 
 test('scanCandidateProfiles: 剔除 desktop/node_modules/.开头/非目录，web 保底置顶', async () => {
   const { scanCandidateProfiles } = await import(BOOTSTRAP_URL)
@@ -346,7 +323,6 @@ test('scanCandidateProfiles: 剔除 desktop/node_modules/.开头/非目录，web
       'desktop/node_modules/.hidden/loose.txt are gone; web sits at index 0 even with no web dir')
     assert.deepEqual(scanned.map((p) => p.installed), [false, false])
 
-    // 已有真实 web 目录时同样置顶，不重复。
     mkdirIn(home, 'profiles', 'web')
     assert.deepEqual(scanCandidateProfiles(home).map((p) => p.name), ['web', 'work'])
   } finally {
@@ -387,10 +363,6 @@ test('scanCandidateProfiles: 没有 profiles 目录时只保底 web', async () =
     cleanup(home)
   }
 })
-
-// ===========================================================================
-// 验收 5（上半）：ensurePluginInstalled 多选安装与 desktop 拒绝
-// ===========================================================================
 
 function fakePrompter(multiAnswer) {
   const calls = []
@@ -474,7 +446,6 @@ test('ensurePluginInstalled: 已有 profile 装了插件则跳过；非交互缺
   const bootstrap = await import(BOOTSTRAP_URL)
   const home = makeHome('install-rest')
   try {
-    // 已安装：不 spawn，preferredProfile 取 web。
     writeProfilePackage(home, 'web', { dependencies: { 'dsh-zen-remote': '^2' } })
     mkdirIn(home, 'profiles', 'other')
     const spawnCalls = []
@@ -488,7 +459,6 @@ test('ensurePluginInstalled: 已有 profile 装了插件则跳过；非交互缺
     assert.equal(done.preferredProfile, 'web')
     assert.deepEqual(done.targets, ['web'])
 
-    // 非交互 + 无 --profile + 全都没装：缺省 web。
     const emptyHome = makeHome('install-default')
     try {
       const spawns = []
@@ -501,7 +471,6 @@ test('ensurePluginInstalled: 已有 profile 装了插件则跳过；非交互缺
       assert.equal(def.ok, true)
       assert.deepEqual(spawns, [['dsh', ['plugin', '--profile', 'web', 'add', 'dsh-zen-remote']]])
 
-      // 安装失败：ok=false + 手动命令原样打印。
       const failOut = captureStdout()
       const failed = await bootstrap.ensurePluginInstalled({
         dshHome: emptyHome,
@@ -515,7 +484,6 @@ test('ensurePluginInstalled: 已有 profile 装了插件则跳过；非交互缺
       assert.equal(failed.manualCommand, 'dsh plugin --profile work add dsh-zen-remote')
       assert.match(failOut.text(), /dsh plugin --profile work add dsh-zen-remote/u, 'the manual command is printed verbatim')
 
-      // 显式 --profile 即使已有安装也照跑（幂等 add）。
       const spawns2 = []
       const forced = await bootstrap.ensurePluginInstalled({
         dshHome: home,
@@ -532,10 +500,6 @@ test('ensurePluginInstalled: 已有 profile 装了插件则跳过；非交互缺
     cleanup(home)
   }
 })
-
-// ===========================================================================
-// 非交互铁律 + 默认 readline prompter
-// ===========================================================================
 
 test('非交互铁律：非 TTY / --yes 下缺必填参数立即抛 MissingRequiredOptionError，绝不挂起', async () => {
   const bootstrap = await import(BOOTSTRAP_URL)
@@ -576,10 +540,6 @@ test('默认 readline prompter：inputText 默认值与 confirm 在管道流上�
   }
 })
 
-// ===========================================================================
-// discoverCliSockets：存活 / 版本不匹配 / EACCES / explicitSocket
-// ===========================================================================
-
 test('discoverCliSockets: 存活 socket 进 live；版本不匹配进 versionMismatch；EACCES 进 permissionDenied', { skip: IS_WIN }, async () => {
   const ipcClient = await import(IPC_CLIENT_URL)
   const ipc = await import(IPC_SERVER_URL)
@@ -602,7 +562,6 @@ test('discoverCliSockets: 存活 socket 进 live；版本不匹配进 versionMis
     assert.equal(found.versionMismatch.length, 0)
     assert.equal(found.permissionDenied.length, 0)
 
-    // 版本不匹配：裸 http server 顶着候选路径回 cliProtocolVersion 999。
     fake = await startFakePingServer(path.join(fakeHome, 'zen-remote-cli.sock'), {
       ok: true, cliProtocolVersion: 999, pluginVersion: '9.9.9', pid: 1, role: 'host', serves: true, connects: false, serverName: 'fake',
     })
@@ -620,7 +579,7 @@ test('discoverCliSockets: 存活 socket 进 live；版本不匹配进 versionMis
     assert.deepEqual(denied.permissionDenied, [eacces.socketPath])
   } finally {
     if (eacces !== undefined) {
-      try { fs.chmodSync(eacces.socketPath, 0o600) } catch { /* ignore */ }
+      try { fs.chmodSync(eacces.socketPath, 0o600) } catch {}
       await eacces.close()
     }
     if (fake !== undefined) await new Promise((resolve) => fake.close(resolve))
@@ -635,10 +594,8 @@ test('discoverCliSockets: explicitSocket 只探测指定路径', { skip: IS_WIN 
   let server
   try {
     server = await startIpcServer(home)
-    // 指向不存在的路径：家里明明有存活 socket 也不去碰它。
     const none = await ipcClient.discoverCliSockets({ dshHome: home, explicitSocket: path.join(home, 'nope.sock') })
     assert.equal(none.live.length, 0)
-    // 指向存活路径：只有它进 live。
     const exact = await ipcClient.discoverCliSockets({ dshHome: home, explicitSocket: server.socketPath })
     assert.equal(exact.live.length, 1)
     assert.equal(exact.live[0].socketPath, server.socketPath)
@@ -708,10 +665,6 @@ test('ipc-client: createCliIpcClient 的 ping/getStatus/writeConfig 走真实 so
   }
 })
 
-// ===========================================================================
-// 验收 6（下半）：ensureDshRunning 自动拉起
-// ===========================================================================
-
 test('ensureDshRunning: 已有 socket 直接连通；多实例时优先选目标角色', { skip: IS_WIN }, async () => {
   const bootstrap = await import(BOOTSTRAP_URL)
   const home = makeHome('launch-live')
@@ -760,7 +713,7 @@ test('ensureDshRunning: socket EACCES 报跨用户错误并提示 sudo -E，不�
     assert.equal(recorder.calls.length, 0, 'a permission problem is not a missing-daemon problem')
   } finally {
     if (server !== undefined) {
-      try { fs.chmodSync(server.socketPath, 0o600) } catch { /* ignore */ }
+      try { fs.chmodSync(server.socketPath, 0o600) } catch {}
       await server.close()
     }
     cleanup(home)
@@ -804,7 +757,6 @@ test('ensureDshRunning: Linux 检测 systemctl --user 单元并拉起，随后�
 test('ensureDshRunning: macOS launchctl kickstart 拉起；无服务时 open -a 拉起 App', { skip: IS_WIN }, async () => {
   const bootstrap = await import(BOOTSTRAP_URL)
 
-  // 分支 1：launchd 服务存在 → kickstart。
   const home1 = makeHome('launch-mac-ks')
   let server1
   try {
@@ -830,7 +782,6 @@ test('ensureDshRunning: macOS launchctl kickstart 拉起；无服务时 open -a 
     cleanup(home1)
   }
 
-  // 分支 2：无 launchd 服务 → App 存在 → open -a（App 路径注入以避开真机差异）。
   const home2 = makeHome('launch-mac-open')
   const fakeApp = path.join(makeHome('launch-app'), 'Fake Harness.app')
   fs.mkdirSync(fakeApp, { recursive: true })

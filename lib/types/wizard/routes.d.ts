@@ -1,33 +1,3 @@
-/**
- * Wizard route skeleton (GW-4, extended by GW-5): every
- * `/_dsh/zen-remote/admin/wizard/*` route the gateway wizard serves, with
- * the security walls applied to ALL of them, in this order:
- *
- *   1. `connection.admit` — webServer-registered routes skip DSH's `/api`
- *      authentication, so each request asks the connection service first;
- *      its rejection is relayed verbatim (401/403).
- *   2. The gateway marker. A request wearing `x-zen-remote-via` came
- *      THROUGH the gateway from a remote device. Unlike the admin status
- *      route there is no read-only exception: the wizard is a server-owner
- *      surface, and a remote device gets a flat 403 `via-gateway` — GET
- *      included. The marker wall runs BEFORE same-origin because a
- *      forwarded request presents as same-origin (the gateway rewrites
- *      Origin/Host onto the upstream origin); the marker is the only thing
- *      identifying it.
- *   3. `sameOriginPost` for every POST.
- *
- * Real routes: `GET /wizard/status` (the sanitized projection from
- * status.ts — reads only, never mutates) and, since GW-5, `POST
- * /wizard/trust-proxy` (merge one detected proxy IP into the persisted
- * `trustedProxies` list). Every other POST under the prefix is a 501
- * placeholder; later tasks fill those in. GET /status answers from a
- * per-request config resolution and the injected runtime probe; a throwing
- * runtime probe degrades to "nothing configured" instead of failing the
- * read.
- *
- * The handler is built by a factory so the tests drive it over a real
- * socket with mock admit/config (same seam as the admin routes).
- */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AdminAdmission, AdminConfigSnapshot } from '../admin-routes.js';
 import type { ConfigSource } from '../config.js';

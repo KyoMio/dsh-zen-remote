@@ -109,8 +109,6 @@ export type SessionField = 'request.sessionId' | 'request.address' | 'request.pa
  * answers with the relay's filtered ones (merge-streams.ts).
  */
 export declare const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField[]>>;
-/** Optional session-locating fields checked/restored when present (keeps
- * `CLIENT_METHOD_FIELDS` identically keyed to `RELAY_METHODS[endpoint].fields`). */
 export declare const OPTIONAL_CLIENT_METHOD_FIELDS: Partial<Record<string, readonly SessionField[]>>;
 /** `dispatchRpc`'s failure shape as the UI mandates it: dsh-client-connection's
  * server-response parser (`invalid server-response failure`) and the gateway's
@@ -172,8 +170,6 @@ export type DispatchEnvelope = {
  * control from a connection that is not there.
  */
 export declare const REMOTE_READ_METHODS: ReadonlySet<string>;
-/** Whether `endpoint` (a client-table method) is a remote WRITE: anything
- * the read whitelist does not name (T34-fix). */
 export declare function isRemoteWrite(endpoint: string): boolean;
 /**
  * Stream endpoints whose caller-supplied `uplink` iterable and
@@ -252,9 +248,7 @@ export type CurrentSessionRead = {
     kind: 'open';
     sessionId: string;
 };
-/** One remote-call failure in the diagnostics ring. */
 export interface InterceptFailureRecord {
-    /** ISO timestamp of the moment the failure was recorded. */
     time: string;
     endpoint: string;
     code: string;
@@ -289,7 +283,6 @@ export interface IncompatibleCallRecord {
  * here and stays the fingerprint layer's job.
  */
 export declare const INCOMPATIBLE_CALL_CODES: ReadonlySet<string>;
-/** The behavior self-check's verdict (spike §4.1 check 4). */
 export type SelfCheckResult = {
     ok: true;
 } | {
@@ -313,22 +306,12 @@ export interface ClosedSessionRecord {
     sessionId: string;
     reason: 'manual' | 'client' | 'idle';
 }
-/** What the client status route surfaces about the interception. Contains
- * only shapes, counters and codes — never a token. */
 export interface InterceptDiagnostics {
     installed: boolean;
     shape: GatewayShapeCheck;
-    /** Set once the wiring's startup self-check ran; undefined while it is
-     * still in flight. */
     selfCheck?: SelfCheckResult;
-    /** The most recent remote-call failures, oldest first, capped at 20. */
     recentFailures: InterceptFailureRecord[];
-    /** The most recent VALIDATION-refused remote calls (T42), oldest first,
-     * capped at 50 — the runtime-degradation half of the version-tolerance
-     * diagnostics. */
     incompatibleCalls: IncompatibleCallRecord[];
-    /** Remote sessions closed server-side while a page had them open (T34),
-     * oldest first, capped at 200. */
     closedSessions: ClosedSessionRecord[];
 }
 /** PB-25b: one merged global stream's share of the KNOWN-real-session
@@ -344,91 +327,32 @@ export interface SessionInventorySlot {
     dispose(): void;
 }
 export interface InstallInterceptOptions {
-    /** The RAW gateway instance (`ctx.typertGateway[symbols.original]`), not
-     * the cordis proxy — own properties on the proxy are ignored by everyone. */
     raw: object;
-    /** SINGLE-SERVER mode (the original wiring, kept for compatibility): the
-     * one client relay client the calls travel through. Either this +
-     * {@link getServerId}, or {@link pool} — never required together. */
     relay?: RelayClient;
-    /** SINGLE-SERVER mode: the CURRENT handshake's server id, read live per
-     * call; `undefined` (never handshook) makes every remote call a
-     * `remote-offline` — a different fact from pointing at the wrong server
-     * (`remote-mismatch`). */
     getServerId?: () => string | undefined;
-    /** MS-3 POOL mode: the multi-server relay pool (up to
-     * `MAX_PAIRED_SERVERS` paired servers). When present it replaces the
-     * single-relay routing: every call/stream/event routes by the virtual
-     * id's `serverId` to the matching pool entry, and the three global reads
-     * plus the model catalog merge ALL paired servers in pairing order. */
     pool?: RelayPool;
-    /** Progress logging, wired to the context logger by index.ts. */
     log?: (format: string, ...args: unknown[]) => void;
-    /** Clock/timers for the merged streams' reopen backoff (CP4); defaults to
-     * the same real clock the relay client's ladder uses. Tests inject a
-     * manual clock to drive the reopen delays without real waiting. */
     clock?: RelayClock;
-    /** The current-session signal, read live per use (T62): the browser half
-     * reports the host UI's open session through the client route
-     * (`current-session`) and the wiring holds the latest value here. The
-     * intercept runs in the BACKEND Node process — the browser's localStorage
-     * is not reachable from it, which is exactly what the T58 localStorage
-     * read got wrong — so the value must be carried in. Default: permanently
-     * `unavailable` (the conservative fallback — tombstones stay). */
     getCurrentSession?: () => CurrentSessionRead;
-    /** PB-25b: the inventory slot factory — one slot per merged global stream
-     * (only the workspace merger ever reports; the control merger has no
-     * session inventory). The wiring unions the live slots' shares into the
-     * set the plugin-route rewrite consults. MS-3: the factory receives the
-     * slot's `serverId`, so a pool wiring can keep per-server inventories
-     * (the plain single-server wiring can ignore the argument). Absent: no
-     * shares are ever reported and the plugin-route value scan stays exactly
-     * the request-local behavior. */
     createSessionInventorySlot?: (serverId?: string) => SessionInventorySlot;
-    /** Language for error messages and sidebar group suffixes (`'zh'` default,
-     * `'en'` English). Accepts a getter for live resolution. */
     lang?: InterceptLang | (() => InterceptLang) | undefined;
-    /** T4: optional in-memory session history cache (instance, options, or `false`
-     * to disable). Defaults to a `64 MiB` cache using the install clock. */
     historyCache?: SessionHistoryCache | SessionHistoryCacheOptions | false;
-    /** T5: optional cold-safe automatic session prewarm options, or `false` to disable. */
     prewarm?: SessionPrewarmOptions | false;
 }
 export interface InterceptHandle {
-    /** Remove both own properties, restoring exactly what was installed over
-     * (another wrapper's value, or nothing). Idempotent. */
     uninstall(): void;
-    /** The status-route view: installed flag, the shape verdict recorded at
-     * install time, the self-check verdict, the failure ring. */
     diagnostics(): InterceptDiagnostics;
-    /** How many calls entered each wrapper (local passthroughs included) —
-     * diagnostic traffic counters for the status surface; the behavior
-     * self-check proves "the wrap was reached" by probe-payload identity
-     * instead. */
     wrappedCalls(): {
         openWireStream: number;
         dispatchRpc: number;
     };
-    /** Record the wiring's self-check verdict (and uninstall + log on
-     * failure — the wiring owns that decision, this only records). */
     noteSelfCheck(result: SelfCheckResult): void;
     /** T62: the browser just reported a new current-session value (the
      * client route's sink calls this). Every live merged global stream
      * re-judges NOW — the mergers dedupe no-change calls — instead of
      * waiting for the next frame or the 1s fallback poll. */
     currentSessionChanged(): void;
-    /** PB-26a: trigger a summary-sync check for virtual session ids discovered
-     * OUTSIDE workspace/follow (a sidechat childId the plugin bridge just
-     * minted in a response rewrite, for instance). Empty and non-virtual
-     * entries are dropped; a batch with nothing left is a no-op. Reaches every
-     * live merged `$events` stream, and the pending slot when none is open. */
     nudgeSummarySync(ids: readonly string[]): void;
-    /** MS-3 (pool mode only meaningful, harmless otherwise): the pool's entry
-     * set or any entry's identity moved — the wiring forwards the pool's
-     * `onServerRemoved` / `onStateChange` callbacks here. Every live merged
-     * stream re-scans `pool.entries()` NOW: slots for removed entries leave
-     * (only THAT server's shown groups and pending events are torn down),
-     * slots for new entries start, and renames re-title the groups. */
     notePoolEvent(): void;
     /** P55-2: resolve which remote session (serverId + real sessionId) should
      * serve a path-only `/api/file?path=...` request, or `undefined` when the
@@ -440,7 +364,6 @@ export interface InterceptHandle {
         serverId: string;
         sessionId: string;
     } | undefined;
-    /** T4: read-only snapshot of the in-memory session history cache stats. */
     historyCacheStats?(): SessionHistoryCacheStats;
 }
 /**
@@ -455,9 +378,7 @@ export declare function runWithoutIntercept<T>(fn: () => T): T;
  * `wireStream.open` and `dispatchEventResult` bypass {@link installIntercept}.
  */
 export declare function createLocalOnlyGateway<G extends object>(gateway: G): G;
-/** Rewrite one stream frame's session ids to virtual form. */
 export declare function rewriteFrame(endpoint: string, frame: unknown, serverId: string, remoteDefault?: unknown): unknown;
-/** Rewrite one invoke result's session ids to virtual form. */
 export declare function rewriteResult(endpoint: string, value: unknown, serverId: string, remoteDefault?: unknown): unknown;
 /**
  * Rewrite one SERVER-side `$events` frame for the local UI (T32), or `null`
@@ -515,17 +436,8 @@ export declare function rewriteRemoteEventFrame(frame: unknown, serverId: string
  * refresh's old and new generations each judge for themselves.
  */
 export interface SessionSummarySync {
-    /** The workspace route reports the virtual session ids one forwarded frame
-     * batch carried. Broadcast to every live $events stream; each judges its
-     * own announced/asked sets (T65). */
     noteForwardedSessionIds(ids: readonly string[]): void;
-    /** Subscribe to every forwarded batch. All live subscribers get the
-     * broadcast (T65 — the old latest-subscriber-wins shape starved the older
-     * stream of mid-page nudges); a disposer removes only its own listener. */
     onForwardedSessionIds(fn: (ids: readonly string[]) => void): () => void;
-    /** The most recent forwarded batch's ids, when one arrived since the last
-     * consume — the catch-up for a nudge that landed before the $events
-     * stream opened. Consumed on read. */
     consumePendingRequest(): readonly string[];
 }
 /**
@@ -552,7 +464,6 @@ export interface SessionSummarySync {
 export declare function pathMatchesCwd(filePath: string, cwd: string): boolean;
 export declare function installIntercept(options: InstallInterceptOptions): InterceptHandle;
 export interface SelfCheckOptions {
-    /** How long the probe may wait for its first frame; default 5000 ms. */
     timeoutMs?: number;
     /** The owner Peer the probe opens as. DSH 0.2.1-alpha.3 removed
      * `gateway.operatorPeer()` and requires a live Peer on every stream; see
@@ -576,16 +487,10 @@ export interface SelfCheckOptions {
  */
 export declare function behaviorSelfCheck(raw: object, options?: SelfCheckOptions): Promise<SelfCheckResult>;
 export interface RunSelfCheckOptions {
-    /** The handle whose self-check verdict, uninstall and installed state are
-     * driven. */
     handle: Pick<InterceptHandle, 'noteSelfCheck' | 'uninstall' | 'diagnostics'>;
-    /** How long to wait before the single retry; default 3000 ms. */
     retryDelayMs?: number;
-    /** Failure logging, wired to the context logger by index.ts. */
     log?: (format: string, ...args: unknown[]) => void;
-    /** Success logging (one line once the probe passes). */
     info?: (format: string, ...args: unknown[]) => void;
-    /** Forwarded to {@link behaviorSelfCheck}. */
     getPeer?: () => unknown;
 }
 /**

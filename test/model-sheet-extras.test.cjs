@@ -214,12 +214,10 @@ test('installModelSheetExtras behavior: relocates extras, spares lone vision tog
   let stop
   installModelSheetExtras({ effect: (fn) => { stop = fn() } })
 
-  // 1. Lone vision toggle stays in place (worthMoving === false)
   assert.equal(vision.parentElement, rightSlot)
   assert.equal(vision.hasAttribute('data-zen-composer-extra'), false)
   assert.equal(root.querySelector('[data-mobile-nav="composer-chips"]'), null)
 
-  // 2. Add a speed chip -> both controls park into composer-chips strip inside synthetic dock
   const speed = new FakeNode('BUTTON', { 'data-speed-chip': '1' })
   rightSlot.appendChild(speed)
   moCallback()
@@ -231,7 +229,6 @@ test('installModelSheetExtras behavior: relocates extras, spares lone vision tog
   assert.equal(speed.getAttribute('data-zen-composer-extra'), 'open')
   assert.equal(rightSlot.getAttribute('data-zen-sheet-extras'), '')
 
-  // 3. Switch to desktop -> nodes return to rightSlot via Comment anchors, strip removed
   phoneMatches = false
   for (const fn of [...mqListeners]) fn()
   assert.equal(vision.parentElement, rightSlot)
@@ -240,7 +237,6 @@ test('installModelSheetExtras behavior: relocates extras, spares lone vision tog
   assert.equal(rightSlot.hasAttribute('data-zen-sheet-extras'), false)
   assert.equal(root.querySelector('[data-mobile-nav="composer-chips"]'), null)
 
-  // 4. Re-enter phone and unmount -> clean restoration
   phoneMatches = true
   for (const fn of [...mqListeners]) fn()
   assert.equal(speed.parentElement.getAttribute('data-mobile-nav'), 'composer-chips')

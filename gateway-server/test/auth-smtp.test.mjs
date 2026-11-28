@@ -353,8 +353,6 @@ function rejectsCode(promise, code) {
   });
 }
 
-// ---------------------------------------------------------------- SMTP client (GC-4)
-
 describe('RFC 2047 编码块完整性', () => {
   test('25 个汉字跨两个编码块 & ASCII/中文混排切点：每块独立解码无 U+FFFD、拼接全等', async (t) => {
     const mock = createMockSmtp({ security: 'plain', authLine: 'AUTH PLAIN' });
@@ -520,8 +518,6 @@ describe('header injection、本地校验与超时清理', () => {
     assert.ok(!tEn.text.includes('Gateway:'));
   });
 });
-
-// ---------------------------------------------------------------- OTP & account REST (GC-5)
 
 test('password policy covers weak patterns, email names, boundaries and strong passwords', () => {
   for (const password of ['', 'aaaaaaaaaa', 'ababababab', 'password123', 'PASSWORD123', 'qwertyuiop', '1234567890', 'iloveyou12', 'abcdefghij', '0987654321', 'Ab3!xy789', 'prefixALICE!42', 'x'.repeat(129)]) {
@@ -940,7 +936,6 @@ describe('忘记密码重置、IP 限流、已登录改密与两步换绑邮箱�
       assertEnvelopeError(weak.json, 'WEAK_PASSWORD');
     }
 
-    // Self-service password change preserves current session, revokes others.
     const cookieOther = `zr_gw_session=${(await handle.store.createSession(tenantUser.id, 86_400_000)).token}`;
     assert.equal((await api(handle.base, 'PATCH', '/api/v1/auth/account/password', { body: { currentPassword: NEW_PASS, newPassword: 'next-pass-1234' } })).status, 401);
     assert.equal((await api(handle.base, 'PATCH', '/api/v1/auth/account/password', { cookie: cookieNew, body: { currentPassword: 'wrong', newPassword: 'next-pass-1234' } })).status, 401);
@@ -949,7 +944,6 @@ describe('忘记密码重置、IP 限流、已登录改密与两步换绑邮箱�
     assert.equal((await api(handle.base, 'GET', '/api/v1/auth/me', { cookie: cookieNew })).json.data.authenticated, true);
     assert.equal((await api(handle.base, 'GET', '/api/v1/auth/me', { cookie: cookieOther })).json.data.authenticated, false);
 
-    // Two-step email change with SMTP.
     const taken = await api(handle.base, 'POST', '/api/v1/auth/account/email/request', {
       cookie: cookieNew,
       body: { currentPassword: 'next-pass-1234', newEmail: 'taken@example.com' },
@@ -967,7 +961,6 @@ describe('忘记密码重置、IP 限流、已登录改密与两步换绑邮箱�
     assert.equal(doneEmail.status, 200);
     assert.ok(typeof doneEmail.json.data.user.emailVerifiedAt === 'string');
 
-    // IP burst limit + disabled-account R4 branch.
     otpSendRateLimiter.clear();
     const statuses = [];
     for (let i = 0; i <= OTP_IP_MAX_REQUESTS; i++) {
@@ -988,7 +981,6 @@ describe('忘记密码重置、IP 限流、已登录改密与两步换绑邮箱�
     assert.equal(r4Login.status, 403);
     assertEnvelopeError(r4Login.json, 'ACCOUNT_DISABLED');
 
-    // T7: Repeated wrong-password login triggers 429 RATE_LIMITED with Retry-After.
     resetAllRateLimiters();
     try {
       let rateLimited = null;
@@ -1015,7 +1007,6 @@ describe('忘记密码重置、IP 限流、已登录改密与两步换绑邮箱�
     resetAllRateLimiters();
     t.after(() => resetAllRateLimiters());
 
-    // 1) sendOk & sendError carry x-content-type-options: nosniff
     const meRes = await api(handle.base, 'GET', '/api/v1/auth/me');
     assert.equal(meRes.status, 200);
     assert.equal(meRes.headers.get('x-content-type-options'), 'nosniff');
@@ -1023,7 +1014,6 @@ describe('忘记密码重置、IP 限流、已登录改密与两步换绑邮箱�
     assert.equal(errRes.status, 400);
     assert.equal(errRes.headers.get('x-content-type-options'), 'nosniff');
 
-    // 2) reset_password send-otp 60s cooldown anti-enumeration parity (existing active vs unregistered vs disabled)
     const msgBefore = smtp.state.messages.length;
     const activeEmail = 'parity-active@example.com';
     const disabledEmail = 'parity-disabled@example.com';
@@ -1054,7 +1044,6 @@ describe('忘记密码重置、IP 限流、已登录改密与两步换绑邮箱�
     assert.deepEqual(secondMissing.json, secondActive.json);
     assert.equal(smtp.state.messages.length, msgBefore + 1, 'only active user receives email');
 
-    // 3) reset-password is guarded by loginIpRateLimiter
     resetAllRateLimiters();
     for (let i = 0; i < 20; i++) {
       const r = await api(handle.base, 'POST', '/api/v1/auth/reset-password', {
@@ -1069,7 +1058,6 @@ describe('忘记密码重置、IP 限流、已登录改密与两步换绑邮箱�
     assertEnvelopeError(rpBlocked.json, 'RATE_LIMITED');
     assert.ok(Number(rpBlocked.headers.get('retry-after')) > 0);
 
-    // 4) accountPasswordRateLimiter protects password verification across password change and email change
     resetAllRateLimiters();
     const acctEmail = 'acct-ratelimit@example.com';
     const acctPass = 'Acct!Password-742';
@@ -1093,7 +1081,6 @@ describe('忘记密码重置、IP 限流、已登录改密与两步换绑邮箱�
       assert.ok(Number(blocked.headers.get('retry-after')) > 0);
     }
 
-    // 5) otpEmailDailyRateLimiter (10/24h) and otpGlobalHourlyRateLimiter (200/1h)
     resetAllRateLimiters();
     const dailyEmail = 'daily-cap@example.com';
     await handle.store.createUser({ email: dailyEmail, passwordHash: TENANT_HASH, role: 'user' });
@@ -1102,7 +1089,6 @@ describe('忘记密码重置、IP 限流、已登录改密与两步换绑邮箱�
     }
     const lastDaily = await sendReset(dailyEmail);
     assert.equal(lastDaily.status, 200);
-    // Advance past 60s store cooldown via issueEmailOtp override or new purpose — use mocked timers or test global cap directly:
     resetAllRateLimiters();
     for (let i = 0; i < OTP_EMAIL_DAILY_MAX; i++) {
       assert.equal(otpEmailDailyRateLimiter.tryConsume(dailyEmail), true);
@@ -1123,7 +1109,6 @@ describe('忘记密码重置、IP 限流、已登录改密与两步换绑邮箱�
     assert.equal(dailyCapRes.status, 429);
     assertEnvelopeError(dailyCapRes.json, 'RATE_LIMITED');
 
-    // Global 1h cap
     resetAllRateLimiters();
     for (let i = 0; i < OTP_GLOBAL_HOURLY_MAX - 1; i++) {
       assert.equal(otpGlobalHourlyRateLimiter.tryConsume('global'), true);

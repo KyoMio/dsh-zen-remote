@@ -1,21 +1,3 @@
-/**
- * PG-10: the `peer` subcommand family — `join`, `status`, `trust`, `leave`.
- * Every entry point passes the peer-role gate FIRST (a host or client never
- * reads or writes this machine's peer state), then drives the plugin's own
- * peer routes over IPC — the CLI never touches the peer engine directly, the
- * plugin process stays the single owner.
- *
- * The role-switch procedure is the PG-10 iron rule: switching anything to
- * `peer` NEVER stops the managed Caddy / cloudflared children, because
- * `servesRole('peer')` stays true — the phone / browser gateway channel
- * survives the switch (only switching to `client` stops them, which is
- * setup's business, not ours).
- *
- * Interactivity follows the bootstrap iron rule: a missing value prompts in
- * a TTY run, and a non-interactive run throws MissingRequiredOptionError
- * immediately — a missing invite link or node id never hangs on stdin.
- */
-
 import { promptOrFail, MissingRequiredOptionError } from './bootstrap.js'
 import { parseGatewayJoinInput } from '../peer/crypto.js'
 import type { ParsedGatewayJoinInput } from '../peer/crypto.js'
@@ -30,9 +12,6 @@ import type { CliTranslator } from './i18n.js'
 import { fetchBody, plainOf, gatewayStateLabel, peerPathLabelOf, renderPeerSection } from './commands-status.js'
 import type { ServerRow } from './commands-status.js'
 
-/** The join wait's poll cadence: frequent by default, tests shrink it. The
- * wait budget itself comes from `--wait` (the same seam the role switch and
- * `ensureDshRunning` use). */
 const PEER_POLL_INTERVAL_DEFAULT_MS = 250
 
 const ROLE_POLL_INTERVAL_DEFAULT_MS = 300
@@ -55,9 +34,6 @@ async function fetchPeerStatus(ctx: CliExecutionContext, timeoutMs?: number, sig
   return await fetchBody(() => ctx.ipc.request('GET', CLIENT_PEER_STATUS_ROUTE, undefined, timeoutMs, signal))
 }
 
-/** A sleep the cutter can interrupt (PC-14b-fix1): Ctrl-C and the hard
- * deadline wake the poll loop immediately instead of after the interval,
- * and the timer plus the listener are cleaned on every path. */
 function sleepBounded(ms: number, signal: AbortSignal | undefined): Promise<void> {
   return new Promise((resolve) => {
     const onAbort = (): void => finish()
@@ -71,19 +47,14 @@ function sleepBounded(ms: number, signal: AbortSignal | undefined): Promise<void
   })
 }
 
-// --- PS-3a: decoupled network join readiness ------------------------------------
-//
 // Network admission (`gatewayState === 'authorized'` with a non-empty `nodeId`)
 // IS join readiness (`peer join` exits 0 immediately even on an empty network,
 // when all peers are ignored, or while handshakes are still converging). Only
 // gateway-level terminal verdicts (`revoked` / `paused` / `mismatch` /
 // `identity-error`) abort the wait with exit 1.
 
-/** Why the wait stopped on a gateway or local-identity terminal verdict. */
 type PeerJoinBlockReason = 'revoked' | 'paused' | 'mismatch' | 'identity-error'
 
-/** One poll's verdict: network admission succeeded, a terminal failure fired,
- * or still waiting on gateway admission. */
 type PeerJoinProgress =
   | { kind: 'ready' }
   | { kind: 'blocked'; reason: PeerJoinBlockReason }
@@ -96,8 +67,6 @@ const PEER_JOIN_BLOCK_COPY: Readonly<Record<PeerJoinBlockReason, string>> = {
   'identity-error': 'peer.status.identityError',
 }
 
-/** Determine whether `peer join` should exit `0`, fail immediately (`1`), or
- * continue polling for gateway admission. */
 function classifyPeerJoinProgress(status: ServerRow | null): PeerJoinProgress {
   if (status === null) return { kind: 'wait' }
   const state = typeof status.gatewayState === 'string' ? status.gatewayState : 'offline'
@@ -110,7 +79,6 @@ function classifyPeerJoinProgress(status: ServerRow | null): PeerJoinProgress {
   return { kind: 'wait' }
 }
 
-/** Non-negative safe integer gate matching the status view parse. */
 function isPeerSyncCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
@@ -160,7 +128,6 @@ function peerSyncSummaryParts(status: ServerRow): {
   }
 }
 
-/** Human-readable member sync wording derived from the 5 sync counts. */
 function peerSyncWording(t: CliTranslator, status: ServerRow): string {
   const parts = peerSyncSummaryParts(status)
   if (!parts.valid) return t('peer.sync.gatewayHold')
@@ -178,8 +145,6 @@ function peerSyncWording(t: CliTranslator, status: ServerRow): string {
   return t('peer.sync.partial', { ready: parts.readyCount, total })
 }
 
-/** Print observed identity, gateway admission, and member sync lines (plus a
- * `peer trust` notice if any mismatch exists under an authorized network). */
 function printPeerJoinStateLines(t: CliTranslator, out: { write(text: string): void }, status: ServerRow | null): void {
   if (status === null) return
   if (stringOf(status, 'nodeId') !== '') out.write(`${t('peer.join.lightIdentity')}\n`)
@@ -195,10 +160,6 @@ function printPeerJoinStateLines(t: CliTranslator, out: { write(text: string): v
   }
 }
 
-/** The join command's JSON body: `submitted` speaks of the accepted join
- * POST alone; `ready` is true only when the observed snapshot said so —
- * never inferred from the exit code. The backend's sync block echoes
- * verbatim (absent stays absent, old bodies don't grow one). */
 function peerJoinResultBody(status: ServerRow, ready: boolean): Record<string, unknown> {
   const sync = plainOf(status.sync)
   return {
@@ -213,15 +174,8 @@ function peerJoinResultBody(status: ServerRow, ready: boolean): Record<string, u
   }
 }
 
-/** Why a join run failed after an accepted POST: the block reasons share the
- * classifier's words; the wait outcomes name themselves. */
 type PeerJoinFailureReason = PeerJoinBlockReason | 'timeout' | 'aborted' | 'status-unavailable'
 
-/** The failure body (fix1): `--json` runs get a structured answer for the
- * wait outcomes too — `submitted` keeps the accepted POST's fact, `ready`
- * stays false without an observed ready, `reason` names the outcome, and
- * the LAST OBSERVED state rides along verbatim (no snapshot → no invented
- * state). */
 function peerJoinFailureBody(status: ServerRow | null, reason: PeerJoinFailureReason): Record<string, unknown> {
   const sync = status === null ? null : plainOf(status.sync)
   return {
@@ -239,28 +193,17 @@ function peerJoinFailureBody(status: ServerRow | null, reason: PeerJoinFailureRe
   }
 }
 
-/** The peer-role gate every `peer *` command passes first: a fresh ping (the
- * role is a volatile row field), and anything else answers the bilingual
- * refusal naming the `setup --role peer` switch. */
 async function requirePeerRole(ctx: CliExecutionContext): Promise<boolean> {
   let role: 'host' | 'client' | 'peer' = 'host'
   try {
     role = (await ctx.ipc.ping()).role
   } catch {
-    // No live plugin is no peer role either — same refusal text.
   }
   if (role === 'peer') return true
   ctx.stdout.write(`${ctx.t('err.roleGate.peerCommands', { role })}\n`)
   return false
 }
 
-/**
- * The switch-to-peer procedure shared by `peer join --yes` and the setup
- * wizard: write `role: 'peer'` through the anti-shadowing writer and poll
- * until the row reloaded into the peer role AND the peer surface answers.
- * The managed Caddy / cloudflared children are NEVER touched —
- * `servesRole('peer')` is true, so the phone gateway channel survives.
- */
 export async function switchToPeerRole(ctx: CliExecutionContext): Promise<boolean> {
   const { t, ipc } = ctx
   const result = await ipc.writeConfig({ set: { role: 'peer' } })
@@ -282,15 +225,12 @@ export async function switchToPeerRole(ctx: CliExecutionContext): Promise<boolea
       const ping = await ipc.ping()
       if (ping.role === 'peer' && (await fetchPeerStatus(ctx)) !== null) return true
     } catch {
-      // A reload window can drop one ping — the deadline decides.
     }
     if (Date.now() >= deadline) return false
     await sleep(interval)
   }
 }
 
-/** The shared write of `--name` (the anti-shadowing writer, with the
- * `env-shadowed` handling `commands-client.ts` established). */
 async function writeDisplayName(ctx: CliExecutionContext, name: string): Promise<boolean> {
   const { t, ipc } = ctx
   const written = await ipc.writeConfig({ set: { serverName: name } })
@@ -307,11 +247,6 @@ async function writeDisplayName(ctx: CliExecutionContext, name: string): Promise
   return true
 }
 
-/** The invite link or gateway address: the positional (`peer join <uri>`) or
- * `--invite` wins; missing values prompt in a TTY run (with local
- * `parseGatewayJoinInput` pre-validation) and raise MissingRequiredOptionError
- * otherwise. A refused PROVIDED input ends the run immediately — never a
- * stdin wait. */
 async function resolveInvite(ctx: CliExecutionContext): Promise<{ raw: string; parsed: ParsedGatewayJoinInput } | null> {
   const { t } = ctx
   let provided = ctx.args.target ?? ctx.args.options.invite
@@ -331,7 +266,7 @@ async function resolveInvite(ctx: CliExecutionContext): Promise<{ raw: string; p
     if (parsed !== null) return { raw: raw.trim(), parsed }
     ctx.stdout.write(`${t('peer.error.inviteInvalid')}\n`)
     if (!ctx.interactive || provided !== undefined) return null
-    provided = undefined // interactive: back to the invite question
+    provided = undefined
   }
 }
 
@@ -358,19 +293,15 @@ async function resolveInvite(ctx: CliExecutionContext): Promise<{ raw: string; p
 export async function runPeerJoinCommand(ctx: CliExecutionContext): Promise<number> {
   const { t, ipc, args } = ctx
   const out = ctx.stdout
-  // PC-14b-fix1: a --json run keeps stdout to the single JSON document —
-  // every human line (progress, lights, failures) rides stderr instead.
   const human = args.options.json ? ctx.stderr ?? process.stderr : out
   const emitJson = (body: Record<string, unknown>): void => {
     if (args.options.json) out.write(`${JSON.stringify(body, null, 2)}\n`)
   }
   try {
-    // 1. The role gate: non-peer roles need a switch — silent under --yes,
-    // confirmed interactively, refused otherwise.
     let role: 'host' | 'client' | 'peer' = 'host'
     try {
       role = (await ipc.ping()).role
-    } catch { /* no live plugin — the switch attempt will fail below */ }
+    } catch {}
     if (role !== 'peer') {
       if (args.options.yes) {
         human.write(`${t('peer.join.switching')}\n`)
@@ -391,7 +322,6 @@ export async function runPeerJoinCommand(ctx: CliExecutionContext): Promise<numb
       }
     }
 
-    // 2. The invite link or gateway address (positional / --invite / prompted), 3. the name.
     const resolvedJoin = await resolveInvite(ctx)
     if (resolvedJoin === null) return 1
     const { raw: gatewayAddress, parsed: parsedJoin } = resolvedJoin
@@ -425,8 +355,6 @@ export async function runPeerJoinCommand(ctx: CliExecutionContext): Promise<numb
     }
     if (args.options.name !== undefined && !(await writeDisplayName(ctx, args.options.name))) return 1
 
-    // 4. The join POST — invite links send `{ inviteUri }`; gateway addresses
-    // send `{ gatewayUrl, email, password }` and handle multi-network selection (`409 select-network`).
     human.write(`${t('peer.join.claiming')}\n`)
     const networkIdOption = args.options.network?.trim()
     let joined = await ipc.request(
@@ -490,13 +418,6 @@ export async function runPeerJoinCommand(ctx: CliExecutionContext): Promise<numb
       return 1
     }
 
-    // 5. The bounded wait for REAL readiness (PC-14b + fix1): one cutter
-    // drives both the outer abort (Ctrl-C) and the hard wall-clock deadline;
-    // the in-flight request and the poll sleep listen on its signal, so a
-    // hung or trickling answer cannot outlive the budget and a late ready
-    // cannot slip past a fired deadline (the deadline check precedes the
-    // verdict at every loop top). Transport failures are "no new
-    // information" — the last OBSERVED snapshot stays the report.
     const interval = ctx.pollIntervalMs ?? PEER_POLL_INTERVAL_DEFAULT_MS
     const waitSeconds = Math.max(0.05, args.options.wait)
     const deadline = Date.now() + waitSeconds * 1000
@@ -536,8 +457,6 @@ export async function runPeerJoinCommand(ctx: CliExecutionContext): Promise<numb
       if (!args.options.noWait) {
         let approvalAnnounced = false
         while (true) {
-          // Cancel and the hard deadline outrank whatever the fetch just
-          // brought back — a ready body past the deadline is not success.
           if (ctx.abortSignal?.aborted) return reportAborted()
           if (Date.now() >= deadline) return reportTimeout()
           const progress = classifyPeerJoinProgress(status)
@@ -555,8 +474,6 @@ export async function runPeerJoinCommand(ctx: CliExecutionContext): Promise<numb
           status = await fetchPeerStatus(ctx, remainingMs(), cutter.signal) ?? status
         }
       }
-      // --no-wait (PC-14b): `submitted` is the only claim — readiness rides
-      // the one observed snapshot and never the exit code.
       if (status === null) return statusUnavailable()
       const snapshot = classifyPeerJoinProgress(status)
       if (snapshot.kind === 'blocked') return reportBlocked(snapshot.reason)
@@ -567,7 +484,6 @@ export async function runPeerJoinCommand(ctx: CliExecutionContext): Promise<numb
       emitJson(peerJoinResultBody(status, snapshot.kind === 'ready'))
       return 0
     } finally {
-      // The cutter's timer and the outer listener never outlive the wait.
       clearTimeout(deadlineTimer)
       ctx.abortSignal?.removeEventListener('abort', onOuterAbort)
     }
@@ -580,14 +496,6 @@ export async function runPeerJoinCommand(ctx: CliExecutionContext): Promise<numb
   }
 }
 
-/**
- * `peer status [--json]` — the peer engine's snapshot: this machine's node
- * id, the joined network (id + gateway origin), the admission state, the
- * mount-capacity lines (PC-11c: the local mounts N/M against the effective
- * cap, the full note when reached, the network-total cap separately), and
- * one line per network device (path / rtt / mounted). `--json` echoes the
- * route's own body verbatim behind `ok: true`.
- */
 export async function runPeerStatusCommand(ctx: CliExecutionContext): Promise<number> {
   if (!(await requirePeerRole(ctx))) return 1
   const { t } = ctx
@@ -605,7 +513,6 @@ export async function runPeerStatusCommand(ctx: CliExecutionContext): Promise<nu
   return 0
 }
 
-/** One device row of the trust menu: name, node id, and the path label. */
 function trustRowText(t: CliTranslator, row: ServerRow): string {
   return t('peer.status.deviceLine', {
     name: stringOf(row, 'name'),
@@ -616,12 +523,6 @@ function trustRowText(t: CliTranslator, row: ServerRow): string {
   })
 }
 
-/**
- * `peer trust [nodeId] [--json]` — the explicit local confirmation after a
- * `mismatch` verdict. A missing node id picks from the mismatch devices in a
- * TTY run (none → a friendly nothing-to-do) and raises
- * MissingRequiredOptionError otherwise.
- */
 export async function runPeerTrustCommand(ctx: CliExecutionContext): Promise<number> {
   const { t, ipc, args } = ctx
   const out = ctx.stdout
@@ -670,11 +571,6 @@ export async function runPeerTrustCommand(ctx: CliExecutionContext): Promise<num
   }
 }
 
-/**
- * `peer leave [--yes] [--json]` — leave the current network. The `client
- * unpair --all` discipline: no destruction without `--yes` outside a TTY
- * confirm; a cancelled confirm is not a failure.
- */
 export async function runPeerLeaveCommand(ctx: CliExecutionContext): Promise<number> {
   const { t, ipc, args } = ctx
   const out = ctx.stdout

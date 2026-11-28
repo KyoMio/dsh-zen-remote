@@ -32,20 +32,12 @@ import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 // second fold that silently drifts from the one every other consumer uses.
 import { deriveEventMessage, isAppendSurfaceEvent } from '@deepseek-ai/dsh-session/surface'
 
-/** Exact route the browser GETs a session's share transcript from. */
 export const SHARE_EXPORT_ROUTE = '/_dsh/mobile-nav/share-export'
 
-/** Upper bound on `turns` for `range=last` (PLAN §4). 500 exchanges is
- * already more wall of text than any share card wants, and the cap keeps a
- * careless `turns=99999999` from quietly meaning "the whole log". */
 export const MAX_SHARE_TURNS = 500
 
-/** What `connection.admit` answers: the operator peer, or the refusal status.
- * Declared locally (same union as admin-routes.ts's AdminAdmission) so this
- * module stays import-free of local .js modules (test imports .ts strip-only). */
 export type ShareExportAdmission = { readonly peer: unknown } | { readonly rejection: 401 | 403 | 503 }
 
-/** One exportable content block of a transcript row. */
 export type ShareBlock =
   | { kind: 'text'; text: string }
   | { kind: 'image' }
@@ -66,29 +58,16 @@ export interface ShareTurn {
  * below strip it), so the wire contract stays exactly `ShareTurn`.
  */
 interface FoldedRow extends ShareTurn {
-  /** True when this row opens a turn: a user row not claimed as steering. */
   anchor: boolean
 }
 
-/** Response body of a successful export (PLAN §4 contract). */
 export interface ShareExportBody {
   ok: true
-  /** Session creation time (Unix epoch ms) from the observed header. */
   createdAt: number
   turns: ShareTurn[]
-  /** Constant false while the server never truncates; the client's slice
-   * budget is the only truncation that exists. */
   truncated: false
 }
 
-/**
- * One rejection carrying the status the client should see.
- *
- * Fields are assigned in the body rather than declared as constructor
- * parameter properties: the check scripts import this module through Node's
- * strip-only type stripping, which rejects that syntax (same reason as
- * UploadError in index.ts).
- */
 class ShareExportError extends Error {
   readonly status: number
   readonly code: string
@@ -105,8 +84,6 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-/** Identical envelope to index.ts's responseJson — kept local so this route
- * module stays importable without a cycle back into the entry file. */
 function responseJson(res: ServerResponse, status: number, body: unknown): void {
   const bytes = Buffer.from(JSON.stringify(body))
   res.setHeader('Content-Type', 'application/json; charset=utf-8')
@@ -127,8 +104,6 @@ function singleQuery(url: URL, key: string): string {
   return value
 }
 
-/** One parsed `range` query: the whole transcript, or the tail N
- * contentful turns (count already validated). */
 type ShareRange = { kind: 'all' } | { kind: 'last'; turns: number }
 
 /**
@@ -163,7 +138,6 @@ function parseRange(url: URL): ShareRange {
   return { kind: 'last', turns: count }
 }
 
-/** Reject a `turns` parameter on a request that is not range=last. */
 function rejectStrayTurns(url: URL): void {
   if (url.searchParams.has('turns')) {
     throw new ShareExportError(400, 'bad-request', 'turns is only valid with range=last')
@@ -214,11 +188,7 @@ function nextStepSpliceOf(event: SessionEvent): InboxSpliceData | null {
 /** State of the next-step Inbox fold — the machine the host Chat view uses to
  * tell a true question from a steering interjection. */
 interface NextStepInboxState {
-  /** Pending next-step message ids in inbox order. */
   pending: string[]
-  /** Ids claimed by the most recent entered claim: the user/message events
-   * logging these ids are steering (mid-turn interjections, e.g. an
-   * authorization reply), not new turns. */
   currentClaimed: ReadonlySet<string>
 }
 
@@ -322,20 +292,12 @@ function foldRows(events: readonly SessionEvent[]): FoldedRow[] {
       role: msg.role,
       seq: event.seq,
       blocks,
-      // Assistant rows are never anchors; a user row anchors unless the Inbox
-      // state claims its id as steering.
       anchor: msg.role === 'user' && !inbox.currentClaimed.has(String(msg.id)),
     })
   }
   return rows
 }
 
-/**
- * Rows with at least one exportable block — an empty bubble is not worth
- * shipping, so every serializer (the all-body and the last-N tail) drops
- * them and strips the internal anchor flag through this one helper, leaving
- * the plain `ShareTurn` wire shape.
- */
 function serializeRows(rows: readonly FoldedRow[]): ShareTurn[] {
   return rows.flatMap(({ anchor: _anchor, ...turn }) => (turn.blocks.length > 0 ? [turn] : []))
 }
@@ -442,8 +404,6 @@ export async function handleShareExport(
     // to release — its replay validation is what guarantees the contiguous
     // ascending events the fold and the Inbox machine rely on.
     const snapshot: SessionLogSnapshot = await ctx.sessionQuery.readSession(sessionId as SessionId)
-    // One fold of the whole log (the last N turns cannot be found from the
-    // tail alone); the range decides which slice of it is serialized.
     const rows = foldRows(snapshot.events)
     const body: ShareExportBody = {
       ok: true,

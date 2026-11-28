@@ -19,7 +19,6 @@
 import { type DownloadProgress } from './binary-io.js';
 import { type BinaryPlatform } from './binary.js';
 import type { SubprocessServiceLike } from './caddy-process.js';
-/** Where the connector secret lives (design.md: 不进 Config 的字段). */
 export declare function tunnelTokenPath(dshHome: string): string;
 /** Whether a non-empty tunnel-token file exists (the projection's boolean
  * only — GW-fix-4/M1: the manager's EXISTENCE says nothing about whether a
@@ -31,17 +30,11 @@ export declare function tunnelTokenConfigured(dshHome: string): boolean;
  */
 export declare function writeTunnelTokenFile(dshHome: string, token: string): string;
 export interface CloudflaredManagerOptions {
-    /** The host's subprocess service (ctx.subprocess). */
     subprocess: SubprocessServiceLike;
-    /** `<DSH_HOME>` — the binary and the token file live under it. */
     dshHome: string;
-    /** Injected transport for the one-time binary download (tests). */
     fetchImpl?: typeof fetch;
-    /** Forced platform mapping (tests). */
     platform?: BinaryPlatform;
-    /** Download progress relay (bytes, declared total or null). */
     onProgress?: DownloadProgress;
-    /** Stdio byte caps for the child, both streams. Default 64 KiB. */
     maxLogBytes?: number;
 }
 export type CloudflaredStartResult = {
@@ -56,15 +49,11 @@ export type CloudflaredStartResult = {
     installUrl?: string;
 };
 export interface CloudflaredManager {
-    /** Idempotent front door: a live cloudflared refuses a second start. */
     start(input: {
         tunnelToken: unknown;
     }): Promise<CloudflaredStartResult>;
-    /** Idempotent terminate; safe before any start. */
     stop(): void;
-    /** Whether a child is currently held. */
     isRunning(): boolean;
-    /** Whether any start has succeeded in this manager's lifetime. */
     hasStarted(): boolean;
 }
 export declare function createCloudflaredManager(options: CloudflaredManagerOptions): CloudflaredManager;

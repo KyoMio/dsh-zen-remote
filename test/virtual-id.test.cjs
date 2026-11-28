@@ -71,8 +71,6 @@ test('the prefix constant stays the wire contract', () => {
   assert.equal(VIRTUAL_ID_PREFIX, 'zr~')
 })
 
-// ---- MS-4: the zero-width serverId encoding inside virtual group names ----
-//
 // The model menu classifies groups by heading text (T74); with several
 // servers paired, the heading must also carry WHICH server a group came
 // from. The scheme: WORD JOINER, then the 32 bits of the 8-hex serverId as
@@ -99,7 +97,6 @@ test('encodeServerIdZeroWidth: 8-hex server ids become mark + 32 invisible bits 
   // The invisible alphabet, pinned literally: all-zero and all-one.
   assert.equal(encodeServerIdZeroWidth('00000000'), `${VIRTUAL_GROUP_NAME_MARK}${BIT0.repeat(32)}${VIRTUAL_GROUP_NAME_MARK}`)
   assert.equal(encodeServerIdZeroWidth('ffffffff'), `${VIRTUAL_GROUP_NAME_MARK}${BIT1.repeat(32)}${VIRTUAL_GROUP_NAME_MARK}`)
-  // Exactly 32 zero-width chars between the two marks, nothing visible.
   const encoded = encodeServerIdZeroWidth('0fedcba9')
   assert.equal(encoded.length, 34)
   assert.ok(encoded.startsWith(VIRTUAL_GROUP_NAME_MARK))
@@ -130,7 +127,6 @@ test('decodeServerIdZeroWidth: everything that is not the exact encoding answers
   // decode — the classifier reads that as "remote, server unknown".
   assert.equal(decodeServerIdZeroWidth(`${VIRTUAL_GROUP_NAME_MARK}书房 · Codex`), undefined)
   assert.equal(decodeServerIdZeroWidth(VIRTUAL_GROUP_NAME_MARK), undefined)
-  // No mark at all — local headings, arbitrary text, junk.
   for (const text of ['', '书房 · Codex', 'local group', BIT0.repeat(32), null, undefined, 42]) {
     assert.equal(decodeServerIdZeroWidth(text), undefined, JSON.stringify(text))
   }

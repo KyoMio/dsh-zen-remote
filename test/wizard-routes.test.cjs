@@ -206,8 +206,6 @@ test('POST placeholders answer 501 only after same-origin passes; cross-site is 
   assert.equal(JSON.parse(cross.body).error.code, 'origin-rejected')
 })
 
-// --- GW-9: the verify routes -------------------------------------------------------
-
 test('verify routes: POST starts, GET polls, the walls hold, unwired is 501', async () => {
   const calls = []
   const { server, port } = await serve(wizard.createWizardHandler(wizardOptions({
@@ -217,7 +215,6 @@ test('verify routes: POST starts, GET polls, the walls hold, unwired is 501', as
     },
   })))
   try {
-    // POST starts the verification with the body's URL.
     const post = await request(port, {
       method: 'POST',
       path: wizard.WIZARD_VERIFY_ROUTE,
@@ -251,7 +248,6 @@ test('verify routes: POST starts, GET polls, the walls hold, unwired is 501', as
     assert.equal(via.status, 403)
     assert.equal(JSON.parse(via.body).error.code, 'via-gateway')
 
-    // Malformed body is a typed 400 before the orchestrator runs.
     const bad = await request(port, {
       method: 'POST',
       path: wizard.WIZARD_VERIFY_ROUTE,
@@ -296,8 +292,6 @@ test('unknown GET under the prefix is 404; non-GET/POST is 405; GET reads only',
   assert.ok(runtimeReads >= before.runtimeReads, 'runtime probed per request (read-only by contract)')
 })
 
-// --- the admin/wizard split on one server (longest-prefix dispatch) -------------
-
 test('admin/status never carries the ingress fields; wizard/status does (same server)', async () => {
   const wizardHandler = wizard.createWizardHandler(wizardOptions())
   const adminHandler = admin.createAdminHandler({
@@ -334,8 +328,6 @@ test('admin/status never carries the ingress fields; wizard/status does (same se
     await new Promise((resolve) => server.close(resolve))
   }
 })
-
-// --- the wiring: host registers the prefix, client never does -------------------
 
 /** Executing-inject fake (same shape role-wiring.test.cjs uses): the inject
  * callback runs only when every declared service exists; registered routes
@@ -403,8 +395,6 @@ test('the wizard prefix registers on the host role only', async () => {
   )
 })
 
-// ---- GW-13a: token store + managed Caddy routes ---------------------------------
-
 /** A token store backed by a REAL file in a temp dir (the 0600 atomic write
  * is the wiring's shape: write through the store, never through payloads). */
 function tokenStoreFixture() {
@@ -446,26 +436,22 @@ test('cf-token: POST stores 0600, DELETE removes, the token never echoes (GW-13a
       assert.equal(fs.statSync(fixture.file).mode & 0o777, 0o600, '0600 on disk')
       assert.ok(!post.body.includes('sekret-cf-token-value'), 'the token never echoes')
 
-      // Bad bodies are typed 400s before any write.
       for (const body of [{}, { token: '' }, { token: 42 }]) {
         const bad = await request(port, { method: 'POST', path: wizard.WIZARD_CF_TOKEN_ROUTE, headers: sameOrigin(port), body })
         assert.equal(bad.status, 400)
         assert.equal(JSON.parse(bad.body).error.code, 'bad-token')
       }
 
-      // DELETE removes the file.
       const del = await request(port, { method: 'DELETE', path: wizard.WIZARD_CF_TOKEN_ROUTE, headers: sameOrigin(port) })
       assert.equal(del.status, 200)
       assert.deepEqual(JSON.parse(del.body), { ok: true, configured: false })
       assert.ok(!fs.existsSync(fixture.file))
 
-      // Cross-site DELETE is refused like any write.
       fixture.store.writeCfToken('again')
       const cross = await request(port, { method: 'DELETE', path: wizard.WIZARD_CF_TOKEN_ROUTE, headers: { origin: 'http://evil.example' } })
       assert.equal(cross.status, 403)
       assert.equal(JSON.parse(cross.body).error.code, 'origin-rejected')
 
-      // The tunnel-token route writes through the store.
       const tunnel = await request(port, {
         method: 'POST',
         path: wizard.WIZARD_TUNNEL_TOKEN_ROUTE,
@@ -516,7 +502,6 @@ test('caddy routes: start reads the SAVED config, stop and the three-state statu
     getRuntime: () => ({ gatewayActualPort: 4088 }),
   })))
   try {
-    // Status before anything: never-started.
     const before = await request(port, { method: 'GET', path: wizard.WIZARD_CADDY_STATUS_ROUTE })
     assert.equal(before.status, 200)
     assert.deepEqual(JSON.parse(before.body), { ok: true, state: 'never-started' })
@@ -528,16 +513,13 @@ test('caddy routes: start reads the SAVED config, stop and the three-state statu
     assert.deepEqual(calls[0], ['start', { domain: 'dsh.example.com', httpsPort: 8443, gatewayPort: 4088 }])
     assert.ok(!start.body.includes('token'), 'no token material in the answer')
 
-    // Running status.
     const running = await request(port, { method: 'GET', path: wizard.WIZARD_CADDY_STATUS_ROUTE })
     assert.equal(JSON.parse(running.body).state, 'running')
 
-    // Stop.
     const stop = await request(port, { method: 'POST', path: wizard.WIZARD_CADDY_STOP_ROUTE, headers: sameOrigin(port) })
     assert.equal(stop.status, 200)
     assert.deepEqual(JSON.parse(stop.body), { ok: true, state: 'stopped' }, 'started-then-exited reads as degraded/stopped, never as never-started')
 
-    // Start without a saved domain is a typed 400.
     const noDomain = await request(port, {
       method: 'POST',
       path: wizard.WIZARD_CADDY_START_ROUTE,
@@ -597,8 +579,6 @@ test('caddy routes unwired answer 501 (GW-13a compatibility)', async () => {
   }
 })
 
-// ---- GW-13b: tunnel routes -------------------------------------------------------
-
 test('tunnel routes: walls, then wiring; setup carries no connector token (GW-13b)', async () => {
   const calls = []
   const { server, port } = await serve(wizard.createWizardHandler(wizardOptions({
@@ -610,7 +590,6 @@ test('tunnel routes: walls, then wiring; setup carries no connector token (GW-13
     },
   })))
   try {
-    // Status (GET, no same-origin needed) and a happy setup.
     const status = await request(port, { method: 'GET', path: wizard.WIZARD_TUNNEL_STATUS_ROUTE })
     assert.equal(status.status, 200)
     assert.deepEqual(JSON.parse(status.body), { ok: true, state: 'running' })
@@ -660,7 +639,6 @@ test('tunnel routes: walls, then wiring; setup carries no connector token (GW-13
       await new Promise((resolve) => conflict.server.close(resolve))
     }
 
-    // The walls hold on the whole tunnel subtree.
     const cross = await request(port, { method: 'POST', path: wizard.WIZARD_TUNNEL_SETUP_ROUTE, headers: { origin: 'http://evil.example' }, body: { domain: 'x' } })
     assert.equal(cross.status, 403)
     const via = await request(port, {
@@ -676,7 +654,6 @@ test('tunnel routes: walls, then wiring; setup carries no connector token (GW-13
     await new Promise((resolve) => server.close(resolve))
   }
 
-  // Unwired: 501 everywhere under the tunnel subtree.
   const bare = await serve(wizard.createWizardHandler(wizardOptions()))
   try {
     for (const [method, path] of [['POST', wizard.WIZARD_TUNNEL_SETUP_ROUTE], ['GET', wizard.WIZARD_TUNNEL_STATUS_ROUTE], ['POST', wizard.WIZARD_TUNNEL_CHECK_ROUTE]]) {
@@ -687,8 +664,6 @@ test('tunnel routes: walls, then wiring; setup carries no connector token (GW-13
     await new Promise((resolve) => bare.server.close(resolve))
   }
 })
-
-// ---- GW-fix-4/H1: the row disposal stops the managed children -------------------
 
 test('the wizard effect disposal stops the managed Caddy before unregistering', async () => {
   const index = await import(INDEX_URL)

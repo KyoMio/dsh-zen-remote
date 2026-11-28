@@ -1,37 +1,3 @@
-/* dsh-mobile-pwa · service worker
- * Offline-capable caching + agent-done push notifications for the DSH Web UI.
- *
- * Strategy (v4 — see the "new DOM + old CSS" postmortem below):
- *  - True static shell (manifest, icons, offline fallback) -> cache-first.
- *    These are the only assets whose bytes cannot change without an entry in
- *    SHELL_PATHS changing too, so caching them aggressively is safe.
- *  - Content-addressed build output (a Vite hash in the filename, or DSH's
- *    plugin graph served with ?rev=<build revision>) -> cache-first. The URL is
- *    a function of the bytes, so a hit can never be stale: a new deploy is a
- *    NEW URL. This is what makes the second and later cold starts cheap — the
- *    app shell JS/CSS and the ~12 MB plugin graph come from CacheStorage
- *    instead of crossing the reverse proxy again. Stored payloads must match
- *    the type their URL claims, and endless streams are never cached.
- *  - Everything else same-origin (unhashed JS/CSS incl. this plugin's own
- *    app.css/inject.js/touch-gestures.js, API calls, fonts, images) ->
- *    network-first, falling back to cache only when the network fetch
- *    actually fails (offline).
- *  - SPA navigations (HTML doc) -> network-first, falling back to a
- *    dedicated offline page rather than booting DSH without its server.
- *
- * v2 treated ALL JS/CSS/fonts/images as cache-first-ish (stale-while-
- * revalidate: serve the cached copy immediately, refresh in the background).
- * That's exactly backwards for a bundle that changes on every deploy without
- * its filename changing: a phone that had the PWA open across a deploy kept
- * serving yesterday's cached JS/CSS on the very next cold start, while HTML
- * navigation (already network-first) served today's markup — a "new DOM +
- * old CSS" mismatch (e.g. cards rendered full-bleed) that a fresh local
- * profile never reproduces because it has nothing stale to serve. Only the
- * handful of files in SHELL_PATHS are safe to keep cache-first — plus, from
- * v4 on, content-addressed URLs, whose freshness proof is the URL itself.
- *
- * Served by the gateway at /pwa/sw.js. Registered from the injected PWA script.
- */
 'use strict'
 
 const SHELL_CACHE = 'dsh-mobile-pwa-shell-v5'
@@ -89,11 +55,6 @@ function immutablePayloadOk(url, res) {
   return ct.indexOf('image/') === 0 || ct.indexOf('application/octet-stream') === 0
 }
 
-// ---- Copy -------------------------------------------------------------
-// A worker has no window and no gateway injection, so the language comes from
-// the worker's own navigator (guarded: the test sandbox has none). Only two
-// surfaces need it — the offline fallback and the push payload's defaults,
-// which the gateway normally fills in anyway.
 const T = (String((typeof navigator !== 'undefined' && navigator.language) || '').toLowerCase().indexOf('zh') === 0 ? {
   offlineTitle: '离线',
   offlineBody: '无法连接到 DSH 服务器，正在重试…<br>请确认你的网关与服务仍在运行。',
@@ -134,47 +95,30 @@ self.addEventListener('activate', (event) => {
       )
     )
   )
-  // Take over already-open tabs right away rather than waiting for their
-  // next full reload. Paired with network-first below, this means an open
-  // tab starts getting fresh JS/CSS/HTML on its very next fetch instead of
-  // continuing to hit whatever the previous worker had cached.
   self.clients.claim()
 })
 
-// ---- fetch handler -------------------------------------------------------
 self.addEventListener('fetch', (event) => {
   const req = event.request
   const url = new URL(req.url)
 
-  // Same-origin only; we only manage the DSH origin behind the gateway.
   if (url.origin !== self.location.origin) return
 
-  // Navigations must always retry the network, even after showing the
-  // offline page. Its URL is otherwise a cache-first shell asset.
   if (req.mode === 'navigate') {
     event.respondWith(networkFirstNavigation(req))
     return
   }
 
-  // 1. True static shell -> cache-first.
   if (req.method === 'GET' && SHELL_PATHS.has(url.pathname)) {
     event.respondWith(cacheFirst(req, SHELL_CACHE))
     return
   }
 
-  // 2. Content-addressed build output -> cache-first. The URL names its own
-  //    bytes (Vite filename hash, or DSH's ?rev=<content hash> plugin graph),
-  //    so a deploy reaches the phone as a new URL rather than new bytes under
-  //    a cached one — no "new DOM + old CSS" risk.
   if (req.method === 'GET' && isImmutableUrl(url)) {
     event.respondWith(cacheFirst(req, RUNTIME_CACHE, (res) => immutablePayloadOk(url, res)))
     return
   }
 
-  // 3. Everything else same-origin GET -> network-first. Unhashed JS/CSS,
-  //    API calls, fonts and images can change on any deploy without their
-  //    URL changing, so the server's current copy always wins; the cache
-  //    only serves them when offline.
   if (req.method === 'GET') {
     event.respondWith(networkFirst(req, RUNTIME_CACHE))
     return
@@ -225,7 +169,6 @@ async function networkFirstNavigation(req) {
   } catch (err) {
     const cached = await caches.open(SHELL_CACHE).then((cache) => cache.match(OFFLINE_PATH)).catch(() => undefined)
     if (cached) return cached
-    // Last resort: offline fallback hint.
     return new Response(
       '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>' + T.offlineTitle + '</title><style>body{font-family:system-ui;background:#0f1115;color:#e6e8ec;display:grid;place-content:center;min-height:100vh;margin:0;padding:0 16px;text-align:center}p{max-width:24em;line-height:1.7}</style><script>setInterval(()=>location.reload(),4000)</script><h1>' + T.offlineTitle + '</h1><p>' + T.offlineBody + '</p>',
       { headers: { 'Content-Type': 'text/html; charset=utf-8' } }
@@ -233,10 +176,9 @@ async function networkFirstNavigation(req) {
   }
 }
 
-// ---- push (agent-done) notifications ------------------------------------
 self.addEventListener('push', (event) => {
   let data = {}
-  try { data = event.data ? event.data.json() : {} } catch (e) { /* ignore */ }
+  try { data = event.data ? event.data.json() : {} } catch (e) {}
   const title = data.title || T.pushTitle
   const options = {
     body: data.body || T.pushBody,

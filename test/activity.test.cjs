@@ -58,8 +58,6 @@ function makeTrackedStore(t, clock, sessionId = 'a') {
   return { store, tracker }
 }
 
-// ---- tracker: event → clock mapping ----------------------------------------
-
 test('session/end-seed does not refresh the idle clock; a normal event does', (t) => {
   const clock = makeClock(T0)
 
@@ -123,8 +121,6 @@ test('turn/end restarts the idle span from that moment', (t) => {
   assert.deepEqual(store.sweep(), ['a'], 'a full idle span after turn end: closed')
 })
 
-// ---- T22c-fix: parent index + ancestor refresh ------------------------------
-
 /** A subagent-shaped session stub for observe(). */
 const subagent = (id, parentSession) => ({ id, header: { origin: 'subagent', parentSession } })
 
@@ -176,7 +172,7 @@ test('a subagent event refreshes the parent clock but never its busy flag', (t) 
   const clock = makeClock(T0)
   const store = createShareStore({ file: tempFile(t), idleHours: 48, now: clock.now })
   store.share('top')
-  store.share('kid') // synthetic: real children never enter the table, but a
+  store.share('kid')
   //                  shared child must STILL get its own full mapping
   const index = createParentIndex()
   index.observe(subagent('kid', 'top'))
@@ -225,7 +221,6 @@ test('three nested subagents refresh every ancestor up the chain', (t) => {
   clock.advance(47 * HOUR)
   tracker.onEvent('c3', 'user/message')
   assert.deepEqual(
-    // All three shared at T0: list() breaks the tie by id — c1, c2, top.
     store.list().map((e) => [e.sessionId, e.lastActivityAt]),
     [
       ['c1', T0 + 47 * HOUR],
@@ -257,16 +252,12 @@ test('the parent table evicts its oldest entry past the 5000 cap', () => {
   assert.equal(index.parentOf('k1'), 'p1')
   assert.equal(index.parentOf('k5000'), 'p5000', 'the newest entries all survive')
 
-  // Re-observing only overwrites in place; the next NEW entry evicts the
-  // current oldest, which is k1 now.
   index.observe(subagent('k1', 'p1-moved'))
   assert.equal(index.parentOf('k1'), 'p1-moved')
   index.observe(subagent('k5001', 'p5001'))
   assert.equal(index.parentOf('k1'), undefined, 'k1 became the oldest and went')
   assert.equal(index.parentOf('k2'), 'p2')
 })
-
-// ---- sweeper: injected timers, ordering, survival ---------------------------
 
 /** Start the sweeper with timer halves that never wait: the interval callback
  * is captured for hand-driving, the unref/clear behavior is recorded. */

@@ -8,11 +8,9 @@
 import type { ReactNode } from 'react';
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots';
 import { NS } from '../../locales.ts';
-/** The wizard's translate function, straight from the shared locale contract. */
 export type WizardT = PropsLocale<typeof NS>['t'];
 export interface TokenCardProps {
     t: WizardT;
-    /** Hands the pasted token back to the wizard's form field. */
     onUse: (token: string) => void;
     onClose: () => void;
 }

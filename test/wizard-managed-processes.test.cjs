@@ -83,8 +83,6 @@ function installFakeBinary(dshHome, name) {
 
 const noFetch = () => { throw new Error('the binary must already be cached') }
 
-// --- caddy.ts: generation -----------------------------------------------------
-
 test('generateCaddyfile emits the full DNS-01 shape with the gateway port upstream', () => {
   const result = caddy.generateCaddyfile(VALID_INPUT)
   assert.equal(result.ok, true)
@@ -125,8 +123,6 @@ test('generateCaddyfile accepts IP-literal domains and a custom token env name',
   assert.ok(result.caddyfile.includes('{env.MY_CF_TOKEN}'))
   assert.ok(result.caddyfile.includes('https://192.168.1.10:8443 {'))
 })
-
-// --- caddy-process.ts: lifecycle ----------------------------------------------
 
 test('caddy start: binary cache hit → validate → publish → run, token in env only', async (t) => {
   const home = freshHome('dsh-zen-remote-caddy-')
@@ -240,8 +236,6 @@ test('caddy missing token and bad config refuse before anything spawns', async (
   )
   assert.equal(subprocess.spawns.length, 0)
 })
-
-// --- cloudflared.ts: lifecycle ------------------------------------------------
 
 test('cloudflared start: token file 0600 via atomic rename, secret by --token-file only', async (t) => {
   const home = freshHome('dsh-zen-remote-cflared-')

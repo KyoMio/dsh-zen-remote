@@ -25,14 +25,12 @@ const { pathToFileURL } = require('node:url')
 const { Readable, Transform } = require('node:stream')
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-adapter-'))
-process.on('exit', () => { try { fs.rmSync(ROOT, { recursive: true, force: true }) } catch { /* best effort */ } })
+process.on('exit', () => { try { fs.rmSync(ROOT, { recursive: true, force: true }) } catch {} })
 
 const importLib = async (name) => import(pathToFileURL(path.join(__dirname, '..', 'lib', name)).href)
 
 const SERVER_ID = 'abcd1234'
 const virtual = (id) => `zr~${SERVER_ID}~${id}`
-
-// ---- 1. the core pure logic ---------------------------------------------------
 
 test('PB-11 core: the locator verdicts — remote, local, mixed, none', async () => {
   const core = await importLib('plugin-adapter-core.js')
@@ -43,16 +41,11 @@ test('PB-11 core: the locator verdicts — remote, local, mixed, none', async ()
   const route = queryRoute.routes[0]
   const q = (s) => new URLSearchParams(s)
 
-  // every id virtual → remote
   assert.equal(core.classifyAdapterRequest(route, '/some-panel/data', q('sid=' + encodeURIComponent(virtual('a'))), undefined).kind, 'remote')
-  // none located (missing parameter) → local
   assert.equal(core.classifyAdapterRequest(route, '/some-panel/data', q('other=1'), undefined).kind, 'local')
-  // located but plain → local
   assert.equal(core.classifyAdapterRequest(route, '/some-panel/data', q('sid=session-local'), undefined).kind, 'local')
-  // a DUPLICATED parameter refuses outright (PB-12 review: never collapse)
   assert.throws(() => core.classifyAdapterRequest(route, '/some-panel/data', q(`sid=${virtual('a')}&sid=${virtual('b')}`), undefined), core.AdapterMultiValueQueryError)
   assert.throws(() => core.classifyAdapterRequest(route, '/some-panel/data', q('sid=a&sid=b'), undefined), core.AdapterMultiValueQueryError)
-  // a MIX across distinct fields (json-body) → malformed for the bridge
   const mixedBodyRoute = core.normalizeAdapter(
     { plugin: 'some-panel', versions: ['1.2.3'], routes: [{ path: '/some-panel/mix', match: 'exact', locator: { in: 'json-body', fields: ['sessionId', 'sourceId'] } }] },
     '1.2.3',
@@ -63,7 +56,6 @@ test('PB-11 core: the locator verdicts — remote, local, mixed, none', async ()
     { plugin: 'some-panel', versions: ['1.2.3'], routes: [{ path: '/some-panel/api', match: 'prefix', locator: { in: 'path-segment', index: 1 } }] },
     '1.2.3',
   ).routes[0]
-  // index 1 = the SECOND segment after the prefix (/some-panel/api/open/X → X)
   assert.equal(core.classifyAdapterRequest(prefixRoute, '/some-panel/api/open/' + virtual('a'), new URLSearchParams(), undefined).kind, 'remote')
   assert.equal(core.classifyAdapterRequest(prefixRoute, '/some-panel/api/open/plain-id', new URLSearchParams(), undefined).kind, 'local')
   // only the SECOND segment locates: a virtual id sitting there with a
@@ -78,7 +70,6 @@ test('PB-11 core: the locator verdicts — remote, local, mixed, none', async ()
   assert.equal(core.classifyAdapterRequest(bodyRoute, '/some-panel/write', new URLSearchParams(), { sessionId: virtual('a'), sourceId: virtual('b') }).kind, 'remote')
   assert.equal(core.classifyAdapterRequest(bodyRoute, '/some-panel/write', new URLSearchParams(), { other: 1 }).kind, 'local', 'present-but-irrelevant fields locate nothing')
   assert.equal(core.classifyAdapterRequest(bodyRoute, '/some-panel/write', new URLSearchParams(), { sessionId: virtual('a'), sourceId: 'plain' }).kind, 'mixed')
-  // a non-string field value is not an id
   assert.equal(core.classifyAdapterRequest(bodyRoute, '/some-panel/write', new URLSearchParams(), { sessionId: 42 }).kind, 'local')
 })
 
@@ -117,7 +108,6 @@ test('PB-11 core: the rewrite — query re-serialized, path segment re-encoded, 
   assert.equal(rewritten.sourceId, 'session-b', 'BOTH body fields rewritten (one copy, no lost field)')
   assert.deepEqual(rewritten.keep, { x: 1 }, 'untouched fields ride along')
 
-  // digest stability: same table → same digest; any locator change → new digest
   const coreMod = core
   const one = coreMod.normalizeAdapter({ plugin: 'p', versions: ['1'], routes: [{ path: '/p/d', match: 'exact', locator: { in: 'query', name: 'sid' } }] }, '1')
   const two = coreMod.normalizeAdapter({ plugin: 'p', versions: ['1'], routes: [{ path: '/p/d', match: 'exact', locator: { in: 'query', name: 'sid' } }] }, '1')
@@ -132,13 +122,9 @@ test('PB-11 core: the rewrite — query re-serialized, path segment re-encoded, 
 
 test('PB-11 core: validation — versions gate, typo guard, local routes stay out of the declaration', async () => {
   const core = await importLib('plugin-adapter-core.js')
-  // the installed version must be listed EXACTLY
   assert.throws(() => core.normalizeAdapter({ plugin: 'p', versions: ['2.0.0'], routes: [{ path: '/p/d', match: 'exact', locator: { in: 'query', name: 'sid' } }] }, '1.0.0'), /versions/)
-  // host-owned prefixes refused
   assert.throws(() => core.normalizeAdapter({ plugin: 'p', versions: ['1'], routes: [{ path: '/api/x', match: 'exact', locator: { in: 'query', name: 'sid' } }] }, '1'), /host-owned/)
-  // unknown field refused
   assert.throws(() => core.normalizeAdapter({ plugin: 'p', versions: ['1'], locater: {}, routes: [{ path: '/p/d', match: 'exact', locator: { in: 'query', name: 'sid' } }] }, '1'), /unknown field/)
-  // path-segment needs a prefix route
   assert.throws(() => core.normalizeAdapter({ plugin: 'p', versions: ['1'], routes: [{ path: '/p/d', match: 'exact', locator: { in: 'path-segment', index: 0 } }] }, '1'), /prefix/)
 
   const mixed = core.normalizeAdapter(
@@ -194,8 +180,6 @@ test('PB-23b core: the prefix tail red line — the four illegal shapes refuse o
   assert.equal(core.adapterTailShapeViolation(prefix, '/p/apix'), false, 'a near-miss reads no violation')
 })
 
-// ---- 2. the client half -------------------------------------------------------
-
 /** The fake host (PB-4's shape): a real http server dispatching through the
  * raw webServer's match. The local plugin's handlers COUNT their hits — the
  * security observable. */
@@ -211,7 +195,7 @@ function startFakeHost() {
       }
       res.writeHead(404)
       res.end()
-    }).catch(() => { try { res.destroy() } catch { /* gone */ } })
+    }).catch(() => { try { res.destroy() } catch {} })
   })
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
@@ -327,7 +311,6 @@ test('PB-11 client: a query-located remote request forwards with the REAL id; lo
   registry.registerNormalized(adapter.declaration)
   const handle = await installedIntercept(host, relay, [adapter], registry)
   try {
-    // remote: the virtual id swaps for the real one on the wire
     const remote = await host.get(`/some-panel/data?sid=${encodeURIComponent(virtual('session-a'))}`)
     assert.equal(remote.status, 200)
     assert.deepEqual(await remote.json(), { remote: true, sessionId: 'session-a' }, 'the server answer travelled back')
@@ -337,18 +320,15 @@ test('PB-11 client: a query-located remote request forwards with the REAL id; lo
     assert.equal(relay.forwarded[0].digest, adapter.digest)
     assert.equal(host.hits.local, 0, 'the local plugin NEVER ran')
 
-    // local: a plain id falls through to the local handler
     const local = await host.get('/some-panel/data?sid=session-local&x=1')
     assert.equal(local.status, 200)
     assert.deepEqual(await local.json(), { local: true, query: '?sid=session-local&x=1' })
     assert.equal(host.hits.local, 1)
     assert.equal(relay.forwarded.length, 1, 'nothing left for the relay')
 
-    // no locator at all → local
     await host.get('/some-panel/data')
     assert.equal(host.hits.local, 2)
 
-    // mixed → 503 bad-query, never the local plugin
     const mixed = await host.get(`/some-panel/data?sid=${encodeURIComponent(virtual('a'))}&sid=plain`)
     assert.equal(mixed.status, 503)
     assert.equal(mixed.headers.get('x-zen-remote'), 'unbridged')
@@ -383,13 +363,11 @@ test('PB-11 client: a path-segment locator rewrites the segment; a local-true pr
     assert.equal(relay.forwarded.length, 1)
     assert.equal(relay.forwarded[0].path, '/some-panel/api/open/session-a', 'the segment carries the REAL id')
 
-    // local segment → the LOCAL prefix handler answers
     const localHit = await host.get('/some-panel/api/open/plain-id')
     assert.equal(localHit.status, 200)
     assert.deepEqual(await localHit.json(), { local: true, path: '/some-panel/api/open/plain-id', body: '' })
     assert.equal(host.hits.local, 1)
 
-    // local-true: even a virtual id NEVER forwards
     const assets = await host.get(`/some-panel/assets/logo.svg?sid=${encodeURIComponent(virtual('session-a'))}`)
     assert.equal(assets.status, 200)
     assert.equal(await assets.text(), '<svg/>')
@@ -424,7 +402,6 @@ test('PB-11 client: the client.request hook refuses (503, the local plugin never
   registry.registerNormalized(adapter.declaration)
   const handle = await installedIntercept(host, relay, [adapter], registry)
   try {
-    // refused: 503 with the hook's reason, the local plugin never reached
     const refused = await host.get('/some-panel/api/open', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -434,7 +411,6 @@ test('PB-11 client: the client.request hook refuses (503, the local plugin never
     assert.deepEqual(await refused.json(), { ok: false, error: { code: 'zr-plugin-unbridged', reason: 'open-external-refused', plugin: 'some-panel' } })
     assert.equal(host.hits.local, 0)
 
-    // body replacement rides the same verdict
     await host.get('/some-panel/api/open', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -445,7 +421,6 @@ test('PB-11 client: the client.request hook refuses (503, the local plugin never
     assert.equal(sent.sessionId, 'session-a', 'the id was rewritten first')
     assert.equal(sent.injected, 'by-adapter', 'the hook\'s body replacement travelled')
 
-    // over-maxBody body → the cooperative 413, locally, before anything
     const over = await host.get('/some-panel/api/open', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -466,7 +441,6 @@ test('PB-11 client: the client.response hook rewrites and fixes content-length; 
   const host = await startFakeHost()
   const relay = fakeRelayClient()
   const registry = bridgeMod.createBridgeRegistry()
-  // The response hook maps the answer's ids back to virtual form.
   const adapter = core.normalizeAdapter(
     {
       plugin: 'some-panel', versions: ['1.2.3'],
@@ -490,8 +464,6 @@ test('PB-11 client: the client.response hook rewrites and fixes content-length; 
     const diagnostics = handle.diagnostics()
     assert.equal(diagnostics.adapterResponseRewrites, 1)
 
-    // Over the 8 MB cap: a huge JSON answer passes through untouched (the
-    // hook does not run), byte for byte.
     const huge = JSON.stringify({ sessionId: 'session-a', pad: 'x'.repeat(8 * 1024 * 1024) })
     relay.answer('/some-panel/data', { status: 200, headers: { 'content-type': 'application/json' }, body: huge })
     const big = await host.get(`/some-panel/data?sid=${encodeURIComponent(virtual('session-a'))}`)
@@ -527,8 +499,6 @@ test('PB-11 client: a plugin that registers its OWN declaration silences the ada
   }
 })
 
-// ---- 3. the server half -------------------------------------------------------
-
 /** The bare relay: lib/relay-server.js's handler over a plain http server,
  * with the adapter wired in and the loopback pointed at a recording fake. */
 async function startServerSide({ adapter, consent = true, shared = ['session-a'], loopbackHits }) {
@@ -545,7 +515,7 @@ async function startServerSide({ adapter, consent = true, shared = ['session-a']
           body.on('data', (c) => chunks.push(c))
           body.on('end', resolve)
           body.on('error', reject)
-          signal?.addEventListener('abort', () => { try { body.destroy() } catch { /* gone */ } })
+          signal?.addEventListener('abort', () => { try { body.destroy() } catch {} })
         })
       }
       loopbackHits.push({ method, path, query, headers, body: Buffer.concat(chunks).toString('utf8') })
@@ -566,13 +536,12 @@ async function startServerSide({ adapter, consent = true, shared = ['session-a']
       adapters: adapter !== undefined ? [adapter] : [],
     },
   })
-  const server = http.createServer((req, res) => { handler(req, res).catch(() => { try { res.destroy() } catch { /* gone */ } }) })
+  const server = http.createServer((req, res) => { handler(req, res).catch(() => { try { res.destroy() } catch {} }) })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   const port = server.address().port
   return {
     loopbackHits,
     pluginPost: (path, query, { method = 'POST', body, digest, version = '1.2.3' } = {}) =>
-      // v1/plugin is a POST route; the PLUGIN method rides x-zr-method.
       fetch(`http://127.0.0.1:${port}/_dsh/zen-remote/relay/v1/plugin`, {
         method: 'POST',
         headers: {
@@ -613,7 +582,6 @@ test('PB-11 server: the relocated ids are ALL share-checked; the server hook str
   )
   const server = await startServerSide({ adapter, loopbackHits })
   try {
-    // BOTH ids shared: the loopback receives the STRIPPED body.
     const ok = await server.pluginPost('/some-panel/api/open', '', {
       body: JSON.stringify({ sessionId: 'session-a', sourceId: 'session-a', cwd: '/home/me/secret' }),
     })
@@ -624,7 +592,6 @@ test('PB-11 server: the relocated ids are ALL share-checked; the server hook str
     assert.equal(sent.cwd, undefined, 'the server hook stripped the cwd before the loopback')
     assert.equal(sent.sourceId, 'session-a')
 
-    // ONE unshared id among several → 403, the loopback never sees it.
     const unshared = await server.pluginPost('/some-panel/api/open', '', {
       body: JSON.stringify({ sessionId: 'session-a', sourceId: 'session-secret' }),
     })
@@ -632,7 +599,6 @@ test('PB-11 server: the relocated ids are ALL share-checked; the server hook str
     assert.deepEqual(await unshared.json(), { ok: false, error: { code: 'not-shared' } })
     assert.equal(loopbackHits.length, 1, 'the unshared request never reached the loopback')
 
-    // An undeclared method answers 405 before anything moves.
     const wrongMethod = await server.pluginPost('/some-panel/api/open', '', { method: 'DELETE', body: JSON.stringify({ sessionId: 'session-a' }) })
     assert.equal(wrongMethod.status, 405)
     assert.equal((await wrongMethod.json()).error.code, 'method-undeclared')
@@ -679,7 +645,6 @@ test('PB-23b server: an illegal prefix tail refuses 400 before the loopback; leg
   try {
     // The four illegal tail shapes — each answers 400 `bad-request` and the
     // recording loopback stays at zero: the tail never rides into a request
-    // line.
     const illegal = [
       '/some-panel/api/session-a?x=1',
       '/some-panel/api/session-a#frag',
@@ -695,8 +660,6 @@ test('PB-23b server: an illegal prefix tail refuses 400 before the loopback; leg
       assert.equal(loopbackHits.length, 0, `${path}: the loopback saw nothing`)
     }
 
-    // The red line sits AFTER the coordinate check: stale coordinates keep
-    // their 409 even with an illegal tail.
     const stale = await server.pluginPost('/some-panel/api/..%2fsecret', '', { digest: 'deadbeefdeadbeef' })
     assert.equal(stale.status, 409)
     assert.equal((await stale.json()).error.code, 'plugin-mismatch')

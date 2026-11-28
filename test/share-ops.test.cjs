@@ -22,7 +22,7 @@ const { restoreBusy, onSessionCreated, isBlankSession, isFirstTurnStart } = requ
 const { createShareStore } = require('../lib/share-store.js')
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-share-ops-'))
-process.on('exit', () => { try { fs.rmSync(ROOT, { recursive: true, force: true }) } catch { /* best effort */ } })
+process.on('exit', () => { try { fs.rmSync(ROOT, { recursive: true, force: true }) } catch {} })
 
 let fileCounter = 0
 function makeStore() {
@@ -30,13 +30,10 @@ function makeStore() {
   return createShareStore({ file: path.join(ROOT, `shares-${fileCounter}.json`), idleHours: 48 })
 }
 
-// ---- restoreBusy ----------------------------------------------------------------
-
 test('restoreBusy marks shared sessions whose agent is running, and nothing else', () => {
   const store = makeStore()
   store.share('s-running')
   store.share('s-idle')
-  // 's-stranger' runs but was never shared: the store must not hear about it.
   restoreBusy(store, () => [
     { id: 's-running', status: 'running' },
     { id: 's-idle', status: 'idle' },
@@ -80,8 +77,6 @@ test('restoreBusy follows forked/subagent sessions only through the table: a sha
   restoreBusy(store, () => [{ id: 'child', status: 'running' }])
   assert.equal(store.list()[0].busy, false)
 })
-
-// ---- onSessionCreated ------------------------------------------------------------
 
 const noopParent = () => undefined
 
@@ -155,8 +150,6 @@ test('onSessionCreated: sharing an already-shared fork is a no-op that keeps sha
   store.share('source')
   assert.equal(onSessionCreated({ id: 'fork-1', parentSession: 'source' }, { store, autoShare: false, parentOf: noopParent }), true)
   const first = store.list().find((e) => e.sessionId === 'fork-1')
-  // A repeat creation announcement (the same header announced twice) must
-  // not move the original timestamp.
   assert.equal(onSessionCreated({ id: 'fork-1', parentSession: 'source' }, { store, autoShare: false, parentOf: noopParent }), false)
   const second = store.list().find((e) => e.sessionId === 'fork-1')
   assert.equal(second.sharedAt, first.sharedAt, 'sharedAt stays at the first share')

@@ -1,12 +1,3 @@
-/**
- * Settings-page CSS for the plugin-row block (T15), transcribed from the
- * dsh-llm-verifier section styles so the page reads as native. Injected as
- * one `<style data-plugin="dsh-zen-remote-settings">` tag; every selector is
- * scoped under the block's own attribute so nothing can reach the phone-shell
- * styles (the CSS-division rule in AGENTS.md — the shell keeps its own
- * stylesheets, this surface owns its own).
- */
-
 export const SETTINGS_CSS = `
 [data-zen-remote="settings"] {
   display: flex;

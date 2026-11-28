@@ -148,7 +148,6 @@ export class PreviewCache {
     }
     const byteLength = estimateValueBytes(value)
     if (byteLength > this.maxEntryBytes || byteLength > this.maxBytes) {
-      // Remove stale cached version for this key without evicting warm entries.
       this.delete(key)
       return false
     }

@@ -27,7 +27,7 @@ const ORIGIN = 'https://x.test'
 function loadSw(fetchImpl, opts) {
   const o = opts || {}
   const listeners = {}
-  const cacheStores = new Map() // cacheName -> Map(key -> response)
+  const cacheStores = new Map()
   const keyOf = (reqOrKey) => (typeof reqOrKey === 'string' ? reqOrKey : reqOrKey.url)
   const putCalls = []
   const caches = {

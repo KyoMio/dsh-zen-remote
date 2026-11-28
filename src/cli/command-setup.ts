@@ -60,23 +60,16 @@ import { CLIENT_STATUS_ROUTE, CLIENT_PEER_STATUS_ROUTE } from '../client-routes.
 export interface SetupCommandContext {
   args: ParsedCliArgs
   dshHome: string
-  /** TTY && !`--yes`, decided once by the entry point. */
   interactive: boolean
   t: CliTranslator
   stdout: { write(text: string): void }
-  /** Present whenever the run may prompt. */
   prompter?: CliPrompter
-  /** Poll-interval seam (role-switch wait, shared with the driven commands). */
   pollIntervalMs?: number
-  /** Ctrl-C seam — forwarded into the verify wait. */
   abortSignal?: AbortSignal
   now?: () => Date
   cwd?: string
-  /** Discover seam (tests stage socket states per call). */
   discover?: typeof discoverCliSockets
-  /** `dsh plugin add` runner seam. */
   spawnCommand?: (command: string, args: readonly string[]) => Promise<number>
-  /** Daemon probe/trigger seam. */
   execProbe?: ExecProbe
   platform?: NodeJS.Platform
   uid?: number
@@ -86,17 +79,10 @@ export interface SetupCommandContext {
 
 const INGRESS_MODES = ['caddy', 'cloudflared', 'external', 'lan'] as const
 
-/** The role-switch ping poll: frequent by default, tests shrink it. */
 const ROLE_POLL_INTERVAL_DEFAULT_MS = 300
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
-// ===========================================================================
-// Small helpers
-// ===========================================================================
-
-/** A command context for one of the driven subcommands: same translator,
- * interactivity, prompter and seams, fresh args from a synthesized argv. */
 function commandCtx(ctx: SetupCommandContext, argv: string[], ipc: CliIpcClient): CliExecutionContext {
   return {
     args: parseCliArgs(argv),
@@ -136,7 +122,6 @@ function carryOptionArgs(options: CliOptions): string[] {
   return argv
 }
 
-/** The pool rows of a client/status answer, defensively filtered. */
 function serversOfRow(body: ServerRow | null): ServerRow[] {
   const rows = body === null ? [] : Array.isArray(body.servers) ? body.servers : []
   return rows
@@ -152,10 +137,6 @@ function textOf(row: ServerRow | null, field: string): string {
   const value = row?.[field]
   return typeof value === 'string' ? value : ''
 }
-
-// ===========================================================================
-// Preflight: install + launch
-// ===========================================================================
 
 /**
  * SPEC §4: discovery first; install (multi-select / `--profile`) only when
@@ -219,19 +200,11 @@ async function preflight(ctx: SetupCommandContext): Promise<{ ipc: CliIpcClient;
   return { ipc: up.client, ping: up.ping }
 }
 
-// ===========================================================================
-// Step 1: the role
-// ===========================================================================
-
 function printStepHeader(ctx: SetupCommandContext, titleKey: string): void {
   const { t, stdout } = ctx
   stdout.write(`\n${t('setup.divider')}\n${t(titleKey)}\n${t('setup.divider')}\n`)
 }
 
-/** Resolve the target role: the flag wins (garbage answered with the
- * bilingual refusal — `host` / `client` / `peer` are all legal since PG-10),
- * an interactive run asks with the current role highlighted, a headless run
- * fails fast on the missing option. */
 async function resolveTargetRole(ctx: SetupCommandContext, ping: CliPingResponse): Promise<'host' | 'client' | 'peer' | undefined> {
   const { t, args } = ctx
   const requested = args.options.role
@@ -252,11 +225,6 @@ async function resolveTargetRole(ctx: SetupCommandContext, ping: CliPingResponse
   throw new MissingRequiredOptionError('role')
 }
 
-// ===========================================================================
-// Steps 2 & 3, host branch
-// ===========================================================================
-
-/** The four modes' label keys, in INGRESS_MODES order. */
 const MODE_LABEL_KEYS: Readonly<Record<(typeof INGRESS_MODES)[number], string>> = {
   caddy: 'setup.ingressCaddy',
   cloudflared: 'setup.ingressCloudflared',
@@ -327,8 +295,6 @@ async function runHostBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Promi
     if (startCode !== 0) return startCode
   }
 
-  // Step 3: the three-light verification, with the interactive retry menu
-  // when the first two lights fail (a headless run just reports).
   printStepHeader(ctx, 'setup.step3HostTitle')
   while (true) {
     const verifyCode = await runHostIngressVerifyCommand(
@@ -344,14 +310,12 @@ async function runHostBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Promi
     if (picked !== 0) return verifyCode
   }
 
-  // The desktop-client follow-up: one confirm, one minted desktop code.
   if (ctx.interactive && ctx.prompter !== undefined && !options.noWait) {
     if (await ctx.prompter.confirm(t('setup.desktopPairQuestion'), false)) {
       await runHostDevicePairCommand(commandCtx(ctx, ['host', 'device', 'pair', '--device-role', 'desktop-client'], ipc))
     }
   }
 
-  // Completion summary: the wizard status as it stands NOW.
   const settled = await fetchBody(() => ipc.request('GET', WIZARD_STATUS_ROUTE))
   const settledMode = textOf(settled, 'mode') === '' ? 'off' : textOf(settled, 'mode')
   const settledUrl = textOf(settled, 'publicUrl')
@@ -363,10 +327,6 @@ async function runHostBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Promi
   out.write(`${t('setup.divider')}\n`)
   return 0
 }
-
-// ===========================================================================
-// Steps 2 & 3, client branch
-// ===========================================================================
 
 function printClientList(ctx: SetupCommandContext, servers: readonly ServerRow[], max: number): void {
   const { t } = ctx
@@ -382,9 +342,6 @@ async function runClientBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Pro
 
   printStepHeader(ctx, 'setup.step2ClientTitle')
 
-  // Command-line pairing answers short-circuit the menu entirely. The address
-  // may come as the positional (`setup <hostUrl>`) or the flag — the flag
-  // wins when both appear.
   const hostUrl = options.hostUrl ?? args.target
   const providedPair = hostUrl !== undefined && options.code !== undefined
   const pairArgv = ['client', 'pair', ...carryOptionArgs(options)]
@@ -399,7 +356,6 @@ async function runClientBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Pro
     const servers = serversOfRow(status)
     const max = poolMaxOf(status)
 
-    // N === 0 on entry (or a fully parametric pair): straight into pairing.
     if (providedPair || (firstLap && servers.length === 0)) {
       const pairCode = await runClientPairCommand(commandCtx(ctx, pairArgv, ipc))
       if (pairCode !== 0) return pairCode
@@ -414,12 +370,8 @@ async function runClientBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Pro
     firstLap = false
 
     printClientList(ctx, servers, max)
-    // N > 0 headless (no answers, nothing to do): show the list and finish.
     if (!ctx.interactive || ctx.prompter === undefined) break
 
-    // The menu: an empty pool (everything was removed) offers add + done; a
-    // full pool (8/8) tops with repair / remove per SPEC; otherwise the
-    // four-way menu with add as the default first choice.
     const atLimit = servers.length >= max
     const values = servers.length === 0 ? ['add', 'done'] : atLimit ? ['repair', 'remove', 'done'] : ['add', 'repair', 'remove', 'done']
     const labelKeys = servers.length === 0
@@ -435,8 +387,6 @@ async function runClientBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Pro
     if (value === 'add') {
       const pairCode = await runClientPairCommand(commandCtx(ctx, pairArgv, ipc))
       if (pairCode !== 0) return pairCode
-      // One more only while the pool still has room — at 8/8 the menu's
-      // limit branch takes over on the next lap anyway.
       if (servers.length + 1 < max && ctx.interactive && ctx.prompter !== undefined) {
         if (!(await ctx.prompter.confirm(t('client.addAnother'), false))) break
       }
@@ -457,12 +407,10 @@ async function runClientBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Pro
       if (repairCode !== 0) return repairCode
       continue
     }
-    // remove
     const removeCode = await runClientUnpairCommand(commandCtx(ctx, ['client', 'unpair'], ipc))
     if (removeCode !== 0) return removeCode
   }
 
-  // Completion summary: the pool as it stands NOW.
   const settled = await fetchBody(() => ipc.request('GET', CLIENT_STATUS_ROUTE))
   const settledServers = serversOfRow(settled)
   out.write(`\n${ctx.t('setup.divider')}\n`)
@@ -473,10 +421,6 @@ async function runClientBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Pro
   out.write(`${ctx.t('setup.divider')}\n`)
   return 0
 }
-
-// ===========================================================================
-// Steps 2 & 3, peer branch
-// ===========================================================================
 
 /**
  * The peer branch: collect the invite link (with the keep-current-network
@@ -497,7 +441,7 @@ async function runPeerBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Promi
   const alreadyIn = current?.configured === true
   const keepCurrent = alreadyIn && invite === undefined && ctx.interactive && ctx.prompter !== undefined
     ? await ctx.prompter.confirm(t('setup.peerKeepQuestion'), true)
-    : alreadyIn && invite === undefined // headless without an invite: keep what works
+    : alreadyIn && invite === undefined
   if (!keepCurrent) {
     // The SAME join flow `peer join` uses; the invite rides the positional
     // or the carried `--invite`, so the inner flow reads the same values.
@@ -507,7 +451,6 @@ async function runPeerBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Promi
     if (joinCode !== 0) return joinCode
   }
 
-  // Completion summary: the node + gateway state as it stands NOW.
   const [settled, wizard] = await Promise.all([
     fetchBody(() => ipc.request('GET', CLIENT_PEER_STATUS_ROUTE)),
     fetchBody(() => ipc.request('GET', WIZARD_STATUS_ROUTE)),
@@ -526,15 +469,6 @@ async function runPeerBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Promi
   return 0
 }
 
-// ===========================================================================
-// The whole wizard
-// ===========================================================================
-
-/**
- * `dsh-zen-remote setup` — preflight, step 1 (role + switch sync), then the
- * role's steps 2 & 3. Missing required answers in a headless run throw
- * MissingRequiredOptionError for the entry point to render.
- */
 export async function runSetupCommand(ctx: SetupCommandContext): Promise<number> {
   const up = await preflight(ctx)
   if (up === undefined) return 1
@@ -604,16 +538,14 @@ export async function runSetupCommand(ctx: SetupCommandContext): Promise<number>
   }
 
   if (up.ping.serves) {
-    // host→client AND peer→client: the outgoing role was serving the
-    // gateway, so the managed ingress children stop before the write.
     ctx.stdout.write(`${t('setup.switchingToClient')}\n`)
     // Best-effort stops: a refused stop must not block the role switch.
     try {
       await ipc.request('POST', WIZARD_CADDY_STOP_ROUTE)
-    } catch { /* transport error — the stop route is gone with the process */ }
+    } catch {}
     try {
       await ipc.request('POST', WIZARD_TUNNEL_STOP_ROUTE)
-    } catch { /* same */ }
+    } catch {}
   }
   if (up.ping.role !== 'client') {
     if (!(await writeConfigOrReport(commandCtx(ctx, ['status'], ipc), { role: 'client' }))) return 1

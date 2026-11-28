@@ -23,14 +23,10 @@
 
 import type { ShareStore } from './share-store.js'
 
-/** What `createActivityTracker` hands back: one call per session event. */
 export interface ActivityTracker {
-  /** Report one session event. No-op for unshared sessions (share-store
-   * ignores strangers) and for the `session/end-seed` marker. */
   onEvent(sessionId: string, eventType: string): void
 }
 
-/** Auto-appended when a session is opened; a snapshot of attention, not activity. */
 const END_SEED_EVENT = 'session/end-seed'
 
 /** Map one DSH session event onto the shared table's clock rules. `parentOf`
@@ -51,14 +47,10 @@ export function createActivityTracker(
       try {
         parent = parentOf(current)
       } catch {
-        // A throwing parentOf means "no parent from here".
         return
       }
       if (parent === undefined || parent === '' || seen.has(parent)) return
       seen.add(parent)
-      // Touch ONLY: a child's turn start/end says nothing about whether the
-      // parent is running or waiting — the parent's own turn events govern
-      // its busy flag.
       store.touch(parent)
       current = parent
     }
@@ -66,27 +58,14 @@ export function createActivityTracker(
   return {
     onEvent(sessionId, eventType) {
       if (eventType === END_SEED_EVENT) return
-      // The child itself is handled exactly as before (a shared child would
-      // get the full mapping; an unshared one is ignored by the store).
       if (eventType === 'turn/start') {
-        // Busy AND touched: the touch stamps "activity began here", which is
-        // the clock the table falls back to after a restart (busy is not
-        // persisted — see the note on startSweeper).
         store.setBusy(sessionId, true)
         store.touch(sessionId)
       } else if (eventType === 'turn/end') {
-        // No touch of its own: share-store re-stamps lastActivityAt when busy
-        // flips to false, so the idle span restarts at the turn's actual end.
         store.setBusy(sessionId, false)
       } else {
         store.touch(sessionId)
       }
-      // A subagent's motion is its ancestors' motion too: a background child
-      // (run_in_background) keeps working after the parent's own turn ended,
-      // and without this the parent idles out mid-orchestration. The
-      // end-seed marker never reaches here — a session being OPENED (even a
-      // subagent one) is a look, not motion, and must not defer anyone's
-      // idle clock.
       touchAncestors(sessionId)
     },
   }
@@ -103,27 +82,13 @@ export interface ObservableSession {
   header?: { origin?: unknown; parentSession?: unknown } | undefined
 }
 
-/** Remembers which sessions are subagents of which, as reported by
- * {@link ParentIndex.observe}. */
 export interface ParentIndex {
-  /** Record one session's parent link when it IS a subagent; every other
-   * shape (top-level sessions, id-less or header-less stubs, undefined) is
-   * a no-op. */
   observe(session: ObservableSession | undefined): void
-  /** The recorded parent of `id`, or undefined when unknown. */
   parentOf(id: string): string | undefined
 }
 
-/**
- * ponytail: 父子表上限 5000 条，超出按最早插入淘汰。这是内存里的纯派生数据
- * （重启后由 session/event 重建），淘汰只发生在「第 5001 个新子会话」出现时，
- * 按插入序删最早的一条；反复 observe 已有 id 只覆盖值、不动位置。上限挡的是
- * 长驻进程里无限累积的子会话 id，5000 对单机并发子智能体绰绰有余。
- */
-/** Entries the parent index keeps before the oldest insertion is evicted. */
 const MAX_PARENT_ENTRIES = 5000
 
-/** Same-walk ancestor bound as share-store's isAccessible: 16 hops. */
 const MAX_ANCESTOR_HOPS = 16
 
 /**
@@ -134,7 +99,6 @@ const MAX_ANCESTOR_HOPS = 16
  * is nothing to persist and nothing to invalidate.
  */
 export function createParentIndex(): ParentIndex {
-  // Insertion order is the eviction order: Map preserves it.
   const parents = new Map<string, string>()
   return {
     observe(session) {
@@ -143,9 +107,6 @@ export function createParentIndex(): ParentIndex {
       const { parentSession } = header
       if (typeof parentSession !== 'string' || parentSession === '') return
       const id = session?.id
-      // A self-parent would poison every future walk into a 1-cycle; the
-      // seen-set in the walkers already survives it, but there is no honest
-      // link to record in the first place.
       if (typeof id !== 'string' || id === '' || id === parentSession) return
       if (!parents.has(id) && parents.size >= MAX_PARENT_ENTRIES) {
         const oldest = parents.keys().next().value
@@ -199,15 +160,9 @@ type StartInterval = (callback: () => void, ms: number) => unknown
 type ClearInterval = (handle: unknown) => void
 
 export interface SweeperOptions {
-  /** The shared table to sweep. */
   store: ShareStore
-  /** Read fresh before EVERY sweep: `idleHours` is a volatile row setting
-   * that can change without a restart, so it is never snapshotted here. */
   getIdleHours: () => number
-  /** Sweep cadence in ms. Default 60_000 — a minute late is fine for a
-   * threshold measured in hours. */
   intervalMs?: number
-  /** Injectable timer halves (tests drive ticks by hand). */
   setIntervalImpl?: StartInterval
   clearIntervalImpl?: ClearInterval
 }
@@ -236,8 +191,6 @@ export function startSweeper(options: SweeperOptions): () => void {
       store.setIdleHours(getIdleHours())
       store.sweep()
     } catch {
-      // Anything thrown here (a hostile getIdleHours, a disk hiccup in
-      // sweep's persist) must not kill the timer: the next interval retries.
     }
   }
   const handle = setIntervalImpl(tick, intervalMs)

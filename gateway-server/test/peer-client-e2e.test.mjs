@@ -463,7 +463,6 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     assert.ok(listed.items.some((i) => i.sessionId === 's-a1'));
     assert.equal(toVirtual(A.identity.nodeId, 's-a1'), `zr~${A.identity.nodeId}~s-a1`);
 
-    // Drop A's WS connection -> offline -> reconnect -> re-probe registers fresh reflexive observation.
     const beforeDrop = natObservations.filter((id) => id === A.identity.nodeId).length;
     gw.hub.conns.get(net.id)?.get(A.identity.nodeId)?.ws?.close();
     await waitFor(() => A.engine.status().gatewayState === 'offline', 'A offline after WS drop');
@@ -534,7 +533,6 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     assert.equal(blackedOut, true);
     await waitFor(() => B.engine.status().peers.find((p) => p.nodeId === A.identity.nodeId)?.path === 'relay', 'B transitioned to relay');
 
-    // Also verify zero plaintext markers in relayed binary frames and follow stream over relay.
     const virtualAonB = await waitPeerOnline(A, B.identity.nodeId);
     const listed = await virtualAonB.client.invoke('session', 'list', { request: {} });
     assert.ok(listed.items.some((i) => i.sessionId === 's-a1') || listed.items.length === 0);
@@ -584,7 +582,6 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     const virtualBonA = await waitPeerOnline(B, A.identity.nodeId);
     const virtualAonB = await waitPeerOnline(A, B.identity.nodeId);
 
-    // Open follow stream over relay and verify frames flow across silent reprobe upgrade.
     const stream = virtualAonB.client.openStream('workspace', 'follow', { request: {} });
     const frames = [];
     const consuming = (async () => { for await (const f of stream) frames.push(f); })();
@@ -593,7 +590,6 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     gate.push({ type: 'upsert', workspace: { id: 'ws-1', name: 'relay-phase' } });
     await waitFor(() => frames.length >= 1, 'first frame over relay');
 
-    // Start upload on relay, unblock firewall mid-stream -> silent reprobe upgrades to direct!
     let sent = 0;
     const drip = new ReadableStream({
       async pull(controller) {
@@ -606,7 +602,7 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     });
     const uploadPromise = virtualBonA.client.upload({ sessionId: 's-a1', name: 'up.bin', body: drip, bytes: PAYLOAD.length });
     await waitFor(() => hostReceived > 0, 'first upload bytes arrived over relay');
-    B.setFirewall(false); // Automatic silent reprobe ([250, 500]) upgrades back to direct!
+    B.setFirewall(false);
 
     await waitFor(() => {
       const p = A.engine.status().peers.find((x) => x.nodeId === B.identity.nodeId);
@@ -677,7 +673,6 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     await waitFor(() => A.engine.status().gatewayState === 'authorized' && B.engine.status().gatewayState === 'authorized', 'both approved');
     await waitPeerOnline(A, B.identity.nodeId);
 
-    // Pause -> paused state + unmounted; resume -> authorized in-place + re-online.
     assert.equal((await api(gw.base, 'POST', `/api/v1/networks/${manualNet.id}/members/${B.identity.nodeId}/pause`, { cookie: gw.adminCookie })).status, 200);
     await waitFor(() => B.engine.status().gatewayState === 'paused', 'B paused');
     await waitFor(() => A.relayPool.getByServerId(B.identity.nodeId) === undefined, 'A unmounts paused B');
@@ -686,7 +681,6 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     await waitFor(() => B.engine.status().gatewayState === 'authorized', 'B resumed');
     await waitPeerOnline(A, B.identity.nodeId);
 
-    // Online DELETE -> revoked + notice + cleared peerNetwork.
     assert.equal((await api(gw.base, 'DELETE', `/api/v1/networks/${manualNet.id}/members/${A.identity.nodeId}`, { cookie: gw.adminCookie })).status, 200);
     await waitFor(() => A.engine.status().gatewayState === 'revoked', 'A revoked');
     assert.equal(readPeerNetwork(A.stateFile), undefined);
@@ -694,7 +688,6 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     A.engine.dismissRevokedNotice();
     assert.equal(A.engine.status().revokedNotice, null);
 
-    // Offline DELETE -> resumeFromState blocked from resurrecting.
     B.engine.stop();
     assert.equal((await api(gw.base, 'DELETE', `/api/v1/networks/${manualNet.id}/members/${B.identity.nodeId}`, { cookie: gw.adminCookie })).status, 200);
     const b2Pool = createRelayPool({ stateFile: B.stateFile, requestTimeoutMs: 400, computeOwnFingerprints: () => ({}) });
@@ -713,7 +706,6 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     assert.equal(readPeerNetwork(B.stateFile), undefined);
     assert.equal(readPeerRevokedNotice(B.stateFile)?.deviceName, 'adm-b');
 
-    // Wrong joinKey on first join -> revoked, NO revokedNotice.
     const keyNet = await createNetwork(gw, { mode: 'key' });
     const C = await startNode(t, gw, { name: 'bad-key' });
     await C.engine.joinNetwork(inviteUri(gw, keyNet.id, 'wrong-key'));
@@ -754,10 +746,7 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     const hist1 = await virtualB.client.invoke('session', 'page', { request: { address: { kind: 'session', sessionId: 's-hist' } } });
     assert.equal(JSON.stringify(hist1), expectedJson);
 
-    // Simulate B network switch (same stateFile/identity, new socket, initially firewalled -> relay) -> replaceExisting + connSeq reset.
     const B2 = await startNode(t, gw, { name: 'cap-b2', directMaxRttMs: null, firewall: true, shared: ['s-hist'], punch: capPunch });
-    // Join B2 with B's identity by sharing B's identity through a fresh node? Or re-join A to another network:
-    // Use B2 directly on same network to test >100KB history over relay then upgrade!
     await B2.engine.joinNetwork(inviteUri(gw, net.id, net.joinKey));
     B2.invokeImpl = histInvoke;
     const virtualB2 = await waitPeerOnline(A, B2.identity.nodeId);
@@ -840,7 +829,6 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     }, 'initially promoted to direct', 8000);
     assert.equal(A.engine.status().forceRelay, false);
 
-    // Enable forceRelay live via admin REST API
     const onRes = await fetch(`${gw.base}/api/v1/admin/settings`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json', cookie: gw.adminCookie },
@@ -859,7 +847,6 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     const virtualAonB = await waitPeerOnline(B, A.identity.nodeId);
     assert.ok((await virtualAonB.client.invoke('session', 'list', { request: {} })).items.some((i) => i.sessionId === 's-fr'));
 
-    // Disable forceRelay live -> re-punches and restores direct
     const offRes = await fetch(`${gw.base}/api/v1/admin/settings`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json', cookie: gw.adminCookie },
@@ -920,7 +907,6 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     const virtualAonB = await waitPeerOnline(B, A.identity.nodeId);
     assert.ok((await virtualAonB.client.invoke('session', 'list', { request: {} })).items.some((i) => i.sessionId === 's-adv'));
 
-    // Reset to recommended defaults via null
     const resetRes = await fetch(`${gw.base}/api/v1/admin/settings`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json', cookie: gw.adminCookie },

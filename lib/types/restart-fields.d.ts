@@ -17,6 +17,5 @@
  * list does not live in src/config.ts (T17b).
  */
 export declare const RESTART_FIELDS: readonly ["role", "port", "host", "targetPort", "rateLimit", "trustedProxies", "vapidSubject", "lang", "pushEvents", "pushDebounceMs", "pushSummary", "pushTurnEnd", "pushTool", "pushEnabled", "pushSessionName"];
-/** One field of {@link RESTART_FIELDS}. */
 export type RestartField = (typeof RESTART_FIELDS)[number];
 //# sourceMappingURL=restart-fields.d.ts.map

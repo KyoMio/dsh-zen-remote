@@ -20,11 +20,7 @@ test.after(() => harness.stop())
 const boot = (opts) => harness.boot(opts)
 const bootIsolated = (opts) => harness.bootIsolated(opts)
 
-// ---- PB-3: the plugin forwarding route over the REAL gateway ------------------
-
 test('e2e PB-3: a hand-written device POST to relay/v1/plugin crosses the gateway into the bridged plugin route', async () => {
-  // The plugin side: a local fake DSH — token exchange at `/`, one NDJSON
-  // plugin route demanding the cookie.
   const pluginHits = []
   const pluginServer = http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://plugin.internal')
@@ -106,8 +102,6 @@ test('e2e PB-3: a hand-written device POST to relay/v1/plugin crosses the gatewa
     await pluginStop()
   }
 })
-
-// ---- PB-2: the plugin bridge rides the handshake -----------------------------
 
 /**
  * The client-side packaging index.ts wires around the relay client (PB-2):
@@ -245,8 +239,6 @@ test('e2e PB-2: a throwing plugins table still handshakes, a stripped field read
     await env.stop()
   }
 })
-
-// ---- PB-4: the sub-client route interception, full chain ----------------------
 
 test('e2e PB-4: the browser hits the local webServer, the wrap forwards over the relay, the server loopbacks its plugin — streamed back end to end', async () => {
   // The SERVER's fake DSH: token exchange at `/`, the plugin routes behind
@@ -394,8 +386,6 @@ test('e2e PB-4: the browser hits the local webServer, the wrap forwards over the
   }
 })
 
-// ---- PB-9: write requests end to end, at the 1 MiB boundary -------------------
-
 test('e2e PB-9: a 1 MiB POST crosses the whole chain byte for byte; one byte over the declared cap refuses locally with 413', async () => {
   const seen = { hits: 0, bytes: 0, ct: '' }
   const fakeDsh = http.createServer((req, res) => {
@@ -535,8 +525,6 @@ test('e2e PB-9: a 1 MiB POST crosses the whole chain byte for byte; one byte ove
   }
 })
 
-// ---- PB-10: the WebSocket byte tunnel end to end ------------------------------
-
 /** Minimal WebSocket server helpers (RFC 6455, text frames only — the
  * handshake accept, a masked-client-frame decoder, and an unmasked
  * server-frame encoder). No npm dependency, per the task boundary. */
@@ -631,7 +619,6 @@ test('e2e PB-10: a browser WebSocket on the sub-client speaks to the bridged plu
   }
   const serverRegistry = createBridgeRegistry()
   serverRegistry.register(DECLARED_INPUT)
-  // The tunnel's server half, wired over the SAME pieces before boot.
   const pluginTunnelMod = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'plugin-tunnel.js')).href)
   const pluginLoopbackObj = createPluginLoopback({
     getTarget: () => ({ protocol: 'http:', port: dshPort }),
@@ -790,8 +777,6 @@ test('e2e PB-10: a browser WebSocket on the sub-client speaks to the bridged plu
   }
 })
 
-// ---- PB-11: an adapter crosses the whole chain end to end ----------------------
-
 test('e2e PB-11: a fake adapter forwards a JSON-body request for a remote session and maps the answer\u2019s id back to virtual form', async () => {
   // The fake DSH: the third-party plugin's route. It records what arrived
   // and answers with a body carrying the REAL session id.
@@ -881,7 +866,6 @@ test('e2e PB-11: a fake adapter forwards a JSON-body request for a remote sessio
     })
     assert.equal(answer.status, 200, `the adapter forward crossed every hop: ${await answer.clone().text()}`)
     assert.deepEqual(await answer.json(), { served: true, sessionId: virtual }, 'the answer\u2019s real id came back VIRTUAL')
-    // The fake DSH saw the REAL id and the untouched extra field.
     assert.equal(dshHits.length, 1)
     assert.equal(dshHits[0].path, '/fake-panel/api/open')
     const seen = JSON.parse(dshHits[0].body)
@@ -895,8 +879,6 @@ test('e2e PB-11: a fake adapter forwards a JSON-body request for a remote sessio
     await dshStop()
   }
 })
-
-// ---- PB-12: the better-sidebar adapter crosses the whole chain -----------------
 
 test('e2e PB-12: the better-sidebar adapter reads, writes and serves the html preview across the full chain; a drifted version bridges only through its wire surface', async () => {
   // The fake DSH: better-sidebar's real route shapes (the /sidebar/api
@@ -1066,7 +1048,6 @@ test('e2e PB-12: the better-sidebar adapter reads, writes and serves the html pr
     assert.equal(env.client.state, 'online')
     const virtual = toVirtual(info.serverId, 'session-a')
 
-    // READ: git.status forwards and the answer's id comes back virtual.
     const read = await fetch(`http://127.0.0.1:${subPort}/sidebar/api/git.status`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ sessionId: virtual }),
@@ -1076,7 +1057,6 @@ test('e2e PB-12: the better-sidebar adapter reads, writes and serves the html pr
     assert.equal(readBody.sessionId, virtual, 'the answer id came back VIRTUAL')
     assert.equal(dshHits[0].body.sessionId, 'session-a', 'the fake plugin saw the REAL id')
 
-    // WRITE: git.commit forwards, and the client cwd is stripped server-side.
     const write = await fetch(`http://127.0.0.1:${subPort}/sidebar/api/git.commit`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ sessionId: virtual, message: 'ship it', cwd: '/home/me/leaked' }),
@@ -1085,7 +1065,6 @@ test('e2e PB-12: the better-sidebar adapter reads, writes and serves the html pr
     assert.equal(dshHits[1].body.cwd, undefined, 'the server hook stripped the cwd before the loopback')
     assert.equal(dshHits[1].body.message, 'ship it')
 
-    // HTML: the segment id rewrites, and the CSP + hardening headers survive the hop.
     const html = await fetch(`http://127.0.0.1:${subPort}/sidebar/html/${encodeURIComponent(virtual)}/index.html`)
     assert.equal(html.status, 200)
     assert.match(html.headers.get('content-security-policy') ?? '', /sandbox allow-scripts/, 'the CSP sandbox travelled')
@@ -1094,9 +1073,6 @@ test('e2e PB-12: the better-sidebar adapter reads, writes and serves the html pr
     assert.equal((await html.text()).includes('preview'), true)
     assert.equal(dshHits[2].sessionId, 'session-a', 'the html segment arrived as the REAL id')
 
-    // RAW WRITE (PB-15, 0.26.0's /sidebar/write): the query id rewrites to
-    // REAL, the query cwd is stripped server-side, the text body crosses
-    // verbatim, and writeOk's envelope comes back untouched.
     const raw = await fetch(`http://127.0.0.1:${subPort}/sidebar/write?sessionId=${encodeURIComponent(virtual)}&path=notes.md&cwd=${encodeURIComponent('/home/me/leaked')}`, {
       method: 'POST', headers: { 'content-type': 'text/plain; charset=utf-8' },
       body: 'the document text',
@@ -1178,8 +1154,6 @@ test('e2e PB-12: the better-sidebar adapter reads, writes and serves the html pr
   }
 })
 
-// ---- PB-13: the better-sidebar WebSockets cross the byte tunnel ---------------
-
 test('e2e PB-13: fs-watch speaks through the tunnel both ways and agent-opens pushes server-initiated frames; sidechat forwards end to end', async () => {
   // The fake DSH: both WS endpoints (handshake, per-message behaviour) plus
   // the cookie-exchange and one sidechat method.
@@ -1221,7 +1195,6 @@ test('e2e PB-13: fs-watch speaks through the tunnel both ways and agent-opens pu
         return
       }
       socket.on('close', () => { dshState.agentOpensSeenClose = true })
-      // The SERVER-initiated push (the whole point of agent-opens).
       dshState.pushed = true
       socket.write(wsEncodeText(JSON.stringify({ id: 'req-1', sessionId: 'session-a', kind: 'file', target: '/srv/proj/README.md', title: 'README' })))
       return
@@ -1236,7 +1209,6 @@ test('e2e PB-13: fs-watch speaks through the tunnel both ways and agent-opens pu
         const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
         dshState.sidechatStarts.push(body)
         res.writeHead(200, { 'content-type': 'application/json' })
-        // The REAL wire shape: writeOk wraps the handler result.
         res.end(JSON.stringify({ ok: true, value: { childId: 'session-child-9' } }))
       })
       return
@@ -1294,8 +1266,6 @@ test('e2e PB-13: fs-watch speaks through the tunnel both ways and agent-opens pu
     register(route) { this.exact.set(route.path, route); return () => undefined },
   }
   const subServer = http.createServer((req, res) => {
-    // The HTTP half (sidechat.start) dispatches through the SAME wrapped
-    // match; the WS half rides the upgrade listener below.
     Promise.resolve(hostRaw.match(new URL(req.url ?? '/', 'http://x').pathname)).then(async (route) => {
       if (route !== undefined) {
         await route.handler(req, res)
@@ -1399,8 +1369,6 @@ test('e2e PB-13: fs-watch speaks through the tunnel both ways and agent-opens pu
     await dshStop()
   }
 })
-
-// ---- PB-26b: the sidechat ws (a json-body upgrade) crosses the whole chain ----
 
 test('e2e PB-26b: ws/sidechat watch frames rewrite both ways through the frame gate; an unshared thread id never reaches the plugin', async () => {
   // The fake DSH: the sidechat ws endpoint — handshake, watch recording, a
@@ -1575,8 +1543,6 @@ test('e2e PB-26b: ws/sidechat watch frames rewrite both ways through the frame g
   }
 })
 
-// ---- PB-24: a declarative v2 plugin crosses the whole chain --------------------
-
 test('e2e PB-24: a declarative v2 plugin — json-body, prefix, deny, rewriteIds — crosses the whole chain', async () => {
   // The fake DSH: the server-side plugin's routes. The deny route's twin
   // records hits but must never be reached — the refusal answers on the
@@ -1625,7 +1591,6 @@ test('e2e PB-24: a declarative v2 plugin — json-body, prefix, deny, rewriteIds
   const dshPort = fakeDsh.address().port
   const dshStop = () => new Promise((done) => { fakeDsh.closeAllConnections(); fakeDsh.close(done) })
 
-  // The declarative v2 plugin: the four behaviors under test, one route each.
   const DECLARATION = {
     plugin: 'zb-panel',
     version: '2.0.0',
@@ -1711,7 +1676,6 @@ test('e2e PB-24: a declarative v2 plugin — json-body, prefix, deny, rewriteIds
     assert.equal(env.client.state, 'online')
     const virtual = toVirtual(info.serverId, 'session-a')
 
-    // json-body: the body id crosses REAL, the answer id comes back VIRTUAL.
     const api = await fetch(`http://127.0.0.1:${subPort}/zb/api`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ sessionId: virtual, note: 'hello' }),
@@ -1722,8 +1686,6 @@ test('e2e PB-24: a declarative v2 plugin — json-body, prefix, deny, rewriteIds
     assert.equal(dshHits[0].body.sessionId, 'session-a', 'the plugin received the REAL id')
     assert.equal(dshHits[0].body.note, 'hello', 'the untouched field crossed verbatim')
 
-    // The share wall reads the LOCATED body id: an unshared session's id
-    // refuses before the plugin is ever reached.
     const secret = await fetch(`http://127.0.0.1:${subPort}/zb/api`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ sessionId: toVirtual(info.serverId, 'session-secret') }),
@@ -1733,15 +1695,12 @@ test('e2e PB-24: a declarative v2 plugin — json-body, prefix, deny, rewriteIds
     assert.deepEqual(await secret.json(), { ok: false, error: { code: 'zr-plugin-unbridged', reason: 'not-shared', plugin: 'zb-panel' } })
     assert.equal(dshHits.length, 1, 'the unshared id never reached the plugin')
 
-    // prefix: the full sub-path reaches the plugin, the query id REAL.
     const file = await fetch(`http://127.0.0.1:${subPort}/zb/files/docs/readme.md?sessionId=${encodeURIComponent(virtual)}`)
     assert.equal(file.status, 200, await file.clone().text())
     assert.equal(dshHits.length, 2)
     assert.equal(dshHits[1].path, '/zb/files/docs/readme.md', 'the full sub-path reached the plugin')
     assert.equal(dshHits[1].sessionId, 'session-a', 'the query id arrived REAL')
 
-    // rewriteIds: the request's own id comes back virtual from an envelope
-    // field and an array; ids the request never carried stay verbatim.
     const who = await fetch(`http://127.0.0.1:${subPort}/zb/whoami?sessionId=${encodeURIComponent(virtual)}`)
     assert.equal(who.status, 200, await who.clone().text())
     assert.deepEqual(await who.json(), {
@@ -1751,7 +1710,6 @@ test('e2e PB-24: a declarative v2 plugin — json-body, prefix, deny, rewriteIds
     }, 'own id VIRTUAL, new ids verbatim')
     assert.equal(dshHits.length, 3)
 
-    // deny, request id: the uniform 503 route-denied, nothing crossed.
     const denied = await fetch(`http://127.0.0.1:${subPort}/zb/vault?sessionId=${encodeURIComponent(virtual)}`)
     assert.equal(denied.status, 503)
     assert.equal(denied.headers.get('x-zen-remote'), 'unbridged')
@@ -1759,15 +1717,12 @@ test('e2e PB-24: a declarative v2 plugin — json-body, prefix, deny, rewriteIds
     assert.equal(localHits.length, 0)
     assert.equal(dshHits.length, 3, 'the server-side plugin saw nothing new')
 
-    // deny, current session: a remote panel is refused without carrying an
-    // id of its own (T62's signal read through the real install).
     sessionBox.value = virtual
     const deniedCurrent = await fetch(`http://127.0.0.1:${subPort}/zb/vault`)
     assert.equal(deniedCurrent.status, 503)
     assert.deepEqual(await deniedCurrent.json(), { ok: false, error: { code: 'zr-plugin-unbridged', reason: 'route-denied', plugin: 'zb-panel' } })
     sessionBox.value = undefined
 
-    // deny, local session: the local handler runs, the relay never sees it.
     const localPass = await fetch(`http://127.0.0.1:${subPort}/zb/vault?sessionId=session-local`)
     assert.equal(localPass.status, 200)
     assert.deepEqual(await localPass.json(), { local: true })
@@ -1780,4 +1735,3 @@ test('e2e PB-24: a declarative v2 plugin — json-body, prefix, deny, rewriteIds
     await dshStop()
   }
 })
-

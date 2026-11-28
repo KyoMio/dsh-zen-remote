@@ -356,7 +356,6 @@ function runHandoffCleanup(payload: HandoffPayload): void {
     try {
       void Promise.resolve(payload.cleanup()).catch(() => {})
     } catch {
-      // Best-effort cleanup.
     }
   }
   const iter = payload.upstreamIterator ?? payload.iterator ?? payload.upstream
@@ -364,7 +363,6 @@ function runHandoffCleanup(payload: HandoffPayload): void {
     try {
       void Promise.resolve(iter.return()).catch(() => {})
     } catch {
-      // Best-effort iterator return.
     }
   }
 }
@@ -418,7 +416,6 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
   const handoffTtlMs = options.handoffTtlMs ?? DEFAULT_HANDOFF_TTL_MS
   const clock = options.clock ?? defaultClock
 
-  // Insertion order encodes exact LRU recency (delete + set moves to MRU tail).
   const snapshots = new Map<string, InternalSnapshotEntry>()
   const serverSnapshotMaps = new Map<string, Map<string, InternalSnapshotEntry>>()
   const serverBytes = new Map<string, number>()
@@ -646,14 +643,12 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
     const key = compositeKey(serverId, norm.addressKey)
     const existing = snapshots.get(key)
     if (byteLength > maxSnapshotBytes || byteLength > maxBytesPerServer || byteLength > maxTotalBytes) {
-      // Remove any stale prior snapshot for this same session, but never evict other sessions.
       if (existing !== undefined) removeSnapshot(existing)
       return false
     }
 
     let effectiveTier: CacheTier = tier
     if (existing !== undefined) {
-      // Visited sessions refreshed by prewarm never downgrade.
       if (existing.tier === 'visited') effectiveTier = 'visited'
       removeSnapshot(existing)
     }
@@ -733,7 +728,6 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
       return false
     }
     if (seq <= entry.cursor) {
-      // Idempotent ignore of already-applied sequence numbers.
       return true
     }
     if (seq > entry.cursor + 1) {

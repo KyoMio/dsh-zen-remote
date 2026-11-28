@@ -39,20 +39,14 @@ export interface CliPingResponse {
 export type DiscoveredLive = CliPingResponse & { socketPath: string }
 
 export interface DiscoveredSockets {
-  /** Version-matching live instances, one entry per answering socket. */
   live: DiscoveredLive[]
-  /** Sockets that answered but speak another `cliProtocolVersion`. */
   versionMismatch: { socketPath: string; cliProtocolVersion: number | undefined }[]
-  /** Paths that refused the probe (or even the stat) with EACCES / EPERM —
-   * the cross-user DSH case. */
   permissionDenied: string[]
 }
 
 export interface DiscoverCliSocketsOptions {
   dshHome: string
-  /** Probe ONLY this path instead of the candidate walk. */
   explicitSocket?: string
-  /** Bind-shape override (tests pin both platforms). */
   platform?: NodeJS.Platform
 }
 
@@ -71,9 +65,6 @@ export interface CliIpcClient {
   request(method: string, path: string, body?: unknown, timeoutMs?: number, signal?: AbortSignal): Promise<CliIpcRequestResult>
 }
 
-/** Discovery ping budget: finding out whether anything answers must stay
- * fast — up to 8 candidates × 200ms is the worst case, and every absent
- * path skips the probe entirely. */
 const PING_TIMEOUT_MS = 200
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
 const DEBUG_REPORT_TIMEOUT_MS = 30_000
@@ -150,8 +141,6 @@ async function probeCandidate(socketPath: string, probeEvenIfAbsent: boolean): P
   } catch (error) {
     if (isDenied(error)) statDenied = true
     else if (!probeEvenIfAbsent) return { kind: 'absent' }
-    // A missing explicit path is still probed below — the connect error tells
-    // the same story, and ENOENT is not a permission problem.
   }
   if (statDenied) return { kind: 'denied' }
 
@@ -176,12 +165,6 @@ async function probeCandidate(socketPath: string, probeEvenIfAbsent: boolean): P
   return { kind: 'live', ping: parsed as CliPingResponse }
 }
 
-/**
- * Walk the CLI socket candidates under `dshHome` (or only `explicitSocket`)
- * and classify every answering socket. Absent candidates are skipped without
- * a probe; a dead file that merely squats a candidate name simply answers
- * nothing and lands nowhere.
- */
 export async function discoverCliSockets(options: DiscoverCliSocketsOptions): Promise<DiscoveredSockets> {
   const paths = options.explicitSocket !== undefined
     ? [options.explicitSocket]
@@ -204,11 +187,6 @@ function parseBody(text: string): unknown {
   }
 }
 
-/**
- * A client bound to one socket path. `request` is the generic escape hatch
- * for routes added in later CLI phases; the named methods cover the routes
- * this phase already drives.
- */
 export function createCliIpcClient(socketPath: string): CliIpcClient {
   const request = async (method: string, path: string, body?: unknown, timeoutMs?: number, signal?: AbortSignal): Promise<CliIpcRequestResult> => {
     const answer = await ipcRequest(socketPath, method, path, body, timeoutMs, signal)

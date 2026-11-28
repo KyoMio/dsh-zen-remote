@@ -121,8 +121,6 @@ function baseOptions(stateFile, overrides = {}) {
   }
 }
 
-// ---- 1. deriveDisplayServerNames ------------------------------------------
-
 test('deriveDisplayServerNames: unique names stay bare; duplicates get -1/-2/-3 in entry order', async () => {
   const { deriveDisplayServerNames } = mod
 
@@ -174,8 +172,6 @@ test('deriveDisplayServerNames: fixing a duplicate removes the suffix', async ()
     'no duplicate, no suffix',
   )
 })
-
-// ---- 2. the pool lifecycle --------------------------------------------------
 
 test('the pool migrates the legacy row client at startup and handshakes persist into the state file', async (t) => {
   const stateFile = tempStateFile(t)
@@ -346,7 +342,6 @@ test('queueDeviceNameAll broadcasts; reconnect and probeAndRestoreAll target off
   const stateFile = tempStateFile(t)
   const env = new Map([
     ['http://10.0.0.1:3088|t1', { serverId: 'aaa11111', serverName: 'home' }],
-    // The second server is unreachable — its client lands offline.
   ])
   const { created, factory } = makeFakeClientFactory(env)
   const pool = mod.createRelayPool(
@@ -386,8 +381,6 @@ test('queueDeviceNameAll broadcasts; reconnect and probeAndRestoreAll target off
   pool.stop()
   assert.equal(created.every((client) => client.stopped), true, 'stop() tears every client down')
 })
-
-// ---- PG-2: the dynamic maxServers cap -----------------------------------------
 
 test('pool.maxServers(): default 8, the live getter wins, and pair() forwards the dynamic cap', async (t) => {
   const stateFile = tempStateFile(t)

@@ -80,8 +80,6 @@ async function loadModules(...urls) {
   return Object.assign({}, ...mods)
 }
 
-// ---- 罐头数据 ----------------------------------------------------------------
-
 /** 节点端状态快照：覆盖 lan / p2p / relay / mismatch / offline 五种路径。
  * PC-11a 起真实路由始终携带四个容量字段（maxPeers 网络总上限含本机、
  * maxServers 本机有效挂载上限、mountedCount 真实挂载数、limitReached），
@@ -138,8 +136,6 @@ const CLIENT_SERVERS = [
   { entryId: 'e1', serverId: 'abcd1234', serverUrl: 'http://10.0.0.2:3080', serverName: 'srv', displayName: '远端茶机', state: 'online', nextRetryAt: null, compat: { different: [] }, pluginBridge: [] },
   { entryId: 'e2', serverId: 'efef5678', serverUrl: 'http://100.64.0.9:3080', serverName: 'srv2', displayName: 'srv-2', state: 'offline', nextRetryAt: null, compat: { different: [] }, pluginBridge: [] },
 ]
-
-// ---- 罐头 delegate 与 IPC 服务端 -----------------------------------------------
 
 /** 罐装 delegate：admin/wizard/client 三张路由表，表项是 `{ status, body }` 或
  * `(res, seen) => void`，`body` 可以是 `(seen) => body`（状态轮询用）；所有
@@ -267,10 +263,6 @@ async function waitFor(fn, timeoutMs, message) {
   assert.ok(await fn(), message)
 }
 
-// ===========================================================================
-// 验收 1：parseCliArgs —— peer 子命令族 / --role peer / --invite
-// ===========================================================================
-
 test('args: peer join|status|trust|leave 路由与 --invite 取值，多余位置参数走 unknown', async () => {
   const { parseCliArgs } = await loadModules(ARGS_URL)
 
@@ -297,10 +289,6 @@ test('args: peer join|status|trust|leave 路由与 --invite 取值，多余位�
   assert.equal(parseCliArgs(['peer', 'bogus']).command, 'unknown')
   assert.equal(parseCliArgs(['peer']).command, 'unknown', 'bare peer family word is unknown')
 })
-
-// ===========================================================================
-// 验收 2：ipc-server —— peer 角色的放行面与 /client/peer/* 门禁
-// ===========================================================================
 
 function gateDelegate(getRole, seen) {
   const mark = (label) => async (req, res) => {
@@ -414,10 +402,6 @@ test('ipc-server: host 与 client 角色拒绝 /client/peer/*（409 wrong-role�
     }
   }
 })
-
-// ===========================================================================
-// 验收 3：peer join
-// ===========================================================================
 
 const PEER_CLIENT = {
   [ROUTES.peerStatus]: { body: () => peerStatusBody('authorized') },
@@ -572,7 +556,6 @@ test('peer join: 非 peer 角色交互确认切换 —— 确认后切换入网�
   const home = makeHome('join-confirm')
   let handle
   try {
-    // 确认分支。
     let currentRole = 'client'
     const yes = await startIpcServer(home, {
       getRole: () => currentRole,
@@ -596,7 +579,6 @@ test('peer join: 非 peer 角色交互确认切换 —— 确认后切换入网�
     await handle.close()
     handle = undefined
 
-    // 取消分支。
     let cancelledRole = 'client'
     const no = await startIpcServer(home, {
       getRole: () => cancelledRole,
@@ -826,10 +808,6 @@ test('peer join: --json 输出结构化结果（submitted/ready/gatewayState/syn
   }
 })
 
-// ===========================================================================
-// 验收 4：peer status
-// ===========================================================================
-
 test('peer status: 非 peer 角色门禁 —— 引导 setup --role peer 退出 1', async () => {
   const mods = await loadModules(ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL, STATUS_URL, PEER_URL)
   const home = makeHome('status-gate')
@@ -1027,10 +1005,6 @@ test('PS-2: peer status reports identity-error clearly instead of false not-join
   }
 })
 
-// ===========================================================================
-// 验收 5：peer trust
-// ===========================================================================
-
 test('peer trust: 指定 nodeId —— 200 已信任（含 --json）；404 unknown-peer 退出 1', async () => {
   const mods = await loadModules(ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL, STATUS_URL, PEER_URL)
   const home = makeHome('trust-explicit')
@@ -1139,10 +1113,6 @@ test('peer trust: 非交互缺 nodeId —— 报缺少必填参数 --node-id 退
   }
 })
 
-// ===========================================================================
-// 验收 6：peer leave
-// ===========================================================================
-
 test('peer leave: --yes 非交互退出 0；交互取消不发请求；非交互缺 --yes 退出 1', async () => {
   const mods = await loadModules(ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL, STATUS_URL, PEER_URL)
   const home = makeHome('leave')
@@ -1186,10 +1156,6 @@ test('peer leave: --yes 非交互退出 0；交互取消不发请求；非交互
     cleanup(home)
   }
 })
-
-// ===========================================================================
-// 验收 7：setup --role peer 向导 + 角色切换联动（host→peer 不停网关；peer→client 必停）
-// ===========================================================================
 
 test('setup --role peer 非交互全流程：host→peer 不发停机路由，join + 摘要含节点端与配对提示', { timeout: 30000 }, async () => {
   const mods = await loadModules(MAIN_URL, ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL, SETUP_URL)
@@ -1349,10 +1315,6 @@ test('setup --role client：peer→client 切换必发两条停机路由，先�
   }
 })
 
-// ===========================================================================
-// 验收 8：peer 角色下的 status 双板块与 host device pair
-// ===========================================================================
-
 test('status: peer 角色同时渲染节点端板块与手机网关板块；--json 带 peer 快照', async () => {
   const mods = await loadModules(ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL, STATUS_URL)
   const home = makeHome('status-dual')
@@ -1433,10 +1395,6 @@ test('host device pair: peer 角色下正常生成手机配对码（servesRole(p
     cleanup(home)
   }
 })
-
-// ===========================================================================
-// 验收 10：PG-10-fix 回归——角色切换边界与 abortSignal
-// ===========================================================================
 
 const WIZARD_OFF_LAN = {
   [ROUTES.wizardStatus]: {
@@ -1594,11 +1552,6 @@ test('PG-10-fix: peer join 已是 peer 角色非交互缺邀请链接——立�
   }
 })
 
-// ===========================================================================
-// PS-3a（原 PC-14b）：等待与退出码以网关接入（authorized + nodeId）为准，
-// 不被空网、全忽略、满额部分挂载或对端尚在握手拖住；同时诚实报告 5 计数与异常告警
-// ===========================================================================
-
 test('PS-3a: peer join 连接中→authorized 立即退出 0（即使尚在握手中也诚实报计数、不误打成员✓）', async () => {
   const mods = await loadModules(ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL, STATUS_URL, PEER_URL)
   const home = makeHome('ps3a-evolve-partial-ready')
@@ -1634,7 +1587,6 @@ test('PS-3a: peer join 连接中→authorized 立即退出 0（即使尚在握�
     assert.match(text, /成员同步：已向 1\/2 台已挂载设备完成握手/u)
     assert.doesNotMatch(text, /1\/2 台已挂载设备完成握手 ✓/u, 'partial handshake count does not show false ✓')
 
-    // en 同语义，两台均 ready 时给出三盏 ✓
     const homeReady = makeHome('ps3a-en-ready')
     const { handle: h2 } = await startIpcServer(homeReady, { role: 'peer', client: PEER_CLIENT_READY })
     try {
@@ -1971,17 +1923,9 @@ test('PC-14b: setup 传播 join 的 Ctrl-C（130）—— 有界结束、不打�
   }
 })
 
-// ===========================================================================
-// PC-14b fix1：等待期及时取消、硬截止、文本/JSON 同口径
-//
 // Required 1：取消必须终止当前等待（在途请求本身被切断，不是只看下一拍）；
 // 预算是墙钟截止 —— 慢分段合法 JSON 拖不出去，晚到的 ready 绕不过已触发的
 // 截止。socket idle 超时不是总预算：分段写会一直重置它。
-// Required 2：第三行措辞/mark 与退出判定同口径 —— 停机网关带历史 sync ready
-// 不显示成员绿；计数按 PC-14a 口径收非负安全整数，非法显示未知。
-// Required 3：--json 的失败路径也输出结构化结果 —— stdout 恒为单个合法
-// JSON（ok:false/submitted/ready:false/reason/实际状态），人类提示去 stderr。
-// ===========================================================================
 
 test('PC-14b-fix1: 取消终止当前等待 —— 慢应答中 Ctrl-C，明显小于预算返回 130', { timeout: 10000 }, async () => {
   const mods = await loadModules(ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL, STATUS_URL, PEER_URL)
@@ -2264,7 +2208,6 @@ test('PS-3a: --json 已知网关阻塞与无快照 —— reason 走同一词表
   const home = makeHome('fix1-json-blocked')
   let handle
   try {
-    // 网关身份校验阻塞：gatewayState === 'mismatch'。
     const blockedClient = {
       [ROUTES.peerStatus]: { body: () => peerStatusBody('mismatch') },
       [ROUTES.peerJoin]: { body: { ok: true } },
@@ -2325,10 +2268,6 @@ test('PS-3a: --json 已知网关阻塞与无快照 —— reason 走同一词表
     cleanup(home)
   }
 })
-
-// ===========================================================================
-// 验收 9：--help 文本与 i18n 词典纪律
-// ===========================================================================
 
 test('help: 展示 --role host|client|peer 与 peer 子命令族（双语，en 无中文）', async () => {
   const mods = await loadModules(MAIN_URL, ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL)
@@ -2440,15 +2379,11 @@ test('peer join: 支持中继网关账号登录选网及 selectionToken 传递',
   }
 })
 
-// ===========================================================================
-// 验收 9：PC-11c —— CLI 统一容量事实（peer status 与总 status 同口径）
-//
 // 服务端契约（PC-11a）：maxPeers = 网络总上限（含本机）；maxServers = 本机
 // 有效远端挂载上限；mountedCount = 本机真实挂载数；limitReached = 两者之比。
 // CLI 文本与网页同口径：本机挂载 N/M 一行、网络总上限独立一行、满额/超额
 // 说明已有挂载保留新增受限；旧端缺字段明示未知、绝不按 maxPeers-1 或常量
 // 8 推测；JSON 原样透传服务端字段（未知保持缺席，不伪造 0/8）。
-// ===========================================================================
 
 test('peer status: 容量行 —— 本机挂载 N/M 与网络总上限独立成行（中英）', async () => {
   const mods = await loadModules(ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL, STATUS_URL, PEER_URL)
@@ -2537,14 +2472,12 @@ test('总 status: peer 板块容量行与 peer status 同口径，热改下次�
     const ipc = mods.createCliIpcClient(handle.socketPath)
     const zh = makeCtx(mods, { argv: ['status'], ipc, lang: 'zh' })
 
-    // 第一次：正常 2/3。
     assert.equal(await mods.runStatusCommand(zh), 0)
     assert.match(zh.stdout.text(), /本机已挂载 2 \/ 3 台远端设备/u)
     assert.doesNotMatch(zh.stdout.text(), /网络设备上限 8 台（含本机）/u)
     assert.doesNotMatch(zh.stdout.text(), /已达本机挂载上限/u)
     zh.stdout.lines.length = 0
 
-    // 热改 → 满额 2/2：下一次调用立即反映新事实。
     current = peerStatusBody('authorized', { extra: { maxServers: 2, mountedCount: 2, limitReached: true } })
     assert.equal(await mods.runStatusCommand(zh), 0)
     const fullText = zh.stdout.text()
@@ -2553,13 +2486,11 @@ test('总 status: peer 板块容量行与 peer status 同口径，热改下次�
     assert.match(fullText, /网络设备上限 8 台（含本机）/u)
     zh.stdout.lines.length = 0
 
-    // 热改 → 超额 3/2：超额存量照实显示。
     current = peerStatusBody('authorized', { extra: { maxServers: 2, mountedCount: 3, limitReached: true } })
     assert.equal(await mods.runStatusCommand(zh), 0)
     assert.match(zh.stdout.text(), /本机已挂载 3 \/ 2 台远端设备/u)
     zh.stdout.lines.length = 0
 
-    // 英文同口径。
     const en = makeCtx(mods, { argv: ['status'], ipc, lang: 'en' })
     assert.equal(await mods.runStatusCommand(en), 0)
     const enText = en.stdout.text()
@@ -2688,19 +2619,16 @@ test('PAS-4b: headless gateway join requires --email/--password, forwards --netw
     handle = h
     const ipc = mods.createCliIpcClient(handle.socketPath)
 
-    // Missing --email in non-interactive mode fails fast without POSTing.
     const noEmail = makeCtx(mods, { argv: ['peer', 'join', 'https://gw.example.com', '--yes'], ipc })
     assert.equal(await mods.runPeerJoinCommand(noEmail), 1)
     assert.match(noEmail.stdout.text(), /--email/u)
     assert.equal(canned.requests.filter((r) => r.path === ROUTES.peerJoin).length, 0)
 
-    // Missing --password in non-interactive mode fails fast without POSTing.
     const noPass = makeCtx(mods, { argv: ['peer', 'join', 'https://gw.example.com', '--email', 'u@example.com', '--yes'], ipc })
     assert.equal(await mods.runPeerJoinCommand(noPass), 1)
     assert.match(noPass.stdout.text(), /--password/u)
     assert.equal(canned.requests.filter((r) => r.path === ROUTES.peerJoin).length, 0)
 
-    // 401 auth-failed maps to friendly copy.
     const badAuth = makeCtx(mods, {
       argv: ['peer', 'join', 'https://gw.example.com', '--email', 'u@example.com', '--password', 'wrong', '--yes', '--no-wait'],
       ipc,
@@ -2708,7 +2636,6 @@ test('PAS-4b: headless gateway join requires --email/--password, forwards --netw
     assert.equal(await mods.runPeerJoinCommand(badAuth), 1)
     assert.match(badAuth.stdout.text(), /登录失败/u)
 
-    // --network selects target network directly in headless mode.
     const okRun = makeCtx(mods, {
       argv: ['peer', 'join', 'https://gw.example.com', '--email', 'u@example.com', '--password', 'right', '--network', 'net1234567890abc', '--yes', '--no-wait'],
       ipc,

@@ -34,15 +34,10 @@ import { isVirtual } from '../virtual-id.js'
 import { NS } from './locales.ts'
 
 export interface RemoteStatusIconProps extends PropsRuntime<'conversation.session.header.actions'>, PropsLocale<typeof NS> {
-  /** The shared remote-status store, bound through the registration's inject
-   * face. */
   status: RemoteStatusStore
 }
 
 export function RemoteStatusIcon({ sessionId, status, t }: RemoteStatusIconProps) {
-  // The subscription is virtual-id gated (subscribeIfVirtual) — hooks stay
-  // above the render gate; the button additionally waits for a remote
-  // session and the store's first answered GET.
   const snap = useSyncExternalStore(
     useCallback(
       (onStoreChange: () => void) => subscribeIfVirtual(status, sessionId, onStoreChange),
@@ -50,16 +45,12 @@ export function RemoteStatusIcon({ sessionId, status, t }: RemoteStatusIconProps
     ),
     () => status.getSnapshot(),
   )
-  // The explicit virtual-id gate stays: the page-wide store's snapshot can
-  // still be ready from a PREVIOUS remote session when a local one opens.
   if (!isVirtual(sessionId) || !snap.ready) return null
   // MS-6: the session's virtual id picks its OWN server's entry — with
   // several servers paired, A online and B offline light and grey their own
   // sessions independently.
   const description = describeRemoteStatus(snap.view, t, sessionId)
   const close = (): void => {
-    // Offline recovers on its own; revoked / unpaired do not (T34-fix) —
-    // each says its own word instead of "reconnecting".
     if (description.state === 'offline') {
       window.alert(t('remoteStatusOfflineClick'))
       return
@@ -71,9 +62,6 @@ export function RemoteStatusIcon({ sessionId, status, t }: RemoteStatusIconProps
     if (!window.confirm(t('remoteStatusUnshareConfirm'))) return
     void status.unshare(sessionId).then((outcome) => {
       if (outcome.ok) return
-      // A refused close names the backend's error code when it sent one —
-      // the locale line carries the placeholder (each language its own
-      // brackets), never a hardcoded concatenation.
       if (outcome.code === undefined) window.alert(t('remoteStatusUnshareFail'))
       else window.alert(t('remoteStatusUnshareFailCode', { code: outcome.code }))
     })

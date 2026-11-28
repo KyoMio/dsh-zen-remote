@@ -56,8 +56,6 @@ export function installWelcomeNoticeOptOut(ctx: ClientContext): void {
         if (dialog !== null) handle(dialog)
       }
     }
-    // The dialog portals straight under <body>, so childList on body is
-    // enough; scan() once first in case it mounted before this plugin loaded.
     scan()
     const observer = new MutationObserver(scan)
     observer.observe(document.body, { childList: true })

@@ -13,45 +13,30 @@
  * ticket 04's job; this template just must never lie about content width).
  */
 import type { ReactNode } from 'react';
-/** One exportable content block of a transcript row. */
 export type ShareBlock = {
     kind: 'text';
     text: string;
 } | {
     kind: 'image';
 };
-/** One transcript row; `seq` (log position) doubles as the React key. */
 export interface ShareTurn {
     role: 'user' | 'assistant';
     seq: number;
     blocks: ShareBlock[];
 }
-/** Concrete colors/fonts the template bakes into its inline styles. */
 export interface ShareTheme {
-    /** Primary prose color (--dsw-alias-label-primary). */
     text: string;
-    /** Header meta / secondary text (--dsw-alias-label-secondary). */
     textSecondary: string;
-    /** Footer / caption text (--dsw-alias-label-tertiary). */
     textTertiary: string;
-    /** Card background (--dsw-alias-bg-base). */
     cardBg: string;
-    /** Code/table block background (--dsw-alias-markdown-code-block). */
     codeBg: string;
-    /** User-bubble fill (--dsw-alias-brand-primary). */
     bubbleBg: string;
-    /** User-bubble text (--dsw-alias-label-primary-foreground). */
     bubbleText: string;
-    /** Brand accent (--dsw-alias-state-business-primary, DeepSeek blue). */
     accent: string;
-    /** Hairline color (--dsw-alias-border-l2). */
     border: string;
-    /** Sans font stack (--dsw-font-family). */
     fontFamily: string;
-    /** Mono font stack (--ds-font-family-code). */
     monoFamily: string;
 }
-/** Light-palette fallback (resolved values from the host theme package). */
 export declare const DEFAULT_SHARE_THEME: ShareTheme;
 /**
  * Read the host theme once (per render call). A raw value that still contains
@@ -60,28 +45,17 @@ export declare const DEFAULT_SHARE_THEME: ShareTheme;
  * @returns concrete theme values for this render.
  */
 export declare function readShareTheme(): ShareTheme;
-/** Localizable strings baked into the shared image (via locales `t`). */
 export interface ShareCardCopy {
-    /** Header turn count, e.g. "3 轮对话". */
     turnsLabel: (count: number) => string;
-    /** Footer attribution, e.g. "由 DeepSeek Harness 生成". */
     generatedBy: string;
-    /** Image-attachment placeholder caption. */
     image: string;
 }
-/** ShareCard props. All style decisions are internal; data in, pixels out. */
 export interface ShareCardProps {
-    /** Session display title (header strip). */
     title: string;
-    /** Optional second header line (agent preset / model). */
     subtitle?: string;
-    /** Session creation time (epoch ms); omitted from the header when missing. */
     createdAt?: number;
-    /** Transcript rows in conversation order. */
     turns: readonly ShareTurn[];
-    /** Logical width in px (default 390; ticket 04 passes wider for wide slices). */
     width?: number;
-    /** Localized strings, see {@link ShareCardCopy}. */
     copy: ShareCardCopy;
 }
 /**

@@ -37,7 +37,6 @@ import { isDesktopShell } from './compat/desktop.ts'
 import { NS } from './locales.ts'
 
 export interface RemoteHeaderIconProps extends PropsRuntime<'conversation.session.header.actions'>, PropsLocale<typeof NS> {
-  /** The shared shares store, bound through the registration's inject face. */
   shares: SharesStore
 }
 

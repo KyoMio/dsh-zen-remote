@@ -52,8 +52,6 @@ function fakeDescriptor(packageName, endpoint, overrides = {}) {
 const SESSION_PKG = FINGERPRINT_GROUP_PACKAGES.session
 const WORKSPACE_PKG = FINGERPRINT_GROUP_PACKAGES.workspace
 
-// -- normalization: the spike's contract, tightened -----------------------------
-
 test('normalizeDescriptorValue drops sourceLocation, sorts keys, projects create fields', () => {
   const descriptor = fakeDescriptor(SESSION_PKG, 'session/follow')
   const moved = fakeDescriptor(SESSION_PKG, 'session/follow', {
@@ -113,8 +111,6 @@ test('normalizeDescriptorValue: only create fields are called; other functions s
   assert.equal(normalizeDescriptorValue(() => 42), 'fn')
 })
 
-// -- group fingerprints over fake descriptors -----------------------------------
-
 test('fingerprintDescriptors: same structure sans sourceLocation → same, different → different', () => {
   const base = [fakeDescriptor(SESSION_PKG, 'session/follow'), fakeDescriptor(SESSION_PKG, 'session/page')]
   const drifted = base.map((d, i) => ({ ...d, sourceLocation: { file: `v${i}.ts`, line: 100 + i, column: 3 } }))
@@ -139,15 +135,11 @@ test('fingerprintForwardedEvents: sorted rows, r:-prefixed, shape errors throw',
   assert.throws(() => fingerprintForwardedEvents([42]))
 })
 
-// -- the file tier over the real dev closure ------------------------------------
-
 test('fingerprintPackageFile: real dev closure hashes f:-prefixed; unresolvable throws', () => {
   // The devDep closure is part of the test environment (pnpm install).
   assert.match(fingerprintPackageFile(SESSION_PKG), /^f:[0-9a-f]{12}$/)
   assert.throws(() => fingerprintPackageFile('@deepseek-ai/definitely-not-installed'))
 })
-
-// -- package resolution: the HOST anchor wins (T42-fix) --------------------------
 
 /**
  * Two fake closure roots, each carrying a dsh-api-remotes whose whitelist
@@ -156,7 +148,7 @@ test('fingerprintPackageFile: real dev closure hashes f:-prefixed; unresolvable 
  */
 function makeFakeRoot(rootName) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-zen-remote-fp-${rootName}-`))
-  process.on('exit', () => { try { fs.rmSync(root, { recursive: true, force: true }) } catch { /* best effort */ } })
+  process.on('exit', () => { try { fs.rmSync(root, { recursive: true, force: true }) } catch {} })
   const pkgDir = path.join(root, 'node_modules', '@deepseek-ai', 'dsh-api-remotes')
   fs.mkdirSync(path.join(pkgDir, 'lib'), { recursive: true })
   fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-api-remotes', main: 'lib/index.js', type: 'module' }))
@@ -213,7 +205,7 @@ test('defaultAnchors: a symlinked process entry resolves through to the real clo
   // points at (the npm CLI's entry exists too — it is what Node runs).
   fs.writeFileSync(path.join(real.root, 'entry.js'), '// anchor target\n')
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-fp-bin-'))
-  process.on('exit', () => { try { fs.rmSync(bin, { recursive: true, force: true }) } catch { /* best effort */ } })
+  process.on('exit', () => { try { fs.rmSync(bin, { recursive: true, force: true }) } catch {} })
   const link = path.join(bin, 'dsh')
   fs.symlinkSync(path.join(real.root, 'entry.js'), link)
   const originalEntry = process.argv[1]
@@ -230,8 +222,6 @@ test('defaultAnchors: a symlinked process entry resolves through to the real clo
     process.argv[1] = originalEntry
   }
 })
-
-// -- computeFingerprints over injected typert fakes ------------------------------
 
 function fakeCtx(typert) {
   return { reflect: { get: (name) => (name === 'typert' ? typert : undefined) } }
@@ -301,19 +291,12 @@ test('computeFingerprints: the dev closure pins the canonicalized session hash',
     // 0.2.1-alpha.3: generator now emits .describe() docs, z.json() and plain z.string()
     // ids (was string&unknown); 21 endpoints unchanged. Mixed alpha.2/alpha.3 pairs differ.
     '0.2.1-alpha.3': 'r:8e0209aa5eb8',
-    // 0.2.1-alpha.4: typert.remote-client.js byte-identical to alpha.3.
     '0.2.1-alpha.4': 'r:8e0209aa5eb8',
-    // 0.2.1-alpha.5: typert.remote-client.js byte-identical to alpha.4.
     '0.2.1-alpha.5': 'r:8e0209aa5eb8',
-    // 0.2.1-rc.1: typert.remote-client.js byte-identical to alpha.5.
     '0.2.1-rc.1': 'r:8e0209aa5eb8',
-    // 0.2.1-rc.2: typert.remote-client.js byte-identical to rc.1.
     '0.2.1-rc.2': 'r:8e0209aa5eb8',
-    // 0.2.1-rc.3: typert.remote-client.js byte-identical to rc.2.
     '0.2.1-rc.3': 'r:8e0209aa5eb8',
-    // 0.2.1-rc.4: typert.remote-client.js byte-identical to rc.3.
     '0.2.1-rc.4': 'r:8e0209aa5eb8',
-    // 0.2.1-rc.5: typert.remote-client.js byte-identical to rc.4.
     '0.2.1-rc.5': 'r:8e0209aa5eb8',
     // 0.2.2-alpha.2: six new endpoints (session/events, observeEvent,
     // observeProjections, observeState, state, wait), 21 → 27; the 21 existing
@@ -368,8 +351,6 @@ test('computeFingerprints: the dev closure pins the canonicalized session hash',
   assert.equal(fingerprints.session, PINS[version])
 })
 
-// -- the comparison -------------------------------------------------------------
-
 test('compareFingerprints: identical maps are fully compatible', () => {
   const map = { session: 'r:aaa111', workspace: 'r:bbb222', events: 'r:ccc333' }
   assert.deepEqual(compareFingerprints(map, { ...map }), { identical: ['events', 'session', 'workspace'], different: [], unavailable: [] })
@@ -381,7 +362,6 @@ test('compareFingerprints: differing groups are listed by name', () => {
 })
 
 test('compareFingerprints: mixed algorithm prefixes are unavailable, never different (T42-fix)', () => {
-  // Same digest, different tiers — different material, incomparable.
   assert.deepEqual(
     compareFingerprints({ session: 'r:aaa111' }, { session: 'f:aaa111' }),
     { identical: [], different: [], unavailable: ['session'] },

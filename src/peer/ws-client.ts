@@ -25,7 +25,6 @@ const CONTROL_RESERVE_BYTES = 64 * 1024
 const DEFAULT_PING_INTERVAL_MS = 10_000
 const DEFAULT_PONG_TIMEOUT_MS = 15_000
 
-/** 一个客户端帧头（payload ≤ 64KB 用 16 位长度；更大用 64 位）。 */
 function encodeClientFrame(opcode: number, payload: Buffer): Buffer {
   const mask = randomBytes(4)
   const masked = Buffer.alloc(payload.length)
@@ -56,11 +55,6 @@ export interface WsClientEvents {
   error: [err: Error]
 }
 
-/**
- * 一个最小 WebSocket 连接。`send` 仅在 `open` 后合法；close 走 RFC6455
- * 关闭握手（1000ms 内对端不回应就强拆 TCP）。事件经 EventEmitter 派发
- * （`open` / `message` / `close` / `error`）。
- */
 export class WsClient extends EventEmitter {
   readonly url: string
   state: WsClientState = 'connecting'
@@ -163,8 +157,6 @@ export class WsClient extends EventEmitter {
     req.end()
   }
 
-  /** 文本或二进制消息：字符串发 TEXT 帧，字节发 BINARY 帧（引擎的控制面靠
-   * 文本/二进制分流——发错帧型网关会把 auth 当中转载荷丢掉）。 */
   send(data: string | Uint8Array, control = false): void {
     if (this.state !== 'open' || this.socket === null) throw new Error('ws client: not open')
     const text = typeof data === 'string'
@@ -191,11 +183,11 @@ export class WsClient extends EventEmitter {
       const body = Buffer.alloc(2 + Buffer.byteLength(reason, 'utf8'))
       body.writeUInt16BE(code, 0)
       body.write(reason, 2, 'utf8')
-      try { this.socket?.write(encodeClientFrame(0x8, body)) } catch { /* dying anyway */ }
+      try { this.socket?.write(encodeClientFrame(0x8, body)) } catch {}
     }
     if (this.closeTimer === null) {
       this.closeTimer = setTimeout(() => {
-        try { this.socket?.destroy() } catch { /* gone */ }
+        try { this.socket?.destroy() } catch {}
       }, 1000)
       this.closeTimer.unref?.()
     }
@@ -238,13 +230,12 @@ export class WsClient extends EventEmitter {
 
   private onFrame(fin: boolean, opcode: number, payload: Buffer): void {
     if (opcode === 0x8) {
-      // close：读出码与原因，回 close 帧，收尾。
       const code = payload.length >= 2 ? payload.readUInt16BE(0) : 1005
       const reason = payload.length > 2 ? payload.subarray(2).toString('utf8') : ''
       this.gotClose = true
       if (!this.closeSent) {
         this.closeSent = true
-        try { this.socket?.write(encodeClientFrame(0x8, Buffer.alloc(0))) } catch { /* dying */ }
+        try { this.socket?.write(encodeClientFrame(0x8, Buffer.alloc(0))) } catch {}
       }
       this.finish(code, reason)
       return
@@ -271,7 +262,6 @@ export class WsClient extends EventEmitter {
     }
     if (opcode === 0x0) {
       this.touchActivity()
-      // continuation：并入当前分片流。
       this.fragments.push(payload)
       if (fin) {
         const whole = Buffer.concat(this.fragments)
@@ -296,7 +286,7 @@ export class WsClient extends EventEmitter {
   private fail(err: Error): void {
     if (this.state === 'closed') return
     this.emit('error', err)
-    try { this.socket?.destroy() } catch { /* gone */ }
+    try { this.socket?.destroy() } catch {}
     this.finish(1006, '')
   }
 
@@ -323,7 +313,6 @@ export class WsClient extends EventEmitter {
     try {
       this.socket.write(encodeClientFrame(0x9, Buffer.alloc(0)))
     } catch {
-      /* socket error/close will handle */
     }
     if (this.pongTimer === null && this.state === 'open') {
       const waitMs = Math.max(1, deadlineMs - elapsed + 5)
@@ -367,7 +356,7 @@ export class WsClient extends EventEmitter {
       clearTimeout(this.closeTimer)
       this.closeTimer = null
     }
-    try { this.socket?.destroy() } catch { /* gone */ }
+    try { this.socket?.destroy() } catch {}
     this.socket = null
     this.emit('close', code, reason)
   }

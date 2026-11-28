@@ -1,64 +1,3 @@
-/**
- * The plugin bridge's route interception (PB-4): the sub-client's local
- * DSH process owns a webServer whose `match(pathname)` every request goes
- * through (RT dsh-host-webserver lib/index.js:350-364 — `handle` computes
- * the RAW, undecoded pathname and calls `this.match`). Overriding that one
- * method intercepts every route lookup — including routes registered AFTER
- * us, because the host re-reads the instance method per request. A request
- * aimed at a BRIDGED plugin's declared route, carrying a VIRTUAL session id,
- * cannot be served locally (the session lives on the server): the surrogate
- * handler forwards it through `relay.pluginRequest` (PB-3's
- * `relay/v1/plugin`) with the real id restored, and streams the answer
- * back (PB-21: where the id lives is the route's own declaration — the 2.1
- * query parameter, or a declaration-v2 locator in a prefix route's path
- * segment or the JSON body; the v2 shapes ride the SAME adapter-core
- * locate → classify → rewrite functions the adapters run, and a
- * `prefix: true` route forwards its full matched, rewritten path).
- * Everything else — undeclared routes, local sessions — flows to the
- * original route untouched.
- *
- * PB-22 gives the two remaining declaration-v2 flags their client meaning:
- * a `deny: true` route answers the uniform 503 with reason `route-denied`
- * whenever a REMOTE context touches it — the request locating a virtual id,
- * or the browser's CURRENT session being one (T62's signal) — while a local
- * session passes through exactly as before; a `rewriteIds: true` route's
- * JSON answer is buffered (the 8 MB adapter cap) and deep-scanned, every
- * string EXACTLY equal to one of the request's own real session ids
- * rewritten to its virtual form (`zr~` carries the real id inside, so the
- * request's own hits ARE the read-only mapping — no table is consulted or
- * written), unknown strings passing through untouched.
- *
- * PB-25a adds the position form: `rewriteIds: { fields }` declares the dot
- * paths where the response's NEWLY-CREATED session ids sit (a creation
- * route's `childId` was never in the request, so no value scan can catch
- * it). On top of the value scan, each declared path's non-empty, non-virtual
- * string gains the virtual shell of THIS request's server id; missing paths
- * are no-ops and nothing is ever guessed beyond the declared positions.
- *
- * PB-25b widens the value scan's lookup from the request-local mapping to
- * the request-local mapping UNION the KNOWN-real-session inventory: the
- * merged global streams report every real id the sub-client currently holds
- * (the sidebar's `zr~` rows — subagents.live's object keys, workflows.list
- * rows: ids in the browser's view but not in THIS request), and a string
- * exactly equal to one of those is rewritten too, in the same request-sourced
- * virtual shell. The inventory is READ-ONLY consumption — the scan never
- * touches merge state — and it is read live per answer: a stream refresh
- * replaces its share, and the next answer sees the fresh union (ids that
- * appear between two refreshes wait for the next refresh — the documented
- * ceiling). Without the option the scan is exactly the PB-22 behavior.
- *
- * The un-bridged refusals answer a UNIFORM 503 shape (header
- * `x-zen-remote: unbridged`, JSON body naming the reason) — and, decisive
- * for the security posture, they answer WITHOUT the local plugin handler
- * ever running: a remote session must never execute a plugin route against
- * local state, not even when the bridge is down (docs/adr/0001).
- *
- * The wrap is gated on a structural shape check like the typert and
- * fetch-route ones; uninstall restores `match` only while the instance
- * still holds OUR wrapper — a later wrapper chained over us keeps working,
- * and ours goes inert instead (the same posture as intercept.ts and
- * fetch-route-intercept.ts).
- */
 import type { BridgeRegistry, BridgeStatus } from './plugin-bridge.js';
 import type { RelayClient } from './relay-client.js';
 import type { NormalizedAdapter } from './plugin-adapter-core.js';
@@ -84,26 +23,18 @@ export interface PluginRouteFailureRecord {
     plugin: string;
     reason: string;
 }
-/** What the client status route surfaces about this interception. */
 export interface PluginRouteInterceptDiagnostics {
     installed: boolean;
     shape: WebServerShapeCheck;
-    /** Requests forwarded through the relay (virtual ids on declared routes,
-     * everything green). */
     forwarded: number;
-    /** Requests answered with the uniform unbridged 503. */
     refused: number;
-    /** The refusals keyed by reason. */
     refusalsByReason: Record<string, number>;
     /** The most recent refusals, oldest first, capped — time, plugin, reason
      * only, never a query, never a session id. */
     recentFailures: PluginRouteFailureRecord[];
-    /** PB-10: tunnels live RIGHT NOW. */
     tunnelsCurrent: number;
-    /** PB-10: tunnels opened / torn down since the install. */
     tunnelsOpened: number;
     tunnelsClosed: number;
-    /** PB-11: adapter requests forwarded through the relay. */
     adapterForwarded: number;
     /** PB-11: adapter JSON answers rewritten by a `client.response` hook, and
      * answers that passed through UNTOUCHED because the buffer cap (8 MB) or
@@ -112,9 +43,7 @@ export interface PluginRouteInterceptDiagnostics {
     adapterResponsePassthroughs: number;
 }
 export interface InstallPluginRouteInterceptOptions {
-    /** The RAW webServer instance (`ctx.webServer[symbols.original]`). */
     webServer: object;
-    /** The local declaration registry (the `zenRemote` service's table). */
     registry: BridgeRegistry;
     /** SINGLE-SERVER mode: the client relay client; `pluginRequest` is the
      * forwarding door. Required together with {@link getServerId} and
@@ -179,7 +108,6 @@ export interface InstallPluginRouteInterceptOptions {
      * own `pluginLoopback` / `pluginTunnel` carries this secret and passes
      * straight through to the local plugin handler (header stripped). */
     loopbackSecret?: string;
-    /** Progress logging, wired to the context logger by index.ts. */
     log?: (format: string, ...args: unknown[]) => void;
     /** Per-request forwards lines (T3): volume is one line per request, so
      * they ride the debug channel and only surface at logLevel=debug. */
@@ -187,12 +115,9 @@ export interface InstallPluginRouteInterceptOptions {
     /** Throttle window (ms) for repeated `plugin route/upgrade refused` `log` lines
      * keyed by `${kind}:${plugin}:${reason}`; defaults to 5 minutes (`0` disables). */
     refusalLogWindowMs?: number;
-    /** Clock reader for refusal-log throttling; defaults to `Date.now`. */
     now?: () => number;
 }
 export interface PluginRouteInterceptHandle {
-    /** Restore `match` — ONLY while the instance still holds our wrapper
-     * (chained-over wraps go inert instead). Idempotent. */
     uninstall(): void;
     diagnostics(): PluginRouteInterceptDiagnostics;
 }

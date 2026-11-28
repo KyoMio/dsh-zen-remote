@@ -77,8 +77,6 @@ async function responseWithin(promise) {
   }
 }
 
-// -- 1. backpressure & HTTP response streaming (from peer-backpressure) ---------
-
 for (const method of ['follow', 'control']) {
   test(`peer ${method}: large opening frame does not block later events`, { timeout: 5000 }, async (t) => {
     const home = mkdtempSync(join(tmpdir(), 'zr-backpressure-'))
@@ -185,8 +183,6 @@ test('peer response: repeated large writes drain and complete a content-length b
   response.socket?.emit('drain')
   assert.equal(drains, 3, 'destroyed response must not receive drain')
 })
-
-// -- 2. flow control, handshake & 8MiB streams (from peer-flow-control) --------
 
 test('signed gateway ACK with low-order DH key cannot throw or replace cipher state', (t) => {
   const a = generatePeerIdentity()
@@ -401,8 +397,6 @@ test('consumer cancellation bypasses stalled DATA and releases abort listener', 
   assert.equal(p.sb.streams.size, 0)
 })
 
-// -- 3. resetSession, clock skew & cooldown self-heal (from peer-mux-heal) -----
-
 test('resetSession aborts pending streams immediately, clears ciphers, preserves monotonic streamId, and re-handshakes cleanly', { timeout: 2000 }, async (t) => {
   const a = generatePeerIdentity()
   const b = generatePeerIdentity()
@@ -577,8 +571,6 @@ test('dispatchFrame self-heals beginHello after initial 2.4s retry exhaustion wi
     clearTimeout(timer)
   }
 })
-
-// -- 4. T1 symmetric WS demotion, flushInflight, enableRelayPath & early response RST --
 
 test('T1: PeerMux in udp auto-demotes to ws on newer encrypted WS frame, ignores stale pre-promote seq, and responds over ws', { timeout: 3000 }, async (t) => {
   const a = generatePeerIdentity()
@@ -888,8 +880,6 @@ for (const status of [503, 413]) {
     assert.equal(p.sb.streams.size, 0)
   })
 }
-
-// -- 5. T3 WS demote beacon, 2000ms reorder drain, safe HELLO, ARQ stall & handler wait --
 
 test('T3: 2000ms reorder drain absorbs old WS frames after UDP confirm, >2000ms normal WS frame demotes for legacy peers', { timeout: 3000 }, async (t) => {
   const clock = makeFakeClock(1_000_000)

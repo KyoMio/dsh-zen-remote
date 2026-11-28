@@ -1,15 +1,3 @@
-// Live fingerprint verification (T42) — NOT part of `pnpm test`.
-//
-// Computes the interface fingerprints of a REAL DSH closure the way the
-// plugin's registry tier normalizes them (the exact same
-// lib/fingerprint.js code path: descriptors minus sourceLocation, schemas
-// projected to JSON Schema, keys sorted, sha256 truncated to 12 hex chars)
-// and prints one JSON document per closure root, so the acceptance check
-// can diff an npm install against a packaged App side by side:
-//
-//   node scripts/verify-fingerprint-live.mjs                    # this checkout's dev closure
-//   node scripts/verify-fingerprint-live.mjs /path/to/App/node_modules \
-//                                            /path/to/npm/node_modules
 //
 // Expected verdict for same-interface closures (docs/spike-relay.md §2.3):
 // every group's hash is IDENTICAL across roots — including across DSH
@@ -42,8 +30,6 @@ const { FINGERPRINT_GROUP_PACKAGES, EVENTS_GROUP, fingerprintDescriptors, finger
 const roots = process.argv.slice(2)
 const effectiveRoots = roots.length > 0 ? roots : [join(pluginRoot, 'node_modules')]
 
-/** sha256 over the stripped remote-client file — the task's documented
- * file-tier fallback, printed beside the normalized hash for reference. */
 function fileTierHash(packageDir) {
   const file = join(packageDir, 'lib', 'typert.remote-client.js')
   if (!existsSync(file)) return null
@@ -74,8 +60,6 @@ for (const root of effectiveRoots) {
       fileTier: fileTierHash(packageDir),
     }
   }
-  // The events whitelist from dsh-api-remotes — the same input the runtime
-  // events group hashes.
   const remotesFile = join(root, '@deepseek-ai', 'dsh-api-remotes', 'lib', 'index.js')
   if (existsSync(remotesFile)) {
     const remotes = await import(pathToFileURL(remotesFile).href)

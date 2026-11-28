@@ -20,19 +20,14 @@
  * braces (Caddyfile's block delimiters), the env-var name as a legal
  * POSIX name. Nothing else from the outside world reaches the output.
  */
-/** The default environment variable the Cloudflare token rides in on. */
 export declare const CF_TOKEN_ENV_DEFAULT = "CF_API_TOKEN";
 export interface CaddyfileInput {
-    /** Public ingress domain, bare hostname (validated like the row field). */
     domain: unknown;
-    /** HTTPS port the managed Caddy listens on. [1, 65535]. */
     httpsPort: unknown;
     /** The gateway's ACTUAL listening port — the caller reads it from the
      * running gateway, never the configured one (it may have retried). */
     gatewayPort: unknown;
-    /** Caddy storage directory (certificates + ACME account). */
     storageDir: unknown;
-    /** Environment variable name the Cloudflare token arrives in. */
     cfTokenEnvName?: unknown;
 }
 export type CaddyfileResult = {
@@ -45,9 +40,5 @@ export type CaddyfileResult = {
     ok: false;
     error: 'bad-domain' | 'bad-https-port' | 'bad-gateway-port' | 'bad-storage' | 'bad-token-env';
 };
-/**
- * Build the complete Caddyfile for the managed Caddy. Refuses (typed)
- * instead of throwing so the caller can map each refusal to a form error.
- */
 export declare function generateCaddyfile(input: CaddyfileInput): CaddyfileResult;
 //# sourceMappingURL=caddy.d.ts.map

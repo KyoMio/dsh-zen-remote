@@ -1,22 +1,3 @@
-/**
- * CLI-5: the process entry point behind `bin/zen-remote.mjs`. `runCli` turns
- * a parsed argv into exactly one verdict: static answers (help, version, an
- * unknown role value, unknown commands) render here; every plugin-driving
- * command first comes alive through `ensureDshRunning` and then dispatches
- * into the CLI-3/CLI-4 command functions over the discovered IPC socket;
- * `setup` owns its preflight (install + launch) and runs the three-step
- * wizard.
- *
- * Two things belong ONLY here: the interactivity verdict for the whole run
- * (TTY && !`--yes`, with the default readline prompter created lazily and —
- * importantly — closed in the end, or an unanswered stdin handle would keep
- * the process alive after the answer printed), and the structured error
- * boundary that turns a MissingRequiredOptionError into one precise
- * bilingual line instead of a stack trace. All dependencies are injectable
- * so the tests drive the real entry function with fakes (SPEC's test seam
- * three).
- */
-
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -50,26 +31,16 @@ import { runSetupCommand } from './command-setup.js'
 import type { SetupCommandContext } from './command-setup.js'
 
 export interface CliRuntimeDeps {
-  /** Environment for the language resolution and the `DSH_HOME` fallback. */
   env?: NodeJS.ProcessEnv
-  /** The DSH home the sockets / profiles live under. Default
-   * `<env.DSH_HOME ?? ~/.dsh>` — the same resolution config.ts uses. */
   dshHome?: string
-  /** Whether this run can prompt. Default `process.stdin.isTTY === true`. */
   isTty?: boolean
   stdout?: { write(text: string): void }
-  /** The ask-everything funnel; the default readline prompter is built
-   * lazily (and closed at the end) when a run may actually prompt. */
   prompter?: CliPrompter
-  /** `--version`'s answer; default the package.json version next to lib/. */
   packageVersion?: string
-  /** Bind-shape override (tests pin every platform branch). */
   platform?: NodeJS.Platform
-  /** uid for the launchd `gui/<uid>/…` target. */
   uid?: number
   macosAppPath?: string
   systemUnitDir?: string
-  /** Test seams, forwarded into the preflight / bootstrap. */
   discover?: typeof discoverCliSockets
   spawnCommand?: (command: string, args: readonly string[]) => Promise<number>
   execProbe?: ExecProbe
@@ -86,12 +57,10 @@ function readPackageVersion(): string {
       const version = (parsed as { version?: unknown }).version
       if (typeof version === 'string') return version
     }
-  } catch { /* packaged oddities fall back to a visible placeholder */ }
+  } catch {}
   return 'unknown'
 }
 
-/** The complete bilingual command tree — the `help.command.*` /
- * `help.option.*` dictionary keys ARE the tree's source of truth. */
 function printHelp(t: CliTranslator, out: { write(text: string): void }): void {
   const lines = [
     t('help.title'),
@@ -122,7 +91,6 @@ function printHelp(t: CliTranslator, out: { write(text: string): void }): void {
   out.write(`${lines.join('\n')}\n`)
 }
 
-/** The static verdicts that need no plugin and no IPC, in priority order. */
 function staticVerdict(parsed: ParsedCliArgs, t: CliTranslator, out: { write(text: string): void }, packageVersion: string): number | undefined {
   if (parsed.command === 'help') {
     printHelp(t, out)
@@ -143,10 +111,6 @@ function staticVerdict(parsed: ParsedCliArgs, t: CliTranslator, out: { write(tex
   return undefined
 }
 
-/**
- * Run one CLI invocation (argv WITHOUT the node binary and script path) and
- * answer its exit code. The bin entry assigns it to `process.exitCode`.
- */
 export async function runCli(argv: readonly string[], deps?: CliRuntimeDeps): Promise<number> {
   const d = deps ?? {}
   const parsed = parseCliArgs(argv)
@@ -166,12 +130,6 @@ export async function runCli(argv: readonly string[], deps?: CliRuntimeDeps): Pr
     return ownedPrompter
   }
 
-  // The real Ctrl-C seam (context.ts's contract): without an injected signal,
-  // the process's SIGINT drives a run-owned AbortController, so the verify
-  // wait can skip gracefully. A SECOND Ctrl-C force-quits — the listener must
-  // never swallow Ctrl-C for phases that cannot react to the signal. The
-  // listener is removed in the end; nothing leaks across runs (or into the
-  // tests' process).
   const controller = new AbortController()
   const onSigint = (): void => {
     if (controller.signal.aborted) {
@@ -210,8 +168,6 @@ export async function runCli(argv: readonly string[], deps?: CliRuntimeDeps): Pr
       return await runSetupCommand(setupCtx)
     }
 
-    // status / host.* / client.*: a live plugin is the precondition — find
-    // it (a version-mismatching socket is its own refusal) and bind.
     const discover = d.discover ?? discoverCliSockets
     const platform = d.platform ?? process.platform
     const found = await discover({
@@ -272,8 +228,6 @@ export async function runCli(argv: readonly string[], deps?: CliRuntimeDeps): Pr
       case 'peer.trust': return await runPeerTrustCommand(ctx)
       case 'peer.leave': return await runPeerLeaveCommand(ctx)
       default: {
-        // staticVerdict already handled help / version / unknown / setup —
-        // the default arm is unreachable and only satisfies the exhaustiveness.
         out.write(`${t('err.unknownCommand', { command: parsed.unknownCommand ?? '' })}\n`)
         return 1
       }

@@ -107,7 +107,6 @@ import { ProxyCard } from './cards/ProxyCard.tsx'
 import { TokenCard } from './cards/TokenCard.tsx'
 
 export interface GatewayWizardProps extends PropsRuntime<'plugins.bundle.config'>, PropsLocale<typeof NS> {
-  /** The row's staged-form controller — saved-role source of truth. */
   config: ZenRemoteSettingsForm
   /** One atomic row write (the wiring stages through configForms.mutate). */
   saveRowFields: (fields: Record<string, unknown>, options?: { unset?: readonly string[] }) => Promise<void>
@@ -115,7 +114,6 @@ export interface GatewayWizardProps extends PropsRuntime<'plugins.bundle.config'
 
 type StartFailureKey = 'wizard.startFailedProbe' | 'wizard.startFailedRuntime' | 'wizard.startFailedGateway' | 'wizard.startFailedPair' | 'wizard.startFailedUrl'
 
-/** The start failure's locale key + params, from the wire reason. */
 function startFailureCopy(result: Extract<WizardVerifyStart, { ok: false }>): { key: StartFailureKey; params: Record<string, string> } {
   switch (result.reason) {
     case 'bad-public-url':
@@ -137,7 +135,6 @@ function startFailureCopy(result: Extract<WizardVerifyStart, { ok: false }>): { 
   }
 }
 
-/** The QR code's SVG path: one rect per dark module, pixel-crisp. */
 function qrSvgPath(matrix: boolean[][], scale: number): string {
   let path = ''
   matrix.forEach((cells, row) => {
@@ -174,7 +171,6 @@ const ROLE_OPTIONS = [
   ['peer', 'wizard.role.peer', 'wizard.role.peerDesc'],
 ] as const
 
-/** The peer node's three verification lights, in display order (PG-9). */
 const PEER_LIGHT_ORDER: readonly { key: 'wizard.peer.lightIdentity' | 'wizard.peer.lightAdmission' | 'wizard.peer.lightDiscovery'; light: 'identity' | 'admission' | 'discovery' }[] = [
   { key: 'wizard.peer.lightIdentity', light: 'identity' },
   { key: 'wizard.peer.lightAdmission', light: 'admission' },
@@ -198,7 +194,6 @@ function peerDevicePathCopy(path: PeerDeviceView['path'], t: GatewayWizardProps[
   }
 }
 
-/** The gateway admission state's one-line copy on the peer surfaces (PG-9). */
 function peerStateCopy(state: string, t: GatewayWizardProps['t'], deniedReason?: string): string {
   switch (state) {
     case 'authorized': return t('wizard.light.pass')
@@ -219,10 +214,6 @@ function peerStateCopy(state: string, t: GatewayWizardProps['t'], deniedReason?:
   }
 }
 
-/** The join route's failure copy: the route's own codes plus a generic
- * fallback. `invalid-invite` gets the paste-format copy; `bad-adv-*`
- * arrive either from empty-field guards or from the backend `mode: 'advanced'`
- * assembler on `/client/peer/join`. */
 function peerJoinFailCopy(code: string, t: GatewayWizardProps['t']): string {
   switch (code) {
     case 'invalid-invite': return t('wizard.peer.joinInvalid')
@@ -269,7 +260,6 @@ function claimFailCopy(code: string, retryAfterMs: number | undefined, t: Gatewa
  * turns red on these, amber on everything else, green only when connected. */
 const SERVER_DEAD_STATES: ReadonlySet<ClientServerView['state']> = new Set(['revoked', 'incompatible', 'invalid-url'])
 
-/** One paired server's dot state in the management surfaces (MS-8). */
 function serverDotState(state: ClientServerView['state']): 'pass' | 'pending' | 'fail' {
   if (state === 'connected') return 'pass'
   return SERVER_DEAD_STATES.has(state) ? 'fail' : 'pending'
@@ -318,7 +308,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [hostSavedInSession, setHostSavedInSession] = useState(false)
   const [wizardStatus, setWizardStatus] = useState<WizardStatusBody | undefined>()
   const [gatewayReachable, setGatewayReachable] = useState(false)
-  const [viaGateway, setViaGateway] = useState(false) // default local; server wall is the real gate
+  const [viaGateway, setViaGateway] = useState(false)
   const [statusLoaded, setStatusLoaded] = useState(false)
   const [allDevices, setAllDevices] = useState<readonly SettingsDeviceView[]>([])
   const [deviceBusy, setDeviceBusy] = useState(false)
@@ -340,7 +330,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     if (key === null) return
     try {
       if (typeof localStorage !== 'undefined') localStorage.setItem(key, '1')
-    } catch { /* ignore */ }
+    } catch {}
     setVersionDismissTick((n) => n + 1)
   }
   const [startResult, setStartResult] = useState<WizardVerifyStart | undefined>()
@@ -359,11 +349,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [tunnelResult, setTunnelResult] = useState<TunnelSetupWire | undefined>()
   const [tunnelCheck, setTunnelCheck] = useState<TunnelCheckWire | undefined>()
   const [adoptTunnelId, setAdoptTunnelId] = useState<string | undefined>()
-  // PG-9: the probe keeps the client-config route's whole role answer — a
-  // peer row needs it as much as a client row does.
   const [probedRole, setProbedRole] = useState<'host' | 'client' | 'peer' | null>(null)
-  // PG-9: the peer node's status view (client/peer/status), its polling and
-  // the join / manage surfaces' busy & failure markers.
   const [peerView, setPeerView] = useState<PeerStatusView | undefined>()
   const [peerLoading, setPeerLoading] = useState(false)
   const [peerJoinMode, setPeerJoinMode] = useState<'invite' | 'gateway'>('invite')
@@ -373,10 +359,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [peerGatewayPassword, setPeerGatewayPassword] = useState('')
   const [peerSelectionToken, setPeerSelectionToken] = useState('')
   const [peerLeaveNote, setPeerLeaveNote] = useState<string | undefined>()
-  // PC-15: the advanced split-fill's drafts (gateway address / network ID /
-  // optional passphrase). The passphrase is the sensitive draft — it dies on
-  // every mode switch, modal close and success (clearPeerAdvancedDrafts);
-  // a FAILED join keeps the form so the user can fix and retry.
   const [peerAdvOpen, setPeerAdvOpen] = useState(false)
   const [peerAdvGateway, setPeerAdvGateway] = useState('')
   const [peerAdvNetId, setPeerAdvNetId] = useState('')
@@ -419,7 +401,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const webDeviceCount = useMemo(() => allDevices.filter((d) => d.role === 'web').length, [allDevices])
   const desktopDevices = useMemo(() => allDevices.filter((d) => d.role === 'desktop-client'), [allDevices])
 
-  // Client-mode states
   const [clientDeviceName, setClientDeviceName] = useState('')
   const [clientServerUrl, setClientServerUrl] = useState('')
   const [clientPairCode, setClientPairCode] = useState('')
@@ -428,15 +409,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [clientView, setClientView] = useState<ClientConnectionView | undefined>()
   const [clientLoading, setClientLoading] = useState(false)
   const [clientUnpairBusy, setClientUnpairBusy] = useState(false)
-  // MS-8: the paired-server pool's management surfaces — the 已配对服务端
-  // 管理弹窗, the entry the wizard's step 3 is staring at, and the per-entry
-  // action busy/failed markers both the modal and step 3 share.
   const [serversModalOpen, setServersModalOpen] = useState(false)
   const [activeClientEntryId, setActiveClientEntryId] = useState<string | undefined>()
   const [serverBusyEntry, setServerBusyEntry] = useState<string | null>(null)
   const [serverActionFailed, setServerActionFailed] = useState(false)
 
-  // The saved role, live.
   const roleSnapshot = useSyncExternalStore(
     useCallback((cb: () => void) => config.subscribe(cb), [config]),
     () => config.getSnapshot(),
@@ -446,8 +423,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const effectiveClient = savedClient || (probedRole === 'client' && !config.rowRoleKnown())
   const effectivePeer = savedPeer || (probedRole === 'peer' && !config.rowRoleKnown())
 
-  // When the row document carries no role at all, probe the lightweight
-  // client-config route (every role registers it).
   useEffect(() => {
     if (config.rowRoleKnown()) return
     let cancelled = false
@@ -463,7 +438,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     return () => { cancelled = true }
   }, [config, roleSnapshot])
 
-  // Seed role & row-stored fields once when the form snapshot settles.
   const rowSeededRef = useRef(false)
   useEffect(() => {
     if (rowSeededRef.current || roleSnapshot.scopeStatus === 'loading') return
@@ -482,9 +456,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       setWizardRole('client')
       setStep(roleSnapshot.deviceToken.configured || rowClientUrl !== '' ? 'verify' : 'configure')
     } else if (effectivePeer) {
-      // PG-9: the peer overview is resident (not gated on `configured`), so
-      // the wizard itself stays at pick — the user opens it to paste an
-      // invite or to leave the network.
       setWizardRole('peer')
     } else {
       setWizardRole('host')
@@ -500,7 +471,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         setClientView(deriveClientStatusView(body))
       }
     } catch {
-      // keep last client view
     } finally {
       setClientLoading(false)
     }
@@ -517,15 +487,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         setPeerView(derivePeerStatusView(await response.json()))
       }
     } catch {
-      // keep last peer view
     } finally {
       setPeerLoading(false)
     }
   }, [])
 
-  // The modal-close funnel clears both sensitive passphrase/advanced drafts and
-  // the raw invite input on X / cancel / Escape / post-leave close; toggling
-  // `<details>`, clicking 上一步, or switching tabs preserves drafts in-modal.
   const clearPeerAdvancedDrafts = (): void => {
     setPeerAdvOpen(false)
     setPeerAdvGateway('')
@@ -544,8 +510,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- stable setters only
   }, [modalOpen])
 
-  // PG-9 + PS-4a: paste-invite, gateway-address Path A sign-in, OR split
-  // `mode: 'advanced'` join assembled on the backend.
   const runPeerJoin = async (): Promise<void> => {
     setFormError(null)
     setPeerFail(null)
@@ -588,17 +552,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
             try {
               const probe = await fetch(CLIENT_PEER_STATUS_ROUTE)
               if (probe.ok) break
-            } catch { /* keep waiting for the reload */ }
+            } catch {}
           }
         } catch {
-          // proceed to the join attempt; the route exists on every
-          // connects-role composition
         }
       } else if (trimmedName !== '' && trimmedName !== currentRowName) {
         try {
           await props.saveRowFields({ serverName: trimmedName })
         } catch {
-          // non-fatal; join still proceeds with current node name
         }
       }
       const payload = peerAdvActive
@@ -669,8 +630,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }
 
-  // PG-9: leave the network — a confirmed write, then the status poll paints
-  // the not-joined overview again.
   const runPeerLeave = async (): Promise<void> => {
     setPeerActionFailed(false)
     try {
@@ -707,8 +666,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }
 
-  // PG-9: one network-device management action — toggle-mount / trust —
-  // keyed by node id; the status refresh repaints the modal either way.
   const runPeerNodeAction = async (route: string, nodeId: string, payload: Record<string, unknown>): Promise<void> => {
     setPeerBusyNode(nodeId)
     setPeerActionFailed(false)
@@ -768,7 +725,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       }
       if (mine === hostTicketRef.current) setStatusLoaded(true)
     } catch {
-      // keep the last ready data
     }
   }, [])
 
@@ -785,7 +741,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       setRenamingSelfDraft(null)
       await loadPeerStatus()
     } catch {
-      // keep draft open so user can retry
     } finally {
       setRenamingSelfBusy(false)
     }
@@ -802,7 +757,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
             current = parsed as Record<string, boolean>
           }
-        } catch { /* ignore malformed draft */ }
+        } catch {}
       } else if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) {
         current = raw as Record<string, boolean>
       }
@@ -810,7 +765,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       await props.saveRowFields({ pluginBridgeConsent: JSON.stringify(next) })
       await loadHostStatus()
     } catch {
-      // keep previous state; poll corrects
     } finally {
       setBridgeBusyPlugin(null)
     }
@@ -863,7 +817,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }
 
-  // Close the wizard modal, either devices modal or the servers modal on Escape when no sub-card is open and not mid-save.
   useEffect(() => {
     if ((!modalOpen && !devicesModalOpen && !serversModalOpen && !peerDevicesModalOpen) || card !== undefined) return
     const onKey = (event: KeyboardEvent): void => {
@@ -912,7 +865,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }, [wizardStatus, effectiveClient, effectivePeer])
 
-  // Verification polling: only while a web pairing session is active and could still move.
   const pollVerdict = poll?.result
   useEffect(() => {
     const active = webPairRequested
@@ -928,7 +880,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         const body = (await response.json()) as WizardVerifyPoll
         if (body?.result !== undefined && !cancelled) setPoll(body)
       } catch {
-        // keep the last verdict
       }
     }
     const handle = setInterval(() => { void beat() }, 3000)
@@ -939,7 +890,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }, [webPairRequested, startResult, pollVerdict])
 
-  // Countdown ticker while a web or desktop pairing code (or client retry) is active.
   const hasActiveCountdown = (webPairRequested && startResult?.ok === true && startResult.pairingCode !== '')
     || (desktopPairing !== undefined && desktopPairing.expiresAt > now)
     || clientView?.nextRetryAt !== undefined
@@ -984,9 +934,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         body: JSON.stringify({ publicUrl: urlToProbe, probeOnly: true }),
       })
       let response = await sendProbe()
-      // When switching from client to host role, the plugin row reloads and the
-      // gateway child process takes a brief moment to bind its port. Retry once
-      // or twice before surfacing a transient 404 or gateway-unreachable.
       for (let attempt = 0; attempt < 2; attempt++) {
         if (response.status === 404) {
           await new Promise((resolve) => setTimeout(resolve, 900))
@@ -1008,7 +955,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       const body = (await response.json()) as WizardVerifyStart
       if (body.ok) setGatewayReachable(true)
       setStartResult((prev) => {
-        // Keep an active web pairing code on screen if one was already requested and probe passed.
         if (body.ok && prev?.ok === true && prev.pairingCode !== '' && body.pairingCode === '') {
           return prev
         }
@@ -1021,8 +967,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }, [])
 
-  // Automatically test access URL connectivity when the verify step opens (or when
-  // managed Caddy / Tunnel transitions to running while on the verify step).
   useEffect(() => {
     if (!modalOpen || step !== 'verify' || wizardRole !== 'host' || disabled) return
     if (resolvedVerifyUrl === '') return
@@ -1037,9 +981,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         body: JSON.stringify({ token: rawToken }),
       })
       if (response.status === 404 && effectiveClient) {
-        // PG-9-fix: this reload path runs on a role switch — keep the role
-        // the user came from (a peer configuring its phone channel stays a
-        // peer).
         await props.saveRowFields({
           role: targetHostSaveRole(keepPeerRole),
           autoShareNewSessions: autoShare,
@@ -1122,15 +1063,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
             ingressHttpsPort: readiness.httpsPort,
           })
         }
-        // If this machine was previously in client mode or just rebound
-        // `host` to `0.0.0.0` for LAN access, wait for the restart-watcher to
-        // reload the plugin row and respawn the local gateway child process
-        // before saving the token or probing.
         if (wasClient || needsLanHostBind) {
           setProbedRole(keepPeerRole ? 'peer' : 'host')
           if (needsLanHostBind && !wasClient) {
-            // Give the restart-watcher time to observe the `host` change and
-            // restart the gateway child on 0.0.0.0.
             await new Promise((resolve) => setTimeout(resolve, 900))
           }
           for (let i = 0; i < 6; i++) {
@@ -1142,13 +1077,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 if (body?.ok === true && body.gatewayReachable === true) break
               }
             } catch {
-              // keep waiting for gateway startup
             }
           }
           await loadHostStatus()
         }
       } catch {
-        // Even if the row mutation is pending mirror sync, proceed to token save / verify.
       }
       if ((path === 'caddy' || path === 'cloudflared') && cfToken.trim() !== '') {
         const saved = await saveTokenValue(cfToken.trim())
@@ -1220,7 +1153,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         }
       }
     } catch {
-      // ignore network error; user can retry
     } finally {
       setDesktopPairBusy(false)
     }
@@ -1277,19 +1209,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       setFormError('bad-client-code')
       return
     }
-    // MS-8: a NEW address at a full pool is refused locally (the button is
-    // gated too — this backs it up); an already-paired address still
-    // re-pairs its entry in place, which is how a revoked token at 8/8
-    // gets back in.
     if (claimGate.blockedByLimit) {
       setClientClaimFail({ code: 'limit-reached' })
       return
     }
     setClientClaimBusy(true)
     try {
-      // If the deployment is currently running as 'host', switch role to 'client'
-      // first so the backend restart-watcher reloads the plugin into client mode
-      // and registers CLIENT_CLAIM_ROUTE.
       if (!effectiveClient) {
         try {
           await props.saveRowFields({
@@ -1298,14 +1223,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           })
           await new Promise((resolve) => setTimeout(resolve, 1600))
         } catch {
-          // proceed to claim attempt
         }
       }
       const deviceName = claimDeviceNameOf(clientDeviceName, t('settings.client.deviceNameDefault'))
       const response = await fetch(CLIENT_CLAIM_ROUTE, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        // MS-5 pool mode: the route reads `name` (the settings page's field).
         body: JSON.stringify({
           serverUrl: trimmedUrl,
           code: normalizedCode,
@@ -1362,15 +1285,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       await loadClientStatus()
       setStep('configure')
     } catch {
-      // ignore
     } finally {
       setClientUnpairBusy(false)
     }
   }
 
-  // MS-8: one paired server's management action — the reconnect route's
-  // `{ entryId }` shape or the unpair route's. The status refresh runs
-  // either way so the surface re-renders on the pool's verdict.
   const runServerAction = async (route: string, entryId: string, payload: Record<string, unknown>): Promise<void> => {
     setServerBusyEntry(entryId)
     setServerActionFailed(false)
@@ -1401,7 +1320,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       const body = (await response.json()) as { state?: unknown }
       if (body?.state === 'running' || body?.state === 'stopped' || body?.state === 'never-started') apply(body.state)
     } catch {
-      // keep the last state
     }
   }
   useEffect(() => {
@@ -1455,7 +1373,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       await fetch(WIZARD_CADDY_STOP_ROUTE, { method: 'POST' })
       setCaddyState('stopped')
     } catch {
-      // the 3 s poll will correct the label
     }
   }
 
@@ -1499,7 +1416,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }
 
-  // Only show on the bundle detail page (never on a component row page).
   const subject = (props as { subject?: { kind?: string; pkg?: { name?: string } } }).subject
   if (subject !== undefined && (subject.kind === 'row' || (subject.pkg?.name !== undefined && subject.pkg.name !== 'dsh-zen-remote'))) {
     return null
@@ -1557,9 +1473,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     clientServerUrl,
     clientState: clientView?.state,
     pairedServerCount: serverRows.length,
-    // PG-9: a peer deployment renders its resident network overview no
-    // matter whether a network is joined yet — the row role alone configures
-    // the overview.
     peerConfigured: effectivePeer,
   })
 
@@ -1679,7 +1592,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
       {configured ? (
         effectiveClient ? (
-          /* --- the desktop sub-client's overview (MS-6/MS-8) --- */
           <>
             <div className="zr-wizard-overviewGrid">
               <div className="zr-wizard-overviewItem">
@@ -3069,7 +2981,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                               try {
                                 await fetch(WIZARD_TUNNEL_STOP_ROUTE, { method: 'POST' })
                                 setTunnelState('stopped')
-                              } catch { /* the poll corrects */ }
+                              } catch {}
                             })() }}>{t('wizard.tunnel.stop')}</button>
                           </div>
                         </div>
@@ -3958,7 +3870,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
             try {
               const parsed = new URL(serverUrl.trim())
               if (parsed.hostname !== '') return parsed.hostname
-            } catch { /* fall back to placeholder */ }
+            } catch {}
             return 'dsh.example.com'
           })()}
           upstreamPort={upstreamPortOf(wizardStatus)}

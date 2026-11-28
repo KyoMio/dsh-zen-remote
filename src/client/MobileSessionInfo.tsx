@@ -45,18 +45,15 @@ import { useViewTabs } from './MobileSessionHeader.tsx'
 import type {} from '@deepseek-ai/dsh-session-stats/client'
 import type {} from '@deepseek-ai/dsh-token-meter/client'
 
-/** Full props for the session-info sheet (header.utilities, second entry). */
 export type MobileSessionInfoProps =
   & PropsRuntime<'conversation.session.header.utilities'>
   & PropsLocale<typeof NS>
   & {
-    /** Bound ctx.sessions.fork({sessionId}). */
     forkSession: (sessionId: SessionId) => Promise<SessionId>
     /** Bound ctx.uiWorkspace.openSession(id) — lands on the freshly forked session. */
     openSession: (id: SessionId) => void
     /** Bound ctx.sessions.binding(id)?.session.rename(title); undefined when the binding is gone. */
     renameSession: (sessionId: SessionId, title: string) => RenameResult | undefined
-    /** Bound ctx.workspaces.archiveSession(sessionId). */
     archiveSession: (sessionId: SessionId) => Promise<void>
     /** Bound ctx.sessionLogDownload.download(sessionId) — owns its own progress/result modal. */
     downloadSessionLog: (sessionId: SessionId) => Promise<void>
@@ -66,7 +63,6 @@ export type MobileSessionInfoProps =
      * called on every render and the hook count never varies).
      */
     useJobs: UseJobs
-    /** Keeps the session's job roster stream open while the sheet's session is mounted. */
     watchRows: (sessionId: SessionId) => () => void
     /**
      * The page-wide shares store (T67) — the SAME singleton the title-row
@@ -84,7 +80,6 @@ export type MobileSessionInfoProps =
  * (verified 2026-08-17). The "口径对齐官方" requirement is digit-for-digit,
  * not just look-alike, so the algorithm is copied exactly. */
 
-/** Compact token count: 517 / 12.2K / 517K / 1.2M (one decimal under three digits). */
 function formatTokens(n: number): string {
   const scaled = (v: number) => (v >= 100 ? String(Math.round(v)) : String(Math.round(v * 10) / 10))
   if (n < 1e3) return String(n)
@@ -92,7 +87,6 @@ function formatTokens(n: number): string {
   return `${scaled(n / 1e6)}M`
 }
 
-/** Compact duration: 45.2s under a minute, 2m42s from there on. */
 function formatDuration(ms: number): string {
   const s = ms / 1e3
   if (s < 60) return `${Math.round(s * 10) / 10}s`
@@ -111,7 +105,6 @@ function formatTokensPerSecond(tps: number): string {
   return clamped >= 10 ? String(Math.round(clamped)) : String(Math.round(clamped * 10) / 10)
 }
 
-/** Sum of the three disjoint prompt-side billing buckets. */
 function billedInputTokens(usage: { uncachedInputTokens: number; cacheReadTokens: number; cacheWriteTokens: number }): number {
   return usage.uncachedInputTokens + usage.cacheReadTokens + usage.cacheWriteTokens
 }
@@ -126,7 +119,6 @@ function cacheHitPercent(usage: { cacheReadTokens: number; uncachedInputTokens: 
   return denominator === 0 ? null : (usage.cacheReadTokens / denominator) * 100
 }
 
-/** Data-missing / not-yet-observed placeholder for a stat cell. */
 const NA = '—'
 
 /**

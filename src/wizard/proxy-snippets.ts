@@ -1,17 +1,3 @@
-/**
- * Reverse-proxy configuration snippets (GW-5, 路 B) — for the user who
- * ALREADY runs their own proxy, the wizard hands out copy-paste material
- * instead of managing a process. Everything here is pure text generation:
- * every interpolated value passes a charset gate (the domain through
- * config.ts's `hostOf`, the upstream host likewise, the port in [1,
- * 65535]), so a hostile form value cannot smuggle a directive into
- * anyone's nginx.
- *
- * The upstream port is the gateway's ACTUAL port — the caller reads it
- * from the running gateway (it may have retried past the configured one),
- * never from config.
- */
-
 import { hostOf } from '../config.js'
 
 export type SnippetResult =
@@ -19,18 +5,12 @@ export type SnippetResult =
   | { ok: false; error: 'bad-domain' | 'bad-upstream-host' | 'bad-upstream-port' }
 
 export interface SnippetInput {
-  /** Public domain the proxy terminates TLS for (bare hostname). */
   domain: unknown
-  /** Where the gateway listens — a hostname or IP literal (e.g. the
-   * loopback default). */
   upstreamHost: unknown
-  /** The gateway's ACTUAL port. */
   upstreamPort: unknown
-  /** Language of the header comment (`'zh'` default, `'en'` English). */
   lang?: 'zh' | 'en' | undefined
 }
 
-/** Integers in [1, 65535] only. */
 function portOf(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 65535 ? value : undefined
 }
@@ -92,10 +72,6 @@ export function nginxSnippet(input: SnippetInput): SnippetResult {
   return { ok: true, text }
 }
 
-/**
- * Caddy (user-operated, not the wizard-managed one): the site block is
- * one `reverse_proxy` line — Caddy routes the rest itself.
- */
 export function caddySnippet(input: SnippetInput): SnippetResult {
   const parts = validatedParts(input)
   if ('error' in parts) return parts.error
@@ -113,11 +89,6 @@ export type StepsResult =
   | { ok: true; steps: string[] }
   | { ok: false; error: 'bad-upstream-host' | 'bad-upstream-port' }
 
-/**
- * Lucky (Web 服务反代) three steps: listen 443, proxy to the upstream,
- * flip the catch-all switch. Text only — Lucky has no config file format
- * to generate.
- */
 export function luckySteps(input: { upstreamHost: unknown; upstreamPort: unknown; lang?: 'zh' | 'en' | undefined }): StepsResult {
   const upstream = hostOf(input.upstreamHost)
   if (upstream === undefined) return { ok: false, error: 'bad-upstream-host' }

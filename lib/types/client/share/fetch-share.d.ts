@@ -1,18 +1,4 @@
-/**
- * Share-export fetching (ticket 05, PLAN §5.3): the ONE typed fetch over
- * GET /_dsh/mobile-nav/share-export, shared by the real share flow
- * (MobileSessionInfo) and the debug preview (?mobile-nav-share-preview=1)
- * so query assembly and error handling never fork into two copies.
- *
- * Module-shape rules (same reason as rasterize.ts): the share-image check
- * script imports this file through Node type stripping, which rejects JSX
- * and runs no browser API — so every import of a JSX-bearing module is
- * `import type` (fully erased) and browser globals appear only inside
- * function bodies. The query builder and the error taxonomy below are pure
- * and pinned there.
- */
 import type { ShareTurn } from './share-card.tsx';
-/** Route the host registers (mirror of src/share-export.ts — the client cannot import host code). */
 export declare const SHARE_EXPORT_ROUTE = "/_dsh/mobile-nav/share-export";
 /**
  * Which slice of the transcript to export — exactly the `range`/`turns` pair
@@ -25,7 +11,6 @@ export type ShareRange = {
     kind: 'last';
     turns: number;
 };
-/** Preset turn counts the range sheet offers (PLAN §6: presets, no free input). */
 export declare const SHARE_TURNS_PRESETS: readonly number[];
 /**
  * Machine-readable fetch failure. `code` picks the localized copy; `status`
@@ -34,26 +19,12 @@ export declare const SHARE_TURNS_PRESETS: readonly number[];
  * parameter properties — Node type stripping rejects that syntax (same
  * reason as ShareRasterizeError / ShareExportError).
  */
-export type ShareFetchErrorCode = 
-/** 404 without the route's JSON envelope: this DSH never mounted the route (too old). */
-'route-missing'
-/** 404 + the route's own session-not-found code: the session is gone. */
- | 'session-not-found'
-/** 400: malformed query the client should not have built. */
- | 'bad-request'
-/** Any other non-ok status (route error, gateway 502, …). */
- | 'server'
-/** fetch() itself threw (offline, connection reset). */
- | 'network'
-/** 2xx but the body is not the agreed shape. */
- | 'bad-body';
-/** Localizable fetch failure; ticket 05 maps `code` to locales shareErr*. */
+export type ShareFetchErrorCode = 'route-missing' | 'session-not-found' | 'bad-request' | 'server' | 'network' | 'bad-body';
 export declare class ShareFetchError extends Error {
     readonly code: ShareFetchErrorCode;
     readonly status: number | undefined;
     constructor(code: ShareFetchErrorCode, status: number | undefined, detail: string);
 }
-/** A validated export payload (the route's 200 body minus the envelope). */
 export interface ShareExportData {
     turns: ShareTurn[];
     createdAt: number | undefined;

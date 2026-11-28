@@ -71,8 +71,6 @@ async function bootGateway(t, opts) {
   return { target, gw, port: PORT, stop: () => stopAll(target.server, gw.child) }
 }
 
-// ---- 1. DNS rebinding --------------------------------------------------------
-
 test('rebind: a navigation with a rebound Host is an unpaired remote — no 303, no cookie', { timeout: 20000 }, async (t) => {
   const { stop } = await bootGateway(t, { tokenUrl: true })
   try {
@@ -119,8 +117,6 @@ test('rebind: a loopback-named Host with a non-numeric port is not a loopback au
     assert.strictEqual(anyDigits.status, 200, 'digits — any digits — are a port')
   } finally { await stop() }
 })
-
-// ---- 2. cross-site simple requests against a loopback Host --------------------
 
 test('csrf: local-only endpoints refuse any request carrying an Origin header (403)', { timeout: 20000 }, async (t) => {
   const { stop } = await bootGateway(t)
@@ -177,8 +173,6 @@ test('csrf: the plugin backend’s exact call shape still passes (json body, no 
   } finally { await stop() }
 })
 
-// ---- 3. revocation cuts device HTTP streams -----------------------------------
-
 // The probe-shaped upstream: /api/fast answers at once, anything else streams
 // NDJSON forever at ~50 lines/s. Listens on 0 and reports the kernel's pick.
 function startFastAndStreamTarget() {
@@ -226,9 +220,6 @@ test('revoke tears down an open device HTTP stream (forwards register their sock
   }
 })
 
-// ---- 3b. the forward kill set is counted per device, not per socket ----------
-//
-// A keep-alive socket serves one request after another, and pipelined ones
 // overlap on it. The counting must be per (socket, device): when device A's
 // response ends, the socket leaves A's kill set even though device B's stream
 // is still riding it — otherwise a later revoke of A murders the connection
@@ -308,8 +299,6 @@ test('sequential: A finishes, B streams on the same socket — revoking B discon
   }
 })
 
-// ---- 4. orphan guard ------------------------------------------------------------
-
 // The gateway must notice its parent died (crash / kill -9 — no SIGTERM
 // reaches the child) and exit on its own instead of squatting on the port.
 // A throwaway intermediary plays the parent: it spawns the gateway, the test
@@ -370,9 +359,9 @@ test('orphan guard: a gateway whose parent died exits within a few seconds', { t
       freed = await new Promise((resolve) => {
         const probe = http.get({ host: '127.0.0.1', port: livePort, path: '/lan-gate/status', timeout: 500 }, (res) => {
           res.resume()
-          resolve(false) // still answering — still alive
+          resolve(false)
         })
-        probe.on('error', () => resolve(true)) // connection refused — gone
+        probe.on('error', () => resolve(true))
         probe.on('timeout', () => { probe.destroy(); resolve(false) })
       })
     }
@@ -413,10 +402,8 @@ test('T9: saveState writes 0o600, corrupt JSON backs up to .corrupt.*, auth exch
     const statePath = path.join(home, 'lan-gate-state.json')
     assert.strictEqual(fs.statSync(statePath).mode & 0o777, 0o600, 'lan-gate-state.json must have 0o600 permissions')
 
-    // Pair a web device so forwarded routes are tested
     const dev = await pairDevice(port1)
 
-    // 1. Open redirect check: //evil.example/x must NOT produce Location: //evil.example/...
     const rawExchange = await new Promise((resolve, reject) => {
       const sock = net.connect(port1, '127.0.0.1', () => {
         sock.write(
@@ -438,7 +425,6 @@ test('T9: saveState writes 0o600, corrupt JSON backs up to .corrupt.*, auth exch
     assert.doesNotMatch(rawExchange, /^Location:\s*\/\//im, 'Location must never be a protocol-relative // URL')
     assert.match(rawExchange, /^Location:\s*\/evil\.example\/x\?dsh-auth-retry=1/im)
 
-    // 2. Tap-through HTML attribute escape check
     const rawTap = await new Promise((resolve, reject) => {
       const sock = net.connect(port1, '127.0.0.1', () => {
         sock.write(
@@ -459,7 +445,6 @@ test('T9: saveState writes 0o600, corrupt JSON backs up to .corrupt.*, auth exch
     assert.match(rawTap, /^HTTP\/1\.1 200 /m)
     assert.doesNotMatch(rawTap, /href="[^"]*"onclick=/i, 'raw quote in target must not inject href attribute')
 
-    // 3. Upstream stream reset mid-response must NOT crash gateway
     await new Promise((resolve) => {
       const sock = net.connect(port1, '127.0.0.1', () => {
         sock.write(
@@ -483,7 +468,6 @@ test('T9: saveState writes 0o600, corrupt JSON backs up to .corrupt.*, auth exch
     await stopAll(null, gw.child)
     gw = null
 
-    // 4. Corrupt state JSON backup on reboot
     fs.writeFileSync(statePath, '{corrupt-t9-json', 'utf8')
     gw = startGatewayAt(home, 0, targetPort)
     await gw.ready

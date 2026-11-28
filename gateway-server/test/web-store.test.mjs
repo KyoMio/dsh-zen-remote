@@ -978,8 +978,6 @@ describe('ConsoleClient：WebIDL this 接收器（浏览器 Illegal invocation �
         jsonEnvelope(200, { ok: true, data: { authenticated: false, allowSignup: true, maxNetworksPerUser: 3 } }),
       );
     };
-    // Node 的全局 fetch 是 getter-only 属性，普通赋值在 strict mode 下会抛错，
-    // 用 defineProperty 原地替换、finally 按原描述符还原。
     Object.defineProperty(globalThis, 'fetch', {
       value: brandCheckedFetch,
       writable: true,

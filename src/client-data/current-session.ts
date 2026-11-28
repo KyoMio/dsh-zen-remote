@@ -47,9 +47,6 @@ export function parseCurrentSessionStorage(raw: string | null | undefined): Curr
   return { kind: 'unavailable' }
 }
 
-/** Whether one report differs from another — the reporter posts only on a
- * change, so this compares content, never object identity: kind first, then
- * the session id. */
 export function currentSessionReportEquals(a: CurrentSessionReport, b: CurrentSessionReport): boolean {
   if (a.kind !== b.kind) return false
   if (a.kind === 'open' && b.kind === 'open') return a.sessionId === b.sessionId

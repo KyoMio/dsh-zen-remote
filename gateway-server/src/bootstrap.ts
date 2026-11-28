@@ -87,7 +87,6 @@ function resolveLaunchTarget(dataDir: string, baseAppDir: string, baseVersion: s
     }
   }
 
-  // Base image is newer or equal, or hot-update entry is missing: switch back to base
   const needsReset =
     state.activeVersion !== null ||
     state.activeEntry !== null ||
@@ -186,12 +185,10 @@ export async function runBootstrapSupervisor(options: BootstrapSupervisorOptions
       try {
         child.send?.({ type: 'zr-shutdown' });
       } catch {
-        /* ignore */
       }
       try {
         child.kill(sig);
       } catch {
-        /* ignore */
       }
     }
   };
@@ -238,7 +235,6 @@ export async function runBootstrapSupervisor(options: BootstrapSupervisorOptions
             try {
               child.kill('SIGKILL');
             } catch {
-              /* ignore */
             }
           }, verifyTimeoutMs);
           verifyTimer.unref?.();

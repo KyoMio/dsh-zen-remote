@@ -113,7 +113,6 @@ test('createPluginLog survives a logger-free fake context and a method-less logg
   log2.info('no methods')
 })
 
-// -- logLevel threshold (peer-resilience T2) ------------------------------------
 // One threshold gates BOTH sinks: the ring drops below-threshold entries on
 // push, and createPluginLog's three channels only reach the logger when the
 // live-read level allows. warn always survives.

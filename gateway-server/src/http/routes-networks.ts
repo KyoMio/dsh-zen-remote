@@ -1,8 +1,4 @@
 // 虚拟网络与五态成员管理路由（PG-4）。
-//
-// 租户数据隔离：所有接口严格校验 network.ownerId === 当前用户 id——admin 也只
-// 管理自己名下的网络，他人网络一律 404（防枚举），不做「admin 可见全网」。
-//
 // joinUri 拼装：`zr-net://<publicHost>/<networkId>[?tls=0|1]#<joinKey>`，publicHost
 // 优先取 config.publicUrl 的 host:port（反代后的对外可达地址），缺省取请求 Host 头。
 // GC-1b：一律 `zr-net://`，传输方式只在偏离主机默认推断时以 `?tls=0|1` 附加
@@ -210,8 +206,6 @@ async function loadOwnedNetwork(ctx: RouteContext, userId: string, networkId: st
   return network;
 }
 
-// ---------------------------------------------------------------- 网络路由
-
 async function handleListNetworks(ctx: RouteContext): Promise<void> {
   const user = await requireUser(ctx);
   const networks = await ctx.store.listNetworksByOwner(user.id);
@@ -330,8 +324,6 @@ async function handleRotateKey(ctx: RouteContext, params: Record<string, string>
   // 不影响已 authorized 成员：只换入网口令，成员表不动
   sendOk(ctx.res, await networkView(ctx, updated));
 }
-
-// ---------------------------------------------------------------- 成员路由
 
 /** 五态操作公共体：归属校验 → store 状态机 → onMemberChanged 钩子 → 返回迁移后成员 */
 async function handleMemberTransition(

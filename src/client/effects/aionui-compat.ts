@@ -50,8 +50,6 @@ export function installAionuiCompat(ctx: ClientContext): void {
   // whenever the suite hides the column again (collapse chevron / tab
   // close), so a restored-but-unwanted sheet never appears.
   ctx.effect(() => {
-    // Arm on the CURRENT width and re-arm on every width change (see the
-    // explorer marker effect for why).
     const narrow = window.matchMedia('(max-width: 1023px)')
     let cleanup: (() => void) | undefined
     const install = (): void => {
@@ -133,8 +131,6 @@ export function installAionuiCompat(ctx: ClientContext): void {
   // with the Web Animations API each time a column turns visible, then
   // leave the resting state to the stylesheet.
   ctx.effect(() => {
-    // Arm on the CURRENT width and re-arm on every width change (see the
-    // explorer marker effect for why).
     const narrow = window.matchMedia('(max-width: 1023px)')
     let cleanup: (() => void) | undefined
     const install = (): void => {

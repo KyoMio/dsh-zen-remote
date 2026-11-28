@@ -1,18 +1,7 @@
-/* dsh-mobile-pwa · PWA bootstrap (injected into DSH page)
- * Runs on every device (desktop included): registers the service worker
- * (offline cache + notifications) and wires the agent-done push opt-in
- * unconditionally. Touch gestures are the only piece gated by device kind —
- * loaded on everything that isn't explicitly marked "desktop", see below.
- */
 (function () {
   'use strict'
   if (!window.__DSH_PWA__) window.__DSH_PWA__ = {}
 
-  // ---- Copy -----------------------------------------------------------
-  // The gateway resolves the page language (config `lang`, "auto" = the
-  // browser's Accept-Language) and stamps it into __DSH_PWA__ alongside the
-  // VAPID key; navigator.language is the fallback for a page served without
-  // the gateway's injection.
   var LANG = window.__DSH_PWA__.lang === 'en' || window.__DSH_PWA__.lang === 'zh'
     ? window.__DSH_PWA__.lang
     : (String(navigator.language || '').toLowerCase().indexOf('zh') === 0 ? 'zh' : 'en')
@@ -43,7 +32,6 @@
     }
   }[LANG]
 
-  // ---- Register service worker ----------------------------------------
   // Explicit scope: '/' — the script lives at /pwa/sw.js, so its default
   // scope is only /pwa/ and it would never control the app itself (start_url
   // "/"). The gateway sends Service-Worker-Allowed: / with the sw.js
@@ -58,7 +46,6 @@
     })
   }
 
-  // ---- Load touch gestures on every non-desktop device -----------------
   // A paired device defaults to kind "auto" — the gateway never sets
   // data-lan-device for it (see lib/lan-gate-server.cjs), only for an
   // explicit "phone" or "desktop". Gating on the literal "phone" value meant
@@ -73,9 +60,6 @@
     document.head.appendChild(g)
   }
 
-  // ---- Agent-done notification (Web Push) -----------------------------
-  // Subscribes to a gateway push endpoint. The gateway polls DSH event state and
-  // triggers push. Grant & subscribe are opt-in via the button appended below.
   window.__DSH_PWA__.subscribe = function subscribe() {
     if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
       alert(T.unsupported)
@@ -104,7 +88,6 @@
     })
   }
 
-  // VAPID public key arrives base64url-encoded via the injected bootstrap.
   function vapidKeyBytes() {
     var s = String(window.__DSH_PWA__.vapid || '')
     if (!s) return undefined
@@ -121,7 +104,6 @@
       userVisibleOnly: true,
       applicationServerKey: vapidKeyBytes()
     }).then(function (sub) {
-      // Notify the gateway so it can route push to this subscription.
       return fetch('/pwa/push/subscribe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -130,7 +112,6 @@
     })
   }
 
-  // ---- Push opt-in ------------------------------------------------------
   // Deliberately NOT gated on device kind: a device left at the default
   // "auto" carries no data-lan-device attribute, and desktop browsers do
   // Web Push too. Gating this on isPhone silently disabled push for every
@@ -151,9 +132,6 @@
     })
   }
 
-  // Permission already granted: make sure the gateway actually holds this
-  // device's subscription (it may have been lost to a state reset, or the
-  // original POST may have failed). No prompt is shown — none is needed.
   function resyncPush() {
     if (!pushSupported || window.Notification.permission !== 'granted') return
     navigator.serviceWorker.ready.then(function (reg) {
@@ -183,7 +161,6 @@
   var BTN_OFF = '<button data-act="off" style="flex:1;background:#2a2f3a;color:#9aa3b2;border:0;border-radius:9px;padding:9px 0">' + T.off + '</button>'
   var BTN_CLOSE = '<button data-act="off" style="flex:1;background:#2a2f3a;color:#9aa3b2;border:0;border-radius:9px;padding:9px 0">' + T.close + '</button>'
 
-  // Callable by hand at any time: window.__DSH_PWA__.askPush()
   window.__DSH_PWA__.askPush = function askPush(manual) {
     var old = document.getElementById('dsh-pwa-notif-hint')
     if (old) old.remove()
@@ -232,4 +209,3 @@
     }
   }
 })()
-

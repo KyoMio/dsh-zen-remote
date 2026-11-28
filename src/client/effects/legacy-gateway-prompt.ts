@@ -122,7 +122,6 @@ function writeStorageFlag(store: StorageLike | null | undefined, key: string): v
   try {
     store?.setItem(key, '1')
   } catch {
-    /* ignore storage quota / private mode */
   }
 }
 
@@ -159,7 +158,6 @@ export function mountLegacyGatewayUpgradePrompt(
         try {
           mountedDialog.remove()
         } catch {
-          /* ignore */
         }
         mountedDialog = undefined
       }
@@ -167,7 +165,6 @@ export function mountLegacyGatewayUpgradePrompt(
         try {
           mountedStyle.remove()
         } catch {
-          /* ignore */
         }
         mountedStyle = undefined
       }
@@ -318,7 +315,6 @@ export function mountLegacyGatewayUpgradePrompt(
         }
         showModalForView(view)
       } catch {
-        /* non-blocking: ignore transient status probe failures */
       }
     }
 

@@ -267,8 +267,6 @@ test('keepalive stays open when server sends application frames without pong', a
   assert.equal(client.state, 'open');
 });
 
-// -- engine WS authentication deadline & welcome/challenge ordering (from peer-auth-timeout) --
-
 async function authEventually(predicate) {
   for (let i = 0; i < 100; i++) {
     if (predicate()) return;

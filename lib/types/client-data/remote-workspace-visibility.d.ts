@@ -1,16 +1,3 @@
-/**
- * Pure visibility predicate for remote workspaces in sidebars (desktop tree
- * and mobile workspace-switcher sheet).
- *
- * Why UI-layer filtering instead of dropping rows from `workspace/follow`:
- * 1. New Session workspace pickers (`conversation.hero.workspace` and
- *    `MobileHome` `new-session` sheet) read directly from `ctx.workspaces.items`,
- *    so empty remote workspaces MUST remain in `ClientWorkspaceModel`.
- * 2. `ClientWorkspaceModel.removedIds` is an append-only blacklist for the
- *    page lifetime — emitting a `remove` frame for an empty workspace would
- *    permanently block future sessions created in that workspace from entering
- *    the sidebar until a full reload.
- */
 /** DOM attribute stamped onto hidden remote workspace treeitems in the sidebar. */
 export declare const REMOTE_HIDDEN_WORKSPACE_ATTR = "data-zr-hidden-ws";
 /** Structural subset of one Workspace entry needed for visibility checks. */

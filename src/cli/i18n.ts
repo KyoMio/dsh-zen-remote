@@ -14,12 +14,10 @@
 export type CliLang = 'zh' | 'en'
 
 export type CliTranslator = ((key: string, params?: Record<string, string | number>) => string) & {
-  /** The language's raw table, for tests and for key inventory checks. */
   readonly keys: Readonly<Record<string, string>>
 }
 
 const ZH: Readonly<Record<string, string>> = {
-  // ---- help -----------------------------------------------------------------
   'help.title': 'dsh-zen-remote —— DeepSeek Harness 远程接入命令行',
   'help.usage': '用法：dsh-zen-remote <命令> [参数]',
   'help.description': '无需打开浏览器即可完成远程接入配置、设备配对与连接管理。',
@@ -58,7 +56,6 @@ const ZH: Readonly<Record<string, string>> = {
   'help.option.all': '--all  作用于全部（设备 / host 连接）',
   'help.footer': '提示：不带命令运行即显示本帮助；详见 docs/remote-access.md。',
 
-  // ---- common -----------------------------------------------------------------
   'common.yes': '是',
   'common.no': '否',
   'common.done': '完成',
@@ -66,7 +63,6 @@ const ZH: Readonly<Record<string, string>> = {
   'common.retry': '重试',
   'common.back': '返回',
 
-  // ---- errors & gates -----------------------------------------------------------
   'err.unknownCommand': '未知命令：{command}。运行 dsh-zen-remote --help 查看全部命令。',
   'err.role.invalid': '未知角色：{value}（可选 host、client 或 peer）。',
   'err.roleGate.hostRequired': '此命令需要 host 角色，当前角色是 {role}。请先用 setup 切换角色。',
@@ -80,7 +76,6 @@ const ZH: Readonly<Record<string, string>> = {
   'err.protocolVersion': '本机 DSH 插件的 CLI 协议版本（{found}）与本 CLI（{expected}）不一致：请升级 dsh-zen-remote 插件或 CLI。',
   'err.notRunning': '未检测到运行中的 DSH 插件：请先启动 DSH（可尝试 dsh --profile {profile} web）再运行本命令。',
 
-  // ---- profile install -----------------------------------------------------------
   'install.scanning': '正在扫描 <DSH_HOME>/profiles 下的候选 profile …',
   'install.installed': '已安装插件的 profile：{profiles}',
   'install.noneInstalled': '尚未在任何 profile 安装 dsh-zen-remote。',
@@ -90,7 +85,6 @@ const ZH: Readonly<Record<string, string>> = {
   'install.failed': '为 {profile} 安装失败（退出码 {code}）。请手动执行：{command}',
   'install.done': '安装完成：{profiles}',
 
-  // ---- daemon launch --------------------------------------------------------------
   'launch.found': '检测到运行中的 DSH（角色 {role}，{socketPath}）。',
   'launch.probing': '未发现运行中的 DSH，尝试拉起系统守护 / 应用 …',
   'launch.linuxUserUnit': '发现 systemd 用户单元 {unit}，正在启动 …',
@@ -101,7 +95,6 @@ const ZH: Readonly<Record<string, string>> = {
   'launch.timeout': '等待 DSH 启动超时（{seconds} 秒）。请确认 DSH 正常启动后重试。',
   'launch.manual': '无法自动拉起 DSH，请手动启动后重试，例如：\n  dsh --profile {profile} web\n或配置一个 systemd 用户单元（~/.config/systemd/user/dsh-web.service）：\n  [Unit]\n  Description=DeepSeek Harness\n  [Service]\n  ExecStart=dsh --profile {profile} web\n  [Install]\n  WantedBy=default.target\n（macOS 可直接打开 DeepSeek Harness 应用；Windows 请在终端运行 dsh 命令。）',
 
-  // ---- prompts（默认 readline 交互的脚手架文案）-----------------------------------
   'prompt.defaultLabel': '默认',
   'prompt.selectOne': '输入序号 [1-{max}]（回车 = {default}）：',
   'prompt.multiInputPlain': '输入序号（逗号/空格分隔，回车确认默认）：',
@@ -113,7 +106,6 @@ const ZH: Readonly<Record<string, string>> = {
   'prompt.confirmY': '[Y/n]',
   'prompt.confirmN': '[y/N]',
 
-  // ---- status ----------------------------------------------------------------------
   'status.role.host': 'host（作为服务端：供手机 / 其他电脑接入）',
   'status.role.client': 'client（连接远端 host）',
   'status.role.peer': 'peer（节点端）',
@@ -153,7 +145,6 @@ const ZH: Readonly<Record<string, string>> = {
   'status.profile': 'profile：{profile}',
   'status.debugWritten': '诊断报告已写出：{path}',
 
-  // ---- setup wizard ------------------------------------------------------------------
   'setup.roleQuestion': '选择本机运行角色：',
   'setup.roleHost': 'host —— 作为服务端运行（开放手机 / 其他电脑连入）',
   'setup.roleClient': 'client —— 作为客户端运行（连接远端 host）',
@@ -204,7 +195,6 @@ const ZH: Readonly<Record<string, string>> = {
   'setup.summary.hint': '提示：dsh-zen-remote status 查看状态；host device pair / client pair 管理配对。',
   'err.internal': '命令执行失败：{error}',
 
-  // ---- client role ---------------------------------------------------------------------
   'client.prompt.hostUrl': '远端 host 地址（如 http://10.0.0.2:3080 或 https://tea.example.com）：',
   'client.prompt.code': '8 位桌面配对码：',
   'client.prompt.name': '本机显示名（默认 {default}）：',
@@ -242,7 +232,6 @@ const ZH: Readonly<Record<string, string>> = {
   'client.lightSync': '会话与插件同步 ✓ —— {state}',
   'client.addAnother': '是否继续添加下一台 host？',
 
-  // ---- peer role（节点端） ----------------------------------------------------------------
   'peer.prompt.invite': '邀请链接或中继网关地址（zr-net://… 或 http(s)://主机:端口）：',
   'peer.join.promptEmail': '网关登录邮箱：',
   'peer.join.promptPassword': '网关登录密码：',
@@ -275,8 +264,6 @@ const ZH: Readonly<Record<string, string>> = {
   'peer.join.aborted': '已中断等待：入网申请已提交，本机未离开网络；可稍后用 dsh-zen-remote peer status 查看进展。',
   'peer.join.submitted': '已提交加入申请（--no-wait，未等待就绪）：可稍后用 dsh-zen-remote peer status 查看进展。',
   'peer.join.failed': '加入失败：{reason}',
-  // PC-14b：成员同步行的措辞（照 PC-14a 的 sync 事实说话，ready 只是握手
-  // 许可，绝不声称任何会话数据已同步完成）。
   'peer.sync.ready': '设备就绪，可开始同步',
   'peer.sync.partial': '已向 {ready}/{total} 台已挂载设备完成握手',
   'peer.sync.gatewayHold': '等待网关接入完成',
@@ -327,7 +314,6 @@ const ZH: Readonly<Record<string, string>> = {
   'peer.leave.confirm': '确定离开当前虚拟网络？（本机将断开与网内其他设备的会话互通）',
   'peer.leave.failed': '离开请求失败。',
 
-  // ---- host role -----------------------------------------------------------------------
   'host.device.pairTitle': 'host 设备配对',
   'host.device.prompt.role': '选择要配对的设备类型：',
   'host.device.role.web': 'web —— 手机 / 浏览器 Web 应用端',
@@ -410,7 +396,6 @@ const ZH: Readonly<Record<string, string>> = {
 }
 
 const EN: Readonly<Record<string, string>> = {
-  // ---- help -----------------------------------------------------------------
   'help.title': 'dsh-zen-remote — DeepSeek Harness remote access command line',
   'help.usage': 'Usage: dsh-zen-remote <command> [options]',
   'help.description': 'Configure remote access, pair devices and manage connections without opening the web UI.',
@@ -449,7 +434,6 @@ const EN: Readonly<Record<string, string>> = {
   'help.option.all': '--all  apply to everything (devices / host connections)',
   'help.footer': 'Hint: running without a command shows this help; see docs/remote-access.md.',
 
-  // ---- common -----------------------------------------------------------------
   'common.yes': 'yes',
   'common.no': 'no',
   'common.done': 'done',
@@ -457,7 +441,6 @@ const EN: Readonly<Record<string, string>> = {
   'common.retry': 'retry',
   'common.back': 'back',
 
-  // ---- errors & gates -----------------------------------------------------------
   'err.unknownCommand': 'Unknown command: {command}. Run dsh-zen-remote --help for the command list.',
   'err.role.invalid': 'Unknown role: {value} (host, client or peer).',
   'err.roleGate.hostRequired': 'This command requires the host role; the current role is {role}. Switch roles with setup first.',
@@ -471,7 +454,6 @@ const EN: Readonly<Record<string, string>> = {
   'err.protocolVersion': 'The local DSH plugin speaks CLI protocol {found} but this CLI speaks {expected}: upgrade the dsh-zen-remote plugin or the CLI.',
   'err.notRunning': 'No running DSH plugin found: start DSH first (try dsh --profile {profile} web), then run this command again.',
 
-  // ---- profile install -----------------------------------------------------------
   'install.scanning': 'Scanning candidate profiles under <DSH_HOME>/profiles …',
   'install.installed': 'Profiles with the plugin installed: {profiles}',
   'install.noneInstalled': 'dsh-zen-remote is not installed in any profile yet.',
@@ -481,7 +463,6 @@ const EN: Readonly<Record<string, string>> = {
   'install.failed': 'Installing into {profile} failed (exit code {code}). Run it manually: {command}',
   'install.done': 'Installed into: {profiles}',
 
-  // ---- daemon launch --------------------------------------------------------------
   'launch.found': 'Found a running DSH (role {role}, {socketPath}).',
   'launch.probing': 'No running DSH found — trying the system daemon or app …',
   'launch.linuxUserUnit': 'Found the systemd user unit {unit} — starting it …',
@@ -492,7 +473,6 @@ const EN: Readonly<Record<string, string>> = {
   'launch.timeout': 'Timed out waiting for DSH ({seconds}s). Make sure DSH started, then retry.',
   'launch.manual': 'Could not launch DSH automatically. Start it manually, e.g.:\n  dsh --profile {profile} web\nor create a systemd user unit (~/.config/systemd/user/dsh-web.service):\n  [Unit]\n  Description=DeepSeek Harness\n  [Service]\n  ExecStart=dsh --profile {profile} web\n  [Install]\n  WantedBy=default.target\n(On macOS simply open the DeepSeek Harness app; on Windows run the dsh command in a terminal.)',
 
-  // ---- prompts -----------------------------------------------------------------
   'prompt.defaultLabel': 'default',
   'prompt.selectOne': 'Pick 1-{max} (Enter = {default}): ',
   'prompt.multiInputPlain': 'Pick numbers (comma/space separated; Enter accepts the default): ',
@@ -504,7 +484,6 @@ const EN: Readonly<Record<string, string>> = {
   'prompt.confirmY': '[Y/n]',
   'prompt.confirmN': '[y/N]',
 
-  // ---- status ----------------------------------------------------------------------
   'status.role.host': 'host (serves other machines: phones / computers connect in)',
   'status.role.client': 'client (connects out to a remote host)',
   'status.role.peer': 'peer (peer node)',
@@ -544,7 +523,6 @@ const EN: Readonly<Record<string, string>> = {
   'status.profile': 'profile: {profile}',
   'status.debugWritten': 'Debug report written: {path}',
 
-  // ---- setup wizard ------------------------------------------------------------------
   'setup.roleQuestion': 'Choose this machine\'s role:',
   'setup.roleHost': 'host — serve other machines (phones / computers connect in)',
   'setup.roleClient': 'client — connect out to a remote host',
@@ -595,7 +573,6 @@ const EN: Readonly<Record<string, string>> = {
   'setup.summary.hint': 'Hint: run dsh-zen-remote status to inspect; pair with host device pair / client pair.',
   'err.internal': 'The command failed: {error}',
 
-  // ---- client role ---------------------------------------------------------------------
   'client.prompt.hostUrl': 'Remote host address (e.g. http://10.0.0.2:3080 or https://tea.example.com): ',
   'client.prompt.code': 'The 8-digit desktop pairing code: ',
   'client.prompt.name': 'This machine\'s display name (default {default}): ',
@@ -633,7 +610,6 @@ const EN: Readonly<Record<string, string>> = {
   'client.lightSync': 'Sessions and plugin sync ✓ — {state}',
   'client.addAnother': 'Add another host?',
 
-  // ---- peer role (peer node) ----------------------------------------------------------------
   'peer.prompt.invite': 'Invite link or relay gateway URL (zr-net://… or http(s)://host:port): ',
   'peer.join.promptEmail': 'Gateway account email: ',
   'peer.join.promptPassword': 'Gateway account password: ',
@@ -722,7 +698,6 @@ const EN: Readonly<Record<string, string>> = {
   'peer.leave.confirm': 'Leave the current virtual network? (this machine will disconnect from the other members)',
   'peer.leave.failed': 'The leave request failed.',
 
-  // ---- host role -----------------------------------------------------------------------
   'host.device.pairTitle': 'host device pairing',
   'host.device.prompt.role': 'Choose the kind of device to pair:',
   'host.device.role.web': 'web — a phone / browser web app',

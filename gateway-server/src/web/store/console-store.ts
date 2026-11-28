@@ -18,8 +18,6 @@
 // GC-5/GC-6a/GC-6b 的认证自助与管理 API 客户端方法。登出、401 或切出管理页
 // 必须彻底清理管理员敏感切片（clearedAdminSlices / clearAdminSlices）。
 
-// ---------------------------------------------------------------- 数据形态（镜像服务端）
-
 import type { Locale, LocaleKey } from '../i18n/locales.js';
 
 export type UserRole = 'admin' | 'user';
@@ -145,8 +143,6 @@ export interface AdminUserRow {
   monthlyRelayBytes: number;
   monthlyRelayQuotaBytes: number | null;
 }
-
-// ---------------------------------------------------------------- GC-7b：公开策略 / 配额 / 管理 API 形态（镜像 GC-5/GC-6a/GC-6b 后端）
 
 /**
  * 公开策略段（镜像 auth.ts AuthPublicPolicy）：匿名与登录态的 /auth/me、
@@ -718,8 +714,6 @@ export interface UpdateAdminUserPatch {
   emailVerified?: boolean;
 }
 
-// ---------------------------------------------------------------- UI 本地交互状态
-
 /**
  * 弹窗、下拉菜单、行内二次确认、正在输入的表单草稿——全部放在这里，
  * SSE 合并保证这个切片引用不变，实时推送永远冲不掉交互状态。
@@ -741,8 +735,6 @@ export interface UiLocalState {
   draftNetworkName: string;
 }
 
-// ---------------------------------------------------------------- GC-7b：管理切片的加载/错误态
-
 /** 带独立加载态的五张管理切片 */
 export type AdminSliceKey = 'runtime' | 'settings' | 'groups' | 'users' | 'tls';
 
@@ -754,8 +746,6 @@ function withRecordEntry<V>(record: Record<AdminSliceKey, V>, key: AdminSliceKey
   next[key] = value;
   return next;
 }
-
-// ---------------------------------------------------------------- 状态切片
 
 export interface ConsoleState {
   /** 启动期 /auth/me 未回来前是 loading */
@@ -813,8 +803,6 @@ export function createInitialState(): ConsoleState {
     },
   };
 }
-
-// ---------------------------------------------------------------- 纯函数状态迁移
 
 /** 登录/注册成功：写入 session 与 meta */
 export function applySession(state: ConsoleState, user: PublicUser, meta: SessionMeta): ConsoleState {
@@ -986,8 +974,6 @@ export function topologyMembershipKey(snapshot: TopologySnapshot): string {
 export function patchUiState(state: ConsoleState, patch: Partial<UiLocalState>): ConsoleState {
   return { ...state, ui: { ...state.ui, ...patch } };
 }
-
-// ---------------------------------------------------------------- PC-20：顶栏计数派生（SSE 事实 → 既有字段口径）
 
 /** 顶栏/切换菜单的设备计数三元组（与 REST NetworkView 的同名字段同口径） */
 export interface NetworkDeviceCounts {
@@ -1197,8 +1183,6 @@ export class ConsoleStore {
   };
 }
 
-// ---------------------------------------------------------------- PC-20：管理页 3 秒刷新循环（固定节拍、在途取消、过期作废）
-
 /** 定时器注入面：固定节拍用原生 interval 语义，浏览器用全局 setInterval，测试用假件 */
 export interface RefreshTimers {
   /** setInterval 语义：每 ms 调一次 handler，返回可取消句柄 */
@@ -1293,8 +1277,6 @@ export class ManagedRefreshCycle {
     }
   }
 }
-
-// ---------------------------------------------------------------- REST + SSE 客户端
 
 /** 统一的业务错误：status 是 HTTP 状态码，code 是服务端错误码（INVALID_CREDENTIALS 等） */
 export class ConsoleApiError extends Error {
@@ -1418,8 +1400,6 @@ export class ConsoleClient {
     return unwrapEnvelope(payload, res.status) as T;
   }
 
-  // ---- 认证
-
   async fetchMe(): Promise<MeResult> {
     return this.request<MeResult>('GET', '/api/v1/auth/me');
   }
@@ -1492,8 +1472,6 @@ export class ConsoleClient {
     });
   }
 
-  // ---- 网络与成员
-
   async listNetworks(): Promise<NetworkView[]> {
     return this.request('GET', '/api/v1/networks');
   }
@@ -1536,8 +1514,6 @@ export class ConsoleClient {
       throw err;
     }
   }
-
-  // ---- 网关管理（admin）
 
   // GC-6b 起该端点返回完整脱敏视图（含 smtp 与 adminApiKey）；旧方法名保留，
   // 返回类型随之对齐真实接口（AdminSettingsData 是旧 SystemSettings 四键的超集）。
@@ -1676,8 +1652,6 @@ export class ConsoleClient {
   async dismissUpdateRollback(): Promise<AdminUpdateView> {
     return this.request('POST', '/api/v1/admin/update/dismiss-rollback');
   }
-
-  // ---- SSE
 
   /**
    * 订阅某网络的实时快照流。snapshot（首推）与 topology-updated（增量推送）

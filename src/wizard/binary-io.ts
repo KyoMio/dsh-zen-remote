@@ -70,15 +70,10 @@ const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/i
 /** Generous ceiling on one download; a mirror gone wrong must not be able
  * to fill the disk. Both real binaries sit far below 200 MB. */
 const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
-/** Connection / response-headers timeout before a mirror is skipped. */
 const CONNECT_TIMEOUT_MS = 10_000
-/** Maximum idle gap between body chunks before a stalled mirror is aborted. */
 const STALL_TIMEOUT_MS = 15_000
 
-/** ELF: `\x7fELF`. */
 const ELF_MAGIC = Buffer.from([0x7f, 0x45, 0x4c, 0x46])
-/** Mach-O 32 big-endian, Mach-O 64 big-endian, Mach-O 64 little-endian —
- * the three shapes Apple toolchains emit for this codebase's targets. */
 const MACH_O_MAGICS = [
   Buffer.from([0xfe, 0xed, 0xfa, 0xce]),
   Buffer.from([0xfe, 0xed, 0xfa, 0xcf]),
@@ -91,7 +86,6 @@ function looksLikeUnixImage(head: Buffer): boolean {
   return ELF_MAGIC.equals(head) || MACH_O_MAGICS.some((magic) => magic.equals(head))
 }
 
-/** The first four bytes of a file (fewer when the file is shorter). */
 function headBytes(path: string): Buffer {
   const head = Buffer.alloc(4)
   const fd = openSync(path, 'r')
@@ -130,7 +124,6 @@ export class BinaryDownloadError extends Error {
   }
 }
 
-/** Whether `path` exists and is executable (the "already installed" test). */
 function isExecutableFile(path: string): boolean {
   try {
     if (!statSync(path).isFile()) return false
@@ -151,8 +144,6 @@ export function binaryPath(dshHome: string, tool: IngressBinary, platform: Binar
   return isExecutableFile(path) ? path : undefined
 }
 
-/** Progress callback: bytes on disk so far, and the declared total when the
- * server sent one. */
 export type DownloadProgress = (received: number, total: number | null) => void
 
 export interface DownloadBinaryOptions {
@@ -163,14 +154,9 @@ export interface DownloadBinaryOptions {
    * (`binaryUrls` / `caddyDownload` / `cloudflaredDownload`), NOT guessed
    * from the URL shape. Default `'none'`: a bare executable. */
   archive?: BinaryArchive
-  /** Optional expected lowercase 64-hex SHA-256 digest of the raw downloaded payload. */
   expectedSha256?: string
 }
 
-/**
- * Query GitHub Releases API directly for an official asset's `sha256:...` digest.
- * Returns lowercase 64-hex SHA-256 on success, or `undefined` on any network/API/shape miss.
- */
 export async function resolveOfficialAssetSha256(
   releaseApiUrl: string,
   assetName: string,
@@ -246,7 +232,6 @@ async function streamToFile(
   }
 }
 
-/** Size bytes of a ustar header's octal size field, 0 when unparsable. */
 function tarEntrySize(header: Buffer): number {
   const raw = header.subarray(124, 136).toString('ascii').replace(/[\0 ]+$/g, '').trim()
   const size = parseInt(raw === '' ? '0' : raw, 8)
@@ -280,7 +265,6 @@ function chmodExec(path: string): void {
   try {
     chmodSync(path, 0o755)
   } catch {
-    // Windows: no executable bit — the extension does that job.
   }
 }
 
@@ -338,9 +322,6 @@ export async function downloadBinary(
     )
   }
   if (archive === 'zip') {
-    // Refused BEFORE any network traffic: there is no zip reader in this
-    // codebase yet (GW-fix-1/H1 item 3), and half-supporting the format
-    // would only install a zip's bytes as an image.
     throw new BinaryDownloadError(
       tool,
       url,
@@ -369,10 +350,6 @@ export async function downloadBinary(
     ? (received) => options.onProgress?.(received, total)
     : undefined
   if (archive === 'tgz') {
-    // Archive (or auto-detected bare binary if an upstream endpoint serves a
-    // raw ELF/Mach-O image despite tgz metadata): land the bytes in a sibling,
-    // verify SHA-256 if provided, then either install directly when the payload
-    // already starts with a unix image magic or gunzip + extract the tar entry.
     const tgzPath = `${installPath}.download.tgz`
     try {
       const actualSha256 = await streamToFile(
@@ -409,7 +386,6 @@ export async function downloadBinary(
     }
     return installPath
   }
-  // Bare executable: stream to the .part, verify SHA-256 if provided, gate the magic, then rename.
   const partPath = `${installPath}.part`
   try {
     const actualSha256 = await streamToFile(
@@ -440,9 +416,7 @@ export async function downloadBinary(
 }
 
 export interface EnsureBinaryOptions extends DownloadBinaryOptions {
-  /** Force the platform mapping (tests); defaults to this process's. */
   platform?: BinaryPlatform
-  /** Override CN mirror preference (tests); defaults to {@link detectCnNetwork}. */
   preferCnMirror?: boolean
 }
 
@@ -465,7 +439,7 @@ export async function detectCnNetwork(fetchImpl: typeof fetch = fetch): Promise<
       cachedCnNetwork = true
       return true
     }
-  } catch { /* ignore */ }
+  } catch {}
   const envLang = `${process.env.LANG ?? ''} ${process.env.LC_ALL ?? ''}`
   if (/zh_CN/i.test(envLang)) {
     cachedCnNetwork = true
@@ -485,7 +459,6 @@ export async function detectCnNetwork(fetchImpl: typeof fetch = fetch): Promise<
       return false
     }
   } catch {
-    // ignore trace timeout
   }
   cachedCnNetwork = false
   return false

@@ -40,8 +40,6 @@ const snapshot = (value) => {
   return walk(JSON.parse(JSON.stringify(value)))
 }
 
-// -- workspace/follow -------------------------------------------------------------
-
 const WORKSPACE = (id, sessionIds) => ({
   workspaceId: id,
   path: `/tmp/${id}`,
@@ -104,8 +102,6 @@ test('filterWorkspaceFrame: unknown or malformed frames are dropped', () => {
   }
 })
 
-// -- session/control ----------------------------------------------------------------
-
 test('filterControlFrame: baseline keeps only accessible keys of the projections map', () => {
   const frame = {
     type: 'baseline',
@@ -148,8 +144,6 @@ test('filterControlFrame: unknown or malformed frames are dropped', () => {
   })
 })
 
-// -- session/list -----------------------------------------------------------------
-
 test('filterSessionListResult: items narrow, every other field rides along', () => {
   const result = {
     items: [{ sessionId: 'S-shared', running: false }, { sessionId: 'S-secret', running: true }, { broken: true }],
@@ -191,8 +185,6 @@ test('filterSessionListResult: a parentSessionId naming an inaccessible session 
   assert.equal(out.items[1].parentSessionId, 'S-shared')
 })
 
-// -- job/list (4b: ownerless jobs are server-side only) -----------------------------
-
 test('filterJobListFrame: rows keep only jobs owned by the claimed session', () => {
   const mine = { id: 'j1', owner: 'S-shared', status: 'running', startedAt: 1, output: { total: 0, earliest: 0 } }
   const foreign = { id: 'j2', owner: 'S-other', status: 'running', startedAt: 1, output: { total: 0, earliest: 0 } }
@@ -232,8 +224,6 @@ test('filterJobListFrame: unknown frames are dropped, malformed jobs filter to e
   assert.deepEqual(filterJobListFrame({ type: 'rows' }, 'S'), { type: 'rows', jobs: [] })
   assert.deepEqual(filterJobListFrame({ type: 'rows', jobs: 'all-of-them' }, 'S'), { type: 'rows', jobs: [] })
 })
-
-// -- WorkspaceFollowState (share-change synthesis) -----------------------------------
 
 test('WorkspaceFollowState: maintains unfiltered state and synthesizes shape-exact frames', () => {
   const state = createWorkspaceFollowState()

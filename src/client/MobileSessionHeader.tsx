@@ -22,7 +22,6 @@ import type { SidebarTarget } from './sidebar-panels.ts'
  * Drawn on the same 16-box with the same stroke so the activity chip
  * reads as part of the header icon family.
  */
-/** Three linked nodes — a parent delegating to children. */
 function IconSubagentGlyph({ size = 14 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -34,7 +33,6 @@ function IconSubagentGlyph({ size = 14 }: { size?: number }) {
   )
 }
 
-/** A clock face — work still ticking in the background. */
 function IconTaskGlyph({ size = 14 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
@@ -44,11 +42,6 @@ function IconTaskGlyph({ size = 14 }: { size?: number }) {
   )
 }
 
-/**
- * What the status dot says. `running` pulses blue, `done` is a steady green,
- * `warning` covers a job that ended on request or failed — showing that as
- * "done" green would call a failure a success.
- */
 type ActivityState = 'running' | 'done' | 'warning'
 
 /**
@@ -83,16 +76,13 @@ const HEADER = '[data-phase] header'
 const SUBAGENT_TRIGGER = `${HEADER} button[class$="_trigger"][aria-haspopup="tree"]`
 const JOBS_TRIGGER = `${HEADER} button[class$="_trigger"]:not([aria-haspopup])`
 
-/** One glanceable group: icon + count + state dot; opens the official popover. */
 function ActivityPill(
   { kind, count, state, label, trigger, onFallback, Icon }: {
     kind: string
     count: number
     state: ActivityState
     label: string
-    /** CSS selector for the official trigger this pill stands in for. */
     trigger: string
-    /** Used when the official entry is absent — never leave a tap dead. */
     onFallback: () => void
     Icon: (props: { size?: number }) => ReactElement
   },
@@ -121,40 +111,20 @@ function ActivityPill(
   )
 }
 
-/** Full props for the session header's back button + view-switch row. */
 export type MobileHeaderActionsProps =
   & PropsRuntime<'conversation.session.header.actions'>
   & PropsLocale<typeof NS>
   & {
-    /**
-     * Job-roster hook, bound from the `jobs` service through the renderer's
-     * inject face. Always present: the binding substitutes a fixed empty
-     * source when the service is absent (see index.tsx activityInject), so
-     * this hook is called on every render and the hook count never varies.
-     */
     useJobs: UseJobs
-    /** Keeps the session's job roster stream open while mounted (empty no-op without the service). */
     watchRows: (sessionId: SessionId) => () => void
   }
 
-/** One tab read off the official (now visually hidden) Chat/Trajectory tablist. */
 export interface ViewTabInfo {
   label: string
   active: boolean
   el: HTMLButtonElement
 }
 
-/**
- * Reads the official session-header tablist by role/aria only (no hashed
- * classes) — the plan's one sanctioned official-DOM read: ChatStore's view
- * selection has no public setter (design doc Appendix C), so switching
- * views means clicking the official tab button ourselves.
- *
- * Exported: effects/gestures.ts (S6) reuses this exact read for the
- * content-area swipe gesture instead of re-querying the tablist a second
- * way — it runs outside React (a document-level touch listener), so it
- * needs the plain function, not the {@link useViewTabs} hook below.
- */
 export function readViewTabs(): ViewTabInfo[] {
   const list = document.querySelector('header [role="tablist"]')
   if (list === null) return []
@@ -165,18 +135,6 @@ export function readViewTabs(): ViewTabInfo[] {
   }))
 }
 
-/**
- * Live view-tab mirror. The tablist mounts/unmounts with the session header
- * and its `aria-selected` flips on every view switch (ours or the suite's
- * own), so a MutationObserver — not a one-time read — keeps the mirror
- * current. Scoped to `document.body` like the existing aionui-compat
- * effects (styles/aionui-compat.ts): the tablist itself may not exist yet
- * at mount time.
- *
- * Exported: MobileSessionInfo.tsx (S4) reuses this exact hook for the info
- * sheet's Chat/Trajectory segmented control instead of re-reading the
- * tablist a second way.
- */
 export function useViewTabs(): ViewTabInfo[] {
   const [tabs, setTabs] = useState<ViewTabInfo[]>(() => [])
   useEffect(() => {
@@ -194,13 +152,6 @@ export function useViewTabs(): ViewTabInfo[] {
   return tabs
 }
 
-/**
- * Session header, left lane: the back button (returns the phone page stack
- * to the session list) plus the "current view + dots" row that mirrors the
- * hidden official tablist. Both render unconditionally; CSS
- * (styles/header.css.ts) keeps them hidden at >= 768px so the tablet drawer
- * and the desktop layout stay exactly as they were.
- */
 export function MobileHeaderActions({
   sessionId,
   useSessions,
@@ -229,7 +180,6 @@ export function MobileHeaderActions({
   useEffect(() => watchRows(sessionId), [sessionId, watchRows])
   const subagents = useSessions((s) => s.projectionsBySession[sessionId]?.values.subagentCatalog) ?? []
   const jobs = useJobs((s) => s.rows[sessionId]) ?? []
-  /* Running派生式与官方 SubagentHeaderLineage 一致：状态表优先，目录行兜底。 */
   const statuses = useSessionStatus((m) => m)
   const byId = useSessions((s) => s.byId)
   const runningOf = (id: SessionId): boolean | undefined =>
@@ -240,8 +190,6 @@ export function MobileHeaderActions({
   const subagentState: ActivityState = subagentRunning ? 'running' : 'done'
   const jobState: ActivityState = jobRunning ? 'running' : jobBad ? 'warning' : 'done'
   const hasActivity = subagents.length > 0 || jobs.length > 0
-  /* Only reached when the official entry is missing entirely — the info
-     card still carries both counts, so the tap explains something. */
   const openInfoCard = (): void => { window.dispatchEvent(new CustomEvent(SESSION_INFO_EVENT)) }
 
   return (
@@ -271,9 +219,6 @@ export function MobileHeaderActions({
         </button>
       )}
       {hasActivity && (
-        /* A sibling of the view-switch button, not a child: that button
-           spans the whole row, so nesting this would make every tap on the
-           chip also switch views. */
         <div data-mobile-nav="header-activity">
           <ActivityPill
             kind="subagent"
@@ -299,7 +244,6 @@ export function MobileHeaderActions({
   )
 }
 
-/** Full props for the session header's right-edge utility buttons. */
 export type MobileHeaderUtilitiesProps =
   & PropsRuntime<'conversation.session.header.utilities'>
   & PropsLocale<typeof NS>

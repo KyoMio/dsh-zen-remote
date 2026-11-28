@@ -61,9 +61,7 @@
  * `API_REMOTE_FORWARDED_EVENTS` (event name + mode, sorted), resolved through
  * the same anchors — unresolvable means unavailable.
  */
-/** The value a group carries when its fingerprint could not be computed. */
 export declare const FINGERPRINT_UNAVAILABLE = "unavailable";
-/** Group name of the forwarded-events fingerprint (no generated definitions). */
 export declare const EVENTS_GROUP = "events";
 /**
  * The interface groups the relay actually exercises, mapped to the DSH
@@ -84,7 +82,6 @@ export interface FingerprintContext {
         get(name: string): unknown;
     };
 }
-/** Injectable knobs — the resolution anchors, for tests. */
 export interface FingerprintOptions {
     /**
      * Package-resolution anchors, HIGHEST priority first. Each anchor seeds a
@@ -97,11 +94,8 @@ export interface FingerprintOptions {
      */
     anchors?: readonly string[];
 }
-/** The group-by-group comparison result the relay client stores. */
 export interface RelayCompatVerdict {
-    /** Groups whose fingerprints match exactly. */
     identical: string[];
-    /** Groups whose fingerprints differ — the yellow-hint material. */
     different: string[];
     /** Groups at least one end could not compute — or whose values came out
      * of different normalization tiers and are therefore not comparable.

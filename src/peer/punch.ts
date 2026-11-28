@@ -54,18 +54,14 @@ import type { ParsedPeerHandshakeEnvelope, PeerEphemeralKeyPair, PeerIdentityKey
 import { PeerFrameType, decodeFrameHeader, packEncryptedFrame, unpackEncryptedFrame } from './wire.js'
 import type { PeerFrameHeader } from './wire.js'
 
-// -- shared hex/endpoint plumbing --------------------------------------------------
-
 const NODE_ID_PATTERN = /^[0-9a-f]{8}$/
 const NETWORK_ID_PATTERN = /^[0-9a-fA-F]{16}$/
 const HEX64 = /^[0-9a-fA-F]{64}$/
 const MAX_PUNCH_CANDIDATES = 16
 const FAST_PROBE_COOLDOWN_MS = 5_000
 
-/** STUN 探针控制包的域分隔前缀。 */
 export const STUN_PROBE_DOMAIN = 'zr-stun-probe-v1'
 
-/** `os.networkInterfaces()` entries, loosened so hand-built fixtures type-check. */
 export interface LanInterfaceInfo {
   address: string
   family: string | number
@@ -98,7 +94,6 @@ function requireIdentity(value: unknown): PeerIdentityKeyPair {
   return record as unknown as PeerIdentityKeyPair
 }
 
-/** Split `host:port` (v4-shaped candidates only; the punch path is udp4). */
 function parseEndpoint(endpoint: string): { host: string; port: number } | null {
   if (typeof endpoint !== 'string') return null
   const colon = endpoint.lastIndexOf(':')
@@ -163,8 +158,6 @@ export function classifyPunchEndpoint(endpoint: string, localIps: string[]): 'la
   return localIps.some((local) => slash24(local) === slash24(ip)) ? 'lan' : 'p2p'
 }
 
-// -- dual-port STUN self-check ------------------------------------------------------
-
 export type PeerNatType = 'public' | 'cone' | 'symmetric' | 'unknown'
 
 export interface StunProbeResult {
@@ -222,7 +215,6 @@ export async function probeStunNatType(options: {
   networkId: string
   identity: PeerIdentityKeyPair
   timeoutMs?: number
-  /** Reuse an ALREADY-BOUND socket (the punch layer's own). Not closed here. */
   socket?: DgramSocket
 }): Promise<StunProbeResult> {
   const primaryHost = options.primaryHost
@@ -257,9 +249,6 @@ export async function probeStunNatType(options: {
       bound = false
     }
     if (!bound) {
-      // Reused sockets are expected to be bound already (the punch layer
-      // binds its own); a stranger unbound socket is still usable — bind it
-      // here once, but leave it open (the caller closes what it passed).
       await new Promise<void>((resolve, reject) => {
         const onError = (err: Error) => {
           socket.removeListener('error', onError)
@@ -368,8 +357,6 @@ export async function probeStunNatType(options: {
   }
 }
 
-// -- Ed25519 helpers (crypto.ts keeps its JWK round-trips private) -------------------
-
 /** Sign a raw message with the node's long-term identity (64-byte sig → 128 hex). Shared with the mux's WS-relayed control envelopes. */
 export function ed25519Sign(message: Buffer, identity: PeerIdentityKeyPair): string {
   const privateKey = createPrivateKey({
@@ -397,8 +384,6 @@ export function ed25519Verify(message: Buffer, publicKeyHex: string, sigHex: str
   }
 }
 
-// -- the per-peer punch state machine -----------------------------------------------
-
 export type PunchClock = {
   now(): number
   setTimeout(fn: () => void, ms: number): unknown
@@ -413,9 +398,7 @@ const realClock: PunchClock = {
 
 export interface DirectReadyInfo {
   mode: 'lan' | 'p2p'
-  /** The `ip:port` endpoint the successful exchange actually used. */
   endpoint: string
-  /** Handshake RTT when we initiated; 0 when we answered passively. */
   rttMs: number
   ciphers: PeerSessionCiphers
 }
@@ -426,12 +409,10 @@ export type PunchFrameSender = (frameType: number, streamId: number, payload: Ui
 export interface PunchPeerInfo {
   peerNodeId: string
   peerPublicKeyHex: string
-  /** The peer's `ip:port` candidates (LAN endpoints, then reflexive). */
   lanEndpoints: string[]
   reflexiveEndpoint?: string | null
 }
 
-/** Minimal datagram origin: everything the punch layer needs from a datagram. */
 export interface PunchRemoteInfo {
   address: string
   port: number
@@ -444,11 +425,8 @@ export interface PeerPunchOptions {
   socket?: DgramSocket
   bindHost?: string
   clock?: PunchClock
-  /** Delay between HELLO rounds inside the priority window. */
   punchIntervalMs?: number
-  /** HELLO rounds per window (spec: 100ms × 10). */
   punchRounds?: number
-  /** The priority window itself (spec: 1000ms). */
   punchWindowMs?: number
   /** Silent reprobe interval from the 3rd retry on (the first two fire
    *  at 5s/15s so a dead endpoint is abandoned quickly). */
@@ -456,9 +434,7 @@ export interface PeerPunchOptions {
   /** Initial delays (ms) for the first two silent reprobe attempts; defaults
    *  to [5000, 15000]. Tests inject smaller values. */
   reprobeInitialDelaysMs?: readonly [number, number]
-  /** Encrypted PING cadence once direct (spec: 5s). */
   keepAliveMs?: number
-  /** Silent keepalive cycles that declare the direct path lost (spec: 3). */
   keepAliveLostFrames?: number
   /** Optional delay (ms) after the initial handshake PONG before firing one
    *  follow-up probe PING so 2-sample RTT promotion completes in ~300ms
@@ -478,9 +454,7 @@ export interface PeerPunchOptions {
   /** A keepalive PING stayed unanswered for a full `keepAliveMs` cycle —
    *  fires once per consecutive silent tick while a PING is outstanding. */
   onPingUnanswered?: (peerNodeId: string) => void
-  /** NIC enumeration, injectable for tests; production reads the OS live. */
   interfaces?: () => Record<string, ReadonlyArray<LanInterfaceInfo> | undefined>
-  /** Opened application frames from the peer (PING/PONG stay internal). */
   onEncryptedFrame?: (header: PeerFrameHeader, plaintext: Uint8Array, rinfo: PunchRemoteInfo) => void
 }
 
@@ -498,35 +472,24 @@ interface PunchSession {
   peerPublicKeyHex: string
   state: PunchState
   myEph: PeerEphemeralKeyPair
-  /** Nonce our HELLOs carry and their ACK must echo back. */
   nonce: string
-  /** Only an outstanding, unconsumed challenge can authorize a peer key. */
   awaitingAck: boolean
   peerEphPubHex: string | null
-  /** Guard so one derived key pair fires onDirectReady exactly once. */
   derivedPair: string | null
   candidates: string[]
   endpoint: string | null
   ciphers: PeerSessionCiphers | null
   rttMs: number | null
   lastHelloSentAt: number | null
-  /** Up to 2 outstanding PINGs (current cycle + optional retry / fastConfirm probe). */
   pendingPings: PendingPing[]
-  /** Active intra-cycle PING retry timer when `pingRetryDelayMs > 0`. */
   pingRetryTimer: unknown | null
-  /** Timestamp of the last `triggerFastProbe` call for 5s cooldown gating (null = never). */
   lastFastProbeAt: number | null
-  /** Consecutive keepalive misses since the last matching PONG. */
   missedPings: number
-  /** Whether one fast post-handshake follow-up RTT probe PING is pending after the initial PONG. */
   fastConfirmPending: boolean
-  /** Silent reprobe retries armed for this session (drives the 5s/15s/60s backoff). */
   reprobeAttempts: number
   lastSeen: number
   timers: Set<unknown>
-  /** Bounded HELLO retry timer when a peer re-handshakes while we are already in direct state. */
   directRetryTimer: unknown | null
-  /** AEAD frame sequence for THIS peer — one counter, never reused. */
   frameSeq: bigint
 }
 
@@ -622,7 +585,6 @@ export class PeerPunchManager {
     }
   }
 
-  /** Resolves once the socket has a bound port (immediately for pre-bound sockets). */
   ready(): Promise<void> {
     return this.readyPromise
   }
@@ -638,7 +600,6 @@ export class PeerPunchManager {
         this.lanEndpointList = collectLanEndpoints(this.readInterfaces(), port)
       }
     } catch {
-      // Socket between close calls — answer the last known list.
     }
     return [...this.lanEndpointList]
   }
@@ -671,9 +632,6 @@ export class PeerPunchManager {
     }
     const existing = this.sessions.get(nodeId)
     if (existing) {
-      // Preserve an already-confirmed direct UDP session when late control
-      // signals (e.g. punch-coordinate) arrive — wiping ciphers mid-flight
-      // would drop active ARQ stream frames.
       if (existing.state === 'direct' && existing.peerPublicKeyHex === peer.peerPublicKeyHex && existing.ciphers) {
         for (const ep of candidates) {
           if (!existing.candidates.includes(ep)) existing.candidates.push(ep)
@@ -738,12 +696,10 @@ export class PeerPunchManager {
     return session?.state === 'direct' ? session.ciphers : null
   }
 
-  /** Last PING→PONG round trip for the peer, or null before the first PONG. */
   sessionRttMs(peerNodeId: string): number | null {
     return this.sessions.get(peerNodeId.toLowerCase())?.rttMs ?? null
   }
 
-  /** Current punch state and age since last authenticated direct activity (null outside direct). */
   peerState(peerNodeId: string): { state: PunchState; recentRxAgeMs: number | null } | null {
     const session = this.sessions.get(peerNodeId.toLowerCase())
     if (!session) return null
@@ -753,7 +709,6 @@ export class PeerPunchManager {
     }
   }
 
-  /** Revoke gateway/local admission and discard all UDP state for this peer. */
   dropPeer(peerNodeId: string): void {
     const nodeId = peerNodeId.toLowerCase()
     const session = this.sessions.get(nodeId)
@@ -800,7 +755,6 @@ export class PeerPunchManager {
     return !this.closed && this.sessions.get(session.peerNodeId) === session && session.state === 'direct'
   }
 
-  /** Stop everything: per-peer timers cleared, sessions dropped, socket closed. */
   close(): void {
     if (this.closed) return
     this.closed = true
@@ -809,11 +763,8 @@ export class PeerPunchManager {
     try {
       this.socket.close()
     } catch {
-      // already closed — nothing left to do
     }
   }
-
-  // -- internals -------------------------------------------------------------------
 
   private createSession(nodeId: string, publicKeyHex: string, candidates: string[]): PunchSession {
     const session: PunchSession = {
@@ -966,7 +917,7 @@ export class PeerPunchManager {
   private onPunchWindowExpired(session: PunchSession): void {
     if (this.closed || session.state !== 'punching') return
     session.state = 'idle'
-    this.clearSessionTimers(session) // stop any rounds still armed
+    this.clearSessionTimers(session)
     this.options.onPunchFallback?.(session.peerNodeId)
     this.scheduleReprobe(session)
   }
@@ -1102,7 +1053,6 @@ export class PeerPunchManager {
       try {
         this.socket.send(packet, parsed.port, parsed.host)
       } catch {
-        // Unroutable or closed UDP socket — skip candidate without crashing host timers.
       }
     }
   }
@@ -1126,7 +1076,6 @@ export class PeerPunchManager {
     try {
       this.socket.send(packet, rinfo.port, rinfo.address)
     } catch {
-      // Closed or unroutable UDP socket.
     }
   }
 
@@ -1180,7 +1129,6 @@ export class PeerPunchManager {
     if (!session || session.peerPublicKeyHex !== parsed.publicKeyHex) return
     // The echoed nonce binds this ack to OUR current round; stale rounds die here.
     if (!session.awaitingAck || parsed.nonce !== session.nonce) return
-    // 回绑的 dstEph 必须是本机当前在途临时钥（v2 签名已覆盖这一等式，解析层复核零成本）。
     if (parsed.peerEphPubHex !== session.myEph.publicKeyHex) return
     if (typeof session.lastHelloSentAt === 'number') {
       session.rttMs = Math.max(0, this.clock.now() - session.lastHelloSentAt)
@@ -1241,12 +1189,10 @@ export class PeerPunchManager {
     session.pendingPings.length = 0
     session.missedPings = 0
     session.lastFastProbeAt = null
-    this.clearSessionTimers(session) // punch rounds / window / pending reprobe / ping retry all die
+    this.clearSessionTimers(session)
     this.startKeepalive(session)
     const endpoint = session.endpoint ?? ''
     this.options.onDirectReady?.(session.peerNodeId, {
-      // NICs change under a running process — classify against a LIVE
-      // read, not the constructor's snapshot (T4).
       mode: classifyPunchEndpoint(endpoint, collectLocalIps(this.readInterfaces())),
       endpoint,
       rttMs: session.rttMs ?? 0,
@@ -1285,12 +1231,7 @@ export class PeerPunchManager {
     rinfo: { address: string; port: number },
   ): void {
     session.lastSeen = this.clock.now()
-    // Any authenticated frame refreshes the peer's current endpoint —
-    // a roaming phone behind NAT gets followed automatically.
     session.endpoint = `${rinfo.address}:${rinfo.port}`
-    // Opening an AEAD-authenticated frame under ciphers derived from our
-    // HELLO-ACK proves our HELLO-ACK reached the peer AND their encrypted
-    // traffic reaches us: 3-way bidirectional UDP confirmation complete!
     if (session.state !== 'direct' && session.ciphers && session.peerEphPubHex) {
       session.derivedPair = `${session.myEph.publicKeyHex}|${session.peerEphPubHex}`
       this.completeDirect(session, session.ciphers)
@@ -1300,7 +1241,6 @@ export class PeerPunchManager {
         try {
           this.sendEncryptedTo(session, PeerFrameType.PONG, 0, Buffer.from(plaintext), 0)
         } catch {
-          // Transient send failure; peer keepalive retries.
         }
       }
       return
@@ -1375,7 +1315,6 @@ export class PeerPunchManager {
     try {
       this.socket.send(frame, parsed.port, parsed.host)
     } catch {
-      // Closed or unroutable UDP socket; ARQ / keepalive handles packet loss cleanly.
     }
   }
 }

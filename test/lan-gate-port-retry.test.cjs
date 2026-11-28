@@ -77,7 +77,6 @@ test('T17b: a port freed inside the retry window is rebound on the ORIGINAL port
       !logs.includes('falling back to port'),
       'the retry window absorbed the wait; no port walk happened, logs: ' + logs,
     )
-    // Not just in the log: the loopback admin API really answers there.
     const res = await request(PORT, { path: '/lan-gate/status' })
     assert.strictEqual(res.status, 200)
     assert.strictEqual(JSON.parse(res.body).port, PORT)

@@ -10,7 +10,6 @@
  * (the Caddy manager's env) — nothing here is ever logged or serialized
  * into a response.
  */
-/** `<DSH_HOME>/zen-remote-ingress/cf-api-token`. */
 export declare function cfTokenPath(dshHome: string): string;
 /** Atomic 0600 write (temp sibling + rename), with a direct-write fallback
  * on Windows if an existing file or antivirus scan refuses `renameSync` with
@@ -21,7 +20,5 @@ export declare function writeCfTokenFile(dshHome: string, token: string): string
 export declare function readCfTokenFile(dshHome: string): string | undefined;
 /** Whether a non-empty token file exists (the projection's boolean only). */
 export declare function cfTokenConfigured(dshHome: string): boolean;
-/** Delete the stored token (the DELETE route; callers stop the processes
- * that consume it first). */
 export declare function deleteCfTokenFile(dshHome: string): void;
 //# sourceMappingURL=token-store.d.ts.map

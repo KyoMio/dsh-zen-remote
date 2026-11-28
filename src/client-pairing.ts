@@ -14,15 +14,10 @@
 
 import { unwrapVolatile } from './config.js'
 
-/** The gateway claim endpoint, resolved against the normalized server URL. */
 export const CLAIM_PATH = '/lan-gate/pair/claim-desktop'
 
-/** The relay ping path the client backend probes (the gateway admits this
- * prefix for desktop-client devices and forwards to the host relay route). */
 export const RELAY_PING_PATH = '/_dsh/zen-remote/relay/ping'
 
-/** Why an address did not normalize: unparseable / wrong shape, or a plain
- * `http:` URL whose host is not one of the private-network allowances. */
 export type NormalizeFailure = 'invalid' | 'insecure-http'
 
 export type NormalizeResult =
@@ -64,10 +59,10 @@ function isAllowedIpv4(hostname: string): boolean {
     bytes.push(value)
   }
   const [a, b] = bytes as [number, number, number, number]
-  if (a === 10 || a === 127) return true // 10.0.0.0/8, 127.0.0.0/8
-  if (a === 172 && b >= 16 && b <= 31) return true // 172.16.0.0/12
-  if (a === 192 && b === 168) return true // 192.168.0.0/16
-  if (a === 100 && b >= 64 && b <= 127) return true // 100.64.0.0/10
+  if (a === 10 || a === 127) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 168) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
   return false
 }
 
@@ -130,15 +125,6 @@ export function normalizeServerUrl(input: string): NormalizeResult {
   return { ok: true, url: parsed.origin }
 }
 
-/**
- * The volatile row field's current server address, read through the loader's
- * `{ get() }` wrapper and normalized exactly like the claim route validates
- * user input. undefined when the field is unset or no longer legal: a
- * hand-edited row must never have the pairing token sent to an address the
- * claim route would have refused. Used by the relay client's address getter
- * in src/index.ts; the status route reads the row itself because it needs
- * the unset / invalid distinction its own two states answer with.
- */
 export function normalizedRowServerUrl(row: unknown): string | undefined {
   const record = row !== null && typeof row === 'object' && !Array.isArray(row) ? (row as Record<string, unknown>) : {}
   const value = unwrapVolatile(record.serverUrl)
@@ -148,8 +134,6 @@ export function normalizedRowServerUrl(row: unknown): string | undefined {
   return normalized.ok ? normalized.url : undefined
 }
 
-/** The gateway claim reply, exactly as lib/lan-gate-server.cjs answers
- * `/lan-gate/pair/claim-desktop` for a desktop client. */
 export interface ClaimSuccessBody {
   ok: true
   id?: unknown
@@ -157,9 +141,6 @@ export interface ClaimSuccessBody {
   token?: unknown
 }
 
-/** What the claim route forwards to the browser (and what it maps every
- * gateway refusal to). `message` rides through for role-mismatch — the
- * gateway's copy is localized server-side and meant to be shown as-is. */
 export type ClaimOutcome =
   | { ok: true; token: string; deviceId: string; deviceName: string }
   | { ok: false; code: 'role-mismatch'; message?: string }
@@ -167,17 +148,10 @@ export type ClaimOutcome =
   | { ok: false; code: 'locked'; retryAfterMs: number }
   | { ok: false; code: 'unexpected' }
 
-/** First string value of a possibly-unknown field, for the success shape. */
 function stringOf(value: unknown): string {
   return typeof value === 'string' ? value : ''
 }
 
-/**
- * Classify one claim round-trip. `body` may be anything the server returned
- * (including unparsable garbage — the route passes `undefined` then): only
- * the exact happy shape counts as success, everything else lands in the four
- * refusal buckets the settings block has copy for.
- */
 export function classifyClaimResponse(status: number, body: unknown): ClaimOutcome {
   const record = body !== null && typeof body === 'object' && !Array.isArray(body)
     ? body as Record<string, unknown>
@@ -213,7 +187,6 @@ export type ProbeResult =
   | { kind: 'error' }
   | { kind: 'response'; status: number; body: unknown }
 
-/** The connection states the settings block renders. */
 export type ProbeState = 'unreachable' | 'revoked' | 'unexpected' | 'connected'
 
 /**

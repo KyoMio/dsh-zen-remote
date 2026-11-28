@@ -2,7 +2,6 @@
 // REST API 与控制台静态托管装进同一个 http.Server，并管好生命周期——
 // `node --experimental-sqlite dist/main.js` 直接启动；测试经 startGateway
 // 拿到句柄并逐层 close()（hub → udp → server → store），不留悬挂句柄。
-//
 // 主密钥来源与初始管理员：master.key / env secret 由 loadOrCreateMasterKey
 // 决定；管理员账号经 store.ensureBootstrapAdmin 引导——空库且未给
 // ZR_GATEWAY_ADMIN_PASSWORD 时生成 16 位随机密码，仅在创建成功的输出里
@@ -206,8 +205,6 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
         publicUrlFromEnv: config.publicUrl,
       },
       runtime: hub,
-      // GC-6a：保留 hub 原有回调，叠加配额失效与用户删除两条新钩子（ws-hub 已有
-      // refreshQuota / evictUser 公共入口，无需改动 hub 本体）
       hooks: {
         ...hub.hooks,
         onQuotaChanged: (userId?: string) => hub.refreshQuota(userId),

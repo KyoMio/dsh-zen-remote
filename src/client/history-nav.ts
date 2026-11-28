@@ -27,15 +27,11 @@
  * uncontested ground.
  */
 
-/** One dismissible surface. `close` must be idempotent. */
 export interface HistoryLayer {
-  /** Stable id, unique among currently-open layers. */
   id: string
-  /** Runs when the back gesture (or {@link popLayer}) rewinds past it. */
   close: () => void
 }
 
-/** Marker written into `history.state` so a popstate can tell its depth. */
 interface NavState { dshNav: number }
 
 let stack: HistoryLayer[] = []
@@ -59,7 +55,6 @@ function onPopState(event: PopStateEvent): void {
     try {
       layer?.close()
     } catch {
-      // A layer that throws must not strand the ones underneath it.
     }
   }
 }
@@ -70,52 +65,35 @@ function wire(): void {
   window.addEventListener('popstate', onPopState)
 }
 
-/** Open a layer: remember how to close it, and give back one entry to spend. */
 export function pushLayer(layer: HistoryLayer): void {
   wire()
   if (stack.some((entry) => entry.id === layer.id)) return
   stack.push(layer)
-  // Same URL on purpose: these are view states, not addresses. A changed URL
-  // would show up in the PWA's address handling and survive a reload as a
-  // route this app cannot serve.
   history.pushState({ dshNav: stack.length } satisfies NavState, '', location.href)
 }
 
-/**
- * Close a layer the app-side way (a close button, a nav action). Rewinds
- * history instead of flipping state, so the two never diverge.
- */
 export function popLayer(id: string): void {
   const index = stack.findIndex((entry) => entry.id === id)
   if (index < 0) return
   if (index === stack.length - 1) {
-    // The common case: let popstate do the closing so there is exactly one
-    // code path that ever calls `close`.
     history.back()
     return
   }
-  // Closed out of order (a deeper layer is still open above it). Drop it from
-  // the stack and close it here — this is the one case where `close` runs
-  // outside popstate, because rewinding would take the deeper layer with it.
   const [layer] = stack.splice(index, 1)
   try {
     layer?.close()
   } catch {
-    // Same containment as the popstate path.
   }
 }
 
-/** Whether a layer is currently open. */
 export function hasLayer(id: string): boolean {
   return stack.some((entry) => entry.id === id)
 }
 
-/** Test seam: current depth. */
 export function layerDepth(): number {
   return stack.length
 }
 
-/** Test seam: drop everything without touching history. */
 export function resetLayers(): void {
   stack = []
 }

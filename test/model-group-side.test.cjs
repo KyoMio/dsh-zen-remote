@@ -26,8 +26,6 @@ const loadVirtualId = () => import('../src/virtual-id.ts?' + Math.random())
 // Pinned literally: U+2060 WORD JOINER is the mark both ends must agree on.
 const MARK = '\u2060'
 
-// -- the pure classifier ---------------------------------------------------------------
-
 test('T74 classify: a mixed container stamps marked headings remote and the rest local', async () => {
   const { classifyModelGroups } = await loadPure()
   const verdicts = classifyModelGroups([
@@ -71,8 +69,6 @@ test('T74 classify: containers decide independently of one another', async () =>
   assert.deepEqual(verdicts, ['remote', 'local', undefined, undefined],
     'the mixed menu decides; the all-local menu one stays unstamped')
 })
-
-// -- MS-4: per-session-server classification (classifyModelGroupsForSession) ---------
 
 test('MS-4 classify: the bare classifier keeps its old shape — no remote-other ever', async () => {
   const pure = await loadPure()
@@ -133,8 +129,6 @@ test('MS-4 classify: the container rule governs the per-server verdict too', asy
   assert.deepEqual(verdicts, [undefined, undefined, 'remote-other'],
     'the undecided container stamps nothing; the marked one decides per server')
 })
-
-// -- the heading resolution order (effects/model-group-side.ts) ------------------------
 
 // Minimal Element stand-ins: only what headingTextOf touches.
 const el = (props) => ({ ...props })

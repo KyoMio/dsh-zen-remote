@@ -20,15 +20,10 @@ export declare function safetyPad(userAgent: string, padPx?: number): number;
  * @param tuning - the row's tuning; defaults to the shipped estimate.
  */
 export declare function estimatedLift(innerHeight: number, tuning?: KeyboardTuning): number;
-/** One visualViewport reading, in CSS pixels. */
 export interface ViewportReading {
-    /** Layout viewport height (window.innerHeight). */
     innerHeight: number;
-    /** visualViewport.height. */
     vvHeight: number;
-    /** visualViewport.offsetTop. */
     offsetTop: number;
-    /** visualViewport.scale. */
     scale: number;
 }
 /**
@@ -47,16 +42,6 @@ export interface ViewportReading {
  * flinging the composer around.
  */
 export declare function keyboardLift(reading: ViewportReading): number;
-/**
- * The lift the composer actually gets, from the three sources in priority
- * order.
- * @param geometric - {@link keyboardLift} of the current reading.
- * @param estimate - the dumb-keyboard estimate, 0 when not in that mode.
- * @param keyboardShrunk - the viewport lost {@link KEYBOARD_MIN_SHRINK_PX}
- *   or more against its no-keyboard baseline, i.e. the browser reacted.
- * @param pad - this platform's safety clearance, from {@link safetyPad}.
- * @returns pixels to translate the composer up by.
- */
 export declare function composerLift(geometric: number, estimate: number, keyboardShrunk: boolean, pad: number): number;
 /**
  * S10 — keep the composer above the software keyboard (< 768px).

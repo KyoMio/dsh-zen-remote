@@ -19,8 +19,6 @@ const { syncBuiltinESMExports } = require('node:module')
 
 const MODULE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'state-store.js')).href
 
-// ---- PC-13 error injection ---------------------------------------------------
-//
 // lib/state-store.js imports node:fs by ESM named exports. Patching
 // require('node:fs') alone does NOT reach them — the named bindings only
 // re-sync with the CJS exports when module.syncBuiltinESMExports() runs.
@@ -85,8 +83,6 @@ function tempStateFile(t, name = 'zen-remote-state.json') {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   return path.join(dir, name)
 }
-
-// ---- 1. writeStateFile: permissions, atomicity, three-field independence ----
 
 test('writeStateFile lands 0600 with no .tmp leftover and independent updates never clobber each other', (t) => {
   const file = tempStateFile(t)
@@ -155,8 +151,6 @@ test('readStateFile salvages a legal serverId out of an odd-shaped file instead 
   assert.equal(fs.existsSync(file), true, 'a file still carrying a migration source is NOT renamed away')
 })
 
-// ---- 2. ensureStateMigrated: the legacy files move in and are deleted ----
-
 test('ensureStateMigrated moves serverId and sessions in and deletes the legacy files', (t) => {
   const { ensureStateMigrated, readStateFile } = mod
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-state-migrate-'))
@@ -183,19 +177,15 @@ test('ensureStateMigrated moves serverId and sessions in and deletes the legacy 
   assert.equal(fs.existsSync(path.join(dir, 'zen-remote-shares.json')), false, 'legacy shares file deleted after a successful write')
   assert.equal(fs.statSync(stateFile).mode & 0o777, 0o600)
 
-  // Idempotent: a second run changes nothing.
   ensureStateMigrated(dir)
   assert.deepEqual(readStateFile(stateFile), state)
 
-  // When the state file already has the field, the legacy file is left alone.
   fs.writeFileSync(path.join(dir, 'zen-remote-server.json'), JSON.stringify({ serverId: 'ffffffff' }))
   ensureStateMigrated(dir)
   assert.equal(state.serverId, '1234abcd', 'an existing serverId is never overwritten')
   assert.equal(fs.existsSync(path.join(dir, 'zen-remote-server.json')), true, 'no migration, no deletion')
   fs.rmSync(path.join(dir, 'zen-remote-server.json'), { force: true })
 })
-
-// ---- 3. the legacy row client becomes servers[0], exactly once ----
 
 test('ensureStateMigrated seeds servers[0] from the legacy row client; non-empty servers are never re-migrated', (t) => {
   const { ensureStateMigrated, listPairedServers } = mod
@@ -210,21 +200,17 @@ test('ensureStateMigrated seeds servers[0] from the legacy row client; non-empty
   assert.match(servers[0].id, /^[0-9a-f]{8}$/, 'the entry id is an 8-hex short id')
   assert.equal(typeof servers[0].createdAt, 'number')
 
-  // A second run with DIFFERENT legacy credentials must not touch the list.
   ensureStateMigrated(dir, { serverUrl: 'http://10.9.9.9:3088', deviceToken: 'tok-2' })
   const after = listPairedServers(path.join(dir, 'zen-remote-state.json'))
   assert.equal(after.length, 1, 'non-empty servers are never re-migrated')
   assert.equal(after[0].token, 'tok-1')
 
-  // Unusable legacy input seeds nothing.
   const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-state-legacy-empty-'))
   t.after(() => fs.rmSync(empty, { recursive: true, force: true }))
   ensureStateMigrated(empty, { serverUrl: 'not a url', deviceToken: 'tok' })
   ensureStateMigrated(empty, { serverUrl: 'http://10.0.0.5:3088', deviceToken: '' })
   assert.deepEqual(listPairedServers(path.join(empty, 'zen-remote-state.json')), [])
 })
-
-// ---- 4. upsertPairedServer: normalization, the 8 cap, same-URL re-pair ----
 
 test('upsertPairedServer: invalid URL refused; new entries append in order; same URL updates in place', (t) => {
   const { upsertPairedServer, listPairedServers } = mod
@@ -274,15 +260,12 @@ test('upsertPairedServer: the 8-server cap refuses only NEW addresses', (t) => {
   assert.deepEqual(ninth, { ok: false, code: 'limit-reached' }, 'a ninth NEW address is refused')
   assert.equal(listPairedServers(file).length, 8, 'the refusal wrote nothing')
 
-  // An EXISTING address may still be re-paired at the cap.
   const repair = upsertPairedServer(file, { serverUrl: 'http://10.0.0.3:3088', token: 't3-new' })
   assert.equal(repair.ok, true)
   assert.equal(repair.replaced, true)
   assert.equal(listPairedServers(file).length, 8)
   assert.equal(listPairedServers(file).find((r) => r.serverUrl === 'http://10.0.0.3:3088').token, 't3-new')
 })
-
-// ---- 5. recordServerHandshake: persistence + the second dedupe layer ----
 
 test('recordServerHandshake records the handshake and removes stale same-serverId entries', (t) => {
   const { upsertPairedServer, recordServerHandshake, listPairedServers } = mod
@@ -309,13 +292,10 @@ test('recordServerHandshake records the handshake and removes stale same-serverI
   assert.equal(list.find((r) => r.id === c.record.id).serverId, 'aaa11111')
   assert.equal(list.find((r) => r.id === b.record.id).serverId, undefined, 'the unrelated entry is untouched')
 
-  // An unknown entry id changes nothing.
   const unknown = recordServerHandshake(file, 'nonesuch', { serverId: 'bbb22222', serverName: 'x' })
   assert.deepEqual(unknown, { removedEntryIds: [] })
   assert.equal(listPairedServers(file).length, 2)
 })
-
-// ---- 6. remove/clear ----
 
 test('removePairedServer and clearPairedServers answer what they did', (t) => {
   const { upsertPairedServer, removePairedServer, clearPairedServers, listPairedServers } = mod
@@ -332,8 +312,6 @@ test('removePairedServer and clearPairedServers answer what they did', (t) => {
   assert.equal(removePairedServer(file, b.record.id), false, 'a cleared list has nothing to remove')
   assert.equal(clearPairedServers(file), 0, 'clearing an empty list answers 0')
 })
-
-// ---- 7. MS-phase1-fix regression: a servers write must never wipe the file ----
 
 test('every servers writer preserves serverId and sessions on disk (MS-phase1-fix regression)', (t) => {
   const {
@@ -401,12 +379,9 @@ test('writeStateFile merges over the disk state: a partial updater never erases 
   assert.equal(state.servers.length, 1, 'the field the updater DID name still lands')
 })
 
-// ---- 8. PG-2: the dynamic pairing cap ---------------------------------------
-
 test('upsertPairedServer honors the maxServers input; the default stays 8 (PG-2)', (t) => {
   const { upsertPairedServer, listPairedServers } = mod
 
-  // A DIFFERENT file with maxServers 16: the 9th..16th fit, the 17th refuses.
   const wide = tempStateFile(t)
   for (let i = 1; i <= 16; i += 1) {
     const result = upsertPairedServer(wide, { serverUrl: `http://10.1.${Math.floor(i / 250)}.${(i % 250) + 1}:3088`, token: `t${i}`, maxServers: 16 })
@@ -420,7 +395,6 @@ test('upsertPairedServer honors the maxServers input; the default stays 8 (PG-2)
   )
   assert.equal(listPairedServers(wide).length, 16, 'the refusal wrote nothing')
 
-  // A TIGHT cap: maxServers 2 refuses the 3rd.
   const tight = tempStateFile(t)
   assert.equal(upsertPairedServer(tight, { serverUrl: 'http://10.3.0.1:3088', token: 'a', maxServers: 2 }).ok, true)
   assert.equal(upsertPairedServer(tight, { serverUrl: 'http://10.3.0.2:3088', token: 'b', maxServers: 2 }).ok, true)
@@ -447,8 +421,6 @@ test('upsertPairedServer honors the maxServers input; the default stays 8 (PG-2)
   assert.equal(upsertPairedServer(tight, { serverUrl: 'http://10.3.0.9:3088', token: 't9' }).ok, false, 'the fallback default still refuses the 9th')
 })
 
-// ---- 9. PG-2: peer identity / network / TOFU pinning storage -----------------
-
 /** An Ed25519 identity for the TOFU tests, via the peer crypto module. */
 let peerCrypto
 test.before(async () => {
@@ -474,7 +446,6 @@ test('ensurePeerIdentity: a fresh machine gets a 0600 identity and serverId = no
   )
   assert.equal(typeof state.peerIdentity.createdAt, 'number')
 
-  // A second call is a pure read: same identity, no regeneration.
   const second = ensurePeerIdentity(file)
   assert.deepEqual(
     { nodeId: second.nodeId, publicKeyHex: second.publicKeyHex, privateKeyHex: second.privateKeyHex },
@@ -493,7 +464,6 @@ test('ensurePeerIdentity: an existing legal serverId is never overwritten by the
   assert.equal(identity.serverId, 'abcd1234', 'the OLD serverId is preserved')
   assert.equal(readStateFile(file).serverId, 'abcd1234', 'and on disk too')
 
-  // A second call answers the same pair.
   const again = ensurePeerIdentity(file)
   assert.equal(again.nodeId, identity.nodeId)
   assert.equal(again.serverId, 'abcd1234')
@@ -513,7 +483,6 @@ test('ensurePeerIdentity: a hostile or broken peerIdentity is regenerated, not t
   assert.equal(peerCrypto.verifySelfCertifyingNodeId(identity.nodeId, identity.publicKeyHex), true, 'the regenerated identity is self-certifying')
   assert.notEqual(identity.nodeId, 'deadbeef')
 
-  // A shape-broken identity (short key) regenerates too.
   const file2 = tempStateFile(t)
   writeStateFile(file2, (current) => ({
     ...current,
@@ -686,7 +655,6 @@ test('repinPeerKey: only an explicit call moves the anchor, and it verifies firs
 
   assert.equal(verifyOrPinPeerKey(file, honest.nodeId, honest.publicKeyHex, 1000).status, 'pinned-new')
 
-  // An invalid replacement is refused and changes nothing.
   assert.equal(repinPeerKey(file, honest.nodeId, 'nothex', 2000), false, 'a non-self-certifying key is refused')
   assert.equal(repinPeerKey(file, honest.nodeId, collided.publicKeyHex, 2000), false, 'a key for a DIFFERENT id does not self-certify for this one')
   assert.equal(readStateFile(file).pinnedPeers[honest.nodeId].publicKeyHex, honest.publicKeyHex)
@@ -737,8 +705,6 @@ test('the peer fields ride the write belt: a pairing write never wipes identity/
   assert.equal(state.pinnedPeers[peer.nodeId].publicKeyHex, peer.publicKeyHex, 'the pin survived a pairing write')
 })
 
-// ---- 10. PC-13: permission repair is visible, never silent ------------------
-
 /** sha256 of a key, so a failed assertion never prints key material. */
 function keyHash(hex) {
   return createHash('sha256').update(hex).digest('hex')
@@ -768,7 +734,6 @@ test('writeStateFile: a failed tmp chmod aborts the rename, keeps the original, 
     'the aborted tmp of ours is cleaned up',
   )
 
-  // The door is not wedged: a normal write still lands.
   writeStateFile(file, (current) => ({ ...current, version: 1, sessions: { s2: { sharedAt: 3, lastActivityAt: 4 } } }))
   const after = JSON.parse(fs.readFileSync(file, 'utf8'))
   assert.equal(after.serverId, 'abcd1234')

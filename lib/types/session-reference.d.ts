@@ -37,8 +37,6 @@
 /** The canonical reference shape, as {@link decodeSessionReferenceUri}
  * consumes it. Match group 1 is a mention's URI, group 2 a bare URI. */
 export declare const SESSION_REFERENCE_URI: RegExp;
-/** Encode one session id into the canonical reference URI (matching the
- * host's encoder, the mirror of {@link decodeSessionReferenceUri}). */
 export declare function encodeSessionReferenceUri(sessionId: string): string;
 /**
  * Decode one `dsh-session:` URI the way the host does, or `undefined` when
@@ -58,9 +56,5 @@ export declare function decodeSessionReferenceUri(uri: string): string | undefin
  * hide.
  */
 export declare function mapReferenceTexts(namespace: string, method: string, args: unknown, visit: (text: string) => string): unknown;
-/**
- * The texts of one call the host would inject through, read-only — the
- * server-side face of {@link mapReferenceTexts}.
- */
 export declare function collectReferenceTexts(namespace: string, method: string, args: unknown): string[];
 //# sourceMappingURL=session-reference.d.ts.map

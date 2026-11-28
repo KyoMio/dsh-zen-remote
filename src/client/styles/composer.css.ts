@@ -1,30 +1,9 @@
-// composer — phone-only composer reflow (S3, 2026-08-17).
 //
-// Appended after home/header so its < 768px rules win the ties against the
-// shared <= 1023px block in layout/compat/misc (which keeps the v1.0.0
-// composer treatment alive for the 768-1023px tablet range).
-//
-// Official structure this file reshapes (verified live at 390px, see the S3
-// report): InputBar renders
-//   _card > _row > [_tools > (_add, input[type=file] hidden, _modes >
-//                             PermissionSelect, input.left)]
-//                  [_trailing > (_standardControls > (input.right, input.model), _activity, _primary)]
-// with `_tools` / `_trailing` / `_standardControls` as inner flex groups
-// (0.1.7 added `_standardControls` and moved the ContextMeter out of the row
-// into the dock under the card). That hidden file input is the stand-down
-// probe host-attach.ts USED to key on — since #31 the phone's own attach
-// button is a permanent resident instead, and DSH 0.1.5's second `_add`
-// button (the standalone paperclip 0.2.x removed) is hidden by section 2.
-// Flattening all three to
-// `display: contents` turns every control into a direct flex item of `_row`,
-// which is what makes a pure `order` reflow possible without touching a
-// single official component.
 
 /** The composer input card's bottom control row (the only `_row` that is a direct card child — the ContextMeter panel also has `_row` descendants). */
 const ROW = '[data-slot="conversation.composer.bar"] [class$="_card"] > [class$="_row"]'
 /** The composer's outer column: `_card` on top, 0.1.7's `_dock` (ContextMeter + stats slot) below it. */
 const ROOT = '[data-slot="conversation.composer.bar"] > [class$="_root"]'
-/** Width the row reserves in front of send for the lifted ContextMeter (14px ring + 8px padding each side; no percentage on the phone). */
 const RING_W = '30px'
 /** DSH 0.1.7's wrapper around input.right + input.model inside `_trailing`. */
 const STD = `${ROW} > [class$="_trailing"] > [class$="_standardControls"]`
@@ -43,7 +22,6 @@ const STD = `${ROW} > [class$="_trailing"] > [class$="_standardControls"]`
  * reading as the model seat, should one ever be mounted there.
  */
 const MODEL = `${STD} > [data-slot="conversation.input.model"] > *:not([data-mobile-nav])`
-/** The permission select's trigger button (structure only — the PermissionSelect hashed classes are never named). */
 const PERM = `${ROW} > [class$="_tools"] > [class$="_modes"]`
 /**
  * ModelSelect's popup, wherever the host renders it: inline under the pill

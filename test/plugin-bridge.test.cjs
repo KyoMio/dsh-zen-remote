@@ -44,8 +44,6 @@ const DECL = {
 
 const DIGEST_PATTERN = /^[0-9a-f]{16}$/
 
-// --- normalizeDeclaration: rejections ----------------------------------------
-
 test('normalizeDeclaration rejects a declaration that is not a plain object', () => {
   for (const bad of [null, undefined, 42, 'x', [], true]) {
     assert.throws(() => normalizeDeclaration(bad), /declaration/, `input ${JSON.stringify(bad)} must be refused`)
@@ -89,7 +87,6 @@ test('normalizeDeclaration rejects missing, empty and over-long route lists', ()
   for (const bad of [undefined, 'x', {}, [], Array.from({ length: 65 }, (_, i) => ({ path: `/r${i}`, scope: 'session' }))]) {
     assert.throws(() => normalizeDeclaration({ ...DECL, routes: bad }), /routes/)
   }
-  // The cap itself is legal.
   const full = normalizeDeclaration({
     ...DECL,
     routes: Array.from({ length: 64 }, (_, i) => ({ path: `/r${i}`, scope: 'session' })),
@@ -161,8 +158,6 @@ test('normalizeDeclaration rejects duplicate paths, non-object routes and unknow
   )
 })
 
-// --- normalizeDeclaration: the normalized shape -------------------------------
-
 test('normalizeDeclaration fills the defaults and normalizes the shape', () => {
   const normalized = normalizeDeclaration({
     plugin: '@acme/panel-bridge',
@@ -209,8 +204,6 @@ test('the digest ignores route order and changes with any field value', () => {
   }
   assert.notEqual(normalizeDeclaration(variants.plugin).digest, normalizeDeclaration({ ...variants.plugin, version: '9' }).digest)
 })
-
-// --- PB-10: upgrade routes ------------------------------------------------------
 
 test('PB-10: upgrade must be true, cannot coexist with stream, and is GET-only', () => {
   // Only `true` is a legal value — this is a declaration, not a toggle.
@@ -266,8 +259,6 @@ test('PB-10: an explicit upgrade enters the digest; a legacy declaration without
     upgraded.digest,
   )
 })
-
-// --- PB-9: methods and maxBody ------------------------------------------------
 
 test('PB-9: methods validates, uppercases nothing (strict), dedupes and sorts; defaults read through the accessors', () => {
   // The vocabulary is closed, and method names are case-sensitive on the
@@ -364,8 +355,6 @@ test('PB-9: a 2.1-era declaration hashes EXACTLY as it did before methods/maxBod
   assert.equal(reordered.digest, ordered.digest)
 })
 
-// --- createBridgeRegistry ------------------------------------------------------
-
 function registryWithWarnings() {
   const warnings = []
   const registry = createBridgeRegistry({ warn: (message) => warnings.push(message) })
@@ -402,7 +391,6 @@ test('a same-plugin registration replaces the earlier one, warns once, and the S
   assert.equal(registry.get('task-panel').version, '2.0.0', 'the newer declaration is live')
   assert.deepEqual(warnings, ['plugin "task-panel" re-registered its bridge declaration; the earlier one was replaced'])
 
-  // Each successful register fired onChange once (2 so far).
   assert.equal(changes.length, 2, 'register fired onChange on both registrations')
 
   stale() // must NOT remove the replacement
@@ -422,7 +410,7 @@ test('disposing is idempotent and per-plugin; onChange unsubscribe works; a thro
   const dispose = registry.register(DECL)
   assert.equal(changes.length, 1, 'register fired onChange once')
   dispose()
-  dispose() // second call: silent no-op
+  dispose()
   assert.equal(changes.length, 2, 'dispose fired onChange exactly once — the repeat fired nothing')
 
   const d1 = registry.register({ ...DECL, plugin: 'one' })
@@ -439,8 +427,6 @@ test('disposing is idempotent and per-plugin; onChange unsubscribe works; a thro
   const d = registry.register(DECL)
   assert.doesNotThrow(d, 'nor the removal')
 })
-
-// --- compareBridges -------------------------------------------------------------
 
 /** A server table entry matching DECL exactly (its digest computed for real). */
 function matchingEntry(overrides = {}) {
@@ -522,8 +508,6 @@ test('compareBridges: one status per local declaration, in order, each judged on
     [['a-bridged', 'bridged'], ['b-stale', 'version-mismatch'], ['c-unknown', 'not-on-server']],
   )
 })
-
-// --- PB-20 & PB-25a: declaration v2 fields & rewriteIds { fields } ----------
 
 test('a 2.2-era declaration (methods/maxBody/upgrade) hashes EXACTLY as its hand-written canonical JSON says', () => {
   const era22 = {

@@ -1,5 +1,4 @@
 // 原生单端口 TLS 证书管理引擎（GT-1）：仅使用 Node 22 内置 crypto / tls / fs。
-//
 // 职责：
 //   1. 单段文件名白名单 + realpath containment（拦截 .. / 路径分隔 / 目录外 symlink）；
 //   2. X.509 摘要提取、加密私钥预检、公钥/私钥配对验证与 tls.createSecureContext 构筑；

@@ -21,11 +21,6 @@
  * inside function/class bodies. The file is an import-free leaf.
  */
 
-/* ============================================================================
- * PURE BYTES — CRC32 + chunk framing (runs in Node for the check script)
- * ========================================================================== */
-
-/** Standard CRC-32 table (reflected, polynomial 0xEDB88320). */
 const CRC_TABLE: readonly number[] = (() => {
   const table = new Array<number>(256)
   for (let n = 0; n < 256; n++) {
@@ -36,11 +31,6 @@ const CRC_TABLE: readonly number[] = (() => {
   return table
 })()
 
-/**
- * CRC-32 (PNG variant: no init/xor toggling beyond the standard reflected
- * form — init 0xFFFFFFFF, final XOR 0xFFFFFFFF). Known answers pinned by the
- * check script: crc32('123456789') === 0xCBF43926, crc32('IEND') === 0xAE426082.
- */
 export function crc32(bytes: Uint8Array): number {
   let c = 0xffffffff
   for (let i = 0; i < bytes.length; i++) {
@@ -49,10 +39,8 @@ export function crc32(bytes: Uint8Array): number {
   return (c ^ 0xffffffff) >>> 0
 }
 
-/** The 8-byte PNG file signature. */
 export const PNG_SIGNATURE: Uint8Array<ArrayBuffer> = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 
-/** ASCII bytes of a chunk type string (types are always 4 ASCII letters). */
 function ascii(value: string): Uint8Array {
   const out = new Uint8Array(value.length)
   for (let i = 0; i < value.length; i++) out[i] = value.charCodeAt(i) & 0xff
@@ -66,10 +54,6 @@ function writeU32BE(target: Uint8Array, offset: number, value: number): void {
   target[offset + 3] = value & 0xff
 }
 
-/**
- * One PNG chunk frame: 4-byte big-endian data length, the type, the data, and
- * the big-endian CRC32 over TYPE+DATA (never the length field).
- */
 export function pngChunk(type: string, data: Uint8Array): Uint8Array<ArrayBuffer> {
   const typeBytes = ascii(type)
   if (typeBytes.length !== 4) throw new Error(`png-stitch: chunk type must be 4 ASCII letters, got ${JSON.stringify(type)}`)
@@ -100,14 +84,8 @@ export function ihdrData(width: number, height: number): Uint8Array<ArrayBuffer>
 /** The IEND chunk is a constant: empty payload, CRC 0xAE426082. */
 export const IEND_CHUNK: Uint8Array<ArrayBuffer> = pngChunk('IEND', new Uint8Array(0))
 
-/**
- * IDAT payload split ceiling (1 MiB): a single IDAT may legally be any size,
- * but decoders appreciate modest chunks — and splitting keeps the multi-IDAT
- * path honest since most exports stay under it and emit exactly one.
- */
 export const MAX_IDAT_CHUNK_BYTES = 1 << 20
 
-/** Split compressed bytes into consecutive IDAT payloads (multi-chunk IDAT is legal and order-significant). */
 export function splitIdatBytes(data: Uint8Array<ArrayBuffer>, maxBytes: number): Uint8Array<ArrayBuffer>[] {
   if (!Number.isInteger(maxBytes) || maxBytes <= 0) throw new Error(`png-stitch: invalid IDAT chunk size ${maxBytes}`)
   if (data.length === 0) return [new Uint8Array(0)]
@@ -118,24 +96,8 @@ export function splitIdatBytes(data: Uint8Array<ArrayBuffer>, maxBytes: number):
   return parts
 }
 
-/* ============================================================================
- * STREAMING WRITER — rows in, Blob out (works in Node 22 too: the check
- * script produces real PNGs and verifies them with node:zlib)
- * ========================================================================== */
-
-/** Scanline filter type 0 (None) — the single filter byte every row carries. */
 const FILTER_NONE = new Uint8Array([0])
 
-/**
- * Row-by-row PNG assembler for one already-known raster size.
- *
- * Backpressure: the compressed readable side is drained by a loop started in
- * the constructor — without a concurrent reader the transform stalls once its
- * buffers fill and every writeRow would deadlock. Row bytes are NOT copied:
- * writeRow's awaited write resolves only after the compressor has consumed the
- * chunk, and the rasterizer feeds disjoint subarrays of an ImageData buffer
- * that is never mutated after getImageData, so no staging buffer is needed.
- */
 export class PngStitchWriter {
   readonly width: number
   readonly height: number
@@ -177,7 +139,6 @@ export class PngStitchWriter {
     void this.drained.catch(() => {})
   }
 
-  /** Feed one scanline (`width × 4` RGBA bytes). The bytes must stay untouched until the returned promise resolves. */
   async writeRow(rgba: Uint8Array<ArrayBuffer>): Promise<void> {
     if (this.closed) throw new Error('png-stitch: writer already finished')
     if (this.rowsWritten >= this.height) throw new Error(`png-stitch: row ${this.rowsWritten} exceeds the declared height ${this.height}`)
@@ -189,7 +150,6 @@ export class PngStitchWriter {
     this.rowsWritten += 1
   }
 
-  /** Close the stream and assemble the file. Rejects unless exactly `height` rows were fed. */
   async finish(): Promise<Blob> {
     if (this.closed) throw new Error('png-stitch: writer already finished')
     if (this.rowsWritten !== this.height) {
@@ -207,11 +167,6 @@ export class PngStitchWriter {
   }
 }
 
-/* ============================================================================
- * BROWSER ORCHESTRATION — slice blobs in, single PNG Blob out
- * (never executed by the check script; Node has no createImageBitmap)
- * ========================================================================== */
-
 /**
  * Feature probe for the stitch path (ticket 07): CompressionStream gates the
  * whole mechanism (Safari gained it in 16.4, alongside createImageBitmap and
@@ -222,24 +177,11 @@ export function supportsPngStitch(): boolean {
   return typeof CompressionStream === 'function' && typeof createImageBitmap === 'function' && typeof Blob === 'function'
 }
 
-/** One stitched slice: its painted PNG and its physical height. */
 export interface StitchSlicePart {
   blob: Blob
-  /** Physical px height of the slice (the count of scanlines it contributes). */
   height: number
 }
 
-/**
- * Stitch painted slices into one PNG of the shared physical width.
- *
- * Per slice: createImageBitmap → draw onto a throwaway canvas → getImageData →
- * writeRow per scanline → zero the canvas and close the bitmap before the next
- * slice. getImageData un-premultiplies alpha, which is lossy for translucent
- * pixels — the share card paints on an opaque background (alpha 255), so the
- * round-trip is exact here. Every slice must decode at exactly the global
- * width and its declared height; a mismatch means a painting bug, and the
- * writer's row accounting would corrupt the file, so it fails loudly instead.
- */
 export async function stitchSliceBlobs(parts: readonly StitchSlicePart[], width: number): Promise<Blob> {
   if (parts.length === 0) throw new Error('png-stitch: no slices to stitch')
   if (!Number.isInteger(width) || width <= 0) throw new Error(`png-stitch: invalid stitch width ${width}`)
@@ -264,8 +206,6 @@ export async function stitchSliceBlobs(parts: readonly StitchSlicePart[], width:
       const image = ctx.getImageData(0, 0, width, part.height)
       const bytesPerRow = width * 4
       for (let y = 0; y < part.height; y++) {
-        // Zero-copy row view over the ImageData buffer (its data is a
-        // Uint8ClampedArray; a same-offset Uint8Array view shares the bytes).
         const row = new Uint8Array(image.data.buffer, image.data.byteOffset + y * bytesPerRow, bytesPerRow)
         await writer.writeRow(row)
       }

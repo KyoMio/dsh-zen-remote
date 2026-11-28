@@ -2,54 +2,22 @@ import type { ClientContext } from '../compat/types.ts'
 import { GO_HOME_EVENT } from '../nav-store.ts'
 import { closeOpenSidebar } from '../sidebar-panels.ts'
 
-/** Phone breakpoint — same query every phone-only effect in this plugin uses. */
 const PHONE_QUERY = '(max-width: 767px)'
 
-/** This plugin's two dismissible sheets (session-info, home workspace/chips
- * picker — MobileHome.tsx's home-sheet hosts both the workspace switcher and
- * the S5 chip-customize list under the same marker). Official popupSelect
- * menus (permission/model) are deliberately excluded — the design spec
- * leaves those mask-tap-only, and they are the suite's own DOM, not ours to
- * add gesture handling to. */
 const SHEET_SELECTOR = '[data-mobile-nav="info-sheet"], [data-mobile-nav="home-sheet"]'
 
 const CLOSE_DISTANCE = 80
-/** px/ms — a fast flick closes the sheet even short of CLOSE_DISTANCE. */
 const CLOSE_VELOCITY = 0.5
-/** Below this the drag is a tap/jitter, not yet a pull — avoids hijacking
- * the very first pixels of an upward scroll inside the sheet. */
 const DRAG_COMMIT_PX = 4
 
 function prefersReducedMotion(): boolean {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
-/** The sheet's own mask sibling — both this plugin's sheets name theirs
- * with a "-mask" suffix (info-mask, home-sheet-mask) and already wire a
- * click handler that calls the sheet's close(). Reusing that handler (a
- * synthetic click) needs no access to the sheet's React state at all.
- * Shared with the S6.1 edge-swipe-back priority chain below — both "drag
- * down to dismiss" and "swipe back from the edge" close a sheet the exact
- * same way. */
 function closeSheet(sheet: HTMLElement): void {
   sheet.parentElement?.querySelector<HTMLElement>('[data-mobile-nav$="-mask"]')?.click()
 }
 
-/**
- * S6.2 — sheet drag-to-close: this plugin's two own bottom sheets (session
- * info, home workspace picker) support "drag down to dismiss", mirroring
- * the mask-tap close they already have. Official popupSelect menus
- * (permission/model) are excluded on purpose — the design spec leaves them
- * mask-tap-only, and they are the suite's own DOM, not ours to add gesture
- * handling to.
- *
- * touchmove is registered non-passive (unlike the edge-swipe-back gesture
- * below) because this gesture needs to preventDefault once it takes over, so
- * the sheet's own translateY tracks the finger instead of fighting the
- * scroller's native rubber-band. Before that handoff — while the sheet's
- * inner content isn't scrolled to top — nothing is intercepted at all, so
- * a pull down first scrolls the content as normal (spec requirement).
- */
 function installSheetDragClose(ctx: ClientContext): void {
   ctx.effect(() => {
     const narrow = window.matchMedia(PHONE_QUERY)
@@ -146,11 +114,6 @@ function installSheetDragClose(ctx: ClientContext): void {
   }, 'dsh-mobile-nav: sheet drag-to-close')
 }
 
-/** Left-edge start zone for S6.1's swipe-back, in CSS px from the viewport's
- * left edge. This used to be the gateway half's own edge-swipe-back hot zone
- * (history.back, useless against an SPA) — that gesture is removed in the
- * same revision that adds this one, so the 24px strip changes owner instead
- * of staying carved out (design doc "手势" row, 2026-08-17 fourth revision). */
 const EDGE_ZONE_PX = 24
 const EDGE_SWIPE_MIN_DX = 90
 const EDGE_SWIPE_RATIO = 1.6
@@ -189,14 +152,6 @@ function handleEdgeSwipeBack(): void {
   }
 }
 
-/**
- * S6.1 — left-edge swipe-back gesture install. Passive throughout (never
- * calls preventDefault) and decided purely from the touchstart/touchend
- * endpoints, exactly like the S6.1-predecessor content-area swipe this
- * revision removes — so it never fights vertical (or, at the 24px strip,
- * horizontal chip-row) scrolling, and needs no mid-drag tracking: the design
- * doc explicitly allows "一步到位" over a followed-finger animation.
- */
 function installEdgeSwipeBack(ctx: ClientContext): void {
   ctx.effect(() => {
     const narrow = window.matchMedia(PHONE_QUERY)
@@ -246,10 +201,6 @@ function installEdgeSwipeBack(ctx: ClientContext): void {
   }, 'dsh-mobile-nav: left-edge swipe-back')
 }
 
-/** S6: the two-gesture set — left-edge swipe-back and sheet drag-to-close.
- * Both install/uninstall their own document listeners on the phone
- * breakpoint's matchMedia change, so at >= 768px this is a true no-op (no
- * listeners attached at all), matching every other effect in this file. */
 export function installGestures(ctx: ClientContext): void {
   installEdgeSwipeBack(ctx)
   installSheetDragClose(ctx)

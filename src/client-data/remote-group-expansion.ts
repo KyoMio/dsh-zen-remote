@@ -33,29 +33,16 @@ export const HOST_WORKSPACE_VIEW_KEY = 'dsh.workspace.view.v5'
  * sidebar, the cap bounds a long-lived stale record. */
 export const REMOTE_GROUP_EXPANSION_LIMIT = 200
 
-/** One server group row's current state, as read from the sidebar DOM. */
 export interface GroupRowState {
-  /** The group id (the `data-row-key`'s part after `workspace:`) — a virtual
-   * id `zr~<serverId>~<workspaceId>`. */
   key: string
-  /** The row's current `aria-expanded`. */
   expanded: boolean
 }
 
 export interface ExpansionPlan {
-  /** Group ids to click, in row order — the rows whose `aria-expanded`
-   * disagrees with the wanted state and that the host holds no record for. */
   clicks: string[]
-  /** The next plugin record: the host-recorded `zr~` keys synced in (host
-   * value wins, recency touched), capped at the limit. Write it back only
-   * when it differs from the current one. */
   record: Record<string, boolean>
 }
 
-/** Parse one raw read of the plugin record (or the host's `groupExpansion`
- * map): a JSON object whose values are booleans survives; anything else —
- * absent key, broken JSON, non-object, non-boolean values — degrades to an
- * empty record. */
 export function parseExpansionRecord(raw: string | null | undefined): Record<string, boolean> {
   if (raw === null || raw === undefined) return {}
   let parsed: unknown
@@ -72,9 +59,6 @@ export function parseExpansionRecord(raw: string | null | undefined): Record<str
   return out
 }
 
-/** Parse one raw read of the HOST view state (`dsh.workspace.view.v5`) down
- * to just its `groupExpansion` map — same defensiveness as
- * {@link parseExpansionRecord}. */
 export function parseHostGroupExpansion(raw: string | null | undefined): Record<string, boolean> {
   if (raw === null || raw === undefined) return {}
   let parsed: unknown
@@ -103,12 +87,8 @@ export function parseHostGroupExpansion(raw: string | null | undefined): Record<
  * - non-`zr~` rows are the host's own groups — never touched, never
  *   recorded. */
 export function planRemoteGroupExpansion(options: {
-  /** The host's current `groupExpansion` map (originals and `zr~` keys
-   * mixed — only `zr~` keys matter here). */
   hostRecord: Record<string, boolean>
-  /** The plugin's own record, as last persisted. */
   pluginRecord: Record<string, boolean>
-  /** The server group rows currently in the sidebar, in DOM order. */
   rows: GroupRowState[]
 }): ExpansionPlan {
   const { hostRecord, pluginRecord, rows } = options

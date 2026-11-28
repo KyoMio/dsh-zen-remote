@@ -32,36 +32,11 @@
  * enough to triage "can the two machines even see each other", never the
  * hostname itself. */
 export type ServerUrlClass = 'loopback' | 'lan-ip' | 'public-ip' | 'domain';
-/**
- * One server address's SHAPE: `scheme://class[:port]` — never the hostname.
- * `http://192.168.1.10:3080` → `http://lan-ip:3080`; `https://myserver.example.com`
- * → `https://domain`; the scheme's default port is omitted. Unset input
- * answers `'unset'`, unparsable input `'invalid'`.
- */
 export declare function serverUrlShape(url: unknown): string;
-/**
- * A bind address's shape for the config plate (`host`): the same address
- * classes as {@link serverUrlShape}, plus `wildcard` for the all-interfaces
- * binds (`0.0.0.0` / `::`) — the one bind fact triage actually needs. Unset
- * input answers `'unset'`. A raw address never reaches the report.
- */
 export declare function bindHostShape(host: unknown): string;
-/**
- * Redact one free-text value: home paths fold to `~` (their relative tail is
- * kept — that is the one shape the report intentionally preserves), absolute
- * paths reduce to `<路径:leaf>`, URL hostnames degrade to their address
- * class, virtual session ids truncate, secret-shaped runs become
- * `<token>`. Non-strings pass through unchanged.
- */
 export declare function redactText(text: string, context: {
     home?: string;
 }): string;
-/**
- * Deep-redact one JSON-ready value: every string (at any depth) through
- * {@link redactText}; keys are kept as-is (plugin names, field names —
- * public identifiers), numbers/booleans/null pass through. Returns new
- * containers; the input is never mutated.
- */
 export declare function redactValue(value: unknown, context: {
     home?: string;
 }): unknown;

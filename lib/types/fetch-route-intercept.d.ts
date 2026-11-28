@@ -47,11 +47,7 @@
  */
 import type { RelayClient } from './relay-client.js';
 import { MAX_FILE_MEDIA_BYTES } from './upload-limits.js';
-/** The host's upload route, verbatim from its registration (RT
- * dsh-client-file-upload lib/index.js:73). */
 export declare const FILE_UPLOAD_PATH = "/api/session/uploadFileBinary";
-/** The host's session-log export route (RT dsh-session-log-export
- * lib/index.js:488). */
 export declare const SESSION_EXPORT_PATH = "/api/session.export";
 /** The host's media route (P55-2): how a Markdown image `![a](path)` in a
  * session body actually loads — the renderer resolves the path against the
@@ -79,8 +75,6 @@ export type FetchRouteShapeCheck = {
     ok: false;
     reasons: string[];
 };
-/** One exact-fetch route entry, as `registerFetchRoute` stores it (RT
- * dsh-client-connection lib/index.js:627-631). */
 export interface FetchRouteEntry {
     methods: Set<string>;
     requestBody: string;
@@ -124,11 +118,8 @@ export declare function shouldFallbackInstall(state: {
  * call site and test) touches exactly the two routes it always did.
  */
 export declare function checkFetchRouteShape(connection: unknown, probeFileMedia?: boolean): FetchRouteShapeCheck;
-/** One refusal the wrappers answered, in the diagnostics ring. */
 export interface FetchRouteFailureRecord {
-    /** ISO timestamp of the moment the refusal was answered. */
     time: string;
-    /** Which wrapper answered it. */
     route: 'upload' | 'export' | 'file';
     code: string;
 }
@@ -137,47 +128,22 @@ export interface FetchRouteFailureRecord {
 export interface FetchRouteInterceptDiagnostics {
     installed: boolean;
     shape: FetchRouteShapeCheck;
-    /** The upload entry currently holds our wrapper. */
     uploadWrapped: boolean;
-    /** The export entry currently holds our wrapper (false while absent or
-     * refused). */
     exportWrapped: boolean;
-    /** The upload entry was absent at last check and the attach retry is
-     * still running (T51-fix). */
     uploadPending: boolean;
-    /** The export entry was absent at last check and the attach retry is
-     * still running (T51-fix). */
     exportPending: boolean;
-    /** The upload entry was present but misshaped — attach refused for THIS
-     * route only; the reason is stable diagnostics text (T51-fix). */
     uploadAttachRefused: string | undefined;
-    /** Same, for the export entry. */
     exportAttachRefused: string | undefined;
-    /** Every upload that entered the wrapper, local passthroughs included. */
     uploadCalls: number;
-    /** Uploads forwarded through the relay (virtual ids only). */
     uploadForwarded: number;
-    /** Uploads refused locally (oversize, offline, mismatch, relay
-     * refusals, relay transport death). */
     uploadRefused: number;
-    /** Export requests blocked with `remote-unsupported`. */
     exportBlocked: number;
-    /** The most recent refusals, oldest first, capped. */
     recentFailures: FetchRouteFailureRecord[];
-    /** The media entry currently holds our wrapper. */
     fileWrapped?: boolean;
-    /** The media entry was absent at last check and the attach retry is still
-     * running. */
     filePending?: boolean;
-    /** The media entry was present but misshaped — attach refused for THIS
-     * route only; the reason is stable diagnostics text. */
     fileAttachRefused?: string | undefined;
-    /** Every media request that entered the wrapper, passthroughs included. */
     fileCalls?: number;
-    /** Media requests served through the relay. */
     fileForwarded?: number;
-    /** Media requests refused (offline, mismatch, relay/remote errors,
-     * oversize). */
     fileRefused?: number;
 }
 export interface InstallFetchRouteInterceptOptions {
@@ -209,7 +175,6 @@ export interface InstallFetchRouteInterceptOptions {
         serverId: string;
         sessionId: string;
     } | undefined;
-    /** Progress logging, wired to the context logger by index.ts. */
     log?: (format: string, ...args: unknown[]) => void;
     /** The lazy-attach retry cadence (T51-fix): how often the table is
      * re-probed for entries that were absent at install, and how many probes
@@ -226,7 +191,6 @@ export interface FetchRouteInterceptHandle {
      * wrappers stay installed-but-inert if someone had chained over them
      * (same posture as intercept.ts). */
     uninstall(): void;
-    /** The status-route view. */
     diagnostics(): FetchRouteInterceptDiagnostics;
 }
 /**

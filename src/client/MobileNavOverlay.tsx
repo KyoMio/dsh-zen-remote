@@ -4,13 +4,10 @@ import { IconPanelLeftOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitiv
 import { NS } from './locales.ts'
 import { collapseInitialLandscapePanels, LANDSCAPE_PHONE_QUERY } from './sidebar-panels.ts'
 
-/** Full props for the shell overlay entry. */
 export interface MobileNavOverlayProps extends PropsRuntime<'shell.overlay'>, PropsLocale<typeof NS> {
-  /** Bound ctx.layout.toggleSidebar(). */
   toggleSidebar: () => void
 }
 
-/** Same breakpoint as the shell's SIDEBAR_AUTO_COLLAPSE (viewport < 1024). */
 const MOBILE_QUERY = '(max-width: 1023px)'
 
 /**
@@ -21,11 +18,6 @@ const MOBILE_QUERY = '(max-width: 1023px)'
  */
 const TABLET_QUERY = '(min-width: 768px) and (max-width: 1023px)'
 
-/**
- * Live matchMedia hook.
- * @param query - the media query to follow.
- * @returns whether it currently matches.
- */
 function useMedia(query: string): boolean {
   const [matches, setMatches] = useState(() => window.matchMedia(query).matches)
   useEffect(() => {
@@ -38,17 +30,10 @@ function useMedia(query: string): boolean {
   return matches
 }
 
-/** The AppFrame element: direct parent of the shell overlay layer. */
 function findFrame(): HTMLElement | null {
   return document.querySelector('[data-shell-overlay]')?.parentElement ?? null
 }
 
-/**
- * Mobile shell overlay: owns the `data-mobile-nav` marker on the AppFrame
- * element (the CSS restructure keys off it), mirrors the frame's collapsed
- * state into React state, and renders the dimmed backdrop plus a floating
- * directory button for the hero/blank phases that have no session header.
- */
 export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
   const mobile = useMedia(MOBILE_QUERY)
   const tablet = useMedia(TABLET_QUERY)
@@ -56,8 +41,6 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
   const [open, setOpen] = useState(false)
   const [fabVisible, setFabVisible] = useState(false)
 
-  // Frame ownership + open-state mirror. On wide screens this effect is inert:
-  // the marker is never set, so the layout is untouched.
   useLayoutEffect(() => {
     if (!mobile) {
       setOpen(false)
@@ -83,9 +66,6 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
     if (rightbar) return collapseInitialLandscapePanels(rightbar)
   }, [landscapePhone])
 
-  // The floating button is a fallback for surfaces without a session header:
-  // phase "active" means the header (and its toggle) is rendered already.
-  // Tablet only — on a phone the home screen owns navigation.
   useEffect(() => {
     if (!tablet) {
       setFabVisible(false)
@@ -94,8 +74,6 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
     const sync = () => setFabVisible(document.querySelector('[data-phase="active"]') === null)
     sync()
     const observer = new MutationObserver(sync)
-    // childList: the conversation root can be replaced wholesale on session
-    // switches, so attribute-only observation would miss the new phase.
     observer.observe(document.documentElement, {
       subtree: true,
       childList: true,
@@ -118,18 +96,6 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
     return () => document.removeEventListener('keydown', onKeyDown, true)
   }, [tablet, open, toggleSidebar])
 
-  // Navigation inside the drawer closes it: tapping a session row or a
-  // plugin takeover entry (task board / ssh) must hand the screen to the
-  // content it just opened. Capture phase — the drawer closes before the
-  // shell or a plugin processes the click, so takeover panels never render
-  // under the open drawer.
-  //
-  // Deliberately NOT closed by this rule:
-  // - Settings / Session log: their dialogs render INSIDE the drawer DOM
-  //   (portaled into the sidebar); closing the drawer would slide the dialog
-  //   off-screen with it.
-  // - Workspace folder chevrons, the logo: pure UI toggles, not navigation.
-  // - Anything while a modal dialog is open: the dialog owns the screen.
   useEffect(() => {
     if (!tablet || !open) return
     const onDrawerClick = (event: MouseEvent) => {
@@ -155,15 +121,6 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
   }, [tablet, open, toggleSidebar])
 
   // Fullscreen toggle for the aionui preview sheet. The button is appended
-  // INTO the preview column (position: absolute against it), so it rides
-  // the sheet's own motion — open animation, geometry transition — locked
-  // by construction instead of matching transition curves, and it hides
-  // with the sheet automatically. The suite's React re-renders the column
-  // content, so a MutationObserver re-appends the button whenever it is
-  // wiped. (The sheet is z-index 56, above the overlay layer's z-20
-  // stacking context, so a button inside the sheet is never covered.)
-  // Clicking toggles the frame's `data-mobile-preview-full` marker; the
-  // two SVG icons swap via CSS.
   useEffect(() => {
     if (!mobile) return
     let button: HTMLButtonElement | null = null
@@ -202,14 +159,6 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
   }, [mobile, t])
 
   // Move the git branch chip (conversation.input.dock) INTO the composer
-  // card on mobile: it reads as a stray capsule floating between the dock
-  // rows and the input card. Reparenting into the card lets CSS pin it to
-  // the card's top-left (the card is position: relative) and give the card
-  // a chip row via padding-top. The dock's React re-render restores the
-  // chip to the dock, so a MutationObserver re-appends idempotently (same
-  // pattern as the preview fullscreen toggle above). When the viewport
-  // widens, cleanup moves the chip back to the dock — the desktop layout
-  // is untouched.
   useEffect(() => {
     if (!mobile) return
     let observer: MutationObserver | null = null
@@ -236,15 +185,6 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
   }, [mobile])
 
   // Settings dialog: move the toolbar (Open configuration file + close)
-  // INTO the nav row so it shares ONE line with the category tabs — the
-  // official layout gives the toolbar its own row under the tabs, which on
-  // a phone leaves a full-width dead gap and pushes the options area down
-  // (user feedback 2026-08-16). The toolbar is React-owned, so a
-  // MutationObserver re-appends idempotently (same pattern as the chip
-  // above). Desktop untouched: this effect only runs while the frame
-  // marker is active. The toolbar is anchored by its class suffix — the
-  // export dialog (header + description + body) has no nav row, so
-  // querying the nav first makes the move a no-op there.
   useEffect(() => {
     if (!mobile) return
     let observer: MutationObserver | null = null

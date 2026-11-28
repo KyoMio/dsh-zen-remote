@@ -22,9 +22,9 @@ const { createShareStore } = require('../lib/share-store.js')
 const { MAX_INVOKE_BODY_BYTES } = require('../lib/upload-limits.js')
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-relay-'))
-process.on('exit', () => { try { fs.rmSync(ROOT, { recursive: true, force: true }) } catch { /* best effort */ } })
+process.on('exit', () => { try { fs.rmSync(ROOT, { recursive: true, force: true }) } catch {} })
 
-const SECRET = 'e5f6g7h8'.repeat(8) // 64 chars, like the real per-apply secret
+const SECRET = 'e5f6g7h8'.repeat(8)
 const AUTH = {
   'x-zen-remote-secret': SECRET,
   'x-zen-remote-via': 'gateway',
@@ -109,8 +109,6 @@ const post = (pathName, body, headers) => ({ method: 'POST', headers, body: JSON
  * jobs are exactly what the relay must hide). */
 const JOB = (id, owner) => ({ id, ...(owner === undefined ? {} : { owner }), kind: 'process', label: id, status: 'running', startedAt: 1, output: { total: 0, earliest: 0 } })
 
-// ---- authentication -----------------------------------------------------------
-
 test('relay auth: missing secret, wrong secret, missing via, and role web all get the same 401', async () => {
   const { handler } = makeParts('auth')
   const server = await startServer(handler)
@@ -141,8 +139,6 @@ test('relay auth: an empty configured secret refuses everything, even perfect he
   } finally { await server.stop() }
 })
 
-// ---- ping ---------------------------------------------------------------------
-
 test('ping: 200 {ok:true} with the JSON contract headers', async () => {
   const { handler } = makeParts('ping')
   const server = await startServer(handler)
@@ -154,8 +150,6 @@ test('ping: 200 {ok:true} with the JSON contract headers', async () => {
     assert.equal(res.headers.get('cache-control'), 'no-store')
   } finally { await server.stop() }
 })
-
-// ---- handshake ------------------------------------------------------------------
 
 test('handshake: complete fields, stable serverId across requests and handler instances', async () => {
   const parts = makeParts('handshake')
@@ -220,8 +214,6 @@ test('handshake: an empty request body is accepted, non-JSON content is 400', as
   } finally { await server.stop() }
 })
 
-// ---- invoke: the happy path -----------------------------------------------------
-
 test('invoke: a shared session is forwarded with args verbatim plus an abort signal', async () => {
   const parts = makeParts('invoke-ok')
   parts.store.share('session-a')
@@ -284,8 +276,6 @@ test('invoke: parentOf wiring — a child of a shared ancestor passes through th
   } finally { await server.stop() }
 })
 
-// ---- invoke: refusals -------------------------------------------------------------
-
 test('invoke: the three reviewer bypasses are 403 and never reach the gateway', async () => {
   const parts = makeParts('invoke-bypass')
   parts.store.share('S-shared')
@@ -340,7 +330,6 @@ test('invoke: unregistered methods are 403 forbidden-method, registered ones wit
   const parts = makeParts('invoke-registry')
   const server = await startServer(parts.handler)
   try {
-    // session/list is registered since T22b (invoke + result filter); the
     // fake's echo value carries no items array, so it passes through as-is.
     const list = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'session', method: 'list', args: { _request: {} } }, AUTH))
     assert.equal(list.status, 200, 'session/list invokes through the filtered controlled path')
@@ -386,8 +375,6 @@ test('invoke: session/modelCatalog leaves with its failures emptied (T52-fix)', 
     })
   } finally { await server.stop() }
 })
-
-// ---- invoke: gateway failures ------------------------------------------------------
 
 test('invoke: a DSH error (string code) is passed through with a clipped message', async () => {
   const err = new Error('Remote invocation "session/page" is unavailable')
@@ -462,8 +449,6 @@ test('invoke: a */internal DSH code keeps its code but drops the message (CP4)',
   } finally { await server.stop() }
 })
 
-// ---- invoke: the per-device budget (CP4) ------------------------------------------
-
 test('invoke: more than 32 in-flight invokes on one device get 429 too-many-invokes, and the budget frees up after', async () => {
   let release = () => {}
   const drained = new Promise((resolve) => { release = resolve })
@@ -500,8 +485,6 @@ test('invoke: more than 32 in-flight invokes on one device get 429 too-many-invo
     await server.stop()
   }
 })
-
-// ---- job ownership (4b) -----------------------------------------------------------
 
 test('invoke: job/kill forwards when the job belongs to the claimed session', async () => {
   const parts = makeParts('kill-owned', { rows: [JOB('job-1', 'session-a'), JOB('job-2', undefined), JOB('job-3', 'session-b')] })
@@ -542,8 +525,6 @@ test('invoke: job/kill refuses foreign and ownerless jobs, and a cache hit skips
     assert.equal((await res.json()).ok, true)
   } finally { await server2.stop() }
 })
-
-// ---- client hang-up -----------------------------------------------------------------
 
 test('invoke: a client disconnect aborts the signal the gateway call received', async () => {
   const parts = makeParts('invoke-abort')
@@ -599,8 +580,6 @@ test('invoke: a client disconnect aborts the signal the gateway call received', 
     assert.ok(clientError !== null || req.destroyed, 'the client really hung up')
   } finally { await server.stop() }
 })
-
-// ---- malformed requests --------------------------------------------------------------
 
 test('invoke: malformed bodies and fields are 400 bad-request', async () => {
   const parts = makeParts('invoke-bad')
@@ -690,8 +669,6 @@ test('invoke: malformed JSON stays a 400, distinct from the 413 oversize answer'
   } finally { await server.stop() }
 })
 
-// ---- client unshare (T33a) -----------------------------------------------------------
-
 test('unshare: a session in the table is closed with reason client', async () => {
   const parts = makeParts('unshare-ok')
   parts.store.share('session-a')
@@ -753,8 +730,6 @@ test('unshare: malformed bodies and fields are 400, bad auth is the uniform 401'
   } finally { await server.stop() }
 })
 
-// ---- routing ---------------------------------------------------------------------------
-
 test('routing: unknown paths, wrong methods, and %2F-shaped paths are all 404', async () => {
   const parts = makeParts('routing')
   const server = await startServer(parts.handler)
@@ -781,8 +756,6 @@ test('routing: unknown paths, wrong methods, and %2F-shaped paths are all 404', 
     assert.equal(parts.calls.length, 0, 'no unknown route reached the gateway')
   } finally { await server.stop() }
 })
-
-// ---- T42 + T42-fix: the handshake's fingerprint map -----------------------------
 
 test('T42-fix handshake: fingerprints are computed per handshake and a thrown compute degrades to {}', async () => {
   let computes = 0
@@ -812,11 +785,7 @@ test('T42-fix handshake: fingerprints are computed per handshake and a thrown co
   } finally { await server.stop() }
 })
 
-// ---- T31: session/create, session/fork, subagents, agentId-located calls -------------
-
-/** One `workspace/follow` baseline shaped like the workspace-controller codec. */
 const WORKSPACE = (workspaceId, path) => ({ workspaceId, path, title: workspaceId, sessionIds: [], createdAt: '2026-01-01', updatedAt: '2026-01-01' })
-/** A stream override answering the workspace probe (other namespaces: an empty job feed). */
 const workspaceStream = (workspaces) => async (call) => {
   if (call.namespace === 'workspace' && call.method === 'follow') {
     return (async function* () { yield { type: 'baseline', value: { items: workspaces, archivedSessionIds: [], pinnedSessionIds: [] } } })()
@@ -832,7 +801,6 @@ test('T31 create: an existing workspace is forwarded pinned to it, and the new s
     const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'session', method: 'create', args }, AUTH))
     assert.equal(res.status, 200)
     assert.deepEqual(await res.json(), { ok: true, value: { sessionId: 'session-new' } })
-    // The probe was one throwaway workspace/follow stream.
     assert.equal(parts.streamCalls.length, 1)
     assert.equal(parts.streamCalls[0].namespace, 'workspace')
     assert.equal(parts.streamCalls[0].method, 'follow')
@@ -867,7 +835,6 @@ test('T31-fix create: the forwarded request is a WHITELIST — unknown fields ne
     assert.equal(res.status, 200)
     assert.equal(parts.calls.length, 1)
     assert.deepEqual(parts.calls[0].args, { request: { workspaceId: 'W-1', agentPreset: 'coder' } })
-    // A non-string agentPreset is dropped too (the wire field is a string).
     const odd = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'session', method: 'create', args: { request: { workspaceId: 'W-1', agentPreset: 42, env: 'x' } } }, AUTH))
     assert.equal(odd.status, 200)
     assert.deepEqual(parts.calls[1].args, { request: { workspaceId: 'W-1' } })
@@ -1018,8 +985,6 @@ test('T41a subagents/interruptByUser (0.2.2-rc.2): child inherited from shared p
     assert.equal(parts.calls.length, 1, 'the refusal never reached the gateway')
   } finally { await server.stop() }
 })
-
-// ---- T41a-fix: @ candidates and prompt-text session references ---------------------
 
 test('T41a-fix reference codec: canonical base64url(JSON) round-trip, non-canonical rejected', () => {
   // The shape RT dsh-session-reference implements: base64url of the
@@ -1183,8 +1148,6 @@ test('T41a-fix2 commands/execute: an unshared reference anywhere in the argument
   } finally { await server.stop() }
 })
 
-// ---- T41b: relay/v1/http (the plain-HTTP panel passthrough) --------------------
-
 /** A shared-handler double that records the synthetic Request and answers a
  * canned Response. The URL is asserted to the byte in the tests below. */
 function fakeApiFetch(answer) {
@@ -1346,8 +1309,6 @@ test('T41b-fix parser differential: what the share check approves is EXACTLY wha
   } finally { await server.stop() }
 })
 
-// ---- T51: relay/v1/upload (the binary attachment-upload channel) ----------------
-
 /** A recording dispatch that reads the SYNTHETIC request's body stream to the
  * end and answers the host route's receipt shape. Like fakeApiFetch, but for
  * a streaming body — the read is the observable for "the bytes arrived". */
@@ -1370,7 +1331,6 @@ function fakeUploadApiFetch(answer) {
   return { seen, dispatch }
 }
 
-/** makeParts with the upload tests' small cap, so the 413 paths stay cheap. */
 function makeUploadParts(name, overrides = {}) {
   return makeParts(name, { uploadCapBytes: 1024, ...overrides })
 }
@@ -1428,7 +1388,6 @@ test('T51 upload: a chunked body past the cap is cut mid-stream and answers 413'
         res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }))
       })
       req.on('error', reject)
-      // Four chunks, each inside the cap; the total crosses it on the second.
       for (let i = 0; i < 4; i += 1) req.write('y'.repeat(1024))
       req.end()
     })
@@ -1456,12 +1415,10 @@ test('T51 upload: a shared session dispatches the exact bytes with the original 
     assert.equal(api.seen.length, 1)
     // The synthetic Request is the contract: POST to the host's exact route,
     // the ORIGINAL session id, the octet-stream content type the host route
-    // mandates, and the byte stream intact.
     assert.equal(api.seen[0].request.method, 'POST')
     assert.equal(api.seen[0].request.url, 'http://relay.local/api/session/uploadFileBinary?sessionId=session-1&name=note.txt')
     assert.equal(api.seen[0].request.headers.get('content-type'), 'application/octet-stream')
     assert.ok(api.seen[0].bytes.equals(bytes), 'the exact bytes arrived, in order')
-    // The upstream answer rides the envelope verbatim.
     assert.equal(body.value.status, 200)
     assert.equal(body.value.contentType, 'application/json; charset=utf-8')
     assert.equal(body.value.body, RECEIPT)
@@ -1552,14 +1509,11 @@ test('T51 upload: query injection cannot smuggle a second sessionId past the sha
     assert.equal(dispatched.searchParams.get('name'), '&sessionId=session-secret', 'the name value travels as a VALUE')
     await res.text()
     api.seen.length = 0
-    // A duplicate id is a malformed coordinate, refused before anything is
-    // dispatched — whichever duplicate comes first.
     res = await server.fetch('/_dsh/zen-remote/relay/v1/upload?sessionId=session-1&sessionId=session-secret', { method: 'POST', headers: { ...AUTH, 'content-type': 'application/octet-stream' }, body: 'x' })
     assert.equal(res.status, 400)
     assert.deepEqual(await res.json(), { ok: false, error: { code: 'no-session' } })
     res = await server.fetch('/_dsh/zen-remote/relay/v1/upload?sessionId=session-secret&sessionId=session-1', { method: 'POST', headers: { ...AUTH, 'content-type': 'application/octet-stream' }, body: 'x' })
     assert.equal(res.status, 400)
-    // A duplicated name is the same kind of malformed.
     res = await server.fetch('/_dsh/zen-remote/relay/v1/upload?sessionId=session-1&name=a&name=b', { method: 'POST', headers: { ...AUTH, 'content-type': 'application/octet-stream' }, body: 'x' })
     assert.equal(res.status, 400)
     assert.deepEqual(await res.json(), { ok: false, error: { code: 'bad-query' } })
@@ -1645,12 +1599,10 @@ test('T51-fix upload: the 9th concurrent upload of one device answers 429, a rel
     assert.equal(done.status, 200, 'the released slot admits the next upload')
     assert.equal(inFlight, 7)
   } finally {
-    for (const req of stalled) { try { req.destroy() } catch { /* gone */ } }
+    for (const req of stalled) { try { req.destroy() } catch {} }
     await server.stop()
   }
 })
-
-// ---- T5x: the drain bounds and the upload slot --------------------------------
 
 /**
  * One endless upload against an UNSHARED session, sent raw (chunked, no
@@ -1808,9 +1760,6 @@ test('T5x upload slot: a synthetic-request build failure leaves the device budge
   }
 })
 
-// ---- TA-1: the duplex uplink channel (terminal/attach, DSH 0.2.2+) ---------------
-
-/** Poll until the predicate holds; times out loud, never silently. */
 async function waitFor(predicate, ms = 2000, label = '') {
   const start = Date.now()
   while (!predicate()) {
@@ -1866,7 +1815,7 @@ function openStream(server, body, headers = AUTH) {
 function makeAttachGate(call) {
   const pending = []
   let wake = () => {}
-  let settled = 'open' // 'open' | 'done' | { error }
+  let settled = 'open'
   call.signal?.addEventListener('abort', () => {
     if (settled === 'open') {
       settled = { error: Object.assign(new Error(`Remote invocation "${call.namespace}/${call.method}" was aborted`), { code: 'gateway/cancelled' }) }
@@ -1898,7 +1847,6 @@ function makeAttachGate(call) {
   }
 }
 
-/** Consume one uplink queue to completion, recording every item. */
 function consumeUplink(queue) {
   const received = []
   let error
@@ -2148,7 +2096,6 @@ test('API-6 relay-server: agentPresets zero-share gate, workspace/insertSessionB
   }
   const server = await startServer(parts.handler)
   try {
-    // Zero shared sessions -> list returns [], read returns 403 not-shared, gateway untouched
     const listZero = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'agentPresets', method: 'list', args: {} }, AUTH))
     assert.equal(listZero.status, 200)
     assert.deepEqual(await listZero.json(), { ok: true, value: { presets: [] } })
@@ -2158,7 +2105,6 @@ test('API-6 relay-server: agentPresets zero-share gate, workspace/insertSessionB
     assert.deepEqual(await readZero.json(), { ok: false, error: { code: 'not-shared' } })
     assert.equal(parts.calls.length, 0)
 
-    // Share S-a -> presets unlock, search filters S-secret, insertSessionBefore checks workspace + beforeSessionId
     parts.store.share('S-a')
     parts.store.share('S-b')
 
@@ -2246,13 +2192,11 @@ test('T3 /v1/session-snapshot: cold-safe single-next+return, post-await share re
 
   const server = await startServer(parts.handler)
   try {
-    // 1. Unshared -> 403 not-shared without calling gateway.stream
     const unshared = await server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-secret' } }, AUTH))
     assert.equal(unshared.status, 403)
     assert.deepEqual(await unshared.json(), { ok: false, error: { code: 'not-shared' } })
     assert.equal(parts.calls.length, 0)
 
-    // 2. Bad address / invalid knownCursor -> 400 bad-request
     const badAddr = await server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'nope' } }, AUTH))
     assert.equal(badAddr.status, 400)
     assert.deepEqual(await badAddr.json(), { ok: false, error: { code: 'bad-request' } })
@@ -2261,7 +2205,6 @@ test('T3 /v1/session-snapshot: cold-safe single-next+return, post-await share re
     assert.equal(badCursor.status, 400)
     assert.deepEqual(await badCursor.json(), { ok: false, error: { code: 'bad-request' } })
 
-    // 3. Cold-safe pull + gzip negotiation: next() called ONCE, return() called, promoteCalled=false, viewers=0, touchActivity=0
     const okGz = await server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', {
       method: 'POST',
       headers: { ...AUTH, 'content-type': 'application/json', 'x-zr-accept-encoding': 'gzip' },
@@ -2280,7 +2223,6 @@ test('T3 /v1/session-snapshot: cold-safe single-next+return, post-await share re
     assert.equal(touchCount, 0)
     assert.equal(parts.store.list().find((e) => e.sessionId === 'S-a').lastActivityAt, initialLastActivityAt)
 
-    // 4. knownCursor unchanged / delta / activeAttempt fallback
     const unchanged = await server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' }, knownCursor: 3 }, AUTH))
     assert.equal(unchanged.status, 200)
     const unchangedBody = await unchanged.json()
@@ -2296,7 +2238,6 @@ test('T3 /v1/session-snapshot: cold-safe single-next+return, post-await share re
     assert.equal(deltaBody.value.cursor, 3)
     assert.deepEqual(deltaBody.value.records.map((r) => r.event.seq), [2, 3])
 
-    // 5. Post-await unshare check -> 403 not-shared
     customStreamFactory = () => ({
       [Symbol.asyncIterator]() {
         return {
@@ -2314,7 +2255,6 @@ test('T3 /v1/session-snapshot: cold-safe single-next+return, post-await share re
     assert.equal(raceUnshare.status, 403)
     assert.deepEqual(await raceUnshare.json(), { ok: false, error: { code: 'not-shared' } })
 
-    // 6. Per-device concurrency cap = 2 -> 3rd gets 429 too-many-snapshots
     const gates = []
     customStreamFactory = () => ({
       [Symbol.asyncIterator]() {
@@ -2338,7 +2278,6 @@ test('T3 /v1/session-snapshot: cold-safe single-next+return, post-await share re
     assert.equal(r1.status, 200)
     assert.equal(r2.status, 200)
 
-    // 7. Non-snapshot first frame -> 502 internal
     customStreamFactory = () => ({
       [Symbol.asyncIterator]() {
         return {
@@ -2386,7 +2325,6 @@ test('T2 /v1/session-snapshot: cross-device global cap = 3 and finally release o
   const server = await startServer(parts.handler)
   t.after(() => server.stop())
 
-  // 1) Occupy all 3 global slots across dev-A (2) + dev-B (1).
   const pA1 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devA))
   const pA2 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devA))
   const pB1 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devB))
@@ -2395,7 +2333,6 @@ test('T2 /v1/session-snapshot: cross-device global cap = 3 and finally release o
     check()
   })
 
-  // 2) dev-B (count 1 < 2) and dev-C (count 0 < 2) must BOTH get 429 due to global cap = 3.
   const rejectedB = await server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', {
     ...post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devB),
     signal: AbortSignal.timeout(150),
@@ -2411,7 +2348,6 @@ test('T2 /v1/session-snapshot: cross-device global cap = 3 and finally release o
   assert.deepEqual(await rejectedC.json(), { ok: false, error: { code: 'too-many-snapshots' } })
   assert.equal(gates.length, 3)
 
-  // 3) Release one slot via normal completion -> dev-C is admitted as slot #3 again.
   gates[0].resolve({ done: false, value: snapshotPayload('S-a', 1) })
   assert.equal((await pA1).status, 200)
 
@@ -2428,7 +2364,6 @@ test('T2 /v1/session-snapshot: cross-device global cap = 3 and finally release o
   assert.equal(rejectedB2.status, 429)
   assert.deepEqual(await rejectedB2.json(), { ok: false, error: { code: 'too-many-snapshots' } })
 
-  // 4) Release remaining 3 slots via stream error, non-snapshot first frame, and normal completion.
   gates[1].reject(new Error('stream boom'))
   assert.equal((await pA2).status, 502)
 
@@ -2438,7 +2373,6 @@ test('T2 /v1/session-snapshot: cross-device global cap = 3 and finally release o
   gates[3].resolve({ done: false, value: snapshotPayload('S-a', 2) })
   assert.equal((await pC2).status, 200)
 
-  // 5) All 3 global slots are released -> 3 fresh concurrent requests across devices all succeed.
   const f1 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devA))
   const f2 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devB))
   const f3 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devC))
@@ -2464,7 +2398,6 @@ test('Slice 2: POST /v1/invoke serves binary-envelope when x-zr-binary-envelope=
   const server = await startServer(handler)
   t.after(() => server.stop())
 
-  // 1. With x-zr-binary-envelope: 1 -> raw binary-envelope response (no base64, no gzip)
   const binRes = await server.fetch(
     '/_dsh/zen-remote/relay/v1/invoke',
     post(
@@ -2483,7 +2416,6 @@ test('Slice 2: POST /v1/invoke serves binary-envelope when x-zr-binary-envelope=
   assert.equal(decoded.value.version, 'v-pdf-1')
   assert.deepEqual(Array.from(decoded.value.data), Array.from(rawBytes))
 
-  // 2. Legacy caller without x-zr-binary-envelope -> JSON with $zr-u8 marker
   const legacyRes = await server.fetch(
     '/_dsh/zen-remote/relay/v1/invoke',
     post(
@@ -2518,7 +2450,6 @@ test('Slice 3: POST /v1/invoke honors x-zr-if-version for binary methods and ski
   const server = await startServer(handler2)
   t.after(() => server.stop())
 
-  // 1. Matching x-zr-if-version -> 200 { ok: true, notModified: true, version } JSON (no binary payload)
   const hitRes = await server.fetch(
     '/_dsh/zen-remote/relay/v1/invoke',
     post(
@@ -2531,7 +2462,6 @@ test('Slice 3: POST /v1/invoke honors x-zr-if-version for binary methods and ski
   assert.equal(hitRes.headers.get('x-zr-content-encoding'), null)
   assert.deepEqual(await hitRes.json(), { ok: true, notModified: true, version: 'mtime:100' })
 
-  // 2. Stale x-zr-if-version -> full binary-envelope response
   currentVersion = 'mtime:200'
   const missRes = await server.fetch(
     '/_dsh/zen-remote/relay/v1/invoke',
@@ -2547,7 +2477,6 @@ test('Slice 3: POST /v1/invoke honors x-zr-if-version for binary methods and ski
   assert.equal(decoded.value.version, 'mtime:200')
   assert.deepEqual(Array.from(decoded.value.data), Array.from(rawBytes))
 
-  // 3. Unshared session with matching x-zr-if-version STILL gets 403 not-shared
   const unsharedRes = await server.fetch(
     '/_dsh/zen-remote/relay/v1/invoke',
     post(
@@ -2635,7 +2564,6 @@ test('PR78-2: queued sessionStatus/follow frames are re-checked against share ac
       const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
       writes.push(text)
       if (writes.length === 1 && sawFirstFrame) sawFirstFrame()
-      // Apply backpressure right on the first frame so subsequent writes queue on writeChain
       return !backpressured
     },
     end(chunk) {
@@ -2667,17 +2595,13 @@ test('PR78-2: queued sessionStatus/follow frames are re-checked against share ac
   const recA = (turn) => ({ sessionId: 'session-a', completedTurn: turn, failed: false, readTurn: turn - 1, manualUnread: false })
   const recB = (turn) => ({ sessionId: 'session-b', completedTurn: turn, failed: false, readTurn: turn - 1, manualUnread: false })
 
-  // 1. Upstream sends baseline([A, B]); session-a is cached server-side, [B] is written & backpressured
   pushFrame({ type: 'baseline', items: [recA(1), recB(1)] })
   await firstFrameWritten
 
-  // 2. While writeChain is blocked on drain: share(session-a) queues changed(session-a) on writeChain,
-  //    then unshare(session-a) revokes it before drain releases writeChain
   parts.store.share('session-a')
   parts.store.unshare('session-a')
   await new Promise((r) => setTimeout(r, 10))
 
-  // 3. Release backpressure, send a session-b update, and end stream
   backpressured = false
   res.emit('drain')
   pushFrame({ type: 'changed', state: recB(2) })
@@ -2785,7 +2709,6 @@ test('PR78-R2-M1: gzip-negotiated sessionStatus/follow rechecks accessibility on
     ...extra,
   })
 
-  // 1. Baseline (>1024 B via pad on cached idA): compressCount=1 unshares idA and fails -> filtered baseline excludes idA
   pushFrame({ type: 'baseline', items: [mkState(idA, 1, { pad: 'p'.repeat(1100) }), mkState(idB, 1)] })
   const res = await resPromise
   assert.equal(res.status, 200)
@@ -2810,13 +2733,11 @@ test('PR78-R2-M1: gzip-negotiated sessionStatus/follow rechecks accessibility on
 
   await readUntil(() => lines.some((l) => l.type === 'frame'))
 
-  // 2. Changed (>1024 B): compressCount=2 unshares idA and fails -> frame must be dropped completely
   parts.store.share(idA)
   await new Promise((r) => setTimeout(r, 15))
   pushFrame({ type: 'changed', state: mkState(idB, 2) })
   await readUntil(() => lines.some((l) => l.type === 'frame' && l.frame?.type === 'changed' && l.frame?.state?.completedTurn === 2))
 
-  // 3. Changed (>1024 B): compressCount=3 unshares idA and succeeds -> frame must ALSO be dropped
   parts.store.share(idA)
   await new Promise((r) => setTimeout(r, 15))
   pushFrame({ type: 'changed', state: mkState(idB, 3) })

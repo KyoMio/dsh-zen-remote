@@ -1,9 +1,4 @@
 #!/usr/bin/env node
-/**
- * Manual maintainer script verifying the better-sidebar adapter's method
- * table and surfaces whitelist against unpacked tarballs in /tmp/bs-versions/.
- * Not run by `npm test`; exits 0 with a note if /tmp/bs-versions/ is absent.
- */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'

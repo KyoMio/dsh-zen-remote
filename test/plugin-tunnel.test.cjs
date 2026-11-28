@@ -48,8 +48,8 @@ function startUpstream() {
   const server = net.createServer((socket) => {
     const entry = { socket, head: '', closed: false }
     state.connections.push(entry)
+    socket.on('error', () => {})
     socket.on('data', (chunk) => {
-      // Accumulate until the blank line (end of the HTTP head).
       if (!entry.headDone) {
         entry.head += chunk.toString('utf8')
         if (entry.head.includes('\r\n\r\n')) {
@@ -87,7 +87,6 @@ async function makeTunnel({ consent = {}, ...overrides } = {}) {
   const upstream = await startUpstream()
   const consentBox = { map: consent }
   const loopback = {
-    // The tunnel only needs the cookie: a fixed pair, no exchange.
     cookieHeader: async () => 'dsh-auth=tunnel',
   }
   const tunnel = tunnelMod.createPluginTunnel({
@@ -150,7 +149,7 @@ function readLines(res) {
       try {
         read = await reader.read()
       } catch {
-        break // the body was aborted/cancelled — the reading ends here
+        break
       }
       if (read.done) break
       buffer += decoder.decode(read.value, { stream: true })
@@ -206,28 +205,22 @@ test('PB-10 tunnel: the validation chain answers through the tunnel lens', async
   const wiring = await makeTunnel()
   const { base, stop } = await startTunnelServer(wiring.tunnel)
   try {
-    // An ordinary (non-upgrade) route: the shared chain passes it but the
-    // tunnel's own wall refuses — 404 route-undeclared.
     const httpRoute = await openTunnel(base, { path: '/panel/http' })
     assert.equal(httpRoute.status, 404)
     assert.equal(httpRoute.marker, 'route-undeclared')
 
-    // Unknown plugin.
     const unknown = await openTunnel(base, { plugin: 'nope' })
     assert.equal(unknown.status, 404)
     assert.equal(unknown.marker, 'plugin-unknown')
 
-    // Version mismatch.
     const mismatch = await openTunnel(base, { version: '9.9.9' })
     assert.equal(mismatch.status, 409)
     assert.equal(mismatch.marker, 'plugin-mismatch')
 
-    // Unshared session.
     const unshared = await openTunnel(base, { query: 'sessionId=session-secret' })
     assert.equal(unshared.status, 403)
     assert.equal(unshared.marker, 'not-shared')
 
-    // Missing websocket key; CR/LF in a header value.
     const noKey = await openTunnel(base, { headers: { 'sec-websocket-version': '13' } })
     assert.equal(noKey.status, 400)
     assert.equal(noKey.marker, 'bad-request')
@@ -267,8 +260,6 @@ test('PB-10 tunnel: consent gates server-scope upgrades; the happy path dials th
     const open = JSON.parse(openLine)
     assert.equal(open.type, 'open')
     assert.match(open.tunnel, /^[0-9a-f]{32}$/)
-    // The upstream dialed: the upgrade request with Host, Upgrade headers,
-    // the cookie, and NO Origin.
     await waitFor(() => wiring.upstream.state.connections.some((c) => c.headDone))
     const conn = wiring.upstream.state.connections.at(-1)
     assert.ok(conn, 'the upstream was dialed')
@@ -280,7 +271,6 @@ test('PB-10 tunnel: consent gates server-scope upgrades; the happy path dials th
     assert.match(conn.head, /Cookie: dsh-auth=tunnel/)
     assert.ok(!/origin:/i.test(conn.head), 'no Origin is written')
 
-    // Client aborts the open stream → the upstream socket is destroyed.
     const conn2 = conn
     abortOpen.abort()
     await waitFor(() => conn2.closed === true)
@@ -304,7 +294,6 @@ test('PB-10 tunnel: device binding, ordered sends, out-of-order closes, budget o
       body: 'x',
     })
   try {
-    // Upstream answers 101 and records incoming bytes.
     wiring.upstream.hooks.onConnection = (entry) => {
       entry.socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
     }
@@ -314,12 +303,10 @@ test('PB-10 tunnel: device binding, ordered sends, out-of-order closes, budget o
     const tunnelId = JSON.parse(openLine).tunnel
     await waitFor(() => wiring.upstream.state.connections.some((c) => c.headDone))
 
-    // Another device's send is tunnel-unknown.
     const foreign = await send(tunnelId, 0, 'dev-2')
     assert.equal(foreign.status, 404)
     assert.equal((await foreign.json()).error.code, 'tunnel-unknown')
 
-    // In-order sends answer ok and reach the upstream.
     const first = await send(tunnelId, 0)
     assert.equal(first.status, 200)
     const second = await send(tunnelId, 1)
@@ -356,7 +343,6 @@ test('PB-10 tunnel: device binding, ordered sends, out-of-order closes, budget o
     const recovery = await openTunnel(base)
     assert.equal(recovery.status, 200, 'a freed slot is reusable')
 
-    // Close is idempotent and answers ok even for an unknown id.
     const closed = await fetch(`${base}/close`, { method: 'POST', headers: { 'x-zen-remote-device': 'dev-1', 'x-zr-tunnel': tunnelId } })
     assert.equal(closed.status, 200)
     const again = await fetch(`${base}/close`, { method: 'POST', headers: { 'x-zen-remote-device': 'dev-1', 'x-zr-tunnel': tunnelId } })
@@ -503,7 +489,6 @@ test('T6 plugin-tunnel: json-body gate enforces share check on binary 0x2 frames
   })
 
   try {
-    // 1. Binary frame (opcode=0x2) with unshared sessionId -> 403 not-shared
     const open1 = await fetch(`${base}/open`, {
       method: 'POST',
       headers: {
@@ -530,7 +515,6 @@ test('T6 plugin-tunnel: json-body gate enforces share check on binary 0x2 frames
       await r1.cancel().catch(() => {})
     }
 
-    // 2. Fragmented frame (fin=false, opcode=0x1) -> 400 bad-request
     const open2 = await fetch(`${base}/open`, {
       method: 'POST',
       headers: {
@@ -554,7 +538,6 @@ test('T6 plugin-tunnel: json-body gate enforces share check on binary 0x2 frames
       await r2.cancel().catch(() => {})
     }
 
-    // 3. Control frame (ping=0x9, fin=true) -> 200 allowed
     const open3 = await fetch(`${base}/open`, {
       method: 'POST',
       headers: {
@@ -630,7 +613,6 @@ test('T6 plugin-tunnel: pumpDownstream drains buffered tail after backpressure w
     const countBeforeDrain = writtenLines.filter((l) => l.type === 'data').length
     assert.equal(countBeforeDrain, 1)
 
-    // Release backpressure: remaining buffered tail must flush immediately on drain without waiting for new upstream data
     backpressured = false
     res.emit('drain')
     await waitFor(() => {

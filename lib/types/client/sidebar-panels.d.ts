@@ -61,6 +61,5 @@ export declare function toggleSidebarTarget(target: SidebarTarget): void;
  * clicking it blind against a closed panel would REOPEN it).
  */
 export declare function closeOpenSidebar(): boolean;
-/** Start with the chat on a short landscape screen; leave later tool opens alone. */
 export declare function collapseInitialLandscapePanels(rightbar: HTMLElement): () => void;
 //# sourceMappingURL=sidebar-panels.d.ts.map

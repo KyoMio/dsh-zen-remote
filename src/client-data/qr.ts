@@ -17,9 +17,7 @@ interface QrVersion {
   readonly size: number
   readonly dataCodewords: number
   readonly eccCodewords: number
-  /** Alignment-pattern centers; v1 has none. */
   readonly alignment: readonly number[] | null
-  /** Byte-mode payload capacity (data codewords minus mode+len header). */
   readonly capacity: number
 }
 
@@ -30,8 +28,6 @@ const VERSIONS: readonly QrVersion[] = [
   { size: 33, dataCodewords: 80, eccCodewords: 20, alignment: [6, 26], capacity: 78 },
   { size: 37, dataCodewords: 108, eccCodewords: 26, alignment: [6, 30], capacity: 106 },
 ]
-
-// --- Galois field GF(256), polynomial 0x11d -----------------------------------
 
 const EXP = new Uint8Array(512)
 const LOG = new Uint8Array(256)
@@ -54,10 +50,6 @@ function gfMul(a: number, b: number): number {
   return EXP[la + lb] ?? 0
 }
 
-/** Reed–Solomon remainder of `data` under the generator for `eccLen` check
- * codewords (LFSR division). The generator is ∏(x − α^i), i = 0…eccLen−1,
- * coefficients high-order first; g[j]·x lands at index j, g[j]·α^i at
- * index j+1. */
 function rsRemainder(data: Uint8Array, eccLen: number): Uint8Array {
   let generator: number[] = [1]
   for (let i = 0; i < eccLen; i++) {
@@ -86,8 +78,6 @@ function rsRemainder(data: Uint8Array, eccLen: number): Uint8Array {
   return remainder
 }
 
-// --- bit assembly --------------------------------------------------------------
-
 class BitBuffer {
   readonly bits: number[] = []
 
@@ -98,10 +88,9 @@ class BitBuffer {
 
 function buildCodewords(text: Uint8Array, version: QrVersion): Uint8Array {
   const buffer = new BitBuffer()
-  buffer.push(0b0100, 4) // byte mode
+  buffer.push(0b0100, 4)
   buffer.push(text.length, 8)
   for (const byte of text) buffer.push(byte, 8)
-  // Terminator (up to 4 zero bits), then pad to a byte boundary.
   buffer.push(0, Math.min(4, version.dataCodewords * 8 - buffer.bits.length))
   while (buffer.bits.length % 8 !== 0) buffer.push(0, 1)
   const bytes: number[] = []
@@ -110,13 +99,10 @@ function buildCodewords(text: Uint8Array, version: QrVersion): Uint8Array {
     for (let j = 0; j < 8; j++) byte = (byte << 1) | (buffer.bits[i + j] ?? 0)
     bytes.push(byte)
   }
-  // Pad alternately 0xEC / 0x11 to the data capacity.
   for (let pad = 0; bytes.length < version.dataCodewords; pad++) bytes.push(pad % 2 === 0 ? 0xec : 0x11)
   const remainder = rsRemainder(Uint8Array.from(bytes), version.eccCodewords)
   return Uint8Array.from([...bytes, ...remainder])
 }
-
-// --- matrix ---------------------------------------------------------------------
 
 type Grid = (boolean | null)[][]
 
@@ -143,8 +129,6 @@ function placeFinder(grid: Grid, row: number, col: number): void {
 function placeAlignment(grid: Grid, centers: readonly number[]): void {
   for (const row of centers) {
     for (const col of centers) {
-      // Skip the centers that sit inside a finder's 7×7 (only possible at
-      // the three corners; versions 2–5 have none).
       let overlapsFinder = false
       for (const [fr, fc] of [[0, 0], [0, grid.length - 7], [grid.length - 7, 0]] as const) {
         if (row >= fr - 1 && row <= fr + 7 && col >= fc - 1 && col <= fc + 7) overlapsFinder = true
@@ -162,8 +146,6 @@ function placeAlignment(grid: Grid, centers: readonly number[]): void {
 
 function reserveFormatAreas(grid: Grid): void {
   const n = grid.length
-  // `false` marks RESERVED (kept from the data placer, overwritten by the
-  // real format bits later); null stays "free for data".
   const put = (row: number, col: number, value: boolean): void => {
     const target = grid[row]
     if (target !== undefined) target[col] = value
@@ -174,17 +156,13 @@ function reserveFormatAreas(grid: Grid): void {
   }
   for (let i = 0; i < 8; i++) {
     put(n - 1 - i, 8, false)
-    // NOTE: unlike the first copy there is NO skip here — the second copy
-    // crosses no timing pattern, and leaving one cell unreserved (the
-    // first-copy rule pasted over) would let a data bit land inside it and
-    // desynchronize the whole stream (v2+).
     put(8, n - 1 - i, false)
   }
-  put(n - 8, 8, true) // the fixed dark module
+  put(n - 8, 8, true)
 }
 
 function formatBits(mask: number): number {
-  const data = (0b01 << 3) | mask // ECC level L
+  const data = (0b01 << 3) | mask
   let rem = data << 10
   for (let i = 4; i >= 0; i--) {
     if ((rem >>> (i + 10)) & 1) rem ^= 0x537 << i
@@ -214,22 +192,15 @@ function placeFormat(grid: Grid, mask: number): void {
 
 function placeData(grid: Grid, codewords: Uint8Array): void {
   const n = grid.length
-  // Fixed mask 0: (row + col) even flips. Any mask decodes; the penalty
-  // optimization is optional and this keeps the implementation small.
   const maskFlips = (row: number, col: number): boolean => (row + col) % 2 === 0
   let bitIndex = 7
   let byteIndex = 0
   let increment = -1
   let row = n - 1
-  // The standard two-column zigzag: from the bottom-right corner upward,
-  // column PAIR by column PAIR, skipping the timing column pair (6).
   for (let right = n - 1; right >= 0; right -= 2) {
     if (right === 6) right = 5
-    // Fill the pair top-to-bottom or bottom-to-top until the edge.
     while (true) {
       const cells = grid[row]
-      // `row` is always in range here (the while loop flips before that can
-      // change); the guard only keeps a future invariant break non-fatal.
       if (cells === undefined) break
       for (let col = right; col >= right - 1; col--) {
         const current = cells[col]
@@ -256,10 +227,6 @@ function placeData(grid: Grid, codewords: Uint8Array): void {
   }
 }
 
-/**
- * The QR matrix for `text` (UTF-8, byte mode), or null when it does not fit
- * into a version-5-L symbol (106 bytes).
- */
 export function qrMatrix(text: string): boolean[][] | null {
   const bytes = new TextEncoder().encode(text)
   const version = VERSIONS.find((candidate) => candidate.capacity >= bytes.length)
@@ -269,7 +236,6 @@ export function qrMatrix(text: string): boolean[][] | null {
   placeFinder(grid, 0, version.size - 7)
   placeFinder(grid, version.size - 7, 0)
   if (version.alignment !== null) placeAlignment(grid, version.alignment)
-  // Timing patterns.
   for (let i = 8; i < version.size - 8; i++) {
     const timingRow = grid[6]
     const column = grid[i]

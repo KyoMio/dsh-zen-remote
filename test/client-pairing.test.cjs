@@ -17,8 +17,6 @@ const PAIRING_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'client-pair
 let pairing
 test.before(async () => { pairing = await import(PAIRING_URL) })
 
-// ---- normalizeServerUrl ------------------------------------------------------
-
 test('http is accepted for every allowed private IPv4 range and rejected outside it', () => {
   // 172.16.0.0/12 edges: 172.15 is outside, 172.16/172.31 inside, 172.32 outside.
   assert.equal(pairing.normalizeServerUrl('http://172.15.0.1:3088').ok, false)
@@ -30,7 +28,6 @@ test('http is accepted for every allowed private IPv4 range and rejected outside
   assert.equal(pairing.normalizeServerUrl('http://100.64.0.1:3088').ok, true)
   assert.equal(pairing.normalizeServerUrl('http://100.127.255.254:3088').ok, true)
   assert.equal(pairing.normalizeServerUrl('http://100.128.0.1:3088').ok, false)
-  // 10.0.0.0/8, 192.168.0.0/16, 127.0.0.0/8.
   assert.equal(pairing.normalizeServerUrl('http://10.1.2.3:3088').ok, true)
   assert.equal(pairing.normalizeServerUrl('http://11.0.0.1:3088').ok, false)
   assert.equal(pairing.normalizeServerUrl('http://192.168.1.10:3088').ok, true)
@@ -97,8 +94,6 @@ test('acceptance sample: public http refused, LAN http and public https accepted
   assert.equal(pairing.normalizeServerUrl('https://dsh.example.com').ok, true)
 })
 
-// ---- classifyClaimResponse ---------------------------------------------------
-
 test('classifyClaimResponse: the success shape carries token, device id and name', () => {
   assert.deepEqual(
     pairing.classifyClaimResponse(200, { ok: true, id: 'abcd1234', name: '台式机', token: 'tok-xyz' }),
@@ -141,8 +136,6 @@ test('classifyClaimResponse: anything else is unexpected', () => {
   assert.equal(pairing.classifyClaimResponse(0, undefined).code, 'unexpected')
   assert.equal(pairing.classifyClaimResponse(404, { ok: true, token: 't' }).code, 'unexpected', '404 never counts as success')
 })
-
-// ---- classifyProbe -----------------------------------------------------------
 
 test('classifyProbe: no HTTP answer at all is unreachable', () => {
   assert.equal(pairing.classifyProbe({ kind: 'error' }), 'unreachable')

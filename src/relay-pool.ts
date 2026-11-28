@@ -41,7 +41,6 @@ import {
   upsertPairedServer,
 } from './state-store.js'
 
-/** One entry's name inputs for {@link deriveDisplayServerNames}. */
 export interface ServerNameEntry {
   entryId: string
   serverName: string
@@ -78,21 +77,13 @@ export function deriveDisplayServerNames(entries: readonly ServerNameEntry[]): M
   return out
 }
 
-/** One live pool entry as the callers see it. */
 export interface RelayPoolEntryView {
-  /** The stable state-file record id. */
   entryId: string
-  /** The normalized server address. */
   serverUrl: string
-  /** The handshake's server id; the persisted record id until one lands. */
   serverId: string | undefined
-  /** The handshake's server name; the persisted name until one lands. */
   serverName: string | undefined
-  /** {@link deriveDisplayServerNames} over the current entries. */
   displayName: string
-  /** The live client. */
   client: RelayClient
-  /** When the pairing was first added (epoch ms). */
   createdAt: number
 }
 
@@ -102,42 +93,24 @@ export interface RelayPoolEntryView {
 export type RelayPoolRemovalReason = 'unpair' | 'dedupe' | 'virtual'
 
 export interface RelayPoolOptions {
-  /** The state file (`<DSH_HOME>/zen-remote-state.json`). */
   stateFile: string
-  /** The row's legacy single-server credentials, read once at startup: when
-   * the paired list is still empty they become `servers[0]`. */
   legacySource?: () => { serverUrl?: string; deviceToken?: string } | undefined
   /** This side's own interface fingerprints (T42), handed to every client.
    * May be async (the real wiring computes against the typert registry,
    * which loads package by package); the clients await it per handshake. */
   computeOwnFingerprints: () => Record<string, string> | Promise<Record<string, string>>
-  /** Outbound fetch for the clients; defaults to the global one. */
   fetchImpl?: typeof fetch
-  /** Clock for the clients' reconnect machinery; defaults to the real one. */
   clock?: RelayClock
-  /** Per-request timeout (ms) forwarded to each created {@link RelayClient};
-   * defaults to {@link createRelayClient}'s built-in 15000ms. */
   requestTimeoutMs?: number
-  /** The client factory; injectable so tests run without sockets. */
   createClient?: typeof createRelayClient
-  /** Every client state change, with the entry it belongs to. */
   onStateChange?: (event: { entryId: string; serverId?: string; state: RelayState; lastError?: string }) => void
-  /** Every entry removal, with why it left. */
   onServerRemoved?: (removed: { entryId: string; serverId?: string; reason: RelayPoolRemovalReason }) => void
   // -- PG-2: the live pairing cap ------------------------------------------
   // All three getters are read PER CALL (never snapshotted at construction):
   // `maxServers` is a volatile row field, so a config change must reach the
   // next pair()/status read without reloading the row.
-  /** The locally configured cap (`resolveConfig`'s `maxServers`), live.
-   * Missing answers {@link MAX_PAIRED_SERVERS}. */
   getMaxServers?: () => number
-  /** Which config layer supplied the current `maxServers` (live). Only
-   * `'default'` lets the network's cap win OUTRIGHT; a user-chosen value is
-   * only lowered by it, never raised. Missing behaves like `'default'`. */
   getMaxServersSource?: () => ConfigSource | undefined
-  /** The gateway's announced total member cap, INCLUDING this node (peer mode:
-   * the state file's `peerNetwork.maxPeersFromGateway`), live. Missing or invalid
-   * (<2) means "no network cap known" and local configuration answers alone. */
   getPeerNetworkCap?: () => number | undefined
   /** Peer mode: do not load or migrate persisted `client`-mode paired servers
    * from `zen-remote-state.json` — only virtual network mounts belong in the
@@ -159,7 +132,6 @@ interface PoolEntry {
 }
 
 export interface RelayPool {
-  /** Every entry in pairing order, with fresh display names. */
   entries(): RelayPoolEntryView[]
   /** The EFFECTIVE pairing cap right now (PG-2): the locally configured
    * `maxServers` (its getter is live), except in peer mode under a network-
@@ -167,18 +139,12 @@ export interface RelayPool {
    * gateway's remote capacity (total minus self) and a user-chosen one is only
    * lowered by it. */
   maxServers(): number
-  /** Locate one entry by its state-file record id. */
   getByEntryId(entryId: string): RelayPoolEntryView | undefined
-  /** Locate one entry by its (handshake or persisted) server id. */
   getByServerId(serverId: string): RelayPoolEntryView | undefined
-  /** Add or re-pair one server: the record lands on disk first, then the
-   * live half follows (re-credentialed in place, or a fresh client). */
   pair(input: { serverUrl: string; token: string; deviceId?: string; deviceName?: string }): Promise<
     { ok: true; entry: RelayPoolEntryView; replaced: boolean } | { ok: false; code: 'invalid-url' | 'limit-reached' }
   >
-  /** Stop and remove one entry (disk record included). */
   unpair(entryId: string): boolean
-  /** Stop everything and empty the paired list; answers the record count. */
   unpairAll(): number
   /** Mount one MEMORY-ONLY virtual entry (PG-8, PeerEngine): its client
    * reaches a joined peer through the mux's `fetchImpl` — the E2EE virtual
@@ -187,12 +153,8 @@ export interface RelayPool {
    * file, never runs the handshake dedupe, never counts against `pair()`'s
    * disk cap. */
   mountVirtual(input: { entryId: string; serverId: string; serverName: string; fetchImpl: typeof fetch }): RelayPoolEntryView
-  /** Unmount one virtual entry (peer left / mismatch / disabled). */
   unmountVirtual(entryId: string): boolean
-  /** Update one mounted virtual entry's serverName (peer rename) and notify
-   * pool listeners so merged workspace titles refresh immediately. */
   updateVirtualName(entryId: string, serverName: string): boolean
-  /** Whether an entry id is currently a mounted virtual entry. */
   isVirtual(entryId: string): boolean
   /** One entry's immediate reconnect, or every `offline` client's. Answers
    * whether any attempt was started. */
@@ -202,21 +164,13 @@ export interface RelayPool {
   probeAndRestoreAll(): Promise<{ reachable: boolean; reconnected: boolean }>
   /** Forward a device rename to every paired server (T59). */
   queueDeviceNameAll(name: string): void
-  /** Stop every client and detach the listeners (row teardown). */
   stop(): void
 }
 
-/**
- * Build the pool: one legacy migration pass, then one client per persisted
- * record, each with a fire-and-forget startup connect — a failed first dial
- * is the backoff ladder's business, exactly like the single-client wiring
- * before it.
- */
 export function createRelayPool(options: RelayPoolOptions): RelayPool {
   const stateFile = options.stateFile
   const createClientImpl = options.createClient ?? createRelayClient
 
-  /** Insertion order = pairing order = `listPairedServers` order. */
   const pool = new Map<string, PoolEntry>()
 
   /** The handshake id a view should report: live handshake first, then the
@@ -327,21 +281,15 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
     const entry: PoolEntry = { record, client: createClientFor(record), unsubscribe: () => {} }
     attach(entry)
     pool.set(record.id, entry)
-    // Startup dials are fire-and-forget: the failure is the client's own
-    // backoff ladder's business, never the wiring's (same as index.ts).
     void entry.client.connect().catch(() => {})
   }
 
-  // Startup: fold the legacy row credentials in (only when the list is still
-  // empty), then one client per record — skipped in peer mode so non-network
-  // paired records stay dormant until switching back to client mode.
   if (options.skipPersistedServers !== true) {
     const legacy = options.legacySource?.()
     if (legacy !== undefined) {
       try {
         migrateLegacyClientIntoServers(stateFile, legacy)
       } catch {
-        // Best effort — the row keeps its credentials for the next start.
       }
     }
     for (const record of listPairedServers(stateFile)) addEntry(record)
@@ -396,8 +344,6 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
       } else {
         addEntry(result.record)
       }
-      // The entry is in the pool by now by construction; entries() also gives
-      // it the dedupe-numbered display name the other views would show.
       const view = entries().find((candidate) => candidate.entryId === result.record.id)
       return { ok: true, entry: view as RelayPoolEntryView, replaced: result.replaced }
     },
@@ -426,7 +372,6 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
       }
       const record: PairedServerRecord = {
         id: input.entryId,
-        // A placeholder origin — the mux's fetch never opens a socket for it.
         serverUrl: `http://zr-peer-${input.serverId}.virtual`,
         token: 'peer-virtual',
         serverId: input.serverId,
@@ -489,9 +434,6 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
           reason: 'unpair',
         })
       }
-      // Memory-only stragglers (a record removed underneath us mid-flight):
-      // stop them too — unpairAll means ALL — without a second announcement
-      // for the ones the disk pass already reported.
       for (const entry of [...pool.values()]) {
         detach(entry)
         if (!onDisk.has(entry.record.id)) {
@@ -539,5 +481,4 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
   }
 }
 
-/** Re-exported so the pool's consumers never import state-store for the cap. */
 export { MAX_PAIRED_SERVERS }

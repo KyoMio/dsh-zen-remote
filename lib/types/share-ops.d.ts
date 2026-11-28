@@ -52,21 +52,6 @@ export interface TurnBoundaryLike {
     openTurnStartSeq?: unknown;
     lastTurn?: unknown;
 }
-/**
- * Whether `session` is an unseeded, non-subagent blank session (zero turns
- * ever started). DSH's `createInWorkspace` reuses persisted blank sessions
- * via `session/create` → `agents.resume` (`source: 'resume'`); judging
- * blankness lets `agent/created` auto-share a reclaimed blank placeholder
- * while keeping established conversations closed across reopens.
- *
- * Prefers `turnBoundaryOf(session)` (DSH's `sessionProjections`-backed
- * `ctx.agents.turnBoundaryOf`, the predicate `dsh-api-session-controller`'s
- * own `isBlank` uses: `openTurnStartSeq === null && lastTurn === 0`); falls
- * back to `session.snapshotEvents()` when `turnBoundaryOf` is absent (DSH
- * 0.1.7 compatibility or unit-test mocks; ponytail: remove `snapshotEvents`
- * fallback once 0.1.7 support is dropped and `@deepseek-ai/dsh-session`
- * retires synchronous event-log reads).
- */
 export declare function isBlankSession(session: CreatedSessionLike | undefined | null, turnBoundaryOf?: ((session: CreatedSessionLike) => TurnBoundaryLike | undefined) | undefined): boolean;
 /**
  * Whether `event` is the very first `turn/start` (`turn === 1`) of an
@@ -98,28 +83,9 @@ export declare function isFirstTurnStart(session: {
  */
 export declare function restoreBusy(store: ShareStore, listAgents: () => readonly AgentStatusLike[]): void;
 export interface OnSessionCreatedOptions {
-    /** The shared-session table the decision writes into. */
     store: ShareStore;
-    /** The volatile `autoShareNewSessions` knob, resolved by the caller AT
-     * EVENT TIME — never snapshotted at apply. */
     autoShare: boolean;
-    /** Ancestor lookup for fork-source reachability (the same index the
-     * activity tracker and relay use). */
     parentOf: (id: string) => string | undefined;
 }
-/**
- * The share decision for one freshly created session (the `agent/created`
- * `source: 'startup'` payload's session header). Returns whether the session
- * entered the table.
- *
- * Three shapes, judged off the header alone:
- * - subagent child (`origin === 'subagent'`): never enters the table — it
- *   borrows reachability from its ancestor chain.
- * - fork (`parentSession` set, origin absent): an ORDINARY user-created
- *   session (its header has no subagent marker), so the auto-share knob
- *   applies to it exactly as to a top-level one, with the fork source as an
- *   extra path: shared when its source is accessible OR the knob is on.
- * - top-level: shared only when the auto-share knob is on right now.
- */
 export declare function onSessionCreated(header: CreatedSessionHeaderLike | undefined | null, options: OnSessionCreatedOptions): boolean;
 //# sourceMappingURL=share-ops.d.ts.map

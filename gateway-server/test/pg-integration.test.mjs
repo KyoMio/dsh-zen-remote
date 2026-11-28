@@ -1,24 +1,20 @@
 // PC-06 真实 PostgreSQL 集成测试：schema 初始化、顺序建网/成员持久化、配额拒绝回滚、
 // 并发建网（配额内有界结束、auth/另租户查询不被饿死）、关闭重开持久化。
 // 仅正常功能路径，不包含任何 DoS/攻击复现脚本。
-//
 // 结构性隔离（PC-06 fix1）：每轮运行创建两个独占的随机 schema（前缀 zr_pc06_test_ +
 // 随机 hex，均由本轮 CREATE SCHEMA 成功取得拥有权并记录在本轮变量里）：主 schema 承载
 // PgStore（search_path 定位，close/reopen 始终同一 schema），对照 schema 建同名业务表
 // 与对照行充当「本轮运行之外的数据」。收尾只允许 DROP 本轮成功创建、名字严格匹配
 // 变量的这两个 schema——不写 public、不认领任何既有对象。测试只证明本轮两个 schema
 // 彼此隔离，不宣称检测了所有 public 数据。
-//
 // 有界等待（PC-06 fix1）：并发批次与受控挂起用例均在隔离子进程中运行（父侧真实
 // 总 deadline，超时 SIGKILL；子进程的数据库连接随进程终止被服务端回收，经
 // pg_stat_activity 验证归零）。管理连接（root client）的 connect/query/end 每步
 // 都有超时收口，超时即断开底层 socket，绝不留下活连接。正常路径仍明确 store.close
 // 与 schema 清理。
-//
 // 运行方式：环境变量 ZR_TEST_PG_URL_FILE 指向一个仅含数据库连接 URL 的本地文件
 // （相对路径按 gateway-server 目录解析）。未设置时整组测试 skip；
 // 本单验收必须在真实 PG 上跑通，skip 不算完成。
-//
 // 防挂死兜底：连接附加服务端 statement_timeout（见 STATEMENT_TIMEOUT_MS）。
 // 任何 statement timeout 错误都按失败处理，绝不当作正常拒绝。
 import { describe, test, before, after } from 'node:test';
@@ -42,17 +38,12 @@ const urlFileEnv = process.env.ZR_TEST_PG_URL_FILE;
 const hasPg = (typeof urlDirectEnv === 'string' && urlDirectEnv.trim().length > 0)
   || (typeof urlFileEnv === 'string' && urlFileEnv.trim().length > 0);
 
-/** 服务端 statement_timeout 兜底：超时查询报 57014，测试一律视为失败（而非正常拒绝） */
 const STATEMENT_TIMEOUT_MS = 5000;
-/** 并发批次总 deadline（父侧对子进程的真实等待上限） */
 const BATCH_DEADLINE_MS = 30_000;
-/** 单次健康查询（auth/me 等价路径）允许的最大延迟 */
 const HEALTH_LATENCY_MS = 5_000;
-/** 收尾各步骤（close/drop/清理）的独立等待上限 */
 const TEARDOWN_STEP_MS = 5_000;
 /** 本轮独占 schema 前缀；拥有权 = 本轮 CREATE SCHEMA 成功且名字记录在本轮变量 */
 const SCHEMA_PREFIX = 'zr_pc06_test_';
-/** 管理连接（root client）每一步（connect/query/end）的等待上限 */
 const ROOT_STEP_MS = 5_000;
 
 function readRawDatabaseUrl() {
@@ -63,7 +54,6 @@ function readRawDatabaseUrl() {
   return fs.readFileSync(p, 'utf8').trim();
 }
 
-/** 本轮 schema 的连接 URL：search_path 定位到独占 schema + statement_timeout 兜底 */
 function databaseUrlFor(schema, applicationName) {
   const u = new URL(readRawDatabaseUrl());
   u.searchParams.set('options', `-c statement_timeout=${STATEMENT_TIMEOUT_MS} -c search_path=${schema}`);
@@ -80,7 +70,6 @@ async function withRootClient(url, fn) {
   const mod = await import('pg');
   const Client = (mod.default ?? mod).Client;
   const client = new Client({ connectionString: url });
-  // 超时兜底：直接断开底层 socket，确保任何一步超时后不留活连接
   const hardClose = () => {
     try {
       client.connection?.stream?.destroy();
@@ -107,7 +96,7 @@ async function withRootClient(url, fn) {
     try {
       await step(client.end(), 'end');
     } catch {
-      hardClose(); // end 超时或失败：真实断开 socket
+      hardClose();
     }
   }
 }
@@ -131,13 +120,11 @@ async function bounded(label, ms, promise) {
 
 async function createOwnedSchema(url) {
   const name = SCHEMA_PREFIX + randomBytes(6).toString('hex');
-  // 不带 IF NOT EXISTS：创建失败（撞名/已存在）即本轮失败，绝不把别人已有的 schema 当自己的
   await withRootClient(url, (c) => c.query(`CREATE SCHEMA "${name}"`));
   return name;
 }
 
 async function dropOwnedSchema(url, name) {
-  // 双重守卫：名字必须来自本轮变量且严格匹配前缀；绝不 DROP public 或任何未记录的 schema
   if (typeof name !== 'string' || !name.startsWith(SCHEMA_PREFIX)) {
     throw new Error(`refusing to drop schema not owned by this run: ${String(name)}`);
   }
@@ -221,22 +208,22 @@ function runTestChild(mode, schema, deadlineMs) {
   const enc = (s) => encryptSecret(s, masterKey);
 
   let rawUrl;
-  let ownedSchema = null; // 本轮主 schema（PgStore 所在），CREATE 成功即拥有权事实
-  let canarySchema = null; // 本轮对照 schema（同名业务表 + 对照行），同样为本轮拥有
+  let ownedSchema = null;
+  let canarySchema = null;
   let store;
   let adminId;
-  let tenantId; // 配额场景租户（顺序建网 3 个）
-  let tenant2Id; // 并发批次租户（从 0 开始，50 并发 / 配额 20，由隔离子进程执行）
-  let otherTenantId; // 健康查询用的另一租户
-  let tenantTokenHash; // tenant 的有效会话（重开持久化验证用）
-  let quotaNet; // key 模式网络，承载成员持久化验证
-  let pausedNodeId = 'a1b2c3d4'; // 合同形状：8 位 hex nodeId
+  let tenantId;
+  let tenant2Id;
+  let otherTenantId;
+  let tenantTokenHash;
+  let quotaNet;
+  let pausedNodeId = 'a1b2c3d4';
 
   before(async () => {
     rawUrl = readRawDatabaseUrl();
     ownedSchema = await createOwnedSchema(rawUrl);
     canarySchema = await createOwnedSchema(rawUrl);
-    await seedCanarySchema(rawUrl, canarySchema); // 本轮新建的对照数据（无 IF NOT EXISTS、无覆盖）
+    await seedCanarySchema(rawUrl, canarySchema);
     store = await PgStore.connect(databaseUrlFor(ownedSchema, 'zr_pc06_test_main'));
   });
 
@@ -249,7 +236,6 @@ function runTestChild(mode, schema, deadlineMs) {
         problems.push(`close: ${error.message}`);
       }
     }
-    // 只清理本轮 CREATE 成功取得所有权、名字记录在本轮变量里的两个 schema
     for (const [label, schema] of [
       ['drop 对照 schema', canarySchema],
       ['drop 主 schema', ownedSchema],
@@ -262,7 +248,6 @@ function runTestChild(mode, schema, deadlineMs) {
         }
       }
     }
-    // 清理按拥有权完成的正向验证：本轮两个 schema 在清理后应全部消失
     const remaining = [ownedSchema, canarySchema].filter((s) => s !== null);
     if (remaining.length > 0) {
       try {
@@ -286,7 +271,7 @@ function runTestChild(mode, schema, deadlineMs) {
   });
 
   test('connect：本轮 schema 内八张表齐全且幂等重建不抛错', { timeout: 30_000 }, async () => {
-    await store.initSchema(); // 二次执行验证幂等
+    await store.initSchema();
     const { rows } = await withRootClient(rawUrl, (c) =>
       c.query(
         "SELECT to_regclass(format('%I.%I', $1::text, table_name)) AS reg FROM (VALUES ('system_settings'),('users'),('sessions'),('networks'),('network_members'),('user_groups'),('monthly_relay_usage'),('email_otps')) AS t(table_name)",
@@ -298,19 +283,16 @@ function runTestChild(mode, schema, deadlineMs) {
   });
 
   test('隔离：本轮两个 schema 彼此隔离（对照 schema 的同名表与数据不受 store 影响）', { timeout: 30_000 }, async () => {
-    // store 的读写全部走主 schema（search_path），与对照 schema 的同名表互不可见
     const settings = await store.getSettings();
     assert.equal(typeof settings.maxNetworksPerUser, 'number');
     await store.updateSettings({ maxNetworksPerUser: 3, defaultMaxPeers: 4, relayRateKbps: 2048 });
     assert.equal((await store.getSettings()).maxNetworksPerUser, 3);
-    // GC-2：updateSettings 改配额项 → 默认组对应列同步更新（真实 PG）
     const defaultGroup = await store.getUserGroupByCode('default');
     assert.ok(defaultGroup, 'connect 播种后 grp_default 必须存在');
     assert.equal(defaultGroup.isDefault, true);
     assert.equal(defaultGroup.maxNetworks, 3);
     assert.equal(defaultGroup.maxPeersPerNetwork, 4);
     assert.equal(defaultGroup.relayRateKbps, 2048);
-    // 对照 schema 里的同名表与对照行原样：store 的 settings 写入没有越界
     assert.equal(await readCanaryValue(rawUrl, canarySchema), 'alive', '对照 schema 的数据不受本轮 store 影响');
   });
 
@@ -425,7 +407,7 @@ function runTestChild(mode, schema, deadlineMs) {
       networkId: quotaNet.id,
       verifiedJoinKeyEnc: quotaNet.joinKeyEnc,
       nodeId: pausedNodeId,
-      publicKeyHex: 'a1'.repeat(32), // 合同形状：64 位 hex 公钥
+      publicKeyHex: 'a1'.repeat(32),
       joinKeyMatched: true,
     });
     assert.equal(joined.status, 'authorized');
@@ -436,7 +418,6 @@ function runTestChild(mode, schema, deadlineMs) {
   });
 
   test('GC-2 新表写入：用户组 CRUD、配额到期回退、月度流量、邮箱 OTP 冷却与一次消费', { timeout: 30_000 }, async () => {
-    // 用户组：创建 + code 唯一 + 默认组禁删
     const vip = await store.createUserGroup({
       code: 'pc06vip',
       name: 'PC06 VIP',
@@ -455,7 +436,6 @@ function runTestChild(mode, schema, deadlineMs) {
       (err) => err instanceof StoreError && err.code === 'cannot-delete-default-group',
     );
 
-    // 配额到期：登记组过期 → 有效组回退默认组；清除到期后回到登记组
     await store.updateUserByAdmin(tenantId, { groupId: vip.id, groupExpiresAt: '2020-01-01T00:00:00.000Z' });
     let quota = await store.resolveEffectiveUserQuota(tenantId);
     assert.equal(quota.isExpiredFallback, true);
@@ -467,17 +447,15 @@ function runTestChild(mode, schema, deadlineMs) {
     assert.equal(quota.group.code, 'pc06vip');
     assert.equal(quota.group.monthlyRelayQuotaBytes, 1_000_000_000);
 
-    // 月度流量：既有网络成员的正向字节按属主、按月累计
     await store.flushMemberTelemetry([
       { networkId: quotaNet.id, nodeId: pausedNodeId, relayBytesDelta: 500, lastSeenAt: '2026-10-01T00:00:00.000Z' },
       { networkId: quotaNet.id, nodeId: pausedNodeId, relayBytesDelta: 250, lastSeenAt: '2026-10-20T00:00:00.000Z' },
     ]);
     assert.equal(await store.getMonthlyRelayUsage(tenantId, '2026-10'), 750);
 
-    // 邮箱 OTP：冷却窗口拦截 + 正确码一次消费
     const T0 = Date.now();
     const issued = await store.issueEmailOtp({ email: 'PC06-Otp@Local', purpose: 'signup', codeHash: 'hash-pc06', ttlMs: 600_000, cooldownMs: 60_000, nowMs: T0 });
-    assert.equal(issued.email, 'pc06-otp@local'); // trim + 小写后才进库
+    assert.equal(issued.email, 'pc06-otp@local');
     await assert.rejects(
       store.issueEmailOtp({ email: 'pc06-otp@local', purpose: 'signup', codeHash: 'x', ttlMs: 600_000, cooldownMs: 60_000, nowMs: T0 + 1_000 }),
       (err) => err instanceof StoreError && err.code === 'otp-cooldown',
@@ -487,9 +465,8 @@ function runTestChild(mode, schema, deadlineMs) {
       store.verifyAndConsumeEmailOtp({ email: 'pc06-otp@local', purpose: 'signup', codeHash: 'hash-pc06', maxAttempts: 5, nowMs: T0 + 3_000 }),
       (err) => err instanceof StoreError && err.code === 'otp-invalid',
     );
-    assert.equal(await store.pruneExpiredOtps(T0 + 700_000), 1); // 本用例签发的行已全部到期
+    assert.equal(await store.pruneExpiredOtps(T0 + 700_000), 1);
 
-    // 收尾：tenant 回默认组、删 vip 组，不污染后续配额用例
     await store.updateUserByAdmin(tenantId, { groupId: defaultGroup.id });
     await store.deleteUserGroup(vip.id);
     assert.equal(await store.getUserGroup(vip.id), null);
@@ -499,7 +476,7 @@ function runTestChild(mode, schema, deadlineMs) {
     const fix1Vip = await store.createUserGroup({
       code: 'pc06fix1',
       name: 'PC06 FIX1',
-      isDefault: true, // 活跃默认组从 grp_default 切到本组（三项配额写回 system_settings）
+      isDefault: true,
       maxNetworks: 60,
       maxPeersPerNetwork: 32,
       relayRateKbps: 8192,
@@ -510,11 +487,9 @@ function runTestChild(mode, schema, deadlineMs) {
     let fix1UserId = null;
     let oldGroupUserId = null;
     try {
-      // 未显式指定组的新用户原子归入当前活跃默认组 pc06fix1（COALESCE 子查询）
       fix1UserId = (await store.createUser({ email: 'pc06-fix1@local', passwordHash: 'pw', role: 'user' })).id;
       assert.equal((await store.findUserById(fix1UserId)).groupId, fix1Vip.id);
 
-      // 登记 grp_default（旧默认组、已失活）且配额到期 → 有效组回退当前 is_default 组
       oldGroupUserId = (await store.createUser({ email: 'pc06-fix1-old@local', passwordHash: 'pw', role: 'user', groupId: grpDefault.id })).id;
       await store.updateUserByAdmin(oldGroupUserId, { groupExpiresAt: '2020-01-01T00:00:00.000Z' });
       const quota = await store.resolveEffectiveUserQuota(oldGroupUserId);
@@ -522,8 +497,6 @@ function runTestChild(mode, schema, deadlineMs) {
       assert.equal(quota.assignedGroupId, grpDefault.id);
       assert.equal(quota.group.code, 'pc06fix1');
     } finally {
-      // 收尾恢复状态，不污染后续配额用例：grp_default 重升默认（其 3/4/2048 写回 settings）、
-      // 两个专用用户删除（引用随之消失）、删 pc06fix1 组
       await store.updateUserByAdmin(oldGroupUserId, { groupId: grpDefault.id, groupExpiresAt: null }).catch(() => {});
       if (oldGroupUserId !== null) await store.deleteUser(oldGroupUserId);
       if (fix1UserId !== null) await store.deleteUser(fix1UserId).catch(() => {});
@@ -531,8 +504,6 @@ function runTestChild(mode, schema, deadlineMs) {
       await store.deleteUserGroup(fix1Vip.id);
     }
 
-    // 关闭重连（同一 schema、无 seed）：pc06fix1 已删，活跃默认组是 grp_default，
-    // seedSettings 绝不复活第二个默认组、也不重新插入已删的组
     await store.close();
     store = await PgStore.connect(databaseUrlFor(ownedSchema, 'zr_pc06_test_main'));
     const groups = await store.listUserGroups();
@@ -542,10 +513,8 @@ function runTestChild(mode, schema, deadlineMs) {
       '重连后必须恰有一个活跃默认组',
     );
     assert.equal(await store.getUserGroupByCode('pc06fix1'), null, '已删的组不得在重连时复活');
-    // 重连后设置配额回到 grp_default 的 3/4/2048（isDefault 写回 settings 的双向同步）
     const settings = await store.getSettings();
     assert.deepEqual(settings, { allowSignup: false, maxNetworksPerUser: 3, defaultMaxPeers: 4, relayRateKbps: 2048 });
-    // 重连后未显式指定组的新用户归入 grp_default
     const after = await store.createUser({ email: 'pc06-fix1-after@local', passwordHash: 'pw', role: 'user' });
     try {
       assert.equal(after.groupId, grpDefault.id);
@@ -555,7 +524,6 @@ function runTestChild(mode, schema, deadlineMs) {
   });
 
   test('配额拒绝回滚：第 4 个网络 quota-exceeded，表计数不变，连接仍健康', { timeout: 30_000 }, async () => {
-    // tenant 已建 1 个，配额 3：再补 2 个后第 4 个被拒
     await store.createNetwork({ ownerId: tenantId, name: 'pc06-net-2', admissionMode: 'manual', joinKeyEnc: enc('k2'), maxPeers: 4 });
     await store.createNetwork({ ownerId: tenantId, name: 'pc06-net-3', admissionMode: 'manual', joinKeyEnc: enc('k3'), maxPeers: 4 });
     await assert.rejects(
@@ -564,7 +532,6 @@ function runTestChild(mode, schema, deadlineMs) {
     );
     assert.equal((await store.listNetworksByOwner(tenantId)).length, 3, '配额拒绝后不得残留新行');
 
-    // 拒绝路径之后连接仍健康：admin（免配额）建网成功
     const adminNet = await store.createNetwork({ ownerId: adminId, name: 'pc06-admin-net', admissionMode: 'key', joinKeyEnc: enc('ka'), maxPeers: 2 });
     assert.match(adminNet.id, /^[0-9a-f]{16}$/);
   });
@@ -594,23 +561,20 @@ function runTestChild(mode, schema, deadlineMs) {
       outcome.wallMs < HANG_DEADLINE_MS + 5_000,
       `挂起收尾 ${Math.round(outcome.wallMs)}ms 必须有界（deadline ${HANG_DEADLINE_MS}ms + 宽限）`,
     );
-    // 非 force-exit 假称：服务端视角确认该子进程的连接已随进程终止被回收
     await new Promise((resolve) => setTimeout(resolve, 1_000));
     assert.equal(await countConnections(rawUrl, 'zr_pc06_hang'), 0, '被终止子进程的数据库连接必须已被服务端回收');
     console.info(`[pc06-fix1] 受控挂起收尾: ${Math.round(outcome.wallMs)}ms（deadline ${HANG_DEADLINE_MS}ms），连接归零`);
   });
 
   test('关闭后重新打开（同一 schema）：settings、用户、网络、成员、会话全部持久化', { timeout: 30_000 }, async () => {
-    // 并发批次子进程把配额改成了 20;恢复顺序阶段的 3,让重开断言回到确定状态
     await store.updateSettings({ maxNetworksPerUser: 3 });
     await store.close();
-    store = await PgStore.connect(databaseUrlFor(ownedSchema, 'zr_pc06_test_main')); // 始终同一 schema
+    store = await PgStore.connect(databaseUrlFor(ownedSchema, 'zr_pc06_test_main'));
 
     const settings = await store.getSettings();
     assert.equal(settings.maxNetworksPerUser, 3);
     assert.equal((await store.findUserByEmail('pc06-tenant@local')).id, tenantId);
     assert.equal((await store.listNetworksByOwner(tenantId)).length, 3);
-    // 并发批次的 20 个网络由子进程写入同一 schema，重开后仍在
     assert.equal((await store.listNetworksByOwner(tenant2Id)).length, 20);
 
     const members = await store.listMembers(quotaNet.id);
@@ -621,7 +585,6 @@ function runTestChild(mode, schema, deadlineMs) {
     const seen = await store.getSessionUser(tenantTokenHash, Date.now());
     assert.equal(seen.id, tenantId, '会话重开后仍有效');
 
-    // 重开后的 store 功能完好：admin 免配额建网验证写入路径
     const adminNet = await store.createNetwork({ ownerId: adminId, name: 'pc06-after-reopen', admissionMode: 'key', joinKeyEnc: enc('kr'), maxPeers: 2 });
     assert.equal((await store.getNetwork(adminNet.id)).name, 'pc06-after-reopen');
   });
@@ -638,16 +601,14 @@ function runTestChild(mode, schema, deadlineMs) {
   });
 });
 
-// ---------------------------------------------------------------- PC-07 生产接线（真实 PG）
-
 // 与上一组不同：这里不走 PgStore.connect 直调，而是把 ZR_GATEWAY_DATABASE_URL 等
 // env 喂给 resolveGatewayConfig 再进 startGateway 的生产组装，证明部署配置真的经
 // openStore 播种进了真实 PG——而不是只有测试直接给 store 传 seed 才生效。
 (hasPg ? describe : describe.skip)('PC-07 生产接线：resolveGatewayConfig → startGateway 进真实 PG', () => {
   /** 本轮网关数据目录（master.key）：mkdtemp 独占创建，返回值即拥有权事实；清理只认本轮变量 */
   const DATA_DIR_PREFIX = 'zr-pc07-gw-';
-  let dataDir = null; // 本轮 mkdtemp 返回的独占目录路径；不删除任何固定旧目录
-  let masterKeySnapshot = null; // 首次启动后的 master.key 内容，供重开用例钉住主密钥稳定
+  let dataDir = null;
+  let masterKeySnapshot = null;
 
   /** 删除守卫：只允许删本轮 mkdtemp 创建、前缀匹配且解析后位于 os.tmpdir() 内的目录 */
   function removeOwnedDataDir(dir) {
@@ -663,7 +624,7 @@ function runTestChild(mode, schema, deadlineMs) {
   }
 
   let rawUrl;
-  let ownedSchema = null; // 本轮独占 schema，CREATE 成功即拥有权事实
+  let ownedSchema = null;
 
   const ENV_A = {
     ZR_GATEWAY_ALLOW_SIGNUP: 'true',
@@ -700,7 +661,6 @@ function runTestChild(mode, schema, deadlineMs) {
     return { ...resolveGatewayConfig(env), port: 0 };
   }
 
-  // GC-6b 扩展设置视图的公共段（本组测试未配 SMTP / API Key / publicUrl 的初始形态）
   const EXTENDED_SETTINGS_TAIL = {
     requireEmailVerification: false,
     publicUrl: null,
@@ -730,7 +690,7 @@ function runTestChild(mode, schema, deadlineMs) {
     if (body !== undefined) {
       payload = JSON.stringify(body);
       headers['content-type'] = 'application/json';
-      headers.origin = base; // 写请求过同源门（浏览器形态）
+      headers.origin = base;
     }
     const res = await fetch(base + apiPath, { method, headers, body: payload });
     const text = await res.text();
@@ -766,7 +726,7 @@ function runTestChild(mode, schema, deadlineMs) {
     }
     if (dataDir !== null) {
       try {
-        removeOwnedDataDir(dataDir); // 只删本轮 mkdtemp 创建且通过守卫核对的目录
+        removeOwnedDataDir(dataDir);
       } catch (error) {
         problems.push(`rm dataDir: ${error.message}`);
       }
@@ -798,7 +758,6 @@ function runTestChild(mode, schema, deadlineMs) {
       assert.ok(!raw.includes('adminApiKeyHash'));
       assert.ok(!raw.includes('password'));
 
-      // 控制台路径改一个键 + 建一个网络，供后续重开/缺键用例验证持久化优先
       const patched = await api(gw.base, 'PATCH', '/api/v1/admin/settings', {
         body: { defaultMaxPeers: 24 },
         cookie,
@@ -817,15 +776,13 @@ function runTestChild(mode, schema, deadlineMs) {
   test('已有键保持：不同环境值重开同一 schema，控制台修改与首次播种值都不被覆盖', { timeout: 30_000 }, async () => {
     const gw = await startGateway(resolveForTest(gatewayEnv(ENV_B)));
     try {
-      // 同一数据目录重开必须复用同一主密钥（不改写、不重建）
       assert.deepEqual(fs.readFileSync(path.join(dataDir, 'master.key')), masterKeySnapshot, '主密钥重开必须稳定');
       const res = await api(gw.base, 'GET', '/api/v1/admin/settings', { cookie: await loginAdmin(gw) });
-      // GC-6b 扩展设置视图；播种值与控制台值不被不同环境的重开覆盖
       assert.deepEqual(res.json.data, {
-        allowSignup: true, // ENV_A 播种值保留（ENV_B 是 false）
-        maxNetworksPerUser: 7, // ENV_A 播种值保留（ENV_B 是 50）
-        defaultMaxPeers: 24, // 控制台改过的值保留
-        relayRateKbps: 128, // ENV_A 播种值保留（ENV_B 是 1048576）
+        allowSignup: true,
+        maxNetworksPerUser: 7,
+        defaultMaxPeers: 24,
+        relayRateKbps: 128,
         ...EXTENDED_SETTINGS_TAIL,
       });
     } finally {
@@ -834,7 +791,6 @@ function runTestChild(mode, schema, deadlineMs) {
   });
 
   test('缺键逐键补齐：删除 relay_rate_kbps 后重开，只按本轮环境补该键，admin 与网络保持', { timeout: 30_000 }, async () => {
-    // 模拟旧版本库缺键：root 连接删掉单个设置行（只动本轮独占 schema）
     await withRootClient(rawUrl, (c) =>
       c.query(`DELETE FROM "${ownedSchema}".system_settings WHERE key = $1`, [SETTINGS_KEYS.relayRateKbps]),
     );
@@ -842,15 +798,13 @@ function runTestChild(mode, schema, deadlineMs) {
     const gw = await startGateway(resolveForTest(gatewayEnv(ENV_C)));
     try {
       const res = await api(gw.base, 'GET', '/api/v1/admin/settings', { cookie: await loginAdmin(gw) });
-      // GC-6b 扩展设置视图；唯一缺失的键按本轮 ENV_C 补齐
       assert.deepEqual(res.json.data, {
-        allowSignup: true, // 保留（ENV_C 是 false）
-        maxNetworksPerUser: 7, // 保留（ENV_C 是 2）
-        defaultMaxPeers: 24, // 控制台值保留（ENV_C 是 32）
-        relayRateKbps: 512, // 唯一缺失的键按本轮 ENV_C 补齐
+        allowSignup: true,
+        maxNetworksPerUser: 7,
+        defaultMaxPeers: 24,
+        relayRateKbps: 512,
         ...EXTENDED_SETTINGS_TAIL,
       });
-      // 初始化逻辑不得重置业务数据：admin 可登录、控制台建的网络仍在
       const nets = await api(gw.base, 'GET', '/api/v1/networks', { cookie: await loginAdmin(gw) });
       assert.equal(nets.status, 200);
       assert.ok(
@@ -863,8 +817,6 @@ function runTestChild(mode, schema, deadlineMs) {
   });
 
   test('connect 初始化失败：连接池归还、原始错误原样抛出（受控正常存储失败，隔离子进程）', { timeout: 30_000 }, async () => {
-    // search_path 指向不存在的 schema：连接建立、建表必失败的纯配置型存储错误，
-    // 不涉及权限操纵或网络攻击。子进程内完成失败与归还计数（显式 exit，泄漏不挂进程）。
     const outcome = await runTestChild('init-fail', ownedSchema, 20_000);
     assert.equal(outcome.spawnError, undefined, `子进程启动失败: ${outcome.spawnError}`);
     assert.equal(outcome.code, 0, `init-fail 子进程应正常结束（exit=${outcome.code}，stderr=${outcome.stderr.slice(0, 300)}）`);
@@ -875,8 +827,6 @@ function runTestChild(mode, schema, deadlineMs) {
   });
 });
 
-// ---------------------------------------------------------------- PC-10 统一五态席位规则（真实 PG）
-
 // 契约：authorized/paused/mismatch 占席，pending/revoked 不占席；只有不占席 → 占席才新增
 // 一席并查空余，缩容超额存量在占席状态之间放行。与 store.test.mjs（SQLite）覆盖同一状态
 // 矩阵，另有界并发批次（8 并发以内）证明不超配、不死锁（statement_timeout 兜底）。
@@ -885,7 +835,7 @@ function runTestChild(mode, schema, deadlineMs) {
   const enc = (s) => encryptSecret(s, masterKey);
 
   let rawUrl;
-  let ownedSchema = null; // 本轮独占 schema，CREATE 成功即拥有权事实
+  let ownedSchema = null;
   let store;
   let adminId;
 
@@ -895,7 +845,7 @@ function runTestChild(mode, schema, deadlineMs) {
       networkId: net.id,
       nodeId,
       name: `node-${nodeId}`,
-      publicKeyHex: pub ?? nodeId + 'a'.repeat(56), // 合同形状：8hex nodeId + 64hex 公钥
+      publicKeyHex: pub ?? nodeId + 'a'.repeat(56),
       joinKeyMatched: matched,
     });
   }
@@ -909,7 +859,7 @@ function runTestChild(mode, schema, deadlineMs) {
     }
     if (wanted === 'mismatch') {
       await join10(net, nodeId, { matched: true });
-      return join10(net, nodeId, { pub: nodeId + 'c'.repeat(56), matched: true }); // 原位换钥
+      return join10(net, nodeId, { pub: nodeId + 'c'.repeat(56), matched: true });
     }
     throw new Error(`unknown state ${wanted}`);
   }
@@ -952,18 +902,14 @@ function runTestChild(mode, schema, deadlineMs) {
   test('准入与 approve 同口径：满网（authorized+mismatch）拒绝一切新增占席，释放席位后空位可批', { timeout: 30_000 }, async () => {
     const net = await store.createNetwork({ ownerId: adminId, name: 'pc10-caliber', admissionMode: 'both', joinKeyEnc: enc('pc10-k1'), maxPeers: 2 });
     await memberInState10(net, '10aaaaaa', 'authorized');
-    await memberInState10(net, '20aaaaaa', 'mismatch'); // authorized 原位换钥，仍占第 2 席
-    // 新成员带口令 → limit-reached
+    await memberInState10(net, '20aaaaaa', 'mismatch');
     await assert.rejects(join10(net, '30aaaaaa', { matched: true }), limitReached);
-    // pending 换公钥滑入 mismatch 也是新增占席 → limit-reached，行保持 pending
     await memberInState10(net, '40aaaaaa', 'pending');
     await assert.rejects(join10(net, '40aaaaaa', { pub: '40aaaaaa' + 'b'.repeat(56), matched: true }), limitReached);
     const p = (await store.listMembers(net.id)).find((m) => m.nodeId === '40aaaaaa');
     assert.equal(p.status, 'pending');
     assert.equal(p.candidatePublicKeyHex, null);
-    // 手动 approve 同口径：2 席已满，approve（不占席 → 占席）拒绝
     await assert.rejects(store.transitionMemberStatus(net.id, '40aaaaaa', 'approve'), limitReached);
-    // mismatch→reject 释放席位（占席 → 不占席），腾出的空位可被合法批准
     await store.transitionMemberStatus(net.id, '20aaaaaa', 'reject');
     const approved = await store.transitionMemberStatus(net.id, '40aaaaaa', 'approve');
     assert.equal(approved.status, 'authorized');
@@ -972,18 +918,15 @@ function runTestChild(mode, schema, deadlineMs) {
   test('占席→占席保持原席位：满网 repin/resume/幂等动作放行，非法 repin 仍拒绝', { timeout: 30_000 }, async () => {
     const net = await store.createNetwork({ ownerId: adminId, name: 'pc10-keep-seat', admissionMode: 'both', joinKeyEnc: enc('pc10-k2'), maxPeers: 2 });
     await memberInState10(net, '11aaaaaa', 'authorized');
-    await memberInState10(net, '12aaaaaa', 'paused'); // 2/2 占满
-    // authorized→mismatch 原位换钥（席位不变）→ repin 换锚成功
+    await memberInState10(net, '12aaaaaa', 'paused');
     const swapped = await join10(net, '11aaaaaa', { pub: '11aaaaaa' + 'd'.repeat(56), matched: true });
     assert.equal(swapped.status, 'mismatch');
     const repinned = await store.transitionMemberStatus(net.id, '11aaaaaa', 'repin');
     assert.equal(repinned.status, 'authorized');
     assert.equal(repinned.publicKeyHex, '11aaaaaa' + 'd'.repeat(56));
-    // resume / 幂等动作不抛 limit-reached、不重复计席
     assert.equal((await store.transitionMemberStatus(net.id, '12aaaaaa', 'resume')).status, 'authorized');
     assert.equal((await store.transitionMemberStatus(net.id, '11aaaaaa', 'approve')).status, 'authorized');
     assert.equal((await store.transitionMemberStatus(net.id, '12aaaaaa', 'pause')).status, 'paused');
-    // 非法迁移仍按原规则拒绝：authorized 不能 repin
     await assert.rejects(
       store.transitionMemberStatus(net.id, '11aaaaaa', 'repin'),
       (err) => err instanceof StoreError && err.code === 'invalid-transition',
@@ -994,20 +937,18 @@ function runTestChild(mode, schema, deadlineMs) {
     const net = await store.createNetwork({ ownerId: adminId, name: 'pc10-shrink', admissionMode: 'both', joinKeyEnc: enc('pc10-k3'), maxPeers: 3 });
     await memberInState10(net, '21aaaaaa', 'authorized');
     await memberInState10(net, '22aaaaaa', 'paused');
-    await memberInState10(net, '23aaaaaa', 'mismatch'); // 3 名占席成员
-    await store.updateNetwork(net.id, { maxPeers: 1 }); // 缩容：存量全保留、超额
+    await memberInState10(net, '23aaaaaa', 'mismatch');
+    await store.updateNetwork(net.id, { maxPeers: 1 });
     assert.equal((await store.transitionMemberStatus(net.id, '22aaaaaa', 'resume')).status, 'authorized');
     const repinned = await store.transitionMemberStatus(net.id, '23aaaaaa', 'repin');
     assert.equal(repinned.status, 'authorized');
     await memberInState10(net, '24aaaaaa', 'pending');
     await assert.rejects(store.transitionMemberStatus(net.id, '24aaaaaa', 'approve'), limitReached);
-    // 超额存量语义：只断言既定迁移的结果（3 名 authorized），不断言任何时刻占席总数 < 新上限
     const statuses = (await store.listMembers(net.id)).map((m) => m.status);
     assert.equal(statuses.filter((s) => s === 'authorized').length, 3);
   });
 
   test('有限并发批次：6 并发 approve 恰好 2 authorized/4 limit-reached；8 并发准入恰好 2 authorized，无死锁', { timeout: 30_000 }, async () => {
-    // 并发审批：6 个 pending 竞争 2 席（走原有网络行 FOR UPDATE 事务锁）
     const approveNet = await store.createNetwork({ ownerId: adminId, name: 'pc10-conc-approve', admissionMode: 'manual', joinKeyEnc: enc('pc10-k4'), maxPeers: 2 });
     const approveIds = ['31aaaaaa', '32aaaaaa', '33aaaaaa', '34aaaaaa', '35aaaaaa', '36aaaaaa'];
     for (const id of approveIds) {
@@ -1031,7 +972,6 @@ function runTestChild(mode, schema, deadlineMs) {
     const approveStatuses = (await store.listMembers(approveNet.id)).map((m) => m.status);
     assert.equal(approveStatuses.filter((s) => s === 'authorized').length, 2);
 
-    // 并发准入：8 台带口令同时入网竞争 2 席
     const joinNet = await store.createNetwork({ ownerId: adminId, name: 'pc10-conc-join', admissionMode: 'key', joinKeyEnc: enc('pc10-k5'), maxPeers: 2 });
     const joinIds = ['41aaaaaa', '42aaaaaa', '43aaaaaa', '44aaaaaa', '45aaaaaa', '46aaaaaa', '47aaaaaa', '48aaaaaa'];
     const joinResults = await Promise.allSettled(joinIds.map((id) => join10(joinNet, id, { matched: true })));
@@ -1048,8 +988,6 @@ function runTestChild(mode, schema, deadlineMs) {
   });
 });
 
-// ---------------------------------------------------------------- PC-19 第一片：flushMemberTelemetry 单事务全成/全败（真实 PG）
-
 // 契约（PC-19 第一片）：一次 flushMemberTelemetry 的整批 UPDATE 在同一事务 client
 // 里全成或全败——中途普通 SQL 失败（第二条触发 nat_type CHECK 违反）必须回滚
 // 已执行的前序语句；恢复后重试同一批不重复计数。只验证正常明确失败的回滚边界，
@@ -1060,7 +998,7 @@ function runTestChild(mode, schema, deadlineMs) {
   const enc = (s) => encryptSecret(s, masterKey);
 
   let rawUrl;
-  let ownedSchema = null; // 本轮独占 schema，CREATE 成功即拥有权事实
+  let ownedSchema = null;
   let store;
   let adminId;
   let net;
@@ -1076,7 +1014,6 @@ function runTestChild(mode, schema, deadlineMs) {
   before(async () => {
     rawUrl = readRawDatabaseUrl();
     const name = SCHEMA_PREFIX_PC19 + randomBytes(6).toString('hex');
-    // 不带 IF NOT EXISTS：创建失败即本轮失败，绝不把别人已有的 schema 当自己的
     await withRootClient(rawUrl, (c) => c.query(`CREATE SCHEMA "${name}"`));
     ownedSchema = name;
     store = await PgStore.connect(databaseUrlFor(ownedSchema, 'zr_pc19_test_main'));
@@ -1151,8 +1088,6 @@ function runTestChild(mode, schema, deadlineMs) {
     const a0 = before.find((m) => m.nodeId === '51aaaaaa').cumulativeRelayBytes;
     const b0 = before.find((m) => m.nodeId === '52aaaaaa').cumulativeRelayBytes;
 
-    // 第二条 UPDATE 带 CHECK 枚举外的 natType → 服务端普通约束错误；此时第一条
-    // 已在事务内执行——没有事务的话 +50 会已经落库（自增提交），回滚后必须原样
     await assert.rejects(
       store.flushMemberTelemetry([
         { networkId: net.id, nodeId: '51aaaaaa', relayBytesDelta: 50 },
@@ -1167,7 +1102,6 @@ function runTestChild(mode, schema, deadlineMs) {
     );
     assert.equal(afterFail.find((m) => m.nodeId === '52aaaaaa').cumulativeRelayBytes, b0);
 
-    // 恢复：修正后的同一批重试，两成员各自恰好一次（不重复计数）
     await store.flushMemberTelemetry([
       { networkId: net.id, nodeId: '51aaaaaa', relayBytesDelta: 50 },
       { networkId: net.id, nodeId: '52aaaaaa', relayBytesDelta: 7 },

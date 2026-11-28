@@ -29,8 +29,6 @@ import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots
 import type { RemoteStatusStore } from '../client-data/remote-status.ts';
 import { NS } from './locales.ts';
 export interface RemoteComposerBannerProps extends PropsRuntime<'conversation.input.dock'>, PropsLocale<typeof NS> {
-    /** The shared remote-status store, bound through the registration's inject
-     * face. */
     status: RemoteStatusStore;
     /** Raise or clear THIS session's composer block (the host conversation
      * service's `blocks.set`, bound per session by the registration). `undefined`

@@ -42,8 +42,6 @@ const ROOT = join(__dirname, '..')
 const TAKEN = 'data-zen-overlay'
 const PILL_RECT = { left: 300, top: 120, width: 60, height: 28 }
 
-// -- minimal selector engine --------------------------------------------------
-
 function matchesCompound(compound, el) {
   const tokens = compound.match(/^[a-zA-Z][\w-]*|\[[^\]]+\]|:not\(\[[^\]]+\]\)/g) || []
   for (const tok of tokens) {
@@ -79,8 +77,6 @@ function matches(selector, el) {
   }
   return true
 }
-
-// -- fake DOM -----------------------------------------------------------------
 
 function makeStyle() {
   const store = new Map()
@@ -187,8 +183,6 @@ async function bootOverlay({ phone }) {
   }
 }
 
-// -- 1. the tightened subagent selector ---------------------------------------
-
 const OVERLAY_SRC = readFileSync(join(ROOT, 'src', 'client', 'effects', 'native-trigger-overlay.ts'), 'utf8')
 const HEADER_TSX = readFileSync(join(ROOT, 'src', 'client', 'MobileSessionHeader.tsx'), 'utf8')
 const HEADER_CSS = readFileSync(join(ROOT, 'src', 'client', 'styles', 'header.css.ts'), 'utf8')
@@ -215,8 +209,6 @@ test('the overlay takes the catalog trigger, never the breadcrumb switcher', asy
     )
   } finally { sim.cleanup() }
 })
-
-// -- 2. place/release pin and restore the anchor container --------------------
 
 function assertPinned(el, label) {
   const s = el.style.props
@@ -281,8 +273,6 @@ test('the desktop width never pins anything', async () => {
     }
   } finally { sim.cleanup() }
 })
-
-// -- 3. the CSS half ----------------------------------------------------------
 
 test('the titleRow sheds container-type inside the phone block', () => {
   assert.ok(phone.length > 0, 'header.css.ts lost its phone media query')

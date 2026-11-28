@@ -1,22 +1,3 @@
-/**
- * Debug preview for the share-card template (ticket 03) + PNG export entry
- * (ticket 04, single long image since ticket 07): ?mobile-nav-share-preview=1
- * renders the card at the top of the page so the layout can be eyeballed at
- * any viewport, and the caption bar's 导出 PNG button drives the full
- * slice→rasterize→stitch pipeline, downloading ONE stitched PNG — the
- * acceptance path before ticket 05 wires the real UI.
- *
- * Debug-surface conventions follow debug.ts: the entry only mounts with the
- * URL param (the slot entry is not even registered without it — zero impact
- * otherwise, the same exemption ?mobile-nav-inset= enjoys), and its chrome
- * copy is hardcoded Chinese rather than locale keys, because it never ships
- * to end users. Only the card's own baked-in strings go through `t`.
- *
- * Data comes through fetch-share.ts (ticket 05) — the same typed fetch,
- * query builder and error taxonomy the real share flow uses; only the error
- * SURFACE differs (this panel folds any failure back to the fixture and
- * prints the code, the real UI maps codes to locale copy).
- */
 import { useEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
@@ -44,7 +25,7 @@ export type SharePreviewProps =
  * Markdown image line, and image placeholders. Fixed timestamp so the header
  * is deterministic between reloads. */
 
-const FIXTURE_CREATED_AT = Date.UTC(2026, 8, 10, 4, 0) // 2026-09-10 12:00 +08:00
+const FIXTURE_CREATED_AT = Date.UTC(2026, 8, 10, 4, 0)
 
 const FIXTURE_TITLE = '示例会话 · 网关错误率报表'
 
@@ -134,12 +115,10 @@ const FIXTURE_TURNS: ShareTurn[] = [
   },
 ]
 
-/** What the card currently shows. */
 interface PreviewState {
   source: 'fixture' | 'live'
   turns: ShareTurn[]
   createdAt: number | undefined
-  /** Why a live fetch fell back to the fixture (debug affordance). */
   error: string | null
 }
 
@@ -162,17 +141,9 @@ export function SharePreview({ useSessions, t }: SharePreviewProps) {
   const [exportNote, setExportNote] = useState<string | null>(null)
   const cardHostRef = useRef<HTMLDivElement>(null)
 
-  // 0.1.7: SessionListState.current is gone — the main-view session derives
-  // from the catalog rows (mainSessionIdOf = official uiSession.publishMain's
-  // pick).
   const currentId = useSessions((s) => mainSessionIdOf(s.byId))
   const row = useSessions((s) => (currentId === undefined ? undefined : s.byId[currentId]))
 
-  // Try the real route whenever a session is open; any failure (route not
-  // mounted on this host, network, bad body) silently reverts to the fixture
-  // — the preview must always render something. The fetch itself is the
-  // production one (fetch-share.ts), so this exercises the exact query and
-  // validation the real share flow sends.
   useEffect(() => {
     if (currentId === undefined) {
       setState(FIXTURE_STATE)
@@ -186,8 +157,6 @@ export function SharePreview({ useSessions, t }: SharePreviewProps) {
       })
       .catch((err: unknown) => {
         if (cancelled) return
-        // Debug affordance: the typed code (+HTTP status) says WHICH path
-        // failed; the real UI maps these codes to locale copy instead.
         const detail = err instanceof ShareFetchError
           ? `${err.code}${err.status === undefined ? '' : ` (HTTP ${err.status})`}`
           : err instanceof Error ? err.message : String(err)
@@ -200,9 +169,6 @@ export function SharePreview({ useSessions, t }: SharePreviewProps) {
 
   if (gone) return null
 
-  // Full pipeline on the live card element: probe → measure → plan (unified
-  // when the browser can stitch) → paint → stitch, then a single long-image
-  // download (ticket 07 — the caption notes the final dimensions); browsers
   // without CompressionStream keep the per-slice downloads.
   const runExport = async (): Promise<void> => {
     const card = cardHostRef.current?.querySelector<HTMLElement>('[data-share-card]') ?? null
@@ -227,8 +193,6 @@ export function SharePreview({ useSessions, t }: SharePreviewProps) {
         await downloadBlobSequence([{ blob: png, name: 'share-card.png' }])
         setExportNote(`已导出长图 ${result.stitchWidth}×${height}（${result.slices.length} 片拼接，像素比 ${result.pixelRatio}${tail}）`)
       } else {
-        // The same paced anchor-download sequence the real delivery falls
-        // back to (review 07+08 cleanup — this was a third inline copy).
         await downloadBlobSequence(
           result.slices.map((slice, index) => ({ blob: slice.blob, name: shareSliceFileName('share-card', index) })),
         )
@@ -285,8 +249,6 @@ export function SharePreview({ useSessions, t }: SharePreviewProps) {
   )
 }
 
-/* Debug chrome styles (inline like everything else in this feature). */
-
 const PANEL_STYLE: CSSProperties = {
   position: 'absolute',
   top: 0,
@@ -295,8 +257,6 @@ const PANEL_STYLE: CSSProperties = {
   maxHeight: '100%',
   overflow: 'auto',
   zIndex: 30,
-  // The shell overlay layer is pointer-events:none with pointer-events:auto
-  // restored on children; explicit keeps this panel usable regardless.
   pointerEvents: 'auto',
   background: 'rgba(20, 22, 26, 0.08)',
 }

@@ -52,35 +52,20 @@
 
 import { PeerFrameType, PEER_MAX_PLAINTEXT_BYTES } from './wire.js'
 
-/** In-stream subheader: `[flags:1B][streamSeq:4B]`. */
 export const STREAM_HEADER_BYTES = 5
-/** `flags` bit 0 — graceful half-close, riding on the final fragment. */
 export const STREAM_FLAG_FIN = 0x01
-/** Largest data chunk that still fits one 1200B frame: 1156 − 5. */
 export const ARQ_CHUNK_MAX_BYTES = PEER_MAX_PLAINTEXT_BYTES - STREAM_HEADER_BYTES
-/** Default data chunk size (spec: ~1100B, comfortably inside the budget). */
 export const ARQ_DEFAULT_CHUNK_BYTES = 1100
-/** Default send window: unconfirmed fragments in flight per stream. */
 export const ARQ_DEFAULT_WINDOW = 64
-/** Upper send window bound for high-BDP relay paths (zero wire break; < RX_BUFFER_MAX). */
 export const ARQ_MAX_WINDOW = 384
-/** Default retransmission timeout. */
 export const ARQ_DEFAULT_RTO_MS = 120
-/** RTO exponential backoff ceiling. */
 export const ARQ_DEFAULT_RTO_MAX_MS = 1000
-/** Default elapsed time without ACK/SACK progress before suspecting a stalled path. */
 export const DEFAULT_STALL_SUSPECT_MS = 3_500
 
-/** SACK bitmap depth: 64 window bits, 8 bytes, bit i = cumAck + i. */
 const SACK_BITMAP_BYTES = 8
 const SACK_BITMAP_BITS = SACK_BITMAP_BYTES * 8
-/** Upper bound on out-of-order fragments buffered per receive stream. */
 const RX_BUFFER_MAX = 512
 
-/**
- * Injectable clock so tests can drive RTO/window timing deterministically.
- * Defaults to the real event loop.
- */
 export interface ArqClock {
   now(): number
   setTimeout(fn: () => void, ms: number): unknown
@@ -103,13 +88,9 @@ export type ArqFrameSender = (frameType: number, streamId: number, payload: Uint
 
 export interface PeerArqOptions {
   sendFrame: ArqFrameSender
-  /** Ordered delivery of received stream chunks; `final` marks the FIN. */
   onStreamData?: (streamId: number, chunk: Uint8Array, final: boolean) => boolean | void
-  /** Once per admitted stream, after duplex FIN or any abort. */
   onStreamClosed?: (streamId: number, error?: Error) => void
-  /** Permanent admission failure; existing streams continue. Rejoin to recover. */
   onAdmissionClosed?: (error: Error) => void
-  /** Outstanding DATA with no cumulative progress; idle streams have no deadline. */
   retryTimeoutMs?: number
   terminalTtlMs?: number
   maxStreams?: number
@@ -117,20 +98,15 @@ export interface PeerArqOptions {
   maxTerminalRecords?: number
   maxStreamBytes?: number
   maxSessionBytes?: number
-  /** The peer sent RST for this stream; all state for it is gone. */
   onStreamReset?: (streamId: number) => void
-  /** Invoked once per stall episode when inflight DATA gets no ACK/SACK within `stallSuspectMs`. */
   onStallSuspected?: (streamId: number) => void
-  /** Threshold in ms without ACK/SACK before suspecting a stall (0 disables). Default 3500. */
   stallSuspectMs?: number
   clock?: ArqClock
   chunkSize?: number
   windowSize?: number
   rtoMs?: number
   rtoMaxMs?: number
-  /** Coalesce strictly in-order SACKs up to N frames (0/1 disables coalescing). Default 0. */
   sackCoalesceFrames?: number
-  /** Maximum delay in ms before flushing a coalesced in-order SACK. Default 2. */
   sackCoalesceMs?: number
 }
 
@@ -144,7 +120,6 @@ interface TxWaiter {
 
 interface TxFragment {
   seq: number
-  /** Full ARQ payload: subheader + data, retransmitted byte-identical. */
   payload: Buffer
   waiters: TxWaiter[]
   finWaiter: TxWaiter | null
@@ -184,7 +159,6 @@ interface RxBuffered {
 }
 
 interface RxStream {
-  /** Next streamSeq to deliver — also the cumulative ack we advertise. */
   expected: number
   buffered: Map<number, RxBuffered>
   gotFin: boolean
@@ -200,12 +174,6 @@ function makeWaiter(): TxWaiter {
     resolve = res
     reject = rej
   })
-  // Rejection safety net (PG-8): a stream teardown (RST / closeAll) rejects
-  // EVERY waiter it finds — including ones whose consumer raced away or has
-  // not attached its own handler yet. One no-op catch makes the rejection
-  // never "unhandled" at the process level; callers' own await/catch still
-  // see the error exactly as before (Node counts handlers, and this no-op
-  // does not swallow their observation of the rejection).
   promise.catch(() => {})
   const waiter: TxWaiter = {
     promise,
@@ -236,18 +204,7 @@ function asBufferView(bytes: Uint8Array): Buffer {
   return Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
 }
 
-/**
- * One ARQ session: many bidirectional streams over one frame-sending
- * seam. Create one per peer session; feed every opened frame from the
- * physical path into {@link handleFrame} and hand
- * {@link PeerArqOptions.sendFrame} to the path as the send callback.
- */
 export class PeerArqSession {
-  /**
-   * The current physical-path sender. Read at every (re)transmit —
-   * assign a new function to hot-swap paths mid-flight (gateway WS ↔
-   * UDP direct); in-flight fragments automatically follow.
-   */
   sendFrame: ArqFrameSender
 
   private readonly clock: ArqClock
@@ -283,7 +240,6 @@ export class PeerArqSession {
   private receiveBytes = 0
   private readonly writable = new Map<number, { bytes: number; waiter: TxWaiter }>()
   private readonly active = new Set<number>()
-  // Permanent, parity-separated intervals: old implementations retransmit forever.
   private readonly retired: [number, number][][] = [[], []]
   private readonly terminal = new Map<number, { ack: number; until: number }>()
   private readonly resets = new Map<number, { timer: unknown; until: number; rto: number }>()
@@ -344,11 +300,6 @@ export class PeerArqSession {
     if (this.terminalTtlMs < this.retryTimeoutMs) throw new RangeError('terminal TTL must cover retry timeout')
   }
 
-  /**
-   * Queue `bytes` on the stream and resolve once every fragment of this
-   * write is confirmed by the peer (cumulative or selective). Backpressure:
-   * the send window (`windowSize` unacked fragments) throttles the pump.
-   */
   write(streamId: number, bytes: Uint8Array): Promise<void> {
     const sid = requireStreamId(streamId)
     if (!ArrayBuffer.isView(bytes)) throw new TypeError('bytes must be a Uint8Array')
@@ -360,7 +311,7 @@ export class PeerArqSession {
     if (data.byteLength === 0) return Promise.resolve()
     if (!this.hasCapacity(sid, data.byteLength)) return Promise.reject(new Error('ARQ byte budget exhausted; split writes and await admission'))
     const waiter = makeWaiter()
-    const byteLength = data.byteLength // do not retain the caller's potentially huge backing buffer
+    const byteLength = data.byteLength
     tx.pendingBytes += byteLength
     tx.pendingWrites++
     this.sendBytes += byteLength
@@ -393,18 +344,12 @@ export class PeerArqSession {
     return waiter.promise
   }
 
-  /**
-   * Graceful half-close: delivers a FIN after everything previously
-   * queued on the stream. Merges onto the last queued fragment when the
-   * window is holding data back, otherwise sends a dedicated
-   * zero-length FIN fragment. Writes after this are rejected.
-   */
   finish(streamId: number): Promise<void> {
     const sid = requireStreamId(streamId)
     if (this.closed) return Promise.reject(new Error('arq session closed'))
     if (!this.admit(sid)) return Promise.reject(this.admissionError())
     const tx = this.ensureTx(sid)
-    if (tx.finQueued) return tx.finPromise! // same completion, not premature success
+    if (tx.finQueued) return tx.finPromise!
     tx.finQueued = true
     const finWaiter = makeWaiter()
     tx.finPromise = finWaiter.promise
@@ -420,7 +365,6 @@ export class PeerArqSession {
     return finWaiter.promise
   }
 
-  /** Abortive close: reject this stream's pending writes and tell the peer. */
   reset(streamId: number): void {
     const sid = requireStreamId(streamId)
     if (this.closed) return
@@ -434,12 +378,6 @@ export class PeerArqSession {
     this.startReset(sid)
   }
 
-  /**
-   * Feed one opened frame from the physical path. Recognizes DATA /
-   * SACK / RST (and treats the legacy ACK type as a pure cumulative
-   * ack); ignores everything else (HELLO / PING / PONG belong to the
-   * punch layer). Malformed input is dropped, never thrown.
-   */
   handleFrame(frameType: number, streamId: number, payload: Uint8Array, ack: number): void {
     if (this.closed) return
     if (typeof streamId !== 'number' || !Number.isInteger(streamId) || streamId < 0 || streamId > 0xffffffff) return
@@ -482,11 +420,6 @@ export class PeerArqSession {
     }
   }
 
-  /**
-   * Tear the whole session down: every retransmit timer is cleared and
-   * every pending backpressure write rejects. The session is dead
-   * afterwards — frames in and writes out are both refused.
-   */
   closeAll(): void {
     if (this.closed) return
     this.closed = true
@@ -500,30 +433,22 @@ export class PeerArqSession {
     this.rxStreams.clear()
   }
 
-  /** Unconfirmed fragments currently in flight across all streams. */
   inflightTotal(): number {
     let total = 0
     for (const tx of this.txStreams.values()) total += tx.inflight.size
     return total
   }
 
-  /** Fragments queued but not yet admitted to the send window. */
   queuedTotal(): number {
     let total = 0
     for (const tx of this.txStreams.values()) total += tx.queue.length
     return total
   }
 
-  /** Whether the inbound side of `streamId` has delivered its FIN. */
   isRxComplete(streamId: number): boolean {
     return this.rxStreams.get(streamId)?.gotFin === true
   }
 
-  /**
-   * Dynamically adjust send window [1..ARQ_MAX_WINDOW], optional AIMD bounds
-   * (`initialWindowSize`, `minWindowSize`), and initial RTO [120..rtoMaxMs]
-   * for the active transport leg without tearing down in-flight frames.
-   */
   setTransportProfile(profile: {
     windowSize?: number
     initialWindowSize?: number
@@ -609,12 +534,6 @@ export class PeerArqSession {
     }
   }
 
-  /**
-   * Immediately retransmit all unacked in-flight fragments and reset their RTO
-   * timers to `rtoMs` (called when a physical path transitions from `'none'` to
-   * ready so fragments queued during initial handshake fly without waiting for
-   * backed-off RTO timers).
-   */
   flushInflight(): void {
     if (this.closed) return
     for (const [streamId, tx] of this.txStreams) {
@@ -635,20 +554,16 @@ export class PeerArqSession {
     }
   }
 
-  /** Whole-block admission. false accepts no bytes; terminal/capacity errors throw. */
   tryWrite(streamId: number, bytes: Uint8Array): boolean {
     requireStreamId(streamId)
     if (!(bytes instanceof Uint8Array)) throw new TypeError('bytes must be a Uint8Array')
     if (!this.admit(streamId)) throw this.admissionError()
     if (this.txStreams.get(streamId)?.finQueued) throw new Error('ARQ stream already finished')
     if (!this.hasCapacity(streamId, bytes.byteLength)) return false
-    // Completion errors are delivered through onStreamClosed. write() itself
-    // remains available to callers requiring per-write ACK confirmation.
     void this.write(streamId, bytes).catch(() => {})
     return true
   }
 
-  /** One admission waiter per stream; callers serialize writes, not ACKs. */
   waitWritable(streamId: number, bytes = 1): Promise<void> {
     if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > Math.min(this.maxStreamBytes, this.maxSessionBytes)) return Promise.reject(new Error('ARQ write exceeds byte budget'))
     if (!this.admit(requireStreamId(streamId))) return Promise.reject(this.admissionError())
@@ -672,7 +587,6 @@ export class PeerArqSession {
     }
   }
 
-  /** Retry a previously refused delivery after consumer pull/read. */
   resume(streamId: number): void {
     const rx = this.rxStreams.get(streamId)
     if (!rx) return
@@ -694,7 +608,6 @@ export class PeerArqSession {
     if (this.admissionClosed) return false
     const now = this.clock.now()
     for (const [sid, entry] of this.terminal) if (entry.until <= now) this.terminal.delete(sid)
-    // Reserve one terminal record and worst-case interval for every active stream.
     if (this.active.size >= this.maxStreams || this.terminal.size + this.active.size >= this.maxTerminalRecords ||
         this.retired[0].length + this.retired[1].length + this.active.size >= this.maxRetiredRanges) return false
     this.active.add(id)
@@ -725,7 +638,6 @@ export class PeerArqSession {
       : 'ARQ stream retired or capacity exhausted')
   }
 
-  /** Refused/cancelled IDs need permanent history, but no active-stream slot. */
   private rememberRetired(id: number): void {
     if (this.isRetired(id) || this.admissionClosed) return
     if (this.retired[0].length + this.retired[1].length + this.active.size >= this.maxRetiredRanges) {
@@ -772,13 +684,10 @@ export class PeerArqSession {
     send()
   }
 
-  // -- internals -------------------------------------------------------------------
-
   private trySendFrame(frameType: number, streamId: number, payload: Uint8Array, ack: number): void {
     try {
       this.sendFrame(frameType, streamId, payload, ack)
     } catch {
-      // Physical path not ready or transiently unavailable; RTO / flushInflight recovers.
     }
   }
 
@@ -886,7 +795,6 @@ export class PeerArqSession {
       try {
         this.onStallSuspected(streamId)
       } catch {
-        // Listener error must never break ARQ retransmissions.
       }
       if (this.closed || this.txStreams.get(streamId) !== tx || !tx.inflight.has(seq) || !tx.stallReported) {
         return
@@ -929,15 +837,12 @@ export class PeerArqSession {
       this.rxStreams.set(streamId, rx)
     }
     if (rx.gotFin || seq < rx.expected) {
-      // Post-FIN junk or an old duplicate: just re-advertise our progress.
       this.sendImmediateSack(streamId, rx)
       return
     }
     const expectedBefore = rx.expected
     const isDuplicate = rx.buffered.has(seq)
     if (!isDuplicate) {
-      // Out-of-order SACKed bytes cannot be discarded. Reserve headroom for
-      // every stream's missing head so aggregate buffering cannot deadlock.
       const reserve = seq === rx.expected ? 0 : Math.min(this.maxSessionBytes, this.maxStreams * ARQ_CHUNK_MAX_BYTES)
       if (rx.buffered.size >= RX_BUFFER_MAX - (seq === rx.expected ? 0 : 1) ||
           this.receiveBytes + data.length > this.maxSessionBytes - reserve) {
@@ -997,7 +902,7 @@ export class PeerArqSession {
         const next = rx.buffered.get(rx.expected)
         if (!next) return
         if (this.onStreamData?.(streamId, next.data, next.fin) === false) return
-        if (this.rxStreams.get(streamId) !== rx) return // delivery may synchronously cancel
+        if (this.rxStreams.get(streamId) !== rx) return
         rx.buffered.delete(rx.expected)
         this.receiveBytes -= next.data.length
         rx.expected += 1
@@ -1005,7 +910,7 @@ export class PeerArqSession {
         if (final) {
           rx.gotFin = true
           for (const fragment of rx.buffered.values()) this.receiveBytes -= fragment.data.length
-          rx.buffered.clear() // anything after FIN is junk
+          rx.buffered.clear()
         }
         if (final) { this.maybeClose(streamId); return }
       }
@@ -1031,8 +936,6 @@ export class PeerArqSession {
       const byte = view[bit >> 3] ?? 0
       if ((byte & (1 << (bit & 7))) !== 0) this.settleFragment(streamId, ack + bit)
     }
-    // Valid SACK confirming peer liveness under backpressure (no cumulative advance)
-    // renews progressTimer within a hard cap of 3 * retryTimeoutMs since last progress.
     if (
       tx &&
       this.txStreams.get(streamId) === tx &&
@@ -1085,7 +988,7 @@ export class PeerArqSession {
   private settleFragment(streamId: number, seq: number): void {
     const tx = this.txStreams.get(streamId)
     const frag = tx?.inflight.get(seq)
-    if (!tx || !frag || frag.finWaiter) return // FIN needs cumulative delivery confirmation
+    if (!tx || !frag || frag.finWaiter) return
     this.clock.clearTimeout(frag.timer)
     this.onCleanAck(frag, this.clock.now())
     tx.inflight.delete(seq)

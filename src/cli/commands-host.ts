@@ -1,25 +1,3 @@
-/**
- * CLI-4: the `host` subcommand family — `device pair|list|revoke` and
- * `ingress start|stop|verify|snippet`. Every entry point passes the
- * servesRole gate FIRST (the task discipline: a client never drives the
- * server-owner surfaces; the message names the `setup` switch), then drives
- * the plugin's own admin/wizard routes over IPC.
- *
- * The iron rule for ingress: the CLI NEVER spawns `caddy` or `cloudflared`
- * itself — download, start, stop, status and the three-light verification
- * all happen inside the plugin process through the
- * `/_dsh/zen-remote/admin/wizard/*` routes (SPEC §1). Mode switches mirror
- * `GatewayWizard.tsx`'s discipline: any managed ingress process that does
- * not belong to the new mode is stopped through its stop route before the
- * new mode's flow runs, managed caddy/cloudflared reset `host` back to
- * `127.0.0.1`, and lan rebinds it to `0.0.0.0`.
- *
- * Interactivity follows the bootstrap iron rule: a missing value prompts in
- * a TTY run and throws MissingRequiredOptionError otherwise — except the
- * values with a SAVED fallback (domain, public URL), which the saved wizard
- * status answers before any prompt.
- */
-
 import { hostOf } from '../config.js'
 import { normalizeServerUrl } from '../client-pairing.js'
 import { ADMIN_STATUS_ROUTE, ADMIN_PAIR_ROUTE, ADMIN_ACTION_ROUTE } from '../admin-routes.js'
@@ -45,21 +23,12 @@ import type { CliTranslator } from './i18n.js'
 const DEVICE_ROLES = ['web', 'desktop-client'] as const
 const INGRESS_MODES = ['caddy', 'cloudflared', 'external', 'lan'] as const
 const PROXY_KINDS = ['nginx', 'caddy', 'lucky'] as const
-/** The default gateway port, same as config.ts's own default. */
 const DEFAULT_GATEWAY_PORT = 3088
 
-/** `host ingress verify`'s phone-pairing poll interval: a poll a second
- * keeps the tunnel quiet; tests shrink it via the seam. */
 const VERIFY_POLL_INTERVAL_DEFAULT_MS = 1000
-/** `lan`'s gateway-restart readiness poll: frequent, because the reload is
- * fast (config-writer triggers checkNow immediately). */
 const LAN_POLL_INTERVAL_DEFAULT_MS = 300
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
-
-// ===========================================================================
-// Shared helpers
-// ===========================================================================
 
 /**
  * The role gate every `host *` command passes first: a fresh ping (the role
@@ -74,22 +43,16 @@ async function requireServesRole(ctx: CliExecutionContext): Promise<boolean> {
     serves = ping.serves
     role = ping.role
   } catch {
-    // No live plugin is no role that serves either — same refusal text.
   }
   if (serves) return true
   ctx.stdout.write(`${ctx.t('err.roleGate.hostRequired', { role })}\n`)
   return false
 }
 
-/** One JSON object over IPC; every failure mode is `null` — "no
- * information", never a thrown command. */
 async function fetchRecord(ctx: CliExecutionContext, method: string, path: string, body?: unknown): Promise<ServerRow | null> {
   return await fetchBody(() => ctx.ipc.request(method, path, body))
 }
 
-/** The anti-shadowing config write, reporting `env-shadowed` and generic
- * failures through the translator. Shared with `command-setup.ts`'s role
- * switch, which writes the same way. */
 export async function writeConfigOrReport(ctx: CliExecutionContext, set: Record<string, unknown>): Promise<boolean> {
   const { t } = ctx
   const result = await ctx.ipc.writeConfig({ set })
@@ -106,8 +69,6 @@ export async function writeConfigOrReport(ctx: CliExecutionContext, set: Record<
   return true
 }
 
-/** One ask-text-or-throw: interactive runs prompt through the prompter,
- * anything else raises the structured missing-option error. */
 async function askText(ctx: CliExecutionContext, optionName: string, question: string): Promise<string> {
   return await promptOrFail({
     optionName,
@@ -120,9 +81,6 @@ async function askText(ctx: CliExecutionContext, optionName: string, question: s
   })
 }
 
-/** The gateway child's ACTUAL port (it may have retried past the configured
- * one): the wizard status's live fact, else the admin status's gateway
- * payload, else the configured `port`, else the 3088 default. */
 function gatewayPortOf(wizard: ServerRow | null, admin: ServerRow | null): number {
   if (typeof wizard?.gatewayActualPort === 'number') return wizard.gatewayActualPort
   const gateway = plainOf(admin?.gateway)
@@ -133,9 +91,6 @@ function gatewayPortOf(wizard: ServerRow | null, admin: ServerRow | null): numbe
   return DEFAULT_GATEWAY_PORT
 }
 
-/** The address a phone / other machine can reach this host at: the saved
- * public URL first, then the LAN address assembled with the gateway's
- * actual port. Empty when neither exists. */
 function publicUrlOf(wizard: ServerRow | null, admin: ServerRow | null): string {
   const saved = typeof wizard?.publicUrl === 'string' ? wizard.publicUrl : ''
   if (saved !== '') return saved
@@ -144,7 +99,6 @@ function publicUrlOf(wizard: ServerRow | null, admin: ServerRow | null): string 
   return `http://${lan}:${gatewayPortOf(wizard, admin)}`
 }
 
-/** `YYYY-MM-DD HH:mm` in the local timezone, or a dash for absent stamps. */
 function formatStamp(value: unknown): string {
   if (typeof value !== 'number' || !Number.isFinite(value)) return '—'
   const d = new Date(value)
@@ -152,7 +106,6 @@ function formatStamp(value: unknown): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
-/** The paired-device rows of an admin/status answer, defensively filtered. */
 function devicesOf(admin: ServerRow | null): ServerRow[] {
   const gateway = plainOf(admin?.gateway)
   if (!Array.isArray(gateway?.devices)) return []
@@ -170,18 +123,6 @@ function deviceLineText(t: CliTranslator, device: ServerRow): string {
   })
 }
 
-// ===========================================================================
-// host device pair
-// ===========================================================================
-
-/**
- * `host device pair [--device-role web|desktop-client] [--json]` — mint one
- * pairing code through the admin pair route and print it with everything
- * the receiving side needs: the reachable URL (public URL, or the LAN
- * address assembled with the gateway's actual port), a terminal QR for web
- * devices, the copy-paste `client pair` command for desktop clients, and
- * the code with its validity window (the gateway mints 10-minute codes).
- */
 export async function runHostDevicePairCommand(ctx: CliExecutionContext): Promise<number> {
   if (!(await requireServesRole(ctx))) return 1
   const { t, args, ipc } = ctx
@@ -196,7 +137,6 @@ export async function runHostDevicePairCommand(ctx: CliExecutionContext): Promis
       )
       deviceRole = picked === 1 ? 'desktop-client' : 'web'
     } else {
-      // Non-interactive runs default to the web device — the common case.
       deviceRole = 'web'
     }
   } else if (!(DEVICE_ROLES as readonly string[]).includes(deviceRole)) {
@@ -205,7 +145,6 @@ export async function runHostDevicePairCommand(ctx: CliExecutionContext): Promis
   }
 
   if (args.options.json) {
-    // --json is a machine-readable run: the structured answer only.
     const pairJson = await ipc.request('POST', ADMIN_PAIR_ROUTE, { role: deviceRole })
     const pairJsonBody = plainOf(pairJson.body)
     const jsonCode = typeof pairJsonBody?.code === 'string' ? pairJsonBody.code : ''
@@ -275,16 +214,6 @@ export async function runHostDevicePairCommand(ctx: CliExecutionContext): Promis
   return 0
 }
 
-// ===========================================================================
-// host device list
-// ===========================================================================
-
-/**
- * `host device list [--json]` — the gateway's device table. `--json` echoes
- * the gateway's own devices array verbatim (the machine-readable truth);
- * the terminal mode prints one line per device with its id, name, role,
- * kind and the created / last-seen stamps.
- */
 export async function runHostDeviceListCommand(ctx: CliExecutionContext): Promise<number> {
   if (!(await requireServesRole(ctx))) return 1
   const { t, args } = ctx
@@ -315,16 +244,6 @@ export async function runHostDeviceListCommand(ctx: CliExecutionContext): Promis
   return 0
 }
 
-// ===========================================================================
-// host device revoke
-// ===========================================================================
-
-/**
- * `host device revoke [<id>|--all] [--yes] [--json]` — one revoke POST per
- * invocation. `--all` needs `--yes` outside a TTY confirm (the missing
- * confirmation IS the missing required option); a missing target in an
- * interactive run picks from the current list.
- */
 export async function runHostDeviceRevokeCommand(ctx: CliExecutionContext): Promise<number> {
   if (!(await requireServesRole(ctx))) return 1
   const { t, args, ipc } = ctx
@@ -393,12 +312,6 @@ export async function runHostDeviceRevokeCommand(ctx: CliExecutionContext): Prom
   return 0
 }
 
-// ===========================================================================
-// ingress snippet rendering (shared with `ingress start external`)
-// ===========================================================================
-
-/** Print one reverse-proxy flavor's snippet. Returns false when the
- * generator refused an input (a broken wizard status), true otherwise. */
 function printSnippet(ctx: CliExecutionContext, kind: string, domain: string, port: number): boolean {
   const { t } = ctx
   const lang: 'zh' | 'en' = t('common.done') === 'Done' ? 'en' : 'zh'
@@ -434,8 +347,6 @@ function printSnippet(ctx: CliExecutionContext, kind: string, domain: string, po
   return true
 }
 
-/** Which flavors to print: an explicit `--proxy`, one prompted in an
- * interactive run, or all three headlessly. */
 async function resolveSnippetKinds(ctx: CliExecutionContext): Promise<string[] | null> {
   const { t, args } = ctx
   const proxy = args.options.proxy
@@ -458,13 +369,6 @@ async function resolveSnippetKinds(ctx: CliExecutionContext): Promise<string[] |
   return ['nginx', 'caddy', 'lucky']
 }
 
-/**
- * `host ingress snippet [--proxy nginx|caddy|lucky]` — the copy-paste
- * reverse-proxy material for the external ingress mode. The upstream port
- * is the gateway's ACTUAL port (a gateway that retried past its configured
- * port must not hand out snippets pointing at the wrong place); the domain
- * falls back to the example placeholder.
- */
 export async function runHostIngressSnippetCommand(ctx: CliExecutionContext): Promise<number> {
   if (!(await requireServesRole(ctx))) return 1
   const { t } = ctx
@@ -482,12 +386,6 @@ export async function runHostIngressSnippetCommand(ctx: CliExecutionContext): Pr
   return 0
 }
 
-// ===========================================================================
-// host ingress start
-// ===========================================================================
-
-/** Save a command-line-provided Cloudflare token through the 0600 token
- * route. Absent flags are a no-op; a refused save is the failure. */
 async function saveCfTokenIfProvided(ctx: CliExecutionContext): Promise<boolean> {
   const provided = ctx.args.options.cfToken
   if (provided === undefined || provided === '') return true
@@ -500,9 +398,6 @@ async function saveCfTokenIfProvided(ctx: CliExecutionContext): Promise<boolean>
   return true
 }
 
-/** Ask for the token exactly when none is saved yet (interactive runs
- * only) — a token already on disk must never be re-asked. Prints the
- * mode-specific Cloudflare permission checklist right before the prompt. */
 async function askCfTokenIfUnconfigured(
   ctx: CliExecutionContext,
   wizard: ServerRow | null,
@@ -524,9 +419,6 @@ async function askCfTokenIfUnconfigured(
   return true
 }
 
-/** The domain: the flag wins, then the saved config, then the prompt. The
- * value must pass config.ts's bare-hostname gate (the same admission the
- * wizard cards apply). */
 async function resolveDomain(ctx: CliExecutionContext, wizard: ServerRow | null): Promise<string | null> {
   const { t, args } = ctx
   let provided = args.options.domain
@@ -563,9 +455,6 @@ function startFailedCaddy(t: CliTranslator, body: ServerRow | null): string {
   }
 }
 
-/** Managed Caddy: token → saved config (loopback host, mode + domain +
- * port + optional ACME email) → the plugin's start route, which downloads
- * and validates the binary inside the plugin process. */
 async function startCaddy(ctx: CliExecutionContext, sources: IngressSources): Promise<number> {
   const { t, args, ipc } = ctx
   const out = ctx.stdout
@@ -602,9 +491,6 @@ function tunnelFailureLine(t: CliTranslator, key: 'host.ingress.tunnelCheckFaile
   return t(key, { reason })
 }
 
-/** Managed Cloudflare Tunnel: token → zone check → saved config → the
- * tunnel setup (create, or adopt an existing same-name tunnel after an
- * interactive confirm). */
 async function startCloudflared(ctx: CliExecutionContext, sources: IngressSources): Promise<number> {
   const { t, args, ipc } = ctx
   const out = ctx.stdout
@@ -678,9 +564,6 @@ async function startCloudflared(ctx: CliExecutionContext, sources: IngressSource
   return 0
 }
 
-/** External reverse proxy: validate the https origin, save it, print the
- * snippets, and offer the detected untrusted-proxy IP to the trust list
- * (automatically headlessly, confirmed interactively). */
 async function startExternal(ctx: CliExecutionContext, sources: IngressSources): Promise<number> {
   const { t, args, ipc } = ctx
   const out = ctx.stdout
@@ -709,8 +592,6 @@ async function startExternal(ctx: CliExecutionContext, sources: IngressSources):
     ingressPublicUrl: normalized.url,
   }))) return 1
 
-  // The external flow prints material for ALL three proxies (unless the
-  // user named one) — a mid-flow flavor question would just be noise.
   const proxy = args.options.proxy
   if (proxy !== undefined && !(PROXY_KINDS as readonly string[]).includes(proxy)) {
     out.write(`${t('host.ingress.error.badProxy', { value: proxy })}\n`)
@@ -740,8 +621,6 @@ async function startExternal(ctx: CliExecutionContext, sources: IngressSources):
         out.write(`${t('host.ingress.trustProxyDone', { ip })}\n`)
       }
     } else {
-      // Headless / --yes: the detection is not actionable any other way —
-      // trust the proxy automatically and say so.
       if (!(await trust())) {
         out.write(`${t('host.ingress.trustProxyFailed')}\n`)
         return 1
@@ -758,9 +637,6 @@ async function startExternal(ctx: CliExecutionContext, sources: IngressSources):
   return 0
 }
 
-/** LAN / Tailscale direct: rebind the gateway to 0.0.0.0, clear the
- * managed ingress mode, and wait (bounded) for the restarted gateway to
- * answer the admin status again on 0.0.0.0. */
 async function startLan(ctx: CliExecutionContext, sources: IngressSources): Promise<number> {
   const { t, args } = ctx
   const out = ctx.stdout
@@ -810,7 +686,7 @@ async function startLan(ctx: CliExecutionContext, sources: IngressSources): Prom
   const interval = ctx.pollIntervalMs ?? LAN_POLL_INTERVAL_DEFAULT_MS
   const deadline = Date.now() + waitSeconds * 1000
   const checkHostField = typeof sources.wizard?.gatewayActualHost === 'string'
-  await sleep(interval) // the restart watcher needs a beat to see the rebind
+  await sleep(interval)
   while (true) {
     const admin = await fetchRecord(ctx, 'GET', ADMIN_STATUS_ROUTE)
     if (admin?.gatewayReachable === true) {
@@ -834,13 +710,6 @@ async function startLan(ctx: CliExecutionContext, sources: IngressSources): Prom
   return 0
 }
 
-/**
- * `host ingress start [--mode …] …` — the four ingress modes, all driven
- * through the plugin's wizard routes. The mode comes from the flags, then
- * the saved config, then the interactive question; before the new mode's
- * flow runs, every managed process that does not belong to it is stopped
- * through its own stop route (GatewayWizard.tsx's discipline).
- */
 export async function runHostIngressStartCommand(ctx: CliExecutionContext): Promise<number> {
   if (!(await requireServesRole(ctx))) return 1
   const { t, args } = ctx
@@ -875,8 +744,6 @@ export async function runHostIngressStartCommand(ctx: CliExecutionContext): Prom
       return 1
     }
 
-    // Mode-switch cleanup: an old tunnel or Caddy child never keeps
-    // running across a mode change.
     if (mode !== 'caddy') await ctx.ipc.request('POST', WIZARD_CADDY_STOP_ROUTE)
     if (mode !== 'cloudflared') await ctx.ipc.request('POST', WIZARD_TUNNEL_STOP_ROUTE)
 
@@ -893,15 +760,6 @@ export async function runHostIngressStartCommand(ctx: CliExecutionContext): Prom
   }
 }
 
-// ===========================================================================
-// host ingress stop
-// ===========================================================================
-
-/**
- * `host ingress stop [--yes] [--json]` — stop both managed ingress
- * processes through their stop routes (the CLI owns no process handles to
- * reach for). `--yes` outside a TTY confirm, same discipline as revoke.
- */
 export async function runHostIngressStopCommand(ctx: CliExecutionContext): Promise<number> {
   if (!(await requireServesRole(ctx))) return 1
   const { t, args, ipc } = ctx
@@ -933,14 +791,6 @@ export async function runHostIngressStopCommand(ctx: CliExecutionContext): Promi
   return 0
 }
 
-// ===========================================================================
-// host ingress verify
-// ===========================================================================
-
-/** One verify-start failure's two lights: which of the first two checks
- * the failure belongs to. `probe-failed` happens with the gateway already
- * reachable (light 1 on, light 2 off); `pair-refused` happens with the
- * probe already passed (both on). */
 function renderVerifyFailure(ctx: CliExecutionContext, reason: string, detail: unknown): void {
   const { t } = ctx
   const out = ctx.stdout
@@ -971,15 +821,6 @@ function renderVerifyFailure(ctx: CliExecutionContext, reason: string, detail: u
   }
 }
 
-/**
- * `host ingress verify [--public-url <origin>] [--no-wait] [--json]` — the
- * three-light check, driven entirely by the plugin's verify orchestration:
- * POST mints the code and walks the public URL (lights 1 + 2), GET polls
- * for the real phone pairing (light 3). `--no-wait` / `--json` stop after
- * the first two lights; an aborted signal (the entry point's Ctrl-C seam)
- * skips the wait gracefully with exit code 0 — the first two lights'
- * verdict is already on the record.
- */
 export async function runHostIngressVerifyCommand(ctx: CliExecutionContext): Promise<number> {
   if (!(await requireServesRole(ctx))) return 1
   const { t, args, ipc } = ctx
@@ -1017,8 +858,6 @@ export async function runHostIngressVerifyCommand(ctx: CliExecutionContext): Pro
     }
 
     if (args.options.json) {
-      // --json is a machine-readable run: the structured verdict, no
-      // interactive wait either way.
       if (!started || startBody === null) {
         const reason = typeof startBody?.reason === 'string' && startBody.reason !== '' ? startBody.reason : 'internal'
         out.write(`${JSON.stringify({ ok: false, reason }, null, 2)}\n`)
@@ -1083,7 +922,7 @@ export async function runHostIngressVerifyCommand(ctx: CliExecutionContext): Pro
         const check = await ipc.request('GET', WIZARD_VERIFY_ROUTE)
         checkBody = plainOf(check.body)
       } catch {
-        continue // one lost poll is not a verdict — keep waiting
+        continue
       }
       if (ctx.abortSignal?.aborted) {
         out.write(`${t('host.ingress.verifySkipped')}\n`)
@@ -1093,8 +932,6 @@ export async function runHostIngressVerifyCommand(ctx: CliExecutionContext): Pro
       if (result === 'pass') {
         out.write(`${t('setup.verifyLight3', { state: t('common.done') })}\n`)
         out.write(`${t('setup.pairingDone')}\n`)
-        // Persist the verified URL so a later `status` shows it (a failed
-        // write is a warning — the verification itself already passed).
         const written = await ctx.ipc.writeConfig({ set: { ingressPublicUrl: verifiedUrl } })
         const writtenBody = plainOf(written.body)
         if (written.status !== 200 || writtenBody?.ok !== true) {
@@ -1114,8 +951,6 @@ export async function runHostIngressVerifyCommand(ctx: CliExecutionContext): Pro
         out.write(`${t('host.ingress.verifyStale')}\n`)
         return 1
       }
-      // pending / not-started / unrecognized: keep polling until the code's
-      // own expiry (the orchestration answers code-expired then).
     }
   } catch (error) {
     if (error instanceof MissingRequiredOptionError) {

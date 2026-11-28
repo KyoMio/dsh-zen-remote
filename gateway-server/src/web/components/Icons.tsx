@@ -26,7 +26,6 @@ function Icon({ size = 16, ...rest }: IconProps & { children: ReactNode }) {
   );
 }
 
-/** 亮色主题（太阳） */
 export function SunIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -36,7 +35,6 @@ export function SunIcon(props: IconProps) {
   );
 }
 
-/** 暗色主题（月亮） */
 export function MoonIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -45,7 +43,6 @@ export function MoonIcon(props: IconProps) {
   );
 }
 
-/** 语言切换（地球） */
 export function GlobeIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -56,7 +53,6 @@ export function GlobeIcon(props: IconProps) {
   );
 }
 
-/** 密码可见（眼睛） */
 export function EyeIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -66,7 +62,6 @@ export function EyeIcon(props: IconProps) {
   );
 }
 
-/** 密码隐藏（划掉的眼睛） */
 export function EyeOffIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -76,7 +71,6 @@ export function EyeOffIcon(props: IconProps) {
   );
 }
 
-/** 复制（双层矩形） */
 export function CopyIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -86,7 +80,6 @@ export function CopyIcon(props: IconProps) {
   );
 }
 
-/** 已复制 / 完成（对勾） */
 export function CheckIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -95,7 +88,6 @@ export function CheckIcon(props: IconProps) {
   );
 }
 
-/** 告警（三角感叹号） */
 export function AlertIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -106,7 +98,6 @@ export function AlertIcon(props: IconProps) {
   );
 }
 
-/** 提示（圆圈 i） */
 export function InfoIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -117,7 +108,6 @@ export function InfoIcon(props: IconProps) {
   );
 }
 
-/** 关闭（叉） */
 export function CloseIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -127,7 +117,6 @@ export function CloseIcon(props: IconProps) {
   );
 }
 
-/** 折叠箭头 / 返回（四向 V 形） */
 export type ChevronDirection = 'up' | 'down' | 'left' | 'right';
 
 const CHEVRON_PATHS: Record<ChevronDirection, string> = {
@@ -145,7 +134,6 @@ export function ChevronIcon({ direction = 'down', ...props }: IconProps & { dire
   );
 }
 
-/** 新建 / 增加（加号） */
 export function PlusIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -155,7 +143,6 @@ export function PlusIcon(props: IconProps) {
   );
 }
 
-/** 删除（垃圾桶） */
 export function TrashIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -168,7 +155,6 @@ export function TrashIcon(props: IconProps) {
   );
 }
 
-/** 编辑（铅笔） */
 export function EditIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -178,7 +164,6 @@ export function EditIcon(props: IconProps) {
   );
 }
 
-/** 刷新（旋转箭头） */
 export function RefreshIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -188,7 +173,6 @@ export function RefreshIcon(props: IconProps) {
   );
 }
 
-/** 终端 / 无头接入命令（CLI 提示符） */
 export function TerminalIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -198,7 +182,6 @@ export function TerminalIcon(props: IconProps) {
   );
 }
 
-/** 退出登录（出门箭头） */
 export function LogoutIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -209,7 +192,6 @@ export function LogoutIcon(props: IconProps) {
   );
 }
 
-/** 菜单（三条横线） */
 export function MenuIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -220,7 +202,6 @@ export function MenuIcon(props: IconProps) {
   );
 }
 
-/** 网关设置（双滑杆旋钮） */
 export function SettingsIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -232,7 +213,6 @@ export function SettingsIcon(props: IconProps) {
   );
 }
 
-/** 用户管理（两个人） */
 export function UsersIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -244,7 +224,6 @@ export function UsersIcon(props: IconProps) {
   );
 }
 
-/** 用户组（一前一后两个人，靠前者实、靠后者弱） */
 export function GroupIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -256,7 +235,6 @@ export function GroupIcon(props: IconProps) {
   );
 }
 
-/** 网关 / 服务器（双层机架） */
 export function ServerIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -268,7 +246,6 @@ export function ServerIcon(props: IconProps) {
   );
 }
 
-/** 安全（盾牌） */
 export function ShieldIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -277,7 +254,6 @@ export function ShieldIcon(props: IconProps) {
   );
 }
 
-/** 邮件（信封） */
 export function MailIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -287,7 +263,6 @@ export function MailIcon(props: IconProps) {
   );
 }
 
-/** 密钥（钥匙） */
 export function KeyIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -299,7 +274,6 @@ export function KeyIcon(props: IconProps) {
   );
 }
 
-/** 端到端加密说明（锁） */
 export function LockIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -309,7 +283,6 @@ export function LockIcon(props: IconProps) {
   );
 }
 
-/** 单个账号（头像轮廓） */
 export function UserIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -319,7 +292,6 @@ export function UserIcon(props: IconProps) {
   );
 }
 
-/** 网络拓扑（三节点互连） */
 export function NetworkIcon(props: IconProps) {
   return (
     <Icon {...props}>
@@ -333,7 +305,6 @@ export function NetworkIcon(props: IconProps) {
   );
 }
 
-/** 品牌标识矢量（dsh-zen-remote Hex Tunnel，浅/深色随 --brand-primary / --brand-accent 切换） */
 export function BrandMarkIcon({ size = 24, ...rest }: IconProps) {
   return (
     <svg
@@ -351,7 +322,6 @@ export function BrandMarkIcon({ size = 24, ...rest }: IconProps) {
   );
 }
 
-/** 控制台品牌容器（TopBar 与 LoginView 共用） */
 export function BrandMark({ size = 24 }: { size?: number }) {
   return (
     <span className="brand-mark" aria-hidden="true">

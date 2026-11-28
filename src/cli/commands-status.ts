@@ -41,7 +41,6 @@ export async function fetchBody(run: () => Promise<CliIpcRequestResult>): Promis
   }
 }
 
-/** One plain JSON object, or null. */
 export function plainOf(value: unknown): ServerRow | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as ServerRow)
@@ -56,12 +55,6 @@ function arrayOf(value: unknown): unknown[] {
   return Array.isArray(value) ? value : []
 }
 
-// ===========================================================================
-// Shared row rendering (status + client list)
-// ===========================================================================
-
-/** The connection-state label: the three common states translated, the rest
- * (revoked / incompatible / unpaired) each with their own word. */
 export function stateLabelOf(t: CliTranslator, value: unknown): string {
   switch (value) {
     case 'online': return t('status.online')
@@ -74,7 +67,6 @@ export function stateLabelOf(t: CliTranslator, value: unknown): string {
   }
 }
 
-/** The fingerprint-compat half of the compat/bridge column. */
 export function compatLabelOf(t: CliTranslator, value: unknown): string {
   const compat = plainOf(value)
   if (compat === null) return t('status.client.compatUnavailable')
@@ -84,7 +76,6 @@ export function compatLabelOf(t: CliTranslator, value: unknown): string {
   return t('status.client.compatOk')
 }
 
-/** The bridged-plugin half: how many of the row's plugins are bridged. */
 export function bridgeLabelOf(t: CliTranslator, value: unknown): string {
   const plugins = arrayOf(value)
   const bridged = plugins.filter((entry) => plainOf(entry)?.bridged === true).length
@@ -129,7 +120,6 @@ export function peerPathLabelOf(t: CliTranslator, value: unknown): string {
 // never guessed from `maxPeers - 1` or the historic pairing constant.
 // ===========================================================================
 
-/** The mount-capacity facts one `client/peer/status` body normalizes to. */
 export interface PeerCapacityFacts {
   /** The network's announced device cap INCLUDING this machine — the raw
    * `maxPeers` verbatim when it answered a finite number. NOT the mount cap. */
@@ -177,9 +167,6 @@ export function peerCapacityOf(body: ServerRow | null): PeerCapacityFacts {
   }
 }
 
-/** The capacity terminal lines, indent included — only the core N/M mount
- * line (or explicit unknown fallback) is emitted normally; full / network-cap
- * warning notes append only when the local mount limit is reached. */
 export function peerCapacityLines(t: CliTranslator, body: ServerRow | null): string[] {
   const facts = peerCapacityOf(body)
   const lines: string[] = [
@@ -196,16 +183,10 @@ export function peerCapacityLines(t: CliTranslator, body: ServerRow | null): str
   return lines
 }
 
-/** One paired-host row, the exact shape both surfaces print:
- * `[entryId] displayName  serverUrl  state  compat/bridge`. */
 export function serverLineText(t: CliTranslator, row: ServerRow): string {
   const name = stringOf(row.displayName) !== '' ? stringOf(row.displayName) : stringOf(row.serverName)
   return `[${stringOf(row.entryId)}] ${name}  ${stringOf(row.serverUrl)}  ${stateLabelOf(t, row.state)}  ${compatLabelOf(t, row.compat)} · ${bridgeLabelOf(t, row.pluginBridge)}`
 }
-
-// ===========================================================================
-// The status command
-// ===========================================================================
 
 function defaultDebugPath(role: string, now: Date, cwd: string): string {
   const pad = (value: number): string => String(value).padStart(2, '0')
@@ -213,9 +194,6 @@ function defaultDebugPath(role: string, now: Date, cwd: string): string {
   return join(cwd, `zen-remote-debug-${role}-${stamp}.json`)
 }
 
-/** The `--debug` branch: fetch the redacted report and land it in a file.
- * With `--json` the answer also prints as `{ ok, path, report }`; the
- * bilingual completion line prints either way. */
 async function debugReportFlow(ctx: CliExecutionContext, ping: CliPingResponse): Promise<number> {
   const { t, ipc, args } = ctx
   const out = ctx.stdout
@@ -252,8 +230,6 @@ async function debugReportFlow(ctx: CliExecutionContext, ping: CliPingResponse):
   return 0
 }
 
-/** The `host` JSON section: sanitized summary of admin/status + wizard/status
- * + the share count. */
 function hostJsonSection(admin: ServerRow | null, wizard: ServerRow | null, shares: ServerRow | null): ServerRow {
   const gateway = admin === null ? null : plainOf(admin.gateway)
   const reachable = admin?.gatewayReachable === true
@@ -278,8 +254,6 @@ function hostJsonSection(admin: ServerRow | null, wizard: ServerRow | null, shar
   }
 }
 
-/** The terminal host section. Every read is defensive: a surface that failed
- * to answer simply prints nothing instead of a broken line. */
 function renderHostSection(t: CliTranslator, admin: ServerRow | null, wizard: ServerRow | null, shares: ServerRow | null): string[] {
   const lines: string[] = [t('status.host.title')]
   const gateway = admin === null ? null : plainOf(admin.gateway)
@@ -312,8 +286,6 @@ function renderHostSection(t: CliTranslator, admin: ServerRow | null, wizard: Se
   return lines
 }
 
-/** The terminal client section: the count line, the limit warning at 8/8,
- * one row per paired host, and the last error of a troubled row. */
 function renderClientSection(t: CliTranslator, client: ServerRow): string[] {
   const lines: string[] = [t('status.client.title')]
   const servers = arrayOf(client.servers)
@@ -363,8 +335,6 @@ export function renderPeerSection(t: CliTranslator, peer: ServerRow | null): str
   for (const row of peers) {
     const rttMs = row.rttMs
     const rtt = typeof rttMs === 'number' && Number.isFinite(rttMs) ? t('peer.status.rtt', { rttMs }) : '—'
-    // A demoted peer reads the plain relay path — with the measured direct
-    // RTT and the cap it crossed (T4: directCapMs is a status fact).
     const directRtt = typeof row.directRttMs === 'number' && Number.isFinite(row.directRttMs) ? row.directRttMs : undefined
     // T5: the cap is a real status fact now (directCapMs, gateway-owned);
     // absent on older daemons — render the suffix only when it is readable.
@@ -409,7 +379,6 @@ export function renderPeerSection(t: CliTranslator, peer: ServerRow | null): str
   return lines
 }
 
-/** The `--json` body: identity always, the sections the role answers. */
 function statusJsonBody(
   ping: CliPingResponse,
   admin: ServerRow | null,

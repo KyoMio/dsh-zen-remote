@@ -386,7 +386,7 @@ export class PgStore implements GatewayStore {
         const value = seed[key] ?? DEFAULT_EXTENDED_SETTINGS[key];
         const result = await tx(insert, [SETTINGS_KEYS[key], encodeSettingsValue(value)]);
         if (result.rows.length > 0 && (QUOTA_SETTINGS_KEYS as ReadonlyArray<string>).includes(key)) {
-          filledQuotaKeys.add(key as keyof SystemSettings); // includes 已收窄到三项配额键
+          filledQuotaKeys.add(key as keyof SystemSettings);
         }
       }
       await this.ensureDefaultGroupOn(tx, filledQuotaKeys);
@@ -444,8 +444,6 @@ export class PgStore implements GatewayStore {
     await q(upsert, [SETTINGS_KEYS.relayRateKbps, encodeSettingsValue(group.relayRateKbps)]);
   }
 
-  // ---------------------------------------------------------------- settings
-
   /** settings 读取的共享入口：传入哪个查询函数就在哪条连接上跑（PC-06：事务内必须传 tx） */
   private async querySettingsOn(q: PgQueryFn): Promise<SystemSettings> {
     const { rows } = await q('SELECT key, value FROM system_settings', []);
@@ -500,8 +498,6 @@ export class PgStore implements GatewayStore {
     await this.applySettingsPatchOn(patch, Object.keys(SETTINGS_KEYS) as Array<keyof ExtendedSystemSettings>);
     return this.getExtendedSettings();
   }
-
-  // ---------------------------------------------------------------- users & sessions
 
   async ensureBootstrapAdmin(input: BootstrapAdminInput): Promise<BootstrapAdminResult> {
     return this.inTransaction(async (tx) => {
@@ -749,8 +745,6 @@ export class PgStore implements GatewayStore {
     return rows.length;
   }
 
-  // ---------------------------------------------------------------- user groups
-
   async listUserGroups(): Promise<UserGroupRecord[]> {
     const { rows } = await this.query('SELECT * FROM user_groups ORDER BY is_default DESC, code', []);
     return rows.map((row) => mapGroupRow(row as Row));
@@ -957,8 +951,6 @@ export class PgStore implements GatewayStore {
     return rows.length > 0 ? toNum((rows[0] as Row).relay_bytes) : 0;
   }
 
-  // ---------------------------------------------------------------- email OTP
-
   /** (email, purpose) 最新一条活跃（未消费且未过期）验证码行 */
   private async getActiveOtpRowOn(q: PgQueryFn, email: string, purpose: string, now: Date): Promise<Row | undefined> {
     const found = await q(
@@ -1029,8 +1021,6 @@ export class PgStore implements GatewayStore {
     const { rows } = await this.query('DELETE FROM email_otps WHERE expires_at <= $1 RETURNING id', [new Date(nowMs)]);
     return rows.length;
   }
-
-  // ---------------------------------------------------------------- networks
 
   /**
    * 有效组的 maxNetworks（tx-only）：登记组缺失/到期回退默认组——先查活跃默认组
@@ -1159,8 +1149,6 @@ export class PgStore implements GatewayStore {
     // network_members 由 FK ON DELETE CASCADE 级联清除
     await this.query('DELETE FROM networks WHERE id = $1', [id]);
   }
-
-  // ---------------------------------------------------------------- members
 
   async upsertMemberJoinAttempt(input: JoinAttemptInput): Promise<MemberRecord | null> {
     return this.inTransaction(async (tx) => {

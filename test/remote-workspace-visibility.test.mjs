@@ -210,7 +210,6 @@ test('installRemoteWorkspaceVisibility stamps inactive sidebar treeitems and upd
   assert.equal(archivedRenderedRow.getAttribute(REMOTE_HIDDEN_WORKSPACE_ATTR), null)
   assert.equal(pickerRow.getAttribute(REMOTE_HIDDEN_WORKSPACE_ATTR), null)
 
-  // Starting a session inside the previously empty workspace reveals it immediately.
   wsSnap = {
     ...wsSnap,
     items: wsSnap.items.map((w) => (w.workspaceId === `zr~${srv}~empty` ? { ...w, sessionIds: [`zr~${srv}~sess-new`] } : w)),
@@ -218,7 +217,6 @@ test('installRemoteWorkspaceVisibility stamps inactive sidebar treeitems and upd
   for (const fn of wsListeners) fn()
   assert.equal(emptyRow.getAttribute(REMOTE_HIDDEN_WORKSPACE_ATTR), null)
 
-  // Toggling setting off clears all stamps immediately without reload.
   hideEnabled = false
   winListeners.get(CLIENT_CONFIG_CHANGED_EVENT)?.()
   await new Promise((resolve) => setTimeout(resolve, 0))
@@ -315,7 +313,6 @@ test('T9: MutationObserver coalesces burst DOM mutations into a single syncDom p
   rafQueue.shift().cb(0)
   assert.equal(queryCount, 1, 'exactly 1 syncDom scan executes when rAF fires')
 
-  // Cleanup cancels pending rAF
   moCallback()
   assert.equal(rafQueue.length, 1)
   for (const stop of cleanups) stop()

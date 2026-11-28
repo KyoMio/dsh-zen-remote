@@ -1,28 +1,3 @@
-/**
- * The plugin bridge's WebSocket byte tunnel (PB-10), server half. Per
- * docs/adr/0002 the relay NEVER speaks WebSocket: a bridged upgrade route is
- * carried as ONE NDJSON streaming response (server → client bytes) plus
- * ordinary POSTs per chunk (client → server bytes), both ends treating the
- * payload as OPAQUE BYTES — the WebSocket handshake and every frame are
- * produced by the real plugin route on the server machine and arrive at the
- * browser untouched.
- *
- * Open: `POST relay/v1/plugin-tunnel/open` — the same coordinate headers and
- * the SAME validation chain as `v1/plugin` (shared {@link validatePluginCall};
- * the route must additionally be declared `upgrade: true`), plus a small
- * JSON body carrying exactly the four `sec-websocket-*` headers and the
- * optional early head bytes. On success the relay dials the local web server
- * itself (net/tls, loopback only), writes a hand-built upgrade request with
- * the operator's cookie, and pumps socket bytes downstream line by line.
- * Send/close: `POST relay/v1/plugin-tunnel/{send,close}` — ordered chunks
- * upstream (one in-flight per tunnel, sequence-gated) and idempotent
- * teardown.
- *
- * Every tunnel belongs to the device that opened it; another device's
- * send/close is 404. Budgets, heartbeats and the slow-reader discipline
- * mirror the routes this module sits beside.
- */
-
 import { connect as netConnect } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
 import { randomBytes } from 'node:crypto'
@@ -59,12 +34,6 @@ export type PluginCallBodyReader = (maxBody: number) => Promise<
   | { kind: 'corrupt' }
 >
 
-/** The cooperative route through the adapter core's matcher (PB-23): the
- * path rule is ONE rule on both halves — {@link adapterPathMatches} decides,
- * fed the declaration route converted to its shape (exact by default;
- * `prefix: true` becomes the adapter's `match: 'prefix'`). A hand-copied
- * predicate here could drift from the adapter segment's rule; the conversion
- * cannot. Only `path` and `match` are actually read by the matcher. */
 function asAdapterRoute(route: NormalizedBridgeRoute): NormalizedAdapterRoute {
   return {
     path: route.path,
@@ -78,17 +47,6 @@ function asAdapterRoute(route: NormalizedBridgeRoute): NormalizedAdapterRoute {
   }
 }
 
-/** Validate one plugin-bridge call's coordinates — the parse-once query
- * discipline (the re-serialization of THIS parse is the only string the
- * tunnel's upgrade request may carry), the share table with its ancestor
- * walk, and the live consent wall. `bridge.getConsent()` throwing reads as
- * unknown consent, and unknown consent stays home. The share wall reads the
- * route's EFFECTIVE locator (PB-24): the query convention — `sessionParam`
- * folded in by {@link routeLocatorOf} — keeps its exactly-once rule, while a
- * declaration-v2 locator re-locates over the SAME adapter-core rule the
- * sub-client classified with and share-checks EVERY hit; a json-body route's
- * body is consumed by validating (the reader above), and the verdict carries
- * the bytes for the loopback. */
 export async function validatePluginCall(
   bridge: { registry: BridgeRegistry; getConsent: (device?: string) => Record<string, boolean> },
   coords: { pluginName: string; pluginVersion: string; pluginDigest: string; routePath: string; rawQuery: string },
@@ -101,18 +59,8 @@ export async function validatePluginCall(
   if (declaration.version !== coords.pluginVersion || declaration.digest !== coords.pluginDigest) {
     return { ok: false, status: 409, code: 'plugin-mismatch' }
   }
-  // First hit in the declaration's (path-sorted) order wins. PB-23: an
-  // exact-declared route matches equality alone; a `prefix: true` route also
-  // admits every deeper RAW path (`x-zr-path` is matched undecoded, the
-  // module-wide discipline) — the SAME rule the adapter segment applies, so
-  // the sub-client's prefix forwarding (PB-21) is checked here against the
-  // declaration instead of being trusted.
   const route = declaration.routes.find((candidate) => adapterPathMatches(asAdapterRoute(candidate), coords.routePath))
   if (route === undefined) return { ok: false, status: 404, code: 'route-undeclared' }
-  // PB-23b: a prefix hit's variable tail carries the declaration-side shape
-  // red lines itself (`?`, `#`, `..` — encoded forms included — and
-  // whitespace; the shared rule, the adapter segment's too). 400
-  // `bad-request`, the coordinate-shape code this chain already answers.
   if (adapterTailShapeViolation(asAdapterRoute(route), coords.routePath)) {
     return { ok: false, status: 400, code: 'bad-request' }
   }
@@ -132,13 +80,6 @@ export async function validatePluginCall(
     if (!isAccessible(queryId)) return { ok: false, status: 403, code: 'not-shared' }
     sessionId = queryId
   } else if (locator.in === 'json-body' && readJsonBody === undefined && routeUpgradesOf(route)) {
-    // PB-26b: a json-body UPGRADE route's handshake is an empty-bodied GET —
-    // the ids ride the JSON text frames the browser sends AFTER the
-    // handshake, and the tunnel's send gate share-checks every one of those
-    // frames ({@link frameShareVerdict}) before a byte reaches the plugin.
-    // The open phase locates nothing and validates no body; the consent
-    // wall below still applies, and the tunnel carries the route so the
-    // gate can judge the frames.
     sessionId = ''
   } else {
     let parsedBody: unknown
@@ -151,9 +92,6 @@ export async function validatePluginCall(
       parsedBody = read.parsed
     }
     const hits = locateAdapterIds(asAdapterRoute(route), coords.routePath, params, parsedBody)
-    // The sub-client only forwards a classified-remote request, so a v2
-    // locator call that locates NOTHING is malformed here — the adapter
-    // half's rule verbatim.
     if (hits.length === 0) return { ok: false, status: 400, code: 'bad-request' }
     for (const hit of hits) {
       if (!isAccessible(hit.value)) return { ok: false, status: 403, code: 'not-shared' }
@@ -182,17 +120,6 @@ export const TUNNEL_UP_CHUNK_BYTES = 64 * 1024
 
 /** Concurrent tunnels per device. */
 export const MAX_TUNNELS_PER_DEVICE = 8
-
-// ---- PB-26b: the RFC 6455 frame gate for json-body upgrade routes -----------
-//
-// A `locator: { in: 'json-body' }` upgrade route carries its session ids in
-// the JSON text frames the browser sends AFTER the handshake (the sidechat
-// ws watch: `{"op":"watch","threadIds":[...]}`) — the handshake itself is an
-// empty-bodied GET, so the open-phase share wall has nothing to judge. The
-// gate lives on the SEND path instead: the sub-client's upstream chunks are
-// split into frames, and every text frame is located + share-checked before
-// a byte of it reaches the plugin. Query-locator upgrade routes never parse
-// a frame — their bytes stay a 100% opaque stream (docs/adr/0002).
 
 /** One RFC 6455 frame split off a byte stream. */
 export interface Rfc6455Frame {
@@ -286,13 +213,6 @@ export function encodeRfc6455Frame(opcode: number, payload: Buffer, mask: boolea
   return Buffer.concat([head, maskKey, masked])
 }
 
-/** The share-wall verdict of ONE client text frame (PB-26b): the frame's
- * JSON is located against the route's OWN locator and every hit is share-
- * checked — the same adapter-core rule the open phase runs for query and
- * body routes. Non-text frames (close/ping/pong/binary) carry no session
- * ids and pass. A frame that locates NOTHING (an empty `threadIds` array —
- * the unsubscribe-all — or a non-object JSON) is admitted: there is no id
- * to check. */
 function frameShareVerdict(route: NormalizedBridgeRoute, frame: Rfc6455Frame, isAccessible: (sessionId: string) => boolean): { ok: true } | { ok: false; status: number; code: string } {
   if (!frame.fin || frame.opcode === 0x0) return { ok: false, status: 400, code: 'bad-request' }
   if (frame.opcode === 0x8 || frame.opcode === 0x9 || frame.opcode === 0xA) return { ok: true }
@@ -315,35 +235,24 @@ function frameShareVerdict(route: NormalizedBridgeRoute, frame: Rfc6455Frame, is
   return { ok: true }
 }
 
-/** The four WebSocket headers the open body may carry, verbatim. */
 const TUNNEL_CLIENT_HEADERS = ['sec-websocket-key', 'sec-websocket-version', 'sec-websocket-protocol', 'sec-websocket-extensions'] as const
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** Header values must be plain strings — a CR/LF anywhere would inject into
- * the hand-built upgrade request. */
 function cleanHeaderValue(value: unknown): string | undefined {
   if (typeof value !== 'string' || value === '' || /[\r\n]/.test(value)) return undefined
   return value
 }
 
-/** One live tunnel. */
 interface Tunnel {
   device: string
   upstream: Socket
-  /** The open request's NDJSON response — the downstream river. */
   res: ServerResponse
-  /** The next upstream sequence the client must send. */
   expectedSeq: number
   heartbeat: ReturnType<typeof setInterval>
-  /** PB-26b: the validated route — a json-body upgrade tunnel's send gate
-   * reads its locator to judge every upstream text frame. */
   route: NormalizedBridgeRoute
-  /** PB-26b: the upstream frame-parse buffer. PRESENT ONLY on a json-body
-   * upgrade tunnel (the frame gate is enabled); a query-locator upgrade
-   * stays `undefined` — its bytes pass through 100% opaque, zero parsing. */
   upFrameBuffer: Buffer | undefined
 }
 
@@ -376,9 +285,6 @@ export interface PluginTunnelRoutes {
 export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTunnelRoutes {
   const tunnels = new Map<string, Tunnel>()
 
-  /** Teardown, idempotent: end line (when the downstream still wants one
-   * and none was written), upstream destroyed, heartbeat cleared, entry
-   * gone. */
   const teardown = (tunnel: Tunnel, id: string, reason: 'upstream-closed' | 'upstream-error' | 'client-closed' | null): void => {
     if (tunnels.get(id) !== tunnel) return
     tunnels.delete(id)
@@ -389,12 +295,10 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
     try {
       tunnel.res.end()
     } catch {
-      // Already gone.
     }
     try {
       tunnel.upstream.destroy()
     } catch {
-      // Already gone.
     }
   }
 
@@ -409,20 +313,12 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
     return typeof value === 'string' ? value : ''
   }
 
-  /** One coordinate header of the open request. */
   const coordOf = (req: IncomingMessage, name: string): string | undefined => {
     const raw = req.headers[name]
     const value = Array.isArray(raw) ? raw[0] : raw
     return typeof value === 'string' ? value : undefined
   }
 
-  /** PB-26b: run the frame gate over the tunnel's accumulated upstream
-   * buffer — split the complete frames, share-check every TEXT one against
-   * the route's locator and return the verified wire bytes for the plugin.
-   * A refusal returns the verdict and the caller owns the channel (an HTTP
-   * status on `send`; an end line on the early head bytes): the refused
-   * frame and everything after it NEVER reach upstream. Frames that locate
-   * no id (the empty-array unsubscribe) are admitted verbatim. */
   const admitUpstreamFrames = (tunnel: Tunnel, isAccessible: (sessionId: string) => boolean): { ok: true; bytes: Buffer } | { ok: false; status: number; code: string } => {
     const buffer = tunnel.upFrameBuffer!
     const parsed = parseRfc6455Frames(buffer)
@@ -444,8 +340,6 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
 
     async open(req, res) {
       const bridge = options.bridge
-      // The open body is a SMALL JSON object (four headers + optional head);
-      // anything past the shared body cap is refused by the reader itself.
       let body: Record<string, unknown>
       try {
         const chunks: Buffer[] = []
@@ -469,10 +363,6 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
         return
       }
       const rawHeaders = isRecord(body.headers) ? body.headers : undefined
-      // ALL four headers pass the CR/LF check unconditionally — confining it
-      // to the missing-key branch would let a poisoned OPTIONAL header
-      // through when key/version are fine, and the hand-built request below
-      // would write a literal `undefined` header for it.
       for (const optional of ['sec-websocket-protocol', 'sec-websocket-extensions']) {
         if (rawHeaders?.[optional] !== undefined && cleanHeaderValue(rawHeaders[optional]) === undefined) {
           pluginBridgeError(res, 400, 'bad-request')
@@ -481,7 +371,6 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
       }
       const wsKey = rawHeaders === undefined ? undefined : cleanHeaderValue(rawHeaders['sec-websocket-key'])
       const wsVersion = rawHeaders === undefined ? undefined : cleanHeaderValue(rawHeaders['sec-websocket-version'])
-      // The two headers a WebSocket handshake cannot exist without.
       if (wsKey === undefined || wsVersion === undefined) {
         pluginBridgeError(res, 400, 'bad-request')
         return
@@ -513,19 +402,12 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
         pluginBridgeError(res, 400, 'bad-request')
         return
       }
-      // No body reader here: an open request is empty-bodied by contract. A
-      // NON-upgrade json-body route answers bad-request inside the shared
-      // chain (nothing would ever own its ids); an `upgrade: true` one is
-      // admitted with an empty session (PB-26b) — its ids arrive in the
-      // later WebSocket frames and the send gate owns them.
       const device = deviceOf(req)
       const validation = await validatePluginCall(bridge, coords, options.isAccessible, undefined, device)
       if (!validation.ok) {
         pluginBridgeError(res, validation.status, validation.code)
         return
       }
-      // Tunnel routes must be DECLARED as upgrades: an ordinary (HTTP)
-      // route has no WebSocket endpoint behind it to dial.
       if (!routeUpgradesOf(validation.route)) {
         pluginBridgeError(res, 404, 'route-undeclared')
         return
@@ -535,9 +417,6 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
         return
       }
 
-      // Dial the local web server with a hand-built upgrade request. The
-      // cookie authenticates as the operator (same loopback discipline as
-      // every bridged call); Origin is deliberately NOT written.
       let cookie: string
       try {
         cookie = await bridge.loopback.cookieHeader()
@@ -548,9 +427,6 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
       const target = options.getTarget()
       let upstream: Socket
       try {
-        // Self-signed https on the literal loopback: the dial is the pinned
-        // 127.0.0.1, so certificate identity carries no information (the
-        // same rule plugin-loopback applies to its own hops).
         upstream =
           target.protocol === 'https:'
             ? tlsConnect({ host: '127.0.0.1', port: target.port, rejectUnauthorized: false, servername: '127.0.0.1' })
@@ -575,9 +451,6 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
       if (typeof tunnel.heartbeat.unref === 'function') tunnel.heartbeat.unref()
       tunnels.set(id, tunnel)
 
-      // The NDJSON river opens BEFORE the dial can succeed — the open line
-      // is the client's signal to stop HTTP-ing and start reading. A dial
-      // failure becomes an end line, not a lost connection.
       res.writeHead(200, {
         'content-type': 'application/x-ndjson; charset=utf-8',
         'cache-control': 'no-store, no-transform',
@@ -602,11 +475,6 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
         '\r\n',
       ]
       upstream.write(requestLines.join('\r\n'))
-      // PB-26b: the gated tunnel admits even its EARLY head bytes through
-      // the same per-frame wall — the client half never sends head on a
-      // json-body route, so bytes here are a bypass attempt and the tunnel
-      // dies with an end line (the river is already open — no HTTP status
-      // fits anymore) instead of slipping ids past the share check.
       if (tunnel.upFrameBuffer !== undefined && head.length > 0) {
         tunnel.upFrameBuffer = Buffer.concat([tunnel.upFrameBuffer, head])
         const admitted = admitUpstreamFrames(tunnel, options.isAccessible)
@@ -619,12 +487,6 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
         upstream.write(head)
       }
 
-      // Upstream bytes → downstream data lines, at most 48 KiB PER LINE, with
-      // the slow-reader discipline: a full socket pauses the UPSTREAM read, so
-      // a stalled client never grows this process's buffers. Whatever arrived
-      // is sent NOW — an interactive WebSocket speaks in tens of bytes, and
-      // holding a sub-chunk arrival for a fuller buffer would stall the
-      // handshake and every early frame (the PB-10 e2e hang).
       let downstreamBuffer: Buffer = Buffer.alloc(0)
       let drainPending = false
       const pumpDownstream = (): void => {
@@ -649,8 +511,6 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
         pumpDownstream()
       })
       upstream.on('close', () => {
-        // Whatever bytes remained inside the last (sub-chunk) buffer still
-        // travel before the end line.
         if (downstreamBuffer.length > 0 && !res.destroyed && !res.writableEnded) {
           writeLine(res, { type: 'data', b64: downstreamBuffer.toString('base64') })
           downstreamBuffer = Buffer.alloc(0)
@@ -661,7 +521,6 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
         teardown(tunnel, id, 'upstream-error')
       })
       res.on('close', () => {
-        // The client is gone: no end line can be delivered.
         teardown(tunnel, id, null)
       })
     },
@@ -673,7 +532,6 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
       const device = deviceOf(req)
       if (tunnel === undefined || tunnel.device !== device) {
         pluginBridgeError(res, 404, 'tunnel-unknown')
-        // Drain the body so the client reads the refusal instead of a reset.
         req.resume()
         return
       }
@@ -684,8 +542,6 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
       }
       const seq = Number(seqRaw)
       if (seq !== tunnel.expectedSeq) {
-        // Out of order: the stream's ordering contract is broken — the
-        // tunnel closes (client-closed, the sending side's failure).
         pluginBridgeError(res, 409, 'tunnel-out-of-order')
         teardown(tunnel, tunnelId, 'client-closed')
         req.resume()
@@ -715,11 +571,7 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
       }
       const bytes = Buffer.concat(chunks)
       tunnel.expectedSeq = seq + 1
-      // PB-26b: a json-body upgrade tunnel parses its upstream bytes into
       // RFC 6455 frames FIRST — every text frame is located and share-
-      // checked before a byte of it reaches the plugin; a refused frame
-      // answers the send's own HTTP status and tears the tunnel down. An
-      // opaque (query-locator) tunnel skips the gate entirely.
       let outbound: Buffer = bytes
       if (tunnel.upFrameBuffer !== undefined) {
         tunnel.upFrameBuffer = Buffer.concat([tunnel.upFrameBuffer, bytes])
@@ -731,10 +583,6 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
         }
         outbound = admitted.bytes
       }
-      // Backpressure: the answer waits for the upstream socket to take the
-      // bytes, so a stalled plugin makes THIS send slow instead of growing
-      // buffers here. A gated chunk may hold no complete frame yet — nothing
-      // to write, the bytes stay in the parse buffer, the send answers ok.
       if (outbound.length > 0) {
         const flushed = tunnel.upstream.write(outbound)
         if (!flushed) {
@@ -752,7 +600,6 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
         }
       }
       if (tunnels.get(tunnelId) !== tunnel) {
-        // The tunnel died while the bytes were draining.
         pluginBridgeError(res, 404, 'tunnel-unknown')
         return
       }
@@ -767,8 +614,6 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
         pluginBridgeError(res, 404, 'tunnel-unknown')
         return
       }
-      // Idempotent: a known tunnel closes (end line client-closed — the
-      // downstream's owner walked away), an unknown id answers ok.
       if (tunnel !== undefined) {
         teardown(tunnel, tunnelId, 'client-closed')
       }

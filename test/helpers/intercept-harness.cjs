@@ -7,7 +7,7 @@ const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 
 process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-intercept-'))
-process.on('exit', () => { try { fs.rmSync(process.env.DSH_HOME, { recursive: true, force: true }) } catch { /* best effort */ } })
+process.on('exit', () => { try { fs.rmSync(process.env.DSH_HOME, { recursive: true, force: true }) } catch {} })
 for (const key of Object.keys(process.env)) {
   if (/^(?:LAN_GATE|DSH_PUSH)_/.test(key)) delete process.env[key]
 }
@@ -25,8 +25,6 @@ const SERVER_MARK = encodeServerIdZeroWidth(SERVER_ID)
 
 // DSH ≤0.2.2-alpha.2 per-key fields + the ≥alpha.3 one-entry `changes` list (dual shape).
 const P = (frame) => ({ ...frame, changes: [{ key: frame.key, val: frame.value }] })
-
-// -- the fakes -----------------------------------------------------------------
 
 /**
  * Mirror of TypertGatewayService's interception surface. The constructor
@@ -328,7 +326,6 @@ async function readSome(iterator, count, ms = 2000) {
   }
   return frames
 }
-
 
 const LOCAL_WS = {
   workspaceId: 'ws-local',

@@ -1,27 +1,3 @@
-/**
- * The plugin bridge's WebSocket byte tunnel (PB-10), server half. Per
- * docs/adr/0002 the relay NEVER speaks WebSocket: a bridged upgrade route is
- * carried as ONE NDJSON streaming response (server → client bytes) plus
- * ordinary POSTs per chunk (client → server bytes), both ends treating the
- * payload as OPAQUE BYTES — the WebSocket handshake and every frame are
- * produced by the real plugin route on the server machine and arrive at the
- * browser untouched.
- *
- * Open: `POST relay/v1/plugin-tunnel/open` — the same coordinate headers and
- * the SAME validation chain as `v1/plugin` (shared {@link validatePluginCall};
- * the route must additionally be declared `upgrade: true`), plus a small
- * JSON body carrying exactly the four `sec-websocket-*` headers and the
- * optional early head bytes. On success the relay dials the local web server
- * itself (net/tls, loopback only), writes a hand-built upgrade request with
- * the operator's cookie, and pumps socket bytes downstream line by line.
- * Send/close: `POST relay/v1/plugin-tunnel/{send,close}` — ordered chunks
- * upstream (one in-flight per tunnel, sequence-gated) and idempotent
- * teardown.
- *
- * Every tunnel belongs to the device that opened it; another device's
- * send/close is 404. Budgets, heartbeats and the slow-reader discipline
- * mirror the routes this module sits beside.
- */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { BridgeRegistry, NormalizedBridgeRoute, NormalizedDeclaration } from './plugin-bridge.js';
 import type { PluginLoopback } from './plugin-loopback.js';
@@ -62,17 +38,6 @@ export type PluginCallBodyReader = (maxBody: number) => Promise<{
 } | {
     kind: 'corrupt';
 }>;
-/** Validate one plugin-bridge call's coordinates — the parse-once query
- * discipline (the re-serialization of THIS parse is the only string the
- * tunnel's upgrade request may carry), the share table with its ancestor
- * walk, and the live consent wall. `bridge.getConsent()` throwing reads as
- * unknown consent, and unknown consent stays home. The share wall reads the
- * route's EFFECTIVE locator (PB-24): the query convention — `sessionParam`
- * folded in by {@link routeLocatorOf} — keeps its exactly-once rule, while a
- * declaration-v2 locator re-locates over the SAME adapter-core rule the
- * sub-client classified with and share-checks EVERY hit; a json-body route's
- * body is consumed by validating (the reader above), and the verdict carries
- * the bytes for the loopback. */
 export declare function validatePluginCall(bridge: {
     registry: BridgeRegistry;
     getConsent: (device?: string) => Record<string, boolean>;

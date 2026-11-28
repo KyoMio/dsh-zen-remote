@@ -30,9 +30,7 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
         };
     }
 }
-/** Props the delivered-file card entry receives. */
 export interface DeliverableDownloadProps extends PropsRuntime<'deliverables.file.actions'>, PropsLocale<typeof NS> {
-    /** Bound by this plugin's registration: the relayed read+save capability. */
     saveFile: SaveRemoteFile;
 }
 /**
@@ -42,9 +40,7 @@ export interface DeliverableDownloadProps extends PropsRuntime<'deliverables.fil
  * @returns the save button, or null.
  */
 export declare function DeliverableDownload({ sessionId, t, saveFile }: DeliverableDownloadProps): import("react").JSX.Element | null;
-/** Props the document-preview header entry receives. */
 export interface DocumentDownloadProps extends PropsRuntime<'sidebar.right.tab.document.actions'>, PropsLocale<typeof NS> {
-    /** Bound by this plugin's registration: the relayed read+save capability. */
     saveFile: SaveRemoteFile;
 }
 /**

@@ -71,8 +71,6 @@ export function QuotaBar(props: { used: number; limit: number | null; label?: st
   );
 }
 
-// ---------------------------------------------------------------- 一次性明文展示（创建用户 / 重置密码 / Admin API Key 共用）
-
 /**
  * 高对比只读区：完整秘密仅本次渲染，附一键复制（可见已复制态 + 弹窗外 <p role="status"> 状态提示；
  * 若剪贴板被策略阻止则自动选中明文并提示手动 Ctrl+C / ⌘C）。
@@ -172,8 +170,6 @@ export function OneTimeSecret(props: {
     </div>
   );
 }
-
-// ---------------------------------------------------------------- 弹窗：新建用户
 
 function CreateUserModal(props: {
   t: TranslateFn;
@@ -359,8 +355,6 @@ function CreateUserModal(props: {
   );
 }
 
-// ---------------------------------------------------------------- 弹窗：编辑用户
-
 function EditUserModal(props: {
   t: TranslateFn;
   client: ConsoleClient;
@@ -513,8 +507,6 @@ function EditUserModal(props: {
   );
 }
 
-// ---------------------------------------------------------------- 弹窗：重置临时密码
-
 function ResetPasswordModal(props: {
   t: TranslateFn;
   client: ConsoleClient;
@@ -571,8 +563,6 @@ function ResetPasswordModal(props: {
     </Modal>
   );
 }
-
-// ---------------------------------------------------------------- 用户管理面板
 
 function UsersPanel(props: AdminUsersGroupsProps) {
   const { t, client, users, currentUserId, groups, ui, onUi, onSetUserActive, onRefreshUsers, onRefreshGroups } = props;
@@ -793,8 +783,6 @@ function UsersPanel(props: AdminUsersGroupsProps) {
     </div>
   );
 }
-
-// ---------------------------------------------------------------- 弹窗：新建 / 编辑用户组
 
 /** 月度流量的表单草稿：数值 + 单位（MB/GB），勾「不限」时整组禁用 */
 function quotaDraftFromBytes(bytes: number | null): { limited: boolean; value: string; unit: 'MB' | 'GB' } {
@@ -1038,8 +1026,6 @@ function GroupFormModal(props: {
   );
 }
 
-// ---------------------------------------------------------------- 用户组面板
-
 function GroupsPanel(props: AdminUsersGroupsProps) {
   const { t, client, groups, ui, onUi, onRefreshGroups } = props;
   const locale = readLocale();
@@ -1065,7 +1051,6 @@ function GroupsPanel(props: AdminUsersGroupsProps) {
       await client.deleteGroup(group.id);
       await onRefreshGroups();
     } catch (err) {
-      // 默认组 → CANNOT_DELETE_DEFAULT_GROUP；仍有成员 → GROUP_IN_USE（明确提示）
       setCardErrors((prev) => ({ ...prev, [group.id]: adminErrorToKey(err) }));
     }
   };
@@ -1190,8 +1175,6 @@ function GroupsPanel(props: AdminUsersGroupsProps) {
     </div>
   );
 }
-
-// ---------------------------------------------------------------- 双模式入口
 
 export function AdminUsersGroups(props: AdminUsersGroupsProps) {
   return props.mode === 'users' ? <UsersPanel {...props} /> : <GroupsPanel {...props} />;

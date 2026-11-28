@@ -216,7 +216,6 @@ export function ensureReleasesNodeModulesLink(dataDir: string, baseAppRoot: stri
       fs.rmSync(linkPath, { recursive: true, force: true });
     }
   } catch {
-    /* linkPath does not exist yet */
   }
   fs.symlinkSync(targetPath, linkPath, 'junction');
   return linkPath;
@@ -257,7 +256,6 @@ function defaultSelfCheckRunner(entryPath: string, timeoutMs: number): Promise<v
       try {
         child.kill('SIGKILL');
       } catch {
-        /* ignore */
       }
       reject(new Error(`self-check timed out after ${timeoutMs}ms`));
     }, timeoutMs);

@@ -41,35 +41,23 @@ import type { CliTranslator } from './i18n.js';
 export interface SetupCommandContext {
     args: ParsedCliArgs;
     dshHome: string;
-    /** TTY && !`--yes`, decided once by the entry point. */
     interactive: boolean;
     t: CliTranslator;
     stdout: {
         write(text: string): void;
     };
-    /** Present whenever the run may prompt. */
     prompter?: CliPrompter;
-    /** Poll-interval seam (role-switch wait, shared with the driven commands). */
     pollIntervalMs?: number;
-    /** Ctrl-C seam — forwarded into the verify wait. */
     abortSignal?: AbortSignal;
     now?: () => Date;
     cwd?: string;
-    /** Discover seam (tests stage socket states per call). */
     discover?: typeof discoverCliSockets;
-    /** `dsh plugin add` runner seam. */
     spawnCommand?: (command: string, args: readonly string[]) => Promise<number>;
-    /** Daemon probe/trigger seam. */
     execProbe?: ExecProbe;
     platform?: NodeJS.Platform;
     uid?: number;
     macosAppPath?: string;
     systemUnitDir?: string;
 }
-/**
- * `dsh-zen-remote setup` — preflight, step 1 (role + switch sync), then the
- * role's steps 2 & 3. Missing required answers in a headless run throw
- * MissingRequiredOptionError for the entry point to render.
- */
 export declare function runSetupCommand(ctx: SetupCommandContext): Promise<number>;
 //# sourceMappingURL=command-setup.d.ts.map

@@ -1,7 +1,6 @@
 // HTTP 层基座（PG-4）：统一 JSON 信封、Cookie 会话、同源写保护（CSRF 防御）、auth 路由
 // （GC-5 起含邮箱 OTP 发码 / 忘记密码重置），以及跨路由共享的类型（运行时统计注入、
 // PG-5 钩子、SMTP 配置编解码与 OTP 发送限流器）与迷你路由匹配器。
-//
 // 信封契约：
 //   成功 { ok: true, data: T }；失败 { ok: false, error: { code, message } }。
 //   HTTP 状态码与语义一致：400 参数错、401 未登录、403 无权限/账号停用/跨站拒绝、
@@ -37,8 +36,6 @@ import type {
   UserRecord,
   UserRole,
 } from '../store/types.js';
-
-// ---------------------------------------------------------------- 共享类型
 
 /** HTTP 层业务拒绝：handler 抛出，dispatcher 统一转信封 */
 export class ApiError extends Error {
@@ -114,8 +111,6 @@ export interface GatewayHooks {
   onUserDeleted?: (userId: string) => void | Promise<void>;
 }
 
-// ---------------------------------------------------------------- 拓扑快照（PG-5）
-
 /** 一对节点间的路径观测 + 该节点对的实时中转速率 */
 export interface TopologyLink {
   srcNodeId: string;
@@ -188,8 +183,6 @@ export interface RouteDef {
   handler: RouteHandler;
 }
 
-// ---------------------------------------------------------------- 信封
-
 export function sendOk(res: ServerResponse, data: unknown, status = 200): void {
   if (res.headersSent) return;
   res.writeHead(status, {
@@ -231,7 +224,6 @@ export function storeErrorToApiError(err: StoreError): ApiError {
       return new ApiError(400, 'OTP_INVALID', 'verification code is invalid or expired');
     case 'otp-locked':
       return new ApiError(429, 'OTP_LOCKED', 'verification code locked after too many failed attempts');
-    // GC-6a 用户组 / 用户管理（GC-2 的 store 业务码接 HTTP 语义）
     case 'last-admin':
       return new ApiError(400, 'CANNOT_REMOVE_LAST_ADMIN', 'cannot remove the last active administrator');
     case 'duplicate-group-code':
@@ -248,8 +240,6 @@ export function storeErrorToApiError(err: StoreError): ApiError {
       return new ApiError(404, 'NOT_FOUND', 'resource not found');
   }
 }
-
-// ---------------------------------------------------------------- 请求体
 
 const MAX_BODY_BYTES = 256 * 1024;
 
@@ -287,8 +277,6 @@ function readHeader(req: IncomingMessage, name: string): string | undefined {
   const value = req.headers[name];
   return Array.isArray(value) ? value[0] : value;
 }
-
-// ---------------------------------------------------------------- 会话 Cookie
 
 export const SESSION_COOKIE_NAME = 'zr_gw_session';
 
@@ -339,8 +327,6 @@ export function clearSessionCookie(req: IncomingMessage): string {
   return `${SESSION_COOKIE_NAME}=; HttpOnly; Path=/; Max-Age=0${secure}`;
 }
 
-// ---------------------------------------------------------------- 同源写保护
-
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 /**
@@ -362,8 +348,6 @@ export function isCrossSiteWrite(req: IncomingMessage): boolean {
   return host.length === 0 || originHost !== host;
 }
 
-// ---------------------------------------------------------------- 认证
-
 export async function requireUser(ctx: RouteContext): Promise<UserRecord> {
   const token = readSessionToken(ctx.req);
   if (token !== null) {
@@ -372,8 +356,6 @@ export async function requireUser(ctx: RouteContext): Promise<UserRecord> {
   }
   throw new ApiError(401, 'UNAUTHENTICATED', 'login required');
 }
-
-// ---------------------------------------------------------------- Bearer API Key 双轨鉴权（GC-6a）
 
 /** Bearer 通道放行的内置系统管理员 id：路由用它区分「真实账号」与「API Key 身份」（如豁免自我保护） */
 export const SYSTEM_API_ADMIN_ID = '__admin_api_key__';
@@ -731,8 +713,6 @@ export async function issueAndSendOtp(
   }
 }
 
-// ---------------------------------------------------------------- 认证上下文 payload
-
 /**
  * 公开策略段（匿名与登录态都带）：注册开关、邮箱验证要求、SMTP 是否已配置、
  * 两项配额默认值。控制台首屏与注册/忘记密码表单据此渲染。
@@ -827,8 +807,6 @@ export async function buildAuthContextPayload(ctx: RouteContext, user: UserRecor
   return { authenticated: true, ...(await buildSessionPayload(ctx, user, env)) };
 }
 
-// ---------------------------------------------------------------- 钩子
-
 /** 钩子（PG-5 实时层）抛错只影响通知、不回滚已落库的 HTTP 操作 */
 export async function runHook<Args extends unknown[]>(
   hook: ((...args: Args) => void | Promise<void>) | undefined,
@@ -841,8 +819,6 @@ export async function runHook<Args extends unknown[]>(
     /* 实时层故障不阻断 HTTP 响应 */
   }
 }
-
-// ---------------------------------------------------------------- 路由匹配
 
 export function matchRoute(
   routes: readonly RouteDef[],
@@ -869,8 +845,6 @@ export function matchRoute(
   }
   return null;
 }
-
-// ---------------------------------------------------------------- auth 路由
 
 /** 读 body 里的 6 位数字验证码（`otpCode` 主字段，兼容 `otp` 别名）；缺失/格式错 → 400 */
 function readOtpCode(body: Record<string, unknown>): string {

@@ -1,8 +1,6 @@
 // 节点信令与零明文二进制帧中转中心（PG-5）。
-//
 // 挂在宿主 http.Server 的 upgrade 事件路径 /peer/v1/ws 上（WebSocketServer
 // noServer 模式），一条连接的生命周期由 ConnState.state 表达：
-//
 //   hanging    → 挑战应答通过但五态判定为 pending / mismatch：连接挂起在
 //                等待池，转发全阻断；管理员 REST approve / repin 后原地升级
 //                为 authorized（无需重连），拿到 peers 快照。
@@ -13,7 +11,6 @@
 //                仅承载 {type:'paused'} 通知与 resume 后的原地恢复；auth 带
 //                pauseHold 能力位的新版节点才保留，旧版节点维持 deny + 关闭。
 //   关闭        → authorized 广播 peer-left，路由表摘除；挂起/暂停池摘除。
-//
 // 与 PG-4 的打通全部经 GatewayHooks：approve/reject/pause/resume/repin/
 // remove/deleteNetwork/disableUser/settings 变更实时反映到内存路由表与
 // 在线连接。中转字节经 PeerRateLimiter 限速（超限丢弃背压）并累计
@@ -527,8 +524,6 @@ export class PeerWsHub {
     }
   }
 
-  // ------------------------------------------------------------ 生命周期
-
   /** 挂到宿主 server 的 upgrade 事件；仅放行 /peer/v1/ws，其余路径直接销毁 */
   attach(server: HttpServer): void {
     server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
@@ -665,8 +660,6 @@ export class PeerWsHub {
       natObservations: this.pendingNat.size,
     };
   }
-
-  // ------------------------------------------------------------ 连接建立
 
   private setupConnection(ws: WebSocket, remoteIp: string | null): void {
     if (this.closed) {
@@ -1043,8 +1036,6 @@ export class PeerWsHub {
     await this.startupSettingsLoadPromise;
   }
 
-  // ------------------------------------------------------------ 入网判定
-
   /** 挑战应答判定。拒绝路径发 denied 并关闭（返回 null）；通过则登记并返回连接 */
   private async handleAuth(
     ws: WebSocket,
@@ -1188,12 +1179,6 @@ export class PeerWsHub {
     if (isAborted()) return null;
     // Revalidate after the async join write, before any routing/hanging registration.
     if (!await this.checkOwnerAdmission(ws, network.ownerId, epoch) || isAborted() || !this.admissionCurrent(ws, network.ownerId, epoch)) return null;
-    // PC-03 fix2：成员代次同步复核——这是最后一个 await 之后的闸，到这里与
-    // 注册之间没有任何 await。认证中途落下的状态变化使 member 快照过期：不按
-    // 旧状态注册/放行/挂起，直接关闭连接。刻意不发 denied——节点把一切
-    // denied 视为终止性拒绝并停止重连（wsReconnectable=false），会把暂时性
-    // pause 变成永久停机；静默关闭让节点沿既有有界退避重连，下一次认证按
-    // 最新持久授权重新判定。
     if ((this.memberEpochs.get(connKey(networkId, nodeId)) ?? 0) !== memberEpoch) {
       ws.close(1013, 'membership changed during authentication');
       return null;
@@ -1344,8 +1329,6 @@ export class PeerWsHub {
     }
   }
 
-  // ------------------------------------------------------------ 二进制中转
-
   /**
    * 零明文转发：只读 28B 明文头做路由判定（magic/version/长度/帧类型 +
    * srcNodeId 严格等于本连接身份——源地址欺骗在这一步被丢弃），载荷
@@ -1360,14 +1343,14 @@ export class PeerWsHub {
    * UDP STUN 探测完全不受门禁影响。
    */
   private relayBinary(conn: ConnState | null, buf: Buffer): void {
-    if (conn === null || conn.state !== 'authorized') return; // 未入网/挂起/已踢连接一律丢弃
-    if (conn.ws.readyState !== conn.ws.OPEN) return; // close 握手期（CLOSING）或半开连接拒收
+    if (conn === null || conn.state !== 'authorized') return;
+    if (conn.ws.readyState !== conn.ws.OPEN) return;
     const header = readRelayHeader(buf);
     if (header === null) return;
     if (header.srcNodeId !== conn.nodeId) return; // 严禁源地址欺骗
     if (header.dstNodeId === conn.nodeId) return; // 自环不发
     const target = this.conns.get(conn.networkId)?.get(header.dstNodeId);
-    if (target === undefined) return; // 目标不在线（或非 authorized）
+    if (target === undefined) return;
     const quota = this.currentOwnerQuota(conn.networkId);
     const isDataFrame = header.frameType === RELAY_FRAME_TYPE_DATA;
     const isHelloFrame = header.frameType === RELAY_FRAME_TYPE_HELLO;
@@ -1421,8 +1404,6 @@ export class PeerWsHub {
       (this.pendingRelayBytesByOwner.get(conn.ownerId) ?? 0) + buf.length,
     );
   }
-
-  // ------------------------------------------------------------ 属主配额快照（GC-3）
 
   /** 拉取并返回一个网络的属主配额快照；网络/属主不存在或 store 暂不可用返回 null（不缓存） */
   private async loadOwnerQuota(networkId: string): Promise<OwnerQuotaSnapshot | null> {
@@ -1531,8 +1512,6 @@ export class PeerWsHub {
     return this.monthlyQuotaDroppedByNetwork.get(networkId) ?? 0;
   }
 
-  // ------------------------------------------------------------ 路径遥测
-
   private async handleRename(conn: ConnState, message: Record<string, unknown>): Promise<void> {
     if (conn.state !== 'authorized') return;
     if (typeof message['name'] !== 'string') return;
@@ -1596,8 +1575,6 @@ export class PeerWsHub {
     if (changed) void this.publishTopology(conn.networkId);
   }
 
-  // ------------------------------------------------------------ NAT 观察（udp-stun 回调）
-
   applyNatObservation(record: NatObservation): void {
     // PC-19 shutdown fix1：close 开始后不再接纳观测——关闭后的观测不是「已接收」
     // 数据（组合根先关 UDP，正常路径不存在此类观测；库级调用方后关 UDP 时在途
@@ -1655,8 +1632,6 @@ export class PeerWsHub {
     const conn = this.conns.get(networkId)?.get(nodeId) ?? this.hanging.get(connKey(networkId, nodeId));
     return conn?.lanEndpoints ?? [];
   }
-
-  // ------------------------------------------------------------ PG-4 钩子
 
   readonly hooks: GatewayHooks = {
     onMemberChanged: (event: MemberChangedEvent) => this.onMemberChanged(event),
@@ -1911,7 +1886,6 @@ export class PeerWsHub {
       try {
         conn.ws.terminate();
       } catch {
-        /* 已关闭 */
       }
     }, KICK_GRACE_MS);
     killer.unref?.();
@@ -2135,8 +2109,6 @@ export class PeerWsHub {
     for (const networkId of affected) void this.publishTopology(networkId);
   }
 
-  // ------------------------------------------------------------ 广播与订阅
-
   /** 向同网其他 authorized 连接广播；excludeNodeId 为发起者 */
   private broadcast(networkId: string, message: Record<string, unknown>, excludeNodeId?: string): void {
     for (const conn of this.conns.get(networkId)?.values() ?? []) {
@@ -2290,8 +2262,6 @@ export class PeerWsHub {
     }
   }
 
-  // ------------------------------------------------------------ GatewayRuntimeStats
-
   /** 在线设备数（authorized 连接），供网络视图与管理员用户列表 */
   getOnlineCountByNetwork(networkId: string): number {
     return this.conns.get(networkId)?.size ?? 0;
@@ -2323,8 +2293,6 @@ export class PeerWsHub {
     }
     return total;
   }
-
-  // ------------------------------------------------------------ 遥测刷盘
 
   /**
    * 触发一次刷盘（内部定时器、手动调用与未来关停补刷共用同一入口）。

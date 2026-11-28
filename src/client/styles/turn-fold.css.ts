@@ -18,10 +18,8 @@
 
 import { OPEN, PROCESS_KINDS, THINK } from '../effects/turn-fold.ts'
 
-/** Mirror of the root attribute effects/turn-fold.ts holds while attached. */
 const ACTIVE = 'data-mnav-fold-on'
 
-/** One assistant-step row, inside an active fold. */
 const STEP = `html[${ACTIVE}] [data-chat-flow] > [data-chat-flow-kind="assistant-step"]`
 
 /**
@@ -72,7 +70,6 @@ const BORN_FOLDED = [
  * callback (a microtask, before the frame paints) rather than a rAF later.
  */
 
-/** The fold + chip rules, with every selector prefixed by `scope`. */
 const rules = (scope: string): string => `
   /* The reasoning-only row (see above), which effects/turn-fold.ts marks
      itself because no selector can find it. Everything else is already hidden

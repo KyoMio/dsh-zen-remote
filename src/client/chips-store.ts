@@ -23,19 +23,16 @@ export type ChipPrefs = Record<string, boolean>
  */
 const store = createSnapshotStore<ChipPrefs>({}, { persist: { name: 'dsh-mobile-nav.chips' } })
 
-/** @param prefs - current snapshot. @param id - chip id. @returns whether the chip should render (default true). */
 export function isChipEnabled(prefs: ChipPrefs, id: string): boolean {
   return prefs[id] !== false
 }
 
-/** Flip one chip's visibility and persist it. @param id - chip id. */
 export function toggleChip(id: string): void {
   store.update((draft) => {
     draft[id] = !isChipEnabled(draft, id)
   })
 }
 
-/** Live chip-prefs mirror (React 18 tearing-safe external store read). */
 export function useChipsPrefs(): ChipPrefs {
   return useSyncExternalStore(store.subscribe, store.getSnapshot)
 }

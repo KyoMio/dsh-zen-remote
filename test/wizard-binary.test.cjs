@@ -26,7 +26,6 @@ let binaryIo
 let home
 let server
 let port
-/** Requests the mock server answered, as { path, status }. */
 const seen = []
 
 before(async () => {
@@ -54,7 +53,6 @@ after(() => new Promise((resolve) => {
   server.close(resolve)
 }))
 
-/** A local URL on the mock server. */
 const mockUrl = (name) => `http://127.0.0.1:${port}/${name}`
 
 /** A minimal ustar archive around one regular file, ready to gzip. */
@@ -63,8 +61,8 @@ function tarOf(name, content) {
   header.write(name, 0, 'ascii')
   header.write('0000644', 100, 'ascii')
   header.write(content.length.toString(8).padStart(11, '0') + ' ', 124, 'ascii')
-  header.write('      ', 148, 'ascii') // checksum placeholder as spaces
-  header.write('0', 156, 'ascii') // typeflag: regular file
+  header.write('      ', 148, 'ascii')
+  header.write('0', 156, 'ascii')
   header.write('ustar\0', 257, 'ascii')
   header.write('00', 263, 'ascii')
   let sum = 0
@@ -73,8 +71,6 @@ function tarOf(name, content) {
   const padding = Buffer.alloc((512 - (content.length % 512)) % 512, 0)
   return Buffer.concat([header, Buffer.from(content), padding, Buffer.alloc(1024, 0)])
 }
-
-// --- the pure half: URLs, platforms, paths -----------------------------------
 
 /** Valid image magics for the install self-check (GW-fix-1/H1 item 4). */
 const ELF = Buffer.from([0x7f, 0x45, 0x4c, 0x46])
@@ -160,8 +156,6 @@ test('manual install links exist for both tools', async () => {
   assert.match(binary.MANUAL_INSTALL_LINKS.cloudflared, /^https:\/\//)
 })
 
-// --- the I/O half: cache probe -------------------------------------------------
-
 test('binaryPath answers the path only for an existing executable file', async () => {
   const installPath = binary.binaryInstallPath(home, 'caddy', { os: 'linux', arch: 'amd64' })
   assert.equal(binaryIo.binaryPath(home, 'caddy', { os: 'linux', arch: 'amd64' }), undefined, 'nothing installed yet')
@@ -187,8 +181,6 @@ test('ensureBinary short-circuits on an installed executable without any network
   fs.rmSync(installPath)
 })
 
-// --- the I/O half: downloads ----------------------------------------------------
-
 test('downloadBinary installs a bare binary with 0755 atomically (self-checked ELF magic)', async () => {
   const payload = elfPayload('#!/bin/sh\necho fake-cloudflared\n')
   server.bodies['/cloudflared-linux-amd64'] = payload
@@ -203,7 +195,6 @@ test('downloadBinary installs a bare binary with 0755 atomically (self-checked E
   assert.ok(!fs.existsSync(`${installPath}.part`), 'no .part leftover')
   assert.ok(progress.length > 0 && progress.at(-1)[0] === payload.length, 'progress reports the full byte count')
   assert.equal(progress.at(-1)[1], payload.length, 'the declared total rides along')
-  // A follow-up ensure is a cache hit now.
   const ensured = await binaryIo.ensureBinary(home, 'cloudflared', {
     platform: { os: 'linux', arch: 'amd64' },
     fetchImpl: () => { throw new Error('already installed') },
@@ -248,7 +239,6 @@ test('GW-fix-1/H1: the Caddy bare-binary chain — download, self-check, install
   assert.equal(fs.statSync(installPath).mode & 0o777, 0o755)
   assert.ok(!fs.existsSync(`${installPath}.download.tgz`), 'no archive leftover')
   assert.ok(!fs.existsSync(`${installPath}.part`), 'no .part leftover')
-  // Second ensure: the cache answers, no fetch again.
   const again = await binaryIo.ensureBinary(home, 'caddy', {
     platform: { os: 'linux', arch: 'amd64' },
     fetchImpl: () => { throw new Error('cache must answer') },
@@ -272,8 +262,6 @@ test('GW-fix-1/H1: a zip archive is refused before any network traffic', async (
 })
 
 test('GW-fix-1/H1: a payload without an executable magic is refused, leaving nothing on disk', async () => {
-  // tgz whose entry is text, not an image: the unpack succeeds, the
-  // self-check refuses, nothing is installed.
   server.bodies['/garbage-entry.tgz'] = zlib.gzipSync(tarOf('cloudflared', Buffer.from('plain text, not a binary')))
   const tgzFailure = await binaryIo.downloadBinary(home, 'cloudflared', mockUrl('garbage-entry.tgz'), {
     platform: { os: 'darwin', arch: 'arm64' },
@@ -284,7 +272,6 @@ test('GW-fix-1/H1: a payload without an executable magic is refused, leaving not
   assert.ok(!fs.existsSync(binary.binaryInstallPath(home, 'cloudflared', { os: 'darwin', arch: 'arm64' })))
   assert.ok(!fs.existsSync(`${binary.binaryInstallPath(home, 'cloudflared', { os: 'darwin', arch: 'arm64' })}.download.tgz`))
 
-  // A bare download of non-image bytes: same verdict, no .part residue.
   server.bodies['/garbage-raw'] = Buffer.from('definitely not ELF or Mach-O')
   const bareFailure = await binaryIo.downloadBinary(home, 'cloudflared', mockUrl('garbage-raw'), {
     platform: { os: 'linux', arch: 'amd64' },
@@ -318,7 +305,6 @@ test('an HTTP error answer and a dead endpoint both become typed download-failed
   assert.equal(failure.installUrl, binary.MANUAL_INSTALL_LINKS.caddy)
   assert.ok(failure.url.endsWith('/missing'))
 
-  // A closed port: the transport fails before any answer exists.
   const deadServer = http.createServer()
   await new Promise((resolve) => deadServer.listen(0, '127.0.0.1', resolve))
   const deadPort = deadServer.address().port
@@ -329,8 +315,6 @@ test('an HTTP error answer and a dead endpoint both become typed download-failed
   assert.equal(transport.status, null, 'no answer, no status')
   assert.equal(binaryIo.binaryPath(home, 'caddy', { os: 'linux', arch: 'amd64' }), undefined)
 })
-
-// --- T5: mirror SHA-256 verification against api.github.com ------------------
 
 test('T5: binaryDownloadCandidates marks mirrors with releaseApiUrl and assetName metadata', () => {
   const caddy = binary.binaryDownloadCandidates('caddy', { os: 'linux', arch: 'amd64' }, true)
@@ -352,7 +336,6 @@ test('T5: mirror tampered payload fails with checksum-mismatch, cleans temp file
   const installPath = binary.binaryInstallPath(home, 'caddy', { os: 'linux', arch: 'amd64' })
   fs.rmSync(installPath, { force: true })
 
-  // 1. Direct downloadBinary with mismatched expectedSha256 rejects checksum-mismatch and cleans .download.tgz
   server.bodies['/tampered.tgz'] = badTgz
   const directErr = await binaryIo.downloadBinary(home, 'caddy', mockUrl('tampered.tgz'), {
     platform: { os: 'linux', arch: 'amd64' },
@@ -363,7 +346,6 @@ test('T5: mirror tampered payload fails with checksum-mismatch, cleans temp file
   assert.ok(!fs.existsSync(installPath))
   assert.ok(!fs.existsSync(`${installPath}.download.tgz`))
 
-  // 2. ensureBinary: mirror 1 tampered -> rejected & falls back to mirror 2 (valid SHA-256)
   const visited = []
   let apiCalls = 0
   const ensured = await binaryIo.ensureBinary(home, 'caddy', {

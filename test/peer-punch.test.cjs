@@ -43,8 +43,6 @@ const { PeerArqSession } = require('../lib/peer/arq.js')
 
 const NET_ID = 'a1b2c3d4e5f60718'
 
-// -- harness helpers -------------------------------------------------------------
-
 /** Deterministic virtual clock: timers fire only when advance() is called. */
 function manualClock() {
   let now = 0
@@ -295,7 +293,7 @@ test('collectLanEndpoints keeps non-loopback IPv4 (RFC1918 + CGNAT + public), dr
     ],
     utun3: [{ address: '100.64.2.5', family: 'IPv4', internal: false }],
     en1: [{ address: '169.254.9.9', family: 'IPv4', internal: false }],
-    en2: [{ address: '203.0.113.5', family: 4, internal: false }], // numeric family accepted too
+    en2: [{ address: '203.0.113.5', family: 4, internal: false }],
   }
   assert.deepEqual(collectLanEndpoints(interfaces, 40000), [
     '192.168.1.10:40000',
@@ -532,8 +530,6 @@ test('probe: the legacy {kind:zr-stun-reply, ip, port} reply shape still parses'
   }
 })
 
-// -- 3. the 1000ms punch state machine on real loopback UDP --------------------------
-
 test('two managers punch through real loopback UDP and derive interop E2EE ciphers < 200ms', async () => {
   const bReceived = defer()
   const pair = await establishPair({}, {
@@ -674,7 +670,6 @@ test('handlePacket drops garbage and cross-network control packets without side 
     mgr.handlePacket(Buffer.from('not json at all'), { address: '127.0.0.1', port: 1 })
     mgr.handlePacket(randomBytes(64), { address: '127.0.0.1', port: 1 })
     mgr.handlePacket(Buffer.from(JSON.stringify({ zr: 1, kind: 'zr-hello' })), { address: '127.0.0.1', port: 1 })
-    // A validly signed HELLO for a DIFFERENT network must be ignored.
     mgr.handlePacket(buildPeerHandshakeEnvelope({
       kind: 'hello',
       networkId: '0000000000000000',
@@ -718,19 +713,19 @@ test('fallback fires exactly once, at exactly 1000ms of virtual time', async () 
     assert.equal(fallbacks.length, 1, 'fallback fires exactly once per window')
     // The silent reprobe backs off 5s/15s/60s: the first retry fires at
     // t=6000 and runs its OWN 1000ms window.
-    clock.advance(3_000) // → 6000: reprobe HELLOs fly (5s after the first fallback)
+    clock.advance(3_000)
     assert.equal(fallbacks.length, 1, 'reprobe start is silent')
-    clock.advance(999) // → 6999: still inside the reprobe window
+    clock.advance(999)
     assert.equal(fallbacks.length, 1)
-    clock.advance(1) // → 7000
+    clock.advance(1)
     assert.equal(fallbacks.length, 2, 'the reprobe round has its own window')
-    clock.advance(15_000) // → 22000: the second retry fires 15s after the first retry's window
+    clock.advance(15_000)
     assert.equal(fallbacks.length, 2, 'second reprobe start is silent')
-    clock.advance(1_000) // → 23000
+    clock.advance(1_000)
     assert.equal(fallbacks.length, 3, 'the second reprobe round fires fallback once')
-    clock.advance(60_000) // → 83000: the third retry lands on the option cadence (60s)
+    clock.advance(60_000)
     assert.equal(fallbacks.length, 3, 'third reprobe start is silent')
-    clock.advance(1_000) // → 84000
+    clock.advance(1_000)
     assert.equal(fallbacks.length, 4, 'the third reprobe round fires fallback once')
   } finally {
     await closeManager({ mgr, socket })
@@ -781,7 +776,6 @@ test('silent reprobe after fallback upgrades to direct once the endpoint comes a
   assert.deepEqual(events.ready.map((entry) => entry.id), [B.nodeId])
   assert.equal(aInfo.info.endpoint, endpointOf(sockB))
   assert.equal(bInfo.id, A.nodeId)
-  // Ciphers interoperate after the late upgrade.
   assert.equal(mgrA.sessionCiphers(B.nodeId).txKeyHex, mgrB.sessionCiphers(A.nodeId).rxKeyHex)
   await closeManager({ mgr: mgrA, socket: sockA })
   await closeManager({ mgr: mgrB, socket: sockB })
@@ -791,14 +785,13 @@ test('keepalive: pings are answered; 3 unanswered cycles trigger onDirectLost; r
   const pair = await establishPair()
   const { A, B, clockA, mgrA, mgrB, sockB, events } = pair
   try {
-    // The handshake itself records an RTT (measured hello→ack).
     const handshakeRtt = mgrA.sessionRttMs(B.nodeId)
     assert.ok(typeof handshakeRtt === 'number' && handshakeRtt >= 0, `handshake RTT recorded (got ${handshakeRtt})`)
     // Four ANSWERED keepalive cycles: if the PING/PONG loop were broken,
     // the 4th tick would see 15s of silence and declare the path lost.
     for (let cycle = 1; cycle <= 4; cycle++) {
       clockA.advance(5000)
-      await sleep(10) // let B's PONG land on A's socket before judging
+      await sleep(10)
       assert.deepEqual(events.aLost, [], `answered cycle ${cycle} must not declare loss`)
     }
     assert.equal(events.aFallback, 0)
@@ -821,7 +814,7 @@ test('keepalive: pings are answered; 3 unanswered cycles trigger onDirectLost; r
     const raw = await openSocket('127.0.0.1', bPort)
     const helloDefer = defer()
     raw.once('message', (buf) => helloDefer.resolve(JSON.parse(buf.toString('utf8'))))
-    clockA.advance(5_000) // first reprobe tier fires 5s after the loss
+    clockA.advance(5_000)
     const hello = await withTimeout(helloDefer.promise, 250, 'reprobe HELLO after direct lost')
     assert.equal(hello.kind, 'zr-hello')
     assert.equal(hello.nodeId, A.nodeId)
@@ -856,7 +849,7 @@ test('close() clears every timer handle, closes the socket, and is idempotent', 
   const closed = waitClose(socket)
   mgr.close()
   await closed
-  mgr.close() // idempotent
+  mgr.close()
   assert.equal(clock.pendingCount(), 0, 'zero timer handles after close')
   clock.advance(10 * 60_000)
   assert.deepEqual(events, { ready: 0, fallback: 0, lost: 0 }, 'no callbacks after close')
@@ -909,7 +902,6 @@ test('asymmetric one-way UDP (A -> B arrives, B -> A dropped) never puts B into 
       reflexiveEndpoint: null,
     })
 
-    // Let A's HELLO reach B while B's HELLO-ACK is dropped by A's firewall/NAT.
     await sleep(30)
     clockA.advance(250)
     await sleep(30)
@@ -958,7 +950,6 @@ test('beginPunch on an already-direct peer preserves live session ciphers withou
     onEncryptedFrame: (_header, plaintext) => receivedByA.push(Buffer.from(plaintext).toString('utf8')),
   })
   try {
-    // Simulate gateway punch-coordinate arriving after LAN direct is already live:
     pair.mgrB.beginPunch({
       peerNodeId: pair.A.nodeId,
       peerPublicKeyHex: pair.A.publicKeyHex,
@@ -982,8 +973,6 @@ test('beginPunch on an already-direct peer preserves live session ciphers withou
   }
 })
 
-// -- 4. PC-04: loss deadline = lastSeen + keepAliveMs * keepAliveLostFrames ---------
-
 test('keepalive loss fires at exactly lastSeen+15000 across receive phases, not at the next PING tick', async () => {
   // Phase 1: last valid receive at t=0 (silent from establishment) → loss at exactly 15000.
   {
@@ -993,7 +982,7 @@ test('keepalive loss fires at exactly lastSeen+15000 across receive phases, not 
       await closeManager({ mgr: mgrB, socket: sockB })
       clockA.advance(14_999)
       assert.deepEqual(events.aLost, [], '14999ms after the last receive is not enough')
-      clockA.advance(1) // → 15000 = lastSeen + 15000
+      clockA.advance(1)
       assert.deepEqual(events.aLost.map((entry) => entry.id), [B.nodeId], 'loss at exactly lastSeen+15000')
     } finally {
       await closeManager({ mgr: mgrA, socket: pair.sockA })
@@ -1006,13 +995,13 @@ test('keepalive loss fires at exactly lastSeen+15000 across receive phases, not 
     try {
       clockA.advance(2_000)
       mgrB.frameSenderFor(pair.A.nodeId)(PeerFrameType.DATA, 1, Buffer.from('late-frame'), 0)
-      await sleep(10) // the frame lands while the virtual clock sits at 2000 → lastSeen = 2000
+      await sleep(10)
       await closeManager({ mgr: mgrB, socket: sockB })
-      clockA.advance(14_999) // → 16999, across the 15000 tick; the deadline is 17000
+      clockA.advance(14_999)
       assert.deepEqual(events.aLost, [], 'not lost before lastSeen+15000 even across a PING tick')
-      clockA.advance(1) // → 17000
+      clockA.advance(1)
       assert.deepEqual(events.aLost.map((entry) => entry.id), [B.nodeId], 'loss at exactly lastReceived(2000)+15000, not the 20000 tick')
-      clockA.advance(3_000) // → 20000: where the old tick sampling declared loss
+      clockA.advance(3_000)
       assert.equal(events.aLost.length, 1, 'no duplicate loss at the old 5s tick moment')
     } finally {
       await closeManager({ mgr: mgrA, socket: pair.sockA })
@@ -1023,12 +1012,12 @@ test('keepalive loss fires at exactly lastSeen+15000 across receive phases, not 
     const pair = await establishPair()
     const { B, clockA, mgrA, mgrB, sockB, events } = pair
     try {
-      clockA.advance(5_200) // the 5000 tick fires and PINGs; B's PONG lands at virtual 5200
+      clockA.advance(5_200)
       await sleep(10)
       await closeManager({ mgr: mgrB, socket: sockB })
-      clockA.advance(14_999) // → 20199, across ticks at 10000/15000/20000 — none may declare loss
+      clockA.advance(14_999)
       assert.deepEqual(events.aLost, [], 'silent PING ticks before the deadline never declare loss')
-      clockA.advance(1) // → 20200 = lastSeen + 15000
+      clockA.advance(1)
       assert.deepEqual(events.aLost.map((entry) => entry.id), [B.nodeId], 'loss at exactly lastReceived(5200)+15000')
     } finally {
       await closeManager({ mgr: mgrA, socket: pair.sockA })
@@ -1058,7 +1047,7 @@ test('a keepalive loss fires exactly once; the silent reprobe never re-enters di
     await closeManager({ mgr: mgrB, socket: sockB })
     clockA.advance(15_000)
     assert.deepEqual(events.aLost.map((entry) => entry.id), [B.nodeId], 'loss declared once at the deadline')
-    clockA.advance(5_000) // → 20000: the first-tier reprobe fires HELLOs at the dead endpoint
+    clockA.advance(5_000)
     assert.equal(events.aLost.length, 1, 'loss never fires twice for one direct epoch')
     assert.equal(events.aReady.length, 1, 'no direct re-entry without a successful handshake')
     assert.equal(events.aFallback, 0, 'reprobe HELLOs alone stay silent (window not yet expired)')
@@ -1088,12 +1077,8 @@ test('real-clock keepalive: healthy session runs past three cycles without a fal
   })
   const { B, mgrA, mgrB, sockB, sockA, events } = pair
   try {
-    // Healthy session: real PING/PONG round trips for 420ms — more than
-    // three full 120ms keepalive cycles — must never declare a loss.
     await sleep(420)
     assert.deepEqual(events.aLost, [], 'a healthy session never false-loses past three keepalive cycles')
-    // Anchor the last valid receive with B's final frame (stamped in the
-    // same synchronous block as lastSeen), then B goes hard-silent.
     mgrB.frameSenderFor(pair.A.nodeId)(PeerFrameType.DATA, 1, Buffer.from('last-frame'), 0)
     await withTimeout(
       (async () => {
@@ -1126,8 +1111,6 @@ test('real-clock keepalive: a receive between PING ticks moves the loss to that 
   })
   const { mgrA, mgrB, sockB, sockA, events } = pair
   try {
-    // One healthy real heartbeat cycle, then B's last frame lands at a
-    // non-tick moment; B goes hard-silent right after.
     await sleep(160)
     mgrB.frameSenderFor(pair.A.nodeId)(PeerFrameType.DATA, 1, Buffer.from('last-frame'), 0)
     await withTimeout(
@@ -1137,7 +1120,7 @@ test('real-clock keepalive: a receive between PING ticks moves the loss to that 
       2_000,
       'the last frame reaches A',
     )
-    const lastRx = rxAt[0] // stamped in the same synchronous block as lastSeen
+    const lastRx = rxAt[0]
     await closeManager({ mgr: mgrB, socket: sockB })
     await withTimeout(
       (async () => {
@@ -1206,8 +1189,6 @@ test('PC-V1: incoming recovery handshake survives the local reprobe deadline', a
   }
 })
 
-// -- T1: payload-matched PONG sampling, unanswered-PING counting ----------------------
-
 /**
  * Crafted-frame harness: spies A's outbound PINGs, decrypts them under B's
  * session ciphers, and injects arbitrary B→A frames straight into
@@ -1265,7 +1246,6 @@ test('T1: a PONG only samples when it echoes the in-flight PING payload; stale a
   const { B, clockA, mgrA, mgrB, sockB, aPings, frameOf, rinfoB, lastPingPayload } = env
   try {
     assert.ok(aPings.length >= 1, 'the immediate handshake PING was captured')
-    // Anchor determinism: an echo of the immediate PING clears whatever may
     // still be outstanding (or is ignored if already answered) — afterwards
     // no PING is in flight for sure.
     mgrA.handlePacket(frameOf(PeerFrameType.PONG, lastPingPayload()), rinfoB)
@@ -1288,21 +1268,20 @@ test('T1: a PONG only samples when it echoes the in-flight PING payload; stale a
     mgrA.handlePacket(frameOf(PeerFrameType.PONG, randomBytes(8)), rinfoB)
     await sleep(10)
     assert.equal(samples.length, baseline, 'a wrong-payload PONG never produces a sample')
-    clockA.advance(5_000) // tick 2 sees PING#1 still unanswered → one miss, PING#2 flies
+    clockA.advance(5_000)
     assert.deepEqual(unanswered, [B.nodeId], 'the uncleared PING counts as one unanswered tick')
 
-    // A late PONG echoing PING#1 (superseded by PING#2): ignored too.
     mgrA.handlePacket(frameOf(PeerFrameType.PONG, payload1), rinfoB)
     await sleep(10)
     assert.equal(samples.length, baseline, 'a stale PONG echoing a superseded PING is ignored')
 
     // The PONG echoing the current in-flight PING#2 finally samples.
-    clockA.advance(4_000) // sit 4s past PING#2's send time
+    clockA.advance(4_000)
     mgrA.handlePacket(frameOf(PeerFrameType.PONG, lastPingPayload()), rinfoB)
     await sleep(10)
     assert.equal(samples.length, baseline + 1, 'only the matching PONG samples')
     assert.equal(samples[samples.length - 1], 4_000, 'RTT measured against the matching PING send time')
-    clockA.advance(1_000) // next tick: PING#2 was answered → no further miss
+    clockA.advance(1_000)
     assert.equal(unanswered.length, 1, 'the answered PING cleared the outstanding marker')
   } finally {
     await closeManager({ mgr: mgrA, socket: env.sockA })
@@ -1322,31 +1301,29 @@ test('T1: each silent keepalive tick reports onPingUnanswered; a matching PONG c
     mgrA.handlePacket(frameOf(PeerFrameType.PONG, lastPingPayload()), rinfoB)
     await closeManager({ mgr: mgrB, socket: sockB })
 
-    clockA.advance(5_000)  // t=5000: PING#1 outstanding
-    clockA.advance(5_000)  // t=10000: PING#1 missed → report #1, PING#2 out
+    clockA.advance(5_000)
+    clockA.advance(5_000)
     // Any authenticated frame refreshes the loss clock without answering the
     // PING — a crafted peer PING keeps the session alive past the 15s loss
     // deadline so a second miss can be observed.
     mgrA.handlePacket(frameOf(PeerFrameType.PING, randomBytes(8)), rinfoB)
-    clockA.advance(5_000)  // t=15000: PING#2 missed → report #2, PING#3 out
+    clockA.advance(5_000)
     assert.deepEqual(unanswered, [B.nodeId, B.nodeId], 'one unanswered report per silent tick')
 
     // The matching PONG for PING#3 lands → the outstanding marker clears.
     mgrA.handlePacket(frameOf(PeerFrameType.PONG, lastPingPayload()), rinfoB)
     await sleep(10)
-    clockA.advance(5_000)  // t=20000: PING#3 was answered → NO miss report, PING#4 out
+    clockA.advance(5_000)
     assert.equal(unanswered.length, 2, 'a matching PONG cleared the outstanding marker')
     // Refresh the loss clock again (any authenticated frame does it) so the
     // 15s deadline does not race the next tick.
     mgrA.handlePacket(frameOf(PeerFrameType.PING, randomBytes(8)), rinfoB)
-    clockA.advance(5_000)  // t=25000: PING#4 missed → a fresh miss reports again
+    clockA.advance(5_000)
     assert.equal(unanswered.length, 3, 'the next silence reports as a new miss, not a reset-immune counter')
   } finally {
     await closeManager({ mgr: mgrA, socket: env.sockA })
   }
 })
-
-// -- T4: immediate PING, RTT samples, live interface refresh -------------------------
 
 test('T4: the responder gets an immediate onRttSample; every keepalive PONG samples again; a throwing callback is swallowed', async () => {
   const aSamples = []
@@ -1374,7 +1351,6 @@ test('T4: the responder gets an immediate onRttSample; every keepalive PONG samp
     await withTimeout((async () => { while (aThrowOnce) await sleep(5) })(), 2000, 'A first sample call arrived (and threw)')
     pair.clockA.advance(5000)
     await withTimeout((async () => { while (aSamples.length === 0) await sleep(5) })(), 2000, 'A sample after a throwing listener')
-    // One more keepalive cycle: every PONG produces exactly one sample.
     pair.clockB.advance(5000)
     await withTimeout((async () => { while (bSamples.length < 2) await sleep(5) })(), 2000, 'B second keepalive sample')
     assert.ok(bSamples.every((rtt) => rtt >= 0))
@@ -1413,7 +1389,7 @@ test('T4: one handshake sends exactly ONE immediate PING from each side', async 
     mgrA.beginPunch({ peerNodeId: B.nodeId, peerPublicKeyHex: B.publicKeyHex, lanEndpoints: [endpointOf(sockB)], reflexiveEndpoint: null })
     await withTimeout(readyA.promise, 1000, 'A ready')
     await withTimeout(readyB.promise, 1000, 'B ready')
-    await sleep(50) // let the in-flight immediate PINGs land
+    await sleep(50)
     assert.equal(pingsSentByA.length, 1, `initiator sent exactly one immediate PING, got ${pingsSentByA.length}`)
     assert.equal(pingsSentByB.length, 1, `responder sent exactly one immediate PING, got ${pingsSentByB.length}`)
   } finally {
@@ -1453,7 +1429,6 @@ test('T3: completeDirect immediate PING loss does not trigger onPingUnanswered; 
   })
   const { B, clockA, mgrA, mgrB, sockB, frameOf, rinfoB, lastPingPayload } = env
   try {
-    // Immediate PING from completeDirect was sent, but B never replies with PONG.
     assert.ok(env.aPings.length >= 1)
     await closeManager({ mgr: mgrB, socket: sockB })
 
@@ -1463,13 +1438,12 @@ test('T3: completeDirect immediate PING loss does not trigger onPingUnanswered; 
 
     // Refresh loss clock so we stay within 15s deadline while testing two periodic misses.
     mgrA.handlePacket(frameOf(PeerFrameType.PING, randomBytes(8)), rinfoB)
-    clockA.advance(5_000) // periodic PING #1 unanswered -> miss #1
+    clockA.advance(5_000)
     assert.deepEqual(unanswered, [B.nodeId])
     mgrA.handlePacket(frameOf(PeerFrameType.PING, randomBytes(8)), rinfoB)
-    clockA.advance(5_000) // periodic PING #2 unanswered -> miss #2
+    clockA.advance(5_000)
     assert.deepEqual(unanswered, [B.nodeId, B.nodeId])
 
-    // Confirm lastPingPayload echoes periodic PING #2 properly.
     assert.equal(lastPingPayload().length, 8)
   } finally {
     await closeManager({ mgr: mgrA, socket: env.sockA })
@@ -1493,7 +1467,7 @@ test('T3: direct state onHello retries bounded challenge HELLOs when first reply
           dropNextHelloFromB = false
           return
         }
-      } catch { /* ignore */ }
+      } catch {}
     }
     return origSendB(buf, ...rest)
   }
@@ -1523,7 +1497,6 @@ test('T3: direct state onHello retries bounded challenge HELLOs when first reply
     await withTimeout(readyA.promise, 1000, 'A direct ready')
     await withTimeout(readyB.promise, 1000, 'B direct ready')
 
-    // Simulate A restarting its punch manager with a new ephemeral key while B is still in 'direct' state.
     const oldBCipherTx = mgrB.sessionCiphers(A.nodeId).txKeyHex
     const sockA2 = await openSocket('127.0.0.1')
     const mgrA2 = new PeerPunchManager({
@@ -1869,7 +1842,7 @@ test('T2: onHello from non-candidate mapped port adds bounded candidate and conv
       const parsed = JSON.parse(buf.toString('utf8'))
       if (parsed.kind === 'zr-hello' && dropFirstAToNewPort) {
         dropFirstAToNewPort = false
-        return // simulate lost first HELLO to newly learned mapped port
+        return
       }
     }
     aQueue.push({ bytes: buf, port, host })
@@ -1906,7 +1879,6 @@ test('T2: onHello from non-candidate mapped port adds bounded candidate and conv
   })
 
   try {
-    // A only knows stale candidate port 40000; B punches from new mapped port 59999
     mgrA.beginPunch({ peerNodeId: peer.nodeId, peerPublicKeyHex: peer.publicKeyHex, lanEndpoints: ['127.0.0.1:40000'] })
     mgrB.beginPunch({ peerNodeId: local.nodeId, peerPublicKeyHex: local.publicKeyHex, lanEndpoints: ['127.0.0.1:55555'] })
 
@@ -1923,9 +1895,7 @@ test('T2: onHello from non-candidate mapped port adds bounded candidate and conv
       }
     }
 
-    // Also drop B's initial HELLO-ACKs if any arrived, only allowing round 2+ retry via candidate list
     flush()
-    // Advance only 100ms (2 punch intervals, far below 5s/15s)
     for (let i = 0; i < 4 && (aReady === 0 || bReady === 0); i++) {
       clock.advance(50)
       flush()
@@ -1934,7 +1904,6 @@ test('T2: onHello from non-candidate mapped port adds bounded candidate and conv
     assert.ok(mgrA.sessionCiphers(peer.nodeId))
     assert.ok(mgrB.sessionCiphers(local.nodeId))
 
-    // Candidate list must remain bounded even if peer roams across many ports
     const eph = generateEphemeralX25519()
     for (let p = 60000; p < 60030; p++) {
       mgrA.handlePacket(secControl(peer, eph.publicKeyHex, local.nodeId), { address: '127.0.0.1', port: p })
@@ -2023,7 +1992,6 @@ test('T2: direct-state peer re-handshakes cleanly on new ephemeral key from new 
     assert.equal(mgrA.peerState(peer.nodeId).state, 'direct')
     const oldTxKey = mgrA.sessionCiphers(peer.nodeId).txKeyHex
 
-    // Peer B restarts on a new NAT port with new ephemeral key while A stays in 'direct'
     mgrB.close()
     activeBPort = bAddr2.port
     sockB.address = () => bAddr2
@@ -2054,8 +2022,6 @@ test('T2: direct-state peer re-handshakes cleanly on new ephemeral key from new 
     mgrB.close()
   }
 })
-
-// -- peer-asymmetric-convergence T1: dual-slot pendingPings, pingRetryDelayMs, triggerFastProbe --
 
 function scriptedFakePair(hooksA = {}, hooksB = {}) {
   const clockA = manualClock()
@@ -2170,17 +2136,14 @@ test('T1: fastConfirm +200ms retry keeps pendingPings[0] so 205ms first PONG sam
     assert.equal(env.aPings.length, 1, 'completeDirect sent immediate PING #1 at t=0')
     const ping1Payload = env.pingPayloadAt(0)
 
-    // +200ms retry sends immediate PING #2 without overwriting PING #1.
     env.clockA.advance(200)
     assert.equal(env.aPings.length, 2, '+200ms fastConfirm retry sent PING #2')
 
-    // First PING's PONG arrives at t=205ms -> matches pendingPings[0] and reports rttMs === 205.
     env.clockA.advance(5)
     env.injectFromB(PeerFrameType.PONG, ping1Payload)
     assert.deepEqual(samples, [205], '205ms PONG for PING #1 must still match and measure rttMs=205')
     assert.equal(env.mgrA.sessionRttMs(env.B.nodeId), 205)
 
-    // fastConfirmPending was consumed at t=205ms, scheduling one follow-up PING at +200ms (t=405ms).
     env.clockA.advance(199)
     assert.equal(env.aPings.length, 2, 'follow-up PING waits full 200ms after PONG')
     env.clockA.advance(1)
@@ -2213,45 +2176,43 @@ test('T1: pingRetryDelayMs=1500 emits 2 fast misses (~3s) without tick duplicate
     env.injectFromB(PeerFrameType.PONG, env.pingPayloadAt(0))
     const basePings = env.aPings.length
 
-    env.clockA.advance(5_000) // t=5000: keepalive PING #1
+    env.clockA.advance(5_000)
     assert.equal(env.aPings.length, basePings + 1)
     assert.equal(unanswered.length, 0)
     assert.equal(lost.length, 0)
 
-    env.clockA.advance(1_499) // t=6499
+    env.clockA.advance(1_499)
     assert.equal(unanswered.length, 0)
-    env.clockA.advance(1) // t=6500: miss #1 + retry PING #2
+    env.clockA.advance(1)
     assert.equal(unanswered.length, 1)
     assert.equal(unanswered[0].at, 6_500)
     assert.equal(env.aPings.length, basePings + 2)
     assert.equal(lost.length, 0)
 
-    env.clockA.advance(1_499) // t=7999
+    env.clockA.advance(1_499)
     assert.equal(unanswered.length, 1)
-    env.clockA.advance(1) // t=8000: miss #2, stop retrying
+    env.clockA.advance(1)
     assert.equal(unanswered.length, 2)
     assert.equal(unanswered[1].at, 8_000)
     assert.equal(env.aPings.length, basePings + 2)
     assert.equal(lost.length, 0)
 
-    // t=10000 tick MUST NOT double-count already-counted misses.
     env.clockA.advance(2_000)
     assert.equal(unanswered.length, 2, 'tick at t=10000 must not duplicate counted misses')
     assert.equal(env.aPings.length, basePings + 3, 'tick at t=10000 sends PING #3')
     assert.equal(lost.length, 0)
 
-    // t=11500: miss #3 (equals keepAliveLostFrames=3) — STILL must not trigger onDirectLost!
     env.clockA.advance(1_500)
     assert.equal(unanswered.length, 3)
     assert.equal(lost.length, 0, 'missedPings >= keepAliveLostFrames must never trigger onDirectLost early')
 
-    env.clockA.advance(1_500) // t=13000: miss #4
+    env.clockA.advance(1_500)
     assert.equal(unanswered.length, 4)
     assert.equal(lost.length, 0)
 
-    env.clockA.advance(1_999) // t=14999
+    env.clockA.advance(1_999)
     assert.equal(lost.length, 0)
-    env.clockA.advance(1) // t=15000: exact loss deadline
+    env.clockA.advance(1)
     assert.deepEqual(lost, [{ id: env.B.nodeId, at: 15_000 }])
   } finally {
     env.mgrA.close()
@@ -2275,23 +2236,22 @@ test('T1: pingRetryDelayMs=1500 recovers on 1.6s delayed PONG for PING #1 and ca
     env.injectFromB(PeerFrameType.PONG, env.pingPayloadAt(0))
     samples.length = 0
 
-    env.clockA.advance(5_000) // t=5000: PING #1
+    env.clockA.advance(5_000)
     const ping1Payload = env.pingPayloadAt(-1)
-    env.clockA.advance(1_500) // t=6500: miss #1 + retry PING #2
+    env.clockA.advance(1_500)
     assert.equal(unanswered.length, 1)
 
-    env.clockA.advance(100) // t=6600: delayed PONG for PING #1 arrives (1.6s RTT)
+    env.clockA.advance(100)
     env.injectFromB(PeerFrameType.PONG, ping1Payload)
     assert.deepEqual(samples, [1_600], 'delayed PING #1 PONG matches slot 0 and reports 1600ms RTT')
     assert.equal(env.mgrA.sessionRttMs(env.B.nodeId), 1_600)
 
-    env.clockA.advance(1_400) // t=8000: retry timer was cancelled, no 2nd miss
+    env.clockA.advance(1_400)
     assert.equal(unanswered.length, 1)
-    env.clockA.advance(2_000) // t=10000: next tick starts clean
+    env.clockA.advance(2_000)
     assert.equal(unanswered.length, 1)
 
-    // Verify missedPings reset: next silent cycle emits misses from clean state.
-    env.clockA.advance(1_500) // t=11500
+    env.clockA.advance(1_500)
     assert.equal(unanswered.length, 2)
   } finally {
     env.mgrA.close()
@@ -2325,51 +2285,43 @@ test('T1: triggerFastProbe enforces fastConfirmDelayMs > 0, pendingPings, and 5s
     try {
       env.setDropBtoAEncrypted(true)
       env.establish()
-      // Cannot trigger while immediate PING is in flight / fastConfirmPending is true.
       assert.equal(env.mgrA.triggerFastProbe(env.B.nodeId), false)
-      // Answer immediate PING at t=0, wait for follow-up at t=200 and answer it at t=200.
       env.injectFromB(PeerFrameType.PONG, env.pingPayloadAt(0))
       env.clockA.advance(200)
       env.injectFromB(PeerFrameType.PONG, env.pingPayloadAt(-1))
       samples.length = 0
       const pingsBefore = env.aPings.length
 
-      // Unknown peer returns false.
       assert.equal(env.mgrA.triggerFastProbe('00000000'), false)
 
-      // First trigger at t=200 (lastFastProbeAt was null) succeeds withFollowUp=true: sends 1 frame now.
       assert.equal(env.mgrA.triggerFastProbe(env.B.nodeId, true), true)
       assert.equal(env.aPings.length, pingsBefore + 1)
-      // Cooldown / in-flight blocks immediate second call.
       assert.equal(env.mgrA.triggerFastProbe(env.B.nodeId, true), false)
 
-      // PONG arrives at t=210 -> triggers automatic +200ms follow-up frame at t=410.
       env.clockA.advance(10)
       env.injectFromB(PeerFrameType.PONG, env.pingPayloadAt(-1))
       assert.deepEqual(samples, [10])
-      env.clockA.advance(200) // t=410
+      env.clockA.advance(200)
       assert.equal(env.aPings.length, pingsBefore + 2, 'withFollowUp=true sends 2nd frame at +fastDelay after PONG')
-      env.clockA.advance(12) // t=422
+      env.clockA.advance(12)
       env.injectFromB(PeerFrameType.PONG, env.pingPayloadAt(-1))
       assert.deepEqual(samples, [10, 12])
 
-      // 5s cooldown since t=200: at t=5199 (4999ms elapsed) still returns false.
       env.clockA.advance(5_199 - env.clockA.now())
       assert.equal(env.mgrA.triggerFastProbe(env.B.nodeId, false), false)
 
-      // At t=5200 (5000ms elapsed) cooldown lifts; withFollowUp=false schedules 1 frame at +200ms.
       env.clockA.advance(1)
       assert.equal(env.mgrA.triggerFastProbe(env.B.nodeId, false), true)
       assert.equal(env.aPings.length, pingsBefore + 2, 'withFollowUp=false does not send immediately')
       env.clockA.advance(199)
       assert.equal(env.aPings.length, pingsBefore + 2)
-      env.clockA.advance(1) // t=5400
+      env.clockA.advance(1)
       assert.equal(env.aPings.length, pingsBefore + 3, 'withFollowUp=false sends 1 frame at +fastDelay')
 
       env.clockA.advance(8)
       env.injectFromB(PeerFrameType.PONG, env.pingPayloadAt(-1))
       assert.deepEqual(samples, [10, 12, 8])
-      env.clockA.advance(500) // No follow-up frame after PONG when withFollowUp=false.
+      env.clockA.advance(500)
       assert.equal(env.aPings.length, pingsBefore + 3)
     } finally {
       env.mgrA.close()
@@ -2428,11 +2380,11 @@ test('T1: triggerFastProbe works at clock.now()===0 and pingRetryDelayMs validat
       env.setDropBtoAEncrypted(true)
       env.establish()
       env.injectFromB(PeerFrameType.PONG, env.pingPayloadAt(0))
-      env.clockA.advance(1_000) // t=1000: PING #1
-      env.clockA.advance(999) // t=1999: both clamped retries (< 500ms each) finished before t=2000
+      env.clockA.advance(1_000)
+      env.clockA.advance(999)
       assert.equal(unanswered.length, 2)
       assert.ok(unanswered[0] < 1_500 && unanswered[1] < 2_000)
-      env.clockA.advance(1) // t=2000: tick must not emit a 3rd miss
+      env.clockA.advance(1)
       assert.equal(unanswered.length, 2)
     } finally {
       env.mgrA.close()
@@ -2481,13 +2433,13 @@ test('T1: fastConfirm retry timer ignores stale fastConfirmPending re-armed by t
       env.injectFromB(PeerFrameType.PONG, env.pingPayloadAt(0))
       const basePings = env.aPings.length
 
-      env.clockA.advance(5_000) // t=5000: sends PING #1
+      env.clockA.advance(5_000)
       assert.equal(env.aPings.length, basePings + 1)
 
       if (pingRetryDelayMs > 0) {
-        env.clockA.advance(1_500) // t=6500: armPingRetry fires onPingUnanswered -> dropPeer
+        env.clockA.advance(1_500)
       } else {
-        env.clockA.advance(5_000) // t=10000: tick -> sendPing fires onPingUnanswered -> dropPeer
+        env.clockA.advance(5_000)
       }
       assert.equal(env.aPings.length, basePings + 1, 'no PING sent after synchronous dropPeer in onPingUnanswered')
       assert.equal(env.clockA.pendingCount(), 0, 'zero leaked timers after synchronous dropPeer in onPingUnanswered')

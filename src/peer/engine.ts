@@ -76,9 +76,6 @@ export type PeerGatewayState =
 
 export type PeerMemberState = 'eligible' | 'identity-mismatch' | 'disabled'
 export type PeerMemberPath = 'lan' | 'p2p' | 'relay' | 'blocked' | 'none'
-/** Why a direct path sits demoted on relay: smoothed RTT over the gateway cap,
- *  the direct path itself failing (unanswered keepalives / stalled ARQ), or the
- *  peer's WS demote beacon. Only `rtt-cap` may be rendered as "over the cap". */
 export type PeerDirectDemoteReason = 'rtt-cap' | 'path-lost' | 'peer-relay'
 
 export interface PeerEnginePeerStatus {
@@ -88,14 +85,9 @@ export interface PeerEnginePeerStatus {
   path: PeerMemberPath
   rttMs: number | null
   mounted: boolean
-  /** T5：直连实测 RTT 的 EWMA（α=0.3，四舍五入）；从未测得为 null。
-   *  与 `rttMs` 口径不同——它只描述 UDP 链路质量，降级为中转后仍如实上报。 */
   directRttMs: number | null
-  /** T5：直连被降级到中转（RTT 超上限、直连失效或对端降级信标），恢复后回 false。 */
   directDemoted: boolean
-  /** 降级原因；未降级为 null。只有 `rtt-cap` 才能呈现为「超过上限」。 */
   directDemoteReason: PeerDirectDemoteReason | null
-  /** T2：该对端在 welcome.peers / peer-joined 上报的插件版本号，缺省或旧端为 null。 */
   pluginVersion: string | null
 }
 
@@ -108,17 +100,10 @@ export interface PeerEngineStatus {
   maxPeers: number | null
   natType: PeerNatType | null
   peers: PeerEnginePeerStatus[]
-  /** T4：当前生效的直连 RTT 上限（ms），解析序同 {@link PeerEngineOptions.directMaxRttMs}
-   *  ——`0` = 不限制。排障用；判定逻辑读同一解析。 */
   directCapMs: number
-  /** T4：`directCapMs` 的来源——`gateway` = 网关 welcome/network-updated 下发；
-   *  `default` = 网关没说过话时的本地值（options 注入或回落 300）。 */
   directCapSource: 'gateway' | 'default'
-  /** 网关下发的全局强制中转标记（welcome / network-updated 现场更新）。 */
   forceRelay: boolean
-  /** 当前生效的节点端调优参数（网关 welcome / network-updated 下发，未下发回落默认）。 */
   peerTuning: PeerTuningConfig
-  /** T2/T6：与网关及同网对端的版本协调状态。 */
   versionSync: PeerVersionSyncEvaluation
 }
 
@@ -135,43 +120,24 @@ export interface PeerEnginePunchTimings {
 }
 
 export interface PeerEngineOptions {
-  /** `zen-remote-state.json`——身份、成员资格、TOFU 锚都在这里。 */
   stateFile: string
   identity: Pick<PeerIdentityKeyPair, 'publicKeyHex' | 'privateKeyHex' | 'nodeId'>
-  /** 插件的连接池——虚拟服务端条目挂在这里（内存态）。 */
   relayPool: RelayPool
-  /** 本机服务半边的 relayHandler（未挂载时回答 undefined）。 */
   relayHandler: () => ((req: import('node:http').IncomingMessage, res: import('node:http').ServerResponse) => Promise<void>) | undefined
-  /** 每条入站虚拟请求盖的本机标记密文。 */
   relaySecret: () => string
-  /** 公告与虚拟条目显示名。 */
   serverName: () => string
-  /** 自带已绑定的打洞 socket（测试防火墙注入）；缺省自建 udp4。 */
   udpSocket?: DgramSocket
-  /** STUN 自查端口三态：缺省（生产）从 authorized welcome 的 `stun` 字段读
-   * 网关真实 UDP 端口（PC-01a 起下发；缺字段/形状坏明确降级 unknown）；
-   * `null` 明确关闭探测（welcome 也不看）；对象为受控调用者的固定端口
-   * 覆盖（welcome 不看）。三态共用同一生命周期：每条网关连接至多一次探测
-   * 或降级，连接断开重连即新代次重探（fix1）。 */
   udpProbe?: { primaryPort: number; altPort?: number } | null
-  /** 打洞节奏（缺省全按 PG-7 规格）。 */
   punch?: PeerEnginePunchTimings
-  /** path-report 周期（缺省 15000ms）。 */
   pathReportMs?: number
-  /** STUN NAT 探测超时（缺省 2000ms）。 */
   stunProbeTimeoutMs?: number
-  /** leaveNetwork HTTP 超时（缺省 3000ms）。 */
   leaveTimeoutMs?: number
-  /** WS 重连退避（缺省 1000ms 起、30000ms 封顶）。 */
   wsReconnectBaseMs?: number
   wsReconnectMaxMs?: number
-  /** Deadline after WS upgrade for an authentication outcome (default 10000ms). */
   wsAuthTimeoutMs?: number
-  /** Optional HTTP fetch implementation (used for proactive gateway leave sync). */
   fetchImpl?: typeof fetch
   clock?: { now(): number; setTimeout(fn: () => void, ms: number): unknown; clearTimeout(handle: unknown): void }
   log?: (line: string) => void
-  /** 透传给 mux 的逐请求噪声通道（T3）。 */
   debug?: (line: string) => void
   /** 直连 RTT 上限（ms）的测试注入通道——生产不接：上限的唯一来源是网关
    *  下发（welcome / network-updated 落 `peerNetwork.peerDirectMaxRttMsFromGateway`）。
@@ -181,11 +147,8 @@ export interface PeerEngineOptions {
    *  会话在「当前样本与 EWMA 双双超限」时才降级回中转；0 = 不限制（保留
    *  旧行为）。 */
   directMaxRttMs?: () => number
-  /** 运行时读取的本机插件版本号（由 src/index.ts 从根 package.json#version 注入）。 */
   pluginVersion?: () => string
-  /** 运行时读取的期望网关版本号（由 src/index.ts 从根 package.json#gatewayVersion 注入）。 */
   recommendedGatewayVersion?: () => string
-  /** 冷启动时 relayHandler 未就绪的等待窗口（ms，传给 PeerMux 默认 3000）。 */
   relayHandlerWaitMs?: number
 }
 
@@ -196,18 +159,13 @@ export interface PeerEngineLeaveResult {
 
 export interface PeerEngine {
   joinNetwork(inviteUri: string): Promise<{ ok: true } | { ok: false; code: string }>
-  /** PG-9 启动自动恢复：state 文件里已有 peerNetwork 记录时按同一条
-   * join 序列（备好打洞 socket 与 mux，再连网关 WS）直接连回，已入网机器
-   * 重启 DSH 后无需重新粘贴邀请链接。未入网回答 false，什么也不做。 */
   resumeFromState(): boolean
   leaveNetwork(): Promise<PeerEngineLeaveResult>
   dismissRevokedNotice(): void
   setNodeDisabled(nodeId: string, disabled: boolean): void
   trustPeer(nodeId: string): boolean
-  /** 向网关宣告本机最新设备显示名，网关落盘并向同网在线节点广播 `peer-renamed`。 */
   announceSelfName(name: string): void
   reprobePunch(): void
-  /** Re-read the live pool cap and fill free slots; never evict existing mounts. */
   refreshMounts(): void
   status(): PeerEngineStatus
   stop(): void
@@ -222,39 +180,23 @@ interface MemberRec {
   mounted: boolean
   lastLanEndpoints: string[]
   lastReflexive: string | null
-  // ---- T5：直连 RTT 上限策略状态（onDirectLost / 成员移除时清空） ----
-  /** onDirectReady 记下的本次会话路径模式，恢复升直连时原样回填。 */
   directMode: 'lan' | 'p2p' | null
-  /** 直连实测 RTT 的 EWMA；从未测得为 null。 */
   directSmoothedRtt: number | null
-  /** 降级后连续 ≤ cap×0.7 的样本计数，满 3 升回直连。 */
   directGoodStreak: number
-  /** 直连被降级到中转。 */
   directDemoted: boolean
-  /** 降级原因，与 directDemoted 同生同灭。 */
   directDemoteReason: PeerDirectDemoteReason | null
-  /** mux 当前是否走 UDP（降级中 keepalive 继续采样但不承载流量）。 */
   directActive: boolean
-  /** 连续未回 PING 数；收到匹配样本/丢直连/重锚归零，满 2 按一次超限样本处理。 */
   directMissedPings: number
-  /** 对端上次通告的连接代次（来自网关 welcome.peers / peer-joined / punch-coordinate）。 */
   lastConnSeq: number | null
-  /** 该成员最近一次完成同步重锚时的本机控制 WS 纪元。 */
   reanchoredAtSelfWsEpoch: number
-  /** 该成员最近一次完成同步重锚时的本机局域网接口纪元。 */
   reanchoredAtSelfLanEpoch: number
-  /** 最近一次下发给 PeerMux/ARQ 的发送窗口与初始 RTO（防抖用）。 */
   lastArqWindow: number | null
   lastArqInitialWindow: number | null
   lastArqMinWindow: number | null
   lastArqRtoMs: number | null
-  /** 对端在 welcome.peers / peer-joined 携带的插件版本号。 */
   pluginVersion: string | null
-  /** 对端触发中转跟切后的晋升抑制截止时间（ms），防止 10s 反复切直连抖动。 */
   peerRelayHoldUntil: number
-  /** 指数退避阶数（0..4 -> 30s/60s/120s/240s/300s），直连稳定 120s 后复位。 */
   relayHoldStep: number
-  /** 最近一次切到直连活跃态（directActive=true）的时间戳，未在直连活跃态时为 0。 */
   directPromotedAt: number
 }
 
@@ -264,8 +206,6 @@ const realClock = {
   clearTimeout: (handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 }
 
-// T5：直连 RTT 上限策略常数——EWMA 权重、降级恢复阈值（cap 的 0.7 倍）与
-// 恢复所需的连续样本数。
 const DIRECT_EWMA_ALPHA = 0.3
 const DIRECT_PROMOTE_RATIO = 0.7
 const DIRECT_PROMOTE_STREAK = 2
@@ -273,7 +213,6 @@ const PEER_RELAY_HOLD_MS = 30_000
 const PEER_RELAY_HOLD_MAX_MS = 300_000
 const DIRECT_STABLE_RESET_MS = 120_000
 
-/** 公告端点集的可比形态：lanEndpoints ∪ reflexiveEndpoint，排序去重成串。 */
 const canonicalEndpoints = (lan: string[], reflexive: string | null): string => {
   const set = new Set<string>()
   for (const ep of lan) if (typeof ep === 'string' && ep !== '') set.add(ep)
@@ -403,13 +342,6 @@ export const arqProfileForPath = (
   }
 }
 
-/**
- * authorized welcome 的可选 `stun` 字段（PC-01a 网关契约：真实 UDP bind
- * 端口，`{ primaryPort, altPort }`，altPort 为实际端口或 null）。welcome 是
- * 网络边界上的外来数据：主口必须是 1..65535 的整数，辅助口必须是合法端口
- * 或 null，形状不符一律回答 null——调用方据此明确降级 unknown，绝不拿垃圾
- * 端口发包。
- */
 const parseWelcomeStun = (value: unknown): { primaryPort: number; altPort: number | null } | null => {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
   const stun = value as Record<string, unknown>
@@ -449,22 +381,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let deniedReason: string | null = null
   let maxPeers: number | null = null
   let natType: PeerNatType | null = null
-  /** T4：网关下发的直连 RTT 上限快照（welcome / network-updated 现场更新，
-   *  joinNetwork / resumeFromState 从落盘的 peerNetwork 记录恢复）。会话级
-   *  事实——resetActiveSession 不清它（换代只拆连接，网络事实留到下一次
-   *  join 或 leave 才换代），null = 网关（旧版）没说过话。 */
   let capFromGateway: number | null = null
-  /** 网关连接/授权代次：每次连接结束（WS close / resetActiveSession）或授权
-   * 事实被撤销（PC-03 在线被暂停）即 +1。STUN 的「探测一次」以当前已获准的
-   * 代次为单位，不是整个 joinNetwork 生命周期——网关侧重连即全新 ConnState
-   * （reflexive 置 null、STUN 准入绑定本次连接 token），不重探新连接就没有
-   * reflexiveEndpoint；暂停期间网关拒绝探测准入，恢复沿用同一 WS 但授权/反射
-   * 端点事实已重建，必须重探；网关重启换 UDP 端口或旧网关升级出 stun 字段
-   * 也靠重连后的重探恢复。 */
   let connEpoch = 0
-  /** 当前连接代次已做过的唯一一次探测（或降级）；-1 = 从未。同连接重复
-   * authorized welcome 不重发；暂停换代（PC-03）后旧值失效，恢复 welcome
-   * 触发重探。 */
   let stunProbedAtEpoch = -1
   let ws: WsClient | null = null
   let wsAttempt = 0
@@ -477,7 +395,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let selfLanReanchorEpoch = 0
   let lastSelfLanKey: string | null = null
   let punch: PeerPunchManager | null = null
-  /** 打洞与 STUN 共用的 socket：注入的（引擎不关）或自建的（引擎关）。 */
   let punchSocket: DgramSocket | undefined
   let mux: PeerMux | null = null
   let pathReportTimer: unknown = null
@@ -488,7 +405,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let forceRelayFromGateway = false
   let lastWelcomeStun: unknown = null
   let activePeerTuning: PeerTuningConfig = { ...DEFAULT_PEER_TUNING }
-  /** 挂载顺序即公告顺序；每项是 pool entryId（= 对端 nodeId）。 */
   const members = new Map<string, MemberRec>()
 
   const sendGatewayBinary = (bytes: Uint8Array): void => {
@@ -506,11 +422,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     try {
       ws.send(JSON.stringify(message))
     } catch {
-      // 控制面失败等下一拍重连兜底。
     }
   }
-
-  // ------------------------------------------------------------ 挂载与卸载
 
   const mountCount = (): number => {
     let count = 0
@@ -551,7 +464,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
 
   const markMismatch = (member: MemberRec): void => {
     member.state = 'identity-mismatch'
-    member.path = 'blocked' // PC-16a：本机身份阻断是真实观测，如实上报，不停留旧值伪装 relay/offline
+    member.path = 'blocked'
     unmountPeer(member)
     mux?.dropSession(member.nodeId)
     punch?.dropPeer(member.nodeId)
@@ -614,7 +527,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     schedulePathReport()
   }
 
-  /** 一条对端公告（welcome.peers / peer-joined / punch-coordinate 共用）。 */
   const announcePeer = (info: {
     nodeId: string
     publicKeyHex: string
@@ -770,12 +682,11 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
             lanEndpoints: other.lastLanEndpoints,
             ...(other.lastReflexive !== null ? { reflexiveEndpoint: other.lastReflexive } : {}),
           } satisfies PunchPeerInfo)
-        } catch { /* next coordinate will retry */ }
+        } catch {}
       }
     }
   }
 
-  /** 对端离线/被暂停/被移除：卸载 + 拆会话 + 忘掉成员（锚点在盘上保留）。 */
   const memberGone = (nodeId: string): void => {
     const member = members.get(nodeId.toLowerCase())
     if (member === undefined) return
@@ -785,8 +696,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     members.delete(member.nodeId)
     schedulePathReport()
   }
-
-  // ------------------------------------------------------------ WS 控制面
 
   const clearAuthDeadline = (): void => {
     if (wsAuthTimer !== null) clock.clearTimeout(wsAuthTimer)
@@ -804,8 +713,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     gatewayState = 'connecting'
     let client: WsClient
     try {
-      // 邀请链接的 wsUrl 只有 scheme://host:port——网关的 WS 挂载路径是
-      // 固定的 /peer/v1/ws（gateway-server/src/peer-hub/ws-hub.ts 的 WS_PATH）。
       client = new WsClient(`${net.gatewayWsUrl.replace(/\/+$/, '')}/peer/v1/ws`)
     } catch (err) {
       log(`peer engine: ws dial failed: ${err instanceof Error ? err.message : String(err)}`)
@@ -822,7 +729,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         selfWsReanchorEpoch += 1
       }
       wsHadOpen = true
-      // Upgrade head may already contain a valid welcome before open fires.
       if (gatewayState !== 'connecting') return
       wsAuthTimer = clock.setTimeout(() => {
         if (stopped || ws !== client || gatewayState !== 'connecting') return
@@ -862,8 +768,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       clearAuthDeadline()
       ws = null
       if (wsHadOpen) wsClosedAfterOpen = true
-      // 连接结束即换代（PC-01b fix1）：本连接在途探测的迟到结果随之作废，
-      // 重连后的新连接按新代次重新探测登记反射端点。
       connEpoch += 1
       if (stopped) return
       // PC-03：paused 不再豁免重连——暂停期间保持的是受限控制连接，断线后
@@ -905,11 +809,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         publicKeyHex: identity.publicKeyHex,
         name: options.serverName(),
         lanEndpoints: punch?.lanEndpoints() ?? [],
-        // PC-03 能力位：被暂停时请求保留受限控制连接（等待管理员 resume 原地
-        // 恢复）。旧网关忽略未知字段，仍按 deny + 关闭处理。
         pauseHold: true,
-        // PAS-3：仅当网关曾放行入网（everAdmitted: true）时标定自动重连，
-        // 让网关在离线被移除/拒绝时彻底阻断旧口令自动复活。
         reconnect: net.everAdmitted === true,
         wireCompatLevel: PEER_WIRE_COMPAT_LEVEL,
         ...(selfPluginVer !== undefined ? { pluginVersion: selfPluginVer } : {}),
@@ -953,8 +853,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
           ? announcedCap
           : undefined
       if (validCap !== undefined) maxPeers = validCap
-      // T4：直连 RTT 上限同样随 welcome 下发（四种 status 共用这段解析）。
-      // 旧版网关不带字段 → 保留旧值/缺省（解析序 options ?? 300 兜住）。
       const announcedRtt = message['peerDirectMaxRttMs']
       const validRtt =
         typeof announcedRtt === 'number' && Number.isSafeInteger(announcedRtt) && announcedRtt >= 0 && announcedRtt <= 10_000
@@ -1002,14 +900,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
             deferMount: true,
           })
         }
-        // 差集清理：断线期间离网、暂停或被移除的旧设备不再出现在 welcome.peers，
-        // 必须同步卸载并删除虚拟条目，否则会继续占名（-1/-2）并留下删不掉的工作区。
         for (const existingId of [...members.keys()]) {
           if (!livePeerIds.has(existingId)) memberGone(existingId)
         }
         refreshMounts()
-        // PC-01b：STUN 端口来自本条 authorized welcome 的 stun 字段（生产缺省
-        // 路径；显式 udpProbe 在引擎内另行覆盖/关闭）。强制中转模式下跳过探测。
         if (!forceRelayFromGateway) {
           runStunProbeOnce(message['stun'])
         }
@@ -1022,9 +916,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         } else if (status === 'mismatch') {
           gatewayState = 'mismatch'
         } else {
-          // PC-03：暂停挂起（断线重连/重启后 auth，成员仍是 paused）——
-          // 清空业务，保留这条受限控制连接与重连能力，等管理员 resume 后
-          // 同一条连接上的 welcome authorized 原地恢复。
           gatewayState = 'paused'
         }
       }
@@ -1044,7 +935,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         if (gwVer !== null) gatewayVersionFromGateway = gwVer
         for (const existingId of [...members.keys()]) memberGone(existingId)
         log(`peer engine: gateway version incompatible (${reason}) — stopping reconnect`)
-        try { ws?.close() } catch { /* dying */ }
+        try { ws?.close() } catch {}
         return
       }
       if (reason.includes('paused')) {
@@ -1053,7 +944,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         gatewayState = 'paused'
         for (const existingId of [...members.keys()]) memberGone(existingId)
         log(`peer engine: gateway paused (${reason})`)
-        try { ws?.close() } catch { /* dying */ }
+        try { ws?.close() } catch {}
         return
       }
       if (TRANSIENT_DENIED_REASONS.has(reason)) {
@@ -1062,7 +953,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         gatewayState = 'offline'
         for (const existingId of [...members.keys()]) memberGone(existingId)
         log(`peer engine: gateway transient denial (${reason}) — retaining credentials for retry`)
-        try { ws?.close() } catch { /* dying */ }
+        try { ws?.close() } catch {}
         return
       }
       // PAS-3：区分“从未入网首次遭拒”与“已入网后遭撤销/移除”：
@@ -1093,11 +984,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       return
     }
     if (type === 'paused') {
-      // PC-03：在线被暂停（新网关 + pauseHold 能力位）。与 denied 不同：
-      // 这条受限控制连接保留，仅承载状态/恢复通知。业务即刻清空（对端直连、
-      // 中转会话与挂载全部拆除）；授权事实被撤销即换代——暂停前在途探测的
-      // 迟到结果作废，恢复 welcome 触发必要重探（同连接重复 welcome 的
-      // 不重探闸不被误挡）。
       if (gatewayState !== 'authorized') return
       connEpoch += 1
       natType = null
@@ -1106,7 +992,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       log('peer engine: paused by gateway — control connection held for resume')
       return
     }
-    if (gatewayState !== 'authorized') return // peer-*/path 事件只在入网后有意义
+    if (gatewayState !== 'authorized') return
     if (type === 'peer-joined') {
       if (typeof message['nodeId'] !== 'string' || typeof message['publicKeyHex'] !== 'string') return
       announcePeer({
@@ -1161,17 +1047,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       return
     }
     if (type === 'network-updated') {
-      // PC-08b：网关管理员改容量的增量广播（PC-08a REST PATCH → ws-hub）。
-      // 只消费当前网络；maxPeers 要 2..64 的有限整数、peerDirectMaxRttMs 要
-      // 0..10000 的有限整数（T4，两字段独立判——一个形状坏不挡另一个）。
-      // 跨网络的旧消息一律忽略——不改内存状态、不落盘、不重排挂载。同值幂等：
-      // welcome 已把该值写进 peerNetwork.*FromGateway 时直接早退，不重复写盘
-      // 也不重排挂载。落盘复用 welcome 的同一事实源；pool.maxServers() 每次
-      // 调用现场读它，升容后 refreshMounts 立即补位，缩容不踢既有挂载
-      // （mountPeer 的上限闸只挡新增），本机显式 maxServers 由 pool 的 min
-      // 规则继续压住。RTT 上限现场生效：directCap() 每个样本都重新解析，
-      // 新值从下一个样本起参与判定。forceRelay 现场切换：开启立即丢弃
-      // UDP 打洞并切回中转，关闭重新探测 STUN 并为在网节点重新发起打洞。
       if (message['networkId'] !== networkId) return
       if (message['stun'] !== undefined) {
         lastWelcomeStun = message['stun']
@@ -1219,7 +1094,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
                 if (punch !== null) {
                   log(`peer engine: beginPunch(${member.nodeId}) candidates=${member.lastLanEndpoints.length + (member.lastReflexive !== null ? 1 : 0)} ours=${punch.lanEndpoints().length}`)
                 }
-              } catch { /* next coordinate will retry */ }
+              } catch {}
             }
           }
         }
@@ -1252,15 +1127,12 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       refreshMounts()
       return
     }
-    // 其余类型（含已认证后再来的 challenge）忽略。
   }
-
-  // ------------------------------------------------------------ STUN 与 path-report
 
   const runStunProbeOnce = (welcomeStun: unknown): void => {
     if (stopped || punch === null || forceRelayFromGateway) return
-    if (options.udpProbe === null) return // 显式关闭：受控调用者的既有语义，welcome 也不看
-    if (stunProbedAtEpoch === connEpoch) return // 本连接代次已处理（探测或降级）
+    if (options.udpProbe === null) return
+    if (stunProbedAtEpoch === connEpoch) return
     stunProbedAtEpoch = connEpoch
     const epoch = connEpoch
     const explicit = options.udpProbe
@@ -1269,9 +1141,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       : parseWelcomeStun(welcomeStun)
     if (probe === null || probe.primaryPort < 1) {
       if (explicit === undefined) {
-        // 生产缺省：authorized welcome 无可用 stun 端口（旧网关缺字段或形状
-        // 坏）——明确降级 unknown：不异常逃逸、不假报探测成功。本连接代次内
-        // 不重发；重连后的新连接重新评估（网关升级出有效字段即恢复探测）。
         natType = 'unknown'
         log('peer engine: STUN probe degraded to unknown — authorized welcome carries no usable stun ports')
       }
@@ -1282,7 +1151,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     let hostname = '127.0.0.1'
     try {
       hostname = new URL(net.gatewayHttpOrigin).hostname
-    } catch { /* keep the fallback */ }
+    } catch {}
     void probeStunNatType({
       primaryHost: hostname,
       primaryPort: probe.primaryPort,
@@ -1296,8 +1165,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       timeoutMs: options.stunProbeTimeoutMs ?? 2000,
     })
       .then((result) => {
-        // 过期防护：stop、连接断开（换代）或换网/leave 之后的迟到结果一律
-        // 丢弃，不许覆盖新连接（或已清空的）探测状态。
         if (stopped || epoch !== connEpoch) return
         natType = result.natType
         log(`peer engine: STUN probe → ${result.natType} (${result.reflexiveEndpoint ?? 'no reflexive answer'})`)
@@ -1340,7 +1207,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       }
       if (member.state !== 'eligible') continue
       let path: PeerMemberPath = member.path
-      if (path === 'none') path = 'relay' // 打洞在途/等待降级——中转面仍可用
+      if (path === 'none') path = 'relay'
       out.push({ peerNodeId: member.nodeId, path, rttMs: currentPathRttMs(member) })
     }
     return out
@@ -1370,8 +1237,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       }
     }, pathReportMs)
   }
-
-  // ------------------------------------------------------------ 打洞回调
 
   const applyArqProfile = (member: MemberRec, mode: 'lan' | 'p2p' | 'relay', force = false): void => {
     if (mux === null) return
@@ -1410,9 +1275,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       schedulePathReport()
       return
     }
-    // T5：新会话重走测量——握手自报 RTT 只反映 HELLO/ACK 单程，不信它；
-    // 等保活样本判定。directActive 置 false：上限 >0 时 mux 还没切到 UDP，
-    // 切的时候 promoteDirect 自己置 true。
     member.directMode = info.mode
     member.directSmoothedRtt = null
     member.directGoodStreak = 0
@@ -1426,7 +1288,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     member.lastArqRtoMs = null
     member.directPromotedAt = 0
     if (clock.now() >= member.peerRelayHoldUntil && directCap() <= 0) {
-      // 上限关闭且无冷却抑制：打通即直连。
       member.path = info.mode
       member.directActive = true
       member.directPromotedAt = clock.now()
@@ -1435,8 +1296,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         mux.setDirectPath(nodeId, punch.frameSenderFor(nodeId))
       }
     } else {
-      // 上限开启或仍在冷却期内：先保证中转可用，path 口径钉死 relay，
-      // 等冷却期满且连续达标样本后再升直连。
       member.path = 'relay'
       applyArqProfile(member, 'relay', true)
       mux?.enableRelayPath(nodeId)
@@ -1454,10 +1313,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     schedulePathReport()
   }
 
-  /** 直连 RTT 上限的单一解析点：网关下发值优先（T4），options 注入是
-   *  测试通道（生产不传），都没有回落 300——网关侧建网默认与 PATCH 校验
-   *  共用同一默认。每次样本现场解析，network-updated 的新值下个样本即生效；
-   *  注入值非法（非整数、负数、>10000）按 300。0 表示不限制。 */
   const directCap = (): number => {
     if (capFromGateway !== null) return capFromGateway
     const raw = options.directMaxRttMs?.()
@@ -1484,8 +1339,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
   }
 
-  /** 为退回中转设置指数退避冷却（由 activePeerTuning.relayHoldBaseMs 起步、relayHoldMaxMs 封顶），
-   *  若此前已稳定直连 >= 120s 则先复位阶数。 */
   const armRelayHold = (member: MemberRec): void => {
     const now = clock.now()
     if (member.directActive && member.directPromotedAt > 0 && now - member.directPromotedAt >= DIRECT_STABLE_RESET_MS) {
@@ -1497,7 +1350,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     member.directPromotedAt = 0
   }
 
-  /** 升直连：mux 切 UDP、路径回填握手模式、清降级标记。 */
   const promoteDirect = (member: MemberRec): void => {
     if (mux === null || punch === null) return
     const mode = member.directMode ?? 'p2p'
@@ -1507,7 +1359,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     try {
       sender(PeerFrameType.ACK, 0, Buffer.alloc(0), 0)
     } catch {
-      // Transient send failure; subsequent traffic or keepalive will follow.
     }
     member.path = mode
     member.directActive = true
@@ -1519,7 +1370,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     schedulePathReport()
   }
 
-  /** 降级回中转的单一出口：超上限样本与连 miss 都走这里。 */
   const demoteDirect = (member: MemberRec, reason: PeerDirectDemoteReason, why: string): void => {
     armRelayHold(member)
     applyArqProfile(member, 'relay', true)
@@ -1533,8 +1383,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     schedulePathReport()
   }
 
-  /** 连续 ≥2 个未回 PING 按一次超上限样本处理：直连中直接降级，
-   *  未激活/升级计数中清 streak。 */
   const onPingUnanswered = (nodeId: string): void => {
     const member = members.get(nodeId.toLowerCase())
     if (member === undefined || member.state !== 'eligible') return
@@ -1547,14 +1395,11 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
   }
 
-  /** T5：保活 PONG 样本驱动上限策略。成员不存在或非 eligible 忽略；
-   *  EWMA 永远更新（降级中也采样），降级判断用的是更新前的平滑值——
-   *  单个尖峰只把 EWMA 推过线一次，下一次样本前它仍是旧基线。 */
   const onRttSample = (nodeId: string, rtt: number): void => {
     if (forceRelayFromGateway) return
     const member = members.get(nodeId.toLowerCase())
     if (member === undefined || member.state !== 'eligible') return
-    member.directMissedPings = 0 // 匹配 PONG 到达即证明链路活着，连 miss 归零
+    member.directMissedPings = 0
     const prevSmoothed = member.directSmoothedRtt
     member.directSmoothedRtt =
       prevSmoothed === null ? rtt : prevSmoothed * (1 - DIRECT_EWMA_ALPHA) + rtt * DIRECT_EWMA_ALPHA
@@ -1570,10 +1415,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       if (member.directMode === 'p2p') applyArqProfile(member, 'p2p', false)
       return
     }
-    // 未激活（首样本期或已降级）统一口径：冷却期内一律抑止晋升（含 cap <= 0）；
-    // 冷却期满且 cap <= 0 直接升直连；否则连续 DIRECT_PROMOTE_STREAK 个
-    // 样本 ≤ cap×0.7 才升直连；超 cap 的样本记降级并把 streak 归零，
-    // 介于阈值与 cap 之间的只重置 streak。
     if (clock.now() < member.peerRelayHoldUntil) {
       member.directGoodStreak = 0
       return
@@ -1609,7 +1450,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     member.path = 'relay'
     applyArqProfile(member, 'relay', true)
     mux?.setRelayPath(nodeId, true)
-    // T5：旧会话的测量与降级状态一起作废，重打通后重走首样本判定。
     member.directMode = null
     member.directSmoothedRtt = null
     member.directGoodStreak = 0
@@ -1619,8 +1459,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     member.directMissedPings = 0
     schedulePathReport()
   }
-
-  // ------------------------------------------------------------ 引擎 API
 
   const buildPunch = (): PeerPunchManager | null => {
     if (stopped) return null
@@ -1775,17 +1613,16 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     selfLanReanchorEpoch = 0
     lastSelfLanKey = null
     activePeerTuning = { ...DEFAULT_PEER_TUNING }
-    try { ws?.close() } catch { /* dying */ }
+    try { ws?.close() } catch {}
     ws = null
     mux?.close()
     mux = null
     punch?.close()
     punch = null
-    // PeerPunchManager.close() 关闭了底层 dgram socket；引擎自建的 punchSocket
     // 必须清空引用，下一轮 joinNetwork 的 buildPunch() 才会重建已绑定新 socket，
     // 避免在已关闭 socket 上等待 ready() 永久挂起。
     if (punchSocket !== undefined && punchSocket !== options.udpSocket) {
-      try { punchSocket.close() } catch { /* already closed */ }
+      try { punchSocket.close() } catch {}
     }
     punchSocket = undefined
     // 换代：resetActiveSession 先把 ws 置 null，旧连接的 close 事件因此不会
@@ -1810,7 +1647,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       if (parsed === null) return { ok: false, code: 'invalid-invite' }
       const existing = readPeerNetwork(stateFile)
       const sameNet = existing?.networkId === parsed.networkId
-      // 切换网络或重填地址重新入网时，先拆掉上一轮挂起/在线的 WS、mux 与打洞器。
       resetActiveSession()
       writePeerRevokedNotice(stateFile, undefined)
       writePeerNetwork(stateFile, {
@@ -1828,7 +1664,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       networkId = parsed.networkId
       wsReconnectable = true
       wsAttempt = 0
-      // 先备好打洞 socket（lanEndpoints 要随 auth 上送）与 mux，再连网关。
       const manager = buildPunch()
       if (manager !== null) await manager.ready()
       buildMux()
@@ -1844,9 +1679,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       networkId = net.networkId
       wsReconnectable = true
       wsAttempt = 0
-      // joinNetwork 的同一条序列，只是不落盘（记录已在）：apply 是同步的，
-      // 打洞 socket 的 ready 在后台等待，auth 帧晚一拍上送没有影响——
-      // challenge 本来就要等网关回应才发。
       void (async () => {
         try {
           const manager = buildPunch()
@@ -1951,7 +1783,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       if (member === undefined) return false
       const moved = repinPeerKey(stateFile, id, member.publicKeyHex)
       if (!moved) return false
-      // 换锚成功：按一条全新公告放行（挂载 + WS 中转握手 + 重新打洞）。
       announcePeer({
         nodeId: id,
         publicKeyHex: member.publicKeyHex,
@@ -1961,7 +1792,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         startPunch: !forceRelayFromGateway,
       })
       mux?.enableRelayPath(id)
-      schedulePathReport() // PC-16a：blocked→放行是路径事实变化，及时顶掉旧边
+      schedulePathReport()
       return true
     },
 
@@ -1977,7 +1808,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
             ...(member.lastReflexive !== null ? { reflexiveEndpoint: member.lastReflexive } : {}),
           })
         } catch {
-          // 候选无效——下一轮坐标再试。
         }
       }
     },
@@ -2083,15 +1913,14 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         clock.clearTimeout(pathReportArmed.timer)
         pathReportArmed.timer = null
       }
-      try { ws?.close() } catch { /* dying */ }
+      try { ws?.close() } catch {}
       ws = null
       mux?.close()
       mux = null
       punch?.close()
       punch = null
-      // 自建 socket 在这里收口；注入的 socket 归调用方，引擎不代关。
       if (punchSocket !== undefined && punchSocket !== options.udpSocket) {
-        try { punchSocket.close() } catch { /* already closed */ }
+        try { punchSocket.close() } catch {}
       }
       punchSocket = undefined
       gatewayState = 'unconfigured'
