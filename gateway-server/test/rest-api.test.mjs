@@ -36,7 +36,7 @@ import {
 } from './helpers/fixtures.mjs';
 
 const MASTER_KEY = deriveMasterKeyFromSecret('rest-api-test');
-const SESSION_COOKIE_RE = /^zr_gw_session=[0-9a-f]{64}$/; // 32B 随机令牌 hex
+const SESSION_COOKIE_RE = /^zr_gw_session=[0-9a-f]{64}$/;
 
 function seedSettings(overrides = {}) {
   return { allowSignup: false, maxNetworksPerUser: 2, defaultMaxPeers: 4, relayRateKbps: 2048, ...overrides };
@@ -168,8 +168,6 @@ async function seedMember(store, netId, nodeId, state) {
   throw new Error(`unknown state ${state}`);
 }
 
-// ---------------------------------------------------------------- 主服务器：会话 / 注册 / 同源 / 隔离 / CRUD / 成员 / 管理员
-
 test('network invite options validate bounds and rotation resets usage and expiry', async (t) => {
   const handle = await startServer();
   t.after(() => stopServer(handle));
@@ -217,8 +215,6 @@ describe('REST API /api/v1（主服务器）', () => {
   });
 
   after(async () => stopServer(handle));
-
-  // ---- 会话与信封
 
   describe('信封与会话鉴权', () => {
     test('未登录 GET /auth/me → 200 匿名信封（方便首屏渲染登录页）', async () => {
@@ -276,7 +272,6 @@ describe('REST API /api/v1（主服务器）', () => {
       assert.equal(me.status, 200);
       assert.equal(me.json.data.authenticated, true);
       assert.deepEqual(me.json.data.user, { id: tenantId, email: TENANT_EMAIL, role: 'user', emailVerifiedAt: null });
-      // GC-5：登录态 /auth/me 附带有效组配额与公开策略
       assert.equal(me.json.data.quota.groupId, 'grp_default');
       assert.equal(me.json.data.quota.maxNetworks, 2);
       assert.equal(me.json.data.quota.usedMonthlyRelayBytes, 0);
@@ -349,8 +344,6 @@ describe('REST API /api/v1（主服务器）', () => {
     });
   });
 
-  // ---- signup 开关联动
-
   describe('signup 与 allowSignup 开关联动', () => {
     test('allowSignup=false → 403 SIGNUP_DISABLED', async () => {
       const res = await api(handle.base, 'POST', '/api/v1/auth/signup', {
@@ -421,8 +414,6 @@ describe('REST API /api/v1（主服务器）', () => {
     });
   });
 
-  // ---- 同源写保护
-
   describe('同源写保护（CSRF 防御）', () => {
     test('跨站 Origin → 403 FORBIDDEN_ORIGIN', async () => {
       const res = await api(handle.base, 'POST', '/api/v1/auth/login', {
@@ -470,8 +461,6 @@ describe('REST API /api/v1（主服务器）', () => {
     });
   });
 
-  // ---- 租户隔离与管理员门禁
-
   describe('租户隔离与管理员门禁', () => {
     test('tenant 建网：16 位 hex id + 完整 joinUri（publicUrl 缺省取请求 Host）', async () => {
       const res = await api(handle.base, 'POST', '/api/v1/networks', {
@@ -483,9 +472,9 @@ describe('REST API /api/v1（主服务器）', () => {
       const data = res.json.data;
       assert.match(data.id, /^[0-9a-f]{16}$/);
       assert.equal(data.name, 'tenant-net');
-      assert.equal(data.admissionMode, 'both'); // 缺省 both
-      assert.equal(data.maxPeers, 4); // 缺省 defaultMaxPeers
-      assert.match(data.joinKey, /^[0-9a-f]{64}$/); // 高熵 joinKey
+      assert.equal(data.admissionMode, 'both');
+      assert.equal(data.maxPeers, 4);
+      assert.match(data.joinKey, /^[0-9a-f]{64}$/);
       assert.equal(data.inviteMaxUses, 10);
       assert.equal(data.inviteUses, 0);
       assert.equal(data.inviteExpired, false);
@@ -575,8 +564,6 @@ describe('REST API /api/v1（主服务器）', () => {
     });
   });
 
-  // ---- 网络 CRUD
-
   describe('网络 CRUD 与 rotate-key', () => {
     test('PATCH 部分更新：name/admissionMode/maxPeers/peerDirectMaxRttMs 生效，joinKey 不变', async () => {
       const res = await api(handle.base, 'PATCH', `/api/v1/networks/${tenantNetId}`, {
@@ -589,7 +576,7 @@ describe('REST API /api/v1（主服务器）', () => {
       assert.equal(data.admissionMode, 'both');
       assert.equal(data.maxPeers, 2);
       assert.equal(data.peerDirectMaxRttMs, 450);
-      assert.equal(data.joinKey, tenantJoinKey); // patch 不动 join key
+      assert.equal(data.joinKey, tenantJoinKey);
       const host = new URL(handle.base).host;
       assert.equal(data.joinUri, `zr-net://${host}/${tenantNetId}#${data.joinKey}`);
     });
@@ -651,7 +638,6 @@ describe('REST API /api/v1（主服务器）', () => {
       const list = await api(handle.base, 'GET', '/api/v1/networks', { cookie: tenantCookie });
       assert.deepEqual(list.json.data.map((n) => n.id), [tenantNetId]);
       assert.ok(handle.hooks.networkDeleted.includes(scratchId));
-      // 级联：成员行也没了
       assert.deepEqual(await handle.store.listMembers(scratchId), []);
 
       const patch = await api(handle.base, 'PATCH', `/api/v1/networks/${scratchId}`, {
@@ -664,10 +650,7 @@ describe('REST API /api/v1（主服务器）', () => {
     });
   });
 
-  // ---- 成员五态
-
   describe('成员五态操作', () => {
-    // tenantNetId：maxPeers 2、admissionMode both（上一组 PATCH 后的形态）
     test('approve：pending → authorized，onMemberChanged 事件', async () => {
       await seedMember(handle.store, tenantNetId, 'b1aaaaaa', 'pending');
       const res = await api(handle.base, 'POST', `/api/v1/networks/${tenantNetId}/members/b1aaaaaa/approve`, {
@@ -702,7 +685,7 @@ describe('REST API /api/v1（主服务器）', () => {
     });
 
     test('repin：mismatch → authorized，候选公钥提升为正式钥匙', async () => {
-      await seedMember(handle.store, tenantNetId, 'b4aaaaaa', 'mismatch'); // 第 2 个席位
+      await seedMember(handle.store, tenantNetId, 'b4aaaaaa', 'mismatch');
       const res = await api(handle.base, 'POST', `/api/v1/networks/${tenantNetId}/members/b4aaaaaa/repin`, {
         cookie: tenantCookie,
         body: {},
@@ -715,7 +698,7 @@ describe('REST API /api/v1（主服务器）', () => {
     });
 
     test('approve 满额 → 409 LIMIT_REACHED，成员保持 pending', async () => {
-      await seedMember(handle.store, tenantNetId, 'b3aaaaaa', 'pending'); // 2/2 已满
+      await seedMember(handle.store, tenantNetId, 'b3aaaaaa', 'pending');
       const res = await api(handle.base, 'POST', `/api/v1/networks/${tenantNetId}/members/b3aaaaaa/approve`, {
         cookie: tenantCookie,
         body: {},
@@ -779,8 +762,6 @@ describe('REST API /api/v1（主服务器）', () => {
     });
   });
 
-  // ---- 管理员路由
-
   describe('管理员路由', () => {
     test('GET /admin/settings 返回扩展设置视图（GC-6b：脱敏 smtp + adminApiKey）', async () => {
       const res = await api(handle.base, 'GET', '/api/v1/admin/settings', { cookie: adminCookie });
@@ -810,7 +791,6 @@ describe('REST API /api/v1（主服务器）', () => {
         },
         adminApiKey: { configured: false, prefix: null, createdAt: null },
       });
-      // 脱敏红线：密文与哈希字段绝不出现
       const raw = JSON.stringify(res.json);
       assert.ok(!raw.includes('smtpConfigEnc'));
       assert.ok(!raw.includes('adminApiKeyHash'));
@@ -824,7 +804,6 @@ describe('REST API /api/v1（主服务器）', () => {
       });
       assert.equal(res.status, 200);
       assert.equal(res.json.data.relayRateKbps, 4096);
-      // 底层 store 仍保持基础 4 键契约；钩子载荷 = 4 键 SystemSettings（非扩展视图）
       const base = await handle.store.getSettings();
       assert.deepEqual(base, {
         allowSignup: false,
@@ -834,7 +813,7 @@ describe('REST API /api/v1（主服务器）', () => {
       });
       assert.ok(handle.hooks.settingsChanged.length > 0);
       assert.deepEqual(handle.hooks.settingsChanged.at(-1), base);
-      assert.ok(handle.hooks.quotaChanged.includes(null)); // GC-6b：配额全量失效钩子
+      assert.ok(handle.hooks.quotaChanged.includes(null));
     });
 
     test('PATCH /admin/settings 范围与类型校验 → 400', async () => {
@@ -867,8 +846,7 @@ describe('REST API /api/v1（主服务器）', () => {
       const groups = await api(handle.base, 'GET', '/api/v1/admin/groups', { cookie: adminCookie });
       const def = groups.json.data.find((g) => g.isDefault === true);
       assert.equal(def.id, 'grp_default');
-      assert.equal(def.maxNetworks, 60); // settings → 默认组双向同步
-      // 还原，避免影响本 describe 后续用例的既有配额断言
+      assert.equal(def.maxNetworks, 60);
       const restore = await api(handle.base, 'PATCH', '/api/v1/admin/settings', {
         cookie: adminCookie,
         body: { maxNetworksPerUser: 2 },
@@ -914,14 +892,13 @@ describe('REST API /api/v1（主服务器）', () => {
         assert.equal(row.isExpiredFallback, false);
         assert.equal(row.monthlyRelayBytes, 0);
       }
-      // admin 不受组配额约束：上限两项为 null；普通用户取默认组配额
       assert.equal(adminRow.role, 'admin');
       assert.equal(adminRow.maxNetworks, null);
       assert.equal(adminRow.monthlyRelayQuotaBytes, null);
       assert.equal(tenantRow.maxNetworks, 2);
-      assert.equal(tenantRow.monthlyRelayQuotaBytes, null); // 默认组不限月度流量
+      assert.equal(tenantRow.monthlyRelayQuotaBytes, null);
       assert.equal(adminRow.networkCount, 1);
-      assert.equal(tenantRow.networkCount, 1); // scratch 已删
+      assert.equal(tenantRow.networkCount, 1);
       assert.equal(newbieRow.networkCount, 0);
       assert.equal(tenantRow.active, true);
     });
@@ -935,11 +912,9 @@ describe('REST API /api/v1（主服务器）', () => {
       assert.equal(res.json.data.active, false);
       assert.ok(handle.hooks.userDisabled.includes(tenantId));
 
-      // 旧 Cookie 立即失效
       const stale = await api(handle.base, 'GET', '/api/v1/networks', { cookie: tenantCookie });
       assert.equal(stale.status, 401);
       assertEnvelopeError(stale.json, 'UNAUTHENTICATED');
-      // 已停用账号登录 → 403 ACCOUNT_DISABLED
       const relogin = await api(handle.base, 'POST', '/api/v1/auth/login', {
         body: { email: TENANT_EMAIL, password: TENANT_PASSWORD },
       });
@@ -982,7 +957,6 @@ describe('REST API /api/v1（主服务器）', () => {
       assert.equal(enable.status, 200);
       assert.equal(enable.json.data.active, true);
 
-      // 旧 Cookie 不复活（禁用时已删会话），重新登录拿新 Cookie
       const stale = await api(handle.base, 'GET', '/api/v1/networks', { cookie: tenantCookie });
       assert.equal(stale.status, 401);
       tenantCookie = await login(handle.base, TENANT_EMAIL, TENANT_PASSWORD);
@@ -991,8 +965,6 @@ describe('REST API /api/v1（主服务器）', () => {
     });
   });
 });
-
-// ---------------------------------------------------------------- 建网配额（独立实例：maxNetworksPerUser=1）
 
 describe('建网配额上限（独立实例）', () => {
   const handle = {};
@@ -1034,12 +1006,10 @@ describe('建网配额上限（独立实例）', () => {
   });
 });
 
-// ---------------------------------------------------------------- publicUrl 主机与运行时统计注入（独立实例）
-
 describe('publicUrl 主机与运行时统计注入（独立实例）', () => {
   let tenantIdRef = null;
   const runtime = {
-    getOnlineCountByNetwork: () => 2, // 每个网络 2 台在线
+    getOnlineCountByNetwork: () => 2,
     getOnlineCountByUser: (userId) => (userId === tenantIdRef ? 2 : 0),
     getRelayKbpsByUser: (userId) => (userId === tenantIdRef ? 128 : 0),
   };
@@ -1078,8 +1048,8 @@ describe('publicUrl 主机与运行时统计注入（独立实例）', () => {
     assert.equal(res.status, 200);
     const item = res.json.data.find((n) => n.id === netId);
     assert.equal(item.gatewayUrl, 'https://gw.example.com:8443');
-    assert.equal(item.onlineDevices, 2); // runtime 注入
-    assert.equal(item.totalDevices, 1); // 占席位成员（authorized+paused+mismatch），pending/revoked 不计
+    assert.equal(item.onlineDevices, 2);
+    assert.equal(item.totalDevices, 1);
     assert.equal(item.pendingCount, 1);
   });
 
@@ -1147,20 +1117,17 @@ describe('publicUrl 主机与运行时统计注入（独立实例）', () => {
       joinKeyMatched: true,
     });
 
-    // 错签名 → 401
     const badSigRes = await api(handle.base, 'POST', '/peer/v1/leave', {
       body: { networkId: netId, nodeId: node1, publicKeyHex: pub1, timestamp: Date.now(), signatureHex: '00'.repeat(64) },
     });
     assert.equal(badSigRes.status, 401);
 
-    // 超窗时间戳 → 400
     const oldTs = Date.now() - 10 * 60_000;
     const oldTsRes = await api(handle.base, 'POST', '/peer/v1/leave', {
       body: { networkId: netId, nodeId: node1, publicKeyHex: pub1, timestamp: oldTs, signatureHex: signLeave(oldTs) },
     });
     assert.equal(oldTsRes.status, 400);
 
-    // 过期退网包不得踢掉刚重入网的成员
     const staleRes = await api(handle.base, 'POST', '/peer/v1/leave', {
       body: { networkId: netId, nodeId: node1, publicKeyHex: pub1, timestamp: staleTs, signatureHex: staleSig },
     });
@@ -1184,7 +1151,6 @@ describe('publicUrl 主机与运行时统计注入（独立实例）', () => {
     assert.equal(otherRes.status, 200);
     assert.equal(otherRes.json.data.removed, false);
 
-    // 正常退网 → 200 removed: true + 清库 + 触发 hook
     handle.hooks.memberChanged.length = 0;
     const okTs = Date.now();
     const okSig = signLeave(okTs);
@@ -1196,13 +1162,11 @@ describe('publicUrl 主机与运行时统计注入（独立实例）', () => {
     assert.equal((await handle.store.listMembers(netId)).some((m) => m.nodeId === node1), false);
     assert.deepEqual(handle.hooks.memberChanged, [{ networkId: netId, nodeId: node1, action: 'remove', status: 'revoked' }]);
 
-    // 同一签名重放 → 409 REPLAYED_SIGNATURE
     const replayRes = await api(handle.base, 'POST', '/peer/v1/leave', {
       body: { networkId: netId, nodeId: node1, publicKeyHex: pub1, timestamp: okTs, signatureHex: okSig },
     });
     assert.equal(replayRes.status, 409);
 
-    // 新时间戳重复退网 → 幂等 200 removed: false
     const idemTs = okTs + 1;
     const idemRes = await api(handle.base, 'POST', '/peer/v1/leave', {
       body: { networkId: netId, nodeId: node1, publicKeyHex: pub1, timestamp: idemTs, signatureHex: signLeave(idemTs) },
@@ -1396,8 +1360,6 @@ describe('PATCH /api/v1/networks/:id/members/:nodeId（成员重命名与备注�
   });
 });
 
-// ---------------------------------------------------------------- GC-6a：运行态 / SMTP 测试 / API Key / 用户组 / 用户管理 / publicUrl 热更新
-
 /**
  * 最小 mock SMTP 服务器（security 'none' + AUTH PLAIN 校验凭证）：记录收到的命令行
  * 与 DATA payload，供 smtp-test 端到端用例断言真实投递。写法与 smtp-client.test.mjs
@@ -1444,7 +1406,6 @@ function startMockSmtp({ username, password }) {
       if (up.startsWith('EHLO')) {
         sock.write('250-mock.gateway.local greets you\r\n250 AUTH PLAIN\r\n250 SIZE 52428800\r\n');
       } else if (up.startsWith('AUTH PLAIN')) {
-        // base64(\0username\0password)；凭证不符回 535（客户端会把它转成 SMTP_AUTH_FAILED）
         const arg = line.slice('AUTH PLAIN'.length).trim();
         const parts = Buffer.from(arg, 'base64').toString('utf8').split('\0');
         const ok = parts.length === 3 && parts[1] === username && parts[2] === password;
@@ -1485,7 +1446,7 @@ describe('GC-6a GET /admin/runtime：运行态聚合与安全告警', () => {
   const runtimeMeta = {
     listenPort: 19393,
     udpPort: 19393,
-    udpAltPort: 0, // 辅助探测口关闭 → UDP_ALT_DISABLED
+    udpAltPort: 0,
     storageDriver: 'sqlite',
     secretSource: 'env',
     publicUrlFromEnv: 'https://gw-env.example.com',
@@ -1543,7 +1504,6 @@ describe('GC-6a GET /admin/runtime：运行态聚合与安全告警', () => {
     assert.equal(data.cumulativeRelayBytes, 123456);
     assert.deepEqual(data.securityWarnings, ['UDP_ALT_DISABLED']);
 
-    // 脱敏：无数据库连接串、无主密钥痕迹、无本机绝对路径、没有「允许不安全连接」开关
     const raw = JSON.stringify(res.json);
     assert.ok(!raw.includes('postgres://'));
     assert.ok(!raw.includes('gateway.sqlite'));
@@ -1563,10 +1523,9 @@ describe('GC-6a GET /admin/runtime：运行态聚合与安全告警', () => {
     assert.equal(res.status, 200);
     assert.equal(res.json.data.publicUrlEffective, 'http://203.0.113.10:19393');
     assert.equal(res.json.data.publicUrlSource, 'settings');
-    assert.ok(res.json.data.securityWarnings.includes('PUBLIC_HTTP_PLAINTEXT')); // 公网明文入口
+    assert.ok(res.json.data.securityWarnings.includes('PUBLIC_HTTP_PLAINTEXT'));
     assert.ok(res.json.data.securityWarnings.includes('UDP_ALT_DISABLED'));
 
-    // 同一次热更新即刻作用于 joinUri（无需重启）
     const net = await api(handle.base, 'POST', '/api/v1/networks', {
       cookie: tenantCookie,
       body: { name: 'hot-net' },
@@ -1575,7 +1534,6 @@ describe('GC-6a GET /admin/runtime：运行态聚合与安全告警', () => {
     assert.ok(net.json.data.joinUri.startsWith('zr-net://203.0.113.10:19393/'));
     assert.ok(net.json.data.joinUri.includes('?tls=0#'));
 
-    // 清空 settings 恢复 env 回退，告警随之消失
     await handle.store.updateExtendedSettings({ publicUrl: null });
     const restored = await api(handle.base, 'GET', '/api/v1/admin/runtime', { cookie: adminCookie });
     assert.equal(restored.json.data.publicUrlSource, 'env');
@@ -1627,12 +1585,11 @@ describe('GC-6a POST /admin/settings/smtp-test：真实发信 / 未配置 / 失�
       cookie: adminCookie,
       body: {
         toEmail: 'boss@example.com',
-        smtp: { host: '127.0.0.1', port: mock.port, ...SMTP_DRAFT_BASE }, // 无 password 字段
+        smtp: { host: '127.0.0.1', port: mock.port, ...SMTP_DRAFT_BASE },
       },
     });
     assert.equal(res.status, 200);
     assert.deepEqual(res.json.data, { sent: true });
-    // AUTH 成功 = mock 校验了回填的密码（535 会让整个请求 502）
     assert.ok(
       mock.state.commands.some((c) => c.startsWith('AUTH PLAIN')),
       'expected AUTH PLAIN after password backfill',
@@ -1643,7 +1600,6 @@ describe('GC-6a POST /admin/settings/smtp-test：真实发信 / 未配置 / 失�
     );
     assert.ok(mock.state.dataPayload.includes('这是一封测试邮件。'));
     assert.ok(mock.state.commands.some((c) => c === 'QUIT'));
-    // 响应绝不回显密码
     assert.ok(!JSON.stringify(res.json).includes(SMTP_PASSWORD));
   });
 
@@ -1674,7 +1630,6 @@ describe('GC-6a POST /admin/settings/smtp-test：真实发信 / 未配置 / 失�
     assert.equal(bad.status, 400);
     assertEnvelopeError(bad.json, 'INVALID_REQUEST');
 
-    // `to` 别名走通（复用已回填的保存配置，无草稿）
     const ok = await api(handle.base, 'POST', '/api/v1/admin/settings/smtp-test', {
       cookie: adminCookie,
       body: { to: 'alias@example.com' },
@@ -1732,7 +1687,7 @@ describe('GC-6a Admin API Key 与 Bearer 双轨鉴权', () => {
     assert.equal(res.json.data.groupId, groupId);
     assert.equal(res.json.data.effectiveGroupId, groupId);
     assert.equal(res.json.data.groupExpiresAt, '2027-01-01T00:00:00.000Z');
-    assert.equal(res.json.data.maxNetworks, 5); // pro 组配额生效
+    assert.equal(res.json.data.maxNetworks, 5);
     assert.ok(handle.hooks.quotaChanged.includes(tenantId));
   });
 
@@ -1775,7 +1730,6 @@ describe('GC-6a Admin API Key 与 Bearer 双轨鉴权', () => {
     });
     assert.equal(del.status, 400);
     assertEnvelopeError(del.json, 'CANNOT_REMOVE_LAST_ADMIN');
-    // 管理员账号仍在
     assert.ok(await handle.store.findUserById(adminId));
   });
 
@@ -1823,7 +1777,7 @@ describe('GC-6a 用户组管理 /admin/groups CRUD', () => {
     assert.equal(def.id, 'grp_default');
     assert.equal(def.code, 'default');
     assert.equal(def.isDefault, true);
-    assert.equal(def.userCount, 2); // admin + tenant
+    assert.equal(def.userCount, 2);
     groupId = def.id;
   });
 
@@ -1884,8 +1838,7 @@ describe('GC-6a 用户组管理 /admin/groups CRUD', () => {
     assert.equal(premium.isDefault, true);
 
     assert.ok(handle.hooks.settingsChanged.length > settingsChangedBefore);
-    assert.ok(handle.hooks.quotaChanged.includes(null)); // 全量失效
-    // 默认组切换同步 system_settings 三项配额键
+    assert.ok(handle.hooks.quotaChanged.includes(null));
     const settings = await handle.store.getSettings();
     assert.equal(settings.maxNetworksPerUser, 10);
     assert.equal(settings.relayRateKbps, 65536);
@@ -1928,7 +1881,6 @@ describe('GC-6a 用户组管理 /admin/groups CRUD', () => {
   });
 
   test('GC-fix-batch1 R3：修改非默认组配额 → onQuotaChanged 触发且不误触 onSettingsChanged', async () => {
-    // 此 describe 的时序里默认组是 premium 组（spareGroupId）；新建一个非默认组再改它的配额
     const grp = await api(handle.base, 'POST', '/api/v1/admin/groups', {
       cookie: adminCookie,
       body: { code: 'nondef', name: 'NonDefault', maxNetworks: 2, maxPeersPerNetwork: 4, relayRateKbps: 64 },
@@ -1947,7 +1899,6 @@ describe('GC-6a 用户组管理 /admin/groups CRUD', () => {
     assert.equal(handle.hooks.quotaChanged.length, quotaBefore + 1, '非默认组配额变更必须触发 onQuotaChanged');
     assert.ok(handle.hooks.quotaChanged.slice(quotaBefore).includes(null), '全量失效通知');
     assert.equal(handle.hooks.settingsChanged.length, settingsBefore, '非默认组变更不得触发 onSettingsChanged');
-    // 仅改名称不触发配额刷新
     const quotaBeforeRename = handle.hooks.quotaChanged.length;
     const renamed = await api(handle.base, 'PATCH', `/api/v1/admin/groups/${gid}`, {
       cookie: adminCookie,
@@ -1958,12 +1909,10 @@ describe('GC-6a 用户组管理 /admin/groups CRUD', () => {
   });
 
   test('DELETE 保护：默认组 400（检查优先于引用）/ 非默认有引用 409 / 空组成功', async () => {
-    // 前序测试已把默认组切到 premium 组：删除当前默认组 → 400 CANNOT_DELETE_DEFAULT_GROUP
     const defDel = await api(handle.base, 'DELETE', `/api/v1/admin/groups/${spareGroupId}`, { cookie: adminCookie });
     assert.equal(defDel.status, 400);
     assertEnvelopeError(defDel.json, 'CANNOT_DELETE_DEFAULT_GROUP');
 
-    // grp_default 此刻已非默认组，但仍被初始管理员引用 → 409 GROUP_IN_USE
     const inUse = await api(handle.base, 'DELETE', '/api/v1/admin/groups/grp_default', { cookie: adminCookie });
     assert.equal(inUse.status, 409);
     assertEnvelopeError(inUse.json, 'GROUP_IN_USE');
@@ -2009,11 +1958,10 @@ describe('GC-6a 用户管理 /admin/users CRUD 与密码重置', () => {
     assert.equal(res.status, 200);
     autoUserId = res.json.data.id;
     autoPassword = res.json.data.generatedPassword;
-    assert.match(autoPassword, /^[a-hj-km-np-z2-9]{16}$/i); // 16 位无易混字符（排除 i/l/o/0/1）字母表
+    assert.match(autoPassword, /^[a-hj-km-np-z2-9]{16}$/i);
     assert.equal(res.json.data.email, 'auto@local');
     assert.equal(res.json.data.groupId, 'grp_default');
     assert.equal(res.json.data.effectiveGroupId, 'grp_default');
-    // 生成密码可登录
     const loginRes = await api(handle.base, 'POST', '/api/v1/auth/login', {
       body: { email: 'auto@local', password: autoPassword },
     });
@@ -2077,7 +2025,6 @@ describe('GC-6a 用户管理 /admin/users CRUD 与密码重置', () => {
     assert.equal(badExpiry.status, 400);
     assertEnvelopeError(badExpiry.json, 'INVALID_REQUEST');
 
-    // groupId: null → 复位回当前默认组（grp_default）
     const reset = await api(handle.base, 'PATCH', `/api/v1/admin/users/${tenantId}`, {
       cookie: adminCookie,
       body: { groupId: null, groupExpiresAt: null },
@@ -2097,21 +2044,18 @@ describe('GC-6a 用户管理 /admin/users CRUD 与密码重置', () => {
     const newDefId = grp.json.data.id;
     assert.notEqual(newDefId, 'grp_default');
 
-    // PATCH groupId: null → 新默认组
     const byId = await api(handle.base, 'PATCH', `/api/v1/admin/users/${tenantId}`, {
       cookie: adminCookie,
       body: { groupId: null },
     });
     assert.equal(byId.status, 200);
     assert.equal(byId.json.data.groupId, newDefId);
-    // PATCH groupCode: null → 新默认组
     const byCode = await api(handle.base, 'PATCH', `/api/v1/admin/users/${tenantId}`, {
       cookie: adminCookie,
       body: { groupCode: null },
     });
     assert.equal(byCode.status, 200);
     assert.equal(byCode.json.data.groupId, newDefId);
-    // POST 新用户 groupId: null → 新默认组
     const created = await api(handle.base, 'POST', '/api/v1/admin/users', {
       cookie: adminCookie,
       body: { email: 'nulldef@local', password: 'Copper!River-742', groupId: null },
@@ -2119,7 +2063,6 @@ describe('GC-6a 用户管理 /admin/users CRUD 与密码重置', () => {
     assert.equal(created.status, 200);
     assert.equal(created.json.data.groupId, newDefId);
 
-    // 还原默认组，避免影响后续用例
     const restore = await api(handle.base, 'PATCH', '/api/v1/admin/groups/grp_default', {
       cookie: adminCookie,
       body: { isDefault: true },
@@ -2148,7 +2091,6 @@ describe('GC-6a 用户管理 /admin/users CRUD 与密码重置', () => {
   });
 
   test('reset-password：自动生成（旧会话全部失效）与显式新密码两条路', async () => {
-    // 自动生成路径
     const oldCookie = await login(handle.base, 'auto@local', autoPassword);
     const auto = await api(handle.base, 'POST', `/api/v1/admin/users/${autoUserId}/reset-password`, {
       cookie: adminCookie,
@@ -2159,13 +2101,12 @@ describe('GC-6a 用户管理 /admin/users CRUD 与密码重置', () => {
     assert.ok(typeof auto.json.data.generatedPassword === 'string' && auto.json.data.generatedPassword.length === 16);
 
     const stale = await api(handle.base, 'GET', '/api/v1/networks', { cookie: oldCookie });
-    assert.equal(stale.status, 401); // 历史会话已吊销
+    assert.equal(stale.status, 401);
     const relogin = await api(handle.base, 'POST', '/api/v1/auth/login', {
       body: { email: 'auto@local', password: auto.json.data.generatedPassword },
     });
     assert.equal(relogin.status, 200);
 
-    // 显式新密码路径
     const explicit = await api(handle.base, 'POST', `/api/v1/admin/users/${autoUserId}/reset-password`, {
       cookie: adminCookie,
       body: { newPassword: 'brand-new-pass-1' },
@@ -2198,7 +2139,6 @@ describe('GC-6a 用户管理 /admin/users CRUD 与密码重置', () => {
     assert.ok(handle.hooks.userDeleted.includes(autoUserId));
     assert.ok(handle.hooks.userDisabled.includes(autoUserId));
     assert.equal(await handle.store.findUserById(autoUserId), null);
-    // 已删账号登录 → 401
     const loginRes = await api(handle.base, 'POST', '/api/v1/auth/login', {
       body: { email: 'auto@local', password: 'brand-new-pass-1' },
     });
@@ -2293,7 +2233,7 @@ describe('GC-3 & GC-fix-batch1 R1：建网与 approve 遵守用户组每网设�
 
 describe('GC-fix-batch1 R3：/admin/runtime 在未注入 runtimeMeta 时安全', () => {
   test('meta 缺省 → 200 保守值（端口 0、sqlite/file、request 推断入口），不抛异常', async () => {
-    const h = await startServer(); // 不传 runtimeMeta
+    const h = await startServer();
     try {
       await seedUsers(h.store);
       const adminCookie = await login(h.base, ADMIN_EMAIL, ADMIN_PASSWORD);
@@ -2312,8 +2252,6 @@ describe('GC-fix-batch1 R3：/admin/runtime 在未注入 runtimeMeta 时安全',
     }
   });
 });
-
-// ---------------------------------------------------------------- GC-6b：扩展设置视图、SMTP 加密配置与 publicUrl / 配额热更新
 
 describe('GC-6b GET/PATCH /admin/settings：扩展设置、SMTP 保存与热更新', () => {
   const SMTP_PASSWORD = 'gc6b-smtp-secret';
@@ -2350,7 +2288,7 @@ describe('GC-6b GET/PATCH /admin/settings：扩展设置、SMTP 保存与热更�
       body: { publicUrl: 'https://gc6b.example.com/', smtp: { ...SMTP_DRAFT, password: SMTP_PASSWORD } },
     });
     assert.equal(patch.status, 200, JSON.stringify(patch.json));
-    assert.equal(patch.json.data.publicUrl, 'https://gc6b.example.com'); // 末尾 / 自动去除
+    assert.equal(patch.json.data.publicUrl, 'https://gc6b.example.com');
     assert.equal(patch.json.data.smtp.configured, true);
     assert.equal(patch.json.data.smtp.host, '127.0.0.1');
     assert.equal(patch.json.data.smtp.hasPassword, true);
@@ -2366,7 +2304,6 @@ describe('GC-6b GET/PATCH /admin/settings：扩展设置、SMTP 保存与热更�
     const ext = await handle.store.getExtendedSettings();
     assert.ok(ext.smtpConfigEnc !== null && ext.smtpConfigEnc.length > 0, '库中应存加密配置');
     assert.ok(!raw.includes(ext.smtpConfigEnc), 'GET 响应不得回显密文');
-    // 库中密文可解出原密码（加密存储验证）
     assert.equal(decodeSmtpConfig(ext.smtpConfigEnc, MASTER_KEY).password, SMTP_PASSWORD);
   });
 
@@ -2377,7 +2314,7 @@ describe('GC-6b GET/PATCH /admin/settings：扩展设置、SMTP 保存与热更�
     });
     assert.equal(patch.status, 200);
     assert.equal(patch.json.data.publicUrl, 'https://gc6b-2.example.com');
-    assert.equal(patch.json.data.smtp.host, '127.0.0.1'); // 本次未触碰 smtp
+    assert.equal(patch.json.data.smtp.host, '127.0.0.1');
     assert.equal(patch.json.data.smtp.hasPassword, true);
     const ext = await handle.store.getExtendedSettings();
     assert.equal(decodeSmtpConfig(ext.smtpConfigEnc, MASTER_KEY).password, SMTP_PASSWORD);
@@ -2407,7 +2344,6 @@ describe('GC-6b GET/PATCH /admin/settings：扩展设置、SMTP 保存与热更�
     assert.equal(decoded.security, 'tls');
     assert.equal(decoded.password, 'gc6b-alias-pass');
 
-    // plain → none 归一化
     const plain = await api(handle.base, 'PATCH', '/api/v1/admin/settings', {
       cookie: adminCookie,
       body: { smtp: { ...SMTP_DRAFT, security: 'plain' } },
@@ -2447,7 +2383,7 @@ describe('GC-6b GET/PATCH /admin/settings：扩展设置、SMTP 保存与热更�
       assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(publicUrl)}, got ${res.status}`);
       assertEnvelopeError(res.json, 'INVALID_REQUEST');
     }
-    assert.deepEqual(await getSettings(), before); // 全部拒绝，一字节都没落盘
+    assert.deepEqual(await getSettings(), before);
   });
 
   test('非法 smtp.port / security / 头注入 / sessionTtlDays 越界 → 400', async () => {
@@ -2494,7 +2430,6 @@ describe('GC-6b GET/PATCH /admin/settings：扩展设置、SMTP 保存与热更�
     assert.equal(res.status, 200, JSON.stringify(res.json));
     assert.equal(res.json.data.requireEmailVerification, true);
     assert.equal(res.json.data.smtp.configured, true);
-    // 无密码草稿（库中已清空）：hasPassword false
     assert.equal(res.json.data.smtp.hasPassword, false);
   });
 
@@ -2511,7 +2446,6 @@ describe('GC-6b GET/PATCH /admin/settings：扩展设置、SMTP 保存与热更�
   });
 
   test('热更新 publicUrl → 紧接着的 joinUri 与 runtime 的 publicUrlEffective / 告警即时切换', async () => {
-    // 先切公网明文地址：joinUri 自动带 ?tls=0，runtime 报 PUBLIC_HTTP_PLAINTEXT
     const patch = await api(handle.base, 'PATCH', '/api/v1/admin/settings', {
       cookie: adminCookie,
       body: { publicUrl: 'http://203.0.113.10:19393' },
@@ -2529,7 +2463,6 @@ describe('GC-6b GET/PATCH /admin/settings：扩展设置、SMTP 保存与热更�
     assert.equal(runtime.json.data.publicUrlSource, 'settings');
     assert.ok(runtime.json.data.securityWarnings.includes('PUBLIC_HTTP_PLAINTEXT'));
 
-    // 再切 https 反代域名：?tls=0 消失，明文告警解除
     const patch2 = await api(handle.base, 'PATCH', '/api/v1/admin/settings', {
       cookie: adminCookie,
       body: { publicUrl: 'https://gc6b.example.com' },
@@ -2546,7 +2479,6 @@ describe('GC-6b GET/PATCH /admin/settings：扩展设置、SMTP 保存与热更�
     assert.equal(runtime2.json.data.publicUrlEffective, 'https://gc6b.example.com');
     assert.ok(!runtime2.json.data.securityWarnings.includes('PUBLIC_HTTP_PLAINTEXT'));
 
-    // 传 null 清空 → 回落请求头推断
     const clear = await api(handle.base, 'PATCH', '/api/v1/admin/settings', {
       cookie: adminCookie,
       body: { publicUrl: null },
@@ -2558,7 +2490,6 @@ describe('GC-6b GET/PATCH /admin/settings：扩展设置、SMTP 保存与热更�
   });
 
   test('PATCH 修改基础配额 → 默认组同步变化；defaultGroupId 切默认组且新组拿到新配额', async () => {
-    // 顺手把 requireEmailVerification 关回去，不把状态泄漏进下一用例
     const res = await api(handle.base, 'PATCH', '/api/v1/admin/settings', {
       cookie: adminCookie,
       body: {
@@ -2577,7 +2508,6 @@ describe('GC-6b GET/PATCH /admin/settings：扩展设置、SMTP 保存与热更�
     assert.equal(def.maxPeersPerNetwork, 16);
     assert.equal(def.relayRateKbps, 8192);
 
-    // 未知 defaultGroupId → 404 GROUP_NOT_FOUND（先于任何落盘）
     const missing = await api(handle.base, 'PATCH', '/api/v1/admin/settings', {
       cookie: adminCookie,
       body: { defaultGroupId: 'grp_nope' },
@@ -2585,7 +2515,6 @@ describe('GC-6b GET/PATCH /admin/settings：扩展设置、SMTP 保存与热更�
     assert.equal(missing.status, 404);
     assertEnvelopeError(missing.json, 'GROUP_NOT_FOUND');
 
-    // 切默认组 + 同一次 PATCH 改配额：新默认组必须拿到新配额（同步顺序正确）
     const created = await api(handle.base, 'POST', '/api/v1/admin/groups', {
       cookie: adminCookie,
       body: { code: 'gc6bdef', name: 'GC-6b 默认组', maxNetworks: 9, maxPeersPerNetwork: 9, relayRateKbps: 999 },
@@ -2605,13 +2534,10 @@ describe('GC-6b GET/PATCH /admin/settings：扩展设置、SMTP 保存与热更�
     assert.equal(def2.id, newGroupId);
     assert.equal(def2.maxNetworks, 21, '新默认组必须拿到本次 PATCH 的新配额');
     assert.equal(def2.relayRateKbps, 4096);
-    // 旧默认组不再是默认
     assert.equal(groups2.json.data.find((g) => g.id === 'grp_default').isDefault, false);
-    assert.ok(handle.hooks.quotaChanged.length > before); // 切默认组即触发配额刷新
+    assert.ok(handle.hooks.quotaChanged.length > before);
   });
 });
-
-// ---------------------------------------------------------------- GT-3：原生单端口 TLS 管理接口与请求感知
 
 function generateTlsTestCert({ cn = 'tls-api.test.local', san = 'DNS:tls-api.test.local,IP:127.0.0.1', days = 30, passphrase } = {}) {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-rest-tls-cert-'));
@@ -2739,7 +2665,6 @@ describe('GT-3: 原生 TLS 管理接口（/api/v1/admin/tls*）与 HTTPS 请求�
       assert.equal(keyRes.status, 200);
       const bearerKey = keyRes.json.data.apiKey;
 
-      // 1. 未登录与普通用户全部 401 / 403
       for (const [m, p] of [
         ['GET', '/api/v1/admin/tls'],
         ['PUT', '/api/v1/admin/tls/certificate'],
@@ -2752,7 +2677,6 @@ describe('GT-3: 原生 TLS 管理接口（/api/v1/admin/tls*）与 HTTPS 请求�
         assert.equal(nonAdmin.status, 403);
       }
 
-      // 2. CSRF 保护：PUT / PATCH / POST 跨站 Origin 被拦截为 403；Bearer API Key 免疫跨站
       const pair1 = generateTlsTestCert({ cn: 'gw.unit.test', san: 'DNS:gw.unit.test,IP:127.0.0.1', days: 30 });
       const csrfPut = await api(base, 'PUT', '/api/v1/admin/tls/certificate', {
         cookie: adminCookie,
@@ -2762,7 +2686,6 @@ describe('GT-3: 原生 TLS 管理接口（/api/v1/admin/tls*）与 HTTPS 请求�
       assert.equal(csrfPut.status, 403);
       assert.equal(csrfPut.json.error.code, 'FORBIDDEN_ORIGIN');
 
-      // 3. 无证书时 PATCH enabled:true 被拒绝且状态保持 false
       const missingEnable = await api(base, 'PATCH', '/api/v1/admin/tls', {
         cookie: adminCookie,
         body: { enabled: true },
@@ -2771,7 +2694,6 @@ describe('GT-3: 原生 TLS 管理接口（/api/v1/admin/tls*）与 HTTPS 请求�
       assert.equal(missingEnable.json.error.code, 'TLS_CERT_MISSING');
       assert.equal((await api(base, 'GET', '/api/v1/admin/tls', { cookie: adminCookie })).json.data.enabled, false);
 
-      // 4. 校验错误码：不匹配私钥 / 加密私钥 / 路径穿越文件名 / 空 PATCH 体
       const { cert: otherCert, key: otherKey } = getTestTlsPair();
       const mismatchRes = await api(base, 'PUT', '/api/v1/admin/tls/certificate', {
         cookie: adminCookie,
@@ -2799,7 +2721,6 @@ describe('GT-3: 原生 TLS 管理接口（/api/v1/admin/tls*）与 HTTPS 请求�
       assert.equal(emptyPatch.status, 400);
       assert.equal(emptyPatch.json.error.code, 'INVALID_REQUEST');
 
-      // 5. 合法上传并开启 TLS，验证返回结构、suggestedHttpsUrl 与零泄漏
       const okPut = await api(base, 'PUT', '/api/v1/admin/tls/certificate', {
         cookie: adminCookie,
         body: { certPem: pair1.certPem, keyPem: pair1.keyPem, enableTls: true },
@@ -2818,7 +2739,6 @@ describe('GT-3: 原生 TLS 管理接口（/api/v1/admin/tls*）与 HTTPS 请求�
       assert.equal(serializedPut.includes('BEGIN CERTIFICATE'), false);
       assert.equal(serializedPut.includes(certDir), false);
 
-      // Bearer API Key 即使带跨站 Origin 也可调用 /admin/tls/reload 与 GET /admin/tls
       const reloadRes = await api(base, 'POST', '/api/v1/admin/tls/reload', {
         origin: 'https://external-billing.example',
         headers: { authorization: `Bearer ${bearerKey}` },
@@ -2827,7 +2747,6 @@ describe('GT-3: 原生 TLS 管理接口（/api/v1/admin/tls*）与 HTTPS 请求�
       assert.equal(reloadRes.json.data.enabled, true);
       assert.equal(JSON.stringify(reloadRes.json).includes(certDir), false);
 
-      // 6. runtime 告警联动：即将到期 -> 已过期
       const runtimeNormal = await api(base, 'GET', '/api/v1/admin/runtime', { cookie: adminCookie });
       assert.equal(runtimeNormal.status, 200);
       assert.equal(runtimeNormal.json.data.tlsEnabled, true);
@@ -2844,7 +2763,6 @@ describe('GT-3: 原生 TLS 管理接口（/api/v1/admin/tls*）与 HTTPS 请求�
       assert.equal(runtimeExpired.json.data.securityWarnings.includes('TLS_CERT_EXPIRING_SOON'), false);
       mockNow = Date.now();
 
-      // 7. 关闭 TLS 恢复明文状态，验证未配置 tls bridge 时上传返回 409 TLS_CERT_DIR_READONLY
       const disableRes = await api(base, 'PATCH', '/api/v1/admin/tls', {
         cookie: adminCookie,
         body: { enabled: false },
@@ -2867,7 +2785,6 @@ describe('GT-3: 原生 TLS 管理接口（/api/v1/admin/tls*）与 HTTPS 请求�
       assert.equal(roRes.status, 409);
       assert.equal(roRes.json.error.code, 'TLS_CERT_DIR_READONLY');
 
-      // 8. 原生 TLS socket（[ZR_NATIVE_TLS_SYMBOL]: true，无 x-forwarded-proto）→ 登录 Cookie 带 Secure、joinUri 带 ?tls=1
       const mainHandler = createApiRequestHandler(serverOptions);
       const nativeLogin = await invokeSyntheticNativeTlsRequest(mainHandler, {
         method: 'POST',
@@ -2926,7 +2843,6 @@ describe('T8：server.ts getExtendedSettings() 短效缓存与写操作失效', 
         return origGetExt();
       };
 
-      // Direct store mutation invalidates cache without warming it; next 5 HTTP reads hit DB exactly once
       await h.store.updateExtendedSettings({ allowSignup: false });
       dbReadCount = 0;
       for (let i = 0; i < 5; i++) {
@@ -2936,7 +2852,6 @@ describe('T8：server.ts getExtendedSettings() 短效缓存与写操作失效', 
       }
       assert.equal(dbReadCount, 1, '5 consecutive requests within TTL must read getExtendedSettings from DB once');
 
-      // Mutate via admin PATCH -> cache invalidates immediately and next read reflects allowSignup=true
       const patchRes = await api(h.base, 'PATCH', '/api/v1/admin/settings', {
         cookie: adminCookie,
         body: { allowSignup: true },
@@ -3026,7 +2941,6 @@ describe('T5 /api/v1/admin/update* 与 /admin/runtime update 摘要', () => {
       const adminCookie = await login(h.base, ADMIN_EMAIL, ADMIN_PASSWORD);
       const tenantCookie = await login(h.base, TENANT_EMAIL, TENANT_PASSWORD);
 
-      // Anonymous -> 401; non-admin -> 403
       for (const [method, p] of [
         ['GET', '/api/v1/admin/update'],
         ['POST', '/api/v1/admin/update/check'],
@@ -3119,17 +3033,16 @@ describe('Slice 1 GET/PATCH /api/v1/admin/settings advancedTuning & inheritance'
       assert.equal(initial.status, 200);
       assert.deepEqual(initial.json.data.advancedTuning, DEFAULT_ADVANCED_TUNING);
 
-      // Reject unknown keys, out-of-range, and cross-field violations with 400
       const invalidPayloads = [
         { advancedTuning: 'bad' },
         { advancedTuning: { extra: {} } },
         { advancedTuning: { gateway: { unknownKey: 1 } } },
         { advancedTuning: { peer: { unknownKey: 1 } } },
         { advancedTuning: { gateway: { defaultPeerDirectMaxRttMs: -1 } } },
-        { advancedTuning: { gateway: { wsPingIntervalMs: 20000 } } }, // <= default wsPongTimeoutMs (15000)
-        { advancedTuning: { peer: { p2pWindowMin: 40 } } }, // > default p2pWindowInitial (32)
-        { advancedTuning: { peer: { p2pWindowInitial: 170 } } }, // > p2pWindowMax (160) & > 160 max
-        { advancedTuning: { peer: { relayWindowMax: 128 } } }, // < default relayWindowInitial (160)
+        { advancedTuning: { gateway: { wsPingIntervalMs: 20000 } } },
+        { advancedTuning: { peer: { p2pWindowMin: 40 } } },
+        { advancedTuning: { peer: { p2pWindowInitial: 170 } } },
+        { advancedTuning: { peer: { relayWindowMax: 128 } } },
         { advancedTuning: { peer: { relayHoldBaseMs: 60000, relayHoldMaxMs: 40000 } } },
         { advancedTuning: { peer: { directPromoteRatio: 0.49 } } },
       ];
@@ -3142,7 +3055,6 @@ describe('Slice 1 GET/PATCH /api/v1/admin/settings advancedTuning & inheritance'
       }
       assert.equal(h.hooks.advancedTuningChanged.length, 0);
 
-      // Partial valid update
       const patched = await api(h.base, 'PATCH', '/api/v1/admin/settings', {
         cookie: adminCookie,
         body: {
@@ -3161,7 +3073,6 @@ describe('Slice 1 GET/PATCH /api/v1/admin/settings advancedTuning & inheritance'
       assert.equal(h.hooks.advancedTuningChanged.length, 1);
       assert.equal(h.hooks.advancedTuningChanged[0].gateway.defaultPeerDirectMaxRttMs, 450);
 
-      // Newly created network inherits defaultPeerDirectMaxRttMs (450, and 0 when updated to 0)
       const net1 = await api(h.base, 'POST', '/api/v1/networks', {
         cookie: userCookie,
         body: { name: 'net-inherit-450', admissionMode: 'both' },
@@ -3181,7 +3092,6 @@ describe('Slice 1 GET/PATCH /api/v1/admin/settings advancedTuning & inheritance'
       assert.equal(net2.status, 200);
       assert.equal(net2.json.data.peerDirectMaxRttMs, 0);
 
-      // Reset to defaults via null
       const resetRes = await api(h.base, 'PATCH', '/api/v1/admin/settings', {
         cookie: adminCookie,
         body: { advancedTuning: null },
@@ -3245,7 +3155,6 @@ describe('Slice 1 GET/PATCH /api/v1/admin/settings advancedTuning & inheritance'
       });
       assert.equal(thirdBlocked.status, 429);
 
-      // Increase limit to 3 dynamically and open 3rd stream without closing existing 2
       await api(h.base, 'PATCH', '/api/v1/admin/settings', {
         cookie: adminCookie,
         body: { advancedTuning: { gateway: { maxSseStreamsPerUser: 3 } } },

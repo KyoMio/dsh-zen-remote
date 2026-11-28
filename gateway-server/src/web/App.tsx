@@ -54,7 +54,6 @@ function readStoredTheme(): Theme {
     const stored = localStorage.getItem(THEME_STORAGE_KEY);
     if (stored === 'light' || stored === 'dark') return stored;
   } catch {
-    /* localStorage 不可用（隐私模式等）时跟随系统 */
   }
   return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
@@ -67,8 +66,6 @@ function readStoredLocale(): Locale {
   }
 }
 
-/** 服务端错误码 → 词典键；未知码一律「出了点问题」。GC-8 起覆盖全部
- * OTP / 限流 / 配额 / SMTP / 管理约束错误码，不再全兜底成「出了点问题」。 */
 function authErrorToKey(err: unknown): LocaleKey {
   const code = err instanceof ConsoleApiError ? err.code : '';
   switch (code) {
@@ -84,7 +81,6 @@ function authErrorToKey(err: unknown): LocaleKey {
       return 'error.signupFailed';
     case 'WEAK_PASSWORD':
       return 'error.weakPassword';
-    // OTP 三态与限流（GC-2/GC-5）
     case 'OTP_COOLDOWN':
       return 'error.otpCooldown';
     case 'OTP_INVALID':
@@ -93,18 +89,15 @@ function authErrorToKey(err: unknown): LocaleKey {
       return 'error.otpLocked';
     case 'RATE_LIMITED':
       return 'error.rateLimited';
-    // SMTP（发信未配置 / 发送失败）
     case 'SMTP_NOT_CONFIGURED':
       return 'error.smtpNotConfigured';
     case 'SMTP_SEND_FAILED':
       return 'error.smtpSendFailed';
-    // 配额（建网超额 / 单网设备上限）
     case 'QUOTA_EXCEEDED':
       return 'account.quotaReached';
     case 'LIMIT_REACHED':
     case 'PEER_LIMIT_EXCEEDED_BY_GROUP':
       return 'error.peerLimitByGroup';
-    // 管理约束（最后管理员 / 自我保护 / 默认组 / 组占用 / 组标识码 / API Key）
     case 'CANNOT_REMOVE_LAST_ADMIN':
     case 'CANNOT_DISABLE_SELF':
     case 'CANNOT_DEMOTE_SELF':
@@ -119,7 +112,6 @@ function authErrorToKey(err: unknown): LocaleKey {
       return 'error.duplicateGroupCode';
     case 'INVALID_API_KEY':
       return 'error.invalidApiKey';
-    // 设备备注超长（GC-10b 起备注编辑接线）
     case 'NOTE_TOO_LONG':
       return 'error.noteTooLong';
     case 'NETWORK_ERROR':
@@ -151,17 +143,14 @@ export function App() {
 
   const t = useCallback((key: LocaleKey, vars?: TranslateVars) => translate(locale, key, vars), [locale]);
 
-  // 主题落到 <html data-theme>，global.css 的变量整套切换
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     try {
       localStorage.setItem(THEME_STORAGE_KEY, theme);
     } catch {
-      /* 持久化失败不致命 */
     }
   }, [theme]);
 
-  // 语言落到 <html lang>（屏幕阅读器发音）
   useEffect(() => {
     document.documentElement.lang = locale === 'zh' ? 'zh-CN' : 'en';
   }, [locale]);
@@ -217,7 +206,6 @@ export function App() {
     }
   }, []);
 
-  // 启动：会话探测 → 已登录顺手拉网络列表
   useEffect(() => {
     let cancelled = false;
     const sequence = store.beginSessionRefresh();
@@ -238,7 +226,6 @@ export function App() {
     };
   }, [refreshNetworks]);
 
-  // 选中网络：默认选第一个；被删除的网络自动回落
   useEffect(() => {
     if (state.session === null) return;
     if (selectedNetworkId !== null && state.networks.some((n) => n.id === selectedNetworkId)) return;
@@ -273,8 +260,6 @@ export function App() {
       unsubscribe();
     };
   }, [signedIn, selectedNetworkId, refreshTopology, refreshNetworks]);
-
-  // ------------------------------------------------- 管理四切片（GC-10b 收口）
 
   const isAdmin = state.session !== null && state.session.user.role === 'admin';
   const selected = state.networks.find((n) => n.id === selectedNetworkId) ?? null;
@@ -576,8 +561,6 @@ export function App() {
     store.patchUi({ dialog: 'new-network' });
   }, []);
 
-  // ---------------------------------------------------------- 账号设置（GC-8）
-
   const handleOpenAccountSettings = useCallback((): void => {
     store.patchUi({ dialog: 'account-settings' });
   }, []);
@@ -586,7 +569,6 @@ export function App() {
     store.patchUi({ dialog: null });
   }, []);
 
-  // 表单回调不吞错：失败原样抛回给弹窗映射成字段文案，成功才在这里 toast
   const handleChangeMyPassword = useCallback(
     async (currentPassword: string, newPassword: string): Promise<void> => {
       await client.changeMyPassword({ currentPassword, newPassword });
@@ -614,8 +596,6 @@ export function App() {
     },
     [locale, refreshSession, showToast],
   );
-
-  // ---------------------------------------------------------------- 动作回调
 
   const handleMemberAction = useCallback(
     async (networkId: string, nodeId: string, action: MemberAction): Promise<void> => {
@@ -730,11 +710,9 @@ export function App() {
           setSelectedNetworkId(null);
         }
         void refreshNetworks();
-        // 删网后 usedNetworks 变化：/auth/me 落库让顶栏与新建弹窗额度即时刷新
         try {
           await refreshSession();
         } catch {
-          /* 会话刷新失败不致命 */
         }
         showToast('toast.networkDeleted');
       } catch (err) {
@@ -761,7 +739,6 @@ export function App() {
         try {
           await refreshSession();
         } catch {
-          /* 会话刷新失败不致命 */
         }
         setSelectedNetworkId(created.id);
       } catch (err) {
@@ -828,8 +805,6 @@ export function App() {
     });
   }, [state.networks]);
 
-  // ---------------------------------------------------------------- 渲染
-
   if (state.boot === 'loading') {
     return (
       <div className="boot-splash">
@@ -859,8 +834,6 @@ export function App() {
     );
   }
 
-  // 空态建网 CTA 的门槛（GC-10b）：普通用户建网数达所在组上限时禁用；
-  // 管理员组上限不限（maxNetworks === null）永远可建
   const quotaCreateBlocked =
     !isAdmin && state.quota !== null && state.quota.maxNetworks !== null && state.quota.usedNetworks >= state.quota.maxNetworks;
 
@@ -942,8 +915,6 @@ export function App() {
           <section className="empty-state">
             <p className="empty-title">{t('network.emptyTitle')}</p>
             <p className="empty-hint">{t('network.emptyHint')}</p>
-            {/* 空态建网 CTA（GC-10b / SPEC 5.5）：达组上限禁用并说明当前组上限
-                （含到期回退说明）；管理员与未达限用户可直接开建 */}
             <button type="button" className="btn primary" disabled={quotaCreateBlocked} onClick={handleCreateNetworkOpen}>
               + {t('network.createNew')}
             </button>

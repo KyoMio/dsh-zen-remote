@@ -62,7 +62,6 @@ function rawGet(port, urlPath, headers) {
   })
 }
 
-// ---- 1. state migration -----------------------------------------------------
 test('T13-1: a v2 state file without roles backfills role=web and is written back, version stays 2', async () => {
   const webpush = require('web-push')
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-roles-'))
@@ -93,7 +92,6 @@ test('T13-1: a v2 state file without roles backfills role=web and is written bac
   }
 })
 
-// ---- 2. desktop code vs browser claim --------------------------------------
 test('T13-2: a desktop code refuses the browser claim with role-mismatch, then the desktop claim redeems it without a cookie', async () => {
   const gen = await request(SHARED_PORT, { method: 'POST', path: '/lan-gate/pair', body: { role: 'desktop-client' } })
   const gj = JSON.parse(gen.body)
@@ -115,7 +113,6 @@ test('T13-2: a desktop code refuses the browser claim with role-mismatch, then t
   assert.strictEqual(desk.headers['set-cookie'], undefined, 'desktop claim never plants a cookie')
 })
 
-// ---- 3. web code vs desktop claim ------------------------------------------
 test('T13-3: a web code offered to the desktop claim is refused but stays live for the browser', async () => {
   const gen = await request(SHARED_PORT, { method: 'POST', path: '/lan-gate/pair', body: {} })
   const gj = JSON.parse(gen.body)
@@ -132,7 +129,6 @@ test('T13-3: a web code offered to the desktop claim is refused but stays live f
   assert.ok(cookieFrom(browser), 'web claim plants the cookie')
 })
 
-// ---- 4. mismatches are not guesses ------------------------------------------
 test('T13-4: role mismatches never count toward the lockout', async () => {
   const gen = await request(SHARED_PORT, { method: 'POST', path: '/lan-gate/pair', body: { role: 'desktop-client' } })
   const code = JSON.parse(gen.body).code
@@ -145,7 +141,6 @@ test('T13-4: role mismatches never count toward the lockout', async () => {
   assert.strictEqual(desk.status, 200, 'the right channel still redeems the untouched code')
 })
 
-// ---- 5. desktop-client admission --------------------------------------------
 test('T13-5: a desktop-client token walks the relay and nothing else', async () => {
   const { token, id } = await pairDesktop(SHARED_PORT)
   const auth = { ...REMOTE_HEADERS, authorization: 'Bearer ' + token }
@@ -173,7 +168,6 @@ test('T13-5: a desktop-client token walks the relay and nothing else', async () 
   assert.ok(cookie.body.includes('/lan-gate/pair/claim'), 'and gets the pairing wall, not a DSH page')
 })
 
-// ---- 6. web devices unchanged -----------------------------------------------
 test('T13-6: web devices keep cookie access everywhere (marked role=web) and reject bearer', async () => {
   const { cookie, id } = await pairDevice(SHARED_PORT, '网页机')
   const token = cookie.split('=')[1]
@@ -193,7 +187,6 @@ test('T13-6: web devices keep cookie access everywhere (marked role=web) and rej
   assert.strictEqual(relay.status, 200, 'the relay prefix is not gated for web devices (unchanged)')
 })
 
-// ---- 7. forged marking headers ----------------------------------------------
 test('T13-7: client-sent x-zen-remote-* is stripped; only the gateway writes the real values', async () => {
   const forged = { 'x-zen-remote-via': 'forged', 'x-zen-remote-role': 'desktop-client', 'x-zen-remote-device': 'spoof' }
 
@@ -212,7 +205,6 @@ test('T13-7: client-sent x-zen-remote-* is stripped; only the gateway writes the
   assert.strictEqual(hit.headers['x-zen-remote-device'], id, 'device id is the real one, not the forged spoof')
 })
 
-// ---- 8. websocket admission + revocation ------------------------------------
 test('T13-8: desktop-client upgrades only the relay prefix; revoking closes the live tunnel', async () => {
   const { token, id } = await pairDesktop(SHARED_PORT)
   const headers = { ...REMOTE_HEADERS, authorization: 'Bearer ' + token }
@@ -233,7 +225,6 @@ test('T13-8: desktop-client upgrades only the relay prefix; revoking closes the 
   try { up.sock.destroy() } catch (e) {}
 })
 
-// ---- 9. set-role -------------------------------------------------------------
 test('T13-9: set-role validates the value, flips the role, kills the old tunnel, and the credential switches channels', async () => {
   const { cookie, id } = await pairDevice(SHARED_PORT, '变身机')
 
@@ -256,7 +247,6 @@ test('T13-9: set-role validates the value, flips the role, kills the old tunnel,
   try { up.sock.destroy() } catch (e) {}
 })
 
-// ---- 10. admin signpost page --------------------------------------------------
 test('T13-10: /lan-gate/admin is a local-only signpost page and the admin chip is gone from proxied HTML', async () => {
   const zh = await request(SHARED_PORT, { path: '/lan-gate/admin', headers: { 'accept-language': 'zh-CN' } })
   assert.strictEqual(zh.status, 200)
@@ -275,7 +265,6 @@ test('T13-10: /lan-gate/admin is a local-only signpost page and the admin chip i
   assert.ok(!page.body.includes('href="/lan-gate/admin"'), 'proxied HTML carries no admin entry chip')
 })
 
-// ---- T13-fix 1: the relay prefix cannot be escaped by path tricks ------------
 test('T13-fix-1: dot-segment, encoded-dot and backslash paths cannot escape the relay prefix', async () => {
   const { token } = await pairDesktop(SHARED_PORT)
   const auth = { ...REMOTE_HEADERS, authorization: 'Bearer ' + token }
@@ -333,7 +322,6 @@ test('T13-fix-1d: an upstream 401 on a relay path reaches the desktop client ver
   } finally { await stop() }
 })
 
-// ---- T13-fix 3: demotion to desktop-client drops the push subscription -------
 test('T13-fix-3: set-role to desktop-client deletes the push subscription', async () => {
   const { cookie, id } = await pairDevice(SHARED_PORT, '推送机')
   const beforeSubs = JSON.parse((await request(SHARED_PORT, { path: '/lan-gate/status' })).body).pushSubscriptions
@@ -353,7 +341,6 @@ test('T13-fix-3: set-role to desktop-client deletes the push subscription', asyn
   assert.strictEqual(status.devices.find((d) => d.id === id).hasPush, false)
 })
 
-// ---- T13-fix 5: set-role on an unknown device 404s ---------------------------
 test('T13-fix-5: set-role for a nonexistent device returns 404 no-device', async () => {
   const r = await request(SHARED_PORT, { method: 'POST', path: '/lan-gate/action', body: { action: 'set-role', id: 'does-not-exist', role: 'web' } })
   assert.strictEqual(r.status, 404)
@@ -376,8 +363,6 @@ test('dual pairing codes: /lan-gate/pair mints both web code and desktopCode sim
   assert.strictEqual(web.status, 200)
   assert.ok(cookieFrom(web))
 })
-
-// ---- T59 device-name sync (merged from gateway-device-name.test.cjs) --------
 
 test('T59 gateway: desktop-client forwards carry the percent-encoded device-name header; a forged one is dropped', async () => {
   const { token } = await pairDesktop(SHARED_PORT, '书房的台式机')

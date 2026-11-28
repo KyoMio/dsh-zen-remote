@@ -217,7 +217,6 @@ test('CP4: a clean stream end while still online reopens after the backoff delay
   relay.state.streams[0].write({ type: 'end' })
   relay.state.streams[0].end()
   assert.equal(client.state, 'online')
-  // The first spin waits 1s.
   await waitFor(() => clock.pending === 1)
   clock.advance(500)
   await flushAsync()
@@ -364,7 +363,6 @@ test('CP5: a clean end of the $events leg while still online reopens after the 1
 test('CP5: a 429 on the reopened $events leg is a $zr/events ring record and the leg waits out the doubled delay', async (t) => {
   const { relay, clock, client, handle, frames } = await bootEvents(t)
 
-  // Kill the current leg cleanly; the reopen attempt draws the 429.
   relay.state.firstStreamRefusal = { status: 429, body: { ok: false, error: { code: 'too-many-streams' } } }
   relay.state.streams[0].write({ type: 'end' })
   relay.state.streams[0].end()
@@ -419,8 +417,6 @@ const {
 } = require('./helpers/intercept-harness.cjs')
 const { CLIENT_METHOD_FIELDS, OPTIONAL_CLIENT_METHOD_FIELDS, REMOTE_READ_METHODS, REMOTE_UPLINK_STREAM_METHODS, SESSION_STREAM_HOLD_ENDPOINTS, isRemoteWrite } = require('../lib/intercept.js')
 const { RelayError } = require('../lib/relay-client.js')
-
-// -- T34: offline writes, status annotations, closed sessions ------------------------
 
 test('T34: every write method is refused remote-offline while the relay is not online, and never reaches the relay', async () => {
   const gateway = new FakeTypertGateway()
@@ -645,9 +641,6 @@ test('T34: the closed registry caps at 200 entries', async () => {
   handle.uninstall()
 })
 
-
-// -- T32: the $events/result answer split ---------------------------------------------
-
 test('$events/result: a virtual eventId rides postEventResult with the ORIGINAL id and never the local gateway', async () => {
   const gateway = new FakeTypertGateway()
   const relay = createControllableRelay()
@@ -770,8 +763,6 @@ test('$events/result: a real relay failure maps onto the failure envelope with d
   handle.uninstall()
 })
 
-// -- T32-fix: orphan prompts and leg-end closes --------------------------------------
-
 test('merged $events T32-fix: a dying leg closes every prompt it showed, a remote emit never travels', async () => {
   const relay = createControllableRelay()
   const { localGate, iterator } = await openMergedEvents(relay)
@@ -851,9 +842,6 @@ test('merged $events T32-fix: a repeat waterfall within one leg is not re-shown'
   assert.deepEqual(local, LOCAL_WATERFALL, 'the duplicate never arrived between the frames')
   await iterator.return?.(undefined)
 })
-
-
-// -- T34-fix: annotation restore semantics, read-whitelist guard, offline answers ----
 
 test('T34-fix: a version mismatch survives an offline round trip (PROBE1) — the reopened baseline keeps the annotation', async () => {
   const controller = new AbortController()
@@ -945,7 +933,6 @@ test('T34-fix: every client-table method classifies read or write; the T31 write
     'workspace/archiveSession',
     'workspace/unarchiveSession',
     'workspace/insertSessionBefore',
-    // T41a mutations
     'goals/edit',
     'goals/create',
     'goals/complete',
@@ -972,7 +959,6 @@ test('T34-fix: every client-table method classifies read or write; the T31 write
     // the write side too (refused remote-offline). The interceptor's own
     // uplink wiring lands in TA-2.
     'terminal/attach',
-    // API-4: 18 forgePanel write mutations
     'forgePanel/requestWorktree',
     'forgePanel/cancelWorktree',
     'forgePanel/continueInProject',
@@ -991,9 +977,7 @@ test('T34-fix: every client-table method classifies read or write; the T31 write
     'forgePanel/markReady',
     'forgePanel/updateBranch',
     'forgePanel/merge',
-    // D23-5: sessionStatus reading mark
     'sessionStatus/mark',
-    // D23-6: forgePanel reviewStage mutation
     'forgePanel/reviewStage',
   ])
   for (const endpoint of Object.keys(CLIENT_METHOD_FIELDS)) {
@@ -1002,7 +986,6 @@ test('T34-fix: every client-table method classifies read or write; the T31 write
       `${endpoint} must be classified read or write`,
     )
   }
-  // T31's five mutations are writes — refused remote-offline while offline.
   for (const endpoint of ['session/create', 'session/fork', 'subagents/prompt', 'subagents/interruptByParent', 'subagents/interruptByUser', 'fileUploads/upload']) {
     assert.equal(isRemoteWrite(endpoint), true, endpoint)
   }
@@ -1059,7 +1042,6 @@ test('T34-fix: an offline answer to a virtual eventId is the SILENT ok plus a ri
   const ring = handle.diagnostics().recentFailures
   assert.deepEqual([ring[ring.length - 1].endpoint, ring[ring.length - 1].code], ['$events/result', 'remote-offline'], 'the refusal is recorded, not silent everywhere')
 
-  // Never handshook: the same silent ok.
   const fresh = new FakeTypertGateway()
   const freshRelay = createControllableRelay()
   const { handle: freshHandle } = install(fresh, freshRelay, { getServerId: () => undefined })
@@ -1111,9 +1093,6 @@ test('T34-fix: a session-scoped stream refused not-shared registers the closure 
   assert.deepEqual(handle.diagnostics().closedSessions, [], 'frames flowing again cleared the stale closure')
   handle.uninstall()
 })
-
-// -- CP4: stream-route offline writes, carrier-style recovery, switch guards,
-//    closed-session tombstones -----------------------------------------------------
 
 test('CP4: a WRITE stream opened while the relay is offline refuses remote-offline like the invoke route', async () => {
   const gateway = new FakeTypertGateway()
@@ -1178,7 +1157,6 @@ test('CP4 (SPEC 54): a session stream that died offline mid-flight ends CLEANLY 
   relay.transition('online')
   assert.equal(await outcome, 'ended-clean', 'the UI stream ended without any error after recovery')
 
-  // The RT retry reopens through the same wrapper and gets a fresh snapshot.
   const retried = []
   const generation2 = (async () => {
     try {
@@ -1284,8 +1262,6 @@ test('CP4-client-fix2: a session the server stopped serving keeps its group slot
   localGate.finish()
   handle.uninstall()
 })
-
-// -- CP5: the hold list, the pairing-wall verdict, the session-stream backoff ----
 
 /** Consume one session-level UI stream, classifying how it ended. */
 function consumeStream(gateway, endpoint, args) {
@@ -1457,8 +1433,6 @@ test('CP5: a waterfall the aborted $events generation already decoded never reac
   await iterator.return?.(undefined)
 })
 
-// -- T4: intercept-swr-bridge --------------------------------------------------
-
 function makeFollowSnapshot(cursor, records, extra = {}) {
   return {
     type: 'snapshot',
@@ -1492,7 +1466,6 @@ test('T4 SWR Case A (unchanged): 0ms cached open + background snapshot-sync(unch
   const handle = installIntercept({ raw: gateway, relay, getServerId: () => H_SERVER_ID, clock })
   assert.equal(typeof handle.historyCacheStats, 'function')
 
-  // 1. Cold miss: populates cache
   const gen0 = consumeStream(gateway, 'session/follow', { request: { address: { kind: 'session', sessionId: VIRTUAL_ID }, assistantStream: true } })
   await waitForStream(relay, 1)
   relay.streams[0].gate.push(makeFollowSnapshot(10, [makeFollowEvent(9), makeFollowEvent(10)], { assistantStream: { revision: 4 } }))
@@ -1501,7 +1474,6 @@ test('T4 SWR Case A (unchanged): 0ms cached open + background snapshot-sync(unch
   assert.equal(await gen0.outcome, 'ended-clean')
   assert.equal(handle.historyCacheStats().snapshotCount, 1)
 
-  // 2. Warm hit: yields cached snapshot in 0ms (before background stream pushes anything!)
   const ac = new AbortController()
   const gen1Iter = (await gateway.wireTap(
     'session/follow',
@@ -1620,7 +1592,6 @@ test('T4 SWR Case C (handoff): signal decoupling survives Gen 1 abort, Gen 2 tak
   relay.streams[0].gate.finish()
   await gen0.outcome
 
-  // Gen 1 hits cache; background returns activeAttempt snapshot (Case C)
   const gen1Ac = new AbortController()
   const gen1Iter = (await gateway.wireTap(
     'session/follow',
@@ -1645,7 +1616,6 @@ test('T4 SWR Case C (handoff): signal decoupling survives Gen 1 abort, Gen 2 tak
   assert.equal(bgSignal.aborted, false, 'Case C must decouple Gen 1 abort from parked upstream stream')
   assert.equal(handle.historyCacheStats().handoffCount, 1)
 
-  // Gen 2 opens and consumes handoff in 0ms without opening a 3rd relay stream
   const gen2Iter = (await gateway.wireTap(
     'session/follow',
     { args: { request: { address: { kind: 'session', sessionId: VIRTUAL_ID }, assistantStream: true } } },
@@ -1667,7 +1637,6 @@ test('T4 SWR Case C (handoff): signal decoupling survives Gen 1 abort, Gen 2 tak
   assert.deepEqual(g2Next.value, { type: 'assistant-stream', frame: { revision: 9, text: 'streaming' } })
   assert.equal((await gen2Iter.next()).done, true)
 
-  // Unconsumed handoff expires after 2000ms and aborts upstream
   const gen3Iter = (await gateway.wireTap(
     'session/follow',
     { args: { request: { address: { kind: 'session', sessionId: VIRTUAL_ID }, assistantStream: true } } },
@@ -1704,7 +1673,6 @@ test('T4 session/page cache + full-path invalidation (unshared, not-shared, offl
   })
   relay.invokes.length = 0 // discard proactive install-time modelCatalog probe
 
-  // 1. session/page cache hit ignores throughSeq and clones returned value
   relay.invokeValues['session/page'] = { records: [makeFollowEvent(5)], hasMore: true }
   const page1 = await gateway.rpcBridge(
     'session/page',
@@ -1726,7 +1694,6 @@ test('T4 session/page cache + full-path invalidation (unshared, not-shared, offl
   assert.equal(relay.invokes.length, 1, 'second session/page hits cache with 0 RPC')
   assert.equal(page2.value.records.length, 1, 'caller mutation did not poison cached page')
 
-  // beforeSeq > throughSeq + 1 bypasses cache
   await gateway.rpcBridge(
     'session/page',
     { args: { request: { address: { kind: 'session', sessionId: VIRTUAL_ID }, beforeSeq: 20, throughSeq: 15, maxMessages: 20, turnWindow: { minMessages: 5, minTurns: 1 } } } },
@@ -1735,7 +1702,6 @@ test('T4 session/page cache + full-path invalidation (unshared, not-shared, offl
   )
   assert.equal(relay.invokes.length, 2)
 
-  // 2. unshared mid-SWR clears session family and holds silently per T73
   const gen0 = consumeStream(gateway, 'session/follow', { request: { address: { kind: 'session', sessionId: VIRTUAL_ID } } })
   await waitForStream(relay, 1)
   relay.streams[0].gate.push(makeFollowSnapshot(10, [makeFollowEvent(10)]))
@@ -1765,7 +1731,6 @@ test('T4 session/page cache + full-path invalidation (unshared, not-shared, offl
   swrAc.abort()
   await swrDone
 
-  // 3. offline TTL clears cache after 30 min; online cancels; revoked & uninstall clear immediately
   const genA = consumeStream(gateway, 'session/follow', { request: { address: { kind: 'session', sessionId: VIRTUAL_ID } } })
   await waitForStream(relay, 3)
   relay.streams[2].gate.push(makeFollowSnapshot(10, [makeFollowEvent(10)]))
@@ -1856,7 +1821,6 @@ test('T4 Step 0 handoff enters foreground to preempt prewarm, and Case C persist
   assert.equal((await gen1Iter.next()).done, true)
   assert.equal(handle.historyCacheStats().handoffCount, 1)
 
-  // Handoff TTL expires unconsumed -> Gen 2 falls back to cache (Step 1)
   clock.advance(2000)
   assert.equal(handle.historyCacheStats().handoffCount, 0)
   const gen2FallbackIter = (await gateway.wireTap(
@@ -1873,7 +1837,6 @@ test('T4 Step 0 handoff enters foreground to preempt prewarm, and Case C persist
   relay.streams[2].gate.finish()
   await gen2FallbackIter.next()
 
-  // 2. Step 0 enterForeground preempts in-flight prewarm for another session on same server
   relay.invokeValues['session/list'] = {
     items: [
       { sessionId: LOCAL_ID, title: 'main', updatedAt: '2026-01-01T00:00:00Z' },
@@ -1904,7 +1867,6 @@ test('T4 Step 0 handoff enters foreground to preempt prewarm, and Case C persist
   const prewarmReq = snapRequests.at(-1)
   assert.equal(prewarmReq.aborted, false)
 
-  // Gen 2 enters Step 0 (handoffInitial) -> must immediately enterForeground and abort prewarm
   const gen4Iter = (await gateway.wireTap(
     'session/follow',
     { args: { request: { address: { kind: 'session', sessionId: VIRTUAL_ID }, assistantStream: true } } },

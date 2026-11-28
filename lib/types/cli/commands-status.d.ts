@@ -23,14 +23,9 @@ export type ServerRow = Record<string, unknown>;
  * information" for a status view, never a failed command.
  */
 export declare function fetchBody(run: () => Promise<CliIpcRequestResult>): Promise<ServerRow | null>;
-/** One plain JSON object, or null. */
 export declare function plainOf(value: unknown): ServerRow | null;
-/** The connection-state label: the three common states translated, the rest
- * (revoked / incompatible / unpaired) each with their own word. */
 export declare function stateLabelOf(t: CliTranslator, value: unknown): string;
-/** The fingerprint-compat half of the compat/bridge column. */
 export declare function compatLabelOf(t: CliTranslator, value: unknown): string;
-/** The bridged-plugin half: how many of the row's plugins are bridged. */
 export declare function bridgeLabelOf(t: CliTranslator, value: unknown): string;
 /** The peer gateway admission label (PG-10): the seven engine states
  * translated, an unknown value rendered as-is. Shared with the `peer`
@@ -39,7 +34,6 @@ export declare function gatewayStateLabel(t: CliTranslator, value: unknown): str
 /** The peer connection-path label: 局域网直连 / 直连 / 经网关中转 / 身份异常 /
  * 离线. Unknown values render as 离线, the engine's default verdict. */
 export declare function peerPathLabelOf(t: CliTranslator, value: unknown): string;
-/** The mount-capacity facts one `client/peer/status` body normalizes to. */
 export interface PeerCapacityFacts {
     /** The network's announced device cap INCLUDING this machine — the raw
      * `maxPeers` verbatim when it answered a finite number. NOT the mount cap. */
@@ -61,12 +55,7 @@ export interface PeerCapacityFacts {
 /** Normalize one peer status body's capacity facts. Pure, defensive: a junk
  * body yields all-unknown, never a plausible-looking guess. */
 export declare function peerCapacityOf(body: ServerRow | null): PeerCapacityFacts;
-/** The capacity terminal lines, indent included — only the core N/M mount
- * line (or explicit unknown fallback) is emitted normally; full / network-cap
- * warning notes append only when the local mount limit is reached. */
 export declare function peerCapacityLines(t: CliTranslator, body: ServerRow | null): string[];
-/** One paired-host row, the exact shape both surfaces print:
- * `[entryId] displayName  serverUrl  state  compat/bridge`. */
 export declare function serverLineText(t: CliTranslator, row: ServerRow): string;
 /** The terminal peer section (PG-10): the node's virtual-network facts —
  * node id, joined network + gateway, admission state, and one row per

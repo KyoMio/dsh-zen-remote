@@ -65,7 +65,7 @@ if (mode === 'init-fail') {
     message = String(rejected?.message ?? rejected);
     const isOriginalStorageError = /exist/i.test(message) && !/Connection terminated/i.test(message);
     assertEqual(isOriginalStorageError, true, `拒绝必须保留原始存储错误，实际: ${message}`);
-    await new Promise((resolve) => setTimeout(resolve, 300)); // 等会话状态在服务端可见
+    await new Promise((resolve) => setTimeout(resolve, 300));
     // 归还证据：服务端视角按 application_name 数失败 pool 的会话，归还后必须为 0
     const counted = await root.query('SELECT COUNT(*)::int AS n FROM pg_stat_activity WHERE application_name = $1', [APP_NAME]);
     leaked = counted.rows[0].n;
@@ -87,10 +87,8 @@ const store = await PgStore.connect(databaseUrl);
 
 if (mode === 'hang') {
   console.log('ready');
-  await new Promise(() => {}); // 受控挂起：永不 settle，由父进程 SIGKILL 收口
+  await new Promise(() => {});
 }
-
-// ---- batch 模式 ----
 
 function classifyError(reason) {
   if (reason instanceof StoreError) return reason.code;

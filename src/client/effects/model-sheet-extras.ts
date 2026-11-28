@@ -1,10 +1,7 @@
 import type { ClientContext } from '../compat/types.ts'
 
-/** Phone breakpoint — same query every phone-only effect in this plugin uses. */
 const PHONE_QUERY = '(max-width: 767px)'
 
-/** The composer bar slot: the scan root, and the anchor the synthetic dock
- * rail hangs beside (hero stage). */
 const BAR_SELECTOR = '[data-slot="conversation.composer.bar"]'
 
 /**
@@ -29,10 +26,6 @@ const EXTRAS_SELECTOR = [
   '[class$="_row"] > *:not([class$="_tools"]):not([class$="_trailing"]):not([data-mobile-nav])',
 ].join(', ')
 
-/**
- * dsh-vision-router's own mount marker. Used only to answer "is the single
- * collected control the vision toggle" — see `worthMoving`.
- */
 const VISION_SELECTOR = '[data-vision-router-mode-toggle]'
 
 /**
@@ -85,7 +78,6 @@ function worthMoving(controls: readonly Element[]): boolean {
   if (controls.length === 1) {
     const child = controls[0]
     if (child === undefined) return false
-    // "is or contains" — some plugins wrap their toggle in a positioning node.
     if (child.matches(VISION_SELECTOR) || child.querySelector(VISION_SELECTOR) !== null) return false
   }
   return true
@@ -128,12 +120,9 @@ function worthMoving(controls: readonly Element[]): boolean {
 export function installModelSheetExtras(ctx: ClientContext): void {
   ctx.effect(() => {
     const phone = window.matchMedia(PHONE_QUERY)
-    /** Parked nodes with the Comment anchoring each one's original spot. */
     let parked: Array<{ node: Element, placeholder: Comment }> = []
     let syntheticDock: HTMLElement | null = null
 
-    /** Collected controls, document order; parked ones appended so the set
-     * stays stable while they live in the strip. */
     const collect = (bar: Element): Element[] => {
       const controls = Array.from(bar.querySelectorAll(EXTRAS_SELECTOR))
       for (const { node } of parked) {
@@ -153,9 +142,6 @@ export function installModelSheetExtras(ctx: ClientContext): void {
 
     const unparkAll = (): void => {
       for (const { node, placeholder } of parked) {
-        // Re-home only while the anchor still marks the spot AND that home
-        // is on the page — when the whole composer went away, the owning
-        // React roots rebuild the slot on the next mount.
         if (placeholder.parentNode !== null && placeholder.parentNode.isConnected) {
           placeholder.parentNode.insertBefore(node, placeholder)
         }
@@ -165,9 +151,6 @@ export function installModelSheetExtras(ctx: ClientContext): void {
       parked = []
     }
 
-    /** Everything the effect owns, back to host-placed defaults: parked
-     * nodes re-homed, strip, synthetic rail and every marker gone.
-     * Idempotent — teardown and every decline path go through here. */
     const releaseAll = (): void => {
       unparkAll()
       document.querySelector('[data-mobile-nav="composer-chips"]')?.remove()
@@ -179,8 +162,6 @@ export function installModelSheetExtras(ctx: ClientContext): void {
       bar?.querySelector('[data-slot="conversation.input.right"]')?.removeAttribute(MANAGED)
     }
 
-    /** The rail the strip lives in — the host's own dock, or a synthetic
-     * stand-in while the hero composer has rendered none yet. */
     const adoptDock = (bar: Element): Element => {
       // :not([data-zen-synthetic-dock]) is load-bearing: the synthetic rail
       // is bar's SIBLING carrying the same data-slot, so an unqualified
@@ -189,10 +170,6 @@ export function installModelSheetExtras(ctx: ClientContext): void {
       const dock = bar.parentElement?.querySelector('[data-slot="conversation.input.dock"]:not([data-zen-synthetic-dock])') ?? null
       if (dock !== null) {
         if (syntheticDock !== null) {
-          // Real dock appeared: hand every parked node back before the
-          // synthetic rail (and the strip inside it) is destroyed — removing
-          // a rail full of React-owned controls would detach them from the
-          // page. sync re-parks them into the new strip right after.
           unparkAll()
           syntheticDock.remove()
           syntheticDock = null
@@ -214,8 +191,6 @@ export function installModelSheetExtras(ctx: ClientContext): void {
         strip = document.createElement('div')
         strip.setAttribute('data-mobile-nav', 'composer-chips')
         strip.setAttribute(MANAGED, '')
-        // Document-order first; CSS `order: 0` keeps it the rail's leftmost
-        // pill line among the order-0 ties.
         home.prepend(strip)
       }
       return strip
@@ -224,8 +199,6 @@ export function installModelSheetExtras(ctx: ClientContext): void {
     const sync = (): void => {
       const bar = document.querySelector(BAR_SELECTOR)
       if (bar === null) { releaseAll(); return }
-      // A parked node its own React root unmounted is dead weight; drop it
-      // and its anchor before collecting, so it neither blocks nor hides.
       parked = parked.filter(({ node, placeholder }) => {
         if (node.isConnected) return true
         placeholder.remove()
@@ -237,9 +210,6 @@ export function installModelSheetExtras(ctx: ClientContext): void {
       const home = adoptDock(bar)
       const strip = ensureStrip(home)
 
-      // Parked entries the set has outgrown (an uninstalled plugin, a
-      // re-render that moved a control into a claimed position) go home and
-      // lose their marker.
       parked = parked.filter(({ node, placeholder }) => {
         if (controls.includes(node) && node.isConnected) return true
         if (node.isConnected && placeholder.parentNode !== null && placeholder.parentNode.isConnected) {
@@ -252,8 +222,6 @@ export function installModelSheetExtras(ctx: ClientContext): void {
       for (const node of controls) {
         if (!parked.some((entry) => entry.node === node)) park(node, strip)
       }
-      // Stale markers anywhere in the bar — parked ones are in `controls`,
-      // so they survive this sweep.
       for (const node of bar.querySelectorAll(`[${EXTRA}]`)) {
         if (!controls.includes(node)) node.removeAttribute(EXTRA)
       }

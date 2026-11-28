@@ -25,32 +25,22 @@ import { hostOf } from '../config.js'
 import { createCloudflareApi, type CloudflareApi, type CloudflareTunnelSummary } from './cloudflare.js'
 import { writeTunnelTokenFile } from './cloudflared.js'
 
-/** The tunnel name the wizard mints and looks for. */
 export const TUNNEL_NAME = 'dsh-zen-remote'
 
 export interface TunnelOrchestratorOptions {
   dshHome: string
-  /** The stored Cloudflare token (token-store); absent → `no-token`. */
   readToken: () => string | undefined
-  /** The gateway's ACTUAL port (the ingress service target); may probe
-   * asynchronously (the wiring re-reads /lan-gate/status per setup). */
   gatewayPort: () => number | Promise<number>
-  /** The client factory; injectable so the tests drive the orchestration
-   * against a scripted CloudflareApi without any HTTP. Defaults to
-   * createCloudflareApi over the injected fetch. */
   apiFactory?: (token: string) => CloudflareApi
   cloudflared: {
     start: (input: { tunnelToken: string }) => Promise<{ ok: true } | { ok: false; error: string }>
-    /** 模式切换：starting the tunnel stops the managed Caddy first. */
     stopCaddy: () => void
   }
   fetchImpl?: typeof fetch
 }
 
 export interface TunnelSetupInput {
-  /** The public domain (bare hostname; may be a subdomain of the zone). */
   domain: string
-  /** Adopt this existing tunnel instead of creating one (the conflict path). */
   tunnelId?: string
 }
 
@@ -60,13 +50,10 @@ export type TunnelSetupResult =
     ok: false
     reason: 'no-token' | 'bad-domain' | 'zone-not-found' | 'tunnel-conflict' | 'dns-conflict' | 'auth' | 'network' | 'api' | 'spawn-failed'
     detail?: string
-    /** The same-name tunnels, for `tunnel-conflict`. */
     existing?: CloudflareTunnelSummary[]
-    /** The manual-install page, for `spawn-failed`. */
     installUrl?: string
   }
 
-/** CloudflareError.code → the orchestration's reason vocabulary. */
 function mapCloudflareError(error: unknown): TunnelSetupResult & { ok: false } {
   if (error !== null && typeof error === 'object' && 'code' in error) {
     const code = (error as { code?: unknown }).code
@@ -78,9 +65,6 @@ function mapCloudflareError(error: unknown): TunnelSetupResult & { ok: false } {
   return { ok: false, reason: 'api', detail: String((error as Error)?.message ?? error) }
 }
 
-/**
- * Drive the whole tunnel setup. Throws nothing — every outcome is a value.
- */
 export async function setupTunnel(options: TunnelOrchestratorOptions, input: TunnelSetupInput): Promise<TunnelSetupResult> {
   const token = options.readToken()
   if (token === undefined || token.trim() === '') return { ok: false, reason: 'no-token' }
@@ -91,7 +75,6 @@ export async function setupTunnel(options: TunnelOrchestratorOptions, input: Tun
     ? options.apiFactory(token)
     : createCloudflareApi({ token, fetchImpl: options.fetchImpl })
 
-  // Zone + account: the ancestor-chain check answers both in one verdict.
   let zoneId: string
   let accountId: string
   try {
@@ -105,9 +88,6 @@ export async function setupTunnel(options: TunnelOrchestratorOptions, input: Tun
     return mapCloudflareError(error)
   }
 
-  // Tunnel: adopt the user's choice, or create a fresh one — but a fresh
-  // create refuses when same-name tunnels already exist (the UI offers the
-  // list; the re-run carries `tunnelId`).
   let tunnelId: string
   let tunnelToken: string
   try {
@@ -128,16 +108,12 @@ export async function setupTunnel(options: TunnelOrchestratorOptions, input: Tun
 
   const gatewayPort = await options.gatewayPort()
 
-  // The ingress mapping: the public hostname serves the local gateway.
   try {
     await api.configureIngress(accountId, tunnelId, host, `http://127.0.0.1:${gatewayPort}`)
   } catch (error) {
     return mapCloudflareError(error)
   }
 
-  // DNS idempotence next (GW-fix-4/M3): an existing CNAME for this name
-  // pointing at the SAME tunnel is a no-op; pointing elsewhere is a real
-  // conflict we refuse instead of silently overwriting.
   try {
     const existing = await api.listDnsRecords(zoneId, host)
     const prior = existing.find((record) => record.name === host)
@@ -153,11 +129,8 @@ export async function setupTunnel(options: TunnelOrchestratorOptions, input: Tun
     return mapCloudflareError(error)
   }
 
-  // L1: the Cloudflare half is DONE — only now stop the managed Caddy and
-  // start the tunnel, so a failed API call leaves the old path untouched.
   options.cloudflared.stopCaddy()
 
-  // Connector secret → 0600 file → child.
   let tokenFile: string
   try {
     tokenFile = writeTunnelTokenFile(options.dshHome, tunnelToken)
@@ -171,10 +144,6 @@ export async function setupTunnel(options: TunnelOrchestratorOptions, input: Tun
   return { ok: true, tunnelId, publicUrl: `https://${host}`, tokenFile }
 }
 
-/**
- * The check-domain probe the migration card's 重新检查 drives: does any
- * ancestor of the domain name a zone on the token's accounts?
- */
 export type TunnelCheckResult =
   | { ok: true; onCloudflare: boolean; zoneId: string | null; accountId: string | null }
   | { ok: false; reason: 'no-token' | 'bad-domain' | 'auth' | 'network' | 'api'; detail?: string }

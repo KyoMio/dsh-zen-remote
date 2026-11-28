@@ -70,7 +70,6 @@ test('redactText: credentialed URLs, UNC paths, schemes, sentinels, JWTs, and in
   assert.equal(redactText('C:\\Program Files\\My App\\app.log rotated', {}), '<路径:app.log> rotated')
   assert.equal(redactText('open https://domain/x', {}), 'open https://domain/x')
 
-  // N1/N2/N3 sentinel lift-and-restore + home fold order
   assert.equal(
     redactText('ws://192.168.1.10:3080/_dsh/zen-remote/relay/v1/stream closed', {}),
     'ws://lan-ip:3080/_dsh/zen-remote/relay/v1/stream closed',
@@ -97,7 +96,6 @@ test('redactText: credentialed URLs, UNC paths, schemes, sentinels, JWTs, and in
     'dump at ~/Downloads/relay-dump.bin',
   )
 
-  // PG-2 & GC-1a zr-net:// invites
   const invite = redactText(`invite zr-net://${INVITE_HOST}:19393/${INVITE_NET_ID}#${INVITE_JOIN_KEY} shared`, {})
   assert.equal(invite, `invite zr-net://domain:19393/${INVITE_NET_ID}#<token> shared`)
   for (const leak of [INVITE_HOST, INVITE_JOIN_KEY, 'secret.example']) {
@@ -130,7 +128,6 @@ test('redactText: credentialed URLs, UNC paths, schemes, sentinels, JWTs, and in
   assert.equal(tlsLan, 'invite zr-net://lan-ip:8443/0123456789abcdef?tls=1#<token> ok')
   assert.ok(!tlsLan.includes('mykey'))
 
-  // S1 base64url JWTs + S3 bindHostShape
   const JWT_PAYLOAD = 'eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ'
   const JWT_SIG = 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'
   const jwt = redactText(`Bearer eyJhbGciOiJIUzI1NiJ9.${JWT_PAYLOAD}.${JWT_SIG}`, {})
@@ -379,7 +376,6 @@ test('D23-4: debug.ts detects both <style data-plugin> (0.2.2-rc.2+) and legacy 
     })
     try {
       const badge = created[1]
-      // Single-tap badge and advance 620ms timer to expand debug readout.
       badgeListeners.get('click')({ preventDefault() {}, stopPropagation() {} })
       t.mock.timers.tick(650)
       return badge.textContent

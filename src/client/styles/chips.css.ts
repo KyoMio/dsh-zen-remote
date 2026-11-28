@@ -1,10 +1,3 @@
-// chips — S5 (2026-08-17): the home-screen plugin-entry chips row, its
-// customize sheet, the settings gear button, and the settings/usage-stats
-// dialog portal fix. Appended LAST in index.ts (after home.css.ts) so its
-// `display` overrides win any tie against the phone shell's blanket
-// `[data-mobile-nav="frame"] > :first-child { display: none }` rule — though
-// the extra `:has()` clause already outranks it on specificity alone.
-
 export const CHIPS_CSS = `/* ---------- chips row + settings entry (S5) ---------- */
 
 @media (max-width: 767px) {

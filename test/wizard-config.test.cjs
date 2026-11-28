@@ -19,8 +19,6 @@ const load = (rel) => import(pathToFileURL(path.join(__dirname, '..', 'lib', rel
 
 const INGRESS_FIELDS = ['ingressMode', 'ingressDomain', 'ingressHttpsPort', 'ingressAcmeEmail', 'ingressPublicUrl']
 
-// --- resolveConfig: the five new fields -------------------------------------
-
 test('the ingress fields resolve with their defaults on an empty row', async () => {
   const { resolveConfig } = await load('config.js')
   const { values, sources } = resolveConfig({}, {}, {})
@@ -117,7 +115,6 @@ test('ingressDomain must be a bare hostname: no scheme, path, whitespace, braces
     assert.equal(r.values.ingressDomain, '', `ingressDomain ${JSON.stringify(String(bad).slice(0, 20))} must fall to the default`)
     assert.equal(r.sources.ingressDomain, 'default')
   }
-  // A legal file value still answers when the row wrote junk.
   const rescued = resolveConfig({ ingressDomain: 'foo{}' }, { ingressDomain: 'file.example.com' }, {})
   assert.equal(rescued.values.ingressDomain, 'file.example.com')
   assert.equal(resolveConfig({ ingressDomain: 'dsh.example.com' }, {}, {}).values.ingressDomain, 'dsh.example.com')
@@ -146,7 +143,6 @@ test('the ingress fields unwrap volatile loader references like every row field'
   assert.equal(resolved.values.ingressMode, 'external')
   assert.equal(resolved.values.ingressDomain, 'box.example.com')
   assert.equal(resolved.values.ingressAcmeEmail, 'acme@example.com')
-  // Live reads: a changed getter must change the next resolution.
   const updated = resolveConfig({ ...row, ingressMode: { get: () => 'cloudflared' } }, {}, {})
   assert.equal(updated.values.ingressMode, 'cloudflared')
 })
@@ -165,8 +161,6 @@ test('RESTART_FIELDS stays free of the ingress fields', async () => {
     assert.ok(!RESTART_FIELDS.includes(key), `${key} must not reload the row`)
   }
 })
-
-// --- projectWizardStatus -----------------------------------------------------
 
 test('the empty projection is the honest not-started state', async () => {
   const { projectWizardStatus } = await load('wizard/status.js')
@@ -224,7 +218,6 @@ test('the projection never echoes token material or file paths, whatever the run
   const status = projectWizardStatus(
     { ingressMode: 'caddy', ingressDomain: 'x.example.com', ingressHttpsPort: 443 },
     {
-      // Hostile / sloppy runtime: tokens, paths and extra fields everywhere.
       cfToken: 'supersecret-token-material',
       cfTokenPath: '/Users/x/.dsh/zen-remote-ingress/cf-api-token',
       caddyBinaryPath: '/Users/x/.dsh/zen-remote-ingress/bin/caddy',
@@ -241,7 +234,6 @@ test('the projection never echoes token material or file paths, whatever the run
   assert.ok(!json.includes('secret-path'), 'no probe URL may surface')
   assert.ok(!json.includes('/etc/hosts'), 'no probe error detail may surface')
   assert.ok(!json.includes('leak-me'), 'no verification extra may surface')
-  // The shape is exactly the whitelist: extra runtime keys contribute nothing.
   assert.deepEqual(Object.keys(status).sort(), [
     'caddyRunning', 'cfTokenConfigured', 'cloudflaredRunning', 'domain', 'gatewayActualPort',
     'httpsPort', 'lastExternalVerification', 'lastForwardedSource', 'lastHostProbe', 'mode', 'ok', 'publicUrl',

@@ -35,9 +35,7 @@ import { REMOTE_STATUS_CSS } from './remote-status-css.ts'
 import type { RemoteStatusIconProps } from './RemoteStatusIcon.tsx'
 import type { RemoteComposerBannerProps } from './RemoteComposerBanner.tsx'
 
-/** The icon component (a .tsx factory result; parameter for Node). */
 export type RemoteStatusIconComponent = (props: RemoteStatusIconProps) => ReactNode
-/** The composer banner component (a .tsx factory result; parameter for Node). */
 export type RemoteComposerBannerComponent = (props: RemoteComposerBannerProps) => ReactNode
 
 /**
@@ -52,9 +50,6 @@ interface ComposerBlocksLike {
   set(sessionId: SessionId, block: { readonly reason: string } | undefined): void
 }
 
-/** Resolve the composer-block registry at CALL time, or undefined where the
- * conversation service never arrived (compositions without a composer — or a
- * context shape without the lazy getter at all). */
 function composerBlocksOf(ctx: ClientContext): ComposerBlocksLike | undefined {
   if (typeof ctx.get !== 'function') return undefined
   const conversation = ctx.get('conversation') as { blocks?: ComposerBlocksLike } | undefined
@@ -96,9 +91,6 @@ export function registerRemoteStatusUi(
     locale: NS,
     inject: (sessionId: SessionId) => ({
       status: getRemoteStatusStore(),
-      // Raise/clear THIS session's composer block (undefined clears — the
-      // contract's own clear method; `forget` would drop the store
-      // entirely and is the host's teardown verb, not ours).
       setComposerBlock: (reason: string | undefined) => {
         composerBlocksOf(ctx)?.set(sessionId, reason === undefined ? undefined : { reason })
       },

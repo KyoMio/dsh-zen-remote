@@ -139,8 +139,6 @@ const install = (connection, relay, overrides = {}) =>
     ...overrides,
   })
 
-// ---- the shape gate (structural only since T51-fix) -----------------------
-
 test('shape: only the structural facts refuse; entry findings are notes', () => {
   const refusedObject = checkFetchRouteShape('nope')
   assert.equal(refusedObject.ok, false)
@@ -148,7 +146,6 @@ test('shape: only the structural facts refuse; entry findings are notes', () => 
   assert.equal(refusedMap.ok, false)
   assert.ok(refusedMap.reasons.some((r) => r.includes('not a Map')))
 
-  // Both entries present and correct: attachable notes.
   const full = checkFetchRouteShape(fakeConnection())
   assert.equal(full.ok, true)
   assert.ok(full.notes.some((n) => n.startsWith('upload: present and attachable')))
@@ -165,8 +162,6 @@ test('shape: only the structural facts refuse; entry findings are notes', () => 
   assert.equal(misshaped.ok, true)
   assert.ok(misshaped.notes.some((n) => n.includes('misshaped') && n.includes('streaming')))
 })
-
-// ---- the upload wrap ------------------------------------------------------
 
 test('wrap: a virtual id forwards the original id, the name and the exact bytes; the answer is reconstructed', async () => {
   const connection = fakeConnection()
@@ -270,7 +265,6 @@ test('wrap (T51-fix): a DECLARED body past the relay cap is refused locally — 
     assert.equal(handle.diagnostics().uploadRefused, 1)
   } finally { handle.uninstall() }
 
-  // English mode renders English error message
   const enHandle = install(connection, relay, { lang: 'en' })
   try {
     const request = new Request(`http://127.0.0.1:19387${FILE_UPLOAD_PATH}?sessionId=${encodeURIComponent(toVirtual(SERVER_ID, LOCAL_ID))}&name=huge.bin`, {
@@ -332,12 +326,9 @@ test('wrap (T5x): a MID-UPLOAD transport death answers the interrupted envelope,
       ok: false,
       error: { code: 'upload-interrupted', message: '上传中断，文件可能超过远程上传上限（500 MiB）或网络不稳定', details: {} },
     })
-    // The diagnostics ring keeps the relay's own code.
     assert.deepEqual(handle.diagnostics().recentFailures.map((r) => r.code), ['offline'])
   } finally { handle.uninstall() }
 })
-
-// ---- the export wrap ------------------------------------------------------
 
 test('export: a virtual id is refused 403 without reaching the local route; a local id passes', async () => {
   const connection = fakeConnection()
@@ -357,8 +348,6 @@ test('export: a virtual id is refused 403 without reaching the local route; a lo
     assert.equal(connection.seen.export.length, 1, 'the local export answered')
   } finally { handle.uninstall() }
 })
-
-// ---- the per-route attach (T51-fix) ---------------------------------------
 
 test('attach: a route registered LATE is picked up by the retry and wrapped', async () => {
   const connection = fakeConnection({ upload: null, export: null })
@@ -394,7 +383,6 @@ test('attach: a route registered LATE is picked up by the retry and wrapped', as
     assert.equal(diagnostics.uploadPending, false)
     assert.equal(diagnostics.exportPending, false)
 
-    // And the attached wrappers really serve: a virtual upload forwards.
     const response = await connection.fetchRoutes.get(FILE_UPLOAD_PATH).fetch(uploadRequest(toVirtual(SERVER_ID, LOCAL_ID)))
     assert.deepEqual(JSON.parse(await response.text()), RECEIPT)
     assert.equal(relay.calls.length, 1)
@@ -477,8 +465,6 @@ test('attach (T5x): a refused route does not keep the retry spinning — the pro
     assert.equal(counting.gets[SESSION_EXPORT_PATH], 2, `the attached export route was probed at install only, not retried (${counting.gets[SESSION_EXPORT_PATH]})`)
   } finally { handle.uninstall() }
 })
-
-// ---- uninstall + diagnostics ---------------------------------------------
 
 test('uninstall: entries are restored only while they hold OUR wrapper; a chained-over wrap goes inert', async () => {
   const connection = fakeConnection()
@@ -567,8 +553,6 @@ test('the cap the local pre-refusal quotes is the relay module cap', () => {
   assert.equal(MAX_UPLOAD_BYTES, 500 * 1024 * 1024, 'the message and the gate must move together')
 })
 
-// ---- the fallback install judgment (BU-1) ---------------------------------
-
 test('fallback (BU-1): shouldFallbackInstall truth table — only the untouched-and-served row fires', () => {
   // injectSeen x handleSet x refused x servicesPresent: exactly one row may
   // fire — the RD-6 shape (inject silently PENDING, nothing installed, no
@@ -621,7 +605,6 @@ test('fallback (BU-1): after a fallback install a later inject trigger stands do
       'the guard the inject callback runs before installing',
     )
     assert.equal(connection.fetchRoutes.get(FILE_UPLOAD_PATH).fetch, wrappedAfterFallback)
-    // One upload through the wrap: forwarded once, counted once.
     const response = await entry.fetch(uploadRequest(toVirtual(SERVER_ID, LOCAL_ID)))
     assert.deepEqual(JSON.parse(await response.text()), RECEIPT)
     assert.equal(relay.calls.length, 1)
@@ -646,8 +629,6 @@ test('fallback (BU-1): a refusal recorded by the primary path keeps every fallba
     assert.equal(connection.fetchRoutes.get(SESSION_EXPORT_PATH).fetch.name, 'wrappedExport', 'the single export wrapper from this install')
   } finally { handle.uninstall() }
 })
-
-// ---- MS-4: per-serverId upload routing (getRelayForServer) -----------------
 
 const SERVER_A = 'aaaa1111'
 const SERVER_B = 'bbbb2222'
@@ -705,7 +686,6 @@ test('MS-4: a server the pool does not hold answers remote-mismatch; a held-but-
       assert.equal(response.status, 200)
       assert.deepEqual(await response.json(), { ok: false, error: { code: 'remote-mismatch', message: '此远程会话属于其他主服务端', details: {} } }, serverId)
     }
-    // In the pool but not online.
     const offline = await entry.fetch(uploadRequest(toVirtual(SERVER_A, LOCAL_ID)))
     assert.deepEqual(await offline.json(), { ok: false, error: { code: 'remote-offline', message: '服务端离线，远程会话暂时无法上传文件', details: {} } })
     assert.equal(relayA.calls.length, 0)
@@ -724,8 +704,6 @@ test('MS-4: a local session id still reaches the local route untouched in pool m
     assert.equal(relayA.calls.length, 0)
   } finally { handle.uninstall() }
 })
-
-// ---- P55-2: the /api/file media wrap --------------------------------------
 
 /** A bytes answer shaped the way the relay channel carries it: the server
  * marks readBytes's Uint8Array as `{ $zr-u8: base64 }` (invoke-binary.ts). */
@@ -977,7 +955,6 @@ test('file (P55-2): without a resolver the media route is never probed, wrapped 
     assert.equal(counting.gets[FILE_UPLOAD_PATH], 2)
     assert.equal(counting.gets[SESSION_EXPORT_PATH], 2)
     assert.equal(counting.gets[FILE_MEDIA_PATH], undefined, 'no probe ever touched the media route')
-    // And the unwrapped route serves directly.
     const response = await counting.get(FILE_MEDIA_PATH).fetch(fileRequest('/srv/work/chart.png'))
     assert.equal(await response.text(), 'local-file')
   } finally { handle.uninstall() }

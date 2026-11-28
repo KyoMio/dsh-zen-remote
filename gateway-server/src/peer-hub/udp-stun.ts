@@ -1,23 +1,13 @@
 // 双 UDP 端口轻量 STUN 与打洞协调（PG-5）。
-//
 // 绑定主端口（默认与 HTTP 同号的 19393/udp）与可选辅助端口（默认 19394/udp，
 // 传 0 跳过）。节点发来签过名的 JSON 探测包，网关校验自证明签名（防伪造
 // 反射更新）后「原路回包」它的反射地址；同一 (networkId, nodeId) 在短窗口内
 // 先后命中主、辅两个端口时按端口映射行为分类 NAT：
-//
 //   两次反射 (ip, port) 完全一致            → 'cone'（与节点上报 lanEndpoints
 //                                             完全一致则为 'public'——地址不
 //                                             经 NAT，探测只是自我确认）
 //   反射 ip 一致而 port 不同（或 ip 也变）  → 'symmetric'（每目标新映射，
 //                                             打洞命中率极低，走中继为主）
-//
-// PC-02：主口观察是路由反射端点的唯一事实来源——主口回包即发布端点，不必等
-// 辅口配对（未配对时 natType='unknown'，辅口稍后返回再补充分类且端点仍取主口
-// 观察）；只辅助口可达只记槽位等主口，绝不冒充主口端点。分类只来自**当前
-// 新鲜**的主辅配对：两端口观察同代（同一连接准入 token）且都在 windowMs 内
-// 才判定；过窗后的仅主口观察诚实降级 unknown——不与签名时间戳容忍窗口
-// （timestampWindowMs）耦合，不设跨窗口的分类缓存。
-//
 // 判定结果经 onNatDetected 回调交给 ws-hub（更新内存端点与 natType、排入
 // 遥测刷盘、推控制台 SSE）。解析失败的包静默丢弃——UDP 上垃圾是常态。
 import { createSocket } from 'node:dgram';
@@ -248,7 +238,6 @@ export class UdpStunService {
         serverPortRole: role,
       });
     } catch {
-      /* 观察方故障不影响 UDP 服务 */
     }
   }
 

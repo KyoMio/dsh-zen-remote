@@ -1,29 +1,6 @@
-/**
- * Wizard UI pure logic (GW-10): route constants, wire types, the step
- * state machine, form validation and the derived lights — everything the
- * React components need that a test can drive without a DOM. Mirrors of
- * the host half's shapes (src/wizard/routes.ts / verify.ts /
- * proxy-snippets.ts) live HERE because the browser bundle cannot import
- * those modules (they transitively import node builtins through
- * config.ts); the check script cross-checks the snippet templates against
- * the host's so the two cannot drift.
- *
- * Validation mirrors src/config.ts's `hostOf` for the same reason — the
- * row layer applies the same rule when the fields land there, so a client
- * that accepts something the resolver would silently drop would only set
- * the user up for a mystery.
- *
- * MS-6 adds the paired-pool overview pieces: the pool count is a first-class
- * "configured" signal (MS-5 pairs straight into the pool store, not the
- * row), and {@link deriveClientOverviewSummary} derives the overview card's
- * counters and its two lights (connection health / pool fill) off the
- * `client/status` pool list.
- */
-
 import { MAX_PAIRED_SERVERS } from './settings-form.ts'
 import type { ClientServerView, PeerSyncReadinessView } from './settings-form.ts'
 
-/** Wizard route constants — mirror of src/wizard/routes.ts. */
 export const WIZARD_STATUS_ROUTE = '/_dsh/zen-remote/admin/wizard/status'
 export const WIZARD_VERIFY_ROUTE = '/_dsh/zen-remote/admin/wizard/verify'
 export const WIZARD_CF_TOKEN_ROUTE = '/_dsh/zen-remote/admin/wizard/cf-token'
@@ -36,10 +13,8 @@ export const WIZARD_TUNNEL_SETUP_ROUTE = '/_dsh/zen-remote/admin/wizard/tunnel/s
 export const WIZARD_TUNNEL_STOP_ROUTE = '/_dsh/zen-remote/admin/wizard/tunnel/stop'
 export const WIZARD_TUNNEL_STATUS_ROUTE = '/_dsh/zen-remote/admin/wizard/tunnel/status'
 
-/** Wire mirror of src/wizard/routes.ts's CaddyProcessState. */
 export type CaddyState = 'running' | 'stopped' | 'never-started'
 
-/** Wire mirror of src/wizard/tunnel-orchestrator.ts's results. */
 export interface TunnelExisting {
   id: string
   name: string
@@ -54,7 +29,6 @@ export type TunnelCheckWire =
   | { ok: true; onCloudflare: boolean; zoneId: string | null }
   | { ok: false; reason: string; detail?: string }
 
-/** The tunnel setup failure's locale key (plus params). Pure. */
 export function tunnelFailureCopy(reason: string, detail?: string): { key: string; params: Record<string, string> } {
   switch (reason) {
     case 'tunnel-conflict':
@@ -78,7 +52,6 @@ export function tunnelFailureCopy(reason: string, detail?: string): { key: strin
   }
 }
 
-/** The domain check's copy (the migration card's re-check). Pure. */
 export function tunnelCheckCopy(result: TunnelCheckWire): { key: string; tone: 'ok' | 'error' } {
   if (result.ok) {
     return result.onCloudflare
@@ -88,7 +61,6 @@ export function tunnelCheckCopy(result: TunnelCheckWire): { key: string; tone: '
   return { key: 'wizard.check.failed', tone: 'error' }
 }
 
-/** Wire mirror of src/wizard/status.ts's WizardStatus. */
 export interface WizardStatusBody {
   ok: true
   mode: 'off' | 'caddy' | 'external' | 'cloudflared'
@@ -106,7 +78,6 @@ export interface WizardStatusBody {
   lastForwardedSource: { ip: string; at: number } | null
 }
 
-/** Wire mirror of src/wizard/verify.ts's poll result. */
 export type WizardVerifyPoll =
   | { result: 'not-started' }
   | { result: 'stale' }
@@ -115,16 +86,10 @@ export type WizardVerifyPoll =
   | { result: 'cookie-insecure'; deviceId: string }
   | { result: 'pass'; deviceId: string; at: number }
 
-/** Wire mirror of src/wizard/verify.ts's start result. */
 export type WizardVerifyStart =
   | { ok: true; pairingCode: string; publicUrl: string; expiresAt: number }
   | { ok: false; reason: 'no-public-url' | 'bad-public-url' | 'runtime-not-ready' | 'gateway-unreachable' | 'probe-failed' | 'pair-refused'; detail?: unknown }
 
-// --- the step state machine ----------------------------------------------------
-
-/** The deployment role the unified wizard configures: server (`host`),
- * desktop sub-client (`client`) or peer node (`peer`, PG-9 — joins a device
- * network for two-way session access while keeping the phone-PWA half). */
 export type WizardRole = 'host' | 'client' | 'peer'
 
 /**
@@ -140,13 +105,10 @@ export function targetHostSaveRole(keepPeerRole: boolean): 'host' | 'peer' {
   return keepPeerRole ? 'peer' : 'host'
 }
 
-/** The three wizard steps: pick a path, fill its form, verify end to end. */
 export type WizardStep = 'pick' | 'configure' | 'verify'
 
-/** The four server-ingress paths (the three public ones plus LAN-only `'lan'`). */
 export type WizardPath = 'caddy' | 'external' | 'cloudflared' | 'lan'
 
-/** Where the wizard opens: a configured ingress jumps straight to verify. */
 export function initialStep(status: WizardStatusBody | undefined): WizardStep {
   return status !== undefined && status.mode !== 'off' ? 'verify' : 'pick'
 }
@@ -169,9 +131,6 @@ export function isWizardConfigured(input: {
   clientServerUrl: string
   clientState: string | undefined
   pairedServerCount?: number
-  /** PG-9: the peer engine reports a joined network. True answers
-   * configured no matter what the host/client signals say (a peer row has
-   * neither a wizard ingress nor paired servers, yet its overview renders). */
   peerConfigured?: boolean
 }): boolean {
   if (input.peerConfigured === true) return true
@@ -221,33 +180,26 @@ export function upstreamPortOf(status: WizardStatusBody | undefined): number {
     : 3088
 }
 
-/** The step AFTER pick, given the user's path choice. */
 export function stepAfterPick(): WizardStep {
   return 'configure'
 }
 
-/** Hostname shape (mirror of src/config.ts hostOf): bare letters/digits/
- * dots/inner hyphens, labels ≤ 63, total ≤ 253, no scheme/path/port/
- * whitespace. IP literals pass. */
 const HOSTNAME_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/
 
 export function isValidHostname(value: string): boolean {
   return value.length <= 253 && HOSTNAME_PATTERN.test(value)
 }
 
-/** Port strings: [1, 65535]. */
 export function isValidPort(value: string): boolean {
   if (!/^\d+$/.test(value)) return false
   const parsed = Number(value)
   return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535
 }
 
-/** The public origin a verified domain+port answers on (443 hides the port). */
 export function publicUrlFrom(domain: string, httpsPort: number): string {
   return httpsPort === 443 ? `https://${domain}` : `https://${domain}:${httpsPort}`
 }
 
-/** Which configure form is complete enough to advance. */
 export function configureReadiness(
   path: WizardPath,
   form: { domain: string; httpsPort: string; cfToken: string; serverUrl: string },
@@ -288,20 +240,14 @@ export function configureReadiness(
   return { ok: true, publicUrl: publicUrlFrom(form.domain.trim(), port), httpsPort: port }
 }
 
-// --- the verification lights -----------------------------------------------------
-
 export type LightState = 'pass' | 'pending' | 'fail'
 
 export interface WizardLights {
-  /** The gateway child answers on this machine. */
   gateway: LightState
-  /** The public URL walks back to this gateway. */
   publicUrl: LightState
-  /** A phone actually paired through it. */
   pairing: LightState
 }
 
-/** Pending-but-started states the lights stay amber on. */
 const VERIFY_PENDING_RESULTS: ReadonlySet<string> = new Set(['not-started', 'pending', 'stale', 'code-expired'])
 
 /**
@@ -331,11 +277,8 @@ export function deriveWizardLights(input: {
 }
 
 export interface ClientWizardLights {
-  /** Whether a desktop-client token is saved on this machine. */
   credential: LightState
-  /** Whether the client can reach and authenticate with the server. */
   connection: LightState
-  /** Whether the session-sync and plugin-bridge interceptors are active. */
   sync: LightState
 }
 
@@ -356,18 +299,9 @@ const CLIENT_FAIL_STATES: ReadonlySet<string> = new Set([
  */
 const CLIENT_DEAD_STATES: ReadonlySet<string> = new Set(['revoked', 'incompatible', 'invalid-url'])
 
-/** The overview card's derived counters and lights (MS-6): the 第 3 格
- * 「连接状态」 shows `M / N 台在线` with {@link WizardOverviewSummary.connectionLight}
- * summarizing the pool's health, and the 第 4 格 「已配对服务端」 shows
- * `已配对 N / maxServers 台` with {@link WizardOverviewSummary.serversLight}
- * turning red exactly at the cap. Input is the DERIVED pool list
- * ({@link ClientServerView} — the view vocabulary's state words), in pairing
- * order; order never matters to the counts. */
 export interface WizardOverviewSummary {
   totalCount: number
   onlineCount: number
-  /** Everything that is neither connected nor revoked (unreachable,
-   * unexpected, incompatible, invalid-url, …). */
   offlineCount: number
   revokedCount: number
   maxServers: number
@@ -376,15 +310,6 @@ export interface WizardOverviewSummary {
   serversLight: LightState
 }
 
-/**
- * Derive the sub-client overview summary off one derived pool list: green
- * only when EVERY paired server is connected; red when any server is in a
- * state that will not recover on its own (revoked / incompatible /
- * invalid-url) or when the pool is FULL — the cap is a servers fact, so a
- * full pool of healthy connections still shows a red servers light while its
- * connection light stays green; amber for the rest (nothing paired yet, or
- * servers the retry ladder is still working on).
- */
 export function deriveClientOverviewSummary(
   servers: readonly ClientServerView[],
   maxServers: number = MAX_PAIRED_SERVERS,
@@ -409,10 +334,6 @@ export function deriveClientOverviewSummary(
   return { totalCount, onlineCount, offlineCount, revokedCount, maxServers, limitReached, connectionLight, serversLight }
 }
 
-/**
- * Derive the three status lights for the desktop sub-client verification
- * step (`role === 'client'`).
- */
 export function deriveClientWizardLights(input: {
   tokenConfigured: boolean
   clientState: string | undefined
@@ -427,17 +348,6 @@ export function deriveClientWizardLights(input: {
   }
 }
 
-/**
- * The wizard step-3's three lights for ONE selected paired server (MS-8):
- * the credential is green by the row's own existence (the token lives in the
- * pool store, never in the row) and red only when the server refused it
- * (`revoked`); the connection follows the same fail-set the global lights
- * use (an offline server mid-retry is red here too — the step is staring at
- * THAT one server, not the pool); sync is green on a connected row whose
- * interface groups all match, red on a compat mismatch, amber otherwise.
- * `undefined` (nothing paired, or nothing selected yet) keeps all three
- * amber.
- */
 export function deriveClientServerLights(server: ClientServerView | undefined): ClientWizardLights {
   if (server === undefined) return { credential: 'pending', connection: 'pending', sync: 'pending' }
   const connected = server.state === 'connected'
@@ -448,72 +358,34 @@ export function deriveClientServerLights(server: ClientServerView | undefined): 
   }
 }
 
-// --- the peer node's pieces (PG-9) -----------------------------------------------
-
-/**
- * One network device's connection path, in the VIEW vocabulary the peer
- * status route answers: the three usable paths (`lan` 局域网直连 / `p2p`
- * 直连 / `relay` 经网关中转), a locally blocked identity (`mismatch` — the
- * device's public key moved under the same node id) and `offline` (not
- * connected right now, or locally ignored).
- */
 export type PeerDevicePath = 'lan' | 'p2p' | 'relay' | 'mismatch' | 'offline'
 
-/** One row of the peer status body's `peers` (PG-9). */
 export interface PeerDeviceView {
   nodeId: string
   name: string
   mounted: boolean
   path: PeerDevicePath
-  /** Round-trip time of the current path in ms; `null` when not connected. */
   rttMs: number | null
 }
 
-/**
- * The peer/status body's mount-capacity facts, verbatim from the
- * `derivePeerStatusView` view's PC-11a fields (the wizard and the settings
- * section both hand these over). Any field left out — or `undefined` — means
- * that fact is UNKNOWN downstream; nothing here guesses a default. Two
- * vocabularies that must never be conflated: `maxPeers` is the RAW network
- * device cap INCLUDING this machine, while `maxServers` is this machine's
- * EFFECTIVE remote-mount cap, and `mountedCount` counts this machine's
- * mounted remotes — never the discovered rows (`peers.length`) and never
- * the network's occupied seats.
- */
 export interface PeerCapacityFacts {
-  /** This machine's effective remote-mount cap (undefined = unknown). */
   maxServers?: number | undefined
-  /** This machine's actually mounted remotes (undefined = unknown). */
   mountedCount?: number | undefined
-  /** `mountedCount >= maxServers` once BOTH are known; undefined otherwise. */
   limitReached?: boolean | undefined
-  /** The network's raw device cap including this node (undefined = unknown). */
   maxPeers?: number | undefined
 }
 
-/** The peer node's overview counters and two lights (PG-9): the 第 3 格
- * 「直连 / 中转连接」 summarizes the usable paths, the 第 4 格 「网内设备」
- * shows 本机已挂载 N / M 台远端设备 with {@link PeerOverviewSummary.devicesLight}
- * turning red exactly at the LOCAL mount cap (满额, PC-11a's tri-state) or
- * on a locally blocked identity — amber while the capacity facts are unknown
- * (an old body), never green on a guess. */
 export interface PeerOverviewSummary {
   totalCount: number
-  /** `lan` + `p2p` — the devices whose sessions flow without the gateway. */
   directCount: number
-  /** `relay` — reachable, but every frame rides the gateway. */
   relayCount: number
-  /** Locally blocked identities awaiting the 信任新身份 decision. */
   mismatchCount: number
   offlineCount: number
   /** PC-11a: this machine's mounted remotes, verbatim from the body — NOT
    * the discovered count and never derived from the rows here (unknown
    * stays unknown). */
   mountedCount: number | undefined
-  /** PC-11a: this machine's effective mount cap (undefined = unknown). */
   maxServers: number | undefined
-  /** The network's raw device cap including this node (undefined =
-   * unknown). Annotation-only: the mount display never divides by it. */
   maxPeers: number | undefined
   /** PC-11a tri-state: `true` at (or over) the local mount cap — an
    * over-cap stock after a downscale stays `true` with the count shown
@@ -524,19 +396,6 @@ export interface PeerOverviewSummary {
   devicesLight: LightState
 }
 
-/**
- * Derive the peer overview summary off the status route's device rows
- * ({@link PeerDeviceView}) and the body's capacity facts
- * ({@link PeerCapacityFacts}): the connection light is green when every
- * device is on a usable path, red the moment one locally blocked identity
- * waits for a trust decision, amber otherwise (empty network, all offline);
- * the device light follows the LOCAL mount cap — red exactly when
- * `limitReached` is true, amber while it is unknown — and shares the
- * mismatch red. The capacity facts pass through verbatim; when the flag is
- * missing but both counts are known it is re-derived by the PC-11a
- * definition (`mountedCount >= maxServers`), so a caller that carries the
- * raw numbers cannot disagree with the route's own verdict.
- */
 export function derivePeerOverviewSummary(
   peers: readonly PeerDeviceView[],
   capacity: PeerCapacityFacts = {},
@@ -598,8 +457,6 @@ export type PeerDiscoveryCopyKey =
   | 'wizard.peer.syncGatewayHold'
   | 'wizard.peer.notJoined'
 
-/** The third peer wizard light's verdict (PS-3a): the light word plus the
- * locale key (and its params) the rendered state line reads from. */
 export interface PeerDiscoveryLightView {
   light: LightState
   copyKey: PeerDiscoveryCopyKey
@@ -667,7 +524,6 @@ export function derivePeerDiscoveryLight(input: {
   }
 }
 
-/** The peer node's three wizard lights (PG-9 + PS-3a). */
 export interface PeerWizardLights {
   identity: LightState
   admission: LightState
@@ -678,14 +534,6 @@ export interface PeerWizardLights {
  * repair before they come back — red, never amber. */
 const PEER_ADMISSION_DEAD_STATES: ReadonlySet<string> = new Set(['mismatch', 'revoked', 'paused', 'identity-error'])
 
-/**
- * Derive the peer node's three lights off the peer status facts: identity is
- * green once the engine reports a node id (red on `identity-error`, amber
- * otherwise while the engine is not wired); admission maps the gateway state
- * (green `authorized`, amber `pending-approval` / `connecting` / `offline` /
- * unconfigured, red `mismatch` / `revoked` / `paused` / `identity-error`);
- * discovery follows {@link derivePeerDiscoveryLight}.
- */
 export function derivePeerWizardLights(input: {
   identityReady: boolean
   gatewayState: string
@@ -712,20 +560,12 @@ export function derivePeerWizardLights(input: {
   }
 }
 
-// --- the advanced split-fill error type (assembled on backend in PS-4a) ---------
-
 export type PeerAdvancedJoinError = 'bad-adv-gateway' | 'bad-adv-network-id' | 'bad-adv-join-key'
 
-/** Pairing-code countdown, whole seconds, never negative. */
 export function pairingSecondsLeft(expiresAt: number, now: number): number {
   return Math.max(0, Math.ceil((expiresAt - now) / 1000))
 }
 
-/**
- * The managed-Caddy start-failure copy: maps the wire error code to a
- * locale key (+params / manual-install link). Pure — the check script pins
- * every mapping.
- */
 export function caddyFailureCopy(
   error: string,
   detail?: string,
@@ -747,8 +587,6 @@ export function caddyFailureCopy(
   }
 }
 
-// --- the reverse-proxy snippet templates (mirror of proxy-snippets.ts) -----------
-
 export interface SnippetInput {
   domain: string
   upstreamHost: string
@@ -756,7 +594,6 @@ export interface SnippetInput {
   lang?: 'zh' | 'en' | undefined
 }
 
-/** Same grammar the row layer and the host half enforce. */
 function valid(input: SnippetInput): { domain: string; upstream: string; port: number } | null {
   if (!isValidHostname(input.domain)) return null
   if (!isValidHostname(input.upstreamHost)) return null
@@ -806,7 +643,6 @@ export function caddySnippetText(input: SnippetInput): string | null {
   return `${parts.domain} {\n    reverse_proxy ${parts.upstream}:${parts.port}\n}\n`
 }
 
-/** The Lucky steps (mirror of proxy-snippets.ts luckySteps). */
 export function luckyStepTexts(input: SnippetInput): string[] | null {
   const parts = valid(input)
   if (parts === null) return null
@@ -824,6 +660,5 @@ export function luckyStepTexts(input: SnippetInput): string[] | null {
   ]
 }
 
-/** The snippet kinds the reverse-proxy card tabs over, in tab order. */
 export const SNIPPET_KINDS = ['nginx', 'caddy', 'lucky'] as const
 export type SnippetKind = (typeof SNIPPET_KINDS)[number]

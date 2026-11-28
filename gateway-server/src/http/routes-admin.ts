@@ -84,13 +84,12 @@ function requireIntField(body: Record<string, unknown>, key: string): number {
 }
 
 /**
- * 与 routes-networks.ts 的同名函数逐字对齐的内网/回环主机判定（GC-6a）：
- * 该文件未导出、而任务单只放开 5 个文件，故此处持有一份副本；改动判定规则必须两处同步。
+ * 内网/回环主机判定（GC-6a）：与 routes-networks.ts 保持逐字一致，改动判定规则必须两处同步。
  */
 function isLoopbackOrPrivateHostname(hostname: string): boolean {
   const h = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1).toLowerCase() : hostname.toLowerCase();
   if (h === 'localhost' || h === '::1') return true;
-  if (h.endsWith('.local') || h.endsWith('.lan')) return true; // mDNS 名 / 家用路由后缀
+  if (h.endsWith('.local') || h.endsWith('.lan')) return true;
   const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
   if (v4 !== null) {
     const a = Number(v4[1]);
@@ -122,8 +121,6 @@ async function groupRowWithCount(ctx: RouteContext, group: UserGroupRecord): Pro
   return { ...group, userCount: counts.get(group.id) ?? 0 };
 }
 
-// ---------------------------------------------------------------- 系统设置（GC-6b 扩展视图）
-
 /**
  * GET/PATCH /admin/settings 共用的脱敏视图。绝对红线：响应 JSON 严禁出现
  * password / smtpConfigEnc 密文 / adminApiKeyHash 原文或密文——密码只给
@@ -143,11 +140,9 @@ async function buildSettingsView(ctx: RouteContext): Promise<Record<string, unkn
     autoUpdateEnabled: ext.autoUpdateEnabled,
     forceRelay: ext.forceRelay,
     advancedTuning: parseStoredAdvancedTuning(ext.advancedTuningJson),
-    // 当前 is_default 组的 id；无默认组行时兜底内置 id（正常初始化流程不会发生）
     defaultGroupId: groups.find((g) => g.isDefault)?.id ?? DEFAULT_GROUP_ID,
     smtp: {
       configured: isSmtpConfigured(smtp),
-      // 未配置时给一份空草稿形态（host/port 明显为空值），控制台可直接渲染表单
       host: smtp?.host ?? '',
       port: smtp?.port ?? 0,
       security: smtp?.security ?? 'starttls',
@@ -351,7 +346,7 @@ async function handlePatchSettings(ctx: RouteContext): Promise<void> {
   if (body['smtp'] !== undefined) {
     smtpProvided = true;
     if (body['smtp'] === null) {
-      extPatch.smtpConfigEnc = null; // 显式清空发信配置
+      extPatch.smtpConfigEnc = null;
     } else {
       extPatch.smtpConfigEnc = encodeSmtpConfig(
         parseSmtpSettingsPatch(body['smtp'], savedSmtp?.password),
@@ -359,8 +354,6 @@ async function handlePatchSettings(ctx: RouteContext): Promise<void> {
       );
     }
   }
-  // 空体或一个已知键都没有 → 400（读取走 GET，不再支持「空补丁读当前值」；
-  // defaultGroupId 也是已知键，只改它时继续走组存在性校验 → 404）
   const hasDefaultGroupId = body['defaultGroupId'] !== undefined;
   if (Object.keys(extPatch).length === 0 && !hasDefaultGroupId) {
     throw new ApiError(400, 'INVALID_REQUEST', 'at least one known setting field is required');
@@ -403,8 +396,6 @@ async function handlePatchSettings(ctx: RouteContext): Promise<void> {
   }
   sendOk(ctx.res, await buildSettingsView(ctx));
 }
-
-// ---------------------------------------------------------------- 只读运行态与安全告警（GC-6a）
 
 async function handleGetRuntime(ctx: RouteContext): Promise<void> {
   await requireAdmin(ctx);
@@ -504,8 +495,6 @@ async function handleGetRuntime(ctx: RouteContext): Promise<void> {
   });
 }
 
-// ---------------------------------------------------------------- SMTP 测试发信（GC-6a）
-
 /**
  * 解析请求里的 SMTP 草稿。password 省略或空串时回填库中已保存配置的密码
  * （前端脱敏回显拿不到密码原文，管理员只改 host/port 时不必重输密码）。
@@ -551,7 +540,6 @@ function parseSmtpDraft(value: unknown, savedPassword: string | undefined): Stor
 async function handleSmtpTest(ctx: RouteContext): Promise<void> {
   await requireAdmin(ctx);
   const body = await readJsonObjectBody(ctx.req);
-  // `toEmail` 主字段，兼容 `to` 别名
   const rawTo = body['toEmail'] ?? body['to'];
   if (typeof rawTo !== 'string' || !isValidEmail(rawTo.trim())) {
     throw new ApiError(400, 'INVALID_REQUEST', 'a valid toEmail is required');
@@ -583,8 +571,6 @@ async function handleSmtpTest(ctx: RouteContext): Promise<void> {
   sendOk(ctx.res, { sent: true });
 }
 
-// ---------------------------------------------------------------- Admin API Key（GC-6a）
-
 async function handleCreateApiKey(ctx: RouteContext): Promise<void> {
   await requireAdmin(ctx);
   const apiKey = `zr_adm_${randomBytes(24).toString('hex')}`; // 48 位 hex，明文仅在本次响应出现
@@ -607,8 +593,6 @@ async function handleRevokeApiKey(ctx: RouteContext): Promise<void> {
   });
   sendOk(ctx.res, { revoked: true });
 }
-
-// ---------------------------------------------------------------- 用户组 CRUD（GC-6a）
 
 async function handleListGroups(ctx: RouteContext): Promise<void> {
   await requireAdmin(ctx);
@@ -667,9 +651,8 @@ async function handleCreateGroup(ctx: RouteContext): Promise<void> {
   parseOptionalGroupQuotaFields(body, input as UpdateUserGroupPatch & Partial<CreateUserGroupInput>);
   assertGroupInputValid(input);
 
-  const group = await ctx.store.createUserGroup(input); // code 重复 → 409 DUPLICATE_GROUP_CODE
+  const group = await ctx.store.createUserGroup(input);
   if (input.isDefault === true) {
-    // 默认组变化即时刷新实时层默认限速与全量配额快照
     await runHook(ctx.hooks.onSettingsChanged, await ctx.store.getSettings());
     await runHook(ctx.hooks.onQuotaChanged);
   }
@@ -728,7 +711,7 @@ async function handlePatchGroup(ctx: RouteContext, params: Record<string, string
     (patch.maxPeersPerNetwork !== undefined && patch.maxPeersPerNetwork !== current.maxPeersPerNetwork) ||
     (patch.relayRateKbps !== undefined && patch.relayRateKbps !== current.relayRateKbps) ||
     (patch.monthlyRelayQuotaBytes !== undefined && patch.monthlyRelayQuotaBytes !== current.monthlyRelayQuotaBytes);
-  const updated = await ctx.store.updateUserGroup(id, patch); // 不存在 → 404 GROUP_NOT_FOUND
+  const updated = await ctx.store.updateUserGroup(id, patch);
   if (current.isDefault || patch.isDefault === true) {
     // 更新了默认组（三项配额同事务回写 system_settings）或切换了默认组
     await runHook(ctx.hooks.onSettingsChanged, await ctx.store.getSettings());
@@ -742,11 +725,8 @@ async function handlePatchGroup(ctx: RouteContext, params: Record<string, string
 async function handleDeleteGroup(ctx: RouteContext, params: Record<string, string>): Promise<void> {
   await requireAdmin(ctx);
   await ctx.store.deleteUserGroup(params['id'] ?? '');
-  // 默认组 → 400 CANNOT_DELETE_DEFAULT_GROUP；仍有用户引用 → 409 GROUP_IN_USE
   sendOk(ctx.res, { deleted: true });
 }
-
-// ---------------------------------------------------------------- 用户管理（GC-6a）
 
 /**
  * 管理员视角的用户行（严格 19 键）：publicUser 三件套 + 账号字段 + 有效组配额视图，
@@ -807,7 +787,7 @@ function parseGroupExpiresAt(value: unknown): string | null {
  */
 async function resolveTargetGroupId(ctx: RouteContext, body: Record<string, unknown>): Promise<string | null | undefined> {
   if (body['groupId'] !== undefined) {
-    if (body['groupId'] === null) return null; // null = 绑定当前默认组（store 事务内解析）
+    if (body['groupId'] === null) return null;
     if (typeof body['groupId'] !== 'string') {
       throw new ApiError(400, 'INVALID_REQUEST', 'groupId must be a string or null');
     }
@@ -872,11 +852,11 @@ async function handleCreateUser(ctx: RouteContext): Promise<void> {
     groupId,
     groupExpiresAt,
     emailVerifiedAt,
-  }); // 邮箱已占用 → 409 EMAIL_TAKEN；组不存在 → 404 GROUP_NOT_FOUND
+  });
 
   const row = await adminUserRow(ctx, user);
   if (generatedPassword !== undefined) {
-    row.generatedPassword = generatedPassword; // 仅本次响应返回，绝不落库回显
+    row.generatedPassword = generatedPassword;
   }
   sendOk(ctx.res, row);
 }
@@ -927,7 +907,6 @@ async function handlePatchUser(ctx: RouteContext, params: Record<string, string>
   if (target === null) {
     throw new ApiError(404, 'NOT_FOUND', 'user not found');
   }
-  // store 侧：停用即原子清除全部登录会话；停用/降级唯一活跃管理员 → 400 CANNOT_REMOVE_LAST_ADMIN
   const updated = await ctx.store.updateUserByAdmin(targetId, patch);
   if (patch.active === false) {
     await runHook(ctx.hooks.onUserDisabled, targetId); // PG-5 据此断开该用户的在线连接
@@ -937,7 +916,7 @@ async function handlePatchUser(ctx: RouteContext, params: Record<string, string>
     updated.groupId !== target.groupId ||
     updated.groupExpiresAt !== target.groupExpiresAt
   ) {
-    await runHook(ctx.hooks.onQuotaChanged, targetId); // 组/角色/到期变化即时刷新在线配额
+    await runHook(ctx.hooks.onQuotaChanged, targetId);
   }
   sendOk(ctx.res, await adminUserRow(ctx, updated));
 }
@@ -964,14 +943,12 @@ async function handleDeleteUser(ctx: RouteContext, params: Record<string, string
   if (admin.id !== SYSTEM_API_ADMIN_ID && targetId === admin.id) {
     throw new ApiError(400, 'CANNOT_DELETE_SELF', 'administrators cannot delete their own account');
   }
-  await ctx.store.deleteUser(targetId); // 唯一活跃管理员 → 400 CANNOT_REMOVE_LAST_ADMIN
+  await ctx.store.deleteUser(targetId);
   // 删除级联清网络：onUserDeleted 断开节点连接，onUserDisabled 兜底同用户语义的清理
   await runHook(ctx.hooks.onUserDeleted, targetId);
   await runHook(ctx.hooks.onUserDisabled, targetId);
   sendOk(ctx.res, { deleted: true });
 }
-
-// ---------------------------------------------------------------- GT-3 原生单端口 TLS 与证书管理
 
 function mapTlsConfigError(err: unknown): never {
   if (!(err instanceof TlsConfigError)) {
@@ -1133,8 +1110,6 @@ async function handleReloadTls(ctx: RouteContext): Promise<void> {
   }
   sendOk(ctx.res, view);
 }
-
-// ---------------------------------------------------------------- 容器内热更新（T5）
 
 function fallbackUpdateRuntimeSummary(autoUpdateEnabled: boolean): AdminUpdateRuntimeSummary {
   const ver = readPackageVersion(resolveAppRootPackagePath(import.meta.url));

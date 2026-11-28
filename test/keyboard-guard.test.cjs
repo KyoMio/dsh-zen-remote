@@ -1,6 +1,5 @@
 // dsh-zen-remote · T72 the model sheet on 0.2.0-rc.2: the second pane as a
 // bottom sheet, and the search box that must not pop the phone keyboard
-//
 // - the CSS half: composer.css.ts's MODEL_MENU body form accepts BOTH roles
 //   (rc.1/0.1.5 portals role=menu; rc.2 re-roles the model pane to
 //   role=group) with a `[class$="_menu"]` narrowing, the jump-to-latest
@@ -21,8 +20,6 @@ const { readFileSync } = require('node:fs')
 const { join } = require('node:path')
 
 const ROOT = join(__dirname, '..')
-
-// -- the CSS half -------------------------------------------------------------
 
 const cssFile = readFileSync(join(ROOT, 'src', 'client', 'styles', 'composer.css.ts'), 'utf8')
 const css = cssFile.slice(cssFile.indexOf('export const COMPOSER_CSS'))
@@ -50,8 +47,6 @@ test('T72 css: the two-role rule sits inside the phone media block', () => {
   const at = css.indexOf('${MODEL_MENU}', blockStart)
   assert.ok(at !== -1 && at < blockEnd, 'inside the phone media block — desktop shells never load it, ≥768px never matches')
 })
-
-// -- the guard half (behavioral, fake DOM) --------------------------------------
 
 /** Fake globals + the real installKeyboardGuard, with the model menu tree
  * (search field → menu root → selected row) built on demand. Elements are

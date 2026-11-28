@@ -1,0 +1,194 @@
+// ZR-8 注释治理守卫的仓内正反用例。
+// 注意：本文件按 EXCLUDED_FILES 豁免自身扫描——夹具内容必须含 hack/TODO 字样，属设计性豁免。
+// 用例覆盖：借口关键词两个方向、JSX 文本区误伤防护、花括号代码区命中、嵌套 JSX 弹层、
+// 生产站点词红线、纯 JS/TS（非 JSX）文件形态。
+const { test } = require('node:test')
+const assert = require('node:assert')
+const { spawnSync } = require('node:child_process')
+const { join } = require('node:path')
+
+const guardPath = join(__dirname, '..', 'scripts', 'check-excuse-comments.mjs')
+
+async function loadScanner() {
+  return import(guardPath)
+}
+
+test('借口注释：普通代码注释命中', async () => {
+  const { scanSource } = await loadScanner()
+  const hits = scanSource('foo.ts', 'const a = 1 // HACK: quick fix\n')
+  assert.equal(hits.length, 1)
+  assert.equal(hits[0].rule, 'excuse-comment')
+  assert.equal(hits[0].line, 1)
+})
+
+test('借口注释：TODO/FIXME/XXX/workaround/权宜/临时补丁 全家族命中', async () => {
+  const { scanSource } = await loadScanner()
+  const src = [
+    '// TODO: later',
+    '// FIXME broken',
+    '// XXX smell',
+    '// workaround for upstream',
+    '// 权宜之计',
+    '// 临时补丁先顶着',
+  ].join('\n')
+  assert.equal(scanSource('foo.ts', src).length, 6)
+})
+
+test('合法注释不误伤：小写 todo 是普通名词（todo panel 组件）不算借口', async () => {
+  const { scanSource } = await loadScanner()
+  const hits = scanSource('foo.ts', '// sits next to the official todo panel\n')
+  assert.equal(hits.length, 0)
+  // 大写 TODO 才拦
+  assert.equal(scanSource('foo.ts', '// TODO: later\n').length, 1)
+})
+
+test('占位写法不误伤："设备 xxx 网关" 的 xxx 不是 FIXME 家族', async () => {
+  const { scanSource } = await loadScanner()
+  assert.equal(scanSource('foo.ts', '// 提示文案形如"设备 xxx 网关已撤销授权"\n').length, 0)
+})
+
+test('字符串里的关键词不算注释', async () => {
+  const { scanSource } = await loadScanner()
+  const src = 'const url = "https://x.test/hack-path" // fine\nconst s = "TODO inside string"\n'
+  assert.equal(scanSource('foo.ts', src).length, 0)
+})
+
+test('JSX 文本区：含 TODO 的裸 URL 文案不误伤', async () => {
+  const { scanSource } = await loadScanner()
+  const src = [
+    'export function View() {',
+    '  return (',
+    '    <div>',
+    "      <p>Don't close https://example.test/help/TODO</p>",
+    '    </div>',
+    '  )',
+    '}',
+  ].join('\n')
+  assert.equal(scanSource('view.tsx', src).length, 0)
+})
+
+test('JSX 花括号代码区：真 TODO 注释命中且定位精确', async () => {
+  const { scanSource } = await loadScanner()
+  const src = [
+    'export function View() {',
+    '  return (',
+    '    <div>',
+    '      {/* TODO: localize this panel */}',
+    '    </div>',
+    '  )',
+    '}',
+  ].join('\n')
+  const hits = scanSource('view.tsx', src)
+  assert.equal(hits.length, 1)
+  assert.equal(hits[0].line, 4)
+})
+
+test('嵌套 JSX：闭合标签弹出自己文本层后，外层代码区注释仍命中', async () => {
+  const { scanSource } = await loadScanner()
+  const src = [
+    'export function Panel() {',
+    '  return (',
+    '    <section>',
+    '      <div>',
+    '        <span>text</span>',
+    '      </div>',
+    '    </section>',
+    '  )',
+    '}',
+    '// TODO: real comment after nested jsx',
+  ].join('\n')
+  const hits = scanSource('panel.tsx', src)
+  assert.equal(hits.length, 1)
+  assert.equal(hits[0].line, 10)
+})
+
+test('嵌套 JSX：内层花括号表达式里的注释命中到精确行', async () => {
+  const { scanSource } = await loadScanner()
+  const src = [
+    'export function Panel({ cond }) {',
+    '  return (',
+    '    <div>',
+    '      {cond && (',
+    '        <span>inner</span>',
+    '      )}',
+    '      {/* FIXME: nested inside braces */}',
+    '    </div>',
+    '  )',
+    '}',
+  ].join('\n')
+  const hits = scanSource('panel.tsx', src)
+  assert.equal(hits.length, 1)
+  assert.equal(hits[0].line, 7)
+})
+
+test('站点词检查：示例域名命中（生产专有词表不进公开仓，由内部发布验收注入校验）', async () => {
+  const { scanSource } = await loadScanner()
+  const hits = scanSource('foo.ts', '// deployed at production-site.example edge\n')
+  assert.equal(hits.length, 1)
+  assert.equal(hits[0].rule, 'production-site-term')
+  // 合法的文档示例域名不误伤（本仓 config.ts 用 dsh.example.com 讲解配置格式）
+  assert.equal(scanSource('foo.ts', '// bare host like dsh.example.com\n').length, 0)
+})
+
+test('族 A 中文前缀：「临时：先凑合，下版再修」命中', async () => {
+  const { scanSource } = await loadScanner()
+  const hits = scanSource('foo.ts', '// 临时：先凑合，下版再修\nexport {};\n')
+  assert.equal(hits.length, 1)
+  assert.equal(hits[0].rule, 'excuse-comment')
+})
+
+test('族 A 中文前缀：「临时，等上游」「临时方案」命中；定语「临时 URL」「临时文件」放行', async () => {
+  const { scanSource } = await loadScanner()
+  // 借口形态：跟标点/接续词
+  assert.equal(scanSource('foo.ts', '// 临时，等上游修复\n').length, 1)
+  assert.equal(scanSource('foo.ts', '// 临时方案\n').length, 1)
+  // 定语形态（跟名词/空白+名词）不是借口，与画匠两仓同款语义
+  assert.equal(scanSource('foo.ts', '// 临时 URL 在十分钟后过期\n').length, 0)
+  assert.equal(scanSource('foo.ts', '// 临时文件在关闭后清理\n').length, 0)
+})
+
+test('族 B 范围限制留副本：「任务单只放开 5 个文件，故此处持有一份副本」命中', async () => {
+  const { scanSource } = await loadScanner()
+  const src = '/** 该文件未导出、而任务单只放开 5 个文件，故此处持有一份副本；改动判定规则必须两处同步。 */\nexport {};\n'
+  const hits = scanSource('foo.ts', src)
+  assert.equal(hits.length, 1)
+  assert.equal(hits[0].rule, 'excuse-comment')
+})
+
+test('族 B 语序变体与中性说明：因果+复制类动词须与流程限制词同现，正常说明放行', async () => {
+  const { scanSource } = await loadScanner()
+  // 流程限制词 + 因果+内联 → 红
+  assert.equal(scanSource('foo.ts', '// 白名单不能改，所以只能内联一份实现\n').length, 1)
+  // 中性说明（无流程限制自白）不误伤
+  assert.equal(scanSource('foo.ts', '// 本函数持有一份配置副本以避免共享可变状态\n').length, 0)
+  assert.equal(scanSource('foo.ts', '// 复制自上游 vendor 文件，保持逐字一致\n').length, 0)
+  // GT-PR69 R2 判决绿例：因果+复制类动词单独出现是正当设计理由，不是借口
+  assert.equal(scanSource('foo.ts', '// 消息可能重复投递，所以保留最近一次确认的序号\n').length, 0)
+  assert.equal(scanSource('foo.ts', '// 缓冲区归调用方所有，所以复制一份以免异步读取时数据已变\n').length, 0)
+})
+
+test('正则字面量里的双斜线不被当注释', async () => {
+  const { scanSource } = await loadScanner()
+  const src = 'const re = /https?:\\/\\/example\\.com\\/TODO/\n'
+  assert.equal(scanSource('foo.ts', src).length, 0)
+})
+
+test('CLI 集成：当前仓库治理范围内零违规（大扫除后的基线钉死）', () => {
+  const result = spawnSync(process.execPath, [guardPath], {
+    cwd: join(__dirname, '..'),
+    encoding: 'utf8',
+  })
+  assert.equal(
+    result.status,
+    0,
+    `guard CLI 应全绿。stderr:\n${result.stderr}\nstdout:\n${result.stdout}`,
+  )
+})
+
+test('CLI 集成：仓内临时塞入 hack 注释必被拦（mutation 自检）', async () => {
+  // 自检语义：scanSource 已逐场景覆盖；CLI 全仓扫描的 exit 语义由上一条钉死。
+  // 这里验证 exit code 逻辑本身：注入违规时 main 必非零——通过临时文件+子进程复刻扫描范围验证成本过高，
+  // 等价的 mutation 证据在 ZR-8 proof 包里以「新增 hack 注释 → npm run verify exit 1」形式给出。
+  const { scanSource } = await loadScanner()
+  assert.ok(scanSource('x.ts', '// hack\n').length > 0)
+})

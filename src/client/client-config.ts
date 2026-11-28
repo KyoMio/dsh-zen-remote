@@ -16,7 +16,6 @@
  * value all fall back to the defaults rather than throwing into an effect.
  */
 
-/** Mirror of src/index.ts CLIENT_CONFIG_ROUTE (client tsconfig cannot reach it). */
 export const CLIENT_CONFIG_ROUTE = '/_dsh/mobile-nav/client-config'
 
 /**
@@ -28,7 +27,6 @@ export const CLIENT_CONFIG_ROUTE = '/_dsh/mobile-nav/client-config'
  * can see whether the composer cleared the keys.
  */
 export interface KeyboardTuning {
-  /** Share of the layout viewport the estimated lift starts from. */
   liftRatio: number
   /** Ceiling on that estimate, so a tall viewport cannot strand the composer mid-screen. */
   liftMaxPx: number
@@ -46,22 +44,16 @@ export const KEYBOARD_DEFAULTS: KeyboardTuning = {
   safetyPadPx: 15,
 }
 
-/** Everything the client half reads off the plugin row. */
 export interface ClientConfig {
-  /** Fold each turn's process at every width, not just below the phone breakpoint. */
   turnFoldDesktop: boolean
-  /** Hide remote workspaces without active shared sessions in sidebars. Default: true. */
   hideInactiveRemoteWorkspaces: boolean
   keyboard: KeyboardTuning
 }
 
-/** One published number, or the shipped default when the row left it unset
- * (the route omits the key) or the body is not what it claims to be. */
 function num(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback
 }
 
-/** Parse one route body. Exported for test/mobile-viewport-compat.test.mjs. */
 export function parseClientConfig(body: unknown): ClientConfig {
   const row: Record<string, unknown> = typeof body === 'object' && body !== null
     ? body as Record<string, unknown>
@@ -94,7 +86,6 @@ export function clientConfig(): Promise<ClientConfig> {
   return cached
 }
 
-/** Invalidate the cached client config and notify live subscribers (e.g. after settings save). */
 export function notifyClientConfigChanged(): void {
   cached = undefined
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {

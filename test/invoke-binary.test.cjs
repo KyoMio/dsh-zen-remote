@@ -149,7 +149,6 @@ test('Slice 2: encodeBinaryEnvelope / decodeBinaryEnvelope round-trips attachmen
   // 1. Non-binary payload returns null (server falls back to JSON/gzip)
   assert.equal(encodeBinaryEnvelope({ version: 'v1', mimeType: 'text/plain', text: 'hi' }), null)
 
-  // 2. Single image, nested multiple attachments, and empty Uint8Array round-trip
   const img = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
   const empty = new Uint8Array(0)
   const extra = new Uint8Array([1, 2, 3, 255])
@@ -171,11 +170,9 @@ test('Slice 2: encodeBinaryEnvelope / decodeBinaryEnvelope round-trips attachmen
   assert.equal(decoded.value.extras[0].empty.byteLength, 0)
   assert.deepEqual(Array.from(decoded.value.extras[1]), Array.from(extra))
 
-  // 3. Mutating the source encoded buffer after decode does not mutate decoded views
   encoded.fill(0)
   assert.deepEqual(Array.from(decoded.value.data), Array.from(img))
 
-  // 4. Malformed header/length checks
   assert.throws(() => decodeBinaryEnvelope(new Uint8Array(3)), /envelope/)
   const zeroLen = Buffer.alloc(4)
   assert.throws(() => decodeBinaryEnvelope(zeroLen), /envelope/)
@@ -183,14 +180,12 @@ test('Slice 2: encodeBinaryEnvelope / decodeBinaryEnvelope round-trips attachmen
   trunc.writeUInt32BE(100, 0)
   assert.throws(() => decodeBinaryEnvelope(trunc), /envelope/)
 
-  // 5. Attachment byteLength mismatch & ok!==true rejected
   const badMeta = Buffer.from(JSON.stringify({ ok: true, value: { data: null }, attachments: [{ path: ['data'], byteLength: 10 }] }))
   const badBuf = Buffer.alloc(4 + badMeta.length + 3)
   badBuf.writeUInt32BE(badMeta.length, 0)
   badMeta.copy(badBuf, 4)
   assert.throws(() => decodeBinaryEnvelope(badBuf), /byteLength|mismatch/i)
 
-  // 6. Prototype pollution keys in attachment path or JSON header are rejected
   for (const key of ['__proto__', 'constructor', 'prototype']) {
     const evilPathJson = Buffer.from(JSON.stringify({
       ok: true,
@@ -209,13 +204,11 @@ test('Slice 2: encodeBinaryEnvelope / decodeBinaryEnvelope round-trips attachmen
     assert.throws(() => decodeBinaryEnvelope(evilObjBuf), /forbidden|unsafe|prototype/i)
   }
 
-  // 7. Max attachments (64) limit enforced
   const tooMany = { items: Array.from({ length: 65 }, (_, i) => new Uint8Array([i])) }
   assert.throws(() => encodeBinaryEnvelope(tooMany), /attachment/i)
 })
 
 test('Slice 3: PreviewCache enforces LRU maxEntries/maxBytes, skips oversized entries without evicting warm entries, and isolates mutations', () => {
-  // 1. Entry-count & byte-budget LRU eviction + get() recency refresh
   const cache = new PreviewCache({ maxBytes: 1500, maxEntryBytes: 800, maxEntries: 3 })
   assert.equal(cache.stats().entries, 0)
 
@@ -259,7 +252,6 @@ test('Slice 3: PreviewCache enforces LRU maxEntries/maxBytes, skips oversized en
   // 4. canonicalJson produces identical key regardless of object key order
   assert.equal(canonicalJson({ b: 2, a: { y: 1, x: 0 } }), canonicalJson({ a: { x: 0, y: 1 }, b: 2 }))
 
-  // 5. delete() and clear()
   assert.equal(cache.delete('k5'), true)
   assert.equal(cache.delete('missing'), false)
   cache.clear()

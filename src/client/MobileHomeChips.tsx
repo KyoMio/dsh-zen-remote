@@ -13,7 +13,6 @@ import type { MobileNavKey } from './locales.ts'
 import { isChipEnabled, toggleChip, useChipsPrefs } from './chips-store.ts'
 import { BETTER_TOGGLE } from './sidebar-panels.ts'
 
-/** One icon component's minimal shared shape (every `@deepseek-ai/dsh-client-ui-primitives` icon accepts `size`, regardless of the fixed number in its own name — see e.g. IconDownloadOutlineRegular used at size 14 elsewhere in this codebase). */
 type IconFC = (props: { size?: number }) => React.JSX.Element
 
 /**
@@ -36,47 +35,11 @@ export interface ChipDef {
   selector: string | null
 }
 
-/**
- * Task board / SSH entry buttons: not verified live in this environment (the
- * "web" profile currently installs neither plugin — checked
- * `~/.dsh/profiles/web/pnpm-lock.yaml`), but the exact selectors already
- * appear in MobileNavOverlay.tsx's drawer-close-on-navigate matcher
- * (`button[data-dsh-taskboard-entry]` / `button[data-dsh-ssh-entry]`), which
- * an earlier slice already confirmed live against those plugins. Reused
- * verbatim rather than re-derived. Both entries render inside the sidebar
- * tree (same as the settings trigger below) but need no portal fix of their
- * own: MobileNavOverlay's own comment classes them as "navigation" — they
- * take over the MAIN content area rather than opening a dialog nested in
- * the sidebar, so a plain `.click()` is enough once the sidebar's
- * display:none stops mattering (only the SOURCE button needs to exist in
- * the DOM for the synthetic click to dispatch, not be painted).
- */
 const TASKBOARD_SELECTOR = 'button[data-dsh-taskboard-entry]'
 const SSH_SELECTOR = 'button[data-dsh-ssh-entry]'
 
-/**
- * LEGACY better-sidebar's (≤ 0.18) own workbench toggle — the same anchor
- * sidebar-panels.ts's BETTER_TOGGLE names. Its panel is better-sidebar's own
- * top-level mount (`[data-dsh-better-sidebar]`), not nested in our sidebar
- * tree, so it needs no portal fix either. On 0.19+ this matches nothing, so
- * the presence gate below simply drops the chip: the file tree now lives in
- * the host's native right sidebar, reached from the session header, and the
- * home page has no per-session panel to open it into.
- */
 const FILES_SELECTOR = BETTER_TOGGLE
 
-/**
- * dsh-usage-stats' sidebar-footer badge (`sidebar.footer.action`, order 10 —
- * AGENTS.md). Read straight from the installed plugin's own
- * `~/.dsh/profiles/web/node_modules/dsh-usage-stats/lib/client.js`:
- * `data-usage-stats-badge` on the trigger button, `data-usage-stats-panel`
- * on its `position: fixed` result panel (no backdrop/mask, unlike settings).
- * Both live inside the sidebar's `footerActions` row — display:none on the
- * phone breakpoint's sidebar root (home.css.ts) hides them exactly like the
- * settings dialog, so the badge's panel needs the SAME portal fix
- * (styles/chips.css.ts, gated on `:has([data-usage-stats-panel])` alongside
- * the settings gate on `:has([aria-modal="true"])`).
- */
 const USAGE_SELECTOR = 'button[data-usage-stats-badge]'
 
 /** Static chip registry (S5). Order here is the default row order. */
@@ -88,14 +51,6 @@ export const CHIP_DEFS: readonly ChipDef[] = [
   { id: 'sessionLog', label: 'sessionLog', Icon: IconDownloadOutlineRegular, selector: null },
 ]
 
-/**
- * Live presence of each selector-backed chip's target button, refreshed on
- * every DOM mutation (plugins mount their sidebar-footer entries
- * asynchronously, same as the FAB-visibility / aionui-compat effects
- * elsewhere in this plugin). Not gated by `mobile`/viewport — cheap, and
- * MobileHome itself already returns null above 768px, so this hook's
- * subscription lives only as long as the phone home screen does.
- */
 function useDetectedIds(): ReadonlySet<string> {
   const [detected, setDetected] = useState<ReadonlySet<string>>(() => new Set())
   useEffect(() => {
@@ -114,46 +69,15 @@ function useDetectedIds(): ReadonlySet<string> {
   return detected
 }
 
-/**
- * S5.1: the live DOM anchor every third-party plugin's sidebar-footer entry
- * mounts under (verified 2026-08-17 against the running dev profile —
- * `renderSlot` wraps the list slot's rendered children in a
- * `display: contents` DIV carrying this exact attribute, one plugin's
- * output per DIRECT child). Unlike every other selector in this file this
- * one is not a specific plugin's button — it is the harvest root.
- */
 const FOOTER_ACTION_SLOT_SELECTOR = '[data-slot="sidebar.footer.action"]'
 
-/**
- * One auto-discovered ("harvested") home-screen chip: some OTHER plugin's
- * own sidebar-footer-action button, picked up live from the DOM instead of
- * being hand-registered in {@link CHIP_DEFS}. See AGENTS.md's "Chip
- * harvest" note for the mechanism and its known limits (locale-keyed
- * `id`).
- */
 interface HarvestedChip {
-  /** `harvest:` + the discovered name — the persisted-pref key AND the
-   * React list key. Not a slug: the name IS the stable-enough identity:
-   * switching the DSH UI language renames the source plugin's label, which
-   * mints a new id and orphans the old toggle preference (harmless, same
-   * as any other stale `ChipPrefs` key — chips-store.ts's `isChipEnabled`
-   * never errors on an unknown key). Accepted limitation, not fixed here. */
   id: string
   name: string
-  /** Sanitized cloned `<svg>…</svg>` markup, or `''` when the source
-   * button has no icon (falls back to {@link IconCordisPluginOutlineRegular}). */
   iconHtml: string
-  /** The plugin's OWN button/link — `.click()`ed directly, same "代点"
-   * precedent as every selector-backed {@link ChipDef}. */
   el: HTMLElement
 }
 
-/**
- * `name` extraction order (S5.1 plan): visible text first, then the two
- * standard fallbacks for icon-only controls. Returns `''` (caller skips
- * the entry) when none of the three yield anything — an unnamed chip
- * would be unreadable and untoggleable.
- */
 function harvestName(el: HTMLElement): string {
   const text = (el.textContent ?? '').trim()
   if (text !== '') return text
@@ -164,14 +88,6 @@ function harvestName(el: HTMLElement): string {
   return ''
 }
 
-/**
- * Deep-clones the source icon and strips every `id` (source and
- * descendants) so a colliding `<clipPath id="a">`/`url(#a)` pair between
- * two harvested plugins' icons can never cross-reference. Serialized to a
- * string (not kept as a live node) so React can own it via
- * `dangerouslySetInnerHTML` — the source `<svg>` stays exactly where the
- * other plugin's own React tree put it.
- */
 function cloneIconHtml(svg: SVGElement): string {
   const clone = svg.cloneNode(true) as SVGElement
   clone.removeAttribute('id')
@@ -181,17 +97,6 @@ function cloneIconHtml(svg: SVGElement): string {
   return wrap.innerHTML
 }
 
-/**
- * True when `el` (or an ancestor up to and including `boundary`) looks like
- * a transient dialog/overlay rather than a stable entry control: `role`
- * `"dialog"`, `aria-modal="true"`, or a computed `position: fixed` (the
- * shape every popup/panel in this codebase and its verified third-party
- * plugins uses — settings, usage-stats' panel, scheduled-tasks' overlay).
- * `getComputedStyle` resolves `position` from the cascade regardless of
- * whether an ancestor is `display: none` (verified live 2026-08-17 against
- * the hidden <768px sidebar), so this is reliable even though the subtree
- * being scanned is not currently painted.
- */
 function hasDialogAncestor(el: HTMLElement, boundary: HTMLElement): boolean {
   let node: HTMLElement | null = el
   while (node !== null) {
@@ -283,13 +188,11 @@ function useHarvestedChips(): readonly HarvestedChip[] {
   return harvested
 }
 
-/** One harvested chip's icon: the plugin's own (sanitized, cloned) SVG, or the generic plugin glyph when it has none. */
 function HarvestIcon({ html }: { html: string }) {
   if (html === '') return <IconCordisPluginOutlineRegular size={16} />
   return <span data-mobile-nav="chip-harvest-icon" dangerouslySetInnerHTML={{ __html: html }} />
 }
 
-/** Session-log's own availability/action, and everyone else's `.click()` target. */
 function activate(def: ChipDef, sessionId: string | undefined, downloadSessionLog: (id: string) => void): void {
   if (def.id === 'sessionLog') {
     if (sessionId !== undefined) downloadSessionLog(sessionId)

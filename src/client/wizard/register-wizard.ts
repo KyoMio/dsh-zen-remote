@@ -17,7 +17,6 @@
  */
 import type { ClientContext } from '../compat/types.ts'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
-// Type-only: the renderer declares `ctx.slots` on the cordis Context.
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { DEVICE_TOKEN_FIELD, ZenRemoteSettingsForm } from '../../client-data/settings-form.ts'
 import { NS } from '../locales.ts'
@@ -27,12 +26,6 @@ import type { GatewayWizard } from './GatewayWizard.tsx'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface SlotMap {
-    /**
-     * One bundle's top configuration block on the plugin DETAIL page — a
-     * keyed seat (`key = pkg.name`) rendered at the top of `PackageDetail`
-     * above the component rows and source sections, and absent from
-     * `RowDetail` (structural mirror of the plugin-manager's declaration).
-     */
     'plugins.bundle.config': {
       kind: 'keyed'
       scope: 'root'
@@ -41,21 +34,12 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
   }
 }
 
-/** `plugins.bundle.config` key: the bundle's package name. */
 export const WIZARD_BUNDLE_KEY = 'dsh-zen-remote'
 
 export interface SaveRowFieldsOptions {
-  /** Field names to remove (`op: 'unset'`) in the same atomic mutation. */
   unset?: readonly string[]
 }
 
-/**
- * Register the wizard stylesheet and (lazily, only where the settings
- * service exists) the bundle detail-page top block.
- * @param ctx - client root context.
- * @param section - the block component; a parameter so this module stays
- *   JSX-free and importable under Node's type stripping.
- */
 export function registerGatewayWizard(ctx: ClientContext, section: typeof GatewayWizard): void {
   ctx.effect(() => {
     const tag = document.createElement('style')

@@ -39,8 +39,6 @@ after(() => new Promise((resolve) => {
 
 const VALID = { domain: 'dsh.example.com', upstreamHost: '127.0.0.1', upstreamPort: 4088 }
 
-// --- snippets -------------------------------------------------------------------
-
 test('nginx snippet: full server block with upgrade map, forwarding headers, timeouts, body cap', () => {
   const result = snippets.nginxSnippet(VALID)
   assert.equal(result.ok, true)
@@ -100,8 +98,6 @@ test('snippet inputs are injection-proof: scheme, path, newline, braces, bad por
   assert.equal(snippets.luckySteps({ upstreamHost: 'a b', upstreamPort: 1 }).error, 'bad-upstream-host')
 })
 
-// --- source detection ------------------------------------------------------------
-
 test('detectForwardedSource lifts the gateway detection; junk and old gateways read as none', () => {
   assert.deepEqual(detect.detectForwardedSource({ lastForwardedSource: { ip: '192.168.1.1', at: 1698 } }), { ip: '192.168.1.1', at: 1698 })
   assert.equal(detect.detectForwardedSource({}), null, 'an older gateway sends nothing')
@@ -129,8 +125,6 @@ test('parse/merge of the proxy list: append, dedupe, tolerate junk', () => {
   assert.equal(detect.mergeProxyList('10.0.0.1,10.0.0.2', '10.0.0.2'), '10.0.0.1,10.0.0.2', 'no duplicate entry')
   assert.equal(detect.mergeProxyList('', '10.0.0.3'), '10.0.0.3')
 })
-
-// --- the trust-proxy route over a real socket --------------------------------------
 
 const sameOrigin = (port) => ({ origin: `http://127.0.0.1:${port}` })
 
@@ -236,7 +230,6 @@ test('trust-proxy: walls first, then a typed flow — merge, dedupe, refuse junk
       await new Promise((resolve) => bare.close(resolve))
     }
 
-    // Happy path: first add appends and persists.
     const first = await request(port, {
       method: 'POST',
       path: routes.WIZARD_TRUST_PROXY_ROUTE,
@@ -257,7 +250,6 @@ test('trust-proxy: walls first, then a typed flow — merge, dedupe, refuse junk
     assert.equal(second.status, 200)
     assert.deepEqual(JSON.parse(second.body), { ok: true, added: false })
 
-    // A second IP merges behind the first.
     const third = await request(port, {
       method: 'POST',
       path: routes.WIZARD_TRUST_PROXY_ROUTE,
@@ -296,7 +288,6 @@ test('trust-proxy: walls first, then a typed flow — merge, dedupe, refuse junk
       '203.0.113.9,198.51.100.7',
       'a lost race must not clobber or append',
     )
-    // After the other writer settles, the same click succeeds again.
     svc.setConcurrentChange(false)
     const retried = await request(port, {
       method: 'POST',

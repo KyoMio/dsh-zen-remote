@@ -25,7 +25,6 @@
 
 import { controlProjectionChanges } from './merge-streams.js'
 
-/** The accessibility oracle: true when a session may travel to this client. */
 export type Accessibility = (sessionId: string) => boolean
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -50,12 +49,6 @@ function accessibleWorkspace(workspace: unknown, isAccessible: Accessibility): u
   return { ...workspace, sessionIds: accessibleIds(workspace.sessionIds, isAccessible) }
 }
 
-/**
- * Filter one `workspace/follow` frame. `baseline` and `upsert` keep every
- * workspace but narrow each `sessionIds`; `archived` / `pinned` narrow their
- * lists; `remove` / `order` carry no session ids and pass through unchanged;
- * anything else is dropped.
- */
 export function filterWorkspaceFrame(frame: unknown, isAccessible: Accessibility): Record<string, unknown> | null {
   if (!isPlainObject(frame)) return null
   switch (frame.type) {
@@ -182,36 +175,16 @@ export function filterModelCatalogResult(value: unknown): unknown {
 export function filterJobListFrame(frame: unknown, ownerSessionId: string): Record<string, unknown> | null {
   if (!isPlainObject(frame) || frame.type !== 'rows') return null
   const jobs = frame.jobs
-  // A non-array jobs field is a malformed frame (T22b-fix): an empty list
-  // travels — the frame shape survives, none of the untrusted rows do.
   if (!Array.isArray(jobs)) return { ...frame, jobs: [] }
   return { ...frame, jobs: jobs.filter((job) => isPlainObject(job) && job.owner === ownerSessionId) }
 }
 
-/**
- * The unfiltered latest workspace state behind ONE `workspace/follow` relay
- * stream, maintained from the raw upstream frames so a share/unshare can
- * synthesize the frames the client missed (relay-server.ts writes them as if
- * the workspace had just been upserted).
- */
 export interface WorkspaceFollowState {
-  /** Feed one raw upstream frame (baseline / upsert / remove / order /
-   * archived / pinned); unknown frames are ignored. */
   apply(frame: unknown): void
-  /**
-   * Frames to write after `sessionId` was shared or unshared: one re-filtered
-   * `upsert` per workspace currently containing it, plus one `archived` /
-   * `pinned` frame when the session sits in those lists. Running the
-   * synthesized frames back through {@link filterWorkspaceFrame} keeps their
-   * shape identical to real upstream frames — and naturally drops the session
-   * after an unshare.
-   */
   onShareChange(sessionId: string, isAccessible: Accessibility): Record<string, unknown>[]
 }
 
 export function createWorkspaceFollowState(): WorkspaceFollowState {
-  /** Insertion order tracks the workspace order (baseline, adjusted by
-   * `order` frames), which decides the order of synthesized upserts. */
   const workspaces = new Map<string, Record<string, unknown>>()
   let archived: unknown[] = []
   let pinned: unknown[] = []
@@ -311,11 +284,6 @@ export interface ForgeStatesState {
   onShareChange(isAccessible: Accessibility): Record<string, unknown>[]
 }
 
-/**
- * Tracks session -> non-dismissed `forgeChangeRequests` PR URL bindings plus all
- * seen upstream change-request state records so `forgePanel/changeRequestStates`
- * only exposes PR cards bound to currently accessible shared sessions.
- */
 export function createForgeStatesState(): ForgeStatesState {
   const bindingsBySession = new Map<string, Set<string>>()
   const knownStates = new Map<string, Record<string, unknown>>()
@@ -450,15 +418,11 @@ export function createForgeStatesState(): ForgeStatesState {
   }
 }
 
-/** Filter `workspace/insertSessionBefore`'s `WorkspaceValue` (`{ workspace }`)
- * so `workspace.sessionIds` never reveals unshared session ids on the wire. */
 export function filterWorkspaceValueResult(value: unknown, isAccessible: Accessibility): unknown {
   if (!isPlainObject(value) || !isPlainObject(value.workspace)) return value
   return { ...value, workspace: accessibleWorkspace(value.workspace, isAccessible) }
 }
 
-/** Filter `session/search`'s `{ items, hasMore }` result so only hits whose
- * `sessionId` passes `isAccessible` leave the server. */
 export function filterSessionSearchResult(value: unknown, isAccessible: Accessibility): unknown {
   if (!isPlainObject(value) || !Array.isArray(value.items)) return value
   const items: unknown[] = []
@@ -470,7 +434,6 @@ export function filterSessionSearchResult(value: unknown, isAccessible: Accessib
   return { ...value, items, hasMore: Boolean(value.hasMore) }
 }
 
-/** One Host-confirmed Session reading record (`@deepseek-ai/dsh-client-ui-session-status`). */
 export interface SessionReadState extends Record<string, unknown> {
   readonly sessionId: string
   readonly completedTurn: number
@@ -479,11 +442,6 @@ export interface SessionReadState extends Record<string, unknown> {
   readonly manualUnread: boolean
 }
 
-/**
- * Filter one `sessionStatus/follow` frame against `isAccessible` while updating
- * the unfiltered `cache` of Host reading records so share/unshare changes can
- * synthesize `changed` or pruned `baseline` frames without reopening upstream.
- */
 export function filterSessionStatusFrame(
   frame: unknown,
   isAccessible: Accessibility,

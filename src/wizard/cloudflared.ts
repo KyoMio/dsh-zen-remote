@@ -23,7 +23,6 @@ import { ensureBinary, BinaryDownloadError, type DownloadProgress } from './bina
 import { ingressDir, type BinaryPlatform } from './binary.js'
 import type { SubprocessServiceLike, SubprocessHandleLike } from './caddy-process.js'
 
-/** Where the connector secret lives (design.md: 不进 Config 的字段). */
 export function tunnelTokenPath(dshHome: string): string {
   return join(ingressDir(dshHome), 'tunnel-token')
 }
@@ -63,17 +62,11 @@ export function writeTunnelTokenFile(dshHome: string, token: string): string {
 }
 
 export interface CloudflaredManagerOptions {
-  /** The host's subprocess service (ctx.subprocess). */
   subprocess: SubprocessServiceLike
-  /** `<DSH_HOME>` — the binary and the token file live under it. */
   dshHome: string
-  /** Injected transport for the one-time binary download (tests). */
   fetchImpl?: typeof fetch
-  /** Forced platform mapping (tests). */
   platform?: BinaryPlatform
-  /** Download progress relay (bytes, declared total or null). */
   onProgress?: DownloadProgress
-  /** Stdio byte caps for the child, both streams. Default 64 KiB. */
   maxLogBytes?: number
 }
 
@@ -87,13 +80,9 @@ export type CloudflaredStartResult =
   }
 
 export interface CloudflaredManager {
-  /** Idempotent front door: a live cloudflared refuses a second start. */
   start(input: { tunnelToken: unknown }): Promise<CloudflaredStartResult>
-  /** Idempotent terminate; safe before any start. */
   stop(): void
-  /** Whether a child is currently held. */
   isRunning(): boolean
-  /** Whether any start has succeeded in this manager's lifetime. */
   hasStarted(): boolean
 }
 
@@ -103,11 +92,6 @@ export function createCloudflaredManager(options: CloudflaredManagerOptions): Cl
   let handle: SubprocessHandleLike | null = null
   let startedOnce = false
 
-  // GW-fix-2/L3: whitelist env — the host process carries the relay secret
-  // and DSH's own credentials, and cloudflared needs none of them (its
-  // connector secret comes through the 0600 token file). Include Windows
-  // system/profile variables so Go's TLS root-cert store and winsock
-  // initialize cleanly on Windows.
   const childEnv = (): NodeJS.ProcessEnv => {
     const env: NodeJS.ProcessEnv = {}
     for (const key of [
@@ -124,8 +108,6 @@ export function createCloudflaredManager(options: CloudflaredManagerOptions): Cl
     subprocess.spawn({
       argv,
       cwd: dshHome,
-      // GW-fix-2/L3: whitelist env — the token rides the 0600 file, so the
-      // child needs nothing from the host's environment beyond the basics.
       env: childEnv(),
       stdio: {
         stdin: 'ignore',
@@ -185,12 +167,10 @@ export function createCloudflaredManager(options: CloudflaredManagerOptions): Cl
       try {
         void child.terminate()
       } catch {
-        // A dead child's terminate is a no-op or a throw — either way done.
       }
     },
 
     isRunning: () => handle !== null,
-    /** Whether any start has succeeded in this manager's lifetime. */
     hasStarted: () => startedOnce,
   }
 }

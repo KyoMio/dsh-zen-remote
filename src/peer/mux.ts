@@ -61,30 +61,20 @@ import {
 import type { PeerFrameHeader } from './wire.js'
 
 const NODE_ID_PATTERN = /^[0-9a-f]{8}$/
-/** hello/ack envelope 的时间戳新鲜度窗口（±5min，与网关 auth 窗口对齐）。 */
 const ENVELOPE_TTL_MS = 300_000
-/** 网关中转的最小帧长：28B 头 + 16B（AEAD tag 起步）。明文 envelope 也必须够长。 */
 const GATEWAY_MIN_FRAME_BYTES = 44
-/** WS hello envelope 的重发节奏（TCP 可靠，这里只兜握手竞态与迟到坐标）。 */
 const HELLO_RETRY_MS = 400
 const HELLO_RETRY_MAX = 6
-/** dispatchFrame 无密码器按需自愈拉起 beginHello 的最小冷却间隔（ms）。 */
 const AUTO_HELLO_COOLDOWN_MS = 2_000
-/** 刚切上 UDP 直连时吸收对端半个 RTT 错峰晋升 WS 帧的宽限期（ms）。 */
 const DEFAULT_DIRECT_PROMOTE_GRACE_MS = 400
-/** 收到首个 UDP 帧后继续吸收晋升前在途乱序旧 WS 帧的排空窗口（ms）。 */
 const WS_REORDER_GRACE_MS = 2_000
-/** ARQ 零 SACK 停滞上报去重冷却时间（ms）。 */
 const DIRECT_STALL_COOLDOWN_MS = 10_000
-/** 默认 ARQ 零 SACK 停滞判定阈值（ms）。 */
 const DEFAULT_STALL_SUSPECT_MS = 3_500
-/** 冷启动等待 relayHandler 就绪的轮询步长（ms）。 */
 const RELAY_HANDLER_POLL_MS = 50
 const BODY_HIGH_WATER_BYTES = 64 * 1024
 const ADMISSION_CHUNK_BYTES = 16 * 1024
 const MAX_META_BYTES = 65_536
 
-/** 会话当前可用的物理路径。 */
 export type PeerPath = 'none' | 'udp' | 'ws'
 
 interface RequestMeta {
@@ -99,31 +89,24 @@ interface ResponseMeta {
   headers: Record<string, string>
 }
 
-/** 一条双向流的全部本地状态（initiator 与 responder 两半共用一张表）。 */
 interface MuxStream {
   streamId: number
   initiator: boolean
-  /** 入站方向已解析元数据（fragment 0+ 元数据段已处理）。 */
   inboundMetaDone: boolean
   inboundMetaBuf: Buffer
   inboundFinished: boolean
-  /** initiator 侧：响应元数据（fragment 0）已到达。 */
   responseResolved: boolean
   responseResolve: ((meta: ResponseMeta) => void) | null
   responseReject: ((err: Error) => void) | null
   bodyController: ReadableStreamDefaultController<Uint8Array> | null
-  /** responder 侧：虚拟请求对象与捕获型响应。 */
   req: Readable | null
   reqPulling: boolean
   res: ServerResponse | null
-  /** 出站方向是否已 FIN（各自方向恰好一次）。 */
   outboundFinished: boolean
-  /** Removed on every terminal path, including completed responses. */
   removeAbortListener: (() => void) | null
   cancelHandlerWait: (() => void) | null
   bodyReader: ReadableStreamDefaultReader<Uint8Array> | null
   bodySource: ReadableStream<Uint8Array> | null
-  /** ServerResponse 的原始捕获字节与增量 HTTP/1.1 解析状态。 */
   captureHead: { status: number; statusText: string; headers: Record<string, string> } | null
   captureBody: Buffer
   captureChunkSize: number
@@ -135,26 +118,17 @@ interface MuxSession {
   peerPublicKeyHex: string
   peerName: string
   path: PeerPath
-  /** 网关中转握手的密码器（该握手完成前为 null）。 */
   ciphers: PeerSessionCiphers | null
   myEph: PeerEphemeralKeyPair | null
   nonce: string | null
   peerEphPubHex: string | null
-  /** WS 密封帧的 AEAD 序列——每会话一个计数器，永不回绕复用。 */
   seq: bigint
-  /** 明文 envelope 头的序列（只需唯一）。 */
   envelopeSeq: bigint
-  /** 最近一次经网关解包验真的加密 WS 帧 seq。 */
   lastInboundWsSeq: bigint
-  /** 最近一次切上 UDP 直连时记录的 lastInboundWsSeq（过滤切路前在途旧 WS 帧）。 */
   wsSeqAtDirectPromote: bigint
-  /** 最近一次调用 setDirectPath 切上 UDP 的时间戳（ms）。 */
   directPromotedAt: number
-  /** 本次切上 UDP 后是否已收到对端发来的解密 UDP 帧（确认双方均已切换直连）。 */
   peerConfirmedDirect: boolean
-  /** 本次切上 UDP 后收到首个解密 UDP 帧的时间戳（ms），用于 2000ms 乱序排空窗。 */
   firstDirectRxAt: number | null
-  /** 最近一次向 engine 上报直连 ARQ 停滞的时间戳（ms），用于 10s 冷却门控。 */
   lastStallReportAt: number | null
   handlerWaitTimers: Set<unknown>
   arq: PeerArqSession
@@ -171,28 +145,17 @@ interface MuxSession {
 export interface PeerMuxOptions {
   networkId: string
   identity: PeerIdentityKeyPair
-  /** 经网关 WS 中转发出一帧二进制（28B 头框架是 mux 的职责）；网关断链时为 null。 */
   sendGatewayBinary: ((bytes: Uint8Array) => void) | null
-  /** 本机服务半边的 relayHandler；未挂载（无 webServer 的组合）时回答 undefined。 */
   relayHandler: () => ((req: IncomingMessage, res: ServerResponse) => Promise<void>) | undefined
-  /** 每条入站虚拟请求都要盖上的本机标记密文（relayHandler 自己的门）。 */
   relaySecret: () => string
   clock?: MuxClock
-  /** 会话有效路径变化时回调（engine 由此发 path-report）。 */
   onPathChanged?: (nodeId: string, path: PeerPath) => void
-  /** 对端率先切入 WS 中转（收到新 WS 帧或 hello）时通知上层同步降级直连状态。 */
   onPeerRelayDemoted?: (nodeId: string) => void
-  /** 刚切上 UDP 直连时吸收对端错峰晋升 WS 帧的宽限期（ms，默认 400）。 */
   directPromoteGraceMs?: number | (() => number)
-  /** 直连路径 ARQ 连续无 SACK 停滞时回调（受 10s 冷却门控）。 */
   onDirectStalled?: (nodeId: string) => void
-  /** ARQ 零 SACK 停滞检测阈值（ms，0 禁用，默认 3500）。 */
   stallSuspectMs?: number
-  /** 冷启动时 relayHandler 未就绪的等待窗口（ms，默认 0 立即返回 503）。 */
   relayHandlerWaitMs?: number
   log?: (line: string) => void
-  /** 逐请求噪声通道（T3）：inbound request / body 生命周期行量太大，
-   * 走它而不是 `log`，由 logLevel=debug 时才落环。 */
   debug?: (line: string) => void
 }
 
@@ -212,7 +175,6 @@ export class PeerMux {
   private readonly options: PeerMuxOptions
   private readonly clock: MuxClock
   private readonly sessions = new Map<string, MuxSession>()
-  /** 对端会话拆建后延续单调递增的 streamId，避免复用对端已退休的 streamId。 */
   private readonly nextStreamIds = new Map<string, number>()
   private closed = false
   private readonly createdAt: number
@@ -227,9 +189,6 @@ export class PeerMux {
     this.stallSuspectMs = options.stallSuspectMs ?? DEFAULT_STALL_SUSPECT_MS
   }
 
-  // ------------------------------------------------------------ 会话
-
-  /** 为一个已通过 TOFU 的对端建立（或复用）mux 会话。 */
   ensureSession(nodeId: string, peerPublicKeyHex: string, peerName: string): void {
     const id = nodeId.toLowerCase()
     if (this.closed) return
@@ -276,7 +235,6 @@ export class PeerMux {
       }),
       punchSender: null,
       streams: new Map(),
-      // 奇偶发起权：nodeId 字典序较小一方用奇数流 id，较大一方用偶数；若同进程内曾拆掉过会话则接着涨。
       nextStreamId: this.nextStreamIds.get(id) ?? (id < this.options.identity.nodeId ? 1 : 2),
       helloTimer: null,
       helloTries: 0,
@@ -287,13 +245,11 @@ export class PeerMux {
     this.sessions.set(id, session)
   }
 
-  /** 更新已建会话记录的对端设备名（入站虚拟请求 x-zen-remote-device-name 跟随最新名称）。 */
   setPeerName(nodeId: string, peerName: string): void {
     const session = this.sessions.get(nodeId.toLowerCase())
     if (session && peerName.trim() !== '') session.peerName = peerName.trim()
   }
 
-  /** 动态调整对端 ARQ 发送档案（p2p/relay AIMD、lan 固定大窗口）。 */
   setPeerTransportProfile(
     nodeId: string,
     profile: {
@@ -310,7 +266,6 @@ export class PeerMux {
     session.arq.setTransportProfile(profile)
   }
 
-  /** 热更新网关下发的节点端调优参数，立即应用到在途及未来会话。 */
   setPeerTuning(tuning: {
     wsReorderGraceMs?: number
     sackCoalesceFrames?: number
@@ -364,14 +319,12 @@ export class PeerMux {
     }
   }
 
-  /** 拆掉一个对端的会话（peer-left / mismatch / 本机禁用）：流中止、表清理。 */
   dropSession(nodeId: string): void {
     const session = this.sessions.get(nodeId.toLowerCase())
     if (!session) return
     this.teardownSession(session, 'peer session closed')
   }
 
-  /** 对称重置对端会话：中止旧流、清空密钥与 ARQ、保留单调 nextStreamId 并立即重建干净会话。 */
   resetSession(nodeId: string): void {
     const id = nodeId.toLowerCase()
     const session = this.sessions.get(id)
@@ -389,19 +342,15 @@ export class PeerMux {
     return this.sessions.get(nodeId.toLowerCase())?.path ?? 'none'
   }
 
-  /** 存活会话 id（诊断用）。 */
   sessionIds(): string[] {
     return [...this.sessions.keys()]
   }
 
-  /** 拆掉全部会话并拒绝所有在途交换（engine stop / 退网）。 */
   close(): void {
     if (this.closed) return
     this.closed = true
     for (const nodeId of [...this.sessions.keys()]) this.dropSession(nodeId)
   }
-
-  // ------------------------------------------------------------ 路径与握手
 
   /**
    * 打洞窗口过期（或直连路径事后失效）：把 WS 中转路径备好——还没有中转
@@ -425,7 +374,6 @@ export class PeerMux {
     this.beginHello(session)
   }
 
-  /** 打洞握手完成：接上打洞层的发送接缝，路径切到 UDP。 */
   setDirectPath(nodeId: string, sender: PunchFrameSender): void {
     const session = this.sessions.get(nodeId.toLowerCase())
     if (!session || session.closed || this.closed) return
@@ -465,13 +413,6 @@ export class PeerMux {
     if (before !== session.path) this.options.onPathChanged?.(session.nodeId, session.path)
   }
 
-  // ------------------------------------------------------------ 帧入口
-
-  /**
-   * UDP 路径的一个**已开封**帧（punch 层用它自己的握手密码器开完才交进来）。
-   * UDP 路径上的 hello/ack 由 punch 自己消化，永远到不了这里——这里只有
-   * ARQ 层的帧。
-   */
   handleOpenedFrame(header: PeerFrameHeader, plaintext: Uint8Array): void {
     const session = this.sessions.get(header.srcNodeId)
     if (!session || session.closed) return
@@ -482,16 +423,9 @@ export class PeerMux {
     try {
       session.arq.handleFrame(header.frameType, header.streamId, plaintext, header.ack)
     } catch {
-      // ARQ 内部的重发可能撞上未就绪路径（dispatchFrame 抛错）——RTO 定时器
-      // 会重试，单帧丢失可恢复；绝不能让同步抛错穿回 punch 的事件层。
     }
   }
 
-  /**
-   * 网关 WS 中转的一个二进制帧。两种形态：
-   *  - (HELLO, streamId 0)：明文 `zr-peer-hs-v2` 控制信封——WS 中转握手的半边；
-   *  - 其余：中转握手密码器密封的帧，在这里开封。
-   */
   handleGatewayFrame(bytes: Uint8Array): void {
     const header = decodeFrameHeader(bytes)
     if (header === null) return
@@ -533,8 +467,6 @@ export class PeerMux {
       // 同 handleOpenedFrame：重发撞上未就绪路径可由 RTO 恢复，不外抛。
     }
   }
-
-  // ------------------------------------------------------------ fetch 适配
 
   /**
    * 出站虚拟 HTTP 适配：绑定一个对端的原生 `fetch(url, init)`。应答带
@@ -603,7 +535,7 @@ export class PeerMux {
         const onAbort = (): void => {
           this.resetStream(session, stream, new Error('the caller aborted the request'))
           if (stream.bodyController !== null) {
-            try { stream.bodyController.error(new Error('aborted')) } catch { /* already errored */ }
+            try { stream.bodyController.error(new Error('aborted')) } catch {}
           }
         }
         const signal = init?.signal
@@ -655,8 +587,6 @@ export class PeerMux {
     }
   }
 
-  // ------------------------------------------------------------ 内部
-
   /** Pipeline into a bounded byte budget; await capacity, never each frame's RTT. */
   private async writeArq(session: MuxSession, stream: MuxStream, bytes: Uint8Array): Promise<void> {
     for (let offset = 0; offset < bytes.byteLength; offset += ADMISSION_CHUNK_BYTES) {
@@ -699,7 +629,6 @@ export class PeerMux {
     throw new Error(`no path ready for peer ${session.nodeId}`)
   }
 
-  /** 用中转握手密码器封口一帧并经网关 WS 发出（调用方保证 `session.ciphers !== null`）。 */
   private sendEncryptedWsFrame(
     session: MuxSession,
     frameType: number,
@@ -725,7 +654,6 @@ export class PeerMux {
     this.options.sendGatewayBinary?.(frame)
   }
 
-  /** ARQ 零 SACK 停滞：仅在 UDP 直连满 stallSuspectMs 且过 10s 冷却时上报给 engine。 */
   private onArqStallSuspected(session: MuxSession): void {
     if (session.closed || this.closed || session.path !== 'udp') return
     const stallSuspectMs = this.stallSuspectMs
@@ -736,12 +664,10 @@ export class PeerMux {
     this.options.onDirectStalled?.(session.nodeId)
   }
 
-  // ---- 网关中转握手（zr-peer-hs-v2 hello/ack 明文信封） ---------------
-
   private beginHello(session: MuxSession): void {
     if (session.closed || this.closed) return
     session.relayRequested = true
-    if (session.helloTimer !== null) return // 握手已在途
+    if (session.helloTimer !== null) return
     ensureMyEphemeral(session)
     if (session.nonce === null) session.nonce = randomBytes(8).toString('hex')
     session.helloTries = 0
@@ -753,7 +679,6 @@ export class PeerMux {
       session.helloTimer = this.clock.setTimeout(tick, HELLO_RETRY_MS)
       this.sendHelloEnvelope(session)
     }
-    // Arm before sending: synchronous test/loopback delivery may consume nonce.
     session.helloTimer = this.clock.setTimeout(tick, HELLO_RETRY_MS)
     this.sendHelloEnvelope(session)
   }
@@ -765,7 +690,6 @@ export class PeerMux {
     }
   }
 
-  /** `28B 头（HELLO, streamId 0）+ v2 握手信封 JSON`，网关原样路由（只读路由头）。 */
   private sendHelloEnvelope(session: MuxSession): void {
     const myEph = session.myEph
     const nonce = session.nonce
@@ -815,10 +739,7 @@ export class PeerMux {
     this.options.sendGatewayBinary?.(Buffer.concat([header, payload, Buffer.alloc(pad)]))
   }
 
-  /** 一个入站 envelope（HELLO, streamId 0）：hello→应答+整合；ack→整合。 */
   private handleEnvelope(session: MuxSession, payloadBytes: Uint8Array): void {
-    // PC-12：与 UDP 打洞共用同一份契约解析；±30s 新鲜度窗（ENVELOPE_TTL_MS）
-    // 以路径参数传入，数值与既有行为一致。
     const parsed = parsePeerHandshakeEnvelope(payloadBytes, {
       networkId: this.options.networkId,
       selfNodeId: this.options.identity.nodeId,
@@ -826,11 +747,9 @@ export class PeerMux {
       timeWindowMs: ENVELOPE_TTL_MS,
     })
     if (!parsed) return
-    // 键锚定：信封必须来自我们会话锚定的那把钥。
     if (parsed.nodeId !== session.nodeId || parsed.publicKeyHex !== session.peerPublicKeyHex) return
 
     if (parsed.kind === 'hello') {
-      // 先应答——对端正等着 ack 完成握手。
       ensureMyEphemeral(session)
       this.sendHelloAckEnvelope(session, parsed.nonce, parsed.ephPubHex)
       // HELLO is replayable within its TTL. Only a fresh challenge response
@@ -862,7 +781,6 @@ export class PeerMux {
     this.integratePeerEphemeral(session, parsed.ephPubHex)
   }
 
-  /** 采用对端临时钥：每个新 (my, peer) 对只派生一次中转密码器。 */
   private integratePeerEphemeral(session: MuxSession, peerEphPubHex: string): void {
     if (session.closed) return
     if (session.peerEphPubHex === peerEphPubHex && session.ciphers !== null) {
@@ -871,7 +789,7 @@ export class PeerMux {
       return
     }
     const myEph = session.myEph
-    if (myEph === null) return // 不会发生：hello/ack 两侧都有各自的临时钥
+    if (myEph === null) return
     let ciphers: PeerSessionCiphers
     try {
       ciphers = derivePeerSessionCiphers({
@@ -883,12 +801,11 @@ export class PeerMux {
         peerEphPublicKeyHex: peerEphPubHex,
       })
     } catch {
-      return // Signed but invalid/low-order DH key; retain the established cipher.
+      return
     }
     session.peerEphPubHex = peerEphPubHex
     session.ciphers = ciphers
-    session.nonce = null // consume only after successful derivation
-    // 新钥 = 对端新会话，其 WS seq 从 0 重起：旧序号残留会吞掉后续降级帧。
+    session.nonce = null
     session.lastInboundWsSeq = -1n
     session.wsSeqAtDirectPromote = -1n
     session.firstDirectRxAt = null
@@ -904,8 +821,6 @@ export class PeerMux {
     }
   }
 
-  // ---- ARQ → 流 ------------------------------------------------------
-
   /** ARQ 顺序送达的一个入站分片（0 = 元数据，1+ = 体，fin = 结束）。 */
   private onStreamData(session: MuxSession, streamId: number, chunk: Uint8Array, final: boolean): boolean {
     const stream = session.streams.get(streamId)
@@ -913,8 +828,6 @@ export class PeerMux {
       this.openInbound(session, streamId, chunk, final)
       return true
     }
-    // Refuse BEFORE any parse/enqueue/push side effect. push(false) itself
-    // accepts bytes, so only the next delivery is stalled.
     if (stream.inboundMetaDone && chunk.byteLength > 0) {
       if (stream.bodyController && (stream.bodyController.desiredSize ?? 0) < chunk.byteLength) return false
       if (stream.req && !stream.reqPulling && stream.req.readableLength >= BODY_HIGH_WATER_BYTES) return false
@@ -923,10 +836,8 @@ export class PeerMux {
     return true
   }
 
-  /** 单个入站分片的按向处理（ARQ 已保证顺序，元数据支持跨分片与换行定界）。 */
   private onFragment(session: MuxSession, stream: MuxStream, chunk: Uint8Array, final: boolean): void {
     if (stream.initiator) {
-      // 应答方 → 发起方：首段为响应元数据（以 \n 定界，兼容旧单包无 \n JSON），其余为响应体。
       if (!stream.inboundMetaDone) {
         stream.inboundMetaBuf = stream.inboundMetaBuf.length === 0
           ? Buffer.from(chunk)
@@ -967,7 +878,6 @@ export class PeerMux {
       }
       return
     }
-    // 发起方 → 应答方：首段为请求元数据（以 \n 定界，兼容旧单包无 \n JSON），其余为请求体。
     if (!stream.inboundMetaDone) {
       stream.inboundMetaBuf = stream.inboundMetaBuf.length === 0
         ? Buffer.from(chunk)
@@ -1005,11 +915,10 @@ export class PeerMux {
     }
     if (final && stream.req !== null && !stream.inboundFinished) {
       stream.inboundFinished = true
-      stream.req.push(null) // 请求体完——relayHandler 的读体结束
+      stream.req.push(null)
     }
   }
 
-  /** 杀掉一条流的本地表面并从流表移除（双向 FIN/RST 后不留驻内存）。 */
   private abortStream(session: MuxSession, stream: MuxStream, err: Error): void {
     session.streams.delete(stream.streamId)
     stream.removeAbortListener?.()
@@ -1029,7 +938,7 @@ export class PeerMux {
     stream.responseResolve = null
     stream.captureBody = Buffer.alloc(0)
     if (stream.bodyController !== null) {
-      try { stream.bodyController.error(err) } catch { /* already closed */ }
+      try { stream.bodyController.error(err) } catch {}
       stream.bodyController = null
     }
     if (stream.req !== null) {
@@ -1037,34 +946,30 @@ export class PeerMux {
       stream.req = null
     }
     if (stream.res !== null) {
-      try { stream.res.destroy() } catch { /* gone */ }
+      try { stream.res.destroy() } catch {}
       stream.res = null
     }
     session.streams.delete(stream.streamId)
   }
 
-  /** 向对端发 RST（本侧中止方向）。 */
   private resetStream(session: MuxSession, stream: MuxStream, error = new Error('mux stream reset')): void {
     this.abortStream(session, stream, error)
     if (!session.closed) {
       try {
         session.arq.reset(stream.streamId)
       } catch {
-        // 会话已不存在——无需通知对端。
       }
     }
     stream.responseResolve = null
     session.streams.delete(stream.streamId)
   }
 
-  /** 对端发起了一条流：建流并交给 onFragment 累积/解析请求元数据与体。 */
   private openInbound(session: MuxSession, streamId: number, chunk: Uint8Array, final: boolean): void {
     const stream = newStream(streamId, false)
     session.streams.set(stream.streamId, stream)
     this.onFragment(session, stream, chunk, final)
   }
 
-  /** 构造虚拟 `req`/`res` 并直接调用本机 relayHandler。 */
   private materializeInboundRequest(
     session: MuxSession,
     stream: MuxStream,
@@ -1088,16 +993,12 @@ export class PeerMux {
       httpVersionMajor: 1,
       httpVersionMinor: 1,
       rawHeaders: [] as string[],
-      // 密码学认证后的标记头（PG-8）：E2EE 会话本身就是认证——mux 盖上与网关
-      // 标记等价的头，relayHandler 的密钥门照常应答。
       headers: {
         ...meta.h,
         'x-zen-remote-secret': this.options.relaySecret(),
         'x-zen-remote-via': 'gateway',
         'x-zen-remote-role': 'desktop-client',
         'x-zen-remote-device': `peer:${session.nodeId}`,
-        // 设备名可能是任意文字（对端机器名），头字段只收 latin-1：与网关
-        // 的标记纪律一致先百分号编码，relayHandler 的读取侧统一解码。
         'x-zen-remote-device-name': encodeURIComponent(session.peerName),
       } as Record<string, string>,
     })
@@ -1109,8 +1010,6 @@ export class PeerMux {
           cb(error instanceof Error ? error : new Error(String(error)))
         })
       },
-      // 响应被销毁（handler 死亡）时 'close' 必须能看到——relayHandler 的
-      // 清理路径挂在 res 'close' 上，而 res 'close' 源自 socket 'close'。
       emitClose: true,
     })
     Object.assign(req, { socket, connection: socket })
@@ -1127,12 +1026,11 @@ export class PeerMux {
     stream.req = req
     stream.res = res
 
-    socket.on('error', () => {}) // errors already terminate the ARQ stream above
+    socket.on('error', () => {})
     res.on('finish', () => {
       this.finishResponse(session, stream)
     })
     res.on('close', () => {
-      // 未完成即销毁（handler 死亡 / 行重载）：对端收 RST——finish 路径已 FIN 的除外。
       if (!stream.outboundFinished && session.streams.get(stream.streamId) === stream) {
         this.resetStream(session, stream)
       }
@@ -1149,11 +1047,10 @@ export class PeerMux {
       void handler(req as never, res).catch(() => {
         try {
           if (!res.writableEnded) res.destroy()
-        } catch { /* gone */ }
+        } catch {}
       })
     }
     const unavailable = (): void => {
-      // 服务半边未挂载（无 webServer 的组合）：如实应答并收尾。
       res.writeHead(503, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ ok: false, error: { code: 'relay-unavailable' } }))
     }
@@ -1168,7 +1065,6 @@ export class PeerMux {
       unavailable()
       return
     }
-    // 冷启动：webServer 路由尚未注册，按 50ms 轮询等到就绪或超窗；流/会话/res 销毁都清定时器。
     let timer: unknown = null
     const cancel = (): void => {
       if (timer !== null) {
@@ -1205,10 +1101,7 @@ export class PeerMux {
     session.handlerWaitTimers.add(timer)
   }
 
-  /** Decode bounded slices, including partial HTTP chunks; never accumulate a body. */
   private async parseCapture(session: MuxSession, stream: MuxStream, input: Buffer): Promise<void> {
-    // The producer owns input until its socket callback fires. No full-input copy;
-    // only the current 16KiB slice and an incomplete bounded header are retained.
     for (let offset = 0; offset < input.length; offset += ADMISSION_CHUNK_BYTES) {
       if (session.streams.get(stream.streamId) !== stream) throw new Error('mux stream closed')
       let buf = input.subarray(offset, offset + ADMISSION_CHUNK_BYTES)
@@ -1265,7 +1158,7 @@ export class PeerMux {
           if (buf[0] !== 13 || buf[1] !== 10) throw new Error('malformed chunk delimiter')
           buf = buf.subarray(2)
           stream.captureChunkState = 'size'
-        } else break // trailers have no HTTP body bytes
+        } else break
       }
     }
   }
@@ -1284,8 +1177,6 @@ export class PeerMux {
   }
 
 }
-
-// -- 模块级形态 ---------------------------------------------------------------------------
 
 function newStream(streamId: number, initiator: boolean): MuxStream {
   return {
@@ -1313,7 +1204,6 @@ function newStream(streamId: number, initiator: boolean): MuxStream {
   }
 }
 
-/** 确保本侧已有网关中转握手用的临时钥（收到 hello 但尚未发起过的应答侧也要有）。 */
 function ensureMyEphemeral(session: MuxSession): void {
   if (session.myEph === null) {
     session.myEph = generateEphemeralX25519()
@@ -1383,7 +1273,6 @@ function enqueueInto(controller: ReadableStreamDefaultController<Uint8Array>, by
   try {
     controller.enqueue(new Uint8Array(bytes))
   } catch {
-    // 消费方已取消——reset 路径负责收尾。
   }
 }
 
@@ -1392,11 +1281,9 @@ function closeController(controller: ReadableStreamDefaultController<Uint8Array>
   try {
     controller.close()
   } catch {
-    // 已关闭或已出错。
   }
 }
 
-/** mux 的 fetch 入参里允许的 body 形态（BodyInit 的窄化）。 */
 export interface VirtualFetchInit {
   method?: string
   headers?: HeadersInit

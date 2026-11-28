@@ -1,11 +1,9 @@
 // Compat: type re-homing + a structural session-row mirror.
-//
 // Most of src/client used to `import type { … } from
 // '@deepseek-ai/dsh-client-runtime/client'`, a package DSH 0.1.2 removed.
 // Type-only imports vanish at runtime, so each moved type just needs a new
 // home; keeping those homes here concentrates every import-path swap in one
 // file, and a future upstream rename touches only this file again.
-//
 // The one type that cannot be imported from either version is the session
 // row: 0.1.1 declares `SessionSummary` in dsh-client-runtime, 0.1.2 in
 // dsh-api-session-controller, and the two field sets differ (0.1.2 dropped
@@ -38,21 +36,6 @@ export type { SessionId }
 /** Workspace id. 0.1.2 lives in `@deepseek-ai/dsh-workspace/types`. */
 export type { WorkspaceId }
 
-/**
- * Structural mirror of the session-row fields this plugin reads, valid
- * against both versions' `SessionSummary`. Deliberately NOT imported from
- * either version (see the file header): `projectionValues` stays `unknown`
- * rather than copying the host's
- * `Readonly<Partial<SessionProjectionMap>>` — that type differs between
- * versions and fights assignments under `exactOptionalPropertyTypes`. The
- * single read site (MobileHome.tsx:311) already casts.
- *
- * `agentPreset` and `pendingInteraction` are intentionally absent: their
- * real readers (MobileHome.tsx, MobileSessionInfo.tsx) receive rows typed by
- * the host's devDeps (0.1.2), not by this mirror, so fields here would not
- * help them — use {@link agentPresetOf} / {@link hasPendingInteraction}
- * instead.
- */
 export interface MobileSessionRow {
   id: SessionId
   title?: string

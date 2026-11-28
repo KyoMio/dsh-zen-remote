@@ -30,7 +30,6 @@ import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots
 import type { SharesStore } from '../client-data/shares.ts';
 import { NS } from './locales.ts';
 export interface RemoteHeaderIconProps extends PropsRuntime<'conversation.session.header.actions'>, PropsLocale<typeof NS> {
-    /** The shared shares store, bound through the registration's inject face. */
     shares: SharesStore;
 }
 export declare function RemoteHeaderIcon({ sessionId, shares, useSessions, t }: RemoteHeaderIconProps): import("react").JSX.Element | null;

@@ -52,12 +52,10 @@ import { createSaveRemoteFile } from './remote-file-save.ts'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface LocaleNamespaceMap {
-    /** Directory-drawer controls copy. */
     'mobileNav': MobileNavKey
   }
 }
 
-/** Required services (cordis fiber inject — the loader passes all module exports as an object plugin). */
 export const inject = ['slots', 'layout', 'locale', 'sessionLogDownload', 'sessions', 'workspaces']
 
 /**
@@ -92,7 +90,6 @@ interface UiWorkspaceLike {
 const NO_JOBS_SNAPSHOT = Object.freeze({ rows: Object.freeze({}) }) as {
   readonly rows: Readonly<Record<string, readonly never[]>>
 }
-/** Module-level singleton: one stable observable identity across renders. */
 const NO_JOBS_SOURCE = {
   getSnapshot: () => NO_JOBS_SNAPSHOT,
   subscribe: (): (() => void) => () => {},
@@ -258,7 +255,6 @@ export function apply(ctx: ClientContext): void {
     }
   }, 'dsh-mobile-nav: styles')
 
-  // Diagnostic overlay for phone-side repros (?mobile-nav-debug=1).
   installDebugBadge(ctx)
 
   installPhoneChrome(ctx)
@@ -507,7 +503,6 @@ export function apply(ctx: ClientContext): void {
     ctx.slots.inject('shell.overlay', () => ctx.slots.register({
       name: 'shell.overlay',
       id: 'share-preview',
-      // Above the phone home screen (order 20) within the same overlay layer.
       order: 30,
       locale: NS,
     }, SharePreview))
@@ -522,14 +517,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-session-log-export/client'
-// ui-session: augments GlobalStandardProps with useSessions /
-// useSessionPendingInteraction / useSessionStatus and SessionStandardProps
-// with sessionId/useSession/useProjection, and declares the `ctx.uiSession`
-// service.
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
-// Controller packages: their `/client` type entries merge `ctx.sessions` /
-// `ctx.workspaces` onto the cordis Context. Type-only — nothing to load at
-// runtime.
 import type {} from '@deepseek-ai/dsh-api-session-controller/client'
 import type {} from '@deepseek-ai/dsh-api-workspace-controller/client'
 // Type-only: the renderer declares `ctx.slots` on the cordis Context (the

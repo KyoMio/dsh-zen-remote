@@ -61,7 +61,6 @@ import {
 import type { ServerPluginEntry } from './plugin-bridge.js'
 import { IF_VERSION_HEADER, PreviewCache, canonicalJson } from './preview-cache.js'
 
-/** The one protocol version this client speaks; the handshake verifies it. */
 const RELAY_PROTOCOL = 1
 
 const HANDSHAKE_PATH = '/_dsh/zen-remote/relay/v1/handshake'
@@ -71,8 +70,6 @@ const SESSION_SNAPSHOT_PATH = '/_dsh/zen-remote/relay/v1/session-snapshot'
 /** TA-1: the duplex uplink's post route — one JSON body of frames per call,
  * sequenced by the pump below. */
 const STREAM_UPLINK_PATH = '/_dsh/zen-remote/relay/v1/stream-uplink'
-/** the relay's existing authenticated health route
- * (`GET …/relay/ping`, answers `{ok:true}`). Used by probeHealth() only. */
 const PING_PATH = '/_dsh/zen-remote/relay/ping'
 const UNSHARE_PATH = '/_dsh/zen-remote/relay/v1/unshare'
 const EVENT_RESULT_PATH = '/_dsh/zen-remote/relay/v1/event-result'
@@ -82,18 +79,15 @@ const PLUGIN_PATH = '/_dsh/zen-remote/relay/v1/plugin'
 const PLUGIN_TUNNEL_OPEN_PATH = '/_dsh/zen-remote/relay/v1/plugin-tunnel/open'
 const PLUGIN_TUNNEL_SEND_PATH = '/_dsh/zen-remote/relay/v1/plugin-tunnel/send'
 const PLUGIN_TUNNEL_CLOSE_PATH = '/_dsh/zen-remote/relay/v1/plugin-tunnel/close'
-/** T59: a desktop-client device renaming ITSELF in the gateway's table. */
 const DEVICE_NAME_PATH = '/_dsh/zen-remote/relay/v1/device/name'
 
 /** How long a stream may stay line-silent before it is judged dead. */
 const DEFAULT_IDLE_TIMEOUT_MS = 45_000
 
-/** Hard cap on a single NDJSON line and gunzip output (64 MiB, bomb guard). */
 const MAX_STREAM_LINE_BYTES = 64 * 1024 * 1024
 const MAX_GUNZIP_BYTES = 64 * 1024 * 1024
 const gunzipAsync = promisify(gunzip)
 
-/** How long one request/response round-trip may take in full. */
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
 
 /**
@@ -134,7 +128,6 @@ function sizeBackedTimeoutMs(requestTimeoutMs: number, bytes: number | undefined
   return Math.min(requestTimeoutMs + INVOKE_TIMEOUT_PER_MIB_MS * mib, Math.max(requestTimeoutMs, INVOKE_TIMEOUT_CAP_MS))
 }
 
-/** The budget one invoke exchange gets, from its serialized body size. */
 function invokeTimeoutMs(requestTimeoutMs: number, bodyJson: string, recoveryMarginMs = 0): number {
   const base = sizeBackedTimeoutMs(requestTimeoutMs, Buffer.byteLength(bodyJson, 'utf8'))
   if (recoveryMarginMs <= 0) return base
@@ -184,7 +177,6 @@ function infoRefreshDelay(options: CreateRelayClientOptions): number {
  */
 const RETRY_STEPS_MS = [1_000, 2_000, 5_000, 10_000, 30_000] as const
 
-/** Upper bound of the jitter fraction added to one retry delay (0–20%). */
 const RETRY_JITTER = 0.2
 
 /**
@@ -194,11 +186,9 @@ const RETRY_JITTER = 0.2
  * must never keep the host process alive on its own.
  */
 export interface RelayClock {
-  /** Epoch milliseconds. */
   now(): number
   setTimeout(fn: () => void, ms: number): unknown
   clearTimeout(handle: unknown): void
-  /** One random sample in [0, 1] — the jitter source. */
   random(): number
 }
 
@@ -218,8 +208,6 @@ export const defaultClock: RelayClock = {
   random: () => Math.random(),
 }
 
-/** The connection states the settings surface renders (and `subscribe`
- * listeners react to). */
 export type RelayState = 'unpaired' | 'connecting' | 'online' | 'offline' | 'revoked' | 'incompatible'
 
 /** The handshake reply, verbatim from `POST relay/v1/handshake`. */
@@ -278,8 +266,6 @@ export class RelayError extends Error {
   }
 }
 
-/** The error body's structured `details`, when it is a record of scalars —
- *  the shape the server's own sanitizer emits. */
 function detailsOf(error: Record<string, unknown>): Record<string, unknown> | undefined {
   const raw = error.details
   if (!isRecord(raw)) return undefined
@@ -297,16 +283,9 @@ export interface CreateRelayClientOptions {
   /** The pairing token, read live per request; `undefined` counts as
    * unpaired. */
   getToken: () => string | undefined
-  /** Outbound fetch, defaulting to the global one. */
   fetchImpl?: typeof fetch
-  /** How long a stream may go without receiving ANY line (frames and
-   * `ping`s alike) before it is judged dead and aborted; default 45000. */
   idleTimeoutMs?: number
-  /** How long one request/response round-trip (handshake, invoke — and the
-   * headers of a stream open) may take; default 15000. */
   requestTimeoutMs?: number
-  /** Clock/timers/jitter for the reconnect backoff; defaults to the real
-   * ones (timers `unref()`ed). Tests inject a manual clock. */
   clock?: RelayClock
   /**
    * How often an ONLINE client re-runs the handshake to refresh the two
@@ -328,15 +307,12 @@ export interface CreateRelayClientOptions {
    * client-side request timeouts prematurely.
    */
   peerRecoveryMarginMs?: number
-  /** Legacy alias for {@link peerRecoveryMarginMs}; kept for backwards compatibility. */
   uploadRecoveryMarginMs?: number
-  /** Override for the stream pre-first-frame deadline (default `max(requestTimeoutMs, 30_000) + peerRecoveryMarginMs`). */
   firstFrameTimeoutMs?: number
 }
 
 export interface RelayClient {
   readonly state: RelayState
-  /** The last completed handshake, undefined until one succeeds. */
   readonly handshakeInfo: RelayHandshake | undefined
   /** Digest ({@link relayCredentialsDigest}) of the address+token the last
    * completed handshake actually used, undefined until one succeeds. The
@@ -375,7 +351,6 @@ export interface RelayClient {
    * in-flight answer could still carry the pre-push record, and the page
    * following it would bounce the fresh save back to the old name. */
   readonly deviceNameSyncing: boolean
-  /** Run the handshake; success resolves with it and leaves `online`. */
   connect(): Promise<RelayHandshake>
   /** One immediate connection attempt from `offline`, resetting the backoff
    * ladder (the settings page's 立即重连). Answers whether an attempt was
@@ -488,10 +463,7 @@ export interface RelayPluginRequest {
   plugin: string
   version: string
   digest: string
-  /** The declared route path, verbatim (never decoded). */
   path: string
-  /** The re-serialized query string, session id already restored to its
-   * ORIGINAL form. */
   query: string
   /** The request method (PB-9); defaults to GET. Must be one the route
    * declared — the server answers 405 `method-undeclared` otherwise. */
@@ -500,12 +472,8 @@ export interface RelayPluginRequest {
    * no body. A streaming body rides chunked (undici forbids hand-set length
    * headers), so the server's streaming byte count is the size gate. */
   body?: ReadableStream<Uint8Array> | null
-  /** The body's content type, passed through to the plugin when set. */
   contentType?: string
-  /** The declared body size, when the local request carried one — sizes the
-   * header-wait budget and nothing else (a streaming body goes chunked). */
   contentLength?: number
-  /** The one request header passed through to the plugin beside `range`. */
   accept?: string
   range?: string
   /** Per-call header-wait override in milliseconds (PB-27): a bridged call
@@ -517,13 +485,9 @@ export interface RelayPluginRequest {
   headerTimeoutMs?: number
 }
 
-/** The inputs of one {@link RelayClient.upload} round-trip. */
 export interface RelayUploadOptions {
-  /** The ORIGINAL (non-virtual) session id, already restored by the caller. */
   sessionId: string
-  /** The file's display name, when the local request carried one. */
   name?: string
-  /** Optional MIME type hint forwarded when the local upload query carried one. */
   mediaType?: string
   /** The raw request body. `null` (a bodyless upload — the host route would
    * answer its own empty-stream business failure) forwards as an empty
@@ -534,14 +498,9 @@ export interface RelayUploadOptions {
   bytes?: number
 }
 
-/** The upstream answer one {@link RelayClient.http} round-trip carries. */
 export interface RelayHttpResult {
-  /** The underlying `/api` route's HTTP status. */
   status: number
-  /** The underlying response's content type, when it sent one. */
   contentType: string | undefined
-  /** The underlying response body, decoded as text (both registered routes
-   * answer buffered JSON). */
   body: string
 }
 
@@ -558,9 +517,7 @@ export interface RelayHttpResult {
 export interface RelayStreamOptions {
   uplink?: AsyncIterable<unknown>
   uplinkWindow?: { maxBytes: number; frameOverheadBytes: number }
-  /** Optional cached cursor for `session/follow` `snapshot-sync` negotiation. */
   knownCursor?: number
-  /** Optional per-stream override for the pre-first-frame timeout (used in tests). */
   firstFrameTimeoutMs?: number
 }
 
@@ -751,7 +708,6 @@ async function readPayload(
   }
 }
 
-/** One parsed NDJSON line's verdict. */
 type LineVerdict =
   | { kind: 'none' }
   | { kind: 'frame'; frame: unknown }
@@ -760,7 +716,6 @@ type LineVerdict =
   | { kind: 'info'; serverName?: string; deviceName?: string }
   | { kind: 'uplink'; streamId: string }
 
-/** A string field of an info line, or undefined — absent, blank or not a string. */
 function infoString(value: unknown): string | undefined {
   return typeof value === 'string' && value !== '' ? value : undefined
 }
@@ -786,15 +741,11 @@ function classifyParsed(parsed: unknown): LineVerdict {
     const reason = typeof detail.reason === 'string' ? detail.reason : undefined
     return { kind: 'error', error: new RelayError(code, message, undefined, reason) }
   }
-  // T59: a ping may carry the names as of NOW (`serverName` — the server's
-  // display name; `deviceName` — this device's name in its table). An old
-  // server's bare `{"type":"ping"}` carries neither and stays `none`.
   if (parsed.type === 'ping') {
     const serverName = infoString(parsed.serverName)
     const deviceName = infoString(parsed.deviceName)
     if (serverName !== undefined || deviceName !== undefined) return { kind: 'info', serverName, deviceName }
   }
-  // Any shape the protocol does not define — ignored.
   return { kind: 'none' }
 }
 
@@ -803,7 +754,7 @@ function classifyLine(line: string): LineVerdict {
   try {
     parsed = JSON.parse(line)
   } catch {
-    return { kind: 'none' } // a damaged line is skipped, never fatal
+    return { kind: 'none' }
   }
   return classifyParsed(parsed)
 }
@@ -813,7 +764,7 @@ async function parseStreamLine(line: string, decoder: TextDecoder): Promise<Line
   try {
     parsed = JSON.parse(line)
   } catch {
-    return { kind: 'none' } // a damaged line is skipped, never fatal
+    return { kind: 'none' }
   }
   if (isRecord(parsed) && parsed.type === 'gz') {
     if (typeof parsed.b64 !== 'string' || parsed.b64 === '') {
@@ -841,9 +792,6 @@ async function parseStreamLine(line: string, decoder: TextDecoder): Promise<Line
 export function createRelayClient(options: CreateRelayClientOptions): RelayClient {
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
-  // PC-05 + 2.5.x: the peer-virtual wiring passes the production margin; a plain
-  // client leaves it unset. Effective margin honors both peerRecoveryMarginMs
-  // and legacy uploadRecoveryMarginMs.
   const peerRecoveryMarginMs = Math.max(
     0,
     Number.isFinite(options.peerRecoveryMarginMs) ? options.peerRecoveryMarginMs! : 0,
@@ -861,17 +809,11 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
   let connectInFlight: Promise<RelayHandshake> | undefined
   let snapshotUnsupported = false
   const previewCache = new PreviewCache()
-  // T43 reconnect machinery: the armed timer handle, how many consecutive
-  // attempts have failed (the ladder index), when the armed timer fires, the
-  // code of the most recent failure, and whether the row teardown stopped
-  // the machinery.
   let retryTimer: unknown | undefined
   let retryAttempt = 0
   let nextRetryAt: number | null = null
   let lastError: string | undefined
   let stopped = false
-  // Digest of the credentials the machinery last SAW — the change detector
-  // behind credentialsChanged().
   const initialCredentials = currentCredentials()
   let credentialsDigest =
     initialCredentials === undefined ? undefined : relayCredentialsDigest(initialCredentials.url, initialCredentials.token)
@@ -921,11 +863,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     notify()
   }
 
-  /**
-   * The live credentials, or undefined — the requireCredentials logic
-   * without the announcement, shared with credentialsChanged's change
-   * detection.
-   */
   function currentCredentials(): { url: string; token: string } | undefined {
     const url = options.getServerUrl()
     const token = options.getToken()
@@ -955,8 +892,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     return creds
   }
 
-  // ---- the reconnect ladder (T43) ------------------------------------------
-
   function cancelRetry(): void {
     if (retryTimer !== undefined) {
       clock.clearTimeout(retryTimer)
@@ -972,9 +907,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
   }
 
   function scheduleRetry(): void {
-    // One wait at a time — a second offline entry while a timer is armed
-    // (e.g. a status-route connect failing between two ticks) leaves the
-    // armed timer in charge.
     if (stopped || retryTimer !== undefined) return
     const base = RETRY_STEPS_MS[Math.min(retryAttempt, RETRY_STEPS_MS.length - 1)]
     const delay = Math.round(base * (1 + clock.random() * RETRY_JITTER))
@@ -987,9 +919,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     retryTimer = undefined
     nextRetryAt = null
     if (stopped || state !== 'offline') return
-    // The attempt's own outcome drives the machine: success → online (ladder
-    // reset), a still-offline failure → scheduleRetry armed the next step,
-    // a wall (revoked/incompatible/unpaired) → cancelRetry ran.
     void connect().catch(() => {})
   }
 
@@ -1015,8 +944,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       listeners.delete(listener)
     }
   }
-
-  // ---- the T59 device-name sync ----------------------------------------------
 
   /**
    * True while THIS side's `deviceName` is the authority: a rename this
@@ -1052,7 +979,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     return deviceNamePushBusy || pendingDeviceName !== undefined
   }
 
-  /** The periodic info-refresh's armed timer (see {@link INFO_REFRESH_MS}). */
   let infoTimer: unknown | undefined
 
   /** Fold one heartbeat's names into the stored handshake (T59). */
@@ -1148,7 +1074,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     return true
   }
 
-  /** Flush a queued rename against the fresh online state (T59). */
   function flushPendingDeviceName(): void {
     if (pendingDeviceName === undefined) return
     const name = pendingDeviceName
@@ -1161,14 +1086,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     void pushDeviceName(name)
   }
 
-  /**
-   * The backend's one entry point (T59): the row's `serverName` was just
-   * committed. Online with a handshake, the name travels to the gateway only
-   * when it DIFFERS from the server's record — the settings page's
-   * server-driven write lands here with both sides equal, which is exactly
-   * what keeps the two ends from overwriting each other. Offline (or not yet
-   * handshaken), the name queues for the next `online`.
-   */
   function queueDeviceName(name: string): void {
     const trimmed = name.trim()
     if (trimmed === '') return
@@ -1283,7 +1200,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     notify()
   }
 
-  /** Arm one refresh tick; re-arms itself while the client stays online. */
   function armInfoRefresh(): void {
     const delay = infoRefreshDelay(options)
     if (delay <= 0 || infoTimer !== undefined || stopped) return
@@ -1394,9 +1310,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         return new RelayError(code, message, 403)
       }
     }
-    // 200 {ok:false} envelopes, 400/404/429 answers and anything else
-    // unheard-of: the body's error code is the answer, the state is not
-    // touched.
     if (code !== undefined) return new RelayError(code, message, status, undefined, detailsOf(error))
     // The bad-gateway band carries no relay body of its own — it is what a
     // reverse proxy answers when the gateway behind it is down (nginx: an
@@ -1425,30 +1338,10 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     setState('offline')
   }
 
-  /** `aborted` — a caller's signal, not a transport fault. */
   function abortedError(): RelayError {
     return new RelayError('aborted', 'the caller aborted the request')
   }
 
-  /**
-   * One request/response exchange (handshake, invoke, upload) with the
-   * shared timeout wiring. The URL and the RequestInit arrive PREBUILT —
-   * the JSON routes compose theirs from {@link requestInit}, the upload
-   * from {@link uploadInit} — so the body shape (serialized string or byte
-   * stream) stays the caller's business. Resolves only on a success
-   * envelope — 2xx plus `ok:true` — and then lifts a stale `offline` back
-   * to `online`, because a success proves the link. EVERY other outcome
-   * throws the mapped RelayError; transport failures (fetch rejection,
-   * mid-body cut, timeout) set `offline` first — EXCEPT on a route that
-   * opted out (`timeoutSetsOffline: false`, the invoke and upload routes):
-   * a slow call — a 28 MiB inline-image prompt or a 100 MiB attachment
-   * crawling up a slow link — and, since T51-fix, an upload CUT MID-STREAM
-   * (a reset under a huge body is the size gate and the drain doing their
-   * job, not a dead link) both fail THIS call and leave the connection
-   * state exactly where it was; the diagnostics still record the failure
-   * code. Only the handshake / stream-header legs and real network-layer
-   * failures on the opted-in routes judge the link.
-   */
   async function exchangeRequest(
     url: string,
     init: RequestInit,
@@ -1458,11 +1351,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
   ): Promise<Record<string, unknown>> {
     const timeoutMs = opts.timeoutMs ?? requestTimeoutMs
     const timeoutSetsOffline = opts.timeoutSetsOffline ?? true
-    // The transport-failure opt-out (T51-fix) is SEPARATE from the timeout
-    // one: the invoke route opts out of the timeout judging the link but
-    // keeps real transport deaths offline (the T43 reconnect ladder hangs
-    // off them); the upload route opts out of BOTH — a reset under a huge
-    // body is the size gate doing its job, not a dead link.
     const transportSetsOffline = opts.transportSetsOffline ?? true
     const controller = new AbortController()
     const onExternalAbort = (): void => {
@@ -1560,7 +1448,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         throw new RelayError('offline', timedOut ? `no response within ${activeTimeoutMs} ms` : messageOf(error))
       }
       if (response.status >= 200 && response.status < 300 && isRecord(payload) && payload.ok === true) {
-        // A success answers the link question: the last failure is superseded.
         lastError = undefined
         if (applySuccessState) setState('online')
         return payload
@@ -1572,8 +1459,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     }
   }
 
-  /** The JSON routes' one exchange: path + pre-serialized body over
-   * {@link exchangeRequest}. */
   async function exchange(
     pathName: string,
     bodyJson: string,
@@ -1668,7 +1553,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         try {
           own = (await options.computeOwnFingerprints()) ?? {}
         } catch {
-          // Own fingerprints unavailable — the verdict says so, honestly.
         }
         compat = compareFingerprints(handshakeInfo.fingerprints, own)
       }
@@ -1751,7 +1635,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     }
   }
 
-  /** controlled fast-path; see the interface note. */
   const NETWORK_HINT_MIN_GAP_MS = 3_000
   let lastNetworkHintAt = 0
   function networkRestored(): boolean {
@@ -1798,9 +1681,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       void connect().catch(() => {})
       return
     }
-    // The running attempt is the old credentials' dial. Joining it would be
-    // a no-op (T23a-fix2 dedupe) AND answer nothing about the new values —
-    // the follow-up below is the new dial (T43-fix).
     void inFlight.catch(() => {}).then(() => {
       if (stopped) return
       const latest = currentCredentials()
@@ -2067,7 +1947,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
           // answers JSON instead of the pairing HTML page.
           accept: request.accept ?? 'application/json',
           ...(request.range !== undefined ? { range: request.range } : {}),
-          // PB-9: the body's content type is the OTHER passthrough header.
           ...(hasBody && request.contentType !== undefined ? { 'content-type': request.contentType } : {}),
           'x-zr-plugin': request.plugin,
           'x-zr-plugin-version': request.version,
@@ -2100,9 +1979,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         // the link's. Same discipline as the invoke/upload timeouts
         // (T31-fix/T51-fix): no offline, no failure recorded on the link.
         if (signal?.aborted) throw abortedError()
-        // A call timeout judges THIS call, not the link — bodyless GET or
-        // body-bearing calls alike — while a genuine transport failure still
-        // marks the link offline.
         if (timedOut) {
           noteFailure('request-timeout')
           throw new RelayError('request-timeout', `no response within ${headerTimeoutMs} ms`)
@@ -2111,8 +1987,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         setState('offline')
         throw new RelayError('offline', messageOf(error))
       }
-      // Headers are here: every status — bridged answer or x-zen-remote-error
-      // refusal — travels to the caller verbatim, body untouched.
       return response
     } finally {
       // The header wait is over (or never started): no deadline on the body,
@@ -2193,8 +2067,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
 
     if (response.status < 200 || response.status >= 300 || response.body === null) {
       signal?.removeEventListener('abort', onExternalAbort)
-      // The refusal carries its code in the marker header (every
-      // plugin-bridge wall does) — surface it verbatim.
       const code = response.headers.get('x-zen-remote-error') ?? `http-${response.status}`
       const bodyText = await response.text().catch(() => '')
       throw new RelayError(code, bodyText === '' ? code : bodyText, response.status)
@@ -2232,7 +2104,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       first = await nextLine()
     } catch (error: unknown) {
       cleanupSignal()
-      try { void reader.cancel().catch(() => {}) } catch { /* ignore */ }
+      try { void reader.cancel().catch(() => {}) } catch {}
       if (signal?.aborted) throw abortedError()
       throw new RelayError('offline', messageOf(error))
     }
@@ -2244,12 +2116,11 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
           tunnelId = (parsed as { tunnel: string }).tunnel
         }
       } catch {
-        // Falls through to the refusal below.
       }
     }
     if (tunnelId === undefined) {
       cleanupSignal()
-      try { void reader.cancel().catch(() => {}) } catch { /* ignore */ }
+      try { void reader.cancel().catch(() => {}) } catch {}
       const code = response.headers.get('x-zen-remote-error') ?? 'internal'
       throw new RelayError(code, `the tunnel open stream never named a tunnel`, response.status)
     }
@@ -2270,7 +2141,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
                 try {
                   parsed = JSON.parse(line)
                 } catch {
-                  continue // a damaged line is skipped, like every NDJSON reader here
+                  continue
                 }
                 if (parsed === null || typeof parsed !== 'object') continue
                 const frame = parsed as { type?: unknown; b64?: unknown; reason?: unknown }
@@ -2285,7 +2156,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
                   }
                   return { done: true, value: undefined }
                 }
-                // ping and anything unrecognized: skipped.
               }
             } catch (err) {
               upstreamClosed = true
@@ -2296,7 +2166,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
           async return(): Promise<IteratorResult<Uint8Array>> {
             upstreamClosed = true
             cleanupSignal()
-            try { await reader.cancel() } catch { /* ignore */ }
+            try { await reader.cancel() } catch {}
             return { done: true, value: undefined }
           },
         }
@@ -2391,8 +2261,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     options: RelayStreamOptions | undefined,
   ): AsyncGenerator<unknown> {
     if (signal?.aborted) return
-    // Re-checked: the generator body runs at the first next(), so the
-    // credentials may have vanished since openStream validated them.
     const { url, token } = requireCredentials()
     const controller = new AbortController()
     const onExternalAbort = (): void => {
@@ -2400,7 +2268,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     }
     if (signal !== undefined) signal.addEventListener('abort', onExternalAbort)
 
-    // ---- the uplink pump's state (TA-1) --------------------------------
     const uplink = options?.uplink
     let uplinkIterator: AsyncIterator<unknown> | undefined
     let uplinkError: unknown
@@ -2508,9 +2375,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     async function* emitVerdict(verdict: LineVerdict, rearmAfterYield: boolean): AsyncGenerator<unknown, boolean> {
       if (verdict.kind === 'frame') {
         markFirstSemanticFrame()
-        // The idle clock measures TRANSPORT silence, not the consumer's
-        // processing time: it is paused across the yield and re-armed
-        // when the value is pulled.
         disarmIdle()
         yield verdict.frame
         if (rearmAfterYield) armIdle()
@@ -2539,11 +2403,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       }
       return false
     }
-    // Headers get the request timeout (+ peer recovery margin); the BODY is governed by the idle
-    // clock alone — a healthy stream stays silent for hours. The timer is
-    // disarmed the moment the response HEADERS arrive (it is cleared again
-    // in the finally for the pre-header failure paths), or it would abort
-    // every stream still alive past requestTimeoutMs (T23a-fix).
     const headerTimer = setTimeout(() => {
       headersTimedOut = true
       controller.abort()
@@ -2623,7 +2482,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
             uplinkEnded = true
             void flushUplink()
           } catch (error) {
-            // A host-side iterable failure is this stream's failure too.
             if (!controller.signal.aborted && !pumpStopped) {
               uplinkError = error
               controller.abort()
@@ -2637,7 +2495,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       reader = response.body.getReader()
       while (true) {
         const { done, value } = await reader.read()
-        armIdle() // bytes arrived — any line content refreshes the clock
+        armIdle()
         if (done) break
         if (value.byteLength === 0) continue
         let pos = 0
@@ -2681,7 +2539,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
           if (yield* emitVerdict(verdict, true)) return
         }
       }
-      // Tolerant tail: a final line without its newline still counts.
       if (pendingBytes > 0) {
         let tailBytes: Uint8Array
         if (pendingChunks.length === 1) {
@@ -2712,7 +2569,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       // (`out-of-order`, `uplink-overflow`, …), the actionable one.
       if (uplinkError !== undefined) throw uplinkError
       if (error instanceof RelayError) throw error
-      // Anything else escaping the body read is the transport dying.
       noteFailure('offline')
       setState('offline')
       throw new RelayError(
@@ -2734,9 +2590,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       // iterator is a no-op; a missing one is skipped.
       pumpStopped = true
       void Promise.resolve(uplinkIterator?.return?.()).catch(() => {})
-      // Release the body even if a custom fetchImpl ignored the signal —
-      // an in-flight reader keeps the connection's buffers alive. Cancel
-      // may reject on an already-dead stream; that is fine.
       if (reader !== undefined) reader.cancel().catch(() => {})
       // However we left the body — break, error line, normal end, caller
       // abort — the request itself must not linger: the server aborts its
@@ -2772,9 +2625,6 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     queueDeviceName,
     connect,
     reconnect,
-    // the two new surfaces. `probeHealth` is the
-    // authenticated GET /ping health check (never moves `state`);
-    // `networkRestored` is the controlled fast-path (offline-only + 3s gap).
     probeHealth,
     networkRestored,
     credentialsChanged,

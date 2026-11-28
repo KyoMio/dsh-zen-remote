@@ -29,13 +29,11 @@ test.after(() => harness.stop())
 const makeRow = (overrides) => harness.makeRow(overrides)
 const startClientServer = (row, overrides) => harness.startClientServer(row, overrides)
 
-// ---------------------------------------------------------------------------
 // PG-9: the peer management routes (/client/peer/*). Every route sits behind
 // the SAME walls the client prefix has always applied — admit (above), the
 // via-marker wall BEFORE dispatch (a remote device must never read or write
 // this machine's peer state), same-origin for the POSTs — and never echoes
 // key material (privateKeyHex, joinKey). A fake PeerEngine records the calls.
-// ---------------------------------------------------------------------------
 
 const PEER_STATUS_PATH = '/_dsh/zen-remote/client/peer/status'
 const PEER_JOIN_PATH = '/_dsh/zen-remote/client/peer/join'
@@ -179,7 +177,6 @@ test('PG-9 status: an engine with no network answers configured:false and no net
   }
 })
 
-// ---- PC-11a: the capacity facts (maxServers / mountedCount / limitReached) -----
 // peer/status joins client/status in reporting the SAME effective mount cap —
 // `effectiveMaxServers`, i.e. pool.maxServers(), the one synthesis point —
 // while `maxPeers` keeps its raw network-total meaning (includes this node).
@@ -300,7 +297,6 @@ test('PG-9 status: no engine wired answers 503 peer-unavailable', async () => {
   }
 })
 
-// ---- PC-11a-fix1: the capacity facts over a REAL RelayPool ---------------------
 // The fakePool getter overrides prove delegation; only a REAL createRelayPool
 // proves the production synthesis itself. One real pool over a real
 // (temporary) state file under os.tmpdir() drives BOTH
@@ -459,7 +455,6 @@ test('PC-11a-fix1 status: a real pool drives both routes to the same capacity fa
   assert.equal(peer.limitReached, false)
 })
 
-// ---- PC-14a: the sync-readiness facts (the third light's data) ------------------
 // peer/status grows one additive `sync` object derived from the facts the
 // engine and the pool ALREADY hold: which discovered peers are eligible
 // candidates, how many of them have a REAL pool mount (entryId = nodeId, the
@@ -535,7 +530,6 @@ test('PC-14a status: a real pool drives the sync facts live over the HTTP route 
   assert.ok(!('reason' in (await syncOf())), 'no derived reason enum exists')
   assert.ok(!('unmountedCount' in (await syncOf())), 'no redundant unmountedCount exists')
 
-  // The second mount recovers (its network came back): readyCount reaches 2.
   env.set('http://zr-peer-bbbb2222.virtual|peer-virtual', { serverId: 'bbbb2222', serverName: '客厅电脑' })
   assert.equal(pool.getByEntryId('bbbb2222').client.reconnect(), true, 'the offline mount redials')
   await settlePool()
@@ -547,7 +541,6 @@ test('PC-14a status: a real pool drives the sync facts live over the HTTP route 
     mismatchCount: 0,
   })
 
-  // The first link drops (mux path dies): readyCount drops immediately.
   pool.getByEntryId('aaaa1111').client.drop('offline')
   assert.deepEqual(await syncOf(), {
     readyCount: 1,
@@ -557,7 +550,6 @@ test('PC-14a status: a real pool drives the sync facts live over the HTTP route 
     mismatchCount: 0,
   })
 
-  // A re-dial caught mid-flight (`connecting`) drops readyCount to 0.
   pool.getByEntryId('bbbb2222').client.drop('connecting')
   assert.deepEqual(await syncOf(), {
     readyCount: 0,
@@ -567,7 +559,6 @@ test('PC-14a status: a real pool drives the sync facts live over the HTTP route 
     mismatchCount: 0,
   })
 
-  // Recovery rides the SAME real client: back to 1 ready.
   assert.equal(pool.getByEntryId('aaaa1111').client.reconnect(), true)
   await settlePool()
   const recovered = await syncOf()
@@ -600,25 +591,20 @@ test('PS-3a status: the 5-count sync object over the engine snapshot and pool cl
     }
   }
 
-  // 1. Not joined: zero everything.
   assert.deepEqual(await read(engineOf([], 'unconfigured', null)), {
     readyCount: 0, mountedCandidateCount: 0, candidateCount: 0, ignoredCount: 0, mismatchCount: 0,
   })
-  // 2. Joined and authorized, empty network.
   assert.deepEqual(await read(engineOf([])), {
     readyCount: 0, mountedCandidateCount: 0, candidateCount: 0, ignoredCount: 0, mismatchCount: 0,
   })
-  // 3. Every discovered device actively ignored.
   assert.deepEqual(
     await read(engineOf([peer('aaaa1111', '书房电脑', 'disabled', false), peer('bbbb2222', '客厅电脑', 'disabled', false)])),
     { readyCount: 0, mountedCandidateCount: 0, candidateCount: 0, ignoredCount: 2, mismatchCount: 0 },
   )
-  // 4. Eligible peers without real mounts: candidateCount=2, mountedCandidateCount=0.
   assert.deepEqual(
     await read(engineOf([peer('aaaa1111', '书房电脑', 'eligible', false), peer('bbbb2222', '客厅电脑', 'eligible', false)])),
     { readyCount: 0, mountedCandidateCount: 0, candidateCount: 2, ignoredCount: 0, mismatchCount: 0 },
   )
-  // 5. Every candidate mounted and handshake-online.
   assert.deepEqual(
     await read(
       engineOf([peer('aaaa1111', '书房电脑', 'eligible', true), peer('bbbb2222', '客厅电脑', 'eligible', true)]),
@@ -627,7 +613,6 @@ test('PS-3a status: the 5-count sync object over the engine snapshot and pool cl
     ),
     { readyCount: 2, mountedCandidateCount: 2, candidateCount: 2, ignoredCount: 0, mismatchCount: 0 },
   )
-  // 6. Mixed: both mounted, one online, one offline.
   assert.deepEqual(
     await read(
       engineOf([peer('aaaa1111', '书房电脑', 'eligible', true), peer('bbbb2222', '客厅电脑', 'eligible', true)]),
@@ -636,7 +621,6 @@ test('PS-3a status: the 5-count sync object over the engine snapshot and pool cl
     ),
     { readyCount: 1, mountedCandidateCount: 2, candidateCount: 2, ignoredCount: 0, mismatchCount: 0 },
   )
-  // 6b. One candidate mounted and online, another candidate unmounted (e.g. maxServers reached or unselected).
   assert.deepEqual(
     await read(
       engineOf([peer('aaaa1111', '书房电脑', 'eligible', true), peer('bbbb2222', '客厅电脑', 'eligible', false)]),
@@ -645,7 +629,6 @@ test('PS-3a status: the 5-count sync object over the engine snapshot and pool cl
     ),
     { readyCount: 1, mountedCandidateCount: 1, candidateCount: 2, ignoredCount: 0, mismatchCount: 0 },
   )
-  // 7. A local TOFU mismatch counts in mismatchCount alongside mounted candidate counts.
   assert.deepEqual(
     await read(
       engineOf([peer('aaaa1111', '书房电脑', 'eligible', true), peer('cccc3333', '换了钥的机器', 'identity-mismatch', false)]),
@@ -654,7 +637,6 @@ test('PS-3a status: the 5-count sync object over the engine snapshot and pool cl
     ),
     { readyCount: 1, mountedCandidateCount: 1, candidateCount: 1, ignoredCount: 0, mismatchCount: 1 },
   )
-  // 8. Pure counts stay factual regardless of gatewayState (gatewayState gates light/exit separately).
   assert.deepEqual(
     await read(
       engineOf([peer('aaaa1111', '书房电脑', 'eligible', true)], 'offline'),
@@ -755,7 +737,6 @@ test('PG-9 join: a valid invite reaches joinNetwork verbatim; a bad one never le
     assert.equal(empty.status, 400)
     assert.equal(calls.length, 1, 'only the valid join reached the engine')
 
-    // GET on a POST route answers 405.
     const wrongMethod = await request(port, { method: 'GET', path: PEER_JOIN_PATH })
     assert.equal(wrongMethod.status, 405)
   } finally {
@@ -827,7 +808,6 @@ test('PG-9 toggle-mount: mounted:false disables the node, mounted:true re-enable
     })
     assert.equal(on.status, 200)
     assert.deepEqual(calls, [['disable', 'aaaa1111', true], ['disable', 'aaaa1111', false]], 'the node id is normalized, disabled = !mounted')
-    // Junk bodies refuse locally.
     for (const body of [{ nodeId: 'aaaa1111' }, { mounted: false }, { nodeId: '', mounted: true }, { nodeId: 'aaaa1111', mounted: 'no' }]) {
       const bad = await request(port, { method: 'POST', path: PEER_TOGGLE_MOUNT_PATH, headers: sameOrigin(port), body })
       assert.equal(bad.status, 400)
@@ -929,7 +909,6 @@ test('PAS-4a peer/status revokedNotice, dismiss-revoked, and leave gatewaySynced
 })
 
 test('PAS-4a peer join by gatewayUrl (Path A): credentials required, ephemeral login+logout, selectionToken, and scheme safety', async () => {
-  // 1. Missing email/password returns 400 credentials-required without hitting network.
   {
     const { engine, calls } = makePeerEngine()
     const fetchCalls = []
@@ -1087,7 +1066,6 @@ test('PAS-4a peer join by gatewayUrl (Path A): credentials required, ephemeral l
     }
   }
 
-  // 4. Empty account networks -> 404 no-network; unreachable gateway -> 502 gateway-unreachable.
   {
     const { engine } = makePeerEngine()
     const fetchEmpty = async (url) => {
@@ -1174,7 +1152,6 @@ test('PS-4a peer join mode=advanced: assembles invite server-side and returns ty
   const { engine, calls } = makePeerEngine()
   const { server, port } = await startClientServer(makeRow(), { getPeerEngine: () => engine })
   try {
-    // Valid split fields with leading/trailing spaces preserved in joinKey.
     const keyed = await request(port, {
       method: 'POST',
       path: PEER_JOIN_PATH,
@@ -1185,7 +1162,6 @@ test('PS-4a peer join mode=advanced: assembles invite server-side and returns ty
     assert.deepEqual(JSON.parse(keyed.body), { ok: true })
     assert.deepEqual(calls.pop(), ['join', 'zr-net://10.0.0.1:4088/0123456789abcdef#%20padded%20key%20'])
 
-    // Valid keyless manual-approval split fields.
     const keyless = await request(port, {
       method: 'POST',
       path: PEER_JOIN_PATH,
@@ -1195,7 +1171,6 @@ test('PS-4a peer join mode=advanced: assembles invite server-side and returns ty
     assert.equal(keyless.status, 200)
     assert.deepEqual(calls.pop(), ['join', 'zr-net://gw.example.com:19393/0123456789abcdef'])
 
-    // Invalid gateway / networkId / lone surrogate joinKey return 400 with exact codes and zero engine calls.
     for (const [body, expectedCode] of [
       [{ mode: 'advanced', gatewayAddress: 'bad host', networkId: '0123456789abcdef' }, 'bad-adv-gateway'],
       [{ mode: 'advanced', gatewayAddress: 123, networkId: '0123456789abcdef' }, 'bad-adv-gateway'],

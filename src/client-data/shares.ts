@@ -31,78 +31,49 @@ import { isVirtual } from '../virtual-id.ts'
 import { createLatestGate } from './settings-form.ts'
 import { zh } from '../client/locales.ts'
 
-/** Same-origin admin shares route (host half: T33a, src/admin-routes.ts). */
 export const ADMIN_SHARES_ROUTE = '/_dsh/zen-remote/admin/shares'
 
-/** One shared session as the parts render it. `asOf` is the parse time that
- * anchors the local countdown decay (the wire has no such field). */
 export interface ShareEntryView {
   sessionId: string
   sharedAt: number
   lastActivityAt: number
   busy: boolean
-  /** Idle time left at `asOf`; null = busy (not counting down). */
   remainingMs: number | null
   viewers: number
   title: string | null
-  /** When this row was parsed off a GET body (Date.now() of the refresh). */
   asOf: number
 }
 
-/** Everything the parts read off the store, one frozen object per change. */
 export interface SharesSnapshot {
-  /**
-   * The deployment role, wired by the registration from the SAME decision
-   * the settings page makes (row document first, client-config probe as the
-   * fallback — settings-form.ts's settingsRoleOf). `'unknown'` until that
-   * wiring answers: nothing polls, the parts render nothing. `'client'`
-   * hides the parts and stops the polling; switching back to host resumes.
-   */
   role: 'unknown' | 'host' | 'client'
   /** One GET has answered ok — parts render nothing before this. */
   ready: boolean
   entries: readonly ShareEntryView[]
 }
 
-/** The locale keys `describeShare` needs, as its formatter accepts them. */
 export type ShareTextKey =
   | 'shareRemoteStateOff'
   | 'shareRemoteBusy'
   | 'shareRemoteRemainingHours'
   | 'shareRemoteRemainingMinutes'
 
-/** Minimal shape of the framework `t` seat over the plugin's namespace. */
 export type ShareTextFormatter = (key: ShareTextKey, params?: Record<string, number>) => string
 
-/** `{count}` interpolation, the same contract the locale dictionaries use. */
 function interpolate(text: string, params: Record<string, number> | undefined): string {
   return params === undefined ? text : text.replace(/\{(\w+)\}/g, (raw, key: string) => (
     Object.hasOwn(params, key) ? String(params[key]) : raw
   ))
 }
 
-/** Default formatter: the plugin's Chinese dictionary (the key-set source of
- * truth). Components pass their real framework `t`, so the default only
- * serves the pure-function callers (check script, non-React reads). */
 export function createZhShareFormatter(): ShareTextFormatter {
   return (key, params) => interpolate(zh[key], params)
 }
 
-/** The icon's three states and the hover line (T33b spec). */
 export interface ShareDescription {
   state: 'off' | 'on' | 'watched'
   remainingText: string
 }
 
-/**
- * Map one entry — or the absence of one — to the remote icon's state and its
- * hover text. The idle countdown decays locally from the entry's `asOf` stamp
- * (a ≤30 s-poll skew beats a frozen number), floors at zero, reads as hours
- * once above the hour and minutes below it, and swaps to the busy copy when
- * the session is not counting down at all. A session with a desktop client
- * watching reads `watched` regardless of the countdown — the countdown stays
- * in the hover text.
- */
 export function describeShare(
   entry: ShareEntryView | undefined | null,
   now: number,
@@ -121,10 +92,6 @@ export function describeShare(
   return { state: entry.viewers > 0 ? 'watched' : 'on', remainingText }
 }
 
-// --- share/unshare outcomes ---------------------------------------------------
-
-/** Parse one GET body tolerantly: a garbage shape is an empty table, a
- * garbage row is dropped — never a throw into the polling loop. */
 export function parseSharesBody(body: unknown, now: number): ShareEntryView[] {
   const raw = body !== null && typeof body === 'object'
     ? (body as { shares?: unknown }).shares
@@ -153,25 +120,15 @@ export function parseSharesBody(body: unknown, now: number): ShareEntryView[] {
   return entries
 }
 
-/** How one share/unshare/unshare-all POST ended. A refused action carries
- * the server's error `code` when it sent one (`subagent-session`,
- * `no-session`, …) for the alert copy to key on. */
 export type ShareActionOutcome =
   | { ok: true }
   | { ok: false, code?: string, message?: string }
 
-/** The action verbs the POST route takes (mirror of the server's set). */
 export type ShareAction = 'share' | 'unshare' | 'unshare-all'
 
-/** The locale keys `shareFailText` needs. */
 export type ShareFailTextKey = 'shareRemoteFailSubagent' | 'shareRemoteFailEmpty' | 'shareRemoteFailGeneric'
 export type ShareFailTextFormatter = (key: ShareFailTextKey) => string
 
-/**
- * The one-line `window.alert` copy for a refused action (T33b-fix): the
- * share-specific server codes map to their reasons, everything else —
- * including every unshare failure — reads as the generic retry line.
- */
 export function shareFailText(outcome: { ok: boolean, code?: string }, action: ShareAction, t: ShareFailTextFormatter): string {
   if (action === 'share') {
     if (outcome.code === 'subagent-session') return t('shareRemoteFailSubagent')
@@ -180,38 +137,18 @@ export function shareFailText(outcome: { ok: boolean, code?: string }, action: S
   return t('shareRemoteFailGeneric')
 }
 
-// --- the mobile info-card row (T67) --------------------------------------------
-
-/** The keys the info-card row reads: the icon's words, the one new state
- * word (the icon only ever colored the on state, it never had copy for it),
- * and the settings list's viewers line (reused verbatim). The component's
- * real `t` seat carries the whole dictionary, so it assigns cleanly; the
- * check/test doubles just answer these keys. */
 export type ShareCardFormatterKey =
   | ShareTextKey
   | 'shareRemoteStateOn'
   | 'settings.shareViewers'
 export type ShareCardFormatter = (key: ShareCardFormatterKey, params?: Record<string, unknown>) => string
 
-/** What the info-card「远程访问」row renders (T67). */
 export interface ShareCardRemoteView {
-  /** Host role + an answered table + not a subagent session — the exact
-   * gate the title-row icon and the menu item use. */
   visible: boolean
-  /** Whether the switch reads on (the session is in the table). */
   shared: boolean
-  /** The description line under the label: state word, then (when on) the
-   * watchers count if any, then the idle countdown / busy copy verbatim
-   * from {@link describeShare}. */
   line: string
 }
 
-/**
- * Derive the info-card「远程访问」row from the shares snapshot (T67). The
- * visibility gate is the shared one; the description reuses the icon's
- * words (`shareRemoteStateOn` is the one new state word — the icon only
- * ever colored that state, it never had copy for it).
- */
 export function shareCardRemoteView(args: {
   sessionId?: string | undefined
   ready: boolean
@@ -234,8 +171,6 @@ export function shareCardRemoteView(args: {
   return { visible: true, shared, line: parts.join(' · ') }
 }
 
-// --- the store ---------------------------------------------------------------
-
 /** Whether the page is currently visible, plus change notifications — the
  * seam that keeps the poll cadence visibility-shaped while staying
  * testable (the check script injects a controllable source). */
@@ -244,8 +179,6 @@ export interface VisibilitySource {
   subscribe(listener: () => void): () => void
 }
 
-/** The real source: `visibilitychange` off `document` (Node: always visible,
- * never notifying). */
 export const documentVisibility: VisibilitySource = {
   visible: () => typeof document === 'undefined' || document.visibilityState !== 'hidden',
   subscribe: (listener) => {
@@ -255,30 +188,16 @@ export const documentVisibility: VisibilitySource = {
   },
 }
 
-/** The store face the three T33b parts share. */
 export interface SharesStore {
-  /** The current snapshot — a stable frozen reference until the next change. */
   getSnapshot(): SharesSnapshot
-  /** Observe snapshot replacements; polling runs while at least one
-   * listener is attached AND the wired role is host AND the page is
-   * visible. */
   subscribe(listener: () => void): () => void
-  /** Wire the deployment role (settings-form.ts's settingsRoleOf verdict,
-   * re-applied on every configForms snapshot update). Flipping back to host
-   * resumes polling with an immediate pull; flipping to client stops it. */
   setRole(role: 'host' | 'client'): void
-  /** GET now (latest-wins). @returns whether an ok body landed. */
   refresh(): Promise<boolean>
-  /** POST share, then refresh immediately. @returns the action's outcome. */
   share(sessionId: string): Promise<ShareActionOutcome>
-  /** POST unshare for one session, then refresh. @returns the outcome. */
   unshare(sessionId: string): Promise<ShareActionOutcome>
-  /** POST unshare-all, then refresh. @returns the outcome. */
   unshareAll(): Promise<ShareActionOutcome>
 }
 
-/** Poll cadence while the page is visible, the role is host, and at least
- * one part is mounted. */
 export const SHARES_POLL_MS = 30_000
 
 /**
@@ -317,15 +236,11 @@ export function createSharesStore(
   }
 
   const refresh = async (): Promise<boolean> => {
-    // A client (or not-yet-wired) deployment never asks: the route does not
-    // exist there, and the settings-page rule holds — no wasted admin/* 404s.
     if (role !== 'host') return false
     const ticket = gate.next()
     try {
       const res = await fetchImpl(ADMIN_SHARES_ROUTE, { cache: 'no-store' })
       if (!gate.isLatest(ticket)) return false
-      // 404 during a plugin reload, a 5xx, a broken body — all fail exactly
-      // this round: keep the last table, answer false, retry next tick.
       if (!res.ok) return false
       const body = await res.json().catch(() => undefined) as unknown
       if (body === undefined || (body as { ok?: unknown }).ok !== true) return false
@@ -356,7 +271,6 @@ export function createSharesStore(
     } catch {
       outcome = { ok: false }
     }
-    // The action landed — the table must say so before the next poll tick.
     if (outcome.ok) await refresh()
     return outcome
   }
@@ -375,16 +289,13 @@ export function createSharesStore(
   const onVisibility = (): void => {
     if (role !== 'host' || listeners.size === 0) return
     if (visibility.visible()) {
-      // Becoming visible pulls once immediately, then resumes the cadence.
       void refresh()
       startTimer()
     } else {
-      // Hidden: the timer is really gone, not just gated inside the tick.
       stopTimer()
     }
   }
 
-  /** Reconcile the poll machinery with (role, listeners, visibility). */
   const syncPolling = (): void => {
     const shouldRun = role === 'host' && listeners.size > 0
     if (!shouldRun) {
@@ -401,8 +312,6 @@ export function createSharesStore(
       return
     }
     if (timer === undefined) {
-      // Fresh run — first subscriber, or a client→host flip: pull once right
-      // away instead of leaving the first table up to one cadence away.
       void refresh()
       startTimer()
     }
@@ -434,10 +343,6 @@ export function createSharesStore(
 
 let singleton: SharesStore | undefined
 
-/** The page-wide store every registered part reads — one poll loop no
- * matter how many of the menu items, the header icon and the settings
- * list are mounted at once. Created lazily over the real fetch, so the
- * check script never constructs it. */
 export function getSharesStore(): SharesStore {
   singleton ??= createSharesStore((input, init) => fetch(input, init))
   return singleton

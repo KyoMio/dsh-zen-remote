@@ -13,7 +13,6 @@ process.on('exit', () => { try { fs.rmSync(TEMP_HOME, { recursive: true, force: 
 const FLUSH = () => new Promise((resolve) => setImmediate(resolve))
 const loadEntry = () => import('../lan-gate.mjs')
 
-/** Runs apply() on a mocked ctx and resolves the spawn options it produced. */
 async function spawnWith({ env = {}, config, webServerPort }) {
   const saved = { ...process.env }
   for (const key of ['LAN_GATE_TARGET_PORT', 'LAN_GATE_UPSTREAM_TOKEN_URL']) delete process.env[key]

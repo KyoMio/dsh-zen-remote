@@ -441,7 +441,6 @@ test('PNG byte layer and PngStitchWriter single & multi-IDAT round-trips', async
     assert.throws(() => splitIdatBytes(bytes, 0), /invalid IDAT chunk size/)
   }
 
-  // Small single-IDAT round-trip + row/height guards
   {
     const W = 3
     const H = 5
@@ -481,8 +480,6 @@ test('PNG byte layer and PngStitchWriter single & multi-IDAT round-trips', async
     await assert.rejects(() => overfed.writeRow(rows[1]), /exceeds the declared height/)
   }
 
-  // Multi-IDAT end-to-end: wide rows keep row-count small (~192 awaits vs 8192)
-  // while crossing MAX_IDAT_CHUNK_BYTES (>=2 IDAT chunks) in < 50ms.
   {
     const W = 4096
     const H = 192

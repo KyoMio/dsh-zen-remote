@@ -1,13 +1,11 @@
 // 网关管理页（GC-10 重构）：页头只读运行态条 + 条件安全告警横幅 +
 // 「用户管理 / 用户组 / 网关与发信设置」三标签页工作台。
 //
-// 数据面（GC-10b 收口）：runtime / settings / groups / users 四张管理切片全部
 // 由 App.tsx 统一持有并经 props 注入（进入视图拉取 + 3 秒可见性受控轮询 +
 // 面板动作后的补拍都写回 store），本页不再自建 ConsoleClient、不再维护本地
 // 影子状态与自己的 ManagedRefreshCycle——App 是唯一请求源，杜绝双客户端
 // 各拉各的。面板内的增删改走注入的同一客户端，成功后经 onRefresh* 回调由
 // App 补拍对应切片。
-//
 // 安全红线：安全告警只有非阻塞的 warn-tint 提示横幅，绝不提供
 // 「允许不安全连接」开关；运行态展示全部来自 /admin/runtime 的脱敏视图。
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -136,8 +134,6 @@ export function adminErrorToKey(err: unknown): LocaleKey {
       return 'error.generic';
   }
 }
-
-// ---------------------------------------------------------------- 运行态与概览仪表盘
 
 /** 存储引擎的展示名（脱敏：只有引擎名，绝无连接串） */
 function storageLabel(driver: 'sqlite' | 'postgres'): string {
@@ -329,12 +325,8 @@ function SecurityAdvisories(props: { t: TranslateFn; warnings: SecurityWarning[]
   );
 }
 
-// ---------------------------------------------------------------- 多标签页
-
 const TAB_ORDER = ['users', 'groups', 'gateway', 'advanced', 'tls', 'email', 'apiKey'] as const;
 type AdminTab = (typeof TAB_ORDER)[number];
-
-// ---------------------------------------------------------------- 主视图
 
 export function AdminView(props: AdminViewProps) {
   const {
@@ -463,7 +455,6 @@ export function AdminView(props: AdminViewProps) {
       setUpdateView(fresh);
       await onRefreshRuntime();
     } catch {
-      /* ignore */
     }
   }, [client, onRefreshRuntime]);
 
@@ -474,8 +465,6 @@ export function AdminView(props: AdminViewProps) {
     }
   }, []);
 
-  // 任一管理切片末次刷新失败时给一条非阻塞提示：面板显示的是旧数据兜底，
-  // 不阻塞标签页（成功补拍后 adminError 归 null，提示自动消失）
   const anySliceError =
     adminError.runtime !== null ||
     adminError.settings !== null ||

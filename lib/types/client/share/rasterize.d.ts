@@ -299,19 +299,5 @@ export interface RasterizedSlice {
  * fails loudly once per page load instead. Failure is sticky.
  */
 export declare function ensureProbe(): Promise<void>;
-/**
- * Rasterize a rendered share card into a PNG sequence.
- *
- * Pipeline: probe once → measure a clone at base width → bucket turns (pure)
- * → measure wide/ultra turns at their final widths → plan slices (pure) →
- * per slice: prune a clone to the slice, measure, serialize into SVG, paint,
- * release. The returned blobs are owned by the caller (object URLs etc.).
- *
- * `unified` (ticket 07) flips both planning decisions the stitch depends on:
- * one global logical width (re-measured once at 390 or 780 — a card that
- * lifts ANY turn to wide renders every turn wide) and one global budget
- * lever, so `stitchWidth` comes back as the single physical width every slice
- * shares and png-stitch.ts can concatenate the scanlines into one PNG.
- */
 export declare function rasterizeShareCard(card: HTMLElement, options?: RasterizeOptions): Promise<RasterizeResult>;
 //# sourceMappingURL=rasterize.d.ts.map

@@ -50,10 +50,6 @@ export function installWorkbenchRefClose(ctx: ClientContext): void {
       const target = event.target
       if (!(target instanceof Element)) return
       if (target.closest(REF_SELECTOR) === null) return
-      // closeOpenSidebar re-reads the open state at fire time: the tap's own
-      // handler chain (or a second tap) may already have closed the panel —
-      // better-sidebar's toggle is a toggle, and blind-clicking it would
-      // REOPEN what just closed.
       setTimeout(() => { closeOpenSidebar() }, 0)
     }
     document.addEventListener('click', onClick, true)

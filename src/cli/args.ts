@@ -40,25 +40,18 @@ export type CliCommand =
 export type CliRoleIssue = 'invalid'
 
 export interface CliOptions {
-  /** Raw `--lang` value — `resolveCliLang` (i18n.ts) interprets it later. */
   lang?: string
   json: boolean
   yes: boolean
   noWait: boolean
   /** Explicit IPC socket path; discovery probes only this when present. */
   socket?: string
-  /** Seconds to wait for DSH to come up; default 20. */
   wait: number
-  /** `status --debug` without a path: write the default filename. */
   debug: boolean
-  /** `status --debug <outPath>`: the exact output file. */
   debugPath?: string
-  /** Raw `--role` value, preserved verbatim. */
   role?: string
   roleIssue?: CliRoleIssue
-  /** `--profile p1,p2` split on commas, trimmed, empties dropped. */
   profile?: string[]
-  /** `--ingress` value (caddy | cloudflared | external | lan). */
   ingress?: string
   /** `--mode` — a synonym of `--ingress`, kept separately for callers that
    * want to know which spelling the user used. */
@@ -92,11 +85,9 @@ export interface ParsedCliArgs {
    * URL, an entry id). `--all` as the revoke/unpair target becomes
    * `options.all` instead. */
   target?: string
-  /** The unrecognized command words, joined for the error message. */
   unknownCommand?: string
 }
 
-/** `--flag value` options, mapped onto CliOptions field names. */
 const VALUE_OPTIONS: Readonly<Record<string, 'lang' | 'socket' | 'wait' | 'role' | 'profile' | 'ingress' | 'mode' | 'domain' | 'cfToken' | 'email' | 'password' | 'network' | 'httpsPort' | 'publicUrl' | 'tunnelId' | 'proxy' | 'deviceRole' | 'hostUrl' | 'code' | 'name' | 'invite'>> = {
   '--lang': 'lang',
   '--socket': 'socket',
@@ -299,7 +290,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     const valueField = VALUE_OPTIONS[token]
     if (valueField !== undefined) {
       const next = argv[index]
-      if (next === undefined || next.startsWith('-')) continue // missing value — leave the field unset
+      if (next === undefined || next.startsWith('-')) continue
       index += 1
       assignValue(valueField, next, options)
       continue

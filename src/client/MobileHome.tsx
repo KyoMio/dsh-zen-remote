@@ -15,7 +15,6 @@ import { NS } from './locales.ts'
 import { GO_HOME_EVENT } from './nav-store.ts'
 import { hasLayer, popLayer, pushLayer } from './history-nav.ts'
 
-/** The phone shell's one page-stack step: session list -> session. */
 const SESSION_LAYER = 'session'
 import type { createNavStore } from './nav-store.ts'
 import type { WorkspaceFilter } from './nav-store.ts'
@@ -26,19 +25,14 @@ import { hiddenRemoteWorkspaceIds } from '../client-data/remote-workspace-visibi
 import { CLIENT_CONFIG_CHANGED_EVENT, clientConfig } from './client-config.ts'
 import { MobileHomeChips, MobileHomeChipsSheetBody } from './MobileHomeChips.tsx'
 
-/** Full props for the phone home screen (shell.overlay entry). */
 export type MobileHomeProps =
   & PropsRuntime<'shell.overlay'>
   & PropsStore<ReturnType<typeof createNavStore>>
   & PropsLocale<typeof NS>
   & {
-    /** Bound ctx.uiWorkspace.openSession(id). */
     openSession: (id: SessionId) => void
-    /** Bound ctx.workspaces.startSession(workspaceId?). */
     startSession: (workspaceId?: WorkspaceId) => void
-    /** Bound ctx.sessionLogDownload.download() — the session-log chip (S5). */
     downloadSessionLog: (id: SessionId) => void
-    /** Bound ctx.workspaces.archiveSession(id) — the row swipe action. */
     archiveSession: (id: SessionId) => Promise<void>
     /**
      * 0.1.2 的待处理交互选择器标准 prop；0.1.1 没有这个 prop，运行时读到
@@ -47,19 +41,10 @@ export type MobileHomeProps =
     useSessionPendingInteraction?: UsePendingInteractions
   }
 
-/** Phone breakpoint: below the tablet range, where the app-shell layout applies. */
 const PHONE_QUERY = '(max-width: 767px)'
 
-/**
- * Empty pending-interaction map singleton: when the 0.1.2 source is absent
- * the fallback hook returns THIS map, so the selector sees one stable
- * reference across renders — a fresh Map per render would make every
- * selector result a new reference and loop the list into infinite
- * re-renders. Module-level on purpose.
- */
 const EMPTY_PENDING_MAP: ReadonlyMap<SessionId, unknown> = new Map()
 
-/** 0.1.1 兜底：恒返回空 Map 的替身 hook（见组件里 useSessionPendingInteraction ?? EMPTY_PENDING_HOOK）。 */
 const EMPTY_PENDING_HOOK: UsePendingInteractions =
   <S,>(sel: (m: ReadonlyMap<SessionId, unknown>) => S) => sel(EMPTY_PENDING_MAP)
 
@@ -135,7 +120,6 @@ function SwipeRow({ open, onOpenChange, onArchive, archiveLabel, children }: {
       if (Math.hypot(dx, dy) < SWIPE_SLOP) return
       lock.current = Math.abs(dx) > SWIPE_SLOPE * Math.abs(dy) ? 'h' : 'v'
       if (lock.current === 'v') return
-      // Re-anchor so the card starts moving from here, not with a 10px jump.
       start.current = { x: t.clientX, y: t.clientY }
       return
     }
@@ -151,8 +135,6 @@ function SwipeRow({ open, onOpenChange, onArchive, archiveLabel, children }: {
   }
 
   const guardClick = (navigate: () => void): void => {
-    // A tap on an open (or mid-drag) card closes it; navigation needs a
-    // second, clean tap. Matches every list app's swipe convention.
     if (open || lock.current === 'h') onOpenChange(false)
     else navigate()
   }
@@ -185,7 +167,6 @@ function SwipeRow({ open, onOpenChange, onArchive, archiveLabel, children }: {
     </li>
   )
 }
-
 
 /** Live matchMedia hook for the phone breakpoint. */
 function usePhone(): boolean {
@@ -279,8 +260,6 @@ export function MobileHome({
   const [iconBroken, setIconBroken] = useState(false)
   const view = useStore((s) => s.view)
   const pinned = useStore((s) => s.workspace)
-  // Whole snapshots: both stores keep unchanged rows identity-stable, and the
-  // list re-renders on any session change anyway (the running dots live here).
   const sessions = useSessions((s) => s)
   const workspaces = useWorkspaces((s) => s)
   const [sheet, setSheet] = useState<'filter' | 'chips' | 'new-session' | null>(null)
@@ -461,7 +440,6 @@ export function MobileHome({
   // "dispatch a click on the official control" approach.
   const openSettings = (): void => {
     const area = document.querySelector<HTMLElement>('[class$="_settingsArea"]')
-    // Older DSH: the settings modal's own trigger sits in the settings area.
     const direct = area?.querySelector<HTMLButtonElement>('button[aria-haspopup="dialog"]')
     if (direct) {
       direct.click()
@@ -514,9 +492,6 @@ export function MobileHome({
 
   return (
     <>
-      {/* Hero (new blank session) renders no conversation.session.header, so the
-        * header-slot back button doesn't exist there. This floating fallback is
-        * hidden by CSS whenever the real header back is mounted. */}
       {view === 'session' && (
         <button
           type="button"
@@ -611,11 +586,6 @@ export function MobileHome({
         aria-label={t('newSession')}
         title={t('newSession')}
         onClick={() => {
-          // UX-3: never enter a dangling no-workspace session. With "all"
-          // selected (the common case — the host's own sessions belong to no
-          // workspace) the decision either auto-starts the only workspace or
-          // opens the workspace drawer first; the session then starts with a
-          // workspace attached from the first frame.
           const action = decideNewSessionAction(
             selectedWorkspace?.workspaceId,
             workspaces.items.map((item) => item.workspaceId),
@@ -637,14 +607,6 @@ export function MobileHome({
             aria-label={t('close')}
             onClick={() => setSheet(null)}
           />
-          {/* Three sheets share this one container (chrome + S6 drag-to-close
-            * + mask-click-close, all keyed off data-mobile-nav="home-sheet"
-            * generically — effects/gestures.ts): the workspace switcher
-            * (role="menu", unchanged), the UX-3 new-session workspace pick
-            * (role="menu" — its rows navigate and close), and the S5
-            * chip-customize toggle list (MobileHomeChipsSheetBody, no menu
-            * semantics — its rows are switches, not menu items that close
-            * the sheet on click). */}
           <div data-mobile-nav="home-sheet" role={sheet === 'chips' ? undefined : 'menu'}>
             {sheet === 'filter' && (
               <>
@@ -688,9 +650,6 @@ export function MobileHome({
                     role="menuitem"
                     data-mobile-nav="home-sheet-item"
                     onClick={() => {
-                      // Pin the list to the picked workspace (so backing out
-                      // of the blank session lands on ITS list) and start the
-                      // session with that workspace from the first frame.
                       actions.filter(item.workspaceId)
                       enter(() => startSession(item.workspaceId))
                     }}

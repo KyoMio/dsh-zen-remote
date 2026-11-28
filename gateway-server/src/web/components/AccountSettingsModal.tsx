@@ -76,7 +76,7 @@ function accountErrorToKey(err: unknown): LocaleKey {
   }
 }
 
-/** 配额进度条的 4px 轨道（白名单内不能改 global.css，内联样式走 CSP 已允许的 style 属性） */
+/** 配额进度条的 4px 轨道。当前 CSP 允许 style 属性（style-src 含 'unsafe-inline'），样式内联在属性里。 */
 function UsageMeter(props: { percent: number; level: UsageLevel; label: string }) {
   const fill = props.level === 'danger' ? 'var(--danger)' : props.level === 'warn' ? 'var(--warn)' : 'var(--accent)';
   return (
@@ -89,8 +89,6 @@ function UsageMeter(props: { percent: number; level: UsageLevel; label: string }
     </div>
   );
 }
-
-// ---------------------------------------------------------------- 区块 1：配额摘要
 
 function QuotaSummarySection(props: { t: TranslateFn; locale: Locale; user: PublicUser; quota: UserQuotaSummary }) {
   const { t, locale, user, quota } = props;
@@ -164,8 +162,6 @@ function QuotaSummarySection(props: { t: TranslateFn; locale: Locale; user: Publ
     </section>
   );
 }
-
-// ---------------------------------------------------------------- 区块 2：修改密码
 
 function ChangePasswordSection(props: {
   t: TranslateFn;
@@ -249,8 +245,6 @@ function ChangePasswordSection(props: {
   );
 }
 
-// ---------------------------------------------------------------- 区块 3：更换邮箱
-
 function ChangeEmailSection(props: {
   t: TranslateFn;
   smtpConfigured: boolean;
@@ -322,7 +316,6 @@ function ChangeEmailSection(props: {
         await onConfirmEmailChange(currentPassword, emailTrimmed);
         finish();
       } else if (!otpStep) {
-        // 两步第一步：向新邮箱发码（顺带校验当前密码与邮箱可用性）
         const result = await onRequestEmailChange(currentPassword, emailTrimmed);
         if (result.otpRequired) {
           setOtpStep(true);
@@ -335,7 +328,6 @@ function ChangeEmailSection(props: {
           finish();
         }
       } else {
-        // 两步第二步：核验验证码完成换绑
         await onConfirmEmailChange(currentPassword, emailTrimmed, otpCode);
         finish();
       }
@@ -452,8 +444,6 @@ function ChangeEmailSection(props: {
     </form>
   );
 }
-
-// ---------------------------------------------------------------- 弹窗壳
 
 const separatorStyle: CSSProperties = { margin: '14px 6px' };
 

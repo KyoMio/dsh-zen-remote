@@ -1,24 +1,3 @@
-/**
- * The plugin bridge's registration and comparison half (PB-1).
- *
- * Other DSH plugins can hand zen-remote a "bridge declaration": the list of
- * THEIR OWN HTTP routes that may be forwarded to the main server inside a
- * remote session (docs/adr/0001). A plugin counts as "bridged" only when
- * BOTH ends agree on the plugin name, the exact version AND the declaration
- * digest — everything here is the pure logic behind that agreement: the
- * declaration shape and its validation ({@link normalizeDeclaration}), the
- * per-process registry backing the `zenRemote` service
- * ({@link createBridgeRegistry}), and the local-vs-server comparison that a
- * later task feeds handshake data into ({@link compareBridges}).
- *
- * Pure logic by design: no DSH imports (the one exception is the
- * pure-constants src/upload-limits.ts, itself zero-import), no I/O, no
- * clocks — the digest is
- * the only place node:crypto appears, which is fine because this module only
- * ever runs in the backend process. Nothing here talks to the relay or the
- * network; the handshake side and the request rewrite side are later tasks
- * that consume a {@link BridgeRegistry} through src/index.ts.
- */
 import { MAX_UPLOAD_BYTES } from './upload-limits.js';
 /** Where a bridged route's caller supplies the session id. `'session'` — the
  * data is scoped to one session, forwarded after the server checks the share.
@@ -28,14 +7,6 @@ export type BridgeScope = 'session' | 'server';
 /** The HTTP methods a bridged route may forward (PB-9). 2.1 accepted GET
  * only; the write methods arrived with the `methods` field. */
 export declare const BRIDGE_METHODS: readonly ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
-/** The body cap a route may declare (`maxBody`), in bytes. This is the SAME
- * single 500 MiB ceiling {@link MAX_UPLOAD_BYTES} defines in
- * src/upload-limits.ts, re-exported under the bridge-local name so existing
- * consumers stay untouched: three ceilings that used to be three numbers —
- * the relay's `/v1/upload` route, the sub-client's streaming upload forward
- * (both reading upload-limits.ts directly) and this bridge `maxBody` cap
- * (hand-copied 64 MiB before declaration-v2) — now share one definition, so
- * they can never drift apart again. */
 export { MAX_UPLOAD_BYTES as MAX_ROUTE_BODY_BYTES };
 /** The body cap a route gets when it declares none: 1 MiB. */
 export declare const DEFAULT_ROUTE_BODY_BYTES: number;

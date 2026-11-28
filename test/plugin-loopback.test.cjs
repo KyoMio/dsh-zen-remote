@@ -112,7 +112,6 @@ test('the first call exchanges the cookie once, and later calls reuse it', async
     assert.equal(dsh.state.lastCookie, 'dsh-auth=good', 'the exchanged cookie rode the plugin request')
     assert.equal(dsh.state.lastHost, `127.0.0.1:${dsh.target().port}`, 'the Host header is the loopback authority')
 
-    // The cookie is kept: the next call goes straight to the plugin.
     const second = await bufferedGet(loopback, '/panel/data', 'sessionId=s2')
     assert.equal(second.status, 200)
     assert.equal(dsh.state.tokenHits, 1, 'no second exchange')
@@ -129,7 +128,6 @@ test('a stale cookie triggers exactly ONE re-exchange and a retry', async () => 
     assert.equal((await bufferedGet(loopback, '/panel/data', 'sessionId=s1')).status, 200)
     assert.equal(dsh.state.pluginHits, 2, 'the cold call hit the route twice: one 401, one 200')
 
-    // The server rotates its signing cookie: the executor's copy is stale.
     dsh.state.validCookie = 'dsh-auth=rotated'
     dsh.state.routeCookie = 'dsh-auth=rotated'
     const retry = await bufferedGet(loopback, '/panel/data', 'sessionId=s1')
@@ -137,7 +135,6 @@ test('a stale cookie triggers exactly ONE re-exchange and a retry', async () => 
     assert.equal(dsh.state.tokenHits, 2, 'exactly one extra exchange per staleness')
     assert.equal(dsh.state.pluginHits, 4, 'the stale call was a second cold call: one 401, one 200')
 
-    // And the freshly exchanged cookie is reused again without a third hit.
     assert.equal((await bufferedGet(loopback, '/panel/data', 'sessionId=s1')).status, 200)
     assert.equal(dsh.state.tokenHits, 2)
     assert.equal(dsh.state.pluginHits, 5)

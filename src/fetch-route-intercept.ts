@@ -53,12 +53,8 @@ import { restoreInvokeBinary } from './invoke-binary.js'
 import { MAX_UPLOAD_BYTES } from './relay-server.js'
 import { MAX_FILE_MEDIA_BYTES } from './upload-limits.js'
 
-/** The host's upload route, verbatim from its registration (RT
- * dsh-client-file-upload lib/index.js:73). */
 export const FILE_UPLOAD_PATH = '/api/session/uploadFileBinary'
 
-/** The host's session-log export route (RT dsh-session-log-export
- * lib/index.js:488). */
 export const SESSION_EXPORT_PATH = '/api/session.export'
 
 /** The host's media route (P55-2): how a Markdown image `![a](path)` in a
@@ -114,8 +110,6 @@ const FILE_MEDIA_TYPES: Readonly<Record<string, string>> = {
   html: 'text/html; charset=utf-8',
 }
 
-/** The Content-Type one forwarded file answers with, read from its path
- * extension (case-folded; no extension → the stream default). */
 function mediaTypeOfPath(filePath: string): string {
   const dot = filePath.lastIndexOf('.')
   if (dot === -1) return 'application/octet-stream'
@@ -168,8 +162,6 @@ function resolveFetchRouteLang(lang: FetchRouteLang | (() => FetchRouteLang) | u
  * the per-route attach decisions are the install's business (T51-fix). */
 export type FetchRouteShapeCheck = { ok: true; notes: string[] } | { ok: false; reasons: string[] }
 
-/** One exact-fetch route entry, as `registerFetchRoute` stores it (RT
- * dsh-client-connection lib/index.js:627-631). */
 export interface FetchRouteEntry {
   methods: Set<string>
   requestBody: string
@@ -238,8 +230,6 @@ export function checkFetchRouteShape(connection: unknown, probeFileMedia = false
   }
 }
 
-/** One entry's attach-worthiness, as a human-readable note: what the table
- * held for this route at check time. */
 function describeEntry(entry: unknown, label: string, methods: string[], body: string): string {
   if (!isRecord(entry)) return `${label}: absent at check time (the attach retries)`
   const problem = entryProblem(entry, methods, body)
@@ -247,8 +237,6 @@ function describeEntry(entry: unknown, label: string, methods: string[], body: s
   return `${label}: present and attachable`
 }
 
-/** The entry-level facts one route must prove before its wrapper may
- * install, or the reason it may not. */
 function entryProblem(entry: unknown, methods: string[], body: string): string | undefined {
   if (!isRecord(entry)) return 'entry is not an object'
   const admitted = entry.methods
@@ -262,11 +250,8 @@ function entryProblem(entry: unknown, methods: string[], body: string): string |
   return undefined
 }
 
-/** One refusal the wrappers answered, in the diagnostics ring. */
 export interface FetchRouteFailureRecord {
-  /** ISO timestamp of the moment the refusal was answered. */
   time: string
-  /** Which wrapper answered it. */
   route: 'upload' | 'export' | 'file'
   code: string
 }
@@ -276,50 +261,25 @@ export interface FetchRouteFailureRecord {
 export interface FetchRouteInterceptDiagnostics {
   installed: boolean
   shape: FetchRouteShapeCheck
-  /** The upload entry currently holds our wrapper. */
   uploadWrapped: boolean
-  /** The export entry currently holds our wrapper (false while absent or
-   * refused). */
   exportWrapped: boolean
-  /** The upload entry was absent at last check and the attach retry is
-   * still running (T51-fix). */
   uploadPending: boolean
-  /** The export entry was absent at last check and the attach retry is
-   * still running (T51-fix). */
   exportPending: boolean
-  /** The upload entry was present but misshaped — attach refused for THIS
-   * route only; the reason is stable diagnostics text (T51-fix). */
   uploadAttachRefused: string | undefined
-  /** Same, for the export entry. */
   exportAttachRefused: string | undefined
-  /** Every upload that entered the wrapper, local passthroughs included. */
   uploadCalls: number
-  /** Uploads forwarded through the relay (virtual ids only). */
   uploadForwarded: number
-  /** Uploads refused locally (oversize, offline, mismatch, relay
-   * refusals, relay transport death). */
   uploadRefused: number
-  /** Export requests blocked with `remote-unsupported`. */
   exportBlocked: number
-  /** The most recent refusals, oldest first, capped. */
   recentFailures: FetchRouteFailureRecord[]
   // ---- the /api/file media wrap (P55-2) — present ONLY when the wiring
   // handed a resolveRemoteFileScope over; absent otherwise, which is how the
   // legacy diagnostics consumers (and tests) tell the two generations apart.
-  /** The media entry currently holds our wrapper. */
   fileWrapped?: boolean
-  /** The media entry was absent at last check and the attach retry is still
-   * running. */
   filePending?: boolean
-  /** The media entry was present but misshaped — attach refused for THIS
-   * route only; the reason is stable diagnostics text. */
   fileAttachRefused?: string | undefined
-  /** Every media request that entered the wrapper, passthroughs included. */
   fileCalls?: number
-  /** Media requests served through the relay. */
   fileForwarded?: number
-  /** Media requests refused (offline, mismatch, relay/remote errors,
-   * oversize). */
   fileRefused?: number
 }
 
@@ -349,7 +309,6 @@ export interface InstallFetchRouteInterceptOptions {
    * wrapped, or counted — the pre-P55-2 behavior, byte for byte (the
    * legacy probe-count pins depend on this). */
   resolveRemoteFileScope?: (path: string) => { serverId: string; sessionId: string } | undefined
-  /** Progress logging, wired to the context logger by index.ts. */
   log?: (format: string, ...args: unknown[]) => void
   /** The lazy-attach retry cadence (T51-fix): how often the table is
    * re-probed for entries that were absent at install, and how many probes
@@ -367,11 +326,9 @@ export interface FetchRouteInterceptHandle {
    * wrappers stay installed-but-inert if someone had chained over them
    * (same posture as intercept.ts). */
   uninstall(): void
-  /** The status-route view. */
   diagnostics(): FetchRouteInterceptDiagnostics
 }
 
-/** Longest failure ring kept for the status surface. */
 const MAX_FAILURES = 20
 
 /** Default lazy-attach cadence (T51-fix): every 3 s, at most 10 probes —
@@ -495,7 +452,6 @@ export function installFetchRouteIntercept(options: InstallFetchRouteInterceptOp
     if (installed && fileMediaEnabled && fileEntry === undefined && fileAttachRefused === undefined) attachFile()
     const passthrough = (): Promise<Response> =>
       (savedUpload as FetchRouteEntry['fetch']).call(uploadEntry, request)
-    // An uninstalled (chained-over) wrap is INERT, not absent.
     if (!installed) return passthrough()
     let url: URL
     try {
@@ -713,7 +669,6 @@ export function installFetchRouteIntercept(options: InstallFetchRouteInterceptOp
     if (installed && exportEntry === undefined && exportAttachRefused === undefined) attachExport()
     const passthrough = (): Promise<Response> =>
       savedFile !== undefined ? savedFile.call(fileEntry, request) : Promise.resolve(new Response('not found', { status: 404 }))
-    // An uninstalled (chained-over) wrap is INERT, not absent.
     if (!installed) return passthrough()
     if (request.method !== 'GET' && request.method !== 'HEAD') return passthrough()
     let url: URL
@@ -739,8 +694,6 @@ export function installFetchRouteIntercept(options: InstallFetchRouteInterceptOp
     return fetchRemoteFile(scope, filePath, request, passthrough)
   }
 
-  // ---- the per-route attach (T51-fix) --------------------------------------
-
   /** Attach the upload wrapper to its entry, or answer whether the retry
    * should stop: `true` = attached, or permanently refused; `false` = still
    * absent, keep probing. */
@@ -762,7 +715,6 @@ export function installFetchRouteIntercept(options: InstallFetchRouteInterceptOp
     return true
   }
 
-  /** The export half of {@link attachUpload}. */
   const attachExport = (): boolean => {
     if (!installed) return true
     if (exportEntry !== undefined) return true
@@ -803,8 +755,6 @@ export function installFetchRouteIntercept(options: InstallFetchRouteInterceptOp
     return true
   }
 
-  // First attach, right now: whatever the table already held is wrapped
-  // before this returns.
   attachUpload()
   attachExport()
   attachFile()

@@ -68,16 +68,12 @@ import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-/** The value a group carries when its fingerprint could not be computed. */
 export const FINGERPRINT_UNAVAILABLE = 'unavailable'
 
-/** Wire prefix of a registry-tier fingerprint. */
 const REGISTRY_PREFIX = 'r:'
 
-/** Wire prefix of a file-tier fingerprint. */
 const FILE_PREFIX = 'f:'
 
-/** Group name of the forwarded-events fingerprint (no generated definitions). */
 export const EVENTS_GROUP = 'events'
 
 /**
@@ -103,7 +99,6 @@ export const FINGERPRINT_GROUP_PACKAGES: Readonly<Record<string, string>> = {
   sessionStatus: '@deepseek-ai/dsh-client-ui-session-status',
 }
 
-/** Length of a fingerprint hex string (excluding the algorithm prefix). */
 const FINGERPRINT_CHARS = 12
 
 /**
@@ -117,7 +112,6 @@ export interface FingerprintContext {
   reflect?: { get(name: string): unknown }
 }
 
-/** Injectable knobs — the resolution anchors, for tests. */
 export interface FingerprintOptions {
   /**
    * Package-resolution anchors, HIGHEST priority first. Each anchor seeds a
@@ -131,11 +125,8 @@ export interface FingerprintOptions {
   anchors?: readonly string[]
 }
 
-/** The group-by-group comparison result the relay client stores. */
 export interface RelayCompatVerdict {
-  /** Groups whose fingerprints match exactly. */
   identical: string[]
-  /** Groups whose fingerprints differ — the yellow-hint material. */
   different: string[]
   /** Groups at least one end could not compute — or whose values came out
    * of different normalization tiers and are therefore not comparable.
@@ -147,18 +138,15 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** sha256, first {@link FINGERPRINT_CHARS} hex chars — one group fingerprint. */
 function shortHash(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex').slice(0, FINGERPRINT_CHARS)
 }
 
-/** The algorithm prefix of one fingerprint value ('r:', 'f:', or ''). */
 function algorithmOf(value: string): string {
   const colon = value.indexOf(':')
   return colon === -1 ? '' : value.slice(0, colon + 1)
 }
 
-/** Anything that quacks like a zod 4 schema: it can project itself. */
 function isSchemaLike(value: unknown): value is { toJSONSchema: (params: { unrepresentable: 'any' }) => unknown } {
   return isPlainObject(value) && typeof value.toJSONSchema === 'function'
 }
@@ -205,7 +193,6 @@ export function normalizeDescriptorValue(value: unknown, key?: string): unknown 
       const schema = value()
       if (isSchemaLike(schema)) return canonicalizeJsonSchema(schema.toJSONSchema({ unrepresentable: 'any' }))
     } catch {
-      // A function that will not project hashes as the stable marker below.
     }
     return 'fn'
   }
@@ -250,15 +237,12 @@ function defaultAnchors(): string[] {
     try {
       anchors.push(pathToFileURL(realpathSync(resolve(entry))).href)
     } catch {
-      // A strange argv[1] is not an anchor; the plugin anchor stands alone.
     }
   }
   anchors.push(import.meta.url)
   return anchors
 }
 
-/** Resolve `@deepseek-ai/<package>/package.json` through the DSH closure,
- * trying each anchor in order. Throws when no anchor resolves it. */
 function resolvePackageJson(packageName: string, anchors: readonly string[]): string {
   let lastError: unknown
   for (const anchor of anchors) {
@@ -305,7 +289,6 @@ export function fingerprintForwardedEvents(events: unknown): string {
   return REGISTRY_PREFIX + shortHash(JSON.stringify(rows))
 }
 
-/** The live typert registry's local descriptors, or undefined. */
 function localDescriptors(ctx: FingerprintContext): readonly unknown[] | undefined {
   try {
     const typert = ctx.reflect?.get('typert') as { local?: { list?: () => unknown } } | undefined
@@ -335,7 +318,6 @@ function groupFingerprint(packageName: string, descriptors: readonly unknown[] |
       if (mine.length === 0) return FINGERPRINT_UNAVAILABLE
       return fingerprintDescriptors(mine)
     } catch {
-      // A projection failure inside one group falls to the file tier.
     }
   }
   try {
@@ -354,7 +336,6 @@ async function eventsFingerprint(anchors: readonly string[]): Promise<string> {
       const mod = (await import(pathToFileURL(entry).href)) as { API_REMOTE_FORWARDED_EVENTS?: unknown }
       return fingerprintForwardedEvents(mod.API_REMOTE_FORWARDED_EVENTS)
     } catch {
-      // Try the next anchor; exhaustion degrades the group below.
     }
   }
   return FINGERPRINT_UNAVAILABLE

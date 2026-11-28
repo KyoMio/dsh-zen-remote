@@ -11,10 +11,8 @@
  * clearing the draft, makes the chips disappear on their own.
  */
 
-/** Exact host route registered by the node half (src/index.ts). */
 export const UPLOAD_ROUTE = '/_dsh/mobile-nav/upload'
 
-/** Workspace-relative directory uploads land in; also the `@` mention prefix. */
 export const UPLOAD_DIR = '.dsh-uploads'
 
 /**
@@ -26,12 +24,10 @@ export const UPLOAD_DIR = '.dsh-uploads'
  */
 const MENTION = new RegExp(`@(${UPLOAD_DIR.replace('.', '\\.')}/\\S+)`, 'g')
 
-/** Shape of the node half's upload JSON response body. */
 type UploadResponseBody =
   | { ok: true; relPath: string }
   | { ok: false; error?: { code?: string; message?: string } }
 
-/** HTTP/error-code-preserving error thrown when the upload endpoint rejects a request. */
 export class UploadHttpError extends Error {
   readonly status: number
   readonly code?: string
@@ -205,7 +201,6 @@ export function draftWithoutMention(draft: string, relPath: string): string {
   return next.trim() === '' ? '' : next
 }
 
-/** The filename part of a workspace-relative path. */
 export function leafOf(relPath: string): string {
   return relPath.slice(relPath.lastIndexOf('/') + 1)
 }

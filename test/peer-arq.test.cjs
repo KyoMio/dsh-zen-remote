@@ -50,8 +50,6 @@ const {
   derivePeerSessionCiphers,
 } = require('../lib/peer/crypto.js')
 
-// -- harness helpers -------------------------------------------------------------
-
 /** Deterministic virtual clock: timers fire only when advance() is called. */
 function manualClock() {
   let now = 0
@@ -209,8 +207,6 @@ function wireSessions(sessionA, sessionB, rng = null) {
   return link
 }
 
-// -- 1. constants and frame budget -----------------------------------------------
-
 test('arq constants pin the stream subheader and frame budget math', () => {
   assert.equal(STREAM_HEADER_BYTES, 5)
   assert.equal(STREAM_FLAG_FIN, 0x01)
@@ -238,8 +234,6 @@ test('constructor validates options; malformed streamIds and chunk sizes throw',
   assert.doesNotThrow(() => new PeerArqSession({ sendFrame, chunkSize: ARQ_CHUNK_MAX_BYTES }))
 })
 
-// -- 2. fragmentation and send window ---------------------------------------------
-
 test('write fragments under the chunk budget with sequential streamSeqs', async () => {
   const { session, sent } = makeSession()
   const bytes = Buffer.alloc(2501, 0xab)
@@ -253,12 +247,10 @@ test('write fragments under the chunk budget with sequential streamSeqs', async 
   assert.deepEqual(frags.map((f) => f.flags), [0, 0, 0])
   assert.deepEqual(frags.map((f) => f.data.length), [1100, 1100, 301])
   assert.ok(frags[2].data.equals(bytes.subarray(2200)))
-  // Backpressure promise is pending until every fragment is acked.
   let resolved = false
   write.then(() => { resolved = true })
   await sleep(5)
   assert.equal(resolved, false, 'write pending before acks')
-  // Cumulative ack covering all three settles the write.
   session.handleFrame(PeerFrameType.SACK, 1, emptyBitmap(), 3)
   await write
   await sleep(5)
@@ -340,8 +332,6 @@ test('piggybacked ack: outgoing DATA frames carry the receiver-side cumulative p
   assert.equal(sent[0].ack, 4, 'DATA carries the reverse-direction cumulative ack')
 })
 
-// -- 3. receive side: ordered reassembly + SACK bitmap ----------------------------
-
 test('out-of-order fragments buffer, deliver in order, and report a selective bitmap', () => {
   const assembler = makeAssembler()
   const { session, sent } = makeSession({ onStreamData: assembler.onStreamData })
@@ -385,8 +375,6 @@ test('duplicate and pre-window DATA frames re-ack without double delivery', () =
   assert.equal(assembler.chunkCount(3), 1, 'delivered exactly once')
   assert.equal(sent.filter((f) => f.frameType === PeerFrameType.SACK).length, 3, 're-acked each time')
 })
-
-// -- 4. sender side: cumulative + selective acks, RTO backoff ---------------------
 
 test('cumulative ack settles covered fragments; selective bitmap spares sacked ones', async () => {
   const assembler = makeAssembler()
@@ -483,8 +471,6 @@ test('sacked fragments are never retransmitted; their timers are cleared', () =>
   assert.equal(subheaderOf(sent[0].payload).seq, 1)
 })
 
-// -- 5. FIN half-close ------------------------------------------------------------
-
 test('FIN as its own fragment after the queue drained; receiver sees final=true', async () => {
   const receiverAssembler = makeAssembler()
   const { session, sent } = makeSession()
@@ -539,7 +525,6 @@ test('standalone FIN (empty stream) delivers a final empty chunk', async () => {
   assert.ok((fin.flags & STREAM_FLAG_FIN) !== 0)
   assert.equal(fin.data.length, 0)
   assert.equal(fin.seq, 0)
-  // Receiver side sees the final marker with zero bytes.
   const receiverAssembler = makeAssembler()
   const { session: receiver } = makeSession({ onStreamData: receiverAssembler.onStreamData })
   receiver.handleFrame(PeerFrameType.DATA, 2, sent[0].payload, 0)
@@ -550,8 +535,6 @@ test('standalone FIN (empty stream) delivers a final empty chunk', async () => {
   // Idempotent second finish resolves instead of rejecting.
   await session.finish(2)
 })
-
-// -- 6. RST abort ------------------------------------------------------------------
 
 test('reset() aborts the send side, rejects pending writes, and the receiver drops state', async () => {
   const assembler = makeAssembler()
@@ -586,13 +569,10 @@ test('reset() aborts the send side, rejects pending writes, and the receiver dro
   receiver.handleFrame(PeerFrameType.RST, 1, Buffer.alloc(0), 0)
   assert.equal(receiverResetWith, 1)
   assert.equal(receiverAssembler.chunkCount(1), 0, 'buffered fragment discarded by the reset')
-  // A stream ID belongs to one epoch for the entire session, including legacy retries.
   receiver.handleFrame(PeerFrameType.DATA, 1, sent[0].payload, 0)
   assert.equal(receiverAssembler.chunkCount(1), 0, 'retired IDs never resurrect')
   session.closeAll(); receiver.closeAll()
 })
-
-// -- 7. closeAll -------------------------------------------------------------------
 
 test('closeAll clears every timer and rejects pending writes', async () => {
   const assembler = makeAssembler()
@@ -619,8 +599,6 @@ test('closeAll clears every timer and rejects pending writes', async () => {
   await assert.rejects(() => session.write(3, Buffer.alloc(1)), /closed/)
 })
 
-// -- 8. frame hygiene ---------------------------------------------------------------
-
 test('handleFrame ignores foreign frame types, streamId 0, and malformed subheaders', () => {
   const assembler = makeAssembler()
   const { session, sent } = makeSession({ onStreamData: assembler.onStreamData })
@@ -642,11 +620,9 @@ test('write validates streamId shape', () => {
   assert.throws(() => session.write(1, 'not bytes'), TypeError)
 })
 
-// -- 9. duplex transfer over a perfect link (real clock) ----------------------------
-
 test('concurrent duplex streams transfer both directions intact over a perfect link', async () => {
-  const assemblerB = makeAssembler() // what A receives from B
-  const assemblerA = makeAssembler() // what B receives from A
+  const assemblerB = makeAssembler()
+  const assemblerA = makeAssembler()
   const sessionA = new PeerArqSession({ onStreamData: assemblerB.onStreamData, sendFrame: () => {} })
   const sessionB = new PeerArqSession({ onStreamData: assemblerA.onStreamData, sendFrame: () => {} })
   const link = wireSessions(sessionA, sessionB)
@@ -658,7 +634,6 @@ test('concurrent duplex streams transfer both directions intact over a perfect l
   const hashA = createHash('sha256').update(bufA).digest('hex')
   const hashB = createHash('sha256').update(bufB).digest('hex')
 
-  // The SAME streamId carries both directions (bidirectional logical stream).
   const results = await Promise.all([
     sessionA.write(1, bufA),
     sessionA.finish(1),
@@ -680,10 +655,8 @@ test('concurrent duplex streams transfer both directions intact over a perfect l
   sessionB.closeAll()
 })
 
-// -- 10. the 1 MiB lossy hot-swap acceptance run ------------------------------------
-
 test('1 MiB across two concurrent streams survives 20% loss + reorder and a mid-flight path swap', { skip: false }, async () => {
-  const assembler = makeAssembler() // receiver collects both streams
+  const assembler = makeAssembler()
   const sessionA = new PeerArqSession({ rtoMs: 25, rtoMaxMs: 120, sendFrame: () => {} })
   const sessionB = new PeerArqSession({ rtoMs: 25, rtoMaxMs: 120, onStreamData: assembler.onStreamData, sendFrame: () => {} })
   const rng = mulberry32(20261110)
@@ -726,8 +699,6 @@ test('1 MiB across two concurrent streams survives 20% loss + reorder and a mid-
   sessionB.closeAll()
 })
 
-// -- 11. unready path resilience, flushInflight, queue coalescing & ack=0 SACK ------
-
 test('survives throwing sendFrame while path is none, flushes immediately on flushInflight, coalesces queued small writes, and honors SACK bitmap at ack=0', async () => {
   const assembler = makeAssembler()
   let pathReady = false
@@ -768,7 +739,6 @@ test('survives throwing sendFrame while path is none, flushes immediately on flu
       sessionA.finish(1),
     ]
 
-    // Bring path up and call flushInflight(): must deliver well before the 500ms RTO!
     const t0 = Date.now()
     pathReady = true
     sessionA.flushInflight()
@@ -780,7 +750,6 @@ test('survives throwing sendFrame while path is none, flushes immediately on flu
       'token-0\ntoken-1\ntoken-2\ntoken-3\ntoken-4\ntoken-5\n',
     )
     assert.equal(assembler.finalOf(1), true)
-    // 2 inflight + 1 coalesced data fragment (tokens 2..5 = 32B <= 200B, with FIN merged by finish) = 3 DATA frames (instead of 7)
     const dataFrames = wire.filter((f) => f.frameType === PeerFrameType.DATA)
     assert.equal(dataFrames.length, 3, `expected 3 coalesced DATA frames, got ${dataFrames.length}`)
 
@@ -845,17 +814,14 @@ test('T4: setTransportProfile dynamically bounds inflight window and initial RTO
     clock.advance(150) // total 350ms >= 320ms
     assert.equal(sent.length, 32, 'all 16 inflight fragments retransmit once after 320ms RTO')
 
-    // Clamping bounds and invalid inputs:
     assert.throws(() => session.setTransportProfile({ windowSize: 1.5 }), RangeError)
     assert.throws(() => session.setTransportProfile({ rtoMs: NaN }), RangeError)
-    session.setTransportProfile({ windowSize: 200, rtoMs: 2500 }) // clamps to [1..160] and [120..1000]
+    session.setTransportProfile({ windowSize: 200, rtoMs: 2500 })
     assert.equal(session.inflightTotal(), 64, 'widening window back to 64 immediately pumps queued fragments')
     assert.equal(session.queuedTotal(), 0)
     session.closeAll()
   }
 })
-
-// -- 12. stream lifecycle, terminal capacity & retirement (from peer-lifecycle) ----
 
 function lifecycleFrame(seq, text = '', fin = false) {
   const b = Buffer.alloc(5 + Buffer.byteLength(text))
@@ -1134,8 +1100,6 @@ test('backpressure SACKs keep inflight stream alive past retryTimeoutMs up to 3x
     session.closeAll()
   }
 })
-
-// -- 13. T2: zero-SACK stall detection and onRto re-entry guard ---------------------
 
 test('T2.1: zero-SACK stall triggers onStallSuspected exactly once on first RTO >= stallSuspectMs without storming', async () => {
   assert.throws(() => new PeerArqSession({ sendFrame: () => {}, stallSuspectMs: -1 }), RangeError)

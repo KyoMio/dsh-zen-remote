@@ -1,12 +1,10 @@
 // 网络视图（PG-6b）：概览三格（网络 / 加入申请·身份异常 / 网关中转）+ 设备
 // 列表 + 「网络设置」「新建网络」两个居中模态框。
-//
 // 第 2 格严格遵守 One Tint Rule：身份异常（--danger-tint）优先于加入申请
 // （--warn-tint），无待办不带底色；同一屏只有这一格会带色。
 // 设备列表整行可点（Enter/Space 同效）进入原位详情（DeviceDetail）。
 // 弹窗开关存 ui 切片——SSE 只替换 topology 切片，打开中的弹窗、行内二次
 // 确认与输入中的草稿不会被实时推送冲掉。
-//
 // GC-9 增强：新建网络弹窗直接可配设备上限（组上限预填与阻断）与入网方式，
 // 弹窗副标题展示建网额度；概览格融入当前组限额指标与本月中转流量条（≥80%
 // 高水位 / 超限警示，控制连接不受影响）；网络设置弹窗展示组上限/单设备限速，
@@ -94,8 +92,6 @@ export interface NetworkViewProps {
   onRemoveMember: (nodeId: string) => void;
 }
 
-// ---------------------------------------------------------------- 配额小件（GC-9）
-
 /** GC-7b 契约：管理员不受组上限约束（maxNetworks 为 null），单网设备上限可满 64 台 */
 function isQuotaUnlimited(quota: UserQuotaSummary | null): boolean {
   return quota !== null && quota.maxNetworks === null;
@@ -110,8 +106,8 @@ function readUiLocale(): Locale {
 }
 
 /**
- * 配额进度条的 4px 轨道（DESIGN.md Quota Meter；AccountSettingsModal 同款——
- * 白名单内不能改 global.css，内联样式走 CSP 已允许的 style 属性）。
+ * 配额进度条的 4px 轨道（DESIGN.md Quota Meter；AccountSettingsModal 同款）。
+ * 内联样式原因同上：CSP 下 style 属性是已豁免通道。
  */
 function UsageMeter(props: { percent: number; level: UsageLevel; label: string }) {
   const fill = props.level === 'danger' ? 'var(--danger)' : props.level === 'warn' ? 'var(--warn)' : 'var(--accent)';
@@ -128,8 +124,6 @@ function maskHeadlessCommand(command: string): string {
   if (hashIndex === -1) return command;
   return `${command.slice(0, hashIndex)}#••••••••"`;
 }
-
-// ---------------------------------------------------------------- 网络设置模态框
 
 interface SettingsModalProps {
   t: TranslateFn;
@@ -343,8 +337,6 @@ function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPa
   );
 }
 
-// ---------------------------------------------------------------- 新建网络模态框（App 也复用）
-
 /** 创建请求的扩展细节（GC-9）：旧调用面只取 name，两项按后端默认落库 */
 export interface NewNetworkInput {
   maxPeers: number;
@@ -478,8 +470,6 @@ export function NewNetworkModal({ t, ui, onUi, busy, onCreate, quota }: NewNetwo
     </Modal>
   );
 }
-
-// ---------------------------------------------------------------- 主视图
 
 export function NetworkView(props: NetworkViewProps) {
   const {
@@ -874,7 +864,6 @@ export function NetworkView(props: NetworkViewProps) {
         </section>
       </div>
 
-      {/* 设备列表 */}
       <div className="device-section">
         <div className="devices-head">
           <h2 className="section-title">

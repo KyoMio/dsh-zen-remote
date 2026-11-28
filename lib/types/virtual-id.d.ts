@@ -16,7 +16,6 @@
  * A local DSH id can never collide with the prefix: real session ids are
  * `session-<uuid>` and workspace ids are bare uuids.
  */
-/** The fixed prefix every virtual id starts with. */
 export declare const VIRTUAL_ID_PREFIX = "zr~";
 /**
  * The invisible WORD JOINER (U+2060) every virtual GROUP NAME starts with
@@ -53,12 +52,10 @@ export declare function encodeServerIdZeroWidth(serverId: unknown): string;
  * `undefined`, which the classifier reads as "remote, server unknown".
  */
 export declare function decodeServerIdZeroWidth(headingText: unknown): string | undefined;
-/** The two halves {@link fromVirtual} recovers from a virtual id. */
 export interface VirtualIdParts {
     serverId: string;
     id: string;
 }
-/** Build the virtual form of one server-side session or workspace id. */
 export declare function toVirtual(serverId: string, id: string): string;
 /**
  * Parse one virtual id back into its halves, or `undefined` for anything
@@ -68,6 +65,5 @@ export declare function toVirtual(serverId: string, id: string): string;
  * including the empty one, is a legal original id.
  */
 export declare function fromVirtual(id: unknown): VirtualIdParts | undefined;
-/** True when {@link fromVirtual} would parse this value. */
 export declare function isVirtual(id: unknown): boolean;
 //# sourceMappingURL=virtual-id.d.ts.map

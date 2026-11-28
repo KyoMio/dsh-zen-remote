@@ -1,10 +1,8 @@
 import type { ClientContext } from '../compat/types.ts'
 import { clientConfig, KEYBOARD_DEFAULTS, type KeyboardTuning } from '../client-config.ts'
 
-/** Phone breakpoint — same query every phone-only effect in this plugin uses. */
 const PHONE_QUERY = '(max-width: 767px)'
 
-/** Root CSS variable composer.css.ts turns into a composer lift. */
 const LIFT_VAR = '--mnav-kb-lift'
 
 /** Root attribute gating the transform rule. Present only while lifting:
@@ -12,10 +10,8 @@ const LIFT_VAR = '--mnav-kb-lift'
  * any fixed-position descendant, so the rule must not exist at rest. */
 const LIFT_ATTR = 'data-mnav-kb'
 
-/** Ignore sub-pixel / rounding noise so the composer never jitters. */
 const MIN_LIFT_PX = 2
 
-/** Above this visualViewport scale the geometry is pinch-zoom, not keyboard. */
 const MAX_SCALE = 1.01
 
 /** Extra clearance whenever the keyboard is up AND the browser reacted to it.
@@ -48,7 +44,6 @@ export function safetyPad(userAgent: string, padPx: number = SAFETY_PAD_PX): num
  * comfortably below any real keyboard. */
 const KEYBOARD_MIN_SHRINK_PX = 100
 
-/** The official composer slot wrapper (same marker keyboard-guard reads). */
 const COMPOSER = '[data-slot="conversation.composer.bar"]'
 
 /** Dumb-keyboard probe: after a touch-granted focus, the viewport gets this
@@ -84,15 +79,10 @@ export function estimatedLift(innerHeight: number, tuning: KeyboardTuning = KEYB
   return Math.min(Math.round(innerHeight * tuning.liftRatio), tuning.liftMaxPx)
 }
 
-/** One visualViewport reading, in CSS pixels. */
 export interface ViewportReading {
-  /** Layout viewport height (window.innerHeight). */
   innerHeight: number
-  /** visualViewport.height. */
   vvHeight: number
-  /** visualViewport.offsetTop. */
   offsetTop: number
-  /** visualViewport.scale. */
   scale: number
 }
 
@@ -117,16 +107,6 @@ export function keyboardLift(reading: ViewportReading): number {
   return occluded >= MIN_LIFT_PX ? Math.round(occluded) : 0
 }
 
-/**
- * The lift the composer actually gets, from the three sources in priority
- * order.
- * @param geometric - {@link keyboardLift} of the current reading.
- * @param estimate - the dumb-keyboard estimate, 0 when not in that mode.
- * @param keyboardShrunk - the viewport lost {@link KEYBOARD_MIN_SHRINK_PX}
- *   or more against its no-keyboard baseline, i.e. the browser reacted.
- * @param pad - this platform's safety clearance, from {@link safetyPad}.
- * @returns pixels to translate the composer up by.
- */
 export function composerLift(
   geometric: number,
   estimate: number,
@@ -191,7 +171,6 @@ export function installKeyboardAvoid(ctx: ClientContext): void {
     let frame = 0
     let applied = 0
     let attached = false
-    /** Estimated lift while a browser-invisible keyboard is up; 0 otherwise. */
     let estimate = 0
     let probeTimer = 0
     let lastTouch = 0
@@ -253,9 +232,6 @@ export function installKeyboardAvoid(ctx: ClientContext): void {
       if (probeTimer !== 0) window.clearTimeout(probeTimer)
       probeTimer = 0
     }
-    /** End the estimated lift AND close the keyboard (blur), keeping the two
-     * in one coherent state. Only ever called while an estimate is active, so
-     * healthy environments never feel it. */
     const retract = (): void => {
       stopProbe()
       if (estimate !== 0) {

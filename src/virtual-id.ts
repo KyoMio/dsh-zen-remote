@@ -17,7 +17,6 @@
  * `session-<uuid>` and workspace ids are bare uuids.
  */
 
-/** The fixed prefix every virtual id starts with. */
 export const VIRTUAL_ID_PREFIX = 'zr~'
 
 /**
@@ -44,8 +43,6 @@ const ZERO_BIT = '\u200b'
 const ONE_BIT = '\u200c'
 const SERVER_ID_BITS = 32
 
-/** The server id half: exactly the 8 lowercase hex chars relay-server.ts
- * mints (`randomBytes(4).toString('hex')`). */
 const SERVER_ID_PATTERN = /^[0-9a-f]{8}$/
 
 /**
@@ -96,13 +93,11 @@ export function decodeServerIdZeroWidth(headingText: unknown): string | undefine
   return hex
 }
 
-/** The two halves {@link fromVirtual} recovers from a virtual id. */
 export interface VirtualIdParts {
   serverId: string
   id: string
 }
 
-/** Build the virtual form of one server-side session or workspace id. */
 export function toVirtual(serverId: string, id: string): string {
   return `${VIRTUAL_ID_PREFIX}${serverId}~${id}`
 }
@@ -125,7 +120,6 @@ export function fromVirtual(id: unknown): VirtualIdParts | undefined {
   return { serverId, id: rest.slice(9) }
 }
 
-/** True when {@link fromVirtual} would parse this value. */
 export function isVirtual(id: unknown): boolean {
   return fromVirtual(id) !== undefined
 }

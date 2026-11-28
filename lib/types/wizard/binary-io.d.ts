@@ -59,8 +59,6 @@ export declare class BinaryDownloadError extends Error {
  * `binaryInstallPath` for the pure arithmetic.
  */
 export declare function binaryPath(dshHome: string, tool: IngressBinary, platform?: BinaryPlatform): string | undefined;
-/** Progress callback: bytes on disk so far, and the declared total when the
- * server sent one. */
 export type DownloadProgress = (received: number, total: number | null) => void;
 export interface DownloadBinaryOptions {
     fetchImpl?: typeof fetch;
@@ -70,13 +68,8 @@ export interface DownloadBinaryOptions {
      * (`binaryUrls` / `caddyDownload` / `cloudflaredDownload`), NOT guessed
      * from the URL shape. Default `'none'`: a bare executable. */
     archive?: BinaryArchive;
-    /** Optional expected lowercase 64-hex SHA-256 digest of the raw downloaded payload. */
     expectedSha256?: string;
 }
-/**
- * Query GitHub Releases API directly for an official asset's `sha256:...` digest.
- * Returns lowercase 64-hex SHA-256 on success, or `undefined` on any network/API/shape miss.
- */
 export declare function resolveOfficialAssetSha256(releaseApiUrl: string, assetName: string, fetchImpl?: typeof fetch): Promise<string | undefined>;
 /**
  * Download one binary from an explicit URL and install it. The archive
@@ -88,9 +81,7 @@ export declare function resolveOfficialAssetSha256(releaseApiUrl: string, assetN
  */
 export declare function downloadBinary(dshHome: string, tool: IngressBinary, url: string, options?: DownloadBinaryOptions): Promise<string>;
 export interface EnsureBinaryOptions extends DownloadBinaryOptions {
-    /** Force the platform mapping (tests); defaults to this process's. */
     platform?: BinaryPlatform;
-    /** Override CN mirror preference (tests); defaults to {@link detectCnNetwork}. */
     preferCnMirror?: boolean;
 }
 /**

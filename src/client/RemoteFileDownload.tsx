@@ -71,7 +71,6 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
 
 type DownloadPhase = 'idle' | 'busy' | 'error'
 
-/** Translate seat of this plugin's namespace. */
 type Translate = PropsLocale<typeof NS>['t']
 
 /** The button's own inputs: the framework session id, the bound save
@@ -136,10 +135,8 @@ function DownloadButton({ sessionId, t, saveFile, absolutePath }: DownloadButton
   )
 }
 
-/** Props the delivered-file card entry receives. */
 export interface DeliverableDownloadProps
   extends PropsRuntime<'deliverables.file.actions'>, PropsLocale<typeof NS> {
-  /** Bound by this plugin's registration: the relayed read+save capability. */
   saveFile: SaveRemoteFile
 }
 
@@ -154,10 +151,8 @@ export function DeliverableDownload({ sessionId, t, saveFile }: DeliverableDownl
   return <DownloadButton sessionId={sessionId} t={t} saveFile={saveFile} />
 }
 
-/** Props the document-preview header entry receives. */
 export interface DocumentDownloadProps
   extends PropsRuntime<'sidebar.right.tab.document.actions'>, PropsLocale<typeof NS> {
-  /** Bound by this plugin's registration: the relayed read+save capability. */
   saveFile: SaveRemoteFile
 }
 

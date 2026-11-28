@@ -86,10 +86,7 @@ test('PB-4: shape check accepts the host shape and refuses lookalikes', () => {
 })
 
 test('PB-4/10: install itself refuses a bad shape INERTLY — no TypeError, nothing touched', () => {
-  // A caller that skips checkWebServerShape (the e2e fake hosts once lacked
-  // `upgrades` and install died mid-wrap with a TypeError — the PB-10
-  // rework) gets an inert handle, never a throw.
-  const bad = { match: () => undefined, exact: new Map(), prefixes: new Map() } // no upgrades
+  const bad = { match: () => undefined, exact: new Map(), prefixes: new Map() }
   const handle = installPluginRouteIntercept({
     webServer: bad,
     registry: createBridgeRegistry(),
@@ -100,7 +97,7 @@ test('PB-4/10: install itself refuses a bad shape INERTLY — no TypeError, noth
   })
   assert.equal(handle.diagnostics().installed, false, 'the inert handle reports uninstalled')
   assert.equal(handle.diagnostics().shape.ok, false, 'the diagnostics carry the refusal')
-  handle.uninstall() // a no-op, not a throw
+  handle.uninstall()
   assert.equal(typeof bad.upgrades, 'undefined', 'the bad host was never touched')
 })
 
@@ -119,22 +116,17 @@ test('PB-4: a LOCAL session id reaches the local plugin; an UNDECLARED route flo
     log: () => {},
   })
   try {
-    // Local session on a declared route: the LOCAL handler ran, the relay
-    // never saw anything.
     const local = await host.get('/panel/data?sessionId=session-local')
     assert.equal(local.status, 200)
     assert.deepEqual(JSON.parse(await local.text()), { local: true, query: '?sessionId=session-local' })
     assert.equal(host.hits.localPanel, 1)
     assert.equal(relay.state.hits.length, 0)
 
-    // An undeclared path: even with a virtual id, it flows to whatever the
-    // original match answered (here the fallback-less 404) — never forward.
     const undeclared = await host.get(`/panel/unknown?sessionId=${encodeURIComponent(VIRTUAL)}`)
     assert.equal(undeclared.status, 404)
     assert.equal(relay.state.hits.length, 0)
     assert.equal(host.hits.localPanel, 1)
 
-    // A declared path WITHOUT the session parameter: local business too.
     const noParam = await host.get('/panel/data')
     assert.equal(noParam.status, 200)
     assert.equal(host.hits.localPanel, 2)
@@ -183,7 +175,6 @@ test('PB-4: a virtual id on a bridged route forwards through the relay and strea
     assert.equal(diag.forwarded, 1)
     assert.equal(diag.refused, 0)
 
-    // T3: the per-request forwards line rides the debug channel, not log.
     assert.ok(debugs.some(([format]) => format === 'plugin route %s forwards for %s'), 'forwards line on debug')
     assert.ok(!logs.some(([format]) => format === 'plugin route %s forwards for %s'), 'forwards line left info')
   } finally {
@@ -194,8 +185,6 @@ test('PB-4: a virtual id on a bridged route forwards through the relay and strea
 })
 
 test('PB-4: every unbridged reason answers the uniform 503 and the local handler NEVER runs', async () => {
-  // bridged:false → getStatus finds the plugin NOT bridged → reason from
-  // the status (here 'offline' from a verdict-shaped status is covered by
   // the absent case below; this one carries an explicit reason).
   const host = await startFakeHost()
   host.registerLocalPlugin()
@@ -226,13 +215,11 @@ test('PB-4: every unbridged reason answers the uniform 503 and the local handler
     assert.equal(host.hits.localPanel, 0, 'the local handler never ran for a remote session')
     assert.equal(relay.state.hits.length, 0, 'nothing was forwarded either')
 
-    // Absent from the status list entirely → not-on-server.
     statuses = []
     const absent = await host.get(`/panel/data?sessionId=${encodeURIComponent(VIRTUAL)}`)
     assert.equal(absent.status, 503)
     assert.equal((await absent.json()).error.reason, 'not-on-server')
 
-    // The relay itself refuses (x-zen-remote-error) → that code is the reason.
     statuses = [{ plugin: 'test-panel', bridged: true, localVersion: '1.0.0', serverVersion: '1.0.0' }]
     const refusingRelay = await startFakeRelay({ refuse: { status: 403, code: 'not-shared' } })
     const handle2 = installPluginRouteIntercept({
@@ -266,8 +253,6 @@ test('PB-4: every unbridged reason answers the uniform 503 and the local handler
       assert.equal(res.status, 503, reason)
       assert.deepEqual(await res.json(), { ok: false, error: { code: 'zr-plugin-unbridged', reason, plugin: 'test-panel' } }, reason)
     }
-    // A duplicated session parameter is also bad-query — and repeated twice
-    // with one virtual id it must not reach the plugin either way.
     const dup = await host.get(`/panel/data?sessionId=${encodeURIComponent(VIRTUAL)}&sessionId=${encodeURIComponent(VIRTUAL)}`)
     assert.equal(dup.status, 503)
     assert.equal((await dup.json()).error.reason, 'bad-query')
@@ -275,8 +260,6 @@ test('PB-4: every unbridged reason answers the uniform 503 and the local handler
     assert.equal(host.hits.localPanel, 0, 'still zero local handler runs across every wall')
     const diag = handle.diagnostics()
     assert.equal(diag.forwarded, 0)
-    // verdict 1 + absent 1 + walls 3 + duplicate 1 (the relay-refusal case
-    // runs on its own handle above).
     assert.equal(diag.refused, 6, 'every refusal was counted')
     assert.ok(diag.refusalsByReason['method-not-bridged'] === 1)
     assert.ok(diag.recentFailures.every((record) => record.plugin === 'test-panel' && !JSON.stringify(record).includes('sessionId')), 'the ring carries plugin + reason only')
@@ -301,19 +284,15 @@ test('PB-5-fix: a LOCAL session request logs NOTHING; only forwards and refusals
     getServerId: () => SERVER_ID,
     getStatus: () => [{ plugin: 'test-panel', bridged: true, localVersion: '1.0.0', serverVersion: '1.0.0' }],
     log: (format, ...args) => logLines.push(`${format} ${args.join(' ')}`),
-    // T3: forwards ride the debug channel — counted here too.
     debug: (format, ...args) => logLines.push(`${format} ${args.join(' ')}`),
   })
   try {
-    // The local panel's own polling shape: declared route, local id, over
-    // and over.
     for (let i = 0; i < 5; i += 1) {
       const res = await host.get('/panel/data?sessionId=session-local')
       assert.equal(res.status, 200)
     }
     assert.equal(logLines.length, 0, 'the local passthrough never logged')
 
-    // The relay side still speaks: one forward, one line.
     await host.get(`/panel/stream?sessionId=${encodeURIComponent(VIRTUAL)}`, { headers: { accept: 'text/event-stream' } })
     assert.equal(logLines.length, 1, 'the forward logged exactly once')
   } finally {
@@ -339,8 +318,6 @@ test('PB-9: a POST on a declared route streams through; an undeclared method and
     log: () => {},
   })
   try {
-    // POST on the declared route: the body crosses to the relay and the
-    // echoed answer streams back; the local plugin handler never ran.
     const posted = await host.get(`/panel/write?sessionId=${encodeURIComponent(VIRTUAL)}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -354,21 +331,15 @@ test('PB-9: a POST on a declared route streams through; an undeclared method and
     const forward = relayClient.forwarded.at(-1)
     assert.equal(forward.method, 'POST', 'the forwarded method is the browser\'s')
     assert.equal(forward.contentType, 'application/json', 'the content type is passed through')
-    // 21 = the JSON string's UTF-8 byte length (新任务 are 3 bytes each) —
-    // what the browser's Content-Length named and what the budget scales with.
     assert.equal(forward.contentLength, Buffer.byteLength(JSON.stringify({ title: '新任务' })), 'the declared length rides along for the budget')
     assert.equal(forward.path, '/panel/write')
     assert.equal(host.hits.localPanel, 0)
 
-    // A PUT the route did not declare: uniform 503, local plugin untouched,
-    // relay untouched.
     const put = await host.get(`/panel/write?sessionId=${encodeURIComponent(VIRTUAL)}`, { method: 'PUT', body: 'x' })
     assert.equal(put.status, 503)
     assert.equal((await put.json()).error.reason, 'method-not-bridged')
     assert.equal(relay.state.hits.filter((hit) => hit.zrPath === '/panel/write').length, 1, 'nothing was forwarded')
 
-    // PRE-CHECK case: a DECLARED Content-Length past maxBody refuses
-    // locally before a byte moves.
     const over = await host.get(`/panel/write?sessionId=${encodeURIComponent(VIRTUAL)}`, {
       method: 'POST',
       headers: { 'content-length': '1025' },
@@ -378,10 +349,7 @@ test('PB-9: a POST on a declared route streams through; an undeclared method and
     assert.deepEqual(await over.json(), { ok: false, error: { code: 'zr-plugin-body-too-large' } })
     assert.equal(host.hits.localPanel, 0)
 
-    // CHUNKED case (PB-9-fix): a TRUE no-Content-Length body — a web-stream
-    // body rides chunked — outgrows the gate mid-forward. The gate's LOCAL
     // flag answers the 413 (the relay client correctly did NOT judge the
-    // link offline for the caller abort), the local plugin never runs.
     const chunked = await host.get(`/panel/write?sessionId=${encodeURIComponent(VIRTUAL)}`, {
       method: 'POST',
       body: new ReadableStream({
@@ -395,16 +363,12 @@ test('PB-9: a POST on a declared route streams through; an undeclared method and
     assert.equal(chunked.status, 413, 'the chunked over-max body answers the local 413')
     assert.deepEqual(chunkedBody, { ok: false, error: { code: 'zr-plugin-body-too-large' } })
     assert.equal(host.hits.localPanel, 0, 'the local plugin handler still never runs')
-    // The relay client never saw the body gate's failure as a link verdict.
     assert.equal(relayClient.offlineVerdicts.length, 0, 'the gate trip is a caller verdict, never offline')
     // The over-limit request did not reach the fake relay either (the abort
     // tore the forward down mid-flight).
     assert.equal(relay.state.hits.filter((hit) => hit.zrPath === '/panel/write').length, 1, 'only the legal POST was ever forwarded')
 
     const diag = handle.diagnostics()
-    // forwarded counts REQUESTS THAT ENTERED the forward — the legal POST
-    // plus the chunked one whose gate tripped MID-forward. The over-max
-    // pre-check refusal never entered, so it is not counted here.
     assert.equal(diag.forwarded, 2, 'the legal POST entered the forward, and so did the chunked one before its gate tripped')
     assert.equal(diag.refusalsByReason['body-too-large'], 2)
   } finally {
@@ -419,7 +383,6 @@ test('PB-5-fix: a relay TRANSPORT failure answers the uniform 503 offline, and t
   host.registerLocalPlugin()
   const registry = createBridgeRegistry()
   registry.register(DECLARED)
-  // A relay client pointed at a port nothing listens on: the transport dies.
   const reset = await startResetServer()
   const handle = installPluginRouteIntercept({
     webServer: host.raw,
@@ -478,15 +441,13 @@ test('PB-4: the browser hang-up aborts the relay round-trip', async () => {
 })
 
 test('PB-4: a refused shape never installs; uninstall restores; a chained-over wrap goes inert', async () => {
-  // Refused shape: nothing changed at all.
-  const bad = { exact: new Map(), prefixes: new Map() } // no match
+  const bad = { exact: new Map(), prefixes: new Map() }
   const registry = createBridgeRegistry()
   registry.register(DECLARED)
   const verdict = checkWebServerShape(bad)
   assert.equal(verdict.ok, false)
   assert.ok(!('match' in bad), 'the check mutated nothing')
 
-  // Install + uninstall restores the ORIGINAL match identity.
   const host = await startFakeHost()
   host.registerLocalPlugin()
   const relay = await startFakeRelay()
@@ -505,10 +466,8 @@ test('PB-4: a refused shape never installs; uninstall restores; a chained-over w
   const after = await host.get(`/panel/data?sessionId=${encodeURIComponent(VIRTUAL)}`)
   assert.equal(after.status, 200, 'the local route answers again, remote or not')
   assert.equal(host.hits.localPanel, 1)
-  handle.uninstall() // idempotent
+  handle.uninstall()
 
-  // Chained-over: an outer wrap takes the seat, then our uninstall runs —
-  // the outer wrap must survive, ours goes inert.
   const host2 = await startFakeHost()
   host2.registerLocalPlugin()
   const relay2 = await startFakeRelay()
@@ -620,8 +579,6 @@ test('T4 refusal log throttling: 5-min window per (kind, plugin, reason) keeps d
 
   const isRefusalLine = (entry) => entry.format.includes('refused for')
 
-  // 1. 10 consecutive route refusals for (test-panel, version-mismatch) within 5 min:
-  //    1 log, 9 debug, diagnostics().refused === 10, refusalsByReason['version-mismatch'] === 10
   for (let i = 0; i < 10; i += 1) {
     fakeNow += 1_000
     const res = await host.get(`/panel/data?sessionId=${encodeURIComponent(VIRTUAL)}`)
@@ -632,19 +589,16 @@ test('T4 refusal log throttling: 5-min window per (kind, plugin, reason) keeps d
   assert.equal(handle.diagnostics().refused, 10)
   assert.equal(handle.diagnostics().refusalsByReason['version-mismatch'], 10)
 
-  // 2. Different reason on same plugin emits its own first log immediately
   const wrongMethod = await host.get(`/panel/data?sessionId=${encodeURIComponent(VIRTUAL)}`, { method: 'POST' })
   assert.equal(wrongMethod.status, 503)
   assert.equal(logs.filter(isRefusalLine).length, 2)
   assert.equal(handle.diagnostics().refusalsByReason['method-not-bridged'], 1)
 
-  // 3. Different plugin with same reason emits its own first log immediately
   const otherRes = await host.get(`/other/data?sessionId=${encodeURIComponent(VIRTUAL)}`)
   assert.equal(otherRes.status, 503)
   assert.equal(logs.filter(isRefusalLine).length, 3)
   assert.equal(handle.diagnostics().refusalsByReason['version-mismatch'], 11)
 
-  // 4. Advancing injected time past 5 * 60_000ms restores info logging for (test-panel, version-mismatch)
   fakeNow += 5 * 60_000 + 1
   const afterWindow = await host.get(`/panel/data?sessionId=${encodeURIComponent(VIRTUAL)}`)
   assert.equal(afterWindow.status, 503)
@@ -653,13 +607,11 @@ test('T4 refusal log throttling: 5-min window per (kind, plugin, reason) keeps d
   assert.equal(logs.filter(isRefusalLine)[3].args.at(-1), 9)
   assert.equal(handle.diagnostics().refusalsByReason['version-mismatch'], 12)
 
-  // Immediate repeat in new window is throttled again
   const repeatInNewWindow = await host.get(`/panel/data?sessionId=${encodeURIComponent(VIRTUAL)}`)
   assert.equal(repeatInNewWindow.status, 503)
   assert.equal(logs.filter(isRefusalLine).length, 4)
   assert.equal(debugs.filter(isRefusalLine).length, 10)
 
-  // 5. Upgrade refusal (HTTP 503 via answerUnbridgedSocket): separate 'upgrade' kind key
   for (let i = 0; i < 4; i += 1) {
     fakeNow += 1_000
     const raw = await sendRawUpgrade(host.port, `/panel/ws?sessionId=${encodeURIComponent(VIRTUAL)}`)
@@ -674,7 +626,6 @@ test('T4 refusal log throttling: 5-min window per (kind, plugin, reason) keeps d
   assert.match(upgradeAfterWindow, /^HTTP\/1\.1 503/)
   assert.equal(logs.filter(isRefusalLine).length, 6, 'upgrade 503 logs again after 5 min window')
 
-  // 6. Upgrade refusal (post-101 via refuseAndDie)
   for (let i = 0; i < 4; i += 1) {
     fakeNow += 1_000
     const raw = await sendRawUpgrade(host.port, '/panel/ws-json', (socket) => {
@@ -871,7 +822,6 @@ test('PR77-1/PR77-2: wrappedMatch preserves WebResourceRoute resource and forwar
 
   const ownerPeer = { principal: { kind: 'owner', id: 'local-owner' } }
 
-  // 1. WebResourceRoute keeps `.resource` (not `.handler`) and preserves auth
   const resRoute = webServer.match('/panel/res')
   assert.equal(typeof resRoute.resource, 'function')
   assert.equal(resRoute.handler, undefined)
@@ -898,7 +848,6 @@ test('PR77-1/PR77-2: wrappedMatch preserves WebResourceRoute resource and forwar
   assert.equal(seen.resourcePeers.length, 2)
   assert.equal(seen.resourcePeers[1].peer, ownerPeer)
 
-  // Remote session still bridges through relay and returns a Fetch Response
   relay.state.reply = (_relayReq, relayRes) => {
     relayRes.writeHead(200, { 'content-type': 'application/json' })
     relayRes.end(JSON.stringify({ remoteRes: true }))
@@ -913,7 +862,6 @@ test('PR77-1/PR77-2: wrappedMatch preserves WebResourceRoute resource and forwar
   assert.equal(relay.state.hits.length, 1)
   assert.equal(relay.state.hits[0].zrQuery, 'sessionId=session-a')
 
-  // 2. Local query handler receives forwarded peer
   const req = Object.assign(new EventEmitter(), {
     url: '/panel/data?sessionId=local-1',
     method: 'GET',
@@ -932,7 +880,6 @@ test('PR77-1/PR77-2: wrappedMatch preserves WebResourceRoute resource and forwar
   assert.equal(seen.handlerPeers[0], ownerPeer)
   assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString('utf8')), { ok: true })
 
-  // 3. Local WebSocket upgrade receives forwarded peer
   const upReq = Object.assign(new EventEmitter(), {
     url: '/panel/ws?sessionId=local-1',
     method: 'GET',
@@ -1063,7 +1010,6 @@ test('PR77-R2-M2: WebResourceRoute rejects mid-stream upstream failures and abor
   })
   t.after(() => handle.uninstall())
 
-  // 1. Mid-stream upstream error after 200 headers must fail next read instead of hanging
   const res1 = await webServer.match('/panel/data').resource(
     new Request(`http://127.0.0.1/panel/data?sessionId=${encodeURIComponent(VIRTUAL)}`),
   )
@@ -1074,7 +1020,6 @@ test('PR77-R2-M2: WebResourceRoute rejects mid-stream upstream failures and abor
   assert.equal(new TextDecoder().decode(first1.value), 'part-1')
   await assert.rejects(() => reader1.read(), /aborted|reset/i)
 
-  // 2. Downstream cancel() must close synthetic response and abort upstream relay signal
   mode = 'cancel-test'
   const res2 = await webServer.match('/panel/data').resource(
     new Request(`http://127.0.0.1/panel/data?sessionId=${encodeURIComponent(VIRTUAL)}`),

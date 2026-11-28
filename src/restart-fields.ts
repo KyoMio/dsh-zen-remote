@@ -34,5 +34,4 @@ export const RESTART_FIELDS = [
   'pushSessionName',
 ] as const
 
-/** One field of {@link RESTART_FIELDS}. */
 export type RestartField = (typeof RESTART_FIELDS)[number]

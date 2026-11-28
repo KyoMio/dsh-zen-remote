@@ -1,28 +1,3 @@
-/**
- * Shared "which sessions have remote enabled" table (2.0.0 remote-session
- * groundwork): pure logic plus a small JSON file under the DSH data dir. The
- * server opens/closes remote per session; a paired desktop client may close
- * but never open; everything else here exists to make one rule survivable
- * across restarts — an idle shared session must put itself away.
- *
- * Three clock rules, all driven by the caller:
- * - `touch()` marks activity (turn start/end, message sent, approval or
- *   question answered — opening a session to look at it is NOT activity).
- * - `setBusy()` marks running/waiting; busy sessions never idle out and the
- *   idle clock restarts from the moment busy ends.
- * - everything else is derived: `sweep()` closes whatever has been idle past
- *   `idleHours`, `remainingMs()` reports the countdown.
- *
- * Accessibility crosses generations: subagent and fork sessions are reachable
- * when any ancestor is shared, without themselves appearing in the table
- * (`isAccessible` walks `parentOf`).
- *
- * Persistence is deliberately dumb: one JSON file, rewritten atomically
- * (tmp + rename) after every operation that changes what the file would say,
- * synchronously, because a crash right after "share" must not silently
- * un-share. `busy` is never persisted — after a restart every session is
- * idle by definition until the caller says otherwise.
- */
 /** One row of the table, as `list()` reports it. */
 export interface ShareEntry {
     sessionId: string;

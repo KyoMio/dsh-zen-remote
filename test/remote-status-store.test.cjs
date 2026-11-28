@@ -292,8 +292,6 @@ test('MS-6: parseRemoteStatusBody, resolveServerStatusView, describeRemoteStatus
   assert.equal(bannerText(closed, 'zr~aaaa1111~s1', tKey), undefined)
 })
 
-// ---- Absorbed from remote-bridge-mark.test.cjs (PB-14 + MS-6 bridge stamp) ----
-
 test('PB-14 & MS-6: bridgedPlugins parsing, shouldStampBridgeAttribute, and shouldStampBridgeForSession', async () => {
   const {
     parseRemoteStatusBody,

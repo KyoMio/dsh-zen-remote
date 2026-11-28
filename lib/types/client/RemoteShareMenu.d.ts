@@ -21,7 +21,6 @@ import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots
 import type { SharesStore } from '../client-data/shares.ts';
 import { NS } from './locales.ts';
 export interface RemoteShareMenuProps extends PropsRuntime<'sidebar.workspaces.session.menu.item'>, PropsLocale<typeof NS> {
-    /** The shared shares store, bound through the registration's inject face. */
     shares: SharesStore;
 }
 export declare function RemoteShareMenuItem({ sessionId, shares, useSessions, useMenuOpenState, t }: RemoteShareMenuProps): import("react").JSX.Element | null;

@@ -21,21 +21,13 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Context } from '@deepseek-ai/cordis';
-/** Exact route the browser GETs a session's share transcript from. */
 export declare const SHARE_EXPORT_ROUTE = "/_dsh/mobile-nav/share-export";
-/** Upper bound on `turns` for `range=last` (PLAN §4). 500 exchanges is
- * already more wall of text than any share card wants, and the cap keeps a
- * careless `turns=99999999` from quietly meaning "the whole log". */
 export declare const MAX_SHARE_TURNS = 500;
-/** What `connection.admit` answers: the operator peer, or the refusal status.
- * Declared locally (same union as admin-routes.ts's AdminAdmission) so this
- * module stays import-free of local .js modules (test imports .ts strip-only). */
 export type ShareExportAdmission = {
     readonly peer: unknown;
 } | {
     readonly rejection: 401 | 403 | 503;
 };
-/** One exportable content block of a transcript row. */
 export type ShareBlock = {
     kind: 'text';
     text: string;
@@ -50,14 +42,10 @@ export interface ShareTurn {
     seq: number;
     blocks: ShareBlock[];
 }
-/** Response body of a successful export (PLAN §4 contract). */
 export interface ShareExportBody {
     ok: true;
-    /** Session creation time (Unix epoch ms) from the observed header. */
     createdAt: number;
     turns: ShareTurn[];
-    /** Constant false while the server never truncates; the client's slice
-     * budget is the only truncation that exists. */
     truncated: false;
 }
 /**

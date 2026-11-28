@@ -221,7 +221,6 @@ test('shares store: refresh, latest-wins, failure isolation, 404 recovery, actio
 test('shares store polling: role gate, visibility gate, subscribe refcount, and subscribeWhileOpen under mock timers', async (t) => {
   t.mock.timers.enable({ apis: ['setInterval'] })
 
-  // unknown role
   {
     const fetchImpl = fakeFetch([jsonRes(200, { ok: true, shares: SHARES })])
     const store = createSharesStore(fetchImpl)
@@ -234,7 +233,6 @@ test('shares store polling: role gate, visibility gate, subscribe refcount, and 
     off()
   }
 
-  // client/host role switch
   {
     const fetchImpl = fakeFetch([
       jsonRes(200, { ok: true, shares: SHARES }),
@@ -266,7 +264,6 @@ test('shares store polling: role gate, visibility gate, subscribe refcount, and 
     off()
   }
 
-  // visibility gate
   {
     let visible = false
     const visibilityFans = []
@@ -305,7 +302,6 @@ test('shares store polling: role gate, visibility gate, subscribe refcount, and 
     assert.deepEqual(visibilityFans, [])
   }
 
-  // subscribe refcount
   {
     const fetchImpl = fakeFetch([jsonRes(200, { ok: true, shares: SHARES })])
     const store = createSharesStore(fetchImpl, documentVisibility, 100)
@@ -329,7 +325,6 @@ test('shares store polling: role gate, visibility gate, subscribe refcount, and 
     assert.equal(fetchImpl.calls.length, unsubscribedAt)
   }
 
-  // T68 subscribeWhileOpen
   {
     let requests = 0
     const store = createSharesStore(async () => {

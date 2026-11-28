@@ -44,8 +44,6 @@ function rejectsCode(promise, code) {
   });
 }
 
-// ---------------------------------------------------------------- config
-
 test('invites enforce atomic caps, expiry, reconnects, pending admission and rotation', async (t) => {
   const now = Date.now();
   t.mock.timers.enable({ apis: ['Date'], now });
@@ -130,7 +128,7 @@ describe('resolveGatewayConfig', () => {
   test('env 覆盖与规范化', () => {
     const cfg = resolveGatewayConfig({
       ZR_GATEWAY_PORT: '20000',
-      ZR_GATEWAY_UDP_ALT_PORT: '0', // 显式 0 表示关闭辅助口
+      ZR_GATEWAY_UDP_ALT_PORT: '0',
       ZR_GATEWAY_PUBLIC_URL: 'https://gw.example.com/',
       ZR_GATEWAY_DATA_DIR: '/srv/gw-data',
       ZR_GATEWAY_CERT_DIR: '/certs',
@@ -144,7 +142,7 @@ describe('resolveGatewayConfig', () => {
     });
     assert.equal(cfg.port, 20000);
     assert.equal(cfg.udpAltPort, 0);
-    assert.equal(cfg.publicUrl, 'https://gw.example.com'); // 去掉末尾 /
+    assert.equal(cfg.publicUrl, 'https://gw.example.com');
     assert.equal(cfg.certDir, '/certs');
     assert.equal(cfg.databaseUrl, 'postgres://db.local:5432/zr');
     assert.equal(cfg.adminUser, 'root@local');
@@ -185,8 +183,6 @@ describe('resolveGatewayConfig', () => {
   });
 });
 
-// ---------------------------------------------------------------- master-key
-
 describe('master-key', () => {
   test('ZR_GATEWAY_SECRET 经 HKDF 派生 32B，同 secret 同 key、异 secret 异 key', () => {
     const a1 = deriveMasterKeyFromSecret('alpha');
@@ -200,15 +196,12 @@ describe('master-key', () => {
   test('loadOrCreateMasterKey：secret 优先，其次文件（0600、重启可复读）', () => {
     const dir = tmpDir('key');
     try {
-      // 无 secret、无文件：生成 32B 且权限 0600
       const k1 = loadOrCreateMasterKey(dir, {});
       assert.equal(k1.length, 32);
       const keyPath = path.join(dir, 'master.key');
       assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600);
-      // 重启（重新打开）读到同一把
       const k2 = loadOrCreateMasterKey(dir, {});
       assert.deepEqual(k1, k2);
-      // env secret 优先于已有文件
       const viaEnv = loadOrCreateMasterKey(dir, { ZR_GATEWAY_SECRET: 'alpha' });
       assert.deepEqual(viaEnv, deriveMasterKeyFromSecret('alpha'));
       assert.notDeepEqual(viaEnv, k1);
@@ -236,10 +229,9 @@ describe('master-key', () => {
     const parts = enc.split(':');
     assert.deepEqual(parts.slice(0, 1), ['v1']);
     assert.equal(parts.length, 4);
-    assert.match(parts[1], /^[0-9a-f]{24}$/); // 12B IV
-    assert.match(parts[2], /^[0-9a-f]{32}$/); // 16B authTag
+    assert.match(parts[1], /^[0-9a-f]{24}$/);
+    assert.match(parts[2], /^[0-9a-f]{32}$/);
     assert.ok(!enc.includes('join-pass-123'));
-    // 同明文两次加密密文不同（随机 IV）
     assert.notEqual(enc, encryptSecret('join-pass-123', key));
     assert.equal(decryptSecret(enc, key), 'join-pass-123');
   });
@@ -259,10 +251,10 @@ describe('master-key', () => {
   test('hashPassword/verifyPassword：scrypt + 随机盐 + timingSafeEqual', async () => {
     const h1 = await hashPassword('correct horse');
     const h2 = await hashPassword('correct horse');
-    assert.notEqual(h1, h2); // 盐随机
+    assert.notEqual(h1, h2);
     const [scheme, saltHex, hashHex] = h1.split(':');
     assert.equal(scheme, 'scrypt');
-    assert.match(saltHex, /^[0-9a-f]{32}$/); // 16B 盐
+    assert.match(saltHex, /^[0-9a-f]{32}$/);
     assert.ok(await verifyPassword('correct horse', h1));
     assert.ok(!(await verifyPassword('wrong horse', h1)));
     assert.ok(!(await verifyPassword('correct horse', 'garbage')));
@@ -335,8 +327,6 @@ describe('PgStore network partial patches', () => {
   });
 });
 
-// ---------------------------------------------------------------- SqliteStore
-
 describe('SqliteStore', () => {
   const dir = tmpDir('store');
   const dbPath = path.join(dir, 'gateway.db');
@@ -350,8 +340,6 @@ describe('SqliteStore', () => {
     await store.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
-
-  // ---- bootstrap admin & users
 
   const adminEmail = 'admin@local';
 
@@ -370,7 +358,6 @@ describe('SqliteStore', () => {
     const again = await store.ensureBootstrapAdmin({ email: adminEmail });
     assert.equal(again.created, false);
     assert.equal(again.generatedPassword, undefined);
-    // 换个邮箱，只要库里已有 admin 也不创建
     const other = await store.ensureBootstrapAdmin({ email: 'another@local' });
     assert.equal(other.created, false);
     assert.equal((await store.listUsers()).length, 1);
@@ -397,8 +384,6 @@ describe('SqliteStore', () => {
     assert.deepEqual(emails, ['admin@local', 'tenant@local']);
   });
 
-  // ---- settings
-
   test('settings：首次按 GatewayConfig 播种，updateSettings 部分更新', async () => {
     // getSettings 只返回基础 4 键（扩展键走 getExtendedSettings，绝不混进基础设置）
     assert.deepEqual(await store.getSettings(), seed);
@@ -406,8 +391,6 @@ describe('SqliteStore', () => {
     assert.deepEqual(updated, { allowSignup: true, maxNetworksPerUser: 2, defaultMaxPeers: 4, relayRateKbps: 4096 });
     assert.deepEqual(await store.getSettings(), updated);
   });
-
-  // ---- networks & join key encryption
 
   let adminId;
   let userId;
@@ -430,7 +413,6 @@ describe('SqliteStore', () => {
     assert.equal(net.admissionMode, 'key');
     assert.ok(!net.joinKeyEnc.includes('open-sesame'));
 
-    // 裸开数据库直查表，确认库里没有任何明文口令
     const raw = new DatabaseSync(dbPath);
     try {
       const row = raw.prepare('SELECT join_key_enc FROM networks WHERE id = ?').get(net.id);
@@ -442,13 +424,11 @@ describe('SqliteStore', () => {
   });
 
   test('建网配额：普通租户超 maxNetworksPerUser 抛 quota-exceeded；admin 不受限', async () => {
-    // seed maxNetworksPerUser=2，tenant 已建 1 个
     await store.createNetwork({ ownerId: userId, name: 't2', admissionMode: 'manual', joinKeyEnc: 'enc', maxPeers: 4 });
     await rejectsCode(
       store.createNetwork({ ownerId: userId, name: 't3', admissionMode: 'manual', joinKeyEnc: 'enc', maxPeers: 4 }),
       'quota-exceeded',
     );
-    // admin 建满 3 个不受限
     for (let i = 0; i < 3; i++) {
       await store.createNetwork({ ownerId: adminId, name: `a${i}`, admissionMode: 'key', joinKeyEnc: 'enc', maxPeers: 2 });
     }
@@ -467,7 +447,6 @@ describe('SqliteStore', () => {
     assert.equal(updated.name, 'renamed');
     assert.equal(updated.admissionMode, 'both');
     assert.equal(updated.maxPeers, 8);
-    // joinKeyEnc 不受 patch 影响
     assert.equal(updated.joinKeyEnc, net.joinKeyEnc);
     assert.equal(await store.getNetwork('does-not-exist-0000'), null);
     assert.equal(await store.updateNetwork('does-not-exist-0000', { name: 'x' }), null);
@@ -518,8 +497,6 @@ describe('SqliteStore', () => {
     assert.equal(decryptSecret(after.joinKeyEnc, masterKey), 'second-key');
   });
 
-  // ---- members: join admission
-
   // 在指定网络上按 admissionMode 造一个入网尝试
   async function join(net, nodeId, { matched = true, pub, name } = {}) {
     return store.upsertMemberJoinAttempt({
@@ -532,7 +509,6 @@ describe('SqliteStore', () => {
     });
   }
 
-  // 造一个 manual 网络（无口令路径）与一个 key 网络（口令路径）
   let manualNet;
   let keyNet;
 
@@ -576,15 +552,14 @@ describe('SqliteStore', () => {
     assert.equal((await join(tight, '11111111', { matched: true })).status, 'authorized');
     assert.equal((await join(tight, '22222222', { matched: true })).status, 'authorized');
     await rejectsCode(join(tight, '33333333', { matched: true }), 'limit-reached');
-    // key 模式口令不匹配仍然是 null（拒绝不入库）
     assert.equal(await join(tight, '33333333', { matched: false }), null);
 
     // revoked 复活路径遇满额同样明确抛 limit-reached（both 模式可造 revoked）
     const bothTight = await store.createNetwork({ ownerId: adminId, name: 'tight-both-net', admissionMode: 'both', joinKeyEnc: 'enc', maxPeers: 2 });
     await join(bothTight, '51111111', { matched: true });
-    await join(bothTight, '52222222', { matched: true }); // 席位占满
-    await join(bothTight, '53333333', { matched: false }); // 无口令 → pending
-    await store.transitionMemberStatus(bothTight.id, '53333333', 'reject'); // → revoked
+    await join(bothTight, '52222222', { matched: true });
+    await join(bothTight, '53333333', { matched: false });
+    await store.transitionMemberStatus(bothTight.id, '53333333', 'reject');
     await rejectsCode(join(bothTight, '53333333', { matched: true }), 'limit-reached');
   });
 
@@ -592,7 +567,7 @@ describe('SqliteStore', () => {
     const m = await join(keyNet, 'bbbbbbbb', { pub: 'bbbbbbbbNEW' });
     assert.equal(m.status, 'mismatch');
     assert.equal(m.candidatePublicKeyHex, 'bbbbbbbbNEW');
-    assert.equal(m.publicKeyHex, 'bbbbbbbbpub'); // 原钥匙仍在
+    assert.equal(m.publicKeyHex, 'bbbbbbbbpub');
     const again = await join(keyNet, 'bbbbbbbb', { pub: 'bbbbbbbbNEW2' });
     assert.equal(again.status, 'mismatch');
     assert.equal(again.candidatePublicKeyHex, 'bbbbbbbbNEW2');
@@ -602,7 +577,7 @@ describe('SqliteStore', () => {
     const p = await join(manualNet, 'aaaaaaaa', { matched: false });
     assert.equal(p.status, 'pending');
     const a = await join(keyNet, 'bbbbbbbb', { pub: 'bbbbbbbbpub', matched: true });
-    assert.equal(a.status, 'mismatch'); // mismatch 不因同原钥匙重试而消除，等管理员裁决
+    assert.equal(a.status, 'mismatch');
   });
 
   test('入网判定：revoked 成员持正确口令重新入网 → 重新判定准入', async () => {
@@ -614,15 +589,12 @@ describe('SqliteStore', () => {
     assert.equal(before.status, 'revoked');
     const rejoined = await join(revNet, 'ffffffff', { matched: false });
     assert.equal(rejoined.status, 'pending');
-    // both 模式下：无口令 pending 被 reject 成 revoked 后，持口令重新入网直接 authorized
     const revBothNet = await store.createNetwork({ ownerId: adminId, name: 'rev-both-net', admissionMode: 'both', joinKeyEnc: 'enc', maxPeers: 4 });
     await join(revBothNet, 'f0f0f0f0', { matched: false });
     await store.transitionMemberStatus(revBothNet.id, 'f0f0f0f0', 'reject');
     const reauthorized = await join(revBothNet, 'f0f0f0f0', { matched: true });
     assert.equal(reauthorized.status, 'authorized');
   });
-
-  // ---- members: transitions
 
   // 造出五种状态的成员：pending / authorized / paused / mismatch / revoked
   async function memberInState(net, nodeId, wanted) {
@@ -667,7 +639,7 @@ describe('SqliteStore', () => {
   test('PC-10：满网下幂等动作不抛 limit-reached、占席数不变（重复 approve/resume/pause 不重复计席）', async () => {
     const net = await store.createNetwork({ ownerId: adminId, name: 'idem-full-net', admissionMode: 'key', joinKeyEnc: 'enc', maxPeers: 2 });
     await memberInState(net, 'e7aaaaaa', 'authorized');
-    await memberInState(net, 'e8aaaaaa', 'paused'); // 2/2 占满
+    await memberInState(net, 'e8aaaaaa', 'paused');
     assert.equal((await store.transitionMemberStatus(net.id, 'e7aaaaaa', 'approve')).status, 'authorized');
     assert.equal((await store.transitionMemberStatus(net.id, 'e7aaaaaa', 'approve')).status, 'authorized');
     assert.equal((await store.transitionMemberStatus(net.id, 'e8aaaaaa', 'resume')).status, 'authorized');
@@ -677,12 +649,9 @@ describe('SqliteStore', () => {
   });
 
   test('approve 满额返回 limit-reached（pending 存量不放行）', async () => {
-    // both 模式：口令入网占满席位，无口令进 pending 等审批
     const net = await store.createNetwork({ ownerId: adminId, name: 'limit-net', admissionMode: 'both', joinKeyEnc: 'enc', maxPeers: 2 });
-    // 两个已授权占满 2 席
     await memberInState(net, 'c1aaaaaa', 'authorized');
     await memberInState(net, 'c2aaaaaa', 'authorized');
-    // 第三个 pending 等审批
     await memberInState(net, 'c3aaaaaa', 'pending');
     await rejectsCode(store.transitionMemberStatus(net.id, 'c3aaaaaa', 'approve'), 'limit-reached');
     const still = (await store.listMembers(net.id)).find((m) => m.nodeId === 'c3aaaaaa');
@@ -692,8 +661,8 @@ describe('SqliteStore', () => {
   test('PC-10：满网 pending 换公钥 → 入网层抛 limit-reached 保持 pending（mismatch 占席，不借道滑入）；authorized→mismatch→repin 席位不变可换锚', async () => {
     const net = await store.createNetwork({ ownerId: adminId, name: 'bypass-net', admissionMode: 'both', joinKeyEnc: 'enc', maxPeers: 2 });
     await join(net, 'b1aaaaaa', { matched: true });
-    await join(net, 'b2aaaaaa', { matched: true }); // 两台 authorized 占满
-    await join(net, 'b3aaaaaa', { matched: false }); // 第 3 台无口令进 pending（不占席）
+    await join(net, 'b2aaaaaa', { matched: true });
+    await join(net, 'b3aaaaaa', { matched: false });
     // pending（不占席）→ mismatch（占席）是新增席位：满网必须在入网层拒绝，不能借 mismatch 滑入占席
     await rejectsCode(join(net, 'b3aaaaaa', { pub: 'b3aaaaaa' + 'ff'.repeat(28), matched: true }), 'limit-reached');
     const m = (await store.listMembers(net.id)).find((x) => x.nodeId === 'b3aaaaaa');
@@ -701,7 +670,7 @@ describe('SqliteStore', () => {
     assert.equal(m.candidatePublicKeyHex, null);
 
     // authorized→mismatch 是占席内的原位换钥（席位不变），满网下 repin 换锚放行
-    await join(net, 'b1aaaaaa', { pub: 'b1aaaaaa' + 'ee'.repeat(28), matched: true }); // b1: authorized → mismatch
+    await join(net, 'b1aaaaaa', { pub: 'b1aaaaaa' + 'ee'.repeat(28), matched: true });
     const repinned = await store.transitionMemberStatus(net.id, 'b1aaaaaa', 'repin');
     assert.equal(repinned.status, 'authorized');
     assert.equal(repinned.publicKeyHex, 'b1aaaaaa' + 'ee'.repeat(28));
@@ -710,15 +679,14 @@ describe('SqliteStore', () => {
   test('PC-10：approve 计数与准入同口径——authorized+mismatch 两席占满时审批新 pending 拒绝；mismatch→reject 释放席位后空位可批', async () => {
     const net = await store.createNetwork({ ownerId: adminId, name: 'mix-limit-net', admissionMode: 'both', joinKeyEnc: 'enc', maxPeers: 2 });
     await memberInState(net, 'c4aaaaaa', 'authorized');
-    await memberInState(net, 'c5aaaaaa', 'mismatch'); // authorized 原位换钥 → mismatch（仍占原席位）
+    await memberInState(net, 'c5aaaaaa', 'mismatch');
     await memberInState(net, 'c6aaaaaa', 'pending');
-    // 占席成员 2/2（authorized+mismatch 都占席）：approve（不占席 → 占席）必须拒绝
     await rejectsCode(store.transitionMemberStatus(net.id, 'c6aaaaaa', 'approve'), 'limit-reached');
     const still = (await store.listMembers(net.id)).find((m) => m.nodeId === 'c6aaaaaa');
     assert.equal(still.status, 'pending');
 
     // mismatch→reject 释放席位（占席 → 不占席），腾出的空位可被合法批准
-    await store.transitionMemberStatus(net.id, 'c5aaaaaa', 'reject'); // mismatch → revoked
+    await store.transitionMemberStatus(net.id, 'c5aaaaaa', 'reject');
     const approved = await store.transitionMemberStatus(net.id, 'c6aaaaaa', 'approve');
     assert.equal(approved.status, 'authorized');
   });
@@ -727,8 +695,8 @@ describe('SqliteStore', () => {
     const net = await store.createNetwork({ ownerId: adminId, name: 'shrink-net', admissionMode: 'both', joinKeyEnc: 'enc', maxPeers: 3 });
     await memberInState(net, 'd3aaaaaa', 'authorized');
     await memberInState(net, 'd4aaaaaa', 'paused');
-    await memberInState(net, 'd5aaaaaa', 'mismatch'); // 3 名占席成员
-    await store.updateNetwork(net.id, { maxPeers: 1 }); // 缩容：存量全保留、瞬时超额
+    await memberInState(net, 'd5aaaaaa', 'mismatch');
+    await store.updateNetwork(net.id, { maxPeers: 1 });
     // 占席 → 占席：resume / repin 保留原席位，超额也不被重复计席拒绝
     const resumed = await store.transitionMemberStatus(net.id, 'd4aaaaaa', 'resume');
     assert.equal(resumed.status, 'authorized');
@@ -754,8 +722,8 @@ describe('SqliteStore', () => {
     }
     await rejectsCode(store.transitionMemberStatus(net.id, 'n1aaaaaa', 'repin'), 'invalid-transition');
     const after = (await store.listMembers(net.id)).find((x) => x.nodeId === 'n1aaaaaa');
-    assert.equal(after.status, 'mismatch'); // 未发生迁移
-    assert.equal(after.publicKeyHex, 'n1aaaaaa' + 'pub'); // 公钥未被污染成 "null"
+    assert.equal(after.status, 'mismatch');
+    assert.equal(after.publicKeyHex, 'n1aaaaaa' + 'pub');
   });
 
   test('repin：候选公钥提升为正式钥匙并清空候选、置 authorized（repin 不改变席位占用，不受满额拦截）', async () => {
@@ -766,9 +734,8 @@ describe('SqliteStore', () => {
     assert.equal(repinned.publicKeyHex, 'd1aaaaaacand');
     assert.equal(repinned.candidatePublicKeyHex, null);
 
-    // 单席位网络：成员 authorized → mismatch 后 repin 回 authorized，席位计数不变、可以成功
     const tight = await store.createNetwork({ ownerId: adminId, name: 'repin-tight', admissionMode: 'key', joinKeyEnc: 'enc', maxPeers: 1 });
-    await memberInState(tight, 'd2aaaaaa', 'mismatch'); // authorized → mismatch（capacity 里 mismatch 计 1）
+    await memberInState(tight, 'd2aaaaaa', 'mismatch');
     const repinnedTight = await store.transitionMemberStatus(tight.id, 'd2aaaaaa', 'repin');
     assert.equal(repinnedTight.status, 'authorized');
     assert.equal(repinnedTight.publicKeyHex, 'd2aaaaaacand');
@@ -783,9 +750,7 @@ describe('SqliteStore', () => {
   });
 
   test('非法迁移全部抛 invalid-transition', async () => {
-    // both 模式允许在同一网络上造出全部五种状态
     const net = await store.createNetwork({ ownerId: adminId, name: 'ill-net', admissionMode: 'both', joinKeyEnc: 'enc', maxPeers: 8 });
-    // 先把各状态的成员都造在同一个网络上（注意容量：maxPeers 8；mismatch 计容量）
     await memberInState(net, 'f1aaaaaa', 'authorized');
     await memberInState(net, 'f2aaaaaa', 'paused');
     await memberInState(net, 'f3aaaaaa', 'pending');
@@ -793,12 +758,12 @@ describe('SqliteStore', () => {
     await memberInState(net, 'f5aaaaaa', 'revoked');
 
     const illegal = [
-      ['f4aaaaaa', 'approve'], // mismatch 不能 approve，必须 repin 或 reject
-      ['f5aaaaaa', 'approve'], // revoked 终态，须重新入网
+      ['f4aaaaaa', 'approve'],
+      ['f5aaaaaa', 'approve'],
       ['f1aaaaaa', 'reject'],
       ['f2aaaaaa', 'reject'],
       ['f5aaaaaa', 'reject'],
-      ['f3aaaaaa', 'pause'], // 未准入不能暂停
+      ['f3aaaaaa', 'pause'],
       ['f4aaaaaa', 'pause'],
       ['f5aaaaaa', 'pause'],
       ['f3aaaaaa', 'resume'],
@@ -812,7 +777,6 @@ describe('SqliteStore', () => {
     for (const [nodeId, action] of illegal) {
       await rejectsCode(store.transitionMemberStatus(net.id, nodeId, action), 'invalid-transition');
     }
-    // 成员不存在也是明确报错
     await rejectsCode(store.transitionMemberStatus(net.id, 'no-such1', 'approve'), 'member-not-found');
   });
 
@@ -838,7 +802,6 @@ describe('SqliteStore', () => {
     assert.equal(m.lastIp, '203.0.113.10');
     assert.equal(m.natType, 'symmetric');
     assert.equal(m.lastSeenAt, '2026-11-10T00:00:00.000Z');
-    // 空 patch 只更新给定字段
     await store.flushMemberTelemetry([{ networkId: net.id, nodeId: 'ab1aaaaa', relayBytesDelta: 5 }]);
     const m2 = (await store.listMembers(net.id)).find((x) => x.nodeId === 'ab1aaaaa');
     assert.equal(m2.cumulativeRelayBytes, 155);
@@ -859,26 +822,20 @@ describe('SqliteStore', () => {
     }
   });
 
-  // ---- sessions
-
   test('sessions：签发→读取→过期→清理', async () => {
     const user = await store.findUserByEmail('tenant@local');
     const issued = await store.createSession(user.id, 60_000);
     assert.match(issued.token, /^[0-9a-f]{64}$/);
-    assert.notEqual(issued.tokenHash, issued.token); // 存的是哈希
+    assert.notEqual(issued.tokenHash, issued.token);
     const seen = await store.getSessionUser(issued.tokenHash, Date.now());
     assert.equal(seen.id, user.id);
-    // 推进到过期点之后
     assert.equal(await store.getSessionUser(issued.tokenHash, Date.now() + 61_000), null);
-    // prune 清掉过期行（fresh 用长 TTL，确保只有 issued 一行过期）
     const fresh = await store.createSession(user.id, 3_600_000);
     const pruned = await store.pruneExpiredSessions(Date.now() + 61_000);
     assert.equal(pruned, 1);
     assert.ok(await store.getSessionUser(fresh.tokenHash, Date.now()));
-    // 主动登出
     await store.deleteSession(fresh.tokenHash);
     assert.equal(await store.getSessionUser(fresh.tokenHash, Date.now()), null);
-    // 未知 token
     assert.equal(await store.getSessionUser('deadbeef', Date.now()), null);
   });
 
@@ -889,7 +846,6 @@ describe('SqliteStore', () => {
     await store.setUserActive(user.id, false);
     assert.equal(await store.getSessionUser(s1.tokenHash, Date.now()), null);
     assert.equal(await store.getSessionUser(s2.tokenHash, Date.now()), null);
-    // 库里的 sessions 行确实没了
     const raw = new DatabaseSync(dbPath);
     try {
       const left = raw.prepare('SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?').get(user.id);
@@ -899,19 +855,15 @@ describe('SqliteStore', () => {
     }
     const listed = (await store.listUsers()).find((u) => u.id === user.id);
     assert.equal(listed.active, false);
-    // 重新签发也不行（active=false）
     const s3 = await store.createSession(user.id, 3_600_000);
     assert.equal(await store.getSessionUser(s3.tokenHash, Date.now()), null);
-    // 恢复 active：新会话可用，旧会话不会复活
     await store.setUserActive(user.id, true);
     assert.equal(await store.getSessionUser(s1.tokenHash, Date.now()), null);
     assert.ok(await store.getSessionUser(s3.tokenHash, Date.now()));
   });
 
-  // ---- restart persistence
-
   test('重启持久化：重新打开同一库，设置/用户/网络/成员全部恢复', async () => {
-    const reopened = new SqliteStore({ path: dbPath }); // 不再传 seed：已有库不能被 seed 覆盖
+    const reopened = new SqliteStore({ path: dbPath });
     try {
       assert.deepEqual(await reopened.getSettings(), { allowSignup: true, maxNetworksPerUser: 2, defaultMaxPeers: 4, relayRateKbps: 4096 });
       const emails = (await reopened.listUsers()).map((u) => u.email).sort();
@@ -920,12 +872,10 @@ describe('SqliteStore', () => {
       assert.ok(nets.length >= 3);
       const keyNetAfter = nets.find((n) => n.name === 'key-net');
       const members = await reopened.listMembers(keyNetAfter.id);
-      // 剧情回顾：bbbbbbbb 在前文换过公钥，重开后保持 mismatch + 候选
       const mismatched = members.find((m) => m.nodeId === 'bbbbbbbb');
       assert.ok(mismatched);
       assert.equal(mismatched.status, 'mismatch');
       assert.equal(mismatched.candidatePublicKeyHex, 'bbbbbbbbNEW2');
-      // tenant 侧 rotate 后的 join_key_enc 在重开后仍可解出
       const tenantNets = await reopened.listNetworksByOwner(userId);
       const renamed = tenantNets.find((n) => n.name === 'renamed');
       assert.equal(decryptSecret(renamed.joinKeyEnc, masterKey), 'second-key');
@@ -934,8 +884,6 @@ describe('SqliteStore', () => {
     }
   });
 });
-
-// ---------------------------------------------------------------- GC-2：用户组 / 配额 / 月度流量 / 邮箱 OTP（SQLite 全量）
 
 describe('SqliteStore GC-2 扩展', () => {
   function freshStore(seed) {
@@ -964,13 +912,12 @@ describe('SqliteStore GC-2 扩展', () => {
     } finally {
       legacy.close();
     }
-    const store = new SqliteStore({ path: dbPath }); // 无 seed 重开：缺键补默认、已有键不动
+    const store = new SqliteStore({ path: dbPath });
     try {
       const user = await store.findUserByEmail('old@local');
-      assert.equal(user.groupId, 'grp_default'); // 旧行回落默认组
+      assert.equal(user.groupId, 'grp_default');
       assert.equal(user.groupExpiresAt, null);
       assert.equal(user.emailVerifiedAt, null);
-      // 默认组按旧库已有设置播种（缺的 allow_signup 等键按默认补齐，不覆盖已有值）
       const groups = await store.listUserGroups();
       assert.equal(groups.length, 1);
       assert.equal(groups[0].id, 'grp_default');
@@ -979,7 +926,6 @@ describe('SqliteStore GC-2 扩展', () => {
       assert.equal(groups[0].maxNetworks, 5);
       assert.equal(groups[0].maxPeersPerNetwork, 6);
       assert.equal(groups[0].relayRateKbps, 2048);
-      // 裸查表确认新列真的在
       const raw = new DatabaseSync(dbPath);
       try {
         const cols = raw.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
@@ -998,7 +944,6 @@ describe('SqliteStore GC-2 扩展', () => {
     t.mock.timers.enable({ apis: ['Date'], now });
     const dir = tmpDir('net-rtt-migrate');
     const dbPath = path.join(dir, 'legacy.db');
-    // 旧版形：networks 没有 peer_direct_max_rtt_ms（其余列照 T3 之前形）
     const legacy = new DatabaseSync(dbPath);
     try {
       legacy.exec(`
@@ -1042,16 +987,13 @@ describe('SqliteStore GC-2 扩展', () => {
   test('默认组与 system_settings 双向同步', async () => {
     const store = freshStore({ allowSignup: false, maxNetworksPerUser: 4, defaultMaxPeers: 8, relayRateKbps: 512 });
     try {
-      // 设置侧 → 默认组：改三项配额任一项即写回默认组对应列
       await store.updateSettings({ maxNetworksPerUser: 9, defaultMaxPeers: 10 });
       const def = await store.getUserGroupByCode('default');
       assert.equal(def.maxNetworks, 9);
       assert.equal(def.maxPeersPerNetwork, 10);
       assert.equal(def.relayRateKbps, 512);
-      // 组侧 → 设置：修改当前默认组配额同步写回 system_settings
       await store.updateUserGroup(def.id, { relayRateKbps: 1024 });
       assert.equal((await store.getSettings()).relayRateKbps, 1024);
-      // 新组置默认：旧默认让位 + 新组配额写回设置
       const vip = await store.createUserGroup({
         code: 'vip',
         name: 'VIP',
@@ -1067,7 +1009,6 @@ describe('SqliteStore GC-2 扩展', () => {
       assert.equal(settings.maxNetworksPerUser, 50);
       assert.equal(settings.defaultMaxPeers, 32);
       assert.equal(settings.relayRateKbps, 8192);
-      // 再把 default 设回默认，双向同步继续成立
       await store.updateUserGroup(def.id, { isDefault: true });
       assert.equal((await store.getSettings()).maxNetworksPerUser, 9);
     } finally {
@@ -1078,7 +1019,6 @@ describe('SqliteStore GC-2 扩展', () => {
   test('GC-2-fix1 扩展设置：getExtendedSettings 全 14 键（含 tls_*）；updateExtendedSettings 部分更新 + sessionTtlDays 钳位', async () => {
     const store = freshStore({ allowSignup: false, maxNetworksPerUser: 4, defaultMaxPeers: 8, relayRateKbps: 512 });
     try {
-      // 空库播种后的完整形状：sessionTtlDays 默认 7，tlsEnabled 默认三态 null
       const ext = await store.getExtendedSettings();
       assert.deepEqual(ext, {
         allowSignup: false,
@@ -1099,7 +1039,6 @@ describe('SqliteStore GC-2 扩展', () => {
         forceRelay: false,
         advancedTuningJson: null,
       });
-      // 扩展键部分更新（含可空字符串、时间戳与 TLS 三态字段往返）；未在 patch 里的键不受影响
       const updated = await store.updateExtendedSettings({
         requireEmailVerification: true,
         publicUrl: 'https://gw.example.com',
@@ -1125,18 +1064,14 @@ describe('SqliteStore GC-2 扩展', () => {
         tlsCertFile: 'cert.pem',
         tlsKeyFile: 'key.pem',
       });
-      // 三态开关显式关（false）与恢复未配置（null）区分不混淆
       assert.equal((await store.updateExtendedSettings({ tlsEnabled: false })).tlsEnabled, false);
       assert.equal((await store.updateExtendedSettings({ tlsEnabled: null })).tlsEnabled, null);
-      // 置 null 落空串、读回 null；其余键保持
       const nulled = await store.updateExtendedSettings({ publicUrl: null, smtpConfigEnc: null });
       assert.equal(nulled.publicUrl, null);
       assert.equal(nulled.smtpConfigEnc, null);
       assert.equal(nulled.adminApiKeyHash, 'hash-abc');
-      // sessionTtlDays 按 SPEC 5.4.3 钳位 1..90
       assert.equal((await store.updateExtendedSettings({ sessionTtlDays: 0 })).sessionTtlDays, 1);
       assert.equal((await store.updateExtendedSettings({ sessionTtlDays: 500 })).sessionTtlDays, 90);
-      // 基础 getSettings 仍只有 4 键，扩展内部字段（密文/哈希）绝不混入
       const base = await store.getSettings();
       assert.deepEqual(base, { allowSignup: false, maxNetworksPerUser: 4, defaultMaxPeers: 8, relayRateKbps: 512 });
       assert.ok(!('adminApiKeyHash' in base) && !('sessionTtlDays' in base));
@@ -1150,7 +1085,6 @@ describe('SqliteStore GC-2 扩展', () => {
     try {
       const vip = await store.createUserGroup({ code: 'vip', name: 'VIP', isDefault: true, maxNetworks: 50, maxPeersPerNetwork: 32, relayRateKbps: 8192 });
       assert.equal((await store.getUserGroupByCode('default')).isDefault, false);
-      // 扩展设置改配额键 + 一个扩展键：配额写进当前活跃默认组 vip，其余列不动
       await store.updateExtendedSettings({ maxNetworksPerUser: 60, sessionTtlDays: 30 });
       const vipAfter = await store.getUserGroup(vip.id);
       assert.equal(vipAfter.maxNetworks, 60);
@@ -1174,21 +1108,17 @@ describe('SqliteStore GC-2 扩展', () => {
       defaultId = (await store.getUserGroupByCode('default')).id;
       assert.equal((await store.getUserGroup(defaultId)).isDefault, false);
 
-      // 未显式指定组的新用户原子归入当前活跃默认组 vip（而非固定 grp_default）
       const newcomer = await store.createUser({ email: 'newcomer@local', passwordHash: 'h', role: 'user' });
       assert.equal(newcomer.groupId, vipId);
-      // 显式指定组直接写入；组不存在抛 group-not-found
       const explicit = await store.createUser({ email: 'explicit@local', passwordHash: 'h', role: 'user', groupId: defaultId });
       assert.equal(explicit.groupId, defaultId);
       await rejectsCode(store.createUser({ email: 'badgroup@local', passwordHash: 'h', role: 'user', groupId: 'grp_missing' }), 'group-not-found');
 
-      // 旧默认组（grp_default，已失活）配额到期 → 回退到当前 is_default 组 vip
       await store.updateUserByAdmin(explicit.id, { groupExpiresAt: '2020-01-01T00:00:00.000Z' });
       const quota = await store.resolveEffectiveUserQuota(explicit.id);
       assert.equal(quota.isExpiredFallback, true);
       assert.equal(quota.assignedGroupId, defaultId);
       assert.equal(quota.group.code, 'vip');
-      // 建网配额走 vip 的 77（默认组 3 会拒）：连建 4 个全部成功
       for (let i = 0; i < 4; i++) {
         await store.createNetwork({ ownerId: explicit.id, name: `n${i}`, admissionMode: 'manual', joinKeyEnc: 'enc', maxPeers: 2 });
       }
@@ -1196,7 +1126,6 @@ describe('SqliteStore GC-2 扩展', () => {
       await store.close();
     }
 
-    // 裸删 grp_default 行 + grp_default 仍是库里唯一 is_default 行之外的组织——
     // 重开时 vip 仍是活跃默认组，绝不能再插入一个 is_default=1 的 grp_default
     const raw = new DatabaseSync(dbPath);
     try {
@@ -1204,12 +1133,11 @@ describe('SqliteStore GC-2 扩展', () => {
     } finally {
       raw.close();
     }
-    store = new SqliteStore({ path: dbPath }); // 无 seed 重开
+    store = new SqliteStore({ path: dbPath });
     try {
       const groups = await store.listUserGroups();
       assert.deepEqual(groups.map((g) => g.code), ['vip'], 'grp_default 行已删则重开不复活');
       assert.deepEqual(groups.filter((g) => g.isDefault).map((g) => g.id), [vipId], '重开不得出现第二个默认组');
-      // 重开后新用户仍归入 vip
       const after = await store.createUser({ email: 'post-reopen@local', passwordHash: 'h', role: 'user' });
       assert.equal(after.groupId, vipId);
     } finally {
@@ -1224,13 +1152,11 @@ describe('SqliteStore GC-2 扩展', () => {
     let store = new SqliteStore({ path: dbPath, seed: { allowSignup: false, maxNetworksPerUser: 3, defaultMaxPeers: 8, relayRateKbps: 512 } });
     let vipId;
     try {
-      // 默认组切到 vip：512 的 relay_rate_kbps 留在失活的 grp_default，vip 是活跃默认组
       const vip = await store.createUserGroup({ code: 'vip', name: 'VIP', isDefault: true, maxNetworks: 9, maxPeersPerNetwork: 9, relayRateKbps: 7777 });
       vipId = vip.id;
     } finally {
       await store.close();
     }
-    // 模拟旧版本库缺键：裸删单个设置行后重开（无 seed，缺键按默认补 4096）
     const raw = new DatabaseSync(dbPath);
     try {
       raw.prepare('DELETE FROM system_settings WHERE key = ?').run('relay_rate_kbps');
@@ -1240,10 +1166,8 @@ describe('SqliteStore GC-2 扩展', () => {
     store = new SqliteStore({ path: dbPath });
     try {
       assert.equal((await store.getSettings()).relayRateKbps, 4096, '缺键按 DEFAULT_SETTINGS 补齐');
-      // 活跃默认组 vip 的 relay_rate_kbps 同步补齐（防止 system_settings 与默认组漂移）
       const vipAfter = await store.getUserGroup(vipId);
       assert.equal(vipAfter.relayRateKbps, 4096);
-      // 本次没有新插入的其余配额键不动 vip 的对应列；失活的 grp_default 也不被同步
       assert.equal(vipAfter.maxNetworks, 9);
       assert.equal((await store.getUserGroupByCode('default')).relayRateKbps, 512);
     } finally {
@@ -1255,7 +1179,6 @@ describe('SqliteStore GC-2 扩展', () => {
   test('用户组 CRUD：字段校验、code 唯一、禁删默认组、在用组与 group-not-found', async () => {
     const store = freshStore();
     try {
-      // validateGroupInput 规则逐条拦截
       await assert.rejects(
         store.createUserGroup({ code: 'UPPER', name: 'x', maxNetworks: 1, maxPeersPerNetwork: 2, relayRateKbps: 64 }),
         /group code/,
@@ -1289,20 +1212,17 @@ describe('SqliteStore GC-2 扩展', () => {
         store.createUserGroup({ code: 'pro', name: '重复', maxNetworks: 1, maxPeersPerNetwork: 2, relayRateKbps: 64 }),
         'duplicate-group-code',
       );
-      // updateUserGroup：组不存在 / 校验失败
       await rejectsCode(store.updateUserGroup('grp_missing', { name: 'x' }), 'group-not-found');
       await assert.rejects(store.updateUserGroup(pro.id, { maxNetworks: 1000 }), /maxNetworks/);
       const renamed = await store.updateUserGroup(pro.id, { name: 'Pro', monthlyRelayQuotaBytes: null });
       assert.equal(renamed.name, 'Pro');
       assert.equal(renamed.monthlyRelayQuotaBytes, null);
 
-      // 删除守卫：默认组禁删、在用组禁删、未知组 group-not-found
       const def = await store.getUserGroupByCode('default');
       await rejectsCode(store.deleteUserGroup(def.id), 'cannot-delete-default-group');
       const member = await store.createUser({ email: 'm@local', passwordHash: 'h', role: 'user', groupId: pro.id });
       await rejectsCode(store.deleteUserGroup(pro.id), 'group-in-use');
       await rejectsCode(store.deleteUserGroup('grp_missing'), 'group-not-found');
-      // 移除引用后可删
       await store.updateUserByAdmin(member.id, { groupId: def.id });
       await store.deleteUserGroup(pro.id);
       assert.equal(await store.getUserGroup(pro.id), null);
@@ -1318,7 +1238,6 @@ describe('SqliteStore GC-2 扩展', () => {
       const user = await store.createUser({ email: 'u@local', passwordHash: 'h', role: 'user', groupId: vip.id });
       const T0 = Date.parse('2026-11-01T00:00:00.000Z');
 
-      // 未到期 → vip；yearMonth 按注入时钟取 UTC 年月
       await store.updateUserByAdmin(user.id, { groupExpiresAt: '2026-11-02T00:00:00.000Z' });
       let quota = await store.resolveEffectiveUserQuota(user.id, T0);
       assert.equal(quota.isExpiredFallback, false);
@@ -1328,24 +1247,21 @@ describe('SqliteStore GC-2 扩展', () => {
       assert.equal(quota.yearMonth, '2026-11');
       assert.equal(quota.monthlyRelayUsedBytes, 0);
 
-      // 过期 → 回退默认组（assignedGroupId 保持登记值）
       quota = await store.resolveEffectiveUserQuota(user.id, Date.parse('2026-11-02T00:00:01.000Z'));
       assert.equal(quota.isExpiredFallback, true);
       assert.equal(quota.group.code, 'default');
       assert.equal(quota.group.maxNetworks, 3);
       assert.equal(quota.assignedGroupId, vip.id);
 
-      // 建网配额走有效组：未到期按 vip（99）不受限；过期后按默认组 3 个拒绝
       for (let i = 0; i < 3; i++) {
         await store.createNetwork({ ownerId: user.id, name: `n${i}`, admissionMode: 'key', joinKeyEnc: 'e', maxPeers: 4 });
       }
-      await store.updateUserByAdmin(user.id, { groupExpiresAt: '2020-01-01T00:00:00.000Z' }); // 永远已过期
+      await store.updateUserByAdmin(user.id, { groupExpiresAt: '2020-01-01T00:00:00.000Z' });
       await rejectsCode(
         store.createNetwork({ ownerId: user.id, name: 'n3', admissionMode: 'key', joinKeyEnc: 'e', maxPeers: 4 }),
         'quota-exceeded',
       );
 
-      // 清除到期时间后恢复 vip；网络属主配额解析可用
       await store.updateUserByAdmin(user.id, { groupExpiresAt: null });
       quota = await store.resolveEffectiveUserQuota(user.id);
       assert.equal(quota.isExpiredFallback, false);
@@ -1365,7 +1281,6 @@ describe('SqliteStore GC-2 扩展', () => {
     const store = freshStore({ allowSignup: false, maxNetworksPerUser: 3, defaultMaxPeers: 8, relayRateKbps: 512 });
     try {
       const admin = await store.createUser({ email: 'cap-admin@local', passwordHash: 'h', role: 'admin' });
-      // 网络容量 4，调用方压入 maxPeersCap=2（非管理员属主的组上限场景）
       const net = await store.createNetwork({ ownerId: admin.id, name: 'cap-net', admissionMode: 'both', joinKeyEnc: 'enc', maxPeers: 4 });
       const attempt = (nodeId, matched, cap) =>
         store.upsertMemberJoinAttempt({
@@ -1379,15 +1294,11 @@ describe('SqliteStore GC-2 扩展', () => {
         });
       assert.equal((await attempt('caaaaaaa', true, 2))?.status, 'authorized');
       assert.equal((await attempt('cbbbbbbb', true, 2))?.status, 'authorized');
-      // 第 3 台持有效口令：cap=2 已满 → limit-reached（网络自身 4 席并未满）
       await rejectsCode(attempt('cccccccc', true, 2), 'limit-reached');
-      // manual 路径仍 pending（不占席），但 approve 在同一事务内受 cap 拒绝
       assert.equal((await attempt('cccccccc', false))?.status, 'pending');
       await rejectsCode(store.transitionMemberStatus(net.id, 'cccccccc', 'approve', 2), 'limit-reached');
-      // pending 补交有效口令直升 authorized 的路径同样受 cap 拦截
       assert.equal((await attempt('cddddddd', false))?.status, 'pending');
       await rejectsCode(attempt('cddddddd', true, 2), 'limit-reached');
-      // 不传 cap：网络自身 4 席照常生效（既有行为不变）
       assert.equal((await store.transitionMemberStatus(net.id, 'cccccccc', 'approve'))?.status, 'authorized');
       assert.equal((await attempt('cddddddd', true))?.status, 'authorized');
       await rejectsCode(attempt('ceeeeeee', true), 'limit-reached');
@@ -1402,16 +1313,13 @@ describe('SqliteStore GC-2 扩展', () => {
       const vip = await store.createUserGroup({ code: 'r3vip', name: 'VIP', isDefault: true, maxNetworks: 5, maxPeersPerNetwork: 5, relayRateKbps: 64 });
       assert.equal(vip.isDefault, true);
       assert.equal((await store.getUserGroupByCode('default'))?.isDefault, false);
-      // createUser 显式 null 与缺省一样绑定当前活跃默认组（vip，而非 grp_default）
       const byNull = await store.createUser({ email: 'r3-null@local', passwordHash: 'h', role: 'user', groupId: null });
       assert.equal(byNull.groupId, vip.id);
       const byUndefined = await store.createUser({ email: 'r3-undef@local', passwordHash: 'h', role: 'user' });
       assert.equal(byUndefined.groupId, vip.id);
-      // updateUserByAdmin groupId null 同样绑定当前活跃默认组；undefined 保持原值
       const member = await store.createUser({ email: 'r3-member@local', passwordHash: 'h', role: 'user', groupId: 'grp_default' });
       assert.equal((await store.updateUserByAdmin(member.id, { groupId: null })).groupId, vip.id);
       assert.equal((await store.updateUserByAdmin(member.id, { emailVerifiedAt: '2026-11-14T00:00:00.000Z' })).groupId, vip.id);
-      // 默认组切回 grp_default 后，null 跟随最新默认组
       const def = await store.getUserGroupByCode('default');
       await store.updateUserGroup(def.id, { isDefault: true });
       assert.equal((await store.updateUserByAdmin(member.id, { groupId: null })).groupId, def.id);
@@ -1428,20 +1336,16 @@ describe('SqliteStore GC-2 扩展', () => {
       await rejectsCode(store.updateUserByAdmin(sole.id, { active: false }), 'last-admin');
       await rejectsCode(store.updateUserByAdmin(sole.id, { role: 'user' }), 'last-admin');
       await rejectsCode(store.deleteUser(sole.id), 'last-admin');
-      // 不触及 admin/active 身份的字段修改不受保护拦截
       const vip = await store.createUserGroup({ code: 'g2', name: 'G2', maxNetworks: 2, maxPeersPerNetwork: 4, relayRateKbps: 64 });
       const patched = await store.updateUserByAdmin(sole.id, { groupId: vip.id, emailVerifiedAt: '2026-11-01T00:00:00.000Z' });
       assert.equal(patched.groupId, vip.id);
       assert.equal(patched.emailVerifiedAt, '2026-11-01T00:00:00.000Z');
-      // groupId 指向不存在的组 → group-not-found
       await rejectsCode(store.updateUserByAdmin(sole.id, { groupId: 'grp_missing' }), 'group-not-found');
 
-      // 第二个活跃管理员加入后即可操作第一个；被停用者不算「活跃管理员」
       const second = await store.createUser({ email: 'second@local', passwordHash: 'h', role: 'admin' });
       await store.setUserActive(sole.id, false);
       assert.equal((await store.findUserById(sole.id)).active, false);
       await rejectsCode(store.setUserActive(second.id, false), 'last-admin');
-      // 重新启用 sole（启用不触发保护），随后可降级 second
       await store.setUserActive(sole.id, true);
       await store.updateUserByAdmin(second.id, { role: 'user' });
       assert.equal((await store.findUserById(second.id)).role, 'user');
@@ -1460,19 +1364,16 @@ describe('SqliteStore GC-2 扩展', () => {
       assert.equal((await store.findUserById(u.id)).passwordHash, 'new-hash');
       assert.ok(await store.getSessionUser(keep.tokenHash, Date.now()), 'keepTokenHash 会话保留');
       assert.equal(await store.getSessionUser(other.tokenHash, Date.now()), null, '他端会话吊销');
-      // 不带 keepTokenHash → 全部吊销
       const s2 = await store.createSession(u.id, 3_600_000);
       await store.updateUserPassword(u.id, 'newer-hash');
       assert.equal(await store.getSessionUser(s2.tokenHash, Date.now()), null);
       await rejectsCode(store.updateUserPassword('ghost', 'x'), 'user-not-found');
-      // deleteAllUserSessions：except 之外全删，返回删除行数
       const s3 = await store.createSession(u.id, 3_600_000);
       const s4 = await store.createSession(u.id, 3_600_000);
       assert.equal(await store.deleteAllUserSessions(u.id, s3.tokenHash), 1);
       assert.ok(await store.getSessionUser(s3.tokenHash, Date.now()));
       assert.equal(await store.getSessionUser(s4.tokenHash, Date.now()), null);
       await rejectsCode(store.deleteAllUserSessions('ghost'), 'user-not-found');
-      // 改邮箱：撞已有邮箱拦截、自己改回自己不拦、验证时刻随改随写
       await store.createUser({ email: 'taken@local', passwordHash: 'h', role: 'user' });
       await rejectsCode(store.updateUserEmail(u.id, 'taken@local', null), 'duplicate-email');
       const moved = await store.updateUserEmail(u.id, 'moved@local', '2026-11-10T00:00:00.000Z');
@@ -1496,7 +1397,6 @@ describe('SqliteStore GC-2 扩展', () => {
       await store.upsertMemberJoinAttempt({ networkId: n1.id, nodeId: 'aa11aaaa', publicKeyHex: 'aa11aaaapub', joinKeyMatched: true, verifiedJoinKeyEnc: n1.joinKeyEnc });
       await store.upsertMemberJoinAttempt({ networkId: n2.id, nodeId: 'bb22bbbb', publicKeyHex: 'bb22bbbbpub', joinKeyMatched: true, verifiedJoinKeyEnc: n2.joinKeyEnc });
 
-      // 跨月批次：10 月两网络聚合 250、11 月 200
       await store.flushMemberTelemetry([
         { networkId: n1.id, nodeId: 'aa11aaaa', relayBytesDelta: 100, lastSeenAt: '2026-10-05T00:00:00.000Z' },
         { networkId: n2.id, nodeId: 'bb22bbbb', relayBytesDelta: 150, lastSeenAt: '2026-10-25T00:00:00.000Z' },
@@ -1506,17 +1406,14 @@ describe('SqliteStore GC-2 扩展', () => {
       assert.equal(await store.getMonthlyRelayUsage(admin.id, '2026-11'), 200);
       assert.equal(await store.getMonthlyRelayUsage(admin.id, '2026-09'), 0);
 
-      // 无 lastSeenAt → 按当前月份累计；零增量不产生月度行
       await store.flushMemberTelemetry([
         { networkId: n1.id, nodeId: 'aa11aaaa', relayBytesDelta: 5 },
         { networkId: n1.id, nodeId: 'aa11aaaa', relayBytesDelta: 0, lastSeenAt: '2026-09-01T00:00:00.000Z' },
       ]);
-      // 当前月份与显式批次月份撞月时（如 2026-11 运行），当月合计要并上对应批次的字节
       const nowMonth = new Date().toISOString().slice(0, 7);
       const explicitMonths = { '2026-10': 250, '2026-11': 200 };
       const expectedNowMonth = 5 + (explicitMonths[nowMonth] ?? 0);
       assert.equal(await store.getMonthlyRelayUsage(admin.id, nowMonth), expectedNowMonth);
-      // resolveEffectiveUserQuota 带出当月用量
       const quota = await store.resolveEffectiveUserQuota(admin.id);
       assert.equal(quota.monthlyRelayUsedBytes, expectedNowMonth);
       assert.equal(quota.yearMonth, nowMonth);
@@ -1531,42 +1428,32 @@ describe('SqliteStore GC-2 扩展', () => {
       const T0 = Date.parse('2026-11-10T00:00:00.000Z');
       const email = '  User@Example.COM ';
       const issued = await store.issueEmailOtp({ email, purpose: 'reset_password', codeHash: 'hash-1', ttlMs: 600_000, cooldownMs: 60_000, nowMs: T0 });
-      assert.equal(issued.email, 'user@example.com'); // trim + 小写后才进库
+      assert.equal(issued.email, 'user@example.com');
       assert.equal(issued.expiresAt, '2026-11-10T00:10:00.000Z');
       assert.equal(issued.cooldownUntil, '2026-11-10T00:01:00.000Z');
-      // 冷却窗口内再签发 → otp-cooldown；窗口外 → 允许且旧行被消费
       await rejectsCode(store.issueEmailOtp({ email, purpose: 'reset_password', codeHash: 'x', ttlMs: 600_000, cooldownMs: 60_000, nowMs: T0 + 30_000 }), 'otp-cooldown');
       const second = await store.issueEmailOtp({ email, purpose: 'reset_password', codeHash: 'hash-2', ttlMs: 600_000, cooldownMs: 60_000, nowMs: T0 + 61_000 });
       assert.notEqual(second.id, issued.id);
-      // 旧行已被消费：旧码对不上活跃行（otp-invalid，并在新行计错 1 次）
       await rejectsCode(store.verifyAndConsumeEmailOtp({ email, purpose: 'reset_password', codeHash: 'hash-1', maxAttempts: 5, nowMs: T0 + 62_000 }), 'otp-invalid');
-      // 不同 purpose 互不干扰
       await store.issueEmailOtp({ email, purpose: 'signup', codeHash: 'hash-s', ttlMs: 600_000, cooldownMs: 60_000, nowMs: T0 + 62_000 });
-      // 再错输 3 次（累计 4 次）→ otp-invalid；错输计数已提交
       for (let i = 0; i < 3; i++) {
         await rejectsCode(store.verifyAndConsumeEmailOtp({ email, purpose: 'reset_password', codeHash: `wrong-${i}`, maxAttempts: 5, nowMs: T0 + 62_000 }), 'otp-invalid');
       }
-      // 第 5 次错输 → otp-locked
       await rejectsCode(store.verifyAndConsumeEmailOtp({ email, purpose: 'reset_password', codeHash: 'wrong-3', maxAttempts: 5, nowMs: T0 + 62_000 }), 'otp-locked');
-      // 锁定后即使输入正确码也拒之门外
       await rejectsCode(store.verifyAndConsumeEmailOtp({ email, purpose: 'reset_password', codeHash: 'hash-2', maxAttempts: 5, nowMs: T0 + 62_000 }), 'otp-locked');
-      // 冷却过后重签，正确码一次消费成功；同一码第二次 → otp-invalid（已消费）
       await store.issueEmailOtp({ email, purpose: 'reset_password', codeHash: 'hash-3', ttlMs: 600_000, cooldownMs: 60_000, nowMs: T0 + 123_000 });
       await store.verifyAndConsumeEmailOtp({ email, purpose: 'reset_password', codeHash: 'hash-3', maxAttempts: 5, nowMs: T0 + 124_000 });
       await rejectsCode(store.verifyAndConsumeEmailOtp({ email, purpose: 'reset_password', codeHash: 'hash-3', maxAttempts: 5, nowMs: T0 + 125_000 }), 'otp-invalid');
-      // 过期清理：短 TTL 行到期后可被 prune，未过期行保留
       await store.issueEmailOtp({ email: 'p@local', purpose: 'signup', codeHash: 'h', ttlMs: 1_000, cooldownMs: 0, nowMs: T0 });
       assert.equal(await store.pruneExpiredOtps(T0), 0);
       assert.equal(await store.pruneExpiredOtps(T0 + 1_000), 1);
-      assert.equal(await store.pruneExpiredOtps(T0 + 724_000), 4); // 其余 4 行（最晚 T0+723s 到期）全部清理
+      assert.equal(await store.pruneExpiredOtps(T0 + 724_000), 4);
       assert.equal(await store.pruneExpiredOtps(T0 + 724_000), 0);
     } finally {
       await store.close();
     }
   });
 });
-
-// ---------------------------------------------------------------- PAS-1a: decideJoinAttempt & leave signature
 
 describe('PAS-1a：decideJoinAttempt 重连防复活、manual 强审批与 verifyGatewayLeaveSignature', () => {
   test('decideJoinAttempt：isReconnect=true 时成员缺失或 revoked 一律返回 removed', () => {
@@ -1676,7 +1563,6 @@ describe('PAS-1a：decideJoinAttempt 重连防复活、manual 强审批与 verif
         maxPeers: 4,
       });
 
-      // 缺失成员走 isReconnect=true → member-removed
       await rejectsCode(
         s.upsertMemberJoinAttempt({
           networkId: net.id,
@@ -1689,7 +1575,6 @@ describe('PAS-1a：decideJoinAttempt 重连防复活、manual 强审批与 verif
         'member-removed',
       );
 
-      // 首次入网成功，随后切换到 manual 并再次显式入网 → 回退 pending 且刷新 createdAt
       const joined = await s.upsertMemberJoinAttempt({
         verifiedJoinKeyEnc: net.joinKeyEnc,
         networkId: net.id,
@@ -1713,7 +1598,6 @@ describe('PAS-1a：decideJoinAttempt 重连防复活、manual 强审批与 verif
       assert.equal(reExplicit?.status, 'pending');
       assert.ok(reExplicit.createdAt > joined.createdAt, '重新入网应刷新 createdAt 标定本轮加入纪元');
 
-      // 批准后重连仍保持 authorized；被 removeMember 删除后重连抛 member-removed
       await s.transitionMemberStatus(net.id, '12345678', 'approve');
       const kept = await s.upsertMemberJoinAttempt({
         networkId: net.id,
@@ -1738,7 +1622,6 @@ describe('PAS-1a：decideJoinAttempt 重连防复活、manual 强审批与 verif
         'member-removed',
       );
 
-      // pending 被 reject 成 revoked 后，重连同样抛 member-removed
       await s.upsertMemberJoinAttempt({
         networkId: net.id,
         nodeId: '22345678',
@@ -1779,7 +1662,6 @@ describe('PAS-1a：decideJoinAttempt 重连防复活、manual 强审批与 verif
       verifyGatewayLeaveSignature({ networkId, nodeId, publicKeyHex: pub1, timestamp, signatureHex }),
       true,
     );
-    // 篡改任一字段或换密钥均失败
     assert.equal(
       verifyGatewayLeaveSignature({ networkId: 'fedcba9876543210', nodeId, publicKeyHex: pub1, timestamp, signatureHex }),
       false,
@@ -1796,7 +1678,6 @@ describe('PAS-1a：decideJoinAttempt 重连防复活、manual 强审批与 verif
       verifyGatewayLeaveSignature({ networkId, nodeId, publicKeyHex: pub2, timestamp, signatureHex }),
       false,
     );
-    // 畸形输入不抛异常、返回 false
     assert.equal(
       verifyGatewayLeaveSignature({ networkId: 'bad', nodeId, publicKeyHex: pub1, timestamp, signatureHex }),
       false,
@@ -1837,7 +1718,6 @@ describe('T3 autoUpdateEnabled config & store persistence', () => {
       await s1.close();
     }
 
-    // Reopen with conflicting seed=false -> persisted true wins
     const s2 = new SqliteStore({ path: dbPath, seed: { autoUpdateEnabled: false } });
     try {
       const ext2 = await s2.getExtendedSettings();

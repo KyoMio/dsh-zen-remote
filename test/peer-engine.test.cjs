@@ -188,8 +188,6 @@ function endpointOf(socket) {
   return `${a.address}:${a.port}`
 }
 
-// -- 1. resumeFromState, joinNetwork & PAS-3 leaveNetwork (from peer-resume) -----
-
 function buildResumeEngine(home, overrides = {}) {
   const stateFile = path.join(home, 'zen-remote-state.json')
   const socket = dgram.createSocket('udp4')
@@ -387,8 +385,6 @@ test('PAS-3: everAdmitted/peerRevokedNotice persistence and leaveNetwork syncs o
     engineOffline.stop()
   }
 })
-
-// -- 2. capacity, network-updated & index volatile-update (from peer-capacity) --
 
 async function setupCapacity(t, { cap = 8, count = 3, gatewayCap = 16, configSource = 'default' } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-capacity-test-'))
@@ -700,8 +696,6 @@ test('PC-08b network-updated: rise, shrink+freed slot, min with local cap, idemp
     assert.equal(readPeerNetwork(stateFile).maxPeersFromGateway, 3)
   }
 })
-
-// -- 3. RTT cap, demotion/promotion, unanswered PINGs, re-anchoring & connSeq (from peer-rtt-cap) --
 
 function makeGate(realSocket) {
   const pending = new Set()
@@ -1133,7 +1127,6 @@ test('RTT cap: two unanswered PINGs demote; loss wipes flag and re-gates re-esta
   env.clock.advance(5000)
   await env.waitReady()
   assert.equal(env.peerOf().path, 'relay')
-  // Slice 1: demoteDirect (30s) + onDirectLost (60s) arms exponential relay hold; stay relay until hold expires
   while (env.clock.now() + KEEPALIVE_MS + 100 < lostAt + 55_000) {
     await env.sample(150)
     assert.equal(env.peerOf().path, 'relay')
@@ -1313,7 +1306,6 @@ test('T3: pure UDP rebind preserves MuxSession while connSeq/WS reconnect reset 
   await waitFor(() => engine.status().gatewayState === 'authorized', 'ws reconnected')
   await assert.rejects(hangingFetchAfterWs, /peer session reset/)
 
-  // Network switch clears disabledNodes / gateway caps.
   const otherHome = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-t3-netiso-'))
   t.after(() => fs.rmSync(otherHome, { recursive: true, force: true }))
   const otherState = path.join(otherHome, 'state.json')
@@ -1328,8 +1320,6 @@ test('T3: pure UDP rebind preserves MuxSession while connSeq/WS reconnect reset 
   assert.equal(afterOther.peerDirectMaxRttMsFromGateway, undefined)
   assert.equal(isoEngine.status().directCapMs, 300)
 })
-
-// -- 4. STUN probing lifecycle & gateway control signaling (from peer-production-stun + signaling unit tests) --
 
 async function startFakeWsGateway() {
   const sockets = []
@@ -1498,7 +1488,6 @@ test('PC-01b/fix1: STUN follows WS connection generation, deduplicates resend, d
   await sleep(40)
   assert.equal(node.engine.status().natType, 'unknown', 'stale probe reply ignored')
 
-  // Rejoin with legacy zr-net+insecure:// and leaveNetwork/stop expiry protection.
   const newNet = randomHex(8)
   gateway.welcome = authorizedWelcome({ stun: { primaryPort: listener1.port, altPort: listener2.port } })
   await node.engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${newNet}#legacy-key`)
@@ -1721,7 +1710,6 @@ test('T2: onPeerRelayDemoted syncs member state, restores relay ARQ profile, and
     fs.rmSync(home, { recursive: true, force: true })
   })
 
-  // Establish WS relay ciphers first, then direct UDP 'p2p' path
   mgrB.beginPunch({ peerNodeId: identityA.nodeId, peerPublicKeyHex: identityA.publicKeyHex, lanEndpoints: [] })
   engine.resumeFromState()
   await waitFor(() => engine.status().peers[0]?.path === 'p2p', 'initial p2p path')
@@ -1847,7 +1835,6 @@ test('T1 version-sync: parseSemver, compareSemver (with prerelease), evaluatePee
   assert.equal(PEER_WIRE_COMPAT_LEVEL, 1)
   assert.equal(INFERRED_LEGACY_GATEWAY_VERSION, '0.1.0')
 
-  // Invalid semver rejected by parseSemver
   assert.equal(parseSemver(null), null)
   assert.equal(parseSemver(''), null)
   assert.equal(parseSemver('1.2'), null)
@@ -1855,7 +1842,6 @@ test('T1 version-sync: parseSemver, compareSemver (with prerelease), evaluatePee
   assert.equal(parseSemver('1.2.3.4'), null)
   assert.equal(parseSemver('not-a-version'), null)
 
-  // Valid semver & prerelease ordering
   assert.equal(compareSemver('0.1.0', '0.2.0'), -1)
   assert.equal(compareSemver('0.2.0', '0.1.0'), 1)
   assert.equal(compareSemver('0.2.0', '0.2.0'), 0)
@@ -1866,7 +1852,6 @@ test('T1 version-sync: parseSemver, compareSemver (with prerelease), evaluatePee
   assert.equal(compareSemver('1.0.0-beta', '1.0.0'), -1)
   assert.equal(compareSemver('2.5.1+build.9', '2.5.1'), 0)
 
-  // Missing gatewayVersion infers legacy 0.1.0 and sets gatewayOutdated
   const legacySync = evaluatePeerVersionSync({
     pluginVersion: '2.5.1',
     recommendedGatewayVersion: '0.2.0',
@@ -1882,7 +1867,6 @@ test('T1 version-sync: parseSemver, compareSemver (with prerelease), evaluatePee
   assert.equal(legacySync.newerPluginVersion, null)
   assert.equal(legacySync.wireCompatLevel, 1)
 
-  // Plugin patch bump does NOT falsely trigger gatewayOutdated when gateway matches recommendedGatewayVersion
   const patchPluginSync = evaluatePeerVersionSync({
     pluginVersion: '2.5.2',
     recommendedGatewayVersion: '0.2.0',
@@ -1897,7 +1881,6 @@ test('T1 version-sync: parseSemver, compareSemver (with prerelease), evaluatePee
   assert.equal(patchPluginSync.pluginOutdated, false)
   assert.equal(patchPluginSync.newerPluginVersion, null)
 
-  // Higher peer or recommended plugin version triggers pluginOutdated and picks max
   const newerPeerSync = evaluatePeerVersionSync({
     pluginVersion: '2.5.1',
     recommendedGatewayVersion: '0.2.0',
@@ -1910,7 +1893,6 @@ test('T1 version-sync: parseSemver, compareSemver (with prerelease), evaluatePee
   assert.equal(newerPeerSync.newerPluginVersion, '2.6.0')
   assert.equal(newerPeerSync.gatewayOutdated, false)
 
-  // sanitizeConsoleOrigin strips path, query, credentials, and #joinKey; rejects non-http(s)
   assert.equal(
     sanitizeConsoleOrigin('https://user:pass@gw.example.com:8443/networks/abc?foo=1#superSecretJoinKey'),
     'https://gw.example.com:8443',
@@ -1921,7 +1903,6 @@ test('T1 version-sync: parseSemver, compareSemver (with prerelease), evaluatePee
   assert.equal(sanitizeConsoleOrigin('ws://127.0.0.1:19393'), null)
   assert.equal(sanitizeConsoleOrigin('not a url'), null)
 
-  // versionDismissKey scopes by kind, sanitized origin, and target version
   const k1 = versionDismissKey('gateway', 'https://gw.example.com/path#joinKey', '0.2.0')
   const k2 = versionDismissKey('gateway', 'https://gw.example.com', '0.3.0')
   assert.notEqual(k1, k2)
@@ -1944,7 +1925,6 @@ test('T2 ws-version-handshake: legacy 0.1.0 inference, peer-joined pluginOutdate
     joinedAt: 1,
   })
 
-  // 1. Legacy gateway welcome omits gatewayVersion -> inferred 0.1.0 & gatewayOutdated=true
   gateway.welcome = authorizedWelcome()
   const mounted = new Map()
   const engine = createPeerEngine({
@@ -1974,7 +1954,6 @@ test('T2 ws-version-handshake: legacy 0.1.0 inference, peer-joined pluginOutdate
   assert.equal(legacyStatus.versionSync.gatewayOutdated, true)
   assert.equal(legacyStatus.versionSync.pluginOutdated, false)
 
-  // 2. Upgraded gateway sends gatewayVersion 0.2.0 + peer-joined sends pluginVersion 2.6.0
   gateway.welcome = authorizedWelcome({
     gatewayVersion: '0.2.0',
     recommendedPluginVersion: null,
@@ -2002,7 +1981,6 @@ test('T2 ws-version-handshake: legacy 0.1.0 inference, peer-joined pluginOutdate
   assert.equal(afterJoin.versionSync.pluginOutdated, true)
   assert.equal(afterJoin.versionSync.newerPluginVersion, '2.6.0')
 
-  // 3. version-incompatible:* sets gatewayState='incompatible' and disables reconnect
   const upgradesBefore = gateway.upgradeCount()
   gateway.send({
     type: 'denied',
@@ -2436,7 +2414,6 @@ async function buildDualEnginePair(t, { directCap = 300, bHandlerReadyInitially 
 test('T5: punch-coordinate preserves pluginVersion, re-anchor suppresses demote beacon, and local/peer 30s cooldown prevents ping-pong until expiry', async (t) => {
   const env = await buildDualEnginePair(t, { directCap: 300 })
 
-  // Both engines converge to direct 'lan' within < 600ms virtual time
   await env.stepClock(500, 100)
   await waitFor(
     () => env.engineA.status().peers[0]?.path === 'lan' && env.engineB.status().peers[0]?.path === 'lan',
@@ -2445,7 +2422,6 @@ test('T5: punch-coordinate preserves pluginVersion, re-anchor suppresses demote 
   assert.equal(env.engineA.status().peers[0].pluginVersion, '2.5.3')
   assert.equal(env.engineB.status().peers[0].pluginVersion, '2.5.3')
 
-  // Case 3a: punch-coordinate omitting pluginVersion must preserve existing '2.5.3'
   env.sendControlTo(env.identityA.nodeId, {
     type: 'punch-coordinate',
     peerNodeId: env.identityB.nodeId,
@@ -2457,7 +2433,6 @@ test('T5: punch-coordinate preserves pluginVersion, re-anchor suppresses demote 
   await sleep(20)
   assert.equal(env.engineA.status().peers[0].pluginVersion, '2.5.3', 'missing pluginVersion on punch-coordinate must not wipe version')
 
-  // Case 3b: endpoint removal triggers resetPeerForReanchor(..., false) which must NOT send WS demote beacon to B
   env.sendControlTo(env.identityA.nodeId, {
     type: 'punch-coordinate',
     peerNodeId: env.identityB.nodeId,
@@ -2997,14 +2972,12 @@ test('Slice 1: exponential backoff (30s -> 60s -> 120s -> 240s -> 300s) and 120s
     assert.equal(env.peerOf().path, 'lan', `must recover after ${expectedHoldMs}ms hold`)
   }
 
-  // Step 0 -> 30s, Step 1 -> 60s, Step 2 -> 120s, Step 3 -> 240s, Step 4 -> 300s
   await induceDemoteAndMeasureHold(30_000)
   await induceDemoteAndMeasureHold(60_000)
   await induceDemoteAndMeasureHold(120_000)
   await induceDemoteAndMeasureHold(240_000)
   await induceDemoteAndMeasureHold(300_000)
 
-  // Stay stable in direct mode >= 120s (keepalive pings keep direct alive) -> resets step back to 0 (30s)
   const promotedAt = env.clock.now()
   while (env.clock.now() - promotedAt < 125_000) {
     await env.sample(40)
@@ -3136,7 +3109,6 @@ test('Slice 3: welcome forceRelay=true skips STUN & beginPunch and immediately e
     fs.rmSync(home, { recursive: true, force: true })
   })
 
-  // 1. welcome with forceRelay=true skips STUN & beginPunch, exposes status().forceRelay === true, and enables relay path
   engine.resumeFromState()
   await waitFor(() => engine.status().gatewayState === 'authorized', 'authorized with forceRelay=true')
   assert.equal(engine.status().forceRelay, true)
@@ -3144,7 +3116,6 @@ test('Slice 3: welcome forceRelay=true skips STUN & beginPunch and immediately e
   assert.equal(stunPackets, 0, 'forceRelay=true must skip STUN probe')
   assert.equal(logs.some((l) => l.includes('beginPunch(')), false, 'forceRelay=true must skip beginPunch')
 
-  // Even if punch-coordinate arrives while forceRelay=true, it must not start punching
   for (const s of wsSockets) {
     s.write(wsFrame({
       type: 'punch-coordinate',
@@ -3159,7 +3130,6 @@ test('Slice 3: welcome forceRelay=true skips STUN & beginPunch and immediately e
   assert.equal(logs.some((l) => l.includes('beginPunch(')), false, 'punch-coordinate suppressed during forceRelay=true')
   assert.equal(engine.status().peers[0]?.path, 'relay')
 
-  // 2. Live network-updated forceRelay=false with stun re-runs STUN probe and restores direct punch
   mgrB.beginPunch({ peerNodeId: identityA.nodeId, peerPublicKeyHex: identityA.publicKeyHex, lanEndpoints: [] })
   for (const s of wsSockets) {
     s.write(wsFrame({
@@ -3173,7 +3143,6 @@ test('Slice 3: welcome forceRelay=true skips STUN & beginPunch and immediately e
   }
   await waitFor(() => engine.status().forceRelay === false, 'forceRelay flipped to false')
   await waitFor(() => stunPackets >= 1, 'STUN probe triggered after forceRelay=false')
-  // Gateway re-emits punch-coordinate right after network-updated(forceRelay=false)
   for (const s of wsSockets) {
     s.write(wsFrame({
       type: 'punch-coordinate',
@@ -3187,7 +3156,6 @@ test('Slice 3: welcome forceRelay=true skips STUN & beginPunch and immediately e
   await waitFor(() => logs.some((l) => l.includes('beginPunch(')), 'beginPunch triggered after forceRelay=false')
   await waitFor(() => engine.status().peers[0]?.path === 'lan', 'promoted to direct lan after forceRelay=false')
 
-  // 3. Live network-updated forceRelay=true drops active UDP punch and switches immediately to relay
   logs.length = 0
   for (const s of wsSockets) {
     s.write(wsFrame({
@@ -3201,7 +3169,6 @@ test('Slice 3: welcome forceRelay=true skips STUN & beginPunch and immediately e
   await waitFor(() => engine.status().forceRelay === true && engine.status().peers[0]?.path === 'relay', 'switched immediately to relay on forceRelay=true')
   assert.equal(engine.status().peers[0]?.directDemoted, false)
 
-  // Subsequent punch-coordinate while forceRelay=true must remain suppressed
   for (const s of wsSockets) {
     s.write(wsFrame({
       type: 'punch-coordinate',
@@ -3215,7 +3182,6 @@ test('Slice 3: welcome forceRelay=true skips STUN & beginPunch and immediately e
   await sleep(30)
   assert.equal(engine.status().peers[0]?.path, 'relay')
 
-  // 4. Live network-updated forceRelay=false again with cached endpoints triggers beginPunch immediately without new punch-coordinate
   logs.length = 0
   const stunBefore = stunPackets
   mgrB.beginPunch({ peerNodeId: identityA.nodeId, peerPublicKeyHex: identityA.publicKeyHex, lanEndpoints: [] })
@@ -3233,7 +3199,6 @@ test('Slice 3: welcome forceRelay=true skips STUN & beginPunch and immediately e
 })
 
 test('Slice 4: parsePeerTuning sanitizes bounds/cross-field invariants and welcome/network-updated.peerTuning apply live', async (t) => {
-  // 1. parsePeerTuning clamps bounds & enforces cross-field invariants
   assert.deepEqual(parsePeerTuning(undefined), DEFAULT_PEER_TUNING)
   const sanitized = parsePeerTuning({
     p2pWindowMax: 64,
@@ -3256,7 +3221,6 @@ test('Slice 4: parsePeerTuning sanitizes bounds/cross-field invariants and welco
   assert.equal(sanitized.directPromoteRatio, 0.76)
   assert.equal(sanitized.sackCoalesceFrames, DEFAULT_PEER_TUNING.sackCoalesceFrames)
 
-  // 2. arqProfileForPath consumes custom PeerTuningConfig
   const customProfile = arqProfileForPath('p2p', 50, {
     ...DEFAULT_PEER_TUNING,
     p2pWindowMax: 200,
@@ -3265,7 +3229,6 @@ test('Slice 4: parsePeerTuning sanitizes bounds/cross-field invariants and welco
   })
   assert.deepEqual(customProfile, { windowSize: 200, initialWindowSize: 48, minWindowSize: 24, rtoMs: 150 })
 
-  // 3. Live welcome.peerTuning + network-updated.peerTuning apply directPromoteStreak/Ratio & relayHoldBaseMs
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-peer-tuning-'))
   const clock = manualClock()
   const stateFileA = path.join(home, 'a-state.json')

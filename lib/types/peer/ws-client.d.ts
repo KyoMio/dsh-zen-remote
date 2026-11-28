@@ -21,11 +21,6 @@ export interface WsClientEvents {
     close: [code: number, reason: string];
     error: [err: Error];
 }
-/**
- * 一个最小 WebSocket 连接。`send` 仅在 `open` 后合法；close 走 RFC6455
- * 关闭握手（1000ms 内对端不回应就强拆 TCP）。事件经 EventEmitter 派发
- * （`open` / `message` / `close` / `error`）。
- */
 export declare class WsClient extends EventEmitter {
     readonly url: string;
     state: WsClientState;
@@ -48,8 +43,6 @@ export declare class WsClient extends EventEmitter {
         pingIntervalMs?: number;
         pongTimeoutMs?: number;
     });
-    /** 文本或二进制消息：字符串发 TEXT 帧，字节发 BINARY 帧（引擎的控制面靠
-     * 文本/二进制分流——发错帧型网关会把 auth 当中转载荷丢掉）。 */
     send(data: string | Uint8Array, control?: boolean): void;
     /** 发起关闭握手；对端 1000ms 内不回应即强拆。幂等。 */
     close(code?: number, reason?: string): void;

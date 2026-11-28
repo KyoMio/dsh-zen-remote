@@ -28,11 +28,8 @@ import type { ZenRemoteConfig } from '../config.js';
  * talking to a build it cannot drive (SPEC: refuse and tell the user to
  * upgrade the plugin). */
 export declare const CLI_PROTOCOL_VERSION = 1;
-/** The protocol handshake route. */
 export declare const CLI_PING_ROUTE = "/_dsh/zen-remote/cli/ping";
-/** The config-write route (POST `{set, unset}` → the anti-shadowing writer). */
 export declare const CLI_CONFIG_ROUTE = "/_dsh/zen-remote/cli/config";
-/** Socket file / pipe basename: `zen-remote-cli.sock`, `-2.sock`, … */
 export declare const CLI_SOCKET_BASENAME = "zen-remote-cli";
 /** How long a fully-released IPC server waits for a re-acquire (the hot
  * reload window: cordis runs the OLD row's disposer AFTER the new apply, so
@@ -46,19 +43,12 @@ export declare const CLI_CLOSE_GRACE_MS = 250;
  * `dsh-zen-remote-cli` with the same numbering.
  */
 export declare function candidateSocketPaths(dshHome: string, platform?: NodeJS.Platform): string[];
-/** One role-gated handler set the IPC server forwards to — the row-scoped
- * closures src/index.ts builds per apply (per role branch). */
 export interface CliIpcDelegate {
     /** The CURRENT effective role, re-read per request (a volatile row field). */
     role(): 'host' | 'client' | 'peer';
-    /** The row's display name (this device's name on a client). */
     serverName(): string;
-    /** The profile context's name, when the composition has one. */
     profileName(): string | undefined;
-    /** This package's version, for the handshake header and ping body. */
     pluginVersion(): string;
-    /** The anti-shadowing config write (src/cli/config-writer.ts, wired with
-     * the row object and the restart watcher's checkNow). */
     writeConfig(input: {
         set?: Record<string, unknown>;
         unset?: readonly string[];
@@ -83,15 +73,11 @@ export type CliRouteHandler = (req: IncomingMessage, res: ServerResponse) => voi
 export interface CliIpcServerOptions {
     dshHome: string;
     delegate: CliIpcDelegate;
-    /** Bind-shape override (tests pin both platforms' candidate lists). */
     platform?: NodeJS.Platform;
 }
 export interface CliIpcServer {
-    /** The candidate path this instance actually bound. */
     readonly socketPath: string;
-    /** Hot reload: replace the delegate without touching the socket. */
     swapDelegate(delegate: CliIpcDelegate): void;
-    /** Close the server, clean the socket file, and answer once drained. */
     close(): Promise<void>;
 }
 /**

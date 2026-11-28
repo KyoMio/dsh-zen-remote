@@ -31,16 +31,10 @@
  *   so a local session mounts without ever opening a subscription;
  * - `getRemoteStatusStore()` is the page-wide singleton.
  */
-/** Same-origin client route feeding this store (host half: T34,
- * src/client-routes.ts). */
 export declare const REMOTE_STATUS_ROUTE = "/_dsh/zen-remote/client/remote-status";
-/** the browser's network-restored hint (POST). */
 export declare const NETWORK_HINT_ROUTE = "/_dsh/zen-remote/client/network-hint";
-/** Same-origin client route closing one remote session from this machine. */
 export declare const CLIENT_UNSHARE_ROUTE = "/_dsh/zen-remote/client/unshare";
-/** The relay's serving state, as the route words it. */
 export type RemoteStatusState = 'online' | 'offline' | 'revoked' | 'unpaired';
-/** Why the server closed a session's remote access. */
 export type RemoteClosedReason = 'manual' | 'client' | 'idle';
 /**
  * ONE paired server's serving state (MS-6): the same four facts the top
@@ -53,10 +47,8 @@ export interface RemoteServerStatusView {
     state: RemoteStatusState;
     versionMismatch: boolean;
     serverName: string;
-    /** The plugins whose bridge verdict is bridged RIGHT NOW on THIS server. */
     bridgedPlugins: readonly string[];
 }
-/** One parsed status body, stamped with the parse time for future decay. */
 export interface RemoteStatusView {
     state: RemoteStatusState;
     versionMismatch: boolean;
@@ -74,9 +66,7 @@ export interface RemoteStatusView {
     /** When this view was parsed off a GET body. */
     asOf: number;
 }
-/** Everything the parts read off the store, one frozen object per change. */
 export interface RemoteStatusSnapshot {
-    /** One GET has answered ok — parts render nothing before this. */
     ready: boolean;
     view: RemoteStatusView | undefined;
 }
@@ -115,9 +105,7 @@ export declare function resolveServerStatusView(view: RemoteStatusView | undefin
  * wraps: a garbage or missing list reads as "not bridged".
  */
 export declare function shouldStampBridgeForSession(view: RemoteStatusView | undefined, sessionId: string | undefined, plugin: string): boolean;
-/** The plugin the bridge stamp names. */
 export declare const BRIDGE_STAMP_PLUGIN = "dsh-better-sidebar";
-/** The html attribute the stamp writes (`data-zr-bridge-dsh-better-sidebar`). */
 export declare const BRIDGE_STAMP_ATTRIBUTE = "data-zr-bridge-dsh-better-sidebar";
 /** The locale keys `describeRemoteStatus` needs. */
 export type RemoteStatusTextKey = 'remoteStatusOnline' | 'remoteStatusOffline' | 'remoteStatusMismatch' | 'remoteStatusRevoked' | 'remoteStatusUnpaired';
@@ -183,7 +171,6 @@ export declare const documentVisibility: VisibilitySource;
  * would only produce refused round-trips.
  */
 export interface NetworkHintSource {
-    /** Attach; the returned function detaches. */
     subscribe(listener: () => void): () => void;
 }
 /** The real source (Node / SSR: never notifying — a host has no navigator). */
@@ -200,10 +187,7 @@ export type RemoteUnshareOutcome = {
 };
 /** The store face the two T34 parts share. */
 export interface RemoteStatusStore {
-    /** The current snapshot — a stable frozen reference until the next change. */
     getSnapshot(): RemoteStatusSnapshot;
-    /** Observe snapshot replacements; polling runs while at least one listener
-     * is attached AND the page is visible. */
     subscribe(listener: () => void): () => void;
     /** GET now (latest-wins). @returns whether an ok body landed. */
     refresh(): Promise<boolean>;

@@ -42,36 +42,20 @@ export function isRemoteSessionId(id: string | undefined): boolean {
   return typeof id === 'string' && isVirtual(id)
 }
 
-/** One drag item, reduced to what the decision needs. `kind` mirrors the
- * DataTransferItem kind — only `file` items can carry attachment bytes.
- * `isDirectory` comes from `webkitGetAsEntry().isDirectory`; a file item
- * whose entry cannot be read counts as NOT a directory (the host applies
- * the same default). */
 export interface RemoteDropItemDescriptor {
   kind: 'file' | 'other'
   isDirectory: boolean
 }
 
-/** Everything the decision may look at, injectable so no DOM is needed. */
 export interface RemoteDropInput {
-  /** `__DSH_HOST_PATHS__` exists — the Electron preload's zero-copy bridge.
-   * False on phone / plain-browser hosts, which already upload bytes. */
   hasHostPaths: boolean
-  /** The currently open session id, or `undefined` when no signal. */
   currentSessionId: string | undefined
-  /** `event.isTrusted` — our own redispatched events are untrusted; this
-   * gate is the re-entry guard. */
   trusted: boolean
-  /** Descriptor per file-kind drag item. `undefined` means the entry API
-   * (`webkitGetAsEntry`) is unavailable, so directories cannot be detected —
-   * the host's own semantics treat that as "no directories". */
   items: readonly RemoteDropItemDescriptor[] | undefined
 }
 
 export type RemoteDropAction = 'passthrough' | 'redispatch' | 'block-directories'
 
-/** Stable machine-readable why, one per action branch. Ordered by the gate
- * sequence below. */
 export type RemoteDropReason =
   | 'untrusted-event'
   | 'no-host-paths'
@@ -126,30 +110,8 @@ export function rewrapFiles(files: Iterable<File>): File[] {
   return Array.from(files, (file) => new File([file], file.name, { type: file.type, lastModified: file.lastModified }))
 }
 
-// ---------------------------------------------------------------------------
-// AU-1: the intake decision — the same three gates extended to the picker
-// (hidden file input's `change`) and paste entries. issue #49: the drop guard
-// alone left those two entries on the zero-copy path chip, so a REMOTE
-// session's attachment named a file on the sub-client's disk. The decision
-// keeps the drop semantics frozen in `decideRemoteDrop` (its truth table is a
-// regression pin) and answers the two new entries here, where the fix's
-// minimal-intervention rule can be expressed: only a file that CARRIES a path
-// and is NOT an image takes the bad zero-copy branch (addFiles), so only
-// those are worth intercepting — pathless and image files already upload
-// bytes and must stay untouched.
-// ---------------------------------------------------------------------------
-
-/** Which entry an intake item arrived through. `drop` keeps the redispatch
- * semantics of {@link decideRemoteDrop} (any file intervenes); `picker` /
- * `paste` intervene only on the path-carrying non-image files. */
 export type RemoteIntakeEntry = 'drop' | 'picker' | 'paste'
 
-/** One intake item, reduced to what the decision needs. `hasPath` is the
- * bridge's `pathFor(file) !== ''` — the same fact the host's zero-copy
- * branch keys on; `isImage` is `file.type` starting with `image/` (the
- * host's own image classification). A `paste` item with no file behind it
- * never becomes a descriptor (the effect only collects `kind: 'file'`
- * clipboard items), so plain-text paste arrives as an EMPTY list. */
 export interface RemoteIntakeDescriptor {
   entry: RemoteIntakeEntry
   isDirectory: boolean
@@ -157,14 +119,9 @@ export interface RemoteIntakeDescriptor {
   isImage: boolean
 }
 
-/** Everything the intake decision may look at — the same three gates as
- * {@link decideRemoteDrop}, injectable so no DOM is needed. */
 export interface RemoteIntakeInput {
-  /** `__DSH_HOST_PATHS__` exists — the Electron preload's zero-copy bridge. */
   hasHostPaths: boolean
-  /** The currently open session id, or `undefined` when no signal. */
   currentSessionId: string | undefined
-  /** `event.isTrusted` — the re-entry guard for our redispatched events. */
   trusted: boolean
   /** Descriptor per collected file. `undefined` means the caller could not
    * even enumerate the items — with no inventory there is nothing safe to
@@ -174,8 +131,6 @@ export interface RemoteIntakeInput {
 
 export type RemoteIntakeAction = 'passthrough' | 'redirect' | 'block-directories'
 
-/** Stable machine-readable why, one per branch, ordered by the gate sequence
- * in {@link decideRemoteIntake}. */
 export type RemoteIntakeReason =
   | 'untrusted-event'
   | 'no-host-paths'

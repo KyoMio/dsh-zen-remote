@@ -34,8 +34,5 @@ export declare const CURRENT_SESSION_STORAGE_KEY = "dsh.sessions.current";
  * (the host's `clearMain` writes `{}`) is a real, reportable "nothing is
  * open". */
 export declare function parseCurrentSessionStorage(raw: string | null | undefined): CurrentSessionReport;
-/** Whether one report differs from another — the reporter posts only on a
- * change, so this compares content, never object identity: kind first, then
- * the session id. */
 export declare function currentSessionReportEquals(a: CurrentSessionReport, b: CurrentSessionReport): boolean;
 //# sourceMappingURL=current-session.d.ts.map

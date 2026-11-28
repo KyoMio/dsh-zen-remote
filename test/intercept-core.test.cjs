@@ -47,9 +47,6 @@ const {
   waitUntil,
 } = require('./helpers/intercept-harness.cjs')
 
-
-// -- 1. shape detection ---------------------------------------------------------
-
 test('checkGatewayShape: the faithful fake passes with no reasons', () => {
   const verdict = checkGatewayShape(new FakeTypertGateway())
   assert.equal(verdict.ok, true)
@@ -70,13 +67,11 @@ test('checkGatewayShape: each broken shape fails with its own reason', () => {
     openWireStream(endpoint, payload, uplink, peer, signal, control) {
       return (async function* () { yield { type: 'baseline' } })()
     }
-    // dispatchRpc deliberately absent from the prototype
   }
   const missing = checkGatewayShape(new MissingDispatch())
   assert.equal(missing.ok, false)
   assert.deepEqual(missing.reasons, ['prototype: dispatchRpc is not a function'])
 
-  // b) wrong arity
   class WrongArity extends FakeTypertGateway {}
   WrongArity.prototype.dispatchRpc = function (endpoint, payload, signal) { return this.dispatchRpc(endpoint, payload, signal) }
   const arity = checkGatewayShape(new WrongArity())
@@ -101,7 +96,6 @@ test('checkGatewayShape: each broken shape fails with its own reason', () => {
   assert.equal(closure.reasons.length, 2, closure.reasons.join('; '))
   assert.ok(closure.reasons.every((r) => r.startsWith('constructor:')), closure.reasons.join('; '))
 
-  // d) not an object at all
   for (const junk of [undefined, null, 42, 'gateway', []]) {
     const verdict = checkGatewayShape(junk)
     assert.equal(verdict.ok, false, String(typeof junk))
@@ -233,8 +227,6 @@ test('issue #53: the intercept waits for the connection service — absent means
     'the probe reached the gateway as the minted owner Peer, never undefined')
 })
 
-// -- 2. local passthrough ---------------------------------------------------------
-
 test('a call without virtual ids reaches the original method untouched', async () => {
   const gateway = new FakeTypertGateway()
   const relay = createFakeRelay()
@@ -265,8 +257,6 @@ test('a non-global stream without virtual ids passes through verbatim, uplink in
   assert.equal(handle.wrappedCalls().openWireStream, 1)
   handle.uninstall()
 })
-
-// -- 3. session/page: virtual address restored for the relay ----------------------
 
 test('session/page forwards the ORIGINAL id and passes the result through', async () => {
   const gateway = new FakeTypertGateway()
@@ -320,8 +310,6 @@ test('a subagent address restores childSessionId and optional parentSessionId, r
   assert.equal(cross.error.code, 'remote-mismatch')
   handle.uninstall()
 })
-
-// -- 4. session/follow: frame rewriting and coded stream errors --------------------
 
 test('session/follow rewrites snapshot header ids to virtual and relays errors with codes', async () => {
   const gateway = new FakeTypertGateway()
@@ -390,8 +378,6 @@ test('job/list frames and workspace results get their session ids virtualized', 
   handle.uninstall()
 })
 
-// -- 5. unsupported methods ------------------------------------------------------
-
 test('an unregistered method carrying a virtual id is refused before anything runs', async () => {
   const gateway = new FakeTypertGateway()
   const relay = createFakeRelay()
@@ -437,17 +423,14 @@ test('virtual ids from another server (or mixed servers) are remote-mismatch', a
   const { handle } = install(gateway, relay)
   const foreign = toVirtual('ffffffff', 'session-elsewhere')
 
-  // a) single id, wrong server
   const envelope = await gateway.rpcBridge('session/page', { args: { request: { address: { kind: 'session', sessionId: foreign } } } }, undefined, undefined)
   assert.equal(envelope.error.code, 'remote-mismatch')
   assert.equal(gateway.rpcCalls.length, 0)
   assert.equal(relay.invokes.length, 0)
 
-  // b) two ids of DIFFERENT servers inside one call (deep-scanned table-miss)
   const mixed = await gateway.rpcBridge('schedule/update', { args: { request: { id: 's1', sessionId: VIRTUAL_ID, label: toVirtual('eeeeeeee', 'x') } } }, undefined, undefined)
   assert.equal(mixed.error.code, 'remote-mismatch')
 
-  // c) a stream with a foreign id throws instead of answering
   await assert.rejects(
     async () => gateway.wireTap('session/follow', { args: { request: { address: { kind: 'session', sessionId: foreign } } } }, undefined, undefined, undefined, { signal: undefined }),
     (error) => error.isDSHRemoteError === true && error.code === 'remote-mismatch',
@@ -465,14 +448,11 @@ test('before the first handshake the answer is remote-offline, not mismatch', as
   assert.deepEqual(envelope, { ok: false, error: { code: 'remote-offline', message: '尚未连接到服务端', details: {} } })
   handle.uninstall()
 
-  // English mode renders English messages
   const { handle: enHandle } = install(gateway, relay, { getServerId: () => undefined, lang: 'en' })
   const enEnvelope = await gateway.rpcBridge('session/page', { args: { request: { address: { kind: 'session', sessionId: VIRTUAL_ID } } } }, undefined, undefined)
   assert.deepEqual(enEnvelope, { ok: false, error: { code: 'remote-offline', message: 'Not connected to the server yet', details: {} } })
   enHandle.uninstall()
 })
-
-// -- 7. uplink ---------------------------------------------------------------------
 
 test('the mux\'s uplink inbox is released and the remote stream still opens', async () => {
   const gateway = new FakeTypertGateway()
@@ -502,9 +482,6 @@ test('the mux\'s uplink inbox is released and the remote stream still opens', as
   handle.uninstall()
 })
 
-
-// -- 8. uninstall -------------------------------------------------------------------
-
 test('uninstall removes the own properties and restores the prototype path', async () => {
   const gateway = new FakeTypertGateway()
   const relay = createFakeRelay()
@@ -519,8 +496,6 @@ test('uninstall removes the own properties and restores the prototype path', asy
   assert.equal(handle.wrappedCalls().dispatchRpc, 0, 'the wrap is out of the path — it never saw a call')
   assert.equal(handle.diagnostics().installed, false)
 })
-
-// -- 9. stacking over an existing wrapper ---------------------------------------------
 
 test('installing over an existing own property chains to it and restores it', async () => {
   const gateway = new FakeTypertGateway()
@@ -550,8 +525,6 @@ test('installing over an existing own property chains to it and restores it', as
   assert.equal(gateway.rpcCalls.length, 2)
 })
 
-// -- 6b. uninstalling underneath a later wrapper --------------------------------------
-
 test('uninstall leaves a LATER wrapper alone and goes inert underneath it', async () => {
   const gateway = new FakeTypertGateway()
   const relay = createFakeRelay()
@@ -576,8 +549,6 @@ test('uninstall leaves a LATER wrapper alone and goes inert underneath it', asyn
   assert.equal(gateway.rpcCalls.length, 1, 'the call reached the local prototype')
   assert.equal(relay.invokes.length, 0, 'nothing was forwarded')
 })
-
-// -- 10. the two method tables agree ---------------------------------------------------
 
 test('CLIENT_METHOD_FIELDS and OPTIONAL_CLIENT_METHOD_FIELDS match RELAY_METHODS', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'lib', 'relay-access.js'), 'utf8')
@@ -623,8 +594,6 @@ test('CLIENT_METHOD_FIELDS and OPTIONAL_CLIENT_METHOD_FIELDS match RELAY_METHODS
   }
 })
 
-// -- diagnostics -------------------------------------------------------------------
-
 test('diagnostics reports the shape verdict, the self-check and the failure ring', async () => {
   const gateway = new FakeTypertGateway()
   const relay = createFakeRelay()
@@ -660,8 +629,6 @@ test('diagnostics reports the shape verdict, the self-check and the failure ring
   handle.uninstall()
 })
 
-// -- the incompatible-call ring (T42) ---------------------------------------------
-
 test('validation-refused remote calls land in incompatibleCalls (T42)', async () => {
   const gateway = new FakeTypertGateway()
   const relay = createFakeRelay()
@@ -672,7 +639,7 @@ test('validation-refused remote calls land in incompatibleCalls (T42)', async ()
   await gateway.rpcBridge('session/page', { args: { request: { address: { kind: 'session', sessionId: VIRTUAL_ID } } } }, undefined, undefined)
   // The stream route records through the same funnel.
   relay.streamThrow = new RelayError('gateway/input-invalid', 'wire field "request" failed boundary validation')
-  await (async () => { try { for await (const f of gateway.wireTap('session/follow', { args: { request: { address: { kind: 'session', sessionId: VIRTUAL_ID } } } }, undefined, undefined, undefined, { signal: undefined })) void f } catch { /* the coded throw is expected */ } })()
+  await (async () => { try { for await (const f of gateway.wireTap('session/follow', { args: { request: { address: { kind: 'session', sessionId: VIRTUAL_ID } } } }, undefined, undefined, undefined, { signal: undefined })) void f } catch {} })()
   const diagnostics = handle.diagnostics()
   assert.deepEqual(diagnostics.incompatibleCalls.map((c) => [c.endpoint, c.code]), [
     ['session/page', 'gateway/arguments-invalid'],
@@ -720,8 +687,6 @@ test('the incompatible ring caps at 50 (T42)', async () => {
   handle.uninstall()
 })
 
-// -- the behavior self-check -----------------------------------------------------------
-
 test('behaviorSelfCheck demands a baseline first frame and counts on the wrap', async () => {
   const gateway = new FakeTypertGateway()
   const relay = createFakeRelay()
@@ -762,8 +727,6 @@ test('behaviorSelfCheck demands a baseline first frame and counts on the wrap', 
   assert.equal(slow.ok, false)
   assert.match(slow.reason, /timeout|failed/u)
 })
-
-// -- the self-check RUN policy: counter DELTA, one retry, split faults ----------------
 
 function makeSelfCheckTarget(streamSpec) {
   const gateway = new FakeTypertGateway({ stream: streamSpec })
@@ -908,8 +871,6 @@ test('runSelfCheck fault B: the first frame is not a baseline', async () => {
   assert.ok(handle.wrappedCalls().openWireStream >= 2, 'the wrap was entered by both attempts')
 })
 
-// -- the wiring ---------------------------------------------------------------------
-
 const INDEX_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href
 
 /** Fake cordis context whose inject EXECUTES (services must all be present),
@@ -1026,8 +987,6 @@ test('the wiring uninstalls when the self-check fails (unreachable wrap)', async
   assert.equal(status.intercept.selfCheck.ok, false)
   for (const disposer of effects) disposer()
 })
-
-// -- T51: the fetch-route wiring -----------------------------------------------------
 
 const { FILE_UPLOAD_PATH, SESSION_EXPORT_PATH } = require('../lib/fetch-route-intercept.js')
 
@@ -1173,9 +1132,6 @@ test('T51-fix: a misshaped upload entry is refused for ITS route only; the rest 
   for (const disposer of effects) disposer()
 })
 
-
-// -- T31: create / fork / subagents / agentId calls ----------------------------------
-
 test('session/create rewrites the virtual workspaceId, drops sessionId, virtualizes the result id', async () => {
   const gateway = new FakeTypertGateway()
   const relay = createFakeRelay()
@@ -1252,7 +1208,6 @@ test('subagents calls rewrite BOTH id slots (request envelope and top level alik
   }, undefined, undefined)
   assert.deepEqual(relay.invokes[2].args, { childSessionId: 'session-child' }, 'the single top-level child id is restored')
 
-  // API-1: DSH 0.2.2-rc.2 omits parentSessionId on subagents/prompt (only childSessionId).
   await gateway.rpcBridge('subagents/prompt', {
     args: { request: { requestId: 'r2', childSessionId: toVirtual(SERVER_ID, 'session-child-only'), mode: 'continuable', delivery: 'queue', content: [{ type: 'text', text: 'hi' }] } },
   }, undefined, undefined)
@@ -1303,7 +1258,6 @@ test('an unregistered agentId-located method with a virtual agentId is still ref
   assert.equal(gateway.rpcCalls.length, 0)
   handle.uninstall()
 })
-
 
 test('rewriteRemoteEventFrame: waterfall ids go virtual in place, status goes virtual, ready and other emits drop', () => {
   const waterfall = {
@@ -1369,7 +1323,6 @@ test('rewriteRemoteEventFrame: waterfall ids go virtual in place, status goes vi
   assert.equal(rewriteRemoteEventFrame({ type: 'emit', event: 'api-session/status', args: [LOCAL_ID, true], clientId: 'c' }, SERVER_ID), null, 'status: four keys')
 })
 
-
 // -- T41a: the panel long tail — goals, commands, presets, @ candidates, feedback,
 // -- workspace files, and the terminal half; both field halves, results, and streams ----
 
@@ -1415,7 +1368,6 @@ test('sessionFeedback/record forwards request.sessionId and virtualizes the not-
   assert.equal(envelope.ok, true)
   assert.deepEqual(envelope.value, { ok: false, error: { code: 'session-not-found', sessionId: toVirtual(SERVER_ID, 'session-gone') } })
   assert.deepEqual(relay.invokes[0].args, { request: { sessionId: LOCAL_ID, category: 'other' } })
-  // A success answer carries no ids and passes through untouched.
   relay.invokeValue = { ok: true, value: { recorded: true } }
   const ok = await gateway.rpcBridge('sessionFeedback/record', { args: { request: { sessionId: VIRTUAL_ID } } }, undefined, undefined)
   assert.deepEqual(ok.value, { ok: true, value: { recorded: true } })
@@ -1469,7 +1421,6 @@ test('workspaceFiles/readBytes restores the binary marker into a real Uint8Array
 test('officeToPdf/render forwards with the restored workspaceFileScopeId and its PDF bytes as an attachment (2.2.6)', async () => {
   const gateway = new FakeTypertGateway()
   const relay = createFakeRelay()
-  // What the relay answers after the server half marked the PDF bytes.
   const pdf = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0, 1, 254, 255])
   relay.invokeValue = {
     data: { '$zr-u8': Buffer.from(pdf).toString('base64') },
@@ -1548,13 +1499,11 @@ test('terminal calls restore BOTH field halves: agentId for the PTY half, sessio
   assert.equal(created.value, relay.invokeValue, 'the terminal info carries no session id — untouched')
   assert.deepEqual(relay.invokes[0].args, { agentId: LOCAL_ID, request: { id: 'term-1', cols: 80, rows: 24 } })
 
-  // write/resize/rename/close shape the same way.
   await gateway.rpcBridge('terminal/write', { args: { agentId: VIRTUAL_ID, id: 'term-1', attachmentId: 'att-9', data: 'ls\n' } }, undefined, undefined)
   assert.deepEqual(relay.invokes[1].args, { agentId: LOCAL_ID, id: 'term-1', attachmentId: 'att-9', data: 'ls\n' })
   await gateway.rpcBridge('terminal/close', { args: { agentId: VIRTUAL_ID, id: 'term-1' } }, undefined, undefined)
   assert.deepEqual(relay.invokes[2].args, { agentId: LOCAL_ID, id: 'term-1' })
 
-  // list and retain locate by the plain top-level sessionId instead.
   await gateway.rpcBridge('terminal/list', { args: { sessionId: VIRTUAL_ID } }, undefined, undefined)
   assert.deepEqual(relay.invokes[3].args, { sessionId: LOCAL_ID })
   await gateway.rpcBridge('terminal/retain', { args: { sessionId: VIRTUAL_ID, id: 'term-1' } }, undefined, undefined)
@@ -1600,7 +1549,6 @@ test('workspaceFiles/changes forwards as a stream with the restored workspaceFil
   handle.uninstall()
 })
 
-// -- TA-2: the terminal/attach duplex stream (DSH 0.2.2+) ---------------------------
 // 0.2.2 merged terminal/follow + write + resize into one stream whose uplink
 // carries TerminalInput write/resize commands; the interceptor must hand the
 // host inbox and its mux window to the relay instead of half-closing it, and
@@ -1642,11 +1590,9 @@ test('TA-2: the uplink window is shape-checked client-side too — garbage is dr
   gateway.wireTap('terminal/attach', { args: { agentId: VIRTUAL_ID, id: 'term-1', attachmentId: 'att-1' } }, uplink, undefined, undefined, { signal: undefined }, { maxBytes: 0, frameOverheadBytes: 8 })
   assert.deepEqual(relay.streams[0].options, { uplink }, 'maxBytes: 0 dropped the window')
 
-  // Fractional bytes are equally not a window.
   gateway.wireTap('terminal/attach', { args: { agentId: VIRTUAL_ID, id: 'term-1', attachmentId: 'att-1' } }, uplink, undefined, undefined, { signal: undefined }, { maxBytes: 4096.5, frameOverheadBytes: -1 })
   assert.deepEqual(relay.streams[1].options, { uplink }, 'fractional/negative values dropped the window')
 
-  // A non-object window (an older/malformed mux) is dropped the same way.
   gateway.wireTap('terminal/attach', { args: { agentId: VIRTUAL_ID, id: 'term-1', attachmentId: 'att-1' } }, uplink, undefined, undefined, { signal: undefined }, 'junk')
   assert.deepEqual(relay.streams[2].options, { uplink }, 'a non-object window dropped')
 
@@ -1709,9 +1655,6 @@ test('TA-2: terminal/attach ends with unshared when the server closes the sessio
   handle.uninstall()
 })
 
-// -- T41a-fix: session-reference discipline — mention virtualization, prompt-text
-// -- restore, local-reference refusal, and the shared dsh-session codec ---------------
-
 test('candidates rows virtualize the mention URI together with sessionId (T41a-fix)', async () => {
   const gateway = new FakeTypertGateway()
   const relay = createFakeRelay()
@@ -1724,7 +1667,6 @@ test('candidates rows virtualize the mention URI together with sessionId (T41a-f
   assert.deepEqual(envelope.value, [
     { sessionId: toVirtual(SERVER_ID, 'session-candidate'), label: '调试', displayTitle: '调试登录', mention: `@[调试登录](${encodeSessionReferenceUri(toVirtual(SERVER_ID, 'session-candidate'))})`, sameWorkspace: true, createdAt: 1 },
   ], 'the mention URI carries the VIRTUAL id so the prompt restore can decode it again')
-  // A row whose mention carries no decodable URI travels with the mention untouched.
   relay.invokeValue = [{ sessionId: 'session-x', label: 'y', mention: '@[y](not-a-uri)' }]
   const second = await gateway.rpcBridge('sessionReferenceResolver/candidates', { args: { agentId: VIRTUAL_ID, query: '' } }, undefined, undefined)
   assert.deepEqual(second.value, [{ sessionId: toVirtual(SERVER_ID, 'session-x'), label: 'y', mention: '@[y](not-a-uri)' }])
@@ -1752,7 +1694,6 @@ test('prompt references restore virtual ids in text; a LOCAL reference refuses t
   assert.deepEqual(local, { ok: false, error: { code: 'remote-unsupported', message: '引用的会话不在服务端上，无法转发', details: {} } })
   assert.equal(relay.invokes.length, 1, 'the refused prompt never traveled')
 
-  // Non-canonical tokens are not references: they pass through untouched.
   const junk = `畸形 dsh-session:!!! 与伪地址 dsh-session:${Buffer.from('session-x', 'utf8').toString('base64url')}`
   await gateway.rpcBridge('session/prompt', {
     args: { request: { requestId: 'r3', sessionId: VIRTUAL_ID, mode: 'queue', content: [{ type: 'text', text: junk }] } },
@@ -1791,7 +1732,6 @@ test('updateQueue edit content restores references like prompt text (T41a-fix2)'
   assert.deepEqual(relay.invokes[0].args.request.action.content[0].text, `改后 ${enc('session-b')}`, 'the edit content carries the ORIGINAL id')
   assert.equal(relay.invokes[0].args.request.sessionId, LOCAL_ID, 'the registered-field restore still ran')
 
-  // A reference to a LOCAL session refuses the whole call, same rule.
   const local = await gateway.rpcBridge('session/updateQueue', {
     args: { request: { sessionId: VIRTUAL_ID, itemId: 'q2', action: { kind: 'edit', content: [{ type: 'text', text: `本地结论 ${enc('session-local-uuid')}` }] } } },
   }, undefined, undefined)
@@ -1816,14 +1756,11 @@ test('commands/execute strings restore /plan references; a local one refuses (T4
   assert.deepEqual(relay.invokes[0].args.line, `/plan ${enc('session-c')}`, 'the line carries the ORIGINAL id')
   assert.equal(relay.invokes[0].args.agentId, LOCAL_ID, 'the registered-field restore still ran')
 
-  // The scan is recursive: a reference in a nested non-line string is
-  // restored the same way.
   await gateway.rpcBridge('commands/execute', {
     args: { agentId: VIRTUAL_ID, line: '/plan ok', extra: { deep: [`看看 ${enc(toVirtual(SERVER_ID, 'session-d'))}`] } },
   }, undefined, undefined)
   assert.deepEqual(relay.invokes[1].args.extra.deep[0], `看看 ${enc('session-d')}`)
 
-  // A reference to a LOCAL session refuses the whole call.
   const local = await gateway.rpcBridge('commands/execute', {
     args: { agentId: VIRTUAL_ID, line: `/plan ${enc('session-local-uuid')}` },
   }, undefined, undefined)
@@ -1834,15 +1771,10 @@ test('commands/execute strings restore /plan references; a local one refuses (T4
 })
 
 test('both ends share ONE codec and ONE scan rule module (T41a-fix2)', () => {
-  // T41a-fix kept two private copies pinned by this test; T41a-fix2 moved
-  // the codec and the scan rule into src/session-reference.ts, imported by
-  // BOTH ends — the pin is now the import itself, plus the re-export
-  // identity on the server surface.
   const shared = require('../lib/session-reference.js')
   const server = require('../lib/relay-server.js')
   assert.equal(server.encodeSessionReferenceUri, shared.encodeSessionReferenceUri, 'the server surface IS the shared codec')
   assert.equal(server.decodeSessionReferenceUri, shared.decodeSessionReferenceUri)
-  // The rule itself answers for exactly the three injection surfaces.
   const enc = shared.encodeSessionReferenceUri
   const prompt = { request: { sessionId: 's', content: [{ type: 'text', text: `a ${enc('p1')}` }] } }
   assert.deepEqual(shared.collectReferenceTexts('session', 'prompt', prompt), [`a ${enc('p1')}`])
@@ -1854,7 +1786,6 @@ test('both ends share ONE codec and ONE scan rule module (T41a-fix2)', () => {
   const command = { agentId: 's', line: `/plan ${enc('c1')}`, extra: { deep: [`d ${enc('c2')}`] } }
   assert.deepEqual(shared.collectReferenceTexts('commands', 'execute', command), ['s', `/plan ${enc('c1')}`, `d ${enc('c2')}`], 'every string, recursively — field names play no role')
   assert.deepEqual(shared.collectReferenceTexts('session', 'rename', { request: { sessionId: 's', title: `${enc('x')}` } }), [], 'other methods contribute nothing')
-  // And neither end keeps a private copy: both import the shared module.
   for (const file of ['src/intercept.ts', 'src/relay-server.ts']) {
     const source = fs.readFileSync(path.join(__dirname, '..', file), 'utf8')
     assert.ok(source.includes("from './session-reference.js'"), `${file} must import the shared codec/rule`)
@@ -1873,9 +1804,6 @@ test('the shared codec round-trips the host shapes (T41a-fix)', () => {
   assert.equal(decodeSessionReferenceUri('dsh-session:not-base64url!'), undefined)
   assert.equal(encodeSessionReferenceUri('a'), 'dsh-session:ImEi', 'base64url of the JSON-QUOTED id, matching the host encoder')
 })
-
-
-// -- P55-2: resolveRemoteFileScope — the /api/file session attribution --------
 
 test('P55-2: resolveRemoteFileScope answers the just-opened remote follow at once, before any browser report', async () => {
   const gateway = new FakeTypertGateway()
@@ -2029,7 +1957,6 @@ test('API-1: virtualizeProjectionValues rewrites subagentCatalog and agentTeam a
   assert.deepEqual(direct.modelSelection, { next: { provider: toVirtual(SERVER_ID, 'deepseek'), model: 'chat' }, lastUsed: null })
   assert.equal(direct.untypedFlag, true)
 
-  // 1) session/follow snapshot
   const gateway = new FakeTypertGateway()
   const relay = createFakeRelay()
   relay.streamFrames = [
@@ -2041,14 +1968,12 @@ test('API-1: virtualizeProjectionValues rewrites subagentCatalog and agentTeam a
   )
   assert.deepEqual(followFrames[0].projections.values, direct)
 
-  // 2) session/projections
   relay.invokeValue = { asOfSeq: 5, values: rawValues }
   const projRes = await gateway.rpcBridge('session/projections', { args: { request: { sessionId: VIRTUAL_ID } } }, undefined, undefined)
   assert.equal(projRes.ok, true)
   assert.deepEqual(projRes.value.values, direct)
   handle.uninstall()
 
-  // 3) session/list (projections.values & projectionValues)
   const mergedList = mergeSessionList(
     { items: [] },
     { items: [{ sessionId: 's1', projections: { asOfSeq: 2, values: rawValues }, projectionValues: rawValues }] },
@@ -2057,7 +1982,6 @@ test('API-1: virtualizeProjectionValues rewrites subagentCatalog and agentTeam a
   assert.deepEqual(mergedList.items[0].projections.values, direct)
   assert.deepEqual(mergedList.items[0].projectionValues, direct)
 
-  // 4) session/control (baseline + live legacy key/value + 0.2.2 changes[])
   const merger = createControlMerger({ serverId: SERVER_ID, serverName: 'srv' })
   merger.onLocal({ type: 'baseline', value: { projections: {} } })
   const baseOut = merger.onRemote({
@@ -2102,7 +2026,6 @@ test('API-2: rewriteRemoteEventFrame virtualizes all 5 session-scoped emits and 
     rewriteRemoteEventFrame({ type: 'emit', event: 'goal/activation-changed', args: [{ sessionId: 's1', goal: { title: 'g' } }] }, SERVER_ID),
     { type: 'emit', event: 'goal/activation-changed', args: [{ sessionId: toVirtual(SERVER_ID, 's1'), goal: { title: 'g' } }] },
   )
-  // Invalid / global / malformed shapes are dropped
   for (const bad of [
     { type: 'emit', event: 'api-session/activity', args: ['s1', Number.NaN] },
     { type: 'emit', event: 'api-session/error', args: ['s1', { message: 'obj' }] },
@@ -2184,7 +2107,6 @@ test('API-6: workspace/insertSessionBefore rejects mixed local/remote ids and vi
   }
   const { handle } = install(gateway, relay)
 
-  // Mixed local + remote ids are refused before reaching relay or local gateway
   const mixed = await gateway.rpcBridge(
     'workspace/insertSessionBefore',
     { args: { request: { workspaceId: wsVirtual, sessionId: 'local-session', beforeSessionId: beforeVirtual } } },
@@ -2196,7 +2118,6 @@ test('API-6: workspace/insertSessionBefore rejects mixed local/remote ids and vi
   assert.equal(relay.invokes.length, 0)
   assert.equal(gateway.rpcCalls.length, 0)
 
-  // Same-server remote insert forwards stripped ids and virtualizes WorkspaceValue
   const ok = await gateway.rpcBridge(
     'workspace/insertSessionBefore',
     { args: { request: { workspaceId: wsVirtual, sessionId: VIRTUAL_ID, beforeSessionId: beforeVirtual } } },
@@ -2218,7 +2139,6 @@ test('API-6: session/search & agentPresets/* merge across local and remote, prot
   const relay = createFakeRelay()
   const { handle } = install(gateway, relay)
 
-  // settings/update refuses any virtual preset id
   const settingsRes = await gateway.rpcBridge(
     'settings/update',
     { args: { key: 'agent-preset-registry', patch: { selectedDefault: toVirtual(SERVER_ID, 'ptc') } } },
@@ -2229,7 +2149,6 @@ test('API-6: session/search & agentPresets/* merge across local and remote, prot
   assert.equal(settingsRes.error.code, 'remote-unsupported')
   assert.equal(gateway.rpcCalls.length, 0)
 
-  // agentPresets/select routing: local+virtual, remote+local, cross-server mismatch, same-server echo
   const localPlusRemotePreset = await gateway.rpcBridge(
     'agentPresets/select',
     { args: { agentId: 'local-session', agentPreset: toVirtual(SERVER_ID, 'ptc') } },
@@ -2267,7 +2186,6 @@ test('API-6: session/search & agentPresets/* merge across local and remote, prot
   )
   assert.deepEqual(sameServerSelect, { ok: true, value: toVirtual(SERVER_ID, 'ptc') })
 
-  // session/create preset routing: local workspace + virtual preset refused; same server works
   const createLocalWithRemotePreset = await gateway.rpcBridge(
     'session/create',
     { args: { request: { workspaceId: 'local-ws', agentPreset: toVirtual(SERVER_ID, 'cordis') } } },
@@ -2290,7 +2208,6 @@ test('API-6: session/search & agentPresets/* merge across local and remote, prot
     agentPreset: toVirtual(SERVER_ID, 'cordis'),
   })
 
-  // agentPresets/read routes virtual preset id and localizes built-in name
   relay.invokeValue = { agentPreset: 'minimal', content: '# Minimal prompt' }
   const readRes = await gateway.rpcBridge(
     'agentPresets/read',
@@ -2307,7 +2224,6 @@ test('API-6: session/search & agentPresets/* merge across local and remote, prot
     },
   })
 
-  // agentPresets/list merges local + remote presets
   gateway.spec.rpc = {
     'agentPresets/list': { ok: true, value: { presets: [{ id: 'standard', isDefault: true }] } },
     'session/search': { ok: true, value: { items: [{ sessionId: 'l-1', title: 'Local' }], hasMore: false } },
@@ -2372,7 +2288,6 @@ test('D23-5: sessionStatus/mark restores virtual sessionId and sessionStatus/fol
     log: () => {},
   })
 
-  // sessionStatus/mark forwards restored sessionId
   const markOk = await gateway.rpcBridge(
     'sessionStatus/mark',
     { args: { sessionId: toVirtual('11111111', 's-1'), action: { type: 'unread' } } },
@@ -2387,7 +2302,6 @@ test('D23-5: sessionStatus/mark restores virtual sessionId and sessionStatus/fol
     { namespace: 'sessionStatus', method: 'mark', args: { sessionId: 's-1', action: { type: 'unread' } } },
   )
 
-  // Offline write refuses remote-offline
   relay1.transition('offline')
   const markOffline = await gateway.rpcBridge(
     'sessionStatus/mark',
@@ -2399,7 +2313,6 @@ test('D23-5: sessionStatus/mark restores virtual sessionId and sessionStatus/fol
   assert.equal(markOffline.error.code, 'remote-offline')
   relay1.transition('online')
 
-  // sessionStatus/follow merges local + pool servers
   const controller = new AbortController()
   const stream = await gateway.wireTap('sessionStatus/follow', { args: {} }, undefined, gateway.operatorPeer(), controller.signal, { signal: controller.signal })
   const iter = stream[Symbol.asyncIterator]()
@@ -2419,7 +2332,6 @@ test('D23-5: sessionStatus/mark restores virtual sessionId and sessionStatus/fol
   relay2.streams[0].gate.push({ type: 'baseline', items: [r2Rec] })
   assert.deepEqual(await nextFrame(), { type: 'changed', state: { ...r2Rec, sessionId: toVirtual('22222222', 's-2') } })
 
-  // Unpairing relay1 evicts relay1's records while preserving local + relay2
   relay1.transition('unpaired')
   assert.deepEqual(await nextFrame(), {
     type: 'baseline',
@@ -2442,7 +2354,6 @@ test('D23-6: forgePanel/{worktreeBases,revisit,reviewStage,changesLens} classify
   const relay = createFakeRelay()
   const { handle } = install(gateway, relay)
 
-  // Online read & write restore virtual sessionId -> original sessionId
   relay.invokeValue = { bases: ['main'] }
   const basesRes = await gateway.rpcBridge('forgePanel/worktreeBases', { args: { sessionId: VIRTUAL_ID, query: '' } }, undefined, undefined)
   assert.equal(basesRes.ok, true)
@@ -2456,7 +2367,6 @@ test('D23-6: forgePanel/{worktreeBases,revisit,reviewStage,changesLens} classify
   assert.equal(stageRes.ok, true)
   assert.deepEqual(relay.invokes.at(-1).args, { sessionId: LOCAL_ID, url: 'https://git/pr/1' })
 
-  // Offline: reviewStage refuses remote-offline before invoke while revisit (read) still reaches client.invoke
   const countBeforeOffline = relay.invokes.length
   relay.transition('offline')
   const stageOffline = await gateway.rpcBridge('forgePanel/reviewStage', { args: { sessionId: VIRTUAL_ID, url: 'https://git/pr/1' } }, undefined, undefined)
@@ -2508,7 +2418,6 @@ test('PR78-1: non-owner peers (e.g. LiveShare viewers) bypass Zen Remote dispatc
   const invokesBefore = relay.invokes.length
   const streamsBefore = relay.streams.length
 
-  // Non-owner calling sessionStatus/mark with a virtual id must fall back locally instead of invoking relay
   await gateway.rpcBridge(
     'sessionStatus/mark',
     { args: { sessionId: toVirtual('11111111', 's-1'), action: { type: 'unread' } } },
@@ -2519,7 +2428,6 @@ test('PR78-1: non-owner peers (e.g. LiveShare viewers) bypass Zen Remote dispatc
   assert.equal(localDispatches[0].peer, viewerPeer)
   assert.equal(relay.invokes.length, invokesBefore)
 
-  // Non-owner opening sessionStatus/follow must fall back locally instead of opening relay stream
   const viewerController = new AbortController()
   await gateway.wireTap(
     'sessionStatus/follow',
@@ -2533,7 +2441,6 @@ test('PR78-1: non-owner peers (e.g. LiveShare viewers) bypass Zen Remote dispatc
   assert.equal(localStreams[0].peer, viewerPeer)
   assert.equal(relay.streams.length, streamsBefore)
 
-  // Owner peer still forwards through Zen Remote relay
   const ownerMark = await gateway.rpcBridge(
     'sessionStatus/mark',
     { args: { sessionId: toVirtual('11111111', 's-1'), action: { type: 'unread' } } },
@@ -2587,11 +2494,9 @@ test('PR78-3: mergedMultiSnapshotStream reattaches when a re-paired RelayClient 
   relayOld.streams[0].gate.push({ type: 'baseline', items: [rOldRec] })
   assert.deepEqual(await nextFrame(), { type: 'changed', state: { ...rOldRec, sessionId: toVirtual('11111111', 's-1') } })
 
-  // Swap client instance for the same serverId (re-pair to new host address) and notify pool
   poolEntries[0] = { id: 'e2', serverId: '11111111', serverName: 'S1-new', displayName: 'S1-new', client: relayNew }
   handle.notePoolEvent()
 
-  // Old stream aborted + baseline removes old records + new client subscribes
   await waitUntil(() => relayNew.streams.length === 1)
   assert.equal(relayOld.streams[0].aborted, true)
   const resetBaseline = await nextFrame()
@@ -2663,19 +2568,16 @@ test('PR78-R3-L1: mergedMultiSnapshotStream skips reopen after forbidden-method 
   assert.equal(scheduledTimers.length, 0, 'forbidden-method must not arm a reopen timer')
   assert.equal(handle.diagnostics().recentFailures.some((f) => f.code === 'forbidden-method'), false)
 
-  // Heartbeat while remaining online must NOT clear unsupported cache or re-probe
   relay.transition('online')
   await new Promise((r) => setTimeout(r, 20))
   assert.equal(openAttempts, 1)
 
-  // Second subscription on the same still-online connection skips probing immediately
   const controller2 = new AbortController()
   const stream2 = await gateway.wireTap('sessionStatus/follow', { args: {} }, undefined, gateway.operatorPeer(), controller2.signal, { signal: controller2.signal })
   const iter2 = stream2[Symbol.asyncIterator]()
   await new Promise((r) => setTimeout(r, 20))
   assert.equal(openAttempts, 1)
 
-  // Reconnect after going offline clears unsupported cache and re-probes once
   rejectUnsupported = false
   relay.transition('offline')
   relay.handshakeInfo = { relayProtocol: 1, serverId: '11111111', serverName: 'S-new', dshVersion: '0.2.3-alpha.2', fingerprints: { sessionStatus: 1 } }

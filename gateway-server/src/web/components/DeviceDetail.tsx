@@ -83,7 +83,6 @@ export function DeviceDetail(props: DeviceDetailProps) {
     setDraftNote(member.note ?? '');
   }, [member.nodeId, member.name, member.note]);
 
-  // Esc 返回全部设备；弹窗打开或名称/备注编辑中时让位
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || ui.dialog !== null || editingName || editingNote) return;
@@ -108,7 +107,6 @@ export function DeviceDetail(props: DeviceDetailProps) {
 
   const commitNote = (): void => {
     setEditingNote(false);
-    // 0..120 字符：空串也是合法值（清空备注）；与当前值一致就不发请求
     if (draftNote.length <= NOTE_MAX_LENGTH && draftNote !== (member.note ?? '')) {
       onEditNote?.(member.nodeId, draftNote);
     } else {
@@ -126,7 +124,6 @@ export function DeviceDetail(props: DeviceDetailProps) {
   const confirmingRemove = ui.confirmTarget === confirmTarget;
   const noteTooLong = draftNote.length > NOTE_MAX_LENGTH;
   const noteErrorId = useId();
-  // 连接表只遍历占席位成员（pending 在申请格、revoked 已移除），固定原因文案下沉在 format.ts
   const rows = filterJoinedMembers(topology.members)
     .filter((m) => m.nodeId !== member.nodeId)
     .map((other) => ({ other, ...derivePeerConnRow(t, member, other, topology.links) }));

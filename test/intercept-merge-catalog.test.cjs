@@ -47,7 +47,6 @@ const {
   waitUntil,
 } = require('./helpers/intercept-harness.cjs')
 
-
 test('workspace/follow merges the two legs: local first, remote upserts + merged order, a remote death emits NOTHING (state kept), recovery diffs, abort stops both', async () => {
   const controller = new AbortController()
   const { gateway, localGate } = createMergeGateway(controller.signal)
@@ -520,7 +519,6 @@ test('the behavior self-check probe goes through the wrapper but skips the remot
   handle.uninstall()
 })
 
-
 test('a re-handshake with a DIFFERENT server removes the old groups and reopens under the new identity', async () => {
   const controller = new AbortController()
   const { gateway, localGate } = createMergeGateway(controller.signal)
@@ -620,7 +618,6 @@ test('session/list merges the relay first page into the local one; cursor, offli
   const { handle } = install(gateway, relay)
   await gateway.rpcBridge('session/modelCatalog', { args: {} }, undefined, undefined)
 
-  // first page, online: local items first, remote items virtualized after,
   // the pagination field comes from the LOCAL result
   const merged = await gateway.rpcBridge('session/list', { args: { _request: {} } }, undefined, gateway.operatorPeer())
   assert.deepEqual(merged, {
@@ -647,12 +644,10 @@ test('session/list merges the relay first page into the local one; cursor, offli
     { namespace: 'session', method: 'list', args: { _request: {} }, signal: undefined },
   ])
 
-  // a paged request never touches the relay
   const paged = await gateway.rpcBridge('session/list', { args: { _request: { cursor: 'tok' } } }, undefined, undefined)
   assert.deepEqual(paged.value.items, [{ sessionId: 'session-local', updatedAt: 1 }])
   assert.equal(relay.invokes.length, 2)
 
-  // a remote failure degrades to the local answer and is recorded
   relay.invokeThrow = new RelayError('offline', 'down')
   const degraded = await gateway.rpcBridge('session/list', { args: { _request: {} } }, undefined, undefined)
   assert.deepEqual(degraded.value.items, [{ sessionId: 'session-local', updatedAt: 1 }])
@@ -660,20 +655,17 @@ test('session/list merges the relay first page into the local one; cursor, offli
   assert.deepEqual([ring[ring.length - 1].endpoint, ring[ring.length - 1].code], ['session/list', 'offline'])
   assert.equal(relay.invokes.length, 3)
 
-  // offline: no relay round-trip at all
   relay.transition('offline')
   const offline = await gateway.rpcBridge('session/list', { args: { _request: {} } }, undefined, undefined)
   assert.deepEqual(offline.value.items, [{ sessionId: 'session-local', updatedAt: 1 }])
   assert.equal(relay.invokes.length, 3)
 
-  // a non-ok LOCAL envelope is the answer; nothing merges into it
   gateway.spec.rpc['session/list'] = { ok: false, error: { code: 'internal', message: 'boom', details: {} } }
   const localFailure = await gateway.rpcBridge('session/list', { args: { _request: {} } }, undefined, undefined)
   assert.equal(localFailure.ok, false)
   assert.equal(localFailure.error.code, 'internal')
   handle.uninstall()
 })
-
 
 test('merged $events: the local ready opens, local frames pass untouched, remote frames arrive virtualized', async () => {
   const relay = createControllableRelay()
@@ -725,7 +717,6 @@ test('merged $events: the local ready opens, local frames pass untouched, remote
   assert.equal(done.done, true)
   assert.equal(localGate.aborted, true, 'the local stream observed the teardown')
 })
-
 
 test('merged $events: a remote death keeps the local stream alive, the next online reopens', async () => {
   const relay = createControllableRelay()
@@ -833,8 +824,6 @@ test('merged $events: the consumer abort ends everything and both legs unwind', 
   await waitUntil(() => relay.streams[0].aborted)
   assert.equal(localGate.aborted, true)
 })
-
-// -- T63: the summary sync (synthesized api-session/added rows) ----------------
 
 const T63_SHARED_ROW = { sessionId: 'session-shared', updatedAt: 5 }
 const T63_WORKSPACE = { workspaceId: 'w-1', title: '远端一', sessionIds: ['session-shared'], createdAt: '2026-02-02T00:00:00.000Z', updatedAt: '2026-02-02T00:00:00.000Z' }
@@ -1467,8 +1456,6 @@ test('T65-fix sync: a fresh serving period clears the ask bookkeeping — an exh
   await workspacesIterator.return?.(undefined)
 })
 
-// -- T75: the serving-period status sync --------------------------------------
-
 const T75_ROWS = [
   { sessionId: 'session-shared', updatedAt: 5, running: true },
   { sessionId: 'session-idle', updatedAt: 4, running: false },
@@ -1598,8 +1585,6 @@ test('T75: the status sync obeys the local-ready gate — it defers until the UI
   )
   await iterator.return?.(undefined)
 })
-
-// -- PB-26a: sidechat / subagent rows outside workspace/follow -----------------------
 
 const V_SIDE_1 = toVirtual(SERVER_ID, 'session-side-1')
 const V_SIDE_2 = toVirtual(SERVER_ID, 'session-side-2')
@@ -1755,9 +1740,6 @@ test('PB-26a: a nudge that lands BEFORE the $events stream opens is served at th
   await iterator.return?.(undefined)
 })
 
-
-// -- T52: the model catalog, the model selection, and the provider-bearing results ----
-
 const LOCAL_CATALOG = {
   default: { provider: 'deepseek-account', model: 'deepseek-v4-pro' },
   routableProviders: ['deepseek-account', 'openai-custom'],
@@ -1798,7 +1780,6 @@ test('T52: session/modelCatalog merges the relay groups behind the local ones; o
   assert.deepEqual(merged.default, LOCAL_CATALOG.default)
   assert.deepEqual(merged.failures, LOCAL_CATALOG.failures)
   assert.deepEqual(merged.routableProviders, ['deepseek-account', 'openai-custom', toVirtual(SERVER_ID, 'codex')])
-  // One relay invoke, parameterless.
   assert.deepEqual(relay.invokes, [{ namespace: 'session', method: 'modelCatalog', args: {}, signal: undefined }])
 
   // A failed remote call degrades to the local catalog and records a ring
@@ -2055,7 +2036,6 @@ test('T52: session/selectModel routes the provider by session context', async ()
   assert.deepEqual(refused.error.details, {})
   assert.equal(relay.invokes.length, 2)
 
-  // Local session + a virtual group → refused before the local gateway sees it.
   const localCallsBefore = gateway.rpcCalls.length
   const localRefused = await gateway.rpcBridge(
     'session/selectModel',
@@ -2067,12 +2047,10 @@ test('T52: session/selectModel routes the provider by session context', async ()
   assert.equal(localRefused.error.code, 'remote-unsupported')
   assert.equal(gateway.rpcCalls.length, localCallsBefore, 'the refusal never reached the local gateway')
 
-  // Local session + local group → the plain local call, byte-for-byte.
   const localArgs = { args: { request: { sessionId: LOCAL_ID, provider: 'deepseek-account', model: 'deepseek-v4-pro' } } }
   await gateway.rpcBridge('session/selectModel', localArgs, undefined, undefined)
   assert.deepEqual(gateway.rpcCalls.at(-1).payload, localArgs)
 
-  // Another server's group for this server's session → remote-mismatch.
   const mismatch = await gateway.rpcBridge(
     'session/selectModel',
     { args: { request: { sessionId: VIRTUAL_ID, provider: toVirtual('ffffffff', 'codex'), model: 'x' } } },
@@ -2281,7 +2259,6 @@ test('T52: the merged $events leg emits the catalog-refresh frame on serving tra
   assert.deepEqual(second, REFRESH, 'the second outage refreshed once')
   assert.equal(waterfall.eventId, V_REMOTE_EVENT)
 
-  // A rename while serving refreshes under the new identity.
   relay.handshakeInfo = { ...relay.handshakeInfo, serverName: '改名服务器' }
   relay.transition('offline')
   relay.transition('online')

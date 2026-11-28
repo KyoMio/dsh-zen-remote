@@ -33,15 +33,8 @@
  * hostname itself. */
 export type ServerUrlClass = 'loopback' | 'lan-ip' | 'public-ip' | 'domain'
 
-/** One pass's replacement result for a matched run of the token pass. */
 const TOKEN_PLACEHOLDER = '<token>'
 
-/** The private-network address ranges the pairing normalizer admits for
- * plain http (client-pairing.ts's `isPrivateNetworkHost`), restated here
- * because this module must import nothing (see the header). IPv4: `10/8`,
- * `172.16/12`, `192.168/16`, `100.64/10` (CGNAT/Tailscale); IPv6: `fc00::/7`
- * and `fe80::/10` by their first group. Loopback and `*.local` are decided
- * by the caller, not here. */
 function isLanAddress(host: string): boolean {
   const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
   if (ipv4 !== null) {
@@ -76,12 +69,6 @@ function classifyHost(bracketed: string): ServerUrlClass {
   return 'domain'
 }
 
-/**
- * One server address's SHAPE: `scheme://class[:port]` — never the hostname.
- * `http://192.168.1.10:3080` → `http://lan-ip:3080`; `https://myserver.example.com`
- * → `https://domain`; the scheme's default port is omitted. Unset input
- * answers `'unset'`, unparsable input `'invalid'`.
- */
 export function serverUrlShape(url: unknown): string {
   if (typeof url !== 'string' || url.trim() === '') return 'unset'
   let parsed: URL
@@ -96,12 +83,6 @@ export function serverUrlShape(url: unknown): string {
   return `${scheme}://${classifyHost(parsed.hostname)}${port !== '' && !defaultPort ? `:${port}` : ''}`
 }
 
-/**
- * A bind address's shape for the config plate (`host`): the same address
- * classes as {@link serverUrlShape}, plus `wildcard` for the all-interfaces
- * binds (`0.0.0.0` / `::`) — the one bind fact triage actually needs. Unset
- * input answers `'unset'`. A raw address never reaches the report.
- */
 export function bindHostShape(host: unknown): string {
   if (typeof host !== 'string' || host.trim() === '') return 'unset'
   const value = host.trim()
@@ -116,24 +97,12 @@ export function bindHostShape(host: unknown): string {
  * plugin handles. */
 const TOKEN_RUN = /[A-Za-z0-9+/=_-]{32,}/gu
 
-/** The same run, as a CONTAINS test for one URL query value / path segment
- * (non-global: `test` must not carry `lastIndex` between calls). */
 const HAS_TOKEN_RUN = /[A-Za-z0-9+/=_-]{32,}/u
 
-/** The same run without `/`, for one URL path segment at a time — a long
- * path is not a secret, a long SEGMENT is. */
 const HAS_TOKEN_SEGMENT = /[A-Za-z0-9+=_-]{32,}/u
 
-/** Pass 0's URL candidates: a scheme this report can meet — http(s), ws(s),
- * ftp, AND the peer invite schemes (`zr-net://` / `zr-nets://` /
- * `zr-net+insecure://`, PG-2; the `+` must come before `zr-nets?` so the
- * plaintext scheme is matched whole) — then everything up to whitespace, a
- * quote or an angle bracket. Trailing sentence punctuation is peeled back
- * off afterwards ({@link URL_TRAILING}). */
 const URL_CANDIDATE = /(?:https?|wss?|ftp|zr-net\+insecure|zr-nets?):\/\/[^\s"'<>\u0000]+/gu
 
-/** Sentence punctuation that ends a URL in prose (`see http://x/y).`) — `]`
- * is deliberately absent: it closes a bracketed IPv6 host. */
 const URL_TRAILING = /[.,;:!?)}'"]+$/u
 
 /** The in-text stand-in for one extracted URL. NUL never survives into the
@@ -142,9 +111,6 @@ const URL_TRAILING = /[.,;:!?)}'"]+$/u
  * no slash, no 32-run, no drive-letter shape). */
 const URL_SENTINEL = /\u0000zr-url:(\d+)\u0000/gu
 
-/** One URL's path, redacted per segment: virtual ids truncate, and a segment
- * that carries a secret-shaped run dies whole. Ordinary routes
- * (`/_dsh/zen-remote/relay/v1/stream`) pass untouched. */
 function redactUrlPath(path: string): string {
   return path
     .replace(VIRTUAL_ID, (_match: string, serverId: string, id: string) => `zr~${serverId}~${id.replace(/^session-/, '').slice(0, 8)}`)
@@ -153,11 +119,6 @@ function redactUrlPath(path: string): string {
     .join('/')
 }
 
-/** One URL's query + fragment (`?…` / `#…`), redacted per parameter: the key
- * is kept, a value carrying a secret-shaped run becomes `<token>` (a bare
- * parameter without `=` likewise). Virtual ids truncate first, so a
- * `sessionId=zr~…` value stays recognisable. This is the URL's only secret
- * pass — the URL was extracted before the text-wide token pass ran. */
 function redactUrlQuery(tail: string): string {
   return tail.replace(/([?&#;])([^?&#;]*)/gu, (_match: string, separator: string, pair: string) => {
     const truncated = pair.replace(VIRTUAL_ID, (_m: string, serverId: string, id: string) => `zr~${serverId}~${id.replace(/^session-/, '').slice(0, 8)}`)
@@ -225,13 +186,8 @@ function degradeUrl(raw: string): string {
   return `${scheme}://${at === -1 ? '' : `${TOKEN_PLACEHOLDER}@`}${classifyHost(host)}${port}${redactUrlPath(path)}${redactUrlTail(scheme, tail)}`
 }
 
-/** The UNC pass: `\\server\share\…\leaf` → `<路径:leaf>`. Server and share
- * are mandatory and never kept; inner segments may hold spaces
- * (`Shared Docs`), the leaf may not — so trailing prose stays outside. */
 const UNC_PATH = /(?<![\w\\])\\\\[^\\/:*?"<>|\s]+\\[^\\/:*?"<>|\r\n]+(?:\\[^\\/:*?"<>|\r\n]+)*\\([^\\/:*?"<>|\s]+)/gu
 
-/** A bare UNC root (`\\server\share`, no leaf beyond the share): nothing in
- * it is safe to keep. Runs after {@link UNC_PATH}. */
 const UNC_ROOT = /(?<![\w\\])\\\\[^\\/:*?"<>|\s]+\\[^\\/:*?"<>|\s]+/gu
 
 /** The virtual-id pass: `zr~<serverId>~<id>` keeps the server id and the
@@ -252,62 +208,30 @@ const WINDOWS_PATH = /(?<!\w)([A-Za-z]:[\\/](?:[^\\/:*?"<>|\r\n]+[\\/])*)([^\\/:
  * (`~/work/x.txt`) is never re-matched. */
 const UNIX_PATH = /(?<![\w:/.\\~])(\/(?:[^/\s]+\/)*)([^/\s]+)/gu
 
-/**
- * Redact one free-text value: home paths fold to `~` (their relative tail is
- * kept — that is the one shape the report intentionally preserves), absolute
- * paths reduce to `<路径:leaf>`, URL hostnames degrade to their address
- * class, virtual session ids truncate, secret-shaped runs become
- * `<token>`. Non-strings pass through unchanged.
- */
 export function redactText(text: string, context: { home?: string }): string {
   if (typeof text !== 'string' || text === '') return text
-  // 0. URLs out first, each replaced by a sentinel and restored LAST in
-  // degraded form — so no text-wide pass can merge a URL's port and path
-  // into one token run (the "ws://…:3080/_dsh/…" port loss), and the
-  // userinfo/query handling lives in one place (degradeUrl). Any NUL the
-  // input carried is neutralized first: a sentinel can only be ours.
   const urls: string[] = []
   let out = text.replaceAll('\u0000', '\uFFFD').replace(URL_CANDIDATE, (match: string) => {
     const trailing = URL_TRAILING.exec(match)?.[0] ?? ''
     urls.push(match.slice(0, match.length - trailing.length))
     return `\u0000zr-url:${urls.length - 1}\u0000${trailing}`
   })
-  // 1. virtual ids: a ≥32-char id would otherwise die as a token run. The
   // id's `session-` label is stripped before the cut — the ids are all
   // `session-<uuid>`, so the head 8 of the label would carry nothing.
   out = out.replace(VIRTUAL_ID, (_match: string, serverId: string, id: string) => `zr~${serverId}~${id.replace(/^session-/, '').slice(0, 8)}`)
   // 2. the home directory folds to `~` BEFORE the token pass — a long home
-  // path is itself a ≥32 run and would otherwise die whole, losing the
-  // `~/Downloads/x.bin` shape the SPEC promises (folding only removes
-  // information, so running it early is safe). Guarded: never fold the
-  // filesystem root; a separator the fold leaves behind is normalized, so a
-  // Windows home path reads `~/doc.txt` like its Unix counterpart.
   const home = context.home
   if (typeof home === 'string' && home.length > 1) {
     out = out.split(home).join('~').replaceAll('~\\', '~/')
   }
-  // 3. secret-shaped runs.
   out = out.replace(TOKEN_RUN, () => TOKEN_PLACEHOLDER)
-  // 4. UNC paths, then bare UNC roots — before the drive-letter pass.
   out = out.replace(UNC_PATH, (_match: string, leaf: string) => `<路径:${leaf}>`)
   out = out.replace(UNC_ROOT, () => '<路径>')
-  // 5. Windows absolute paths → <路径:leaf>.
   out = out.replace(WINDOWS_PATH, (_match: string, _prefix: string, leaf: string) => `<路径:${leaf}>`)
-  // 6. Unix absolute paths → <路径:leaf> (the leaf class already excludes
-  // whitespace).
   out = out.replace(UNIX_PATH, (_match: string, _prefix: string, leaf: string) => `<路径:${leaf}>`)
-  // 7. URLs back in, degraded: userinfo → `<token>@`, host → address class,
-  // port and path kept, secret-shaped path segments / query values →
-  // `<token>`.
   return out.replace(URL_SENTINEL, (_match: string, index: string) => degradeUrl(urls[Number(index)] ?? ''))
 }
 
-/**
- * Deep-redact one JSON-ready value: every string (at any depth) through
- * {@link redactText}; keys are kept as-is (plugin names, field names —
- * public identifiers), numbers/booleans/null pass through. Returns new
- * containers; the input is never mutated.
- */
 export function redactValue(value: unknown, context: { home?: string }): unknown {
   if (typeof value === 'string') return redactText(value, context)
   if (Array.isArray(value)) return value.map((item) => redactValue(item, context))

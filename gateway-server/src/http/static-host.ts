@@ -145,7 +145,6 @@ export function createStaticHost(root: string): StaticHost {
       return true;
     }
     if (decoded.startsWith(ASSET_PREFIX) || decoded === ASSET_PREFIX.slice(0, -1)) {
-      // 哈希资源：存在即 immutable 长缓存，缺失即 404（绝不回落成 HTML）
       const stats = await stat(filePath).catch(() => null);
       if (stats === null || !stats.isFile()) {
         sendNotFound(res, headOnly);
@@ -170,7 +169,6 @@ export function createStaticHost(root: string): StaticHost {
       return true;
     }
 
-    // 其余路径（含 /）→ SPA 回退
     await sendIndex(res, resolvedRoot, headOnly);
     return true;
   };

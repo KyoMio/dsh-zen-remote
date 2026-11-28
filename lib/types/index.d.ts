@@ -30,13 +30,8 @@ import { DEFAULT_MAX_UPLOAD_BYTES } from './upload-limits.js';
 export type { BridgeDeclaration, ZenRemoteService } from './plugin-bridge.js';
 export { Config, resolveRole, servesRole, connectsRole } from './config.js';
 export { sameOriginPost } from './http.js';
-/** Exact route the phone composer POSTs one file body to. */
 export declare const UPLOAD_ROUTE = "/_dsh/mobile-nav/upload";
-/** Exact route the browser GETs the plugin row's client-facing knobs from.
- * The client bundle ships statically and never sees the row config, so the
- * host republishes the client-relevant subset here (issue #2). */
 export declare const CLIENT_CONFIG_ROUTE = "/_dsh/mobile-nav/client-config";
-/** Workspace-relative directory uploads land in (also the `@` prefix the composer inserts). */
 export declare const UPLOAD_DIR = ".dsh-uploads";
 export { DEFAULT_MAX_UPLOAD_BYTES };
 /** The live client-role relay client, if one was built. MS-5: the wiring no
@@ -51,21 +46,8 @@ export declare function getRelayPool(): RelayPool | undefined;
 export declare function getPeerEngine(): PeerEngine | undefined;
 /** The live bridge registry, if a plugin row is currently applied. */
 export declare function getBridgeRegistry(): BridgeRegistry | undefined;
-/** Host half config. Every field below arrives through the loader as a
- * volatile live reference — a `{ get() }` wrapper over the stored value, not
- * the value itself (src/config.ts explains why every field is volatile) — so
- * the types name the value each field RESOLVES to, and every read goes
- * through `unwrapVolatile` at use time (this file's route handlers) or
- * through `resolveConfig`, which unwraps per field (T17b). */
 export interface MobileNavConfig {
-    /** Which parts of the plugin run in this DSH process. `'host'` — the
-     * default, and the fallback for any value that is not exactly `'client'` —
-     * additionally loads the gateway and push sub-plugins; `'client'` mounts
-     * only the three host routes, for setups where another DSH process owns
-     * the channel. Volatile: resolved per use, never snapshotted. */
     role?: unknown;
-    /** Max upload body in bytes; larger bodies get 413. Default {@link DEFAULT_MAX_UPLOAD_BYTES}.
-     * Volatile: re-read per request through `unwrapVolatile`. */
     maxUploadBytes?: unknown;
     /** Fold each turn's process at every viewport width, not just below the
      * phone breakpoint. Default false (phone-only). A browser can still opt

@@ -18,7 +18,6 @@
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 
-/** The two binaries the wizard downloads and runs. */
 export type IngressBinary = 'caddy' | 'cloudflared'
 
 /**
@@ -40,7 +39,6 @@ export type BinaryPlatform =
  */
 export type BinaryArchive = 'tgz' | 'zip' | 'exe' | 'none'
 
-/** This process's platform, mapped into the download points' naming. */
 export function currentPlatform(): BinaryPlatform {
   if (process.platform === 'win32') return { os: 'windows', arch: 'amd64' }
   const arch = process.arch === 'arm64' ? 'arm64' : 'amd64'
@@ -85,69 +83,48 @@ export function binaryUrls(
   return { caddy: caddy.url, caddyArchive: caddy.archive, cloudflared: cloudflared.url, cloudflaredArchive: cloudflared.archive }
 }
 
-/** Official manual-install pages, surfaced by the UI when a download fails. */
 export const MANUAL_INSTALL_LINKS: Readonly<Record<IngressBinary, string>> = {
   caddy: 'https://caddyserver.com/download',
   cloudflared: 'https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/',
 }
 
-/** Everything ingress lives under this one directory of DSH_HOME. */
 export const INGRESS_DIR_NAME = 'zen-remote-ingress'
 
-/** `<DSH_HOME>` as the rest of the plugin resolves it (config.ts's convention). */
 export function dshHomeDefault(env: NodeJS.ProcessEnv = process.env): string {
   return env.DSH_HOME ?? join(homedir(), '.dsh')
 }
 
-/** `<DSH_HOME>/zen-remote-ingress` — Caddyfile, data dir and bin/ sit here. */
 export function ingressDir(dshHome: string): string {
   return join(dshHome, INGRESS_DIR_NAME)
 }
 
-/** `<DSH_HOME>/zen-remote-ingress/bin` — both binaries install here. */
 export function binDir(dshHome: string): string {
   return join(ingressDir(dshHome), 'bin')
 }
 
-/** `<DSH_HOME>/zen-remote-ingress/Caddyfile` — generated, validated, then
- * handed to `caddy run --config`. */
 export function caddyfilePath(dshHome: string): string {
   return join(ingressDir(dshHome), 'Caddyfile')
 }
 
-/** `<DSH_HOME>/zen-remote-ingress/caddy-data` — certificates and the ACME
- * account live here, kept out of the default Caddy home. */
 export function caddyDataDir(dshHome: string): string {
   return join(ingressDir(dshHome), 'caddy-data')
 }
 
-/** The installed file name. Windows cannot spawn an extension-less image,
- * so the `.exe` suffix is part of the install name there. */
 export function binaryFileName(tool: IngressBinary, platform: BinaryPlatform = currentPlatform()): string {
   if (platform.os === 'windows') return tool === 'caddy' ? 'caddy.exe' : 'cloudflared.exe'
   return tool
 }
 
-/** The absolute install path for one binary (where downloadBinary puts it). */
 export function binaryInstallPath(dshHome: string, tool: IngressBinary, platform: BinaryPlatform = currentPlatform()): string {
   return join(binDir(dshHome), binaryFileName(tool, platform))
 }
 
-/** Prebuilt Caddy + `github.com/caddy-dns/cloudflare` release assets hosted
- * on this repository's `caddy-cloudflare` GitHub Release (built by
- * `.github/workflows/caddy-assets.yml`). Unlike `caddyserver.com/api/download`
- * — which compiles on the fly and throttles downloads to ~13 KB/s — these
- * static GitHub Release assets download in seconds and work with mainland
- * China GitHub acceleration mirrors (`gh-proxy.com` / `ghfast.top`). */
 export function caddyPrebuiltDownload(platform: BinaryPlatform): { url: string; archive: BinaryArchive } {
   const base = 'https://github.com/KyoMio/dsh-zen-remote/releases/download/caddy-cloudflare/'
   if (platform.os === 'windows') return { url: `${base}caddy-windows-amd64.exe`, archive: 'exe' }
   return { url: `${base}caddy-${platform.os}-${platform.arch}.tgz`, archive: 'tgz' }
 }
 
-/** Mainland China GitHub release acceleration mirrors, tried first when the
- * host environment is detected as mainland China (or tried as fallbacks if
- * direct GitHub times out). */
 export const GITHUB_MIRROR_PREFIXES = [
   'https://gh-proxy.com/',
   'https://ghfast.top/',
@@ -166,12 +143,6 @@ export interface BinaryDownloadCandidate {
   releaseApiUrl?: string
 }
 
-/** Ordered candidate downloads for one binary and platform:
- * - When `preferCnMirror` is true, GitHub Release URLs through mainland
- *   mirrors come first, followed by direct GitHub Release URL, and finally
- *   (for Caddy) the upstream `caddyserver.com/api/download` fallback.
- * - When `preferCnMirror` is false, direct GitHub Release comes first, then
- *   mainland mirrors, then the upstream build API fallback. */
 export function binaryDownloadCandidates(
   tool: IngressBinary,
   platform: BinaryPlatform = currentPlatform(),

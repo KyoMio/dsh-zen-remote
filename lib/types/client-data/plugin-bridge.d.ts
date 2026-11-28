@@ -20,14 +20,10 @@ export interface PluginBridgeStatusLike {
     localVersion: string;
     serverVersion?: string;
 }
-/** One row of the 诊断区's 插件桥 group: the plugin, its LOCAL version, and
- * the copy key (plus the interpolation value) the locale renders. */
 export interface PluginBridgeStatusView {
     plugin: string;
     localVersion: string;
-    /** The locale key under `settings.bridge.state*`. */
     stateKey: PluginBridgeStateKey;
-    /** The server's version, when the verdict names one (版本不同's copy). */
     serverVersion: string | undefined;
 }
 export type PluginBridgeStateKey = 'settings.bridge.stateBridged' | 'settings.bridge.stateNotOnServer' | 'settings.bridge.stateVersionMismatch' | 'settings.bridge.stateDeclarationMismatch' | 'settings.bridge.stateConsentOff' | 'settings.bridge.stateOffline' | 'settings.bridge.stateServerTooOld';

@@ -51,8 +51,6 @@ export interface AdminGatewaySettingsProps {
   onRefreshRuntime: () => Promise<void>;
 }
 
-// ---------------------------------------------------------------- 区块 1：网关热配置
-
 export function HotConfigForm(props: {
   t: TranslateFn;
   client: ConsoleClient;
@@ -246,8 +244,6 @@ export function HotConfigForm(props: {
     </form>
   );
 }
-
-// ---------------------------------------------------------------- 区块 2：发信服务（SMTP）
 
 function SmtpForm(props: {
   t: TranslateFn;
@@ -587,8 +583,6 @@ function SmtpTestForm(props: {
   );
 }
 
-// ---------------------------------------------------------------- 区块 3：管理接口密钥（Admin API Key）
-
 export function ApiKeySection(props: {
   t: TranslateFn;
   client: ConsoleClient;
@@ -624,7 +618,6 @@ export function ApiKeySection(props: {
       .getAdminSettings()
       .then((next) => onSettingsChanged(next))
       .catch(() => {
-        /* 下次动作补拍 */
       });
   };
 
@@ -717,8 +710,6 @@ export function ApiKeySection(props: {
     </div>
   );
 }
-
-// ---------------------------------------------------------------- 面板壳
 
 function formatTlsDate(iso: string): string {
   const ts = Date.parse(iso);

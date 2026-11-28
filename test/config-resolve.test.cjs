@@ -57,8 +57,6 @@ async function withEnvVar(name, value, fn) {
   }
 }
 
-// --- the four layers -------------------------------------------------------
-
 test('one field set on all four layers resolves env > row > file > default, sources tracked', async () => {
   const { resolveConfig } = await load()
   const row = { port: 4001 }
@@ -92,11 +90,8 @@ test('every resolved field carries a source, and the shape covers all keys', asy
   }
 })
 
-// --- illegal values skip their layer --------------------------------------
-
 test('an illegal row value falls through to the file layer', async () => {
   const { resolveConfig } = await load()
-  // The canonical acceptance example: row port "abc", file port 4000.
   const rescued = resolveConfig({ port: 'abc' }, { port: 4000 }, {})
   assert.equal(rescued.values.port, 4000)
   assert.equal(rescued.sources.port, 'file')
@@ -186,8 +181,6 @@ test('host and vapidSubject must be non-blank; pushEvents must not be empty', as
   assert.equal(resolveConfig({ pushEvents: '' }, {}, {}).values.pushEvents, 'agent/turn-stopping')
 })
 
-// --- booleans --------------------------------------------------------------
-
 test('boolean fields read true/false plus the historic 1/"1"/0/"0" from row and file', async () => {
   const { resolveConfig } = await load()
   for (const [raw, expected] of [[true, true], [false, false], [1, true], ['1', true], [0, false], ['0', false]]) {
@@ -201,8 +194,6 @@ test('boolean fields read true/false plus the historic 1/"1"/0/"0" from row and 
   assert.equal(resolveConfig({ autoShareNewSessions: 'false' }, {}, {}).values.autoShareNewSessions, false, 'the string "false" is not a boolean')
   assert.equal(resolveConfig({}, {}, {}).values.pushTool, true, 'pushTool defaults to on')
 })
-
-// --- pluginBridgeConsent (PB-1) ----------------------------------------------
 
 test('pluginBridgeConsent: default {}, a legal name→boolean map passes through row and file', async () => {
   const { resolveConfig } = await load()
@@ -311,8 +302,6 @@ test('pushEnabled defaults on and only DSH_PUSH_ENABLED=0 turns it off; pushSess
   assert.equal(resolveConfig({}, { pushSessionName: 'yes' }, {}).values.pushSessionName, false, 'the string "yes" is not a boolean')
 })
 
-// --- normalization ---------------------------------------------------------
-
 test('trustedProxies normalizes an array into a comma-separated string', async () => {
   const { resolveConfig } = await load()
   const array = resolveConfig({ trustedProxies: ['10.0.0.1', '10.0.0.2'] }, {}, {})
@@ -417,8 +406,6 @@ test('Config stays permissive: junk-typed row fields parse through for resolveCo
   assert.ok(!empty.includes('3088') && !empty.includes('48') && !empty.includes('15000'))
 })
 
-// --- readFileConfig --------------------------------------------------------
-
 test('readFileConfig: missing file, bad JSON, null and array roots all yield {}', async () => {
   const { readFileConfig } = await load()
   await withTempHome(async (env) => {
@@ -433,8 +420,6 @@ test('readFileConfig: missing file, bad JSON, null and array roots all yield {}'
     assert.deepEqual(readFileConfig(env), { port: 4002 })
   })
 })
-
-// --- the loader schema -----------------------------------------------------
 
 test('Config parses a fully populated row and leaves an empty row free of defaults', async () => {
   const { Config } = await load()
@@ -479,8 +464,6 @@ test('Config parses a fully populated row and leaves an empty row free of defaul
   }
 })
 
-// --- T17: all-volatile schema ----------------------------------------------
-
 test('every Config field carries the volatile marker; deviceToken keeps its secret role', async () => {
   const { Config, DEFAULTS } = await load()
   // The settings surface exists ONLY for volatile fields (dsh-settings'
@@ -514,15 +497,12 @@ test('a fully populated Config row resolves with EVERY source = row (T17)', asyn
   for (const key of Object.keys(DEFAULTS)) {
     assert.equal(resolved.sources[key], 'row', `${key} must come from the row layer`)
   }
-  // Spot-check the unwrapped values ride through.
   assert.equal(resolved.values.role, 'client')
   assert.equal(resolved.values.port, 4000)
   assert.equal(resolved.values.trustedProxies, '10.0.0.1')
   assert.equal(resolved.values.pushSummary, true)
   assert.equal(resolved.values.serverName, 'phone')
 })
-
-// --- PG-2: maxServers (merged from config.test.cjs) -------------------------
 
 test('maxServers: default 8, sources tracked through all four layers', async () => {
   const { resolveConfig, DEFAULTS } = await load()

@@ -1,29 +1,3 @@
-/**
- * Sub-client backend routes (T16): pairing claim and connection status for a
- * DSH process running `role: 'client'` — this machine's settings page is the
- * ONLY browser surface that talks to them, same-origin like the host's admin
- * routes (T14). The claim route forwards the pairing code to the SERVER's
- * gateway (`<serverUrl>/lan-gate/pair/claim-desktop`) and hands the returned
- * token straight back to the browser, which writes it into the row's
- * `deviceToken` secret field; this process itself never persists or logs the
- * token — it only ever puts it into an Authorization header for the status
- * probe. The status route reads `serverUrl` / `deviceToken` from the plugin
- * ROW PER REQUEST (both are volatile `{ get() }`-wrapped fields, so the row
- * object `apply()` received is the only live source) and probes the server's
- * relay ping, reporting one of the five connection states.
- *
- * Same walls as the admin routes, in the same order: `admit` first (webServer
- * routes skip DSH's /api authentication), then for the POST also the
- * same-origin gate and a 16 KiB JSON-object body cap. Built by a factory so
- * the tests drive it over a real socket with a mock server gateway.
- *
- * T41b adds the plain-HTTP relay under `client/http/<route>`: the GETs the
- * browser fetch wrapper intercepted (`/api/changes.summary` / `changes.diff`
- * naming a virtual session id) are re-issued here through the relay client's
- * `http()` with the original id restored, and the upstream status,
- * content type and body travel back verbatim.
- */
-
 import { randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
@@ -58,17 +32,12 @@ import type { RelayPool, RelayPoolEntryView } from './relay-pool.js'
 import { resolveDshVersion } from './relay-server.js'
 import { fromVirtual } from './virtual-id.js'
 
-/** Prefix all client routes live under (one webServer prefix registration). */
 export const CLIENT_ROUTE_PREFIX = '/_dsh/zen-remote/client'
 
-/** POST `{serverUrl, code, name}`: redeem a desktop pairing code. */
 export const CLIENT_CLAIM_ROUTE = `${CLIENT_ROUTE_PREFIX}/claim`
 
-/** GET: the current connection state (never carries the token). */
 export const CLIENT_STATUS_ROUTE = `${CLIENT_ROUTE_PREFIX}/status`
 
-/** POST: one immediate reconnect attempt (T43, the settings page's 立即重连);
- * answered 409 unless the relay client is currently `offline`. */
 export const CLIENT_RECONNECT_ROUTE = `${CLIENT_ROUTE_PREFIX}/reconnect`
 
 /** POST: the browser's NETWORK-RESTORED hint.
@@ -91,12 +60,6 @@ export const CLIENT_RECONNECT_ROUTE = `${CLIENT_ROUTE_PREFIX}/reconnect`
  * `networkRestored` is the same controlled path the settings button uses. */
 export const CLIENT_NETWORK_HINT_ROUTE = `${CLIENT_ROUTE_PREFIX}/network-hint`
 
-/** GET: the remote-session status the T34 client parts render from (T34) —
- * the relay's serving state, the interface-compatibility verdict, the
- * handshake's server name, and the closed-session map. The prefix is
- * registered on BOTH roles (T34-fix): a host — no relay client wired —
- * answers the empty `{state:'unpaired', versionMismatch:false, serverName:'',
- * closed:{}}` conclusion. It carries no token and no server address. */
 export const CLIENT_REMOTE_STATUS_ROUTE = `${CLIENT_ROUTE_PREFIX}/remote-status`
 
 /** GET: the redacted diagnostic report (CU-3, SPEC 方案 C) — `_meta`,
@@ -108,23 +71,10 @@ export const CLIENT_REMOTE_STATUS_ROUTE = `${CLIENT_ROUTE_PREFIX}/remote-status`
  * to fetch this machine's report for its own device table either. */
 export const CLIENT_DEBUG_REPORT_ROUTE = `${CLIENT_ROUTE_PREFIX}/debug-report`
 
-/** POST `{sessionId: <虚拟 id>}`: close one remote session from THIS machine
- * (T34) — the backend forwards the ORIGINAL id through the relay's
- * `POST relay/v1/unshare`, so the server closes it with reason `'client'`. */
 export const CLIENT_UNSHARE_ROUTE = `${CLIENT_ROUTE_PREFIX}/unshare`
 
-/** POST `{sessionId: string | null}`: the browser's report of which session
- * the host UI currently has open (T62) — the intercept layer runs in this
- * backend process and cannot read the browser's localStorage itself. `null`
- * means a readable signal says nothing is open; the sink stores the value
- * and re-judges the mergers immediately. */
 export const CLIENT_CURRENT_SESSION_ROUTE = `${CLIENT_ROUTE_PREFIX}/current-session`
 
-/** POST `{entryId?: string, all?: boolean}` (MS-5): remove one paired server
- * by its entry id, or every paired server at once (`all: true`). The paired
- * list lives in `zen-remote-state.json`; this route goes through the pool so
- * the live clients stop with their records. Pool-mode only — a mount without
- * a pool has no paired list to edit and answers the unknown-path 404. */
 export const CLIENT_UNPAIR_ROUTE = `${CLIENT_ROUTE_PREFIX}/unpair`
 
 /** Prefix of the peer-role management routes (PG-9). All of them sit behind
@@ -135,32 +85,18 @@ export const CLIENT_UNPAIR_ROUTE = `${CLIENT_ROUTE_PREFIX}/unpair`
  * key material (`privateKeyHex`, the invite's `joinKey`). */
 export const CLIENT_PEER_PREFIX = `${CLIENT_ROUTE_PREFIX}/peer`
 
-/** GET: the peer engine's snapshot — this machine's node id, the gateway
- * admission state, the joined network's id + HTTP origin, the announced
- * device cap and one row per network device with its view path
- * (`lan` / `p2p` / `relay` / `mismatch` / `offline`). */
 export const CLIENT_PEER_STATUS_ROUTE = `${CLIENT_PEER_PREFIX}/status`
 
-/** POST `{inviteUri}`: join a network by pasting its `zr-net(s)://…` invite.
- * The engine's refusal keeps its code as a 400. */
 export const CLIENT_PEER_JOIN_ROUTE = `${CLIENT_PEER_PREFIX}/join`
 
-/** POST `{}`: leave the current network (unmount everything, close the WS,
- * clear the persisted membership). */
 export const CLIENT_PEER_LEAVE_ROUTE = `${CLIENT_PEER_PREFIX}/leave`
 
-/** POST `{nodeId, mounted}`: mount or ignore one network device's shared
- * sessions (forwards to `peerEngine.setNodeDisabled(nodeId, !mounted)`). */
 export const CLIENT_PEER_TOGGLE_MOUNT_ROUTE = `${CLIENT_PEER_PREFIX}/toggle-mount`
 
-/** POST `{nodeId}`: explicit local confirmation to trust a peer's NEW public
- * key after a `mismatch` verdict (`peerEngine.trustPeer`). */
 export const CLIENT_PEER_TRUST_ROUTE = `${CLIENT_PEER_PREFIX}/trust`
 
-/** POST `{}`: re-run the UDP hole-punch for every eligible device. */
 export const CLIENT_PEER_REPROBE_ROUTE = `${CLIENT_PEER_PREFIX}/reprobe`
 
-/** POST `{}`: dismiss the persisted post-admission gateway revocation banner. */
 export const CLIENT_PEER_DISMISS_REVOKED_ROUTE = `${CLIENT_PEER_PREFIX}/dismiss-revoked`
 
 /** Longest `sessionId` the current-session route accepts (T62): real ids —
@@ -168,48 +104,25 @@ export const CLIENT_PEER_DISMISS_REVOKED_ROUTE = `${CLIENT_PEER_PREFIX}/dismiss-
  * shorter; the cap bounds garbage, not reality. */
 const MAX_CURRENT_SESSION_ID = 512
 
-/** Prefix of the plain-HTTP relay routes (T41b):
- * `GET ${CLIENT_HTTP_ROUTE_PREFIX}<route>?<query>` relays one intercepted
- * `/api/<route>` call (the fetch wrapper's rewrites land here) to the
- * server, with the virtual session id swapped back to the original. */
 export const CLIENT_HTTP_ROUTE_PREFIX = `${CLIENT_ROUTE_PREFIX}/http/`
 
-/** Longest wait for one pairing round-trip to the server's gateway. */
 const CLAIM_TIMEOUT_MS = 10_000
 
-/** Longest wait for one connection probe. */
 const PROBE_TIMEOUT_MS = 5_000
 
-/** Inbound claim body cap — the settings form sends a few hundred bytes. */
 const MAX_BODY_BYTES = 16 * 1024
 
-/** The fetch face this module needs; injectable for tests. */
 export type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>
 
 export interface ClientHandlerOptions {
-  /** The connection service's admit, injected by apply(); tests fake it. */
   admit: (req: IncomingMessage) => AdminAdmission
   /** The plugin ROW as apply() received it — `serverUrl` / `deviceToken` are
    * volatile, so they must be read through this at request time, never
    * snapshotted at registration. */
   getRowConfig: () => unknown
-  /** Outbound fetch, defaulting to the global one. */
   fetchImpl?: FetchLike
-  /** Longest wait (ms) for one connection probe or live handshake; defaults to
-   * {@link PROBE_TIMEOUT_MS} (5000). Tests inject a small value. */
   probeTimeoutMs?: number
-  /** Upload-redirect service probe (RD-6): lazily reflects `connection` /
-   * `fileUploads` from a context that already resolved, plus whether the
-   * fetch-route inject callback ever fired. Answers WHY the upload
-   * redirection is absent on compositions where one of the two services
-   * never becomes available (cordis keeps such injects silently PENDING). */
   getServiceProbe?: () => Record<string, unknown>
-  /** The live relay client (T23a), once apply() built one. When it has LEFT
-   * its initial `unpaired` state — a connection attempt ran — the status
-   * route reports ITS verdict (state + handshake server name) and skips the
-   * ping probe; the probe below stays as the fallback for a client that
-   * never connected, so the settings page still gets a fresh answer while
-   * the startup `connect()` is still unpaired. */
   getRelayClient?: () => RelayClient | undefined
   /** MS-5 POOL mode: the multi-server relay pool. When present it REPLACES
    * the row-driven single-client facts everywhere: the paired list (not the
@@ -220,62 +133,17 @@ export interface ClientHandlerOptions {
    * rendering). The single-`getRelayClient` form above stays exactly as it
    * was for the old wiring and the tests. */
   pool?: RelayPool
-  /** MS-5: the PB-2 bridge verdict for ONE pool entry, computed PER CALL off
-   * that entry's own handshake table and connection state — per-server
-   * isolation for the status / remote-status bodies. Undefined (old tests,
-   * the unwired host mount): every per-server `pluginBridge` / per-server
-   * `bridgedPlugins` list reads `[]`. */
   getPluginBridgeStatusForServer?: (serverId: string | undefined, client: RelayClient) => BridgeStatus[]
-  /** The typert interception's diagnostics (T23b-1), read live per request.
-   * Shapes, counters and failure codes only — never a token. Undefined when
-   * this composition never even attempted an install (no typertGateway). */
   getIntercept?: () => InterceptDiagnostics | undefined
-  /** The exact-fetch-route interception's diagnostics (T51), read live per
-   * request: the local upload route's remote-forwarding install state and
-   * its refusal counters. Undefined when this composition never attempted
-   * one (no connection service, or no fileUploads service to inject). */
   getFetchRouteIntercept?: () => FetchRouteInterceptDiagnostics | undefined
-  /** The plugin-route interception's diagnostics (PB-4), read live per
-   * request: the local webServer `match` wrap that forwards bridged-plugin
-   * requests for remote sessions. Undefined when this composition never
-   * attempted one (a host role, or no webServer). */
   getPluginRouteIntercept?: () => PluginRouteInterceptDiagnostics | undefined
-  /** The plugin bridge's live verdict (PB-2), computed PER CALL off the local
-   * registry, the last handshake's `plugins` table and the connection state —
-   * never a stored conclusion. Wired only by the CLIENT role's mount; absent
-   * (the host mount, old tests) both routes answer the empty shape: status's
-   * `pluginBridge: []` and remote-status's `bridgedPlugins: []`. */
   getPluginBridgeStatus?: () => BridgeStatus[]
-  /** Serve ONLY the remote-status route (T41a-fix2, the host role's mount):
-   * every other route under the prefix answers the same 404 an unknown path
-   * would. The claim / status / reconnect / unshare routes exist for a
-   * CLIENT — a host carries no relay client and no pairing surface, so
-   * answering them (even with their empty conclusions) is exposure without
-   * a user. The remote-status route stays: the T34 client parts poll it on
-   * whatever role this process runs. */
   remoteStatusOnly?: boolean
-  /** T62: the sink for the browser's current-session reports — stores the
-   * latest value (memory, last write wins across windows) and makes the
-   * intercept re-judge at once. Wired only on the CLIENT mount; the HOST
-   * mount's remoteStatusOnly wall 404s the route before this matters, and
-   * a client handler WITHOUT the sink answers the same 404 (no sink, no
-   * route). */
   onCurrentSession?: (read: CurrentSessionRead, reportedLang?: 'zh' | 'en') => void
-  /** Language for route error messages (`'zh'` default, `'en'` English). */
   lang?: 'zh' | 'en' | (() => 'zh' | 'en') | undefined
-  /** CU-3, the debug-report route's inputs — all optional; the route answers
-   * its 404-shaped refusal without them (an unwired composition must not
-   * pretend to have diagnostics). Wired on BOTH role mounts.
-   *
-   * The log ring's snapshot (CU-1), oldest first. */
   getLogSnapshot?: () => readonly LogRingEntry[]
-  /** The gateway child's summary plate (HOST mount only): liveness, port,
-   * device and share counts — counts, never tokens. May be async (it probes
-   * the gateway's own status). */
   getGatewaySummary?: () => Record<string, unknown> | Promise<Record<string, unknown>>
-  /** The profile context's display name, when the composition has one. */
   getProfileName?: () => string | undefined
-  /** This package's own version, read at module load in src/index.ts. */
   getPluginVersion?: () => string
   /** PG-2: the live pairing cap (`resolveConfig`'s `maxServers`), read PER
    * REQUEST — the field is volatile and deliberately not a restart field, so
@@ -287,30 +155,13 @@ export interface ClientHandlerOptions {
    * mount without a pool, or a pool predating the getter (test stubs).
    * Missing answers the historic constant 8. */
   getMaxServers?: () => number
-  /** PG-9: the live peer-role engine, read PER REQUEST (undefined on a
-   * non-peer composition — every peer route then answers 503
-   * `peer-unavailable`). Wired only by the connects-role mount. */
   getPeerEngine?: () => PeerEngine | undefined
-  /** PS-2: sanitized identity load error (`'state-file-unreadable'`) when a
-   * peer row failed to read or chmod `zen-remote-state.json` at apply time. */
   getPeerIdentityError?: () => string | undefined
-  /** PG-9: the joined network's HTTP origin for the peer status body, read
-   * PER REQUEST off the state file's `peerNetwork` block (absent when not
-   * joined). Address-shaped, never a secret. */
   getPeerNetworkOrigin?: () => string | undefined
 }
 
 export type ClientHandler = (req: IncomingMessage, res: ServerResponse) => Promise<void>
 
-/**
- * One refusal this module raises on purpose, carrying the status and code the
- * browser should see.
- *
- * Fields are assigned in the body rather than declared as constructor
- * parameter properties: check scripts import these modules through Node's
- * strip-only type stripping, which rejects that syntax (same reason as
- * UploadError in index.ts and AdminError in admin-routes.ts).
- */
 class ClientRouteError extends Error {
   readonly status: number
   readonly code: string
@@ -403,8 +254,6 @@ function respondRelayFailure(res: ServerResponse, error: unknown): void {
   responseJson(res, 502, { ok: false, error: { code: 'internal' } })
 }
 
-/** One probe of the server's relay ping with the row's token. Only the
- * Authorization header ever sees the token. */
 async function probe(fetchImpl: FetchLike, serverUrl: string, token: string, timeoutMs = PROBE_TIMEOUT_MS): Promise<ProbeState> {
   let response: Response
   try {
@@ -430,9 +279,6 @@ async function probe(fetchImpl: FetchLike, serverUrl: string, token: string, tim
   return classifyProbe({ kind: 'response', status: response.status, body })
 }
 
-/** Relay one classified claim outcome to the browser. The success envelope
- * additionally echoes the NORMALIZED address — the exact string this route
- * validated, so the browser writes back what the backend approved. */
 function respondClaim(res: ServerResponse, outcome: ClaimOutcome, serverUrl: string): void {
   if (outcome.ok) {
     responseJson(res, 200, { ...outcome, serverUrl })
@@ -461,16 +307,6 @@ function probeStateOfRelayError(error: unknown): ProbeState | 'unpaired' | 'inco
   return 'unexpected'
 }
 
-/**
- * The online status body (T59): the handshake facts plus the device's own
- * name — the SERVER's record of this device (T59), which the settings page
- * follows into the row while the user is not mid-edit. Absent from an older
- * relay client (no handshake field) and then the body carries it as '' —
- * the settings page treats empty as "nothing to follow". While a
- * locally-pushed rename is queued or in flight the name is FORCED empty
- * (T59-fix): the answer could predate the push, and a page that followed it
- * would bounce the user's fresh save back to the old name.
- */
 function deviceStatusBody(state: string, info: { serverName: string, deviceName?: string }, serverUrl: string, deviceNameSyncing: boolean): Record<string, unknown> {
   return {
     state,
@@ -522,16 +358,6 @@ function remoteStatusStateOf(relay: RelayClient | undefined): 'online' | 'offlin
   }
 }
 
-/**
- * The diagnostics decorator shared by the single-client and pool status
- * bodies (CU-3's extraction, extended by MS-5): every interception getter is
- * read live per call, and the compat verdict rides whenever there is
- * something to report — from `compatRelay`'s last handshake (the single
- * client, or in pool mode the FIRST entry's client) or from the interceptor's
- * incompatible-call ring. `pluginBridgeOverride` replaces the single-client
- * verdict source in pool mode (the first entry's per-server verdicts, keeping
- * the top-level field's shape).
- */
 function diagnosticsDecorator(
   options: ClientHandlerOptions,
   compatRelay: RelayClient | undefined,
@@ -551,9 +377,6 @@ function diagnosticsDecorator(
         }
       : undefined
   return (body: Record<string, unknown>): Record<string, unknown> => {
-    // PB-2: the per-plugin bridge verdict rides EVERY status answer —
-    // the settings surface explains a not-bridged plugin whatever the
-    // connection state (unpaired reads all-offline, the honest verdict).
     let next: Record<string, unknown> = { ...body, pluginBridge: pluginBridgeOverride ?? options.getPluginBridgeStatus?.() ?? [] }
     if (intercept !== undefined) next = { ...next, intercept }
     if (fetchRouteIntercept !== undefined) next = { ...next, fetchRouteIntercept }
@@ -563,13 +386,6 @@ function diagnosticsDecorator(
   }
 }
 
-/**
- * One pool entry's per-server status row (MS-5): the live client facts and
- * the entry's own identity — NEVER the token, which the route never even
- * sees (it lives in the state file, behind the pool). `compat` appears only
- * once that client has a handshake verdict to report; `pluginBridge` comes
- * from the per-server verdict getter ([] unwired).
- */
 function poolServerStatus(entry: RelayPoolEntryView, options: ClientHandlerOptions): Record<string, unknown> {
   const client = entry.client
   const body: Record<string, unknown> = {
@@ -604,15 +420,6 @@ function effectiveMaxServers(pool: RelayPool | undefined, options: ClientHandler
   return options.getMaxServers?.() ?? MAX_PAIRED_SERVERS
 }
 
-/**
- * The POOL status body (MS-5): the paired list is the truth — the row's
- * serverUrl/deviceToken are never consulted. The top level keeps the FIRST
- * entry's compatibility fields (the old single-server page keeps rendering)
- * and every entry reports as one `servers` row; `maxServers` names the
- * EFFECTIVE cap — the pool's own synthesis (PG-2-fix), the same number
- * `pool.pair()` enforces. An empty pool answers `unpaired` — the honest
- * "nothing paired".
- */
 async function poolStatusBodyOf(options: ClientHandlerOptions): Promise<Record<string, unknown>> {
   const pool = options.pool as RelayPool
   const entries = pool.entries()
@@ -637,39 +444,12 @@ async function poolStatusBodyOf(options: ClientHandlerOptions): Promise<Record<s
   return withDiagnostics({ ...body, maxServers, servers })
 }
 
-/**
- * One network device's view path (PG-9): the engine's internal state/path
- * words mapped onto the four the settings page renders. A local TOFU
- * mismatch is `mismatch`; a user-disabled device has no sessions to speak
- * of, so it reads `offline`; an eligible device whose UDP/relay path is not
- * up yet also reads `offline` (honest — nothing flows).
- */
 function peerViewPath(state: PeerMemberState, path: PeerMemberPath): 'lan' | 'p2p' | 'relay' | 'mismatch' | 'offline' {
   if (state === 'identity-mismatch') return 'mismatch'
   if (state === 'disabled') return 'offline'
   if (path === 'lan' || path === 'p2p' || path === 'relay') return path
   return 'offline'
 }
-
-/**
- * The peer status body (PG-9): the engine snapshot plus the joined
- * network's HTTP origin, with every peer row cut down to the five fields
- * the settings page renders — no engine-internal state word, and NEVER key
- * material (the invite's `joinKey` and the identity's `privateKeyHex` live
- * in the state file and never pass through here). `configured` is the
- * engine's own answer: a network id means this machine has joined something.
- *
- * PC-11a adds the mount-capacity facts next to the raw `maxPeers` (which
- * keeps its network-total meaning, this node included): `maxServers` reads
- * the SAME synthesis client/status reports ({@link effectiveMaxServers} —
- * the pool's own answer, never a route-local `maxPeers - 1` re-derivation
- * that would paper over a local explicit cap), `mountedCount` counts the
- * engine's own mounted flags — this machine's actual mounts, not the
- * discovered-online rows and not the network's occupied seats — and
- * `limitReached` compares the two (an over-cap stock after a downscale
- * stays visible as `true`; the mounts themselves are never evicted).
- */
-// --- PS-3a: simplified sync-readiness counts ---------------------------------
 
 /**
  * The peer/status body's `sync` object (PS-3a): five non-negative integer
@@ -748,33 +528,11 @@ function peerStatusBodyOf(engine: PeerEngine, options: ClientHandlerOptions): Re
   }
 }
 
-/**
- * The status route's body, computed exactly as the CLIENT_STATUS_ROUTE
- * branch always has — extracted (CU-3) so the debug-report route can embed
- * the same diagnostics aggregation without a second implementation. All
- * reads are live per call: volatile row fields, the interception getters,
- * the relay client's current state. May await one bounded probe or connect
- * (never longer than the probe timeout). In pool mode the paired list is
- * the truth instead ({@link poolStatusBodyOf}); the row is not consulted.
- */
 async function statusBodyOf(options: ClientHandlerOptions): Promise<Record<string, unknown>> {
   const fetchImpl: FetchLike = options.fetchImpl ?? ((url, init) => fetch(url, init))
   if (options.pool !== undefined) return poolStatusBodyOf(options)
-  // The typert interception's view (T23b-1) rides on EVERY status
-  // answer, whatever the connection state — the settings surface needs
-  // it to explain a refused install even while unpaired. The interface
-  // compat verdict (T42) appears once there is something to report: a
-  // stored comparison from the relay client's last handshake, or any
-  // incompatible call the interceptor recorded. Absent otherwise —
-  // nothing to show, and the settings block presence-gates on exactly
-  // that.
   const compatRelay = options.getRelayClient?.()
   const withDiagnostics = diagnosticsDecorator(options, compatRelay)
-  // The ROW decides its own two shapes first, per request (both fields
-  // are volatile { get() } wrappers — only the row object apply()
-  // received is a live source): without both credentials nothing is
-  // paired, and a stored address that no longer normalizes must never
-  // see the token (T16-fix).
   const row = options.getRowConfig()
   const record = row !== null && typeof row === 'object' && !Array.isArray(row) ? row as Record<string, unknown> : {}
   const serverUrl = stringOrEmpty(unwrapVolatile(record.serverUrl)).trim()
@@ -788,16 +546,9 @@ async function statusBodyOf(options: ClientHandlerOptions): Promise<Record<strin
   }
   const relay = options.getRelayClient?.()
   if (relay === undefined) {
-    // T16 shape: no relay client wired — the ping probe is the answer.
     const state = await probe(fetchImpl, normalized.url, token, options.probeTimeoutMs)
     return withDiagnostics({ state, serverUrl: normalized.url })
   }
-  // The cached verdict is trusted only over the EXACT credentials the
-  // handshake earned it with: an online state whose digest no longer
-  // matches the row (address edited, re-pair) is an answer about a
-  // DIFFERENT server and falls through to a live connect instead
-  // (T23a-fix). The token never enters this body — the digest is a
-  // one-way sha256 prefix computed on both sides.
   if (
     relay.state === 'online' &&
     relay.handshakeInfo !== undefined &&
@@ -806,13 +557,6 @@ async function statusBodyOf(options: ClientHandlerOptions): Promise<Record<strin
   ) {
     return withDiagnostics(deviceStatusBody(relay.state, relay.handshakeInfo, normalized.url, relay.deviceNameSyncing))
   }
-  // Everything else — never connected, offline, connecting, revoked,
-  // stale credentials — gets ONE live connect bounded by the probe
-  // timeout; its FRESH result is the answer, never the possibly stale
-  // cached state. A failed attempt additionally carries the relay
-  // client's reconnect machinery readout (T43): when the next
-  // automatic retry fires and which code failed last — both free of
-  // credential material by contract.
   try {
     const info = await withProbeTimeout(relay.connect(), options.probeTimeoutMs)
     return withDiagnostics(deviceStatusBody('online', info, normalized.url, relay.deviceNameSyncing))
@@ -969,7 +713,6 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
   const mismatchMessage = (): string =>
     resolveLang() === 'en' ? 'This remote session belongs to another server' : '此远程会话属于其他主服务端'
   return async (req, res) => {
-    // Wall 1: DSH's own admission, relaying its refusal verbatim.
     const admission = options.admit(req)
     if ('rejection' in admission) {
       responseJson(res, admission.rejection, {
@@ -996,10 +739,6 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         })
         return
       }
-      // The host mount's least-exposure wall (T41a-fix2): remote-status and
-      // the debug report (CU-3, both roles answer their own) exist here,
-      // and both sit BEHIND the admission wall like every other route. The
-      // shape of the refusal matches the unknown-path fallthrough.
       if (options.remoteStatusOnly === true && route !== CLIENT_REMOTE_STATUS_ROUTE && route !== CLIENT_DEBUG_REPORT_ROUTE) {
         responseJson(res, 404, { ok: false, error: { code: 'not-found', message: 'Unknown client route' } })
         return
@@ -1023,19 +762,6 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           responseJson(res, 400, { ok: false, code: normalized.reason })
           return
         }
-        // MS-5 pool mode: the pairing cap is judged BEFORE the round-trip —
-        // a refusal the user can fix locally (remove a server, or re-enter
-        // an already-paired address) must not spend a claim code on the
-        // wire. The cap is the POOL's effective cap ({@link
-        // effectiveMaxServers}, PG-2-fix): the same `pool.maxServers()`
-        // synthesis — gateway cap folded in — that `pool.pair()` enforces,
-        // so the pre-check can never disagree with the actual pairing. An
-        // address that is ALREADY paired is always allowed through:
-        // re-pairing it just refreshes the token in place, at the cap too.
-        // The pool stays the single writer afterwards: the gateway's
-        // token goes straight into `zen-remote-state.json` and NEVER reaches
-        // the browser — this response carries only the entry id and the
-        // address echo.
         const pool = options.pool
         if (pool !== undefined) {
           const known = pool.entries().some((entry) => entry.serverUrl === normalized.url)
@@ -1107,10 +833,6 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         return
       }
       if (route === CLIENT_UNPAIR_ROUTE) {
-        // MS-5: remove one paired server or all of them. Pool-mode only —
-        // a mount without a pool has no paired list to edit (the old
-        // single-server pairing lived in the ROW, which the browser writes
-        // directly), and answers the same 404 an unknown path would.
         const pool = options.pool
         if (pool === undefined) {
           responseJson(res, 404, { ok: false, error: { code: 'not-found', message: 'Unknown client route' } })
@@ -1152,8 +874,6 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         return
       }
       if (route === CLIENT_DEBUG_REPORT_ROUTE) {
-        // Unwired composition (no log ring handed over): the same shape an
-        // unknown path gets — an old host must not pretend to have a report.
         const logs = options.getLogSnapshot?.()
         if (logs === undefined) {
           responseJson(res, 404, { ok: false, error: { code: 'not-found', message: 'Unknown client route' } })
@@ -1164,11 +884,6 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           responseJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: 'Use GET' } })
           return
         }
-        // The picked config summary (CU-2's construction layer): field by
-        // NAME, never a spread — deviceToken and the other secret row fields
-        // are structurally absent; the assembler's deep redactor is the
-        // second layer behind this. serverUrl travels to the assembler raw
-        // and comes out as a shape (scheme + address class + port).
         const row = options.getRowConfig()
         const record = row !== null && typeof row === 'object' && !Array.isArray(row) ? row as Record<string, unknown> : {}
         const values = resolveConfig(record, readFileConfig(), process.env).values
@@ -1225,10 +940,6 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           return
         }
         const relay = options.getRelayClient?.()
-        // MS-5 pool mode: an optional { entryId } names ONE server — the
-        // same offline-only, 409-on-conflict contract the single client's
-        // button has, per entry; without it every OFFLINE server gets one
-        // attempt (an online server is not "reconnected", it is fine).
         const pool = options.pool
         if (pool !== undefined) {
           const body = await readJsonBody(req)
@@ -1250,22 +961,14 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           responseJson(res, 200, { ok: true })
           return
         }
-        // No relay client (a composition that never built one): there is
-        // nothing to reconnect, and the probe-shaped status route is the
-        // only connection surface this deployment has.
         if (relay === undefined) {
           responseJson(res, 503, { ok: false, error: { code: 'unavailable', message: 'No relay client is running' } })
           return
         }
-        // The button is only clickable while offline; anything else is a
-        // conflict with the state the page just rendered.
         if (relay.state !== 'offline' || !relay.reconnect()) {
           responseJson(res, 409, { ok: false, error: { code: 'not-offline', message: 'The client is not offline' } })
           return
         }
-        // Fired, not awaited: the attempt runs on the relay client (bounded
-        // by its own request timeout), the state lands there either way, and
-        // the page's status refresh reports the outcome.
         responseJson(res, 200, { ok: true })
         return
       }
@@ -1283,10 +986,6 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           return
         }
         const relay = options.getRelayClient?.()
-        // MS-5 pool mode: the same QUESTION per server — one authenticated
-        // ping sweep over the offline clients, the reachable ones get the
-        // controlled `networkRestored()` (probe-first, no storm, offline
-        // only — the pool method enforces the same rules per client).
         const pool = options.pool
         if (pool !== undefined) {
           const outcome = await pool.probeAndRestoreAll()
@@ -1297,14 +996,8 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           responseJson(res, 503, { ok: false, error: { code: 'unavailable', message: 'No relay client is running' } })
           return
         }
-        // a hint is a QUESTION, not a verdict.
-        // `probeHealth` is one authenticated GET /ping: it proves the HOST is
-        // reachable with the current token — nothing about the long streams.
-        // Only a reachable host earns the controlled reconnect, and
-        // `networkRestored()` is what enforces "offline only" + the 3s gap.
         const reachable = await relay.probeHealth()
         if (!reachable) {
-          // Honest answer: the network may be back, the HOST is not.
           responseJson(res, 200, { ok: true, reachable: false, reconnected: false })
           return
         }
@@ -1318,18 +1011,6 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           responseJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: 'Use GET' } })
           return
         }
-        // T34: the T34 client parts' data source — no token, no server
-        // address, nothing but the serving state, the compat verdict's
-        // difference flag, the display name and the closed-session map.
-        // PB-2 adds `bridgedPlugins`: the names whose bridge verdict is
-        // bridged RIGHT NOW, sorted (the list arrives plugin-sorted, but the
-        // sort is pinned here so the field's shape never depends on the
-        // registry's internal order). The host mount — no verdict source —
-        // answers [].
-        // MS-5 pool mode: the SAME shape per server, under `servers` keyed
-        // by the handshake serverId (an entry that never handshook owns no
-        // virtual ids and is not addressable — skipped). The top level
-        // mirrors the FIRST entry so the old page keeps rendering.
         const pool = options.pool
         const intercept = options.getIntercept?.()
         const bridgedOf = (serverId: string | undefined, client: RelayClient): string[] =>
@@ -1374,9 +1055,6 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         return
       }
       if (route === CLIENT_CURRENT_SESSION_ROUTE) {
-        // No sink wired: a client mount without the intercept half — same
-        // answer an unknown path gets (the host mount never reaches here,
-        // its remoteStatusOnly wall 404s first).
         const sink = options.onCurrentSession
         if (sink === undefined) {
           responseJson(res, 404, { ok: false, error: { code: 'not-found', message: 'Unknown client route' } })
@@ -1473,13 +1151,6 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         return
       }
       if (route.startsWith(CLIENT_HTTP_ROUTE_PREFIX)) {
-        // The plain-HTTP relay (T41b): the browser fetch wrapper sends the
-        // `/api/changes.*` calls it intercepted here. Same first wall as
-        // every client route (admit, above), then the four checks the
-        // interceptor's own routes apply — registered route, exactly one
-        // virtual session id, the relay online, and THAT id belonging to the
-        // connected server — before the query travels with the original id
-        // restored.
         if (method !== 'GET') {
           res.setHeader('Allow', 'GET')
           responseJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: 'Use GET' } })
@@ -1505,9 +1176,6 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           responseJson(res, 400, { ok: false, error: { code: 'not-virtual', message: 'sessionId is not a remote session id' } })
           return
         }
-        // MS-5 pool mode: route by the id's serverId half. A server the pool
-        // does not hold refuses like a foreign one; its client must be the
-        // ONLINE one before the query travels with the original id restored.
         const pool = options.pool
         if (pool !== undefined) {
           const entry = pool.getByServerId(parts.serverId)
@@ -1544,8 +1212,6 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           return
         }
         url.searchParams.set('sessionId', parts.id)
-        // A browser walk-off cancels the round-trip mid-flight; the write
-        // guard in the catch keeps a settled answer from racing the close.
         const hangUp = new AbortController()
         res.once('close', () => {
           if (!res.writableEnded) hangUp.abort()
@@ -1558,12 +1224,6 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         }
         return
       }
-      // PG-9: the peer management routes. The shared walls already ran —
-      // admit at the very top, the via-marker wall before dispatch — so per
-      // route it is method, same-origin (POSTs), body, engine. A mount
-      // without an engine (a plain client or host row) answers 503
-      // `peer-unavailable`: the routes are registered for the whole
-      // connects-role family, but only a peer row has something to manage.
       if (route.startsWith(CLIENT_PEER_PREFIX)) {
         const engine = options.getPeerEngine?.()
         if (engine === undefined) {
@@ -1767,7 +1427,6 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
                       break
                     }
                   } catch {
-                    // HTTPS upgrade probe failed; fall through.
                   }
                   continue
                 }
@@ -1776,7 +1435,6 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
                   break
                 }
               } catch {
-                // Try next transport candidate when permitted.
               }
             }
 
@@ -1954,8 +1612,6 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             responseJson(res, 200, { ok: true })
             return
           }
-          // CLIENT_PEER_REPROBE_ROUTE: fire and answer — the punch rounds
-          // report their own outcome through the status poll.
           engine.reprobePunch()
           responseJson(res, 200, { ok: true })
           return

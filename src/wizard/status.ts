@@ -139,11 +139,6 @@ function portOf(value: unknown): number | null {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 65535 ? value : null
 }
 
-/**
- * Project one probe / verification memory down to its three wire fields.
- * A record without a string `result` is not a memory — it answers null, so
- * a corrupt runtime entry can never render as a half-valid verdict.
- */
 function recordOf(input: WizardRecordInput | null | undefined): WizardStatusRecord | null {
   if (input === null || input === undefined || typeof input !== 'object') return null
   const { result, deviceId, at } = input
@@ -155,7 +150,6 @@ function recordOf(input: WizardRecordInput | null | undefined): WizardStatusReco
   }
 }
 
-/** Project one untrusted-proxy detection down to its two wire fields. */
 function forwardedSourceOf(input: WizardForwardedSourceInput | null | undefined): WizardStatusForwardedSource | null {
   if (input === null || input === undefined || typeof input !== 'object') return null
   const { ip, at } = input

@@ -3,9 +3,7 @@ import { IconDownloadOutlineRegular, IconPanelLeftOutlineRegular } from '@deepse
 import { mainSessionIdOf } from './compat/types.ts'
 import { NS } from './locales.ts'
 
-/** Full props for the sidebar footer action entry. */
 export interface MobileDrawerFooterProps extends PropsRuntime<'sidebar.footer.action'>, PropsLocale<typeof NS> {
-  /** Bound ctx.sessionLogDownload.download() for the current session. */
   downloadSessionLog: (sessionId: string) => void
   /** Bound ctx.layout.toggleSidebar(): the Files sheet closes the drawer. */
   toggleSidebar: () => void

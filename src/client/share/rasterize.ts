@@ -29,10 +29,6 @@
 
 import { BASE_CARD_WIDTH, USER_BUBBLE_MAX_RATIO, USER_BUBBLE_PAD_X, WIDE_SLICE_WIDTH } from './share-constants.ts'
 
-/* ============================================================================
- * PURE PLANNING — no DOM, no React, imports only share-constants.ts
- * ========================================================================== */
-
 /** Per-slice physical pixel budget (iOS canvas hard cap 16.7M minus margin). */
 export const SLICE_PIXEL_BUDGET = 12_000_000
 /** Slice count ceiling; beyond it the head is dropped and the first slice marked. */
@@ -75,11 +71,8 @@ export function slicePixelCount(outWidth: number, outHeight: number, pixelRatio:
   return Math.ceil(outWidth * pixelRatio) * Math.ceil(outHeight * pixelRatio)
 }
 
-/* ---- SVG raster document (pure; the painter only feeds it strings) --------- */
-
 const XHTML_NS = 'http://www.w3.org/1999/xhtml'
 const SVG_NS = 'http://www.w3.org/2000/svg'
-/** XML 1.0 forbids these; DOM text from transcripts can theoretically carry them. */
 const INVALID_XML_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g
 
 /** Physical raster geometry of one slice: svg/foreignObject/canvas all take these. */
@@ -188,8 +181,6 @@ export function ultraSliceWidth(role: 'user' | 'assistant', contentWidth: number
   return { renderWidth, scale: Math.min(1, wideWidth / renderWidth) }
 }
 
-/* ---- slice planning -------------------------------------------------------- */
-
 /** One turn's final geometry as the DOM measured it at {@link renderWidth}. */
 export interface PlannedTurnInput {
   /** Logical px height of the turn at {@link renderWidth}. */
@@ -255,13 +246,11 @@ export interface SlicePlan {
   droppedTurns: number
 }
 
-/** Internal greedy packing unit (chrome not yet attached). */
 interface Packing {
   from: number
   to: number
   renderWidth: number
   scale: number
-  /** Sum of member turn heights + inter-turn gaps; header/footer excluded. */
   children: number
 }
 
@@ -274,13 +263,6 @@ function packingPixels(p: Packing, extras: PlanExtras, pixelRatio: number): numb
   return slicePixelCount(p.renderWidth * p.scale, height, pixelRatio)
 }
 
-/**
- * Greedy first-fit over runs of consecutive turns sharing the same geometry.
- * A turn is never split; a run never mixes widths (a 390px turn must not ride
- * a 780px slice — mid-sequence line-length jumps read as a glitch). The first
- * turn of a run always starts a slice even when it alone busts the budget
- * (un-splittable); the caller's ratio walk notices and degrades.
- */
 function greedyPacking(turns: readonly PlannedTurnInput[], extras: PlanExtras, pixelRatio: number, budgetPx: number): Packing[] {
   const out: Packing[] = []
   let i = 0
@@ -310,7 +292,6 @@ function greedyPacking(turns: readonly PlannedTurnInput[], extras: PlanExtras, p
   return out
 }
 
-/** Shared walk result: slice groupings after ratio selection and truncation. */
 interface WalkResult {
   packing: Packing[]
   pixelRatio: number
@@ -318,16 +299,6 @@ interface WalkResult {
   droppedTurns: number
 }
 
-/**
- * Ratio ladder + tail-keeping truncation shared by both planners. Order of
- * levers (PLAN §5.2):
- * 1. pick the highest pixel ratio whose greedy packing fits both the budget
- *    on every slice and the {@link PlanOptions.maxSlices} count — the ratio is
- *    GLOBAL, a property of the whole card's plan, never of one slice;
- * 2. at the lowest ratio, keep the LAST maxSlices slices and drop the head
- *    (a share image is of the RECENT conversation — with range=last the user
- *    explicitly named the newest turns, which head-keeping would discard).
- */
 function walkRatioAndTruncate(turns: readonly PlannedTurnInput[], extras: PlanExtras, opts: PlanOptions): WalkResult {
   const lastRatio = opts.ratios.length > 0 ? opts.ratios[opts.ratios.length - 1]! : 1
   if (turns.length === 0) {
@@ -347,7 +318,6 @@ function walkRatioAndTruncate(turns: readonly PlannedTurnInput[], extras: PlanEx
   let droppedTurns = 0
   if (packing === undefined) {
     const p = greedyPacking(turns, extras, lastRatio, opts.budgetPx)
-    // Keep the TAIL: the head is the only droppable direction (see doc above).
     const kept = p.slice(Math.max(0, p.length - opts.maxSlices))
     const firstKept = kept[0]
     droppedTurns = firstKept === undefined ? turns.length : firstKept.from
@@ -358,7 +328,6 @@ function walkRatioAndTruncate(turns: readonly PlannedTurnInput[], extras: PlanEx
   return { packing, pixelRatio, truncated, droppedTurns }
 }
 
-/** Reserve the header/note/footer chrome on the first/last packing rows (mutates). */
 function attachChrome(packing: Packing[], extras: PlanExtras, truncated: boolean): void {
   const first = packing[0]!
   first.children += extras.headerHeight + extras.gap
@@ -387,8 +356,6 @@ export function planShareSlices(turns: readonly PlannedTurnInput[], extras: Plan
   const count = packing.length
   const slices: PlannedSlice[] = packing.map((p, index): PlannedSlice => {
     const height = extras.paddingY + p.children
-    // Budget lever: the sqrt bound ignores the canvas ceil rounding, so shrink
-    // iteratively (sub-1% deficits converge in one or two steps).
     let scale = p.scale
     if (slicePixelCount(p.renderWidth * scale, height * scale, pixelRatio) > opts.budgetPx) {
       const bound = Math.sqrt(opts.budgetPx / (p.renderWidth * height)) / pixelRatio
@@ -415,8 +382,6 @@ export function planShareSlices(turns: readonly PlannedTurnInput[], extras: Plan
 
   return { pixelRatio, slices, truncated, droppedTurns }
 }
-
-/* ---- stitch-mode unified planning (ticket 07, PLAN §4.5) -------------------- */
 
 /**
  * Global logical width of a stitched export: 390 unless ANY turn needs wide
@@ -445,11 +410,6 @@ export function planShareSlicesUnified(turns: readonly PlannedTurnInput[], extra
   }
   attachChrome(packing, extras, truncated)
 
-  // GLOBAL lever: when any un-splittable slice busts the budget at the chosen
-  // ratio, the most-shrinking slice governs a single multiplier applied to all
-  // of them — widths stay uniform (the stitch invariant) at the cost of
-  // shrinking well-behaved slices too, which only happens when some single
-  // turn is taller than the whole budget.
   let lever = 1
   const pixelsOf = (p: Packing, multiplier: number): number => {
     const height = (extras.paddingY + p.children) * p.scale * multiplier
@@ -544,13 +504,7 @@ export function rasterGeometryStitch(renderWidth: number, logicalHeight: number,
   return { width: globalWidth, height, transformScale, clamped }
 }
 
-/* ============================================================================
- * DOM EXECUTION — measures only, executes the pure plan
- * ========================================================================== */
-
-/** Overflow below this many px is rounding noise, not wide content. */
 const OVERFLOW_EPSILON = 1
-/** Default truncation copy: counts the dropped head turns. */
 const DEFAULT_TRUNCATED_NOTE = (droppedTurns: number): string => `已省略前 ${droppedTurns} 轮`
 
 export interface RasterizeOptions {
@@ -598,34 +552,22 @@ export interface RasterizedSlice {
   toSeq: number
 }
 
-/** One turn row as measured in a clone at a specific render width. */
 interface TurnMeasure {
   seq: number
   role: 'user' | 'assistant'
   height: number
-  /** Widest overflowing descendant box (px); 0 when nothing overflows. */
   content: number
 }
 
-/** Card chrome as measured in a clone. */
 interface CardMeasure {
   turns: TurnMeasure[]
   headerHeight: number
   footerHeight: number
   gap: number
   paddingY: number
-  /** Per-side horizontal padding of the card root. */
   paddingX: number
 }
 
-/**
- * Offscreen measurement/render host. A shadow root so page stylesheets (which
- * the later SVG-image render cannot load) do not reach the clones — inside
- * the shadow tree only inherited properties flow through, and the card
- * template resets the inheritable ones (font/color/line-height) inline on its
- * root, making the two contexts agree. position:fixed/-9999px keeps it laid
- * out (measurement needs real layout) but invisible.
- */
 function createOffscreenHost(): { root: ShadowRoot; dispose: () => void } {
   const host = document.createElement('div')
   host.setAttribute('data-share-rasterize-host', '')
@@ -643,12 +585,6 @@ function cloneCardAt(card: HTMLElement, width: number): HTMLElement {
   return clone
 }
 
-/**
- * Natural content width of a turn: the widest descendant box that actually
- * overflows its own container (`white-space: pre` code/table segments — their
- * extent is container-independent). Non-overflowing descendants report their
- * box width, which is a layout result, not a need, so they are skipped.
- */
 function contentExtent(turn: HTMLElement): number {
   let max = 0
   for (const el of turn.querySelectorAll('*')) {
@@ -659,12 +595,6 @@ function contentExtent(turn: HTMLElement): number {
   return max
 }
 
-/**
- * Clone the card at `width`, measure everything the planner needs, drop the
- * clone. All reads (offsetHeight/scrollWidth/getComputedStyle) force sync
- * layout, so the numbers are stable the moment the clone is attached — no
- * frame timing involved.
- */
 function measureCardAt(root: ShadowRoot, card: HTMLElement, width: number): CardMeasure {
   const clone = cloneCardAt(card, width)
   root.appendChild(clone)
@@ -708,14 +638,6 @@ function measureElementHeight(root: ShadowRoot, el: HTMLElement): number {
   return h
 }
 
-/**
- * Measure an ultra turn at its planned width, re-deciding up to three times if
- * the formula missed a constraint the DOM knows better (nested percentage
- * boxes): widening the card never shrinks `pre` content, so re-measuring
- * converges. When it still does not fit after the third pass the geometry is
- * exported anyway (completeness over sharpness) but warned about once — a
- * silent clip would look like data loss.
- */
 function measureUltraTurn(root: ShadowRoot, card: HTMLElement, turn: TurnMeasure, cardPaddingX: number, targetWidth: number): { height: number; renderWidth: number; scale: number } {
   let geo = ultraSliceWidth(turn.role, turn.content, cardPaddingX, targetWidth)
   let height = turn.height
@@ -738,7 +660,6 @@ function measureUltraTurn(root: ShadowRoot, card: HTMLElement, turn: TurnMeasure
   return { height, renderWidth: geo.renderWidth, scale: geo.scale }
 }
 
-/** Theme probes for the truncation note, read off the live card (inline styles). */
 function readNoteTheme(card: HTMLElement): { tertiary: string; border: string; fontFamily: string } {
   let tertiary = '#81858c'
   let border = 'rgba(0, 0, 0, 0.1)'
@@ -750,12 +671,10 @@ function readNoteTheme(card: HTMLElement): { tertiary: string; border: string; f
     const rule = card.querySelector<HTMLElement>('[data-share-footer] > div:first-child')
     if (rule !== null) border = getComputedStyle(rule).backgroundColor
   } catch {
-    // getComputedStyle on a detached card — the defaults above carry the note.
   }
   return { tertiary, border, fontFamily }
 }
 
-/** The「已省略前 X 轮」marker bar — inline-styled like everything the card renders. */
 function buildTruncationNote(text: string, theme: { tertiary: string; border: string; fontFamily: string }): HTMLElement {
   const el = document.createElement('div')
   el.setAttribute('data-share-truncated', '')
@@ -774,13 +693,6 @@ function buildTruncationNote(text: string, theme: { tertiary: string; border: st
   return el
 }
 
-/**
- * Clone the card and prune it down to exactly one slice's content: the
- * planned turns, the header only on the first slice, the footer only on the
- * last, plus the truncation note right under the header of a truncated first
- * slice. The root's own flex gap/padding keep the layout identical to the
- * planner's arithmetic (children + inter-child gaps + padding).
- */
 function buildSliceClone(card: HTMLElement, root: ShadowRoot, slice: PlannedSlice, seqs: ReadonlySet<number>, note: HTMLElement | undefined): HTMLElement {
   const clone = cloneCardAt(card, slice.renderWidth)
   for (const el of Array.from(clone.querySelectorAll('[data-share-turn]'))) {
@@ -812,11 +724,6 @@ function prepareXmlSerialization(root: HTMLElement): void {
   }
 }
 
-/**
- * Describe a source URL for an error surface WITHOUT embedding its content:
- * the SVG data URL carries the whole card (session transcript), so only the
- * scheme prefix and total length are kept.
- */
 function describeImageUrl(url: string): string {
   if (!url.startsWith('data:')) return url.slice(0, 120)
   const comma = url.indexOf(',')
@@ -847,18 +754,6 @@ function readBackground(el: HTMLElement): string {
   return bg === '' || bg === 'rgba(0, 0, 0, 0)' || bg === 'transparent' ? '#ffffff' : bg
 }
 
-/**
- * Paint one prepared slice clone: serialize → SVG data URL (encodeURIComponent
- * — transcript text is not ASCII) sized at the slice's PHYSICAL target → Image
- * whose intrinsic size already IS the canvas size → 1:1 canvas copy → PNG
- * blob. The canvas is released (zeroed) before returning; only the blob is
- * kept. Output height is taken from the freshly measured clone, not the
- * planner's estimate — reflow at slice width is authoritative — and any
- * resulting budget overshoot is clamped by rasterGeometry (legacy) or
- * REFUSED with ShareRasterizeError('slice-over-budget') by
- * rasterGeometryStitch (unified: width pinned to `globalWidth`, a floor'd
- * height would silently clip the bottom — review 07+08).
- */
 async function paintSlice(clone: HTMLElement, slice: PlannedSlice, pixelRatio: number, globalWidth?: number): Promise<{ blob: Blob; width: number; height: number }> {
   const logicalHeight = Math.ceil(clone.offsetHeight)
   let width: number
@@ -872,11 +767,6 @@ async function paintSlice(clone: HTMLElement, slice: PlannedSlice, pixelRatio: n
   } else {
     const geo = rasterGeometryStitch(slice.renderWidth, logicalHeight, globalWidth, SLICE_PIXEL_BUDGET)
     if (geo.clamped) {
-      // Review 07+08 (plan B): floor'ing the height would silently cut the
-      // bottom off the slice — data loss the user cannot see. The planner's
-      // global lever should have kept every slice in budget; reaching here
-      // means it did not, and the honest answer is a localized failure, not a
-      // quietly truncated image.
       const needed = Math.ceil(logicalHeight * geo.transformScale)
       const detail = `slice ${slice.from}-${slice.to} measured ${needed}px tall at stitch width ${globalWidth}px, but the canvas budget caps it at ${geo.height}px — refusing a silent bottom clip`
       console.warn(`[dsh-zen-remote] share-image: ${detail} (the global lever should have prevented this)`)
@@ -904,8 +794,6 @@ async function paintSlice(clone: HTMLElement, slice: PlannedSlice, pixelRatio: n
   ctx.fillStyle = readBackground(clone)
   ctx.fillRect(0, 0, width, height)
   ctx.imageSmoothingQuality = 'high'
-  // 1:1 copy — the SVG's intrinsic size is the physical target, so nothing is
-  // upscaled here (the old logical-intrinsic + drawImage(target) pair made
   // WebKit hand back a small bitmap this call had to enlarge: blurry on 2x).
   ctx.drawImage(img, 0, 0)
   const blob = await canvasToPng(canvas)
@@ -913,8 +801,6 @@ async function paintSlice(clone: HTMLElement, slice: PlannedSlice, pixelRatio: n
   canvas.height = 0
   return { blob, width, height }
 }
-
-/* ---- feature probe --------------------------------------------------------- */
 
 type ProbeOutcome = 'unknown' | 'ok' | 'failed'
 let probeOutcome: ProbeOutcome = 'unknown'
@@ -946,8 +832,6 @@ export async function ensureProbe(): Promise<void> {
     ctx.drawImage(img, 0, 0)
     const data = ctx.getImageData(0, 0, PROBE_SIZE, PROBE_SIZE).data
     const at = (x: number, y: number, channel: number): number => data[(y * PROBE_SIZE + x) * 4 + channel] ?? 0
-    // Cell centers: red top-left, blue top-right (generous thresholds —
-    // color management may shift values a little, blankness shifts them a lot).
     const red = at(10, 10, 0) >= 150 && at(10, 10, 1) < 150 && at(10, 10, 2) < 150
     const blue = at(30, 10, 2) >= 150 && at(30, 10, 0) < 150 && at(30, 10, 1) < 150
     canvas.width = 0
@@ -961,22 +845,6 @@ export async function ensureProbe(): Promise<void> {
   }
 }
 
-/* ---- pipeline -------------------------------------------------------------- */
-
-/**
- * Rasterize a rendered share card into a PNG sequence.
- *
- * Pipeline: probe once → measure a clone at base width → bucket turns (pure)
- * → measure wide/ultra turns at their final widths → plan slices (pure) →
- * per slice: prune a clone to the slice, measure, serialize into SVG, paint,
- * release. The returned blobs are owned by the caller (object URLs etc.).
- *
- * `unified` (ticket 07) flips both planning decisions the stitch depends on:
- * one global logical width (re-measured once at 390 or 780 — a card that
- * lifts ANY turn to wide renders every turn wide) and one global budget
- * lever, so `stitchWidth` comes back as the single physical width every slice
- * shares and png-stitch.ts can concatenate the scanlines into one PNG.
- */
 export async function rasterizeShareCard(card: HTMLElement, options: RasterizeOptions = {}): Promise<RasterizeResult> {
   await ensureProbe()
   const cap = Math.min(2, Math.max(1, options.pixelRatioCap ?? (typeof window === 'undefined' ? 1 : window.devicePixelRatio || 1)))
@@ -1003,10 +871,6 @@ export async function rasterizeShareCard(card: HTMLElement, options: RasterizeOp
     let stitchWidth: number | undefined
     const inputs: PlannedTurnInput[] = []
     if (options.unified === true) {
-      // Global width first: any wide-needing turn widens the WHOLE card, then
-      // everything is (re)measured at that one width. Turns still wider than
-      // the global width keep the per-turn ultra scale-to-fit — which lands on
-      // the same output width by construction (renderWidth × W/renderWidth).
       const needsWide = base.turns.some((turn) => bucketTurnWidth(turn.role, turn.content, base.paddingX, BASE_CARD_WIDTH, WIDE_SLICE_WIDTH) !== 'base')
       const cardWidth = unifiedCardWidth(needsWide)
       const measure = cardWidth === BASE_CARD_WIDTH ? base : measureCardAt(host.root, card, cardWidth)
@@ -1020,9 +884,6 @@ export async function rasterizeShareCard(card: HTMLElement, options: RasterizeOp
       }
       plan = planShareSlicesUnified(inputs, extrasOf(note), planOpts)
       if (plan.truncated) {
-        // Re-plan once with the real dropped count baked into the note (its text
-        // length can change the bar's height); droppedTurns itself does not
-        // depend on noteHeight, so this converges in one step.
         note = noteFor(plan.droppedTurns)
         plan = planShareSlicesUnified(inputs, extrasOf(note), planOpts)
       }

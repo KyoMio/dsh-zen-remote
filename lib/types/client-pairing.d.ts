@@ -11,13 +11,8 @@
  * (172.16/12, 100.64/10 etc. — off-by-one range bugs here would either lock
  * LAN users out or open plain-http pairing to the public internet).
  */
-/** The gateway claim endpoint, resolved against the normalized server URL. */
 export declare const CLAIM_PATH = "/lan-gate/pair/claim-desktop";
-/** The relay ping path the client backend probes (the gateway admits this
- * prefix for desktop-client devices and forwards to the host relay route). */
 export declare const RELAY_PING_PATH = "/_dsh/zen-remote/relay/ping";
-/** Why an address did not normalize: unparseable / wrong shape, or a plain
- * `http:` URL whose host is not one of the private-network allowances. */
 export type NormalizeFailure = 'invalid' | 'insecure-http';
 export type NormalizeResult = {
     ok: true;
@@ -41,27 +36,13 @@ export declare function isPrivateNetworkHost(hostname: string): boolean;
  * scheme of `http:` (private hosts only) or `https:` (always).
  */
 export declare function normalizeServerUrl(input: string): NormalizeResult;
-/**
- * The volatile row field's current server address, read through the loader's
- * `{ get() }` wrapper and normalized exactly like the claim route validates
- * user input. undefined when the field is unset or no longer legal: a
- * hand-edited row must never have the pairing token sent to an address the
- * claim route would have refused. Used by the relay client's address getter
- * in src/index.ts; the status route reads the row itself because it needs
- * the unset / invalid distinction its own two states answer with.
- */
 export declare function normalizedRowServerUrl(row: unknown): string | undefined;
-/** The gateway claim reply, exactly as lib/lan-gate-server.cjs answers
- * `/lan-gate/pair/claim-desktop` for a desktop client. */
 export interface ClaimSuccessBody {
     ok: true;
     id?: unknown;
     name?: unknown;
     token?: unknown;
 }
-/** What the claim route forwards to the browser (and what it maps every
- * gateway refusal to). `message` rides through for role-mismatch — the
- * gateway's copy is localized server-side and meant to be shown as-is. */
 export type ClaimOutcome = {
     ok: true;
     token: string;
@@ -82,12 +63,6 @@ export type ClaimOutcome = {
     ok: false;
     code: 'unexpected';
 };
-/**
- * Classify one claim round-trip. `body` may be anything the server returned
- * (including unparsable garbage — the route passes `undefined` then): only
- * the exact happy shape counts as success, everything else lands in the four
- * refusal buckets the settings block has copy for.
- */
 export declare function classifyClaimResponse(status: number, body: unknown): ClaimOutcome;
 /** One probe round-trip handed to {@link classifyProbe}: either the transport
  * failed before any HTTP answer existed (refused, reset, timeout) or a
@@ -99,7 +74,6 @@ export type ProbeResult = {
     status: number;
     body: unknown;
 };
-/** The connection states the settings block renders. */
 export type ProbeState = 'unreachable' | 'revoked' | 'unexpected' | 'connected';
 /**
  * Classify one probe of `<serverUrl>${RELAY_PING_PATH}`:

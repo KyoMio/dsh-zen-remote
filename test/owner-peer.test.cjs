@@ -104,10 +104,7 @@ test('createSharedApiFetchGetter: undefined when the connection is absent, shape
   assert.equal(createSharedApiFetchGetter(() => undefined)(), undefined)
   assert.equal(createSharedApiFetchGetter(() => null)(), undefined)
   assert.equal(createSharedApiFetchGetter(() => 'not-an-object')(), undefined)
-  // No createSharedFetchHandler on the connection.
   assert.equal(createSharedApiFetchGetter(() => ({}))(), undefined)
-  // Handler without a fetch member.
   assert.equal(createSharedApiFetchGetter(() => ({ createSharedFetchHandler: () => ({}) }))(), undefined)
-  // The reflection-layer read can throw (no inject in this composition).
   assert.equal(createSharedApiFetchGetter(() => { throw new Error('no inject') })(), undefined)
 })

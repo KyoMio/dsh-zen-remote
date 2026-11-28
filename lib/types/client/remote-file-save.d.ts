@@ -32,8 +32,6 @@ import type { ClientContext, SessionId } from './compat/types.ts';
  * (`Config.maxBytes` 2 MiB) exactly: one round trip per window, and a host
  * configured smaller self-corrects through the too-large branch below. */
 export declare const DOWNLOAD_CHUNK_BYTES: number;
-/** One byte window's answer, as the client Remote face delivers it. Only the
- * fields this module reads are mirrored. */
 export type RemoteByteWindow = {
     ok: true;
     value: {
@@ -49,7 +47,6 @@ export type RemoteByteWindow = {
         };
     };
 };
-/** One ranged read bound to (session, path); the caller owns the closure. */
 export type RemoteByteRead = (range: {
     offset: number;
     length: number;
@@ -62,8 +59,6 @@ export type RemoteByteRead = (range: {
  * @returns the name to save under.
  */
 export declare function downloadFileNameOf(path: string): string;
-/** The three DOM reads {@link downloadPathFromCard} performs — structural so
- * tests can pass fake nodes (a real Element satisfies it). */
 export interface DownloadCardNode {
     closest(selector: string): DownloadCardNode | null;
     querySelector(selector: string): DownloadCardNode | null;
@@ -96,7 +91,6 @@ export declare function downloadPathFromCard(button: DownloadCardNode | null): s
  * keeps advancing past {@link MAX_DOWNLOAD_CHUNKS} windows.
  */
 export declare function collectRemoteFile(read: RemoteByteRead, chunkBytes?: number): Promise<Uint8Array>;
-/** Save one file from a remote session to this machine. */
 export type SaveRemoteFile = (sessionId: SessionId, path: string) => Promise<void>;
 /**
  * Bind the save capability the download buttons share to the client context.

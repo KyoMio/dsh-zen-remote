@@ -1,7 +1,6 @@
 // 居中模态框（GC-7a 升级为原生 <dialog>）：showModal() 打开 + ::backdrop
 // 半透明遮罩，Esc / 点击遮罩 / 右上角关闭按钮关闭。原生 dialog 自带焦点圈定
 // 与无障碍语义，不再手写 role="dialog" / aria-modal / 焦点陷阱。
-//
 // 焦点纪律（PG-6b-fix，packaging.test.mjs 钉住）：
 //   - effect 只在挂载时安装一次（依赖 []）；onClose 经 ref 取最新值——父组件
 //     每次渲染传进新的内联回调不再触发 effect 重装，输入框打字 / SSE 拓扑
@@ -9,7 +8,6 @@
 //   - 只有挂载那一刻焦点还落在弹窗之外时才兜底聚焦弹窗（键盘用户立即
 //     Esc 可用）；子内容带 autoFocus 输入框时不抢它的焦点；
 //   - 卸载时把焦点归还给打开前的元素。
-//
 // 关闭路径统一走 onClose 让 React 卸载弹窗（而不是浏览器自己 close 后组件
 // 还挂着）：Esc 触发原生 cancel 事件（拦截默认关闭）；不支持 closedby 的
 // 浏览器（如旧版 Safari）退回「点击遮罩（target 是 <dialog> 本身）关闭」。

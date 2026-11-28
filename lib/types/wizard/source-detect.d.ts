@@ -41,13 +41,6 @@ export declare function detectForwardedSource(gatewayStatus: unknown): DetectedF
  * match.
  */
 export declare function normalizeTrustedIp(raw: unknown): string | undefined;
-/** Split the comma-separated trustedProxies value into entries. */
 export declare function parseProxyList(value: unknown): string[];
-/**
- * Append one IP to the comma-separated list, preserving order, skipping
- * duplicates (the trust-proxy route answers "already trusted" instead of
- * rewriting). Normalization is the caller's job — the route normalizes
- * before merging.
- */
 export declare function mergeProxyList(current: unknown, ip: string): string;
 //# sourceMappingURL=source-detect.d.ts.map

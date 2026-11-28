@@ -15,7 +15,6 @@
  * Every read is total — a failed request, a non-JSON body, or a garbage
  * value all fall back to the defaults rather than throwing into an effect.
  */
-/** Mirror of src/index.ts CLIENT_CONFIG_ROUTE (client tsconfig cannot reach it). */
 export declare const CLIENT_CONFIG_ROUTE = "/_dsh/mobile-nav/client-config";
 /**
  * Tuning for the estimated-lift path in effects/keyboard-avoid.ts — the
@@ -26,7 +25,6 @@ export declare const CLIENT_CONFIG_ROUTE = "/_dsh/mobile-nav/client-config";
  * can see whether the composer cleared the keys.
  */
 export interface KeyboardTuning {
-    /** Share of the layout viewport the estimated lift starts from. */
     liftRatio: number;
     /** Ceiling on that estimate, so a tall viewport cannot strand the composer mid-screen. */
     liftMaxPx: number;
@@ -38,19 +36,14 @@ export interface KeyboardTuning {
  * pad. Changing these changes the default for every install — a per-device
  * fix belongs in that install's plugin row instead. */
 export declare const KEYBOARD_DEFAULTS: KeyboardTuning;
-/** Everything the client half reads off the plugin row. */
 export interface ClientConfig {
-    /** Fold each turn's process at every width, not just below the phone breakpoint. */
     turnFoldDesktop: boolean;
-    /** Hide remote workspaces without active shared sessions in sidebars. Default: true. */
     hideInactiveRemoteWorkspaces: boolean;
     keyboard: KeyboardTuning;
 }
-/** Parse one route body. Exported for test/mobile-viewport-compat.test.mjs. */
 export declare function parseClientConfig(body: unknown): ClientConfig;
 export declare const CLIENT_CONFIG_CHANGED_EVENT = "zr:client-config-changed";
 /** The row config, fetched at most once per page load until invalidated. Never rejects. */
 export declare function clientConfig(): Promise<ClientConfig>;
-/** Invalidate the cached client config and notify live subscribers (e.g. after settings save). */
 export declare function notifyClientConfigChanged(): void;
 //# sourceMappingURL=client-config.d.ts.map

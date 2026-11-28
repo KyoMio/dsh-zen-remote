@@ -1,30 +1,3 @@
-/**
- * Server-side relay routes for the desktop client (T22a routes, T22b
- * streaming, T32 event forwarding, T41b plain-HTTP passthrough):
- * authentication, ping, handshake, the single invoke passthrough, the
- * `relay/v1/http` GET dispatch through the host's shared `/api` fetch
- * handler, the NDJSON stream subscription route with share-change
- * synchronization, and the forwarded-event half — the
- * `$zr/events` subscription over the gateway's `$events` wire stream plus
- * the `relay/v1/event-result` answer route. Activity stats remain a later
- * task.
- *
- * Why the secret: the desktop client is a Node process on another machine —
- * it has no DSH login cookie, so the gateway authenticates it with a Bearer
- * pairing token and marks the forwarded request with `x-zen-remote-*` headers.
- * But DSH only listens on 127.0.0.1, where any local process could bypass the
- * gateway and forge those headers. The plugin therefore mints a per-apply
- * secret, hands it to the gateway child through `LAN_GATE_RELAY_SECRET`, the
- * gateway stamps every device-authenticated forward with it, and these routes
- * re-verify it on every request with `timingSafeEqual`.
- *
- * Path dispatch never decodes the request path. The gateway only admits relay
- * paths whose raw and URL-normalized forms are byte-identical, which lets
- * `/_dsh/zen-remote/relay/..%2f..%2fapi` through — decoding it here before
- * matching would reopen the traversal the gateway just closed. Every route is
- * an exact comparison on `new URL(req.url).pathname` as-is; anything else is
- * a 404.
- */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ShareStore } from './share-store.js';
 import type { ServerPluginEntry, BridgeRegistry } from './plugin-bridge.js';
@@ -137,7 +110,6 @@ export interface RelayHandlerOptions {
     store: ShareStore;
     /** The host gateway service invokes and streams go through. */
     gateway: RelayGateway;
-    /** Handshake facts. */
     serverInfo: RelayServerInfo;
     /** Ancestor lookup for subagent reachability; defaults to "no parent". */
     parentOf?: (id: string) => string | undefined;
@@ -243,11 +215,6 @@ export declare function loadServerId(home: string): string;
 export declare function resolveDshVersion(): string;
 /** Whether the client opted into negotiated `x-zr-content-encoding: gzip`. */
 export declare function acceptsZrGzip(req: IncomingMessage): boolean;
-/**
- * Send JSON, gzipping (level 1) on 200 responses >= 1024 B when the client
- * negotiated `x-zr-accept-encoding: gzip` and the compressed bytes are strictly
- * smaller; otherwise delegates to plain {@link responseJsonBytes}.
- */
 export declare function responseCompressedJson(req: IncomingMessage, res: ServerResponse, status: number, payload: unknown): Promise<void>;
 export type KnownCursorEvalResult = {
     mode: 'full';

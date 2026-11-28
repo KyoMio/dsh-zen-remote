@@ -67,8 +67,6 @@ export function formatBytes(bytes: number): string {
   return `${gb >= 100 ? Math.round(gb) : Math.round(gb * 10) / 10} GB`;
 }
 
-// ---------------------------------------------------------------- 配额与用量（GC-7b）
-
 /**
  * 配额字节的展示串：null（不限）给固定双语「不限 / Unlimited」；整数字节按
  * KB / MB / GB / TB 升单位，与 formatBytes 的区别是小于 1 KB 也按 KB 口径
@@ -163,8 +161,6 @@ export function formatLatencyRange(rttMsValues: readonly (number | null)[]): str
   return min === max ? `${min} ms` : `${min}–${max} ms`;
 }
 
-// ---------------------------------------------------------------- 相对时间
-
 export type RelativeTime =
   | { kind: 'now' }
   | { kind: 'minutes'; minutes: number }
@@ -199,8 +195,6 @@ export function relativeText(t: TranslateFn, rt: RelativeTime): string {
   }
 }
 
-// ---------------------------------------------------------------- 连接路径
-
 /**
  * 节点自报路径 → 五类连接（lan=局域网直连 / direct=直连 / relay=经网关中转 /
  * blocked=节点本机阻断 / unknown=白名单外未知）。blocked 与 unknown 各自独立：
@@ -215,8 +209,6 @@ export function classifyLinkPath(path: string): LinkKind {
   if (path === 'blocked') return 'blocked';
   return 'unknown';
 }
-
-// ---------------------------------------------------------------- 成员状态展示
 
 /** 设备展示名：无名字的设备落「未命名设备」 */
 export function displayName(member: TopologyMemberRow, t: TranslateFn): string {
@@ -241,8 +233,6 @@ export function memberStatusView(status: MemberStatus, online: boolean, t: Trans
   }
 }
 
-// ---------------------------------------------------------------- 邀请链接掩码
-
 /**
  * 邀请链接只掩入网口令：保留 # 之前的 zr-net://<host>/<networkId>（设备名、
  * 网络标识要看得见），统一链接可带 ?tls=0|1 查询串，同样在 # 之前原样保留；
@@ -266,8 +256,6 @@ export function buildHeadlessJoinCommand(joinUri: string): string {
   return `dsh-zen-remote setup --role peer --invite "${safe}"`;
 }
 
-// ---------------------------------------------------------------- 占席位成员
-
 /**
  * 底部设备表与设备详情连接表只看占席位成员（authorized / paused / mismatch）：
  * pending 只出现在概览「加入申请」格，revoked 已移除，都不该混进设备列表。
@@ -290,8 +278,6 @@ export function effectiveNetworkMaxPeers(
   if (quota === null || quota === undefined || quota.maxNetworks === null) return rawMaxPeers;
   return Math.min(rawMaxPeers, quota.maxPeersPerNetwork);
 }
-
-// ---------------------------------------------------------------- 设备间连接行
 
 /** 「到其他设备的连接」表的一行：圆点档位 + 连接方式词 + 固定平实原因 + 等宽延迟 */
 export interface PeerConnRow {

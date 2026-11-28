@@ -1,5 +1,4 @@
 // 跨上下文剪贴板写入（兼容 HTTPS / localhost 与非安全上下文 HTTP 部署，以及 <dialog>.showModal() 模态层）。
-//
 // 1. 浏览器在非安全上下文（如 `http://<局域网或公网IP>:19393/`，`isSecureContext === false`）
 //    下会将 `navigator.clipboard` 置为 `undefined`——直接调用 `.writeText()` 会同步抛错，
 //    因此必须回落到 `<textarea>` + `document.execCommand('copy')`。
@@ -8,7 +7,6 @@
 //    `focus()` / `select()` / `execCommand('copy')` 会静默失效。这里优先把 `<textarea>`
 //    挂载到当前打开的顶层 `dialog[open]` 内（否则才退回 `document.body`），且跳过 `await`
 //    以保持点击手势（transient user activation）同步生效。
-//
 // 注意：本文件同时被后端 `tsconfig.json`（无 DOM lib，供 node:test 直接导入单测）
 // 与前端 `tsconfig.web.json` 编译，因此使用最小结构接口描述宿主环境。
 

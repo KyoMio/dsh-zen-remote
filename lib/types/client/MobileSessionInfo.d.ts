@@ -2,15 +2,12 @@ import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots
 import type { SharesStore } from '../client-data/shares.ts';
 import type { RenameResult, SessionId, UseJobs } from './compat/types.ts';
 import { NS } from './locales.ts';
-/** Full props for the session-info sheet (header.utilities, second entry). */
 export type MobileSessionInfoProps = PropsRuntime<'conversation.session.header.utilities'> & PropsLocale<typeof NS> & {
-    /** Bound ctx.sessions.fork({sessionId}). */
     forkSession: (sessionId: SessionId) => Promise<SessionId>;
     /** Bound ctx.uiWorkspace.openSession(id) — lands on the freshly forked session. */
     openSession: (id: SessionId) => void;
     /** Bound ctx.sessions.binding(id)?.session.rename(title); undefined when the binding is gone. */
     renameSession: (sessionId: SessionId, title: string) => RenameResult | undefined;
-    /** Bound ctx.workspaces.archiveSession(sessionId). */
     archiveSession: (sessionId: SessionId) => Promise<void>;
     /** Bound ctx.sessionLogDownload.download(sessionId) — owns its own progress/result modal. */
     downloadSessionLog: (sessionId: SessionId) => Promise<void>;
@@ -20,7 +17,6 @@ export type MobileSessionInfoProps = PropsRuntime<'conversation.session.header.u
      * called on every render and the hook count never varies).
      */
     useJobs: UseJobs;
-    /** Keeps the session's job roster stream open while the sheet's session is mounted. */
     watchRows: (sessionId: SessionId) => () => void;
     /**
      * The page-wide shares store (T67) — the SAME singleton the title-row

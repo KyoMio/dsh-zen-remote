@@ -314,7 +314,7 @@ export class SqliteStore implements GatewayStore {
       const value = seed[key] ?? DEFAULT_EXTENDED_SETTINGS[key];
       const result = insert.run(SETTINGS_KEYS[key], encodeSettingsValue(value));
       if (Number(result.changes) > 0 && (QUOTA_SETTINGS_KEYS as ReadonlyArray<string>).includes(key)) {
-        filledQuotaKeys.add(key as keyof SystemSettings); // includes 已收窄到三项配额键
+        filledQuotaKeys.add(key as keyof SystemSettings);
       }
     }
     this.ensureDefaultGroupSync(filledQuotaKeys);
@@ -473,8 +473,6 @@ export class SqliteStore implements GatewayStore {
     };
   }
 
-  // ---------------------------------------------------------------- settings
-
   async getSettings(): Promise<SystemSettings> {
     return this.getSettingsSync();
   }
@@ -521,8 +519,6 @@ export class SqliteStore implements GatewayStore {
     this.applySettingsPatchSync(patch, Object.keys(SETTINGS_KEYS) as Array<keyof ExtendedSystemSettings>);
     return this.getExtendedSettings();
   }
-
-  // ---------------------------------------------------------------- users & sessions
 
   async ensureBootstrapAdmin(input: BootstrapAdminInput): Promise<BootstrapAdminResult> {
     const existing = this.db.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").get() as Row | undefined;
@@ -723,8 +719,6 @@ export class SqliteStore implements GatewayStore {
     return Number(result.changes);
   }
 
-  // ---------------------------------------------------------------- user groups
-
   async listUserGroups(): Promise<UserGroupRecord[]> {
     const rows = this.db.prepare('SELECT * FROM user_groups ORDER BY is_default DESC, code').all() as Row[];
     return rows.map(mapGroupRow);
@@ -873,8 +867,6 @@ export class SqliteStore implements GatewayStore {
     return row === undefined ? 0 : toNum(row.relay_bytes);
   }
 
-  // ---------------------------------------------------------------- email OTP
-
   /** (email, purpose) 最新一条活跃（未消费且未过期）验证码行 */
   private getActiveOtpRow(email: string, purpose: string, now: string): Row | undefined {
     return this.db
@@ -943,8 +935,6 @@ export class SqliteStore implements GatewayStore {
     const result = this.db.prepare('DELETE FROM email_otps WHERE expires_at <= ?').run(new Date(nowMs).toISOString());
     return Number(result.changes);
   }
-
-  // ---------------------------------------------------------------- networks
 
   async createNetwork(input: CreateNetworkInput): Promise<NetworkRecord> {
     const id = randomId16();
@@ -1048,8 +1038,6 @@ export class SqliteStore implements GatewayStore {
     this.db.prepare('DELETE FROM networks WHERE id = ?').run(id);
   }
 
-  // ---------------------------------------------------------------- members
-
   async upsertMemberJoinAttempt(input: JoinAttemptInput): Promise<MemberRecord | null> {
     return this.tx(() => {
       const network = this.db
@@ -1113,10 +1101,8 @@ export class SqliteStore implements GatewayStore {
           .prepare('UPDATE network_members SET status = ?, candidate_public_key_hex = ? WHERE network_id = ? AND node_id = ?')
           .run('mismatch', input.publicKeyHex, input.networkId, input.nodeId);
       } else if (decision === 'authorize' || decision === 'pending') {
-        // 决策值 authorize 落库为状态值 authorized
         const nextStatus: MemberStatus = decision === 'authorize' ? 'authorized' : 'pending';
         if (existing !== undefined) {
-          // revoked 复活或离线退网后在 manual 模式显式重加：换上来的公钥生效、清候选并刷新 created_at 标定新加入纪元
           this.db
             .prepare(
               'UPDATE network_members SET status = ?, public_key_hex = ?, candidate_public_key_hex = NULL, created_at = ? WHERE network_id = ? AND node_id = ?',

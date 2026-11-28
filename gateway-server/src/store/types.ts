@@ -1,5 +1,4 @@
 // GatewayStore 窄接口：屏蔽同步 SQLite 与异步 PostgreSQL 的差异，所有方法返回 Promise。
-//
 // 入网判定与成员状态迁移的决策逻辑在本文件以纯函数给出（decideJoinAttempt / decideTransition），
 // sqlite-store 与 pg-store 都必须走同一份决策——同一语义不允许两套实现各自漂移。
 import { timingSafeEqual } from 'node:crypto';
@@ -230,8 +229,6 @@ export interface UserRecord {
   createdAt: string;
 }
 
-// ---------------------------------------------------------------- 用户组与配额（GC-2）
-
 export const DEFAULT_GROUP_ID = 'grp_default';
 export const DEFAULT_GROUP_CODE = 'default';
 export const DEFAULT_GROUP_NAME = '默认用户组';
@@ -338,8 +335,6 @@ export function validateGroupInput(input: {
 export function currentUtcYearMonth(nowMs: number = Date.now()): string {
   return new Date(nowMs).toISOString().slice(0, 7);
 }
-
-// ---------------------------------------------------------------- 邮箱 OTP（GC-2）
 
 export type EmailOtpPurpose = 'signup' | 'reset_password' | 'change_email';
 
@@ -508,7 +503,6 @@ export type StoreErrorCode =
   | 'member-removed'
   | 'network-not-found'
   | 'user-not-found'
-  // GC-2：用户组 / 唯一活跃管理员 / 邮箱 OTP
   | 'last-admin'
   | 'duplicate-group-code'
   | 'group-not-found'
@@ -527,8 +521,6 @@ export class StoreError extends Error {
     this.code = code;
   }
 }
-
-// ---------------------------------------------------------------- 入网判定（共享决策）
 
 export type JoinDecision = 'authorize' | 'pending' | 'reject' | 'keep' | 'mismatch' | 'limit-reached' | 'removed';
 
@@ -594,8 +586,6 @@ export function decideJoinAttempt(input: JoinDecisionInput): JoinDecision {
   return 'reject';
 }
 
-// ---------------------------------------------------------------- 状态迁移（共享决策）
-
 export interface TransitionOutcome {
   next: MemberStatus;
   /**
@@ -618,7 +608,7 @@ export function decideTransition(status: MemberStatus, action: TransitionAction)
     case 'approve':
       if (status === 'pending') return { next: 'authorized', needsCapacityCheck: true };
       if (status === 'paused') return { next: 'authorized' };
-      if (status === 'authorized') return { next: 'authorized' }; // 幂等
+      if (status === 'authorized') return { next: 'authorized' };
       return 'invalid';
     case 'reject':
       // pending 拒绝入网；mismatch 拒绝候选钥匙——身份可疑一律吊销，
@@ -626,10 +616,10 @@ export function decideTransition(status: MemberStatus, action: TransitionAction)
       if (status === 'pending' || status === 'mismatch') return { next: 'revoked' };
       return 'invalid';
     case 'pause':
-      if (status === 'authorized' || status === 'paused') return { next: 'paused' }; // paused 幂等
+      if (status === 'authorized' || status === 'paused') return { next: 'paused' };
       return 'invalid';
     case 'resume':
-      if (status === 'paused' || status === 'authorized') return { next: 'authorized' }; // authorized 幂等
+      if (status === 'paused' || status === 'authorized') return { next: 'authorized' };
       return 'invalid';
     case 'repin':
       if (status === 'mismatch') {
@@ -639,8 +629,6 @@ export function decideTransition(status: MemberStatus, action: TransitionAction)
       return 'invalid';
   }
 }
-
-// ---------------------------------------------------------------- 窄接口
 
 export interface BootstrapAdminInput {
   email: string;
@@ -693,7 +681,6 @@ export interface GatewayStore {
   getExtendedSettings(): Promise<ExtendedSystemSettings>;
   updateExtendedSettings(patch: ExtendedSettingsPatch): Promise<ExtendedSystemSettings>;
 
-  // 用户与会话
   ensureBootstrapAdmin(input: BootstrapAdminInput): Promise<BootstrapAdminResult>;
   createUser(input: CreateUserInput): Promise<UserRecord>;
   findUserByEmail(email: string): Promise<UserRecord | null>;
@@ -716,7 +703,6 @@ export interface GatewayStore {
   /** 删除用户全部会话（exceptTokenHash 除外），返回删除行数 */
   deleteAllUserSessions(userId: string, exceptTokenHash?: string): Promise<number>;
 
-  // 用户组与配额（GC-2）
   listUserGroups(): Promise<UserGroupRecord[]>;
   getUserGroup(id: string): Promise<UserGroupRecord | null>;
   getUserGroupByCode(code: string): Promise<UserGroupRecord | null>;
@@ -734,11 +720,9 @@ export interface GatewayStore {
   /** 网络属主的有效配额；网络不存在抛 network-not-found */
   resolveNetworkEffectiveQuota(networkId: string, nowMs?: number): Promise<EffectiveUserQuota>;
 
-  // 月度流量（GC-2）
   /** 用户在指定 UTC 年月（YYYY-MM）已累计的中转字节；无行返回 0 */
   getMonthlyRelayUsage(userId: string, yearMonth: string): Promise<number>;
 
-  // 邮箱 OTP（GC-2）
   /**
    * 签发验证码：同 (email, purpose) 冷却窗口内已有活跃验证码时抛 otp-cooldown；
    * 签发把旧的未消费行置为已消费。email 统一 trim + 小写。
@@ -759,7 +743,6 @@ export interface GatewayStore {
   /** 删除全部过期会话，返回删除行数 */
   pruneExpiredSessions(now: number): Promise<number>;
 
-  // 虚拟网络
   /**
    * 普通租户建网数达到有效用户组的 maxNetworks 时抛 quota-exceeded；admin 不受限。
    * 有效组 = 登记组（不存在/配额到期时回退默认组，默认组缺行时兜底 system_settings）。
@@ -774,7 +757,6 @@ export interface GatewayStore {
   /** 级联删除 network_members */
   deleteNetwork(id: string): Promise<void>;
 
-  // 网络成员五态机
   /** 返回 null 表示拒绝不入库 */
   upsertMemberJoinAttempt(input: JoinAttemptInput): Promise<MemberRecord | null>;
   /**

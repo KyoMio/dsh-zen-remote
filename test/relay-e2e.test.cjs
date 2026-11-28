@@ -38,8 +38,6 @@ test.after(() => harness.stop())
 const boot = (opts) => harness.boot(opts)
 const bootIsolated = (opts) => harness.bootIsolated(opts)
 
-// ---- 1. handshake through the real chain -------------------------------------
-
 test('e2e: connect() handshakes through the real gateway and lands online', async () => {
   const env = await boot({ shared: ['session-a'] })
   try {
@@ -56,8 +54,6 @@ test('e2e: connect() handshakes through the real gateway and lands online', asyn
     assert.equal(env.client.handshakeInfo, info)
   } finally { await env.stop() }
 })
-
-// ---- 2. invoke: shared passes, unshared is refused before the fake gateway ----
 
 test('e2e: a shared session invoke returns the fake gateway value, an unshared one is not-shared', async () => {
   const env = await boot({
@@ -133,7 +129,6 @@ test('e2e: officeToPdf/render is a shared-session read whose PDF bytes ride bina
   } finally { await env.stop() }
 })
 
-// ---- 3. stream: frames flow, an unshare kills the stream loudly ---------------
 test('e2e: openStream delivers the pushed frames in order and ends cleanly', async () => {
   const env = await boot({ shared: ['session-a'] })
   try {
@@ -188,8 +183,6 @@ test('e2e: unsharing mid-stream ends the stream with an unshared RelayError and 
   } finally { await env.stop() }
 })
 
-// ---- 4. heartbeat: pings keep it alive, a too-impatient client dies -----------
-
 test('e2e: server pings carry a silent stream past the idle timeout; a smaller idle clock does not', async () => {
   const env = await boot({ shared: ['session-a'], heartbeatMs: 60 })
   try {
@@ -220,8 +213,6 @@ test('e2e: server pings carry a silent stream past the idle timeout; a smaller i
   } finally { await env.stop() }
 })
 
-// ---- 5. caller abort reaches the fake gateway's signal -------------------------
-
 test('e2e: an external abort ends the iteration normally and aborts the upstream subscription', async () => {
   const env = await boot({ shared: ['session-a'] })
   try {
@@ -243,8 +234,6 @@ test('e2e: an external abort ends the iteration normally and aborts the upstream
   } finally { await env.stop() }
 })
 
-// ---- 6. revocation -------------------------------------------------------------
-
 test('e2e: revoking the device on the gateway turns the next invoke into revoked', async () => {
   const env = await bootIsolated({ shared: ['session-a'], invoke: () => ({ page: 'ok' }) })
   try {
@@ -260,8 +249,6 @@ test('e2e: revoking the device on the gateway turns the next invoke into revoked
     assert.equal(env.invokeCalls.length, 0, 'the revoked call never reached the relay server')
   } finally { await env.stop() }
 })
-
-// ---- 7. gateway death and rebirth ----------------------------------------------
 
 test('e2e: a dead gateway reads offline, and the next success after restart reads online again', async () => {
   const env = await bootIsolated({ shared: ['session-a'], invoke: () => ({ page: 'ok', n: 1 }) })
@@ -283,8 +270,6 @@ test('e2e: a dead gateway reads offline, and the next success after restart read
     assert.equal(env.client.state, 'online', 'a successful call lifts offline back to online')
   } finally { await env.stop() }
 })
-
-// ---- 8. T43: the automatic reconnect ladder, end to end --------------------
 
 test('e2e T43: the gateway dies, the client retries on its own, and a restarted gateway brings it back online within the backoff', async () => {
   const env = await bootIsolated({ shared: ['session-a'], invoke: () => ({ page: 'ok' }) })
@@ -342,8 +327,6 @@ test('e2e T43: a device revoked while the client is in the retry loop lands revo
     assert.equal(env.getProxyHits(), quiet, 'not one request after the revocation wall')
   } finally { await env.stop() }
 })
-
-// ---- 9. T23b-2: the sub-client interceptor merges the GLOBAL workspace stream ----
 
 test('e2e T23b-2: the interceptor merges the global workspace stream — local group, filtered remote groups, and a live share travels the whole chain', async () => {
   const env = await boot({ shared: ['session-a'] })
@@ -424,8 +407,6 @@ test('e2e T23b-2: the interceptor merges the global workspace stream — local g
   } finally { await env.stop() }
 })
 
-// ---- T32: the forwarded approval/question events, end to end --------------------
-
 /**
  * The sub-client's own DSH, faked at the seam the intercept wraps: async
  * openWireStream handing out ONE controllable local `$events` stream, and a
@@ -489,10 +470,6 @@ test('e2e T32: a server approval crosses into the local $events virtualized, the
       undefined,
     )
     assert.deepEqual(envelope, { ok: true, value: undefined })
-    // Exactly ONE answer reached the gateway: the real one. The dropped
-    // unshared waterfall is NOT abstained on behalf anymore (T32-fix2) —
-    // the relay's silence keeps that delivery pending at the gateway,
-    // answerable by the server UI or a future subscriber.
     await waitFor(() => env.eventResults.length >= 1)
     assert.deepEqual(env.eventResults[0].payload, {
       args: { clientId: 'srv-events-client', eventId: 'evt-srv-1', outcome: { kind: 'result', value: 'allowed-once' } },
@@ -555,8 +532,6 @@ test('e2e T32: a server approval crosses into the local $events virtualized, the
   } finally { await env.stop() }
 })
 
-// ---- T75: the running-status emit, end to end ------------------------------------
-
 test('e2e T75: a shared session (and its child) running-status emit crosses virtualized; unshared, malformed, and other emits never leave the server', async () => {
   const env = await boot({
     shared: ['session-parent'],
@@ -615,14 +590,10 @@ test('e2e T75: a shared session (and its child) running-status emit crosses virt
   } finally { await env.stop() }
 })
 
-// ---- T42: interface fingerprints over the real chain ---------------------------
-
 test('e2e: injected fingerprints ride the real handshake and compare group by group', async () => {
   const SERVER_FP = { session: 'aaa111', workspace: 'bbb222' }
   const env = await boot({ shared: [], fingerprints: SERVER_FP })
   try {
-    // Different workspace hash: the differing group is named; `events` only
-    // the CLIENT computed, so it lands unavailable — never a difference.
     const different = env.tunedClient({
       computeOwnFingerprints: () => ({ session: 'aaa111', workspace: 'zzz999', events: 'ccc333' }),
     })
@@ -631,15 +602,12 @@ test('e2e: injected fingerprints ride the real handshake and compare group by gr
     assert.deepEqual(different.compat, { identical: ['session'], different: ['workspace'], unavailable: ['events'] })
     await different.stop()
 
-    // The identical map: nothing differs.
     const same = env.tunedClient({ computeOwnFingerprints: () => ({ ...SERVER_FP }) })
     await same.connect()
     assert.deepEqual(same.compat, { identical: ['session', 'workspace'], different: [], unavailable: [] })
     await same.stop()
   } finally { await env.stop() }
 })
-
-// ---- T41a: the terminal panel end to end through the sub-client interceptor ----
 
 /**
  * The sub-client's own DSH process, faked at the same seam as
@@ -717,7 +685,6 @@ test('e2e T41a: terminal/create + terminal/follow work through the sub-client, a
     const createCall = env.invokeCalls.find((call) => call.namespace === 'terminal' && call.method === 'create')
     assert.deepEqual(createCall.args, { agentId: 'session-a', request: { id: 'term-e2e', cols: 80, rows: 24 } }, 'the ORIGINAL session id reached the server')
 
-    // follow rides the stream route; the fake gateway echoes an output frame.
     const stream = await localGateway.wireTap('terminal/follow', { args: { agentId: V('session-a'), id: 'term-e2e', attachmentId: 'att-e2e' } }, undefined, undefined, undefined, { signal: undefined })
     const iterator = stream[Symbol.asyncIterator]()
     const pending = iterator.next()
@@ -740,8 +707,6 @@ test('e2e T41a: terminal/create + terminal/follow work through the sub-client, a
     handle.uninstall()
   } finally { await env.stop() }
 })
-
-// ---- TA-2: the terminal/attach duplex stream end to end ----------------------------
 
 /**
  * TA-2: a stand-in for the host's UplinkInbox (DSH 0.2.2 TerminalInput): the
@@ -808,7 +773,6 @@ test('e2e TA-2: terminal/create + terminal/attach duplex stream through the sub-
       log: () => {},
     })
 
-    // The PTY is created SERVER-side (same as the follow test).
     const created = await localGateway.rpcBridge('terminal/create', { args: { agentId: V('session-a'), request: { id: 'term-e2e', cols: 80, rows: 24 } } }, undefined, undefined)
     assert.equal(created.ok, true)
     await waitFor(() => env.invokeCalls.some((call) => call.namespace === 'terminal' && call.method === 'create'))
@@ -880,8 +844,6 @@ test('e2e TA-2: terminal/create + terminal/attach duplex stream through the sub-
   } finally { await env.stop() }
 })
 
-// ---- T34: the closed-session registry over the real chain --------------------------
-
 test('e2e T34: the server idle-closes a session and the sub-client remote-status.closed carries the virtual id + reason; the unshare route closes through the chain', async () => {
   const env = await boot({ shared: ['session-a'] })
   let statusServer
@@ -912,12 +874,10 @@ test('e2e T34: the server idle-closes a session and the sub-client remote-status
     const collected = collect(stream)
     await waitFor(() => env.streams.some((gate) => gate.call.namespace === 'session' && gate.call.method === 'follow'))
 
-    // The idle sweeper closes the session on the server.
     env.store.unshare('session-a', 'idle')
     const { error } = await collected
     assert.ok(error instanceof Error, 'the open page saw the closure')
     assert.equal(error.code, 'unshared')
-    // The structured reason landed in the interceptor's registry.
     assert.deepEqual(handle.diagnostics().closedSessions, [{ sessionId: virtual, reason: 'idle' }])
 
     // The client route serves it: closed carries the VIRTUAL id + reason, and
@@ -951,7 +911,6 @@ test('e2e T34: the server idle-closes a session and the sub-client remote-status
     assert.deepEqual(await close.json(), { ok: true })
     await waitFor(() => !env.store.isShared('session-a'))
 
-    // A non-virtual id is refused before anything travels.
     env.store.share('session-a')
     const bad = await fetch(`http://127.0.0.1:${statusPort}/_dsh/zen-remote/client/unshare`, {
       method: 'POST',
@@ -999,7 +958,6 @@ test('e2e T73: an idle sweep closing the open page and another session leaves th
       controller.signal,
       { signal: controller.signal },
     ))[Symbol.asyncIterator]()
-    // The history arrives first: the page shows content when the sweep hits.
     const first = page.next()
     await waitFor(() => env.streams.length === 1)
     env.streams[0].push({ type: 'event', event: { type: 'turn/start', seq: 1, time: 1, data: {} } })
@@ -1081,8 +1039,6 @@ test('e2e T73-fix: a re-enabled remote ends the quiet history hold so the host r
     const settled = await next
     assert.deepEqual(settled, { result: { value: undefined, done: true } }, 'the cleared record ends the hold; the host reopens the stream')
 
-    // no waiter leaks: a further successful call (nothing held anymore) is a
-    // plain success, and the page abort is uneventful.
     const again = await localGateway.rpcBridge('session/page', payload, controller.signal, undefined)
     assert.equal(again.ok, true)
     controller.abort()
@@ -1184,8 +1140,6 @@ test('e2e T41b: the changes diff crosses the sub-client http route with the orig
   } finally { await env.stop() }
 })
 
-// ---- T51: the binary upload channel end to end ------------------------------------
-
 test('e2e T51: an upload through the wrapped local route crosses the whole chain with the original id and the same bytes; export refuses locally', async () => {
   // The fake shared handler records the synthetic Request and reads its body
   // stream to the end — the byte-exact observable of the whole chain. The
@@ -1274,8 +1228,6 @@ test('e2e T51: an upload through the wrapped local route crosses the whole chain
     assert.equal(handle.diagnostics().uploadCalls, 2)
     assert.equal(env.apiFetchCalls.length, 1, 'the local upload never traveled')
 
-    // The export refusal stays LOCAL: the server's /api dispatch is never
-    // consulted.
     const exportResponse = await routes.get(SESSION_EXPORT_PATH).fetch(
       new Request(`http://dsh.internal/api/session.export?sessionId=${encodeURIComponent(virtual)}&includeDescendants=true`, { method: 'HEAD' }),
     )
@@ -1291,8 +1243,6 @@ test('e2e T51: an upload through the wrapped local route crosses the whole chain
     await env.stop()
   }
 })
-
-// ---- details passthrough (2026-10-10) ----------------------------------------
 
 // The host rejects an image-bearing prompt with `session/attachment-invalid`
 // whose details.reason is what the client UI maps onto a user-facing line
@@ -1319,16 +1269,10 @@ test('e2e: a host error details.reason crosses the whole chain into the UI envel
     assert.equal(envelope.ok, false)
     assert.equal(envelope.error.code, 'session/attachment-invalid')
     assert.equal(envelope.error.message, '当前模型不支持图片')
-    // Scalars ride, nested objects are stripped by the server sanitizer.
     assert.deepEqual(envelope.error.details, { reason: 'MODEL_DOES_NOT_SUPPORT_IMAGES', count: 1, ok: true })
     handle.uninstall()
   } finally { await env.stop() }
 })
-
-
-
-
-// ---- MS-9: two main servers, one sub-client (the multi-server E2E) ------------
 
 /**
  * One INDEPENDENT main-server stack for the multi-server tests: the same
@@ -1468,7 +1412,6 @@ async function startClientRouteServer(pool, getIntercept) {
   return { port, stop }
 }
 
-/** Post one same-origin JSON body to a client route. */
 function postRoute(port, route, body) {
   return fetch(`http://127.0.0.1:${port}${route}`, {
     method: 'POST',
@@ -1487,7 +1430,7 @@ async function drainInto(iterator, sink) {
       if (result.done === true) break
       sink.push(result.value)
     }
-  } catch { /* the abort path ends here */ }
+  } catch {}
 }
 
 test('e2e MS-9: two main servers pair into one sub-client — the sidebar merges in PAIRING order with -1/-2 names, session/list follows, and unpairing one leaves the other serving', async () => {
@@ -1529,18 +1472,14 @@ test('e2e MS-9: two main servers pair into one sub-client — the sidebar merges
     assert.equal(pairedSecond.ok, true)
     await waitFor(() => pool.entries().length === 2 && pool.entries()[1].client.state === 'online')
     await waitFor(() => pool.entries()[1].serverId === second.serverId)
-    // Duplicate names number in PAIRING order.
     assert.deepEqual(pool.entries().map((entry) => entry.displayName), [`${MS9_NAME}-1`, `${MS9_NAME}-2`])
 
-    // The sub-client half: a controllable local gateway + the POOL install,
-    // with the pool hub wired like index.ts wires it.
     const controller = new AbortController()
     const localGate = makeLocalGate(controller.signal)
     const localGateway = new LocalMergeGateway(localGate)
     const handle = installIntercept({ raw: localGateway, pool, log: () => {} })
     wiring.notePoolEvent = () => handle.notePoolEvent()
 
-    // The merged sidebar stream through the sub-client's own wire adapter.
     const merged = await localGateway.wireTap('workspace/follow', { args: {} }, undefined, localGateway.operatorPeer(), controller.signal, { signal: controller.signal })
     const iterator = merged[Symbol.asyncIterator]()
 
@@ -1616,8 +1555,6 @@ test('e2e MS-9: two main servers pair into one sub-client — the sidebar merges
     assert.deepEqual(afterSecond[0].workspace.title, `${MS9_NAME}-2 · 乙工作区`)
     assert.deepEqual(afterSecond[1], { type: 'order', workspaceIds: ['ws-local', V1('w-1'), V2('w-2')] })
 
-    // The unscoped list merges in the SAME pairing order: local rows first,
-    // then first-paired's, then second-paired's.
     const listEnvelope = await localGateway.rpcBridge('session/list', { args: {} }, undefined, undefined)
     assert.deepEqual(listEnvelope, {
       ok: true,
@@ -1630,8 +1567,6 @@ test('e2e MS-9: two main servers pair into one sub-client — the sidebar merges
       },
     })
 
-    // The client routes over the pool: status reports BOTH in pairing order
-    // with the derived names, the 8-server cap, and no credential material.
     const routes = await startClientRouteServer(pool, () => handle.diagnostics())
     try {
       const status = await fetch(`http://127.0.0.1:${routes.port}/_dsh/zen-remote/client/status`)
@@ -1667,22 +1602,17 @@ test('e2e MS-9: two main servers pair into one sub-client — the sidebar merges
       assert.deepEqual(gone[5], { type: 'order', workspaceIds: ['ws-local', V2('w-2')] })
       assert.ok(gone.every((frame) => !JSON.stringify(frame).includes(V1('w-1')) || frame.type === 'remove'), 'the removed group never re-airs')
 
-      // The removed server's leg is torn down for real.
       assert.equal(pool.entries().length, 1)
       await waitFor(() => firstWsGate.aborted)
 
-      // The state file keeps only the survivor.
       const onDisk = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
       assert.deepEqual(onDisk.servers.map((record) => record.serverId), [second.serverId])
 
-      // The survivor still serves END TO END: a fresh share on ITS side
-      // synthesizes an upsert that crosses with both its sessions.
       second.store.share('s2x')
       const live = await collectFrames(iterator, 4)
       assert.deepEqual(live[0].workspace.workspaceId, V2('w-2'))
       assert.deepEqual(live[0].workspace.sessionIds, [V2('s2a'), V2('s2x')])
 
-      // And the route view shrank to one server.
       const statusAfter = await fetch(`http://127.0.0.1:${routes.port}/_dsh/zen-remote/client/status`)
       const after = await statusAfter.json()
       assert.deepEqual(after.servers.map((entry) => entry.displayName), [MS9_NAME])
@@ -1888,7 +1818,6 @@ test('API-2 e2e: P0 endpoints and all 5 session-scoped $zr/events emits honor sh
       log: () => {},
     })
 
-    // Open merged $events stream
     const merged = await localGateway.wireTap(
       '$events',
       { args: {} },
@@ -1919,7 +1848,6 @@ test('API-2 e2e: P0 endpoints and all 5 session-scoped $zr/events emits honor sh
       { type: 'emit', event: 'goal/activation-changed', args: [{ sessionId: V('session-parent'), goal: { title: 'Ship' } }] },
     ])
 
-    // P0 invoke + stream checks over the real HTTP/NDJSON relay
     const enableRes = await localGateway.rpcBridge('agentTeams/setEnabled', {
       args: { agentId: V('session-parent'), enabled: true },
     })
@@ -1996,7 +1924,6 @@ test('API-4 e2e: forgePanel/follow streams shared session and terminates with un
     env.store.unshare('session-parent')
     await assert.rejects(() => followIter.next(), (err) => err && err.code === 'unshared')
 
-    // Offline writes refuse locally without reaching relay
     await env.killGateway()
     await assert.rejects(() => env.client.invoke('session', 'page', FOLLOW_ARGS), (err) => err.code === 'offline')
     assert.equal(env.client.state, 'offline')

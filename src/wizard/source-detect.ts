@@ -56,30 +56,21 @@ export function normalizeTrustedIp(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined
   const value = raw.trim()
   if (value === '') return undefined
-  // IPv4-in-IPv6 form the gateway itself strips from socket peers.
   const unwrapped = value.toLowerCase().startsWith('::ffff:') ? value.slice(7) : value
   if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(unwrapped)) {
     return unwrapped.split('.').every((part) => Number(part) <= 255) ? unwrapped : undefined
   }
-  // IPv6: hex groups and colons only, at least one colon, no zone index.
   if (/^[0-9a-f:]+$/i.test(unwrapped) && unwrapped.includes(':') && !unwrapped.includes('%')) {
     return unwrapped.toLowerCase()
   }
   return undefined
 }
 
-/** Split the comma-separated trustedProxies value into entries. */
 export function parseProxyList(value: unknown): string[] {
   if (typeof value !== 'string') return []
   return value.split(',').map((entry) => entry.trim()).filter((entry) => entry !== '')
 }
 
-/**
- * Append one IP to the comma-separated list, preserving order, skipping
- * duplicates (the trust-proxy route answers "already trusted" instead of
- * rewriting). Normalization is the caller's job — the route normalizes
- * before merging.
- */
 export function mergeProxyList(current: unknown, ip: string): string {
   const entries = parseProxyList(current)
   if (entries.includes(ip)) return entries.join(',')

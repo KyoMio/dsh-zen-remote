@@ -8,10 +8,8 @@ import type { ReactNode } from 'react';
 import type { WizardT } from './TokenCard.tsx';
 export interface ProxyCardProps {
     t: WizardT;
-    /** Snippet inputs — the domain as typed, the gateway's ACTUAL port. */
     domain: string;
     upstreamPort: number;
-    /** 「我配好了，检查」: closes the card and starts the verification. */
     onCheck: () => void;
     onClose: () => void;
 }

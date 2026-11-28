@@ -390,8 +390,6 @@ test('a declared oversized body is refused before reading', async () => {
   assert.equal(seen.length, before)
 })
 
-// ---- T33a: shares routes ----------------------------------------------------------
-//
 // These routes are host-native: the table, the typert lookup and the agent
 // roster are injected options, so the mock gateway above stays untouched.
 // Each test builds its own handler over a fresh store (the module-level
@@ -1071,7 +1069,6 @@ test('GET shares (Issue #61 case 6): concurrent GETs coalesce session/list, dedu
   assert.equal(projCalls.length, 6, 'each missing sessionId falls back only once across all 4 concurrent GETs')
   assert.ok(parts.maxInFlightProjections <= 3, `expected max concurrency <= 3, got ${parts.maxInFlightProjections}`)
 
-  // Cross-request shared 3-slot semaphore across DISJOINT missing sessionIds.
   const projGates = new Map()
   const enteredIds = []
   t.after(() => { for (const g of projGates.values()) g.resolve() })
@@ -1289,8 +1286,6 @@ test('GET shares (Issue #61 case 8): aborting one concurrent GET does not cancel
   assert.equal(body.shares.find((s) => s.sessionId === 's-miss').title, 'Fallback OK')
 })
 
-// ---- PB-5: the plugin bridge listing -------------------------------------------
-
 async function startBridgeAdmin(options) {
   const bridgeAdmin = await import(ADMIN_URL)
   const handler = bridgeAdmin.createAdminHandler(options)
@@ -1341,7 +1336,6 @@ test('PB-5 GET plugin-bridge: the existing rules hold — via-gateway refused, n
     const via = await request(port, { method: 'GET', path: '/_dsh/zen-remote/admin/plugin-bridge', headers: { 'x-zen-remote-via': 'gateway' } })
     assert.equal(via.status, 403)
     assert.equal(JSON.parse(via.body).error.code, 'via-gateway')
-    // Read-only: anything but GET answers 405.
     const post = await request(port, { method: 'POST', path: '/_dsh/zen-remote/admin/plugin-bridge', headers: sameOrigin(port) })
     assert.equal(post.status, 405)
   } finally { await closeServer(server) }

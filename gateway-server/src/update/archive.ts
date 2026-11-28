@@ -232,7 +232,6 @@ export function extractTarGzSafely(
     throw new Error('Invalid tar archive length (must be a non-empty multiple of 512 bytes)');
   }
 
-  // Pass 1: Validate every header and entry before touching targetDir
   const stagedFiles: Array<{ relPath: string; data: Buffer; mode: number }> = [];
   const seenFilePaths = new Set<string>();
   const dirPrefixes = new Set<string>();
@@ -307,7 +306,6 @@ export function extractTarGzSafely(
     stagedFiles.push({ relPath, data, mode: mode || 0o644 });
   }
 
-  // Pass 2: Materialize validated files into targetDir
   fs.mkdirSync(targetDir, { recursive: true });
   const realRoot = fs.realpathSync(targetDir);
   const rootPrefix = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;

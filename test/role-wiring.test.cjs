@@ -134,7 +134,6 @@ test('apply loads both sub-plugins with the resolved values on the default role'
   const config = { maxUploadBytes: 1024 }
   index.apply(ctx, config)
   assert.equal(calls.length, 2)
-  // Same order as the rows used to sit in the bundle patch: gateway, push.
   assert.equal(calls[0].module.name, 'dsh-zen-remote-gateway')
   assert.equal(calls[1].module.name, 'dsh-zen-remote-push')
   // T22a: the gateway additionally carries the per-apply relay secret, so the
@@ -409,8 +408,6 @@ test('the admin handler resolves config per request, volatile fields included', 
   }
 })
 
-// ---- T22a: relay wiring -------------------------------------------------------
-
 const RELAY_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'relay-server.js')).href
 
 /** Fake ctx like the one above, plus a typertGateway service, so the relay
@@ -547,8 +544,6 @@ test('T22a-fix: the minted relaySecret opens the registered relay handler, a wro
   assert.equal(configThroughGate.status, 401)
 })
 
-// ---- T22c: activity tracking wiring ------------------------------------------
-
 test('T22c + T17: the host role subscribes session/event and starts sweeper + restart watcher; the client role only the watcher', async () => {
   const index = await import(INDEX_URL)
 
@@ -613,7 +608,6 @@ test('T22c + T17: the host role subscribes session/event and starts sweeper + re
   assert.equal(index.getPeerEngine(), undefined, 'the pool disposal also clears the engine slot (PG-8)')
   assert.equal(index.getRelayPool(), undefined, 'the disposal clears the peer role pool slot')
 
-  // A row switching from client to host clears the stale instance too.
   const reinstall = makeCtx()
   index.apply(reinstall.ctx, { role: 'client' })
   assert.notEqual(index.getRelayPool(), undefined, 'a fresh client apply installs a new pool')
@@ -625,7 +619,6 @@ test('T22c + T17: the host role subscribes session/event and starts sweeper + re
 
 test('MS-5: the client role builds the relay pool over the state file, migrates the row credentials into it, and broadcasts a rename', async () => {
   const index = await import(INDEX_URL)
-  // Fresh state file for this test alone.
   const stateFile = path.join(TEMP_HOME, 'zen-remote-state.json')
   fs.rmSync(stateFile, { force: true })
 
@@ -670,7 +663,6 @@ test('MS-5: the client role builds the relay pool over the state file, migrates 
     assert.equal(persisted.servers[0].serverUrl, mockUrl)
     assert.equal(persisted.servers[0].token, 'tok-migrate')
 
-    // The pool dialed the mock; the handshake made it online.
     await waitFor(() => pool.entries().length === 1 && pool.entries()[0].client.state === 'online', 5000, 'the pool client reached the mock relay')
     assert.equal(pool.entries()[0].serverId, 'abcd1234', 'the handshake server id landed on the entry view')
 
@@ -683,7 +675,6 @@ test('MS-5: the client role builds the relay pool over the state file, migrates 
     const push = seen.find((r) => r.url === '/_dsh/zen-remote/relay/v1/device/name')
     assert.equal(push.body, '{"name":"新名字"}', 'the row serverName travelled verbatim to the paired server')
 
-    // An unrelated volatile commit must not touch the servers.
     const before = seen.length
     nameWatcher.listener([['idleHours']])
     await sleep(300)
@@ -854,8 +845,6 @@ test('T22c-fix: the captured session/event listener refreshes the shared table a
   )
 })
 
-// ---- T33a: share-ops wiring -----------------------------------------------------
-
 test('T33a: the host role restores busy on startup, auto-shares fresh top-level sessions, follows forks, and skips children; the client role does none of it', async () => {
   const index = await import(INDEX_URL)
   const sharesFile = path.join(TEMP_HOME, 'zen-remote-state.json')
@@ -918,7 +907,6 @@ test('T33a: the host role restores busy on startup, auto-shares fresh top-level 
   const { ctx, listeners, effectReturns } = makeFullCtx(routes, [{ id: 'live-1', status: 'running' }, { id: 'idle-1', status: 'idle' }])
   index.apply(ctx, { autoShareNewSessions: true })
 
-  // Startup busy restore: the running one is busy again, the idle one is not.
   const adminRoute = routes.find((r) => String(r.path).startsWith('/_dsh/zen-remote/admin'))
   assert.ok(adminRoute, 'the host role registered the admin route carrying the shares surface')
   const res = { status: 0, body: '', setHeader() {}, writeHead(code) { this.status = code }, end(bytes) { if (bytes !== undefined) this.body = bytes.toString() } }
@@ -979,19 +967,16 @@ test('T33a: the host role restores busy on startup, auto-shares fresh top-level 
   relayTeardown()
   assert.equal((await fetchShares()).shares.find((s) => s.sessionId === 'live-1').viewers, 0, 'a disposed relay handler reads as zero viewers, not a crash')
 
-  // The creation feed: a fresh top-level session is auto-shared (row knob on).
   const created = listeners.find((l) => l.event === 'agent/created').listener
   const startup = (id, header) => created({ agent: { id, session: { header: { version: 4, id, createdAt: stamp, isSeeded: false, ...header } } }, source: 'startup' })
   startup('auto-1')
   const after = JSON.parse(fs.readFileSync(sharesFile, 'utf8'))
   assert.ok(after.sessions['auto-1'], 'a fresh top-level session entered the table (autoShare on)')
 
-  // Resume is NOT a fresh creation: a resumed session stays out.
   created({ agent: { id: 'resumed-1', session: { header: { version: 4, id: 'resumed-1', createdAt: stamp, isSeeded: false } } }, source: 'resume' })
   const afterResume = JSON.parse(fs.readFileSync(sharesFile, 'utf8'))
   assert.equal(afterResume.sessions['resumed-1'], undefined, "source 'resume' never shares")
 
-  // A subagent child never enters the table — not even under autoShare.
   startup('child-1', { origin: 'subagent', parentSession: 'auto-1' })
   assert.equal(JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['child-1'], undefined)
 
@@ -1002,7 +987,6 @@ test('T33a: the host role restores busy on startup, auto-shares fresh top-level 
   assert.ok(JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['fork-1'], 'the fork of a shared source is shared')
   startup('fork-2', { parentSession: 'never-heard-of', isSeeded: true })
   assert.ok(JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['fork-2'], 'an unreachable fork still follows autoShare (knob on here)')
-  // And a fresh top-level resume-shaped event is still ignored.
   created({ agent: { id: 'resumed-2', session: { header: { version: 4, id: 'resumed-2', createdAt: stamp, isSeeded: true, parentSession: 'also-unknown' } } }, source: 'resume' })
   assert.equal(JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['resumed-2'], undefined, "source 'resume' never shares, fork header or not")
 
@@ -1024,7 +1008,6 @@ test('T33a: the host role restores busy on startup, auto-shares fresh top-level 
     'a persisted blank session reclaimed via agents.resume is auto-shared',
   )
 
-  // Whereas a resumed session that ALREADY had a turn stays out.
   created({
     agent: {
       id: 'resumed-established-1',
@@ -1072,8 +1055,6 @@ test('T33a: the host role restores busy on startup, auto-shares fresh top-level 
     'a manually unshared blank session stays closed when Turn 1 starts',
   )
 
-  // Re-claiming a manually-unshared blank session via agent/created resets
-  // manuallyUnshared and shares it again.
   created({
     agent: {
       id: 'reused-blank-1',
@@ -1118,7 +1099,6 @@ test('T33a-fix: a throwing agent/created listener is swallowed and warned, never
     'the failure is warned through the logger',
   )
 
-  // And it survives: the next well-formed creation still shares.
   created({
     agent: { id: 'after-boom', session: { header: { version: 4, id: 'after-boom', createdAt: 1, isSeeded: false } } },
     source: 'startup',
@@ -1158,7 +1138,6 @@ test('PB-26a: agent/created records a subagent child in the parent index AT ONCE
     header: { version: 4, id, createdAt: oldStamp, isSeeded: false, origin: 'subagent', parentSession },
   })
 
-  // sidechat.start → agents.create: source 'startup'.
   created({ agent: { id: 'side-startup', session: child('side-startup', 'parent-startup') }, source: 'startup' })
   assert.equal(JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['side-startup'], undefined, 'the child itself still never enters the table')
   onEvent({ id: 'side-startup' }, { type: 'user/message' })
@@ -1180,8 +1159,6 @@ test('PB-26a: agent/created records a subagent child in the parent index AT ONCE
   onEvent({ id: 'nobody' }, { type: 'user/message' })
   assert.deepEqual(JSON.parse(fs.readFileSync(sharesFile, 'utf8')), before, 'an unlinked stranger moves nothing')
 })
-
-// ---- PB-1: the zenRemote service ------------------------------------------------
 
 test('PB-1: BOTH roles provide a zenRemote service whose bridge() registers, validates and disposes', async () => {
   const index = await import(INDEX_URL)
@@ -1247,9 +1224,6 @@ test('PB-1: a row reload swaps in a NEW registry; the old row disposal cannot cl
   second.effects[0]()
   assert.equal(index.getBridgeRegistry(), undefined, 'and its own disposal still clears it')
 })
-
-// ---- T17: live volatile reads, restart watcher, admission walls ---------------
-
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -1412,13 +1386,10 @@ test('T17: a restart-required row change reloads the row exactly once; a live-re
   index.apply(ctx, row)
   assert.equal(restarts.length, 0)
 
-  // A live-read field alone never triggers, even across a full poll window.
   row.serverName = 'after'
   t.mock.timers.tick(2300)
   assert.equal(restarts.length, 0, 'a serverName change never reloads the row')
 
-  // A restart-required field triggers exactly one reload; the watcher is
-  // then disarmed (the reload's fresh apply() starts a new one).
   row.port = 4001
   t.mock.timers.tick(2000)
   assert.equal(restarts.length, 1, 'the port change reloads the row')
@@ -1444,7 +1415,6 @@ test('T17b: a loader/volatile-update dispatch reloads the row immediately, witho
   row.port = 4001
   update.listener()
   assert.equal(restarts.length, 1, 'the dispatch reloaded the row on the spot')
-  // Exactly once: later dispatches and the (already stopped) poll stay quiet.
   row.port = 4002
   update.listener()
   t.mock.timers.tick(2300)
@@ -1474,7 +1444,6 @@ test('resolveRole normalizes to host or client', async () => {
   assert.equal(index.resolveRole({}), 'host')
   assert.equal(index.resolveRole({ role: 'host' }), 'host')
   assert.equal(index.resolveRole({ role: 'client' }), 'client')
-  // Any non-'client' value — typo, wrong type — degrades to host.
   assert.equal(index.resolveRole({ role: 'x' }), 'host')
   assert.equal(index.resolveRole({ role: 'Host' }), 'host')
   assert.equal(index.resolveRole({ role: 123 }), 'host')
@@ -1806,7 +1775,6 @@ test('T6 peer consent split: peer:<nodeId> defaults server-scope plugin consent 
   })
   const base = await listen(server)
   try {
-    // 1. Handshake reports serverScopeConsent=true for peer:abcd1234 and false for external desktop-client abcd1234
     const hsPeer = await fetch(`${base}/_dsh/zen-remote/relay/v1/handshake`, {
       method: 'POST',
       headers: {
@@ -1837,7 +1805,6 @@ test('T6 peer consent split: peer:<nodeId> defaults server-scope plugin consent 
     const hsExtBody = await hsExt.json()
     assert.equal(hsExtBody.plugins['t6-server-panel'].serverScopeConsent, false)
 
-    // 2. /v1/plugin call: external abcd1234 is rejected 403 consent-off; peer:abcd1234 passes consent gate
     const pluginHeaders = {
       'x-zen-remote-secret': secret,
       'x-zen-remote-via': 'gateway',
@@ -1938,7 +1905,6 @@ test('T9: host routes track drifted gateway port via lan-gate-runtime.json, onGa
     return res.json()
   }
 
-  // 1. Mismatched configured port falls back to live lan-gate-runtime.json port.
   const s1 = await readStatus()
   assert.equal(s1.gatewayReachable, true)
   assert.equal(s1.gateway?.port, runtimePort)
@@ -1946,7 +1912,6 @@ test('T9: host routes track drifted gateway port via lan-gate-runtime.json, onGa
   assert.equal(d1.gateway?.reachable, true)
   assert.equal(d1.gateway?.port, runtimePort)
 
-  // 2. onGatewayPort callback updates live port immediately.
   gwCall.config.onGatewayPort(callbackPort)
   const s2 = await readStatus()
   assert.equal(s2.gatewayReachable, true)
@@ -1955,7 +1920,6 @@ test('T9: host routes track drifted gateway port via lan-gate-runtime.json, onGa
   assert.equal(d2.gateway?.reachable, true)
   assert.equal(d2.gateway?.port, callbackPort)
 
-  // 3. gatewayEvent('exit') clears live port so removing runtime file falls back to configured port.
   fs.rmSync(runtimeFile, { force: true })
   gwCall.config.gatewayEvent('exit', { code: 0 })
   const s3 = await readStatus()
@@ -2131,7 +2095,6 @@ test('D23-1: createAdmitFn routes all 6 route groups through connection.authenti
     )
   }, /cannot get property "connection\.authentication" without inject/)
 
-  // 2. Client role (6th call site: full CLIENT_ROUTE_PREFIX): sub-fiber, owner check, 503.
   const client = mountAllRoutes({ role: 'client', withAuthService: true })
   const clientBase = await listen(client.server)
   t.after(() => close(client.server))

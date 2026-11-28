@@ -1,8 +1,6 @@
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
 import { NS } from './locales.ts';
-/** Full props for the session-header directory toggle. */
 export interface MobileNavToggleProps extends PropsRuntime<'conversation.session.header.actions'>, PropsLocale<typeof NS> {
-    /** Bound ctx.layout.toggleSidebar(). */
     toggleSidebar: () => void;
 }
 /**

@@ -1,6 +1,3 @@
-// content — chat markdown readability on phones (2026-08-18). Shares no
-// selector with any other file; appended last in styles/index.ts.
-
 const cssMod = (local: string): string =>
   `:is([class*="_${local}_"], [class$="_${local}"], [class*="_${local} "])`
 

@@ -1,12 +1,10 @@
 // 节点身份与信令验签（PG-5）。gateway-server 是独立 npm 包（tsconfig rootDir=src），
 // 无法 import 主包 src/peer/crypto.ts，这里按 PG-1 的同一套自证明方案与域分隔
 // 字符串实现**网关侧的验证半边**——两侧 canonical 消息必须逐字节一致：
-//
 //   入网签名:  zr-gw-auth-v1|<networkId>|<nodeId>|<challengeHex>|<timestamp>
 //   入网口令:  HMAC-SHA256(key = joinKey utf8) over
 //              zr-join-v1|<networkId>|<nodeId>|<challengeHex>
 //   STUN 探测: zr-stun-probe-v1|<networkId>|<nodeId>|<nonce>|<timestamp>
-//
 // 自证明身份：nodeId = sha256(publicKey bytes) 前 8 位 hex（4 字节）。凡进入
 // 签名消息的 hex 一律先转小写，使消息是「值」的函数而不是「写法」的函数。
 // 验证是边界：畸形输入一律返回 false，绝不抛错。

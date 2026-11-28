@@ -68,8 +68,6 @@ export class SmtpClientError extends Error {
   }
 }
 
-// ---------------------------------------------------------------- 校验
-
 /** 字段命中 CR / LF / NUL 即为头部注入企图（在建立任何连接之前拦截） */
 function rejectHeaderInjection(fields: Array<[string, string | undefined]>): void {
   for (const [name, value] of fields) {
@@ -121,8 +119,6 @@ function validateAll(config: SmtpConfig, input: SendMailInput): void {
     throw new SmtpClientError('SMTP_INVALID_CONFIG', `to is not a valid single mailbox: ${JSON.stringify(input.to)}`);
   }
 }
-
-// ---------------------------------------------------------------- RFC 2047 与正文构造
 
 const NON_ASCII_RE = /[^\x20-\x7E]/;
 /** 单个 RFC 2047 编码词允许的最大 UTF-8 字节数（75 字符编码词壳占 10 + base64 4/3 膨胀） */
@@ -186,7 +182,6 @@ function formatRfc5322Date(date: Date): string {
   const formatted = date.toUTCString().replace(/ GMT$/, '+0000');
   const rfc5322Shape = /^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} [+-]\d{4}$/;
   if (rfc5322Shape.test(formatted)) return formatted;
-  // 极端情形（引擎实现差异）退回手工拼接
   const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -214,8 +209,6 @@ function buildDataPayload(config: SmtpConfig, input: SendMailInput): string {
   const body = normalized.endsWith('\r\n') ? normalized : `${normalized}\r\n`;
   return `${headers}\r\n\r\n${dotStuff(body)}.\r\n`;
 }
-
-// ---------------------------------------------------------------- 会话状态机
 
 interface SmtpReply {
   code: number;
@@ -408,8 +401,6 @@ class SmtpSession {
   }
 }
 
-// ---------------------------------------------------------------- 连接与升级
-
 function isConnectPhaseError(err: Error): Error {
   // 连接建立阶段的系统错误（ECONNREFUSED / ENOTFOUND / EHOSTUNREACH…）归为连接失败
   return new SmtpClientError('SMTP_CONNECT_FAILED', `cannot connect to SMTP server: ${err.message}`);
@@ -515,8 +506,6 @@ function upgradeTlsOnSocket(socket: net.Socket | tls.TLSSocket, host: string, re
   });
 }
 
-// ---------------------------------------------------------------- 认证
-
 /** 解析 EHLO 能力行里的 AUTH 机制清单；没有 AUTH 行返回 null，有 AUTH 行但不含 PLAIN/LOGIN 返回空数组 */
 function parseAuthMechanisms(ehloLines: string[]): string[] | null {
   for (const line of ehloLines) {
@@ -565,8 +554,6 @@ async function authenticate(session: SmtpSession, config: SmtpConfig, ehloLines:
   const finalReply = await session.command(Buffer.from(password, 'utf8').toString('base64'));
   if (finalReply.code !== 235) throw authFailed(finalReply);
 }
-
-// ---------------------------------------------------------------- 主流程
 
 const DEFAULT_TIMEOUT_MS = 15000;
 const DEFAULT_EHLO_DOMAIN = 'gateway.local';

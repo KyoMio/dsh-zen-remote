@@ -268,7 +268,6 @@ export function mergeAndValidateAdvancedTuning(
     }
   }
 
-  // 跨字段不变量
   if (next.gateway.wsPongTimeoutMs <= next.gateway.wsPingIntervalMs) {
     throw new Error('advancedTuning.gateway.wsPongTimeoutMs must be strictly greater than wsPingIntervalMs');
   }

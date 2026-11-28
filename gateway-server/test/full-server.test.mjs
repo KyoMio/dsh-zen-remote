@@ -704,7 +704,7 @@ describe('无泄漏关停', () => {
       sock.close();
     }
 
-    await gw.close(); // 幂等
+    await gw.close();
   });
 
   test('close() 归还全部资源：store、hub、udp、server 逐层收尾不悬挂', async () => {
@@ -717,7 +717,6 @@ describe('无泄漏关停', () => {
 });
 
 // ---------------------------------------------------------------- PC-19 第二片：停止接收后补末批与有界退出
-//
 // 契约：close 先停止 WS/UDP 摄入与周期写入，再经第一片的同一串行 flush 入口
 // 补末批（追平在途轮/合并尾轮，并有界收尾写库在途期间到达的少量新增），最后
 // 才关 store；写失败/存储不响应时在墙钟预算内如实拒绝、报告未确认累计、停净
@@ -1274,7 +1273,6 @@ describe('PC-07 部署配置播种：resolveGatewayConfig → startGateway 生�
     }
   });
 });
-
 
 describe('GC-10：控制台静态投递（Observation C）', () => {
   test('GET /theme-init.js 200 JS；index.html 引用 /theme-init.js、页面内零内联 <script>；CONSOLE_CSP 逐字不变', async () => {

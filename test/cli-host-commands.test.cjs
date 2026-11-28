@@ -113,7 +113,6 @@ function fakePrompter({ inputs = [], confirms = [], selects = [] } = {}) {
   }
 }
 
-/** 组装 CliExecutionContext：真 IPC client 连真 socket。 */
 function makeCtx(mods, { argv, ipc, lang = 'zh', interactive = false, prompter, stdout = captureStdout(), pollIntervalMs, abortSignal }) {
   return {
     args: mods.parseCliArgs(argv),
@@ -128,8 +127,6 @@ function makeCtx(mods, { argv, ipc, lang = 'zh', interactive = false, prompter, 
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
-// ---- 罐头数据 ----------------------------------------------------------------
 
 const PAIR_OK = (role) => ({
   body: () => ({ ok: true, code: 'ABCD2345', expiresAt: Date.now() + 10 * 60 * 1000, role }),
@@ -191,10 +188,6 @@ async function stopHost({ home, handle }) {
   cleanup(home)
 }
 
-// ===========================================================================
-// 验收 1：client 角色下 host * 全部被角色门禁拦截（退出码 1）
-// ===========================================================================
-
 test('角色门禁：client 角色跑 host 全部子命令退出码 1，提示当前角色是 client，且无 admin/wizard 请求外泄', async () => {
   const mods = await loadModules()
   const home = makeHome('gate-client')
@@ -231,10 +224,6 @@ test('角色门禁：client 角色跑 host 全部子命令退出码 1，提示�
     cleanup(home)
   }
 })
-
-// ===========================================================================
-// 验收 2：device pair / list / revoke
-// ===========================================================================
 
 test('host device pair：web 配对——POST {role:"web"}，终端二维码 + 访问地址 + 8 位码 + 有效期；--json 输出结构', async () => {
   const { mods, home, handle, ipc, canned } = await startHost({ tag: 'pair-web', admin: { '/_dsh/zen-remote/admin/pair': PAIR_OK('web') }, wizard: WIZARD_PUBLIC })
@@ -408,10 +397,6 @@ test('host device revoke：--all 交互模式先确认——拒绝则不动，�
   }
 })
 
-// ===========================================================================
-// 验收 3：ingress snippet
-// ===========================================================================
-
 test('host ingress snippet：三种片段都带网关实际端口 3088 与域名', async () => {
   const { mods, home, handle, ipc } = await startHost({ tag: 'snippet', admin: HOST_ADMIN, wizard: WIZARD_PUBLIC })
   try {
@@ -446,10 +431,6 @@ test('host ingress snippet：三种片段都带网关实际端口 3088 与域名
     await stopHost({ home, handle })
   }
 })
-
-// ===========================================================================
-// 验收 4：ingress start 四种模式
-// ===========================================================================
 
 const WIZARD_STOPS = {
   '/_dsh/zen-remote/admin/wizard/caddy/stop': { body: { ok: true, state: 'never-started' } },
@@ -713,10 +694,6 @@ test('host ingress start：非法模式与非交互缺参数报错', async () =>
   }
 })
 
-// ===========================================================================
-// 验收 4b：ingress stop
-// ===========================================================================
-
 test('host ingress stop：--yes 非交互直接停两个进程；交互先确认——拒绝不动', async () => {
   const { mods, home, handle, ipc, canned } = await startHost({ tag: 'stop', admin: HOST_ADMIN, wizard: WIZARD_STOPS })
   try {
@@ -741,10 +718,6 @@ test('host ingress stop：--yes 非交互直接停两个进程；交互先确认
     await stopHost({ home, handle })
   }
 })
-
-// ===========================================================================
-// 验收 5：ingress verify（三灯）
-// ===========================================================================
 
 const VERIFY_OK = { ok: true, pairingCode: 'WEBPAIR8', publicUrl: 'https://tea.example.com', expiresAt: Date.now() + 10 * 60 * 1000 }
 
@@ -878,7 +851,7 @@ test('host ingress verify：Ctrl-C（abortSignal）优雅跳过第 3 盏灯等�
       ...WIZARD_PUBLIC,
       ...WIZARD_STOPS,
       [ROUTES.verify]: (res, seen) => {
-        if (seen.method === 'GET') ac.abort() // 第一次轮询时"用户按下 Ctrl-C"
+        if (seen.method === 'GET') ac.abort()
         const body = seen.method === 'GET' ? { result: 'pending' } : VERIFY_OK
         const bytes = Buffer.from(JSON.stringify(body))
         res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': String(bytes.length) })
@@ -1030,7 +1003,6 @@ test('host ingress start cloudflared：交互询问 CF Token 前打印 4 项权�
     },
   })
   try {
-    // 1) cloudflared 提示权限清单
     const cfCtx = makeCtx(mods, {
       argv: ['host', 'ingress', 'start', '--mode', 'cloudflared'],
       ipc,
@@ -1043,7 +1015,6 @@ test('host ingress start cloudflared：交互询问 CF Token 前打印 4 项权�
     assert.match(cfOut, /Cloudflare Tunnel · 编辑/u)
     assert.match(cfOut, /账户设置 .* 读取/u)
 
-    // 2) lan 多网卡选择 + 等待 gatewayActualHost 变为 0.0.0.0
     const lanCtx = makeCtx(mods, {
       argv: ['host', 'ingress', 'start', '--mode', 'lan'],
       ipc,

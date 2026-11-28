@@ -82,7 +82,6 @@ export const zh = {
   'chipSsh': 'SSH',
   'chipUsage': '用量',
   'chipCustomize': '自定义入口',
-  // --- 插件设置页（T15），主服务端区块 ---
   'settings.summary': '远程访问的配对、设备、网关与推送设置',
   'settings.unavailable': '当前部署未开放这项配置。',
   'settings.readOnly': '当前部署的设置为只读。',
@@ -203,7 +202,6 @@ export const zh = {
   'settings.statusUnknown': '无法读取插件状态',
   'settings.refreshFailed': '状态刷新失败，当前显示的是上一次成功的数据',
   'settings.resetPreview': '保存后恢复为下一层的值',
-  // --- 插件设置页（T16），子客户端区块 ---
   'settings.client.connectTitle': '连接主服务端',
   'settings.client.serverUrl': '服务端地址',
   'settings.client.serverUrlHint': '服务端网关地址，例如 http://192.168.1.10:3088 或 https://dsh.example.com。',
@@ -225,7 +223,6 @@ export const zh = {
   'settings.client.failRoleMismatch': '该配对码不适用于桌面应用端',
   'settings.client.failUnexpected': '服务端回应无法识别，请确认服务端已安装 dsh-zen-remote 2.0.0',
   'settings.client.failLimitReached': '已达主服务端数量上限：请先移除旧服务端，或输入已配对服务端的地址覆盖重配',
-  // --- MS-7 多服务端：卡片头计数、8 台上限红字、已配对主服务端列表 ---
   'settings.client.poolCount': '已配对 {count} / {max} 台',
   'settings.client.poolCapNote': '最多可同时连接 {max} 台主服务端。',
   'settings.client.limitReached': '已配满 {count} / {max} 台主服务端（已达上限）。如需添加新服务端，请先移除旧服务端；输入已配对服务端的地址仍可覆盖重配。',
@@ -259,14 +256,12 @@ export const zh = {
   'settings.client.unpairBusy': '解除中…',
   'settings.client.unpairConfirm': '本机将忘记已保存的服务端令牌（服务端的设备记录不受影响）。确定继续？',
   'settings.client.unpairDone': '本机已忘记令牌；如需彻底失效，请在服务端设备列表中吊销该设备',
-  // --- 会话共享（T33b）：标题行图标、右键菜单项、设置页共享列表 ---
   'shareRemoteOn': '开启远程',
   'shareRemoteOff': '关闭远程',
   'shareRemoteStateOff': '未开启远程',
   // T67: the info-card row's on-state word — the icon only colored this
   // state and never had copy for it.
   'shareRemoteStateOn': '已开启远程',
-  // T67: the info-card row's label.
   'infoRemoteAccess': '远程访问',
   'shareRemoteBusy': '运行中，不计时',
   'shareRemoteRemainingHours': '剩余闲置时间 {count} 小时',
@@ -276,7 +271,6 @@ export const zh = {
   'shareRemoteFailSubagent': '开启远程失败：子智能体会话不能单独开启',
   'shareRemoteFailEmpty': '开启远程失败：会话暂无内容',
   'shareRemoteFailGeneric': '操作失败，请稍后再试',
-  // --- T43 诊断区 ---
   'settings.client.reconnect': '立即重连',
   'settings.client.reconnectBusy': '重连中…',
   'settings.client.statusConnectedName': '已连接到「{serverName}」',
@@ -291,24 +285,20 @@ export const zh = {
   'settings.client.diagRecentFailures': '最近的远程调用失败',
   'settings.client.diagCompatGroups': '指纹有差异的组：{groups}',
   'settings.client.diagCompatCalls': '最近的不兼容调用',
-  // --- RD-3/AU-3 附件入口守卫的诊断行（浏览器端计数，渲染时现读） ---
   'settings.client.diagRemoteDrop': '附件入口守卫',
   'settings.client.diagRemoteDropOk': '已安装 · 拦截 {intercepted} · 重派发 {redispatched} · 文件夹 {blocked} · 放行 {passthrough} · 重包失败 {failed}',
   'settings.client.diagRemoteDropEntries': '分入口 · 拦截 拖拽 {dropI} / 回形针 {pickerI} / 粘贴 {pasteI} · 放行 拖拽 {dropP} / 回形针 {pickerP} / 粘贴 {pasteP}',
   'settings.client.diagRemoteDropOff': '未安装（{reason}）',
-  // --- RD-6 上传改道（fetch-route 拦截）的诊断行：读 remote-status 的 serviceProbe ---
   'settings.client.diagUploadRedirect': '上传改道',
   'settings.client.diagUploadRedirectOk': '已安装 · 上传已接管',
   'settings.client.diagUploadRedirectRefused': '拒装：{reason}',
   'settings.client.diagUploadRedirectPending': '服务注入未触发 · connection {connection} · fileUploads {fileUploads}',
-  // --- CU-4 诊断信息导出（设置页最底部，两种角色都有） ---
   'settings.debug.title': '诊断信息',
   'settings.debug.export': '导出诊断信息',
   'settings.debug.exporting': '正在生成…',
   'settings.debug.hint': '下载一份脱敏后的诊断文件（版本、配置形态、连接诊断、插件日志）。令牌与密钥、对话内容、附件和完整文件路径一律不包含，服务器地址只保留类型。建议从机与主服务器各导一份，可直接附到 GitHub issue。',
   'settings.debug.done': '诊断文件已下载',
   'settings.debug.fail': '导出失败：无法生成诊断报告',
-  // --- PB-5 插件桥：主服务端同意小节 + 子客户端诊断小节 ---
   'settings.bridge.title': '插件桥',
   'settings.bridge.empty': '暂无插件登记插件桥',
   'settings.bridge.loading': '正在读取插件桥登记…',
@@ -324,7 +314,6 @@ export const zh = {
   'settings.bridge.stateOffline': '中继离线',
   'settings.bridge.stateServerTooOld': '服务端 zen-remote 版本过旧',
   'settings.bridge.interceptOff': '本机改道未启用：{reason}',
-  // --- T34 子客户端远程状态：标题行图标、横幅、关闭远程 ---
   'remoteStatusOnline': '远程会话 · 已连接',
   'remoteStatusOffline': '服务端离线，正在重连',
   'remoteStatusMismatch': '与服务端版本不一致，部分功能可能不可用',
@@ -340,8 +329,6 @@ export const zh = {
   'remoteStatusOfflineClick': '服务端离线，无法操作',
   'remoteStatusUnshareFail': '关闭远程失败，请稍后再试',
   'remoteStatusUnshareFailCode': '关闭远程失败（{code}），请稍后再试',
-  // --- PB-14: the unbridged better-sidebar note (a CSS variable the
-  // remote-session stylesheet spends as the empty tab's ::before copy) ---
   'remoteBridgeUnbridgedNote': 'better-sidebar 未在远程会话桥接（服务端未装同版本或未允许），文件与改动请以会话内消息为准',
   // 远程分组标题的后缀（后台 merge-streams 拿不到界面语言，固定用中文）；
   // 这里登记英文对照，供界面侧需要复述同样状态时使用。
@@ -349,13 +336,10 @@ export const zh = {
   'remoteGroupRevoked': '（令牌已吊销）',
   'remoteGroupUnpaired': '（已解除配对）',
   'remoteGroupMismatch': '（版本有差异）',
-  // --- 远程会话拖拽附件（RD-2）：文件夹被拦截时的短暂提示 ---
   'remoteDropFolderBlocked': '远程会话暂不支持拖入文件夹',
-  // --- 2.2.6: 远程会话产物下载（deliverable 卡片 / 文档预览头） ---
   'downloadToLocal': '下载到本机',
   'downloadBusy': '下载中…',
   'downloadFailed': '下载失败',
-  // --- GW-10: 远程访问与配对向导（服务端公网/局域网接入 + 手机/桌面客户端配对） ---
   'wizard.title': '远程访问与设备配对',
   'wizard.subtitle': '配置本机作为服务端（开放手机与另一台电脑连入）或作为客户端连接远端主机',
   'wizard.off': '局域网模式 / 待配置',
@@ -580,7 +564,6 @@ export const zh = {
   'wizard.client.poolCapNote': '最多同时连接 {max} 台主服务端（当前已配对 {count} / {max} 台）',
   'wizard.client.continueAdd': '+ 继续添加另一台',
   'wizard.client.serverPicker': '选择要查看的服务端',
-  // --- PG-9: 节点端（Peer Node）——加入设备网络与设置页双板块 ---
   'wizard.role.peer': '作为节点端（Peer Node）',
   'wizard.role.peerDesc': '加入设备网络，与其他电脑双向互通会话，同时保留手机扫码访问本机',
   'wizard.role.peerPickNote': '切为节点端后，本机加入一台网关组织的设备网络，与网内电脑互相查看会话；本机原有的手机扫码访问不受影响。点击「下一步」粘贴邀请链接或输入中继网关地址申请入网。',
@@ -923,7 +906,6 @@ export const en: Record<MobileNavKey, string> = {
   // is only the fallback name a pairing registers under when that field is
   // empty.
   'settings.client.deviceNameDefault': 'Desktop client',
-  // T60: the pairing button's disabled reason while the device-name draft is invalid.
   'settings.client.fixDeviceName': 'Fix the device name first',
   'settings.client.pairingCode': 'Pairing code',
   'settings.client.pairingCodeHint': 'Generate a desktop-client pairing code on the server\u2019s settings page and enter it here (8 characters; auto-uppercased and filters out 0/O/1/I/L and symbols).',
@@ -937,7 +919,6 @@ export const en: Record<MobileNavKey, string> = {
   'settings.client.failRoleMismatch': 'This pairing code is not valid for desktop clients',
   'settings.client.failUnexpected': 'The server gave an unrecognized answer — make sure it runs dsh-zen-remote 2.0.0',
   'settings.client.failLimitReached': 'The main-server limit is reached: remove an old server first, or enter an already-paired address to re-pair it in place',
-  // --- MS-7 multi-server: card-head count, the 8-server red alert, the paired list ---
   'settings.client.poolCount': '{count} / {max} paired',
   'settings.client.poolCapNote': 'Up to {max} main servers can be connected at the same time.',
   'settings.client.limitReached': 'All {count} / {max} main servers are paired (the limit is reached). To add a new server, remove an old one first; entering an already-paired address still re-pairs it in place.',
@@ -974,7 +955,6 @@ export const en: Record<MobileNavKey, string> = {
   'shareRemoteOn': 'Enable remote',
   'shareRemoteOff': 'Disable remote',
   'shareRemoteStateOff': 'Remote access off',
-  // T67: the info-card row's on-state word and label.
   'shareRemoteStateOn': 'Remote access on',
   'infoRemoteAccess': 'Remote access',
   'shareRemoteBusy': 'Running — not counting down',
@@ -985,7 +965,6 @@ export const en: Record<MobileNavKey, string> = {
   'shareRemoteFailSubagent': 'Enable remote failed: subagent sessions cannot be shared alone',
   'shareRemoteFailEmpty': 'Enable remote failed: the session has no content yet',
   'shareRemoteFailGeneric': 'The action failed — try again later',
-  // --- T43 diagnostics ---
   'settings.client.reconnect': 'Reconnect now',
   'settings.client.reconnectBusy': 'Reconnecting…',
   'settings.client.statusConnectedName': 'Connected to \u201c{serverName}\u201d',
@@ -1000,25 +979,20 @@ export const en: Record<MobileNavKey, string> = {
   'settings.client.diagRecentFailures': 'Recent remote call failures',
   'settings.client.diagCompatGroups': 'Groups with fingerprint differences: {groups}',
   'settings.client.diagCompatCalls': 'Recent incompatible calls',
-  // --- RD-3/AU-3: the attachment-entry guard's diagnostics line (browser-side
-  // counters, read at render time) ---
   'settings.client.diagRemoteDrop': 'Attachment entry guard',
   'settings.client.diagRemoteDropOk': 'Installed · intercepted {intercepted} · redispatched {redispatched} · folders {blocked} · passthrough {passthrough} · rewrap failed {failed}',
   'settings.client.diagRemoteDropEntries': 'By entry · intercepted drop {dropI} / picker {pickerI} / paste {pasteI} · passthrough drop {dropP} / picker {pickerP} / paste {pasteP}',
   'settings.client.diagRemoteDropOff': 'Not installed ({reason})',
-  // --- RD-6: the upload-redirect (fetch-route intercept) diagnostics row ---
   'settings.client.diagUploadRedirect': 'Upload redirect',
   'settings.client.diagUploadRedirectOk': 'Installed · upload wrapped',
   'settings.client.diagUploadRedirectRefused': 'Refused: {reason}',
   'settings.client.diagUploadRedirectPending': 'Service inject never fired · connection {connection} · fileUploads {fileUploads}',
-  // --- CU-4: the diagnostics export (bottom of the settings page, both roles) ---
   'settings.debug.title': 'Diagnostics',
   'settings.debug.export': 'Export diagnostics',
   'settings.debug.exporting': 'Generating…',
   'settings.debug.hint': 'Download a redacted diagnostics file (versions, config shape, connection diagnostics, plugin log). Tokens and secrets, conversation content, attachments and full file paths are never included; server addresses keep only their type. Export one on the client and one on the server — both can be attached to a GitHub issue as-is.',
   'settings.debug.done': 'Diagnostics file downloaded',
   'settings.debug.fail': 'Export failed: the diagnostics report could not be generated',
-  // --- PB-5 plugin bridge: host consent section + sub-client diagnostics ---
   'settings.bridge.title': 'Plugin bridge',
   'settings.bridge.empty': 'No plugin has registered a bridge yet',
   'settings.bridge.loading': 'Loading the bridge registrations…',
@@ -1034,7 +1008,6 @@ export const en: Record<MobileNavKey, string> = {
   'settings.bridge.stateOffline': 'Relay offline',
   'settings.bridge.stateServerTooOld': 'Server zen-remote is too old',
   'settings.bridge.interceptOff': 'Local rerouting not enabled: {reason}',
-  // --- T34 remote-status icon, composer banner, unshare ---
   'remoteStatusOnline': 'Remote session · connected',
   'remoteStatusOffline': 'Server offline — reconnecting',
   'remoteStatusMismatch': 'Version differs from the server — some features may not work',
@@ -1058,14 +1031,10 @@ export const en: Record<MobileNavKey, string> = {
   'remoteGroupRevoked': ' (token revoked)',
   'remoteGroupUnpaired': ' (unpaired)',
   'remoteGroupMismatch': ' (version mismatch)',
-  // --- RD-2: the short toast when a folder drop into a remote session is blocked ---
   'remoteDropFolderBlocked': 'Folders cannot be dropped into a remote session yet',
-  // 2.2.6: remote-session artifact download (deliverable cards / document
-  // preview header).
   'downloadToLocal': 'Download to this computer',
   'downloadBusy': 'Downloading…',
   'downloadFailed': 'Download failed',
-  // --- GW-10: remote access & device pairing wizard ---
   'wizard.title': 'Remote Access & Device Pairing',
   'wizard.subtitle': 'Set up this machine as a server (for phones and other computers) or as a client connected to a remote host',
   'wizard.off': 'LAN mode / Not configured',
@@ -1290,7 +1259,6 @@ export const en: Record<MobileNavKey, string> = {
   'wizard.client.poolCapNote': 'Up to {max} main servers at the same time ({count} / {max} currently paired)',
   'wizard.client.continueAdd': '+ Add Another Server',
   'wizard.client.serverPicker': 'Choose the server to view',
-  // --- PG-9: the peer node (Peer Node) — network join + the settings page's dual sections ---
   'wizard.role.peer': 'As a Peer Node',
   'wizard.role.peerDesc': 'Joins a device network for two-way session access while keeping phone QR access to this machine',
   'wizard.role.peerPickNote': 'As a peer node this machine joins a gateway-organized device network and shares sessions both ways; phone QR access keeps working. Click Next to paste an invite link or enter the gateway address for manual approval.',

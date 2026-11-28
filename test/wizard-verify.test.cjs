@@ -79,8 +79,6 @@ function makeManager(gatewayPort, opts = {}) {
   return { manager, values, probeCalls }
 }
 
-// --- hostPath probe (GW-8) ----------------------------------------------------
-
 test('classifyRootResponse and classifyAdminResponse cover every branch', () => {
   const pairingBody = '<!doctype html><html><body>fetch("/lan-gate/pair/claim",...)</body></html>'
   assert.equal(probe.classifyRootResponse(401, 'text/html; charset=utf-8', pairingBody), 'gateway-pairing-page')
@@ -172,8 +170,6 @@ test('probeHostPath: happy pairing page + admin 403, exposed admin, manual redir
   assert.equal(timeout.reason, 'timeout')
 })
 
-// --- final verification (GW-9) ------------------------------------------------
-
 test('start: the full happy chain answers the pairing material and mints exactly one code', async (t) => {
   const gw = await startMockGateway({ devices: [{ id: 'dev-old' }] })
   t.after(() => new Promise((resolve) => gw.server.close(resolve)))
@@ -218,7 +214,6 @@ test('check: pending until newcomer, cookie verdict, expiry, fingerprint drift, 
   const gw = await startMockGateway({ devices: [{ id: 'dev-old' }] })
   t.after(() => new Promise((resolve) => gw.server.close(resolve)))
 
-  // pending -> pass -> not-started
   {
     const { manager } = makeManager(gw.port)
     assert.deepEqual(await manager.check(), { result: 'not-started' })
@@ -232,7 +227,6 @@ test('check: pending until newcomer, cookie verdict, expiry, fingerprint drift, 
     assert.deepEqual(await manager.check(), { result: 'not-started' })
   }
 
-  // insecure claim / missing claim / different device
   {
     gw.state.devices = []
     gw.state.lastWebClaim = null
@@ -253,7 +247,6 @@ test('check: pending until newcomer, cookie verdict, expiry, fingerprint drift, 
     assert.deepEqual(await third.manager.check(), { result: 'pending' })
   }
 
-  // expiry
   {
     gw.state.pairExpiresAt = Date.now() - 1
     const { manager } = makeManager(gw.port)
@@ -263,7 +256,6 @@ test('check: pending until newcomer, cookie verdict, expiry, fingerprint drift, 
     gw.state.pairExpiresAt = undefined
   }
 
-  // config-fingerprint drift
   {
     const { manager } = makeManager(gw.port)
     assert.equal((await manager.start({ publicUrl: 'https://dsh.example.com' })).ok, true)
@@ -278,7 +270,6 @@ test('check: pending until newcomer, cookie verdict, expiry, fingerprint drift, 
     assert.deepEqual(await second.manager.check(), { result: 'stale' })
   }
 
-  // plain http LAN pairing
   {
     gw.state.devices = [{ id: 'dev-old' }]
     gw.state.lastWebClaim = null
@@ -291,7 +282,6 @@ test('check: pending until newcomer, cookie verdict, expiry, fingerprint drift, 
     assert.deepEqual(await manager.check(), { result: 'pass', deviceId: 'dev-lan', at: 1700000005000 })
   }
 
-  // probeOnly + read-only poll
   {
     gw.state.calls.length = 0
     const { manager, probeCalls } = makeManager(gw.port)
@@ -312,7 +302,6 @@ test('check: pending until newcomer, cookie verdict, expiry, fingerprint drift, 
     )
   }
 
-  // allowUnprobed + desktop-client newcomer
   {
     gw.state.devices = [{ id: 'dev-old', role: 'web' }]
     const failedProbe = { kind: 'unreachable', reason: 'network', detail: 'ECONNREFUSED', ms: 2 }

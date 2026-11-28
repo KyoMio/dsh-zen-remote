@@ -86,7 +86,6 @@ test('installWorkbenchRefClose: capture-phase tap on _explorerRef defers closeOp
     for (const l of [...state.listeners]) l.fn({ target })
   }
 
-  // 1. Official panel open + tap on _explorerRef inside [data-sidebar-right-panel]
   state.officialOpen = true
   const officialRef = new FakeElement({ matchesTags: new Set(['[data-sidebar-right-panel] [class$="_explorerRef"]']) })
   click(officialRef)
@@ -94,7 +93,6 @@ test('installWorkbenchRefClose: capture-phase tap on _explorerRef defers closeOp
   t.mock.timers.tick(0)
   assert.equal(state.officialCollapse.clicks, 1, 'official collapse clicked after setTimeout(0)')
 
-  // 2. If panel already closed before timer fires, closeOpenSidebar is a no-op (never re-opens toggle)
   state.officialOpen = false
   state.betterOpen = true
   const betterRef = new FakeElement({ matchesTags: new Set(['[data-dsh-better-sidebar] [class$="_explorerRef"]']) })
@@ -104,13 +102,11 @@ test('installWorkbenchRefClose: capture-phase tap on _explorerRef defers closeOp
   assert.equal(state.betterToggle.clicks, 0, 'closed panel is never re-opened')
   assert.equal(closeOpenSidebar(), false)
 
-  // 3. Open better-sidebar closes when still open at fire time
   state.betterOpen = true
   click(betterRef)
   t.mock.timers.tick(0)
   assert.equal(state.betterToggle.clicks, 1)
 
-  // 4. Desktop width and non-ref targets do nothing
   state.phone = false
   state.officialOpen = true
   click(officialRef)
@@ -122,7 +118,6 @@ test('installWorkbenchRefClose: capture-phase tap on _explorerRef defers closeOp
   t.mock.timers.tick(0)
   assert.equal(state.officialCollapse.clicks, 1)
 
-  // 5. Teardown removes the exact capture-phase listener
   stop()
   assert.equal(state.listeners.length, 0)
 })

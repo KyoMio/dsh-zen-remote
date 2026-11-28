@@ -1,56 +1,13 @@
-/**
- * The three-in-one state file (MS-1): `<DSH_HOME>/zen-remote-state.json`
- * holds the server's own identity (`serverId`), the shared-session table
- * (`sessions`) and the list of paired relay servers (`servers`) in ONE file,
- * so the three writers — relay-server.ts's loadServerId, share-store.ts's
- * persist, and the pairing operations below — can never clobber each other's
- * top-level fields. Every write goes through {@link writeStateFile}, which
- * reads the CURRENT file first and hands it to the updater: a share-table
- * write preserves `serverId` and `servers`, an identity write preserves the
- * table and the list.
- *
- * The file is 0600 on purpose: `servers` rows carry pairing tokens and the
- * peer identity carries the private seed. The write is the same atomic
- * tmp+rename dance the share table has always used, with a MANDATORY chmod
- * in front of the rename (writeFileSync's `mode` only applies at creation —
- * a leftover `.tmp` from a crashed run would keep its old mode): a chmod
- * that fails aborts the write, removes the tmp and surfaces the error, so a
- * state file is never replaced by one of unknown mode (PC-13). The 0600 is a
- * POSIX promise — on Windows chmodSync can only move the read-only
- * attribute, and nothing here claims ACL equivalence.
- *
- * Migration (MS-1): the pre-multi-server layout kept three separate files —
- * `zen-remote-server.json` (the identity) and `zen-remote-shares.json` (the
- * table) — and the plugin row carried the one paired server's address+token.
- * {@link ensureStateMigrated} folds all three into the state file exactly
- * once, deleting a legacy file only after its data landed on disk. The
- * migration parts are also exported singly: relay-server.ts runs the identity
- * one at its `loadServerId` entry and share-store.ts runs the table one at
- * its startup load, so each writer is correct even when nothing else called
- * the combined migration first.
- *
- * Pure module discipline: no clocks of its own (`Date.now` at the two call
- * sites that need a timestamp), every read tolerant, nothing throws out of
- * the migration helpers — a damaged file degrades to an empty state, never a
- * dead plugin.
- */
-/** The one state file this module owns, always directly under DSH_HOME. */
 export declare const STATE_FILE_NAME = "zen-remote-state.json";
-/** Pre-multi-server identity file, migrated into the state file and deleted. */
 export declare const LEGACY_SERVER_ID_FILE = "zen-remote-server.json";
-/** Pre-multi-server share-table file, migrated into the state file and deleted. */
 export declare const LEGACY_SHARES_FILE = "zen-remote-shares.json";
-/** How many relay servers one sub-client may keep paired at once (MS-2). */
 export declare const MAX_PAIRED_SERVERS = 8;
-/** One row of the persisted share table (verbatim from share-store.ts). */
 export interface PersistedShareRow {
     sharedAt: number;
     lastActivityAt: number;
 }
 export interface PairedServerRecord {
-    /** Local stable entry id (8-hex, `randomBytes(4).toString('hex')`). */
     id: string;
-    /** The server address, normalized by `normalizeServerUrl`. */
     serverUrl: string;
     /** The device pairing token — sensitive, 0600 on disk, NEVER echoed into
      * any state response that leaves the process. */
@@ -58,11 +15,8 @@ export interface PairedServerRecord {
     /** The server's 8-hex id as of the last completed handshake; unset until
      * the first one succeeds. */
     serverId?: string;
-    /** The server's display name as of the last completed handshake. */
     serverName?: string;
-    /** This device's id on that server, as the pairing registered it. */
     deviceId?: string;
-    /** This device's name in that server's table, as last confirmed. */
     deviceName?: string;
     /** When the pairing was first added (epoch ms) — decides the merged
      * sidebar order and the -1/-2 numbering of duplicate display names. */
@@ -74,13 +28,9 @@ export interface PairedServerRecord {
  * `privateKeyHex` seed is the most sensitive material in the whole state
  * file; the 0600 mode is not optional. */
 export interface PeerIdentityRecord {
-    /** 32-byte raw Ed25519 public key, 64 lowercase hex chars. */
     publicKeyHex: string;
-    /** 32-byte raw Ed25519 private seed, 64 lowercase hex chars. */
     privateKeyHex: string;
-    /** `sha256(publicKeyHex bytes)` first 8 hex chars. */
     nodeId: string;
-    /** When the identity was first materialized (epoch ms). */
     createdAt: number;
 }
 /** This node's peer-network membership (PG-2): where the gateway lives,
@@ -94,11 +44,8 @@ export interface PeerNetworkRecord {
     gatewayWsUrl: string;
     /** The gateway's HTTP origin. */
     gatewayHttpOrigin: string;
-    /** The 16-hex network id. */
     networkId: string;
-    /** The invite's join key, when this machine is the one who holds it. */
     joinKey?: string;
-    /** Node ids this machine's user disabled locally (never dial them). */
     disabledNodes?: string[];
     /** The peer cap the gateway announced (`maxPeersFromGateway`); the local
      * `maxServers` config decides whether it wins outright or only lowers. */
@@ -112,7 +59,6 @@ export interface PeerNetworkRecord {
      * (`welcome` with authorized/paused/mismatch). Drives `auth.reconnect` and
      * distinguishes initial join refusals from post-admission revocations. */
     everAdmitted?: boolean;
-    /** When this machine joined (epoch ms). */
     joinedAt: number;
 }
 /** Non-credential banner persisted when the gateway revokes an already-
@@ -128,11 +74,8 @@ export interface PeerRevokedNotice {
  * machine ever saw for `nodeId`, pinned on first sight. A later key for the
  * same id is a `key-mismatch` — only an explicit user re-pin moves it. */
 export interface PinnedPeerKey {
-    /** The anchored 32-byte Ed25519 public key, 64 lowercase hex chars. */
     publicKeyHex: string;
-    /** When the anchor was first pinned (epoch ms). */
     firstSeenAt: number;
-    /** When the anchor last moved (a re-pin; epoch ms). */
     updatedAt: number;
 }
 export interface ZenRemoteStateFile {
@@ -149,7 +92,6 @@ export interface ZenRemoteStateFile {
     peerRevokedNotice?: PeerRevokedNotice;
     pinnedPeers?: Record<string, PinnedPeerKey>;
 }
-/** The one legal shape of a persisted server id (relay-server.ts mints it). */
 export declare function isLegalServerId(value: unknown): value is string;
 /**
  * The tolerant read most callers want: identical to {@link readStateFileStrict}
@@ -194,7 +136,6 @@ export declare function ensureSharesMigrated(stateFile: string): void;
  * Invalid rows are skipped — one hostile record must not hide the rest.
  */
 export declare function listPairedServers(filePath: string): PairedServerRecord[];
-/** What {@link upsertPairedServer} answers. */
 export type UpsertPairingResult = {
     ok: true;
     record: PairedServerRecord;
@@ -234,9 +175,7 @@ export declare function recordServerHandshake(filePath: string, entryId: string,
 }): {
     removedEntryIds: string[];
 };
-/** Remove one entry by id; true when it was actually on the list. */
 export declare function removePairedServer(filePath: string, entryId: string): boolean;
-/** Empty the list; answers how many records went away. */
 export declare function clearPairedServers(filePath: string): number;
 /**
  * The third migration: the pre-multi-server row carried exactly one server's
@@ -249,12 +188,6 @@ export declare function migrateLegacyClientIntoServers(filePath: string, legacyC
     serverUrl?: unknown;
     deviceToken?: unknown;
 }): void;
-/**
- * The combined one-shot migration for a DSH home: identity, share table and
- * (when handed the row's legacy client credentials) the paired-servers seed.
- * Best effort end to end — any failure leaves the files as they are for the
- * next start.
- */
 export declare function ensureStateMigrated(home: string, legacyClient?: {
     serverUrl?: unknown;
     deviceToken?: unknown;
@@ -263,11 +196,8 @@ export declare function ensureStateMigrated(home: string, legacyClient?: {
  * the server id this machine keeps for the RELAY half (which predates the
  * peer network and is deliberately independent of it). */
 export interface PeerIdentityWithServerId {
-    /** 32-byte raw Ed25519 public key, 64 lowercase hex chars. */
     publicKeyHex: string;
-    /** 32-byte raw Ed25519 private seed, 64 lowercase hex chars. */
     privateKeyHex: string;
-    /** The self-certifying 8-hex node id. */
     nodeId: string;
     /** The relay half's identity: an already-paired machine's old 8-hex id,
      * or — on a machine that never had one — the nodeId itself. */
@@ -296,8 +226,6 @@ export interface PeerIdentityWithServerId {
  * the old one.
  */
 export declare function ensurePeerIdentity(filePath: string, now?: number): PeerIdentityWithServerId;
-/** The peer-network membership record, validated at read; absent until a
- * join wrote one. */
 export declare function readPeerNetwork(filePath: string): PeerNetworkRecord | undefined;
 /**
  * Write (or clear, with `undefined`) the peer-network membership. The input
@@ -306,9 +234,7 @@ export declare function readPeerNetwork(filePath: string): PeerNetworkRecord | u
  * passthrough contract.
  */
 export declare function writePeerNetwork(filePath: string, net: PeerNetworkRecord | undefined): void;
-/** Read the non-credential revoked banner record (PAS-3), if present and valid. */
 export declare function readPeerRevokedNotice(filePath: string): PeerRevokedNotice | undefined;
-/** Persist or clear (`undefined`) the post-admission revocation notice. */
 export declare function writePeerRevokedNotice(filePath: string, notice: PeerRevokedNotice | undefined): void;
 /**
  * Toggle one node id on `peerNetwork.disabledNodes` — the per-machine
@@ -317,7 +243,6 @@ export declare function writePeerRevokedNotice(filePath: string, notice: PeerRev
  * un-joined machine disables nobody).
  */
 export declare function setPeerNodeDisabled(filePath: string, nodeId: string, disabled: boolean): void;
-/** What {@link verifyOrPinPeerKey} answers. */
 export type VerifyOrPinPeerKeyResult = {
     ok: true;
     status: 'pinned-new' | 'matched';

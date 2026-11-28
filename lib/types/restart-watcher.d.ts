@@ -46,21 +46,12 @@ export interface RestartWatcherOptions {
      * or failing reload can never trigger a second one (the reload itself
      * re-runs apply(), which starts a fresh watcher). */
     onChange: () => void;
-    /** Poll cadence in ms. Default 2000. */
     intervalMs?: number;
-    /** Injectable timer halves (tests drive ticks by hand). */
     setIntervalImpl?: StartInterval;
     clearIntervalImpl?: ClearInterval;
 }
-/** The two handles {@link startRestartWatcher} gives back: the poll's stop
- * function (the host half hands it to ctx.effect as the disposer) and the
- * immediate check the `loader/volatile-update` listener calls (T17b). */
 export interface RestartWatcher {
     stop(): void;
-    /** One fingerprint comparison right now, bypassing the poll cadence.
-     * Identical semantics to a poll tick that sees a change: fires
-     * {@link RestartWatcherOptions.onChange} at most once, then disarms
-     * itself. */
     checkNow(): void;
 }
 /**

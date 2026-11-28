@@ -1,65 +1,3 @@
-/**
- * The plugin bridge's route interception (PB-4): the sub-client's local
- * DSH process owns a webServer whose `match(pathname)` every request goes
- * through (RT dsh-host-webserver lib/index.js:350-364 — `handle` computes
- * the RAW, undecoded pathname and calls `this.match`). Overriding that one
- * method intercepts every route lookup — including routes registered AFTER
- * us, because the host re-reads the instance method per request. A request
- * aimed at a BRIDGED plugin's declared route, carrying a VIRTUAL session id,
- * cannot be served locally (the session lives on the server): the surrogate
- * handler forwards it through `relay.pluginRequest` (PB-3's
- * `relay/v1/plugin`) with the real id restored, and streams the answer
- * back (PB-21: where the id lives is the route's own declaration — the 2.1
- * query parameter, or a declaration-v2 locator in a prefix route's path
- * segment or the JSON body; the v2 shapes ride the SAME adapter-core
- * locate → classify → rewrite functions the adapters run, and a
- * `prefix: true` route forwards its full matched, rewritten path).
- * Everything else — undeclared routes, local sessions — flows to the
- * original route untouched.
- *
- * PB-22 gives the two remaining declaration-v2 flags their client meaning:
- * a `deny: true` route answers the uniform 503 with reason `route-denied`
- * whenever a REMOTE context touches it — the request locating a virtual id,
- * or the browser's CURRENT session being one (T62's signal) — while a local
- * session passes through exactly as before; a `rewriteIds: true` route's
- * JSON answer is buffered (the 8 MB adapter cap) and deep-scanned, every
- * string EXACTLY equal to one of the request's own real session ids
- * rewritten to its virtual form (`zr~` carries the real id inside, so the
- * request's own hits ARE the read-only mapping — no table is consulted or
- * written), unknown strings passing through untouched.
- *
- * PB-25a adds the position form: `rewriteIds: { fields }` declares the dot
- * paths where the response's NEWLY-CREATED session ids sit (a creation
- * route's `childId` was never in the request, so no value scan can catch
- * it). On top of the value scan, each declared path's non-empty, non-virtual
- * string gains the virtual shell of THIS request's server id; missing paths
- * are no-ops and nothing is ever guessed beyond the declared positions.
- *
- * PB-25b widens the value scan's lookup from the request-local mapping to
- * the request-local mapping UNION the KNOWN-real-session inventory: the
- * merged global streams report every real id the sub-client currently holds
- * (the sidebar's `zr~` rows — subagents.live's object keys, workflows.list
- * rows: ids in the browser's view but not in THIS request), and a string
- * exactly equal to one of those is rewritten too, in the same request-sourced
- * virtual shell. The inventory is READ-ONLY consumption — the scan never
- * touches merge state — and it is read live per answer: a stream refresh
- * replaces its share, and the next answer sees the fresh union (ids that
- * appear between two refreshes wait for the next refresh — the documented
- * ceiling). Without the option the scan is exactly the PB-22 behavior.
- *
- * The un-bridged refusals answer a UNIFORM 503 shape (header
- * `x-zen-remote: unbridged`, JSON body naming the reason) — and, decisive
- * for the security posture, they answer WITHOUT the local plugin handler
- * ever running: a remote session must never execute a plugin route against
- * local state, not even when the bridge is down (docs/adr/0001).
- *
- * The wrap is gated on a structural shape check like the typert and
- * fetch-route ones; uninstall restores `match` only while the instance
- * still holds OUR wrapper — a later wrapper chained over us keeps working,
- * and ours goes inert instead (the same posture as intercept.ts and
- * fetch-route-intercept.ts).
- */
-
 import { IncomingMessage, ServerResponse, type OutgoingHttpHeader, type OutgoingHttpHeaders } from 'node:http'
 import type { BridgeLocator, BridgeRegistry, BridgeStatus, NormalizedBridgeRoute } from './plugin-bridge.js'
 import { routeDeniesRemoteOf, routeLocatorOf, routeMaxBodyOf, routeMethodsOf, routePrefixOf, routeRewriteFieldsOf, routeRewritesIdsOf, routeUpgradesOf } from './plugin-bridge.js'
@@ -344,26 +282,18 @@ export interface PluginRouteFailureRecord {
   reason: string
 }
 
-/** What the client status route surfaces about this interception. */
 export interface PluginRouteInterceptDiagnostics {
   installed: boolean
   shape: WebServerShapeCheck
-  /** Requests forwarded through the relay (virtual ids on declared routes,
-   * everything green). */
   forwarded: number
-  /** Requests answered with the uniform unbridged 503. */
   refused: number
-  /** The refusals keyed by reason. */
   refusalsByReason: Record<string, number>
   /** The most recent refusals, oldest first, capped — time, plugin, reason
    * only, never a query, never a session id. */
   recentFailures: PluginRouteFailureRecord[]
-  /** PB-10: tunnels live RIGHT NOW. */
   tunnelsCurrent: number
-  /** PB-10: tunnels opened / torn down since the install. */
   tunnelsOpened: number
   tunnelsClosed: number
-  /** PB-11: adapter requests forwarded through the relay. */
   adapterForwarded: number
   /** PB-11: adapter JSON answers rewritten by a `client.response` hook, and
    * answers that passed through UNTOUCHED because the buffer cap (8 MB) or
@@ -373,9 +303,7 @@ export interface PluginRouteInterceptDiagnostics {
 }
 
 export interface InstallPluginRouteInterceptOptions {
-  /** The RAW webServer instance (`ctx.webServer[symbols.original]`). */
   webServer: object
-  /** The local declaration registry (the `zenRemote` service's table). */
   registry: BridgeRegistry
   /** SINGLE-SERVER mode: the client relay client; `pluginRequest` is the
    * forwarding door. Required together with {@link getServerId} and
@@ -440,7 +368,6 @@ export interface InstallPluginRouteInterceptOptions {
    * own `pluginLoopback` / `pluginTunnel` carries this secret and passes
    * straight through to the local plugin handler (header stripped). */
   loopbackSecret?: string
-  /** Progress logging, wired to the context logger by index.ts. */
   log?: (format: string, ...args: unknown[]) => void
   /** Per-request forwards lines (T3): volume is one line per request, so
    * they ride the debug channel and only surface at logLevel=debug. */
@@ -448,31 +375,22 @@ export interface InstallPluginRouteInterceptOptions {
   /** Throttle window (ms) for repeated `plugin route/upgrade refused` `log` lines
    * keyed by `${kind}:${plugin}:${reason}`; defaults to 5 minutes (`0` disables). */
   refusalLogWindowMs?: number
-  /** Clock reader for refusal-log throttling; defaults to `Date.now`. */
   now?: () => number
 }
 
 export interface PluginRouteInterceptHandle {
-  /** Restore `match` — ONLY while the instance still holds our wrapper
-   * (chained-over wraps go inert instead). Idempotent. */
   uninstall(): void
   diagnostics(): PluginRouteInterceptDiagnostics
 }
 
-/** Longest failure ring kept for the status surface. */
 const MAX_FAILURES = 10
 
-/** Default 5-minute window for throttling identical refusal info logs. */
 const DEFAULT_REFUSAL_LOG_WINDOW_MS = 5 * 60_000
 
-/** What one declared-route hit carries from the match lookup into its
- * surrogate handler. */
 interface DeclaredHit {
   plugin: string
   version: string
   digest: string
-  /** The declared route path — what an exact route forwards verbatim (a
-   * prefix route forwards its full matched pathname instead). */
   path: string
   /** The EFFECTIVE session-id locator (PB-21, {@link routeLocatorOf}): the
    * declared locator, or the 2.1 query-parameter convention read as one —
@@ -484,7 +402,6 @@ interface DeclaredHit {
   /** The EFFECTIVE forwardable methods (PB-9): the declared list, or
    * `['GET']` when the route declared none. */
   methods: string[]
-  /** The EFFECTIVE body cap (PB-9), in bytes. */
   maxBody: number
   /** PB-22: the route refuses a REMOTE context outright (`deny: true` —
    * local-only data): the surrogate answers `route-denied` instead of
@@ -572,7 +489,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
       'installPluginRouteIntercept requires either `relay` + `getServerId` + `getStatus` (single server) or `getRelayForServer` + `getStatusForServer` (pool)',
     )
   }
-  // The single-server facts, proven present by the guard above.
   const singleRelay = relay as RelayClient
   const singleGetServerId = getServerId as () => string | undefined
   const singleGetStatus = getStatus as () => BridgeStatus[]
@@ -685,7 +601,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
       )
       socket.end(body)
     } catch {
-      // The socket was already gone.
     }
   }
 
@@ -696,8 +611,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
     recentFailures.push({ time: new Date().toISOString(), plugin, reason })
   }
 
-  /** The uniform unbridged 503: one shape for every refusal, the local
-   * plugin handler never reached. */
   const answerUnbridged = (res: ServerResponse, plugin: string, reason: string): void => {
     recordRefusal(plugin, reason)
     logRefusal('route', plugin, reason)
@@ -714,13 +627,11 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
   ) => Promise<void> | void
   type OriginalResource = (request: Request, peer?: unknown) => Promise<Response> | Response
 
-  /** The original route handler when it is worth calling at all. */
   const handlerOf = (route: unknown): OriginalHttpHandler | undefined =>
     route !== undefined && isRecord(route) && typeof (route as { handler?: unknown }).handler === 'function'
       ? (route as { handler: OriginalHttpHandler }).handler
       : undefined
 
-  /** The original WebResource when the matched route is a resource route. */
   const resourceOf = (route: unknown): OriginalResource | undefined =>
     route !== undefined && isRecord(route) && typeof (route as { resource?: unknown }).resource === 'function'
       ? (route as { resource: OriginalResource }).resource
@@ -799,7 +710,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
       try {
         this.bridgeController?.close()
       } catch {
-        // Controller already closed or errored.
       }
     }
 
@@ -901,7 +811,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
         try {
           this.bridgeController?.error(error ?? new Error('Response stream aborted'))
         } catch {
-          // Controller already closed or errored.
         }
       }
       this.emit('close')
@@ -1085,8 +994,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
         res.writeHead(404)
         res.end()
       }
-      // Chained-over: inert passthrough, exactly the posture of the other
-      // intercepts.
       if (!installed || isLoopbackBypass(req)) {
         await passthrough()
         return
@@ -1322,7 +1229,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           try {
             res.destroy()
           } catch {
-            // Already gone.
           }
           return
         }
@@ -1614,7 +1520,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           try {
             res.destroy()
           } catch {
-            // Already gone.
           }
           return
         }
@@ -1625,8 +1530,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
       }
     }
 
-  // ---- PB-11: the adapter interception ---------------------------------------
-  //
   // An adapter (src/adapters/, validated into a NormalizedAdapter by the
   // wiring) claims routes of a NON-cooperative plugin: the match lookup
   // below hands one of those requests to a surrogate that locates the
@@ -1682,8 +1585,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
         }
         await callOriginalHttp(originalHandler, req, res, peer)
       }
-      // Chained-over: inert passthrough, exactly the posture of the other
-      // intercepts.
       if (!installed || isLoopbackBypass(req)) {
         await passthrough()
         return
@@ -1801,12 +1702,10 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           answerUnbridged(res, plugin, 'bad-query')
           return
         }
-        // Remote: the route's method wall, then per-id server walls.
         if (!route.methods.includes(method)) {
           answerUnbridged(res, plugin, 'method-not-bridged')
           return
         }
-        // MS-4: one home server for every located id.
         const home = serverOfHits(verdict.hits)
         if (home === 'bad-query' || home === 'server-changed') {
           answerUnbridged(res, plugin, home)
@@ -1823,7 +1722,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           return
         }
 
-        // Real ids in, coordinates rewritten.
         const rewrite = rewriteAdapterRequest(route, pathname, searchParams, bodyGiven ? parsedBody : undefined, verdict.hits, (virtualId) => fromVirtual(virtualId)!.id)
         // The client hook: refuse, or replace the parsed body wholesale.
         // The hook sees the REWRITTEN body — the ids are already real (the
@@ -1857,8 +1755,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
 
         controller = new AbortController()
         adapterForwarded += 1
-        // The forward. A body-locating route sends its (possibly rewritten)
-        // buffer; any other body rides the cooperative counting gate.
         const accept = typeof req.headers.accept === 'string' ? req.headers.accept : undefined
         const range = typeof req.headers.range === 'string' ? req.headers.range : undefined
         const requestContentType = typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined
@@ -1921,8 +1817,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
         const responseHook = adapter.hooks.client?.response
         const rewriteCandidate = responseHook !== undefined && !route.stream && contentType !== null && contentType.includes('application/json')
         if (!rewriteCandidate) {
-          // The verbatim pump: chunk-for-chunk with real backpressure, the
-          // cooperative surrogate's discipline.
           res.writeHead(response.status, {
             ...(contentType !== null ? { 'content-type': contentType } : {}),
             ...(responseLength !== null ? { 'content-length': responseLength } : {}),
@@ -1934,9 +1828,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           res.end()
           return
         }
-        // The buffered rewrite: the whole answer (≤ 8 MB), parsed, hooked,
-        // re-serialized with a corrected content-length. Past the cap — or
-        // on a parse/hook failure — the answer passes through untouched.
         const reader = response.body!.getReader()
         const chunks: Buffer[] = []
         let size = 0
@@ -2029,7 +1920,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           try {
             res.destroy()
           } catch {
-            // Already gone.
           }
           return
         }
@@ -2090,8 +1980,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
     return route
   }
 
-  // ---- PB-10: the WebSocket upgrade interception -----------------------------
-  //
   // The host's upgrade handler reads `this.upgrades.get(pathname)` (RT
   // dsh-host-webserver — the probe verified the shape on real instances).
   // Shadowing that ONE method on the raw instance intercepts every upgrade
@@ -2170,7 +2058,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
         try {
           socket.destroy()
         } catch {
-          // Already gone.
         }
       }
       // The post-101 refusal channel: the handshake is OUT, so no HTTP
@@ -2216,12 +2103,9 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
         return
       }
 
-      // ---- the local pipe: an in-memory socket behind the real handler ----
       let localSocket: Duplex | undefined
       const startLocal = (): void => {
         if (typeof originalHandler !== 'function') {
-          // No local handler to serve the local verdict through — the
-          // exchange is dead either way.
           destroySocket()
           return
         }
@@ -2261,7 +2145,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           try {
             pipe.destroy()
           } catch {
-            // Already gone.
           }
         })
         localSocket = pipe
@@ -2275,7 +2158,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
         ).catch(() => destroySocket())
       }
 
-      // ---- the remote pipe: the PB-10 tunnel, frame by frame -------------
       let tunnelHandle: { tunnel: string; frames: AsyncIterable<Uint8Array> } | undefined
       // MS-4: the server the tunnel was opened on — set together with
       // tunnelHandle, the relay every later send and the close travel.
@@ -2292,13 +2174,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
         teardownTunnel()
         destroySocket()
       }
-      /** ONE text frame onto the OPEN tunnel: the ids named by `hits`
-       * rewritten real (an empty list — the unsubscribe-all — crosses
-       * verbatim), re-framed MASKED (client style — the server's send gate
-       * parses and re-checks them), sent in the chain's order. A transport
-       * failure tears the whole exchange down (counter, close, socket) —
-       * never a silent broken flag: that would leak `tunnelsCurrent` and
-       * leave the browser hanging on a dead tunnel. */
       const sendTextUpstream = async (frame: Rfc6455Frame, parsedJson: unknown, hits: AdapterIdHit[]): Promise<void> => {
         if (upstreamBroken || tunnelHandle === undefined || tunnelServer === undefined) return
         const rewrite = hits.length > 0
@@ -2360,7 +2235,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
                     outPayload = Buffer.from(JSON.stringify(scanned), 'utf8')
                     hooked = true
                   }
-                  // Neither hook applies: the frame crosses verbatim.
                   if (!hooked) outPayload = frame.payload
                 } catch {
                   // A frame that will not parse (or a hook that threw)
@@ -2386,7 +2260,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
               }
             }
           } catch {
-            // The tunnel transport died — the browser socket follows below.
           }
           if (!socketGone()) destroySocket()
         })()
@@ -2449,7 +2322,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           try {
             localSocket.destroy()
           } catch {
-            // Already gone.
           }
           return
         }
@@ -2461,7 +2333,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           return
         }
         const serverId = home.serverId
-        // This frame's ids join the connection-wide mapping (see idMapping).
         for (const idHit of verdict.hits) idMapping.set(fromVirtual(idHit.value)!.id, idHit.value)
         if (tunnelHandle === undefined) {
           const status = statusesOfServer(serverId).find((entry) => entry.plugin === plugin)
@@ -2562,7 +2433,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
       try {
         socket.destroy()
       } catch {
-        // Already gone.
       }
     })
 
@@ -2582,7 +2452,7 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           else fn(req, socket, head)
           return
         }
-        try { socket.destroy() } catch { /* Already gone. */ }
+        try { socket.destroy() } catch {}
       }
       // The host never awaits an upgrade handler — the async body runs on
       // its own and every failure path owns the socket's teardown.
@@ -2604,7 +2474,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
         callOriginalUpgrade()
       }
       try {
-        // ONE parse of the query — the session parameter's home.
         let searchParams: URLSearchParams
         try {
           searchParams = new URL(req.url ?? '/', 'http://local').searchParams
@@ -2655,7 +2524,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           answerUnbridgedSocket(socket, declared.plugin, bridgeStatus?.reason ?? 'not-on-server')
           return
         }
-        // ---- bridged: open the byte tunnel (PB-10) ---------------------
         const controller = new AbortController()
         socket.on('close', () => controller.abort())
         const wsKey = typeof req.headers['sec-websocket-key'] === 'string' ? req.headers['sec-websocket-key'] : undefined
@@ -2699,7 +2567,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
         tunnelsCurrent += 1
         tunnelsOpened += 1
         log?.('tunnel open for %s: %s', declared.path, tunnel.tunnel)
-        // ---- downstream: tunnel frames → the browser socket -------------
         void (async () => {
           try {
             for await (const chunk of tunnel.frames) {
@@ -2731,7 +2598,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
           // travelled as data), so the socket is cut the honest way.
           if (!socketGone()) socket.destroy()
         })()
-        // ---- upstream: browser bytes → ordered sends --------------------
         let sendSeq = 0
         let upstreamBroken = false
         let pending = Promise.resolve()
@@ -2743,9 +2609,6 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
             const bytes = new Uint8Array(part)
             const seq = sendSeq
             sendSeq += 1
-            // ONE in-flight send at a time: each chunk chains behind the
-            // previous answer, which is what keeps the server-side sequence
-            // gate satisfied and the byte order intact.
             pending = pending.then(async () => {
               if (upstreamBroken) return
               try {
@@ -2765,18 +2628,15 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
         socket.on('close', teardownTunnel)
         socket.on('error', teardownTunnel)
         } catch {
-          // Any unexpected failure in the bridged path: the socket goes.
           try {
             socket.destroy()
           } catch {
-            // Already gone.
           }
         }
       })().catch(() => {
         try {
           socket.destroy()
         } catch {
-          // Already gone.
         }
       })
       void originalHandler

@@ -35,9 +35,6 @@ import { REMOTE_SERVER_ATTRIBUTE } from '../../client-data/model-group-side.ts'
  * mounted, and an attribute + stylesheet survives every re-render untouched.
  */
 
-/** The CURRENT main-view session id, the publishMain way (see the module
- * comment). Shared by the session marker and the bridge stamp — both key on
- * the same "which session is on screen" answer. */
 function currentMainSessionIdOf(ctx: ClientContext): string | undefined {
   const { byId } = ctx.sessions.list.getSnapshot()
   const uiSession = ctx.get('uiSession') as { current?: { value?: { key?: unknown } } } | undefined
@@ -48,10 +45,6 @@ function currentMainSessionIdOf(ctx: ClientContext): string | undefined {
     : mainSessionIdOf(byId)
 }
 
-/** The unbridged note copy in the BROWSER's language (the plugin's own
- * namespace carries both dictionaries; the framework `t` seat is not
- * reachable from a non-React effect, so the navigator's language picks —
- * `zh*` reads Chinese, everything else English). */
 function bridgeNoteOf(language: string | undefined): string {
   const key = 'remoteBridgeUnbridgedNote' as const
   return typeof language === 'string' && language.startsWith('zh') ? zh[key] : en[key]
@@ -96,17 +89,6 @@ export function installRemoteSessionGuard(ctx: ClientContext): void {
     }
   }, 'dsh-zen-remote: remote-session attribute')
 
-  // The bridge stamp (PB-14): while a REMOTE session is on screen, the
-  // remote-status poll's `bridgedPlugins` decides whether better-sidebar is
-  // bridged RIGHT NOW — bridged, the T53 hiding rules lift (the panels read
-  // the server's data through the adapter) and the html carries
-  // `data-zr-bridge-dsh-better-sidebar="1"`; not bridged, the rules stay
-  // and the html carries the unbridged note copy as a CSS variable the
-  // stylesheet spends on the empty tab body. The subscription rides
-  // subscribeIfVirtual — a LOCAL session (or a host page) never polls, and
-  // the attribute comes off; better-sidebar not installed or the server not
-  // paired simply never appear in `bridgedPlugins`, so the stamp never
-  // fires from this side alone.
   ctx.effect(() => {
     const root = document.documentElement
     const store = getRemoteStatusStore()
@@ -135,8 +117,6 @@ export function installRemoteSessionGuard(ctx: ClientContext): void {
         applyBridge()
         return
       }
-      // MS-6: remote A → remote B keeps the subscription, but the verdict
-      // belongs to the session's own server and must be re-judged.
       if (virtualNow) {
         applyBridge()
         return

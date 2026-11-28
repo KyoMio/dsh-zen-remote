@@ -175,8 +175,6 @@ test('D23-4: ui-primitives dual-generation CSS Module selectors match _local_has
     }
   }
 
-  // Specifically verify the compat.css.ts permission menu `:not(:has(:is(...)))` guard
-  // suppresses the fallback ::before rule when any generation of itemIcon is present.
   const menuRule = COMPAT_CSS.match(/button\[role="menuitem"\]:not\(:has\((:is\([^)]+\))\)\)::before/)
   assert.ok(menuRule, 'compat permission menu :not(:has(:is(...)))::before rule must exist')
   const iconClause = menuRule[1]

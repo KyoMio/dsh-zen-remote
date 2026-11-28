@@ -24,7 +24,6 @@ const RELAY_POOL_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'relay-po
 
 const IS_WIN = process.platform === 'win32'
 
-/** 短临时 <DSH_HOME>：Unix socket 路径上限（macOS ~104B）内的安全长度。 */
 function makeHome(tag) {
   return fs.mkdtempSync(path.join('/tmp', `dshzr-${tag}-`))
 }
@@ -85,7 +84,6 @@ async function waitFor(fn, timeoutMs, message) {
   assert.ok(await fn().catch(() => false), `${message}${lastError === undefined ? '' : ` (last error: ${lastError})`}`)
 }
 
-/** 受控 delegate 替身：ping 的字段全部可调，三个角色路由可挂录妆替身。 */
 function baseDelegate(overrides = {}) {
   const seen = []
   const mark = (via) => async (req, res) => {
@@ -110,8 +108,6 @@ function baseDelegate(overrides = {}) {
   }
 }
 
-// ---- candidateSocketPaths（纯函数，两平台都钉形状） -----------------------------
-
 test('candidateSocketPaths: unix 下从 zen-remote-cli.sock 退到 -8.sock；win32 是命名管道', async () => {
   const { candidateSocketPaths, CLI_SOCKET_BASENAME } = await import(IPC_URL)
   assert.equal(CLI_SOCKET_BASENAME, 'zen-remote-cli')
@@ -128,8 +124,6 @@ test('candidateSocketPaths: unix 下从 zen-remote-cli.sock 退到 -8.sock；win
   assert.equal(win[1], '\\\\.\\pipe\\dsh-zen-remote-cli-2')
   assert.equal(win[7], '\\\\.\\pipe\\dsh-zen-remote-cli-8')
 })
-
-// ---- 验收 1：socket 绑定 / 占用退避 / 死文件清理复用 ------------------------------
 
 test('IPC socket 绑定到 zen-remote-cli.sock（0600）；被占用时退到 -2.sock；死文件清理后原路径复用', { skip: IS_WIN }, async () => {
   const ipc = await import(IPC_URL)
@@ -184,8 +178,6 @@ test('IPC socket 绑定到 zen-remote-cli.sock（0600）；被占用时退到 -2
   }
 })
 
-// ---- 验收 2：ping 协议握手 -------------------------------------------------------
-
 test('GET /ping 携带协议版本、插件版本、PID、role 与 serves/connects，响应头带双版本', async () => {
   const ipc = await import(IPC_URL)
   const home = makeHome('ping')
@@ -233,13 +225,10 @@ test('GET /ping 携带协议版本、插件版本、PID、role 与 serves/connec
   }
 })
 
-// ---- 验收 3：POST /config 真写盘 + 解遮蔽 + env 遮蔽拒绝 -------------------------
-
 test('POST /config 写 lan-gate.config.json、解除 row 与 cordis.patch.yml 遮蔽并触发 checkNow；env 遮蔽返回 409', async () => {
   const ipc = await import(IPC_URL)
   const { writeCliConfig, ENV_VAR_BY_FIELD } = await import(WRITER_URL)
 
-  // 字段映射表钉形状（CLI 提示要靠它报变量名）。
   assert.equal(ENV_VAR_BY_FIELD.port, 'LAN_GATE_PORT')
   assert.equal(ENV_VAR_BY_FIELD.host, 'LAN_GATE_HOST')
   assert.equal(ENV_VAR_BY_FIELD.targetPort, 'LAN_GATE_TARGET_PORT')
@@ -272,7 +261,6 @@ test('POST /config 写 lan-gate.config.json、解除 row 与 cordis.patch.yml �
     '    role: keepme',
     '',
   ].join('\n'))
-  // 只剩一个键的 config 块：清空后应保留 config: {}。
   const patch2Path = path.join(home, 'profiles', 'headless', 'cordis.patch.yml')
   fs.mkdirSync(path.dirname(patch2Path), { recursive: true })
   fs.writeFileSync(patch2Path, [
@@ -311,7 +299,6 @@ test('POST /config 写 lan-gate.config.json、解除 row 与 cordis.patch.yml �
     const post = (body) => sockRequest(server.socketPath, 'POST', ipc.CLI_CONFIG_ROUTE, body)
     const file = () => JSON.parse(fs.readFileSync(path.join(home, 'lan-gate.config.json'), 'utf8'))
 
-    // set 两个键：落盘 0600、返回生效值、checkNow 触发一次。
     const r1 = await post({ set: { port: 4100, serverName: 'cli-host' } })
     assert.equal(r1.status, 200)
     const b1 = JSON.parse(r1.body)
@@ -323,7 +310,6 @@ test('POST /config 写 lan-gate.config.json、解除 row 与 cordis.patch.yml �
     if (!IS_WIN) assert.equal(fs.statSync(path.join(home, 'lan-gate.config.json')).mode & 0o777, 0o600)
     assert.equal(checkNowCount, 1)
 
-    // row 层遮蔽：idleHours 在 row 上有旧值 → 写盘同时删 row 键，值穿透到 file 层。
     const r2 = await post({ set: { idleHours: 72 } })
     assert.equal(r2.status, 200)
     assert.equal(JSON.parse(r2.body).values.idleHours, 72)
@@ -331,7 +317,6 @@ test('POST /config 写 lan-gate.config.json、解除 row 与 cordis.patch.yml �
     assert.equal('serverName' in row, false, 'the earlier set target left the row too')
     assert.equal(row.turnFoldDesktop, false, 'row keys outside set/unset stay untouched')
 
-    // cordis.patch.yml 解遮蔽：只删 dsh-zen-remote 块里的 role 行，别的键、别的插件不动。
     const r3 = await post({ set: { role: 'host' } })
     assert.equal(r3.status, 200)
     assert.equal(JSON.parse(r3.body).values.role, 'host', 'the file layer wins after unshadowing')
@@ -343,9 +328,6 @@ test('POST /config 写 lan-gate.config.json、解除 row 与 cordis.patch.yml �
     assert.equal(/^ {4}serverName:/mu.test(zenBlock), false, 'the r1 set un-shadowed the stale patch serverName too')
     assert.match(blockOf(patchAfter, 'other-plugin'), /^ {4}role: keepme/mu, 'other plugins untouched')
 
-    // 兜底扫描 profiles 下的每个 cordis.patch.yml（headless 未指名也在扫描范围内）。
-    // 这次 set 同时清掉 patch 里残留的 trustedProxies 旧值 —— 块被清空，
-    // 应保留一行 config: {}。
     await post({ set: { trustedProxies: '127.0.0.1' } })
     const patchMid = fs.readFileSync(patchPath, 'utf8')
     assert.match(blockOf(patchMid, 'dsh-zen-remote'), /^ {2}config: \{\}/mu, 'the emptied config block keeps a config: {} line')
@@ -353,14 +335,12 @@ test('POST /config 写 lan-gate.config.json、解除 row 与 cordis.patch.yml �
     assert.equal(/^ {4}role:/mu.test(patch2After), false, 'the fallback scan unshadowed the other profile too')
     assert.match(patch2After, /^ {2}config: \{\}/mu, 'the other profile block keeps a config: {} line too')
 
-    // unset：删 file 键 + 删 row 键 + patch 键幂等（早已解遮蔽，不再有残留）。
     const r4 = await post({ unset: ['serverName'] })
     assert.equal(r4.status, 200)
     assert.equal('serverName' in file(), false, 'the unset key left the file')
     assert.equal('serverName' in row, false, 'the unset key left the row')
     assert.equal(/^ {4}serverName:/mu.test(blockOf(fs.readFileSync(patchPath, 'utf8'), 'dsh-zen-remote')), false, 'unset leaves no stale key behind')
 
-    // env 遮蔽：set 与 unset 都拒，且不落盘。
     process.env.LAN_GATE_PORT = '3000'
     try {
       const r5 = await post({ set: { port: 5000 } })
@@ -386,7 +366,6 @@ test('POST /config 写 lan-gate.config.json、解除 row 与 cordis.patch.yml �
       delete process.env.DSH_PUSH_SUMMARY
     }
 
-    // set / unset 全空：无写盘动作，也不触发 checkNow。
     const before = fs.readFileSync(path.join(home, 'lan-gate.config.json'), 'utf8')
     const r7 = await post({})
     assert.equal(r7.status, 200)
@@ -397,8 +376,6 @@ test('POST /config 写 lan-gate.config.json、解除 row 与 cordis.patch.yml �
     cleanup(home)
   }
 })
-
-// ---- 验收 4：host 角色的路由转交与门禁 -------------------------------------------
 
 test('host 角色：wizard/admin/debug-report 免 Cookie 直达 delegate，client 配对路由 409 wrong-role', async () => {
   const ipc = await import(IPC_URL)
@@ -465,8 +442,6 @@ test('host 角色：wizard/admin/debug-report 免 Cookie 直达 delegate，clien
   }
 })
 
-// ---- 验收 5：client 角色经 IPC 直操 relayPool ------------------------------------
-
 test('client 角色：IPC 的 client/status、claim、unpair 直操真实 relayPool；admin/wizard 409 wrong-role', async () => {
   const ipc = await import(IPC_URL)
   const { createClientHandler } = await import(CLIENT_ROUTES_URL)
@@ -513,7 +488,6 @@ test('client 角色：IPC 的 client/status、claim、unpair 直操真实 relayP
     server = await ipc.createCliIpcServer({ dshHome: home, delegate })
     const sock = server.socketPath
 
-    // 角色门禁：host 侧路由全拒。
     const wizard = await sockRequest(sock, 'GET', '/_dsh/zen-remote/admin/wizard/status')
     assert.equal(wizard.status, 409)
     const wizardBody = JSON.parse(wizard.body)
@@ -521,14 +495,12 @@ test('client 角色：IPC 的 client/status、claim、unpair 直操真实 relayP
     assert.equal(wizardBody.error.role, 'client')
     assert.equal(wizardBody.error.required, 'host')
 
-    // status / claim / unpair 直达 client handler。
     const status0 = await sockRequest(sock, 'GET', '/_dsh/zen-remote/client/status')
     assert.equal(status0.status, 200)
     const body0 = JSON.parse(status0.body)
     assert.equal(body0.state, 'unpaired')
     assert.deepEqual(body0.servers, [])
 
-    // claim：兑换（真打 mock 的 claim-desktop）→ 落入 pool → pool 拨号握手。
     const claim = await sockRequest(sock, 'POST', '/_dsh/zen-remote/client/claim', { serverUrl: mockUrl, code: 'ABCD2345', name: 'cli-test' })
     assert.equal(claim.status, 200, claim.body)
     const claimBody = JSON.parse(claim.body)
@@ -548,7 +520,6 @@ test('client 角色：IPC 的 client/status、claim、unpair 直操真实 relayP
     assert.equal(body1.servers[0].serverId, 'abcd1234')
     assert.equal(body1.servers[0].state, 'online')
 
-    // unpair：经 IPC 移除该条目（写状态文件、停 client）。
     const unpair = await sockRequest(sock, 'POST', '/_dsh/zen-remote/client/unpair', { entryId })
     assert.equal(unpair.status, 200)
     assert.deepEqual(JSON.parse(unpair.body), { ok: true, removed: 1 })
@@ -560,8 +531,6 @@ test('client 角色：IPC 的 client/status、claim、unpair 直操真实 relayP
     cleanup(home)
   }
 })
-
-// ---- 验收 6：热重载不断连（delegate 换、socket 不动） -----------------------------
 
 test('接线端到端：连续两次 index.apply 切换 host -> client，socket 路径不变且 ping 立即反映新角色', async () => {
   const ipc = await import(IPC_URL)
@@ -583,8 +552,6 @@ test('接线端到端：连续两次 index.apply 切换 host -> client，socket 
   const savedHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
   try {
-    // 行 1（host）：apply 的 IPC 生命周期合在 restart-watcher effect 里——
-    // host 的第三个顶层 effect（桥注册表、闲置扫描、重启 watcher）。
     index.apply(ctx, { role: 'host' })
     assert.equal(effects.length, 3, 'host 仍是三个顶层 effect（IPC 没有新增）')
     const sockPath = path.join(home, 'zen-remote-cli.sock')
@@ -598,7 +565,6 @@ test('接线端到端：连续两次 index.apply 切换 host -> client，socket 
     const oldRowDisposer = effects[2]
     assert.equal(typeof oldRowDisposer, 'function')
     oldRowDisposer()
-    // 宽限期被新行持有挡住 → socket 仍在原路径。
     await sleep(ipc.CLI_CLOSE_GRACE_MS + 50)
     const ping2 = await sockRequest(sockPath, 'GET', ipc.CLI_PING_ROUTE)
     assert.equal(ping2.status, 200, 'the socket survived the apply-driven reload')
@@ -606,7 +572,6 @@ test('接线端到端：连续两次 index.apply 切换 host -> client，socket 
     assert.equal(body2.role, 'client', 'ping immediately reflects the new role')
     assert.equal(body2.serves, false)
     assert.equal(body2.connects, true)
-    // 新行的 effect 清理照常工作（这之后宽限期关闭由 acquire 测试覆盖）。
     for (const disposer of effects.slice(3)) disposer()
   } finally {
     cleanup(home)
@@ -621,18 +586,14 @@ test('热重载：两次 acquire 换 delegate，socket 路径不变不断连；�
   const hostSide = baseDelegate({ role: 'host', serverName: 'host-side' })
   const clientSide = baseDelegate({ role: 'client', serverName: 'client-side' })
   try {
-    // 行 1 apply：绑定。
     const handle1 = ipc.acquireCliIpcServer(home, hostSide.delegate)
     const sockPath = path.join(home, 'zen-remote-cli.sock')
     await waitFor(() => fs.existsSync(sockPath), 3000, 'the socket file appears')
     const ping1 = await sockRequest(sockPath, 'GET', ipc.CLI_PING_ROUTE)
     assert.equal(JSON.parse(ping1.body).role, 'host')
 
-    // 行 2 apply（模拟热重载）：同一进程同一 home → 复用同一 server，只换 delegate。
     const handle2 = ipc.acquireCliIpcServer(home, clientSide.delegate)
-    // cordis 顺序：新行 apply 完成后旧行的清理才跑 → release 行 1。
     handle1.release()
-    // 宽限期内新行仍持有 → 不关闭。
     await sleep(ipc.CLI_CLOSE_GRACE_MS + 50)
     const ping2 = await sockRequest(sockPath, 'GET', ipc.CLI_PING_ROUTE)
     assert.equal(ping2.status, 200, 'the socket survived the reload')
@@ -642,7 +603,6 @@ test('热重载：两次 acquire 换 delegate，socket 路径不变不断连；�
     assert.equal(body2.connects, true)
     assert.equal(body2.serverName, 'client-side')
 
-    // 最后一行 release：宽限期后关闭 + 清理 socket 文件。
     handle2.release()
     await waitFor(() => !fs.existsSync(sockPath), ipc.CLI_CLOSE_GRACE_MS + 2000, 'the socket file is cleaned after the grace period')
     const dead = await sockRequestError(sockPath, 'GET', ipc.CLI_PING_ROUTE)
@@ -651,8 +611,6 @@ test('热重载：两次 acquire 换 delegate，socket 路径不变不断连；�
     cleanup(home)
   }
 })
-
-// ---- acquire 后 delegate 路由在重载后换新（409 门禁跟着新行走） --------------------
 
 test('热重载后 IPC 路由门禁立即跟随新 delegate 的角色', async () => {
   const ipc = await import(IPC_URL)

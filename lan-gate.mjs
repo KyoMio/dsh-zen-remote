@@ -1,10 +1,3 @@
-// dsh-zen-remote-gateway — Cordis plugin entry
-// Spawns the enhanced LAN/remote PWA gateway (lib/lan-gate-server.cjs) as an
-// isolated child process, reverse-proxying the local DSH Web UI with:
-//   - secure remote access (first-visit approval, one-token-per-browser, rate limit)
-//   - PWA serving (/pwa/*) + mobile layout + touch gesture + offline + notifications
-//
-// Not mounted as its own row: the main entry (src/index.ts) loads it for the host role.
 import { readFileConfig, resolveConfig } from './lib/config.js'
 import { resolveUpstreamTokenUrl } from './lib/upstream-token.js'
 import { fileURLToPath } from 'node:url'
@@ -22,10 +15,6 @@ export const inject = ['subprocess', 'connection', 'webServer']
 const here = dirname(fileURLToPath(import.meta.url))
 const serverFile = join(here, 'lib', 'lan-gate-server.cjs')
 
-// 2.0.0 起本入口不再自己占一行：它由主入口（lib/index.js）按 role 加载——
-// host 角色才 ctx.plugin(gateway, …)，并把 resolveConfig 合并后的生效配置
-// （env > 插件行 > lan-gate.config.json > 默认值，src/config.ts）作为 config
-// 传进来；relaySecret 是主入口每次 apply 现生成的共享密钥，只经这里进子进程。
 const CONFIG_ENV = {
   port: 'LAN_GATE_PORT',
   host: 'LAN_GATE_HOST',
@@ -37,10 +26,6 @@ const CONFIG_ENV = {
 }
 
 export function apply(ctx, config) {
-  // T12 复审遗留：与 dsh-push 相同，输入一律重新解析（resolveConfig 幂等——主
-  // 入口传来的已解析值再走一遍结果不变），旧式独立网关行传来的部分行或 `{}` 也
-  // 能拿到 env 和 lan-gate.config.json 的发言权，而不是被对象里恰好有什么所掩
-  // 盖。precedence：env > row > lan-gate.config.json > defaults（src/config.ts）。
   const values = resolveConfig(config ?? {}, readFileConfig(), process.env).values
   const timer = ctx.get('timer')
   let handle = null
@@ -64,9 +49,6 @@ export function apply(ctx, config) {
       if (values[key] !== undefined) env[envName] = String(values[key])
       else delete env[envName]
     }
-    // T22a 中继共享密钥：主入口每次 apply 现生成、只经这里进子进程，不允许由
-    // 外部环境指定——所以无条件覆盖宿主里的同名变量；插件没带（client 角色、
-    // 旧式独立加载）就删掉，密钥头功能随之关闭（子进程对空密钥不加头）。
     const relaySecret = config && typeof config === 'object' ? config.relaySecret : undefined
     if (typeof relaySecret === 'string' && relaySecret !== '') env.LAN_GATE_RELAY_SECRET = relaySecret
     else delete env.LAN_GATE_RELAY_SECRET
@@ -88,14 +70,12 @@ export function apply(ctx, config) {
       // 不传。
       const env = childEnv()
       const targetPort = Number(env.LAN_GATE_TARGET_PORT || 3080)
-      // Prefer live webServer bind info (host may be a LAN IP; protocol may be https:).
       const proto = (ctx.webServer && typeof ctx.webServer.protocol === 'string')
         ? ctx.webServer.protocol
         : 'http:'
       const rawHost = (ctx.webServer && typeof ctx.webServer.host === 'string' && ctx.webServer.host)
         ? ctx.webServer.host
         : '127.0.0.1'
-      // URL host: wrap IPv6; wildcard/empty falls back to loopback for the token URL.
       // Inline on purpose — dsh-host-webserver exports isWildcardHost() only from
       // 0.2.x, and the peer range still admits 0.1.7 hosts where importing that
       // named export would throw at load time.
@@ -119,7 +99,7 @@ export function apply(ctx, config) {
         }
       }
       const resolvedNode = await ctx.subprocess.resolveExecutable('node').catch(() => process.execPath)
-      if (disposed) return // 行在 await 期间被销毁：不再 spawn
+      if (disposed) return
       // Windows 桌面端下 PATH 最前面是 runtime/bin/node.cmd 批处理脚本；而
       // DSH Windows Job Runner 底层走 Win32 CreateProcessW 直接启动目标程序，
       // 传 .cmd/.bat 会立即报 Win32 error 193 (EFTYPE / %1 不是有效的 Win32 应用程序)
@@ -131,7 +111,7 @@ export function apply(ctx, config) {
         : resolvedNode
       if (isBatchWrapper || nodePath === process.execPath) env['ELECTRON_RUN_AS_NODE'] = '1'
       if (tokenUrl !== undefined) env['LAN_GATE_UPSTREAM_TOKEN_URL'] = tokenUrl
-      else delete env['LAN_GATE_UPSTREAM_TOKEN_URL'] // 0.1.1 模式：变量不能残留
+      else delete env['LAN_GATE_UPSTREAM_TOKEN_URL']
       env['LAN_GATE_TARGET_PROTOCOL'] = proto
       handle = ctx.subprocess.spawn({
         argv: [nodePath, serverFile],
@@ -145,23 +125,17 @@ export function apply(ctx, config) {
         graceMs: 3000
       })
       if (disposed) {
-        // spawn 与本检查之间没有 await，外部代码插不进来；这层是给未来改动
-        // 留的保险——一旦 disposed 为真，立刻收回刚拉起的孩子。
-        try { handle.terminate() } catch (e) { /* ignore */ }
+        try { handle.terminate() } catch (e) {}
         handle = null
         return
       }
-      // CU-1：spawn 成功回报（配置端口；网关遇端口被占会自行重试，最终端口
-      // 以 /lan-gate/status 为准）。可选回调，缺省或抛错都不影响子进程。
-      try { config?.gatewayEvent?.('spawn', { port: values.port }) } catch (e) { /* ignore */ }
+      try { config?.gatewayEvent?.('spawn', { port: values.port }) } catch (e) {}
       handle.done.then((outcome) => {
         console.log(`[dsh-zen-remote-gateway] gateway exited code=${outcome.exitCode} signal=${outcome.signal}`)
-        // CU-1：子进程生命周期回报给主入口的日志环（诊断导出用）。回调是可选
-        // 的（旧式独立加载没有它），且绝不能影响子进程自身的收尾。
-        try { config?.gatewayEvent?.('exit', { code: outcome.exitCode, signal: outcome.signal }) } catch (e) { /* ignore */ }
+        try { config?.gatewayEvent?.('exit', { code: outcome.exitCode, signal: outcome.signal }) } catch (e) {}
       }).catch((err) => {
         console.error(`[dsh-zen-remote-gateway] spawn failed: ${String(err && err.message || err)}`)
-        try { config?.gatewayEvent?.('exit', { error: String(err && err.message || err) }) } catch (e) { /* ignore */ }
+        try { config?.gatewayEvent?.('exit', { error: String(err && err.message || err) }) } catch (e) {}
       })
       if (timer) {
         // 子进程输出读两拍（T17b-fix）：1.5s 的一拍是老习惯，但网关遇到端口
@@ -190,7 +164,7 @@ export function apply(ctx, config) {
                 const m = read.text.match(/\[lan-gate\] listening on \S+:(\d+)/)
                 if (m) {
                   const boundPort = Number(m[1])
-                  try { config?.onGatewayPort?.(boundPort) } catch (e) { /* ignore */ }
+                  try { config?.onGatewayPort?.(boundPort) } catch (e) {}
                 }
               }
             }
@@ -210,7 +184,7 @@ export function apply(ctx, config) {
   ctx.effect(() => {
     return () => {
       disposed = true
-      if (handle) { try { handle.terminate() } catch (e) { /* ignore */ } }
+      if (handle) { try { handle.terminate() } catch (e) {} }
     }
   })
 }

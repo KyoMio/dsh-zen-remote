@@ -1,8 +1,6 @@
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
 import { NS } from './locales.ts';
-/** Full props for the sidebar footer action entry. */
 export interface MobileDrawerFooterProps extends PropsRuntime<'sidebar.footer.action'>, PropsLocale<typeof NS> {
-    /** Bound ctx.sessionLogDownload.download() for the current session. */
     downloadSessionLog: (sessionId: string) => void;
     /** Bound ctx.layout.toggleSidebar(): the Files sheet closes the drawer. */
     toggleSidebar: () => void;

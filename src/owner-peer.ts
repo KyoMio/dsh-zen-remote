@@ -20,12 +20,10 @@
  * defaulted a missing Peer to its operator.
  */
 
-/** Minimal structural view of a typert `PeerScope`. */
 export interface PeerLike {
   readonly signal?: AbortSignal
 }
 
-/** The connection-service members this module reads. */
 export interface PeerConnectionLike {
   createPeer?: (options: { principal: { kind: 'owner' }; interactions?: 'answer' | 'none' }) => unknown
   browserPeer?: unknown
@@ -37,19 +35,6 @@ function isLive(peer: unknown): boolean {
   return !(signal instanceof AbortSignal) || !signal.aborted
 }
 
-/**
- * Build a lazy, caching owner-Peer source over a connection-service reader.
- * The reader runs per call (the service may be absent or restarted). The
- * cache is keyed on the Peer's LIVENESS, not on the connection object's
- * identity: `ctx.reflect.get('connection')` hands out a fresh proxy per read,
- * so an identity key would mint a new Peer per call — and the gateway
- * refuses a `$events/result` from any Peer but the one that opened
- * `$events` (found by the alpha.3 live smoke). A restarted connection
- * service disposes its Peers, which is exactly when a new one is minted.
- * @param getConnection - live reader of `ctx.connection` (may return undefined).
- * @returns a function answering the Peer to pass, or undefined to let the
- *   host default it (pre-alpha.3 hosts).
- */
 export function createOwnerPeerSource(getConnection: () => unknown): () => unknown {
   let cached: unknown
   return () => {
@@ -71,23 +56,11 @@ export function createOwnerPeerSource(getConnection: () => unknown): () => unkno
   }
 }
 
-/**
- * Attach `peer` to one gateway request object when a Peer is available;
- * otherwise return the request unchanged (pre-alpha.3 shape).
- */
 export function withPeer<T extends object>(request: T, getPeer: (() => unknown) | undefined): T & { peer?: unknown } {
   const peer = getPeer?.()
   return peer === undefined ? request : { ...request, peer }
 }
 
-/**
- * Build the `/api` shared-fetch dispatcher reader for the relay server.
- * DSH 0.2.1-rc.3's `HostConnectionService.createSharedFetchHandler('/api').fetch(request, peer)`
- * checks `peer.principal.kind !== 'owner'` directly (returning 403 or throwing
- * TypeError when `peer` is undefined), so the dispatcher forwards the owner
- * Peer from `getPeer()` as the second argument. Pre-rc.3 hosts ignore the
- * extra argument.
- */
 export function createSharedApiFetchGetter(
   getConnection: () => unknown,
   getPeer: () => unknown = createOwnerPeerSource(getConnection),

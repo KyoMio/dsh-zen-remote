@@ -31,9 +31,7 @@ import type { ReactNode } from 'react';
 import type { ClientContext } from './compat/types.ts';
 import type { RemoteStatusIconProps } from './RemoteStatusIcon.tsx';
 import type { RemoteComposerBannerProps } from './RemoteComposerBanner.tsx';
-/** The icon component (a .tsx factory result; parameter for Node). */
 export type RemoteStatusIconComponent = (props: RemoteStatusIconProps) => ReactNode;
-/** The composer banner component (a .tsx factory result; parameter for Node). */
 export type RemoteComposerBannerComponent = (props: RemoteComposerBannerProps) => ReactNode;
 /**
  * Register the stylesheet and the two status parts. Gate-independent by

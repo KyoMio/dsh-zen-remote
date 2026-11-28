@@ -17,8 +17,6 @@ const yes = () => true
 const no = () => false
 const only = (shared) => (id) => shared.includes(id)
 
-// -- unregistered methods refuse unconditionally ---------------------------------
-
 test('decideInvoke: the three reviewer bypass requests are forbidden-method, decoy or not', () => {
   // exp2.mjs reproduction, at the decision layer: a shared session id
   // ('S-shared') padded into fields the method does not own must not matter,
@@ -57,8 +55,6 @@ test('decideInvoke: any unregistered method refuses, with or without a request o
   }
 })
 
-// -- 2.2.6: the Office preview pair -----------------------------------------------
-
 test('decideInvoke: officeToPdf/render is owned by the workspaceFileScopeId (session id)', () => {
   // The SAME lookup the workspace-files group uses: the first argument is the
   // session's file scope, so a shared SESSION (not a path) authorizes it.
@@ -70,7 +66,6 @@ test('decideInvoke: officeToPdf/render is owned by the workspaceFileScopeId (ses
     decideInvoke('officeToPdf', 'render', { workspaceFileScopeId: 'S-other' }, only(['S-shared'])),
     { allow: false, reason: 'not-shared' },
   )
-  // A path or a decoy-only argument buys nothing: the registered field is the
   // ONLY one read, and a missing one is a 400, never a forward.
   assert.deepEqual(
     decideInvoke('officeToPdf', 'render', { request: { path: '/etc/passwd' } }, yes),
@@ -88,8 +83,6 @@ test('decideInvoke: officeToPdf/generation stays unregistered (answers locally, 
   // never forwards it; a direct relay call must still be refused.
   assert.deepEqual(decideInvoke('officeToPdf', 'generation', {}, yes), { allow: false, reason: 'forbidden-method' })
 })
-
-// -- 0.2.2-rc.2: officeKit is the successor of officeToPdf (same ownership) ------
 
 test('decideInvoke: officeKit/render is owned by the workspaceFileScopeId (session id)', () => {
   // Same lookup as officeToPdf/render and the workspace-files group. The
@@ -118,8 +111,6 @@ test('decideInvoke: officeKit/generation stays unregistered (answers locally, ne
   assert.deepEqual(decideInvoke('officeKit', 'generation', {}, yes), { allow: false, reason: 'forbidden-method' })
 })
 
-// -- streaming entries refuse the invoke route ------------------------------------
-
 test('decideInvoke: a stream-only entry is forbidden on the invoke route', () => {
   const shared = ['S-shared']
   assert.deepEqual(
@@ -130,7 +121,6 @@ test('decideInvoke: a stream-only entry is forbidden on the invoke route', () =>
   for (const [namespace, method, args] of [
     ['job', 'list', { request: { sessionId: 'S-shared' } }],
     ['job', 'follow', { request: { sessionId: 'S-shared', jobId: 'j1' } }],
-    // The two global streams are registered since T22b — but only for the
     // stream route; riding them through invoke stays forbidden.
     ['workspace', 'follow', {}],
     ['session', 'control', {}],
@@ -142,8 +132,6 @@ test('decideInvoke: a stream-only entry is forbidden on the invoke route', () =>
     )
   }
 })
-
-// -- session/list: allowed on invoke, result marked for filtering --------------------
 
 test('decideInvoke: session/list is allowed without any session field, result marked session-list', () => {
   // No session fields to check: the access decision does not depend on the
@@ -162,8 +150,6 @@ test('decideInvoke: session/list is allowed without any session field, result ma
   })
 })
 
-// -- T52: session/modelCatalog — the field-less global read with a clean result ----
-
 test('decideInvoke: session/modelCatalog is allowed without any session field, result marked model-catalog', () => {
   // The method has NO parameters (RT dsh-api-session-controller
   // lib/typert.remote-client.js:1019) and its result is the provider
@@ -173,12 +159,9 @@ test('decideInvoke: session/modelCatalog is allowed without any session field, r
   // shows (it keeps its own local failures instead).
   assert.deepEqual(decideInvoke('session', 'modelCatalog', {}, no), { allow: true, filter: 'model-catalog' })
   assert.deepEqual(decideInvoke('session', 'modelCatalog', undefined, no), { allow: true, filter: 'model-catalog' })
-  // Invoke-delivered only: riding the stream route is forbidden-method like
   // any other invoke entry.
   assert.deepEqual(decideStream('session', 'modelCatalog', {}, yes), { allow: false, reason: 'forbidden-method' })
 })
-
-// -- decideStream: the stream route reads the same table -----------------------------
 
 test('decideStream: the global streams allow unconditionally and carry their filter', () => {
   assert.deepEqual(decideStream('workspace', 'follow', {}, no), { allow: true, filter: 'workspace', sessionIds: [] })
@@ -215,8 +198,6 @@ test('decideStream: scoped streams follow the decideInvoke field rules verbatim'
 
 test('decideStream: non-stream and unregistered methods are forbidden-method', () => {
   for (const [namespace, method, args] of [
-    // session/list is invoke-only: a stream subscription of a snapshot call
-    // is not a thing.
     ['session', 'list', { _request: {} }],
     ['session', 'page', { request: { address: { kind: 'session', sessionId: 'S-a' } } }],
     ['job', 'kill', { request: { sessionId: 'S-a', jobId: 'j1' } }],
@@ -240,8 +221,6 @@ test('decideStream: non-stream and unregistered methods are forbidden-method', (
     )
   }
 })
-
-// -- registered methods: request.sessionId field -----------------------------------
 
 test('decideInvoke: request.sessionId methods authorize strictly on that field', () => {
   const shared = ['S-a', 'S-b']
@@ -304,8 +283,6 @@ test('decideInvoke: missing, empty, or non-string field values are no-session', 
   }
 })
 
-// -- registered methods: request.address field --------------------------------------
-
 test('decideInvoke: address kind session uses sessionId, subagent checks childSessionId + optional parentSessionId', () => {
   const shared = ['S-parent', 'S-direct']
   const family = (roots, child) => (id) => roots.includes(id) || id === child
@@ -360,8 +337,6 @@ test('decideInvoke: unknown address kinds and missing address ids are no-session
   assert.deepEqual(decideInvoke('session', 'page', { request: {} }, yes), { allow: false, reason: 'no-session' })
 })
 
-// -- T31: session/create, session/fork ------------------------------------------------
-
 test('decideInvoke: session/create is gated on a PRESENT workspaceId, never share-checked', () => {
   // The workspace id is not a share-table id: presence is the table's whole
   // demand — the route validates existence and auto-shares the result.
@@ -387,8 +362,6 @@ test('decideInvoke: session/fork judges by the SOURCE session id', () => {
   assert.deepEqual(decideInvoke('session', 'fork', { request: { atSeq: 1 } }, yes), { allow: false, reason: 'no-session' })
 })
 
-// -- T31/T41a: subagents — BOTH ids are checked ----------------------------------------
-
 test('decideInvoke: subagents/prompt checks parent AND child (child via ancestor inheritance)', () => {
   const args = { request: { requestId: 'r', parentSessionId: 'S-parent', childSessionId: 'S-child', mode: 'continuable', delivery: 'queue', content: [] } }
   // The stub stands for store.isAccessible AFTER the parentOf walk: a real
@@ -406,7 +379,6 @@ test('decideInvoke: subagents/prompt checks parent AND child (child via ancestor
     { allow: false, reason: 'not-shared' },
     'a shared parent cannot smuggle a foreign child through',
   )
-  // ...and the mirror image: a shared CHILD cannot smuggle an unshared parent.
   assert.deepEqual(
     decideInvoke('subagents', 'prompt', { request: { parentSessionId: 'VICTIM', childSessionId: 'S-shared' } }, only(['S-shared'])),
     { allow: false, reason: 'not-shared' },
@@ -419,7 +391,6 @@ test('decideInvoke: subagents/prompt checks parent AND child (child via ancestor
 
 test('decideInvoke: subagents/interruptByParent reads BOTH top-level ids', () => {
   // Top-level arguments — no request envelope at all. Same family stub as
-  // above: the child borrows the parent's share through the ancestor walk.
   const family = (shared, child) => (id) => shared.includes(id) || id === child
   const args = { childSessionId: 'S-child', parentSessionId: 'S-parent', mode: 'continuable' }
   assert.deepEqual(decideInvoke('subagents', 'interruptByParent', args, family(['S-parent'], 'S-child')), { allow: true })
@@ -461,8 +432,6 @@ test('decideInvoke: subagents/interruptByUser (0.2.2-rc.2) reads only the top-le
   )
 })
 
-// -- T31: agentId-located calls — attachments and @ references -------------------------
-
 test('decideInvoke: fileUploads/upload and fileReferences/list are gated on the top-level agentId', () => {
   const upload = { agentId: 'S-a', request: { data: 'Zm9v', name: 'x.png' } }
   const refs = { agentId: 'S-a', query: 'src' }
@@ -488,11 +457,8 @@ test('decideInvoke: fileUploads/upload and fileReferences/list are gated on the 
   }
 })
 
-// -- T32: the forwarded-event entries ------------------------------------------------
-
 test('decideStream: $zr/events is the special events entry — no fields, no session check', () => {
   assert.deepEqual(decideStream('$zr', 'events', {}, no), { allow: true, sessionIds: [], events: true })
-  // It never rides the invoke route, and the event-result endpoint is not a
   // namespace/method at all — both refuse like anything unlisted.
   assert.deepEqual(decideInvoke('$zr', 'events', {}, yes), { allow: false, reason: 'forbidden-method' })
   assert.deepEqual(decideStream('events', 'result', {}, yes), { allow: false, reason: 'forbidden-method' })
@@ -528,8 +494,6 @@ test('parseEventResultBody: eventId + object result, everything else undefined',
   }
 })
 
-// -- T41a: the agentId group grows (goals bar, commands, preset switches, @ candidates) --
-
 test('decideInvoke: the T41a agentId group authorizes strictly on the top-level agentId', () => {
   const shared = ['S-a']
   const cases = [
@@ -557,15 +521,12 @@ test('decideInvoke: the T41a agentId group authorizes strictly on the top-level 
       `${namespace}/${method} with an unshared id`,
     )
   }
-  // The task's decoy: `commands/execute` names an UNSHARED agentId while a
-  // shared id rides in a field the method does not own — refusal, not a pass.
   const decoy = { agentId: 'VICTIM', line: '/permission acceptEdits', request: { sessionId: 'S-shared' } }
   assert.deepEqual(decideInvoke('commands', 'execute', decoy, only(['S-shared'])), { allow: false, reason: 'not-shared' })
   assert.deepEqual(decideInvoke('goals', 'get', { agentId: 'VICTIM', request: { sessionId: 'S-shared' } }, only(['S-shared'])), {
     allow: false,
     reason: 'not-shared',
   })
-  // Missing, empty or non-string agentId claims no session.
   for (const args of [{ agentId: '' }, { agentId: 42 }, {}, 'garbage', undefined]) {
     assert.deepEqual(
       decideInvoke('commands', 'list', args, yes),
@@ -575,21 +536,16 @@ test('decideInvoke: the T41a agentId group authorizes strictly on the top-level 
   }
 })
 
-// -- T41a: sessionFeedback/record — a plain request.sessionId method --------------------
-
 test('decideInvoke: sessionFeedback/record is a plain request.sessionId method', () => {
   const args = { request: { sessionId: 'S-a', category: 'task-result', text: '慢' } }
   assert.deepEqual(decideInvoke('sessionFeedback', 'record', args, only(['S-a'])), { allow: true })
   assert.deepEqual(decideInvoke('sessionFeedback', 'record', args, only([])), { allow: false, reason: 'not-shared' })
-  // The same decoy discipline: a shared id next to the real field buys nothing.
   assert.deepEqual(
     decideInvoke('sessionFeedback', 'record', { request: { sessionId: 'VICTIM' }, extra: { sessionId: 'S-shared' } }, only(['S-shared'])),
     { allow: false, reason: 'not-shared' },
   )
   assert.deepEqual(decideInvoke('sessionFeedback', 'record', { request: {} }, yes), { allow: false, reason: 'no-session' })
 })
-
-// -- T41a: workspaceFiles — the top-level workspaceFileScopeId IS the session id ----------
 
 test('decideInvoke: workspaceFiles reads read share-check the top-level workspaceFileScopeId', () => {
   const shared = ['S-a']
@@ -609,7 +565,6 @@ test('decideInvoke: workspaceFiles reads read share-check the top-level workspac
     )
   }
   // The scope field is the ONLY thing checked: a shared id padded into
-  // request.sessionId must not unlock an unshared scope.
   assert.deepEqual(
     decideInvoke('workspaceFiles', 'read', { workspaceFileScopeId: 'VICTIM', path: 'x', request: { sessionId: 'S-shared' } }, only(['S-shared'])),
     { allow: false, reason: 'not-shared' },
@@ -622,8 +577,6 @@ test('decideInvoke: workspaceFiles reads read share-check the top-level workspac
     )
   }
 })
-
-// -- T41a: terminal — server-side PTYs, the standing boundary, both field halves ----------
 
 test('decideInvoke: the terminal agentId half authorizes on the top-level agentId', () => {
   const shared = ['S-a']
@@ -645,7 +598,6 @@ test('decideInvoke: the terminal agentId half authorizes on the top-level agentI
     )
   }
   // The client-generated terminal/attachment ids are dead weight: a shared id
-  // shaped as either of them must not unlock an unshared agentId.
   const decoy = { agentId: 'VICTIM', id: 'S-shared', attachmentId: 'S-shared' }
   assert.deepEqual(decideInvoke('terminal', 'write', decoy, only(['S-shared'])), { allow: false, reason: 'not-shared' })
   assert.deepEqual(decideInvoke('terminal', 'create', { agentId: '' }, yes), { allow: false, reason: 'no-session' })
@@ -655,7 +607,6 @@ test('decideInvoke: terminal/list reads the TOP-LEVEL sessionId (retain is strea
   const list = { sessionId: 'S-a' }
   assert.deepEqual(decideInvoke('terminal', 'list', list, only(['S-a'])), { allow: true }, 'terminal/list with a shared id')
   assert.deepEqual(decideInvoke('terminal', 'list', list, only([])), { allow: false, reason: 'not-shared' }, 'terminal/list with an unshared id')
-  // A shared terminal id cannot stand in for the session: only the registered
   // top-level sessionId is read.
   assert.deepEqual(decideInvoke('terminal', 'list', { sessionId: 'VICTIM', id: 'S-shared' }, only(['S-shared'])), {
     allow: false,
@@ -664,12 +615,9 @@ test('decideInvoke: terminal/list reads the TOP-LEVEL sessionId (retain is strea
   assert.deepEqual(decideInvoke('terminal', 'list', {}, yes), { allow: false, reason: 'no-session' })
 })
 
-// -- T41a: the three new streams ride the stream route with their claimed ids --------------
-
 test('decideStream: the T41a scoped streams claim their ids and refuse the invoke route', () => {
   const shared = ['S-a']
   // Allowed on the stream route; the claimed ids ride back so the relay kills
-  // the subscription (with the unshared end frame) when one stops being shared.
   assert.deepEqual(
     decideStream('workspaceFiles', 'changes', { workspaceFileScopeId: 'S-a', path: '.' }, only(shared)),
     { allow: true, sessionIds: ['S-a'] },
@@ -701,7 +649,6 @@ test('decideStream: the T41a scoped streams claim their ids and refuse the invok
     reason: 'not-shared',
   })
   assert.deepEqual(decideStream('terminal', 'watch', {}, yes), { allow: false, reason: 'no-session' })
-  // ...and the invoke route refuses every one of them, like every stream method.
   for (const [namespace, method, args] of [
     ['workspaceFiles', 'changes', { workspaceFileScopeId: 'S-a', path: '.' }],
     ['terminal', 'follow', { agentId: 'S-a', id: 't', attachmentId: 'a' }],
@@ -716,8 +663,6 @@ test('decideStream: the T41a scoped streams claim their ids and refuse the invok
   }
 })
 
-// -- TA-1: terminal/attach — the 0.2.2 duplex stream -----------------------------------
-
 test('decideStream: terminal/attach allows with the uplink marker, refuses unshared and on invoke', () => {
   const args = { agentId: 'S-a', id: 'term-1', window: { cols: 80, rows: 24 } }
   // DSH 0.2.2 merged follow+write+resize into one duplex stream: the decision
@@ -731,18 +676,13 @@ test('decideStream: terminal/attach allows with the uplink marker, refuses unsha
     allow: false,
     reason: 'not-shared',
   })
-  // Stream-delivered: riding the invoke route is forbidden like every stream.
   assert.deepEqual(decideInvoke('terminal', 'attach', args, yes), { allow: false, reason: 'forbidden-method' })
-  // The single-direction sibling carries NO uplink marker.
   assert.deepEqual(decideStream('terminal', 'follow', { agentId: 'S-a', id: 'term-1' }, only(['S-a'])), {
     allow: true,
     sessionIds: ['S-a'],
   })
-  // Missing agentId is unauthorizable, exactly like the rest of the terminal half.
   assert.deepEqual(decideStream('terminal', 'attach', { id: 'term-1' }, yes), { allow: false, reason: 'no-session' })
 })
-
-// -- T41b: the plain-HTTP route registry (relay/v1/http) --------------------------
 
 test('decideHttpRoute: only the two registered routes allow, everything else is unknown-route', () => {
   assert.deepEqual(decideHttpRoute('changes.summary', 'sessionId=S1&seq=1', yes), { allow: true, query: 'sessionId=S1&seq=1' })
@@ -751,7 +691,6 @@ test('decideHttpRoute: only the two registered routes allow, everything else is 
   assert.deepEqual(decideHttpRoute('changes.open', 'sessionId=S1&seq=1&index=0', yes), { allow: false, reason: 'unknown-route' })
   assert.deepEqual(decideHttpRoute('present.host', '', yes), { allow: false, reason: 'unknown-route' })
   // A prototype key name from the wire must not resolve through the object
-  // prototype the way a bare table index would.
   assert.deepEqual(decideHttpRoute('constructor', 'sessionId=S1', yes), { allow: false, reason: 'unknown-route' })
   assert.deepEqual(decideHttpRoute('__proto__', 'sessionId=S1', yes), { allow: false, reason: 'unknown-route' })
   assert.deepEqual(decideHttpRoute(undefined, 'sessionId=S1', yes), { allow: false, reason: 'unknown-route' })
@@ -760,7 +699,6 @@ test('decideHttpRoute: only the two registered routes allow, everything else is 
 test('decideHttpRoute: the session field must be present, single, and shared', () => {
   assert.deepEqual(decideHttpRoute('changes.summary', 'seq=1', yes), { allow: false, reason: 'no-session' })
   assert.deepEqual(decideHttpRoute('changes.summary', 'sessionId=&seq=1', yes), { allow: false, reason: 'no-session' })
-  // Duplicates are the same "which session did you mean" garbage as a miss.
   assert.deepEqual(decideHttpRoute('changes.summary', 'sessionId=S1&sessionId=S2', yes), { allow: false, reason: 'no-session' })
   assert.deepEqual(decideHttpRoute('changes.summary', undefined, yes), { allow: false, reason: 'no-session' })
   // The share-table discipline, verbatim from decideInvoke: an unshared id
@@ -768,8 +706,6 @@ test('decideHttpRoute: the session field must be present, single, and shared', (
   assert.deepEqual(decideHttpRoute('changes.diff', 'sessionId=S-secret&seq=1&index=0', no), { allow: false, reason: 'not-shared' })
   assert.deepEqual(decideHttpRoute('changes.diff', 'sessionId=S-shared&seq=1&index=0', only(['S-shared'])), { allow: true, query: 'sessionId=S-shared&seq=1&index=0' })
 })
-
-// -- T41b-fix: parser differential regression (tab/CR/LF in key names) -------------
 
 test('decideHttpRoute: control characters in key names cannot split a parameter past the check', () => {
   // The reviewed bypass: URLSearchParams kept the tab inside `session\tId`,
@@ -791,15 +727,12 @@ test('decideHttpRoute: control characters in key names cannot split a parameter 
 })
 
 test('decideHttpRoute: whitelisted parameters only, fixed order, garbage coordinates refuse', () => {
-  // Unknown parameters are dropped; a stray leading ? is not a key.
   assert.deepEqual(decideHttpRoute('changes.summary', '?sessionId=S1&foo=bar&seq=5', yes), { allow: true, query: 'sessionId=S1&seq=5' })
-  // Coordinates must be single decimal non-negative integers when present.
   assert.deepEqual(decideHttpRoute('changes.diff', 'sessionId=S1&seq=1%2F..%2F', yes), { allow: false, reason: 'bad-query' })
   assert.deepEqual(decideHttpRoute('changes.diff', 'sessionId=S1&seq=1#/../../session.export', yes), { allow: false, reason: 'bad-query' })
   assert.deepEqual(decideHttpRoute('changes.diff', 'sessionId=S1&seq=1&seq=2', yes), { allow: false, reason: 'bad-query' })
   assert.deepEqual(decideHttpRoute('changes.diff', 'sessionId=S1&index=-1', yes), { allow: false, reason: 'bad-query' })
   // Percent-encoded key names decode like any other query text: two reads
-  // of the same key are duplicates, not a decoy and a pass.
   assert.deepEqual(decideHttpRoute('changes.diff', 'sessionId=S-shared&%73essionId=S-secret&seq=1', yes), { allow: false, reason: 'no-session' })
 })
 
@@ -875,7 +808,6 @@ test('API-4: 31 session-scoped forgePanel endpoints validate top-level sessionId
 })
 
 test('API-6: workspace/insertSessionBefore, session/search, and agentPresets/list|read access decisions', () => {
-  // workspace/insertSessionBefore: required workspaceId + sessionId; optional beforeSessionId
   assert.deepEqual(
     decideInvoke('workspace', 'insertSessionBefore', { request: { workspaceId: 'w-1', sessionId: 'S-a' } }, only(['S-a'])),
     { allow: true, filter: 'workspace-value' },
@@ -893,7 +825,6 @@ test('API-6: workspace/insertSessionBefore, session/search, and agentPresets/lis
     { allow: false, reason: 'no-session' },
   )
 
-  // session/search, agentPresets/list, agentPresets/read
   assert.deepEqual(
     decideInvoke('session', 'search', { request: { query: 'auth' } }, no),
     { allow: true, filter: 'session-search' },
@@ -923,7 +854,6 @@ test('decideUploadQuery: whitelists optional single valid MIME mediaType and dro
       query: 'sessionId=S-a&mediaType=application%2Fvnd.ms-excel',
     },
   )
-  // Empty mediaType is treated as absent (like empty name)
   assert.deepEqual(
     decideUploadQuery('sessionId=S-a&mediaType=', only(['S-a'])),
     {
@@ -934,7 +864,6 @@ test('decideUploadQuery: whitelists optional single valid MIME mediaType and dro
       query: 'sessionId=S-a',
     },
   )
-  // Duplicate or malformed mediaType is refused as bad-query
   assert.deepEqual(
     decideUploadQuery('sessionId=S-a&mediaType=image/png&mediaType=image/jpeg', yes),
     { allow: false, reason: 'bad-query' },
@@ -990,7 +919,6 @@ test('D23-6: forgePanel/{worktreeBases,revisit,reviewStage,changesLens} enforce 
   assert.deepEqual(decideStream('forgePanel', 'changesLens', { request: shared }, yes), { allow: false, reason: 'no-session' })
   assert.deepEqual(decideInvoke('forgePanel', 'changesLens', shared, yes), { allow: false, reason: 'forbidden-method' })
 
-  // Global/non-session forgePanel endpoints remain unregistered
   for (const [method, args] of [
     ['extensions', {}],
     ['review', shared],

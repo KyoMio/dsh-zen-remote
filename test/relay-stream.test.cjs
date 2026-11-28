@@ -269,8 +269,6 @@ async function waitFor(predicate, ms = 2000) {
   }
 }
 
-// ---- 1. the happy path -------------------------------------------------------------
-
 test('stream: a shared session/follow flows as NDJSON frames and ends', async () => {
   const parts = makeParts('follow-ok', { shared: ['session-a'] })
   const server = await startServer(parts.handler)
@@ -300,8 +298,6 @@ test('stream: a shared session/follow flows as NDJSON frames and ends', async ()
     ])
   } finally { await server.stop() }
 })
-
-// ---- 2. refusal before the stream --------------------------------------------------
 
 test('stream: an unshared session is a 403 not-shared and never opens the gateway stream', async () => {
   const parts = makeParts('follow-unshared')
@@ -334,8 +330,6 @@ test('stream: non-stream and unregistered methods are 403 forbidden-method, malf
   } finally { await server.stop() }
 })
 
-// ---- 3. heartbeat ------------------------------------------------------------------
-
 test('stream: an idle stream carries ping heartbeats, and they stop at the end', async () => {
   const parts = makeParts('heartbeat', { shared: ['session-a'], heartbeatMs: 25 })
   const server = await startServer(parts.handler)
@@ -347,8 +341,6 @@ test('stream: an idle stream carries ping heartbeats, and they stop at the end',
     assert.equal(open.lines[open.lines.length - 1].type, 'end')
   } finally { await server.stop() }
 })
-
-// ---- 4. client hang-up -------------------------------------------------------------
 
 test('stream: a mid-stream disconnect aborts the upstream signal and raises nothing', async () => {
   const parts = makeParts('disconnect', { shared: ['session-a'], heartbeatMs: 25 })
@@ -366,8 +358,6 @@ test('stream: a mid-stream disconnect aborts the upstream signal and raises noth
     assert.equal(open.lines.some((line) => line.type === 'end'), false)
   } finally { await server.stop() }
 })
-
-// ---- 5. upstream failures ------------------------------------------------------------
 
 test('stream: a DSH-shaped upstream error rides the error line with its message', async () => {
   const parts = makeParts('throw-dsh', { shared: ['session-a'] })
@@ -403,8 +393,6 @@ test('stream: a gateway.stream open failure surfaces as an error line after the 
     assert.deepEqual(open.lines, [{ type: 'error', error: { code: 'gateway/signature-invalid', message: 'unary Remote methods cannot be opened through the stream carrier' } }])
   } finally { await server.stop() }
 })
-
-// ---- 6. workspace/follow: filtering + share-change synthesis -------------------------
 
 const WORKSPACE = (id, sessionIds) => ({ workspaceId: id, path: `/tmp/${id}`, title: id, sessionIds, createdAt: 'c', updatedAt: 'u' })
 
@@ -461,8 +449,6 @@ test('stream: workspace/follow filters unshared sessions, then follows share and
     assert.equal(open.lines[open.lines.length - 1].type, 'end')
   } finally { await server.stop() }
 })
-
-// ---- 7. session/control: filtered projections + share synthesis ---------------------
 
 test('stream: session/control filters foreign projections, then synthesizes them on share', async () => {
   const parts = makeParts('control-sync', {
@@ -564,8 +550,6 @@ test('stream: syncProjections skips share synthesis when session/projections ret
   } finally { await server.stop() }
 })
 
-// ---- 8. a session-scoped stream dies loudly on unshare ------------------------------
-
 test('stream: session/follow ends with an unshared error line when its session leaves the table', async () => {
   const parts = makeParts('unshare-kill', { shared: ['session-a'] })
   const server = await startServer(parts.handler)
@@ -584,8 +568,6 @@ test('stream: session/follow ends with an unshared error line when its session l
     assert.equal(gate.aborted, true, 'the upstream subscription was aborted')
   } finally { await server.stop() }
 })
-
-// ---- 9. session/list through invoke is filtered --------------------------------------
 
 test('invoke: session/list results keep only shared sessions, other fields ride along', async () => {
   const parts = makeParts('list-filter', {
@@ -612,8 +594,6 @@ test('invoke: session/list results keep only shared sessions, other fields ride 
     })
   } finally { await server.stop() }
 })
-
-// ---- 10. the per-device stream budget ------------------------------------------------
 
 test('stream: more than 32 concurrent streams for one device get 429 too-many-streams', async () => {
   const parts = makeParts('stream-budget', { shared: ['session-a'], heartbeatMs: 60_000 })
@@ -642,8 +622,6 @@ test('stream: more than 32 concurrent streams for one device get 429 too-many-st
   }
 })
 
-// ---- 11. viewer counts ----------------------------------------------------------------
-
 test('viewerCount: session-scoped streams count and uncount, global streams never count', async () => {
   const parts = makeParts('viewers', { shared: ['session-a'], heartbeatMs: 60_000 })
   const server = await startServer(parts.handler)
@@ -671,8 +649,6 @@ test('viewerCount: session-scoped streams count and uncount, global streams neve
     await server.stop()
   }
 })
-
-// ---- 4b: job filtering through the stream route ----------------------------------------
 
 test('stream: job/list keeps only jobs owned by the claimed session', async () => {
   const JOB = (id, owner) => ({ id, ...(owner === undefined ? {} : { owner }), kind: 'process', label: id, status: 'running', startedAt: 1, output: { total: 0, earliest: 0 } })
@@ -758,8 +734,6 @@ test('stream: a job/list relay stream feeds the ownership cache for later kills'
   } finally { await server.stop() }
 })
 
-// ---- teardown hygiene -----------------------------------------------------------------
-
 test('stream: the share-table listener is gone once the stream ends', async () => {
   const parts = makeParts('no-leak', { shared: ['session-a'] })
   const server = await startServer(parts.handler)
@@ -773,8 +747,6 @@ test('stream: the share-table listener is gone once the stream ends', async () =
     assert.equal(parts.handler.viewerCount('session-a'), 0, 'the viewer count was released too')
   } finally { await server.stop() }
 })
-
-// ---- T22b-fix: the ownership-probe race (reviewer's exp-race.cjs) ----------------------
 
 test('race: an unshare during the ownership probe ends the job/follow with an unshared error', async () => {
   // The reviewer's repro, as a test: the job/list ownership probe hangs
@@ -810,7 +782,6 @@ test('race: an unshare during the ownership probe ends the job/follow with an un
     assert.equal(open.lines[0].type, 'error')
     assert.equal(open.lines[0].error.code, 'unshared')
     assert.match(open.lines[0].error.message, /S/)
-    // No follow gate ever opened, nothing kept pushing, no viewer stuck.
     assert.equal(parts.streams.length, 1, 'the upstream follow stream never opened')
     assert.equal(parts.handler.viewerCount('S'), 0, 'the viewer count was released')
   } finally { await server.stop() }
@@ -844,8 +815,6 @@ test('race: an unshare during the ownership probe refuses job/kill before forwar
     assert.equal(parts.invokeCalls.length, 0, 'the kill never reached the gateway')
   } finally { await server.stop() }
 })
-
-// ---- T22b-fix: closeAll on plugin row reload --------------------------------------------
 
 test('closeAll: every open stream gets the server-restart line, upstreams abort, counts release', async () => {
   const parts = makeParts('close-all', { shared: ['S-a', 'S-b'], heartbeatMs: 60_000 })
@@ -881,8 +850,6 @@ test('closeAll: every open stream gets the server-restart line, upstreams abort,
   }
 })
 
-// ---- T22b-fix: the ownership cache forgets unshared sessions ---------------------------
-
 test('ownership cache: a session that left and rejoined the table starts from an empty cache', async () => {
   const JOB = (id, owner) => ({ id, owner, kind: 'process', label: id, status: 'running', startedAt: 1, output: { total: 0, earliest: 0 } })
   const parts = makeParts('cache-cleanup', { shared: ['S'], overrides: { invoke: () => ({ killed: true }) } })
@@ -912,8 +879,6 @@ test('ownership cache: a session that left and rejoined the table starts from an
     assert.equal(probes, 1, 'the answer came from a probe, not the stale cache')
   } finally { await server.stop() }
 })
-
-// ---- T22b-fix: backpressure -------------------------------------------------------------
 
 /** Controllable mock req/res for deterministic backpressure & end-drain tests
  * without OS socket buffer dependence. */
@@ -1000,8 +965,6 @@ test('backpressure: the pump parks on a full socket and resumes in order after d
   )
 })
 
-// ---- T22b-fix: subagent reachability over parentOf ---------------------------------------
-
 test('parentOf: a child streams through its shared parent and dies when the parent unshares', async () => {
   const parts = makeParts('child-of-parent', {
     shared: ['S-parent'],
@@ -1028,8 +991,6 @@ test('parentOf: a child streams through its shared parent and dies when the pare
     assert.equal(parts.handler.viewerCount('S-child'), 0)
   } finally { await server.stop() }
 })
-
-// ---- T43-A: the finish drain watchdog --------------------------------------------
 
 test('T43-A: a finish with a full buffer and a stopped reader destroys the response and releases the viewer', async (t) => {
   const parts = makeParts('t43-end-drain', { shared: ['session-a'], heartbeatMs: 60_000, endDrainTimeoutMs: 80 })
@@ -1072,8 +1033,6 @@ test('T43-A: a finish with a READING client still ends normally with its tail li
   } finally { await server.stop() }
 })
 
-// ---- T43-B: closeAll detaches the handler from the share table --------------------
-
 test('T43-B: closeAll unsubscribes every share-table listener — table changes never reach the dead handler', async () => {
   const home = path.join(ROOT, 't43-table-detach')
   fs.mkdirSync(home, { recursive: true })
@@ -1106,7 +1065,6 @@ test('T43-B: closeAll unsubscribes every share-table listener — table changes 
   })
   assert.equal(counts.active, 1, 'the handler holds one listener of its own (the ownership-cache sweeper)')
 
-  // An open stream adds its own listener; ending it releases it again.
   const server = await startServer(handler)
   try {
     const open = await openStream(server, { namespace: 'session', method: 'follow', args: { request: { address: { kind: 'session', sessionId: 'S' } } } })
@@ -1141,7 +1099,6 @@ test('T43-fix: resuming before the watchdog still finishes the response cleanly 
   await waitFor(() => res.chunks.length === 1 && gate.queued === 2)
   parts.handler.closeAll('t43 resume test')
 
-  // Back inside the 400ms budget, the client drains and finishes cleanly.
   res.drain()
   await Promise.all([res.done, handlerPromise])
   const lines = res.parsedLines()
@@ -1150,8 +1107,6 @@ test('T43-fix: resuming before the watchdog still finishes the response cleanly 
   assert.equal(last.error.code, 'server-restart')
   assert.equal(parts.handler.viewerCount('session-a'), 0)
 })
-
-// ---- T34: the structured close reason ---------------------------------------------------
 
 test('T34: the unshared error line carries reason idle (the automatic idle shutdown)', async () => {
   const parts = makeParts('t34-reason-idle', { shared: ['session-a'] })
@@ -1257,8 +1212,6 @@ test('T34: the pre-open gate (no event observed) degrades to reason manual', asy
   } finally { await server.stop() }
 })
 
-// ---- T32 (+T32-fix): the $zr/events forwarding subscription + event-result -------------
-
 const EVENTS_BODY = { namespace: '$zr', method: 'events', args: {} }
 const postEvent = (body, device) => post('/e', body, device === undefined ? AUTH : { ...AUTH, 'x-zen-remote-device': device })
 
@@ -1310,11 +1263,6 @@ test('T32-fix: $zr/events forwards token-marked waterfalls, leaves dropped ones 
     assert.equal(open.lines.length, 2, 'emit frames and unforwarded cancels never travel')
     assert.equal(cancelIds(open).length, 0)
 
-    // The DROPPED unshared waterfall stays pending at the gateway — the
-    // relay does NOT answer `next` on the sub-client's behalf (T32-fix2:
-    // with the server UI offline the relay may be the only delivery, and
-    // an abstention would settle the event `next` into the host's
-    // fallback — a rejection). The dropped answerer is silence.
     await new Promise((resolve) => setTimeout(resolve, 50))
     assert.equal(parts.eventResults.length, 0, 'a dropped waterfall is never answered on behalf')
 
@@ -1327,7 +1275,6 @@ test('T32-fix: $zr/events forwards token-marked waterfalls, leaves dropped ones 
     await new Promise((resolve) => setTimeout(resolve, 50))
     assert.equal(cancelIds(open).length, 1, 'the registry entry went with the forward')
 
-    // A forwarded waterfall of a shared session carries its token too.
     gate.push({ type: 'waterfall', event: 'user-questions/request', eventId: 'evt-q', agentId: 'S-shared', request: { questions: [{ id: 'q1' }] } })
     await waitFor(() => forwardedIds(open).length >= 2)
     assert.ok(isTokenForm(forwardedIds(open)[1], 'evt-q'))
@@ -1347,7 +1294,6 @@ test('T32-fix: event-result resolves the subscription by token, the entry by reg
     const early = await server.fetch('/_dsh/zen-remote/relay/v1/event-result', postEvent({ eventId: 'evt-1', result: { kind: 'next' } }))
     assert.equal(early.status, 403)
     assert.deepEqual(await early.json(), { ok: false, error: { code: 'unknown-event' } })
-    // A malformed body is a 400 before any ownership question.
     const bad = await server.fetch('/_dsh/zen-remote/relay/v1/event-result', postEvent({ eventId: 'evt-1' }))
     assert.equal(bad.status, 400)
     assert.deepEqual(await bad.json(), { ok: false, error: { code: 'bad-request' } })
@@ -1412,7 +1358,6 @@ test('T32-fix: a foreign device cannot answer another device\'s subscription', a
     assert.deepEqual(await foreign.json(), { ok: false, error: { code: 'unknown-event' } })
     assert.equal(parts.eventResults.length, 0, 'the foreign answer never reached the gateway')
 
-    // The owning device answers fine.
     const own = await server.fetch('/_dsh/zen-remote/relay/v1/event-result', postEvent({ eventId: tokenEventId, result: { kind: 'result', value: 'allowed-once' } }, 'device-1'))
     assert.equal(own.status, 200)
     assert.deepEqual(await own.json(), { ok: true })
@@ -1499,15 +1444,10 @@ test('T32-fix: unsharing mid-event synthesizes the cancel and closes the answer,
     const tokenEventId = forwardedIds(open)[0]
 
     parts.store.unshare('S-shared', 'manual')
-    // The sub-client sees the same close frame the gateway would have sent.
     await waitFor(() => cancelIds(open).length >= 1)
     assert.deepEqual(cancelIds(open), [tokenEventId])
-    // The relay's own delivery stays pending at the gateway — no `next` is
-    // abstained on the sub-client's behalf (T32-fix2): the server UI or a
-    // future subscriber must stay able to answer it.
     await new Promise((resolve) => setTimeout(resolve, 50))
     assert.equal(parts.eventResults.length, 0, 'the synthesized cancel does not abstain on behalf')
-    // And the answer is closed — the entry went with the synthesized cancel.
     const refused = await server.fetch('/_dsh/zen-remote/relay/v1/event-result', postEvent({ eventId: tokenEventId, result: { kind: 'next' } }))
     assert.equal(refused.status, 403)
     assert.deepEqual(await refused.json(), { ok: false, error: { code: 'unknown-event' } })
@@ -1620,8 +1560,6 @@ test('T32-fix: a composition without the event surfaces degrades honestly', asyn
   } finally { await server2.stop() }
 })
 
-// ---- 8. T59: the heartbeat carries the two names -------------------------------------
-
 test('T59 stream: pings carry the server name and the device name, both as of NOW', async () => {
   const parts = makeParts('t59-ping-names', { shared: ['session-a'], heartbeatMs: 25 })
   const server = await startServer(parts.handler)
@@ -1697,8 +1635,6 @@ test('alpha.3: $events opens and $events/result answers as the SAME owner/answer
     await open.done
   } finally { await server.stop() }
 })
-
-// ---- 9. T1 (relay-line-gzip): server negotiated gzip & FIFO writeChain ----
 
 test('T1 server /v1/invoke: negotiated gzip >= 1024 B, skips < 1024 B / non-200 / legacy client', async () => {
   const largePayload = { items: Array.from({ length: 80 }, (_, i) => ({ sessionId: 'session-a', title: `item-${i}-` + 'repeated-session-title-'.repeat(3) })) }
@@ -1842,8 +1778,6 @@ test('T1 server /v1/stream: compresses large frames inside writeChain preserving
     assert.deepEqual(streamFrames, [bigSnapshot, smallEvent])
   } finally { await server.stop() }
 })
-
-// ---- 10. T3 (relay-snapshot-delta): /v1/stream knownCursor snapshot-sync ----
 
 test('T3 /v1/stream session/follow knownCursor: unchanged, delta, activeAttempt/gap fallback, and legacy omission', async () => {
   const parts = makeParts('t3-stream-sync', { shared: ['session-a'] })

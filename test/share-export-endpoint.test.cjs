@@ -384,10 +384,6 @@ test('range=last&turns=1 returns the final turn, anchor and all', async () => {
   assert.equal(status, 200)
   assert.equal(body.ok, true)
   assert.equal(body.truncated, false)
-  // sess-live folds into two anchored turns: [user seq2, assistant seq4+7]
-  // and [user seq10, assistant seq11]. One from the end keeps the whole
-  // second turn — its user anchor plus its assistant row — and nothing
-  // before it.
   assert.deepEqual(body.turns, EXPECTED_TURNS.slice(3))
 })
 
@@ -501,17 +497,11 @@ test('turns folded to zero blocks take no slot and never serialize', async () =>
 })
 
 test('query validation', async () => {
-  // session is required exactly once, non-empty.
   assert.equal((await get('?range=all')).status, 400)
   assert.equal((await get('?session=')).status, 400)
   assert.equal((await get('?session=a&session=b&range=all')).status, 400)
-  // range is all or last, at most once; anything else is a client bug worth
-  // a loud 400 over a silent wrong answer.
   assert.equal((await get('?session=sess-live&range=bogus')).status, 400)
   assert.equal((await get('?session=sess-live&range=all&range=all')).status, 400)
-  // turns rides with range=last only, exactly once, as a plain integer
-  // 1–500: missing, empty, repeated, zero, negative, fractional,
-  // exponent-notation, non-numeric, and above-cap values are all 400s.
   assert.equal((await get('?session=sess-live&range=last')).status, 400)
   assert.equal((await get('?session=sess-live&range=last&turns=')).status, 400)
   assert.equal((await get('?session=sess-live&range=last&turns=3&turns=3')).status, 400)
@@ -521,7 +511,6 @@ test('query validation', async () => {
   assert.equal((await get('?session=sess-live&range=last&turns=1e2')).status, 400)
   assert.equal((await get('?session=sess-live&range=last&turns=abc')).status, 400)
   assert.equal((await get('?session=sess-live&range=last&turns=501')).status, 400)
-  // turns without range=last is a client bug, not a silent all.
   assert.equal((await get('?session=sess-live&range=all&turns=3')).status, 400)
   assert.equal((await get('?session=sess-live&turns=3')).status, 400)
 })

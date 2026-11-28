@@ -24,18 +24,9 @@ export const FALLBACK_SHARE_BASE_NAME = 'share-card'
  */
 export const SHARE_NAME_MAX = 50
 
-/** XML 1.0-invalid control characters (same set rasterize.ts scrubs). */
 const CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g
-/**
- * Bidirectional format characters — LRM/RLM plus the LRE/RLE/PDF/LRO/RLO
- * family: zero-width, and in a filename they visually reorder the characters
- * around them (the classic `photo\u202Egpj.png` reads as a .jpg-extension
- * spoof), so they are stripped like controls rather than kept.
- */
 const BIDI_CONTROLS = /[\u200E\u200F\u202A-\u202E]/g
-/** Path separators of every mainstream filesystem — removed, not replaced in place. */
 const PATH_SEPARATORS = /[\\/]/g
-/** Any whitespace run — collapsed to a single space. */
 const WHITESPACE_RUN = /\s+/g
 
 /**
@@ -89,7 +80,6 @@ interface NavigatorWithShare {
   share?: (data: { files?: File[] }) => Promise<void>
 }
 
-/** User dismissed the system share panel — not an error, nothing to retry. */
 function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === 'AbortError'
 }
@@ -149,7 +139,7 @@ export async function deliverShareImage(png: Blob, title: string): Promise<Share
 
 /** Shared delivery tail: share panel, else one paced download per file. */
 async function deliverFiles(input: readonly File[]): Promise<ShareDeliveryMethod> {
-  const files = [...input] // mutable shallow copy — the navigator.share shape wants File[]
+  const files = [...input]
   const nav = typeof navigator === 'undefined' ? undefined : (navigator as NavigatorWithShare)
   if (typeof nav?.canShare === 'function' && typeof nav.share === 'function' && nav.canShare({ files })) {
     try {

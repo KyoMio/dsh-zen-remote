@@ -32,8 +32,6 @@ const VB = (id) => toVirtual(SID_B, id)
 const MARK_A = encodeServerIdZeroWidth(SID_A)
 const MARK_B = encodeServerIdZeroWidth(SID_B)
 
-// -- the fakes (mirrors of intercept.test.cjs's) --------------------------------
-
 class FakeTypertGateway {
   constructor(spec = {}) {
     this.spec = spec
@@ -242,8 +240,6 @@ function bothPool(relayA, relayB) {
   return createFakePool([makeEntry(SID_A, 'MacBook-1', relayA), makeEntry(SID_B, 'MacBook-2', relayB)])
 }
 
-// -- 1. single-call routing ------------------------------------------------------
-
 test('MS-3 routing: an invoke on server A\'s session travels only through A\'s client, restored and rewritten for A', async () => {
   const { relayA, relayB } = bothRelays()
   const pool = bothPool(relayA, relayB)
@@ -347,8 +343,6 @@ test('MS-3 routing: $events/result routes by the eventId\'s serverId; a missing 
   handle.uninstall()
 })
 
-// -- 2. session-stream routing ---------------------------------------------------
-
 test('MS-3 routing: a session/follow on server B\'s session opens on B\'s client with B-rewritten frames', async () => {
   const { relayA, relayB } = bothRelays()
   const pool = bothPool(relayA, relayB)
@@ -374,8 +368,6 @@ test('MS-3 routing: a session/follow on server B\'s session opens on B\'s client
   await iterator.return?.(undefined)
   handle.uninstall()
 })
-
-// -- 3. workspace/follow multi-merge ----------------------------------------------
 
 function workspaceBaseline(workspaceId, title, sessionIds) {
   return { type: 'baseline', value: { items: [{ workspaceId, title, sessionIds }], archivedSessionIds: [], pinnedSessionIds: [] } }
@@ -543,8 +535,6 @@ test('MS-3 workspace merge: a display-name change re-upserts the group under the
   handle.uninstall()
 })
 
-// -- 4. session/control multi-merge -----------------------------------------------
-
 test('MS-3 control merge: each server\'s control stream virtualizes into the main channel under its own ids', async () => {
   const { relayA, relayB } = bothRelays()
   const pool = bothPool(relayA, relayB)
@@ -641,8 +631,6 @@ test('MS-3 control merge: local baseline before peer joins pool still forwards l
   handle.uninstall()
 })
 
-// -- 5. session/list and session/modelCatalog multi-merge --------------------------
-
 test('MS-3 session/list: every online server is fetched concurrently and merged in pairing order', async () => {
   const { relayA, relayB } = bothRelays()
   const pool = bothPool(relayA, relayB)
@@ -696,13 +684,11 @@ test('MS-3 modelCatalog: per-server caches, displayName-prefixed group names, of
   const callsAfterFirst = relayA.invokes.length + relayB.invokes.length
   assert.equal(callsAfterFirst, 2, 'one fetch per online server')
 
-  // A goes offline: its cached groups still merge, B is fetched fresh.
   relayA.transition('offline')
   const offlineEnvelope = await gateway.rpcBridge('session/modelCatalog', { args: {} }, undefined, gateway.operatorPeer())
   assert.deepEqual(offlineEnvelope.value.groups[1], { id: VA('prov-a'), name: `${MARK_A}MacBook-1 · ProvA` }, 'A\'s cache survives its outage')
   assert.equal(relayA.invokes.length, callsAfterFirst - 1, 'the offline leg was not asked again')
 
-  // A leaves the pool entirely: its groups must not outlive the entry.
   pool.remove(`entry-${SID_A}`)
   handle.notePoolEvent()
   const goneEnvelope = await gateway.rpcBridge('session/modelCatalog', { args: {} }, undefined, gateway.operatorPeer())
@@ -712,8 +698,6 @@ test('MS-3 modelCatalog: per-server caches, displayName-prefixed group names, of
   )
   handle.uninstall()
 })
-
-// -- 6. the multi-server $zr/events stream -----------------------------------------
 
 function waterfall(eventId, agentId) {
   return { type: 'waterfall', event: 'tool', eventId, agentId, request: { toolName: 'shell' } }
@@ -753,14 +737,12 @@ test('MS-3 events: both servers\' waterfalls fold in under their own virtual ids
   assert.equal(wfA1.agentId, VA('ag1'))
   assert.equal(wfs.find((frame) => frame.eventId === VB('w2.e9')).agentId, VB('ag9'))
 
-  // A's leg dies: only A's shown events are closed, B's stay pending.
   legA.gate.throwNow(new RelayError('offline', 'transport died'))
   const [cancelA1, cancelA2] = await readSome(iterator, 2)
   assert.deepEqual(cancelA1, { type: 'cancel', eventId: VA('w1.e1') })
   assert.deepEqual(cancelA2, { type: 'cancel', eventId: VA('w1.e2') })
   assert.equal(legB.aborted, false, 'B\'s pump was never touched')
 
-  // B keeps delivering.
   legB.gate.push(waterfall('w2.e10', 'ag10'))
   const [wfB2] = await readSome(iterator, 1)
   assert.equal(wfB2.eventId, VB('w2.e10'))
@@ -851,7 +833,6 @@ test('PAS-5: removing server A emits api-session/removed even for list-only sess
   relayA.streams[relayA.streams.length - 1].gate.throwNow(new RelayError('not-shared', 'closed', { reason: 'manual' }))
   await followA
 
-  // Seed catalog caches and verify A & B are both present before removal.
   const catBefore = await gateway.rpcBridge('session/modelCatalog', { args: {} }, undefined, gateway.operatorPeer())
   assert.ok(catBefore.value.groups.some((g) => g.id === VA('prov-a')))
 
@@ -859,7 +840,7 @@ test('PAS-5: removing server A emits api-session/removed even for list-only sess
   const stream = gateway.wireTap('$events', { args: {} }, undefined, undefined, undefined, { signal: undefined })
   const iterator = (await stream)[Symbol.asyncIterator]()
   localGate.push({ type: 'ready' })
-  await readSome(iterator, 2) // local ready + llm/adapters-updated
+  await readSome(iterator, 2)
   await settle()
 
   const legA = relayA.streams.find((leg) => leg.namespace === '$zr')
@@ -875,7 +856,6 @@ test('PAS-5: removing server A emits api-session/removed even for list-only sess
   await gateway.rpcBridge('session/list', { args: { _request: { filter: 'all' } } }, undefined, undefined)
   assert.deepEqual(handle.resolveRemoteFileScope('/proj/a/shot.png'), { serverId: SID_A, sessionId: 's-list-only' })
 
-  // Remove A: pending waterfall cancel comes first, then api-session/removed for A's known sessions.
   pool.remove(`entry-${SID_A}`)
   handle.notePoolEvent()
   const postRemove = await readSome(iterator, 3)
@@ -923,7 +903,6 @@ test('PAS-5: removing server A before local ready defers api-session/removed unt
   handle.notePoolEvent()
   await settle()
 
-  // First emitted frame MUST be the local `ready` frame, followed immediately by api-session/removed.
   localGate.push({ type: 'ready' })
   const firstResult = await firstFramePromise
   const [second] = await readSome(iterator, 1)
@@ -960,7 +939,7 @@ test('PAS-5: re-adding the same serverId preserves incremented workspaceEpochs a
   wsLocalGate.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
   await readSome(wsIter, 1)
   eventsLocalGate.push({ type: 'ready' })
-  await readSome(evIter, 3) // ready, llm/adapters-updated, api-session/added (or status)
+  await readSome(evIter, 3)
   // Drain any remaining status frame from initial sync so channel is quiet before remove.
   await settle()
   await evIter.next()
@@ -970,7 +949,6 @@ test('PAS-5: re-adding the same serverId preserves incremented workspaceEpochs a
   const wsFrames1 = await readSome(wsIter, 4)
   assert.equal(wsFrames1[0].workspace.workspaceId, VA('w-1'))
 
-  // Remove A: workspace removes (epoch increments from 0 -> 1) and session emits api-session/removed.
   pool.remove(`entry-${SID_A}`)
   handle.notePoolEvent()
   const wsRemove = await readSome(wsIter, 4)
@@ -1001,7 +979,6 @@ test('PAS-5: re-adding the same serverId preserves incremented workspaceEpochs a
   handle.uninstall()
 })
 
-// -- 7. pool client swap: the held session/follow follows the CURRENT client -----
 // peer-resilience T1: a held SESSION_STREAM_HOLD endpoint bound its wait and
 // its reopen to the client object captured at open time. A dead leg's pool
 // swap (peer-left → unmount → peer-joined → new client under the same
@@ -1084,8 +1061,6 @@ test('peer-resilience: a held session/follow whose pool entry swaps to a NEW cli
   await settle()
   assert.equal(relayA1.streams.length, 1, 'the leg opened on A1')
 
-  // The leg dies offline; the peer-left path then swaps the pool entry to a
-  // fresh client under the same serverId.
   relayA1.transition('offline')
   relayA1.streams[0].gate.throwNow(new RelayError('offline', 'transport died'))
   await settle()

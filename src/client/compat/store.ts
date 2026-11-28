@@ -24,22 +24,10 @@ import type {
   StoreSpec,
 } from '@deepseek-ai/dsh-client-ui-slots'
 
-/** Writable snapshot source: read + subscribe + mutate/wholesale-set. */
 export interface SnapshotStore<T> {
-  /** Read the current state. Same reference every time until an update. */
   getSnapshot(): T
-  /**
-   * Subscribe to state changes.
-   * @param fn - invalidation callback.
-   * @returns unsubscribe function.
-   */
   subscribe(fn: () => void): () => void
-  /**
-   * Mutate the state through a draft.
-   * @param mutator - draft mutator.
-   */
   update(mutator: (draft: T) => void): void
-  /** Replace the state wholesale. @param next - next state. */
   set(next: T): void
 }
 
@@ -60,10 +48,6 @@ export function createSnapshotStore<T>(
   const listeners = new Set<() => void>()
   const persistName = opts?.persist?.name
 
-  // Rehydrate once at construction: a persisted whole value replaces the
-  // initial state wholesale. Failures (quota, private mode, corrupted JSON)
-  // only log — a broken persisted value must not take the store down, and a
-  // store that cannot persist must still work in memory.
   if (persistName !== undefined && typeof localStorage !== 'undefined') {
     try {
       const raw = localStorage.getItem(persistName)
@@ -117,15 +101,7 @@ export function createSnapshotStore<T>(
   }
 }
 
-/**
- * A live `create()` product: the ui-slots contract instance plus the raw
- * snapshot store it was built on. The official engine instance carries the
- * same `store` member (dsh-client-store's EngineStoreInstance); the
- * framework-neutral `StoreInstance` contract omits it, so this file widens
- * the return of {@link defineStore}'s create with a local subtype.
- */
 interface SnapshotStoreInstance<T, A extends ActionsDecl<T>> extends StoreInstance<T, A> {
-  /** The underlying snapshot store. */
   readonly store: SnapshotStore<T>
 }
 
@@ -162,11 +138,6 @@ export function defineStore<T, A extends ActionsDecl<T>>(
         decl.init(),
         persistKey !== undefined ? { persist: { name: persistKey } } : undefined,
       )
-      // TS cannot verify an object that is filled key-by-key from
-      // Object.keys(decl.actions) satisfies the BakedActions mapped type, so
-      // the map is built loosely and narrowed once at the contract boundary;
-      // at runtime every declared action key is present (the declaration's
-      // own keys are the ones iterated).
       const actions = {} as Record<string, (...params: unknown[]) => void>
       for (const [key, mutate] of Object.entries(decl.actions)) {
         actions[key] = (...params: unknown[]): void => {
@@ -185,7 +156,6 @@ export function defineStore<T, A extends ActionsDecl<T>>(
           try {
             localStorage.removeItem(persistKey)
           } catch {
-            // Storage gone or denied: nothing to clean up anyway.
           }
         },
       }

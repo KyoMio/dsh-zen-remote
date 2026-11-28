@@ -40,9 +40,7 @@
 import type { Socket as DgramSocket } from 'node:dgram';
 import type { PeerIdentityKeyPair, PeerSessionCiphers } from './crypto.js';
 import type { PeerFrameHeader } from './wire.js';
-/** STUN 探针控制包的域分隔前缀。 */
 export declare const STUN_PROBE_DOMAIN = "zr-stun-probe-v1";
-/** `os.networkInterfaces()` entries, loosened so hand-built fixtures type-check. */
 export interface LanInterfaceInfo {
     address: string;
     family: string | number;
@@ -112,7 +110,6 @@ export declare function probeStunNatType(options: {
     networkId: string;
     identity: PeerIdentityKeyPair;
     timeoutMs?: number;
-    /** Reuse an ALREADY-BOUND socket (the punch layer's own). Not closed here. */
     socket?: DgramSocket;
 }): Promise<StunProbeResult>;
 /** Sign a raw message with the node's long-term identity (64-byte sig → 128 hex). Shared with the mux's WS-relayed control envelopes. */
@@ -126,9 +123,7 @@ export type PunchClock = {
 };
 export interface DirectReadyInfo {
     mode: 'lan' | 'p2p';
-    /** The `ip:port` endpoint the successful exchange actually used. */
     endpoint: string;
-    /** Handshake RTT when we initiated; 0 when we answered passively. */
     rttMs: number;
     ciphers: PeerSessionCiphers;
 }
@@ -137,11 +132,9 @@ export type PunchFrameSender = (frameType: number, streamId: number, payload: Ui
 export interface PunchPeerInfo {
     peerNodeId: string;
     peerPublicKeyHex: string;
-    /** The peer's `ip:port` candidates (LAN endpoints, then reflexive). */
     lanEndpoints: string[];
     reflexiveEndpoint?: string | null;
 }
-/** Minimal datagram origin: everything the punch layer needs from a datagram. */
 export interface PunchRemoteInfo {
     address: string;
     port: number;
@@ -153,11 +146,8 @@ export interface PeerPunchOptions {
     socket?: DgramSocket;
     bindHost?: string;
     clock?: PunchClock;
-    /** Delay between HELLO rounds inside the priority window. */
     punchIntervalMs?: number;
-    /** HELLO rounds per window (spec: 100ms × 10). */
     punchRounds?: number;
-    /** The priority window itself (spec: 1000ms). */
     punchWindowMs?: number;
     /** Silent reprobe interval from the 3rd retry on (the first two fire
      *  at 5s/15s so a dead endpoint is abandoned quickly). */
@@ -165,9 +155,7 @@ export interface PeerPunchOptions {
     /** Initial delays (ms) for the first two silent reprobe attempts; defaults
      *  to [5000, 15000]. Tests inject smaller values. */
     reprobeInitialDelaysMs?: readonly [number, number];
-    /** Encrypted PING cadence once direct (spec: 5s). */
     keepAliveMs?: number;
-    /** Silent keepalive cycles that declare the direct path lost (spec: 3). */
     keepAliveLostFrames?: number;
     /** Optional delay (ms) after the initial handshake PONG before firing one
      *  follow-up probe PING so 2-sample RTT promotion completes in ~300ms
@@ -187,9 +175,7 @@ export interface PeerPunchOptions {
     /** A keepalive PING stayed unanswered for a full `keepAliveMs` cycle —
      *  fires once per consecutive silent tick while a PING is outstanding. */
     onPingUnanswered?: (peerNodeId: string) => void;
-    /** NIC enumeration, injectable for tests; production reads the OS live. */
     interfaces?: () => Record<string, ReadonlyArray<LanInterfaceInfo> | undefined>;
-    /** Opened application frames from the peer (PING/PONG stay internal). */
     onEncryptedFrame?: (header: PeerFrameHeader, plaintext: Uint8Array, rinfo: PunchRemoteInfo) => void;
 }
 type PunchState = 'punching' | 'direct' | 'idle';
@@ -215,7 +201,6 @@ export declare class PeerPunchManager {
     private closed;
     private readonly readyPromise;
     constructor(options: PeerPunchOptions);
-    /** Resolves once the socket has a bound port (immediately for pre-bound sockets). */
     ready(): Promise<void>;
     /** This machine's non-loopback IPv4 addresses with our bound port,
      *  enumerated LIVE each call (T4): a hot-plugged NIC is a punch
@@ -249,14 +234,11 @@ export declare class PeerPunchManager {
      */
     frameSenderFor(peerNodeId: string): PunchFrameSender;
     sessionCiphers(peerNodeId: string): PeerSessionCiphers | null;
-    /** Last PING→PONG round trip for the peer, or null before the first PONG. */
     sessionRttMs(peerNodeId: string): number | null;
-    /** Current punch state and age since last authenticated direct activity (null outside direct). */
     peerState(peerNodeId: string): {
         state: PunchState;
         recentRxAgeMs: number | null;
     } | null;
-    /** Revoke gateway/local admission and discard all UDP state for this peer. */
     dropPeer(peerNodeId: string): void;
     /**
      * Trigger an out-of-band RTT probe PING for an already-direct peer when
@@ -265,7 +247,6 @@ export declare class PeerPunchManager {
      */
     triggerFastProbe(peerNodeId: string, withFollowUp?: boolean): boolean;
     private isLiveDirectSession;
-    /** Stop everything: per-peer timers cleared, sessions dropped, socket closed. */
     close(): void;
     private createSession;
     private armTimer;

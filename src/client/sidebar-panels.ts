@@ -99,7 +99,6 @@ export function closeOpenSidebar(): boolean {
   return false
 }
 
-/** Start with the chat on a short landscape screen; leave later tool opens alone. */
 export function collapseInitialLandscapePanels(rightbar: HTMLElement): () => void {
   const visited = new WeakSet<HTMLElement>()
   const sync = () => {

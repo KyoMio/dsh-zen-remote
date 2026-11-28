@@ -34,8 +34,6 @@ import { isVirtual } from '../virtual-id.js'
 import { NS } from './locales.ts'
 
 export interface RemoteComposerBannerProps extends PropsRuntime<'conversation.input.dock'>, PropsLocale<typeof NS> {
-  /** The shared remote-status store, bound through the registration's inject
-   * face. */
   status: RemoteStatusStore
   /** Raise or clear THIS session's composer block (the host conversation
    * service's `blocks.set`, bound per session by the registration). `undefined`
@@ -45,8 +43,6 @@ export interface RemoteComposerBannerProps extends PropsRuntime<'conversation.in
 }
 
 export function RemoteComposerBanner({ sessionId, status, t, setComposerBlock }: RemoteComposerBannerProps) {
-  // The subscription is virtual-id gated (subscribeIfVirtual) — hooks stay
-  // above the render gate.
   const snap = useSyncExternalStore(
     useCallback(
       (onStoreChange: () => void) => subscribeIfVirtual(status, sessionId, onStoreChange),

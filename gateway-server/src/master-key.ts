@@ -1,9 +1,7 @@
 // 主密钥派生与秘密加解密。
-//
 // 主密钥来源（按优先级）：
 //   1. env `ZR_GATEWAY_SECRET`（非空）——HKDF 派生，不落盘；
 //   2. `<dataDir>/master.key`——首次生成 32B 随机密钥，原子写入、权限 0600，重启复读。
-//
 // encryptSecret 专门用于加密数据库里的 `join_key_enc`：数据库单表泄露时看不到明文口令，
 // 归属用户/管理员查询网络时用主密钥解密拼装完整 joinUri。
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, randomUUID, scrypt as scryptCb, timingSafeEqual } from 'node:crypto';
@@ -29,10 +27,6 @@ function assertMasterKey(masterKey: Buffer): void {
   }
 }
 
-/**
- * 读取或首次生成主密钥。env secret 优先于文件；损坏的 master.key（长度不对）直接抛错
- * 而不是悄悄换钥匙——换了钥匙所有已存密文都解不开。
- */
 export function loadOrCreateMasterKey(dataDir: string, env: Record<string, string | undefined> = process.env): Buffer {
   const secret = env['ZR_GATEWAY_SECRET'];
   if (typeof secret === 'string' && secret.length > 0) {
@@ -58,7 +52,6 @@ export function loadOrCreateMasterKey(dataDir: string, env: Record<string, strin
     try {
       fs.chmodSync(keyPath, 0o600); // 修历史上过宽的权限（Windows 上 no-op）
     } catch {
-      /* 非 POSIX 平台忽略 */
     }
     return existing;
   }

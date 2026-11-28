@@ -47,7 +47,6 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     try {
       previousActive?.focus({ preventScroll: true })
     } catch {
-      // Ignore focus restoration error.
     }
   }
 }

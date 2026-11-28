@@ -13,9 +13,6 @@
  * Every reason string is a stable diagnostic label (never source text), fit
  * for the settings surface via the client status route.
  */
-/** Verdict of {@link checkGatewayShape}. `notes` record non-fatal facts —
- * an existing own property means another wrapper is already installed; we
- * stack on it (saving its value) rather than failing. */
 export type GatewayShapeCheck = {
     ok: true;
     notes: string[];
@@ -23,10 +20,5 @@ export type GatewayShapeCheck = {
     ok: false;
     reasons: string[];
 };
-/**
- * Check the raw (`ctx.typertGateway[symbols.original]`) gateway instance
- * against the shape the wrap depends on. Pure inspection — nothing is
- * mutated, so a failed check leaves the process exactly as it was.
- */
 export declare function checkGatewayShape(raw: unknown): GatewayShapeCheck;
 //# sourceMappingURL=intercept-shape.d.ts.map

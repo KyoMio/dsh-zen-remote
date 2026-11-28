@@ -1,12 +1,10 @@
 // 拓扑快照与 SSE 实时流（PG-5）。控制台消费的两个只读接口：
-//
 //   GET /api/v1/networks/:id/topology  完整快照（网络概览、待审批、五态成员、
 //                                      节点对路径与实时速率、全网速率）
 //   GET /api/v1/networks/:id/events    text/event-stream：先推一次 snapshot，
 //                                      之后成员申请/审批/上下线/path-report
 //                                      变更及 3s 速率跳动（ws-hub 内部 tick）
 //                                      推 topology-updated
-//
 // 归属校验与网络路由同一套语义：不存在或他人网络一律 404（防枚举），
 // admin 也只看自己名下的网络。数据本体由 PG-5 的 ws-hub（TopologyProvider）
 // 渲染，这里只做鉴权、信封与 SSE 帧。

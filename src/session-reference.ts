@@ -39,8 +39,6 @@
  * consumes it. Match group 1 is a mention's URI, group 2 a bare URI. */
 export const SESSION_REFERENCE_URI = /@\[(?:\\.|[^\\\]])*\]\((dsh-session:[^\s)]*)\)|(dsh-session:[A-Za-z0-9_-]+)/gu
 
-/** Encode one session id into the canonical reference URI (matching the
- * host's encoder, the mirror of {@link decodeSessionReferenceUri}). */
 export function encodeSessionReferenceUri(sessionId: string): string {
   return `dsh-session:${Buffer.from(JSON.stringify(sessionId), 'utf8').toString('base64url')}`
 }
@@ -68,7 +66,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** The text blocks of one content array, visited in order. */
 function visitTextBlocks(content: unknown, visit: (text: string) => string): boolean {
   if (!Array.isArray(content)) return false
   let changed = false
@@ -83,8 +80,6 @@ function visitTextBlocks(content: unknown, visit: (text: string) => string): boo
   return changed
 }
 
-/** Clone-on-write deep map over every string (the commands/execute walk):
- * containers rebuild only when something inside them changed. */
 function mapDeep(value: unknown, visit: (text: string) => string): { value: unknown; changed: boolean } {
   if (typeof value === 'string') {
     const next = visit(value)
@@ -142,10 +137,6 @@ export function mapReferenceTexts(namespace: string, method: string, args: unkno
   return args
 }
 
-/**
- * The texts of one call the host would inject through, read-only — the
- * server-side face of {@link mapReferenceTexts}.
- */
 export function collectReferenceTexts(namespace: string, method: string, args: unknown): string[] {
   const texts: string[] = []
   mapReferenceTexts(namespace, method, args, (text) => {

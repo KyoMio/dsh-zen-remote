@@ -384,8 +384,6 @@ test('PB-21: a path-segment route streams its body through the counting gate —
   }
 })
 
-// ---- PB-22: deny + rewriteIds ----------------------------------------------
-
 test('PB-22: a deny route refuses a remote context — the request id, the current session, or a zr~-shaped id — and serves local sessions untouched', async () => {
   const h = await startV2Harness()
   try {
@@ -597,8 +595,6 @@ test('PB-22: answers of routes without rewriteIds — and non-JSON answers of re
   }
 })
 
-// ---- PB-25a: rewriteIds { fields } — the position form ----------------------
-
 test('PB-25a: a rewriteIds fields route wraps the NEWLY-created id at its declared position; the true form beside it does not', async () => {
   const h = await startV2Harness()
   try {
@@ -733,8 +729,6 @@ test('PB-25a: the buffering discipline is unchanged for a fields route — over-
   }
 })
 
-// ---- PB-25b: the known-real-id inventory widens the by-value scan -----------
-
 test('PB-25b: an id in the KNOWN inventory but never in the request is rewritten; strings outside the set pass untouched', async () => {
   const h = await startV2Harness({ knownIds: true })
   try {
@@ -842,8 +836,6 @@ test('PB-25b: without getKnownRealIds wired the scan stays request-local — an 
   }
 })
 
-// ---- PB-26a: minted virtual ids reach the summary sync --------------------------
-
 test('PB-26a: a rewriteIds fields route reports the virtual ids it MINTED — once per answer, deduped, never for already-virtual / missing / scan-rewritten positions', async () => {
   const minted = []
   const h = await startV2Harness({ onMintedVirtualIds: (ids) => minted.push([...ids]) })
@@ -860,7 +852,6 @@ test('PB-26a: a rewriteIds fields route reports the virtual ids it MINTED — on
     assert.deepEqual(await res.json(), { ok: true, value: { childId: toVirtual(SERVER_ID, 'session-side-1') } })
     assert.deepEqual(minted, [[toVirtual(SERVER_ID, 'session-side-1')]], 'exactly one report carrying the minted virtual id')
 
-    // Nothing minted → no report: the position already virtual, or absent.
     minted.length = 0
     h.relay.state.reply = (req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' })
@@ -885,7 +876,6 @@ test('PB-26a: a rewriteIds fields route reports the virtual ids it MINTED — on
     assert.deepEqual(await deep.json(), { top: toVirtual(SERVER_ID, 'session-side-2'), a: { b: { c: VA } } })
     assert.deepEqual(minted, [[toVirtual(SERVER_ID, 'session-side-2')]])
 
-    // A `true`-form route (value scan only) never mints.
     minted.length = 0
     h.relay.state.reply = (req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' })
@@ -950,9 +940,6 @@ test("PB-26a: an adapter's client.response virtualize calls are reported as mint
   }
 })
 
-// ---- MS-4: per-serverId routing (getRelayForServer / getStatusForServer /
-// getKnownRealIdsForServer) ---------------------------------------------------
-//
 // Two paired servers A and B, each with its OWN fake relay, bridge verdicts
 // and known-real-id inventory. The single-server options are still passed
 // (the legacy shape stays required) but wired to a DECOY that would let
@@ -1030,7 +1017,6 @@ test('MS-4: query and json-body routes forward each server\'s ids through THAT s
     assert.deepEqual(h.relayA.state.hits.map((hit) => hit.zrQuery), ['sessionId=session-a1'])
     assert.deepEqual(h.relayB.state.hits.map((hit) => hit.zrQuery), ['sessionId=session-b1'])
 
-    // The json-body half routes the same way.
     const bodyB = await h.host.get('/v2/command', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -1052,7 +1038,6 @@ test('MS-4: query and json-body routes forward each server\'s ids through THAT s
     assert.equal(h.relayA.state.hits.length, 2)
     assert.ok(h.statusReads.includes(POOL_A) && h.statusReads.includes(POOL_B), 'each server\'s verdicts were read by its own id')
 
-    // A server the pool does not hold: server-changed, nothing forwarded.
     const unknown = await h.host.get(`/v2/plain?sessionId=${encodeURIComponent(toVirtual('cccc3333', 'session-c'))}`)
     assert.equal(unknown.status, 503)
     assert.equal((await unknown.json()).error.reason, 'server-changed')
@@ -1258,7 +1243,6 @@ test('PR77-2: v2 json-body replay, adapter handler, and jsonBodyUpgrade preserve
 
   const ownerPeer = { principal: { kind: 'owner', id: 'p-1' } }
 
-  // 1. V2 json-body replay preserves peer
   const v2Payload = JSON.stringify({ sessionId: 'local-1' })
   const v2Req = Object.assign(Readable.from([Buffer.from(v2Payload)]), {
     url: '/v2/cmd',
@@ -1275,7 +1259,6 @@ test('PR77-2: v2 json-body replay, adapter handler, and jsonBodyUpgrade preserve
   assert.equal(seen.v2Peers[0].peer, ownerPeer)
   assert.equal(seen.v2Peers[0].body, v2Payload)
 
-  // 2. Adapter json-body replay preserves peer
   const adPayload = JSON.stringify({ sessionId: 'local-2' })
   const adReq = Object.assign(Readable.from([Buffer.from(adPayload)]), {
     url: '/adapted/cmd',
@@ -1292,7 +1275,6 @@ test('PR77-2: v2 json-body replay, adapter handler, and jsonBodyUpgrade preserve
   assert.equal(seen.adapterPeers[0].peer, ownerPeer)
   assert.equal(seen.adapterPeers[0].body, adPayload)
 
-  // 3. jsonBodyUpgrade defers startLocal() until first local frame, still passing peer
   const { Duplex } = require('node:stream')
   const upReq = Object.assign(new EventEmitter(), {
     url: '/v2/ws',
@@ -1408,7 +1390,6 @@ test('PR77-R3-M2: >8 MiB overflow flush in both answerRewriteIds and adapterSurr
       write() {
         writeCount += 1
         if (writeCount === 1) {
-          // Simulate backpressure followed by abrupt client close (no drain ever fires)
           setTimeout(() => {
             res.destroyed = true
             res.emit('close')

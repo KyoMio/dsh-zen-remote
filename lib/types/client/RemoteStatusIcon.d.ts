@@ -28,8 +28,6 @@ import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots
 import type { RemoteStatusStore } from '../client-data/remote-status.ts';
 import { NS } from './locales.ts';
 export interface RemoteStatusIconProps extends PropsRuntime<'conversation.session.header.actions'>, PropsLocale<typeof NS> {
-    /** The shared remote-status store, bound through the registration's inject
-     * face. */
     status: RemoteStatusStore;
 }
 export declare function RemoteStatusIcon({ sessionId, status, t }: RemoteStatusIconProps): import("react").JSX.Element | null;

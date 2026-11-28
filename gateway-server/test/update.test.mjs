@@ -143,7 +143,6 @@ describe('T1 USTAR archive codec', () => {
     assert.throws(() => extractTarGzSafely(bigTgz, destBig, { maxTotalBytes: 1500 }), /size|bytes|limit/i);
     assert.equal(fs.existsSync(destBig), false);
 
-    // Decompression bomb guard: gzipped 4 MiB of zeros must be aborted by maxOutputLength when limit is small
     const bombTar = Buffer.alloc(4 * 1024 * 1024, 0);
     const bombGz = zlib.gzipSync(bombTar);
     const destBomb = makeExtractDir('bomb');
@@ -275,14 +274,12 @@ describe('T3 UpdateManager', () => {
     assert.equal(check.latestVersion, '0.3.0');
     assert.equal(check.latestPluginVersion, '2.6.0');
 
-    // Tampered payload rejected and .part temp file cleaned up
     await assert.rejects(() => mgr.prepareUpdate(), /sha256|digest|checksum/i);
     const downloadsDir = path.join(dataDir, 'releases', 'downloads');
     if (fs.existsSync(downloadsDir)) {
       assert.deepEqual(fs.readdirSync(downloadsDir), []);
     }
 
-    // Missing official digest skips mirror candidate completely and only hits direct URL
     requestedUrls.length = 0;
     digestToAdvertise = null;
     serveTampered = false;
@@ -292,7 +289,6 @@ describe('T3 UpdateManager', () => {
     assert.ok(!requestedUrls.some((u) => u.startsWith('/mirror/')), 'must skip mirrors when official digest is absent');
     assert.ok(requestedUrls.includes('/bundle.tar.gz'));
 
-    // Unreachable official API rejects without touching any mirror URL
     const mirrorHits = [];
     const mirrorOnlySrv = await startFakeReleaseServer((req, res) => {
       mirrorHits.push(req.url);
@@ -385,7 +381,6 @@ describe('T3 UpdateManager', () => {
     fs.writeFileSync(path.join(baseAppRoot, 'node_modules', 'dummy-dep', 'index.js'), 'export const dep = 42;\n');
     fs.writeFileSync(path.join(baseAppRoot, 'package.json'), JSON.stringify({ version: '0.2.0' }));
 
-    // Bundle that actually imports from node_modules via ESM upward resolution during --self-check!
     const goodCode = (ver) =>
       `import { dep } from 'dummy-dep/index.js';\nif (dep !== 42) process.exit(2);\nif (process.argv.includes('--self-check')) process.exit(0);\n`;
 
@@ -437,12 +432,10 @@ describe('T3 UpdateManager', () => {
       mirrorPrefixes: [],
     });
 
-    // Broken entry fails --self-check -> throws, staging cleaned, no state.json
     await mgr.checkForUpdates();
     await assert.rejects(() => mgr.prepareUpdate(), /self-check/i);
     assert.equal(fs.existsSync(path.join(dataDir, 'releases', 'state.json')), false);
 
-    // Good 0.3.0 succeeds (resolving dummy-dep via node_modules junction!)
     currentTgz = goodTgz1;
     await mgr.checkForUpdates();
     const ok1 = await mgr.prepareUpdate();
@@ -454,7 +447,6 @@ describe('T3 UpdateManager', () => {
     assert.equal(state1.previousVersion, '0.2.0');
     assert.equal(state1.pendingVerify, true);
 
-    // Upgrade to 0.4.0 then 0.5.0 -> versions/ prunes 0.3.0 keeping only 0.4.0 (previous) and 0.5.0 (active)
     const mgr2 = new UpdateManager({
       dataDir,
       baseAppRoot,
@@ -507,8 +499,6 @@ describe('T4 bootstrap supervisor & pack-release', () => {
     fs.writeFileSync(path.join(baseAppDir, 'package.json'), JSON.stringify({ type: 'module', version: '0.2.0' }));
 
     const logFile = path.join(dataDir, 'events.log');
-    // Fake base gateway: logs boot, sends ready, if trigger file exists exits 75 after staging update;
-    // when started a second time (after rollback) logs rollback recovery and exits on SIGTERM.
     const baseMain = `
       import fs from 'node:fs';
       import path from 'node:path';
@@ -529,7 +519,6 @@ describe('T4 bootstrap supervisor & pack-release', () => {
     `;
     fs.writeFileSync(path.join(baseAppDir, 'dist', 'main.js'), baseMain);
 
-    // Stage 0.3.0 (healthy) and 0.4.0 (hangs without ready) and 0.5.0 (crashes exit 1)
     const ver030Dir = path.join(dataDir, 'releases', 'versions', '0.3.0', 'dist');
     fs.mkdirSync(ver030Dir, { recursive: true });
     fs.writeFileSync(
@@ -588,10 +577,8 @@ describe('T4 bootstrap supervisor & pack-release', () => {
       env: { ...process.env, ZR_GATEWAY_DATA_DIR: dataDir },
     });
 
-    // Wait for base 0.2.0 boot
     await waitForFile(logFile, (c) => c.includes('boot:base:base'));
 
-    // Prepare 0.3.0 in state.json and trigger exit 75
     writeReleaseState(dataDir, {
       activeVersion: '0.3.0',
       activeEntry: 'versions/0.3.0/dist/main.js',
@@ -603,14 +590,12 @@ describe('T4 bootstrap supervisor & pack-release', () => {
     });
     fs.writeFileSync(path.join(dataDir, 'switch-to-0.3.0'), '1');
 
-    // Supervisor switches without exiting and clears pendingVerify once 0.3.0 sends ready
     await waitForFile(logFile, (c) => c.includes('boot:0.3.0:hot-update'));
     await new Promise((r) => setTimeout(r, 40));
     const after030 = readReleaseState(dataDir);
     assert.equal(after030.pendingVerify, false);
     assert.equal(after030.activeVersion, '0.3.0');
 
-    // Switch to hanging 0.4.0 -> verifyTimeoutMs (120ms) triggers rollback to 0.3.0
     writeReleaseState(dataDir, {
       activeVersion: '0.4.0',
       activeEntry: 'versions/0.4.0/dist/main.js',
@@ -632,7 +617,6 @@ describe('T4 bootstrap supervisor & pack-release', () => {
     assert.equal(afterTimeoutRb.lastRollback?.failedVersion, '0.4.0');
     assert.equal(afterTimeoutRb.lastRollback?.rolledBackTo, '0.3.0');
 
-    // Also verify immediate crash (exit 1) triggers rollback to 0.3.0
     writeReleaseState(dataDir, {
       activeVersion: '0.5.0',
       activeEntry: 'versions/0.5.0/dist/main.js',
@@ -798,20 +782,17 @@ describe('T5 IdleAutoUpdateScheduler', () => {
     });
     t.after(() => scheduler.stop());
 
-    // Active relay traffic -> deferred!
     const busyOutcome = await scheduler.runOnce();
     assert.equal(busyOutcome, 'deferred-busy');
     assert.equal(restarts, 0);
     assert.equal(fs.existsSync(path.join(dataDir, 'releases', 'state.json')), false);
 
-    // Disabled -> skipped!
     liveKbps = 0;
     autoEnabled = false;
     const disabledOutcome = await scheduler.runOnce();
     assert.equal(disabledOutcome, 'skipped-disabled');
     assert.equal(restarts, 0);
 
-    // Enabled & idle twice -> prepares and triggers restart!
     autoEnabled = true;
     const okOutcome = await scheduler.runOnce();
     assert.equal(okOutcome, 'applied');
@@ -868,7 +849,6 @@ describe('T5 IdleAutoUpdateScheduler', () => {
     assert.equal(releaseCalls >= 1, true, 'initialTimer fires initial check after initialDelayMs');
     assert.notEqual(mgr1.getLastCheckedAt(), null);
 
-    // Second scheduler stopped before initialDelayMs must cancel initialTimer
     const beforeCalls = releaseCalls;
     const scheduler2 = new IdleAutoUpdateScheduler({
       updateManager: mgr1,
@@ -919,29 +899,23 @@ describe('T5 IdleAutoUpdateScheduler', () => {
       getOfflinePeerRecommendedVersion: () => observed,
     });
 
-    // 1. observed < current -> null
     currentVersion = '0.2.1';
     observed = '0.2.0';
     assert.equal(bridge.getRuntimeSummary(false).offlinePeerRecommendedVersion, null);
 
-    // 2. observed === current -> null
     observed = '0.2.1';
     assert.equal(bridge.getRuntimeSummary(false).offlinePeerRecommendedVersion, null);
 
-    // 3. observed > current and no latestRelease -> returns observed
     currentVersion = '0.2.0';
     observed = '0.2.1';
     assert.equal(bridge.getRuntimeSummary(false).offlinePeerRecommendedVersion, '0.2.1');
 
-    // 4. latestRelease >= observed -> superseded -> null
     latestRelease = { version: '0.2.1', tagName: 'gateway-v0.2.1', downloadUrl: 'https://example/gw.tgz', sha256: null, notesSummary: null, publishedAt: null };
     assert.equal(bridge.getRuntimeSummary(false).offlinePeerRecommendedVersion, null);
 
-    // 5. observed > latestRelease -> returns observed
     observed = '0.2.2';
     assert.equal(bridge.getRuntimeSummary(false).offlinePeerRecommendedVersion, '0.2.2');
 
-    // 6. currentVersion === null -> null
     currentVersion = null;
     assert.equal(bridge.getRuntimeSummary(false).offlinePeerRecommendedVersion, null);
   });

@@ -33,22 +33,16 @@ export type DiscoveredLive = CliPingResponse & {
     socketPath: string;
 };
 export interface DiscoveredSockets {
-    /** Version-matching live instances, one entry per answering socket. */
     live: DiscoveredLive[];
-    /** Sockets that answered but speak another `cliProtocolVersion`. */
     versionMismatch: {
         socketPath: string;
         cliProtocolVersion: number | undefined;
     }[];
-    /** Paths that refused the probe (or even the stat) with EACCES / EPERM —
-     * the cross-user DSH case. */
     permissionDenied: string[];
 }
 export interface DiscoverCliSocketsOptions {
     dshHome: string;
-    /** Probe ONLY this path instead of the candidate walk. */
     explicitSocket?: string;
-    /** Bind-shape override (tests pin both platforms). */
     platform?: NodeJS.Platform;
 }
 export interface CliIpcRequestResult {
@@ -67,17 +61,6 @@ export interface CliIpcClient {
     }): Promise<CliIpcRequestResult>;
     request(method: string, path: string, body?: unknown, timeoutMs?: number, signal?: AbortSignal): Promise<CliIpcRequestResult>;
 }
-/**
- * Walk the CLI socket candidates under `dshHome` (or only `explicitSocket`)
- * and classify every answering socket. Absent candidates are skipped without
- * a probe; a dead file that merely squats a candidate name simply answers
- * nothing and lands nowhere.
- */
 export declare function discoverCliSockets(options: DiscoverCliSocketsOptions): Promise<DiscoveredSockets>;
-/**
- * A client bound to one socket path. `request` is the generic escape hatch
- * for routes added in later CLI phases; the named methods cover the routes
- * this phase already drives.
- */
 export declare function createCliIpcClient(socketPath: string): CliIpcClient;
 //# sourceMappingURL=ipc-client.d.ts.map

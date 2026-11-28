@@ -19,14 +19,11 @@ import { copyTextToClipboard } from '../clipboard.ts'
 
 export interface WizardCardProps {
   title: string
-  /** The card's body — numbered steps and/or a config snippet. */
   children: ReactNode
-  /** The copy button's payload; absent means no copy button. */
   copyText?: string | null
   copyLabel: string
   copiedLabel: string
   closeLabel: string
-  /** Optional primary action button rendered alongside the close button. */
   primaryAction?: ReactNode
   onClose: () => void
 }

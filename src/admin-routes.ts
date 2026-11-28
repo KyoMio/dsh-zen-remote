@@ -1,42 +1,3 @@
-/**
- * Admin routes for the 2.0.0 settings surface (T14): pairing, device
- * management and a push test, driven from the DSH plugin page's settings
- * block (the T15 client half) instead of the gateway's own admin page.
- *
- * Why these live in the HOST process rather than the gateway: the gateway's
- * admin API is loopback-only by design (isLocalDirect — loopback peer, no
- * X-Forwarded-* headers), while a browser page runs on DSH's origin, never
- * on the gateway's. So the browser talks to THESE same-origin routes and
- * this module then calls the gateway AS the local machine — a bare
- * `http://127.0.0.1:<port>` request with hand-built headers (no cookies, no
- * Origin, no forwarded anything) that `isLocalDirect` admits.
- *
- * Two walls every route applies, in order:
- *
- *   1. `admit` — routes registered via webServer.register do NOT pass
- *      through DSH's `/api` authentication, so each request must ask the
- *      connection service itself; its rejection is relayed verbatim.
- *   2. The gateway marker. A request wearing `x-zen-remote-via` arrived
- *      THROUGH the gateway from a remote device (the gateway strips
- *      client-forged copies before stamping its own). POSTs are refused —
- *      pairing and device management are server-side acts. GET status is
- *      answered, but with the live pairing code stripped. The marker wall
- *      runs BEFORE same-origin because a forwarded request presents as
- *      same-origin (the gateway rewrites Origin/Host), so the marker is the
- *      only thing identifying it.
- *
- * The ONE deliberate exception is the shares route (T33a): toggling session
- * sharing is exactly what the spec grants the Web application端 (devices
- * behind the gateway have full server permissions), so there the marker wall
- * is skipped and a forwarded POST passes once it clears admit and
- * same-origin. Desktop application clients can never reach any admin route —
- * the gateway only forwards them into the relay prefix.
- *
- * Every POST additionally passes sameOriginPost, and bodies are capped at
- * 16 KiB of JSON object. The handler is built by a factory so the tests can
- * drive it over a real socket with a mock gateway and a mock admit.
- */
-
 import { withPeer } from './owner-peer.js'
 import { request as httpRequest } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -51,34 +12,22 @@ import type { ShareStore } from './share-store.js'
 /** Prefix all admin routes live under (one webServer prefix registration). */
 export const ADMIN_ROUTE_PREFIX = '/_dsh/zen-remote/admin'
 
-/** GET: the gateway's status verbatim plus the effective config; remote
- * callers get the live pairing code stripped. */
 export const ADMIN_STATUS_ROUTE = `${ADMIN_ROUTE_PREFIX}/status`
 
-/** POST `{role}`: mint a pairing code. */
 export const ADMIN_PAIR_ROUTE = `${ADMIN_ROUTE_PREFIX}/pair`
 
-/** POST `{action, id?, role?, kind?, name?}`: device management, whitelist below. */
 export const ADMIN_ACTION_ROUTE = `${ADMIN_ROUTE_PREFIX}/action`
 
-/** POST: fire one fixed test notification through the gateway. */
 export const ADMIN_PUSH_TEST_ROUTE = `${ADMIN_ROUTE_PREFIX}/push-test`
 
-/** GET: every shared session with its clocks, viewers and titles.
- * POST `{action, sessionId?}`: share / unshare / unshare-all (T33a). */
 export const ADMIN_SHARES_ROUTE = `${ADMIN_ROUTE_PREFIX}/shares`
 
-/** GET: the plugin bridge's registered plugins with their whole-machine-data
- * consent, for the settings page's 插件桥 section (PB-5). */
 export const ADMIN_PLUGIN_BRIDGE_ROUTE = `${ADMIN_ROUTE_PREFIX}/plugin-bridge`
 
-/** Longest wait for one gateway round-trip. */
 const GATEWAY_TIMEOUT_MS = 5000
 
-/** Inbound admin body cap — the settings forms send a few hundred bytes. */
 const MAX_BODY_BYTES = 16 * 1024
 
-/** Tag every test notification carries, so the phone can spot and sweep them. */
 const TEST_PUSH_TAG = 'dsh-zen-remote-test'
 
 /** The device-management verbs this surface forwards. `new-code` is
@@ -86,11 +35,8 @@ const TEST_PUSH_TAG = 'dsh-zen-remote-test'
  * it twice would only blur which surface created the live code. */
 const FORWARDABLE_ACTIONS: ReadonlySet<string> = new Set(['set-role', 'set-kind', 'rename', 'revoke', 'revoke-all'])
 
-/** The share-toggle verbs POST shares understands (T33a). */
 const SHARE_ACTIONS: ReadonlySet<string> = new Set(['share', 'unshare', 'unshare-all'])
 
-/** Longest wait for one session/projections or session/list call.
- * A hung typert gateway must not hold a route open forever. */
 const PROJECTION_TIMEOUT_MS = 5000
 
 /** Maximum concurrent cold-session title fallback lookups (`session/projections`)
@@ -98,8 +44,6 @@ const PROJECTION_TIMEOUT_MS = 5000
  * so missing summaries never thrash the host cache. */
 const MAX_TITLE_FALLBACK_CONCURRENCY = 3
 
-/** Fixed test-push copy — Chinese by default, English for `lang: 'en'`
- * (`'auto'` has no requester signal here, so it falls to Chinese). */
 const TEST_PUSH_COPY = {
   zh: { title: 'DSH 测试推送', body: '这是一条来自 dsh-zen-remote 设置页的测试通知' },
   en: { title: 'DSH Test Push', body: 'This is a test notification from the dsh-zen-remote settings page' },
@@ -125,7 +69,6 @@ class AdminError extends Error {
   }
 }
 
-/** What `connection.admit` answers: the operator peer, or the refusal status. */
 export type AdminAdmission = { readonly peer: unknown } | { readonly rejection: 401 | 403 | 503 }
 
 /** Map an admission refusal status to the wire error code across host routes. */
@@ -137,16 +80,11 @@ export function admitRejectionCode(rejection: 401 | 403 | 503): 'unauthorized' |
   }
 }
 
-/** The effective-config snapshot resolveConfig() produces, recomputed per request. */
 export interface AdminConfigSnapshot {
   values: ZenRemoteConfig
   sources: Record<keyof ZenRemoteConfig, ConfigSource>
 }
 
-/** The gateway-wizard declared fields (GW-1). They reach the browser only
- * through the sanitized wizard/status projection (src/wizard/status.ts) —
- * the raw config dump on admin/status strips them, the same redaction
- * discipline that keeps `deviceToken` off every wire surface. */
 const INGRESS_FIELDS = [
   'ingressMode',
   'ingressDomain',
@@ -155,18 +93,13 @@ const INGRESS_FIELDS = [
   'ingressPublicUrl',
 ] as const
 
-/** One {@link INGRESS_FIELDS} member. */
 type IngressField = (typeof INGRESS_FIELDS)[number]
 
-/** The admin/status config shape: the resolved snapshot minus the ingress fields. */
 export interface AdminPublicConfig {
   values: Omit<ZenRemoteConfig, IngressField>
   sources: Omit<Record<keyof ZenRemoteConfig, ConfigSource>, IngressField>
 }
 
-/** Copy the snapshot without the wizard-declared fields (a copy, never the
- * live object — the resolver's values are per-request but still shared with
- * other readers of the same getConfig() answer). */
 function publicConfigSnapshot(snapshot: AdminConfigSnapshot): AdminPublicConfig {
   const values = { ...snapshot.values } as Record<string, unknown>
   const sources = { ...snapshot.sources } as Record<string, unknown>
@@ -183,13 +116,10 @@ function publicConfigSnapshot(snapshot: AdminConfigSnapshot): AdminPublicConfig 
 export interface AdminHandlerOptions {
   /** The connection service's admit, injected by apply(); tests fake it. */
   admit: (req: IncomingMessage) => AdminAdmission
-  /** Gateway root — `http://127.0.0.1:<port>` (or live resolver) in production. */
   gatewayBase: string | (() => string)
   /** Fresh resolveConfig() per call — volatile row fields must not go stale,
    * and the test-push copy reads its `lang` from here per request. */
   getConfig: () => AdminConfigSnapshot
-  /** Longest wait for one gateway round-trip, defaulting to 5s. Tests inject
-   * a short value so a silent gateway fails the request in milliseconds. */
   timeoutMs?: number
   /** The shared-session table backing the shares routes (T33a). Absent — a
    * composition that never built the table — and both shares routes answer
@@ -204,32 +134,13 @@ export interface AdminHandlerOptions {
   typert?: () => RelayGateway | undefined
   /** The owner Peer gateway calls are made as (DSH 0.2.1-alpha.3+); see owner-peer.ts. */
   getPeer?: () => unknown
-  /** Live agent roster for the busy restore a successful `share` performs.
-   * Absent or throwing means "no information": nothing is marked busy. */
   listAgents?: () => readonly AgentStatusLike[]
-  /** Current viewer count per shared session; T22b will inject the real
-   * relay counter. Defaults to zero. */
   viewerCount?: (sessionId: string) => number
-  /** Longest wait for one session/projections call (titles and the share
-   * existence check). Default {@link PROJECTION_TIMEOUT_MS}; a timed-out
-   * title is null and a timed-out existence check is a 502. Tests inject a
-   * short value. */
   projectionTimeoutMs?: number
-  /** The host's sessionQuery service, looked up PER REQUEST through the
-   * reflection layer like `typert`. The share action reads a session's
-   * durable header through it to judge subagent sessions; absent (or a
-   * failing read) falls back to the projection identity. */
   sessionQuery?: () => SessionQueryLike | undefined
-  /** The plugin bridge's server half (PB-5): the declaration registry and
-   * the LIVE consent reader backing the plugin-bridge listing. Absent — a
-   * composition that never built the registry — and the route answers 404
-   * like any unknown admin path. */
   pluginBridge?: {
     registry: BridgeRegistry
     getConsent: () => Record<string, boolean>
-    /** The plugins an ADAPTER currently stands in for (PB-11), read live
-     * per listing — a plugin that registered its own declaration stops
-     * being marked. Absent on a wiring that predates adapters. */
     adaptedPlugins?: () => ReadonlySet<string>
   }
 }
@@ -257,8 +168,6 @@ export type AdminHandler = (req: IncomingMessage, res: ServerResponse) => Promis
  */
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   // A declared oversized body is refused before a byte is read, so the client
-  // gets its 400 without the server (or the phone) spending the whole body on
-  // the wire. The streaming cap below remains as the chunked-body guard.
   const declared = req.headers['content-length']
   const expected = declared === undefined ? undefined : Number(declared)
   if (expected !== undefined && Number.isSafeInteger(expected) && expected > MAX_BODY_BYTES) {
@@ -357,9 +266,6 @@ function testPushPayload(lang: ZenRemoteConfig['lang']): { title: string; body: 
   return { ...(lang === 'en' ? TEST_PUSH_COPY.en : TEST_PUSH_COPY.zh), tag: TEST_PUSH_TAG }
 }
 
-/** GET status: the gateway payload plus the live config. Recomputed per
- * request — volatile row fields (serverName, idleHours, …) change without a
- * plugin restart, so an apply-time snapshot would go stale. */
 async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const viaGateway = req.headers['x-zen-remote-via'] !== undefined
   const config = publicConfigSnapshot(options.getConfig())
@@ -400,8 +306,6 @@ type ProjectionOutcome =
   | { kind: 'no-session' }
   | { kind: 'values'; values: Record<string, unknown> }
 
-/** Read the typert gateway lazily per call, treating a throwing lookup as
- * an unavailable composition rather than a route failure. */
 function typertGatewayOf(options: AdminHandlerOptions): RelayGateway | undefined {
   try {
     return options.typert?.()
@@ -500,9 +404,6 @@ async function requireSession(options: AdminHandlerOptions, sessionId: string): 
   return outcome.values
 }
 
-/** Release one sessionQuery lease: the observation is a plain
- * `Symbol.dispose` carrier (RT dsh-session-query SessionObservationReader —
- * every lease pins a cold-cache entry until released). */
 function releaseObservation(observation: SessionObservationLike): void {
   const disposable = observation as Partial<Record<symbol, () => void>>
   disposable[Symbol.dispose]?.()
@@ -554,9 +455,6 @@ async function isSubagentSession(
   return projectionValues.subagent !== null && typeof projectionValues.subagent === 'object'
 }
 
-/** Per-handler coordinator for shares title lookups: coalesces concurrent
- * `session/list` summary calls, deduplicates per-session fallback lookups, and
- * bounds concurrent `session/projections` calls with a FIFO semaphore. */
 interface SharesTitleCoordinator {
   getSummaryTitles: () => Promise<Map<string, string | null> | undefined>
   fallbackTitleOf: (sessionId: string) => Promise<string | null>
@@ -642,9 +540,6 @@ function createSharesTitleCoordinator(options: AdminHandlerOptions): SharesTitle
   return { getSummaryTitles, fallbackTitleOf, invalidateSummaryList }
 }
 
-/** GET shares: the table verbatim (read fresh per request), plus derived fields
- * and session titles resolved summary-first via `session/list` with a
- * concurrency-bounded per-session `session/projections` fallback for misses. */
 async function respondShares(
   options: AdminHandlerOptions,
   coordinator: SharesTitleCoordinator,
@@ -728,10 +623,6 @@ export function createAdminHandler(options: AdminHandlerOptions): AdminHandler {
         }
         if (method === 'POST') {
           // The deliberate exception to the marker wall (see the module
-          // comment): the Web application端 behind the gateway may toggle
-          // sharing, so a via-gateway POST is NOT refused here. Same-origin
-          // still applies — a forwarded request passes it because the
-          // gateway rewrites Origin/Host onto the upstream origin.
           if (!sameOriginPost(req)) {
             responseJson(res, 403, {
               ok: false,
@@ -775,8 +666,6 @@ export function createAdminHandler(options: AdminHandlerOptions): AdminHandler {
               return
             }
             store.share(sessionId)
-            // A session whose agent is mid-turn must not look idle: the same
-            // restore a restart runs, scoped to whatever runs right now.
             restoreBusy(store, options.listAgents ?? (() => []))
             sharesCoordinator.invalidateSummaryList()
             responseJson(res, 200, { ok: true })
@@ -818,19 +707,12 @@ export function createAdminHandler(options: AdminHandlerOptions): AdminHandler {
           })
           return
         }
-        // The consent source is a live row read; a broken one reads as the
-        // empty map (nothing consented) instead of failing the listing.
         let consent: Record<string, boolean> = {}
         try {
           consent = options.pluginBridge.getConsent()
         } catch {
           consent = {}
         }
-        // registry.list() arrives plugin-sorted; the map keeps that order.
-        // PB-11: `adapted` marks the entries an ADAPTER stands in for —
-        // zen-remote-internal forwarding for a plugin that never registered
-        // anything — so the settings page can say「由 zen-remote 适配」.
-        // Absent (a wiring that predates adapters) reads as none.
         const adapted = options.pluginBridge.adaptedPlugins?.() ?? new Set<string>()
         const plugins = options.pluginBridge.registry.list().map((declaration) => ({
           plugin: declaration.plugin,
@@ -870,9 +752,7 @@ export function createAdminHandler(options: AdminHandlerOptions): AdminHandler {
           return
         }
         if (route === ADMIN_PUSH_TEST_ROUTE) {
-          await readJsonBody(req) // drained and validated; the copy is fixed
-          // The copy language is read HERE, not at apply time: a lang edit on
-          // the row applies live, and getConfig() re-resolves per request.
+          await readJsonBody(req)
           await relay(options, 'POST', '/pwa/push/send', testPushPayload(options.getConfig().values.lang), res)
           return
         }

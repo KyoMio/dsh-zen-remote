@@ -1,8 +1,6 @@
 import type { ClientContext } from '../compat/types.ts';
 export interface RemoteWorkspaceVisibilityOptions {
-    /** Override role probe (tests). */
     probeRole?: () => Promise<'host' | 'client' | 'peer' | undefined>;
-    /** Override client config reader (tests). */
     readConfig?: () => Promise<{
         hideInactiveRemoteWorkspaces: boolean;
     }>;

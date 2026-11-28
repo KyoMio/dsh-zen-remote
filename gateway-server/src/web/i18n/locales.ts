@@ -92,7 +92,6 @@ export const ZH = {
   'error.generic': '出了点问题，请稍后重试',
   'error.network': '连不上网关，请稍后再试',
 
-  // ---- PG-6b：通用按钮 ----
   'common.cancel': '取消',
   'common.done': '完成',
   'common.save': '保存',
@@ -108,7 +107,6 @@ export const ZH = {
   'common.delete': '删除',
   'common.confirmDelete': '确认删除',
 
-  // ---- PG-6b：网络概览与设置 ----
   'network.settings': '设置',
   'network.deviceCount': '{count} / {max} 台设备',
   'network.capacityFull': '· 已满',
@@ -134,7 +132,6 @@ export const ZH = {
   'network.emptyTitle': '还没有网络',
   'network.emptyHint': '用顶栏的「新建网络…」创建第一个网络',
 
-  // ---- PG-6b：概览三格 ----
   'overview.actionNeeded': '需要处理',
   'overview.requestsEmpty': '暂无申请',
   'overview.requestsEmptyHint': '新设备申请加入时会出现在这里',
@@ -142,7 +139,6 @@ export const ZH = {
   'overview.connections': '{total} 条连接中 {direct} 条直连',
   'overview.e2eeNote': '传输内容已加密',
 
-  // ---- PG-6b：加入申请 / 身份异常 ----
   'requests.identityChanged': '{name} 的身份变了',
   'requests.identityChangedHint': '这台设备可能重装了插件或重置了密钥。确认是同一台设备后再信任新身份。',
   'requests.trustNewIdentity': '信任新身份',
@@ -150,7 +146,6 @@ export const ZH = {
   'requests.reject': '拒绝',
   'requests.fullHint': '设备数已达上限，先在设置里调高设备上限',
 
-  // ---- PG-6b：设备列表与详情 ----
   'devices.back': '全部设备',
   'devices.unnamed': '未命名设备',
   'devices.clickHint': '点按设备，查看它和其他设备怎么连接',
@@ -174,7 +169,6 @@ export const ZH = {
   'devices.totalRelay': '累计中转',
   'devices.connectionsTitle': '到其他设备的连接',
 
-  // ---- PG-6b：连接方式与平实原因 ----
   'device.blocked': '已阻断',
   'device.blockedReasonPaused': '设备已被暂停，连接已断开',
   'device.blockedReasonRevoked': '设备已被移出网络',
@@ -194,19 +188,16 @@ export const ZH = {
   'device.reasonUnknownPath': '上报了无法识别的连接方式，暂时无法判定',
   'device.reasonPeerPaused': '对方已暂停',
 
-  // ---- PG-6b：网络类型（说人话） ----
   'nat.cone': '常规网络',
   'nat.symmetric': '对称型（通常无法直连）',
   'nat.public': '公网直连',
   'nat.unknown': '未知',
 
-  // ---- PG-6b：相对时间 ----
   'time.justNow': '刚刚',
   'time.minutesAgo': '{n} 分钟前',
   'time.hoursAgo': '{n} 小时前',
   'time.daysAgo': '{n} 天前',
 
-  // ---- PG-6b：网关管理 ----
   'admin.statusOk': '运行正常',
   'admin.onlineCount': '{n} 台设备在线',
   'admin.currentRelay': '当前中转 {rate}',
@@ -225,7 +216,6 @@ export const ZH = {
   'admin.enable': '启用',
   'admin.disabledTag': '已停用',
 
-  // ---- PG-6b：底部提示条 ----
   'toast.inviteCopied': '已复制邀请链接',
   'toast.gatewayUrlCopied': '已复制网关地址',
   'toast.networkIdCopied': '已复制网络 ID',
@@ -235,12 +225,10 @@ export const ZH = {
   'toast.networkDeleted': '网络已删除',
   'toast.copyFailed': '复制失败，请手动选中链接复制',
 
-  // ---- GC-7a：通用 ----
   'common.close': '关闭',
   'common.unlimited': '不限',
   'common.usedOfLimit': '已用 {used} / {limit}',
 
-  // ---- GC-7a：登录 / 注册 / 邮箱验证码 / 找回密码 ----
   'auth.signupNeedsVerification': '注册需要先验证邮箱：验证码会发送到你的邮箱',
   'auth.sendCode': '获取验证码',
   'auth.codeLabel': '验证码',
@@ -260,7 +248,6 @@ export const ZH = {
   'auth.resetDone': '密码已重置，请使用新密码登录',
   'auth.backToLogin': '返回登录',
 
-  // ---- GC-7a：账号菜单（身份与配额徽标） ----
   'account.settings': '账号设置…',
   'account.groupLabel': '用户组',
   'account.groupExpiryAt': '{date} 到期',
@@ -269,7 +256,6 @@ export const ZH = {
   'account.quotaReached': '已达当前用户组上限',
   'account.adminQuotaNote': '管理员不受用户组的网络数、设备上限与月度流量限制',
 
-  // ---- GC-7a：账号设置弹窗（配额用量 / 修改密码 / 更换邮箱） ----
   'accountSettings.title': '账号设置',
   'accountSettings.myGroup': '当前用户组',
   'accountSettings.expiresAt': '到期时间',
@@ -286,7 +272,6 @@ export const ZH = {
   'accountSettings.emailCode': '新邮箱收到的验证码',
   'accountSettings.emailChanged': '登录邮箱已更换',
 
-  // ---- GC-7a：网络工作台（组上限 / 月度流量 / 无头接入 / 设备备注） ----
   'network.groupNetworkCap': '当前用户组最多可建 {n} 个网络',
   'network.groupPeerCap': '当前用户组每网最多 {n} 台设备',
   'network.groupRateCap': '单台设备中转限速 {rate}',
@@ -303,7 +288,6 @@ export const ZH = {
   'devices.notePlaceholder': '给这台设备写点备注（最多 120 字）',
   'devices.editNote': '编辑备注',
 
-  // ---- GC-7a：网关管理 · 多标签页与运行状态条 ----
   'admin.tabUsers': '用户管理',
   'admin.tabGroups': '用户组',
   'admin.tabGateway': '网关设置',
@@ -333,7 +317,6 @@ export const ZH = {
     '当前公网地址未启用 HTTPS，浏览器登录与会话凭证存在明文传输风险，建议在「TLS 与证书」标签页开启原生 TLS 并导入证书（或通过反向代理提供 HTTPS 并填写公网访问地址）',
   'admin.advisoryUdpAlt': '辅助 UDP 端口未开启，无法识别对称型网络',
 
-  // ---- GC-7a：网关管理 · 用户管理 ----
   'admin.newUser': '新建用户',
   'admin.emailVerified': '已验证',
   'admin.emailUnverified': '未验证',
@@ -353,7 +336,6 @@ export const ZH = {
   'admin.userDeleted': '用户已删除',
   'admin.passwordResetDone': '密码已重置',
 
-  // ---- GC-7a：网关管理 · 用户组 ----
   'admin.newGroup': '新建用户组',
   'admin.groupName': '组名',
   'admin.groupCode': '标识码',
@@ -371,7 +353,6 @@ export const ZH = {
   'admin.groupSaved': '用户组已更新',
   'admin.groupDeleted': '用户组已删除',
 
-  // ---- GC-7a：网关管理 · 网关与发信设置 ----
   'admin.publicUrl': '公网访问地址',
   'admin.publicUrlHint': '保存后立即对新的邀请链接生效；留空则自动推断',
   'admin.publicUrlFallback': '当前自动推断为 {url}',
@@ -382,7 +363,6 @@ export const ZH = {
   'admin.newUserDefaultGroup': '新用户默认组',
   'admin.sessionTtlDays': '登录态有效期（天，1–90）',
 
-  // ---- 高级设置 ----
   'admin.advSectionGateway': '中转与网关连接控制',
   'admin.advSectionGatewayHint': '控制是否强制走网关中转，以及端口探测、心跳保活、控制信道限速与连接准入阈值',
   'admin.advSectionWindow': '节点直连与中转流控',
@@ -471,7 +451,6 @@ export const ZH = {
   'admin.apiKeyCreatedAt': '创建时间',
   'admin.apiKeyRevoked': '密钥已吊销，外部调用立即失效',
 
-  // ---- GC-7a：新错误码映射（GC-5/GC-6 后端引入） ----
   'error.otpCooldown': '验证码发得太频繁，稍等一会儿再试',
   'error.otpInvalid': '验证码不对或已过期，请重新输入',
   'error.otpLocked': '验证码试错次数太多，已被锁定，请重新获取',
@@ -491,12 +470,10 @@ export const ZH = {
   'error.emailIncomplete': '请输入有效的邮箱地址',
   'error.otpIncomplete': '请输入 6 位数字验证码',
 
-  // ---- GC-7a：底部提示条 ----
   'toast.headlessCommandCopied': '已复制接入命令',
   'toast.apiKeyCopied': '已复制密钥',
   'toast.smtpTestOk': '测试邮件已发出，请查收',
 
-  // ---- GT-4：原生单端口 TLS 与证书管理 ----
   'admin.tlsStatus': '传输加密',
   'admin.tlsStateOn': '原生 TLS 已开启',
   'admin.tlsStateOff': '明文 HTTP',
@@ -782,12 +759,10 @@ export const EN: Record<LocaleKey, string> = {
   'toast.networkDeleted': 'Network deleted',
   'toast.copyFailed': 'Copy failed; please copy the link manually',
 
-  // ---- GC-7a：通用 ----
   'common.close': 'Close',
   'common.unlimited': 'Unlimited',
   'common.usedOfLimit': 'Used {used} / {limit}',
 
-  // ---- GC-7a：Sign in / Sign up / email code / password recovery ----
   'auth.signupNeedsVerification': 'Signing up requires verifying your email first — we will send you a code',
   'auth.sendCode': 'Send code',
   'auth.codeLabel': 'Verification code',
@@ -807,7 +782,6 @@ export const EN: Record<LocaleKey, string> = {
   'auth.resetDone': 'Password reset — sign in with your new password',
   'auth.backToLogin': 'Back to sign in',
 
-  // ---- GC-7a：Account menu (identity & quota) ----
   'account.settings': 'Account settings…',
   'account.groupLabel': 'User group',
   'account.groupExpiryAt': 'Expires {date}',
@@ -816,7 +790,6 @@ export const EN: Record<LocaleKey, string> = {
   'account.quotaReached': 'Group limit reached',
   'account.adminQuotaNote': 'Admin accounts are not restricted by group network, device, or monthly traffic limits',
 
-  // ---- GC-7a：Account settings modal (usage / password / email) ----
   'accountSettings.title': 'Account settings',
   'accountSettings.myGroup': 'Current group',
   'accountSettings.expiresAt': 'Expiry',
@@ -833,7 +806,6 @@ export const EN: Record<LocaleKey, string> = {
   'accountSettings.emailCode': 'Code sent to the new email',
   'accountSettings.emailChanged': 'Sign-in email changed',
 
-  // ---- GC-7a：Network workbench (group caps / monthly traffic / headless / note) ----
   'network.groupNetworkCap': 'Your group allows up to {n} networks',
   'network.groupPeerCap': 'Your group allows up to {n} devices per network',
   'network.groupRateCap': 'Per-device relay limit {rate}',
@@ -850,7 +822,6 @@ export const EN: Record<LocaleKey, string> = {
   'devices.notePlaceholder': 'A short note for this device (max 120 characters)',
   'devices.editNote': 'Edit note',
 
-  // ---- GC-7a：Gateway admin · tabs & runtime strip ----
   'admin.tabUsers': 'Users',
   'admin.tabGroups': 'User groups',
   'admin.tabGateway': 'Gateway',
@@ -880,7 +851,6 @@ export const EN: Record<LocaleKey, string> = {
     'The public URL is not on HTTPS; sign-in passwords and sessions could travel in plaintext. Enable native single-port TLS with a certificate in the TLS & certs tab (or place a reverse proxy with HTTPS in front and fill in the public URL)',
   'admin.advisoryUdpAlt': 'The secondary UDP port is off; symmetric network types cannot be detected',
 
-  // ---- GC-7a：Gateway admin · users ----
   'admin.newUser': 'New user',
   'admin.emailVerified': 'Verified',
   'admin.emailUnverified': 'Unverified',
@@ -900,7 +870,6 @@ export const EN: Record<LocaleKey, string> = {
   'admin.userDeleted': 'User deleted',
   'admin.passwordResetDone': 'Password has been reset',
 
-  // ---- GC-7a：Gateway admin · user groups ----
   'admin.newGroup': 'New user group',
   'admin.groupName': 'Name',
   'admin.groupCode': 'Code',
@@ -918,7 +887,6 @@ export const EN: Record<LocaleKey, string> = {
   'admin.groupSaved': 'Group updated',
   'admin.groupDeleted': 'Group deleted',
 
-  // ---- GC-7a：Gateway admin · gateway & email settings ----
   'admin.publicUrl': 'Public URL',
   'admin.publicUrlHint': 'Applies to new invite links immediately after saving; leave blank to auto-detect',
   'admin.publicUrlFallback': 'Auto-detected for now: {url}',
@@ -929,7 +897,6 @@ export const EN: Record<LocaleKey, string> = {
   'admin.newUserDefaultGroup': 'Default group for new users',
   'admin.sessionTtlDays': 'Sign-in session lifetime (days, 1–90)',
 
-  // ---- Advanced tuning ----
   'admin.advSectionGateway': 'Relay & gateway connection control',
   'admin.advSectionGatewayHint': 'Configure forced gateway relay and WebSocket keepalives, buffering, control rate ceiling, and admission limits',
   'admin.advSectionWindow': 'Direct & relay flow control',
@@ -1018,7 +985,6 @@ export const EN: Record<LocaleKey, string> = {
   'admin.apiKeyCreatedAt': 'Created',
   'admin.apiKeyRevoked': 'Key revoked; external calls stop working immediately',
 
-  // ---- GC-7a：New backend error codes (GC-5/GC-6) ----
   'error.otpCooldown': 'Codes are being requested too often; wait a moment and try again',
   'error.otpInvalid': 'The code is wrong or has expired; please re-enter it',
   'error.otpLocked': 'Too many wrong attempts; the code is locked — request a new one',
@@ -1038,12 +1004,10 @@ export const EN: Record<LocaleKey, string> = {
   'error.emailIncomplete': 'Enter a valid email address',
   'error.otpIncomplete': 'Enter the 6-digit verification code',
 
-  // ---- GC-7a：Toasts ----
   'toast.headlessCommandCopied': 'Join command copied',
   'toast.apiKeyCopied': 'Key copied',
   'toast.smtpTestOk': 'Test email sent — check the inbox',
 
-  // ---- GT-4：Native single-port TLS & certificate management ----
   'admin.tlsStatus': 'Transport security',
   'admin.tlsStateOn': 'Native TLS enabled',
   'admin.tlsStateOff': 'Plaintext HTTP',

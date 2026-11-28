@@ -8,10 +8,6 @@
 //     重发（倒计时只是 UI 预估，服务端 OTP_COOLDOWN 才是权威）。
 // 表单草稿（邮箱/密码/当前标签）仍存 store 的 ui 切片；验证码、倒计时、
 // 找回态是本页本地状态——未登录没有 SSE，组件不卸载就不会被冲掉。
-//
-// 本文件还导出 PasswordField / OtpInput / useResendCooldown 三个小共用件：
-// GC-8 文件白名单只允许改 4 个文件，无法新增共享模块，账号设置弹窗
-// （AccountSettingsModal.tsx）直接从这里 import 同一份实现。
 import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties, FormEvent, KeyboardEvent as ReactKeyboardEvent } from 'react';
 
@@ -42,8 +38,6 @@ export interface LoginViewProps {
   onToggleLocale: () => void;
 }
 
-// ---------------------------------------------------------------- 共用小件（AccountSettingsModal 复用）
-
 /**
  * 秒级倒计时：验证码重发冷却的 UI 预估，每秒递减到 0 自停。
  */
@@ -61,7 +55,7 @@ export function useResendCooldown(): { seconds: number; start: (n: number) => vo
   };
 }
 
-/** 显隐开关按钮在输入框内的定位（GC-8 白名单内不能改 global.css，内联样式走 CSP 已允许的 style 属性） */
+/** 显隐开关按钮在输入框内的定位。内联样式原因同 UsageMeter：CSP 下 style 属性是已豁免通道。 */
 const revealButtonStyle: CSSProperties = {
   position: 'absolute',
   right: 3,
@@ -181,8 +175,6 @@ export function OtpInput(props: { id: string; value: string; required?: boolean;
 function emailLooksComplete(email: string): boolean {
   return /^[^\s@]+@[^\s@]+$/.test(email.trim());
 }
-
-// ---------------------------------------------------------------- 主视图
 
 export function LoginView(props: LoginViewProps) {
   const {

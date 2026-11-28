@@ -41,7 +41,6 @@ function captureStdout() {
   return { lines, write: (text) => lines.push(text), text: () => lines.join('') }
 }
 
-/** 一次性加载命令层与底座模块，测试内解构使用。 */
 async function loadModules() {
   const [args, i18n, bootstrap, ipcServer, ipcClient, statusMod, clientMod, clientRoutes, relayPool] = await Promise.all([
     import(ARGS_URL), import(I18N_URL), import(BOOTSTRAP_URL),
@@ -148,10 +147,6 @@ async function waitFor(fn, timeoutMs, message) {
   }
   assert.ok(await fn().catch(() => false), `${message}${lastError === undefined ? '' : ` (last error: ${lastError})`}`)
 }
-
-// ===========================================================================
-// 验收 1：status 三种角色的双语文本与 --json 输出
-// ===========================================================================
 
 const HOST_ADMIN = {
   '/_dsh/zen-remote/admin/status': {
@@ -354,8 +349,6 @@ test('status：peer 角色标注「peer（节点端）」，节点端板块与 h
     const text = ctx.stdout.text()
     assert.match(text, /peer（节点端）/u)
     assert.match(text, /本机名称：手工机/u)
-    // servesRole/connectsRole 对 peer 都为 true（两半都挂载）：节点端板块与
-    // 手机网关板块同时如实渲染。
     assert.match(text, /节点端（虚拟网络互通）：/u)
     assert.match(text, /本机节点 ID：aa1b2c3d/u)
     assert.match(text, /网关接入状态：已接入/u)
@@ -369,10 +362,6 @@ test('status：peer 角色标注「peer（节点端）」，节点端板块与 h
     cleanup(home)
   }
 })
-
-// ===========================================================================
-// 验收 2：status --debug 生成脱敏诊断 JSON 文件
-// ===========================================================================
 
 const DEBUG_REPORT = {
   '/_dsh/zen-remote/client/debug-report': {
@@ -464,10 +453,6 @@ test('status --debug：错误信封（ok:false）不得写盘，退出码 1 并�
   }
 })
 
-// ===========================================================================
-// 验收 3：host 角色下 client 子命令被角色门禁拦截（退出码 1 + 双语提示）
-// ===========================================================================
-
 test('角色门禁：host 角色跑 client list/pair/unpair 全部退出码 1，提示切换命令，且不发任何 client 路由请求', async () => {
   const mods = await loadModules()
   const home = makeHome('gate-host')
@@ -499,10 +484,6 @@ test('角色门禁：host 角色跑 client list/pair/unpair 全部退出码 1，
     cleanup(home)
   }
 })
-
-// ===========================================================================
-// 验收 4：client pair
-// ===========================================================================
 
 test('client pair：公网 http:// 地址被本地预校验拒绝（退出码 1，不发 claim）', async () => {
   const mods = await loadModules()
@@ -582,7 +563,6 @@ test('client pair：内网 http 地址兑换成功写入连接池并轮询至 on
     assert.match(text, /会话与插件同步/u)
     assert.match(text, /对端 host：远端茶机/u)
     await waitFor(() => pool.entries().length === 1 && pool.entries()[0].client.state === 'online', 5000, 'the pool entry reached the mock relay')
-    // 轮询完成后的状态表里，该条目按 online 报告。
     const status = JSON.parse(JSON.stringify(await ipc.getStatus()))
     assert.equal(status.servers.length, 1)
     assert.equal(status.servers[0].state, 'online')
@@ -777,10 +757,6 @@ test('client pair：交互模式 role-mismatch 同样只重问配对码（地址
   }
 })
 
-// ===========================================================================
-// 验收 5：client unpair
-// ===========================================================================
-
 const UNPAIR_SERVERS = {
   '/_dsh/zen-remote/client/status': {
     body: {
@@ -917,10 +893,6 @@ test('client unpair：--all --yes 非交互直接清空，不提问', async () =
     cleanup(home)
   }
 })
-
-// ===========================================================================
-// client list
-// ===========================================================================
 
 test('client list：表头 N/8 + 逐行条目；--json 原样输出 { ok, count, maxServers, servers }', async () => {
   const mods = await loadModules()

@@ -1,11 +1,7 @@
-/** The storage face used, narrowed to the two methods (structurally typed:
- * this module compiles under the client tsconfig with DOM lib, but tests
- * inject stubs). */
 interface StorageLike {
     getItem(key: string): string | null;
     setItem(key: string, value: string): void;
 }
-/** One matched row: the group id, its current expansion, and the click. */
 interface RowHandle {
     key: string;
     expanded: boolean;

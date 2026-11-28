@@ -1,22 +1,6 @@
-/**
- * Share-export fetching (ticket 05, PLAN §5.3): the ONE typed fetch over
- * GET /_dsh/mobile-nav/share-export, shared by the real share flow
- * (MobileSessionInfo) and the debug preview (?mobile-nav-share-preview=1)
- * so query assembly and error handling never fork into two copies.
- *
- * Module-shape rules (same reason as rasterize.ts): the share-image check
- * script imports this file through Node type stripping, which rejects JSX
- * and runs no browser API — so every import of a JSX-bearing module is
- * `import type` (fully erased) and browser globals appear only inside
- * function bodies. The query builder and the error taxonomy below are pure
- * and pinned there.
- */
-
 // Type-only (erased both by tsc and by Node type stripping — see file
-// header): share-card.tsx carries JSX, which the check script cannot execute.
 import type { ShareTurn } from './share-card.tsx'
 
-/** Route the host registers (mirror of src/share-export.ts — the client cannot import host code). */
 export const SHARE_EXPORT_ROUTE = '/_dsh/mobile-nav/share-export'
 
 /**
@@ -26,7 +10,6 @@ export const SHARE_EXPORT_ROUTE = '/_dsh/mobile-nav/share-export'
  */
 export type ShareRange = { kind: 'all' } | { kind: 'last'; turns: number }
 
-/** Preset turn counts the range sheet offers (PLAN §6: presets, no free input). */
 export const SHARE_TURNS_PRESETS: readonly number[] = [3, 5, 10]
 
 /**
@@ -37,20 +20,13 @@ export const SHARE_TURNS_PRESETS: readonly number[] = [3, 5, 10]
  * reason as ShareRasterizeError / ShareExportError).
  */
 export type ShareFetchErrorCode =
-  /** 404 without the route's JSON envelope: this DSH never mounted the route (too old). */
   | 'route-missing'
-  /** 404 + the route's own session-not-found code: the session is gone. */
   | 'session-not-found'
-  /** 400: malformed query the client should not have built. */
   | 'bad-request'
-  /** Any other non-ok status (route error, gateway 502, …). */
   | 'server'
-  /** fetch() itself threw (offline, connection reset). */
   | 'network'
-  /** 2xx but the body is not the agreed shape. */
   | 'bad-body'
 
-/** Localizable fetch failure; ticket 05 maps `code` to locales shareErr*. */
 export class ShareFetchError extends Error {
   readonly code: ShareFetchErrorCode
   readonly status: number | undefined
@@ -63,7 +39,6 @@ export class ShareFetchError extends Error {
   }
 }
 
-/** A validated export payload (the route's 200 body minus the envelope). */
 export interface ShareExportData {
   turns: ShareTurn[]
   createdAt: number | undefined
@@ -80,12 +55,8 @@ export function buildShareExportQuery(session: string, range: ShareRange): strin
   return `${SHARE_EXPORT_ROUTE}?${params.join('&')}`
 }
 
-/* ---- response validation ---------------------------------------------------- */
-
-/** Loose shape of the route's error envelope ({ ok:false, error:{code,message} }). */
 interface ErrorEnvelope { ok?: boolean; error?: { code?: unknown; message?: unknown } }
 
-/** Loose shape of the route's success body before validation. */
 interface SuccessBody { ok?: unknown; createdAt?: unknown; turns?: unknown }
 
 function isShareBlockShape(block: unknown): block is { kind: 'text'; text: string } | { kind: 'image' } {

@@ -360,7 +360,6 @@ test('T7 mountLegacyGatewayUpgradePrompt: host/via-gateway silent, 0.2.0+ silent
   const fakeSession = { getItem: (k) => sessionMem.get(k) ?? null, setItem: (k, v) => sessionMem.set(k, v) }
   const fakeLocal = { getItem: (k) => localMem.get(k) ?? null, setItem: (k, v) => localMem.set(k, v) }
 
-  // 1. host role makes zero fetch calls and mounts zero DOM
   let fetchCount = 0
   mountLegacyGatewayUpgradePrompt(ctx, {
     probeRole: async () => 'host',
@@ -377,7 +376,6 @@ test('T7 mountLegacyGatewayUpgradePrompt: host/via-gateway silent, 0.2.0+ silent
   assert.equal(appended.length, 0)
   disposeHost?.()
 
-  // 2. peer + 0.2.0 gateway mounts zero modal DOM
   const calls2 = fakeCtx()
   mountLegacyGatewayUpgradePrompt(calls2.ctx, {
     probeRole: async () => 'peer',
@@ -413,7 +411,6 @@ test('T7 mountLegacyGatewayUpgradePrompt: host/via-gateway silent, 0.2.0+ silent
   assert.equal(appended.length, 0)
   disposeModern?.()
 
-  // 3. peer + 0.1.0 legacy gateway mounts <dialog data-zen-remote="legacy-gateway-modal"> + style
   const calls3 = fakeCtx()
   mountLegacyGatewayUpgradePrompt(calls3.ctx, {
     probeRole: async () => 'peer',
@@ -451,7 +448,6 @@ test('T7 mountLegacyGatewayUpgradePrompt: host/via-gateway silent, 0.2.0+ silent
   assert.notEqual(dialog, undefined)
   assert.notEqual(style, undefined)
   assert.equal(dialog.dataset.zenRemote, 'legacy-gateway-modal')
-  // Fix 2A: primary style sits on copy button (index 0), NOT on never-show button
   assert.equal(createdButtons.length, 3)
   assert.equal(createdButtons[0].className, 'zr-lgw-primary')
   assert.equal(createdButtons[1].className, '')
@@ -460,7 +456,6 @@ test('T7 mountLegacyGatewayUpgradePrompt: host/via-gateway silent, 0.2.0+ silent
   assert.equal(dialog.removed, true)
   assert.equal(style.removed, true)
 
-  // Fix 2B: default isViaGateway detects documentElement[data-lan-device] and skips fetch
   const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document')
   Object.defineProperty(globalThis, 'document', {
     configurable: true,

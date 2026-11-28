@@ -1,10 +1,3 @@
-/**
- * Pure version-comparison and coordination helpers for peer/gateway handshake.
- *
- * Zero Node or DOM dependencies so both host (`src/peer/engine.ts`) and
- * browser/shared client-data (`src/client-data/settings-form.ts`) can import
- * this module directly without hardcoding expected release versions.
- */
 export declare const PEER_WIRE_COMPAT_LEVEL = 1;
 /**
  * Fallback version assumed only when an already-welcomed gateway omitted the
