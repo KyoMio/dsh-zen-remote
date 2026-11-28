@@ -168,6 +168,8 @@ export type AdminHandler = (req: IncomingMessage, res: ServerResponse) => Promis
  */
 async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   // A declared oversized body is refused before a byte is read, so the client
+  // gets its 400 without the server (or the phone) spending the whole body on
+  // the wire. The streaming cap below remains as the chunked-body guard.
   const declared = req.headers['content-length']
   const expected = declared === undefined ? undefined : Number(declared)
   if (expected !== undefined && Number.isSafeInteger(expected) && expected > MAX_BODY_BYTES) {
@@ -622,11 +624,11 @@ export function createAdminHandler(options: AdminHandlerOptions): AdminHandler {
           return
         }
         if (method === 'POST') {
-          // The deliberate exception to the marker wall (see the module
-          // comment): the Web application端 behind the gateway may toggle
-          // sharing, so a via-gateway POST is NOT refused here. Same-origin
-          // still applies — a forwarded request passes it because the
-          // gateway rewrites Origin/Host onto the upstream origin.
+          // The deliberate exception to the marker wall: the Web application
+          // behind the gateway may toggle sharing, so a
+          // via-gateway POST is NOT refused here. Same-origin still applies —
+          // a forwarded request passes it because the gateway rewrites
+          // Origin/Host onto the upstream origin.
           if (!sameOriginPost(req)) {
             responseJson(res, 403, {
               ok: false,

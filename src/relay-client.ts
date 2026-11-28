@@ -1593,7 +1593,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
   }
 
   /**
-   * one authenticated `GET /ping` — the independent
+   * Send one authenticated `GET /ping` — the independent
    * health confirmation a restored link needs when no business traffic is
    * flowing. Never throws, never moves `state`, de-duplicated in flight.
    */

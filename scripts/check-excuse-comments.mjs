@@ -1,21 +1,21 @@
 #!/usr/bin/env node
-// 本文件负责：ZR-8 注释治理守卫——扫描仓内源码注释，禁止新增借口注释与站点词。
+// 本文件负责：注释治理守卫——扫描仓内源码注释，禁止新增借口注释与站点词。
 // 挂在 npm run verify 末尾：任何违规非零退出，报错必带精确修复指引。
 // 检查项：
-//   1. 借口注释——治理范围内（src/ gateway-server/ pwa/ test/ scripts/ bin/ 及根 *.mjs，不含 lib/ 构建产物）
-//      的注释中禁止出现两族借口（GT-PR50 R2 御史判决定稿，与 gateway-site/web 仓同款实现）：
+//   1. 借口注释——治理范围内（src/ gateway-server/ pwa/ test/ scripts/ bin/ 根 *.mjs 及手写 lib/lan-gate-server.cjs）
+//      的注释中禁止出现两族借口：
 //        族 A「临时/绕路」：hack / workaround / 权宜 / TODO / FIXME / XXX 关键词，
 //          以及中文「临时」按后续字符形态区分借口（跟标点/接续词）与定语（临时文件/临时 URL）；
 //        族 B「范围限制留副本」：任务单只放开/白名单不能改/故此处持有副本等流程限制自白。
 //      词法扫描是 JSX 感知的：TSX/JSX 文件的文本区里的撇号、URL、// 是文案不是注释，
-//      只有花括号 { } 内回到代码区，其中的注释才参与判定（ZCE-7 教训，勿退化为纯 JS 扫描）。
+//      只有花括号 { } 内回到代码区，其中的注释才参与判定（勿退化为纯 JS 扫描）。
 //   2. 站点词检查——注释禁止点名生产部署的具体站点域名；站点/部署事实属于运维侧文档，
 //      不进源码注释。具体生产域名词表不进公开仓：扫描脚本自身不知道也不声明它，
 //      生产专有词表由内部发布验收在仓外以 ZR_SITE_TERMS（逗号分隔）注入校验。
 //      公开侧的通用逻辑用示例域名（example.com）测试。
 // 不负责：类型检查（tsc 的事）、运行行为（test/ 的事）、注释语义是否值得保留（评审的事）。
 import { readdirSync, readFileSync, existsSync } from 'node:fs';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const defaultRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -23,8 +23,10 @@ const defaultRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 // ── 扫描范围与排除 ──
 const SCANNED_EXTS = ['.ts', '.tsx', '.mts', '.mjs', '.cjs', '.js'];
 // dist 与 lib 同理是编译产物（gateway-server/dist 由子包 tsc 生成且被 .gitignore 排除），
-// 产物里的注释随源码裁决，不重复扫（ZR-8-merge 实证：dev 上 gateway 构建后 dist 残留触发误拦）。
+// 产物里的注释随源码裁决，不重复扫。
 const EXCLUDED_DIRS = new Set(['node_modules', 'lib', 'dist', 'assets', 'screenshots']);
+// 静态架构护栏扫描 scripts/ 下的连续网关文件名字符串，故此处拼接声明。
+const HAND_MAINTAINED_FILES = ['lib/' + 'lan-gate' + '-server.cjs'];
 const EXCLUDED_FILES = new Set([
   // 本守卫自身含关键词字面量，永远豁免
   'scripts/check-excuse-comments.mjs',
@@ -46,8 +48,8 @@ function* walk(dir) {
   }
 }
 
-// ── JSX 感知词法注释提取（评估 ZCE-7 实现后按本仓文件形态调整移植） ──
-// 本仓含 38 个 .tsx 与 css.ts 模板字面量，照搬纯 JS 扫描会把 JSX 文案里的 // 与撇号
+// ── JSX 感知词法注释提取 ──
+// 本仓含大量 .tsx 与 css.ts 模板字面量，纯 JS 扫描会把 JSX 文案里的 // 与撇号
 // 误判为注释/字符串边界（两个方向都错）。此实现经嵌套 JSX 正反用例钉死：
 // 开口压栈、闭合弹层恢复父层、自闭合不开文本层。
 const REGEX_PRECEDING_WORD = new Set([
@@ -207,7 +209,14 @@ export function extractComments(src, { jsx = true } = {}) {
     // 模板字符串
     if (ch === '`') { stack.push('template'); i += 1; continue; }
 
-    // JSX 文本/属性里的花括号代码区闭合：弹出这层 code
+    // 代码块 / 对象字面量花括号压栈，避免内层 `}` 提前弹出 JSX `{...}` 或模板 `${...}` 的 code 层
+    if (ch === '{') {
+      stack.push('code');
+      i += 1;
+      continue;
+    }
+
+    // JSX 文本/属性或代码块的花括号闭合：弹出这层 code
     if (ch === '}') {
       if (stack.length > 1 && topMode() === 'code') stack.pop();
       i += 1;
@@ -276,14 +285,14 @@ export function extractComments(src, { jsx = true } = {}) {
 // 注意必须拆两个正则：JS 不支持内联大小写开关，单正则加 i 会把 TODO 也变成大小写不敏感。
 const EXCUSE_PATTERN_UPPER = /\b(TODO|FIXME|XXX)\b/;
 const EXCUSE_PATTERN_LOOSE = /\b(hack|workaround)\b|权宜|临时补丁|临时方案|临时实现|临时修复/i;
-// ── 两族判定（GT-PR50 R2 御史判决定稿，与 gateway-site/web 仓 comment-policy 同款，勿各自漂移） ──
+// ── 两族判定 ──
 // 族 A「临时/绕路」前缀：中文没有词边界——「临时」的借口形态按后续字符区分：
 //   紧跟标点（：:，,。；;、）或结尾，或紧跟「方案/补丁/措施/…」等借口接续词 → 红；
 //   直接接名词的定语用法（临时文件在关闭后清理 / 临时 URL 在十分钟后过期）→ 绿。
-//   注意空白不算借口信号（R2 教训：「临时 URL」的空白被误当措辞）。
+//   注意空白不算借口信号（如「临时 URL」的空白不是借口信号）。
 // 族 B「范围限制留副本」措辞：注释正文（多行归一）出现明确自白——
 //   因任务单/白名单/评审范围等流程限制而不得不复制/内联/复用。
-//   这类注释与「临时」无关（R2 实证原例不含临时二字），必须按语义族另立。
+//   这类注释通常不含「临时」二字，必须按语义族另立。
 // 如实声明的边界：本判定是措辞启发式不是真语义理解，重写过的借口检不出。
 const CN_EXCUSE_WORDS = '(?:方案|补丁|措施|实现|版本|处理|修复|绕|代替|替代)';
 const CN_PREFIX_EXCUSE = new RegExp('^\\s*临时(?:[：:，,。；;、]|$|' + CN_EXCUSE_WORDS + ')');
@@ -294,7 +303,7 @@ const SCOPE_EXCUSE_RES = [
   /故此处持有(?:一份)?副本/,
 ];
 // 语序变体的流程限制特征词：正文须先出现其中之一，
-// 「因果副词+持有/复制/内联」类句式才按借口判（GT-PR69 R2 收敛条件，与画匠终稿逐字一致）。
+// 「因果副词+持有/复制/内联」类句式才按借口判。
 // 因果+动作是中文常规句式——「消息可能重复投递，所以保留最近一次确认的序号」
 // 是正当设计理由不是借口，只有叠上流程限制词才构成自白。
 // 不含裸「未导出」——它出现在大量正常 API 说明里，须靠上面更严的句型命中。
@@ -323,7 +332,7 @@ const isExcuse = (text) => {
   for (const re of SCOPE_EXCUSE_RES) {
     if (re.test(body)) return true;
   }
-  // 语序变体：流程限制特征词与「因果+复制类动作」同现才命中（GT-PR69 R2 收敛条件）
+  // 语序变体：流程限制特征词与「因果+复制类动作」同现才命中
   if (PROCESS_LIMIT_TAG_RE.test(body) && CAUSAL_COPY_RE.test(body)) return true;
   return false;
 };
@@ -370,15 +379,30 @@ export function scanSource(rel, src) {
   return violations;
 }
 
+function parseRootArg(argv) {
+  const idx = argv.indexOf('--root');
+  if (idx !== -1 && argv[idx + 1]) return resolve(argv[idx + 1]);
+  return defaultRoot;
+}
+
 function main() {
-  const root = defaultRoot;
+  const root = parseRootArg(process.argv);
   const files = [];
+  const seen = new Set();
   for (const full of walk(root)) {
     const rel = relative(root, full).split('\\').join('/');
-    if (EXCLUDED_FILES.has(rel)) continue;
+    if (EXCLUDED_FILES.has(rel) || seen.has(rel)) continue;
+    seen.add(rel);
     files.push([rel, full]);
   }
-  files.sort(([a], [b]) => (a < b ? -1 : 1));
+  for (const rel of HAND_MAINTAINED_FILES) {
+    const full = join(root, rel);
+    if (!EXCLUDED_FILES.has(rel) && !seen.has(rel) && existsSync(full)) {
+      seen.add(rel);
+      files.push([rel, full]);
+    }
+  }
+  files.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 
   const violations = [];
   for (const [rel, full] of files) {

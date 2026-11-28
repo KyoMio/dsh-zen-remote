@@ -1,4 +1,4 @@
-export const title = "配对 + Wizard 重载 + Probe 断线重连状态机 (ZR-7 R1)";
+export const title = "配对 + Wizard 重载 + Probe 断线重连状态机 (ZR-7 R2)";
 
 export const colors = {
   wizard: "blue",

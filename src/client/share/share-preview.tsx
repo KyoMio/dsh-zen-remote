@@ -169,6 +169,9 @@ export function SharePreview({ useSessions, t }: SharePreviewProps) {
 
   if (gone) return null
 
+  // Full pipeline on the live card element: probe → measure → plan (unified
+  // when the browser can stitch) → paint → stitch, then a single long-image
+  // download (ticket 07 — the caption notes the final dimensions); browsers
   // without CompressionStream keep the per-slice downloads.
   const runExport = async (): Promise<void> => {
     const card = cardHostRef.current?.querySelector<HTMLElement>('[data-share-card]') ?? null

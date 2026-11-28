@@ -7,7 +7,7 @@
 ```sh
 pnpm install
 pnpm build     # tsc host + tsc client + build-client.mjs → lib/（产物入库：改 src 必须重跑并提交 lib/）
-pnpm verify    # 两个 tsconfig 的 --noEmit + scripts/check-orphan-lib.mjs 死产物门禁
+pnpm verify    # 两个 tsconfig 的 --noEmit + scripts/check-orphan-lib.mjs 死产物门禁 + scripts/check-excuse-comments.mjs 注释门禁
 pnpm test      # scripts/run-tests.mjs 全量 test/*.test.{cjs,mjs} + 文档版本一致性检查；ZR_TEST_CONCURRENCY=2 可低并发压测
 node --test test/<file>                                         # 主仓单文件
 pnpm --dir gateway-server verify && pnpm --dir gateway-server build && pnpm --dir gateway-server test   # 网关三件套（pretest 自动 build）

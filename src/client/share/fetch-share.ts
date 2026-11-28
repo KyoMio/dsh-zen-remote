@@ -1,4 +1,4 @@
-// Type-only (erased both by tsc and by Node type stripping — see file
+// Type-only (erased both by tsc and by Node type stripping): share-card.tsx carries JSX, which the check script cannot execute.
 import type { ShareTurn } from './share-card.tsx'
 
 export const SHARE_EXPORT_ROUTE = '/_dsh/mobile-nav/share-export'

@@ -121,6 +121,15 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
   }, [tablet, open, toggleSidebar])
 
   // Fullscreen toggle for the aionui preview sheet. The button is appended
+  // INTO the preview column (position: absolute against it), so it rides
+  // the sheet's own motion — open animation, geometry transition — locked
+  // by construction instead of matching transition curves, and it hides
+  // with the sheet automatically. The suite's React re-renders the column
+  // content, so a MutationObserver re-appends the button whenever it is
+  // wiped. (The sheet is z-index 56, above the overlay layer's z-20
+  // stacking context, so a button inside the sheet is never covered.)
+  // Clicking toggles the frame's `data-mobile-preview-full` marker; the
+  // two SVG icons swap via CSS.
   useEffect(() => {
     if (!mobile) return
     let button: HTMLButtonElement | null = null
@@ -159,6 +168,14 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
   }, [mobile, t])
 
   // Move the git branch chip (conversation.input.dock) INTO the composer
+  // card on mobile: it reads as a stray capsule floating between the dock
+  // rows and the input card. Reparenting into the card lets CSS pin it to
+  // the card's top-left (the card is position: relative) and give the card
+  // a chip row via padding-top. The dock's React re-render restores the
+  // chip to the dock, so a MutationObserver re-appends idempotently (same
+  // pattern as the preview fullscreen toggle above). When the viewport
+  // widens, cleanup moves the chip back to the dock — the desktop layout
+  // is untouched.
   useEffect(() => {
     if (!mobile) return
     let observer: MutationObserver | null = null
@@ -185,6 +202,15 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
   }, [mobile])
 
   // Settings dialog: move the toolbar (Open configuration file + close)
+  // INTO the nav row so it shares ONE line with the category tabs — the
+  // official layout gives the toolbar its own row under the tabs, which on
+  // a phone leaves a full-width dead gap and pushes the options area down
+  // (user feedback 2026-08-16). The toolbar is React-owned, so a
+  // MutationObserver re-appends idempotently (same pattern as the chip
+  // above). Desktop untouched: this effect only runs while the frame
+  // marker is active. The toolbar is anchored by its class suffix — the
+  // export dialog (header + description + body) has no nav row, so
+  // querying the nav first makes the move a no-op there.
   useEffect(() => {
     if (!mobile) return
     let observer: MutationObserver | null = null

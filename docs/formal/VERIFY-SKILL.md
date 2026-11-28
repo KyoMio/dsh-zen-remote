@@ -7,7 +7,7 @@ description: Formally verify pairing/wizard reload/probe reconnect, plugin bridg
 
 ## Coverage & Sync Commit
 
-- **Confirmed sync commit**: `f93eb25c` (branch `zr7-formal-models`, base `dev`)
+- **Confirmed sync commit**: `7b1b28b4` (branch `dev`, line references synced after ZR-8 comment governance merge)
 - **Rule**: Only advance the sync commit SHA above after re-running all three TLC checks and confirming every action/line reference in `docs/formal/MAPPING.md` still matches the modified source files.
 
 | Model (`docs/formal/`) | Covered Source Files & Functions | Plain-Sentence Guarantee |

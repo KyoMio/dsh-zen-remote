@@ -62,7 +62,7 @@ export type BridgeLocator =
  * variable path tail (sub-paths under `path`) — required for a
  * `path-segment` locator, refused together with `upgrade` for now; `deny:
  * true` marks a route the sub-client refuses to serve from a REMOTE
- * is local-only data); `rewriteIds` asks the sub-client to rewrite
+ * session (local-only data); `rewriteIds` asks the sub-client to rewrite
  * real↔virtual session ids inside the JSON it forwards — `true` deep-scans
  * for the request's own ids, `{ fields }` additionally wraps the
  * NEWLY-CREATED ids sitting at the declared positions (PB-25a) — never

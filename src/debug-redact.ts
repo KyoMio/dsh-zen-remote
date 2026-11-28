@@ -216,10 +216,16 @@ export function redactText(text: string, context: { home?: string }): string {
     urls.push(match.slice(0, match.length - trailing.length))
     return `\u0000zr-url:${urls.length - 1}\u0000${trailing}`
   })
+  // 1. virtual ids: a ≥32-char id would otherwise die as a token run. The
   // id's `session-` label is stripped before the cut — the ids are all
   // `session-<uuid>`, so the head 8 of the label would carry nothing.
   out = out.replace(VIRTUAL_ID, (_match: string, serverId: string, id: string) => `zr~${serverId}~${id.replace(/^session-/, '').slice(0, 8)}`)
   // 2. the home directory folds to `~` BEFORE the token pass — a long home
+  // path is itself a ≥32 run and would otherwise die whole, losing the
+  // `~/Downloads/x.bin` shape the SPEC promises (folding only removes
+  // information, so running it early is safe). Guarded: never fold the
+  // filesystem root; a separator the fold leaves behind is normalized, so a
+  // Windows home path reads `~/doc.txt` like its Unix counterpart.
   const home = context.home
   if (typeof home === 'string' && home.length > 1) {
     out = out.split(home).join('~').replaceAll('~\\', '~/')

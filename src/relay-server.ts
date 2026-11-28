@@ -1466,7 +1466,20 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
               : {}),
           }
         }
+        // T41a-fix: a canonical `dsh-session:` address in an injectable text
+        // makes DSH inject the referenced session's content with no access
+        // check of its own (dsh-session-reference prepareDirectMessages →
+        // readSurface). Every referenced session must pass the share table
+        // before the call is forwarded — the prompt-text sibling of the
+        // job/kill ownership probe above. T41a-fix2 closed the two bypasses
+        // the prompt-only scan left: a queue EDIT replaces a queued USER
         // message's content verbatim (RT dsh-api-session-controller
+        // updateQueue), and a slash command's raw input is steered in as a
+        // USER message by its handler (`/plan <text>` does exactly that, RT
+        // dsh-plan-mode) — both are parsed at the next turn start, exactly
+        // like prompt text. WHERE the injectable texts live is the shared
+        // rule (session-reference.ts), the same one the sub-client rewrites
+        // by; everything else in the arguments is not parsed by the host.
         if (referencedSessionIds(namespace, method, args).some((id) => !isAccessible(id))) {
           responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
           return
@@ -2025,6 +2038,9 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           signal: hangUp.signal,
         }
         // `duplex: 'half'` is mandatory for a streaming request body; the
+        // resolved RequestInit type hides the field (the DOM-vs-undici
+        // conditional in @types/node), so the assignment carries its own
+        // cast.
         ;(init as { duplex?: string }).duplex = 'half'
         request = new Request(`http://relay.local${UPLOAD_HTTP_PATH}?${decision.query}`, init)
       } catch {

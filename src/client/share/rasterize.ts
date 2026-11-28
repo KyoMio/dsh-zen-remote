@@ -794,6 +794,8 @@ async function paintSlice(clone: HTMLElement, slice: PlannedSlice, pixelRatio: n
   ctx.fillStyle = readBackground(clone)
   ctx.fillRect(0, 0, width, height)
   ctx.imageSmoothingQuality = 'high'
+  // 1:1 copy — the SVG's intrinsic size is the physical target, so nothing is
+  // upscaled here (the old logical-intrinsic + drawImage(target) pair made
   // WebKit hand back a small bitmap this call had to enlarge: blurry on 2x).
   ctx.drawImage(img, 0, 0)
   const blob = await canvasToPng(canvas)

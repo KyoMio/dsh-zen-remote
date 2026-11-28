@@ -267,6 +267,7 @@ export function bannerText(
   if (reason === 'idle') return t('remoteBannerClosedIdle')
   if (reason === 'client') return t('remoteBannerClosedClient')
   // 'manual' — and any word this build does not know (a newer server's
+  // vocabulary): a closure with no certain reason reads as the manual close.
   if (reason !== undefined) return t('remoteBannerClosedManual')
   // MS-6: the link-level line reads the SESSION'S OWN server, not the page's
   // first-entry mirror.

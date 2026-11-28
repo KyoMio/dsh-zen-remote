@@ -1,10 +1,12 @@
-// ZR-8 注释治理守卫的仓内正反用例。
+// 注释治理守卫的正反用例。
 // 注意：本文件按 EXCLUDED_FILES 豁免自身扫描——夹具内容必须含 hack/TODO 字样，属设计性豁免。
-// 用例覆盖：借口关键词两个方向、JSX 文本区误伤防护、花括号代码区命中、嵌套 JSX 弹层、
-// 生产站点词红线、纯 JS/TS（非 JSX）文件形态。
+// 用例覆盖：借口关键词两个方向、JSX 文本区误伤防护、花括号代码区命中、嵌套 JSX 与嵌套花括号、
+// 生产站点词红线、纯 JS/TS（非 JSX）文件形态、CLI 子进程端到端拦截。
 const { test } = require('node:test')
 const assert = require('node:assert')
 const { spawnSync } = require('node:child_process')
+const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = require('node:fs')
+const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 
 const guardPath = join(__dirname, '..', 'scripts', 'check-excuse-comments.mjs')
@@ -142,7 +144,7 @@ test('族 A 中文前缀：「临时，等上游」「临时方案」命中；�
   // 借口形态：跟标点/接续词
   assert.equal(scanSource('foo.ts', '// 临时，等上游修复\n').length, 1)
   assert.equal(scanSource('foo.ts', '// 临时方案\n').length, 1)
-  // 定语形态（跟名词/空白+名词）不是借口，与画匠两仓同款语义
+  // 定语形态（跟名词/空白+名词）不是借口
   assert.equal(scanSource('foo.ts', '// 临时 URL 在十分钟后过期\n').length, 0)
   assert.equal(scanSource('foo.ts', '// 临时文件在关闭后清理\n').length, 0)
 })
@@ -162,7 +164,7 @@ test('族 B 语序变体与中性说明：因果+复制类动词须与流程限�
   // 中性说明（无流程限制自白）不误伤
   assert.equal(scanSource('foo.ts', '// 本函数持有一份配置副本以避免共享可变状态\n').length, 0)
   assert.equal(scanSource('foo.ts', '// 复制自上游 vendor 文件，保持逐字一致\n').length, 0)
-  // GT-PR69 R2 判决绿例：因果+复制类动词单独出现是正当设计理由，不是借口
+  // 因果+复制类动词单独出现是正当设计理由，不是借口
   assert.equal(scanSource('foo.ts', '// 消息可能重复投递，所以保留最近一次确认的序号\n').length, 0)
   assert.equal(scanSource('foo.ts', '// 缓冲区归调用方所有，所以复制一份以免异步读取时数据已变\n').length, 0)
 })
@@ -173,7 +175,29 @@ test('正则字面量里的双斜线不被当注释', async () => {
   assert.equal(scanSource('foo.ts', src).length, 0)
 })
 
-test('CLI 集成：当前仓库治理范围内零违规（大扫除后的基线钉死）', () => {
+test('嵌套花括号回归：JSX 属性内箭头函数块不提前弹出 code 模式', async () => {
+  const { scanSource } = await loadScanner()
+  const src = [
+    'export function Btn() {',
+    '  return <button onClick={() => { if (a) { b() } /* TODO */ }} />',
+    '}',
+  ].join('\n')
+  const hits = scanSource('btn.tsx', src)
+  assert.equal(hits.length, 1)
+  assert.equal(hits[0].rule, 'excuse-comment')
+  assert.equal(hits[0].line, 2)
+})
+
+test('嵌套花括号回归：模板插值内对象字面量不提前弹出 code 模式', async () => {
+  const { scanSource } = await loadScanner()
+  const src = 'const s = `${fn({ a: 1 }) /* hack */}`\n'
+  const hits = scanSource('tmpl.ts', src)
+  assert.equal(hits.length, 1)
+  assert.equal(hits[0].rule, 'excuse-comment')
+  assert.equal(hits[0].line, 1)
+})
+
+test('CLI 集成：当前仓库治理范围内零违规（含手写 lib 服务端）', () => {
   const result = spawnSync(process.execPath, [guardPath], {
     cwd: join(__dirname, '..'),
     encoding: 'utf8',
@@ -185,10 +209,21 @@ test('CLI 集成：当前仓库治理范围内零违规（大扫除后的基线�
   )
 })
 
-test('CLI 集成：仓内临时塞入 hack 注释必被拦（mutation 自检）', async () => {
-  // 自检语义：scanSource 已逐场景覆盖；CLI 全仓扫描的 exit 语义由上一条钉死。
-  // 这里验证 exit code 逻辑本身：注入违规时 main 必非零——通过临时文件+子进程复刻扫描范围验证成本过高，
-  // 等价的 mutation 证据在 ZR-8 proof 包里以「新增 hack 注释 → npm run verify exit 1」形式给出。
-  const { scanSource } = await loadScanner()
-  assert.ok(scanSource('x.ts', '// hack\n').length > 0)
+test('CLI 集成：子进程扫描临时违规目录必须非零退出并报告违规位置（mutation 自检）', (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'zr-guard-mutation-'))
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }))
+  mkdirSync(join(tmpDir, 'src'), { recursive: true })
+  writeFileSync(join(tmpDir, 'src', 'clean.ts'), '// 正常说明\nexport const ok = true\n')
+
+  const cleanRun = spawnSync(process.execPath, [guardPath, '--root', tmpDir], {
+    encoding: 'utf8',
+  })
+  assert.equal(cleanRun.status, 0, `干净目录应退出 0。stderr:\n${cleanRun.stderr}`)
+
+  writeFileSync(join(tmpDir, 'src', 'bad.ts'), 'export const x = 1\n// hack: bypass\n')
+  const dirtyRun = spawnSync(process.execPath, [guardPath, '--root', tmpDir], {
+    encoding: 'utf8',
+  })
+  assert.equal(dirtyRun.status, 1, `含违规注释目录应退出 1。stdout:\n${dirtyRun.stdout}`)
+  assert.match(dirtyRun.stderr, /src\/bad\.ts:2 \[excuse-comment\]/)
 })

@@ -1,6 +1,7 @@
 // 网关管理页（GC-10 重构）：页头只读运行态条 + 条件安全告警横幅 +
 // 「用户管理 / 用户组 / 网关与发信设置」三标签页工作台。
 //
+// 数据面（GC-10b 收口）：runtime / settings / groups / users 四张管理切片全部
 // 由 App.tsx 统一持有并经 props 注入（进入视图拉取 + 3 秒可见性受控轮询 +
 // 面板动作后的补拍都写回 store），本页不再自建 ConsoleClient、不再维护本地
 // 影子状态与自己的 ManagedRefreshCycle——App 是唯一请求源，杜绝双客户端

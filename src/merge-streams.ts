@@ -155,6 +155,9 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
   let currentRaw: string | undefined = undefined
   let currentReadable = false
   const hiddenSessions = new Set<string>()
+  // T65: when each tombstone was CREATED (the moment a close frame dropped a
+  // live id), for the hide grace below. Entries die with the tombstone: a
+  // re-carried id leaves, a forgotten workspace takes its ids, the identity
   // end clears the rest.
   const closedAt = new Map<string, number>()
   let annotation: MergerAnnotation = 'none'

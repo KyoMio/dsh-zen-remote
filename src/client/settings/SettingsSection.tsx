@@ -352,6 +352,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
         return res.json() as Promise<AdminStatusBody>
       })
       .then((body) => {
+        // A 200 whose body is not ok:true is a FAILED load (T16-fix2): it
         // throws into the catch, which keeps the last ready data instead of
         // letting a broken body overwrite it.
         if (body?.ok !== true) throw new StatusError(undefined)
@@ -394,10 +395,13 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
 
   const clientView = clientLoad.state === 'ready' || clientLoad.state === 'stale' ? clientLoad.view : undefined
   const serverRows: readonly ClientServerView[] = clientView?.servers ?? []
+  // #56: the 立即重连 entries key off the REAL offline state, never the
+  // presence of a scheduled retry — the ladder can legitimately sit
   // offline with no timer armed (a handshake a retry joined just died),
   // and gating on nextRetryAt disabled every manual entrance in exactly
   // that state. View 'unreachable' is the wire 'offline' (T55 alias);
   // online / connecting / unpaired / revoked / incompatible stay closed,
+  // matching the route's offline-only contract.
   const entryReconnectable = (server: ClientServerView): boolean => server.state === 'unreachable'
   const anyReconnectable = clientView !== undefined
     && (serverRows.length > 0 ? serverRows.some(entryReconnectable) : clientView.state === 'unreachable')
@@ -675,6 +679,12 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   }, [scopeStatus, roleKnown, config])
 
   // Feed the effective values the fields display (and compare drafts against)
+  // — but ONLY while the page actually polls the admin source (T55): a role
+  // switch leaves the host page's kept status load (and its fed baseline) in
+  // place forever, because a client page never refreshes admin/status again.
+  // The form also refuses the baseline under a client poll, but the stale
+  // values are dropped here as well, so the fields fall back to the row's
+  // stored values the moment the row moves.
   useEffect(() => {
     if (statusPoll !== 'admin') {
       config.setBaseline(undefined)
