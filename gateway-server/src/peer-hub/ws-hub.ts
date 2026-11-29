@@ -1389,7 +1389,7 @@ export class PeerWsHub {
    * 自行恢复转发）。HELLO/ACK/SACK/PING/PONG/RST 控制帧、WS 文本信令与
    * UDP STUN 探测完全不受门禁影响。
    */
-  private relayBinary(conn: ConnState | null, buf: Buffer): void {
+  private relayBinary(conn: ConnState | null, buf: Buffer, allowDefer = true): void {
     if (conn === null || conn.state !== 'authorized') return;
     if (conn.ws.readyState !== conn.ws.OPEN) return;
     const header = readRelayHeader(buf);
@@ -1419,6 +1419,16 @@ export class PeerWsHub {
     let charge: (() => void) | null | undefined;
     try { charge = this.relayMeter?.reserveFrame(conn.networkId, buf.length, isDataFrame); }
     catch { return; }
+    if (charge === null && allowDefer) {
+      const sourceAdmission = conn.stunAdmission;
+      const targetAdmission = target.stunAdmission;
+      if (this.relayMeter?.deferFrame(conn.networkId, buf.length, isDataFrame, () => {
+        if (conn.stunAdmission !== sourceAdmission || target.stunAdmission !== targetAdmission ||
+            this.conns.get(conn.networkId)?.get(conn.nodeId) !== conn ||
+            this.conns.get(conn.networkId)?.get(target.nodeId) !== target) return;
+        this.relayBinary(conn, buf, false);
+      })) return;
+    }
     if (charge === null || (this.relayMeter === undefined &&
         isDataFrame && meteredQuota !== null && meteredQuota.monthlyRelayQuotaBytes !== null &&
         meteredQuota.dbUsedBytes + (this.pendingRelayBytesByOwner.get(meteredQuota.ownerId) ?? 0) >= meteredQuota.monthlyRelayQuotaBytes

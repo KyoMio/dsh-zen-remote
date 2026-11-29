@@ -33,6 +33,16 @@ async function setup(t, name) {
 
 test('relay performs device-key authentication, forwards traffic and settles durable usage', { timeout: 8000 }, async (t) => {
   const { dir, store, owner, network } = await setup(t, 'edge-forward');
+  const dataRequested = Promise.withResolvers();
+  const dataGranted = Promise.withResolvers();
+  const reserve = store.reserveRelayLease.bind(store);
+  store.reserveRelayLease = async (input) => {
+    if (input.bytes > 0) {
+      dataRequested.resolve();
+      await dataGranted.promise;
+    }
+    return reserve(input);
+  };
   const relayId = 'edge-a';
   const credential = randomBytes(32).toString('base64url');
   const signer = new RelayTicketSigner(generateKeyPairSync('ed25519').privateKey);
@@ -95,12 +105,14 @@ test('relay performs device-key authentication, forwards traffic and settles dur
   frame.write(a.nodeId, 4, 'hex');
   frame.write(b.nodeId, 8, 'hex');
   const received = once(rx, 'message');
-  const retry = setInterval(() => tx.send(frame), 25);
+  tx.send(frame);
   try {
+    await dataRequested.promise;
+    dataGranted.resolve();
     const [data, binary] = await received;
     assert.equal(binary, true);
     assert.deepEqual(data, frame);
-  } finally { clearInterval(retry); }
+  } finally { dataGranted.resolve(); }
   const closed = once(tx, 'close');
   authority.remove(sender);
   await edge.refresh();

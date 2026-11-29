@@ -153,6 +153,48 @@ export async function startRelayEdge(options: RelayEdgeOptions) {
     })().catch(() => options.onError?.('relay authority heartbeat failed')).finally(() => { heartbeat = undefined; });
     return heartbeat;
   };
+  const forward = (conn: EdgeSocket, frame: Buffer, expected?: EdgeSocket): void => {
+    if (sockets.get(conn.ws) !== conn || conn.ws.readyState !== WebSocket.OPEN ||
+        conn.expiresAt <= now() || !allowed(conn.claims)) return;
+    const header = readRelayHeader(frame);
+    if (header === null || header.srcNodeId !== conn.claims.nodeId || header.dstNodeId === conn.claims.nodeId) return;
+    const isData = header.frameType === DATA;
+    if (!isData && header.frameType !== RELAY_FRAME_TYPE_HELLO && frame.length > RELAY_MAX_NON_HELLO_CONTROL_FRAME_BYTES) return;
+    conn.lastActivity = now();
+    const choices = receivers.get(scopeKey(conn.claims.networkId, header.dstNodeId));
+    let dst: EdgeSocket | undefined;
+    for (const candidate of choices?.values() ?? []) {
+      if (candidate.ws.readyState !== WebSocket.OPEN || candidate.expiresAt <= now() || !allowed(candidate.claims)) continue;
+      if (dst === undefined || candidate.claims.generation > dst.claims.generation) dst = candidate;
+    }
+    if (dst === undefined) {
+      if (conn.lastActivity - (conn.misses.get(header.dstNodeId) ?? -Infinity) >= 400) {
+        if (conn.misses.size >= 64) conn.misses.clear();
+        conn.misses.set(header.dstNodeId, conn.lastActivity);
+        json(conn.ws, { type: 'relay-miss', nodeId: header.dstNodeId });
+      }
+      return;
+    }
+    if (expected !== undefined && dst !== expected) return;
+    if (dst.ws.bufferedAmount > (isData ? MAX_BUFFERED : MAX_BUFFERED * 2)) return;
+    const rate = rates[conn.claims.networkId] ?? 0;
+    const scope = { networkId: conn.claims.networkId, nodeId: conn.claims.nodeId, peerNodeId: header.dstNodeId };
+    try {
+      const charge = meter.reserveFrame(conn.claims.networkId, frame.length, isData);
+      if (charge === null) {
+        const target = dst;
+        if (expected === undefined) meter.deferFrame(conn.claims.networkId, frame.length, isData,
+          () => forward(conn, frame, target));
+        return;
+      }
+      if (isData ? !limiter.tryRelay(scope, frame.length, rate, true)
+        : !limiter.tryRelayControl(scope, frame.length, 64 * 1024)) return;
+      charge();
+      dst.ws.send(frame, { binary: true });
+    } catch {
+      options.onError?.('relay forwarding or usage journal failed');
+    }
+  };
   const server = options.tls === undefined ? createServer() : createTlsServer(options.tls);
   const wss = new WebSocketServer({ noServer: true, maxPayload: 4096, perMessageDeflate: false });
   server.on('request', (req, res) => {
@@ -185,40 +227,7 @@ export async function startRelayEdge(options: RelayEdgeOptions) {
         if (ws.readyState !== WebSocket.OPEN) return;
         const conn = sockets.get(ws);
         if (conn !== undefined) {
-          if (conn.expiresAt <= now() || !allowed(conn.claims)) return;
-          if (!binary || conn.claims.purpose !== 'send') return;
-          const frame = toBuffer(message);
-          const header = readRelayHeader(frame);
-          if (header === null || header.srcNodeId !== conn.claims.nodeId || header.dstNodeId === conn.claims.nodeId) return;
-          const isData = header.frameType === DATA;
-          if (!isData && header.frameType !== RELAY_FRAME_TYPE_HELLO && frame.length > RELAY_MAX_NON_HELLO_CONTROL_FRAME_BYTES) return;
-          conn.lastActivity = now();
-          const choices = receivers.get(scopeKey(conn.claims.networkId, header.dstNodeId));
-          let dst: EdgeSocket | undefined;
-          for (const candidate of choices?.values() ?? []) {
-            if (candidate.ws.readyState !== WebSocket.OPEN || candidate.expiresAt <= now() || !allowed(candidate.claims)) continue;
-            if (dst === undefined || candidate.claims.generation > dst.claims.generation) dst = candidate;
-          }
-          if (dst === undefined) {
-            if (conn.lastActivity - (conn.misses.get(header.dstNodeId) ?? -Infinity) >= 400) {
-              if (conn.misses.size >= 64) conn.misses.clear();
-              conn.misses.set(header.dstNodeId, conn.lastActivity);
-              json(ws, { type: 'relay-miss', nodeId: header.dstNodeId });
-            }
-            return;
-          }
-          if (dst.ws.bufferedAmount > (isData ? MAX_BUFFERED : MAX_BUFFERED * 2)) return;
-          const rate = rates[conn.claims.networkId] ?? 0;
-          const scope = { networkId: conn.claims.networkId, nodeId: conn.claims.nodeId, peerNodeId: header.dstNodeId };
-          try {
-            const charge = meter.reserveFrame(conn.claims.networkId, frame.length, isData);
-            if (charge === null || (isData ? !limiter.tryRelay(scope, frame.length, rate, true)
-              : !limiter.tryRelayControl(scope, frame.length, 64 * 1024))) return;
-            charge();
-            dst.ws.send(frame, { binary: true });
-          } catch {
-            options.onError?.('relay forwarding or usage journal failed');
-          }
+          if (binary && conn.claims.purpose === 'send') forward(conn, toBuffer(message));
           return;
         }
         if (binary || authenticating || draining) return;

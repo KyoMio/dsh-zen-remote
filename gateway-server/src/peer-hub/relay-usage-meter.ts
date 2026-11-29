@@ -21,6 +21,9 @@ interface LocalLease {
 const REQUEST_BYTES = 256 * 1024;
 const EARLY_RENEW_BYTES = 16 * 1024;
 const MAX_BUFFERED_NETWORKS = 2048;
+const MAX_DEFERRED_BYTES = 1024 * 1024;
+const MAX_DEFERRED_SLOT_BYTES = 64 * 1024;
+const DEFER_TIMEOUT_MS = 2000;
 const slot = (networkId: string, isData: boolean) => `${networkId}:${Number(isData)}`;
 
 export class RelayUsageMeter {
@@ -28,12 +31,14 @@ export class RelayUsageMeter {
   readonly #bootId = randomUUID();
   readonly #leases = new Map<string, LocalLease>();
   readonly #loading = new Map<string, Promise<void>>();
+  readonly #deferred = new Map<string, { bytes: number; retry: (() => void)[]; timer: ReturnType<typeof setTimeout> }>();
   readonly #retryAfter = new Map<string, number>();
   readonly #timer: ReturnType<typeof setInterval>;
   readonly #now: () => number;
   #flush: Promise<void> | undefined;
   #stop = false;
   #broken = false;
+  #deferredBytes = 0;
 
   constructor(
     path: string,
@@ -90,6 +95,35 @@ export class RelayUsageMeter {
         throw error;
       }
     };
+  }
+
+  deferFrame(networkId: string, bytes: number, isData: boolean, retry: () => void): boolean {
+    const key = slot(networkId, isData);
+    const loading = this.#loading.get(key);
+    if (this.#stop || loading === undefined || this.#deferredBytes + bytes > MAX_DEFERRED_BYTES) return false;
+    let queue = this.#deferred.get(key);
+    if ((queue?.bytes ?? 0) + bytes > MAX_DEFERRED_SLOT_BYTES) return false;
+    if (queue === undefined) {
+      const finish = (ready: boolean): void => {
+        if (this.#deferred.get(key) !== waiting) return;
+        this.#deferred.delete(key);
+        clearTimeout(waiting.timer);
+        this.#deferredBytes -= waiting.bytes;
+        if (ready && !this.#stop && this.#leases.has(key)) {
+          for (const resume of waiting.retry) resume();
+        }
+        waiting.retry.length = 0;
+      };
+      const waiting = { bytes: 0, retry: [] as (() => void)[], timer: setTimeout(() => finish(false), DEFER_TIMEOUT_MS) };
+      waiting.timer.unref();
+      this.#deferred.set(key, waiting);
+      void loading.then(() => finish(true), () => finish(false));
+      queue = waiting;
+    }
+    queue.bytes += bytes;
+    queue.retry.push(retry);
+    this.#deferredBytes += bytes;
+    return true;
   }
 
   prepareNetwork(networkId: string, includeData = true): void {

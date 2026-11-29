@@ -16,6 +16,7 @@ import { currentUtcYearMonth } from '../dist/store/types.js';
 import { DEFAULT_ADVANCED_TUNING, DEFAULT_PEER_TUNING } from '../dist/store/advanced-tuning.js';
 import { deriveMasterKeyFromSecret, encryptSecret } from '../dist/master-key.js';
 import { PeerRateLimiter } from '../dist/peer-hub/rate-limiter.js';
+import { RelayUsageMeter } from '../dist/peer-hub/relay-usage-meter.js';
 import { formatRate } from '../dist/web/format.js';
 import { UdpStunService } from '../dist/peer-hub/udp-stun.js';
 import { PeerWsHub } from '../dist/peer-hub/ws-hub.js';
@@ -478,9 +479,11 @@ async function startGateway(opts = {}) {
     seed: { allowSignup: false, maxNetworksPerUser: 4, defaultMaxPeers: 8, relayRateKbps: opts.relayRateKbps ?? 64 },
   });
   const masterKey = deriveMasterKeyFromSecret('peer-hub-test');
+  const relayMeter = opts.relayMeter?.(store);
   const hub = new PeerWsHub({
     store,
     masterKey,
+    ...(relayMeter !== undefined ? { relayMeter } : {}),
     rateTickMs: opts.rateTickMs ?? null, // 缺省关掉速率跳动定时器，按需开
     flushMs: opts.flushMs ?? null, // 缺省关掉遥测刷盘定时器，按需开
     // GC-3：注入时钟（令牌桶无回填可精确算术；月度记账与快照年月随之自洽）
@@ -533,6 +536,7 @@ async function startGateway(opts = {}) {
       server.close(() => resolve());
       server.closeAllConnections?.();
     });
+    await relayMeter?.close();
     await store.close();
   };
   return { store, masterKey, hub, stun, udp, natRecords, base, tenantId: tenant.user.id, adminCookie, tenantCookie, close };
@@ -1529,6 +1533,42 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
 });
 
 describe('二进制帧中转与源地址防伪造', () => {
+  test('forwards the first DATA frames in order after a slow primary lease, without resends', { timeout: 6000 }, async () => {
+    const gate = Promise.withResolvers();
+    const waiting = Promise.withResolvers();
+    let queued = 0;
+    const gw = await startGateway({
+      relayMeter(store) {
+        const meter = new RelayUsageMeter(':memory:', 'primary', {
+          async reserve(input) {
+            if (input.bytes > 0) await gate.promise;
+            return store.reserveRelayLease(input);
+          },
+          settle: (batch) => store.settleRelayBatch(batch),
+        });
+        const defer = meter.deferFrame.bind(meter);
+        meter.deferFrame = (...args) => {
+          if (args[2] && ++queued === 2) waiting.resolve();
+          return defer(...args);
+        };
+        return meter;
+      },
+    });
+    try {
+      const { a, b, wsA, wsB } = await setupPair(gw);
+      const frames = [1n, 2n].map((seq) => frame({ src: a.nodeId, dst: b.nodeId, seq }));
+      for (const payload of frames) wsA.send(payload);
+      await Promise.race([waiting.promise, new Promise((_, reject) => {
+        setTimeout(() => reject(new Error('DATA did not reach the lease queue')), 1000).unref();
+      })]);
+      gate.resolve();
+      for (const payload of frames) assert.deepEqual(await wsBinary(wsB), payload);
+    } finally {
+      gate.resolve();
+      await gw.close();
+    }
+  });
+
   test('授权节点互发 28B+密文帧原样到达；伪造 srcNodeId / 未知 dst / 垃圾帧被丢弃', async () => {
     const gw = await startGateway({ rateTickMs: 100 });
     try {
