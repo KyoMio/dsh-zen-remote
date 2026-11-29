@@ -129,6 +129,7 @@ interface MuxSession {
   directPromotedAt: number
   peerConfirmedDirect: boolean
   firstDirectRxAt: number | null
+  lastDirectRxAt: number | null
   lastStallReportAt: number | null
   handlerWaitTimers: Set<unknown>
   arq: PeerArqSession
@@ -215,6 +216,7 @@ export class PeerMux {
       directPromotedAt: -Infinity,
       peerConfirmedDirect: false,
       firstDirectRxAt: null,
+      lastDirectRxAt: null,
       lastStallReportAt: null,
       handlerWaitTimers: new Set(),
       arq: new PeerArqSession({
@@ -325,6 +327,7 @@ export class PeerMux {
     session.directPromotedAt = -Infinity
     session.peerConfirmedDirect = false
     session.firstDirectRxAt = null
+    session.lastDirectRxAt = null
     session.lastStallReportAt = null
     session.punchSender = null
     this.sessions.delete(session.nodeId)
@@ -403,6 +406,7 @@ export class PeerMux {
     session.directPromotedAt = this.clock.now()
     session.peerConfirmedDirect = false
     session.firstDirectRxAt = null
+    session.lastDirectRxAt = null
     session.lastStallReportAt = null
     const before = session.path
     session.path = 'udp'
@@ -438,8 +442,10 @@ export class PeerMux {
     const session = this.sessions.get(header.srcNodeId)
     if (!session || session.closed) return
     if (session.path === 'udp') {
+      const now = this.clock.now()
       session.peerConfirmedDirect = true
-      if (session.firstDirectRxAt === null) session.firstDirectRxAt = this.clock.now()
+      if (session.firstDirectRxAt === null) session.firstDirectRxAt = now
+      session.lastDirectRxAt = now
     }
     try {
       session.arq.handleFrame(header.frameType, header.streamId, plaintext, header.ack)
@@ -470,13 +476,14 @@ export class PeerMux {
       if (
         !isExplicitDemoteBeacon &&
         (now - session.directPromotedAt) < graceMs &&
-        (!session.peerConfirmedDirect || (session.firstDirectRxAt !== null && (now - session.firstDirectRxAt) < this.wsReorderGraceMs))
+        (!session.peerConfirmedDirect || (session.lastDirectRxAt !== null && (now - session.lastDirectRxAt) < this.wsReorderGraceMs))
       ) {
         session.wsSeqAtDirectPromote = session.lastInboundWsSeq
       } else {
         session.path = 'ws'
         session.peerConfirmedDirect = false
         session.firstDirectRxAt = null
+        session.lastDirectRxAt = null
         session.arq.flushInflight()
         this.options.onPathChanged?.(session.nodeId, 'ws')
         this.options.onPeerRelayDemoted?.(session.nodeId)
@@ -831,6 +838,7 @@ export class PeerMux {
     session.lastInboundWsSeq = -1n
     session.wsSeqAtDirectPromote = -1n
     session.firstDirectRxAt = null
+    session.lastDirectRxAt = null
     session.peerConfirmedDirect = false
     if (session.helloSentAt !== null) {
       const hsRtt = this.clock.now() - session.helloSentAt

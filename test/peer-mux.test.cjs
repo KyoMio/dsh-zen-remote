@@ -1652,3 +1652,75 @@ test('Perf: relay HELLO/ACK handshake RTT seeds ARQ srttMs across setPeerTranspo
   A.close()
   B.close()
 })
+
+test('Perf: active UDP receives refresh lastDirectRxAt grace against stale delayed WS frames, while explicit PING(0) still demotes', () => {
+  const clock = makeFakeClock()
+  const a = generatePeerIdentity()
+  const b = generatePeerIdentity()
+  let demoted = 0
+  const B = new PeerMux({
+    networkId: NETWORK_ID,
+    identity: b,
+    clock,
+    sendGatewayBinary: null,
+    relayHandler: () => async (_req, res) => res.end('ok'),
+    relaySecret: () => 'test-secret',
+    directPromoteGraceMs: 6_000,
+    onPeerRelayDemoted: () => { demoted += 1 },
+  })
+  B.setPeerTuning({ wsReorderGraceMs: 500 })
+  B.ensureSession(a.nodeId, a.publicKeyHex, 'A')
+  B.setDirectPath(a.nodeId, () => {})
+  const sessionB = B.sessions.get(a.nodeId)
+  const ephA = generateEphemeralX25519()
+  const ephB = generateEphemeralX25519()
+  const { derivePeerSessionCiphers } = require('../lib/peer/crypto.js')
+  const aCiphers = derivePeerSessionCiphers({
+    networkId: NETWORK_ID,
+    myNodeId: a.nodeId,
+    peerNodeId: b.nodeId,
+    myEphPrivateKeyHex: ephA.privateKeyHex,
+    myEphPublicKeyHex: ephA.publicKeyHex,
+    peerEphPublicKeyHex: ephB.publicKeyHex,
+  })
+  const bCiphers = derivePeerSessionCiphers({
+    networkId: NETWORK_ID,
+    myNodeId: b.nodeId,
+    peerNodeId: a.nodeId,
+    myEphPrivateKeyHex: ephB.privateKeyHex,
+    myEphPublicKeyHex: ephB.publicKeyHex,
+    peerEphPublicKeyHex: ephA.publicKeyHex,
+  })
+  sessionB.ciphers = bCiphers
+
+  // Keep UDP frames arriving every 300ms past firstDirectRxAt + 500ms.
+  for (let i = 0; i < 4; i++) {
+    B.handleOpenedFrame({ srcNodeId: a.nodeId, frameType: PeerFrameType.ACK, streamId: 0, ack: 0 }, Buffer.alloc(0))
+    clock.advance(300)
+  }
+  const staleWsAck = packEncryptedFrame({
+    frameType: PeerFrameType.ACK,
+    srcNodeId: a.nodeId,
+    dstNodeId: b.nodeId,
+    streamId: 0,
+    seq: 1n,
+    ack: 0,
+  }, Buffer.alloc(0), aCiphers)
+  B.handleGatewayFrame(staleWsAck)
+  assert.equal(demoted, 0, 'stale WS frame while UDP was active within lastDirectRxAt < wsReorderGraceMs must not demote')
+  assert.equal(B.sessionPath(a.nodeId), 'udp')
+
+  // Explicit demote beacon PING(streamId=0) over WS must still demote immediately.
+  const demoteBeacon = packEncryptedFrame({
+    frameType: PeerFrameType.PING,
+    srcNodeId: a.nodeId,
+    dstNodeId: b.nodeId,
+    streamId: 0,
+    seq: 2n,
+    ack: 0,
+  }, Buffer.alloc(0), aCiphers)
+  B.handleGatewayFrame(demoteBeacon)
+  assert.equal(demoted, 1, 'explicit WS PING(streamId=0) demote beacon triggers immediate demotion')
+  assert.equal(B.sessionPath(a.nodeId), 'ws')
+  B.close()
+})

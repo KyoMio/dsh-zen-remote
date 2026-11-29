@@ -197,6 +197,7 @@ interface MemberRec {
   lastArqReliable: boolean | null
   pluginVersion: string | null
   peerRelayHoldUntil: number
+  peerRelayDemotedAt: number
   relayHoldStep: number
   directPromotedAt: number
 }
@@ -598,6 +599,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         lastArqReliable: null,
         pluginVersion: null,
         peerRelayHoldUntil: 0,
+        peerRelayDemotedAt: 0,
         relayHoldStep: 0,
         directPromotedAt: 0,
       }
@@ -1550,10 +1552,20 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         const m = members.get(header.srcNodeId.toLowerCase())
         mux?.handleOpenedFrame(header, plaintext)
         if (m !== undefined && !forceRelayFromGateway) {
+          const now = clock.now()
+          if (
+            !m.directActive &&
+            m.directDemoteReason === 'peer-relay' &&
+            header.frameType === PeerFrameType.ACK &&
+            header.streamId === 0 &&
+            now - m.peerRelayDemotedAt >= 2_000
+          ) {
+            m.peerRelayHoldUntil = 0
+          }
           const cap = directCap()
           if (
             !m.directActive &&
-            clock.now() >= m.peerRelayHoldUntil &&
+            now >= m.peerRelayHoldUntil &&
             (cap <= 0 || m.directSmoothedRtt === null || m.directSmoothedRtt <= cap * activePeerTuning.directPromoteRatio)
           ) {
             punch?.triggerFastProbe(m.nodeId, true)
@@ -1597,6 +1609,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         const member = members.get(peerNodeId.toLowerCase())
         if (member === undefined) return
         armRelayHold(member)
+        member.peerRelayDemotedAt = clock.now()
         member.path = 'relay'
         member.directActive = false
         member.directDemoted = true

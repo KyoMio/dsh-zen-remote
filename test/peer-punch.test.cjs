@@ -2449,3 +2449,26 @@ test('T1: fastConfirm retry timer ignores stale fastConfirmPending re-armed by t
     }
   }
 })
+
+test('Perf: probeStunNatType retries unanswered slots under packet loss when timeoutMs >= 600', async () => {
+  const primary = await startFakeStun()
+  const alt = await startFakeStun()
+  primary.behavior = (_pkt, rinfo) => (primary.seen.length === 1 ? null : { ip: '203.0.113.7', port: rinfo.port })
+  alt.behavior = (_pkt, rinfo) => (alt.seen.length === 1 ? null : { ip: '203.0.113.7', port: rinfo.port })
+  try {
+    const result = await probeStunNatType({
+      primaryHost: '127.0.0.1',
+      primaryPort: primary.port,
+      altPort: alt.port,
+      networkId: NET_ID,
+      identity: PROBE_IDENTITY,
+      timeoutMs: 1500,
+    })
+    assert.equal(result.natType, 'cone')
+    assert.match(result.reflexiveEndpoint ?? '', /^203\.0\.113\.7:\d+$/)
+    assert.ok(primary.seen.length >= 2 && alt.seen.length >= 2, 'retried both unanswered STUN slots')
+  } finally {
+    await primary.close()
+    await alt.close()
+  }
+})

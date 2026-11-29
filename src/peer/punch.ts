@@ -302,6 +302,7 @@ export async function probeStunNatType(options: {
     settleEarly = resolve
   })
   let timer: ReturnType<typeof setTimeout> | undefined
+  let retryTimer: ReturnType<typeof setTimeout> | undefined
   const deadline = new Promise<void>((resolve) => {
     timer = setTimeout(resolve, timeoutMs)
   })
@@ -325,7 +326,10 @@ export async function probeStunNatType(options: {
     const slot = slots.get(rinfo.port)
     if (!slot || replies.has(slot)) return
     replies.set(slot, { ip, port })
-    if (replies.size === slots.size) settleEarly()
+    if (replies.size === slots.size) {
+      clearTimeout(retryTimer)
+      settleEarly()
+    }
   }
   socket.on('message', onMessage)
   const send = (port: number, slot: 'primary' | 'alt'): void => {
@@ -337,8 +341,22 @@ export async function probeStunNatType(options: {
   try {
     send(options.primaryPort, 'primary')
     if (altPort > 0) send(altPort, 'alt')
+    if (timeoutMs >= 600) {
+      let retriesRemaining = 3
+      const scheduleRetry = (): void => {
+        if (retriesRemaining <= 0 || replies.size >= slots.size) return
+        retryTimer = setTimeout(() => {
+          retriesRemaining -= 1
+          if (!replies.has('primary')) send(options.primaryPort, 'primary')
+          if (altPort > 0 && !replies.has('alt')) send(altPort, 'alt')
+          if (retriesRemaining > 0 && replies.size < slots.size) scheduleRetry()
+        }, 400)
+      }
+      scheduleRetry()
+    }
     await Promise.race([deadline, early])
     clearTimeout(timer)
+    clearTimeout(retryTimer)
 
     const primary = replies.get('primary')
     if (!primary) return { reflexiveEndpoint: null, natType: 'unknown' }
@@ -349,6 +367,7 @@ export async function probeStunNatType(options: {
     return { reflexiveEndpoint, natType: isReflexiveIpLocal(primary.ip) ? 'public' : 'cone' }
   } finally {
     clearTimeout(timer)
+    clearTimeout(retryTimer)
     // The reuse contract: leave the punch layer's socket exactly as we found
     // it — our listener removed, everything else untouched. The throwaway
     // path (no `socket` given) closes its own.

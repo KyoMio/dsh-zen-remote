@@ -3515,3 +3515,154 @@ test('Perf: over-cap keepalive RTT samples during active ARQ transfer do not tri
   assert.equal(engine.status().peers[0]?.path, 'lan', 'must stay on direct path while ARQ traffic is active')
   assert.ok(!logs.some((l) => l.includes('over cap')), 'must not log rtt-cap demotion while transfer is active')
 })
+
+test('Perf: encrypted UDP ACK(0) promotion beacon clears peer-relay hold after 2s so peers do not deadlock out of phase', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-peer-hold-sync-'))
+  const clock = manualClock(Date.now())
+  const logs = []
+  const stateFileA = path.join(home, 'a-state.json')
+  const identityA = ensurePeerIdentity(stateFileA)
+  const identityB = generatePeerIdentity()
+  const rawSocketA = await openUdp()
+  const natSocketA = makeP2pNatSocket(rawSocketA, clock)
+  const socketB = await openUdp()
+  const gateB = makeGate(socketB)
+  gateB.dropFirstPing = false
+  gateB.pongDelayMs = 5
+
+  const wsSockets = []
+  let onBinaryFromEngine = null
+  const server = http.createServer()
+  server.on('upgrade', (req, socket) => {
+    wsSockets.push(socket)
+    socket.on('error', () => {})
+    let buf = Buffer.alloc(0)
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk])
+      for (;;) {
+        const parsed = readClientFrame(buf)
+        if (!parsed) break
+        buf = parsed.rest
+        if (parsed.opcode === 8) { socket.end(); return }
+        if (parsed.opcode === 2) { onBinaryFromEngine?.(Buffer.from(parsed.payload)); continue }
+        if (parsed.opcode !== 1) continue
+        let msg
+        try { msg = JSON.parse(parsed.payload.toString('utf8')) } catch { continue }
+        if (msg?.type === 'auth') {
+          socket.write(wsFrame({
+            type: 'welcome', status: 'authorized', connSeq: 1, maxPeers: 8, directMaxRttMs: 300,
+            peers: [{
+              nodeId: identityB.nodeId,
+              publicKeyHex: identityB.publicKeyHex,
+              name: 'peer-B',
+              lanEndpoints: [`203.0.113.2:${socketB.address().port}`],
+              reflexiveEndpoint: null,
+              connSeq: 1,
+            }],
+          }))
+        }
+      }
+    })
+    const accept = createHash('sha1').update(String(req.headers['sec-websocket-key']) + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
+    socket.write(Buffer.concat([
+      Buffer.from(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`),
+      wsFrame({ type: 'challenge', challengeHex: 'a1b2c3d4e5f60718' }),
+    ]))
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = server.address().port
+
+  const sendWsBinaryToEngine = (bytes) => {
+    const payload = Buffer.from(bytes)
+    const hdr = payload.length < 126
+      ? Buffer.from([0x82, payload.length])
+      : Buffer.from([0x82, 126, (payload.length >> 8) & 0xff, payload.length & 0xff])
+    for (const s of wsSockets) if (!s.destroyed) s.write(Buffer.concat([hdr, payload]))
+  }
+
+  let muxB = null
+  onBinaryFromEngine = (bytes) => muxB?.handleGatewayFrame(bytes)
+  muxB = new PeerMux({
+    networkId: NET_ID,
+    identity: identityB,
+    clock,
+    sendGatewayBinary: (bytes) => sendWsBinaryToEngine(bytes),
+    relayHandler: () => async (_req, res) => res.end('ok'),
+    relaySecret: () => 'test',
+  })
+  muxB.ensureSession(identityA.nodeId, identityA.publicKeyHex, 'node-A')
+
+  const mgrB = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: identityB,
+    socket: gateB,
+    clock,
+    keepAliveMs: KEEPALIVE_MS,
+    keepAliveLostFrames: 5,
+    onEncryptedFrame: (header, plaintext) => muxB.handleOpenedFrame(header, plaintext),
+  })
+  await mgrB.ready()
+
+  const engine = createPeerEngine({
+    stateFile: stateFileA,
+    identity: identityA,
+    relayPool: {
+      maxServers: () => 8,
+      mountVirtual: (input) => ({ entryId: input.entryId, serverId: input.serverId, serverName: input.serverName, displayName: input.serverName }),
+      unmountVirtual: () => true,
+      updateVirtualName: () => true,
+      reconnect: () => Promise.resolve(true),
+    },
+    relayHandler: () => undefined,
+    relaySecret: () => 'test',
+    serverName: () => 'node-A',
+    udpSocket: natSocketA,
+    udpProbe: null,
+    clock,
+    log: (line) => logs.push(line),
+    punch: { keepAliveMs: KEEPALIVE_MS, keepAliveLostFrames: 5, fastConfirmDelayMs: 100, pingRetryDelayMs: 0 },
+  })
+  writePeerNetwork(stateFileA, {
+    gatewayWsUrl: `ws://127.0.0.1:${port}`,
+    gatewayHttpOrigin: `http://127.0.0.1:${port}`,
+    networkId: NET_ID,
+    joinedAt: 1,
+  })
+  t.after(async () => {
+    mgrB.close(); muxB.close(); engine.stop()
+    for (const s of wsSockets) s.destroy()
+    await new Promise((resolve) => server.close(resolve))
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+
+  mgrB.beginPunch({ peerNodeId: identityA.nodeId, peerPublicKeyHex: identityA.publicKeyHex, lanEndpoints: [] })
+  engine.resumeFromState()
+  await waitFor(() => logs.some((l) => l.includes('direct ready')) && mgrB.peerState(identityA.nodeId)?.state === 'direct', 'direct ready')
+  await sleep(20)
+  clock.advance(150)
+  await sleep(20)
+  clock.advance(150)
+  await waitFor(() => engine.status().peers[0]?.path === 'p2p', 'promoted to p2p')
+  muxB.enableRelayPath(identityA.nodeId)
+  await waitFor(() => muxB.sessions.get(identityA.nodeId)?.ciphers !== null, 'muxB WS ciphers ready')
+  muxB.setDirectPath(identityA.nodeId, mgrB.frameSenderFor(identityA.nodeId))
+  // Step clock across keepalive ticks cleanly without inflating virtual RTT > directMaxRttMs.
+  clock.advance(KEEPALIVE_MS)
+  await sleep(20)
+  clock.advance(KEEPALIVE_MS)
+  await sleep(20)
+
+  // B demotes to relay via WS PING(0) -> A gets peer-relay demotion with 30s hold.
+  muxB.setRelayPath(identityA.nodeId)
+  await waitFor(() => engine.status().peers[0]?.path === 'relay' && engine.status().peers[0]?.directDemoteReason === 'peer-relay', 'peer-relay demoted')
+
+  // Advance 2500ms (< 30s hold) and send B's UDP ACK(0) promotion beacon -> A clears peer-relay hold & re-promotes.
+  clock.advance(2_500)
+  muxB.setDirectPath(identityA.nodeId, mgrB.frameSenderFor(identityA.nodeId))
+  mgrB.frameSenderFor(identityA.nodeId)(PeerFrameType.ACK, 0, Buffer.alloc(0), 0)
+  await sleep(20)
+  clock.advance(150)
+  await sleep(20)
+  clock.advance(150)
+  await waitFor(() => engine.status().peers[0]?.path === 'p2p', 'peer-relay hold cleared by ACK(0) so both re-promote together')
+})
