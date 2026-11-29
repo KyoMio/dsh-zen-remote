@@ -51,6 +51,7 @@ function openUdp() {
 
 function makeFirewallSocket(realSocket, initialBlocked = true) {
   let blocked = initialBlocked;
+  let allowedPorts = new Set();
   const messageListeners = [];
   const api = {
     on(ev, fn) {
@@ -68,7 +69,7 @@ function makeFirewallSocket(realSocket, initialBlocked = true) {
     removeListener(ev, fn) { return api.off(ev, fn); },
     address: () => realSocket.address(),
     send(bytes, port, host, cb) {
-      if (blocked) {
+      if (blocked && !allowedPorts.has(port)) {
         if (typeof cb === 'function') cb();
         return;
       }
@@ -77,10 +78,11 @@ function makeFirewallSocket(realSocket, initialBlocked = true) {
     bind(opts, cb) { realSocket.bind(opts, cb); },
     close(cb) { realSocket.close(cb); },
     setBlocked(v) { blocked = v; },
+    setAllowedPorts(ports) { allowedPorts = new Set(ports); },
     get blocked() { return blocked; },
   };
   realSocket.on('message', (buf, rinfo) => {
-    if (blocked) return;
+    if (blocked && !allowedPorts.has(rinfo.port)) return;
     for (const fn of [...messageListeners]) fn(buf, rinfo);
   });
   return api;
@@ -369,6 +371,7 @@ async function startNode(t, gw, {
     sessionFollowGates,
     set invokeImpl(fn) { invokeImpl = fn; },
     setFirewall: (v) => punchSocket.setBlocked?.(v),
+    allowFirewallPorts: (ports) => punchSocket.setAllowedPorts?.(ports),
     stop: () => {
       engine.stop();
       relayPool.stop();
@@ -626,10 +629,10 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     await waitFor(() => natObservations.filter((id) => id === A.identity.nodeId).length > beforeDrop, 'A re-probed after WS reconnect');
   });
 
-  test('relay peers renew STUN candidates after UDP becomes available without a control reconnect', { timeout: 25000 }, async (t) => {
+  test('relay peers renew STUN candidates after UDP becomes available without a control reconnect', { timeout: 30000 }, async (t) => {
     const net = await createNetwork(gw);
-    const A = await startNode(t, gw, { name: 'stun-retry-a', firewall: true });
-    const B = await startNode(t, gw, { name: 'stun-retry-b', firewall: true });
+    const A = await startNode(t, gw, { name: 'stun-retry-a', firewall: true, stunProbeTimeoutMs: 1000 });
+    const B = await startNode(t, gw, { name: 'stun-retry-b', firewall: true, stunProbeTimeoutMs: 1000 });
     const nodes = [A, B];
     const path = (source, destination) => source.engine.status().peers.find(p => p.nodeId === destination.identity.nodeId)?.path;
     const invite = inviteUri(gw, net.id, net.joinKey);
@@ -638,10 +641,12 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
       path(A, B) === 'relay' && path(B, A) === 'relay', 'both initial UDP probes blocked');
     const originalSockets = nodes.map(node => controlSockets.get(node.identity.nodeId));
     const previousObservations = natObservations.length;
-    for (const node of nodes) node.setFirewall(false);
+    for (const node of nodes) node.allowFirewallPorts([gw.udpPorts.primaryPort, gw.udpPorts.altPort]);
 
     await waitFor(() => nodes.every(node => natObservations.slice(previousObservations).includes(node.identity.nodeId)),
       'both refreshed NAT candidates on the still-connected controller', 20000);
+    assert.deepEqual([path(A, B), path(B, A)], ['relay', 'relay']);
+    for (const node of nodes) node.setFirewall(false);
     await waitFor(() => [path(A, B), path(B, A)].every(value => value === 'lan' || value === 'p2p'), 'both use direct');
     assert.deepEqual(nodes.map(node => controlSockets.get(node.identity.nodeId)), originalSockets);
   });
