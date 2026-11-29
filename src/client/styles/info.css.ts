@@ -30,7 +30,7 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
      ([data-slot="…"] > * vs this attribute selector, both one attribute
      selector + !important) means source order decides the tie; this file
      is concatenated after header.css.ts in styles/index.ts, so it wins. */
-  [data-phase] header [data-slot="conversation.session.header.utilities"] > [data-mobile-nav="info-layer"] {
+  [data-phase] header [data-slot="conversation.session.header.utilities"] [data-mobile-nav="info-layer"] {
     display: block !important;
   }
 

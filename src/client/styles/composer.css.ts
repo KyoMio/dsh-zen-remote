@@ -143,7 +143,8 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   }
   /* Third-party input.right entries park next to the ring rather than
      landing at order 0 (= far left) once the groups are flattened. */
-  ${STD} > [data-slot="conversation.input.right"] > * {
+  ${STD} > [data-slot="conversation.input.right"] > :not([data-slot-item]),
+  ${STD} > [data-slot="conversation.input.right"] > [data-slot-item] > * {
     order: 5 !important;
   }
   /* ContextMeter. 0.1.7 moved it out of the row into ROOT's \`_dock\`, a
@@ -616,7 +617,8 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   [data-slot="conversation.input.dock"]::-webkit-scrollbar {
     display: none !important;
   }
-  [data-slot="conversation.input.dock"] > * {
+  [data-slot="conversation.input.dock"] > :where(:not([data-slot-item])),
+  [data-slot="conversation.input.dock"] > :where([data-slot-item]) > * {
     flex: 0 0 auto !important;
     max-width: 70% !important;
     min-height: 26px !important;
@@ -645,7 +647,8 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      itself at 180px with its own scroller, so this cannot run into the
      composer. Anchored on the official data-testid, a stable contract
      marker rather than a hashed class name. */
-  [data-slot="conversation.input.dock"] > [data-testid="todo-panel"] {
+  [data-slot="conversation.input.dock"] > [data-testid="todo-panel"],
+  [data-slot="conversation.input.dock"] > [data-slot-item] > [data-testid="todo-panel"] {
     /* A whole line to itself. It shared line 0 with the pills until the goal
        bar turned up (2026-09-06): two full-width things on one nowrap line
        meant the to-do header shrank to a stub and the goal bar ran off the
@@ -675,7 +678,8 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      unreadable stub, with a long file name pushing the rest off-screen
      (reported 2026-08-22). Its own chips wrap rather than overflow, so
      several attachments stack instead of scrolling out of reach. */
-  [data-slot="conversation.input.dock"] > [data-mobile-nav="attach-chips"] {
+  [data-slot="conversation.input.dock"] > [data-mobile-nav="attach-chips"],
+  [data-slot="conversation.input.dock"] > [data-slot-item] > [data-mobile-nav="attach-chips"] {
     display: flex !important;
     flex: 1 0 100% !important;
     flex-wrap: wrap !important;
@@ -696,7 +700,8 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      order 15 when a remote session is offline or closed (T34) — the 26px
      cage would clip the copy to one unreadable sliver. A whole line of its
      own, natural height. */
-  [data-slot="conversation.input.dock"] > [data-zen-remote="remote-banner"] {
+  [data-slot="conversation.input.dock"] > [data-zen-remote="remote-banner"],
+  [data-slot="conversation.input.dock"] > [data-slot-item] > [data-zen-remote="remote-banner"] {
     flex: 1 0 100% !important;
     order: 2 !important;
     max-width: none !important;
@@ -732,10 +737,11 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      sits closest to the input it will be sent from. The rail only wraps
      while one of the two full-width entries exists, so a session with
      neither keeps the original single scrolling chip line. */
-  [data-slot="conversation.input.dock"]:has(> [data-queue-dock], > [data-mobile-nav="attach-chips"], > [data-testid="todo-panel"], > [data-goal-bar]) {
+  [data-slot="conversation.input.dock"]:has([data-queue-dock], [data-mobile-nav="attach-chips"], [data-testid="todo-panel"], [data-goal-bar]) {
     flex-wrap: wrap !important;
   }
-  [data-slot="conversation.input.dock"] > [data-queue-dock] {
+  [data-slot="conversation.input.dock"] > [data-queue-dock],
+  [data-slot="conversation.input.dock"] > [data-slot-item] > [data-queue-dock] {
     flex: 1 0 100% !important;
     order: 3 !important;
     max-width: none !important;
@@ -754,7 +760,8 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      buttons, so the 26px cage clipped its buttons off the right edge and the
      nowrap line pushed what was left off screen (reported 2026-09-06). Same
      treatment the queue gets — a line of its own, official geometry back. */
-  [data-slot="conversation.input.dock"] > [data-goal-bar] {
+  [data-slot="conversation.input.dock"] > [data-goal-bar],
+  [data-slot="conversation.input.dock"] > [data-slot-item] > [data-goal-bar] {
     flex: 1 0 100% !important;
     order: 2 !important;
     max-width: none !important;
@@ -769,10 +776,10 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   /* The panel is the dock's only child; upstream rounds its top corners only
      and drops the bottom border, because there it is half-hidden behind the
      card. On its own line it is a free-standing strip, so close it up. */
-  [data-slot="conversation.input.dock"] > [data-queue-dock] > * {
+  [data-slot="conversation.input.dock"] [data-queue-dock] > * {
     border-radius: 12px !important;
   }
-  [data-slot="conversation.input.dock"] > [data-queue-dock] > *::after {
+  [data-slot="conversation.input.dock"] [data-queue-dock] > *::after {
     border-bottom: 1px solid var(--dsw-alias-border-l1) !important;
   }
 
@@ -865,7 +872,9 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      Its data moves into the session info card (S4). The row is the composer
      dock's own \`_root\` entry; the slot itself stays live for later entries. */
   [data-slot="conversation.composer.dock"] > [class$="_root"],
-  [data-slot="conversation.composer.dock"] > [data-composer-stat] {
+  [data-slot="conversation.composer.dock"] > [data-slot-item] > [class$="_root"],
+  [data-slot="conversation.composer.dock"] > [data-composer-stat],
+  [data-slot="conversation.composer.dock"] > [data-slot-item] > [data-composer-stat] {
     display: none !important;
   }
 

@@ -28,14 +28,22 @@ test('composer dock lines: every full-width entry claims order 1..4 and gates fl
   ]
 
   for (const [marker, order] of FULL_WIDTH) {
-    const head = `[data-slot="conversation.input.dock"] > [${marker}] {`
+    const legacySel = `[data-slot="conversation.input.dock"] > [${marker}]`
+    const itemSel = `[data-slot="conversation.input.dock"] > [data-slot-item] > [${marker}]`
+    const head = `${legacySel},\n  ${itemSel} {`
     const at = composer.indexOf(head)
-    assert.ok(at !== -1, `the dock rule for [${marker}] must exist`)
+    assert.ok(at !== -1, `the dual-gen dock rule for [${marker}] must exist`)
     const body = composer.slice(at + head.length)
     const decls = strip(body.slice(0, body.indexOf('\n  }')))
     assert.match(decls, /flex: 1 0 100% !important;/)
     assert.match(decls, new RegExp(`order: ${order} !important;`))
   }
+
+  assert.match(
+    strip(composer),
+    /\[data-slot="conversation\.input\.dock"\] > :where\(:not\(\[data-slot-item\]\)\),\s*\[data-slot="conversation\.input\.dock"\] > :where\(\[data-slot-item\]\) > \*/,
+    'dock pill cage must wrap [data-slot-item] in :where() so specificity stays (0,1,0)',
+  )
 
   const gate = /\[data-slot="conversation\.input\.dock"\]:has\(([^)]*)\) \{\s*flex-wrap: wrap/.exec(composer)
   assert.ok(gate, 'the wrap gate must exist')

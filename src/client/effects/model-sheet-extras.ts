@@ -18,8 +18,10 @@ const BAR_SELECTOR = '[data-slot="conversation.composer.bar"]'
  * "control hidden from both places".
  */
 const EXTRAS_SELECTOR = [
-  '[data-slot="conversation.input.right"] > *:not([data-mobile-nav])',
-  '[data-slot="conversation.input.left"] > *:not([data-mobile-nav])',
+  '[data-slot="conversation.input.right"] > *:not([data-mobile-nav]):not([data-slot-item])',
+  '[data-slot="conversation.input.right"] > [data-slot-item] > *:not([data-mobile-nav])',
+  '[data-slot="conversation.input.left"] > *:not([data-mobile-nav]):not([data-slot-item])',
+  '[data-slot="conversation.input.left"] > [data-slot-item] > *:not([data-mobile-nav])',
   '[class$="_tools"] > *:not(button[class$="_add"]):not(input[type="file"]):not([class$="_modes"]):not([data-slot="conversation.input.left"]):not([data-mobile-nav])',
   '[class$="_standardControls"] > *:not([data-slot="conversation.input.model"]):not([data-slot="conversation.input.right"]):not([data-mobile-nav])',
   '[class$="_trailing"] > *:not([class$="_standardControls"]):not([class$="_activity"]):not([class$="_primary"]):not([data-mobile-nav])',
@@ -73,6 +75,15 @@ const EXTRA = 'data-zen-composer-extra'
  * which have no pill at all — collect and relocate exactly like everyone
  * else.
  */
+function isInside(ancestor: Element, node: Node): boolean {
+  let cur: Node | null = node.parentNode
+  while (cur !== null) {
+    if (cur === ancestor) return true
+    cur = cur.parentNode
+  }
+  return false
+}
+
 function worthMoving(controls: readonly Element[]): boolean {
   if (controls.length === 0) return false
   if (controls.length === 1) {
@@ -227,8 +238,11 @@ export function installModelSheetExtras(ctx: ClientContext): void {
       }
       const right = bar.querySelector('[data-slot="conversation.input.right"]')
       if (right !== null) {
-        const rightManaged = right.children.length > 0 ||
-          parked.some(({ placeholder }) => placeholder.parentNode === right)
+        const hasRightContent = Array.from(right.children).some((child) =>
+          child.hasAttribute('data-slot-item') ? child.children.length > 0 : true,
+        )
+        const rightManaged = hasRightContent ||
+          parked.some(({ placeholder }) => isInside(right, placeholder))
         if (rightManaged) right.setAttribute(MANAGED, '')
         else right.removeAttribute(MANAGED)
       }

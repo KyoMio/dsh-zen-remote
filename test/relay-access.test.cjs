@@ -772,6 +772,7 @@ test('API-4: 31 session-scoped forgePanel endpoints validate top-level sessionId
     'localCommits',
     'localDiff',
     'localText',
+    'localWrite',
     'changeRequestChecks',
     'changeRequestCommits',
     'changeRequestDiff',
@@ -797,8 +798,9 @@ test('API-4: 31 session-scoped forgePanel endpoints validate top-level sessionId
     'markReady',
     'updateBranch',
     'merge',
+    'setAutoMerge',
   ]
-  assert.equal(unary.length, 30)
+  assert.equal(unary.length, 32)
   for (const method of unary) {
     assert.deepEqual(decideInvoke('forgePanel', method, shared, only(['S-shared'])), { allow: true }, method)
     assert.deepEqual(decideInvoke('forgePanel', method, secret, only(['S-shared'])), { allow: false, reason: 'not-shared' }, `${method} unshared`)

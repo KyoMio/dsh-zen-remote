@@ -34,21 +34,25 @@
         "[data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > [class$=\"_trailing\"] > [class$=\"_standardControls\"] > [data-slot=\"conversation.input.model\"] > *:not([data-mobile-nav]) > [class$=\"_trigger\"] > [class$=\"_triggerEffort\"]",
         "[data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > [class$=\"_trailing\"] > [class$=\"_standardControls\"] > [data-slot=\"conversation.input.model\"] > *:not([data-mobile-nav]) > [class$=\"_trigger\"] > [class$=\"_triggerLabel\"]",
         "[data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > [class$=\"_trailing\"] > [class$=\"_standardControls\"] > [data-slot=\"conversation.input.model\"] > *:not([data-mobile-nav]) > button",
-        "[data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > [class$=\"_trailing\"] > [class$=\"_standardControls\"] > [data-slot=\"conversation.input.right\"] > *",
-        "[data-slot=\"conversation.input.dock\"] > [data-queue-dock] > *",
-        "[data-slot=\"conversation.input.dock\"] > [data-queue-dock] > *::after",
-        "[data-slot=\"conversation.input.dock\"]:has(> [data-queue-dock], > [data-mobile-nav=\"attach-chips\"], > [data-testid=\"todo-panel\"], > [data-goal-bar])",
+        "[data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > [class$=\"_trailing\"] > [class$=\"_standardControls\"] > [data-slot=\"conversation.input.right\"] > :not([data-slot-item])",
+        "[data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > [class$=\"_trailing\"] > [class$=\"_standardControls\"] > [data-slot=\"conversation.input.right\"] > [data-slot-item] > *",
+        "[data-slot=\"conversation.composer.dock\"] > [data-slot-item] > [class$=\"_root\"]",
+        "[data-slot=\"conversation.composer.dock\"] > [data-slot-item] > [data-composer-stat]",
+        "[data-slot=\"conversation.input.dock\"] > :where([data-slot-item]) > *",
+        "[data-slot=\"conversation.input.dock\"] > [data-slot-item] > [data-goal-bar]",
+        "[data-slot=\"conversation.input.dock\"] > [data-slot-item] > [data-mobile-nav=\"attach-chips\"]",
+        "[data-slot=\"conversation.input.dock\"] > [data-slot-item] > [data-queue-dock]",
+        "[data-slot=\"conversation.input.dock\"] > [data-slot-item] > [data-testid=\"todo-panel\"]",
+        "[data-slot=\"conversation.input.dock\"] > [data-slot-item] > [data-zen-remote=\"remote-banner\"]",
         "body:has([data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > [class$=\"_tools\"] > [class$=\"_modes\"] [role=\"menu\"]) [data-chat-flow] + div",
         "body:has([data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > [class$=\"_trailing\"] > [class$=\"_standardControls\"] > [data-slot=\"conversation.input.model\"] > *:not([data-mobile-nav]) > [class$=\"_menu\"]) [data-chat-flow] + div"
       ]
     },
     "client/styles/compat.css.js#COMPAT_CSS": {
-      "reason": "the composer-bar card/row/tools/modes chain (slot seats are display:contents) and conversation.composer.dock stat chip rules are documented in compat.css.ts.",
+      "reason": "the composer-bar card/row/tools/modes chain (slot seats are display:contents) is documented in compat.css.ts.",
       "selectors": [
         "[data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > [class$=\"_tools\"] > [class$=\"_modes\"] [role=\"menu\"] button[role=\"menuitem\"]:not(:has(:is([class*=\"_itemIcon_\"], [class$=\"_itemIcon\"], [class*=\"_itemIcon \"])))::before",
-        "[data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > [class$=\"_tools\"] > [class$=\"_modes\"] button[class$=\"_trigger\"][aria-label$=\"Auto\"]::before",
-        "[data-slot=\"conversation.composer.dock\"] > :is([data-composer-stat], [data-composer-stats]) > *",
-        "[data-slot=\"conversation.composer.dock\"] > :is([data-composer-stat], [data-composer-stats]) > *:last-child"
+        "[data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > [class$=\"_tools\"] > [class$=\"_modes\"] button[class$=\"_trigger\"][aria-label$=\"Auto\"]::before"
       ]
     },
     "client/styles/layout.css.js#LAYOUT_CSS": {
@@ -84,11 +88,12 @@
       ]
     },
     "client/styles/header.css.js#HEADER_CSS": {
-      "reason": "phone session header (< 768px) five-piece reflow over ConversationSessionHeader title-cluster and actions/lineage triggers documented in header.css.ts.",
+      "reason": "phone session header (< 768px) five-piece reflow over ConversationSessionHeader title-cluster, [data-slot-item] list-item roots, and actions/lineage triggers documented in header.css.ts.",
       "selectors": [
         "[data-phase] header > :first-child > :last-child",
-        "[data-phase] header [data-slot=\"conversation.session.header.actions\"] > *:has(> button[class$=\"_trigger\"])",
-        "[data-phase] header [data-slot=\"conversation.session.header.lineage\"] > *:has(> button[class$=\"_trigger\"])"
+        "[data-phase] header [data-slot=\"conversation.session.header.actions\"] > [data-slot-item] > *",
+        "[data-phase] header [data-slot=\"conversation.session.header.lineage\"] > *:has(> button[class$=\"_trigger\"])",
+        "[data-phase] header [data-slot=\"conversation.session.header.utilities\"] > [data-slot-item] > *"
       ]
     },
     "client/styles/remote-session.css.js#REMOTE_SESSION_CSS": {

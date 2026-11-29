@@ -153,8 +153,15 @@ test('installModelSheetExtras behavior: relocates extras, spares lone vision tog
       return el.attrs['data-slot'] === 'conversation.input.dock' && !('data-zen-synthetic-dock' in el.attrs)
     }
     if (sel === '[data-slot="conversation.composer.bar"]') return el.attrs['data-slot'] === 'conversation.composer.bar'
-    if (sel.includes('[data-slot="conversation.input.right"] > *:not([data-mobile-nav])')) {
-      return el.parentElement?.attrs['data-slot'] === 'conversation.input.right' && !('data-mobile-nav' in el.attrs)
+    if (sel.includes('[data-slot="conversation.input.right"] > *:not([data-mobile-nav]):not([data-slot-item])')) {
+      const parentSlot = el.parentElement?.attrs['data-slot']
+      const grandSlot = el.parentElement?.parentElement?.attrs['data-slot']
+      const inItem = 'data-slot-item' in (el.parentElement?.attrs ?? {})
+      const isRightDirect = parentSlot === 'conversation.input.right' && !('data-mobile-nav' in el.attrs) && !('data-slot-item' in el.attrs)
+      const isRightWrapped = inItem && grandSlot === 'conversation.input.right' && !('data-mobile-nav' in el.attrs)
+      const isLeftDirect = parentSlot === 'conversation.input.left' && !('data-mobile-nav' in el.attrs) && !('data-slot-item' in el.attrs)
+      const isLeftWrapped = inItem && grandSlot === 'conversation.input.left' && !('data-mobile-nav' in el.attrs)
+      return isRightDirect || isRightWrapped || isLeftDirect || isLeftWrapped
     }
     return false
   }
@@ -243,4 +250,54 @@ test('installModelSheetExtras behavior: relocates extras, spares lone vision tog
   stop()
   assert.equal(speed.parentElement, rightSlot)
   assert.equal(root.querySelector('[data-mobile-nav="composer-chips"]'), null)
+
+  // DSH 0.2.3-alpha.3 list-item roots: entries wrapped in [data-slot-item]
+  const leftSlot = new FakeNode('DIV', { 'data-slot': 'conversation.input.left' })
+  bar.appendChild(leftSlot)
+  const leftItem = new FakeNode('DIV', { 'data-slot-item': '' })
+  const attachBtn = new FakeNode('BUTTON', { 'data-mobile-nav': 'attach' })
+  const attachPicker = new FakeNode('INPUT', { 'data-mobile-nav': 'attach-picker' })
+  leftItem.appendChild(attachBtn)
+  leftItem.appendChild(attachPicker)
+  leftSlot.appendChild(leftItem)
+
+  rightSlot.children.length = 0
+  const emptyItem = new FakeNode('DIV', { 'data-slot-item': '' })
+  const visionItem = new FakeNode('DIV', { 'data-slot-item': '' })
+  const speedItem = new FakeNode('DIV', { 'data-slot-item': '' })
+  rightSlot.appendChild(emptyItem)
+  visionItem.appendChild(vision)
+  speedItem.appendChild(speed)
+  rightSlot.appendChild(visionItem)
+  rightSlot.appendChild(speedItem)
+
+  let stop2
+  installModelSheetExtras({ effect: (fn) => { stop2 = fn() } })
+  assert.equal(attachBtn.parentElement, leftItem)
+  assert.equal(attachPicker.parentElement, leftItem)
+  const strip2 = root.querySelector('[data-mobile-nav="composer-chips"]')
+  assert.ok(strip2 !== null, 'strip created for [data-slot-item]-wrapped extras')
+  assert.equal(vision.parentElement, strip2)
+  assert.equal(speed.parentElement, strip2)
+  assert.equal(rightSlot.getAttribute('data-zen-sheet-extras'), '')
+
+  // Empty [data-slot-item] alone must not trigger MANAGED or create strip
+  speedItem.removeChild(speed)
+  speed.remove()
+  visionItem.removeChild(vision)
+  vision.remove()
+  moCallback()
+  assert.equal(root.querySelector('[data-mobile-nav="composer-chips"]'), null)
+  assert.equal(rightSlot.hasAttribute('data-zen-sheet-extras'), false)
+
+  // Restore into original [data-slot-item] parents on unmount
+  visionItem.appendChild(vision)
+  speedItem.appendChild(speed)
+  moCallback()
+  assert.equal(vision.parentElement?.getAttribute('data-mobile-nav'), 'composer-chips')
+  assert.equal(speed.parentElement?.getAttribute('data-mobile-nav'), 'composer-chips')
+  stop2()
+  assert.equal(vision.parentElement, visionItem)
+  assert.equal(speed.parentElement, speedItem)
+  assert.equal(rightSlot.hasAttribute('data-zen-sheet-extras'), false)
 })

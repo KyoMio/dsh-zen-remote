@@ -483,7 +483,7 @@ export const COMPAT_CSS = `  /* ---------- dsh-web-ui family compatibility -----
      entries whose pill spans carry data-composer-stat (singular). Keeping
      both lets this plugin style the strip on a host that has NOT upgraded to
      alpha.2 — verified against both npm tarballs 2026-10-09. */
-  [data-slot="conversation.composer.dock"] > :is([data-composer-stat], [data-composer-stats]) {
+  [data-slot="conversation.composer.dock"] :is([data-composer-stat], [data-composer-stats]) {
     display: flex !important;
     flex-flow: row nowrap !important;
     align-items: center !important;
@@ -505,17 +505,17 @@ export const COMPAT_CSS = `  /* ---------- dsh-web-ui family compatibility -----
     line-height: 20px !important;
     font-size: 12px !important;
   }
-  [data-slot="conversation.composer.dock"] > :is([data-composer-stat], [data-composer-stats])::-webkit-scrollbar {
+  [data-slot="conversation.composer.dock"] :is([data-composer-stat], [data-composer-stats])::-webkit-scrollbar {
     height: 2px !important;
   }
-  [data-slot="conversation.composer.dock"] > :is([data-composer-stat], [data-composer-stats])::-webkit-scrollbar-thumb {
+  [data-slot="conversation.composer.dock"] :is([data-composer-stat], [data-composer-stats])::-webkit-scrollbar-thumb {
     background: var(--dsw-alias-label-tertiary, rgba(0, 0, 0, .3)) !important;
     border-radius: 2px !important;
   }
-  [data-slot="conversation.composer.dock"] > :is([data-composer-stat], [data-composer-stats])::-webkit-scrollbar-track {
+  [data-slot="conversation.composer.dock"] :is([data-composer-stat], [data-composer-stats])::-webkit-scrollbar-track {
     background: transparent !important;
   }
-  [data-slot="conversation.composer.dock"] > :is([data-composer-stat], [data-composer-stats]) > * {
+  [data-slot="conversation.composer.dock"] :is([data-composer-stat], [data-composer-stats]) > * {
     display: flex !important;
     flex: 0 0 auto !important;
     flex-flow: row nowrap !important;
@@ -527,10 +527,10 @@ export const COMPAT_CSS = `  /* ---------- dsh-web-ui family compatibility -----
     margin-right: 12px !important;
     padding: 0 !important;
   }
-  [data-slot="conversation.composer.dock"] > :is([data-composer-stat], [data-composer-stats]) > *:last-child {
+  [data-slot="conversation.composer.dock"] :is([data-composer-stat], [data-composer-stats]) > *:last-child {
     margin-right: 0 !important;
   }
-  [data-slot="conversation.composer.dock"] > :is([data-composer-stat], [data-composer-stats]) * {
+  [data-slot="conversation.composer.dock"] :is([data-composer-stat], [data-composer-stats]) * {
     white-space: nowrap !important;
   }
 

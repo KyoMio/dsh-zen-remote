@@ -283,8 +283,10 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      Scoped by the slots' own [data-slot] wrapper (a stable, non-hashed
      contract marker) rather than enumerating each registrant, so a future
      third-party header action is hidden by default too. */
-  [data-phase] header [data-slot="conversation.session.header.actions"] > *,
-  [data-phase] header [data-slot="conversation.session.header.utilities"] > * {
+  [data-phase] header [data-slot="conversation.session.header.actions"] > :not([data-slot-item]),
+  [data-phase] header [data-slot="conversation.session.header.actions"] > [data-slot-item] > *,
+  [data-phase] header [data-slot="conversation.session.header.utilities"] > :not([data-slot-item]),
+  [data-phase] header [data-slot="conversation.session.header.utilities"] > [data-slot-item] > * {
     display: none !important;
   }
   /* DSH 0.1.5's third titleRow child: the right sidebar's ExpandButton
@@ -347,7 +349,7 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      native-trigger-overlay.ts now pins container + trigger to the pill's
      rect together (its inline display beats this rule's !important, style
      attribute outranks selectors at author-important). */
-  [data-phase] header [data-slot="conversation.session.header.actions"] > *:has(> button[class$="_trigger"]),
+  [data-phase] header [data-slot="conversation.session.header.actions"] :not([data-slot-item]):has(> button[class$="_trigger"]),
   [data-phase] header [data-slot="conversation.session.header.lineage"] > *:has(> button[class$="_trigger"]) {
     display: contents !important;
   }
@@ -376,22 +378,22 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
   [data-phase] header [class$="_label"]:has(> svg) {
     display: none !important;
   }
-  [data-phase] header [data-slot="conversation.session.header.actions"] > [data-mobile-nav="header-back"] {
+  [data-phase] header [data-slot="conversation.session.header.actions"] [data-mobile-nav="header-back"] {
     display: inline-flex !important;
   }
   /* header-viewrow is position:absolute (see below), so its re-shown
      display value must match the flex layout its own rule declares. */
-  [data-phase] header [data-slot="conversation.session.header.actions"] > [data-mobile-nav="header-viewrow"] {
+  [data-phase] header [data-slot="conversation.session.header.actions"] [data-mobile-nav="header-viewrow"] {
     display: flex !important;
   }
   /* Our own chip lives in the same slot, so the blanket hide above swallows
      it unless it is named here too (it was, on the first build: the chip
      rendered with the right counts and painted nothing). */
-  [data-phase] header [data-slot="conversation.session.header.actions"] > [data-mobile-nav="header-activity"] {
+  [data-phase] header [data-slot="conversation.session.header.actions"] [data-mobile-nav="header-activity"] {
     display: inline-flex !important;
   }
-  [data-phase] header [data-slot="conversation.session.header.utilities"] > [data-mobile-nav="header-info"],
-  [data-phase] header [data-slot="conversation.session.header.utilities"] > [data-mobile-nav="header-workbench"] {
+  [data-phase] header [data-slot="conversation.session.header.utilities"] [data-mobile-nav="header-info"],
+  [data-phase] header [data-slot="conversation.session.header.utilities"] [data-mobile-nav="header-workbench"] {
     display: inline-flex !important;
   }
 

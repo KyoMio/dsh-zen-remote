@@ -1,0 +1,173 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import test from 'node:test'
+import { COMPAT_CSS } from '../src/client/styles/compat.css.ts'
+import { COMPOSER_CSS } from '../src/client/styles/composer.css.ts'
+import { HEADER_CSS } from '../src/client/styles/header.css.ts'
+import { INFO_CSS } from '../src/client/styles/info.css.ts'
+
+const ROOT = join(import.meta.dirname, '..')
+
+test('D23-a3 manifest: peerDependencies.react admits React 18 and 19 and engines.dsh admits 0.2.3-alpha.3', () => {
+  const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
+  assert.match(pkg.peerDependencies.react, /\^18\.2\.0/)
+  assert.match(pkg.peerDependencies.react, /\^19\.0\.0/)
+  assert.equal(pkg.engines.dsh, '>=0.2.1-alpha.2 <0.3.0-0')
+})
+
+test('D23-a3 module loader: lib/client.js registers via __ModuleLoader__.load and requires only platform externals', () => {
+  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
+  const registrations = []
+  const platformModules = new Set([
+    'react',
+    'react/jsx-runtime',
+    'react-dom',
+    'react-dom/client',
+    '@deepseek-ai/cordis',
+    'zod',
+    '@tanstack/react-virtual',
+    '@deepseek-ai/dsh-client-store',
+    '@deepseek-ai/dsh-client-ui-slots',
+    '@deepseek-ai/dsh-client-ui-primitives',
+    '@deepseek-ai/dsh-client-ui-dockkit',
+  ])
+
+  const windowStub = {
+    __ModuleLoader__: {
+      load(reg) {
+        registrations.push(reg)
+      },
+    },
+  }
+  const fn = new Function('window', bundle)
+  fn(windowStub)
+
+  assert.equal(registrations.length, 1)
+  assert.equal(registrations[0].id, 'dsh-zen-remote')
+  assert.equal(typeof registrations[0].factory, 'function')
+
+  const externals = [...new Set([...bundle.matchAll(/require\("([^"]+)"\)/g)].map((m) => m[1]).filter((x) => !x.startsWith('.')))]
+  assert.ok(externals.length > 0)
+  for (const spec of externals) {
+    assert.ok(platformModules.has(spec), `external "${spec}" must be in DSH 0.2.3-alpha.3 PLATFORM_MODULES`)
+  }
+})
+
+test('D23-a3 list-item roots: header, info, composer, and compat CSS cover [data-slot-item] without breaking legacy DOM', () => {
+  assert.match(HEADER_CSS, /\[data-slot="conversation\.session\.header\.actions"\] > :not\(\[data-slot-item\]\)/)
+  assert.match(HEADER_CSS, /\[data-slot="conversation\.session\.header\.actions"\] > \[data-slot-item\] > \*/)
+  assert.match(HEADER_CSS, /\[data-slot="conversation\.session\.header\.utilities"\] > :not\(\[data-slot-item\]\)/)
+  assert.match(HEADER_CSS, /\[data-slot="conversation\.session\.header\.utilities"\] > \[data-slot-item\] > \*/)
+  assert.match(HEADER_CSS, /\[data-slot="conversation\.session\.header\.actions"\] :not\(\[data-slot-item\]\):has\(> button\[class\$="_trigger"\]\)/)
+  assert.match(HEADER_CSS, /\[data-slot="conversation\.session\.header\.actions"\] \[data-mobile-nav="header-back"\]/)
+  assert.match(HEADER_CSS, /\[data-slot="conversation\.session\.header\.utilities"\] \[data-mobile-nav="header-info"\]/)
+
+  assert.match(INFO_CSS, /\[data-slot="conversation\.session\.header\.utilities"\] \[data-mobile-nav="info-layer"\]/)
+
+  assert.match(COMPOSER_CSS, /\[data-slot="conversation\.input\.right"\] > :not\(\[data-slot-item\]\)/)
+  assert.match(COMPOSER_CSS, /\[data-slot="conversation\.input\.right"\] > \[data-slot-item\] > \*/)
+  assert.match(COMPOSER_CSS, /\[data-slot="conversation\.input\.dock"\]:has\(\[data-queue-dock\], \[data-mobile-nav="attach-chips"\], \[data-testid="todo-panel"\], \[data-goal-bar\]\)/)
+  assert.match(COMPOSER_CSS, /\[data-slot="conversation\.input\.dock"\] \[data-queue-dock\] > \*/)
+  assert.match(COMPOSER_CSS, /\[data-slot="conversation\.composer\.dock"\] > \[data-slot-item\] > \[class\$="_root"\]/)
+  assert.match(COMPOSER_CSS, /\[data-slot="conversation\.composer\.dock"\] > \[data-slot-item\] > \[data-composer-stat\]/)
+
+  assert.match(COMPAT_CSS, /\[data-slot="conversation\.composer\.dock"\] :is\(\[data-composer-stat\], \[data-composer-stats\]\)/)
+})
+
+test('D23-a3 WizardCard: uses React 19 compatible useRef initializer', () => {
+  const src = readFileSync(join(ROOT, 'src', 'client', 'wizard', 'WizardCard.tsx'), 'utf8')
+  assert.doesNotMatch(src, /useRef<[^>]+>\(\s*\)/)
+  assert.match(src, /useRef<ReturnType<typeof setTimeout> \| undefined>\(undefined\)/)
+})
+
+test('D23-a3 MobileHomeChips: scanHarvestFrom unwraps [data-slot-item] roots and skips dialog/self entries', async (t) => {
+  const savedDoc = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  const savedGetCS = Object.getOwnPropertyDescriptor(globalThis, 'getComputedStyle')
+  t.after(() => {
+    if (savedDoc === undefined) delete globalThis.document
+    else Object.defineProperty(globalThis, 'document', savedDoc)
+    if (savedGetCS === undefined) delete globalThis.getComputedStyle
+    else Object.defineProperty(globalThis, 'getComputedStyle', savedGetCS)
+  })
+
+  const makeEl = (tag, attrs = {}, text = '') => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      attrs: { ...attrs },
+      children: [],
+      textContent: text,
+      parentElement: null,
+      hasAttribute(k) { return k in this.attrs },
+      getAttribute(k) { return k in this.attrs ? this.attrs[k] : null },
+      removeAttribute(k) { delete this.attrs[k] },
+      appendChild(c) { c.parentElement = this; this.children.push(c); return c },
+      cloneNode() { return makeEl(this.tagName, this.attrs, this.textContent) },
+      matches(sel) {
+        if (sel === 'button, a[href]') return this.tagName === 'BUTTON' || (this.tagName === 'A' && 'href' in this.attrs)
+        return false
+      },
+      querySelector(sel) {
+        for (const c of this.children) {
+          if (sel === '[data-mobile-nav]' && 'data-mobile-nav' in c.attrs) return c
+          if (sel === 'button, a[href]' && c.matches(sel)) return c
+          if (sel === 'svg' && c.tagName === 'SVG') return c
+          const nested = c.querySelector(sel)
+          if (nested) return nested
+        }
+        return null
+      },
+      querySelectorAll: () => [],
+      get innerHTML() { return `<${this.tagName.toLowerCase()} />` },
+    }
+    return el
+  }
+
+  globalThis.getComputedStyle = (el) => ({ position: el.attrs['data-fixed'] ? 'fixed' : 'static' })
+  globalThis.document = {
+    createElement: (tag) => makeEl(tag),
+    querySelector: () => null,
+  }
+
+  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
+  const stubs = {
+    react: { useEffect() {}, useState: (init) => [typeof init === 'function' ? init() : init, () => {}] },
+    'react/jsx-runtime': { jsx() {}, jsxs() {}, Fragment: Symbol('Fragment') },
+    '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
+  }
+  const patched = bundle.replace(
+    '__modules["client/index.js"](__localRequire, module, module.exports);',
+    'return __localRequire("./client/MobileHomeChips.js");',
+  )
+  let chipsMod
+  new Function('window', patched)({
+    __ModuleLoader__: {
+      load(reg) {
+        chipsMod = reg.factory((id) => stubs[id] ?? {})
+      },
+    },
+  })
+  const { scanHarvestFrom } = chipsMod
+  const slotContainer = makeEl('div', { 'data-slot': 'sidebar.footer.action' })
+
+  // 1. Our own entry wrapped in [data-slot-item] — skipped
+  const selfItem = makeEl('div', { 'data-slot-item': '' })
+  selfItem.appendChild(makeEl('button', { 'data-mobile-nav': 'drawer-footer-log' }, 'Session log'))
+  slotContainer.appendChild(selfItem)
+
+  // 2. Third-party Fragment (button + fixed dialog) wrapped in [data-slot-item]
+  const pluginItem = makeEl('div', { 'data-slot-item': '' })
+  const pluginBtn = makeEl('button', {}, 'Schedules')
+  pluginBtn.appendChild(makeEl('svg'))
+  const pluginDialog = makeEl('div', { role: 'dialog', 'data-fixed': '1' })
+  pluginDialog.appendChild(makeEl('button', {}, '+ New schedule'))
+  pluginItem.appendChild(pluginBtn)
+  pluginItem.appendChild(pluginDialog)
+  slotContainer.appendChild(pluginItem)
+
+  const harvested = scanHarvestFrom(slotContainer)
+  assert.equal(harvested.length, 1)
+  assert.equal(harvested[0].name, 'Schedules')
+  assert.equal(harvested[0].el, pluginBtn)
+})
+

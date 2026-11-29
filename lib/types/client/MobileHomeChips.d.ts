@@ -24,6 +24,13 @@ export interface ChipDef {
 }
 /** Static chip registry (S5). Order here is the default row order. */
 export declare const CHIP_DEFS: readonly ChipDef[];
+interface HarvestedChip {
+    id: string;
+    name: string;
+    iconHtml: string;
+    el: HTMLElement;
+}
+export declare function scanHarvestFrom(container: Element | null): HarvestedChip[];
 /** Full props for the chip row. */
 export interface MobileHomeChipsProps {
     t: Translate<MobileNavKey>;

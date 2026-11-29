@@ -977,6 +977,8 @@ test('T34-fix: every client-table method classifies read or write; the T31 write
     'forgePanel/markReady',
     'forgePanel/updateBranch',
     'forgePanel/merge',
+    'forgePanel/localWrite',
+    'forgePanel/setAutoMerge',
     'sessionStatus/mark',
     'forgePanel/reviewStage',
   ])

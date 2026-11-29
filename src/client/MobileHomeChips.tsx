@@ -148,12 +148,23 @@ function hasDialogAncestor(el: HTMLElement, boundary: HTMLElement): boolean {
  * resolving to the same first button on every rescan, so it never mints
  * additional chips either.
  */
-function scanHarvest(): HarvestedChip[] {
-  const container = document.querySelector(FOOTER_ACTION_SLOT_SELECTOR)
+function unwrapSlotItems(container: Element): HTMLElement[] {
+  const roots: HTMLElement[] = []
+  for (const raw of Array.from(container.children)) {
+    const el = raw as HTMLElement
+    if (el.hasAttribute('data-slot-item')) {
+      for (const inner of Array.from(el.children)) roots.push(inner as HTMLElement)
+    } else {
+      roots.push(el)
+    }
+  }
+  return roots
+}
+
+export function scanHarvestFrom(container: Element | null): HarvestedChip[] {
   if (container === null) return []
   const result: HarvestedChip[] = []
-  for (const raw of Array.from(container.children)) {
-    const child = raw as HTMLElement
+  for (const child of unwrapSlotItems(container)) {
     if (child.hasAttribute('data-mobile-nav') || child.querySelector('[data-mobile-nav]') !== null) continue
     const el: HTMLElement | null = child.matches('button, a[href]') ? child : child.querySelector('button, a[href]')
     if (el === null) continue
@@ -165,6 +176,10 @@ function scanHarvest(): HarvestedChip[] {
     result.push({ id: `harvest:${name}`, name, iconHtml: svg === null ? '' : cloneIconHtml(svg), el })
   }
   return result
+}
+
+function scanHarvest(): HarvestedChip[] {
+  return scanHarvestFrom(document.querySelector(FOOTER_ACTION_SLOT_SELECTOR))
 }
 
 /**
