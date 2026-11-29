@@ -106,3 +106,22 @@ test('#31 attach restore: phone block hides the second official _add paperclip (
     new RegExp(`${ESC(ROW)} > \\[class\\$="_tools"\\] > button\\[class\\$="_add"\\]:nth-of-type\\(2\\)\\s*\\{[^}]*display: none !important`),
   )
 })
+
+test('voice input activity: respects [hidden] on _tools/_standardControls, orders _activity, and expands _activityExpanded cleanly', async () => {
+  const composer = await getCss()
+  const phoneStart = composer.indexOf('@media (max-width: 767px)')
+  const phoneEnd = composer.indexOf('@media (min-width: 768px)')
+  const phone = strip(composer.slice(phoneStart, phoneEnd))
+
+  assert.match(phone, new RegExp(`${ESC(ROW)} > \\[class\\$="_tools"\\]:not\\(\\[hidden\\]\\)`))
+  assert.match(phone, new RegExp(`${ESC(STD)}:not\\(\\[hidden\\]\\)`))
+  assert.doesNotMatch(phone, new RegExp(`${ESC(ROW)} > \\[class\\$="_tools"\\],`))
+  assert.doesNotMatch(phone, new RegExp(`${ESC(STD)}\\s*\\{`))
+
+  assert.match(phone, new RegExp(`${ESC(ROW)} > \\[class\\$="_trailing"\\] > \\[class\\$="_activity"\\]:empty\\s*\\{\\s*display: none !important;`))
+  assert.match(phone, new RegExp(`${ESC(ROW)} > \\[class\\$="_trailing"\\] > \\[class\\$="_activity"\\]\\s*\\{[^}]*order: 5 !important;`))
+  assert.match(phone, new RegExp(`${ESC(ROW)} > \\[class\\$="_trailing"\\] > \\[class\\$="_activityExpanded"\\]\\s*\\{[^}]*order: 1 !important;[^}]*flex: 1 1 auto !important;`))
+  assert.match(phone, new RegExp(`${ESC(ROOT)}:has\\(\\[class\\$="_activityExpanded"\\]\\) > \\[class\\$="_dock"\\]\\s*\\{\\s*display: none !important;`))
+  assert.match(phone, new RegExp(`${ESC(ROOT)}:has\\(\\[class\\$="_activityExpanded"\\]\\) > \\[class\\$="_card"\\] > \\[class\\$="_row"\\]::before\\s*\\{\\s*display: none !important;`))
+  assert.match(phone, new RegExp(`${ESC(ROOT)}:has\\(\\[class\\$="_activityExpanded"\\]\\) > \\[class\\$="_card"\\] > \\[class\\$="_row"\\] > \\[class\\$="_trailing"\\] > \\[class\\$="_primary"\\]\\s*\\{\\s*margin-left: 0 !important;`))
+})

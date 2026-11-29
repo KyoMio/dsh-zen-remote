@@ -154,6 +154,8 @@ test('installModelSheetExtras behavior: relocates extras, spares lone vision tog
     }
     if (sel === '[data-slot="conversation.composer.bar"]') return el.attrs['data-slot'] === 'conversation.composer.bar'
     if (sel.includes('[data-slot="conversation.input.right"] > *:not([data-mobile-nav]):not([data-slot-item])')) {
+      const parentClass = el.parentElement?.attrs.class ?? ''
+      const elClass = el.attrs.class ?? ''
       const parentSlot = el.parentElement?.attrs['data-slot']
       const grandSlot = el.parentElement?.parentElement?.attrs['data-slot']
       const inItem = 'data-slot-item' in (el.parentElement?.attrs ?? {})
@@ -161,7 +163,14 @@ test('installModelSheetExtras behavior: relocates extras, spares lone vision tog
       const isRightWrapped = inItem && grandSlot === 'conversation.input.right' && !('data-mobile-nav' in el.attrs)
       const isLeftDirect = parentSlot === 'conversation.input.left' && !('data-mobile-nav' in el.attrs) && !('data-slot-item' in el.attrs)
       const isLeftWrapped = inItem && grandSlot === 'conversation.input.left' && !('data-mobile-nav' in el.attrs)
-      return isRightDirect || isRightWrapped || isLeftDirect || isLeftWrapped
+      const isTrailingExtra =
+        parentClass.endsWith('_trailing') &&
+        !elClass.endsWith('_standardControls') &&
+        !elClass.endsWith('_activity') &&
+        !elClass.endsWith('_activityExpanded') &&
+        !elClass.endsWith('_primary') &&
+        !('data-mobile-nav' in el.attrs)
+      return isRightDirect || isRightWrapped || isLeftDirect || isLeftWrapped || isTrailingExtra
     }
     return false
   }
@@ -289,6 +298,18 @@ test('installModelSheetExtras behavior: relocates extras, spares lone vision tog
   moCallback()
   assert.equal(root.querySelector('[data-mobile-nav="composer-chips"]'), null)
   assert.equal(rightSlot.hasAttribute('data-zen-sheet-extras'), false)
+
+  // Voice activity wrappers (_activity and _activityExpanded) in _trailing must never be relocated
+  const trailing = new FakeNode('DIV', { class: 'abc_trailing' })
+  const activityIdle = new FakeNode('DIV', { class: 'abc_activity' })
+  const activityExpanded = new FakeNode('DIV', { class: 'abc_activityExpanded' })
+  trailing.appendChild(activityIdle)
+  trailing.appendChild(activityExpanded)
+  bar.appendChild(trailing)
+  moCallback()
+  assert.equal(activityIdle.parentElement, trailing)
+  assert.equal(activityExpanded.parentElement, trailing)
+  assert.equal(root.querySelector('[data-mobile-nav="composer-chips"]'), null)
 
   // Restore into original [data-slot-item] parents on unmount
   visionItem.appendChild(vision)

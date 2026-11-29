@@ -78,9 +78,9 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
        to a second row (real-device report, 2026-08-25). */
     flex-wrap: nowrap !important;
   }
-  ${ROW} > [class$="_tools"],
+  ${ROW} > [class$="_tools"]:not([hidden]),
   ${ROW} > [class$="_trailing"],
-  ${STD} {
+  ${STD}:not([hidden]) {
     display: contents !important;
   }
 
@@ -147,6 +147,22 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   ${STD} > [data-slot="conversation.input.right"] > [data-slot-item] > * {
     order: 5 !important;
   }
+  ${ROW} > [class$="_trailing"] > [class$="_activity"]:empty {
+    display: none !important;
+  }
+  ${ROW} > [class$="_trailing"] > [class$="_activity"] {
+    order: 5 !important;
+    flex: 0 0 auto !important;
+    display: flex !important;
+    align-items: center !important;
+  }
+  ${ROW} > [class$="_trailing"] > [class$="_activityExpanded"] {
+    order: 1 !important;
+    flex: 1 1 auto !important;
+    min-width: 0 !important;
+    display: flex !important;
+    align-items: center !important;
+  }
   /* ContextMeter. 0.1.7 moved it out of the row into ROOT's \`_dock\`, a
      line UNDER the card — on the phone that dropped the ring to the very
      bottom of the screen (user report, 2026-09-28). Lifted back beside send
@@ -207,6 +223,17 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     margin-left: auto !important;
   }
   ${ROOT}:has(> [class$="_dock"] button) > [class$="_card"] > [class$="_row"] > [class$="_trailing"] > [class$="_primary"] {
+    margin-left: 0 !important;
+  }
+  /* Expanded voice activity replaces the toolbar row; hide the lifted ring
+     and its spacer so the waveform stretches cleanly up to the primary button. */
+  ${ROOT}:has([class$="_activityExpanded"]) > [class$="_dock"] {
+    display: none !important;
+  }
+  ${ROOT}:has([class$="_activityExpanded"]) > [class$="_card"] > [class$="_row"]::before {
+    display: none !important;
+  }
+  ${ROOT}:has([class$="_activityExpanded"]) > [class$="_card"] > [class$="_row"] > [class$="_trailing"] > [class$="_primary"] {
     margin-left: 0 !important;
   }
 
