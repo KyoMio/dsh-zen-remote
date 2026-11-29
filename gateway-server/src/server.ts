@@ -15,6 +15,8 @@ import type {
 } from './http/auth.js';
 import { buildAccountRoutes } from './http/routes-account.js';
 import { buildNetworkRoutes } from './http/routes-networks.js';
+import { buildPairingOAuthRoutes } from './http/routes-pairing-oauth.js';
+import type { PairingOAuth } from './http/pairing-oauth.js';
 import { buildAdminRoutes } from './http/routes-admin.js';
 import { buildTopologyRoutes } from './http/routes-topology.js';
 import { createStaticHost } from './http/static-host.js';
@@ -82,6 +84,7 @@ export interface GatewayApiServerOptions {
   tls?: GatewayTlsBridge;
   /** T5 容器内热更新控制器（/admin/runtime 与 /admin/update* 使用） */
   update?: GatewayUpdateBridge;
+  pairingOAuth?: PairingOAuth;
 }
 
 /**
@@ -216,6 +219,7 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
       ...buildAuthRoutes(),
       ...buildAccountRoutes(),
       ...buildNetworkRoutes(),
+      ...(options.pairingOAuth !== undefined ? buildPairingOAuthRoutes(options.pairingOAuth) : []),
       ...buildAdminRoutes(),
       ...(options.topology !== undefined ? buildTopologyRoutes() : []),
     ],

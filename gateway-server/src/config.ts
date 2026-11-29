@@ -37,6 +37,7 @@ export interface GatewayConfig {
   trustedProxies?: string[];
   /** 单 IP 最大并发未认证 WS 连接数（env `ZR_GATEWAY_MAX_PRE_AUTH_PER_IP`），缺省用 hub 默认值 16 */
   maxPreAuthPerIp?: number;
+  pairingOAuthEnabled?: boolean;
 }
 
 type Env = Record<string, string | undefined>;
@@ -99,5 +100,6 @@ export function resolveGatewayConfig(env: Env = process.env, cwd: string = proce
     autoUpdateEnabled: autoUpdateRaw !== 'false' && autoUpdateRaw !== '0',
     ...(trustedProxies !== undefined ? { trustedProxies } : {}),
     ...(maxPreAuthPerIp !== undefined ? { maxPreAuthPerIp } : {}),
+    ...(env['ZR_GATEWAY_PAIRING_OAUTH'] === '1' || env['ZR_GATEWAY_PAIRING_OAUTH'] === 'true' ? { pairingOAuthEnabled: true } : {}),
   };
 }

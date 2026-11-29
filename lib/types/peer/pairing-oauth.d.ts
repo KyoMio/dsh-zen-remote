@@ -1,0 +1,48 @@
+export declare class PairingError extends Error {
+    readonly code: string;
+    readonly status: number;
+    constructor(code: string, status?: number);
+}
+interface Flow {
+    gateway: URL;
+    abort: AbortController;
+    deadline: number;
+    state: 'pending' | 'ready' | 'denied' | 'expired' | 'canceled' | 'failed';
+    timer?: ReturnType<typeof setTimeout>;
+    requestId?: string;
+    deviceCode?: string;
+    token?: string;
+}
+export interface PairingNetwork {
+    id: string;
+    name: string;
+    admissionMode: 'key' | 'manual' | 'both';
+}
+export declare function parsePairingGateway(value: unknown): URL;
+export declare class PairingOAuthClient {
+    #private;
+    private readonly fetchImpl;
+    constructor(fetchImpl?: typeof fetch);
+    start(input: {
+        gateway: unknown;
+        deviceName: string;
+        mode: 'browser' | 'device';
+    }): Promise<{
+        authorizationUrl: string;
+        userCode?: string;
+        expiresAt: number;
+    }>;
+    status(): {
+        state: Flow['state'] | 'idle';
+        expiresAt: number | null;
+    };
+    networks(): Promise<PairingNetwork[]>;
+    create(name: string): Promise<PairingNetwork>;
+    permit(networkId: string, publicKey: string): Promise<{
+        gateway: URL;
+        permit: string;
+    }>;
+    cancel(): Promise<void>;
+}
+export {};
+//# sourceMappingURL=pairing-oauth.d.ts.map

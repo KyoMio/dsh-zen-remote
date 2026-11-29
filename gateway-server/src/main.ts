@@ -14,6 +14,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { resolveGatewayConfig } from './config.js';
 import type { GatewayConfig } from './config.js';
+import { PairingOAuth } from './http/pairing-oauth.js';
 import { loadOrCreateMasterKey } from './master-key.js';
 import { createApiRequestHandler } from './server.js';
 import type { GatewayTlsBridge } from './server.js';
@@ -149,9 +150,13 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
     });
     let onUpdateRestart: (() => void) | null = options.onUpdateRestart ?? null;
 
+    const pairingOAuth = config.pairingOAuthEnabled === true
+      ? new PairingOAuth(async (sessionHash, now) => (await store.getSessionUser(sessionHash, now))?.id ?? null)
+      : undefined;
     const hub = new PeerWsHub({
       store,
       masterKey,
+      pairingOAuth,
       stunPorts: () => udpPorts,
       getLatestKnownPluginVersion: () => updateManager.getLatestPluginVersion(),
       ...(config.trustedProxies !== undefined ? { trustedProxies: config.trustedProxies } : {}),
@@ -188,6 +193,7 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
     const requestHandler = createApiRequestHandler({
       store,
       masterKey,
+      pairingOAuth,
       publicUrl: config.publicUrl,
       // GC-6a：只读运行态元信息（/admin/runtime 展示与安全告警）。UDP 两口取实际
       // 绑定值（bind 已完成）；HTTP listenPort 用配置值（port=0 内核分配时实际

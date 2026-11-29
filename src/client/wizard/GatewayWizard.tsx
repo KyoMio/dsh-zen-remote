@@ -101,6 +101,7 @@ import {
 } from '../../client-data/wizard.ts'
 import { NS } from '../locales.ts'
 import { copyTextToClipboard } from '../clipboard.ts'
+import { PeerOAuthPairing } from './PeerOAuthPairing.tsx'
 import { MigrateCard } from './cards/MigrateCard.tsx'
 import { PortForwardCard } from './cards/PortForwardCard.tsx'
 import { ProxyCard } from './cards/ProxyCard.tsx'
@@ -352,7 +353,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [probedRole, setProbedRole] = useState<'host' | 'client' | 'peer' | null>(null)
   const [peerView, setPeerView] = useState<PeerStatusView | undefined>()
   const [peerLoading, setPeerLoading] = useState(false)
-  const [peerJoinMode, setPeerJoinMode] = useState<'invite' | 'gateway'>('invite')
+  const [peerJoinMode, setPeerJoinMode] = useState<'invite' | 'gateway' | 'oauth'>('invite')
   const [peerInvite, setPeerInvite] = useState('')
   const [peerGatewayUrl, setPeerGatewayUrl] = useState('')
   const [peerGatewayEmail, setPeerGatewayEmail] = useState('')
@@ -510,6 +511,23 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- stable setters only
   }, [modalOpen])
 
+  const preparePeerRole = async (): Promise<void> => {
+    const trimmedName = hostName.trim()
+    const currentRowName = typeof config.rowValue('serverName') === 'string' ? (config.rowValue('serverName') as string).trim() : ''
+    if (!effectivePeer) {
+      await props.saveRowFields({ role: 'peer', ...(trimmedName !== '' ? { serverName: trimmedName } : {}) })
+      for (let i = 0; i < 10; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 350))
+        try {
+          const probe = await fetch(CLIENT_PEER_STATUS_ROUTE)
+          if (probe.ok) break
+        } catch {}
+      }
+    } else if (trimmedName !== '' && trimmedName !== currentRowName) {
+      await props.saveRowFields({ serverName: trimmedName })
+    }
+  }
+
   const runPeerJoin = async (): Promise<void> => {
     setFormError(null)
     setPeerFail(null)
@@ -534,34 +552,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
     setPeerBusy(true)
     const wasEffectivePeer = effectivePeer
-    const trimmedName = hostName.trim()
-    const currentRowName = typeof config.rowValue('serverName') === 'string' ? (config.rowValue('serverName') as string).trim() : ''
     try {
-      if (!wasEffectivePeer) {
-        try {
-          await props.saveRowFields({
-            role: 'peer',
-            ...(trimmedName !== '' ? { serverName: trimmedName } : {}),
-          })
-          // PG-9-fix: poll the peer status route until the reloaded row
-          // serves it (the route answers 404/503 while the row restarts) —
-          // a fixed wait either sends the join too early (503
-          // peer-unavailable) or stalls the fast path.
-          for (let i = 0; i < 10; i++) {
-            await new Promise((resolve) => setTimeout(resolve, 350))
-            try {
-              const probe = await fetch(CLIENT_PEER_STATUS_ROUTE)
-              if (probe.ok) break
-            } catch {}
-          }
-        } catch {
-        }
-      } else if (trimmedName !== '' && trimmedName !== currentRowName) {
-        try {
-          await props.saveRowFields({ serverName: trimmedName })
-        } catch {
-        }
-      }
+      try { await preparePeerRole() } catch {}
       const payload = peerAdvActive
         ? {
             mode: 'advanced',
@@ -2540,9 +2532,29 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           >
                             {t('wizard.peer.modeGateway')}
                           </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={peerJoinMode === 'oauth'}
+                            className="zr-wizard-targetTab"
+                            data-selected={peerJoinMode === 'oauth'}
+                            disabled={peerBusy}
+                            onClick={() => {
+                              setPeerJoinMode('oauth')
+                              setPeerFail(null)
+                              setPeerGatewayPassword('')
+                            }}
+                          >
+                            {t('wizard.peer.modeOAuth')}
+                          </button>
                         </div>
 
-                        {peerJoinMode === 'invite' ? (
+                        {peerJoinMode === 'oauth' ? (
+                          <PeerOAuthPairing prepare={preparePeerRole} onOnline={() => {
+                            void loadPeerStatus()
+                            setStep('verify')
+                          }} />
+                        ) : peerJoinMode === 'invite' ? (
                           <>
                             <div className="zr-wizard-field">
                               <label className="zr-wizard-label" htmlFor="zr-wizard-peer-invite">{t('wizard.peer.inviteUri')}</label>
@@ -2851,7 +2863,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                     >
                       {t('wizard.modal.saveAndNext')}
                     </button>
-                  ) : wizardRole === 'peer' ? (
+                  ) : wizardRole === 'peer' ? (peerJoinMode === 'oauth' ? null : (
                     <button
                       type="button"
                       className="zr-wizard-btn zr-wizard-btnPrimary"
@@ -2867,7 +2879,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                     >
                       {peerBusy ? t('wizard.peer.joining') : peerJoinMode === 'gateway' ? t('wizard.peer.requestJoin') : t('wizard.peer.join')}
                     </button>
-                  ) : (
+                  )) : (
                     <div className="zr-wizard-row">
                       {roleSnapshot.deviceToken.configured ? (
                         <button type="button" className="zr-wizard-btn" disabled={clientClaimBusy} onClick={() => setStep('verify')}>

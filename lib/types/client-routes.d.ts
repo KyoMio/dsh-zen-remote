@@ -57,6 +57,7 @@ export declare const CLIENT_PEER_TOGGLE_MOUNT_ROUTE = "/_dsh/zen-remote/client/p
 export declare const CLIENT_PEER_TRUST_ROUTE = "/_dsh/zen-remote/client/peer/trust";
 export declare const CLIENT_PEER_REPROBE_ROUTE = "/_dsh/zen-remote/client/peer/reprobe";
 export declare const CLIENT_PEER_DISMISS_REVOKED_ROUTE = "/_dsh/zen-remote/client/peer/dismiss-revoked";
+export declare const CLIENT_PEER_PAIRING_ROUTE = "/_dsh/zen-remote/client/peer/pairing";
 export declare const CLIENT_HTTP_ROUTE_PREFIX = "/_dsh/zen-remote/client/http/";
 export type FetchLike = (url: string | URL, init?: RequestInit) => Promise<Response>;
 export interface ClientHandlerOptions {

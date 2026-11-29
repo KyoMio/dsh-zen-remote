@@ -55,6 +55,7 @@ export const CLIENT_DEBUG_REPORT_ROUTE = '/_dsh/zen-remote/client/debug-report'
 
 export const CLIENT_PEER_STATUS_ROUTE = '/_dsh/zen-remote/client/peer/status'
 export const CLIENT_PEER_JOIN_ROUTE = '/_dsh/zen-remote/client/peer/join'
+export const CLIENT_PEER_PAIRING_ROUTE = '/_dsh/zen-remote/client/peer/pairing'
 export const CLIENT_PEER_LEAVE_ROUTE = '/_dsh/zen-remote/client/peer/leave'
 export const CLIENT_PEER_TOGGLE_MOUNT_ROUTE = '/_dsh/zen-remote/client/peer/toggle-mount'
 export const CLIENT_PEER_TRUST_ROUTE = '/_dsh/zen-remote/client/peer/trust'

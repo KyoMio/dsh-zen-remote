@@ -1072,12 +1072,15 @@ export class SqliteStore implements GatewayStore {
         : toNum(network.max_peers);
       const inviteUsable = Date.now() < Date.parse(str(network.join_key_expires_at)) && toNum(network.join_key_uses) < toNum(network.join_key_max_uses);
       const inviteMatched = input.joinKeyMatched && input.verifiedJoinKeyEnc === str(network.join_key_enc);
+      const pairing = input.pairingOwnerId !== undefined;
+      if (pairing && (input.pairingOwnerId !== str(network.owner_id) || decisionExisting?.status === 'revoked' ||
+          (decisionExisting !== null && decisionExisting.publicKeyHex !== input.publicKeyHex))) return null;
       const decision = decideJoinAttempt({
         admissionMode: str(network.admission_mode) as AdmissionMode,
         maxPeers: effectiveMax,
         existing: decisionExisting,
         incomingPublicKeyHex: input.publicKeyHex,
-        joinKeyMatched: inviteMatched && inviteUsable,
+        joinKeyMatched: pairing || (inviteMatched && inviteUsable),
         capacityUsed,
         isReconnect: input.isReconnect,
       });
@@ -1093,7 +1096,7 @@ export class SqliteStore implements GatewayStore {
         throw new StoreError('limit-reached', `network ${input.networkId} is at max peers (${effectiveMax})`);
       }
       if (decision === 'keep' && existing !== undefined) return mapMemberRow(existing);
-      if (decision === 'authorize') {
+      if (decision === 'authorize' && !pairing) {
         this.db.prepare('UPDATE networks SET join_key_uses = join_key_uses + 1 WHERE id = ?').run(input.networkId);
       }
       if (decision === 'mismatch' && existing !== undefined) {

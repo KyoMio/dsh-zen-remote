@@ -120,12 +120,16 @@ export interface PeerOfflineRecord {
     name: string;
 }
 export interface PeerEngine {
-    joinNetwork(inviteUri: string): Promise<{
+    joinNetwork(inviteUri: string, joinPermit?: string): Promise<{
         ok: true;
     } | {
         ok: false;
         code: string;
     }>;
+    pairingIdentity(): {
+        publicKeyHex: string;
+        deviceName: string;
+    };
     resumeFromState(): boolean;
     leaveNetwork(): Promise<PeerEngineLeaveResult>;
     dismissRevokedNotice(): void;

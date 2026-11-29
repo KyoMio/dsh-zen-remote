@@ -21,6 +21,7 @@ import { randomBytes } from 'node:crypto';
 import type { Server as HttpServer, IncomingMessage } from 'node:http';
 import { isIP } from 'node:net';
 import type { Duplex } from 'node:stream';
+import type { PairingOAuth } from '../http/pairing-oauth.js';
 
 import { WebSocketServer } from 'ws';
 import type { RawData, WebSocket } from 'ws';
@@ -135,6 +136,7 @@ type PeerReportPath = (typeof PATH_REPORT_PATHS)[number];
 
 export interface PeerWsHubOptions {
   store: GatewayStore;
+  pairingOAuth?: PairingOAuth;
   /** 秘密加密主密钥：入网时解密 joinKey 验证口令证明 */
   masterKey: Buffer;
   /** SSE 速率跳动推送间隔；缺省 3000ms，传 null 关闭 */
@@ -330,6 +332,7 @@ function resolvePreAuthClientIp(
 export class PeerWsHub {
   readonly limiter: PeerRateLimiter;
   private readonly store: GatewayStore;
+  private readonly pairingOAuth: PairingOAuth | undefined;
   private readonly masterKey: Buffer;
   private readonly timestampWindowMs: number;
   private pingIntervalMs: number;
@@ -428,6 +431,7 @@ export class PeerWsHub {
 
   constructor(options: PeerWsHubOptions) {
     this.store = options.store;
+    this.pairingOAuth = options.pairingOAuth;
     this.masterKey = options.masterKey;
     this.timestampWindowMs = options.timestampWindowMs ?? TIMESTAMP_WINDOW_MS;
     const pingIntervalMs = options.pingIntervalMs ?? DEFAULT_WS_PING_INTERVAL_MS;
@@ -1145,6 +1149,21 @@ export class PeerWsHub {
     const memberEpoch = this.memberEpochs.get(connKey(networkId, nodeId)) ?? 0;
     let member: MemberRecord | null;
     try {
+      let pairingOwnerId: string | undefined;
+      if (message['joinPermit'] !== undefined) {
+        if (typeof message['joinPermit'] !== 'string' || proof !== undefined || isReconnect || this.pairingOAuth === undefined) {
+          deny(ws, 'pairing permit rejected');
+          return null;
+        }
+        const ownerId = await this.pairingOAuth.consumePermit(message['joinPermit'], { networkId, publicKeyHex });
+        if (isAborted()) return null;
+        if (ownerId !== network.ownerId || !this.admissionCurrent(ws, network.ownerId, epoch) ||
+            (this.memberEpochs.get(connKey(networkId, nodeId)) ?? 0) !== memberEpoch) {
+          deny(ws, 'pairing permit rejected');
+          return null;
+        }
+        pairingOwnerId = ownerId;
+      }
       member = await this.store.upsertMemberJoinAttempt({
         networkId,
         nodeId,
@@ -1152,6 +1171,7 @@ export class PeerWsHub {
         publicKeyHex,
         joinKeyMatched,
         verifiedJoinKeyEnc: joinKeyMatched ? network.joinKeyEnc : undefined,
+        pairingOwnerId,
         isReconnect,
         maxPeersCap,
       });
@@ -1171,7 +1191,7 @@ export class PeerWsHub {
     }
     if (isAborted()) return null;
     if (member === null) {
-      deny(ws, 'join key rejected');
+      deny(ws, message['joinPermit'] === undefined ? 'join key rejected' : 'pairing permit rejected');
       return null;
     }
 

@@ -164,7 +164,8 @@ export interface PeerOfflineRecord {
 }
 
 export interface PeerEngine {
-  joinNetwork(inviteUri: string): Promise<{ ok: true } | { ok: false; code: string }>
+  joinNetwork(inviteUri: string, joinPermit?: string): Promise<{ ok: true } | { ok: false; code: string }>
+  pairingIdentity(): { publicKeyHex: string; deviceName: string }
   resumeFromState(): boolean
   leaveNetwork(): Promise<PeerEngineLeaveResult>
   dismissRevokedNotice(): void
@@ -403,6 +404,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
 
   let stopped = false
   let networkId: string | null = null
+  let pendingJoinPermit: string | undefined
   let gatewayState: PeerGatewayState = 'unconfigured'
   let deniedReason: string | null = null
   let maxPeers: number | null = null
@@ -867,12 +869,14 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         ...(net.joinKey !== undefined
           ? { joinKeyProofHex: computeJoinKeyProof({ joinKey: net.joinKey, challengeHex, networkId: net.networkId, nodeId: identity.nodeId }) }
           : {}),
+        ...(pendingJoinPermit !== undefined ? { joinPermit: pendingJoinPermit } : {}),
       })
       return
     }
     if (type === 'welcome') {
       const status = message['status']
       if (status !== 'authorized' && status !== 'pending' && status !== 'mismatch' && status !== 'paused') return
+      pendingJoinPermit = undefined
       if (wsClosedAfterOpen) {
         wsClosedAfterOpen = false
         selfWsReanchorEpoch += 1
@@ -1654,6 +1658,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   }
 
   const resetActiveSession = (): void => {
+    pendingJoinPermit = undefined
     clearAuthDeadline()
     for (const member of [...members.values()]) {
       unmountPeer(member, false)
@@ -1713,13 +1718,19 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   }
 
   return {
-    async joinNetwork(invite) {
+    pairingIdentity: () => ({
+      publicKeyHex: identity.publicKeyHex, deviceName: options.serverName().trim() || osHostname().trim() || identity.nodeId,
+    }),
+
+    async joinNetwork(invite, joinPermit) {
       if (stopped) return { ok: false, code: 'stopped' }
       const parsed = parseInviteUri(invite)
       if (parsed === null) return { ok: false, code: 'invalid-invite' }
+      if (joinPermit !== undefined && (parsed.joinKey !== undefined || !/^[A-Za-z0-9_-]{43}$/.test(joinPermit))) return { ok: false, code: 'invalid-permit' }
       const existing = readPeerNetwork(stateFile)
       const sameNet = existing?.networkId === parsed.networkId
       resetActiveSession()
+      pendingJoinPermit = joinPermit
       writePeerRevokedNotice(stateFile, undefined)
       writePeerNetwork(stateFile, {
         inviteUri: invite,

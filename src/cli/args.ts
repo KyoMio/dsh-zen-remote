@@ -72,6 +72,7 @@ export interface CliOptions {
   /** `--invite <uri>` — the `zr-net(s)://` invite link of the virtual
    * network a peer node joins. */
   invite?: string
+  oauthDevice?: boolean
   all: boolean
   /** Unrecognized `--flags`, collected instead of crashing — the command
    * layer decides whether to warn. */
@@ -113,12 +114,13 @@ const VALUE_OPTIONS: Readonly<Record<string, 'lang' | 'socket' | 'wait' | 'role'
 }
 
 /** Boolean switches. `-y` is the only short alias (the one SPEC names). */
-const BOOLEAN_OPTIONS: Readonly<Record<string, 'json' | 'yes' | 'noWait' | 'all'>> = {
+const BOOLEAN_OPTIONS: Readonly<Record<string, 'json' | 'yes' | 'noWait' | 'all' | 'oauthDevice'>> = {
   '--json': 'json',
   '--yes': 'yes',
   '-y': 'yes',
   '--no-wait': 'noWait',
   '--all': 'all',
+  '--oauth-device': 'oauthDevice',
 }
 
 const KNOWN_ROLES = new Set(['host', 'client', 'peer'])
@@ -184,6 +186,7 @@ function setBooleanFlag(field: (typeof BOOLEAN_OPTIONS)[string], options: CliOpt
     case 'yes': options.yes = true; return
     case 'noWait': options.noWait = true; return
     case 'all': options.all = true; return
+    case 'oauthDevice': options.oauthDevice = true; return
   }
 }
 

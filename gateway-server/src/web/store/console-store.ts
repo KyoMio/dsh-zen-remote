@@ -1400,6 +1400,16 @@ export class ConsoleClient {
     return unwrapEnvelope(payload, res.status) as T;
   }
 
+  async pairingConsent(input: { flow: 'browser' | 'device'; id: string }): Promise<{
+    account: { id: string; email: string }; deviceName: string; scopes: string[];
+  }> {
+    return this.request('POST', '/api/v1/oauth/consent', input);
+  }
+
+  async pairingDecision(input: { flow: 'browser' | 'device'; id: string; account_id: string; allow: boolean }): Promise<{ redirect_uri: string | null }> {
+    return this.request('POST', '/api/v1/oauth/decision', input);
+  }
+
   async fetchMe(): Promise<MeResult> {
     return this.request<MeResult>('GET', '/api/v1/auth/me');
   }

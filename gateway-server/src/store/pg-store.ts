@@ -1188,12 +1188,15 @@ export class PgStore implements GatewayStore {
         : toNum(networkRow.max_peers);
       const inviteUsable = Date.now() < Date.parse(toIso(networkRow.join_key_expires_at)) && toNum(networkRow.join_key_uses) < toNum(networkRow.join_key_max_uses);
       const inviteMatched = input.joinKeyMatched && input.verifiedJoinKeyEnc === str(networkRow.join_key_enc);
+      const pairing = input.pairingOwnerId !== undefined;
+      if (pairing && (input.pairingOwnerId !== str(networkRow.owner_id) || decisionExisting?.status === 'revoked' ||
+          (decisionExisting !== null && decisionExisting.publicKeyHex !== input.publicKeyHex))) return null;
       const decision = decideJoinAttempt({
         admissionMode: str(networkRow.admission_mode) as AdmissionMode,
         maxPeers: effectiveMax,
         existing: decisionExisting,
         incomingPublicKeyHex: input.publicKeyHex,
-        joinKeyMatched: inviteMatched && inviteUsable,
+        joinKeyMatched: pairing || (inviteMatched && inviteUsable),
         capacityUsed,
         isReconnect: input.isReconnect,
       });
@@ -1210,7 +1213,7 @@ export class PgStore implements GatewayStore {
         throw new StoreError('limit-reached', `network ${input.networkId} is at max peers (${effectiveMax})`);
       }
       if (decision === 'keep' && existingRow !== null) return mapMemberRow(existingRow);
-      if (decision === 'authorize') {
+      if (decision === 'authorize' && !pairing) {
         await tx('UPDATE networks SET join_key_uses = join_key_uses + 1 WHERE id = $1', [input.networkId]);
       }
       if (decision === 'mismatch' && existingRow !== null) {

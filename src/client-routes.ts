@@ -22,6 +22,7 @@ import {
 } from './peer/crypto.js'
 import type { PeerEngine, PeerEngineStatus } from './peer/engine.js'
 import type { PeerMemberPath, PeerMemberState } from './peer/engine.js'
+import { PairingError, PairingOAuthClient } from './peer/pairing-oauth.js'
 import { responseJson, sameOriginPost } from './http.js'
 import type { BridgeStatus } from './plugin-bridge.js'
 import { RELAY_HTTP_ROUTES } from './relay-access.js'
@@ -98,6 +99,7 @@ export const CLIENT_PEER_TRUST_ROUTE = `${CLIENT_PEER_PREFIX}/trust`
 export const CLIENT_PEER_REPROBE_ROUTE = `${CLIENT_PEER_PREFIX}/reprobe`
 
 export const CLIENT_PEER_DISMISS_REVOKED_ROUTE = `${CLIENT_PEER_PREFIX}/dismiss-revoked`
+export const CLIENT_PEER_PAIRING_ROUTE = `${CLIENT_PEER_PREFIX}/pairing`
 
 /** Longest `sessionId` the current-session route accepts (T62): real ids —
  * a local `session-<uuid>` or a `zr~<serverId>~<id>` virtual id — are far
@@ -706,6 +708,7 @@ function synthesizeGatewayInvite(
 export function createClientHandler(options: ClientHandlerOptions): ClientHandler {
   const fetchImpl: FetchLike = options.fetchImpl ?? ((url, init) => fetch(url, init))
   const selectionCache = new Map<string, GatewaySelectionEntry>()
+  const pairing = new PairingOAuthClient((url, init) => fetchImpl(String(url), init))
   const resolveLang = (): 'zh' | 'en' => {
     const value = typeof options.lang === 'function' ? options.lang() : options.lang
     return value === 'en' ? 'en' : 'zh'
@@ -1302,6 +1305,39 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           responseJson(res, 200, peerStatusBodyOf(engine, options))
           return
         }
+        if (route === CLIENT_PEER_PAIRING_ROUTE) {
+          if (method !== 'POST') {
+            res.setHeader('Allow', 'POST')
+            throw new ClientRouteError(405, 'method-not-allowed', 'Use POST')
+          }
+          if (!sameOriginPost(req)) throw new ClientRouteError(403, 'origin-rejected', 'The request must originate from this DSH Web application')
+          const body = await readJsonBody(req)
+          if (body.action === 'start') {
+            if (body.mode !== 'browser' && body.mode !== 'device') throw new PairingError('invalid-mode')
+            responseJson(res, 200, { ok: true, ...await pairing.start({
+              gateway: body.gateway, deviceName: engine.pairingIdentity().deviceName, mode: body.mode,
+            }) })
+          } else if (body.action === 'status') {
+            responseJson(res, 200, { ok: true, ...pairing.status() })
+          } else if (body.action === 'networks') {
+            responseJson(res, 200, { ok: true, networks: await pairing.networks() })
+          } else if (body.action === 'create' && typeof body.name === 'string') {
+            responseJson(res, 200, { ok: true, network: await pairing.create(body.name) })
+          } else if (body.action === 'join' && typeof body.networkId === 'string') {
+            const { gateway, permit } = await pairing.permit(body.networkId, engine.pairingIdentity().publicKeyHex)
+            const tls = gateway.protocol === 'https:'
+            const invite = buildKeylessInviteUri({
+              rawHost: gateway.hostname, hostname: gateway.hostname,
+              port: gateway.port === '' ? (tls ? 443 : 80) : Number(gateway.port), tls, networkId: body.networkId,
+            })
+            const result = await engine.joinNetwork(invite, permit)
+            responseJson(res, result.ok ? 200 : 400, result)
+          } else if (body.action === 'cancel') {
+            await pairing.cancel()
+            responseJson(res, 200, { ok: true })
+          } else throw new PairingError('invalid-action')
+          return
+        }
         if (
           route === CLIENT_PEER_JOIN_ROUTE
           || route === CLIENT_PEER_LEAVE_ROUTE
@@ -1653,6 +1689,10 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
       // fragments) never reaches the browser (T16-fix).
       if (error instanceof ClientRouteError) {
         responseJson(res, error.status, { ok: false, error: { code: error.code, message: error.message } })
+        return
+      }
+      if (error instanceof PairingError) {
+        responseJson(res, error.status, { ok: false, error: { code: error.code } })
         return
       }
       responseJson(res, 500, { ok: false, error: { code: 'internal' } })
