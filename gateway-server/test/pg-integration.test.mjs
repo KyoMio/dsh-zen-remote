@@ -32,6 +32,7 @@ import { StoreError, SETTINGS_KEYS } from '../dist/store/types.js';
 import { encryptSecret, hashPassword } from '../dist/master-key.js';
 import { resolveGatewayConfig } from '../dist/config.js';
 import { startGateway } from '../dist/main.js';
+import { exerciseRelayLedger } from './helpers/relay-ledger.mjs';
 
 const urlDirectEnv = process.env.ZR_TEST_PG_URL;
 const urlFileEnv = process.env.ZR_TEST_PG_URL_FILE;
@@ -225,6 +226,10 @@ function runTestChild(mode, schema, deadlineMs) {
     canarySchema = await createOwnedSchema(rawUrl);
     await seedCanarySchema(rawUrl, canarySchema);
     store = await PgStore.connect(databaseUrlFor(ownedSchema, 'zr_pc06_test_main'));
+  });
+
+  test('relay ledger serializes shared owner grants and idempotent settlement across connections', async () => {
+    await exerciseRelayLedger(store);
   });
 
   after(async () => {

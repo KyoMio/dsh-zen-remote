@@ -1,0 +1,51 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { TENANT_HASH } from './fixtures.mjs';
+
+export async function exerciseRelayLedger(store) {
+  const id = randomUUID();
+  const group = await store.createUserGroup({
+    code: `cap${id.slice(0, 8)}`, name: 'Relay ledger test',
+    maxNetworks: 3, maxPeersPerNetwork: 8, relayRateKbps: 128, monthlyRelayQuotaBytes: 1000,
+  });
+  const owner = await store.createUser({ email: `${id}@example.com`, role: 'user', passwordHash: TENANT_HASH, groupId: group.id });
+    const makeNetwork = (name) => store.createNetwork({
+      ownerId: owner.id, name, admissionMode: 'key', joinKeyEnc: 'encrypted', maxPeers: 8,
+    });
+    const [a, b] = await Promise.all([makeNetwork('Network A'), makeNetwork('Network B')]);
+    const january = '2030-01';
+    const february = '2030-02';
+    const janEnd = Date.parse('2030-02-01T00:00:00.000Z');
+    const now = janEnd - 1000;
+    const grant = (relayId, networkId, bytes = 600, at = now, leaseId = randomUUID()) =>
+      store.reserveRelayLease({ leaseId, relayId, networkId, bytes }, at);
+    const [edge, main] = await Promise.all([grant('edge-a', a.id), grant('primary', b.id)]);
+    assert.equal(edge.bytes + main.bytes, 1000);
+    assert.equal(edge.expiresAt, janEnd);
+    assert.deepEqual(await grant('edge-a', a.id, 600, now, edge.leaseId), edge);
+    assert.equal(await grant('edge-b', b.id, 1), null);
+    assert.deepEqual(await store.getRelayLedgerTotals(owner.id, january), { dataBytes: 0, controlBytes: 0, reservedBytes: 1000 });
+
+    const batch = { relayId: 'edge-a', bootId: id, sequence: 1, leaseId: edge.leaseId, dataBytes: 200, controlBytes: 15, final: false };
+    const accept = (payload) => store.settleRelayBatch(payload);
+    assert.deepEqual(await Promise.all([accept(batch), accept(batch)]), [batch, batch]);
+    await assert.rejects(accept({ ...batch, controlBytes: 16 }), { code: 'relay-ledger-conflict' });
+    await assert.rejects(accept({ ...batch, relayId: 'edge-b' }), { code: 'relay-ledger-conflict' });
+    await assert.rejects(accept({ ...batch, sequence: 2, dataBytes: edge.bytes }), { code: 'relay-ledger-conflict' });
+    assert.equal(await grant('edge-b', b.id, 1), null);
+    const controls = await grant('edge-b', b.id, 0);
+    await accept({ ...batch, relayId: 'edge-b', leaseId: controls.leaseId, dataBytes: 0, controlBytes: 5, final: true });
+
+    const next = await grant('edge-c', a.id, 1000, janEnd);
+    assert.equal(next.bytes, 1000);
+    assert.deepEqual(await store.getRelayLedgerTotals(owner.id, february), { dataBytes: 0, controlBytes: 0, reservedBytes: 1000 });
+    assert.deepEqual(await store.getRelayLedgerTotals(owner.id, january), { dataBytes: 200, controlBytes: 20, reservedBytes: 800 });
+
+    const replayAfterRestart = { ...batch, sequence: 2, dataBytes: 50, controlBytes: 0, final: true };
+    assert.deepEqual(await accept(replayAfterRestart), replayAfterRestart);
+    assert.deepEqual(await accept(replayAfterRestart), replayAfterRestart);
+    await assert.rejects(accept({ ...batch, sequence: 3, dataBytes: 1 }), { code: 'relay-ledger-conflict' });
+    assert.equal(await store.getMonthlyRelayUsage(owner.id, january), 250);
+    assert.deepEqual(await store.getRelayLedgerTotals(owner.id, january), { dataBytes: 250, controlBytes: 20, reservedBytes: main.bytes });
+    assert.equal((await grant('edge-b', b.id, 1000)).bytes, edge.bytes - 250);
+}

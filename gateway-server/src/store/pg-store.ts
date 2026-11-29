@@ -5,6 +5,10 @@ import { createHash, randomBytes } from 'node:crypto';
 
 import { generatePassword, hashPassword } from '../master-key.js';
 import {
+  RELAY_LEDGER_SCHEMA, balanceForLease, checkLeaseRequest, checkUsageBatch, outstandingAfterBatch,
+  readAcknowledgement, readLease, relayLeaseWindow,
+} from './relay-ledger.js';
+import {
   BASE_SETTINGS_KEYS,
   DEFAULT_EXTENDED_SETTINGS,
   DEFAULT_GROUP_CODE,
@@ -46,6 +50,10 @@ import type {
   NatType,
   NetworkPatch,
   NetworkRecord,
+  RelayLease,
+  RelayLeaseRequest,
+  RelayLedgerTotals,
+  RelayUsageBatch,
   SessionIssued,
   SettingsPatch,
   SystemSettings,
@@ -134,6 +142,7 @@ const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
     relay_bytes BIGINT NOT NULL DEFAULT 0,
     PRIMARY KEY (user_id, year_month)
   )`,
+  ...RELAY_LEDGER_SCHEMA,
   `CREATE TABLE IF NOT EXISTS email_otps (
     id TEXT PRIMARY KEY,
     email TEXT NOT NULL,
@@ -949,6 +958,83 @@ export class PgStore implements GatewayStore {
       yearMonth,
     ]);
     return rows.length > 0 ? toNum((rows[0] as Row).relay_bytes) : 0;
+  }
+
+  async reserveRelayLease(input: RelayLeaseRequest, nowMs = Date.now()): Promise<RelayLease | null> {
+    checkLeaseRequest(input);
+    return this.inTransaction(async (tx) => {
+      const findLease = async () => (await tx('SELECT * FROM relay_byte_leases WHERE lease_id = $1', [input.leaseId])).rows[0];
+      const existing = await findLease();
+      if (existing !== undefined) return readLease(input, existing);
+      const network = (await tx('SELECT owner_id FROM networks WHERE id = $1', [input.networkId])).rows[0];
+      if (network === undefined) throw new StoreError('network-not-found');
+      const ownerId = str(network.owner_id);
+      const row = (await tx('SELECT * FROM users WHERE id = $1', [ownerId])).rows[0];
+      if (row === undefined) throw new StoreError('user-not-found');
+      const user = mapUserRow(row);
+      if (!user.active) return null;
+      const { group, isExpiredFallback } = await this.resolveEffectiveGroupOn(tx, user.groupId, user.groupExpiresAt, nowMs);
+      const { yearMonth, expiresAt } = relayLeaseWindow(nowMs, isExpiredFallback ? null : user.groupExpiresAt);
+      await tx('INSERT INTO monthly_relay_usage (user_id, year_month) VALUES ($1, $2) ON CONFLICT DO NOTHING', [ownerId, yearMonth]);
+      const usage = (await tx('SELECT relay_bytes FROM monthly_relay_usage WHERE user_id = $1 AND year_month = $2 FOR UPDATE',
+        [ownerId, yearMonth])).rows[0];
+      const concurrentlyIssued = await findLease();
+      if (concurrentlyIssued !== undefined) return readLease(input, concurrentlyIssued);
+      const reserved = (await tx('SELECT COALESCE(SUM(outstanding_bytes), 0) AS bytes FROM relay_byte_leases WHERE owner_id = $1 AND year_month = $2',
+        [ownerId, yearMonth])).rows[0];
+      const granted = balanceForLease(input, user.role === 'admin' ? null : group.monthlyRelayQuotaBytes,
+        Number(usage?.relay_bytes ?? 0), Number(reserved?.bytes ?? 0));
+      if (granted === null) return null;
+      const inserted = await tx(`INSERT INTO relay_byte_leases
+        (lease_id, relay_id, network_id, owner_id, year_month, requested_bytes, granted_bytes, outstanding_bytes, expires_at_ms)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8) ON CONFLICT (lease_id) DO NOTHING RETURNING lease_id`,
+        [input.leaseId, input.relayId, input.networkId, ownerId, yearMonth, input.bytes, granted, expiresAt]);
+      if (inserted.rows.length === 0) {
+        const winner = await findLease();
+        if (winner === undefined) throw new StoreError('relay-ledger-conflict');
+        return readLease(input, winner);
+      }
+      return { ...input, bytes: granted, ownerId, yearMonth, expiresAt };
+    });
+  }
+
+  async settleRelayBatch(input: RelayUsageBatch): Promise<RelayUsageBatch> {
+    checkUsageBatch(input);
+    return this.inTransaction(async (tx) => {
+      const batchKey = [input.relayId, input.bootId, input.sequence];
+      const findBatch = async () => (await tx('SELECT * FROM relay_usage_batches WHERE relay_id = $1 AND boot_id = $2 AND sequence_no = $3', batchKey)).rows[0];
+      const lease = (await tx('SELECT * FROM relay_byte_leases WHERE lease_id = $1 FOR UPDATE', [input.leaseId])).rows[0];
+      const existing = await findBatch();
+      if (existing !== undefined) return readAcknowledgement(input, existing);
+      const outstanding = outstandingAfterBatch(input, lease);
+      const inserted = await tx(`INSERT INTO relay_usage_batches
+        (relay_id, boot_id, sequence_no, lease_id, data_bytes, control_bytes, final_batch) VALUES ($1, $2, $3, $4, $5, $6, $7)
+        ON CONFLICT (relay_id, boot_id, sequence_no) DO NOTHING RETURNING lease_id`,
+        [...batchKey, input.leaseId, input.dataBytes, input.controlBytes, Number(input.final)]);
+      if (inserted.rows.length === 0) {
+        const winner = await findBatch();
+        if (winner === undefined) throw new StoreError('relay-ledger-conflict');
+        return readAcknowledgement(input, winner);
+      }
+      await tx('UPDATE relay_byte_leases SET outstanding_bytes = $1, closed = $2 WHERE lease_id = $3',
+        [outstanding, Number(input.final), input.leaseId]);
+      if (input.dataBytes > 0) {
+        await tx(`INSERT INTO monthly_relay_usage (user_id, year_month, relay_bytes) VALUES ($1, $2, $3)
+          ON CONFLICT(user_id, year_month) DO UPDATE SET relay_bytes = monthly_relay_usage.relay_bytes + EXCLUDED.relay_bytes`,
+          [lease?.owner_id, lease?.year_month, input.dataBytes]);
+      }
+      return { ...input };
+    });
+  }
+
+  async getRelayLedgerTotals(ownerId: string, yearMonth: string): Promise<RelayLedgerTotals> {
+    const { rows } = await this.query(`SELECT
+      COALESCE((SELECT relay_bytes FROM monthly_relay_usage WHERE user_id = $1 AND year_month = $2), 0) AS data_bytes,
+      (SELECT COALESCE(SUM(outstanding_bytes), 0) FROM relay_byte_leases WHERE owner_id = $1 AND year_month = $2) AS reserved_bytes,
+      (SELECT COALESCE(SUM(b.control_bytes), 0) FROM relay_usage_batches b JOIN relay_byte_leases l ON l.lease_id = b.lease_id
+        WHERE l.owner_id = $1 AND l.year_month = $2) AS control_bytes`, [ownerId, yearMonth]);
+    const row = rows[0];
+    return { dataBytes: Number(row?.data_bytes), controlBytes: Number(row?.control_bytes), reservedBytes: Number(row?.reserved_bytes) };
   }
 
   /** (email, purpose) 最新一条活跃（未消费且未过期）验证码行 */

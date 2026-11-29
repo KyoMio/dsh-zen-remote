@@ -7,6 +7,10 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { generatePassword, hashPassword } from '../master-key.js';
 import {
+  RELAY_LEDGER_SCHEMA, balanceForLease, checkLeaseRequest, checkUsageBatch, outstandingAfterBatch,
+  readAcknowledgement, readLease, relayLeaseWindow,
+} from './relay-ledger.js';
+import {
   BASE_SETTINGS_KEYS,
   DEFAULT_EXTENDED_SETTINGS,
   DEFAULT_GROUP_CODE,
@@ -48,6 +52,10 @@ import type {
   NatType,
   NetworkPatch,
   NetworkRecord,
+  RelayLease,
+  RelayLeaseRequest,
+  RelayLedgerTotals,
+  RelayUsageBatch,
   SessionIssued,
   SettingsPatch,
   SystemSettings,
@@ -262,6 +270,7 @@ export class SqliteStore implements GatewayStore {
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec(SQLITE_SCHEMA);
+    this.db.exec(RELAY_LEDGER_SCHEMA.join(';\n'));
     this.migrateUserColumns();
     this.migrateNetworkColumns();
     // 无 seed 的重开也做缺键补齐 + 默认组兜底（INSERT OR IGNORE 不会覆盖已有值）
@@ -865,6 +874,68 @@ export class SqliteStore implements GatewayStore {
       .prepare('SELECT relay_bytes FROM monthly_relay_usage WHERE user_id = ? AND year_month = ?')
       .get(userId, yearMonth) as Row | undefined;
     return row === undefined ? 0 : toNum(row.relay_bytes);
+  }
+
+  async reserveRelayLease(input: RelayLeaseRequest, nowMs = Date.now()): Promise<RelayLease | null> {
+    checkLeaseRequest(input);
+    return this.tx(() => {
+      const lookup = this.db.prepare('SELECT * FROM relay_byte_leases WHERE lease_id = ?');
+      const existing = lookup.get(input.leaseId) as Row | undefined;
+      if (existing !== undefined) return readLease(input, existing);
+      const network = this.getNetworkRow(input.networkId);
+      if (network === undefined) throw new StoreError('network-not-found');
+      const ownerId = str(network.owner_id);
+      const row = this.getUserRowBy('id', ownerId);
+      if (row === undefined) throw new StoreError('user-not-found');
+      const user = mapUserRow(row);
+      if (!user.active) return null;
+      const { group, isExpiredFallback } = this.resolveEffectiveGroupSync(user.groupId, user.groupExpiresAt, nowMs);
+      const { yearMonth, expiresAt } = relayLeaseWindow(nowMs, isExpiredFallback ? null : user.groupExpiresAt);
+      const usage = this.db.prepare('SELECT relay_bytes FROM monthly_relay_usage WHERE user_id = ? AND year_month = ?')
+        .get(ownerId, yearMonth) as Row | undefined;
+      const reserved = this.db.prepare('SELECT COALESCE(SUM(outstanding_bytes), 0) AS bytes FROM relay_byte_leases WHERE owner_id = ? AND year_month = ?')
+        .get(ownerId, yearMonth) as Row;
+      const granted = balanceForLease(input, user.role === 'admin' ? null : group.monthlyRelayQuotaBytes,
+        Number(usage?.relay_bytes ?? 0), Number(reserved.bytes));
+      if (granted === null) return null;
+      this.db.prepare(`INSERT INTO relay_byte_leases
+        (lease_id, relay_id, network_id, owner_id, year_month, requested_bytes, granted_bytes, outstanding_bytes, expires_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(input.leaseId, input.relayId, input.networkId, ownerId, yearMonth, input.bytes, granted, granted, expiresAt);
+      return { ...input, bytes: granted, ownerId, yearMonth, expiresAt };
+    });
+  }
+
+  async settleRelayBatch(input: RelayUsageBatch): Promise<RelayUsageBatch> {
+    checkUsageBatch(input);
+    return this.tx(() => {
+      const existing = this.db.prepare('SELECT * FROM relay_usage_batches WHERE relay_id = ? AND boot_id = ? AND sequence_no = ?')
+        .get(input.relayId, input.bootId, input.sequence) as Row | undefined;
+      if (existing !== undefined) return readAcknowledgement(input, existing);
+      const lease = this.db.prepare('SELECT * FROM relay_byte_leases WHERE lease_id = ?').get(input.leaseId) as Row | undefined;
+      const outstanding = outstandingAfterBatch(input, lease);
+      this.db.prepare(`INSERT INTO relay_usage_batches
+        (relay_id, boot_id, sequence_no, lease_id, data_bytes, control_bytes, final_batch) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        .run(input.relayId, input.bootId, input.sequence, input.leaseId, input.dataBytes, input.controlBytes, Number(input.final));
+      this.db.prepare('UPDATE relay_byte_leases SET outstanding_bytes = ?, closed = ? WHERE lease_id = ?')
+        .run(outstanding, Number(input.final), input.leaseId);
+      if (input.dataBytes > 0) {
+        this.db.prepare(`INSERT INTO monthly_relay_usage (user_id, year_month, relay_bytes) VALUES (?, ?, ?)
+          ON CONFLICT(user_id, year_month) DO UPDATE SET relay_bytes = relay_bytes + excluded.relay_bytes`)
+          .run(str(lease?.owner_id), str(lease?.year_month), input.dataBytes);
+      }
+      return { ...input };
+    });
+  }
+
+  async getRelayLedgerTotals(ownerId: string, yearMonth: string): Promise<RelayLedgerTotals> {
+    const row = this.db.prepare(`SELECT
+      COALESCE((SELECT relay_bytes FROM monthly_relay_usage WHERE user_id = $owner AND year_month = $month), 0) AS data_bytes,
+      (SELECT COALESCE(SUM(outstanding_bytes), 0) FROM relay_byte_leases WHERE owner_id = $owner AND year_month = $month) AS reserved_bytes,
+      (SELECT COALESCE(SUM(b.control_bytes), 0) FROM relay_usage_batches b JOIN relay_byte_leases l ON l.lease_id = b.lease_id
+        WHERE l.owner_id = $owner AND l.year_month = $month) AS control_bytes`)
+      .get({ owner: ownerId, month: yearMonth }) as Row;
+    return { dataBytes: Number(row.data_bytes), controlBytes: Number(row.control_bytes), reservedBytes: Number(row.reserved_bytes) };
   }
 
   /** (email, purpose) 最新一条活跃（未消费且未过期）验证码行 */

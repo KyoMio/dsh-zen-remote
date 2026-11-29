@@ -336,6 +336,35 @@ export function currentUtcYearMonth(nowMs: number = Date.now()): string {
   return new Date(nowMs).toISOString().slice(0, 7);
 }
 
+export interface RelayLeaseRequest {
+  leaseId: string;
+  relayId: string;
+  networkId: string;
+  bytes: number;
+}
+
+export interface RelayLease extends RelayLeaseRequest {
+  ownerId: string;
+  yearMonth: string;
+  expiresAt: number;
+}
+
+export interface RelayUsageBatch {
+  relayId: string;
+  bootId: string;
+  sequence: number;
+  leaseId: string;
+  dataBytes: number;
+  controlBytes: number;
+  final: boolean;
+}
+
+export interface RelayLedgerTotals {
+  dataBytes: number;
+  controlBytes: number;
+  reservedBytes: number;
+}
+
 export type EmailOtpPurpose = 'signup' | 'reset_password' | 'change_email';
 
 export interface IssueEmailOtpInput {
@@ -496,6 +525,7 @@ export interface TelemetryUpdate {
 /** StoreError：业务性拒绝统一抛此错误，调用方按 code 分支（HTTP 层映射状态码） */
 export type StoreErrorCode =
   | 'invite-expired'
+  | 'relay-ledger-conflict'
   | 'duplicate-email'
   | 'quota-exceeded'
   | 'limit-reached'
@@ -723,6 +753,10 @@ export interface GatewayStore {
 
   /** 用户在指定 UTC 年月（YYYY-MM）已累计的中转字节；无行返回 0 */
   getMonthlyRelayUsage(userId: string, yearMonth: string): Promise<number>;
+
+  reserveRelayLease(input: RelayLeaseRequest, nowMs?: number): Promise<RelayLease | null>;
+  settleRelayBatch(input: RelayUsageBatch): Promise<RelayUsageBatch>;
+  getRelayLedgerTotals(ownerId: string, yearMonth: string): Promise<RelayLedgerTotals>;
 
   /**
    * 签发验证码：同 (email, purpose) 冷却窗口内已有活跃验证码时抛 otp-cooldown；
