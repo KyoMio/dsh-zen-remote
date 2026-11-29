@@ -59,7 +59,7 @@ test('D23-a3 list-item roots: header, info, composer, and compat CSS cover [data
   assert.match(HEADER_CSS, /\[data-slot="conversation\.session\.header\.actions"\] > \[data-slot-item\] > \*/)
   assert.match(HEADER_CSS, /\[data-slot="conversation\.session\.header\.utilities"\] > :not\(\[data-slot-item\]\)/)
   assert.match(HEADER_CSS, /\[data-slot="conversation\.session\.header\.utilities"\] > \[data-slot-item\] > \*/)
-  assert.match(HEADER_CSS, /\[data-slot="conversation\.session\.header\.actions"\] :not\(\[data-slot-item\]\):has\(> button\[class\$="_trigger"\]\)/)
+  assert.match(HEADER_CSS, /\[data-slot="conversation\.session\.header\.actions"\] \[data-team-action\]:has\(> button\[class\$="_trigger"\]\)/)
   assert.match(HEADER_CSS, /\[data-slot="conversation\.session\.header\.actions"\] \[data-mobile-nav="header-back"\]/)
   assert.match(HEADER_CSS, /\[data-slot="conversation\.session\.header\.utilities"\] \[data-mobile-nav="header-info"\]/)
 

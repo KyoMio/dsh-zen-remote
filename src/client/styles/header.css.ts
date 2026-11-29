@@ -354,9 +354,11 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      native-trigger-overlay.ts now pins container + trigger to the pill's
      rect together (its inline display beats this rule's !important, style
      attribute outranks selectors at author-important). */
-  [data-phase] header [data-slot="conversation.session.header.actions"] :not([data-slot-item]):has(> button[class$="_trigger"]),
-  [data-phase] header [data-slot="conversation.session.header.lineage"] > *:has(> button[class$="_trigger"]) {
+  [data-phase] header [data-slot="conversation.session.header.actions"] [data-team-action]:has(> button[class$="_trigger"]) {
     display: contents !important;
+  }
+  [data-phase] header [data-slot="conversation.session.header.lineage"] > *:has(> button[class$="_trigger"]) {
+    display: none !important;
   }
   [data-phase] header [data-slot="conversation.session.header.actions"] [class$="_separator"],
   [data-phase] header [data-slot="conversation.session.header.lineage"] [class$="_separator"] {

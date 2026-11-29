@@ -33,9 +33,22 @@ const PAIRS: ReadonlyArray<{ pill: string, trigger: string }> = [
   },
   {
     pill: '[data-activity-kind="job"]',
-    trigger: `${HEADER} button[class$="_trigger"]:not([aria-haspopup]):not([data-session-panel-toggle])`,
+    trigger: `${HEADER} button[class$="_trigger"]:not([aria-haspopup]):not([data-session-panel-toggle]):not([data-schedule-reminder-entry])`,
   },
 ]
+
+const HEADER_PAIRS = PAIRS.map(({ pill, trigger }) => ({
+  pill,
+  triggerSel: trigger
+    .split(',')
+    .map((s) => s.trim())
+    .map((s) => (s.startsWith(HEADER) ? s.slice(HEADER.length).trim() : s))
+    .join(', '),
+}))
+
+function isExcludedTrigger(el: HTMLElement): boolean {
+  return el.closest('[data-team-action]') !== null || el.closest('[data-slot="conversation.session.header.utilities"]') !== null
+}
 
 const TAKEN = 'data-zen-overlay'
 const OVERLAID = 'data-zen-overlaid'
@@ -61,11 +74,13 @@ function pin(el: HTMLElement, r: { left: number, top: number, width: number, hei
   if (display !== undefined) el.style.setProperty('display', display, 'important')
 }
 
-function place(trigger: HTMLElement, pill: Element): void {
+function place(trigger: HTMLElement, pill: Element, activeNodes: Set<HTMLElement>, activePills: Set<HTMLElement>): void {
   const r = pill.getBoundingClientRect()
   if (r.width === 0 || r.height === 0) return
   pill.setAttribute(OVERLAID, '')
+  activePills.add(pill as HTMLElement)
   trigger.setAttribute(TAKEN, '')
+  activeNodes.add(trigger)
   pin(trigger, r)
   trigger.style.setProperty('opacity', '0', 'important')
   trigger.style.setProperty('overflow', 'hidden', 'important')
@@ -74,20 +89,16 @@ function place(trigger: HTMLElement, pill: Element): void {
   const anchor = trigger.parentElement
   if (anchor !== null && anchor.closest(HEADER) !== null) {
     anchor.setAttribute(TAKEN, '')
+    activeNodes.add(anchor)
     pin(anchor, r, 'block')
     anchor.style.setProperty('pointer-events', 'none', 'important')
     anchor.style.setProperty('z-index', '3', 'important')
   }
 }
 
-function release(trigger: HTMLElement): void {
-  trigger.removeAttribute(TAKEN)
-  unpin(trigger)
-  const anchor = trigger.parentElement
-  if (anchor !== null && anchor.hasAttribute(TAKEN)) {
-    anchor.removeAttribute(TAKEN)
-    unpin(anchor)
-  }
+function releaseNode(el: HTMLElement): void {
+  el.removeAttribute(TAKEN)
+  unpin(el)
 }
 
 export function installNativeTriggerOverlay(ctx: ClientContext): void {
@@ -96,19 +107,32 @@ export function installNativeTriggerOverlay(ctx: ClientContext): void {
     let frame = 0
 
     const sync = (): void => {
-      for (const { pill, trigger } of PAIRS) {
-        const p = document.querySelector<HTMLElement>(pill)
-        const t = document.querySelector<HTMLElement>(trigger)
-        if (t === null) {
-          if (p !== null && p.hasAttribute(OVERLAID)) p.removeAttribute(OVERLAID)
-          continue
+      const activeNodes = new Set<HTMLElement>()
+      const activePills = new Set<HTMLElement>()
+      if (phone.matches) {
+        const headers = document.querySelectorAll<HTMLElement>(HEADER)
+        for (const header of headers) {
+          for (const { pill, triggerSel } of HEADER_PAIRS) {
+            const p = header.querySelector<HTMLElement>(pill)
+              ?? (headers.length === 1 ? document.querySelector<HTMLElement>(pill) : null)
+            if (p === null) continue
+            let t: HTMLElement | null = null
+            for (const candidate of header.querySelectorAll<HTMLElement>(triggerSel)) {
+              if (!isExcludedTrigger(candidate)) {
+                t = candidate
+                break
+              }
+            }
+            if (t === null) continue
+            place(t, p, activeNodes, activePills)
+          }
         }
-        if (!phone.matches || p === null) {
-          if (t.hasAttribute(TAKEN)) release(t)
-          if (p !== null && p.hasAttribute(OVERLAID)) p.removeAttribute(OVERLAID)
-          continue
-        }
-        place(t, p)
+      }
+      for (const el of document.querySelectorAll<HTMLElement>(`[${TAKEN}]`)) {
+        if (!activeNodes.has(el)) releaseNode(el)
+      }
+      for (const p of document.querySelectorAll<HTMLElement>(`[${OVERLAID}]`)) {
+        if (!activePills.has(p)) p.removeAttribute(OVERLAID)
       }
     }
     const schedule = (): void => {
@@ -117,7 +141,12 @@ export function installNativeTriggerOverlay(ctx: ClientContext): void {
     }
 
     const observer = new MutationObserver(schedule)
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'data-activity-state', 'data-phase'] })
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['class', 'data-activity-state', 'data-phase', 'data-mobile-view', 'data-view'],
+    })
     window.addEventListener('resize', schedule)
     phone.addEventListener('change', schedule)
     schedule()
@@ -127,7 +156,7 @@ export function installNativeTriggerOverlay(ctx: ClientContext): void {
       observer.disconnect()
       window.removeEventListener('resize', schedule)
       phone.removeEventListener('change', schedule)
-      for (const t of document.querySelectorAll<HTMLElement>(`[${TAKEN}]`)) release(t)
+      for (const el of document.querySelectorAll<HTMLElement>(`[${TAKEN}]`)) releaseNode(el)
       for (const p of document.querySelectorAll<HTMLElement>(`[${OVERLAID}]`)) p.removeAttribute(OVERLAID)
     }
   }, 'dsh-zen-remote: native trigger overlay')

@@ -94,6 +94,14 @@ function makeStyle() {
   }
 }
 
+const selectorsLog = []
+const walkSubtree = function* (n) {
+  for (const c of n.children) {
+    yield c
+    yield* walkSubtree(c)
+  }
+}
+
 function makeEl(tag, attrs = {}, parent = null) {
   const el = {
     tagName: tag.toUpperCase(),
@@ -107,6 +115,15 @@ function makeEl(tag, attrs = {}, parent = null) {
     getAttribute(name) { return name in el.attrs ? el.attrs[name] : null },
     hasAttribute(name) { return name in el.attrs },
     removeAttribute(name) { delete el.attrs[name] },
+    querySelector(selector) {
+      selectorsLog.push(selector)
+      for (const n of walkSubtree(el)) if (matches(selector, n)) return n
+      return null
+    },
+    querySelectorAll(selector) {
+      selectorsLog.push(selector)
+      return [...walkSubtree(el)].filter((n) => matches(selector, n))
+    },
     closest(selectors) {
       let node = el
       while (node !== null) {
@@ -122,7 +139,14 @@ function makeEl(tag, attrs = {}, parent = null) {
 
 /** The header tree, with the switcher decoy FIRST in document order — the
  * exact shape that made the bare tree-popup selector grab the wrong button. */
-function buildTree({ subagentPopup = 'tree', includeSessionPanelToggle = false, includeLegacySubagent = true, includeLegacyJob = true } = {}) {
+function buildTree({
+  subagentPopup = 'tree',
+  includeSessionPanelToggle = false,
+  includeLegacySubagent = true,
+  includeLegacyJob = true,
+  includeTeamAction = false,
+  includeScheduleEntry = false,
+} = {}) {
   const body = makeEl('body')
   const phase = makeEl('div', { 'data-phase': 'active' }, body)
   const header = makeEl('header', {}, phase)
@@ -139,6 +163,12 @@ function buildTree({ subagentPopup = 'tree', includeSessionPanelToggle = false, 
     catalogTrigger.style.setProperty('anchor-name', '--dsh-subagents-1')
   }
   const actionsSlot = makeEl('div', { 'data-slot': 'conversation.session.header.actions' }, titleRow)
+  const teamAction = includeTeamAction
+    ? makeEl('button', { class: 'Tm1_trigger', 'data-team-action': '', 'aria-haspopup': 'dialog' }, actionsSlot)
+    : null
+  const scheduleEntry = includeScheduleEntry
+    ? makeEl('button', { class: 'Sch1_trigger', 'data-schedule-reminder-entry': '' }, actionsSlot)
+    : null
   let jobRoot = null
   let jobTrigger = null
   if (includeLegacyJob) {
@@ -154,16 +184,18 @@ function buildTree({ subagentPopup = 'tree', includeSessionPanelToggle = false, 
   const subPill = makeEl('button', { 'data-activity-kind': 'subagent' }, pillbox)
   const jobPill = makeEl('button', { 'data-activity-kind': 'job' }, pillbox)
   return {
-    body, header, titleRow, switcher, catalogRoot, catalogTrigger,
-    jobRoot, jobTrigger, sessionPanelToggle, subPill, jobPill,
+    body, phase, header, titleRow, crumbs, switcher, catalogRoot, catalogTrigger, actionsSlot,
+    teamAction, scheduleEntry, jobRoot, jobTrigger, sessionPanelToggle, subPill, jobPill,
   }
 }
 
 async function bootOverlay({ phone, ...treeOpts }) {
+  selectorsLog.length = 0
   const tree = buildTree(treeOpts)
   const rafCbs = []
   const listeners = {}
-  const selectors = []
+  let observedOptions = null
+  let moCallback = null
   const walk = function* (n) { yield n; for (const c of n.children) yield* walk(c) }
   /* The module captures the media object once — flip `.matches` to simulate
      a width change instead of swapping matchMedia out. */
@@ -176,11 +208,15 @@ async function bootOverlay({ phone, ...treeOpts }) {
   }
   globalThis.requestAnimationFrame = (cb) => { rafCbs.push(cb); return rafCbs.length }
   globalThis.cancelAnimationFrame = () => {}
-  globalThis.MutationObserver = class { observe() {} disconnect() {} }
+  globalThis.MutationObserver = class {
+    constructor(cb) { moCallback = cb }
+    observe(_target, opts) { observedOptions = opts }
+    disconnect() {}
+  }
   globalThis.document = {
     body: tree.body,
-    querySelector: (s) => { selectors.push(s); for (const n of walk(tree.body)) if (matches(s, n)) return n; return null },
-    querySelectorAll: (s) => [...walk(tree.body)].filter((n) => matches(s, n)),
+    querySelector: (s) => { selectorsLog.push(s); for (const n of walk(tree.body)) if (matches(s, n)) return n; return null },
+    querySelectorAll: (s) => { selectorsLog.push(s); return [...walk(tree.body)].filter((n) => matches(s, n)) },
   }
 
   const mod = await import('../src/client/effects/native-trigger-overlay.ts?' + Math.random())
@@ -189,12 +225,16 @@ async function bootOverlay({ phone, ...treeOpts }) {
   /* A resize re-arms the module's own schedule() path (the rAF callback
      self-clears, so a second sync needs a fresh schedule first). */
   const raf = () => { listeners.resize?.(); for (const cb of rafCbs.splice(0)) cb() }
+  const flushRaf = () => { for (const cb of rafCbs.splice(0)) cb() }
 
   return {
     ...tree,
     mq,
     raf,
-    selectors: () => selectors,
+    flushRaf,
+    mutate: () => { moCallback?.(); flushRaf() },
+    observedOptions: () => observedOptions,
+    selectors: () => selectorsLog,
     unmount() { stop() },
     cleanup() {
       delete globalThis.window
@@ -212,13 +252,88 @@ const HEADER_CSS = readFileSync(join(ROOT, 'src', 'client', 'styles', 'header.cs
 const LAYOUT_CSS = readFileSync(join(ROOT, 'src', 'client', 'styles', 'layout.css.ts'), 'utf8')
 const phone = HEADER_CSS.slice(HEADER_CSS.indexOf('@media (max-width: 767px)'))
 
-test('both the overlay and the fallback check use lockstep tree/dialog and non-panel-toggle selectors', () => {
+test('both the overlay and the fallback check use lockstep tree/dialog and non-panel/non-schedule selectors', () => {
   const subSelector = '`${HEADER} button[class$="_trigger"][aria-haspopup="tree"], ${HEADER} button[class$="_trigger"][aria-haspopup="dialog"]`'
-  const jobSelector = '`${HEADER} button[class$="_trigger"]:not([aria-haspopup]):not([data-session-panel-toggle])`'
+  const jobSelector = '`${HEADER} button[class$="_trigger"]:not([aria-haspopup]):not([data-session-panel-toggle]):not([data-schedule-reminder-entry])`'
   assert.ok(OVERLAY_SRC.includes(subSelector), 'overlay PAIRS must accept both tree and dialog catalog triggers')
   assert.ok(HEADER_TSX.includes(subSelector), 'the pill fallback check must use the same subagent selector')
-  assert.ok(OVERLAY_SRC.includes(jobSelector), 'overlay PAIRS must exclude [data-session-panel-toggle] from jobs')
+  assert.ok(OVERLAY_SRC.includes(jobSelector), 'overlay PAIRS must exclude panel-toggle and schedule-reminder triggers from jobs')
   assert.ok(HEADER_TSX.includes(jobSelector), 'the pill fallback check must use the same jobs selector')
+})
+
+test('header CSS keeps unpinned subagent/job triggers hidden and only un-hides [data-team-action]', () => {
+  assert.doesNotMatch(
+    phone,
+    /\[data-phase\] header \[data-slot="conversation\.session\.header\.actions"\] :not\(\[data-slot-item\]\):has\(> button\[class\$="_trigger"\]\)/,
+    'unpinned subagent/job triggers in header.actions must stay hidden instead of blanket display:contents',
+  )
+  assert.match(
+    phone,
+    /\[data-phase\] header \[data-slot="conversation\.session\.header\.actions"\] \[data-team-action\]:has\(> button\[class\$="_trigger"\]\)\s*\{\s*display: contents !important;/,
+    'only [data-team-action] stays unhidden via display:contents',
+  )
+  assert.match(
+    phone,
+    /\[data-phase\] header \[data-slot="conversation\.session\.header\.lineage"\] > \*:has\(> button\[class\$="_trigger"\]\)\s*\{\s*display: none !important;/,
+    'unpinned subagent triggers in header.lineage stay hidden until place() sets inline display:block !important',
+  )
+})
+
+test('re-syncs on data-mobile-view/data-view transitions, skips team/schedule triggers, and overlays multiple headers independently', async () => {
+  const sim = await bootOverlay({
+    phone: true,
+    subagentPopup: 'dialog',
+    includeTeamAction: true,
+    includeScheduleEntry: true,
+  })
+  try {
+    const filter = sim.observedOptions()?.attributeFilter ?? []
+    assert.ok(filter.includes('data-mobile-view'), 'observer must watch data-mobile-view for home -> session switches')
+    assert.ok(filter.includes('data-view'), 'observer must watch data-view for mobile home visibility changes')
+
+    // Start with header hidden on Home (pill measures 0x0): triggers must stay unpinned
+    sim.subPill.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 })
+    sim.raf()
+    assert.equal(sim.catalogTrigger.hasAttribute(TAKEN), false, '0x0 hidden pill leaves catalogTrigger hidden/unpinned')
+    assert.equal(sim.subPill.hasAttribute(OVERLAID), false)
+    assert.equal(sim.teamAction.hasAttribute(TAKEN), false, 'team action ahead in DOM is excluded')
+    assert.equal(sim.scheduleEntry.hasAttribute(TAKEN), false, 'schedule entry ahead in DOM is excluded')
+    assert.ok(sim.jobTrigger.hasAttribute(TAKEN), 'real jobTrigger after excluded controls is still overlay-pinned')
+
+    // Transition to session view without mutating header children: pill now measures non-zero
+    sim.subPill.getBoundingClientRect = () => ({ ...PILL_RECT, right: 0, bottom: 0 })
+    sim.mutate()
+    assert.ok(sim.catalogTrigger.hasAttribute(TAKEN), 'view-switch mutation syncs catalogTrigger onto pill')
+    assert.ok(sim.subPill.hasAttribute(OVERLAID))
+
+    // Back to Home (0x0 again): previously pinned catalogTrigger is released back to hidden
+    sim.subPill.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 })
+    sim.mutate()
+    assertUnpinned(sim.catalogTrigger, 'catalogTrigger on return to home')
+    assert.equal(sim.subPill.hasAttribute(OVERLAID), false)
+  } finally { sim.cleanup() }
+
+  // Multi-header DOM (e.g. main header + /side header): each header maps its own pill & trigger
+  const multi = await bootOverlay({ phone: true, subagentPopup: 'dialog' })
+  try {
+    const oldPillParent = multi.subPill.parent
+    oldPillParent.children = oldPillParent.children.filter((c) => c !== multi.subPill)
+    multi.actionsSlot.children.push(multi.subPill)
+    multi.subPill.parent = multi.actionsSlot
+    multi.subPill.parentElement = multi.actionsSlot
+
+    const sidePhase = makeEl('div', { 'data-phase': 'active' }, multi.body)
+    const sideHeader = makeEl('header', {}, sidePhase)
+    const sideRoot = makeEl('div', { class: 'ZxQ7_root' }, sideHeader)
+    const sideTrig = makeEl('button', { class: 'ZxQ7_trigger', 'aria-haspopup': 'dialog' }, sideRoot)
+    const sidePill = makeEl('button', { 'data-activity-kind': 'subagent' }, sideHeader)
+
+    multi.raf()
+    assert.ok(multi.catalogTrigger.hasAttribute(TAKEN), 'first header trigger pinned')
+    assert.ok(sideTrig.hasAttribute(TAKEN), 'second header trigger also pinned')
+    assert.ok(multi.subPill.hasAttribute(OVERLAID))
+    assert.ok(sidePill.hasAttribute(OVERLAID))
+  } finally { multi.cleanup() }
 })
 
 test('the overlay takes dialog subagent triggers too (0.2.2-rc.5) and ignores SessionPanelToggle (0.2.3-a3)', async () => {

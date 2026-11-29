@@ -74,7 +74,7 @@ const HEADER = '[data-phase] header'
    matcher is case-sensitive and `_switcherTrigger` does not end in
    `_trigger`. Must stay in lockstep with effects/native-trigger-overlay.ts. */
 const SUBAGENT_TRIGGER = `${HEADER} button[class$="_trigger"][aria-haspopup="tree"], ${HEADER} button[class$="_trigger"][aria-haspopup="dialog"]`
-const JOBS_TRIGGER = `${HEADER} button[class$="_trigger"]:not([aria-haspopup]):not([data-session-panel-toggle])`
+const JOBS_TRIGGER = `${HEADER} button[class$="_trigger"]:not([aria-haspopup]):not([data-session-panel-toggle]):not([data-schedule-reminder-entry])`
 
 function ActivityPill(
   { kind, count, state, label, trigger, onFallback, Icon }: {
