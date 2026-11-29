@@ -149,13 +149,16 @@ export class RelayAuthority {
       current !== null && current.networkId === admission.networkId && current.expiresAt > now ? [current] : []);
   }
 
-  issue(admission: RelayAdmission, relayId: string, purpose: 'send' | 'receive'): string | null {
+  issue(admission: RelayAdmission, relayId: string, purpose: 'send' | 'receive', direction?: RelayTicketClaims['direction']): string | null {
     if (!this.isCurrent(admission)) return null;
     const relay = this.#relays.get(relayId);
     const now = this.now();
     if (relay === undefined || relay.draining || now - relay.seenAt >= HEALTH_TTL_MS) return null;
     const generation = purpose === 'receive' ? ++this.#generation : 0;
-    return this.signer.sign({ ...admission, relayId, purpose, generation }, now);
+    return this.signer.sign({
+      ...admission, relayId, purpose, generation,
+      ...(purpose === 'send' && direction !== undefined ? { direction } : {}),
+    }, now);
   }
 
   adopt(relayId: string, ticket: unknown): RelayResidence | null {

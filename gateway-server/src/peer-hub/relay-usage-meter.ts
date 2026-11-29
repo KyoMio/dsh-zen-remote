@@ -65,12 +65,20 @@ export class RelayUsageMeter {
       CREATE INDEX IF NOT EXISTS pending_lease_request ON pending_leases (network_id, requested) WHERE granted IS NULL;
       UPDATE pending_leases SET closing = 1;
     `);
+    for (const table of ['pending_leases', 'pending_batches']) {
+      const columns = this.#db.prepare(`PRAGMA table_info(${table})`).all();
+      for (const column of ['outbound_bytes', 'inbound_bytes']) {
+        if (!columns.some((row) => row['name'] === column)) {
+          this.#db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
+        }
+      }
+    }
     this.#timer = setInterval(() => void this.flush().catch(() => options.onError?.('relay usage report is pending')),
       options.reportEveryMs ?? 2000);
     this.#timer.unref();
   }
 
-  reserveFrame(networkId: string, bytes: number, isData: boolean): (() => void) | null {
+  reserveFrame(networkId: string, bytes: number, isData: boolean, direction?: 'out' | 'in'): (() => void) | null {
     if (this.#stop || this.#broken || !Number.isSafeInteger(bytes) || bytes < 1) return null;
     const key = slot(networkId, isData);
     let lease = this.#leases.get(key);
@@ -89,7 +97,11 @@ export class RelayUsageMeter {
       if (isData) selected.granted = (selected.granted ?? 0) - bytes;
       try {
         this.#db.prepare(`UPDATE pending_leases SET consumed = consumed + ?, data_bytes = data_bytes + ?,
-          control_bytes = control_bytes + ? WHERE id = ?`).run(isData ? bytes : 0, isData ? bytes : 0, isData ? 0 : bytes, selected.id);
+          control_bytes = control_bytes + ?, outbound_bytes = outbound_bytes + ?,
+          inbound_bytes = inbound_bytes + ? WHERE id = ?`).run(
+          isData ? bytes : 0, isData ? bytes : 0, isData ? 0 : bytes,
+          direction === 'out' ? bytes : 0, direction === 'in' ? bytes : 0, selected.id,
+        );
       } catch (error) {
         this.#broken = true;
         throw error;
@@ -200,11 +212,13 @@ export class RelayUsageMeter {
     }
     this.#db.exec('BEGIN IMMEDIATE');
     try {
-      this.#db.prepare(`INSERT INTO pending_batches (boot_id, lease_id, data_bytes, control_bytes, final)
-        SELECT ?, id, data_bytes, control_bytes, closing FROM pending_leases
+      this.#db.prepare(`INSERT INTO pending_batches
+        (boot_id, lease_id, data_bytes, control_bytes, final, outbound_bytes, inbound_bytes)
+        SELECT ?, id, data_bytes, control_bytes, closing, outbound_bytes, inbound_bytes FROM pending_leases
         WHERE granted IS NOT NULL AND (closing = 1 OR data_bytes > 0 OR control_bytes > 0)`).run(this.#bootId);
       this.#db.exec(`DELETE FROM pending_leases WHERE granted IS NOT NULL AND closing = 1;
-        UPDATE pending_leases SET data_bytes = 0, control_bytes = 0 WHERE granted IS NOT NULL;`);
+        UPDATE pending_leases SET data_bytes = 0, control_bytes = 0, outbound_bytes = 0, inbound_bytes = 0
+        WHERE granted IS NOT NULL;`);
       this.#db.exec('COMMIT');
     } catch (error) {
       this.#db.exec('ROLLBACK');
@@ -219,14 +233,19 @@ export class RelayUsageMeter {
         sequence = Number(row['sequence']);
         const leaseId = String(row['lease_id']);
         if (blocked.has(leaseId)) continue;
-        const batch = {
+        const dataBytes = Number(row['data_bytes']);
+        const outboundBytes = Number(row['outbound_bytes']);
+        const inboundBytes = Number(row['inbound_bytes']);
+        const batch: RelayUsageBatch = {
           relayId: this.relayId, bootId: String(row['boot_id']), sequence, leaseId,
-          dataBytes: Number(row['data_bytes']), controlBytes: Number(row['control_bytes']), final: Number(row['final']) === 1,
+          dataBytes, controlBytes: Number(row['control_bytes']), final: Number(row['final']) === 1,
+          ...(outboundBytes > 0 || inboundBytes > 0 ? { outboundBytes, inboundBytes } : {}),
         };
         try {
           const ack = await this.backend.settle(batch);
           if (ack.leaseId !== batch.leaseId || ack.sequence !== batch.sequence || ack.relayId !== this.relayId ||
-              ack.bootId !== batch.bootId || ack.dataBytes !== batch.dataBytes || ack.controlBytes !== batch.controlBytes || ack.final !== batch.final) {
+              ack.bootId !== batch.bootId || ack.dataBytes !== batch.dataBytes || ack.controlBytes !== batch.controlBytes ||
+              ack.final !== batch.final || ack.outboundBytes !== batch.outboundBytes || ack.inboundBytes !== batch.inboundBytes) {
             throw new Error('invalid relay batch acknowledgement');
           }
           this.#db.prepare('DELETE FROM pending_batches WHERE sequence = ?').run(sequence);

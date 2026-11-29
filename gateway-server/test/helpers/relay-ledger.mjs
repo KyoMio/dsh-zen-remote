@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { TENANT_HASH } from './fixtures.mjs';
 
-export async function exerciseRelayLedger(store) {
+export async function exerciseRelayLedger(store, readDirections) {
   const id = randomUUID();
   const group = await store.createUserGroup({
     code: `cap${id.slice(0, 8)}`, name: 'Relay ledger test',
@@ -41,9 +41,16 @@ export async function exerciseRelayLedger(store) {
     assert.deepEqual(await store.getRelayLedgerTotals(owner.id, february), { dataBytes: 0, controlBytes: 0, reservedBytes: 1000 });
     assert.deepEqual(await store.getRelayLedgerTotals(owner.id, january), { dataBytes: 200, controlBytes: 20, reservedBytes: 800 });
 
-    const replayAfterRestart = { ...batch, sequence: 2, dataBytes: 50, controlBytes: 0, final: true };
+    const replayAfterRestart = { ...batch, sequence: 2, dataBytes: 50, controlBytes: 0, final: true, outboundBytes: 30, inboundBytes: 20 };
     assert.deepEqual(await accept(replayAfterRestart), replayAfterRestart);
     assert.deepEqual(await accept(replayAfterRestart), replayAfterRestart);
+    await assert.rejects(accept({ ...replayAfterRestart, outboundBytes: 20, inboundBytes: 30 }), { code: 'relay-ledger-conflict' });
+    await assert.rejects(accept({ ...batch, outboundBytes: 200, inboundBytes: 0 }), { code: 'relay-ledger-conflict' });
+    await assert.rejects(accept({ ...batch, sequence: 3, outboundBytes: 216, inboundBytes: 0 }), { code: 'relay-ledger-conflict' });
+    const directions = await readDirections(id);
+    assert.deepEqual(directions.map((row) => ({ ...row, outbound_bytes: Number(row.outbound_bytes), inbound_bytes: Number(row.inbound_bytes) })), [
+      { owner_id: owner.id, network_id: a.id, day: '2030-01-31', year_month: january, outbound_bytes: 30, inbound_bytes: 20 },
+    ]);
     await assert.rejects(accept({ ...batch, sequence: 3, dataBytes: 1 }), { code: 'relay-ledger-conflict' });
     assert.equal(await store.getMonthlyRelayUsage(owner.id, january), 250);
     assert.deepEqual(await store.getRelayLedgerTotals(owner.id, january), { dataBytes: 250, controlBytes: 20, reservedBytes: main.bytes });
@@ -54,8 +61,8 @@ export async function exerciseRelayLedger(store) {
       ownerId: other.id, name: 'Other owner', admissionMode: 'key', joinKeyEnc: 'encrypted', maxPeers: 8,
     });
     const otherLease = await grant('edge-c', otherNetwork.id, 100, janEnd);
-    const deletedTail = { ...batch, relayId: 'edge-c', leaseId: next.leaseId, dataBytes: 37, final: true };
-    const otherBatch = { ...deletedTail, sequence: 2, leaseId: otherLease.leaseId, dataBytes: 73 };
+    const deletedTail = { ...batch, relayId: 'edge-c', leaseId: next.leaseId, dataBytes: 37, final: true, outboundBytes: 0, inboundBytes: 37 };
+    const otherBatch = { ...deletedTail, sequence: 2, leaseId: otherLease.leaseId, dataBytes: 73, inboundBytes: 73 };
     await store.deleteUser(owner.id);
     assert.deepEqual(await accept(replayAfterRestart), replayAfterRestart);
     assert.deepEqual(await Promise.all([accept(deletedTail), accept(deletedTail)]), [deletedTail, deletedTail]);

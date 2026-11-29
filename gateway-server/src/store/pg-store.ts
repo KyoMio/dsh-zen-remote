@@ -5,7 +5,8 @@ import { createHash, randomBytes } from 'node:crypto';
 
 import { generatePassword, hashPassword } from '../master-key.js';
 import {
-  ARCHIVE_RELAY_BATCHES, ARCHIVE_RELAY_LEASES, RELAY_LEDGER_SCHEMA, balanceForLease, checkLeaseRequest, checkUsageBatch, outstandingAfterBatch,
+  ARCHIVE_RELAY_BATCHES, ARCHIVE_RELAY_LEASES, INSERT_RELAY_BATCH_DIRECTIONS, RELAY_LEDGER_SCHEMA, SELECT_RELAY_BATCH,
+  balanceForLease, checkLeaseRequest, checkUsageBatch, outstandingAfterBatch, relayBatchDirectionValues,
   readAcknowledgement, readLease, relayLeaseWindow,
 } from './relay-ledger.js';
 import {
@@ -1010,8 +1011,8 @@ export class PgStore implements GatewayStore {
     return this.inTransaction(async (tx) => {
       const batchKey = [input.relayId, input.bootId, input.sequence];
       await tx('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [JSON.stringify(batchKey)]);
-      const findBatch = async () => (await tx(`SELECT * FROM relay_usage_batches WHERE relay_id = $1 AND boot_id = $2 AND sequence_no = $3
-        UNION ALL SELECT * FROM relay_deleted_batches WHERE relay_id = $1 AND boot_id = $2 AND sequence_no = $3`, batchKey)).rows[0];
+      const findBatch = async () => (await tx(
+        `${SELECT_RELAY_BATCH} WHERE b.relay_id = $1 AND b.boot_id = $2 AND b.sequence_no = $3`, batchKey)).rows[0];
       await tx('SELECT id FROM users WHERE id = (SELECT owner_id FROM relay_byte_leases WHERE lease_id = $1) FOR KEY SHARE', [input.leaseId]);
       const lease = (await tx('SELECT * FROM relay_byte_leases WHERE lease_id = $1 FOR UPDATE', [input.leaseId])).rows[0];
       const existing = await findBatch();
@@ -1027,6 +1028,10 @@ export class PgStore implements GatewayStore {
         const winner = await findBatch();
         if (winner === undefined) throw new StoreError('relay-ledger-conflict');
         return readAcknowledgement(input, winner);
+      }
+      const direction = relayBatchDirectionValues(input, lease);
+      if (direction !== null) {
+        await tx(`${INSERT_RELAY_BATCH_DIRECTIONS} VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, direction);
       }
       await tx(`UPDATE ${deleted ? 'relay_deleted_leases' : 'relay_byte_leases'} SET outstanding_bytes = $1, closed = $2 WHERE lease_id = $3`,
         [outstanding, Number(input.final), input.leaseId]);

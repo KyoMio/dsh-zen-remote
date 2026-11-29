@@ -357,6 +357,8 @@ export interface RelayUsageBatch {
   dataBytes: number;
   controlBytes: number;
   final: boolean;
+  outboundBytes?: number;
+  inboundBytes?: number;
 }
 
 export interface RelayLedgerTotals {

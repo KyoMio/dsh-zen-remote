@@ -47,7 +47,39 @@ export const RELAY_LEDGER_SCHEMA = [
     final_batch INTEGER NOT NULL,
     PRIMARY KEY (relay_id, boot_id, sequence_no)
   )`,
+  `CREATE TABLE IF NOT EXISTS relay_batch_directions (
+    relay_id TEXT NOT NULL,
+    boot_id TEXT NOT NULL,
+    sequence_no BIGINT NOT NULL,
+    day TEXT,
+    year_month TEXT,
+    network_id TEXT,
+    owner_id TEXT,
+    outbound_bytes BIGINT NOT NULL,
+    inbound_bytes BIGINT NOT NULL,
+    PRIMARY KEY (relay_id, boot_id, sequence_no)
+  )`,
+  `CREATE INDEX IF NOT EXISTS relay_batch_directions_day ON relay_batch_directions (day)`,
+  `CREATE INDEX IF NOT EXISTS relay_batch_directions_month ON relay_batch_directions (year_month)`,
 ] as const;
+
+export const SELECT_RELAY_BATCH = `SELECT b.*, d.outbound_bytes, d.inbound_bytes
+  FROM (SELECT * FROM relay_usage_batches UNION ALL SELECT * FROM relay_deleted_batches) b
+  LEFT JOIN relay_batch_directions d USING (relay_id, boot_id, sequence_no)`;
+export const INSERT_RELAY_BATCH_DIRECTIONS = `INSERT INTO relay_batch_directions
+  (relay_id, boot_id, sequence_no, day, year_month, network_id, owner_id, outbound_bytes, inbound_bytes)`;
+
+export function relayBatchDirectionValues(input: RelayUsageBatch, lease: Record<string, unknown> | undefined) {
+  if (input.outboundBytes === undefined || input.inboundBytes === undefined) return null;
+  const day = lease === undefined ? null : new Date(Number(lease.expires_at_ms) - 1).toISOString().slice(0, 10);
+  return [
+    input.relayId, input.bootId, input.sequence, day,
+    lease === undefined ? null : String(lease.year_month),
+    lease === undefined ? null : String(lease.network_id),
+    lease === undefined ? null : String(lease.owner_id),
+    input.outboundBytes, input.inboundBytes,
+  ];
+}
 
 export const ARCHIVE_RELAY_LEASES = `INSERT INTO relay_deleted_leases (lease_id, relay_id, outstanding_bytes, closed)
   SELECT lease_id, relay_id, outstanding_bytes, closed FROM relay_byte_leases WHERE owner_id = $1`;
@@ -64,10 +96,16 @@ export function checkLeaseRequest(input: RelayLeaseRequest): void {
 }
 
 export function checkUsageBatch(input: RelayUsageBatch): void {
+  const { outboundBytes: out, inboundBytes: inbound } = input;
+  const total = input.dataBytes + input.controlBytes;
   if (!ID.test(input.relayId) || !ID.test(input.bootId) || !ID.test(input.leaseId) ||
       !Number.isSafeInteger(input.sequence) || input.sequence < 1 ||
       !Number.isSafeInteger(input.dataBytes) || input.dataBytes < 0 ||
       !Number.isSafeInteger(input.controlBytes) || input.controlBytes < 0 || typeof input.final !== 'boolean' ||
+      ((out !== undefined || inbound !== undefined) &&
+        (out === undefined || inbound === undefined || !Number.isSafeInteger(out) || !Number.isSafeInteger(inbound) ||
+         out < 0 || inbound < 0 || !Number.isSafeInteger(total) || inbound > total || out > total - inbound ||
+         (out === 0 && inbound === 0))) ||
       (!input.final && input.dataBytes === 0 && input.controlBytes === 0)) {
     throw new StoreError('relay-ledger-conflict');
   }
@@ -75,12 +113,12 @@ export function checkUsageBatch(input: RelayUsageBatch): void {
 
 export function relayLeaseWindow(now: number, groupExpiresAt: string | null): { yearMonth: string; expiresAt: number } {
   const yearMonth = currentUtcYearMonth(now);
-  const monthEnd = new Date(`${yearMonth}-01T00:00:00.000Z`);
-  monthEnd.setUTCMonth(monthEnd.getUTCMonth() + 1);
+  const dayMs = 86_400_000;
+  const dayEnd = (Math.floor(now / dayMs) + 1) * dayMs;
   const groupEnd = groupExpiresAt === null ? Number.NaN : Date.parse(groupExpiresAt);
   return {
     yearMonth,
-    expiresAt: Math.min(now + LEASE_TTL_MS, monthEnd.getTime(), groupEnd > now ? groupEnd : Infinity),
+    expiresAt: Math.min(now + LEASE_TTL_MS, dayEnd, groupEnd > now ? groupEnd : Infinity),
   };
 }
 
@@ -101,7 +139,9 @@ export function readLease(input: RelayLeaseRequest, row: Record<string, unknown>
 
 export function readAcknowledgement(input: RelayUsageBatch, row: Record<string, unknown>): RelayUsageBatch {
   if (input.leaseId !== row.lease_id || input.dataBytes !== Number(row.data_bytes) ||
-      input.controlBytes !== Number(row.control_bytes) || Number(input.final) !== Number(row.final_batch)) {
+      input.controlBytes !== Number(row.control_bytes) || Number(input.final) !== Number(row.final_batch) ||
+      input.outboundBytes !== (row.outbound_bytes == null ? undefined : Number(row.outbound_bytes)) ||
+      input.inboundBytes !== (row.inbound_bytes == null ? undefined : Number(row.inbound_bytes))) {
     throw new StoreError('relay-ledger-conflict');
   }
   return { ...input };

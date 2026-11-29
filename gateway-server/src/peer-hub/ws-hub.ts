@@ -2010,6 +2010,11 @@ export class PeerWsHub {
     }
   }
 
+  private relayDirection(conn: ConnState): 'out' | 'in' {
+    const netOwnerId = this.networkOwnerById.get(conn.networkId) ?? this.ownerQuotaByNetwork.get(conn.networkId)?.ownerId;
+    return netOwnerId !== undefined && conn.ownerId === netOwnerId ? 'out' : 'in';
+  }
+
   private handleRelayControl(conn: ConnState, admission: RelayAdmission, message: Record<string, unknown>): void {
     const authority = this.relayAuthority;
     if (authority === undefined) return;
@@ -2022,7 +2027,7 @@ export class PeerWsHub {
     const requestId = message['requestId'];
     if (typeof relayId !== 'string' || (purpose !== 'send' && purpose !== 'receive') ||
         typeof requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,48}$/.test(requestId)) return;
-    const ticket = authority.issue(admission, relayId, purpose);
+    const ticket = authority.issue(admission, relayId, purpose, this.relayDirection(conn));
     sendJson(conn.ws, { type: 'relay-ticket', requestId, ticket });
   }
 

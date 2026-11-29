@@ -7,7 +7,8 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { generatePassword, hashPassword } from '../master-key.js';
 import {
-  ARCHIVE_RELAY_BATCHES, ARCHIVE_RELAY_LEASES, RELAY_LEDGER_SCHEMA, balanceForLease, checkLeaseRequest, checkUsageBatch, outstandingAfterBatch,
+  ARCHIVE_RELAY_BATCHES, ARCHIVE_RELAY_LEASES, INSERT_RELAY_BATCH_DIRECTIONS, RELAY_LEDGER_SCHEMA, SELECT_RELAY_BATCH,
+  balanceForLease, checkLeaseRequest, checkUsageBatch, outstandingAfterBatch, relayBatchDirectionValues,
   readAcknowledgement, readLease, relayLeaseWindow,
 } from './relay-ledger.js';
 import {
@@ -916,8 +917,7 @@ export class SqliteStore implements GatewayStore {
   async settleRelayBatch(input: RelayUsageBatch): Promise<RelayUsageBatch> {
     checkUsageBatch(input);
     return this.tx(() => {
-      const existing = this.db.prepare(`SELECT * FROM relay_usage_batches WHERE relay_id = $relay AND boot_id = $boot AND sequence_no = $sequence
-        UNION ALL SELECT * FROM relay_deleted_batches WHERE relay_id = $relay AND boot_id = $boot AND sequence_no = $sequence`)
+      const existing = this.db.prepare(`${SELECT_RELAY_BATCH} WHERE b.relay_id = $relay AND b.boot_id = $boot AND b.sequence_no = $sequence`)
         .get({ relay: input.relayId, boot: input.bootId, sequence: input.sequence }) as Row | undefined;
       if (existing !== undefined) return readAcknowledgement(input, existing);
       const lease = this.db.prepare('SELECT * FROM relay_byte_leases WHERE lease_id = ?').get(input.leaseId) as Row | undefined;
@@ -927,6 +927,10 @@ export class SqliteStore implements GatewayStore {
       this.db.prepare(`INSERT INTO ${deleted ? 'relay_deleted_batches' : 'relay_usage_batches'}
         (relay_id, boot_id, sequence_no, lease_id, data_bytes, control_bytes, final_batch) VALUES (?, ?, ?, ?, ?, ?, ?)`)
         .run(input.relayId, input.bootId, input.sequence, input.leaseId, input.dataBytes, input.controlBytes, Number(input.final));
+      const direction = relayBatchDirectionValues(input, lease);
+      if (direction !== null) {
+        this.db.prepare(`${INSERT_RELAY_BATCH_DIRECTIONS} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(...direction);
+      }
       this.db.prepare(`UPDATE ${deleted ? 'relay_deleted_leases' : 'relay_byte_leases'} SET outstanding_bytes = ?, closed = ? WHERE lease_id = ?`)
         .run(outstanding, Number(input.final), input.leaseId);
       if (!deleted && input.dataBytes > 0) {

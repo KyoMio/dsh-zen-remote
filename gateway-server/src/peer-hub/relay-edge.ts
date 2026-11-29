@@ -180,7 +180,7 @@ export async function startRelayEdge(options: RelayEdgeOptions) {
     const rate = rates[conn.claims.networkId] ?? 0;
     const scope = { networkId: conn.claims.networkId, nodeId: conn.claims.nodeId, peerNodeId: header.dstNodeId };
     try {
-      const charge = meter.reserveFrame(conn.claims.networkId, frame.length, isData);
+      const charge = meter.reserveFrame(conn.claims.networkId, frame.length, isData, conn.claims.direction);
       if (charge === null) {
         const target = dst;
         if (expected === undefined) meter.deferFrame(conn.claims.networkId, frame.length, isData,

@@ -16,6 +16,7 @@ export interface RelayTicketClaims {
   publicKeyHex: string;
   relayId: string;
   purpose: 'send' | 'receive';
+  direction?: 'out' | 'in';
   memberVersion: string;
   generation: number;
   expiresAt: number;
@@ -100,6 +101,8 @@ function parsedClaims(value: unknown, now: number, relayId: string): RelayTicket
       typeof claims.publicKeyHex !== 'string' || !/^[a-f0-9]{64}$/.test(claims.publicKeyHex) ||
       !verifySelfCertifyingNodeId(claims.nodeId, claims.publicKeyHex) ||
       claims.relayId !== relayId || (claims.purpose !== 'send' && claims.purpose !== 'receive') ||
+      (claims.direction !== undefined &&
+        (claims.purpose !== 'send' || (claims.direction !== 'out' && claims.direction !== 'in'))) ||
       typeof claims.memberVersion !== 'string' || !VERSION_PATTERN.test(claims.memberVersion) ||
       typeof claims.generation !== 'number' || !Number.isSafeInteger(claims.generation) ||
       (claims.purpose === 'receive' ? claims.generation < 1 : claims.generation !== 0) ||

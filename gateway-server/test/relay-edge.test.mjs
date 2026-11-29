@@ -4,9 +4,8 @@ import { once } from 'node:events';
 import { rmSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import WebSocket from 'ws';
-import { generatePeerIdentity, signRelayEdgeProof } from '../../lib/peer/crypto.js';
-import { probeStunNatType } from '../../lib/peer/punch.js';
 import { RelayAuthority } from '../dist/peer-hub/relay-authority.js';
 import { startRelayEdge } from '../dist/peer-hub/relay-edge.js';
 import { RelayTicketSigner } from '../dist/peer-hub/relay-ticket.js';
@@ -15,6 +14,12 @@ import { createGatewayApiServer } from '../dist/server.js';
 import { SqliteStore } from '../dist/store/sqlite-store.js';
 import { currentUtcYearMonth } from '../dist/store/types.js';
 import { makeTmpDir, TENANT_HASH } from './helpers/fixtures.mjs';
+
+const pluginLib = process.env.ZR_TEST_PLUGIN_LIB === undefined
+  ? new URL('../../lib/', import.meta.url)
+  : pathToFileURL(path.resolve(process.env.ZR_TEST_PLUGIN_LIB) + path.sep);
+const { generatePeerIdentity, signRelayEdgeProof } = await import(new URL('peer/crypto.js', pluginLib).href);
+const { probeStunNatType } = await import(new URL('peer/punch.js', pluginLib).href);
 
 async function setup(t, name) {
   const dir = makeTmpDir(`zr-${name}-`);
@@ -70,7 +75,7 @@ test('relay performs device-key authentication, forwards traffic and settles dur
     finally { await new Promise((resolve) => server.close(resolve)); }
   });
   async function dial(admission, identity, purpose) {
-    const ticket = authority.issue(admission, relayId, purpose);
+    const ticket = authority.issue(admission, relayId, purpose, 'in');
     assert.ok(ticket);
     const ws = new WebSocket(`ws://127.0.0.1:${edge.server.address().port}/edge/v1/ws`);
     sockets.push(ws);
@@ -113,6 +118,11 @@ test('relay performs device-key authentication, forwards traffic and settles dur
     assert.equal(binary, true);
     assert.deepEqual(data, frame);
   } finally { dataGranted.resolve(); }
+  const control = Buffer.from(frame);
+  control[3] = 4;
+  const receivedControl = once(rx, 'message');
+  tx.send(control);
+  assert.deepEqual((await receivedControl)[0], control);
   const closed = once(tx, 'close');
   authority.remove(sender);
   await edge.refresh();
@@ -122,15 +132,22 @@ test('relay performs device-key authentication, forwards traffic and settles dur
   const totals = await store.getRelayLedgerTotals(owner.id, currentUtcYearMonth());
   assert.equal(totals.dataBytes, frame.length);
   assert.equal(totals.reservedBytes, 0);
+  const direction = store.db.prepare(`SELECT SUM(inbound_bytes) AS inbound, SUM(outbound_bytes) AS outbound
+    FROM relay_batch_directions WHERE owner_id = ?`).get(owner.id);
+  assert.equal(totals.controlBytes, control.length);
+  assert.equal(direction.inbound, frame.length + control.length);
+  assert.equal(direction.outbound, 0);
 });
 
 test('usage journal replays a committed batch whose acknowledgement was lost', { timeout: 5000 }, async (t) => {
   const { dir, store, owner, network } = await setup(t, 'edge-journal');
   const file = path.join(dir, 'usage.sqlite');
   let loseAcknowledgement = true;
+  const reports = [];
   const backend = {
     reserve: (input) => store.reserveRelayLease(input),
     settle: async (input) => {
+      if (input.dataBytes > 0) reports.push(input);
       const result = await store.settleRelayBatch(input);
       if (loseAcknowledgement) throw new Error('acknowledgement lost');
       return result;
@@ -139,7 +156,7 @@ test('usage journal replays a committed batch whose acknowledgement was lost', {
   const meter = new RelayUsageMeter(file, 'edge-a', backend);
   meter.prepareNetwork(network.id);
   await new Promise(setImmediate);
-  const data = meter.reserveFrame(network.id, 125, true);
+  const data = meter.reserveFrame(network.id, 125, true, 'in');
   const control = meter.reserveFrame(network.id, 44, false);
   assert.ok(data && control);
   data();
@@ -148,6 +165,10 @@ test('usage journal replays a committed batch whose acknowledgement was lost', {
   loseAcknowledgement = false;
   const recovered = new RelayUsageMeter(file, 'edge-a', backend);
   await recovered.close();
+  assert.equal(reports.length, 2);
+  assert.deepEqual(reports[0], reports[1]);
+  assert.equal(reports[1].outboundBytes, 0);
+  assert.equal(reports[1].inboundBytes, 125);
   assert.deepEqual(await store.getRelayLedgerTotals(owner.id, currentUtcYearMonth()), {
     dataBytes: 125, controlBytes: 44, reservedBytes: 0,
   });

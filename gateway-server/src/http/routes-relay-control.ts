@@ -90,14 +90,20 @@ export function buildRelayControlRoutes(authority: RelayAuthority, onNat?: (reco
     }),
     route('usage', async (ctx, params) => {
       const body = await readJsonObjectBody(ctx.req, 4096);
+      const outboundBytes = body['outboundBytes'];
+      const inboundBytes = body['inboundBytes'];
       if (typeof body['bootId'] !== 'string' || typeof body['leaseId'] !== 'string' ||
           typeof body['sequence'] !== 'number' || typeof body['dataBytes'] !== 'number' ||
-          typeof body['controlBytes'] !== 'number' || typeof body['final'] !== 'boolean') {
+          typeof body['controlBytes'] !== 'number' || typeof body['final'] !== 'boolean' ||
+          ((outboundBytes !== undefined || inboundBytes !== undefined) &&
+            (typeof outboundBytes !== 'number' || typeof inboundBytes !== 'number'))) {
         throw new ApiError(400, 'INVALID_RELAY_BATCH', 'invalid relay usage batch');
       }
       const batch: RelayUsageBatch = {
         relayId: params.relayId ?? '', bootId: body['bootId'], leaseId: body['leaseId'],
         sequence: body['sequence'], dataBytes: body['dataBytes'], controlBytes: body['controlBytes'], final: body['final'],
+        ...(typeof outboundBytes === 'number' && typeof inboundBytes === 'number'
+          ? { outboundBytes, inboundBytes } : {}),
       };
       try { sendOk(ctx.res, await ctx.store.settleRelayBatch(batch)); }
       catch (error) {

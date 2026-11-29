@@ -229,7 +229,8 @@ function runTestChild(mode, schema, deadlineMs) {
   });
 
   test('relay ledger serializes shared owner grants and idempotent settlement across connections', async () => {
-    await exerciseRelayLedger(store);
+    await exerciseRelayLedger(store, async (bootId) => (await store.query(`SELECT owner_id, network_id, day, year_month,
+      outbound_bytes, inbound_bytes FROM relay_batch_directions WHERE boot_id = $1`, [bootId])).rows);
   });
 
   after(async () => {

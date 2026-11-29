@@ -36,7 +36,8 @@ const HEX8 = /^[0-9a-f]{8}$/;
 test('SQLite relay ledger shares an owner budget, settles once, and isolates UTC months', async (t) => {
   const store = new SqliteStore();
   t.after(() => store.close());
-  await exerciseRelayLedger(store);
+  await exerciseRelayLedger(store, (bootId) => store.db.prepare(`SELECT owner_id, network_id, day, year_month,
+    outbound_bytes, inbound_bytes FROM relay_batch_directions WHERE boot_id = ?`).all(bootId));
 });
 
 function tmpDir(label) {
