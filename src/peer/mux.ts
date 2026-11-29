@@ -357,6 +357,12 @@ export class PeerMux {
     return this.sessions.get(nodeId.toLowerCase())?.path ?? 'none'
   }
 
+  hasActiveTraffic(nodeId: string): boolean {
+    const session = this.sessions.get(nodeId.toLowerCase())
+    if (!session || session.closed || this.closed) return false
+    return session.arq.inflightTotal() > 0 || session.arq.queuedTotal() > 0
+  }
+
   sessionIds(): string[] {
     return [...this.sessions.keys()]
   }

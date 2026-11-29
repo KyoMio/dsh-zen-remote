@@ -713,7 +713,7 @@ function pumpUploadBody(
     cancel: () => {
       req.pause()
     },
-  }, new ByteLengthQueuingStrategy({ highWaterMark: 65_536 }))
+  }, new ByteLengthQueuingStrategy({ highWaterMark: 512 * 1024 }))
   return {
     body,
     received: () => received,

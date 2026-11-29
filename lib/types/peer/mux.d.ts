@@ -94,6 +94,7 @@ export declare class PeerMux {
     resetSession(nodeId: string): void;
     hasSession(nodeId: string): boolean;
     sessionPath(nodeId: string): PeerPath;
+    hasActiveTraffic(nodeId: string): boolean;
     sessionIds(): string[];
     close(): void;
     /**

@@ -3391,3 +3391,127 @@ test('Slice 4: parsePeerTuning sanitizes bounds/cross-field invariants and welco
   clock.advance(KEEPALIVE_MS)
   await waitFor(() => engine.status().peers[0]?.path === 'lan', 'promotes to lan once directPromoteRatio=0.85 & streak=1')
 })
+
+test('Perf: over-cap keepalive RTT samples during active ARQ transfer do not trigger false rtt-cap demotion', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-peer-busy-rtt-'))
+  const clock = manualClock()
+  const logs = []
+  const socketA = await openUdp()
+  const pongDelay = { ms: 20 }
+  const fakeA = makeGate(socketA)
+  fakeA.pongDelayMs = 0
+  fakeA.dropFirstPing = false
+  let lastPingAt = -1
+  let pongCount = 0
+  const sniffA = {
+    send: (...args) => {
+      const buf = args[0]
+      if (Buffer.isBuffer(buf) && buf.length >= 4 && buf[3] === PeerFrameType.PING) lastPingAt = clock.now()
+      return fakeA.send(...args)
+    },
+    on(ev, fn) {
+      if (ev !== 'message') return fakeA.on(ev, fn)
+      return fakeA.on('message', (buf, rinfo) => {
+        if (buf.length >= 4 && buf[3] === PeerFrameType.PONG) pongCount += 1
+        fn(buf, rinfo)
+      })
+    },
+    once: (...a) => fakeA.once(...a),
+    removeListener: (...a) => fakeA.removeListener(...a),
+    address: () => fakeA.address(),
+    unref: () => fakeA.unref(),
+    ref: () => fakeA.ref(),
+    bind: (...a) => fakeA.bind(...a),
+    close: () => fakeA.close(),
+  }
+  const identityA = ensurePeerIdentity(path.join(home, 'a-state.json'))
+  const socketB = await openUdp()
+  const gateB = makeGate(socketB)
+  gateB.dropFirstPing = false
+  gateB.pongDelayMs = 20
+  const identityB = generatePeerIdentity()
+  const gateway = await startRttGateway({
+    rttCap: 100,
+    peers: () => [{
+      nodeId: identityB.nodeId,
+      publicKeyHex: identityB.publicKeyHex,
+      name: 'peer-B',
+      lanEndpoints: [endpointOf(socketB)],
+    }],
+  })
+  let mountedFetch = null
+  const engine = createPeerEngine({
+    stateFile: path.join(home, 'a-state.json'),
+    identity: identityA,
+    relayPool: {
+      maxServers: () => 8,
+      mountVirtual: (input) => {
+        mountedFetch = input.fetchImpl
+        return { entryId: input.entryId, serverId: input.serverId, serverName: input.serverName, displayName: input.serverName }
+      },
+      unmountVirtual: () => true,
+      updateVirtualName: () => true,
+      reconnect: () => Promise.resolve(true),
+    },
+    relayHandler: () => undefined,
+    relaySecret: () => 'test',
+    serverName: () => 'node-A',
+    udpSocket: sniffA,
+    udpProbe: null,
+    clock,
+    log: (line) => logs.push(line),
+    punch: { keepAliveMs: 1000, keepAliveLostFrames: 10, fastConfirmDelayMs: 0, pingRetryDelayMs: 0 },
+  })
+  const mgrB = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: identityB,
+    socket: gateB,
+    clock,
+    keepAliveMs: 1000,
+    keepAliveLostFrames: 10,
+  })
+  await mgrB.ready()
+  writePeerNetwork(path.join(home, 'a-state.json'), {
+    gatewayWsUrl: gateway.wsUrl,
+    gatewayHttpOrigin: `http://127.0.0.1:${gateway.httpPort}`,
+    networkId: NET_ID,
+    joinedAt: 1,
+  })
+  t.after(async () => {
+    const cB = waitClose(socketB)
+    const cA = waitClose(socketA)
+    mgrB.close()
+    engine.stop()
+    await cB
+    await cA
+    await gateway.close()
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+  engine.resumeFromState()
+  mgrB.beginPunch({ peerNodeId: identityA.nodeId, peerPublicKeyHex: identityA.publicKeyHex, lanEndpoints: [] })
+  await waitFor(() => logs.some((l) => l.includes('direct ready')) && mountedFetch !== null, 'direct ready & mounted')
+
+  const emitSample = async (rtt) => {
+    gateB.pongDelayMs = rtt
+    const prevPings = lastPingAt
+    const prevPongs = pongCount
+    clock.advanceUntil(() => lastPingAt !== prevPings, 2500)
+    await waitFor(() => pongCount > prevPongs, 'pong received', 1000)
+  }
+
+  // Establish direct lan path at 20ms (< 100ms cap)
+  await emitSample(20)
+  await emitSample(20)
+  await waitFor(() => engine.status().peers[0]?.path === 'lan', 'promoted to lan')
+
+  // Start an in-flight ARQ write (unacked by bare PeerPunchManager) -> active traffic!
+  const inflightPromise = mountedFetch('http://peer.local/upload', { method: 'POST', body: Buffer.alloc(4096, 0x41) })
+  inflightPromise.catch(() => {})
+  await sleep(10)
+
+  // Over-cap queueing spikes (500ms > 100ms) while ARQ has active traffic must NOT demote to relay!
+  await emitSample(500)
+  await emitSample(500)
+  assert.equal(engine.status().peers[0]?.path, 'lan', 'must stay on direct path while ARQ traffic is active')
+  assert.ok(!logs.some((l) => l.includes('over cap')), 'must not log rtt-cap demotion while transfer is active')
+})
