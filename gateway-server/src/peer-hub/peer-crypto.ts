@@ -73,8 +73,9 @@ export function verifyEd25519(message: Buffer, publicKeyHex: string, signatureHe
   }
 }
 
-export function gatewayAuthMessage(networkId: string, nodeId: string, challengeHex: string, timestamp: number): Buffer {
-  return Buffer.from(`${AUTH_DOMAIN}|${networkId}|${nodeId}|${challengeHex}|${timestamp}`, 'utf8');
+export function gatewayAuthMessage(networkId: string, nodeId: string, challengeHex: string, timestamp: number, runtimeId?: string): Buffer {
+  const runtime = runtimeId === undefined ? '' : `|${runtimeId.toLowerCase()}`;
+  return Buffer.from(`${AUTH_DOMAIN}|${networkId}|${nodeId}|${challengeHex}|${timestamp}${runtime}`, 'utf8');
 }
 
 /**
@@ -88,12 +89,14 @@ export function verifyGatewayChallengeSignature(params: {
   challengeHex: string;
   timestamp: number;
   signatureHex: string;
+  runtimeId?: string;
 }): boolean {
   const { networkId, nodeId, publicKeyHex, timestamp } = params;
   if (typeof params.challengeHex !== 'string' || params.challengeHex.length === 0 || params.challengeHex.length % 2 !== 0 || !LOWER_HEX.test(params.challengeHex.toLowerCase())) return false;
   if (typeof timestamp !== 'number' || !Number.isInteger(timestamp)) return false;
   if (!verifySelfCertifyingNodeId(nodeId, publicKeyHex)) return false;
-  const message = gatewayAuthMessage(networkId.toLowerCase(), nodeId.toLowerCase(), params.challengeHex.toLowerCase(), timestamp);
+  if (params.runtimeId !== undefined && !/^[0-9a-f]{32}$/i.test(params.runtimeId)) return false;
+  const message = gatewayAuthMessage(networkId.toLowerCase(), nodeId.toLowerCase(), params.challengeHex.toLowerCase(), timestamp, params.runtimeId);
   return verifyEd25519(message, publicKeyHex, params.signatureHex);
 }
 

@@ -39,6 +39,7 @@ export interface GatewayConfig {
   maxPreAuthPerIp?: number;
   pairingOAuthEnabled?: boolean;
   relayAuthorityFile?: string;
+  peerReconnectGraceMs?: number;
 }
 
 type Env = Record<string, string | undefined>;
@@ -101,6 +102,8 @@ export function resolveGatewayConfig(env: Env = process.env, cwd: string = proce
     autoUpdateEnabled: autoUpdateRaw !== 'false' && autoUpdateRaw !== '0',
     ...(trustedProxies !== undefined ? { trustedProxies } : {}),
     ...(maxPreAuthPerIp !== undefined ? { maxPreAuthPerIp } : {}),
+    ...(optionalNonEmpty(env, 'ZR_GATEWAY_PEER_RECONNECT_GRACE_MS') !== undefined
+      ? { peerReconnectGraceMs: intInRange(env, 'ZR_GATEWAY_PEER_RECONNECT_GRACE_MS', 15_000, 0, 2_147_483_647) } : {}),
     ...(env['ZR_GATEWAY_PAIRING_OAUTH'] === '1' || env['ZR_GATEWAY_PAIRING_OAUTH'] === 'true' ? { pairingOAuthEnabled: true } : {}),
     ...(optionalNonEmpty(env, 'ZR_GATEWAY_RELAY_AUTHORITY_FILE') !== undefined
       ? { relayAuthorityFile: env['ZR_GATEWAY_RELAY_AUTHORITY_FILE'] } : {}),

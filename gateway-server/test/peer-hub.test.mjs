@@ -171,14 +171,15 @@ function wsSendJson(ws, obj) {
  * 走完挑战应答：读 challenge、（可选）算 join key 证明、签名 auth 上送。
  * 返回收到的 challenge 消息；后续 welcome 由调用方读。
  */
-async function authNode(ws, node, { networkId, joinKey, name, lanEndpoints = [], timestamp = Date.now(), omitProof = false, badSignature = false, badIdentity = false, pauseHold = false, reconnect = false, pluginVersion, recommendedGatewayVersion, wireCompatLevel, minRequiredWireCompatLevel } = {}) {
+async function authNode(ws, node, { networkId, joinKey, name, lanEndpoints = [], timestamp = Date.now(), omitProof = false, badSignature = false, badIdentity = false, pauseHold = false, reconnect = false, pluginVersion, recommendedGatewayVersion, wireCompatLevel, minRequiredWireCompatLevel, runtimeId } = {}) {
   const challenge = await wsJson(ws);
   assert.equal(challenge.type, 'challenge');
   assert.match(challenge.challengeHex, /^[0-9a-f]{64}$/);
   const presentedNodeId = badIdentity ? 'deadbeef' : node.nodeId;
+  const message = authMessage(networkId, presentedNodeId, challenge.challengeHex, timestamp);
   const signatureHex = badSignature
     ? 'ff'.repeat(64)
-    : edSign(node.privateKeyHex, node.publicKeyHex, authMessage(networkId, presentedNodeId, challenge.challengeHex, timestamp));
+    : edSign(node.privateKeyHex, node.publicKeyHex, runtimeId === undefined ? message : Buffer.concat([message, Buffer.from('|' + runtimeId)]));
   const auth = {
     type: 'auth',
     networkId,
@@ -194,6 +195,7 @@ async function authNode(ws, node, { networkId, joinKey, name, lanEndpoints = [],
   }
   if (pauseHold) auth.pauseHold = true;
   if (reconnect) auth.reconnect = true;
+  if (runtimeId !== undefined) auth.runtimeId = runtimeId;
   if (pluginVersion !== undefined) auth.pluginVersion = pluginVersion;
   if (recommendedGatewayVersion !== undefined) auth.recommendedGatewayVersion = recommendedGatewayVersion;
   if (wireCompatLevel !== undefined) auth.wireCompatLevel = wireCompatLevel;
@@ -490,6 +492,7 @@ async function startGateway(opts = {}) {
     ...(opts.now !== undefined ? { now: opts.now } : {}),
     ...(opts.pingIntervalMs !== undefined ? { pingIntervalMs: opts.pingIntervalMs } : {}),
     ...(opts.pongTimeoutMs !== undefined ? { pongTimeoutMs: opts.pongTimeoutMs } : {}),
+    ...(opts.reconnectGraceMs !== undefined ? { reconnectGraceMs: opts.reconnectGraceMs } : {}),
     ...(opts.maxTargetBufferedBytes !== undefined ? { maxTargetBufferedBytes: opts.maxTargetBufferedBytes } : {}),
     ...(opts.preAuthTimeoutMs !== undefined ? { preAuthTimeoutMs: opts.preAuthTimeoutMs } : {}),
     ...(opts.maxPreAuthSockets !== undefined ? { maxPreAuthSockets: opts.maxPreAuthSockets } : {}),
@@ -546,16 +549,16 @@ async function startGateway(opts = {}) {
  * 建一个 key 模式网络并让 A、B 两节点入网，逐条读掉 join 广播
  * （welcome × 2、peer-joined、punch × 2），返回干净的连接句柄。
  */
-async function setupPair(gw, { mode = 'key', maxPeers } = {}) {
+async function setupPair(gw, { mode = 'key', maxPeers, runtimeA, runtimeB } = {}) {
   const net = await createNetwork(gw, { mode, maxPeers });
   const a = identity();
   const b = identity();
   const wsA = await wsOpen(gw.base);
-  await authNode(wsA, a, { networkId: net.id, joinKey: net.joinKey, name: 'alpha' });
+  await authNode(wsA, a, { networkId: net.id, joinKey: net.joinKey, name: 'alpha', runtimeId: runtimeA });
   const welcomeA = await wsJson(wsA);
   assert.equal(welcomeA.status, 'authorized');
   const wsB = await wsOpen(gw.base);
-  await authNode(wsB, b, { networkId: net.id, joinKey: net.joinKey, name: 'bravo' });
+  await authNode(wsB, b, { networkId: net.id, joinKey: net.joinKey, name: 'bravo', runtimeId: runtimeB });
   const welcomeB = await wsJson(wsB);
   assert.equal(welcomeB.status, 'authorized');
   assert.deepEqual(welcomeB.peers.map((p) => p.nodeId), [a.nodeId]);
@@ -572,10 +575,60 @@ async function setupPair(gw, { mode = 'key', maxPeers } = {}) {
   assert.equal(punchAtA.type, 'punch-coordinate');
   assert.equal(punchAtA.peerNodeId, b.nodeId);
   assert.equal(punchAtA.publicKeyHex, b.publicKeyHex);
-  return { net, a, b, wsA, wsB };
+  return { net, a, b, wsA, wsB, welcomeA, welcomeB };
 }
 
 // ---------------------------------------------------------------- 测试
+
+test('control reconnect preserves authenticated runtime only within grace; pause and legacy bypass it', async (t) => {
+  const gw = await startGateway({ reconnectGraceMs: 1400 });
+  t.after(() => gw.close());
+  const runtimeA = 'ab'.repeat(16);
+  const runtimeB = 'cd'.repeat(16);
+  const { net, a, wsA, wsB, welcomeA } = await setupPair(gw, { runtimeA, runtimeB });
+  const reconnect = async (runtimeId) => {
+    const ws = await wsOpen(gw.base);
+    await authNode(ws, a, { networkId: net.id, reconnect: true, pauseHold: true, runtimeId });
+    const welcome = await wsJson(ws);
+    assert.equal(welcome.status, 'authorized');
+    return { ws, welcome };
+  };
+  assert.match(welcomeA.continuityId, /^[a-f0-9]{32}$/);
+  wsA.terminate();
+  await wsClosed(wsA);
+  await wsSilence(wsB);
+  const same = await reconnect(runtimeA);
+  assert.equal(same.welcome.continuityId, welcomeA.continuityId);
+  assert.notEqual(same.welcome.connSeq, welcomeA.connSeq);
+  assert.equal((await wsJson(wsB)).type, 'peer-joined');
+  assert.equal((await wsJson(wsB)).type, 'punch-coordinate');
+
+  same.ws.terminate();
+  await wsClosed(same.ws);
+  await wsSilence(wsB);
+  const different = await reconnect('ef'.repeat(16));
+  assert.notEqual(different.welcome.continuityId, welcomeA.continuityId);
+  assert.equal((await wsJson(wsB)).type, 'peer-left');
+  assert.equal((await wsJson(wsB)).type, 'peer-joined');
+  assert.equal((await wsJson(wsB)).type, 'punch-coordinate');
+  different.ws.terminate();
+  await wsClosed(different.ws);
+  await wsSilence(wsB);
+  assert.equal((await wsJson(wsB, { timeoutMs: 2500 })).type, 'peer-left');
+
+  const fresh = await reconnect('ef'.repeat(16));
+  assert.notEqual(fresh.welcome.continuityId, different.welcome.continuityId);
+  assert.equal((await wsJson(wsB)).type, 'peer-joined');
+  assert.equal((await wsJson(wsB)).type, 'punch-coordinate');
+  const paused = await api(gw.base, 'POST', `/api/v1/networks/${net.id}/members/${a.nodeId}/pause`, { cookie: gw.tenantCookie });
+  assert.equal(paused.status, 200);
+  assert.equal((await wsJson(wsB, { timeoutMs: 500 })).type, 'peer-paused');
+  await wsClosed(fresh.ws);
+
+  const legacy = await setupPair(gw, { runtimeA });
+  legacy.wsA.terminate();
+  assert.equal((await wsJson(legacy.wsB, { timeoutMs: 500 })).type, 'peer-left');
+});
 
 describe('PeerRateLimiter（令牌桶 + 滑窗）', () => {
   test('突发容量 1 秒量、超限丢弃、随时间回填', () => {

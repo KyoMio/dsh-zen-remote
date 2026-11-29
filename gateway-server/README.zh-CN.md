@@ -101,6 +101,7 @@ node --experimental-sqlite dist/main.js
 | `ZR_GATEWAY_RELAY_RATE_KBPS` | `4096`（范围 64–1048576） | 单成员的中转限速（KB/s），只限制经网关中转的流量，直连流量不经过网关 |
 | `ZR_GATEWAY_TRUSTED_PROXIES` | （空） | 逗号分隔的受信任反代 IP 列表（留空则忽略代理头，直接按 socket 对端地址限流） |
 | `ZR_GATEWAY_MAX_PRE_AUTH_PER_IP` | `16`（范围 1–65535） | 单客户端 IP 允许的最大并发未认证 / 认证中 `/peer/v1/ws` 连接数 |
+| `ZR_GATEWAY_PEER_RECONNECT_GRACE_MS` | `15000` | 向兼容客户端广播意外离线前的宽限期（毫秒）；`0` 禁用。转发路由立即摘除，仅同一已认证运行实例可续接。 |
 
 ---
 

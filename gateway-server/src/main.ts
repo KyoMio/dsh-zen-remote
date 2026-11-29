@@ -174,6 +174,7 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
       getLatestKnownPluginVersion: () => updateManager.getLatestPluginVersion(),
       ...(config.trustedProxies !== undefined ? { trustedProxies: config.trustedProxies } : {}),
       ...(config.maxPreAuthPerIp !== undefined ? { maxPreAuthPerIp: config.maxPreAuthPerIp } : {}),
+      ...(config.peerReconnectGraceMs !== undefined ? { reconnectGraceMs: config.peerReconnectGraceMs } : {}),
     });
     const udp = new UdpStunService({
       primaryPort: config.port,

@@ -465,6 +465,7 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
   const relayedBinary = [];
   const inboundControl = [];
   const natObservations = [];
+  const controlSockets = new Map();
 
   before(async () => {
     gwDataDir = makeTmpDir('zr-peer-e2e-gw-');
@@ -503,7 +504,9 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
           return;
         }
         try {
-          inboundControl.push(JSON.parse(Buffer.from(data).toString('utf8')));
+          const message = JSON.parse(Buffer.from(data).toString('utf8'));
+          inboundControl.push(message);
+          if (message.type === 'auth') controlSockets.set(message.nodeId, ws);
         } catch { /* ignore */ }
       });
       return origSetup(ws, remoteIp);
@@ -513,6 +516,35 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
   after(async () => {
     if (gw !== undefined) await gw.close();
     if (gwDataDir !== undefined) fs.rmSync(gwDataDir, { recursive: true, force: true });
+  });
+
+  test('an unexpected control disconnect keeps the same active mux stream after authentication', async (t) => {
+    const net = await createNetwork(gw);
+    const A = await startNode(t, gw, { name: 'continuity-a', firewall: true });
+    const B = await startNode(t, gw, { name: 'continuity-b', firewall: true });
+    const invite = inviteUri(gw, net.id, net.joinKey);
+    await A.engine.joinNetwork(invite);
+    await B.engine.joinNetwork(invite);
+    const virtual = await waitPeerOnline(A, B.identity.nodeId);
+    const stream = virtual.client.openStream('workspace', 'follow', { request: {} });
+    const frames = [];
+    const consuming = (async () => { for await (const frame of stream) frames.push(frame); })();
+    consuming.catch(() => {});
+    await waitFor(() => B.followGates.length === 1, 'original stream open');
+    const gate = B.followGates[0];
+    gate.push({ type: 'upsert', workspace: { id: 'before', name: 'before' } });
+    await waitFor(() => frames.length === 1, 'original stream data');
+
+    const previous = controlSockets.get(B.identity.nodeId);
+    assert.ok(previous);
+    previous.terminate();
+    await waitFor(() => controlSockets.get(B.identity.nodeId) !== previous && B.engine.status().gatewayState === 'authorized', 'reconnection');
+    gate.push({ type: 'upsert', workspace: { id: 'after', name: 'after' } });
+    await waitFor(() => frames.length === 2, 'resumed stream data');
+    gate.finish();
+    await consuming;
+    assert.equal(A.relayPool.getByServerId(B.identity.nodeId).client, virtual.client);
+    assert.equal(B.followGates.length, 1);
   });
 
   for (const mode of ['browser', 'device']) {

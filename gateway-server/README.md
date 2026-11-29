@@ -100,6 +100,7 @@ All optional; defaults apply when omitted. Invalid configuration values fail fas
 | `ZR_GATEWAY_RELAY_RATE_KBPS` | `4096` (`64–1048576`) | Per-member relay rate cap (KB/s, `1024 B/s`); direct peer traffic does not traverse the gateway |
 | `ZR_GATEWAY_TRUSTED_PROXIES` | *(empty)* | Comma-separated trusted reverse proxy IPs (empty = ignore proxy headers and rate-limit by socket peer IP) |
 | `ZR_GATEWAY_MAX_PRE_AUTH_PER_IP` | `16` (`1–65535`) | Max concurrent pre-auth / authenticating `/peer/v1/ws` connections per client IP |
+| `ZR_GATEWAY_PEER_RECONNECT_GRACE_MS` | `15000` | Delay before reporting an unexpected peer disconnect to compatible clients; `0` disables continuity. Routing stops immediately; a device may resume only with the same authenticated runtime. |
 
 ---
 

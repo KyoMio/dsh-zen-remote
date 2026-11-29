@@ -74,6 +74,7 @@ export declare function signGatewayChallenge(params: {
     networkId: string;
     nodeId: string;
     timestamp: number;
+    runtimeId?: string;
 }): string;
 /**
  * Verify a gateway admission signature. The nodeId/publicKey self-
@@ -88,6 +89,7 @@ export declare function verifyGatewayChallenge(params: {
     nodeId: string;
     timestamp: number;
     signatureHex: string;
+    runtimeId?: string;
 }): boolean;
 export declare function gatewayLeaveMessage(params: {
     networkId: string;
