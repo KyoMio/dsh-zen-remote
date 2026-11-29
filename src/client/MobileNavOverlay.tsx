@@ -217,6 +217,11 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
     const ensure = (): void => {
       const dialog = document.querySelector('[aria-modal="true"]')
       if (dialog === null) return
+      // DSH 0.2.2+ lays out SettingsPanel as a 4-child CSS Grid (`navTitle`,
+      // `nav`, `header`, `options`) where `_header` already shares row 1 with
+      // `_navTitle`; moving it into `_nav` breaks the grid layout. Only
+      // legacy DSH <=0.2.1 (where `_navTitle` lives inside `_nav`) needs this.
+      if (dialog.querySelector(':scope > [class$="_navTitle"]') !== null) return
       const nav = dialog.querySelector(':scope > [class$="_nav"]')
       const header = dialog.querySelector('[class$="_header"]')
       if (nav === null || header === null) return

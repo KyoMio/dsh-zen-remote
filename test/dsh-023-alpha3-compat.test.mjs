@@ -548,4 +548,36 @@ test('MobileHomeChips: scanPanelListFrom harvests panel rows, excludes More/unpi
   assert.match(homeSource, /data-mobile-nav="hero-back"[\s\S]*?GO_HOME_EVENT/)
 })
 
+test('Mobile Settings (DSH 0.2.2+): applies safe-area insets without squeezing width or reparenting _header', () => {
+  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
+  const patched = bundle.replace(
+    '__modules["client/index.js"](__localRequire, module, module.exports);',
+    'return { LAYOUT_CSS: __localRequire("./client/styles/layout.css.js").LAYOUT_CSS, MISC_CSS: __localRequire("./client/styles/misc.css.js").MISC_CSS };',
+  )
+  let styles
+  new Function('window', patched)({
+    __ModuleLoader__: {
+      load(reg) {
+        styles = reg.factory(() => ({}))
+      },
+    },
+  })
+
+  assert.match(
+    styles.LAYOUT_CSS,
+    /\[aria-modal="true"\]:not\(:has\(> :first-child > :last-child > button\)\):not\(\[data-mobile-nav="info-sheet"\]\):not\(\[data-mobile-nav="share-range-sheet"\]\):not\(\[data-shortcut-modal="settings"\]\)/,
+  )
+  assert.match(
+    styles.MISC_CSS,
+    /@media \(max-width: 767px\) \{\s*\[data-shortcut-modal="settings"\]:has\(> \[class\$="_navTitle"\]\) \{[^}]*box-sizing: border-box !important;[^}]*width: 100% !important;[^}]*max-width: none !important;[^}]*padding-top: var\(--mnav-sat\) !important;[^}]*padding-bottom: var\(--mnav-sab\) !important;/,
+  )
+  assert.match(
+    styles.MISC_CSS,
+    /@media \(min-width: 768px\) and \(max-width: 1023px\)[\s\S]*?\[data-shortcut-modal="settings"\]:has\(> \[class\$="_navTitle"\]\) \{\s*max-height: min\(800px, calc\(100dvh - 24px - var\(--mnav-sat\) - var\(--mnav-sab\)\)\) !important;/,
+  )
+
+  const overlaySrc = readFileSync(join(ROOT, 'src', 'client', 'MobileNavOverlay.tsx'), 'utf8')
+  assert.match(overlaySrc, /if \(dialog\.querySelector\(':scope > \[class\$="_navTitle"\]'\) !== null\) return/)
+})
+
 

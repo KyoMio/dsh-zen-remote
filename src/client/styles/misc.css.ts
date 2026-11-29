@@ -71,6 +71,20 @@ export const MISC_CSS = `  /* ---------- hero composer on mobile ----------
   }
 }
 
+/* ---------- phone (<768px): DSH 0.2.2+ full-viewport Settings safe-area inset ---------- */
+@media (max-width: 767px) {
+  [data-shortcut-modal="settings"]:has(> [class$="_navTitle"]) {
+    box-sizing: border-box !important;
+    width: 100% !important;
+    max-width: none !important;
+    height: 100% !important;
+    padding-top: var(--mnav-sat) !important;
+    padding-bottom: var(--mnav-sab) !important;
+    padding-left: env(safe-area-inset-left, 0px) !important;
+    padding-right: env(safe-area-inset-right, 0px) !important;
+  }
+}
+
 /* ---------- tablet / wide mobile: keep sheets from becoming full-width ----------
    Below 768px the near-full-width sheets are the right call for a phone.
    On wider but still sub-desktop viewports (foldables, tablet portrait,
@@ -90,6 +104,9 @@ export const MISC_CSS = `  /* ---------- hero composer on mobile ----------
     margin-right: auto !important;
     width: min(calc(100vw - 32px), 720px) !important;
     max-width: min(calc(100vw - 32px), 720px) !important;
+  }
+  [data-shortcut-modal="settings"]:has(> [class$="_navTitle"]) {
+    max-height: min(800px, calc(100dvh - 24px - var(--mnav-sat) - var(--mnav-sab))) !important;
   }
 
   /* The dsh-web-ui explorer / preview bottom sheets: same treatment — keep
