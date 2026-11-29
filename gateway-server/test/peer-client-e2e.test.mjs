@@ -452,6 +452,12 @@ test('PeerEngine routes through its peer’s edge and falls back without remount
   const active = await waitPeerOnline(B, A.identity.nodeId);
   const listed = await active.client.invoke('session', 'list', { request: {} });
   assert.ok(listed.items.some((i) => i.sessionId === 's-edge'));
+  await waitFor(async () => {
+    if (settled.some((batch) => batch.relayId === 'edge-a' && batch.dataBytes > 0)) return true;
+    const next = await active.client.invoke('session', 'list', { request: {} });
+    assert.ok(next.items.some((i) => i.sessionId === 's-edge'));
+    return false;
+  }, 'active requests start using the on-demand edge sender');
   await waitFor(() => settled.some((batch) => batch.relayId === 'edge-a' && batch.dataBytes > 0), 'edge forwarded and reported DATA');
   await edge.close();
   edge = undefined;
@@ -575,6 +581,11 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
         assert.equal((await fetch(redirect)).status, 200);
       }
       await waitFor(() => client.status().state === 'ready', `${mode} token`, 8000);
+      if (mode === 'browser') {
+        const created = await client.create('OAuth manual approvals', 'manual');
+        assert.equal(created.admissionMode, 'manual');
+        assert.deepEqual(await client.rename(created.id, 'Renamed by OAuth'), { ...created, name: 'Renamed by OAuth' });
+      }
       const selected = (await client.networks()).find(({ id }) => id === network.id);
       assert.deepEqual(selected, { id: network.id, name: network.name, admissionMode: network.admissionMode });
       const { permit } = await client.permit(network.id, publicKeyHex);

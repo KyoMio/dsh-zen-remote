@@ -9,7 +9,10 @@ type TicketWaiter = (ticket: string | null) => void
 type Dialed = { ws: WsClient; generation: number; stun: unknown }
 type EdgeObservation = { origin: string; generation: number; stun: unknown }
 type ReceiveLink = Dialed & Endpoint
-const TICK_MS = 1500
+export type RelayEdgeProbe = { relayId: string; rttMs: number | null }
+const FAST_PROBE_MS = 1500
+const IDLE_PROBE_MS = 5 * 60_000
+const ACTIVE_PROBE_WINDOW_MS = 30_000
 const OVERLAP_MS = 10_000
 
 function endpoint(value: unknown): Endpoint | null {
@@ -43,7 +46,12 @@ export class PeerEdgeRelay {
   #receiver: ReceiveLink | null = null
   #candidate: { relayId: string; streak: number } | null = null
   #probe: Promise<void> | null = null
-  #timer: ReturnType<typeof setInterval> | null = null
+  #timer: ReturnType<typeof setTimeout> | null = null
+  #probePeriod = 0
+  #fastUntil = 0
+  #recoveryUntil = 0
+  #receivedCatalog = false
+  #observations: RelayEdgeProbe[] = []
   #epoch = 0
 
   constructor(private readonly opts: {
@@ -57,6 +65,7 @@ export class PeerEdgeRelay {
   get relayId(): string | null { return this.#receiver?.relayId ?? null }
   get generation(): number | undefined { return this.#receiver?.generation }
   get stunRoute(): EdgeObservation | null { return this.#receiver }
+  get probes(): readonly RelayEdgeProbe[] { return this.#observations }
 
   handle(message: Record<string, unknown>): boolean {
     if (message['type'] === 'relay-catalog') {
@@ -71,11 +80,10 @@ export class PeerEdgeRelay {
         this.#setRoute(route)
       }
       for (const id of this.#routes.keys()) if (!seen.has(id)) this.removePeer(id)
-      if (this.#timer === null) {
-        this.#timer = setInterval(() => this.refresh(), TICK_MS)
-        this.#timer.unref()
-      }
+      if (!this.#receivedCatalog) this.#recoveryUntil = Date.now() + ACTIVE_PROBE_WINDOW_MS
+      this.#receivedCatalog = true
       this.#measure()
+      this.#scheduleProbe()
       return true
     }
     if (message['type'] === 'relay-residence') {
@@ -103,8 +111,7 @@ export class PeerEdgeRelay {
     this.#routes.set(route.nodeId, route)
     if (old?.generation === route.generation) return
     this.#blocked.delete(route.nodeId)
-    if (this.#senders.has(route.relayId)) this.opts.routeChanged(route.nodeId)
-    else void this.#sender(route.relayId)
+    this.opts.routeChanged(route.nodeId)
   }
 
   removePeer(nodeId: string): void {
@@ -116,10 +123,32 @@ export class PeerEdgeRelay {
     this.opts.control({ type: 'relay-catalog' })
   }
 
+  #scheduleProbe(): void {
+    if (!this.#receivedCatalog) return
+    const now = Date.now()
+    const recovering = this.#receiver === null && now < this.#recoveryUntil
+    const period = now < this.#fastUntil || recovering || this.#candidate !== null ? FAST_PROBE_MS : IDLE_PROBE_MS
+    if (this.#timer !== null && this.#probePeriod === period) return
+    if (this.#timer !== null) clearTimeout(this.#timer)
+    this.#probePeriod = period
+    this.#timer = setTimeout(() => {
+      this.#timer = null
+      this.refresh()
+      this.#scheduleProbe()
+    }, period)
+    this.#timer.unref()
+  }
+
+  #activity(): void {
+    this.#fastUntil = Date.now() + ACTIVE_PROBE_WINDOW_MS
+    this.#scheduleProbe()
+  }
+
   trySend(bytes: Uint8Array): boolean {
-    if (this.#routes.size === 0) return false
+    if (!this.#receivedCatalog) return false
     const hdr = decodeFrameHeader(bytes)
     if (hdr === null) return false
+    if (hdr.frameType === PeerFrameType.DATA) this.#activity()
     const route = this.#routes.get(hdr.dstNodeId)
     if (route === undefined || route.expiresAt <= Date.now()) return false
     const blocked = this.#blocked.get(hdr.dstNodeId)
@@ -169,6 +198,8 @@ export class PeerEdgeRelay {
         if (!ready) finish(null)
         if (epoch === this.#epoch && this.#receiver?.ws === ws) {
           this.#receiver = null
+          this.#recoveryUntil = Date.now() + ACTIVE_PROBE_WINDOW_MS
+          this.#scheduleProbe()
           this.opts.receiveRouteChanged(null)
           this.refresh()
           this.#measure()
@@ -181,7 +212,10 @@ export class PeerEdgeRelay {
       ws.on('message', (data, binary) => {
         if (epoch !== this.#epoch) { ws.close(); return }
         if (binary) {
-          if (role === 'receive') this.opts.receive(data)
+          if (role === 'receive') {
+            if (decodeFrameHeader(data)?.frameType === PeerFrameType.DATA) this.#activity()
+            this.opts.receive(data)
+          }
           return
         }
         try {
@@ -194,6 +228,7 @@ export class PeerEdgeRelay {
             finish({ ws, generation: msg['generation'], stun: msg['stun'] })
           } else if (ready && msg['type'] === 'drain' && ws === this.#receiver?.ws) {
             this.#catalog.delete(ep.relayId)
+            this.#activity()
             this.refresh()
             this.#measure()
           } else if (ready && msg['type'] === 'relay-miss' && typeof msg['nodeId'] === 'string') {
@@ -234,21 +269,29 @@ export class PeerEdgeRelay {
   }
 
   #measure(): void {
-    if (this.#probe !== null || this.#catalog.size === 0) return
+    if (this.#probe !== null) return
+    if (this.#catalog.size === 0) { this.#observations = []; return }
     const epoch = this.#epoch
     const pending = (async () => {
-      const samples = await Promise.all([...this.#catalog.values()].map(async (ep) => {
+      const endpoints = [...this.#catalog.values()]
+      const samples = await Promise.all(endpoints.map(async (ep) => {
         const start = performance.now()
         try {
           const response = await fetch(new URL('/edge/v1/ping', ep.origin), { signal: AbortSignal.timeout(1000), redirect: 'error' })
           const elapsed = performance.now() - start
-          return response.status === 204 && await this.#sender(ep.relayId) !== null ? { ...ep, elapsed } : null
+          return response.status === 204 ? { ...ep, elapsed } : null
         } catch { return null }
       }))
       if (this.#epoch !== epoch) return
+      this.#observations = endpoints.map(({ relayId }, index) => ({
+        relayId, rttMs: samples[index]?.elapsed === undefined ? null : Math.round(samples[index].elapsed),
+      }))
       const available = samples.filter((sample) => sample !== null).sort((a, b) => a.elapsed - b.elapsed)
       const best = available[0]
-      if (best === undefined) return
+      if (best === undefined) {
+        this.#candidate = null
+        return
+      }
       const old = this.#receiver
       const current = available.find((sample) => sample.relayId === old?.relayId)
       if (current !== undefined) {
@@ -260,18 +303,28 @@ export class PeerEdgeRelay {
         this.#candidate = { relayId: best.relayId, streak }
         if (streak < 2) return
       }
-      const next = await this.#dial(best, 'receive')
+      let selected = best
+      let next = null
+      for (const sample of current === undefined ? available : [best]) {
+        if (this.#epoch !== epoch) return
+        next = await this.#dial(sample, 'receive')
+        if (next !== null) { selected = sample; break }
+      }
       if (next === null) return
       if (this.#epoch !== epoch || next.ws.state !== 'open') { next.ws.close(); return }
-      this.#receiver = { ...next, relayId: best.relayId, origin: best.origin }
-      this.opts.receiveRouteChanged({ origin: best.origin, generation: next.generation, stun: next.stun })
+      this.#receiver = { ...next, relayId: selected.relayId, origin: selected.origin }
+      this.opts.receiveRouteChanged({ origin: selected.origin, generation: next.generation, stun: next.stun })
       this.#candidate = null
       if (old !== null && old.ws.state === 'open') {
         const timer = setTimeout(() => { this.#retiring.delete(old.ws); old.ws.close() }, OVERLAP_MS)
         timer.unref()
         this.#retiring.set(old.ws, timer)
       }
-    })().finally(() => { if (this.#probe === pending) this.#probe = null })
+    })().finally(() => {
+      if (this.#probe !== pending) return
+      this.#probe = null
+      this.#scheduleProbe()
+    })
     this.#probe = pending
   }
 
@@ -284,8 +337,12 @@ export class PeerEdgeRelay {
     this.#receiver = null
     this.#candidate = null
     this.#probe = null
-    if (this.#timer !== null) clearInterval(this.#timer)
+    if (this.#timer !== null) clearTimeout(this.#timer)
     this.#timer = null
+    this.#receivedCatalog = false
+    this.#observations = []
+    this.#fastUntil = 0
+    this.#recoveryUntil = 0
     this.#routes.clear()
     this.#blocked.clear()
     this.#retiring.clear()

@@ -5,7 +5,7 @@ import { createHash, randomBytes } from 'node:crypto';
 
 import { generatePassword, hashPassword } from '../master-key.js';
 import {
-  RELAY_LEDGER_SCHEMA, balanceForLease, checkLeaseRequest, checkUsageBatch, outstandingAfterBatch,
+  ARCHIVE_RELAY_BATCHES, ARCHIVE_RELAY_LEASES, RELAY_LEDGER_SCHEMA, balanceForLease, checkLeaseRequest, checkUsageBatch, outstandingAfterBatch,
   readAcknowledgement, readLease, relayLeaseWindow,
 } from './relay-ledger.js';
 import {
@@ -664,6 +664,8 @@ export class PgStore implements GatewayStore {
         throw new StoreError('user-not-found', `user ${userId} does not exist`);
       }
       await this.assertNotLastActiveAdminOn(tx, found.rows[0] as Row, false);
+      await tx(ARCHIVE_RELAY_LEASES, [userId]);
+      await tx(ARCHIVE_RELAY_BATCHES, [userId]);
       // sessions / networks / network_members / monthly_relay_usage 随外键级联清除
       await tx('DELETE FROM users WHERE id = $1', [userId]);
     });
@@ -966,10 +968,15 @@ export class PgStore implements GatewayStore {
       const findLease = async () => (await tx('SELECT * FROM relay_byte_leases WHERE lease_id = $1', [input.leaseId])).rows[0];
       const existing = await findLease();
       if (existing !== undefined) return readLease(input, existing);
+      const archived = (await tx('SELECT relay_id FROM relay_deleted_leases WHERE lease_id = $1', [input.leaseId])).rows[0];
+      if (archived !== undefined) {
+        if (archived.relay_id !== input.relayId) throw new StoreError('relay-ledger-conflict');
+        return null;
+      }
       const network = (await tx('SELECT owner_id FROM networks WHERE id = $1', [input.networkId])).rows[0];
       if (network === undefined) throw new StoreError('network-not-found');
       const ownerId = str(network.owner_id);
-      const row = (await tx('SELECT * FROM users WHERE id = $1', [ownerId])).rows[0];
+      const row = (await tx('SELECT * FROM users WHERE id = $1 FOR KEY SHARE', [ownerId])).rows[0];
       if (row === undefined) throw new StoreError('user-not-found');
       const user = mapUserRow(row);
       if (!user.active) return null;
@@ -1002,12 +1009,17 @@ export class PgStore implements GatewayStore {
     checkUsageBatch(input);
     return this.inTransaction(async (tx) => {
       const batchKey = [input.relayId, input.bootId, input.sequence];
-      const findBatch = async () => (await tx('SELECT * FROM relay_usage_batches WHERE relay_id = $1 AND boot_id = $2 AND sequence_no = $3', batchKey)).rows[0];
+      await tx('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [JSON.stringify(batchKey)]);
+      const findBatch = async () => (await tx(`SELECT * FROM relay_usage_batches WHERE relay_id = $1 AND boot_id = $2 AND sequence_no = $3
+        UNION ALL SELECT * FROM relay_deleted_batches WHERE relay_id = $1 AND boot_id = $2 AND sequence_no = $3`, batchKey)).rows[0];
+      await tx('SELECT id FROM users WHERE id = (SELECT owner_id FROM relay_byte_leases WHERE lease_id = $1) FOR KEY SHARE', [input.leaseId]);
       const lease = (await tx('SELECT * FROM relay_byte_leases WHERE lease_id = $1 FOR UPDATE', [input.leaseId])).rows[0];
       const existing = await findBatch();
       if (existing !== undefined) return readAcknowledgement(input, existing);
-      const outstanding = outstandingAfterBatch(input, lease);
-      const inserted = await tx(`INSERT INTO relay_usage_batches
+      const deleted = lease === undefined;
+      const ledgerLease = lease ?? (await tx('SELECT * FROM relay_deleted_leases WHERE lease_id = $1 FOR UPDATE', [input.leaseId])).rows[0];
+      const outstanding = outstandingAfterBatch(input, ledgerLease);
+      const inserted = await tx(`INSERT INTO ${deleted ? 'relay_deleted_batches' : 'relay_usage_batches'}
         (relay_id, boot_id, sequence_no, lease_id, data_bytes, control_bytes, final_batch) VALUES ($1, $2, $3, $4, $5, $6, $7)
         ON CONFLICT (relay_id, boot_id, sequence_no) DO NOTHING RETURNING lease_id`,
         [...batchKey, input.leaseId, input.dataBytes, input.controlBytes, Number(input.final)]);
@@ -1016,9 +1028,9 @@ export class PgStore implements GatewayStore {
         if (winner === undefined) throw new StoreError('relay-ledger-conflict');
         return readAcknowledgement(input, winner);
       }
-      await tx('UPDATE relay_byte_leases SET outstanding_bytes = $1, closed = $2 WHERE lease_id = $3',
+      await tx(`UPDATE ${deleted ? 'relay_deleted_leases' : 'relay_byte_leases'} SET outstanding_bytes = $1, closed = $2 WHERE lease_id = $3`,
         [outstanding, Number(input.final), input.leaseId]);
-      if (input.dataBytes > 0) {
+      if (!deleted && input.dataBytes > 0) {
         await tx(`INSERT INTO monthly_relay_usage (user_id, year_month, relay_bytes) VALUES ($1, $2, $3)
           ON CONFLICT(user_id, year_month) DO UPDATE SET relay_bytes = monthly_relay_usage.relay_bytes + EXCLUDED.relay_bytes`,
           [lease?.owner_id, lease?.year_month, input.dataBytes]);

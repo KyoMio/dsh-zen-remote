@@ -31,7 +31,30 @@ export const RELAY_LEDGER_SCHEMA = [
     PRIMARY KEY (relay_id, boot_id, sequence_no)
   )`,
   `CREATE INDEX IF NOT EXISTS relay_usage_batches_lease_id ON relay_usage_batches (lease_id)`,
+  `CREATE TABLE IF NOT EXISTS relay_deleted_leases (
+    lease_id TEXT PRIMARY KEY,
+    relay_id TEXT NOT NULL,
+    outstanding_bytes BIGINT NOT NULL,
+    closed INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS relay_deleted_batches (
+    relay_id TEXT NOT NULL,
+    boot_id TEXT NOT NULL,
+    sequence_no BIGINT NOT NULL,
+    lease_id TEXT NOT NULL REFERENCES relay_deleted_leases(lease_id),
+    data_bytes BIGINT NOT NULL,
+    control_bytes BIGINT NOT NULL,
+    final_batch INTEGER NOT NULL,
+    PRIMARY KEY (relay_id, boot_id, sequence_no)
+  )`,
 ] as const;
+
+export const ARCHIVE_RELAY_LEASES = `INSERT INTO relay_deleted_leases (lease_id, relay_id, outstanding_bytes, closed)
+  SELECT lease_id, relay_id, outstanding_bytes, closed FROM relay_byte_leases WHERE owner_id = $1`;
+export const ARCHIVE_RELAY_BATCHES = `INSERT INTO relay_deleted_batches
+  (relay_id, boot_id, sequence_no, lease_id, data_bytes, control_bytes, final_batch)
+  SELECT b.relay_id, b.boot_id, b.sequence_no, b.lease_id, b.data_bytes, b.control_bytes, b.final_batch
+  FROM relay_usage_batches b JOIN relay_byte_leases l ON l.lease_id = b.lease_id WHERE l.owner_id = $1`;
 
 export function checkLeaseRequest(input: RelayLeaseRequest): void {
   if (!ID.test(input.leaseId) || !ID.test(input.networkId) || !ID.test(input.relayId) ||

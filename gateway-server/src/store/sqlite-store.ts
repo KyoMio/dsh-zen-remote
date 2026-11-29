@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { generatePassword, hashPassword } from '../master-key.js';
 import {
-  RELAY_LEDGER_SCHEMA, balanceForLease, checkLeaseRequest, checkUsageBatch, outstandingAfterBatch,
+  ARCHIVE_RELAY_BATCHES, ARCHIVE_RELAY_LEASES, RELAY_LEDGER_SCHEMA, balanceForLease, checkLeaseRequest, checkUsageBatch, outstandingAfterBatch,
   readAcknowledgement, readLease, relayLeaseWindow,
 } from './relay-ledger.js';
 import {
@@ -645,6 +645,8 @@ export class SqliteStore implements GatewayStore {
         throw new StoreError('user-not-found', `user ${userId} does not exist`);
       }
       this.assertNotLastActiveAdmin(row, false);
+      this.db.prepare(ARCHIVE_RELAY_LEASES).run({ $1: userId });
+      this.db.prepare(ARCHIVE_RELAY_BATCHES).run({ $1: userId });
       // sessions / networks / network_members / monthly_relay_usage 随外键级联清除
       this.db.prepare('DELETE FROM users WHERE id = ?').run(userId);
     });
@@ -882,6 +884,11 @@ export class SqliteStore implements GatewayStore {
       const lookup = this.db.prepare('SELECT * FROM relay_byte_leases WHERE lease_id = ?');
       const existing = lookup.get(input.leaseId) as Row | undefined;
       if (existing !== undefined) return readLease(input, existing);
+      const archived = this.db.prepare('SELECT relay_id FROM relay_deleted_leases WHERE lease_id = ?').get(input.leaseId);
+      if (archived !== undefined) {
+        if (archived.relay_id !== input.relayId) throw new StoreError('relay-ledger-conflict');
+        return null;
+      }
       const network = this.getNetworkRow(input.networkId);
       if (network === undefined) throw new StoreError('network-not-found');
       const ownerId = str(network.owner_id);
@@ -909,17 +916,20 @@ export class SqliteStore implements GatewayStore {
   async settleRelayBatch(input: RelayUsageBatch): Promise<RelayUsageBatch> {
     checkUsageBatch(input);
     return this.tx(() => {
-      const existing = this.db.prepare('SELECT * FROM relay_usage_batches WHERE relay_id = ? AND boot_id = ? AND sequence_no = ?')
-        .get(input.relayId, input.bootId, input.sequence) as Row | undefined;
+      const existing = this.db.prepare(`SELECT * FROM relay_usage_batches WHERE relay_id = $relay AND boot_id = $boot AND sequence_no = $sequence
+        UNION ALL SELECT * FROM relay_deleted_batches WHERE relay_id = $relay AND boot_id = $boot AND sequence_no = $sequence`)
+        .get({ relay: input.relayId, boot: input.bootId, sequence: input.sequence }) as Row | undefined;
       if (existing !== undefined) return readAcknowledgement(input, existing);
       const lease = this.db.prepare('SELECT * FROM relay_byte_leases WHERE lease_id = ?').get(input.leaseId) as Row | undefined;
-      const outstanding = outstandingAfterBatch(input, lease);
-      this.db.prepare(`INSERT INTO relay_usage_batches
+      const deleted = lease === undefined;
+      const ledgerLease = lease ?? this.db.prepare('SELECT * FROM relay_deleted_leases WHERE lease_id = ?').get(input.leaseId);
+      const outstanding = outstandingAfterBatch(input, ledgerLease);
+      this.db.prepare(`INSERT INTO ${deleted ? 'relay_deleted_batches' : 'relay_usage_batches'}
         (relay_id, boot_id, sequence_no, lease_id, data_bytes, control_bytes, final_batch) VALUES (?, ?, ?, ?, ?, ?, ?)`)
         .run(input.relayId, input.bootId, input.sequence, input.leaseId, input.dataBytes, input.controlBytes, Number(input.final));
-      this.db.prepare('UPDATE relay_byte_leases SET outstanding_bytes = ?, closed = ? WHERE lease_id = ?')
+      this.db.prepare(`UPDATE ${deleted ? 'relay_deleted_leases' : 'relay_byte_leases'} SET outstanding_bytes = ?, closed = ? WHERE lease_id = ?`)
         .run(outstanding, Number(input.final), input.leaseId);
-      if (input.dataBytes > 0) {
+      if (!deleted && input.dataBytes > 0) {
         this.db.prepare(`INSERT INTO monthly_relay_usage (user_id, year_month, relay_bytes) VALUES (?, ?, ?)
           ON CONFLICT(user_id, year_month) DO UPDATE SET relay_bytes = relay_bytes + excluded.relay_bytes`)
           .run(str(lease?.owner_id), str(lease?.year_month), input.dataBytes);

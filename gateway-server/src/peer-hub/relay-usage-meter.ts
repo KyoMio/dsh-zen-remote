@@ -146,23 +146,26 @@ export class RelayUsageMeter {
     const id = randomUUID();
     this.#db.prepare('INSERT INTO pending_leases (id, network_id, requested) VALUES (?, ?, ?)').run(id, networkId, requested);
     const job = this.#acquire({ id, network_id: networkId, requested, granted: null, expires_at: null, data_bytes: 0, control_bytes: 0, closing: 0 }, true)
+      .then((granted) => {
+        if (!granted) this.#retryAfter.set(key, this.#now() + 250);
+      })
       .catch(() => {
+        this.#retryAfter.set(key, this.#now() + 250);
         this.#db.prepare('UPDATE pending_leases SET closing = 1 WHERE id = ?').run(id);
       }).finally(() => {
         this.#loading.delete(key);
-        this.#retryAfter.set(key, this.#now() + 250);
       });
     this.#loading.set(key, job);
   }
 
-  async #acquire(row: LocalLease, use: boolean): Promise<void> {
+  async #acquire(row: LocalLease, use: boolean): Promise<boolean> {
     const now = this.#now();
     const lease = await this.backend.reserve({
       leaseId: row.id, relayId: this.relayId, networkId: row.network_id, bytes: row.requested,
     });
     if (lease === null) {
       this.#db.prepare('DELETE FROM pending_leases WHERE id = ?').run(row.id);
-      return;
+      return false;
     }
     if (lease.leaseId !== row.id || lease.relayId !== this.relayId || lease.networkId !== row.network_id ||
         !Number.isSafeInteger(lease.bytes) || lease.bytes < 0 || lease.bytes > row.requested ||
@@ -177,6 +180,7 @@ export class RelayUsageMeter {
       if (previous !== undefined) this.#expire(key, previous);
       this.#leases.set(key, { ...row, granted: lease.bytes, expires_at: expiresAt });
     }
+    return use;
   }
 
   flush(): Promise<void> {
@@ -189,8 +193,11 @@ export class RelayUsageMeter {
     const now = this.#now();
     for (const [key, lease] of this.#leases) if (this.#stop || (lease.expires_at ?? 0) <= now) this.#expire(key, lease);
     for (const [key, retry] of this.#retryAfter) if (retry <= now) this.#retryAfter.delete(key);
+    const errors: unknown[] = [];
     const abandoned = this.#db.prepare('SELECT * FROM pending_leases WHERE closing = 1 AND granted IS NULL LIMIT 32').all() as unknown as LocalLease[];
-    for (const row of abandoned) await this.#acquire(row, false);
+    for (const row of abandoned) {
+      try { await this.#acquire(row, false); } catch (error) { errors.push(error); }
+    }
     this.#db.exec('BEGIN IMMEDIATE');
     try {
       this.#db.prepare(`INSERT INTO pending_batches (boot_id, lease_id, data_bytes, control_bytes, final)
@@ -203,19 +210,33 @@ export class RelayUsageMeter {
       this.#db.exec('ROLLBACK');
       throw error;
     }
-    const batches = this.#db.prepare('SELECT * FROM pending_batches ORDER BY sequence LIMIT 1024').all();
-    for (const row of batches) {
-      const batch = {
-        relayId: this.relayId, bootId: String(row['boot_id']), sequence: Number(row['sequence']), leaseId: String(row['lease_id']),
-        dataBytes: Number(row['data_bytes']), controlBytes: Number(row['control_bytes']), final: Number(row['final']) === 1,
-      };
-      const ack = await this.backend.settle(batch);
-      if (ack.leaseId !== batch.leaseId || ack.sequence !== batch.sequence || ack.relayId !== this.relayId ||
-          ack.bootId !== batch.bootId || ack.dataBytes !== batch.dataBytes || ack.controlBytes !== batch.controlBytes || ack.final !== batch.final) {
-        throw new Error('invalid relay batch acknowledgement');
+    const pending = this.#db.prepare('SELECT * FROM pending_batches WHERE sequence > ? ORDER BY sequence LIMIT 1024');
+    const blocked = new Set<string>();
+    for (let sequence = 0; ;) {
+      const rows = pending.all(sequence);
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        sequence = Number(row['sequence']);
+        const leaseId = String(row['lease_id']);
+        if (blocked.has(leaseId)) continue;
+        const batch = {
+          relayId: this.relayId, bootId: String(row['boot_id']), sequence, leaseId,
+          dataBytes: Number(row['data_bytes']), controlBytes: Number(row['control_bytes']), final: Number(row['final']) === 1,
+        };
+        try {
+          const ack = await this.backend.settle(batch);
+          if (ack.leaseId !== batch.leaseId || ack.sequence !== batch.sequence || ack.relayId !== this.relayId ||
+              ack.bootId !== batch.bootId || ack.dataBytes !== batch.dataBytes || ack.controlBytes !== batch.controlBytes || ack.final !== batch.final) {
+            throw new Error('invalid relay batch acknowledgement');
+          }
+          this.#db.prepare('DELETE FROM pending_batches WHERE sequence = ?').run(sequence);
+        } catch (error) {
+          blocked.add(leaseId);
+          errors.push(error);
+        }
       }
-      this.#db.prepare('DELETE FROM pending_batches WHERE sequence = ?').run(batch.sequence);
     }
+    if (errors.length > 0) throw errors[0];
   }
 
   async close(): Promise<void> {

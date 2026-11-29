@@ -63,6 +63,16 @@ test('the Device Code command wraps as a block instead of a flex input', () => {
   assert.match(WIZARD_CSS, /code\.zr-wizard-deviceCommand\s*\{[^}]*display:\s*block !important;[^}]*white-space:\s*normal;/)
 })
 
+test('OAuth pairing keeps the gateway editable and exposes network edits and edge measurements', () => {
+  const pairing = readFileSync(new URL('../src/client/wizard/PeerOAuthPairing.tsx', import.meta.url), 'utf8')
+  assert.match(pairing, /value=\{gateway\} onChange=\{\(e\) => onGatewayChange/)
+  assert.match(pairing, /disabled=\{busy\} onClick=\{\(\) => \{\s*if \(gateway\.trim\(\) === ''\)/)
+  assert.match(pairing, /<option value="manual">/)
+  assert.match(pairing, /'create', \{ name: name\.trim\(\), admissionMode \}/)
+  assert.match(pairing, /'rename', \{ networkId: selected, name: rename\.trim\(\) \}/)
+  assert.match(pairing, /probes\.map\(\(\{ relayId, rttMs \}\)/)
+})
+
 test('initialStep and isWizardConfigured', () => {
   assert.equal(initialStep(undefined), 'pick')
   assert.equal(initialStep({ ok: true, mode: 'off' }), 'pick')

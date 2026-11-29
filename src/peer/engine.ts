@@ -65,6 +65,7 @@ import type { PeerRevokedNotice } from '../state-store.js'
 import type { RelayPool, RelayPoolEntryView } from '../relay-pool.js'
 import { WsClient } from './ws-client.js'
 import { PeerEdgeRelay } from './edge-relay.js'
+import type { RelayEdgeProbe } from './edge-relay.js'
 
 export type PeerGatewayState =
   | 'unconfigured'
@@ -107,6 +108,7 @@ export interface PeerEngineStatus {
   directCapSource: 'gateway' | 'default'
   forceRelay: boolean
   relayRoute: string | null
+  relayEdgeProbes?: readonly RelayEdgeProbe[]
   peerTuning: PeerTuningConfig
   versionSync: PeerVersionSyncEvaluation
 }
@@ -2079,6 +2081,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         directCapSource: capFromGateway === null ? 'default' : 'gateway',
         forceRelay: forceRelayFromGateway,
         relayRoute: edgeRelay.relayId,
+        relayEdgeProbes: edgeRelay.probes,
         peerTuning: { ...activePeerTuning },
         versionSync,
       }

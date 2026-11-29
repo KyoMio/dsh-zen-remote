@@ -889,7 +889,7 @@ export class PeerWsHub {
           other.pathReports.delete(conn.nodeId);
         }
         const left = { type: 'peer-left', nodeId: conn.nodeId };
-        if (!this.closed && code === 1006 && conn.continuityId !== undefined) {
+        if (!this.closed && (code === 1006 || code === 1012) && conn.continuityId !== undefined) {
           const key = connKey(conn.networkId, conn.nodeId);
           const timer = setTimeout(() => this.finishReconnectGrace(key, true), this.reconnectGraceMs);
           timer.unref();

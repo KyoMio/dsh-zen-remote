@@ -30,6 +30,7 @@ import type { PeerNatType } from './punch.js';
 import type { PeerVersionSyncEvaluation } from './version-sync.js';
 import type { PeerRevokedNotice } from '../state-store.js';
 import type { RelayPool } from '../relay-pool.js';
+import type { RelayEdgeProbe } from './edge-relay.js';
 export type PeerGatewayState = 'unconfigured' | 'connecting' | 'pending-approval' | 'authorized' | 'mismatch' | 'paused' | 'revoked' | 'incompatible' | 'offline';
 export type PeerMemberState = 'eligible' | 'identity-mismatch' | 'disabled';
 export type PeerMemberPath = 'lan' | 'p2p' | 'relay' | 'blocked' | 'none';
@@ -59,6 +60,7 @@ export interface PeerEngineStatus {
     directCapSource: 'gateway' | 'default';
     forceRelay: boolean;
     relayRoute: string | null;
+    relayEdgeProbes?: readonly RelayEdgeProbe[];
     peerTuning: PeerTuningConfig;
     versionSync: PeerVersionSyncEvaluation;
 }

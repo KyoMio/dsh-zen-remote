@@ -152,3 +152,54 @@ test('usage journal replays a committed batch whose acknowledgement was lost', {
     dataBytes: 125, controlBytes: 44, reservedBytes: 0,
   });
 });
+
+for (const scenario of [
+  { name: 'fast', frameBytes: 16 * 1024, interval: 0, cap: Infinity },
+  { name: 'slow', frameBytes: 1024, interval: 20, cap: Infinity },
+  { name: 'quota exhausted', frameBytes: 16 * 1024, interval: 0, cap: 256 * 1024 },
+]) {
+  test(`relay lease prefetch: ${scenario.name}`, async () => {
+    let now = 0;
+    let remaining = scenario.cap;
+    let requests = 0;
+    let booked = 0;
+    const meter = new RelayUsageMeter(':memory:', 'edge-a', {
+      reserve: async (input) => {
+        if (input.bytes > 0) requests++;
+        const bytes = Math.min(input.bytes, remaining);
+        if (input.bytes > 0 && bytes === 0) return null;
+        remaining -= bytes;
+        return { ...input, bytes, expiresAt: now + 30_000 };
+      },
+      settle: async (batch) => {
+        booked += batch.dataBytes;
+        return batch;
+      },
+    }, { now: () => now, reportEveryMs: 60_000 });
+    try {
+      meter.prepareNetwork('network');
+      await new Promise(setImmediate);
+      const frames = 512 * 1024 / scenario.frameBytes;
+      let forwarded = 0;
+      for (let i = 0; i < frames; i++) {
+        const forward = meter.reserveFrame('network', scenario.frameBytes, true);
+        if (forward !== null) {
+          forward();
+          forwarded += scenario.frameBytes;
+        }
+        await new Promise(setImmediate);
+        now += scenario.interval;
+      }
+      assert.equal(forwarded, Math.min(512 * 1024, scenario.cap));
+      if (Number.isFinite(scenario.cap)) {
+        assert.equal(requests, 2);
+        now += 250;
+        assert.equal(meter.reserveFrame('network', scenario.frameBytes, true), null);
+        await new Promise(setImmediate);
+        assert.equal(requests, 3);
+      }
+      await meter.flush();
+      assert.equal(booked, forwarded);
+    } finally { await meter.close(); }
+  });
+}

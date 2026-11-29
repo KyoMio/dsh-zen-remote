@@ -93,7 +93,7 @@ export function buildPairingOAuthRoutes(oauth: PairingOAuth): RouteDef[] {
     route('POST', '/networks', async (ctx) => {
       const user = await account(ctx, 'networks:write');
       const body = await readJsonObjectBody(ctx.req);
-      sendOk(ctx.res, networkView(await createOwnedNetwork(ctx, user, { name: body['name'] })), 201);
+      sendOk(ctx.res, networkView(await createOwnedNetwork(ctx, user, { name: body['name'], admissionMode: body['admissionMode'] })), 201);
     }),
     route('PATCH', '/networks/:id', async (ctx, params) => {
       const user = await account(ctx, 'networks:write');

@@ -522,6 +522,7 @@ function peerStatusBodyOf(engine: PeerEngine, options: ClientHandlerOptions): Re
     directCapSource: status.directCapSource,
     ...(typeof status.forceRelay === 'boolean' ? { forceRelay: status.forceRelay } : {}),
     ...(typeof status.relayRoute === 'string' ? { relayRoute: status.relayRoute } : {}),
+    ...(status.relayEdgeProbes !== undefined ? { relayEdgeProbes: status.relayEdgeProbes } : {}),
     maxServers,
     mountedCount,
     limitReached: mountedCount >= maxServers,
@@ -1323,7 +1324,11 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           } else if (body.action === 'networks') {
             responseJson(res, 200, { ok: true, networks: await pairing.networks() })
           } else if (body.action === 'create' && typeof body.name === 'string') {
-            responseJson(res, 200, { ok: true, network: await pairing.create(body.name) })
+            const mode = body.admissionMode
+            if (mode !== undefined && mode !== 'key' && mode !== 'manual' && mode !== 'both') throw new PairingError('invalid-mode')
+            responseJson(res, 200, { ok: true, network: await pairing.create(body.name, mode) })
+          } else if (body.action === 'rename' && typeof body.networkId === 'string' && typeof body.name === 'string') {
+            responseJson(res, 200, { ok: true, network: await pairing.rename(body.networkId, body.name) })
           } else if (body.action === 'join' && typeof body.networkId === 'string') {
             const { gateway, permit } = await pairing.permit(body.networkId, engine.pairingIdentity().publicKeyHex)
             const tls = gateway.protocol === 'https:'

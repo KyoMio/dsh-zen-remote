@@ -224,7 +224,7 @@ dsh-zen-remote peer status         # nodeId, admission state, peer paths & RTT (
 | **2nd** | **UDP Hole-Punch P2P (`p2p`)** | Coordinated via the gateway's dual UDP STUN ports (`19393/udp` + `19394/udp`) with adaptive sliding-window ARQ |
 | **3rd** | **E2EE Gateway Relay (`relay`)** | **1-second seamless fallback** if direct setup doesn't land (or if measured direct RTT stays above the gateway's `peerDirectMaxRttMs` cap); background **5s → 15s → 60s** re-probe upgrades back automatically |
 
-- **Ciphertext-only relay**: traffic between peers is sealed end-to-end with per-session ephemeral **X25519 + AES-256-GCM** bound to each machine's Ed25519 identity. The gateway only sees a 28-byte routing header and holds no decryption keys.
+- **End-to-end encrypted relay**: traffic between peers is sealed with per-session ephemeral **X25519 + AES-256-GCM** bound to each machine's Ed25519 identity. Relayed DATA frames have a 28-byte cleartext routing header and an encrypted payload. The handshake exposes public keys and node/network identifiers; the control plane sees membership, relay assignment, and connection metadata. Neither the gateway nor relay edges hold session keys or can read session content.
 
 ---
 
@@ -386,7 +386,7 @@ Legacy environment variables (outrank row settings): `LAN_GATE_PORT`, `LAN_GATE_
 
 ## 7. Security Model, Version Tolerance &amp; Known Notes
 
-- **End-to-end encrypted peer mesh &amp; TOFU identity pinning**: peer-to-peer session traffic uses ephemeral **X25519 + AES-256-GCM** ciphers (forward-secret, bound to Ed25519 signatures); the relay gateway sees only 28-byte routing headers and holds no decryption keys. Each node derives a self-certifying `nodeId` from its public key and pins peers locally (`pinnedPeers`): even a gateway-side credential reset stays blocked (`mismatch`) until explicitly trusted on each peer machine.
+- **End-to-end encrypted peer mesh &amp; TOFU identity pinning**: peer-to-peer session traffic uses ephemeral **X25519 + AES-256-GCM** ciphers (forward-secret, bound to Ed25519 signatures); neither the gateway nor relay edges hold decryption keys. Each node derives a self-certifying `nodeId` from its public key and pins peers locally (`pinnedPeers`): even a gateway-side credential reset stays blocked (`mismatch`) until explicitly trusted on each peer machine.
 - **Trusted client &amp; strict session isolation**: paired desktop clients/peers run remote terminals and file previews as the serving machine's OS user, while unshared sessions are filtered and refused at the relay layer. In LAN mode (`0.0.0.0`), the gateway's private-IP wall rejects unproxied public internet IPs (`403 public-direct-forbidden`), and admin/wizard mutations stay loopback-only.
 - **Version tolerance**: both sides must run the same `dsh-zen-remote` version; DSH host versions may differ (interface fingerprints are compared at handshake and degrade only mismatched panels).
 
@@ -464,7 +464,7 @@ Both connect machines across private networks, but `dsh-zen-remote` operates at 
 SSH gives you a channel to a shell. `dsh-zen-remote` shares the DSH session itself — including phone PWA control, lock-screen push, and multi-device mesh. Think "remote control for an AI coding session," not "remote terminal."
 
 **Do I need a public IP or port forwarding?**
-Not on your machines. Peers connect via LAN direct or UDP hole-punching first, falling back to an end-to-end encrypted relay where the gateway sees only a 28-byte routing header and ciphertext (no decryption keys). Standalone `host` mode also works without a public IP over LAN or Cloudflare Tunnel.
+Not on your machines. Peers connect via LAN direct or UDP hole-punching first, falling back to end-to-end encrypted relaying. Standalone `host` mode also works without a public IP over LAN or Cloudflare Tunnel.
 
 **Is it free?**
 The plugin and self-hosted gateway are MIT-licensed open source.

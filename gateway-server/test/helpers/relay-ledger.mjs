@@ -48,4 +48,20 @@ export async function exerciseRelayLedger(store) {
     assert.equal(await store.getMonthlyRelayUsage(owner.id, january), 250);
     assert.deepEqual(await store.getRelayLedgerTotals(owner.id, january), { dataBytes: 250, controlBytes: 20, reservedBytes: main.bytes });
     assert.equal((await grant('edge-b', b.id, 1000)).bytes, edge.bytes - 250);
+
+    const other = await store.createUser({ email: `other-${id}@example.com`, role: 'user', passwordHash: TENANT_HASH, groupId: group.id });
+    const otherNetwork = await store.createNetwork({
+      ownerId: other.id, name: 'Other owner', admissionMode: 'key', joinKeyEnc: 'encrypted', maxPeers: 8,
+    });
+    const otherLease = await grant('edge-c', otherNetwork.id, 100, janEnd);
+    const deletedTail = { ...batch, relayId: 'edge-c', leaseId: next.leaseId, dataBytes: 37, final: true };
+    const otherBatch = { ...deletedTail, sequence: 2, leaseId: otherLease.leaseId, dataBytes: 73 };
+    await store.deleteUser(owner.id);
+    assert.deepEqual(await accept(replayAfterRestart), replayAfterRestart);
+    assert.deepEqual(await Promise.all([accept(deletedTail), accept(deletedTail)]), [deletedTail, deletedTail]);
+    await assert.rejects(accept({ ...deletedTail, dataBytes: 38 }), { code: 'relay-ledger-conflict' });
+    await assert.rejects(accept({ ...otherBatch, sequence: deletedTail.sequence }), { code: 'relay-ledger-conflict' });
+    assert.deepEqual(await accept(otherBatch), otherBatch);
+    assert.equal(await store.getMonthlyRelayUsage(owner.id, february), 0);
+    assert.equal(await store.getMonthlyRelayUsage(other.id, february), 73);
 }

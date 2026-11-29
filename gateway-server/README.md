@@ -9,7 +9,7 @@ It performs four core jobs:
 - **Virtual network management**: create virtual networks in the Web console, generate `zr-net://` invite links, and manage devices; each network carries an independent peer limit (default `8`, configurable `2–64`), with defaults and relay rate limits configurable via console or environment variables.
 - **Five-state member admission**: every member sits in `pending`, `authorized`, `paused`, `mismatch`, or `revoked`; new machines join by invite passphrase, manual approval, or both, while the console displays live online states and per-pair connection paths (`LAN direct` / `P2P direct` / `Gateway relay`).
 - **NAT hole-punch coordination**: dual UDP ports (primary + secondary) perform STUN-style reflection and NAT hole-punch coordination so peers establish direct connections whenever possible; only unpunchable traffic falls back to the relay.
-- **Zero-knowledge ciphertext relay**: the gateway only sees the 28-byte cleartext routing header on relayed frames; session payloads are end-to-end encrypted between peers (ephemeral X25519 + AES-256-GCM), so **the gateway holds no session keys and cannot read any session content**.
+- **End-to-end encrypted relay**: session payloads are encrypted between peers (ephemeral X25519 + AES-256-GCM). Relayed DATA frames have a 28-byte cleartext routing header and an encrypted payload. The handshake exposes public keys and node/network identifiers; the control plane sees membership, relay assignment, and connection metadata. Neither the gateway nor relay edges hold session keys or can read session content.
 
 ---
 

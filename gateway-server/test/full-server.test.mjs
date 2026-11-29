@@ -234,7 +234,7 @@ test('pairing OAuth isolates account and scope, and the live gateway consumes a 
   const redirect_uri = 'http://127.0.0.1:44382/oauth/callback';
   const client_id = PAIRING_OAUTH_CLIENT_ID;
   const begin = await call('POST', '/browser', {
-    client_id, scope: 'networks:read devices:join', device_name: 'Test Device', redirect_uri, state,
+    client_id, scope: 'networks:read networks:join', device_name: 'Test Device', redirect_uri, state,
     code_challenge: crypto.createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256',
   });
   assert.equal(begin.status, 200);
@@ -249,6 +249,7 @@ test('pairing OAuth isolates account and scope, and the live gateway consumes a 
   assert.equal((await call('POST', '/token', { ...exchange, code_verifier: 'x'.repeat(43) })).json.error.code, 'invalid_grant');
   const tokenResult = await call('POST', '/token', { ...exchange, code_verifier: verifier });
   assert.equal(tokenResult.status, 200);
+  assert.equal(tokenResult.json.data.scope, 'networks:read devices:join');
   assert.equal((await call('POST', '/token', { ...exchange, code_verifier: verifier })).json.error.code, 'invalid_grant');
   const headers = { authorization: `Bearer ${tokenResult.json.data.access_token}` };
   const networks = await call('GET', '/networks', undefined, headers);

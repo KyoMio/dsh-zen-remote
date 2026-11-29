@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { CLIENT_PEER_LEAVE_ROUTE, CLIENT_PEER_PAIRING_ROUTE, CLIENT_PEER_STATUS_ROUTE } from '../../client-data/settings-form.ts'
 
 type Network = { id: string; name: string }
+type RelayProbe = { relayId: string; rttMs: number | null }
 type Stage = 'input' | 'authorize' | 'select' | 'joining' | 'online'
 
 async function pairing<T>(action: string, input: Record<string, unknown> = {}, signal?: AbortSignal): Promise<T> {
@@ -14,9 +15,10 @@ async function pairing<T>(action: string, input: Record<string, unknown> = {}, s
   return data as T
 }
 
-export function PeerOAuthPairing({ prepare, onOnline }: { prepare: () => Promise<void>; onOnline: () => void }) {
+export function PeerOAuthPairing({ prepare, onOnline, gateway, onGatewayChange }: {
+  prepare: () => Promise<void>; onOnline: () => void; gateway: string; onGatewayChange: (value: string) => void
+}) {
   const zh = (document.documentElement.lang || navigator.language).toLowerCase().startsWith('zh')
-  const [gateway, setGateway] = useState('')
   const [stage, setStage] = useState<Stage>('input')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -24,8 +26,11 @@ export function PeerOAuthPairing({ prepare, onOnline }: { prepare: () => Promise
   const [networks, setNetworks] = useState<Network[]>([])
   const [selected, setSelected] = useState('')
   const [name, setName] = useState('')
+  const [rename, setRename] = useState('')
+  const [admissionMode, setAdmissionMode] = useState<'both' | 'manual'>('both')
   const [pending, setPending] = useState(false)
   const [route, setRoute] = useState('')
+  const [probes, setProbes] = useState<RelayProbe[]>([])
   const started = useRef(false)
   const flow = useRef<AbortController | null>(null)
 
@@ -35,7 +40,9 @@ export function PeerOAuthPairing({ prepare, onOnline }: { prepare: () => Promise
       ? (zh ? '授权或入网请求已被拒绝。' : 'Authorization or network access was denied.')
       : error === 'oauth-unavailable'
         ? (zh ? '此网关不支持浏览器授权。请使用自建网关或邀请链接加入。' : 'This gateway does not support browser authorization. Use your own gateway or an invite link instead.')
-        : (zh ? '操作未完成，请检查网关地址与连接后重试。' : 'The operation did not complete. Check the gateway address and connection, then retry.')
+        : error === 'missing-gateway'
+          ? (zh ? '请输入网关地址。' : 'Enter a gateway address.')
+          : (zh ? '操作未完成，请检查网关地址与连接后重试。' : 'The operation did not complete. Check the gateway address and connection, then retry.')
 
   useEffect(() => () => {
     flow.current?.abort()
@@ -43,7 +50,7 @@ export function PeerOAuthPairing({ prepare, onOnline }: { prepare: () => Promise
   }, [])
 
   useEffect(() => {
-    if (stage !== 'authorize' && stage !== 'joining') return
+    if (stage !== 'authorize' && stage !== 'joining' && stage !== 'online') return
     const abort = new AbortController()
     let interval: ReturnType<typeof setTimeout> | undefined
     const deadline = Date.now() + 10 * 60_000
@@ -65,6 +72,14 @@ export function PeerOAuthPairing({ prepare, onOnline }: { prepare: () => Promise
           const res = await fetch(CLIENT_PEER_STATUS_ROUTE, { signal: abort.signal, cache: 'no-store' })
           const status = res.ok ? await res.json() : null
           if (abort.signal.aborted) return
+          if (stage === 'online') {
+            if (status?.networkId === selected) {
+              setRoute(typeof status.relayRoute === 'string' ? status.relayRoute : '')
+              setProbes(Array.isArray(status.relayEdgeProbes) ? status.relayEdgeProbes : [])
+            }
+            interval = setTimeout(() => void poll(), 1000)
+            return
+          }
           if (status?.networkId === selected && status?.gatewayState === 'authorized' && status.nodeId) {
             setRoute(typeof status.relayRoute === 'string' ? status.relayRoute : '')
             setStage('online')
@@ -79,6 +94,10 @@ export function PeerOAuthPairing({ prepare, onOnline }: { prepare: () => Promise
         interval = setTimeout(() => void poll(), 1000)
       } catch (err) {
         if (abort.signal.aborted) return
+        if (stage === 'online') {
+          interval = setTimeout(() => void poll(), 1000)
+          return
+        }
         setError(err instanceof Error ? err.message : 'network')
         setStage(stage === 'joining' ? 'select' : 'input')
       }
@@ -125,8 +144,15 @@ export function PeerOAuthPairing({ prepare, onOnline }: { prepare: () => Promise
         <>
           <div className="zr-wizard-field">
             <label className="zr-wizard-label" htmlFor="zr-pairing-gateway">{zh ? '网关地址' : 'Gateway address'}</label>
-            <input id="zr-pairing-gateway" className="zr-wizard-input" type="url" inputMode="url" placeholder="https://" value={gateway} onChange={(e) => setGateway(e.target.value)} disabled={busy} />
-            <button type="button" className="zr-wizard-btn zr-wizard-btnPrimary" disabled={busy || gateway.trim() === ''} onClick={() => void start()}>{zh ? '开始授权' : 'Start authorization'}</button>
+            <input id="zr-pairing-gateway" className="zr-wizard-input" type="url" inputMode="url" placeholder="https://gateway.example" value={gateway} onChange={(e) => onGatewayChange(e.target.value)} disabled={busy} />
+            <button type="button" className="zr-wizard-btn zr-wizard-btnPrimary" disabled={busy} onClick={() => {
+              if (gateway.trim() === '') {
+                setError('missing-gateway')
+                document.getElementById('zr-pairing-gateway')?.focus()
+                return
+              }
+              void start()
+            }}>{zh ? '开始授权' : 'Start authorization'}</button>
           </div>
           <details>
             <summary>{zh ? '设备没有浏览器？使用设备码' : 'No browser on the device? Use a device code'}</summary>
@@ -145,7 +171,10 @@ export function PeerOAuthPairing({ prepare, onOnline }: { prepare: () => Promise
         <>
           {networks.length > 0 && <div className="zr-wizard-field">
             <label className="zr-wizard-label" htmlFor="zr-pairing-network">{zh ? '选择你的网络' : 'Choose your network'}</label>
-            <select id="zr-pairing-network" className="zr-wizard-select" value={selected} disabled={busy} onChange={(e) => setSelected(e.target.value)}>
+            <select id="zr-pairing-network" className="zr-wizard-select" value={selected} disabled={busy} onChange={(e) => {
+              setSelected(e.target.value)
+              setRename('')
+            }}>
               {networks.map((network) => <option key={network.id} value={network.id}>{network.name}</option>)}
             </select>
             <button type="button" className="zr-wizard-btn zr-wizard-btnPrimary" disabled={busy || selected === ''} onClick={() => void run(async () => {
@@ -153,15 +182,28 @@ export function PeerOAuthPairing({ prepare, onOnline }: { prepare: () => Promise
               setPending(false)
               setStage('joining')
             })}>{zh ? '申请加入' : 'Request access'}</button>
+            <label className="zr-wizard-label" htmlFor="zr-pairing-rename">{zh ? '重命名所选网络' : 'Rename selected network'}</label>
+            <input id="zr-pairing-rename" className="zr-wizard-input" value={rename} maxLength={32} disabled={busy} onChange={(e) => setRename(e.target.value)} />
+            <button type="button" className="zr-wizard-btn" disabled={busy || selected === '' || rename.trim() === ''} onClick={() => void run(async () => {
+              const { network } = await pairing<{ network: Network }>('rename', { networkId: selected, name: rename.trim() })
+              setNetworks((current) => current.map((item) => item.id === network.id ? network : item))
+              setRename('')
+            })}>{zh ? '保存名称' : 'Save name'}</button>
           </div>}
           <div className="zr-wizard-field">
             <label className="zr-wizard-label" htmlFor="zr-pairing-network-name">{zh ? '新网络名称' : 'New network name'}</label>
             <input id="zr-pairing-network-name" className="zr-wizard-input" value={name} maxLength={32} disabled={busy} onChange={(e) => setName(e.target.value)} />
+            <label className="zr-wizard-label" htmlFor="zr-pairing-admission">{zh ? '设备入网方式' : 'Device admission'}</label>
+            <select id="zr-pairing-admission" className="zr-wizard-select" value={admissionMode} disabled={busy} onChange={(e) => setAdmissionMode(e.target.value === 'manual' ? 'manual' : 'both')}>
+              <option value="both">{zh ? '按授权自动加入' : 'Automatic for authorized devices'}</option>
+              <option value="manual">{zh ? '由管理员人工审批' : 'Manual administrator approval'}</option>
+            </select>
             <button type="button" className="zr-wizard-btn" disabled={busy || name.trim() === ''} onClick={() => void run(async () => {
-              const { network } = await pairing<{ network: Network }>('create', { name: name.trim() })
+              const { network } = await pairing<{ network: Network }>('create', { name: name.trim(), admissionMode })
               setNetworks((current) => [...current, network])
               setSelected(network.id)
               setName('')
+              setRename('')
             })}>{zh ? '新建网络' : 'Create network'}</button>
           </div>
         </>
@@ -169,6 +211,12 @@ export function PeerOAuthPairing({ prepare, onOnline }: { prepare: () => Promise
       {stage === 'joining' && <p role="status">{pending ? (zh ? '等待网络管理员批准。' : 'Waiting for the network administrator to approve.') : (zh ? '正在等待设备上线…' : 'Waiting for the device to come online…')}</p>}
       {stage === 'online' && <div>
         <p role="status">{zh ? '设备已上线。' : 'The device is online.'} {route === '' ? (zh ? '当前走主站。' : 'Currently using the primary gateway.') : route}</p>
+        {probes.length > 0 && <>
+          <p>{zh ? '中继节点测速' : 'Relay latency measurements'}</p>
+          <ul>{probes.map(({ relayId, rttMs }) => (
+            <li key={relayId}>{relayId}: {rttMs === null ? (zh ? '不可达' : 'Unreachable') : `${rttMs} ms`}</li>
+          ))}</ul>
+        </>}
         <button type="button" className="zr-wizard-btn zr-wizard-btnPrimary" onClick={onOnline}>{zh ? '查看网络状态' : 'View network status'}</button>
       </div>}
       {stage !== 'input' && stage !== 'online' && <button type="button" className="zr-wizard-btn" disabled={busy} onClick={() => void cancel()}>{zh ? '取消' : 'Cancel'}</button>}

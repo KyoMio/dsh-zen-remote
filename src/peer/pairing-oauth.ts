@@ -246,8 +246,13 @@ export class PairingOAuthClient {
     return { id: network.id, name: network.name, admissionMode: network.admissionMode }
   }
 
-  async create(name: string): Promise<PairingNetwork> {
-    return this.#network(await this.#authenticated('/networks', 'POST', { name }))
+  async create(name: string, admissionMode?: PairingNetwork['admissionMode']): Promise<PairingNetwork> {
+    return this.#network(await this.#authenticated('/networks', 'POST', { name, admissionMode }))
+  }
+
+  async rename(networkId: string, name: string): Promise<PairingNetwork> {
+    if (!/^[0-9a-f]{16}$/.test(networkId)) throw new PairingError('invalid-device-or-network')
+    return this.#network(await this.#authenticated(`/networks/${networkId}`, 'PATCH', { name }))
   }
 
   async permit(networkId: string, publicKey: string): Promise<{ gateway: URL; permit: string }> {

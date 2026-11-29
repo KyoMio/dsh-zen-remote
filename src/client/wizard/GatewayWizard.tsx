@@ -2550,7 +2550,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         </div>
 
                         {peerJoinMode === 'oauth' ? (
-                          <PeerOAuthPairing prepare={preparePeerRole} onOnline={() => {
+                          <PeerOAuthPairing prepare={preparePeerRole} gateway={peerGatewayUrl} onGatewayChange={setPeerGatewayUrl} onOnline={() => {
                             void loadPeerStatus()
                             setStep('verify')
                           }} />

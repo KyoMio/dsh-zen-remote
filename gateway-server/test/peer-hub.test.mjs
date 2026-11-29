@@ -603,8 +603,16 @@ test('control reconnect preserves authenticated runtime only within grace; pause
   assert.equal((await wsJson(wsB)).type, 'peer-joined');
   assert.equal((await wsJson(wsB)).type, 'punch-coordinate');
 
-  same.ws.terminate();
+  same.ws.close(1012, 'service restart');
   await wsClosed(same.ws);
+  await wsSilence(wsB);
+  const restarted = await reconnect(runtimeA);
+  assert.equal(restarted.welcome.continuityId, welcomeA.continuityId);
+  assert.equal((await wsJson(wsB)).type, 'peer-joined');
+  assert.equal((await wsJson(wsB)).type, 'punch-coordinate');
+
+  restarted.ws.terminate();
+  await wsClosed(restarted.ws);
   await wsSilence(wsB);
   const different = await reconnect('ef'.repeat(16));
   assert.notEqual(different.welcome.continuityId, welcomeA.continuityId);

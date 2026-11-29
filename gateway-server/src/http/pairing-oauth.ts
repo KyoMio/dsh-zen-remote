@@ -110,7 +110,8 @@ export class PairingOAuth {
 
   #request(body: Record<string, unknown>): AuthorizationRequest {
     if (body['client_id'] !== PAIRING_OAUTH_CLIENT_ID) throw new PairingOAuthError('invalid_request');
-    const scopes = typeof body['scope'] === 'string' ? [...new Set(body['scope'].split(' '))] : [];
+    const scopes = typeof body['scope'] === 'string'
+      ? [...new Set(body['scope'].split(' ').map((scope) => scope === 'networks:join' ? 'devices:join' : scope))] : [];
     if (scopes.length === 0 || scopes.some((scope) => !PAIRING_SCOPES.includes(scope as PairingScope))) {
       throw new PairingOAuthError('invalid_scope');
     }
