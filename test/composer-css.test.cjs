@@ -6,7 +6,8 @@ const strip = (block) => block.replace(/\/\*[\s\S]*?\*\//g, '')
 
 const ROW = '[data-slot="conversation.composer.bar"] [class$="_card"] > [class$="_row"]'
 const ROOT = '[data-slot="conversation.composer.bar"] > [class$="_root"]'
-const STD = `${ROW} > [class$="_trailing"] > [class$="_standardControls"]`
+const TRAILING = ':is([class$="_trailing"], [class*="_trailing "])'
+const STD = `${ROW} > ${TRAILING} > [class$="_standardControls"]`
 const MODEL = `${STD} > [data-slot="conversation.input.model"] > *:not([data-mobile-nav])`
 const ESC = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
@@ -63,9 +64,9 @@ test('composer row gap: model seat drops margin-right:auto, trailing/ring owns t
   assert.ok(modelMatch)
   assert.doesNotMatch(modelMatch[1], /margin-right: auto/)
 
-  assert.match(section, new RegExp(`${ESC(ROW)} > \\[class\\$="_trailing"\\] > \\[class\\$="_primary"\\] \\{\\s*margin-left: auto !important;`))
+  assert.match(section, new RegExp(`${ESC(ROW)} > ${ESC(TRAILING)} > \\[class\\$="_primary"\\] \\{\\s*margin-left: auto !important;`))
   assert.match(section, /\[class\$="_row"\]::before \{\s*content: '';\s*order: 6;\s*flex: 0 0 30px;\s*margin-left: auto;/)
-  assert.match(section, new RegExp(`${ESC(ROOT)}:has\\(> \\[class\\$="_dock"\\] button\\) > \\[class\\$="_card"\\] > \\[class\\$="_row"\\] > \\[class\\$="_trailing"\\] > \\[class\\$="_primary"\\] \\{\\s*margin-left: 0 !important;`))
+  assert.match(section, new RegExp(`${ESC(ROOT)}:has\\(> \\[class\\$="_dock"\\] button\\) > \\[class\\$="_card"\\] > \\[class\\$="_row"\\] > ${ESC(TRAILING)} > \\[class\\$="_primary"\\] \\{\\s*margin-left: 0 !important;`))
   assert.match(section, new RegExp(`${ESC(ROOT)} > \\[class\\$="_dock"\\] \\{\\s*grid-area: 1 / 1 !important;\\s*align-self: end !important;\\s*justify-self: end !important;`))
   assert.doesNotMatch(section, /_dock"\] \{\s*position: absolute/)
   assert.match(section, /_dock"\] button\[class\$="_trigger"\] > span \{\s*display: none !important;/)
@@ -118,10 +119,11 @@ test('voice input activity: respects [hidden] on _tools/_standardControls, order
   assert.doesNotMatch(phone, new RegExp(`${ESC(ROW)} > \\[class\\$="_tools"\\],`))
   assert.doesNotMatch(phone, new RegExp(`${ESC(STD)}\\s*\\{`))
 
-  assert.match(phone, new RegExp(`${ESC(ROW)} > \\[class\\$="_trailing"\\] > \\[class\\$="_activity"\\]:empty\\s*\\{\\s*display: none !important;`))
-  assert.match(phone, new RegExp(`${ESC(ROW)} > \\[class\\$="_trailing"\\] > \\[class\\$="_activity"\\]\\s*\\{[^}]*order: 5 !important;`))
-  assert.match(phone, new RegExp(`${ESC(ROW)} > \\[class\\$="_trailing"\\] > \\[class\\$="_activityExpanded"\\]\\s*\\{[^}]*order: 1 !important;[^}]*flex: 1 1 auto !important;`))
+  assert.match(phone, new RegExp(`${ESC(ROW)} > ${ESC(TRAILING)},`))
+  assert.match(phone, new RegExp(`${ESC(ROW)} > ${ESC(TRAILING)} > \\[class\\$="_activity"\\]:empty\\s*\\{\\s*display: none !important;`))
+  assert.match(phone, new RegExp(`${ESC(ROW)} > ${ESC(TRAILING)} > \\[class\\$="_activity"\\]\\s*\\{[^}]*order: 5 !important;`))
+  assert.match(phone, new RegExp(`${ESC(ROW)} > ${ESC(TRAILING)} > \\[class\\$="_activityExpanded"\\]\\s*\\{[^}]*order: 1 !important;[^}]*flex: 1 1 auto !important;`))
   assert.match(phone, new RegExp(`${ESC(ROOT)}:has\\(\\[class\\$="_activityExpanded"\\]\\) > \\[class\\$="_dock"\\]\\s*\\{\\s*display: none !important;`))
   assert.match(phone, new RegExp(`${ESC(ROOT)}:has\\(\\[class\\$="_activityExpanded"\\]\\) > \\[class\\$="_card"\\] > \\[class\\$="_row"\\]::before\\s*\\{\\s*display: none !important;`))
-  assert.match(phone, new RegExp(`${ESC(ROOT)}:has\\(\\[class\\$="_activityExpanded"\\]\\) > \\[class\\$="_card"\\] > \\[class\\$="_row"\\] > \\[class\\$="_trailing"\\] > \\[class\\$="_primary"\\]\\s*\\{\\s*margin-left: 0 !important;`))
+  assert.match(phone, new RegExp(`${ESC(ROOT)}:has\\(\\[class\\$="_activityExpanded"\\]\\) > \\[class\\$="_card"\\] > \\[class\\$="_row"\\] > ${ESC(TRAILING)} > \\[class\\$="_primary"\\]\\s*\\{\\s*margin-left: 0 !important;`))
 })

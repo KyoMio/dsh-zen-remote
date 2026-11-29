@@ -163,14 +163,21 @@ test('installModelSheetExtras behavior: relocates extras, spares lone vision tog
       const isRightWrapped = inItem && grandSlot === 'conversation.input.right' && !('data-mobile-nav' in el.attrs)
       const isLeftDirect = parentSlot === 'conversation.input.left' && !('data-mobile-nav' in el.attrs) && !('data-slot-item' in el.attrs)
       const isLeftWrapped = inItem && grandSlot === 'conversation.input.left' && !('data-mobile-nav' in el.attrs)
+      const isTrailingContainer = elClass.endsWith('_trailing') || elClass.includes('_trailing ')
+      const isTrailingParent = parentClass.endsWith('_trailing') || parentClass.includes('_trailing ')
+      const isRowExtra =
+        parentClass.endsWith('_row') &&
+        !elClass.endsWith('_tools') &&
+        !isTrailingContainer &&
+        !('data-mobile-nav' in el.attrs)
       const isTrailingExtra =
-        parentClass.endsWith('_trailing') &&
+        isTrailingParent &&
         !elClass.endsWith('_standardControls') &&
         !elClass.endsWith('_activity') &&
         !elClass.endsWith('_activityExpanded') &&
         !elClass.endsWith('_primary') &&
         !('data-mobile-nav' in el.attrs)
-      return isRightDirect || isRightWrapped || isLeftDirect || isLeftWrapped || isTrailingExtra
+      return isRightDirect || isRightWrapped || isLeftDirect || isLeftWrapped || isRowExtra || isTrailingExtra
     }
     return false
   }
@@ -299,17 +306,42 @@ test('installModelSheetExtras behavior: relocates extras, spares lone vision tog
   assert.equal(root.querySelector('[data-mobile-nav="composer-chips"]'), null)
   assert.equal(rightSlot.hasAttribute('data-zen-sheet-extras'), false)
 
-  // Voice activity wrappers (_activity and _activityExpanded) in _trailing must never be relocated
+  // Voice activity wrappers (_activity and _activityExpanded) in _trailing must never be relocated,
+  // including when active recording appends `_trailingActive` to the _trailing container class.
+  const extrasSrc = read('src', 'client', 'effects', 'model-sheet-extras.ts')
+  assert.ok(extrasSrc.includes('[class*="_trailing "] > *'), 'EXTRAS_SELECTOR must match _trailing _trailingActive children')
+  assert.ok(extrasSrc.includes(':not([class*="_trailing "])'), 'EXTRAS_SELECTOR must spare _trailing _trailingActive from _row > *')
+
+  const row = new FakeNode('DIV', { class: 'abc_row' })
   const trailing = new FakeNode('DIV', { class: 'abc_trailing' })
   const activityIdle = new FakeNode('DIV', { class: 'abc_activity' })
   const activityExpanded = new FakeNode('DIV', { class: 'abc_activityExpanded' })
+  const primary = new FakeNode('BUTTON', { class: 'abc_primary' })
   trailing.appendChild(activityIdle)
   trailing.appendChild(activityExpanded)
-  bar.appendChild(trailing)
+  trailing.appendChild(primary)
+  row.appendChild(trailing)
+  bar.appendChild(row)
   moCallback()
   assert.equal(activityIdle.parentElement, trailing)
   assert.equal(activityExpanded.parentElement, trailing)
+  assert.equal(primary.parentElement, trailing)
+  assert.equal(trailing.parentElement, row)
   assert.equal(root.querySelector('[data-mobile-nav="composer-chips"]'), null)
+
+  // Active voice recording: _trailing gains `_trailingActive` while a chip sits in input.right.
+  trailing.setAttribute('class', 'abc_trailing abc_trailingActive')
+  const extraInRight = new FakeNode('BUTTON', { 'data-speed-chip': 'voice-test' })
+  rightSlot.appendChild(extraInRight)
+  moCallback()
+  assert.equal(trailing.parentElement, row, '_trailing _trailingActive stays inside _row')
+  assert.equal(activityExpanded.parentElement, trailing, '_activityExpanded stays inside _trailing')
+  assert.equal(primary.parentElement, trailing, '_primary stays inside _trailing')
+  assert.equal(extraInRight.parentElement?.getAttribute('data-mobile-nav'), 'composer-chips')
+  extraInRight.remove()
+  trailing.setAttribute('class', 'abc_trailing')
+  moCallback()
+  row.remove()
 
   // Restore into original [data-slot-item] parents on unmount
   visionItem.appendChild(vision)

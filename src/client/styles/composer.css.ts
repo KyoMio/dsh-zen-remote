@@ -4,9 +4,11 @@
 const ROW = '[data-slot="conversation.composer.bar"] [class$="_card"] > [class$="_row"]'
 /** The composer's outer column: `_card` on top, 0.1.7's `_dock` (ContextMeter + stats slot) below it. */
 const ROOT = '[data-slot="conversation.composer.bar"] > [class$="_root"]'
+/** Trailing flex wrapper; active voice recording appends `_trailingActive`, so match with or without a trailing token. */
+const TRAILING = ':is([class$="_trailing"], [class*="_trailing "])'
 const RING_W = '30px'
 /** DSH 0.1.7's wrapper around input.right + input.model inside `_trailing`. */
-const STD = `${ROW} > [class$="_trailing"] > [class$="_standardControls"]`
+const STD = `${ROW} > ${TRAILING} > [class$="_standardControls"]`
 /**
  * The model seat's content, whichever plugin owns it: officially ModelSelect's
  * `_root`, but a third party can replace the whole `conversation.input.model`
@@ -80,7 +82,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     flex-wrap: nowrap !important;
   }
   ${ROW} > [class$="_tools"]:not([hidden]),
-  ${ROW} > [class$="_trailing"],
+  ${ROW} > ${TRAILING},
   ${STD}:not([hidden]) {
     display: contents !important;
   }
@@ -148,16 +150,16 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   ${STD} > [data-slot="conversation.input.right"] > [data-slot-item] > * {
     order: 5 !important;
   }
-  ${ROW} > [class$="_trailing"] > [class$="_activity"]:empty {
+  ${ROW} > ${TRAILING} > [class$="_activity"]:empty {
     display: none !important;
   }
-  ${ROW} > [class$="_trailing"] > [class$="_activity"] {
+  ${ROW} > ${TRAILING} > [class$="_activity"] {
     order: 5 !important;
     flex: 0 0 auto !important;
     display: flex !important;
     align-items: center !important;
   }
-  ${ROW} > [class$="_trailing"] > [class$="_activityExpanded"] {
+  ${ROW} > ${TRAILING} > [class$="_activityExpanded"] {
     order: 1 !important;
     flex: 1 1 auto !important;
     min-width: 0 !important;
@@ -208,7 +210,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     flex: 0 0 ${RING_W};
     margin-left: auto;
   }
-  ${ROW} > [class$="_trailing"] > [class$="_primary"] {
+  ${ROW} > ${TRAILING} > [class$="_primary"] {
     order: 7 !important;
   }
   /* The elastic gap. It sits in front of whichever of the two right-hand
@@ -220,10 +222,10 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      the auto margin instead and the rule below takes it back off send —
      two auto margins would SHARE the free space and open a second gap
      between the ring and send. */
-  ${ROW} > [class$="_trailing"] > [class$="_primary"] {
+  ${ROW} > ${TRAILING} > [class$="_primary"] {
     margin-left: auto !important;
   }
-  ${ROOT}:has(> [class$="_dock"] button) > [class$="_card"] > [class$="_row"] > [class$="_trailing"] > [class$="_primary"] {
+  ${ROOT}:has(> [class$="_dock"] button) > [class$="_card"] > [class$="_row"] > ${TRAILING} > [class$="_primary"] {
     margin-left: 0 !important;
   }
   /* Expanded voice activity replaces the toolbar row; hide the lifted ring
@@ -234,7 +236,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   ${ROOT}:has([class$="_activityExpanded"]) > [class$="_card"] > [class$="_row"]::before {
     display: none !important;
   }
-  ${ROOT}:has([class$="_activityExpanded"]) > [class$="_card"] > [class$="_row"] > [class$="_trailing"] > [class$="_primary"] {
+  ${ROOT}:has([class$="_activityExpanded"]) > [class$="_card"] > [class$="_row"] > ${TRAILING} > [class$="_primary"] {
     margin-left: 0 !important;
   }
 

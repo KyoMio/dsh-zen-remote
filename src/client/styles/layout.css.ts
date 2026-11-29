@@ -251,17 +251,17 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
      width the model pill needs for the full model ID. Tighten the row to 8px
      gaps (the modes pill keeps its natural width) so the model name gets
      every spare pixel. */
-  [data-phase] [class*="_card"]:has(textarea) [class$="_row"]:has([class$="_trailing"]) {
+  [data-phase] [class*="_card"]:has(textarea) [class$="_row"]:has(:is([class$="_trailing"], [class*="_trailing "])) {
     gap: 8px !important;
   }
-  [data-phase] [class*="_card"]:has(textarea) [class$="_row"]:has([class$="_trailing"]) > :first-child {
+  [data-phase] [class*="_card"]:has(textarea) [class$="_row"]:has(:is([class$="_trailing"], [class*="_trailing "])) > :first-child {
     gap: 8px !important;
   }
-  [data-phase] [class*="_card"]:has(textarea) [class$="_row"]:has([class$="_trailing"]) > :first-child > :nth-child(2) {
+  [data-phase] [class*="_card"]:has(textarea) [class$="_row"]:has(:is([class$="_trailing"], [class*="_trailing "])) > :first-child > :nth-child(2) {
     flex: 0 0 auto !important;
     gap: 8px !important;
   }
-  [data-phase] [class*="_card"]:has(textarea) [class$="_trailing"] {
+  [data-phase] [class*="_card"]:has(textarea) :is([class$="_trailing"], [class*="_trailing "]) {
     flex: 1 1 auto !important;
     gap: 8px !important;
     min-width: 0 !important;
