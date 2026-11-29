@@ -58,6 +58,7 @@ export interface PeerEngineStatus {
     directCapMs: number;
     directCapSource: 'gateway' | 'default';
     forceRelay: boolean;
+    relayRoute: string | null;
     peerTuning: PeerTuningConfig;
     versionSync: PeerVersionSyncEvaluation;
 }

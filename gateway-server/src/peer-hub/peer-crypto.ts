@@ -60,7 +60,7 @@ function ed25519PublicFromRaw(publicKeyHex: string): KeyObject {
 }
 
 /** 128 hex Ed25519 签名校验（消息已由调用方拼好）；畸形输入返回 false */
-function verifyEd25519(message: Buffer, publicKeyHex: string, signatureHex: string): boolean {
+export function verifyEd25519(message: Buffer, publicKeyHex: string, signatureHex: string): boolean {
   const pub = normalizePublicKeyHex(publicKeyHex);
   if (pub === null) return false;
   if (typeof signatureHex !== 'string' || signatureHex.length !== 128 || !LOWER_HEX.test(signatureHex.toLowerCase())) {
@@ -123,8 +123,8 @@ export function verifyJoinKeyProofHex(params: {
   }
 }
 
-export function stunProbeMessage(networkId: string, nodeId: string, nonce: string, timestamp: number): Buffer {
-  return Buffer.from(`${STUN_PROBE_DOMAIN}|${networkId}|${nodeId}|${nonce}|${timestamp}`, 'utf8');
+export function stunProbeMessage(networkId: string, nodeId: string, nonce: string, timestamp: number, generation?: number): Buffer {
+  return Buffer.from(`${STUN_PROBE_DOMAIN}|${networkId}|${nodeId}|${nonce}|${timestamp}${generation === undefined ? '' : `|${generation}`}`, 'utf8');
 }
 
 /**
@@ -138,12 +138,13 @@ export function verifyStunProbeSignature(params: {
   nonce: string;
   timestamp: number;
   signatureHex: string;
+  generation?: number | undefined;
 }): boolean {
   const { nonce, timestamp } = params;
   if (typeof nonce !== 'string' || nonce.length < 2 || nonce.length > 32 || nonce.length % 2 !== 0 || !LOWER_HEX.test(nonce.toLowerCase())) return false;
   if (typeof timestamp !== 'number' || !Number.isInteger(timestamp)) return false;
   if (!verifySelfCertifyingNodeId(params.nodeId, params.publicKeyHex)) return false;
-  const message = stunProbeMessage(params.networkId.toLowerCase(), params.nodeId.toLowerCase(), nonce.toLowerCase(), timestamp);
+  const message = stunProbeMessage(params.networkId.toLowerCase(), params.nodeId.toLowerCase(), nonce.toLowerCase(), timestamp, params.generation);
   return verifyEd25519(message, params.publicKeyHex, params.signatureHex);
 }
 

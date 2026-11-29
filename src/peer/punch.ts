@@ -216,6 +216,7 @@ export async function probeStunNatType(options: {
   identity: PeerIdentityKeyPair
   timeoutMs?: number
   socket?: DgramSocket
+  generation?: number
 }): Promise<StunProbeResult> {
   const primaryHost = options.primaryHost
   if (typeof primaryHost !== 'string' || primaryHost.length === 0) {
@@ -280,7 +281,7 @@ export async function probeStunNatType(options: {
   const nonce = randomBytes(8).toString('hex')
   const timestamp = Date.now()
   const message = Buffer.from(
-    `${STUN_PROBE_DOMAIN}|${networkId}|${identity.nodeId}|${nonce}|${timestamp}`,
+    `${STUN_PROBE_DOMAIN}|${networkId}|${identity.nodeId}|${nonce}|${timestamp}${options.generation === undefined ? '' : `|${options.generation}`}`,
     'utf8',
   )
   const packet = Buffer.from(JSON.stringify({
@@ -290,6 +291,7 @@ export async function probeStunNatType(options: {
     publicKeyHex: identity.publicKeyHex,
     nonce,
     timestamp,
+    generation: options.generation,
     signatureHex: ed25519Sign(message, identity),
   }))
 

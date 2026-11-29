@@ -496,6 +496,11 @@ export class PeerMux {
     }
   }
 
+  relayRouteChanged(nodeId: string): void {
+    const session = this.sessions.get(nodeId)
+    if (session !== undefined && !session.closed && session.path === 'ws') session.arq.flushInflight()
+  }
+
   /**
    * 出站虚拟 HTTP 适配：绑定一个对端的原生 `fetch(url, init)`。应答带
    * `ReadableStream` 体；`init.signal` 中止会对远端流发 RST。

@@ -517,6 +517,7 @@ export interface TelemetryUpdate {
   nodeId: string;
   /** 中继字节增量（SQL 侧累加，不是覆盖） */
   relayBytesDelta?: number;
+  relayBytesSettledSeparately?: boolean;
   lastIp?: string | null;
   natType?: NatType | null;
   lastSeenAt?: string | null;

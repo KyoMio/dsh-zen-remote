@@ -1440,7 +1440,7 @@ export class PgStore implements GatewayStore {
         );
         // 月度流量只对正向字节做原子累计（与成员更新同批事务，全成/全败）
         const delta = update.relayBytesDelta ?? 0;
-        if (delta <= 0) continue;
+        if (delta <= 0 || update.relayBytesSettledSeparately === true) continue;
         let ownerId = ownerCache.get(update.networkId);
         if (ownerId === undefined) {
           const owner = await tx('SELECT owner_id FROM networks WHERE id = $1', [update.networkId]);

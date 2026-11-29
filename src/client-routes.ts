@@ -521,6 +521,7 @@ function peerStatusBodyOf(engine: PeerEngine, options: ClientHandlerOptions): Re
     directCapMs: status.directCapMs,
     directCapSource: status.directCapSource,
     ...(typeof status.forceRelay === 'boolean' ? { forceRelay: status.forceRelay } : {}),
+    ...(typeof status.relayRoute === 'string' ? { relayRoute: status.relayRoute } : {}),
     maxServers,
     mountedCount,
     limitReached: mountedCount >= maxServers,

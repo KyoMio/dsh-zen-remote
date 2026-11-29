@@ -66,6 +66,8 @@ import {
   readRelayHeader,
 } from './relay-frame.js';
 import { PeerRateLimiter } from './rate-limiter.js';
+import type { RelayAdmission, RelayAuthority, RelayResidence } from './relay-authority.js';
+import type { RelayUsageMeter } from './relay-usage-meter.js';
 import type { NatObservation } from './udp-stun.js';
 import {
   GATEWAY_WIRE_COMPAT_LEVEL,
@@ -137,6 +139,8 @@ type PeerReportPath = (typeof PATH_REPORT_PATHS)[number];
 export interface PeerWsHubOptions {
   store: GatewayStore;
   pairingOAuth?: PairingOAuth;
+  relayAuthority?: RelayAuthority;
+  relayMeter?: RelayUsageMeter;
   /** 秘密加密主密钥：入网时解密 joinKey 验证口令证明 */
   masterKey: Buffer;
   /** SSE 速率跳动推送间隔；缺省 3000ms，传 null 关闭 */
@@ -179,6 +183,8 @@ export interface PeerWsHubOptions {
  * RFC6455 close 握手窗口内任何帧一律拒收（见 killConn）。
  */
 interface ConnState {
+  relayCapable: boolean;
+  relayAdmission?: RelayAdmission;
   ws: WebSocket;
   /** Opaque STUN generation; replacements with the same identity get a new token. */
   stunAdmission: symbol;
@@ -333,6 +339,8 @@ export class PeerWsHub {
   readonly limiter: PeerRateLimiter;
   private readonly store: GatewayStore;
   private readonly pairingOAuth: PairingOAuth | undefined;
+  private readonly relayAuthority: RelayAuthority | undefined;
+  private readonly relayMeter: RelayUsageMeter | undefined;
   private readonly masterKey: Buffer;
   private readonly timestampWindowMs: number;
   private pingIntervalMs: number;
@@ -432,6 +440,8 @@ export class PeerWsHub {
   constructor(options: PeerWsHubOptions) {
     this.store = options.store;
     this.pairingOAuth = options.pairingOAuth;
+    this.relayAuthority = options.relayAuthority;
+    this.relayMeter = options.relayMeter;
     this.masterKey = options.masterKey;
     this.timestampWindowMs = options.timestampWindowMs ?? TIMESTAMP_WINDOW_MS;
     const pingIntervalMs = options.pingIntervalMs ?? DEFAULT_WS_PING_INTERVAL_MS;
@@ -578,6 +588,7 @@ export class PeerWsHub {
     for (const net of this.conns.values()) {
       for (const conn of net.values()) {
         this.clearConnHeartbeat(conn);
+        if (conn.relayAdmission !== undefined) this.relayAuthority?.remove(conn.relayAdmission);
         conn.ws.terminate();
       }
     }
@@ -763,6 +774,11 @@ export class PeerWsHub {
         return;
       }
       if (phase !== 'authed') return;
+      if (conn !== null && conn.state === 'authorized' && conn.relayAdmission !== undefined &&
+          (message['type'] === 'relay-catalog' || message['type'] === 'relay-ticket')) {
+        this.handleRelayControl(conn, conn.relayAdmission, message);
+        return;
+      }
       if (conn !== null && conn.state === 'authorized' && message['type'] === 'path-report') {
         this.handlePathReport(conn, message);
         return;
@@ -853,8 +869,7 @@ export class PeerWsHub {
     if (conn.state === 'authorized') {
       const net = this.conns.get(conn.networkId);
       if (net !== undefined && net.get(conn.nodeId) === conn) {
-        net.delete(conn.nodeId);
-        if (net.size === 0) this.conns.delete(conn.networkId);
+        this.removeFromRouting(conn);
         this.limiter.removeNode(conn.networkId, conn.nodeId);
         // 该节点下线后，其他成员上报的指向它的路径不再是可观测事实
         for (const other of this.conns.get(conn.networkId)?.values() ?? []) {
@@ -881,6 +896,8 @@ export class PeerWsHub {
 
   /** 登记进内存路由表并通知全网（welcome 已由调用方先行下发） */
   private registerAndAnnounce(conn: ConnState): void {
+    try { this.relayMeter?.prepareNetwork(conn.networkId, !this.relayAuthority?.metersNetwork(conn.networkId)); }
+    catch { /* The data path fails closed. */ }
     conn.state = 'authorized';
     // GC-fix-batch1 R5：属主表随入网注册回写（对账兜底）
     this.networkOwnerById.set(conn.networkId, conn.ownerId);
@@ -890,6 +907,15 @@ export class PeerWsHub {
       this.conns.set(conn.networkId, net);
     }
     net.set(conn.nodeId, conn);
+    if (conn.relayCapable && this.relayAuthority !== undefined) {
+      const admission = this.relayAuthority.register({
+        networkId: conn.networkId, nodeId: conn.nodeId, publicKeyHex: conn.publicKeyHex,
+      });
+      if (admission !== null) {
+        conn.relayAdmission = admission;
+        this.handleRelayControl(conn, admission, { type: 'relay-catalog' });
+      }
+    }
     const others = [...net.values()].filter((c) => c !== conn);
     this.broadcast(conn.networkId, {
       type: 'peer-joined',
@@ -1209,6 +1235,7 @@ export class PeerWsHub {
       peerDirectMaxRttMs: network.peerDirectMaxRttMs,
     });
     const conn: ConnState = {
+      relayCapable: message['relayEdgeVersion'] === 1,
       ws,
       stunAdmission: Symbol(),
       connSeq: ++this.nextConnSeq,
@@ -1370,7 +1397,7 @@ export class PeerWsHub {
     if (header.srcNodeId !== conn.nodeId) return; // 严禁源地址欺骗
     if (header.dstNodeId === conn.nodeId) return; // 自环不发
     const target = this.conns.get(conn.networkId)?.get(header.dstNodeId);
-    if (target === undefined) return;
+    if (target === undefined || target.ws.readyState !== target.ws.OPEN) return;
     const quota = this.currentOwnerQuota(conn.networkId);
     const isDataFrame = header.frameType === RELAY_FRAME_TYPE_DATA;
     const isHelloFrame = header.frameType === RELAY_FRAME_TYPE_HELLO;
@@ -1389,11 +1416,13 @@ export class PeerWsHub {
     // 受月度配额约束的属主视图（非 admin 且组设了 monthlyRelayQuotaBytes）；null = 不受约束
     const meteredQuota =
       quota !== null && !quota.isAdmin && quota.monthlyRelayQuotaBytes !== null ? quota : null;
-    if (
-      isDataFrame && meteredQuota !== null && meteredQuota.monthlyRelayQuotaBytes !== null &&
-      meteredQuota.dbUsedBytes + (this.pendingRelayBytesByOwner.get(meteredQuota.ownerId) ?? 0) >=
-        meteredQuota.monthlyRelayQuotaBytes
-    ) {
+    let charge: (() => void) | null | undefined;
+    try { charge = this.relayMeter?.reserveFrame(conn.networkId, buf.length, isDataFrame); }
+    catch { return; }
+    if (charge === null || (this.relayMeter === undefined &&
+        isDataFrame && meteredQuota !== null && meteredQuota.monthlyRelayQuotaBytes !== null &&
+        meteredQuota.dbUsedBytes + (this.pendingRelayBytesByOwner.get(meteredQuota.ownerId) ?? 0) >= meteredQuota.monthlyRelayQuotaBytes
+    )) {
       // 月度配额耗尽：DATA 静默丢弃（可观测计数），控制帧照常转发
       this.monthlyQuotaDroppedByNetwork.set(
         conn.networkId,
@@ -1401,19 +1430,28 @@ export class PeerWsHub {
       );
       return;
     }
-    const effectiveRateKbps = quota === null ? this.rateKbps : quota.relayRateKbps;
+    const configuredRateKbps = quota === null ? this.rateKbps : quota.relayRateKbps;
+    const distributed = this.relayAuthority?.metersNetwork(conn.networkId) ?? false;
+    const effectiveRateKbps = distributed && this.relayAuthority !== undefined
+      ? this.relayAuthority.rateShare(configuredRateKbps) : configuredRateKbps;
     const controlRateBytesPerSec = Math.min(
       this.controlRateMaxBytesPerSec,
       Math.max(64 * 1024, Math.ceil(effectiveRateKbps * 1024 * 0.12)),
     );
     const scope = { networkId: conn.networkId, nodeId: conn.nodeId, peerNodeId: header.dstNodeId };
     const allowed = isDataFrame
-      ? this.limiter.tryRelay(scope, buf.length, effectiveRateKbps)
+      ? this.limiter.tryRelay(scope, buf.length, effectiveRateKbps, distributed)
       : this.limiter.tryRelayControl(scope, buf.length, controlRateBytesPerSec);
     if (!allowed) {
       return;
     }
+    if (charge !== undefined) {
+      try { charge(); } catch { console.warn('[gateway] primary relay usage journal failed'); return; }
+    }
     target.ws.send(buf, { binary: true }, () => {/* 写失败由 close 事件兜底 */});
+    if (charge !== undefined) {
+      return;
+    }
     // GC-fix-batch1 R5：放行的帧无条件记账——不限于 DATA、不要求快照已加载。
     // 快照缺失（冷缓存）时旧代码漏记，flush 后扣不到、月度门禁判定值永久偏低
     // （泄漏）；limiter 记账与 flushMemberTelemetry 落库都是全帧类型口径，这里的
@@ -1601,6 +1639,8 @@ export class PeerWsHub {
     // 回调的迟到送达在此被拒收，绝不静默积累成未确认残余）。
     // 强制中转模式同样跳过 STUN 观测与打洞坐标广播。
     if (this.closed || this.forceRelay) return;
+    const residence = this.relayAuthority?.currentResidence(record.networkId, record.nodeId);
+    if (residence != null ? record.generation !== residence.generation : record.generation !== undefined) return;
     const key = connKey(record.networkId, record.nodeId);
     const conn = this.conns.get(record.networkId)?.get(record.nodeId) ?? this.hanging.get(key) ?? null;
     if (conn !== null) {
@@ -1881,6 +1921,33 @@ export class PeerWsHub {
     if (net !== undefined && net.get(conn.nodeId) === conn) {
       net.delete(conn.nodeId);
       if (net.size === 0) this.conns.delete(conn.networkId);
+    }
+    if (conn.relayAdmission !== undefined) {
+      this.relayAuthority?.remove(conn.relayAdmission);
+      conn.relayAdmission = undefined;
+    }
+  }
+
+  private handleRelayControl(conn: ConnState, admission: RelayAdmission, message: Record<string, unknown>): void {
+    const authority = this.relayAuthority;
+    if (authority === undefined) return;
+    if (message['type'] === 'relay-catalog') {
+      sendJson(conn.ws, { type: 'relay-catalog', relays: authority.catalog(admission), residences: authority.residences(admission) });
+      return;
+    }
+    const relayId = message['relayId'];
+    const purpose = message['purpose'];
+    const requestId = message['requestId'];
+    if (typeof relayId !== 'string' || (purpose !== 'send' && purpose !== 'receive') ||
+        typeof requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,48}$/.test(requestId)) return;
+    const ticket = authority.issue(admission, relayId, purpose);
+    sendJson(conn.ws, { type: 'relay-ticket', requestId, ticket });
+  }
+
+  announceRelayResidence(residence: RelayResidence | null, admission: RelayAdmission): void {
+    const message = { type: 'relay-residence', nodeId: admission.nodeId, residence };
+    for (const conn of this.conns.get(admission.networkId)?.values() ?? []) {
+      if (conn.relayAdmission !== undefined) sendJson(conn.ws, message);
     }
   }
 
@@ -2355,6 +2422,7 @@ export class PeerWsHub {
         networkId: item.networkId,
         nodeId: item.nodeId,
         relayBytesDelta: item.bytes,
+        ...(this.relayMeter !== undefined ? { relayBytesSettledSeparately: true } : {}),
       });
     }
     for (const [, record] of natBatch) {

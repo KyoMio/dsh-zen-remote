@@ -111,6 +111,7 @@ export declare class PeerMux {
     setRelayPath(nodeId: string, sendDemoteBeacon?: boolean): void;
     handleOpenedFrame(header: PeerFrameHeader, plaintext: Uint8Array): void;
     handleGatewayFrame(bytes: Uint8Array): void;
+    relayRouteChanged(nodeId: string): void;
     /**
      * 出站虚拟 HTTP 适配：绑定一个对端的原生 `fetch(url, init)`。应答带
      * `ReadableStream` 体；`init.signal` 中止会对远端流发 RST。

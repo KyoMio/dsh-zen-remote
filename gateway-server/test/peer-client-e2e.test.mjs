@@ -1,8 +1,10 @@
 import { after, before, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import dgram from 'node:dgram';
 import fs from 'node:fs';
+import netServer from 'node:net';
 import path from 'node:path';
 
 import { createPeerEngine } from '../../lib/peer/engine.js';
@@ -14,6 +16,7 @@ import { createShareStore } from '../../lib/share-store.js';
 import { toVirtual } from '../../lib/virtual-id.js';
 
 import { startGateway } from '../dist/main.js';
+import { startRelayEdge } from '../dist/peer-hub/relay-edge.js';
 import { resolveGatewayConfig } from '../dist/config.js';
 import {
   ADMIN_EMAIL,
@@ -387,6 +390,74 @@ async function waitPeerOnline(node, peerNodeId, timeoutMs = 8000) {
   }, `${node.name} -> ${peerNodeId} online`, timeoutMs);
   return node.relayPool.getByServerId(peerNodeId);
 }
+
+test('PeerEngine routes through its peer’s edge and falls back without remounting the session', { timeout: 15000 }, async (t) => {
+  const dir = makeTmpDir('zr-peer-edge-e2e-');
+  const config = {
+    ...resolveGatewayConfig({
+      ZR_GATEWAY_DATA_DIR: dir,
+      ZR_GATEWAY_ADMIN_USER: ADMIN_EMAIL,
+      ZR_GATEWAY_ADMIN_PASSWORD: ADMIN_PASSWORD,
+      ZR_GATEWAY_UDP_ALT_PORT: '0',
+    }),
+    port: 0,
+  };
+  let gw = await startGateway(config);
+  let edge;
+  t.after(async () => {
+    try { await edge?.close(); }
+    finally {
+      await gw.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  gw.adminCookie = (await seedSession(gw.store, { email: ADMIN_EMAIL, role: 'admin' })).cookie;
+  const network = await createNetwork(gw);
+  await gw.close();
+
+  const socket = netServer.createServer().listen(0, '127.0.0.1');
+  await once(socket, 'listening');
+  const edgePort = socket.address().port;
+  await new Promise((resolve) => socket.close(resolve));
+  const signingKeyFile = path.join(dir, 'relay.pem');
+  const relayAuthorityFile = path.join(dir, 'relay.json');
+  const credential = randomBytes(32).toString('base64url');
+  fs.writeFileSync(signingKeyFile, generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  fs.writeFileSync(relayAuthorityFile, JSON.stringify({
+    signingKeyFile,
+    networks: [network.id],
+    relays: [{ relayId: 'edge-a', origin: `http://127.0.0.1:${edgePort}`, credential }],
+  }), { mode: 0o600 });
+  gw = await startGateway({ ...config, relayAuthorityFile });
+  const settled = [];
+  const settle = gw.store.settleRelayBatch.bind(gw.store);
+  gw.store.settleRelayBatch = async (batch) => {
+    const result = await settle(batch);
+    settled.push(result);
+    return result;
+  };
+  edge = await startRelayEdge({
+    relayId: 'edge-a', authority: gw.base, credential, host: '127.0.0.1', port: edgePort, journalPath: path.join(dir, 'edge.sqlite'),
+  });
+  const A = await startNode(t, gw, { name: 'edge-a-device', firewall: true, shared: ['s-edge'] });
+  const B = await startNode(t, gw, { name: 'edge-b-device', firewall: true });
+  const invite = inviteUri(gw, network.id, network.joinKey);
+  await A.engine.joinNetwork(invite);
+  await B.engine.joinNetwork(invite);
+  await edge.refresh();
+  await waitFor(() => [A, B].every((node) => node.engine.status().relayRoute === 'edge-a'), 'both devices adopted the edge');
+  const active = await waitPeerOnline(B, A.identity.nodeId);
+  const listed = await active.client.invoke('session', 'list', { request: {} });
+  assert.ok(listed.items.some((i) => i.sessionId === 's-edge'));
+  await waitFor(() => settled.some((batch) => batch.relayId === 'edge-a' && batch.dataBytes > 0), 'edge forwarded and reported DATA');
+  await edge.close();
+  edge = undefined;
+  await waitFor(() => [A, B].every((node) => node.engine.status().relayRoute === null), 'both devices reverted to primary');
+  const after = await active.client.invoke('session', 'list', { request: {} });
+  assert.ok(after.items.some((i) => i.sessionId === 's-edge'));
+  assert.equal(B.relayPool.getByServerId(A.identity.nodeId).client, active.client);
+  await waitFor(() => settled.some((batch) => batch.relayId === 'primary' && batch.dataBytes > 0), 'primary forwarded and reported DATA');
+});
 
 describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server)', () => {
   let gw;

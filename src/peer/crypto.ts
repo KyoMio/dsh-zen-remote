@@ -88,6 +88,12 @@ function ed25519PrivateFromRaw(publicKeyHex: string, privateKeyHex: string): Key
   })
 }
 
+export function signRelayEdgeProof(publicKeyHex: string, privateKeyHex: string, challengeHex: string, ticket: string): string {
+  const digest = createHash('sha256').update(ticket).digest('hex')
+  const message = Buffer.from(`zr-edge-proof-v1|${challengeHex}|${digest}`)
+  return sign(null, message, ed25519PrivateFromRaw(publicKeyHex, privateKeyHex)).toString('hex')
+}
+
 export function generatePeerIdentity(): PeerIdentityKeyPair {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519')
   const jwk = publicKey.export({ format: 'jwk' }) as { kty: string; crv: string; x: string }

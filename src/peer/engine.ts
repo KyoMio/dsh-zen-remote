@@ -63,6 +63,7 @@ import {
 import type { PeerRevokedNotice } from '../state-store.js'
 import type { RelayPool, RelayPoolEntryView } from '../relay-pool.js'
 import { WsClient } from './ws-client.js'
+import { PeerEdgeRelay } from './edge-relay.js'
 
 export type PeerGatewayState =
   | 'unconfigured'
@@ -104,6 +105,7 @@ export interface PeerEngineStatus {
   directCapMs: number
   directCapSource: 'gateway' | 'default'
   forceRelay: boolean
+  relayRoute: string | null
   peerTuning: PeerTuningConfig
   versionSync: PeerVersionSyncEvaluation
 }
@@ -437,6 +439,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   const offlinePeerNames = new Map<string, string>()
 
   const sendGatewayBinary = (bytes: Uint8Array): void => {
+    if (edgeRelay.trySend(bytes)) return
     if (ws === null || ws.state !== 'open') return
     try {
       ws.send(bytes, bytes[3] !== PeerFrameType.DATA)
@@ -453,6 +456,27 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     } catch {
     }
   }
+
+  const receiveRelayFrame = (data: Buffer): void => {
+    if (mux === null || (gatewayState !== 'authorized' && gatewayState !== 'offline' && gatewayState !== 'connecting')) return
+    const header = decodeFrameHeader(data)
+    if (header === null || members.get(header.srcNodeId)?.state !== 'eligible') return
+    mux.handleGatewayFrame(data)
+  }
+  const edgeRelay = new PeerEdgeRelay({
+    identity,
+    control: sendControl,
+    receive: receiveRelayFrame,
+    routeChanged: (nodeId) => mux?.relayRouteChanged(nodeId),
+    receiveRouteChanged: (edge) => {
+      if (edge === null) {
+        stunProbedAtEpoch = -1
+        runStunProbeOnce(lastWelcomeStun)
+      } else {
+        runStunProbeOnce(edge.stun, edge)
+      }
+    },
+  })
 
   const mountCount = (): number => {
     let count = 0
@@ -731,6 +755,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   }
 
   const memberGone = (nodeId: string, transient = true): void => {
+    edgeRelay.removePeer(nodeId)
     const member = members.get(nodeId.toLowerCase())
     if (member === undefined) return
     unmountPeer(member, transient)
@@ -788,11 +813,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         // 二进制帧只属于已入网连接；网关对挂起连接本来就不路由，这里再
         // 过一遍 TOFU 闸：非 eligible 成员的帧一律不进 mux。
         if (gatewayState !== 'authorized' || mux === null) return
-        const header = decodeFrameHeader(data)
-        if (header === null) return
-        const member = members.get(header.srcNodeId)
-        if (member === undefined || member.state !== 'eligible') return
-        mux.handleGatewayFrame(data)
+        receiveRelayFrame(data)
         return
       }
       let message: Record<string, unknown>
@@ -853,6 +874,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         name: options.serverName(),
         lanEndpoints: punch?.lanEndpoints() ?? [],
         pauseHold: true,
+        relayEdgeVersion: 1,
         reconnect: net.everAdmitted === true,
         wireCompatLevel: PEER_WIRE_COMPAT_LEVEL,
         ...(selfPluginVer !== undefined ? { pluginVersion: selfPluginVer } : {}),
@@ -877,6 +899,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       const status = message['status']
       if (status !== 'authorized' && status !== 'pending' && status !== 'mismatch' && status !== 'paused') return
       pendingJoinPermit = undefined
+      if (gatewayState !== 'authorized' || status !== 'authorized') edgeRelay.reset()
       if (wsClosedAfterOpen) {
         wsClosedAfterOpen = false
         selfWsReanchorEpoch += 1
@@ -966,6 +989,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       }
       return
     }
+    if (gatewayState === 'authorized' && edgeRelay.handle(message)) return
     if (type === 'denied') {
       clearAuthDeadline()
       // 拒绝在握手前后都可能到达（挂起时被踢 / 入网后被暂停）——必须在
@@ -1033,6 +1057,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       return
     }
     if (type === 'paused') {
+      edgeRelay.reset()
       if (gatewayState !== 'authorized') return
       connEpoch += 1
       natType = null
@@ -1178,13 +1203,16 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
   }
 
-  const runStunProbeOnce = (welcomeStun: unknown): void => {
+  const runStunProbeOnce = (welcomeStun: unknown, edge?: { origin: string; generation: number }): void => {
     if (stopped || punch === null || forceRelayFromGateway) return
     if (options.udpProbe === null) return
-    if (stunProbedAtEpoch === connEpoch) return
-    stunProbedAtEpoch = connEpoch
+    if (edge === undefined) {
+      if (stunProbedAtEpoch === connEpoch || edgeRelay.generation !== undefined) return
+      stunProbedAtEpoch = connEpoch
+    }
     const epoch = connEpoch
-    const explicit = options.udpProbe
+    const generation = edge?.generation
+    const explicit = edge === undefined ? options.udpProbe : undefined
     const probe = explicit !== undefined
       ? { primaryPort: explicit.primaryPort, altPort: explicit.altPort ?? null }
       : parseWelcomeStun(welcomeStun)
@@ -1199,7 +1227,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     if (net === undefined) return
     let hostname = '127.0.0.1'
     try {
-      hostname = new URL(net.gatewayHttpOrigin).hostname
+      hostname = new URL(edge?.origin ?? net.gatewayHttpOrigin).hostname
     } catch {}
     void probeStunNatType({
       primaryHost: hostname,
@@ -1207,6 +1235,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       ...(probe.altPort !== null && probe.altPort > 0 ? { altPort: probe.altPort } : {}),
       networkId: networkId ?? net.networkId,
       identity,
+      ...(generation === undefined ? {} : { generation }),
       // 承重墙（PG-8）：从打洞层自己的 socket 发探测——网关记录并广播的
       // reflexiveEndpoint 必须是 peers 真能打到的那个端口。临时探测 socket
       // 一关，反射端口就成了黑洞，同机回环与真实 cone NAT 都打不通。
@@ -1214,12 +1243,12 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       timeoutMs: options.stunProbeTimeoutMs ?? 2000,
     })
       .then((result) => {
-        if (stopped || epoch !== connEpoch) return
+        if (stopped || epoch !== connEpoch || edgeRelay.generation !== generation) return
         natType = result.natType
         log(`peer engine: STUN probe → ${result.natType} (${result.reflexiveEndpoint ?? 'no reflexive answer'})`)
       })
       .catch(() => {
-        if (stopped || epoch !== connEpoch) return
+        if (stopped || epoch !== connEpoch || edgeRelay.generation !== generation) return
         natType = 'unknown'
       })
   }
@@ -1658,6 +1687,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   }
 
   const resetActiveSession = (): void => {
+    edgeRelay.reset()
     pendingJoinPermit = undefined
     clearAuthDeadline()
     for (const member of [...members.values()]) {
@@ -1882,6 +1912,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     },
 
     reprobePunch() {
+      edgeRelay.refresh()
       if (punch === null || stopped || forceRelayFromGateway) return
       for (const member of members.values()) {
         if (member.state !== 'eligible') continue
@@ -1994,6 +2025,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         directCapMs: directCap(),
         directCapSource: capFromGateway === null ? 'default' : 'gateway',
         forceRelay: forceRelayFromGateway,
+        relayRoute: edgeRelay.relayId,
         peerTuning: { ...activePeerTuning },
         versionSync,
       }

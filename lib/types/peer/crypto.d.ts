@@ -3,6 +3,7 @@ export interface PeerIdentityKeyPair {
     privateKeyHex: string;
     nodeId: string;
 }
+export declare function signRelayEdgeProof(publicKeyHex: string, privateKeyHex: string, challengeHex: string, ticket: string): string;
 export declare function generatePeerIdentity(): PeerIdentityKeyPair;
 /**
  * The self-certifying nodeId for one raw 32-byte public key:
