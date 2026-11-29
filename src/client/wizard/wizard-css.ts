@@ -502,6 +502,11 @@ export const WIZARD_CSS = `
   overflow-wrap: anywhere;
   word-break: break-all;
 }
+[data-zen-remote="wizard"] code.zr-wizard-deviceCommand {
+  display: block !important;
+  white-space: normal;
+  word-break: normal;
+}
 [data-zen-remote="wizard"] .zr-wizard-input:focus {
   outline: none;
   border-color: var(--dsw-alias-label-primary);

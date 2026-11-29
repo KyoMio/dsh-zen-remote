@@ -131,7 +131,7 @@ export function PeerOAuthPairing({ prepare, onOnline }: { prepare: () => Promise
           <details>
             <summary>{zh ? '设备没有浏览器？使用设备码' : 'No browser on the device? Use a device code'}</summary>
             <p>{zh ? '在要配对的设备上运行下方命令，把示例地址替换为你的网关地址。然后在另一台设备的浏览器中打开终端显示的网址，输入设备码并确认。' : 'Run this command on the device you want to pair, replacing the example address with your gateway address. On another device, open the URL shown in the terminal, enter the device code, and confirm.'}</p>
-            <code className="zr-wizard-input">npx dsh-zen-remote peer join https://gateway.example --oauth-device</code>
+            <code className="zr-wizard-input zr-wizard-deviceCommand">npx dsh-zen-remote peer join https://gateway.example --oauth-device</code>
           </details>
         </>
       )}
