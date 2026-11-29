@@ -420,6 +420,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let capFromGateway: number | null = null
   let connEpoch = 0
   let stunProbedAtEpoch = -1
+  let nextStunRefreshAt = 0
   let ws: WsClient | null = null
   let wsAttempt = 0
   let wsReconnectTimer: unknown = null
@@ -1246,11 +1247,11 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
   }
 
-  const runStunProbeOnce = (welcomeStun: unknown, edge?: { origin: string; generation: number }): void => {
+  const runStunProbeOnce = (welcomeStun: unknown, edge?: { origin: string; generation: number }, refresh = false): void => {
     if (stopped || punch === null || forceRelayFromGateway) return
     if (options.udpProbe === null) return
     if (edge === undefined) {
-      if (stunProbedAtEpoch === connEpoch || edgeRelay.generation !== undefined) return
+      if ((!refresh && stunProbedAtEpoch === connEpoch) || edgeRelay.generation !== undefined) return
       stunProbedAtEpoch = connEpoch
     }
     const epoch = connEpoch
@@ -1268,6 +1269,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
     const net = readPeerNetwork(stateFile)
     if (net === undefined) return
+    nextStunRefreshAt = clock.now() + Math.max(15_000, options.stunProbeTimeoutMs ?? 2000)
     let hostname = '127.0.0.1'
     try {
       hostname = new URL(edge?.origin ?? net.gatewayHttpOrigin).hostname
@@ -1354,6 +1356,11 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       pathReportTimer = null
       sendPathReport()
       if (!stopped && gatewayState === 'authorized') {
+        if (!forceRelayFromGateway && clock.now() >= nextStunRefreshAt &&
+            [...members.values()].some(member => member.state === 'eligible' && !member.directActive)) {
+          const edge = edgeRelay.stunRoute
+          runStunProbeOnce(edge === null ? lastWelcomeStun : edge.stun, edge ?? undefined, true)
+        }
         pathReportTimer = clock.setTimeout(tick, pathReportMs)
       }
     }, pathReportMs)

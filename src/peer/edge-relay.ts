@@ -6,9 +6,9 @@ import { WsClient } from './ws-client.js'
 type Endpoint = { relayId: string; origin: string }
 type Residence = { relayId: string; nodeId: string; generation: number; expiresAt: number }
 type TicketWaiter = (ticket: string | null) => void
-type ReceiveLink = { ws: WsClient; relayId: string; generation: number }
 type Dialed = { ws: WsClient; generation: number; stun: unknown }
 type EdgeObservation = { origin: string; generation: number; stun: unknown }
+type ReceiveLink = Dialed & Endpoint
 const TICK_MS = 1500
 const OVERLAP_MS = 10_000
 
@@ -56,6 +56,7 @@ export class PeerEdgeRelay {
 
   get relayId(): string | null { return this.#receiver?.relayId ?? null }
   get generation(): number | undefined { return this.#receiver?.generation }
+  get stunRoute(): EdgeObservation | null { return this.#receiver }
 
   handle(message: Record<string, unknown>): boolean {
     if (message['type'] === 'relay-catalog') {
@@ -262,7 +263,7 @@ export class PeerEdgeRelay {
       const next = await this.#dial(best, 'receive')
       if (next === null) return
       if (this.#epoch !== epoch || next.ws.state !== 'open') { next.ws.close(); return }
-      this.#receiver = { ws: next.ws, generation: next.generation, relayId: best.relayId }
+      this.#receiver = { ...next, relayId: best.relayId, origin: best.origin }
       this.opts.receiveRouteChanged({ origin: best.origin, generation: next.generation, stun: next.stun })
       this.#candidate = null
       if (old !== null && old.ws.state === 'open') {

@@ -19,6 +19,7 @@ export declare class PeerEdgeRelay {
     });
     get relayId(): string | null;
     get generation(): number | undefined;
+    get stunRoute(): EdgeObservation | null;
     handle(message: Record<string, unknown>): boolean;
     removePeer(nodeId: string): void;
     refresh(): void;

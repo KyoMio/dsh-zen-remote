@@ -626,6 +626,26 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     await waitFor(() => natObservations.filter((id) => id === A.identity.nodeId).length > beforeDrop, 'A re-probed after WS reconnect');
   });
 
+  test('relay peers renew STUN candidates after UDP becomes available without a control reconnect', { timeout: 25000 }, async (t) => {
+    const net = await createNetwork(gw);
+    const A = await startNode(t, gw, { name: 'stun-retry-a', firewall: true });
+    const B = await startNode(t, gw, { name: 'stun-retry-b', firewall: true });
+    const nodes = [A, B];
+    const path = (source, destination) => source.engine.status().peers.find(p => p.nodeId === destination.identity.nodeId)?.path;
+    const invite = inviteUri(gw, net.id, net.joinKey);
+    await Promise.all(nodes.map(node => node.engine.joinNetwork(invite)));
+    await waitFor(() => nodes.every(node => node.engine.status().natType === 'unknown') &&
+      path(A, B) === 'relay' && path(B, A) === 'relay', 'both initial UDP probes blocked');
+    const originalSockets = nodes.map(node => controlSockets.get(node.identity.nodeId));
+    const previousObservations = natObservations.length;
+    for (const node of nodes) node.setFirewall(false);
+
+    await waitFor(() => nodes.every(node => natObservations.slice(previousObservations).includes(node.identity.nodeId)),
+      'both refreshed NAT candidates on the still-connected controller', 20000);
+    await waitFor(() => [path(A, B), path(B, A)].every(value => value === 'lan' || value === 'p2p'), 'both use direct');
+    assert.deepEqual(nodes.map(node => controlSockets.get(node.identity.nodeId)), originalSockets);
+  });
+
   test('2. 2 MiB upload survives mid-flight UDP blackout onto WS relay (SHA256 intact, zero plaintext leak)', async (t) => {
     const net = await createNetwork(gw, { mode: 'key' });
     const PAYLOAD = randomBytes(2 * 1024 * 1024);
