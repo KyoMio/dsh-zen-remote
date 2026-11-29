@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import {
   caddyFailureCopy,
@@ -48,6 +49,12 @@ import {
 } from '../lib/wizard/routes.js'
 import { en, zh } from '../src/client/locales.ts'
 import { registerGatewayWizard, WIZARD_BUNDLE_KEY } from '../src/client/wizard/register-wizard.ts'
+
+test('browser pairing offers the supported headless command with a placeholder gateway', () => {
+  const pairing = readFileSync(new URL('../src/client/wizard/PeerOAuthPairing.tsx', import.meta.url), 'utf8')
+  assert.match(pairing, /<summary>[^\n]*Use a device code/)
+  assert.match(pairing, /<code[^>]*>npx dsh-zen-remote peer join https:\/\/gateway\.example --oauth-device<\/code>/)
+})
 
 test('initialStep and isWizardConfigured', () => {
   assert.equal(initialStep(undefined), 'pick')

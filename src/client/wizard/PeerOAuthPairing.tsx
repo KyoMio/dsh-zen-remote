@@ -122,11 +122,18 @@ export function PeerOAuthPairing({ prepare, onOnline }: { prepare: () => Promise
     <div className="zr-wizard-formStack">
       {error !== '' && <p className="zr-wizard-notice" data-tone="error" role="alert">{errorText}</p>}
       {stage === 'input' && (
-        <div className="zr-wizard-field">
-          <label className="zr-wizard-label" htmlFor="zr-pairing-gateway">{zh ? '网关地址' : 'Gateway address'}</label>
-          <input id="zr-pairing-gateway" className="zr-wizard-input" type="url" inputMode="url" placeholder="https://" value={gateway} onChange={(e) => setGateway(e.target.value)} disabled={busy} />
-          <button type="button" className="zr-wizard-btn zr-wizard-btnPrimary" disabled={busy || gateway.trim() === ''} onClick={() => void start()}>{zh ? '开始授权' : 'Start authorization'}</button>
-        </div>
+        <>
+          <div className="zr-wizard-field">
+            <label className="zr-wizard-label" htmlFor="zr-pairing-gateway">{zh ? '网关地址' : 'Gateway address'}</label>
+            <input id="zr-pairing-gateway" className="zr-wizard-input" type="url" inputMode="url" placeholder="https://" value={gateway} onChange={(e) => setGateway(e.target.value)} disabled={busy} />
+            <button type="button" className="zr-wizard-btn zr-wizard-btnPrimary" disabled={busy || gateway.trim() === ''} onClick={() => void start()}>{zh ? '开始授权' : 'Start authorization'}</button>
+          </div>
+          <details>
+            <summary>{zh ? '设备没有浏览器？使用设备码' : 'No browser on the device? Use a device code'}</summary>
+            <p>{zh ? '在要配对的设备上运行下方命令，把示例地址替换为你的网关地址。然后在另一台设备的浏览器中打开终端显示的网址，输入设备码并确认。' : 'Run this command on the device you want to pair, replacing the example address with your gateway address. On another device, open the URL shown in the terminal, enter the device code, and confirm.'}</p>
+            <code className="zr-wizard-input">npx dsh-zen-remote peer join https://gateway.example --oauth-device</code>
+          </details>
+        </>
       )}
       {stage === 'authorize' && (
         <div>
