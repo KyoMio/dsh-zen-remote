@@ -87,6 +87,7 @@ function makeStyle() {
   const store = new Map()
   return {
     setProperty(p, v, important) { store.set(p, important === 'important' ? `${v} !important` : v) },
+    removeProperty(p) { store.delete(p) },
     get cssText() { return [...store].map(([p, v]) => `${p}: ${v}`).join('; ') },
     set cssText(_) { store.clear() },
     props: store,
@@ -135,12 +136,14 @@ function buildTree({ subagentPopup = 'tree', includeSessionPanelToggle = false, 
   if (includeLegacySubagent) {
     catalogRoot = makeEl('div', { class: 'ZxQ7_root' }, currentSeg)
     catalogTrigger = makeEl('button', { class: 'ZxQ7_trigger', 'aria-haspopup': subagentPopup }, catalogRoot)
+    catalogTrigger.style.setProperty('anchor-name', '--dsh-subagents-1')
   }
   const actionsSlot = makeEl('div', { 'data-slot': 'conversation.session.header.actions' }, titleRow)
   let jobRoot = null
   let jobTrigger = null
   if (includeLegacyJob) {
     jobRoot = makeEl('div', { class: 'Jb3_root' }, actionsSlot)
+    jobRoot.style.setProperty('anchor-name', '--dsh-jobs-1')
     jobTrigger = makeEl('button', { class: 'Jb3_trigger' }, jobRoot)
   }
   const utilitiesSlot = makeEl('div', { 'data-slot': 'conversation.session.header.utilities' }, titleRow)
@@ -300,7 +303,19 @@ test('place() pins trigger AND anchor container to the pill rect', async () => {
   } finally { sim.cleanup() }
 })
 
-test('release() clears both the trigger and the anchor container', async () => {
+const PINNED_PROPS = [
+  'position', 'left', 'top', 'width', 'height', 'margin', 'padding', 'border',
+  'display', 'opacity', 'overflow', 'pointer-events', 'z-index',
+]
+
+function assertUnpinned(el, label) {
+  for (const prop of PINNED_PROPS) {
+    assert.equal(el.style.props.has(prop), false, `${label} cleared ${prop}`)
+  }
+  assert.equal(el.hasAttribute(TAKEN), false, `${label} unmarked`)
+}
+
+test('release() clears both the trigger and the anchor container while preserving anchor-name', async () => {
   const sim = await bootOverlay({ phone: true })
   try {
     sim.raf()
@@ -309,24 +324,26 @@ test('release() clears both the trigger and the anchor container', async () => {
     sim.mq.matches = false
     sim.raf()
     for (const el of [sim.catalogTrigger, sim.catalogRoot, sim.jobTrigger, sim.jobRoot]) {
-      assert.equal(el.style.cssText, '', `${el.attrs.class} fully restored`)
-      assert.equal(el.hasAttribute(TAKEN), false, `${el.attrs.class} unmarked`)
+      assertUnpinned(el, el.attrs.class)
     }
+    assert.equal(sim.catalogTrigger.style.props.get('anchor-name'), '--dsh-subagents-1', 'subagent anchor-name survives release')
+    assert.equal(sim.jobRoot.style.props.get('anchor-name'), '--dsh-jobs-1', 'jobs anchor-name survives release')
     assert.equal(sim.subPill.hasAttribute(OVERLAID), false, 'subPill overlay marker cleared on desktop')
     assert.equal(sim.jobPill.hasAttribute(OVERLAID), false, 'jobPill overlay marker cleared on desktop')
     assert.equal(sim.switcher.style.cssText, '', 'the switcher was never touched in the first place')
   } finally { sim.cleanup() }
 })
 
-test('unmount releases everything the overlay marked', async () => {
+test('unmount releases everything the overlay marked while preserving anchor-name', async () => {
   const sim = await bootOverlay({ phone: true })
   try {
     sim.raf()
     sim.unmount()
     for (const el of [sim.catalogTrigger, sim.catalogRoot, sim.jobTrigger, sim.jobRoot]) {
-      assert.equal(el.style.cssText, '')
-      assert.equal(el.hasAttribute(TAKEN), false)
+      assertUnpinned(el, el.attrs.class)
     }
+    assert.equal(sim.catalogTrigger.style.props.get('anchor-name'), '--dsh-subagents-1', 'subagent anchor-name survives unmount')
+    assert.equal(sim.jobRoot.style.props.get('anchor-name'), '--dsh-jobs-1', 'jobs anchor-name survives unmount')
     assert.equal(sim.subPill.hasAttribute(OVERLAID), false)
     assert.equal(sim.jobPill.hasAttribute(OVERLAID), false)
   } finally { sim.cleanup() }
@@ -337,9 +354,10 @@ test('the desktop width never pins anything', async () => {
   try {
     sim.raf()
     for (const el of [sim.catalogTrigger, sim.catalogRoot, sim.jobTrigger, sim.jobRoot]) {
-      assert.equal(el.hasAttribute(TAKEN), false)
-      assert.equal(el.style.cssText, '')
+      assertUnpinned(el, el.attrs.class)
     }
+    assert.equal(sim.catalogTrigger.style.props.get('anchor-name'), '--dsh-subagents-1')
+    assert.equal(sim.jobRoot.style.props.get('anchor-name'), '--dsh-jobs-1')
   } finally { sim.cleanup() }
 })
 
@@ -366,11 +384,22 @@ test('the breadcrumb parent link and separators hide; the trigger container stay
 })
 
 test('body-portalled header menus get a safe-area + max-width floor', () => {
-  const rule = /\bbody > \[class\$="_menu"\]:not\(\[id\$="-menu"\]\)\s*\{([^}]*)\}/.exec(phone)
-  assert.ok(rule, 'the panel floor rule is missing from the phone block')
+  assert.match(
+    phone,
+    /:root\s*\{[^}]*--dsh-frame-overlay-top:\s*calc\(var\(--mnav-sat\) \+ 12px\)/,
+    'phone block must publish --dsh-frame-overlay-top for DSH overlays',
+  )
+  const rule = /\bbody > \[class\$="_menu"\]:not\(\[id\$="-menu"\]\):not\(\[role="menu"\]\):not\(\[role="listbox"\]\)\s*\{([^}]*)\}/.exec(phone)
+  assert.ok(rule, 'the safe-area panel floor rule is missing from the phone block')
+  assert.match(rule[1], /position:\s*fixed\s*!important/)
+  assert.match(rule[1], /position-try-fallbacks:\s*none\s*!important/)
+  assert.match(rule[1], /top:\s*calc\(var\(--mnav-sat\) \+ 82px\)\s*!important/)
+  assert.match(rule[1], /bottom:\s*auto\s*!important/)
+  assert.match(rule[1], /left:\s*12px\s*!important/)
+  assert.match(rule[1], /right:\s*12px\s*!important/)
+  assert.match(rule[1], /width:\s*calc\(100vw - 24px\)\s*!important/)
   assert.match(rule[1], /max-width:\s*calc\(100vw - 24px\)\s*!important/, 'narrow phones must not clip the panel')
-  assert.match(rule[1], /env\(safe-area-inset-top/, 'the panel must stay inside the top safe area')
-  assert.match(rule[1], /env\(safe-area-inset-bottom/, 'the panel must clear the home indicator')
+  assert.match(rule[1], /max-height:\s*calc\(100dvh - var\(--mnav-sat\) - var\(--mnav-sab\) - 94px\)\s*!important/, 'the panel must stay inside top and bottom safe areas')
 })
 
 test('back button orders before agent-team trigger and agent-team label stays hidden on phone', () => {

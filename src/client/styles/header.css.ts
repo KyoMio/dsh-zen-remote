@@ -52,6 +52,10 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
 }
 
 @media (max-width: 767px) {
+  :root {
+    --dsh-frame-overlay-top: calc(var(--mnav-sat) + 12px);
+  }
+
   /* The Files action targeted the dsh-web-ui-all (aionui) explorer sheet —
      a different, unrelated suite from the workbench entry this slice adds
      (dsh-better-sidebar). Hidden here only; 768-1023px keeps it exactly as
@@ -366,9 +370,17 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      the home indicator. [id$="-menu"] keeps the composer's model menu out
      of it — composer.css.ts owns that surface, and this file sits before
      it in styles/index.ts so its own rules still win the tie. */
-  body > [class$="_menu"]:not([id$="-menu"]) {
+  body > [class$="_menu"]:not([id$="-menu"]):not([role="menu"]):not([role="listbox"]) {
+    position: fixed !important;
+    position-try-fallbacks: none !important;
+    top: calc(var(--mnav-sat) + 82px) !important;
+    bottom: auto !important;
+    left: 12px !important;
+    right: 12px !important;
+    width: calc(100vw - 24px) !important;
     max-width: calc(100vw - 24px) !important;
-    max-height: calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 24px) !important;
+    max-height: calc(100dvh - var(--mnav-sat) - var(--mnav-sab) - 94px) !important;
+    margin: 0 !important;
   }
   /* The agent-preset mode badge specifically survives the blanket hide
      above: layout.css.ts's shared <=1023px block targets it directly

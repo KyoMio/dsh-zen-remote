@@ -40,6 +40,15 @@ const PAIRS: ReadonlyArray<{ pill: string, trigger: string }> = [
 const TAKEN = 'data-zen-overlay'
 const OVERLAID = 'data-zen-overlaid'
 
+const PINNED_PROPS = [
+  'position', 'left', 'top', 'width', 'height', 'margin', 'padding', 'border',
+  'display', 'opacity', 'overflow', 'pointer-events', 'z-index',
+] as const
+
+function unpin(el: HTMLElement): void {
+  for (const prop of PINNED_PROPS) el.style.removeProperty(prop)
+}
+
 function pin(el: HTMLElement, r: { left: number, top: number, width: number, height: number }, display?: string): void {
   el.style.setProperty('position', 'fixed', 'important')
   el.style.setProperty('left', `${r.left}px`, 'important')
@@ -73,11 +82,11 @@ function place(trigger: HTMLElement, pill: Element): void {
 
 function release(trigger: HTMLElement): void {
   trigger.removeAttribute(TAKEN)
-  trigger.style.cssText = ''
+  unpin(trigger)
   const anchor = trigger.parentElement
   if (anchor !== null && anchor.hasAttribute(TAKEN)) {
     anchor.removeAttribute(TAKEN)
-    anchor.style.cssText = ''
+    unpin(anchor)
   }
 }
 
