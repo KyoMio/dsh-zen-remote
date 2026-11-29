@@ -167,6 +167,7 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'session/create': ['request.workspaceId'],
   'session/fork': ['request.sessionId'],
   'subagents/prompt': ['request.childSessionId'],
+  'subagents/selectModelByUser': ['request.childSessionId'],
   'subagents/interruptByParent': ['parentSessionId', 'childSessionId'],
   'subagents/interruptByUser': ['childSessionId'],
   'fileUploads/upload': ['agentId'],
@@ -1279,7 +1280,7 @@ export function rewriteResult(endpoint: string, value: unknown, serverId: string
     }
     return { ...withKind, values: nextValues }
   }
-  if (endpoint === 'session/selectModel') {
+  if (endpoint === 'session/selectModel' || endpoint === 'subagents/selectModelByUser') {
     if (!isPlainObject(value) || !isPlainObject(value.selected) || typeof value.selected.provider !== 'string') {
       return value
     }
@@ -5120,11 +5121,14 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     }
   }
 
-  function routeSelectModel(args: unknown): { args: unknown } | { code: string; message: string } | undefined {
+  function routeSelectModel(
+    args: unknown,
+    idField: 'sessionId' | 'childSessionId' = 'sessionId',
+  ): { args: unknown } | { code: string; message: string } | undefined {
     if (!isPlainObject(args)) return undefined
     const request = args.request
     if (!isPlainObject(request)) return undefined
-    const sessionId = request.sessionId
+    const sessionId = request[idField]
     const provider = request.provider
     if (typeof sessionId !== 'string' || typeof provider !== 'string') return undefined
     const sessionParts = fromVirtual(sessionId)
@@ -5204,10 +5208,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     counters.dispatchRpc += 1
     if (endpoint === '$events/result') return forwardEventResult(payload, signal, peer)
     let args = argsOf(payload)
-    if (endpoint === 'session/selectModel') {
-      const routed = routeSelectModel(args)
+    if (endpoint === 'session/selectModel' || endpoint === 'subagents/selectModelByUser') {
+      const idField = endpoint === 'subagents/selectModelByUser' ? 'childSessionId' : 'sessionId'
+      const routed = routeSelectModel(args, idField)
       if (routed !== undefined) {
-        if ('code' in routed) return failEnvelope('session/selectModel', routed.code, routed.message)
+        if ('code' in routed) return failEnvelope(endpoint, routed.code, routed.message)
         args = routed.args
       }
     }

@@ -2088,6 +2088,68 @@ test('T52: session/selectModel routes the provider by session context', async ()
   handle.uninstall()
 })
 
+test('D23-a3: subagents/selectModelByUser routes provider by childSessionId and virtualizes echoed provider', async () => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  relay.invokeValues = { 'session/modelCatalog': SERVER_CATALOG }
+  relay.invokeValue = { selected: { provider: 'codex', model: 'gpt-5.6-sol', reasoningEffort: 'high' } }
+  const { handle } = install(gateway, relay)
+  await gateway.rpcBridge('session/modelCatalog', { args: {} }, undefined, undefined)
+
+  const remote = await gateway.rpcBridge(
+    'subagents/selectModelByUser',
+    { args: { request: { childSessionId: VIRTUAL_ID, provider: toVirtual(SERVER_ID, 'codex'), model: 'gpt-5.6-sol', reasoningEffort: 'high' } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(remote.ok, true)
+  assert.equal(relay.invokes[1].namespace, 'subagents')
+  assert.equal(relay.invokes[1].method, 'selectModelByUser')
+  assert.deepEqual(relay.invokes[1].args, { request: { childSessionId: LOCAL_ID, provider: 'codex', model: 'gpt-5.6-sol', reasoningEffort: 'high' } })
+  assert.deepEqual(remote.value, { selected: { provider: toVirtual(SERVER_ID, 'codex'), model: 'gpt-5.6-sol', reasoningEffort: 'high' } })
+
+  const localGroupRefused = await gateway.rpcBridge(
+    'subagents/selectModelByUser',
+    { args: { request: { childSessionId: VIRTUAL_ID, provider: 'deepseek-account', model: 'deepseek-v4-pro' } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(localGroupRefused.ok, false)
+  assert.equal(localGroupRefused.error.code, 'remote-unsupported')
+  assert.match(localGroupRefused.error.message, /测试服务器/)
+  assert.equal(relay.invokes.length, 2)
+
+  const remoteGroupOnLocalSubagent = await gateway.rpcBridge(
+    'subagents/selectModelByUser',
+    { args: { request: { childSessionId: LOCAL_ID, provider: toVirtual(SERVER_ID, 'codex'), model: 'gpt-5.6-sol' } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(remoteGroupOnLocalSubagent.ok, false)
+  assert.equal(remoteGroupOnLocalSubagent.error.code, 'remote-unsupported')
+
+  const mismatch = await gateway.rpcBridge(
+    'subagents/selectModelByUser',
+    { args: { request: { childSessionId: VIRTUAL_ID, provider: toVirtual('ffffffff', 'codex'), model: 'x' } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(mismatch.ok, false)
+  assert.equal(mismatch.error.code, 'remote-mismatch')
+
+  relay.state = 'offline'
+  const offlineWrite = await gateway.rpcBridge(
+    'subagents/selectModelByUser',
+    { args: { request: { childSessionId: VIRTUAL_ID, provider: toVirtual(SERVER_ID, 'codex'), model: 'gpt-5.6-sol' } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(offlineWrite.ok, false)
+  assert.equal(offlineWrite.error.code, 'remote-offline')
+
+  handle.uninstall()
+})
+
 test('T52: remote projections and follow snapshots carry the virtual group id; local results stay verbatim', async () => {
   const gateway = new FakeTypertGateway()
   const relay = createFakeRelay()

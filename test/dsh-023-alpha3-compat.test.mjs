@@ -171,3 +171,134 @@ test('D23-a3 MobileHomeChips: scanHarvestFrom unwraps [data-slot-item] roots and
   assert.equal(harvested[0].el, pluginBtn)
 })
 
+test('D23-a3 MobileAttachButton: findHostFileInput locates composer host file input and subagent delegates click when enabled', async (t) => {
+  const savedDoc = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  const savedMo = Object.getOwnPropertyDescriptor(globalThis, 'MutationObserver')
+  t.after(() => {
+    if (savedDoc === undefined) delete globalThis.document
+    else Object.defineProperty(globalThis, 'document', savedDoc)
+    if (savedMo === undefined) delete globalThis.MutationObserver
+    else Object.defineProperty(globalThis, 'MutationObserver', savedMo)
+  })
+
+  const makeEl = (tag, attrs = {}) => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      attrs: { ...attrs },
+      children: [],
+      parentElement: null,
+      disabled: Boolean(attrs.disabled),
+      clicks: 0,
+      click() { this.clicks += 1 },
+      appendChild(c) { c.parentElement = this; this.children.push(c); return c },
+      closest(sel) {
+        let cur = this
+        while (cur !== null) {
+          if (sel === '[data-slot="conversation.composer.bar"]' && cur.attrs['data-slot'] === 'conversation.composer.bar') return cur
+          cur = cur.parentElement
+        }
+        return null
+      },
+      querySelector(sel) {
+        for (const c of this.children) {
+          if (sel === '[class$="_tools"] > input[type="file"]' && (this.attrs.class ?? '').endsWith('_tools') && c.tagName === 'INPUT' && c.attrs.type === 'file') {
+            return c
+          }
+          const nested = c.querySelector(sel)
+          if (nested) return nested
+        }
+        return null
+      },
+    }
+    return el
+  }
+
+  const bar = makeEl('div', { 'data-slot': 'conversation.composer.bar' })
+  const tools = makeEl('div', { class: 'abc_tools' })
+  const hostInput = makeEl('input', { type: 'file', accept: 'image/png,image/jpeg' })
+  const leftSlot = makeEl('div', { 'data-slot': 'conversation.input.left' })
+  const anchor = makeEl('span', { 'data-mobile-nav': 'attach-anchor' })
+  tools.appendChild(hostInput)
+  leftSlot.appendChild(anchor)
+  tools.appendChild(leftSlot)
+  bar.appendChild(tools)
+
+  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
+  const patched = bundle.replace(
+    '__modules["client/index.js"](__localRequire, module, module.exports);',
+    'return __localRequire("./client/MobileAttachButton.js");',
+  )
+  let attachMod
+  const effects = []
+  let stateReady = false
+  let stateCall = 0
+  const jsxNodes = []
+  const stubs = {
+    react: {
+      useRef: (init) => ({ current: init === null ? anchor : init }),
+      useState: (init) => {
+        const idx = stateCall++
+        return [
+          idx === 2 ? stateReady : (typeof init === 'function' ? init() : init),
+          (next) => { if (idx === 2 && typeof next === 'boolean') stateReady = next },
+        ]
+      },
+      useEffect: (fn) => { effects.push(fn) },
+    },
+    'react/jsx-runtime': {
+      jsx: (type, props) => { const n = { type, props }; jsxNodes.push(n); return n },
+      jsxs: (type, props) => { const n = { type, props }; jsxNodes.push(n); return n },
+      Fragment: Symbol('Fragment'),
+    },
+    '@deepseek-ai/dsh-client-ui-primitives': { IconPaperclipOutlineRegular: () => null },
+  }
+  globalThis.document = { body: bar }
+  globalThis.MutationObserver = class {
+    observe() {}
+    disconnect() {}
+  }
+
+  new Function('window', patched)({
+    __ModuleLoader__: {
+      load(reg) {
+        attachMod = reg.factory((id) => stubs[id] ?? {})
+      },
+    },
+  })
+
+  assert.equal(attachMod.findHostFileInput(anchor), hostInput)
+
+  const renderSubagent = () => {
+    jsxNodes.length = 0
+    effects.length = 0
+    stateCall = 0
+    return attachMod.MobileAttachButton({
+      t: (k) => k,
+      sessionId: 'sub-1',
+      useInput: (sel) => sel({ draft: '' }),
+      inputActions: { setDraft() {} },
+      useSessions: (sel) => sel({ byId: { 'sub-1': { origin: 'subagent' } } }),
+    })
+  }
+
+  // First render runs effect: hostInput is enabled → stateReady becomes true.
+  renderSubagent()
+  const cleanup = effects[0]()
+  assert.equal(stateReady, true)
+  renderSubagent()
+  const attachBtn = jsxNodes.find((n) => n.type === 'button' && n.props['data-mobile-nav'] === 'attach')
+  assert.ok(attachBtn, 'continuable subagent renders attach button when host image input is enabled')
+  attachBtn.props.onClick()
+  assert.equal(hostInput.clicks, 1, 'clicking attach button delegates directly to host image picker')
+
+  // Disabled host input (e.g. non-continuable subagent) hides the button.
+  hostInput.disabled = true
+  renderSubagent()
+  effects[0]()
+  assert.equal(stateReady, false)
+  renderSubagent()
+  const hiddenBtn = jsxNodes.find((n) => n.type === 'button' && n.props['data-mobile-nav'] === 'attach')
+  assert.equal(hiddenBtn, undefined)
+  cleanup?.()
+})
+

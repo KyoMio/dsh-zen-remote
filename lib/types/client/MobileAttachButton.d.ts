@@ -2,6 +2,14 @@ import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots
 import { NS } from './locales.ts';
 export type MobileAttachButtonProps = PropsRuntime<'conversation.input.left'> & PropsLocale<typeof NS>;
 /**
+ * Locate the enclosing composer's host file input (`input[type="file"]` under
+ * `_tools`). Continuable subagents restrict attachments to inline images via
+ * this host input rather than `.dsh-uploads/` file mentions.
+ * @param anchor - element inside `[data-slot="conversation.composer.bar"]`.
+ * @returns the host file input, or null when absent.
+ */
+export declare function findHostFileInput(anchor: Element | null): HTMLInputElement | null;
+/**
  * Composer attachment button (S7).
  *
  * Renders into `conversation.input.left`, which CSS orders to the leftmost
@@ -38,5 +46,5 @@ export type MobileAttachButtonProps = PropsRuntime<'conversation.input.left'> & 
  * Files upload one at a time: a phone uplink gains nothing from parallelism
  * and a serial loop keeps the mentions in pick order.
  */
-export declare function MobileAttachButton({ t, sessionId, useInput, inputActions, useSessions }: MobileAttachButtonProps): import("react").JSX.Element | null;
+export declare function MobileAttachButton({ t, sessionId, useInput, inputActions, useSessions }: MobileAttachButtonProps): import("react").JSX.Element;
 //# sourceMappingURL=MobileAttachButton.d.ts.map

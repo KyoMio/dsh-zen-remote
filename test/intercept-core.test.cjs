@@ -578,6 +578,7 @@ test('CLIENT_METHOD_FIELDS and OPTIONAL_CLIENT_METHOD_FIELDS match RELAY_METHODS
   assert.deepEqual(serverTable['workspaceFiles/list'], ['workspaceFileScopeId'])
   assert.deepEqual(serverTable['sessionFeedback/record'], ['request.sessionId'])
   assert.deepEqual(serverTable['subagents/prompt'], ['request.childSessionId'])
+  assert.deepEqual(serverTable['subagents/selectModelByUser'], ['request.childSessionId'])
   assert.deepEqual(serverTable['subagents/interruptByParent'], ['parentSessionId', 'childSessionId'])
   assert.deepEqual(serverTable['subagents/interruptByUser'], ['childSessionId'])
   assert.deepEqual(serverTable['workspaceFiles/search'], ['workspaceFileScopeId'])

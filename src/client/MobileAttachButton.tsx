@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ChangeEvent } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { IconPaperclipOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -9,6 +9,21 @@ import { appendDraftOf, parseUploadResponse, rememberThumbnail, uploadErrorSumma
 export type MobileAttachButtonProps =
   & PropsRuntime<'conversation.input.left'>
   & PropsLocale<typeof NS>
+
+/**
+ * Locate the enclosing composer's host file input (`input[type="file"]` under
+ * `_tools`). Continuable subagents restrict attachments to inline images via
+ * this host input rather than `.dsh-uploads/` file mentions.
+ * @param anchor - element inside `[data-slot="conversation.composer.bar"]`.
+ * @returns the host file input, or null when absent.
+ */
+export function findHostFileInput(anchor: Element | null): HTMLInputElement | null {
+  return (
+    anchor
+      ?.closest('[data-slot="conversation.composer.bar"]')
+      ?.querySelector<HTMLInputElement>('[class$="_tools"] > input[type="file"]') ?? null
+  )
+}
 
 async function uploadFile(sessionId: SessionId, file: File): Promise<string> {
   const response = await fetch(uploadUrl(sessionId, file.name), {
@@ -59,14 +74,60 @@ async function uploadFile(sessionId: SessionId, file: File): Promise<string> {
  */
 export function MobileAttachButton({ t, sessionId, useInput, inputActions, useSessions }: MobileAttachButtonProps) {
   const picker = useRef<HTMLInputElement>(null)
+  const probeRef = useRef<HTMLSpanElement>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<{ label: string; detail: string } | null>(null)
+  const [hostPickerReady, setHostPickerReady] = useState(false)
   const draft = useInput((state) => state.draft)
   const row = useSessions((sessions) => sessions.byId[sessionId])
+  const isSubagent = row?.origin === 'subagent'
   const liveDraft = useRef(draft)
   liveDraft.current = draft
 
-  if (row?.origin === 'subagent') return null
+  useEffect(() => {
+    if (!isSubagent) {
+      setHostPickerReady(false)
+      return undefined
+    }
+    const sync = (): void => {
+      const input = findHostFileInput(probeRef.current)
+      setHostPickerReady(input !== null && !input.disabled)
+    }
+    sync()
+    const target = probeRef.current?.closest('[data-slot="conversation.composer.bar"]') ?? document.body
+    const observer = new MutationObserver(sync)
+    observer.observe(target, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['disabled', 'accept'],
+    })
+    return () => {
+      observer.disconnect()
+    }
+  }, [isSubagent, sessionId])
+
+  if (isSubagent) {
+    if (!hostPickerReady) {
+      return <span ref={probeRef} data-mobile-nav="attach-anchor" hidden />
+    }
+    return (
+      <>
+        <span ref={probeRef} data-mobile-nav="attach-anchor" hidden />
+        <button
+          type="button"
+          data-mobile-nav="attach"
+          aria-label={t('attach')}
+          title={t('attach')}
+          onClick={() => {
+            findHostFileInput(probeRef.current)?.click()
+          }}
+        >
+          <IconPaperclipOutlineRegular size={16} />
+        </button>
+      </>
+    )
+  }
 
   const pick = async (event: ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.target.files ?? [])

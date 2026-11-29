@@ -432,6 +432,21 @@ test('decideInvoke: subagents/interruptByUser (0.2.2-rc.2) reads only the top-le
   )
 })
 
+test('decideInvoke: subagents/selectModelByUser reads request.childSessionId', () => {
+  const family = (shared, child) => (id) => shared.includes(id) || id === child
+  const args = { request: { childSessionId: 'S-child', provider: 'deepseek', model: 'deepseek-chat' } }
+  assert.deepEqual(decideInvoke('subagents', 'selectModelByUser', args, family(['S-parent'], 'S-child')), { allow: true })
+  assert.deepEqual(decideInvoke('subagents', 'selectModelByUser', args, only([])), { allow: false, reason: 'not-shared' })
+  assert.deepEqual(
+    decideInvoke('subagents', 'selectModelByUser', { request: { childSessionId: 'S-foreign', provider: 'deepseek', model: 'm' } }, family(['S-parent'], 'S-child')),
+    { allow: false, reason: 'not-shared' },
+  )
+  assert.deepEqual(
+    decideInvoke('subagents', 'selectModelByUser', { request: { provider: 'deepseek', model: 'm' } }, family(['S-parent'], 'S-child')),
+    { allow: false, reason: 'no-session' },
+  )
+})
+
 test('decideInvoke: fileUploads/upload and fileReferences/list are gated on the top-level agentId', () => {
   const upload = { agentId: 'S-a', request: { data: 'Zm9v', name: 'x.png' } }
   const refs = { agentId: 'S-a', query: 'src' }

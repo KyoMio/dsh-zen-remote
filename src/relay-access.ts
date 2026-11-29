@@ -93,6 +93,7 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   // ALSO share-checked through the parentOf inheritance, so a foreign child
   // refuses before DSH is ever asked
   'subagents/prompt': { fields: ['request.childSessionId'], optionalFields: ['request.parentSessionId'] },
+  'subagents/selectModelByUser': { fields: ['request.childSessionId'] },
   'subagents/interruptByParent': { fields: ['parentSessionId', 'childSessionId'] },
   // 0.2.2-rc.2 renamed interruptByParent → interruptByUser and dropped
   // parentSessionId / mode. The child still borrows its ancestor's share

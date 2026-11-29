@@ -53,7 +53,8 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
    tool row. Scoping this to < 768px once put that control in the DESKTOP
    composer (caught on a live deploy, 2026-08-17): the button that drives it is
    phone-only, but the input it drives is in the DOM at all widths. */
-[data-mobile-nav="attach-picker"] {
+[data-mobile-nav="attach-picker"],
+[data-mobile-nav="attach-anchor"] {
   display: none !important;
 }
 /* The composer-chips strip (effects/model-sheet-extras.ts) — same
