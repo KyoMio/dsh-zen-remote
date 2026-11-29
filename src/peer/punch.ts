@@ -569,12 +569,14 @@ export class PeerPunchManager {
       boundPort = 0
     }
     if (boundPort > 0) {
+      tuneUdpSocketBuffers(this.socket)
       this.refreshLanEndpoints(boundPort)
       this.readyPromise = Promise.resolve()
     } else {
       this.readyPromise = new Promise<void>((resolve) => {
         this.socket.once('listening', () => {
           try {
+            tuneUdpSocketBuffers(this.socket)
             this.refreshLanEndpoints(this.socket.address().port)
           } finally {
             resolve()
@@ -1315,6 +1317,33 @@ export class PeerPunchManager {
     try {
       this.socket.send(frame, parsed.port, parsed.host)
     } catch {
+    }
+  }
+}
+
+const UDP_SOCKET_BUFFER_CANDIDATES = [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024]
+
+function tuneUdpSocketBuffers(socket: DgramSocket): void {
+  const s = socket as DgramSocket & {
+    setRecvBufferSize?: (size: number) => void
+    setSendBufferSize?: (size: number) => void
+  }
+  if (typeof s.setRecvBufferSize === 'function') {
+    for (const size of UDP_SOCKET_BUFFER_CANDIDATES) {
+      try {
+        s.setRecvBufferSize(size)
+        break
+      } catch {
+      }
+    }
+  }
+  if (typeof s.setSendBufferSize === 'function') {
+    for (const size of UDP_SOCKET_BUFFER_CANDIDATES) {
+      try {
+        s.setSendBufferSize(size)
+        break
+      } catch {
+      }
     }
   }
 }

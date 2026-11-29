@@ -78,8 +78,11 @@ export declare class PeerMux {
         initialWindowSize?: number;
         minWindowSize?: number;
         rtoMs?: number;
+        rtoMaxMs?: number;
         sackCoalesceFrames?: number;
         stallSuspectMs?: number;
+        pacing?: boolean;
+        reliableTransport?: boolean;
     }): void;
     setPeerTuning(tuning: {
         wsReorderGraceMs?: number;

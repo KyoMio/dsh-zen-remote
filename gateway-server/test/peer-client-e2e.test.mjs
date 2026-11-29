@@ -882,7 +882,7 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
       'both nodes authorized',
       5000,
     );
-    assert.equal(A.engine.status().peerTuning.sackCoalesceFrames, 6);
+    assert.equal(A.engine.status().peerTuning.sackCoalesceFrames, 8);
     assert.equal(A.engine.status().peerTuning.directPromoteStreak, 2);
 
     const patchRes = await fetch(`${gw.base}/api/v1/admin/settings`, {
@@ -921,7 +921,7 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     });
     assert.equal(resetRes.status, 200);
     await waitFor(
-      () => A.engine.status().peerTuning.sackCoalesceFrames === 6 && B.engine.status().peerTuning.directPromoteStreak === 2,
+      () => A.engine.status().peerTuning.sackCoalesceFrames === 8 && B.engine.status().peerTuning.directPromoteStreak === 2,
       'peerTuning reset back to defaults on null PATCH',
       5000,
     );

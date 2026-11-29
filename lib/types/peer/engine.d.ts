@@ -155,6 +155,9 @@ export interface ArqTransportProfile {
     initialWindowSize?: number;
     minWindowSize?: number;
     rtoMs: number;
+    rtoMaxMs?: number;
+    pacing?: boolean;
+    reliableTransport?: boolean;
 }
 export declare const arqProfileForPath: (mode: "lan" | "p2p" | "relay", smoothedRttMs: number | null, tuning?: PeerTuningConfig) => ArqTransportProfile;
 export declare function createPeerEngine(options: PeerEngineOptions): PeerEngine;

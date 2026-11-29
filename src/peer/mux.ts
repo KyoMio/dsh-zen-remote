@@ -39,7 +39,7 @@ import { ServerResponse } from 'node:http'
 import type { IncomingMessage } from 'node:http'
 import { Readable, Writable } from 'node:stream'
 
-import { PeerArqSession } from './arq.js'
+import { ARQ_CHUNK_MAX_BYTES, PeerArqSession } from './arq.js'
 import {
   buildPeerHandshakeEnvelope,
   derivePeerSessionCiphers,
@@ -71,8 +71,8 @@ const WS_REORDER_GRACE_MS = 2_000
 const DIRECT_STALL_COOLDOWN_MS = 10_000
 const DEFAULT_STALL_SUSPECT_MS = 3_500
 const RELAY_HANDLER_POLL_MS = 50
-const BODY_HIGH_WATER_BYTES = 64 * 1024
-const ADMISSION_CHUNK_BYTES = 16 * 1024
+const BODY_HIGH_WATER_BYTES = 512 * 1024
+const ADMISSION_CHUNK_BYTES = 64 * 1024
 const MAX_META_BYTES = 65_536
 
 export type PeerPath = 'none' | 'udp' | 'ws'
@@ -137,6 +137,8 @@ interface MuxSession {
   nextStreamId: number
   helloTimer: unknown
   helloTries: number
+  helloSentAt: number | null
+  lastRelayHsRttMs: number | null
   lastAutoHelloAt: number
   relayRequested: boolean
   closed: boolean
@@ -179,7 +181,7 @@ export class PeerMux {
   private closed = false
   private readonly createdAt: number
   private wsReorderGraceMs: number = WS_REORDER_GRACE_MS
-  private sackCoalesceFrames = 6
+  private sackCoalesceFrames = 8
   private stallSuspectMs: number
 
   constructor(options: PeerMuxOptions) {
@@ -219,6 +221,9 @@ export class PeerMux {
         sendFrame: (frameType, streamId, payload, ack) => this.dispatchFrame(session, frameType, streamId, payload, ack),
         onStreamData: (streamId, chunk, final) => this.onStreamData(session, streamId, chunk, final),
         clock: this.clock,
+        chunkSize: ARQ_CHUNK_MAX_BYTES,
+        maxStreamBytes: 4 * 1024 * 1024,
+        maxSessionBytes: 16 * 1024 * 1024,
         sackCoalesceFrames: this.sackCoalesceFrames,
         sackCoalesceMs: 2,
         stallSuspectMs: this.stallSuspectMs,
@@ -238,6 +243,8 @@ export class PeerMux {
       nextStreamId: this.nextStreamIds.get(id) ?? (id < this.options.identity.nodeId ? 1 : 2),
       helloTimer: null,
       helloTries: 0,
+      helloSentAt: null,
+      lastRelayHsRttMs: null,
       lastAutoHelloAt: -AUTO_HELLO_COOLDOWN_MS,
       relayRequested: false,
       closed: false,
@@ -257,13 +264,19 @@ export class PeerMux {
       initialWindowSize?: number
       minWindowSize?: number
       rtoMs?: number
+      rtoMaxMs?: number
       sackCoalesceFrames?: number
       stallSuspectMs?: number
+      pacing?: boolean
+      reliableTransport?: boolean
     },
   ): void {
     const session = this.sessions.get(nodeId.toLowerCase())
     if (!session || session.closed || this.closed) return
     session.arq.setTransportProfile(profile)
+    if (session.path === 'ws' && session.lastRelayHsRttMs !== null) {
+      session.arq.seedRtt(session.lastRelayHsRttMs)
+    }
   }
 
   setPeerTuning(tuning: {
@@ -276,7 +289,7 @@ export class PeerMux {
       this.wsReorderGraceMs = Math.min(10_000, Math.max(500, tuning.wsReorderGraceMs))
     }
     if (typeof tuning.sackCoalesceFrames === 'number' && Number.isInteger(tuning.sackCoalesceFrames)) {
-      this.sackCoalesceFrames = Math.min(16, Math.max(1, tuning.sackCoalesceFrames))
+      this.sackCoalesceFrames = Math.min(32, Math.max(1, tuning.sackCoalesceFrames))
     }
     if (typeof tuning.stallSuspectMs === 'number' && Number.isInteger(tuning.stallSuspectMs)) {
       this.stallSuspectMs = Math.min(60_000, Math.max(0, tuning.stallSuspectMs))
@@ -305,6 +318,8 @@ export class PeerMux {
     session.myEph = null
     session.nonce = null
     session.peerEphPubHex = null
+    session.helloSentAt = null
+    session.lastRelayHsRttMs = null
     session.seq = 0n
     session.envelopeSeq = 0n
     session.directPromotedAt = -Infinity
@@ -680,6 +695,7 @@ export class PeerMux {
       this.sendHelloEnvelope(session)
     }
     session.helloTimer = this.clock.setTimeout(tick, HELLO_RETRY_MS)
+    session.helloSentAt = this.clock.now()
     this.sendHelloEnvelope(session)
   }
 
@@ -810,6 +826,14 @@ export class PeerMux {
     session.wsSeqAtDirectPromote = -1n
     session.firstDirectRxAt = null
     session.peerConfirmedDirect = false
+    if (session.helloSentAt !== null) {
+      const hsRtt = this.clock.now() - session.helloSentAt
+      if (hsRtt >= 0 && hsRtt <= 10_000) {
+        session.lastRelayHsRttMs = hsRtt
+        session.arq.seedRtt(hsRtt)
+      }
+      session.helloSentAt = null
+    }
     this.clearHelloTimer(session)
     this.options.log?.(`mux: relay handshake complete for ${session.nodeId} (path=${session.path}, hs=v2)`)
     if (session.path === 'none') {

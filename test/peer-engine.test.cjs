@@ -2675,13 +2675,13 @@ test('Task 4: relay ARQ profile uses window=160 (p2p stays 16) and onPunchFallba
   await waitFor(() => engine.status().peers[0]?.path === 'relay', 'punch fallback to relay')
   await waitFor(() => muxB.sessions.get(identityA.nodeId)?.ciphers !== null, 'WS handshake completed')
 
-  // Burst 100 chunks (~110 KiB) without forwarding DATA frames to muxB (no SACKs).
-  // Old window=64 caps at 64 DATA frames; relay window=160 pumps >=100 DATA frames!
+  // Burst 100 chunks (~115 KiB) without forwarding DATA frames to muxB (no SACKs).
+  // Old window=64 caps at 64 DATA frames; relay window=256 pumps >=100 DATA frames!
   wsDataFrames = 0
-  const burstPromise = mountedFetch('http://peer/burst-160', { method: 'POST', body: Buffer.alloc(100 * 1100, 0x55) })
+  const burstPromise = mountedFetch('http://peer/burst-160', { method: 'POST', body: Buffer.alloc(100 * 1151, 0x55) })
   burstPromise.catch(() => {})
   await sleep(60)
-  assert.ok(wsDataFrames >= 100, `expected >=100 inflight DATA frames under relay window=160, got ${wsDataFrames}`)
+  assert.ok(wsDataFrames >= 100, `expected >=100 inflight DATA frames under relay window=256, got ${wsDataFrames}`)
 })
 
 test('Task 5: demoteDirect enforces 30s local cooldown and ACK(0) probe does not clear peerRelayHoldUntil or triggerFastProbe', async (t) => {
@@ -2727,26 +2727,41 @@ test('Task 5: demoteDirect enforces 30s local cooldown and ACK(0) probe does not
   assert.equal(env.peerOf().path, 'lan', 'must allow recovery once 30s cooldown expires')
 })
 
-test('Slice 1: arqProfileForPath sets p2p AIMD (160/32/16), lan fixed (160), and relay AIMD (384/160/32)', () => {
+test('Slice 1: arqProfileForPath sets p2p CUBIC/AIMD (512/64/32), lan fixed (512), and relay (1024/256/64)', () => {
   assert.equal(typeof arqProfileForPath, 'function', 'arqProfileForPath exported for profile contract')
-  assert.deepEqual(arqProfileForPath('lan', 25), { windowSize: 160, rtoMs: 120 })
-  assert.deepEqual(arqProfileForPath('relay', 80), {
-    windowSize: 384,
-    initialWindowSize: 160,
-    minWindowSize: 32,
+  assert.deepEqual(arqProfileForPath('lan', 25), {
+    windowSize: 512,
     rtoMs: 120,
+    rtoMaxMs: 1000,
+    pacing: false,
+    reliableTransport: false,
+  })
+  assert.deepEqual(arqProfileForPath('relay', 80), {
+    windowSize: 1024,
+    initialWindowSize: 256,
+    minWindowSize: 64,
+    rtoMs: 3000,
+    rtoMaxMs: 8000,
+    pacing: false,
+    reliableTransport: true,
   })
   assert.deepEqual(arqProfileForPath('p2p', null), {
-    windowSize: 160,
-    initialWindowSize: 32,
-    minWindowSize: 16,
+    windowSize: 512,
+    initialWindowSize: 64,
+    minWindowSize: 32,
     rtoMs: 150,
+    rtoMaxMs: 1000,
+    pacing: true,
+    reliableTransport: false,
   })
   assert.deepEqual(arqProfileForPath('p2p', 100), {
-    windowSize: 160,
-    initialWindowSize: 32,
-    minWindowSize: 16,
+    windowSize: 512,
+    initialWindowSize: 64,
+    minWindowSize: 32,
     rtoMs: 250,
+    rtoMaxMs: 1000,
+    pacing: true,
+    reliableTransport: false,
   })
 })
 
@@ -3227,7 +3242,15 @@ test('Slice 4: parsePeerTuning sanitizes bounds/cross-field invariants and welco
     p2pWindowInitial: 48,
     p2pWindowMin: 24,
   })
-  assert.deepEqual(customProfile, { windowSize: 200, initialWindowSize: 48, minWindowSize: 24, rtoMs: 150 })
+  assert.deepEqual(customProfile, {
+    windowSize: 200,
+    initialWindowSize: 48,
+    minWindowSize: 24,
+    rtoMs: 150,
+    rtoMaxMs: 1000,
+    pacing: true,
+    reliableTransport: false,
+  })
 
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-peer-tuning-'))
   const clock = manualClock()

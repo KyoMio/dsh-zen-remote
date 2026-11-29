@@ -159,7 +159,7 @@ test('peer response: invalid response metadata rejects instead of stranding fetc
 })
 
 test('peer response: repeated large writes drain and complete a content-length body', { timeout: 5000 }, async (t) => {
-  const chunk = Buffer.alloc(200000, 'x')
+  const chunk = Buffer.alloc(600000, 'x')
   let response
   let drains = 0
   const { fetch } = pair(t, async (_req, res) => {
@@ -316,8 +316,8 @@ for (const contentLength of [true, false]) {
     const response = await p.fetch('http://peer/large')
     for (let i = 0; i < 100; i++) await immediate()
     assert.equal(largeFinished, false, 'unread consumer propagates backpressure to producer')
-    assert.ok(p.sb.arq.bufferedSendBytes() <= 1024 * 1024)
-    assert.ok(p.sa.arq.bufferedReceiveBytes() <= 8 * 1024 * 1024)
+    assert.ok(p.sb.arq.bufferedSendBytes() <= 4 * 1024 * 1024)
+    assert.ok(p.sa.arq.bufferedReceiveBytes() <= 16 * 1024 * 1024)
     assert.equal(await (await p.fetch('http://peer/small')).text(), 'small')
     const digest = createHash('sha256')
     let bytes = 0
@@ -348,7 +348,7 @@ test('8MiB upload keeps request readable bounded and cancellation releases produ
   })
   const pending = p.fetch('http://peer/upload', { method: 'POST', body })
   for (let i = 0; i < 100; i++) await immediate()
-  assert.ok(request.readableLength <= 65536 + 1100)
+  assert.ok(request.readableLength <= 512 * 1024 + 1151)
   release()
   const result = await (await pending).json()
   assert.equal(result.size, body.length)
@@ -1605,4 +1605,50 @@ test('Slice 4: PeerMux.setPeerTuning live updates sackCoalesceFrames and wsReord
   }, Buffer.alloc(0), aCiphers)
   B.handleGatewayFrame(sealedWs)
   assert.equal(demoted, 1, 'WS frame after 700ms (> 500ms wsReorderGraceMs) triggers demotion')
+})
+
+test('Perf: relay HELLO/ACK handshake RTT seeds ARQ srttMs across setPeerTransportProfile', () => {
+  const clock = makeFakeClock(1_000_000)
+  const a = generatePeerIdentity()
+  const b = generatePeerIdentity()
+  const aToB = []
+  const bToA = []
+  let A, B
+  A = new PeerMux({
+    networkId: NETWORK_ID,
+    identity: a,
+    clock,
+    sendGatewayBinary: (bytes) => aToB.push(Buffer.from(bytes)),
+    relayHandler: () => undefined,
+    relaySecret: () => 'test-secret',
+  })
+  B = new PeerMux({
+    networkId: NETWORK_ID,
+    identity: b,
+    clock,
+    sendGatewayBinary: (bytes) => bToA.push(Buffer.from(bytes)),
+    relayHandler: () => async (_req, res) => res.end('ok'),
+    relaySecret: () => 'test-secret',
+  })
+
+  A.ensureSession(b.nodeId, b.publicKeyHex, 'B')
+  B.ensureSession(a.nodeId, a.publicKeyHex, 'A')
+
+  // A sends HELLO at t=0, B receives and replies ACK at t=110ms, A receives ACK at t=220ms
+  A.enableRelayPath(b.nodeId)
+  clock.advance(110)
+  while (aToB.length > 0) B.handleGatewayFrame(aToB.shift())
+  clock.advance(110)
+  while (bToA.length > 0) A.handleGatewayFrame(bToA.shift())
+
+  const sessionA = A.sessions.get(b.nodeId)
+  assert.equal(sessionA.path, 'ws')
+  assert.equal(sessionA.arq.srttMs, 220, 'relay handshake RTT (220ms) seeded into ARQ srttMs')
+
+  // Applying relay transport profile must preserve the seeded RTT instead of resetting to null
+  A.setPeerTransportProfile(b.nodeId, { windowSize: 1024, initialWindowSize: 256, minWindowSize: 64, rtoMs: 400, pacing: false })
+  assert.equal(sessionA.arq.srttMs, 220, 'setPeerTransportProfile re-seeds handshake RTT on ws path')
+
+  A.close()
+  B.close()
 })

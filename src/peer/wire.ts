@@ -162,7 +162,11 @@ export function packEncryptedFrame(
   }
   const headerBuf = encodeFrameHeader({ magic: PEER_FRAME_MAGIC, version: PEER_FRAME_VERSION, ...header })
   const sealed = ciphers.seal(headerBuf, plaintext, header.seq)
-  return Buffer.concat([headerBuf, Buffer.from(sealed)])
+  const out = Buffer.allocUnsafe(PEER_HEADER_BYTES + sealed.byteLength)
+  headerBuf.copy(out, 0)
+  const sealedBuf = Buffer.isBuffer(sealed) ? sealed : Buffer.from(sealed.buffer, sealed.byteOffset, sealed.byteLength)
+  sealedBuf.copy(out, PEER_HEADER_BYTES)
+  return out
 }
 
 /**

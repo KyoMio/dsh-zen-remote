@@ -1342,7 +1342,7 @@ test('Task 4: resume() omits duplicate SACK on no-op flush, Karn SRTT adapts ini
     session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 2)
     await pCheck
 
-    // Sample clean 350ms first-tx RTT with rtoMs: 400 -> srtt adapts to ceil(350*2+60)=760ms
+    // Sample clean 350ms first-tx RTT with rtoMs: 400 -> RFC 6298 srtt=350, rttvar=87.5 -> RTO=700ms
     session.setTransportProfile({ rtoMs: 400 })
     const beforeP2 = sent.length
     const p2 = session.write(1, Buffer.alloc(100, 0x22))
@@ -1350,14 +1350,14 @@ test('Task 4: resume() omits duplicate SACK on no-op flush, Karn SRTT adapts ini
     session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 3)
     await p2
 
-    // Now srttMs = 350ms -> adapted RTO = Math.ceil(350 * 2 + 60) = 760ms
+    // Now srttMs = 350ms -> adapted RTO = 350 + 4 * 87.5 = 700ms
     const p3 = session.write(1, Buffer.alloc(100, 0x33))
     p3.catch(() => {})
     assert.equal(sent.length, beforeP2 + 2) // 1 for p2, 1 for p3
-    clock.advance(759)
-    assert.equal(sent.length, beforeP2 + 2, 'adapted 760ms RTO must not retransmit at 759ms')
+    clock.advance(699)
+    assert.equal(sent.length, beforeP2 + 2, 'adapted 700ms RTO must not retransmit at 699ms')
     clock.advance(1)
-    assert.equal(sent.length, beforeP2 + 3, 'retransmits at adapted 760ms RTO')
+    assert.equal(sent.length, beforeP2 + 3, 'retransmits at adapted 700ms RTO')
 
     // setTransportProfile resets srttMs -> next fragment uses profile rtoMs=120 again
     session.setTransportProfile({ windowSize: 160, rtoMs: 120 })
@@ -1371,31 +1371,31 @@ test('Task 4: resume() omits duplicate SACK on no-op flush, Karn SRTT adapts ini
   }
 })
 
-test('Slice 1: expanded limits (ARQ_MAX_WINDOW=384, 1MiB stream / 8MiB session) and AIMD cwnd ramp/backoff', async () => {
+test('Slice 1: expanded limits (ARQ_MAX_WINDOW=2048, 4MiB stream / 16MiB session) and AIMD cwnd ramp/backoff', async () => {
   // 1. Constants & expanded stream/session admission budgets
-  assert.equal(ARQ_MAX_WINDOW, 384)
+  assert.equal(ARQ_MAX_WINDOW, 2048)
   {
     const { session, clock } = makeSession({ chunkSize: 1000 })
-    // 1 MiB fits on a single stream; > 1 MiB overflows single stream
-    assert.equal(session.tryWrite(1, Buffer.alloc(1024 * 1024, 0x11)), true, '1 MiB fits default maxStreamBytes')
-    assert.equal(session.tryWrite(1, Buffer.alloc(1, 0x11)), false, 'exceeding 1 MiB on one stream is rejected')
-    // Subsequent streams can reach up to 8 MiB session budget
-    for (let sid = 3; sid <= 15; sid += 2) {
-      assert.equal(session.tryWrite(sid, Buffer.alloc(1024 * 1024, 0x22)), true, `stream ${sid} admitted within 8 MiB session cap`)
+    // 4 MiB fits on a single stream; > 4 MiB overflows single stream
+    assert.equal(session.tryWrite(1, Buffer.alloc(4 * 1024 * 1024, 0x11)), true, '4 MiB fits default maxStreamBytes')
+    assert.equal(session.tryWrite(1, Buffer.alloc(1, 0x11)), false, 'exceeding 4 MiB on one stream is rejected')
+    // Subsequent streams can reach up to 16 MiB session budget
+    for (const sid of [3, 5, 7]) {
+      assert.equal(session.tryWrite(sid, Buffer.alloc(4 * 1024 * 1024, 0x22)), true, `stream ${sid} admitted within 16 MiB session cap`)
     }
-    assert.equal(session.tryWrite(17, Buffer.alloc(1, 0x22)), false, 'exceeding 8 MiB session cap is rejected')
+    assert.equal(session.tryWrite(9, Buffer.alloc(1, 0x22)), false, 'exceeding 16 MiB session cap is rejected')
     session.closeAll()
     assert.equal(clock.pendingCount(), 0)
   }
 
-  // 2. Window accepts up to ARQ_MAX_WINDOW=384 (clamped above 384)
+  // 2. Window accepts up to ARQ_MAX_WINDOW=2048 (clamped above 2048)
   {
     const { session } = makeSession({ chunkSize: 100 })
-    session.setTransportProfile({ windowSize: 500, rtoMs: 120 })
-    const p = session.write(1, Buffer.alloc(400 * 100, 0x33))
+    session.setTransportProfile({ windowSize: 2500, rtoMs: 120 })
+    const p = session.write(1, Buffer.alloc(2100 * 100, 0x33))
     p.catch(() => {})
-    assert.equal(session.inflightTotal(), 384, 'windowSize clamps at ARQ_MAX_WINDOW=384')
-    assert.equal(session.queuedTotal(), 16)
+    assert.equal(session.inflightTotal(), 2048, 'windowSize clamps at ARQ_MAX_WINDOW=2048')
+    assert.equal(session.queuedTotal(), 52)
     session.closeAll()
   }
 
@@ -1592,4 +1592,195 @@ test('Slice 4: setTransportProfile live updates sackCoalesceFrames (flushing pen
   assert.equal(stalls, 1)
 
   session.closeAll()
+})
+
+test('Perf: Karn lockout breaks via 2-episode backoff and Eifel recovers srttMs and cwnd after spurious RTO', async () => {
+  const { session, sent, clock } = makeSession({ chunkSize: 100, rtoMs: 120, rtoMaxMs: 1000 })
+  session.setTransportProfile({ windowSize: 256, initialWindowSize: 160, minWindowSize: 32, rtoMs: 120 })
+  const p = session.write(1, Buffer.alloc(160 * 100, 0x11))
+  p.catch(() => {})
+  assert.equal(session.inflightTotal(), 160)
+
+  // Spurious RTO fires at t=120 while 160ms RTT is still in flight; cwnd halves 160 -> 80
+  clock.advance(120)
+  assert.equal(session.srttMs, null)
+
+  // Original transmission ACKs at t=160 (40ms after spurious RTO < 0.4 * 240ms = 96ms) -> Eifel triggers!
+  clock.advance(40)
+  session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 160)
+  await p
+  assert.equal(session.srttMs, 160, 'Eifel restores RTT sample from spurious RTO episode')
+  assert.ok(session.cwnd >= 160, `Eifel restores cwnd (${session.cwnd}) instead of staying halved`)
+
+  // Next write inherits adapted RTO (> 160ms), avoiding a second 120ms RTO storm
+  const before = sent.length
+  const p2 = session.write(1, Buffer.alloc(100, 0x22))
+  clock.advance(160)
+  assert.equal(sent.length, before + 1, 'no premature RTO at 160ms once Eifel learned RTT')
+  session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 161)
+  await p2
+
+  // Verify 2-episode backoff when srttMs remains null (e.g. genuine 600ms RTT with rtoMs=120)
+  const lockout = makeSession({ chunkSize: 100, rtoMs: 120, rtoMaxMs: 1000 })
+  const lp1 = lockout.session.write(1, Buffer.alloc(100, 0x33))
+  lp1.catch(() => {})
+  lockout.clock.advance(120) // episode 1
+  lockout.clock.advance(240) // episode 2 -> rtoBackoffFactor becomes 2
+  const lp2 = lockout.session.write(3, Buffer.alloc(100, 0x44))
+  lp2.catch(() => {})
+  const sentBefore2 = lockout.sent.length
+  lockout.clock.advance(120)
+  assert.equal(lockout.sent.length, sentBefore2, 'backed-off initial RTO skips 120ms after 2 consecutive RTO episodes')
+  lockout.clock.advance(120)
+  assert.equal(lockout.sent.length, sentBefore2 + 1, 'retransmits at 240ms')
+
+  session.closeAll()
+  lockout.session.closeAll()
+})
+
+test('Perf: SACK fast retransmit (dupthresh=3) recovers loss before RTO and CUBIC scales cwnd by 0.8x on UDP', async () => {
+  const { session, sent, clock } = makeSession({ chunkSize: 100, rtoMs: 500, rtoMaxMs: 1000 })
+  session.setTransportProfile({ windowSize: 512, initialWindowSize: 100, minWindowSize: 16, rtoMs: 500 })
+  const p = session.write(1, Buffer.alloc(10 * 100, 0x55))
+  p.catch(() => {})
+  assert.equal(sent.length, 10)
+
+  // Drop seq 0; seq 1, 2, 3 arrive at t=20ms -> 3 packets SACKed above seq 0
+  clock.advance(20)
+  const bitmap = Buffer.alloc(8)
+  bitmap[0] = 0b1110 // bits 1, 2, 3 (seqs 1, 2, 3)
+  sent.length = 0
+  session.handleFrame(PeerFrameType.SACK, 1, bitmap, 0)
+
+  // Seq 0 must fast-retransmit immediately at t=20ms (well before 500ms RTO); 3 SACKs grow cwnd 100->103 then scale by 0.8x -> 82
+  const fastData = sent.filter((f) => f.frameType === PeerFrameType.DATA).map((f) => subheaderOf(f.payload).seq)
+  assert.deepEqual(fastData, [0], 'seq 0 fast-retransmits immediately when 3 higher packets are SACKed')
+  assert.equal(Math.floor(session.cwnd), 82, 'CUBIC scales UDP cwnd by beta=0.8 on fast retransmit')
+
+  // Subsequent duplicate SACK within cooldown does NOT re-send seq 0 or re-cut cwnd
+  sent.length = 0
+  bitmap[0] |= 0b10000 // seq 4 arrives
+  session.handleFrame(PeerFrameType.SACK, 1, bitmap, 0)
+  assert.equal(sent.filter((f) => f.frameType === PeerFrameType.DATA).length, 0)
+  assert.equal(Math.floor(session.cwnd), 82)
+
+  session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 10)
+  await p
+  session.closeAll()
+})
+
+test('Perf: dynamic SACK bitmap (>64 OOO packets, <=192B) settles seqs 64..200 without RTO', () => {
+  const receiverAssembler = makeAssembler()
+  const { session: sender, sent, clock } = makeSession({ chunkSize: 100, rtoMs: 120 })
+  const { session: receiver, sent: receiverSent } = makeSession({ onStreamData: receiverAssembler.onStreamData })
+  sender.setTransportProfile({ windowSize: 256, rtoMs: 120 })
+  const p = sender.write(1, Buffer.alloc(201 * 100, 0x66))
+  p.catch(() => {})
+  assert.equal(sent.length, 201)
+
+  // Deliver seqs 1..200 (seq 0 dropped) -> receiver buffers 200 OOO frames and expands SACK bitmap
+  for (let i = 1; i <= 200; i++) {
+    receiver.handleFrame(PeerFrameType.DATA, 1, sent[i].payload, 0)
+  }
+  const latestSack = receiverSent.at(-1)
+  assert.equal(latestSack.ack, 0)
+  assert.ok(latestSack.payload.byteLength > 8 && latestSack.payload.byteLength <= 192, `expected dynamic SACK bitmap in (8, 192], got ${latestSack.payload.byteLength}`)
+
+  // Feeding this single SACK settles seqs 1..200, leaving only seq 0 inflight!
+  sender.handleFrame(PeerFrameType.SACK, 1, latestSack.payload, latestSack.ack)
+  assert.equal(sender.inflightTotal(), 1, 'only missing seq 0 remains inflight after dynamic SACK')
+  sender.closeAll()
+  receiver.closeAll()
+  assert.equal(clock.pendingCount(), 0)
+})
+
+test('Perf: seedRtt sets initial RTO immediately and smooth pacer spreads bursts cleanly with zero leaked timers', async () => {
+  const { session, sent, clock } = makeSession({ chunkSize: 100, rtoMs: 120, rtoMaxMs: 1000, pacing: true })
+  session.seedRtt(240)
+  session.setTransportProfile({ windowSize: 128, initialWindowSize: 128, minWindowSize: 32, rtoMs: 120, rtoMaxMs: 1000, pacing: true })
+  session.seedRtt(240)
+
+  const p = session.write(1, Buffer.alloc(64 * 100, 0x77))
+  p.catch(() => {})
+  // Smooth pacer emits <= 2ms slice initially instead of blasting all 64 frames in one spike
+  assert.ok(sent.length >= 1 && sent.length < 16, `expected initial smooth slice in [1, 16), got ${sent.length}`)
+  assert.equal(session.inflightTotal(), sent.length)
+
+  // Advancing ~130ms (across smooth 2ms-4ms slices at cwnd=128, rtt=240ms) drains all 64 frames
+  for (let i = 0; i < 40; i++) clock.advance(4)
+  assert.equal(sent.length, 64, 'all 64 frames emitted smoothly across pacing intervals')
+  assert.equal(session.inflightTotal(), 64)
+
+  // Verify seeded RTT (240ms) raised initial RTO above 120ms (at t=280ms total, no spurious RTO!)
+  clock.advance(120)
+  assert.equal(sent.length, 64, 'seeded 240ms RTT prevents premature 120ms RTO')
+
+  session.closeAll()
+  assert.equal(clock.pendingCount(), 0, 'closeAll clears all pacing and RTO timers')
+})
+
+test('Perf: reliableTransport raises RTO ceiling, enables dupthresh=1 fast retransmit, and tolerates WAN RTT jitter', async () => {
+  // 1. High RTO ceiling prevents premature RTO at 2999ms
+  const rtoCase = makeSession({ chunkSize: 100, rtoMs: 120, rtoMaxMs: 1000 })
+  rtoCase.session.setTransportProfile({
+    windowSize: 1024,
+    initialWindowSize: 256,
+    minWindowSize: 64,
+    rtoMs: 3000,
+    rtoMaxMs: 8000,
+    pacing: false,
+    reliableTransport: true,
+  })
+  const p1 = rtoCase.session.write(1, Buffer.alloc(2 * 100, 0x11))
+  p1.catch(() => {})
+  assert.equal(rtoCase.sent.length, 2)
+  rtoCase.clock.advance(2999)
+  assert.equal(rtoCase.sent.length, 2, 'must not fire RTO before 3000ms on reliableTransport')
+  rtoCase.clock.advance(1)
+  assert.equal(rtoCase.sent.length, 4, 'fires RTO at 3000ms')
+  rtoCase.session.closeAll()
+
+  // 2. Ordered TCP stream uses dupthresh=1 fast retransmit and beta=0.7
+  const fastCase = makeSession({ chunkSize: 100, rtoMs: 500, rtoMaxMs: 8000 })
+  fastCase.session.setTransportProfile({
+    windowSize: 512,
+    initialWindowSize: 100,
+    minWindowSize: 16,
+    rtoMs: 3000,
+    rtoMaxMs: 8000,
+    reliableTransport: true,
+  })
+  const p2 = fastCase.session.write(1, Buffer.alloc(5 * 100, 0x22))
+  p2.catch(() => {})
+  fastCase.clock.advance(20)
+  const bitmap = Buffer.alloc(8)
+  bitmap[0] = 0b10 // bit 1 = seq 1 only (single higher SACKed packet)
+  fastCase.sent.length = 0
+  fastCase.session.handleFrame(PeerFrameType.SACK, 1, bitmap, 0)
+  const fastSeqs = fastCase.sent.filter((f) => f.frameType === PeerFrameType.DATA).map((f) => subheaderOf(f.payload).seq)
+  assert.deepEqual(fastSeqs, [0], 'reliableTransport fast-retransmits seq 0 with just 1 higher SACKed packet')
+  assert.equal(Math.floor(fastCase.session.cwnd), 70, 'reliableTransport fast retransmit cuts cwnd by beta=0.7')
+  fastCase.session.closeAll()
+
+  // 3. Transient WAN RTT jitter does NOT shrink cwnd below initialWindowSize on reliableTransport
+  const jitterCase = makeSession({ chunkSize: 100, rtoMs: 3000, rtoMaxMs: 8000 })
+  jitterCase.session.setTransportProfile({
+    windowSize: 1024,
+    initialWindowSize: 256,
+    minWindowSize: 64,
+    rtoMs: 3000,
+    rtoMaxMs: 8000,
+    reliableTransport: true,
+  })
+  jitterCase.session.seedRtt(225)
+  const p3 = jitterCase.session.write(1, Buffer.alloc(30 * 100, 0x33))
+  p3.catch(() => {})
+  for (let round = 0; round < 6; round++) {
+    jitterCase.clock.advance(400)
+    const ackTo = Math.min(30, (round + 1) * 5)
+    jitterCase.session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), ackTo)
+  }
+  assert.ok(jitterCase.session.cwnd >= 256, `expected reliableTransport cwnd >= 256 under 400ms WAN jitter, got ${jitterCase.session.cwnd}`)
+  jitterCase.session.closeAll()
+  assert.equal(jitterCase.clock.pendingCount(), 0)
 })

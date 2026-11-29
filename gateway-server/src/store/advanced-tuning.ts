@@ -53,13 +53,13 @@ export const DEFAULT_GATEWAY_TUNING: Readonly<GatewayTuningSettings> = {
 };
 
 export const DEFAULT_PEER_TUNING: Readonly<PeerTuningSettings> = {
-  p2pWindowMax: 160,
-  p2pWindowInitial: 32,
-  p2pWindowMin: 16,
-  lanWindowMax: 160,
-  relayWindowMax: 384,
-  relayWindowInitial: 160,
-  sackCoalesceFrames: 6,
+  p2pWindowMax: 512,
+  p2pWindowInitial: 64,
+  p2pWindowMin: 32,
+  lanWindowMax: 512,
+  relayWindowMax: 1024,
+  relayWindowInitial: 256,
+  sackCoalesceFrames: 8,
   directStallSuspectMs: 3500,
   relayHoldBaseMs: 30000,
   relayHoldMaxMs: 300000,
@@ -88,13 +88,13 @@ export const GATEWAY_TUNING_INT_BOUNDS: Readonly<Record<keyof GatewayTuningSetti
 export const PEER_TUNING_INT_BOUNDS: Readonly<
   Record<Exclude<keyof PeerTuningSettings, 'directPromoteRatio'>, readonly [number, number]>
 > = {
-  p2pWindowMax: [16, 384],
-  p2pWindowInitial: [8, 160],
-  p2pWindowMin: [8, 64],
-  lanWindowMax: [32, 384],
-  relayWindowMax: [64, 384],
-  relayWindowInitial: [32, 384],
-  sackCoalesceFrames: [1, 16],
+  p2pWindowMax: [16, 2048],
+  p2pWindowInitial: [8, 1024],
+  p2pWindowMin: [8, 256],
+  lanWindowMax: [32, 2048],
+  relayWindowMax: [64, 2048],
+  relayWindowInitial: [32, 2048],
+  sackCoalesceFrames: [1, 32],
   directStallSuspectMs: [1500, 15000],
   relayHoldBaseMs: [10000, 120000],
   relayHoldMaxMs: [30000, 1800000],

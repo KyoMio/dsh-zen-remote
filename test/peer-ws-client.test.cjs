@@ -61,12 +61,12 @@ test('stalled WS output is bounded while reserving space for control frames', ()
       catch (error) { assert.equal(error.code, 'ERR_PEER_BACKPRESSURE'); refused = true; break; }
     }
     assert.equal(refused, true, 'DATA must stop before the socket buffer grows without bound');
-    assert.ok(socket.writableLength < 1024 * 1024);
+    assert.ok(socket.writableLength < 4 * 1024 * 1024);
     const before = socket.writableLength;
     WsClient.prototype.send.call(client, data, true);
     assert.ok(socket.writableLength > before, 'reserved budget carries cancellation/ack frames');
-    assert.throws(() => WsClient.prototype.send.call(client, Buffer.alloc(2 * 1024 * 1024), true), { code: 'ERR_PEER_BACKPRESSURE' });
-    assert.ok(socket.writableLength <= 1024 * 1024);
+    assert.throws(() => WsClient.prototype.send.call(client, Buffer.alloc(5 * 1024 * 1024), true), { code: 'ERR_PEER_BACKPRESSURE' });
+    assert.ok(socket.writableLength <= 4 * 1024 * 1024);
   } finally { socket.destroy(); }
 });
 

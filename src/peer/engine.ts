@@ -194,6 +194,7 @@ interface MemberRec {
   lastArqInitialWindow: number | null
   lastArqMinWindow: number | null
   lastArqRtoMs: number | null
+  lastArqReliable: boolean | null
   pluginVersion: string | null
   peerRelayHoldUntil: number
   relayHoldStep: number
@@ -256,13 +257,13 @@ export interface PeerTuningConfig {
 }
 
 export const DEFAULT_PEER_TUNING: Readonly<PeerTuningConfig> = {
-  p2pWindowMax: 160,
-  p2pWindowInitial: 32,
-  p2pWindowMin: 16,
-  lanWindowMax: 160,
-  relayWindowMax: 384,
-  relayWindowInitial: 160,
-  sackCoalesceFrames: 6,
+  p2pWindowMax: 512,
+  p2pWindowInitial: 64,
+  p2pWindowMin: 32,
+  lanWindowMax: 512,
+  relayWindowMax: 1024,
+  relayWindowInitial: 256,
+  sackCoalesceFrames: 8,
   directStallSuspectMs: 3500,
   relayHoldBaseMs: 30_000,
   relayHoldMaxMs: 300_000,
@@ -274,13 +275,13 @@ export const DEFAULT_PEER_TUNING: Readonly<PeerTuningConfig> = {
 const PEER_TUNING_INT_BOUNDS: Readonly<
   Record<Exclude<keyof PeerTuningConfig, 'directPromoteRatio'>, readonly [number, number]>
 > = {
-  p2pWindowMax: [16, 384],
-  p2pWindowInitial: [8, 160],
-  p2pWindowMin: [8, 64],
-  lanWindowMax: [32, 384],
-  relayWindowMax: [64, 384],
-  relayWindowInitial: [32, 384],
-  sackCoalesceFrames: [1, 16],
+  p2pWindowMax: [16, 2048],
+  p2pWindowInitial: [8, 1024],
+  p2pWindowMin: [8, 256],
+  lanWindowMax: [32, 2048],
+  relayWindowMax: [64, 2048],
+  relayWindowInitial: [32, 2048],
+  sackCoalesceFrames: [1, 32],
   directStallSuspectMs: [1500, 15_000],
   relayHoldBaseMs: [10_000, 120_000],
   relayHoldMaxMs: [30_000, 1_800_000],
@@ -316,6 +317,9 @@ export interface ArqTransportProfile {
   initialWindowSize?: number
   minWindowSize?: number
   rtoMs: number
+  rtoMaxMs?: number
+  pacing?: boolean
+  reliableTransport?: boolean
 }
 
 export const arqProfileForPath = (
@@ -327,11 +331,22 @@ export const arqProfileForPath = (
     return {
       windowSize: tuning.relayWindowMax,
       initialWindowSize: tuning.relayWindowInitial,
-      minWindowSize: Math.min(32, tuning.relayWindowInitial),
-      rtoMs: 120,
+      minWindowSize: Math.min(64, tuning.relayWindowInitial),
+      rtoMs: 3000,
+      rtoMaxMs: 8000,
+      pacing: false,
+      reliableTransport: true,
     }
   }
-  if (mode !== 'p2p') return { windowSize: tuning.lanWindowMax, rtoMs: 120 }
+  if (mode !== 'p2p') {
+    return {
+      windowSize: tuning.lanWindowMax,
+      rtoMs: 120,
+      rtoMaxMs: 1000,
+      pacing: false,
+      reliableTransport: false,
+    }
+  }
   const rtt = smoothedRttMs ?? 50
   const rtoMs = Math.min(1000, Math.max(120, Math.ceil(rtt * 2 + 50)))
   return {
@@ -339,6 +354,9 @@ export const arqProfileForPath = (
     initialWindowSize: tuning.p2pWindowInitial,
     minWindowSize: tuning.p2pWindowMin,
     rtoMs,
+    rtoMaxMs: 1000,
+    pacing: true,
+    reliableTransport: false,
   }
 }
 
@@ -514,6 +532,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     member.lastArqInitialWindow = null
     member.lastArqMinWindow = null
     member.lastArqRtoMs = null
+    member.lastArqReliable = null
     member.peerRelayHoldUntil = 0
     member.relayHoldStep = 0
     member.directPromotedAt = 0
@@ -576,6 +595,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         lastArqInitialWindow: null,
         lastArqMinWindow: null,
         lastArqRtoMs: null,
+        lastArqReliable: null,
         pluginVersion: null,
         peerRelayHoldUntil: 0,
         relayHoldStep: 0,
@@ -1243,11 +1263,13 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     const profile = arqProfileForPath(mode, member.directSmoothedRtt, activePeerTuning)
     const initialWindow = profile.initialWindowSize ?? null
     const minWindow = profile.minWindowSize ?? null
+    const reliable = profile.reliableTransport ?? false
     if (
       !force
       && member.lastArqWindow === profile.windowSize
       && member.lastArqInitialWindow === initialWindow
       && member.lastArqMinWindow === minWindow
+      && member.lastArqReliable === reliable
       && member.lastArqRtoMs !== null
       && Math.abs(profile.rtoMs - member.lastArqRtoMs) < 25
     ) {
@@ -1257,6 +1279,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     member.lastArqInitialWindow = initialWindow
     member.lastArqMinWindow = minWindow
     member.lastArqRtoMs = profile.rtoMs
+    member.lastArqReliable = reliable
     mux.setPeerTransportProfile(member.nodeId, profile)
   }
 
@@ -1286,6 +1309,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     member.lastArqInitialWindow = null
     member.lastArqMinWindow = null
     member.lastArqRtoMs = null
+    member.lastArqReliable = null
     member.directPromotedAt = 0
     if (clock.now() >= member.peerRelayHoldUntil && directCap() <= 0) {
       member.path = info.mode

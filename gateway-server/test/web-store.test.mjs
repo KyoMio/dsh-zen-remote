@@ -385,13 +385,13 @@ function makeAdminSettings(overrides = {}) {
         maxSseStreamsPerUser: 5,
       },
       peer: {
-        p2pWindowMax: 160,
-        p2pWindowInitial: 32,
-        p2pWindowMin: 16,
-        lanWindowMax: 160,
-        relayWindowMax: 384,
-        relayWindowInitial: 160,
-        sackCoalesceFrames: 6,
+        p2pWindowMax: 512,
+        p2pWindowInitial: 64,
+        p2pWindowMin: 32,
+        lanWindowMax: 512,
+        relayWindowMax: 1024,
+        relayWindowInitial: 256,
+        sackCoalesceFrames: 8,
         directStallSuspectMs: 3500,
         relayHoldBaseMs: 30000,
         relayHoldMaxMs: 300000,
@@ -3132,7 +3132,7 @@ describe('T5 ConsoleClient 更新接口与插件版本提示判定', () => {
 
     const badP2p = validateAdvancedTuningDraft({
       ...draft,
-      peer: { ...draft.peer, p2pWindowMin: '40' },
+      peer: { ...draft.peer, p2pWindowMin: '80' },
     });
     assert.equal(badP2p.ok, false);
     assert.equal(badP2p.errorKey, 'admin.advErrP2pWindowOrder');

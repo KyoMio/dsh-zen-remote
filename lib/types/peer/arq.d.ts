@@ -54,7 +54,7 @@ export declare const STREAM_FLAG_FIN = 1;
 export declare const ARQ_CHUNK_MAX_BYTES: number;
 export declare const ARQ_DEFAULT_CHUNK_BYTES = 1100;
 export declare const ARQ_DEFAULT_WINDOW = 64;
-export declare const ARQ_MAX_WINDOW = 384;
+export declare const ARQ_MAX_WINDOW = 2048;
 export declare const ARQ_DEFAULT_RTO_MS = 120;
 export declare const ARQ_DEFAULT_RTO_MAX_MS = 1000;
 export declare const DEFAULT_STALL_SUSPECT_MS = 3500;
@@ -92,6 +92,8 @@ export interface PeerArqOptions {
     rtoMaxMs?: number;
     sackCoalesceFrames?: number;
     sackCoalesceMs?: number;
+    pacing?: boolean;
+    reliableTransport?: boolean;
 }
 export declare class PeerArqSession {
     sendFrame: ArqFrameSender;
@@ -103,7 +105,7 @@ export declare class PeerArqSession {
     private minWindow;
     private lastLossAt;
     private rtoMs;
-    private readonly rtoMaxMs;
+    private rtoMaxMs;
     private sackCoalesceFrames;
     private readonly sackCoalesceMs;
     private readonly onStreamData;
@@ -112,6 +114,18 @@ export declare class PeerArqSession {
     private readonly rxStreams;
     private closed;
     private srttMs;
+    private rttvarMs;
+    private minRttMs;
+    private minRttSetAt;
+    private rtoBackoffFactor;
+    private consecutiveRtoEpisodes;
+    private wMax;
+    private lossEpochAt;
+    private prevCwndBeforeLoss;
+    private prevSsthreshBeforeLoss;
+    private lastLossRtoOnly;
+    private pacing;
+    private reliableTransport;
     private readonly onStreamClosed;
     private readonly onAdmissionClosed;
     private readonly onStallSuspected;
@@ -145,9 +159,13 @@ export declare class PeerArqSession {
         initialWindowSize?: number;
         minWindowSize?: number;
         rtoMs?: number;
+        rtoMaxMs?: number;
         sackCoalesceFrames?: number;
         stallSuspectMs?: number;
+        pacing?: boolean;
+        reliableTransport?: boolean;
     }): void;
+    seedRtt(rttMs: number): void;
     flushInflight(): void;
     tryWrite(streamId: number, bytes: Uint8Array): boolean;
     waitWritable(streamId: number, bytes?: number): Promise<void>;
@@ -168,8 +186,8 @@ export declare class PeerArqSession {
     private ensureTx;
     private currentAck;
     private effectiveInitialRto;
-    private recordRttSample;
-    private onCleanAck;
+    private recordRttSampleValue;
+    private onFragmentAcked;
     private pump;
     private onRto;
     private onData;

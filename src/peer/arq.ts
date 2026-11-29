@@ -57,14 +57,15 @@ export const STREAM_FLAG_FIN = 0x01
 export const ARQ_CHUNK_MAX_BYTES = PEER_MAX_PLAINTEXT_BYTES - STREAM_HEADER_BYTES
 export const ARQ_DEFAULT_CHUNK_BYTES = 1100
 export const ARQ_DEFAULT_WINDOW = 64
-export const ARQ_MAX_WINDOW = 384
+export const ARQ_MAX_WINDOW = 2048
 export const ARQ_DEFAULT_RTO_MS = 120
 export const ARQ_DEFAULT_RTO_MAX_MS = 1000
 export const DEFAULT_STALL_SUSPECT_MS = 3_500
 
-const SACK_BITMAP_BYTES = 8
-const SACK_BITMAP_BITS = SACK_BITMAP_BYTES * 8
-const RX_BUFFER_MAX = 512
+const SACK_BITMAP_MIN_BYTES = 8
+const SACK_BITMAP_MAX_BYTES = 192
+const SACK_BITMAP_MAX_BITS = SACK_BITMAP_MAX_BYTES * 8
+const RX_BUFFER_MAX = 2560
 
 export interface ArqClock {
   now(): number
@@ -108,6 +109,8 @@ export interface PeerArqOptions {
   rtoMaxMs?: number
   sackCoalesceFrames?: number
   sackCoalesceMs?: number
+  pacing?: boolean
+  reliableTransport?: boolean
 }
 
 interface TxWaiter {
@@ -124,7 +127,9 @@ interface TxFragment {
   waiters: TxWaiter[]
   finWaiter: TxWaiter | null
   rto: number
-  sentAt: number
+  firstSentAt: number
+  lastSentAt: number
+  txCount: number
   retransmitted: boolean
   timer: unknown
 }
@@ -144,8 +149,11 @@ interface TxStream {
   finPromise: Promise<void> | null
   finAcked: boolean
   cumulative: number
+  highestSacked: number
   lastProgressAt: number
   progressTimer: unknown
+  pacingTimer: unknown
+  nextPaceAt: number
   inflightSince: number | null
   lastAckOrSackAt: number
   stallReported: boolean
@@ -215,7 +223,7 @@ export class PeerArqSession {
   private minWindow: number
   private lastLossAt = -Infinity
   private rtoMs: number
-  private readonly rtoMaxMs: number
+  private rtoMaxMs: number
   private sackCoalesceFrames: number
   private readonly sackCoalesceMs: number
   private readonly onStreamData: PeerArqOptions['onStreamData']
@@ -224,6 +232,18 @@ export class PeerArqSession {
   private readonly rxStreams = new Map<number, RxStream>()
   private closed = false
   private srttMs: number | null = null
+  private rttvarMs = 0
+  private minRttMs: number | null = null
+  private minRttSetAt = -Infinity
+  private rtoBackoffFactor = 1
+  private consecutiveRtoEpisodes = 0
+  private wMax = 0
+  private lossEpochAt = -Infinity
+  private prevCwndBeforeLoss: number | null = null
+  private prevSsthreshBeforeLoss: number | null = null
+  private lastLossRtoOnly = false
+  private pacing: boolean
+  private reliableTransport: boolean
   private readonly onStreamClosed: PeerArqOptions['onStreamClosed']
   private readonly onAdmissionClosed: PeerArqOptions['onAdmissionClosed']
   private readonly onStallSuspected: PeerArqOptions['onStallSuspected']
@@ -287,13 +307,15 @@ export class PeerArqSession {
       throw new RangeError('stallSuspectMs must be a non-negative integer')
     }
     this.stallSuspectMs = stallSuspectMs
+    this.pacing = options.pacing ?? false
+    this.reliableTransport = options.reliableTransport ?? false
     this.retryTimeoutMs = options.retryTimeoutMs ?? 30_000
     this.terminalTtlMs = options.terminalTtlMs ?? 60_000
     this.maxStreams = options.maxStreams ?? 128
     this.maxRetiredRanges = options.maxRetiredRanges ?? 4096
     this.maxTerminalRecords = options.maxTerminalRecords ?? 4096
-    this.maxStreamBytes = options.maxStreamBytes ?? 1024 * 1024
-    this.maxSessionBytes = options.maxSessionBytes ?? 8 * 1024 * 1024
+    this.maxStreamBytes = options.maxStreamBytes ?? 4 * 1024 * 1024
+    this.maxSessionBytes = options.maxSessionBytes ?? 16 * 1024 * 1024
     for (const value of [this.retryTimeoutMs, this.terminalTtlMs, this.maxStreams, this.maxRetiredRanges, this.maxTerminalRecords, this.maxStreamBytes, this.maxSessionBytes]) {
       if (!Number.isSafeInteger(value) || value < 1) throw new RangeError('ARQ limits must be positive integers')
     }
@@ -454,15 +476,24 @@ export class PeerArqSession {
     initialWindowSize?: number
     minWindowSize?: number
     rtoMs?: number
+    rtoMaxMs?: number
     sackCoalesceFrames?: number
     stallSuspectMs?: number
+    pacing?: boolean
+    reliableTransport?: boolean
   }): void {
     if (this.closed) return
+    if (profile.pacing !== undefined) {
+      this.pacing = profile.pacing
+    }
+    if (profile.reliableTransport !== undefined) {
+      this.reliableTransport = profile.reliableTransport
+    }
     if (profile.sackCoalesceFrames !== undefined) {
       if (!Number.isInteger(profile.sackCoalesceFrames)) {
         throw new RangeError('sackCoalesceFrames must be a finite integer')
       }
-      this.sackCoalesceFrames = Math.min(16, Math.max(0, profile.sackCoalesceFrames))
+      this.sackCoalesceFrames = Math.min(32, Math.max(0, profile.sackCoalesceFrames))
       for (const [streamId, rx] of this.rxStreams) {
         if (rx.sackTimer !== null && (this.sackCoalesceFrames <= 1 || rx.pendingAckFrames + 1 >= this.sackCoalesceFrames)) {
           this.clock.clearTimeout(rx.sackTimer)
@@ -480,11 +511,13 @@ export class PeerArqSession {
       profile.windowSize !== undefined ||
       profile.initialWindowSize !== undefined ||
       profile.minWindowSize !== undefined ||
-      profile.rtoMs !== undefined
+      profile.rtoMs !== undefined ||
+      profile.rtoMaxMs !== undefined
     if (!hasWindowOrRto) return
 
     let nextWindow = this.windowSize
     let nextRto = this.rtoMs
+    let nextRtoMax = this.rtoMaxMs
     if (profile.windowSize !== undefined) {
       if (!Number.isInteger(profile.windowSize)) {
         throw new RangeError('windowSize must be a finite integer')
@@ -503,17 +536,36 @@ export class PeerArqSession {
     ) {
       throw new RangeError('minWindowSize must be an integer >= 1')
     }
+    if (profile.rtoMaxMs !== undefined) {
+      if (!Number.isInteger(profile.rtoMaxMs)) {
+        throw new RangeError('rtoMaxMs must be a finite integer')
+      }
+      nextRtoMax = Math.min(10_000, Math.max(ARQ_DEFAULT_RTO_MS, profile.rtoMaxMs))
+    }
     if (profile.rtoMs !== undefined) {
       if (!Number.isInteger(profile.rtoMs)) {
         throw new RangeError('rtoMs must be a finite integer')
       }
-      const floor = Math.min(ARQ_DEFAULT_RTO_MS, this.rtoMaxMs)
-      nextRto = Math.min(this.rtoMaxMs, Math.max(floor, profile.rtoMs))
+      const floor = Math.min(ARQ_DEFAULT_RTO_MS, nextRtoMax)
+      nextRto = Math.min(nextRtoMax, Math.max(floor, profile.rtoMs))
+    } else if (nextRto > nextRtoMax) {
+      nextRto = nextRtoMax
     }
     const prevEffective = Math.min(this.windowSize, Math.max(1, Math.floor(this.cwnd)))
     this.windowSize = nextWindow
     this.rtoMs = nextRto
+    this.rtoMaxMs = nextRtoMax
     this.srttMs = null
+    this.rttvarMs = 0
+    this.minRttMs = null
+    this.minRttSetAt = -Infinity
+    this.rtoBackoffFactor = 1
+    this.consecutiveRtoEpisodes = 0
+    this.wMax = 0
+    this.lossEpochAt = -Infinity
+    this.prevCwndBeforeLoss = null
+    this.prevSsthreshBeforeLoss = null
+    this.lastLossRtoOnly = false
     this.lastLossAt = -Infinity
     if (profile.initialWindowSize !== undefined) {
       const minWindow = Math.min(nextWindow, Math.max(1, profile.minWindowSize ?? 16))
@@ -534,19 +586,37 @@ export class PeerArqSession {
     }
   }
 
+  seedRtt(rttMs: number): void {
+    if (this.closed || !Number.isFinite(rttMs) || rttMs < 0 || rttMs > 30_000) return
+    if (this.srttMs === null) {
+      this.srttMs = rttMs
+      this.rttvarMs = Math.max(15, rttMs * 0.5)
+      this.minRttMs = rttMs
+      this.minRttSetAt = this.clock.now()
+      this.rtoBackoffFactor = 1
+    }
+  }
+
   flushInflight(): void {
     if (this.closed) return
+    const now = this.clock.now()
+    if (this.srttMs === null) {
+      this.rtoBackoffFactor = 1
+      this.consecutiveRtoEpisodes = 0
+    }
     for (const [streamId, tx] of this.txStreams) {
+      tx.nextPaceAt = -Infinity
       if (tx.inflight.size > 0) {
-        const now = this.clock.now()
         tx.inflightSince = now
         tx.lastAckOrSackAt = now
         tx.stallReported = false
       }
       for (const [seq, frag] of tx.inflight) {
         this.clock.clearTimeout(frag.timer)
-        frag.rto = this.rtoMs
+        frag.rto = this.effectiveInitialRto()
         frag.retransmitted = true
+        frag.txCount += 1
+        frag.lastSentAt = now
         frag.timer = this.clock.setTimeout(() => this.onRto(streamId, seq), frag.rto)
         this.trySendFrame(PeerFrameType.DATA, streamId, frag.payload, this.currentAck(streamId))
       }
@@ -702,8 +772,11 @@ export class PeerArqSession {
         finPromise: null,
         finAcked: false,
         cumulative: 0,
+        highestSacked: -1,
         lastProgressAt: this.clock.now(),
         progressTimer: null,
+        pacingTimer: null,
+        nextPaceAt: -Infinity,
         inflightSince: null,
         lastAckOrSackAt: this.clock.now(),
         stallReported: false,
@@ -720,22 +793,61 @@ export class PeerArqSession {
   }
 
   private effectiveInitialRto(): number {
-    if (this.srttMs === null) return this.rtoMs
-    return Math.min(this.rtoMaxMs, Math.max(this.rtoMs, Math.ceil(this.srttMs * 2 + 60)))
+    if (this.srttMs === null) {
+      return Math.min(this.rtoMaxMs, Math.ceil(this.rtoMs * this.rtoBackoffFactor))
+    }
+    const rfcRto = this.srttMs + Math.max(50, 4 * this.rttvarMs)
+    const floorRto = this.reliableTransport ? this.srttMs * 3 + 1500 : this.srttMs * 1.5 + 60
+    return Math.min(this.rtoMaxMs, Math.max(this.rtoMs, Math.ceil(Math.max(rfcRto, floorRto))))
   }
 
-  private recordRttSample(frag: TxFragment, now: number): void {
-    if (frag.retransmitted) return
-    const sample = Math.max(0, now - frag.sentAt)
-    this.srttMs = this.srttMs === null ? sample : this.srttMs * 0.75 + sample * 0.25
+  private recordRttSampleValue(sample: number, now: number): void {
+    if (this.srttMs === null) {
+      this.srttMs = sample
+      this.rttvarMs = Math.max(15, sample * 0.25)
+    } else {
+      const err = Math.abs(this.srttMs - sample)
+      this.rttvarMs = this.rttvarMs * 0.75 + err * 0.25
+      this.srttMs = this.srttMs * 0.875 + sample * 0.125
+    }
+    if (this.minRttMs === null || sample <= this.minRttMs || now - this.minRttSetAt >= 30_000) {
+      this.minRttMs = sample
+      this.minRttSetAt = now
+    }
+    this.rtoBackoffFactor = 1
+    this.consecutiveRtoEpisodes = 0
   }
 
-  private onCleanAck(frag: TxFragment, now: number): void {
-    if (frag.retransmitted) return
-    this.recordRttSample(frag, now)
+  private onFragmentAcked(frag: TxFragment, now: number): void {
+    if (frag.retransmitted) {
+      const sinceLast = now - frag.lastSentAt
+      const threshold = this.minRttMs !== null ? this.minRttMs * 0.5 : frag.rto * 0.4
+      if (frag.txCount === 2 && sinceLast > 0 && sinceLast < threshold) {
+        this.recordRttSampleValue(Math.max(0, now - frag.firstSentAt), now)
+        if (this.lastLossRtoOnly && this.prevCwndBeforeLoss !== null) {
+          this.cwnd = Math.min(this.windowSize, Math.max(this.cwnd, this.prevCwndBeforeLoss))
+          this.ssthresh = Math.min(
+            this.windowSize,
+            Math.max(this.ssthresh, this.prevSsthreshBeforeLoss ?? this.ssthresh),
+          )
+          this.lastLossRtoOnly = false
+        }
+      }
+      return
+    }
+    this.recordRttSampleValue(Math.max(0, now - frag.firstSentAt), now)
+    this.lastLossRtoOnly = false
     if (this.minWindow >= this.windowSize) return
     if (this.cwnd < this.ssthresh) {
       this.cwnd = Math.min(this.windowSize, this.cwnd + 1)
+    } else if (this.wMax > this.cwnd && this.lossEpochAt > -Infinity) {
+      const t = Math.max(0, (now - this.lossEpochAt) / 1000)
+      const betaDrop = this.reliableTransport ? 0.3 : 0.2
+      const k = Math.cbrt((this.wMax * betaDrop) / 0.4)
+      const wCubic = 0.4 * Math.pow(t - k, 3) + this.wMax
+      const renoInc = 1 / Math.max(1, Math.floor(this.cwnd))
+      const cubicInc = wCubic > this.cwnd ? Math.min(0.5, (wCubic - this.cwnd) / Math.max(1, this.cwnd)) : renoInc
+      this.cwnd = Math.min(this.windowSize, this.cwnd + Math.max(cubicInc, renoInc))
     } else {
       this.cwnd = Math.min(this.windowSize, this.cwnd + 1 / Math.max(1, Math.floor(this.cwnd)))
     }
@@ -744,20 +856,41 @@ export class PeerArqSession {
   private pump(streamId: number, tx: TxStream): void {
     if (this.closed) return
     const effectiveWindow = Math.min(this.windowSize, Math.max(1, Math.floor(this.cwnd)))
+    const pacingRtt = this.minRttMs ?? this.srttMs
+    const shouldPace = this.pacing && pacingRtt !== null && pacingRtt >= 5 && effectiveWindow >= 16
+    if (shouldPace && tx.pacingTimer !== null) return
+    const pacingGain = this.cwnd < this.ssthresh ? 1.25 : 1.05
+    const framesPerMs = shouldPace ? (effectiveWindow * pacingGain) / Math.max(5, pacingRtt as number) : Infinity
+    const sliceMs = 2
+    const maxCatchupMs = 4
     while (tx.inflight.size < effectiveWindow && tx.nextSeq - tx.cumulative < effectiveWindow && tx.queue.length > 0) {
+      const now = this.clock.now()
+      if (shouldPace) {
+        if (tx.nextPaceAt < now - maxCatchupMs) tx.nextPaceAt = now
+        if (tx.nextPaceAt > now + sliceMs) {
+          const delayMs = Math.max(1, Math.min(20, Math.ceil(tx.nextPaceAt - now)))
+          tx.pacingTimer = this.clock.setTimeout(() => {
+            if (this.closed || this.txStreams.get(streamId) !== tx) return
+            tx.pacingTimer = null
+            this.pump(streamId, tx)
+          }, delayMs)
+          return
+        }
+      }
       const queued = tx.queue.shift() as QueuedFragment
       const seq = tx.nextSeq++
       const subheader = Buffer.alloc(STREAM_HEADER_BYTES)
       subheader[0] = queued.fin ? STREAM_FLAG_FIN : 0
       subheader.writeUInt32BE(seq, 1)
-      const now = this.clock.now()
       const frag: TxFragment = {
         seq,
         payload: Buffer.concat([subheader, queued.data]),
         waiters: queued.waiters,
         finWaiter: queued.finWaiter,
         rto: this.effectiveInitialRto(),
-        sentAt: now,
+        firstSentAt: now,
+        lastSentAt: now,
+        txCount: 1,
         retransmitted: false,
         timer: null,
       }
@@ -774,6 +907,9 @@ export class PeerArqSession {
         this.armProgress(streamId, tx)
       }
       this.trySendFrame(PeerFrameType.DATA, streamId, frag.payload, this.currentAck(streamId))
+      if (shouldPace) {
+        tx.nextPaceAt += 1 / framesPerMs
+      }
     }
   }
 
@@ -800,12 +936,28 @@ export class PeerArqSession {
         return
       }
     }
-    if (this.minWindow < this.windowSize && now - this.lastLossAt >= this.effectiveInitialRto()) {
-      this.ssthresh = Math.max(this.minWindow, Math.floor(this.cwnd / 2))
-      this.cwnd = this.ssthresh
+    const episodeWindow = this.effectiveInitialRto()
+    if (now - this.lastLossAt >= episodeWindow) {
+      if (this.srttMs === null) {
+        this.consecutiveRtoEpisodes += 1
+        if (this.consecutiveRtoEpisodes >= 2) {
+          this.rtoBackoffFactor = Math.min(Math.max(1, this.rtoMaxMs / this.rtoMs), this.rtoBackoffFactor * 2)
+        }
+      }
+      if (this.minWindow < this.windowSize) {
+        this.prevCwndBeforeLoss = this.cwnd
+        this.prevSsthreshBeforeLoss = this.ssthresh
+        this.lastLossRtoOnly = true
+        this.wMax = this.cwnd
+        this.lossEpochAt = now
+        this.ssthresh = Math.max(this.minWindow, Math.floor(this.cwnd / 2))
+        this.cwnd = this.ssthresh
+      }
       this.lastLossAt = now
     }
     frag.retransmitted = true
+    frag.txCount += 1
+    frag.lastSentAt = now
     frag.rto = Math.min(frag.rto * 2, this.rtoMaxMs)
     frag.timer = this.clock.setTimeout(() => this.onRto(streamId, seq), frag.rto)
     this.trySendFrame(PeerFrameType.DATA, streamId, frag.payload, this.currentAck(streamId))
@@ -918,10 +1070,19 @@ export class PeerArqSession {
   }
 
   private sendSack(streamId: number, rx: RxStream): void {
-    const bitmap = Buffer.alloc(SACK_BITMAP_BYTES)
+    let maxDelta = 0
     for (const [seq, fragment] of rx.buffered) {
       const delta = seq - rx.expected
-      if (!fragment.fin && delta > 0 && delta < SACK_BITMAP_BITS) bitmap[delta >> 3] |= 1 << (delta & 7)
+      if (!fragment.fin && delta > maxDelta && delta < SACK_BITMAP_MAX_BITS) maxDelta = delta
+    }
+    const bitmapBytes =
+      maxDelta < 64
+        ? SACK_BITMAP_MIN_BYTES
+        : Math.min(SACK_BITMAP_MAX_BYTES, ((maxDelta >> 3) + 8) & ~7)
+    const bitmap = Buffer.alloc(bitmapBytes)
+    for (const [seq, fragment] of rx.buffered) {
+      const delta = seq - rx.expected
+      if (!fragment.fin && delta > 0 && delta < SACK_BITMAP_MAX_BITS) bitmap[delta >> 3] |= 1 << (delta & 7)
     }
     this.trySendFrame(PeerFrameType.SACK, streamId, bitmap, rx.expected)
   }
@@ -932,9 +1093,62 @@ export class PeerArqSession {
     this.applyCumulative(streamId, ack)
     if (!ArrayBuffer.isView(payload) || ack < 0) return
     const view = asBufferView(payload)
-    for (let bit = 0; bit < SACK_BITMAP_BITS; bit++) {
-      const byte = view[bit >> 3] ?? 0
-      if ((byte & (1 << (bit & 7))) !== 0) this.settleFragment(streamId, ack + bit)
+    const maxBytes = Math.min(view.byteLength, SACK_BITMAP_MAX_BYTES)
+    for (let byteIdx = 0; byteIdx < maxBytes; byteIdx++) {
+      const byte = view[byteIdx]
+      if (byte === 0) continue
+      const baseSeq = ack + (byteIdx << 3)
+      for (let subBit = 0; subBit < 8; subBit++) {
+        if ((byte & (1 << subBit)) !== 0) {
+          const sackedSeq = baseSeq + subBit
+          if (tx && sackedSeq > tx.highestSacked) tx.highestSacked = sackedSeq
+          this.settleFragment(streamId, sackedSeq)
+        }
+      }
+    }
+    const dupThresh = this.reliableTransport ? 1 : 3
+    if (tx && this.txStreams.get(streamId) === tx && tx.highestSacked >= dupThresh && tx.inflight.size > 0) {
+      let inflightUpToHighest = 0
+      for (const seq of tx.inflight.keys()) {
+        if (seq > tx.highestSacked) break
+        inflightUpToHighest += 1
+      }
+      if (inflightUpToHighest > 0) {
+        const now = this.clock.now()
+        const fastCooldownMs = Math.max(20, (this.srttMs ?? this.rtoMs) * 0.75)
+        let idx = 0
+        let fastSent = 0
+        for (const [seq, frag] of tx.inflight) {
+          if (seq > tx.highestSacked) break
+          const unackedAbove = inflightUpToHighest - 1 - idx
+          const sackedAbove = tx.highestSacked - seq - unackedAbove
+          idx += 1
+          if (sackedAbove < dupThresh) break
+          if (frag.txCount > 1 && now - frag.lastSentAt < fastCooldownMs) continue
+          this.clock.clearTimeout(frag.timer)
+          frag.retransmitted = true
+          frag.txCount += 1
+          frag.lastSentAt = now
+          frag.rto = this.effectiveInitialRto()
+          frag.timer = this.clock.setTimeout(() => this.onRto(streamId, seq), frag.rto)
+          this.trySendFrame(PeerFrameType.DATA, streamId, frag.payload, this.currentAck(streamId))
+          fastSent += 1
+          if (fastSent >= 8) break
+        }
+        if (
+          fastSent > 0 &&
+          this.minWindow < this.windowSize &&
+          now - this.lastLossAt >= Math.max(20, this.srttMs ?? this.rtoMs)
+        ) {
+          this.wMax = this.cwnd
+          this.lossEpochAt = now
+          this.lastLossRtoOnly = false
+          const beta = this.reliableTransport ? 0.7 : 0.8
+          this.ssthresh = Math.max(this.minWindow, Math.floor(this.cwnd * beta))
+          this.cwnd = this.ssthresh
+          this.lastLossAt = now
+        }
+      }
     }
     if (
       tx &&
@@ -960,6 +1174,7 @@ export class PeerArqSession {
     const now = this.clock.now()
     tx.lastAckOrSackAt = now
     tx.stallReported = false
+    if (ack - 1 > tx.highestSacked) tx.highestSacked = ack - 1
     if (ack > tx.cumulative) {
       tx.cumulative = ack
       tx.lastProgressAt = now
@@ -968,7 +1183,7 @@ export class PeerArqSession {
     for (const [seq, frag] of tx.inflight) {
       if (seq < ack) {
         this.clock.clearTimeout(frag.timer)
-        this.onCleanAck(frag, now)
+        this.onFragmentAcked(frag, now)
         tx.inflight.delete(seq)
         this.settle(tx, frag)
       }
@@ -990,7 +1205,7 @@ export class PeerArqSession {
     const frag = tx?.inflight.get(seq)
     if (!tx || !frag || frag.finWaiter) return
     this.clock.clearTimeout(frag.timer)
-    this.onCleanAck(frag, this.clock.now())
+    this.onFragmentAcked(frag, this.clock.now())
     tx.inflight.delete(seq)
     this.settle(tx, frag)
     this.pump(streamId, tx)
@@ -1017,6 +1232,8 @@ export class PeerArqSession {
   private teardownTx(streamId: number, tx: TxStream | undefined, error: Error): void {
     if (!tx) return
     this.clock.clearTimeout(tx.progressTimer)
+    this.clock.clearTimeout(tx.pacingTimer)
+    tx.pacingTimer = null
     for (const frag of tx.inflight.values()) this.clock.clearTimeout(frag.timer)
     for (const frag of tx.inflight.values()) {
       for (const waiter of frag.waiters) waiter.reject(error)

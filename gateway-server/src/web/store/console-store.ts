@@ -411,13 +411,13 @@ export const DEFAULT_WEB_ADVANCED_TUNING: AdvancedTuningSettings = {
     maxSseStreamsPerUser: 5,
   },
   peer: {
-    p2pWindowMax: 160,
-    p2pWindowInitial: 32,
-    p2pWindowMin: 16,
-    lanWindowMax: 160,
-    relayWindowMax: 384,
-    relayWindowInitial: 160,
-    sackCoalesceFrames: 6,
+    p2pWindowMax: 512,
+    p2pWindowInitial: 64,
+    p2pWindowMin: 32,
+    lanWindowMax: 512,
+    relayWindowMax: 1024,
+    relayWindowInitial: 256,
+    sackCoalesceFrames: 8,
     directStallSuspectMs: 3500,
     relayHoldBaseMs: 30000,
     relayHoldMaxMs: 300000,
@@ -451,13 +451,13 @@ export const GATEWAY_TUNING_SPECS: ReadonlyArray<TuningFieldSpec<keyof GatewayTu
 ];
 
 export const PEER_WINDOW_SPECS: ReadonlyArray<TuningFieldSpec<keyof PeerTuningSettings>> = [
-  { key: 'lanWindowMax', min: 32, max: 384, defaultValue: 160, step: 16, labelKey: 'admin.adv.lanWindowMax.label', hintKey: 'admin.adv.lanWindowMax.hint' },
-  { key: 'p2pWindowMax', min: 16, max: 384, defaultValue: 160, step: 16, labelKey: 'admin.adv.p2pWindowMax.label', hintKey: 'admin.adv.p2pWindowMax.hint' },
-  { key: 'p2pWindowInitial', min: 8, max: 160, defaultValue: 32, step: 8, labelKey: 'admin.adv.p2pWindowInitial.label', hintKey: 'admin.adv.p2pWindowInitial.hint' },
-  { key: 'p2pWindowMin', min: 8, max: 64, defaultValue: 16, step: 4, labelKey: 'admin.adv.p2pWindowMin.label', hintKey: 'admin.adv.p2pWindowMin.hint' },
-  { key: 'relayWindowMax', min: 64, max: 384, defaultValue: 384, step: 16, labelKey: 'admin.adv.relayWindowMax.label', hintKey: 'admin.adv.relayWindowMax.hint' },
-  { key: 'relayWindowInitial', min: 32, max: 384, defaultValue: 160, step: 16, labelKey: 'admin.adv.relayWindowInitial.label', hintKey: 'admin.adv.relayWindowInitial.hint' },
-  { key: 'sackCoalesceFrames', min: 1, max: 16, defaultValue: 6, step: 1, labelKey: 'admin.adv.sackCoalesceFrames.label', hintKey: 'admin.adv.sackCoalesceFrames.hint' },
+  { key: 'lanWindowMax', min: 32, max: 2048, defaultValue: 512, step: 16, labelKey: 'admin.adv.lanWindowMax.label', hintKey: 'admin.adv.lanWindowMax.hint' },
+  { key: 'p2pWindowMax', min: 16, max: 2048, defaultValue: 512, step: 16, labelKey: 'admin.adv.p2pWindowMax.label', hintKey: 'admin.adv.p2pWindowMax.hint' },
+  { key: 'p2pWindowInitial', min: 8, max: 1024, defaultValue: 64, step: 8, labelKey: 'admin.adv.p2pWindowInitial.label', hintKey: 'admin.adv.p2pWindowInitial.hint' },
+  { key: 'p2pWindowMin', min: 8, max: 256, defaultValue: 32, step: 4, labelKey: 'admin.adv.p2pWindowMin.label', hintKey: 'admin.adv.p2pWindowMin.hint' },
+  { key: 'relayWindowMax', min: 64, max: 2048, defaultValue: 1024, step: 16, labelKey: 'admin.adv.relayWindowMax.label', hintKey: 'admin.adv.relayWindowMax.hint' },
+  { key: 'relayWindowInitial', min: 32, max: 2048, defaultValue: 256, step: 16, labelKey: 'admin.adv.relayWindowInitial.label', hintKey: 'admin.adv.relayWindowInitial.hint' },
+  { key: 'sackCoalesceFrames', min: 1, max: 32, defaultValue: 8, step: 1, labelKey: 'admin.adv.sackCoalesceFrames.label', hintKey: 'admin.adv.sackCoalesceFrames.hint' },
 ];
 
 export const PEER_SWITCH_SPECS: ReadonlyArray<TuningFieldSpec<keyof PeerTuningSettings>> = [
