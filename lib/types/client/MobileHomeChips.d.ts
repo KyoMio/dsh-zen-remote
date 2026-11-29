@@ -26,16 +26,19 @@ export interface ChipDef {
 export declare const CHIP_DEFS: readonly ChipDef[];
 interface HarvestedChip {
     id: string;
+    kind: 'panel' | 'footer';
     name: string;
     iconHtml: string;
     el: HTMLElement;
 }
+export declare function scanPanelListFrom(nav: Element | null): HarvestedChip[];
 export declare function scanHarvestFrom(container: Element | null): HarvestedChip[];
 /** Full props for the chip row. */
 export interface MobileHomeChipsProps {
     t: Translate<MobileNavKey>;
     sessionId: string | undefined;
     downloadSessionLog: (id: string) => void;
+    onOpenPanel?: (start: () => void) => void;
     onCustomize: () => void;
 }
 /**
@@ -51,7 +54,7 @@ export interface MobileHomeChipsProps {
  * {@link useHarvestedChips} and appended after the hand-registered ones —
  * "装了新插件、chips 行零代码长出对应入口".
  */
-export declare function MobileHomeChips({ t, sessionId, downloadSessionLog, onCustomize }: MobileHomeChipsProps): import("react").JSX.Element;
+export declare function MobileHomeChips({ t, sessionId, downloadSessionLog, onOpenPanel, onCustomize }: MobileHomeChipsProps): import("react").JSX.Element;
 /**
  * Customize-sheet body (S5, existence filter added 2026-08-17 real-device
  * follow-up): one toggle row per chip whose target actually exists —

@@ -69,10 +69,12 @@ function useDetectedIds(): ReadonlySet<string> {
   return detected
 }
 
+const PANEL_LIST_SELECTOR = 'nav[class$="_panelList"]'
 const FOOTER_ACTION_SLOT_SELECTOR = '[data-slot="sidebar.footer.action"]'
 
 interface HarvestedChip {
   id: string
+  kind: 'panel' | 'footer'
   name: string
   iconHtml: string
   el: HTMLElement
@@ -97,8 +99,8 @@ function cloneIconHtml(svg: SVGElement): string {
   return wrap.innerHTML
 }
 
-function hasDialogAncestor(el: HTMLElement, boundary: HTMLElement): boolean {
-  let node: HTMLElement | null = el
+function hasDialogAncestor(el: HTMLElement, boundary: Element): boolean {
+  let node: Element | null = el
   while (node !== null) {
     if (node.getAttribute('role') === 'dialog' || node.getAttribute('aria-modal') === 'true') return true
     if (getComputedStyle(node).position === 'fixed') return true
@@ -161,6 +163,33 @@ function unwrapSlotItems(container: Element): HTMLElement[] {
   return roots
 }
 
+function harvestPanelName(el: HTMLElement): string {
+  const title = el.querySelector('[class$="_panelTitle"]')?.textContent?.trim() ?? ''
+  if (title !== '') return title
+  const label = (el.getAttribute('aria-label') ?? '').trim()
+  if (label !== '') return label
+  return harvestName(el)
+}
+
+export function scanPanelListFrom(nav: Element | null): HarvestedChip[] {
+  if (nav === null) return []
+  const result: HarvestedChip[] = []
+  const seen = new Set<string>()
+  for (const el of nav.querySelectorAll<HTMLElement>('button[class$="_panelRow"]')) {
+    if (el.hasAttribute('data-mobile-nav') || el.querySelector('[data-mobile-nav]') !== null) continue
+    if (el.getAttribute('aria-haspopup') === 'menu' || el.closest('[class$="_moreAnchor"]') !== null) continue
+    if (hasDialogAncestor(el, nav)) continue
+    const name = harvestPanelName(el)
+    if (name === '') continue
+    const id = `panel:${name}`
+    if (seen.has(id)) continue
+    seen.add(id)
+    const svg = el.querySelector('svg')
+    result.push({ id, kind: 'panel', name, iconHtml: svg === null ? '' : cloneIconHtml(svg), el })
+  }
+  return result
+}
+
 export function scanHarvestFrom(container: Element | null): HarvestedChip[] {
   if (container === null) return []
   const result: HarvestedChip[] = []
@@ -173,13 +202,16 @@ export function scanHarvestFrom(container: Element | null): HarvestedChip[] {
     const name = harvestName(el)
     if (name === '') continue
     const svg = el.querySelector('svg')
-    result.push({ id: `harvest:${name}`, name, iconHtml: svg === null ? '' : cloneIconHtml(svg), el })
+    result.push({ id: `harvest:${name}`, kind: 'footer', name, iconHtml: svg === null ? '' : cloneIconHtml(svg), el })
   }
   return result
 }
 
 function scanHarvest(): HarvestedChip[] {
-  return scanHarvestFrom(document.querySelector(FOOTER_ACTION_SLOT_SELECTOR))
+  return [
+    ...scanPanelListFrom(document.querySelector(PANEL_LIST_SELECTOR)),
+    ...scanHarvestFrom(document.querySelector(FOOTER_ACTION_SLOT_SELECTOR)),
+  ]
 }
 
 /**
@@ -191,13 +223,31 @@ function scanHarvest(): HarvestedChip[] {
  * (is a KNOWN selector present vs. what's UNKNOWN in the slot) and this
  * keeps each hook's diff small and easy to reason about on its own.
  */
+function sameHarvested(a: readonly HarvestedChip[], b: readonly HarvestedChip[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((x, i) => {
+      const other = b[i]
+      return other !== undefined && x.id === other.id && x.el === other.el && x.iconHtml === other.iconHtml
+    })
+  )
+}
+
 function useHarvestedChips(): readonly HarvestedChip[] {
   const [harvested, setHarvested] = useState<readonly HarvestedChip[]>(() => [])
   useEffect(() => {
-    const sync = (): void => setHarvested(scanHarvest())
+    const sync = (): void => {
+      const next = scanHarvest()
+      setHarvested((prev) => (sameHarvested(prev, next) ? prev : next))
+    }
     sync()
     const observer = new MutationObserver(sync)
-    observer.observe(document.body, { childList: true, subtree: true })
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['aria-label'],
+    })
     return () => observer.disconnect()
   }, [])
   return harvested
@@ -221,6 +271,7 @@ export interface MobileHomeChipsProps {
   t: Translate<MobileNavKey>
   sessionId: string | undefined
   downloadSessionLog: (id: string) => void
+  onOpenPanel?: (start: () => void) => void
   onCustomize: () => void
 }
 
@@ -237,7 +288,7 @@ export interface MobileHomeChipsProps {
  * {@link useHarvestedChips} and appended after the hand-registered ones —
  * "装了新插件、chips 行零代码长出对应入口".
  */
-export function MobileHomeChips({ t, sessionId, downloadSessionLog, onCustomize }: MobileHomeChipsProps) {
+export function MobileHomeChips({ t, sessionId, downloadSessionLog, onOpenPanel, onCustomize }: MobileHomeChipsProps) {
   const detected = useDetectedIds()
   const harvested = useHarvestedChips()
   const prefs = useChipsPrefs()
@@ -246,8 +297,17 @@ export function MobileHomeChips({ t, sessionId, downloadSessionLog, onCustomize 
     return def.id === 'sessionLog' ? sessionId !== undefined : detected.has(def.id)
   })
   const visibleHarvested = harvested.filter((h) => isChipEnabled(prefs, h.id))
+  const visiblePanels = visibleHarvested.filter((h) => h.kind === 'panel')
+  const visibleFooter = visibleHarvested.filter((h) => h.kind === 'footer')
+  const openPanel = onOpenPanel ?? ((start: () => void) => start())
   return (
     <div data-mobile-nav="chip-row">
+      {visiblePanels.map((h) => (
+        <button key={h.id} type="button" data-mobile-nav="chip" onClick={() => openPanel(() => h.el.click())}>
+          <HarvestIcon html={h.iconHtml} />
+          <span>{h.name}</span>
+        </button>
+      ))}
       {visible.map((def) => (
         <button
           key={def.id}
@@ -259,7 +319,7 @@ export function MobileHomeChips({ t, sessionId, downloadSessionLog, onCustomize 
           <span>{t(def.label)}</span>
         </button>
       ))}
-      {visibleHarvested.map((h) => (
+      {visibleFooter.map((h) => (
         <button key={h.id} type="button" data-mobile-nav="chip" onClick={() => h.el.click()}>
           <HarvestIcon html={h.iconHtml} />
           <span>{h.name}</span>

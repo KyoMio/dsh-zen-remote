@@ -302,3 +302,206 @@ test('D23-a3 MobileAttachButton: findHostFileInput locates composer host file in
   cleanup?.()
 })
 
+test('MobileHomeChips: scanPanelListFrom harvests panel rows, excludes More/unpin/trailing, falls back to aria-label, and orders panel chips first', async (t) => {
+  const savedDoc = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  const savedGetCS = Object.getOwnPropertyDescriptor(globalThis, 'getComputedStyle')
+  const savedMo = Object.getOwnPropertyDescriptor(globalThis, 'MutationObserver')
+  t.after(() => {
+    if (savedDoc === undefined) delete globalThis.document
+    else Object.defineProperty(globalThis, 'document', savedDoc)
+    if (savedGetCS === undefined) delete globalThis.getComputedStyle
+    else Object.defineProperty(globalThis, 'getComputedStyle', savedGetCS)
+    if (savedMo === undefined) delete globalThis.MutationObserver
+    else Object.defineProperty(globalThis, 'MutationObserver', savedMo)
+  })
+
+  const matchesSelector = (el, sel) => {
+    const cls = el.attrs.class ?? ''
+    if (sel === 'button, a[href]') return el.tagName === 'BUTTON' || (el.tagName === 'A' && 'href' in el.attrs)
+    if (sel === 'button[class$="_panelRow"]') {
+      return el.tagName === 'BUTTON' && cls.split(/\s+/).some((c) => c.endsWith('_panelRow'))
+    }
+    if (sel === '[class$="_panelTitle"]') return cls.split(/\s+/).some((c) => c.endsWith('_panelTitle'))
+    if (sel === '[class$="_moreAnchor"]') return cls.split(/\s+/).some((c) => c.endsWith('_moreAnchor'))
+    if (sel === '[data-mobile-nav]') return 'data-mobile-nav' in el.attrs
+    if (sel === 'svg') return el.tagName === 'SVG'
+    return false
+  }
+
+  const makeEl = (tag, attrs = {}, text = '') => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      attrs: { ...attrs },
+      children: [],
+      textContent: text,
+      parentElement: null,
+      clicks: 0,
+      click() { this.clicks += 1 },
+      hasAttribute(k) { return k in this.attrs },
+      getAttribute(k) { return k in this.attrs ? this.attrs[k] : null },
+      removeAttribute(k) { delete this.attrs[k] },
+      appendChild(c) { c.parentElement = this; this.children.push(c); return c },
+      cloneNode() { return makeEl(this.tagName, this.attrs, this.textContent) },
+      matches(sel) { return matchesSelector(this, sel) },
+      closest(sel) {
+        let cur = this
+        while (cur !== null) {
+          if (matchesSelector(cur, sel)) return cur
+          cur = cur.parentElement
+        }
+        return null
+      },
+      querySelector(sel) {
+        for (const c of this.children) {
+          if (matchesSelector(c, sel)) return c
+          const nested = c.querySelector(sel)
+          if (nested) return nested
+        }
+        return null
+      },
+      querySelectorAll(sel) {
+        const out = []
+        const walk = (node) => {
+          for (const c of node.children) {
+            if (matchesSelector(c, sel)) out.push(c)
+            walk(c)
+          }
+        }
+        walk(this)
+        return out
+      },
+      get innerHTML() { return `<${this.tagName.toLowerCase()} />` },
+    }
+    return el
+  }
+
+  const nav = makeEl('nav', { class: 'SidebarRoot_panelList' })
+
+  const entry1 = makeEl('div', { class: 'SidebarRoot_panelEntry' })
+  const pluginsBtn = makeEl('button', { type: 'button', class: 'SidebarRoot_panelRow', 'aria-label': '插件' })
+  pluginsBtn.appendChild(makeEl('svg'))
+  pluginsBtn.appendChild(makeEl('span', { class: 'SidebarRoot_panelTitle' }, '插件'))
+  const unpinBtn = makeEl('button', { type: 'button', class: 'SidebarRoot_panelUnpin', 'aria-label': 'Unpin' })
+  entry1.appendChild(pluginsBtn)
+  entry1.appendChild(unpinBtn)
+  nav.appendChild(entry1)
+
+  const entry2 = makeEl('div', { class: 'SidebarRoot_panelEntry' })
+  const autoBtn = makeEl('button', { type: 'button', class: 'SidebarRoot_panelRow', 'aria-label': '自动化任务' })
+  autoBtn.appendChild(makeEl('svg'))
+  autoBtn.appendChild(makeEl('span', { class: 'SidebarRoot_panelTitle' }, '自动化任务'))
+  autoBtn.appendChild(makeEl('span', { class: 'SidebarRoot_panelTrailing' }, '3'))
+  entry2.appendChild(autoBtn)
+  nav.appendChild(entry2)
+
+  // Collapsed rail entry: _panelTitle absent, falls back to aria-label.
+  const entry3 = makeEl('div', { class: 'SidebarRoot_panelEntry' })
+  const marketBtn = makeEl('button', { type: 'button', class: 'SidebarRoot_panelRow', 'aria-label': '插件市场' })
+  marketBtn.appendChild(makeEl('svg'))
+  entry3.appendChild(marketBtn)
+  nav.appendChild(entry3)
+
+  // More menu anchor and bare aria-haspopup="menu" button must both be skipped.
+  const moreAnchor = makeEl('div', { class: 'SidebarRoot_moreAnchor' })
+  moreAnchor.appendChild(makeEl('button', { type: 'button', class: 'SidebarRoot_panelRow', 'aria-label': '更多', 'aria-haspopup': 'menu' }))
+  nav.appendChild(moreAnchor)
+  nav.appendChild(makeEl('button', { type: 'button', class: 'SidebarRoot_panelRow', 'aria-label': 'More', 'aria-haspopup': 'menu' }))
+
+  const footerSlot = makeEl('div', { 'data-slot': 'sidebar.footer.action' })
+  const footerBtn = makeEl('button', {}, 'Schedules')
+  footerBtn.appendChild(makeEl('svg'))
+  footerSlot.appendChild(footerBtn)
+
+  globalThis.getComputedStyle = () => ({ position: 'static' })
+  globalThis.MutationObserver = class {
+    observe() {}
+    disconnect() {}
+  }
+  globalThis.document = {
+    body: makeEl('body'),
+    createElement: (tag) => makeEl(tag),
+    querySelector(sel) {
+      if (sel === 'nav[class$="_panelList"]') return nav
+      if (sel === '[data-slot="sidebar.footer.action"]') return footerSlot
+      return null
+    },
+  }
+
+  let harvestedState = []
+  const effects = []
+  const jsxNodes = []
+  const recordJsx = (type, props) => {
+    const node = { type, props }
+    jsxNodes.push(node)
+    return node
+  }
+  const stubs = {
+    react: {
+      useEffect(fn) { effects.push(fn) },
+      useSyncExternalStore(_sub, getSnap) { return getSnap() },
+      useState(init) {
+        const val = typeof init === 'function' ? init() : init
+        // Distinguish detected (Set) vs harvested (Array) state cleanly.
+        if (Array.isArray(val)) {
+          return [harvestedState, (updater) => {
+            harvestedState = typeof updater === 'function' ? updater(harvestedState) : updater
+          }]
+        }
+        return [val, () => {}]
+      },
+    },
+    'react/jsx-runtime': { jsx: recordJsx, jsxs: recordJsx, Fragment: Symbol('Fragment') },
+    '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
+  }
+
+  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
+  const patched = bundle.replace(
+    '__modules["client/index.js"](__localRequire, module, module.exports);',
+    'return __localRequire("./client/MobileHomeChips.js");',
+  )
+  let chipsMod
+  new Function('window', patched)({
+    __ModuleLoader__: {
+      load(reg) {
+        chipsMod = reg.factory((id) => stubs[id] ?? {})
+      },
+    },
+  })
+
+  const panels = chipsMod.scanPanelListFrom(nav)
+  assert.deepEqual(panels.map((p) => p.name), ['插件', '自动化任务', '插件市场'])
+  assert.deepEqual(panels.map((p) => p.id), ['panel:插件', 'panel:自动化任务', 'panel:插件市场'])
+  assert.deepEqual(panels.map((p) => p.kind), ['panel', 'panel', 'panel'])
+  assert.deepEqual(panels.map((p) => p.el), [pluginsBtn, autoBtn, marketBtn])
+
+  // Render MobileHomeChips, run effects to populate harvested panels + footer, then re-render.
+  chipsMod.MobileHomeChips({ t: (k) => k, sessionId: undefined, downloadSessionLog() {}, onOpenPanel: (start) => start(), onCustomize() {} })
+  for (const fx of effects) fx()
+  jsxNodes.length = 0
+  let openedViaWrapper = 0
+  chipsMod.MobileHomeChips({
+    t: (k) => k,
+    sessionId: undefined,
+    downloadSessionLog() {},
+    onOpenPanel: (start) => { openedViaWrapper += 1; start() },
+    onCustomize() {},
+  })
+
+  const renderedChips = jsxNodes.filter((n) => n.type === 'button' && n.props['data-mobile-nav'] === 'chip')
+  const labels = renderedChips.map((btn) => {
+    const children = Array.isArray(btn.props.children) ? btn.props.children : [btn.props.children]
+    const span = children.find((c) => c && typeof c === 'object' && c.type === 'span')
+    return span?.props?.children
+  })
+  assert.deepEqual(labels, ['插件', '自动化任务', '插件市场', 'Schedules'])
+
+  renderedChips[0].props.onClick()
+  assert.equal(openedViaWrapper, 1)
+  assert.equal(pluginsBtn.clicks, 1)
+
+  const homeSource = readFileSync(join(ROOT, 'src', 'client', 'MobileHome.tsx'), 'utf8')
+  assert.match(homeSource, /onOpenPanel=\{enter\}/)
+  assert.match(homeSource, /data-mobile-nav="hero-back"[\s\S]*?GO_HOME_EVENT/)
+})
+
+

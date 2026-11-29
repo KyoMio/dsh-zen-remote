@@ -497,7 +497,7 @@ export function MobileHome({
           type="button"
           data-mobile-nav="hero-back"
           aria-label={t('backToList')}
-          onClick={() => actions.show('home')}
+          onClick={() => window.dispatchEvent(new CustomEvent(GO_HOME_EVENT))}
         >
           <IconChevronLeftOutlineRegular size={20} />
         </button>
@@ -537,6 +537,7 @@ export function MobileHome({
         t={t}
         sessionId={current}
         downloadSessionLog={(id) => downloadSessionLog(id as SessionId)}
+        onOpenPanel={enter}
         onCustomize={() => setSheet('chips')}
       />
 
