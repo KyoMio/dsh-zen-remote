@@ -55,7 +55,7 @@ export interface RelayPoolEntryView {
 /** Why an entry left the pool: the user removed it, a handshake proved it
  * a stale duplicate of another entry pointing at the same server — or it
  * was a peer-network virtual mount the engine unmounted (PG-8). */
-export type RelayPoolRemovalReason = 'unpair' | 'dedupe' | 'virtual';
+export type RelayPoolRemovalReason = 'unpair' | 'dedupe' | 'virtual' | 'virtual-offline';
 export interface RelayPoolOptions {
     stateFile: string;
     legacySource?: () => {
@@ -127,7 +127,9 @@ export interface RelayPool {
         serverName: string;
         fetchImpl: typeof fetch;
     }): RelayPoolEntryView;
-    unmountVirtual(entryId: string): boolean;
+    unmountVirtual(entryId: string, options?: {
+        transient?: boolean;
+    }): boolean;
     updateVirtualName(entryId: string, serverName: string): boolean;
     isVirtual(entryId: string): boolean;
     /** One entry's immediate reconnect, or every `offline` client's. Answers

@@ -733,6 +733,11 @@ export interface InstallInterceptOptions {
   prewarm?: SessionPrewarmOptions | false
 }
 
+export interface PoolEventDetail {
+  transientOfflineServerId?: string
+  removedServerId?: string
+}
+
 export interface InterceptHandle {
   uninstall(): void
   diagnostics(): InterceptDiagnostics
@@ -744,7 +749,7 @@ export interface InterceptHandle {
    * waiting for the next frame or the 1s fallback poll. */
   currentSessionChanged(): void
   nudgeSummarySync(ids: readonly string[]): void
-  notePoolEvent(): void
+  notePoolEvent(detail?: PoolEventDetail): void
   /** P55-2: resolve which remote session (serverId + real sessionId) should
    * serve a path-only `/api/file?path=...` request, or `undefined` when the
    * local route should handle it. Read by the fetch-route wrap (its media
@@ -2171,6 +2176,7 @@ interface PoolGlobalSlot {
   annotation: MergerAnnotation
   reopenDelayMs: number
   removed: boolean
+  pausedOffline: boolean
   inventory: SessionInventorySlot | undefined
 }
 
@@ -2190,6 +2196,7 @@ interface MergedGlobalStreamMultiDeps {
   summarySync: SessionSummarySync
   createSessionInventorySlot?: (serverId?: string) => SessionInventorySlot
   watchPool(fn: () => void): () => void
+  isServerTransientOffline?: (serverId: string) => boolean
   workspaceEpochs?: Map<string, number>
   onRemoteFrame?: (serverId: string, endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
   lang?: InterceptLang | (() => InterceptLang) | undefined
@@ -2249,11 +2256,20 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
   const orderedRemoteParts = (): { slot: PoolGlobalSlot; remote: RemoteWorkspaceContribution }[] => {
     const out: { slot: PoolGlobalSlot; remote: RemoteWorkspaceContribution }[] = []
     if (!isWorkspace) return out
+    const included = new Set<string>()
     for (const entry of pool.entries()) {
       if (entry.serverId === undefined) continue
       const slot = slots.get(entry.serverId)
       const merger = slot !== undefined ? workspaceMergerOf(slot) : undefined
       if (slot === undefined || merger === undefined) continue
+      included.add(entry.serverId)
+      out.push({ slot, remote: merger.parts().remote })
+    }
+    for (const slot of slots.values()) {
+      if (!slot.pausedOffline || included.has(slot.serverId)) continue
+      const merger = workspaceMergerOf(slot)
+      if (merger === undefined) continue
+      included.add(slot.serverId)
       out.push({ slot, remote: merger.parts().remote })
     }
     return out
@@ -2365,10 +2381,40 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     }
   }
 
+  const pauseSlotOffline = (slot: PoolGlobalSlot): void => {
+    if (slot.pausedOffline) return
+    slot.pausedOffline = true
+    slot.offState()
+    slot.offState = () => {}
+    slot.controller?.abort()
+    applySlotAnnotation(slot, 'offline')
+    slot.merger.onRemoteDown()
+  }
+  const subscribeSlotState = (slot: PoolGlobalSlot): void => {
+    slot.offState = slot.client.subscribe((state) => {
+      try {
+        scanSlots()
+        if (slot.pausedOffline) return
+        if (state === 'unpaired' || state === 'revoked') {
+          applySlotAnnotation(slot, annotationOf(slot.client))
+          slot.merger.onRemoteDown()
+          slot.controller?.abort()
+          return
+        }
+        applySlotAnnotation(slot, annotationOf(slot.client))
+        if (state === 'online') refreshViewNames()
+      } catch (error) {
+        log?.('client multi merge slot state handler failed on %s: %s', slot.serverId, messageOf(error))
+      } finally {
+        flushWaiters()
+      }
+    })
+  }
+
   const pumpSlot = async (slot: PoolGlobalSlot): Promise<void> => {
     try {
       while (alive && !slot.removed) {
-        if (slot.client.state !== 'online') {
+        if (slot.pausedOffline || slot.client.state !== 'online') {
           await waitAny()
           continue
         }
@@ -2378,7 +2424,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
           const stream = slot.client.openStream(namespace, method, {}, controller.signal)
           let served = false
           for await (const frame of stream) {
-            if (!alive || slot.removed || controller.signal.aborted) break
+            if (!alive || slot.removed || slot.pausedOffline || controller.signal.aborted) break
             if (!served) {
               served = true
               slot.reopenDelayMs = REMOTE_REOPEN_FIRST_MS
@@ -2397,7 +2443,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
             ensureSessionPoll()
           }
         } catch (error) {
-          if (alive && !slot.removed && !controller.signal.aborted && signal?.aborted !== true) {
+          if (alive && !slot.removed && !slot.pausedOffline && !controller.signal.aborted && signal?.aborted !== true) {
             recordFailure(endpoint, error instanceof RelayError ? error.code : 'internal')
           }
         } finally {
@@ -2405,7 +2451,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
         }
         if (!alive || slot.removed) return
         slot.merger.onRemoteDown()
-        if (slot.client.state === 'online') {
+        if (!slot.pausedOffline && slot.client.state === 'online') {
           await waitReopen(clock, waitAny, slot.reopenDelayMs)
           slot.reopenDelayMs = Math.min(slot.reopenDelayMs * 2, REMOTE_REOPEN_MAX_MS)
           continue
@@ -2425,7 +2471,20 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
       seen.add(serverId)
       const existing = slots.get(serverId)
       if (existing !== undefined) {
-        if (existing.viewName !== entry.displayName) refreshOneViewName(existing, entry.displayName)
+        if (existing.pausedOffline || existing.client !== entry.client) {
+          existing.offState()
+          existing.controller?.abort()
+          existing.client = entry.client
+          existing.entryId = entry.entryId
+          existing.pausedOffline = false
+          existing.reopenDelayMs = REMOTE_REOPEN_FIRST_MS
+          subscribeSlotState(existing)
+          applySlotAnnotation(existing, annotationOf(existing.client))
+          if (existing.viewName !== entry.displayName) refreshOneViewName(existing, entry.displayName)
+          flushWaiters()
+        } else if (existing.viewName !== entry.displayName) {
+          refreshOneViewName(existing, entry.displayName)
+        }
         continue
       }
       const inventory = isWorkspace && deps.createSessionInventorySlot !== undefined
@@ -2454,26 +2513,11 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
         annotation: annotationOf(entry.client),
         reopenDelayMs: REMOTE_REOPEN_FIRST_MS,
         removed: false,
+        pausedOffline: false,
         inventory,
       }
       merger.setStatus(slot.annotation)
-      slot.offState = slot.client.subscribe((state) => {
-        try {
-          scanSlots()
-          if (state === 'unpaired' || state === 'revoked') {
-            applySlotAnnotation(slot, annotationOf(slot.client))
-            slot.merger.onRemoteDown()
-            slot.controller?.abort()
-            return
-          }
-          applySlotAnnotation(slot, annotationOf(slot.client))
-          if (state === 'online') refreshViewNames()
-        } catch (error) {
-          log?.('client multi merge slot state handler failed on %s: %s', serverId, messageOf(error))
-        } finally {
-          flushWaiters()
-        }
-      })
+      subscribeSlotState(slot)
       slots.set(serverId, slot)
       if (localBaselineFrame !== undefined) {
         for (const out of slot.merger.onLocal(localBaselineFrame)) void out
@@ -2481,7 +2525,10 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
       void pumpSlot(slot)
     }
     for (const [serverId, slot] of [...slots]) {
-      if (!seen.has(serverId)) removeSlot(serverId, slot)
+      if (!seen.has(serverId)) {
+        if (deps.isServerTransientOffline?.(serverId) === true) pauseSlotOffline(slot)
+        else removeSlot(serverId, slot)
+      }
     }
   }
 
@@ -2941,6 +2988,7 @@ interface MergedEventsStreamMultiDeps {
   summarySync: SessionSummarySync
   getRemoteDefault: (serverId: string) => unknown
   watchPool(fn: () => void): () => void
+  isServerTransientOffline?: (serverId: string) => boolean
   onServerSessionsRemoved?: (fn: (serverId: string, virtualIds: readonly string[]) => void) => () => void
   rememberSession?: (virtualId: string) => void
   onSessionStatus?: (serverId: string, sessionId: string, running: boolean) => void
@@ -3309,11 +3357,15 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       seen.add(serverId)
       const existing = slots.get(serverId)
       if (existing !== undefined) {
-        if (existing.displayName !== entry.displayName) {
-          existing.displayName = entry.displayName
-          noteSlotIdentity(existing)
+        if (existing.client !== entry.client) {
+          retireSlot(serverId, existing)
+        } else {
+          if (existing.displayName !== entry.displayName) {
+            existing.displayName = entry.displayName
+            noteSlotIdentity(existing)
+          }
+          continue
         }
-        continue
       }
       const slot: PoolEventSlot = {
         serverId,
@@ -3358,7 +3410,16 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     for (const [serverId, slot] of [...slots]) {
       if (!seen.has(serverId)) {
         retireSlot(serverId, slot)
-        retireServerSessions(serverId, [])
+        if (deps.isServerTransientOffline?.(serverId) === true) {
+          for (const [id, running] of [...latestLiveStatus]) {
+            if (fromVirtual(id)?.serverId === serverId && running) {
+              latestLiveStatus.set(id, false)
+              if (localOpened) channel.push({ type: 'emit', event: 'api-session/status', args: [id, false] })
+            }
+          }
+        } else {
+          retireServerSessions(serverId, [])
+        }
       }
     }
   }
@@ -3538,6 +3599,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   const createSessionInventorySlot = options.createSessionInventorySlot
   const poolListeners = new Set<() => void>()
   const workspaceEpochs = new Map<string, number>()
+  const transientOfflineServers = new Set<string>()
   const watchPool = (fn: () => void): (() => void) => {
     poolListeners.add(fn)
     return () => {
@@ -3889,6 +3951,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         })
         catalogWatched.set(entry.entryId, unsubscribe)
         if (entry.client.state === 'online' && entry.serverId !== undefined) {
+          historyCache?.markServerOnline(entry.serverId)
+          prewarmScheduler?.onServerOnline(entry.serverId)
           fetchServerCatalogFor({ serverId: entry.serverId, displayName: entry.displayName, client: entry.client })
         }
       }
@@ -3899,7 +3963,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           const oldServerId = entryServerIds.get(entryId)
           entryServerIds.delete(entryId)
           if (oldServerId !== undefined && !entries.some((candidate) => candidate.serverId === oldServerId)) {
-            purgeRemovedServer(oldServerId)
+            if (transientOfflineServers.has(oldServerId)) {
+              historyCache?.markServerOffline(oldServerId)
+              prewarmScheduler?.onServerOffline(oldServerId)
+            } else {
+              purgeRemovedServer(oldServerId)
+            }
           }
         }
       }
@@ -3998,7 +4067,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     const known = pool.entries().filter((entry) => entry.serverId !== undefined)
     if (known.length === 0) return { ok: false, code: 'remote-offline', message: c.notConnected }
     const target = known.find((entry) => entry.serverId === first)
-    if (target === undefined) return { ok: false, code: 'remote-mismatch', message: c.mismatch }
+    if (target === undefined) {
+      if (transientOfflineServers.has(first)) return { ok: false, code: 'remote-offline', message: c.notConnected }
+      return { ok: false, code: 'remote-mismatch', message: c.mismatch }
+    }
     if (CLIENT_METHOD_FIELDS[endpoint] === undefined) {
       return { ok: false, code: 'remote-unsupported', message: c.unsupported }
     }
@@ -4243,7 +4315,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
    */
   type ServeWait = 'online' | 'aborted' | 'revoked' | 'unpaired' | 'swapped'
 
-  function waitForOnline(client: RelayClient, signal: AbortSignal | undefined, serverId?: string): Promise<ServeWait> {
+  function waitForOnline(client: RelayClient | undefined, signal: AbortSignal | undefined, serverId?: string): Promise<ServeWait> {
     return new Promise<ServeWait>((resolve) => {
       if (signal?.aborted === true) {
         resolve('aborted')
@@ -4255,11 +4327,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           resolve('swapped')
           return
         }
-        if (current === client && client.state === 'online') {
+        if (client !== undefined && current === client && client.state === 'online') {
           resolve('online')
           return
         }
-        if (current === client && (client.state === 'revoked' || client.state === 'unpaired')) {
+        if (client !== undefined && current === client && (client.state === 'revoked' || client.state === 'unpaired')) {
           resolve(client.state)
           return
         }
@@ -4275,7 +4347,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           resolve(verdict)
         }
         const onAbort = (): void => settle('aborted')
-        if (current === client) {
+        if (current === client && client !== undefined) {
           off = client.subscribe((state) => {
             if (state === 'online') settle('online')
             else if (state === 'revoked' || state === 'unpaired') settle(state)
@@ -4286,6 +4358,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           if (now !== undefined && now !== client) settle('swapped')
         })
         signal?.addEventListener('abort', onAbort, { once: true })
+        return
+      }
+      if (client === undefined) {
+        resolve('unpaired')
         return
       }
       if (client.state === 'online') {
@@ -5314,6 +5390,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             summarySync,
             getRemoteDefault: remoteDefaultOf,
             watchPool,
+            isServerTransientOffline: (sid) => transientOfflineServers.has(sid),
             onServerSessionsRemoved: (fn) => {
               eventRemovalSinks.add(fn)
               return () => {
@@ -5426,6 +5503,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               summarySync,
               createSessionInventorySlot,
               watchPool,
+              isServerTransientOffline: (sid) => transientOfflineServers.has(sid),
               workspaceEpochs,
               lang: options.lang,
               onRemoteFrame: (sid, ep, frame) => {
@@ -5472,6 +5550,77 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     }
     const verdict = validate(endpoint, virtuals)
     if (!verdict.ok) {
+      const offlineFollowServerId = virtuals[0].serverId
+      if (
+        verdict.code === 'remote-offline' &&
+        endpoint === 'session/follow' &&
+        pool !== undefined &&
+        historyCache !== undefined &&
+        transientOfflineServers.has(offlineFollowServerId)
+      ) {
+        let offlineClone: unknown
+        let offlineAddress: SessionAddressInput | undefined
+        try {
+          offlineClone = structuredClone(args)
+          const fields = allClientFields(endpoint)
+          if (fields !== undefined) restoreRegisteredFields(fields, offlineClone)
+          offlineAddress =
+            isPlainObject(offlineClone) && isPlainObject(offlineClone.request)
+              ? (offlineClone.request.address as SessionAddressInput | undefined)
+              : undefined
+        } catch {
+          offlineAddress = undefined
+        }
+        const cached =
+          offlineAddress !== undefined && normalizeSessionAddress(offlineAddress) !== undefined
+            ? historyCache.getSnapshot(offlineFollowServerId, offlineAddress, { promoteToVisited: true })
+            : undefined
+        if (cached !== undefined) {
+          releaseUplink(uplink)
+          const wantsAssistantStream =
+            isPlainObject(offlineClone) && isPlainObject(offlineClone.request) && offlineClone.request.assistantStream === true
+          const cachedSnapYield = prepareSnapshotForYield(cached.snapshot, wantsAssistantStream)
+          clearClosed(virtuals)
+          if (isPlainObject(cachedSnapYield.header)) {
+            recordRemoteSessionCwd(offlineFollowServerId, cachedSnapYield.header.id, cachedSnapYield.header.cwd)
+          }
+          const claimed = virtuals[0]
+          rememberVirtualSessionId(toVirtual(claimed.serverId, claimed.id))
+          lastFollowedSession = { kind: 'remote', serverId: claimed.serverId, sessionId: claimed.id }
+          const token = Symbol()
+          activeRemoteFollows.set(token, { serverId: claimed.serverId, sessionId: claimed.id })
+          return (async function* () {
+            try {
+              yield rewriteFrame('session/follow', cachedSnapYield, offlineFollowServerId, remoteDefaultOf(offlineFollowServerId))
+              let serve = await waitForOnline(undefined, signal, offlineFollowServerId)
+              let currentClient: RelayClient | undefined = undefined
+              let reopenDelayMs = REMOTE_REOPEN_FIRST_MS
+              while (serve === 'swapped' || (serve === 'online' && currentClient === undefined)) {
+                const next = pool.getByServerId(offlineFollowServerId)?.client
+                if (next === undefined) {
+                  serve = await waitForOnline(undefined, signal, offlineFollowServerId)
+                  continue
+                }
+                currentClient = next
+                if (currentClient.state === 'online') {
+                  serve = await waitServeAgain(currentClient, signal, reopenDelayMs, offlineFollowServerId)
+                  reopenDelayMs = Math.min(reopenDelayMs * 2, REMOTE_REOPEN_MAX_MS)
+                } else {
+                  serve = await waitForOnline(currentClient, signal, offlineFollowServerId)
+                }
+              }
+              if (serve === 'aborted') return
+              if (serve !== 'online') {
+                recordFailure(endpoint, serve)
+                const c = copy()
+                throw new CodedStreamError(serve, serve === 'revoked' ? c.revoked : c.unpaired)
+              }
+            } finally {
+              activeRemoteFollows.delete(token)
+            }
+          })()
+        }
+      }
       releaseUplink(uplink)
       throwRecorded(endpoint, verdict.code, verdict.message)
     }
@@ -5580,6 +5729,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       knownVirtualSessionsByServer.clear()
       eventRemovalSinks.clear()
       entryServerIds.clear()
+      transientOfflineServers.clear()
       activeRemoteFollows.clear()
       lastFollowedSession = undefined
       prewarmScheduler?.dispose()
@@ -5620,7 +5770,26 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       const virtualIds = ids.filter((id) => typeof id === 'string' && id !== '' && isVirtual(id))
       if (virtualIds.length > 0) summarySync.noteForwardedSessionIds(virtualIds)
     },
-    notePoolEvent() {
+    notePoolEvent(detail?: PoolEventDetail) {
+      if (detail?.transientOfflineServerId !== undefined) {
+        const stillLive = pool?.entries().some((entry) => entry.serverId === detail.transientOfflineServerId) === true
+        if (!stillLive) transientOfflineServers.add(detail.transientOfflineServerId)
+      }
+      if (detail?.removedServerId !== undefined) {
+        transientOfflineServers.delete(detail.removedServerId)
+      }
+      if (pool !== undefined) {
+        for (const entry of pool.entries()) {
+          if (entry.serverId !== undefined) transientOfflineServers.delete(entry.serverId)
+        }
+      }
+      const wasPreviouslyTransient =
+        detail?.removedServerId !== undefined &&
+        pool?.entries().some((entry) => entry.serverId === detail.removedServerId) !== true &&
+        ![...entryServerIds.values()].includes(detail.removedServerId)
+      if (wasPreviouslyTransient && detail?.removedServerId !== undefined) {
+        purgeRemovedServer(detail.removedServerId)
+      }
       for (const listener of [...poolListeners]) listener()
     },
     resolveRemoteFileScope,

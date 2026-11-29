@@ -63,6 +63,8 @@ export interface RemoteStatusView {
      * without the field parses to the empty dict — the parts then fall back to
      * the top-level mirror. */
     servers: Readonly<Record<string, RemoteServerStatusView>>;
+    /** Whether this view comes from a peer-mode node (PG-8/PG-9). */
+    peerMode?: boolean;
     /** When this view was parsed off a GET body. */
     asOf: number;
 }
@@ -108,7 +110,7 @@ export declare function shouldStampBridgeForSession(view: RemoteStatusView | und
 export declare const BRIDGE_STAMP_PLUGIN = "dsh-better-sidebar";
 export declare const BRIDGE_STAMP_ATTRIBUTE = "data-zr-bridge-dsh-better-sidebar";
 /** The locale keys `describeRemoteStatus` needs. */
-export type RemoteStatusTextKey = 'remoteStatusOnline' | 'remoteStatusOffline' | 'remoteStatusMismatch' | 'remoteStatusRevoked' | 'remoteStatusUnpaired';
+export type RemoteStatusTextKey = 'remoteStatusOnline' | 'remoteStatusOffline' | 'remoteStatusMismatch' | 'remoteStatusRevoked' | 'remoteStatusUnpaired' | 'remoteStatusPeerOffline' | 'remoteStatusPeerRevoked' | 'remoteStatusPeerUnjoined';
 /** Minimal shape of the framework `t` seat over the plugin's namespace. */
 export type RemoteStatusFormatter = (key: RemoteStatusTextKey) => string;
 /** Default formatter: the plugin's Chinese dictionary. Components pass their
@@ -130,7 +132,7 @@ export declare function describeRemoteStatus(view: RemoteStatusView | undefined 
  * read. */
 sessionId?: string): RemoteStatusDescription;
 /** The locale keys `bannerText` needs. */
-export type RemoteBannerTextKey = 'remoteBannerOffline' | 'remoteBannerRevoked' | 'remoteBannerUnpaired' | 'remoteBannerClosedIdle' | 'remoteBannerClosedManual' | 'remoteBannerClosedClient';
+export type RemoteBannerTextKey = 'remoteBannerOffline' | 'remoteBannerRevoked' | 'remoteBannerUnpaired' | 'remoteBannerPeerOffline' | 'remoteBannerPeerRevoked' | 'remoteBannerPeerUnjoined' | 'remoteBannerClosedIdle' | 'remoteBannerClosedManual' | 'remoteBannerClosedClient';
 export type RemoteBannerFormatter = (key: RemoteBannerTextKey) => string;
 /**
  * The composer banner copy for one virtual session (T34): the session's

@@ -1717,10 +1717,16 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         }
         interceptHandle?.notePoolEvent()
       },
-      onServerRemoved: ({ entryId, reason }) => {
+      onServerRemoved: ({ entryId, serverId, reason }) => {
         poolRingStates.delete(entryId)
         ring.push('info', 'relay pool server removed (entry=%s reason=%s)', entryId, reason)
-        interceptHandle?.notePoolEvent()
+        if (reason === 'virtual-offline' && serverId !== undefined) {
+          interceptHandle?.notePoolEvent({ transientOfflineServerId: serverId })
+        } else if (serverId !== undefined) {
+          interceptHandle?.notePoolEvent({ removedServerId: serverId })
+        } else {
+          interceptHandle?.notePoolEvent()
+        }
       },
     })
     clientRelayPool = relayPool

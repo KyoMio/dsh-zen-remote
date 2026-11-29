@@ -73,6 +73,8 @@ export interface RemoteStatusView {
    * without the field parses to the empty dict — the parts then fall back to
    * the top-level mirror. */
   servers: Readonly<Record<string, RemoteServerStatusView>>
+  /** Whether this view comes from a peer-mode node (PG-8/PG-9). */
+  peerMode?: boolean
   /** When this view was parsed off a GET body. */
   asOf: number
 }
@@ -123,6 +125,7 @@ export function parseRemoteStatusBody(body: unknown, now: number): RemoteStatusV
     ...parseServerStatusEntry(record),
     closed,
     servers,
+    ...(record.peerMode === true ? { peerMode: true } : {}),
     asOf: now,
   }
 }
@@ -193,6 +196,9 @@ export type RemoteStatusTextKey =
   | 'remoteStatusMismatch'
   | 'remoteStatusRevoked'
   | 'remoteStatusUnpaired'
+  | 'remoteStatusPeerOffline'
+  | 'remoteStatusPeerRevoked'
+  | 'remoteStatusPeerUnjoined'
 
 /** Minimal shape of the framework `t` seat over the plugin's namespace. */
 export type RemoteStatusFormatter = (key: RemoteStatusTextKey) => string
@@ -222,16 +228,17 @@ export function describeRemoteStatus(
    * read. */
   sessionId?: string,
 ): RemoteStatusDescription {
+  const peer = view?.peerMode === true
   const status = resolveServerStatusView(view, sessionId)
-  if (status === undefined) return { state: 'offline', hoverText: t('remoteStatusOffline') }
-  if (status.state === 'revoked') return { state: 'revoked', hoverText: t('remoteStatusRevoked') }
-  if (status.state === 'unpaired') return { state: 'unpaired', hoverText: t('remoteStatusUnpaired') }
+  if (status === undefined) return { state: 'offline', hoverText: t(peer ? 'remoteStatusPeerOffline' : 'remoteStatusOffline') }
+  if (status.state === 'revoked') return { state: 'revoked', hoverText: t(peer ? 'remoteStatusPeerRevoked' : 'remoteStatusRevoked') }
+  if (status.state === 'unpaired') return { state: 'unpaired', hoverText: t(peer ? 'remoteStatusPeerUnjoined' : 'remoteStatusUnpaired') }
   if (status.state === 'online') {
     return status.versionMismatch
       ? { state: 'mismatch', hoverText: t('remoteStatusMismatch') }
       : { state: 'online', hoverText: t('remoteStatusOnline') }
   }
-  return { state: 'offline', hoverText: t('remoteStatusOffline') }
+  return { state: 'offline', hoverText: t(peer ? 'remoteStatusPeerOffline' : 'remoteStatusOffline') }
 }
 
 /** The locale keys `bannerText` needs. */
@@ -239,6 +246,9 @@ export type RemoteBannerTextKey =
   | 'remoteBannerOffline'
   | 'remoteBannerRevoked'
   | 'remoteBannerUnpaired'
+  | 'remoteBannerPeerOffline'
+  | 'remoteBannerPeerRevoked'
+  | 'remoteBannerPeerUnjoined'
   | 'remoteBannerClosedIdle'
   | 'remoteBannerClosedManual'
   | 'remoteBannerClosedClient'
@@ -271,13 +281,14 @@ export function bannerText(
   if (reason !== undefined) return t('remoteBannerClosedManual')
   // MS-6: the link-level line reads the SESSION'S OWN server, not the page's
   // first-entry mirror.
+  const peer = view?.peerMode === true
   const status = resolveServerStatusView(view, sessionId)
   if (status !== undefined) {
-    if (status.state === 'offline') return t('remoteBannerOffline')
+    if (status.state === 'offline') return t(peer ? 'remoteBannerPeerOffline' : 'remoteBannerOffline')
     // T41a-fix2: a revoked token / an unpaired client is not "reconnecting"
     // — the composer must not sit disabled on a promise no reconnect keeps.
-    if (status.state === 'revoked') return t('remoteBannerRevoked')
-    if (status.state === 'unpaired') return t('remoteBannerUnpaired')
+    if (status.state === 'revoked') return t(peer ? 'remoteBannerPeerRevoked' : 'remoteBannerRevoked')
+    if (status.state === 'unpaired') return t(peer ? 'remoteBannerPeerUnjoined' : 'remoteBannerUnpaired')
   }
   return undefined
 }

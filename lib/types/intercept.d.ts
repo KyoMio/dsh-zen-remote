@@ -339,6 +339,10 @@ export interface InstallInterceptOptions {
     historyCache?: SessionHistoryCache | SessionHistoryCacheOptions | false;
     prewarm?: SessionPrewarmOptions | false;
 }
+export interface PoolEventDetail {
+    transientOfflineServerId?: string;
+    removedServerId?: string;
+}
 export interface InterceptHandle {
     uninstall(): void;
     diagnostics(): InterceptDiagnostics;
@@ -353,7 +357,7 @@ export interface InterceptHandle {
      * waiting for the next frame or the 1s fallback poll. */
     currentSessionChanged(): void;
     nudgeSummarySync(ids: readonly string[]): void;
-    notePoolEvent(): void;
+    notePoolEvent(detail?: PoolEventDetail): void;
     /** P55-2: resolve which remote session (serverId + real sessionId) should
      * serve a path-only `/api/file?path=...` request, or `undefined` when the
      * local route should handle it. Read by the fetch-route wrap (its media

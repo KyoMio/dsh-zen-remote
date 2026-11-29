@@ -115,6 +115,10 @@ export interface PeerEngineLeaveResult {
     ok: true;
     gatewaySynced: boolean;
 }
+export interface PeerOfflineRecord {
+    nodeId: string;
+    name: string;
+}
 export interface PeerEngine {
     joinNetwork(inviteUri: string): Promise<{
         ok: true;
@@ -130,6 +134,7 @@ export interface PeerEngine {
     announceSelfName(name: string): void;
     reprobePunch(): void;
     refreshMounts(): void;
+    offlinePeers?(): readonly PeerOfflineRecord[];
     status(): PeerEngineStatus;
     stop(): void;
 }

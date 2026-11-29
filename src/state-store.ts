@@ -741,6 +741,10 @@ export function verifyOrPinPeerKey(
  * the nodeId; anything else is refused and the anchor stays put. Answers
  * whether the anchor moved.
  */
+export function readPinnedPeers(filePath: string): Readonly<Record<string, PinnedPeerKey>> {
+  return readStateFile(filePath).pinnedPeers ?? {}
+}
+
 export function repinPeerKey(filePath: string, nodeId: string, newPublicKeyHex: string, now?: number): boolean {
   if (!verifySelfCertifyingNodeId(nodeId, newPublicKeyHex)) return false
   const key = newPublicKeyHex.toLowerCase()

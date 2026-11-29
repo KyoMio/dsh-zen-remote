@@ -2296,3 +2296,60 @@ test('MS-5 network-hint pool mode: one probe-and-restore sweep answers the hint'
     await closeServer(server)
   }
 })
+
+test('peer-mode remote-status: offline/revoked/unconfigured with 0 entries and multi-peer offline entry', async () => {
+  const peerStatus = { gatewayState: 'authorized', peers: [] }
+  let offlineList = [{ nodeId: 'bbbb2222', name: 'imac' }]
+  const peerEngine = {
+    status: () => peerStatus,
+    offlinePeers: () => offlineList,
+  }
+  const entries = [makeEntry('e1', 'aaaa1111', 'http://10.0.0.1:3080', 'mac-mini')]
+  const pool = fakePool(entries)
+  const { server, port } = await startClientServer(makeRow(), { pool, getPeerEngine: () => peerEngine })
+  try {
+    // 1. Multi-peer: A online, B transiently offline -> servers[B].state === 'offline' & peerMode: true
+    {
+      const res = await request(port, { method: 'GET', path: routes.CLIENT_REMOTE_STATUS_ROUTE })
+      assert.equal(res.status, 200)
+      const body = JSON.parse(res.body)
+      assert.equal(body.peerMode, true)
+      assert.equal(body.state, 'online')
+      assert.deepEqual(body.servers.aaaa1111, { state: 'online', versionMismatch: false, serverName: 'mac-mini', bridgedPlugins: [] })
+      assert.deepEqual(body.servers.bbbb2222, { state: 'offline', versionMismatch: false, serverName: 'imac', bridgedPlugins: [] })
+    }
+
+    // 2. Only peer left (0 online entries, joined/connecting) -> top-level state === 'offline' (not 'unpaired')
+    entries.length = 0
+    peerStatus.gatewayState = 'authorized'
+    {
+      const res = await request(port, { method: 'GET', path: routes.CLIENT_REMOTE_STATUS_ROUTE })
+      assert.equal(res.status, 200)
+      const body = JSON.parse(res.body)
+      assert.equal(body.peerMode, true)
+      assert.equal(body.state, 'offline')
+      assert.deepEqual(body.servers.bbbb2222, { state: 'offline', versionMismatch: false, serverName: 'imac', bridgedPlugins: [] })
+    }
+
+    // 3. Gateway revoked -> top-level state === 'revoked'
+    peerStatus.gatewayState = 'revoked'
+    offlineList = []
+    {
+      const res = await request(port, { method: 'GET', path: routes.CLIENT_REMOTE_STATUS_ROUTE })
+      const body = JSON.parse(res.body)
+      assert.equal(body.peerMode, true)
+      assert.equal(body.state, 'revoked')
+    }
+
+    // 4. Unconfigured -> top-level state === 'unpaired'
+    peerStatus.gatewayState = 'unconfigured'
+    {
+      const res = await request(port, { method: 'GET', path: routes.CLIENT_REMOTE_STATUS_ROUTE })
+      const body = JSON.parse(res.body)
+      assert.equal(body.peerMode, true)
+      assert.equal(body.state, 'unpaired')
+    }
+  } finally {
+    await closeServer(server)
+  }
+})

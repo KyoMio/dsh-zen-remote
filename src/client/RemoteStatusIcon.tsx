@@ -52,7 +52,7 @@ export function RemoteStatusIcon({ sessionId, status, t }: RemoteStatusIconProps
   const description = describeRemoteStatus(snap.view, t, sessionId)
   const close = (): void => {
     if (description.state === 'offline') {
-      window.alert(t('remoteStatusOfflineClick'))
+      window.alert(t(snap.view?.peerMode ? 'remoteStatusPeerOfflineClick' : 'remoteStatusOfflineClick'))
       return
     }
     if (description.state === 'revoked' || description.state === 'unpaired') {

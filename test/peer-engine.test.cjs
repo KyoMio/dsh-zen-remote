@@ -3666,3 +3666,123 @@ test('Perf: encrypted UDP ACK(0) promotion beacon clears peer-relay hold after 2
   clock.advance(150)
   await waitFor(() => engine.status().peers[0]?.path === 'p2p', 'peer-relay hold cleared by ACK(0) so both re-promote together')
 })
+
+test('transient offline peers: peer-left/peer-paused track offlinePeers, peer-joined clears, disable/leave/revoked flush permanently', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-offline-peers-'))
+  const stateFile = path.join(home, 'state.json')
+  const identity = ensurePeerIdentity(stateFile)
+  const peerA = { ...generatePeerIdentity(), name: 'peer-A', lanEndpoints: [] }
+  const peerB = { ...generatePeerIdentity(), name: 'peer-B', lanEndpoints: [] }
+  const peerPinnedOnly = { ...generatePeerIdentity(), name: 'peer-Pinned', lanEndpoints: [] }
+  const sockets = new Set()
+  let upstream
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{"ok":true}')
+  })
+  server.on('connection', (socket) => { sockets.add(socket); socket.on('error', () => {}) })
+  server.on('upgrade', (req, socket) => {
+    upstream = socket
+    let buf = Buffer.alloc(0)
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk])
+      for (;;) {
+        const parsed = readClientFrame(buf)
+        if (!parsed) break
+        buf = parsed.rest
+        if (parsed.opcode === 8) { socket.end(Buffer.from([0x88, 0])); return }
+      }
+    })
+    const accept = createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+    socket.write(wsFrame({
+      type: 'welcome',
+      status: 'authorized',
+      maxPeers: 8,
+      peers: [
+        { nodeId: peerA.nodeId, publicKeyHex: peerA.publicKeyHex, name: peerA.name, lanEndpoints: [] },
+        { nodeId: peerB.nodeId, publicKeyHex: peerB.publicKeyHex, name: peerB.name, lanEndpoints: [] },
+      ],
+    }))
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const origin = `127.0.0.1:${server.address().port}`
+  writePeerNetwork(stateFile, { gatewayWsUrl: `ws://${origin}`, gatewayHttpOrigin: `http://${origin}`, networkId: NET_ID, joinedAt: 1 })
+
+  // Seed an extra TOFU-pinned peer to verify pinnedPeers inclusion when joined vs excluded when disabled/revoked.
+  const { verifyOrPinPeerKey } = await import('../lib/state-store.js')
+  verifyOrPinPeerKey(stateFile, peerPinnedOnly.nodeId, peerPinnedOnly.publicKeyHex)
+
+  const poolEvents = []
+  const pool = createRelayPool({
+    stateFile,
+    skipPersistedServers: true,
+    computeOwnFingerprints: () => ({}),
+    createClient: () => ({ state: 'online', subscribe: () => () => {}, connect: async () => {}, stop() {} }),
+    onServerRemoved: (ev) => poolEvents.push(ev),
+  })
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: pool,
+    relayHandler: () => undefined,
+    relaySecret: () => 'test-only',
+    serverName: () => 'self-node',
+    udpProbe: null,
+    clock: recordingClock(),
+  })
+  t.after(async () => {
+    engine.stop()
+    pool.stop()
+    for (const s of sockets) s.destroy()
+    await new Promise((resolve) => server.close(resolve))
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+
+  // Before resumeFromState(), gatewayState is 'unconfigured' -> offlinePeers returns [].
+  assert.deepEqual(engine.offlinePeers(), [])
+
+  engine.resumeFromState()
+  await waitFor(() => engine.status().gatewayState === 'authorized', 'authorized')
+  assert.deepEqual(engine.offlinePeers(), [{ nodeId: peerPinnedOnly.nodeId, name: '' }])
+
+  // peer-left -> transient unmount & offlinePeers includes peerA with its last name.
+  upstream.write(wsFrame({ type: 'peer-left', nodeId: peerA.nodeId }))
+  await waitFor(() => engine.status().peers.length === 1, 'peerA left')
+  assert.deepEqual(poolEvents.at(-1), { entryId: peerA.nodeId, serverId: peerA.nodeId, reason: 'virtual-offline' })
+  assert.deepEqual(engine.offlinePeers(), [
+    { nodeId: peerA.nodeId, name: 'peer-A' },
+    { nodeId: peerPinnedOnly.nodeId, name: '' },
+  ])
+
+  // peer-paused -> transient unmount & offlinePeers includes peerB too.
+  upstream.write(wsFrame({ type: 'peer-paused', nodeId: peerB.nodeId }))
+  await waitFor(() => engine.status().peers.length === 0, 'peerB paused')
+  assert.deepEqual(poolEvents.at(-1), { entryId: peerB.nodeId, serverId: peerB.nodeId, reason: 'virtual-offline' })
+  assert.equal(engine.offlinePeers().some((p) => p.nodeId === peerB.nodeId && p.name === 'peer-B'), true)
+
+  // peer-joined brings peerA back and clears it from offlinePeers.
+  upstream.write(wsFrame({
+    type: 'peer-joined',
+    nodeId: peerA.nodeId,
+    publicKeyHex: peerA.publicKeyHex,
+    name: 'peer-A',
+    lanEndpoints: [],
+  }))
+  await waitFor(() => engine.status().peers.length === 1, 'peerA rejoined')
+  assert.equal(engine.offlinePeers().some((p) => p.nodeId === peerA.nodeId), false)
+
+  // setNodeDisabled(peerPinnedOnly, true) excludes pinned peer from offlinePeers.
+  engine.setNodeDisabled(peerPinnedOnly.nodeId, true)
+  assert.equal(engine.offlinePeers().some((p) => p.nodeId === peerPinnedOnly.nodeId), false)
+
+  // setNodeDisabled on an already-offline peerB emits permanent 'virtual' removal and removes from offlinePeers.
+  engine.setNodeDisabled(peerB.nodeId, true)
+  assert.deepEqual(poolEvents.at(-1), { entryId: peerB.nodeId, serverId: peerB.nodeId, reason: 'virtual' })
+  assert.equal(engine.offlinePeers().some((p) => p.nodeId === peerB.nodeId), false)
+
+  // leaveNetwork() flushes remaining mounted peers permanently and clears offlinePeers (state unconfigured).
+  await engine.leaveNetwork()
+  assert.equal(poolEvents.at(-1).reason, 'virtual')
+  assert.deepEqual(engine.offlinePeers(), [])
+})

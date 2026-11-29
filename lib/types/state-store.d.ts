@@ -272,5 +272,6 @@ export declare function verifyOrPinPeerKey(filePath: string, nodeId: string, pub
  * the nodeId; anything else is refused and the anchor stays put. Answers
  * whether the anchor moved.
  */
+export declare function readPinnedPeers(filePath: string): Readonly<Record<string, PinnedPeerKey>>;
 export declare function repinPeerKey(filePath: string, nodeId: string, newPublicKeyHex: string, now?: number): boolean;
 //# sourceMappingURL=state-store.d.ts.map

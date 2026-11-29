@@ -53,6 +53,7 @@ import type { PeerVersionSyncEvaluation } from './version-sync.js'
 import {
   readPeerNetwork,
   readPeerRevokedNotice,
+  readPinnedPeers,
   repinPeerKey,
   setPeerNodeDisabled,
   verifyOrPinPeerKey,
@@ -157,6 +158,11 @@ export interface PeerEngineLeaveResult {
   gatewaySynced: boolean
 }
 
+export interface PeerOfflineRecord {
+  nodeId: string
+  name: string
+}
+
 export interface PeerEngine {
   joinNetwork(inviteUri: string): Promise<{ ok: true } | { ok: false; code: string }>
   resumeFromState(): boolean
@@ -167,6 +173,7 @@ export interface PeerEngine {
   announceSelfName(name: string): void
   reprobePunch(): void
   refreshMounts(): void
+  offlinePeers?(): readonly PeerOfflineRecord[]
   status(): PeerEngineStatus
   stop(): void
 }
@@ -425,6 +432,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let lastWelcomeStun: unknown = null
   let activePeerTuning: PeerTuningConfig = { ...DEFAULT_PEER_TUNING }
   const members = new Map<string, MemberRec>()
+  const offlinePeerNames = new Map<string, string>()
 
   const sendGatewayBinary = (bytes: Uint8Array): void => {
     if (ws === null || ws.state !== 'open') return
@@ -475,16 +483,26 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
   }
 
-  const unmountPeer = (member: MemberRec): void => {
-    if (!member.mounted) return
-    member.mounted = false
-    options.relayPool.unmountVirtual(member.nodeId)
+  const unmountPeer = (member: MemberRec, transient = false): void => {
+    const hadOffline = !transient && offlinePeerNames.delete(member.nodeId)
+    if (member.mounted || hadOffline) {
+      member.mounted = false
+      options.relayPool.unmountVirtual(member.nodeId, transient ? { transient: true } : undefined)
+    }
+    if (transient) {
+      offlinePeerNames.delete(member.nodeId)
+      offlinePeerNames.set(member.nodeId, member.name)
+      if (offlinePeerNames.size > 64) {
+        const oldest = offlinePeerNames.keys().next()
+        if (oldest.done !== true) offlinePeerNames.delete(oldest.value)
+      }
+    }
   }
 
   const markMismatch = (member: MemberRec): void => {
     member.state = 'identity-mismatch'
     member.path = 'blocked'
-    unmountPeer(member)
+    unmountPeer(member, false)
     mux?.dropSession(member.nodeId)
     punch?.dropPeer(member.nodeId)
     schedulePathReport()
@@ -627,7 +645,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
 
     if (disabled) {
       member.state = 'disabled'
-      unmountPeer(member)
+      unmountPeer(member, false)
       mux.dropSession(nodeId)
       punch?.dropPeer(nodeId)
       if (!info.deferMount) refreshMounts()
@@ -642,6 +660,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       if (!info.deferMount) refreshMounts()
       return
     }
+    offlinePeerNames.delete(nodeId)
     member.publicKeyHex = info.publicKeyHex
     member.state = 'eligible'
     mux.ensureSession(nodeId, info.publicKeyHex, member.name)
@@ -709,10 +728,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
   }
 
-  const memberGone = (nodeId: string): void => {
+  const memberGone = (nodeId: string, transient = true): void => {
     const member = members.get(nodeId.toLowerCase())
     if (member === undefined) return
-    unmountPeer(member)
+    unmountPeer(member, transient)
     mux?.dropSession(member.nodeId)
     punch?.dropPeer(member.nodeId)
     members.delete(member.nodeId)
@@ -955,7 +974,11 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         gatewayState = 'incompatible'
         const gwVer = parseSemver(message['gatewayVersion'])?.normalized ?? null
         if (gwVer !== null) gatewayVersionFromGateway = gwVer
-        for (const existingId of [...members.keys()]) memberGone(existingId)
+        for (const existingId of [...members.keys()]) memberGone(existingId, false)
+        for (const id of [...offlinePeerNames.keys()]) {
+          offlinePeerNames.delete(id)
+          options.relayPool.unmountVirtual(id)
+        }
         log(`peer engine: gateway version incompatible (${reason}) — stopping reconnect`)
         try { ws?.close() } catch {}
         return
@@ -1633,11 +1656,15 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   const resetActiveSession = (): void => {
     clearAuthDeadline()
     for (const member of [...members.values()]) {
-      unmountPeer(member)
+      unmountPeer(member, false)
       mux?.dropSession(member.nodeId)
       punch?.dropPeer(member.nodeId)
     }
     members.clear()
+    for (const id of [...offlinePeerNames.keys()]) {
+      options.relayPool.unmountVirtual(id)
+    }
+    offlinePeerNames.clear()
     if (wsReconnectTimer !== null) {
       clock.clearTimeout(wsReconnectTimer)
       wsReconnectTimer = null
@@ -1793,11 +1820,13 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         if (member !== undefined) {
           member.state = 'disabled'
           member.path = 'none'
-          unmountPeer(member)
+          unmountPeer(member, false)
           mux?.dropSession(id)
           punch?.dropPeer(id)
           refreshMounts()
           schedulePathReport()
+        } else if (offlinePeerNames.delete(id)) {
+          options.relayPool.unmountVirtual(id)
         }
       } else if (member !== undefined && gatewayState === 'authorized') {
         announcePeer({
@@ -1858,6 +1887,26 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     },
 
     refreshMounts,
+
+    offlinePeers() {
+      if (stopped || gatewayState === 'unconfigured' || gatewayState === 'revoked') return []
+      const result: PeerOfflineRecord[] = []
+      const seen = new Set<string>()
+      for (const [nodeId, name] of offlinePeerNames) {
+        if (members.has(nodeId)) continue
+        seen.add(nodeId)
+        result.push({ nodeId, name })
+      }
+      const net = readPeerNetwork(stateFile)
+      const disabled = new Set(net?.disabledNodes ?? [])
+      const pinned = readPinnedPeers(stateFile)
+      for (const nodeId of Object.keys(pinned)) {
+        if (nodeId === identity.nodeId || members.has(nodeId) || disabled.has(nodeId) || seen.has(nodeId)) continue
+        seen.add(nodeId)
+        result.push({ nodeId, name: '' })
+      }
+      return result
+    },
 
     status() {
       const peers: PeerEnginePeerStatus[] = []
@@ -1944,8 +1993,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       stopped = true
       clearAuthDeadline()
       deniedReason = null
-      for (const member of [...members.values()]) unmountPeer(member)
+      for (const member of [...members.values()]) unmountPeer(member, false)
       members.clear()
+      offlinePeerNames.clear()
       if (wsReconnectTimer !== null) {
         clock.clearTimeout(wsReconnectTimer)
         wsReconnectTimer = null

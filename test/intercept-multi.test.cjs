@@ -1384,3 +1384,232 @@ test('T5 e2e: real relay server + client auto-prewarms cold-safely, upgrades to 
   ac.abort()
   await iter.return?.()
 })
+
+async function readUntil(iterator, predicate, maxFrames = 12, ms = 2000) {
+  const seen = []
+  for (let i = 0; i < maxFrames; i += 1) {
+    const [frame] = await readSome(iterator, 1, ms)
+    seen.push(frame)
+    if (predicate(frame)) return seen
+  }
+  throw new Error(`did not observe matching frame within ${maxFrames} frames: ${JSON.stringify(seen)}`)
+}
+
+test('peer transient offline -> online keeps session alive without api-session/removed, recovers follow & prompt', async (t) => {
+  const relayA1 = createMultiRelay(SID_A)
+  relayA1.invokeValues['session/list'] = {
+    items: [{ sessionId: 's1', updatedAt: 100, running: false }],
+    hasMore: false,
+  }
+  const pool = createFakePool([makeEntry(SID_A, 'NodeA', relayA1)])
+  const wsLocalGate = createGate(undefined)
+  const evLocalGate = createGate(undefined)
+  const gateway = new FakeTypertGateway({
+    rpc: { 'session/list': { ok: true, value: { items: [], hasMore: false } } },
+  })
+  gateway.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+    gateway.streamCalls.push({ endpoint, payload, uplink, peer, signal: legSignal, control })
+    return endpoint === '$events' ? evLocalGate.iterable : wsLocalGate.iterable
+  }
+  const clock = fakeClock()
+  const { handle } = installPool(gateway, pool, { clock })
+  t.after(() => handle.uninstall())
+
+  const wsAc = new AbortController()
+  const evAc = new AbortController()
+  const wsIter = (await gateway.wireTap('workspace/follow', { args: {} }, undefined, undefined, wsAc.signal, { signal: wsAc.signal }))[Symbol.asyncIterator]()
+  const evIter = (await gateway.wireTap('$events', { args: {} }, undefined, undefined, evAc.signal, { signal: evAc.signal }))[Symbol.asyncIterator]()
+  t.after(async () => {
+    wsAc.abort()
+    evAc.abort()
+    await wsIter.return?.()
+    await evIter.return?.()
+  })
+
+  wsLocalGate.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+  await readSome(wsIter, 1)
+  evLocalGate.push({ type: 'ready' })
+  await readUntil(evIter, (f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VA('s1'))
+  await settle()
+
+  const legWs1 = relayA1.streams.find((leg) => leg.namespace === 'workspace')
+  legWs1.gate.push({
+    type: 'baseline',
+    value: {
+      items: [{ workspaceId: 'w1', title: 'Repo', sessionIds: ['s1'] }],
+      orderIds: ['w1'],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  const wsUp = await readSome(wsIter, 4)
+  assert.equal(wsUp[0].workspace.workspaceId, VA('w1'))
+  assert.equal(wsUp[0].workspace.title, 'NodeA · Repo')
+
+  // Mark session running via $zr/events status event and populate history cache by following s1.
+  const legEv1 = relayA1.streams.find((leg) => leg.namespace === '$zr')
+  legEv1.gate.push({ type: 'emit', event: 'api-session/status', args: ['s1', true] })
+  const [statusTrue] = await readSome(evIter, 1)
+  assert.deepEqual(statusTrue, { type: 'emit', event: 'api-session/status', args: [VA('s1'), true] })
+
+  const followCtrl = new AbortController()
+  const followIter = (await gateway.wireTap(
+    'session/follow',
+    { args: { request: { address: { kind: 'session', sessionId: VA('s1') }, assistantStream: true } } },
+    undefined, undefined, followCtrl.signal, { signal: followCtrl.signal },
+  ))[Symbol.asyncIterator]()
+  await settle()
+  const liveFollow1 = relayA1.streams.find((leg) => leg.namespace === 'session' && leg.method === 'follow')
+  liveFollow1.gate.push({
+    type: 'snapshot',
+    header: { id: 's1' },
+    cursor: 1,
+    records: [{ event: { seq: 0, type: 'turn/start' } }, { event: { seq: 1, type: 'user/message' } }],
+    hasMore: false,
+    projections: { asOfSeq: 1, values: {} },
+    assistantStream: { revision: 0 },
+  })
+  const firstSnap = await followIter.next()
+  assert.equal(firstSnap.value.header.id, VA('s1'))
+  // Simulate DSH closing previous follow stream while peer goes offline.
+  followCtrl.abort()
+  await followIter.return?.()
+
+  // Simulate peer transient offline (`virtual-offline`).
+  pool.remove(`entry-${SID_A}`)
+  handle.notePoolEvent({ transientOfflineServerId: SID_A })
+  await settle()
+
+  const [evOfflineStatus] = await readSome(evIter, 1)
+  assert.deepEqual(evOfflineStatus, { type: 'emit', event: 'api-session/status', args: [VA('s1'), false] }, 'running flips to false without api-session/removed')
+  const wsOfflineFrames = await readSome(wsIter, 4)
+  assert.equal(wsOfflineFrames[0].type, 'upsert')
+  assert.equal(wsOfflineFrames[0].workspace.workspaceId, VA('w1'))
+  assert.equal(wsOfflineFrames[0].workspace.title, 'NodeA · Repo（离线）')
+  assert.equal(wsOfflineFrames[1].type, 'order')
+  assert.ok(wsOfflineFrames[1].workspaceIds.includes(VA('w1')), 'offline workspace stays in canonical order frame')
+
+  // Opening session/follow while peer is transiently offline serves cached snapshot read-only.
+  const offlineFollowIter = (await gateway.wireTap(
+    'session/follow',
+    { args: { request: { address: { kind: 'session', sessionId: VA('s1') }, assistantStream: true } } },
+    undefined, undefined, undefined, { signal: undefined },
+  ))[Symbol.asyncIterator]()
+  const cachedSnap = await offlineFollowIter.next()
+  assert.equal(cachedSnap.done, false)
+  assert.equal(cachedSnap.value.header.id, VA('s1'))
+  const endPromise = offlineFollowIter.next()
+
+  // Re-add peer online (`peer-joined`).
+  const relayA2 = createMultiRelay(SID_A)
+  pool.add(makeEntry(SID_A, 'NodeA', relayA2))
+  handle.notePoolEvent()
+  await settle()
+
+  const wsOnlineFrames = await readSome(wsIter, 4)
+  assert.equal(wsOnlineFrames[0].type, 'upsert')
+  assert.equal(wsOnlineFrames[0].workspace.workspaceId, VA('w1'), 'workspaceEpochs must NOT bump on transient recovery')
+  assert.equal(wsOnlineFrames[0].workspace.title, 'NodeA · Repo')
+
+  // Held offline follow ends cleanly once recovered so DSH re-opens live stream, and prompt RPC works immediately.
+  for (let i = 0; i < 10 && clock.pending > 0; i += 1) {
+    clock.advance(1_000)
+    await settle()
+  }
+  const endResult = await endPromise
+  assert.equal(endResult.done, true)
+
+  const promptRes = await gateway.rpcBridge(
+    'session/prompt',
+    { args: { request: { sessionId: VA('s1'), mode: 'queue', content: [{ type: 'text', text: 'hi' }] } } },
+    undefined,
+    gateway.operatorPeer(),
+  )
+  assert.equal(promptRes.ok, true)
+  assert.equal(relayA2.invokes.some((i) => i.namespace === 'session' && i.method === 'prompt' && i.args?.request?.sessionId === 's1'), true)
+
+  // Verify no api-session/removed was ever emitted on $events across offline -> online recovery.
+  evLocalGate.push({ type: 'sentinel' })
+  const trailing = await readUntil(evIter, (f) => f.type === 'sentinel')
+  assert.equal(trailing.some((f) => f.event === 'api-session/removed'), false, 'transient offline must never emit api-session/removed')
+})
+
+test('peer transient offline -> permanent removedServerId emits api-session/removed and bumps workspaceEpochs', async (t) => {
+  const relayA1 = createMultiRelay(SID_A)
+  relayA1.invokeValues['session/list'] = {
+    items: [{ sessionId: 's-perm', updatedAt: 10, running: false }],
+    hasMore: false,
+  }
+  const pool = createFakePool([makeEntry(SID_A, 'NodeA', relayA1)])
+  const wsLocalGate = createGate(undefined)
+  const evLocalGate = createGate(undefined)
+  const gateway = new FakeTypertGateway({
+    rpc: { 'session/list': { ok: true, value: { items: [], hasMore: false } } },
+  })
+  gateway.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+    gateway.streamCalls.push({ endpoint, payload, uplink, peer, signal: legSignal, control })
+    return endpoint === '$events' ? evLocalGate.iterable : wsLocalGate.iterable
+  }
+  const { handle } = installPool(gateway, pool)
+  t.after(() => handle.uninstall())
+
+  const wsAc = new AbortController()
+  const evAc = new AbortController()
+  const wsIter = (await gateway.wireTap('workspace/follow', { args: {} }, undefined, undefined, wsAc.signal, { signal: wsAc.signal }))[Symbol.asyncIterator]()
+  const evIter = (await gateway.wireTap('$events', { args: {} }, undefined, undefined, evAc.signal, { signal: evAc.signal }))[Symbol.asyncIterator]()
+  t.after(async () => {
+    wsAc.abort()
+    evAc.abort()
+    await wsIter.return?.()
+    await evIter.return?.()
+  })
+
+  wsLocalGate.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+  await readSome(wsIter, 1)
+  evLocalGate.push({ type: 'ready' })
+  await readUntil(evIter, (f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VA('s-perm'))
+  await settle()
+
+  const legWs1 = relayA1.streams.find((leg) => leg.namespace === 'workspace')
+  legWs1.gate.push({
+    type: 'baseline',
+    value: {
+      items: [{ workspaceId: 'w-perm', title: 'Repo', sessionIds: ['s-perm'] }],
+      orderIds: ['w-perm'],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  await readSome(wsIter, 4)
+
+  // Step 1: transient offline keeps session & workspace.
+  pool.remove(`entry-${SID_A}`)
+  handle.notePoolEvent({ transientOfflineServerId: SID_A })
+  await readSome(wsIter, 4)
+
+  // Step 2: later permanent removal while still offline emits api-session/removed & removes workspace.
+  handle.notePoolEvent({ removedServerId: SID_A })
+  const [evRemoved] = await readSome(evIter, 1)
+  assert.deepEqual(evRemoved, { type: 'emit', event: 'api-session/removed', args: [VA('s-perm')] })
+  const wsRemove = await readSome(wsIter, 4)
+  assert.deepEqual(wsRemove[0], { type: 'remove', workspaceId: VA('w-perm') })
+
+  // Step 3: re-joining later uses incremented workspaceEpochs (#1~w-perm).
+  const relayA2 = createMultiRelay(SID_A)
+  relayA2.invokeValues['session/list'] = { items: [{ sessionId: 's-perm', updatedAt: 10, running: false }], hasMore: false }
+  pool.add(makeEntry(SID_A, 'NodeA', relayA2))
+  handle.notePoolEvent()
+  await settle()
+  const legWs2 = relayA2.streams.find((leg) => leg.namespace === 'workspace')
+  legWs2.gate.push({
+    type: 'baseline',
+    value: {
+      items: [{ workspaceId: 'w-perm', title: 'Repo', sessionIds: ['s-perm'] }],
+      orderIds: ['w-perm'],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  const wsRejoin = await readSome(wsIter, 4)
+  assert.equal(wsRejoin[0].workspace.workspaceId, VA('#1~w-perm'))
+})

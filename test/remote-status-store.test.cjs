@@ -443,3 +443,32 @@ test('T7 chat silence: RemoteStatusIcon and RemoteComposerBanner never alter sta
   )
   assert.equal(incompatDesc.state, 'offline')
 })
+
+test('peerMode remote-status uses peer-specific offline/revoked/unjoined copy and isolates multi-peer offline state', async () => {
+  const { parseRemoteStatusBody, describeRemoteStatus, bannerText } = await importStore()
+  const now = 1_700_000_000_000
+  const view = parseRemoteStatusBody({
+    state: 'online',
+    versionMismatch: false,
+    serverName: 'mac-mini',
+    closed: {},
+    peerMode: true,
+    servers: {
+      aaaa1111: { state: 'online', versionMismatch: false, serverName: 'mac-mini', bridgedPlugins: [] },
+      bbbb2222: { state: 'offline', versionMismatch: false, serverName: 'imac', bridgedPlugins: [] },
+    },
+  }, now)
+  assert.equal(view.peerMode, true)
+  assert.deepEqual(describeRemoteStatus(view, tKey, 'zr~aaaa1111~s1'), { state: 'online', hoverText: '#remoteStatusOnline' })
+  assert.equal(bannerText(view, 'zr~aaaa1111~s1', tKey), undefined)
+  assert.deepEqual(describeRemoteStatus(view, tKey, 'zr~bbbb2222~s2'), { state: 'offline', hoverText: '#remoteStatusPeerOffline' })
+  assert.equal(bannerText(view, 'zr~bbbb2222~s2', tKey), '#remoteBannerPeerOffline')
+
+  const revoked = parseRemoteStatusBody({ state: 'revoked', peerMode: true, closed: {} }, now)
+  assert.deepEqual(describeRemoteStatus(revoked, tKey, 'zr~bbbb2222~s2'), { state: 'revoked', hoverText: '#remoteStatusPeerRevoked' })
+  assert.equal(bannerText(revoked, 'zr~bbbb2222~s2', tKey), '#remoteBannerPeerRevoked')
+
+  const unjoined = parseRemoteStatusBody({ state: 'unpaired', peerMode: true, closed: {} }, now)
+  assert.deepEqual(describeRemoteStatus(unjoined, tKey, 'zr~bbbb2222~s2'), { state: 'unpaired', hoverText: '#remoteStatusPeerUnjoined' })
+  assert.equal(bannerText(unjoined, 'zr~bbbb2222~s2', tKey), '#remoteBannerPeerUnjoined')
+})

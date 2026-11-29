@@ -1021,6 +1021,8 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         if (pool !== undefined) {
           const entries = pool.entries()
           const first = entries[0]
+          const peerEngine = options.getPeerEngine?.()
+          const peerStatus = peerEngine?.status()
           const servers: Record<string, Record<string, unknown>> = {}
           for (const entry of entries) {
             if (entry.serverId === undefined) continue
@@ -1031,13 +1033,40 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
               bridgedPlugins: bridgedOf(entry.serverId, entry.client),
             }
           }
+          if (
+            peerEngine !== undefined &&
+            peerStatus !== undefined &&
+            peerStatus.gatewayState !== 'unconfigured' &&
+            peerStatus.gatewayState !== 'revoked'
+          ) {
+            for (const offlinePeer of peerEngine.offlinePeers?.() ?? []) {
+              if (offlinePeer.nodeId in servers) continue
+              servers[offlinePeer.nodeId] = {
+                state: 'offline',
+                versionMismatch: false,
+                serverName: offlinePeer.name,
+                bridgedPlugins: [],
+              }
+            }
+          }
+          const topState =
+            first !== undefined
+              ? remoteStatusStateOf(first.client)
+              : peerEngine !== undefined && peerStatus !== undefined
+                ? peerStatus.gatewayState === 'revoked'
+                  ? 'revoked'
+                  : peerStatus.gatewayState === 'unconfigured'
+                    ? 'unpaired'
+                    : 'offline'
+                : remoteStatusStateOf(undefined)
           responseJson(res, 200, {
-            state: remoteStatusStateOf(first?.client),
+            state: topState,
             versionMismatch: (first?.client.compat?.different?.length ?? 0) > 0,
             serverName: first?.serverName ?? '',
             closed: Object.fromEntries((intercept?.closedSessions ?? []).map((record) => [record.sessionId, record.reason])),
             bridgedPlugins: first !== undefined ? bridgedOf(first.serverId, first.client) : [],
             servers,
+            ...(peerEngine !== undefined ? { peerMode: true } : {}),
           })
           return
         }

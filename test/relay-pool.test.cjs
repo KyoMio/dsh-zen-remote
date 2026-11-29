@@ -510,3 +510,40 @@ test('pool.pair() forwards the pool.maxServers() cap to the state store (PG-2)',
   assert.equal(onDisk.servers.length, 2)
   pool.stop()
 })
+
+test('unmountVirtual separates transient virtual-offline from permanent virtual and unpairAll flushes', async (t) => {
+  const stateFile = tempStateFile(t)
+  const { factory } = makeFakeClientFactory(new Map())
+  const removed = []
+  const pool = mod.createRelayPool(
+    baseOptions(stateFile, {
+      skipPersistedServers: true,
+      createClient: factory,
+      onServerRemoved: (event) => removed.push(event),
+    }),
+  )
+  pool.mountVirtual({ entryId: 'node-a', serverId: 'aaa11111', serverName: 'A', fetchImpl: globalThis.fetch })
+  pool.mountVirtual({ entryId: 'node-b', serverId: 'bbb22222', serverName: 'B', fetchImpl: globalThis.fetch })
+  pool.mountVirtual({ entryId: 'node-c', serverId: 'ccc33333', serverName: 'C', fetchImpl: globalThis.fetch })
+  assert.equal(pool.entries().length, 3)
+
+  assert.equal(pool.unmountVirtual('node-a', { transient: true }), true)
+  assert.equal(pool.entries().some((e) => e.entryId === 'node-a'), false, 'transient unmount frees pool slot')
+  assert.deepEqual(removed.at(-1), { entryId: 'node-a', serverId: 'aaa11111', reason: 'virtual-offline' })
+
+  // Permanently retiring an already-transiently-offline virtual entry emits 'virtual'.
+  assert.equal(pool.unmountVirtual('node-a'), true)
+  assert.equal(pool.unmountVirtual('node-a'), false, 'second permanent unmount is false')
+  assert.deepEqual(removed.at(-1), { entryId: 'node-a', serverId: 'aaa11111', reason: 'virtual' })
+
+  // Permanent unmount directly on a live entry skips transient tracking.
+  assert.equal(pool.unmountVirtual('node-b'), true)
+  assert.deepEqual(removed.at(-1), { entryId: 'node-b', serverId: 'bbb22222', reason: 'virtual' })
+
+  // Transient unmount followed by unpairAll flushes with reason 'unpair'.
+  assert.equal(pool.unmountVirtual('node-c', { transient: true }), true)
+  assert.deepEqual(removed.at(-1), { entryId: 'node-c', serverId: 'ccc33333', reason: 'virtual-offline' })
+  pool.unpairAll()
+  assert.deepEqual(removed.at(-1), { entryId: 'node-c', serverId: 'ccc33333', reason: 'unpair' })
+  pool.stop()
+})

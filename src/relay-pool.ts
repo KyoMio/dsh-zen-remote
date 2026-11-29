@@ -90,7 +90,7 @@ export interface RelayPoolEntryView {
 /** Why an entry left the pool: the user removed it, a handshake proved it
  * a stale duplicate of another entry pointing at the same server — or it
  * was a peer-network virtual mount the engine unmounted (PG-8). */
-export type RelayPoolRemovalReason = 'unpair' | 'dedupe' | 'virtual'
+export type RelayPoolRemovalReason = 'unpair' | 'dedupe' | 'virtual' | 'virtual-offline'
 
 export interface RelayPoolOptions {
   stateFile: string
@@ -153,7 +153,7 @@ export interface RelayPool {
    * file, never runs the handshake dedupe, never counts against `pair()`'s
    * disk cap. */
   mountVirtual(input: { entryId: string; serverId: string; serverName: string; fetchImpl: typeof fetch }): RelayPoolEntryView
-  unmountVirtual(entryId: string): boolean
+  unmountVirtual(entryId: string, options?: { transient?: boolean }): boolean
   updateVirtualName(entryId: string, serverName: string): boolean
   isVirtual(entryId: string): boolean
   /** One entry's immediate reconnect, or every `offline` client's. Answers
@@ -172,6 +172,7 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
   const createClientImpl = options.createClient ?? createRelayClient
 
   const pool = new Map<string, PoolEntry>()
+  const transientVirtuals = new Map<string, string | undefined>()
 
   /** The handshake id a view should report: live handshake first, then the
    * persisted record (a fresh entry that never reached the server yet).
@@ -366,6 +367,7 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
     /** PG-8: one memory-only mount per joined peer; its entryId IS the peer
      * nodeId, its `serverId` the same, its client rides the mux's fetch. */
     mountVirtual(input) {
+      transientVirtuals.delete(input.entryId)
       const existing = pool.get(input.entryId)
       if (existing !== undefined) {
         return entries().find((view) => view.entryId === input.entryId) as RelayPoolEntryView
@@ -394,12 +396,26 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
       return view as RelayPoolEntryView
     },
 
-    unmountVirtual(entryId) {
+    unmountVirtual(entryId, unmountOptions) {
       const entry = pool.get(entryId)
-      if (entry === undefined || entry.virtual !== true) return false
-      detach(entry)
-      options.onServerRemoved?.({ entryId, serverId: entry.record.serverId, reason: 'virtual' })
-      return true
+      if (entry !== undefined && entry.virtual === true) {
+        detach(entry)
+        if (unmountOptions?.transient === true) {
+          transientVirtuals.set(entryId, entry.record.serverId)
+          options.onServerRemoved?.({ entryId, serverId: entry.record.serverId, reason: 'virtual-offline' })
+        } else {
+          transientVirtuals.delete(entryId)
+          options.onServerRemoved?.({ entryId, serverId: entry.record.serverId, reason: 'virtual' })
+        }
+        return true
+      }
+      if (unmountOptions?.transient !== true && transientVirtuals.has(entryId)) {
+        const serverId = transientVirtuals.get(entryId)
+        transientVirtuals.delete(entryId)
+        options.onServerRemoved?.({ entryId, serverId, reason: 'virtual' })
+        return true
+      }
+      return false
     },
 
     updateVirtualName(entryId, serverName) {
@@ -436,10 +452,16 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
       }
       for (const entry of [...pool.values()]) {
         detach(entry)
+        transientVirtuals.delete(entry.record.id)
         if (!onDisk.has(entry.record.id)) {
           options.onServerRemoved?.({ entryId: entry.record.id, serverId: effectiveServerId(entry), reason: 'unpair' })
         }
       }
+      for (const [entryId, serverId] of [...transientVirtuals]) {
+        transientVirtuals.delete(entryId)
+        options.onServerRemoved?.({ entryId, serverId, reason: 'unpair' })
+      }
+      transientVirtuals.clear()
       return count
     },
 
@@ -477,6 +499,7 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
         entry.client.stop()
       }
       pool.clear()
+      transientVirtuals.clear()
     },
   }
 }
