@@ -4195,7 +4195,25 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       }
       recordFailure(endpoint, code)
       const message = code === 'not-shared' ? copy().closed : messageOf(error)
-      return { ok: false, error: { code, message, details: error instanceof RelayError && isPlainObject(error.details) ? error.details : {} } }
+      const rawDetails = error instanceof RelayError && isPlainObject(error.details) ? error.details : {}
+      let details = rawDetails
+      if (
+        (endpoint === 'session/create' || endpoint === 'session/fork') &&
+        code === 'session/workspace-attach-failed' &&
+        typeof rawDetails.sessionId === 'string' &&
+        rawDetails.sessionId !== ''
+      ) {
+        const virtualChild = toVirtual(serverId, rawDetails.sessionId)
+        rememberVirtualSessionId(virtualChild)
+        details = {
+          ...rawDetails,
+          sessionId: virtualChild,
+          ...(typeof rawDetails.workspaceId === 'string' && rawDetails.workspaceId !== ''
+            ? { workspaceId: toVirtual(serverId, rawDetails.workspaceId) }
+            : {}),
+        }
+      }
+      return { ok: false, error: { code, message, details } }
     }
   }
 

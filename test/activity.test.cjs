@@ -168,6 +168,33 @@ test('seedParentIndexFromSnapshots restores persisted links after a restart (202
   assert.equal(fresh.parentOf('kid-sidechat'), 'top')
 })
 
+test('D23-a3 sidechat: createParentIndex and seedParentIndexFromSnapshots track origin:side while skipping ordinary forks', (t) => {
+  const index = createParentIndex()
+  index.observe({ id: 'side-1', header: { origin: 'side', parentSession: 'top' } })
+  index.observe({ id: 'sub-of-side', header: { origin: 'subagent', parentSession: 'side-1' } })
+  index.observe({ id: 'ordinary-fork', header: { parentSession: 'top', isSeeded: true } })
+  assert.equal(index.parentOf('side-1'), 'top')
+  assert.equal(index.parentOf('sub-of-side'), 'side-1')
+  assert.equal(index.parentOf('ordinary-fork'), undefined, 'ordinary forks without origin never enter parentIndex')
+
+  const seeded = createParentIndex()
+  const count = seedParentIndexFromSnapshots(seeded, [
+    { header: { id: 'side-2', origin: 'side', parentSession: 'top' } },
+    { header: { id: 'fork-2', parentSession: 'top', isSeeded: true } },
+  ])
+  assert.equal(count, 1)
+  assert.equal(seeded.parentOf('side-2'), 'top')
+  assert.equal(seeded.parentOf('fork-2'), undefined)
+
+  const clock = makeClock(T0)
+  const store = createShareStore({ file: tempFile(t), idleHours: 48, now: clock.now })
+  store.share('top')
+  const tracker = createActivityTracker(store, index.parentOf)
+  clock.advance(47 * HOUR)
+  tracker.onEvent('sub-of-side', 'user/message')
+  assert.equal(store.list().find((e) => e.sessionId === 'top')?.lastActivityAt, T0 + 47 * HOUR)
+})
+
 test('a subagent event refreshes the parent clock but never its busy flag', (t) => {
   const clock = makeClock(T0)
   const store = createShareStore({ file: tempFile(t), idleHours: 48, now: clock.now })

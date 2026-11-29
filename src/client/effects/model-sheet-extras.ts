@@ -128,72 +128,80 @@ function worthMoving(controls: readonly Element[]): boolean {
  * decline path (desktop, nothing worth moving, teardown) hands every node
  * back before anything is removed.
  */
+interface BarState {
+  parked: Array<{ node: Element; placeholder: Comment }>
+  syntheticDock: HTMLElement | null
+}
+
 export function installModelSheetExtras(ctx: ClientContext): void {
   ctx.effect(() => {
     const phone = window.matchMedia(PHONE_QUERY)
-    let parked: Array<{ node: Element, placeholder: Comment }> = []
-    let syntheticDock: HTMLElement | null = null
+    const bars = new Map<Element, BarState>()
 
-    const collect = (bar: Element): Element[] => {
+    const collect = (bar: Element, state: BarState): Element[] => {
       const controls = Array.from(bar.querySelectorAll(EXTRAS_SELECTOR))
-      for (const { node } of parked) {
+      for (const { node } of state.parked) {
         if (node.isConnected && !controls.includes(node)) controls.push(node)
       }
       return controls
     }
 
-    const park = (node: Element, strip: HTMLElement): void => {
+    const park = (node: Element, strip: HTMLElement, state: BarState): void => {
       if (node.parentElement === null) return
       const placeholder = document.createComment('zen-composer-extra')
       node.parentElement.insertBefore(placeholder, node)
       node.setAttribute(EXTRA, 'open')
       strip.appendChild(node)
-      parked.push({ node, placeholder })
+      state.parked.push({ node, placeholder })
     }
 
-    const unparkAll = (): void => {
-      for (const { node, placeholder } of parked) {
-        if (placeholder.parentNode !== null && placeholder.parentNode.isConnected) {
+    const unparkBar = (state: BarState): void => {
+      for (const { node, placeholder } of state.parked) {
+        if (placeholder.parentNode !== null) {
           placeholder.parentNode.insertBefore(node, placeholder)
         }
         placeholder.remove()
         node.removeAttribute(EXTRA)
       }
-      parked = []
+      state.parked = []
+    }
+
+    const releaseBar = (bar: Element, state: BarState): void => {
+      unparkBar(state)
+      bar.parentElement?.querySelector('[data-mobile-nav="composer-chips"]')?.remove()
+      state.syntheticDock?.remove()
+      state.syntheticDock = null
+      for (const node of bar.querySelectorAll(`[${EXTRA}]`)) node.removeAttribute(EXTRA)
+      bar.querySelector('[data-slot="conversation.input.right"]')?.removeAttribute(MANAGED)
     }
 
     const releaseAll = (): void => {
-      unparkAll()
-      document.querySelector('[data-mobile-nav="composer-chips"]')?.remove()
-      syntheticDock?.remove()
-      syntheticDock = null
-      const bar = document.querySelector(BAR_SELECTOR)
-      const scope: ParentNode = bar ?? document
-      for (const node of scope.querySelectorAll(`[${EXTRA}]`)) node.removeAttribute(EXTRA)
-      bar?.querySelector('[data-slot="conversation.input.right"]')?.removeAttribute(MANAGED)
+      for (const [bar, state] of bars) releaseBar(bar, state)
+      bars.clear()
+      for (const strip of document.querySelectorAll('[data-mobile-nav="composer-chips"]')) strip.remove()
     }
 
-    const adoptDock = (bar: Element): Element => {
+    const adoptDock = (bar: Element, state: BarState): Element => {
       // :not([data-zen-synthetic-dock]) is load-bearing: the synthetic rail
       // is bar's SIBLING carrying the same data-slot, so an unqualified
       // query would find it as the "real" dock, delete it as stale, recreate
       // it after — the observer would oscillate forever.
       const dock = bar.parentElement?.querySelector('[data-slot="conversation.input.dock"]:not([data-zen-synthetic-dock])') ?? null
       if (dock !== null) {
-        if (syntheticDock !== null) {
-          unparkAll()
-          syntheticDock.remove()
-          syntheticDock = null
+        if (state.syntheticDock !== null) {
+          unparkBar(state)
+          state.syntheticDock.remove()
+          state.syntheticDock = null
         }
         return dock
       }
-      if (syntheticDock === null || !syntheticDock.isConnected) {
-        syntheticDock = document.createElement('div')
-        syntheticDock.setAttribute('data-slot', 'conversation.input.dock')
-        syntheticDock.setAttribute('data-zen-synthetic-dock', '')
-        bar.parentNode?.insertBefore(syntheticDock, bar)
+      if (state.syntheticDock === null || !state.syntheticDock.isConnected) {
+        state.syntheticDock = document.createElement('div')
+        state.syntheticDock.setAttribute('data-slot', 'conversation.input.dock')
+        state.syntheticDock.setAttribute('data-zen-synthetic-dock', '')
+        bar.parentNode?.insertBefore(state.syntheticDock, bar)
       }
-      return syntheticDock
+      return state.syntheticDock
     }
 
     const ensureStrip = (home: Element): HTMLElement => {
@@ -207,21 +215,22 @@ export function installModelSheetExtras(ctx: ClientContext): void {
       return strip
     }
 
-    const sync = (): void => {
-      const bar = document.querySelector(BAR_SELECTOR)
-      if (bar === null) { releaseAll(); return }
-      parked = parked.filter(({ node, placeholder }) => {
+    const syncBar = (bar: Element, state: BarState): boolean => {
+      state.parked = state.parked.filter(({ node, placeholder }) => {
         if (node.isConnected) return true
         placeholder.remove()
         return false
       })
-      const controls = collect(bar)
-      if (!phone.matches || !worthMoving(controls)) { releaseAll(); return }
+      const controls = collect(bar, state)
+      if (!worthMoving(controls)) {
+        releaseBar(bar, state)
+        return false
+      }
 
-      const home = adoptDock(bar)
+      const home = adoptDock(bar, state)
       const strip = ensureStrip(home)
 
-      parked = parked.filter(({ node, placeholder }) => {
+      state.parked = state.parked.filter(({ node, placeholder }) => {
         if (controls.includes(node) && node.isConnected) return true
         if (node.isConnected && placeholder.parentNode !== null && placeholder.parentNode.isConnected) {
           placeholder.parentNode.insertBefore(node, placeholder)
@@ -231,7 +240,7 @@ export function installModelSheetExtras(ctx: ClientContext): void {
         return false
       })
       for (const node of controls) {
-        if (!parked.some((entry) => entry.node === node)) park(node, strip)
+        if (!state.parked.some((entry) => entry.node === node)) park(node, strip, state)
       }
       for (const node of bar.querySelectorAll(`[${EXTRA}]`)) {
         if (!controls.includes(node)) node.removeAttribute(EXTRA)
@@ -242,9 +251,31 @@ export function installModelSheetExtras(ctx: ClientContext): void {
           child.hasAttribute('data-slot-item') ? child.children.length > 0 : true,
         )
         const rightManaged = hasRightContent ||
-          parked.some(({ placeholder }) => isInside(right, placeholder))
+          state.parked.some(({ placeholder }) => isInside(right, placeholder))
         if (rightManaged) right.setAttribute(MANAGED, '')
         else right.removeAttribute(MANAGED)
+      }
+      return true
+    }
+
+    const sync = (): void => {
+      const liveBars = Array.from(document.querySelectorAll(BAR_SELECTOR))
+      if (!phone.matches || liveBars.length === 0) { releaseAll(); return }
+
+      for (const [bar, state] of bars) {
+        if (!liveBars.includes(bar) || !bar.isConnected) {
+          releaseBar(bar, state)
+          bars.delete(bar)
+        }
+      }
+
+      for (const bar of liveBars) {
+        let state = bars.get(bar)
+        if (state === undefined) {
+          state = { parked: [], syntheticDock: null }
+          bars.set(bar, state)
+        }
+        if (!syncBar(bar, state)) bars.delete(bar)
       }
     }
 

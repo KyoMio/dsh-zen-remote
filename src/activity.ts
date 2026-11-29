@@ -72,10 +72,10 @@ export function createActivityTracker(
 }
 
 /** The slice of a live DSH Session the parent index reads: the session id
- * plus the two subagent-relevant header fields. Declared structurally so
+ * plus the two parent-relevant header fields. Declared structurally so
  * this module never imports DSH types (an optional peer dependency) and the
- * tests can feed plain objects. Field names per DSH 0.2.0 dsh-session's
- * `validateSessionHeader`: `origin` (only legal value `'subagent'`) and
+ * tests can feed plain objects. Field names per DSH dsh-session's
+ * `validateSessionHeader`: `origin` (`'subagent'` or `'side'`) and
  * `parentSession` (must be a string). */
 export interface ObservableSession {
   id?: unknown
@@ -91,19 +91,23 @@ const MAX_PARENT_ENTRIES = 5000
 
 const MAX_ANCESTOR_HOPS = 16
 
+function isChildOrigin(origin: unknown): boolean {
+  return origin === 'subagent' || origin === 'side'
+}
+
 /**
- * The child→parent table backing subagent activity propagation (T22c-fix):
- * the tracker refreshes ancestors' clocks and the relay's `isAccessible`
- * walks it to decide whether a subagent session is reachable. Pure in-memory
- * — rebuilt from live `session/event` traffic after every restart, so there
- * is nothing to persist and nothing to invalidate.
+ * The child→parent table backing subagent and sidechat activity propagation
+ * (T22c-fix): the tracker refreshes ancestors' clocks and the relay's
+ * `isAccessible` walks it to decide whether a child session is reachable. Pure
+ * in-memory — rebuilt from live `session/event` traffic and persisted headers
+ * after every restart, so there is nothing to persist and nothing to invalidate.
  */
 export function createParentIndex(): ParentIndex {
   const parents = new Map<string, string>()
   return {
     observe(session) {
       const header = session?.header
-      if (header === undefined || header.origin !== 'subagent') return
+      if (header === undefined || !isChildOrigin(header.origin)) return
       const { parentSession } = header
       if (typeof parentSession !== 'string' || parentSession === '') return
       const id = session?.id
@@ -123,7 +127,7 @@ export function createParentIndex(): ParentIndex {
 
 /** One persisted-session snapshot as `SessionPersistence.list()` hands it
  * back: the detached header is all the parent index needs (`id`,
- * `origin: 'subagent'`, `parentSession` — dsh-session's SessionHeader).
+ * `origin: 'subagent' | 'side'`, `parentSession` — dsh-session's SessionHeader).
  * Structural on purpose: the service's full snapshot carries revision and
  * sizes we do not care about. */
 export interface PersistedSessionSnapshot {
@@ -143,8 +147,8 @@ export function seedParentIndexFromSnapshots(index: ParentIndex, snapshots: read
   let recorded = 0
   for (const snapshot of snapshots) {
     const header = snapshot?.header
-    if (header?.origin !== 'subagent') continue
-    const id = header.id
+    if (!isChildOrigin(header?.origin)) continue
+    const id = header?.id
     if (typeof id !== 'string') continue
     const isNew = index.parentOf(id) === undefined
     index.observe({ id, header })

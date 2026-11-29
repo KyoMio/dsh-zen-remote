@@ -2599,3 +2599,39 @@ test('PR78-R3-L1: mergedMultiSnapshotStream skips reopen after forbidden-method 
   localGate.finish()
   handle.uninstall()
 })
+
+test('D23-a3 /side: session/fork preserves origin:side, virtualizes child id, and virtualizes workspace-attach-failed details', async () => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  relay.invokeValue = { sessionId: 'side-child-1' }
+  const { handle } = install(gateway, relay)
+
+  const forked = await gateway.rpcBridge(
+    'session/fork',
+    { args: { request: { sessionId: VIRTUAL_ID, origin: 'side' } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(forked.ok, true)
+  assert.deepEqual(relay.invokes[0].args, { request: { sessionId: LOCAL_ID, origin: 'side' } })
+  assert.deepEqual(forked.value, { sessionId: toVirtual(SERVER_ID, 'side-child-1') })
+
+  relay.invokeThrow = new RelayError('session/workspace-attach-failed', 'attach failed', 200, undefined, {
+    sessionId: 'side-child-2',
+    workspaceId: 'ws-1',
+  })
+  const partialFail = await gateway.rpcBridge(
+    'session/fork',
+    { args: { request: { sessionId: VIRTUAL_ID, origin: 'side' } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(partialFail.ok, false)
+  assert.equal(partialFail.error.code, 'session/workspace-attach-failed')
+  assert.deepEqual(partialFail.error.details, {
+    sessionId: toVirtual(SERVER_ID, 'side-child-2'),
+    workspaceId: toVirtual(SERVER_ID, 'ws-1'),
+  })
+
+  handle.uninstall()
+})

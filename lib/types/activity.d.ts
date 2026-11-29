@@ -29,10 +29,10 @@ export interface ActivityTracker {
  * event also refreshes every ancestor's clock (touch only — see below). */
 export declare function createActivityTracker(store: ShareStore, parentOf?: (id: string) => string | undefined): ActivityTracker;
 /** The slice of a live DSH Session the parent index reads: the session id
- * plus the two subagent-relevant header fields. Declared structurally so
+ * plus the two parent-relevant header fields. Declared structurally so
  * this module never imports DSH types (an optional peer dependency) and the
- * tests can feed plain objects. Field names per DSH 0.2.0 dsh-session's
- * `validateSessionHeader`: `origin` (only legal value `'subagent'`) and
+ * tests can feed plain objects. Field names per DSH dsh-session's
+ * `validateSessionHeader`: `origin` (`'subagent'` or `'side'`) and
  * `parentSession` (must be a string). */
 export interface ObservableSession {
     id?: unknown;
@@ -46,16 +46,16 @@ export interface ParentIndex {
     parentOf(id: string): string | undefined;
 }
 /**
- * The child→parent table backing subagent activity propagation (T22c-fix):
- * the tracker refreshes ancestors' clocks and the relay's `isAccessible`
- * walks it to decide whether a subagent session is reachable. Pure in-memory
- * — rebuilt from live `session/event` traffic after every restart, so there
- * is nothing to persist and nothing to invalidate.
+ * The child→parent table backing subagent and sidechat activity propagation
+ * (T22c-fix): the tracker refreshes ancestors' clocks and the relay's
+ * `isAccessible` walks it to decide whether a child session is reachable. Pure
+ * in-memory — rebuilt from live `session/event` traffic and persisted headers
+ * after every restart, so there is nothing to persist and nothing to invalidate.
  */
 export declare function createParentIndex(): ParentIndex;
 /** One persisted-session snapshot as `SessionPersistence.list()` hands it
  * back: the detached header is all the parent index needs (`id`,
- * `origin: 'subagent'`, `parentSession` — dsh-session's SessionHeader).
+ * `origin: 'subagent' | 'side'`, `parentSession` — dsh-session's SessionHeader).
  * Structural on purpose: the service's full snapshot carries revision and
  * sizes we do not care about. */
 export interface PersistedSessionSnapshot {

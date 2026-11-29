@@ -321,4 +321,36 @@ test('installModelSheetExtras behavior: relocates extras, spares lone vision tog
   assert.equal(vision.parentElement, visionItem)
   assert.equal(speed.parentElement, speedItem)
   assert.equal(rightSlot.hasAttribute('data-zen-sheet-extras'), false)
+
+  // D23-a3 /side: two simultaneous composer bars (main + sidechat) manage their own docks independently
+  const sideRoot = new FakeNode('DIV', { 'data-sidechat': '' })
+  const sideBar = new FakeNode('DIV', { 'data-slot': 'conversation.composer.bar' })
+  const sideRight = new FakeNode('DIV', { 'data-slot': 'conversation.input.right' })
+  const sideSpeed = new FakeNode('BUTTON', { 'data-speed-chip': 'side' })
+  sideRight.appendChild(sideSpeed)
+  sideBar.appendChild(sideRight)
+  sideRoot.appendChild(sideBar)
+  root.appendChild(sideRoot)
+
+  let stopDual
+  installModelSheetExtras({ effect: (fn) => { stopDual = fn() } })
+  const mainStrip = seat.querySelector('[data-mobile-nav="composer-chips"]')
+  const sideStrip = sideRoot.querySelector('[data-mobile-nav="composer-chips"]')
+  assert.ok(mainStrip !== null && sideStrip !== null && mainStrip !== sideStrip, 'each composer owns its own strip')
+  assert.equal(speed.parentElement, mainStrip)
+  assert.equal(sideSpeed.parentElement, sideStrip)
+
+  // Closing the /side tab removes sideRoot; sideStrip leaves the document while main bar keeps its own strip intact
+  sideRoot.remove()
+  moCallback()
+  assert.equal(speed.parentElement, mainStrip)
+  assert.equal(sideStrip.isConnected, false)
+
+  // Reopening /side and tearing down the effect restores both connected bars independently
+  root.appendChild(sideRoot)
+  moCallback()
+  assert.equal(sideSpeed.parentElement?.getAttribute('data-mobile-nav'), 'composer-chips')
+  stopDual()
+  assert.equal(speed.parentElement, speedItem)
+  assert.equal(sideSpeed.parentElement, sideRight)
 })

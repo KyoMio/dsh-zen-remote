@@ -2758,3 +2758,45 @@ test('PR78-R2-M1: gzip-negotiated sessionStatus/follow rechecks accessibility on
   assert.equal(frames.some((f) => f.type === 'changed' && f.state.sessionId === idB && f.state.completedTurn === 2), true)
   assert.equal(frames.some((f) => f.type === 'changed' && f.state.sessionId === idB && f.state.completedTurn === 3), true)
 })
+
+test('D23-a3 /side: session/fork origin:side auto-shares child and parentOf inherits restarted side sessions', async () => {
+  const { createParentIndex, seedParentIndexFromSnapshots } = await import('../lib/activity.js')
+  const index = createParentIndex()
+  seedParentIndexFromSnapshots(index, [{ header: { id: 'side-old', origin: 'side', parentSession: 'S-parent' } }])
+
+  const parts = makeParts('sidechat-fork', {
+    value: { sessionId: 'side-new' },
+    parentOf: index.parentOf,
+  })
+  parts.store.share('S-parent')
+  const server = await startServer(parts.handler)
+  try {
+    // 1. Pre-existing restarted side conversation is accessible via parentOf inheritance
+    const followOld = await server.fetch(
+      '/_dsh/zen-remote/relay/v1/invoke',
+      post('/_dsh/zen-remote/relay/v1/invoke', {
+        namespace: 'session',
+        method: 'projections',
+        args: { request: { sessionId: 'side-old' } },
+      }, AUTH),
+    )
+    assert.equal(followOld.status, 200)
+    assert.equal((await followOld.json()).ok, true)
+
+    // 2. session/fork with origin:'side' forwards origin and auto-shares the created child
+    const forked = await server.fetch(
+      '/_dsh/zen-remote/relay/v1/invoke',
+      post('/_dsh/zen-remote/relay/v1/invoke', {
+        namespace: 'session',
+        method: 'fork',
+        args: { request: { sessionId: 'S-parent', origin: 'side' } },
+      }, AUTH),
+    )
+    assert.equal(forked.status, 200)
+    assert.deepEqual(await forked.json(), { ok: true, value: { sessionId: 'side-new' } })
+    assert.equal(parts.calls[1].args.request.origin, 'side')
+    assert.equal(parts.store.isShared('side-new'), true)
+  } finally {
+    await server.stop()
+  }
+})
