@@ -99,6 +99,18 @@ function cloneIconHtml(svg: SVGElement): string {
   return wrap.innerHTML
 }
 
+function clonePanelIconHtml(el: HTMLElement): string {
+  const glyph = el.querySelector('[class$="_panelGlyph"]')
+  if (glyph !== null) {
+    const clone = glyph.cloneNode(true) as Element
+    clone.removeAttribute('id')
+    clone.querySelectorAll('[id]').forEach((node) => node.removeAttribute('id'))
+    return clone.children.length > 0 || (clone.textContent ?? '').trim() !== '' ? clone.innerHTML : ''
+  }
+  const svg = el.querySelector('svg')
+  return svg === null ? '' : cloneIconHtml(svg)
+}
+
 function hasDialogAncestor(el: HTMLElement, boundary: Element): boolean {
   let node: Element | null = el
   while (node !== null) {
@@ -184,8 +196,7 @@ export function scanPanelListFrom(nav: Element | null): HarvestedChip[] {
     const id = `panel:${name}`
     if (seen.has(id)) continue
     seen.add(id)
-    const svg = el.querySelector('svg')
-    result.push({ id, kind: 'panel', name, iconHtml: svg === null ? '' : cloneIconHtml(svg), el })
+    result.push({ id, kind: 'panel', name, iconHtml: clonePanelIconHtml(el), el })
   }
   return result
 }

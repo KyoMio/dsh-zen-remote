@@ -322,10 +322,20 @@ test('MobileHomeChips: scanPanelListFrom harvests panel rows, excludes More/unpi
       return el.tagName === 'BUTTON' && cls.split(/\s+/).some((c) => c.endsWith('_panelRow'))
     }
     if (sel === '[class$="_panelTitle"]') return cls.split(/\s+/).some((c) => c.endsWith('_panelTitle'))
+    if (sel === '[class$="_panelGlyph"]') return cls.split(/\s+/).some((c) => c.endsWith('_panelGlyph'))
     if (sel === '[class$="_moreAnchor"]') return cls.split(/\s+/).some((c) => c.endsWith('_moreAnchor'))
     if (sel === '[data-mobile-nav]') return 'data-mobile-nav' in el.attrs
+    if (sel === '[id]') return 'id' in el.attrs
     if (sel === 'svg') return el.tagName === 'SVG'
     return false
+  }
+
+  const serializeNode = (node) => {
+    const tag = node.tagName.toLowerCase()
+    const attrStr = Object.entries(node.attrs)
+      .map(([k, v]) => ` ${k}="${String(v)}"`)
+      .join('')
+    return `<${tag}${attrStr}>${node.children.map(serializeNode).join('')}${node.textContent}</${tag}>`
   }
 
   const makeEl = (tag, attrs = {}, text = '') => {
@@ -341,7 +351,13 @@ test('MobileHomeChips: scanPanelListFrom harvests panel rows, excludes More/unpi
       getAttribute(k) { return k in this.attrs ? this.attrs[k] : null },
       removeAttribute(k) { delete this.attrs[k] },
       appendChild(c) { c.parentElement = this; this.children.push(c); return c },
-      cloneNode() { return makeEl(this.tagName, this.attrs, this.textContent) },
+      cloneNode(deep = false) {
+        const copy = makeEl(this.tagName, this.attrs, this.textContent)
+        if (deep) {
+          for (const c of this.children) copy.appendChild(c.cloneNode(true))
+        }
+        return copy
+      },
       matches(sel) { return matchesSelector(this, sel) },
       closest(sel) {
         let cur = this
@@ -370,7 +386,9 @@ test('MobileHomeChips: scanPanelListFrom harvests panel rows, excludes More/unpi
         walk(this)
         return out
       },
-      get innerHTML() { return `<${this.tagName.toLowerCase()} />` },
+      get innerHTML() {
+        return this.children.map(serializeNode).join('') + this.textContent
+      },
     }
     return el
   }
@@ -379,22 +397,40 @@ test('MobileHomeChips: scanPanelListFrom harvests panel rows, excludes More/unpi
 
   const entry1 = makeEl('div', { class: 'SidebarRoot_panelEntry' })
   const pluginsBtn = makeEl('button', { type: 'button', class: 'SidebarRoot_panelRow', 'aria-label': '插件' })
-  pluginsBtn.appendChild(makeEl('svg'))
+  const pluginsGlyph = makeEl('span', { class: 'SidebarRoot_panelGlyph', 'aria-hidden': 'true' })
+  pluginsGlyph.appendChild(makeEl('svg', { id: 'plug-svg' }))
+  pluginsBtn.appendChild(pluginsGlyph)
   pluginsBtn.appendChild(makeEl('span', { class: 'SidebarRoot_panelTitle' }, '插件'))
   const unpinBtn = makeEl('button', { type: 'button', class: 'SidebarRoot_panelUnpin', 'aria-label': 'Unpin' })
   entry1.appendChild(pluginsBtn)
   entry1.appendChild(unpinBtn)
   nav.appendChild(entry1)
 
+  const entrySkill = makeEl('div', { class: 'SidebarRoot_panelEntry' })
+  const skillBtn = makeEl('button', { type: 'button', class: 'SidebarRoot_panelRow', 'aria-label': 'Skill / MCP' })
+  const skillGlyph = makeEl('span', { class: 'SidebarRoot_panelGlyph', id: 'glyph-id', 'aria-hidden': 'true' })
+  skillGlyph.appendChild(makeEl('span', {
+    id: 'skv-icon-id',
+    class: 'SKV_panelIcon SKV_panelIconMerged',
+    style: 'width: 16px; height: 16px',
+  }))
+  skillBtn.appendChild(skillGlyph)
+  skillBtn.appendChild(makeEl('span', { class: 'SidebarRoot_panelTitle' }, 'Skill / MCP'))
+  entrySkill.appendChild(skillBtn)
+  nav.appendChild(entrySkill)
+
+  // Empty _panelGlyph + trailing SVG/badge must NOT steal trailing icon.
   const entry2 = makeEl('div', { class: 'SidebarRoot_panelEntry' })
   const autoBtn = makeEl('button', { type: 'button', class: 'SidebarRoot_panelRow', 'aria-label': '自动化任务' })
-  autoBtn.appendChild(makeEl('svg'))
+  autoBtn.appendChild(makeEl('span', { class: 'SidebarRoot_panelGlyph', 'aria-hidden': 'true' }))
   autoBtn.appendChild(makeEl('span', { class: 'SidebarRoot_panelTitle' }, '自动化任务'))
-  autoBtn.appendChild(makeEl('span', { class: 'SidebarRoot_panelTrailing' }, '3'))
+  const trailingSpan = makeEl('span', { class: 'SidebarRoot_panelTrailing' }, '3')
+  trailingSpan.appendChild(makeEl('svg'))
+  autoBtn.appendChild(trailingSpan)
   entry2.appendChild(autoBtn)
   nav.appendChild(entry2)
 
-  // Collapsed rail entry: _panelTitle absent, falls back to aria-label.
+  // Collapsed rail entry without _panelGlyph: falls back to aria-label & direct svg.
   const entry3 = makeEl('div', { class: 'SidebarRoot_panelEntry' })
   const marketBtn = makeEl('button', { type: 'button', class: 'SidebarRoot_panelRow', 'aria-label': '插件市场' })
   marketBtn.appendChild(makeEl('svg'))
@@ -469,10 +505,18 @@ test('MobileHomeChips: scanPanelListFrom harvests panel rows, excludes More/unpi
   })
 
   const panels = chipsMod.scanPanelListFrom(nav)
-  assert.deepEqual(panels.map((p) => p.name), ['插件', '自动化任务', '插件市场'])
-  assert.deepEqual(panels.map((p) => p.id), ['panel:插件', 'panel:自动化任务', 'panel:插件市场'])
-  assert.deepEqual(panels.map((p) => p.kind), ['panel', 'panel', 'panel'])
-  assert.deepEqual(panels.map((p) => p.el), [pluginsBtn, autoBtn, marketBtn])
+  assert.deepEqual(panels.map((p) => p.name), ['插件', 'Skill / MCP', '自动化任务', '插件市场'])
+  assert.deepEqual(panels.map((p) => p.id), ['panel:插件', 'panel:Skill / MCP', 'panel:自动化任务', 'panel:插件市场'])
+  assert.deepEqual(panels.map((p) => p.kind), ['panel', 'panel', 'panel', 'panel'])
+  assert.deepEqual(panels.map((p) => p.el), [pluginsBtn, skillBtn, autoBtn, marketBtn])
+
+  assert.match(panels[0].iconHtml, /^<svg/)
+  assert.doesNotMatch(panels[0].iconHtml, /\bid=/)
+  assert.match(panels[1].iconHtml, /SKV_panelIconMerged/)
+  assert.match(panels[1].iconHtml, /width: 16px; height: 16px/)
+  assert.doesNotMatch(panels[1].iconHtml, /\bid=/)
+  assert.equal(panels[2].iconHtml, '')
+  assert.match(panels[3].iconHtml, /^<svg/)
 
   // Render MobileHomeChips, run effects to populate harvested panels + footer, then re-render.
   chipsMod.MobileHomeChips({ t: (k) => k, sessionId: undefined, downloadSessionLog() {}, onOpenPanel: (start) => start(), onCustomize() {} })
@@ -493,7 +537,7 @@ test('MobileHomeChips: scanPanelListFrom harvests panel rows, excludes More/unpi
     const span = children.find((c) => c && typeof c === 'object' && c.type === 'span')
     return span?.props?.children
   })
-  assert.deepEqual(labels, ['插件', '自动化任务', '插件市场', 'Schedules'])
+  assert.deepEqual(labels, ['插件', 'Skill / MCP', '自动化任务', '插件市场', 'Schedules'])
 
   renderedChips[0].props.onClick()
   assert.equal(openedViaWrapper, 1)

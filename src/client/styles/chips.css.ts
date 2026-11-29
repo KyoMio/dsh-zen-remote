@@ -146,12 +146,20 @@ export const CHIPS_CSS = `/* ---------- chips row + settings entry (S5) --------
      uses, CSS wins over the presentational SVG attributes. */
   [data-mobile-nav="chip-harvest-icon"] {
     display: inline-flex;
+    align-items: center;
+    justify-content: center;
     flex: none;
   }
-  [data-mobile-nav="chip-harvest-icon"] svg {
+  [data-mobile-nav="chip-harvest-icon"] > * {
+    max-width: 16px;
+    max-height: 16px;
+  }
+  [data-mobile-nav="chip-harvest-icon"] svg,
+  [data-mobile-nav="chip-harvest-icon"] img {
     display: block;
     width: 16px;
     height: 16px;
+    object-fit: contain;
   }
 
   /* Customize sheet: toggle rows inside the SAME home-sheet-layer/mask/sheet
