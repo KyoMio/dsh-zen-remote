@@ -27,11 +27,18 @@ const PHONE = '(max-width: 767px)'
 const HEADER = '[data-phase] header'
 
 const PAIRS: ReadonlyArray<{ pill: string, trigger: string }> = [
-  { pill: '[data-activity-kind="subagent"]', trigger: `${HEADER} button[class$="_trigger"][aria-haspopup="tree"]` },
-  { pill: '[data-activity-kind="job"]', trigger: `${HEADER} button[class$="_trigger"]:not([aria-haspopup])` },
+  {
+    pill: '[data-activity-kind="subagent"]',
+    trigger: `${HEADER} button[class$="_trigger"][aria-haspopup="tree"], ${HEADER} button[class$="_trigger"][aria-haspopup="dialog"]`,
+  },
+  {
+    pill: '[data-activity-kind="job"]',
+    trigger: `${HEADER} button[class$="_trigger"]:not([aria-haspopup]):not([data-session-panel-toggle])`,
+  },
 ]
 
 const TAKEN = 'data-zen-overlay'
+const OVERLAID = 'data-zen-overlaid'
 
 function pin(el: HTMLElement, r: { left: number, top: number, width: number, height: number }, display?: string): void {
   el.style.setProperty('position', 'fixed', 'important')
@@ -48,6 +55,7 @@ function pin(el: HTMLElement, r: { left: number, top: number, width: number, hei
 function place(trigger: HTMLElement, pill: Element): void {
   const r = pill.getBoundingClientRect()
   if (r.width === 0 || r.height === 0) return
+  pill.setAttribute(OVERLAID, '')
   trigger.setAttribute(TAKEN, '')
   pin(trigger, r)
   trigger.style.setProperty('opacity', '0', 'important')
@@ -80,11 +88,15 @@ export function installNativeTriggerOverlay(ctx: ClientContext): void {
 
     const sync = (): void => {
       for (const { pill, trigger } of PAIRS) {
+        const p = document.querySelector<HTMLElement>(pill)
         const t = document.querySelector<HTMLElement>(trigger)
-        if (t === null) continue
-        const p = document.querySelector(pill)
+        if (t === null) {
+          if (p !== null && p.hasAttribute(OVERLAID)) p.removeAttribute(OVERLAID)
+          continue
+        }
         if (!phone.matches || p === null) {
           if (t.hasAttribute(TAKEN)) release(t)
+          if (p !== null && p.hasAttribute(OVERLAID)) p.removeAttribute(OVERLAID)
           continue
         }
         place(t, p)
@@ -107,6 +119,7 @@ export function installNativeTriggerOverlay(ctx: ClientContext): void {
       window.removeEventListener('resize', schedule)
       phone.removeEventListener('change', schedule)
       for (const t of document.querySelectorAll<HTMLElement>(`[${TAKEN}]`)) release(t)
+      for (const p of document.querySelectorAll<HTMLElement>(`[${OVERLAID}]`)) p.removeAttribute(OVERLAID)
     }
   }, 'dsh-zen-remote: native trigger overlay')
 }

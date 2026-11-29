@@ -40,7 +40,25 @@ const { join } = require('node:path')
 
 const ROOT = join(__dirname, '..')
 const TAKEN = 'data-zen-overlay'
+const OVERLAID = 'data-zen-overlaid'
 const PILL_RECT = { left: 300, top: 120, width: 60, height: 28 }
+
+function matchesSingle(selector, el) {
+  const parts = selector.trim().split(/\s+/)
+  if (!matchesCompound(parts[parts.length - 1], el)) return false
+  let node = el.parent
+  for (let i = parts.length - 2; i >= 0; i--) {
+    while (node !== null && !matchesCompound(parts[i], node)) node = node.parent
+    if (node === null) return false
+    node = node.parent
+  }
+  return true
+}
+
+/** Comma-separated selector lists of descendant chains — every selector the overlay uses. */
+function matches(selector, el) {
+  return selector.split(',').some((s) => matchesSingle(s, el))
+}
 
 function matchesCompound(compound, el) {
   const tokens = compound.match(/^[a-zA-Z][\w-]*|\[[^\]]+\]|:not\(\[[^\]]+\]\)/g) || []
@@ -61,19 +79,6 @@ function matchesCompound(compound, el) {
     } else if (tok !== '*' && el.tagName.toLowerCase() !== tok.toLowerCase()) {
       return false
     }
-  }
-  return true
-}
-
-/** Descendant combinators only — every selector the overlay uses. */
-function matches(selector, el) {
-  const parts = selector.trim().split(/\s+/)
-  if (!matchesCompound(parts[parts.length - 1], el)) return false
-  let node = el.parent
-  for (let i = parts.length - 2; i >= 0; i--) {
-    while (node !== null && !matchesCompound(parts[i], node)) node = node.parent
-    if (node === null) return false
-    node = node.parent
   }
   return true
 }
@@ -116,28 +121,43 @@ function makeEl(tag, attrs = {}, parent = null) {
 
 /** The header tree, with the switcher decoy FIRST in document order — the
  * exact shape that made the bare tree-popup selector grab the wrong button. */
-function buildTree() {
+function buildTree({ subagentPopup = 'tree', includeSessionPanelToggle = false, includeLegacySubagent = true, includeLegacyJob = true } = {}) {
   const body = makeEl('body')
   const phase = makeEl('div', { 'data-phase': 'active' }, body)
   const header = makeEl('header', {}, phase)
   const titleRow = makeEl('div', { class: 'KiGsTW_titleRow' }, header)
   const crumbs = makeEl('nav', { class: 'KiGsTW_crumbs' }, titleRow)
   const parentSeg = makeEl('div', { class: 'KiGsTW_crumbSeg' }, crumbs)
-  const switcher = makeEl('button', { class: 'KiGsTW_switcherTrigger', 'aria-haspopup': 'tree' }, parentSeg)
+  const switcher = makeEl('button', { class: 'KiGsTW_switcherTrigger', 'aria-haspopup': subagentPopup }, parentSeg)
   const currentSeg = makeEl('div', { class: 'KiGsTW_crumbSeg' }, crumbs)
-  const catalogRoot = makeEl('div', { class: 'ZxQ7_root' }, currentSeg)
-  const catalogTrigger = makeEl('button', { class: 'ZxQ7_trigger', 'aria-haspopup': 'tree' }, catalogRoot)
+  let catalogRoot = null
+  let catalogTrigger = null
+  if (includeLegacySubagent) {
+    catalogRoot = makeEl('div', { class: 'ZxQ7_root' }, currentSeg)
+    catalogTrigger = makeEl('button', { class: 'ZxQ7_trigger', 'aria-haspopup': subagentPopup }, catalogRoot)
+  }
   const actionsSlot = makeEl('div', { 'data-slot': 'conversation.session.header.actions' }, titleRow)
-  const jobRoot = makeEl('div', { class: 'Jb3_root' }, actionsSlot)
-  const jobTrigger = makeEl('button', { class: 'Jb3_trigger' }, jobRoot)
+  let jobRoot = null
+  let jobTrigger = null
+  if (includeLegacyJob) {
+    jobRoot = makeEl('div', { class: 'Jb3_root' }, actionsSlot)
+    jobTrigger = makeEl('button', { class: 'Jb3_trigger' }, jobRoot)
+  }
+  const utilitiesSlot = makeEl('div', { 'data-slot': 'conversation.session.header.utilities' }, titleRow)
+  const sessionPanelToggle = includeSessionPanelToggle
+    ? makeEl('button', { class: 'Sp1_trigger', 'data-session-panel-toggle': '' }, utilitiesSlot)
+    : null
   const pillbox = makeEl('div', {}, body)
   const subPill = makeEl('button', { 'data-activity-kind': 'subagent' }, pillbox)
   const jobPill = makeEl('button', { 'data-activity-kind': 'job' }, pillbox)
-  return { body, header, titleRow, switcher, catalogRoot, catalogTrigger, jobRoot, jobTrigger, subPill, jobPill }
+  return {
+    body, header, titleRow, switcher, catalogRoot, catalogTrigger,
+    jobRoot, jobTrigger, sessionPanelToggle, subPill, jobPill,
+  }
 }
 
-async function bootOverlay({ phone }) {
-  const tree = buildTree()
+async function bootOverlay({ phone, ...treeOpts }) {
+  const tree = buildTree(treeOpts)
   const rafCbs = []
   const listeners = {}
   const selectors = []
@@ -189,10 +209,55 @@ const HEADER_CSS = readFileSync(join(ROOT, 'src', 'client', 'styles', 'header.cs
 const LAYOUT_CSS = readFileSync(join(ROOT, 'src', 'client', 'styles', 'layout.css.ts'), 'utf8')
 const phone = HEADER_CSS.slice(HEADER_CSS.indexOf('@media (max-width: 767px)'))
 
-test('both the overlay and the fallback check use the class-tail tree selector', () => {
-  const selector = 'button[class$="_trigger"][aria-haspopup="tree"]'
-  assert.ok(OVERLAY_SRC.includes(selector), 'overlay PAIRS must narrow by the _trigger class tail')
-  assert.ok(HEADER_TSX.includes(selector), 'the pill fallback check must use the same selector')
+test('both the overlay and the fallback check use lockstep tree/dialog and non-panel-toggle selectors', () => {
+  const subSelector = '`${HEADER} button[class$="_trigger"][aria-haspopup="tree"], ${HEADER} button[class$="_trigger"][aria-haspopup="dialog"]`'
+  const jobSelector = '`${HEADER} button[class$="_trigger"]:not([aria-haspopup]):not([data-session-panel-toggle])`'
+  assert.ok(OVERLAY_SRC.includes(subSelector), 'overlay PAIRS must accept both tree and dialog catalog triggers')
+  assert.ok(HEADER_TSX.includes(subSelector), 'the pill fallback check must use the same subagent selector')
+  assert.ok(OVERLAY_SRC.includes(jobSelector), 'overlay PAIRS must exclude [data-session-panel-toggle] from jobs')
+  assert.ok(HEADER_TSX.includes(jobSelector), 'the pill fallback check must use the same jobs selector')
+})
+
+test('the overlay takes dialog subagent triggers too (0.2.2-rc.5) and ignores SessionPanelToggle (0.2.3-a3)', async () => {
+  const simDialog = await bootOverlay({ phone: true, subagentPopup: 'dialog' })
+  try {
+    simDialog.raf()
+    assert.ok(simDialog.catalogTrigger.hasAttribute(TAKEN), 'the 0.2.2 dialog catalog trigger is pinned over the pill')
+    assert.ok(simDialog.subPill.hasAttribute(OVERLAID), 'subPill marked overlaid when dialog trigger is pinned')
+    assert.equal(simDialog.switcher.hasAttribute(TAKEN), false, 'the dialog switcher stays untouched')
+  } finally { simDialog.cleanup() }
+
+  const simPanel = await bootOverlay({
+    phone: true,
+    subagentPopup: 'dialog',
+    includeLegacySubagent: false,
+    includeLegacyJob: false,
+    includeSessionPanelToggle: true,
+  })
+  try {
+    simPanel.raf()
+    assert.equal(simPanel.sessionPanelToggle.hasAttribute(TAKEN), false, 'SessionPanelToggle must never be grabbed as JOBS_TRIGGER')
+    assert.equal(simPanel.subPill.hasAttribute(OVERLAID), false, 'unmatched subPill keeps pointer-events for fallback click')
+    assert.equal(simPanel.jobPill.hasAttribute(OVERLAID), false, 'unmatched jobPill keeps pointer-events for fallback click')
+  } finally { simPanel.cleanup() }
+})
+
+test('header CSS hides non-slot _headerUtilities children (more menu) and gates activity-pill pointer-events on data-zen-overlaid', () => {
+  assert.match(
+    phone,
+    /\[data-phase\] header \[class\$="_headerUtilities"\] > :not\(\[data-slot="conversation\.session\.header\.utilities"\]\)\s*\{\s*display: none !important;/,
+    'contextMenu.button sibling inside _headerUtilities must be hidden on phone',
+  )
+  assert.match(
+    phone,
+    /\[data-mobile-nav="activity-pill"\]\s*\{[^}]*pointer-events: auto;/,
+    'activity-pill accepts taps by default so fallback works when no trigger overlays it',
+  )
+  assert.match(
+    phone,
+    /\[data-mobile-nav="activity-pill"\]\[data-zen-overlaid\]\s*\{\s*pointer-events: none;/,
+    'overlaid activity-pill disables pointer-events so taps reach the overlaid trigger above it',
+  )
 })
 
 test('the overlay takes the catalog trigger, never the breadcrumb switcher', async () => {
@@ -247,6 +312,8 @@ test('release() clears both the trigger and the anchor container', async () => {
       assert.equal(el.style.cssText, '', `${el.attrs.class} fully restored`)
       assert.equal(el.hasAttribute(TAKEN), false, `${el.attrs.class} unmarked`)
     }
+    assert.equal(sim.subPill.hasAttribute(OVERLAID), false, 'subPill overlay marker cleared on desktop')
+    assert.equal(sim.jobPill.hasAttribute(OVERLAID), false, 'jobPill overlay marker cleared on desktop')
     assert.equal(sim.switcher.style.cssText, '', 'the switcher was never touched in the first place')
   } finally { sim.cleanup() }
 })
@@ -260,6 +327,8 @@ test('unmount releases everything the overlay marked', async () => {
       assert.equal(el.style.cssText, '')
       assert.equal(el.hasAttribute(TAKEN), false)
     }
+    assert.equal(sim.subPill.hasAttribute(OVERLAID), false)
+    assert.equal(sim.jobPill.hasAttribute(OVERLAID), false)
   } finally { sim.cleanup() }
 })
 

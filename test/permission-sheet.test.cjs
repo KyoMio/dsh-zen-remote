@@ -9,7 +9,8 @@ const loadComposerCss = () => import('../src/client/styles/composer.css.ts')
 
 const ROOT = join(__dirname, '..')
 const ROW = '[data-slot="conversation.composer.bar"] [class$="_card"] > [class$="_row"]'
-const STD = `${ROW} > [class$="_trailing"] > [class$="_standardControls"]`
+const TRAILING = ':is([class$="_trailing"], [class*="_trailing "])'
+const STD = `${ROW} > ${TRAILING} > [class$="_standardControls"]`
 const MODEL = `${STD} > [data-slot="conversation.input.model"] > *:not([data-mobile-nav])`
 const MODEL_MENU = `:is(${MODEL} > [class$="_menu"], body > [id$="-menu"][class$="_menu"]:is([role="menu"], [role="group"]))`
 const PERM = `${ROW} > [class$="_tools"] > [class$="_modes"]`

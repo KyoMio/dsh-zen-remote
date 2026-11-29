@@ -286,7 +286,8 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
   [data-phase] header [data-slot="conversation.session.header.actions"] > :not([data-slot-item]),
   [data-phase] header [data-slot="conversation.session.header.actions"] > [data-slot-item] > *,
   [data-phase] header [data-slot="conversation.session.header.utilities"] > :not([data-slot-item]),
-  [data-phase] header [data-slot="conversation.session.header.utilities"] > [data-slot-item] > * {
+  [data-phase] header [data-slot="conversation.session.header.utilities"] > [data-slot-item] > *,
+  [data-phase] header [class$="_headerUtilities"] > :not([data-slot="conversation.session.header.utilities"]) {
     display: none !important;
   }
   /* DSH 0.1.5's third titleRow child: the right sidebar's ExpandButton
@@ -534,11 +535,11 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
   }
-  /* pointer-events:none so the invisible official trigger laid over this pill
-     (effects/native-trigger-overlay.ts) is what a tap reaches. The pill is
-     visuals only. */
+  /* Overlaid triggers sit above the pill (z-index: 3) and own the tap when
+     matched; without a matching trigger the pill accepts clicks directly
+     for its fallback action instead of letting taps hit header-viewrow. */
   [data-mobile-nav="activity-pill"] {
-    pointer-events: none;
+    pointer-events: auto;
     display: inline-flex;
     align-items: center;
     gap: 3px;
@@ -553,6 +554,9 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
     cursor: pointer;
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
+  }
+  [data-mobile-nav="activity-pill"][data-zen-overlaid] {
+    pointer-events: none;
   }
   [data-mobile-nav="activity-pill"]:active {
     opacity: .55;
