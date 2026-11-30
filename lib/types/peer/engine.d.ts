@@ -114,6 +114,8 @@ export interface PeerEngineOptions {
     pluginVersion?: () => string;
     recommendedGatewayVersion?: () => string;
     relayHandlerWaitMs?: number;
+    /** When set, restricts multi-edge relay probing and routing strictly to the matching official gateway origin. */
+    edgeRelayOrigin?: string | null;
 }
 export interface PeerEngineLeaveResult {
     ok: true;

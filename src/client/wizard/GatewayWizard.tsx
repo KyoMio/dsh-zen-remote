@@ -380,7 +380,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [peerStep, setPeerStep] = useState(0)
   const [peerOAuthUi, setPeerOAuthUi] = useState<PeerOAuthFooterState>({ stage: 'input', busy: false, canJoin: false, selectedName: '' })
   const peerOAuthActionsRef = useRef<PeerOAuthActions | null>(null)
-  const [peerRetestBusy, setPeerRetestBusy] = useState(false)
   const hasOfficialGateway = OFFICIAL_GATEWAY !== ''
   const showSelfHosted = !hasOfficialGateway || peerSelfHosted
   const [peerGatewayUrl, setPeerGatewayUrl] = useState('')
@@ -563,18 +562,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }
 
   const runPeerReprobe = async (): Promise<void> => {
-    setPeerRetestBusy(true)
     try {
       await fetch(CLIENT_PEER_REPROBE_ROUTE, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
       await loadPeerStatus()
     } catch {
-    } finally {
-      setPeerRetestBusy(false)
     }
   }
 
   const runPeerSelectRelay = async (relayId: string | null): Promise<void> => {
-    setPeerRetestBusy(true)
     try {
       await fetch(CLIENT_PEER_REPROBE_ROUTE, {
         method: 'POST',
@@ -583,8 +578,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       })
       await loadPeerStatus()
     } catch {
-    } finally {
-      setPeerRetestBusy(false)
     }
   }
 
@@ -2791,9 +2784,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           setPeerSelfHosted(true)
                         }}
                         onDone={() => setModalOpen(false)}
-                        onRetest={() => { void runPeerReprobe() }}
-                        onSelectRelay={(relayId) => { void runPeerSelectRelay(relayId) }}
-                        retestBusy={peerRetestBusy}
+                        hideEdgeSelector
                         hideActions
                       />
                     ) : (

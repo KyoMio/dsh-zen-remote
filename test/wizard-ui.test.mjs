@@ -142,7 +142,12 @@ test('active split pane uses fixed desktop height and inline self-hosted join us
 test('the self-hosted result uses the shared success view only after authorization, while OAuth can return to selection', () => {
   const wizard = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')
   const pairing = readFileSync(new URL('../src/client/wizard/PeerOAuthPairing.tsx', import.meta.url), 'utf8')
-  assert.match(wizard, /peerView\?\.configured === true && peerView\.gatewayState === 'authorized' \? \(\s+<PeerSuccess/)
+  const success = readFileSync(new URL('../src/client/wizard/PeerSuccess.tsx', import.meta.url), 'utf8')
+  assert.match(wizard, /peerView\?\.configured === true && peerView\.gatewayState === 'authorized' \? \(\s+<PeerSuccess[\s\S]*?hideEdgeSelector/)
+  assert.doesNotMatch(wizard, /onRetest=\{[\s\S]*checkingPeerResult/)
+  assert.match(success, /if \(hideEdgeSelector\) return t\('wizard\.peer\.pairing\.primary'\)/)
+  assert.match(success, /!hideEdgeSelector && \(\(status\.relayEdgeProbes/)
+  assert.match(pairing, /selected !== '' && \(preview === null \|\| preview\.length > 0\)/)
   assert.match(pairing, /stage === 'online' && live !== undefined && <PeerSuccess[\s\S]*onBack=\{\(\) => setStage\('select'\)\}/)
   assert.match(wizard, /sessionStorage\.setItem\(PEER_JOIN_RESUME, peerJoinMode\)[\s\S]*window\.location\.reload\(\)/)
   assert.doesNotMatch(wizard, /PEER_LIGHT_ORDER/)

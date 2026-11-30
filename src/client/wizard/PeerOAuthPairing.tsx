@@ -609,7 +609,7 @@ export function PeerOAuthPairing({
               ))}
             </div>
           )}
-          {selected !== '' && (
+          {selected !== '' && (preview === null || preview.length > 0) && (
             <section className="zr-wizard-probeBox">
               <div className="zr-wizard-probeHead">
                 <div className="zr-wizard-row">

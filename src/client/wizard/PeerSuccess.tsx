@@ -70,7 +70,8 @@ function formatNatLabel(t: PropsLocale<typeof NS>['t'], natType: PeerStatusView[
   }
 }
 
-function formatRelayRoute(t: PropsLocale<typeof NS>['t'], status: PeerStatusView): string {
+function formatRelayRoute(t: PropsLocale<typeof NS>['t'], status: PeerStatusView, hideEdgeSelector?: boolean): string {
+  if (hideEdgeSelector) return t('wizard.peer.pairing.primary')
   const route = status.relayRoute || t('wizard.peer.pairing.primary')
   const probe = status.relayEdgeProbes?.find((entry) => entry.relayId === status.relayRoute)
   const label = probe?.name || route
@@ -78,7 +79,7 @@ function formatRelayRoute(t: PropsLocale<typeof NS>['t'], status: PeerStatusView
 }
 
 /** Displays active peer relay path, NAT classification, edge probes, and node details. */
-export function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone, onRetest, onSelectRelay, retestBusy, hideActions }: PropsLocale<typeof NS> & {
+export function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone, onRetest, onSelectRelay, retestBusy, hideActions, hideEdgeSelector }: PropsLocale<typeof NS> & {
   status: PeerStatusView
   networkLabel?: string | undefined
   backLabel: string
@@ -88,6 +89,7 @@ export function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone
   onSelectRelay?: ((relayId: string | null) => void) | undefined
   retestBusy?: boolean | undefined
   hideActions?: boolean | undefined
+  hideEdgeSelector?: boolean | undefined
 }) {
   const controlState = status.gatewayState === 'authorized'
     ? t('wizard.peer.pairing.connected')
@@ -101,7 +103,7 @@ export function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone
     <div className="zr-wizard-statusCards">
       <div className="zr-wizard-statusCard">
         <span className="zr-wizard-statusLabel">{t('wizard.peer.pairing.relay')}</span>
-        <strong className="zr-wizard-statusValue">{formatRelayRoute(t, status)}</strong>
+        <strong className="zr-wizard-statusValue">{formatRelayRoute(t, status, hideEdgeSelector)}</strong>
       </div>
       <div className="zr-wizard-statusCard">
         <span className="zr-wizard-statusLabel">STUN / NAT</span>
@@ -112,7 +114,7 @@ export function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone
         <strong className="zr-wizard-statusValue">{controlState}</strong>
       </div>
     </div>
-    {((status.relayEdgeProbes && status.relayEdgeProbes.length > 0) || onRetest !== undefined) && (
+    {!hideEdgeSelector && ((status.relayEdgeProbes && status.relayEdgeProbes.length > 0) || onRetest !== undefined) && (
       <div className="zr-wizard-probeBox">
         <div className="zr-wizard-probeHead">
           <span className="zr-wizard-probeTitle">{t('wizard.peer.pairing.latency')}</span>

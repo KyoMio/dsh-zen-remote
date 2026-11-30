@@ -158,6 +158,8 @@ export interface PeerEngineOptions {
   pluginVersion?: () => string
   recommendedGatewayVersion?: () => string
   relayHandlerWaitMs?: number
+  /** When set, restricts multi-edge relay probing and routing strictly to the matching official gateway origin. */
+  edgeRelayOrigin?: string | null
 }
 
 export interface PeerEngineLeaveResult {
@@ -452,13 +454,24 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let recommendedPluginVersionFromGateway: string | null = null
   let gatewayWireCompatLevel: number | null = null
   let forceRelayFromGateway = false
+  let edgeRelayEnabled = true
   let lastWelcomeStun: unknown = null
   let activePeerTuning: PeerTuningConfig = { ...DEFAULT_PEER_TUNING }
   const members = new Map<string, MemberRec>()
   const offlinePeerNames = new Map<string, string>()
 
+  const isEdgeRelayAllowed = (gatewayHttpOrigin: string): boolean => {
+    if (options.edgeRelayOrigin === undefined) return true
+    if (options.edgeRelayOrigin === null || options.edgeRelayOrigin.trim() === '') return false
+    try {
+      return new URL(gatewayHttpOrigin).origin === new URL(options.edgeRelayOrigin).origin
+    } catch {
+      return false
+    }
+  }
+
   const sendGatewayBinary = (bytes: Uint8Array): void => {
-    if (edgeRelay.trySend(bytes)) return
+    if (edgeRelayEnabled && edgeRelay.trySend(bytes)) return
     if (ws === null || ws.state !== 'open') return
     try {
       ws.send(bytes, bytes[3] !== PeerFrameType.DATA)
@@ -574,7 +587,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     if (cur !== lastSelfLanKey) {
       lastSelfLanKey = cur
       selfLanReanchorEpoch += 1
-      if (gatewayState === 'authorized') edgeRelay.refresh()
+      if (edgeRelayEnabled && gatewayState === 'authorized') edgeRelay.refresh()
       return true
     }
     return false
@@ -931,7 +944,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       const status = message['status']
       if (status !== 'authorized' && status !== 'pending' && status !== 'mismatch' && status !== 'paused') return
       pendingJoinPermit = undefined
-      if (gatewayState !== 'authorized' || status !== 'authorized') edgeRelay.reset()
+      if (!edgeRelayEnabled || gatewayState !== 'authorized' || status !== 'authorized') edgeRelay.reset()
       if (wsClosedAfterOpen) {
         wsClosedAfterOpen = false
         selfWsReanchorEpoch += 1
@@ -1037,7 +1050,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       }
       return
     }
-    if (gatewayState === 'authorized' && edgeRelay.handle(message)) return
+    if (edgeRelayEnabled && gatewayState === 'authorized' && edgeRelay.handle(message)) return
+    if (!edgeRelayEnabled && (type === 'relay-catalog' || type === 'relay-ticket' || type === 'relay-residence')) return
     if (type === 'nat-updated' && gatewayState === 'authorized' && !forceRelayFromGateway) {
       const nextNat = message['natType']
       if (nextNat === 'public' || nextNat === 'cone' || nextNat === 'symmetric') {
@@ -1372,7 +1386,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       if (!stopped && gatewayState === 'authorized') {
         if (!forceRelayFromGateway && clock.now() >= nextStunRefreshAt &&
             (natType === null || natType === 'unknown' || [...members.values()].some(member => member.state === 'eligible' && !member.directActive))) {
-          const edge = edgeRelay.stunRoute
+          const edge = edgeRelayEnabled ? edgeRelay.stunRoute : null
           runStunProbeOnce(edge === null ? lastWelcomeStun : edge.stun, edge ?? undefined, true)
         }
         pathReportTimer = clock.setTimeout(tick, pathReportMs)
@@ -1826,13 +1840,15 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       if (joinPermit !== undefined && (parsed.joinKey !== undefined || !/^[A-Za-z0-9_-]{43}$/.test(joinPermit))) return { ok: false, code: 'invalid-permit' }
       const existing = readPeerNetwork(stateFile)
       const sameNet = existing?.networkId === parsed.networkId
+      const allowEdge = isEdgeRelayAllowed(parsed.httpOrigin)
       const nextPreferred = joinOptions?.preferredRelayId !== undefined
         ? joinOptions.preferredRelayId
         : (sameNet ? (existing?.preferredRelayId ?? null) : null)
-      const resolvedPreferred = typeof nextPreferred === 'string' && /^[a-z0-9][a-z0-9-]{0,47}$/.test(nextPreferred)
+      const resolvedPreferred = allowEdge && typeof nextPreferred === 'string' && /^[a-z0-9][a-z0-9-]{0,47}$/.test(nextPreferred)
         ? nextPreferred
         : null
       resetActiveSession()
+      edgeRelayEnabled = allowEdge
       pendingJoinPermit = joinPermit
       writePeerRevokedNotice(stateFile, undefined)
       writePeerNetwork(stateFile, {
@@ -1863,7 +1879,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       if (stopped) return false
       const net = readPeerNetwork(stateFile)
       if (net === undefined) return false
-      edgeRelay.setPreferredRelay(net.preferredRelayId ?? null)
+      edgeRelayEnabled = isEdgeRelayAllowed(net.gatewayHttpOrigin)
+      if (!edgeRelayEnabled) edgeRelay.reset()
+      edgeRelay.setPreferredRelay(edgeRelayEnabled ? (net.preferredRelayId ?? null) : null)
       capFromGateway = net.peerDirectMaxRttMsFromGateway ?? null
       networkId = net.networkId
       wsReconnectable = true
@@ -1931,6 +1949,11 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     },
 
     setPreferredRelay(relayId) {
+      if (!edgeRelayEnabled) {
+        setPeerPreferredRelay(stateFile, null)
+        edgeRelay.setPreferredRelay(null)
+        return
+      }
       if (relayId !== null && !/^[a-z0-9][a-z0-9-]{0,47}$/.test(relayId)) return
       setPeerPreferredRelay(stateFile, relayId)
       edgeRelay.setPreferredRelay(relayId)
@@ -1995,10 +2018,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     },
 
     reprobePunch() {
-      edgeRelay.refresh()
+      if (edgeRelayEnabled) edgeRelay.refresh()
       if (stopped || forceRelayFromGateway) return
       if (gatewayState === 'authorized') {
-        const edge = edgeRelay.stunRoute
+        const edge = edgeRelayEnabled ? edgeRelay.stunRoute : null
         runStunProbeOnce(edge === null ? lastWelcomeStun : edge.stun, edge ?? undefined, true)
       }
       if (punch === null) return
@@ -2113,9 +2136,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         directCapMs: directCap(),
         directCapSource: capFromGateway === null ? 'default' : 'gateway',
         forceRelay: forceRelayFromGateway,
-        relayRoute: edgeRelay.relayId,
-        preferredRelayId: edgeRelay.preferredRelayId,
-        relayEdgeProbes: edgeRelay.probes,
+        relayRoute: edgeRelayEnabled ? edgeRelay.relayId : null,
+        preferredRelayId: edgeRelayEnabled ? edgeRelay.preferredRelayId : null,
+        relayEdgeProbes: edgeRelayEnabled ? edgeRelay.probes : [],
         peerTuning: { ...activePeerTuning },
         versionSync,
       }

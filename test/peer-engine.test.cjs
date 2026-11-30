@@ -1386,7 +1386,7 @@ async function startProbeListener() {
   return { port: sock.address().port, packets, replyNonce, close: () => new Promise((resolve) => sock.close(resolve)) }
 }
 
-async function startBareNode(t, gateway, { udpProbe } = {}) {
+async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-bare-node-'))
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   const stateFile = path.join(home, 'zen-remote-state.json')
@@ -1409,6 +1409,7 @@ async function startBareNode(t, gateway, { udpProbe } = {}) {
     stunProbeTimeoutMs: 120,
     wsReconnectBaseMs: 40,
     ...(udpProbe === undefined ? {} : { udpProbe }),
+    ...(edgeRelayOrigin === undefined ? {} : { edgeRelayOrigin }),
     log: (line) => logs.push(line),
   })
   t.after(() => engine.stop())
@@ -1517,6 +1518,28 @@ test('nat-updated control message sets natType and reprobePunch re-triggers STUN
   await waitFor(() => listener.packets.length > beforeReprobe, 'reprobePunch sends fresh STUN probe')
   await sleep(150) // wait past 120ms timeout without reply
   assert.equal(node.engine.status().natType, 'cone', 'timeout does not clobber verified natType')
+})
+
+test('self-hosted gateway disables multi-edge relay probing and selection when edgeRelayOrigin mismatches', async (t) => {
+  const gateway = await startFakeWsGateway()
+  t.after(() => gateway.close())
+
+  gateway.welcome = authorizedWelcome()
+  const node = await startBareNode(t, gateway, { udpProbe: null, edgeRelayOrigin: 'https://official.example' })
+  await waitFor(() => node.engine.status().gatewayState === 'authorized', 'self-hosted authorized')
+
+  gateway.send({
+    type: 'relay-catalog',
+    relays: [{ relayId: 'edge-a', origin: 'http://127.0.0.1:19999', name: 'Edge A' }],
+    residences: [],
+  })
+  node.engine.setPreferredRelay('edge-a')
+  await sleep(60)
+  const status = node.engine.status()
+  assert.equal(status.relayRoute, null)
+  assert.equal(status.preferredRelayId, null)
+  assert.deepEqual(status.relayEdgeProbes, [])
+  assert.equal(readPeerNetwork(node.stateFile)?.preferredRelayId, undefined)
 })
 
 test('gateway control signaling: manual pending, paused/resume & denied/removed revocation notice', async (t) => {

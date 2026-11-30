@@ -53,6 +53,7 @@ import { handleShareExport, SHARE_EXPORT_ROUTE } from './share-export.js'
 import { createShareStore } from './share-store.js'
 import { createRelayPool } from './relay-pool.js'
 import { ensurePeerIdentity, readPeerNetwork } from './state-store.js'
+import { OFFICIAL_PAIRING_ORIGIN } from './official-pairing-origin.js'
 import type { RelayPool } from './relay-pool.js'
 import { createPeerEngine } from './peer/engine.js'
 import type { PeerEngine } from './peer/engine.js'
@@ -1751,6 +1752,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           serverName: () => resolveConfig(config, readFileConfig(), process.env).values.serverName,
           pluginVersion: () => pluginVersion,
           recommendedGatewayVersion: () => recommendedGatewayVersion,
+          edgeRelayOrigin: OFFICIAL_PAIRING_ORIGIN,
           // T4 peer-network-switch: the direct-path RTT cap's only production
           // source is the gateway's own word (welcome / network-updated →
           // peerNetwork.peerDirectMaxRttMsFromGateway). `options.directMaxRttMs`
