@@ -530,6 +530,42 @@ test('probe: the legacy {kind:zr-stun-reply, ip, port} reply shape still parses'
   }
 })
 
+test('probe: serverPortRole fallback handles port-rewritten stun-reply sources', async () => {
+  const dgram = require('node:dgram')
+  const altSocket = dgram.createSocket('udp4')
+  const responder = dgram.createSocket('udp4')
+  await Promise.all([
+    new Promise((resolve) => altSocket.bind(0, '127.0.0.1', resolve)),
+    new Promise((resolve) => responder.bind(0, '127.0.0.1', resolve)),
+  ])
+  const { port: primaryPort } = altSocket.address()
+  altSocket.on('message', (buf, rinfo) => {
+    const parsed = JSON.parse(buf.toString('utf8'))
+    const reply = Buffer.from(JSON.stringify({
+      type: 'stun-reply',
+      nonce: parsed.nonce,
+      reflexiveIp: '127.0.0.1',
+      reflexivePort: rinfo.port,
+      serverPortRole: 'primary',
+    }))
+    responder.send(reply, rinfo.port, '127.0.0.1')
+  })
+  try {
+    const result = await probeStunNatType({
+      primaryHost: '127.0.0.1',
+      primaryPort,
+      networkId: NET_ID,
+      identity: PROBE_IDENTITY,
+      timeoutMs: 300,
+    })
+    assert.match(result.reflexiveEndpoint, /^127\.0\.0\.1:\d+$/)
+    assert.equal(result.natType, 'unknown')
+  } finally {
+    await new Promise((resolve) => altSocket.close(resolve))
+    await new Promise((resolve) => responder.close(resolve))
+  }
+})
+
 test('two managers punch through real loopback UDP and derive interop E2EE ciphers < 200ms', async () => {
   const bReceived = defer()
   const pair = await establishPair({}, {

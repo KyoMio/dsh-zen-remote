@@ -5,6 +5,7 @@ type EdgeObservation = {
 };
 export type RelayEdgeProbe = {
     relayId: string;
+    name?: string;
     rttMs: number | null;
 };
 /**

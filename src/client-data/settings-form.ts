@@ -324,7 +324,7 @@ export interface PeerStatusView {
   relayRoute?: string
   preferredRelayId?: string | null
   natType?: string
-  relayEdgeProbes?: Array<{ relayId: string; rttMs: number | null }>
+  relayEdgeProbes?: Array<{ relayId: string; name?: string; rttMs: number | null }>
   maxPeers: number | undefined
   /** PC-11a: this machine's EFFECTIVE remote-mount cap, verbatim from the
    * body when it carried a safe integer in the config's own 1..64 band
@@ -546,9 +546,10 @@ export function derivePeerStatusView(body: unknown): PeerStatusView {
   const relayEdgeProbes = Array.isArray(safe.relayEdgeProbes) ? safe.relayEdgeProbes.flatMap((value: unknown) => {
     const probe = asRecord(value)
     const relayId = asStringSet(probe.relayId)
+    const name = asStringSet(probe.name)
     const rttMs = probe.rttMs
     return relayId !== '' && (rttMs === null || (typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs >= 0))
-      ? [{ relayId, rttMs }]
+      ? [{ relayId, ...(name !== '' ? { name } : {}), rttMs }]
       : []
   }) : undefined
   return {

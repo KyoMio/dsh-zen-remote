@@ -12,6 +12,15 @@ export const WIZARD_CSS = `
   display: none;
 }
 
+[data-zen-remote="wizard"],
+[data-zen-remote="wizard-card"],
+[data-zen-remote="wizard-modal"] {
+  --zr-success-fg: color-mix(in srgb, var(--dsw-alias-state-success-primary, #15803d) 72%, var(--dsw-alias-label-primary, #0f172a));
+  --zr-success-border: color-mix(in srgb, var(--zr-success-fg) 52%, transparent);
+  --zr-success-bg: color-mix(in srgb, var(--dsw-alias-state-success-primary, #16a34a) 10%, transparent);
+  --zr-success-solid: color-mix(in srgb, var(--dsw-alias-state-success-primary, #15803d) 82%, var(--dsw-alias-label-primary, #0f172a));
+}
+
 [data-zen-remote="wizard"] {
   display: flex;
   flex-direction: column;
@@ -82,8 +91,8 @@ export const WIZARD_CSS = `
   color: var(--dsw-alias-state-error-primary, #d5304f);
 }
 [data-zen-remote="wizard"] .zr-wizard-notice[data-tone="ok"] {
-  border-color: var(--dsw-alias-state-success-primary, #16a34a);
-  color: var(--dsw-alias-state-success-primary, #16a34a);
+  border-color: var(--zr-success-border);
+  color: var(--zr-success-fg);
 }
 
 /* Inline Status Overview Card (2x2 spacious layout, full text visibility) */
@@ -269,8 +278,8 @@ export const WIZARD_CSS = `
   box-shadow: 0 0 0 3px var(--dsw-alias-border-l2);
 }
 [data-zen-remote="wizard"] .zr-wizard-stepItem[data-state="done"] .zr-wizard-stepCircle {
-  background: var(--dsw-alias-state-success-primary, #16a34a);
-  border-color: var(--dsw-alias-state-success-primary, #16a34a);
+  background: var(--zr-success-solid);
+  border-color: var(--zr-success-solid);
   color: #fff;
 }
 [data-zen-remote="wizard"] .zr-wizard-stepText {
@@ -289,7 +298,7 @@ export const WIZARD_CSS = `
   font-weight: 500;
 }
 [data-zen-remote="wizard"] .zr-wizard-stepItem[data-state="done"] .zr-wizard-stepTag {
-  color: var(--dsw-alias-state-success-primary, #16a34a);
+  color: var(--zr-success-fg);
 }
 [data-zen-remote="wizard"] .zr-wizard-stepName {
   font-size: 13px;
@@ -315,7 +324,7 @@ export const WIZARD_CSS = `
   transition: background-color 200ms ease;
 }
 [data-zen-remote="wizard"] .zr-wizard-stepConnector[data-done="true"] {
-  background: var(--dsw-alias-state-success-primary, #16a34a);
+  background: var(--zr-success-solid);
 }
 [data-zen-remote="wizard"] .zr-wizard-stepIntro {
   font-size: 12.5px;
@@ -470,7 +479,7 @@ export const WIZARD_CSS = `
   padding: 1px 7px;
   border-radius: 999px;
   border: 1px solid var(--dsw-alias-border-l2);
-  color: var(--dsw-alias-state-success-primary, #16a34a);
+  color: var(--zr-success-fg);
   background: var(--dsw-alias-bg-layer-3, var(--dsw-alias-bg-module-platform));
 }
 [data-zen-remote="wizard"] .zr-wizard-hint {
@@ -633,6 +642,7 @@ export const WIZARD_CSS = `
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 6px;
 }
 [data-zen-remote="wizard"] .zr-wizard-btn:hover:not(:disabled),
 [data-zen-remote="wizard-card"] .zr-wizard-btn:hover:not(:disabled) {
@@ -706,7 +716,7 @@ export const WIZARD_CSS = `
   color: var(--dsw-alias-label-tertiary);
 }
 [data-zen-remote="wizard"] .zr-wizard-lightState[data-state="pass"] {
-  color: var(--dsw-alias-state-success-primary, #16a34a);
+  color: var(--zr-success-fg);
 }
 [data-zen-remote="wizard"] .zr-wizard-lightState[data-state="fail"] {
   color: var(--dsw-alias-state-error-primary, #d5304f);
@@ -720,7 +730,7 @@ export const WIZARD_CSS = `
   flex: none;
 }
 [data-zen-remote="wizard"] .zr-wizard-dot[data-state="pass"] {
-  background: var(--dsw-alias-state-success-primary, #16a34a);
+  background: var(--zr-success-solid);
 }
 [data-zen-remote="wizard"] .zr-wizard-dot[data-state="fail"] {
   background: var(--dsw-alias-state-error-primary, #d5304f);
@@ -853,7 +863,7 @@ export const WIZARD_CSS = `
 /* MS-8: the servers-modal state badge tones — green online, amber offline,
    red for a verdict only a re-pair or an upgrade fixes. */
 [data-zen-remote="wizard"] .zr-wizard-deviceBadge[data-tone="live"] {
-  color: var(--dsw-alias-state-success-primary, #16a34a);
+  color: var(--zr-success-fg);
 }
 [data-zen-remote="wizard"] .zr-wizard-deviceBadge[data-tone="warn"] {
   color: var(--dsw-alias-state-warning-primary, #b8860b);
@@ -1314,8 +1324,9 @@ body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
   font-weight: 600;
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-miniStep[data-done="true"] {
-  color: var(--dsw-alias-state-success-primary, #16a34a);
-  border-color: var(--dsw-alias-state-success-primary, #16a34a);
+  color: var(--zr-success-fg);
+  border-color: var(--zr-success-border);
+  background: var(--zr-success-bg);
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-textarea {
   height: auto;
@@ -1369,11 +1380,12 @@ body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
   to { transform: rotate(360deg); }
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-spinner {
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  border: 2px solid currentColor;
-  border-top-color: transparent;
+  box-sizing: border-box;
+  width: 13px;
+  height: 13px;
+  border-radius: 9999px;
+  border: 1.5px solid color-mix(in srgb, currentColor 28%, transparent);
+  border-top-color: currentColor;
   display: inline-block;
   flex: none;
   animation: zr-wizard-spin 700ms linear infinite;
@@ -1418,7 +1430,7 @@ body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: var(--dsw-alias-state-success-primary, #16a34a);
+  background: var(--zr-success-solid);
   flex: none;
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-networkHeader {
@@ -1508,8 +1520,14 @@ body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-probeSummary {
   font-size: 12px;
-  color: var(--dsw-alias-state-success-primary, #16a34a);
+  color: var(--zr-success-fg);
   font-weight: 600;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-probeNote {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--dsw-alias-label-tertiary);
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-relayChips {
   display: flex;
@@ -1560,8 +1578,9 @@ body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
   outline-offset: 1px;
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-relayChipBtn[data-recommended="true"] {
-  border-color: var(--dsw-alias-state-success-primary, #16a34a);
-  color: var(--dsw-alias-state-success-primary, #16a34a);
+  border-color: var(--zr-success-border);
+  color: var(--zr-success-fg);
+  background: var(--zr-success-bg);
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-relayChipBtn[data-selected="true"] {
   border: 2px solid var(--dsw-alias-label-primary);
@@ -1569,16 +1588,18 @@ body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
   font-weight: 600;
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-relayChipBtn[data-selected="true"][data-recommended="true"] {
-  border-color: var(--dsw-alias-state-success-primary, #16a34a);
-  color: var(--dsw-alias-state-success-primary, #16a34a);
+  border-color: var(--zr-success-solid);
+  color: var(--zr-success-fg);
+  background: var(--zr-success-bg);
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-relayChipBtn:disabled {
   opacity: 0.6;
   cursor: not-allowed;
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-relayChips li[data-recommended="true"] {
-  border-color: var(--dsw-alias-state-success-primary, #16a34a);
-  color: var(--dsw-alias-state-success-primary, #16a34a);
+  border-color: var(--zr-success-border);
+  color: var(--zr-success-fg);
+  background: var(--zr-success-bg);
   font-weight: 600;
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-monoInput {
@@ -1589,8 +1610,9 @@ body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
   display: flex;
   align-items: center;
   gap: 8px;
-  border: 1px solid var(--dsw-alias-state-success-primary, #16a34a);
-  color: var(--dsw-alias-state-success-primary, #16a34a);
+  border: 1px solid var(--zr-success-border);
+  color: var(--zr-success-fg);
+  background: var(--zr-success-bg);
   border-radius: 8px;
   padding: 10px 12px;
   font-size: 13px;

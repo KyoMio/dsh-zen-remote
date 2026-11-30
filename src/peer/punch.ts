@@ -326,6 +326,7 @@ export async function probeStunNatType(options: {
     if (typeof ip !== 'string' || ip.length === 0) return
     if (typeof port !== 'number' || !Number.isInteger(port) || port < 0 || port > 65535) return
     const slot = slots.get(rinfo.port)
+      ?? (parsed.serverPortRole === 'alt' ? 'alt' : parsed.serverPortRole === 'primary' ? 'primary' : undefined)
     if (!slot || replies.has(slot)) return
     replies.set(slot, { ip, port })
     if (replies.size === slots.size) {

@@ -374,6 +374,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [peerJoin, setPeerJoin] = useState<PeerJoinConfig>(() => emptyPeerJoin('invite'))
   const peerJoinMode = peerJoin.mode
   const [peerSelfHosted, setPeerSelfHosted] = useState(false)
+  const [peerResumeToSelect, setPeerResumeToSelect] = useState(false)
   const [selfHostedAdvancedOpen, setSelfHostedAdvancedOpen] = useState(false)
   const [peerOAuthGeneration, setPeerOAuthGeneration] = useState(0)
   const [peerStep, setPeerStep] = useState(0)
@@ -1592,9 +1593,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   })
   const serverScopeBridges = useMemo(() => bridgeRows.filter((row) => row.hasServerScope), [bridgeRows])
 
-  const openWizardAt = (targetStep: WizardStep, options?: { role?: WizardRole; target?: 'web' | 'desktop-client'; keepPeerRole?: boolean }): void => {
+  const openWizardAt = (targetStep: WizardStep, options?: { role?: WizardRole; target?: 'web' | 'desktop-client'; keepPeerRole?: boolean; resumePeerSelect?: boolean }): void => {
     setFormError(null)
     setSelfHostedAdvancedOpen(false)
+    setPeerResumeToSelect(options?.resumePeerSelect === true)
     if (targetStep === 'pick') setWizardRole('peer')
     else if (options?.role !== undefined) setWizardRole(options.role)
     if (options?.target !== undefined) setPairTarget(options.target)
@@ -1722,16 +1724,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 </button>
               </div>
               <div className="zr-wizard-row">
-                <button
-                  type="button"
-                  className="zr-wizard-btn"
-                  onClick={() => {
-                    setServerActionFailed(false)
-                    setServersModalOpen(true)
-                  }}
-                >
-                  {t('wizard.overview.manageServers')}
-                </button>
                 <button
                   type="button"
                   className="zr-wizard-btn zr-wizard-btnPrimary"
@@ -1973,24 +1965,29 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   className="zr-wizard-btn"
                   onClick={() => {
                     setPeerFail(null)
-                    openWizardAt('pick', { role: 'peer' })
+                    let isOfficialPeer = false
+                    if (hasOfficialGateway) {
+                      const peerOrigin = peerView?.gatewayOrigin ?? ''
+                      try {
+                        isOfficialPeer = peerOrigin === '' || new URL(peerOrigin).origin === new URL(OFFICIAL_GATEWAY).origin
+                      } catch {
+                        isOfficialPeer = false
+                      }
+                    }
+                    if (isOfficialPeer) {
+                      setPeerSelfHosted(false)
+                      setPeerOAuthGeneration((generation) => generation + 1)
+                      openWizardAt('pick', { role: 'peer', resumePeerSelect: true })
+                    } else {
+                      if (hasOfficialGateway) setPeerSelfHosted(true)
+                      openWizardAt('pick', { role: 'peer', resumePeerSelect: false })
+                    }
                   }}
                 >
                   {t('wizard.peer.rejoin')}
                 </button>
               </div>
               <div className="zr-wizard-row">
-                <button
-                  type="button"
-                  className="zr-wizard-btn"
-                  onClick={() => {
-                    setPeerActionFailed(false)
-                    setPeerNotice(undefined)
-                    setPeerDevicesModalOpen(true)
-                  }}
-                >
-                  {t('wizard.peer.devicesModalTitle')}
-                </button>
                 <button
                   type="button"
                   className="zr-wizard-btn"
@@ -2148,18 +2145,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 >
                   {t('wizard.overview.reconfigure')}
                 </button>
-                <button
-                  type="button"
-                  className="zr-wizard-btn"
-                  disabled={disabled}
-                  onClick={() => {
-                    setDeviceError(false)
-                    setRenamingDevice(null)
-                    setDevicesModalOpen(true)
-                  }}
-                >
-                  {t('wizard.overview.manageDevices')}
-                </button>
               </div>
               <div className="zr-wizard-row">
                 <button
@@ -2276,6 +2261,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             key={peerOAuthGeneration}
                             active={!showSelfHosted}
                             selectedRole={wizardRole === 'peer'}
+                            resumeToSelect={peerResumeToSelect}
+                            initialNetworkId={peerView?.networkId}
+                            initialPreferredRelayId={peerView?.preferredRelayId ?? null}
                             onSelectRole={() => setWizardRole('peer')}
                             actionsRef={peerOAuthActionsRef}
                             onStateChange={setPeerOAuthUi}
@@ -2471,9 +2459,13 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         type="button"
                         className="zr-wizard-btn"
                         disabled={peerOAuthUi.busy}
-                        onClick={() => peerOAuthActionsRef.current?.cancel()}
+                        onClick={() => {
+                          setPeerResumeToSelect(false)
+                          if (peerOAuthUi.stage === 'select') peerOAuthActionsRef.current?.backToStart()
+                          else peerOAuthActionsRef.current?.cancel()
+                        }}
                       >
-                        {t('wizard.peer.pairing.backRoles')}
+                        {peerOAuthUi.stage === 'joining' ? t('wizard.peer.pairing.cancel') : t('wizard.peer.pairing.backRoles')}
                       </button>
                       <div className="zr-wizard-row">
                         <button

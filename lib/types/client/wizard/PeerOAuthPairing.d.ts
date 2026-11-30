@@ -12,11 +12,15 @@ export type PeerOAuthActions = {
     cancel: () => void;
     join: () => void;
     backToSelect: () => void;
+    backToStart: () => void;
 };
 /** Multi-step OAuth pairing flow for connecting a peer node via the official gateway. */
-export declare function PeerOAuthPairing({ t, active, selectedRole, onSelectRole, prepare, onStep, onDone, onRetestLive, onSelectRelay, actionsRef, onStateChange, }: PropsLocale<typeof NS> & {
+export declare function PeerOAuthPairing({ t, active, selectedRole, resumeToSelect, initialNetworkId, initialPreferredRelayId, onSelectRole, prepare, onStep, onDone, onRetestLive, onSelectRelay, actionsRef, onStateChange, }: PropsLocale<typeof NS> & {
     active: boolean;
     selectedRole?: boolean | undefined;
+    resumeToSelect?: boolean | undefined;
+    initialNetworkId?: string | undefined;
+    initialPreferredRelayId?: string | null | undefined;
     onSelectRole?: (() => void) | undefined;
     prepare: () => Promise<void>;
     onStep: (step: number) => void;

@@ -184,6 +184,7 @@ export interface PeerStatusView {
     natType?: string;
     relayEdgeProbes?: Array<{
         relayId: string;
+        name?: string;
         rttMs: number | null;
     }>;
     maxPeers: number | undefined;

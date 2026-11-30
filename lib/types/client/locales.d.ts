@@ -606,7 +606,8 @@ export declare const zh: {
     readonly 'wizard.peer.pairing.automatic': "口令自动入网";
     readonly 'wizard.peer.pairing.manualAdmin': "由管理员人工审批";
     readonly 'wizard.peer.pairing.create': "创建并选中";
-    readonly 'wizard.peer.pairing.latency': "多边缘动态测速";
+    readonly 'wizard.peer.pairing.latency': "节点选择";
+    readonly 'wizard.peer.pairing.latencyNote': "测速仅供参考，建议选择地理位置最近的节点";
     readonly 'wizard.peer.pairing.measuring': "正在探测…";
     readonly 'wizard.peer.pairing.noMeasurements': "网关未提供可测速边缘。";
     readonly 'wizard.peer.pairing.recommended': "当前推荐边缘";

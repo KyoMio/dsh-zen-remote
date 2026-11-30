@@ -1038,6 +1038,13 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       return
     }
     if (gatewayState === 'authorized' && edgeRelay.handle(message)) return
+    if (type === 'nat-updated' && gatewayState === 'authorized' && !forceRelayFromGateway) {
+      const nextNat = message['natType']
+      if (nextNat === 'public' || nextNat === 'cone' || nextNat === 'symmetric') {
+        natType = nextNat
+      }
+      return
+    }
     if (type === 'denied') {
       clearAuthDeadline()
       // 拒绝在握手前后都可能到达（挂起时被踢 / 入网后被暂停）——必须在
@@ -1269,7 +1276,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       : parseWelcomeStun(welcomeStun)
     if (probe === null || probe.primaryPort < 1) {
       if (explicit === undefined) {
-        natType = 'unknown'
+        if (natType === null) natType = 'unknown'
         log('peer engine: STUN probe degraded to unknown — authorized welcome carries no usable stun ports')
       }
       return
@@ -1296,12 +1303,12 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     })
       .then((result) => {
         if (stopped || epoch !== connEpoch || edgeRelay.generation !== generation) return
-        natType = result.natType
+        if (result.natType !== 'unknown' || natType === null) natType = result.natType
         log(`peer engine: STUN probe → ${result.natType} (${result.reflexiveEndpoint ?? 'no reflexive answer'})`)
       })
       .catch(() => {
         if (stopped || epoch !== connEpoch || edgeRelay.generation !== generation) return
-        natType = 'unknown'
+        if (natType === null) natType = 'unknown'
       })
   }
 
@@ -1364,7 +1371,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       sendPathReport()
       if (!stopped && gatewayState === 'authorized') {
         if (!forceRelayFromGateway && clock.now() >= nextStunRefreshAt &&
-            [...members.values()].some(member => member.state === 'eligible' && !member.directActive)) {
+            (natType === null || natType === 'unknown' || [...members.values()].some(member => member.state === 'eligible' && !member.directActive))) {
           const edge = edgeRelay.stunRoute
           runStunProbeOnce(edge === null ? lastWelcomeStun : edge.stun, edge ?? undefined, true)
         }
@@ -1989,7 +1996,12 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
 
     reprobePunch() {
       edgeRelay.refresh()
-      if (punch === null || stopped || forceRelayFromGateway) return
+      if (stopped || forceRelayFromGateway) return
+      if (gatewayState === 'authorized') {
+        const edge = edgeRelay.stunRoute
+        runStunProbeOnce(edge === null ? lastWelcomeStun : edge.stun, edge ?? undefined, true)
+      }
+      if (punch === null) return
       for (const member of members.values()) {
         if (member.state !== 'eligible') continue
         try {

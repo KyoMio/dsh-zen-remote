@@ -5,13 +5,13 @@ import { signRelayEdgeProof } from './crypto.js'
 import { decodeFrameHeader, PeerFrameType } from './wire.js'
 import { WsClient } from './ws-client.js'
 
-type Endpoint = { relayId: string; origin: string }
+type Endpoint = { relayId: string; origin: string; name?: string }
 type Residence = { relayId: string; nodeId: string; generation: number; expiresAt: number }
 type TicketWaiter = (ticket: string | null) => void
 type Dialed = { ws: WsClient; generation: number; stun: unknown }
 type EdgeObservation = { origin: string; generation: number; stun: unknown }
 type ReceiveLink = Dialed & Endpoint
-export type RelayEdgeProbe = { relayId: string; rttMs: number | null }
+export type RelayEdgeProbe = { relayId: string; name?: string; rttMs: number | null }
 
 const CONFIRM_PROBE_MS = 3_000
 const IDLE_PROBE_MS = 5 * 60_000
@@ -93,7 +93,8 @@ function endpoint(value: unknown): Endpoint | null {
     const loopback = ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)
     if (url.origin !== row.origin || (url.protocol !== 'https:' && !(loopback && url.protocol === 'http:'))) return null
   } catch { return null }
-  return { relayId: row.relayId, origin: row.origin }
+  const name = typeof row.name === 'string' ? row.name.trim().slice(0, 64) : ''
+  return name !== '' ? { relayId: row.relayId, origin: row.origin, name } : { relayId: row.relayId, origin: row.origin }
 }
 
 function residence(value: unknown): Residence | null {
@@ -375,8 +376,10 @@ export class PeerEdgeRelay {
         return elapsed === null ? null : { ...ep, elapsed }
       }))
       if (this.#epoch !== epoch) return
-      this.#observations = endpoints.map(({ relayId }, index) => ({
-        relayId, rttMs: samples[index]?.elapsed === undefined ? null : Math.round(samples[index].elapsed),
+      this.#observations = endpoints.map(({ relayId, name }, index) => ({
+        relayId,
+        ...(name !== undefined ? { name } : {}),
+        rttMs: samples[index]?.elapsed === undefined ? null : Math.round(samples[index].elapsed),
       }))
       const available = samples.filter((sample) => sample !== null).sort((a, b) => a.elapsed - b.elapsed)
       const old = this.#receiver

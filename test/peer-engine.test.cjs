@@ -1499,6 +1499,26 @@ test('PC-01b/fix1: STUN follows WS connection generation, deduplicates resend, d
   assert.equal(node.engine.status().natType, null, 'late leave result does not land')
 })
 
+test('nat-updated control message sets natType and reprobePunch re-triggers STUN probe', async (t) => {
+  const gateway = await startFakeWsGateway()
+  const listener = await startProbeListener()
+  t.after(async () => { await listener.close(); await gateway.close() })
+
+  gateway.welcome = authorizedWelcome({ stun: { primaryPort: listener.port, altPort: null } })
+  const node = await startBareNode(t, gateway)
+  await waitFor(() => listener.packets.length >= 1, 'initial STUN packet sent')
+  await waitFor(() => node.engine.status().natType === 'unknown', 'initial unknown after timeout')
+
+  gateway.send({ type: 'nat-updated', natType: 'cone', reflexiveEndpoint: '203.0.113.9:43210' })
+  await waitFor(() => node.engine.status().natType === 'cone', 'nat-updated applied')
+
+  const beforeReprobe = listener.packets.length
+  node.engine.reprobePunch()
+  await waitFor(() => listener.packets.length > beforeReprobe, 'reprobePunch sends fresh STUN probe')
+  await sleep(150) // wait past 120ms timeout without reply
+  assert.equal(node.engine.status().natType, 'cone', 'timeout does not clobber verified natType')
+})
+
 test('gateway control signaling: manual pending, paused/resume & denied/removed revocation notice', async (t) => {
   const gateway = await startFakeWsGateway()
   t.after(() => gateway.close())

@@ -3,7 +3,7 @@ import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import type { PeerStatusView } from '../../client-data/settings-form.ts'
 import type { NS } from '../locales.ts'
 
-type RelayProbe = { relayId: string; rttMs: number | null }
+type RelayProbe = { relayId: string; name?: string | undefined; rttMs: number | null }
 
 export function RelayProbeChips({ t, values, recommended, selected, onSelect, busy }: PropsLocale<typeof NS> & {
   values: readonly RelayProbe[]
@@ -25,17 +25,18 @@ export function RelayProbeChips({ t, values, recommended, selected, onSelect, bu
           <span>{t('wizard.peer.pairing.autoSelect')}</span>
         </button>
       </li>
-      {values.map(({ relayId, rttMs }) => (
+      {values.map(({ relayId, name, rttMs }) => (
         <li key={relayId}>
           <button
             type="button"
             className="zr-wizard-relayChipBtn"
             data-selected={selected === relayId ? 'true' : undefined}
             data-recommended={recommended === relayId ? 'true' : undefined}
+            title={name ? `${name} (${relayId})` : relayId}
             disabled={busy}
             onClick={() => onSelect(selected === relayId ? null : relayId)}
           >
-            <span className="zr-wizard-relayChipId">{relayId}</span>
+            <span className="zr-wizard-relayChipId">{name || relayId}</span>
             <span className="zr-wizard-relayChipRtt">
               {rttMs === null ? t('wizard.peer.pairing.unreachable') : `${rttMs} ms`}
             </span>
@@ -45,9 +46,9 @@ export function RelayProbeChips({ t, values, recommended, selected, onSelect, bu
     </ul>
   }
   return <ul className="zr-wizard-relayChips">
-    {values.map(({ relayId, rttMs }) => (
-      <li key={relayId} data-recommended={recommended === relayId ? 'true' : undefined}>
-        <span className="zr-wizard-relayChipId">{relayId}</span>
+    {values.map(({ relayId, name, rttMs }) => (
+      <li key={relayId} data-recommended={recommended === relayId ? 'true' : undefined} title={name ? `${name} (${relayId})` : relayId}>
+        <span className="zr-wizard-relayChipId">{name || relayId}</span>
         <span className="zr-wizard-relayChipRtt">
           {rttMs === null ? t('wizard.peer.pairing.unreachable') : `${rttMs} ms`}
         </span>
@@ -72,7 +73,8 @@ function formatNatLabel(t: PropsLocale<typeof NS>['t'], natType: PeerStatusView[
 function formatRelayRoute(t: PropsLocale<typeof NS>['t'], status: PeerStatusView): string {
   const route = status.relayRoute || t('wizard.peer.pairing.primary')
   const probe = status.relayEdgeProbes?.find((entry) => entry.relayId === status.relayRoute)
-  return probe && probe.rttMs !== null ? `${route} · ${probe.rttMs} ms` : route
+  const label = probe?.name || route
+  return probe && probe.rttMs !== null ? `${label} · ${probe.rttMs} ms` : label
 }
 
 /** Displays active peer relay path, NAT classification, edge probes, and node details. */
@@ -125,6 +127,7 @@ export function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone
             </button>
           )}
         </div>
+        <p className="zr-wizard-probeNote">{t('wizard.peer.pairing.latencyNote')}</p>
         {status.relayEdgeProbes && status.relayEdgeProbes.length > 0 ? (
           <RelayProbeChips
             t={t}

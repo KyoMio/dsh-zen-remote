@@ -256,8 +256,8 @@ test('manual preferredRelayId switches immediately, stays pinned over faster edg
   const catalog = {
     type: 'relay-catalog',
     relays: [
-      { relayId: 'fast', origin: fastOrigin },
-      { relayId: 'slow', origin: slowOrigin },
+      { relayId: 'fast', name: 'San Jose (SJ)', origin: fastOrigin },
+      { relayId: 'slow', name: 'Taiwan (TW)', origin: slowOrigin },
     ],
     residences: [],
   }
@@ -267,6 +267,10 @@ test('manual preferredRelayId switches immediately, stays pinned over faster edg
   }
   assert.equal(relay.relayId, 'fast')
   assert.equal(relay.preferredRelayId, null)
+  assert.deepEqual(
+    relay.probes.map(({ relayId, name }) => ({ relayId, name })),
+    [{ relayId: 'fast', name: 'San Jose (SJ)' }, { relayId: 'slow', name: 'Taiwan (TW)' }],
+  )
 
   relay.setPreferredRelay('slow')
   for (let i = 0; i < 40 && relay.relayId !== 'slow'; i += 1) {

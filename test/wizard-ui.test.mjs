@@ -74,7 +74,8 @@ test('OAuth pairing uses the injected gateway and exposes network edits and edge
   assert.match(pairing, /'create', \{ name: name\.trim\(\), admissionMode \}/)
   assert.match(pairing, /'rename', \{ networkId: network\.id, name: rename\.trim\(\) \}/)
   const success = readFileSync(new URL('../src/client/wizard/PeerSuccess.tsx', import.meta.url), 'utf8')
-  assert.match(success, /values\.map\(\(\{ relayId, rttMs \}\)/)
+  assert.match(success, /values\.map\(\(\{ relayId, name, rttMs \}\)/)
+  assert.match(success, /\{name \|\| relayId\}/)
   assert.match(success, /<RelayProbeChips[\s\S]*values=\{status\.relayEdgeProbes\}[\s\S]*recommended=\{status\.relayRoute\}[\s\S]*selected=\{status\.preferredRelayId \?\? null\}[\s\S]*onSelect=\{onSelectRelay\}/)
   assert.doesNotMatch(success, /gatewayHostname|controlHost/)
   assert.match(pairing, /hostname\.replace\(\/\^console\\\.\//)
@@ -82,6 +83,10 @@ test('OAuth pairing uses the injected gateway and exposes network edits and edge
   assert.match(pairing, /const stepThreeDone = stage === 'online' && live\?\.gatewayState === 'authorized'/)
   assert.equal(zh['wizard.peer.pairing.controlPlane'], '网关')
   assert.equal(en['wizard.peer.pairing.controlPlane'], 'Gateway')
+  assert.equal(zh['wizard.peer.pairing.latency'], '节点选择')
+  assert.equal(en['wizard.peer.pairing.latency'], 'Edge node')
+  assert.ok(zh['wizard.peer.pairing.latencyNote'].includes('测速仅供参考'))
+  assert.ok(en['wizard.peer.pairing.latencyNote'].includes('reference only'))
   assert.match(pairing, /const OFFICIAL_GATEWAY = typeof __zrOfficialPairingOrigin === 'string' \? __zrOfficialPairingOrigin : ''/)
   assert.match(pairing, /'start', \{ mode \}/)
   assert.doesNotMatch(pairing, /gatewayField|zr-pairing-gateway|onGatewayChange/)
@@ -108,10 +113,18 @@ test('only an injected build shows the official pane, and inactive slide layers 
   assert.match(WIZARD_CSS, /opacity 240ms ease, transform 300ms/)
 })
 
-test('the rejoin and self-hosted result back actions return to peer configuration', () => {
+test('the rejoin and self-hosted result back actions return to peer configuration without duplicate management buttons', () => {
   const wizard = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')
-  assert.match(wizard, /setPeerFail\(null\)\s+openWizardAt\('pick', \{ role: 'peer' \}\)[\s\S]{0,100}wizard\.peer\.rejoin/)
+  const pairing = readFileSync(new URL('../src/client/wizard/PeerOAuthPairing.tsx', import.meta.url), 'utf8')
+  assert.match(wizard, /resumePeerSelect:\s*true[\s\S]{0,400}wizard\.peer\.rejoin/)
+  assert.match(pairing, /stageRef\.current === 'authorize'/)
+  assert.match(pairing, /resumeToSelect/)
+  assert.match(pairing, /backToStart/)
   assert.match(wizard, /backLabel=\{t\(peerJoinMode === 'gateway' \? 'wizard\.peer\.pairing\.backSelfHosted' : 'wizard\.peer\.pairing\.backInvite'\)\}\s+onBack=\{\(\) => \{\s+setStep\('pick'\)\s+setPeerSelfHosted\(true\)/)
+  // Each overview renders its management trigger once in tile 4 header, not duplicated in footer.
+  assert.equal(wizard.match(/t\('wizard\.overview\.manageServers'\)/g)?.length, 1)
+  assert.equal(wizard.match(/t\('wizard\.overview\.manageDevices'\)/g)?.length, 1)
+  assert.equal(wizard.match(/t\('wizard\.peer\.devicesModalTitle'\)/g)?.length, 3)
 })
 
 test('active split pane uses fixed desktop height and inline self-hosted join uses compact input with WizardCard popup', () => {
@@ -520,6 +533,7 @@ test('zh/en carry identical key sets, wizard keys + card step contracts + retire
     'wizard.overview.peerMountFull',
     'wizard.overview.peerNetworkCapNote', 'wizard.overview.peerMountedDiscovered', 'wizard.overview.peerDiscoveredCount',
     'wizard.peer.devicesModalTitle', 'wizard.peer.devicesModalSubtitle', 'wizard.peer.devicesModalEmpty',
+    'wizard.peer.pairing.latency', 'wizard.peer.pairing.latencyNote',
     'wizard.peer.devicePathLan', 'wizard.peer.devicePathP2p', 'wizard.peer.devicePathRelay',
     'wizard.peer.devicePathRelayDemoted',
     'wizard.peer.devicePathOffline', 'wizard.peer.devicePathMismatch', 'wizard.peer.deviceRtt',

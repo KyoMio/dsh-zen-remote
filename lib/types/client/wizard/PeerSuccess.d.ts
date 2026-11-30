@@ -3,6 +3,7 @@ import type { PeerStatusView } from '../../client-data/settings-form.ts';
 import type { NS } from '../locales.ts';
 type RelayProbe = {
     relayId: string;
+    name?: string | undefined;
     rttMs: number | null;
 };
 export declare function RelayProbeChips({ t, values, recommended, selected, onSelect, busy }: PropsLocale<typeof NS> & {
