@@ -11,6 +11,7 @@ import type { LogRingEntry } from './log-ring.js'
 import type { FetchRouteInterceptDiagnostics } from './fetch-route-intercept.js'
 import type { CurrentSessionRead, InterceptDiagnostics } from './intercept.js'
 import type { PluginRouteInterceptDiagnostics } from './plugin-route-intercept.js'
+import { OFFICIAL_PAIRING_ORIGIN } from './official-pairing-origin.js'
 import { sanitizeConsoleOrigin } from './peer/version-sync.js'
 import {
   assembleInviteUri,
@@ -523,6 +524,7 @@ function peerStatusBodyOf(engine: PeerEngine, options: ClientHandlerOptions): Re
     ...(typeof status.forceRelay === 'boolean' ? { forceRelay: status.forceRelay } : {}),
     ...(typeof status.relayRoute === 'string' ? { relayRoute: status.relayRoute } : {}),
     ...(status.relayEdgeProbes !== undefined ? { relayEdgeProbes: status.relayEdgeProbes } : {}),
+    ...(status.natType !== undefined ? { natType: status.natType } : {}),
     maxServers,
     mountedCount,
     limitReached: mountedCount >= maxServers,
@@ -580,6 +582,7 @@ interface GatewayNetworkCandidate {
   name: string
   admissionMode: string
   joinKey?: string
+  ownerPermit?: string
 }
 
 interface GatewaySelectionEntry {
@@ -685,7 +688,7 @@ function synthesizeGatewayInvite(
   host: { rawHost: string; hostname: string; port: number; tls: boolean },
   network: GatewayNetworkCandidate,
 ): string {
-  if (network.admissionMode !== 'manual' && network.joinKey !== undefined && network.joinKey !== '') {
+  if (network.ownerPermit === undefined && network.admissionMode !== 'manual' && network.joinKey !== undefined && network.joinKey !== '') {
     return formatInviteUri({
       host: `${host.rawHost}:${host.port}`,
       networkId: network.id,
@@ -1316,13 +1319,19 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           const body = await readJsonBody(req)
           if (body.action === 'start') {
             if (body.mode !== 'browser' && body.mode !== 'device') throw new PairingError('invalid-mode')
+            if ('gateway' in body) throw new PairingError('invalid-gateway')
+            if (OFFICIAL_PAIRING_ORIGIN === '') throw new PairingError('pairing-unavailable')
             responseJson(res, 200, { ok: true, ...await pairing.start({
-              gateway: body.gateway, deviceName: engine.pairingIdentity().deviceName, mode: body.mode,
+              gateway: OFFICIAL_PAIRING_ORIGIN, deviceName: engine.pairingIdentity().deviceName, mode: body.mode,
             }) })
           } else if (body.action === 'status') {
             responseJson(res, 200, { ok: true, ...pairing.status() })
           } else if (body.action === 'networks') {
             responseJson(res, 200, { ok: true, networks: await pairing.networks() })
+          } else if (body.action === 'profile') {
+            responseJson(res, 200, { ok: true, ...await pairing.profile() })
+          } else if (body.action === 'relays' && typeof body.networkId === 'string') {
+            responseJson(res, 200, { ok: true, relays: await pairing.relays(body.networkId) })
           } else if (body.action === 'create' && typeof body.name === 'string') {
             const mode = body.admissionMode
             if (mode !== undefined && mode !== 'key' && mode !== 'manual' && mode !== 'both') throw new PairingError('invalid-mode')
@@ -1421,7 +1430,9 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
               }
               selectionCache.delete(selectionToken)
               const synthesizedUri = synthesizeGatewayInvite(selectedEntry, matched)
-              const outcome = await engine.joinNetwork(synthesizedUri)
+              const outcome = matched.ownerPermit === undefined
+                ? await engine.joinNetwork(synthesizedUri)
+                : await engine.joinNetwork(synthesizedUri, matched.ownerPermit)
               if (outcome.ok) {
                 responseJson(res, 200, {
                   ok: true,
@@ -1514,12 +1525,13 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
               return
             }
 
+            const loginStartedAt = Date.now()
             let loginRes: Response
             try {
               loginRes = await fetchImpl(`${reachable.origin}/api/v1/auth/login`, {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ email, password }),
+                body: JSON.stringify({ email, password, devicePublicKeyHex: engine.pairingIdentity().publicKeyHex }),
                 redirect: 'manual',
                 signal: AbortSignal.timeout(CLAIM_TIMEOUT_MS),
               })
@@ -1550,6 +1562,8 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             let listFailureStatus: number | null = null
             let listFailureCode: string | null = null
             try {
+              const login = await loginRes.json().catch(() => null) as { data?: { ownerPermits?: Record<string, unknown> } } | null
+              const ownerPermits = login?.data?.ownerPermits
               const listRes = await fetchImpl(`${reachable.origin}/api/v1/networks`, {
                 method: 'GET',
                 headers: { cookie: sessionCookie },
@@ -1565,6 +1579,15 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
               } else {
                 const rawJson = JSON.parse(await listRes.text()) as unknown
                 networks = parseGatewayNetworkList(rawJson)
+                if (networks !== null && ownerPermits !== undefined) {
+                  const valid = networks.every((network) => {
+                    const permit = ownerPermits?.[network.id]
+                    if (typeof permit !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(permit)) return false
+                    network.ownerPermit = permit
+                    return true
+                  })
+                  if (!valid) networks = null
+                }
                 if (networks === null) {
                   listFailureStatus = 502
                   listFailureCode = 'gateway-unreachable'
@@ -1612,7 +1635,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
               }
               const nextToken = randomBytes(24).toString('hex')
               selectionCache.set(nextToken, {
-                expiresAt: Date.now() + GATEWAY_SELECTION_TTL_MS,
+                expiresAt: loginStartedAt + GATEWAY_SELECTION_TTL_MS,
                 rawHost: parsed.rawHost,
                 hostname: parsed.hostname,
                 port: parsed.port,
@@ -1632,7 +1655,9 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
               { rawHost: parsed.rawHost, hostname: parsed.hostname, port: parsed.port, tls: reachable.tls },
               matched,
             )
-            const outcome = await engine.joinNetwork(synthesizedUri)
+            const outcome = matched.ownerPermit === undefined
+              ? await engine.joinNetwork(synthesizedUri)
+              : await engine.joinNetwork(synthesizedUri, matched.ownerPermit)
             if (outcome.ok) {
               responseJson(res, 200, {
                 ok: true,

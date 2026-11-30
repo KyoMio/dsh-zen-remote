@@ -171,6 +171,8 @@ cd ~/.dsh/profiles/desktop && pnpm install
 
 多台电脑跨局域网 / 家宽 / NAT 连成一张双向互通网：**成员电脑无需公网 IP，也无需两两输入配对码**，并且本机原有的手机 PWA 扫码访问与锁屏推送完整保留。
 
+官方浏览器授权和设备码 OAuth 仅在构建时注入了 `ZR_OFFICIAL_PAIRING_ORIGIN` 的插件中可用。开源网关不提供 OAuth，请使用网关账号密码、邀请或人工审批入网。
+
 #### 1. 部署自建中继网关（`gateway-server/`，个人或团队仅需部署一台）
 
 > [!IMPORTANT]

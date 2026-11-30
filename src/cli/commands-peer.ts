@@ -1,6 +1,7 @@
 import { promptOrFail, MissingRequiredOptionError } from './bootstrap.js'
 import { parseGatewayJoinInput } from '../peer/crypto.js'
 import type { ParsedGatewayJoinInput } from '../peer/crypto.js'
+import { OFFICIAL_PAIRING_ORIGIN } from '../official-pairing-origin.js'
 import {
   CLIENT_PEER_STATUS_ROUTE,
   CLIENT_PEER_JOIN_ROUTE,
@@ -19,11 +20,11 @@ const ROLE_POLL_INTERVAL_DEFAULT_MS = 300
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
-async function authorizeDeviceCode(ctx: CliExecutionContext, gateway: string, human: { write(text: string): void }): Promise<string | null> {
+async function authorizeDeviceCode(ctx: CliExecutionContext, human: { write(text: string): void }): Promise<string | null> {
   const call = async (action: string, input: Record<string, unknown> = {}) => plainOf((await ctx.ipc.request(
     'POST', CLIENT_PEER_PAIRING_ROUTE, { action, ...input }, undefined, ctx.abortSignal,
   )).body)
-  const start = await call('start', { gateway, mode: 'device' })
+  const start = await call('start', { mode: 'device' })
   const deadline = start?.expiresAt
   if (start?.ok !== true || typeof start.authorizationUrl !== 'string' || typeof start.userCode !== 'string' || typeof deadline !== 'number') return null
   human.write(`${ctx.t('peer.oauth.verify', { url: start.authorizationUrl, code: start.userCode })}\n`)
@@ -358,16 +359,34 @@ export async function runPeerJoinCommand(ctx: CliExecutionContext): Promise<numb
       }
     }
 
-    const resolvedJoin = await resolveInvite(ctx)
-    if (resolvedJoin === null) return 1
-    const { raw: gatewayAddress, parsed: parsedJoin } = resolvedJoin
-    if (args.options.oauthDevice === true && (parsedJoin.kind !== 'gateway' || args.options.noWait || args.options.email !== undefined || args.options.password !== undefined)) {
-      human.write(`${t('peer.oauth.invalidOptions')}\n`)
-      return 1
+    let gatewayAddress = ''
+    let parsedJoin: ParsedGatewayJoinInput | null = null
+    if (args.options.oauthDevice === true) {
+      if (args.options.noWait || args.options.email !== undefined || args.options.password !== undefined) {
+        human.write(`${t('peer.oauth.invalidOptions')}\n`)
+        return 1
+      }
+      const providedTarget = ctx.args.target ?? ctx.args.options.invite
+      if (providedTarget !== undefined) {
+        const parsedTarget = parseGatewayJoinInput(providedTarget)
+        const targetOrigin = (() => {
+          try { return new URL(providedTarget.trim()).origin } catch { return '' }
+        })()
+        const officialOrigin = OFFICIAL_PAIRING_ORIGIN === '' ? '' : new URL(OFFICIAL_PAIRING_ORIGIN).origin
+        if (parsedTarget === null || parsedTarget.kind !== 'gateway' || officialOrigin === '' || targetOrigin !== officialOrigin) {
+          human.write(`${t('peer.oauth.invalidOptions')}\n`)
+          return 1
+        }
+      }
+    } else {
+      const resolvedJoin = await resolveInvite(ctx)
+      if (resolvedJoin === null) return 1
+      gatewayAddress = resolvedJoin.raw
+      parsedJoin = resolvedJoin.parsed
     }
     let gatewayEmail = ''
     let gatewayPassword = ''
-    if (parsedJoin.kind === 'gateway' && args.options.oauthDevice !== true) {
+    if (parsedJoin?.kind === 'gateway' && args.options.oauthDevice !== true) {
       gatewayEmail = (await promptOrFail({
         optionName: 'email',
         interactive: ctx.interactive,
@@ -398,7 +417,7 @@ export async function runPeerJoinCommand(ctx: CliExecutionContext): Promise<numb
     let oauthNetworkId: string | null = null
     if (args.options.oauthDevice === true) {
       deviceFlow = true
-      oauthNetworkId = await authorizeDeviceCode(ctx, gatewayAddress, human)
+      oauthNetworkId = await authorizeDeviceCode(ctx, human)
       if (ctx.abortSignal?.aborted) return 130
       if (oauthNetworkId === null) {
         human.write(`${t('peer.oauth.failed')}\n`)
@@ -413,7 +432,7 @@ export async function runPeerJoinCommand(ctx: CliExecutionContext): Promise<numb
     }) : await ipc.request(
       'POST',
       CLIENT_PEER_JOIN_ROUTE,
-      parsedJoin.kind === 'invite'
+      parsedJoin?.kind === 'invite'
         ? { inviteUri: parsedJoin.inviteUri }
         : {
             gatewayUrl: gatewayAddress,
@@ -424,7 +443,7 @@ export async function runPeerJoinCommand(ctx: CliExecutionContext): Promise<numb
     )
     let joinedBody = plainOf(joined.body)
     if (
-      parsedJoin.kind === 'gateway'
+      parsedJoin?.kind === 'gateway'
       && joined.status === 409
       && plainOf(joinedBody?.error)?.code === 'select-network'
       && Array.isArray(joinedBody?.networks)

@@ -136,6 +136,10 @@ export class RelayAuthority {
 
   catalog(admission: RelayAdmission): RelayEndpoint[] {
     if (!this.isCurrent(admission)) return [];
+    return this.healthyRelays();
+  }
+
+  healthyRelays(): RelayEndpoint[] {
     const now = this.now();
     return [...this.#relays.values()]
       .filter((relay) => !relay.draining && now - relay.seenAt < HEALTH_TTL_MS)

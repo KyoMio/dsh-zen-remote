@@ -50,10 +50,11 @@ function makePeerEngine(overrides = {}) {
   return {
     calls,
     engine: {
-      joinNetwork: async (invite) => {
-        calls.push(['join', invite])
+      joinNetwork: async (invite, permit) => {
+        calls.push(permit === undefined ? ['join', invite] : ['join', invite, permit])
         return overrides.joinResult ?? { ok: true }
       },
+      pairingIdentity: () => ({ publicKeyHex: 'a'.repeat(64), deviceName: 'test-device' }),
       leaveNetwork: () => {
         calls.push(['leave'])
         return overrides.leaveResult
@@ -132,6 +133,7 @@ test('PG-9 status: the mapped peer list rides without any key material', async (
       networkId: '0123456789abcdef',
       gatewayOrigin: 'http://10.0.0.1:4088',
       maxPeers: 8,
+      natType: 'cone',
       maxServers: 8,
       mountedCount: 1,
       limitReached: false,
@@ -1102,6 +1104,57 @@ test('PAS-4a peer join by gatewayUrl (Path A): credentials required, ephemeral l
     } finally {
       await closeServer(s2)
     }
+  }
+})
+
+test('password owner permits stay server-side across account network selection', async () => {
+  const { engine, calls } = makePeerEngine()
+  const networkId = 'aaaa111122223333'
+  const permit = 'p'.repeat(43)
+  const fetchImpl = async (url, init) => {
+    const path = new URL(url).pathname
+    if (path === '/peer/v1/ping') return Response.json({ ok: true, gateway: true })
+    if (path === '/api/v1/auth/login') {
+      assert.equal(JSON.parse(init.body).devicePublicKeyHex, 'a'.repeat(64))
+      return Response.json({ ok: true, data: { ownerPermits: { [networkId]: permit, bbbb444455556666: 'q'.repeat(43) } } },
+        { headers: { 'set-cookie': 'zr_gw_session=tok; Path=/' } })
+    }
+    if (path === '/api/v1/networks') return Response.json({ ok: true, data: [
+      { id: networkId, name: 'Home', admissionMode: 'key', joinUri: `zr-net://localhost:19393/${networkId}#secret` },
+      { id: 'bbbb444455556666', name: 'Studio', admissionMode: 'manual' },
+    ] })
+    if (path === '/api/v1/auth/logout') return Response.json({ ok: true })
+    throw new Error(`unexpected fetch: ${path}`)
+  }
+  const { server, port } = await startClientServer(makeRow(), { getPeerEngine: () => engine, fetchImpl })
+  const join = (body) => request(port, { method: 'POST', path: PEER_JOIN_PATH, headers: sameOrigin(port), body })
+  try {
+    const first = await join({ gatewayUrl: 'http://localhost:19393', email: 'u@example.test', password: 'pw' })
+    assert.equal(first.status, 409)
+    assert.equal(first.body.includes(permit), false)
+    const second = await join({ selectionToken: JSON.parse(first.body).selectionToken, networkId })
+    assert.equal(second.status, 200)
+    assert.deepEqual(calls, [['join', `zr-net://localhost:19393/${networkId}`, permit]])
+  } finally {
+    await closeServer(server)
+  }
+})
+
+test('pairing start refuses a caller-supplied gateway and uses official origin when configured', async () => {
+  const { engine } = makePeerEngine()
+  const { server, port } = await startClientServer(makeRow(), { getPeerEngine: () => engine })
+  const start = (body) => request(port, {
+    method: 'POST', path: routes.CLIENT_PEER_PAIRING_ROUTE, headers: sameOrigin(port),
+    body: { action: 'start', mode: 'browser', ...body },
+  })
+  try {
+    const external = await start({ gateway: 'https://external.example.test' })
+    assert.equal(external.status, 400)
+    assert.equal(JSON.parse(external.body).error.code, 'invalid-gateway')
+    const { OFFICIAL_PAIRING_ORIGIN } = require('../lib/official-pairing-origin.js')
+    assert.notEqual(OFFICIAL_PAIRING_ORIGIN, '')
+  } finally {
+    await closeServer(server)
   }
 })
 

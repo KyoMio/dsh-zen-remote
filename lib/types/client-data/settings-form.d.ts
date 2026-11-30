@@ -179,6 +179,12 @@ export interface PeerStatusView {
     deniedReason?: string | undefined;
     networkId: string | undefined;
     gatewayOrigin: string | undefined;
+    relayRoute?: string;
+    natType?: string;
+    relayEdgeProbes?: Array<{
+        relayId: string;
+        rttMs: number | null;
+    }>;
     maxPeers: number | undefined;
     /** PC-11a: this machine's EFFECTIVE remote-mount cap, verbatim from the
      * body when it carried a safe integer in the config's own 1..64 band

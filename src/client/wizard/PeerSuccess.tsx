@@ -1,0 +1,124 @@
+import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
+
+import type { PeerStatusView } from '../../client-data/settings-form.ts'
+import type { NS } from '../locales.ts'
+
+type RelayProbe = { relayId: string; rttMs: number | null }
+
+export function RelayProbeChips({ t, values, recommended }: PropsLocale<typeof NS> & {
+  values: readonly RelayProbe[]
+  recommended?: string | undefined
+}) {
+  return <ul className="zr-wizard-relayChips">
+    {values.map(({ relayId, rttMs }) => (
+      <li key={relayId} data-recommended={recommended === relayId ? 'true' : undefined}>
+        <span className="zr-wizard-relayChipId">{relayId}</span>
+        <span className="zr-wizard-relayChipRtt">
+          {rttMs === null ? t('wizard.peer.pairing.unreachable') : `${rttMs} ms`}
+        </span>
+      </li>
+    ))}
+  </ul>
+}
+
+function formatNatLabel(t: PropsLocale<typeof NS>['t'], natType: PeerStatusView['natType']): string {
+  switch (natType) {
+    case 'public':
+      return t('wizard.peer.pairing.natPublic')
+    case 'cone':
+      return t('wizard.peer.pairing.natCone')
+    case 'symmetric':
+      return t('wizard.peer.pairing.natSymmetric')
+    default:
+      return t('wizard.peer.pairing.unknown')
+  }
+}
+
+function formatRelayRoute(t: PropsLocale<typeof NS>['t'], status: PeerStatusView): string {
+  const route = status.relayRoute || t('wizard.peer.pairing.primary')
+  const probe = status.relayEdgeProbes?.find((entry) => entry.relayId === status.relayRoute)
+  return probe && probe.rttMs !== null ? `${route} · ${probe.rttMs} ms` : route
+}
+
+function gatewayHostname(origin: string | undefined): string {
+  if (!origin) return ''
+  try {
+    return new URL(origin).hostname
+  } catch {
+    return origin
+  }
+}
+
+/** Displays active peer relay path, NAT classification, edge probes, and node details. */
+export function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone, onRetest, retestBusy, hideActions }: PropsLocale<typeof NS> & {
+  status: PeerStatusView
+  networkLabel?: string | undefined
+  backLabel: string
+  onBack: () => void
+  onDone: () => void
+  onRetest?: (() => void) | undefined
+  retestBusy?: boolean | undefined
+  hideActions?: boolean | undefined
+}) {
+  const controlHost = gatewayHostname(status.gatewayOrigin)
+  const controlState = status.gatewayState === 'authorized'
+    ? t('wizard.peer.pairing.connected')
+    : t('wizard.peer.pairing.reconnecting')
+  const controlValue = controlHost ? `${controlHost} · ${controlState}` : controlState
+
+  return <div className="zr-wizard-formStack">
+    <p role="status" className="zr-wizard-peerSuccess">
+      <span className="zr-wizard-liveDot" aria-hidden="true" />
+      <span>{t('wizard.peer.pairing.online')}{networkLabel ? ` · ${networkLabel}` : ''}</span>
+    </p>
+    <div className="zr-wizard-statusCards">
+      <div className="zr-wizard-statusCard">
+        <span className="zr-wizard-statusLabel">{t('wizard.peer.pairing.relay')}</span>
+        <strong className="zr-wizard-statusValue">{formatRelayRoute(t, status)}</strong>
+      </div>
+      <div className="zr-wizard-statusCard">
+        <span className="zr-wizard-statusLabel">STUN / NAT</span>
+        <strong className="zr-wizard-statusValue">{formatNatLabel(t, status.natType)}</strong>
+      </div>
+      <div className="zr-wizard-statusCard">
+        <span className="zr-wizard-statusLabel">{t('wizard.peer.pairing.controlPlane')}</span>
+        <strong className="zr-wizard-statusValue">{controlValue}</strong>
+      </div>
+    </div>
+    {((status.relayEdgeProbes && status.relayEdgeProbes.length > 0) || onRetest !== undefined) && (
+      <div className="zr-wizard-probeBox">
+        <div className="zr-wizard-probeHead">
+          <span className="zr-wizard-probeTitle">{t('wizard.peer.pairing.latency')}</span>
+          {onRetest !== undefined && (
+            <button
+              type="button"
+              className="zr-wizard-linkBtn"
+              disabled={retestBusy}
+              onClick={onRetest}
+            >
+              {retestBusy ? t('wizard.peer.pairing.measuring') : t('wizard.peer.pairing.retest')}
+            </button>
+          )}
+        </div>
+        {status.relayEdgeProbes && status.relayEdgeProbes.length > 0 ? (
+          <RelayProbeChips t={t} values={status.relayEdgeProbes} recommended={status.relayRoute} />
+        ) : (
+          <p className="zr-wizard-hint">{t('wizard.peer.pairing.noMeasurements')}</p>
+        )}
+      </div>
+    )}
+    <details className="zr-wizard-statusDetails">
+      <summary>{t('wizard.peer.pairing.status')}</summary>
+      <div className="zr-wizard-statusDetailsBody">
+        <p>{t('wizard.peer.pairing.nodeId')}: <code>{status.nodeId}</code></p>
+        <p>{t('wizard.peer.pairing.mounted')}: <code>{status.mountedCount ?? '—'}</code></p>
+      </div>
+    </details>
+    {!hideActions && (
+      <div className="zr-wizard-row" style={{ justifyContent: 'space-between' }}>
+        <button type="button" className="zr-wizard-btn" onClick={onBack}>{backLabel}</button>
+        <button type="button" className="zr-wizard-btn zr-wizard-btnPrimary" onClick={onDone}>{t('wizard.peer.pairing.done')}</button>
+      </div>
+    )}
+  </div>
+}

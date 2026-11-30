@@ -15,10 +15,9 @@ import type {
 } from './http/auth.js';
 import { buildAccountRoutes } from './http/routes-account.js';
 import { buildNetworkRoutes } from './http/routes-networks.js';
-import { buildPairingOAuthRoutes } from './http/routes-pairing-oauth.js';
 import { buildRelayControlRoutes } from './http/routes-relay-control.js';
 import type { NatObservation } from './peer-hub/udp-stun.js';
-import type { PairingOAuth } from './http/pairing-oauth.js';
+import type { OwnerPermits } from './peer-hub/owner-permits.js';
 import type { RelayAuthority } from './peer-hub/relay-authority.js';
 import { buildAdminRoutes } from './http/routes-admin.js';
 import { buildTopologyRoutes } from './http/routes-topology.js';
@@ -87,7 +86,7 @@ export interface GatewayApiServerOptions {
   tls?: GatewayTlsBridge;
   /** T5 容器内热更新控制器（/admin/runtime 与 /admin/update* 使用） */
   update?: GatewayUpdateBridge;
-  pairingOAuth?: PairingOAuth;
+  ownerPermits?: OwnerPermits;
   relayAuthority?: RelayAuthority;
   onRelayNat?: (record: NatObservation) => void;
 }
@@ -224,13 +223,13 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
       ...buildAuthRoutes(),
       ...buildAccountRoutes(),
       ...buildNetworkRoutes(),
-      ...(options.pairingOAuth !== undefined ? buildPairingOAuthRoutes(options.pairingOAuth) : []),
       ...(options.relayAuthority !== undefined ? buildRelayControlRoutes(options.relayAuthority, options.onRelayNat) : []),
       ...buildAdminRoutes(),
       ...(options.topology !== undefined ? buildTopologyRoutes() : []),
     ],
     ctx: {
       store: cachedStore,
+      ownerPermits: options.ownerPermits,
       masterKey: options.masterKey,
       config,
       runtime: options.runtime ?? NOOP_RUNTIME_STATS,

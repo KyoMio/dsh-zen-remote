@@ -1,10 +1,28 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 
-import { CLIENT_PEER_LEAVE_ROUTE, CLIENT_PEER_PAIRING_ROUTE, CLIENT_PEER_STATUS_ROUTE } from '../../client-data/settings-form.ts'
+import { CLIENT_PEER_LEAVE_ROUTE, CLIENT_PEER_PAIRING_ROUTE, CLIENT_PEER_STATUS_ROUTE, derivePeerStatusView, type PeerStatusView } from '../../client-data/settings-form.ts'
+import type { NS } from '../locales.ts'
+import { PeerSuccess, RelayProbeChips } from './PeerSuccess.tsx'
 
-type Network = { id: string; name: string }
+declare const __zrOfficialPairingOrigin: string
+export const OFFICIAL_GATEWAY = typeof __zrOfficialPairingOrigin === 'string' ? __zrOfficialPairingOrigin : ''
+type Network = { id: string; name: string; admissionMode: 'key' | 'manual' | 'both' }
 type RelayProbe = { relayId: string; rttMs: number | null }
-type Stage = 'input' | 'authorize' | 'select' | 'joining' | 'online'
+export type PeerOAuthStage = 'input' | 'authorize' | 'select' | 'joining' | 'online'
+
+export type PeerOAuthFooterState = {
+  stage: PeerOAuthStage
+  busy: boolean
+  canJoin: boolean
+  selectedName: string
+}
+
+export type PeerOAuthActions = {
+  cancel: () => void
+  join: () => void
+  backToSelect: () => void
+}
 
 async function pairing<T>(action: string, input: Record<string, unknown> = {}, signal?: AbortSignal): Promise<T> {
   const res = await fetch(CLIENT_PEER_PAIRING_ROUTE, {
@@ -15,42 +33,124 @@ async function pairing<T>(action: string, input: Record<string, unknown> = {}, s
   return data as T
 }
 
-export function PeerOAuthPairing({ prepare, onOnline, gateway, onGatewayChange }: {
-  prepare: () => Promise<void>; onOnline: () => void; gateway: string; onGatewayChange: (value: string) => void
+function hostFromOrigin(origin: string): string {
+  if (origin === '') return ''
+  try {
+    return new URL(origin).hostname
+  } catch {
+    return origin
+  }
+}
+
+/** Multi-step OAuth pairing flow for connecting a peer node via the official gateway. */
+export function PeerOAuthPairing({
+  t,
+  active,
+  selectedRole = true,
+  onSelectRole,
+  prepare,
+  onStep,
+  onDone,
+  onRetestLive,
+  actionsRef,
+  onStateChange,
+}: PropsLocale<typeof NS> & {
+  active: boolean
+  selectedRole?: boolean | undefined
+  onSelectRole?: (() => void) | undefined
+  prepare: () => Promise<void>
+  onStep: (step: number) => void
+  onDone: () => void
+  onRetestLive?: (() => Promise<void>) | undefined
+  actionsRef?: { current: PeerOAuthActions | null } | undefined
+  onStateChange?: ((state: PeerOAuthFooterState) => void) | undefined
 }) {
-  const zh = (document.documentElement.lang || navigator.language).toLowerCase().startsWith('zh')
-  const [stage, setStage] = useState<Stage>('input')
+  const [stage, setStage] = useState<PeerOAuthStage>('input')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [authorizationUrl, setAuthorizationUrl] = useState('')
+  const [userCode, setUserCode] = useState('')
+  const [copiedCode, setCopiedCode] = useState(false)
+  const [account, setAccount] = useState('')
   const [networks, setNetworks] = useState<Network[]>([])
   const [selected, setSelected] = useState('')
   const [name, setName] = useState('')
   const [rename, setRename] = useState('')
+  const [renaming, setRenaming] = useState('')
+  const [creating, setCreating] = useState(false)
   const [admissionMode, setAdmissionMode] = useState<'both' | 'manual'>('both')
   const [pending, setPending] = useState(false)
-  const [route, setRoute] = useState('')
-  const [probes, setProbes] = useState<RelayProbe[]>([])
+  const [preview, setPreview] = useState<RelayProbe[] | null>(null)
+  const [retest, setRetest] = useState(0)
+  const [retestLiveBusy, setRetestLiveBusy] = useState(false)
+  const [live, setLive] = useState<PeerStatusView>()
   const started = useRef(false)
   const flow = useRef<AbortController | null>(null)
+  const probeCache = useRef<{ key: string; retest: number; probes: RelayProbe[] } | null>(null)
+
+  const officialHost = hostFromOrigin(OFFICIAL_GATEWAY)
 
   const errorText = error === 'expired' || error === 'expired_token'
-    ? (zh ? '请求已超时，请重新开始。' : 'The request timed out. Start again.')
+    ? (t('wizard.peer.pairing.timeout'))
     : error === 'denied'
-      ? (zh ? '授权或入网请求已被拒绝。' : 'Authorization or network access was denied.')
+      ? (t('wizard.peer.pairing.denied'))
       : error === 'oauth-unavailable'
-        ? (zh ? '此网关不支持浏览器授权。请使用自建网关或邀请链接加入。' : 'This gateway does not support browser authorization. Use your own gateway or an invite link instead.')
-        : error === 'missing-gateway'
-          ? (zh ? '请输入网关地址。' : 'Enter a gateway address.')
-          : (zh ? '操作未完成，请检查网关地址与连接后重试。' : 'The operation did not complete. Check the gateway address and connection, then retry.')
-
-  useEffect(() => () => {
-    flow.current?.abort()
-    if (started.current) void pairing('cancel').catch(() => {})
-  }, [])
+        ? (t('wizard.peer.pairing.unavailable'))
+        : (t('wizard.peer.pairing.failed'))
 
   useEffect(() => {
-    if (stage !== 'authorize' && stage !== 'joining' && stage !== 'online') return
+    if (!active) return
+    return () => {
+      flow.current?.abort()
+      if (started.current) {
+        started.current = false
+        void pairing('cancel').catch(() => {})
+      }
+    }
+  }, [active])
+
+  useEffect(() => {
+    if (active) onStep(stage === 'online' ? 2 : stage === 'select' || stage === 'joining' ? 1 : 0)
+  }, [active, onStep, stage])
+
+  useEffect(() => {
+    if (!active || stage !== 'select' || selected === '') {
+      setPreview(null)
+      return
+    }
+    const abort = new AbortController()
+    void pairing<{ relays: { relayId: string; origin: string }[] }>('relays', { networkId: selected }, abort.signal)
+      .then(async ({ relays }) => {
+        if (abort.signal.aborted) return
+        const relayKey = relays.map((entry) => `${entry.relayId}=${entry.origin}`).sort().join('|')
+        const cached = probeCache.current
+        if (cached !== null && cached.key === relayKey && cached.retest === retest) {
+          setPreview(cached.probes)
+          return
+        }
+        setPreview(null)
+        const samples = await Promise.all(relays.map(async ({ relayId, origin }): Promise<RelayProbe> => {
+          try {
+            const url = new URL(origin)
+            if (!/^https?:$/.test(url.protocol) || url.origin !== origin) return { relayId, rttMs: null }
+            const start = performance.now()
+            const response = await fetch(new URL('/edge/v1/ping', url), {
+              credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
+              cache: 'no-store', signal: AbortSignal.any([abort.signal, AbortSignal.timeout(1500)]),
+            })
+            return { relayId, rttMs: response.ok ? Math.round(performance.now() - start) : null }
+          } catch { return { relayId, rttMs: null } }
+        }))
+        if (!abort.signal.aborted) {
+          probeCache.current = { key: relayKey, retest, probes: samples }
+          setPreview(samples)
+        }
+      }).catch(() => { if (!abort.signal.aborted) setPreview([]) })
+    return () => abort.abort()
+  }, [active, stage, selected, retest])
+
+  useEffect(() => {
+    if (!active || (stage !== 'authorize' && stage !== 'joining' && stage !== 'online')) return
     const abort = new AbortController()
     let interval: ReturnType<typeof setTimeout> | undefined
     const deadline = Date.now() + 10 * 60_000
@@ -62,6 +162,9 @@ export function PeerOAuthPairing({ prepare, onOnline, gateway, onGatewayChange }
           if (state === 'ready') {
             const result = await pairing<{ networks: Network[] }>('networks', {}, abort.signal)
             if (abort.signal.aborted) return
+            const profile = await pairing<{ email: string }>('profile', {}, abort.signal).catch(() => null)
+            if (abort.signal.aborted) return
+            setAccount(profile?.email ?? '')
             setNetworks(result.networks)
             setSelected(result.networks[0]?.id ?? '')
             setStage('select')
@@ -70,21 +173,20 @@ export function PeerOAuthPairing({ prepare, onOnline, gateway, onGatewayChange }
           if (state !== 'pending') throw new Error(state)
         } else {
           const res = await fetch(CLIENT_PEER_STATUS_ROUTE, { signal: abort.signal, cache: 'no-store' })
-          const status = res.ok ? await res.json() : null
+          const status = res.ok ? derivePeerStatusView(await res.json()) : null
           if (abort.signal.aborted) return
           if (stage === 'online') {
-            if (status?.networkId === selected) {
-              setRoute(typeof status.relayRoute === 'string' ? status.relayRoute : '')
-              setProbes(Array.isArray(status.relayEdgeProbes) ? status.relayEdgeProbes : [])
+            if (status !== null && (status.networkId !== selected ||
+              ['revoked', 'incompatible', 'paused', 'mismatch'].includes(status.gatewayState))) {
+              throw new Error('denied')
             }
+            if (status !== null) setLive(status)
             interval = setTimeout(() => void poll(), 1000)
             return
           }
           if (status?.networkId === selected && status?.gatewayState === 'authorized' && status.nodeId) {
-            setRoute(typeof status.relayRoute === 'string' ? status.relayRoute : '')
+            setLive(status)
             setStage('online')
-            void pairing('cancel').catch(() => {})
-            started.current = false
             return
           }
           if (status?.gatewayState === 'revoked' || status?.gatewayState === 'incompatible' || status?.gatewayState === 'paused' || status?.gatewayState === 'mismatch') throw new Error('denied')
@@ -94,39 +196,55 @@ export function PeerOAuthPairing({ prepare, onOnline, gateway, onGatewayChange }
         interval = setTimeout(() => void poll(), 1000)
       } catch (err) {
         if (abort.signal.aborted) return
-        if (stage === 'online') {
+        if (stage === 'online' && (!(err instanceof Error) || err.message !== 'denied')) {
           interval = setTimeout(() => void poll(), 1000)
           return
         }
         setError(err instanceof Error ? err.message : 'network')
-        setStage(stage === 'joining' ? 'select' : 'input')
+        setStage(stage === 'joining' || stage === 'online' ? 'select' : 'input')
       }
     }
     void poll()
     return () => { abort.abort(); if (interval !== undefined) clearTimeout(interval) }
-  }, [stage, selected])
+  }, [active, stage, selected])
 
-  const run = async (effect: () => Promise<void>) => {
+  const run = useCallback(async (effect: () => Promise<void>) => {
     setBusy(true)
     setError('')
     try { await effect() }
     catch (err) { setError(err instanceof Error ? err.message : 'network') }
     finally { setBusy(false) }
+  }, [])
+
+  const start = (mode: 'browser' | 'device') => {
+    onSelectRole?.()
+    const browser = mode === 'browser' ? window.open('about:blank', '_blank') : null
+    if (browser !== null) browser.opener = null
+    void run(async () => {
+      const abort = new AbortController()
+      flow.current = abort
+      const close = () => browser?.close()
+      abort.signal.addEventListener('abort', close, { once: true })
+      try {
+        await prepare()
+        if (abort.signal.aborted) return
+        started.current = true
+        const result = await pairing<{ authorizationUrl: string; userCode?: string }>('start', { mode }, abort.signal)
+        if (abort.signal.aborted) return
+        if (browser !== null && !browser.closed) browser.location.replace(result.authorizationUrl)
+        setAuthorizationUrl(result.authorizationUrl)
+        setUserCode(result.userCode ?? '')
+        setCopiedCode(false)
+        setStage('authorize')
+        abort.signal.removeEventListener('abort', close)
+      } catch (err) {
+        close()
+        throw err
+      }
+    })
   }
 
-  const start = () => run(async () => {
-    const abort = new AbortController()
-    flow.current = abort
-    await prepare()
-    if (abort.signal.aborted) return
-    started.current = true
-    const result = await pairing<{ authorizationUrl: string }>('start', { mode: 'browser', gateway: gateway.trim() }, abort.signal)
-    if (abort.signal.aborted) return
-    setAuthorizationUrl(result.authorizationUrl)
-    setStage('authorize')
-  })
-
-  const cancel = () => run(async () => {
+  const cancel = useCallback(() => run(async () => {
     if (stage === 'joining') {
       await fetch(CLIENT_PEER_LEAVE_ROUTE, {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
@@ -134,92 +252,353 @@ export function PeerOAuthPairing({ prepare, onOnline, gateway, onGatewayChange }
     }
     await pairing('cancel')
     started.current = false
+    setCreating(false)
+    setRenaming('')
     setStage('input')
-  })
+  }), [run, stage])
+
+  const joinSelected = useCallback(() => {
+    if (stage !== 'select' || selected === '') return
+    void run(async () => {
+      await pairing('join', { networkId: selected })
+      setPending(false)
+      setStage('joining')
+    })
+  }, [run, selected, stage])
+
+  useEffect(() => {
+    if (actionsRef !== undefined) {
+      actionsRef.current = {
+        cancel: () => { void cancel() },
+        join: joinSelected,
+        backToSelect: () => setStage('select'),
+      }
+    }
+    onStateChange?.({
+      stage,
+      busy,
+      canJoin: stage === 'select' && selected !== '',
+      selectedName: networks.find((network) => network.id === selected)?.name ?? '',
+    })
+  }, [actionsRef, busy, cancel, joinSelected, networks, onStateChange, selected, stage])
+
+  const best = preview?.reduce<RelayProbe | undefined>((current, probe) =>
+    probe.rttMs !== null && (current?.rttMs == null || probe.rttMs < current.rttMs) ? probe : current, undefined)
+
+  const submitCreate = () => {
+    if (busy || name.trim() === '') return
+    void run(async () => {
+      const { network } = await pairing<{ network: Network }>('create', { name: name.trim(), admissionMode })
+      setNetworks((current) => [...current, network])
+      setSelected(network.id)
+      setName('')
+      setCreating(false)
+    })
+  }
+
+  const stepOneDone = stage === 'select' || stage === 'joining' || stage === 'online'
+  const stepTwoDone = stage === 'online'
 
   return (
     <div className="zr-wizard-formStack">
+      <div className="zr-wizard-peerCardHead">
+        <div className="zr-wizard-peerTitleGroup">
+          <span className="zr-wizard-pathRadio" data-selected={selectedRole} aria-hidden="true" />
+          <h2>{t('wizard.role.peer')}</h2>
+          {officialHost !== '' && (
+            <span className="zr-wizard-peerBadge">{t('wizard.peer.pairing.officialBadge', { host: officialHost })}</span>
+          )}
+        </div>
+        <div className="zr-wizard-miniSteps" aria-hidden="true">
+          <span className="zr-wizard-miniStep" data-active={stage === 'input' || stage === 'authorize'} data-done={stepOneDone}>
+            {t('wizard.peer.pairing.miniStep1')}
+          </span>
+          <span className="zr-wizard-miniStep" data-active={stage === 'select' || stage === 'joining'} data-done={stepTwoDone}>
+            {t('wizard.peer.pairing.miniStep2')}
+          </span>
+          <span className="zr-wizard-miniStep" data-active={stage === 'online'}>
+            {t('wizard.peer.pairing.miniStep3')}
+          </span>
+        </div>
+      </div>
       {error !== '' && <p className="zr-wizard-notice" data-tone="error" role="alert">{errorText}</p>}
       {stage === 'input' && (
         <>
-          <div className="zr-wizard-field">
-            <label className="zr-wizard-label" htmlFor="zr-pairing-gateway">{zh ? '网关地址' : 'Gateway address'}</label>
-            <input id="zr-pairing-gateway" className="zr-wizard-input" type="url" inputMode="url" placeholder="https://gateway.example" value={gateway} onChange={(e) => onGatewayChange(e.target.value)} disabled={busy} />
-            <button type="button" className="zr-wizard-btn zr-wizard-btnPrimary" disabled={busy} onClick={() => {
-              if (gateway.trim() === '') {
-                setError('missing-gateway')
-                document.getElementById('zr-pairing-gateway')?.focus()
-                return
-              }
-              void start()
-            }}>{zh ? '开始授权' : 'Start authorization'}</button>
+          <p className="zr-wizard-stepIntro">{t('wizard.peer.pairing.intro')}</p>
+          <button
+            type="button"
+            className="zr-wizard-btn zr-wizard-btnPrimary"
+            disabled={busy}
+            onClick={() => start('browser')}
+          >
+            {busy ? (
+              <>
+                <span className="zr-wizard-spinner" aria-hidden="true" />
+                <span>{t('wizard.peer.pairing.starting')}</span>
+              </>
+            ) : (
+              officialHost !== ''
+                ? t('wizard.peer.pairing.authorizeHost', { host: officialHost })
+                : t('wizard.peer.pairing.authorize')
+            )}
+          </button>
+          <div className="zr-wizard-inlineLinks" onClick={(event) => event.stopPropagation()}>
+            {OFFICIAL_GATEWAY !== '' && (
+              <>
+                <a href={OFFICIAL_GATEWAY + '/signin?mode=signup'} target="_blank" rel="noopener noreferrer">{t('wizard.peer.pairing.signup')}</a>
+                <a href={OFFICIAL_GATEWAY + '/signin?mode=reset'} target="_blank" rel="noopener noreferrer">{t('wizard.peer.pairing.reset')}</a>
+              </>
+            )}
+            <button type="button" className="zr-wizard-link" disabled={busy} onClick={() => start('device')}>
+              {t('wizard.peer.pairing.device')}
+            </button>
           </div>
-          <details>
-            <summary>{zh ? '设备没有浏览器？使用设备码' : 'No browser on the device? Use a device code'}</summary>
-            <p>{zh ? '在要配对的设备上运行下方命令，把示例地址替换为你的网关地址。然后在另一台设备的浏览器中打开终端显示的网址，输入设备码并确认。' : 'Run this command on the device you want to pair, replacing the example address with your gateway address. On another device, open the URL shown in the terminal, enter the device code, and confirm.'}</p>
-            <code className="zr-wizard-input zr-wizard-deviceCommand">npx dsh-zen-remote peer join https://gateway.example --oauth-device</code>
-          </details>
         </>
       )}
       {stage === 'authorize' && (
-        <div>
-          <p role="status">{zh ? '请在运行此设备的电脑上打开浏览器并确认登录。' : 'Open the browser on the computer running this device and confirm your sign-in.'}</p>
-          <a className="zr-wizard-btn zr-wizard-btnPrimary" href={authorizationUrl} target="_blank" rel="noopener noreferrer">{zh ? '在浏览器授权' : 'Authorize in browser'}</a>
+        <div className="zr-wizard-formStack">
+          <p className="zr-wizard-stepIntro" role="status">{userCode !== ''
+            ? (t('wizard.peer.pairing.deviceInstructions'))
+            : (t('wizard.peer.pairing.browserInstructions'))}</p>
+          {userCode !== '' && (
+            <div className="zr-wizard-codeBlock">
+              <code className="zr-wizard-code">{userCode}</code>
+              <button
+                type="button"
+                className="zr-wizard-linkBtn"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(userCode).then(() => {
+                    setCopiedCode(true)
+                    setTimeout(() => setCopiedCode(false), 1500)
+                  }).catch(() => {})
+                }}
+              >
+                {copiedCode ? t('wizard.peer.pairing.copiedCode') : t('wizard.peer.pairing.copyCode')}
+              </button>
+            </div>
+          )}
+          <div className="zr-wizard-row">
+            <a className="zr-wizard-btn zr-wizard-btnPrimary" href={authorizationUrl} target="_blank" rel="noopener noreferrer">
+              {t('wizard.peer.pairing.openBrowser')}
+            </a>
+            <button type="button" className="zr-wizard-btn" disabled={busy} onClick={() => void cancel()}>
+              {t('wizard.peer.pairing.cancel')}
+            </button>
+          </div>
         </div>
       )}
       {stage === 'select' && (
         <>
-          {networks.length > 0 && <div className="zr-wizard-field">
-            <label className="zr-wizard-label" htmlFor="zr-pairing-network">{zh ? '选择你的网络' : 'Choose your network'}</label>
-            <select id="zr-pairing-network" className="zr-wizard-select" value={selected} disabled={busy} onChange={(e) => {
-              setSelected(e.target.value)
-              setRename('')
-            }}>
-              {networks.map((network) => <option key={network.id} value={network.id}>{network.name}</option>)}
-            </select>
-            <button type="button" className="zr-wizard-btn zr-wizard-btnPrimary" disabled={busy || selected === ''} onClick={() => void run(async () => {
-              await pairing('join', { networkId: selected })
-              setPending(false)
-              setStage('joining')
-            })}>{zh ? '申请加入' : 'Request access'}</button>
-            <label className="zr-wizard-label" htmlFor="zr-pairing-rename">{zh ? '重命名所选网络' : 'Rename selected network'}</label>
-            <input id="zr-pairing-rename" className="zr-wizard-input" value={rename} maxLength={32} disabled={busy} onChange={(e) => setRename(e.target.value)} />
-            <button type="button" className="zr-wizard-btn" disabled={busy || selected === '' || rename.trim() === ''} onClick={() => void run(async () => {
-              const { network } = await pairing<{ network: Network }>('rename', { networkId: selected, name: rename.trim() })
-              setNetworks((current) => current.map((item) => item.id === network.id ? network : item))
-              setRename('')
-            })}>{zh ? '保存名称' : 'Save name'}</button>
-          </div>}
-          <div className="zr-wizard-field">
-            <label className="zr-wizard-label" htmlFor="zr-pairing-network-name">{zh ? '新网络名称' : 'New network name'}</label>
-            <input id="zr-pairing-network-name" className="zr-wizard-input" value={name} maxLength={32} disabled={busy} onChange={(e) => setName(e.target.value)} />
-            <label className="zr-wizard-label" htmlFor="zr-pairing-admission">{zh ? '设备入网方式' : 'Device admission'}</label>
-            <select id="zr-pairing-admission" className="zr-wizard-select" value={admissionMode} disabled={busy} onChange={(e) => setAdmissionMode(e.target.value === 'manual' ? 'manual' : 'both')}>
-              <option value="both">{zh ? '按授权自动加入' : 'Automatic for authorized devices'}</option>
-              <option value="manual">{zh ? '由管理员人工审批' : 'Manual administrator approval'}</option>
-            </select>
-            <button type="button" className="zr-wizard-btn" disabled={busy || name.trim() === ''} onClick={() => void run(async () => {
-              const { network } = await pairing<{ network: Network }>('create', { name: name.trim(), admissionMode })
-              setNetworks((current) => [...current, network])
-              setSelected(network.id)
-              setName('')
-              setRename('')
-            })}>{zh ? '新建网络' : 'Create network'}</button>
+          <div className="zr-wizard-accountBar">
+            <span className="zr-wizard-accountInfo">
+              <span className="zr-wizard-liveDot" aria-hidden="true" />
+              <span>{t('wizard.peer.pairing.account')}: {account || (t('wizard.peer.pairing.noAccount'))}</span>
+            </span>
+            <button type="button" className="zr-wizard-linkBtn" disabled={busy} onClick={() => void cancel()}>
+              {t('wizard.peer.pairing.signOut')}
+            </button>
           </div>
+          <div className="zr-wizard-networkHeader">
+            <h3>{t('wizard.peer.pairing.networks')}</h3>
+            <button type="button" className="zr-wizard-linkBtn" disabled={busy} onClick={() => setCreating((value) => !value)}>
+              {creating ? t('wizard.peer.pairing.cancel') : t('wizard.peer.pairing.showCreate')}
+            </button>
+          </div>
+          {creating && (
+            <form
+              className="zr-wizard-createPanel"
+              onSubmit={(event) => {
+                event.preventDefault()
+                submitCreate()
+              }}
+            >
+              <div className="zr-wizard-fieldGrid2">
+                <div className="zr-wizard-field">
+                  <label className="zr-wizard-label" htmlFor="zr-pairing-network-name">{t('wizard.peer.pairing.newName')}</label>
+                  <input
+                    id="zr-pairing-network-name"
+                    className="zr-wizard-input"
+                    autoFocus
+                    value={name}
+                    maxLength={32}
+                    disabled={busy}
+                    onChange={(event) => setName(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Escape') {
+                        event.stopPropagation()
+                        setCreating(false)
+                      }
+                    }}
+                  />
+                </div>
+                <div className="zr-wizard-field">
+                  <label className="zr-wizard-label" htmlFor="zr-pairing-admission">{t('wizard.peer.pairing.admission')}</label>
+                  <select
+                    id="zr-pairing-admission"
+                    className="zr-wizard-select"
+                    value={admissionMode}
+                    disabled={busy}
+                    onChange={(event) => setAdmissionMode(event.target.value === 'manual' ? 'manual' : 'both')}
+                  >
+                    <option value="both">{t('wizard.peer.pairing.automatic')}</option>
+                    <option value="manual">{t('wizard.peer.pairing.manualAdmin')}</option>
+                  </select>
+                </div>
+              </div>
+              <div className="zr-wizard-row" style={{ justifyContent: 'flex-end' }}>
+                <button type="button" className="zr-wizard-btn" disabled={busy} onClick={() => setCreating(false)}>
+                  {t('wizard.peer.pairing.cancel')}
+                </button>
+                <button type="submit" className="zr-wizard-btn zr-wizard-btnPrimary" disabled={busy || name.trim() === ''}>
+                  {t('wizard.peer.pairing.create')}
+                </button>
+              </div>
+            </form>
+          )}
+          {networks.length === 0 ? (
+            <p className="zr-wizard-notice">{t('wizard.peer.pairing.emptyNetworks')}</p>
+          ) : (
+            <div className="zr-wizard-networkGrid">
+              {networks.map((network) => (
+                <div
+                  className="zr-wizard-networkCard"
+                  data-selected={network.id === selected}
+                  key={network.id}
+                  onClick={() => {
+                    if (!busy && renaming === '') setSelected(network.id)
+                  }}
+                >
+                  <div className="zr-wizard-networkCardHead">
+                    <label className="zr-wizard-networkNameBtn" onClick={(event) => event.stopPropagation()}>
+                      <input
+                        type="radio"
+                        name="zr-oauth-network"
+                        checked={network.id === selected}
+                        disabled={busy}
+                        onChange={() => setSelected(network.id)}
+                      />
+                      <span>{network.name}</span>
+                    </label>
+                    {renaming !== network.id && (
+                      <button
+                        type="button"
+                        className="zr-wizard-link"
+                        disabled={busy}
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          setRename(network.name)
+                          setRenaming(network.id)
+                        }}
+                      >
+                        {t('wizard.peer.pairing.rename')}
+                      </button>
+                    )}
+                  </div>
+                  <div className="zr-wizard-networkMeta">
+                    {network.admissionMode === 'manual'
+                      ? (t('wizard.peer.pairing.manual'))
+                      : network.admissionMode === 'both'
+                        ? (t('wizard.peer.pairing.both'))
+                        : (t('wizard.peer.pairing.passphrase'))}
+                  </div>
+                  {renaming === network.id && (
+                    <form
+                      className="zr-wizard-field"
+                      onClick={(event) => event.stopPropagation()}
+                      onSubmit={(event) => {
+                        event.preventDefault()
+                        if (busy || rename.trim() === '') return
+                        void run(async () => {
+                          const result = await pairing<{ network: Network }>('rename', { networkId: network.id, name: rename.trim() })
+                          setNetworks((current) => current.map((item) => item.id === result.network.id ? result.network : item))
+                          setRenaming('')
+                        })
+                      }}
+                    >
+                      <input
+                        aria-label={t('wizard.peer.pairing.name')}
+                        className="zr-wizard-input"
+                        autoFocus
+                        value={rename}
+                        maxLength={32}
+                        disabled={busy}
+                        onChange={(event) => setRename(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Escape') {
+                            event.stopPropagation()
+                            setRenaming('')
+                          }
+                        }}
+                      />
+                      <div className="zr-wizard-row">
+                        <button type="submit" className="zr-wizard-btn zr-wizard-btnPrimary" disabled={busy || rename.trim() === ''}>{t('wizard.peer.pairing.save')}</button>
+                        <button type="button" className="zr-wizard-btn" disabled={busy} onClick={() => setRenaming('')}>{t('wizard.peer.pairing.cancel')}</button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          {selected !== '' && (
+            <section className="zr-wizard-probeBox">
+              <div className="zr-wizard-probeHead">
+                <div className="zr-wizard-row">
+                  <span className="zr-wizard-probeTitle">{t('wizard.peer.pairing.latency')}</span>
+                  {best !== undefined && best.rttMs !== null && (
+                    <span className="zr-wizard-probeSummary">{t('wizard.peer.pairing.recommended')}: {best.relayId} · {best.rttMs} ms</span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="zr-wizard-linkBtn"
+                  onClick={() => setRetest((value) => value + 1)}
+                >
+                  {t('wizard.peer.pairing.retest')}
+                </button>
+              </div>
+              {preview === null
+                ? <p role="status" className="zr-wizard-hint">{t('wizard.peer.pairing.measuring')}</p>
+                : preview.length === 0
+                  ? <p className="zr-wizard-hint">{t('wizard.peer.pairing.noMeasurements')}</p>
+                  : <RelayProbeChips t={t} values={preview} recommended={best?.relayId} />}
+            </section>
+          )}
+          {actionsRef === undefined && (
+            <div className="zr-wizard-row" style={{ justifyContent: 'space-between' }}>
+              <button type="button" className="zr-wizard-btn" disabled={busy} onClick={() => void cancel()}>{t('wizard.peer.pairing.backRoles')}</button>
+              <button type="button" className="zr-wizard-btn zr-wizard-btnPrimary" disabled={busy || selected === ''} onClick={joinSelected}>{t('wizard.peer.pairing.join')}</button>
+            </div>
+          )}
         </>
       )}
-      {stage === 'joining' && <p role="status">{pending ? (zh ? '等待网络管理员批准。' : 'Waiting for the network administrator to approve.') : (zh ? '正在等待设备上线…' : 'Waiting for the device to come online…')}</p>}
-      {stage === 'online' && <div>
-        <p role="status">{zh ? '设备已上线。' : 'The device is online.'} {route === '' ? (zh ? '当前走主站。' : 'Currently using the primary gateway.') : route}</p>
-        {probes.length > 0 && <>
-          <p>{zh ? '中继节点测速' : 'Relay latency measurements'}</p>
-          <ul>{probes.map(({ relayId, rttMs }) => (
-            <li key={relayId}>{relayId}: {rttMs === null ? (zh ? '不可达' : 'Unreachable') : `${rttMs} ms`}</li>
-          ))}</ul>
-        </>}
-        <button type="button" className="zr-wizard-btn zr-wizard-btnPrimary" onClick={onOnline}>{zh ? '查看网络状态' : 'View network status'}</button>
-      </div>}
-      {stage !== 'input' && stage !== 'online' && <button type="button" className="zr-wizard-btn" disabled={busy} onClick={() => void cancel()}>{zh ? '取消' : 'Cancel'}</button>}
+      {stage === 'joining' && (
+        <div className="zr-wizard-formStack">
+          <div className="zr-wizard-row" role="status">
+            <span className="zr-wizard-spinner" aria-hidden="true" />
+            <span>{pending ? (t('wizard.peer.pairing.pending')) : (t('wizard.peer.pairing.connecting'))}</span>
+          </div>
+          {actionsRef === undefined && (
+            <div>
+              <button type="button" className="zr-wizard-btn" disabled={busy} onClick={() => void cancel()}>{t('wizard.peer.pairing.cancel')}</button>
+            </div>
+          )}
+        </div>
+      )}
+      {stage === 'online' && live !== undefined && <PeerSuccess
+        t={t}
+        status={live}
+        networkLabel={networks.find((network) => network.id === selected)?.name}
+        backLabel={t('wizard.peer.pairing.backNetworks')}
+        onBack={() => setStage('select')}
+        onDone={onDone}
+        onRetest={onRetestLive !== undefined ? () => {
+          setRetestLiveBusy(true)
+          void onRetestLive().finally(() => setRetestLiveBusy(false))
+        } : undefined}
+        retestBusy={retestLiveBusy}
+        hideActions={actionsRef !== undefined}
+      />}
     </div>
   )
 }

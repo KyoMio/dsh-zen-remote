@@ -571,6 +571,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     if (cur !== lastSelfLanKey) {
       lastSelfLanKey = cur
       selfLanReanchorEpoch += 1
+      if (gatewayState === 'authorized') edgeRelay.refresh()
       return true
     }
     return false
@@ -984,6 +985,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         if (continuity !== null && activeWs !== null && address !== undefined && present()) {
           addressWatch = setInterval(() => {
             if (ws === activeWs && !present()) activeWs.abandon()
+            else if (ws === activeWs && gatewayState === 'authorized') syncSelfLanKey()
           }, 500)
           addressWatch.unref()
         }
@@ -2093,6 +2095,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       stopAddressWatch()
       clearAuthDeadline()
       deniedReason = null
+      edgeRelay.reset()
       for (const member of [...members.values()]) unmountPeer(member, false)
       members.clear()
       offlinePeerNames.clear()

@@ -25,6 +25,8 @@ import type { AdvancedTuningSettings } from '../store/advanced-tuning.js';
 import type { GatewayTlsBridge } from '../tls/dual-protocol-server.js';
 import { ZR_NATIVE_TLS_SYMBOL } from '../tls/dual-protocol-server.js';
 import type { GatewayUpdateBridge } from '../update/update-manager.js';
+import { normalizePublicKeyHex } from '../peer-hub/peer-crypto.js';
+import type { OwnerPermits } from '../peer-hub/owner-permits.js';
 import type {
   AdmissionMode,
   EmailOtpPurpose,
@@ -166,6 +168,7 @@ export interface RouteContext {
   config: ApiServerConfig;
   runtime: GatewayRuntimeStats;
   hooks: GatewayHooks;
+  ownerPermits?: OwnerPermits;
   /** PG-5 实时层；未装配（无 topology 选项）时拓扑路由不注册 */
   topology?: TopologyProvider;
   /** GT-3 原生单端口 TLS 控制器；未装配时 /api/v1/admin/tls* 按未配置降级 */
@@ -879,10 +882,19 @@ async function handleLogin(ctx: RouteContext): Promise<void> {
   if (!user.active) {
     throw new ApiError(403, 'ACCOUNT_DISABLED', 'this account has been disabled');
   }
+  let ownerPermits: Record<string, string> | undefined;
+  if (body['devicePublicKeyHex'] !== undefined && ctx.ownerPermits !== undefined) {
+    const publicKeyHex = normalizePublicKeyHex(body['devicePublicKeyHex']);
+    if (publicKeyHex === null) throw new ApiError(400, 'INVALID_REQUEST', 'invalid device public key');
+    const networks = await ctx.store.listNetworksByOwner(user.id);
+    const issued = ctx.ownerPermits.issue(user.id, publicKeyHex, networks.map(({ id }) => id));
+    if (issued === null) throw new ApiError(429, 'RATE_LIMITED', 'too many pending owner permits');
+    ownerPermits = issued;
+  }
   const session = await ctx.store.createSession(user.id, env.sessionTtlMs);
   ctx.res.setHeader('set-cookie', issueSessionCookie(ctx.req, session.token));
   pruneExpiredOtpsBestEffort(ctx);
-  sendOk(ctx.res, await buildSessionPayload(ctx, user, env));
+  sendOk(ctx.res, { ...await buildSessionPayload(ctx, user, env), ...(ownerPermits !== undefined ? { ownerPermits } : {}) });
 }
 
 async function handleSignup(ctx: RouteContext): Promise<void> {

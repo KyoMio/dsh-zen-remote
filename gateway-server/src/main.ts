@@ -14,7 +14,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { resolveGatewayConfig } from './config.js';
 import type { GatewayConfig } from './config.js';
-import { PairingOAuth } from './http/pairing-oauth.js';
+import { OwnerPermits, type VerifyJoinPermit } from './peer-hub/owner-permits.js';
 import { loadRelayAuthority } from './peer-hub/relay-authority.js';
 import { loadOrCreateMasterKey } from './master-key.js';
 import { createApiRequestHandler } from './server.js';
@@ -82,6 +82,7 @@ export interface StartGatewayOptions {
   activeSource?: 'hot-update' | 'base';
   /** 触发更新重启回调 */
   onUpdateRestart?: () => void;
+  verifyJoinPermit?: VerifyJoinPermit;
 }
 
 /** 关停墙钟预算缺省值：末批一小批 + 逐层关闭的正常量级，余量给慢盘 */
@@ -154,9 +155,7 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
     });
     let onUpdateRestart: (() => void) | null = options.onUpdateRestart ?? null;
 
-    const pairingOAuth = config.pairingOAuthEnabled === true
-      ? new PairingOAuth(async (sessionHash, now) => (await store.getSessionUser(sessionHash, now))?.id ?? null)
-      : undefined;
+    const ownerPermits = new OwnerPermits();
     const relayAuthority = config.relayAuthorityFile !== undefined
       ? loadRelayAuthority(config.relayAuthorityFile, (residence, admission) => hub.announceRelayResidence(residence, admission))
       : undefined;
@@ -167,7 +166,8 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
     const hub = new PeerWsHub({
       store,
       masterKey,
-      pairingOAuth,
+      verifyJoinPermit: async (value, binding) =>
+        ownerPermits.consume(value, binding) ?? await options.verifyJoinPermit?.(value, binding) ?? null,
       relayAuthority,
       relayMeter,
       stunPorts: () => udpPorts,
@@ -207,7 +207,7 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
     const requestHandler = createApiRequestHandler({
       store,
       masterKey,
-      pairingOAuth,
+      ownerPermits,
       relayAuthority,
       onRelayNat: (record) => hub.applyNatObservation(record),
       publicUrl: config.publicUrl,

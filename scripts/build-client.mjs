@@ -5,6 +5,16 @@ import { fileURLToPath } from 'node:url'
 const root = dirname(fileURLToPath(new URL('../package.json', import.meta.url)))
 const buildDir = join(root, '.client-build')
 const outputPath = join(root, 'lib', 'client.js')
+const DEFAULT_PAIRING_ORIGIN = 'https://console.zen-remote.com'
+const rawPairingOrigin = process.env.ZR_OFFICIAL_PAIRING_ORIGIN?.trim()
+const pairingOrigin = rawPairingOrigin === 'none' || rawPairingOrigin === 'off'
+  ? ''
+  : (rawPairingOrigin || DEFAULT_PAIRING_ORIGIN)
+const pairingUrl = pairingOrigin ? new URL(pairingOrigin) : null
+if (pairingUrl && (pairingUrl.protocol !== 'https:' || pairingUrl.username || pairingUrl.password ||
+  pairingUrl.pathname !== '/' || pairingUrl.search || pairingUrl.hash)) {
+  throw new Error('ZR_OFFICIAL_PAIRING_ORIGIN must be an HTTPS origin')
+}
 
 async function collectSources(dir, { rel = '' } = {}) {
   const sources = new Map()
@@ -56,6 +66,7 @@ const modules = order
 
 const wrapped = [
   'window.__ModuleLoader__.load({ id: "dsh-zen-remote", factory: (require) => {',
+  `var __zrOfficialPairingOrigin = ${JSON.stringify(pairingUrl?.origin ?? '')};`,
   'var __modules = {};',
   modules,
   'var __cache = {};',
@@ -76,6 +87,12 @@ const wrapped = [
 ].join('\n')
 
 await mkdir(dirname(outputPath), { recursive: true })
+const hostOriginPath = join(root, 'lib', 'official-pairing-origin.js')
+const hostOriginSource = await readFile(hostOriginPath, 'utf8')
+const hostOriginLine = /^export const OFFICIAL_PAIRING_ORIGIN = .*;$/m
+if (!hostOriginLine.test(hostOriginSource)) throw Error('Cannot inject official pairing origin into host build')
+await writeFile(hostOriginPath, hostOriginSource.replace(hostOriginLine, () =>
+  `export const OFFICIAL_PAIRING_ORIGIN = ${JSON.stringify(pairingUrl?.origin ?? '')};`))
 await writeFile(outputPath, wrapped)
 await rm(join(root, 'lib', 'client.js.map'), { force: true })
 await rm(buildDir, { recursive: true, force: true })

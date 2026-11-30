@@ -321,6 +321,9 @@ export interface PeerStatusView {
   deniedReason?: string | undefined
   networkId: string | undefined
   gatewayOrigin: string | undefined
+  relayRoute?: string
+  natType?: string
+  relayEdgeProbes?: Array<{ relayId: string; rttMs: number | null }>
   maxPeers: number | undefined
   /** PC-11a: this machine's EFFECTIVE remote-mount cap, verbatim from the
    * body when it carried a safe integer in the config's own 1..64 band
@@ -533,6 +536,16 @@ export function derivePeerStatusView(body: unknown): PeerStatusView {
       }
     }
   }
+  const relayRoute = asStringSet(safe.relayRoute)
+  const natType = asStringSet(safe.natType)
+  const relayEdgeProbes = Array.isArray(safe.relayEdgeProbes) ? safe.relayEdgeProbes.flatMap((value: unknown) => {
+    const probe = asRecord(value)
+    const relayId = asStringSet(probe.relayId)
+    const rttMs = probe.rttMs
+    return relayId !== '' && (rttMs === null || (typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs >= 0))
+      ? [{ relayId, rttMs }]
+      : []
+  }) : undefined
   return {
     configured: safe.configured === true,
     nodeId: asStringSet(safe.nodeId),
@@ -541,6 +554,9 @@ export function derivePeerStatusView(body: unknown): PeerStatusView {
     deniedReason: asStringSet(safe.deniedReason) || undefined,
     networkId: asStringSet(safe.networkId) || undefined,
     gatewayOrigin: asStringSet(safe.gatewayOrigin) || undefined,
+    ...(relayRoute !== '' ? { relayRoute } : {}),
+    ...(natType !== '' ? { natType } : {}),
+    ...(relayEdgeProbes !== undefined ? { relayEdgeProbes } : {}),
     maxPeers,
     directCapMs,
     maxServers,

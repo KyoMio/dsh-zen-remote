@@ -196,8 +196,9 @@ export function LoginView(props: LoginViewProps) {
 
   const signupAllowed = meta.allowSignup === true;
   // 找回是第三态：store 的 ui.loginMode 只有 'login' | 'signup' 两键（类型不动），本页用本地布尔扩展
-  const [forgot, setForgot] = useState(false);
-  const mode: LoginMode = forgot ? 'forgot' : ui.loginMode === 'signup' && signupAllowed ? 'signup' : 'login';
+  const [entryMode, setEntryMode] = useState(() => new URLSearchParams(window.location.search).get('mode'));
+  const [forgot, setForgot] = useState(entryMode === 'reset');
+  const mode: LoginMode = forgot ? 'forgot' : (entryMode === 'signup' || ui.loginMode === 'signup') && signupAllowed ? 'signup' : 'login';
   const needsOtp = (mode === 'signup' && policy.requireEmailVerification) || mode === 'forgot';
 
   const [otpCode, setOtpCode] = useState('');
@@ -223,6 +224,7 @@ export function LoginView(props: LoginViewProps) {
 
   const switchTab = (tab: 'login' | 'signup'): void => {
     if (tab === mode) return;
+    setEntryMode(null);
     setForgot(false);
     setResetDone(false);
     resetTransients();
