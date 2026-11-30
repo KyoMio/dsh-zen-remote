@@ -88,6 +88,12 @@ function ed25519PrivateFromRaw(publicKeyHex: string, privateKeyHex: string): Key
   })
 }
 
+export function signRelayEdgeProof(publicKeyHex: string, privateKeyHex: string, challengeHex: string, ticket: string): string {
+  const digest = createHash('sha256').update(ticket).digest('hex')
+  const message = Buffer.from(`zr-edge-proof-v1|${challengeHex}|${digest}`)
+  return sign(null, message, ed25519PrivateFromRaw(publicKeyHex, privateKeyHex)).toString('hex')
+}
+
 export function generatePeerIdentity(): PeerIdentityKeyPair {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519')
   const jwk = publicKey.export({ format: 'jwk' }) as { kty: string; crv: string; x: string }
@@ -426,6 +432,7 @@ interface GatewayChallengeMessageParams {
   nodeId: string
   challengeHex: string
   timestamp: number
+  runtimeId?: string
 }
 
 function gatewayAuthMessage(params: GatewayChallengeMessageParams): Buffer {
@@ -433,7 +440,8 @@ function gatewayAuthMessage(params: GatewayChallengeMessageParams): Buffer {
   const nodeId = requireHex(params.nodeId, 4, 'nodeId')
   const challengeHex = requireChallengeHex(params.challengeHex, 'challengeHex')
   const timestamp = requireTimestamp(params.timestamp, 'timestamp')
-  return Buffer.from(`${GATEWAY_AUTH_DOMAIN}|${networkId}|${nodeId}|${challengeHex}|${timestamp}`, 'utf8')
+  const runtime = params.runtimeId === undefined ? '' : `|${requireHex(params.runtimeId, 16, 'runtimeId')}`
+  return Buffer.from(`${GATEWAY_AUTH_DOMAIN}|${networkId}|${nodeId}|${challengeHex}|${timestamp}${runtime}`, 'utf8')
 }
 
 export function signGatewayChallenge(params: {
@@ -443,6 +451,7 @@ export function signGatewayChallenge(params: {
   networkId: string
   nodeId: string
   timestamp: number
+  runtimeId?: string
 }): string {
   const privateKey = ed25519PrivateFromRaw(
     requireHex(params.publicKeyHex, 32, 'publicKeyHex'),
@@ -465,6 +474,7 @@ export function verifyGatewayChallenge(params: {
   nodeId: string
   timestamp: number
   signatureHex: string
+  runtimeId?: string
 }): boolean {
   if (!verifySelfCertifyingNodeId(params.nodeId, params.publicKeyHex)) return false
   if (typeof params.signatureHex !== 'string' || !LOWER_HEX.test(params.signatureHex.toLowerCase())

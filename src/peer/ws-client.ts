@@ -207,6 +207,14 @@ export class WsClient extends EventEmitter {
     this.socket.write(encodeClientFrame(text ? 0x1 : 0x2, text ? Buffer.from(data, 'utf8') : data))
   }
 
+  get localAddress(): string | undefined {
+    return (this.socket as import('node:net').Socket | null)?.localAddress
+  }
+
+  abandon(): void {
+    this.finish(1006, '')
+  }
+
   /** 发起关闭握手；对端 1000ms 内不回应即强拆。幂等。 */
   close(code = 1000, reason = ''): void {
     if (this.state === 'closed') return

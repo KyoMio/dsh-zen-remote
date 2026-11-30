@@ -25,9 +25,10 @@
  *    保留，中继路径绝不沿用过期 UDP 延迟（PC-16a）。
  */
 
+import { randomBytes } from 'node:crypto'
 import { createSocket } from 'node:dgram'
 import type { Socket as DgramSocket } from 'node:dgram'
-import { hostname as osHostname } from 'node:os'
+import { hostname as osHostname, networkInterfaces } from 'node:os'
 
 import {
   computeJoinKeyProof,
@@ -63,6 +64,8 @@ import {
 import type { PeerRevokedNotice } from '../state-store.js'
 import type { RelayPool, RelayPoolEntryView } from '../relay-pool.js'
 import { WsClient } from './ws-client.js'
+import { PeerEdgeRelay } from './edge-relay.js'
+import type { RelayEdgeProbe } from './edge-relay.js'
 
 export type PeerGatewayState =
   | 'unconfigured'
@@ -104,6 +107,8 @@ export interface PeerEngineStatus {
   directCapMs: number
   directCapSource: 'gateway' | 'default'
   forceRelay: boolean
+  relayRoute: string | null
+  relayEdgeProbes?: readonly RelayEdgeProbe[]
   peerTuning: PeerTuningConfig
   versionSync: PeerVersionSyncEvaluation
 }
@@ -164,7 +169,8 @@ export interface PeerOfflineRecord {
 }
 
 export interface PeerEngine {
-  joinNetwork(inviteUri: string): Promise<{ ok: true } | { ok: false; code: string }>
+  joinNetwork(inviteUri: string, joinPermit?: string): Promise<{ ok: true } | { ok: false; code: string }>
+  pairingIdentity(): { publicKeyHex: string; deviceName: string }
   resumeFromState(): boolean
   leaveNetwork(): Promise<PeerEngineLeaveResult>
   dismissRevokedNotice(): void
@@ -196,6 +202,7 @@ interface MemberRec {
   directMissedPings: number
   lastConnSeq: number | null
   reanchoredAtSelfWsEpoch: number
+  continuityId: string | null
   reanchoredAtSelfLanEpoch: number
   lastArqWindow: number | null
   lastArqInitialWindow: number | null
@@ -247,6 +254,9 @@ const hasRemovedOrReplacedEndpoint = (
 
 const parseConnSeq = (value: unknown): number | null =>
   typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : null
+
+const parseContinuityId = (value: unknown): string | null =>
+  typeof value === 'string' && /^[0-9a-f]{32}$/.test(value) ? value : null
 
 export interface PeerTuningConfig {
   p2pWindowMax: number
@@ -379,6 +389,7 @@ const parseWelcomeStun = (value: unknown): { primaryPort: number; altPort: numbe
 }
 
 export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
+  const runtimeId = randomBytes(16).toString('hex')
   const clock = options.clock ?? realClock
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
   const log = options.log ?? (() => {})
@@ -403,6 +414,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
 
   let stopped = false
   let networkId: string | null = null
+  let pendingJoinPermit: string | undefined
   let gatewayState: PeerGatewayState = 'unconfigured'
   let deniedReason: string | null = null
   let maxPeers: number | null = null
@@ -410,6 +422,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let capFromGateway: number | null = null
   let connEpoch = 0
   let stunProbedAtEpoch = -1
+  let nextStunRefreshAt = 0
   let ws: WsClient | null = null
   let wsAttempt = 0
   let wsReconnectTimer: unknown = null
@@ -418,6 +431,13 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let wsHadOpen = false
   let wsClosedAfterOpen = false
   let selfWsReanchorEpoch = 0
+  let selfContinuityId: string | null = null
+  let selfWsResumed = false
+  let addressWatch: ReturnType<typeof setInterval> | undefined
+  const stopAddressWatch = (): void => {
+    if (addressWatch !== undefined) clearInterval(addressWatch)
+    addressWatch = undefined
+  }
   let selfLanReanchorEpoch = 0
   let lastSelfLanKey: string | null = null
   let punch: PeerPunchManager | null = null
@@ -435,6 +455,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   const offlinePeerNames = new Map<string, string>()
 
   const sendGatewayBinary = (bytes: Uint8Array): void => {
+    if (edgeRelay.trySend(bytes)) return
     if (ws === null || ws.state !== 'open') return
     try {
       ws.send(bytes, bytes[3] !== PeerFrameType.DATA)
@@ -451,6 +472,27 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     } catch {
     }
   }
+
+  const receiveRelayFrame = (data: Buffer): void => {
+    if (mux === null || (gatewayState !== 'authorized' && gatewayState !== 'offline' && gatewayState !== 'connecting')) return
+    const header = decodeFrameHeader(data)
+    if (header === null || members.get(header.srcNodeId)?.state !== 'eligible') return
+    mux.handleGatewayFrame(data)
+  }
+  const edgeRelay = new PeerEdgeRelay({
+    identity,
+    control: sendControl,
+    receive: receiveRelayFrame,
+    routeChanged: (nodeId) => mux?.relayRouteChanged(nodeId),
+    receiveRouteChanged: (edge) => {
+      if (edge === null) {
+        stunProbedAtEpoch = -1
+        runStunProbeOnce(lastWelcomeStun)
+      } else {
+        runStunProbeOnce(edge.stun, edge)
+      }
+    },
+  })
 
   const mountCount = (): number => {
     let count = 0
@@ -572,6 +614,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     lanEndpoints?: string[] | null
     reflexiveEndpoint?: string | null
     connSeq?: number | null
+    continuityId?: string | null
     pluginVersion?: string | null
     startPunch: boolean
     deferMount?: boolean
@@ -608,6 +651,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         directActive: false,
         directMissedPings: 0,
         lastConnSeq: null,
+        continuityId: null,
         reanchoredAtSelfWsEpoch: selfWsReanchorEpoch,
         reanchoredAtSelfLanEpoch: selfLanReanchorEpoch,
         lastArqWindow: null,
@@ -635,11 +679,16 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
     const incomingConnSeq = parseConnSeq(info.connSeq)
     const connSeqChanged = !isNewMember && incomingConnSeq !== null && member.lastConnSeq !== null && incomingConnSeq !== member.lastConnSeq
+    const previousContinuity = member.continuityId
+    if (info.continuityId !== undefined) member.continuityId = info.continuityId
+    const sameRuntime = previousContinuity !== null && previousContinuity === member.continuityId
+    const continuityChanged = !isNewMember && previousContinuity !== member.continuityId
     if (incomingConnSeq !== null) member.lastConnSeq = incomingConnSeq
     const selfWsEpochChanged = !isNewMember && member.reanchoredAtSelfWsEpoch !== selfWsReanchorEpoch
     const selfLanEpochChanged = !isNewMember && member.reanchoredAtSelfLanEpoch !== selfLanReanchorEpoch
     member.reanchoredAtSelfWsEpoch = selfWsReanchorEpoch
     member.reanchoredAtSelfLanEpoch = selfLanReanchorEpoch
+    const resetMux = continuityChanged || (connSeqChanged && !sameRuntime) || (selfWsEpochChanged && !(selfWsResumed && sameRuntime))
     const endpointsChanged = oldEndpointSet !== null
       && canonicalEndpoints(member.lastLanEndpoints, member.lastReflexive) !== oldEndpointSet
 
@@ -668,12 +717,13 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     if (member.mounted) options.relayPool.updateVirtualName(nodeId, member.name)
     if (!info.deferMount) refreshMounts()
     if (forceRelayFromGateway) {
-      if (connSeqChanged || selfWsEpochChanged) {
-        resetPeerForReanchor(member, connSeqChanged ? 'connSeq changed' : 'local network changed', true)
+      if (connSeqChanged || selfWsEpochChanged || continuityChanged) {
+        resetPeerForReanchor(member, connSeqChanged ? 'connSeq changed' : 'local network changed', resetMux)
       }
       member.path = 'relay'
       applyArqProfile(member, 'relay', true)
       mux.enableRelayPath(nodeId)
+      if (!resetMux && (connSeqChanged || selfWsEpochChanged)) mux.relayRouteChanged(nodeId)
       return
     }
     if (info.startPunch && punch !== null) {
@@ -688,6 +738,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       const shouldReanchor = selfWsEpochChanged
         || selfLanEpochChanged
         || connSeqChanged
+        || continuityChanged
         || endpointReplacedOrRemoved
         || (endpointsChanged && pState?.state === 'direct' && !keepDirectOrPunching)
       if (shouldReanchor) {
@@ -696,8 +747,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
           : selfWsEpochChanged || selfLanEpochChanged
             ? 'local network changed'
             : 'endpoints changed'
-        const resetMux = connSeqChanged || selfWsEpochChanged
         resetPeerForReanchor(member, reason, resetMux)
+        if (!resetMux) mux.relayRouteChanged(nodeId)
       }
       try {
         punch.beginPunch({
@@ -729,6 +780,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   }
 
   const memberGone = (nodeId: string, transient = true): void => {
+    edgeRelay.removePeer(nodeId)
     const member = members.get(nodeId.toLowerCase())
     if (member === undefined) return
     unmountPeer(member, transient)
@@ -786,11 +838,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         // 二进制帧只属于已入网连接；网关对挂起连接本来就不路由，这里再
         // 过一遍 TOFU 闸：非 eligible 成员的帧一律不进 mux。
         if (gatewayState !== 'authorized' || mux === null) return
-        const header = decodeFrameHeader(data)
-        if (header === null) return
-        const member = members.get(header.srcNodeId)
-        if (member === undefined || member.state !== 'eligible') return
-        mux.handleGatewayFrame(data)
+        receiveRelayFrame(data)
         return
       }
       let message: Record<string, unknown>
@@ -806,6 +854,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     client.on('close', (code, reason) => {
       log(`peer engine: gateway ws closed (code=${code} reason=${reason || '—'} state=${gatewayState})`)
       if (ws !== client) return
+      stopAddressWatch()
       clearAuthDeadline()
       ws = null
       if (wsHadOpen) wsClosedAfterOpen = true
@@ -851,6 +900,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         name: options.serverName(),
         lanEndpoints: punch?.lanEndpoints() ?? [],
         pauseHold: true,
+        relayEdgeVersion: 1,
         reconnect: net.everAdmitted === true,
         wireCompatLevel: PEER_WIRE_COMPAT_LEVEL,
         ...(selfPluginVer !== undefined ? { pluginVersion: selfPluginVer } : {}),
@@ -863,16 +913,21 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
           networkId: net.networkId,
           nodeId: identity.nodeId,
           timestamp,
+          ...(message['peerReconnectVersion'] === 1 ? { runtimeId } : {}),
         }),
+        ...(message['peerReconnectVersion'] === 1 ? { runtimeId } : {}),
         ...(net.joinKey !== undefined
           ? { joinKeyProofHex: computeJoinKeyProof({ joinKey: net.joinKey, challengeHex, networkId: net.networkId, nodeId: identity.nodeId }) }
           : {}),
+        ...(pendingJoinPermit !== undefined ? { joinPermit: pendingJoinPermit } : {}),
       })
       return
     }
     if (type === 'welcome') {
       const status = message['status']
       if (status !== 'authorized' && status !== 'pending' && status !== 'mismatch' && status !== 'paused') return
+      pendingJoinPermit = undefined
+      if (gatewayState !== 'authorized' || status !== 'authorized') edgeRelay.reset()
       if (wsClosedAfterOpen) {
         wsClosedAfterOpen = false
         selfWsReanchorEpoch += 1
@@ -919,6 +974,19 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         writePeerRevokedNotice(stateFile, undefined)
       }
       if (status === 'authorized') {
+        const continuity = parseContinuityId(message['continuityId'])
+        selfWsResumed = continuity !== null && continuity === selfContinuityId
+        selfContinuityId = continuity
+        const activeWs = ws
+        stopAddressWatch()
+        const address = activeWs?.localAddress?.replace(/^::ffff:/, '')
+        const present = () => Object.values(networkInterfaces()).some(interfaces => interfaces?.some(entry => entry.address === address))
+        if (continuity !== null && activeWs !== null && address !== undefined && present()) {
+          addressWatch = setInterval(() => {
+            if (ws === activeWs && !present()) activeWs.abandon()
+          }, 500)
+          addressWatch.unref()
+        }
         gatewayState = 'authorized'
         forceRelayFromGateway = message['forceRelay'] === true
         lastWelcomeStun = message['stun'] ?? null
@@ -936,6 +1004,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
             lanEndpoints: Array.isArray(peer.lanEndpoints) ? (peer.lanEndpoints as string[]) : null,
             reflexiveEndpoint: typeof peer.reflexiveEndpoint === 'string' ? peer.reflexiveEndpoint : null,
             connSeq: parseConnSeq(peer.connSeq),
+            continuityId: parseContinuityId(peer.continuityId),
             pluginVersion: parseSemver(peer.pluginVersion)?.normalized ?? null,
             startPunch: !forceRelayFromGateway,
             deferMount: true,
@@ -951,6 +1020,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         armPathReport()
         schedulePathReport()
       } else {
+        selfContinuityId = null
         for (const existingId of [...members.keys()]) memberGone(existingId)
         if (status === 'pending') {
           gatewayState = 'pending-approval'
@@ -962,6 +1032,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       }
       return
     }
+    if (gatewayState === 'authorized' && edgeRelay.handle(message)) return
     if (type === 'denied') {
       clearAuthDeadline()
       // 拒绝在握手前后都可能到达（挂起时被踢 / 入网后被暂停）——必须在
@@ -1029,6 +1100,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       return
     }
     if (type === 'paused') {
+      selfContinuityId = null
+      stopAddressWatch()
+      edgeRelay.reset()
       if (gatewayState !== 'authorized') return
       connEpoch += 1
       natType = null
@@ -1047,6 +1121,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         lanEndpoints: Array.isArray(message['lanEndpoints']) ? (message['lanEndpoints'] as string[]) : null,
         reflexiveEndpoint: typeof message['reflexiveEndpoint'] === 'string' ? message['reflexiveEndpoint'] : null,
         connSeq: parseConnSeq(message['connSeq']),
+        continuityId: parseContinuityId(message['continuityId']),
         pluginVersion: parseSemver(message['pluginVersion'])?.normalized ?? null,
         startPunch: !forceRelayFromGateway,
       })
@@ -1174,13 +1249,16 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
   }
 
-  const runStunProbeOnce = (welcomeStun: unknown): void => {
+  const runStunProbeOnce = (welcomeStun: unknown, edge?: { origin: string; generation: number }, refresh = false): void => {
     if (stopped || punch === null || forceRelayFromGateway) return
     if (options.udpProbe === null) return
-    if (stunProbedAtEpoch === connEpoch) return
-    stunProbedAtEpoch = connEpoch
+    if (edge === undefined) {
+      if ((!refresh && stunProbedAtEpoch === connEpoch) || edgeRelay.generation !== undefined) return
+      stunProbedAtEpoch = connEpoch
+    }
     const epoch = connEpoch
-    const explicit = options.udpProbe
+    const generation = edge?.generation
+    const explicit = edge === undefined ? options.udpProbe : undefined
     const probe = explicit !== undefined
       ? { primaryPort: explicit.primaryPort, altPort: explicit.altPort ?? null }
       : parseWelcomeStun(welcomeStun)
@@ -1193,9 +1271,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
     const net = readPeerNetwork(stateFile)
     if (net === undefined) return
+    nextStunRefreshAt = clock.now() + Math.max(15_000, options.stunProbeTimeoutMs ?? 2000)
     let hostname = '127.0.0.1'
     try {
-      hostname = new URL(net.gatewayHttpOrigin).hostname
+      hostname = new URL(edge?.origin ?? net.gatewayHttpOrigin).hostname
     } catch {}
     void probeStunNatType({
       primaryHost: hostname,
@@ -1203,6 +1282,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       ...(probe.altPort !== null && probe.altPort > 0 ? { altPort: probe.altPort } : {}),
       networkId: networkId ?? net.networkId,
       identity,
+      ...(generation === undefined ? {} : { generation }),
       // 承重墙（PG-8）：从打洞层自己的 socket 发探测——网关记录并广播的
       // reflexiveEndpoint 必须是 peers 真能打到的那个端口。临时探测 socket
       // 一关，反射端口就成了黑洞，同机回环与真实 cone NAT 都打不通。
@@ -1210,12 +1290,12 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       timeoutMs: options.stunProbeTimeoutMs ?? 2000,
     })
       .then((result) => {
-        if (stopped || epoch !== connEpoch) return
+        if (stopped || epoch !== connEpoch || edgeRelay.generation !== generation) return
         natType = result.natType
         log(`peer engine: STUN probe → ${result.natType} (${result.reflexiveEndpoint ?? 'no reflexive answer'})`)
       })
       .catch(() => {
-        if (stopped || epoch !== connEpoch) return
+        if (stopped || epoch !== connEpoch || edgeRelay.generation !== generation) return
         natType = 'unknown'
       })
   }
@@ -1278,6 +1358,11 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       pathReportTimer = null
       sendPathReport()
       if (!stopped && gatewayState === 'authorized') {
+        if (!forceRelayFromGateway && clock.now() >= nextStunRefreshAt &&
+            [...members.values()].some(member => member.state === 'eligible' && !member.directActive)) {
+          const edge = edgeRelay.stunRoute
+          runStunProbeOnce(edge === null ? lastWelcomeStun : edge.stun, edge ?? undefined, true)
+        }
         pathReportTimer = clock.setTimeout(tick, pathReportMs)
       }
     }, pathReportMs)
@@ -1654,6 +1739,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   }
 
   const resetActiveSession = (): void => {
+    edgeRelay.reset()
+    pendingJoinPermit = undefined
     clearAuthDeadline()
     for (const member of [...members.values()]) {
       unmountPeer(member, false)
@@ -1681,6 +1768,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     wsHadOpen = false
     wsClosedAfterOpen = false
     selfWsReanchorEpoch = 0
+    selfContinuityId = null
+    selfWsResumed = false
+    stopAddressWatch()
     selfLanReanchorEpoch = 0
     lastSelfLanKey = null
     activePeerTuning = { ...DEFAULT_PEER_TUNING }
@@ -1713,13 +1803,19 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   }
 
   return {
-    async joinNetwork(invite) {
+    pairingIdentity: () => ({
+      publicKeyHex: identity.publicKeyHex, deviceName: options.serverName().trim() || osHostname().trim() || identity.nodeId,
+    }),
+
+    async joinNetwork(invite, joinPermit) {
       if (stopped) return { ok: false, code: 'stopped' }
       const parsed = parseInviteUri(invite)
       if (parsed === null) return { ok: false, code: 'invalid-invite' }
+      if (joinPermit !== undefined && (parsed.joinKey !== undefined || !/^[A-Za-z0-9_-]{43}$/.test(joinPermit))) return { ok: false, code: 'invalid-permit' }
       const existing = readPeerNetwork(stateFile)
       const sameNet = existing?.networkId === parsed.networkId
       resetActiveSession()
+      pendingJoinPermit = joinPermit
       writePeerRevokedNotice(stateFile, undefined)
       writePeerNetwork(stateFile, {
         inviteUri: invite,
@@ -1871,6 +1967,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     },
 
     reprobePunch() {
+      edgeRelay.refresh()
       if (punch === null || stopped || forceRelayFromGateway) return
       for (const member of members.values()) {
         if (member.state !== 'eligible') continue
@@ -1983,6 +2080,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         directCapMs: directCap(),
         directCapSource: capFromGateway === null ? 'default' : 'gateway',
         forceRelay: forceRelayFromGateway,
+        relayRoute: edgeRelay.relayId,
+        relayEdgeProbes: edgeRelay.probes,
         peerTuning: { ...activePeerTuning },
         versionSync,
       }
@@ -1991,6 +2090,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     stop() {
       if (stopped) return
       stopped = true
+      stopAddressWatch()
       clearAuthDeadline()
       deniedReason = null
       for (const member of [...members.values()]) unmountPeer(member, false)

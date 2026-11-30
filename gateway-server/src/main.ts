@@ -14,6 +14,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { resolveGatewayConfig } from './config.js';
 import type { GatewayConfig } from './config.js';
+import { PairingOAuth } from './http/pairing-oauth.js';
+import { loadRelayAuthority } from './peer-hub/relay-authority.js';
 import { loadOrCreateMasterKey } from './master-key.js';
 import { createApiRequestHandler } from './server.js';
 import type { GatewayTlsBridge } from './server.js';
@@ -21,6 +23,8 @@ import { PgStore } from './store/pg-store.js';
 import { SqliteStore } from './store/sqlite-store.js';
 import type { BootstrapAdminResult, ExtendedSystemSettings, GatewayStore, SystemSettings } from './store/types.js';
 import { PeerWsHub } from './peer-hub/ws-hub.js';
+import { startRelayEdge } from './peer-hub/relay-edge.js';
+import { RelayUsageMeter } from './peer-hub/relay-usage-meter.js';
 import { UdpStunService } from './peer-hub/udp-stun.js';
 import { createDualProtocolServer } from './tls/dual-protocol-server.js';
 import { TlsManager } from './tls/tls-manager.js';
@@ -125,6 +129,7 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
   const certDir = config.certDir ?? path.join(config.dataDir, 'certs');
   const tlsManager = new TlsManager({ certDir });
   let closedStore = false;
+  let relayMeter: RelayUsageMeter | undefined;
   try {
     const admin = await store.ensureBootstrapAdmin({ email: config.adminUser, password: config.adminPassword });
     // Fail-Closed：TLS 初始化早于绑定 UDP/TCP 监听口，若已开 TLS 但证书缺失/损坏直接拒起，且 catch 负责关 store
@@ -149,13 +154,27 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
     });
     let onUpdateRestart: (() => void) | null = options.onUpdateRestart ?? null;
 
+    const pairingOAuth = config.pairingOAuthEnabled === true
+      ? new PairingOAuth(async (sessionHash, now) => (await store.getSessionUser(sessionHash, now))?.id ?? null)
+      : undefined;
+    const relayAuthority = config.relayAuthorityFile !== undefined
+      ? loadRelayAuthority(config.relayAuthorityFile, (residence, admission) => hub.announceRelayResidence(residence, admission))
+      : undefined;
+    relayMeter = new RelayUsageMeter(path.join(config.dataDir, 'primary-relay-usage.sqlite3'), 'primary', {
+      reserve: (input) => store.reserveRelayLease(input),
+      settle: (input) => store.settleRelayBatch(input),
+    }, { onError: (message) => console.warn(`[gateway] ${message}`) });
     const hub = new PeerWsHub({
       store,
       masterKey,
+      pairingOAuth,
+      relayAuthority,
+      relayMeter,
       stunPorts: () => udpPorts,
       getLatestKnownPluginVersion: () => updateManager.getLatestPluginVersion(),
       ...(config.trustedProxies !== undefined ? { trustedProxies: config.trustedProxies } : {}),
       ...(config.maxPreAuthPerIp !== undefined ? { maxPreAuthPerIp: config.maxPreAuthPerIp } : {}),
+      ...(config.peerReconnectGraceMs !== undefined ? { reconnectGraceMs: config.peerReconnectGraceMs } : {}),
     });
     const udp = new UdpStunService({
       primaryPort: config.port,
@@ -188,6 +207,9 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
     const requestHandler = createApiRequestHandler({
       store,
       masterKey,
+      pairingOAuth,
+      relayAuthority,
+      onRelayNat: (record) => hub.applyNatObservation(record),
       publicUrl: config.publicUrl,
       // GC-6a：只读运行态元信息（/admin/runtime 展示与安全告警）。UDP 两口取实际
       // 绑定值（bind 已完成）；HTTP listenPort 用配置值（port=0 内核分配时实际
@@ -306,6 +328,7 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
           return hub.close(telemetryBudgetMs);
         });
         await bounded('http server close', closeServer);
+        if (relayMeter !== undefined) await bounded('relay usage close', () => relayMeter!.close());
         await bounded('store close', () => store.close());
         closedStore = true;
       } catch (error) {
@@ -315,6 +338,7 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
         // 即使末批刷盘超预算被放弃，WS 也已全部摘除
         await abortStep('abort: ws hub shutdown', () => hub.close()).catch(() => {});
         await abortStep('abort: http server close', closeServer).catch(() => {});
+        if (relayMeter !== undefined) await abortStep('abort: relay usage close', () => relayMeter!.close()).catch(() => {});
         // store 可能不可取消（写挂死）——短预算内尝试后如实放弃，挂起查询随
         // 进程退出消亡，未完成状态由抛出的错误如实报告
         await abortStep('abort: store close', () => store.close()).catch(() => {});
@@ -350,6 +374,7 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
   } catch (err) {
     // 半组装状态退出前把手头的资源关掉，不留悬挂句柄
     tlsManager.close();
+    await relayMeter?.close().catch(() => {});
     if (!closedStore) await store.close().catch(() => {});
     throw err;
   }
@@ -357,6 +382,46 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
 
 /** CLI 入口：读 env、启动、打印入口地址与一次性初始密码，SIGINT/SIGTERM 优雅停机 */
 export async function main(env: NodeJS.ProcessEnv = process.env, argv: readonly string[] = process.argv): Promise<void> {
+  if (argv.includes('--relay-edge')) {
+    const relayId = env['ZR_EDGE_ID'];
+    const authority = env['ZR_EDGE_AUTHORITY'];
+    const credentialFile = env['ZR_EDGE_CREDENTIAL_FILE'];
+    const journalPath = env['ZR_EDGE_JOURNAL'];
+    const host = env['ZR_EDGE_HOST'] ?? '127.0.0.1';
+    const port = Number(env['ZR_EDGE_PORT'] ?? 19401);
+    const stunAltPort = Number(env['ZR_EDGE_STUN_ALT_PORT'] ?? 0);
+    const cert = env['ZR_EDGE_CERT'];
+    const key = env['ZR_EDGE_KEY'];
+    const loopback = ['127.0.0.1', '::1', 'localhost'].includes(host);
+    if (!relayId || !authority || !credentialFile || !journalPath || !Number.isSafeInteger(port) ||
+        port <= 0 || port > 65535 || !Number.isSafeInteger(stunAltPort) || stunAltPort < 0 || stunAltPort > 65535 ||
+        ((cert === undefined || key === undefined) && (!loopback || cert !== key))) {
+      throw new Error('invalid relay edge environment');
+    }
+    const edge = await startRelayEdge({
+      relayId, authority, credential: fs.readFileSync(credentialFile, 'utf8').trim(), journalPath, host, port,
+      stun: { primaryPort: port, altPort: stunAltPort === 0 ? null : stunAltPort },
+      ...(cert !== undefined && key !== undefined ? { tls: { cert: fs.readFileSync(cert), key: fs.readFileSync(key) } } : {}),
+      onError: (message) => console.warn(`[relay edge] ${message}`),
+    });
+    let stopping = false;
+    const shutdown = async () => {
+      if (stopping) return;
+      stopping = true;
+      try {
+        await edge.drain();
+        await new Promise((resolve) => setTimeout(resolve, 10_000));
+        await edge.close();
+      } catch {
+        console.error('[relay edge] failed to close cleanly');
+        process.exitCode = 1;
+      }
+    };
+    process.once('SIGINT', () => void shutdown());
+    process.once('SIGTERM', () => void shutdown());
+    console.log(`[relay edge] listening on ${host}:${port}`);
+    return;
+  }
   if (argv.includes('--self-check')) {
     const publicIndex = fileURLToPath(new URL('./public/index.html', import.meta.url));
     if (!fs.existsSync(publicIndex) || !fs.statSync(publicIndex).isFile()) {

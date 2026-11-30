@@ -64,6 +64,7 @@ export interface NetworkRateSnapshot {
 export class PeerRateLimiter {
   private readonly windowMs: number;
   private readonly now: () => number;
+  private readonly trackPending: boolean;
   private readonly buckets = new Map<string, TokenBucket>();
   private readonly controlBuckets = new Map<string, TokenBucket>();
   private readonly pending = new Map<string, { member: MemberKey; bytes: number }>();
@@ -72,9 +73,10 @@ export class PeerRateLimiter {
   private head = 0;
   private bucketSweepCalls = 0;
 
-  constructor(options: RateLimiterOptions = {}) {
+  constructor(options: RateLimiterOptions & { trackPending?: boolean } = {}) {
     this.windowMs = options.windowMs ?? 5000;
     this.now = options.now ?? Date.now;
+    this.trackPending = options.trackPending ?? true;
   }
 
   private consumeBucket(
@@ -113,6 +115,7 @@ export class PeerRateLimiter {
   }
 
   private recordAccepted(scope: RelayScope, key: string, bytes: number, now: number): void {
+    if (!this.trackPending) return;
     this.events.push({ at: now, bytes, networkId: scope.networkId, nodeId: scope.nodeId, peerNodeId: scope.peerNodeId });
     this.pruneWindow(); // PC-18：写入路径同样淘汰窗口外事件，无人读取也保持有界
     const pending = this.pending.get(key) ?? { member: { networkId: scope.networkId, nodeId: scope.nodeId }, bytes: 0 };
@@ -124,11 +127,12 @@ export class PeerRateLimiter {
    * 尝试按令牌桶放行一次 DATA 转发。速率每次现取（bytes/s = rateKbps * 1024），
    * 成功时记滑窗事件并累加 pending 字节；桶不够直接丢弃返回 false。
    */
-  tryRelay(scope: RelayScope, bytes: number, rateKbps: number): boolean {
+  tryRelay(scope: RelayScope, bytes: number, rateKbps: number, networkWide = false): boolean {
     if (!Number.isFinite(bytes) || bytes <= 0 || !Number.isFinite(rateKbps) || rateKbps <= 0) return false;
     const now = this.now();
     const key = memberKey(scope);
-    if (!this.consumeBucket(this.buckets, key, bytes, rateKbps * 1024, now)) return false;
+    const bucketKey = networkWide ? `${scope.networkId}|` : key;
+    if (!this.consumeBucket(this.buckets, bucketKey, bytes, rateKbps * 1024, now)) return false;
     this.recordAccepted(scope, key, bytes, now);
     return true;
   }

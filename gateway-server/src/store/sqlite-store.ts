@@ -7,6 +7,11 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { generatePassword, hashPassword } from '../master-key.js';
 import {
+  ARCHIVE_RELAY_BATCHES, ARCHIVE_RELAY_LEASES, INSERT_RELAY_BATCH_DIRECTIONS, RELAY_LEDGER_SCHEMA, SELECT_RELAY_BATCH, UNLINK_RELAY_DIRECTIONS,
+  balanceForLease, checkLeaseRequest, checkUsageBatch, outstandingAfterBatch, relayBatchDirectionValues,
+  readAcknowledgement, readLease, relayLeaseWindow,
+} from './relay-ledger.js';
+import {
   BASE_SETTINGS_KEYS,
   DEFAULT_EXTENDED_SETTINGS,
   DEFAULT_GROUP_CODE,
@@ -48,6 +53,10 @@ import type {
   NatType,
   NetworkPatch,
   NetworkRecord,
+  RelayLease,
+  RelayLeaseRequest,
+  RelayLedgerTotals,
+  RelayUsageBatch,
   SessionIssued,
   SettingsPatch,
   SystemSettings,
@@ -134,6 +143,7 @@ CREATE TABLE IF NOT EXISTS network_members (
   status TEXT NOT NULL CHECK (status IN ('pending','authorized','paused','mismatch','revoked')),
   public_key_hex TEXT NOT NULL,
   candidate_public_key_hex TEXT,
+  device_role TEXT CHECK (device_role IN ('owner', 'member')),
   last_ip TEXT,
   nat_type TEXT NOT NULL DEFAULT 'unknown' CHECK (nat_type IN ('cone','symmetric','public','unknown')),
   cumulative_relay_bytes INTEGER NOT NULL DEFAULT 0,
@@ -240,6 +250,7 @@ function mapMemberRow(row: Row): MemberRecord {
     note: typeof row.note === 'string' ? row.note : null,
     status: decodeMemberStatus(str(row.status)),
     publicKeyHex: str(row.public_key_hex),
+    deviceRole: row.device_role === 'owner' || row.device_role === 'member' ? row.device_role : null,
     candidatePublicKeyHex: typeof candidate === 'string' && candidate.length > 0 ? candidate : null,
     lastIp: typeof row.last_ip === 'string' ? row.last_ip : null,
     natType: str(row.nat_type) as NatType,
@@ -262,8 +273,12 @@ export class SqliteStore implements GatewayStore {
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec(SQLITE_SCHEMA);
+    this.db.exec(RELAY_LEDGER_SCHEMA.join(';\n'));
     this.migrateUserColumns();
     this.migrateNetworkColumns();
+    if (!this.db.prepare('PRAGMA table_info(network_members)').all().some((column) => column.name === 'device_role')) {
+      this.db.exec("ALTER TABLE network_members ADD COLUMN device_role TEXT CHECK (device_role IN ('owner', 'member'))");
+    }
     // 无 seed 的重开也做缺键补齐 + 默认组兜底（INSERT OR IGNORE 不会覆盖已有值）
     this.seedSettings(options.seed ?? {});
   }
@@ -636,6 +651,9 @@ export class SqliteStore implements GatewayStore {
         throw new StoreError('user-not-found', `user ${userId} does not exist`);
       }
       this.assertNotLastActiveAdmin(row, false);
+      this.db.prepare(ARCHIVE_RELAY_LEASES).run({ $1: userId });
+      this.db.prepare(ARCHIVE_RELAY_BATCHES).run({ $1: userId });
+      this.db.prepare(UNLINK_RELAY_DIRECTIONS).run({ $1: userId });
       // sessions / networks / network_members / monthly_relay_usage 随外键级联清除
       this.db.prepare('DELETE FROM users WHERE id = ?').run(userId);
     });
@@ -867,6 +885,79 @@ export class SqliteStore implements GatewayStore {
     return row === undefined ? 0 : toNum(row.relay_bytes);
   }
 
+  async reserveRelayLease(input: RelayLeaseRequest, nowMs = Date.now()): Promise<RelayLease | null> {
+    checkLeaseRequest(input);
+    return this.tx(() => {
+      const lookup = this.db.prepare('SELECT * FROM relay_byte_leases WHERE lease_id = ?');
+      const existing = lookup.get(input.leaseId) as Row | undefined;
+      if (existing !== undefined) return readLease(input, existing);
+      const archived = this.db.prepare('SELECT relay_id FROM relay_deleted_leases WHERE lease_id = ?').get(input.leaseId);
+      if (archived !== undefined) {
+        if (archived.relay_id !== input.relayId) throw new StoreError('relay-ledger-conflict');
+        return null;
+      }
+      const network = this.getNetworkRow(input.networkId);
+      if (network === undefined) throw new StoreError('network-not-found');
+      const ownerId = str(network.owner_id);
+      const row = this.getUserRowBy('id', ownerId);
+      if (row === undefined) throw new StoreError('user-not-found');
+      const user = mapUserRow(row);
+      if (!user.active) return null;
+      const { group, isExpiredFallback } = this.resolveEffectiveGroupSync(user.groupId, user.groupExpiresAt, nowMs);
+      const { yearMonth, expiresAt } = relayLeaseWindow(nowMs, isExpiredFallback ? null : user.groupExpiresAt);
+      const usage = this.db.prepare('SELECT relay_bytes FROM monthly_relay_usage WHERE user_id = ? AND year_month = ?')
+        .get(ownerId, yearMonth) as Row | undefined;
+      const reserved = this.db.prepare('SELECT COALESCE(SUM(outstanding_bytes), 0) AS bytes FROM relay_byte_leases WHERE owner_id = ? AND year_month = ?')
+        .get(ownerId, yearMonth) as Row;
+      const granted = balanceForLease(input, user.role === 'admin' ? null : group.monthlyRelayQuotaBytes,
+        Number(usage?.relay_bytes ?? 0), Number(reserved.bytes));
+      if (granted === null) return null;
+      this.db.prepare(`INSERT INTO relay_byte_leases
+        (lease_id, relay_id, network_id, owner_id, year_month, requested_bytes, granted_bytes, outstanding_bytes, expires_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(input.leaseId, input.relayId, input.networkId, ownerId, yearMonth, input.bytes, granted, granted, expiresAt);
+      return { ...input, bytes: granted, ownerId, yearMonth, expiresAt };
+    });
+  }
+
+  async settleRelayBatch(input: RelayUsageBatch): Promise<RelayUsageBatch> {
+    checkUsageBatch(input);
+    return this.tx(() => {
+      const existing = this.db.prepare(`${SELECT_RELAY_BATCH} WHERE b.relay_id = $relay AND b.boot_id = $boot AND b.sequence_no = $sequence`)
+        .get({ relay: input.relayId, boot: input.bootId, sequence: input.sequence }) as Row | undefined;
+      if (existing !== undefined) return readAcknowledgement(input, existing);
+      const lease = this.db.prepare('SELECT * FROM relay_byte_leases WHERE lease_id = ?').get(input.leaseId) as Row | undefined;
+      const deleted = lease === undefined;
+      const ledgerLease = lease ?? this.db.prepare('SELECT * FROM relay_deleted_leases WHERE lease_id = ?').get(input.leaseId);
+      const outstanding = outstandingAfterBatch(input, ledgerLease);
+      this.db.prepare(`INSERT INTO ${deleted ? 'relay_deleted_batches' : 'relay_usage_batches'}
+        (relay_id, boot_id, sequence_no, lease_id, data_bytes, control_bytes, final_batch) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        .run(input.relayId, input.bootId, input.sequence, input.leaseId, input.dataBytes, input.controlBytes, Number(input.final));
+      const direction = relayBatchDirectionValues(input, lease);
+      if (direction !== null) {
+        this.db.prepare(`${INSERT_RELAY_BATCH_DIRECTIONS} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(...direction);
+      }
+      this.db.prepare(`UPDATE ${deleted ? 'relay_deleted_leases' : 'relay_byte_leases'} SET outstanding_bytes = ?, closed = ? WHERE lease_id = ?`)
+        .run(outstanding, Number(input.final), input.leaseId);
+      if (!deleted && input.dataBytes > 0) {
+        this.db.prepare(`INSERT INTO monthly_relay_usage (user_id, year_month, relay_bytes) VALUES (?, ?, ?)
+          ON CONFLICT(user_id, year_month) DO UPDATE SET relay_bytes = relay_bytes + excluded.relay_bytes`)
+          .run(str(lease?.owner_id), str(lease?.year_month), input.dataBytes);
+      }
+      return { ...input };
+    });
+  }
+
+  async getRelayLedgerTotals(ownerId: string, yearMonth: string): Promise<RelayLedgerTotals> {
+    const row = this.db.prepare(`SELECT
+      COALESCE((SELECT relay_bytes FROM monthly_relay_usage WHERE user_id = $owner AND year_month = $month), 0) AS data_bytes,
+      (SELECT COALESCE(SUM(outstanding_bytes), 0) FROM relay_byte_leases WHERE owner_id = $owner AND year_month = $month) AS reserved_bytes,
+      (SELECT COALESCE(SUM(b.control_bytes), 0) FROM relay_usage_batches b JOIN relay_byte_leases l ON l.lease_id = b.lease_id
+        WHERE l.owner_id = $owner AND l.year_month = $month) AS control_bytes`)
+      .get({ owner: ownerId, month: yearMonth }) as Row;
+    return { dataBytes: Number(row.data_bytes), controlBytes: Number(row.control_bytes), reservedBytes: Number(row.reserved_bytes) };
+  }
+
   /** (email, purpose) 最新一条活跃（未消费且未过期）验证码行 */
   private getActiveOtpRow(email: string, purpose: string, now: string): Row | undefined {
     return this.db
@@ -1072,12 +1163,15 @@ export class SqliteStore implements GatewayStore {
         : toNum(network.max_peers);
       const inviteUsable = Date.now() < Date.parse(str(network.join_key_expires_at)) && toNum(network.join_key_uses) < toNum(network.join_key_max_uses);
       const inviteMatched = input.joinKeyMatched && input.verifiedJoinKeyEnc === str(network.join_key_enc);
+      const pairing = input.pairingOwnerId !== undefined;
+      if (pairing && (input.pairingOwnerId !== str(network.owner_id) || decisionExisting?.status === 'revoked' ||
+          (decisionExisting !== null && decisionExisting.publicKeyHex !== input.publicKeyHex))) return null;
       const decision = decideJoinAttempt({
         admissionMode: str(network.admission_mode) as AdmissionMode,
         maxPeers: effectiveMax,
         existing: decisionExisting,
         incomingPublicKeyHex: input.publicKeyHex,
-        joinKeyMatched: inviteMatched && inviteUsable,
+        joinKeyMatched: pairing || (inviteMatched && inviteUsable),
         capacityUsed,
         isReconnect: input.isReconnect,
       });
@@ -1092,8 +1186,14 @@ export class SqliteStore implements GatewayStore {
       if (decision === 'limit-reached') {
         throw new StoreError('limit-reached', `network ${input.networkId} is at max peers (${effectiveMax})`);
       }
-      if (decision === 'keep' && existing !== undefined) return mapMemberRow(existing);
-      if (decision === 'authorize') {
+      const deviceRole = pairing ? 'owner' : 'member';
+      if (decision === 'keep' && existing !== undefined) {
+        if (!pairing || existing.device_role === deviceRole) return mapMemberRow(existing);
+        const updated = this.db.prepare('UPDATE network_members SET device_role = ? WHERE network_id = ? AND node_id = ? RETURNING *')
+          .get(deviceRole, input.networkId, input.nodeId) as Row;
+        return mapMemberRow(updated);
+      }
+      if (decision === 'authorize' && !pairing) {
         this.db.prepare('UPDATE networks SET join_key_uses = join_key_uses + 1 WHERE id = ?').run(input.networkId);
       }
       if (decision === 'mismatch' && existing !== undefined) {
@@ -1105,13 +1205,13 @@ export class SqliteStore implements GatewayStore {
         if (existing !== undefined) {
           this.db
             .prepare(
-              'UPDATE network_members SET status = ?, public_key_hex = ?, candidate_public_key_hex = NULL, created_at = ? WHERE network_id = ? AND node_id = ?',
+              'UPDATE network_members SET status = ?, public_key_hex = ?, candidate_public_key_hex = NULL, created_at = ?, device_role = ? WHERE network_id = ? AND node_id = ?',
             )
-            .run(nextStatus, input.publicKeyHex, nowIso(), input.networkId, input.nodeId);
+            .run(nextStatus, input.publicKeyHex, nowIso(), deviceRole, input.networkId, input.nodeId);
         } else {
           this.db
             .prepare(
-              'INSERT INTO network_members (network_id, node_id, name, note, status, public_key_hex, candidate_public_key_hex, nat_type, created_at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)',
+              'INSERT INTO network_members (network_id, node_id, name, note, status, public_key_hex, candidate_public_key_hex, nat_type, created_at, device_role) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)',
             )
             .run(
               input.networkId,
@@ -1122,6 +1222,7 @@ export class SqliteStore implements GatewayStore {
               input.publicKeyHex,
               'unknown',
               nowIso(),
+              deviceRole,
             );
         }
       }
@@ -1171,9 +1272,9 @@ export class SqliteStore implements GatewayStore {
       const nextPublicKey = outcome.promoteCandidate === true ? (candidateHex as string) : str(row.public_key_hex);
       this.db
         .prepare(
-          'UPDATE network_members SET status = ?, public_key_hex = ?, candidate_public_key_hex = NULL WHERE network_id = ? AND node_id = ?',
+          'UPDATE network_members SET status = ?, public_key_hex = ?, candidate_public_key_hex = NULL, device_role = ? WHERE network_id = ? AND node_id = ?',
         )
-        .run(outcome.next, nextPublicKey, networkId, nodeId);
+        .run(outcome.next, nextPublicKey, outcome.promoteCandidate === true ? 'member' : row.device_role as string | null, networkId, nodeId);
       const updated = this.getMemberRow(networkId, nodeId);
       if (updated === undefined) throw new StoreError('member-not-found', 'member disappeared after transition');
       return mapMemberRow(updated);
@@ -1236,7 +1337,7 @@ export class SqliteStore implements GatewayStore {
         );
         // 月度流量只对正向字节做原子累计（与成员更新同批事务，全成/全败）
         const delta = update.relayBytesDelta ?? 0;
-        if (delta <= 0) continue;
+        if (delta <= 0 || update.relayBytesSettledSeparately === true) continue;
         let ownerId = ownerCache.get(update.networkId);
         if (ownerId === undefined) {
           const ownerRow = ownerStatement.get(update.networkId) as Row | undefined;

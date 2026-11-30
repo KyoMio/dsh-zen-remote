@@ -111,6 +111,7 @@ export declare function probeStunNatType(options: {
     identity: PeerIdentityKeyPair;
     timeoutMs?: number;
     socket?: DgramSocket;
+    generation?: number;
 }): Promise<StunProbeResult>;
 /** Sign a raw message with the node's long-term identity (64-byte sig → 128 hex). Shared with the mux's WS-relayed control envelopes. */
 export declare function ed25519Sign(message: Buffer, identity: PeerIdentityKeyPair): string;

@@ -336,6 +336,37 @@ export function currentUtcYearMonth(nowMs: number = Date.now()): string {
   return new Date(nowMs).toISOString().slice(0, 7);
 }
 
+export interface RelayLeaseRequest {
+  leaseId: string;
+  relayId: string;
+  networkId: string;
+  bytes: number;
+}
+
+export interface RelayLease extends RelayLeaseRequest {
+  ownerId: string;
+  yearMonth: string;
+  expiresAt: number;
+}
+
+export interface RelayUsageBatch {
+  relayId: string;
+  bootId: string;
+  sequence: number;
+  leaseId: string;
+  dataBytes: number;
+  controlBytes: number;
+  final: boolean;
+  outboundBytes?: number;
+  inboundBytes?: number;
+}
+
+export interface RelayLedgerTotals {
+  dataBytes: number;
+  controlBytes: number;
+  reservedBytes: number;
+}
+
 export type EmailOtpPurpose = 'signup' | 'reset_password' | 'change_email';
 
 export interface IssueEmailOtpInput {
@@ -429,6 +460,7 @@ export interface MemberRecord {
   note: string | null;
   status: MemberStatus;
   publicKeyHex: string;
+  deviceRole: 'owner' | 'member' | null;
   /** 仅 mismatch 状态暂存待裁决的新公钥，其余状态为 null */
   candidatePublicKeyHex: string | null;
   lastIp: string | null;
@@ -467,6 +499,8 @@ export interface JoinAttemptInput {
   /** 挑战验签通过后，调用方比对 join key 的结果（HTTP 层职责，store 不碰明文口令） */
   joinKeyMatched: boolean;
   verifiedJoinKeyEnc?: string;
+  /** Account from a verified OAuth permit bound to this network and device key. */
+  pairingOwnerId?: string;
   /**
    * 节点端声明为已入网后的自动重连（`reconnect: true`）。当成员行缺失或为
    * `revoked` 时由 store 返回 `'removed'` / 抛 `'member-removed'`，阻断离线
@@ -487,6 +521,7 @@ export interface TelemetryUpdate {
   nodeId: string;
   /** 中继字节增量（SQL 侧累加，不是覆盖） */
   relayBytesDelta?: number;
+  relayBytesSettledSeparately?: boolean;
   lastIp?: string | null;
   natType?: NatType | null;
   lastSeenAt?: string | null;
@@ -495,6 +530,7 @@ export interface TelemetryUpdate {
 /** StoreError：业务性拒绝统一抛此错误，调用方按 code 分支（HTTP 层映射状态码） */
 export type StoreErrorCode =
   | 'invite-expired'
+  | 'relay-ledger-conflict'
   | 'duplicate-email'
   | 'quota-exceeded'
   | 'limit-reached'
@@ -722,6 +758,10 @@ export interface GatewayStore {
 
   /** 用户在指定 UTC 年月（YYYY-MM）已累计的中转字节；无行返回 0 */
   getMonthlyRelayUsage(userId: string, yearMonth: string): Promise<number>;
+
+  reserveRelayLease(input: RelayLeaseRequest, nowMs?: number): Promise<RelayLease | null>;
+  settleRelayBatch(input: RelayUsageBatch): Promise<RelayUsageBatch>;
+  getRelayLedgerTotals(ownerId: string, yearMonth: string): Promise<RelayLedgerTotals>;
 
   /**
    * 签发验证码：同 (email, purpose) 冷却窗口内已有活跃验证码时抛 otp-cooldown；

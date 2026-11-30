@@ -1,11 +1,14 @@
 import { after, before, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import dgram from 'node:dgram';
 import fs from 'node:fs';
+import netServer from 'node:net';
 import path from 'node:path';
 
 import { createPeerEngine } from '../../lib/peer/engine.js';
+import { PairingOAuthClient } from '../../lib/peer/pairing-oauth.js';
 import { createRelayPool } from '../../lib/relay-pool.js';
 import { createRelayHandler, loadServerId } from '../../lib/relay-server.js';
 import { ensurePeerIdentity, readPeerNetwork, readPeerRevokedNotice } from '../../lib/state-store.js';
@@ -13,6 +16,7 @@ import { createShareStore } from '../../lib/share-store.js';
 import { toVirtual } from '../../lib/virtual-id.js';
 
 import { startGateway } from '../dist/main.js';
+import { startRelayEdge } from '../dist/peer-hub/relay-edge.js';
 import { resolveGatewayConfig } from '../dist/config.js';
 import {
   ADMIN_EMAIL,
@@ -47,6 +51,7 @@ function openUdp() {
 
 function makeFirewallSocket(realSocket, initialBlocked = true) {
   let blocked = initialBlocked;
+  let allowedPorts = new Set();
   const messageListeners = [];
   const api = {
     on(ev, fn) {
@@ -64,7 +69,7 @@ function makeFirewallSocket(realSocket, initialBlocked = true) {
     removeListener(ev, fn) { return api.off(ev, fn); },
     address: () => realSocket.address(),
     send(bytes, port, host, cb) {
-      if (blocked) {
+      if (blocked && !allowedPorts.has(port)) {
         if (typeof cb === 'function') cb();
         return;
       }
@@ -73,10 +78,11 @@ function makeFirewallSocket(realSocket, initialBlocked = true) {
     bind(opts, cb) { realSocket.bind(opts, cb); },
     close(cb) { realSocket.close(cb); },
     setBlocked(v) { blocked = v; },
+    setAllowedPorts(ports) { allowedPorts = new Set(ports); },
     get blocked() { return blocked; },
   };
   realSocket.on('message', (buf, rinfo) => {
-    if (blocked) return;
+    if (blocked && !allowedPorts.has(rinfo.port)) return;
     for (const fn of [...messageListeners]) fn(buf, rinfo);
   });
   return api;
@@ -365,6 +371,7 @@ async function startNode(t, gw, {
     sessionFollowGates,
     set invokeImpl(fn) { invokeImpl = fn; },
     setFirewall: (v) => punchSocket.setBlocked?.(v),
+    allowFirewallPorts: (ports) => punchSocket.setAllowedPorts?.(ports),
     stop: () => {
       engine.stop();
       relayPool.stop();
@@ -387,12 +394,115 @@ async function waitPeerOnline(node, peerNodeId, timeoutMs = 8000) {
   return node.relayPool.getByServerId(peerNodeId);
 }
 
+test('PeerEngine routes through its peer’s edge and falls back without remounting the session', { timeout: 25000 }, async (t) => {
+  const dir = makeTmpDir('zr-peer-edge-e2e-');
+  const config = {
+    ...resolveGatewayConfig({
+      ZR_GATEWAY_DATA_DIR: dir,
+      ZR_GATEWAY_ADMIN_USER: ADMIN_EMAIL,
+      ZR_GATEWAY_ADMIN_PASSWORD: ADMIN_PASSWORD,
+      ZR_GATEWAY_UDP_ALT_PORT: '0',
+      ZR_GATEWAY_PAIRING_OAUTH: '1',
+    }),
+    port: 0,
+  };
+  let gw = await startGateway(config);
+  let edge;
+  t.after(async () => {
+    try { await edge?.close(); }
+    finally {
+      await gw.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+  gw.adminCookie = (await seedSession(gw.store, { email: ADMIN_EMAIL, role: 'admin' })).cookie;
+  const network = await createNetwork(gw);
+  await gw.close();
+
+  const socket = netServer.createServer().listen(0, '127.0.0.1');
+  await once(socket, 'listening');
+  const edgePort = socket.address().port;
+  await new Promise((resolve) => socket.close(resolve));
+  const signingKeyFile = path.join(dir, 'relay.pem');
+  const relayAuthorityFile = path.join(dir, 'relay.json');
+  const credential = randomBytes(32).toString('base64url');
+  fs.writeFileSync(signingKeyFile, generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
+  fs.writeFileSync(relayAuthorityFile, JSON.stringify({
+    signingKeyFile,
+    networks: [network.id],
+    relays: [{ relayId: 'edge-a', origin: `http://127.0.0.1:${edgePort}`, credential }],
+  }), { mode: 0o600 });
+  gw = await startGateway({ ...config, relayAuthorityFile });
+  gw.adminCookie = (await seedSession(gw.store, { email: ADMIN_EMAIL, role: 'admin' })).cookie;
+  const settled = [];
+  const settle = gw.store.settleRelayBatch.bind(gw.store);
+  gw.store.settleRelayBatch = async (batch) => {
+    const result = await settle(batch);
+    settled.push(result);
+    return result;
+  };
+  edge = await startRelayEdge({
+    relayId: 'edge-a', authority: gw.base, credential, host: '127.0.0.1', port: edgePort, journalPath: path.join(dir, 'edge.sqlite'),
+  });
+  const A = await startNode(t, gw, { name: 'edge-a-device', firewall: true, shared: ['s-edge'] });
+  const B = await startNode(t, gw, { name: 'edge-b-device', firewall: true });
+  const invite = inviteUri(gw, network.id, network.joinKey);
+  const pairing = new PairingOAuthClient();
+  t.after(() => pairing.cancel());
+  const { publicKeyHex, deviceName } = A.engine.pairingIdentity();
+  const { authorizationUrl } = await pairing.start({ gateway: gw.base, deviceName, mode: 'browser' });
+  const consent = { flow: 'browser', id: new URL(authorizationUrl).hash.slice(1) };
+  const verified = await api(gw.base, 'POST', '/api/v1/oauth/consent', { cookie: gw.adminCookie, body: consent });
+  assert.equal(verified.status, 200);
+  const allowed = await api(gw.base, 'POST', '/api/v1/oauth/decision', {
+    cookie: gw.adminCookie, body: { ...consent, account_id: verified.json.data.account.id, allow: true },
+  });
+  assert.equal(allowed.status, 200);
+  assert.equal((await fetch(allowed.json.data.redirect_uri)).status, 200);
+  await waitFor(() => pairing.status().state === 'ready', 'owner OAuth token');
+  const { permit } = await pairing.permit(network.id, publicKeyHex);
+  assert.deepEqual(await A.engine.joinNetwork(inviteUri(gw, network.id), permit), { ok: true });
+  await B.engine.joinNetwork(invite);
+  await edge.refresh();
+  await waitFor(() => [A, B].every((node) => node.engine.status().relayRoute === 'edge-a'), 'both devices adopted the edge');
+  const roles = new Map((await gw.store.listMembers(network.id)).map(({ nodeId, deviceRole }) => [nodeId, deviceRole]));
+  assert.equal(roles.get(A.identity.nodeId), 'owner');
+  assert.equal(roles.get(B.identity.nodeId), 'member');
+  const readDirection = (relayId) => gw.store.db.prepare(`
+    SELECT COALESCE(SUM(outbound_bytes), 0) AS outbound, COALESCE(SUM(inbound_bytes), 0) AS inbound
+    FROM relay_batch_directions WHERE relay_id = ? AND network_id = ?`).get(relayId, network.id);
+  const hasBothDirections = (relayId) => {
+    const { outbound, inbound } = readDirection(relayId);
+    return outbound > 0 && inbound > 0;
+  };
+  const active = await waitPeerOnline(B, A.identity.nodeId);
+  const listed = await active.client.invoke('session', 'list', { request: {} });
+  assert.ok(listed.items.some((i) => i.sessionId === 's-edge'));
+  await waitFor(async () => {
+    if (settled.some((batch) => batch.relayId === 'edge-a' && batch.dataBytes > 0) && hasBothDirections('edge-a')) return true;
+    const next = await active.client.invoke('session', 'list', { request: {} });
+    assert.ok(next.items.some((i) => i.sessionId === 's-edge'));
+    return false;
+  }, 'active requests start using the on-demand edge sender');
+  await waitFor(() => settled.some((batch) => batch.relayId === 'edge-a' && batch.dataBytes > 0), 'edge forwarded and reported DATA');
+  await waitFor(() => hasBothDirections('edge-a'), 'owner and invited device directions in edge ledger');
+  await edge.close();
+  edge = undefined;
+  await waitFor(() => [A, B].every((node) => node.engine.status().relayRoute === null), 'both devices reverted to primary');
+  const after = await active.client.invoke('session', 'list', { request: {} });
+  assert.ok(after.items.some((i) => i.sessionId === 's-edge'));
+  assert.equal(B.relayPool.getByServerId(A.identity.nodeId).client, active.client);
+  await waitFor(() => settled.some((batch) => batch.relayId === 'primary' && batch.dataBytes > 0), 'primary forwarded and reported DATA');
+  await waitFor(() => hasBothDirections('primary'), 'owner and invited device directions in primary ledger');
+});
+
 describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server)', () => {
   let gw;
   let gwDataDir;
   const relayedBinary = [];
   const inboundControl = [];
   const natObservations = [];
+  const controlSockets = new Map();
 
   before(async () => {
     gwDataDir = makeTmpDir('zr-peer-e2e-gw-');
@@ -409,6 +519,7 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
           ZR_GATEWAY_DEFAULT_MAX_PEERS: '8',
           ZR_GATEWAY_RELAY_RATE_KBPS: '4096',
           ZR_GATEWAY_UDP_ALT_PORT: String(altPort),
+          ZR_GATEWAY_PAIRING_OAUTH: 'true',
         }),
         port: 0,
       },
@@ -430,7 +541,9 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
           return;
         }
         try {
-          inboundControl.push(JSON.parse(Buffer.from(data).toString('utf8')));
+          const message = JSON.parse(Buffer.from(data).toString('utf8'));
+          inboundControl.push(message);
+          if (message.type === 'auth') controlSockets.set(message.nodeId, ws);
         } catch { /* ignore */ }
       });
       return origSetup(ws, remoteIp);
@@ -441,6 +554,85 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     if (gw !== undefined) await gw.close();
     if (gwDataDir !== undefined) fs.rmSync(gwDataDir, { recursive: true, force: true });
   });
+
+  test('an unexpected control disconnect keeps the same active mux stream after authentication', async (t) => {
+    const net = await createNetwork(gw);
+    const A = await startNode(t, gw, { name: 'continuity-a', firewall: true });
+    const B = await startNode(t, gw, { name: 'continuity-b', firewall: true });
+    const invite = inviteUri(gw, net.id, net.joinKey);
+    await A.engine.joinNetwork(invite);
+    await B.engine.joinNetwork(invite);
+    const virtual = await waitPeerOnline(A, B.identity.nodeId);
+    const stream = virtual.client.openStream('workspace', 'follow', { request: {} });
+    const frames = [];
+    const consuming = (async () => { for await (const frame of stream) frames.push(frame); })();
+    consuming.catch(() => {});
+    await waitFor(() => B.followGates.length === 1, 'original stream open');
+    const gate = B.followGates[0];
+    gate.push({ type: 'upsert', workspace: { id: 'before', name: 'before' } });
+    await waitFor(() => frames.length === 1, 'original stream data');
+
+    const previous = controlSockets.get(B.identity.nodeId);
+    assert.ok(previous);
+    previous.terminate();
+    await waitFor(() => controlSockets.get(B.identity.nodeId) !== previous && B.engine.status().gatewayState === 'authorized', 'reconnection');
+    gate.push({ type: 'upsert', workspace: { id: 'after', name: 'after' } });
+    await waitFor(() => frames.length === 2, 'resumed stream data');
+    gate.finish();
+    await consuming;
+    assert.equal(A.relayPool.getByServerId(B.identity.nodeId).client, virtual.client);
+    assert.equal(B.followGates.length, 1);
+  });
+
+  for (const mode of ['browser', 'device']) {
+    test(`pairing client completes ${mode} authorization and waits for the gateway handshake`, async (t) => {
+      const client = new PairingOAuthClient();
+      t.after(() => client.cancel());
+      const node = await startNode(t, gw, { name: `pairing-${mode}` });
+      const network = await createNetwork(gw, { mode: mode === 'device' ? 'manual' : 'key' });
+      const { publicKeyHex, deviceName } = node.engine.pairingIdentity();
+      const start = await client.start({ gateway: gw.base, deviceName, mode });
+      const id = mode === 'device' ? start.userCode : new URL(start.authorizationUrl).hash.slice(1);
+      const consent = { flow: mode, id };
+      const verify = await api(gw.base, 'POST', '/api/v1/oauth/consent', { cookie: gw.adminCookie, body: consent });
+      assert.equal(verify.status, 200);
+      const decision = await api(gw.base, 'POST', '/api/v1/oauth/decision', {
+        cookie: gw.adminCookie, body: { ...consent, account_id: verify.json.data.account.id, allow: true },
+      });
+      assert.equal(decision.status, 200);
+      if (mode === 'browser') {
+        const redirect = new URL(decision.json.data.redirect_uri);
+        const wrongState = new URL(redirect);
+        wrongState.searchParams.set('state', 'wrong');
+        assert.equal((await fetch(wrongState)).status, 400);
+        assert.equal(client.status().state, 'pending');
+        assert.equal((await fetch(redirect)).status, 200);
+      }
+      await waitFor(() => client.status().state === 'ready', `${mode} token`, 8000);
+      if (mode === 'browser') {
+        const created = await client.create('OAuth manual approvals', 'manual');
+        assert.equal(created.admissionMode, 'manual');
+        assert.deepEqual(await client.rename(created.id, 'Renamed by OAuth'), { ...created, name: 'Renamed by OAuth' });
+      }
+      const selected = (await client.networks()).find(({ id }) => id === network.id);
+      assert.deepEqual(selected, { id: network.id, name: network.name, admissionMode: network.admissionMode });
+      const { permit } = await client.permit(network.id, publicKeyHex);
+      assert.deepEqual(await node.engine.joinNetwork(inviteUri(gw, network.id), permit), { ok: true });
+      if (mode === 'device') {
+        await waitFor(() => node.engine.status().gatewayState === 'pending-approval', 'manual approval');
+        const approve = await api(gw.base, 'POST', `/api/v1/networks/${network.id}/members/${node.identity.nodeId}/approve`, {
+          cookie: gw.adminCookie, body: {},
+        });
+        assert.equal(approve.status, 200);
+      }
+      await waitFor(() => node.engine.status().gatewayState === 'authorized', 'pairing handshake');
+      assert.equal((await gw.store.listMembers(network.id)).find(({ nodeId }) => nodeId === node.identity.nodeId)?.deviceRole, 'owner');
+      await client.cancel();
+      assert.equal(node.engine.status().gatewayState, 'authorized');
+      assert.equal(readPeerNetwork(node.stateFile).everAdmitted, true);
+      assert.equal(readPeerNetwork(node.stateFile).joinKey, undefined);
+    });
+  }
 
   test('1. STUN self-check, reflexive registration, direct connect (no LAN) & WS reconnect re-probe', async (t) => {
     const net = await createNetwork(gw, { mode: 'key' });
@@ -475,6 +667,28 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     await waitFor(() => A.engine.status().gatewayState === 'offline', 'A offline after WS drop');
     await waitFor(() => A.engine.status().gatewayState === 'authorized', 'A re-authorized');
     await waitFor(() => natObservations.filter((id) => id === A.identity.nodeId).length > beforeDrop, 'A re-probed after WS reconnect');
+  });
+
+  test('relay peers renew STUN candidates after UDP becomes available without a control reconnect', { timeout: 30000 }, async (t) => {
+    const net = await createNetwork(gw);
+    const A = await startNode(t, gw, { name: 'stun-retry-a', firewall: true, stunProbeTimeoutMs: 1000 });
+    const B = await startNode(t, gw, { name: 'stun-retry-b', firewall: true, stunProbeTimeoutMs: 1000 });
+    const nodes = [A, B];
+    const path = (source, destination) => source.engine.status().peers.find(p => p.nodeId === destination.identity.nodeId)?.path;
+    const invite = inviteUri(gw, net.id, net.joinKey);
+    await Promise.all(nodes.map(node => node.engine.joinNetwork(invite)));
+    await waitFor(() => nodes.every(node => node.engine.status().natType === 'unknown') &&
+      path(A, B) === 'relay' && path(B, A) === 'relay', 'both initial UDP probes blocked');
+    const originalSockets = nodes.map(node => controlSockets.get(node.identity.nodeId));
+    const previousObservations = natObservations.length;
+    for (const node of nodes) node.allowFirewallPorts([gw.udpPorts.primaryPort, gw.udpPorts.altPort]);
+
+    await waitFor(() => nodes.every(node => natObservations.slice(previousObservations).includes(node.identity.nodeId)),
+      'both refreshed NAT candidates on the still-connected controller', 20000);
+    assert.deepEqual([path(A, B), path(B, A)], ['relay', 'relay']);
+    for (const node of nodes) node.setFirewall(false);
+    await waitFor(() => [path(A, B), path(B, A)].every(value => value === 'lan' || value === 'p2p'), 'both use direct');
+    assert.deepEqual(nodes.map(node => controlSockets.get(node.identity.nodeId)), originalSockets);
   });
 
   test('2. 2 MiB upload survives mid-flight UDP blackout onto WS relay (SHA256 intact, zero plaintext leak)', async (t) => {

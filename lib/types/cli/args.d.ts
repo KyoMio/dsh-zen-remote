@@ -50,6 +50,7 @@ export interface CliOptions {
     /** `--invite <uri>` — the `zr-net(s)://` invite link of the virtual
      * network a peer node joins. */
     invite?: string;
+    oauthDevice?: boolean;
     all: boolean;
     /** Unrecognized `--flags`, collected instead of crashing — the command
      * layer decides whether to warn. */

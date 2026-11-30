@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import {
   caddyFailureCopy,
@@ -48,6 +49,29 @@ import {
 } from '../lib/wizard/routes.js'
 import { en, zh } from '../src/client/locales.ts'
 import { registerGatewayWizard, WIZARD_BUNDLE_KEY } from '../src/client/wizard/register-wizard.ts'
+import { WIZARD_CSS } from '../src/client/wizard/wizard-css.ts'
+
+test('browser pairing offers the supported headless command with a placeholder gateway', () => {
+  const pairing = readFileSync(new URL('../src/client/wizard/PeerOAuthPairing.tsx', import.meta.url), 'utf8')
+  assert.match(pairing, /<summary>[^\n]*Use a device code/)
+  assert.match(pairing, /<code[^>]*>npx dsh-zen-remote peer join https:\/\/gateway\.example --oauth-device<\/code>/)
+})
+
+test('the Device Code command wraps as a block instead of a flex input', () => {
+  const pairing = readFileSync(new URL('../src/client/wizard/PeerOAuthPairing.tsx', import.meta.url), 'utf8')
+  assert.match(pairing, /<code className="zr-wizard-input zr-wizard-deviceCommand">/)
+  assert.match(WIZARD_CSS, /code\.zr-wizard-deviceCommand\s*\{[^}]*display:\s*block !important;[^}]*white-space:\s*normal;/)
+})
+
+test('OAuth pairing keeps the gateway editable and exposes network edits and edge measurements', () => {
+  const pairing = readFileSync(new URL('../src/client/wizard/PeerOAuthPairing.tsx', import.meta.url), 'utf8')
+  assert.match(pairing, /value=\{gateway\} onChange=\{\(e\) => onGatewayChange/)
+  assert.match(pairing, /disabled=\{busy\} onClick=\{\(\) => \{\s*if \(gateway\.trim\(\) === ''\)/)
+  assert.match(pairing, /<option value="manual">/)
+  assert.match(pairing, /'create', \{ name: name\.trim\(\), admissionMode \}/)
+  assert.match(pairing, /'rename', \{ networkId: selected, name: rename\.trim\(\) \}/)
+  assert.match(pairing, /probes\.map\(\(\{ relayId, rttMs \}\)/)
+})
 
 test('initialStep and isWizardConfigured', () => {
   assert.equal(initialStep(undefined), 'pick')

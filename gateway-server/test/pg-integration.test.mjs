@@ -32,6 +32,7 @@ import { StoreError, SETTINGS_KEYS } from '../dist/store/types.js';
 import { encryptSecret, hashPassword } from '../dist/master-key.js';
 import { resolveGatewayConfig } from '../dist/config.js';
 import { startGateway } from '../dist/main.js';
+import { exerciseRelayLedger } from './helpers/relay-ledger.mjs';
 
 const urlDirectEnv = process.env.ZR_TEST_PG_URL;
 const urlFileEnv = process.env.ZR_TEST_PG_URL_FILE;
@@ -225,6 +226,14 @@ function runTestChild(mode, schema, deadlineMs) {
     canarySchema = await createOwnedSchema(rawUrl);
     await seedCanarySchema(rawUrl, canarySchema);
     store = await PgStore.connect(databaseUrlFor(ownedSchema, 'zr_pc06_test_main'));
+  });
+
+  test('relay ledger serializes shared owner grants and idempotent settlement across connections', async () => {
+    await exerciseRelayLedger(store, async (bootId) => (await store.query(`SELECT owner_id, network_id, day, year_month,
+      outbound_bytes, inbound_bytes FROM relay_batch_directions WHERE boot_id = $1`, [bootId])).rows, async (bootId, owner, network) => {
+      await store.query('UPDATE relay_batch_directions SET owner_id = $1, network_id = $2 WHERE boot_id = $3', [owner, network, bootId]);
+      await store.initSchema();
+    });
   });
 
   after(async () => {

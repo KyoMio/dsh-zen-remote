@@ -567,6 +567,7 @@ export declare const zh: {
     readonly 'wizard.role.peerPickNote': "切为节点端后，本机加入一台网关组织的设备网络，与网内电脑互相查看会话；本机原有的手机扫码访问不受影响。点击「下一步」粘贴邀请链接或输入中继网关地址申请入网。";
     readonly 'wizard.peer.modeInvite': "粘贴邀请链接";
     readonly 'wizard.peer.modeGateway': "输入网关地址（账号登录）";
+    readonly 'wizard.peer.modeOAuth': "浏览器授权";
     readonly 'wizard.peer.inviteUri': "邀请链接";
     readonly 'wizard.peer.inviteUriHint': "在网络管理员（网关所在机器）的管理界面生成，粘贴完整的 zr-net:// 链接（公网明文网关的链接会带 ?tls=0）";
     readonly 'wizard.peer.inviteUriPlaceholder': "zr-net://…";

@@ -33,6 +33,7 @@ import type {
   NetworkPatch,
   NetworkRecord,
   TransitionAction,
+  UserRecord,
 } from '../store/types.js';
 
 const ADMISSION_MODES: readonly AdmissionMode[] = ['key', 'manual', 'both'];
@@ -121,7 +122,7 @@ function buildJoinEndpoint(ctx: RouteContext): {
   return { scheme: 'zr-net', authority, gatewayUrl, query };
 }
 
-function parseName(value: unknown): string {
+export function parseName(value: unknown): string {
   if (typeof value !== 'string') {
     throw new ApiError(400, 'INVALID_REQUEST', 'name must be a string');
   }
@@ -198,7 +199,7 @@ async function networkView(ctx: RouteContext, network: NetworkRecord): Promise<R
 }
 
 /** 归属校验：不存在或他人网络一律 404（防枚举） */
-async function loadOwnedNetwork(ctx: RouteContext, userId: string, networkId: string): Promise<NetworkRecord> {
+export async function loadOwnedNetwork(ctx: RouteContext, userId: string, networkId: string): Promise<NetworkRecord> {
   const network = await ctx.store.getNetwork(networkId);
   if (network === null || network.ownerId !== userId) {
     throw new ApiError(404, 'NOT_FOUND', 'network not found');
@@ -216,9 +217,7 @@ async function handleListNetworks(ctx: RouteContext): Promise<void> {
   sendOk(ctx.res, views);
 }
 
-async function handleCreateNetwork(ctx: RouteContext): Promise<void> {
-  const user = await requireUser(ctx);
-  const body = await readJsonObjectBody(ctx.req);
+export async function createOwnedNetwork(ctx: RouteContext, user: UserRecord, body: Record<string, unknown>): Promise<NetworkRecord> {
   const name = parseName(body['name']);
   const admissionMode = body['admissionMode'] === undefined ? 'both' : parseAdmissionMode(body['admissionMode']);
   // GC-3：容量按角色取值——admin 用系统 defaultMaxPeers / 自定值；普通用户受所在
@@ -247,7 +246,7 @@ async function handleCreateNetwork(ctx: RouteContext): Promise<void> {
   const ext = await ctx.store.getExtendedSettings();
   const defaultPeerDirectMaxRttMs = parseStoredAdvancedTuning(ext.advancedTuningJson).gateway.defaultPeerDirectMaxRttMs;
   const joinKey = generateJoinKey();
-  const network = await ctx.store.createNetwork({
+  return await ctx.store.createNetwork({
     ownerId: user.id,
     name,
     admissionMode,
@@ -256,6 +255,12 @@ async function handleCreateNetwork(ctx: RouteContext): Promise<void> {
     maxPeers,
     peerDirectMaxRttMs: defaultPeerDirectMaxRttMs,
   });
+}
+
+async function handleCreateNetwork(ctx: RouteContext): Promise<void> {
+  const user = await requireUser(ctx);
+  const body = await readJsonObjectBody(ctx.req);
+  const network = await createOwnedNetwork(ctx, user, body);
   sendOk(ctx.res, await networkView(ctx, network));
 }
 

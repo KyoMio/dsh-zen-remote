@@ -21,6 +21,7 @@ import { randomBytes } from 'node:crypto';
 import type { Server as HttpServer, IncomingMessage } from 'node:http';
 import { isIP } from 'node:net';
 import type { Duplex } from 'node:stream';
+import type { PairingOAuth } from '../http/pairing-oauth.js';
 
 import { WebSocketServer } from 'ws';
 import type { RawData, WebSocket } from 'ws';
@@ -65,6 +66,8 @@ import {
   readRelayHeader,
 } from './relay-frame.js';
 import { PeerRateLimiter } from './rate-limiter.js';
+import type { RelayAdmission, RelayAuthority, RelayResidence } from './relay-authority.js';
+import type { RelayUsageMeter } from './relay-usage-meter.js';
 import type { NatObservation } from './udp-stun.js';
 import {
   GATEWAY_WIRE_COMPAT_LEVEL,
@@ -135,6 +138,10 @@ type PeerReportPath = (typeof PATH_REPORT_PATHS)[number];
 
 export interface PeerWsHubOptions {
   store: GatewayStore;
+  reconnectGraceMs?: number;
+  pairingOAuth?: PairingOAuth;
+  relayAuthority?: RelayAuthority;
+  relayMeter?: RelayUsageMeter;
   /** 秘密加密主密钥：入网时解密 joinKey 验证口令证明 */
   masterKey: Buffer;
   /** SSE 速率跳动推送间隔；缺省 3000ms，传 null 关闭 */
@@ -177,6 +184,10 @@ export interface PeerWsHubOptions {
  * RFC6455 close 握手窗口内任何帧一律拒收（见 killConn）。
  */
 interface ConnState {
+  relayCapable: boolean;
+  runtimeId?: string;
+  continuityId?: string;
+  relayAdmission?: RelayAdmission;
   ws: WebSocket;
   /** Opaque STUN generation; replacements with the same identity get a new token. */
   stunAdmission: symbol;
@@ -189,6 +200,7 @@ interface ConnState {
   networkId: string;
   nodeId: string;
   ownerId: string;
+  deviceRole: MemberRecord['deviceRole'];
   maxPeers: number;
   /** welcome / network-updated 下发的节点直连 RTT 上限（ms）；与 maxPeers 同一份网络行快照 */
   peerDirectMaxRttMs: number;
@@ -214,6 +226,7 @@ interface PeerView {
   natType: NatType;
   reflexiveEndpoint: string | null;
   connSeq: number;
+  continuityId?: string;
   pluginVersion: string | null;
 }
 
@@ -232,6 +245,7 @@ function peerView(conn: ConnState, stripDirectEndpoints = false): PeerView {
     natType: conn.natType,
     reflexiveEndpoint: stripDirectEndpoints ? null : endpointString(conn.reflexive),
     connSeq: conn.connSeq,
+    ...(conn.continuityId !== undefined ? { continuityId: conn.continuityId } : {}),
     pluginVersion: conn.pluginVersion,
   };
 }
@@ -330,6 +344,9 @@ function resolvePreAuthClientIp(
 export class PeerWsHub {
   readonly limiter: PeerRateLimiter;
   private readonly store: GatewayStore;
+  private readonly pairingOAuth: PairingOAuth | undefined;
+  private readonly relayAuthority: RelayAuthority | undefined;
+  private readonly relayMeter: RelayUsageMeter | undefined;
   private readonly masterKey: Buffer;
   private readonly timestampWindowMs: number;
   private pingIntervalMs: number;
@@ -359,6 +376,8 @@ export class PeerWsHub {
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   /** 已授权在线路由表：networkId → nodeId → 连接 */
   private readonly conns = new Map<string, Map<string, ConnState>>();
+  private readonly reconnectGraceMs: number;
+  private readonly reconnecting = new Map<string, { conn: ConnState; deadline: number; timer: NodeJS.Timeout }>();
   /** 挂起池：pending / mismatch 共用，等待 approve / repin */
   private readonly hanging = new Map<string, ConnState>();
   /** 暂停池（PC-03）：已认证成员被暂停后保留的受限控制连接，等待 resume 原地恢复 */
@@ -428,6 +447,9 @@ export class PeerWsHub {
 
   constructor(options: PeerWsHubOptions) {
     this.store = options.store;
+    this.pairingOAuth = options.pairingOAuth;
+    this.relayAuthority = options.relayAuthority;
+    this.relayMeter = options.relayMeter;
     this.masterKey = options.masterKey;
     this.timestampWindowMs = options.timestampWindowMs ?? TIMESTAMP_WINDOW_MS;
     const pingIntervalMs = options.pingIntervalMs ?? DEFAULT_WS_PING_INTERVAL_MS;
@@ -442,6 +464,10 @@ export class PeerWsHub {
     this.hasPongTimeoutOverride = options.pongTimeoutMs !== undefined;
     this.pingIntervalMs = pingIntervalMs;
     this.pongTimeoutMs = pongTimeoutMs;
+    this.reconnectGraceMs = options.reconnectGraceMs ?? 15_000;
+    if (!Number.isInteger(this.reconnectGraceMs) || this.reconnectGraceMs < 0 || this.reconnectGraceMs > 2_147_483_647) {
+      throw new TypeError('PeerWsHub: invalid reconnectGraceMs');
+    }
     const maxBuf = options.maxTargetBufferedBytes ?? DEFAULT_MAX_TARGET_BUFFERED_BYTES;
     if (!Number.isInteger(maxBuf) || maxBuf < 0) {
       throw new TypeError('PeerWsHub: invalid maxTargetBufferedBytes');
@@ -558,6 +584,8 @@ export class PeerWsHub {
 
   private async doClose(telemetryBudgetMs: number): Promise<void> {
     this.closed = true;
+    for (const { timer } of this.reconnecting.values()) clearTimeout(timer);
+    this.reconnecting.clear();
     if (this.rateTimer !== null) clearInterval(this.rateTimer);
     if (this.flushTimer !== null) clearInterval(this.flushTimer);
     this.rateTimer = null;
@@ -574,6 +602,7 @@ export class PeerWsHub {
     for (const net of this.conns.values()) {
       for (const conn of net.values()) {
         this.clearConnHeartbeat(conn);
+        if (conn.relayAdmission !== undefined) this.relayAuthority?.remove(conn.relayAdmission);
         conn.ws.terminate();
       }
     }
@@ -724,7 +753,7 @@ export class PeerWsHub {
     }, this.preAuthTimeoutMs);
     preAuthTimer.unref?.();
     this.preAuthTimers.set(ws, preAuthTimer);
-    sendJson(ws, { type: 'challenge', challengeHex });
+    sendJson(ws, { type: 'challenge', challengeHex, ...(this.reconnectGraceMs > 0 ? { peerReconnectVersion: 1 } : {}) });
 
     ws.on('message', (data: RawData, isBinary: boolean) => {
       if (phase === 'closed') return;
@@ -759,6 +788,11 @@ export class PeerWsHub {
         return;
       }
       if (phase !== 'authed') return;
+      if (conn !== null && conn.state === 'authorized' && conn.relayAdmission !== undefined &&
+          (message['type'] === 'relay-catalog' || message['type'] === 'relay-ticket')) {
+        this.handleRelayControl(conn, conn.relayAdmission, message);
+        return;
+      }
       if (conn !== null && conn.state === 'authorized' && message['type'] === 'path-report') {
         this.handlePathReport(conn, message);
         return;
@@ -777,13 +811,13 @@ export class PeerWsHub {
       ws.terminate();
     });
 
-    ws.on('close', () => {
+    ws.on('close', (code) => {
       phase = 'closed';
       this.acceptedSockets.delete(ws);
       clearPreAuthTimer();
       releaseIdlePreAuth();
       if (conn !== null) this.clearConnHeartbeat(conn);
-      this.teardown(conn);
+      this.teardown(conn, code);
     });
   }
 
@@ -843,20 +877,28 @@ export class PeerWsHub {
   }
 
   /** 连接断开：路由表/挂起池/暂停池摘除、离线广播、对方拓扑里的过期路径清掉 */
-  private teardown(conn: ConnState | null): void {
+  private teardown(conn: ConnState | null, code: number): void {
     if (conn === null) return; // preauth 就断开，无状态可清
     this.clearConnHeartbeat(conn);
     if (conn.state === 'authorized') {
       const net = this.conns.get(conn.networkId);
       if (net !== undefined && net.get(conn.nodeId) === conn) {
-        net.delete(conn.nodeId);
-        if (net.size === 0) this.conns.delete(conn.networkId);
+        this.removeFromRouting(conn);
         this.limiter.removeNode(conn.networkId, conn.nodeId);
         // 该节点下线后，其他成员上报的指向它的路径不再是可观测事实
         for (const other of this.conns.get(conn.networkId)?.values() ?? []) {
           other.pathReports.delete(conn.nodeId);
         }
-        this.broadcast(conn.networkId, { type: 'peer-left', nodeId: conn.nodeId }, conn.nodeId);
+        const left = { type: 'peer-left', nodeId: conn.nodeId };
+        if (!this.closed && (code === 1006 || code === 1012) && conn.continuityId !== undefined) {
+          const key = connKey(conn.networkId, conn.nodeId);
+          const timer = setTimeout(() => this.finishReconnectGrace(key, true), this.reconnectGraceMs);
+          timer.unref();
+          this.reconnecting.set(key, { conn, timer, deadline: this.now() + this.reconnectGraceMs });
+          this.broadcast(conn.networkId, left, conn.nodeId, 'legacy');
+        } else {
+          this.broadcast(conn.networkId, left, conn.nodeId);
+        }
         void this.publishTopology(conn.networkId);
       }
       return;
@@ -875,8 +917,31 @@ export class PeerWsHub {
     }
   }
 
+  private finishReconnectGrace(key: string, notify: boolean, type: 'peer-left' | 'peer-paused' = 'peer-left'): void {
+    const entry = this.reconnecting.get(key);
+    if (entry === undefined) return;
+    clearTimeout(entry.timer);
+    this.reconnecting.delete(key);
+    if (notify) this.broadcast(entry.conn.networkId, { type, nodeId: entry.conn.nodeId }, entry.conn.nodeId, 'continuity');
+  }
+
+  private assignContinuity(conn: ConnState): void {
+    const key = connKey(conn.networkId, conn.nodeId);
+    const live = this.conns.get(conn.networkId)?.get(conn.nodeId);
+    const grace = this.reconnecting.get(key);
+    const previous = live ?? (grace !== undefined && this.now() < grace.deadline ? grace.conn : undefined);
+    if (conn.runtimeId !== undefined) {
+      const same = previous?.runtimeId === conn.runtimeId && previous.publicKeyHex === conn.publicKeyHex;
+      conn.continuityId = (same ? previous.continuityId : undefined) ?? randomBytes(16).toString('hex');
+    }
+    const resumed = conn.continuityId !== undefined && previous?.continuityId === conn.continuityId;
+    this.finishReconnectGrace(key, !resumed);
+  }
+
   /** 登记进内存路由表并通知全网（welcome 已由调用方先行下发） */
   private registerAndAnnounce(conn: ConnState): void {
+    try { this.relayMeter?.prepareNetwork(conn.networkId, !this.relayAuthority?.metersNetwork(conn.networkId)); }
+    catch { /* The data path fails closed. */ }
     conn.state = 'authorized';
     // GC-fix-batch1 R5：属主表随入网注册回写（对账兜底）
     this.networkOwnerById.set(conn.networkId, conn.ownerId);
@@ -886,6 +951,15 @@ export class PeerWsHub {
       this.conns.set(conn.networkId, net);
     }
     net.set(conn.nodeId, conn);
+    if (conn.relayCapable && this.relayAuthority !== undefined) {
+      const admission = this.relayAuthority.register({
+        networkId: conn.networkId, nodeId: conn.nodeId, publicKeyHex: conn.publicKeyHex,
+      });
+      if (admission !== null) {
+        conn.relayAdmission = admission;
+        this.handleRelayControl(conn, admission, { type: 'relay-catalog' });
+      }
+    }
     const others = [...net.values()].filter((c) => c !== conn);
     this.broadcast(conn.networkId, {
       type: 'peer-joined',
@@ -896,6 +970,7 @@ export class PeerWsHub {
       natType: conn.natType,
       reflexiveEndpoint: this.forceRelay ? null : endpointString(conn.reflexive),
       connSeq: conn.connSeq,
+      ...(conn.continuityId !== undefined ? { continuityId: conn.continuityId } : {}),
       pluginVersion: conn.pluginVersion,
     }, conn.nodeId);
     // 打洞协调：向配对节点对（新节点 ↔ 每个在线成员）同时下发；
@@ -970,12 +1045,20 @@ export class PeerWsHub {
     const peers = [...(this.conns.get(conn.networkId)?.values() ?? [])]
       .filter((c) => c !== conn)
       .map((c) => peerView(c, this.forceRelay));
+    if (conn.continuityId !== undefined) {
+      for (const { conn: peer, deadline } of this.reconnecting.values()) {
+        if (peer.networkId === conn.networkId && peer !== conn && this.now() < deadline) {
+          peers.push(peerView(peer, true));
+        }
+      }
+    }
     // stun 为增量字段：真实 UDP 端口供节点打洞，旧节点忽略；端口未就绪或强制中转时整字段缺席
     const stunPorts = this.forceRelay ? null : (this.stunPorts?.() ?? null);
     sendJson(conn.ws, {
       type: 'welcome',
       status: 'authorized',
       connSeq: conn.connSeq,
+      ...(conn.continuityId !== undefined ? { continuityId: conn.continuityId } : {}),
       maxPeers: conn.maxPeers,
       peerDirectMaxRttMs: conn.peerDirectMaxRttMs,
       forceRelay: this.forceRelay,
@@ -1050,10 +1133,12 @@ export class PeerWsHub {
     const publicKeyHex = normalizePublicKeyHex(message['publicKeyHex']);
     const timestamp = message['timestamp'];
     const signatureHex = message['signatureHex'];
+    const runtimeId = message['runtimeId'];
     if (
       networkId === null || nodeId === null || publicKeyHex === null ||
       typeof timestamp !== 'number' || !Number.isInteger(timestamp) ||
-      typeof signatureHex !== 'string'
+      typeof signatureHex !== 'string' ||
+      (runtimeId !== undefined && (this.reconnectGraceMs === 0 || typeof runtimeId !== 'string' || !/^[0-9a-f]{32}$/.test(runtimeId)))
     ) {
       deny(ws, 'malformed auth message');
       return null;
@@ -1062,7 +1147,9 @@ export class PeerWsHub {
       deny(ws, 'timestamp out of range');
       return null;
     }
-    if (!verifyGatewayChallengeSignature({ networkId, nodeId, publicKeyHex, challengeHex, timestamp, signatureHex })) {
+    if (!verifyGatewayChallengeSignature({
+      networkId, nodeId, publicKeyHex, challengeHex, timestamp, signatureHex, ...(runtimeId !== undefined ? { runtimeId } : {}),
+    })) {
       deny(ws, 'challenge signature verification failed');
       return null;
     }
@@ -1145,6 +1232,21 @@ export class PeerWsHub {
     const memberEpoch = this.memberEpochs.get(connKey(networkId, nodeId)) ?? 0;
     let member: MemberRecord | null;
     try {
+      let pairingOwnerId: string | undefined;
+      if (message['joinPermit'] !== undefined) {
+        if (typeof message['joinPermit'] !== 'string' || proof !== undefined || isReconnect || this.pairingOAuth === undefined) {
+          deny(ws, 'pairing permit rejected');
+          return null;
+        }
+        const ownerId = await this.pairingOAuth.consumePermit(message['joinPermit'], { networkId, publicKeyHex });
+        if (isAborted()) return null;
+        if (ownerId !== network.ownerId || !this.admissionCurrent(ws, network.ownerId, epoch) ||
+            (this.memberEpochs.get(connKey(networkId, nodeId)) ?? 0) !== memberEpoch) {
+          deny(ws, 'pairing permit rejected');
+          return null;
+        }
+        pairingOwnerId = ownerId;
+      }
       member = await this.store.upsertMemberJoinAttempt({
         networkId,
         nodeId,
@@ -1152,6 +1254,7 @@ export class PeerWsHub {
         publicKeyHex,
         joinKeyMatched,
         verifiedJoinKeyEnc: joinKeyMatched ? network.joinKeyEnc : undefined,
+        pairingOwnerId,
         isReconnect,
         maxPeersCap,
       });
@@ -1171,7 +1274,7 @@ export class PeerWsHub {
     }
     if (isAborted()) return null;
     if (member === null) {
-      deny(ws, 'join key rejected');
+      deny(ws, message['joinPermit'] === undefined ? 'join key rejected' : 'pairing permit rejected');
       return null;
     }
 
@@ -1189,6 +1292,8 @@ export class PeerWsHub {
       peerDirectMaxRttMs: network.peerDirectMaxRttMs,
     });
     const conn: ConnState = {
+      relayCapable: message['relayEdgeVersion'] === 1,
+      ...(runtimeId !== undefined ? { runtimeId } : {}),
       ws,
       stunAdmission: Symbol(),
       connSeq: ++this.nextConnSeq,
@@ -1199,6 +1304,7 @@ export class PeerWsHub {
       networkId,
       nodeId,
       ownerId: network.ownerId,
+      deviceRole: member.deviceRole,
       maxPeers: limits.maxPeers,
       peerDirectMaxRttMs: limits.peerDirectMaxRttMs,
       publicKeyHex,
@@ -1222,6 +1328,7 @@ export class PeerWsHub {
 
     switch (member.status) {
       case 'authorized': {
+        this.assignContinuity(conn);
         this.replaceExisting(networkId, nodeId);
         this.welcomeAuthorized(conn);
         this.registerAndAnnounce(conn);
@@ -1229,6 +1336,7 @@ export class PeerWsHub {
         return conn;
       }
       case 'pending': {
+        this.finishReconnectGrace(connKey(networkId, nodeId), true);
         const hangKey = connKey(networkId, nodeId);
         const oldHang = this.hanging.get(hangKey);
         if (oldHang !== undefined) this.killConn(oldHang, 'replaced by a new connection');
@@ -1245,6 +1353,7 @@ export class PeerWsHub {
         return conn;
       }
       case 'mismatch': {
+        this.finishReconnectGrace(connKey(networkId, nodeId), true);
         const hangKey = connKey(networkId, nodeId);
         const oldHang = this.hanging.get(hangKey);
         if (oldHang !== undefined) this.killConn(oldHang, 'replaced by a new connection');
@@ -1260,6 +1369,7 @@ export class PeerWsHub {
         return conn;
       }
       case 'paused': {
+        this.finishReconnectGrace(connKey(networkId, nodeId), true);
         // PC-03：新版节点（pauseHold 能力位）保留受限控制连接等待管理员
         // resume（原地恢复，无需重新入网）；旧版节点维持既有语义——告知
         // 原因并关闭，由节点重启/手工入网恢复。
@@ -1342,7 +1452,7 @@ export class PeerWsHub {
    * 自行恢复转发）。HELLO/ACK/SACK/PING/PONG/RST 控制帧、WS 文本信令与
    * UDP STUN 探测完全不受门禁影响。
    */
-  private relayBinary(conn: ConnState | null, buf: Buffer): void {
+  private relayBinary(conn: ConnState | null, buf: Buffer, allowDefer = true): void {
     if (conn === null || conn.state !== 'authorized') return;
     if (conn.ws.readyState !== conn.ws.OPEN) return;
     const header = readRelayHeader(buf);
@@ -1350,7 +1460,7 @@ export class PeerWsHub {
     if (header.srcNodeId !== conn.nodeId) return; // 严禁源地址欺骗
     if (header.dstNodeId === conn.nodeId) return; // 自环不发
     const target = this.conns.get(conn.networkId)?.get(header.dstNodeId);
-    if (target === undefined) return;
+    if (target === undefined || target.ws.readyState !== target.ws.OPEN) return;
     const quota = this.currentOwnerQuota(conn.networkId);
     const isDataFrame = header.frameType === RELAY_FRAME_TYPE_DATA;
     const isHelloFrame = header.frameType === RELAY_FRAME_TYPE_HELLO;
@@ -1369,11 +1479,23 @@ export class PeerWsHub {
     // 受月度配额约束的属主视图（非 admin 且组设了 monthlyRelayQuotaBytes）；null = 不受约束
     const meteredQuota =
       quota !== null && !quota.isAdmin && quota.monthlyRelayQuotaBytes !== null ? quota : null;
-    if (
-      isDataFrame && meteredQuota !== null && meteredQuota.monthlyRelayQuotaBytes !== null &&
-      meteredQuota.dbUsedBytes + (this.pendingRelayBytesByOwner.get(meteredQuota.ownerId) ?? 0) >=
-        meteredQuota.monthlyRelayQuotaBytes
-    ) {
+    let charge: (() => void) | null | undefined;
+    try { charge = this.relayMeter?.reserveFrame(conn.networkId, buf.length, isDataFrame, this.relayDirection(conn)); }
+    catch { return; }
+    if (charge === null && allowDefer) {
+      const sourceAdmission = conn.stunAdmission;
+      const targetAdmission = target.stunAdmission;
+      if (this.relayMeter?.deferFrame(conn.networkId, buf.length, isDataFrame, () => {
+        if (conn.stunAdmission !== sourceAdmission || target.stunAdmission !== targetAdmission ||
+            this.conns.get(conn.networkId)?.get(conn.nodeId) !== conn ||
+            this.conns.get(conn.networkId)?.get(target.nodeId) !== target) return;
+        this.relayBinary(conn, buf, false);
+      })) return;
+    }
+    if (charge === null || (this.relayMeter === undefined &&
+        isDataFrame && meteredQuota !== null && meteredQuota.monthlyRelayQuotaBytes !== null &&
+        meteredQuota.dbUsedBytes + (this.pendingRelayBytesByOwner.get(meteredQuota.ownerId) ?? 0) >= meteredQuota.monthlyRelayQuotaBytes
+    )) {
       // 月度配额耗尽：DATA 静默丢弃（可观测计数），控制帧照常转发
       this.monthlyQuotaDroppedByNetwork.set(
         conn.networkId,
@@ -1381,19 +1503,28 @@ export class PeerWsHub {
       );
       return;
     }
-    const effectiveRateKbps = quota === null ? this.rateKbps : quota.relayRateKbps;
+    const configuredRateKbps = quota === null ? this.rateKbps : quota.relayRateKbps;
+    const distributed = this.relayAuthority?.metersNetwork(conn.networkId) ?? false;
+    const effectiveRateKbps = distributed && this.relayAuthority !== undefined
+      ? this.relayAuthority.rateShare(configuredRateKbps) : configuredRateKbps;
     const controlRateBytesPerSec = Math.min(
       this.controlRateMaxBytesPerSec,
       Math.max(64 * 1024, Math.ceil(effectiveRateKbps * 1024 * 0.12)),
     );
     const scope = { networkId: conn.networkId, nodeId: conn.nodeId, peerNodeId: header.dstNodeId };
     const allowed = isDataFrame
-      ? this.limiter.tryRelay(scope, buf.length, effectiveRateKbps)
+      ? this.limiter.tryRelay(scope, buf.length, effectiveRateKbps, distributed)
       : this.limiter.tryRelayControl(scope, buf.length, controlRateBytesPerSec);
     if (!allowed) {
       return;
     }
+    if (charge !== undefined) {
+      try { charge(); } catch { console.warn('[gateway] primary relay usage journal failed'); return; }
+    }
     target.ws.send(buf, { binary: true }, () => {/* 写失败由 close 事件兜底 */});
+    if (charge !== undefined) {
+      return;
+    }
     // GC-fix-batch1 R5：放行的帧无条件记账——不限于 DATA、不要求快照已加载。
     // 快照缺失（冷缓存）时旧代码漏记，flush 后扣不到、月度门禁判定值永久偏低
     // （泄漏）；limiter 记账与 flushMemberTelemetry 落库都是全帧类型口径，这里的
@@ -1581,6 +1712,8 @@ export class PeerWsHub {
     // 回调的迟到送达在此被拒收，绝不静默积累成未确认残余）。
     // 强制中转模式同样跳过 STUN 观测与打洞坐标广播。
     if (this.closed || this.forceRelay) return;
+    const residence = this.relayAuthority?.currentResidence(record.networkId, record.nodeId);
+    if (residence != null ? record.generation !== residence.generation : record.generation !== undefined) return;
     const key = connKey(record.networkId, record.nodeId);
     const conn = this.conns.get(record.networkId)?.get(record.nodeId) ?? this.hanging.get(key) ?? null;
     if (conn !== null) {
@@ -1658,6 +1791,7 @@ export class PeerWsHub {
     // reject/repin/remove 全部覆盖；重复动作幂等（代次递增本身无可见效果）。
     if (event.action !== 'rename') {
       this.memberEpochs.set(key, (this.memberEpochs.get(key) ?? 0) + 1);
+      this.finishReconnectGrace(key, true, event.action === 'pause' ? 'peer-paused' : 'peer-left');
     }
     switch (event.action) {
       case 'approve':
@@ -1747,6 +1881,7 @@ export class PeerWsHub {
       const member = members.find((m) => m.nodeId === event.nodeId);
       if (member?.status !== 'authorized') return;
       conn.publicKeyHex = member.publicKeyHex;
+      conn.deviceRole = member.deviceRole;
     } catch {
       this.killConn(conn, 'gateway storage unavailable');
       return;
@@ -1778,6 +1913,7 @@ export class PeerWsHub {
         conn.recommendedGatewayVersion,
       );
     }
+    this.assignContinuity(conn);
     this.welcomeAuthorized(conn);
     this.registerAndAnnounce(conn);
   }
@@ -1824,6 +1960,7 @@ export class PeerWsHub {
     this.pausedConns.delete(key);
     // 与挂起晋级同款：从库再同步一次公钥，防判定路径变化
     conn.publicKeyHex = member.publicKeyHex;
+    conn.deviceRole = member.deviceRole;
     const limits = this.resolveNetworkLimits(event.networkId, preReadSeq, freshCapacity, {
       maxPeers: conn.maxPeers,
       peerDirectMaxRttMs: conn.peerDirectMaxRttMs,
@@ -1835,6 +1972,7 @@ export class PeerWsHub {
     // 恢复后的探测以新 token 登记，主辅槽不跨暂停混配
     conn.stunAdmission = Symbol();
     conn.connSeq = ++this.nextConnSeq;
+    this.assignContinuity(conn);
     this.welcomeAuthorized(conn);
     this.registerAndAnnounce(conn);
     return true;
@@ -1852,8 +1990,16 @@ export class PeerWsHub {
     // fix1：旧授权代次的 STUN 准入随暂停失效（暂停期间 admitStunProbe 本就
     // 查不到此连接；这里换发保证 resume 换代后旧 token 一定不匹配）
     conn.stunAdmission = Symbol();
-    this.pausedConns.set(connKey(conn.networkId, conn.nodeId), conn);
     sendJson(conn.ws, { type: 'paused' });
+    if (conn.continuityId !== undefined) {
+      conn.state = 'closed';
+      this.clearConnHeartbeat(conn);
+      conn.ws.close(1000, 'membership paused');
+      const timer = setTimeout(() => conn.ws.terminate(), KICK_GRACE_MS);
+      timer.unref();
+      return;
+    }
+    this.pausedConns.set(connKey(conn.networkId, conn.nodeId), conn);
   }
 
   private removeFromRouting(conn: ConnState): void {
@@ -1861,6 +2007,40 @@ export class PeerWsHub {
     if (net !== undefined && net.get(conn.nodeId) === conn) {
       net.delete(conn.nodeId);
       if (net.size === 0) this.conns.delete(conn.networkId);
+    }
+    if (conn.relayAdmission !== undefined) {
+      this.relayAuthority?.remove(conn.relayAdmission);
+      conn.relayAdmission = undefined;
+    }
+  }
+
+  private relayDirection(conn: ConnState): 'out' | 'in' {
+    if (conn.deviceRole === 'owner') return 'out';
+    if (conn.deviceRole === 'member') return 'in';
+    const netOwnerId = this.networkOwnerById.get(conn.networkId) ?? this.ownerQuotaByNetwork.get(conn.networkId)?.ownerId;
+    return netOwnerId !== undefined && conn.ownerId === netOwnerId ? 'out' : 'in';
+  }
+
+  private handleRelayControl(conn: ConnState, admission: RelayAdmission, message: Record<string, unknown>): void {
+    const authority = this.relayAuthority;
+    if (authority === undefined) return;
+    if (message['type'] === 'relay-catalog') {
+      sendJson(conn.ws, { type: 'relay-catalog', relays: authority.catalog(admission), residences: authority.residences(admission) });
+      return;
+    }
+    const relayId = message['relayId'];
+    const purpose = message['purpose'];
+    const requestId = message['requestId'];
+    if (typeof relayId !== 'string' || (purpose !== 'send' && purpose !== 'receive') ||
+        typeof requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,48}$/.test(requestId)) return;
+    const ticket = authority.issue(admission, relayId, purpose, this.relayDirection(conn));
+    sendJson(conn.ws, { type: 'relay-ticket', requestId, ticket });
+  }
+
+  announceRelayResidence(residence: RelayResidence | null, admission: RelayAdmission): void {
+    const message = { type: 'relay-residence', nodeId: admission.nodeId, residence };
+    for (const conn of this.conns.get(admission.networkId)?.values() ?? []) {
+      if (conn.relayAdmission !== undefined) sendJson(conn.ws, message);
     }
   }
 
@@ -1892,6 +2072,9 @@ export class PeerWsHub {
   }
 
   private onNetworkDeleted(networkId: string): void {
+    for (const [key, entry] of this.reconnecting) {
+      if (entry.conn.networkId === networkId) this.finishReconnectGrace(key, true);
+    }
     const net = this.conns.get(networkId);
     if (net !== undefined) {
       for (const conn of [...net.values()]) this.killConn(conn, 'network deleted');
@@ -2075,6 +2258,9 @@ export class PeerWsHub {
 
   private onUserDisabled(userId: string): void {
     this.ownerDisabledEpoch.set(userId, ++this.admissionEpoch);
+    for (const [key, entry] of this.reconnecting) {
+      if (entry.conn.ownerId === userId) this.finishReconnectGrace(key, true);
+    }
     // 连接的 ownerId 是「网络归属者」：停用某租户即踢掉其名下全部网络的
     // 全部在线节点——收 peer-left 的对象自己也在被踢，广播没有意义，
     // 直接逐一拒绝即可（避免互踢消息穿插在 denied 之前）
@@ -2110,9 +2296,10 @@ export class PeerWsHub {
   }
 
   /** 向同网其他 authorized 连接广播；excludeNodeId 为发起者 */
-  private broadcast(networkId: string, message: Record<string, unknown>, excludeNodeId?: string): void {
+  private broadcast(networkId: string, message: Record<string, unknown>, excludeNodeId?: string, audience?: 'legacy' | 'continuity'): void {
     for (const conn of this.conns.get(networkId)?.values() ?? []) {
       if (excludeNodeId !== undefined && conn.nodeId === excludeNodeId) continue;
+      if (audience !== undefined && (conn.continuityId !== undefined) !== (audience === 'continuity')) continue;
       sendJson(conn.ws, message);
     }
   }
@@ -2335,6 +2522,7 @@ export class PeerWsHub {
         networkId: item.networkId,
         nodeId: item.nodeId,
         relayBytesDelta: item.bytes,
+        ...(this.relayMeter !== undefined ? { relayBytesSettledSeparately: true } : {}),
       });
     }
     for (const [, record] of natBatch) {

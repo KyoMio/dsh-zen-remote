@@ -9,7 +9,9 @@ It performs four core jobs:
 - **Virtual network management**: create virtual networks in the Web console, generate `zr-net://` invite links, and manage devices; each network carries an independent peer limit (default `8`, configurable `2–64`), with defaults and relay rate limits configurable via console or environment variables.
 - **Five-state member admission**: every member sits in `pending`, `authorized`, `paused`, `mismatch`, or `revoked`; new machines join by invite passphrase, manual approval, or both, while the console displays live online states and per-pair connection paths (`LAN direct` / `P2P direct` / `Gateway relay`).
 - **NAT hole-punch coordination**: dual UDP ports (primary + secondary) perform STUN-style reflection and NAT hole-punch coordination so peers establish direct connections whenever possible; only unpunchable traffic falls back to the relay.
-- **Zero-knowledge ciphertext relay**: the gateway only sees the 28-byte cleartext routing header on relayed frames; session payloads are end-to-end encrypted between peers (ephemeral X25519 + AES-256-GCM), so **the gateway holds no session keys and cannot read any session content**.
+- **End-to-end encrypted relay**: session payloads are encrypted between peers (ephemeral X25519 + AES-256-GCM). Relayed DATA frames have a 28-byte cleartext routing header and an encrypted payload. The handshake exposes public keys and node/network identifiers; the control plane sees membership, relay assignment, and connection metadata. Neither the gateway nor relay edges hold session keys or can read session content.
+
+Relay accounting classifies a device joined with a public-key-bound OAuth permit from the network owner as outbound, including on a network the owner creates during pairing. Devices joined through an invitation, a join key, or manual approval without an owner permit are inbound. The primary and edges use the same classification. Older membership records without a device role keep the previous direction on automatic reconnect.
 
 ---
 
@@ -100,6 +102,7 @@ All optional; defaults apply when omitted. Invalid configuration values fail fas
 | `ZR_GATEWAY_RELAY_RATE_KBPS` | `4096` (`64–1048576`) | Per-member relay rate cap (KB/s, `1024 B/s`); direct peer traffic does not traverse the gateway |
 | `ZR_GATEWAY_TRUSTED_PROXIES` | *(empty)* | Comma-separated trusted reverse proxy IPs (empty = ignore proxy headers and rate-limit by socket peer IP) |
 | `ZR_GATEWAY_MAX_PRE_AUTH_PER_IP` | `16` (`1–65535`) | Max concurrent pre-auth / authenticating `/peer/v1/ws` connections per client IP |
+| `ZR_GATEWAY_PEER_RECONNECT_GRACE_MS` | `15000` | Delay before reporting an unexpected peer disconnect to compatible clients; `0` disables continuity. Routing stops immediately; a device may resume only with the same authenticated runtime. |
 
 ---
 

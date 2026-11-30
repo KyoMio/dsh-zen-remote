@@ -28,9 +28,25 @@ import {
 import { decideJoinAttempt, StoreError } from '../dist/store/types.js';
 import { gatewayLeaveMessage, verifyGatewayLeaveSignature } from '../dist/peer-hub/peer-crypto.js';
 import { TENANT_HASH } from './helpers/fixtures.mjs';
+import { exerciseRelayLedger } from './helpers/relay-ledger.mjs';
 
 const HEX16 = /^[0-9a-f]{16}$/;
 const HEX8 = /^[0-9a-f]{8}$/;
+
+test('SQLite relay ledger shares an owner budget, settles once, and isolates UTC months', async (t) => {
+  const directory = tmpDir('relay-ledger');
+  const file = path.join(directory, 'store.sqlite');
+  const store = new SqliteStore({ path: file });
+  t.after(async () => {
+    await store.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  await exerciseRelayLedger(store, (bootId) => store.db.prepare(`SELECT owner_id, network_id, day, year_month,
+    outbound_bytes, inbound_bytes FROM relay_batch_directions WHERE boot_id = ?`).all(bootId), async (bootId, owner, network) => {
+    store.db.prepare('UPDATE relay_batch_directions SET owner_id = ?, network_id = ? WHERE boot_id = ?').run(owner, network, bootId);
+    await new SqliteStore({ path: file }).close();
+  });
+});
 
 function tmpDir(label) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `zr-gw-${label}-`));

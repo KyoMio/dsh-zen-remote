@@ -44,6 +44,8 @@ export declare class WsClient extends EventEmitter {
         pongTimeoutMs?: number;
     });
     send(data: string | Uint8Array, control?: boolean): void;
+    get localAddress(): string | undefined;
+    abandon(): void;
     /** 发起关闭握手；对端 1000ms 内不回应即强拆。幂等。 */
     close(code?: number, reason?: string): void;
     private onData;

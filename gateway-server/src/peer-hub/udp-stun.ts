@@ -24,6 +24,7 @@ export interface NatObservation {
   reflexiveIp: string;
   reflexivePort: number;
   serverPortRole: ServerPortRole;
+  generation?: number;
 }
 
 export interface UdpStunOptions {
@@ -46,7 +47,7 @@ export interface UdpStunOptions {
   /** Production must bind the hub's live admission check. Omission is standalone
    * stateless STUN mode (also used by isolated protocol tests), not gateway authorization.
    * Return a stable token for this connection, a new token on replacement, or null to deny. */
-  admitProbe?: (networkId: string, nodeId: string, publicKeyHex: string) => symbol | null;
+  admitProbe?: (networkId: string, nodeId: string, publicKeyHex: string, generation?: number) => symbol | null;
   /** 查询节点上报的 lanEndpoints（`ip:port` 字符串数组），用于 public 判定 */
   lanEndpointsLookup?: (networkId: string, nodeId: string) => readonly string[];
 }
@@ -132,12 +133,14 @@ export class UdpStunService {
     const nonce = typeof parsed['nonce'] === 'string' ? parsed['nonce'] : null;
     const timestamp = typeof parsed['timestamp'] === 'number' ? parsed['timestamp'] : null;
     const signatureHex = typeof parsed['signatureHex'] === 'string' ? parsed['signatureHex'] : null;
+    const generation = parsed['generation'];
+    if (generation !== undefined && (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation <= 0)) return;
     if (networkId === null || nodeId === null || publicKeyHex === null) return;
     if (nonce === null || timestamp === null || signatureHex === null) return;
     if (!Number.isFinite(timestamp) || Math.abs(this.now() - timestamp) > this.timestampWindowMs) return;
 
     const admitted = () => this.options.admitProbe === undefined
-      ? this.standaloneAdmission : this.options.admitProbe(networkId, nodeId, publicKeyHex);
+      ? this.standaloneAdmission : this.options.admitProbe(networkId, nodeId, publicKeyHex, generation);
     const admission = admitted();
     if (admission === null) return;
 
@@ -148,6 +151,7 @@ export class UdpStunService {
       nonce,
       timestamp,
       signatureHex,
+      generation,
     })) return;
 
     // 先原路回包再分类——反射应答不依赖对方是否探测过另一个端口
@@ -162,7 +166,7 @@ export class UdpStunService {
 
     // A disable/re-enable or same-identity reconnect invalidates this pending reply.
     if (admitted() !== admission) return;
-    this.classify(networkId, nodeId, role, rinfo.address, rinfo.port, admission);
+    this.classify(networkId, nodeId, role, rinfo.address, rinfo.port, admission, generation);
   }
 
   /**
@@ -175,7 +179,7 @@ export class UdpStunService {
    * - 配对要求：两端口观察同代（同一连接准入 token）且都在窗口内（fix1：
    *   分类无跨窗口缓存，过窗即诚实降级 unknown）。
    */
-  private classify(networkId: string, nodeId: string, role: ServerPortRole, ip: string, port: number, admission: symbol): void {
+  private classify(networkId: string, nodeId: string, role: ServerPortRole, ip: string, port: number, admission: symbol, generation?: number): void {
     const key = `${networkId}|${nodeId}`;
     const entry: SlotEntry = this.slots.get(key) ?? {};
     const now = this.now();
@@ -201,13 +205,13 @@ export class UdpStunService {
       // 未配对（缺另一口 / 跨代次 / 超窗）。只辅助口可达不发布——等主口；
       // 主口立即发布（反射端点是路由事实，分类未定时 natType=unknown）
       if (role !== 'primary') return;
-      this.publish(networkId, nodeId, 'unknown', ip, port, role);
+      this.publish(networkId, nodeId, 'unknown', ip, port, role, generation);
       return;
     }
 
     const natType = this.comparePair(networkId, nodeId, primary, alt);
     // 反射端点一律取主口观察（NAT 分类才比较主辅结果）
-    this.publish(networkId, nodeId, natType, primary.ip, primary.port, role);
+    this.publish(networkId, nodeId, natType, primary.ip, primary.port, role, generation);
   }
 
   /** 主辅两次反射比对判定 NAT 类型（判定口径不变） */
@@ -227,6 +231,7 @@ export class UdpStunService {
     ip: string,
     port: number,
     role: ServerPortRole,
+    generation?: number,
   ): void {
     try {
       this.options.onNatDetected({
@@ -236,6 +241,7 @@ export class UdpStunService {
         reflexiveIp: ip,
         reflexivePort: port,
         serverPortRole: role,
+        ...(generation === undefined ? {} : { generation }),
       });
     } catch {
     }

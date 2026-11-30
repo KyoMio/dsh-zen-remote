@@ -1,0 +1,226 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { rmSync } from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import WebSocket from 'ws';
+import { RelayAuthority } from '../dist/peer-hub/relay-authority.js';
+import { startRelayEdge } from '../dist/peer-hub/relay-edge.js';
+import { RelayTicketSigner } from '../dist/peer-hub/relay-ticket.js';
+import { RelayUsageMeter } from '../dist/peer-hub/relay-usage-meter.js';
+import { createGatewayApiServer } from '../dist/server.js';
+import { SqliteStore } from '../dist/store/sqlite-store.js';
+import { currentUtcYearMonth } from '../dist/store/types.js';
+import { makeTmpDir, TENANT_HASH } from './helpers/fixtures.mjs';
+
+const pluginLib = process.env.ZR_TEST_PLUGIN_LIB === undefined
+  ? new URL('../../lib/', import.meta.url)
+  : pathToFileURL(path.resolve(process.env.ZR_TEST_PLUGIN_LIB) + path.sep);
+const { generatePeerIdentity, signRelayEdgeProof } = await import(new URL('peer/crypto.js', pluginLib).href);
+const { probeStunNatType } = await import(new URL('peer/punch.js', pluginLib).href);
+
+async function setup(t, name) {
+  const dir = makeTmpDir(`zr-${name}-`);
+  const store = new SqliteStore();
+  t.after(async () => {
+    await store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const group = await store.createUserGroup({
+    code: 'relay', name: 'Relay', maxNetworks: 1, maxPeersPerNetwork: 8, relayRateKbps: 128, monthlyRelayQuotaBytes: 1000,
+  });
+  const owner = await store.createUser({ email: 'relay@example.net', role: 'user', passwordHash: TENANT_HASH, groupId: group.id });
+  const network = await store.createNetwork({ ownerId: owner.id, name: 'Relay', admissionMode: 'key', joinKeyEnc: 'opaque', maxPeers: 8 });
+  return { dir, store, owner, network };
+}
+
+test('relay performs device-key authentication, forwards traffic and settles durable usage', { timeout: 8000 }, async (t) => {
+  const { dir, store, owner, network } = await setup(t, 'edge-forward');
+  const dataRequested = Promise.withResolvers();
+  const dataGranted = Promise.withResolvers();
+  const reserve = store.reserveRelayLease.bind(store);
+  store.reserveRelayLease = async (input) => {
+    if (input.bytes > 0) {
+      dataRequested.resolve();
+      await dataGranted.promise;
+    }
+    return reserve(input);
+  };
+  const relayId = 'edge-a';
+  const credential = randomBytes(32).toString('base64url');
+  const signer = new RelayTicketSigner(generateKeyPairSync('ed25519').privateKey);
+  const authority = new RelayAuthority(signer, [{ relayId, origin: 'http://127.0.0.1:9987', credential }], new Set([network.id]), () => {});
+  let observe;
+  const observation = new Promise((resolve) => { observe = resolve; });
+  const server = createGatewayApiServer({ store, masterKey: randomBytes(32), relayAuthority: authority, onRelayNat: observe });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const a = generatePeerIdentity();
+  const b = generatePeerIdentity();
+  const register = ({ nodeId, publicKeyHex }) => authority.register({ networkId: network.id, nodeId, publicKeyHex });
+  const sender = register(a);
+  const receiver = register(b);
+  const edge = await startRelayEdge({
+    relayId, authority: origin, credential, host: '127.0.0.1', port: 0, journalPath: path.join(dir, 'edge.sqlite'),
+    stun: { primaryPort: 0, altPort: null },
+  });
+  const sockets = [];
+  let edgeClosed = false;
+  t.after(async () => {
+    for (const socket of sockets) socket.terminate();
+    try { if (!edgeClosed) await edge.close(); }
+    finally { await new Promise((resolve) => server.close(resolve)); }
+  });
+  async function dial(admission, identity, purpose) {
+    const ticket = authority.issue(admission, relayId, purpose, 'in');
+    assert.ok(ticket);
+    const ws = new WebSocket(`ws://127.0.0.1:${edge.server.address().port}/edge/v1/ws`);
+    sockets.push(ws);
+    const [raw] = await once(ws, 'message');
+    const challenge = JSON.parse(raw);
+    const proof = signRelayEdgeProof(identity.publicKeyHex, identity.privateKeyHex, challenge.challengeHex, ticket);
+    ws.send(JSON.stringify({ type: 'auth', ticket, proof }));
+    return ws;
+  }
+  const rx = await dial(receiver, b, 'receive');
+  const ready = JSON.parse((await once(rx, 'message'))[0]);
+  assert.equal(ready.type, 'ready');
+  const probe = await probeStunNatType({
+    primaryHost: '127.0.0.1', primaryPort: ready.stun.primaryPort, networkId: network.id,
+    identity: b, generation: ready.generation, timeoutMs: 200,
+  });
+  assert.match(probe.reflexiveEndpoint, /^127\.0\.0\.1:/);
+  const report = await observation;
+  assert.equal(report.generation, ready.generation);
+  const stale = await fetch(`${origin}/api/v1/relay-control/${relayId}/stun`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ ...report, generation: ready.generation + 1 }),
+  });
+  assert.equal(stale.status, 409);
+  const tx = await dial(sender, a, 'send');
+  assert.equal(JSON.parse((await once(tx, 'message'))[0]).type, 'ready');
+  const frame = Buffer.alloc(64);
+  frame.writeUInt16BE(0x5a52);
+  frame[2] = 1;
+  frame[3] = 3;
+  frame.write(a.nodeId, 4, 'hex');
+  frame.write(b.nodeId, 8, 'hex');
+  const received = once(rx, 'message');
+  tx.send(frame);
+  try {
+    await dataRequested.promise;
+    dataGranted.resolve();
+    const [data, binary] = await received;
+    assert.equal(binary, true);
+    assert.deepEqual(data, frame);
+  } finally { dataGranted.resolve(); }
+  const control = Buffer.from(frame);
+  control[3] = 4;
+  const receivedControl = once(rx, 'message');
+  tx.send(control);
+  assert.deepEqual((await receivedControl)[0], control);
+  const closed = once(tx, 'close');
+  authority.remove(sender);
+  await edge.refresh();
+  assert.equal((await closed)[0], 1008);
+  await edge.close();
+  edgeClosed = true;
+  const totals = await store.getRelayLedgerTotals(owner.id, currentUtcYearMonth());
+  assert.equal(totals.dataBytes, frame.length);
+  assert.equal(totals.reservedBytes, 0);
+  const direction = store.db.prepare(`SELECT SUM(inbound_bytes) AS inbound, SUM(outbound_bytes) AS outbound
+    FROM relay_batch_directions WHERE owner_id = ?`).get(owner.id);
+  assert.equal(totals.controlBytes, control.length);
+  assert.equal(direction.inbound, frame.length + control.length);
+  assert.equal(direction.outbound, 0);
+});
+
+test('usage journal replays a committed batch whose acknowledgement was lost', { timeout: 5000 }, async (t) => {
+  const { dir, store, owner, network } = await setup(t, 'edge-journal');
+  const file = path.join(dir, 'usage.sqlite');
+  let loseAcknowledgement = true;
+  const reports = [];
+  const backend = {
+    reserve: (input) => store.reserveRelayLease(input),
+    settle: async (input) => {
+      if (input.dataBytes > 0) reports.push(input);
+      const result = await store.settleRelayBatch(input);
+      if (loseAcknowledgement) throw new Error('acknowledgement lost');
+      return result;
+    },
+  };
+  const meter = new RelayUsageMeter(file, 'edge-a', backend);
+  meter.prepareNetwork(network.id);
+  await new Promise(setImmediate);
+  const data = meter.reserveFrame(network.id, 125, true, 'in');
+  const control = meter.reserveFrame(network.id, 44, false);
+  assert.ok(data && control);
+  data();
+  control();
+  await assert.rejects(meter.close(), { message: 'acknowledgement lost' });
+  loseAcknowledgement = false;
+  const recovered = new RelayUsageMeter(file, 'edge-a', backend);
+  await recovered.close();
+  assert.equal(reports.length, 2);
+  assert.deepEqual(reports[0], reports[1]);
+  assert.equal(reports[1].outboundBytes, 0);
+  assert.equal(reports[1].inboundBytes, 125);
+  assert.deepEqual(await store.getRelayLedgerTotals(owner.id, currentUtcYearMonth()), {
+    dataBytes: 125, controlBytes: 44, reservedBytes: 0,
+  });
+});
+
+for (const scenario of [
+  { name: 'fast', frameBytes: 16 * 1024, interval: 0, cap: Infinity },
+  { name: 'slow', frameBytes: 1024, interval: 20, cap: Infinity },
+  { name: 'quota exhausted', frameBytes: 16 * 1024, interval: 0, cap: 256 * 1024 },
+]) {
+  test(`relay lease prefetch: ${scenario.name}`, async () => {
+    let now = 0;
+    let remaining = scenario.cap;
+    let requests = 0;
+    let booked = 0;
+    const meter = new RelayUsageMeter(':memory:', 'edge-a', {
+      reserve: async (input) => {
+        if (input.bytes > 0) requests++;
+        const bytes = Math.min(input.bytes, remaining);
+        if (input.bytes > 0 && bytes === 0) return null;
+        remaining -= bytes;
+        return { ...input, bytes, expiresAt: now + 30_000 };
+      },
+      settle: async (batch) => {
+        booked += batch.dataBytes;
+        return batch;
+      },
+    }, { now: () => now, reportEveryMs: 60_000 });
+    try {
+      meter.prepareNetwork('network');
+      await new Promise(setImmediate);
+      const frames = 512 * 1024 / scenario.frameBytes;
+      let forwarded = 0;
+      for (let i = 0; i < frames; i++) {
+        const forward = meter.reserveFrame('network', scenario.frameBytes, true);
+        if (forward !== null) {
+          forward();
+          forwarded += scenario.frameBytes;
+        }
+        await new Promise(setImmediate);
+        now += scenario.interval;
+      }
+      assert.equal(forwarded, Math.min(512 * 1024, scenario.cap));
+      if (Number.isFinite(scenario.cap)) {
+        assert.equal(requests, 2);
+        now += 250;
+        assert.equal(meter.reserveFrame('network', scenario.frameBytes, true), null);
+        await new Promise(setImmediate);
+        assert.equal(requests, 3);
+      }
+      await meter.flush();
+      assert.equal(booked, forwarded);
+    } finally { await meter.close(); }
+  });
+}

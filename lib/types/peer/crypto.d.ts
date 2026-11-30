@@ -3,6 +3,7 @@ export interface PeerIdentityKeyPair {
     privateKeyHex: string;
     nodeId: string;
 }
+export declare function signRelayEdgeProof(publicKeyHex: string, privateKeyHex: string, challengeHex: string, ticket: string): string;
 export declare function generatePeerIdentity(): PeerIdentityKeyPair;
 /**
  * The self-certifying nodeId for one raw 32-byte public key:
@@ -73,6 +74,7 @@ export declare function signGatewayChallenge(params: {
     networkId: string;
     nodeId: string;
     timestamp: number;
+    runtimeId?: string;
 }): string;
 /**
  * Verify a gateway admission signature. The nodeId/publicKey self-
@@ -87,6 +89,7 @@ export declare function verifyGatewayChallenge(params: {
     nodeId: string;
     timestamp: number;
     signatureHex: string;
+    runtimeId?: string;
 }): boolean;
 export declare function gatewayLeaveMessage(params: {
     networkId: string;

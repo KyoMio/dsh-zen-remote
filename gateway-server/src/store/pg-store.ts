@@ -5,6 +5,11 @@ import { createHash, randomBytes } from 'node:crypto';
 
 import { generatePassword, hashPassword } from '../master-key.js';
 import {
+  ARCHIVE_RELAY_BATCHES, ARCHIVE_RELAY_LEASES, INSERT_RELAY_BATCH_DIRECTIONS, RELAY_LEDGER_SCHEMA, SELECT_RELAY_BATCH, UNLINK_RELAY_DIRECTIONS,
+  balanceForLease, checkLeaseRequest, checkUsageBatch, outstandingAfterBatch, relayBatchDirectionValues,
+  readAcknowledgement, readLease, relayLeaseWindow,
+} from './relay-ledger.js';
+import {
   BASE_SETTINGS_KEYS,
   DEFAULT_EXTENDED_SETTINGS,
   DEFAULT_GROUP_CODE,
@@ -46,6 +51,10 @@ import type {
   NatType,
   NetworkPatch,
   NetworkRecord,
+  RelayLease,
+  RelayLeaseRequest,
+  RelayLedgerTotals,
+  RelayUsageBatch,
   SessionIssued,
   SettingsPatch,
   SystemSettings,
@@ -107,6 +116,7 @@ const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
     status TEXT NOT NULL CHECK (status IN ('pending','authorized','paused','mismatch','revoked')),
     public_key_hex TEXT NOT NULL,
     candidate_public_key_hex TEXT,
+    device_role TEXT CHECK (device_role IN ('owner', 'member')),
     last_ip TEXT,
     nat_type TEXT NOT NULL DEFAULT 'unknown' CHECK (nat_type IN ('cone','symmetric','public','unknown')),
     cumulative_relay_bytes BIGINT NOT NULL DEFAULT 0,
@@ -114,6 +124,7 @@ const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
     created_at TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (network_id, node_id)
   )`,
+  "ALTER TABLE network_members ADD COLUMN IF NOT EXISTS device_role TEXT CHECK (device_role IN ('owner', 'member'))",
   // GC-2：用户组 / 月度中转流量 / 邮箱 OTP
   `CREATE TABLE IF NOT EXISTS user_groups (
     id TEXT PRIMARY KEY,
@@ -134,6 +145,7 @@ const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
     relay_bytes BIGINT NOT NULL DEFAULT 0,
     PRIMARY KEY (user_id, year_month)
   )`,
+  ...RELAY_LEDGER_SCHEMA,
   `CREATE TABLE IF NOT EXISTS email_otps (
     id TEXT PRIMARY KEY,
     email TEXT NOT NULL,
@@ -263,6 +275,7 @@ function mapMemberRow(row: Row): MemberRecord {
     note: optText(row.note),
     status: decodeMemberStatus(str(row.status)),
     publicKeyHex: str(row.public_key_hex),
+    deviceRole: row.device_role === 'owner' || row.device_role === 'member' ? row.device_role : null,
     candidatePublicKeyHex: optText(row.candidate_public_key_hex),
     lastIp: optText(row.last_ip),
     natType: str(row.nat_type) as NatType,
@@ -655,6 +668,9 @@ export class PgStore implements GatewayStore {
         throw new StoreError('user-not-found', `user ${userId} does not exist`);
       }
       await this.assertNotLastActiveAdminOn(tx, found.rows[0] as Row, false);
+      await tx(ARCHIVE_RELAY_LEASES, [userId]);
+      await tx(ARCHIVE_RELAY_BATCHES, [userId]);
+      await tx(UNLINK_RELAY_DIRECTIONS, [userId]);
       // sessions / networks / network_members / monthly_relay_usage 随外键级联清除
       await tx('DELETE FROM users WHERE id = $1', [userId]);
     });
@@ -951,6 +967,97 @@ export class PgStore implements GatewayStore {
     return rows.length > 0 ? toNum((rows[0] as Row).relay_bytes) : 0;
   }
 
+  async reserveRelayLease(input: RelayLeaseRequest, nowMs = Date.now()): Promise<RelayLease | null> {
+    checkLeaseRequest(input);
+    return this.inTransaction(async (tx) => {
+      const findLease = async () => (await tx('SELECT * FROM relay_byte_leases WHERE lease_id = $1', [input.leaseId])).rows[0];
+      const existing = await findLease();
+      if (existing !== undefined) return readLease(input, existing);
+      const archived = (await tx('SELECT relay_id FROM relay_deleted_leases WHERE lease_id = $1', [input.leaseId])).rows[0];
+      if (archived !== undefined) {
+        if (archived.relay_id !== input.relayId) throw new StoreError('relay-ledger-conflict');
+        return null;
+      }
+      const network = (await tx('SELECT owner_id FROM networks WHERE id = $1', [input.networkId])).rows[0];
+      if (network === undefined) throw new StoreError('network-not-found');
+      const ownerId = str(network.owner_id);
+      const row = (await tx('SELECT * FROM users WHERE id = $1 FOR KEY SHARE', [ownerId])).rows[0];
+      if (row === undefined) throw new StoreError('user-not-found');
+      const user = mapUserRow(row);
+      if (!user.active) return null;
+      const { group, isExpiredFallback } = await this.resolveEffectiveGroupOn(tx, user.groupId, user.groupExpiresAt, nowMs);
+      const { yearMonth, expiresAt } = relayLeaseWindow(nowMs, isExpiredFallback ? null : user.groupExpiresAt);
+      await tx('INSERT INTO monthly_relay_usage (user_id, year_month) VALUES ($1, $2) ON CONFLICT DO NOTHING', [ownerId, yearMonth]);
+      const usage = (await tx('SELECT relay_bytes FROM monthly_relay_usage WHERE user_id = $1 AND year_month = $2 FOR UPDATE',
+        [ownerId, yearMonth])).rows[0];
+      const concurrentlyIssued = await findLease();
+      if (concurrentlyIssued !== undefined) return readLease(input, concurrentlyIssued);
+      const reserved = (await tx('SELECT COALESCE(SUM(outstanding_bytes), 0) AS bytes FROM relay_byte_leases WHERE owner_id = $1 AND year_month = $2',
+        [ownerId, yearMonth])).rows[0];
+      const granted = balanceForLease(input, user.role === 'admin' ? null : group.monthlyRelayQuotaBytes,
+        Number(usage?.relay_bytes ?? 0), Number(reserved?.bytes ?? 0));
+      if (granted === null) return null;
+      const inserted = await tx(`INSERT INTO relay_byte_leases
+        (lease_id, relay_id, network_id, owner_id, year_month, requested_bytes, granted_bytes, outstanding_bytes, expires_at_ms)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8) ON CONFLICT (lease_id) DO NOTHING RETURNING lease_id`,
+        [input.leaseId, input.relayId, input.networkId, ownerId, yearMonth, input.bytes, granted, expiresAt]);
+      if (inserted.rows.length === 0) {
+        const winner = await findLease();
+        if (winner === undefined) throw new StoreError('relay-ledger-conflict');
+        return readLease(input, winner);
+      }
+      return { ...input, bytes: granted, ownerId, yearMonth, expiresAt };
+    });
+  }
+
+  async settleRelayBatch(input: RelayUsageBatch): Promise<RelayUsageBatch> {
+    checkUsageBatch(input);
+    return this.inTransaction(async (tx) => {
+      const batchKey = [input.relayId, input.bootId, input.sequence];
+      await tx('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [JSON.stringify(batchKey)]);
+      const findBatch = async () => (await tx(
+        `${SELECT_RELAY_BATCH} WHERE b.relay_id = $1 AND b.boot_id = $2 AND b.sequence_no = $3`, batchKey)).rows[0];
+      await tx('SELECT id FROM users WHERE id = (SELECT owner_id FROM relay_byte_leases WHERE lease_id = $1) FOR KEY SHARE', [input.leaseId]);
+      const lease = (await tx('SELECT * FROM relay_byte_leases WHERE lease_id = $1 FOR UPDATE', [input.leaseId])).rows[0];
+      const existing = await findBatch();
+      if (existing !== undefined) return readAcknowledgement(input, existing);
+      const deleted = lease === undefined;
+      const ledgerLease = lease ?? (await tx('SELECT * FROM relay_deleted_leases WHERE lease_id = $1 FOR UPDATE', [input.leaseId])).rows[0];
+      const outstanding = outstandingAfterBatch(input, ledgerLease);
+      const inserted = await tx(`INSERT INTO ${deleted ? 'relay_deleted_batches' : 'relay_usage_batches'}
+        (relay_id, boot_id, sequence_no, lease_id, data_bytes, control_bytes, final_batch) VALUES ($1, $2, $3, $4, $5, $6, $7)
+        ON CONFLICT (relay_id, boot_id, sequence_no) DO NOTHING RETURNING lease_id`,
+        [...batchKey, input.leaseId, input.dataBytes, input.controlBytes, Number(input.final)]);
+      if (inserted.rows.length === 0) {
+        const winner = await findBatch();
+        if (winner === undefined) throw new StoreError('relay-ledger-conflict');
+        return readAcknowledgement(input, winner);
+      }
+      const direction = relayBatchDirectionValues(input, lease);
+      if (direction !== null) {
+        await tx(`${INSERT_RELAY_BATCH_DIRECTIONS} VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, direction);
+      }
+      await tx(`UPDATE ${deleted ? 'relay_deleted_leases' : 'relay_byte_leases'} SET outstanding_bytes = $1, closed = $2 WHERE lease_id = $3`,
+        [outstanding, Number(input.final), input.leaseId]);
+      if (!deleted && input.dataBytes > 0) {
+        await tx(`INSERT INTO monthly_relay_usage (user_id, year_month, relay_bytes) VALUES ($1, $2, $3)
+          ON CONFLICT(user_id, year_month) DO UPDATE SET relay_bytes = monthly_relay_usage.relay_bytes + EXCLUDED.relay_bytes`,
+          [lease?.owner_id, lease?.year_month, input.dataBytes]);
+      }
+      return { ...input };
+    });
+  }
+
+  async getRelayLedgerTotals(ownerId: string, yearMonth: string): Promise<RelayLedgerTotals> {
+    const { rows } = await this.query(`SELECT
+      COALESCE((SELECT relay_bytes FROM monthly_relay_usage WHERE user_id = $1 AND year_month = $2), 0) AS data_bytes,
+      (SELECT COALESCE(SUM(outstanding_bytes), 0) FROM relay_byte_leases WHERE owner_id = $1 AND year_month = $2) AS reserved_bytes,
+      (SELECT COALESCE(SUM(b.control_bytes), 0) FROM relay_usage_batches b JOIN relay_byte_leases l ON l.lease_id = b.lease_id
+        WHERE l.owner_id = $1 AND l.year_month = $2) AS control_bytes`, [ownerId, yearMonth]);
+    const row = rows[0];
+    return { dataBytes: Number(row?.data_bytes), controlBytes: Number(row?.control_bytes), reservedBytes: Number(row?.reserved_bytes) };
+  }
+
   /** (email, purpose) 最新一条活跃（未消费且未过期）验证码行 */
   private async getActiveOtpRowOn(q: PgQueryFn, email: string, purpose: string, now: Date): Promise<Row | undefined> {
     const found = await q(
@@ -1188,12 +1295,15 @@ export class PgStore implements GatewayStore {
         : toNum(networkRow.max_peers);
       const inviteUsable = Date.now() < Date.parse(toIso(networkRow.join_key_expires_at)) && toNum(networkRow.join_key_uses) < toNum(networkRow.join_key_max_uses);
       const inviteMatched = input.joinKeyMatched && input.verifiedJoinKeyEnc === str(networkRow.join_key_enc);
+      const pairing = input.pairingOwnerId !== undefined;
+      if (pairing && (input.pairingOwnerId !== str(networkRow.owner_id) || decisionExisting?.status === 'revoked' ||
+          (decisionExisting !== null && decisionExisting.publicKeyHex !== input.publicKeyHex))) return null;
       const decision = decideJoinAttempt({
         admissionMode: str(networkRow.admission_mode) as AdmissionMode,
         maxPeers: effectiveMax,
         existing: decisionExisting,
         incomingPublicKeyHex: input.publicKeyHex,
-        joinKeyMatched: inviteMatched && inviteUsable,
+        joinKeyMatched: pairing || (inviteMatched && inviteUsable),
         capacityUsed,
         isReconnect: input.isReconnect,
       });
@@ -1209,8 +1319,14 @@ export class PgStore implements GatewayStore {
         // F3：口令匹配但席位满，明确抛错，让上层能把「网络已满」与「口令错误」区分开
         throw new StoreError('limit-reached', `network ${input.networkId} is at max peers (${effectiveMax})`);
       }
-      if (decision === 'keep' && existingRow !== null) return mapMemberRow(existingRow);
-      if (decision === 'authorize') {
+      const deviceRole = pairing ? 'owner' : 'member';
+      if (decision === 'keep' && existingRow !== null) {
+        if (!pairing || existingRow.device_role === deviceRole) return mapMemberRow(existingRow);
+        const updated = await tx('UPDATE network_members SET device_role = $3 WHERE network_id = $1 AND node_id = $2 RETURNING *',
+          [input.networkId, input.nodeId, deviceRole]);
+        return mapMemberRow(updated.rows[0] as Row);
+      }
+      if (decision === 'authorize' && !pairing) {
         await tx('UPDATE networks SET join_key_uses = join_key_uses + 1 WHERE id = $1', [input.networkId]);
       }
       if (decision === 'mismatch' && existingRow !== null) {
@@ -1226,14 +1342,14 @@ export class PgStore implements GatewayStore {
         if (existingRow !== null) {
           // revoked 复活或离线退网后在 manual 模式显式重加：换上来的公钥生效、清候选并刷新 created_at 标定新加入纪元
           const updated = await tx(
-            'UPDATE network_members SET status = $3, public_key_hex = $4, candidate_public_key_hex = NULL, created_at = $5 WHERE network_id = $1 AND node_id = $2 RETURNING *',
-            [input.networkId, input.nodeId, nextStatus, input.publicKeyHex, new Date()],
+            'UPDATE network_members SET status = $3, public_key_hex = $4, candidate_public_key_hex = NULL, created_at = $5, device_role = $6 WHERE network_id = $1 AND node_id = $2 RETURNING *',
+            [input.networkId, input.nodeId, nextStatus, input.publicKeyHex, new Date(), deviceRole],
           );
           return mapMemberRow(updated.rows[0] as Row);
         }
         const inserted = await tx(
-          'INSERT INTO network_members (network_id, node_id, name, note, status, public_key_hex, candidate_public_key_hex, nat_type, created_at) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8) RETURNING *',
-          [input.networkId, input.nodeId, input.name ?? null, input.note ?? null, nextStatus, input.publicKeyHex, 'unknown', new Date()],
+          'INSERT INTO network_members (network_id, node_id, name, note, status, public_key_hex, candidate_public_key_hex, nat_type, created_at, device_role) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9) RETURNING *',
+          [input.networkId, input.nodeId, input.name ?? null, input.note ?? null, nextStatus, input.publicKeyHex, 'unknown', new Date(), deviceRole],
         );
         return mapMemberRow(inserted.rows[0] as Row);
       }
@@ -1285,8 +1401,8 @@ export class PgStore implements GatewayStore {
       }
       const nextPublicKey = outcome.promoteCandidate === true ? (candidateHex as string) : str(row.public_key_hex);
       const updated = await tx(
-        'UPDATE network_members SET status = $3, public_key_hex = $4, candidate_public_key_hex = $5 WHERE network_id = $1 AND node_id = $2 RETURNING *',
-        [networkId, nodeId, outcome.next, nextPublicKey, null],
+        'UPDATE network_members SET status = $3, public_key_hex = $4, candidate_public_key_hex = NULL, device_role = $5 WHERE network_id = $1 AND node_id = $2 RETURNING *',
+        [networkId, nodeId, outcome.next, nextPublicKey, outcome.promoteCandidate === true ? 'member' : row.device_role],
       );
       return mapMemberRow(updated.rows[0] as Row);
     });
@@ -1351,7 +1467,7 @@ export class PgStore implements GatewayStore {
         );
         // 月度流量只对正向字节做原子累计（与成员更新同批事务，全成/全败）
         const delta = update.relayBytesDelta ?? 0;
-        if (delta <= 0) continue;
+        if (delta <= 0 || update.relayBytesSettledSeparately === true) continue;
         let ownerId = ownerCache.get(update.networkId);
         if (ownerId === undefined) {
           const owner = await tx('SELECT owner_id FROM networks WHERE id = $1', [update.networkId]);
