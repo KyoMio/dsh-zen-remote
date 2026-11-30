@@ -18,6 +18,7 @@ const SERVER_ID_PATTERN = /^[0-9a-f]{8}$/
 /** A 32-byte key in 64 lowercase hex chars — the Ed25519 identity keys'
  * persisted shape (PG-2). */
 const KEY_HEX_PATTERN = /^[0-9a-f]{64}$/
+const RELAY_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/
 
 export interface PersistedShareRow {
   sharedAt: number
@@ -67,6 +68,8 @@ export interface PeerNetworkRecord {
   networkId: string
   joinKey?: string
   disabledNodes?: string[]
+  /** Optional manually pinned relay edge ID; absent/undefined means automatic RTT selection. */
+  preferredRelayId?: string
   /** The peer cap the gateway announced (`maxPeersFromGateway`); the local
    * `maxServers` config decides whether it wins outright or only lowers. */
   maxPeersFromGateway?: number
@@ -162,6 +165,9 @@ function normalizePeerNetwork(value: unknown): PeerNetworkRecord | undefined {
     record.disabledNodes = value.disabledNodes.filter(
       (node): node is string => typeof node === 'string' && SERVER_ID_PATTERN.test(node),
     )
+  }
+  if (typeof value.preferredRelayId === 'string' && RELAY_ID_PATTERN.test(value.preferredRelayId)) {
+    record.preferredRelayId = value.preferredRelayId
   }
   if (
     isFiniteNumber(value.maxPeersFromGateway)
@@ -692,6 +698,23 @@ export function setPeerNodeDisabled(filePath: string, nodeId: string, disabled: 
     if (disabled) set.add(nodeId)
     else set.delete(nodeId)
     return { ...current, version: 1, peerNetwork: { ...net, disabledNodes: [...set] } }
+  })
+}
+
+/**
+ * Persist or clear (`null`) the user's manually selected relay edge ID for the
+ * active peer network. Absent / `null` restores automatic RTT selection.
+ */
+export function setPeerPreferredRelay(filePath: string, relayId: string | null): void {
+  if (relayId !== null && !RELAY_ID_PATTERN.test(relayId)) return
+  writeStateFile(filePath, (current) => {
+    const net = current.peerNetwork
+    if (net === undefined) return current
+    if (relayId === null) {
+      const { preferredRelayId: _removed, ...rest } = net
+      return { ...current, version: 1, peerNetwork: rest }
+    }
+    return { ...current, version: 1, peerNetwork: { ...net, preferredRelayId: relayId } }
   })
 }
 

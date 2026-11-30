@@ -14,7 +14,7 @@ export type PeerOAuthActions = {
     backToSelect: () => void;
 };
 /** Multi-step OAuth pairing flow for connecting a peer node via the official gateway. */
-export declare function PeerOAuthPairing({ t, active, selectedRole, onSelectRole, prepare, onStep, onDone, onRetestLive, actionsRef, onStateChange, }: PropsLocale<typeof NS> & {
+export declare function PeerOAuthPairing({ t, active, selectedRole, onSelectRole, prepare, onStep, onDone, onRetestLive, onSelectRelay, actionsRef, onStateChange, }: PropsLocale<typeof NS> & {
     active: boolean;
     selectedRole?: boolean | undefined;
     onSelectRole?: (() => void) | undefined;
@@ -22,6 +22,7 @@ export declare function PeerOAuthPairing({ t, active, selectedRole, onSelectRole
     onStep: (step: number) => void;
     onDone: () => void;
     onRetestLive?: (() => Promise<void>) | undefined;
+    onSelectRelay?: ((relayId: string | null) => Promise<void>) | undefined;
     actionsRef?: {
         current: PeerOAuthActions | null;
     } | undefined;

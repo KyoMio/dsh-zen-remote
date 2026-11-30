@@ -61,6 +61,7 @@ function makePeerEngine(overrides = {}) {
       },
       dismissRevokedNotice: () => { calls.push(['dismissRevoked']) },
       setNodeDisabled: (nodeId, disabled) => { calls.push(['disable', nodeId, disabled]) },
+      setPreferredRelay: (relayId) => { calls.push(['setPreferredRelay', relayId]) },
       trustPeer: (nodeId) => { calls.push(['trust', nodeId]); return overrides.trustResult ?? true },
       reprobePunch: () => { calls.push(['reprobe']) },
       status: () => overrides.status ?? {
@@ -1318,6 +1319,38 @@ test('Slice 3: CLIENT_PEER_STATUS_ROUTE forwards forceRelay boolean when provide
     assert.equal(res.status, 200)
     const parsed = JSON.parse(res.body)
     assert.equal(parsed.forceRelay, true)
+  } finally {
+    await closeServer(server)
+  }
+})
+
+test('CLIENT_PEER_REPROBE_ROUTE supports manual preferredRelayId selection and rejects invalid IDs', async () => {
+  const { engine, calls } = makePeerEngine()
+  const { server, port } = await startClientServer(makeRow(), { getPeerEngine: () => engine })
+  try {
+    const pinRes = await request(port, {
+      method: 'POST',
+      path: PEER_REPROBE_PATH,
+      headers: sameOrigin(port),
+      body: { preferredRelayId: 'tw-1' },
+    })
+    assert.equal(pinRes.status, 200)
+    const clearRes = await request(port, {
+      method: 'POST',
+      path: PEER_REPROBE_PATH,
+      headers: sameOrigin(port),
+      body: { preferredRelayId: null },
+    })
+    assert.equal(clearRes.status, 200)
+    const badRes = await request(port, {
+      method: 'POST',
+      path: PEER_REPROBE_PATH,
+      headers: sameOrigin(port),
+      body: { preferredRelayId: 'BAD RELAY!' },
+    })
+    assert.equal(badRes.status, 400)
+    assert.equal(JSON.parse(badRes.body).error.code, 'invalid-relay')
+    assert.deepEqual(calls, [['setPreferredRelay', 'tw-1'], ['setPreferredRelay', null]])
   } finally {
     await closeServer(server)
   }

@@ -190,3 +190,102 @@ test('single ping miss does not bypass hysteresis while receiver WS is open, and
     await new Promise((resolve) => server.close(resolve))
   }
 })
+
+function startMockRelayEdgeServer(t, options = {}) {
+  const sockets = new Set()
+  const server = http.createServer((req, res) => {
+    if (req.url === '/edge/v1/ping') {
+      res.writeHead(204).end()
+      return
+    }
+    res.writeHead(404).end()
+  })
+  server.on('upgrade', (req, socket) => {
+    if (req.url !== '/edge/v1/ws') {
+      socket.destroy()
+      return
+    }
+    const key = req.headers['sec-websocket-key']
+    if (typeof key !== 'string') {
+      socket.destroy()
+      return
+    }
+    const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    )
+    sockets.add(socket)
+    socket.on('close', () => sockets.delete(socket))
+    socket.write(encodeWsText(JSON.stringify({ type: 'challenge', challengeHex: 'b'.repeat(64) })))
+    socket.on('data', () => {
+      if (socket.readySent) return
+      socket.readySent = true
+      socket.write(encodeWsText(JSON.stringify({ type: 'ready', purpose: 'receive', generation: options.generation ?? 1, stun: null })))
+    })
+  })
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address()
+      t.after(async () => {
+        for (const s of sockets) s.destroy()
+        await new Promise((done) => server.close(done))
+      })
+      resolve(`http://127.0.0.1:${port}`)
+    })
+  })
+}
+
+test('manual preferredRelayId switches immediately, stays pinned over faster edges, and null restores auto', async (t) => {
+  const fastOrigin = await startMockRelayEdgeServer(t, { generation: 1 })
+  const slowOrigin = await startMockRelayEdgeServer(t, { generation: 2 })
+  const rtts = new Map([[fastOrigin, 10], [slowOrigin, 80]])
+  const routeEvents = []
+  const relay = new PeerEdgeRelay({
+    identity: testIdentity(),
+    probeImpl: async (origin) => rtts.get(origin) ?? null,
+    control(message) {
+      if (message.type === 'relay-ticket') {
+        relay.handle({ type: 'relay-ticket', requestId: message.requestId, ticket: `ticket-${message.relayId}` })
+      }
+    },
+    receive() {},
+    routeChanged() {},
+    receiveRouteChanged(edge) { if (edge !== null) routeEvents.push(edge.origin) },
+  })
+  t.after(() => relay.reset())
+  const catalog = {
+    type: 'relay-catalog',
+    relays: [
+      { relayId: 'fast', origin: fastOrigin },
+      { relayId: 'slow', origin: slowOrigin },
+    ],
+    residences: [],
+  }
+  relay.handle(catalog)
+  for (let i = 0; i < 40 && relay.relayId !== 'fast'; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.equal(relay.relayId, 'fast')
+  assert.equal(relay.preferredRelayId, null)
+
+  relay.setPreferredRelay('slow')
+  for (let i = 0; i < 40 && relay.relayId !== 'slow'; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.equal(relay.preferredRelayId, 'slow')
+  assert.equal(relay.relayId, 'slow')
+
+  // Subsequent catalog probes must stay pinned on 'slow' even though 'fast' is >25% & >20ms faster
+  relay.handle(catalog)
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  assert.equal(relay.relayId, 'slow')
+
+  // Clearing preference restores auto-selection back to 'fast'
+  relay.setPreferredRelay(null)
+  for (let i = 0; i < 40 && relay.relayId !== 'fast'; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.equal(relay.preferredRelayId, null)
+  assert.equal(relay.relayId, 'fast')
+  assert.ok(routeEvents.includes(slowOrigin))
+})

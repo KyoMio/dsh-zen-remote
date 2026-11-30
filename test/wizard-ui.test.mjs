@@ -75,7 +75,13 @@ test('OAuth pairing uses the injected gateway and exposes network edits and edge
   assert.match(pairing, /'rename', \{ networkId: network\.id, name: rename\.trim\(\) \}/)
   const success = readFileSync(new URL('../src/client/wizard/PeerSuccess.tsx', import.meta.url), 'utf8')
   assert.match(success, /values\.map\(\(\{ relayId, rttMs \}\)/)
-  assert.match(success, /<RelayProbeChips t=\{t\} values=\{status\.relayEdgeProbes\} recommended=\{status\.relayRoute\} \/>/)
+  assert.match(success, /<RelayProbeChips[\s\S]*values=\{status\.relayEdgeProbes\}[\s\S]*recommended=\{status\.relayRoute\}[\s\S]*selected=\{status\.preferredRelayId \?\? null\}[\s\S]*onSelect=\{onSelectRelay\}/)
+  assert.doesNotMatch(success, /gatewayHostname|controlHost/)
+  assert.match(pairing, /hostname\.replace\(\/\^console\\\.\//)
+  assert.match(pairing, /data-done=\{stepThreeDone\}/)
+  assert.match(pairing, /const stepThreeDone = stage === 'online' && live\?\.gatewayState === 'authorized'/)
+  assert.equal(zh['wizard.peer.pairing.controlPlane'], '网关')
+  assert.equal(en['wizard.peer.pairing.controlPlane'], 'Gateway')
   assert.match(pairing, /const OFFICIAL_GATEWAY = typeof __zrOfficialPairingOrigin === 'string' \? __zrOfficialPairingOrigin : ''/)
   assert.match(pairing, /'start', \{ mode \}/)
   assert.doesNotMatch(pairing, /gatewayField|zr-pairing-gateway|onGatewayChange/)
@@ -108,12 +114,16 @@ test('the rejoin and self-hosted result back actions return to peer configuratio
   assert.match(wizard, /backLabel=\{t\(peerJoinMode === 'gateway' \? 'wizard\.peer\.pairing\.backSelfHosted' : 'wizard\.peer\.pairing\.backInvite'\)\}\s+onBack=\{\(\) => \{\s+setStep\('pick'\)\s+setPeerSelfHosted\(true\)/)
 })
 
-test('active split pane sizes naturally and inline self-hosted join uses plain textarea without nested dialog', () => {
+test('active split pane uses fixed desktop height and inline self-hosted join uses compact input with WizardCard popup', () => {
   const panel = readFileSync(new URL('../src/client/wizard/PeerAdvancedJoin.tsx', import.meta.url), 'utf8')
+  const wizard = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')
+  assert.match(WIZARD_CSS, /\.zr-wizard-peerSplit\[data-focused="false"\]\s*\{[^}]*block-size:\s*232px;/)
   assert.match(WIZARD_CSS, /\.zr-wizard-peerFull\[data-active="true"\]\s*\{[^}]*position:\s*relative;/)
   assert.doesNotMatch(panel, /showModal\(|<dialog/)
-  assert.match(panel, /<textarea[\s\S]*id="zr-wizard-peer-invite"/)
+  assert.match(panel, /<input[\s\S]*id="zr-wizard-peer-invite"/)
+  assert.match(panel, /<WizardCard/)
   assert.match(panel, /<p role="alert"/)
+  assert.doesNotMatch(wizard, /peerOAuthUi\.selectedName/)
 })
 
 test('the self-hosted result uses the shared success view only after authorization, while OAuth can return to selection', () => {

@@ -47,6 +47,8 @@ export interface PeerNetworkRecord {
     networkId: string;
     joinKey?: string;
     disabledNodes?: string[];
+    /** Optional manually pinned relay edge ID; absent/undefined means automatic RTT selection. */
+    preferredRelayId?: string;
     /** The peer cap the gateway announced (`maxPeersFromGateway`); the local
      * `maxServers` config decides whether it wins outright or only lowers. */
     maxPeersFromGateway?: number;
@@ -243,6 +245,11 @@ export declare function writePeerRevokedNotice(filePath: string, notice: PeerRev
  * un-joined machine disables nobody).
  */
 export declare function setPeerNodeDisabled(filePath: string, nodeId: string, disabled: boolean): void;
+/**
+ * Persist or clear (`null`) the user's manually selected relay edge ID for the
+ * active peer network. Absent / `null` restores automatic RTT selection.
+ */
+export declare function setPeerPreferredRelay(filePath: string, relayId: string | null): void;
 export type VerifyOrPinPeerKeyResult = {
     ok: true;
     status: 'pinned-new' | 'matched';

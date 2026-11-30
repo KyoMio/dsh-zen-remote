@@ -57,6 +57,7 @@ import {
   readPinnedPeers,
   repinPeerKey,
   setPeerNodeDisabled,
+  setPeerPreferredRelay,
   verifyOrPinPeerKey,
   writePeerNetwork,
   writePeerRevokedNotice,
@@ -108,6 +109,7 @@ export interface PeerEngineStatus {
   directCapSource: 'gateway' | 'default'
   forceRelay: boolean
   relayRoute: string | null
+  preferredRelayId?: string | null
   relayEdgeProbes?: readonly RelayEdgeProbe[]
   peerTuning: PeerTuningConfig
   versionSync: PeerVersionSyncEvaluation
@@ -169,12 +171,13 @@ export interface PeerOfflineRecord {
 }
 
 export interface PeerEngine {
-  joinNetwork(inviteUri: string, joinPermit?: string): Promise<{ ok: true } | { ok: false; code: string }>
+  joinNetwork(inviteUri: string, joinPermit?: string, options?: { preferredRelayId?: string | null }): Promise<{ ok: true } | { ok: false; code: string }>
   pairingIdentity(): { publicKeyHex: string; deviceName: string }
   resumeFromState(): boolean
   leaveNetwork(): Promise<PeerEngineLeaveResult>
   dismissRevokedNotice(): void
   setNodeDisabled(nodeId: string, disabled: boolean): void
+  setPreferredRelay?(relayId: string | null): void
   trustPeer(nodeId: string): boolean
   announceSelfName(name: string): void
   reprobePunch(): void
@@ -1809,13 +1812,19 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       publicKeyHex: identity.publicKeyHex, deviceName: options.serverName().trim() || osHostname().trim() || identity.nodeId,
     }),
 
-    async joinNetwork(invite, joinPermit) {
+    async joinNetwork(invite, joinPermit, joinOptions) {
       if (stopped) return { ok: false, code: 'stopped' }
       const parsed = parseInviteUri(invite)
       if (parsed === null) return { ok: false, code: 'invalid-invite' }
       if (joinPermit !== undefined && (parsed.joinKey !== undefined || !/^[A-Za-z0-9_-]{43}$/.test(joinPermit))) return { ok: false, code: 'invalid-permit' }
       const existing = readPeerNetwork(stateFile)
       const sameNet = existing?.networkId === parsed.networkId
+      const nextPreferred = joinOptions?.preferredRelayId !== undefined
+        ? joinOptions.preferredRelayId
+        : (sameNet ? (existing?.preferredRelayId ?? null) : null)
+      const resolvedPreferred = typeof nextPreferred === 'string' && /^[a-z0-9][a-z0-9-]{0,47}$/.test(nextPreferred)
+        ? nextPreferred
+        : null
       resetActiveSession()
       pendingJoinPermit = joinPermit
       writePeerRevokedNotice(stateFile, undefined)
@@ -1827,9 +1836,11 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         joinedAt: clock.now(),
         ...(parsed.joinKey !== undefined ? { joinKey: parsed.joinKey } : {}),
         ...(sameNet && existing?.disabledNodes !== undefined ? { disabledNodes: existing.disabledNodes } : {}),
+        ...(resolvedPreferred !== null ? { preferredRelayId: resolvedPreferred } : {}),
         ...(sameNet && existing?.maxPeersFromGateway !== undefined ? { maxPeersFromGateway: existing.maxPeersFromGateway } : {}),
         ...(sameNet && existing?.peerDirectMaxRttMsFromGateway !== undefined ? { peerDirectMaxRttMsFromGateway: existing.peerDirectMaxRttMsFromGateway } : {}),
       })
+      edgeRelay.setPreferredRelay(resolvedPreferred)
       capFromGateway = sameNet ? (existing?.peerDirectMaxRttMsFromGateway ?? null) : null
       networkId = parsed.networkId
       wsReconnectable = true
@@ -1845,6 +1856,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       if (stopped) return false
       const net = readPeerNetwork(stateFile)
       if (net === undefined) return false
+      edgeRelay.setPreferredRelay(net.preferredRelayId ?? null)
       capFromGateway = net.peerDirectMaxRttMsFromGateway ?? null
       networkId = net.networkId
       wsReconnectable = true
@@ -1868,6 +1880,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       // 同步断言与并发 joinNetwork 安全，再尽最大努力通知网关注销本机成员。
       const prevNet = readPeerNetwork(stateFile)
       resetActiveSession()
+      edgeRelay.setPreferredRelay(null)
       networkId = null
       gatewayState = 'unconfigured'
       writePeerNetwork(stateFile, undefined)
@@ -1908,6 +1921,12 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         gatewayState = 'unconfigured'
         deniedReason = null
       }
+    },
+
+    setPreferredRelay(relayId) {
+      if (relayId !== null && !/^[a-z0-9][a-z0-9-]{0,47}$/.test(relayId)) return
+      setPeerPreferredRelay(stateFile, relayId)
+      edgeRelay.setPreferredRelay(relayId)
     },
 
     setNodeDisabled(nodeId, disabled) {
@@ -2083,6 +2102,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         directCapSource: capFromGateway === null ? 'default' : 'gateway',
         forceRelay: forceRelayFromGateway,
         relayRoute: edgeRelay.relayId,
+        preferredRelayId: edgeRelay.preferredRelayId,
         relayEdgeProbes: edgeRelay.probes,
         peerTuning: { ...activePeerTuning },
         versionSync,

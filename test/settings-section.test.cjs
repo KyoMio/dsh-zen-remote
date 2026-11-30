@@ -8,6 +8,8 @@ const ROOT = join(__dirname, '..')
 const stripJsxComments = (src) => src.replace(/\{\/\*[\s\S]*?\*\//g, '')
 const source = stripJsxComments(readFileSync(join(ROOT, 'src', 'client', 'settings', 'SettingsSection.tsx'), 'utf8'))
 const wizardSrc = stripJsxComments(readFileSync(join(ROOT, 'src', 'client', 'wizard', 'GatewayWizard.tsx'), 'utf8'))
+  + '\n'
+  + stripJsxComments(readFileSync(join(ROOT, 'src', 'client', 'wizard', 'PeerAdvancedJoin.tsx'), 'utf8'))
 const css = readFileSync(join(ROOT, 'src', 'client', 'settings', 'settings-css.ts'), 'utf8')
 const locales = readFileSync(join(ROOT, 'src', 'client', 'locales.ts'), 'utf8')
 

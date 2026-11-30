@@ -5,18 +5,22 @@ type RelayProbe = {
     relayId: string;
     rttMs: number | null;
 };
-export declare function RelayProbeChips({ t, values, recommended }: PropsLocale<typeof NS> & {
+export declare function RelayProbeChips({ t, values, recommended, selected, onSelect, busy }: PropsLocale<typeof NS> & {
     values: readonly RelayProbe[];
     recommended?: string | undefined;
+    selected?: string | null | undefined;
+    onSelect?: ((relayId: string | null) => void) | undefined;
+    busy?: boolean | undefined;
 }): import("react").JSX.Element;
 /** Displays active peer relay path, NAT classification, edge probes, and node details. */
-export declare function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone, onRetest, retestBusy, hideActions }: PropsLocale<typeof NS> & {
+export declare function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone, onRetest, onSelectRelay, retestBusy, hideActions }: PropsLocale<typeof NS> & {
     status: PeerStatusView;
     networkLabel?: string | undefined;
     backLabel: string;
     onBack: () => void;
     onDone: () => void;
     onRetest?: (() => void) | undefined;
+    onSelectRelay?: ((relayId: string | null) => void) | undefined;
     retestBusy?: boolean | undefined;
     hideActions?: boolean | undefined;
 }): import("react").JSX.Element;

@@ -5,10 +5,45 @@ import type { NS } from '../locales.ts'
 
 type RelayProbe = { relayId: string; rttMs: number | null }
 
-export function RelayProbeChips({ t, values, recommended }: PropsLocale<typeof NS> & {
+export function RelayProbeChips({ t, values, recommended, selected, onSelect, busy }: PropsLocale<typeof NS> & {
   values: readonly RelayProbe[]
   recommended?: string | undefined
+  selected?: string | null | undefined
+  onSelect?: ((relayId: string | null) => void) | undefined
+  busy?: boolean | undefined
 }) {
+  if (onSelect !== undefined) {
+    return <ul className="zr-wizard-relayChips" data-interactive="true">
+      <li>
+        <button
+          type="button"
+          className="zr-wizard-relayChipBtn"
+          data-selected={selected == null ? 'true' : undefined}
+          disabled={busy}
+          onClick={() => onSelect(null)}
+        >
+          <span>{t('wizard.peer.pairing.autoSelect')}</span>
+        </button>
+      </li>
+      {values.map(({ relayId, rttMs }) => (
+        <li key={relayId}>
+          <button
+            type="button"
+            className="zr-wizard-relayChipBtn"
+            data-selected={selected === relayId ? 'true' : undefined}
+            data-recommended={recommended === relayId ? 'true' : undefined}
+            disabled={busy}
+            onClick={() => onSelect(selected === relayId ? null : relayId)}
+          >
+            <span className="zr-wizard-relayChipId">{relayId}</span>
+            <span className="zr-wizard-relayChipRtt">
+              {rttMs === null ? t('wizard.peer.pairing.unreachable') : `${rttMs} ms`}
+            </span>
+          </button>
+        </li>
+      ))}
+    </ul>
+  }
   return <ul className="zr-wizard-relayChips">
     {values.map(({ relayId, rttMs }) => (
       <li key={relayId} data-recommended={recommended === relayId ? 'true' : undefined}>
@@ -40,31 +75,21 @@ function formatRelayRoute(t: PropsLocale<typeof NS>['t'], status: PeerStatusView
   return probe && probe.rttMs !== null ? `${route} · ${probe.rttMs} ms` : route
 }
 
-function gatewayHostname(origin: string | undefined): string {
-  if (!origin) return ''
-  try {
-    return new URL(origin).hostname
-  } catch {
-    return origin
-  }
-}
-
 /** Displays active peer relay path, NAT classification, edge probes, and node details. */
-export function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone, onRetest, retestBusy, hideActions }: PropsLocale<typeof NS> & {
+export function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone, onRetest, onSelectRelay, retestBusy, hideActions }: PropsLocale<typeof NS> & {
   status: PeerStatusView
   networkLabel?: string | undefined
   backLabel: string
   onBack: () => void
   onDone: () => void
   onRetest?: (() => void) | undefined
+  onSelectRelay?: ((relayId: string | null) => void) | undefined
   retestBusy?: boolean | undefined
   hideActions?: boolean | undefined
 }) {
-  const controlHost = gatewayHostname(status.gatewayOrigin)
   const controlState = status.gatewayState === 'authorized'
     ? t('wizard.peer.pairing.connected')
     : t('wizard.peer.pairing.reconnecting')
-  const controlValue = controlHost ? `${controlHost} · ${controlState}` : controlState
 
   return <div className="zr-wizard-formStack">
     <p role="status" className="zr-wizard-peerSuccess">
@@ -82,7 +107,7 @@ export function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone
       </div>
       <div className="zr-wizard-statusCard">
         <span className="zr-wizard-statusLabel">{t('wizard.peer.pairing.controlPlane')}</span>
-        <strong className="zr-wizard-statusValue">{controlValue}</strong>
+        <strong className="zr-wizard-statusValue">{controlState}</strong>
       </div>
     </div>
     {((status.relayEdgeProbes && status.relayEdgeProbes.length > 0) || onRetest !== undefined) && (
@@ -101,7 +126,14 @@ export function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone
           )}
         </div>
         {status.relayEdgeProbes && status.relayEdgeProbes.length > 0 ? (
-          <RelayProbeChips t={t} values={status.relayEdgeProbes} recommended={status.relayRoute} />
+          <RelayProbeChips
+            t={t}
+            values={status.relayEdgeProbes}
+            recommended={status.relayRoute}
+            selected={status.preferredRelayId ?? null}
+            onSelect={onSelectRelay}
+            busy={retestBusy}
+          />
         ) : (
           <p className="zr-wizard-hint">{t('wizard.peer.pairing.noMeasurements')}</p>
         )}

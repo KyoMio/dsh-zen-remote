@@ -1,8 +1,8 @@
-import { useState } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 
 import { assembleInviteUri, parseInviteUri, type AssembleInviteErrorCode } from '../../peer/invite.ts'
 import type { NS } from '../locales.ts'
+import { WizardCard } from './WizardCard.tsx'
 
 export type PeerJoinMode = 'gateway' | 'invite' | 'advanced'
 export type PeerJoinConfig =
@@ -27,150 +27,304 @@ export function validatePeerJoin(config: PeerJoinConfig): AssembleInviteErrorCod
   return null
 }
 
-/** Inline form for joining a self-hosted gateway via zr-net:// invite link or manual fields. */
-export function PeerAdvancedJoin({ t, config, hostName, busy, error, onChange, onHostNameChange, onSwitchGateway, errorCopy }: PropsLocale<typeof NS> & {
+/** Compact inline zr-net:// invite form for the fixed-height self-hosted split pane. */
+export function PeerAdvancedJoin({ t, config, busy, error, onChange, onJoin, onOpenAdvanced, errorCopy }: PropsLocale<typeof NS> & {
+  config: PeerJoinConfig
+  busy: boolean
+  error: string | null
+  onChange: (config: PeerJoinConfig) => void
+  onJoin: () => void
+  onOpenAdvanced: () => void
+  errorCopy: (error: string) => string
+}) {
+  const invite = config.mode === 'invite' ? config.inviteUri : ''
+
+  return <div className="zr-wizard-formStack">
+    <div className="zr-wizard-field">
+      <div className="zr-wizard-labelRow">
+        <label className="zr-wizard-label" htmlFor="zr-wizard-peer-invite">{t('wizard.peer.inviteUri')}</label>
+        <button
+          type="button"
+          className="zr-wizard-linkBtn"
+          disabled={busy}
+          onClick={() => onChange({ mode: 'invite', inviteUri: EXAMPLE_INVITE_URI })}
+        >
+          {t('wizard.peer.pairing.example')}
+        </button>
+      </div>
+      <input
+        id="zr-wizard-peer-invite"
+        className="zr-wizard-input zr-wizard-monoInput"
+        type="text"
+        autoComplete="off"
+        autoCorrect="off"
+        autoCapitalize="none"
+        spellCheck={false}
+        disabled={busy}
+        placeholder={t('wizard.peer.inviteUriPlaceholder')}
+        value={invite}
+        onChange={(event) => onChange({ mode: 'invite', inviteUri: event.currentTarget.value })}
+      />
+      <span className="zr-wizard-hint">{t('wizard.peer.inviteUriHint')}</span>
+    </div>
+    <div className="zr-wizard-row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+      <button
+        type="button"
+        className="zr-wizard-btn zr-wizard-btnPrimary"
+        disabled={busy || invite.trim() === ''}
+        onClick={onJoin}
+      >
+        {busy ? t('wizard.peer.joining') : t('wizard.peer.join')}
+      </button>
+      <button
+        type="button"
+        className="zr-wizard-linkBtn"
+        data-zen-remote="peer-advanced"
+        disabled={busy}
+        onClick={onOpenAdvanced}
+      >
+        {t('wizard.peer.advancedOpenBtn')}
+      </button>
+    </div>
+    {error !== null && <p role="alert" className="zr-wizard-notice" data-tone="error">{errorCopy(error)}</p>}
+  </div>
+}
+
+/** Popup WizardCard for manual self-hosted fields and gateway account sign-in. */
+export function PeerAdvancedModal({
+  t,
+  config,
+  hostName,
+  gatewayUrl,
+  gatewayEmail,
+  gatewayPassword,
+  selectionToken,
+  candidateNetworks,
+  selectedNetId,
+  busy,
+  error,
+  onChange,
+  onHostNameChange,
+  onGatewayUrlChange,
+  onGatewayEmailChange,
+  onGatewayPasswordChange,
+  onSelectedNetIdChange,
+  onSubmit,
+  onClose,
+  errorCopy,
+}: PropsLocale<typeof NS> & {
   config: PeerJoinConfig
   hostName: string
+  gatewayUrl: string
+  gatewayEmail: string
+  gatewayPassword: string
+  selectionToken: string
+  candidateNetworks: readonly { id: string; name: string }[]
+  selectedNetId: string
   busy: boolean
   error: string | null
   onChange: (config: PeerJoinConfig) => void
   onHostNameChange: (name: string) => void
-  onSwitchGateway: () => void
+  onGatewayUrlChange: (value: string) => void
+  onGatewayEmailChange: (value: string) => void
+  onGatewayPasswordChange: (value: string) => void
+  onSelectedNetIdChange: (value: string) => void
+  onSubmit: () => void
+  onClose: () => void
   errorCopy: (error: string) => string
 }) {
-  const [manualOpen, setManualOpen] = useState(config.mode === 'advanced')
-  const invite = config.mode === 'invite' ? config.inviteUri : ''
+  const tab: 'advanced' | 'gateway' = config.mode === 'gateway' ? 'gateway' : 'advanced'
   const address = config.mode === 'advanced' ? config.gatewayAddress : ''
   const networkId = config.mode === 'advanced' ? config.networkId : ''
   const joinKey = config.mode === 'advanced' ? config.joinKey : ''
 
-  const toggleManual = () => {
-    if (!manualOpen) {
-      const parsed = parseInviteUri(invite)
-      if (parsed !== null) {
-        onChange({
-          mode: 'advanced',
-          gatewayAddress: `${parsed.defaultTls ? 'https' : 'http'}://${parsed.rawHost}:${parsed.port}`,
-          networkId: parsed.networkId,
-          joinKey: parsed.joinKey ?? '',
-        })
-      } else {
-        onChange({ mode: 'advanced', gatewayAddress: address, networkId, joinKey })
-      }
-      setManualOpen(true)
-      return
-    }
-    if (address !== '' && networkId !== '') {
-      const assembled = assembleInviteUri({ gatewayAddress: address, networkId, joinKey })
-      if (assembled.ok) {
-        onChange({ mode: 'invite', inviteUri: assembled.inviteUri })
-      } else {
-        onChange({ mode: 'invite', inviteUri: invite })
-      }
-    } else {
-      onChange({ mode: 'invite', inviteUri: invite })
-    }
-    setManualOpen(false)
-  }
+  const submitDisabled = busy || (tab === 'gateway' && (
+    selectionToken !== ''
+      ? selectedNetId.trim() === ''
+      : (gatewayUrl.trim() === '' || gatewayEmail.trim() === '' || gatewayPassword === '')
+  ))
 
-  return <div className="zr-wizard-formStack">
-    {!manualOpen ? (
-      <div className="zr-wizard-field">
-        <div className="zr-wizard-labelRow">
-          <label className="zr-wizard-label" htmlFor="zr-wizard-peer-invite">{t('wizard.peer.inviteUri')}</label>
-          <button
-            type="button"
-            className="zr-wizard-linkBtn"
-            disabled={busy}
-            onClick={() => onChange({ mode: 'invite', inviteUri: EXAMPLE_INVITE_URI })}
-          >
-            {t('wizard.peer.pairing.example')}
-          </button>
-        </div>
-        <textarea
-          id="zr-wizard-peer-invite"
-          className="zr-wizard-input zr-wizard-textarea"
-          rows={2}
-          autoComplete="off"
-          autoCorrect="off"
-          autoCapitalize="none"
-          spellCheck={false}
-          disabled={busy}
-          placeholder={t('wizard.peer.inviteUriPlaceholder')}
-          value={invite}
-          onChange={(event) => onChange({ mode: 'invite', inviteUri: event.currentTarget.value })}
-        />
-        <span className="zr-wizard-hint">{t('wizard.peer.inviteUriHint')}</span>
-      </div>
-    ) : (
-      <div className="zr-wizard-manualGrid">
-        <label className="zr-wizard-field">
-          <span className="zr-wizard-label">{t('wizard.peer.advancedGateway')}</span>
-          <input
-            id="zr-wizard-peer-adv-gateway"
-            className="zr-wizard-input"
-            autoComplete="off"
-            autoCorrect="off"
-            autoCapitalize="none"
-            spellCheck={false}
-            disabled={busy}
-            placeholder={t('wizard.peer.advancedGatewayPlaceholder')}
-            value={address}
-            onChange={(event) => onChange({ mode: 'advanced', gatewayAddress: event.currentTarget.value, networkId, joinKey })}
-          />
-          <span className="zr-wizard-hint">{t('wizard.peer.advancedGatewayHint')}</span>
-        </label>
-        <div className="zr-wizard-fieldGrid2">
+  return <WizardCard
+    title={t('wizard.peer.advancedModalTitle')}
+    copyText={null}
+    copyLabel={t('wizard.card.copy')}
+    copiedLabel={t('wizard.card.copied')}
+    closeLabel={t('wizard.peer.pairing.close')}
+    onClose={() => { if (!busy) onClose() }}
+    primaryAction={(
+      <button
+        type="button"
+        className="zr-wizard-btn zr-wizard-btnPrimary"
+        disabled={submitDisabled}
+        onClick={onSubmit}
+      >
+        {busy ? t('wizard.peer.joining') : tab === 'gateway' ? t('wizard.peer.requestJoin') : t('wizard.peer.join')}
+      </button>
+    )}
+  >
+    <div className="zr-wizard-cardTabs" role="tablist">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={tab === 'advanced'}
+        className="zr-wizard-cardTab"
+        data-selected={tab === 'advanced'}
+        disabled={busy}
+        onClick={() => {
+          if (tab === 'advanced') return
+          onChange({ mode: 'advanced', gatewayAddress: '', networkId: '', joinKey: '' })
+        }}
+      >
+        {t('wizard.peer.advancedTabManual')}
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={tab === 'gateway'}
+        className="zr-wizard-cardTab"
+        data-selected={tab === 'gateway'}
+        disabled={busy}
+        onClick={() => {
+          if (tab === 'gateway') return
+          onChange({ mode: 'gateway' })
+        }}
+      >
+        {t('wizard.peer.advancedTabGateway')}
+      </button>
+    </div>
+    <div className="zr-wizard-formStack">
+      {tab === 'advanced' ? (
+        <>
           <label className="zr-wizard-field">
-            <span className="zr-wizard-label">{t('wizard.peer.advancedNetworkId')}</span>
+            <span className="zr-wizard-label">{t('wizard.peer.advancedGateway')}</span>
             <input
-              id="zr-wizard-peer-adv-net"
+              id="zr-wizard-peer-adv-gateway"
               className="zr-wizard-input"
               autoComplete="off"
               autoCorrect="off"
               autoCapitalize="none"
               spellCheck={false}
               disabled={busy}
-              placeholder={t('wizard.peer.advancedNetworkIdPlaceholder')}
-              value={networkId}
-              onChange={(event) => onChange({ mode: 'advanced', gatewayAddress: address, networkId: event.currentTarget.value, joinKey })}
+              placeholder={t('wizard.peer.advancedGatewayPlaceholder')}
+              value={address}
+              onChange={(event) => onChange({ mode: 'advanced', gatewayAddress: event.currentTarget.value, networkId, joinKey })}
             />
+            <span className="zr-wizard-hint">{t('wizard.peer.advancedGatewayHint')}</span>
           </label>
-          <label className="zr-wizard-field">
-            <span className="zr-wizard-label">{t('wizard.peer.advancedJoinKey')}</span>
+          <div className="zr-wizard-fieldGrid2">
+            <label className="zr-wizard-field">
+              <span className="zr-wizard-label">{t('wizard.peer.advancedNetworkId')}</span>
+              <input
+                id="zr-wizard-peer-adv-net"
+                className="zr-wizard-input"
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                disabled={busy}
+                placeholder={t('wizard.peer.advancedNetworkIdPlaceholder')}
+                value={networkId}
+                onChange={(event) => onChange({ mode: 'advanced', gatewayAddress: address, networkId: event.currentTarget.value, joinKey })}
+              />
+            </label>
+            <label className="zr-wizard-field">
+              <span className="zr-wizard-label">{t('wizard.peer.advancedJoinKey')}</span>
+              <input
+                id="zr-wizard-peer-adv-key"
+                className="zr-wizard-input"
+                type="password"
+                autoComplete="off"
+                disabled={busy}
+                value={joinKey}
+                onChange={(event) => onChange({ mode: 'advanced', gatewayAddress: address, networkId, joinKey: event.currentTarget.value })}
+              />
+            </label>
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="zr-wizard-field">
+            <label className="zr-wizard-label" htmlFor="zr-wizard-peer-gateway">{t('wizard.peer.gatewayUrl')}</label>
             <input
-              id="zr-wizard-peer-adv-key"
+              id="zr-wizard-peer-gateway"
               className="zr-wizard-input"
-              type="password"
+              type="text"
               autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              placeholder={t('wizard.peer.gatewayUrlPlaceholder')}
+              value={gatewayUrl}
               disabled={busy}
-              value={joinKey}
-              onChange={(event) => onChange({ mode: 'advanced', gatewayAddress: address, networkId, joinKey: event.currentTarget.value })}
+              onChange={(event) => onGatewayUrlChange(event.target.value)}
             />
-          </label>
-        </div>
-      </div>
-    )}
-    <label className="zr-wizard-field">
-      <span className="zr-wizard-label">{t('wizard.hostName')}</span>
-      <input
-        id="zr-wizard-peer-host-name"
-        className="zr-wizard-input"
-        maxLength={40}
-        disabled={busy}
-        placeholder={t('wizard.hostNamePlaceholder')}
-        value={hostName}
-        onChange={(event) => onHostNameChange(event.currentTarget.value)}
-      />
-    </label>
-    <div className="zr-wizard-inlineLinks" style={{ justifyContent: 'space-between' }}>
-      <button type="button" className="zr-wizard-linkBtn" data-zen-remote="peer-advanced" disabled={busy} onClick={toggleManual}>
-        {manualOpen ? t('wizard.peer.switchToInviteUri') : t('wizard.peer.manualFieldsToggle')}
-      </button>
-      <button type="button" className="zr-wizard-linkBtn" disabled={busy} onClick={onSwitchGateway}>
-        {t('wizard.peer.switchToGatewayLogin')}
-      </button>
+            <p className="zr-wizard-hint">{t('wizard.peer.gatewayUrlHint')}</p>
+          </div>
+          <div className="zr-wizard-field">
+            <label className="zr-wizard-label" htmlFor="zr-wizard-peer-gw-email">{t('wizard.peer.gatewayEmail')}</label>
+            <input
+              id="zr-wizard-peer-gw-email"
+              className="zr-wizard-input"
+              type="email"
+              autoComplete="username"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              placeholder={t('wizard.peer.gatewayEmailPlaceholder')}
+              value={gatewayEmail}
+              disabled={busy}
+              onChange={(event) => onGatewayEmailChange(event.target.value)}
+            />
+          </div>
+          {selectionToken === '' ? (
+            <div className="zr-wizard-field">
+              <label className="zr-wizard-label" htmlFor="zr-wizard-peer-gw-password">{t('wizard.peer.gatewayPassword')}</label>
+              <input
+                id="zr-wizard-peer-gw-password"
+                className="zr-wizard-input"
+                type="password"
+                autoComplete="current-password"
+                placeholder={t('wizard.peer.gatewayPasswordPlaceholder')}
+                value={gatewayPassword}
+                disabled={busy}
+                onChange={(event) => onGatewayPasswordChange(event.target.value)}
+              />
+            </div>
+          ) : null}
+          {candidateNetworks.length > 1 ? (
+            <div className="zr-wizard-field">
+              <label className="zr-wizard-label" htmlFor="zr-wizard-peer-network">{t('wizard.peer.selectNetwork')}</label>
+              <select
+                id="zr-wizard-peer-network"
+                className="zr-wizard-select"
+                disabled={busy}
+                value={selectedNetId}
+                onChange={(event) => onSelectedNetIdChange(event.currentTarget.value)}
+              >
+                {candidateNetworks.map((net) => (
+                  <option key={net.id} value={net.id}>
+                    {net.name} ({net.id})
+                  </option>
+                ))}
+              </select>
+              <p className="zr-wizard-hint">{t('wizard.peer.selectNetworkHint')}</p>
+            </div>
+          ) : null}
+        </>
+      )}
+      <label className="zr-wizard-field">
+        <span className="zr-wizard-label">{t('wizard.hostName')}</span>
+        <input
+          id="zr-wizard-peer-host-name"
+          className="zr-wizard-input"
+          maxLength={40}
+          disabled={busy}
+          placeholder={t('wizard.hostNamePlaceholder')}
+          value={hostName}
+          onChange={(event) => onHostNameChange(event.currentTarget.value)}
+        />
+      </label>
+      {error !== null && <p role="alert" className="zr-wizard-notice" data-tone="error">{errorCopy(error)}</p>}
     </div>
-    {error !== null && <p role="alert" className="zr-wizard-notice" data-tone="error">{errorCopy(error)}</p>}
-  </div>
+  </WizardCard>
 }

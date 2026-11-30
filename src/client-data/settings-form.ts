@@ -322,6 +322,7 @@ export interface PeerStatusView {
   networkId: string | undefined
   gatewayOrigin: string | undefined
   relayRoute?: string
+  preferredRelayId?: string | null
   natType?: string
   relayEdgeProbes?: Array<{ relayId: string; rttMs: number | null }>
   maxPeers: number | undefined
@@ -537,6 +538,10 @@ export function derivePeerStatusView(body: unknown): PeerStatusView {
     }
   }
   const relayRoute = asStringSet(safe.relayRoute)
+  const rawPreferred = safe.preferredRelayId
+  const preferredRelayId = rawPreferred === null
+    ? null
+    : (typeof rawPreferred === 'string' && /^[a-z0-9][a-z0-9-]{0,47}$/.test(rawPreferred) ? rawPreferred : undefined)
   const natType = asStringSet(safe.natType)
   const relayEdgeProbes = Array.isArray(safe.relayEdgeProbes) ? safe.relayEdgeProbes.flatMap((value: unknown) => {
     const probe = asRecord(value)
@@ -555,6 +560,7 @@ export function derivePeerStatusView(body: unknown): PeerStatusView {
     networkId: asStringSet(safe.networkId) || undefined,
     gatewayOrigin: asStringSet(safe.gatewayOrigin) || undefined,
     ...(relayRoute !== '' ? { relayRoute } : {}),
+    ...(preferredRelayId !== undefined ? { preferredRelayId } : {}),
     ...(natType !== '' ? { natType } : {}),
     ...(relayEdgeProbes !== undefined ? { relayEdgeProbes } : {}),
     maxPeers,

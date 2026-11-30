@@ -101,7 +101,8 @@ import {
 import { NS } from '../locales.ts'
 import { copyTextToClipboard } from '../clipboard.ts'
 import { OFFICIAL_GATEWAY, PeerOAuthPairing, type PeerOAuthActions, type PeerOAuthFooterState } from './PeerOAuthPairing.tsx'
-import { emptyPeerJoin, PeerAdvancedJoin, validatePeerJoin, type PeerJoinConfig } from './PeerAdvancedJoin.tsx'
+import { emptyPeerJoin, PeerAdvancedJoin, PeerAdvancedModal, validatePeerJoin, type PeerJoinConfig } from './PeerAdvancedJoin.tsx'
+import { assembleInviteUri, parseInviteUri } from '../../peer/invite.ts'
 import { PeerSuccess } from './PeerSuccess.tsx'
 import { MigrateCard } from './cards/MigrateCard.tsx'
 import { PortForwardCard } from './cards/PortForwardCard.tsx'
@@ -373,6 +374,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [peerJoin, setPeerJoin] = useState<PeerJoinConfig>(() => emptyPeerJoin('invite'))
   const peerJoinMode = peerJoin.mode
   const [peerSelfHosted, setPeerSelfHosted] = useState(false)
+  const [selfHostedAdvancedOpen, setSelfHostedAdvancedOpen] = useState(false)
   const [peerOAuthGeneration, setPeerOAuthGeneration] = useState(0)
   const [peerStep, setPeerStep] = useState(0)
   const [peerOAuthUi, setPeerOAuthUi] = useState<PeerOAuthFooterState>({ stage: 'input', busy: false, canJoin: false, selectedName: '' })
@@ -570,6 +572,21 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }
 
+  const runPeerSelectRelay = async (relayId: string | null): Promise<void> => {
+    setPeerRetestBusy(true)
+    try {
+      await fetch(CLIENT_PEER_REPROBE_ROUTE, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ preferredRelayId: relayId }),
+      })
+      await loadPeerStatus()
+    } catch {
+    } finally {
+      setPeerRetestBusy(false)
+    }
+  }
+
   const runPeerJoin = async (): Promise<void> => {
     setFormError(null)
     setPeerFail(null)
@@ -608,7 +625,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         networks?: Array<{ id: string; name: string }>
       }
       if (response.ok && body.ok === true) {
-        setPeerJoin(emptyPeerJoin(peerJoinMode))
+        setSelfHostedAdvancedOpen(false)
+        setPeerJoin(emptyPeerJoin('invite'))
         setPeerGatewayPassword('')
         setPeerSelectionToken('')
         setPeerCandidateNetworks([])
@@ -839,7 +857,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }
 
   useEffect(() => {
-    if ((!modalOpen && !devicesModalOpen && !serversModalOpen && !peerDevicesModalOpen) || card !== undefined) return
+    if ((!modalOpen && !devicesModalOpen && !serversModalOpen && !peerDevicesModalOpen) || card !== undefined || selfHostedAdvancedOpen) return
     const onKey = (event: KeyboardEvent): void => {
       if (event.key === 'Escape' && !savingConfig && !clientClaimBusy && !deviceBusy && peerBusyNode === null && !peerCloseLocked) {
         if (renamingDevice !== null) {
@@ -863,7 +881,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
-  }, [modalOpen, devicesModalOpen, serversModalOpen, peerDevicesModalOpen, card, savingConfig, clientClaimBusy, deviceBusy, peerBusyNode, peerCloseLocked, renamingDevice])
+  }, [modalOpen, devicesModalOpen, serversModalOpen, peerDevicesModalOpen, card, selfHostedAdvancedOpen, savingConfig, clientClaimBusy, deviceBusy, peerBusyNode, peerCloseLocked, renamingDevice])
 
   // Seed the entry step AND the configure forms from the FIRST ready
   // wizard status on a host deployment — and on a PEER deployment too
@@ -1473,6 +1491,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         : (t('wizard.peer.pairing.stepVerify'))
     : t(name === 'pick' ? 'wizard.step.pick' : name === 'configure' ? 'wizard.step.configure' : 'wizard.step.verify')
   const currentStepIndex = step !== 'verify' && wizardRole === 'peer' ? peerStep : STEP_ORDER.indexOf(step)
+  const peerWizardComplete = (wizardRole === 'peer' && peerStep === 2 && peerOAuthUi.stage === 'online')
+    || (checkingPeerResult && peerView?.configured === true && peerView.gatewayState === 'authorized')
   const pathName = (value: WizardPath): string => t(
     value === 'caddy'
       ? 'wizard.path.caddy'
@@ -1574,6 +1594,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
   const openWizardAt = (targetStep: WizardStep, options?: { role?: WizardRole; target?: 'web' | 'desktop-client'; keepPeerRole?: boolean }): void => {
     setFormError(null)
+    setSelfHostedAdvancedOpen(false)
     if (targetStep === 'pick') setWizardRole('peer')
     else if (options?.role !== undefined) setWizardRole(options.role)
     if (options?.target !== undefined) setPairTarget(options.target)
@@ -2206,7 +2227,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
             <ol className="zr-wizard-stepper" aria-label={t('wizard.modal.title')}>
               {STEP_ORDER.map((name, index) => {
-                const state = currentStepIndex > index ? 'done' : currentStepIndex === index ? 'current' : 'upcoming'
+                const state = currentStepIndex > index || (index === 2 && peerWizardComplete) ? 'done' : currentStepIndex === index ? 'current' : 'upcoming'
                 return (
                   <li key={name} style={{ display: 'contents' }}>
                     <div className="zr-wizard-stepItem" data-state={state} aria-current={state === 'current' ? 'step' : undefined}>
@@ -2259,6 +2280,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             actionsRef={peerOAuthActionsRef}
                             onStateChange={setPeerOAuthUi}
                             onRetestLive={runPeerReprobe}
+                            onSelectRelay={runPeerSelectRelay}
                             t={t}
                             prepare={async () => { setWizardRole('peer'); await preparePeerRole() }}
                             onStep={setPeerStep}
@@ -2269,6 +2291,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           label={t('wizard.peer.pairing.official')} shortLabel={t('wizard.peer.pairing.officialShort')}
                           onClick={() => {
                             setWizardRole('peer')
+                            setSelfHostedAdvancedOpen(false)
                             setPeerOAuthGeneration((generation) => generation + 1)
                             setPeerSelfHosted(false)
                           }} />}
@@ -2295,145 +2318,35 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                               </button>
                             </div>
                           ) : null}
-                          <div className="zr-wizard-formStack">
-                            {peerJoinMode === 'gateway' ? (
-                              <>
-                                <div className="zr-wizard-field">
-                                  <label className="zr-wizard-label" htmlFor="zr-wizard-peer-gateway">{t('wizard.peer.gatewayUrl')}</label>
-                                  <input
-                                    id="zr-wizard-peer-gateway"
-                                    className="zr-wizard-input"
-                                    type="text"
-                                    autoComplete="off"
-                                    autoCorrect="off"
-                                    autoCapitalize="none"
-                                    spellCheck={false}
-                                    placeholder={t('wizard.peer.gatewayUrlPlaceholder')}
-                                    value={peerGatewayUrl}
-                                    disabled={peerBusy}
-                                    onChange={(event) => {
-                                      setPeerGatewayUrl(event.target.value)
-                                      setPeerSelectionToken('')
-                                      setPeerCandidateNetworks([])
-                                      setPeerSelectedNetId('')
-                                      if (peerFail !== null) setPeerFail(null)
-                                    }}
-                                  />
-                                  <p className="zr-wizard-hint">{t('wizard.peer.gatewayUrlHint')}</p>
-                                </div>
-                                <div className="zr-wizard-field">
-                                  <label className="zr-wizard-label" htmlFor="zr-wizard-peer-gw-email">{t('wizard.peer.gatewayEmail')}</label>
-                                  <input
-                                    id="zr-wizard-peer-gw-email"
-                                    className="zr-wizard-input"
-                                    type="email"
-                                    autoComplete="username"
-                                    autoCorrect="off"
-                                    autoCapitalize="none"
-                                    spellCheck={false}
-                                    placeholder={t('wizard.peer.gatewayEmailPlaceholder')}
-                                    value={peerGatewayEmail}
-                                    disabled={peerBusy}
-                                    onChange={(event) => {
-                                      setPeerGatewayEmail(event.target.value)
-                                      setPeerSelectionToken('')
-                                      setPeerCandidateNetworks([])
-                                      setPeerSelectedNetId('')
-                                      if (peerFail !== null) setPeerFail(null)
-                                    }}
-                                  />
-                                </div>
-                                {peerSelectionToken === '' ? (
-                                  <div className="zr-wizard-field">
-                                    <label className="zr-wizard-label" htmlFor="zr-wizard-peer-gw-password">{t('wizard.peer.gatewayPassword')}</label>
-                                    <input
-                                      id="zr-wizard-peer-gw-password"
-                                      className="zr-wizard-input"
-                                      type="password"
-                                      autoComplete="current-password"
-                                      placeholder={t('wizard.peer.gatewayPasswordPlaceholder')}
-                                      value={peerGatewayPassword}
-                                      disabled={peerBusy}
-                                      onChange={(event) => {
-                                        setPeerGatewayPassword(event.target.value)
-                                        if (peerFail !== null) setPeerFail(null)
-                                      }}
-                                    />
-                                  </div>
-                                ) : null}
-                                {peerCandidateNetworks.length > 1 ? (
-                                  <div className="zr-wizard-field">
-                                    <label className="zr-wizard-label" htmlFor="zr-wizard-peer-network">{t('wizard.peer.selectNetwork')}</label>
-                                    <select
-                                      id="zr-wizard-peer-network"
-                                      className="zr-wizard-select"
-                                      disabled={peerBusy}
-                                      value={peerSelectedNetId}
-                                      onChange={(event) => setPeerSelectedNetId(event.currentTarget.value)}
-                                    >
-                                      {peerCandidateNetworks.map((net) => (
-                                        <option key={net.id} value={net.id}>
-                                          {net.name} ({net.id})
-                                        </option>
-                                      ))}
-                                    </select>
-                                    <p className="zr-wizard-hint">{t('wizard.peer.selectNetworkHint')}</p>
-                                  </div>
-                                ) : null}
-                                <div className="zr-wizard-inlineLinks">
-                                  <button
-                                    type="button"
-                                    className="zr-wizard-linkBtn"
-                                    disabled={peerBusy}
-                                    onClick={() => {
-                                      setPeerJoin(emptyPeerJoin('invite'))
-                                      setPeerFail(null)
-                                    }}
-                                  >
-                                    {t('wizard.peer.switchToInviteUri')}
-                                  </button>
-                                </div>
-                                {peerFail !== null ? (
-                                  <p className="zr-wizard-notice" data-tone="error">{peerJoinFailCopy(peerFail, t)}</p>
-                                ) : null}
-                              </>
-                            ) : (
-                              <PeerAdvancedJoin
-                                t={t}
-                                config={peerJoin}
-                                hostName={hostName}
-                                busy={peerBusy}
-                                error={peerFail}
-                                onChange={(next) => {
-                                  setPeerJoin(next)
-                                  if (peerFail !== null) setPeerFail(null)
-                                }}
-                                onHostNameChange={setHostName}
-                                onSwitchGateway={() => {
-                                  setPeerJoin(emptyPeerJoin('gateway'))
-                                  setPeerFail(null)
-                                }}
-                                errorCopy={(code) => peerJoinFailCopy(code, t)}
-                              />
-                            )}
-                            <div className="zr-wizard-row">
-                              <button
-                                type="button"
-                                className="zr-wizard-btn zr-wizard-btnPrimary"
-                                disabled={
-                                  peerBusy ||
-                                  (peerJoinMode === 'gateway' && (
-                                    peerSelectionToken !== ''
-                                      ? peerSelectedNetId.trim() === ''
-                                      : (peerGatewayUrl.trim() === '' || peerGatewayEmail.trim() === '' || peerGatewayPassword === '')
-                                  ))
-                                }
-                                onClick={() => { void runPeerJoin() }}
-                              >
-                                {peerBusy ? t('wizard.peer.joining') : peerJoinMode === 'gateway' ? t('wizard.peer.requestJoin') : t('wizard.peer.join')}
-                              </button>
-                            </div>
-                          </div>
+                          <PeerAdvancedJoin
+                            t={t}
+                            config={peerJoin}
+                            busy={peerBusy}
+                            error={selfHostedAdvancedOpen ? null : peerFail}
+                            onChange={(next) => {
+                              setPeerJoin(next)
+                              if (peerFail !== null) setPeerFail(null)
+                            }}
+                            onJoin={() => { void runPeerJoin() }}
+                            onOpenAdvanced={() => {
+                              setWizardRole('peer')
+                              setPeerFail(null)
+                              const inviteText = peerJoin.mode === 'invite' ? peerJoin.inviteUri : ''
+                              const parsed = parseInviteUri(inviteText)
+                              if (parsed !== null) {
+                                setPeerJoin({
+                                  mode: 'advanced',
+                                  gatewayAddress: `${parsed.defaultTls ? 'https' : 'http'}://${parsed.rawHost}:${parsed.port}`,
+                                  networkId: parsed.networkId,
+                                  joinKey: parsed.joinKey ?? '',
+                                })
+                              } else if (peerJoin.mode === 'invite') {
+                                setPeerJoin(emptyPeerJoin('advanced'))
+                              }
+                              setSelfHostedAdvancedOpen(true)
+                            }}
+                            errorCopy={(code) => peerJoinFailCopy(code, t)}
+                          />
                         </div>
                         {hasOfficialGateway && <PeerPaneSwitch official={false} active={!showSelfHosted} disabled={peerBusy}
                           label={t('wizard.peer.pairing.selfHostedStrip')} shortLabel={t('wizard.peer.pairing.selfHostedShort')} caption="zr-net"
@@ -2563,9 +2476,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         {t('wizard.peer.pairing.backRoles')}
                       </button>
                       <div className="zr-wizard-row">
-                        {peerOAuthUi.selectedName !== '' && (
-                          <span className="zr-wizard-footerHint">{peerOAuthUi.selectedName}</span>
-                        )}
                         <button
                           type="button"
                           className="zr-wizard-btn zr-wizard-btnPrimary"
@@ -2890,6 +2800,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         }}
                         onDone={() => setModalOpen(false)}
                         onRetest={() => { void runPeerReprobe() }}
+                        onSelectRelay={(relayId) => { void runPeerSelectRelay(relayId) }}
                         retestBusy={peerRetestBusy}
                         hideActions
                       />
@@ -3881,6 +3792,62 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
       {card === 'portforward' ? (
         <PortForwardCard t={t} port={Number(httpsPort.trim()) || 8443} onClose={() => setCard(undefined)} />
+      ) : null}
+
+      {modalOpen && selfHostedAdvancedOpen ? (
+        <PeerAdvancedModal
+          t={t}
+          config={peerJoin}
+          hostName={hostName}
+          gatewayUrl={peerGatewayUrl}
+          gatewayEmail={peerGatewayEmail}
+          gatewayPassword={peerGatewayPassword}
+          selectionToken={peerSelectionToken}
+          candidateNetworks={peerCandidateNetworks}
+          selectedNetId={peerSelectedNetId}
+          busy={peerBusy}
+          error={peerFail}
+          onChange={(next) => {
+            setPeerJoin(next)
+            if (peerFail !== null) setPeerFail(null)
+          }}
+          onHostNameChange={setHostName}
+          onGatewayUrlChange={(value) => {
+            setPeerGatewayUrl(value)
+            setPeerSelectionToken('')
+            setPeerCandidateNetworks([])
+            setPeerSelectedNetId('')
+            if (peerFail !== null) setPeerFail(null)
+          }}
+          onGatewayEmailChange={(value) => {
+            setPeerGatewayEmail(value)
+            setPeerSelectionToken('')
+            setPeerCandidateNetworks([])
+            setPeerSelectedNetId('')
+            if (peerFail !== null) setPeerFail(null)
+          }}
+          onGatewayPasswordChange={(value) => {
+            setPeerGatewayPassword(value)
+            if (peerFail !== null) setPeerFail(null)
+          }}
+          onSelectedNetIdChange={setPeerSelectedNetId}
+          onSubmit={() => { void runPeerJoin() }}
+          onClose={() => {
+            setSelfHostedAdvancedOpen(false)
+            setPeerFail(null)
+            if (peerJoin.mode === 'advanced' && peerJoin.gatewayAddress !== '' && peerJoin.networkId !== '') {
+              const assembled = assembleInviteUri({
+                gatewayAddress: peerJoin.gatewayAddress,
+                networkId: peerJoin.networkId,
+                joinKey: peerJoin.joinKey,
+              })
+              setPeerJoin({ mode: 'invite', inviteUri: assembled.ok ? assembled.inviteUri : '' })
+            } else if (peerJoin.mode !== 'invite') {
+              setPeerJoin(emptyPeerJoin('invite'))
+            }
+          }}
+          errorCopy={(code) => peerJoinFailCopy(code, t)}
+        />
       ) : null}
     </div>
   )

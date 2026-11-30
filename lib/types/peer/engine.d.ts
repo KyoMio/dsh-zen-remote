@@ -60,6 +60,7 @@ export interface PeerEngineStatus {
     directCapSource: 'gateway' | 'default';
     forceRelay: boolean;
     relayRoute: string | null;
+    preferredRelayId?: string | null;
     relayEdgeProbes?: readonly RelayEdgeProbe[];
     peerTuning: PeerTuningConfig;
     versionSync: PeerVersionSyncEvaluation;
@@ -123,7 +124,9 @@ export interface PeerOfflineRecord {
     name: string;
 }
 export interface PeerEngine {
-    joinNetwork(inviteUri: string, joinPermit?: string): Promise<{
+    joinNetwork(inviteUri: string, joinPermit?: string, options?: {
+        preferredRelayId?: string | null;
+    }): Promise<{
         ok: true;
     } | {
         ok: false;
@@ -137,6 +140,7 @@ export interface PeerEngine {
     leaveNetwork(): Promise<PeerEngineLeaveResult>;
     dismissRevokedNotice(): void;
     setNodeDisabled(nodeId: string, disabled: boolean): void;
+    setPreferredRelay?(relayId: string | null): void;
     trustPeer(nodeId: string): boolean;
     announceSelfName(name: string): void;
     reprobePunch(): void;

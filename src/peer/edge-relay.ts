@@ -19,6 +19,7 @@ const RECOVERY_WINDOW_MS = 30_000
 const OVERLAP_MS = 10_000
 const PING_TIMEOUT_MS = 1_500
 const IDLE_SEND_GRACE_MS = 50_000
+const RELAY_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/
 
 async function singleHttpPing(parsed: URL, agent: http.Agent | https.Agent): Promise<number | null> {
   const isHttps = parsed.protocol === 'https:'
@@ -86,7 +87,7 @@ export async function probeEdgePing(origin: string): Promise<number | null> {
 function endpoint(value: unknown): Endpoint | null {
   const row = value as Partial<Endpoint> | null
   if (typeof row?.origin !== 'string' || typeof row.relayId !== 'string' ||
-      !/^[a-z0-9][a-z0-9-]{0,47}$/.test(row.relayId)) return null
+      !RELAY_ID_PATTERN.test(row.relayId)) return null
   try {
     const url = new URL(row.origin)
     const loopback = ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)
@@ -121,6 +122,9 @@ export class PeerEdgeRelay {
   #recoveryUntil = 0
   #receivedCatalog = false
   #observations: RelayEdgeProbe[] = []
+  #preferredRelayId: string | null = null
+  #rescanAfterProbe = false
+  #forceAutoSwitch = false
   #epoch = 0
 
   constructor(private readonly opts: {
@@ -133,9 +137,30 @@ export class PeerEdgeRelay {
   }) {}
 
   get relayId(): string | null { return this.#receiver?.relayId ?? null }
+  get preferredRelayId(): string | null { return this.#preferredRelayId }
   get generation(): number | undefined { return this.#receiver?.generation }
   get stunRoute(): EdgeObservation | null { return this.#receiver }
   get probes(): readonly RelayEdgeProbe[] { return this.#observations }
+
+  /**
+   * Pin a manually chosen relay edge (`relayId`) or restore automatic RTT
+   * selection (`null`), triggering an immediate switch when the catalog is
+   * already loaded.
+   */
+  setPreferredRelay(relayId: string | null): void {
+    if (relayId !== null && !RELAY_ID_PATTERN.test(relayId)) return
+    if (this.#preferredRelayId === relayId) return
+    this.#preferredRelayId = relayId
+    this.#forceAutoSwitch = relayId === null
+    this.#candidate = null
+    this.#currentMissStreak = 0
+    if (!this.#receivedCatalog) return
+    if (this.#probe !== null) {
+      this.#rescanAfterProbe = true
+      return
+    }
+    this.#measure()
+  }
 
   handle(message: Record<string, unknown>): boolean {
     if (message['type'] === 'relay-catalog') {
@@ -354,37 +379,58 @@ export class PeerEdgeRelay {
         relayId, rttMs: samples[index]?.elapsed === undefined ? null : Math.round(samples[index].elapsed),
       }))
       const available = samples.filter((sample) => sample !== null).sort((a, b) => a.elapsed - b.elapsed)
-      const best = available[0]
-      if (best === undefined) {
-        this.#candidate = null
-        return
-      }
       const old = this.#receiver
-      const current = available.find((sample) => sample.relayId === old?.relayId)
-      if (current !== undefined) {
-        this.#currentMissStreak = 0
-        if (best.relayId === current.relayId || current.elapsed - best.elapsed < 20 || best.elapsed > current.elapsed * 0.75) {
+      const preferredId = this.#preferredRelayId
+      const preferredEndpoint = preferredId === null ? undefined : this.#catalog.get(preferredId)
+      let candidates: Endpoint[]
+      if (preferredId !== null && preferredEndpoint !== undefined) {
+        if (old !== null && old.ws.state === 'open' && old.relayId === preferredId) {
+          this.#currentMissStreak = 0
           this.#candidate = null
           return
         }
-        const streak = this.#candidate?.relayId === best.relayId ? this.#candidate.streak + 1 : 1
-        this.#candidate = { relayId: best.relayId, streak }
-        if (streak < 2) return
-      } else if (old !== null && old.ws.state === 'open') {
-        this.#currentMissStreak += 1
-        if (this.#currentMissStreak < 2) {
+        candidates = [preferredEndpoint, ...available.filter((sample) => sample.relayId !== preferredId)]
+      } else {
+        const forceSwitch = this.#forceAutoSwitch
+        this.#forceAutoSwitch = false
+        const best = available[0]
+        if (best === undefined) {
           this.#candidate = null
           return
         }
+        const current = available.find((sample) => sample.relayId === old?.relayId)
+        if (current !== undefined) {
+          this.#currentMissStreak = 0
+          if (best.relayId === current.relayId) {
+            this.#candidate = null
+            return
+          }
+          if (!forceSwitch) {
+            if (current.elapsed - best.elapsed < 20 || best.elapsed > current.elapsed * 0.75) {
+              this.#candidate = null
+              return
+            }
+            const streak = this.#candidate?.relayId === best.relayId ? this.#candidate.streak + 1 : 1
+            this.#candidate = { relayId: best.relayId, streak }
+            if (streak < 2) return
+          }
+        } else if (old !== null && old.ws.state === 'open') {
+          this.#currentMissStreak += 1
+          if (this.#currentMissStreak < 2) {
+            this.#candidate = null
+            return
+          }
+        }
+        candidates = current === undefined || forceSwitch ? available : [best]
       }
-      let selected = best
+      let selected = candidates[0]
       let next = null
-      for (const sample of current === undefined ? available : [best]) {
+      for (const sample of candidates) {
         if (this.#epoch !== epoch) return
         next = await this.#dial(sample, 'receive')
         if (next !== null) { selected = sample; break }
       }
-      if (next === null) {
+      if (next === null || selected === undefined) {
         this.#candidate = null
         return
       }
@@ -401,6 +447,11 @@ export class PeerEdgeRelay {
     })().finally(() => {
       if (this.#probe !== pending) return
       this.#probe = null
+      if (this.#rescanAfterProbe) {
+        this.#rescanAfterProbe = false
+        this.#measure()
+        return
+      }
       this.#scheduleProbe()
     })
     this.#probe = pending
@@ -416,6 +467,8 @@ export class PeerEdgeRelay {
     this.#candidate = null
     this.#currentMissStreak = 0
     this.#probe = null
+    this.#rescanAfterProbe = false
+    this.#forceAutoSwitch = false
     if (this.#timer !== null) clearTimeout(this.#timer)
     this.#timer = null
     this.#probePeriod = 0

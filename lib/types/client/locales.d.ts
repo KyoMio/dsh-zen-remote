@@ -610,6 +610,8 @@ export declare const zh: {
     readonly 'wizard.peer.pairing.measuring': "正在探测…";
     readonly 'wizard.peer.pairing.noMeasurements': "网关未提供可测速边缘。";
     readonly 'wizard.peer.pairing.recommended': "当前推荐边缘";
+    readonly 'wizard.peer.pairing.manualSelected': "已手动指定";
+    readonly 'wizard.peer.pairing.autoSelect': "自动择优";
     readonly 'wizard.peer.pairing.retest': "重新测速";
     readonly 'wizard.peer.pairing.backRoles': "← 返回角色选择";
     readonly 'wizard.peer.pairing.join': "接入所选网络";
@@ -622,7 +624,7 @@ export declare const zh: {
     readonly 'wizard.peer.pairing.natPublic': "公网直连 (Public)";
     readonly 'wizard.peer.pairing.natCone': "锥形 NAT (可打洞)";
     readonly 'wizard.peer.pairing.natSymmetric': "对称 NAT (需中转)";
-    readonly 'wizard.peer.pairing.controlPlane': "控制面";
+    readonly 'wizard.peer.pairing.controlPlane': "网关";
     readonly 'wizard.peer.pairing.connected': "已授权并连接";
     readonly 'wizard.peer.pairing.reconnecting': "正在恢复连接";
     readonly 'wizard.peer.pairing.status': "查看节点状态";
@@ -644,6 +646,11 @@ export declare const zh: {
     readonly 'wizard.peer.pairing.example': "填入示例链接";
     readonly 'wizard.peer.pairing.selfHostedStrip': "切换自建";
     readonly 'wizard.peer.pairing.selfHostedShort': "自建";
+    readonly 'wizard.peer.pairing.close': "关闭";
+    readonly 'wizard.peer.advancedOpenBtn': "高级选项";
+    readonly 'wizard.peer.advancedModalTitle': "自建网关高级入网配置";
+    readonly 'wizard.peer.advancedTabManual': "手动分项填写";
+    readonly 'wizard.peer.advancedTabGateway': "网关账号登录";
     readonly 'wizard.peer.modeGateway': "输入网关地址（账号登录）";
     readonly 'wizard.peer.modeOAuth': "浏览器授权";
     readonly 'wizard.peer.inviteUri': "邀请链接";

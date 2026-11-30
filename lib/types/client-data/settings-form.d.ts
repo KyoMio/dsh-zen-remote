@@ -180,6 +180,7 @@ export interface PeerStatusView {
     networkId: string | undefined;
     gatewayOrigin: string | undefined;
     relayRoute?: string;
+    preferredRelayId?: string | null;
     natType?: string;
     relayEdgeProbes?: Array<{
         relayId: string;

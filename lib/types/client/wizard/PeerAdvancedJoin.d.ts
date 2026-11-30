@@ -15,15 +15,39 @@ export type PeerJoinConfig = {
 };
 export declare function emptyPeerJoin(mode: PeerJoinMode): PeerJoinConfig;
 export declare function validatePeerJoin(config: PeerJoinConfig): AssembleInviteErrorCode | 'invalid-invite' | null;
-/** Inline form for joining a self-hosted gateway via zr-net:// invite link or manual fields. */
-export declare function PeerAdvancedJoin({ t, config, hostName, busy, error, onChange, onHostNameChange, onSwitchGateway, errorCopy }: PropsLocale<typeof NS> & {
+/** Compact inline zr-net:// invite form for the fixed-height self-hosted split pane. */
+export declare function PeerAdvancedJoin({ t, config, busy, error, onChange, onJoin, onOpenAdvanced, errorCopy }: PropsLocale<typeof NS> & {
+    config: PeerJoinConfig;
+    busy: boolean;
+    error: string | null;
+    onChange: (config: PeerJoinConfig) => void;
+    onJoin: () => void;
+    onOpenAdvanced: () => void;
+    errorCopy: (error: string) => string;
+}): import("react").JSX.Element;
+/** Popup WizardCard for manual self-hosted fields and gateway account sign-in. */
+export declare function PeerAdvancedModal({ t, config, hostName, gatewayUrl, gatewayEmail, gatewayPassword, selectionToken, candidateNetworks, selectedNetId, busy, error, onChange, onHostNameChange, onGatewayUrlChange, onGatewayEmailChange, onGatewayPasswordChange, onSelectedNetIdChange, onSubmit, onClose, errorCopy, }: PropsLocale<typeof NS> & {
     config: PeerJoinConfig;
     hostName: string;
+    gatewayUrl: string;
+    gatewayEmail: string;
+    gatewayPassword: string;
+    selectionToken: string;
+    candidateNetworks: readonly {
+        id: string;
+        name: string;
+    }[];
+    selectedNetId: string;
     busy: boolean;
     error: string | null;
     onChange: (config: PeerJoinConfig) => void;
     onHostNameChange: (name: string) => void;
-    onSwitchGateway: () => void;
+    onGatewayUrlChange: (value: string) => void;
+    onGatewayEmailChange: (value: string) => void;
+    onGatewayPasswordChange: (value: string) => void;
+    onSelectedNetIdChange: (value: string) => void;
+    onSubmit: () => void;
+    onClose: () => void;
     errorCopy: (error: string) => string;
 }): import("react").JSX.Element;
 //# sourceMappingURL=PeerAdvancedJoin.d.ts.map

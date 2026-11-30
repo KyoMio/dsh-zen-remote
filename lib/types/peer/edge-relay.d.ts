@@ -29,9 +29,16 @@ export declare class PeerEdgeRelay {
         probeImpl?: (origin: string) => Promise<number | null>;
     });
     get relayId(): string | null;
+    get preferredRelayId(): string | null;
     get generation(): number | undefined;
     get stunRoute(): EdgeObservation | null;
     get probes(): readonly RelayEdgeProbe[];
+    /**
+     * Pin a manually chosen relay edge (`relayId`) or restore automatic RTT
+     * selection (`null`), triggering an immediate switch when the catalog is
+     * already loaded.
+     */
+    setPreferredRelay(relayId: string | null): void;
     handle(message: Record<string, unknown>): boolean;
     removePeer(nodeId: string): void;
     refresh(): void;
