@@ -394,7 +394,7 @@ async function waitPeerOnline(node, peerNodeId, timeoutMs = 8000) {
   return node.relayPool.getByServerId(peerNodeId);
 }
 
-test('PeerEngine routes through its peer’s edge and falls back without remounting the session', { timeout: 15000 }, async (t) => {
+test('PeerEngine routes through its peer’s edge and falls back without remounting the session', { timeout: 25000 }, async (t) => {
   const dir = makeTmpDir('zr-peer-edge-e2e-');
   const config = {
     ...resolveGatewayConfig({
@@ -402,6 +402,7 @@ test('PeerEngine routes through its peer’s edge and falls back without remount
       ZR_GATEWAY_ADMIN_USER: ADMIN_EMAIL,
       ZR_GATEWAY_ADMIN_PASSWORD: ADMIN_PASSWORD,
       ZR_GATEWAY_UDP_ALT_PORT: '0',
+      ZR_GATEWAY_PAIRING_OAUTH: '1',
     }),
     port: 0,
   };
@@ -432,6 +433,7 @@ test('PeerEngine routes through its peer’s edge and falls back without remount
     relays: [{ relayId: 'edge-a', origin: `http://127.0.0.1:${edgePort}`, credential }],
   }), { mode: 0o600 });
   gw = await startGateway({ ...config, relayAuthorityFile });
+  gw.adminCookie = (await seedSession(gw.store, { email: ADMIN_EMAIL, role: 'admin' })).cookie;
   const settled = [];
   const settle = gw.store.settleRelayBatch.bind(gw.store);
   gw.store.settleRelayBatch = async (batch) => {
@@ -445,20 +447,45 @@ test('PeerEngine routes through its peer’s edge and falls back without remount
   const A = await startNode(t, gw, { name: 'edge-a-device', firewall: true, shared: ['s-edge'] });
   const B = await startNode(t, gw, { name: 'edge-b-device', firewall: true });
   const invite = inviteUri(gw, network.id, network.joinKey);
-  await A.engine.joinNetwork(invite);
+  const pairing = new PairingOAuthClient();
+  t.after(() => pairing.cancel());
+  const { publicKeyHex, deviceName } = A.engine.pairingIdentity();
+  const { authorizationUrl } = await pairing.start({ gateway: gw.base, deviceName, mode: 'browser' });
+  const consent = { flow: 'browser', id: new URL(authorizationUrl).hash.slice(1) };
+  const verified = await api(gw.base, 'POST', '/api/v1/oauth/consent', { cookie: gw.adminCookie, body: consent });
+  assert.equal(verified.status, 200);
+  const allowed = await api(gw.base, 'POST', '/api/v1/oauth/decision', {
+    cookie: gw.adminCookie, body: { ...consent, account_id: verified.json.data.account.id, allow: true },
+  });
+  assert.equal(allowed.status, 200);
+  assert.equal((await fetch(allowed.json.data.redirect_uri)).status, 200);
+  await waitFor(() => pairing.status().state === 'ready', 'owner OAuth token');
+  const { permit } = await pairing.permit(network.id, publicKeyHex);
+  assert.deepEqual(await A.engine.joinNetwork(inviteUri(gw, network.id), permit), { ok: true });
   await B.engine.joinNetwork(invite);
   await edge.refresh();
   await waitFor(() => [A, B].every((node) => node.engine.status().relayRoute === 'edge-a'), 'both devices adopted the edge');
+  const roles = new Map((await gw.store.listMembers(network.id)).map(({ nodeId, deviceRole }) => [nodeId, deviceRole]));
+  assert.equal(roles.get(A.identity.nodeId), 'owner');
+  assert.equal(roles.get(B.identity.nodeId), 'member');
+  const readDirection = (relayId) => gw.store.db.prepare(`
+    SELECT COALESCE(SUM(outbound_bytes), 0) AS outbound, COALESCE(SUM(inbound_bytes), 0) AS inbound
+    FROM relay_batch_directions WHERE relay_id = ? AND network_id = ?`).get(relayId, network.id);
+  const hasBothDirections = (relayId) => {
+    const { outbound, inbound } = readDirection(relayId);
+    return outbound > 0 && inbound > 0;
+  };
   const active = await waitPeerOnline(B, A.identity.nodeId);
   const listed = await active.client.invoke('session', 'list', { request: {} });
   assert.ok(listed.items.some((i) => i.sessionId === 's-edge'));
   await waitFor(async () => {
-    if (settled.some((batch) => batch.relayId === 'edge-a' && batch.dataBytes > 0)) return true;
+    if (settled.some((batch) => batch.relayId === 'edge-a' && batch.dataBytes > 0) && hasBothDirections('edge-a')) return true;
     const next = await active.client.invoke('session', 'list', { request: {} });
     assert.ok(next.items.some((i) => i.sessionId === 's-edge'));
     return false;
   }, 'active requests start using the on-demand edge sender');
   await waitFor(() => settled.some((batch) => batch.relayId === 'edge-a' && batch.dataBytes > 0), 'edge forwarded and reported DATA');
+  await waitFor(() => hasBothDirections('edge-a'), 'owner and invited device directions in edge ledger');
   await edge.close();
   edge = undefined;
   await waitFor(() => [A, B].every((node) => node.engine.status().relayRoute === null), 'both devices reverted to primary');
@@ -466,6 +493,7 @@ test('PeerEngine routes through its peer’s edge and falls back without remount
   assert.ok(after.items.some((i) => i.sessionId === 's-edge'));
   assert.equal(B.relayPool.getByServerId(A.identity.nodeId).client, active.client);
   await waitFor(() => settled.some((batch) => batch.relayId === 'primary' && batch.dataBytes > 0), 'primary forwarded and reported DATA');
+  await waitFor(() => hasBothDirections('primary'), 'owner and invited device directions in primary ledger');
 });
 
 describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server)', () => {
@@ -598,6 +626,7 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
         assert.equal(approve.status, 200);
       }
       await waitFor(() => node.engine.status().gatewayState === 'authorized', 'pairing handshake');
+      assert.equal((await gw.store.listMembers(network.id)).find(({ nodeId }) => nodeId === node.identity.nodeId)?.deviceRole, 'owner');
       await client.cancel();
       assert.equal(node.engine.status().gatewayState, 'authorized');
       assert.equal(readPeerNetwork(node.stateFile).everAdmitted, true);

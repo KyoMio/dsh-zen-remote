@@ -11,6 +11,8 @@ It performs four core jobs:
 - **NAT hole-punch coordination**: dual UDP ports (primary + secondary) perform STUN-style reflection and NAT hole-punch coordination so peers establish direct connections whenever possible; only unpunchable traffic falls back to the relay.
 - **End-to-end encrypted relay**: session payloads are encrypted between peers (ephemeral X25519 + AES-256-GCM). Relayed DATA frames have a 28-byte cleartext routing header and an encrypted payload. The handshake exposes public keys and node/network identifiers; the control plane sees membership, relay assignment, and connection metadata. Neither the gateway nor relay edges hold session keys or can read session content.
 
+Relay accounting classifies a device joined with a public-key-bound OAuth permit from the network owner as outbound, including on a network the owner creates during pairing. Devices joined through an invitation, a join key, or manual approval without an owner permit are inbound. The primary and edges use the same classification. Older membership records without a device role keep the previous direction on automatic reconnect.
+
 ---
 
 ## Quick Deploy (Docker, Recommended)

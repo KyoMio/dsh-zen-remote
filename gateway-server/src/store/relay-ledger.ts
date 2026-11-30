@@ -61,6 +61,12 @@ export const RELAY_LEDGER_SCHEMA = [
   )`,
   `CREATE INDEX IF NOT EXISTS relay_batch_directions_day ON relay_batch_directions (day)`,
   `CREATE INDEX IF NOT EXISTS relay_batch_directions_month ON relay_batch_directions (year_month)`,
+  `UPDATE relay_batch_directions SET owner_id = NULL, network_id = NULL
+   WHERE (owner_id IS NOT NULL OR network_id IS NOT NULL) AND EXISTS (
+     SELECT 1 FROM relay_deleted_batches b
+      WHERE b.relay_id = relay_batch_directions.relay_id
+        AND b.boot_id = relay_batch_directions.boot_id
+        AND b.sequence_no = relay_batch_directions.sequence_no)`,
 ] as const;
 
 export const SELECT_RELAY_BATCH = `SELECT b.*, d.outbound_bytes, d.inbound_bytes
@@ -87,6 +93,7 @@ export const ARCHIVE_RELAY_BATCHES = `INSERT INTO relay_deleted_batches
   (relay_id, boot_id, sequence_no, lease_id, data_bytes, control_bytes, final_batch)
   SELECT b.relay_id, b.boot_id, b.sequence_no, b.lease_id, b.data_bytes, b.control_bytes, b.final_batch
   FROM relay_usage_batches b JOIN relay_byte_leases l ON l.lease_id = b.lease_id WHERE l.owner_id = $1`;
+export const UNLINK_RELAY_DIRECTIONS = `UPDATE relay_batch_directions SET owner_id = NULL, network_id = NULL WHERE owner_id = $1`;
 
 export function checkLeaseRequest(input: RelayLeaseRequest): void {
   if (!ID.test(input.leaseId) || !ID.test(input.networkId) || !ID.test(input.relayId) ||

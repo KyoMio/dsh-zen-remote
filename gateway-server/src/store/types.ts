@@ -460,6 +460,7 @@ export interface MemberRecord {
   note: string | null;
   status: MemberStatus;
   publicKeyHex: string;
+  deviceRole: 'owner' | 'member' | null;
   /** 仅 mismatch 状态暂存待裁决的新公钥，其余状态为 null */
   candidatePublicKeyHex: string | null;
   lastIp: string | null;
@@ -498,6 +499,7 @@ export interface JoinAttemptInput {
   /** 挑战验签通过后，调用方比对 join key 的结果（HTTP 层职责，store 不碰明文口令） */
   joinKeyMatched: boolean;
   verifiedJoinKeyEnc?: string;
+  /** Account from a verified OAuth permit bound to this network and device key. */
   pairingOwnerId?: string;
   /**
    * 节点端声明为已入网后的自动重连（`reconnect: true`）。当成员行缺失或为

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { TENANT_HASH } from './fixtures.mjs';
 
-export async function exerciseRelayLedger(store, readDirections) {
+export async function exerciseRelayLedger(store, readDirections, migrateArchivedDirection) {
   const id = randomUUID();
   const group = await store.createUserGroup({
     code: `cap${id.slice(0, 8)}`, name: 'Relay ledger test',
@@ -47,8 +47,10 @@ export async function exerciseRelayLedger(store, readDirections) {
     await assert.rejects(accept({ ...replayAfterRestart, outboundBytes: 20, inboundBytes: 30 }), { code: 'relay-ledger-conflict' });
     await assert.rejects(accept({ ...batch, outboundBytes: 200, inboundBytes: 0 }), { code: 'relay-ledger-conflict' });
     await assert.rejects(accept({ ...batch, sequence: 3, outboundBytes: 216, inboundBytes: 0 }), { code: 'relay-ledger-conflict' });
-    const directions = await readDirections(id);
-    assert.deepEqual(directions.map((row) => ({ ...row, outbound_bytes: Number(row.outbound_bytes), inbound_bytes: Number(row.inbound_bytes) })), [
+    const directions = async () => (await readDirections(id)).map((row) => ({
+      ...row, outbound_bytes: Number(row.outbound_bytes), inbound_bytes: Number(row.inbound_bytes),
+    }));
+    assert.deepEqual(await directions(), [
       { owner_id: owner.id, network_id: a.id, day: '2030-01-31', year_month: january, outbound_bytes: 30, inbound_bytes: 20 },
     ]);
     await assert.rejects(accept({ ...batch, sequence: 3, dataBytes: 1 }), { code: 'relay-ledger-conflict' });
@@ -64,7 +66,12 @@ export async function exerciseRelayLedger(store, readDirections) {
     const deletedTail = { ...batch, relayId: 'edge-c', leaseId: next.leaseId, dataBytes: 37, final: true, outboundBytes: 0, inboundBytes: 37 };
     const otherBatch = { ...deletedTail, sequence: 2, leaseId: otherLease.leaseId, dataBytes: 73, inboundBytes: 73 };
     await store.deleteUser(owner.id);
+    const unlinked = { owner_id: null, network_id: null, day: '2030-01-31', year_month: january, outbound_bytes: 30, inbound_bytes: 20 };
+    assert.deepEqual(await directions(), [unlinked]);
+    await migrateArchivedDirection(id, owner.id, a.id);
+    assert.deepEqual(await directions(), [unlinked]);
     assert.deepEqual(await accept(replayAfterRestart), replayAfterRestart);
+    await assert.rejects(accept({ ...replayAfterRestart, outboundBytes: 29, inboundBytes: 21 }), { code: 'relay-ledger-conflict' });
     assert.deepEqual(await Promise.all([accept(deletedTail), accept(deletedTail)]), [deletedTail, deletedTail]);
     await assert.rejects(accept({ ...deletedTail, dataBytes: 38 }), { code: 'relay-ledger-conflict' });
     await assert.rejects(accept({ ...otherBatch, sequence: deletedTail.sequence }), { code: 'relay-ledger-conflict' });

@@ -200,6 +200,7 @@ interface ConnState {
   networkId: string;
   nodeId: string;
   ownerId: string;
+  deviceRole: MemberRecord['deviceRole'];
   maxPeers: number;
   /** welcome / network-updated 下发的节点直连 RTT 上限（ms）；与 maxPeers 同一份网络行快照 */
   peerDirectMaxRttMs: number;
@@ -1303,6 +1304,7 @@ export class PeerWsHub {
       networkId,
       nodeId,
       ownerId: network.ownerId,
+      deviceRole: member.deviceRole,
       maxPeers: limits.maxPeers,
       peerDirectMaxRttMs: limits.peerDirectMaxRttMs,
       publicKeyHex,
@@ -1478,7 +1480,7 @@ export class PeerWsHub {
     const meteredQuota =
       quota !== null && !quota.isAdmin && quota.monthlyRelayQuotaBytes !== null ? quota : null;
     let charge: (() => void) | null | undefined;
-    try { charge = this.relayMeter?.reserveFrame(conn.networkId, buf.length, isDataFrame); }
+    try { charge = this.relayMeter?.reserveFrame(conn.networkId, buf.length, isDataFrame, this.relayDirection(conn)); }
     catch { return; }
     if (charge === null && allowDefer) {
       const sourceAdmission = conn.stunAdmission;
@@ -1879,6 +1881,7 @@ export class PeerWsHub {
       const member = members.find((m) => m.nodeId === event.nodeId);
       if (member?.status !== 'authorized') return;
       conn.publicKeyHex = member.publicKeyHex;
+      conn.deviceRole = member.deviceRole;
     } catch {
       this.killConn(conn, 'gateway storage unavailable');
       return;
@@ -1957,6 +1960,7 @@ export class PeerWsHub {
     this.pausedConns.delete(key);
     // 与挂起晋级同款：从库再同步一次公钥，防判定路径变化
     conn.publicKeyHex = member.publicKeyHex;
+    conn.deviceRole = member.deviceRole;
     const limits = this.resolveNetworkLimits(event.networkId, preReadSeq, freshCapacity, {
       maxPeers: conn.maxPeers,
       peerDirectMaxRttMs: conn.peerDirectMaxRttMs,
@@ -2011,6 +2015,8 @@ export class PeerWsHub {
   }
 
   private relayDirection(conn: ConnState): 'out' | 'in' {
+    if (conn.deviceRole === 'owner') return 'out';
+    if (conn.deviceRole === 'member') return 'in';
     const netOwnerId = this.networkOwnerById.get(conn.networkId) ?? this.ownerQuotaByNetwork.get(conn.networkId)?.ownerId;
     return netOwnerId !== undefined && conn.ownerId === netOwnerId ? 'out' : 'in';
   }

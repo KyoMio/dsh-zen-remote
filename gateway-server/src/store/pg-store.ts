@@ -5,7 +5,7 @@ import { createHash, randomBytes } from 'node:crypto';
 
 import { generatePassword, hashPassword } from '../master-key.js';
 import {
-  ARCHIVE_RELAY_BATCHES, ARCHIVE_RELAY_LEASES, INSERT_RELAY_BATCH_DIRECTIONS, RELAY_LEDGER_SCHEMA, SELECT_RELAY_BATCH,
+  ARCHIVE_RELAY_BATCHES, ARCHIVE_RELAY_LEASES, INSERT_RELAY_BATCH_DIRECTIONS, RELAY_LEDGER_SCHEMA, SELECT_RELAY_BATCH, UNLINK_RELAY_DIRECTIONS,
   balanceForLease, checkLeaseRequest, checkUsageBatch, outstandingAfterBatch, relayBatchDirectionValues,
   readAcknowledgement, readLease, relayLeaseWindow,
 } from './relay-ledger.js';
@@ -116,6 +116,7 @@ const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
     status TEXT NOT NULL CHECK (status IN ('pending','authorized','paused','mismatch','revoked')),
     public_key_hex TEXT NOT NULL,
     candidate_public_key_hex TEXT,
+    device_role TEXT CHECK (device_role IN ('owner', 'member')),
     last_ip TEXT,
     nat_type TEXT NOT NULL DEFAULT 'unknown' CHECK (nat_type IN ('cone','symmetric','public','unknown')),
     cumulative_relay_bytes BIGINT NOT NULL DEFAULT 0,
@@ -123,6 +124,7 @@ const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
     created_at TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (network_id, node_id)
   )`,
+  "ALTER TABLE network_members ADD COLUMN IF NOT EXISTS device_role TEXT CHECK (device_role IN ('owner', 'member'))",
   // GC-2：用户组 / 月度中转流量 / 邮箱 OTP
   `CREATE TABLE IF NOT EXISTS user_groups (
     id TEXT PRIMARY KEY,
@@ -273,6 +275,7 @@ function mapMemberRow(row: Row): MemberRecord {
     note: optText(row.note),
     status: decodeMemberStatus(str(row.status)),
     publicKeyHex: str(row.public_key_hex),
+    deviceRole: row.device_role === 'owner' || row.device_role === 'member' ? row.device_role : null,
     candidatePublicKeyHex: optText(row.candidate_public_key_hex),
     lastIp: optText(row.last_ip),
     natType: str(row.nat_type) as NatType,
@@ -667,6 +670,7 @@ export class PgStore implements GatewayStore {
       await this.assertNotLastActiveAdminOn(tx, found.rows[0] as Row, false);
       await tx(ARCHIVE_RELAY_LEASES, [userId]);
       await tx(ARCHIVE_RELAY_BATCHES, [userId]);
+      await tx(UNLINK_RELAY_DIRECTIONS, [userId]);
       // sessions / networks / network_members / monthly_relay_usage 随外键级联清除
       await tx('DELETE FROM users WHERE id = $1', [userId]);
     });
@@ -1315,7 +1319,13 @@ export class PgStore implements GatewayStore {
         // F3：口令匹配但席位满，明确抛错，让上层能把「网络已满」与「口令错误」区分开
         throw new StoreError('limit-reached', `network ${input.networkId} is at max peers (${effectiveMax})`);
       }
-      if (decision === 'keep' && existingRow !== null) return mapMemberRow(existingRow);
+      const deviceRole = pairing ? 'owner' : 'member';
+      if (decision === 'keep' && existingRow !== null) {
+        if (!pairing || existingRow.device_role === deviceRole) return mapMemberRow(existingRow);
+        const updated = await tx('UPDATE network_members SET device_role = $3 WHERE network_id = $1 AND node_id = $2 RETURNING *',
+          [input.networkId, input.nodeId, deviceRole]);
+        return mapMemberRow(updated.rows[0] as Row);
+      }
       if (decision === 'authorize' && !pairing) {
         await tx('UPDATE networks SET join_key_uses = join_key_uses + 1 WHERE id = $1', [input.networkId]);
       }
@@ -1332,14 +1342,14 @@ export class PgStore implements GatewayStore {
         if (existingRow !== null) {
           // revoked 复活或离线退网后在 manual 模式显式重加：换上来的公钥生效、清候选并刷新 created_at 标定新加入纪元
           const updated = await tx(
-            'UPDATE network_members SET status = $3, public_key_hex = $4, candidate_public_key_hex = NULL, created_at = $5 WHERE network_id = $1 AND node_id = $2 RETURNING *',
-            [input.networkId, input.nodeId, nextStatus, input.publicKeyHex, new Date()],
+            'UPDATE network_members SET status = $3, public_key_hex = $4, candidate_public_key_hex = NULL, created_at = $5, device_role = $6 WHERE network_id = $1 AND node_id = $2 RETURNING *',
+            [input.networkId, input.nodeId, nextStatus, input.publicKeyHex, new Date(), deviceRole],
           );
           return mapMemberRow(updated.rows[0] as Row);
         }
         const inserted = await tx(
-          'INSERT INTO network_members (network_id, node_id, name, note, status, public_key_hex, candidate_public_key_hex, nat_type, created_at) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8) RETURNING *',
-          [input.networkId, input.nodeId, input.name ?? null, input.note ?? null, nextStatus, input.publicKeyHex, 'unknown', new Date()],
+          'INSERT INTO network_members (network_id, node_id, name, note, status, public_key_hex, candidate_public_key_hex, nat_type, created_at, device_role) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9) RETURNING *',
+          [input.networkId, input.nodeId, input.name ?? null, input.note ?? null, nextStatus, input.publicKeyHex, 'unknown', new Date(), deviceRole],
         );
         return mapMemberRow(inserted.rows[0] as Row);
       }
@@ -1391,8 +1401,8 @@ export class PgStore implements GatewayStore {
       }
       const nextPublicKey = outcome.promoteCandidate === true ? (candidateHex as string) : str(row.public_key_hex);
       const updated = await tx(
-        'UPDATE network_members SET status = $3, public_key_hex = $4, candidate_public_key_hex = $5 WHERE network_id = $1 AND node_id = $2 RETURNING *',
-        [networkId, nodeId, outcome.next, nextPublicKey, null],
+        'UPDATE network_members SET status = $3, public_key_hex = $4, candidate_public_key_hex = NULL, device_role = $5 WHERE network_id = $1 AND node_id = $2 RETURNING *',
+        [networkId, nodeId, outcome.next, nextPublicKey, outcome.promoteCandidate === true ? 'member' : row.device_role],
       );
       return mapMemberRow(updated.rows[0] as Row);
     });
