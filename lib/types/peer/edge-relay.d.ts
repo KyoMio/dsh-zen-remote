@@ -7,6 +7,12 @@ export type RelayEdgeProbe = {
     relayId: string;
     rttMs: number | null;
 };
+/**
+ * Measure edge RTT directly over node:http/https (bypassing HTTP_PROXY/HTTPS_PROXY).
+ * Runs two sequential pings on a dedicated keep-alive socket and returns the second
+ * sample when available so cold-start TCP/TLS handshake latency does not skew selection.
+ */
+export declare function probeEdgePing(origin: string): Promise<number | null>;
 export declare class PeerEdgeRelay {
     #private;
     private readonly opts;
@@ -20,6 +26,7 @@ export declare class PeerEdgeRelay {
         receive: (bytes: Buffer) => void;
         routeChanged: (nodeId: string) => void;
         receiveRouteChanged: (edge: EdgeObservation | null) => void;
+        probeImpl?: (origin: string) => Promise<number | null>;
     });
     get relayId(): string | null;
     get generation(): number | undefined;

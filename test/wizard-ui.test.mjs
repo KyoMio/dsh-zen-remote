@@ -51,18 +51,21 @@ import { en, zh } from '../src/client/locales.ts'
 import { registerGatewayWizard, WIZARD_BUNDLE_KEY } from '../src/client/wizard/register-wizard.ts'
 import { WIZARD_CSS } from '../src/client/wizard/wizard-css.ts'
 
-test('browser pairing offers the supported headless command with a placeholder gateway', () => {
+test('official Step 1 renders dynamic OFFICIAL_GATEWAY OAuth links without hardcoded host literals', () => {
   const pairing = readFileSync(new URL('../src/client/wizard/PeerOAuthPairing.tsx', import.meta.url), 'utf8')
-  assert.match(pairing, /<summary>\{t\('wizard\.peer\.pairing\.cliTitle'\)\}/)
+  assert.match(pairing, /OFFICIAL_GATEWAY \+ '\/signin\?mode=signup'/)
+  assert.match(pairing, /OFFICIAL_GATEWAY \+ '\/signin\?mode=reset'/)
+  assert.match(pairing, /wizard\.peer\.pairing\.device/)
+  assert.doesNotMatch(pairing, /gateway\.example/)
+  assert.doesNotMatch(pairing, /zen-remote\.com/)
   assert.match(en['wizard.peer.pairing.cliTitle'], /Use a device code/)
   assert.match(zh['wizard.peer.pairing.cliTitle'], /设备码/)
-  assert.match(pairing, /<code[^>]*>npx dsh-zen-remote peer join https:\/\/gateway\.example --oauth-device<\/code>/)
 })
 
-test('the Device Code command wraps as a block instead of a flex input', () => {
+test('the Device Code block uses zr-wizard-code with copy action inside wizard-modal', () => {
   const pairing = readFileSync(new URL('../src/client/wizard/PeerOAuthPairing.tsx', import.meta.url), 'utf8')
-  assert.match(pairing, /<code className="zr-wizard-input zr-wizard-deviceCommand">/)
-  assert.match(WIZARD_CSS, /code\.zr-wizard-deviceCommand\s*\{[^}]*display:\s*block !important;[^}]*white-space:\s*normal;/)
+  assert.match(pairing, /<code className="zr-wizard-code">\{userCode\}<\/code>/)
+  assert.match(WIZARD_CSS, /\[data-zen-remote="wizard-modal"\] \.zr-wizard-code\s*\{/)
 })
 
 test('OAuth pairing uses the injected gateway and exposes network edits and edge measurements', () => {
@@ -72,6 +75,7 @@ test('OAuth pairing uses the injected gateway and exposes network edits and edge
   assert.match(pairing, /'rename', \{ networkId: network\.id, name: rename\.trim\(\) \}/)
   const success = readFileSync(new URL('../src/client/wizard/PeerSuccess.tsx', import.meta.url), 'utf8')
   assert.match(success, /values\.map\(\(\{ relayId, rttMs \}\)/)
+  assert.match(success, /<RelayProbeChips t=\{t\} values=\{status\.relayEdgeProbes\} recommended=\{status\.relayRoute\} \/>/)
   assert.match(pairing, /const OFFICIAL_GATEWAY = typeof __zrOfficialPairingOrigin === 'string' \? __zrOfficialPairingOrigin : ''/)
   assert.match(pairing, /'start', \{ mode \}/)
   assert.doesNotMatch(pairing, /gatewayField|zr-pairing-gateway|onGatewayChange/)
@@ -87,6 +91,7 @@ test('only an injected build shows the official pane, and inactive slide layers 
   assert.match(wizard, /const hasOfficialGateway = OFFICIAL_GATEWAY !== ''/)
   assert.match(wizard, /const showSelfHosted = !hasOfficialGateway \|\| peerSelfHosted/)
   assert.match(wizard, /data-focused=\{!hasOfficialGateway \|\| peerStep > 0\}/)
+  assert.match(wizard, /data-selected=\{wizardRole === 'peer'\}/)
   assert.match(wizard, /\{hasOfficialGateway && <div className="zr-wizard-peerPane" data-side="official">/)
   assert.match(wizard, /element\.inert = !active/)
   assert.match(wizard, /setPeerLayerActive\(element, active\)/)
@@ -100,17 +105,15 @@ test('only an injected build shows the official pane, and inactive slide layers 
 test('the rejoin and self-hosted result back actions return to peer configuration', () => {
   const wizard = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')
   assert.match(wizard, /setPeerFail\(null\)\s+openWizardAt\('pick', \{ role: 'peer' \}\)[\s\S]{0,100}wizard\.peer\.rejoin/)
-  assert.match(wizard, /backLabel=\{t\(peerJoinMode === 'gateway' \? 'wizard\.peer\.pairing\.backSelfHosted' : 'wizard\.peer\.pairing\.backInvite'\)\}\s+onBack=\{\(\) => \{\s+setStep\('pick'\)\s+if \(peerJoinMode !== 'gateway'\) setPeerAdvancedOpen\(true\)/)
+  assert.match(wizard, /backLabel=\{t\(peerJoinMode === 'gateway' \? 'wizard\.peer\.pairing\.backSelfHosted' : 'wizard\.peer\.pairing\.backInvite'\)\}\s+onBack=\{\(\) => \{\s+setStep\('pick'\)\s+setPeerSelfHosted\(true\)/)
 })
 
-test('the split scrolls internally and advanced join settings commit only on valid form submit', () => {
-  const dialog = readFileSync(new URL('../src/client/wizard/PeerAdvancedJoin.tsx', import.meta.url), 'utf8')
-  assert.match(WIZARD_CSS, /\.zr-wizard-peerSplit\[data-focused="false"\] \.zr-wizard-peerFull \{[^}]*position: relative;[^}]*max-block-size: min\(60dvh, 34rem\);[^}]*overflow-y: auto;/)
-  assert.match(dialog, /element\.showModal\(\)/)
-  assert.match(dialog, /onCancel=\{\(event\) => \{ event\.preventDefault\(\); onClose\(\)/)
-  assert.match(dialog, /event\.key !== 'Tab'/)
-  assert.match(dialog, /const code = validatePeerJoin\(draft\)\s+setFailure\(code\)\s+if \(code === null\) onSave\(draft, name\.trim\(\)\)/)
-  assert.match(dialog, /<p role="alert"/)
+test('active split pane sizes naturally and inline self-hosted join uses plain textarea without nested dialog', () => {
+  const panel = readFileSync(new URL('../src/client/wizard/PeerAdvancedJoin.tsx', import.meta.url), 'utf8')
+  assert.match(WIZARD_CSS, /\.zr-wizard-peerFull\[data-active="true"\]\s*\{[^}]*position:\s*relative;/)
+  assert.doesNotMatch(panel, /showModal\(|<dialog/)
+  assert.match(panel, /<textarea[\s\S]*id="zr-wizard-peer-invite"/)
+  assert.match(panel, /<p role="alert"/)
 })
 
 test('the self-hosted result uses the shared success view only after authorization, while OAuth can return to selection', () => {

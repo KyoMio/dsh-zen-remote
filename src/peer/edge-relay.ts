@@ -1,4 +1,6 @@
 import { randomBytes } from 'node:crypto'
+import http from 'node:http'
+import https from 'node:https'
 import { signRelayEdgeProof } from './crypto.js'
 import { decodeFrameHeader, PeerFrameType } from './wire.js'
 import { WsClient } from './ws-client.js'
@@ -10,10 +12,76 @@ type Dialed = { ws: WsClient; generation: number; stun: unknown }
 type EdgeObservation = { origin: string; generation: number; stun: unknown }
 type ReceiveLink = Dialed & Endpoint
 export type RelayEdgeProbe = { relayId: string; rttMs: number | null }
-const FAST_PROBE_MS = 1500
+
+const CONFIRM_PROBE_MS = 3_000
 const IDLE_PROBE_MS = 5 * 60_000
-const ACTIVE_PROBE_WINDOW_MS = 30_000
+const RECOVERY_WINDOW_MS = 30_000
 const OVERLAP_MS = 10_000
+const PING_TIMEOUT_MS = 1_500
+const IDLE_SEND_GRACE_MS = 50_000
+
+async function singleHttpPing(parsed: URL, agent: http.Agent | https.Agent): Promise<number | null> {
+  const isHttps = parsed.protocol === 'https:'
+  const port = parsed.port !== '' ? Number(parsed.port) : isHttps ? 443 : 80
+  const start = performance.now()
+  return await new Promise<number | null>((resolve) => {
+    let settled = false
+    const done = (value: number | null): void => {
+      if (settled) return
+      settled = true
+      resolve(value)
+    }
+    const req = (isHttps ? https : http).request({
+      host: parsed.hostname,
+      port,
+      path: '/edge/v1/ping',
+      method: 'GET',
+      agent,
+      timeout: PING_TIMEOUT_MS,
+      ...(isHttps ? { rejectUnauthorized: true } : {}),
+    }, (res) => {
+      res.resume()
+      const status = res.statusCode ?? 0
+      if (status === 204 || (status >= 200 && status < 300)) {
+        done(Math.max(0, performance.now() - start))
+      } else {
+        done(null)
+      }
+    })
+    req.on('timeout', () => {
+      req.destroy()
+      done(null)
+    })
+    req.on('error', () => done(null))
+    req.end()
+  })
+}
+
+/**
+ * Measure edge RTT directly over node:http/https (bypassing HTTP_PROXY/HTTPS_PROXY).
+ * Runs two sequential pings on a dedicated keep-alive socket and returns the second
+ * sample when available so cold-start TCP/TLS handshake latency does not skew selection.
+ */
+export async function probeEdgePing(origin: string): Promise<number | null> {
+  let parsed: URL
+  try {
+    parsed = new URL(origin)
+  } catch {
+    return null
+  }
+  const isHttps = parsed.protocol === 'https:'
+  const agent = isHttps
+    ? new https.Agent({ keepAlive: true, maxSockets: 2 })
+    : new http.Agent({ keepAlive: true, maxSockets: 2 })
+  try {
+    const first = await singleHttpPing(parsed, agent)
+    if (first === null) return null
+    const second = await singleHttpPing(parsed, agent)
+    return second ?? first
+  } finally {
+    agent.destroy()
+  }
+}
 
 function endpoint(value: unknown): Endpoint | null {
   const row = value as Partial<Endpoint> | null
@@ -38,6 +106,7 @@ function residence(value: unknown): Residence | null {
 export class PeerEdgeRelay {
   readonly #tickets = new Map<string, TicketWaiter>()
   readonly #senders = new Map<string, WsClient>()
+  readonly #lastSendAt = new Map<string, number>()
   readonly #dialing = new Map<string, Promise<WsClient | null>>()
   readonly #retiring = new Map<WsClient, ReturnType<typeof setTimeout>>()
   readonly #routes = new Map<string, Residence>()
@@ -45,10 +114,10 @@ export class PeerEdgeRelay {
   #catalog = new Map<string, Endpoint>()
   #receiver: ReceiveLink | null = null
   #candidate: { relayId: string; streak: number } | null = null
+  #currentMissStreak = 0
   #probe: Promise<void> | null = null
   #timer: ReturnType<typeof setTimeout> | null = null
   #probePeriod = 0
-  #fastUntil = 0
   #recoveryUntil = 0
   #receivedCatalog = false
   #observations: RelayEdgeProbe[] = []
@@ -60,6 +129,7 @@ export class PeerEdgeRelay {
     receive: (bytes: Buffer) => void
     routeChanged: (nodeId: string) => void
     receiveRouteChanged: (edge: EdgeObservation | null) => void
+    probeImpl?: (origin: string) => Promise<number | null>
   }) {}
 
   get relayId(): string | null { return this.#receiver?.relayId ?? null }
@@ -80,7 +150,7 @@ export class PeerEdgeRelay {
         this.#setRoute(route)
       }
       for (const id of this.#routes.keys()) if (!seen.has(id)) this.removePeer(id)
-      if (!this.#receivedCatalog) this.#recoveryUntil = Date.now() + ACTIVE_PROBE_WINDOW_MS
+      if (!this.#receivedCatalog) this.#recoveryUntil = Date.now() + RECOVERY_WINDOW_MS
       this.#receivedCatalog = true
       this.#measure()
       this.#scheduleProbe()
@@ -127,7 +197,8 @@ export class PeerEdgeRelay {
     if (!this.#receivedCatalog) return
     const now = Date.now()
     const recovering = this.#receiver === null && now < this.#recoveryUntil
-    const period = now < this.#fastUntil || recovering || this.#candidate !== null ? FAST_PROBE_MS : IDLE_PROBE_MS
+    const confirming = this.#candidate !== null || (this.#receiver !== null && this.#currentMissStreak === 1)
+    const period = recovering || confirming ? CONFIRM_PROBE_MS : IDLE_PROBE_MS
     if (this.#timer !== null && this.#probePeriod === period) return
     if (this.#timer !== null) clearTimeout(this.#timer)
     this.#probePeriod = period
@@ -139,16 +210,10 @@ export class PeerEdgeRelay {
     this.#timer.unref()
   }
 
-  #activity(): void {
-    this.#fastUntil = Date.now() + ACTIVE_PROBE_WINDOW_MS
-    this.#scheduleProbe()
-  }
-
   trySend(bytes: Uint8Array): boolean {
     if (!this.#receivedCatalog) return false
     const hdr = decodeFrameHeader(bytes)
     if (hdr === null) return false
-    if (hdr.frameType === PeerFrameType.DATA) this.#activity()
     const route = this.#routes.get(hdr.dstNodeId)
     if (route === undefined || route.expiresAt <= Date.now()) return false
     const blocked = this.#blocked.get(hdr.dstNodeId)
@@ -160,6 +225,7 @@ export class PeerEdgeRelay {
     }
     try {
       sender.send(bytes, hdr.frameType !== PeerFrameType.DATA)
+      this.#lastSendAt.set(route.relayId, Date.now())
       return true
     } catch { return false }
   }
@@ -194,11 +260,12 @@ export class PeerEdgeRelay {
         resolve(value)
       }
       ws.on('error', () => {})
-      ws.once('close', () => {
+      ws.once('close', (code) => {
         if (!ready) finish(null)
         if (epoch === this.#epoch && this.#receiver?.ws === ws) {
           this.#receiver = null
-          this.#recoveryUntil = Date.now() + ACTIVE_PROBE_WINDOW_MS
+          this.#currentMissStreak = 0
+          this.#recoveryUntil = Date.now() + RECOVERY_WINDOW_MS
           this.#scheduleProbe()
           this.opts.receiveRouteChanged(null)
           this.refresh()
@@ -206,16 +273,17 @@ export class PeerEdgeRelay {
         }
         if (this.#senders.get(ep.relayId) === ws) {
           this.#senders.delete(ep.relayId)
-          for (const route of this.#routes.values()) if (route.relayId === ep.relayId) this.#miss(route)
+          const lastSend = this.#lastSendAt.get(ep.relayId) ?? 0
+          const idleClose = code === 1000 || (code === 1008 && Date.now() - lastSend >= IDLE_SEND_GRACE_MS)
+          if (!idleClose) {
+            for (const route of this.#routes.values()) if (route.relayId === ep.relayId) this.#miss(route)
+          }
         }
       })
       ws.on('message', (data, binary) => {
         if (epoch !== this.#epoch) { ws.close(); return }
         if (binary) {
-          if (role === 'receive') {
-            if (decodeFrameHeader(data)?.frameType === PeerFrameType.DATA) this.#activity()
-            this.opts.receive(data)
-          }
+          if (role === 'receive') this.opts.receive(data)
           return
         }
         try {
@@ -228,7 +296,8 @@ export class PeerEdgeRelay {
             finish({ ws, generation: msg['generation'], stun: msg['stun'] })
           } else if (ready && msg['type'] === 'drain' && ws === this.#receiver?.ws) {
             this.#catalog.delete(ep.relayId)
-            this.#activity()
+            this.#recoveryUntil = Date.now() + RECOVERY_WINDOW_MS
+            this.#scheduleProbe()
             this.refresh()
             this.#measure()
           } else if (ready && msg['type'] === 'relay-miss' && typeof msg['nodeId'] === 'string') {
@@ -261,6 +330,7 @@ export class PeerEdgeRelay {
       if (opened === null) return null
       if (this.#epoch !== epoch || opened.ws.state !== 'open') { opened.ws.close(); return null }
       this.#senders.set(relayId, opened.ws)
+      this.#lastSendAt.set(relayId, Date.now())
       for (const r of this.#routes.values()) if (r.relayId === relayId) this.opts.routeChanged(r.nodeId)
       return opened.ws
     }).finally(() => { if (this.#dialing.get(relayId) === pending) this.#dialing.delete(relayId) })
@@ -272,15 +342,12 @@ export class PeerEdgeRelay {
     if (this.#probe !== null) return
     if (this.#catalog.size === 0) { this.#observations = []; return }
     const epoch = this.#epoch
+    const probeFn = this.opts.probeImpl ?? probeEdgePing
     const pending = (async () => {
       const endpoints = [...this.#catalog.values()]
       const samples = await Promise.all(endpoints.map(async (ep) => {
-        const start = performance.now()
-        try {
-          const response = await fetch(new URL('/edge/v1/ping', ep.origin), { signal: AbortSignal.timeout(1000), redirect: 'error' })
-          const elapsed = performance.now() - start
-          return response.status === 204 ? { ...ep, elapsed } : null
-        } catch { return null }
+        const elapsed = await probeFn(ep.origin).catch(() => null)
+        return elapsed === null ? null : { ...ep, elapsed }
       }))
       if (this.#epoch !== epoch) return
       this.#observations = endpoints.map(({ relayId }, index) => ({
@@ -295,6 +362,7 @@ export class PeerEdgeRelay {
       const old = this.#receiver
       const current = available.find((sample) => sample.relayId === old?.relayId)
       if (current !== undefined) {
+        this.#currentMissStreak = 0
         if (best.relayId === current.relayId || current.elapsed - best.elapsed < 20 || best.elapsed > current.elapsed * 0.75) {
           this.#candidate = null
           return
@@ -302,6 +370,12 @@ export class PeerEdgeRelay {
         const streak = this.#candidate?.relayId === best.relayId ? this.#candidate.streak + 1 : 1
         this.#candidate = { relayId: best.relayId, streak }
         if (streak < 2) return
+      } else if (old !== null && old.ws.state === 'open') {
+        this.#currentMissStreak += 1
+        if (this.#currentMissStreak < 2) {
+          this.#candidate = null
+          return
+        }
       }
       let selected = best
       let next = null
@@ -310,9 +384,13 @@ export class PeerEdgeRelay {
         next = await this.#dial(sample, 'receive')
         if (next !== null) { selected = sample; break }
       }
-      if (next === null) return
+      if (next === null) {
+        this.#candidate = null
+        return
+      }
       if (this.#epoch !== epoch || next.ws.state !== 'open') { next.ws.close(); return }
       this.#receiver = { ...next, relayId: selected.relayId, origin: selected.origin }
+      this.#currentMissStreak = 0
       this.opts.receiveRouteChanged({ origin: selected.origin, generation: next.generation, stun: next.stun })
       this.#candidate = null
       if (old !== null && old.ws.state === 'open') {
@@ -336,17 +414,19 @@ export class PeerEdgeRelay {
     this.#receiver?.ws.close()
     this.#receiver = null
     this.#candidate = null
+    this.#currentMissStreak = 0
     this.#probe = null
     if (this.#timer !== null) clearTimeout(this.#timer)
     this.#timer = null
+    this.#probePeriod = 0
     this.#receivedCatalog = false
     this.#observations = []
-    this.#fastUntil = 0
     this.#recoveryUntil = 0
     this.#routes.clear()
     this.#blocked.clear()
     this.#retiring.clear()
     this.#senders.clear()
+    this.#lastSendAt.clear()
     this.#dialing.clear()
     this.#catalog.clear()
   }

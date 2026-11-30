@@ -100,7 +100,7 @@ import {
 } from '../../client-data/wizard.ts'
 import { NS } from '../locales.ts'
 import { copyTextToClipboard } from '../clipboard.ts'
-import { OFFICIAL_GATEWAY, PeerOAuthPairing } from './PeerOAuthPairing.tsx'
+import { OFFICIAL_GATEWAY, PeerOAuthPairing, type PeerOAuthActions, type PeerOAuthFooterState } from './PeerOAuthPairing.tsx'
 import { emptyPeerJoin, PeerAdvancedJoin, validatePeerJoin, type PeerJoinConfig } from './PeerAdvancedJoin.tsx'
 import { PeerSuccess } from './PeerSuccess.tsx'
 import { MigrateCard } from './cards/MigrateCard.tsx'
@@ -370,11 +370,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [probedRole, setProbedRole] = useState<'host' | 'client' | 'peer' | null>(null)
   const [peerView, setPeerView] = useState<PeerStatusView | undefined>()
   const [peerLoading, setPeerLoading] = useState(false)
-  const [peerJoin, setPeerJoin] = useState<PeerJoinConfig>({ mode: 'gateway' })
+  const [peerJoin, setPeerJoin] = useState<PeerJoinConfig>(() => emptyPeerJoin('invite'))
   const peerJoinMode = peerJoin.mode
   const [peerSelfHosted, setPeerSelfHosted] = useState(false)
   const [peerOAuthGeneration, setPeerOAuthGeneration] = useState(0)
   const [peerStep, setPeerStep] = useState(0)
+  const [peerOAuthUi, setPeerOAuthUi] = useState<PeerOAuthFooterState>({ stage: 'input', busy: false, canJoin: false, selectedName: '' })
+  const peerOAuthActionsRef = useRef<PeerOAuthActions | null>(null)
+  const [peerRetestBusy, setPeerRetestBusy] = useState(false)
   const hasOfficialGateway = OFFICIAL_GATEWAY !== ''
   const showSelfHosted = !hasOfficialGateway || peerSelfHosted
   const [peerGatewayUrl, setPeerGatewayUrl] = useState('')
@@ -382,11 +385,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [peerGatewayPassword, setPeerGatewayPassword] = useState('')
   const [peerSelectionToken, setPeerSelectionToken] = useState('')
   const [peerLeaveNote, setPeerLeaveNote] = useState<string | undefined>()
-  const [peerAdvancedOpen, setPeerAdvancedOpen] = useState(false)
   const [peerCandidateNetworks, setPeerCandidateNetworks] = useState<readonly { id: string; name: string }[]>([])
   const [peerSelectedNetId, setPeerSelectedNetId] = useState('')
   const [peerBusy, setPeerBusy] = useState(false)
   const [peerFail, setPeerFail] = useState<string | null>(null)
+  const peerCloseLocked = peerBusy || peerOAuthUi.busy || peerOAuthUi.stage === 'authorize' || peerOAuthUi.stage === 'joining'
   const [peerNotice, setPeerNotice] = useState<'trustOk' | undefined>()
   const [peerBusyNode, setPeerBusyNode] = useState<string | null>(null)
   const [peerActionFailed, setPeerActionFailed] = useState(false)
@@ -516,8 +519,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     if (modalOpen) return
     setPeerSelfHosted(false)
     setPeerStep(0)
-    setPeerJoin(emptyPeerJoin('gateway'))
-    setPeerAdvancedOpen(false)
+    setPeerJoin(emptyPeerJoin('invite'))
+    setPeerOAuthUi({ stage: 'input', busy: false, canJoin: false, selectedName: '' })
     setPeerGatewayPassword('')
     setPeerSelectionToken('')
     setPeerCandidateNetworks([])
@@ -556,6 +559,17 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }
 
+  const runPeerReprobe = async (): Promise<void> => {
+    setPeerRetestBusy(true)
+    try {
+      await fetch(CLIENT_PEER_REPROBE_ROUTE, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+      await loadPeerStatus()
+    } catch {
+    } finally {
+      setPeerRetestBusy(false)
+    }
+  }
+
   const runPeerJoin = async (): Promise<void> => {
     setFormError(null)
     setPeerFail(null)
@@ -565,7 +579,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     const advancedError = validatePeerJoin(peerJoin)
     if (advancedError !== null) {
       setPeerFail(advancedError)
-      setPeerAdvancedOpen(true)
       return
     }
     if (peerJoinMode === 'gateway' && !usingSelectionStep && rawInput === '') {
@@ -630,11 +643,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           setPeerSelectedNetId('')
         }
         setPeerFail(errCode === 'invalid-invite' && peerJoinMode === 'gateway' ? 'invalid-gateway' : errCode)
-        if (peerJoinMode !== 'gateway') setPeerAdvancedOpen(true)
       }
     } catch {
       setPeerFail('unexpected')
-      if (peerJoinMode !== 'gateway') setPeerAdvancedOpen(true)
     } finally {
       setPeerBusy(false)
     }
@@ -830,7 +841,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   useEffect(() => {
     if ((!modalOpen && !devicesModalOpen && !serversModalOpen && !peerDevicesModalOpen) || card !== undefined) return
     const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape' && !savingConfig && !clientClaimBusy && !deviceBusy && peerBusyNode === null) {
+      if (event.key === 'Escape' && !savingConfig && !clientClaimBusy && !deviceBusy && peerBusyNode === null && !peerCloseLocked) {
         if (renamingDevice !== null) {
           setRenamingDevice(null)
           return
@@ -852,7 +863,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
-  }, [modalOpen, devicesModalOpen, serversModalOpen, peerDevicesModalOpen, card, savingConfig, clientClaimBusy, deviceBusy, peerBusyNode, renamingDevice])
+  }, [modalOpen, devicesModalOpen, serversModalOpen, peerDevicesModalOpen, card, savingConfig, clientClaimBusy, deviceBusy, peerBusyNode, peerCloseLocked, renamingDevice])
 
   // Seed the entry step AND the configure forms from the FIRST ready
   // wizard status on a host deployment — and on a PEER deployment too
@@ -2169,7 +2180,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           data-zen-remote="wizard-modal"
           data-peer-flow={wizardRole === 'peer' || step === 'pick'}
           onClick={() => {
-            if (!savingConfig && !clientClaimBusy) setModalOpen(false)
+            if (!savingConfig && !clientClaimBusy && !peerCloseLocked) setModalOpen(false)
           }}
         >
           <div
@@ -2186,7 +2197,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 type="button"
                 className="zr-wizard-cardCloseIcon"
                 aria-label={t('wizard.card.close')}
-                disabled={savingConfig || clientClaimBusy}
+                disabled={savingConfig || clientClaimBusy || peerCloseLocked}
                 onClick={() => setModalOpen(false)}
               >
                 ×
@@ -2224,219 +2235,224 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
             {step === 'pick' || (step === 'configure' && wizardRole === 'peer') ? (
               <>
                 <div className="zr-wizard-modalBody">
-                  <section className="zr-wizard-peerCard zr-wizard-peerSplitCard">
+                  {peerStep === 0 && (
+                    <>
+                      <p className="zr-wizard-stepIntro">{t('wizard.modal.step1Desc')}</p>
+                      <p className="zr-wizard-sectionTitle">{t('wizard.role.sectionTitle')}</p>
+                    </>
+                  )}
+                  <section
+                    className="zr-wizard-peerCard zr-wizard-peerSplitCard"
+                    data-selected={wizardRole === 'peer'}
+                    onClick={() => {
+                      if (wizardRole !== 'peer') setWizardRole('peer')
+                    }}
+                  >
                     <div className="zr-wizard-peerSplit" data-self-hosted={showSelfHosted} data-focused={!hasOfficialGateway || peerStep > 0}>
                       {hasOfficialGateway && <div className="zr-wizard-peerPane" data-side="official">
                         <div className="zr-wizard-peerFull" data-active={!showSelfHosted} ref={(element) => setPeerLayerActive(element, !showSelfHosted)}>
-                          <h2>{t('wizard.role.peer')}</h2>
-                          {peerStep === 0 && <p>{t('wizard.role.peerDesc')}</p>}
-                          <PeerOAuthPairing key={peerOAuthGeneration} active={!showSelfHosted} t={t}
-                            prepare={async () => { setWizardRole('peer'); await preparePeerRole() }} onStep={setPeerStep} onDone={() => setModalOpen(false)} />
+                          <PeerOAuthPairing
+                            key={peerOAuthGeneration}
+                            active={!showSelfHosted}
+                            selectedRole={wizardRole === 'peer'}
+                            onSelectRole={() => setWizardRole('peer')}
+                            actionsRef={peerOAuthActionsRef}
+                            onStateChange={setPeerOAuthUi}
+                            onRetestLive={runPeerReprobe}
+                            t={t}
+                            prepare={async () => { setWizardRole('peer'); await preparePeerRole() }}
+                            onStep={setPeerStep}
+                            onDone={() => setModalOpen(false)}
+                          />
                         </div>
                         {peerStep === 0 && <PeerPaneSwitch official active={showSelfHosted} disabled={peerBusy}
                           label={t('wizard.peer.pairing.official')} shortLabel={t('wizard.peer.pairing.officialShort')}
                           onClick={() => {
+                            setWizardRole('peer')
                             setPeerOAuthGeneration((generation) => generation + 1)
                             setPeerSelfHosted(false)
                           }} />}
                       </div>}
                       <div className="zr-wizard-peerPane" data-side="self-hosted" hidden={peerStep > 0}>
                         <div className="zr-wizard-peerFull" data-active={showSelfHosted} ref={(element) => setPeerLayerActive(element, showSelfHosted)}>
-                          <h2>{t('wizard.role.peer')}</h2>
-                          <h3>{t('wizard.peer.pairing.selfHosted')}</h3>
-                          <div className="zr-wizard-peerSelfForm">
-                    <>
-                      {peerView?.revokedNotice !== undefined ? (
-                        <div className="zr-wizard-notice zr-wizard-row" data-tone="error" role="alert" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-                          <span>{t('wizard.peer.revokedBanner', { name: peerView.revokedNotice.deviceName })}</span>
-                          <button
-                            type="button"
-                            className="zr-wizard-btn"
-                            disabled={peerLoading}
-                            onClick={() => { void dismissPeerRevoked() }}
-                          >
-                            {t('wizard.peer.dismissRevoked')}
-                          </button>
-                        </div>
-                      ) : null}
-                      <div className="zr-wizard-formStack">
-                        {peerJoinMode === 'gateway' ? (
-                          <>
-                            <div className="zr-wizard-field">
-                              <label className="zr-wizard-label" htmlFor="zr-wizard-peer-gateway">{t('wizard.peer.gatewayUrl')}</label>
-                              <input
-                                id="zr-wizard-peer-gateway"
-                                className="zr-wizard-input"
-                                type="text"
-                                autoComplete="off"
-                                autoCorrect="off"
-                                autoCapitalize="none"
-                                spellCheck={false}
-                                placeholder={t('wizard.peer.gatewayUrlPlaceholder')}
-                                value={peerGatewayUrl}
-                                disabled={peerBusy}
-                                onChange={(event) => {
-                                  setPeerGatewayUrl(event.target.value)
-                                  setPeerSelectionToken('')
-                                  setPeerCandidateNetworks([])
-                                  setPeerSelectedNetId('')
-                                  if (peerFail !== null) setPeerFail(null)
-                                }}
-                              />
-                              <p className="zr-wizard-hint">{t('wizard.peer.gatewayUrlHint')}</p>
+                          <div className="zr-wizard-peerCardHead">
+                            <div className="zr-wizard-peerTitleGroup">
+                              <span className="zr-wizard-pathRadio" data-selected={wizardRole === 'peer'} aria-hidden="true" />
+                              <h2>{t('wizard.role.peer')}</h2>
+                              <span className="zr-wizard-peerBadge">{t('wizard.peer.pairing.selfHostedBadge')}</span>
                             </div>
-                            <div className="zr-wizard-field">
-                              <label className="zr-wizard-label" htmlFor="zr-wizard-peer-gw-email">{t('wizard.peer.gatewayEmail')}</label>
-                              <input
-                                id="zr-wizard-peer-gw-email"
-                                className="zr-wizard-input"
-                                type="email"
-                                autoComplete="username"
-                                autoCorrect="off"
-                                autoCapitalize="none"
-                                spellCheck={false}
-                                placeholder={t('wizard.peer.gatewayEmailPlaceholder')}
-                                value={peerGatewayEmail}
-                                disabled={peerBusy}
-                                onChange={(event) => {
-                                  setPeerGatewayEmail(event.target.value)
-                                  setPeerSelectionToken('')
-                                  setPeerCandidateNetworks([])
-                                  setPeerSelectedNetId('')
-                                  if (peerFail !== null) setPeerFail(null)
-                                }}
-                              />
-                            </div>
-                            {peerSelectionToken === '' ? (
-                              <div className="zr-wizard-field">
-                                <label className="zr-wizard-label" htmlFor="zr-wizard-peer-gw-password">{t('wizard.peer.gatewayPassword')}</label>
-                                <input
-                                  id="zr-wizard-peer-gw-password"
-                                  className="zr-wizard-input"
-                                  type="password"
-                                  autoComplete="current-password"
-                                  placeholder={t('wizard.peer.gatewayPasswordPlaceholder')}
-                                  value={peerGatewayPassword}
-                                  disabled={peerBusy}
-                                  onChange={(event) => {
-                                    setPeerGatewayPassword(event.target.value)
-                                    if (peerFail !== null) setPeerFail(null)
-                                  }}
-                                />
-                              </div>
-                            ) : null}
-                            {peerCandidateNetworks.length > 1 ? (
-                              <div className="zr-wizard-field">
-                                <label className="zr-wizard-label" htmlFor="zr-wizard-peer-network">{t('wizard.peer.selectNetwork')}</label>
-                                <select
-                                  id="zr-wizard-peer-network"
-                                  className="zr-wizard-select"
-                                  disabled={peerBusy}
-                                  value={peerSelectedNetId}
-                                  onChange={(event) => setPeerSelectedNetId(event.currentTarget.value)}
-                                >
-                                  {peerCandidateNetworks.map((net) => (
-                                    <option key={net.id} value={net.id}>
-                                      {net.name} ({net.id})
-                                    </option>
-                                  ))}
-                                </select>
-                                <p className="zr-wizard-hint">{t('wizard.peer.selectNetworkHint')}</p>
-                              </div>
-                            ) : null}
-                          </>
-                        ) : <p className="zr-wizard-notice">{t(peerJoinMode === 'invite' ? 'wizard.peer.modeInvite' : 'wizard.peer.modeAdvanced')}</p>}
-                        <button type="button" className="zr-wizard-btn" data-zen-remote="peer-advanced" disabled={peerBusy}
-                          onClick={() => {
-                            setPeerFail(null)
-                            setPeerAdvancedOpen(true)
-                          }}>
-                          {t('wizard.peer.advancedSummary')}
-                        </button>
-                      </div>
-                      {peerFail !== null && peerJoinMode === 'gateway' ? (
-                        <p className="zr-wizard-notice" data-tone="error">{peerJoinFailCopy(peerFail, t)}</p>
-                      ) : null}
-                    </>
                           </div>
-                    <button
-                      type="button"
-                      className="zr-wizard-btn zr-wizard-btnPrimary"
-                      disabled={
-                        peerBusy ||
-                        (peerJoinMode === 'gateway' && (
-                          peerSelectionToken !== ''
-                            ? peerSelectedNetId.trim() === ''
-                            : (peerGatewayUrl.trim() === '' || peerGatewayEmail.trim() === '' || peerGatewayPassword === '')
-                        ))
-                      }
-                      onClick={() => { void runPeerJoin() }}
-                    >
-                      {peerBusy ? t('wizard.peer.joining') : peerJoinMode === 'gateway' ? t('wizard.peer.requestJoin') : t('wizard.peer.join')}
-                    </button>
+                          {peerView?.revokedNotice !== undefined ? (
+                            <div className="zr-wizard-notice zr-wizard-row" data-tone="error" role="alert" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+                              <span>{t('wizard.peer.revokedBanner', { name: peerView.revokedNotice.deviceName })}</span>
+                              <button
+                                type="button"
+                                className="zr-wizard-btn"
+                                disabled={peerLoading}
+                                onClick={() => { void dismissPeerRevoked() }}
+                              >
+                                {t('wizard.peer.dismissRevoked')}
+                              </button>
+                            </div>
+                          ) : null}
+                          <div className="zr-wizard-formStack">
+                            {peerJoinMode === 'gateway' ? (
+                              <>
+                                <div className="zr-wizard-field">
+                                  <label className="zr-wizard-label" htmlFor="zr-wizard-peer-gateway">{t('wizard.peer.gatewayUrl')}</label>
+                                  <input
+                                    id="zr-wizard-peer-gateway"
+                                    className="zr-wizard-input"
+                                    type="text"
+                                    autoComplete="off"
+                                    autoCorrect="off"
+                                    autoCapitalize="none"
+                                    spellCheck={false}
+                                    placeholder={t('wizard.peer.gatewayUrlPlaceholder')}
+                                    value={peerGatewayUrl}
+                                    disabled={peerBusy}
+                                    onChange={(event) => {
+                                      setPeerGatewayUrl(event.target.value)
+                                      setPeerSelectionToken('')
+                                      setPeerCandidateNetworks([])
+                                      setPeerSelectedNetId('')
+                                      if (peerFail !== null) setPeerFail(null)
+                                    }}
+                                  />
+                                  <p className="zr-wizard-hint">{t('wizard.peer.gatewayUrlHint')}</p>
+                                </div>
+                                <div className="zr-wizard-field">
+                                  <label className="zr-wizard-label" htmlFor="zr-wizard-peer-gw-email">{t('wizard.peer.gatewayEmail')}</label>
+                                  <input
+                                    id="zr-wizard-peer-gw-email"
+                                    className="zr-wizard-input"
+                                    type="email"
+                                    autoComplete="username"
+                                    autoCorrect="off"
+                                    autoCapitalize="none"
+                                    spellCheck={false}
+                                    placeholder={t('wizard.peer.gatewayEmailPlaceholder')}
+                                    value={peerGatewayEmail}
+                                    disabled={peerBusy}
+                                    onChange={(event) => {
+                                      setPeerGatewayEmail(event.target.value)
+                                      setPeerSelectionToken('')
+                                      setPeerCandidateNetworks([])
+                                      setPeerSelectedNetId('')
+                                      if (peerFail !== null) setPeerFail(null)
+                                    }}
+                                  />
+                                </div>
+                                {peerSelectionToken === '' ? (
+                                  <div className="zr-wizard-field">
+                                    <label className="zr-wizard-label" htmlFor="zr-wizard-peer-gw-password">{t('wizard.peer.gatewayPassword')}</label>
+                                    <input
+                                      id="zr-wizard-peer-gw-password"
+                                      className="zr-wizard-input"
+                                      type="password"
+                                      autoComplete="current-password"
+                                      placeholder={t('wizard.peer.gatewayPasswordPlaceholder')}
+                                      value={peerGatewayPassword}
+                                      disabled={peerBusy}
+                                      onChange={(event) => {
+                                        setPeerGatewayPassword(event.target.value)
+                                        if (peerFail !== null) setPeerFail(null)
+                                      }}
+                                    />
+                                  </div>
+                                ) : null}
+                                {peerCandidateNetworks.length > 1 ? (
+                                  <div className="zr-wizard-field">
+                                    <label className="zr-wizard-label" htmlFor="zr-wizard-peer-network">{t('wizard.peer.selectNetwork')}</label>
+                                    <select
+                                      id="zr-wizard-peer-network"
+                                      className="zr-wizard-select"
+                                      disabled={peerBusy}
+                                      value={peerSelectedNetId}
+                                      onChange={(event) => setPeerSelectedNetId(event.currentTarget.value)}
+                                    >
+                                      {peerCandidateNetworks.map((net) => (
+                                        <option key={net.id} value={net.id}>
+                                          {net.name} ({net.id})
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <p className="zr-wizard-hint">{t('wizard.peer.selectNetworkHint')}</p>
+                                  </div>
+                                ) : null}
+                                <div className="zr-wizard-inlineLinks">
+                                  <button
+                                    type="button"
+                                    className="zr-wizard-linkBtn"
+                                    disabled={peerBusy}
+                                    onClick={() => {
+                                      setPeerJoin(emptyPeerJoin('invite'))
+                                      setPeerFail(null)
+                                    }}
+                                  >
+                                    {t('wizard.peer.switchToInviteUri')}
+                                  </button>
+                                </div>
+                                {peerFail !== null ? (
+                                  <p className="zr-wizard-notice" data-tone="error">{peerJoinFailCopy(peerFail, t)}</p>
+                                ) : null}
+                              </>
+                            ) : (
+                              <PeerAdvancedJoin
+                                t={t}
+                                config={peerJoin}
+                                hostName={hostName}
+                                busy={peerBusy}
+                                error={peerFail}
+                                onChange={(next) => {
+                                  setPeerJoin(next)
+                                  if (peerFail !== null) setPeerFail(null)
+                                }}
+                                onHostNameChange={setHostName}
+                                onSwitchGateway={() => {
+                                  setPeerJoin(emptyPeerJoin('gateway'))
+                                  setPeerFail(null)
+                                }}
+                                errorCopy={(code) => peerJoinFailCopy(code, t)}
+                              />
+                            )}
+                            <div className="zr-wizard-row">
+                              <button
+                                type="button"
+                                className="zr-wizard-btn zr-wizard-btnPrimary"
+                                disabled={
+                                  peerBusy ||
+                                  (peerJoinMode === 'gateway' && (
+                                    peerSelectionToken !== ''
+                                      ? peerSelectedNetId.trim() === ''
+                                      : (peerGatewayUrl.trim() === '' || peerGatewayEmail.trim() === '' || peerGatewayPassword === '')
+                                  ))
+                                }
+                                onClick={() => { void runPeerJoin() }}
+                              >
+                                {peerBusy ? t('wizard.peer.joining') : peerJoinMode === 'gateway' ? t('wizard.peer.requestJoin') : t('wizard.peer.join')}
+                              </button>
+                            </div>
+                          </div>
                         </div>
-                        {hasOfficialGateway && <PeerPaneSwitch official={false} active={!showSelfHosted}
+                        {hasOfficialGateway && <PeerPaneSwitch official={false} active={!showSelfHosted} disabled={peerBusy}
                           label={t('wizard.peer.pairing.selfHostedStrip')} shortLabel={t('wizard.peer.pairing.selfHostedShort')} caption="zr-net"
-                          onClick={() => setPeerSelfHosted(true)} />}
+                          onClick={() => {
+                            setWizardRole('peer')
+                            setPeerSelfHosted(true)
+                          }} />}
                       </div>
                       {hasOfficialGateway && peerStep === 0 && <div className="zr-wizard-peerDivider" />}
                     </div>
                   </section>
-                  {peerAdvancedOpen && <PeerAdvancedJoin t={t} config={peerJoin} hostName={hostName} error={peerFail}
-                    errorCopy={(code) => peerJoinFailCopy(code, t)}
-                    onClose={() => { setPeerAdvancedOpen(false); setPeerFail(null) }}
-                    onSave={(config, name) => {
-                      if (config.mode !== peerJoinMode) {
-                        setPeerGatewayPassword('')
-                        setPeerSelectionToken('')
-                        setPeerCandidateNetworks([])
-                        setPeerSelectedNetId('')
-                      }
-                      setPeerJoin(config)
-                      setHostName(name)
-                      setPeerAdvancedOpen(false)
-                      setPeerFail(null)
-                    }} />}
-                  {peerStep === 0 && <>
-                  <p className="zr-wizard-stepIntro">{t('wizard.modal.step1Desc')}</p>
-                  <p className="zr-wizard-sectionTitle">{t('wizard.role.sectionTitle')}</p>
-                  <div className="zr-wizard-roleGrid" role="radiogroup" aria-label={t('wizard.role.sectionTitle')}>
-                    {ROLE_OPTIONS.filter(([role]) => role !== 'peer').map(([roleValue, nameKey, descKey]) => {
-                      const selected = wizardRole === roleValue
-                      return (
-                        <button
-                          key={roleValue}
-                          type="button"
-                          role="radio"
-                          aria-checked={selected}
-                          className="zr-wizard-path"
-                          data-selected={selected}
-                          disabled={disabled}
-                          onClick={() => {
-                            setFormError(null)
-                            setWizardRole(roleValue)
-                            setKeepPeerRole(false)
-                          }}
-                        >
-                          <div className="zr-wizard-pathHead">
-                            <span className="zr-wizard-pathRadio" data-selected={selected} aria-hidden="true" />
-                            <span className="zr-wizard-pathName">{t(nameKey)}</span>
-                          </div>
-                          <p className="zr-wizard-pathDesc">{t(descKey)}</p>
-                        </button>
-                      )
-                    })}
-                  </div>
-
-                  {wizardRole === 'host' ? (
+                  {peerStep === 0 && (
                     <>
-                      <p className="zr-wizard-sectionTitle">{t('wizard.ingressSectionTitle')}</p>
-                      <div className="zr-wizard-paths" role="radiogroup" aria-label={t('wizard.ingressSectionTitle')}>
-                        {PATH_OPTIONS.map(([value, nameKey, descKey]) => {
-                          const selected = path === value
+                      <div className="zr-wizard-roleGrid" role="radiogroup" aria-label={t('wizard.role.sectionTitle')}>
+                        {ROLE_OPTIONS.filter(([role]) => role !== 'peer').map(([roleValue, nameKey, descKey]) => {
+                          const selected = wizardRole === roleValue
                           return (
                             <button
-                              key={value}
+                              key={roleValue}
                               type="button"
                               role="radio"
                               aria-checked={selected}
@@ -2444,12 +2460,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                               data-selected={selected}
                               disabled={disabled}
                               onClick={() => {
-                                selectPath(value)
-                              }}
-                              onDoubleClick={() => {
-                                if (disabled) return
-                                selectPath(value)
-                                setStep(stepAfterPick())
+                                setFormError(null)
+                                setWizardRole(roleValue)
+                                setKeepPeerRole(false)
                               }}
                             >
                               <div className="zr-wizard-pathHead">
@@ -2461,42 +2474,127 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           )
                         })}
                       </div>
+
+                      {wizardRole === 'host' ? (
+                        <>
+                          <p className="zr-wizard-sectionTitle">{t('wizard.ingressSectionTitle')}</p>
+                          <div className="zr-wizard-paths" role="radiogroup" aria-label={t('wizard.ingressSectionTitle')}>
+                            {PATH_OPTIONS.map(([value, nameKey, descKey]) => {
+                              const selected = path === value
+                              return (
+                                <button
+                                  key={value}
+                                  type="button"
+                                  role="radio"
+                                  aria-checked={selected}
+                                  className="zr-wizard-path"
+                                  data-selected={selected}
+                                  disabled={disabled}
+                                  onClick={() => {
+                                    selectPath(value)
+                                  }}
+                                  onDoubleClick={() => {
+                                    if (disabled) return
+                                    selectPath(value)
+                                    setStep(stepAfterPick())
+                                  }}
+                                >
+                                  <div className="zr-wizard-pathHead">
+                                    <span className="zr-wizard-pathRadio" data-selected={selected} aria-hidden="true" />
+                                    <span className="zr-wizard-pathName">{t(nameKey)}</span>
+                                  </div>
+                                  <p className="zr-wizard-pathDesc">{t(descKey)}</p>
+                                </button>
+                              )
+                            })}
+                          </div>
+                        </>
+                      ) : wizardRole === 'client' ? (
+                        <p className="zr-wizard-notice">{t('wizard.role.clientPickNote')}</p>
+                      ) : (
+                        <p className="zr-wizard-notice">{t('wizard.role.peerPickNote')}</p>
+                      )}
                     </>
-                  ) : wizardRole === 'client' ? (
-                    <p className="zr-wizard-notice">{t('wizard.role.clientPickNote')}</p>
-                  ) : null}
-                  </>}
+                  )}
                 </div>
 
-                {peerStep === 0 && <div className="zr-wizard-modalFooter">
-                  <button
-                    type="button"
-                    className="zr-wizard-btn"
-                    onClick={() => setModalOpen(false)}
-                  >
-                    {t('wizard.modal.cancel')}
-                  </button>
-                  <div className="zr-wizard-row">
-                    <span className="zr-wizard-footerHint">
-                      {wizardRole === 'host'
-                        ? `${t('wizard.role.host')} · ${pathName(path)}`
-                        : wizardRole === 'peer'
-                          ? t('wizard.role.peer')
-                          : t('wizard.role.client')}
-                    </span>
-                    {wizardRole !== 'peer' && <button
-                      type="button"
-                      className="zr-wizard-btn zr-wizard-btnPrimary"
-                      disabled={disabled}
-                      onClick={() => {
-                        setFormError(null)
-                        setStep(stepAfterPick())
-                      }}
-                    >
-                      {t('wizard.next')}
-                    </button>}
-                  </div>
-                </div>}
+                <div className="zr-wizard-modalFooter">
+                  {peerStep === 0 ? (
+                    <>
+                      <button
+                        type="button"
+                        className="zr-wizard-btn"
+                        disabled={peerCloseLocked}
+                        onClick={() => setModalOpen(false)}
+                      >
+                        {t('wizard.modal.cancel')}
+                      </button>
+                      <div className="zr-wizard-row">
+                        <span className="zr-wizard-footerHint">
+                          {wizardRole === 'host'
+                            ? `${t('wizard.role.host')} · ${pathName(path)}`
+                            : wizardRole === 'peer'
+                              ? t('wizard.role.peer')
+                              : t('wizard.role.client')}
+                        </span>
+                        {wizardRole !== 'peer' && (
+                          <button
+                            type="button"
+                            className="zr-wizard-btn zr-wizard-btnPrimary"
+                            disabled={disabled}
+                            onClick={() => {
+                              setFormError(null)
+                              setStep(stepAfterPick())
+                            }}
+                          >
+                            {t('wizard.next')}
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  ) : peerStep === 1 ? (
+                    <>
+                      <button
+                        type="button"
+                        className="zr-wizard-btn"
+                        disabled={peerOAuthUi.busy}
+                        onClick={() => peerOAuthActionsRef.current?.cancel()}
+                      >
+                        {t('wizard.peer.pairing.backRoles')}
+                      </button>
+                      <div className="zr-wizard-row">
+                        {peerOAuthUi.selectedName !== '' && (
+                          <span className="zr-wizard-footerHint">{peerOAuthUi.selectedName}</span>
+                        )}
+                        <button
+                          type="button"
+                          className="zr-wizard-btn zr-wizard-btnPrimary"
+                          disabled={!peerOAuthUi.canJoin || peerOAuthUi.busy}
+                          onClick={() => peerOAuthActionsRef.current?.join()}
+                        >
+                          {t('wizard.peer.pairing.join')}
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="zr-wizard-btn"
+                        onClick={() => peerOAuthActionsRef.current?.backToSelect()}
+                      >
+                        {t('wizard.peer.pairing.backNetworks')}
+                      </button>
+                      <button
+                        type="button"
+                        className="zr-wizard-btn zr-wizard-btnPrimary"
+                        onClick={() => setModalOpen(false)}
+                      >
+                        {t('wizard.peer.pairing.done')}
+                      </button>
+                    </>
+                  )}
+                </div>
               </>
             ) : null}
 
@@ -2771,43 +2869,70 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
             ) : null}
 
             {checkingPeerResult ? (
-              <div className="zr-wizard-modalBody">
-                <section className="zr-wizard-peerCard">
-                  <h2>{t('wizard.role.peer')}</h2>
-                  {peerView?.configured === true && peerView.gatewayState === 'authorized' ? (
-                    <PeerSuccess
-                      t={t}
-                      status={peerView}
-                      networkLabel={peerView.networkId}
-                      backLabel={t(peerJoinMode === 'gateway' ? 'wizard.peer.pairing.backSelfHosted' : 'wizard.peer.pairing.backInvite')}
-                      onBack={() => {
-                        setStep('pick')
-                        if (peerJoinMode !== 'gateway') setPeerAdvancedOpen(true)
-                      }}
-                      onDone={() => setModalOpen(false)}
-                    />
-                  ) : (
-                    <div className="zr-wizard-formStack">
-                      <p role="status">{peerView === undefined
-                        ? t('wizard.peer.pairing.connecting')
-                        : peerStateCopy(peerView.gatewayState, t, peerView.deniedReason)}</p>
-                      <div className="zr-wizard-row">
-                        <button type="button" className="zr-wizard-btn" onClick={() => setStep('pick')}>{t('wizard.back')}</button>
-                        {peerView?.configured === true && <button
-                          type="button"
-                          className="zr-wizard-btn"
-                          disabled={peerBusyNode !== null}
-                          onClick={() => {
-                            if (!window.confirm(t('wizard.peer.leaveConfirm'))) return
-                            void runPeerLeave().then(() => setModalOpen(false))
-                          }}
-                        >{t('wizard.peer.leave')}</button>}
+              <>
+                <div className="zr-wizard-modalBody">
+                  <section className="zr-wizard-peerCard">
+                    <div className="zr-wizard-peerCardHead">
+                      <div className="zr-wizard-peerTitleGroup">
+                        <h2>{t('wizard.role.peer')}</h2>
+                        <span className="zr-wizard-peerBadge">{t('wizard.peer.pairing.selfHostedBadge')}</span>
                       </div>
-                      {peerActionFailed && <p className="zr-wizard-notice" data-tone="error">{t('wizard.peer.actionFailed')}</p>}
                     </div>
-                  )}
-                </section>
-              </div>
+                    {peerView?.configured === true && peerView.gatewayState === 'authorized' ? (
+                      <PeerSuccess
+                        t={t}
+                        status={peerView}
+                        networkLabel={peerView.networkId}
+                        backLabel={t(peerJoinMode === 'gateway' ? 'wizard.peer.pairing.backSelfHosted' : 'wizard.peer.pairing.backInvite')}
+                        onBack={() => {
+                          setStep('pick')
+                          setPeerSelfHosted(true)
+                        }}
+                        onDone={() => setModalOpen(false)}
+                        onRetest={() => { void runPeerReprobe() }}
+                        retestBusy={peerRetestBusy}
+                        hideActions
+                      />
+                    ) : (
+                      <div className="zr-wizard-formStack">
+                        <p role="status">{peerView === undefined
+                          ? t('wizard.peer.pairing.connecting')
+                          : peerStateCopy(peerView.gatewayState, t, peerView.deniedReason)}</p>
+                        <div className="zr-wizard-row">
+                          <button type="button" className="zr-wizard-btn" onClick={() => setStep('pick')}>{t('wizard.back')}</button>
+                          {peerView?.configured === true && <button
+                            type="button"
+                            className="zr-wizard-btn"
+                            disabled={peerBusyNode !== null}
+                            onClick={() => {
+                              if (!window.confirm(t('wizard.peer.leaveConfirm'))) return
+                              void runPeerLeave().then(() => setModalOpen(false))
+                            }}
+                          >{t('wizard.peer.leave')}</button>}
+                        </div>
+                        {peerActionFailed && <p className="zr-wizard-notice" data-tone="error">{t('wizard.peer.actionFailed')}</p>}
+                      </div>
+                    )}
+                  </section>
+                </div>
+                {peerView?.configured === true && peerView.gatewayState === 'authorized' && (
+                  <div className="zr-wizard-modalFooter">
+                    <button
+                      type="button"
+                      className="zr-wizard-btn"
+                      onClick={() => {
+                        setStep('pick')
+                        setPeerSelfHosted(true)
+                      }}
+                    >
+                      {t(peerJoinMode === 'gateway' ? 'wizard.peer.pairing.backSelfHosted' : 'wizard.peer.pairing.backInvite')}
+                    </button>
+                    <button type="button" className="zr-wizard-btn zr-wizard-btnPrimary" onClick={() => setModalOpen(false)}>
+                      {t('wizard.peer.pairing.done')}
+                    </button>
+                  </div>
+                )}
+              </>
             ) : null}
 
             {step === 'verify' && wizardRole !== 'peer' ? (

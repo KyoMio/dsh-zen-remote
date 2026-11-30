@@ -9,12 +9,16 @@ export declare function RelayProbeChips({ t, values, recommended }: PropsLocale<
     values: readonly RelayProbe[];
     recommended?: string | undefined;
 }): import("react").JSX.Element;
-export declare function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone }: PropsLocale<typeof NS> & {
+/** Displays active peer relay path, NAT classification, edge probes, and node details. */
+export declare function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone, onRetest, retestBusy, hideActions }: PropsLocale<typeof NS> & {
     status: PeerStatusView;
     networkLabel?: string | undefined;
     backLabel: string;
     onBack: () => void;
     onDone: () => void;
+    onRetest?: (() => void) | undefined;
+    retestBusy?: boolean | undefined;
+    hideActions?: boolean | undefined;
 }): import("react").JSX.Element;
 export {};
 //# sourceMappingURL=PeerSuccess.d.ts.map

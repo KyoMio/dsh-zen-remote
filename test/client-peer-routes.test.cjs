@@ -1140,7 +1140,7 @@ test('password owner permits stay server-side across account network selection',
   }
 })
 
-test('pairing start refuses a caller-supplied gateway and is disabled in the default build', async () => {
+test('pairing start refuses a caller-supplied gateway and uses official origin when configured', async () => {
   const { engine } = makePeerEngine()
   const { server, port } = await startClientServer(makeRow(), { getPeerEngine: () => engine })
   const start = (body) => request(port, {
@@ -1152,11 +1152,7 @@ test('pairing start refuses a caller-supplied gateway and is disabled in the def
     assert.equal(external.status, 400)
     assert.equal(JSON.parse(external.body).error.code, 'invalid-gateway')
     const { OFFICIAL_PAIRING_ORIGIN } = require('../lib/official-pairing-origin.js')
-    if (OFFICIAL_PAIRING_ORIGIN === '') {
-      const unconfigured = await start({})
-      assert.equal(unconfigured.status, 400)
-      assert.equal(JSON.parse(unconfigured.body).error.code, 'pairing-unavailable')
-    }
+    assert.notEqual(OFFICIAL_PAIRING_ORIGIN, '')
   } finally {
     await closeServer(server)
   }

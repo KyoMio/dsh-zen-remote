@@ -1,10 +1,30 @@
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots';
 import type { NS } from '../locales.ts';
 export declare const OFFICIAL_GATEWAY: string;
-export declare function PeerOAuthPairing({ t, active, prepare, onStep, onDone }: PropsLocale<typeof NS> & {
+export type PeerOAuthStage = 'input' | 'authorize' | 'select' | 'joining' | 'online';
+export type PeerOAuthFooterState = {
+    stage: PeerOAuthStage;
+    busy: boolean;
+    canJoin: boolean;
+    selectedName: string;
+};
+export type PeerOAuthActions = {
+    cancel: () => void;
+    join: () => void;
+    backToSelect: () => void;
+};
+/** Multi-step OAuth pairing flow for connecting a peer node via the official gateway. */
+export declare function PeerOAuthPairing({ t, active, selectedRole, onSelectRole, prepare, onStep, onDone, onRetestLive, actionsRef, onStateChange, }: PropsLocale<typeof NS> & {
     active: boolean;
+    selectedRole?: boolean | undefined;
+    onSelectRole?: (() => void) | undefined;
     prepare: () => Promise<void>;
     onStep: (step: number) => void;
     onDone: () => void;
+    onRetestLive?: (() => Promise<void>) | undefined;
+    actionsRef?: {
+        current: PeerOAuthActions | null;
+    } | undefined;
+    onStateChange?: ((state: PeerOAuthFooterState) => void) | undefined;
 }): import("react").JSX.Element;
 //# sourceMappingURL=PeerOAuthPairing.d.ts.map

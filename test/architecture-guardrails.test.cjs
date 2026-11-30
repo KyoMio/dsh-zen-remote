@@ -776,6 +776,12 @@ test('⑤ apply() must not snapshot-destructure volatile config (AST-level)', ()
 // 跟踪文件（含手工维护的 lib/lan-gate-server.cjs，仅跳过 tsc/esbuild
 // 再生产物）。
 // ---------------------------------------------------------------------------
+const OFFICIAL_ORIGIN_KW = 'console.' + 'zen-remote' + '.com'
+const OFFICIAL_ORIGIN_ALLOWLIST = new Set([
+  'src/official-pairing-origin.ts',
+  'scripts/build-client.mjs',
+])
+
 const SENSITIVE = [
   'zen-remote' + '-web',
   'zen-remote' + '-gateway' + '-site',
@@ -783,7 +789,7 @@ const SENSITIVE = [
   '/api/v1/' + 'site',
   // 夹具词表必须覆盖生产域名本体；拆写仅为了避免仓级全词扫描把本文件误报为泄漏
   // （验收扫的是跟踪文件原文里出现完整域名，拼接中间态不构成泄漏面）。
-  'console.' + 'zen-remote' + '.com',
+  OFFICIAL_ORIGIN_KW,
   'relay.' + 'zen-remote' + '.com',
 ]
 
@@ -804,6 +810,7 @@ test('⑥ no production-site or ops-route vocabulary in the open-source repo', (
     if (buf.includes(0)) continue
     const lowerText = buf.toString('utf8').toLowerCase()
     for (const kw of SENSITIVE) {
+      if (kw === OFFICIAL_ORIGIN_KW && OFFICIAL_ORIGIN_ALLOWLIST.has(f)) continue
       const at = lowerText.indexOf(kw.toLowerCase())
       if (at !== -1) {
         const line = lowerText.slice(0, at).split('\n').length

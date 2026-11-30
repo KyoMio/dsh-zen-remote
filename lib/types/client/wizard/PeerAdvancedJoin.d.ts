@@ -15,12 +15,15 @@ export type PeerJoinConfig = {
 };
 export declare function emptyPeerJoin(mode: PeerJoinMode): PeerJoinConfig;
 export declare function validatePeerJoin(config: PeerJoinConfig): AssembleInviteErrorCode | 'invalid-invite' | null;
-export declare function PeerAdvancedJoin({ t, config, hostName, error, onSave, onClose, errorCopy }: PropsLocale<typeof NS> & {
+/** Inline form for joining a self-hosted gateway via zr-net:// invite link or manual fields. */
+export declare function PeerAdvancedJoin({ t, config, hostName, busy, error, onChange, onHostNameChange, onSwitchGateway, errorCopy }: PropsLocale<typeof NS> & {
     config: PeerJoinConfig;
     hostName: string;
+    busy: boolean;
     error: string | null;
-    onSave: (config: PeerJoinConfig, hostName: string) => void;
-    onClose: () => void;
+    onChange: (config: PeerJoinConfig) => void;
+    onHostNameChange: (name: string) => void;
+    onSwitchGateway: () => void;
     errorCopy: (error: string) => string;
 }): import("react").JSX.Element;
 //# sourceMappingURL=PeerAdvancedJoin.d.ts.map

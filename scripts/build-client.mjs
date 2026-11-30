@@ -5,7 +5,11 @@ import { fileURLToPath } from 'node:url'
 const root = dirname(fileURLToPath(new URL('../package.json', import.meta.url)))
 const buildDir = join(root, '.client-build')
 const outputPath = join(root, 'lib', 'client.js')
-const pairingOrigin = process.env.ZR_OFFICIAL_PAIRING_ORIGIN?.trim() || ''
+const DEFAULT_PAIRING_ORIGIN = 'https://console.zen-remote.com'
+const rawPairingOrigin = process.env.ZR_OFFICIAL_PAIRING_ORIGIN?.trim()
+const pairingOrigin = rawPairingOrigin === 'none' || rawPairingOrigin === 'off'
+  ? ''
+  : (rawPairingOrigin || DEFAULT_PAIRING_ORIGIN)
 const pairingUrl = pairingOrigin ? new URL(pairingOrigin) : null
 if (pairingUrl && (pairingUrl.protocol !== 'https:' || pairingUrl.username || pairingUrl.password ||
   pairingUrl.pathname !== '/' || pairingUrl.search || pairingUrl.hash)) {
