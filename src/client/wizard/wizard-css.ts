@@ -1114,13 +1114,13 @@ body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-peerPane {
   --zr-peer-layer-shift: -8px;
+  display: grid;
   position: relative;
   min-width: 0;
   overflow: clip;
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-peerPane[data-side="self-hosted"] {
   --zr-peer-layer-shift: 8px;
-  display: grid;
   justify-content: end;
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-peerPane[hidden] {
@@ -1163,6 +1163,13 @@ body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-peerFull[data-active="true"] {
   position: relative;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-peerSplit[data-focused="false"] .zr-wizard-peerFull {
+  position: relative;
+  min-block-size: 0;
+  max-block-size: min(60dvh, 34rem);
+  overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-peerSplit[data-focused="true"] .zr-wizard-peerFull {
   width: 100cqi;
@@ -1218,6 +1225,57 @@ body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-peerPane .zr-wizard-row {
   flex-wrap: wrap;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-advancedDialog {
+  box-sizing: border-box;
+  width: min(520px, calc(100% - 32px));
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 12px;
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-module-platform));
+  overflow: hidden;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-advancedDialog::backdrop {
+  background: rgb(0 0 0 / 38%);
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-advancedForm {
+  display: flex;
+  flex-direction: column;
+  max-height: inherit;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-advancedBody {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 20px;
+  overflow-y: auto;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-advancedBody > * {
+  flex: none;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-advancedForm .zr-wizard-modalFooter {
+  justify-content: flex-end;
+}
+@media (max-width: 480px), (max-height: 480px) {
+  [data-zen-remote="wizard-modal"] .zr-wizard-advancedDialog {
+    position: fixed;
+    inset: 0;
+    margin: 0;
+    width: 100%;
+    max-width: none;
+    height: 100dvh;
+    max-height: 100dvh;
+    border: 0;
+    border-radius: 0;
+  }
+  [data-zen-remote="wizard-modal"] .zr-wizard-advancedForm {
+    height: 100%;
+  }
+  [data-zen-remote="wizard-modal"] .zr-wizard-advancedBody {
+    flex: 1;
+  }
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-relayChips {
   display: flex;

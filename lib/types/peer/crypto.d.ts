@@ -15,58 +15,8 @@ export declare function deriveNodeIdFromPublicKey(publicKeyHex: string): string;
  * `publicKeyHex` — the whole PKI of the peer network in one line.
  */
 export declare function verifySelfCertifyingNodeId(nodeId: string, publicKeyHex: string): boolean;
-export interface ParsedInviteUri {
-    rawHost: string;
-    hostname: string;
-    port: number;
-    wsUrl: string;
-    httpOrigin: string;
-    networkId: string;
-    joinKey?: string;
-    defaultTls: boolean;
-}
-export declare const PEER_INVITE_DEFAULT_PORT = 19393;
-export declare function isLoopbackOrPrivateHostname(hostname: string): boolean;
-export declare function parseInviteUri(input: string): ParsedInviteUri | null;
-export declare function formatInviteUri(params: {
-    host: string;
-    networkId: string;
-    joinKey?: string;
-    tls?: boolean;
-    scheme?: 'zr-net' | 'zr-nets' | 'zr-net+insecure';
-}): string;
-export type ParsedGatewayJoinInput = {
-    kind: 'invite';
-    inviteUri: string;
-    parsed: ParsedInviteUri;
-} | {
-    kind: 'gateway';
-    rawHost: string;
-    hostname: string;
-    port: number;
-    schemeMode: 'http' | 'https' | 'auto';
-    networkId?: string;
-};
-export declare function parseGatewayJoinInput(input: string): ParsedGatewayJoinInput | null;
-export declare function buildKeylessInviteUri(params: {
-    rawHost: string;
-    hostname: string;
-    port: number;
-    tls: boolean;
-    networkId: string;
-}): string;
-export type AssembleInviteErrorCode = 'bad-adv-gateway' | 'bad-adv-network-id' | 'bad-adv-join-key';
-export declare function assembleInviteUri(input: {
-    gatewayAddress: string;
-    networkId: string;
-    joinKey?: string;
-}): {
-    ok: true;
-    inviteUri: string;
-} | {
-    ok: false;
-    code: AssembleInviteErrorCode;
-};
+export { assembleInviteUri, buildKeylessInviteUri, formatInviteUri, isLoopbackOrPrivateHostname, parseGatewayJoinInput, parseInviteUri, PEER_INVITE_DEFAULT_PORT, } from './invite.js';
+export type { AssembleInviteErrorCode, ParsedGatewayJoinInput, ParsedInviteUri } from './invite.js';
 export declare function signGatewayChallenge(params: {
     privateKeyHex: string;
     publicKeyHex: string;

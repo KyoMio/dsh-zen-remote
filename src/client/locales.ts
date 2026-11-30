@@ -656,7 +656,10 @@ export const zh = {
   // PC-15: the advanced split-fill — the assembled invite reuses the existing
   // join flow; a keyless assembly lands in the same manual-approval flow as
   // an equivalent pasted invite.
-  'wizard.peer.advancedSummary': '高级：分项填写（网关地址 / 网络 ID / 口令）',
+  'wizard.peer.advancedSummary': '高级选项',
+  'wizard.peer.joinMethod': '接入方式',
+  'wizard.peer.modeAdvanced': '分项填写网关与网络',
+  'wizard.peer.saveAdvanced': '保存选项',
   'wizard.peer.advancedGateway': '网关地址',
   'wizard.peer.advancedGatewayPlaceholder': '192.168.1.10:19393 或 https://zr.example.com',
   'wizard.peer.advancedGatewayHint': '填主机名或 IP，可带端口（默认 19393）和 http:// / https:// 前缀',
@@ -668,7 +671,6 @@ export const zh = {
   'wizard.peer.advancedBadGateway': '高级分填中的网关地址格式无效，请填如 192.168.1.10:19393 或 https://zr.example.com',
   'wizard.peer.advancedBadNetworkId': '高级分填中的网络 ID 需为 16 位十六进制字符（0-9、a-f）',
   'wizard.peer.advancedBadJoinKey': '口令含无法编码的字符，请检查后重试',
-  'wizard.peer.inviteUriPausedHint': '已展开高级分填：粘贴入口暂停使用，收起后可在此粘贴邀请链接',
   'wizard.peer.requestJoin': '登录并加入网络',
   'wizard.peer.join': '加入网络',
   'wizard.peer.joining': '正在加入网络…',
@@ -1423,7 +1425,10 @@ export const en: Record<MobileNavKey, string> = {
   // PC-15: the advanced split-fill — the assembled invite reuses the existing
   // join flow; a keyless assembly lands in the same manual-approval flow as
   // an equivalent pasted invite.
-  'wizard.peer.advancedSummary': 'Advanced: fill in parts (gateway / network ID / passphrase)',
+  'wizard.peer.advancedSummary': 'Advanced options',
+  'wizard.peer.joinMethod': 'Join method',
+  'wizard.peer.modeAdvanced': 'Enter gateway and network details',
+  'wizard.peer.saveAdvanced': 'Save options',
   'wizard.peer.advancedGateway': 'Gateway address',
   'wizard.peer.advancedGatewayPlaceholder': '192.168.1.10:19393 or https://zr.example.com',
   'wizard.peer.advancedGatewayHint': 'Hostname or IP, optionally with a port (default 19393) and an http:// / https:// prefix',
@@ -1435,7 +1440,6 @@ export const en: Record<MobileNavKey, string> = {
   'wizard.peer.advancedBadGateway': 'The gateway address in the advanced form is invalid — use e.g. 192.168.1.10:19393 or https://zr.example.com',
   'wizard.peer.advancedBadNetworkId': 'The network ID in the advanced form must be 16 hexadecimal characters (0-9, a-f)',
   'wizard.peer.advancedBadJoinKey': 'The passphrase contains characters that cannot be encoded — check it and retry',
-  'wizard.peer.inviteUriPausedHint': 'Advanced form is open — pasting is paused; collapse it to paste an invite link',
   'wizard.peer.requestJoin': 'Sign in & Join Network',
   'wizard.peer.join': 'Join Network',
   'wizard.peer.joining': 'Joining network…',

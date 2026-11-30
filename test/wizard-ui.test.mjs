@@ -100,7 +100,17 @@ test('only an injected build shows the official pane, and inactive slide layers 
 test('the rejoin and self-hosted result back actions return to peer configuration', () => {
   const wizard = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')
   assert.match(wizard, /setPeerFail\(null\)\s+openWizardAt\('pick', \{ role: 'peer' \}\)[\s\S]{0,100}wizard\.peer\.rejoin/)
-  assert.match(wizard, /backLabel=\{t\(peerJoinMode === 'gateway' \? 'wizard\.peer\.pairing\.backSelfHosted' : 'wizard\.peer\.pairing\.backInvite'\)\}\s+onBack=\{\(\) => setStep\('pick'\)\}/)
+  assert.match(wizard, /backLabel=\{t\(peerJoinMode === 'gateway' \? 'wizard\.peer\.pairing\.backSelfHosted' : 'wizard\.peer\.pairing\.backInvite'\)\}\s+onBack=\{\(\) => \{\s+setStep\('pick'\)\s+if \(peerJoinMode !== 'gateway'\) setPeerAdvancedOpen\(true\)/)
+})
+
+test('the split scrolls internally and advanced join settings commit only on valid form submit', () => {
+  const dialog = readFileSync(new URL('../src/client/wizard/PeerAdvancedJoin.tsx', import.meta.url), 'utf8')
+  assert.match(WIZARD_CSS, /\.zr-wizard-peerSplit\[data-focused="false"\] \.zr-wizard-peerFull \{[^}]*position: relative;[^}]*max-block-size: min\(60dvh, 34rem\);[^}]*overflow-y: auto;/)
+  assert.match(dialog, /element\.showModal\(\)/)
+  assert.match(dialog, /onCancel=\{\(event\) => \{ event\.preventDefault\(\); onClose\(\)/)
+  assert.match(dialog, /event\.key !== 'Tab'/)
+  assert.match(dialog, /const code = validatePeerJoin\(draft\)\s+setFailure\(code\)\s+if \(code === null\) onSave\(draft, name\.trim\(\)\)/)
+  assert.match(dialog, /<p role="alert"/)
 })
 
 test('the self-hosted result uses the shared success view only after authorization, while OAuth can return to selection', () => {
@@ -108,7 +118,7 @@ test('the self-hosted result uses the shared success view only after authorizati
   const pairing = readFileSync(new URL('../src/client/wizard/PeerOAuthPairing.tsx', import.meta.url), 'utf8')
   assert.match(wizard, /peerView\?\.configured === true && peerView\.gatewayState === 'authorized' \? \(\s+<PeerSuccess/)
   assert.match(pairing, /stage === 'online' && live !== undefined && <PeerSuccess[\s\S]*onBack=\{\(\) => setStage\('select'\)\}/)
-  assert.match(wizard, /sessionStorage\.setItem\(PEER_JOIN_RESUME, peerAdvActive \? 'advanced' : peerJoinMode\)[\s\S]*window\.location\.reload\(\)/)
+  assert.match(wizard, /sessionStorage\.setItem\(PEER_JOIN_RESUME, peerJoinMode\)[\s\S]*window\.location\.reload\(\)/)
   assert.doesNotMatch(wizard, /PEER_LIGHT_ORDER/)
 })
 
@@ -476,7 +486,7 @@ test('zh/en carry identical key sets, wizard keys + card step contracts + retire
     'wizard.peer.advancedGatewayHint', 'wizard.peer.advancedNetworkId', 'wizard.peer.advancedNetworkIdPlaceholder',
     'wizard.peer.advancedNetworkIdHint', 'wizard.peer.advancedJoinKey', 'wizard.peer.advancedJoinKeyHint',
     'wizard.peer.advancedBadGateway', 'wizard.peer.advancedBadNetworkId',
-    'wizard.peer.advancedBadJoinKey', 'wizard.peer.inviteUriPausedHint',
+    'wizard.peer.advancedBadJoinKey', 'wizard.peer.joinMethod', 'wizard.peer.modeAdvanced', 'wizard.peer.saveAdvanced',
     'wizard.peer.join', 'wizard.peer.joining', 'wizard.peer.rejoin', 'wizard.peer.leave',
     'wizard.peer.leaveConfirm',
     'wizard.peer.lightIdentity', 'wizard.peer.lightAdmission', 'wizard.peer.lightDiscovery',
