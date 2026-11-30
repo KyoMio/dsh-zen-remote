@@ -65,22 +65,36 @@ test('the Device Code command wraps as a block instead of a flex input', () => {
   assert.match(WIZARD_CSS, /code\.zr-wizard-deviceCommand\s*\{[^}]*display:\s*block !important;[^}]*white-space:\s*normal;/)
 })
 
-test('OAuth pairing keeps the gateway editable and exposes network edits and edge measurements', () => {
+test('OAuth pairing uses the injected gateway and exposes network edits and edge measurements', () => {
   const pairing = readFileSync(new URL('../src/client/wizard/PeerOAuthPairing.tsx', import.meta.url), 'utf8')
-  assert.match(pairing, /value=\{gateway\} onChange=\{\(e\) => onGatewayChange/)
-  assert.match(pairing, /if \(gateway\.trim\(\) === ''\)/)
   assert.match(pairing, /<option value="manual">/)
   assert.match(pairing, /'create', \{ name: name\.trim\(\), admissionMode \}/)
   assert.match(pairing, /'rename', \{ networkId: network\.id, name: rename\.trim\(\) \}/)
   const success = readFileSync(new URL('../src/client/wizard/PeerSuccess.tsx', import.meta.url), 'utf8')
   assert.match(success, /values\.map\(\(\{ relayId, rttMs \}\)/)
   assert.match(pairing, /const OFFICIAL_GATEWAY = typeof __zrOfficialPairingOrigin === 'string' \? __zrOfficialPairingOrigin : ''/)
-  assert.match(pairing, /OFFICIAL_GATEWAY === '' && gatewayField/)
-  assert.match(pairing, /OFFICIAL_GATEWAY !== '' && <details/)
+  assert.match(pairing, /'start', \{ mode, gateway: OFFICIAL_GATEWAY \}/)
+  assert.doesNotMatch(pairing, /gatewayField|zr-pairing-gateway|onGatewayChange/)
   assert.match(pairing, /stage !== 'select' \|\| selected === ''/)
   assert.match(pairing, /credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer'/)
   assert.match(WIZARD_CSS, /88fr\).*12fr\)/)
   assert.match(WIZARD_CSS, /12fr\).*88fr\)/)
+})
+
+test('only an injected build shows the official pane, and inactive slide layers cannot receive input', () => {
+  const wizard = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')
+  const pairing = readFileSync(new URL('../src/client/wizard/PeerOAuthPairing.tsx', import.meta.url), 'utf8')
+  assert.match(wizard, /const hasOfficialGateway = OFFICIAL_GATEWAY !== ''/)
+  assert.match(wizard, /const showSelfHosted = !hasOfficialGateway \|\| peerSelfHosted/)
+  assert.match(wizard, /data-focused=\{!hasOfficialGateway \|\| peerStep > 0\}/)
+  assert.match(wizard, /\{hasOfficialGateway && <div className="zr-wizard-peerPane" data-side="official">/)
+  assert.match(wizard, /element\.inert = !active/)
+  assert.match(wizard, /setPeerLayerActive\(element, active\)/)
+  assert.match(wizard, /setPeerLayerActive\(element, !showSelfHosted\)/)
+  assert.match(wizard, /setPeerLayerActive\(element, showSelfHosted\)/)
+  assert.match(pairing, /flow\.current\?\.abort\(\)[\s\S]*void pairing\('cancel'\)[\s\S]*\}, \[active\]\)/)
+  assert.match(WIZARD_CSS, /420ms cubic-bezier\(0\.22, 1, 0\.36, 1\)/)
+  assert.match(WIZARD_CSS, /opacity 240ms ease, transform 300ms/)
 })
 
 test('the rejoin and self-hosted result back actions return to peer configuration', () => {

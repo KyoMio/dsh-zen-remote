@@ -569,16 +569,13 @@ export declare const zh: {
     readonly 'wizard.peer.pairing.timeout': "请求已超时，请重新开始。";
     readonly 'wizard.peer.pairing.denied': "授权或入网请求已被拒绝。";
     readonly 'wizard.peer.pairing.unavailable': "此网关不支持浏览器授权。请使用自建网关或邀请链接加入。";
-    readonly 'wizard.peer.pairing.missingGateway': "请输入网关地址。";
     readonly 'wizard.peer.pairing.failed': "操作未完成，请检查网关地址与连接后重试。";
     readonly 'wizard.peer.pairing.unreachable': "不可达";
-    readonly 'wizard.peer.pairing.gateway': "网关地址";
     readonly 'wizard.peer.pairing.title': "使用 OAuth 接入";
     readonly 'wizard.peer.pairing.authorize': "在浏览器授权登录 (OAuth)";
     readonly 'wizard.peer.pairing.signup': "注册账号";
     readonly 'wizard.peer.pairing.reset': "忘记密码";
     readonly 'wizard.peer.pairing.device': "设备授权码";
-    readonly 'wizard.peer.pairing.alternative': "使用其他支持 OAuth 的网关";
     readonly 'wizard.peer.pairing.intro': "在浏览器授权后，选择或新建网络。";
     readonly 'wizard.peer.pairing.cliTitle': "设备没有浏览器？使用设备码";
     readonly 'wizard.peer.pairing.cliHint': "在要配对的设备上运行下方命令，把示例地址替换为你的网关地址。然后在另一台设备的浏览器中打开终端显示的网址，输入设备码并确认。";
@@ -628,9 +625,11 @@ export declare const zh: {
     readonly 'wizard.peer.pairing.stepNetwork': "选择网络与边缘";
     readonly 'wizard.peer.pairing.stepVerify': "验证与接入";
     readonly 'wizard.peer.pairing.official': "切换官网";
+    readonly 'wizard.peer.pairing.officialShort': "官方";
     readonly 'wizard.peer.pairing.selfHosted': "加入自建网络";
     readonly 'wizard.peer.pairing.example': "填入示例链接";
     readonly 'wizard.peer.pairing.selfHostedStrip': "切换自建";
+    readonly 'wizard.peer.pairing.selfHostedShort': "自建";
     readonly 'wizard.peer.modeGateway': "输入网关地址（账号登录）";
     readonly 'wizard.peer.modeOAuth': "浏览器授权";
     readonly 'wizard.peer.inviteUri': "邀请链接";

@@ -6,7 +6,7 @@ import type { NS } from '../locales.ts'
 import { PeerSuccess, RelayProbeChips } from './PeerSuccess.tsx'
 
 declare const __zrOfficialPairingOrigin: string
-const OFFICIAL_GATEWAY = typeof __zrOfficialPairingOrigin === 'string' ? __zrOfficialPairingOrigin : ''
+export const OFFICIAL_GATEWAY = typeof __zrOfficialPairingOrigin === 'string' ? __zrOfficialPairingOrigin : ''
 type Network = { id: string; name: string; admissionMode: 'key' | 'manual' | 'both' }
 type RelayProbe = { relayId: string; rttMs: number | null }
 type Stage = 'input' | 'authorize' | 'select' | 'joining' | 'online'
@@ -20,27 +20,14 @@ async function pairing<T>(action: string, input: Record<string, unknown> = {}, s
   return data as T
 }
 
-function accountLinks(gateway: string): string {
-  try {
-    const url = new URL(gateway.trim())
-    if (url.protocol === 'https:' || (url.protocol === 'http:' &&
-      ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) {
-      if (!url.username && !url.password && url.pathname === '/' && !url.search && !url.hash) return url.origin
-    }
-  } catch { /* The address field accepts incomplete text. */ }
-  return ''
-}
-
-export function PeerOAuthPairing({ t, prepare, onStep, onDone }: PropsLocale<typeof NS> & {
-  prepare: () => Promise<void>; onStep: (step: number) => void; onDone: () => void
+export function PeerOAuthPairing({ t, active, prepare, onStep, onDone }: PropsLocale<typeof NS> & {
+  active: boolean; prepare: () => Promise<void>; onStep: (step: number) => void; onDone: () => void
 }) {
   const [stage, setStage] = useState<Stage>('input')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [authorizationUrl, setAuthorizationUrl] = useState('')
   const [userCode, setUserCode] = useState('')
-  const [gateway, onGatewayChange] = useState(OFFICIAL_GATEWAY)
-  const linksOrigin = accountLinks(gateway)
   const [account, setAccount] = useState('')
   const [networks, setNetworks] = useState<Network[]>([])
   const [selected, setSelected] = useState('')
@@ -62,22 +49,26 @@ export function PeerOAuthPairing({ t, prepare, onStep, onDone }: PropsLocale<typ
       ? (t('wizard.peer.pairing.denied'))
       : error === 'oauth-unavailable'
         ? (t('wizard.peer.pairing.unavailable'))
-        : error === 'missing-gateway'
-          ? (t('wizard.peer.pairing.missingGateway'))
-          : (t('wizard.peer.pairing.failed'))
-
-  useEffect(() => () => {
-    flow.current?.abort()
-    if (started.current) void pairing('cancel').catch(() => {})
-  }, [])
+        : (t('wizard.peer.pairing.failed'))
 
   useEffect(() => {
-    onStep(stage === 'online' ? 2 : stage === 'select' || stage === 'joining' ? 1 : 0)
-  }, [onStep, stage])
+    if (!active) return
+    return () => {
+      flow.current?.abort()
+      if (started.current) {
+        started.current = false
+        void pairing('cancel').catch(() => {})
+      }
+    }
+  }, [active])
+
+  useEffect(() => {
+    if (active) onStep(stage === 'online' ? 2 : stage === 'select' || stage === 'joining' ? 1 : 0)
+  }, [active, onStep, stage])
 
   useEffect(() => {
     setPreview(null)
-    if (stage !== 'select' || selected === '') return
+    if (!active || stage !== 'select' || selected === '') return
     const abort = new AbortController()
     void pairing<{ relays: { relayId: string; origin: string }[] }>('relays', { networkId: selected }, abort.signal)
       .then(async ({ relays }) => {
@@ -96,10 +87,10 @@ export function PeerOAuthPairing({ t, prepare, onStep, onDone }: PropsLocale<typ
         if (!abort.signal.aborted) setPreview(samples)
       }).catch(() => { if (!abort.signal.aborted) setPreview([]) })
     return () => abort.abort()
-  }, [stage, selected, retest])
+  }, [active, stage, selected, retest])
 
   useEffect(() => {
-    if (stage !== 'authorize' && stage !== 'joining' && stage !== 'online') return
+    if (!active || (stage !== 'authorize' && stage !== 'joining' && stage !== 'online')) return
     const abort = new AbortController()
     let interval: ReturnType<typeof setTimeout> | undefined
     const deadline = Date.now() + 10 * 60_000
@@ -155,7 +146,7 @@ export function PeerOAuthPairing({ t, prepare, onStep, onDone }: PropsLocale<typ
     }
     void poll()
     return () => { abort.abort(); if (interval !== undefined) clearTimeout(interval) }
-  }, [stage, selected])
+  }, [active, stage, selected])
 
   const run = async (effect: () => Promise<void>) => {
     setBusy(true)
@@ -177,7 +168,7 @@ export function PeerOAuthPairing({ t, prepare, onStep, onDone }: PropsLocale<typ
         await prepare()
         if (abort.signal.aborted) return
         started.current = true
-        const result = await pairing<{ authorizationUrl: string; userCode?: string }>('start', { mode, gateway: gateway.trim() }, abort.signal)
+        const result = await pairing<{ authorizationUrl: string; userCode?: string }>('start', { mode, gateway: OFFICIAL_GATEWAY }, abort.signal)
         if (abort.signal.aborted) return
         if (browser !== null && !browser.closed) browser.location.replace(result.authorizationUrl)
         setAuthorizationUrl(result.authorizationUrl)
@@ -204,16 +195,6 @@ export function PeerOAuthPairing({ t, prepare, onStep, onDone }: PropsLocale<typ
 
   const best = preview?.reduce<RelayProbe | undefined>((current, probe) =>
     probe.rttMs !== null && (current?.rttMs == null || probe.rttMs < current.rttMs) ? probe : current, undefined)
-  const begin = (mode: 'browser' | 'device') => {
-    if (gateway.trim() === '') {
-      setError('missing-gateway')
-      document.getElementById('zr-pairing-gateway')?.focus()
-    } else start(mode)
-  }
-  const gatewayField = <div className="zr-wizard-field">
-    <label className="zr-wizard-label" htmlFor="zr-pairing-gateway">{t('wizard.peer.pairing.gateway')}</label>
-    <input id="zr-pairing-gateway" className="zr-wizard-input" type="url" inputMode="url" placeholder="https://gateway.example" value={gateway} onChange={(e) => onGatewayChange(e.target.value)} disabled={busy} />
-  </div>
 
   return (
     <div className="zr-wizard-formStack">
@@ -221,17 +202,12 @@ export function PeerOAuthPairing({ t, prepare, onStep, onDone }: PropsLocale<typ
       {stage === 'input' && (
         <>
           <h3>{t('wizard.peer.pairing.title')}</h3>
-          {OFFICIAL_GATEWAY === '' && gatewayField}
-          <button type="button" className="zr-wizard-btn zr-wizard-btnPrimary" disabled={busy} onClick={() => begin('browser')}>{t('wizard.peer.pairing.authorize')}</button>
+          <button type="button" className="zr-wizard-btn zr-wizard-btnPrimary" disabled={busy} onClick={() => start('browser')}>{t('wizard.peer.pairing.authorize')}</button>
           <div className="zr-wizard-row">
-            <a href={linksOrigin ? linksOrigin + '/signin?mode=signup' : undefined} aria-disabled={!linksOrigin} target="_blank" rel="noopener noreferrer">{t('wizard.peer.pairing.signup')}</a>
-            <a href={linksOrigin ? linksOrigin + '/signin?mode=reset' : undefined} aria-disabled={!linksOrigin} target="_blank" rel="noopener noreferrer">{t('wizard.peer.pairing.reset')}</a>
-            <button type="button" className="zr-wizard-btn" disabled={busy} onClick={() => begin('device')}>{t('wizard.peer.pairing.device')}</button>
+            <a href={OFFICIAL_GATEWAY + '/signin?mode=signup'} target="_blank" rel="noopener noreferrer">{t('wizard.peer.pairing.signup')}</a>
+            <a href={OFFICIAL_GATEWAY + '/signin?mode=reset'} target="_blank" rel="noopener noreferrer">{t('wizard.peer.pairing.reset')}</a>
+            <button type="button" className="zr-wizard-btn" disabled={busy} onClick={() => start('device')}>{t('wizard.peer.pairing.device')}</button>
           </div>
-          {OFFICIAL_GATEWAY !== '' && <details className="zr-wizard-field">
-            <summary>{t('wizard.peer.pairing.alternative')}</summary>
-            {gatewayField}
-          </details>}
           <p>{t('wizard.peer.pairing.intro')}</p>
           <details>
             <summary>{t('wizard.peer.pairing.cliTitle')}</summary>

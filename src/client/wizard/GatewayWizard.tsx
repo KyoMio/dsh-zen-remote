@@ -100,7 +100,7 @@ import {
 } from '../../client-data/wizard.ts'
 import { NS } from '../locales.ts'
 import { copyTextToClipboard } from '../clipboard.ts'
-import { PeerOAuthPairing } from './PeerOAuthPairing.tsx'
+import { OFFICIAL_GATEWAY, PeerOAuthPairing } from './PeerOAuthPairing.tsx'
 import { PeerSuccess } from './PeerSuccess.tsx'
 import { MigrateCard } from './cards/MigrateCard.tsx'
 import { PortForwardCard } from './cards/PortForwardCard.tsx'
@@ -173,6 +173,26 @@ const ROLE_OPTIONS = [
 ] as const
 
 const PEER_JOIN_RESUME = 'zr-wizard-peer-join-resume'
+
+function setPeerLayerActive(element: HTMLElement | null, active: boolean): void {
+  if (element !== null) element.inert = !active
+}
+
+function PeerPaneSwitch({ official, label, shortLabel, caption, active, disabled, onClick }: {
+  official: boolean; label: string; shortLabel: string; caption?: string; active: boolean; disabled?: boolean; onClick: () => void
+}) {
+  return <button type="button" className="zr-wizard-peerStrip" data-active={active} ref={(element) => setPeerLayerActive(element, active)}
+    aria-label={label} disabled={disabled} onClick={onClick}>
+    <span className="zr-wizard-peerChevron" aria-hidden="true">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+        <path d={official ? 'M9 18l6-6-6-6' : 'M15 18l-6-6 6-6'} strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    </span>
+    <span className="zr-wizard-peerStripLabel">{label}</span>
+    <span className="zr-wizard-peerStripLabelShort">{shortLabel}</span>
+    {(caption !== undefined || official) && <span className="zr-wizard-peerStripCaption">{caption ?? shortLabel}</span>}
+  </button>
+}
 
 /** One network device's dot + path copy + tone (PG-9): `pass` on the usable
  * paths, `fail` on a locally blocked identity, `pending` while offline. */
@@ -351,7 +371,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [peerLoading, setPeerLoading] = useState(false)
   const [peerJoinMode, setPeerJoinMode] = useState<'invite' | 'gateway'>('invite')
   const [peerSelfHosted, setPeerSelfHosted] = useState(false)
+  const [peerOAuthGeneration, setPeerOAuthGeneration] = useState(0)
   const [peerStep, setPeerStep] = useState(0)
+  const hasOfficialGateway = OFFICIAL_GATEWAY !== ''
+  const showSelfHosted = !hasOfficialGateway || peerSelfHosted
   const [peerInvite, setPeerInvite] = useState('')
   const [peerGatewayUrl, setPeerGatewayUrl] = useState('')
   const [peerGatewayEmail, setPeerGatewayEmail] = useState('')
@@ -2227,17 +2250,25 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
             {step === 'pick' || (step === 'configure' && wizardRole === 'peer') ? (
               <>
                 <div className="zr-wizard-modalBody">
-                  <section className="zr-wizard-peerCard">
-                    <h2>{t('wizard.role.peer')}</h2>
-                    {peerStep === 0 && <p>{t('wizard.role.peerDesc')}</p>}
-                    <div className="zr-wizard-peerSplit" data-self-hosted={peerSelfHosted} data-focused={peerStep > 0}>
-                      <div className="zr-wizard-peerPane" data-strip={peerSelfHosted}>
-                        {peerSelfHosted
-                          ? <button className="zr-wizard-peerStrip" type="button" disabled={peerBusy} onClick={() => setPeerSelfHosted(false)}>{t('wizard.peer.pairing.official')}</button>
-                          : <PeerOAuthPairing t={t} prepare={async () => { setWizardRole('peer'); await preparePeerRole() }} onStep={setPeerStep} onDone={() => setModalOpen(false)} />}
-                      </div>
-                      <div className="zr-wizard-peerPane" data-strip={!peerSelfHosted} hidden={peerStep > 0}>
-                        {peerSelfHosted ? <>
+                  <section className="zr-wizard-peerCard zr-wizard-peerSplitCard">
+                    <div className="zr-wizard-peerSplit" data-self-hosted={showSelfHosted} data-focused={!hasOfficialGateway || peerStep > 0}>
+                      {hasOfficialGateway && <div className="zr-wizard-peerPane" data-side="official">
+                        <div className="zr-wizard-peerFull" data-active={!showSelfHosted} ref={(element) => setPeerLayerActive(element, !showSelfHosted)}>
+                          <h2>{t('wizard.role.peer')}</h2>
+                          {peerStep === 0 && <p>{t('wizard.role.peerDesc')}</p>}
+                          <PeerOAuthPairing key={peerOAuthGeneration} active={!showSelfHosted} t={t}
+                            prepare={async () => { setWizardRole('peer'); await preparePeerRole() }} onStep={setPeerStep} onDone={() => setModalOpen(false)} />
+                        </div>
+                        {peerStep === 0 && <PeerPaneSwitch official active={showSelfHosted} disabled={peerBusy}
+                          label={t('wizard.peer.pairing.official')} shortLabel={t('wizard.peer.pairing.officialShort')}
+                          onClick={() => {
+                            setPeerOAuthGeneration((generation) => generation + 1)
+                            setPeerSelfHosted(false)
+                          }} />}
+                      </div>}
+                      <div className="zr-wizard-peerPane" data-side="self-hosted" hidden={peerStep > 0}>
+                        <div className="zr-wizard-peerFull" data-active={showSelfHosted} ref={(element) => setPeerLayerActive(element, showSelfHosted)}>
+                          <h2>{t('wizard.role.peer')}</h2>
                           <h3>{t('wizard.peer.pairing.selfHosted')}</h3>
                           <div className="zr-wizard-peerSelfForm">
                     <>
@@ -2512,8 +2543,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                     >
                       {peerBusy ? t('wizard.peer.joining') : peerJoinMode === 'gateway' ? t('wizard.peer.requestJoin') : t('wizard.peer.join')}
                     </button>
-                        </> : <button className="zr-wizard-peerStrip" type="button" onClick={() => setPeerSelfHosted(true)}>{t('wizard.peer.pairing.selfHostedStrip')}</button>}
+                        </div>
+                        {hasOfficialGateway && <PeerPaneSwitch official={false} active={!showSelfHosted}
+                          label={t('wizard.peer.pairing.selfHostedStrip')} shortLabel={t('wizard.peer.pairing.selfHostedShort')} caption="zr-net"
+                          onClick={() => setPeerSelfHosted(true)} />}
                       </div>
+                      {hasOfficialGateway && peerStep === 0 && <div className="zr-wizard-peerDivider" />}
                     </div>
                   </section>
                   {peerStep === 0 && <>
