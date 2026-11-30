@@ -621,6 +621,8 @@ export declare const zh: {
     readonly 'wizard.peer.pairing.nodeId': "节点 ID";
     readonly 'wizard.peer.pairing.mounted': "已挂载同网设备";
     readonly 'wizard.peer.pairing.backNetworks': "返回选网与管理";
+    readonly 'wizard.peer.pairing.backSelfHosted': "返回自建网关配置";
+    readonly 'wizard.peer.pairing.backInvite': "返回邀请配置";
     readonly 'wizard.peer.pairing.done': "完成";
     readonly 'wizard.peer.pairing.stepRole': "选择角色与接入";
     readonly 'wizard.peer.pairing.stepNetwork': "选择网络与边缘";

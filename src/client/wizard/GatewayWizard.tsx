@@ -73,7 +73,6 @@ import {
   deriveClientOverviewSummary,
   deriveClientServerLights,
   deriveClientWizardLights,
-  derivePeerDiscoveryLight,
   derivePeerOverviewSummary,
   derivePeerWizardLights,
   deriveWizardLights,
@@ -102,6 +101,7 @@ import {
 import { NS } from '../locales.ts'
 import { copyTextToClipboard } from '../clipboard.ts'
 import { PeerOAuthPairing } from './PeerOAuthPairing.tsx'
+import { PeerSuccess } from './PeerSuccess.tsx'
 import { MigrateCard } from './cards/MigrateCard.tsx'
 import { PortForwardCard } from './cards/PortForwardCard.tsx'
 import { ProxyCard } from './cards/ProxyCard.tsx'
@@ -172,11 +172,7 @@ const ROLE_OPTIONS = [
   ['peer', 'wizard.role.peer', 'wizard.role.peerDesc'],
 ] as const
 
-const PEER_LIGHT_ORDER: readonly { key: 'wizard.peer.lightIdentity' | 'wizard.peer.lightAdmission' | 'wizard.peer.lightDiscovery'; light: 'identity' | 'admission' | 'discovery' }[] = [
-  { key: 'wizard.peer.lightIdentity', light: 'identity' },
-  { key: 'wizard.peer.lightAdmission', light: 'admission' },
-  { key: 'wizard.peer.lightDiscovery', light: 'discovery' },
-]
+const PEER_JOIN_RESUME = 'zr-wizard-peer-join-resume'
 
 /** One network device's dot + path copy + tone (PG-9): `pass` on the usable
  * paths, `fail` on a locally blocked identity, `pending` while offline. */
@@ -515,6 +511,21 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- stable setters only
   }, [modalOpen])
 
+  useEffect(() => {
+    if (!effectivePeer) return
+    try {
+      const mode = sessionStorage.getItem(PEER_JOIN_RESUME)
+      sessionStorage.removeItem(PEER_JOIN_RESUME)
+      if (mode !== 'gateway' && mode !== 'invite' && mode !== 'advanced') return
+      setPeerJoinMode(mode === 'gateway' ? 'gateway' : 'invite')
+      setPeerAdvOpen(mode === 'advanced')
+      setPeerSelfHosted(true)
+      setWizardRole('peer')
+      setStep('verify')
+      setModalOpen(true)
+    } catch {}
+  }, [effectivePeer])
+
   const preparePeerRole = async (): Promise<void> => {
     const trimmedName = hostName.trim()
     const currentRowName = typeof config.rowValue('serverName') === 'string' ? (config.rowValue('serverName') as string).trim() : ''
@@ -590,17 +601,22 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         setPeerSelectedNetId('')
         setPeerLeaveNote(undefined)
         clearPeerAdvancedDrafts()
+        setPeerAdvOpen(peerAdvActive)
         if (!wasEffectivePeer) {
           // First peer activation: the row just reloaded under the page, and
           // its resident global streams opened unwrapped — the same UX-1
           // reload the client pairing applies (peer installs the intercept
           // half too).
           await awaitClientStatusReady()
+          try {
+            sessionStorage.setItem(PEER_JOIN_RESUME, peerAdvActive ? 'advanced' : peerJoinMode)
+          } catch {}
           window.location.reload()
           return
         }
-        await loadPeerStatus()
+        setPeerView(undefined)
         setStep('verify')
+        await loadPeerStatus()
       } else if (body?.error?.code === 'select-network' && Array.isArray(body.networks) && body.networks.length > 0) {
         setPeerGatewayPassword('')
         if (peerJoinMode !== 'gateway') {
@@ -1169,15 +1185,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     return t('wizard.desktop.addressFallback', { port: String(port) })
   }, [path, serverUrl, readiness, wizardStatus, t])
 
-  // Fast 2s poll while connecting or waiting on gateway-side manual approval
-  // so the verify lights flip to green promptly once the handshake or Approve lands.
-  const waitingPeerApproval = modalOpen && step === 'verify' && wizardRole === 'peer'
-    && (peerView?.gatewayState === 'pending-approval' || peerView?.gatewayState === 'connecting')
+  const checkingPeerResult = modalOpen && step === 'verify' && wizardRole === 'peer'
   useEffect(() => {
-    if (!waitingPeerApproval) return
+    if (!checkingPeerResult) return
     const handle = setInterval(() => { void loadPeerStatus() }, 2000)
     return () => clearInterval(handle)
-  }, [waitingPeerApproval, loadPeerStatus])
+  }, [checkingPeerResult, loadPeerStatus])
 
   const copyDesktopInfo = async (): Promise<void> => {
     if (desktopPairing === undefined) return
@@ -1542,12 +1555,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     maxPeers: peerView?.maxPeers,
   }, { includeSelf: peerSelfJoined })
   const peerGatewayState = peerView?.gatewayState ?? 'unconfigured'
-  const peerDiscovery = derivePeerDiscoveryLight({
-    gatewayState: peerGatewayState,
-    mismatchCount: peerSummary.mismatchCount,
-    limitReached: peerSummary.limitReached,
-    sync: peerView?.sync,
-  })
   const peerLights = derivePeerWizardLights({
     identityReady: (peerView?.nodeId ?? '') !== '',
     gatewayState: peerGatewayState,
@@ -2882,56 +2889,48 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
               </>
             ) : null}
 
-            {step === 'verify' ? (
+            {checkingPeerResult ? (
+              <div className="zr-wizard-modalBody">
+                <section className="zr-wizard-peerCard">
+                  <h2>{t('wizard.role.peer')}</h2>
+                  {peerView?.configured === true && peerView.gatewayState === 'authorized' ? (
+                    <PeerSuccess
+                      t={t}
+                      status={peerView}
+                      networkLabel={peerView.networkId}
+                      backLabel={t(peerJoinMode === 'gateway' ? 'wizard.peer.pairing.backSelfHosted' : 'wizard.peer.pairing.backInvite')}
+                      onBack={() => setStep('pick')}
+                      onDone={() => setModalOpen(false)}
+                    />
+                  ) : (
+                    <div className="zr-wizard-formStack">
+                      <p role="status">{peerView === undefined
+                        ? t('wizard.peer.pairing.connecting')
+                        : peerStateCopy(peerView.gatewayState, t, peerView.deniedReason)}</p>
+                      <div className="zr-wizard-row">
+                        <button type="button" className="zr-wizard-btn" onClick={() => setStep('pick')}>{t('wizard.back')}</button>
+                        {peerView?.configured === true && <button
+                          type="button"
+                          className="zr-wizard-btn"
+                          disabled={peerBusyNode !== null}
+                          onClick={() => {
+                            if (!window.confirm(t('wizard.peer.leaveConfirm'))) return
+                            void runPeerLeave().then(() => setModalOpen(false))
+                          }}
+                        >{t('wizard.peer.leave')}</button>}
+                      </div>
+                      {peerActionFailed && <p className="zr-wizard-notice" data-tone="error">{t('wizard.peer.actionFailed')}</p>}
+                    </div>
+                  )}
+                </section>
+              </div>
+            ) : null}
+
+            {step === 'verify' && wizardRole !== 'peer' ? (
               <>
                 <div className="zr-wizard-modalBody">
                   <p className="zr-wizard-stepIntro">{t('wizard.modal.step3Desc')}</p>
-                  {wizardRole === 'peer' ? (
-                    /* PG-9: the peer branch's three-light self-check — the
-                        identity, the admission state and device discovery,
-                        all read off the polled peer status. */
-                    <>
-                      <div className="zr-wizard-serviceInfo">
-                        <span className="zr-wizard-dot" data-state={peerLights.admission} />
-                        <span className="zr-wizard-lightName">{(peerView?.configured === true || peerView?.gatewayState === 'identity-error') ? peerStateCopy(peerView!.gatewayState, t, peerView?.deniedReason) : t('wizard.peer.notJoined')}</span>
-                        <span className="zr-wizard-hint">{peerView?.configured === true && peerView.networkId !== undefined ? peerView.networkId : ''}</span>
-                      </div>
-                      <ul className="zr-wizard-lights">
-                        {PEER_LIGHT_ORDER.map(({ key, light }) => {
-                          const state = peerLights[light]
-                          // The admission light's amber reads 「等待网络管理
-                          // 员批准」 instead of the generic 待验证 when the
-                          // gateway said pending. PC-14a: the discovery
-                          // light's line explains the body's own sync verdict
-                          // (ready / waiting / ignored / partial with counts
-                          // / blocked / not-mounted / unknown) — derived once
-                          // off the polled view, never re-guessed here.
-                          const labelText = light === 'identity' && peerView?.gatewayState === 'identity-error'
-                            ? t('wizard.peer.identityError')
-                            : light === 'admission' && peerView?.gatewayState === 'pending-approval'
-                              ? t('wizard.peer.pendingApproval')
-                              : light === 'discovery'
-                                ? t(peerDiscovery.copyKey, peerDiscovery.copyParams)
-                                : t(LIGHT_LABEL[state])
-                          return (
-                            <li key={key} className="zr-wizard-light" data-state={state}>
-                              <div className="zr-wizard-lightMain">
-                                <span className="zr-wizard-dot" data-state={state} />
-                                <span className="zr-wizard-lightName">{t(key)}</span>
-                              </div>
-                              <span className="zr-wizard-lightState" data-state={state}>{labelText}</span>
-                            </li>
-                          )
-                        })}
-                      </ul>
-                      {peerNotice === 'trustOk' ? (
-                        <p className="zr-wizard-notice" data-tone="ok">{t('wizard.peer.trustOk')}</p>
-                      ) : null}
-                      {peerActionFailed ? (
-                        <p className="zr-wizard-notice" data-tone="error">{t('wizard.peer.actionFailed')}</p>
-                      ) : null}
-                    </>
-                  ) : wizardRole === 'host' ? (
+                  {wizardRole === 'host' ? (
                     <>
                       {caddyPath ? (
                         <div className="zr-wizard-serviceBar" data-zen-remote="wizard-caddy-controls">
@@ -3233,7 +3232,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                     type="button"
                     className="zr-wizard-btn"
                     disabled={disabled}
-                    onClick={() => setStep(wizardRole === 'peer' ? 'pick' : 'configure')}
+                    onClick={() => setStep('configure')}
                   >
                     {t('wizard.back')}
                   </button>
@@ -3267,31 +3266,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       >
                         {desktopPairing !== undefined && desktopPairing.expiresAt > now ? t('wizard.desktop.regenerate') : t('wizard.desktop.generate')}
                       </button>
-                    ) : null}
-                    {/* PG-9: the peer branch's reprobe — the punch rounds
-                        report through the status poll. */}
-                    {wizardRole === 'peer' && peerView?.configured === true ? (
-                      <>
-                        <button
-                          type="button"
-                          className="zr-wizard-btn zr-wizard-btnPrimary"
-                          disabled={peerBusyNode !== null}
-                          onClick={() => { void runPeerNodeAction(CLIENT_PEER_REPROBE_ROUTE, '', {}) }}
-                        >
-                          {t('wizard.devicesModal.retest')}
-                        </button>
-                        <button
-                          type="button"
-                          className="zr-wizard-btn"
-                          disabled={peerBusyNode !== null}
-                          onClick={() => {
-                            if (!window.confirm(t('wizard.peer.leaveConfirm'))) return
-                            void runPeerLeave().then(() => setModalOpen(false))
-                          }}
-                        >
-                          {t('wizard.peer.leave')}
-                        </button>
-                      </>
                     ) : null}
                     {/* MS-8: keep adding servers without leaving the wizard —
                         until the pool is full. */}

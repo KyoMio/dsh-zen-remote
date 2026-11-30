@@ -72,7 +72,8 @@ test('OAuth pairing keeps the gateway editable and exposes network edits and edg
   assert.match(pairing, /<option value="manual">/)
   assert.match(pairing, /'create', \{ name: name\.trim\(\), admissionMode \}/)
   assert.match(pairing, /'rename', \{ networkId: network\.id, name: rename\.trim\(\) \}/)
-  assert.match(pairing, /values\.map\(\(\{ relayId, rttMs \}\)/)
+  const success = readFileSync(new URL('../src/client/wizard/PeerSuccess.tsx', import.meta.url), 'utf8')
+  assert.match(success, /values\.map\(\(\{ relayId, rttMs \}\)/)
   assert.match(pairing, /const OFFICIAL_GATEWAY = typeof __zrOfficialPairingOrigin === 'string' \? __zrOfficialPairingOrigin : ''/)
   assert.match(pairing, /OFFICIAL_GATEWAY === '' && gatewayField/)
   assert.match(pairing, /OFFICIAL_GATEWAY !== '' && <details/)
@@ -82,10 +83,19 @@ test('OAuth pairing keeps the gateway editable and exposes network edits and edg
   assert.match(WIZARD_CSS, /12fr\).*88fr\)/)
 })
 
-test('the rejoin and legacy peer verification back actions return to role selection', () => {
+test('the rejoin and self-hosted result back actions return to peer configuration', () => {
   const wizard = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')
   assert.match(wizard, /setPeerFail\(null\)\s+openWizardAt\('pick', \{ role: 'peer' \}\)[\s\S]{0,100}wizard\.peer\.rejoin/)
-  assert.match(wizard, /setStep\(wizardRole === 'peer' \? 'pick' : 'configure'\)/)
+  assert.match(wizard, /backLabel=\{t\(peerJoinMode === 'gateway' \? 'wizard\.peer\.pairing\.backSelfHosted' : 'wizard\.peer\.pairing\.backInvite'\)\}\s+onBack=\{\(\) => setStep\('pick'\)\}/)
+})
+
+test('the self-hosted result uses the shared success view only after authorization, while OAuth can return to selection', () => {
+  const wizard = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')
+  const pairing = readFileSync(new URL('../src/client/wizard/PeerOAuthPairing.tsx', import.meta.url), 'utf8')
+  assert.match(wizard, /peerView\?\.configured === true && peerView\.gatewayState === 'authorized' \? \(\s+<PeerSuccess/)
+  assert.match(pairing, /stage === 'online' && live !== undefined && <PeerSuccess[\s\S]*onBack=\{\(\) => setStage\('select'\)\}/)
+  assert.match(wizard, /sessionStorage\.setItem\(PEER_JOIN_RESUME, peerAdvActive \? 'advanced' : peerJoinMode\)[\s\S]*window\.location\.reload\(\)/)
+  assert.doesNotMatch(wizard, /PEER_LIGHT_ORDER/)
 })
 
 test('initialStep and isWizardConfigured', () => {

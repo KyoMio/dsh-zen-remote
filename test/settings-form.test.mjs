@@ -1103,6 +1103,25 @@ test('derivePeerStatusView: configured fields, capacity, sync, identityError, re
   assert.equal(isRttCapDemotion(rttView.peers[1]), false)
 })
 
+test('derivePeerStatusView keeps the shared result data only when present and valid', () => {
+  const status = derivePeerStatusView({
+    relayRoute: 'hk',
+    natType: 'cone',
+    relayEdgeProbes: [
+      { relayId: 'hk', rttMs: 0 },
+      { relayId: 'jp', rttMs: null },
+      { relayId: 'us', rttMs: -1 },
+      { relayId: 'eu', rttMs: '2' },
+      null,
+    ],
+  })
+  assert.equal(status.relayRoute, 'hk')
+  assert.equal(status.natType, 'cone')
+  assert.deepEqual(status.relayEdgeProbes, [{ relayId: 'hk', rttMs: 0 }, { relayId: 'jp', rttMs: null }])
+  const legacy = derivePeerStatusView({ relayRoute: false, natType: null })
+  for (const key of ['relayRoute', 'natType', 'relayEdgeProbes']) assert.ok(!(key in legacy))
+})
+
 test('debugExportFileName stamps host / client / peer roles', () => {
   const now = new Date(2026, 10, 10, 9, 7)
   const pad = (n) => String(n).padStart(2, '0')

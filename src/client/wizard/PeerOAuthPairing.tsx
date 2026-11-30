@@ -1,15 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 
-import { CLIENT_PEER_LEAVE_ROUTE, CLIENT_PEER_PAIRING_ROUTE, CLIENT_PEER_STATUS_ROUTE } from '../../client-data/settings-form.ts'
+import { CLIENT_PEER_LEAVE_ROUTE, CLIENT_PEER_PAIRING_ROUTE, CLIENT_PEER_STATUS_ROUTE, derivePeerStatusView, type PeerStatusView } from '../../client-data/settings-form.ts'
 import type { NS } from '../locales.ts'
+import { PeerSuccess, RelayProbeChips } from './PeerSuccess.tsx'
 
 declare const __zrOfficialPairingOrigin: string
 const OFFICIAL_GATEWAY = typeof __zrOfficialPairingOrigin === 'string' ? __zrOfficialPairingOrigin : ''
 type Network = { id: string; name: string; admissionMode: 'key' | 'manual' | 'both' }
 type RelayProbe = { relayId: string; rttMs: number | null }
 type Stage = 'input' | 'authorize' | 'select' | 'joining' | 'online'
-type LiveStatus = { nodeId?: string; natType?: string; mountedCount?: number; gatewayState?: string }
 
 async function pairing<T>(action: string, input: Record<string, unknown> = {}, signal?: AbortSignal): Promise<T> {
   const res = await fetch(CLIENT_PEER_PAIRING_ROUTE, {
@@ -50,11 +50,9 @@ export function PeerOAuthPairing({ t, prepare, onStep, onDone }: PropsLocale<typ
   const [creating, setCreating] = useState(false)
   const [admissionMode, setAdmissionMode] = useState<'both' | 'manual'>('both')
   const [pending, setPending] = useState(false)
-  const [route, setRoute] = useState('')
-  const [probes, setProbes] = useState<RelayProbe[]>([])
   const [preview, setPreview] = useState<RelayProbe[] | null>(null)
   const [retest, setRetest] = useState(0)
-  const [live, setLive] = useState<LiveStatus>({})
+  const [live, setLive] = useState<PeerStatusView>()
   const started = useRef(false)
   const flow = useRef<AbortController | null>(null)
 
@@ -124,22 +122,18 @@ export function PeerOAuthPairing({ t, prepare, onStep, onDone }: PropsLocale<typ
           if (state !== 'pending') throw new Error(state)
         } else {
           const res = await fetch(CLIENT_PEER_STATUS_ROUTE, { signal: abort.signal, cache: 'no-store' })
-          const status = res.ok ? await res.json() : null
+          const status = res.ok ? derivePeerStatusView(await res.json()) : null
           if (abort.signal.aborted) return
           if (stage === 'online') {
-            if (status !== null) setLive(status)
-            if (status?.networkId === selected && status?.gatewayState === 'authorized') {
-              setRoute(typeof status.relayRoute === 'string' ? status.relayRoute : '')
-              setProbes(Array.isArray(status.relayEdgeProbes) ? status.relayEdgeProbes : [])
-            } else if (status !== null && (status.networkId !== selected ||
+            if (status !== null && (status.networkId !== selected ||
               ['revoked', 'incompatible', 'paused', 'mismatch'].includes(status.gatewayState))) {
               throw new Error('denied')
             }
+            if (status !== null) setLive(status)
             interval = setTimeout(() => void poll(), 1000)
             return
           }
           if (status?.networkId === selected && status?.gatewayState === 'authorized' && status.nodeId) {
-            setRoute(typeof status.relayRoute === 'string' ? status.relayRoute : '')
             setLive(status)
             setStage('online')
             return
@@ -210,11 +204,6 @@ export function PeerOAuthPairing({ t, prepare, onStep, onDone }: PropsLocale<typ
 
   const best = preview?.reduce<RelayProbe | undefined>((current, probe) =>
     probe.rttMs !== null && (current?.rttMs == null || probe.rttMs < current.rttMs) ? probe : current, undefined)
-  const chipList = (values: RelayProbe[], recommended?: string) => <ul className="zr-wizard-relayChips">
-    {values.map(({ relayId, rttMs }) => <li key={relayId} data-recommended={recommended === relayId}>
-      {relayId}: {rttMs === null ? (t('wizard.peer.pairing.unreachable')) : `${rttMs} ms`}
-    </li>)}
-  </ul>
   const begin = (mode: 'browser' | 'device') => {
     if (gateway.trim() === '') {
       setError('missing-gateway')
@@ -312,7 +301,7 @@ export function PeerOAuthPairing({ t, prepare, onStep, onDone }: PropsLocale<typ
             <h3>{t('wizard.peer.pairing.latency')}</h3>
             {preview === null ? <p role="status">{t('wizard.peer.pairing.measuring')}</p> : preview.length === 0
               ? <p>{t('wizard.peer.pairing.noMeasurements')}</p>
-              : chipList(preview, best?.relayId)}
+              : <RelayProbeChips t={t} values={preview} recommended={best?.relayId} />}
             {best !== undefined && <p>{t('wizard.peer.pairing.recommended')}: {best.relayId}</p>}
             <button type="button" className="zr-wizard-btn" onClick={() => setRetest((value) => value + 1)}>{t('wizard.peer.pairing.retest')}</button>
           </section>}
@@ -327,24 +316,14 @@ export function PeerOAuthPairing({ t, prepare, onStep, onDone }: PropsLocale<typ
         </>
       )}
       {stage === 'joining' && <p role="status">{pending ? (t('wizard.peer.pairing.pending')) : (t('wizard.peer.pairing.connecting'))}</p>}
-      {stage === 'online' && <div className="zr-wizard-formStack">
-        <p role="status" className="zr-wizard-peerSuccess">{t('wizard.peer.pairing.online')} · {networks.find((network) => network.id === selected)?.name}</p>
-        <div className="zr-wizard-statusCards">
-          <div><strong>{t('wizard.peer.pairing.relay')}</strong><p>{route || (t('wizard.peer.pairing.primary'))}</p></div>
-          <div><strong>STUN / NAT</strong><p>{live.natType || (t('wizard.peer.pairing.unknown'))}</p></div>
-          <div><strong>{t('wizard.peer.pairing.controlPlane')}</strong><p>{live.gatewayState === 'authorized' ? (t('wizard.peer.pairing.connected')) : (t('wizard.peer.pairing.reconnecting'))}</p></div>
-        </div>
-        {probes.length > 0 && chipList(probes)}
-        <details className="zr-wizard-networkCard">
-          <summary>{t('wizard.peer.pairing.status')}</summary>
-          <p>{t('wizard.peer.pairing.nodeId')}: {live.nodeId}</p>
-          <p>{t('wizard.peer.pairing.mounted')}: {live.mountedCount ?? '—'}</p>
-        </details>
-        <div className="zr-wizard-row">
-          <button type="button" className="zr-wizard-btn" onClick={() => setStage('select')}>{t('wizard.peer.pairing.backNetworks')}</button>
-          <button type="button" className="zr-wizard-btn zr-wizard-btnPrimary" onClick={onDone}>{t('wizard.peer.pairing.done')}</button>
-        </div>
-      </div>}
+      {stage === 'online' && live !== undefined && <PeerSuccess
+        t={t}
+        status={live}
+        networkLabel={networks.find((network) => network.id === selected)?.name}
+        backLabel={t('wizard.peer.pairing.backNetworks')}
+        onBack={() => setStage('select')}
+        onDone={onDone}
+      />}
       {(stage === 'authorize' || stage === 'joining') && <button type="button" className="zr-wizard-btn" disabled={busy} onClick={() => void cancel()}>{t('wizard.peer.pairing.cancel')}</button>}
     </div>
   )
