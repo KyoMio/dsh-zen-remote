@@ -224,7 +224,7 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
       ...buildAuthRoutes(),
       ...buildAccountRoutes(),
       ...buildNetworkRoutes(),
-      ...(options.pairingOAuth !== undefined ? buildPairingOAuthRoutes(options.pairingOAuth) : []),
+      ...(options.pairingOAuth !== undefined ? buildPairingOAuthRoutes(options.pairingOAuth, options.relayAuthority) : []),
       ...(options.relayAuthority !== undefined ? buildRelayControlRoutes(options.relayAuthority, options.onRelayNat) : []),
       ...buildAdminRoutes(),
       ...(options.topology !== undefined ? buildTopologyRoutes() : []),

@@ -199,7 +199,10 @@ export async function startRelayEdge(options: RelayEdgeOptions) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 4096, perMessageDeflate: false });
   server.on('request', (req, res) => {
     const isProbe = req.method === 'GET' && req.url === '/edge/v1/ping';
-    res.writeHead(isProbe ? (draining || now() >= expiresAt ? 503 : 204) : 404, { 'cache-control': 'no-store' });
+    res.writeHead(isProbe ? (draining || now() >= expiresAt ? 503 : 204) : 404, {
+      'cache-control': 'no-store',
+      ...(isProbe ? { 'access-control-allow-origin': '*' } : {}),
+    });
     res.end();
   });
   server.on('upgrade', (req, socket, head) => {

@@ -37,6 +37,10 @@ export declare class PairingOAuthClient {
         expiresAt: number | null;
     };
     networks(): Promise<PairingNetwork[]>;
+    profile(): Promise<{
+        email: string;
+    }>;
+    relays(networkId: string): Promise<unknown[]>;
     create(name: string, admissionMode?: PairingNetwork['admissionMode']): Promise<PairingNetwork>;
     rename(networkId: string, name: string): Promise<PairingNetwork>;
     permit(networkId: string, publicKey: string): Promise<{

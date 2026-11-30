@@ -132,6 +132,7 @@ test('PG-9 status: the mapped peer list rides without any key material', async (
       networkId: '0123456789abcdef',
       gatewayOrigin: 'http://10.0.0.1:4088',
       maxPeers: 8,
+      natType: 'cone',
       maxServers: 8,
       mountedCount: 1,
       limitReached: false,

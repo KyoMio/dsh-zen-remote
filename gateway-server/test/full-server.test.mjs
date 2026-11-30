@@ -259,6 +259,11 @@ test('pairing OAuth isolates account and scope, and the live gateway consumes a 
   });
   assert.equal((await call('POST', '/networks', { name: 'Unscoped' }, headers)).json.error.code, 'invalid_scope');
   assert.equal((await api(base, 'GET', '/api/v1/networks', { headers })).status, 401);
+  assert.equal((await call('GET', '/profile')).status, 401);
+  assert.deepEqual((await call('GET', '/profile', undefined, headers)).json.data, { email: account.email });
+  assert.equal((await call('GET', `/networks/${network.id}/relays`)).status, 401);
+  assert.deepEqual((await call('GET', `/networks/${network.id}/relays`, undefined, headers)).json.data, []);
+  assert.equal((await call('GET', '/networks/ffffffffffffffff/relays', undefined, headers)).status, 404);
 
   const node = identity();
   const issuePermit = async (id) => (await call('POST', `/networks/${id}/permit`, { public_key: node.publicKeyHex }, headers)).json.data.permit;

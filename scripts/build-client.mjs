@@ -5,6 +5,12 @@ import { fileURLToPath } from 'node:url'
 const root = dirname(fileURLToPath(new URL('../package.json', import.meta.url)))
 const buildDir = join(root, '.client-build')
 const outputPath = join(root, 'lib', 'client.js')
+const pairingOrigin = process.env.ZR_OFFICIAL_PAIRING_ORIGIN?.trim() || ''
+const pairingUrl = pairingOrigin ? new URL(pairingOrigin) : null
+if (pairingUrl && (pairingUrl.protocol !== 'https:' || pairingUrl.username || pairingUrl.password ||
+  pairingUrl.pathname !== '/' || pairingUrl.search || pairingUrl.hash)) {
+  throw new Error('ZR_OFFICIAL_PAIRING_ORIGIN must be an HTTPS origin')
+}
 
 async function collectSources(dir, { rel = '' } = {}) {
   const sources = new Map()
@@ -56,6 +62,7 @@ const modules = order
 
 const wrapped = [
   'window.__ModuleLoader__.load({ id: "dsh-zen-remote", factory: (require) => {',
+  `var __zrOfficialPairingOrigin = ${JSON.stringify(pairingUrl?.origin ?? '')};`,
   'var __modules = {};',
   modules,
   'var __cache = {};',

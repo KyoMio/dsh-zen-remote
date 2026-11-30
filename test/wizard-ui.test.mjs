@@ -53,7 +53,9 @@ import { WIZARD_CSS } from '../src/client/wizard/wizard-css.ts'
 
 test('browser pairing offers the supported headless command with a placeholder gateway', () => {
   const pairing = readFileSync(new URL('../src/client/wizard/PeerOAuthPairing.tsx', import.meta.url), 'utf8')
-  assert.match(pairing, /<summary>[^\n]*Use a device code/)
+  assert.match(pairing, /<summary>\{t\('wizard\.peer\.pairing\.cliTitle'\)\}/)
+  assert.match(en['wizard.peer.pairing.cliTitle'], /Use a device code/)
+  assert.match(zh['wizard.peer.pairing.cliTitle'], /设备码/)
   assert.match(pairing, /<code[^>]*>npx dsh-zen-remote peer join https:\/\/gateway\.example --oauth-device<\/code>/)
 })
 
@@ -66,11 +68,24 @@ test('the Device Code command wraps as a block instead of a flex input', () => {
 test('OAuth pairing keeps the gateway editable and exposes network edits and edge measurements', () => {
   const pairing = readFileSync(new URL('../src/client/wizard/PeerOAuthPairing.tsx', import.meta.url), 'utf8')
   assert.match(pairing, /value=\{gateway\} onChange=\{\(e\) => onGatewayChange/)
-  assert.match(pairing, /disabled=\{busy\} onClick=\{\(\) => \{\s*if \(gateway\.trim\(\) === ''\)/)
+  assert.match(pairing, /if \(gateway\.trim\(\) === ''\)/)
   assert.match(pairing, /<option value="manual">/)
   assert.match(pairing, /'create', \{ name: name\.trim\(\), admissionMode \}/)
-  assert.match(pairing, /'rename', \{ networkId: selected, name: rename\.trim\(\) \}/)
-  assert.match(pairing, /probes\.map\(\(\{ relayId, rttMs \}\)/)
+  assert.match(pairing, /'rename', \{ networkId: network\.id, name: rename\.trim\(\) \}/)
+  assert.match(pairing, /values\.map\(\(\{ relayId, rttMs \}\)/)
+  assert.match(pairing, /const OFFICIAL_GATEWAY = typeof __zrOfficialPairingOrigin === 'string' \? __zrOfficialPairingOrigin : ''/)
+  assert.match(pairing, /OFFICIAL_GATEWAY === '' && gatewayField/)
+  assert.match(pairing, /OFFICIAL_GATEWAY !== '' && <details/)
+  assert.match(pairing, /stage !== 'select' \|\| selected === ''/)
+  assert.match(pairing, /credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer'/)
+  assert.match(WIZARD_CSS, /88fr\).*12fr\)/)
+  assert.match(WIZARD_CSS, /12fr\).*88fr\)/)
+})
+
+test('the rejoin and legacy peer verification back actions return to role selection', () => {
+  const wizard = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')
+  assert.match(wizard, /setPeerFail\(null\)\s+openWizardAt\('pick', \{ role: 'peer' \}\)[\s\S]{0,100}wizard\.peer\.rejoin/)
+  assert.match(wizard, /setStep\(wizardRole === 'peer' \? 'pick' : 'configure'\)/)
 })
 
 test('initialStep and isWizardConfigured', () => {

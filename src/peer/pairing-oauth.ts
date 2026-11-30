@@ -237,6 +237,19 @@ export class PairingOAuthClient {
     return result.map((item) => this.#network(item))
   }
 
+  async profile(): Promise<{ email: string }> {
+    const data = await this.#authenticated('/profile', 'GET') as { email?: unknown } | null
+    if (typeof data?.email !== 'string') throw new PairingError('invalid-profile-response', 502)
+    return { email: data.email }
+  }
+
+  async relays(networkId: string): Promise<unknown[]> {
+    if (!/^[0-9a-f]{16}$/.test(networkId)) throw new PairingError('invalid-device-or-network')
+    const data = await this.#authenticated(`/networks/${networkId}/relays`, 'GET')
+    if (!Array.isArray(data)) throw new PairingError('invalid-relays-response', 502)
+    return data.slice(0, 32)
+  }
+
   #network(item: unknown): PairingNetwork {
     const network = item as Partial<PairingNetwork> | null
     if (typeof network?.id !== 'string' || !/^[0-9a-f]{16}$/.test(network.id) || typeof network.name !== 'string' ||

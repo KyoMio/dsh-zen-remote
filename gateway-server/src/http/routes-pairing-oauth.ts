@@ -1,4 +1,5 @@
 import { normalizeNetworkId, normalizePublicKeyHex } from '../peer-hub/peer-crypto.js';
+import type { RelayAuthority } from '../peer-hub/relay-authority.js';
 import type { NetworkRecord, UserRecord } from '../store/types.js';
 import { ApiError, currentSessionTokenHash, readJsonObjectBody, requestClientIp, requireUser, sendOk, SlidingWindowRateLimiter } from './auth.js';
 import type { RouteContext, RouteDef } from './auth.js';
@@ -25,7 +26,7 @@ function readConsent(body: Record<string, unknown>): { flow: 'browser' | 'device
   return { flow, id };
 }
 
-export function buildPairingOAuthRoutes(oauth: PairingOAuth): RouteDef[] {
+export function buildPairingOAuthRoutes(oauth: PairingOAuth, relayAuthority?: RelayAuthority): RouteDef[] {
   const starts = new SlidingWindowRateLimiter(60_000, 25);
   const deviceLookup = new SlidingWindowRateLimiter(60_000, 12);
   const route = (method: string, path: string, handler: RouteDef['handler']): RouteDef => ({
@@ -89,6 +90,15 @@ export function buildPairingOAuthRoutes(oauth: PairingOAuth): RouteDef[] {
     route('GET', '/networks', async (ctx) => {
       const user = await account(ctx, 'networks:read');
       sendOk(ctx.res, (await ctx.store.listNetworksByOwner(user.id)).map(networkView));
+    }),
+    route('GET', '/profile', async (ctx) => {
+      const user = await account(ctx, 'networks:read');
+      sendOk(ctx.res, { email: user.email });
+    }),
+    route('GET', '/networks/:id/relays', async (ctx, params) => {
+      const user = await account(ctx, 'networks:read');
+      const network = await loadOwnedNetwork(ctx, user.id, params['id'] ?? '');
+      sendOk(ctx.res, relayAuthority?.metersNetwork(network.id) ? relayAuthority.healthyRelays() : []);
     }),
     route('POST', '/networks', async (ctx) => {
       const user = await account(ctx, 'networks:write');

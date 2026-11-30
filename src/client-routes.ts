@@ -523,6 +523,7 @@ function peerStatusBodyOf(engine: PeerEngine, options: ClientHandlerOptions): Re
     ...(typeof status.forceRelay === 'boolean' ? { forceRelay: status.forceRelay } : {}),
     ...(typeof status.relayRoute === 'string' ? { relayRoute: status.relayRoute } : {}),
     ...(status.relayEdgeProbes !== undefined ? { relayEdgeProbes: status.relayEdgeProbes } : {}),
+    ...(status.natType !== undefined ? { natType: status.natType } : {}),
     maxServers,
     mountedCount,
     limitReached: mountedCount >= maxServers,
@@ -1323,6 +1324,10 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             responseJson(res, 200, { ok: true, ...pairing.status() })
           } else if (body.action === 'networks') {
             responseJson(res, 200, { ok: true, networks: await pairing.networks() })
+          } else if (body.action === 'profile') {
+            responseJson(res, 200, { ok: true, ...await pairing.profile() })
+          } else if (body.action === 'relays' && typeof body.networkId === 'string') {
+            responseJson(res, 200, { ok: true, relays: await pairing.relays(body.networkId) })
           } else if (body.action === 'create' && typeof body.name === 'string') {
             const mode = body.admissionMode
             if (mode !== undefined && mode !== 'key' && mode !== 'manual' && mode !== 'both') throw new PairingError('invalid-mode')
