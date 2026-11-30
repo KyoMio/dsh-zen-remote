@@ -168,7 +168,7 @@ export function PeerOAuthPairing({ t, active, prepare, onStep, onDone }: PropsLo
         await prepare()
         if (abort.signal.aborted) return
         started.current = true
-        const result = await pairing<{ authorizationUrl: string; userCode?: string }>('start', { mode, gateway: OFFICIAL_GATEWAY }, abort.signal)
+        const result = await pairing<{ authorizationUrl: string; userCode?: string }>('start', { mode }, abort.signal)
         if (abort.signal.aborted) return
         if (browser !== null && !browser.closed) browser.location.replace(result.authorizationUrl)
         setAuthorizationUrl(result.authorizationUrl)

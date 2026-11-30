@@ -73,7 +73,7 @@ test('OAuth pairing uses the injected gateway and exposes network edits and edge
   const success = readFileSync(new URL('../src/client/wizard/PeerSuccess.tsx', import.meta.url), 'utf8')
   assert.match(success, /values\.map\(\(\{ relayId, rttMs \}\)/)
   assert.match(pairing, /const OFFICIAL_GATEWAY = typeof __zrOfficialPairingOrigin === 'string' \? __zrOfficialPairingOrigin : ''/)
-  assert.match(pairing, /'start', \{ mode, gateway: OFFICIAL_GATEWAY \}/)
+  assert.match(pairing, /'start', \{ mode \}/)
   assert.doesNotMatch(pairing, /gatewayField|zr-pairing-gateway|onGatewayChange/)
   assert.match(pairing, /stage !== 'select' \|\| selected === ''/)
   assert.match(pairing, /credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer'/)

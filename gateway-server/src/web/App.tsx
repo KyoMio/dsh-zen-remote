@@ -23,7 +23,6 @@ import { LoginView } from './components/LoginView';
 import type { LoginMode } from './components/LoginView';
 import { NetworkView, NewNetworkModal } from './components/NetworkView';
 import type { NetworkPatchInput, NewNetworkInput } from './components/NetworkView';
-import { PairingAuthorization } from './components/PairingAuthorization';
 import { TopBar } from './components/TopBar';
 import type { ViewKind } from './components/TopBar';
 import { LOCALE_STORAGE_KEY, resolveLocale, translate } from './i18n/locales';
@@ -833,10 +832,6 @@ export function App() {
         onToggleLocale={handleToggleLocale}
       />
     );
-  }
-
-  if (window.location.pathname === '/pairing-authorization') {
-    return <PairingAuthorization client={client} locale={locale} onLogout={() => void handleLogout()} />;
   }
 
   const quotaCreateBlocked =

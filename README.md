@@ -171,6 +171,8 @@ Open **Plugins → `dsh-zen-remote`** in DSH. The **Remote Access &amp; Device P
 
 Link multiple computers across LANs, home routers, and NATs into one bidirectional mesh — **zero public IPs on member computers** and **no per-machine pairing codes**, while keeping each computer's own Phone / Browser PWA and Web Push fully active.
 
+Official browser and device-code OAuth are available only in plugin builds with a build-time `ZR_OFFICIAL_PAIRING_ORIGIN`. The open-source gateway does not provide OAuth: use a gateway account and password, an invite, or manual approval.
+
 #### 1. Deploy the Self-Hosted Relay Gateway (`gateway-server/`, Once per Team or Self)
 
 > [!IMPORTANT]

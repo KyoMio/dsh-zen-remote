@@ -15,7 +15,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { startGateway } from '../dist/main.js';
 import { createGatewayApiServer } from '../dist/server.js';
 import { resolveGatewayConfig } from '../dist/config.js';
-import { PAIRING_OAUTH_CLIENT_ID, PairingOAuth, parsePairingRedirect } from '../dist/http/pairing-oauth.js';
+import { OwnerPermits } from '../dist/peer-hub/owner-permits.js';
 import { SqliteStore } from '../dist/store/sqlite-store.js';
 import { DEFAULT_ADVANCED_TUNING } from '../dist/store/advanced-tuning.js';
 import { SETTINGS_KEYS } from '../dist/store/types.js';
@@ -216,116 +216,46 @@ async function authNode(ws, node, { networkId, joinKey, joinPermit, name }) {
   }));
 }
 
-test('pairing OAuth isolates account and scope, and the live gateway consumes a device-bound permit once', async (t) => {
-  const gateway = await startTestGateway({ pairingOAuthEnabled: true });
+test('password login issues one-time owner permits bound to the device and network', async (t) => {
+  const gateway = await startTestGateway();
   t.after(() => gateway.close());
   const base = `http://127.0.0.1:${gateway.port}`;
   const cookie = await login(base, ADMIN_EMAIL, ADMIN_PASSWORD);
-  const account = (await api(base, 'GET', '/api/v1/auth/me', { cookie })).json.data.user;
-  const network = (await api(base, 'POST', '/api/v1/networks', { cookie, body: { name: 'OAuth network' } })).json.data;
-  const manual = (await api(base, 'POST', '/api/v1/networks', {
-    cookie, body: { name: 'Manual OAuth network', admissionMode: 'manual' },
-  })).json.data;
-  const call = (method, pathname, body, headers, browserCookie) => api(base, method, `/api/v1/oauth${pathname}`, {
-    body, headers, cookie: browserCookie,
-  });
-  const verifier = crypto.randomBytes(32).toString('base64url');
-  const state = crypto.randomBytes(24).toString('base64url');
-  const redirect_uri = 'http://127.0.0.1:44382/oauth/callback';
-  const client_id = PAIRING_OAUTH_CLIENT_ID;
-  const begin = await call('POST', '/browser', {
-    client_id, scope: 'networks:read networks:join', device_name: 'Test Device', redirect_uri, state,
-    code_challenge: crypto.createHash('sha256').update(verifier).digest('base64url'), code_challenge_method: 'S256',
-  });
-  assert.equal(begin.status, 200);
-  const consent = { id: begin.json.data.request_id, flow: 'browser' };
-  assert.equal((await call('POST', '/consent', consent)).status, 401);
-  assert.equal((await call('POST', '/decision', { ...consent, allow: true, account_id: 'another-user' }, {}, cookie)).status, 400);
-  const approved = await call('POST', '/decision', { ...consent, allow: true, account_id: account.id }, {}, cookie);
-  assert.equal(approved.status, 200);
-  const callback = new URL(approved.json.data.redirect_uri);
-  assert.equal(callback.searchParams.get('state'), state);
-  const exchange = { client_id, grant_type: 'authorization_code', redirect_uri, code: callback.searchParams.get('code') };
-  assert.equal((await call('POST', '/token', { ...exchange, code_verifier: 'x'.repeat(43) })).json.error.code, 'invalid_grant');
-  const tokenResult = await call('POST', '/token', { ...exchange, code_verifier: verifier });
-  assert.equal(tokenResult.status, 200);
-  assert.equal(tokenResult.json.data.scope, 'networks:read devices:join');
-  assert.equal((await call('POST', '/token', { ...exchange, code_verifier: verifier })).json.error.code, 'invalid_grant');
-  const headers = { authorization: `Bearer ${tokenResult.json.data.access_token}` };
-  const networks = await call('GET', '/networks', undefined, headers);
-  assert.equal(networks.status, 200);
-  assert.deepEqual(networks.json.data.find((row) => row.id === network.id), {
-    id: network.id, name: network.name, admissionMode: 'both', maxPeers: network.maxPeers,
-  });
-  assert.equal((await call('POST', '/networks', { name: 'Unscoped' }, headers)).json.error.code, 'invalid_scope');
-  assert.equal((await api(base, 'GET', '/api/v1/networks', { headers })).status, 401);
-  assert.equal((await call('GET', '/profile')).status, 401);
-  assert.deepEqual((await call('GET', '/profile', undefined, headers)).json.data, { email: account.email });
-  assert.equal((await call('GET', `/networks/${network.id}/relays`)).status, 401);
-  assert.deepEqual((await call('GET', `/networks/${network.id}/relays`, undefined, headers)).json.data, []);
-  assert.equal((await call('GET', '/networks/ffffffffffffffff/relays', undefined, headers)).status, 404);
-
+  const network = (await api(base, 'POST', '/api/v1/networks', { cookie, body: { name: 'Owner proof' } })).json.data;
+  const other = (await api(base, 'POST', '/api/v1/networks', { cookie, body: { name: 'Other network' } })).json.data;
   const node = identity();
-  const issuePermit = async (id) => (await call('POST', `/networks/${id}/permit`, { public_key: node.publicKeyHex }, headers)).json.data.permit;
-  const authenticate = async (networkId, initiator, joinPermit) => {
+  const passwordLogin = (password) => api(base, 'POST', '/api/v1/auth/login', {
+    body: { email: ADMIN_EMAIL, password, devicePublicKeyHex: node.publicKeyHex },
+  });
+  assert.equal((await passwordLogin('incorrect')).status, 401);
+  for (const route of ['browser', 'device', 'token']) {
+    assert.equal((await api(base, 'POST', `/api/v1/oauth/${route}`, { body: {} })).status, 404);
+  }
+  const proof = await passwordLogin(ADMIN_PASSWORD);
+  assert.equal(proof.status, 200);
+  const permit = proof.json.data.ownerPermits[network.id];
+  assert.match(permit, /^[A-Za-z0-9_-]{43}$/);
+  const authenticate = async (networkId, initiator) => {
     const ws = await wsOpen(base);
     t.after(() => ws.terminate());
-    await authNode(ws, initiator, { networkId, joinPermit });
-    return { ws, message: await wsJson(ws) };
+    await authNode(ws, initiator, { networkId, joinPermit: permit });
+    return await wsJson(ws);
   };
-  const joinPermit = await issuePermit(network.id);
-  assert.equal((await authenticate(network.id, identity(), joinPermit)).message.type, 'denied');
-  assert.equal((await authenticate(network.id, node, joinPermit)).message.status, 'authorized');
-  assert.equal((await authenticate(network.id, node, joinPermit)).message.type, 'denied');
+  assert.equal((await authenticate(other.id, node)).type, 'denied');
+  assert.equal((await authenticate(network.id, identity())).type, 'denied');
+  assert.equal((await authenticate(network.id, node)).status, 'authorized');
+  assert.equal((await authenticate(network.id, node)).type, 'denied');
+  assert.equal((await gateway.store.listMembers(network.id)).find(({ nodeId }) => nodeId === node.nodeId)?.deviceRole, 'owner');
   assert.equal((await api(base, 'GET', '/api/v1/networks', { cookie })).json.data.find((row) => row.id === network.id).inviteUses, 0);
-
-  const pending = await authenticate(manual.id, node, await issuePermit(manual.id));
-  assert.equal(pending.message.status, 'pending');
-  const approve = await api(base, 'POST', `/api/v1/networks/${manual.id}/members/${node.nodeId}/approve`, { cookie, body: {} });
-  assert.equal(approve.status, 200);
-  assert.equal((await wsJson(pending.ws)).status, 'authorized');
-
-  const unused = await issuePermit(network.id);
-  assert.equal((await call('POST', '/revoke', {}, headers)).status, 200);
-  assert.equal((await call('GET', '/networks', undefined, headers)).status, 401);
-  assert.equal((await authenticate(network.id, node, unused)).message.type, 'denied');
 });
 
-test('pairing device grant enforces polling, denies and cancels, and expires with its real login', async () => {
+test('unused password owner permits expire', () => {
   let now = 1000;
-  let active = true;
-  const session = { userId: 'owner', sessionHash: 'session' };
-  const oauth = new PairingOAuth(async () => active ? session.userId : null, () => now);
-  const start = () => oauth.beginDevice({ client_id: PAIRING_OAUTH_CLIENT_ID, scope: 'networks:read', device_name: 'Headless' });
-  const poll = (device_code) => oauth.exchange({
-    client_id: PAIRING_OAUTH_CLIENT_ID, grant_type: 'urn:ietf:params:oauth:grant-type:device_code', device_code,
-  });
-  assert.equal(parsePairingRedirect('http://[::1]:12345/oauth/callback'), 'http://[::1]:12345/oauth/callback');
-  for (const url of ['http://localhost:90/oauth/callback', 'http://127.0.0.1:90/oauth/callback?a=1', 'http://127.1:90/oauth/callback']) {
-    assert.equal(parsePairingRedirect(url), null);
-  }
-  const first = start();
-  assert.equal(oauth.consentDetails('device', first.user_code).deviceName, 'Headless');
-  await assert.rejects(poll(first.device_code), { code: 'slow_down' });
-  now += 10_000;
-  await assert.rejects(poll(first.device_code), { code: 'authorization_pending' });
-  oauth.decide('device', first.user_code, session, true);
-  now += 10_000;
-  const token = await poll(first.device_code);
-  assert.equal(await oauth.authorize(token.access_token, 'networks:read'), session.userId);
-  await assert.rejects(oauth.authorize(token.access_token, 'devices:join'), { code: 'invalid_scope' });
-  active = false;
-  await assert.rejects(oauth.authorize(token.access_token, 'networks:read'), { code: 'invalid_token' });
-  const denied = start();
-  oauth.decide('device', denied.user_code, session, false);
-  now += 5000;
-  await assert.rejects(poll(denied.device_code), { code: 'access_denied' });
-  const canceled = start();
-  oauth.cancelDevice(canceled.device_code);
-  await assert.rejects(poll(canceled.device_code), { code: 'expired_token' });
-  const expired = start();
-  now += 600_000;
-  await assert.rejects(poll(expired.device_code), { code: 'expired_token' });
+  const permits = new OwnerPermits(() => now);
+  const binding = { networkId: '0123456789abcdef', publicKeyHex: 'a'.repeat(64) };
+  const permit = permits.issue('owner', binding.publicKeyHex, [binding.networkId])[binding.networkId];
+  now += 300_000;
+  assert.equal(permits.consume(permit, binding), null);
 });
 
 async function udpSocket() {

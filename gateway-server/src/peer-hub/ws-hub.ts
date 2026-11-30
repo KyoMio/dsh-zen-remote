@@ -21,7 +21,7 @@ import { randomBytes } from 'node:crypto';
 import type { Server as HttpServer, IncomingMessage } from 'node:http';
 import { isIP } from 'node:net';
 import type { Duplex } from 'node:stream';
-import type { PairingOAuth } from '../http/pairing-oauth.js';
+import type { VerifyJoinPermit } from './owner-permits.js';
 
 import { WebSocketServer } from 'ws';
 import type { RawData, WebSocket } from 'ws';
@@ -139,7 +139,7 @@ type PeerReportPath = (typeof PATH_REPORT_PATHS)[number];
 export interface PeerWsHubOptions {
   store: GatewayStore;
   reconnectGraceMs?: number;
-  pairingOAuth?: PairingOAuth;
+  verifyJoinPermit?: VerifyJoinPermit;
   relayAuthority?: RelayAuthority;
   relayMeter?: RelayUsageMeter;
   /** 秘密加密主密钥：入网时解密 joinKey 验证口令证明 */
@@ -344,7 +344,7 @@ function resolvePreAuthClientIp(
 export class PeerWsHub {
   readonly limiter: PeerRateLimiter;
   private readonly store: GatewayStore;
-  private readonly pairingOAuth: PairingOAuth | undefined;
+  private readonly verifyJoinPermit: VerifyJoinPermit | undefined;
   private readonly relayAuthority: RelayAuthority | undefined;
   private readonly relayMeter: RelayUsageMeter | undefined;
   private readonly masterKey: Buffer;
@@ -447,7 +447,7 @@ export class PeerWsHub {
 
   constructor(options: PeerWsHubOptions) {
     this.store = options.store;
-    this.pairingOAuth = options.pairingOAuth;
+    this.verifyJoinPermit = options.verifyJoinPermit;
     this.relayAuthority = options.relayAuthority;
     this.relayMeter = options.relayMeter;
     this.masterKey = options.masterKey;
@@ -1234,11 +1234,11 @@ export class PeerWsHub {
     try {
       let pairingOwnerId: string | undefined;
       if (message['joinPermit'] !== undefined) {
-        if (typeof message['joinPermit'] !== 'string' || proof !== undefined || isReconnect || this.pairingOAuth === undefined) {
+        if (typeof message['joinPermit'] !== 'string' || proof !== undefined || isReconnect || this.verifyJoinPermit === undefined) {
           deny(ws, 'pairing permit rejected');
           return null;
         }
-        const ownerId = await this.pairingOAuth.consumePermit(message['joinPermit'], { networkId, publicKeyHex });
+        const ownerId = await this.verifyJoinPermit(message['joinPermit'], { networkId, publicKeyHex });
         if (isAborted()) return null;
         if (ownerId !== network.ownerId || !this.admissionCurrent(ws, network.ownerId, epoch) ||
             (this.memberEpochs.get(connKey(networkId, nodeId)) ?? 0) !== memberEpoch) {

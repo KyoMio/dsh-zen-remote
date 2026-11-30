@@ -8,7 +8,6 @@ import netServer from 'node:net';
 import path from 'node:path';
 
 import { createPeerEngine } from '../../lib/peer/engine.js';
-import { PairingOAuthClient } from '../../lib/peer/pairing-oauth.js';
 import { createRelayPool } from '../../lib/relay-pool.js';
 import { createRelayHandler, loadServerId } from '../../lib/relay-server.js';
 import { ensurePeerIdentity, readPeerNetwork, readPeerRevokedNotice } from '../../lib/state-store.js';
@@ -386,6 +385,16 @@ async function startNode(t, gw, {
   return node;
 }
 
+async function passwordPermit(gw, networkId, publicKeyHex) {
+  const login = await api(gw.base, 'POST', '/api/v1/auth/login', {
+    body: { email: ADMIN_EMAIL, password: ADMIN_PASSWORD, devicePublicKeyHex: publicKeyHex },
+  });
+  assert.equal(login.status, 200);
+  const permit = login.json.data.ownerPermits[networkId];
+  assert.match(permit, /^[A-Za-z0-9_-]{43}$/);
+  return permit;
+}
+
 async function waitPeerOnline(node, peerNodeId, timeoutMs = 8000) {
   await waitFor(() => {
     const entry = node.relayPool.getByServerId(peerNodeId);
@@ -402,7 +411,6 @@ test('PeerEngine routes through its peer’s edge and falls back without remount
       ZR_GATEWAY_ADMIN_USER: ADMIN_EMAIL,
       ZR_GATEWAY_ADMIN_PASSWORD: ADMIN_PASSWORD,
       ZR_GATEWAY_UDP_ALT_PORT: '0',
-      ZR_GATEWAY_PAIRING_OAUTH: '1',
     }),
     port: 0,
   };
@@ -447,20 +455,7 @@ test('PeerEngine routes through its peer’s edge and falls back without remount
   const A = await startNode(t, gw, { name: 'edge-a-device', firewall: true, shared: ['s-edge'] });
   const B = await startNode(t, gw, { name: 'edge-b-device', firewall: true });
   const invite = inviteUri(gw, network.id, network.joinKey);
-  const pairing = new PairingOAuthClient();
-  t.after(() => pairing.cancel());
-  const { publicKeyHex, deviceName } = A.engine.pairingIdentity();
-  const { authorizationUrl } = await pairing.start({ gateway: gw.base, deviceName, mode: 'browser' });
-  const consent = { flow: 'browser', id: new URL(authorizationUrl).hash.slice(1) };
-  const verified = await api(gw.base, 'POST', '/api/v1/oauth/consent', { cookie: gw.adminCookie, body: consent });
-  assert.equal(verified.status, 200);
-  const allowed = await api(gw.base, 'POST', '/api/v1/oauth/decision', {
-    cookie: gw.adminCookie, body: { ...consent, account_id: verified.json.data.account.id, allow: true },
-  });
-  assert.equal(allowed.status, 200);
-  assert.equal((await fetch(allowed.json.data.redirect_uri)).status, 200);
-  await waitFor(() => pairing.status().state === 'ready', 'owner OAuth token');
-  const { permit } = await pairing.permit(network.id, publicKeyHex);
+  const permit = await passwordPermit(gw, network.id, A.engine.pairingIdentity().publicKeyHex);
   assert.deepEqual(await A.engine.joinNetwork(inviteUri(gw, network.id), permit), { ok: true });
   await B.engine.joinNetwork(invite);
   await edge.refresh();
@@ -519,7 +514,6 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
           ZR_GATEWAY_DEFAULT_MAX_PEERS: '8',
           ZR_GATEWAY_RELAY_RATE_KBPS: '4096',
           ZR_GATEWAY_UDP_ALT_PORT: String(altPort),
-          ZR_GATEWAY_PAIRING_OAUTH: 'true',
         }),
         port: 0,
       },
@@ -584,55 +578,21 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     assert.equal(B.followGates.length, 1);
   });
 
-  for (const mode of ['browser', 'device']) {
-    test(`pairing client completes ${mode} authorization and waits for the gateway handshake`, async (t) => {
-      const client = new PairingOAuthClient();
-      t.after(() => client.cancel());
-      const node = await startNode(t, gw, { name: `pairing-${mode}` });
-      const network = await createNetwork(gw, { mode: mode === 'device' ? 'manual' : 'key' });
-      const { publicKeyHex, deviceName } = node.engine.pairingIdentity();
-      const start = await client.start({ gateway: gw.base, deviceName, mode });
-      const id = mode === 'device' ? start.userCode : new URL(start.authorizationUrl).hash.slice(1);
-      const consent = { flow: mode, id };
-      const verify = await api(gw.base, 'POST', '/api/v1/oauth/consent', { cookie: gw.adminCookie, body: consent });
-      assert.equal(verify.status, 200);
-      const decision = await api(gw.base, 'POST', '/api/v1/oauth/decision', {
-        cookie: gw.adminCookie, body: { ...consent, account_id: verify.json.data.account.id, allow: true },
-      });
-      assert.equal(decision.status, 200);
-      if (mode === 'browser') {
-        const redirect = new URL(decision.json.data.redirect_uri);
-        const wrongState = new URL(redirect);
-        wrongState.searchParams.set('state', 'wrong');
-        assert.equal((await fetch(wrongState)).status, 400);
-        assert.equal(client.status().state, 'pending');
-        assert.equal((await fetch(redirect)).status, 200);
-      }
-      await waitFor(() => client.status().state === 'ready', `${mode} token`, 8000);
-      if (mode === 'browser') {
-        const created = await client.create('OAuth manual approvals', 'manual');
-        assert.equal(created.admissionMode, 'manual');
-        assert.deepEqual(await client.rename(created.id, 'Renamed by OAuth'), { ...created, name: 'Renamed by OAuth' });
-      }
-      const selected = (await client.networks()).find(({ id }) => id === network.id);
-      assert.deepEqual(selected, { id: network.id, name: network.name, admissionMode: network.admissionMode });
-      const { permit } = await client.permit(network.id, publicKeyHex);
-      assert.deepEqual(await node.engine.joinNetwork(inviteUri(gw, network.id), permit), { ok: true });
-      if (mode === 'device') {
-        await waitFor(() => node.engine.status().gatewayState === 'pending-approval', 'manual approval');
-        const approve = await api(gw.base, 'POST', `/api/v1/networks/${network.id}/members/${node.identity.nodeId}/approve`, {
-          cookie: gw.adminCookie, body: {},
-        });
-        assert.equal(approve.status, 200);
-      }
-      await waitFor(() => node.engine.status().gatewayState === 'authorized', 'pairing handshake');
-      assert.equal((await gw.store.listMembers(network.id)).find(({ nodeId }) => nodeId === node.identity.nodeId)?.deviceRole, 'owner');
-      await client.cancel();
-      assert.equal(node.engine.status().gatewayState, 'authorized');
-      assert.equal(readPeerNetwork(node.stateFile).everAdmitted, true);
-      assert.equal(readPeerNetwork(node.stateFile).joinKey, undefined);
+  test('password owner permit preserves manual network approval and device attribution', async (t) => {
+    const node = await startNode(t, gw, { name: 'manual-owner' });
+    const network = await createNetwork(gw, { mode: 'manual' });
+    const permit = await passwordPermit(gw, network.id, node.engine.pairingIdentity().publicKeyHex);
+    assert.deepEqual(await node.engine.joinNetwork(inviteUri(gw, network.id), permit), { ok: true });
+    await waitFor(() => node.engine.status().gatewayState === 'pending-approval', 'manual approval');
+    const approve = await api(gw.base, 'POST', `/api/v1/networks/${network.id}/members/${node.identity.nodeId}/approve`, {
+      cookie: gw.adminCookie, body: {},
     });
-  }
+    assert.equal(approve.status, 200);
+    await waitFor(() => node.engine.status().gatewayState === 'authorized', 'manual handshake');
+    assert.equal((await gw.store.listMembers(network.id)).find(({ nodeId }) => nodeId === node.identity.nodeId)?.deviceRole, 'owner');
+    assert.equal(readPeerNetwork(node.stateFile).everAdmitted, true);
+    assert.equal(readPeerNetwork(node.stateFile).joinKey, undefined);
+  });
 
   test('1. STUN self-check, reflexive registration, direct connect (no LAN) & WS reconnect re-probe', async (t) => {
     const net = await createNetwork(gw, { mode: 'key' });
