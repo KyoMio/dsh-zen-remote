@@ -104,6 +104,12 @@ export interface PinnedPeerKey {
   updatedAt: number
 }
 
+export interface PairingOAuthRecord {
+  gateway: string
+  token: string
+  expiresAt: number
+}
+
 export interface ZenRemoteStateFile {
   version: 1
   serverId?: string
@@ -117,6 +123,7 @@ export interface ZenRemoteStateFile {
   peerNetwork?: PeerNetworkRecord
   peerRevokedNotice?: PeerRevokedNotice
   pinnedPeers?: Record<string, PinnedPeerKey>
+  pairingOAuth?: PairingOAuthRecord
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -220,6 +227,23 @@ function normalizePinnedPeers(value: unknown): Record<string, PinnedPeerKey> | u
   return out
 }
 
+const PAIRING_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/
+
+function normalizePairingOAuth(value: unknown): PairingOAuthRecord | undefined {
+  if (!isPlainObject(value)) return undefined
+  const { gateway, token, expiresAt } = value
+  if (typeof gateway !== 'string' || typeof token !== 'string' || !PAIRING_TOKEN_PATTERN.test(token)) return undefined
+  if (!isFiniteNumber(expiresAt) || expiresAt <= 0) return undefined
+  try {
+    const parsed = new URL(gateway)
+    const loopback = parsed.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(parsed.hostname)
+    if ((parsed.protocol !== 'https:' && !loopback) || parsed.origin !== gateway) return undefined
+  } catch {
+    return undefined
+  }
+  return { gateway, token, expiresAt }
+}
+
 /**
  * Read and parse the state file, propagating storage failures. A missing
  * file (ENOENT) is the normal first run and reads as empty; a DAMAGED file
@@ -258,6 +282,8 @@ function readStateFileStrict(filePath: string): ZenRemoteStateFile {
     if (peerRevokedNotice !== undefined) state.peerRevokedNotice = peerRevokedNotice
     const pinnedPeers = normalizePinnedPeers(parsed.pinnedPeers)
     if (pinnedPeers !== undefined) state.pinnedPeers = pinnedPeers
+    const pairingOAuth = normalizePairingOAuth(parsed.pairingOAuth)
+    if (pairingOAuth !== undefined) state.pairingOAuth = pairingOAuth
     return state
   }
   // Not a legal version:1 container. Salvage a bare legal serverId (the
@@ -345,6 +371,7 @@ export function writeStateFile(filePath: string, updater: (current: ZenRemoteSta
   if (merged.peerNetwork !== undefined) out.peerNetwork = merged.peerNetwork
   if (merged.peerRevokedNotice !== undefined) out.peerRevokedNotice = merged.peerRevokedNotice
   if (merged.pinnedPeers !== undefined) out.pinnedPeers = merged.pinnedPeers
+  if (merged.pairingOAuth !== undefined) out.pairingOAuth = merged.pairingOAuth
   mkdirSync(dirname(filePath), { recursive: true })
   writeFileSync(`${filePath}.tmp`, JSON.stringify(out), { mode: 0o600 })
   // writeFileSync's mode only applies at creation; a leftover tmp from a
@@ -721,6 +748,14 @@ export function setPeerPreferredRelay(filePath: string, relayId: string | null):
 export type VerifyOrPinPeerKeyResult =
   | { ok: true; status: 'pinned-new' | 'matched' }
   | { ok: false; code: 'invalid-self-cert' | 'key-mismatch'; expectedPublicKeyHex?: string }
+
+export function readPairingOAuth(filePath: string): PairingOAuthRecord | undefined {
+  return readStateFile(filePath).pairingOAuth
+}
+
+export function writePairingOAuth(filePath: string, record: PairingOAuthRecord | undefined): void {
+  writeStateFile(filePath, (current) => ({ ...current, version: 1, pairingOAuth: record }))
+}
 
 /**
  * The local TOFU anchor for one peer's public key (PG-2), the defense

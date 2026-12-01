@@ -1,13 +1,22 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import type { PairingOAuthRecord } from '../state-store.js'
 
 const CLIENT_ID = 'zen-remote-pairing'
 const CALLBACK_PATH = '/oauth/callback'
 const REQUEST_PATH = '/api/v1/oauth'
 const DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
 const FLOW_TIMEOUT_MS = 10 * 60_000
+const MAX_TOKEN_TTL_SEC = 90 * 24 * 60 * 60
+const MAX_TIMEOUT_MS = 2_147_483_647
 const OPAQUE = /^[A-Za-z0-9_-]{43}$/
+
+export interface PairingOAuthStorage {
+  load(): PairingOAuthRecord | undefined
+  save(record: PairingOAuthRecord): void
+  clear(): void
+}
 
 export class PairingError extends Error {
   constructor(readonly code: string, readonly status = 400) { super(code) }
@@ -60,7 +69,10 @@ function waitForDevicePoll(ms: number, signal: AbortSignal): Promise<void> {
 export class PairingOAuthClient {
   #flow: Flow | undefined
 
-  constructor(private readonly fetchImpl: typeof fetch = fetch) {}
+  constructor(
+    private readonly fetchImpl: typeof fetch = fetch,
+    private readonly storage?: PairingOAuthStorage,
+  ) {}
 
   async #request(gateway: URL, path: string, method: string, body?: object, token?: string, signal?: AbortSignal): Promise<unknown> {
     const timeout = AbortSignal.timeout(8000)
@@ -89,27 +101,68 @@ export class PairingOAuthClient {
     flow.timer = undefined
   }
 
-  #setDeadline(flow: Flow, durationMs: number): void {
+  #armTimer(flow: Flow): void {
     this.#clearTimer(flow)
-    flow.deadline = Date.now() + durationMs
-    flow.timer = setTimeout(() => {
+    const remaining = flow.deadline - Date.now()
+    if (remaining <= 0) {
       flow.state = 'expired'
       flow.token = undefined
       flow.abort.abort()
-    }, durationMs)
+      this.storage?.clear()
+      return
+    }
+    flow.timer = setTimeout(() => {
+      if (this.#flow !== flow || flow.abort.signal.aborted) return
+      this.#armTimer(flow)
+    }, Math.min(MAX_TIMEOUT_MS, remaining))
     flow.timer.unref()
+  }
+
+  #setDeadline(flow: Flow, durationMs: number): void {
+    flow.deadline = Date.now() + durationMs
+    this.#armTimer(flow)
+  }
+
+  #syncFromStorage(): void {
+    if (this.#flow?.state === 'ready' && Date.now() >= this.#flow.deadline) {
+      this.#flow.state = 'expired'
+      this.#flow.token = undefined
+      this.#clearTimer(this.#flow)
+      this.storage?.clear()
+      return
+    }
+    if (this.#flow !== undefined && (this.#flow.state === 'pending' || this.#flow.state === 'ready')) return
+    const record = this.storage?.load()
+    if (record === undefined) return
+    if (record.expiresAt <= Date.now() || !OPAQUE.test(record.token)) {
+      this.storage?.clear()
+      return
+    }
+    let gateway: URL
+    try { gateway = parsePairingGateway(record.gateway) }
+    catch { this.storage?.clear(); return }
+    const flow: Flow = {
+      gateway,
+      abort: new AbortController(),
+      deadline: record.expiresAt,
+      state: 'ready',
+      token: record.token,
+    }
+    this.#flow = flow
+    this.#armTimer(flow)
   }
 
   #tokenReady(flow: Flow, result: unknown): void {
     if (flow.abort.signal.aborted || this.#flow !== flow) return
     const token = result as { access_token?: unknown; expires_in?: unknown } | null
     if (typeof token?.access_token !== 'string' || !OPAQUE.test(token.access_token) ||
-        typeof token.expires_in !== 'number' || !Number.isInteger(token.expires_in) || token.expires_in < 1 || token.expires_in > 600) {
+        typeof token.expires_in !== 'number' || !Number.isInteger(token.expires_in) || token.expires_in < 1 || token.expires_in > MAX_TOKEN_TTL_SEC) {
       throw new PairingError('invalid-token-response', 502)
     }
     flow.state = 'ready'
     flow.token = token.access_token
     this.#setDeadline(flow, token.expires_in * 1000)
+    this.storage?.save({ gateway: flow.gateway.origin, token: flow.token, expiresAt: flow.deadline })
   }
 
   async start(input: { gateway: unknown; deviceName: string; mode: 'browser' | 'device' }): Promise<{
@@ -198,7 +251,7 @@ export class PairingOAuthClient {
 
   async #exchange(flow: Flow, grant: object): Promise<void> {
     try {
-      this.#tokenReady(flow, await this.#request(flow.gateway, '/token', 'POST', { client_id: CLIENT_ID, ...grant }, undefined, flow.abort.signal))
+      this.#tokenReady(flow, await this.#request(flow.gateway, '/token', 'POST', { client_id: CLIENT_ID, persistent: true, ...grant }, undefined, flow.abort.signal))
     } catch (error) { this.#fail(flow, error) }
   }
 
@@ -208,7 +261,7 @@ export class PairingOAuthClient {
         await waitForDevicePoll(interval * 1000, flow.abort.signal)
         try {
           this.#tokenReady(flow, await this.#request(flow.gateway, '/token', 'POST', {
-            client_id: CLIENT_ID, grant_type: DEVICE_GRANT, device_code: code,
+            client_id: CLIENT_ID, persistent: true, grant_type: DEVICE_GRANT, device_code: code,
           }, undefined, flow.abort.signal))
           return
         } catch (error) {
@@ -222,13 +275,27 @@ export class PairingOAuthClient {
   }
 
   status(): { state: Flow['state'] | 'idle'; expiresAt: number | null } {
+    this.#syncFromStorage()
     return { state: this.#flow?.state ?? 'idle', expiresAt: this.#flow?.deadline ?? null }
   }
 
   async #authenticated(path: string, method: string, body?: object): Promise<unknown> {
+    this.#syncFromStorage()
     const flow = this.#flow
     if (flow?.state !== 'ready' || flow.token === undefined) throw new PairingError('not-authorized', 401)
-    return await this.#request(flow.gateway, path, method, body, flow.token, flow.abort.signal)
+    try {
+      return await this.#request(flow.gateway, path, method, body, flow.token, flow.abort.signal)
+    } catch (error) {
+      if (error instanceof PairingError && (error.status === 401 || error.code === 'invalid_token' || error.code === 'expired_token')) {
+        if (this.#flow === flow) {
+          flow.state = error.code === 'expired_token' ? 'expired' : 'failed'
+          flow.token = undefined
+          this.#clearTimer(flow)
+        }
+        this.storage?.clear()
+      }
+      throw error
+    }
   }
 
   async networks(): Promise<PairingNetwork[]> {
@@ -280,7 +347,16 @@ export class PairingOAuthClient {
 
   async cancel(): Promise<void> {
     const flow = this.#flow
-    if (flow === undefined) return
+    const stored = flow === undefined ? this.storage?.load() : undefined
+    this.storage?.clear()
+    if (flow === undefined) {
+      if (stored !== undefined && stored.expiresAt > Date.now() && OPAQUE.test(stored.token)) {
+        try {
+          await this.#request(parsePairingGateway(stored.gateway), '/revoke', 'POST', {}, stored.token).catch(() => {})
+        } catch {}
+      }
+      return
+    }
     const token = flow.token
     flow.state = 'canceled'
     flow.token = undefined

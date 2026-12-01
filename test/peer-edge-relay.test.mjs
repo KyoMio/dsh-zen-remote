@@ -293,3 +293,63 @@ test('manual preferredRelayId switches immediately, stays pinned over faster edg
   assert.equal(relay.relayId, 'fast')
   assert.ok(routeEvents.includes(slowOrigin))
 })
+
+test('pinned preferredRelayId retries on short interval and reclaims route after transient fallback', async (t) => {
+  const pinnedOrigin = await startMockRelayEdgeServer(t, { generation: 11 })
+  const backupOrigin = await startMockRelayEdgeServer(t, { generation: 12 })
+
+  const scheduled = []
+  const origSetTimeout = globalThis.setTimeout
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    if (ms === 3_000 || ms === 15_000 || ms === 300_000) scheduled.push({ fn, ms })
+    return origSetTimeout(fn, ms, ...args)
+  })
+
+  let pinnedReady = false
+  const catalog = {
+    type: 'relay-catalog',
+    relays: [
+      { relayId: 'pinned', name: 'San Jose (SJ)', origin: pinnedOrigin },
+      { relayId: 'backup', name: 'Taiwan (TW)', origin: backupOrigin },
+    ],
+    residences: [],
+  }
+  const relay = new PeerEdgeRelay({
+    identity: testIdentity(),
+    probeImpl: async (origin) => (origin === pinnedOrigin ? 140 : 60),
+    control(message) {
+      if (message.type === 'relay-ticket') {
+        const ticket = message.relayId === 'pinned' && !pinnedReady ? null : `ticket-${message.relayId}`
+        relay.handle({ type: 'relay-ticket', requestId: message.requestId, ticket })
+      } else if (message.type === 'relay-catalog') {
+        relay.handle(catalog)
+      }
+    },
+    receive() {},
+    routeChanged() {},
+    receiveRouteChanged() {},
+  })
+  t.after(() => relay.reset())
+
+  relay.setPreferredRelay('pinned')
+  relay.handle(catalog)
+  for (let i = 0; i < 60 && relay.relayId !== 'backup'; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  // Wait one microtask turn so #measure().finally() schedules the next probe
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(relay.relayId, 'backup', 'falls back when pinned edge transiently fails')
+  assert.equal(relay.preferredRelayId, 'pinned')
+  assert.ok(scheduled.some((entry) => entry.ms === 3_000 || entry.ms === 15_000), 'schedules fast retry when pinned relay is absent')
+  assert.ok(!scheduled.some((entry) => entry.ms === 300_000), 'does not sleep for 5m while missing preferred relay')
+
+  // Once pinned edge recovers, firing the scheduled retry reclaims the pinned edge
+  pinnedReady = true
+  const retry = scheduled.findLast((entry) => entry.ms === 3_000 || entry.ms === 15_000)
+  assert.ok(retry)
+  retry.fn()
+  for (let i = 0; i < 60 && relay.relayId !== 'pinned'; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.equal(relay.relayId, 'pinned', 'reclaims pinned edge on short retry interval')
+})

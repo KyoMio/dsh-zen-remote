@@ -32,6 +32,7 @@ import type { RelayClient, RelayHttpResult } from './relay-client.js'
 import { MAX_PAIRED_SERVERS } from './relay-pool.js'
 import type { RelayPool, RelayPoolEntryView } from './relay-pool.js'
 import { resolveDshVersion } from './relay-server.js'
+import { readPairingOAuth, writePairingOAuth } from './state-store.js'
 import { fromVirtual } from './virtual-id.js'
 
 export const CLIENT_ROUTE_PREFIX = '/_dsh/zen-remote/client'
@@ -161,6 +162,7 @@ export interface ClientHandlerOptions {
   getPeerEngine?: () => PeerEngine | undefined
   getPeerIdentityError?: () => string | undefined
   getPeerNetworkOrigin?: () => string | undefined
+  pairingStateFile?: string | undefined
 }
 
 export type ClientHandler = (req: IncomingMessage, res: ServerResponse) => Promise<void>
@@ -714,7 +716,12 @@ function synthesizeGatewayInvite(
 export function createClientHandler(options: ClientHandlerOptions): ClientHandler {
   const fetchImpl: FetchLike = options.fetchImpl ?? ((url, init) => fetch(url, init))
   const selectionCache = new Map<string, GatewaySelectionEntry>()
-  const pairing = new PairingOAuthClient((url, init) => fetchImpl(String(url), init))
+  const pairingStorage = options.pairingStateFile === undefined ? undefined : {
+    load: () => readPairingOAuth(options.pairingStateFile!),
+    save: (record: Parameters<typeof writePairingOAuth>[1]) => writePairingOAuth(options.pairingStateFile!, record),
+    clear: () => writePairingOAuth(options.pairingStateFile!, undefined),
+  }
+  const pairing = new PairingOAuthClient((url, init) => fetchImpl(String(url), init), pairingStorage)
   const resolveLang = (): 'zh' | 'en' => {
     const value = typeof options.lang === 'function' ? options.lang() : options.lang
     return value === 'en' ? 'en' : 'zh'

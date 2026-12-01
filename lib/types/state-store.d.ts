@@ -80,6 +80,11 @@ export interface PinnedPeerKey {
     firstSeenAt: number;
     updatedAt: number;
 }
+export interface PairingOAuthRecord {
+    gateway: string;
+    token: string;
+    expiresAt: number;
+}
 export interface ZenRemoteStateFile {
     version: 1;
     serverId?: string;
@@ -93,6 +98,7 @@ export interface ZenRemoteStateFile {
     peerNetwork?: PeerNetworkRecord;
     peerRevokedNotice?: PeerRevokedNotice;
     pinnedPeers?: Record<string, PinnedPeerKey>;
+    pairingOAuth?: PairingOAuthRecord;
 }
 export declare function isLegalServerId(value: unknown): value is string;
 /**
@@ -258,6 +264,8 @@ export type VerifyOrPinPeerKeyResult = {
     code: 'invalid-self-cert' | 'key-mismatch';
     expectedPublicKeyHex?: string;
 };
+export declare function readPairingOAuth(filePath: string): PairingOAuthRecord | undefined;
+export declare function writePairingOAuth(filePath: string, record: PairingOAuthRecord | undefined): void;
 /**
  * The local TOFU anchor for one peer's public key (PG-2), the defense
  * against a COMPROMISED GATEWAY feeding this machine a substituted

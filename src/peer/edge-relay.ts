@@ -14,6 +14,7 @@ type ReceiveLink = Dialed & Endpoint
 export type RelayEdgeProbe = { relayId: string; name?: string; rttMs: number | null }
 
 const CONFIRM_PROBE_MS = 3_000
+const PREFERRED_RETRY_MS = 15_000
 const IDLE_PROBE_MS = 5 * 60_000
 const RECOVERY_WINDOW_MS = 30_000
 const OVERLAP_MS = 10_000
@@ -237,7 +238,13 @@ export class PeerEdgeRelay {
     const now = Date.now()
     const recovering = this.#receiver === null && now < this.#recoveryUntil
     const confirming = this.#candidate !== null || (this.#receiver !== null && this.#currentMissStreak === 1)
-    const period = recovering || confirming ? CONFIRM_PROBE_MS : IDLE_PROBE_MS
+    const missingPreferred = this.#preferredRelayId !== null && this.#catalog.has(this.#preferredRelayId)
+      && this.#receiver !== null && this.#receiver.relayId !== this.#preferredRelayId
+    const period = recovering || confirming
+      ? CONFIRM_PROBE_MS
+      : missingPreferred
+        ? (now < this.#recoveryUntil ? CONFIRM_PROBE_MS : PREFERRED_RETRY_MS)
+        : IDLE_PROBE_MS
     if (this.#timer !== null && this.#probePeriod === period) return
     if (this.#timer !== null) clearTimeout(this.#timer)
     this.#probePeriod = period
@@ -287,10 +294,10 @@ export class PeerEdgeRelay {
     const url = new URL('/edge/v1/ws', ep.origin)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
     let ws: WsClient
-    try { ws = new WsClient(url.href, {}, { handshakeTimeoutMs: 1800, pingIntervalMs: 1000, pongTimeoutMs: 1600, maxPendingBytes: 16 * 1024 * 1024 }) }
+    try { ws = new WsClient(url.href, {}, { handshakeTimeoutMs: 3000, pingIntervalMs: 1000, pongTimeoutMs: 1600, maxPendingBytes: 16 * 1024 * 1024 }) }
     catch { return null }
     return await new Promise((resolve) => {
-      const timer = setTimeout(() => finish(null), 2500)
+      const timer = setTimeout(() => finish(null), 4500)
       timer.unref()
       let ready = false
       const finish = (value: Dialed | null) => {

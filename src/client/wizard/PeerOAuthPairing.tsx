@@ -98,6 +98,10 @@ export function PeerOAuthPairing({
   const started = useRef(false)
   const stageRef = useRef<PeerOAuthStage>(stage)
   stageRef.current = stage
+  const initialNetworkIdRef = useRef(initialNetworkId)
+  initialNetworkIdRef.current = initialNetworkId
+  const initialPreferredRelayIdRef = useRef(initialPreferredRelayId)
+  initialPreferredRelayIdRef.current = initialPreferredRelayId
   const flow = useRef<AbortController | null>(null)
   const probeCache = useRef<{ key: string; retest: number; probes: RelayProbe[] } | null>(null)
 
@@ -216,7 +220,12 @@ export function PeerOAuthPairing({
             if (abort.signal.aborted) return
             setAccount(profile?.email ?? '')
             setNetworks(result.networks)
-            setSelected(result.networks[0]?.id ?? '')
+            const currentNetworkId = initialNetworkIdRef.current
+            const preselected = currentNetworkId !== undefined && result.networks.some((network) => network.id === currentNetworkId)
+              ? currentNetworkId
+              : (result.networks[0]?.id ?? '')
+            setSelected(preselected)
+            setPreferredRelayId(initialPreferredRelayIdRef.current ?? null)
             setStage('select')
             return
           }
@@ -313,7 +322,7 @@ export function PeerOAuthPairing({
     void run(async () => {
       await pairing('join', {
         networkId: selected,
-        ...(preferredRelayId !== null ? { preferredRelayId } : {}),
+        preferredRelayId,
       })
       setPending(false)
       setStage('joining')

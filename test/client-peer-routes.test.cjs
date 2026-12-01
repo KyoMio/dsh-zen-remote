@@ -1355,3 +1355,62 @@ test('CLIENT_PEER_REPROBE_ROUTE supports manual preferredRelayId selection and r
     await closeServer(server)
   }
 })
+
+test('PairingOAuthClient persists long-lived tokens across restarts, survives >24.8d TTL, and clears on 401 or cancel', async (t) => {
+  const { PairingOAuthClient } = require('../lib/peer/pairing-oauth.js')
+  const { readPairingOAuth, writePairingOAuth } = require('../lib/state-store.js')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-oauth-client-'))
+  const file = path.join(dir, 'zen-remote-state.json')
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+
+  const revoked = []
+  const token = 'b'.repeat(43)
+  let networksStatus = 200
+  const mockFetch = async (url, init = {}) => {
+    const u = new URL(String(url))
+    if (u.pathname === '/api/v1/oauth/networks') {
+      if (networksStatus === 401) {
+        return new Response(JSON.stringify({ ok: false, error: { code: 'invalid_token' } }), { status: 401 })
+      }
+      return new Response(JSON.stringify({ ok: true, data: [{ id: '0123456789abcdef', name: 'main', admissionMode: 'both' }] }), { status: 200 })
+    }
+    if (u.pathname === '/api/v1/oauth/revoke') {
+      revoked.push(init.headers?.authorization ?? '')
+      return new Response(JSON.stringify({ ok: true, data: null }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ ok: false, error: { code: 'not_found' } }), { status: 404 })
+  }
+
+  const storage = {
+    load: () => readPairingOAuth(file),
+    save: (rec) => writePairingOAuth(file, rec),
+    clear: () => writePairingOAuth(file, undefined),
+  }
+
+  // Persist a 30-day token (> 2^31 - 1 ms Node setTimeout cap) and hydrate into a fresh PairingOAuthClient
+  const expiresAt = Date.now() + 30 * 86_400_000
+  writePairingOAuth(file, { gateway: 'https://gateway.example.net', token, expiresAt })
+
+  const clientA = new PairingOAuthClient(mockFetch, storage)
+  const st = clientA.status()
+  assert.strictEqual(st.state, 'ready')
+  assert.strictEqual(st.expiresAt, expiresAt)
+  // Wait a beat to prove >24.8d deadline did not overflow setTimeout into 1ms immediate expiry
+  await new Promise((r) => setTimeout(r, 30))
+  assert.strictEqual(clientA.status().state, 'ready')
+  const nets = await clientA.networks()
+  assert.strictEqual(nets.length, 1)
+
+  // Clear persisted token on explicit cancel() and revoke on gateway
+  await clientA.cancel()
+  assert.strictEqual(readPairingOAuth(file), undefined)
+  assert.deepStrictEqual(revoked, [`Bearer ${token}`])
+
+  // Auto-clear storage when gateway rejects persisted token with 401 invalid_token
+  writePairingOAuth(file, { gateway: 'https://gateway.example.net', token, expiresAt })
+  const clientB = new PairingOAuthClient(mockFetch, storage)
+  networksStatus = 401
+  await assert.rejects(() => clientB.networks(), { code: 'invalid_token' })
+  assert.strictEqual(readPairingOAuth(file), undefined)
+  assert.strictEqual(clientB.status().state, 'failed')
+})

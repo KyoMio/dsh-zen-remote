@@ -2269,6 +2269,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       getPeerEngine: () => peerEngine,
       getPeerIdentityError: () => peerIdentityError,
       getPeerNetworkOrigin: () => readPeerNetwork(clientStateFile)?.gatewayHttpOrigin,
+      pairingStateFile: clientStateFile,
       getPluginBridgeStatusForServer: pluginBridgeStatusFor,
       getIntercept: interceptDiagnostics,
       getFetchRouteIntercept: fetchRouteDiagnostics,

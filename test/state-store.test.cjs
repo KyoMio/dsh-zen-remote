@@ -853,3 +853,32 @@ test('ensurePeerIdentity: an unreadable state file is an explicit failure, not a
     'no rename attempt left a tmp behind',
   )
 })
+
+test('readPairingOAuth / writePairingOAuth round-trips valid tokens, drops malformed records, and clears cleanly', (t) => {
+  const { readPairingOAuth, writePairingOAuth, readStateFile, ensurePeerIdentity } = mod
+  const file = tempStateFile(t)
+  ensurePeerIdentity(file)
+
+  const record = {
+    gateway: 'https://gateway.example.net',
+    token: 'a'.repeat(43),
+    expiresAt: Date.now() + 30 * 86_400_000,
+  }
+  writePairingOAuth(file, record)
+  assert.deepEqual(readPairingOAuth(file), record)
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+  }
+
+  // Corrupt token / non-https origin drops on read without losing peerIdentity
+  const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+  raw.pairingOAuth = { gateway: 'http://example.com', token: 'a'.repeat(43), expiresAt: Date.now() + 1000 }
+  fs.writeFileSync(file, JSON.stringify(raw))
+  assert.equal(readPairingOAuth(file), undefined)
+  assert.ok(readStateFile(file).peerIdentity, 'peerIdentity preserved when pairingOAuth is invalid')
+
+  writePairingOAuth(file, record)
+  assert.deepEqual(readPairingOAuth(file), record)
+  writePairingOAuth(file, undefined)
+  assert.equal(readPairingOAuth(file), undefined)
+})

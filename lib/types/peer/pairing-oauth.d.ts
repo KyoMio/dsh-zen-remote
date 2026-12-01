@@ -1,3 +1,9 @@
+import type { PairingOAuthRecord } from '../state-store.js';
+export interface PairingOAuthStorage {
+    load(): PairingOAuthRecord | undefined;
+    save(record: PairingOAuthRecord): void;
+    clear(): void;
+}
 export declare class PairingError extends Error {
     readonly code: string;
     readonly status: number;
@@ -22,7 +28,8 @@ export declare function parsePairingGateway(value: unknown): URL;
 export declare class PairingOAuthClient {
     #private;
     private readonly fetchImpl;
-    constructor(fetchImpl?: typeof fetch);
+    private readonly storage?;
+    constructor(fetchImpl?: typeof fetch, storage?: PairingOAuthStorage | undefined);
     start(input: {
         gateway: unknown;
         deviceName: string;
