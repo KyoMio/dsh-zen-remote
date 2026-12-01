@@ -39,7 +39,7 @@ import { ServerResponse } from 'node:http'
 import type { IncomingMessage } from 'node:http'
 import { Readable, Writable } from 'node:stream'
 
-import { ARQ_CHUNK_MAX_BYTES, PeerArqSession } from './arq.js'
+import { ARQ_CHUNK_MAX_BYTES, ARQ_WS_CHUNK_MAX_BYTES, PeerArqSession, STREAM_HEADER_BYTES } from './arq.js'
 import {
   buildPeerHandshakeEnvelope,
   derivePeerSessionCiphers,
@@ -53,8 +53,13 @@ import {
   decodeFrameHeader,
   encodeFrameHeader,
   packEncryptedFrame,
+  PEER_AEAD_TAG_BYTES,
   PEER_FRAME_MAGIC,
   PEER_FRAME_VERSION,
+  PEER_HEADER_BYTES,
+  PEER_MAX_FRAME_BYTES,
+  PEER_MAX_PLAINTEXT_BYTES,
+  PEER_WS_MAX_FRAME_BYTES,
   PeerFrameType,
   unpackEncryptedFrame,
 } from './wire.js'
@@ -74,6 +79,7 @@ const RELAY_HANDLER_POLL_MS = 50
 const BODY_HIGH_WATER_BYTES = 512 * 1024
 const ADMISSION_CHUNK_BYTES = 64 * 1024
 const MAX_META_BYTES = 65_536
+const WS_MTU_MAGIC = Buffer.from('ZRMT', 'ascii')
 
 export type PeerPath = 'none' | 'udp' | 'ws'
 
@@ -142,6 +148,8 @@ interface MuxSession {
   lastRelayHsRttMs: number | null
   lastAutoHelloAt: number
   relayRequested: boolean
+  peerWsMaxFrameBytes: number
+  wsMaxFrameBytes: number
   closed: boolean
 }
 
@@ -158,6 +166,7 @@ export interface PeerMuxOptions {
   onDirectStalled?: (nodeId: string) => void
   stallSuspectMs?: number
   relayHandlerWaitMs?: number
+  gatewayMaxRelayFrameBytes?: number
   log?: (line: string) => void
   debug?: (line: string) => void
 }
@@ -184,12 +193,28 @@ export class PeerMux {
   private wsReorderGraceMs: number = WS_REORDER_GRACE_MS
   private sackCoalesceFrames = 8
   private stallSuspectMs: number
+  private gatewayMaxRelayFrameBytes: number
 
   constructor(options: PeerMuxOptions) {
     this.options = options
     this.clock = options.clock ?? realClock
     this.createdAt = this.clock.now()
     this.stallSuspectMs = options.stallSuspectMs ?? DEFAULT_STALL_SUSPECT_MS
+    this.gatewayMaxRelayFrameBytes = clampRelayFrameBytes(options.gatewayMaxRelayFrameBytes)
+  }
+
+  setGatewayMaxRelayFrameBytes(maxBytes: number): void {
+    if (this.closed) return
+    const next = clampRelayFrameBytes(maxBytes)
+    if (next === this.gatewayMaxRelayFrameBytes) return
+    this.gatewayMaxRelayFrameBytes = next
+    for (const session of this.sessions.values()) {
+      if (session.closed) continue
+      this.syncSessionChunkSize(session)
+      if (session.ciphers !== null && session.path === 'ws' && next > PEER_MAX_FRAME_BYTES) {
+        this.sendWsMtuProbe(session, PeerFrameType.PING)
+      }
+    }
   }
 
   ensureSession(nodeId: string, peerPublicKeyHex: string, peerName: string): void {
@@ -224,6 +249,7 @@ export class PeerMux {
         onStreamData: (streamId, chunk, final) => this.onStreamData(session, streamId, chunk, final),
         clock: this.clock,
         chunkSize: ARQ_CHUNK_MAX_BYTES,
+        maxChunkSize: ARQ_WS_CHUNK_MAX_BYTES,
         maxStreamBytes: 4 * 1024 * 1024,
         maxSessionBytes: 16 * 1024 * 1024,
         sackCoalesceFrames: this.sackCoalesceFrames,
@@ -249,6 +275,8 @@ export class PeerMux {
       lastRelayHsRttMs: null,
       lastAutoHelloAt: -AUTO_HELLO_COOLDOWN_MS,
       relayRequested: false,
+      peerWsMaxFrameBytes: PEER_MAX_FRAME_BYTES,
+      wsMaxFrameBytes: PEER_MAX_FRAME_BYTES,
       closed: false,
     }
     this.sessions.set(id, session)
@@ -386,6 +414,7 @@ export class PeerMux {
     if (session.ciphers !== null) {
       if (session.path !== 'ws') {
         session.path = 'ws'
+        this.syncSessionChunkSize(session)
         session.arq.flushInflight()
         this.options.onPathChanged?.(session.nodeId, 'ws')
       }
@@ -393,6 +422,7 @@ export class PeerMux {
     }
     if (session.path !== 'none') {
       session.path = 'none'
+      this.syncSessionChunkSize(session)
       this.options.onPathChanged?.(session.nodeId, 'none')
     }
     this.beginHello(session)
@@ -410,6 +440,7 @@ export class PeerMux {
     session.lastStallReportAt = null
     const before = session.path
     session.path = 'udp'
+    this.syncSessionChunkSize(session)
     if (before === 'none') session.arq.flushInflight()
     if (before !== 'udp') this.options.onPathChanged?.(session.nodeId, 'udp')
   }
@@ -424,6 +455,7 @@ export class PeerMux {
     if (!session || session.closed || this.closed) return
     const before = session.path
     session.path = session.ciphers !== null ? 'ws' : 'none'
+    this.syncSessionChunkSize(session)
     if (session.path === 'none') this.beginHello(session)
     else if (before !== session.path && session.path === 'ws') {
       if (before === 'udp' && sendDemoteBeacon) {
@@ -463,10 +495,27 @@ export class PeerMux {
       return
     }
     if (session.ciphers === null) return
-    const opened = unpackEncryptedFrame(bytes, session.ciphers)
+    const opened = unpackEncryptedFrame(bytes, session.ciphers, PEER_WS_MAX_FRAME_BYTES)
     if (opened === null) return
     if (opened.header.seq > session.lastInboundWsSeq) {
       session.lastInboundWsSeq = opened.header.seq
+    }
+    const isMtuProbe =
+      opened.header.streamId === 0 &&
+      (opened.header.frameType === PeerFrameType.PING || opened.header.frameType === PeerFrameType.PONG) &&
+      opened.plaintext.byteLength === 6 &&
+      opened.plaintext[0] === 0x5a && opened.plaintext[1] === 0x52 &&
+      opened.plaintext[2] === 0x4d && opened.plaintext[3] === 0x54
+    if (isMtuProbe) {
+      const peerCap = clampRelayFrameBytes((opened.plaintext[4] << 8) | opened.plaintext[5])
+      if (session.peerWsMaxFrameBytes !== peerCap) {
+        session.peerWsMaxFrameBytes = peerCap
+        this.syncSessionChunkSize(session)
+      }
+      if (opened.header.frameType === PeerFrameType.PING) {
+        this.sendWsMtuProbe(session, PeerFrameType.PONG)
+      }
+      return
     }
     const rawGrace = this.options.directPromoteGraceMs
     const graceMs = typeof rawGrace === 'function' ? rawGrace() : (rawGrace ?? DEFAULT_DIRECT_PROMOTE_GRACE_MS)
@@ -484,6 +533,7 @@ export class PeerMux {
         session.peerConfirmedDirect = false
         session.firstDirectRxAt = null
         session.lastDirectRxAt = null
+        this.syncSessionChunkSize(session)
         session.arq.flushInflight()
         this.options.onPathChanged?.(session.nodeId, 'ws')
         this.options.onPeerRelayDemoted?.(session.nodeId)
@@ -645,8 +695,14 @@ export class PeerMux {
   ): void {
     if (session.closed || this.closed) throw new Error('mux session closed')
     if (session.path === 'udp' && session.punchSender !== null) {
-      session.punchSender(frameType, streamId, payload, ack)
-      return
+      if (payload.byteLength <= PEER_MAX_PLAINTEXT_BYTES) {
+        session.punchSender(frameType, streamId, payload, ack)
+        return
+      }
+      if (session.ciphers !== null) {
+        this.sendEncryptedWsFrame(session, frameType, streamId, payload, ack)
+        return
+      }
     }
     if (session.ciphers !== null) {
       this.sendEncryptedWsFrame(session, frameType, streamId, payload, ack)
@@ -672,6 +728,8 @@ export class PeerMux {
     if (session.ciphers === null) throw new Error(`no ws ciphers for peer ${session.nodeId}`)
     const seq = session.seq
     session.seq = seq + 1n
+    const needed = PEER_HEADER_BYTES + PEER_AEAD_TAG_BYTES + payload.byteLength
+    const maxFrameBytes = Math.min(PEER_WS_MAX_FRAME_BYTES, Math.max(session.wsMaxFrameBytes, needed))
     const frame = packEncryptedFrame(
       {
         frameType,
@@ -683,8 +741,39 @@ export class PeerMux {
       },
       payload,
       session.ciphers,
+      maxFrameBytes,
     )
     this.options.sendGatewayBinary?.(frame)
+  }
+
+  private syncSessionChunkSize(session: MuxSession): void {
+    if (session.path === 'ws') {
+      session.wsMaxFrameBytes = Math.max(
+        PEER_MAX_FRAME_BYTES,
+        Math.min(this.gatewayMaxRelayFrameBytes, session.peerWsMaxFrameBytes),
+      )
+      session.arq.setChunkSize(session.wsMaxFrameBytes - PEER_HEADER_BYTES - PEER_AEAD_TAG_BYTES - STREAM_HEADER_BYTES)
+      if (session.wsMaxFrameBytes > PEER_MAX_FRAME_BYTES) {
+        session.arq.setLimits(16 * 1024 * 1024, 32 * 1024 * 1024)
+      } else {
+        session.arq.setLimits(4 * 1024 * 1024, 16 * 1024 * 1024)
+      }
+    } else {
+      session.wsMaxFrameBytes = PEER_MAX_FRAME_BYTES
+      session.arq.setChunkSize(ARQ_CHUNK_MAX_BYTES)
+      session.arq.setLimits(4 * 1024 * 1024, 16 * 1024 * 1024)
+    }
+  }
+
+  private sendWsMtuProbe(session: MuxSession, frameType: number): void {
+    if (session.ciphers === null || session.closed || this.closed) return
+    const probe = Buffer.allocUnsafe(6)
+    WS_MTU_MAGIC.copy(probe, 0)
+    probe.writeUInt16BE(this.gatewayMaxRelayFrameBytes, 4)
+    try {
+      this.sendEncryptedWsFrame(session, frameType, 0, probe, 0)
+    } catch {
+    }
   }
 
   private onArqStallSuspected(session: MuxSession): void {
@@ -839,6 +928,7 @@ export class PeerMux {
     }
     session.peerEphPubHex = peerEphPubHex
     session.ciphers = ciphers
+    session.peerWsMaxFrameBytes = PEER_MAX_FRAME_BYTES
     session.nonce = null
     session.lastInboundWsSeq = -1n
     session.wsSeqAtDirectPromote = -1n
@@ -857,10 +947,17 @@ export class PeerMux {
     this.options.log?.(`mux: relay handshake complete for ${session.nodeId} (path=${session.path}, hs=v2)`)
     if (session.path === 'none') {
       session.path = 'ws'
+      this.syncSessionChunkSize(session)
       session.arq.flushInflight()
       this.options.onPathChanged?.(session.nodeId, 'ws')
     } else if (session.path === 'ws') {
+      this.syncSessionChunkSize(session)
       session.arq.flushInflight()
+    } else {
+      this.syncSessionChunkSize(session)
+    }
+    if (session.path === 'ws' && this.gatewayMaxRelayFrameBytes > PEER_MAX_FRAME_BYTES) {
+      this.sendWsMtuProbe(session, PeerFrameType.PING)
     }
   }
 
@@ -1325,6 +1422,11 @@ function closeController(controller: ReadableStreamDefaultController<Uint8Array>
     controller.close()
   } catch {
   }
+}
+
+function clampRelayFrameBytes(raw: number | undefined): number {
+  if (typeof raw !== 'number' || !Number.isInteger(raw)) return PEER_MAX_FRAME_BYTES
+  return Math.min(PEER_WS_MAX_FRAME_BYTES, Math.max(PEER_MAX_FRAME_BYTES, raw))
 }
 
 export interface VirtualFetchInit {

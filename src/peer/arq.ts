@@ -50,11 +50,12 @@
  * No timer or range eviction silently reopens that admission boundary.
  */
 
-import { PeerFrameType, PEER_MAX_PLAINTEXT_BYTES } from './wire.js'
+import { PeerFrameType, PEER_MAX_PLAINTEXT_BYTES, PEER_WS_MAX_PLAINTEXT_BYTES } from './wire.js'
 
 export const STREAM_HEADER_BYTES = 5
 export const STREAM_FLAG_FIN = 0x01
 export const ARQ_CHUNK_MAX_BYTES = PEER_MAX_PLAINTEXT_BYTES - STREAM_HEADER_BYTES
+export const ARQ_WS_CHUNK_MAX_BYTES = PEER_WS_MAX_PLAINTEXT_BYTES - STREAM_HEADER_BYTES
 export const ARQ_DEFAULT_CHUNK_BYTES = 1100
 export const ARQ_DEFAULT_WINDOW = 64
 export const ARQ_MAX_WINDOW = 2048
@@ -104,6 +105,7 @@ export interface PeerArqOptions {
   stallSuspectMs?: number
   clock?: ArqClock
   chunkSize?: number
+  maxChunkSize?: number
   windowSize?: number
   rtoMs?: number
   rtoMaxMs?: number
@@ -131,7 +133,7 @@ interface TxFragment {
   lastSentAt: number
   txCount: number
   retransmitted: boolean
-  timer: unknown
+  deadline: number
 }
 
 interface QueuedFragment {
@@ -152,6 +154,8 @@ interface TxStream {
   highestSacked: number
   lastProgressAt: number
   progressTimer: unknown
+  rtoTimer: unknown
+  rtoTimerAt: number
   pacingTimer: unknown
   nextPaceAt: number
   inflightSince: number | null
@@ -216,7 +220,9 @@ export class PeerArqSession {
   sendFrame: ArqFrameSender
 
   private readonly clock: ArqClock
-  private readonly chunkSize: number
+  private chunkSize: number
+  private readonly maxChunkSize: number
+  private readonly maxPayloadBytes: number
   private windowSize: number
   private cwnd: number
   private ssthresh: number
@@ -254,8 +260,8 @@ export class PeerArqSession {
   private readonly maxStreams: number
   private readonly maxRetiredRanges: number
   private readonly maxTerminalRecords: number
-  private readonly maxStreamBytes: number
-  private readonly maxSessionBytes: number
+  private maxStreamBytes: number
+  private maxSessionBytes: number
   private sendBytes = 0
   private receiveBytes = 0
   private readonly writable = new Map<number, { bytes: number; waiter: TxWaiter }>()
@@ -266,9 +272,13 @@ export class PeerArqSession {
 
   constructor(options: PeerArqOptions) {
     if (typeof options.sendFrame !== 'function') throw new TypeError('sendFrame must be a function')
+    const maxChunkSize = options.maxChunkSize ?? ARQ_CHUNK_MAX_BYTES
+    if (!Number.isInteger(maxChunkSize) || maxChunkSize < 1 || maxChunkSize > ARQ_WS_CHUNK_MAX_BYTES) {
+      throw new RangeError(`maxChunkSize must be an integer in [1, ${ARQ_WS_CHUNK_MAX_BYTES}]`)
+    }
     const chunkSize = options.chunkSize ?? ARQ_DEFAULT_CHUNK_BYTES
-    if (!Number.isInteger(chunkSize) || chunkSize < 1 || chunkSize > ARQ_CHUNK_MAX_BYTES) {
-      throw new RangeError(`chunkSize must be an integer in [1, ${ARQ_CHUNK_MAX_BYTES}]`)
+    if (!Number.isInteger(chunkSize) || chunkSize < 1 || chunkSize > maxChunkSize) {
+      throw new RangeError(`chunkSize must be an integer in [1, ${maxChunkSize}]`)
     }
     const windowSize = options.windowSize ?? ARQ_DEFAULT_WINDOW
     if (!Number.isInteger(windowSize) || windowSize < 1) throw new RangeError('windowSize must be an integer ≥ 1')
@@ -280,6 +290,8 @@ export class PeerArqSession {
     }
     this.sendFrame = options.sendFrame
     this.clock = options.clock ?? realClock
+    this.maxChunkSize = maxChunkSize
+    this.maxPayloadBytes = maxChunkSize + STREAM_HEADER_BYTES
     this.chunkSize = chunkSize
     this.windowSize = windowSize
     this.cwnd = windowSize
@@ -597,6 +609,53 @@ export class PeerArqSession {
     }
   }
 
+  setLimits(maxStreamBytes: number, maxSessionBytes: number): void {
+    if (this.closed) return
+    if (!Number.isSafeInteger(maxStreamBytes) || maxStreamBytes < 1 ||
+        !Number.isSafeInteger(maxSessionBytes) || maxSessionBytes < maxStreamBytes) {
+      throw new RangeError('ARQ limits must be positive integers with maxSessionBytes >= maxStreamBytes')
+    }
+    this.maxStreamBytes = maxStreamBytes
+    this.maxSessionBytes = maxSessionBytes
+    this.wakeWritable()
+  }
+
+  setChunkSize(nextChunkSize: number): void {
+    if (this.closed) return
+    if (!Number.isInteger(nextChunkSize) || nextChunkSize < 1 || nextChunkSize > this.maxChunkSize) {
+      throw new RangeError(`chunkSize must be an integer in [1, ${this.maxChunkSize}]`)
+    }
+    if (nextChunkSize === this.chunkSize) return
+    const shrunk = nextChunkSize < this.chunkSize
+    this.chunkSize = nextChunkSize
+    if (!shrunk) return
+    for (const tx of this.txStreams.values()) {
+      if (tx.queue.length === 0) continue
+      let modified = false
+      const rebuilt: QueuedFragment[] = []
+      for (const entry of tx.queue) {
+        if (entry.data.byteLength <= nextChunkSize) {
+          rebuilt.push(entry)
+          continue
+        }
+        modified = true
+        const slices: Buffer[] = []
+        for (let off = 0; off < entry.data.byteLength; off += nextChunkSize) {
+          slices.push(Buffer.from(entry.data.subarray(off, Math.min(off + nextChunkSize, entry.data.byteLength))))
+        }
+        for (let idx = 0; idx < slices.length; idx++) {
+          if (idx === slices.length - 1) {
+            rebuilt.push({ data: slices[idx], fin: entry.fin, waiters: entry.waiters, finWaiter: entry.finWaiter })
+          } else {
+            for (const waiter of entry.waiters) waiter.remaining += 1
+            rebuilt.push({ data: slices[idx], fin: false, waiters: [...entry.waiters], finWaiter: null })
+          }
+        }
+      }
+      if (modified) tx.queue = rebuilt
+    }
+  }
+
   flushInflight(): void {
     if (this.closed) return
     const now = this.clock.now()
@@ -611,14 +670,21 @@ export class PeerArqSession {
         tx.lastAckOrSackAt = now
         tx.stallReported = false
       }
-      for (const [seq, frag] of tx.inflight) {
-        this.clock.clearTimeout(frag.timer)
+      for (const frag of tx.inflight.values()) {
         frag.rto = this.effectiveInitialRto()
         frag.retransmitted = true
         frag.txCount += 1
         frag.lastSentAt = now
-        frag.timer = this.clock.setTimeout(() => this.onRto(streamId, seq), frag.rto)
+        frag.deadline = now + frag.rto
         this.trySendFrame(PeerFrameType.DATA, streamId, frag.payload, this.currentAck(streamId))
+      }
+      if (tx.inflight.size > 0) {
+        if (tx.rtoTimer !== null) {
+          this.clock.clearTimeout(tx.rtoTimer)
+          tx.rtoTimer = null
+          tx.rtoTimerAt = Infinity
+        }
+        this.armRto(streamId, tx)
       }
       this.pump(streamId, tx)
     }
@@ -775,6 +841,8 @@ export class PeerArqSession {
         highestSacked: -1,
         lastProgressAt: this.clock.now(),
         progressTimer: null,
+        rtoTimer: null,
+        rtoTimerAt: Infinity,
         pacingTimer: null,
         nextPaceAt: -Infinity,
         inflightSince: null,
@@ -853,6 +921,46 @@ export class PeerArqSession {
     }
   }
 
+  private armRto(streamId: number, tx: TxStream): void {
+    if (this.closed || this.txStreams.get(streamId) !== tx) return
+    if (tx.inflight.size === 0) {
+      if (tx.rtoTimer !== null) {
+        this.clock.clearTimeout(tx.rtoTimer)
+        tx.rtoTimer = null
+        tx.rtoTimerAt = Infinity
+      }
+      return
+    }
+    let earliest = Infinity
+    for (const frag of tx.inflight.values()) {
+      if (frag.deadline < earliest) earliest = frag.deadline
+    }
+    if (tx.rtoTimer !== null && tx.rtoTimerAt <= earliest) return
+    if (tx.rtoTimer !== null) this.clock.clearTimeout(tx.rtoTimer)
+    const delay = Math.max(0, earliest - this.clock.now())
+    tx.rtoTimerAt = earliest
+    tx.rtoTimer = this.clock.setTimeout(() => this.onStreamRto(streamId, tx), delay)
+  }
+
+  private onStreamRto(streamId: number, tx: TxStream): void {
+    if (this.closed || this.txStreams.get(streamId) !== tx) return
+    tx.rtoTimer = null
+    tx.rtoTimerAt = Infinity
+    const now = this.clock.now()
+    const expired: number[] = []
+    for (const [seq, frag] of tx.inflight) {
+      if (frag.deadline <= now) expired.push(seq)
+    }
+    for (const seq of expired) {
+      if (this.closed || this.txStreams.get(streamId) !== tx) return
+      const current = tx.inflight.get(seq)
+      if (current && current.deadline <= now) this.onRto(streamId, seq)
+    }
+    if (!this.closed && this.txStreams.get(streamId) === tx) {
+      this.armRto(streamId, tx)
+    }
+  }
+
   private pump(streamId: number, tx: TxStream): void {
     if (this.closed) return
     const effectiveWindow = Math.min(this.windowSize, Math.max(1, Math.floor(this.cwnd)))
@@ -863,11 +971,13 @@ export class PeerArqSession {
     const framesPerMs = shouldPace ? (effectiveWindow * pacingGain) / Math.max(5, pacingRtt as number) : Infinity
     const sliceMs = 2
     const maxCatchupMs = 4
+    let pushed = false
     while (tx.inflight.size < effectiveWindow && tx.nextSeq - tx.cumulative < effectiveWindow && tx.queue.length > 0) {
       const now = this.clock.now()
       if (shouldPace) {
         if (tx.nextPaceAt < now - maxCatchupMs) tx.nextPaceAt = now
         if (tx.nextPaceAt > now + sliceMs) {
+          if (pushed) this.armRto(streamId, tx)
           const delayMs = Math.max(1, Math.min(20, Math.ceil(tx.nextPaceAt - now)))
           tx.pacingTimer = this.clock.setTimeout(() => {
             if (this.closed || this.txStreams.get(streamId) !== tx) return
@@ -879,22 +989,24 @@ export class PeerArqSession {
       }
       const queued = tx.queue.shift() as QueuedFragment
       const seq = tx.nextSeq++
-      const subheader = Buffer.alloc(STREAM_HEADER_BYTES)
-      subheader[0] = queued.fin ? STREAM_FLAG_FIN : 0
-      subheader.writeUInt32BE(seq, 1)
+      const payload = Buffer.allocUnsafe(STREAM_HEADER_BYTES + queued.data.byteLength)
+      payload[0] = queued.fin ? STREAM_FLAG_FIN : 0
+      payload.writeUInt32BE(seq, 1)
+      queued.data.copy(payload, STREAM_HEADER_BYTES)
+      const rto = this.effectiveInitialRto()
       const frag: TxFragment = {
         seq,
-        payload: Buffer.concat([subheader, queued.data]),
+        payload,
         waiters: queued.waiters,
         finWaiter: queued.finWaiter,
-        rto: this.effectiveInitialRto(),
+        rto,
         firstSentAt: now,
         lastSentAt: now,
         txCount: 1,
         retransmitted: false,
-        timer: null,
+        deadline: now + rto,
       }
-      frag.timer = this.clock.setTimeout(() => this.onRto(streamId, seq), frag.rto)
+      pushed = true
       const wasEmpty = tx.inflight.size === 0
       tx.inflight.set(seq, frag)
       if (wasEmpty) {
@@ -911,6 +1023,7 @@ export class PeerArqSession {
         tx.nextPaceAt += 1 / framesPerMs
       }
     }
+    if (pushed) this.armRto(streamId, tx)
   }
 
   private onRto(streamId: number, seq: number): void {
@@ -959,13 +1072,13 @@ export class PeerArqSession {
     frag.txCount += 1
     frag.lastSentAt = now
     frag.rto = Math.min(frag.rto * 2, this.rtoMaxMs)
-    frag.timer = this.clock.setTimeout(() => this.onRto(streamId, seq), frag.rto)
+    frag.deadline = now + frag.rto
     this.trySendFrame(PeerFrameType.DATA, streamId, frag.payload, this.currentAck(streamId))
   }
 
   private onData(streamId: number, payload: Uint8Array, piggyAck: number): void {
     if (piggyAck > 0) this.applyCumulative(streamId, piggyAck)
-    if (!ArrayBuffer.isView(payload) || payload.byteLength < STREAM_HEADER_BYTES || payload.byteLength > PEER_MAX_PLAINTEXT_BYTES) return
+    if (!ArrayBuffer.isView(payload) || payload.byteLength < STREAM_HEADER_BYTES || payload.byteLength > this.maxPayloadBytes) return
     if (this.isRetired(streamId) || (this.admissionClosed && !this.active.has(streamId))) {
       const terminal = this.terminal.get(streamId)
       if (terminal && terminal.until > this.clock.now() && terminal.ack > 0) {
@@ -1125,12 +1238,11 @@ export class PeerArqSession {
           idx += 1
           if (sackedAbove < dupThresh) break
           if (frag.txCount > 1 && now - frag.lastSentAt < fastCooldownMs) continue
-          this.clock.clearTimeout(frag.timer)
           frag.retransmitted = true
           frag.txCount += 1
           frag.lastSentAt = now
           frag.rto = this.effectiveInitialRto()
-          frag.timer = this.clock.setTimeout(() => this.onRto(streamId, seq), frag.rto)
+          frag.deadline = now + frag.rto
           this.trySendFrame(PeerFrameType.DATA, streamId, frag.payload, this.currentAck(streamId))
           fastSent += 1
           if (fastSent >= 8) break
@@ -1182,7 +1294,6 @@ export class PeerArqSession {
     }
     for (const [seq, frag] of tx.inflight) {
       if (seq < ack) {
-        this.clock.clearTimeout(frag.timer)
         this.onFragmentAcked(frag, now)
         tx.inflight.delete(seq)
         this.settle(tx, frag)
@@ -1194,6 +1305,11 @@ export class PeerArqSession {
       tx.progressTimer = null
     }
     if (tx.inflight.size === 0) {
+      if (tx.rtoTimer !== null) {
+        this.clock.clearTimeout(tx.rtoTimer)
+        tx.rtoTimer = null
+        tx.rtoTimerAt = Infinity
+      }
       tx.inflightSince = null
       tx.stallReported = false
     }
@@ -1204,12 +1320,16 @@ export class PeerArqSession {
     const tx = this.txStreams.get(streamId)
     const frag = tx?.inflight.get(seq)
     if (!tx || !frag || frag.finWaiter) return
-    this.clock.clearTimeout(frag.timer)
     this.onFragmentAcked(frag, this.clock.now())
     tx.inflight.delete(seq)
     this.settle(tx, frag)
     this.pump(streamId, tx)
     if (tx.inflight.size === 0) {
+      if (tx.rtoTimer !== null) {
+        this.clock.clearTimeout(tx.rtoTimer)
+        tx.rtoTimer = null
+        tx.rtoTimerAt = Infinity
+      }
       tx.inflightSince = null
       tx.stallReported = false
     }
@@ -1232,9 +1352,11 @@ export class PeerArqSession {
   private teardownTx(streamId: number, tx: TxStream | undefined, error: Error): void {
     if (!tx) return
     this.clock.clearTimeout(tx.progressTimer)
+    this.clock.clearTimeout(tx.rtoTimer)
+    tx.rtoTimer = null
+    tx.rtoTimerAt = Infinity
     this.clock.clearTimeout(tx.pacingTimer)
     tx.pacingTimer = null
-    for (const frag of tx.inflight.values()) this.clock.clearTimeout(frag.timer)
     for (const frag of tx.inflight.values()) {
       for (const waiter of frag.waiters) waiter.reject(error)
       frag.finWaiter?.reject(error)

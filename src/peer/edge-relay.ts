@@ -8,8 +8,8 @@ import { WsClient } from './ws-client.js'
 type Endpoint = { relayId: string; origin: string; name?: string }
 type Residence = { relayId: string; nodeId: string; generation: number; expiresAt: number }
 type TicketWaiter = (ticket: string | null) => void
-type Dialed = { ws: WsClient; generation: number; stun: unknown }
-type EdgeObservation = { origin: string; generation: number; stun: unknown }
+type Dialed = { ws: WsClient; generation: number; stun: unknown; maxFrameBytes: number }
+type EdgeObservation = { origin: string; generation: number; stun: unknown; maxFrameBytes: number }
 type ReceiveLink = Dialed & Endpoint
 export type RelayEdgeProbe = { relayId: string; name?: string; rttMs: number | null }
 
@@ -127,6 +127,7 @@ export class PeerEdgeRelay {
   #rescanAfterProbe = false
   #forceAutoSwitch = false
   #epoch = 0
+  readonly #edgeMaxFrameBytes = new Map<string, number>()
 
   constructor(private readonly opts: {
     identity: { nodeId: string; publicKeyHex: string; privateKeyHex: string }
@@ -134,6 +135,7 @@ export class PeerEdgeRelay {
     receive: (bytes: Buffer) => void
     routeChanged: (nodeId: string) => void
     receiveRouteChanged: (edge: EdgeObservation | null) => void
+    onSenderFrameLimit?: (maxFrameBytes: number) => void
     probeImpl?: (origin: string) => Promise<number | null>
   }) {}
 
@@ -141,6 +143,17 @@ export class PeerEdgeRelay {
   get preferredRelayId(): string | null { return this.#preferredRelayId }
   get generation(): number | undefined { return this.#receiver?.generation }
   get stunRoute(): EdgeObservation | null { return this.#receiver }
+  get maxFrameBytes(): number {
+    if (this.#receiver === null) return 1200
+    let cap = this.#receiver.maxFrameBytes
+    for (const [relayId, ws] of this.#senders) {
+      if (ws.state === 'open') {
+        const senderCap = this.#edgeMaxFrameBytes.get(relayId)
+        if (senderCap !== undefined) cap = Math.min(cap, senderCap)
+      }
+    }
+    return cap
+  }
   get probes(): readonly RelayEdgeProbe[] { return this.#observations }
 
   /**
@@ -274,7 +287,7 @@ export class PeerEdgeRelay {
     const url = new URL('/edge/v1/ws', ep.origin)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
     let ws: WsClient
-    try { ws = new WsClient(url.href, {}, { handshakeTimeoutMs: 1800, pingIntervalMs: 1000, pongTimeoutMs: 1600 }) }
+    try { ws = new WsClient(url.href, {}, { handshakeTimeoutMs: 1800, pingIntervalMs: 1000, pongTimeoutMs: 1600, maxPendingBytes: 16 * 1024 * 1024 }) }
     catch { return null }
     return await new Promise((resolve) => {
       const timer = setTimeout(() => finish(null), 2500)
@@ -319,7 +332,10 @@ export class PeerEdgeRelay {
             ws.send(JSON.stringify({ type: 'auth', ticket, proof: signRelayEdgeProof(publicKeyHex, privateKeyHex, msg['challengeHex'], ticket) }))
           } else if (!ready && msg['type'] === 'ready' && msg['purpose'] === role && typeof msg['generation'] === 'number') {
             ready = true
-            finish({ ws, generation: msg['generation'], stun: msg['stun'] })
+            const rawMax = msg['maxFrameBytes']
+            const maxFrameBytes = typeof rawMax === 'number' && Number.isInteger(rawMax) && rawMax >= 1200 ? rawMax : 1200
+            this.#edgeMaxFrameBytes.set(ep.relayId, maxFrameBytes)
+            finish({ ws, generation: msg['generation'], stun: msg['stun'], maxFrameBytes })
           } else if (ready && msg['type'] === 'drain' && ws === this.#receiver?.ws) {
             this.#catalog.delete(ep.relayId)
             this.#recoveryUntil = Date.now() + RECOVERY_WINDOW_MS
@@ -357,6 +373,7 @@ export class PeerEdgeRelay {
       if (this.#epoch !== epoch || opened.ws.state !== 'open') { opened.ws.close(); return null }
       this.#senders.set(relayId, opened.ws)
       this.#lastSendAt.set(relayId, Date.now())
+      this.opts.onSenderFrameLimit?.(this.maxFrameBytes)
       for (const r of this.#routes.values()) if (r.relayId === relayId) this.opts.routeChanged(r.nodeId)
       return opened.ws
     }).finally(() => { if (this.#dialing.get(relayId) === pending) this.#dialing.delete(relayId) })
@@ -440,7 +457,12 @@ export class PeerEdgeRelay {
       if (this.#epoch !== epoch || next.ws.state !== 'open') { next.ws.close(); return }
       this.#receiver = { ...next, relayId: selected.relayId, origin: selected.origin }
       this.#currentMissStreak = 0
-      this.opts.receiveRouteChanged({ origin: selected.origin, generation: next.generation, stun: next.stun })
+      this.opts.receiveRouteChanged({
+        origin: selected.origin,
+        generation: next.generation,
+        stun: next.stun,
+        maxFrameBytes: this.maxFrameBytes,
+      })
       this.#candidate = null
       if (old !== null && old.ws.state === 'open') {
         const timer = setTimeout(() => { this.#retiring.delete(old.ws); old.ws.close() }, OVERLAP_MS)
@@ -485,5 +507,6 @@ export class PeerEdgeRelay {
     this.#lastSendAt.clear()
     this.#dialing.clear()
     this.#catalog.clear()
+    this.#edgeMaxFrameBytes.clear()
   }
 }

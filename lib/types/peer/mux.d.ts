@@ -52,6 +52,7 @@ export interface PeerMuxOptions {
     onDirectStalled?: (nodeId: string) => void;
     stallSuspectMs?: number;
     relayHandlerWaitMs?: number;
+    gatewayMaxRelayFrameBytes?: number;
     log?: (line: string) => void;
     debug?: (line: string) => void;
 }
@@ -70,7 +71,9 @@ export declare class PeerMux {
     private wsReorderGraceMs;
     private sackCoalesceFrames;
     private stallSuspectMs;
+    private gatewayMaxRelayFrameBytes;
     constructor(options: PeerMuxOptions);
+    setGatewayMaxRelayFrameBytes(maxBytes: number): void;
     ensureSession(nodeId: string, peerPublicKeyHex: string, peerName: string): void;
     setPeerName(nodeId: string, peerName: string): void;
     setPeerTransportProfile(nodeId: string, profile: {
@@ -125,6 +128,8 @@ export declare class PeerMux {
      */
     private dispatchFrame;
     private sendEncryptedWsFrame;
+    private syncSessionChunkSize;
+    private sendWsMtuProbe;
     private onArqStallSuspected;
     private beginHello;
     private clearHelloTimer;

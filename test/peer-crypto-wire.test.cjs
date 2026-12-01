@@ -31,6 +31,8 @@ const {
   PEER_AEAD_TAG_BYTES,
   PEER_MAX_FRAME_BYTES,
   PEER_MAX_PLAINTEXT_BYTES,
+  PEER_WS_MAX_FRAME_BYTES,
+  PEER_WS_MAX_PLAINTEXT_BYTES,
   PeerFrameType,
   encodeFrameHeader,
   decodeFrameHeader,
@@ -1242,4 +1244,17 @@ test('security boundaries: low-order X25519 keys and non-self-certifying handsha
   const forged = JSON.parse(helloBytes.toString('utf8'))
   forged.nodeId = 'deadbeef'
   assert.equal(parseAs(Buffer.from(JSON.stringify(forged), 'utf8'), ENV.B.nodeId), null, 'forged nodeId binding rejected')
+})
+
+test('packEncryptedFrame / unpackEncryptedFrame: explicit WS 16 KiB frame cap leaves default 1200 B strict', () => {
+  assert.equal(PEER_WS_MAX_FRAME_BYTES, 16384)
+  assert.equal(PEER_WS_MAX_PLAINTEXT_BYTES, 16384 - PEER_HEADER_BYTES - PEER_AEAD_TAG_BYTES)
+  const jumboPayload = Buffer.alloc(PEER_WS_MAX_PLAINTEXT_BYTES, 0xab)
+  assert.throws(() => packEncryptedFrame(ROUTING_HEADER({ seq: 20n }), jumboPayload, SESSION.ciphersA), RangeError)
+  const jumboFrame = packEncryptedFrame(ROUTING_HEADER({ seq: 21n }), jumboPayload, SESSION.ciphersA, PEER_WS_MAX_FRAME_BYTES)
+  assert.equal(jumboFrame.length, PEER_WS_MAX_FRAME_BYTES)
+  assert.equal(unpackEncryptedFrame(jumboFrame, SESSION.ciphersB), null, 'default unpack rejects >1200B frames')
+  const opened = unpackEncryptedFrame(jumboFrame, SESSION.ciphersB, PEER_WS_MAX_FRAME_BYTES)
+  assert.ok(opened)
+  assert.deepEqual(Buffer.from(opened.plaintext), jumboPayload)
 })

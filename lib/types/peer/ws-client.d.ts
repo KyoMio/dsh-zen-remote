@@ -35,6 +35,7 @@ export declare class WsClient extends EventEmitter {
     private handshakeTimer;
     private readonly pingIntervalMs;
     private readonly pongTimeoutMs;
+    private readonly maxPendingBytes;
     private lastActivityAt;
     private pingTimer;
     private pongTimer;
@@ -42,6 +43,7 @@ export declare class WsClient extends EventEmitter {
         handshakeTimeoutMs?: number;
         pingIntervalMs?: number;
         pongTimeoutMs?: number;
+        maxPendingBytes?: number;
     });
     send(data: string | Uint8Array, control?: boolean): void;
     get localAddress(): string | undefined;

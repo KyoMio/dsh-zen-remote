@@ -29,6 +29,7 @@ const {
   STREAM_HEADER_BYTES,
   STREAM_FLAG_FIN,
   ARQ_CHUNK_MAX_BYTES,
+  ARQ_WS_CHUNK_MAX_BYTES,
   ARQ_DEFAULT_CHUNK_BYTES,
   ARQ_DEFAULT_WINDOW,
   ARQ_MAX_WINDOW,
@@ -1783,4 +1784,48 @@ test('Perf: reliableTransport raises RTO ceiling, enables dupthresh=1 fast retra
   assert.ok(jitterCase.session.cwnd >= 256, `expected reliableTransport cwnd >= 256 under 400ms WAN jitter, got ${jitterCase.session.cwnd}`)
   jitterCase.session.closeAll()
   assert.equal(jitterCase.clock.pendingCount(), 0)
+})
+
+test('setChunkSize scales up to 16 KiB on WS and re-splits queued jumbo fragments cleanly on shrink', async () => {
+  const clock = manualClock()
+  const sent = []
+  const session = new PeerArqSession({
+    sendFrame: (frameType, streamId, payload, ack) => sent.push({ frameType, streamId, payload: Buffer.from(payload), ack }),
+    clock,
+    chunkSize: ARQ_CHUNK_MAX_BYTES,
+    maxChunkSize: ARQ_WS_CHUNK_MAX_BYTES,
+    windowSize: 2,
+    rtoMs: 200,
+    rtoMaxMs: 800,
+  })
+  session.setChunkSize(ARQ_WS_CHUNK_MAX_BYTES)
+  // Write 50 KiB -> window=2 sends 2 jumbo chunks (~32 KiB) and queues 2 jumbo chunks (~18 KiB)
+  const data = randomBytes(50 * 1024)
+  const writeDone = session.write(1, data)
+  const finDone = session.finish(1)
+  assert.equal(sent.length, 2)
+  assert.equal(sent[0].payload.length, STREAM_HEADER_BYTES + ARQ_WS_CHUNK_MAX_BYTES)
+
+  // Shrink back to UDP 1151B while tail remains in tx.queue
+  session.setChunkSize(ARQ_CHUNK_MAX_BYTES)
+  sent.length = 0
+  // ACK the 2 inflight jumbo chunks -> queued frames re-split to <= 1151B + 5B header
+  session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 2)
+  assert.ok(sent.length > 0)
+  for (const f of sent) {
+    assert.ok(f.payload.length <= STREAM_HEADER_BYTES + ARQ_CHUNK_MAX_BYTES, `shrunk fragment ${f.payload.length} fits UDP MTU`)
+  }
+  const ackTarget = sent[sent.length - 1]
+  // Drain remaining by acknowledging cumulatively
+  let totalAcked = 2 + sent.length
+  while (session.inflightTotal() > 0 || session.queuedTotal() > 0) {
+    sent.length = 0
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), totalAcked)
+    totalAcked += sent.length
+    assert.ok(ackTarget)
+  }
+  await writeDone
+  await finDone
+  assert.equal(clock.pendingCount(), 0)
+  session.closeAll()
 })

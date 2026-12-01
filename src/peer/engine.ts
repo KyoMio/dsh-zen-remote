@@ -455,10 +455,21 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let gatewayWireCompatLevel: number | null = null
   let forceRelayFromGateway = false
   let edgeRelayEnabled = true
+  let gatewayMaxRelayFrameBytes = 1200
+  let edgeMaxRelayFrameBytes = 1200
   let lastWelcomeStun: unknown = null
   let activePeerTuning: PeerTuningConfig = { ...DEFAULT_PEER_TUNING }
   const members = new Map<string, MemberRec>()
   const offlinePeerNames = new Map<string, string>()
+
+  const effectiveRelayFrameBytes = (): number => {
+    if (!edgeRelayEnabled || edgeRelay.relayId === null) return gatewayMaxRelayFrameBytes
+    return Math.min(gatewayMaxRelayFrameBytes, edgeMaxRelayFrameBytes)
+  }
+
+  const syncMuxRelayFrameLimit = (): void => {
+    mux?.setGatewayMaxRelayFrameBytes(effectiveRelayFrameBytes())
+  }
 
   const isEdgeRelayAllowed = (gatewayHttpOrigin: string): boolean => {
     if (options.edgeRelayOrigin === undefined) return true
@@ -501,12 +512,18 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     receive: receiveRelayFrame,
     routeChanged: (nodeId) => mux?.relayRouteChanged(nodeId),
     receiveRouteChanged: (edge) => {
+      edgeMaxRelayFrameBytes = edge === null ? 1200 : edge.maxFrameBytes
+      syncMuxRelayFrameLimit()
       if (edge === null) {
         stunProbedAtEpoch = -1
         runStunProbeOnce(lastWelcomeStun)
       } else {
         runStunProbeOnce(edge.stun, edge)
       }
+    },
+    onSenderFrameLimit: (maxFrameBytes) => {
+      edgeMaxRelayFrameBytes = maxFrameBytes
+      syncMuxRelayFrameLimit()
     },
   })
 
@@ -823,7 +840,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     gatewayState = 'connecting'
     let client: WsClient
     try {
-      client = new WsClient(`${net.gatewayWsUrl.replace(/\/+$/, '')}/peer/v1/ws`)
+      client = new WsClient(`${net.gatewayWsUrl.replace(/\/+$/, '')}/peer/v1/ws`, {}, { maxPendingBytes: 16 * 1024 * 1024 })
     } catch (err) {
       log(`peer engine: ws dial failed: ${err instanceof Error ? err.message : String(err)}`)
       gatewayState = 'offline'
@@ -1007,6 +1024,12 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         }
         gatewayState = 'authorized'
         forceRelayFromGateway = message['forceRelay'] === true
+        const rawFrameLimit = message['maxRelayFrameBytes']
+        gatewayMaxRelayFrameBytes =
+          typeof rawFrameLimit === 'number' && Number.isInteger(rawFrameLimit) && rawFrameLimit >= 1200
+            ? rawFrameLimit
+            : 1200
+        syncMuxRelayFrameLimit()
         lastWelcomeStun = message['stun'] ?? null
         applyGatewayPeerTuning(message['peerTuning'])
         syncSelfLanKey()
@@ -1722,6 +1745,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       clock,
       relayHandlerWaitMs: options.relayHandlerWaitMs ?? 3_000,
       stallSuspectMs: activePeerTuning.directStallSuspectMs,
+      gatewayMaxRelayFrameBytes: effectiveRelayFrameBytes(),
       directPromoteGraceMs: () =>
         directCap() > 0
           ? Math.max(6_000, (options.punch?.keepAliveMs ?? 5_000) + 1_000)

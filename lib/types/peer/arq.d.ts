@@ -52,6 +52,7 @@
 export declare const STREAM_HEADER_BYTES = 5;
 export declare const STREAM_FLAG_FIN = 1;
 export declare const ARQ_CHUNK_MAX_BYTES: number;
+export declare const ARQ_WS_CHUNK_MAX_BYTES: number;
 export declare const ARQ_DEFAULT_CHUNK_BYTES = 1100;
 export declare const ARQ_DEFAULT_WINDOW = 64;
 export declare const ARQ_MAX_WINDOW = 2048;
@@ -87,6 +88,7 @@ export interface PeerArqOptions {
     stallSuspectMs?: number;
     clock?: ArqClock;
     chunkSize?: number;
+    maxChunkSize?: number;
     windowSize?: number;
     rtoMs?: number;
     rtoMaxMs?: number;
@@ -98,7 +100,9 @@ export interface PeerArqOptions {
 export declare class PeerArqSession {
     sendFrame: ArqFrameSender;
     private readonly clock;
-    private readonly chunkSize;
+    private chunkSize;
+    private readonly maxChunkSize;
+    private readonly maxPayloadBytes;
     private windowSize;
     private cwnd;
     private ssthresh;
@@ -136,8 +140,8 @@ export declare class PeerArqSession {
     private readonly maxStreams;
     private readonly maxRetiredRanges;
     private readonly maxTerminalRecords;
-    private readonly maxStreamBytes;
-    private readonly maxSessionBytes;
+    private maxStreamBytes;
+    private maxSessionBytes;
     private sendBytes;
     private receiveBytes;
     private readonly writable;
@@ -166,6 +170,8 @@ export declare class PeerArqSession {
         reliableTransport?: boolean;
     }): void;
     seedRtt(rttMs: number): void;
+    setLimits(maxStreamBytes: number, maxSessionBytes: number): void;
+    setChunkSize(nextChunkSize: number): void;
     flushInflight(): void;
     tryWrite(streamId: number, bytes: Uint8Array): boolean;
     waitWritable(streamId: number, bytes?: number): Promise<void>;
@@ -188,6 +194,8 @@ export declare class PeerArqSession {
     private effectiveInitialRto;
     private recordRttSampleValue;
     private onFragmentAcked;
+    private armRto;
+    private onStreamRto;
     private pump;
     private onRto;
     private onData;

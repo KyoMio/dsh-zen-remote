@@ -106,6 +106,7 @@ export class WsClient extends EventEmitter {
   private handshakeTimer: ReturnType<typeof setTimeout> | null = null
   private readonly pingIntervalMs: number
   private readonly pongTimeoutMs: number
+  private readonly maxPendingBytes: number
   private lastActivityAt = 0
   private pingTimer: ReturnType<typeof setInterval> | null = null
   private pongTimer: ReturnType<typeof setTimeout> | null = null
@@ -113,7 +114,7 @@ export class WsClient extends EventEmitter {
   constructor(
     url: string,
     headers: Record<string, string> = {},
-    options: { handshakeTimeoutMs?: number; pingIntervalMs?: number; pongTimeoutMs?: number } = {},
+    options: { handshakeTimeoutMs?: number; pingIntervalMs?: number; pongTimeoutMs?: number; maxPendingBytes?: number } = {},
   ) {
     super()
     this.url = url
@@ -136,6 +137,11 @@ export class WsClient extends EventEmitter {
     }
     this.pingIntervalMs = pingIntervalMs
     this.pongTimeoutMs = pongTimeoutMs
+    const maxPendingBytes = options.maxPendingBytes ?? MAX_PENDING_BYTES
+    if (!Number.isSafeInteger(maxPendingBytes) || maxPendingBytes < CONTROL_RESERVE_BYTES * 2) {
+      throw new TypeError('ws client: invalid maxPendingBytes')
+    }
+    this.maxPendingBytes = maxPendingBytes
     const key = randomBytes(16).toString('base64')
     const req = this.request = (secure ? https : http).request({
       host: parsed.hostname,
@@ -198,7 +204,9 @@ export class WsClient extends EventEmitter {
     const text = typeof data === 'string'
     const length = text ? Buffer.byteLength(data, 'utf8') : data.byteLength
     const framedLength = length + (length < 126 ? 6 : length < 65536 ? 8 : 14)
-    const limit = text || control ? MAX_PENDING_BYTES : MAX_PENDING_BYTES - CONTROL_RESERVE_BYTES
+    const maxPending = this.maxPendingBytes ?? MAX_PENDING_BYTES
+    const reserve = maxPending > MAX_PENDING_BYTES ? 256 * 1024 : CONTROL_RESERVE_BYTES
+    const limit = text || control ? maxPending : maxPending - reserve
     // Reject BEFORE write: a false socket.write already accepted its bytes.
     // ARQ retries rejected binary frames; its cancellation/ACKs retain a reserve.
     if (this.socket.writableLength + framedLength > limit) {

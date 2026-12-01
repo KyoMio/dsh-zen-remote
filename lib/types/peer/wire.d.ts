@@ -25,6 +25,10 @@ export declare const PEER_AEAD_TAG_BYTES = 16;
 export declare const PEER_MAX_FRAME_BYTES = 1200;
 /** Plaintext budget per frame = 1200 − 28 header − 16 tag. */
 export declare const PEER_MAX_PLAINTEXT_BYTES: number;
+/** Negotiable WS relay ceiling when both peers and the relay support jumbo frames. */
+export declare const PEER_WS_MAX_FRAME_BYTES = 16384;
+/** Plaintext budget per WS relay jumbo frame = 16384 − 28 header − 16 tag. */
+export declare const PEER_WS_MAX_PLAINTEXT_BYTES: number;
 export declare const PeerFrameType: {
     readonly HELLO: 1;
     readonly ACK: 2;
@@ -70,7 +74,7 @@ export declare function decodeFrameHeader(buf: Uint8Array): PeerFrameHeader | nu
  * tag`. Oversized plaintext throws RangeError — callers segment streams
  * well below the budget; it must never silently truncate.
  */
-export declare function packEncryptedFrame(header: Omit<PeerFrameHeader, 'magic' | 'version'>, plaintext: Uint8Array, ciphers: PeerSessionCiphers): Buffer;
+export declare function packEncryptedFrame(header: Omit<PeerFrameHeader, 'magic' | 'version'>, plaintext: Uint8Array, ciphers: PeerSessionCiphers, maxFrameBytes?: number): Buffer;
 /**
  * Route-check and open one sealed frame: length bounds, header decode,
  * then AEAD open with the frame's own seq. Every failure path — short or
@@ -78,7 +82,7 @@ export declare function packEncryptedFrame(header: Omit<PeerFrameHeader, 'magic'
  * answers `null`; on a datagram socket garbage frames are routine and
  * the caller just drops them. Never throws.
  */
-export declare function unpackEncryptedFrame(frame: Uint8Array, ciphers: PeerSessionCiphers): {
+export declare function unpackEncryptedFrame(frame: Uint8Array, ciphers: PeerSessionCiphers, maxFrameBytes?: number): {
     header: PeerFrameHeader;
     plaintext: Uint8Array;
 } | null;

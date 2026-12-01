@@ -2,6 +2,7 @@ type EdgeObservation = {
     origin: string;
     generation: number;
     stun: unknown;
+    maxFrameBytes: number;
 };
 export type RelayEdgeProbe = {
     relayId: string;
@@ -27,12 +28,14 @@ export declare class PeerEdgeRelay {
         receive: (bytes: Buffer) => void;
         routeChanged: (nodeId: string) => void;
         receiveRouteChanged: (edge: EdgeObservation | null) => void;
+        onSenderFrameLimit?: (maxFrameBytes: number) => void;
         probeImpl?: (origin: string) => Promise<number | null>;
     });
     get relayId(): string | null;
     get preferredRelayId(): string | null;
     get generation(): number | undefined;
     get stunRoute(): EdgeObservation | null;
+    get maxFrameBytes(): number;
     get probes(): readonly RelayEdgeProbe[];
     /**
      * Pin a manually chosen relay edge (`relayId`) or restore automatic RTT

@@ -27,6 +27,10 @@ export const PEER_AEAD_TAG_BYTES = 16
 export const PEER_MAX_FRAME_BYTES = 1200
 /** Plaintext budget per frame = 1200 − 28 header − 16 tag. */
 export const PEER_MAX_PLAINTEXT_BYTES = PEER_MAX_FRAME_BYTES - PEER_HEADER_BYTES - PEER_AEAD_TAG_BYTES
+/** Negotiable WS relay ceiling when both peers and the relay support jumbo frames. */
+export const PEER_WS_MAX_FRAME_BYTES = 16384
+/** Plaintext budget per WS relay jumbo frame = 16384 − 28 header − 16 tag. */
+export const PEER_WS_MAX_PLAINTEXT_BYTES = PEER_WS_MAX_FRAME_BYTES - PEER_HEADER_BYTES - PEER_AEAD_TAG_BYTES
 
 /** Smallest possible sealed frame: header + tag (empty plaintext). */
 const MIN_FRAME_BYTES = PEER_HEADER_BYTES + PEER_AEAD_TAG_BYTES
@@ -156,9 +160,14 @@ export function packEncryptedFrame(
   header: Omit<PeerFrameHeader, 'magic' | 'version'>,
   plaintext: Uint8Array,
   ciphers: PeerSessionCiphers,
+  maxFrameBytes = PEER_MAX_FRAME_BYTES,
 ): Buffer {
-  if (!ArrayBuffer.isView(plaintext) || plaintext.byteLength > PEER_MAX_PLAINTEXT_BYTES) {
-    throw new RangeError(`plaintext must be at most ${PEER_MAX_PLAINTEXT_BYTES} bytes per frame, got ${ArrayBuffer.isView(plaintext) ? plaintext.byteLength : String(plaintext)}`)
+  if (!Number.isInteger(maxFrameBytes) || maxFrameBytes < MIN_FRAME_BYTES || maxFrameBytes > PEER_WS_MAX_FRAME_BYTES) {
+    throw new RangeError(`maxFrameBytes must be an integer in [${MIN_FRAME_BYTES}, ${PEER_WS_MAX_FRAME_BYTES}]`)
+  }
+  const maxPlaintext = maxFrameBytes - PEER_HEADER_BYTES - PEER_AEAD_TAG_BYTES
+  if (!ArrayBuffer.isView(plaintext) || plaintext.byteLength > maxPlaintext) {
+    throw new RangeError(`plaintext must be at most ${maxPlaintext} bytes per frame, got ${ArrayBuffer.isView(plaintext) ? plaintext.byteLength : String(plaintext)}`)
   }
   const headerBuf = encodeFrameHeader({ magic: PEER_FRAME_MAGIC, version: PEER_FRAME_VERSION, ...header })
   const sealed = ciphers.seal(headerBuf, plaintext, header.seq)
@@ -179,9 +188,13 @@ export function packEncryptedFrame(
 export function unpackEncryptedFrame(
   frame: Uint8Array,
   ciphers: PeerSessionCiphers,
+  maxFrameBytes = PEER_MAX_FRAME_BYTES,
 ): { header: PeerFrameHeader; plaintext: Uint8Array } | null {
   if (!ArrayBuffer.isView(frame)) return null
-  if (frame.byteLength < MIN_FRAME_BYTES || frame.byteLength > PEER_MAX_FRAME_BYTES) return null
+  const frameCap = Number.isInteger(maxFrameBytes)
+    ? Math.min(PEER_WS_MAX_FRAME_BYTES, Math.max(MIN_FRAME_BYTES, maxFrameBytes))
+    : PEER_MAX_FRAME_BYTES
+  if (frame.byteLength < MIN_FRAME_BYTES || frame.byteLength > frameCap) return null
   const header = decodeFrameHeader(frame)
   if (!header) return null
   const view = Buffer.isBuffer(frame) ? frame : Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength)

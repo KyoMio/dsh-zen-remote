@@ -1724,3 +1724,53 @@ test('Perf: active UDP receives refresh lastDirectRxAt grace against stale delay
   assert.equal(B.sessionPath(a.nodeId), 'ws')
   B.close()
 })
+
+test('WS relay negotiates 16 KiB jumbo frames between capable peers and falls back cleanly on 1200 B cap', async (t) => {
+  const a = generatePeerIdentity()
+  const b = generatePeerIdentity()
+  const payload = Buffer.alloc(512 * 1024, 0x5a)
+  const sentSizesA = []
+  let A
+  let B
+  A = new PeerMux({
+    networkId: NETWORK_ID,
+    identity: a,
+    gatewayMaxRelayFrameBytes: 16384,
+    sendGatewayBinary: (bytes) => {
+      sentSizesA.push(bytes.byteLength)
+      setImmediate(() => B.handleGatewayFrame(Buffer.from(bytes)))
+    },
+    relayHandler: () => async (_req, res) => {
+      res.writeHead(200, { 'content-length': String(payload.length) })
+      res.end(payload)
+    },
+    relaySecret: () => 'test-secret',
+  })
+  B = new PeerMux({
+    networkId: NETWORK_ID,
+    identity: b,
+    gatewayMaxRelayFrameBytes: 16384,
+    sendGatewayBinary: (bytes) => setImmediate(() => A.handleGatewayFrame(Buffer.from(bytes))),
+    relayHandler: () => undefined,
+    relaySecret: () => 'test-secret',
+  })
+  t.after(() => { A.close(); B.close() })
+  A.ensureSession(b.nodeId, b.publicKeyHex, 'B')
+  B.ensureSession(a.nodeId, a.publicKeyHex, 'A')
+  A.enableRelayPath(b.nodeId)
+  B.enableRelayPath(a.nodeId)
+  const fetcher = B.createFetchForPeer(a.nodeId)
+  await (await fetcher('http://peer/warmup')).arrayBuffer()
+  sentSizesA.length = 0
+  const got = Buffer.from(await (await fetcher('http://peer/blob')).arrayBuffer())
+  assert.deepEqual(got, payload)
+  assert.ok(sentSizesA.some((n) => n > 1200 && n <= 16384), `expected jumbo WS frames <= 16384, got max ${Math.max(...sentSizesA)}`)
+
+  // Dynamic downgrade back to 1200 B stops sending >1200 B frames
+  A.setGatewayMaxRelayFrameBytes(1200)
+  B.setGatewayMaxRelayFrameBytes(1200)
+  sentSizesA.length = 0
+  const gotLegacy = Buffer.from(await (await fetcher('http://peer/blob2')).arrayBuffer())
+  assert.deepEqual(gotLegacy, payload)
+  assert.ok(Math.max(...sentSizesA) <= 1200, `expected legacy <=1200B frames after downgrade, got ${Math.max(...sentSizesA)}`)
+})
