@@ -127,6 +127,182 @@ test('the rejoin and self-hosted result back actions return to peer configuratio
   assert.equal(wizard.match(/t\('wizard\.peer\.devicesModalTitle'\)/g)?.length, 3)
 })
 
+test('PeerOAuthPairing does not kick joining or online back to select when initial props update during GatewayWizard polling', async (t) => {
+  const savedFetch = globalThis.fetch
+  const bundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const patched = bundle.replace(
+    '__modules["client/index.js"](__localRequire, module, module.exports);',
+    'return __localRequire("./client/wizard/PeerOAuthPairing.js");',
+  )
+
+  let peerStatusPollCount = 0
+  let finishJoinStatus = false
+  globalThis.fetch = async (url, init) => {
+    const target = String(url)
+    if (target.endsWith('/pairing')) {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'ready' }), { status: 200 })
+      if (body.action === 'networks') {
+        return new Response(JSON.stringify({
+          ok: true,
+          networks: [{ id: 'net-1', name: 'Main', admissionMode: 'both' }],
+        }), { status: 200 })
+      }
+      if (body.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'user@example.com' }), { status: 200 })
+      if (body.action === 'relays') return new Response(JSON.stringify({ ok: true, relays: [] }), { status: 200 })
+      if (body.action === 'join') return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+    if (target.endsWith('/status')) {
+      peerStatusPollCount += 1
+      return new Response(JSON.stringify(finishJoinStatus ? {
+        configured: true,
+        networkId: 'net-1',
+        nodeId: 'node-1',
+        gatewayState: 'authorized',
+        preferredRelayId: 'tw-1',
+        peers: [],
+      } : {
+        configured: true,
+        networkId: 'net-1',
+        nodeId: 'node-1',
+        gatewayState: 'connecting',
+        preferredRelayId: 'tw-1',
+        peers: [],
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ ok: false }), { status: 404 })
+  }
+  t.after(() => {
+    globalThis.fetch = savedFetch
+  })
+
+  const states = []
+  const refs = []
+  const effects = []
+  const cleanups = []
+  const callbacks = []
+  let hookIdx = 0
+  let dirty = false
+
+  const depsChanged = (prev, next) => {
+    if (prev === undefined || next === undefined) return true
+    if (prev.length !== next.length) return true
+    return next.some((v, i) => !Object.is(v, prev[i]))
+  }
+
+  const stubs = {
+    react: {
+      useState(init) {
+        const i = hookIdx++
+        if (!(i in states)) states[i] = typeof init === 'function' ? init() : init
+        const setState = (next) => {
+          const val = typeof next === 'function' ? next(states[i]) : next
+          if (!Object.is(val, states[i])) {
+            states[i] = val
+            dirty = true
+          }
+        }
+        return [states[i], setState]
+      },
+      useRef(init) {
+        const i = hookIdx++
+        if (!(i in refs)) refs[i] = { current: init }
+        return refs[i]
+      },
+      useCallback(fn, deps) {
+        const i = hookIdx++
+        const prev = callbacks[i]
+        if (prev === undefined || depsChanged(prev.deps, deps)) callbacks[i] = { fn, deps }
+        return callbacks[i].fn
+      },
+      useEffect(fn, deps) {
+        const i = hookIdx++
+        const prev = effects[i]
+        const shouldRun = prev === undefined || depsChanged(prev.deps, deps)
+        effects[i] = { fn, deps, shouldRun }
+      },
+    },
+    'react/jsx-runtime': {
+      jsx: (type, props) => ({ type, props }),
+      jsxs: (type, props) => ({ type, props }),
+      Fragment: Symbol('Fragment'),
+    },
+  }
+
+  let mod
+  new Function('window', patched)({
+    __ModuleLoader__: {
+      load(reg) {
+        mod = reg.factory((id) => stubs[id] ?? {})
+      },
+    },
+  })
+
+  let lastUiState
+  let currentProps = {
+    t: (k) => k,
+    active: true,
+    resumeToSelect: true,
+    initialNetworkId: 'net-1',
+    initialPreferredRelayId: 'sj-1',
+    prepare: async () => {},
+    onStep: () => {},
+    onDone: () => {},
+    actionsRef: { current: null },
+    onStateChange: (s) => { lastUiState = s },
+  }
+
+  const renderCycle = (nextProps = currentProps) => {
+    currentProps = nextProps
+    hookIdx = 0
+    dirty = false
+    mod.PeerOAuthPairing(currentProps)
+    for (let i = 0; i < effects.length; i++) {
+      if (effects[i]?.shouldRun) {
+        effects[i].shouldRun = false
+        cleanups[i]?.()
+        cleanups[i] = effects[i].fn()
+      }
+    }
+  }
+
+  const settle = async (nextProps = currentProps) => {
+    for (let tick = 0; tick < 12; tick++) {
+      renderCycle(nextProps)
+      await new Promise((resolve) => setTimeout(resolve, 15))
+      if (!dirty) break
+    }
+    renderCycle(nextProps)
+  }
+
+  t.after(() => {
+    for (const cleanup of cleanups) cleanup?.()
+  })
+
+  await settle()
+  assert.equal(lastUiState?.stage, 'select')
+
+  currentProps.actionsRef.current.join()
+  await settle()
+  assert.equal(lastUiState?.stage, 'joining')
+  assert.ok(peerStatusPollCount >= 1)
+
+  // Simulate GatewayWizard's 5s poll delivering the updated preferredRelayId while joining.
+  await settle({ ...currentProps, initialPreferredRelayId: 'tw-1' })
+  assert.equal(lastUiState?.stage, 'joining')
+
+  finishJoinStatus = true
+  for (let i = 0; i < 60 && lastUiState?.stage !== 'online'; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    renderCycle()
+  }
+  assert.equal(lastUiState?.stage, 'online')
+
+  // Simulate Step 3 relay selection updating initialPreferredRelayId while online.
+  await settle({ ...currentProps, initialPreferredRelayId: 'uk-1' })
+  assert.equal(lastUiState?.stage, 'online')
+})
+
 test('active split pane uses fixed desktop height and inline self-hosted join uses compact input with WizardCard popup', () => {
   const panel = readFileSync(new URL('../src/client/wizard/PeerAdvancedJoin.tsx', import.meta.url), 'utf8')
   const wizard = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')

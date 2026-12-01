@@ -134,6 +134,7 @@ export function PeerOAuthPairing({
       setResuming(false)
       return
     }
+    if (stageRef.current !== 'input') return
     const abort = new AbortController()
     setResuming(true)
     void (async () => {
@@ -146,11 +147,12 @@ export function PeerOAuthPairing({
         if (abort.signal.aborted) return
         setAccount(profile?.email ?? '')
         setNetworks(result.networks)
-        const preselected = initialNetworkId !== undefined && result.networks.some((network) => network.id === initialNetworkId)
-          ? initialNetworkId
+        const currentNetworkId = initialNetworkIdRef.current
+        const preselected = currentNetworkId !== undefined && result.networks.some((network) => network.id === currentNetworkId)
+          ? currentNetworkId
           : (result.networks[0]?.id ?? '')
         setSelected(preselected)
-        setPreferredRelayId(initialPreferredRelayId ?? null)
+        setPreferredRelayId(initialPreferredRelayIdRef.current ?? null)
         setError('')
         started.current = true
         setStage('select')
@@ -160,7 +162,7 @@ export function PeerOAuthPairing({
       }
     })()
     return () => abort.abort()
-  }, [active, initialNetworkId, initialPreferredRelayId, resumeToSelect])
+  }, [active, resumeToSelect])
 
   useEffect(() => {
     if (active) onStep(stage === 'online' ? 2 : stage === 'select' || stage === 'joining' ? 1 : 0)
