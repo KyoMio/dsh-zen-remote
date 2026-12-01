@@ -107,6 +107,8 @@ export declare class PeerArqSession {
     private cwnd;
     private ssthresh;
     private minWindow;
+    private profileInitialWindow;
+    private profileMinWindow;
     private lastLossAt;
     private rtoMs;
     private rtoMaxMs;
@@ -169,6 +171,7 @@ export declare class PeerArqSession {
         pacing?: boolean;
         reliableTransport?: boolean;
     }): void;
+    private applyChunkScaledWindows;
     seedRtt(rttMs: number): void;
     setLimits(maxStreamBytes: number, maxSessionBytes: number): void;
     setChunkSize(nextChunkSize: number): void;

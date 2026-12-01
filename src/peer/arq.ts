@@ -227,6 +227,8 @@ export class PeerArqSession {
   private cwnd: number
   private ssthresh: number
   private minWindow: number
+  private profileInitialWindow: number | null = null
+  private profileMinWindow: number | null = null
   private lastLossAt = -Infinity
   private rtoMs: number
   private rtoMaxMs: number
@@ -580,12 +582,17 @@ export class PeerArqSession {
     this.lastLossRtoOnly = false
     this.lastLossAt = -Infinity
     if (profile.initialWindowSize !== undefined) {
-      const minWindow = Math.min(nextWindow, Math.max(1, profile.minWindowSize ?? 16))
-      const initialCwnd = Math.min(nextWindow, Math.max(minWindow, profile.initialWindowSize))
-      this.minWindow = minWindow
-      this.cwnd = initialCwnd
+      const baseMin = Math.min(nextWindow, Math.max(1, profile.minWindowSize ?? 16))
+      const baseInitial = Math.min(nextWindow, Math.max(baseMin, profile.initialWindowSize))
+      this.profileMinWindow = baseMin
+      this.profileInitialWindow = baseInitial
+      this.minWindow = baseMin
+      this.cwnd = baseInitial
       this.ssthresh = nextWindow
+      this.applyChunkScaledWindows(true)
     } else if (profile.windowSize !== undefined || profile.minWindowSize !== undefined) {
+      this.profileMinWindow = null
+      this.profileInitialWindow = null
       this.minWindow = nextWindow
       this.cwnd = nextWindow
       this.ssthresh = nextWindow
@@ -594,6 +601,28 @@ export class PeerArqSession {
     if (nextEffective > prevEffective) {
       for (const [sid, tx] of this.txStreams) {
         this.pump(sid, tx)
+      }
+    }
+  }
+
+  private applyChunkScaledWindows(resetInitial: boolean): void {
+    if (this.profileInitialWindow === null || this.profileMinWindow === null) return
+    if (this.chunkSize > ARQ_CHUNK_MAX_BYTES) {
+      const scaledMin = Math.min(
+        this.windowSize,
+        Math.max(4, Math.floor((this.profileMinWindow * ARQ_CHUNK_MAX_BYTES) / this.chunkSize)),
+      )
+      const scaledInitial = Math.min(this.windowSize, Math.max(scaledMin, Math.min(this.profileInitialWindow, 64)))
+      this.minWindow = scaledMin
+      if (resetInitial) {
+        this.cwnd = scaledInitial
+      } else {
+        this.cwnd = Math.min(this.windowSize, Math.max(scaledMin, Math.min(this.cwnd, scaledInitial)))
+      }
+    } else {
+      this.minWindow = Math.min(this.windowSize, this.profileMinWindow)
+      if (resetInitial) {
+        this.cwnd = Math.min(this.windowSize, Math.max(this.minWindow, this.profileInitialWindow))
       }
     }
   }
@@ -628,6 +657,7 @@ export class PeerArqSession {
     if (nextChunkSize === this.chunkSize) return
     const shrunk = nextChunkSize < this.chunkSize
     this.chunkSize = nextChunkSize
+    this.applyChunkScaledWindows(false)
     if (!shrunk) return
     for (const tx of this.txStreams.values()) {
       if (tx.queue.length === 0) continue
@@ -908,13 +938,13 @@ export class PeerArqSession {
     if (this.minWindow >= this.windowSize) return
     if (this.cwnd < this.ssthresh) {
       this.cwnd = Math.min(this.windowSize, this.cwnd + 1)
-    } else if (this.wMax > this.cwnd && this.lossEpochAt > -Infinity) {
+    } else if (this.wMax > 0 && this.lossEpochAt > -Infinity) {
       const t = Math.max(0, (now - this.lossEpochAt) / 1000)
       const betaDrop = this.reliableTransport ? 0.3 : 0.2
       const k = Math.cbrt((this.wMax * betaDrop) / 0.4)
       const wCubic = 0.4 * Math.pow(t - k, 3) + this.wMax
       const renoInc = 1 / Math.max(1, Math.floor(this.cwnd))
-      const cubicInc = wCubic > this.cwnd ? Math.min(0.5, (wCubic - this.cwnd) / Math.max(1, this.cwnd)) : renoInc
+      const cubicInc = wCubic > this.cwnd ? Math.min(1, (wCubic - this.cwnd) / Math.max(1, this.cwnd)) : renoInc
       this.cwnd = Math.min(this.windowSize, this.cwnd + Math.max(cubicInc, renoInc))
     } else {
       this.cwnd = Math.min(this.windowSize, this.cwnd + 1 / Math.max(1, Math.floor(this.cwnd)))

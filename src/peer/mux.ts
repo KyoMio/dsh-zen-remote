@@ -672,8 +672,9 @@ export class PeerMux {
 
   /** Pipeline into a bounded byte budget; await capacity, never each frame's RTT. */
   private async writeArq(session: MuxSession, stream: MuxStream, bytes: Uint8Array): Promise<void> {
-    for (let offset = 0; offset < bytes.byteLength; offset += ADMISSION_CHUNK_BYTES) {
-      const part = bytes.subarray(offset, offset + ADMISSION_CHUNK_BYTES)
+    const step = admissionChunkBytes(session)
+    for (let offset = 0; offset < bytes.byteLength; offset += step) {
+      const part = bytes.subarray(offset, offset + step)
       for (;;) {
         if (session.closed || session.streams.get(stream.streamId) !== stream) throw new Error('mux stream closed')
         if (session.arq.tryWrite(stream.streamId, part)) break
@@ -1242,9 +1243,10 @@ export class PeerMux {
   }
 
   private async parseCapture(session: MuxSession, stream: MuxStream, input: Buffer): Promise<void> {
-    for (let offset = 0; offset < input.length; offset += ADMISSION_CHUNK_BYTES) {
+    const step = admissionChunkBytes(session)
+    for (let offset = 0; offset < input.length; offset += step) {
       if (session.streams.get(stream.streamId) !== stream) throw new Error('mux stream closed')
-      let buf = input.subarray(offset, offset + ADMISSION_CHUNK_BYTES)
+      let buf = input.subarray(offset, offset + step)
       if (stream.captureBody.length) buf = Buffer.concat([stream.captureBody, buf])
       stream.captureBody = Buffer.alloc(0)
       if (stream.captureHead === null) {
@@ -1427,6 +1429,11 @@ function closeController(controller: ReadableStreamDefaultController<Uint8Array>
 function clampRelayFrameBytes(raw: number | undefined): number {
   if (typeof raw !== 'number' || !Number.isInteger(raw)) return PEER_MAX_FRAME_BYTES
   return Math.min(PEER_WS_MAX_FRAME_BYTES, Math.max(PEER_MAX_FRAME_BYTES, raw))
+}
+
+function admissionChunkBytes(session: MuxSession): number {
+  if (session.wsMaxFrameBytes <= PEER_MAX_FRAME_BYTES) return ADMISSION_CHUNK_BYTES
+  return (session.wsMaxFrameBytes - PEER_HEADER_BYTES - PEER_AEAD_TAG_BYTES - STREAM_HEADER_BYTES) * 4
 }
 
 export interface VirtualFetchInit {
