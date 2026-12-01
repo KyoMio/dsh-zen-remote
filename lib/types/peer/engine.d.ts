@@ -51,6 +51,8 @@ export interface PeerEngineStatus {
     nodeId: string;
     gatewayState: PeerGatewayState;
     deniedReason?: string | null;
+    pauseReason?: 'member' | 'quota' | null;
+    relayQuotaExhausted?: boolean;
     revokedNotice?: PeerRevokedNotice | null;
     networkId: string | null;
     maxPeers: number | null;

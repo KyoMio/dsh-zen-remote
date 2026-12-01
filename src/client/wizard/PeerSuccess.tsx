@@ -100,6 +100,11 @@ export function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone
       <span className="zr-wizard-liveDot" aria-hidden="true" />
       <span>{t('wizard.peer.pairing.online')}{networkLabel ? ` · ${networkLabel}` : ''}</span>
     </p>
+    {status.relayQuotaExhausted === true && (
+      <p className="zr-wizard-notice" data-tone="warn" role="status">
+        {t('wizard.peer.relayQuotaExhaustedBanner')}
+      </p>
+    )}
     <div className="zr-wizard-statusCards">
       <div className="zr-wizard-statusCard">
         <span className="zr-wizard-statusLabel">{t('wizard.peer.pairing.relay')}</span>

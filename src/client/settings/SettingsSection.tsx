@@ -236,7 +236,22 @@ function peerDevicePathCopyOf(path: PeerStatusDeviceView['path'], t: SectionT): 
   }
 }
 
-function peerStateCopyOf(state: string, t: SectionT, deniedReason?: string): string {
+function safeGatewayHref(origin?: string): string | null {
+  if (origin === undefined || origin === '') return null
+  try {
+    const parsed = new URL(origin)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.origin : null
+  } catch {
+    return null
+  }
+}
+
+function peerStateCopyOf(
+  state: string,
+  t: SectionT,
+  deniedReason?: string,
+  pauseReason?: 'member' | 'quota',
+): string {
   switch (state) {
     case 'authorized': return t('wizard.light.pass')
     case 'pending-approval': return t('wizard.peer.pendingApproval')
@@ -245,7 +260,8 @@ function peerStateCopyOf(state: string, t: SectionT, deniedReason?: string): str
     case 'mismatch': return t('wizard.peer.mismatch')
     case 'identity-error': return t('wizard.peer.identityError')
     case 'incompatible': return t('wizard.peer.incompatible')
-    case 'paused': return t('wizard.peer.revoked')
+    case 'paused':
+      return pauseReason === 'quota' ? t('wizard.peer.pausedQuota') : t('wizard.peer.revoked')
     case 'revoked': {
       if (deniedReason === 'join key rejected') return t('wizard.peer.deniedBadKey')
       if (deniedReason === 'network is full') return t('wizard.peer.deniedFull')
@@ -1312,13 +1328,43 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                     data-live={peerView.gatewayState === 'authorized' ? 'true' : undefined}
                     data-invalid={peerView.gatewayState === 'mismatch' || peerView.gatewayState === 'revoked' || peerView.gatewayState === 'paused' || peerView.gatewayState === 'incompatible' ? 'true' : undefined}
                   >
-                    {peerStateCopyOf(peerView.gatewayState, t, peerView.deniedReason)}
+                    {peerStateCopyOf(peerView.gatewayState, t, peerView.deniedReason, peerView.pauseReason)}
                   </span>
                 </div>
                 <p className="zr-settings-hint">
                   {t('wizard.overview.peerNodeLabel')} · {peerView.nodeId !== '' ? peerView.nodeId : '—'}
                   {peerView.networkId !== undefined ? ` · ${peerView.networkId}` : ''}
                 </p>
+                {peerView.gatewayState === 'paused' && peerView.pauseReason === 'quota' && (
+                  <div className="zr-settings-version-pill" data-zen-remote="quota-paused-pill">
+                    <span>{t('wizard.peer.pausedQuotaHint')}</span>
+                    <div className="zr-settings-version-actions">
+                      {(peerView.versionSync?.gatewayConsoleUrl || safeGatewayHref(peerView.gatewayOrigin)) && (
+                        <a
+                          className="zr-settings-version-link"
+                          href={peerView.versionSync?.gatewayConsoleUrl || safeGatewayHref(peerView.gatewayOrigin) || undefined}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          {t('wizard.peer.pausedQuotaConsole')}
+                        </a>
+                      )}
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={peerBusyNode !== null}
+                        onClick={() => { void runPeerNodeAction(CLIENT_PEER_REPROBE_ROUTE, 'all', {}) }}
+                      >
+                        {t('wizard.peer.pausedQuotaRetry')}
+                      </Button>
+                    </div>
+                  </div>
+                )}
+                {peerView.gatewayState === 'authorized' && peerView.relayQuotaExhausted === true && (
+                  <p className="zr-settings-hint" data-invalid="true" style={{ paddingTop: 4 }}>
+                    {t('wizard.peer.relayQuotaExhaustedBanner')}
+                  </p>
+                )}
                 {peerView.gatewayState === 'incompatible' && (
                   <p className="zr-settings-hint" data-invalid="true" style={{ paddingTop: 4 }}>
                     {t('wizard.peer.incompatibleHint')}

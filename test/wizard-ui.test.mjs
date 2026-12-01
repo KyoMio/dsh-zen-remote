@@ -48,6 +48,7 @@ import {
   WIZARD_TUNNEL_STOP_ROUTE as HOST_TUNNEL_STOP_ROUTE,
 } from '../lib/wizard/routes.js'
 import { en, zh } from '../src/client/locales.ts'
+import { derivePeerStatusView } from '../src/client-data/settings-form.ts'
 import { registerGatewayWizard, WIZARD_BUNDLE_KEY } from '../src/client/wizard/register-wizard.ts'
 import { WIZARD_CSS } from '../src/client/wizard/wizard-css.ts'
 
@@ -1005,4 +1006,42 @@ test('T7 locales symmetry: all keys in zh and en match identically', () => {
   const zhKeys = Object.keys(zh).sort()
   const enKeys = Object.keys(en).sort()
   assert.deepEqual(enKeys, zhKeys)
+})
+
+test('derivePeerStatusView parses pauseReason and relayQuotaExhausted and wizard/settings render quota notices', () => {
+  const pausedView = derivePeerStatusView({
+    configured: true,
+    nodeId: 'aa11bb22',
+    gatewayState: 'paused',
+    pauseReason: 'quota',
+    networkId: '0123456789abcdef',
+    gatewayOrigin: 'https://gw.example.com',
+    peers: [],
+  })
+  assert.equal(pausedView.pauseReason, 'quota')
+  assert.equal(pausedView.relayQuotaExhausted, undefined)
+
+  const exhaustedView = derivePeerStatusView({
+    configured: true,
+    nodeId: 'aa11bb22',
+    gatewayState: 'authorized',
+    relayQuotaExhausted: true,
+    networkId: '0123456789abcdef',
+    gatewayOrigin: 'https://gw.example.com',
+    peers: [],
+  })
+  assert.equal(exhaustedView.relayQuotaExhausted, true)
+
+  const wizard = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')
+  const settings = readFileSync(new URL('../src/client/settings/SettingsSection.tsx', import.meta.url), 'utf8')
+  const pairing = readFileSync(new URL('../src/client/wizard/PeerOAuthPairing.tsx', import.meta.url), 'utf8')
+  const success = readFileSync(new URL('../src/client/wizard/PeerSuccess.tsx', import.meta.url), 'utf8')
+  assert.match(wizard, /wizard\.peer\.pausedQuota/)
+  assert.match(wizard, /wizard\.peer\.relayQuotaExhaustedBanner/)
+  assert.match(settings, /wizard\.peer\.pausedQuota/)
+  assert.match(settings, /wizard\.peer\.relayQuotaExhaustedBanner/)
+  assert.match(pairing, /ENTITLEMENT_REQUIRED/)
+  assert.match(pairing, /QUOTA_EXCEEDED/)
+  assert.match(pairing, /wizard\.peer\.pairing\.frozenBadge/)
+  assert.match(success, /wizard\.peer\.relayQuotaExhaustedBanner/)
 })

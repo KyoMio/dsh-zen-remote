@@ -7,7 +7,7 @@ import { PeerSuccess, RelayProbeChips } from './PeerSuccess.tsx'
 
 declare const __zrOfficialPairingOrigin: string
 export const OFFICIAL_GATEWAY = typeof __zrOfficialPairingOrigin === 'string' ? __zrOfficialPairingOrigin : ''
-type Network = { id: string; name: string; admissionMode: 'key' | 'manual' | 'both' }
+type Network = { id: string; name: string; admissionMode: 'key' | 'manual' | 'both'; frozen?: boolean | undefined }
 type RelayProbe = { relayId: string; name?: string | undefined; rttMs: number | null }
 export type PeerOAuthStage = 'input' | 'authorize' | 'select' | 'joining' | 'online'
 
@@ -113,7 +113,11 @@ export function PeerOAuthPairing({
       ? (t('wizard.peer.pairing.denied'))
       : error === 'oauth-unavailable'
         ? (t('wizard.peer.pairing.unavailable'))
-        : (t('wizard.peer.pairing.failed'))
+        : error === 'ENTITLEMENT_REQUIRED'
+          ? (t('wizard.peer.pairing.entitlementRequired'))
+          : error === 'QUOTA_EXCEEDED'
+            ? (t('wizard.peer.pairing.quotaExceeded'))
+            : (t('wizard.peer.pairing.failed'))
 
   useEffect(() => {
     if (!active) return
@@ -348,7 +352,7 @@ export function PeerOAuthPairing({
     onStateChange?.({
       stage,
       busy,
-      canJoin: stage === 'select' && selected !== '',
+      canJoin: stage === 'select' && selected !== '' && networks.find((network) => network.id === selected)?.frozen !== true,
       selectedName: networks.find((network) => network.id === selected)?.name ?? '',
     })
   }, [actionsRef, busy, cancel, joinSelected, networks, onStateChange, selected, stage])
@@ -559,7 +563,10 @@ export function PeerOAuthPairing({
                       />
                       <span>{network.name}</span>
                     </label>
-                    {renaming !== network.id && (
+                    {network.frozen === true && (
+                      <span className="zr-wizard-peerBadge">{t('wizard.peer.pairing.frozenBadge')}</span>
+                    )}
+                    {renaming !== network.id && network.frozen !== true && (
                       <button
                         type="button"
                         className="zr-wizard-link"

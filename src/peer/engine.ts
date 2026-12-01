@@ -100,6 +100,8 @@ export interface PeerEngineStatus {
   nodeId: string
   gatewayState: PeerGatewayState
   deniedReason?: string | null
+  pauseReason?: 'member' | 'quota' | null
+  relayQuotaExhausted?: boolean
   revokedNotice?: PeerRevokedNotice | null
   networkId: string | null
   maxPeers: number | null
@@ -423,6 +425,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let pendingJoinPermit: string | undefined
   let gatewayState: PeerGatewayState = 'unconfigured'
   let deniedReason: string | null = null
+  let pauseReason: 'member' | 'quota' | null = null
+  let relayQuotaExhausted = false
   let maxPeers: number | null = null
   let natType: PeerNatType | null = null
   let capFromGateway: number | null = null
@@ -892,6 +896,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       stopAddressWatch()
       clearAuthDeadline()
       ws = null
+      relayQuotaExhausted = false
       if (wsHadOpen) wsClosedAfterOpen = true
       connEpoch += 1
       if (stopped) return
@@ -1024,6 +1029,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
           addressWatch.unref()
         }
         gatewayState = 'authorized'
+        deniedReason = null
+        pauseReason = null
+        relayQuotaExhausted = message['relayQuotaExhausted'] === true
         forceRelayFromGateway = message['forceRelay'] === true
         const rawFrameLimit = message['maxRelayFrameBytes']
         gatewayMaxRelayFrameBytes =
@@ -1065,10 +1073,16 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         selfContinuityId = null
         for (const existingId of [...members.keys()]) memberGone(existingId)
         if (status === 'pending') {
+          pauseReason = null
+          relayQuotaExhausted = false
           gatewayState = 'pending-approval'
         } else if (status === 'mismatch') {
+          pauseReason = null
+          relayQuotaExhausted = false
           gatewayState = 'mismatch'
         } else {
+          pauseReason = message['pauseReason'] === 'quota' ? 'quota' : 'member'
+          relayQuotaExhausted = false
           gatewayState = 'paused'
         }
       }
@@ -1106,6 +1120,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       }
       if (reason.includes('paused')) {
         deniedReason = reason !== '' ? reason : null
+        pauseReason = /quota|suspended|entitlement/i.test(reason) ? 'quota' : 'member'
+        relayQuotaExhausted = false
         wsReconnectable = false
         gatewayState = 'paused'
         for (const existingId of [...members.keys()]) memberGone(existingId)
@@ -1145,6 +1161,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       networkId = null
       writePeerNetwork(stateFile, undefined)
       deniedReason = reason !== '' ? reason : null
+      pauseReason = null
+      relayQuotaExhausted = false
       gatewayState = 'revoked'
       log(`peer engine: gateway denied (${reason || 'no reason'})`)
       return
@@ -1153,12 +1171,18 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       selfContinuityId = null
       stopAddressWatch()
       edgeRelay.reset()
+      relayQuotaExhausted = false
       if (gatewayState !== 'authorized') return
       connEpoch += 1
       natType = null
+      pauseReason = message['pauseReason'] === 'quota' ? 'quota' : 'member'
       gatewayState = 'paused'
       for (const existingId of [...members.keys()]) memberGone(existingId)
-      log('peer engine: paused by gateway — control connection held for resume')
+      log(`peer engine: paused by gateway (${pauseReason}) — control connection held for resume`)
+      return
+    }
+    if (type === 'relay-quota-status' && gatewayState === 'authorized') {
+      relayQuotaExhausted = message['exhausted'] === true
       return
     }
     if (gatewayState !== 'authorized') return
@@ -1793,6 +1817,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   const resetActiveSession = (): void => {
     edgeRelay.reset()
     pendingJoinPermit = undefined
+    pauseReason = null
+    relayQuotaExhausted = false
     clearAuthDeadline()
     for (const member of [...members.values()]) {
       unmountPeer(member, false)
@@ -2044,6 +2070,11 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     },
 
     reprobePunch() {
+      if (!stopped && ws === null && readPeerNetwork(stateFile) !== undefined && (gatewayState === 'paused' || gatewayState === 'offline')) {
+        wsAttempt = 0
+        wsReconnectable = true
+        connectWs()
+      }
       if (edgeRelayEnabled) edgeRelay.refresh()
       if (stopped || forceRelayFromGateway) return
       if (gatewayState === 'authorized') {
@@ -2154,6 +2185,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         nodeId: identity.nodeId,
         gatewayState,
         deniedReason,
+        ...(pauseReason !== null ? { pauseReason } : {}),
+        ...(relayQuotaExhausted ? { relayQuotaExhausted: true } : {}),
         revokedNotice: readPeerRevokedNotice(stateFile) ?? null,
         networkId,
         maxPeers,
@@ -2176,6 +2209,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       stopAddressWatch()
       clearAuthDeadline()
       deniedReason = null
+      pauseReason = null
+      relayQuotaExhausted = false
       edgeRelay.reset()
       for (const member of [...members.values()]) unmountPeer(member, false)
       members.clear()

@@ -213,7 +213,22 @@ function peerDevicePathCopy(path: PeerDeviceView['path'], t: GatewayWizardProps[
   }
 }
 
-function peerStateCopy(state: string, t: GatewayWizardProps['t'], deniedReason?: string): string {
+function safeGatewayHref(origin?: string): string | null {
+  if (origin === undefined || origin === '') return null
+  try {
+    const parsed = new URL(origin)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.origin : null
+  } catch {
+    return null
+  }
+}
+
+function peerStateCopy(
+  state: string,
+  t: GatewayWizardProps['t'],
+  deniedReason?: string,
+  pauseReason?: 'member' | 'quota',
+): string {
   switch (state) {
     case 'authorized': return t('wizard.light.pass')
     case 'pending-approval': return t('wizard.peer.pendingApproval')
@@ -222,7 +237,8 @@ function peerStateCopy(state: string, t: GatewayWizardProps['t'], deniedReason?:
     case 'mismatch': return t('wizard.peer.mismatch')
     case 'identity-error': return t('wizard.peer.identityError')
     case 'incompatible': return t('wizard.peer.incompatible')
-    case 'paused': return t('wizard.peer.revoked')
+    case 'paused':
+      return pauseReason === 'quota' ? t('wizard.peer.pausedQuota') : t('wizard.peer.revoked')
     case 'revoked': {
       if (deniedReason === 'join key rejected') return t('wizard.peer.deniedBadKey')
       if (deniedReason === 'network is full') return t('wizard.peer.deniedFull')
@@ -1521,7 +1537,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       const light = state === 'authorized' ? 'pass' : state === 'mismatch' || state === 'revoked' || state === 'paused' || state === 'identity-error' ? 'fail' : 'pending'
       return {
         state: light as 'pass' | 'pending' | 'fail',
-        text: (peerView?.configured === true || state === 'identity-error') ? peerStateCopy(state, t, peerView?.deniedReason) : t('wizard.peer.notJoined'),
+        text: (peerView?.configured === true || state === 'identity-error')
+          ? peerStateCopy(state, t, peerView?.deniedReason, peerView?.pauseReason)
+          : t('wizard.peer.notJoined'),
       }
     }
     if (effectiveClient) {
@@ -1812,9 +1830,39 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 <p className="zr-wizard-overviewLabel">{t('wizard.overview.peerNetworkLabel')}</p>
                 <p className="zr-wizard-overviewValue">
                   <span className="zr-wizard-dot" data-state={peerLights.admission} />
-                  <span>{(peerView?.configured === true || peerView?.gatewayState === 'identity-error') ? peerStateCopy(peerView!.gatewayState, t, peerView!.deniedReason) : t('wizard.overview.peerNetworkNone')}</span>
+                  <span>{(peerView?.configured === true || peerView?.gatewayState === 'identity-error') ? peerStateCopy(peerView!.gatewayState, t, peerView!.deniedReason, peerView!.pauseReason) : t('wizard.overview.peerNetworkNone')}</span>
                 </p>
                 <p className="zr-wizard-overviewSub">{peerView?.networkId !== undefined ? peerView.networkId : ''}</p>
+                {peerView?.gatewayState === 'paused' && peerView.pauseReason === 'quota' ? (
+                  <div className="zr-wizard-notice" data-tone="warn" role="status" style={{ marginTop: 8 }}>
+                    <p style={{ margin: '0 0 6px' }}>{t('wizard.peer.pausedQuotaHint')}</p>
+                    <div className="zr-wizard-row" style={{ gap: 8 }}>
+                      {(peerView.versionSync?.gatewayConsoleUrl || safeGatewayHref(peerView.gatewayOrigin)) ? (
+                        <a
+                          className="zr-wizard-link"
+                          href={peerView.versionSync?.gatewayConsoleUrl || safeGatewayHref(peerView.gatewayOrigin) || undefined}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          {t('wizard.peer.pausedQuotaConsole')}
+                        </a>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="zr-wizard-btn"
+                        disabled={peerBusyNode !== null}
+                        onClick={() => { void runPeerNodeAction(CLIENT_PEER_REPROBE_ROUTE, 'all', {}) }}
+                      >
+                        {t('wizard.peer.pausedQuotaRetry')}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+                {peerView?.gatewayState === 'authorized' && peerView.relayQuotaExhausted === true ? (
+                  <p className="zr-wizard-notice" data-tone="warn" role="status" style={{ marginTop: 8 }}>
+                    {t('wizard.peer.relayQuotaExhaustedBanner')}
+                  </p>
+                ) : null}
               </div>
               <div className="zr-wizard-overviewItem">
                 <p className="zr-wizard-overviewLabel">{t('wizard.overview.peerConnLabel')}</p>
@@ -2791,7 +2839,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       <div className="zr-wizard-formStack">
                         <p role="status">{peerView === undefined
                           ? t('wizard.peer.pairing.connecting')
-                          : peerStateCopy(peerView.gatewayState, t, peerView.deniedReason)}</p>
+                          : peerStateCopy(peerView.gatewayState, t, peerView.deniedReason, peerView.pauseReason)}</p>
                         <div className="zr-wizard-row">
                           <button type="button" className="zr-wizard-btn" onClick={() => setStep('pick')}>{t('wizard.back')}</button>
                           {peerView?.configured === true && <button

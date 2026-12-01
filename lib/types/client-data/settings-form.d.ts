@@ -178,6 +178,8 @@ export interface PeerStatusView {
     gatewayState: string;
     identityError?: string | undefined;
     deniedReason?: string | undefined;
+    pauseReason?: 'member' | 'quota' | undefined;
+    relayQuotaExhausted?: boolean | undefined;
     networkId: string | undefined;
     gatewayOrigin: string | undefined;
     relayRoute?: string;

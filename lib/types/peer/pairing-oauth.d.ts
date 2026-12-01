@@ -23,6 +23,7 @@ export interface PairingNetwork {
     id: string;
     name: string;
     admissionMode: 'key' | 'manual' | 'both';
+    frozen?: boolean;
 }
 export declare function parsePairingGateway(value: unknown): URL;
 export declare class PairingOAuthClient {

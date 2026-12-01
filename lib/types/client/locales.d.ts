@@ -720,6 +720,14 @@ export declare const zh: {
     readonly 'wizard.peer.connecting': "正在连接网络…";
     readonly 'wizard.peer.offline': "与网络网关断开，正在自动重连…";
     readonly 'wizard.peer.revoked': "已被网络管理员移除或暂停";
+    readonly 'wizard.peer.pausedQuota': "网关权益已到期或配额受限（已暂停连接）";
+    readonly 'wizard.peer.pausedQuotaHint': "本机设备配对记录已保留；在网关控制台恢复账号权益后将自动恢复连接，也可手动重试。";
+    readonly 'wizard.peer.pausedQuotaConsole': "前往网关控制台";
+    readonly 'wizard.peer.pausedQuotaRetry': "重新连接";
+    readonly 'wizard.peer.relayQuotaExhaustedBanner': "本月网关中转流量限额已用尽，新中转数据将暂缓转发；局域网与端到端直连通道不受影响。";
+    readonly 'wizard.peer.pairing.entitlementRequired': "当前网关账号未开通有效权益或权益已到期，暂无法创建或接入网络，请先前往控制台处理后重试。";
+    readonly 'wizard.peer.pairing.quotaExceeded': "已达到当前账号网络数量或容量上限，请前往控制台升级配额或清理空闲网络。";
+    readonly 'wizard.peer.pairing.frozenBadge': "已冻结";
     readonly 'wizard.peer.deniedBadKey': "邀请链接已失效或密钥不匹配，请向管理员获取最新链接";
     readonly 'wizard.peer.deniedFull': "该虚拟网络设备数已达上限";
     readonly 'wizard.peer.deniedNoNetwork': "未找到该虚拟网络（可能已被删除）";

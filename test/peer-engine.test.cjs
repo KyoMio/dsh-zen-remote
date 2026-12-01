@@ -3829,3 +3829,93 @@ test('transient offline peers: peer-left/peer-paused track offlinePeers, peer-jo
   assert.equal(poolEvents.at(-1).reason, 'virtual')
   assert.deepEqual(engine.offlinePeers(), [])
 })
+
+test('quota pause, auto-resume, relay-quota-status, and legacy paused deny preserve credentials and reconnect', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-quota-pause-'))
+  const stateFile = path.join(home, 'state.json')
+  const identity = ensurePeerIdentity(stateFile)
+  const sockets = new Set()
+  let upstream
+  let nextWelcome = { type: 'welcome', status: 'authorized', maxPeers: 8, relayQuotaExhausted: true, peers: [] }
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{"ok":true}')
+  })
+  server.on('connection', (socket) => { sockets.add(socket); socket.on('error', () => {}) })
+  server.on('upgrade', (req, socket) => {
+    upstream = socket
+    let buf = Buffer.alloc(0)
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk])
+      for (;;) {
+        const parsed = readClientFrame(buf)
+        if (!parsed) break
+        buf = parsed.rest
+        if (parsed.opcode === 8) { socket.end(Buffer.from([0x88, 0])); return }
+      }
+    })
+    const accept = createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+    socket.write(wsFrame(nextWelcome))
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const origin = `127.0.0.1:${server.address().port}`
+  writePeerNetwork(stateFile, { gatewayWsUrl: `ws://${origin}`, gatewayHttpOrigin: `http://${origin}`, networkId: NET_ID, joinedAt: 1, everAdmitted: true })
+
+  const pool = createRelayPool({
+    stateFile,
+    skipPersistedServers: true,
+    computeOwnFingerprints: () => ({}),
+    createClient: () => ({ state: 'online', subscribe: () => () => {}, connect: async () => {}, stop() {} }),
+  })
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: pool,
+    relayHandler: () => undefined,
+    relaySecret: () => 'test-only',
+    serverName: () => 'self-node',
+    udpProbe: null,
+    clock: recordingClock(),
+  })
+  t.after(async () => {
+    engine.stop()
+    pool.stop()
+    for (const s of sockets) s.destroy()
+    await new Promise((resolve) => server.close(resolve))
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+
+  engine.resumeFromState()
+  await waitFor(() => engine.status().gatewayState === 'authorized', 'initial authorized')
+  assert.equal(engine.status().relayQuotaExhausted, true)
+
+  // Live relay-quota-status clears and sets relayQuotaExhausted.
+  upstream.write(wsFrame({ type: 'relay-quota-status', exhausted: false }))
+  await waitFor(() => engine.status().relayQuotaExhausted !== true, 'quota cleared')
+  upstream.write(wsFrame({ type: 'relay-quota-status', exhausted: true }))
+  await waitFor(() => engine.status().relayQuotaExhausted === true, 'quota set')
+
+  // Gateway pushes pauseReason:'quota' keeping connection held and preserving peerNetwork credentials.
+  upstream.write(wsFrame({ type: 'paused', pauseReason: 'quota' }))
+  await waitFor(() => engine.status().gatewayState === 'paused', 'paused by quota')
+  assert.equal(engine.status().pauseReason, 'quota')
+  assert.equal(engine.status().relayQuotaExhausted, undefined)
+  assert.ok(readPeerNetwork(stateFile), 'peerNetwork credentials preserved on quota pause')
+
+  // Renewal auto-resumes in place via welcome authorized.
+  upstream.write(wsFrame({ type: 'welcome', status: 'authorized', maxPeers: 8, relayQuotaExhausted: false, peers: [] }))
+  await waitFor(() => engine.status().gatewayState === 'authorized', 'auto-resumed')
+  assert.equal(engine.status().pauseReason, undefined)
+
+  // Legacy denied containing 'paused' + 'quota' preserves credentials and reprobePunch() reconnects cleanly.
+  upstream.write(wsFrame({ type: 'denied', reason: 'network paused: owner quota suspended' }))
+  await waitFor(() => engine.status().gatewayState === 'paused', 'denied quota paused')
+  assert.equal(engine.status().pauseReason, 'quota')
+  assert.ok(readPeerNetwork(stateFile), 'peerNetwork credentials preserved on quota paused deny')
+
+  nextWelcome = { type: 'welcome', status: 'authorized', maxPeers: 8, relayQuotaExhausted: false, peers: [] }
+  engine.reprobePunch()
+  await waitFor(() => engine.status().gatewayState === 'authorized', 'reprobe reconnected after quota pause')
+  assert.equal(engine.status().pauseReason, undefined)
+})

@@ -1414,3 +1414,31 @@ test('PairingOAuthClient persists long-lived tokens across restarts, survives >2
   assert.strictEqual(readPairingOAuth(file), undefined)
   assert.strictEqual(clientB.status().state, 'failed')
 })
+
+test('CLIENT_PEER_STATUS_ROUTE forwards pauseReason and relayQuotaExhausted when present', async () => {
+  const { engine } = makePeerEngine({
+    status: {
+      nodeId: 'abcd1234',
+      gatewayState: 'paused',
+      pauseReason: 'quota',
+      relayQuotaExhausted: true,
+      networkId: '0123456789abcdef',
+      maxPeers: 8,
+      natType: 'cone',
+      peers: [],
+    },
+  })
+  const { server, port } = await startClientServer(
+    makeRow(),
+    { getPeerEngine: () => engine, getPeerNetworkOrigin: () => 'https://gw.example.com' },
+  )
+  try {
+    const res = await request(port, { method: 'GET', path: PEER_STATUS_PATH })
+    assert.equal(res.status, 200)
+    const parsed = JSON.parse(res.body)
+    assert.equal(parsed.pauseReason, 'quota')
+    assert.equal(parsed.relayQuotaExhausted, true)
+  } finally {
+    await closeServer(server)
+  }
+})

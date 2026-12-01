@@ -517,6 +517,8 @@ function peerStatusBodyOf(engine: PeerEngine, options: ClientHandlerOptions): Re
     nodeId: status.nodeId,
     gatewayState: status.gatewayState,
     ...(typeof status.deniedReason === 'string' && status.deniedReason !== '' ? { deniedReason: status.deniedReason } : {}),
+    ...(status.pauseReason === 'member' || status.pauseReason === 'quota' ? { pauseReason: status.pauseReason } : {}),
+    ...(status.relayQuotaExhausted === true ? { relayQuotaExhausted: true } : {}),
     ...(status.revokedNotice !== undefined && status.revokedNotice !== null ? { revokedNotice: status.revokedNotice } : {}),
     ...(status.networkId !== null ? { networkId: status.networkId } : {}),
     ...(gatewayOrigin !== undefined && status.networkId !== null ? { gatewayOrigin } : {}),

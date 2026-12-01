@@ -33,7 +33,7 @@ interface Flow {
   token?: string
 }
 
-export interface PairingNetwork { id: string; name: string; admissionMode: 'key' | 'manual' | 'both' }
+export interface PairingNetwork { id: string; name: string; admissionMode: 'key' | 'manual' | 'both'; frozen?: boolean }
 
 export function parsePairingGateway(value: unknown): URL {
   if (typeof value !== 'string' || value.length > 2048) throw new PairingError('invalid-gateway')
@@ -323,7 +323,12 @@ export class PairingOAuthClient {
         (network.admissionMode !== 'key' && network.admissionMode !== 'manual' && network.admissionMode !== 'both')) {
       throw new PairingError('invalid-network-response', 502)
     }
-    return { id: network.id, name: network.name, admissionMode: network.admissionMode }
+    return {
+      id: network.id,
+      name: network.name,
+      admissionMode: network.admissionMode,
+      ...(network.frozen === true ? { frozen: true } : {}),
+    }
   }
 
   async create(name: string, admissionMode?: PairingNetwork['admissionMode']): Promise<PairingNetwork> {
