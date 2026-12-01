@@ -125,6 +125,7 @@ export interface PeerEnginePunchTimings {
   keepAliveLostFrames?: number
   fastConfirmDelayMs?: number
   pingRetryDelayMs?: number
+  enableIpv6?: boolean
 }
 
 export interface PeerEngineOptions {
@@ -1692,6 +1693,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       networkId: net.networkId,
       identity,
       socket: punchSocket,
+      enableIpv6: options.punch?.enableIpv6 ?? true,
       clock,
       reprobeInitialDelaysMs: [3_000, 8_000],
       reprobeIntervalMs: 25_000,

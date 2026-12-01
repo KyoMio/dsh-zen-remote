@@ -75,6 +75,7 @@ export interface PeerEnginePunchTimings {
     keepAliveLostFrames?: number;
     fastConfirmDelayMs?: number;
     pingRetryDelayMs?: number;
+    enableIpv6?: boolean;
 }
 export interface PeerEngineOptions {
     stateFile: string;

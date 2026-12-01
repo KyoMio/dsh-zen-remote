@@ -207,6 +207,13 @@ test('POST action forwards only whitelisted verbs', async () => {
   assert.equal(forwarded.url, '/lan-gate/action')
   assert.equal(JSON.parse(forwarded.body).action, 'set-role')
 
+  const okPush = await request(adminPort, { method: 'POST', path: admin.ADMIN_ACTION_ROUTE, headers, body: { action: 'set-push', id: 'dev-1', enabled: false } })
+  assert.equal(okPush.status, 200)
+  assert.equal(JSON.parse(okPush.body).ok, true)
+  const forwardedPush = seen[seen.length - 1]
+  assert.equal(forwardedPush.url, '/lan-gate/action')
+  assert.deepEqual(JSON.parse(forwardedPush.body), { action: 'set-push', id: 'dev-1', enabled: false })
+
   for (const action of ['new-code', 'foo']) {
     const before = seen.length
     const bad = await request(adminPort, { method: 'POST', path: admin.ADMIN_ACTION_ROUTE, headers, body: { action, id: 'dev-1' } })

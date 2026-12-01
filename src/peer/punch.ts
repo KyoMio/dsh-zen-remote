@@ -39,6 +39,7 @@
  */
 
 import dgram from 'node:dgram'
+import { isIP } from 'node:net'
 import os from 'node:os'
 import { createPrivateKey, createPublicKey, randomBytes, sign, verify } from 'node:crypto'
 import type { Socket as DgramSocket } from 'node:dgram'
@@ -72,6 +73,66 @@ function isIPv4Family(family: string | number): boolean {
   return family === 'IPv4' || family === 4
 }
 
+function isIPv6Family(family: string | number): boolean {
+  return family === 'IPv6' || family === 6
+}
+
+function parsePort(portPart: string): number | null {
+  if (!/^\d+$/.test(portPart)) return null
+  const port = Number(portPart)
+  return port >= 1 && port <= 65535 ? port : null
+}
+
+function parseIpv6Groups(address: string): number[] | null {
+  const lower = address.toLowerCase()
+  if (lower.includes('%') || lower.includes('.')) return null
+  const dbl = lower.indexOf('::')
+  if (dbl !== -1 && lower.indexOf('::', dbl + 2) !== -1) return null
+  const parseSide = (part: string): number[] | null => {
+    if (part === '') return []
+    const tokens = part.split(':')
+    const out: number[] = []
+    for (const token of tokens) {
+      if (!/^[0-9a-f]{1,4}$/.test(token)) return null
+      out.push(Number.parseInt(token, 16))
+    }
+    return out
+  }
+  if (dbl === -1) {
+    const groups = parseSide(lower)
+    return groups !== null && groups.length === 8 ? groups : null
+  }
+  const head = parseSide(lower.slice(0, dbl))
+  const tail = parseSide(lower.slice(dbl + 2))
+  if (head === null || tail === null) return null
+  const fill = 8 - head.length - tail.length
+  if (fill < 1) return null
+  return [...head, ...new Array<number>(fill).fill(0), ...tail]
+}
+
+function canonicalIpv6(address: string): string | null {
+  const groups = parseIpv6Groups(address)
+  if (!groups) return null
+  return groups.map((g) => g.toString(16).padStart(4, '0')).join(':')
+}
+
+function isRoutablePunchIpv6(address: string): boolean {
+  if (address.includes('%')) return false
+  const groups = parseIpv6Groups(address)
+  if (!groups) return false
+  const allZeroExceptLast = groups.slice(0, 7).every((g) => g === 0)
+  if (allZeroExceptLast && (groups[7] === 0 || groups[7] === 1)) return false
+  // Link-local fe80::/10, multicast ff00::/8, IPv4-mapped ::ffff:0:0/96
+  if ((groups[0] & 0xffc0) === 0xfe80) return false
+  if ((groups[0] & 0xff00) === 0xff00) return false
+  if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) return false
+  return true
+}
+
+function formatEndpoint(host: string, port: number): string {
+  return isIP(host) === 6 ? `[${host}]:${port}` : `${host}:${port}`
+}
+
 function requireNetworkId(value: unknown): string {
   if (typeof value !== 'string' || !NETWORK_ID_PATTERN.test(value)) {
     throw new TypeError('networkId must be 16 hex characters')
@@ -94,56 +155,93 @@ function requireIdentity(value: unknown): PeerIdentityKeyPair {
   return record as unknown as PeerIdentityKeyPair
 }
 
-function parseEndpoint(endpoint: string): { host: string; port: number } | null {
+function parseEndpoint(endpoint: string): { host: string; port: number; family: 4 | 6 } | null {
   if (typeof endpoint !== 'string') return null
+  if (endpoint.startsWith('[')) {
+    const close = endpoint.indexOf(']:')
+    if (close <= 1) return null
+    const host = endpoint.slice(1, close)
+    if (host.includes('%') || /\s/.test(host) || isIP(host) !== 6) return null
+    const port = parsePort(endpoint.slice(close + 2))
+    if (port === null) return null
+    return { host: host.toLowerCase(), port, family: 6 }
+  }
   const colon = endpoint.lastIndexOf(':')
   if (colon <= 0 || colon === endpoint.length - 1) return null
   const host = endpoint.slice(0, colon)
-  const portPart = endpoint.slice(colon + 1)
-  if (!/^\d+$/.test(portPart)) return null
-  const port = Number(portPart)
-  if (port < 1 || port > 65535) return null
-  if (host.length === 0 || /\s/.test(host)) return null
-  return { host, port }
+  if (host.includes(':') || /\s/.test(host) || isIP(host) !== 4) return null
+  const port = parsePort(endpoint.slice(colon + 1))
+  if (port === null) return null
+  return { host, port, family: 4 }
 }
 
 /**
- * All non-loopback IPv4 addresses of `interfaces` as `ip:port` punch
- * candidates. Loopback (internal flag) and IPv6 are useless for
- * punching; link-local 169.254/16 is excluded too — it never routes.
- * RFC1918 and the 100.64.0.0/10 CGNAT range (Tailscale) are the
- * interesting cases and ride along with any public ips.
+ * All non-loopback IPv4 (plus routable global/ULA IPv6 when `port6` is bound)
+ * addresses of `interfaces` as punch candidates (`ip:port` / `[ipv6]:port6`).
+ * Link-local 169.254/16, fe80::/10, multicast, and loopback are excluded.
  */
 export function collectLanEndpoints(
   interfaces: Record<string, ReadonlyArray<LanInterfaceInfo> | undefined>,
   port: number,
+  port6?: number,
 ): string[] {
-  const endpoints: string[] = []
+  const ipv4: string[] = []
+  const ipv6: string[] = []
+  const seen = new Set<string>()
+  const includeIpv6 = typeof port6 === 'number' && Number.isInteger(port6) && port6 > 0 && port6 <= 65535
   for (const list of Object.values(interfaces)) {
     for (const entry of list ?? []) {
-      if (!isIPv4Family(entry.family) || entry.internal) continue
+      if (entry.internal) continue
       const address = entry.address
-      if (typeof address !== 'string' || address.startsWith('127.') || address.startsWith('169.254.')) continue
-      endpoints.push(`${address}:${port}`)
+      if (typeof address !== 'string') continue
+      if (isIPv4Family(entry.family)) {
+        if (address.startsWith('127.') || address.startsWith('169.254.')) continue
+        const formatted = `${address}:${port}`
+        if (!seen.has(formatted)) {
+          seen.add(formatted)
+          ipv4.push(formatted)
+        }
+      } else if (includeIpv6 && isIPv6Family(entry.family)) {
+        if (isIP(address) !== 6 || !isRoutablePunchIpv6(address)) continue
+        const formatted = `[${address.toLowerCase()}]:${port6}`
+        if (!seen.has(formatted)) {
+          seen.add(formatted)
+          ipv6.push(formatted)
+        }
+      }
     }
   }
-  return endpoints
+  return [...ipv4, ...ipv6]
 }
 
 /**
  * Which KIND of path does this endpoint represent? `lan` when it is
- * loopback, one of `localIps` exactly, or a private (RFC1918) address
- * that shares a /24 with one of our interfaces — i.e. a same-subnet
- * path we can usually reach without any NAT help. Everything else is
- * `p2p` (public reflexive mapping, foreign private nets, and CGNAT
- * 100.64/10: a Tailscale overlay peer sharing our /24 is still a
- * virtual tunnel, possibly DERP-relayed — never lan). Unparseable
- * candidates answer `p2p` — never promoted on a guess.
+ * loopback, one of `localIps` exactly, an RFC1918 private IPv4 address sharing
+ * a /24 with one of our interfaces, or a ULA IPv6 address (fc00::/7) sharing
+ * a /64 with one of our local IPv6 addresses.
  */
 export function classifyPunchEndpoint(endpoint: string, localIps: string[]): 'lan' | 'p2p' {
   const parsed = parseEndpoint(endpoint)
   if (!parsed) return 'p2p'
   const ip = parsed.host
+  if (parsed.family === 6) {
+    const groups = parseIpv6Groups(ip)
+    const canon = canonicalIpv6(ip)
+    if (!groups || !canon) return 'p2p'
+    if (canon === '0000:0000:0000:0000:0000:0000:0000:0001') return 'lan'
+    const localV6Groups = localIps
+      .filter((local) => isIP(local) === 6)
+      .map((local) => parseIpv6Groups(local))
+      .filter((g): g is number[] => g !== null)
+    if (localV6Groups.some((g) => g.every((part, idx) => part === groups[idx]))) return 'lan'
+    // ULA fc00::/7 sharing a /64 is treated as LAN; global unicast IPv6 is p2p.
+    if ((groups[0] & 0xfe00) === 0xfc00) {
+      return localV6Groups.some((g) =>
+        (g[0] & 0xfe00) === 0xfc00 && g[0] === groups[0] && g[1] === groups[1] && g[2] === groups[2] && g[3] === groups[3]
+      ) ? 'lan' : 'p2p'
+    }
+    return 'p2p'
+  }
   if (ip.startsWith('127.')) return 'lan'
   if (localIps.includes(ip)) return 'lan'
   const isPrivate = ip.startsWith('10.')
@@ -445,6 +543,10 @@ export interface PeerPunchOptions {
   identity: PeerIdentityKeyPair
   /** Bring your own bound socket; one is created (udp4, random port) otherwise. */
   socket?: DgramSocket
+  /** Optional bound IPv6 UDP socket (`null` disables IPv6 socket creation). */
+  socket6?: DgramSocket | null
+  /** Bind a dual-stack IPv6 socket even when an explicit IPv4 `socket` is supplied. */
+  enableIpv6?: boolean
   bindHost?: string
   clock?: PunchClock
   punchIntervalMs?: number
@@ -530,6 +632,8 @@ export class PeerPunchManager {
   private readonly identity: PeerIdentityKeyPair
   private readonly socket: DgramSocket
   private readonly ownsSocket: boolean
+  private socket6: DgramSocket | null = null
+  private ownsSocket6 = false
   private readonly readInterfaces: () => Record<string, ReadonlyArray<LanInterfaceInfo> | undefined>
   private readonly pingRetryDelayMs: number
   private readonly sessions = new Map<string, PunchSession>()
@@ -584,6 +688,26 @@ export class PeerPunchManager {
     this.socket.on('error', () => {})
     this.socket.on('message', (buf, rinfo) => this.handlePacket(buf, rinfo))
 
+    if (options.socket6 !== undefined && options.socket6 !== null) {
+      this.socket6 = options.socket6
+      this.ownsSocket6 = false
+    } else if (options.socket6 !== null && (this.ownsSocket || options.enableIpv6 === true)) {
+      try {
+        const s6 = dgram.createSocket({ type: 'udp6', ipv6Only: true })
+        s6.unref?.()
+        this.socket6 = s6
+        this.ownsSocket6 = true
+      } catch {
+        this.socket6 = null
+        this.ownsSocket6 = false
+      }
+    }
+    if (this.socket6 !== null) {
+      this.socket6.on('error', () => {})
+      this.socket6.on('message', (buf, rinfo) => this.handlePacket(buf, rinfo))
+    }
+
+    const readyTasks: Promise<void>[] = []
     let boundPort = 0
     try {
       boundPort = this.socket.address().port
@@ -592,38 +716,94 @@ export class PeerPunchManager {
     }
     if (boundPort > 0) {
       tuneUdpSocketBuffers(this.socket)
-      this.refreshLanEndpoints(boundPort)
-      this.readyPromise = Promise.resolve()
     } else {
-      this.readyPromise = new Promise<void>((resolve) => {
+      readyTasks.push(new Promise<void>((resolve) => {
         this.socket.once('listening', () => {
           try {
             tuneUdpSocketBuffers(this.socket)
-            this.refreshLanEndpoints(this.socket.address().port)
           } finally {
             resolve()
           }
         })
-      })
+      }))
       if (this.ownsSocket) this.socket.bind({ port: 0, address: options.bindHost ?? undefined })
     }
+
+    if (this.socket6 !== null) {
+      const s6 = this.socket6
+      let boundPort6 = 0
+      try {
+        boundPort6 = s6.address().port
+      } catch {
+        boundPort6 = 0
+      }
+      if (boundPort6 > 0) {
+        tuneUdpSocketBuffers(s6)
+      } else if (this.ownsSocket6) {
+        readyTasks.push(new Promise<void>((resolve) => {
+          const onListen = () => {
+            s6.removeListener('error', onBindError)
+            try {
+              tuneUdpSocketBuffers(s6)
+            } finally {
+              resolve()
+            }
+          }
+          const onBindError = () => {
+            s6.removeListener('listening', onListen)
+            if (this.socket6 === s6) {
+              this.socket6 = null
+              this.ownsSocket6 = false
+            }
+            try { s6.close() } catch {}
+            resolve()
+          }
+          s6.once('listening', onListen)
+          s6.once('error', onBindError)
+          try {
+            s6.bind({ port: 0, address: '::' })
+          } catch {
+            onBindError()
+          }
+        }))
+      } else {
+        readyTasks.push(new Promise<void>((resolve) => {
+          s6.once('listening', () => {
+            try {
+              tuneUdpSocketBuffers(s6)
+            } finally {
+              resolve()
+            }
+          })
+        }))
+      }
+    }
+
+    this.readyPromise = readyTasks.length === 0
+      ? (() => { this.refreshLanEndpoints(); return Promise.resolve() })()
+      : Promise.all(readyTasks).then(() => { this.refreshLanEndpoints() })
   }
 
   ready(): Promise<void> {
     return this.readyPromise
   }
 
-  /** This machine's non-loopback IPv4 addresses with our bound port,
-   *  enumerated LIVE each call (T4): a hot-plugged NIC is a punch
-   *  candidate on the very next query. Falls back to the last known
-   *  list while the socket has no bound port. */
+  private boundPorts(): { port4: number; port6: number } {
+    let port4 = 0
+    try { port4 = this.socket.address().port } catch { port4 = 0 }
+    let port6 = 0
+    if (this.socket6 !== null) {
+      try { port6 = this.socket6.address().port } catch { port6 = 0 }
+    }
+    return { port4, port6 }
+  }
+
+  /** This machine's non-loopback IPv4 (and routable IPv6 when bound) addresses
+   *  with our bound ports, enumerated LIVE each call (T4). */
   lanEndpoints(): string[] {
-    try {
-      const port = this.socket.address().port
-      if (port > 0) {
-        this.lanEndpointList = collectLanEndpoints(this.readInterfaces(), port)
-      }
-    } catch {
+    const { port4, port6 } = this.boundPorts()
+    if (port4 > 0) {
+      this.lanEndpointList = collectLanEndpoints(this.readInterfaces(), port4, port6 > 0 ? port6 : undefined)
     }
     return [...this.lanEndpointList]
   }
@@ -788,6 +968,12 @@ export class PeerPunchManager {
       this.socket.close()
     } catch {
     }
+    if (this.socket6 !== null) {
+      try {
+        this.socket6.close()
+      } catch {
+      }
+    }
   }
 
   private createSession(nodeId: string, publicKeyHex: string, candidates: string[]): PunchSession {
@@ -888,8 +1074,15 @@ export class PeerPunchManager {
     session.candidates.push(target)
   }
 
-  private refreshLanEndpoints(port: number): void {
-    this.lanEndpointList = collectLanEndpoints(this.readInterfaces(), port)
+  private refreshLanEndpoints(): void {
+    const { port4, port6 } = this.boundPorts()
+    if (port4 > 0) {
+      this.lanEndpointList = collectLanEndpoints(this.readInterfaces(), port4, port6 > 0 ? port6 : undefined)
+    }
+  }
+
+  private socketForFamily(family: 4 | 6): DgramSocket | null {
+    return family === 6 ? this.socket6 : this.socket
   }
 
   private startPunchRounds(session: PunchSession): void {
@@ -1074,8 +1267,10 @@ export class PeerPunchManager {
     for (const endpoint of endpoints) {
       const parsed = parseEndpoint(endpoint)
       if (!parsed) continue
+      const targetSocket = this.socketForFamily(parsed.family)
+      if (!targetSocket) continue
       try {
-        this.socket.send(packet, parsed.port, parsed.host)
+        targetSocket.send(packet, parsed.port, parsed.host)
       } catch {
       }
     }
@@ -1097,8 +1292,10 @@ export class PeerPunchManager {
       nonce: echoNonce,
       timestamp: this.clock.now(),
     })
+    const targetSocket = this.socketForFamily(isIP(rinfo.address) === 6 ? 6 : 4)
+    if (!targetSocket) return
     try {
-      this.socket.send(packet, rinfo.port, rinfo.address)
+      targetSocket.send(packet, rinfo.port, rinfo.address)
     } catch {
     }
   }
@@ -1129,7 +1326,7 @@ export class PeerPunchManager {
       this.startPunchRounds(session)
     }
     this.sendHelloAck(session, parsed.nonce, parsed.ephPubHex, rinfo)
-    const target = `${rinfo.address}:${rinfo.port}`
+    const target = formatEndpoint(rinfo.address, rinfo.port)
     this.addCandidate(session, target)
     // A signed HELLO can be recorded forever. Never adopt its key or endpoint:
     // ask the live identity to sign our fresh nonce instead. Keep the local DH
@@ -1194,7 +1391,7 @@ export class PeerPunchManager {
       session.peerEphPubHex = peerEphPubHex
       session.ciphers = ciphers
     }
-    session.endpoint = `${rinfo.address}:${rinfo.port}`
+    session.endpoint = formatEndpoint(rinfo.address, rinfo.port)
     this.clearDirectRetryTimer(session)
     const pairKey = `${session.myEph.publicKeyHex}|${peerEphPubHex}`
     if (session.state === 'direct' && session.derivedPair === pairKey) return true
@@ -1255,7 +1452,7 @@ export class PeerPunchManager {
     rinfo: { address: string; port: number },
   ): void {
     session.lastSeen = this.clock.now()
-    session.endpoint = `${rinfo.address}:${rinfo.port}`
+    session.endpoint = formatEndpoint(rinfo.address, rinfo.port)
     if (session.state !== 'direct' && session.ciphers && session.peerEphPubHex) {
       session.derivedPair = `${session.myEph.publicKeyHex}|${session.peerEphPubHex}`
       this.completeDirect(session, session.ciphers)
@@ -1336,8 +1533,10 @@ export class PeerPunchManager {
       payload,
       session.ciphers,
     )
+    const targetSocket = this.socketForFamily(parsed.family)
+    if (!targetSocket) return
     try {
-      this.socket.send(frame, parsed.port, parsed.host)
+      targetSocket.send(frame, parsed.port, parsed.host)
     } catch {
     }
   }
@@ -1376,7 +1575,9 @@ function collectLocalIps(
   const ips: string[] = []
   for (const list of Object.values(interfaces)) {
     for (const entry of list ?? []) {
-      if (isIPv4Family(entry.family) && !entry.internal) ips.push(entry.address)
+      if ((isIPv4Family(entry.family) || isIPv6Family(entry.family)) && !entry.internal) {
+        ips.push(entry.address)
+      }
     }
   }
   return ips

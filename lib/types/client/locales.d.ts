@@ -160,6 +160,10 @@ export declare const zh: {
     readonly 'settings.deviceLastSeen': "最近在线 {time}";
     readonly 'settings.devicePushOn': "已订阅推送";
     readonly 'settings.devicePushOff': "未订阅推送";
+    readonly 'settings.devicePushPaused': "推送已暂停";
+    readonly 'settings.devicePushPause': "暂停推送";
+    readonly 'settings.devicePushResume': "恢复推送";
+    readonly 'settings.devicePushToggle': "{name} 的推送开关";
     readonly 'settings.deviceRename': "重命名";
     readonly 'settings.renamePrompt': "设备新名称";
     readonly 'settings.renameSave': "确定";

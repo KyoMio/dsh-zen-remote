@@ -720,6 +720,65 @@ test('WebPush: subscribe requires a paired device; send delivers VAPID-signed en
     assert.ok(req.body.length > 0)
     assert.throws(() => JSON.parse(req.body.toString('utf8')), 'body must not be plaintext JSON')
 
+    // Per-device push toggle: pause via admin action or phone PWA preserves subscription and skips sends.
+    const statusBeforePause = JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+    const devId = statusBeforePause.devices[0].id
+    assert.strictEqual(statusBeforePause.devices[0].pushEnabled, true)
+
+    const pwaStatus1 = await request(port, { path: '/pwa/push/status', headers: { ...REMOTE_HEADERS, cookie } })
+    assert.strictEqual(pwaStatus1.status, 200)
+    assert.deepStrictEqual(JSON.parse(pwaStatus1.body), { ok: true, id: devId, pushEnabled: true, hasPush: true })
+
+    const pauseViaAdmin = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/action',
+      body: { action: 'set-push', id: devId, enabled: false },
+    })
+    assert.strictEqual(pauseViaAdmin.status, 200)
+
+    const badSetPush = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/action',
+      body: { action: 'set-push', id: devId, enabled: 'no' },
+    })
+    assert.strictEqual(badSetPush.status, 400)
+
+    const missingSetPush = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/action',
+      body: { action: 'set-push', id: 'no-such-device', enabled: false },
+    })
+    assert.strictEqual(missingSetPush.status, 404)
+
+    const sendWhilePaused = await request(port, { method: 'POST', path: '/pwa/push/send', body: { title: 'Paused test' } })
+    assert.strictEqual(sendWhilePaused.status, 200)
+    assert.deepStrictEqual(JSON.parse(sendWhilePaused.body), { ok: true, sent: 0, failed: 0 })
+    assert.strictEqual(push201.captured.length, 1, 'paused device is skipped without dropping subscription')
+
+    const statusWhilePaused = JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+    assert.strictEqual(statusWhilePaused.pushSubscriptions, 1)
+    assert.strictEqual(statusWhilePaused.devices[0].pushEnabled, false)
+    assert.strictEqual(statusWhilePaused.devices[0].hasPush, true)
+
+    const anonToggle = await request(port, { method: 'POST', path: '/pwa/push/toggle', headers: REMOTE_HEADERS, body: { enabled: true } })
+    assert.strictEqual(anonToggle.status, 401)
+    const localToggle = await request(port, { method: 'POST', path: '/pwa/push/toggle', body: { enabled: true } })
+    assert.strictEqual(localToggle.status, 401)
+
+    const resumeViaPwa = await request(port, {
+      method: 'POST',
+      path: '/pwa/push/toggle',
+      headers: { ...REMOTE_HEADERS, cookie },
+      body: { enabled: true },
+    })
+    assert.strictEqual(resumeViaPwa.status, 200)
+    assert.deepStrictEqual(JSON.parse(resumeViaPwa.body), { ok: true, pushEnabled: true })
+
+    const sendResumed = await request(port, { method: 'POST', path: '/pwa/push/send', body: { title: 'Resumed test' } })
+    assert.strictEqual(sendResumed.status, 200)
+    assert.deepStrictEqual(JSON.parse(sendResumed.body), { ok: true, sent: 1, failed: 0 })
+    assert.strictEqual(push201.captured.length, 2, 'resumed device receives push again without re-subscribing')
+
     // Expired subscription (410) is dropped after send.
     await new Promise((r) => push201.server.close(r))
     const push410 = await startMockPushService(410)

@@ -9,6 +9,7 @@ export interface AdminDevice {
     lastSeen: number;
     ua?: string;
     hasPush: boolean;
+    pushEnabled?: boolean;
 }
 export interface AdminPairing {
     code: string;
@@ -457,6 +458,7 @@ export interface SettingsDeviceView {
     kind: 'auto' | 'phone' | 'desktop';
     lastSeen: number;
     hasPush: boolean;
+    pushEnabled: boolean;
 }
 export interface SettingsPairingView {
     code: string;

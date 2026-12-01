@@ -47,22 +47,16 @@ export interface LanInterfaceInfo {
     internal: boolean;
 }
 /**
- * All non-loopback IPv4 addresses of `interfaces` as `ip:port` punch
- * candidates. Loopback (internal flag) and IPv6 are useless for
- * punching; link-local 169.254/16 is excluded too — it never routes.
- * RFC1918 and the 100.64.0.0/10 CGNAT range (Tailscale) are the
- * interesting cases and ride along with any public ips.
+ * All non-loopback IPv4 (plus routable global/ULA IPv6 when `port6` is bound)
+ * addresses of `interfaces` as punch candidates (`ip:port` / `[ipv6]:port6`).
+ * Link-local 169.254/16, fe80::/10, multicast, and loopback are excluded.
  */
-export declare function collectLanEndpoints(interfaces: Record<string, ReadonlyArray<LanInterfaceInfo> | undefined>, port: number): string[];
+export declare function collectLanEndpoints(interfaces: Record<string, ReadonlyArray<LanInterfaceInfo> | undefined>, port: number, port6?: number): string[];
 /**
  * Which KIND of path does this endpoint represent? `lan` when it is
- * loopback, one of `localIps` exactly, or a private (RFC1918) address
- * that shares a /24 with one of our interfaces — i.e. a same-subnet
- * path we can usually reach without any NAT help. Everything else is
- * `p2p` (public reflexive mapping, foreign private nets, and CGNAT
- * 100.64/10: a Tailscale overlay peer sharing our /24 is still a
- * virtual tunnel, possibly DERP-relayed — never lan). Unparseable
- * candidates answer `p2p` — never promoted on a guess.
+ * loopback, one of `localIps` exactly, an RFC1918 private IPv4 address sharing
+ * a /24 with one of our interfaces, or a ULA IPv6 address (fc00::/7) sharing
+ * a /64 with one of our local IPv6 addresses.
  */
 export declare function classifyPunchEndpoint(endpoint: string, localIps: string[]): 'lan' | 'p2p';
 export type PeerNatType = 'public' | 'cone' | 'symmetric' | 'unknown';
@@ -145,6 +139,10 @@ export interface PeerPunchOptions {
     identity: PeerIdentityKeyPair;
     /** Bring your own bound socket; one is created (udp4, random port) otherwise. */
     socket?: DgramSocket;
+    /** Optional bound IPv6 UDP socket (`null` disables IPv6 socket creation). */
+    socket6?: DgramSocket | null;
+    /** Bind a dual-stack IPv6 socket even when an explicit IPv4 `socket` is supplied. */
+    enableIpv6?: boolean;
     bindHost?: string;
     clock?: PunchClock;
     punchIntervalMs?: number;
@@ -195,6 +193,8 @@ export declare class PeerPunchManager {
     private readonly identity;
     private readonly socket;
     private readonly ownsSocket;
+    private socket6;
+    private ownsSocket6;
     private readonly readInterfaces;
     private readonly pingRetryDelayMs;
     private readonly sessions;
@@ -203,10 +203,9 @@ export declare class PeerPunchManager {
     private readonly readyPromise;
     constructor(options: PeerPunchOptions);
     ready(): Promise<void>;
-    /** This machine's non-loopback IPv4 addresses with our bound port,
-     *  enumerated LIVE each call (T4): a hot-plugged NIC is a punch
-     *  candidate on the very next query. Falls back to the last known
-     *  list while the socket has no bound port. */
+    private boundPorts;
+    /** This machine's non-loopback IPv4 (and routable IPv6 when bound) addresses
+     *  with our bound ports, enumerated LIVE each call (T4). */
     lanEndpoints(): string[];
     /**
      * Start (or restart) the 1000ms priority punch toward a peer: fresh
@@ -257,6 +256,7 @@ export declare class PeerPunchManager {
     private startDirectChallengeRetry;
     private addCandidate;
     private refreshLanEndpoints;
+    private socketForFamily;
     private startPunchRounds;
     private punchIntervalMsOrDefault;
     private punchRoundsOrDefault;

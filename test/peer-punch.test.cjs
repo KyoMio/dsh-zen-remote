@@ -300,6 +300,22 @@ test('collectLanEndpoints keeps non-loopback IPv4 (RFC1918 + CGNAT + public), dr
     '100.64.2.5:40000',
     '203.0.113.5:40000',
   ])
+  assert.deepEqual(collectLanEndpoints({
+    ...interfaces,
+    en3: [
+      { address: '2409:8a1e::1', family: 'IPv6', internal: false },
+      { address: 'fd00:1234::5', family: 6, internal: false },
+      { address: 'fe80::1', family: 'IPv6', internal: false },
+      { address: '::ffff:192.168.1.10', family: 'IPv6', internal: false },
+      { address: '::', family: 'IPv6', internal: false },
+    ],
+  }, 40000, 40006), [
+    '192.168.1.10:40000',
+    '100.64.2.5:40000',
+    '203.0.113.5:40000',
+    '[2409:8a1e::1]:40006',
+    '[fd00:1234::5]:40006',
+  ])
 })
 
 test('classifyPunchEndpoint: LAN subnets + loopback + exact local ips → lan, everything else → p2p', () => {
@@ -317,6 +333,93 @@ test('classifyPunchEndpoint: LAN subnets + loopback + exact local ips → lan, e
   assert.equal(classifyPunchEndpoint('8.8.8.8:53', localIps), 'p2p', 'public endpoint')
   assert.equal(classifyPunchEndpoint('203.0.113.9:443', ['203.0.113.9']), 'lan', 'public but exactly our own ip')
   assert.equal(classifyPunchEndpoint('not-an-endpoint', localIps), 'p2p', 'unparseable never classifies as lan')
+  assert.equal(classifyPunchEndpoint('[::1]:1234', []), 'lan', 'IPv6 loopback is lan')
+  assert.equal(classifyPunchEndpoint('[fd00:1234::9]:1234', ['fd00:1234::1']), 'lan', 'same /64 ULA is lan')
+  assert.equal(classifyPunchEndpoint('[fd00:9999::9]:1234', ['fd00:1234::1']), 'p2p', 'different /64 ULA is p2p')
+  assert.equal(classifyPunchEndpoint('[2409:8a1e::1]:1234', ['fd00:1234::1']), 'p2p', 'global unicast IPv6 is p2p')
+  assert.equal(classifyPunchEndpoint('[2409:8a1e::1]:1234', ['2409:8a1e::1']), 'lan', 'exact local IPv6 match is lan')
+})
+
+test('PeerPunchManager dual-stack IPv6 direct handshake and encrypted delivery', async (t) => {
+  const sock6A = dgram.createSocket({ type: 'udp6', ipv6Only: true })
+  const sock6B = dgram.createSocket({ type: 'udp6', ipv6Only: true })
+  const sock4A = dgram.createSocket('udp4')
+  const sock4B = dgram.createSocket('udp4')
+  try {
+    await Promise.all([
+      new Promise((res, rej) => { sock6A.once('error', rej); sock6A.bind(0, '::1', res) }),
+      new Promise((res, rej) => { sock6B.once('error', rej); sock6B.bind(0, '::1', res) }),
+      new Promise((res) => sock4A.bind(0, '127.0.0.1', res)),
+      new Promise((res) => sock4B.bind(0, '127.0.0.1', res)),
+    ])
+  } catch {
+    try { sock6A.close() } catch {}
+    try { sock6B.close() } catch {}
+    try { sock4A.close() } catch {}
+    try { sock4B.close() } catch {}
+    t.skip('IPv6 loopback unavailable in this environment')
+    return
+  }
+
+  const A = generatePeerIdentity()
+  const B = generatePeerIdentity()
+  const readyA = defer()
+  const readyB = defer()
+  const recvB = []
+  let mgrA
+  let mgrB
+  t.after(() => {
+    mgrA?.close()
+    mgrB?.close()
+    try { sock4A.close() } catch {}
+    try { sock4B.close() } catch {}
+    try { sock6A.close() } catch {}
+    try { sock6B.close() } catch {}
+  })
+  mgrA = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: A,
+    socket: sock4A,
+    socket6: sock6A,
+    interfaces: () => ({
+      en0: [
+        { address: '192.168.1.10', family: 'IPv4', internal: false },
+        { address: '2409:8a1e::1', family: 'IPv6', internal: false },
+      ],
+    }),
+    onDirectReady: (_, info) => readyA.resolve(info),
+  })
+  mgrB = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: B,
+    socket: sock4B,
+    socket6: sock6B,
+    onDirectReady: (_, info) => readyB.resolve(info),
+    onEncryptedFrame: (header, plaintext) => recvB.push({ header, text: Buffer.from(plaintext).toString('utf8') }),
+  })
+  await Promise.all([mgrA.ready(), mgrB.ready()])
+  assert.deepEqual(mgrA.lanEndpoints(), [
+    `192.168.1.10:${sock4A.address().port}`,
+    `[2409:8a1e::1]:${sock6A.address().port}`,
+  ])
+  mgrB.beginPunch({ peerNodeId: A.nodeId, peerPublicKeyHex: A.publicKeyHex, lanEndpoints: [] })
+  mgrA.beginPunch({
+    peerNodeId: B.nodeId,
+    peerPublicKeyHex: B.publicKeyHex,
+    lanEndpoints: [`[::1]:${sock6B.address().port}`],
+  })
+  const [infoA, infoB] = await Promise.all([
+    withTimeout(readyA.promise, 1500, 'readyA'),
+    withTimeout(readyB.promise, 1500, 'readyB'),
+  ])
+  assert.equal(infoA.endpoint, `[::1]:${sock6B.address().port}`)
+  assert.equal(infoB.mode, 'lan')
+  const sendA = mgrA.frameSenderFor(B.nodeId)
+  sendA(PeerFrameType.DATA, 1, Buffer.from('v6-ok'), 0)
+  for (let i = 0; i < 40 && !recvB.some((m) => m.text === 'v6-ok'); i++) {
+    await sleep(10)
+  }
+  assert.equal(recvB.some((m) => m.text === 'v6-ok'), true)
 })
 
 test('manager lanEndpoints(): real interface enumeration carrying the bound port', async () => {

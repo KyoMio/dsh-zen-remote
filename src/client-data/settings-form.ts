@@ -12,6 +12,7 @@ export interface AdminDevice {
   lastSeen: number
   ua?: string
   hasPush: boolean
+  pushEnabled?: boolean
 }
 
 export interface AdminPairing {
@@ -999,6 +1000,7 @@ export interface SettingsDeviceView {
   kind: 'auto' | 'phone' | 'desktop'
   lastSeen: number
   hasPush: boolean
+  pushEnabled: boolean
 }
 
 export interface SettingsPairingView {
@@ -1074,6 +1076,7 @@ export function deriveSettingsView(status: AdminStatusBody, options: DeriveSetti
         kind,
         lastSeen: typeof record.lastSeen === 'number' && Number.isFinite(record.lastSeen) ? record.lastSeen : 0,
         hasPush: record.hasPush === true,
+        pushEnabled: record.pushEnabled !== false,
       }
     })
     .filter((device) => device.id !== '')

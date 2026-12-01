@@ -33,7 +33,7 @@ const TEST_PUSH_TAG = 'dsh-zen-remote-test'
 /** The device-management verbs this surface forwards. `new-code` is
  * deliberately absent: minting codes is the pair route's job, and forwarding
  * it twice would only blur which surface created the live code. */
-const FORWARDABLE_ACTIONS: ReadonlySet<string> = new Set(['set-role', 'set-kind', 'rename', 'revoke', 'revoke-all'])
+const FORWARDABLE_ACTIONS: ReadonlySet<string> = new Set(['set-role', 'set-kind', 'set-push', 'rename', 'revoke', 'revoke-all'])
 
 const SHARE_ACTIONS: ReadonlySet<string> = new Set(['share', 'unshare', 'unshare-all'])
 

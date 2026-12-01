@@ -172,9 +172,9 @@ test('deriveSettingsView maps status, sources, devices, pairing, gateway abnorma
   assert.equal(view.fields.logLevel.locked, true)
   assert.equal('peerDirectMaxRttMs' in view.fields, false)
 
-  assert.deepEqual(view.devices.map((d) => [d.id, d.role, d.kind, d.hasPush]), [
-    ['d1', 'web', 'phone', true],
-    ['d2', 'desktop-client', 'auto', false],
+  assert.deepEqual(view.devices.map((d) => [d.id, d.role, d.kind, d.hasPush, d.pushEnabled]), [
+    ['d1', 'web', 'phone', true, true],
+    ['d2', 'desktop-client', 'auto', false, true],
   ])
   assert.deepEqual(view.pairing, { code: 'AB12CD34', role: 'web', remainingSeconds: 7 })
   assert.equal(deriveSettingsView(STATUS, { now: NOW + 6500 }).pairing, null)

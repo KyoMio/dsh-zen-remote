@@ -1054,7 +1054,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
       <div className="zr-settings-device-head">
         <span className="zr-settings-device-name">{device.name}</span>
         <span className="zr-settings-badge">{device.role === 'web' ? t('settings.deviceRoleWeb') : t('settings.deviceRoleDesktop')}</span>
-        <span className="zr-settings-badge">{device.hasPush ? t('settings.devicePushOn') : t('settings.devicePushOff')}</span>
+        <span className="zr-settings-badge">
+          {!device.hasPush ? t('settings.devicePushOff') : device.pushEnabled ? t('settings.devicePushOn') : t('settings.devicePushPaused')}
+        </span>
         <span className="zr-settings-hint">{t('settings.deviceLastSeen', { time: new Date(device.lastSeen).toLocaleString() })}</span>
       </div>
       <div className="zr-settings-device-actions">
@@ -1081,6 +1083,17 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
             </option>
           ))}
         </select>
+        {device.role === 'web' && (
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-label={t('settings.devicePushToggle', { name: device.name })}
+            disabled={!localOps || localBusy}
+            onClick={() => { void runDeviceAction({ action: 'set-push', id: device.id, enabled: !device.pushEnabled }) }}
+          >
+            {device.pushEnabled ? t('settings.devicePushPause') : t('settings.devicePushResume')}
+          </Button>
+        )}
         <Button variant="ghost" size="sm" disabled={!localOps || localBusy} onClick={() => { setRenaming({ id: device.id, draft: device.name }) }}>
           {t('settings.deviceRename')}
         </Button>

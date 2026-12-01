@@ -3245,7 +3245,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           </span>
                           {device.role === 'web' ? (
                             <span className="zr-wizard-deviceBadge">
-                              {device.hasPush ? t('settings.devicePushOn') : t('settings.devicePushOff')}
+                              {!device.hasPush ? t('settings.devicePushOff') : device.pushEnabled ? t('settings.devicePushOn') : t('settings.devicePushPaused')}
                             </span>
                           ) : null}
                         </div>
@@ -3256,19 +3256,32 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
                       <div className="zr-wizard-deviceActions">
                         {device.role === 'web' ? (
-                          <select
-                            className="zr-wizard-select"
-                            aria-label={t('settings.deviceKindSelect', { name: device.name })}
-                            disabled={disabled || deviceBusy}
-                            value={device.kind}
-                            onChange={(event) => {
-                              void runDeviceAction({ action: 'set-kind', id: device.id, kind: event.currentTarget.value })
-                            }}
-                          >
-                            <option value="auto">{t('settings.kindAuto')}</option>
-                            <option value="phone">{t('settings.kindPhone')}</option>
-                            <option value="desktop">{t('settings.kindDesktop')}</option>
-                          </select>
+                          <>
+                            <select
+                              className="zr-wizard-select"
+                              aria-label={t('settings.deviceKindSelect', { name: device.name })}
+                              disabled={disabled || deviceBusy}
+                              value={device.kind}
+                              onChange={(event) => {
+                                void runDeviceAction({ action: 'set-kind', id: device.id, kind: event.currentTarget.value })
+                              }}
+                            >
+                              <option value="auto">{t('settings.kindAuto')}</option>
+                              <option value="phone">{t('settings.kindPhone')}</option>
+                              <option value="desktop">{t('settings.kindDesktop')}</option>
+                            </select>
+                            <button
+                              type="button"
+                              className="zr-wizard-linkBtn"
+                              aria-label={t('settings.devicePushToggle', { name: device.name })}
+                              disabled={disabled || deviceBusy}
+                              onClick={() => {
+                                void runDeviceAction({ action: 'set-push', id: device.id, enabled: !device.pushEnabled })
+                              }}
+                            >
+                              {device.pushEnabled ? t('settings.devicePushPause') : t('settings.devicePushResume')}
+                            </button>
+                          </>
                         ) : null}
                         <button
                           type="button"
