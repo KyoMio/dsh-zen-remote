@@ -1386,3 +1386,156 @@ test('⑪ PWA cold-start invariants (all pwa/icons precached, NAV_CACHE base/acc
     `PWA 冷启动护栏失败（命中：${offenders[0] ?? ''}）。`,
   )
 })
+
+// ---------------------------------------------------------------------------
+// ⑫ CLI 官方站点 OAuth 取消隔离、边缘测速安全齐平、setup 参数透传与
+//    命令层零裸 ANSI：把 CLI UX 与 OAuth 改造中容易失手的状态与安全约束
+//    固化为静态门禁。
+// ---------------------------------------------------------------------------
+function scanCliOAuthAndUxInvariants({ peerOAuthText, wizardOAuthText, setupText, mainText, cliCommandFiles }) {
+  const offenders = []
+
+  const cancelMatch = /const cancelPairing\s*=\s*async[\s\S]*?\n\s*\}/.exec(peerOAuthText)
+  if (!cancelMatch || !cancelMatch[0].includes("action: 'cancel'") || cancelMatch[0].includes('abortSignal')) {
+    offenders.push('src/cli/peer-oauth.ts cancelPairing 清理请求禁止复用已中止的 ctx.abortSignal（否则 Ctrl-C 后 cancel 发不出网关）')
+  }
+
+  const finallyMatch = /\} finally \{([\s\S]*?)\n  \}\n\}/.exec(peerOAuthText)
+  if (!finallyMatch || !finallyMatch[1].includes('if (handshakePending)') || !finallyMatch[1].includes('cancelPairing()')) {
+    offenders.push('src/cli/peer-oauth.ts runOfficialPairingFlow 的 finally 必须仅在 handshakePending 时调用 cancelPairing()，禁止无条件清掉已就绪会话')
+  }
+
+  const probeTokens = [
+    'url.origin !== origin',
+    "credentials: 'omit'",
+    "redirect: 'error'",
+    "referrerPolicy: 'no-referrer'",
+    "cache: 'no-store'",
+  ]
+  for (const [label, text] of [
+    ['src/cli/peer-oauth.ts', peerOAuthText],
+    ['src/client/wizard/PeerOAuthPairing.tsx', wizardOAuthText],
+  ]) {
+    const pingIdx = text.indexOf("new URL('/edge/v1/ping', url)")
+    if (pingIdx === -1) {
+      offenders.push(`${label} 缺少 /edge/v1/ping 并发测速实现`)
+      continue
+    }
+    const probeSlice = text.slice(Math.max(0, pingIdx - 450), pingIdx + 300)
+    for (const token of probeTokens) {
+      if (!probeSlice.includes(token)) {
+        offenders.push(`${label} /edge/v1/ping 探测缺少安全选项 ${token}（须与 Web 向导/CLI 保持源站锁定、无凭据、拒重定向、无 Referer、禁用缓存一致）`)
+      }
+    }
+  }
+
+  const carryMatch = /function carryOptionArgs[\s\S]*?\n\}/.exec(setupText)
+  for (const flag of ["'--oauth'", "'--oauth-browser'", "'--oauth-device'", "'--relay'", "'--network'"]) {
+    if (!carryMatch || !carryMatch[0].includes(flag)) {
+      offenders.push(`src/cli/command-setup.ts carryOptionArgs 漏传 ${flag} 参数给子命令`)
+    }
+  }
+
+  const setupEntryIdx = setupText.indexOf('export async function runSetupCommand')
+  const setupEntryBody = setupEntryIdx === -1 ? '' : setupText.slice(setupEntryIdx)
+  const langIdx = setupEntryBody.indexOf('isExplicitLangOption(')
+  const preflightIdx = setupEntryBody.indexOf('await preflight(')
+  if (langIdx === -1 || preflightIdx === -1 || langIdx > preflightIdx) {
+    offenders.push('src/cli/command-setup.ts runSetupCommand 必须在 preflight(ctx) 之前完成语言选择（isExplicitLangOption），否则预检与报错语言不同步')
+  }
+
+  if (!/PromptAbortedError[\s\S]{0,160}return 130/.test(mainText)) {
+    offenders.push('src/cli/main.ts runCli 必须捕获 PromptAbortedError 并返回退出码 130')
+  }
+
+  const rawAnsiRe = /\\x1b\[|\\u001b\[|\u001b\[/i
+  for (const [rel, text] of cliCommandFiles) {
+    if (rawAnsiRe.test(text)) {
+      offenders.push(`${rel} 禁止硬编码裸 ANSI 转义序列，请统一使用 src/cli/ui.ts 的 createCliTheme 以保障 NO_COLOR / 非 TTY / --json 纯净输出`)
+    }
+  }
+
+  return offenders
+}
+
+test('⑫ CLI OAuth cancel isolation, edge-probe safety parity, setup flag forwarding, and ANSI hygiene', () => {
+  const realPeerOAuth = read('src/cli/peer-oauth.ts')
+  const realWizardOAuth = read('src/client/wizard/PeerOAuthPairing.tsx')
+  const realSetup = read('src/cli/command-setup.ts')
+  const realMain = read('src/cli/main.ts')
+  const realCommandsPeer = read('src/cli/commands-peer.ts')
+  const cliCommandFiles = [
+    ['src/cli/peer-oauth.ts', realPeerOAuth],
+    ['src/cli/command-setup.ts', realSetup],
+    ['src/cli/commands-peer.ts', realCommandsPeer],
+  ]
+
+  // Negative proof (a): cancelPairing reuses aborted signal OR finally unconditionally cancels ready session
+  const badCancel = realPeerOAuth
+    .replace(
+      "await ctx.ipc.request('POST', CLIENT_PEER_PAIRING_ROUTE, { action: 'cancel' }, 2000)",
+      "await ctx.ipc.request('POST', CLIENT_PEER_PAIRING_ROUTE, { action: 'cancel' }, 2000, ctx.abortSignal)",
+    )
+    .replace('if (handshakePending) {\n      await cancelPairing()\n    }', 'await cancelPairing()')
+  const cancelOffenders = scanCliOAuthAndUxInvariants({
+    peerOAuthText: badCancel,
+    wizardOAuthText: realWizardOAuth,
+    setupText: realSetup,
+    mainText: realMain,
+    cliCommandFiles,
+  })
+  assert.ok(cancelOffenders.some((m) => m.includes('cancelPairing')), `missed cancel abortSignal bug: ${JSON.stringify(cancelOffenders)}`)
+  assert.ok(cancelOffenders.some((m) => m.includes('handshakePending')), `missed unconditional finally cancel: ${JSON.stringify(cancelOffenders)}`)
+
+  // Negative proof (b): missing redirect/credentials safety guards on /edge/v1/ping
+  const badProbeCli = realPeerOAuth.replace("redirect: 'error',\n", '')
+  const badProbeWeb = realWizardOAuth.replace("credentials: 'omit', ", '')
+  const probeOffenders = scanCliOAuthAndUxInvariants({
+    peerOAuthText: badProbeCli,
+    wizardOAuthText: badProbeWeb,
+    setupText: realSetup,
+    mainText: realMain,
+    cliCommandFiles,
+  })
+  assert.ok(probeOffenders.some((m) => m.includes('src/cli/peer-oauth.ts') && m.includes("redirect: 'error'")), `missed CLI edge probe guard: ${JSON.stringify(probeOffenders)}`)
+  assert.ok(probeOffenders.some((m) => m.includes('src/client/wizard/PeerOAuthPairing.tsx') && m.includes("credentials: 'omit'")), `missed Web edge probe guard: ${JSON.stringify(probeOffenders)}`)
+
+  // Negative proof (c): carryOptionArgs omits --relay, preflight runs before language picker, or PromptAbortedError drops 130
+  const badSetup = realSetup
+    .replace("if (options.relay !== undefined) argv.push('--relay', options.relay)\n", '')
+    .replace('  const langPrompter = ctx.prompter\n', '  const early = await preflight(ctx); void early\n  const langPrompter = ctx.prompter\n')
+  const badMain = realMain.replace('return 130', 'return 1')
+  const setupOffenders = scanCliOAuthAndUxInvariants({
+    peerOAuthText: realPeerOAuth,
+    wizardOAuthText: realWizardOAuth,
+    setupText: badSetup,
+    mainText: badMain,
+    cliCommandFiles,
+  })
+  assert.ok(setupOffenders.some((m) => m.includes('--relay')), `missed carryOptionArgs --relay check: ${JSON.stringify(setupOffenders)}`)
+  assert.ok(setupOffenders.some((m) => m.includes('preflight(ctx)')), `missed language picker ordering: ${JSON.stringify(setupOffenders)}`)
+  assert.ok(setupOffenders.some((m) => m.includes('PromptAbortedError')), `missed exit 130 check: ${JSON.stringify(setupOffenders)}`)
+
+  // Negative proof (d): raw ANSI escape injected into command layer
+  const ansiOffenders = scanCliOAuthAndUxInvariants({
+    peerOAuthText: realPeerOAuth,
+    wizardOAuthText: realWizardOAuth,
+    setupText: realSetup,
+    mainText: realMain,
+    cliCommandFiles: [...cliCommandFiles.slice(0, 2), ['src/cli/commands-peer.ts', `${realCommandsPeer}\nconst bad = '\\x1b[32m'`]],
+  })
+  assert.ok(ansiOffenders.some((m) => m.includes('src/cli/ui.ts')), `missed raw ANSI check: ${JSON.stringify(ansiOffenders)}`)
+
+  const offenders = scanCliOAuthAndUxInvariants({
+    peerOAuthText: realPeerOAuth,
+    wizardOAuthText: realWizardOAuth,
+    setupText: realSetup,
+    mainText: realMain,
+    cliCommandFiles,
+  })
+  assert.deepEqual(
+    offenders,
+    [],
+    `CLI OAuth/UX 护栏失败（命中：${offenders[0] ?? ''}）。`,
+  )
+})
