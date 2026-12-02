@@ -5,6 +5,23 @@ import type { WorkspaceFilter } from './nav-store.ts'
 export const SESSION_LIST_CACHE_KEY = 'dsh-mobile-nav.session-list'
 export const MAX_CACHED_SESSION_ROWS = 80
 
+export type CatalogPhase = 'pending' | 'ready' | undefined
+
+export function isLiveCatalogReady(input: {
+  sessionsPhase: CatalogPhase
+  workspacesPhase: CatalogPhase
+  sessionCount: number
+  workspaceCount: number
+}): boolean {
+  const sessionsReady = input.sessionsPhase !== undefined
+    ? input.sessionsPhase === 'ready'
+    : input.sessionCount > 0
+  const workspacesReady = input.workspacesPhase !== undefined
+    ? input.workspacesPhase === 'ready'
+    : input.workspaceCount > 0
+  return sessionsReady && workspacesReady
+}
+
 export interface CachedSessionRow {
   id: SessionId
   displayTitle: string

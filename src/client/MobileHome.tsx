@@ -26,11 +26,12 @@ import { CLIENT_CONFIG_CHANGED_EVENT, clientConfig } from './client-config.ts'
 import { MobileHomeChips, MobileHomeChipsSheetBody } from './MobileHomeChips.tsx'
 import {
   filterCachedSessionRows,
+  isLiveCatalogReady,
   MAX_CACHED_SESSION_ROWS,
   readCachedSessionRows,
   writeCachedSessionRows,
 } from './session-list-cache.ts'
-import type { CachedSessionRow } from './session-list-cache.ts'
+import type { CachedSessionRow, CatalogPhase } from './session-list-cache.ts'
 
 export type MobileHomeProps =
   & PropsRuntime<'shell.overlay'>
@@ -326,7 +327,11 @@ export function MobileHome({
   // pick). One read shared by the filter default, the highlight row, and the
   // two page-stack props below.
   const current = mainSessionIdOf(sessions.byId)
-  const workspacesLoaded = workspaces.items.length > 0
+  const sessionsPhase = (sessions as { phase?: CatalogPhase }).phase
+  const workspacesPhase = (workspaces as { phase?: CatalogPhase }).phase
+  const workspacesLoaded = workspacesPhase !== undefined
+    ? workspacesPhase === 'ready'
+    : workspaces.items.length > 0
   const selectedWorkspace = pinned === null || pinned === 'all'
     ? undefined
     : workspaces.items.find((item) => item.workspaceId === pinned)
@@ -394,21 +399,25 @@ export function MobileHome({
 
   const cachedAll = useMemo(() => readCachedSessionRows(), [])
   const [cacheExpired, setCacheExpired] = useState(false)
-  const liveSessionsReady = sessions.ids.length > 0
-  const liveWorkspaceScopeReady = selected === 'all' || workspaces.items.length > 0
-  const useCached = !cacheExpired && (!liveSessionsReady || !liveWorkspaceScopeReady) && cachedAll.length > 0
+  const hasAuthoritativePhase = sessionsPhase !== undefined && workspacesPhase !== undefined
+  const liveCatalogReady = isLiveCatalogReady({
+    sessionsPhase,
+    workspacesPhase,
+    sessionCount: sessions.ids.length,
+    workspaceCount: workspaces.items.length,
+  })
+  const useCached = (!cacheExpired || hasAuthoritativePhase) && !liveCatalogReady && cachedAll.length > 0
 
   useEffect(() => {
-    if (liveSessionsReady || cachedAll.length === 0 || cacheExpired) return
-    const timer = setTimeout(() => setCacheExpired(true), 5000)
+    if (hasAuthoritativePhase || liveCatalogReady || cachedAll.length === 0 || cacheExpired) return
+    const timer = setTimeout(() => setCacheExpired(true), 10000)
     ;(timer as { unref?: () => void }).unref?.()
     return () => clearTimeout(timer)
-  }, [liveSessionsReady, cachedAll.length, cacheExpired])
+  }, [hasAuthoritativePhase, liveCatalogReady, cachedAll.length, cacheExpired])
 
   const lastCacheDigestRef = useRef<string>('')
   useEffect(() => {
-    if (!liveSessionsReady) return
-    if (selected !== 'all' && !workspacesLoaded) return
+    if (!liveCatalogReady) return
     const wsBySession = new Map<SessionId, string[]>()
     for (const ws of workspaces.items) {
       for (const sid of ws.sessionIds) {
@@ -437,7 +446,7 @@ export function MobileHome({
     if (digest === lastCacheDigestRef.current) return
     lastCacheDigestRef.current = digest
     writeCachedSessionRows(snapshot)
-  }, [liveSessionsReady, selected, workspacesLoaded, workspaces.items, allVisibleRows, pending, t])
+  }, [liveCatalogReady, workspaces.items, allVisibleRows, pending, t])
 
   const displayRows = useMemo(() => {
     if (useCached) {

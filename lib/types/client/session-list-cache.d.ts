@@ -3,6 +3,13 @@ import type { SessionId } from './compat/types.ts';
 import type { WorkspaceFilter } from './nav-store.ts';
 export declare const SESSION_LIST_CACHE_KEY = "dsh-mobile-nav.session-list";
 export declare const MAX_CACHED_SESSION_ROWS = 80;
+export type CatalogPhase = 'pending' | 'ready' | undefined;
+export declare function isLiveCatalogReady(input: {
+    sessionsPhase: CatalogPhase;
+    workspacesPhase: CatalogPhase;
+    sessionCount: number;
+    workspaceCount: number;
+}): boolean;
 export interface CachedSessionRow {
     id: SessionId;
     displayTitle: string;

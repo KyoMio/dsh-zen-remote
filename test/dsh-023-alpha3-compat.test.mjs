@@ -692,6 +692,32 @@ test('MobileHome: inline Zen badge resolution, cached harvested chips hydration,
     const sanitized = mods.cache.readCachedSessionRows()
     assert.equal(sanitized.length, 1)
     assert.deepEqual(sanitized[0].workspaceIds, ['ws-1'])
+
+    // 5. Catalog readiness requires authoritative phase === 'ready' for both stores
+    assert.equal(mods.cache.isLiveCatalogReady({
+      sessionsPhase: 'pending',
+      workspacesPhase: 'ready',
+      sessionCount: 3,
+      workspaceCount: 12,
+    }), false, 'partial pending session/control frames must not evict cached list')
+    assert.equal(mods.cache.isLiveCatalogReady({
+      sessionsPhase: 'ready',
+      workspacesPhase: 'pending',
+      sessionCount: 185,
+      workspaceCount: 12,
+    }), false, 'partial pending workspace frames must not evict cached list')
+    assert.equal(mods.cache.isLiveCatalogReady({
+      sessionsPhase: 'ready',
+      workspacesPhase: 'ready',
+      sessionCount: 0,
+      workspaceCount: 1,
+    }), true, 'empty ready catalog transitions cleanly')
+    assert.equal(mods.cache.isLiveCatalogReady({
+      sessionsPhase: undefined,
+      workspacesPhase: undefined,
+      sessionCount: 2,
+      workspaceCount: 1,
+    }), true, 'legacy hosts without phase fall back to non-empty counts')
   } finally {
     if (origLs === undefined) delete globalThis.localStorage
     else Object.defineProperty(globalThis, 'localStorage', { value: origLs, configurable: true })
