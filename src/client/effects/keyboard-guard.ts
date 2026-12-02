@@ -1,4 +1,5 @@
 import type { ClientContext } from '../compat/types.ts'
+import { findComposerField } from '../compat/composer-input.ts'
 
 const PHONE_QUERY = '(max-width: 767px)'
 
@@ -49,13 +50,7 @@ export function installKeyboardGuard(ctx: ClientContext): void {
     let observer: MutationObserver | null = null
     let frame = 0
 
-    const composerField = (node: unknown): HTMLElement | null => {
-      if (!(node instanceof HTMLElement)) return null
-      if (node.closest(COMPOSER) === null) return null
-      const editable = node.closest<HTMLElement>('[data-composer-input]')
-      if (editable !== null) return editable
-      return node.tagName === 'TEXTAREA' ? node : null
-    }
+    const composerField = (node: unknown): HTMLElement | null => findComposerField(node, COMPOSER)
 
     const modelSearchField = (node: unknown): HTMLElement | null => {
       if (!(node instanceof HTMLElement)) return null

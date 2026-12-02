@@ -3,6 +3,7 @@ import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots
 import { IconPanelLeftOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import { NS } from './locales.ts'
 import { collapseInitialLandscapePanels, LANDSCAPE_PHONE_QUERY } from './sidebar-panels.ts'
+import { findComposerInput } from './compat/composer-input.ts'
 
 export interface MobileNavOverlayProps extends PropsRuntime<'shell.overlay'>, PropsLocale<typeof NS> {
   toggleSidebar: () => void
@@ -184,7 +185,7 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
         '[data-slot="conversation.input.dock"] [data-gitgraph-chip-anchor]',
       )
       if (chip === null) return
-      const card = document.querySelector('textarea')?.closest('[class$="_card"]')
+      const card = findComposerInput()?.closest('[class$="_card"]')
       if (card == null) return
       if (chip.parentElement !== card) card.insertBefore(chip, card.firstChild)
     }

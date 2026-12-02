@@ -943,3 +943,84 @@ test('⑦ iOS standalone PWA meta invariants (no black-translucent or viewport-f
     `禁止重新引入触发 iOS 26/27 顶栏模糊或视口锁定的元标签（命中：${offenders[0] ?? ''}）。请保持 width=device-width, initial-scale=1（auto-fit）、sticky 实色顶栏与 @media (display-mode: standalone) 底部留白。`,
   )
 })
+
+// ---------------------------------------------------------------------------
+// ⑧ Composer input detection must go through src/client/compat/composer-input.ts
+// so DSH >= 0.1.5 Lexical [data-composer-input] hosts are never missed.
+// ---------------------------------------------------------------------------
+const COMPOSER_TEXTAREA_ALLOWLIST = new Set([
+  'src/client/compat/composer-input.ts',
+  'src/client/clipboard.ts',
+  'src/client/effects/turn-fold.ts',
+  'src/client/effects/phone-chrome.ts',
+])
+
+const DOM_SELECTOR_METHODS = new Set(['querySelector', 'querySelectorAll', 'closest', 'matches'])
+
+function scanBareTextareaViolations(entries) {
+  const offenders = []
+  for (const { file, text } of entries) {
+    if (COMPOSER_TEXTAREA_ALLOWLIST.has(file) || file.endsWith('.css.ts')) continue
+    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    const visit = (node) => {
+      if (
+        ts.isCallExpression(node) &&
+        ts.isPropertyAccessExpression(node.expression) &&
+        DOM_SELECTOR_METHODS.has(node.expression.name.text) &&
+        node.arguments.length >= 1
+      ) {
+        const arg = node.arguments[0]
+        if (ts.isStringLiteralLike(arg) && /\btextarea\b/i.test(arg.text) && !arg.text.includes('data-composer-input')) {
+          offenders.push(`${file}:${lineOf(sf, node)} (${node.expression.name.text}("${arg.text}"))`)
+        }
+      } else if (
+        ts.isBinaryExpression(node) &&
+        (node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+          node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken ||
+          node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+          node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken)
+      ) {
+        const isTagName = (expr) => ts.isPropertyAccessExpression(expr) && expr.name.text === 'tagName'
+        const isTextareaLit = (expr) => ts.isStringLiteralLike(expr) && expr.text.toUpperCase() === 'TEXTAREA'
+        if ((isTagName(node.left) && isTextareaLit(node.right)) || (isTagName(node.right) && isTextareaLit(node.left))) {
+          offenders.push(`${file}:${lineOf(sf, node)} (.tagName === 'TEXTAREA')`)
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+test('⑧ composer input detection uses src/client/compat/composer-input.ts (no bare textarea checks)', () => {
+  // Negative proof: catch past bare textarea mistakes that miss Lexical [data-composer-input].
+  const pastMistakes = [
+    {
+      file: 'src/client/MobileNavOverlay.tsx',
+      text: "const card = document.querySelector('textarea')?.closest('[class$=\"_card\"]')",
+    },
+    {
+      file: 'src/client/debug.ts',
+      text: "const el = document.querySelector('[data-phase] textarea')",
+    },
+    {
+      file: 'src/client/effects/keyboard-guard.ts',
+      text: "const hit = node.tagName === 'TEXTAREA'",
+    },
+  ]
+  const detected = scanBareTextareaViolations(pastMistakes)
+  assert.strictEqual(detected.length, 3, `expected scanner to catch all 3 past mistakes, got: ${JSON.stringify(detected)}`)
+
+  const clientTsFiles = walk(path.join(root, 'src/client'))
+    .filter((f) => /\.tsx?$/.test(f) && !f.endsWith('.d.ts'))
+    .map((f) => `src/client/${f}`)
+  const offenders = scanBareTextareaViolations(
+    clientTsFiles.map((file) => ({ file, text: read(file) })),
+  )
+  assert.deepEqual(
+    offenders,
+    [],
+    `禁止手写仅匹配 textarea 的选择器或 tagName 判断（命中：${offenders[0] ?? ''}）。请改用 src/client/compat/composer-input.ts 的 COMPOSER_INPUT_SELECTOR / findComposerField / findComposerInput。`,
+  )
+})

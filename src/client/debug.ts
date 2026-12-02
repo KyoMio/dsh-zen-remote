@@ -1,4 +1,5 @@
 import type { ClientContext } from './compat/types.ts'
+import { COMPOSER_INPUT_SELECTOR } from './compat/composer-input.ts'
 /**
  * Debug badge — ?mobile-nav-debug=1
  * Renders a live state overlay (URL, viewport, media queries, shell chrome,
@@ -148,7 +149,7 @@ export function installDebugBadge(ctx: ClientContext): void {
     badge.addEventListener('click', onBadgeTap)
 
     const PLUGIN_STYLE_SELECTOR = 'style[data-plugin*="zen-remote"], style[data-plugin*="mobile"], style[data-plugin-css*="mobile"]'
-    const COMPOSER_INPUT = '[data-phase] :is(textarea, [data-composer-input])'
+    const COMPOSER_INPUT = `[data-phase] ${COMPOSER_INPUT_SELECTOR}`
     const read = (): string => {
       const q = (sel: string) => !!document.querySelector(sel)
       const vis = (sel: string) => {

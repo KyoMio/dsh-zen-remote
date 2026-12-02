@@ -1,4 +1,5 @@
 import type { ClientContext } from '../compat/types.ts'
+import { findComposerField } from '../compat/composer-input.ts'
 import { clientConfig, KEYBOARD_DEFAULTS, type KeyboardTuning } from '../client-config.ts'
 
 const PHONE_QUERY = '(max-width: 767px)'
@@ -195,9 +196,7 @@ export function installKeyboardAvoid(ctx: ClientContext): void {
      * while this checked TEXTAREA only, the whole focus machinery below was
      * blind to the 0.1.5 contenteditable and the dumb-keyboard estimate
      * never ran. Also matches descendants within contenteditable. */
-    const composerField = (node: unknown): boolean =>
-      node instanceof HTMLElement && node.closest(COMPOSER) !== null
-        && (node.closest('[data-composer-input]') !== null || node.tagName === 'TEXTAREA')
+    const composerField = (node: unknown): boolean => findComposerField(node, COMPOSER) !== null
 
     const sync = (): void => {
       const focused = composerField(document.activeElement)
