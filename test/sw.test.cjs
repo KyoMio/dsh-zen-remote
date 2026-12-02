@@ -115,6 +115,16 @@ test('sw: true static shell (icons/manifest) is cache-first — cached copy serv
   const res2 = await dispatchFetch(sw, req)
   assert.strictEqual(res2.marker, 'shell-v1', 'served from cache')
   assert.strictEqual(networkCalls, 1, 'no second network call for a cached shell asset')
+
+  // Verify install precaches SVG icons including badge.svg and icon.svg in SHELL_CACHE v7
+  let installed
+  sw.listeners.install({ waitUntil: (p) => { installed = p } })
+  await installed
+  const shellStore = sw.cacheStores.get('dsh-mobile-pwa-shell-v7')
+  assert.ok(shellStore, 'SHELL_CACHE v7 exists')
+  for (const iconPath of ['/pwa/icons/badge.svg', '/pwa/icons/icon.svg', '/pwa/icons/icon-maskable.svg']) {
+    assert.ok(shellStore.has(iconPath), `${iconPath} precached on install`)
+  }
 })
 
 test('sw: content-hashed /assets/ is cache-first — a repeat cold start never re-crosses the proxy', async () => {

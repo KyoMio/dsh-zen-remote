@@ -29,8 +29,12 @@ interface HarvestedChip {
     kind: 'panel' | 'footer';
     name: string;
     iconHtml: string;
-    el: HTMLElement;
+    el: HTMLElement | null;
 }
+export declare const HARVESTED_CHIPS_STORAGE_KEY = "dsh-mobile-nav.harvested-chips";
+export declare function readCachedHarvestedChips(): HarvestedChip[];
+export declare function writeCachedHarvestedChips(chips: readonly HarvestedChip[]): void;
+export declare function mergeHarvestedChips(live: readonly HarvestedChip[], cached: readonly HarvestedChip[]): HarvestedChip[];
 export declare function scanPanelListFrom(nav: Element | null): HarvestedChip[];
 export declare function scanHarvestFrom(container: Element | null): HarvestedChip[];
 /** Full props for the chip row. */

@@ -205,7 +205,7 @@ PWA，再进来就是冷启动。插件自己的边缘手势也触发不了—�
 
 **新增**
 
-- 冷启动首帧启动屏（`#dsh-zen-boot`）升级为带模块加载进度与明暗主题自适应的品牌屏，并跳过宿主 `[data-dsh-boot]` 过渡节点直到主屏或会话界面挂载再平滑切入；`scripts/build-client.mjs` 构建 `lib/client.js` 时剥离 TS 与 CSS 注释以压低传输体积。
+- 冷启动首帧启动屏（`#dsh-zen-boot`）升级为带模块加载进度与明暗主题自适应的品牌屏，并跳过宿主 `[data-dsh-boot]` 过渡节点直到主屏或会话界面挂载再平滑切入；`scripts/build-client.mjs` 构建 `lib/client.js` 时剥离 TS 与 CSS 注释以压低传输体积；手机主屏内置 Zen Remote 矢量徽标与本地缓存插件 chips 图标、记忆上次选中的工作区过滤（工作区已删除时自动回退「全部」），并在 `<768px` 隐藏浮动底部工作台按钮（`[data-dsh-dock-fallback]` / `[data-dsh-bottom-toggle]`）。
 
 - 分享图（issue #7）：信息卡新增「分享图」操作，把会话导出成**一张**可保存/转发的 PNG
   长图——全部对话或最近 3/5/10 轮（服务端裁剪、按真提问计轮，轮中插话不另起一轮）；

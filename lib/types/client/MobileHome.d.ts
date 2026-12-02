@@ -14,6 +14,19 @@ export type MobileHomeProps = PropsRuntime<'shell.overlay'> & PropsStore<ReturnT
     useSessionPendingInteraction?: UsePendingInteractions;
 };
 /**
+ * The site's own favicon, read at runtime from `document.head` (real-device
+ * round 2 feedback: a home-screen logo, without shipping any trademarked
+ * asset in this repo). A one-time lazy read is enough — the gateway/host
+ * writes this `<link>` before the client bundle ever runs (same "first
+ * frame" guarantee AGENTS.md documents for `viewport-fit=cover`), and
+ * favicons do not change at runtime in practice, so there is no case here
+ * that justifies a MutationObserver.
+ */
+export declare function resolveSiteIcon(raw: string | undefined, origin: string): {
+    href: string | undefined;
+    builtinBadge: boolean;
+};
+/**
  * Phone home screen: the full-screen session list that owns the first level
  * of the page stack. Renders nothing at or above 768px — the tablet drawer
  * and the desktop layout stay exactly as they were.

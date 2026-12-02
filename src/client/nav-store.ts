@@ -30,15 +30,65 @@ export const GO_HOME_EVENT = 'dsh-mobile-nav:go-home'
  */
 export const SESSION_INFO_EVENT = 'dsh-mobile-nav:session-info'
 
+export const WORKSPACE_STORAGE_KEY = 'dsh-mobile-nav.workspace'
+export const WORKSPACE_TITLE_STORAGE_KEY = 'dsh-mobile-nav.workspace-title'
+
+export function readSavedWorkspace(): WorkspaceFilter {
+  if (typeof localStorage === 'undefined') return null
+  try {
+    const raw = localStorage.getItem(WORKSPACE_STORAGE_KEY)
+    if (raw === null || raw === '') return null
+    return raw as WorkspaceFilter
+  } catch {
+    return null
+  }
+}
+
+export function writeSavedWorkspace(workspace: WorkspaceFilter): void {
+  if (typeof localStorage === 'undefined') return
+  try {
+    if (workspace === null) {
+      localStorage.removeItem(WORKSPACE_STORAGE_KEY)
+      localStorage.removeItem(WORKSPACE_TITLE_STORAGE_KEY)
+    } else {
+      localStorage.setItem(WORKSPACE_STORAGE_KEY, workspace)
+      if (workspace === 'all') localStorage.removeItem(WORKSPACE_TITLE_STORAGE_KEY)
+    }
+  } catch {
+    // Storage may be disabled in private browsing or restricted embeds.
+  }
+}
+
+export function readSavedWorkspaceTitle(): string | undefined {
+  if (typeof localStorage === 'undefined') return undefined
+  try {
+    const raw = localStorage.getItem(WORKSPACE_TITLE_STORAGE_KEY)
+    return raw !== null && raw !== '' ? raw : undefined
+  } catch {
+    return undefined
+  }
+}
+
+export function writeSavedWorkspaceTitle(title: string | undefined): void {
+  if (typeof localStorage === 'undefined') return
+  try {
+    if (title === undefined || title === '') localStorage.removeItem(WORKSPACE_TITLE_STORAGE_KEY)
+    else localStorage.setItem(WORKSPACE_TITLE_STORAGE_KEY, title)
+  } catch {
+    // Storage may be disabled in private browsing or restricted embeds.
+  }
+}
+
 export function createNavStore() {
   return defineStore({
-    init: () => ({ view: 'home' as MobileView, workspace: null as WorkspaceFilter }),
+    init: () => ({ view: 'home' as MobileView, workspace: readSavedWorkspace() }),
     actions: {
       show: (draft, view: MobileView) => {
         draft.view = view
       },
       filter: (draft, workspace: WorkspaceFilter) => {
         draft.workspace = workspace
+        writeSavedWorkspace(workspace)
       },
     },
   })

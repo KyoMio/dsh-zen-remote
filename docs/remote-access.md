@@ -77,7 +77,7 @@ DSH 的网页外壳是一个空的 `<div id="root">`，冷启动需等 HTML、�
 
 - **品牌启动屏与实时进度（`#dsh-zen-boot`）**：网关将自适应明暗主题的品牌启动屏（内联徽标、进度条与由 `PerformanceObserver` 驱动的模块/工作区阶段提示，`z-index: 2147483010`）直接写进首帧 HTML，并在 `#root` 出现实界面之前跳过 DSH 自身的 `[data-dsh-boot]` 占位节点持续覆盖，避免从首帧到首屏之间出现二次白屏（保留 30 秒超时自动淡出兜底）；显式 `desktop` 设备不注入，≥1024px 由 CSS 隐藏。
 - **网关 Gzip 压缩与客户端瘦身**：网关对 HTML 与 `/pwa/*.{js,css,html,svg,json}` 文本资源在客户端支持 `Accept-Encoding: gzip` 且体积 ≥1024 字节时自动压缩输出并带 `Vary: Accept-Encoding`；构建期同步剥离 `lib/client.js` 中的 TS 与 CSS 注释（保留声明文件 `lib/types/` 注释）。
-- **Service Worker 0-RTT 壳缓存与预热（`NAV_CACHE` + `SHELL_CACHE` + `RUNTIME_CACHE`）**：首访落地 `/` 后，网关侧写入的引导脚本触发 `{ type: 'dsh-warm-shell' }` 异步缓存剥离 `?handoff=` 且将 `<base href="./">` 归一化为 `<base href="/">` 的 app shell（`NAV_CACHE`），并后台预热 `<head>` 声明的不可变 `/assets/*`、`/plugins/??*rev=*` 批次与 `/pwa/{app.css,touch-gestures.js,direct-client.js}`（`SHELL_CACHE` SWR）；二次从桌面图标冷启动 `/lan-gate/pwa-handoff` 或 `/` 时由 Service Worker 零网络等待直接返回缓存壳，同时在后台携带 `Accept: text/html` 静默校验 `/`（遇 `401/403` 或认证页立即清空 `NAV_CACHE` 并广播 `dsh-pwa-auth-lost` 退回配对墙）。
+- **Service Worker 0-RTT 壳缓存与预热（`NAV_CACHE` + `SHELL_CACHE` + `RUNTIME_CACHE`）**：首访落地 `/` 后，网关侧写入的引导脚本触发 `{ type: 'dsh-warm-shell' }` 异步缓存剥离 `?handoff=` 且将 `<base href="./">` 归一化为 `<base href="/">` 的 app shell（`NAV_CACHE`），并后台预热 `<head>` 声明的不可变 `/assets/*`、`/plugins/??*rev=*` 批次与 `/pwa/{app.css,touch-gestures.js,direct-client.js}`（`SHELL_CACHE` `v7` 同步预缓存 `/pwa/icons/{badge,icon,icon-maskable}.svg` 等全量 PWA 图标）；二次从桌面图标冷启动 `/lan-gate/pwa-handoff` 或 `/` 时由 Service Worker 零网络等待直接返回缓存壳，同时在后台携带 `Accept: text/html` 静默校验 `/`（遇 `401/403` 或认证页立即清空 `NAV_CACHE` 并广播 `dsh-pwa-auth-lost` 退回配对墙）。
 
 ## 🚀 快速开始
 

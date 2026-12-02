@@ -12,7 +12,7 @@ import type { StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
 import { agentPresetOf, mainSessionIdOf } from './compat/types.ts'
 import type { MobileSessionRow, SessionId, UsePendingInteractions, WorkspaceId } from './compat/types.ts'
 import { NS } from './locales.ts'
-import { GO_HOME_EVENT } from './nav-store.ts'
+import { GO_HOME_EVENT, readSavedWorkspaceTitle, writeSavedWorkspaceTitle } from './nav-store.ts'
 import { hasLayer, popLayer, pushLayer } from './history-nav.ts'
 
 const SESSION_LAYER = 'session'
@@ -189,22 +189,28 @@ function usePhone(): boolean {
  * favicons do not change at runtime in practice, so there is no case here
  * that justifies a MutationObserver.
  */
-function useSiteIconHref(): string | undefined {
-  const [href] = useState(() => {
-    const raw = document.querySelector<HTMLLinkElement>('link[rel~="icon"]')?.href
-    if (raw === undefined) return undefined
-    try {
-      const parsed = new URL(raw, window.location.origin)
-      if (parsed.pathname === '/pwa/icons/icon.svg') {
-        parsed.pathname = '/pwa/icons/badge.svg'
-        return parsed.href
-      }
-    } catch {
-      return raw
+export function resolveSiteIcon(
+  raw: string | undefined,
+  origin: string,
+): { href: string | undefined; builtinBadge: boolean } {
+  if (raw === undefined) return { href: undefined, builtinBadge: false }
+  try {
+    const parsed = new URL(raw, origin)
+    if (parsed.pathname === '/pwa/icons/icon.svg' || parsed.pathname === '/pwa/icons/badge.svg') {
+      parsed.pathname = '/pwa/icons/badge.svg'
+      return { href: parsed.href, builtinBadge: true }
     }
-    return raw
-  })
-  return href
+  } catch {
+    return { href: raw, builtinBadge: false }
+  }
+  return { href: raw, builtinBadge: false }
+}
+
+function useSiteIcon(): { href: string | undefined; builtinBadge: boolean } {
+  const [siteIcon] = useState(() =>
+    resolveSiteIcon(document.querySelector<HTMLLinkElement>('link[rel~="icon"]')?.href, window.location.origin),
+  )
+  return siteIcon
 }
 
 // Timestamps use the browser's own locale data — no dictionary keys, correct
@@ -269,7 +275,7 @@ export function MobileHome({
   t,
 }: MobileHomeProps) {
   const phone = usePhone()
-  const iconHref = useSiteIconHref()
+  const siteIcon = useSiteIcon()
   const [iconBroken, setIconBroken] = useState(false)
   const view = useStore((s) => s.view)
   const pinned = useStore((s) => s.workspace)
@@ -313,10 +319,20 @@ export function MobileHome({
   // pick). One read shared by the filter default, the highlight row, and the
   // two page-stack props below.
   const current = mainSessionIdOf(sessions.byId)
-  const selected: WorkspaceFilter = pinned ?? 'all'
-  const selectedWorkspace = selected === 'all'
+  const workspacesLoaded = workspaces.items.length > 0
+  const selectedWorkspace = pinned === null || pinned === 'all'
     ? undefined
-    : workspaces.items.find((item) => item.workspaceId === selected)
+    : workspaces.items.find((item) => item.workspaceId === pinned)
+  const missingSavedWorkspace = pinned !== null && pinned !== 'all' && workspacesLoaded && selectedWorkspace === undefined
+  const selected: WorkspaceFilter = missingSavedWorkspace ? 'all' : (pinned ?? 'all')
+
+  useEffect(() => {
+    if (selectedWorkspace !== undefined) {
+      writeSavedWorkspaceTitle(selectedWorkspace.title)
+    } else if (missingSavedWorkspace) {
+      actions.filter('all')
+    }
+  }, [selectedWorkspace, missingSavedWorkspace, actions])
 
   const hiddenFilterWorkspaceIds = useMemo(() => {
     if (!hideInactiveRemote) return new Set<string>()
@@ -495,7 +511,9 @@ export function MobileHome({
 
   if (!phone) return null
 
-  const title = selectedWorkspace?.title ?? t('allWorkspaces')
+  const title = selected === 'all'
+    ? t('allWorkspaces')
+    : (selectedWorkspace?.title ?? readSavedWorkspaceTitle() ?? t('allWorkspaces'))
 
   return (
     <>
@@ -511,14 +529,26 @@ export function MobileHome({
       )}
     <div data-mobile-nav="home" data-view={view} aria-hidden={view === 'session'}>
       <div data-mobile-nav="home-top">
-        {iconHref !== undefined && !iconBroken && (
-          <img
-            src={iconHref}
-            alt=""
+        {siteIcon.builtinBadge ? (
+          <svg
+            viewBox="0 0 256 256"
+            fill="currentColor"
             aria-hidden="true"
             data-mobile-nav="home-logo"
-            onError={() => setIconBroken(true)}
-          />
+          >
+            <path d="M74 35 H182 L236 128 L224 149 H136 L181 71 H53 Z" />
+            <path d="M182 221 H74 L20 128 L32 107 H120 L75 185 H203 Z" />
+          </svg>
+        ) : (
+          siteIcon.href !== undefined && !iconBroken && (
+            <img
+              src={siteIcon.href}
+              alt=""
+              aria-hidden="true"
+              data-mobile-nav="home-logo"
+              onError={() => setIconBroken(true)}
+            />
+          )
         )}
         <button
           type="button"
@@ -639,6 +669,7 @@ export function MobileHome({
                     data-mobile-nav="home-sheet-item"
                     data-selected={selected === item.workspaceId ? '' : undefined}
                     onClick={() => {
+                      writeSavedWorkspaceTitle(item.title)
                       actions.filter(item.workspaceId)
                       setSheet(null)
                     }}
@@ -658,6 +689,7 @@ export function MobileHome({
                     role="menuitem"
                     data-mobile-nav="home-sheet-item"
                     onClick={() => {
+                      writeSavedWorkspaceTitle(item.title)
                       actions.filter(item.workspaceId)
                       enter(() => startSession(item.workspaceId))
                     }}

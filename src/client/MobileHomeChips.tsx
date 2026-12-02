@@ -77,7 +77,78 @@ interface HarvestedChip {
   kind: 'panel' | 'footer'
   name: string
   iconHtml: string
-  el: HTMLElement
+  el: HTMLElement | null
+}
+
+export const HARVESTED_CHIPS_STORAGE_KEY = 'dsh-mobile-nav.harvested-chips'
+const MAX_CACHED_HARVESTED_CHIPS = 24
+const MAX_CACHED_ICON_HTML_LENGTH = 16384
+const HARVEST_SETTLE_MS = 3000
+
+export function readCachedHarvestedChips(): HarvestedChip[] {
+  if (typeof localStorage === 'undefined') return []
+  try {
+    const raw = localStorage.getItem(HARVESTED_CHIPS_STORAGE_KEY)
+    if (raw === null || raw === '') return []
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    const out: HarvestedChip[] = []
+    for (const item of parsed) {
+      if (out.length >= MAX_CACHED_HARVESTED_CHIPS) break
+      if (typeof item !== 'object' || item === null) continue
+      const rec = item as Record<string, unknown>
+      if (
+        typeof rec.id !== 'string' || rec.id === '' ||
+        (rec.kind !== 'panel' && rec.kind !== 'footer') ||
+        typeof rec.name !== 'string' || rec.name === '' ||
+        typeof rec.iconHtml !== 'string' || rec.iconHtml.length > MAX_CACHED_ICON_HTML_LENGTH
+      ) continue
+      out.push({ id: rec.id, kind: rec.kind, name: rec.name, iconHtml: rec.iconHtml, el: null })
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+export function writeCachedHarvestedChips(chips: readonly HarvestedChip[]): void {
+  if (typeof localStorage === 'undefined') return
+  try {
+    const serializable = chips
+      .slice(0, MAX_CACHED_HARVESTED_CHIPS)
+      .filter((c) => c.iconHtml.length <= MAX_CACHED_ICON_HTML_LENGTH)
+      .map((c) => ({ id: c.id, kind: c.kind, name: c.name, iconHtml: c.iconHtml }))
+    localStorage.setItem(HARVESTED_CHIPS_STORAGE_KEY, JSON.stringify(serializable))
+  } catch {
+    // Storage may be disabled in private browsing or restricted embeds.
+  }
+}
+
+export function mergeHarvestedChips(
+  live: readonly HarvestedChip[],
+  cached: readonly HarvestedChip[],
+): HarvestedChip[] {
+  const seen = new Set(live.map((c) => c.id))
+  const out = [...live]
+  for (const c of cached) {
+    if (!seen.has(c.id)) out.push(c)
+  }
+  return out
+}
+
+let pendingChipClick: { id: string; run: (el: HTMLElement) => void; expiresAt: number } | null = null
+
+function triggerHarvestedChip(h: HarvestedChip, openPanel: (start: () => void) => void): void {
+  const run = (el: HTMLElement): void => {
+    if (h.kind === 'panel') openPanel(() => el.click())
+    else el.click()
+  }
+  if (h.el !== null) {
+    pendingChipClick = null
+    run(h.el)
+    return
+  }
+  pendingChipClick = { id: h.id, run, expiresAt: Date.now() + 8000 }
 }
 
 function harvestName(el: HTMLElement): string {
@@ -245,13 +316,51 @@ function sameHarvested(a: readonly HarvestedChip[], b: readonly HarvestedChip[])
 }
 
 function useHarvestedChips(): readonly HarvestedChip[] {
-  const [harvested, setHarvested] = useState<readonly HarvestedChip[]>(() => [])
+  const [harvested, setHarvested] = useState<readonly HarvestedChip[]>(() => readCachedHarvestedChips())
   useEffect(() => {
+    const initialCached = readCachedHarvestedChips()
+    let settled = initialCached.length === 0
+    let settleTimer: ReturnType<typeof setTimeout> | null = null
     const sync = (): void => {
-      const next = scanHarvest()
+      const live = scanHarvest()
+      if (pendingChipClick !== null) {
+        if (Date.now() > pendingChipClick.expiresAt) {
+          pendingChipClick = null
+        } else {
+          const hit = live.find((c) => c.id === pendingChipClick!.id)
+          if (hit !== undefined && hit.el !== null) {
+            const pending = pendingChipClick
+            pendingChipClick = null
+            pending.run(hit.el)
+          }
+        }
+      }
+      if (live.length === 0) return
+      if (!settled) {
+        const liveIds = new Set(live.map((c) => c.id))
+        if (initialCached.every((c) => liveIds.has(c.id))) {
+          settled = true
+          if (settleTimer !== null) {
+            clearTimeout(settleTimer)
+            settleTimer = null
+          }
+        }
+      }
+      const next = settled ? live : mergeHarvestedChips(live, initialCached)
       setHarvested((prev) => (sameHarvested(prev, next) ? prev : next))
+      if (settled) writeCachedHarvestedChips(live)
     }
     sync()
+    if (!settled) {
+      settleTimer = setTimeout(() => {
+        settleTimer = null
+        settled = true
+        const latest = scanHarvest()
+        setHarvested((prev) => (sameHarvested(prev, latest) ? prev : latest))
+        if (latest.length > 0) writeCachedHarvestedChips(latest)
+      }, HARVEST_SETTLE_MS)
+      ;(settleTimer as { unref?: () => void }).unref?.()
+    }
     const observer = new MutationObserver(sync)
     observer.observe(document.body, {
       childList: true,
@@ -259,7 +368,10 @@ function useHarvestedChips(): readonly HarvestedChip[] {
       attributes: true,
       attributeFilter: ['aria-label'],
     })
-    return () => observer.disconnect()
+    return () => {
+      observer.disconnect()
+      if (settleTimer !== null) clearTimeout(settleTimer)
+    }
   }, [])
   return harvested
 }
@@ -314,7 +426,7 @@ export function MobileHomeChips({ t, sessionId, downloadSessionLog, onOpenPanel,
   return (
     <div data-mobile-nav="chip-row">
       {visiblePanels.map((h) => (
-        <button key={h.id} type="button" data-mobile-nav="chip" onClick={() => openPanel(() => h.el.click())}>
+        <button key={h.id} type="button" data-mobile-nav="chip" onClick={() => triggerHarvestedChip(h, openPanel)}>
           <HarvestIcon html={h.iconHtml} />
           <span>{h.name}</span>
         </button>
@@ -331,7 +443,7 @@ export function MobileHomeChips({ t, sessionId, downloadSessionLog, onOpenPanel,
         </button>
       ))}
       {visibleFooter.map((h) => (
-        <button key={h.id} type="button" data-mobile-nav="chip" onClick={() => h.el.click()}>
+        <button key={h.id} type="button" data-mobile-nav="chip" onClick={() => triggerHarvestedChip(h, openPanel)}>
           <HarvestIcon html={h.iconHtml} />
           <span>{h.name}</span>
         </button>

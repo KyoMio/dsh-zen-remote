@@ -231,3 +231,15 @@ test('D23-4: ui-primitives dual-generation CSS Module selectors match _local_has
   }
   assert.equal(!matchesDualGenClassClause(iconClause, '8a3f2_itemIconExtra'), true, 'unrelated class still gets fallback icon')
 })
+
+test('phone hides floating better-sidebar dock-fallback and bottom-toggle buttons while keeping desktop untouched', () => {
+  const phoneStart = HEADER_CSS.indexOf('@media (max-width: 767px)')
+  assert.ok(phoneStart > 0)
+  const globalPrefix = HEADER_CSS.slice(0, phoneStart)
+  const phoneBlock = HEADER_CSS.slice(phoneStart)
+
+  assert.doesNotMatch(globalPrefix, /data-dsh-dock-fallback|data-dsh-bottom-toggle/)
+  const dockRule = /\[data-dsh-dock-fallback\],\s*\[data-dsh-bottom-toggle\]\s*\{([^}]*)\}/.exec(phoneBlock)
+  assert.ok(dockRule, 'phone header block must hide [data-dsh-dock-fallback] and [data-dsh-bottom-toggle]')
+  assert.match(dockRule[1], /display:\s*none\s*!important;/)
+})

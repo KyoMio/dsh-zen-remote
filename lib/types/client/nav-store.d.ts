@@ -24,6 +24,12 @@ export declare const GO_HOME_EVENT = "dsh-mobile-nav:go-home";
  * second store, and the event is one line either way.
  */
 export declare const SESSION_INFO_EVENT = "dsh-mobile-nav:session-info";
+export declare const WORKSPACE_STORAGE_KEY = "dsh-mobile-nav.workspace";
+export declare const WORKSPACE_TITLE_STORAGE_KEY = "dsh-mobile-nav.workspace-title";
+export declare function readSavedWorkspace(): WorkspaceFilter;
+export declare function writeSavedWorkspace(workspace: WorkspaceFilter): void;
+export declare function readSavedWorkspaceTitle(): string | undefined;
+export declare function writeSavedWorkspaceTitle(title: string | undefined): void;
 export declare function createNavStore(): import("@deepseek-ai/dsh-client-store").StoreHandle<{
     view: MobileView;
     workspace: WorkspaceFilter;

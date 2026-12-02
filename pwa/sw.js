@@ -1,6 +1,6 @@
 'use strict'
 
-const SHELL_CACHE = 'dsh-mobile-pwa-shell-v6'
+const SHELL_CACHE = 'dsh-mobile-pwa-shell-v7'
 const RUNTIME_CACHE = 'dsh-mobile-pwa-runtime-v4'
 const META_CACHE = 'dsh-mobile-pwa-meta-v1'
 const NAV_CACHE = 'dsh-mobile-pwa-nav-v1'
@@ -10,9 +10,12 @@ const OFFLINE_PATH = '/pwa/offline.html'
 
 const SHELL_PATHS = new Set([
   '/pwa/manifest.json',
+  '/pwa/icons/badge.svg',
   '/pwa/icons/badge-96.png',
+  '/pwa/icons/icon.svg',
   '/pwa/icons/icon-192.png',
   '/pwa/icons/icon-512.png',
+  '/pwa/icons/icon-maskable.svg',
   '/pwa/icons/icon-maskable-512.png',
   OFFLINE_PATH
 ])

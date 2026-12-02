@@ -580,4 +580,100 @@ test('Mobile Settings (DSH 0.2.2+): applies safe-area insets without squeezing w
   assert.match(overlaySrc, /if \(dialog\.querySelector\(':scope > \[class\$="_navTitle"\]'\) !== null\) return/)
 })
 
+test('MobileHome: inline Zen badge resolution, cached harvested chips hydration, and workspace filter persistence', () => {
+  const lsData = new Map()
+  const mockStorage = {
+    getItem: (k) => (lsData.has(k) ? lsData.get(k) : null),
+    setItem: (k, v) => { lsData.set(k, String(v)) },
+    removeItem: (k) => { lsData.delete(k) },
+  }
+  const origLs = globalThis.localStorage
+  Object.defineProperty(globalThis, 'localStorage', { value: mockStorage, configurable: true })
+  globalThis.MutationObserver = class {
+    observe() {}
+    disconnect() {}
+  }
+  globalThis.document = {
+    body: {},
+    querySelector: () => null,
+  }
+  const effects = []
+  let chipState = []
+  const stubs = {
+    react: {
+      useEffect(fn) { effects.push(fn) },
+      useLayoutEffect() {},
+      useMemo: (fn) => fn(),
+      useRef: (v) => ({ current: v }),
+      useState(init) {
+        const val = typeof init === 'function' ? init() : init
+        if (Array.isArray(val)) {
+          chipState = val
+          return [chipState, (u) => { chipState = typeof u === 'function' ? u(chipState) : u }]
+        }
+        return [val, () => {}]
+      },
+      useSyncExternalStore(_sub, getSnap) { return getSnap() },
+    },
+    'react/jsx-runtime': {
+      jsx: (type, props) => ({ type, props }),
+      jsxs: (type, props) => ({ type, props }),
+      Fragment: Symbol('Fragment'),
+    },
+    '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
+  }
+
+  try {
+    const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
+    const patched = bundle.replace(
+      '__modules["client/index.js"](__localRequire, module, module.exports);',
+      'return { home: __localRequire("./client/MobileHome.js"), chips: __localRequire("./client/MobileHomeChips.js"), nav: __localRequire("./client/nav-store.js") };',
+    )
+    let mods
+    new Function('window', patched)({
+      __ModuleLoader__: {
+        load(reg) {
+          mods = reg.factory((id) => stubs[id] ?? {})
+        },
+      },
+    })
+
+    // 1. Inline Zen badge SVG resolution
+    assert.deepEqual(mods.home.resolveSiteIcon('/pwa/icons/icon.svg', 'https://example.com'), {
+      href: 'https://example.com/pwa/icons/badge.svg',
+      builtinBadge: true,
+    })
+    assert.deepEqual(mods.home.resolveSiteIcon('/custom-favicon.png', 'https://example.com'), {
+      href: '/custom-favicon.png',
+      builtinBadge: false,
+    })
+
+    // 2. Cached harvested chips hydrate before DOM panels mount and merge cleanly
+    mods.chips.writeCachedHarvestedChips([
+      { id: 'panel:插件', kind: 'panel', name: '插件', iconHtml: '<svg><path/></svg>', el: null },
+    ])
+    const cached = mods.chips.readCachedHarvestedChips()
+    assert.equal(cached.length, 1)
+    assert.equal(cached[0].el, null)
+    assert.equal(cached[0].iconHtml, '<svg><path/></svg>')
+    mods.chips.MobileHomeChips({ t: (k) => k, sessionId: undefined, downloadSessionLog() {}, onCustomize() {} })
+    assert.equal(chipState.length, 1, 'cached chip renders on initial frame before MutationObserver runs')
+    assert.equal(chipState[0].name, '插件')
+
+    // 3. Workspace selection persists across store re-creation and clears title on 'all'
+    assert.equal(mods.nav.readSavedWorkspace(), null)
+    mods.nav.writeSavedWorkspace('ws-42')
+    mods.nav.writeSavedWorkspaceTitle('Zen Repo')
+    assert.equal(mods.nav.readSavedWorkspace(), 'ws-42')
+    assert.equal(mods.nav.readSavedWorkspaceTitle(), 'Zen Repo')
+    mods.nav.writeSavedWorkspace('all')
+    assert.equal(mods.nav.readSavedWorkspace(), 'all')
+    assert.equal(mods.nav.readSavedWorkspaceTitle(), undefined)
+  } finally {
+    if (origLs === undefined) delete globalThis.localStorage
+    else Object.defineProperty(globalThis, 'localStorage', { value: origLs, configurable: true })
+  }
+})
+
+
 

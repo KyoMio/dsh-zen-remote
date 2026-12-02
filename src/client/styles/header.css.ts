@@ -337,7 +337,9 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      it. The slot wrapper rule below needs no help: nothing !important
      fights it, so its (0,2,1) settles the button. */
   [data-phase] header [data-conversation-header-corner][class$="_headerCorner"],
-  [data-phase] header [data-slot="conversation.session.header.corner"] {
+  [data-phase] header [data-slot="conversation.session.header.corner"],
+  [data-dsh-dock-fallback],
+  [data-dsh-bottom-toggle] {
     display: none !important;
   }
   /* Native background-task / subagent entries (rewritten for DSH 0.1.1,
