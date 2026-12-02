@@ -772,8 +772,7 @@ export declare const zh: {
     readonly 'wizard.peer.pwaReject': "拒绝";
     readonly 'wizard.peer.pwaTicketTitle': "手机扫码直登";
     readonly 'wizard.peer.pwaTicketSub': "使用手机相机扫码或打开下方一次性登录链接，无需输入配对码";
-    readonly 'wizard.peer.pwaTicketDownload': "下载二维码图片";
-    readonly 'wizard.peer.pwaTicketCopy': "复制登录链接";
+    readonly 'wizard.peer.pwaTicketCopy': "复制预授权链接";
     readonly 'wizard.peer.pwaPairCodeBoxTitle': "Web 端配对码";
     readonly 'wizard.peer.pwaPairCodeHint': "若在手机直接打开了登录地址，请输入上方 8 位配对码完成配对";
     readonly 'wizard.peer.pwaConfigSelfHosted': "自建接入方案";

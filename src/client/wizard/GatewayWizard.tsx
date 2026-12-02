@@ -4199,16 +4199,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                     >
                       {hostedTicketCopied ? t('wizard.card.copied') : t('wizard.peer.pwaTicketCopy')}
                     </button>
-                    {hostedTicketModal.qrDataUrl !== null ? (
-                      <a
-                        className="zr-wizard-btn"
-                        href={hostedTicketModal.qrDataUrl}
-                        download="zen-remote-mobile-login.png"
-                        style={{ textDecoration: 'none' }}
-                      >
-                        {t('wizard.peer.pwaTicketDownload')}
-                      </a>
-                    ) : null}
                   </div>
                 </div>
               </div>
