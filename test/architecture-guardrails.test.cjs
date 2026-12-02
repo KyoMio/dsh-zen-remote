@@ -1295,3 +1295,94 @@ test('⑩ SWR catalog readiness uses isLiveCatalogReady and auth-lost clears all
     `SWR 目录门控或退出清理护栏失败（命中：${offenders[0] ?? ''}）。`,
   )
 })
+
+// ---------------------------------------------------------------------------
+// ⑪ PWA 冷启动不变量：全量 pwa/icons/* 预缓存、0-RTT NAV_CACHE <base href="/">
+//    与 Accept: text/html 保鲜、禁止 inline JSON 逐插件扫描、#dsh-zen-boot 跳过
+//    [data-dsh-boot] 占位且层级高于通知提示卡。
+// ---------------------------------------------------------------------------
+function scanPwaColdStartInvariants({ swText, lanGateText, injectText, iconFiles }) {
+  const offenders = []
+
+  const shellPathsMatch = /const SHELL_PATHS\s*=\s*new Set\(\[([\s\S]*?)\]\)/.exec(swText)
+  if (!shellPathsMatch) {
+    offenders.push('pwa/sw.js 缺少 SHELL_PATHS 预缓存集合')
+  } else {
+    const shellBody = shellPathsMatch[1]
+    for (const file of iconFiles) {
+      const expected = `/pwa/icons/${file}`
+      if (!shellBody.includes(`'${expected}'`) && !shellBody.includes(`"${expected}"`)) {
+        offenders.push(`pwa/sw.js SHELL_PATHS 缺少 ${expected}（安装阶段须预缓存全部 pwa/icons/* 图标）`)
+      }
+    }
+  }
+
+  const sanitizeMatch = /function sanitizeShellHtml[\s\S]*?return html\s*\}/.exec(swText)
+  if (!sanitizeMatch || !sanitizeMatch[0].includes('<base href="/">') || !sanitizeMatch[0].includes('/pwa/manifest.json')) {
+    offenders.push('pwa/sw.js sanitizeShellHtml 必须剥离 manifest 的 handoff 参数并将相对 <base href="./"> 改写为 <base href="/">')
+  }
+
+  const revalMatch = /async function revalidateAppShell[\s\S]*?catch \(e\) \{\}/.exec(swText)
+  if (!revalMatch || !/accept\s*:\s*['"]text\/html['"]/.test(revalMatch[0])) {
+    offenders.push('pwa/sw.js revalidateAppShell 必须显式携带 accept: "text/html" 以触发网关令牌交换，避免误报 401 清空 NAV_CACHE')
+  }
+
+  const extractMatch = /function extractImmutableUrlsFromHtml[\s\S]*?return urls\s*\}/.exec(swText)
+  if (!extractMatch || extractMatch[0].includes('jsonPluginRe') || /plugins\\\/\\\?\\\?/.test(extractMatch[0])) {
+    offenders.push('pwa/sw.js extractImmutableUrlsFromHtml 禁止扫描内联 JSON 散装 plugins/?? URL（只预热 <head> src/href 批次）')
+  }
+
+  const bootScriptMatch = /function bootShellScript[\s\S]*?return '<script>[\s\S]*?\n\}/.exec(lanGateText)
+  if (!bootScriptMatch || !bootScriptMatch[0].includes('data-dsh-boot')) {
+    offenders.push('lib/lan-gate-server.cjs bootShellScript 的 isUiReady 必须跳过 [data-dsh-boot] 过渡节点直到实界面挂载')
+  }
+
+  const bootCssMatch = /const BOOT_SHELL_CSS\s*=\s*\[([\s\S]*?)\]\.join/.exec(lanGateText)
+  const bootZMatch = bootCssMatch ? /#dsh-zen-boot\{[^}]*z-index:(\d+)/.exec(bootCssMatch[1]) : null
+  const hintZMatch = /dsh-pwa-notif-hint[\s\S]*?z-index:(\d+)/.exec(injectText)
+  const bootZ = bootZMatch ? Number(bootZMatch[1]) : NaN
+  const hintZ = hintZMatch ? Number(hintZMatch[1]) : NaN
+  if (!Number.isFinite(bootZ) || !Number.isFinite(hintZ) || bootZ <= hintZ) {
+    offenders.push(`lib/lan-gate-server.cjs #dsh-zen-boot z-index (${bootZ}) 必须严格高于 pwa/inject.js 通知卡 z-index (${hintZ})`)
+  }
+
+  return offenders
+}
+
+test('⑪ PWA cold-start invariants (all pwa/icons precached, NAV_CACHE base/accept hygiene, boot splash gating)', () => {
+  const realSw = read('pwa/sw.js')
+  const realLanGate = read('lib/lan-gate-server.cjs')
+  const realInject = read('pwa/inject.js')
+  const iconFiles = fs.readdirSync(path.join(root, 'pwa', 'icons')).filter((f) => !f.startsWith('.')).sort()
+  assert.ok(iconFiles.includes('badge.svg') && iconFiles.includes('icon.svg'))
+
+  // Negative proof (a): omitting /pwa/icons/badge.svg from SHELL_PATHS (pre-fix b66937cb)
+  const badIconsSw = realSw.replace("  '/pwa/icons/badge.svg',\n", '')
+  const iconOffenders = scanPwaColdStartInvariants({ swText: badIconsSw, lanGateText: realLanGate, injectText: realInject, iconFiles })
+  assert.ok(iconOffenders.some((m) => m.includes('/pwa/icons/badge.svg')), `missed badge.svg precache: ${JSON.stringify(iconOffenders)}`)
+
+  // Negative proof (b): missing <base href="/"> rewrite, missing accept: text/html, or inline JSON plugin rescan
+  const badHygieneSw = realSw
+    .replaceAll('<base href="/">', '<base href="./">')
+    .replaceAll(", headers: { accept: 'text/html' }", '')
+    .replace('  return urls\n}', '  const jsonPluginRe = /"(plugins\\/\\?\\?[^"]+)"/g\n  return urls\n}')
+  const hygieneOffenders = scanPwaColdStartInvariants({ swText: badHygieneSw, lanGateText: realLanGate, injectText: realInject, iconFiles })
+  assert.ok(hygieneOffenders.some((m) => m.includes('sanitizeShellHtml')), `missed <base> rewrite: ${JSON.stringify(hygieneOffenders)}`)
+  assert.ok(hygieneOffenders.some((m) => m.includes('revalidateAppShell')), `missed accept header: ${JSON.stringify(hygieneOffenders)}`)
+  assert.ok(hygieneOffenders.some((m) => m.includes('extractImmutableUrlsFromHtml')), `missed jsonPluginRe ban: ${JSON.stringify(hygieneOffenders)}`)
+
+  // Negative proof (c): dropping data-dsh-boot check or lowering #dsh-zen-boot z-index below notification hint card
+  const badBootGate = realLanGate
+    .replace('hasAttribute("data-dsh-boot")', 'hasAttribute("data-other")')
+    .replace('z-index:2147483010;', 'z-index:2147483000;')
+  const bootOffenders = scanPwaColdStartInvariants({ swText: realSw, lanGateText: badBootGate, injectText: realInject, iconFiles })
+  assert.ok(bootOffenders.some((m) => m.includes('data-dsh-boot')), `missed data-dsh-boot gate: ${JSON.stringify(bootOffenders)}`)
+  assert.ok(bootOffenders.some((m) => m.includes('z-index')), `missed z-index comparison: ${JSON.stringify(bootOffenders)}`)
+
+  const offenders = scanPwaColdStartInvariants({ swText: realSw, lanGateText: realLanGate, injectText: realInject, iconFiles })
+  assert.deepEqual(
+    offenders,
+    [],
+    `PWA 冷启动护栏失败（命中：${offenders[0] ?? ''}）。`,
+  )
+})
