@@ -66,6 +66,23 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 - **同机联调必须用局域网 IP 连网关**：回环地址且无转发头被判定「本机直连」，不校验设备令牌——同机同时跑服务端与子客户端时 `serverUrl` 填局域网 IP。日常两台机器使用不受影响。
 - **改了界面就去真界面上量**：合成 DOM 猜不对宿主包裹层，静态自建页面会假阳性；打开 `127.0.0.1:3080` 读现有会话的 `getComputedStyle` 即可。**不要为验证建会话或发消息**（耗真实 token）。后台标签 rAF 不触发、chip 计 0 是观测假象，不是回归。
 
+### 规则与机器门禁对照
+
+| 规则 | 机器执行位置（触发方式） |
+| --- | --- |
+| `lib/` 与源码严格一一对应，无孤儿产物 | `scripts/check-orphan-lib.mjs`（`pnpm verify`） |
+| 禁止借口类注释与生产站点词汇 | `scripts/check-excuse-comments.mjs`（`pnpm verify`）+ `test/architecture-guardrails.test.cjs` ⑥（`pnpm test`） |
+| 非测试 `src/` 文件进入 `tsconfig` 编译闭包 | `test/architecture-guardrails.test.cjs` ①（`pnpm test`） |
+| 网关保持子进程边界，仅 `lan-gate.mjs` 引用 | `test/architecture-guardrails.test.cjs` ②（`pnpm test`） |
+| 禁止无豁免深层直系链与嵌套 `:has()` 猜层 | `test/architecture-guardrails.test.cjs` ③ + `test/css-depth-allowlist.json`（`pnpm test`） |
+| `via` 网关拒止墙与共享路由例外完整性 | `test/architecture-guardrails.test.cjs` ④（`pnpm test`） |
+| `apply()` 禁止解构 volatile `Config` | `test/architecture-guardrails.test.cjs` ⑤（`pnpm test`） |
+| iOS 独立 PWA 禁用 `black-translucent` 与 `viewport-fit=cover` | `test/architecture-guardrails.test.cjs` ⑦ + `test/gateway.test.cjs`（`pnpm test`） |
+| 输入框统一经 `src/client/compat/composer-input.ts` 识别（禁止裸 `textarea`） | `test/architecture-guardrails.test.cjs` ⑧（`pnpm test`） |
+| WebRTC DataChannel 单点入队发包、无 `sendMessage` 返回值重发、128 KiB 线长硬上限、`lastPongAt` 先刷新与 `DirectAwareWebSocket` 常量 | `test/architecture-guardrails.test.cjs` ⑨ + `test/hosted-pwa-direct.test.cjs`（`pnpm test`） |
+| 远程访问方法双表同步、插件适配器可插拔 | `test/intercept-core.test.cjs`、`test/adapters-pluggable.test.cjs`（`pnpm test`） |
+| 手机/平板安全区、实色 `sticky` 顶栏与 `standalone` 底栏留白 | `test/mobile-css-contracts.test.mjs`、`scripts/check-tablet-safe-area.mjs`（`pnpm test`） |
+
 ## 深度文档
 
 | 文件 | 内容 |
