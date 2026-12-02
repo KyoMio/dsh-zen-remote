@@ -3,16 +3,15 @@ import type { ClientContext } from '../compat/types.ts'
 /**
  * Phone chrome: KEEP the system status bar (no fullscreen) and make it
  * blend into the page. On narrow screens:
- * - The viewport meta gains viewport-fit=cover, so env(safe-area-inset-top)
- *   is the real status-bar / notch height and the stylesheet can push every
- *   surface below it (off notched phones, or in a browser tab where the
- *   layout viewport already sits below the status bar, the inset is 0 and
- *   nothing shifts).
+ * - The viewport meta uses standard auto fit (width=device-width,
+ *   initial-scale=1 without viewport-fit=cover) so iOS 26/27 standalone
+ *   PWAs inset layout safely within WebKit's obscured top/bottom areas and
+ *   activate the top color-extension fill that hides _wk_topEdgeEffect.
  * - A theme-color meta tracks the shell background (the official theme is
  *   toggled by body[data-ds-dark-theme], which flips --dsw-alias-bg-base):
  *   Android then paints the status bar / URL bar with the page's own base
  *   color, so the status bar reads as part of the UI instead of a foreign
- *   strip. The drawer paints the same strip on iOS / notch displays.
+ *   strip.
  * - gesturestart is suppressed as the legacy-iOS fallback for double-tap
  *   zoom; modern browsers are covered by the stylesheet's
  *   touch-action: manipulation (which keeps pan and pinch zoom).
@@ -31,7 +30,7 @@ export function installPhoneChrome(ctx: ClientContext): void {
     const bodyBg = (): string => getComputedStyle(document.body).backgroundColor
 
     const sync = (): void => {
-      if (viewport !== null) viewport.content = 'width=device-width, initial-scale=1, viewport-fit=cover'
+      if (viewport !== null) viewport.content = 'width=device-width, initial-scale=1'
       if (!ownsThemeMeta && document.head.querySelector('meta[name="theme-color"]') === null) {
         themeMeta.content = bodyBg()
         document.head.appendChild(themeMeta)
@@ -161,8 +160,12 @@ export function installViewportHeal(ctx: ClientContext): void {
        the screen half matters because the shrink outlives a page reload, so a
        PWA reopened into the broken state would otherwise measure 793 as
        "normal" and never heal itself. */
+    const hasCoverViewport = (): boolean =>
+      /\bviewport-fit\s*=\s*cover\b/i.test(
+        document.querySelector<HTMLMetaElement>('meta[name="viewport"]')?.content ?? '',
+      )
     let tallest = window.innerHeight
-    const ceiling = (): number => Math.max(tallest, window.screen.height)
+    const ceiling = (): number => (hasCoverViewport() ? Math.max(tallest, window.screen.height) : tallest)
     const onResize = (): void => {
       if (window.innerHeight > tallest) tallest = window.innerHeight
     }

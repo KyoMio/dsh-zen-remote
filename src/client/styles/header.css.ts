@@ -68,7 +68,7 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
     height: var(--mnav-sat);
     background: var(--dsw-alias-bg-base, #ffffff);
     pointer-events: none;
-    z-index: 25;
+    z-index: 35;
   }
 
   /* The Files action targeted the dsh-web-ui-all (aionui) explorer sheet —
@@ -95,7 +95,8 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      margin). The 92px grid columns absorb this fine — they're fixed track
      widths, only the center 1fr column shrinks by 16px. */
   [data-phase] header {
-    position: relative;
+    position: sticky;
+    top: var(--mnav-sat);
     /* Above the scroller's plain and relative-positioned message content, so
        the ::after fade strip below actually paints over the messages sliding
        under it (positioned z-auto boxes otherwise win by DOM order — the

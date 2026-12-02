@@ -4,8 +4,10 @@ import path from 'node:path'
 import test from 'node:test'
 import { BASE_CSS } from '../src/client/styles/base.css.ts'
 import { COMPAT_CSS } from '../src/client/styles/compat.css.ts'
+import { COMPOSER_CSS } from '../src/client/styles/composer.css.ts'
 import { CONTENT_CSS } from '../src/client/styles/content.css.ts'
 import { HEADER_CSS } from '../src/client/styles/header.css.ts'
+import { HOME_CSS } from '../src/client/styles/home.css.ts'
 import { INFO_CSS } from '../src/client/styles/info.css.ts'
 import { LAYOUT_CSS } from '../src/client/styles/layout.css.ts'
 import { MISC_CSS } from '../src/client/styles/misc.css.ts'
@@ -32,7 +34,7 @@ test('tablet safe-area: >=1024px standalone rule and ungated :root variables', (
   assert.ok(!/@media[^{]*\{[^@]*:root\s*\{[^}]*--mnav-sat/.test(BASE_CSS))
 })
 
-test('iOS status-bar cap defaults hidden outside <768px and renders opaque fixed backing on phone', () => {
+test('iOS status-bar cap and sticky opaque top bars on phone', () => {
   const phoneStart = HEADER_CSS.indexOf('@media (max-width: 767px)')
   assert.ok(phoneStart > 0)
   const globalPrefix = HEADER_CSS.slice(0, phoneStart)
@@ -46,9 +48,34 @@ test('iOS status-bar cap defaults hidden outside <768px and renders opaque fixed
   assert.match(capRule, /height:\s*var\(--mnav-sat\);/)
   assert.match(capRule, /background:\s*var\(--dsw-alias-bg-base,\s*#ffffff\);/)
   assert.match(capRule, /pointer-events:\s*none;/)
+  const capZ = Number(/z-index:\s*(\d+)/.exec(capRule)?.[1])
+  assert.ok(Number.isFinite(capZ) && capZ > 30, 'status-bar-cap must stack above [data-mobile-nav="home"] (z-index: 30)')
 
   const headerRule = ruleBody(phoneBlock, '[data-phase] header', 'HEADER_CSS phone header')
+  assert.match(headerRule, /position:\s*sticky;/)
+  assert.match(headerRule, /top:\s*var\(--mnav-sat\);/)
   assert.match(headerRule, /background:\s*var\(--dsw-alias-bg-base,\s*#ffffff\);/)
+
+  const homePhoneStart = HOME_CSS.indexOf('@media (max-width: 767px)')
+  assert.ok(homePhoneStart > 0)
+  const homeTopRule = ruleBody(HOME_CSS.slice(homePhoneStart), '[data-mobile-nav="home-top"]', 'HOME_CSS phone home-top')
+  assert.match(homeTopRule, /position:\s*sticky;/)
+  assert.match(homeTopRule, /top:\s*var\(--mnav-sat\);/)
+  assert.match(homeTopRule, /background:\s*var\(--dsw-alias-bg-base,\s*#ffffff\);/)
+})
+
+test('composer bar bottom clearance in phone browser and standalone PWA', () => {
+  const phoneStart = COMPOSER_CSS.indexOf('@media (max-width: 767px) {')
+  const standaloneStart = COMPOSER_CSS.indexOf('@media (max-width: 767px) and (display-mode: standalone)')
+  assert.ok(phoneStart !== -1 && standaloneStart > phoneStart)
+  const phoneBlock = COMPOSER_CSS.slice(phoneStart, standaloneStart)
+  const standaloneBlock = COMPOSER_CSS.slice(standaloneStart)
+
+  const phoneBarRule = ruleBody(phoneBlock, '[data-slot="conversation.composer.bar"] > [class$="_root"]', 'COMPOSER_CSS phone bar')
+  assert.match(phoneBarRule, /padding-bottom:\s*clamp\(12px,\s*var\(--mnav-sab\),\s*20px\)\s*!important;/)
+
+  const standaloneBarRule = ruleBody(standaloneBlock, '[data-slot="conversation.composer.bar"] > [class$="_root"]', 'COMPOSER_CSS standalone bar')
+  assert.match(standaloneBarRule, /padding-bottom:\s*clamp\(22px,\s*var\(--mnav-sab\),\s*28px\)\s*!important;/)
 })
 
 test('info-sheet stacking promotion and UI-1 turn-tail clock + info-card stat keys', () => {

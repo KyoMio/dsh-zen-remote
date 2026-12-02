@@ -67,7 +67,7 @@
 - **manifest 与图标享有凭证豁免**:manifest 和它引用的三个图标现在不挡在配对墙后面——浏览器抓取 manifest/图标时按规范是不带 Cookie 的,挡在墙后会让 Chrome/Android 直接看不到安装按钮(iOS Safari 因为这次请求照样带 Cookie,所以之前只有 iOS 能装,不是巧合是 bug)。
 - **service worker 作用域修复**:注册时显式声明 `scope: '/'`,网关也在 `sw.js` 响应上带 `Service-Worker-Allowed: /`——以前没声明作用域,SW 默认只管它自己所在的 `/pwa/` 目录,从来没真正接管过整个 app。
 - **安装名固定为「DSH Mobile」**:`pwa/manifest.json` 的 `short_name` 就是安装到主屏后图标下面显示的名字。
-- **首帧就有安全区**:`viewport-fit=cover` 现在直接写在网关转发的第一帧 HTML 里,不用等界面半边的客户端脚本启动后才补——独立 PWA 冷启动那一刻起安全区就生效,不再是「刚打开时贴着刘海,拖一下才弹回去」。
+- **首帧规范化视口元标签**:网关第一帧 HTML 统一规范为标准 `<meta name="viewport" content="width=device-width, initial-scale=1">`（不附带 `viewport-fit=cover`，并移除旧版 `black-translucent`），让 iOS 26/27 独立 PWA 在安全区内排版并配合客户端实色顶栏消除顶部系统模糊带，同时不破坏桌面端（`kind=desktop`）原有标签。
 
 ---
 
@@ -568,7 +568,7 @@ zr-net://<host>[:port]/<networkId>[?tls=0|1][#<joinKey>]
 
 现象:iPhone 上把 DSH 加到主屏、以独立 PWA 打开后,视口底部会凭空少掉一截(实测 iPhone 一台 26.5 系统上是 852 屏幕高度对 793 视口高度,少了正好一条状态栏的高度),从冷启动那一刻就在,直到你把整个 app 彻底退出重开才会恢复;在普通 Safari 标签页里打开同一个网址则完全正常。
 
-这不是本插件的 bug,是 iOS 26.x 的系统级缺陷(独立 PWA 里第一次弹出软键盘后,布局视口永久性变矮,`innerHeight`/`visualViewport.height`/`100dvh` 三个值一起变小,社区已有记录)。少掉的那截视口在文档范围之外,任何 CSS 都够不着,只能由系统自己拿背景色画上——本仓库已将 `manifest.json` 的 `background_color` 统一设为 `#ffffff`(和浅色主题背景一致),并移除旧版 `apple-mobile-web-app-status-bar-style="black-translucent"` 元标签,让这条系统画的死区尽量看起来像页面背景的延伸,而不是一条突兀的黑条(从旧版升级的 iPhone 主屏快捷方式需删掉重加主屏幕才能清除旧快照)。
+这不是本插件的 bug,是 iOS 26.x/27 的系统级行为（独立 PWA 里第一次弹出软键盘后,布局视口可能永久性变矮,`innerHeight`/`visualViewport.height`/`100dvh` 三个值一起变小,而旧版 `black-translucent` + `viewport-fit=cover` 还会叠加触发顶部 `UIScrollEdgeEffect` 渐隐模糊带）。本仓库已将 `manifest.json` 的 `background_color` 统一设为 `#ffffff`（和浅色主题背景一致）,移除 `apple-mobile-web-app-status-bar-style="black-translucent"` 与 `viewport-fit=cover`,并配合客户端实色 `sticky` 顶栏让顶部状态栏与底部边缘都平滑融入页面（从旧版升级的 iPhone 主屏快捷方式需删掉重加主屏幕才能清除旧的 status-bar-style 快照）。
 
 > 安卓底部那条**不是**这个值画的,别顺手改这里去治它:那是 Android 系统导航栏,跟随系统夜间模式,网页够不着(见下方「安卓导航栏」)。
 

@@ -213,7 +213,7 @@ export function installDebugBadge(ctx: ClientContext): void {
                is the receipt — the inline value it wrote, or (env) when the
                normal compensation is in force. */
             `sunk? ${document.documentElement.dataset.mnavSunk ?? 'n/a'} standalone ${matchMedia('(display-mode: standalone)').matches} sabOvr ${document.documentElement.style.getPropertyValue('--mnav-sab') || '(env)'}`,
-            `statusBarMeta ${document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')?.getAttribute('content') ?? 'none'} themeMetas ${(document.head ?? document).querySelectorAll('meta[name="theme-color"]').length}`,
+            `statusBarMeta ${document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')?.getAttribute('content') ?? 'none'} themeMetas ${(document.head ?? document).querySelectorAll('meta[name="theme-color"]').length} vp ${document.querySelector('meta[name="viewport"]')?.getAttribute('content') ?? 'none'}`,
             `frameTop ${topOf('[data-mobile-nav="frame"]')} padTop ${framePadTop} headerTop ${topOf('[data-phase] header')} homeTopY ${topOf('[data-mobile-nav="home-top"]')}`,
             `botFrame ${bottomOf('[data-mobile-nav="frame"]')} composer ${bottomOf(COMPOSER_INPUT)}`,
             `taB ${pair(COMPOSER_INPUT)} cardB ${pair('[data-slot="conversation.composer.bar"] [class$="_card"]')}`,

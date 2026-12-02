@@ -400,7 +400,7 @@ function balanced(s) {
   return depth === 0
 }
 
-test('gateway: adds a viewport meta with viewport-fit=cover when upstream has none', async () => {
+test('gateway: adds a normalized auto-fit viewport meta when upstream has none', async () => {
   sharedHandler = (_req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
     res.end('<!doctype html><html><head><meta charset="utf-8"></head><body>ok</body></html>')
@@ -408,18 +408,20 @@ test('gateway: adds a viewport meta with viewport-fit=cover when upstream has no
   const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html' } })
   const metas = page.body.match(VIEWPORT_RE) || []
   assert.strictEqual(metas.length, 1, 'exactly one viewport meta')
-  assert.match(metas[0], /viewport-fit=cover/)
+  assert.match(metas[0], /width=device-width,\s*initial-scale=1/)
+  assert.doesNotMatch(metas[0], /viewport-fit/)
 })
 
-test('gateway: rewrites an existing viewport meta instead of duplicating it', async () => {
+test('gateway: rewrites an existing viewport meta to strip viewport-fit=cover without duplicating', async () => {
   sharedHandler = (_req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-    res.end('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' + DSH_VIEWPORT + '</head><body>ok</body></html>')
+    res.end('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" /></head><body>ok</body></html>')
   }
   const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html' } })
   const metas = page.body.match(VIEWPORT_RE) || []
   assert.strictEqual(metas.length, 1, 'exactly one viewport meta')
-  assert.match(metas[0], /viewport-fit=cover/)
+  assert.match(metas[0], /width=device-width,\s*initial-scale=1/)
+  assert.doesNotMatch(metas[0], /viewport-fit/)
 })
 
 test('gateway: leaves the viewport alone for kind=desktop devices', async () => {

@@ -187,11 +187,15 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
 
   /* Title bar: the workspace name IS the switcher. */
   [data-mobile-nav="home-top"] {
+    position: sticky;
+    top: var(--mnav-sat);
+    z-index: 1;
     flex: 0 0 auto;
     display: flex;
     align-items: center;
     min-height: 52px;
     padding: 4px 16px 6px;
+    background: var(--dsw-alias-bg-base, #ffffff);
   }
   /* Site logo (real-device round 2, 2026-08-17): rendered only when
      document.head actually has a <link rel="icon"> (MobileHome.tsx never
