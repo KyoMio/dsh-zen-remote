@@ -6,6 +6,11 @@
 
   var NativeFetch = window.fetch.bind(window)
   var NativeWebSocket = window.WebSocket
+  var MAX_CHUNK_BYTES = 16384
+  var WS_CONNECTING = 0
+  var WS_OPEN = 1
+  var WS_CLOSING = 2
+  var WS_CLOSED = 3
   var mode = 'road-b' // 'road-b' | 'direct'
   var pc = null
   var dc = null
@@ -99,9 +104,9 @@
   function onDcMessage(ev) {
     var msg
     try { msg = JSON.parse(ev.data) } catch (e) { return }
+    lastPongAt = Date.now()
     var t = msg.t
     if (t === 'pong') {
-      lastPongAt = Date.now()
       if (typeof msg.ts === 'number') stats.rttMs = Math.max(0, Date.now() - msg.ts)
       return
     }
@@ -138,8 +143,41 @@
     if (ws) {
       if (t === 'wsOpenAck') ws._openFromBridge()
       else if (t === 'wsFrame') ws._messageFromBridge(msg.dataB64 ? b64ToBytes(msg.dataB64) : new Uint8Array(0), Boolean(msg.binary))
-      else if (t === 'wsClose') {
+      else if (t === 'wsFrameChunk') {
+        var seq = msg.seq | 0
+        var total = msg.total | 0
+        var chunkBytes = msg.dataB64 ? b64ToBytes(msg.dataB64) : new Uint8Array(0)
+        var entry = ws._rxChunks
+        if (!entry) {
+          if (seq !== 0 || total <= 0 || total > 8192) {
+            fallbackToRoadB('ws-chunk-mismatch', true)
+            return
+          }
+          entry = { total: total, binary: Boolean(msg.binary), parts: new Array(total), received: 0, bytes: 0 }
+          ws._rxChunks = entry
+        }
+        if (total !== entry.total || seq !== entry.received || seq < 0 || seq >= entry.total || entry.bytes + chunkBytes.length > 64 * 1024 * 1024) {
+          ws._rxChunks = null
+          fallbackToRoadB('ws-chunk-mismatch', true)
+          return
+        }
+        entry.parts[seq] = chunkBytes
+        entry.received += 1
+        entry.bytes += chunkBytes.length
+        if (entry.received === entry.total) {
+          ws._rxChunks = null
+          var full = new Uint8Array(entry.bytes)
+          var offset = 0
+          for (var ci = 0; ci < entry.parts.length; ci += 1) {
+            var part = entry.parts[ci]
+            full.set(part, offset)
+            offset += part.length
+          }
+          ws._messageFromBridge(full, entry.binary)
+        }
+      } else if (t === 'wsClose') {
         pendingWs.delete(id)
+        ws._rxChunks = null
         ws._closeFromBridge(msg.code || 1000, msg.reason || '')
       }
     }
@@ -247,18 +285,18 @@
     } else if (rawHdrs && typeof rawHdrs === 'object') {
       Object.keys(rawHdrs).forEach(function (k) { hdrs[k] = String(rawHdrs[k]) })
     }
-    var bodyPromise = Promise.resolve('')
+    var bodyPromise = Promise.resolve(null)
     if (init && init.body != null) {
       if (typeof init.body === 'string') {
-        bodyPromise = Promise.resolve(bytesToB64(new TextEncoder().encode(init.body)))
+        bodyPromise = Promise.resolve(new TextEncoder().encode(init.body))
       } else if (init.body instanceof Uint8Array) {
-        bodyPromise = Promise.resolve(bytesToB64(init.body))
+        bodyPromise = Promise.resolve(init.body)
       } else if (init.body instanceof ArrayBuffer) {
-        bodyPromise = Promise.resolve(bytesToB64(new Uint8Array(init.body)))
+        bodyPromise = Promise.resolve(new Uint8Array(init.body))
       }
     }
 
-    return bodyPromise.then(function (bodyB64) {
+    return bodyPromise.then(function (bodyBytes) {
       return new Promise(function (resolve, reject) {
         if (mode !== 'direct' || !dc || dc.readyState !== 'open') {
           stats.roadBRequests += 1
@@ -277,7 +315,17 @@
           }
         })
         try {
-          dc.send(JSON.stringify({ t: 'req', id: id, method: method, path: parsed.pathname + parsed.search, headers: hdrs, bodyB64: bodyB64 }))
+          if (bodyBytes && bodyBytes.length > MAX_CHUNK_BYTES) {
+            dc.send(JSON.stringify({ t: 'reqStart', id: id, method: method, path: parsed.pathname + parsed.search, headers: hdrs }))
+            for (var off = 0; off < bodyBytes.length; off += MAX_CHUNK_BYTES) {
+              var slice = bodyBytes.subarray(off, Math.min(bodyBytes.length, off + MAX_CHUNK_BYTES))
+              dc.send(JSON.stringify({ t: 'reqChunk', id: id, dataB64: bytesToB64(slice) }))
+            }
+            dc.send(JSON.stringify({ t: 'reqEnd', id: id }))
+          } else {
+            var bodyB64 = bodyBytes && bodyBytes.length > 0 ? bytesToB64(bodyBytes) : ''
+            dc.send(JSON.stringify({ t: 'req', id: id, method: method, path: parsed.pathname + parsed.search, headers: hdrs, bodyB64: bodyB64 }))
+          }
         } catch (e) {
           pendingHttp.delete(id)
           fallbackToRoadB('req-send-err', true)
@@ -299,7 +347,13 @@
     var id = 'w' + (++reqSeq)
     var listeners = { open: [], message: [], close: [], error: [] }
     var wsObj = {
-      readyState: 0,
+      CONNECTING: WS_CONNECTING,
+      OPEN: WS_OPEN,
+      CLOSING: WS_CLOSING,
+      CLOSED: WS_CLOSED,
+      readyState: WS_CONNECTING,
+      bufferedAmount: 0,
+      extensions: '',
       url: parsed.href,
       protocol: '',
       binaryType: 'blob',
@@ -307,41 +361,54 @@
       onmessage: null,
       onclose: null,
       onerror: null,
+      _rxChunks: null,
       addEventListener: function (ev, fn) { if (listeners[ev]) listeners[ev].push(fn) },
       removeEventListener: function (ev, fn) {
         if (!listeners[ev]) return
         listeners[ev] = listeners[ev].filter(function (f) { return f !== fn })
       },
       send: function (data) {
-        if (wsObj.readyState !== 1 || !dc || dc.readyState !== 'open') throw new Error('WebSocket is not open')
+        if (wsObj.readyState !== WS_OPEN || !dc || dc.readyState !== 'open') throw new Error('WebSocket is not open')
         var isBin = typeof data !== 'string'
         var bytes = isBin
           ? (data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
           : new TextEncoder().encode(String(data))
-        dc.send(JSON.stringify({ t: 'wsFrame', id: id, dataB64: bytesToB64(bytes), binary: isBin }))
+        if (bytes.length <= MAX_CHUNK_BYTES) {
+          dc.send(JSON.stringify({ t: 'wsFrame', id: id, dataB64: bytesToB64(bytes), binary: isBin }))
+          return
+        }
+        var total = Math.ceil(bytes.length / MAX_CHUNK_BYTES)
+        for (var seq = 0, off = 0; off < bytes.length; seq += 1, off += MAX_CHUNK_BYTES) {
+          var slice = bytes.subarray(off, Math.min(bytes.length, off + MAX_CHUNK_BYTES))
+          dc.send(JSON.stringify({ t: 'wsFrameChunk', id: id, seq: seq, total: total, binary: isBin, dataB64: bytesToB64(slice) }))
+        }
       },
       close: function (code, reason) {
-        if (wsObj.readyState >= 2) return
-        wsObj.readyState = 2
+        if (wsObj.readyState >= WS_CLOSING) return
+        wsObj.readyState = WS_CLOSING
         pendingWs.delete(id)
+        wsObj._rxChunks = null
         try { if (dc && dc.readyState === 'open') dc.send(JSON.stringify({ t: 'wsClose', id: id })) } catch (e) {}
         wsObj._closeFromBridge(code || 1000, reason || '')
       },
       _openFromBridge: function () {
-        wsObj.readyState = 1
+        wsObj.readyState = WS_OPEN
         var ev = { type: 'open' }
         if (typeof wsObj.onopen === 'function') wsObj.onopen(ev)
         listeners.open.forEach(function (f) { f(ev) })
       },
       _messageFromBridge: function (bytes, isBin) {
-        var data = isBin ? bytes.buffer : new TextDecoder().decode(bytes)
+        var data = isBin
+          ? (wsObj.binaryType === 'blob' && typeof Blob === 'function' ? new Blob([bytes]) : bytes.slice().buffer)
+          : new TextDecoder().decode(bytes)
         var ev = { type: 'message', data: data }
         if (typeof wsObj.onmessage === 'function') wsObj.onmessage(ev)
         listeners.message.forEach(function (f) { f(ev) })
       },
       _closeFromBridge: function (code, reason) {
-        if (wsObj.readyState === 3) return
-        wsObj.readyState = 3
+        if (wsObj.readyState === WS_CLOSED) return
+        wsObj.readyState = WS_CLOSED
+        wsObj._rxChunks = null
         var ev = { type: 'close', code: code, reason: reason }
         if (typeof wsObj.onclose === 'function') wsObj.onclose(ev)
         listeners.close.forEach(function (f) { f(ev) })
@@ -356,6 +423,10 @@
     }
     return wsObj
   }
+  window.WebSocket.CONNECTING = WS_CONNECTING
+  window.WebSocket.OPEN = WS_OPEN
+  window.WebSocket.CLOSING = WS_CLOSING
+  window.WebSocket.CLOSED = WS_CLOSED
 
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', function () {

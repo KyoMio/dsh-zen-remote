@@ -414,3 +414,257 @@ test('direct-client.js: upgrades fetch/WS to DataChannel, falls back on 1.5s hea
   assert.ok(fakeWindow.__DSH_PWA__.directStats().fallbacks >= 2)
   assert.equal(Date.now, origDateNow)
 })
+
+function buildServerWsFrame(opcode, payload, fin = true) {
+  const b0 = (fin ? 0x80 : 0x00) | (opcode & 0x0f)
+  let hdr
+  if (payload.length < 126) {
+    hdr = Buffer.from([b0, payload.length])
+  } else if (payload.length < 65536) {
+    hdr = Buffer.allocUnsafe(4)
+    hdr[0] = b0
+    hdr[1] = 126
+    hdr.writeUInt16BE(payload.length, 2)
+  } else {
+    hdr = Buffer.allocUnsafe(10)
+    hdr[0] = b0
+    hdr[1] = 127
+    hdr.writeBigUInt64BE(BigInt(payload.length), 2)
+  }
+  return Buffer.concat([hdr, payload])
+}
+
+function readMaskedClientWsFrames(buf) {
+  const frames = []
+  let pos = 0
+  while (pos + 2 <= buf.length) {
+    const b0 = buf[pos]
+    const b1 = buf[pos + 1]
+    const fin = (b0 & 0x80) !== 0
+    const opcode = b0 & 0x0f
+    const masked = (b1 & 0x80) !== 0
+    let len = b1 & 0x7f
+    let off = pos + 2
+    if (len === 126) {
+      if (off + 2 > buf.length) break
+      len = buf.readUInt16BE(off)
+      off += 2
+    } else if (len === 127) {
+      if (off + 8 > buf.length) break
+      len = Number(buf.readBigUInt64BE(off))
+      off += 8
+    }
+    if (masked) {
+      if (off + 4 > buf.length) break
+      off += 4
+    }
+    if (off + len > buf.length) break
+    let data = buf.subarray(off, off + len)
+    if (masked) {
+      const mask = buf.subarray(off - 4, off)
+      const out = Buffer.allocUnsafe(len)
+      for (let i = 0; i < len; i++) out[i] = data[i] ^ mask[i % 4]
+      data = out
+    }
+    frames.push({ fin, opcode, data })
+    pos = off + len
+  }
+  return { frames, rest: buf.subarray(pos) }
+}
+
+test('HostedDirectBridge + direct-client.js: chunking 1.4MB WS frames, RFC 6455 fragments, large HTTP/WS uploads, and watchdog liveness', async () => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  const ndc = await import('node-datachannel')
+
+  const upstreamPort = await freePort()
+  const hugeReply = JSON.stringify({ type: 'opened', cursor: 999, blob: 'H'.repeat(1_400_000) })
+  const hugeClientWs = JSON.stringify({ type: 'uplink', pad: 'U'.repeat(90_000) })
+  const hugeHttpBody = JSON.stringify({ upload: 'P'.repeat(90_000) })
+  let pingPongSeen = false
+  let bigClientWsSeen = null
+  let bigHttpPostSeen = null
+
+  const upstream = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      if (req.url === '/api/big-post') {
+        bigHttpPostSeen = Buffer.concat(chunks).toString('utf8')
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, len: chunks.reduce((n, b) => n + b.length, 0) }))
+    })
+  })
+  upstream.on('upgrade', (req, socket) => {
+    socket.on('error', () => {})
+    const accept = crypto.createHash('sha1').update(String(req.headers['sec-websocket-key']) + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+
+    // Send 1.4MB fragmented WS frame with an interleaved Ping frame.
+    const raw = Buffer.from(hugeReply, 'utf8')
+    const split = 700_000
+    socket.write(buildServerWsFrame(0x1, raw.subarray(0, split), false))
+    socket.write(buildServerWsFrame(0x9, Buffer.from('hb'), true))
+    socket.write(buildServerWsFrame(0x0, raw.subarray(split), true))
+
+    let buf = Buffer.alloc(0)
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk])
+      const parsed = readMaskedClientWsFrames(buf)
+      buf = parsed.rest
+      for (const f of parsed.frames) {
+        if (f.opcode === 0x0a && f.data.toString('utf8') === 'hb') pingPongSeen = true
+        else if (f.opcode === 0x1) bigClientWsSeen = f.data.toString('utf8')
+      }
+    })
+  })
+  await new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r))
+
+  const bridge = new HostedDirectBridge({ getTargetPort: () => upstreamPort })
+  const clientPc = new ndc.PeerConnection('mobile-chunk-test', { iceServers: [] })
+  const clientCands = []
+  let offerSdp = null
+  let realDc = null
+  let maxDcWireBytes = 0
+  let dcMessagesToVm = null
+
+  clientPc.onLocalCandidate((cand, mid) => clientCands.push({ candidate: cand, sdpMid: mid }))
+  clientPc.onLocalDescription((sdp) => { offerSdp = sdp })
+  realDc = clientPc.createDataChannel('dsh-direct')
+  const dcOpen = new Promise((r) => realDc.onOpen(r))
+  realDc.onMessage((raw) => {
+    const s = String(raw)
+    assert.ok(Buffer.byteLength(s) < 65536, `DataChannel wire message exceeded 64KiB: ${Buffer.byteLength(s)}`)
+    maxDcWireBytes = Math.max(maxDcWireBytes, Buffer.byteLength(s))
+    dcMessagesToVm?.({ data: s })
+  })
+
+  for (let i = 0; i < 30 && (!offerSdp || clientCands.length === 0); i++) {
+    await new Promise((r) => setTimeout(r, 30))
+  }
+  assert.ok(offerSdp)
+
+  try {
+    const sigRes = await bridge.handleSignal({ deviceId: 'dev-chunk-1', offerSdp, candidates: clientCands, stunServers: [] })
+    assert.equal(sigRes.ok, true)
+    clientPc.setRemoteDescription(sigRes.answerSdp, sigRes.answerType || 'answer')
+    for (const c of sigRes.candidates) clientPc.addRemoteCandidate(c.candidate, c.mid || '0')
+    await dcOpen
+
+    // Bridge direct-client.js inside VM onto the real node-datachannel DataChannel.
+    let fakeNow = 5000
+    let intervalId = 0
+    const intervals = new Map()
+    const fakeDate = class extends Date { static now() { return fakeNow } }
+
+    class RealDcAdapter {
+      constructor() { this.readyState = 'connecting' }
+      send(raw) {
+        assert.ok(Buffer.byteLength(raw) < 65536, `Outbound DataChannel message exceeded 64KiB: ${Buffer.byteLength(raw)}`)
+        maxDcWireBytes = Math.max(maxDcWireBytes, Buffer.byteLength(raw))
+        realDc.sendMessage(raw)
+      }
+      close() { this.readyState = 'closed'; try { realDc.close() } catch {} }
+    }
+    let dcAdapter = null
+    class RealPcAdapter {
+      constructor() {
+        this.iceConnectionState = 'connected'
+        this.iceGatheringState = 'complete'
+        this.localDescription = { sdp: 'v=0', type: 'offer' }
+      }
+      createDataChannel() { dcAdapter = new RealDcAdapter(); return dcAdapter }
+      createOffer() { return Promise.resolve({ sdp: 'v=0', type: 'offer' }) }
+      setLocalDescription() { return Promise.resolve() }
+      setRemoteDescription() {
+        dcAdapter.readyState = 'open'
+        dcMessagesToVm = (ev) => dcAdapter.onmessage?.(ev)
+        dcAdapter.onopen?.()
+        return Promise.resolve()
+      }
+      addIceCandidate() { return Promise.resolve() }
+      close() { this.iceConnectionState = 'closed' }
+    }
+
+    const fakeWindow = {
+      location: { origin: 'https://pwa.test', host: 'pwa.test', protocol: 'https:' },
+      __DSH_PWA__: { hosted: { routeId: 'chunk1', stunServers: [] } },
+      RTCPeerConnection: RealPcAdapter,
+      WebSocket: function FakeNativeWs(url) { this.url = url; this.native = true },
+      fetch: async (url) => {
+        if (String(url).includes('/pwa/direct/signal')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's-real', answerSdp: 'v=0', answerType: 'answer', candidates: [] }) }
+        }
+        throw new Error('Unexpected Road B fallback')
+      }
+    }
+
+    const ctx = vm.createContext({
+      window: fakeWindow,
+      document: { visibilityState: 'visible', addEventListener: () => {} },
+      RTCPeerConnection: RealPcAdapter,
+      Headers: globalThis.Headers,
+      ReadableStream: globalThis.ReadableStream,
+      Response: globalThis.Response,
+      Blob: globalThis.Blob,
+      URL,
+      TextEncoder,
+      TextDecoder,
+      Uint8Array,
+      ArrayBuffer,
+      Map,
+      Date: fakeDate,
+      atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+      btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+      setInterval: (fn, ms) => { const id = ++intervalId; intervals.set(id, { fn, ms }); return id },
+      clearInterval: (id) => intervals.delete(id),
+      setTimeout: globalThis.setTimeout,
+      clearTimeout: globalThis.clearTimeout
+    })
+    vm.runInContext(DIRECT_CLIENT_JS, ctx)
+    for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r))
+    assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+    assert.equal(fakeWindow.WebSocket.OPEN, 1)
+
+    // Watchdog refresh check: advance time past 1500ms while chunks arrive (without pong).
+    dcAdapter.onmessage?.({ data: JSON.stringify({ t: 'wsFrameChunk', id: 'no-such-ws', seq: 0, total: 1, binary: false, dataB64: '' }) })
+    fakeNow += 900
+    dcAdapter.onmessage?.({ data: JSON.stringify({ t: 'resChunk', id: 'no-such-req', dataB64: '' }) })
+    fakeNow += 900
+    for (const it of [...intervals.values()]) it.fn()
+    assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct', 'incoming DataChannel frames should keep watchdog alive')
+
+    // Open WebSocket over DirectAwareWebSocket -> receive 1.4MB fragmented reply + send 90KB uplink frame.
+    const ws = new fakeWindow.WebSocket('wss://pwa.test/api/remote.mux')
+    assert.equal(ws.OPEN, 1)
+    let gotHuge = null
+    await new Promise((resolve, reject) => {
+      const to = setTimeout(() => reject(new Error('timeout waiting for 1.4MB WS reply')), 8000)
+      ws.onopen = () => ws.send(hugeClientWs)
+      ws.onmessage = (ev) => { gotHuge = ev.data; clearTimeout(to); resolve() }
+      ws.onclose = (ev) => { clearTimeout(to); reject(new Error('ws closed prematurely: ' + ev.code + ' ' + ev.reason)) }
+    })
+    assert.equal(gotHuge, hugeReply)
+    assert.ok(maxDcWireBytes < 65536)
+
+    // Large >90KB HTTP POST upload via reqStart/reqChunk/reqEnd.
+    const postRes = await fakeWindow.fetch('/api/big-post', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: hugeHttpBody })
+    const postJson = await postRes.json()
+    assert.equal(postJson.ok, true)
+    assert.equal(postJson.len, Buffer.byteLength(hugeHttpBody))
+
+    for (let i = 0; i < 30 && (!pingPongSeen || !bigClientWsSeen || !bigHttpPostSeen); i++) {
+      await new Promise((r) => setTimeout(r, 40))
+    }
+    assert.equal(pingPongSeen, true)
+    assert.equal(bigClientWsSeen, hugeClientWs)
+    assert.equal(bigHttpPostSeen, hugeHttpBody)
+    ws.close()
+  } finally {
+    try { realDc.close() } catch {}
+    try { clientPc.close() } catch {}
+    bridge.close()
+    upstream.close()
+    try { (ndc.cleanup || ndc.default?.cleanup)?.() } catch {}
+  }
+})

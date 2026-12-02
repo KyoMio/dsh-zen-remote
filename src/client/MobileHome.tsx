@@ -190,7 +190,20 @@ function usePhone(): boolean {
  * that justifies a MutationObserver.
  */
 function useSiteIconHref(): string | undefined {
-  const [href] = useState(() => document.querySelector<HTMLLinkElement>('link[rel~="icon"]')?.href)
+  const [href] = useState(() => {
+    const raw = document.querySelector<HTMLLinkElement>('link[rel~="icon"]')?.href
+    if (raw === undefined) return undefined
+    try {
+      const parsed = new URL(raw, window.location.origin)
+      if (parsed.pathname === '/pwa/icons/icon.svg') {
+        parsed.pathname = '/pwa/icons/badge.svg'
+        return parsed.href
+      }
+    } catch {
+      return raw
+    }
+    return raw
+  })
   return href
 }
 
