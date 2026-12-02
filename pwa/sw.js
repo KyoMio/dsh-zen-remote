@@ -149,7 +149,7 @@ self.addEventListener('fetch', (event) => {
   }
 
   if (req.method === 'GET' && PWA_SWR_PATHS.has(url.pathname)) {
-    event.respondWith(staleWhileRevalidate(req, SHELL_CACHE, event))
+    event.respondWith(staleWhileRevalidate(req, SHELL_CACHE, event, (res) => swrPayloadOk(url, res)))
     return
   }
 
@@ -176,11 +176,20 @@ function isEndlessResponse(res) {
     ct.indexOf('multipart/') === 0
 }
 
-async function staleWhileRevalidate(req, cacheName, event) {
+function swrPayloadOk(url, res) {
+  const ct = responseContentType(res).toLowerCase()
+  if (ct === '') return true
+  if (ct.indexOf('text/html') !== -1) return false
+  if (/\.css$/.test(url.pathname)) return ct.indexOf('text/css') === 0
+  if (/\.(?:m?js)$/.test(url.pathname)) return ct.indexOf('javascript') !== -1 || ct.indexOf('ecmascript') !== -1
+  return true
+}
+
+async function staleWhileRevalidate(req, cacheName, event, accept) {
   const cache = await caches.open(cacheName)
   const cached = await cache.match(req)
   const net = fetch(req).then((res) => {
-    if (res && res.ok && !isEndlessResponse(res)) {
+    if (res && res.ok && !isEndlessResponse(res) && (!accept || accept(res))) {
       cache.put(req, typeof res.clone === 'function' ? res.clone() : res).catch(() => {})
     }
     return res
@@ -375,6 +384,7 @@ async function notifyAuthLost() {
   try {
     const cache = await caches.open(NAV_CACHE)
     if (typeof cache.delete === 'function') await cache.delete(APP_SHELL_KEY)
+    if (typeof caches.delete === 'function') await caches.delete(RUNTIME_CACHE)
   } catch (e) {}
   try {
     if (self.clients && typeof self.clients.matchAll === 'function') {
@@ -421,7 +431,10 @@ async function handleAppShellNavigation(req, url, event) {
     const cache = await caches.open(NAV_CACHE)
     const cached = await cache.match(APP_SHELL_KEY)
     if (cached) {
-      const bg = revalidateAppShell()
+      const hasHandoffToken = url.pathname === '/lan-gate/pwa-handoff' && url.searchParams && url.searchParams.has('t')
+      const bg = hasHandoffToken
+        ? fetch(req).catch(() => null).then(() => revalidateAppShell())
+        : revalidateAppShell()
       if (event && typeof event.waitUntil === 'function') event.waitUntil(bg)
       return cached
     }

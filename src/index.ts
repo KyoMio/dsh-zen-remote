@@ -88,9 +88,8 @@ import type { WizardHandlerOptions } from './wizard/routes.js'
 import { createCaddyManager } from './wizard/caddy-process.js'
 import type { SubprocessServiceLike } from './wizard/caddy-process.js'
 import { cfTokenConfigured, deleteCfTokenFile, readCfTokenFile, writeCfTokenFile } from './wizard/token-store.js'
-import { createCloudflaredManager, tunnelTokenConfigured } from './wizard/cloudflared.js'
+import { createCloudflaredManager, readTunnelTokenFile, tunnelTokenConfigured, writeTunnelTokenFile } from './wizard/cloudflared.js'
 import { checkDomainOnCloudflare as runTunnelCheck, setupTunnel } from './wizard/tunnel-orchestrator.js'
-import { writeTunnelTokenFile } from './wizard/cloudflared.js'
 import { detectForwardedSource, parseProxyList } from './wizard/source-detect.js'
 import { createVerificationManager } from './wizard/verify.js'
 import type { BridgeDeclaration, BridgeRegistry, BridgeStatus, ServerPluginEntry, ZenRemoteService } from './plugin-bridge.js'
@@ -890,6 +889,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   let servingHostedGatewayPort: (() => number | null) | undefined
   let servingHostedGrantRedeemer: ((grant: string, routeId?: string) => Promise<Record<string, unknown>>) | undefined
   let servingHostedDirectSignal: ((body: HostedDirectSignalRequest) => Promise<HostedDirectSignalResponse>) | undefined
+  let servingHostedDirectRevoke: ((deviceId?: string) => void) | undefined
+  let servingHostedVapidSubject: (() => string | undefined) | undefined
   let servingWebServerPort: number | undefined
   let gatewayControl: { ensureStarted(opts?: { hosted?: boolean }): void; stop(): void; isRunning(): boolean } | undefined
   const hasExplicitLocalIngress = (values: { ingressMode: string; host: string; ingressPublicUrl: string }): boolean =>
@@ -951,10 +952,13 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       } catch { /* runtime port file optional; fall back to configured port */ }
       return fallbackPort
     }
-    const gatewayEvent = (event: 'spawn' | 'exit', detail: Record<string, unknown>): void => {
+    const gatewayEvent = (event: 'spawn' | 'exit' | 'crash-loop', detail: Record<string, unknown>): void => {
       try {
         if (event === 'spawn') ring.push('info', 'gateway spawned (port=%s)', String(detail.port ?? '?'))
-        else {
+        else if (event === 'crash-loop') {
+          liveGatewayPort = undefined
+          ring.push('warn', 'gateway crash loop circuit open (crashes=%s)', String(detail.crashes ?? '?'))
+        } else {
           liveGatewayPort = undefined
           ring.push('warn', 'gateway exited (code=%s signal=%s error=%s)', String(detail.code ?? '—'), String(detail.signal ?? '—'), String(detail.error ?? '—'))
         }
@@ -976,6 +980,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       enumerable: false,
     })
     Object.defineProperty(gatewayConfig, 'gatewayEvent', { value: gatewayEvent, enumerable: false })
+    Object.defineProperty(gatewayConfig, 'supervise', { value: true, enumerable: false })
+    Object.defineProperty(gatewayConfig, 'getHostedVapidSubject', {
+      value: () => servingHostedVapidSubject?.(),
+      enumerable: false,
+    })
     Object.defineProperty(gatewayConfig, 'onGatewayPort', {
       value: (p: unknown) => {
         if (typeof p === 'number' && Number.isInteger(p) && p >= 1 && p <= 65535) liveGatewayPort = p
@@ -1163,8 +1172,22 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // options simply degrade to their 501 placeholders there.
     const getConfig = (): ReturnType<typeof resolveConfig> => resolveConfig(config, readFileConfig(), process.env)
     const subprocessService = reflectNow()?.get('subprocess') as SubprocessServiceLike | undefined
-    const caddyManager = subprocessService === undefined ? undefined : createCaddyManager({ subprocess: subprocessService, dshHome: home })
-    const cloudflaredManager = subprocessService === undefined ? undefined : createCloudflaredManager({ subprocess: subprocessService, dshHome: home })
+    const caddyManager = subprocessService === undefined
+      ? undefined
+      : createCaddyManager({
+          subprocess: subprocessService,
+          dshHome: home,
+          autoRestart: true,
+          onCrashLoop: (detail) => ring.push('warn', 'caddy crash loop: %s', detail),
+        })
+    const cloudflaredManager = subprocessService === undefined
+      ? undefined
+      : createCloudflaredManager({
+          subprocess: subprocessService,
+          dshHome: home,
+          autoRestart: true,
+          onCrashLoop: (detail) => ring.push('warn', 'cloudflared crash loop: %s', detail),
+        })
     for (const child of [caddyManager, cloudflaredManager]) {
       if (child !== undefined) cliManagedChildren.push(child)
     }
@@ -1432,7 +1455,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
                   return
                 }
                 const subPath = String(req.url || '').split('?')[0]
-                if (subPath === '/_dsh/zen-remote/hosted/redeem-grant' || subPath === '/_dsh/zen-remote/hosted/direct-signal') {
+                if (
+                  subPath === '/_dsh/zen-remote/hosted/redeem-grant'
+                  || subPath === '/_dsh/zen-remote/hosted/direct-signal'
+                  || subPath === '/_dsh/zen-remote/hosted/direct-revoke'
+                ) {
                   if (req.method !== 'POST') {
                     responseJson(res, 405, { ok: false, reason: 'post-only' })
                     return
@@ -1447,6 +1474,12 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
                   }
                   let body: Record<string, unknown> = {}
                   try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown> } catch {}
+                  if (subPath === '/_dsh/zen-remote/hosted/direct-revoke') {
+                    const deviceId = typeof body.deviceId === 'string' && body.deviceId !== '' ? body.deviceId : undefined
+                    servingHostedDirectRevoke?.(deviceId)
+                    responseJson(res, 200, { ok: true })
+                    return
+                  }
                   if (subPath === '/_dsh/zen-remote/hosted/direct-signal') {
                     if (servingHostedDirectSignal === undefined) {
                       responseJson(res, 503, { ok: false, reason: 'direct-unavailable' })
@@ -1507,10 +1540,34 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           path: WIZARD_ROUTE_PREFIX,
           handler: createWizardHandler(wizardOptionsFor(admit)),
         })
+        let cancelled = false
+        const restoreTimer = setTimeout(() => {
+          if (cancelled) return
+          const snap = getConfig().values
+          if (snap.ingressMode === 'cloudflared' && cloudflaredManager !== undefined && !cloudflaredManager.isRunning() && tunnelTokenConfigured(home)) {
+            const token = readTunnelTokenFile(home)
+            if (token !== undefined) void cloudflaredManager.start({ tunnelToken: token }).catch(() => {})
+          } else if (snap.ingressMode === 'caddy' && caddyManager !== undefined && !caddyManager.isRunning() && cfTokenConfigured(home)) {
+            const token = readCfTokenFile(home)
+            if (token !== undefined && snap.ingressPublicUrl !== '') {
+              try {
+                const parsed = new URL(snap.ingressPublicUrl)
+                if (parsed.protocol === 'https:' && parsed.hostname) {
+                  const httpsPort = parsed.port ? Number(parsed.port) : 443
+                  const gatewayPort = resolveLiveGatewayPort(snap.port)
+                  void caddyManager.start({ domain: parsed.hostname, httpsPort, gatewayPort, cfToken: token }).catch(() => {})
+                }
+              } catch { /* ignore malformed public url */ }
+            }
+          }
+        }, 500)
+        restoreTimer.unref?.()
         // H1: the row's disposal must not orphan the managed children — the
         // Caddy/cloudflared processes die WITH the row that spawned them,
         // before the route registration unregisters.
         return () => {
+          cancelled = true
+          clearTimeout(restoreTimer)
           caddyManager?.stop()
           cloudflaredManager?.stop()
           unregister()
@@ -1874,6 +1931,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
               hostedSplice?.reset()
               return
             }
+            hostedSplice?.reset()
             gatewayControl?.ensureStarted({ hosted: true })
             hostedManager?.start()
             void hostedManager?.syncOnce().catch(() => {})
@@ -1910,6 +1968,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             })
             servingHostedGrantRedeemer = (grant, routeId) => hostedManager!.redeemGrant(grant, routeId)
             servingHostedDirectSignal = (body) => hostedDirectBridge!.handleSignal(body)
+            servingHostedDirectRevoke = (deviceId) => {
+              if (deviceId) hostedDirectBridge?.revokeDevice(deviceId)
+              else hostedDirectBridge?.revokeAllDevices()
+            }
+            servingHostedVapidSubject = () => hostedManager?.assignment?.vapidSubject
             return engine
           } catch (error) {
             peerIdentityError = 'state-file-unreadable'
@@ -2435,6 +2498,17 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       onCurrentSession,
       getLogSnapshot: () => ring.snapshot(),
       ...(servingGatewaySummary === undefined ? {} : { getGatewaySummary: servingGatewaySummary }),
+      ...(hostedManager === undefined && hostedDirectBridge === undefined && hostedSplice === undefined ? {} : {
+        getHostedDiagnostics: () => ({
+          enabled: hostedManager?.assignment?.enabled === true,
+          ready: hostedManager?.assignment?.ready === true,
+          routeId: hostedManager?.assignment?.routeId ?? null,
+          homeRelayId: hostedManager?.assignment?.homeRelayId ?? null,
+          edgeGeneration: hostedManager?.assignment?.generation ?? null,
+          ...(hostedSplice === undefined ? {} : { spliceStreams: hostedSplice.activeStreams }),
+          ...(hostedDirectBridge === undefined ? {} : { directBridge: hostedDirectBridge.stats() }),
+        }),
+      }),
       getProfileName: profileName,
       getPluginVersion: () => pluginVersion,
       lang: resolveActiveLang,

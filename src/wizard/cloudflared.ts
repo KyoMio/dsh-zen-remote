@@ -17,7 +17,7 @@
  * ctx.effect so the row's disposal kills cloudflared too.
  */
 
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ensureBinary, BinaryDownloadError, type DownloadProgress } from './binary-io.js'
 import { ingressDir, type BinaryPlatform } from './binary.js'
@@ -48,10 +48,12 @@ export function writeTunnelTokenFile(dshHome: string, token: string): string {
   try {
     mkdirSync(ingressDir(dshHome), { recursive: true })
     writeFileSync(partPath, token, { mode: 0o600 })
+    try { chmodSync(partPath, 0o600) } catch {}
     try {
       renameSync(partPath, finalPath)
     } catch {
       writeFileSync(finalPath, token, { mode: 0o600 })
+      try { chmodSync(finalPath, 0o600) } catch {}
       rmSync(partPath, { force: true })
     }
   } catch (error) {
@@ -61,6 +63,15 @@ export function writeTunnelTokenFile(dshHome: string, token: string): string {
   return finalPath
 }
 
+export function readTunnelTokenFile(dshHome: string): string | undefined {
+  try {
+    const token = readFileSync(tunnelTokenPath(dshHome), 'utf8')
+    return token.trim() === '' ? undefined : token
+  } catch {
+    return undefined
+  }
+}
+
 export interface CloudflaredManagerOptions {
   subprocess: SubprocessServiceLike
   dshHome: string
@@ -68,6 +79,8 @@ export interface CloudflaredManagerOptions {
   platform?: BinaryPlatform
   onProgress?: DownloadProgress
   maxLogBytes?: number
+  autoRestart?: boolean
+  onCrashLoop?: (detail: string) => void
 }
 
 export type CloudflaredStartResult =
@@ -91,6 +104,17 @@ export function createCloudflaredManager(options: CloudflaredManagerOptions): Cl
   const maxLogBytes = options.maxLogBytes ?? 64 * 1024
   let handle: SubprocessHandleLike | null = null
   let startedOnce = false
+  let lastInput: { tunnelToken: unknown } | undefined
+  let stopped = false
+  let restartTimer: ReturnType<typeof setTimeout> | null = null
+  let crashTimes: number[] = []
+  let consecutiveCrashes = 0
+
+  const clearRestartTimer = (): void => {
+    if (restartTimer === null) return
+    clearTimeout(restartTimer)
+    restartTimer = null
+  }
 
   const childEnv = (): NodeJS.ProcessEnv => {
     const env: NodeJS.ProcessEnv = {}
@@ -121,11 +145,15 @@ export function createCloudflaredManager(options: CloudflaredManagerOptions): Cl
     if (handle === child) handle = null
   }
 
-  return {
+  let selfManager: CloudflaredManager
+  return selfManager = {
     async start(input) {
+      stopped = false
+      clearRestartTimer()
       if (handle !== null) return { ok: false, error: 'already-running' }
       const tunnelToken = typeof input.tunnelToken === 'string' && input.tunnelToken.trim() !== '' ? input.tunnelToken : undefined
       if (tunnelToken === undefined) return { ok: false, error: 'missing-token' }
+      lastInput = { tunnelToken }
 
       let binaryPath: string
       try {
@@ -152,7 +180,31 @@ export function createCloudflaredManager(options: CloudflaredManagerOptions): Cl
         const child = spawnChild([binaryPath, 'tunnel', 'run', '--token-file', tokenFile])
         handle = child
         startedOnce = true
-        void child.done.then(() => clearSlot(child)).catch(() => clearSlot(child))
+        const spawnedAt = Date.now()
+        const onExit = () => {
+          const unexpected = !stopped && handle === child
+          clearSlot(child)
+          if (!unexpected || options.autoRestart !== true || lastInput === undefined) return
+          const now = Date.now()
+          if (now - spawnedAt >= 30_000) consecutiveCrashes = 0
+          consecutiveCrashes += 1
+          crashTimes = crashTimes.filter((t) => now - t < 60_000)
+          crashTimes.push(now)
+          if (crashTimes.length >= 5) {
+            options.onCrashLoop?.(`${crashTimes.length} exits in 60s`)
+            return
+          }
+          const delays = [1000, 2000, 4000, 8000, 15000]
+          const delayMs = delays[Math.min(consecutiveCrashes - 1, delays.length - 1)]!
+          clearRestartTimer()
+          const savedInput = lastInput
+          restartTimer = setTimeout(() => {
+            restartTimer = null
+            if (!stopped) void selfManager.start(savedInput).catch(() => {})
+          }, delayMs)
+          restartTimer.unref?.()
+        }
+        void child.done.then(onExit).catch(onExit)
         return { ok: true, binaryPath, tokenFile, alreadyRunning: false }
       } catch (error) {
         handle = null
@@ -161,6 +213,9 @@ export function createCloudflaredManager(options: CloudflaredManagerOptions): Cl
     },
 
     stop() {
+      stopped = true
+      clearRestartTimer()
+      consecutiveCrashes = 0
       if (handle === null) return
       const child = handle
       handle = null

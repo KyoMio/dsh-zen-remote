@@ -54,6 +54,8 @@ export interface CaddyManagerOptions {
   platform?: BinaryPlatform
   onProgress?: DownloadProgress
   maxLogBytes?: number
+  autoRestart?: boolean
+  onCrashLoop?: (detail: string) => void
 }
 
 export type CaddyStartResult =
@@ -79,6 +81,17 @@ export function createCaddyManager(options: CaddyManagerOptions): CaddyManager {
   let handle: SubprocessHandleLike | null = null
   let caddyfileArg: string | undefined
   let startedOnce = false
+  let lastInput: (Omit<CaddyfileInput, 'storageDir'> & { cfToken: unknown }) | undefined
+  let stopped = false
+  let restartTimer: ReturnType<typeof setTimeout> | null = null
+  let crashTimes: number[] = []
+  let consecutiveCrashes = 0
+
+  const clearRestartTimer = (): void => {
+    if (restartTimer === null) return
+    clearTimeout(restartTimer)
+    restartTimer = null
+  }
 
   // GW-fix-2/L3: a WHITELIST, not the host's full environment — the host
   // process carries the relay secret and DSH's own credentials in env, and
@@ -113,13 +126,17 @@ export function createCaddyManager(options: CaddyManagerOptions): CaddyManager {
       graceMs: 3000,
     })
 
-  return {
+  let selfManager: CaddyManager
+  return selfManager = {
     async start(input) {
+      stopped = false
+      clearRestartTimer()
       if (handle !== null) return { ok: false, error: 'already-running' }
       const cfToken = typeof input.cfToken === 'string' && input.cfToken.trim() !== '' ? input.cfToken : undefined
       if (cfToken === undefined) return { ok: false, error: 'missing-token' }
       const generated = generateCaddyfile({ ...input, storageDir: caddyDataDir(dshHome) })
       if (!generated.ok) return { ok: false, error: 'bad-config', detail: generated.error }
+      lastInput = { ...input, cfToken }
 
       let binaryPath: string
       try {
@@ -158,17 +175,34 @@ export function createCaddyManager(options: CaddyManagerOptions): CaddyManager {
         handle = child
         caddyfileArg = finalPath
         startedOnce = true
-        void child.done.then(() => {
+        const spawnedAt = Date.now()
+        const onExit = () => {
+          const unexpected = !stopped && handle === child
           if (handle === child) {
             handle = null
             caddyfileArg = undefined
           }
-        }).catch(() => {
-          if (handle === child) {
-            handle = null
-            caddyfileArg = undefined
+          if (!unexpected || options.autoRestart !== true || lastInput === undefined) return
+          const now = Date.now()
+          if (now - spawnedAt >= 30_000) consecutiveCrashes = 0
+          consecutiveCrashes += 1
+          crashTimes = crashTimes.filter((t) => now - t < 60_000)
+          crashTimes.push(now)
+          if (crashTimes.length >= 5) {
+            options.onCrashLoop?.(`${crashTimes.length} exits in 60s`)
+            return
           }
-        })
+          const delays = [1000, 2000, 4000, 8000, 15000]
+          const delayMs = delays[Math.min(consecutiveCrashes - 1, delays.length - 1)]!
+          clearRestartTimer()
+          const savedInput = lastInput
+          restartTimer = setTimeout(() => {
+            restartTimer = null
+            if (!stopped) void selfManager.start(savedInput).catch(() => {})
+          }, delayMs)
+          restartTimer.unref?.()
+        }
+        void child.done.then(onExit).catch(onExit)
         return { ok: true, binaryPath, caddyfile: finalPath, alreadyRunning: false }
       } catch (error) {
         handle = null
@@ -178,6 +212,9 @@ export function createCaddyManager(options: CaddyManagerOptions): CaddyManager {
     },
 
     stop() {
+      stopped = true
+      clearRestartTimer()
+      consecutiveCrashes = 0
       if (handle === null) return
       const child = handle
       handle = null

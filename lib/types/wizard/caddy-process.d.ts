@@ -52,6 +52,8 @@ export interface CaddyManagerOptions {
     platform?: BinaryPlatform;
     onProgress?: DownloadProgress;
     maxLogBytes?: number;
+    autoRestart?: boolean;
+    onCrashLoop?: (detail: string) => void;
 }
 export type CaddyStartResult = {
     ok: true;

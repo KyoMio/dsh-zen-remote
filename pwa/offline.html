@@ -68,7 +68,18 @@
     document.title = pair[0] + ' · Zen Remote'
     document.querySelector('h1').textContent = pair[0]
     document.querySelector('p').innerHTML = pair[1]
-    setInterval(() => location.reload(), 5000)
+    var attempt = 0
+    try {
+      attempt = Math.min(3, Math.max(0, Number(sessionStorage.getItem('dsh_offline_retry') || 0) | 0))
+      sessionStorage.setItem('dsh_offline_retry', String(Math.min(3, attempt + 1)))
+    } catch (e) {}
+    var baseDelay = Math.min(30000, 5000 * Math.pow(2, attempt))
+    var delay = Math.round(baseDelay * (0.8 + Math.random() * 0.4))
+    if (typeof setTimeout === 'function') {
+      setTimeout(function () { location.reload() }, delay)
+    } else {
+      setInterval(function () { location.reload() }, delay)
+    }
   </script>
 </body>
 </html>

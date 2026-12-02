@@ -77,6 +77,7 @@ export class HostedPwaManager {
   #lastAssignment: HostedAssignment | null = null
   #lastCertId: string | null = null
   #lastAriId: string | null = null
+  #lastEdgeGeneration: number | undefined = undefined
 
   constructor(private readonly opts: HostedPwaManagerOptions) {}
 
@@ -85,6 +86,7 @@ export class HostedPwaManager {
   }
 
   start(): void {
+    this.#stopped = false
     if (this.#timer !== null) return
     const interval = Math.max(5000, this.opts.syncIntervalMs ?? DEFAULT_SYNC_INTERVAL_MS)
     this.#timer = setInterval(() => {
@@ -145,15 +147,27 @@ export class HostedPwaManager {
         return assignment
       }
 
-      if (ctx.relayId !== null && ctx.relayId !== assignment.homeRelayId) {
+      const nowMs = (this.opts.now ?? Date.now)()
+      const leaseNearExpiry = typeof assignment.leaseUntil === 'number'
+        && assignment.leaseUntil > 0
+        && nowMs >= assignment.leaseUntil - 5 * 60_000
+      const edgeGenerationChanged = typeof ctx.generation === 'number'
+        && this.#lastEdgeGeneration !== undefined
+        && ctx.generation !== this.#lastEdgeGeneration
+      if (ctx.relayId !== null && (ctx.relayId !== assignment.homeRelayId || edgeGenerationChanged || leaseNearExpiry)) {
         const leasePath = `/api/v1/hosted-pwa/routes/${encodeURIComponent(assignment.routeId)}/leases`
         await this.#peerRequest(ctx.gatewayOrigin, ctx.networkId, 'POST', leasePath, {
           homeRelayId: ctx.relayId,
           ...(typeof ctx.generation === 'number' ? { generation: ctx.generation } : {}),
         })
       }
+      if (typeof ctx.generation === 'number') {
+        this.#lastEdgeGeneration = ctx.generation
+      }
 
       const material = ensureHostedKeyMaterial(this.opts.dshHome)
+      if (this.#lastCertId === null && material.certId !== null) this.#lastCertId = material.certId
+      if (this.#lastAriId === null && material.ariId !== null) this.#lastAriId = material.ariId
       let certPem = material.certPem
       let certFqdnOk = material.fqdn === assignment.fqdn
       let needsOrder = certPem === null || !certFqdnOk
@@ -215,6 +229,7 @@ export class HostedPwaManager {
           fqdn: assignment.fqdn,
           statusUrl: assignment.statusUrl ?? '',
           stunServers: assignment.stunServers ?? [],
+          ...(assignment.vapidSubject ? { vapidSubject: assignment.vapidSubject } : {}),
         })
         await this.#peerRequest(
           ctx.gatewayOrigin,
@@ -307,6 +322,7 @@ export class HostedPwaManager {
     fqdn: string
     statusUrl: string
     stunServers: string[]
+    vapidSubject?: string
   }): Promise<void> {
     let gwPort = this.opts.getLocalGatewayPort()
     if (gwPort === null) {
@@ -321,6 +337,7 @@ export class HostedPwaManager {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(15_000),
     })
     if (!res.ok) {
       throw new Error(`reload-cert failed: HTTP ${res.status}`)
@@ -356,6 +373,7 @@ export class HostedPwaManager {
         ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(15_000),
     })
     if (!res.ok) return null
     const parsed = (await res.json()) as { ok?: boolean; data?: T } & T

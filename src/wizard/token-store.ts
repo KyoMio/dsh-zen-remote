@@ -11,7 +11,7 @@
  * into a response.
  */
 
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ingressDir } from './binary.js'
 
@@ -28,10 +28,12 @@ export function writeCfTokenFile(dshHome: string, token: string): string {
   try {
     mkdirSync(ingressDir(dshHome), { recursive: true })
     writeFileSync(partPath, token, { mode: 0o600 })
+    try { chmodSync(partPath, 0o600) } catch {}
     try {
       renameSync(partPath, finalPath)
     } catch {
       writeFileSync(finalPath, token, { mode: 0o600 })
+      try { chmodSync(finalPath, 0o600) } catch {}
       rmSync(partPath, { force: true })
     }
   } catch (error) {

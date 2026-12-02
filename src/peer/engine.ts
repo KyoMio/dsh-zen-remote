@@ -441,7 +441,17 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let ws: WsClient | null = null
   let wsAttempt = 0
   let wsReconnectTimer: unknown = null
+  let incompatibleRetryTimer: unknown = null
   let wsAuthTimer: unknown = null
+  const goneGraceTimers = new Map<string, unknown>()
+  const clearGoneGrace = (nodeId: string): void => {
+    const key = nodeId.toLowerCase()
+    const timer = goneGraceTimers.get(key)
+    if (timer !== undefined) {
+      clock.clearTimeout(timer)
+      goneGraceTimers.delete(key)
+    }
+  }
   let wsReconnectable = true
   let wsHadOpen = false
   let wsClosedAfterOpen = false
@@ -617,6 +627,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       lastSelfLanKey = cur
       selfLanReanchorEpoch += 1
       if (edgeRelayEnabled && gatewayState === 'authorized') edgeRelay.refresh()
+      if (gatewayState === 'authorized' && !forceRelayFromGateway && cur !== '') {
+        runStunProbeOnce(lastWelcomeStun)
+      }
       return true
     }
     return false
@@ -668,6 +681,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     if (stopped || networkId === null) return
     const nodeId = info.nodeId.toLowerCase()
     if (nodeId === identity.nodeId) return
+    clearGoneGrace(nodeId)
     if (mux === null) return
     const selfLanChanged = syncSelfLanKey()
     const net = readPeerNetwork(stateFile)
@@ -734,7 +748,21 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     const selfLanEpochChanged = !isNewMember && member.reanchoredAtSelfLanEpoch !== selfLanReanchorEpoch
     member.reanchoredAtSelfWsEpoch = selfWsReanchorEpoch
     member.reanchoredAtSelfLanEpoch = selfLanReanchorEpoch
-    const resetMux = continuityChanged || (connSeqChanged && !sameRuntime) || (selfWsEpochChanged && !(selfWsResumed && sameRuntime))
+    const keepAliveWindow = options.punch?.keepAliveMs ?? 5_000
+    const existingPunchState = !forceRelayFromGateway ? punch?.peerState(nodeId) ?? null : null
+    const hasWorkingDirect =
+      member.directActive ||
+      (existingPunchState !== null &&
+        (existingPunchState.state === 'punching' ||
+          (existingPunchState.state === 'direct' &&
+            existingPunchState.recentRxAgeMs !== null &&
+            existingPunchState.recentRxAgeMs <= keepAliveWindow)))
+    const liveDirectAcrossGatewayRestart =
+      previousContinuity !== null && member.continuityId !== null && hasWorkingDirect
+    const resetMux =
+      (continuityChanged && !liveDirectAcrossGatewayRestart) ||
+      (connSeqChanged && !sameRuntime && !liveDirectAcrossGatewayRestart) ||
+      (selfWsEpochChanged && !(selfWsResumed && sameRuntime) && !liveDirectAcrossGatewayRestart)
     const endpointsChanged = oldEndpointSet !== null
       && canonicalEndpoints(member.lastLanEndpoints, member.lastReflexive) !== oldEndpointSet
 
@@ -781,10 +809,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
           (pState.state === 'direct' && pState.recentRxAgeMs !== null && pState.recentRxAgeMs <= keepAliveMs))
       const endpointReplacedOrRemoved = endpointsChanged
         && hasRemovedOrReplacedEndpoint(oldLan, oldReflexive, member.lastLanEndpoints, member.lastReflexive)
-      const shouldReanchor = selfWsEpochChanged
+      const shouldReanchor = (selfWsEpochChanged && !liveDirectAcrossGatewayRestart)
         || selfLanEpochChanged
-        || connSeqChanged
-        || continuityChanged
+        || (connSeqChanged && !liveDirectAcrossGatewayRestart)
+        || (continuityChanged && !liveDirectAcrossGatewayRestart)
         || endpointReplacedOrRemoved
         || (endpointsChanged && pState?.state === 'direct' && !keepDirectOrPunching)
       if (shouldReanchor) {
@@ -922,7 +950,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
 
   const scheduleReconnect = (): void => {
     if (stopped || !wsReconnectable || wsReconnectTimer !== null) return
-    const delay = Math.min(wsBase * 2 ** wsAttempt, wsMax)
+    const baseDelay = Math.min(wsBase * 2 ** wsAttempt, wsMax)
+    const delay = options.clock === undefined
+      ? Math.max(50, Math.round(baseDelay * (0.7 + Math.random() * 0.3)))
+      : baseDelay
     wsAttempt += 1
     wsReconnectTimer = clock.setTimeout(() => {
       wsReconnectTimer = null
@@ -1068,7 +1099,25 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
           })
         }
         for (const existingId of [...members.keys()]) {
-          if (!livePeerIds.has(existingId)) memberGone(existingId)
+          if (livePeerIds.has(existingId)) {
+            clearGoneGrace(existingId)
+            continue
+          }
+          const existing = members.get(existingId)
+          if (existing !== undefined && (existing.directActive || existing.path === 'lan' || existing.path === 'p2p')) {
+            if (!goneGraceTimers.has(existingId)) {
+              const timer = clock.setTimeout(() => {
+                goneGraceTimers.delete(existingId)
+                if (!stopped && gatewayState === 'authorized' && members.has(existingId)) {
+                  memberGone(existingId)
+                }
+              }, 20_000)
+              ;(timer as { unref?: () => void } | undefined)?.unref?.()
+              goneGraceTimers.set(existingId, timer)
+            }
+          } else {
+            memberGone(existingId)
+          }
         }
         refreshMounts()
         if (!forceRelayFromGateway) {
@@ -1121,7 +1170,17 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
           offlinePeerNames.delete(id)
           options.relayPool.unmountVirtual(id)
         }
-        log(`peer engine: gateway version incompatible (${reason}) — stopping reconnect`)
+        log(`peer engine: gateway version incompatible (${reason}) — retrying in 5m`)
+        if (incompatibleRetryTimer !== null) clock.clearTimeout(incompatibleRetryTimer)
+        incompatibleRetryTimer = clock.setTimeout(() => {
+          incompatibleRetryTimer = null
+          if (!stopped && gatewayState === 'incompatible') {
+            wsReconnectable = true
+            gatewayState = 'offline'
+            connectWs()
+          }
+        }, 5 * 60_000)
+        ;(incompatibleRetryTimer as { unref?: () => void } | undefined)?.unref?.()
         try { ws?.close() } catch {}
         return
       }
@@ -1841,6 +1900,12 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       clock.clearTimeout(wsReconnectTimer)
       wsReconnectTimer = null
     }
+    if (incompatibleRetryTimer !== null) {
+      clock.clearTimeout(incompatibleRetryTimer)
+      incompatibleRetryTimer = null
+    }
+    for (const timer of goneGraceTimers.values()) clock.clearTimeout(timer)
+    goneGraceTimers.clear()
     if (pathReportTimer !== null) {
       clock.clearTimeout(pathReportTimer)
       pathReportTimer = null

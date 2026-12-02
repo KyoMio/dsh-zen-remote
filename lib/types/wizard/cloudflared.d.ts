@@ -29,6 +29,7 @@ export declare function tunnelTokenConfigured(dshHome: string): boolean;
  * sibling, then rename over the real path).
  */
 export declare function writeTunnelTokenFile(dshHome: string, token: string): string;
+export declare function readTunnelTokenFile(dshHome: string): string | undefined;
 export interface CloudflaredManagerOptions {
     subprocess: SubprocessServiceLike;
     dshHome: string;
@@ -36,6 +37,8 @@ export interface CloudflaredManagerOptions {
     platform?: BinaryPlatform;
     onProgress?: DownloadProgress;
     maxLogBytes?: number;
+    autoRestart?: boolean;
+    onCrashLoop?: (detail: string) => void;
 }
 export type CloudflaredStartResult = {
     ok: true;

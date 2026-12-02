@@ -34,6 +34,8 @@ export interface DebugReportInput {
      * answered (the assembler only redacts it). */
     statusBody: Record<string, unknown>;
     gatewaySummary?: Record<string, unknown>;
+    peerDiagnostics?: Record<string, unknown>;
+    hostedDiagnostics?: Record<string, unknown>;
     logs: readonly LogRingEntry[];
     home: string;
 }

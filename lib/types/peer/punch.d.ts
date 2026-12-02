@@ -191,8 +191,10 @@ export declare class PeerPunchManager {
     private readonly clock;
     private readonly networkId;
     private readonly identity;
-    private readonly socket;
+    private socket;
     private readonly ownsSocket;
+    private lastSocketRecoverAt;
+    private recoveringSocket;
     private socket6;
     private ownsSocket6;
     private readonly readInterfaces;
@@ -203,6 +205,7 @@ export declare class PeerPunchManager {
     private readonly readyPromise;
     constructor(options: PeerPunchOptions);
     ready(): Promise<void>;
+    private attachPrimarySocket;
     private boundPorts;
     /** This machine's non-loopback IPv4 (and routable IPv6 when bound) addresses
      *  with our bound ports, enumerated LIVE each call (T4). */

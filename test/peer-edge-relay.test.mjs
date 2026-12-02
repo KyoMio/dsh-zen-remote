@@ -67,12 +67,16 @@ test('idle edge discovery backs off and active DATA frames do not trigger fast-p
   await new Promise(setImmediate)
   assert.ok(controls.some(({ type }) => type === 'relay-catalog'))
   const idleProbes = probeCalls
-  t.mock.timers.tick(299_999)
+  // Confirm active DATA frames do not trigger a fast-probe storm (1.5s/3s):
+  t.mock.timers.tick(3_000)
   await new Promise(setImmediate)
   assert.equal(probeCalls, idleProbes)
-  t.mock.timers.tick(1)
-  await new Promise(setImmediate)
-  assert.equal(probeCalls, idleProbes + 2)
+  // Offline backoff remains bounded <= 60s instead of dropping to a 5m cliff:
+  for (let i = 0; i < 70; i += 1) {
+    t.mock.timers.tick(1_000)
+    await new Promise(setImmediate)
+  }
+  assert.ok(probeCalls >= idleProbes + 2, `expected bounded offline probes within 70s (got ${probeCalls} vs idle ${idleProbes})`)
   assert.equal(controls.some(({ purpose }) => purpose === 'send'), true)
 })
 

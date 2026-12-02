@@ -98,6 +98,10 @@ export class HostedSpliceClient {
     return true
   }
 
+  get activeStreams(): number {
+    return this.#streams.size
+  }
+
   reset(): void {
     for (const stream of [...this.#streams.values()]) {
       this.#cleanupStream(stream, true)
@@ -194,7 +198,24 @@ export class HostedSpliceClient {
     }
     this.#streams.set(connHash, stream)
 
+    const connectTimer = setTimeout(() => {
+      if (!stream.connected && !stream.closed) {
+        this.opts.onLog?.(`hosted splice loopback connect timeout (${connHash})`)
+        this.#cleanupStream(stream, true)
+      }
+    }, 10_000)
+    if (typeof connectTimer.unref === 'function') connectTimer.unref()
+    const clearConnectTimer = () => clearTimeout(connectTimer)
+
+    socket.setTimeout(5 * 60_000, () => {
+      if (!stream.closed) {
+        this.opts.onLog?.(`hosted splice loopback idle timeout (${connHash})`)
+        this.#cleanupStream(stream, true)
+      }
+    })
+
     socket.once('connect', () => {
+      clearConnectTimer()
       if (stream.closed) { socket.destroy(); return }
       const sig = createHmac('sha256', secret)
         .update(`${meta.routeId}|${meta.generation}|${meta.clientIp}`)
@@ -228,11 +249,13 @@ export class HostedSpliceClient {
     })
 
     socket.on('error', (err) => {
+      clearConnectTimer()
       this.opts.onLog?.(`hosted splice loopback error (${connHash}): ${err.message}`)
       this.#cleanupStream(stream, true)
     })
 
     socket.on('close', () => {
+      clearConnectTimer()
       this.#cleanupStream(stream, !stream.remoteEnded && !stream.localEnded)
     })
   }

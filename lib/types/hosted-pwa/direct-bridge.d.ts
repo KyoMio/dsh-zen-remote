@@ -47,5 +47,7 @@ export declare class HostedDirectBridge {
     };
     handleSignal(input: HostedDirectSignalRequest): Promise<HostedDirectSignalResponse>;
     close(): void;
+    revokeDevice(deviceId: string): number;
+    revokeAllDevices(): number;
 }
 //# sourceMappingURL=direct-bridge.d.ts.map

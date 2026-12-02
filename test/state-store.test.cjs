@@ -36,7 +36,7 @@ let armedRead = null
 function armChmodFailure(targetPath, error) {
   armedChmod = { path: targetPath, error }
   fs.chmodSync = function patchedChmodSync(p, mode) {
-    if (armedChmod !== null && armedChmod.path === p) throw armedChmod.error
+    if (armedChmod !== null && (armedChmod.path === p || String(p).startsWith(`${armedChmod.path}.`))) throw armedChmod.error
     return realChmodSync(p, mode)
   }
   syncBuiltinESMExports()
@@ -729,7 +729,7 @@ test('writeStateFile: a failed tmp chmod aborts the rename, keeps the original, 
   assert.equal(error.message, 'simulated tmp chmod failure', 'the ORIGINAL error surfaces')
   assert.equal(fs.readFileSync(file, 'utf8'), before, 'the original file was not renamed over')
   assert.equal(
-    fs.readdirSync(path.dirname(file)).filter((name) => name.endsWith('.tmp')).length,
+    fs.readdirSync(path.dirname(file)).filter((name) => name.endsWith('.tmp') || name.includes('.tmp.')).length,
     0,
     'the aborted tmp of ours is cleaned up',
   )

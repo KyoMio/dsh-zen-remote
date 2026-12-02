@@ -17,6 +17,9 @@ export type RelayEdgeProbe = { relayId: string; name?: string; rttMs: number | n
 const CONFIRM_PROBE_MS = 3_000
 const PREFERRED_RETRY_MS = 15_000
 const IDLE_PROBE_MS = 5 * 60_000
+const OFFLINE_BACKOFF_MS = [5_000, 15_000, 30_000, 60_000] as const
+const SENDER_FAIL_BASE_MS = 2_000
+const SENDER_FAIL_MAX_MS = 30_000
 const RECOVERY_WINDOW_MS = 30_000
 const OVERLAP_MS = 10_000
 const PING_TIMEOUT_MS = 1_500
@@ -115,6 +118,7 @@ export class PeerEdgeRelay {
   readonly #retiring = new Map<WsClient, ReturnType<typeof setTimeout>>()
   readonly #routes = new Map<string, Residence>()
   readonly #blocked = new Map<string, { generation: number; until: number }>()
+  readonly #senderBackoff = new Map<string, { failures: number; retryAt: number }>()
   #catalog = new Map<string, Endpoint>()
   #receiver: ReceiveLink | null = null
   #candidate: { relayId: string; streak: number } | null = null
@@ -122,6 +126,7 @@ export class PeerEdgeRelay {
   #probe: Promise<void> | null = null
   #timer: ReturnType<typeof setTimeout> | null = null
   #probePeriod = 0
+  #offlineProbeStep = 0
   #recoveryUntil = 0
   #receivedCatalog = false
   #observations: RelayEdgeProbe[] = []
@@ -194,7 +199,8 @@ export class PeerEdgeRelay {
       for (const id of this.#routes.keys()) if (!seen.has(id)) this.removePeer(id)
       if (!this.#receivedCatalog) this.#recoveryUntil = Date.now() + RECOVERY_WINDOW_MS
       this.#receivedCatalog = true
-      this.#measure()
+      if (this.#probe !== null) this.#rescanAfterProbe = true
+      else this.#measure()
       this.#scheduleProbe()
       return true
     }
@@ -238,20 +244,30 @@ export class PeerEdgeRelay {
   #scheduleProbe(): void {
     if (!this.#receivedCatalog) return
     const now = Date.now()
+    if (this.#receiver !== null) this.#offlineProbeStep = 0
     const recovering = this.#receiver === null && now < this.#recoveryUntil
     const confirming = this.#candidate !== null || (this.#receiver !== null && this.#currentMissStreak === 1)
     const missingPreferred = this.#preferredRelayId !== null && this.#catalog.has(this.#preferredRelayId)
       && this.#receiver !== null && this.#receiver.relayId !== this.#preferredRelayId
-    const period = recovering || confirming
-      ? CONFIRM_PROBE_MS
-      : missingPreferred
-        ? (now < this.#recoveryUntil ? CONFIRM_PROBE_MS : PREFERRED_RETRY_MS)
-        : IDLE_PROBE_MS
+    let period: number
+    if (recovering || confirming) {
+      period = CONFIRM_PROBE_MS
+    } else if (missingPreferred) {
+      period = now < this.#recoveryUntil ? CONFIRM_PROBE_MS : PREFERRED_RETRY_MS
+    } else if (this.#receiver === null) {
+      const base = OFFLINE_BACKOFF_MS[Math.min(this.#offlineProbeStep, OFFLINE_BACKOFF_MS.length - 1)]!
+      period = Math.min(60_000, Math.round(base * (0.85 + Math.random() * 0.3)))
+    } else {
+      period = IDLE_PROBE_MS
+    }
     if (this.#timer !== null && this.#probePeriod === period) return
     if (this.#timer !== null) clearTimeout(this.#timer)
     this.#probePeriod = period
     this.#timer = setTimeout(() => {
       this.#timer = null
+      if (this.#receiver === null && Date.now() >= this.#recoveryUntil) {
+        this.#offlineProbeStep = Math.min(this.#offlineProbeStep + 1, OFFLINE_BACKOFF_MS.length - 1)
+      }
       this.refresh()
       this.#scheduleProbe()
     }, period)
@@ -388,12 +404,20 @@ export class PeerEdgeRelay {
     if (existing?.state === 'open') return Promise.resolve(existing)
     const shared = this.#dialing.get(relayId)
     if (shared !== undefined) return shared
+    const backoff = this.#senderBackoff.get(relayId)
+    if (backoff !== undefined && backoff.retryAt > Date.now()) return Promise.resolve(null)
     const endpoint = this.#catalog.get(relayId)
     if (endpoint === undefined) return Promise.resolve(null)
     const epoch = this.#epoch
     const pending = this.#dial(endpoint, 'send').then((opened) => {
-      if (opened === null) return null
+      if (opened === null) {
+        const failures = (this.#senderBackoff.get(relayId)?.failures ?? 0) + 1
+        const delay = Math.min(SENDER_FAIL_MAX_MS, SENDER_FAIL_BASE_MS * 2 ** (failures - 1))
+        this.#senderBackoff.set(relayId, { failures, retryAt: Date.now() + delay })
+        return null
+      }
       if (this.#epoch !== epoch || opened.ws.state !== 'open') { opened.ws.close(); return null }
+      this.#senderBackoff.delete(relayId)
       this.#senders.set(relayId, opened.ws)
       this.#lastSendAt.set(relayId, Date.now())
       this.opts.onSenderFrameLimit?.(this.maxFrameBytes)
@@ -479,6 +503,7 @@ export class PeerEdgeRelay {
       }
       if (this.#epoch !== epoch || next.ws.state !== 'open') { next.ws.close(); return }
       this.#receiver = { ...next, relayId: selected.relayId, origin: selected.origin }
+      this.#offlineProbeStep = 0
       this.#currentMissStreak = 0
       this.opts.receiveRouteChanged({
         origin: selected.origin,
@@ -515,6 +540,7 @@ export class PeerEdgeRelay {
     this.#candidate = null
     this.#currentMissStreak = 0
     this.#probe = null
+    this.#offlineProbeStep = 0
     this.#rescanAfterProbe = false
     this.#forceAutoSwitch = false
     if (this.#timer !== null) clearTimeout(this.#timer)
@@ -525,6 +551,7 @@ export class PeerEdgeRelay {
     this.#recoveryUntil = 0
     this.#routes.clear()
     this.#blocked.clear()
+    this.#senderBackoff.clear()
     this.#retiring.clear()
     this.#senders.clear()
     this.#lastSendAt.clear()

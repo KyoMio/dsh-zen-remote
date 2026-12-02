@@ -163,6 +163,7 @@ export interface ClientHandlerOptions {
   getPeerIdentityError?: () => string | undefined
   getPeerNetworkOrigin?: () => string | undefined
   pairingStateFile?: string | undefined
+  getHostedDiagnostics?: () => Record<string, unknown> | undefined
 }
 
 export type ClientHandler = (req: IncomingMessage, res: ServerResponse) => Promise<void>
@@ -910,6 +911,18 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           ? rawMaxUpload
           : undefined
         const rawProfile = options.getProfileName?.()
+        const peerStatus = options.getPeerEngine?.()?.status()
+        const peerDiagnostics = peerStatus === undefined ? undefined : {
+          gatewayState: peerStatus.gatewayState,
+          configured: peerStatus.gatewayState !== 'unconfigured',
+          networkIdPresent: Boolean(peerStatus.networkId),
+          peerCount: peerStatus.peers.length,
+          directCount: peerStatus.peers.filter((p) => p.path === 'p2p' || p.path === 'lan').length,
+          relayRoute: peerStatus.relayRoute ?? null,
+          preferredRelayId: peerStatus.preferredRelayId ?? null,
+          edgeProbesCount: Array.isArray(peerStatus.relayEdgeProbes) ? peerStatus.relayEdgeProbes.length : 0,
+        }
+        const hostedDiagnostics = options.getHostedDiagnostics?.()
         const report = assembleDebugReport({
           meta: {
             generatedAt: new Date().toISOString(),
@@ -938,6 +951,8 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           },
           statusBody: await statusBodyOf(options),
           ...(options.getGatewaySummary === undefined ? {} : { gatewaySummary: await options.getGatewaySummary() }),
+          ...(peerDiagnostics === undefined ? {} : { peerDiagnostics }),
+          ...(hostedDiagnostics === undefined ? {} : { hostedDiagnostics }),
           logs,
           home: homedir(),
         })

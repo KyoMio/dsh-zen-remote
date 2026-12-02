@@ -129,6 +129,9 @@ export function parseInviteUri(input: string): ParsedInviteUri | null {
       : explicitTls !== undefined
         ? explicitTls
         : !isLoopbackOrPrivateHostname(address.hostname)
+  const portSuffix = (defaultTls && address.port === 443) || (!defaultTls && address.port === 80)
+    ? ''
+    : `:${address.port}`
   return {
     rawHost: address.rawHost,
     hostname: address.hostname,
@@ -136,8 +139,8 @@ export function parseInviteUri(input: string): ParsedInviteUri | null {
     networkId,
     joinKey,
     defaultTls,
-    wsUrl: `${defaultTls ? 'wss' : 'ws'}://${address.rawHost}:${address.port}`,
-    httpOrigin: `${defaultTls ? 'https' : 'http'}://${address.rawHost}:${address.port}`,
+    wsUrl: `${defaultTls ? 'wss' : 'ws'}://${address.rawHost}${portSuffix}`,
+    httpOrigin: `${defaultTls ? 'https' : 'http'}://${address.rawHost}${portSuffix}`,
   }
 }
 

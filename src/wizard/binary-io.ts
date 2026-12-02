@@ -509,6 +509,8 @@ export async function ensureBinary(
         // Never trust third-party mirrors when official GitHub release SHA-256 is unavailable.
         continue
       }
+    } else if (candidate.releaseApiUrl && candidate.assetName) {
+      expectedSha256 = await getOfficialDigest(candidate.releaseApiUrl, candidate.assetName)
     }
     try {
       const path = await downloadBinary(dshHome, tool, candidate.url, {

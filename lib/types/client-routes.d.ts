@@ -105,6 +105,7 @@ export interface ClientHandlerOptions {
     getPeerIdentityError?: () => string | undefined;
     getPeerNetworkOrigin?: () => string | undefined;
     pairingStateFile?: string | undefined;
+    getHostedDiagnostics?: () => Record<string, unknown> | undefined;
 }
 export type ClientHandler = (req: IncomingMessage, res: ServerResponse) => Promise<void>;
 /**

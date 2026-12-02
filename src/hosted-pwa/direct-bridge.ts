@@ -402,6 +402,26 @@ export class HostedDirectBridge {
     }
   }
 
+  revokeDevice(deviceId: string): number {
+    let closed = 0
+    for (const s of [...this.#sessions.values()]) {
+      if (s.deviceId === deviceId) {
+        this.#closeSession(s.sessionId)
+        closed += 1
+      }
+    }
+    return closed
+  }
+
+  revokeAllDevices(): number {
+    let closed = 0
+    for (const id of [...this.#sessions.keys()]) {
+      this.#closeSession(id)
+      closed += 1
+    }
+    return closed
+  }
+
   #closeSession(sessionId: string): void {
     const s = this.#sessions.get(sessionId)
     if (!s) return

@@ -59,6 +59,8 @@
     pendingHttp.forEach(function (entry) {
       if (entry.started) {
         try { entry.controller.error(new Error('direct-fallback:' + reason)) } catch (e) {}
+      } else if (entry.nonIdempotent) {
+        entry.reject(new Error('direct-fallback-non-idempotent:' + reason))
       } else {
         entry.fallback()
       }
@@ -225,7 +227,9 @@
           }
         })
       }).then(function () {
-        return NativeFetch('/pwa/direct/signal', {
+        var signalCtrl = typeof AbortController === 'function' ? new AbortController() : null
+        var signalTimer = signalCtrl ? setTimeout(function () { try { signalCtrl.abort() } catch (e) {} }, 8000) : null
+        return NativeFetch('/pwa/direct/signal', Object.assign({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -235,6 +239,8 @@
             stunServers: stuns,
             sessionId: sessionId
           })
+        }, signalCtrl ? { signal: signalCtrl.signal } : {})).finally(function () {
+          if (signalTimer) clearTimeout(signalTimer)
         })
       })
     }).then(function (res) {
@@ -282,6 +288,7 @@
 
     var id = 'h' + (++reqSeq)
     var method = (init && init.method) || (input && input.method) || 'GET'
+    var isIdempotent = /^(GET|HEAD|OPTIONS)$/i.test(String(method).toUpperCase())
     var hdrs = {}
     var rawHdrs = (init && init.headers) || (input && input.headers)
     if (rawHdrs && typeof rawHdrs.forEach === 'function') {
@@ -297,6 +304,9 @@
         bodyPromise = Promise.resolve(init.body)
       } else if (init.body instanceof ArrayBuffer) {
         bodyPromise = Promise.resolve(new Uint8Array(init.body))
+      } else {
+        stats.roadBRequests += 1
+        return NativeFetch(input, init)
       }
     }
 
@@ -310,6 +320,7 @@
         stats.directRequests += 1
         pendingHttp.set(id, {
           started: false,
+          nonIdempotent: !isIdempotent,
           resolve: resolve,
           reject: reject,
           controller: null,

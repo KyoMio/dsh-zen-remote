@@ -8,6 +8,8 @@ export interface HostedCertKeyMaterial {
     keyPem: string;
     certPem: string | null;
     fqdn: string | null;
+    certId: string | null;
+    ariId: string | null;
 }
 export declare function ensureHostedKeyMaterial(dshHome: string): HostedCertKeyMaterial;
 //# sourceMappingURL=csr.d.ts.map

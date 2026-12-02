@@ -33,12 +33,16 @@ export function apply(ctx, config) {
   let desiredHosted = currentHosted
   let starting = false
   let generation = 0
-  // 行销毁标志：resolveExecutable 的 await 期间插件行可能正好被销毁（配置变更
-  // 重启），此时清理函数看到的 handle 还是 null、无从 terminate；等 await 返回
-  // 后照样 spawn 的话，子进程从此没人管（子进程归 subprocess 服务管，不随调用
-  // 方插件自动清理）。所以在 await 之后、spawn 之前补一次检查，spawn 之后再兜
-  // 一层——真发生时宁可立刻 terminate，也不留孤儿。
+  let restartTimer = null
+  let crashTimes = []
+  let consecutiveCrashes = 0
   let disposed = false
+
+  const clearRestartTimer = () => {
+    if (restartTimer === null) return
+    try { clearTimeout(restartTimer) } catch (e) {}
+    restartTimer = null
+  }
 
   /* 子进程 env：宿主环境的副本，叠加本行的决策。不再写回宿主 process.env——
      插件行不该有进程级副作用（此前 config 翻译和端口回写都会泄给宿主和其它
@@ -61,9 +65,14 @@ export function apply(ctx, config) {
     if (typeof hostedSecret === 'string' && hostedSecret !== '') {
       env.LAN_GATE_HOSTED_SECRET = hostedSecret
       env.LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT = values.hostedAutoApproveSameAccount ? 'true' : 'false'
+      const hostedVapid = typeof config.getHostedVapidSubject === 'function' ? config.getHostedVapidSubject() : undefined
+      if (typeof hostedVapid === 'string' && hostedVapid.trim() !== '') {
+        env.LAN_GATE_HOSTED_VAPID_SUBJECT = hostedVapid.trim()
+      }
     } else {
       delete env.LAN_GATE_HOSTED_SECRET
       delete env.LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT
+      delete env.LAN_GATE_HOSTED_VAPID_SUBJECT
     }
     // 0.1.7 桌面版的 Web UI 端口可配置、甚至可为 0（OS 派发），
     // ctx.webServer.port 才是权威值（inject 已声明，apply 时监听已就绪）；
@@ -83,7 +92,34 @@ export function apply(ctx, config) {
     return { env, values }
   }
 
+  const scheduleCrashRestart = (spawnedAt, outcome, hostedFlag, spawnedHandle) => {
+    if (disposed || config?.autoRestart === false) return
+    const supervised = Boolean(config && typeof config === 'object' && config.supervise === true)
+    const crashed = outcome === null || (outcome.exitCode ?? 0) !== 0 || outcome.signal !== null
+    if (!supervised && !crashed) return
+    if (handle === spawnedHandle) handle = null
+    const now = Date.now()
+    if (now - spawnedAt >= 30_000) consecutiveCrashes = 0
+    consecutiveCrashes += 1
+    crashTimes = crashTimes.filter((t) => now - t < 60_000)
+    crashTimes.push(now)
+    if (crashTimes.length >= 5) {
+      console.error(`[dsh-zen-remote-gateway] crash loop detected (${crashTimes.length} exits in 60s), pausing restarts`)
+      try { config?.gatewayEvent?.('crash-loop', { crashes: crashTimes.length }) } catch (e) {}
+      return
+    }
+    const delays = [1000, 2000, 4000, 8000, 15000]
+    const delayMs = delays[Math.min(consecutiveCrashes - 1, delays.length - 1)]
+    clearRestartTimer()
+    restartTimer = setTimeout(() => {
+      restartTimer = null
+      if (!disposed) void start(hostedFlag)
+    }, delayMs)
+    if (typeof restartTimer.unref === 'function') restartTimer.unref()
+  }
+
   const start = async (hostedFlag) => {
+    clearRestartTimer()
     const myGen = ++generation
     starting = true
     currentHosted = hostedFlag
@@ -157,16 +193,21 @@ export function apply(ctx, config) {
       }
       starting = false
       running = true
+      const spawnedAt = Date.now()
       try { config?.gatewayEvent?.('spawn', { port: values.port }) } catch (e) {}
       const spawnedHandle = handle
       handle.done.then((outcome) => {
+        const unexpected = !disposed && running && handle === spawnedHandle && myGen === generation
         if (handle === spawnedHandle) running = false
         console.log(`[dsh-zen-remote-gateway] gateway exited code=${outcome.exitCode} signal=${outcome.signal}`)
         try { config?.gatewayEvent?.('exit', { code: outcome.exitCode, signal: outcome.signal }) } catch (e) {}
+        if (unexpected) scheduleCrashRestart(spawnedAt, outcome, hostedFlag, spawnedHandle)
       }).catch((err) => {
+        const unexpected = !disposed && running && handle === spawnedHandle && myGen === generation
         if (handle === spawnedHandle) running = false
         console.error(`[dsh-zen-remote-gateway] spawn failed: ${String(err && err.message || err)}`)
         try { config?.gatewayEvent?.('exit', { error: String(err && err.message || err) }) } catch (e) {}
+        if (unexpected) scheduleCrashRestart(spawnedAt, null, hostedFlag, spawnedHandle)
       })
       if (timer) {
         // 子进程输出读两拍（T17b-fix）：1.5s 的一拍是老习惯，但网关遇到端口
@@ -212,10 +253,12 @@ export function apply(ctx, config) {
   }
 
   const stopChild = () => {
+    clearRestartTimer()
     generation += 1
     starting = false
     running = false
     currentHosted = false
+    consecutiveCrashes = 0
     if (handle) {
       const h = handle
       handle = null

@@ -94,6 +94,8 @@ export interface HostedCertKeyMaterial {
   keyPem: string
   certPem: string | null
   fqdn: string | null
+  certId: string | null
+  ariId: string | null
 }
 
 export function ensureHostedKeyMaterial(dshHome: string): HostedCertKeyMaterial {
@@ -126,6 +128,8 @@ export function ensureHostedKeyMaterial(dshHome: string): HostedCertKeyMaterial 
 
   let certPem: string | null = null
   let fqdn: string | null = null
+  let certId: string | null = null
+  let ariId: string | null = null
   if (existsSync(certPath)) {
     try {
       const c = readFileSync(certPath, 'utf8')
@@ -134,9 +138,15 @@ export function ensureHostedKeyMaterial(dshHome: string): HostedCertKeyMaterial 
   }
   if (existsSync(metaPath)) {
     try {
-      const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as { fqdn?: unknown }
+      const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as {
+        fqdn?: unknown
+        certId?: unknown
+        ariId?: unknown
+      }
       if (typeof meta.fqdn === 'string') fqdn = meta.fqdn
+      if (typeof meta.certId === 'string') certId = meta.certId
+      if (typeof meta.ariId === 'string') ariId = meta.ariId
     } catch { /* ignore */ }
   }
-  return { dir, keyPath, certPath, metaPath, keyPem, certPem, fqdn }
+  return { dir, keyPath, certPath, metaPath, keyPem, certPem, fqdn, certId, ariId }
 }

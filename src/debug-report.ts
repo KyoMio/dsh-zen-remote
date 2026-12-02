@@ -38,6 +38,8 @@ export interface DebugReportInput {
    * answered (the assembler only redacts it). */
   statusBody: Record<string, unknown>
   gatewaySummary?: Record<string, unknown>
+  peerDiagnostics?: Record<string, unknown>
+  hostedDiagnostics?: Record<string, unknown>
   logs: readonly LogRingEntry[]
   home: string
 }
@@ -98,6 +100,8 @@ export function assembleDebugReport(input: DebugReportInput): Record<string, unk
     config,
     status,
     ...(input.gatewaySummary === undefined ? {} : { gateway: redactValue(input.gatewaySummary, context) }),
+    ...(input.peerDiagnostics === undefined ? {} : { peer: redactValue(input.peerDiagnostics, context) }),
+    ...(input.hostedDiagnostics === undefined ? {} : { hosted: redactValue(input.hostedDiagnostics, context) }),
     logs: input.logs.map((entry) => ({
       t: entry.t,
       level: entry.level,

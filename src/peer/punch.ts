@@ -630,8 +630,10 @@ export class PeerPunchManager {
   private readonly clock: PunchClock
   private readonly networkId: string
   private readonly identity: PeerIdentityKeyPair
-  private readonly socket: DgramSocket
+  private socket: DgramSocket
   private readonly ownsSocket: boolean
+  private lastSocketRecoverAt = 0
+  private recoveringSocket = false
   private socket6: DgramSocket | null = null
   private ownsSocket6 = false
   private readonly readInterfaces: () => Record<string, ReadonlyArray<LanInterfaceInfo> | undefined>
@@ -684,9 +686,7 @@ export class PeerPunchManager {
       this.socket = dgram.createSocket('udp4')
       this.ownsSocket = true
     }
-    // Probing dead ports earns ICMP errors on macOS/Windows; routine, never fatal.
-    this.socket.on('error', () => {})
-    this.socket.on('message', (buf, rinfo) => this.handlePacket(buf, rinfo))
+    this.attachPrimarySocket(this.socket)
 
     if (options.socket6 !== undefined && options.socket6 !== null) {
       this.socket6 = options.socket6
@@ -786,6 +786,37 @@ export class PeerPunchManager {
 
   ready(): Promise<void> {
     return this.readyPromise
+  }
+
+  private attachPrimarySocket(sock: DgramSocket): void {
+    // Probing dead ports earns ICMP errors on macOS/Windows; only recreate on irreversible local socket faults.
+    sock.on('error', (err: NodeJS.ErrnoException) => {
+      const code = err?.code
+      if (
+        (code === 'ENETUNREACH' || code === 'EINVAL' || code === 'EBADF' || code === 'EADDRNOTAVAIL') &&
+        this.ownsSocket && !this.closed && !this.recoveringSocket && this.socket === sock
+      ) {
+        const now = this.clock.now()
+        if (now - this.lastSocketRecoverAt < 1_000) return
+        this.lastSocketRecoverAt = now
+        this.recoveringSocket = true
+        try { sock.close() } catch {}
+        try {
+          const next = dgram.createSocket('udp4')
+          this.socket = next
+          this.attachPrimarySocket(next)
+          next.once('listening', () => {
+            this.recoveringSocket = false
+            try { tuneUdpSocketBuffers(next) } catch {}
+            this.refreshLanEndpoints()
+          })
+          next.bind({ port: 0, address: this.options.bindHost ?? undefined })
+        } catch {
+          this.recoveringSocket = false
+        }
+      }
+    })
+    sock.on('message', (buf, rinfo) => this.handlePacket(buf, rinfo))
   }
 
   private boundPorts(): { port4: number; port6: number } {
