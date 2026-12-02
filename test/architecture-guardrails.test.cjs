@@ -827,3 +827,119 @@ test('⑥ no production-site or ops-route vocabulary in the open-source repo', (
     `公开主仓严禁提及生产站点或专有运营路由（命中：${offenders[0] ?? ''}）。请移除相关描述，只保留开源 gateway-server 口径。`,
   )
 })
+
+// ---------------------------------------------------------------------------
+// ⑦ iOS 26/27 standalone PWA meta invariants: non-comment runtime code/markup
+// must not re-introduce apple-mobile-web-app-status-bar-style,
+// black-translucent, or viewport-fit=cover.
+// ---------------------------------------------------------------------------
+function collectRuntimeTextChunks(file, text) {
+  if (file.endsWith('.html')) {
+    const stripped = text.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, ' '))
+    return stripped.split('\n').map((lineText, idx) => ({ line: idx + 1, text: lineText }))
+  }
+  if (!/\.(?:[cm]?js|tsx?)$/.test(file)) {
+    return text.split('\n').map((lineText, idx) => ({ line: idx + 1, text: lineText }))
+  }
+
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+  const chunks = []
+  const visit = (node) => {
+    if (
+      ts.isStringLiteral(node) ||
+      ts.isNoSubstitutionTemplateLiteral(node) ||
+      ts.isTemplateHead(node) ||
+      ts.isTemplateMiddle(node) ||
+      ts.isTemplateTail(node) ||
+      ts.isRegularExpressionLiteral(node) ||
+      ts.isJsxText(node)
+    ) {
+      let chunkText = text.slice(node.getStart(sf), node.getEnd())
+      if (file.endsWith('.css.ts')) {
+        chunkText = chunkText.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '))
+      }
+      const startLine = lineOf(sf, node)
+      const subLines = chunkText.split('\n')
+      for (let i = 0; i < subLines.length; i++) {
+        chunks.push({ line: startLine + i, text: subLines[i] })
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  ts.forEachChild(sf, visit)
+  return chunks
+}
+
+function scanIosPwaMetaViolations(entries) {
+  const offenders = []
+  const patterns = [
+    {
+      label: 'apple-mobile-web-app-status-bar-style / black-translucent',
+      re: /(?:apple-mobile-web-app-status-bar-style|black-translucent)/i,
+      allowChunk: (file, lineText, rawLine) =>
+        (file === 'lib/lan-gate-server.cjs' && /\bAPPLE_META_RE\b/.test(rawLine)) ||
+        (file === 'src/client/debug.ts' && rawLine.includes("querySelector('meta[name=\"apple-mobile-web-app-status-bar-style\"]')")),
+    },
+    {
+      label: 'viewport-fit=cover',
+      re: /viewport-fit\s*=\s*cover/i,
+      allowChunk: (file, lineText) =>
+        file === 'src/client/effects/phone-chrome.ts' && /\\bviewport-fit/.test(lineText),
+    },
+  ]
+
+  for (const { file, text } of entries) {
+    const rawLines = text.split('\n')
+    for (const chunk of collectRuntimeTextChunks(file, text)) {
+      const rawLine = rawLines[chunk.line - 1] ?? ''
+      for (const p of patterns) {
+        if (p.re.test(chunk.text) && !p.allowChunk(file, chunk.text, rawLine)) {
+          offenders.push(`${file}:${chunk.line} (${p.label})`)
+        }
+      }
+    }
+  }
+  return offenders
+}
+
+test('⑦ iOS standalone PWA meta invariants (no black-translucent or viewport-fit=cover regressions)', () => {
+  // Negative proof: catch past regressions from commits 4227c027 and 3856dd05.
+  const pastRegressions = [
+    {
+      file: 'lib/lan-gate-server.cjs',
+      text: "const APPLE_META = '<meta name=\"apple-mobile-web-app-status-bar-style\" content=\"black-translucent\">'",
+    },
+    {
+      file: 'src/client/effects/phone-chrome.ts',
+      text: "if (viewport !== null) viewport.content = 'width=device-width, initial-scale=1, viewport-fit=cover'",
+    },
+    {
+      file: 'lib/lan-gate-server.cjs',
+      text: "const VIEWPORT_META = '<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">'",
+    },
+    {
+      file: 'pwa/offline.html',
+      text: '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">',
+    },
+  ]
+  const detected = scanIosPwaMetaViolations(pastRegressions)
+  assert.strictEqual(detected.length, 4, `expected scanner to catch all 4 past regressions, got: ${JSON.stringify(detected)}`)
+
+  const runtimeFiles = [
+    'lib/lan-gate-server.cjs',
+    ...walk(path.join(root, 'pwa'))
+      .filter((f) => /\.(?:html|js)$/.test(f))
+      .map((f) => `pwa/${f}`),
+    ...walk(path.join(root, 'src/client'))
+      .filter((f) => /\.tsx?$/.test(f) && !f.endsWith('.d.ts'))
+      .map((f) => `src/client/${f}`),
+  ]
+  const offenders = scanIosPwaMetaViolations(
+    runtimeFiles.map((file) => ({ file, text: read(file) })),
+  )
+  assert.deepEqual(
+    offenders,
+    [],
+    `禁止重新引入触发 iOS 26/27 顶栏模糊或视口锁定的元标签（命中：${offenders[0] ?? ''}）。请保持 width=device-width, initial-scale=1（auto-fit）、sticky 实色顶栏与 @media (display-mode: standalone) 底部留白。`,
+  )
+})
