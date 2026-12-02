@@ -27,7 +27,8 @@ export interface HostedCertOrder {
   certId: string | null
   certPem: string | null
   certChainPem?: string | null
-  ariCertId: string | null
+  ariId?: string | null
+  ariCertId?: string | null
   expiresAt: number | null
   error: string | null
 }
@@ -56,6 +57,8 @@ const CERT_RENEW_BUFFER_MS = 14 * 24 * 3600_000
 
 export class HostedPwaManager {
   #timer: ReturnType<typeof setInterval> | null = null
+  #retryTimer: ReturnType<typeof setTimeout> | null = null
+  #retryDelayMs = 5_000
   #syncing = false
   #stopped = false
   #lastAssignment: HostedAssignment | null = null
@@ -83,6 +86,21 @@ export class HostedPwaManager {
       clearInterval(this.#timer)
       this.#timer = null
     }
+    if (this.#retryTimer !== null) {
+      clearTimeout(this.#retryTimer)
+      this.#retryTimer = null
+    }
+  }
+
+  #scheduleRetry(): void {
+    if (this.#stopped || this.#retryTimer !== null) return
+    const delay = this.#retryDelayMs
+    this.#retryDelayMs = Math.min(30_000, this.#retryDelayMs * 2)
+    this.#retryTimer = setTimeout(() => {
+      this.#retryTimer = null
+      if (!this.#stopped) void this.syncOnce().catch(() => {})
+    }, delay)
+    this.#retryTimer.unref()
   }
 
   async syncOnce(): Promise<HostedAssignment | null> {
@@ -90,10 +108,17 @@ export class HostedPwaManager {
     const ctx = this.opts.getContext()
     if (!ctx.gatewayOrigin || !ctx.networkId) return null
 
+    if (this.#retryTimer !== null) {
+      clearTimeout(this.#retryTimer)
+      this.#retryTimer = null
+    }
     this.#syncing = true
     try {
       const assignment = await this.#peerRequest<HostedAssignment>(ctx.gatewayOrigin, ctx.networkId, 'GET', '/api/v1/hosted-pwa/assignment')
-      if (!assignment) return null
+      if (!assignment) {
+        this.#scheduleRetry()
+        return null
+      }
       this.#lastAssignment = assignment
       this.opts.onAssignment?.(assignment)
 
@@ -148,15 +173,16 @@ export class HostedPwaManager {
           order = poll?.order
         }
         const issuedPem = order?.status === 'ready' ? (order.certChainPem || order.certPem) : null
+        const ariId = order ? (order.ariId ?? order.ariCertId ?? null) : null
         if (order?.status === 'ready' && issuedPem) {
           certPem = issuedPem
           this.#lastCertId = order.certId
-          this.#lastAriId = order.ariCertId
+          this.#lastAriId = ariId
           writeFileAtomic0600(material.certPath, certPem)
           writeFileAtomic0600(material.metaPath, JSON.stringify({
             fqdn: assignment.fqdn,
             certId: order.certId,
-            ariCertId: order.ariCertId,
+            ariId,
             expiresAt: order.expiresAt,
           }, null, 2))
         }
@@ -181,10 +207,14 @@ export class HostedPwaManager {
             ...(this.#lastAriId !== null ? { certAriId: this.#lastAriId } : {}),
           },
         )
+        this.#retryDelayMs = 5_000
+      } else {
+        this.#scheduleRetry()
       }
       return assignment
     } catch (err) {
       this.opts.onLog?.(`hosted manager sync failed: ${err instanceof Error ? err.message : String(err)}`)
+      this.#scheduleRetry()
       return null
     } finally {
       this.#syncing = false
@@ -264,13 +294,16 @@ export class HostedPwaManager {
         if (typeof raw.port === 'number' && Number.isInteger(raw.port) && raw.port > 0) gwPort = raw.port
       } catch { /* ignore */ }
     }
-    if (gwPort === null) return
+    if (gwPort === null) throw new Error('local lan-gate gateway port not ready')
     const doFetch = this.opts.fetchImpl ?? fetch
-    await doFetch(`http://127.0.0.1:${gwPort}/lan-gate/hosted/reload-cert`, {
+    const res = await doFetch(`http://127.0.0.1:${gwPort}/lan-gate/hosted/reload-cert`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload),
     })
+    if (!res.ok) {
+      throw new Error(`reload-cert failed: HTTP ${res.status}`)
+    }
   }
 
   async #peerRequest<T>(

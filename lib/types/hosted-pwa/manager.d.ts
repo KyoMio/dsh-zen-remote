@@ -20,7 +20,8 @@ export interface HostedCertOrder {
     certId: string | null;
     certPem: string | null;
     certChainPem?: string | null;
-    ariCertId: string | null;
+    ariId?: string | null;
+    ariCertId?: string | null;
     expiresAt: number | null;
     error: string | null;
 }
