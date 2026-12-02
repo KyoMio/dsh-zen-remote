@@ -82,6 +82,7 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 | WebRTC DataChannel 单点入队发包、无 `sendMessage` 返回值重发、128 KiB 线长硬上限、`lastPongAt` 先刷新与 `DirectAwareWebSocket` 常量 | `test/architecture-guardrails.test.cjs` ⑨ + `test/hosted-pwa-direct.test.cjs`（`pnpm test`） |
 | SWR 会话目录权威 `phase === 'ready'` 门控（`isLiveCatalogReady`）与 `dsh-pwa-auth-lost` 全量清理导出的持久缓存键 | `test/architecture-guardrails.test.cjs` ⑩ + `test/dsh-023-alpha3-compat.test.mjs`（`pnpm test`） |
 | 全量 `pwa/icons/*` 预缓存、0-RTT `NAV_CACHE` `<base href="/">` / `accept: 'text/html'` 与 `#dsh-zen-boot` 跳过 `[data-dsh-boot]` 及层级顺序 | `test/architecture-guardrails.test.cjs` ⑪ + `test/sw.test.cjs` + `test/gateway.test.cjs`（`pnpm test`） |
+| CLI 官方 OAuth 取消隔离（不复用已中止 `abortSignal`、仅挂起握手清理）、Web/CLI `/edge/v1/ping` 探测安全齐平、`setup` 参数透传与预检前语言选择、命令层零裸 ANSI | `test/architecture-guardrails.test.cjs` ⑫ + `test/cli-peer-commands.test.cjs` + `test/cli-setup.test.cjs`（`pnpm test`） |
 | 远程访问方法双表同步、插件适配器可插拔 | `test/intercept-core.test.cjs`、`test/adapters-pluggable.test.cjs`（`pnpm test`） |
 | 手机/平板安全区、实色 `sticky` 顶栏、`standalone` 底栏留白与手机端隐藏浮动底部面板开关（`[data-dsh-dock-fallback]` / `[data-dsh-bottom-toggle]`） | `test/mobile-css-contracts.test.mjs`、`scripts/check-tablet-safe-area.mjs`（`pnpm test`） |
 
