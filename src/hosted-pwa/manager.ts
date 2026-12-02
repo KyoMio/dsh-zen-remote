@@ -33,6 +33,18 @@ export interface HostedCertOrder {
   error: string | null
 }
 
+export function isOfficialGatewayOrigin(
+  gatewayOrigin: string | null | undefined,
+  expectedOrigin: string | null | undefined,
+): boolean {
+  if (!gatewayOrigin || !expectedOrigin) return false
+  try {
+    return new URL(gatewayOrigin).origin === new URL(expectedOrigin).origin
+  } catch {
+    return false
+  }
+}
+
 export interface HostedPwaManagerOptions {
   dshHome: string
   identity: { nodeId: string; publicKeyHex: string; privateKeyHex: string }
@@ -44,6 +56,7 @@ export interface HostedPwaManagerOptions {
   }
   getLocalGatewayPort: () => number | null
   getHostedSecret: () => string
+  allowedGatewayOrigin?: string
   fetchImpl?: typeof fetch
   now?: () => number
   syncIntervalMs?: number
@@ -107,6 +120,12 @@ export class HostedPwaManager {
     if (this.#stopped || this.#syncing) return this.#lastAssignment
     const ctx = this.opts.getContext()
     if (!ctx.gatewayOrigin || !ctx.networkId) return null
+    if (
+      this.opts.allowedGatewayOrigin !== undefined &&
+      !isOfficialGatewayOrigin(ctx.gatewayOrigin, this.opts.allowedGatewayOrigin)
+    ) {
+      return null
+    }
 
     if (this.#retryTimer !== null) {
       clearTimeout(this.#retryTimer)
@@ -193,6 +212,7 @@ export class HostedPwaManager {
           keyPem: material.keyPem,
           certPem,
           routeId: assignment.routeId,
+          fqdn: assignment.fqdn,
           statusUrl: assignment.statusUrl ?? '',
           stunServers: assignment.stunServers ?? [],
         })
@@ -284,6 +304,7 @@ export class HostedPwaManager {
     keyPem: string
     certPem: string
     routeId: string
+    fqdn: string
     statusUrl: string
     stunServers: string[]
   }): Promise<void> {

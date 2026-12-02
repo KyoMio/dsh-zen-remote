@@ -13,4 +13,12 @@
  * 0x537 XOR-mask 0x5412.
  */
 export declare function qrMatrix(text: string): boolean[][] | null;
+/**
+ * Encodes a QR matrix as a crisp 1-bit grayscale PNG data URL (`data:image/png;base64,...`)
+ * so UI surfaces render a real bitmap image rather than multi-rect SVGs or text blocks.
+ */
+export declare function qrPngDataUrl(text: string, options?: {
+    scale?: number;
+    margin?: number;
+}): string | null;
 //# sourceMappingURL=qr.d.ts.map

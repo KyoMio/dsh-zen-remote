@@ -124,6 +124,7 @@ export interface PeerEngineOptions {
         origin: string;
         generation: number;
     }) => void;
+    onLeave?: () => void;
 }
 export interface PeerEngineLeaveResult {
     ok: true;

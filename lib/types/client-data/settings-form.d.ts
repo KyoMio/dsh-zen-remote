@@ -16,6 +16,25 @@ export interface AdminPairing {
     expiresAt: number;
     role: 'web' | 'desktop-client';
 }
+export interface HostedPendingApproval {
+    id: string;
+    name: string;
+    ua: string;
+    ip: string;
+    createdAt: number;
+    expiresAt: number;
+}
+export interface GatewayHostedStatus {
+    enabled: boolean;
+    port?: number | null;
+    maxConns?: number;
+    activeConns?: number;
+    certLoaded?: boolean;
+    routeId?: string | null;
+    fqdn?: string | null;
+    autoApproveSameAccount?: boolean;
+    pendingApprovals?: HostedPendingApproval[];
+}
 export interface GatewayStatus {
     state?: string;
     port?: number;
@@ -23,6 +42,7 @@ export interface GatewayStatus {
     devices?: AdminDevice[];
     pairing?: AdminPairing | null;
     pushSubscriptions?: number;
+    hosted?: GatewayHostedStatus | null;
 }
 export interface AdminStatusBody {
     ok?: boolean;
@@ -40,6 +60,7 @@ export declare const ADMIN_PAIR_ROUTE = "/_dsh/zen-remote/admin/pair";
 export declare const ADMIN_ACTION_ROUTE = "/_dsh/zen-remote/admin/action";
 export declare const ADMIN_PUSH_TEST_ROUTE = "/_dsh/zen-remote/admin/push-test";
 export declare const ADMIN_PLUGIN_BRIDGE_ROUTE = "/_dsh/zen-remote/admin/plugin-bridge";
+export declare const ADMIN_HOSTED_TICKET_ROUTE = "/_dsh/zen-remote/admin/hosted-ticket";
 export declare const CLIENT_CLAIM_ROUTE = "/_dsh/zen-remote/client/claim";
 export declare const CLIENT_STATUS_ROUTE = "/_dsh/zen-remote/client/status";
 export declare const CLIENT_RECONNECT_ROUTE = "/_dsh/zen-remote/client/reconnect";

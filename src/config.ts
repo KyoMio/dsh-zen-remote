@@ -166,7 +166,7 @@ export const DEFAULTS: ZenRemoteConfig = {
   ingressPublicUrl: '',
   logLevel: 'info',
   hideInactiveRemoteWorkspaces: true,
-  hostedAutoApproveSameAccount: false,
+  hostedAutoApproveSameAccount: true,
 }
 
 // --- per-field validators -------------------------------------------------

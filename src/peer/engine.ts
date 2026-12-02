@@ -165,6 +165,7 @@ export interface PeerEngineOptions {
   edgeRelayOrigin?: string | null
   onHostedFrame?: (bytes: Buffer) => void
   onHostedReceiveReady?: (edge: { origin: string; generation: number }) => void
+  onLeave?: () => void
 }
 
 export interface PeerEngineLeaveResult {
@@ -1967,6 +1968,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       networkId = null
       gatewayState = 'unconfigured'
       writePeerNetwork(stateFile, undefined)
+      options.onLeave?.()
       if (prevNet === undefined) return Promise.resolve({ ok: true as const, gatewaySynced: true })
       return (async (): Promise<PeerEngineLeaveResult> => {
         try {

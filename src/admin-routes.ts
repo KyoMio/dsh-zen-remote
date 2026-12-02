@@ -24,6 +24,8 @@ export const ADMIN_SHARES_ROUTE = `${ADMIN_ROUTE_PREFIX}/shares`
 
 export const ADMIN_PLUGIN_BRIDGE_ROUTE = `${ADMIN_ROUTE_PREFIX}/plugin-bridge`
 
+export const ADMIN_HOSTED_TICKET_ROUTE = `${ADMIN_ROUTE_PREFIX}/hosted-ticket`
+
 const GATEWAY_TIMEOUT_MS = 5000
 
 const MAX_BODY_BYTES = 16 * 1024
@@ -33,7 +35,17 @@ const TEST_PUSH_TAG = 'dsh-zen-remote-test'
 /** The device-management verbs this surface forwards. `new-code` is
  * deliberately absent: minting codes is the pair route's job, and forwarding
  * it twice would only blur which surface created the live code. */
-const FORWARDABLE_ACTIONS: ReadonlySet<string> = new Set(['set-role', 'set-kind', 'set-push', 'rename', 'revoke', 'revoke-all'])
+const FORWARDABLE_ACTIONS: ReadonlySet<string> = new Set([
+  'set-role',
+  'set-kind',
+  'set-push',
+  'rename',
+  'revoke',
+  'revoke-all',
+  'approve-hosted',
+  'reject-hosted',
+  'set-hosted-auto-approve',
+])
 
 const SHARE_ACTIONS: ReadonlySet<string> = new Set(['share', 'unshare', 'unshare-all'])
 
@@ -295,6 +307,10 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
     ;(gateway as { pairing?: unknown }).pairing = null
     ;(gateway as { lastForwardedSource?: unknown }).lastForwardedSource = null
     ;(gateway as { lastWebClaim?: unknown }).lastWebClaim = null
+    const hostedObj = (gateway as { hosted?: unknown }).hosted
+    if (hostedObj !== null && typeof hostedObj === 'object') {
+      ;(hostedObj as { pendingApprovals?: unknown }).pendingApprovals = []
+    }
   }
   responseJson(res, 200, { ok: true, gateway, gatewayReachable, gatewayStatus, config, viaGateway })
 }
@@ -730,7 +746,12 @@ export function createAdminHandler(options: AdminHandlerOptions): AdminHandler {
         responseJson(res, 200, { ok: true, value: { plugins } })
         return
       }
-      if (route === ADMIN_PAIR_ROUTE || route === ADMIN_ACTION_ROUTE || route === ADMIN_PUSH_TEST_ROUTE) {
+      if (
+        route === ADMIN_PAIR_ROUTE ||
+        route === ADMIN_ACTION_ROUTE ||
+        route === ADMIN_PUSH_TEST_ROUTE ||
+        route === ADMIN_HOSTED_TICKET_ROUTE
+      ) {
         if (method !== 'POST') {
           res.setHeader('Allow', 'POST')
           responseJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: 'Use POST' } })
@@ -763,6 +784,10 @@ export function createAdminHandler(options: AdminHandlerOptions): AdminHandler {
           return
         }
         const body = await readJsonBody(req)
+        if (route === ADMIN_HOSTED_TICKET_ROUTE) {
+          await relay(options, 'POST', '/lan-gate/hosted/preapproved-ticket', body, res)
+          return
+        }
         if (route === ADMIN_ACTION_ROUTE && (typeof body.action !== 'string' || !FORWARDABLE_ACTIONS.has(body.action))) {
           responseJson(res, 400, {
             ok: false,

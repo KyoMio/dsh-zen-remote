@@ -58,7 +58,7 @@ import type { RelayPool } from './relay-pool.js'
 import { createPeerEngine } from './peer/engine.js'
 import type { PeerEngine } from './peer/engine.js'
 import { HostedDirectBridge, type HostedDirectSignalRequest, type HostedDirectSignalResponse } from './hosted-pwa/direct-bridge.js'
-import { HostedPwaManager } from './hosted-pwa/manager.js'
+import { HostedPwaManager, isOfficialGatewayOrigin } from './hosted-pwa/manager.js'
 import { HostedSpliceClient } from './hosted-pwa/splice-client.js'
 import { volatileUpdateTouchesServerName } from './relay-client.js'
 import type { RelayClient } from './relay-client.js'
@@ -891,6 +891,9 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   let servingHostedGrantRedeemer: ((grant: string, routeId?: string) => Promise<Record<string, unknown>>) | undefined
   let servingHostedDirectSignal: ((body: HostedDirectSignalRequest) => Promise<HostedDirectSignalResponse>) | undefined
   let servingWebServerPort: number | undefined
+  let gatewayControl: { ensureStarted(opts?: { hosted?: boolean }): void; stop(): void; isRunning(): boolean } | undefined
+  const hasExplicitLocalIngress = (values: { ingressMode: string; host: string; ingressPublicUrl: string }): boolean =>
+    values.ingressMode !== 'off' || values.host !== '127.0.0.1' || values.ingressPublicUrl !== ''
   const pluginLoopbackSecret = randomBytes(32).toString('hex')
   const effectivePluginConsent = (device?: string): Record<string, boolean> => {
     const resolved = resolveConfig(config, readFileConfig(), process.env)
@@ -957,8 +960,21 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         }
       } catch { /* the ring must never break the wiring */ }
     }
+    const isPeerRole = effective.values.role === 'peer'
+    const initialPeerNet = isPeerRole ? readPeerNetwork(join(home, 'zen-remote-state.json')) : undefined
+    const officialAtBoot = isPeerRole && isOfficialGatewayOrigin(initialPeerNet?.gatewayHttpOrigin, OFFICIAL_PAIRING_ORIGIN)
+    const deferStart = isPeerRole && !officialAtBoot && !hasExplicitLocalIngress(effective.values)
+    const hostedActive = officialAtBoot
     const gatewayConfig: Record<string, unknown> = { ...effective.values, relaySecret }
     Object.defineProperty(gatewayConfig, 'hostedSecret', { value: hostedSecret, enumerable: false })
+    Object.defineProperty(gatewayConfig, 'deferStart', { value: deferStart, enumerable: false })
+    Object.defineProperty(gatewayConfig, 'hostedActive', { value: hostedActive, enumerable: false })
+    Object.defineProperty(gatewayConfig, 'onGatewayControl', {
+      value: (ctrl: { ensureStarted(opts?: { hosted?: boolean }): void; stop(): void; isRunning(): boolean }) => {
+        gatewayControl = ctrl
+      },
+      enumerable: false,
+    })
     Object.defineProperty(gatewayConfig, 'gatewayEvent', { value: gatewayEvent, enumerable: false })
     Object.defineProperty(gatewayConfig, 'onGatewayPort', {
       value: (p: unknown) => {
@@ -1851,8 +1867,22 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           edgeRelayOrigin: OFFICIAL_PAIRING_ORIGIN,
           onHostedFrame: (bytes) => { hostedSplice?.handleFrame(bytes) },
           onHostedReceiveReady: () => {
+            const curOrigin = engine.hostedContext?.().gatewayOrigin ?? null
+            if (!isOfficialGatewayOrigin(curOrigin, OFFICIAL_PAIRING_ORIGIN)) {
+              hostedManager?.stop()
+              hostedSplice?.reset()
+              return
+            }
+            gatewayControl?.ensureStarted({ hosted: true })
             hostedManager?.start()
             void hostedManager?.syncOnce().catch(() => {})
+          },
+          onLeave: () => {
+            hostedManager?.stop()
+            hostedSplice?.reset()
+            if (!hasExplicitLocalIngress(resolveConfig(config, readFileConfig(), process.env).values)) {
+              gatewayControl?.stop()
+            }
           },
           log: (line) => { ring.push('info', 'peer: %s', line) },
           debug: (line) => { ring.push('debug', 'peer: %s', line) },
@@ -1869,6 +1899,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
               getContext: () => engine.hostedContext?.() ?? { gatewayOrigin: null, networkId: null, relayId: null, generation: undefined },
               getLocalGatewayPort: () => servingHostedGatewayPort?.() ?? null,
               getHostedSecret: () => servingHostedSecret ?? '',
+              allowedGatewayOrigin: OFFICIAL_PAIRING_ORIGIN,
               onLog: (line) => { ring.push('warn', 'hosted-manager: %s', line) },
             })
             hostedDirectBridge = new HostedDirectBridge({
@@ -1938,6 +1969,15 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       try {
         const off = ctx.on('loader/volatile-update', (paths) => {
           peerEngine?.refreshMounts()
+          if (effective.values.role === 'peer') {
+            const currentValues = resolveConfig(config, readFileConfig(), process.env).values
+            const isOfficialNow = isOfficialGatewayOrigin(peerEngine?.hostedContext?.().gatewayOrigin ?? null, OFFICIAL_PAIRING_ORIGIN)
+            if (isOfficialNow || hasExplicitLocalIngress(currentValues)) {
+              gatewayControl?.ensureStarted({ hosted: isOfficialNow })
+            } else {
+              gatewayControl?.stop()
+            }
+          }
           if (!volatileUpdateTouchesServerName(paths)) return
           const name = unwrapVolatile(row.serverName)
           if (typeof name === 'string' && name.trim() !== '') {

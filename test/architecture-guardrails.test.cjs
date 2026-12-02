@@ -552,6 +552,7 @@ test('④-behavioral admin: management routes reject via-gateway before same-ori
 
   const POLICY = new Map([
     [admin.ADMIN_PAIR_ROUTE, { methods: ['POST'], expect: 'reject' }],
+    [admin.ADMIN_HOSTED_TICKET_ROUTE, { methods: ['POST'], expect: 'reject' }],
     [admin.ADMIN_ACTION_ROUTE, { methods: ['POST'], expect: 'reject' }],
     [admin.ADMIN_PUSH_TEST_ROUTE, { methods: ['POST'], expect: 'reject' }],
     [admin.ADMIN_PLUGIN_BRIDGE_ROUTE, { methods: ['GET'], expect: 'reject' }],

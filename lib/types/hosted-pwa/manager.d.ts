@@ -25,6 +25,7 @@ export interface HostedCertOrder {
     expiresAt: number | null;
     error: string | null;
 }
+export declare function isOfficialGatewayOrigin(gatewayOrigin: string | null | undefined, expectedOrigin: string | null | undefined): boolean;
 export interface HostedPwaManagerOptions {
     dshHome: string;
     identity: {
@@ -40,6 +41,7 @@ export interface HostedPwaManagerOptions {
     };
     getLocalGatewayPort: () => number | null;
     getHostedSecret: () => string;
+    allowedGatewayOrigin?: string;
     fetchImpl?: typeof fetch;
     now?: () => number;
     syncIntervalMs?: number;

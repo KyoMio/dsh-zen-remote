@@ -26,9 +26,13 @@ const CONFIG_ENV = {
 }
 
 export function apply(ctx, config) {
-  const values = resolveConfig(config ?? {}, readFileConfig(), process.env).values
   const timer = ctx.get('timer')
   let handle = null
+  let running = false
+  let currentHosted = Boolean(config && typeof config === 'object' && config.hostedActive)
+  let desiredHosted = currentHosted
+  let starting = false
+  let generation = 0
   // 行销毁标志：resolveExecutable 的 await 期间插件行可能正好被销毁（配置变更
   // 重启），此时清理函数看到的 handle 还是 null、无从 terminate；等 await 返回
   // 后照样 spawn 的话，子进程从此没人管（子进程归 subprocess 服务管，不随调用
@@ -43,7 +47,8 @@ export function apply(ctx, config) {
      的字段必须删掉子进程里的同名变量——宿主环境里残留的非法值（如
      LAN_GATE_TARGET_PORT=xyz）若原样漏过去，子进程鉴权地址会变成
      127.0.0.1:NaN。 */
-  const childEnv = () => {
+  const childEnv = (hostedEnabled) => {
+    const values = resolveConfig(config ?? {}, readFileConfig(), process.env).values
     const env = { ...process.env }
     for (const [key, envName] of Object.entries(CONFIG_ENV)) {
       if (values[key] !== undefined) env[envName] = String(values[key])
@@ -52,7 +57,7 @@ export function apply(ctx, config) {
     const relaySecret = config && typeof config === 'object' ? config.relaySecret : undefined
     if (typeof relaySecret === 'string' && relaySecret !== '') env.LAN_GATE_RELAY_SECRET = relaySecret
     else delete env.LAN_GATE_RELAY_SECRET
-    const hostedSecret = config && typeof config === 'object' ? config.hostedSecret : undefined
+    const hostedSecret = hostedEnabled && config && typeof config === 'object' ? config.hostedSecret : undefined
     if (typeof hostedSecret === 'string' && hostedSecret !== '') {
       env.LAN_GATE_HOSTED_SECRET = hostedSecret
       env.LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT = values.hostedAutoApproveSameAccount ? 'true' : 'false'
@@ -75,16 +80,19 @@ export function apply(ctx, config) {
     } else {
       delete env.LAN_GATE_HOSTED_GRANT_VERIFY_URL
     }
-    return env
+    return { env, values }
   }
 
-  const start = async () => {
+  const start = async (hostedFlag) => {
+    const myGen = ++generation
+    starting = true
+    currentHosted = hostedFlag
     try {
       // 0.1.2 起浏览器要签名 cookie 才能进；token 只有 `GET /?token=` 一处收。
       // authenticatedUrl 是 connection 服务的公开方法，0.1.1 没有它——用它是不是
       // 函数来判断跑在哪一版，比看版本号可靠。只把这个 URL 交给子进程，密钥一律
       // 不传。
-      const env = childEnv()
+      const { env, values } = childEnv(hostedFlag)
       const targetPort = Number(env.LAN_GATE_TARGET_PORT || 3080)
       const proto = (ctx.webServer && typeof ctx.webServer.protocol === 'string')
         ? ctx.webServer.protocol
@@ -115,7 +123,7 @@ export function apply(ctx, config) {
         }
       }
       const resolvedNode = await ctx.subprocess.resolveExecutable('node').catch(() => process.execPath)
-      if (disposed) return
+      if (disposed || myGen !== generation) return
       // Windows 桌面端下 PATH 最前面是 runtime/bin/node.cmd 批处理脚本；而
       // DSH Windows Job Runner 底层走 Win32 CreateProcessW 直接启动目标程序，
       // 传 .cmd/.bat 会立即报 Win32 error 193 (EFTYPE / %1 不是有效的 Win32 应用程序)
@@ -140,16 +148,23 @@ export function apply(ctx, config) {
         },
         graceMs: 3000
       })
-      if (disposed) {
+      if (disposed || myGen !== generation) {
         try { handle.terminate() } catch (e) {}
         handle = null
+        running = false
+        starting = false
         return
       }
+      starting = false
+      running = true
       try { config?.gatewayEvent?.('spawn', { port: values.port }) } catch (e) {}
+      const spawnedHandle = handle
       handle.done.then((outcome) => {
+        if (handle === spawnedHandle) running = false
         console.log(`[dsh-zen-remote-gateway] gateway exited code=${outcome.exitCode} signal=${outcome.signal}`)
         try { config?.gatewayEvent?.('exit', { code: outcome.exitCode, signal: outcome.signal }) } catch (e) {}
       }).catch((err) => {
+        if (handle === spawnedHandle) running = false
         console.error(`[dsh-zen-remote-gateway] spawn failed: ${String(err && err.message || err)}`)
         try { config?.gatewayEvent?.('exit', { error: String(err && err.message || err) }) } catch (e) {}
       })
@@ -191,16 +206,49 @@ export function apply(ctx, config) {
         timer.timeout(drainOnce, 4500)
       }
     } catch (err) {
+      starting = false
       console.error(`[dsh-zen-remote-gateway] ${String(err && err.message || err)}`)
     }
   }
 
-  start()
+  const stopChild = () => {
+    generation += 1
+    starting = false
+    running = false
+    currentHosted = false
+    if (handle) {
+      const h = handle
+      handle = null
+      try { h.terminate() } catch (e) {}
+      try { config?.gatewayEvent?.('exit', { code: 0, signal: 'SIGTERM' }) } catch (e) {}
+    }
+  }
+
+  const ensureStarted = (opts) => {
+    if (disposed) return
+    const nextHosted = opts && typeof opts.hosted === 'boolean' ? opts.hosted : desiredHosted
+    desiredHosted = nextHosted
+    if ((running || starting) && currentHosted === nextHosted) return
+    if (handle !== null || starting) stopChild()
+    void start(nextHosted)
+  }
+
+  try {
+    config?.onGatewayControl?.({
+      ensureStarted,
+      stop: stopChild,
+      isRunning: () => running || starting,
+    })
+  } catch (e) {}
+
+  if (!config?.deferStart) {
+    void start(desiredHosted)
+  }
 
   ctx.effect(() => {
     return () => {
       disposed = true
-      if (handle) { try { handle.terminate() } catch (e) {} }
+      stopChild()
     }
   })
 }

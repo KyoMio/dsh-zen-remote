@@ -12,6 +12,7 @@ export declare const ADMIN_ACTION_ROUTE = "/_dsh/zen-remote/admin/action";
 export declare const ADMIN_PUSH_TEST_ROUTE = "/_dsh/zen-remote/admin/push-test";
 export declare const ADMIN_SHARES_ROUTE = "/_dsh/zen-remote/admin/shares";
 export declare const ADMIN_PLUGIN_BRIDGE_ROUTE = "/_dsh/zen-remote/admin/plugin-bridge";
+export declare const ADMIN_HOSTED_TICKET_ROUTE = "/_dsh/zen-remote/admin/hosted-ticket";
 export type AdminAdmission = {
     readonly peer: unknown;
 } | {

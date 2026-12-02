@@ -73,57 +73,52 @@ beforeEach(() => {
   onUpstreamSocket = null
 })
 
-test('gateway logo proxy: an unpaired visitor gets the upstream favicon verbatim on both fixed paths', async () => {
-  const upstreamBody = '<svg xmlns="http://www.w3.org/2000/svg"><text>logo</text></svg>'
-  sharedHandler = (_req, res) => {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-    res.end(upstreamBody)
+test('gateway logo route: serves built-in Zen Remote SVGs on both exact paths without calling upstream', async () => {
+  sharedHandler = () => {
+    throw new Error('logo route must not proxy upstream third-party icons')
   }
   for (const p of ['/lan-gate/logo.svg', '/lan-gate/logo-dark.svg']) {
     const res = await request(SHARED_PORT, { path: p, headers: REMOTE_HEADERS })
     assert.strictEqual(res.status, 200, p)
     assert.strictEqual(res.headers['content-type'], 'image/svg+xml', p)
     assert.strictEqual(res.headers['x-content-type-options'], 'nosniff')
-    assert.strictEqual(res.body, upstreamBody, p)
+    assert.ok(res.body.includes('<svg') && res.body.includes('Zen Remote'), p)
   }
+  assert.strictEqual(sharedSeen.length, 0)
 })
 
-test('gateway logo proxy: an upstream miss answers 404 on the logo route', async () => {
-  sharedHandler = (req, res) => {
-    if (req.url === '/favicon.svg' || req.url === '/favicon-dark.svg') {
-      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
-      res.end('upstream-404')
-      return
-    }
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-    res.end(defaultPage())
-  }
-  for (const p of ['/lan-gate/logo.svg', '/lan-gate/logo-dark.svg']) {
-    const res = await request(SHARED_PORT, { path: p, headers: REMOTE_HEADERS })
-    assert.strictEqual(res.status, 404, p)
-  }
+test('gateway logo route: response headers are whitelisted, 200 carries CSP + nosniff; POST 405, HEAD bodyless', async () => {
+  const res = await request(SHARED_PORT, { path: '/lan-gate/logo.svg', headers: REMOTE_HEADERS })
+  assert.strictEqual(res.status, 200)
+  assert.strictEqual(res.headers['content-type'], 'image/svg+xml')
+  assert.strictEqual(res.headers['content-security-policy'], "default-src 'none'")
+  assert.strictEqual(res.headers['x-content-type-options'], 'nosniff')
+  assert.strictEqual(res.headers['cache-control'], 'public, max-age=300')
+
+  const post = await request(SHARED_PORT, { method: 'POST', path: '/lan-gate/logo.svg', headers: REMOTE_HEADERS, body: {} })
+  assert.strictEqual(post.status, 405)
+
+  const head = await request(SHARED_PORT, { method: 'HEAD', path: '/lan-gate/logo.svg', headers: REMOTE_HEADERS })
+  assert.strictEqual(head.status, 200)
+  assert.strictEqual(head.headers['content-type'], 'image/svg+xml')
+  assert.strictEqual(head.body, '', 'HEAD answers headers only')
 })
 
-test('gateway logo proxy: the allowlist is exact — lookalike paths hit the pairing wall, and a query never reaches upstream', async () => {
-  for (const p of ['/lan-gate/logo.svg/../x', '/lan-gate/logo.svg%2f..', '/favicon.svg', '/lan-gate/logo.svgx']) {
+test('gateway logo route: lookalike paths and path variants hit the pairing wall', async () => {
+  for (const p of ['/lan-gate/logo.svg/../x', '/lan-gate/logo.svg%2f..', '/favicon.svg', '/lan-gate/logo.svgx', '//lan-gate/logo.svg', '/LAN-GATE/logo.svg', '/lan-gate/logo.svg;x', 'http://evil.example/lan-gate/logo.svg']) {
     const res = await request(SHARED_PORT, { path: p, headers: REMOTE_HEADERS })
     assert.strictEqual(res.status, 401, p)
-    assert.ok(res.body.includes('id="code"'), p + ' gets the pairing page, not upstream content')
+    assert.ok(res.body.includes('id="code"'), p + ' gets the pairing page, not the logo')
   }
-  const res = await request(SHARED_PORT, { path: '/lan-gate/logo.svg?x=/api/secret', headers: REMOTE_HEADERS })
-  assert.strictEqual(res.status, 200)
-  const faviconCalls = sharedSeen.filter((call) => call.path.indexOf('/favicon') === 0)
-  assert.deepEqual(faviconCalls.map((call) => call.path), ['/favicon.svg'])
-  assert.ok(sharedSeen.every((call) => call.path.indexOf('/api/') !== 0), 'no other upstream path was touched')
 })
 
-test('gateway pairing page: DSH-styled shell with the proxied logo and the original form contract', async () => {
+test('gateway pairing page: styled shell with Zen Remote logo and the original form contract', async () => {
   const page = await request(SHARED_PORT, { path: '/', headers: REMOTE_HEADERS })
   assert.strictEqual(page.status, 401)
   assert.ok(page.body.includes('<picture class="logo">'), 'the logo is a picture element')
   assert.ok(page.body.includes('/lan-gate/logo.svg') && page.body.includes('/lan-gate/logo-dark.svg'))
   assert.ok(page.body.includes('media="(prefers-color-scheme: dark)"'), 'dark-mode sources/theme-color are present')
-  assert.ok(page.body.includes('#f7f8fa') && page.body.includes('#151517'), 'the DSH light/dark page backgrounds')
+  assert.ok(page.body.includes('#f7f8fa') && page.body.includes('#151517'), 'light/dark page backgrounds')
   for (const id of ['id="code"', 'id="name"', 'id="go"', 'id="err"']) {
     assert.ok(page.body.includes(id), id + ' survives the restyle')
   }
@@ -137,69 +132,6 @@ test('gateway pairing page: shows the settings hint once in each language', asyn
     assert.ok(visibleHtml.match(/<p class="sub">[^<]+<\/p>/)?.[0].includes(settings), lang)
     assert.strictEqual(visibleHtml.split(settings).length - 1, 1, lang)
   }
-})
-
-test('gateway logo proxy (T71-fix): response headers are whitelisted, 200 carries CSP + nosniff; POST 405, HEAD bodyless', async () => {
-  sharedHandler = (_req, res) => {
-    res.writeHead(200, { 'Content-Type': 'image/svg+xml', 'Set-Cookie': 'up=1', 'X-Up-Leak': 'yes', 'Cache-Control': 'no-store' })
-    res.end('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')
-  }
-  const res = await request(SHARED_PORT, { path: '/lan-gate/logo.svg', headers: REMOTE_HEADERS })
-  assert.strictEqual(res.status, 200)
-  assert.strictEqual(res.headers['content-type'], 'image/svg+xml')
-  assert.strictEqual(res.headers['content-security-policy'], "default-src 'none'")
-  assert.strictEqual(res.headers['x-content-type-options'], 'nosniff')
-  assert.strictEqual(res.headers['cache-control'], 'public, max-age=300', 'the whitelisted directive, not the upstream\'s')
-  assert.strictEqual(res.headers['set-cookie'], undefined, 'the upstream cookie stays upstream')
-  assert.strictEqual(res.headers['x-up-leak'], undefined, 'custom upstream headers stay upstream')
-
-  const post = await request(SHARED_PORT, { method: 'POST', path: '/lan-gate/logo.svg', headers: REMOTE_HEADERS, body: {} })
-  assert.strictEqual(post.status, 405)
-
-  const head = await request(SHARED_PORT, { method: 'HEAD', path: '/lan-gate/logo.svg', headers: REMOTE_HEADERS })
-  assert.strictEqual(head.status, 200)
-  assert.strictEqual(head.headers['content-type'], 'image/svg+xml')
-  assert.strictEqual(head.body, '', 'HEAD answers headers only')
-})
-
-test('gateway logo proxy (T71-fix): path variants — doubled slashes, case, parameters, absolute-form — all hit the pairing wall', async () => {
-  for (const p of ['//lan-gate/logo.svg', '/LAN-GATE/logo.svg', '/lan-gate/logo.svg;x', 'http://evil.example/lan-gate/logo.svg']) {
-    const res = await request(SHARED_PORT, { path: p, headers: REMOTE_HEADERS })
-    assert.strictEqual(res.status, 401, p)
-    assert.ok(res.body.includes('id="code"'), p + ' gets the pairing page, not the logo')
-  }
-})
-
-test('gateway logo proxy (T71-fix): a silent upstream is torn down when the visitor leaves, and times out to 404', async () => {
-  const sockets = new Set()
-  let closes = 0
-  const upstream = http.createServer((req, _res) => { req.resume() })
-  upstream.on('connection', (sock) => { sockets.add(sock); sock.on('close', () => { closes += 1; sockets.delete(sock) }) })
-  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
-  const gw = startGateway(0, upstream.address().port, { LAN_GATE_LOGO_TIMEOUT_MS: '120' })
-  const port = await gw.ready
-  try {
-    let sawUpstreamReq = false
-    upstream.on('request', () => { sawUpstreamReq = true })
-    const visitor = net.connect(port, '127.0.0.1', () => {
-      visitor.write('GET /lan-gate/logo.svg HTTP/1.1\r\nHost: gw\r\nX-Forwarded-For: 203.0.113.9\r\nX-Forwarded-Proto: https\r\n\r\n')
-    })
-    visitor.on('error', () => {})
-    const deadline1 = Date.now() + 2000
-    while (!sawUpstreamReq && Date.now() < deadline1) await new Promise((r) => setTimeout(r, 10))
-    assert.ok(sawUpstreamReq, 'upstream received the logo request')
-    visitor.destroy()
-    const deadline2 = Date.now() + 2000
-    while ((sockets.size > 0 || closes < 1) && Date.now() < deadline2) await new Promise((r) => setTimeout(r, 10))
-    assert.equal(sockets.size, 0, 'no upstream socket left for the disconnected visitor')
-    assert.ok(closes >= 1, 'the upstream saw its connection close')
-
-    const t0 = Date.now()
-    const res = await request(port, { path: '/lan-gate/logo-dark.svg', headers: REMOTE_HEADERS })
-    const elapsed = Date.now() - t0
-    assert.strictEqual(res.status, 404)
-    assert.ok(elapsed >= 100 && elapsed < 3000, 'the answer waits out the configured timeout, then 404s (took ' + elapsed + 'ms)')
-  } finally { await stopAll(upstream, gw.child) }
 })
 
 test('gateway: starts and reports pwa:true', async () => {
@@ -539,7 +471,7 @@ test('injected HTML carries no trace of the old inline DEVICE_CSS block', async 
 test('manifest + icons are readable without the device cookie (credential-less browser fetch)', async () => {
   const manifest = await request(SHARED_PORT, { path: '/pwa/manifest.json', headers: REMOTE_HEADERS })
   assert.equal(manifest.status, 200, 'manifest served without auth')
-  assert.ok(manifest.body.includes('"DeepSeek Harness Mobile"'), 'gateway manifest, not the pairing page')
+  assert.ok(manifest.body.includes('"Zen Remote"'), 'gateway manifest carries Zen Remote brand, not the pairing page')
   const icon = await request(SHARED_PORT, { path: '/pwa/icons/icon-192.png', headers: REMOTE_HEADERS })
   assert.equal(icon.status, 200, 'icons served without auth')
   const sw = await request(SHARED_PORT, { path: '/pwa/sw.js', headers: REMOTE_HEADERS })

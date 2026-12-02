@@ -410,6 +410,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   }, [clientGate])
 
   const clientView = clientLoad.state === 'ready' || clientLoad.state === 'stale' ? clientLoad.view : undefined
+  const hostedGateway = (load.state === 'ready' || load.state === 'stale') ? load.body.gateway?.hosted : undefined
   const serverRows: readonly ClientServerView[] = clientView?.servers ?? []
   // #56: the 立即重连 entries key off the REAL offline state, never the
   // presence of a scheduled retry — the ladder can legitimately sit
@@ -712,11 +713,18 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
 
   const pairingShown = data?.pairing !== null && data?.pairing !== undefined
     || (freshPairing !== null && freshPairing.expiresAt > now)
+  const hasPendingHosted = (hostedGateway?.pendingApprovals?.length ?? 0) > 0
   useEffect(() => {
-    if (!pairingShown && !clientCountingDown) return
+    if (!pairingShown && !clientCountingDown && !hasPendingHosted) return
     const timer = window.setInterval(() => { setNow(Date.now()) }, 1000)
     return () => { window.clearInterval(timer) }
-  }, [pairingShown, clientCountingDown])
+  }, [pairingShown, clientCountingDown, hasPendingHosted])
+
+  useEffect(() => {
+    if (statusPoll !== 'admin' || hostedGateway?.enabled !== true) return
+    const timer = window.setInterval(() => { loadStatus() }, 2500)
+    return () => { window.clearInterval(timer) }
+  }, [statusPoll, hostedGateway?.enabled, loadStatus])
 
   const fieldEntries = data === undefined ? [] : Object.entries(data.fields)
   const lockedKey = fieldEntries
@@ -1663,15 +1671,47 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
 
       {!clientRole && (
         <div className="zr-settings-card">
-          <p className="zr-settings-status-line" data-down={data !== undefined && !data.gatewayReachable && !data.gatewayAbnormal ? 'true' : undefined}>
+          <p className="zr-settings-status-line" data-down={data !== undefined && !data.gatewayReachable && !data.gatewayAbnormal && !peerRole ? 'true' : undefined}>
             {data === undefined
               ? ''
               : data.gatewayAbnormal
                 ? t('settings.gatewayAbnormal', { code: data.gatewayStatus })
                 : data.gatewayReachable
                   ? t('settings.gatewayRunning', { port: data.gatewayPort ?? '?', target: data.gatewayTarget ?? '?' })
-                  : t('settings.gatewayDown')}
+                  : peerRole
+                    ? t('wizard.peer.pwaLocalClosed')
+                    : t('settings.gatewayDown')}
           </p>
+
+          {(hostedGateway?.pendingApprovals?.length ?? 0) > 0 && (
+            <div className="zr-settings-field" data-zen-remote="hosted-pending-approvals">
+              <div className="zr-settings-head">
+                <span className="zr-settings-head-title">
+                  {t('wizard.peer.pwaPendingTitle', { count: hostedGateway!.pendingApprovals!.length })}
+                </span>
+              </div>
+              {hostedGateway!.pendingApprovals!.map((req) => {
+                const remain = Math.max(0, Math.ceil((req.expiresAt - now) / 1000))
+                return (
+                  <div className="zr-settings-device" key={req.id}>
+                    <div className="zr-settings-device-head">
+                      <span className="zr-settings-device-name">{req.name || t('wizard.peer.pwaPendingFallbackName')}</span>
+                      <span className="zr-settings-badge" data-warn="true">{t('settings.pairingRemaining', { count: remain })}</span>
+                      {req.ip !== '' && <span className="zr-settings-hint">{req.ip}</span>}
+                    </div>
+                    <div className="zr-settings-device-actions">
+                      <Button variant="outline" size="sm" disabled={!localOps || localBusy} onClick={() => { void runDeviceAction({ action: 'approve-hosted', pendingId: req.id }) }}>
+                        {t('wizard.peer.pwaApprove')}
+                      </Button>
+                      <Button variant="ghost" size="sm" disabled={!localOps || localBusy} onClick={() => { void runDeviceAction({ action: 'reject-hosted', pendingId: req.id }) }}>
+                        {t('wizard.peer.pwaReject')}
+                      </Button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
 
           <h3 className="zr-settings-card-title">{t('settings.pairingTitle')}</h3>
           <div className="zr-settings-role-cards">

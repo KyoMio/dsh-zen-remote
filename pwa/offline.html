@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0f1115">
-  <title>Offline · DSH</title>
+  <title>Offline · Zen Remote</title>
   <style>
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     html, body { margin: 0; padding: 0; }
@@ -16,19 +16,25 @@
       -webkit-text-size-adjust: 100%;
     }
     .card { width: 100%; max-width: 420px; text-align: center; }
-    .dot { width: 80px; height: 80px; margin: 0 auto 20px; border-radius: 24px;
-      background: linear-gradient(135deg, #4c8dff, #7a5cff); display: flex; align-items: center;
-      justify-content: center; font-size: 34px; font-weight: 700; color: #fff; }
+    .brand { display: inline-flex; align-items: center; gap: 10px; margin: 0 auto 14px;
+      font-size: 14px; font-weight: 600; letter-spacing: .01em; color: #c7d2fe; }
+    .brand svg { width: 22px; height: 22px; display: block; flex: none; }
     h1 { font-size: 20px; margin: 0 0 8px; }
     p { font-size: 14px; line-height: 1.8; color: #9aa3b2; margin: 0; }
-    .spin { width: 38px; height: 38px; margin: 26px auto 0; border-radius: 50%;
+    .spin { width: 32px; height: 32px; margin: 24px auto 0; border-radius: 50%;
       border: 3px solid #2a2f3a; border-top-color: #4c8dff; animation: a .9s linear infinite; }
     @keyframes a { to { transform: rotate(360deg); } }
   </style>
 </head>
 <body>
   <div class="card">
-    <div class="dot">DSH</div>
+    <div class="brand">
+      <svg viewBox="0 0 256 256" fill="#5C7BFF" aria-hidden="true">
+        <path d="M74 35 H182 L236 128 L224 149 H136 L181 71 H53 Z"/>
+        <path d="M182 221 H74 L20 128 L32 107 H120 L75 185 H203 Z"/>
+      </svg>
+      <span>Zen Remote</span>
+    </div>
     <h1>Offline</h1>
     <p></p>
     <div class="spin"></div>
@@ -59,7 +65,7 @@
       }
     }
     var pair = (COPY[reason] || COPY.fallback)[zh ? 'zh' : 'en']
-    document.title = pair[0] + ' · DSH'
+    document.title = pair[0] + ' · Zen Remote'
     document.querySelector('h1').textContent = pair[0]
     document.querySelector('p').innerHTML = pair[1]
     setInterval(() => location.reload(), 5000)

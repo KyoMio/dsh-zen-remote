@@ -1,0 +1,214 @@
+'use strict'
+
+const assert = require('node:assert/strict')
+const crypto = require('node:crypto')
+const fs = require('node:fs')
+const http = require('node:http')
+const http2 = require('node:http2')
+const os = require('node:os')
+const path = require('node:path')
+const tls = require('node:tls')
+const net = require('node:net')
+const { execFileSync } = require('node:child_process')
+const test = require('node:test')
+const { pathToFileURL } = require('node:url')
+const { startGateway, stopAll, request, freePort } = require('./util.cjs')
+
+const QR_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'client-data', 'qr.js')).href
+const ADMIN_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'admin-routes.js')).href
+const CONFIG_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'config.js')).href
+
+function makeCert(dir, fqdn) {
+  const keyPath = path.join(dir, 'leaf.key.pem')
+  const certPath = path.join(dir, 'leaf.cert.pem')
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+    '-keyout', keyPath, '-out', certPath, '-days', '14', '-nodes',
+    '-subj', `/CN=${fqdn}`, '-addext', `subjectAltName=DNS:${fqdn}`
+  ], { stdio: 'ignore' })
+  return { keyPem: fs.readFileSync(keyPath, 'utf8'), certPem: fs.readFileSync(certPath, 'utf8') }
+}
+
+async function h2HostedReq(hostedPort, hostedSecret, routeId, clientIp, fqdn, certPem, headers, body) {
+  const raw = net.connect(hostedPort, '127.0.0.1')
+  await new Promise((resolve, reject) => {
+    raw.once('connect', resolve)
+    raw.once('error', reject)
+  })
+  const hmac = crypto.createHmac('sha256', hostedSecret).update(`${routeId}|1|${clientIp}`).digest('hex')
+  raw.write(`ZRH1 ${routeId} 1 ${clientIp} ${hmac}\n`)
+  const sock = tls.connect({ socket: raw, servername: fqdn, ca: certPem, checkServerIdentity: () => undefined, ALPNProtocols: ['h2'] })
+  await new Promise((resolve, reject) => { sock.once('secureConnect', resolve); sock.once('error', reject) })
+  const client = http2.connect(`https://${fqdn}`, { createConnection: () => sock })
+  try {
+    return await new Promise((resolve, reject) => {
+      const req = client.request(headers)
+      let resH = {}
+      const chunks = []
+      req.on('response', (h) => { resH = h })
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => resolve({ status: resH[':status'], headers: resH, body: Buffer.concat(chunks).toString('utf8') }))
+      req.on('error', reject)
+      if (body) req.end(body)
+      else req.end()
+    })
+  } finally {
+    client.close()
+  }
+}
+
+test('Slice 3: qrPngDataUrl produces a valid 1-bit PNG data URL', async () => {
+  const { qrPngDataUrl, qrMatrix } = await import(QR_URL)
+  const url = 'https://d-0123456789abcdef.example.test/lan-gate/hosted/redeem?ticket=abc123'
+  const matrix = qrMatrix(url)
+  assert.ok(matrix)
+  const dataUrl = qrPngDataUrl(url, { scale: 4, margin: 2 })
+  assert.ok(dataUrl && dataUrl.startsWith('data:image/png;base64,'))
+  const buf = Buffer.from(dataUrl.slice('data:image/png;base64,'.length), 'base64')
+  assert.deepEqual(buf.subarray(0, 8), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+  assert.equal(buf.subarray(12, 16).toString('ascii'), 'IHDR')
+  const expectedSize = (matrix.length + 4) * 4
+  assert.equal(buf.readUInt32BE(16), expectedSize)
+  assert.equal(buf.readUInt32BE(20), expectedSize)
+  assert.equal(buf[24], 1)
+  assert.equal(buf[25], 0)
+  assert.equal(qrPngDataUrl('x'.repeat(500)), null)
+})
+
+test('Slice 3: DEFAULTS.hostedAutoApproveSameAccount is true and admin-routes guards new hosted actions', async () => {
+  const { DEFAULTS } = await import(CONFIG_URL)
+  assert.equal(DEFAULTS.hostedAutoApproveSameAccount, true)
+
+  const { createAdminHandler, ADMIN_HOSTED_TICKET_ROUTE, ADMIN_ACTION_ROUTE, ADMIN_STATUS_ROUTE } = await import(ADMIN_URL)
+  const gw = http.createServer((req, res) => {
+    if (req.url === '/lan-gate/status') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        state: 'running',
+        hosted: { enabled: true, pendingApprovals: [{ id: 'p1', name: 'Phone', ua: 'UA', ip: '1.2.3.4', createdAt: 1, expiresAt: 9999999999999 }] },
+      }))
+      return
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, ticket: 'tk1', expiresAt: 123456, fqdn: 'd-1.example.test', loginUrl: 'https://d-1.example.test/lan-gate/hosted/redeem?ticket=tk1' }))
+  })
+  const gwPort = await freePort()
+  await new Promise((r) => gw.listen(gwPort, '127.0.0.1', r))
+  const admin = http.createServer(createAdminHandler({
+    admit: () => ({ peer: {} }),
+    gatewayBase: `http://127.0.0.1:${gwPort}`,
+    getConfig: () => ({ values: { ...DEFAULTS }, sources: Object.fromEntries(Object.keys(DEFAULTS).map((k) => [k, 'default'])) }),
+  }))
+  const adminPort = await freePort()
+  await new Promise((r) => admin.listen(adminPort, '127.0.0.1', r))
+  try {
+    const remoteTicket = await request(adminPort, {
+      method: 'POST', path: ADMIN_HOSTED_TICKET_ROUTE, headers: { 'x-zen-remote-via': 'gateway', origin: `http://127.0.0.1:${adminPort}` }, body: {},
+    })
+    assert.equal(remoteTicket.status, 403)
+
+    const remoteStatus = await request(adminPort, { path: ADMIN_STATUS_ROUTE, headers: { 'x-zen-remote-via': 'gateway' } })
+    assert.equal(remoteStatus.status, 200)
+    assert.deepEqual(JSON.parse(remoteStatus.body).gateway.hosted.pendingApprovals, [])
+
+    const localTicket = await request(adminPort, {
+      method: 'POST', path: ADMIN_HOSTED_TICKET_ROUTE, headers: { origin: `http://127.0.0.1:${adminPort}` }, body: {},
+    })
+    assert.equal(localTicket.status, 200)
+    assert.equal(JSON.parse(localTicket.body).loginUrl, 'https://d-1.example.test/lan-gate/hosted/redeem?ticket=tk1')
+
+    const localAutoToggle = await request(adminPort, {
+      method: 'POST', path: ADMIN_ACTION_ROUTE, headers: { origin: `http://127.0.0.1:${adminPort}` }, body: { action: 'set-hosted-auto-approve', enabled: false },
+    })
+    assert.equal(localAutoToggle.status, 200)
+  } finally {
+    gw.closeAllConnections?.()
+    admin.closeAllConnections?.()
+    await Promise.all([stopAll(gw, null), stopAll(admin, null)])
+  }
+})
+
+test('Slice 3: hosted ticket, set-hosted-auto-approve, and autoApprove:false pending approval end-to-end', async () => {
+  const upstreamPort = await freePort()
+  const proxyPort = await freePort()
+  const grantPort = await freePort()
+  const hostedSecret = crypto.randomBytes(32).toString('hex')
+  const routeId = 'fedcba9876543210'
+  const fqdn = `d-${routeId}.example.test`
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-ux-'))
+  const cert = makeCert(tempDir, fqdn)
+
+  const upstream = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' })
+    res.end('<html><head></head><body><div id="root">ok</div></body></html>')
+  })
+  const grantSrv = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    // Explicitly autoApprove: false (user unchecked instant sign-in on console)
+    res.end(JSON.stringify({ ok: true, sameAccount: true, autoApprove: false, deviceLabel: 'Phone Safari' }))
+  })
+  await new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r))
+  await new Promise((r) => grantSrv.listen(grantPort, '127.0.0.1', r))
+
+  const gw = startGateway(proxyPort, upstreamPort, {
+    LAN_GATE_HOSTED_SECRET: hostedSecret,
+    LAN_GATE_HOSTED_PORT: '0',
+    LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT: 'true',
+    LAN_GATE_HOSTED_GRANT_VERIFY_URL: `http://127.0.0.1:${grantPort}/verify`,
+  })
+  try {
+    await gw.ready
+    const reload = await request(gw.port, {
+      method: 'POST', path: '/lan-gate/hosted/reload-cert',
+      body: { keyPem: cert.keyPem, certPem: cert.certPem, routeId, fqdn },
+    })
+    assert.equal(reload.status, 200)
+    assert.equal(JSON.parse(reload.body).fqdn, fqdn)
+
+    const st0 = JSON.parse((await request(gw.port, { path: '/lan-gate/status' })).body)
+    const hostedPort = st0.hosted.port
+    assert.equal(st0.hosted.fqdn, fqdn)
+    assert.equal(st0.hosted.autoApproveSameAccount, true)
+
+    // Toggle autoApprove off live
+    const offRes = await request(gw.port, {
+      method: 'POST', path: '/lan-gate/action', body: { action: 'set-hosted-auto-approve', enabled: false },
+    })
+    assert.equal(offRes.status, 200)
+    const st1 = JSON.parse((await request(gw.port, { path: '/lan-gate/status' })).body)
+    assert.equal(st1.hosted.autoApproveSameAccount, false)
+
+    // Pre-approved ticket includes full fqdn + loginUrl
+    const tRes = await request(gw.port, { method: 'POST', path: '/lan-gate/hosted/preapproved-ticket', body: {} })
+    const tBody = JSON.parse(tRes.body)
+    assert.equal(tBody.ok, true)
+    assert.equal(tBody.fqdn, fqdn)
+    assert.ok(tBody.loginUrl.startsWith(`https://${fqdn}/lan-gate/hosted/redeem?ticket=`))
+
+    // Even if autoApproveSameAccount is turned back ON on desktop, autoApprove:false from console still enters pending!
+    await request(gw.port, { method: 'POST', path: '/lan-gate/action', body: { action: 'set-hosted-auto-approve', enabled: true } })
+    const pend = await h2HostedReq(hostedPort, hostedSecret, routeId, '203.0.113.5', fqdn, cert.certPem, {
+      ':method': 'POST', ':path': '/lan-gate/hosted/redeem', 'content-type': 'application/json',
+    }, JSON.stringify({ grant: 'manual-grant-token', name: 'My iPhone' }))
+    assert.equal(pend.status, 202)
+    const { pendingId } = JSON.parse(pend.body)
+
+    const st2 = JSON.parse((await request(gw.port, { path: '/lan-gate/status' })).body)
+    assert.equal(st2.hosted.pendingApprovals.length, 1)
+    assert.equal(st2.hosted.pendingApprovals[0].id, pendingId)
+
+    const app = await request(gw.port, { method: 'POST', path: '/lan-gate/action', body: { action: 'approve-hosted', pendingId } })
+    assert.equal(app.status, 200)
+    const poll = await h2HostedReq(hostedPort, hostedSecret, routeId, '203.0.113.5', fqdn, cert.certPem, {
+      ':method': 'GET', ':path': `/lan-gate/hosted/redeem/poll?pendingId=${encodeURIComponent(pendingId)}`,
+    })
+    assert.equal(poll.status, 200)
+    assert.equal(JSON.parse(poll.body).status, 'approved')
+    assert.match(String(poll.headers['set-cookie'] || ''), /lg_device=.*Secure/i)
+  } finally {
+    upstream.closeAllConnections?.()
+    grantSrv.closeAllConnections?.()
+    await Promise.all([stopAll(upstream, gw.child), stopAll(grantSrv, null)])
+    fs.rmSync(tempDir, { recursive: true, force: true })
+  }
+})

@@ -29,6 +29,7 @@ import type {
 } from '../../client-data/settings-form.ts'
 import {
   ADMIN_ACTION_ROUTE,
+  ADMIN_HOSTED_TICKET_ROUTE,
   ADMIN_PAIR_ROUTE,
   ADMIN_PLUGIN_BRIDGE_ROUTE,
   ADMIN_STATUS_ROUTE,
@@ -53,9 +54,10 @@ import {
   normalizePairingCode,
   shouldReloadAfterClientActivation,
   shouldShowPeerVersionPrompt,
+  type GatewayHostedStatus,
   type PeerStatusView,
 } from '../../client-data/settings-form.ts'
-import { qrMatrix } from '../../client-data/qr.ts'
+import { qrPngDataUrl } from '../../client-data/qr.ts'
 import { readAdminBridgeRow, togglePluginConsent, type AdminBridgeRowView } from '../../client-data/plugin-bridge.ts'
 import {
   WIZARD_CADDY_START_ROUTE,
@@ -136,16 +138,6 @@ function startFailureCopy(result: Extract<WizardVerifyStart, { ok: false }>): { 
       return { key: 'wizard.startFailedProbe', params: { detail: shape } }
     }
   }
-}
-
-function qrSvgPath(matrix: boolean[][], scale: number): string {
-  let path = ''
-  matrix.forEach((cells, row) => {
-    cells.forEach((dark, col) => {
-      if (dark) path += `M${col * scale} ${row * scale}h${scale}v${scale}h-${scale}z`
-    })
-  })
-  return path
 }
 
 const LIGHT_ORDER: readonly { key: 'wizard.verify.gateway' | 'wizard.verify.public' | 'wizard.verify.pairing'; light: keyof ReturnType<typeof deriveWizardLights> }[] = [
@@ -353,6 +345,16 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [desktopPairing, setDesktopPairing] = useState<{ code: string; expiresAt: number } | undefined>()
   const [desktopPairBusy, setDesktopPairBusy] = useState(false)
   const [desktopCopied, setDesktopCopied] = useState(false)
+  const [hostedStatus, setHostedStatus] = useState<GatewayHostedStatus | null>(null)
+  const [hostedTicketModal, setHostedTicketModal] = useState<{ loginUrl: string; qrDataUrl: string | null; expiresAt: number } | null>(null)
+  const [hostedTicketBusy, setHostedTicketBusy] = useState(false)
+  const [hostedUrlCopied, setHostedUrlCopied] = useState(false)
+  const [hostedTicketCopied, setHostedTicketCopied] = useState(false)
+  const [hostedWebPair, setHostedWebPair] = useState<{ code: string; expiresAt: number } | null>(null)
+  const [hostedWebPairBusy, setHostedWebPairBusy] = useState(false)
+  const [hostedWebPairCopied, setHostedWebPairCopied] = useState(false)
+  const [hostedAutoApproveBusy, setHostedAutoApproveBusy] = useState(false)
+  const [hostedActionBusyId, setHostedActionBusyId] = useState<string | null>(null)
   const [, setVersionDismissTick] = useState(0)
   const isVersionDismissed = (key: string): boolean => {
     try {
@@ -754,6 +756,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         if (body?.ok === true) {
           setGatewayReachable(body.gatewayReachable === true)
           setViaGateway(body.viaGateway === true)
+          setHostedStatus(body.gateway?.hosted ?? null)
           const derived = deriveSettingsView(body, { now: Date.now() })
           setAllDevices(derived.devices)
           if (derived.pairing?.role === 'desktop-client' && typeof body.gateway?.pairing?.expiresAt === 'number') {
@@ -939,8 +942,17 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }, [webPairRequested, startResult, pollVerdict])
 
+  useEffect(() => {
+    if (!effectivePeer || hostedStatus?.enabled !== true) return
+    const handle = setInterval(() => { void loadHostStatus() }, 2500)
+    return () => clearInterval(handle)
+  }, [effectivePeer, hostedStatus?.enabled, loadHostStatus])
+
   const hasActiveCountdown = (webPairRequested && startResult?.ok === true && startResult.pairingCode !== '')
     || (desktopPairing !== undefined && desktopPairing.expiresAt > now)
+    || (hostedTicketModal !== null && hostedTicketModal.expiresAt > now)
+    || (hostedWebPair !== null && hostedWebPair.expiresAt > now)
+    || (hostedStatus?.pendingApprovals?.length ?? 0) > 0
     || clientView?.nextRetryAt !== undefined
   useEffect(() => {
     if (!hasActiveCountdown) return
@@ -1492,8 +1504,93 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     servers: serverRows,
     ...(clientView !== undefined ? { maxServers: clientView.maxServers } : {}),
   })
+  const mintHostedTicket = async (): Promise<void> => {
+    if (hostedTicketBusy || disabled) return
+    setHostedTicketBusy(true)
+    setHostedTicketCopied(false)
+    try {
+      const response = await fetch(ADMIN_HOSTED_TICKET_ROUTE, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+      if (response.ok) {
+        const body = (await response.json()) as { ok?: unknown; loginUrl?: unknown; expiresAt?: unknown }
+        if (body?.ok === true && typeof body.loginUrl === 'string' && body.loginUrl !== '' && typeof body.expiresAt === 'number') {
+          setHostedTicketModal({
+            loginUrl: body.loginUrl,
+            qrDataUrl: qrPngDataUrl(body.loginUrl, { scale: 6, margin: 4 }),
+            expiresAt: body.expiresAt,
+          })
+          setNow(Date.now())
+        }
+      }
+    } catch {
+    } finally {
+      setHostedTicketBusy(false)
+    }
+  }
+
+  const mintHostedWebPair = async (): Promise<void> => {
+    if (hostedWebPairBusy || disabled) return
+    setHostedWebPairBusy(true)
+    setHostedWebPairCopied(false)
+    try {
+      const response = await fetch(ADMIN_PAIR_ROUTE, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ role: 'web' }),
+      })
+      if (response.ok) {
+        const body = (await response.json()) as { ok?: unknown; code?: unknown; expiresAt?: unknown }
+        if (body?.ok === true && typeof body.code === 'string' && typeof body.expiresAt === 'number') {
+          setHostedWebPair({ code: body.code, expiresAt: body.expiresAt })
+          setNow(Date.now())
+        }
+      }
+    } catch {
+    } finally {
+      setHostedWebPairBusy(false)
+    }
+  }
+
+  const toggleHostedAutoApprove = async (next: boolean): Promise<void> => {
+    if (hostedAutoApproveBusy || disabled) return
+    setHostedAutoApproveBusy(true)
+    setHostedStatus((prev) => (prev ? { ...prev, autoApproveSameAccount: next } : prev))
+    try {
+      await props.saveRowFields({ hostedAutoApproveSameAccount: next })
+      await fetch(ADMIN_ACTION_ROUTE, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'set-hosted-auto-approve', enabled: next }),
+      })
+      await loadHostStatus()
+    } catch {
+      await loadHostStatus()
+    } finally {
+      setHostedAutoApproveBusy(false)
+    }
+  }
+
+  const decideHostedPending = async (pendingId: string, action: 'approve-hosted' | 'reject-hosted'): Promise<void> => {
+    if (hostedActionBusyId !== null || disabled) return
+    setHostedActionBusyId(pendingId)
+    try {
+      await fetch(ADMIN_ACTION_ROUTE, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, pendingId }),
+      })
+      await loadHostStatus()
+    } catch {
+    } finally {
+      setHostedActionBusyId(null)
+    }
+  }
+
   const verified = poll?.result === 'pass'
-  const qr = startResult?.ok === true ? qrMatrix(startResult.publicUrl) : null
+  const qrImgUrl = startResult?.ok === true ? qrPngDataUrl(startResult.publicUrl, { scale: 6, margin: 4 }) : null
 
   const stepLabel = (name: WizardStep): string => wizardRole === 'peer'
     ? name === 'pick' ? (t('wizard.peer.pairing.stepRole'))
@@ -2051,49 +2148,205 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 `role: 'peer'` (targetHostSaveRole). */}
             <div className="zr-wizard-phoneSection" data-zen-remote="wizard-phone">
               <p className="zr-wizard-sectionTitle">{t('wizard.peer.pwaSectionTitle')}</p>
-              <div className="zr-wizard-serviceInfo">
-                <span className="zr-wizard-dot" data-state={gatewayReachable ? 'pass' : 'fail'} />
-                <span className="zr-wizard-lightName">
-                  {gatewayReachable
-                    ? t('wizard.overview.gatewayReady', { port: String(upstreamPortOf(wizardStatus)) })
-                    : t('wizard.overview.gatewayDown')}
-                </span>
-                <span className="zr-wizard-hint">{pathName(path)}{resolvedHostEndpoint !== '' ? ` · ${resolvedHostEndpoint}` : ''}</span>
-              </div>
-              <p className="zr-wizard-hint">
-                {allDevices.length > 0
-                  ? t('wizard.overview.devicesSummary', { web: String(webDeviceCount), desktop: String(desktopDevices.length) })
-                  : t('wizard.overview.devicesNone')}
-              </p>
-              <div className="zr-wizard-row">
-                <button
-                  type="button"
-                  className="zr-wizard-btn zr-wizard-btnPrimary"
-                  disabled={disabled}
-                  onClick={() => openWizardAt('verify', { role: 'host', target: 'web', keepPeerRole: true })}
-                >
-                  {t('wizard.peer.pairPhone')}
-                </button>
-                <button
-                  type="button"
-                  className="zr-wizard-btn"
-                  disabled={disabled}
-                  onClick={() => openWizardAt('configure', { role: 'host', keepPeerRole: true })}
-                >
-                  {t('wizard.peer.configurePhoneAccess')}
-                </button>
-                <button
-                  type="button"
-                  className="zr-wizard-btn"
-                  onClick={() => {
-                    setDeviceError(false)
-                    setRenamingDevice(null)
-                    setDevicesModalOpen(true)
-                  }}
-                >
-                  {t('wizard.peer.managePairedDevices')}
-                </button>
-              </div>
+              {(hostedStatus?.pendingApprovals?.length ?? 0) > 0 ? (
+                <div className="zr-wizard-inlineCard" data-zen-remote="wizard-hosted-pending">
+                  <p className="zr-wizard-label">
+                    {t('wizard.peer.pwaPendingTitle', { count: String(hostedStatus!.pendingApprovals!.length) })}
+                  </p>
+                  <ul className="zr-wizard-pendingList">
+                    {hostedStatus!.pendingApprovals!.map((req) => (
+                      <li key={req.id} className="zr-wizard-pendingItem">
+                        <div className="zr-wizard-bridgeMeta">
+                          <span className="zr-wizard-lightName">{req.name || t('wizard.peer.pwaPendingFallbackName')}</span>
+                          <span className="zr-wizard-hint">
+                            {[req.ip, t('wizard.pairingSeconds', { seconds: String(pairingSecondsLeft(req.expiresAt, now)) })].filter(Boolean).join(' · ')}
+                          </span>
+                        </div>
+                        <div className="zr-wizard-row">
+                          <button
+                            type="button"
+                            className="zr-wizard-btn zr-wizard-btnPrimary"
+                            disabled={disabled || hostedActionBusyId !== null}
+                            onClick={() => { void decideHostedPending(req.id, 'approve-hosted') }}
+                          >
+                            {t('wizard.peer.pwaApprove')}
+                          </button>
+                          <button
+                            type="button"
+                            className="zr-wizard-btn"
+                            disabled={disabled || hostedActionBusyId !== null}
+                            onClick={() => { void decideHostedPending(req.id, 'reject-hosted') }}
+                          >
+                            {t('wizard.peer.pwaReject')}
+                          </button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+
+              {hostedStatus?.enabled === true && hostedStatus?.certLoaded === true && typeof hostedStatus.fqdn === 'string' && hostedStatus.fqdn !== '' ? (
+                <>
+                  <div className="zr-wizard-serviceInfo">
+                    <span className="zr-wizard-dot" data-state="pass" />
+                    <span className="zr-wizard-lightName">
+                      {t('wizard.peer.pwaHostedReady', { url: `https://${hostedStatus.fqdn}/` })}
+                    </span>
+                    <button
+                      type="button"
+                      className="zr-wizard-linkBtn"
+                      onClick={() => {
+                        void copyTextToClipboard(`https://${hostedStatus.fqdn}/`).then((ok) => {
+                          if (ok) {
+                            setHostedUrlCopied(true)
+                            setTimeout(() => setHostedUrlCopied(false), 1800)
+                          }
+                        })
+                      }}
+                    >
+                      {hostedUrlCopied ? t('wizard.card.copied') : t('wizard.peer.pwaCopyUrl')}
+                    </button>
+                  </div>
+                  <p className="zr-wizard-hint">
+                    {allDevices.length > 0
+                      ? t('wizard.overview.devicesSummary', { web: String(webDeviceCount), desktop: String(desktopDevices.length) })
+                      : t('wizard.overview.devicesNone')}
+                  </p>
+                  <div className="zr-wizard-row">
+                    <button
+                      type="button"
+                      className="zr-wizard-btn zr-wizard-btnPrimary"
+                      disabled={disabled || hostedTicketBusy}
+                      onClick={() => { void mintHostedTicket() }}
+                    >
+                      {hostedTicketBusy ? t('settings.pairingGenerating') : t('wizard.peer.pwaDirectQr')}
+                    </button>
+                    <button
+                      type="button"
+                      className="zr-wizard-btn"
+                      disabled={disabled || hostedWebPairBusy}
+                      onClick={() => { void mintHostedWebPair() }}
+                    >
+                      {hostedWebPairBusy ? t('settings.pairingGenerating') : t('wizard.peer.pwaPairCode')}
+                    </button>
+                    <button
+                      type="button"
+                      className="zr-wizard-btn"
+                      onClick={() => {
+                        setDeviceError(false)
+                        setRenamingDevice(null)
+                        setDevicesModalOpen(true)
+                      }}
+                    >
+                      {t('wizard.peer.managePairedDevices')}
+                    </button>
+                    <button
+                      type="button"
+                      className="zr-wizard-linkBtn"
+                      disabled={disabled}
+                      onClick={() => openWizardAt('configure', { role: 'host', keepPeerRole: true })}
+                    >
+                      {t('wizard.peer.pwaConfigSelfHosted')}
+                    </button>
+                  </div>
+                  {hostedWebPair !== null && hostedWebPair.expiresAt > now ? (
+                    <div className="zr-wizard-inlineCard" data-zen-remote="wizard-hosted-pair-code">
+                      <div className="zr-wizard-row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span className="zr-wizard-label">{t('wizard.peer.pwaPairCodeBoxTitle')}</span>
+                        <span className="zr-wizard-countdown">
+                          {t('wizard.pairingSeconds', { seconds: String(pairingSecondsLeft(hostedWebPair.expiresAt, now)) })}
+                        </span>
+                      </div>
+                      <div className="zr-wizard-row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                        <p className="zr-wizard-code" style={{ margin: 0 }}>{hostedWebPair.code}</p>
+                        <button
+                          type="button"
+                          className="zr-wizard-btn"
+                          onClick={() => {
+                            void copyTextToClipboard(hostedWebPair.code).then((ok) => {
+                              if (ok) {
+                                setHostedWebPairCopied(true)
+                                setTimeout(() => setHostedWebPairCopied(false), 1800)
+                              }
+                            })
+                          }}
+                        >
+                          {hostedWebPairCopied ? t('wizard.card.copied') : t('wizard.card.copy')}
+                        </button>
+                      </div>
+                      <p className="zr-wizard-hint" style={{ margin: 0 }}>{t('wizard.peer.pwaPairCodeHint')}</p>
+                    </div>
+                  ) : null}
+                  <div className="zr-wizard-switchRow">
+                    <div className="zr-wizard-bridgeMeta">
+                      <span className="zr-wizard-lightName">{t('wizard.peer.pwaAutoApprove')}</span>
+                      <span className="zr-wizard-hint">{t('wizard.peer.pwaAutoApproveHint')}</span>
+                    </div>
+                    <Switch
+                      checked={hostedStatus.autoApproveSameAccount !== false}
+                      disabled={disabled || hostedAutoApproveBusy}
+                      label={t('wizard.peer.pwaAutoApprove')}
+                      onChange={(next) => { void toggleHostedAutoApprove(next) }}
+                    />
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="zr-wizard-serviceInfo">
+                    <span
+                      className="zr-wizard-dot"
+                      data-state={gatewayReachable ? 'pass' : (wizardStatus?.mode === 'off' || wizardStatus?.mode === undefined) ? 'pending' : 'fail'}
+                    />
+                    <span className="zr-wizard-lightName">
+                      {gatewayReachable
+                        ? t('wizard.overview.gatewayReady', { port: String(upstreamPortOf(wizardStatus)) })
+                        : (wizardStatus?.mode === 'off' || wizardStatus?.mode === undefined)
+                          ? t('wizard.peer.pwaLocalClosed')
+                          : t('wizard.overview.gatewayDown')}
+                    </span>
+                    {gatewayReachable ? (
+                      <span className="zr-wizard-hint">{pathName(path)}{resolvedHostEndpoint !== '' ? ` · ${resolvedHostEndpoint}` : ''}</span>
+                    ) : null}
+                  </div>
+                  <p className="zr-wizard-hint">
+                    {allDevices.length > 0
+                      ? t('wizard.overview.devicesSummary', { web: String(webDeviceCount), desktop: String(desktopDevices.length) })
+                      : t('wizard.overview.devicesNone')}
+                  </p>
+                  <div className="zr-wizard-row">
+                    {gatewayReachable ? (
+                      <button
+                        type="button"
+                        className="zr-wizard-btn zr-wizard-btnPrimary"
+                        disabled={disabled}
+                        onClick={() => openWizardAt('verify', { role: 'host', target: 'web', keepPeerRole: true })}
+                      >
+                        {t('wizard.peer.pairPhone')}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className={`zr-wizard-btn${!gatewayReachable ? ' zr-wizard-btnPrimary' : ''}`}
+                      disabled={disabled}
+                      onClick={() => openWizardAt('configure', { role: 'host', keepPeerRole: true })}
+                    >
+                      {t('wizard.peer.configurePhoneAccess')}
+                    </button>
+                    <button
+                      type="button"
+                      className="zr-wizard-btn"
+                      onClick={() => {
+                        setDeviceError(false)
+                        setRenamingDevice(null)
+                        setDevicesModalOpen(true)
+                      }}
+                    >
+                      {t('wizard.peer.managePairedDevices')}
+                    </button>
+                  </div>
+                </>
+              )}
               {serverScopeBridges.length > 0 ? (
                 <div className="zr-wizard-bridgeSection">
                   <div className="zr-wizard-bridgeHead">
@@ -3013,21 +3266,16 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         <>
                           {webPairRequested && startResult?.ok === true && startResult.pairingCode !== '' ? (
                             <div className="zr-wizard-pairPanel">
-                              <svg
-                                className="zr-wizard-qr"
-                                data-usable={qr !== null}
-                                role="img"
-                                aria-label={t('wizard.qrHint')}
-                                shapeRendering="crispEdges"
-                                viewBox={qr === null ? undefined : `-16 -16 ${(qr.length + 8) * 4} ${(qr.length + 8) * 4}`}
-                              >
-                                {qr === null ? null : (
-                                  <>
-                                    <rect x={-16} y={-16} width={(qr.length + 8) * 4} height={(qr.length + 8) * 4} fill="#fff" />
-                                    <path d={qrSvgPath(qr, 4)} fill="#000" />
-                                  </>
-                                )}
-                              </svg>
+                              {qrImgUrl !== null ? (
+                                <img
+                                  className="zr-wizard-qr"
+                                  data-usable="true"
+                                  src={qrImgUrl}
+                                  alt={t('wizard.qrHint')}
+                                  width={156}
+                                  height={156}
+                                />
+                              ) : null}
                               <div className="zr-wizard-pairMeta">
                                 <span className="zr-wizard-label">{t('wizard.pairingCode')}</span>
                                 <p className="zr-wizard-code">{startResult.pairingCode}</p>
@@ -3892,6 +4140,81 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           }}
           errorCopy={(code) => peerJoinFailCopy(code, t)}
         />
+      ) : null}
+      {hostedTicketModal !== null && hostedTicketModal.expiresAt > now ? (
+        <div
+          data-zen-remote="wizard-modal"
+          onClick={() => setHostedTicketModal(null)}
+        >
+          <div
+            className="zr-wizard-modalDialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('wizard.peer.pwaTicketTitle')}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="zr-wizard-modalHeader">
+              <div className="zr-wizard-headerText">
+                <p className="zr-wizard-modalTitle">{t('wizard.peer.pwaTicketTitle')}</p>
+                <p className="zr-wizard-subtitle">{t('wizard.peer.pwaTicketSub')}</p>
+              </div>
+              <button
+                type="button"
+                className="zr-wizard-cardCloseIcon"
+                aria-label={t('wizard.card.close')}
+                onClick={() => setHostedTicketModal(null)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="zr-wizard-modalBody">
+              <div className="zr-wizard-pairPanel">
+                {hostedTicketModal.qrDataUrl !== null ? (
+                  <img
+                    className="zr-wizard-qr"
+                    data-usable="true"
+                    src={hostedTicketModal.qrDataUrl}
+                    alt={t('wizard.peer.pwaTicketTitle')}
+                    width={176}
+                    height={176}
+                  />
+                ) : null}
+                <div className="zr-wizard-pairMeta">
+                  <p className="zr-wizard-countdown">
+                    {t('wizard.pairingSeconds', { seconds: String(pairingSecondsLeft(hostedTicketModal.expiresAt, now)) })}
+                  </p>
+                  <p className="zr-wizard-urlChip">{hostedTicketModal.loginUrl}</p>
+                  <div className="zr-wizard-row">
+                    <button
+                      type="button"
+                      className="zr-wizard-btn zr-wizard-btnPrimary"
+                      onClick={() => {
+                        void copyTextToClipboard(hostedTicketModal.loginUrl).then((ok) => {
+                          if (ok) {
+                            setHostedTicketCopied(true)
+                            setTimeout(() => setHostedTicketCopied(false), 1800)
+                          }
+                        })
+                      }}
+                    >
+                      {hostedTicketCopied ? t('wizard.card.copied') : t('wizard.peer.pwaTicketCopy')}
+                    </button>
+                    {hostedTicketModal.qrDataUrl !== null ? (
+                      <a
+                        className="zr-wizard-btn"
+                        href={hostedTicketModal.qrDataUrl}
+                        download="zen-remote-mobile-login.png"
+                        style={{ textDecoration: 'none' }}
+                      >
+                        {t('wizard.peer.pwaTicketDownload')}
+                      </a>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       ) : null}
     </div>
   )
