@@ -61,7 +61,8 @@ export interface HostedDirectBridgeOptions {
   onLog?: (msg: string) => void
 }
 
-const MAX_CHUNK_BYTES = 16 * 1024
+export const MAX_CHUNK_BYTES = 16 * 1024
+export const MAX_DC_MESSAGE_BYTES = 128 * 1024
 const MAX_WS_INBOUND_BYTES = 32 * 1024 * 1024
 const MAX_WS_OUTBOUND_BYTES = 64 * 1024 * 1024
 
@@ -469,12 +470,19 @@ export class HostedDirectBridge {
 
   #sendJson(session: DirectSession, dc: NdcDataChannel, obj: Record<string, unknown>): boolean {
     if (session.closed || session.dc !== dc || !dc.isOpen()) return false
+    const serialized = JSON.stringify(obj)
+    const wireBytes = Buffer.byteLength(serialized, 'utf8')
+    if (wireBytes > MAX_DC_MESSAGE_BYTES) {
+      this.opts.onLog?.(`datachannel message exceeds safe wire limit (${wireBytes} > ${MAX_DC_MESSAGE_BYTES}), closing session ${session.sessionId}`)
+      this.#closeSession(session.sessionId)
+      return false
+    }
     if (session.outQueue.length >= 4096) {
       this.opts.onLog?.(`datachannel outbound queue full (${session.outQueue.length}), closing session ${session.sessionId}`)
       this.#closeSession(session.sessionId)
       return false
     }
-    session.outQueue.push(JSON.stringify(obj))
+    session.outQueue.push(serialized)
     if (session.outQueue.length >= 64) {
       for (const target of session.pauseTargets) {
         try { target.pause() } catch { /* ignore */ }

@@ -29,6 +29,8 @@ export interface HostedDirectBridgeOptions {
     gatherTimeoutMs?: number;
     onLog?: (msg: string) => void;
 }
+export declare const MAX_CHUNK_BYTES: number;
+export declare const MAX_DC_MESSAGE_BYTES: number;
 export declare function isHostedForbiddenPath(rawUrl: string): boolean;
 export declare function listDesktopDirectHostIps(): string[];
 export declare class HostedDirectBridge {

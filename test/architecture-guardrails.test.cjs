@@ -1024,3 +1024,180 @@ test('⑧ composer input detection uses src/client/compat/composer-input.ts (no 
     `禁止手写仅匹配 textarea 的选择器或 tagName 判断（命中：${offenders[0] ?? ''}）。请改用 src/client/compat/composer-input.ts 的 COMPOSER_INPUT_SELECTOR / findComposerField / findComposerInput。`,
   )
 })
+
+// ---------------------------------------------------------------------------
+// ⑨ WebRTC DataChannel protocol invariants: single queued sendMessage(),
+// no retry-on-false duplication, wire-size cap well under libdatachannel's
+// 262,144B hard limit, keepalive refresh before pong early-return, and static
+// WebSocket readyState constants on DirectAwareWebSocket.
+// ---------------------------------------------------------------------------
+function evalNumericLiteralExpr(expr) {
+  if (!expr) return null
+  if (ts.isNumericLiteral(expr)) return Number(expr.text)
+  if (ts.isParenthesizedExpression(expr)) return evalNumericLiteralExpr(expr.expression)
+  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.AsteriskToken) {
+    const l = evalNumericLiteralExpr(expr.left)
+    const r = evalNumericLiteralExpr(expr.right)
+    return l !== null && r !== null ? l * r : null
+  }
+  return null
+}
+
+function scanWebRtcDirectProtocolViolations({ bridgeText, clientText }) {
+  const offenders = []
+
+  // Bridge AST checks
+  const bridgeSf = ts.createSourceFile('src/hosted-pwa/direct-bridge.ts', bridgeText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  let maxChunkBytes = null
+  let maxDcMsgBytes = null
+  let hasSendJsonWireCap = false
+  const sendMessageCalls = []
+
+  const visitBridge = (node, enclosingMethod) => {
+    let nextMethod = enclosingMethod
+    if (ts.isMethodDeclaration(node) && (ts.isIdentifier(node.name) || ts.isPrivateIdentifier(node.name))) {
+      nextMethod = node.name.text
+    }
+
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
+      if (node.name.text === 'MAX_CHUNK_BYTES') maxChunkBytes = evalNumericLiteralExpr(node.initializer)
+      if (node.name.text === 'MAX_DC_MESSAGE_BYTES') maxDcMsgBytes = evalNumericLiteralExpr(node.initializer)
+    }
+
+    if (nextMethod === '#sendJson' && ts.isIdentifier(node) && node.text === 'MAX_DC_MESSAGE_BYTES') {
+      hasSendJsonWireCap = true
+    }
+
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === 'sendMessage'
+    ) {
+      sendMessageCalls.push({ line: lineOf(bridgeSf, node), method: nextMethod, parentKind: node.parent?.kind })
+      if (nextMethod !== '#pumpOutQueue') {
+        offenders.push(`direct-bridge:${lineOf(bridgeSf, node)} sendMessage() called outside #pumpOutQueue`)
+      }
+      if (!ts.isExpressionStatement(node.parent)) {
+        offenders.push(`direct-bridge:${lineOf(bridgeSf, node)} sendMessage() return value must not be inspected (false means queued, not dropped)`)
+      }
+    }
+    ts.forEachChild(node, (child) => visitBridge(child, nextMethod))
+  }
+  ts.forEachChild(bridgeSf, (child) => visitBridge(child, null))
+
+  if (sendMessageCalls.length !== 1) {
+    offenders.push(`direct-bridge: expected exactly 1 sendMessage() site inside #pumpOutQueue, found ${sendMessageCalls.length}`)
+  }
+  if (maxChunkBytes === null || maxChunkBytes > 65536) {
+    offenders.push(`direct-bridge: MAX_CHUNK_BYTES must be <= 65536 (got ${String(maxChunkBytes)})`)
+  }
+  if (maxDcMsgBytes === null || maxDcMsgBytes >= 262144 || !hasSendJsonWireCap) {
+    offenders.push(`direct-bridge: MAX_DC_MESSAGE_BYTES must be < 262144 and enforced inside #sendJson (got ${String(maxDcMsgBytes)}, guarded=${hasSendJsonWireCap})`)
+  }
+
+  // Client AST checks
+  const clientSf = ts.createSourceFile('pwa/direct-client.js', clientText, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+  let clientChunkBytes = null
+  let onDcMessageFn = null
+  const wsStaticConsts = new Set()
+
+  const visitClient = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === 'MAX_CHUNK_BYTES') {
+      clientChunkBytes = evalNumericLiteralExpr(node.initializer)
+    }
+    if (ts.isFunctionDeclaration(node) && node.name?.text === 'onDcMessage') {
+      onDcMessageFn = node
+    }
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isPropertyAccessExpression(node.left) &&
+      ts.isPropertyAccessExpression(node.left.expression) &&
+      node.left.expression.name.text === 'WebSocket' &&
+      ts.isIdentifier(node.left.expression.expression) &&
+      node.left.expression.expression.text === 'window'
+    ) {
+      wsStaticConsts.add(node.left.name.text)
+    }
+    ts.forEachChild(node, visitClient)
+  }
+  ts.forEachChild(clientSf, visitClient)
+
+  if (clientChunkBytes !== 16384) {
+    offenders.push(`direct-client: MAX_CHUNK_BYTES must equal 16384 (got ${String(clientChunkBytes)})`)
+  }
+  for (const k of ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED']) {
+    if (!wsStaticConsts.has(k)) offenders.push(`direct-client: window.WebSocket.${k} static constant missing`)
+  }
+  if (!onDcMessageFn || !onDcMessageFn.body) {
+    offenders.push('direct-client: onDcMessage function missing')
+  } else {
+    let lastPongAssignPos = null
+    let pongBranchPos = null
+    const scanOnDc = (node) => {
+      if (
+        lastPongAssignPos === null &&
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+        ts.isIdentifier(node.left) &&
+        node.left.text === 'lastPongAt'
+      ) {
+        lastPongAssignPos = node.getStart(clientSf)
+      }
+      if (pongBranchPos === null && ts.isStringLiteralLike(node) && node.text === 'pong') {
+        pongBranchPos = node.getStart(clientSf)
+      }
+      ts.forEachChild(node, scanOnDc)
+    }
+    ts.forEachChild(onDcMessageFn.body, scanOnDc)
+    if (lastPongAssignPos === null || pongBranchPos === null || lastPongAssignPos > pongBranchPos) {
+      offenders.push('direct-client: onDcMessage must refresh lastPongAt before branching on pong')
+    }
+  }
+
+  return offenders
+}
+
+test('⑨ WebRTC DataChannel protocol invariants (single queued send, no false-retry, wire-size cap, keepalive refresh)', () => {
+  const realBridge = read('src/hosted-pwa/direct-bridge.ts')
+  const realClient = read('pwa/direct-client.js')
+
+  // Negative proof (a): unqueued direct sendMessage() outside #pumpOutQueue
+  const badDirectSend = scanWebRtcDirectProtocolViolations({
+    bridgeText: realBridge.replace(
+      'this.#sendJson(session, dc, { t: \'wsFrame\', id, dataB64: payload.toString(\'base64\'), binary })',
+      'dc.sendMessage(JSON.stringify({ t: \'wsFrame\', id, dataB64: payload.toString(\'base64\'), binary }))',
+    ),
+    clientText: realClient,
+  })
+  assert.ok(badDirectSend.some((msg) => msg.includes('outside #pumpOutQueue')), `missed direct sendMessage: ${JSON.stringify(badDirectSend)}`)
+
+  // Negative proof (b): testing sendMessage() return value to retry-on-false
+  const badRetry = scanWebRtcDirectProtocolViolations({
+    bridgeText: realBridge.replace('dc.sendMessage(head)', 'if (!dc.sendMessage(head)) session.outQueue.unshift(head)'),
+    clientText: realClient,
+  })
+  assert.ok(badRetry.some((msg) => msg.includes('must not be inspected')), `missed retry-on-false: ${JSON.stringify(badRetry)}`)
+
+  // Negative proof (c): oversized chunk limit / missing wire-size cap
+  const badCap = scanWebRtcDirectProtocolViolations({
+    bridgeText: realBridge.replace('export const MAX_CHUNK_BYTES = 16 * 1024', 'export const MAX_CHUNK_BYTES = 262144')
+      .replace('export const MAX_DC_MESSAGE_BYTES = 128 * 1024', 'export const MAX_DC_MESSAGE_BYTES = 512 * 1024'),
+    clientText: realClient.replace('var MAX_CHUNK_BYTES = 16384', 'var MAX_CHUNK_BYTES = 262144'),
+  })
+  assert.ok(badCap.some((msg) => msg.includes('MAX_CHUNK_BYTES')) && badCap.some((msg) => msg.includes('MAX_DC_MESSAGE_BYTES')), `missed size cap: ${JSON.stringify(badCap)}`)
+
+  // Negative proof (d): lastPongAt updated only inside pong branch
+  const badKeepalive = scanWebRtcDirectProtocolViolations({
+    bridgeText: realBridge,
+    clientText: realClient.replace('lastPongAt = Date.now()\n    var t = msg.t\n    if (t === \'pong\') {', 'var t = msg.t\n    if (t === \'pong\') {\n      lastPongAt = Date.now()'),
+  })
+  assert.ok(badKeepalive.some((msg) => msg.includes('lastPongAt')), `missed keepalive ordering: ${JSON.stringify(badKeepalive)}`)
+
+  const offenders = scanWebRtcDirectProtocolViolations({ bridgeText: realBridge, clientText: realClient })
+  assert.deepEqual(
+    offenders,
+    [],
+    `WebRTC DataChannel 协议护栏失败（命中：${offenders[0] ?? ''}）。请保持 16 KiB 分片、#sendJson <128 KiB 线长上限、仅在 #pumpOutQueue 单点无条件调用 sendMessage() 及任意消息刷新 lastPongAt。`,
+  )
+})
