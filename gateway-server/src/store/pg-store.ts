@@ -40,6 +40,7 @@ import type {
   CreateUserInput,
   EffectiveUserQuota,
   EmailOtpIssued,
+  EmailOtpPurpose,
   ExtendedSettingsPatch,
   ExtendedSystemSettings,
   GatewayStore,
@@ -188,6 +189,7 @@ interface PgPoolLike {
   query(sql: string, params?: unknown[]): Promise<{ rows: unknown[] }>;
   connect(): Promise<PgClientLike>;
   end(): Promise<void>;
+  on?(event: 'error', listener: (err: Error) => void): void;
 }
 
 type Row = Record<string, unknown>;
@@ -336,7 +338,16 @@ export class PgStore implements GatewayStore {
     if (PoolCtor === undefined) {
       throw new Error("failed to load the 'pg' module (no Pool export); install the optional pg dependency");
     }
-    const pool = new PoolCtor({ connectionString: databaseUrl, max: 10 });
+    const pool = new PoolCtor({
+      connectionString: databaseUrl,
+      max: 10,
+      connectionTimeoutMillis: 5000,
+      idleTimeoutMillis: 30_000,
+      statement_timeout: 15_000,
+    });
+    pool.on?.('error', (err) => {
+      console.error('[pg-store] unexpected pool error:', err instanceof Error ? err.message : String(err));
+    });
     const withTransaction: PgTxRunner = async (fn) => {
       const client = await pool.connect();
       try {
@@ -1095,6 +1106,13 @@ export class PgStore implements GatewayStore {
       );
       return { id, email, purpose: input.purpose, expiresAt: expiresAt.toISOString(), cooldownUntil: cooldownUntil.toISOString() };
     });
+  }
+
+  async clearEmailOtp(email: string, purpose: EmailOtpPurpose): Promise<void> {
+    await this.query('DELETE FROM email_otps WHERE email = $1 AND purpose = $2 AND consumed_at IS NULL', [
+      email.trim().toLowerCase(),
+      purpose,
+    ]);
   }
 
   async verifyAndConsumeEmailOtp(input: VerifyEmailOtpInput): Promise<void> {

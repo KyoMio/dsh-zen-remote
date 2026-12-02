@@ -768,6 +768,8 @@ export interface GatewayStore {
    * 签发把旧的未消费行置为已消费。email 统一 trim + 小写。
    */
   issueEmailOtp(input: IssueEmailOtpInput): Promise<EmailOtpIssued>;
+  /** Remove unconsumed OTP rows for (email, purpose) when email delivery fails before reaching the recipient. */
+  clearEmailOtp?(email: string, purpose: EmailOtpPurpose): Promise<void>;
   /**
    * 校验并消费验证码：错输 attempts+1 必须先提交再抛 otp-invalid / otp-locked
    * （在事务里直接 throw 会回滚，5 次锁定形同虚设）；锁定后正确码也抛 otp-locked。

@@ -404,21 +404,33 @@ export async function main(env: NodeJS.ProcessEnv = process.env, argv: readonly 
       ...(cert !== undefined && key !== undefined ? { tls: { cert: fs.readFileSync(cert), key: fs.readFileSync(key) } } : {}),
       onError: (message) => console.warn(`[relay edge] ${message}`),
     });
+    const rawDrainWait = Number(env['ZR_EDGE_DRAIN_WAIT_MS'] ?? 2000);
+    const drainWaitMs = Number.isFinite(rawDrainWait) ? Math.max(0, Math.min(5000, Math.trunc(rawDrainWait))) : 2000;
     let stopping = false;
     const shutdown = async () => {
       if (stopping) return;
       stopping = true;
+      let exitCode = 0;
       try {
         await edge.drain();
-        await new Promise((resolve) => setTimeout(resolve, 10_000));
+        if (drainWaitMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, drainWaitMs));
+        }
         await edge.close();
       } catch {
         console.error('[relay edge] failed to close cleanly');
-        process.exitCode = 1;
+        exitCode = 1;
+      } finally {
+        process.exit(exitCode);
       }
     };
     process.once('SIGINT', () => void shutdown());
     process.once('SIGTERM', () => void shutdown());
+    process.on('message', (msg: unknown) => {
+      if (typeof msg === 'object' && msg !== null && (msg as { type?: unknown }).type === 'zr-shutdown') {
+        void shutdown();
+      }
+    });
     console.log(`[relay edge] listening on ${host}:${port}`);
     return;
   }
@@ -499,5 +511,20 @@ export async function main(env: NodeJS.ProcessEnv = process.env, argv: readonly 
 // 直接执行 dist/main.js 时启动；被测试/其他模块 import 时不做任何事
 const entry = process.argv[1] !== undefined ? pathToFileURL(path.resolve(process.argv[1])).href : '';
 if (entry === import.meta.url) {
-  void main();
+  const logFatal = (event: string, err: unknown): void => {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(JSON.stringify({ ts: new Date().toISOString(), level: 'fatal', event, message }));
+  };
+  process.on('uncaughtException', (err) => {
+    logFatal('uncaught_exception', err);
+    process.exit(1);
+  });
+  process.on('unhandledRejection', (reason) => {
+    logFatal('unhandled_rejection', reason);
+    process.exit(1);
+  });
+  main().catch((err: unknown) => {
+    logFatal('main_failed', err);
+    process.exit(1);
+  });
 }

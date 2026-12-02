@@ -141,6 +141,10 @@ export function buildRfc5389BindingResponse(buf: Buffer, rinfo: { address: strin
   return resp;
 }
 
+const STUN_BINARY_WINDOW_MS = 10_000;
+const STUN_BINARY_MAX_PACKETS = 30;
+const STUN_BINARY_MAX_IPS = 10_000;
+
 export class UdpStunService {
   private readonly options: UdpStunOptions;
   private readonly windowMs: number;
@@ -151,6 +155,8 @@ export class UdpStunService {
   private alt: Socket | null = null;
   /** (networkId|nodeId) → 主/辅两个端口最近一次探测与代次内已判出的分类 */
   private readonly slots = new Map<string, SlotEntry>();
+  /** Per-IP window counters for binary RFC 5389 STUN packets. */
+  private readonly binaryStunRates = new Map<string, { windowStart: number; count: number }>();
 
   constructor(options: UdpStunOptions) {
     this.options = options;
@@ -189,10 +195,37 @@ export class UdpStunService {
     });
   }
 
+  private allowBinaryStun(address: string, now: number): boolean {
+    const existing = this.binaryStunRates.get(address);
+    if (existing !== undefined && now - existing.windowStart < STUN_BINARY_WINDOW_MS) {
+      if (existing.count >= STUN_BINARY_MAX_PACKETS) return false;
+      existing.count += 1;
+      return true;
+    }
+    if (existing !== undefined) {
+      this.binaryStunRates.delete(address);
+    } else if (this.binaryStunRates.size >= STUN_BINARY_MAX_IPS) {
+      for (const [key, entry] of this.binaryStunRates) {
+        if (now - entry.windowStart >= STUN_BINARY_WINDOW_MS) {
+          this.binaryStunRates.delete(key);
+        }
+        if (this.binaryStunRates.size < STUN_BINARY_MAX_IPS) break;
+      }
+      while (this.binaryStunRates.size >= STUN_BINARY_MAX_IPS) {
+        const oldest = this.binaryStunRates.keys().next().value;
+        if (oldest === undefined) break;
+        this.binaryStunRates.delete(oldest);
+      }
+    }
+    this.binaryStunRates.set(address, { windowStart: now, count: 1 });
+    return true;
+  }
+
   private async handlePacket(socket: Socket, role: ServerPortRole, buf: Buffer, rinfo: RemoteInfo): Promise<void> {
     if (buf.length > MAX_PACKET_BYTES) return;
     if (buf.length === 0) return;
     if (buf[0] !== 0x7b) {
+      if (!this.allowBinaryStun(rinfo.address, this.now())) return;
       const stunReply = buildRfc5389BindingResponse(buf, rinfo);
       if (stunReply !== null) {
         await new Promise<void>((resolve) => socket.send(stunReply, rinfo.port, rinfo.address, () => resolve()));

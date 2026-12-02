@@ -42,6 +42,7 @@ import type {
   CreateUserInput,
   EffectiveUserQuota,
   EmailOtpIssued,
+  EmailOtpPurpose,
   ExtendedSettingsPatch,
   ExtendedSystemSettings,
   GatewayStore,
@@ -270,6 +271,7 @@ export class SqliteStore implements GatewayStore {
     }
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec(SQLITE_SCHEMA);
@@ -995,6 +997,12 @@ export class SqliteStore implements GatewayStore {
     });
   }
 
+  async clearEmailOtp(email: string, purpose: EmailOtpPurpose): Promise<void> {
+    this.db
+      .prepare('DELETE FROM email_otps WHERE email = ? AND purpose = ? AND consumed_at IS NULL')
+      .run(email.trim().toLowerCase(), purpose);
+  }
+
   async verifyAndConsumeEmailOtp(input: VerifyEmailOtpInput): Promise<void> {
     const email = input.email.trim().toLowerCase();
     const nowMs = input.nowMs ?? Date.now();
@@ -1352,6 +1360,12 @@ export class SqliteStore implements GatewayStore {
   }
 
   async close(): Promise<void> {
-    this.db.close();
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch {
+      /* Ignore checkpoint failure when closing handle cleanly. */
+    } finally {
+      this.db.close();
+    }
   }
 }

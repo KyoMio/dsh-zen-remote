@@ -24,6 +24,7 @@ const MAX_BUFFERED_NETWORKS = 2048;
 const MAX_DEFERRED_BYTES = 1024 * 1024;
 const MAX_DEFERRED_SLOT_BYTES = 64 * 1024;
 const DEFER_TIMEOUT_MS = 2000;
+const MAX_CONSECUTIVE_WRITE_FAILURES = 5;
 const slot = (networkId: string, isData: boolean) => `${networkId}:${Number(isData)}`;
 
 export class RelayUsageMeter {
@@ -38,6 +39,8 @@ export class RelayUsageMeter {
   #flush: Promise<void> | undefined;
   #stop = false;
   #broken = false;
+  #consecutiveFailures = 0;
+  #lastError: string | null = null;
   #deferredBytes = 0;
 
   constructor(
@@ -102,10 +105,31 @@ export class RelayUsageMeter {
           isData ? bytes : 0, isData ? bytes : 0, isData ? 0 : bytes,
           direction === 'out' ? bytes : 0, direction === 'in' ? bytes : 0, selected.id,
         );
+        this.#consecutiveFailures = 0;
+        this.#lastError = null;
       } catch (error) {
-        this.#broken = true;
+        this.#consecutiveFailures += 1;
+        this.#lastError = error instanceof Error ? error.message : String(error);
+        if (this.#consecutiveFailures >= MAX_CONSECUTIVE_WRITE_FAILURES) {
+          this.#broken = true;
+        }
         throw error;
       }
+    };
+  }
+
+  /** Report whether the local SQLite lease ledger is healthy. */
+  isHealthy(): boolean {
+    return !this.#stop && !this.#broken && this.#consecutiveFailures < MAX_CONSECUTIVE_WRITE_FAILURES;
+  }
+
+  /** Return structured health status for diagnostics and alerting. */
+  getHealth(): { healthy: boolean; broken: boolean; consecutiveFailures: number; lastError: string | null } {
+    return {
+      healthy: this.isHealthy(),
+      broken: this.#broken,
+      consecutiveFailures: this.#consecutiveFailures,
+      lastError: this.#lastError,
     };
   }
 

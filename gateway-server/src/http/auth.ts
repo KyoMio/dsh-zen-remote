@@ -579,6 +579,7 @@ export class SlidingWindowRateLimiter {
   constructor(
     private readonly windowMs: number,
     private readonly maxRequests: number,
+    private readonly maxKeys = 50_000,
   ) {}
 
   /** 仅检视当前窗口是否仍有余量（不消耗计数，用于先验防爆破拦截） */
@@ -594,6 +595,14 @@ export class SlidingWindowRateLimiter {
   reserve(key: string, now: number = Date.now()): (() => void) | null {
     this.calls += 1;
     if (this.calls % RATE_LIMITER_SWEEP_INTERVAL === 0) this.sweep(now);
+    if (!this.hits.has(key) && this.hits.size >= this.maxKeys) {
+      this.sweep(now);
+      while (this.hits.size >= this.maxKeys) {
+        const oldest = this.hits.keys().next().value;
+        if (oldest === undefined) break;
+        this.hits.delete(oldest);
+      }
+    }
     const fresh = (this.hits.get(key) ?? []).filter((e) => e.at > now - this.windowMs);
     if (fresh.length >= this.maxRequests) {
       this.hits.set(key, fresh);
@@ -658,6 +667,53 @@ export const OTP_GLOBAL_HOURLY_MAX = 200;
 export const otpEmailDailyRateLimiter = new SlidingWindowRateLimiter(OTP_EMAIL_DAILY_WINDOW_MS, OTP_EMAIL_DAILY_MAX);
 export const otpGlobalHourlyRateLimiter = new SlidingWindowRateLimiter(OTP_GLOBAL_HOURLY_WINDOW_MS, OTP_GLOBAL_HOURLY_MAX);
 
+export interface SmtpDeliveryStats {
+  consecutiveFailures: number;
+  totalFailures: number;
+  totalSuccesses: number;
+  lastError: string | null;
+  lastSuccessAt: string | null;
+  lastFailureAt: string | null;
+}
+
+const smtpDeliveryState: SmtpDeliveryStats = {
+  consecutiveFailures: 0,
+  totalFailures: 0,
+  totalSuccesses: 0,
+  lastError: null,
+  lastSuccessAt: null,
+  lastFailureAt: null,
+};
+
+/** Record the outcome of an outbound transactional SMTP delivery. */
+export function recordSmtpDelivery(ok: boolean, errorMessage?: string): void {
+  const nowIso = new Date().toISOString();
+  if (ok) {
+    smtpDeliveryState.consecutiveFailures = 0;
+    smtpDeliveryState.totalSuccesses += 1;
+    smtpDeliveryState.lastError = null;
+    smtpDeliveryState.lastSuccessAt = nowIso;
+    return;
+  }
+  smtpDeliveryState.consecutiveFailures += 1;
+  smtpDeliveryState.totalFailures += 1;
+  smtpDeliveryState.lastError = errorMessage ?? 'smtp delivery failed';
+  smtpDeliveryState.lastFailureAt = nowIso;
+}
+
+/** Return a snapshot of SMTP delivery health metrics. */
+export function getSmtpDeliveryStats(): SmtpDeliveryStats {
+  return { ...smtpDeliveryState };
+}
+
+function summarizeMailError(err: unknown): string {
+  if (err instanceof Error) {
+    const code = (err as { code?: unknown }).code;
+    return typeof code === 'string' && code.length > 0 ? `${code}: ${err.message}` : err.message;
+  }
+  return String(err);
+}
+
 /** Signup delivery is detached; other purposes report sanitized SMTP failures. */
 export async function issueAndSendOtp(
   ctx: RouteContext,
@@ -669,6 +725,7 @@ export async function issueAndSendOtp(
   deliver = true,
 ): Promise<void> {
   const emailKey = email.trim().toLowerCase();
+  const emailDomain = emailKey.includes('@') ? emailKey.slice(emailKey.indexOf('@') + 1) : 'unknown';
   const releaseEmail = otpEmailDailyRateLimiter.reserve(emailKey);
   if (releaseEmail === null) {
     throw new ApiError(429, 'RATE_LIMITED', 'too many verification code requests, try again later');
@@ -706,11 +763,42 @@ export async function issueAndSendOtp(
   });
   const delivery = sendMail(smtp, { to: email, subject: rendered.subject, text: rendered.text });
   if (purpose === 'signup') {
-    void delivery.catch(() => console.error('Signup verification email delivery failed'));
+    void delivery.then(
+      () => recordSmtpDelivery(true),
+      (err: unknown) => {
+        const message = summarizeMailError(err);
+        recordSmtpDelivery(false, message);
+        console.error('Signup verification email delivery failed');
+        console.warn(JSON.stringify({
+          ts: new Date().toISOString(),
+          level: 'error',
+          event: 'smtp_delivery_failed',
+          purpose,
+          emailDomain,
+          smtpHost: smtp.host,
+          error: message,
+        }));
+      },
+    );
   } else {
     try {
       await delivery;
-    } catch {
+      recordSmtpDelivery(true);
+    } catch (err) {
+      const message = summarizeMailError(err);
+      recordSmtpDelivery(false, message);
+      releaseGlobal();
+      releaseEmail();
+      await ctx.store.clearEmailOtp?.(email, purpose).catch(() => {});
+      console.error(JSON.stringify({
+        ts: new Date().toISOString(),
+        level: 'error',
+        event: 'smtp_delivery_failed',
+        purpose,
+        emailDomain,
+        smtpHost: smtp.host,
+        error: message,
+      }));
       throw new ApiError(502, 'SMTP_SEND_FAILED', 'failed to send the verification email');
     }
   }
