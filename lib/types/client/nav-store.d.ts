@@ -3,9 +3,8 @@ import type { WorkspaceId } from './compat/types.ts';
 export type MobileView = 'home' | 'session';
 /**
  * Session-list workspace filter: a pinned workspace, the explicit "all"
- * choice, or `null` — the untouched default that follows the current
- * session's workspace (resolved in the component, so a workspace that only
- * appears after the first baseline still lands).
+ * choice, or `null` — the untouched default, which resolves to "all" so
+ * opening the phone app immediately shows every workspace's sessions.
  */
 export type WorkspaceFilter = WorkspaceId | 'all' | null;
 /**

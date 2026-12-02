@@ -123,7 +123,8 @@ test('HostedDirectBridge: real node-datachannel P2P HTTP (>600KB), WS frames, an
       deviceId: 'dev-direct-1',
       offerSdp,
       candidates: clientCands,
-      stunServers: []
+      stunServers: [],
+      authCookie: 'dsh-auth-test=signed-cookie-value'
     })
     assert.equal(signalRes.ok, true)
     assert.ok(signalRes.answerSdp)
@@ -146,6 +147,8 @@ test('HostedDirectBridge: real node-datachannel P2P HTTP (>600KB), WS frames, an
     await waitMsg((m) => m.t === 'resEnd' && m.id === 'r1')
     const r1Json = JSON.parse(Buffer.from(r1Chunk.dataB64, 'base64').toString('utf8'))
     assert.equal(r1Json.via, 'gateway')
+    const pingHit = seenUpstream.find((h) => h.url === '/api/ping')
+    assert.equal(pingHit?.headers.cookie, 'dsh-auth-test=signed-cookie-value')
 
     dc.sendMessage(JSON.stringify({ t: 'req', id: 'rbig', method: 'GET', path: '/large' }))
     const bigHead = await waitMsg((m) => m.t === 'res' && m.id === 'rbig')
@@ -162,6 +165,8 @@ test('HostedDirectBridge: real node-datachannel P2P HTTP (>600KB), WS frames, an
     // 3. WebSocket bidirectional echo over DataChannel.
     dc.sendMessage(JSON.stringify({ t: 'wsOpen', id: 'ws1', path: '/ws/live' }))
     await waitMsg((m) => m.t === 'wsOpenAck' && m.id === 'ws1')
+    const wsHit = seenUpstream.find((h) => h.upgrade && h.url === '/ws/live')
+    assert.equal(wsHit?.headers.cookie, 'dsh-auth-test=signed-cookie-value')
     dc.sendMessage(JSON.stringify({ t: 'wsFrame', id: 'ws1', dataB64: Buffer.from('ping-dc').toString('base64'), binary: false }))
     const wsReply = await waitMsg((m) => m.t === 'wsFrame' && m.id === 'ws1')
     assert.equal(Buffer.from(wsReply.dataB64, 'base64').toString('utf8'), 'ws-echo:ping-dc')
@@ -265,12 +270,13 @@ test('/pwa/direct/signal over lan-gate-server enforces web role auth and passes 
       const red = await h2Req({ ':method': 'GET', ':path': `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket)}` })
       const cookie = String(red.headers['set-cookie'][0]).split(';')[0]
 
-      const sigRes = await h2Req({ ':method': 'POST', ':path': '/pwa/direct/signal', cookie, 'content-type': 'application/json' }, JSON.stringify({ offerSdp: 'v=0' }))
+      const sigRes = await h2Req({ ':method': 'POST', ':path': '/pwa/direct/signal', cookie: `${cookie}; dsh-auth-x=v2-tok; theme=dark`, 'content-type': 'application/json' }, JSON.stringify({ offerSdp: 'v=0' }))
       assert.equal(sigRes.status, 200)
       assert.equal(upstreamHits.length, 1)
       assert.equal(upstreamHits[0].url, '/_dsh/zen-remote/hosted/direct-signal')
       assert.equal(upstreamHits[0].headers['x-zen-remote-hosted-secret'], hostedSecret)
       assert.equal(upstreamHits[0].headers['x-zen-remote-via'], 'gateway')
+      assert.equal(upstreamHits[0].body.authCookie, 'dsh-auth-x=v2-tok; theme=dark')
     } finally {
       c.close()
     }

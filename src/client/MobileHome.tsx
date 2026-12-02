@@ -300,13 +300,7 @@ export function MobileHome({
   // pick). One read shared by the filter default, the highlight row, and the
   // two page-stack props below.
   const current = mainSessionIdOf(sessions.byId)
-  // Workspace of the current session — the untouched filter default.
-  const currentWorkspaceId = useMemo(() => {
-    if (current === undefined) return undefined
-    return workspaces.items.find((item) => item.sessionIds.includes(current))?.workspaceId
-  }, [current, workspaces.items])
-
-  const selected: WorkspaceFilter = pinned ?? currentWorkspaceId ?? 'all'
+  const selected: WorkspaceFilter = pinned ?? 'all'
   const selectedWorkspace = selected === 'all'
     ? undefined
     : workspaces.items.find((item) => item.workspaceId === selected)

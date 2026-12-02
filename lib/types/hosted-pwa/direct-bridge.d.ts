@@ -9,6 +9,7 @@ export interface HostedDirectSignalRequest {
     stunServers?: string[];
     sessionId?: string;
     iceRestart?: boolean;
+    authCookie?: string;
 }
 export interface HostedDirectSignalResponse {
     ok: boolean;

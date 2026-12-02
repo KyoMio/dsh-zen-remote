@@ -38,6 +38,7 @@ export interface HostedDirectSignalRequest {
   stunServers?: string[]
   sessionId?: string
   iceRestart?: boolean
+  authCookie?: string
 }
 
 export interface HostedDirectSignalResponse {
@@ -182,6 +183,7 @@ function parseWsServerFrames(buf: Buffer): { frames: Array<{ opcode: number; pay
 interface DirectSession {
   sessionId: string
   deviceId: string
+  authCookie?: string
   pc: NdcPeerConnection
   dc: NdcDataChannel | null
   wsSockets: Map<string, net.Socket>
@@ -257,6 +259,7 @@ export class HostedDirectBridge {
     const session: DirectSession = {
       sessionId,
       deviceId: input.deviceId || 'direct',
+      ...(typeof input.authCookie === 'string' && input.authCookie !== '' ? { authCookie: input.authCookie } : {}),
       pc,
       dc: null,
       wsSockets: new Map(),
@@ -429,6 +432,9 @@ export class HostedDirectBridge {
         if (lk === 'host' || lk === 'connection' || lk.startsWith(':') || lk.startsWith('x-zen-remote-')) continue
         if (typeof v === 'string') cleanHeaders[k] = v
       }
+      if (session.authCookie && !Object.keys(cleanHeaders).some((k) => k.toLowerCase() === 'cookie')) {
+        cleanHeaders['cookie'] = session.authCookie
+      }
       const reqBody = typeof msg['bodyB64'] === 'string' && msg['bodyB64'].length > 0
         ? Buffer.from(msg['bodyB64'], 'base64')
         : null
@@ -487,6 +493,7 @@ export class HostedDirectBridge {
       let rxBuf: Buffer = Buffer.alloc(0)
       const wsKey = randomBytes(16).toString('base64')
       sock.once('connect', () => {
+        const cookieLine = session.authCookie ? `Cookie: ${session.authCookie}\r\n` : ''
         const rawReq =
           `GET ${reqPath} HTTP/1.1\r\n` +
           `Host: 127.0.0.1:${targetPort}\r\n` +
@@ -496,6 +503,7 @@ export class HostedDirectBridge {
           `Sec-WebSocket-Version: 13\r\n` +
           `x-zen-remote-via: gateway\r\n` +
           `x-zen-remote-role: web\r\n` +
+          cookieLine +
           `x-zen-remote-device: ${session.deviceId}\r\n\r\n`
         sock.write(rawReq)
       })

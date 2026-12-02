@@ -787,14 +787,29 @@ test('QR encoder produces decodable RS + BCH symbols across versions', () => {
     }
     return out
   }
-  const DATA_CODEWORDS = { 21: 19, 25: 34, 29: 55, 33: 80, 37: 108 }
-  const ECC_CODEWORDS = { 21: 7, 25: 10, 29: 15, 33: 20, 37: 26 }
+  const BLOCK_SPEC = {
+    21: { blocks: 1, dataPerBlock: 19, eccPerBlock: 7 },
+    25: { blocks: 1, dataPerBlock: 34, eccPerBlock: 10 },
+    29: { blocks: 1, dataPerBlock: 55, eccPerBlock: 15 },
+    33: { blocks: 1, dataPerBlock: 80, eccPerBlock: 20 },
+    37: { blocks: 1, dataPerBlock: 108, eccPerBlock: 26 },
+    41: { blocks: 2, dataPerBlock: 68, eccPerBlock: 18 },
+    45: { blocks: 2, dataPerBlock: 78, eccPerBlock: 20 },
+    49: { blocks: 2, dataPerBlock: 97, eccPerBlock: 24 },
+  }
 
-  for (const text of ['https://dsh.example.com', 'HELLO', 'x'.repeat(106), 'a']) {
+  for (const text of [
+    'https://dsh.example.com',
+    'HELLO',
+    'x'.repeat(106),
+    'https://d-c9e50f7a1a0524b7.pwa.example.test/lan-gate/hosted/redeem?ticket=53d5f4c105a40bcda5da9baa64bf12dc547f3a8c1e48fa30',
+    'y'.repeat(192),
+    'a',
+  ]) {
     const matrix = qrMatrix(text)
-    assert.ok(matrix !== null)
+    assert.ok(matrix !== null, `expected matrix for length ${text.length}`)
     const n = matrix.length
-    assert.ok([21, 25, 29, 33, 37].includes(n))
+    assert.ok([21, 25, 29, 33, 37, 41, 45, 49].includes(n))
 
     const FINDER = [
       [1, 1, 1, 1, 1, 1, 1],
@@ -851,7 +866,7 @@ test('QR encoder produces decodable RS + BCH symbols across versions', () => {
       }
     }
     for (let i = 0; i < n; i++) { mark(6, i); mark(i, 6) }
-    const CENTERS = { 25: [6, 18], 29: [6, 22], 33: [6, 26], 37: [6, 30] }[n]
+    const CENTERS = { 25: [6, 18], 29: [6, 22], 33: [6, 26], 37: [6, 30], 41: [6, 34], 45: [6, 22, 38], 49: [6, 24, 42] }[n]
     if (CENTERS !== undefined) {
       const windows = [[0, 0], [0, n - 7], [n - 7, 0]].map(([r0, c0]) => [r0 - 1, r0 + 7, c0 - 1, c0 + 7])
       for (const r of CENTERS) {
@@ -860,6 +875,14 @@ test('QR encoder produces decodable RS + BCH symbols across versions', () => {
           for (let dr = -2; dr <= 2; dr++) {
             for (let dc = -2; dc <= 2; dc++) mark(r + dr, c + dc)
           }
+        }
+      }
+    }
+    if (n >= 45) {
+      for (let i = 0; i < 6; i++) {
+        for (let j = 0; j < 3; j++) {
+          mark(i, n - 11 + j)
+          mark(n - 11 + j, i)
         }
       }
     }
@@ -886,14 +909,26 @@ test('QR encoder produces decodable RS + BCH symbols across versions', () => {
       for (let j = 0; j < 8; j++) byte = (byte << 1) | (stream[i + j] ? 1 : 0)
       codewords.push(byte)
     }
-    const eccLen = ECC_CODEWORDS[n]
-    const dataLen = DATA_CODEWORDS[n]
-    assert.equal(codewords.length, dataLen + eccLen)
-    for (const s of syndromes(codewords, eccLen)) assert.equal(s, 0)
+    const spec = BLOCK_SPEC[n]
+    assert.equal(codewords.length, spec.blocks * (spec.dataPerBlock + spec.eccPerBlock))
+    const totalData = spec.blocks * spec.dataPerBlock
+    const recoveredData = []
+    for (let b = 0; b < spec.blocks; b++) {
+      const blk = []
+      for (let col = 0; col < spec.dataPerBlock; col++) {
+        const byte = codewords[col * spec.blocks + b]
+        blk.push(byte)
+        recoveredData[b * spec.dataPerBlock + col] = byte
+      }
+      for (let col = 0; col < spec.eccPerBlock; col++) {
+        blk.push(codewords[totalData + col * spec.blocks + b])
+      }
+      for (const s of syndromes(blk, spec.eccPerBlock)) assert.equal(s, 0)
+    }
 
     let bitIndex = 0
     const readBit = () => {
-      const byte = codewords[bitIndex >> 3]
+      const byte = recoveredData[bitIndex >> 3]
       const bit = (byte >> (7 - (bitIndex & 7))) & 1
       bitIndex += 1
       return bit
@@ -909,7 +944,7 @@ test('QR encoder produces decodable RS + BCH symbols across versions', () => {
     assert.equal(payload, text)
   }
 
-  assert.equal(qrMatrix('x'.repeat(107)), null)
+  assert.equal(qrMatrix('x'.repeat(193)), null)
 })
 
 test('T7 pure helpers: shouldShowLegacyGatewayModal / shouldShowPeerVersionPrompt / versionDismissKey', async () => {

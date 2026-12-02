@@ -59,19 +59,23 @@ async function h2HostedReq(hostedPort, hostedSecret, routeId, clientIp, fqdn, ce
 
 test('Slice 3: qrPngDataUrl produces a valid 1-bit PNG data URL', async () => {
   const { qrPngDataUrl, qrMatrix } = await import(QR_URL)
-  const url = 'https://d-0123456789abcdef.example.test/lan-gate/hosted/redeem?ticket=abc123'
-  const matrix = qrMatrix(url)
-  assert.ok(matrix)
-  const dataUrl = qrPngDataUrl(url, { scale: 4, margin: 2 })
-  assert.ok(dataUrl && dataUrl.startsWith('data:image/png;base64,'))
-  const buf = Buffer.from(dataUrl.slice('data:image/png;base64,'.length), 'base64')
-  assert.deepEqual(buf.subarray(0, 8), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
-  assert.equal(buf.subarray(12, 16).toString('ascii'), 'IHDR')
-  const expectedSize = (matrix.length + 4) * 4
-  assert.equal(buf.readUInt32BE(16), expectedSize)
-  assert.equal(buf.readUInt32BE(20), expectedSize)
-  assert.equal(buf[24], 1)
-  assert.equal(buf[25], 0)
+  for (const url of [
+    'https://d-0123456789abcdef.example.test/lan-gate/hosted/redeem?ticket=abc123',
+    'https://d-c9e50f7a1a0524b7.pwa.example.test/lan-gate/hosted/redeem?ticket=53d5f4c105a40bcda5da9baa64bf12dc547f3a8c1e48fa30',
+  ]) {
+    const matrix = qrMatrix(url)
+    assert.ok(matrix, `expected matrix for ${url.length}-byte URL`)
+    const dataUrl = qrPngDataUrl(url, { scale: 4, margin: 2 })
+    assert.ok(dataUrl && dataUrl.startsWith('data:image/png;base64,'))
+    const buf = Buffer.from(dataUrl.slice('data:image/png;base64,'.length), 'base64')
+    assert.deepEqual(buf.subarray(0, 8), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+    assert.equal(buf.subarray(12, 16).toString('ascii'), 'IHDR')
+    const expectedSize = (matrix.length + 4) * 4
+    assert.equal(buf.readUInt32BE(16), expectedSize)
+    assert.equal(buf.readUInt32BE(20), expectedSize)
+    assert.equal(buf[24], 1)
+    assert.equal(buf[25], 0)
+  }
   assert.equal(qrPngDataUrl('x'.repeat(500)), null)
 })
 

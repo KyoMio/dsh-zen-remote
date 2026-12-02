@@ -231,6 +231,16 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
       filter: brightness(0) invert(1);
     }
   }
+  img[data-mobile-nav="home-logo"][src*="/pwa/icons/icon.svg"],
+  body[data-ds-dark-theme] img[data-mobile-nav="home-logo"][src*="/pwa/icons/icon.svg"],
+  html[data-ds-theme-source="dark"] img[data-mobile-nav="home-logo"][src*="/pwa/icons/icon.svg"] {
+    filter: none;
+  }
+  @media (prefers-color-scheme: dark) {
+    html[data-ds-theme-source="system"] img[data-mobile-nav="home-logo"][src*="/pwa/icons/icon.svg"] {
+      filter: none;
+    }
+  }
   [data-mobile-nav="ws-switch"] {
     display: inline-flex;
     align-items: center;

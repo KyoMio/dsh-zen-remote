@@ -303,9 +303,9 @@ test('qr-terminal: 配对 URL 渲染出非空半高块矩阵（等宽行、静�
   assert.match(lines[lines.length - 1], /^ +$/u, 'the bottom quiet zone is blank')
   assert.ok(rendered.includes('█') || rendered.includes('▀') || rendered.includes('▄'), 'dark modules exist')
 
-  assert.ok(renderTerminalQr('x'.repeat(106)), '106 bytes still fits')
-  assert.equal(renderTerminalQr('x'.repeat(107)), null, '107 bytes is over capacity')
-  assert.equal(renderTerminalQr('https://x.example/?' + 'a'.repeat(100)), null)
+  assert.ok(renderTerminalQr('x'.repeat(192)), '192 bytes still fits (v8)')
+  assert.equal(renderTerminalQr('x'.repeat(193)), null, '193 bytes is over capacity')
+  assert.equal(renderTerminalQr('https://x.example/?' + 'a'.repeat(180)), null)
 })
 
 test('scanCandidateProfiles: 剔除 desktop/node_modules/.开头/非目录，web 保底置顶', async () => {

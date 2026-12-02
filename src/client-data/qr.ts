@@ -1,32 +1,34 @@
 /**
- * Minimal QR encoder (GW-10): byte mode, versions 1–5, ECC level L, fixed
- * mask 0 — enough for any sane origin URL (106 bytes at v5) while keeping
- * the whole implementation single-block (no interleave) and reviewable.
- * Returns the module matrix (true = dark) or null when the text does not
- * fit. Pure: the check script verifies it at decoder level (RS syndromes
- * all-zero + data recovery + format-info BCH), which is stronger than any
- * memorized reference vector.
+ * Minimal QR encoder (GW-10): byte mode, versions 1–8, ECC level L, fixed
+ * mask 0 — supports up to 192 bytes (covering long pre-authorized URLs) with
+ * single- and two-block RS interleaving plus v7–v8 version bits. Returns the
+ * module matrix (true = dark) or null when the text exceeds v8 capacity.
+ * Pure: the check script verifies it at decoder level (RS syndromes all-zero +
+ * data recovery + format-info BCH).
  *
- * Standard QR constants only: sizes 21/25/29/33/37, data codewords
- * 19/34/55/80/108, ECC codewords 7/10/15/20/26, alignment centers
- * [6,18]/[6,22]/[6,26]/[6,30], Galois field 0x11d, format-info generator
- * 0x537 XOR-mask 0x5412.
+ * Standard QR constants only: sizes 21..49 (v1..v8), Galois field 0x11d,
+ * format-info generator 0x537 XOR-mask 0x5412, version-info generator 0x1f25.
  */
 
 interface QrVersion {
+  readonly version: number
   readonly size: number
-  readonly dataCodewords: number
-  readonly eccCodewords: number
+  readonly blocks: number
+  readonly dataPerBlock: number
+  readonly eccPerBlock: number
   readonly alignment: readonly number[] | null
   readonly capacity: number
 }
 
 const VERSIONS: readonly QrVersion[] = [
-  { size: 21, dataCodewords: 19, eccCodewords: 7, alignment: null, capacity: 17 },
-  { size: 25, dataCodewords: 34, eccCodewords: 10, alignment: [6, 18], capacity: 32 },
-  { size: 29, dataCodewords: 55, eccCodewords: 15, alignment: [6, 22], capacity: 53 },
-  { size: 33, dataCodewords: 80, eccCodewords: 20, alignment: [6, 26], capacity: 78 },
-  { size: 37, dataCodewords: 108, eccCodewords: 26, alignment: [6, 30], capacity: 106 },
+  { version: 1, size: 21, blocks: 1, dataPerBlock: 19, eccPerBlock: 7, alignment: null, capacity: 17 },
+  { version: 2, size: 25, blocks: 1, dataPerBlock: 34, eccPerBlock: 10, alignment: [6, 18], capacity: 32 },
+  { version: 3, size: 29, blocks: 1, dataPerBlock: 55, eccPerBlock: 15, alignment: [6, 22], capacity: 53 },
+  { version: 4, size: 33, blocks: 1, dataPerBlock: 80, eccPerBlock: 20, alignment: [6, 26], capacity: 78 },
+  { version: 5, size: 37, blocks: 1, dataPerBlock: 108, eccPerBlock: 26, alignment: [6, 30], capacity: 106 },
+  { version: 6, size: 41, blocks: 2, dataPerBlock: 68, eccPerBlock: 18, alignment: [6, 34], capacity: 134 },
+  { version: 7, size: 45, blocks: 2, dataPerBlock: 78, eccPerBlock: 20, alignment: [6, 22, 38], capacity: 154 },
+  { version: 8, size: 49, blocks: 2, dataPerBlock: 97, eccPerBlock: 24, alignment: [6, 24, 42], capacity: 192 },
 ]
 
 const EXP = new Uint8Array(512)
@@ -87,11 +89,12 @@ class BitBuffer {
 }
 
 function buildCodewords(text: Uint8Array, version: QrVersion): Uint8Array {
+  const totalData = version.blocks * version.dataPerBlock
   const buffer = new BitBuffer()
   buffer.push(0b0100, 4)
   buffer.push(text.length, 8)
   for (const byte of text) buffer.push(byte, 8)
-  buffer.push(0, Math.min(4, version.dataCodewords * 8 - buffer.bits.length))
+  buffer.push(0, Math.min(4, totalData * 8 - buffer.bits.length))
   while (buffer.bits.length % 8 !== 0) buffer.push(0, 1)
   const bytes: number[] = []
   for (let i = 0; i < buffer.bits.length; i += 8) {
@@ -99,9 +102,23 @@ function buildCodewords(text: Uint8Array, version: QrVersion): Uint8Array {
     for (let j = 0; j < 8; j++) byte = (byte << 1) | (buffer.bits[i + j] ?? 0)
     bytes.push(byte)
   }
-  for (let pad = 0; bytes.length < version.dataCodewords; pad++) bytes.push(pad % 2 === 0 ? 0xec : 0x11)
-  const remainder = rsRemainder(Uint8Array.from(bytes), version.eccCodewords)
-  return Uint8Array.from([...bytes, ...remainder])
+  for (let pad = 0; bytes.length < totalData; pad++) bytes.push(pad % 2 === 0 ? 0xec : 0x11)
+
+  const dataBlocks: Uint8Array[] = []
+  const eccBlocks: Uint8Array[] = []
+  for (let i = 0; i < version.blocks; i++) {
+    const slice = Uint8Array.from(bytes.slice(i * version.dataPerBlock, (i + 1) * version.dataPerBlock))
+    dataBlocks.push(slice)
+    eccBlocks.push(rsRemainder(slice, version.eccPerBlock))
+  }
+  const interleaved: number[] = []
+  for (let col = 0; col < version.dataPerBlock; col++) {
+    for (let b = 0; b < version.blocks; b++) interleaved.push(dataBlocks[b]![col]!)
+  }
+  for (let col = 0; col < version.eccPerBlock; col++) {
+    for (let b = 0; b < version.blocks; b++) interleaved.push(eccBlocks[b]![col]!)
+  }
+  return Uint8Array.from(interleaved)
 }
 
 type Grid = (boolean | null)[][]
@@ -141,6 +158,25 @@ function placeAlignment(grid: Grid, centers: readonly number[]): void {
         }
       }
     }
+  }
+}
+
+function placeVersionBits(grid: Grid, version: number): void {
+  if (version < 7) return
+  let rem = version << 12
+  for (let i = 5; i >= 0; i--) {
+    if ((rem >>> (i + 12)) & 1) rem ^= 0x1f25 << i
+  }
+  const bits = (version << 12) | rem
+  const n = grid.length
+  for (let i = 0; i < 18; i++) {
+    const bit = ((bits >>> i) & 1) === 1
+    const row = Math.floor(i / 3)
+    const col = (i % 3) + n - 11
+    const rTarget = grid[row]
+    if (rTarget !== undefined) rTarget[col] = bit
+    const cTarget = grid[col]
+    if (cTarget !== undefined) cTarget[row] = bit
   }
 }
 
@@ -242,6 +278,7 @@ export function qrMatrix(text: string): boolean[][] | null {
     if (timingRow !== undefined && timingRow[i] === null) timingRow[i] = i % 2 === 0
     if (column !== undefined && column[6] === null) column[6] = i % 2 === 0
   }
+  placeVersionBits(grid, version.version)
   reserveFormatAreas(grid)
   const codewords = buildCodewords(bytes, version)
   placeData(grid, codewords)

@@ -1459,6 +1459,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
                       ...(Array.isArray(body.candidates) ? { candidates: body.candidates as HostedDirectSignalRequest['candidates'] } : {}),
                       ...(Array.isArray(body.stunServers) ? { stunServers: body.stunServers as string[] } : {}),
                       ...(typeof body.sessionId === 'string' ? { sessionId: body.sessionId } : {}),
+                      ...(typeof body.authCookie === 'string' && body.authCookie !== '' ? { authCookie: body.authCookie } : {}),
                     }
                     const out = await servingHostedDirectSignal(reqPayload)
                     responseJson(res, out.ok ? 200 : 400, out)
