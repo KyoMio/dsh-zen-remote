@@ -339,3 +339,16 @@ test('sw: push notification uses monochrome badge-96.png for badge and icon-192.
   assert.strictEqual(calls[0].options.icon, '/pwa/icons/icon-192.png')
   assert.strictEqual(calls[0].options.badge, '/pwa/icons/badge-96.png')
 })
+
+test('sw: bypasses cache for dynamic install-handoff manifest and pwa-handoff redirects', async () => {
+  const sw = loadSw(async () => ({ ok: true }))
+  for (const pathWithQuery of ['/pwa/manifest.json?handoff=tok123', '/lan-gate/pwa-handoff?t=tok123']) {
+    let called = false
+    sw.listeners.fetch({
+      request: { method: 'GET', url: ORIGIN + pathWithQuery, mode: pathWithQuery.includes('handoff=') ? 'cors' : 'navigate' },
+      respondWith: () => { called = true }
+    })
+    assert.strictEqual(called, false, `${pathWithQuery} must bypass SW fetch interception`)
+  }
+  assert.strictEqual(sw.putCalls.length, 0)
+})

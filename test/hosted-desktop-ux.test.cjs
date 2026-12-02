@@ -212,3 +212,114 @@ test('Slice 3: hosted ticket, set-hosted-auto-approve, and autoApprove:false pen
     fs.rmSync(tempDir, { recursive: true, force: true })
   }
 })
+
+test('iOS PWA handoff: authenticated HTML injects one-time start_url manifest, mints cookie once, and honors revoke', async () => {
+  const upstreamPort = await freePort()
+  const proxyPort = await freePort()
+  const hostedSecret = crypto.randomBytes(32).toString('hex')
+  const routeId = 'fedcba9876543219'
+  const fqdn = `d-${routeId}.example.test`
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-pwa-handoff-'))
+  const cert = makeCert(tempDir, fqdn)
+
+  const upstream = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><link rel="manifest" href="/manifest.webmanifest"></head><body><div id="root">ok</div></body></html>')
+  })
+  await new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r))
+
+  const gw = startGateway(proxyPort, upstreamPort, {
+    LAN_GATE_HOSTED_SECRET: hostedSecret,
+    LAN_GATE_HOSTED_PORT: '0',
+  })
+  try {
+    await gw.ready
+    await request(gw.port, {
+      method: 'POST', path: '/lan-gate/hosted/reload-cert',
+      body: { keyPem: cert.keyPem, certPem: cert.certPem, routeId, fqdn },
+    })
+    const st = JSON.parse((await request(gw.port, { path: '/lan-gate/status' })).body)
+    const hostedPort = st.hosted.port
+
+    // Pair first mobile Safari session via pre-approved ticket
+    const tRes = await request(gw.port, { method: 'POST', path: '/lan-gate/hosted/preapproved-ticket', body: { name: 'Safari iOS' } })
+    const { ticket } = JSON.parse(tRes.body)
+    const redeemRes = await h2HostedReq(hostedPort, hostedSecret, routeId, '203.0.113.8', fqdn, cert.certPem, {
+      ':method': 'GET', ':path': `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket)}`, accept: 'application/json',
+    })
+    assert.equal(redeemRes.status, 200)
+    const safariCookie = String(redeemRes.headers['set-cookie']?.[0] || '').split(';')[0]
+    assert.match(safariCookie, /^lg_device=/)
+    const deviceId = JSON.parse(redeemRes.body).id
+
+    // 1. Authenticated HTML embeds manifest with handoff token
+    const htmlRes = await h2HostedReq(hostedPort, hostedSecret, routeId, '203.0.113.8', fqdn, cert.certPem, {
+      ':method': 'GET', ':path': '/', cookie: safariCookie, accept: 'text/html',
+    })
+    assert.equal(htmlRes.status, 200)
+    const m = htmlRes.body.match(/<link rel="manifest" href="(\/pwa\/manifest\.json\?handoff=[^"]+)"/)
+    assert.ok(m, 'authenticated HTML must carry one-time handoff manifest URL')
+    const manifestPath = m[1]
+
+    // 2. Credential-less manifest fetch returns start_url = /lan-gate/pwa-handoff?t=... (non-consuming, no-store)
+    const man1 = await h2HostedReq(hostedPort, hostedSecret, routeId, '203.0.113.8', fqdn, cert.certPem, {
+      ':method': 'GET', ':path': manifestPath,
+    })
+    const man2 = await h2HostedReq(hostedPort, hostedSecret, routeId, '203.0.113.8', fqdn, cert.certPem, {
+      ':method': 'GET', ':path': manifestPath,
+    })
+    assert.equal(man1.status, 200)
+    assert.equal(man1.headers['cache-control'], 'no-store')
+    const startUrl = JSON.parse(man1.body).start_url
+    assert.ok(startUrl.startsWith('/lan-gate/pwa-handoff?t='))
+    assert.equal(JSON.parse(man2.body).start_url, startUrl)
+
+    // 3. First cold launch from iOS isolated Home Screen container (no cookie) exchanges token for device cookie
+    const coldLaunch = await h2HostedReq(hostedPort, hostedSecret, routeId, '203.0.113.8', fqdn, cert.certPem, {
+      ':method': 'GET', ':path': startUrl,
+    })
+    assert.equal(coldLaunch.status, 303)
+    assert.equal(coldLaunch.headers.location, '/')
+    const pwaCookie = String(coldLaunch.headers['set-cookie']?.[0] || '').split(';')[0]
+    assert.equal(pwaCookie, safariCookie)
+    assert.match(String(coldLaunch.headers['set-cookie'] || ''), /HttpOnly/i)
+    assert.match(String(coldLaunch.headers['set-cookie'] || ''), /Secure/i)
+
+    // 4. Token is single-use: replaying without cookie sets NO cookie and redirects safely to /
+    const replayNoCookie = await h2HostedReq(hostedPort, hostedSecret, routeId, '203.0.113.9', fqdn, cert.certPem, {
+      ':method': 'GET', ':path': startUrl,
+    })
+    assert.equal(replayNoCookie.status, 303)
+    assert.equal(replayNoCookie.headers.location, '/')
+    assert.equal(replayNoCookie.headers['set-cookie'], undefined)
+
+    // 5. Repeat launch from Home Screen icon WITH PWA cookie redirects cleanly to /
+    const warmLaunch = await h2HostedReq(hostedPort, hostedSecret, routeId, '203.0.113.8', fqdn, cert.certPem, {
+      ':method': 'GET', ':path': startUrl, cookie: pwaCookie,
+    })
+    assert.equal(warmLaunch.status, 303)
+    assert.equal(warmLaunch.headers.location, '/')
+
+    // 6. Revoking the device immediately invalidates any unredeemed handoff token
+    const htmlRes2 = await h2HostedReq(hostedPort, hostedSecret, routeId, '203.0.113.8', fqdn, cert.certPem, {
+      ':method': 'GET', ':path': '/', cookie: safariCookie, accept: 'text/html',
+    })
+    const manifestPath2 = htmlRes2.body.match(/href="(\/pwa\/manifest\.json\?handoff=[^"]+)"/)?.[1]
+    assert.ok(manifestPath2)
+    await request(gw.port, { method: 'POST', path: '/lan-gate/action', body: { action: 'revoke', id: deviceId } })
+    const manAfterRevoke = await h2HostedReq(hostedPort, hostedSecret, routeId, '203.0.113.8', fqdn, cert.certPem, {
+      ':method': 'GET', ':path': manifestPath2,
+    })
+    assert.equal(JSON.parse(manAfterRevoke.body).start_url, '/')
+    const tok2 = new URL(`https://x${manifestPath2}`).searchParams.get('handoff')
+    const handoffAfterRevoke = await h2HostedReq(hostedPort, hostedSecret, routeId, '203.0.113.8', fqdn, cert.certPem, {
+      ':method': 'GET', ':path': `/lan-gate/pwa-handoff?t=${encodeURIComponent(tok2)}`,
+    })
+    assert.equal(handoffAfterRevoke.status, 303)
+    assert.equal(handoffAfterRevoke.headers['set-cookie'], undefined)
+  } finally {
+    upstream.closeAllConnections?.()
+    await stopAll(upstream, gw.child)
+    fs.rmSync(tempDir, { recursive: true, force: true })
+  }
+})
