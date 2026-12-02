@@ -791,6 +791,7 @@ const SENSITIVE = [
   // （验收扫的是跟踪文件原文里出现完整域名，拼接中间态不构成泄漏面）。
   OFFICIAL_ORIGIN_KW,
   'relay.' + 'zen-remote' + '.com',
+  'pwa.' + 'zen-remote' + '.com',
 ]
 
 test('⑥ no production-site or ops-route vocabulary in the open-source repo', () => {

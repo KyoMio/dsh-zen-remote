@@ -26,6 +26,7 @@ export declare class PeerEdgeRelay {
         };
         control: (message: Record<string, unknown>) => void;
         receive: (bytes: Buffer) => void;
+        onHostedFrame?: (bytes: Buffer) => void;
         routeChanged: (nodeId: string) => void;
         receiveRouteChanged: (edge: EdgeObservation | null) => void;
         onSenderFrameLimit?: (maxFrameBytes: number) => void;
@@ -46,6 +47,7 @@ export declare class PeerEdgeRelay {
     handle(message: Record<string, unknown>): boolean;
     removePeer(nodeId: string): void;
     refresh(): void;
+    sendHostedFrame(bytes: Uint8Array): boolean;
     trySend(bytes: Uint8Array): boolean;
     reset(): void;
 }

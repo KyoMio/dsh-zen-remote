@@ -490,6 +490,7 @@ test('a fully populated Config row resolves with EVERY source = row (T17)', asyn
     ingressAcmeEmail: 'acme@example.com', ingressPublicUrl: 'https://dsh.example.com:8443',
     logLevel: 'debug',
     hideInactiveRemoteWorkspaces: false,
+    hostedAutoApproveSameAccount: true,
     serverUrl: 'https://gw.example', deviceToken: 'tok',
     turnFoldDesktop: true, keyboardLiftRatio: 0.5, keyboardLiftMaxPx: 300, keyboardSafetyPadPx: 10, maxUploadBytes: 1024,
   }

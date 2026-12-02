@@ -57,7 +57,8 @@
     "src/wizard/source-detect.ts",
     "src/wizard/proxy-snippets.ts",
     "src/wizard/probe.ts",
-    "src/wizard/verify.ts"
+    "src/wizard/verify.ts",
+    "src/hosted-pwa/*.ts"
   ],
   "exclude": [
     "src/client",

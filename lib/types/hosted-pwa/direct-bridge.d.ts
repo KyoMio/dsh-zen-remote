@@ -1,0 +1,48 @@
+export interface HostedDirectSignalRequest {
+    deviceId: string;
+    offerSdp: string;
+    offerType?: string;
+    candidates?: Array<{
+        candidate: string;
+        sdpMid?: string | null;
+    }>;
+    stunServers?: string[];
+    sessionId?: string;
+    iceRestart?: boolean;
+}
+export interface HostedDirectSignalResponse {
+    ok: boolean;
+    sessionId?: string;
+    answerSdp?: string;
+    answerType?: string;
+    candidates?: Array<{
+        candidate: string;
+        mid: string;
+    }>;
+    desktopHostIps?: string[];
+    reason?: string;
+}
+export interface HostedDirectBridgeOptions {
+    getTargetPort: () => number | null;
+    getStunServers?: () => string[];
+    gatherTimeoutMs?: number;
+    onLog?: (msg: string) => void;
+}
+export declare function isHostedForbiddenPath(rawUrl: string): boolean;
+export declare function listDesktopDirectHostIps(): string[];
+export declare class HostedDirectBridge {
+    #private;
+    private readonly opts;
+    constructor(opts: HostedDirectBridgeOptions);
+    isAvailable(): Promise<boolean>;
+    stats(): {
+        available: boolean;
+        activeSessions: number;
+        directRequests: number;
+        blockedRequests: number;
+        wsOpened: number;
+    };
+    handleSignal(input: HostedDirectSignalRequest): Promise<HostedDirectSignalResponse>;
+    close(): void;
+}
+//# sourceMappingURL=direct-bridge.d.ts.map

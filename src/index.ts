@@ -20,7 +20,7 @@ import { readFileSync } from 'node:fs'
 import { lstat, mkdir, open, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { homedir, networkInterfaces } from 'node:os'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -57,6 +57,9 @@ import { OFFICIAL_PAIRING_ORIGIN } from './official-pairing-origin.js'
 import type { RelayPool } from './relay-pool.js'
 import { createPeerEngine } from './peer/engine.js'
 import type { PeerEngine } from './peer/engine.js'
+import { HostedDirectBridge, type HostedDirectSignalRequest, type HostedDirectSignalResponse } from './hosted-pwa/direct-bridge.js'
+import { HostedPwaManager } from './hosted-pwa/manager.js'
+import { HostedSpliceClient } from './hosted-pwa/splice-client.js'
 import { volatileUpdateTouchesServerName } from './relay-client.js'
 import type { RelayClient } from './relay-client.js'
 import { computeFingerprints } from './fingerprint.js'
@@ -882,6 +885,12 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   let servingRelaySecret: string | undefined
   let servingRelayHandler: RelayHandler | undefined
   let servingGatewaySummary: (() => Promise<Record<string, unknown>>) | undefined
+  let servingHostedSecret: string | undefined
+  let servingHostedPort: (() => number | null) | undefined
+  let servingHostedGatewayPort: (() => number | null) | undefined
+  let servingHostedGrantRedeemer: ((grant: string, routeId?: string) => Promise<Record<string, unknown>>) | undefined
+  let servingHostedDirectSignal: ((body: HostedDirectSignalRequest) => Promise<HostedDirectSignalResponse>) | undefined
+  let servingWebServerPort: number | undefined
   const pluginLoopbackSecret = randomBytes(32).toString('hex')
   const effectivePluginConsent = (device?: string): Record<string, boolean> => {
     const resolved = resolveConfig(config, readFileConfig(), process.env)
@@ -908,6 +917,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     const relaySecret = randomBytes(32).toString('hex')
     // PG-8: the peer half stamps this secret onto every mux-inbound request.
     servingRelaySecret = relaySecret
+    const hostedSecret = randomBytes(32).toString('hex')
+    servingHostedSecret = hostedSecret
     // CU-1 lifecycle: the gateway child's spawn/exit, reported back through
     // this hook (lan-gate.mjs reads it off the config object it is handed).
     // The child runs in a subprocess whose console the ring cannot see, so
@@ -947,6 +958,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       } catch { /* the ring must never break the wiring */ }
     }
     const gatewayConfig: Record<string, unknown> = { ...effective.values, relaySecret }
+    Object.defineProperty(gatewayConfig, 'hostedSecret', { value: hostedSecret, enumerable: false })
     Object.defineProperty(gatewayConfig, 'gatewayEvent', { value: gatewayEvent, enumerable: false })
     Object.defineProperty(gatewayConfig, 'onGatewayPort', {
       value: (p: unknown) => {
@@ -954,6 +966,23 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       },
       enumerable: false,
     })
+    servingHostedGatewayPort = () => resolveLiveGatewayPort(getConfig().values.port)
+    servingHostedPort = (): number | null => {
+      try {
+        const meta = JSON.parse(readFileSync(join(home, 'lan-gate-runtime.json'), 'utf8')) as { pid?: unknown; hostedPort?: unknown }
+        const hp = Number(meta?.hostedPort)
+        const pid = meta?.pid
+        if (Number.isInteger(hp) && hp >= 1 && hp <= 65535 && typeof pid === 'number' && Number.isInteger(pid) && pid > 0) {
+          try {
+            process.kill(pid, 0)
+            return hp
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code === 'EPERM') return hp
+          }
+        }
+      } catch { /* runtime port file optional */ }
+      return null
+    }
     ctx.plugin(gateway, gatewayConfig)
     ctx.plugin(push, effective.values)
     // The shared-session table backing the relay's access control. The relay
@@ -1367,11 +1396,74 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // synchronously during apply, and the shares options close over `store`.
     ctx.inject(['webServer', 'connection'], (webCtx) => {
       const admit = createAdmitFn(webCtx)
-      webCtx.effect(() => webCtx.webServer.register({
-        kind: 'prefix',
-        path: ADMIN_ROUTE_PREFIX,
-        handler: createAdminHandler(adminOptionsFor(admit)),
-      }), 'dsh-zen-remote: admin routes')
+      const wsPort = (webCtx.webServer as unknown as { port?: number } | undefined)?.port
+      if (typeof wsPort === 'number' && Number.isInteger(wsPort) && wsPort > 0) servingWebServerPort = wsPort
+      webCtx.effect(() => {
+        const stopAdmin = webCtx.webServer.register({
+          kind: 'prefix',
+          path: ADMIN_ROUTE_PREFIX,
+          handler: createAdminHandler(adminOptionsFor(admit)),
+        })
+        const stopHosted = effective.values.role === 'peer'
+          ? webCtx.webServer.register({
+              kind: 'prefix',
+              path: '/_dsh/zen-remote/hosted',
+              handler: async (req, res) => {
+                const supplied = String(req.headers['x-zen-remote-hosted-secret'] || '')
+                const expected = servingHostedSecret ?? ''
+                if (expected === '' || supplied.length !== expected.length || !timingSafeEqual(Buffer.from(supplied), Buffer.from(expected))) {
+                  responseJson(res, 403, { ok: false, reason: 'forbidden' })
+                  return
+                }
+                const subPath = String(req.url || '').split('?')[0]
+                if (subPath === '/_dsh/zen-remote/hosted/redeem-grant' || subPath === '/_dsh/zen-remote/hosted/direct-signal') {
+                  if (req.method !== 'POST') {
+                    responseJson(res, 405, { ok: false, reason: 'post-only' })
+                    return
+                  }
+                  const chunks: Buffer[] = []
+                  let size = 0
+                  for await (const c of req) {
+                    const b = Buffer.isBuffer(c) ? c : Buffer.from(c)
+                    size += b.length
+                    if (size > 32768) { responseJson(res, 413, { ok: false }); return }
+                    chunks.push(b)
+                  }
+                  let body: Record<string, unknown> = {}
+                  try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown> } catch {}
+                  if (subPath === '/_dsh/zen-remote/hosted/direct-signal') {
+                    if (servingHostedDirectSignal === undefined) {
+                      responseJson(res, 503, { ok: false, reason: 'direct-unavailable' })
+                      return
+                    }
+                    const reqPayload: HostedDirectSignalRequest = {
+                      deviceId: typeof body.deviceId === 'string' ? body.deviceId : 'web',
+                      offerSdp: typeof body.offerSdp === 'string' ? body.offerSdp : '',
+                      ...(typeof body.offerType === 'string' ? { offerType: body.offerType } : {}),
+                      ...(Array.isArray(body.candidates) ? { candidates: body.candidates as HostedDirectSignalRequest['candidates'] } : {}),
+                      ...(Array.isArray(body.stunServers) ? { stunServers: body.stunServers as string[] } : {}),
+                      ...(typeof body.sessionId === 'string' ? { sessionId: body.sessionId } : {}),
+                    }
+                    const out = await servingHostedDirectSignal(reqPayload)
+                    responseJson(res, out.ok ? 200 : 400, out)
+                    return
+                  }
+                  const grant = typeof body.grant === 'string' ? body.grant : ''
+                  const routeId = typeof body.routeId === 'string' ? body.routeId : undefined
+                  if (!grant || servingHostedGrantRedeemer === undefined) {
+                    responseJson(res, 403, { ok: false, reason: 'grant-unavailable' })
+                    return
+                  }
+                  const out = await servingHostedGrantRedeemer(grant, routeId)
+                  responseJson(res, out.ok ? 200 : 403, out)
+                  return
+                }
+                responseJson(res, 404, { ok: false, reason: 'not-found' })
+              },
+            })
+          : () => {}
+        return () => { stopHosted(); stopAdmin() }
+      }, 'dsh-zen-remote: admin routes')
     })
     // Gateway-wizard routes (GW-4, extended by GW-5): a separate LONGEST-
     // prefix registration under the admin prefix — the host web server
@@ -1737,12 +1829,16 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // it), torn down with it (the SAME disposal effect — the role-wiring
     // contract pins the top-level effect counts, so no new effect appears).
     let peerIdentityError: string | undefined
+    let hostedSplice: HostedSpliceClient | undefined
+    let hostedManager: HostedPwaManager | undefined
+    let hostedDirectBridge: HostedDirectBridge | undefined
     const peerEngine: PeerEngine | undefined = effective.values.role === 'peer'
       ? (() => {
           try {
-            return createPeerEngine({
+            const peerIdentity = ensurePeerIdentity(clientStateFile)
+            const engine = createPeerEngine({
           stateFile: clientStateFile,
-          identity: ensurePeerIdentity(clientStateFile),
+          identity: peerIdentity,
           relayPool,
           // The mux's inbound end rides the serving half; both slots stay
           // undefined until the relay route's own effect mounts it (and on
@@ -1753,19 +1849,36 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           pluginVersion: () => pluginVersion,
           recommendedGatewayVersion: () => recommendedGatewayVersion,
           edgeRelayOrigin: OFFICIAL_PAIRING_ORIGIN,
-          // T4 peer-network-switch: the direct-path RTT cap's only production
-          // source is the gateway's own word (welcome / network-updated →
-          // peerNetwork.peerDirectMaxRttMsFromGateway). `options.directMaxRttMs`
-          // is deliberately NOT wired here — it stays a test-injection channel
-          // so a local config cannot silently outrank the gateway.
-          // STUN probing derives its ports from the gateway's authorized
-          // welcome (`stun`, the real UDP bind results since PC-01a) and runs
-          // on the punch socket; an old gateway without the field degrades to
-          // `unknown`. Explicit `udpProbe` stays a controlled-caller override
-          // and is intentionally NOT set here.
+          onHostedFrame: (bytes) => { hostedSplice?.handleFrame(bytes) },
+          onHostedReceiveReady: () => {
+            hostedManager?.start()
+            void hostedManager?.syncOnce().catch(() => {})
+          },
           log: (line) => { ring.push('info', 'peer: %s', line) },
           debug: (line) => { ring.push('debug', 'peer: %s', line) },
         })
+            hostedSplice = new HostedSpliceClient({
+              getHostedPort: () => servingHostedPort?.() ?? null,
+              getHostedSecret: () => servingHostedSecret ?? '',
+              sendFrame: (buf) => engine.sendHostedFrame?.(buf) ?? false,
+              onLog: (line) => { ring.push('warn', 'hosted-splice: %s', line) },
+            })
+            hostedManager = new HostedPwaManager({
+              dshHome: home,
+              identity: peerIdentity,
+              getContext: () => engine.hostedContext?.() ?? { gatewayOrigin: null, networkId: null, relayId: null, generation: undefined },
+              getLocalGatewayPort: () => servingHostedGatewayPort?.() ?? null,
+              getHostedSecret: () => servingHostedSecret ?? '',
+              onLog: (line) => { ring.push('warn', 'hosted-manager: %s', line) },
+            })
+            hostedDirectBridge = new HostedDirectBridge({
+              getTargetPort: () => servingWebServerPort ?? resolveConfig(config, readFileConfig(), process.env).values.targetPort ?? 3080,
+              getStunServers: () => hostedManager?.assignment?.stunServers ?? [],
+              onLog: (line) => { ring.push('warn', 'hosted-direct: %s', line) },
+            })
+            servingHostedGrantRedeemer = (grant, routeId) => hostedManager!.redeemGrant(grant, routeId)
+            servingHostedDirectSignal = (body) => hostedDirectBridge!.handleSignal(body)
+            return engine
           } catch (error) {
             peerIdentityError = 'state-file-unreadable'
             logWarn('dsh-zen-remote: peer identity load failed: %s', message(error))
@@ -1786,6 +1899,9 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // The peer engine (when present) dies in the same breath — its virtual
     // mounts, its WS link and its punch sockets all belong to this row.
     ctx.effect(() => () => {
+      hostedDirectBridge?.close()
+      hostedManager?.stop()
+      hostedSplice?.reset()
       peerEngine?.stop()
       if (livePeerEngine === peerEngine) livePeerEngine = undefined
       relayPool.stop()

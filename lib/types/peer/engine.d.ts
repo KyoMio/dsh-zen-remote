@@ -119,6 +119,11 @@ export interface PeerEngineOptions {
     relayHandlerWaitMs?: number;
     /** When set, restricts multi-edge relay probing and routing strictly to the matching official gateway origin. */
     edgeRelayOrigin?: string | null;
+    onHostedFrame?: (bytes: Buffer) => void;
+    onHostedReceiveReady?: (edge: {
+        origin: string;
+        generation: number;
+    }) => void;
 }
 export interface PeerEngineLeaveResult {
     ok: true;
@@ -150,6 +155,13 @@ export interface PeerEngine {
     announceSelfName(name: string): void;
     reprobePunch(): void;
     refreshMounts(): void;
+    sendHostedFrame?(bytes: Uint8Array): boolean;
+    hostedContext?(): {
+        gatewayOrigin: string | null;
+        networkId: string | null;
+        relayId: string | null;
+        generation: number | undefined;
+    };
     offlinePeers?(): readonly PeerOfflineRecord[];
     status(): PeerEngineStatus;
     stop(): void;

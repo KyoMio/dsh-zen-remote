@@ -52,12 +52,28 @@ export function apply(ctx, config) {
     const relaySecret = config && typeof config === 'object' ? config.relaySecret : undefined
     if (typeof relaySecret === 'string' && relaySecret !== '') env.LAN_GATE_RELAY_SECRET = relaySecret
     else delete env.LAN_GATE_RELAY_SECRET
+    const hostedSecret = config && typeof config === 'object' ? config.hostedSecret : undefined
+    if (typeof hostedSecret === 'string' && hostedSecret !== '') {
+      env.LAN_GATE_HOSTED_SECRET = hostedSecret
+      env.LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT = values.hostedAutoApproveSameAccount ? 'true' : 'false'
+    } else {
+      delete env.LAN_GATE_HOSTED_SECRET
+      delete env.LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT
+    }
     // 0.1.7 桌面版的 Web UI 端口可配置、甚至可为 0（OS 派发），
     // ctx.webServer.port 才是权威值（inject 已声明，apply 时监听已就绪）；
     // 拿不到有效数字时保持 3080 兜底。
     if (env.LAN_GATE_TARGET_PORT === undefined) {
       const hostPort = ctx.webServer && typeof ctx.webServer.port === 'number' ? ctx.webServer.port : undefined
       if (hostPort !== undefined && hostPort > 0) env.LAN_GATE_TARGET_PORT = String(hostPort)
+    }
+    if (typeof hostedSecret === 'string' && hostedSecret !== '') {
+      const tp = Number(env.LAN_GATE_TARGET_PORT || 3080)
+      if (env.LAN_GATE_HOSTED_GRANT_VERIFY_URL === undefined) {
+        env.LAN_GATE_HOSTED_GRANT_VERIFY_URL = `http://127.0.0.1:${tp}/_dsh/zen-remote/hosted/redeem-grant`
+      }
+    } else {
+      delete env.LAN_GATE_HOSTED_GRANT_VERIFY_URL
     }
     return env
   }

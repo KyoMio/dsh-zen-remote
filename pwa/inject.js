@@ -38,8 +38,22 @@
   // response so Chrome permits a scope wider than the script's own directory.
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
+      if (window.__DSH_PWA__ && window.__DSH_PWA__.hosted && window.__DSH_PWA__.hosted.statusUrl && typeof caches !== 'undefined') {
+        caches.open('dsh-mobile-pwa-meta-v1').then((cache) => {
+          return cache.put('/__dsh_pwa_meta.json', new Response(JSON.stringify({
+            statusUrl: window.__DSH_PWA__.hosted.statusUrl,
+            lang: LANG
+          }), { headers: { 'Content-Type': 'application/json' } }))
+        }).catch(() => {})
+      }
       navigator.serviceWorker.register('/pwa/sw.js', { scope: '/' }).then((reg) => {
         window.__DSH_PWA__.reg = reg
+        if (window.__DSH_PWA__ && window.__DSH_PWA__.hosted && window.__DSH_PWA__.hosted.statusUrl) {
+          var targetSw = reg.active || reg.waiting || reg.installing
+          if (targetSw && typeof targetSw.postMessage === 'function') {
+            targetSw.postMessage({ type: 'dsh-hosted-meta', statusUrl: window.__DSH_PWA__.hosted.statusUrl, lang: LANG })
+          }
+        }
       }).catch((err) => {
         console.warn('[dsh-pwa] SW registration failed:', err)
       })
@@ -58,6 +72,12 @@
     g.src = '/pwa/touch-gestures.js'
     g.async = true
     document.head.appendChild(g)
+  }
+  if (window.__DSH_PWA__ && window.__DSH_PWA__.hosted) {
+    var d = document.createElement('script')
+    d.src = '/pwa/direct-client.js'
+    d.async = true
+    document.head.appendChild(d)
   }
 
   window.__DSH_PWA__.subscribe = function subscribe() {

@@ -88,6 +88,22 @@ export function signRelayEdgeProof(publicKeyHex: string, privateKeyHex: string, 
   return sign(null, message, ed25519PrivateFromRaw(publicKeyHex, privateKeyHex)).toString('hex')
 }
 
+export function signHostedPeerAuth(
+  publicKeyHex: string,
+  privateKeyHex: string,
+  networkId: string,
+  nodeId: string,
+  method: string,
+  pathname: string,
+  timestamp: number,
+): string {
+  const msg = Buffer.from(
+    `zr-hosted-auth-v1|${networkId.toLowerCase()}|${nodeId.toLowerCase()}|${method.toUpperCase()}|${pathname}|${timestamp}`,
+    'utf8',
+  )
+  return sign(null, msg, ed25519PrivateFromRaw(publicKeyHex, privateKeyHex)).toString('hex')
+}
+
 export function generatePeerIdentity(): PeerIdentityKeyPair {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519')
   const jwk = publicKey.export({ format: 'jwk' }) as { kty: string; crv: string; x: string }

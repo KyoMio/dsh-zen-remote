@@ -119,6 +119,9 @@ export interface ZenRemoteConfig {
      * in New Session workspace pickers. Volatile — read live per request,
      * deliberately NOT in RESTART_FIELDS. Default: true. */
     hideInactiveRemoteWorkspaces: boolean;
+    /** Auto-approve hosted mobile grants authenticated by the same Console account
+     * without waiting for an interactive desktop click. Default: false. */
+    hostedAutoApproveSameAccount: boolean;
 }
 /** Defaults, one per field — exactly what layer 4 hands back. */
 export declare const DEFAULTS: ZenRemoteConfig;
@@ -242,6 +245,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     ingressPublicUrl: z<any, any, "volatile">;
     logLevel: z<any, any, "volatile">;
     hideInactiveRemoteWorkspaces: z<any, any, "volatile">;
+    hostedAutoApproveSameAccount: z<any, any, "volatile">;
     serverUrl: z<any, any, "volatile">;
     deviceToken: z<string, string, "volatile">;
     turnFoldDesktop: z<any, any, "volatile">;
@@ -277,6 +281,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     ingressPublicUrl: z<any, any, "volatile">;
     logLevel: z<any, any, "volatile">;
     hideInactiveRemoteWorkspaces: z<any, any, "volatile">;
+    hostedAutoApproveSameAccount: z<any, any, "volatile">;
     serverUrl: z<any, any, "volatile">;
     deviceToken: z<string, string, "volatile">;
     turnFoldDesktop: z<any, any, "volatile">;

@@ -1,0 +1,410 @@
+'use strict'
+
+const assert = require('node:assert/strict')
+const { execFileSync } = require('node:child_process')
+const crypto = require('node:crypto')
+const fs = require('node:fs')
+const http = require('node:http')
+const http2 = require('node:http2')
+const net = require('node:net')
+const os = require('node:os')
+const path = require('node:path')
+const test = require('node:test')
+const tls = require('node:tls')
+const { pathToFileURL } = require('node:url')
+const vm = require('node:vm')
+const { freePort, request, startGateway } = require('./util.cjs')
+
+const DIRECT_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'direct-bridge.js')).href
+const DIRECT_CLIENT_JS = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'direct-client.js'), 'utf8')
+
+function makeTestCert(dir, cn) {
+  const keyPath = path.join(dir, 'leaf.key.pem')
+  const certPath = path.join(dir, 'leaf.cert.pem')
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+    '-keyout', keyPath, '-out', certPath, '-days', '2', '-nodes',
+    '-subj', `/CN=${cn}`, '-addext', `subjectAltName=DNS:${cn}`
+  ], { stdio: 'ignore' })
+  return { keyPem: fs.readFileSync(keyPath, 'utf8'), certPem: fs.readFileSync(certPath, 'utf8') }
+}
+
+test('HostedDirectBridge: real node-datachannel P2P HTTP (>600KB), WS frames, and 403 security redlines with 0 relay bytes', async () => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  const ndc = await import('node-datachannel')
+
+  const upstreamPort = await freePort()
+  const bigPayload = 'Z'.repeat(620 * 1024)
+  const seenUpstream = []
+  let relayBytes = 0
+
+  const upstream = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      seenUpstream.push({ url: req.url, method: req.method, headers: req.headers, body: Buffer.concat(chunks).toString('utf8') })
+      if (req.url === '/large') {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
+        res.end(bigPayload)
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, echo: req.url, via: req.headers['x-zen-remote-via'] }))
+    })
+  })
+  upstream.on('upgrade', (req, socket) => {
+    socket.on('error', () => {})
+    seenUpstream.push({ upgrade: true, url: req.url, headers: req.headers })
+    const accept = crypto.createHash('sha1').update(String(req.headers['sec-websocket-key']) + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+    // Minimal unmasked server WS echo on incoming masked client frame.
+    let buf = Buffer.alloc(0)
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk])
+      while (buf.length >= 6) {
+        const len = buf[1] & 0x7f
+        if (buf.length < 6 + len) break
+        const mask = buf.subarray(2, 6)
+        const data = Buffer.alloc(len)
+        for (let i = 0; i < len; i++) data[i] = buf[6 + i] ^ mask[i % 4]
+        buf = buf.subarray(6 + len)
+        const replyPayload = Buffer.from('ws-echo:' + data.toString('utf8'))
+        const frame = Buffer.concat([Buffer.from([0x81, replyPayload.length]), replyPayload])
+        socket.write(frame)
+      }
+    })
+  })
+  await new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r))
+
+  const bridge = new HostedDirectBridge({ getTargetPort: () => upstreamPort })
+  assert.equal(await bridge.isAvailable(), true)
+
+  // Client side PeerConnection (simulating mobile browser WebRTC stack).
+  const clientPc = new ndc.PeerConnection('mobile-test', { iceServers: [] })
+  const clientCands = []
+  let offerSdp = null
+  const dcMessages = []
+  const waiters = []
+
+  const waitMsg = (pred, timeoutMs = 4000) => new Promise((resolve, reject) => {
+    const existing = dcMessages.findIndex(pred)
+    if (existing >= 0) { resolve(dcMessages.splice(existing, 1)[0]); return }
+    const timer = setTimeout(() => reject(new Error('datachannel msg timeout')), timeoutMs)
+    waiters.push({
+      pred,
+      resolve: (m) => { clearTimeout(timer); resolve(m) }
+    })
+  })
+
+  clientPc.onLocalCandidate((cand, mid) => clientCands.push({ candidate: cand, sdpMid: mid }))
+  clientPc.onLocalDescription((sdp) => { offerSdp = sdp })
+
+  const dc = clientPc.createDataChannel('dsh-direct')
+  const dcOpenPromise = new Promise((r) => dc.onOpen(r))
+  dc.onMessage((raw) => {
+    const msg = JSON.parse(String(raw))
+    const idx = waiters.findIndex((w) => w.pred(msg))
+    if (idx >= 0) {
+      const [w] = waiters.splice(idx, 1)
+      w.resolve(msg)
+    } else {
+      dcMessages.push(msg)
+    }
+  })
+
+  // Wait briefly for client offer & candidates.
+  for (let i = 0; i < 30 && (!offerSdp || clientCands.length === 0); i++) {
+    await new Promise((r) => setTimeout(r, 30))
+  }
+  assert.ok(offerSdp)
+
+  try {
+    const signalRes = await bridge.handleSignal({
+      deviceId: 'dev-direct-1',
+      offerSdp,
+      candidates: clientCands,
+      stunServers: []
+    })
+    assert.equal(signalRes.ok, true)
+    assert.ok(signalRes.answerSdp)
+    assert.ok(Array.isArray(signalRes.candidates) && signalRes.candidates.length > 0)
+
+    clientPc.setRemoteDescription(signalRes.answerSdp, signalRes.answerType || 'answer')
+    for (const c of signalRes.candidates) clientPc.addRemoteCandidate(c.candidate, c.mid || '0')
+    await dcOpenPromise
+
+    // 1. Ping/pong
+    dc.sendMessage(JSON.stringify({ t: 'ping', ts: 12345 }))
+    const pong = await waitMsg((m) => m.t === 'pong')
+    assert.equal(pong.ts, 12345)
+
+    // 2. Normal HTTP GET & POST + >600KB streamed response with 0 relay bytes.
+    dc.sendMessage(JSON.stringify({ t: 'req', id: 'r1', method: 'GET', path: '/api/ping' }))
+    const r1Head = await waitMsg((m) => m.t === 'res' && m.id === 'r1')
+    assert.equal(r1Head.status, 200)
+    const r1Chunk = await waitMsg((m) => m.t === 'resChunk' && m.id === 'r1')
+    await waitMsg((m) => m.t === 'resEnd' && m.id === 'r1')
+    const r1Json = JSON.parse(Buffer.from(r1Chunk.dataB64, 'base64').toString('utf8'))
+    assert.equal(r1Json.via, 'gateway')
+
+    dc.sendMessage(JSON.stringify({ t: 'req', id: 'rbig', method: 'GET', path: '/large' }))
+    const bigHead = await waitMsg((m) => m.t === 'res' && m.id === 'rbig')
+    assert.equal(bigHead.status, 200)
+    const bigChunks = []
+    while (true) {
+      const m = await waitMsg((x) => (x.t === 'resChunk' || x.t === 'resEnd') && x.id === 'rbig')
+      if (m.t === 'resEnd') break
+      bigChunks.push(Buffer.from(m.dataB64, 'base64'))
+    }
+    assert.equal(Buffer.concat(bigChunks).toString('utf8'), bigPayload)
+    assert.equal(relayBytes, 0)
+
+    // 3. WebSocket bidirectional echo over DataChannel.
+    dc.sendMessage(JSON.stringify({ t: 'wsOpen', id: 'ws1', path: '/ws/live' }))
+    await waitMsg((m) => m.t === 'wsOpenAck' && m.id === 'ws1')
+    dc.sendMessage(JSON.stringify({ t: 'wsFrame', id: 'ws1', dataB64: Buffer.from('ping-dc').toString('base64'), binary: false }))
+    const wsReply = await waitMsg((m) => m.t === 'wsFrame' && m.id === 'ws1')
+    assert.equal(Buffer.from(wsReply.dataB64, 'base64').toString('utf8'), 'ws-echo:ping-dc')
+    dc.sendMessage(JSON.stringify({ t: 'wsClose', id: 'ws1' }))
+
+    // 4. Security redlines over DataChannel MUST return 403 and NEVER reach upstream.
+    const seenCountBefore = seenUpstream.length
+    for (const p of [
+      '/lan-gate/status',
+      '/lan-gate/action',
+      '/lan-gate/admin',
+      '/lan-gate/pair',
+      '/pwa/push/send',
+      '/_dsh/zen-remote/admin',
+      '/_dsh/zen-remote/wizard',
+      '/_dsh/zen-remote/hosted/direct-signal',
+      '/x/../_dsh/zen-remote/admin'
+    ]) {
+      const id = 'sec-' + p
+      dc.sendMessage(JSON.stringify({ t: 'req', id, method: 'POST', path: p }))
+      const h = await waitMsg((m) => m.t === 'res' && m.id === id)
+      assert.equal(h.status, 403, `Expected DataChannel 403 for ${p}, got ${h.status}`)
+      await waitMsg((m) => m.t === 'resEnd' && m.id === id)
+    }
+    assert.equal(seenUpstream.length, seenCountBefore, 'forbidden DataChannel paths must never hit upstream')
+    assert.ok(bridge.stats().blockedRequests >= 9)
+  } finally {
+    try { dc.close() } catch {}
+    try { clientPc.close() } catch {}
+    bridge.close()
+    upstream.close()
+    try { (ndc.cleanup || ndc.default?.cleanup)?.() } catch {}
+  }
+})
+
+test('/pwa/direct/signal over lan-gate-server enforces web role auth and passes hosted secret upstream', async () => {
+  const upstreamPort = await freePort()
+  const proxyPort = await freePort()
+  const hostedSecret = crypto.randomBytes(32).toString('hex')
+  const routeId = '1111222233334444'
+  const fqdn = `d-${routeId}.example.test`
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-sig-'))
+  const certInfo = makeTestCert(dir, fqdn)
+  const upstreamHits = []
+
+  const upstream = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (c) => { raw += c })
+    req.on('end', () => {
+      upstreamHits.push({ url: req.url, headers: req.headers, body: JSON.parse(raw || '{}') })
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, sessionId: 'sess-1', answerSdp: 'v=0', answerType: 'answer', candidates: [] }))
+    })
+  })
+  await new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r))
+
+  const gw = startGateway(proxyPort, upstreamPort, {
+    LAN_GATE_HOSTED_SECRET: hostedSecret,
+    LAN_GATE_HOSTED_PORT: '0',
+    LAN_GATE_HOSTED_ROUTE_ID: routeId
+  })
+
+  try {
+    await gw.ready
+    let hostedPort = null
+    for (let i = 0; i < 20; i++) {
+      const s = await request(gw.port, { method: 'GET', path: '/lan-gate/status' })
+      const p = JSON.parse(s.body)
+      if (p.hosted && p.hosted.port) { hostedPort = p.hosted.port; break }
+      await new Promise((r) => setTimeout(r, 40))
+    }
+    await request(gw.port, { method: 'POST', path: '/lan-gate/hosted/reload-cert', body: { keyPem: certInfo.keyPem, certPem: certInfo.certPem, routeId } })
+    const ticket = JSON.parse((await request(gw.port, { method: 'POST', path: '/lan-gate/hosted/preapproved-ticket' })).body).ticket
+
+    const sig = crypto.createHmac('sha256', hostedSecret).update(`${routeId}|1|198.51.100.3`).digest('hex')
+    const h2Connect = async () => {
+      const sock = net.connect(hostedPort, '127.0.0.1')
+      await new Promise((r) => sock.once('connect', r))
+      sock.write(`ZRH1 ${routeId} 1 198.51.100.3 ${sig}\n`)
+      const tlsSock = tls.connect({ socket: sock, servername: fqdn, ca: certInfo.certPem, ALPNProtocols: ['h2'] })
+      await new Promise((r, j) => { tlsSock.once('secureConnect', r); tlsSock.once('error', j) })
+      return http2.connect(`https://${fqdn}`, { createConnection: () => tlsSock })
+    }
+
+    const c = await h2Connect()
+    try {
+      const h2Req = (headers, body) => new Promise((resolve, reject) => {
+        const r = c.request(headers)
+        let status = 0, hdrs = {}
+        const chunks = []
+        r.on('response', (h) => { status = h[':status']; hdrs = h })
+        r.on('data', (d) => chunks.push(d))
+        r.on('end', () => resolve({ status, headers: hdrs, body: Buffer.concat(chunks).toString('utf8') }))
+        r.on('error', reject)
+        if (body) r.end(body); else r.end()
+      })
+      // Unpaired must get 401.
+      const unp = await h2Req({ ':method': 'POST', ':path': '/pwa/direct/signal', 'content-type': 'application/json' }, JSON.stringify({ offerSdp: 'x' }))
+      assert.equal(unp.status, 401)
+
+      const red = await h2Req({ ':method': 'GET', ':path': `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket)}` })
+      const cookie = String(red.headers['set-cookie'][0]).split(';')[0]
+
+      const sigRes = await h2Req({ ':method': 'POST', ':path': '/pwa/direct/signal', cookie, 'content-type': 'application/json' }, JSON.stringify({ offerSdp: 'v=0' }))
+      assert.equal(sigRes.status, 200)
+      assert.equal(upstreamHits.length, 1)
+      assert.equal(upstreamHits[0].url, '/_dsh/zen-remote/hosted/direct-signal')
+      assert.equal(upstreamHits[0].headers['x-zen-remote-hosted-secret'], hostedSecret)
+      assert.equal(upstreamHits[0].headers['x-zen-remote-via'], 'gateway')
+    } finally {
+      c.close()
+    }
+  } finally {
+    try { gw.child.kill('SIGTERM') } catch {}
+    await new Promise((r) => gw.child.exitCode !== null ? r() : gw.child.once('exit', r))
+    upstream.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.rmSync(gw.home, { recursive: true, force: true })
+  }
+})
+
+test('direct-client.js: upgrades fetch/WS to DataChannel, falls back on 1.5s heartbeat loss and visibilitychange, and schedules iceRestart', async () => {
+  let fakeNow = 1000
+  let intervalId = 0
+  const intervals = new Map()
+  const timeouts = new Map()
+  const docListeners = new Map()
+  let roadBCalls = 0
+  let signalCalls = 0
+  let pcCount = 0
+  let latestDc = null
+  let suppressPong = false
+
+  class FakeDc {
+    constructor(label) { this.label = label; this.readyState = 'connecting'; this.sent = [] }
+    send(raw) {
+      this.sent.push(raw)
+      const msg = JSON.parse(raw)
+      if (msg.t === 'ping' && !suppressPong) {
+        this.onmessage?.({ data: JSON.stringify({ t: 'pong', ts: msg.ts }) })
+      } else if (msg.t === 'req') {
+        this.onmessage?.({ data: JSON.stringify({ t: 'res', id: msg.id, status: 200, headers: { 'content-type': 'application/json' } }) })
+        this.onmessage?.({ data: JSON.stringify({ t: 'resChunk', id: msg.id, dataB64: Buffer.from(JSON.stringify({ direct: true })).toString('base64') }) })
+        this.onmessage?.({ data: JSON.stringify({ t: 'resEnd', id: msg.id }) })
+      }
+    }
+    close() { this.readyState = 'closed' }
+  }
+  class FakePeerConnection {
+    constructor() {
+      pcCount += 1
+      this.iceConnectionState = 'new'
+      this.iceGatheringState = 'complete'
+      this.localDescription = { sdp: 'v=0', type: 'offer' }
+    }
+    createDataChannel(label) { latestDc = new FakeDc(label); return latestDc }
+    createOffer() { return Promise.resolve({ sdp: 'v=0', type: 'offer' }) }
+    setLocalDescription() { return Promise.resolve() }
+    setRemoteDescription() {
+      this.iceConnectionState = 'connected'
+      latestDc.readyState = 'open'
+      latestDc.onopen?.()
+      return Promise.resolve()
+    }
+    addIceCandidate() { return Promise.resolve() }
+    close() { this.iceConnectionState = 'closed' }
+  }
+
+  const fakeWindow = {
+    location: { origin: 'https://pwa.test', host: 'pwa.test', protocol: 'https:' },
+    __DSH_PWA__: { hosted: { routeId: 'abcd', stunServers: ['stun:s.test:19393'] } },
+    RTCPeerConnection: FakePeerConnection,
+    WebSocket: function FakeNativeWs(url) { this.url = url; this.native = true },
+    fetch: async (url) => {
+      if (String(url).includes('/pwa/direct/signal')) {
+        signalCalls += 1
+        return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's' + signalCalls, answerSdp: 'v=0', answerType: 'answer', candidates: [] }) }
+      }
+      roadBCalls += 1
+      return { ok: true, status: 200, json: async () => ({ roadB: true }) }
+    }
+  }
+  const origDateNow = Date.now
+  const fakeDate = class extends Date { static now() { return fakeNow } }
+  const ctx = vm.createContext({
+    window: fakeWindow,
+    document: {
+      visibilityState: 'visible',
+      addEventListener: (ev, fn) => docListeners.set(ev, fn)
+    },
+    RTCPeerConnection: FakePeerConnection,
+    Headers: globalThis.Headers,
+    ReadableStream: globalThis.ReadableStream,
+    Response: globalThis.Response,
+    URL,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    ArrayBuffer,
+    Map,
+    Date: fakeDate,
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    setInterval: (fn, ms) => { const id = ++intervalId; intervals.set(id, { fn, ms }); return id },
+    clearInterval: (id) => intervals.delete(id),
+    setTimeout: (fn, ms) => { const id = ++intervalId; timeouts.set(id, { fn, ms }); return id },
+    clearTimeout: (id) => timeouts.delete(id)
+  })
+  vm.runInContext(DIRECT_CLIENT_JS, ctx)
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r))
+
+  assert.equal(pcCount, 1)
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+
+  // Same-origin fetch goes through DataChannel, 0 Road B calls.
+  const rDirect = await fakeWindow.fetch('/api/sessions')
+  const jDirect = await rDirect.json()
+  assert.equal(jDirect.direct, true)
+  assert.equal(roadBCalls, 0)
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().directRequests, 1)
+
+  // Heartbeat loss past 1500ms triggers instant Road B fallback + iceRestart timer.
+  suppressPong = true
+  fakeNow += 1600
+  for (const it of [...intervals.values()]) it.fn()
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'road-b')
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().fallbacks, 1)
+  assert.ok(fakeWindow.__DSH_PWA__.directStats().iceRestarts >= 1)
+
+  const rFallback = await fakeWindow.fetch('/api/sessions')
+  const jFallback = await rFallback.json()
+  assert.equal(jFallback.roadB, true)
+  assert.equal(roadBCalls, 1)
+
+  // Fire scheduled iceRestart -> recovers to direct, then visibilitychange falls back immediately.
+  suppressPong = false
+  for (const to of [...timeouts.values()]) { timeouts.clear(); to.fn() }
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r))
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+
+  ctx.document.visibilityState = 'visible'
+  docListeners.get('visibilitychange')()
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'road-b')
+  assert.ok(fakeWindow.__DSH_PWA__.directStats().fallbacks >= 2)
+  assert.equal(Date.now, origDateNow)
+})

@@ -67,6 +67,79 @@ interface SlotEntry {
 }
 
 const MAX_PACKET_BYTES = 1024;
+const STUN_MAGIC_COOKIE = 0x2112a442;
+const STUN_BINDING_REQUEST = 0x0001;
+const STUN_BINDING_RESPONSE = 0x0101;
+const STUN_ATTR_XOR_MAPPED_ADDRESS = 0x0020;
+
+function parseIpv4Bytes(ip: string): Buffer | null {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  const out = Buffer.allocUnsafe(4);
+  for (let i = 0; i < 4; i += 1) {
+    const n = Number(parts[i]);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    out[i] = n;
+  }
+  return out;
+}
+
+function parseIpv6Bytes(raw: string): Buffer | null {
+  const ip = raw.split('%')[0] ?? raw;
+  const halves = ip.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 && missing !== 0) return null;
+  if (halves.length === 2 && missing < 1) return null;
+  const groups = [...left, ...Array<string>(Math.max(0, missing)).fill('0'), ...right];
+  if (groups.length !== 8) return null;
+  const out = Buffer.allocUnsafe(16);
+  for (let i = 0; i < 8; i += 1) {
+    const val = parseInt(groups[i]!, 16);
+    if (!Number.isInteger(val) || val < 0 || val > 0xffff) return null;
+    out.writeUInt16BE(val, i * 2);
+  }
+  return out;
+}
+
+export function buildRfc5389BindingResponse(buf: Buffer, rinfo: { address: string; port: number }): Buffer | null {
+  if (buf.length < 20) return null;
+  const msgType = buf.readUInt16BE(0);
+  if ((msgType & 0xc000) !== 0 || msgType !== STUN_BINDING_REQUEST) return null;
+  const msgLen = buf.readUInt16BE(2);
+  if (msgLen % 4 !== 0 || 20 + msgLen !== buf.length) return null;
+  if (buf.readUInt32BE(4) !== STUN_MAGIC_COOKIE) return null;
+
+  const normalizedIp = rinfo.address.replace(/^::ffff:/i, '');
+  const ipv4 = parseIpv4Bytes(normalizedIp);
+  const ipv6 = ipv4 === null ? parseIpv6Bytes(normalizedIp) : null;
+  if (ipv4 === null && ipv6 === null) return null;
+
+  const xPort = (rinfo.port ^ (STUN_MAGIC_COOKIE >>> 16)) & 0xffff;
+  const attrLen = ipv4 !== null ? 8 : 20;
+  const resp = Buffer.allocUnsafe(20 + 4 + attrLen);
+  resp.writeUInt16BE(STUN_BINDING_RESPONSE, 0);
+  resp.writeUInt16BE(4 + attrLen, 2);
+  resp.writeUInt32BE(STUN_MAGIC_COOKIE, 4);
+  buf.copy(resp, 8, 8, 20);
+
+  resp.writeUInt16BE(STUN_ATTR_XOR_MAPPED_ADDRESS, 20);
+  resp.writeUInt16BE(attrLen, 22);
+  resp.writeUInt8(0x00, 24);
+  resp.writeUInt8(ipv4 !== null ? 0x01 : 0x02, 25);
+  resp.writeUInt16BE(xPort, 26);
+
+  if (ipv4 !== null) {
+    const cookieBytes = buf.subarray(4, 8);
+    for (let i = 0; i < 4; i += 1) resp[28 + i] = ipv4[i]! ^ cookieBytes[i]!;
+  } else {
+    const mask = buf.subarray(4, 20);
+    for (let i = 0; i < 16; i += 1) resp[28 + i] = ipv6![i]! ^ mask[i]!;
+  }
+  return resp;
+}
 
 export class UdpStunService {
   private readonly options: UdpStunOptions;
@@ -118,6 +191,14 @@ export class UdpStunService {
 
   private async handlePacket(socket: Socket, role: ServerPortRole, buf: Buffer, rinfo: RemoteInfo): Promise<void> {
     if (buf.length > MAX_PACKET_BYTES) return;
+    if (buf.length === 0) return;
+    if (buf[0] !== 0x7b) {
+      const stunReply = buildRfc5389BindingResponse(buf, rinfo);
+      if (stunReply !== null) {
+        await new Promise<void>((resolve) => socket.send(stunReply, rinfo.port, rinfo.address, () => resolve()));
+      }
+      return;
+    }
     let parsed: Record<string, unknown>;
     try {
       const value: unknown = JSON.parse(buf.toString('utf8'));

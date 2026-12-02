@@ -458,6 +458,7 @@ test('PeerEngine routes through its peer’s edge and falls back without remount
   const permit = await passwordPermit(gw, network.id, A.engine.pairingIdentity().publicKeyHex);
   assert.deepEqual(await A.engine.joinNetwork(inviteUri(gw, network.id), permit), { ok: true });
   await B.engine.joinNetwork(invite);
+  await waitFor(() => [A, B].every((node) => node.engine.status().gatewayState === 'authorized'), 'both devices authorized');
   await edge.refresh();
   await waitFor(() => [A, B].every((node) => node.engine.status().relayRoute === 'edge-a'), 'both devices adopted the edge');
   const roles = new Map((await gw.store.listMembers(network.id)).map(({ nodeId, deviceRole }) => [nodeId, deviceRole]));

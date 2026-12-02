@@ -1,0 +1,206 @@
+'use strict'
+
+const assert = require('node:assert/strict')
+const { execFileSync } = require('node:child_process')
+const crypto = require('node:crypto')
+const fs = require('node:fs')
+const http = require('node:http')
+const os = require('node:os')
+const path = require('node:path')
+const test = require('node:test')
+const { pathToFileURL } = require('node:url')
+const { freePort } = require('./util.cjs')
+
+const CSR_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'csr.js')).href
+const MANAGER_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'manager.js')).href
+const CRYPTO_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'peer', 'crypto.js')).href
+
+function makeTestCert(dir, cn) {
+  const keyPath = path.join(dir, 'signed.key.pem')
+  const certPath = path.join(dir, 'signed.cert.pem')
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+    '-keyout', keyPath, '-out', certPath, '-days', '60', '-nodes',
+    '-subj', `/CN=${cn}`, '-addext', `subjectAltName=DNS:${cn}`
+  ], { stdio: 'ignore' })
+  return fs.readFileSync(certPath, 'utf8')
+}
+
+test('HostedPwaManager + CSR: builds valid ECDSA PKCS#10 CSR, authenticates via Ed25519, syncs cert & ARI, redeems grant', async () => {
+  const { buildEcdsaCsrPem, ensureHostedKeyMaterial } = await import(CSR_URL)
+  const { HostedPwaManager } = await import(MANAGER_URL)
+  const { generatePeerIdentity } = await import(CRYPTO_URL)
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-mgr-'))
+  const certTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-cert-'))
+  const identity = generatePeerIdentity()
+  const networkId = '1122334455667788aabbccddeeff0011'
+  const routeId = 'abcdef0123456789'
+  const fqdn = `d-${routeId}.example.test`
+  const signedCertPem = makeTestCert(certTemp, fqdn)
+
+  // Verify CSR generator independently with OpenSSL.
+  const mat = ensureHostedKeyMaterial(home)
+  assert.equal(fs.statSync(mat.keyPath).mode & 0o777, 0o600)
+  const csrPem = buildEcdsaCsrPem(mat.keyPem, fqdn)
+  const csrFile = path.join(certTemp, 'test.csr.pem')
+  fs.writeFileSync(csrFile, csrPem)
+  const csrText = execFileSync('openssl', ['req', '-in', csrFile, '-noout', '-verify', '-text'], { encoding: 'utf8' })
+  assert.match(csrText, new RegExp(`CN=${fqdn}`))
+  assert.match(csrText, new RegExp(`DNS:${fqdn}`))
+
+  const edPub = crypto.createPublicKey({
+    key: { kty: 'OKP', crv: 'Ed25519', x: Buffer.from(identity.publicKeyHex, 'hex').toString('base64url') },
+    format: 'jwk'
+  })
+
+  const gwPort = await freePort()
+  const lanGatePort = await freePort()
+  const opsCalls = []
+  const reloadCalls = []
+  let leaseRenewed = false
+  let readyReported = false
+
+  const mockControlGateway = http.createServer((req, res) => {
+    const netHdr = req.headers['x-zr-network-id']
+    const nodeHdr = req.headers['x-zr-node-id']
+    const tsHdr = req.headers['x-zr-timestamp']
+    const sigHdr = req.headers['x-zr-signature']
+    const pathname = new URL(req.url, 'http://x').pathname
+    const msg = Buffer.from(`zr-hosted-auth-v1|${netHdr}|${nodeHdr}|${req.method}|${pathname}|${tsHdr}`, 'utf8')
+    const ok = crypto.verify(null, msg, edPub, Buffer.from(String(sigHdr || ''), 'hex'))
+    assert.equal(ok, true, `Ed25519 auth failed on ${pathname}`)
+
+    let raw = ''
+    req.on('data', (c) => { raw += c })
+    req.on('end', () => {
+      const body = raw ? JSON.parse(raw) : {}
+      opsCalls.push({ method: req.method, pathname, body })
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      if (pathname === '/api/v1/hosted-pwa/assignment') {
+        res.end(JSON.stringify({
+          ok: true,
+          data: {
+            enabled: true,
+            routeId,
+            generation: 1,
+            fqdn,
+            homeRelayId: 'edge-old',
+            statusUrl: `https://${fqdn}/status`,
+            stunServers: ['stun:edge.example.test:19393']
+          }
+        }))
+        return
+      }
+      if (pathname.endsWith('/leases')) {
+        leaseRenewed = true
+        res.end(JSON.stringify({ ok: true, data: { route: { routeId, homeRelayId: body.homeRelayId } } }))
+        return
+      }
+      if (pathname === '/api/v1/hosted-pwa/certificate-orders') {
+        assert.match(body.csrPem, /BEGIN CERTIFICATE REQUEST/)
+        res.end(JSON.stringify({
+          ok: true,
+          data: {
+            order: {
+              orderId: 'ord-1',
+              routeId,
+              fqdn,
+              status: 'ready',
+              certId: 'cert-1',
+              certPem: signedCertPem,
+              ariCertId: 'ari-1',
+              expiresAt: Date.now() + 60 * 86400_000,
+              error: null
+            }
+          }
+        }))
+        return
+      }
+      if (pathname.endsWith('/readiness')) {
+        readyReported = body.ready === true
+        res.end(JSON.stringify({ ok: true, data: { route: { routeId, ready: true } } }))
+        return
+      }
+      if (pathname.endsWith('/renewal-info')) {
+        res.end(JSON.stringify({
+          ok: true,
+          data: {
+            renewalInfo: {
+              suggestedWindow: {
+                start: new Date(Date.now() + 30 * 86400_000).toISOString(),
+                end: new Date(Date.now() + 31 * 86400_000).toISOString()
+              }
+            }
+          }
+        }))
+        return
+      }
+      if (pathname === '/api/v1/hosted-pwa/grants/redeem') {
+        res.end(JSON.stringify({
+          ok: true,
+          data: { grantId: 'g1', routeId, autoApprove: true, deviceLabel: 'iPhone' }
+        }))
+        return
+      }
+      res.end(JSON.stringify({ ok: false }))
+    })
+  })
+  await new Promise((r) => mockControlGateway.listen(gwPort, '127.0.0.1', r))
+
+  const mockLanGate = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (c) => { raw += c })
+    req.on('end', () => {
+      reloadCalls.push({ url: req.url, body: JSON.parse(raw || '{}') })
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, certLoaded: true }))
+    })
+  })
+  await new Promise((r) => mockLanGate.listen(lanGatePort, '127.0.0.1', r))
+
+  try {
+    const manager = new HostedPwaManager({
+      dshHome: home,
+      identity,
+      getContext: () => ({
+        gatewayOrigin: `http://127.0.0.1:${gwPort}`,
+        networkId,
+        relayId: 'edge-1',
+        generation: 1
+      }),
+      getLocalGatewayPort: () => lanGatePort,
+      getHostedSecret: () => 'sec'
+    })
+
+    const assignment = await manager.syncOnce()
+    assert.equal(assignment.routeId, routeId)
+    assert.equal(leaseRenewed, true)
+    assert.equal(readyReported, true)
+    assert.equal(reloadCalls.length, 1)
+    assert.equal(reloadCalls[0].url, '/lan-gate/hosted/reload-cert')
+    assert.equal(reloadCalls[0].body.certPem, signedCertPem)
+    assert.equal(fs.readFileSync(mat.certPath, 'utf8'), signedCertPem)
+
+    // Second sync should reuse cached cert and check ARI renewal-info without re-ordering.
+    const ordersBefore = opsCalls.filter((c) => c.pathname === '/api/v1/hosted-pwa/certificate-orders').length
+    await manager.syncOnce()
+    const ordersAfter = opsCalls.filter((c) => c.pathname === '/api/v1/hosted-pwa/certificate-orders').length
+    assert.equal(ordersBefore, ordersAfter)
+    assert.ok(opsCalls.some((c) => c.pathname === '/api/v1/hosted-pwa/certificates/cert-1/renewal-info'))
+
+    // Redeem grant via peer auth.
+    const redeemed = await manager.redeemGrant('grant-token-1234567890')
+    assert.equal(redeemed.ok, true)
+    assert.equal(redeemed.sameAccount, true)
+    assert.equal(redeemed.autoApprove, true)
+    assert.equal(redeemed.deviceLabel, 'iPhone')
+
+    manager.stop()
+  } finally {
+    mockControlGateway.close()
+    mockLanGate.close()
+    fs.rmSync(home, { recursive: true, force: true })
+    fs.rmSync(certTemp, { recursive: true, force: true })
+  }
+})

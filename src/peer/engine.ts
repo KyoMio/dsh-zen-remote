@@ -163,6 +163,8 @@ export interface PeerEngineOptions {
   relayHandlerWaitMs?: number
   /** When set, restricts multi-edge relay probing and routing strictly to the matching official gateway origin. */
   edgeRelayOrigin?: string | null
+  onHostedFrame?: (bytes: Buffer) => void
+  onHostedReceiveReady?: (edge: { origin: string; generation: number }) => void
 }
 
 export interface PeerEngineLeaveResult {
@@ -187,6 +189,8 @@ export interface PeerEngine {
   announceSelfName(name: string): void
   reprobePunch(): void
   refreshMounts(): void
+  sendHostedFrame?(bytes: Uint8Array): boolean
+  hostedContext?(): { gatewayOrigin: string | null; networkId: string | null; relayId: string | null; generation: number | undefined }
   offlinePeers?(): readonly PeerOfflineRecord[]
   status(): PeerEngineStatus
   stop(): void
@@ -515,6 +519,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     identity,
     control: sendControl,
     receive: receiveRelayFrame,
+    onHostedFrame: options.onHostedFrame,
     routeChanged: (nodeId) => mux?.relayRouteChanged(nodeId),
     receiveRouteChanged: (edge) => {
       edgeMaxRelayFrameBytes = edge === null ? 1200 : edge.maxFrameBytes
@@ -524,6 +529,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         runStunProbeOnce(lastWelcomeStun)
       } else {
         runStunProbeOnce(edge.stun, edge)
+        options.onHostedReceiveReady?.({ origin: edge.origin, generation: edge.generation })
       }
     },
     onSenderFrameLimit: (maxFrameBytes) => {
@@ -2200,6 +2206,20 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         relayEdgeProbes: edgeRelayEnabled ? edgeRelay.probes : [],
         peerTuning: { ...activePeerTuning },
         versionSync,
+      }
+    },
+
+    sendHostedFrame(bytes: Uint8Array): boolean {
+      return edgeRelay.sendHostedFrame(bytes)
+    },
+
+    hostedContext() {
+      const net = readPeerNetwork(options.stateFile)
+      return {
+        gatewayOrigin: net?.gatewayHttpOrigin ?? null,
+        networkId,
+        relayId: edgeRelay.relayId,
+        generation: edgeRelay.generation,
       }
     },
 

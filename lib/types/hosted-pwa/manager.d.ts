@@ -1,0 +1,65 @@
+export interface HostedAssignment {
+    enabled: boolean;
+    reason?: string;
+    routeId?: string;
+    generation?: number;
+    fqdn?: string;
+    homeRelayId?: string | null;
+    leaseUntil?: number;
+    ready?: boolean;
+    authorizeUrl?: string;
+    statusUrl?: string;
+    vapidSubject?: string;
+    stunServers?: string[];
+}
+export interface HostedCertOrder {
+    orderId: string;
+    routeId: string;
+    fqdn: string;
+    status: 'queued' | 'dns_pending' | 'validating' | 'ready' | 'failed';
+    certId: string | null;
+    certPem: string | null;
+    certChainPem?: string | null;
+    ariCertId: string | null;
+    expiresAt: number | null;
+    error: string | null;
+}
+export interface HostedPwaManagerOptions {
+    dshHome: string;
+    identity: {
+        nodeId: string;
+        publicKeyHex: string;
+        privateKeyHex: string;
+    };
+    getContext: () => {
+        gatewayOrigin: string | null;
+        networkId: string | null;
+        relayId: string | null;
+        generation: number | undefined;
+    };
+    getLocalGatewayPort: () => number | null;
+    getHostedSecret: () => string;
+    fetchImpl?: typeof fetch;
+    now?: () => number;
+    syncIntervalMs?: number;
+    pollIntervalMs?: number;
+    onAssignment?: (assignment: HostedAssignment) => void;
+    onLog?: (line: string) => void;
+}
+export declare class HostedPwaManager {
+    #private;
+    private readonly opts;
+    constructor(opts: HostedPwaManagerOptions);
+    get assignment(): HostedAssignment | null;
+    start(): void;
+    stop(): void;
+    syncOnce(): Promise<HostedAssignment | null>;
+    redeemGrant(grant: string, routeIdOverride?: string): Promise<{
+        ok: boolean;
+        sameAccount?: boolean;
+        autoApprove?: boolean;
+        deviceLabel?: string | null;
+        reason?: string;
+    }>;
+}
+//# sourceMappingURL=manager.d.ts.map

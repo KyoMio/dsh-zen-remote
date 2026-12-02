@@ -2,6 +2,8 @@
 
 const SHELL_CACHE = 'dsh-mobile-pwa-shell-v5'
 const RUNTIME_CACHE = 'dsh-mobile-pwa-runtime-v4'
+const META_CACHE = 'dsh-mobile-pwa-meta-v1'
+const META_KEY = '/__dsh_pwa_meta.json'
 const OFFLINE_PATH = '/pwa/offline.html'
 
 const SHELL_PATHS = new Set([
@@ -90,12 +92,23 @@ self.addEventListener('activate', (event) => {
     caches.keys().then((keys) =>
       Promise.all(
         keys
-          .filter((k) => k !== SHELL_CACHE && k !== RUNTIME_CACHE)
+          .filter((k) => k !== SHELL_CACHE && k !== RUNTIME_CACHE && k !== META_CACHE)
           .map((k) => caches.delete(k))
       )
     )
   )
   self.clients.claim()
+})
+
+self.addEventListener('message', (event) => {
+  const msg = event && event.data
+  if (!msg || msg.type !== 'dsh-hosted-meta' || typeof msg.statusUrl !== 'string') return
+  const save = caches.open(META_CACHE).then((cache) =>
+    cache.put(META_KEY, new Response(JSON.stringify({ statusUrl: msg.statusUrl, lang: msg.lang || '' }), {
+      headers: { 'Content-Type': 'application/json' }
+    }))
+  ).catch(() => {})
+  if (typeof event.waitUntil === 'function') event.waitUntil(save)
 })
 
 self.addEventListener('fetch', (event) => {
@@ -163,16 +176,76 @@ async function networkFirst(req, cacheName) {
   }
 }
 
+async function readHostedMeta() {
+  try {
+    const cache = await caches.open(META_CACHE)
+    const hit = await cache.match(META_KEY)
+    if (!hit || typeof hit.json !== 'function') return null
+    const parsed = await hit.json()
+    return parsed && typeof parsed.statusUrl === 'string' && parsed.statusUrl ? parsed : null
+  } catch (e) {
+    return null
+  }
+}
+
+async function detectHostedOfflineReason() {
+  const meta = await readHostedMeta()
+  if (!meta) return ''
+  let timer = null
+  try {
+    let signal
+    if (typeof AbortController === 'function') {
+      const ac = new AbortController()
+      timer = setTimeout(() => { try { ac.abort() } catch (e) {} }, 2500)
+      signal = ac.signal
+    }
+    const res = await fetch(meta.statusUrl, {
+      mode: 'cors',
+      cache: 'no-store',
+      ...(signal ? { signal } : {})
+    })
+    if (!res || !res.ok || typeof res.json !== 'function') return 'edge_outage'
+    const payload = await res.json()
+    const raw = (payload && payload.data && payload.data.status) || (payload && payload.status) || ''
+    if (raw === 'desktop_offline' || raw === 'not_found') return 'desktop_offline'
+    if (raw === 'entitlement_paused') return 'entitlement_paused'
+    return 'edge_outage'
+  } catch (e) {
+    return 'edge_outage'
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+  }
+}
+
+async function buildOfflineFallbackResponse() {
+  const reason = await detectHostedOfflineReason()
+  const cached = await caches.open(SHELL_CACHE).then((cache) => cache.match(OFFLINE_PATH)).catch(() => undefined)
+  if (cached) {
+    if (!reason || typeof cached.text !== 'function') return cached
+    try {
+      const rawHtml = await cached.text()
+      const injected = rawHtml.replace('</head>', '<script>window.__DSH_OFFLINE_REASON__=' + JSON.stringify(reason) + ';</script></head>')
+      return new Response(injected, { headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    } catch (e) {
+      return cached
+    }
+  }
+  return new Response(
+    '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>' + T.offlineTitle + '</title><style>body{font-family:system-ui;background:#0f1115;color:#e6e8ec;display:grid;place-content:center;min-height:100vh;margin:0;padding:0 16px;text-align:center}p{max-width:24em;line-height:1.7}</style><script>setInterval(()=>location.reload(),4000)</script><h1>' + T.offlineTitle + '</h1><p>' + T.offlineBody + '</p>',
+    { headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+  )
+}
+
 async function networkFirstNavigation(req) {
   try {
-    return await fetch(req)
+    const res = await fetch(req)
+    if (res && res.status >= 502 && res.status <= 504) {
+      const meta = await readHostedMeta()
+      if (meta) return await buildOfflineFallbackResponse()
+    }
+    return res
   } catch (err) {
-    const cached = await caches.open(SHELL_CACHE).then((cache) => cache.match(OFFLINE_PATH)).catch(() => undefined)
-    if (cached) return cached
-    return new Response(
-      '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>' + T.offlineTitle + '</title><style>body{font-family:system-ui;background:#0f1115;color:#e6e8ec;display:grid;place-content:center;min-height:100vh;margin:0;padding:0 16px;text-align:center}p{max-width:24em;line-height:1.7}</style><script>setInterval(()=>location.reload(),4000)</script><h1>' + T.offlineTitle + '</h1><p>' + T.offlineBody + '</p>',
-      { headers: { 'Content-Type': 'text/html; charset=utf-8' } }
-    )
+    return await buildOfflineFallbackResponse()
   }
 }
 

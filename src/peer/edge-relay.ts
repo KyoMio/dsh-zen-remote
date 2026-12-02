@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import http from 'node:http'
 import https from 'node:https'
+import { isHostedFrameBuffer } from '../hosted-pwa/protocol.js'
 import { signRelayEdgeProof } from './crypto.js'
 import { decodeFrameHeader, PeerFrameType } from './wire.js'
 import { WsClient } from './ws-client.js'
@@ -134,6 +135,7 @@ export class PeerEdgeRelay {
     identity: { nodeId: string; publicKeyHex: string; privateKeyHex: string }
     control: (message: Record<string, unknown>) => void
     receive: (bytes: Buffer) => void
+    onHostedFrame?: (bytes: Buffer) => void
     routeChanged: (nodeId: string) => void
     receiveRouteChanged: (edge: EdgeObservation | null) => void
     onSenderFrameLimit?: (maxFrameBytes: number) => void
@@ -256,6 +258,17 @@ export class PeerEdgeRelay {
     this.#timer.unref()
   }
 
+  sendHostedFrame(bytes: Uint8Array): boolean {
+    const rx = this.#receiver
+    if (rx === null || rx.ws.state !== 'open') return false
+    try {
+      rx.ws.send(bytes, false)
+      return true
+    } catch {
+      return false
+    }
+  }
+
   trySend(bytes: Uint8Array): boolean {
     if (!this.#receivedCatalog) return false
     const hdr = decodeFrameHeader(bytes)
@@ -329,7 +342,10 @@ export class PeerEdgeRelay {
       ws.on('message', (data, binary) => {
         if (epoch !== this.#epoch) { ws.close(); return }
         if (binary) {
-          if (role === 'receive') this.opts.receive(data)
+          if (role === 'receive') {
+            if (isHostedFrameBuffer(data)) this.opts.onHostedFrame?.(data)
+            else this.opts.receive(data)
+          }
           return
         }
         try {
