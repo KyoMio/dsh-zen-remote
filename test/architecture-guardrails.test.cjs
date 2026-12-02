@@ -1201,3 +1201,97 @@ test('⑨ WebRTC DataChannel protocol invariants (single queued send, no false-r
     `WebRTC DataChannel 协议护栏失败（命中：${offenders[0] ?? ''}）。请保持 16 KiB 分片、#sendJson <128 KiB 线长上限、仅在 #pumpOutQueue 单点无条件调用 sendMessage() 及任意消息刷新 lastPongAt。`,
   )
 })
+
+// ---------------------------------------------------------------------------
+// ⑩ SWR 会话目录权威 phase 门控与鉴权失效清理：MobileHome 必须通过
+//    isLiveCatalogReady 校验 sessions/workspaces 的权威 phase（禁止以
+//    sessions.ids.length > 0 提前清缓存），且 pwa/inject.js 收到
+//    dsh-pwa-auth-lost 时必须清除 src/client/ 导出的全部持久缓存键。
+// ---------------------------------------------------------------------------
+function collectClientCacheKeys() {
+  const keys = new Set()
+  const keyExportRe = /export\s+const\s+[A-Z0-9_]+_(?:STORAGE|CACHE)_KEY\s*=\s*['"](dsh-mobile-nav\.[^'"]+)['"]/g
+  for (const rel of srcFiles) {
+    if (!rel.startsWith('src/client/')) continue
+    const text = read(rel)
+    let m
+    while ((m = keyExportRe.exec(text)) !== null) keys.add(m[1])
+  }
+  return [...keys].sort()
+}
+
+function scanSwrCatalogAndAuthCleanupViolations({ mobileHomeText, injectText, cacheKeys }) {
+  const offenders = []
+  const sf = ts.createSourceFile('src/client/MobileHome.tsx', mobileHomeText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  let callsIsLiveCatalogReady = false
+  function visit(node) {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'isLiveCatalogReady') {
+      callsIsLiveCatalogReady = true
+    }
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === 'liveSessionsReady') {
+      offenders.push(`src/client/MobileHome.tsx:${lineOf(sf, node)} 禁止使用局部计数 liveSessionsReady 提前替换缓存，请统一调用 isLiveCatalogReady()`)
+    }
+    if (
+      ts.isBinaryExpression(node) &&
+      (node.operatorToken.kind === ts.SyntaxKind.GreaterThanToken || node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken) &&
+      node.getText(sf).replace(/\s+/g, '') === 'sessions.ids.length>0'
+    ) {
+      offenders.push(`src/client/MobileHome.tsx:${lineOf(sf, node)} 禁止直接以 sessions.ids.length > 0 判定目录就绪，请改用 session-list-cache.ts 的 isLiveCatalogReady()`)
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(sf)
+  if (!callsIsLiveCatalogReady) {
+    offenders.push('src/client/MobileHome.tsx 缺少 isLiveCatalogReady() 权威就绪校验（sessions.phase === \'ready\' && workspaces.phase === \'ready\'）')
+  }
+
+  const authLostMatch = /dsh-pwa-auth-lost[\s\S]*?location\.replace\(['"]\/['"]\)/.exec(injectText)
+  if (!authLostMatch) {
+    offenders.push('pwa/inject.js 缺少 dsh-pwa-auth-lost 清理与跳转逻辑')
+  } else {
+    const authLostBlock = authLostMatch[0]
+    for (const key of cacheKeys) {
+      const rmRe = new RegExp(`localStorage\\.removeItem\\(['"]${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}['"]\\)`)
+      if (!rmRe.test(authLostBlock)) {
+        offenders.push(`pwa/inject.js dsh-pwa-auth-lost 处理器漏删客户端缓存键 "${key}"`)
+      }
+    }
+  }
+  return offenders
+}
+
+test('⑩ SWR catalog readiness uses isLiveCatalogReady and auth-lost clears all client cache keys', () => {
+  const realHome = read('src/client/MobileHome.tsx')
+  const realInject = read('pwa/inject.js')
+  const realKeys = collectClientCacheKeys()
+  assert.ok(realKeys.includes('dsh-mobile-nav.session-list'), 'must discover exported session-list cache key')
+  assert.ok(realKeys.includes('dsh-mobile-nav.workspace'), 'must discover exported workspace storage key')
+
+  // Negative proof (a): 9a8efc80 regression (evicting SWR cache on partial pending sessions.ids.length > 0)
+  const badHome = realHome
+    .replace('const liveCatalogReady = isLiveCatalogReady({', 'const liveSessionsReady = sessions.ids.length > 0; const liveCatalogReady = liveSessionsReady && ({')
+    .replace(/sessionsPhase,\n\s*workspacesPhase,\n\s*sessionCount: sessions\.ids\.length,\n\s*workspaceCount: workspaces\.items\.length,\n\s*\}\)/, 'sessionCount: true }).sessionCount')
+  const homeOffenders = scanSwrCatalogAndAuthCleanupViolations({ mobileHomeText: badHome, injectText: realInject, cacheKeys: realKeys })
+  assert.ok(homeOffenders.some((m) => m.includes('isLiveCatalogReady') && m.includes('liveSessionsReady')), `missed partial-count eviction bug: ${JSON.stringify(homeOffenders)}`)
+
+  // Negative proof (b): missing localStorage cleanup on dsh-pwa-auth-lost or un-registered cache key
+  const badInject = realInject.replace("localStorage.removeItem('dsh-mobile-nav.session-list')\n", '')
+  const keyOffenders = scanSwrCatalogAndAuthCleanupViolations({
+    mobileHomeText: realHome,
+    injectText: badInject,
+    cacheKeys: [...realKeys, 'dsh-mobile-nav.extra-cache'],
+  })
+  assert.ok(keyOffenders.some((m) => m.includes('dsh-mobile-nav.session-list')), `missed session-list cleanup: ${JSON.stringify(keyOffenders)}`)
+  assert.ok(keyOffenders.some((m) => m.includes('dsh-mobile-nav.extra-cache')), `missed extra cache key check: ${JSON.stringify(keyOffenders)}`)
+
+  const offenders = scanSwrCatalogAndAuthCleanupViolations({
+    mobileHomeText: realHome,
+    injectText: realInject,
+    cacheKeys: realKeys,
+  })
+  assert.deepEqual(
+    offenders,
+    [],
+    `SWR 目录门控或退出清理护栏失败（命中：${offenders[0] ?? ''}）。`,
+  )
+})
