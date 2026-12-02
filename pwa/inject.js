@@ -2,6 +2,16 @@
   'use strict'
   if (!window.__DSH_PWA__) window.__DSH_PWA__ = {}
 
+  window.addEventListener('beforeinstallprompt', function (e) {
+    if (e && typeof e.preventDefault === 'function') e.preventDefault()
+    window.__DSH_PWA__.deferredInstallPrompt = e
+    window.dispatchEvent(new CustomEvent('dsh-pwa:install-prompt-ready'))
+  })
+  window.addEventListener('appinstalled', function () {
+    window.__DSH_PWA__.deferredInstallPrompt = null
+    window.dispatchEvent(new CustomEvent('dsh-pwa:app-installed'))
+  })
+
   var LANG = window.__DSH_PWA__.lang === 'en' || window.__DSH_PWA__.lang === 'zh'
     ? window.__DSH_PWA__.lang
     : (String(navigator.language || '').toLowerCase().indexOf('zh') === 0 ? 'zh' : 'en')
@@ -302,7 +312,8 @@
     })
   }
 
-  if (pushSupported || (isIOS && !isStandalone)) {
+  var isPhoneViewport = Boolean(window.matchMedia && window.matchMedia('(max-width: 767px)').matches)
+  if (pushSupported || (isIOS && !isStandalone && !isPhoneViewport)) {
     var snoozedAt = 0
     try { snoozedAt = Number(localStorage.getItem(SNOOZE_KEY) || 0) } catch (e) {}
     // Migrate the old permanent dismissal to a snooze so previously dismissed

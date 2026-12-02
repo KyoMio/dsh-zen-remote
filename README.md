@@ -79,20 +79,29 @@
 
 ## 1. Install
 
-### Install from the UI (Recommended, Desktop App &amp; Web UI)
+### Step-by-step UI Install (Recommended, Desktop App & Web UI)
 
-Open **Plugins** in the DSH sidebar → click **Add plugin** → enter `dsh-zen-remote` → click **Enable now** after installation completes, then restart the DSH desktop app (or `dsh web`).
+1. Open **Plugins** in the DSH sidebar and click **+ Add plugin** in the top-right corner.
+2. Enter **`dsh-zen-remote`** in the package input and click **Install**.
+3. When installation completes, click **Enable now**, then **restart the DSH desktop app** (or restart `dsh web`).
+4. After restarting, open **Plugins → `dsh-zen-remote`** and scroll down to the **Remote Access & Device Pairing** card to launch the interactive role & network setup wizard.
 
-### Install from the CLI (Headless `dsh web` server)
+<p align="center">
+  <img src="docs/images/install-plugin.png" alt="DSH Add plugin dialog with dsh-zen-remote" width="760" />
+</p>
+
+> The desktop app's `desktop` profile is managed exclusively by the app (`--profile desktop` is refused on the CLI), so always use the UI install above on desktop.
+
+### CLI Install (Headless `dsh web` server)
 
 ```sh
 dsh plugin --profile web add dsh-zen-remote
-# or run the interactive CLI wizard directly (installs, starts DSH, and configures in one go):
+# Restart dsh web, or run the interactive CLI wizard directly (installs, starts DSH, and configures in one go):
 npx dsh-zen-remote setup
 dsh-zen-remote status
 ```
 
-> `dsh plugin` requires `--profile` to name the target profile. The desktop app's `desktop` profile is managed exclusively by the app (`--profile desktop` is refused on the CLI), so use the UI install above on the desktop app.
+> Once restarted, headless servers can join a self-hosted `zr-net://` virtual network or print phone QR pairing codes directly in the terminal.
 
 <details>
 <summary>Advanced: Full CLI subcommands (<code>peer</code> / <code>host</code> / <code>client</code>), manual <code>link:</code> profile setup, upgrading &amp; uninstall</summary>
@@ -334,7 +343,7 @@ See the full specification in [Plugin Bridge Guide](docs/plugin-bridge.md).
 
 Both `peer` and `host` roles run the built-in mobile web experience and Web Push engine:
 
-- **Mobile App Shell**: two-level page stack (session list home + session page with edge swipe-back and Android back-gesture support, inline boot skeleton, content-hashed asset caching), auto-discovered plugin home chips, compact mobile composer with bottom sheets &amp; camera/file attachment uploads, and a session info card (6-tile stats with `tok/s` output speed, log export, rename, fork, archive, one-tap full-conversation PNG share image, and remote access switch).
+- **Mobile App Shell**: two-level page stack (session list home + session page with edge swipe-back and Android back-gesture support, inline boot skeleton, content-hashed asset caching), auto-discovered plugin home chips, compact mobile composer with bottom sheets &amp; camera/file attachment uploads, and a session info card (6-tile stats with `tok/s` output speed, log export, rename, fork, archive, one-tap full-conversation PNG share image, and remote access switch). **First load may take a moment while assets download and cache; subsequent opens will be much faster.** Opening the gateway home page in a mobile phone browser automatically shows an install-to-home-screen PWA prompt on the first screen (hidden when already opened as a standalone PWA or on desktop).
 - **Lock-Screen Web Push** *(end-to-end encrypted `aes128gcm`; toggle `pushEnabled` globally or enable `pushSessionName` to prepend `Session: <name>`)*:
   1. **System-triggered (always active when `pushEnabled` is on, never suppressed by debounce)**:
      - **Tool waiting for approval**: pushes *"DSH needs your approval"* after `DSH_PUSH_APPROVAL_GRACE_MS` (default `5s` so fast auto-approvers handle it without buzzing your phone).

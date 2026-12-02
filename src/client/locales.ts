@@ -824,6 +824,17 @@ export const zh = {
   'legacyGatewayModal.openConsole': '打开网关后台',
   'legacyGatewayModal.remindLater': '稍后提醒',
   'legacyGatewayModal.neverShow': '不再提示',
+  'pwaInstallTitle': '添加到主屏幕，像原生应用一样使用',
+  'pwaInstallDesc': '安装为 PWA 应用后可全屏打开、接收锁屏推送，并更快回到工作区。',
+  'pwaInstallFirstLoad': '提示：首次加载需耐心等待，缓存完成后后续加载将会更快。',
+  'pwaInstallAction': '立即安装',
+  'pwaInstallNotNow': '暂不安装',
+  'pwaInstallIosStep1': '点按 Safari 底部的「分享」按钮',
+  'pwaInstallIosStep2': '向上滑动并选「添加到主屏幕」，再点右上角「添加」',
+  'pwaInstallIosSafariHint': 'iOS 仅支持在 Safari 中添加到主屏幕：请复制当前地址并用 Safari 打开，再点底部「分享 → 添加到主屏幕」。',
+  'pwaInstallOtherStep1': '点按浏览器右上角「菜单（⋮）」按钮',
+  'pwaInstallOtherStep2': '选择「安装应用」或「添加到主屏幕」',
+  'pwaInstallDismissAria': '关闭安装提示',
 } as const
 
 /** English dictionary, key-identical to the Chinese source of truth. */
@@ -1647,6 +1658,17 @@ export const en: Record<MobileNavKey, string> = {
   'legacyGatewayModal.openConsole': 'Open gateway console',
   'legacyGatewayModal.remindLater': 'Remind me later',
   'legacyGatewayModal.neverShow': 'Don\u2019t show again',
+  'pwaInstallTitle': 'Install as an app',
+  'pwaInstallDesc': 'Add Zen Remote to your home screen for full-screen access, push notifications, and quick launch.',
+  'pwaInstallFirstLoad': 'Tip: First load may take a moment; subsequent visits load much faster once cached.',
+  'pwaInstallAction': 'Install now',
+  'pwaInstallNotNow': 'Not now',
+  'pwaInstallIosStep1': 'Tap the Share button at the bottom of Safari',
+  'pwaInstallIosStep2': 'Scroll down, tap "Add to Home Screen", then tap "Add"',
+  'pwaInstallIosSafariHint': 'On iOS, home screen apps can only be installed from Safari: copy this URL, open it in Safari, then tap Share → "Add to Home Screen".',
+  'pwaInstallOtherStep1': 'Tap the browser menu (⋮) button',
+  'pwaInstallOtherStep2': 'Select "Install app" or "Add to Home Screen"',
+  'pwaInstallDismissAria': 'Dismiss install guide',
 }
 
 /** Key domain of the `mobileNav` namespace (zh is the source of truth). */

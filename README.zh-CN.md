@@ -79,20 +79,29 @@
 
 ## 1. 安装
 
-### 界面一键安装（推荐，桌面端 App 与 Web 端通用）
+### 界面保姆级安装（推荐，桌面端 App 与 Web 端通用）
 
-打开 DSH 左侧**「插件」**页 → 点击**「添加插件」**→ 输入 `dsh-zen-remote` → 安装完成后点击**「立即启用」**，然后重启 DSH 桌面端 App（或 `dsh web`）。
+1. 打开 DSH 左侧**「插件」**页面，点击右上角**「+ 添加插件」**。
+2. 在包名输入框填写 **`dsh-zen-remote`**，点击**「安装」**。
+3. 安装完成后点击**「立即启用」**，然后**重启 DSH 桌面端 App**（或重启 `dsh web`）。
+4. 重启后再次进入**「插件」→ `dsh-zen-remote`**，向下滚动到底部即可看到**「远程访问与设备配对」**向导卡片，按提示选择角色（多机虚拟网络 Peer / 单机主机 Host / 桌面客户端 Client）即可开始配对。
+
+<p align="center">
+  <img src="docs/images/install-plugin.png" alt="DSH 添加插件弹窗填写 dsh-zen-remote 安装" width="760" />
+</p>
+
+> 桌面端的 `desktop` profile 由 App 独占管理，命令行会拒绝 `--profile desktop`，桌面端请直接使用上面的界面安装。
 
 ### Web 服务命令行安装（无头服务器 `dsh web`）
 
 ```sh
 dsh plugin --profile web add dsh-zen-remote
-# 或直接运行同包命令行向导，一键完成安装、拉起 DSH 与角色配置：
+# 然后重启 dsh web，或直接运行同包命令行向导，一键完成安装、角色配置与入网验证：
 npx dsh-zen-remote setup
 dsh-zen-remote status
 ```
 
-> `dsh plugin` 必须带 `--profile` 指定目标 profile。桌面端的 `desktop` profile 由 App 独占管理，命令行会拒绝 `--profile desktop`，桌面端请直接使用上面的界面安装。
+> 装完重启 `dsh web` 后，无头服务器既可凭自建网关的 `zr-net://` 链接直接入网，也可通过命令行生成手机扫码配对二维码。
 
 <details>
 <summary>高级安装：完整 CLI 子命令（<code>peer</code> / <code>host</code> / <code>client</code>）、手动 <code>link:</code> 开发装法、升级与卸载</summary>
@@ -334,7 +343,7 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 
 `peer` 与 `host` 两种角色均默认挂载完整的移动端 Web 界面与锁屏推送能力：
 
-- **移动端 PWA 界面**：会话列表主屏 + 独立会话页两级页面栈（左缘右滑返回、安卓返回手势接管、首帧骨架屏与内容哈希长缓存）、主屏插件 chips 自动发现、底部重排 composer 与附件上传、会话信息卡（六格统计含 `tok/s`、导出日志、重命名、Fork、归档、一键导出 PNG 分享长图、远程访问开关）。
+- **移动端 PWA 界面**：会话列表主屏 + 独立会话页两级页面栈（左缘右滑返回、安卓返回手势接管、首帧骨架屏与内容哈希长缓存）、主屏插件 chips 自动发现、底部重排 composer 与附件上传、会话信息卡（六格统计含 `tok/s`、导出日志、重命名、Fork、归档、一键导出 PNG 分享长图、远程访问开关）。**首次加载需耐心等待资源拉取并写入离线缓存，后续打开与切换将会更快**；在手机浏览器直接访问网关首页时，头一屏会自动弹出「添加到主屏幕（PWA）」引导卡片（已安装为 PWA 独立应用打开或桌面端不弹出）。
 - **锁屏推送通知** *（载荷全程 `aes128gcm` 端到端加密；可通过 `pushEnabled` 一键总开关停用，或开启 `pushSessionName` 在正文首行显示 `来源会话：<会话名>`）*：
   1. **系统自动触发（`pushEnabled` 开启时恒开，不受最小间隔压制）**：
      - **工具等待授权**：超过 `DSH_PUSH_APPROVAL_GRACE_MS`（默认 5 秒，留给自动审批插件先处理）仍未决时推送「DSH 等你授权」。

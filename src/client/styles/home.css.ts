@@ -609,5 +609,190 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   body:has([data-mobile-nav="header-back"]) [data-mobile-nav="hero-back"] {
     display: none;
   }
+
+  /* --- first-screen mobile PWA install sheet (phone browser non-standalone only) --- */
+  [data-mobile-nav="pwa-install-layer"] {
+    position: absolute;
+    inset: 0;
+    z-index: 8;
+  }
+  [data-mobile-nav="pwa-install-mask"] {
+    position: absolute;
+    inset: 0;
+    background: var(--dsw-alias-bg-mask-3, rgba(0, 0, 0, .45));
+    animation: dsh-mobile-nav-fade .18s var(--ds-ease-out, ease-in-out);
+  }
+  [data-mobile-nav="pwa-install-sheet"] {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    max-width: none;
+    max-height: 78%;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    box-sizing: border-box;
+    padding: 18px 18px calc(var(--mnav-sab) + 18px);
+    border-radius: 22px 22px 0 0;
+    background: var(--dsw-alias-bg-layer-2, #ffffff);
+    color: inherit;
+    box-shadow: 0 -10px 36px rgba(0, 0, 0, .28);
+    animation: dsh-mobile-nav-sheet-up .22s var(--ds-ease-out, ease-in-out);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    [data-mobile-nav="pwa-install-mask"],
+    [data-mobile-nav="pwa-install-sheet"] {
+      animation: none !important;
+    }
+  }
+  [data-mobile-nav="pwa-install-head"] {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 10px;
+  }
+  [data-mobile-nav="pwa-install-badge"] {
+    flex: none;
+    width: 38px;
+    height: 38px;
+    border-radius: 11px;
+    display: grid;
+    place-items: center;
+    background: #3D5CFF;
+    color: #ffffff;
+  }
+  [data-mobile-nav="pwa-install-badge"] svg {
+    width: 22px;
+    height: 22px;
+    display: block;
+  }
+  [data-mobile-nav="pwa-install-title"] {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 16px;
+    font-weight: 700;
+    line-height: 1.3;
+  }
+  [data-mobile-nav="pwa-install-close"] {
+    flex: none;
+    width: 34px;
+    height: 34px;
+    border: none;
+    border-radius: 10px;
+    display: grid;
+    place-items: center;
+    background: transparent;
+    color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .5));
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+  [data-mobile-nav="pwa-install-close"] svg {
+    width: 18px;
+    height: 18px;
+  }
+  [data-mobile-nav="pwa-install-close"]:active {
+    background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, .06));
+  }
+  [data-mobile-nav="pwa-install-desc"] {
+    margin: 0 0 12px;
+    font-size: 13.5px;
+    line-height: 1.55;
+    color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .62));
+  }
+  [data-mobile-nav="pwa-install-steps"] {
+    margin: 0 0 12px;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  [data-mobile-nav="pwa-install-steps"] li {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--dsw-specific-sidebar-fill, rgba(0, 0, 0, .04));
+    font-size: 13.5px;
+    line-height: 1.45;
+  }
+  [data-mobile-nav="pwa-install-step-num"] {
+    flex: none;
+    width: 22px;
+    height: 22px;
+    border-radius: 999px;
+    display: grid;
+    place-items: center;
+    background: #3D5CFF;
+    color: #ffffff;
+    font-size: 12px;
+    font-weight: 700;
+  }
+  [data-mobile-nav="pwa-install-share-ico"] {
+    width: 15px;
+    height: 15px;
+    display: inline-block;
+    vertical-align: -3px;
+    margin-left: 5px;
+    color: #3D5CFF;
+  }
+  [data-mobile-nav="pwa-install-box"] {
+    margin: 0 0 12px;
+    padding: 11px 12px;
+    border-radius: 12px;
+    background: var(--dsw-specific-sidebar-fill, rgba(0, 0, 0, .04));
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  [data-mobile-nav="pwa-install-note"] {
+    margin: 0 0 14px;
+    padding: 10px 12px;
+    border-radius: 11px;
+    border: 1px solid rgba(61, 92, 255, .24);
+    background: rgba(61, 92, 255, .08);
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--dsw-alias-label-primary, inherit);
+  }
+  body[data-ds-dark-theme] [data-mobile-nav="pwa-install-note"] {
+    border-color: rgba(110, 139, 255, .28);
+    background: rgba(110, 139, 255, .12);
+  }
+  [data-mobile-nav="pwa-install-actions"] {
+    display: flex;
+    gap: 10px;
+  }
+  [data-mobile-nav="pwa-install-primary"] {
+    flex: 1 1 auto;
+    min-height: 44px;
+    padding: 0 16px;
+    border: none;
+    border-radius: 12px;
+    background: var(--dsw-alias-button-primary-fill, #1a1a1a);
+    color: var(--dsw-alias-label-primary-inverted, #ffffff);
+    font-family: inherit;
+    font-size: 14.5px;
+    font-weight: 600;
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+  [data-mobile-nav="pwa-install-secondary"] {
+    flex: 1 1 auto;
+    min-height: 44px;
+    padding: 0 16px;
+    border: none;
+    border-radius: 12px;
+    background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, .07));
+    color: inherit;
+    font-family: inherit;
+    font-size: 14.5px;
+    font-weight: 600;
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
 }
 `

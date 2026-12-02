@@ -32,6 +32,29 @@ import {
   writeCachedSessionRows,
 } from './session-list-cache.ts'
 import type { CachedSessionRow, CatalogPhase } from './session-list-cache.ts'
+import {
+  detectPwaInstallPlatform,
+  isPwaGatewayContext,
+  isStandaloneDisplayMode,
+  readPwaInstallSnooze,
+  shouldShowPwaInstallGuide,
+  writePwaInstallSnooze,
+} from './pwa-install-guide.ts'
+import type { StandaloneCheckWindow } from './pwa-install-guide.ts'
+
+interface DeferredInstallPromptEvent {
+  prompt: () => Promise<void>
+  userChoice?: Promise<{ outcome: 'accepted' | 'dismissed' }>
+}
+
+interface DshPwaRuntime extends StandaloneCheckWindow {
+  __DSH_PWA__?: {
+    deferredInstallPrompt?: DeferredInstallPromptEvent | null
+  }
+}
+
+const PWA_INSTALL_PROMPT_READY_EVENT = 'dsh-pwa:install-prompt-ready'
+const PWA_APP_INSTALLED_EVENT = 'dsh-pwa:app-installed'
 
 export type MobileHomeProps =
   & PropsRuntime<'shell.overlay'>
@@ -291,6 +314,43 @@ export function MobileHome({
   const workspaces = useWorkspaces((s) => s)
   const [sheet, setSheet] = useState<'filter' | 'chips' | 'new-session' | null>(null)
   const [hideInactiveRemote, setHideInactiveRemote] = useState(true)
+  const [standalonePwa, setStandalonePwa] = useState(() =>
+    isStandaloneDisplayMode(
+      typeof window !== 'undefined' ? (window as DshPwaRuntime) : undefined,
+      typeof document !== 'undefined' ? document : undefined,
+    ),
+  )
+  const [hasDeferredInstallPrompt, setHasDeferredInstallPrompt] = useState(() =>
+    typeof window !== 'undefined'
+      ? Boolean((window as DshPwaRuntime).__DSH_PWA__?.deferredInstallPrompt)
+      : false,
+  )
+  const [installSnoozedUntil, setInstallSnoozedUntil] = useState(() =>
+    readPwaInstallSnooze(typeof localStorage !== 'undefined' ? localStorage : null),
+  )
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const win = window as DshPwaRuntime
+    const refreshStandalone = (): void => {
+      setStandalonePwa(isStandaloneDisplayMode(win, typeof document !== 'undefined' ? document : undefined))
+    }
+    const onPromptReady = (): void => {
+      setHasDeferredInstallPrompt(Boolean(win.__DSH_PWA__?.deferredInstallPrompt))
+    }
+    const onInstalled = (): void => {
+      setHasDeferredInstallPrompt(false)
+      setStandalonePwa(true)
+    }
+    const mq = typeof window.matchMedia === 'function' ? window.matchMedia('(display-mode: standalone)') : null
+    mq?.addEventListener?.('change', refreshStandalone)
+    window.addEventListener(PWA_INSTALL_PROMPT_READY_EVENT, onPromptReady)
+    window.addEventListener(PWA_APP_INSTALLED_EVENT, onInstalled)
+    return () => {
+      mq?.removeEventListener?.('change', refreshStandalone)
+      window.removeEventListener(PWA_INSTALL_PROMPT_READY_EVENT, onPromptReady)
+      window.removeEventListener(PWA_APP_INSTALLED_EVENT, onInstalled)
+    }
+  }, [])
   useEffect(() => {
     let cancelled = false
     const load = (): void => {
@@ -621,6 +681,51 @@ export function MobileHome({
     ? t('allWorkspaces')
     : (selectedWorkspace?.title ?? readSavedWorkspaceTitle() ?? t('allWorkspaces'))
 
+  const lanDeviceAttr = typeof document !== 'undefined' ? document.documentElement?.dataset?.lanDevice : undefined
+  const pwaContext = isPwaGatewayContext(
+    typeof window !== 'undefined' ? (window as DshPwaRuntime) : undefined,
+    typeof document !== 'undefined' ? document : undefined,
+  )
+  const showPwaInstallGuide = sheet === null && shouldShowPwaInstallGuide({
+    phone,
+    desktopShell: false,
+    lanDevice: lanDeviceAttr,
+    standalone: standalonePwa,
+    pwaContext,
+    view,
+    snoozedUntil: installSnoozedUntil,
+    now: Date.now(),
+  })
+  const installPlatform = showPwaInstallGuide
+    ? detectPwaInstallPlatform(
+        typeof navigator !== 'undefined' ? navigator.userAgent : '',
+        hasDeferredInstallPrompt,
+      )
+    : 'other-mobile'
+  const dismissPwaInstall = (): void => {
+    setInstallSnoozedUntil(writePwaInstallSnooze(Date.now(), typeof localStorage !== 'undefined' ? localStorage : null))
+  }
+  const triggerNativeInstall = async (): Promise<void> => {
+    if (typeof window === 'undefined') return
+    const pwa = (window as DshPwaRuntime).__DSH_PWA__
+    const promptEvent = pwa?.deferredInstallPrompt
+    if (!promptEvent || typeof promptEvent.prompt !== 'function') {
+      setHasDeferredInstallPrompt(false)
+      return
+    }
+    try {
+      await promptEvent.prompt()
+      const choice = promptEvent.userChoice ? await promptEvent.userChoice : undefined
+      if (pwa) pwa.deferredInstallPrompt = null
+      setHasDeferredInstallPrompt(false)
+      if (choice?.outcome === 'accepted') setStandalonePwa(true)
+      else dismissPwaInstall()
+    } catch (err) {
+      void err
+      setHasDeferredInstallPrompt(false)
+    }
+  }
+
   return (
     <>
       {view === 'session' && (
@@ -804,6 +909,98 @@ export function MobileHome({
               </>
             )}
             {sheet === 'chips' && <MobileHomeChipsSheetBody t={t} />}
+          </div>
+        </div>
+      )}
+
+      {showPwaInstallGuide && (
+        <div data-mobile-nav="pwa-install-layer">
+          <div
+            data-mobile-nav="pwa-install-mask"
+            role="button"
+            tabIndex={-1}
+            aria-label={t('pwaInstallDismissAria')}
+            onClick={dismissPwaInstall}
+          />
+          <div
+            data-mobile-nav="pwa-install-sheet"
+            role="dialog"
+            aria-labelledby="dsh-pwa-install-title"
+          >
+            <div data-mobile-nav="pwa-install-head">
+              <div data-mobile-nav="pwa-install-badge" aria-hidden="true">
+                <svg viewBox="0 0 256 256" fill="currentColor">
+                  <path d="M74 35 H182 L236 128 L224 149 H136 L181 71 H53 Z" />
+                  <path d="M182 221 H74 L20 128 L32 107 H120 L75 185 H203 Z" />
+                </svg>
+              </div>
+              <div id="dsh-pwa-install-title" data-mobile-nav="pwa-install-title">
+                {t('pwaInstallTitle')}
+              </div>
+              <button
+                type="button"
+                data-mobile-nav="pwa-install-close"
+                aria-label={t('pwaInstallDismissAria')}
+                onClick={dismissPwaInstall}
+              >
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden="true">
+                  <path d="M5 5L15 15M15 5L5 15" />
+                </svg>
+              </button>
+            </div>
+            <p data-mobile-nav="pwa-install-desc">{t('pwaInstallDesc')}</p>
+            {installPlatform === 'ios-safari' && (
+              <ol data-mobile-nav="pwa-install-steps">
+                <li>
+                  <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">1</span>
+                  <span>
+                    {t('pwaInstallIosStep1')}
+                    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" data-mobile-nav="pwa-install-share-ico" aria-hidden="true">
+                      <path d="M10 12V3M10 3L6.5 6.5M10 3L13.5 6.5" />
+                      <path d="M5 9.5H4a1.5 1.5 0 0 0-1.5 1.5v5.5A1.5 1.5 0 0 0 4 18h12a1.5 1.5 0 0 0 1.5-1.5V11A1.5 1.5 0 0 0 16 9.5h-1" />
+                    </svg>
+                  </span>
+                </li>
+                <li>
+                  <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">2</span>
+                  <span>{t('pwaInstallIosStep2')}</span>
+                </li>
+              </ol>
+            )}
+            {installPlatform === 'ios-other' && (
+              <div data-mobile-nav="pwa-install-box">{t('pwaInstallIosSafariHint')}</div>
+            )}
+            {installPlatform === 'other-mobile' && (
+              <ol data-mobile-nav="pwa-install-steps">
+                <li>
+                  <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">1</span>
+                  <span>{t('pwaInstallOtherStep1')}</span>
+                </li>
+                <li>
+                  <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">2</span>
+                  <span>{t('pwaInstallOtherStep2')}</span>
+                </li>
+              </ol>
+            )}
+            <div data-mobile-nav="pwa-install-note">{t('pwaInstallFirstLoad')}</div>
+            <div data-mobile-nav="pwa-install-actions">
+              {installPlatform === 'native-prompt' && (
+                <button
+                  type="button"
+                  data-mobile-nav="pwa-install-primary"
+                  onClick={() => void triggerNativeInstall()}
+                >
+                  {t('pwaInstallAction')}
+                </button>
+              )}
+              <button
+                type="button"
+                data-mobile-nav="pwa-install-secondary"
+                onClick={dismissPwaInstall}
+              >
+                {t('pwaInstallNotNow')}
+              </button>
+            </div>
           </div>
         </div>
       )}

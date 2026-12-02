@@ -804,6 +804,17 @@ export declare const zh: {
     readonly 'legacyGatewayModal.openConsole': "打开网关后台";
     readonly 'legacyGatewayModal.remindLater': "稍后提醒";
     readonly 'legacyGatewayModal.neverShow': "不再提示";
+    readonly pwaInstallTitle: "添加到主屏幕，像原生应用一样使用";
+    readonly pwaInstallDesc: "安装为 PWA 应用后可全屏打开、接收锁屏推送，并更快回到工作区。";
+    readonly pwaInstallFirstLoad: "提示：首次加载需耐心等待，缓存完成后后续加载将会更快。";
+    readonly pwaInstallAction: "立即安装";
+    readonly pwaInstallNotNow: "暂不安装";
+    readonly pwaInstallIosStep1: "点按 Safari 底部的「分享」按钮";
+    readonly pwaInstallIosStep2: "向上滑动并选「添加到主屏幕」，再点右上角「添加」";
+    readonly pwaInstallIosSafariHint: "iOS 仅支持在 Safari 中添加到主屏幕：请复制当前地址并用 Safari 打开，再点底部「分享 → 添加到主屏幕」。";
+    readonly pwaInstallOtherStep1: "点按浏览器右上角「菜单（⋮）」按钮";
+    readonly pwaInstallOtherStep2: "选择「安装应用」或「添加到主屏幕」";
+    readonly pwaInstallDismissAria: "关闭安装提示";
 };
 /** English dictionary, key-identical to the Chinese source of truth. */
 export declare const en: Record<MobileNavKey, string>;
