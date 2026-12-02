@@ -40,6 +40,7 @@ import { discoverCliSockets } from './ipc-client.js'
 import { CLI_PROTOCOL_VERSION } from './ipc-server.js'
 import type { CliExecutionContext } from './context.js'
 import type { CliIpcClient, CliPingResponse } from './ipc-client.js'
+import { createTranslator, resolveCliLang } from './i18n.js'
 import type { CliTranslator } from './i18n.js'
 import { fetchBody, plainOf, serverLineText } from './commands-status.js'
 import type { ServerRow } from './commands-status.js'
@@ -51,6 +52,8 @@ import {
 } from './commands-host.js'
 import { runClientPairCommand, runClientUnpairCommand } from './commands-client.js'
 import { runPeerJoinCommand } from './commands-peer.js'
+import { createCliTheme, isExplicitLangOption, langLabel, renderBanner, renderBox, renderStepHeader } from './ui.js'
+import type { CliTheme } from './ui.js'
 import { WIZARD_STATUS_ROUTE, WIZARD_CADDY_STOP_ROUTE, WIZARD_TUNNEL_STOP_ROUTE } from '../wizard/routes.js'
 import { CLIENT_STATUS_ROUTE, CLIENT_PEER_STATUS_ROUTE } from '../client-routes.js'
 
@@ -62,7 +65,7 @@ export interface SetupCommandContext {
   dshHome: string
   interactive: boolean
   t: CliTranslator
-  stdout: { write(text: string): void }
+  stdout: { isTTY?: boolean; write(text: string): void }
   prompter?: CliPrompter
   pollIntervalMs?: number
   abortSignal?: AbortSignal
@@ -75,6 +78,11 @@ export interface SetupCommandContext {
   uid?: number
   macosAppPath?: string
   systemUnitDir?: string
+  env?: NodeJS.ProcessEnv
+  fetchImpl?: typeof fetch
+  openBrowser?: (url: string) => Promise<boolean>
+  theme?: CliTheme
+  packageVersion?: string
 }
 
 const INGRESS_MODES = ['caddy', 'cloudflared', 'external', 'lan'] as const
@@ -95,6 +103,11 @@ function commandCtx(ctx: SetupCommandContext, argv: string[], ipc: CliIpcClient)
     ...(ctx.cwd === undefined ? {} : { cwd: ctx.cwd }),
     ...(ctx.pollIntervalMs === undefined ? {} : { pollIntervalMs: ctx.pollIntervalMs }),
     ...(ctx.abortSignal === undefined ? {} : { abortSignal: ctx.abortSignal }),
+    ...(ctx.env === undefined ? {} : { env: ctx.env }),
+    ...(ctx.platform === undefined ? {} : { platform: ctx.platform }),
+    ...(ctx.fetchImpl === undefined ? {} : { fetchImpl: ctx.fetchImpl }),
+    ...(ctx.openBrowser === undefined ? {} : { openBrowser: ctx.openBrowser }),
+    ...(ctx.theme === undefined ? {} : { theme: ctx.theme }),
   }
 }
 
@@ -106,11 +119,15 @@ function carryOptionArgs(options: CliOptions): string[] {
   const argv: string[] = []
   if (options.wait !== 20) argv.push('--wait', String(options.wait))
   if (options.noWait) argv.push('--no-wait')
+  if (options.oauth) argv.push('--oauth')
+  if (options.oauthBrowser) argv.push('--oauth-browser')
+  if (options.oauthDevice) argv.push('--oauth-device')
   if (options.domain !== undefined) argv.push('--domain', options.domain)
   if (options.cfToken !== undefined) argv.push('--cf-token', options.cfToken)
   if (options.email !== undefined) argv.push('--email', options.email)
   if (options.password !== undefined) argv.push('--password', options.password)
   if (options.network !== undefined) argv.push('--network', options.network)
+  if (options.relay !== undefined) argv.push('--relay', options.relay)
   if (options.httpsPort !== undefined) argv.push('--https-port', String(options.httpsPort))
   if (options.publicUrl !== undefined) argv.push('--public-url', options.publicUrl)
   if (options.tunnelId !== undefined) argv.push('--tunnel-id', options.tunnelId)
@@ -200,9 +217,13 @@ async function preflight(ctx: SetupCommandContext): Promise<{ ipc: CliIpcClient;
   return { ipc: up.client, ping: up.ping }
 }
 
+function themeOf(ctx: SetupCommandContext): CliTheme {
+  return ctx.theme ?? createCliTheme(ctx.stdout, ctx.env)
+}
+
 function printStepHeader(ctx: SetupCommandContext, titleKey: string): void {
   const { t, stdout } = ctx
-  stdout.write(`\n${t('setup.divider')}\n${t(titleKey)}\n${t('setup.divider')}\n`)
+  stdout.write(`${renderStepHeader(themeOf(ctx), t(titleKey))}\n`)
 }
 
 async function resolveTargetRole(ctx: SetupCommandContext, ping: CliPingResponse): Promise<'host' | 'client' | 'peer' | undefined> {
@@ -319,12 +340,17 @@ async function runHostBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Promi
   const settled = await fetchBody(() => ipc.request('GET', WIZARD_STATUS_ROUTE))
   const settledMode = textOf(settled, 'mode') === '' ? 'off' : textOf(settled, 'mode')
   const settledUrl = textOf(settled, 'publicUrl')
-  out.write(`\n${t('setup.divider')}\n`)
-  out.write(`${t('setup.summary.title')}\n`)
-  out.write(`${t('setup.summary.role', { role: 'host' })}\n`)
-  out.write(`${t('setup.summary.ingress', { mode: settledMode, publicUrl: settledUrl === '' ? '—' : settledUrl })}\n`)
-  out.write(`${t('setup.summary.hint')}\n`)
-  out.write(`${t('setup.divider')}\n`)
+  const theme = themeOf(ctx)
+  out.write(`\n${renderBox(
+    theme,
+    t('setup.summary.title'),
+    [
+      t('setup.summary.role', { role: 'host' }),
+      t('setup.summary.ingress', { mode: settledMode, publicUrl: settledUrl === '' ? '—' : settledUrl }),
+      theme.dim(t('setup.summary.hint')),
+    ],
+    'ok',
+  )}\n`)
   return 0
 }
 
@@ -413,12 +439,17 @@ async function runClientBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Pro
 
   const settled = await fetchBody(() => ipc.request('GET', CLIENT_STATUS_ROUTE))
   const settledServers = serversOfRow(settled)
-  out.write(`\n${ctx.t('setup.divider')}\n`)
-  out.write(`${ctx.t('setup.summary.title')}\n`)
-  out.write(`${ctx.t('setup.summary.role', { role: 'client' })}\n`)
-  out.write(`${ctx.t('setup.summary.client', { count: settledServers.length, max: poolMaxOf(settled) })}\n`)
-  out.write(`${ctx.t('setup.summary.hint')}\n`)
-  out.write(`${ctx.t('setup.divider')}\n`)
+  const theme = themeOf(ctx)
+  out.write(`\n${renderBox(
+    theme,
+    ctx.t('setup.summary.title'),
+    [
+      ctx.t('setup.summary.role', { role: 'client' }),
+      ctx.t('setup.summary.client', { count: settledServers.length, max: poolMaxOf(settled) }),
+      theme.dim(ctx.t('setup.summary.hint')),
+    ],
+    'ok',
+  )}\n`)
   return 0
 }
 
@@ -437,11 +468,12 @@ async function runPeerBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Promi
   printStepHeader(ctx, 'setup.step2PeerTitle')
 
   const invite = options.invite ?? args.target
+  const explicitOAuth = options.oauth === true || options.oauthBrowser === true || options.oauthDevice === true
   const current = await fetchBody(() => ipc.request('GET', CLIENT_PEER_STATUS_ROUTE))
   const alreadyIn = current?.configured === true
-  const keepCurrent = alreadyIn && invite === undefined && ctx.interactive && ctx.prompter !== undefined
+  const keepCurrent = alreadyIn && invite === undefined && !explicitOAuth && ctx.interactive && ctx.prompter !== undefined
     ? await ctx.prompter.confirm(t('setup.peerKeepQuestion'), true)
-    : alreadyIn && invite === undefined
+    : alreadyIn && invite === undefined && !explicitOAuth
   if (!keepCurrent) {
     // The SAME join flow `peer join` uses; the invite rides the positional
     // or the carried `--invite`, so the inner flow reads the same values.
@@ -459,17 +491,41 @@ async function runPeerBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Promi
     ? `${t(`peer.gateway.${typeof settled.gatewayState === 'string' ? settled.gatewayState : 'offline'}`)} · ${typeof settled.networkId === 'string' ? settled.networkId : ''}`
     : t('peer.status.notJoined')
   const mode = textOf(wizard, 'mode') === '' ? 'off' : textOf(wizard, 'mode')
-  out.write(`\n${t('setup.divider')}\n`)
-  out.write(`${t('setup.summary.title')}\n`)
-  out.write(`${t('setup.summary.role', { role: 'peer' })}\n`)
-  out.write(`${t('setup.summary.peer', { state: settledState })}\n`)
-  out.write(`${t('setup.summary.peerGateway', { mode })}\n`)
-  out.write(`${t('setup.summary.peerHint')}\n`)
-  out.write(`${t('setup.divider')}\n`)
+  const theme = themeOf(ctx)
+  out.write(`\n${renderBox(
+    theme,
+    t('setup.summary.title'),
+    [
+      t('setup.summary.role', { role: 'peer' }),
+      t('setup.summary.peer', { state: settledState }),
+      t('setup.summary.peerGateway', { mode }),
+      theme.dim(t('setup.summary.peerHint')),
+    ],
+    'ok',
+  )}\n`)
   return 0
 }
 
-export async function runSetupCommand(ctx: SetupCommandContext): Promise<number> {
+export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<number> {
+  let ctx = initialCtx
+  const theme = themeOf(ctx)
+
+  const langPrompter = ctx.prompter
+  if (ctx.interactive && langPrompter !== undefined && !isExplicitLangOption(ctx.args.options.lang, ctx.env)) {
+    const defaultLang = resolveCliLang(undefined, ctx.env)
+    const pickedLang = await langPrompter.selectOne(
+      'Choose language / 选择界面语言',
+      [langLabel('zh'), langLabel('en')],
+      defaultLang === 'zh' ? 0 : 1,
+    )
+    const nextLang = pickedLang === 0 ? 'zh' : 'en'
+    const nextT = createTranslator(nextLang)
+    ctx = { ...ctx, t: nextT }
+    langPrompter.setTranslator?.(nextT)
+  }
+
+  ctx.stdout.write(`${renderBanner(theme, 'dsh-zen-remote', ctx.packageVersion ?? '', ctx.t('setup.bannerSubtitle'))}\n`)
+
   const up = await preflight(ctx)
   if (up === undefined) return 1
   const { ipc } = up

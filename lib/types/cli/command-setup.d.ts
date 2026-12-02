@@ -35,6 +35,7 @@ import type { ParsedCliArgs } from './args.js';
 import type { CliPrompter, ExecProbe } from './bootstrap.js';
 import { discoverCliSockets } from './ipc-client.js';
 import type { CliTranslator } from './i18n.js';
+import type { CliTheme } from './ui.js';
 /** Everything `runSetupCommand` needs beyond a plain command context: the
  * preflight owns discovery and launch, so it takes the same injectable
  * seams `main.ts` collected (SPEC's test seam three). */
@@ -44,6 +45,7 @@ export interface SetupCommandContext {
     interactive: boolean;
     t: CliTranslator;
     stdout: {
+        isTTY?: boolean;
         write(text: string): void;
     };
     prompter?: CliPrompter;
@@ -58,6 +60,11 @@ export interface SetupCommandContext {
     uid?: number;
     macosAppPath?: string;
     systemUnitDir?: string;
+    env?: NodeJS.ProcessEnv;
+    fetchImpl?: typeof fetch;
+    openBrowser?: (url: string) => Promise<boolean>;
+    theme?: CliTheme;
+    packageVersion?: string;
 }
-export declare function runSetupCommand(ctx: SetupCommandContext): Promise<number>;
+export declare function runSetupCommand(initialCtx: SetupCommandContext): Promise<number>;
 //# sourceMappingURL=command-setup.d.ts.map

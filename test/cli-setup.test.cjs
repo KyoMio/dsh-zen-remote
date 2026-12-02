@@ -878,3 +878,74 @@ test('bin: 真实子进程 node bin/zen-remote.mjs status --json 连真实临时
     cleanup(home)
   }
 })
+
+test('setup 语言选择：交互式不传 --lang 时先问语言并即时切换后续文案；传 --lang / ZEN_REMOTE_LANG 则跳过', { timeout: 20000 }, async () => {
+  const mods = await loadModules()
+  const home = makeHome('lang-picker')
+  const { handle } = await startIpcServer(home, {
+    role: 'host',
+    wizard: { ...WIZARD_OFF, ...VERIFY_PASS },
+    admin: ADMIN_OK,
+  })
+  try {
+    // 1. 无 --lang 与 ZEN_REMOTE_LANG：先问语言，选 1 (English) 后全部英文输出。
+    const enPrompter = fakePrompter({
+      selects: [1, 0, 3], // 语言选 English；角色选 host；接入选 lan
+      confirms: [false],
+    })
+    const enOut = captureStdout()
+    const enCode = await mods.runCli(['setup', '--no-wait'], runOpts({
+      home,
+      stdout: enOut,
+      prompter: enPrompter,
+      isTty: true,
+      pollIntervalMs: 15,
+      extra: { env: { LC_ALL: 'zh_CN.UTF-8' } },
+    }))
+    assert.equal(enCode, 0, enOut.text())
+    const langSelect = enPrompter.calls.find((c) => c.kind === 'select')
+    assert.match(langSelect.question, /Choose language \/ 选择界面语言/u)
+    assert.equal(langSelect.defaultIndex, 0, 'LC_ALL=zh defaults cursor to Chinese while still allowing switch')
+    assert.match(enOut.text(), /Setup finished\. Current state:/u, 'subsequent setup output switched to English')
+    assert.doesNotMatch(enOut.text(), /配置完成/u, 'Chinese summary did not appear after selecting English')
+
+    // 2. ZEN_REMOTE_LANG=zh 显式设定时跳过语言选择。
+    const zhPrompter = fakePrompter({
+      selects: [0, 3], // 直接角色 + lan，没有语言选择
+      confirms: [false],
+    })
+    const zhOut = captureStdout()
+    const zhCode = await mods.runCli(['setup', '--no-wait'], runOpts({
+      home,
+      stdout: zhOut,
+      prompter: zhPrompter,
+      isTty: true,
+      pollIntervalMs: 15,
+      extra: { env: { ZEN_REMOTE_LANG: 'zh' } },
+    }))
+    assert.equal(zhCode, 0, zhOut.text())
+    assert.equal(zhPrompter.calls.filter((c) => /Choose language/u.test(c.question)).length, 0)
+    assert.match(zhOut.text(), /配置完成/u)
+
+    // 3. PromptAbortedError 在 runCli 顶层退出码 130。
+    const UI_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'ui.js')).href
+    const { PromptAbortedError } = await import(UI_URL)
+    const abortOut = captureStdout()
+    const abortCode = await mods.runCli(['setup'], runOpts({
+      home,
+      stdout: abortOut,
+      isTty: true,
+      prompter: {
+        selectOne: async () => { throw new PromptAbortedError() },
+        selectMulti: async () => ({ indices: [], customNames: [] }),
+        inputText: async () => '',
+        confirm: async () => false,
+        close() {},
+      },
+    }))
+    assert.equal(abortCode, 130)
+  } finally {
+    await handle.close()
+    cleanup(home)
+  }
+})

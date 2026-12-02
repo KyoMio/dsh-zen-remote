@@ -72,7 +72,10 @@ export interface CliOptions {
   /** `--invite <uri>` — the `zr-net(s)://` invite link of the virtual
    * network a peer node joins. */
   invite?: string
+  oauth?: boolean
+  oauthBrowser?: boolean
   oauthDevice?: boolean
+  relay?: string
   all: boolean
   /** Unrecognized `--flags`, collected instead of crashing — the command
    * layer decides whether to warn. */
@@ -89,7 +92,7 @@ export interface ParsedCliArgs {
   unknownCommand?: string
 }
 
-const VALUE_OPTIONS: Readonly<Record<string, 'lang' | 'socket' | 'wait' | 'role' | 'profile' | 'ingress' | 'mode' | 'domain' | 'cfToken' | 'email' | 'password' | 'network' | 'httpsPort' | 'publicUrl' | 'tunnelId' | 'proxy' | 'deviceRole' | 'hostUrl' | 'code' | 'name' | 'invite'>> = {
+const VALUE_OPTIONS: Readonly<Record<string, 'lang' | 'socket' | 'wait' | 'role' | 'profile' | 'ingress' | 'mode' | 'domain' | 'cfToken' | 'email' | 'password' | 'network' | 'relay' | 'httpsPort' | 'publicUrl' | 'tunnelId' | 'proxy' | 'deviceRole' | 'hostUrl' | 'code' | 'name' | 'invite'>> = {
   '--lang': 'lang',
   '--socket': 'socket',
   '--wait': 'wait',
@@ -102,6 +105,7 @@ const VALUE_OPTIONS: Readonly<Record<string, 'lang' | 'socket' | 'wait' | 'role'
   '--email': 'email',
   '--password': 'password',
   '--network': 'network',
+  '--relay': 'relay',
   '--https-port': 'httpsPort',
   '--public-url': 'publicUrl',
   '--tunnel-id': 'tunnelId',
@@ -114,12 +118,14 @@ const VALUE_OPTIONS: Readonly<Record<string, 'lang' | 'socket' | 'wait' | 'role'
 }
 
 /** Boolean switches. `-y` is the only short alias (the one SPEC names). */
-const BOOLEAN_OPTIONS: Readonly<Record<string, 'json' | 'yes' | 'noWait' | 'all' | 'oauthDevice'>> = {
+const BOOLEAN_OPTIONS: Readonly<Record<string, 'json' | 'yes' | 'noWait' | 'all' | 'oauth' | 'oauthBrowser' | 'oauthDevice'>> = {
   '--json': 'json',
   '--yes': 'yes',
   '-y': 'yes',
   '--no-wait': 'noWait',
   '--all': 'all',
+  '--oauth': 'oauth',
+  '--oauth-browser': 'oauthBrowser',
   '--oauth-device': 'oauthDevice',
 }
 
@@ -169,6 +175,7 @@ function assignValue(field: (typeof VALUE_OPTIONS)[string], raw: string, options
     case 'email': options.email = raw; return
     case 'password': options.password = raw; return
     case 'network': options.network = raw; return
+    case 'relay': options.relay = raw; return
     case 'publicUrl': options.publicUrl = raw; return
     case 'tunnelId': options.tunnelId = raw; return
     case 'proxy': options.proxy = raw; return
@@ -186,6 +193,8 @@ function setBooleanFlag(field: (typeof BOOLEAN_OPTIONS)[string], options: CliOpt
     case 'yes': options.yes = true; return
     case 'noWait': options.noWait = true; return
     case 'all': options.all = true; return
+    case 'oauth': options.oauth = true; return
+    case 'oauthBrowser': options.oauthBrowser = true; return
     case 'oauthDevice': options.oauthDevice = true; return
   }
 }

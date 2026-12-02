@@ -13,46 +13,15 @@ import type { CliExecutionContext } from './context.js'
 import type { CliTranslator } from './i18n.js'
 import { fetchBody, plainOf, gatewayStateLabel, peerPathLabelOf, renderPeerSection } from './commands-status.js'
 import type { ServerRow } from './commands-status.js'
+import { officialHostOf, runOfficialPairingFlow } from './peer-oauth.js'
+import type { OfficialOAuthMode } from './peer-oauth.js'
+import { createCliTheme } from './ui.js'
 
 const PEER_POLL_INTERVAL_DEFAULT_MS = 250
 
 const ROLE_POLL_INTERVAL_DEFAULT_MS = 300
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
-
-async function authorizeDeviceCode(ctx: CliExecutionContext, human: { write(text: string): void }): Promise<string | null> {
-  const call = async (action: string, input: Record<string, unknown> = {}) => plainOf((await ctx.ipc.request(
-    'POST', CLIENT_PEER_PAIRING_ROUTE, { action, ...input }, undefined, ctx.abortSignal,
-  )).body)
-  const start = await call('start', { mode: 'device' })
-  const deadline = start?.expiresAt
-  if (start?.ok !== true || typeof start.authorizationUrl !== 'string' || typeof start.userCode !== 'string' || typeof deadline !== 'number') return null
-  human.write(`${ctx.t('peer.oauth.verify', { url: start.authorizationUrl, code: start.userCode })}\n`)
-  while (Date.now() < deadline && !ctx.abortSignal?.aborted) {
-    const state = (await call('status'))?.state
-    if (state === 'ready') {
-      const result = await call('networks')
-      const networks = Array.isArray(result?.networks) ? result.networks.map(plainOf).filter((row) => row !== null) : []
-      const chosen = ctx.args.options.network?.trim()
-      if (chosen) return networks.some((row) => row.id === chosen) ? chosen : null
-      if (networks.length === 1) return stringOf(networks[0], 'id') || null
-      const labels = networks.map((row) => `${stringOf(row, 'name')} (${stringOf(row, 'id')})`)
-      if (networks.length > 0 && ctx.interactive && ctx.prompter !== undefined) {
-        const index = await ctx.prompter.selectOne(ctx.t('peer.join.selectNetwork'), labels, 0)
-        return stringOf(networks[index], 'id') || null
-      }
-      if (networks.length > 0) human.write(`${ctx.t('peer.join.selectNetworkRequired', { networks: labels.join(', ') })}\n`)
-      return null
-    }
-    if (state !== 'pending') {
-      human.write(`${ctx.t(state === 'denied' ? 'peer.oauth.denied' : state === 'expired' ? 'peer.oauth.expired' : 'peer.oauth.failed')}\n`)
-      return null
-    }
-    await sleepBounded(Math.min(1000, Math.max(1, deadline - Date.now())), ctx.abortSignal)
-  }
-  if (!ctx.abortSignal?.aborted) human.write(`${ctx.t('peer.oauth.expired')}\n`)
-  return null
-}
 
 function stringOf(row: ServerRow | null | undefined, field: string): string {
   const value = row?.[field]
@@ -330,10 +299,10 @@ export async function runPeerJoinCommand(ctx: CliExecutionContext): Promise<numb
   const { t, ipc, args } = ctx
   const out = ctx.stdout
   const human = args.options.json ? ctx.stderr ?? process.stderr : out
+  const theme = ctx.theme ?? createCliTheme(human, ctx.env)
   const emitJson = (body: Record<string, unknown>): void => {
     if (args.options.json) out.write(`${JSON.stringify(body, null, 2)}\n`)
   }
-  let deviceFlow = false
   try {
     let role: 'host' | 'client' | 'peer' = 'host'
     try {
@@ -359,76 +328,130 @@ export async function runPeerJoinCommand(ctx: CliExecutionContext): Promise<numb
       }
     }
 
-    let gatewayAddress = ''
-    let parsedJoin: ParsedGatewayJoinInput | null = null
-    if (args.options.oauthDevice === true) {
-      if (args.options.noWait || args.options.email !== undefined || args.options.password !== undefined) {
-        human.write(`${t('peer.oauth.invalidOptions')}\n`)
+    const explicitOAuth = args.options.oauth === true
+      || args.options.oauthBrowser === true
+      || args.options.oauthDevice === true
+    const officialHost = officialHostOf()
+    const providedTarget = ctx.args.target ?? ctx.args.options.invite
+
+    if (explicitOAuth) {
+      if (
+        (args.options.oauthBrowser === true && args.options.oauthDevice === true)
+        || args.options.noWait
+        || args.options.email !== undefined
+        || args.options.password !== undefined
+      ) {
+        human.write(`${theme.red(t('peer.oauth.invalidOptions'))}\n`)
         return 1
       }
-      const providedTarget = ctx.args.target ?? ctx.args.options.invite
+      if (OFFICIAL_PAIRING_ORIGIN === '') {
+        human.write(`${theme.red(t('peer.oauth.unavailable'))}\n`)
+        return 1
+      }
       if (providedTarget !== undefined) {
         const parsedTarget = parseGatewayJoinInput(providedTarget)
         const targetOrigin = (() => {
           try { return new URL(providedTarget.trim()).origin } catch { return '' }
         })()
-        const officialOrigin = OFFICIAL_PAIRING_ORIGIN === '' ? '' : new URL(OFFICIAL_PAIRING_ORIGIN).origin
-        if (parsedTarget === null || parsedTarget.kind !== 'gateway' || officialOrigin === '' || targetOrigin !== officialOrigin) {
-          human.write(`${t('peer.oauth.invalidOptions')}\n`)
+        const officialOrigin = new URL(OFFICIAL_PAIRING_ORIGIN).origin
+        if (parsedTarget === null || parsedTarget.kind !== 'gateway' || targetOrigin !== officialOrigin) {
+          human.write(`${theme.red(t('peer.oauth.invalidOptions'))}\n`)
           return 1
         }
       }
-    } else {
+    }
+
+    let useOfficialOAuth = explicitOAuth
+    if (
+      !useOfficialOAuth
+      && providedTarget === undefined
+      && args.options.email === undefined
+      && args.options.password === undefined
+      && ctx.interactive
+      && ctx.prompter !== undefined
+      && OFFICIAL_PAIRING_ORIGIN !== ''
+    ) {
+      const pickedMode = await ctx.prompter.selectOne(
+        t('peer.oauth.modeQuestion'),
+        [
+          t('peer.oauth.modeOfficial', { host: officialHost }),
+          t('peer.oauth.modeSelfHosted'),
+        ],
+        0,
+      )
+      useOfficialOAuth = pickedMode === 0
+    }
+
+    if (args.options.name !== undefined && !(await writeDisplayName(ctx, args.options.name))) return 1
+
+    let oauthNetworkId: string | null = null
+    let oauthPreferredRelayId: string | null | undefined
+    let gatewayAddress = ''
+    let parsedJoin: ParsedGatewayJoinInput | null = null
+    let gatewayEmail = ''
+    let gatewayPassword = ''
+
+    if (useOfficialOAuth) {
+      const forcedMode: OfficialOAuthMode | undefined = args.options.oauthDevice === true
+        ? 'device'
+        : args.options.oauthBrowser === true
+          ? 'browser'
+          : undefined
+      const currentStatus = await fetchPeerStatus(ctx)
+      const initialNetworkId = stringOf(currentStatus, 'networkId') || undefined
+      const outcome = await runOfficialPairingFlow(ctx, human, {
+        ...(forcedMode === undefined ? {} : { mode: forcedMode }),
+        ...(initialNetworkId === undefined ? {} : { initialNetworkId }),
+      })
+      if (outcome.ok) {
+        oauthNetworkId = outcome.networkId
+        oauthPreferredRelayId = outcome.preferredRelayId
+      } else if (outcome.code === 'switch-self-hosted') {
+        useOfficialOAuth = false
+      } else {
+        return outcome.exitCode
+      }
+    }
+
+    if (!useOfficialOAuth) {
       const resolvedJoin = await resolveInvite(ctx)
       if (resolvedJoin === null) return 1
       gatewayAddress = resolvedJoin.raw
       parsedJoin = resolvedJoin.parsed
-    }
-    let gatewayEmail = ''
-    let gatewayPassword = ''
-    if (parsedJoin?.kind === 'gateway' && args.options.oauthDevice !== true) {
-      gatewayEmail = (await promptOrFail({
-        optionName: 'email',
-        interactive: ctx.interactive,
-        provided: args.options.email,
-        ask: async () => {
-          if (ctx.prompter === undefined) throw new MissingRequiredOptionError('email')
-          return await ctx.prompter.inputText(t('peer.join.promptEmail'))
-        },
-      })).trim()
-      gatewayPassword = await promptOrFail({
-        optionName: 'password',
-        interactive: ctx.interactive,
-        provided: args.options.password,
-        ask: async () => {
-          if (ctx.prompter === undefined) throw new MissingRequiredOptionError('password')
-          return ctx.prompter.inputSecret !== undefined
-            ? await ctx.prompter.inputSecret(t('peer.join.promptPassword'))
-            : await ctx.prompter.inputText(t('peer.join.promptPassword'))
-        },
-      })
-      if (gatewayEmail === '' || gatewayPassword === '') {
-        human.write(`${t('peer.error.credentialsRequired')}\n`)
-        return 1
-      }
-    }
-    if (args.options.name !== undefined && !(await writeDisplayName(ctx, args.options.name))) return 1
-
-    let oauthNetworkId: string | null = null
-    if (args.options.oauthDevice === true) {
-      deviceFlow = true
-      oauthNetworkId = await authorizeDeviceCode(ctx, human)
-      if (ctx.abortSignal?.aborted) return 130
-      if (oauthNetworkId === null) {
-        human.write(`${t('peer.oauth.failed')}\n`)
-        return 1
+      if (parsedJoin.kind === 'gateway') {
+        gatewayEmail = (await promptOrFail({
+          optionName: 'email',
+          interactive: ctx.interactive,
+          provided: args.options.email,
+          ask: async () => {
+            if (ctx.prompter === undefined) throw new MissingRequiredOptionError('email')
+            return await ctx.prompter.inputText(t('peer.join.promptEmail'))
+          },
+        })).trim()
+        gatewayPassword = await promptOrFail({
+          optionName: 'password',
+          interactive: ctx.interactive,
+          provided: args.options.password,
+          ask: async () => {
+            if (ctx.prompter === undefined) throw new MissingRequiredOptionError('password')
+            return ctx.prompter.inputSecret !== undefined
+              ? await ctx.prompter.inputSecret(t('peer.join.promptPassword'))
+              : await ctx.prompter.inputText(t('peer.join.promptPassword'))
+          },
+        })
+        if (gatewayEmail === '' || gatewayPassword === '') {
+          human.write(`${t('peer.error.credentialsRequired')}\n`)
+          return 1
+        }
       }
     }
 
     human.write(`${t('peer.join.claiming')}\n`)
     const networkIdOption = args.options.network?.trim()
     let joined = oauthNetworkId !== null ? await ipc.request('POST', CLIENT_PEER_PAIRING_ROUTE, {
-      action: 'join', networkId: oauthNetworkId,
+      action: 'join',
+      networkId: oauthNetworkId,
+      ...(oauthPreferredRelayId === undefined ? {} : { preferredRelayId: oauthPreferredRelayId }),
     }) : await ipc.request(
       'POST',
       CLIENT_PEER_JOIN_ROUTE,
@@ -560,14 +583,11 @@ export async function runPeerJoinCommand(ctx: CliExecutionContext): Promise<numb
       ctx.abortSignal?.removeEventListener('abort', onOuterAbort)
     }
   } catch (error) {
-    if (deviceFlow && ctx.abortSignal?.aborted) return 130
     if (error instanceof MissingRequiredOptionError) {
       out.write(`${t('err.missingOption', { option: error.optionName })}\n`)
       return 1
     }
     throw error
-  } finally {
-    if (deviceFlow) await ipc.request('POST', CLIENT_PEER_PAIRING_ROUTE, { action: 'cancel' }).catch(() => {})
   }
 }
 

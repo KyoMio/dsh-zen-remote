@@ -11,6 +11,7 @@ import type { ParsedCliArgs } from './args.js'
 import type { CliIpcClient } from './ipc-client.js'
 import type { CliTranslator } from './i18n.js'
 import type { CliPrompter } from './bootstrap.js'
+import type { CliTheme } from './ui.js'
 
 export interface CliExecutionContext {
   args: ParsedCliArgs
@@ -18,10 +19,15 @@ export interface CliExecutionContext {
   t: CliTranslator
   interactive: boolean
   prompter?: CliPrompter
-  stdout: { write(text: string): void }
-  stderr?: { write(text: string): void }
+  stdout: { isTTY?: boolean; write(text: string): void }
+  stderr?: { isTTY?: boolean; write(text: string): void }
   now?: () => Date
   cwd?: string
   pollIntervalMs?: number
   abortSignal?: AbortSignal
+  env?: NodeJS.ProcessEnv
+  platform?: NodeJS.Platform
+  fetchImpl?: typeof fetch
+  openBrowser?: (url: string) => Promise<boolean>
+  theme?: CliTheme
 }

@@ -879,3 +879,88 @@ test('T4 real subprocess: spawnDshPluginAdd and execProbeReal handle Node execFi
   assert.equal(probeRes.code, 0)
   assert.equal(probeRes.stdout, 'probe-ok')
 })
+
+test('args & ui: --oauth / --oauth-browser / --oauth-device / --relay 与 CJK 框线对齐 / 无颜色降级', async () => {
+  const { parseCliArgs } = await import(ARGS_URL)
+  const UI_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'ui.js')).href
+  const ui = await import(UI_URL)
+
+  const oauthOpts = parseCliArgs(['peer', 'join', '--oauth-device', '--network', '0123456789abcdef', '--relay', 'edge-hk']).options
+  assert.equal(oauthOpts.oauthDevice, true)
+  assert.equal(oauthOpts.network, '0123456789abcdef')
+  assert.equal(oauthOpts.relay, 'edge-hk')
+  assert.equal(parseCliArgs(['peer', 'join', '--oauth']).options.oauth, true)
+  assert.equal(parseCliArgs(['peer', 'join', '--oauth-browser']).options.oauthBrowser, true)
+
+  assert.equal(ui.shouldUseColor({ isTTY: false }, {}), false)
+  assert.equal(ui.shouldUseColor({ isTTY: true }, { NO_COLOR: '1' }), false)
+  assert.equal(ui.shouldUseColor({ isTTY: true }, { TERM: 'dumb' }), false)
+  assert.equal(ui.shouldUseColor({ isTTY: false }, { FORCE_COLOR: '1' }), true)
+
+  const plainTheme = ui.createCliTheme({ isTTY: false, write() {} }, {})
+  assert.equal(plainTheme.enabled, false)
+  assert.equal(plainTheme.cyan('hello'), 'hello')
+
+  const box = ui.renderBox(plainTheme, '标题 Title', ['中文与 English 混排', 'ABC'])
+  const boxLines = box.split('\n')
+  const widths = boxLines.map((l) => ui.displayWidth(l))
+  assert.ok(widths.every((w) => w === widths[0]), `all box lines share equal display width (${JSON.stringify(widths)})`)
+})
+
+test('createReadlinePrompter: raw-mode TTY 键盘导航 (↑/↓/Space/←/→/Ctrl-C) 与 setTranslator', async () => {
+  const bootstrap = await import(BOOTSTRAP_URL)
+  const { createTranslator } = await import(I18N_URL)
+  const UI_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'ui.js')).href
+  const { PromptAbortedError } = await import(UI_URL)
+
+  const input = new PassThrough()
+  const output = new PassThrough()
+  const rawCalls = []
+  input.isTTY = true
+  input.isRaw = false
+  input.setRawMode = (mode) => {
+    rawCalls.push(mode)
+    input.isRaw = mode
+  }
+  output.isTTY = true
+  output.columns = 100
+  const chunks = []
+  output.on('data', (c) => chunks.push(c.toString('utf8')))
+
+  const prompter = bootstrap.createReadlinePrompter(input, output, createTranslator('en'), {})
+  try {
+    prompter.setTranslator(createTranslator('zh'))
+
+    const pickPromise = prompter.selectOne('选择一项', ['甲', '乙', '丙'], 0)
+    await sleep(10)
+    input.write('\x1b[B') // down arrow -> index 1
+    await sleep(10)
+    input.write('\r')
+    assert.equal(await pickPromise, 1)
+
+    const multiPromise = prompter.selectMulti('多选', ['web', 'work'], [0], false)
+    await sleep(10)
+    input.write('\x1b[B') // move to work
+    await sleep(10)
+    input.write(' ') // toggle work
+    await sleep(10)
+    input.write('\r')
+    assert.deepEqual(await multiPromise, { indices: [0, 1], customNames: [] })
+
+    const confirmPromise = prompter.confirm('继续？', false)
+    await sleep(10)
+    input.write('\x1b[C') // right arrow -> toggle false to true
+    await sleep(10)
+    input.write('\r')
+    assert.equal(await confirmPromise, true)
+
+    const abortPromise = prompter.selectOne('中断测试', ['A', 'B'], 0)
+    await sleep(10)
+    input.write('\x03') // Ctrl-C
+    await assert.rejects(abortPromise, (err) => err instanceof PromptAbortedError)
+    assert.equal(input.isRaw, false, 'raw mode is restored after Ctrl-C')
+    assert.ok(rawCalls.includes(true) && rawCalls.at(-1) === false)
+  } finally {
+    prompter.close()
+  }
+})

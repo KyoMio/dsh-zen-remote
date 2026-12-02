@@ -36,6 +36,7 @@ const INVITE = 'zr-net://gw.example.com/abcdef1234567890#join-key'
 const ROUTES = {
   peerStatus: '/_dsh/zen-remote/client/peer/status',
   peerJoin: '/_dsh/zen-remote/client/peer/join',
+  peerPairing: '/_dsh/zen-remote/client/peer/pairing',
   peerTrust: '/_dsh/zen-remote/client/peer/trust',
   peerLeave: '/_dsh/zen-remote/client/peer/leave',
   caddyStop: '/_dsh/zen-remote/admin/wizard/caddy/stop',
@@ -501,7 +502,7 @@ test('peer join: 已是 peer 角色 + 交互输入邀请链接 —— join POST�
   try {
     const { handle: h, canned } = await startIpcServer(home, { role: 'peer', client: PEER_CLIENT_READY })
     handle = h
-    const prompter = fakePrompter({ inputs: [INVITE] })
+    const prompter = fakePrompter({ selects: [1], inputs: [INVITE] })
     const ctx = makeCtx(mods, {
       argv: ['peer', 'join'],
       ipc: mods.createCliIpcClient(handle.socketPath),
@@ -1227,7 +1228,7 @@ test('setup --role peer 交互全流程：未入网时提示输入邀请链接�
       client: evolvingClient,
     })
     handle = h
-    const prompter = fakePrompter({ inputs: [INVITE] })
+    const prompter = fakePrompter({ selects: [1], inputs: [INVITE] })
     const out = captureStdout()
     const code = await mods.runCli(
       ['--lang', 'zh', 'setup', '--role', 'peer', '--wait', '3'],
@@ -2783,6 +2784,296 @@ test('Slice 3: peer status surfaces forceRelay in zh/en text and --json', async 
     const json = makeCtx(mods, { argv: ['peer', 'status', '--json'], ipc })
     assert.equal(await mods.runPeerStatusCommand(json), 0)
     assert.equal(JSON.parse(json.stdout.text()).forceRelay, true)
+  } finally {
+    if (handle !== undefined) await handle.close()
+    cleanup(home)
+  }
+})
+
+test('peer join OAuth 参数互斥与冲突校验', async () => {
+  const mods = await loadModules(ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL, STATUS_URL, PEER_URL)
+  const home = makeHome('oauth-invalid-opts')
+  let handle
+  try {
+    const { handle: h } = await startIpcServer(home, { role: 'peer', client: PEER_CLIENT_READY })
+    handle = h
+    const ipc = mods.createCliIpcClient(handle.socketPath)
+
+    for (const argv of [
+      ['peer', 'join', '--oauth-browser', '--oauth-device'],
+      ['peer', 'join', '--oauth', '--no-wait'],
+      ['peer', 'join', '--oauth', '--email', 'u@example.com'],
+      ['peer', 'join', '--oauth', 'zr-net://gw.example.com/0123456789abcdef#k'],
+    ]) {
+      const ctx = makeCtx(mods, { argv, ipc, lang: 'zh' })
+      assert.equal(await mods.runPeerJoinCommand(ctx), 1, `should reject ${argv.join(' ')}`)
+      assert.match(ctx.stdout.text(), /仅用于官方接入/u)
+    }
+  } finally {
+    if (handle !== undefined) await handle.close()
+    cleanup(home)
+  }
+})
+
+test('setup --role peer 官方浏览器 OAuth 全流程：打开浏览器 + 轮询 + 测速重测 + 指定边缘节点 + 保留 OAuth 会话', { timeout: 30000 }, async () => {
+  const mods = await loadModules(MAIN_URL, ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL, SETUP_URL)
+  const home = makeHome('oauth-browser-flow')
+  let handle
+  try {
+    let currentRole = 'host'
+    let statusPolls = 0
+    let joined = false
+    const openedUrls = []
+    const pairingActions = []
+
+    const clientRoutes = {
+      [ROUTES.peerStatus]: {
+        body: () => joined
+          ? peerStatusBody('authorized', {
+              extra: {
+                networkId: 'net1111222233334',
+                peers: [
+                  { nodeId: 'aa1b2c3d', name: '本机', mounted: true, path: 'lan', rttMs: 3 },
+                  { nodeId: 'bb22cc33', name: '书房机', mounted: true, path: 'p2p', rttMs: 12 },
+                ],
+                sync: syncBlock({ readyCount: 2, mountedCandidateCount: 2, candidateCount: 2 }),
+              },
+            })
+          : peerStatusBody('idle', { configured: false }),
+      },
+      [ROUTES.peerPairing]: (res, seen) => {
+        const action = seen.body?.action
+        pairingActions.push(seen.body)
+        let body = { ok: true }
+        if (action === 'status') {
+          statusPolls += 1
+          body = statusPolls <= 1
+            ? { ok: true, state: 'idle', expiresAt: null }
+            : statusPolls === 2
+              ? { ok: true, state: 'pending', expiresAt: Date.now() + 60_000 }
+              : { ok: true, state: 'ready', expiresAt: Date.now() + 60_000 }
+        } else if (action === 'start') {
+          body = { ok: true, authorizationUrl: 'https://gw.example.com/pairing-authorization#req123', expiresAt: Date.now() + 60_000 }
+        } else if (action === 'profile') {
+          body = { ok: true, email: 'alice@example.com' }
+        } else if (action === 'networks') {
+          body = {
+            ok: true,
+            networks: [
+              { id: 'net1111222233334', name: '家庭工作网', admissionMode: 'both' },
+              { id: 'net9999888877776', name: '已冻结网', admissionMode: 'manual', frozen: true },
+            ],
+          }
+        } else if (action === 'relays') {
+          body = {
+            ok: true,
+            relays: [
+              { relayId: 'hk-1', origin: 'https://hk.example.com', name: 'Hong Kong' },
+              { relayId: 'sg-1', origin: 'https://sg.example.com', name: 'Singapore' },
+            ],
+          }
+        } else if (action === 'join') {
+          joined = true
+          body = { ok: true }
+        }
+        const bytes = Buffer.from(JSON.stringify(body))
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': String(bytes.length) })
+        res.end(bytes)
+      },
+    }
+
+    const { handle: h } = await startIpcServer(home, {
+      getRole: () => currentRole,
+      flipRole: (role) => { currentRole = role },
+      wizard: WIZARD_CADDY,
+      admin: ADMIN_OK,
+      client: clientRoutes,
+    })
+    handle = h
+
+    // 1. 选官方站点 (0) -> 2. 选浏览器 OAuth (0) -> 3. 选「家庭工作网」(0) -> 4. 测速点「重新测速」(3) -> 5. 选 Singapore (2)
+    const prompter = fakePrompter({ selects: [0, 0, 0, 3, 2] })
+    const out = captureStdout()
+    let probeRound = 0
+    const code = await mods.runCli(
+      ['--lang', 'zh', 'setup', '--role', 'peer'],
+      runOpts({
+        home,
+        stdout: out,
+        prompter,
+        isTty: true,
+        extra: {
+          env: { DISPLAY: ':0' },
+          platform: 'darwin',
+          pollIntervalMs: 10,
+          openBrowser: async (url) => { openedUrls.push(url); return true },
+          fetchImpl: async (url) => {
+            const target = String(url)
+            if (target.includes('hk.example.com')) {
+              await sleep(probeRound === 0 ? 30 : 10)
+              return new Response('ok', { status: 200 })
+            }
+            probeRound += 1
+            await sleep(5)
+            return new Response('ok', { status: 200 })
+          },
+        },
+      }),
+    )
+
+    assert.equal(code, 0, out.text())
+    assert.deepEqual(openedUrls, ['https://gw.example.com/pairing-authorization#req123'])
+    const joinCall = pairingActions.find((a) => a.action === 'join')
+    assert.deepEqual(joinCall, { action: 'join', networkId: 'net1111222233334', preferredRelayId: 'sg-1' })
+    assert.equal(pairingActions.some((a) => a.action === 'cancel'), false, 'ready OAuth session is preserved on success')
+    const relayPrompt = prompter.calls.filter((c) => c.kind === 'select').at(-1)
+    assert.ok(relayPrompt.choices.some((c) => /Hong Kong/u.test(c)))
+    assert.ok(relayPrompt.choices.some((c) => /Singapore/u.test(c)))
+    const text = out.text()
+    assert.match(text, /alice@example\.com/u)
+    assert.match(text, /成员同步：设备就绪，可开始同步 ✓/u)
+  } finally {
+    if (handle !== undefined) await handle.close()
+    cleanup(home)
+  }
+})
+
+test('peer join 官方设备码 OAuth：SSH 默认设备码 + 二维码 + 建网 + 冻结拦截 + 会话恢复与退登 + Ctrl-C 清理', { timeout: 30000 }, async () => {
+  const mods = await loadModules(ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL, STATUS_URL, PEER_URL)
+  const home = makeHome('oauth-device-flow')
+  let handle
+  try {
+    let oauthState = 'idle'
+    let keepPendingOnStart = false
+    let joined = false
+    let networks = []
+    const pairingActions = []
+
+    const clientRoutes = {
+      [ROUTES.peerStatus]: {
+        body: () => joined
+          ? peerStatusBody('authorized', {
+              extra: {
+                networkId: 'netcreated0000001',
+                peers: [{ nodeId: 'aa1b2c3d', name: '本机', mounted: true, path: 'lan', rttMs: 2 }],
+                sync: syncBlock({ readyCount: 1, mountedCandidateCount: 1, candidateCount: 1 }),
+              },
+            })
+          : peerStatusBody('idle', { configured: false }),
+      },
+      [ROUTES.peerPairing]: (res, seen) => {
+        const action = seen.body?.action
+        pairingActions.push(seen.body)
+        let status = 200
+        let body = { ok: true }
+        if (action === 'status') {
+          body = { ok: true, state: oauthState, expiresAt: Date.now() + 60_000 }
+        } else if (action === 'start') {
+          oauthState = keepPendingOnStart ? 'pending' : 'ready'
+          body = { ok: true, authorizationUrl: 'https://gw.example.com/pairing-authorization', userCode: 'ABCD-1234', expiresAt: Date.now() + 60_000 }
+        } else if (action === 'profile') {
+          body = { ok: true, email: 'ssh@example.com' }
+        } else if (action === 'networks') {
+          body = { ok: true, networks }
+        } else if (action === 'create') {
+          if (seen.body?.name === 'no-entitlement') {
+            status = 403
+            body = { ok: false, error: { code: 'ENTITLEMENT_REQUIRED' } }
+          } else {
+            const created = { id: 'netcreated0000001', name: seen.body?.name, admissionMode: seen.body?.admissionMode ?? 'both' }
+            networks = [...networks, created]
+            body = { ok: true, network: created }
+          }
+        } else if (action === 'relays') {
+          body = { ok: true, relays: [] }
+        } else if (action === 'join') {
+          joined = true
+          body = { ok: true }
+        } else if (action === 'cancel') {
+          oauthState = 'idle'
+          body = { ok: true }
+        }
+        const bytes = Buffer.from(JSON.stringify(body))
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': String(bytes.length) })
+        res.end(bytes)
+      },
+      [ROUTES.peerJoin]: (res) => {
+        joined = true
+        const bytes = Buffer.from(JSON.stringify({ ok: true }))
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': String(bytes.length) })
+        res.end(bytes)
+      },
+    }
+
+    const { handle: h } = await startIpcServer(home, { role: 'peer', client: clientRoutes })
+    handle = h
+    const ipc = mods.createCliIpcClient(handle.socketPath)
+
+    // Case A: SSH 环境下交互建网（先遇 ENTITLEMENT_REQUIRED，再成功建网入网）
+    const sshPrompter = fakePrompter({
+      // 1. 接入方式选官方 (0); 2. 认证方式默认设备码 (1); 3. 空网菜单选新建 (0); 4. 失败后再选新建 (0)
+      // 5. 入网模式两次都选口令自动 (0, 0)
+      selects: [0, 1, 0, 0, 0, 0],
+      inputs: ['no-entitlement', 'SSH Mesh'],
+    })
+    const ctxA = makeCtx(mods, {
+      argv: ['peer', 'join'],
+      ipc,
+      lang: 'zh',
+      interactive: true,
+      prompter: sshPrompter,
+      pollIntervalMs: 10,
+    })
+    ctxA.env = { SSH_TTY: '/dev/pts/0' }
+    const codeA = await mods.runPeerJoinCommand(ctxA)
+    assert.equal(codeA, 0, ctxA.stdout.text())
+
+    const authMethodPrompt = sshPrompter.calls.find((c) => c.kind === 'select' && c.choices.length === 3)
+    assert.equal(authMethodPrompt.defaultIndex, 1, 'SSH session defaults auth method to device code')
+    assert.match(ctxA.stdout.text(), /ABCD-1234/u)
+    assert.match(ctxA.stdout.text(), /█/u, 'terminal QR rendered for device verification URL')
+    assert.match(ctxA.stdout.text(), /暂无有效订阅权益/u)
+    assert.match(ctxA.stdout.text(), /SSH Mesh/u)
+
+    // Case B: 已有会话恢复 (status === 'ready')，点冻结网提示警告，再点退出账号 -> 切自建 zr-net://
+    networks = [{ id: 'netfrozen0000001', name: '冻结网络', admissionMode: 'manual', frozen: true }]
+    joined = false
+    const resumePrompter = fakePrompter({
+      // 1. 选官方 (0) -> 2. 恢复会话直接选冻结网络 (0) -> 3. 选退出账号 (2) -> 4. 重新选认证方式时切自建 (2)
+      selects: [0, 0, 2, 2],
+      inputs: [INVITE],
+    })
+    const ctxB = makeCtx(mods, {
+      argv: ['peer', 'join'],
+      ipc,
+      lang: 'zh',
+      interactive: true,
+      prompter: resumePrompter,
+      pollIntervalMs: 10,
+    })
+    const codeB = await mods.runPeerJoinCommand(ctxB)
+    assert.equal(codeB, 0, ctxB.stdout.text())
+    assert.match(ctxB.stdout.text(), /检测到已授权的官方站点会话/u)
+    assert.match(ctxB.stdout.text(), /已被冻结/u)
+    assert.ok(pairingActions.some((a) => a.action === 'cancel'), 'sign out called cancel')
+
+    // Case C: 授权等待中收到 abortSignal（Ctrl-C）清理挂起握手并退出 130
+    keepPendingOnStart = true
+    oauthState = 'pending'
+    pairingActions.length = 0
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 40)
+    const ctxC = makeCtx(mods, {
+      argv: ['peer', 'join', '--oauth-device'],
+      ipc,
+      lang: 'zh',
+      interactive: false,
+      pollIntervalMs: 10,
+      abortSignal: ac.signal,
+    })
+    const codeC = await mods.runPeerJoinCommand(ctxC)
+    assert.equal(codeC, 130)
+    assert.ok(pairingActions.some((a) => a.action === 'cancel'), 'aborted pending auth calls cancel')
   } finally {
     if (handle !== undefined) await handle.close()
     cleanup(home)

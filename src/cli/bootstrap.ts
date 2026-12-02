@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { emitKeypressEvents } from 'node:readline'
+import type { Key } from 'node:readline'
 import { createInterface } from 'node:readline/promises'
 import type { Interface as ReadlineInterface } from 'node:readline/promises'
 import type { Readable, Writable } from 'node:stream'
@@ -8,6 +10,7 @@ import { createCliIpcClient, discoverCliSockets } from './ipc-client.js'
 import type { CliIpcClient, CliPingResponse, DiscoveredLive, DiscoveredSockets } from './ipc-client.js'
 import { createTranslator, resolveCliLang } from './i18n.js'
 import type { CliTranslator } from './i18n.js'
+import { createCliTheme, displayWidth, PromptAbortedError } from './ui.js'
 
 export interface CliMultiSelection {
   indices: number[]
@@ -20,6 +23,7 @@ export interface CliPrompter {
   inputText(question: string, defaultValue?: string, validate?: (value: string) => string | undefined): Promise<string>
   inputSecret?(question: string): Promise<string>
   confirm(question: string, defaultYes?: boolean): Promise<boolean>
+  setTranslator?(t: CliTranslator): void
   close(): void
 }
 
@@ -51,128 +55,445 @@ export async function promptOrFail<T>(params: {
   return params.ask()
 }
 
-export function createReadlinePrompter(input?: Readable, output?: Writable, t?: CliTranslator): CliPrompter {
-  const translator = t ?? createTranslator(resolveCliLang(undefined))
-  const out = output ?? process.stdout
-  const rl: ReadlineInterface = createInterface({ input: input ?? process.stdin, output: out })
+type RawKeyStream = Readable & {
+  isTTY?: boolean
+  isRaw?: boolean
+  setRawMode?: (mode: boolean) => void
+}
+
+type TtyOutStream = Writable & {
+  isTTY?: boolean
+  columns?: number
+}
+
+function renderedRowCount(lines: readonly string[], columns: number): number {
+  const width = Math.max(20, columns)
+  let rows = 0
+  for (const line of lines) {
+    const w = displayWidth(line)
+    rows += Math.max(1, Math.ceil(w / width))
+  }
+  return rows
+}
+
+function clearRenderedRows(out: TtyOutStream, rows: number): void {
+  if (rows <= 0) return
+  if (rows > 1) out.write(`\x1b[${rows - 1}A`)
+  out.write('\r\x1b[J')
+}
+
+function runRawKeyLoop(
+  ttyIn: RawKeyStream,
+  ttyOut: TtyOutStream,
+  hideCursor: boolean,
+  onKey: (str: string | undefined, key: Key) => 'done' | 'abort' | 'redraw',
+  render: () => number,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    emitKeypressEvents(ttyIn)
+    const prevRaw = Boolean(ttyIn.isRaw)
+    if (hideCursor) ttyOut.write('\x1b[?25l')
+    ttyIn.setRawMode?.(true)
+    ttyIn.resume()
+
+    let rows = render()
+    const cleanup = (): void => {
+      ttyIn.removeListener('keypress', handleKeypress)
+      try {
+        ttyIn.setRawMode?.(prevRaw)
+      } catch {}
+      ttyIn.pause()
+      if (hideCursor) ttyOut.write('\x1b[?25h')
+    }
+
+    const handleKeypress = (str: string | undefined, key: Key = {}): void => {
+      if (key.ctrl === true && key.name === 'c') {
+        clearRenderedRows(ttyOut, rows)
+        cleanup()
+        reject(new PromptAbortedError())
+        return
+      }
+      const action = onKey(str, key)
+      if (action === 'abort') {
+        clearRenderedRows(ttyOut, rows)
+        cleanup()
+        reject(new PromptAbortedError())
+        return
+      }
+      if (action === 'done') {
+        clearRenderedRows(ttyOut, rows)
+        cleanup()
+        resolve()
+        return
+      }
+      clearRenderedRows(ttyOut, rows)
+      rows = render()
+    }
+
+    ttyIn.on('keypress', handleKeypress)
+  })
+}
+
+export function createReadlinePrompter(
+  input?: Readable,
+  output?: Writable,
+  t?: CliTranslator,
+  env: NodeJS.ProcessEnv = process.env,
+): CliPrompter {
+  let translator = t ?? createTranslator(resolveCliLang(undefined, env))
+  const inStream = (input ?? process.stdin) as RawKeyStream
+  const out = (output ?? process.stdout) as TtyOutStream
+  const theme = createCliTheme(out, env)
+  const canRaw = inStream.isTTY === true && out.isTTY === true && typeof inStream.setRawMode === 'function'
+  const rl: ReadlineInterface | undefined = canRaw ? undefined : createInterface({ input: inStream, output: out })
   const write = (text: string): void => { out.write(text) }
-  const ask = async (prompt: string): Promise<string> => (await rl.question(prompt)).trim()
+  const cols = (): number => out.columns ?? 80
+
+  const askLine = async (prompt: string): Promise<string> => {
+    if (rl !== undefined) return (await rl.question(prompt)).trim()
+    const tempRl = createInterface({ input: inStream, output: out })
+    let aborted = false
+    const onSigint = (): void => {
+      aborted = true
+      tempRl.close()
+    }
+    tempRl.once('SIGINT', onSigint)
+    try {
+      const answer = await tempRl.question(prompt)
+      return answer.trim()
+    } catch (error) {
+      if (aborted) throw new PromptAbortedError()
+      throw error
+    } finally {
+      tempRl.removeListener('SIGINT', onSigint)
+      tempRl.close()
+      inStream.pause()
+    }
+  }
+
+  const settledLine = (question: string, answer: string): string => (
+    `${theme.green('✓')} ${theme.bold(question)}  ${theme.dim('›')}  ${theme.cyan(answer)}\n`
+  )
 
   return {
+    setTranslator(next: CliTranslator) {
+      translator = next
+    },
+
     async selectOne(question, choices, defaultIndex) {
-      write(`\n? ${question}\n`)
-      choices.forEach((choice, i) => write(`  ${i + 1}. ${choice}${i === defaultIndex ? `（${translator('prompt.defaultLabel')}）` : ''}\n`))
-      while (true) {
-        const line = await ask(translator('prompt.selectOne', { max: choices.length, default: defaultIndex + 1 }))
-        if (line === '') return defaultIndex
-        const picked = Number.parseInt(line, 10)
-        if (Number.isInteger(picked) && picked >= 1 && picked <= choices.length) return picked - 1
-        write(`${translator('prompt.invalid', { value: line })}\n`)
+      const safeDefault = Math.max(0, Math.min(choices.length - 1, defaultIndex))
+      if (!canRaw || choices.length === 0) {
+        write(`\n? ${question}\n`)
+        choices.forEach((choice, i) => write(`  ${i + 1}. ${choice}${i === safeDefault ? `（${translator('prompt.defaultLabel')}）` : ''}\n`))
+        while (true) {
+          const line = await askLine(translator('prompt.selectOne', { max: choices.length, default: safeDefault + 1 }))
+          if (line === '') return safeDefault
+          const picked = Number.parseInt(line, 10)
+          if (Number.isInteger(picked) && picked >= 1 && picked <= choices.length) return picked - 1
+          write(`${translator('prompt.invalid', { value: line })}\n`)
+        }
       }
+
+      let cursor = safeDefault
+      write('\n')
+      await runRawKeyLoop(
+        inStream,
+        out,
+        true,
+        (str, key) => {
+          if (key.name === 'up' || str === 'k') {
+            cursor = (cursor - 1 + choices.length) % choices.length
+            return 'redraw'
+          }
+          if (key.name === 'down' || str === 'j') {
+            cursor = (cursor + 1) % choices.length
+            return 'redraw'
+          }
+          if (key.name === 'return' || key.name === 'enter') return 'done'
+          if (str !== undefined && /^[1-9]$/u.test(str) && choices.length <= 9) {
+            const idx = Number.parseInt(str, 10) - 1
+            if (idx >= 0 && idx < choices.length) {
+              cursor = idx
+              return 'done'
+            }
+          }
+          return 'redraw'
+        },
+        () => {
+          const hint = choices.length <= 9
+            ? translator('prompt.keyHintSelectNum')
+            : translator('prompt.keyHintSelect')
+          const lines = [
+            `${theme.cyan('◆')} ${theme.bold(question)} ${theme.dim(hint)}`,
+            ...choices.map((choice, i) => {
+              const active = i === cursor
+              const pointer = active ? theme.cyan('❯') : ' '
+              const label = active ? theme.bold(theme.cyan(choice)) : choice
+              const def = i === safeDefault ? ` ${theme.dim(`(${translator('prompt.defaultLabel')})`)}` : ''
+              return `  ${pointer} ${label}${def}`
+            }),
+          ]
+          out.write(lines.join('\n'))
+          return renderedRowCount(lines, cols())
+        },
+      )
+      write(settledLine(question, choices[cursor] ?? ''))
+      return cursor
     },
 
     async selectMulti(question, choices, defaultIndices, allowCustomInput = false) {
-      write(`\n? ${question}\n`)
-      const defaults = new Set(defaultIndices)
-      choices.forEach((choice, i) => write(`  ${defaults.has(i) ? '[x]' : '[ ]'} ${i + 1}. ${choice}\n`))
-      if (allowCustomInput) write(`${translator('prompt.customEntryLine', { entry: translator('install.customEntry') })}\n`)
-      while (true) {
-        const line = await ask(allowCustomInput ? translator('prompt.multiInputCustom') : translator('prompt.multiInputPlain'))
-        if (line === '') return { indices: [...defaultIndices], customNames: [] }
-        const indices: number[] = []
-        let wantsCustom = false
-        let valid = true
-        for (const token of line.split(/[,\s]+/u).filter((part) => part !== '')) {
-          if (allowCustomInput && /^[aA]$/u.test(token)) {
-            wantsCustom = true
+      if (!canRaw) {
+        write(`\n? ${question}\n`)
+        const defaults = new Set(defaultIndices)
+        choices.forEach((choice, i) => write(`  ${defaults.has(i) ? '[x]' : '[ ]'} ${i + 1}. ${choice}\n`))
+        if (allowCustomInput) write(`${translator('prompt.customEntryLine', { entry: translator('install.customEntry') })}\n`)
+        while (true) {
+          const line = await askLine(allowCustomInput ? translator('prompt.multiInputCustom') : translator('prompt.multiInputPlain'))
+          if (line === '') return { indices: [...defaultIndices], customNames: [] }
+          const indices: number[] = []
+          let wantsCustom = false
+          let valid = true
+          for (const token of line.split(/[,\s]+/u).filter((part) => part !== '')) {
+            if (allowCustomInput && /^[aA]$/u.test(token)) {
+              wantsCustom = true
+              continue
+            }
+            const picked = Number.parseInt(token, 10)
+            if (!Number.isInteger(picked) || picked < 1 || picked > choices.length) {
+              valid = false
+              break
+            }
+            if (!indices.includes(picked - 1)) indices.push(picked - 1)
+          }
+          if (!valid) {
+            write(`${translator('prompt.invalid', { value: line })}\n`)
             continue
           }
-          const picked = Number.parseInt(token, 10)
-          if (!Number.isInteger(picked) || picked < 1 || picked > choices.length) {
-            valid = false
-            break
+          const customNames: string[] = []
+          if (wantsCustom) {
+            while (true) {
+              const name = await askLine(translator('prompt.customName'))
+              if (name === '') break
+              if (!customNames.includes(name)) customNames.push(name)
+            }
           }
-          if (!indices.includes(picked - 1)) indices.push(picked - 1)
+          return { indices, customNames }
         }
-        if (!valid) {
-          write(`${translator('prompt.invalid', { value: line })}\n`)
-          continue
-        }
-        const customNames: string[] = []
-        if (wantsCustom) {
-          while (true) {
-            const name = await ask(translator('prompt.customName'))
-            if (name === '') break
-            if (!customNames.includes(name)) customNames.push(name)
-          }
-        }
-        return { indices, customNames }
       }
+
+      const selected = new Set(defaultIndices.filter((i) => i >= 0 && i < choices.length))
+      let cursor = 0
+      let wantsCustom = false
+      const totalRows = allowCustomInput ? choices.length + 1 : choices.length
+      write('\n')
+      await runRawKeyLoop(
+        inStream,
+        out,
+        true,
+        (str, key) => {
+          if (key.name === 'up' || str === 'k') {
+            cursor = (cursor - 1 + totalRows) % totalRows
+            return 'redraw'
+          }
+          if (key.name === 'down' || str === 'j') {
+            cursor = (cursor + 1) % totalRows
+            return 'redraw'
+          }
+          if (key.name === 'space' || str === ' ') {
+            if (cursor < choices.length) {
+              if (selected.has(cursor)) selected.delete(cursor)
+              else selected.add(cursor)
+            } else if (allowCustomInput) {
+              wantsCustom = !wantsCustom
+            }
+            return 'redraw'
+          }
+          if (allowCustomInput && (str === 'a' || str === 'A')) {
+            wantsCustom = !wantsCustom
+            return 'redraw'
+          }
+          if (key.name === 'return' || key.name === 'enter') return 'done'
+          return 'redraw'
+        },
+        () => {
+          const hint = allowCustomInput
+            ? translator('prompt.keyHintMultiCustom')
+            : translator('prompt.keyHintMulti')
+          const lines = [
+            `${theme.cyan('◆')} ${theme.bold(question)} ${theme.dim(hint)}`,
+            ...choices.map((choice, i) => {
+              const active = i === cursor
+              const checked = selected.has(i)
+              const pointer = active ? theme.cyan('❯') : ' '
+              const mark = checked ? theme.green('◉') : theme.dim('◯')
+              const label = active ? theme.bold(choice) : choice
+              return `  ${pointer} ${mark} ${label}`
+            }),
+          ]
+          if (allowCustomInput) {
+            const active = cursor === choices.length
+            const pointer = active ? theme.cyan('❯') : ' '
+            const mark = wantsCustom ? theme.green('◉') : theme.dim('◯')
+            lines.push(`  ${pointer} ${mark} ${theme.dim(translator('install.customEntry'))}`)
+          }
+          out.write(lines.join('\n'))
+          return renderedRowCount(lines, cols())
+        },
+      )
+
+      const indices = choices.map((_, i) => i).filter((i) => selected.has(i))
+      const customNames: string[] = []
+      if (wantsCustom) {
+        while (true) {
+          const name = await askLine(`${theme.cyan('◆')} ${translator('prompt.customName')}`)
+          if (name === '') break
+          if (!customNames.includes(name)) customNames.push(name)
+        }
+      }
+      const summary = [
+        ...indices.map((i) => choices[i]).filter((v): v is string => v !== undefined),
+        ...customNames,
+      ]
+      write(settledLine(question, summary.length === 0 ? '—' : summary.join(', ')))
+      return { indices, customNames }
     },
 
     async inputText(question, defaultValue, validate) {
       write('\n')
       while (true) {
-        const suffix = defaultValue === undefined ? '' : `（${translator('prompt.defaultLabel')}：${defaultValue}）`
-        const line = await ask(`? ${question}${suffix} `)
+        const suffix = defaultValue === undefined ? '' : ` ${theme.dim(`(${translator('prompt.defaultLabel')}: ${defaultValue})`)}`
+        const promptLabel = canRaw
+          ? `${theme.cyan('◆')} ${theme.bold(question)}${suffix} `
+          : `? ${question}${defaultValue === undefined ? '' : `（${translator('prompt.defaultLabel')}：${defaultValue}）`} `
+        const line = await askLine(promptLabel)
         const value = line === '' ? (defaultValue ?? '') : line
         const problem = validate?.(value)
         if (problem !== undefined) {
-          write(`${problem}\n`)
+          write(`${theme.red(`✗ ${problem}`)}\n`)
           continue
         }
         if (value === '' && defaultValue === undefined) {
-          write(`${translator('prompt.requiredEmpty')}\n`)
+          write(`${theme.red(`✗ ${translator('prompt.requiredEmpty')}`)}\n`)
           continue
         }
+        if (canRaw) write(settledLine(question, value))
         return value
       }
     },
 
     async inputSecret(question) {
-      const ttyIn = (input ?? process.stdin) as Partial<NodeJS.ReadStream>
-      if (ttyIn.isTTY !== true) {
-        return await this.inputText(question)
+      if (!canRaw) {
+        if (inStream.isTTY !== true || rl === undefined) {
+          return await this.inputText(question)
+        }
+        write('\n')
+        while (true) {
+          write(`? ${question} `)
+          const rlInternal = rl as unknown as { _writeToOutput?: (chunk: string) => void }
+          const originalWrite = rlInternal._writeToOutput
+          let value = ''
+          try {
+            if (originalWrite !== undefined) {
+              rlInternal._writeToOutput = () => {}
+            }
+            value = await rl.question('')
+          } finally {
+            if (originalWrite !== undefined) {
+              rlInternal._writeToOutput = originalWrite
+            }
+            write('\n')
+          }
+          if (value === '') {
+            write(`${translator('prompt.requiredEmpty')}\n`)
+            continue
+          }
+          return value
+        }
       }
+
       write('\n')
       while (true) {
-        write(`? ${question} `)
-        const rlInternal = rl as unknown as { _writeToOutput?: (chunk: string) => void }
-        const originalWrite = rlInternal._writeToOutput
-        let value = ''
-        try {
-          if (originalWrite !== undefined) {
-            rlInternal._writeToOutput = () => {}
-          }
-          value = await rl.question('')
-        } finally {
-          if (originalWrite !== undefined) {
-            rlInternal._writeToOutput = originalWrite
-          }
-          write('\n')
-        }
-        if (value === '') {
-          write(`${translator('prompt.requiredEmpty')}\n`)
+        let buffer = ''
+        await runRawKeyLoop(
+          inStream,
+          out,
+          false,
+          (str, key) => {
+            if (key.name === 'return' || key.name === 'enter') return 'done'
+            if (key.name === 'backspace' || key.name === 'delete') {
+              if (buffer.length > 0) buffer = buffer.slice(0, -1)
+              return 'redraw'
+            }
+            if (str !== undefined && !key.ctrl && !key.meta && str.length > 0 && str >= ' ') {
+              buffer += str
+            }
+            return 'redraw'
+          },
+          () => {
+            const masked = '*'.repeat(buffer.length)
+            const line = `${theme.cyan('◆')} ${theme.bold(question)} ${theme.dim(masked)}`
+            out.write(line)
+            return renderedRowCount([line], cols())
+          },
+        )
+        if (buffer === '') {
+          write(`${theme.red(`✗ ${translator('prompt.requiredEmpty')}`)}\n`)
           continue
         }
-        return value
+        write(settledLine(question, '••••••••'))
+        return buffer
       }
     },
 
     async confirm(question, defaultYes = true) {
-      write('\n')
-      while (true) {
-        const line = await ask(`? ${question} ${defaultYes ? translator('prompt.confirmY') : translator('prompt.confirmN')} `)
-        if (line === '') return defaultYes
-        const lower = line.toLowerCase()
-        if (lower === 'y' || lower === 'yes') return true
-        if (lower === 'n' || lower === 'no') return false
-        write(`${translator('prompt.invalid', { value: line })}\n`)
+      if (!canRaw) {
+        write('\n')
+        while (true) {
+          const line = await askLine(`? ${question} ${defaultYes ? translator('prompt.confirmY') : translator('prompt.confirmN')} `)
+          if (line === '') return defaultYes
+          const lower = line.toLowerCase()
+          if (lower === 'y' || lower === 'yes') return true
+          if (lower === 'n' || lower === 'no') return false
+          write(`${translator('prompt.invalid', { value: line })}\n`)
+        }
       }
+
+      let value = defaultYes
+      write('\n')
+      await runRawKeyLoop(
+        inStream,
+        out,
+        true,
+        (str, key) => {
+          if (key.name === 'left' || key.name === 'right' || key.name === 'tab' || str === 'h' || str === 'l') {
+            value = !value
+            return 'redraw'
+          }
+          if (str === 'y' || str === 'Y') {
+            value = true
+            return 'done'
+          }
+          if (str === 'n' || str === 'N') {
+            value = false
+            return 'done'
+          }
+          if (key.name === 'return' || key.name === 'enter') return 'done'
+          return 'redraw'
+        },
+        () => {
+          const yesPill = value ? theme.bold(theme.green(`● ${translator('common.yes')}`)) : theme.dim(`○ ${translator('common.yes')}`)
+          const noPill = !value ? theme.bold(theme.cyan(`● ${translator('common.no')}`)) : theme.dim(`○ ${translator('common.no')}`)
+          const line = `${theme.cyan('◆')} ${theme.bold(question)}  ${yesPill}  ${theme.dim('/')}  ${noPill}  ${theme.dim(translator('prompt.keyHintConfirm'))}`
+          out.write(line)
+          return renderedRowCount([line], cols())
+        },
+      )
+      write(settledLine(question, value ? translator('common.yes') : translator('common.no')))
+      return value
     },
 
     close() {
-      rl.close()
+      rl?.close()
     },
   }
 }

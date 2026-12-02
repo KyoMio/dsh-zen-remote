@@ -29,12 +29,14 @@ import {
 } from './commands-host.js'
 import { runSetupCommand } from './command-setup.js'
 import type { SetupCommandContext } from './command-setup.js'
+import { createCliTheme, PromptAbortedError } from './ui.js'
+import type { CliTheme } from './ui.js'
 
 export interface CliRuntimeDeps {
   env?: NodeJS.ProcessEnv
   dshHome?: string
   isTty?: boolean
-  stdout?: { write(text: string): void }
+  stdout?: { isTTY?: boolean; write(text: string): void }
   prompter?: CliPrompter
   packageVersion?: string
   platform?: NodeJS.Platform
@@ -48,6 +50,9 @@ export interface CliRuntimeDeps {
   cwd?: string
   pollIntervalMs?: number
   abortSignal?: AbortSignal
+  fetchImpl?: typeof fetch
+  openBrowser?: (url: string) => Promise<boolean>
+  theme?: CliTheme
 }
 
 function readPackageVersion(): string {
@@ -61,39 +66,47 @@ function readPackageVersion(): string {
   return 'unknown'
 }
 
-function printHelp(t: CliTranslator, out: { write(text: string): void }): void {
+function formatHelpLine(theme: CliTheme, raw: string): string {
+  const split = raw.indexOf('  ')
+  if (split === -1) return `  ${raw}`
+  return `  ${theme.cyan(raw.slice(0, split))}${raw.slice(split)}`
+}
+
+function printHelp(t: CliTranslator, out: { write(text: string): void }, theme: CliTheme): void {
   const lines = [
-    t('help.title'),
+    theme.bold(theme.cyan(t('help.title'))),
     '',
-    t('help.usage'),
+    theme.bold(t('help.usage')),
     '',
-    t('help.description'),
+    theme.dim(t('help.description')),
     '',
-    t('help.commands'),
-    `  ${t('help.command.setup')}`,
-    `  ${t('help.command.status')}`,
-    `  ${t('help.command.hostDevice')}`,
-    `  ${t('help.command.hostIngress')}`,
-    `  ${t('help.command.clientPair')}`,
-    `  ${t('help.command.clientUnpair')}`,
-    `  ${t('help.command.clientList')}`,
-    `  ${t('help.command.peerFamily')}`,
+    theme.bold(t('help.commands')),
+    ...([
+      'setup', 'status', 'hostDevice', 'hostIngress', 'clientPair', 'clientUnpair', 'clientList', 'peerFamily',
+    ] as const).map((cmd) => formatHelpLine(theme, t(`help.command.${cmd}`))),
     '',
-    t('help.options'),
+    theme.bold(t('help.options')),
     ...([
       'lang', 'json', 'socket', 'wait', 'yes', 'noWait', 'debug', 'role', 'profile',
       'ingress', 'domain', 'cfToken', 'email', 'httpsPort', 'publicUrl', 'tunnelId',
-      'proxy', 'deviceRole', 'hostUrl', 'code', 'name', 'invite', 'all',
-    ] as const).map((option) => `  ${t(`help.option.${option}`)}`),
+      'proxy', 'deviceRole', 'hostUrl', 'code', 'name', 'invite',
+      'oauth', 'oauthBrowser', 'oauthDevice', 'network', 'relay', 'all',
+    ] as const).map((option) => formatHelpLine(theme, t(`help.option.${option}`))),
     '',
-    t('help.footer'),
+    theme.bold(t('help.examplesTitle')),
+    `  ${theme.dim(t('help.example.setup'))}`,
+    `  ${theme.dim(t('help.example.peer'))}`,
+    `  ${theme.dim(t('help.example.oauthDevice'))}`,
+    `  ${theme.dim(t('help.example.status'))}`,
+    '',
+    theme.dim(t('help.footer')),
   ]
   out.write(`${lines.join('\n')}\n`)
 }
 
-function staticVerdict(parsed: ParsedCliArgs, t: CliTranslator, out: { write(text: string): void }, packageVersion: string): number | undefined {
+function staticVerdict(parsed: ParsedCliArgs, t: CliTranslator, out: { write(text: string): void }, packageVersion: string, theme: CliTheme): number | undefined {
   if (parsed.command === 'help') {
-    printHelp(t, out)
+    printHelp(t, out, theme)
     return 0
   }
   if (parsed.command === 'version') {
@@ -117,8 +130,10 @@ export async function runCli(argv: readonly string[], deps?: CliRuntimeDeps): Pr
   const env = d.env ?? process.env
   const t = createTranslator(resolveCliLang(parsed.options.lang, env))
   const out = d.stdout ?? process.stdout
+  const theme = d.theme ?? createCliTheme(out, env)
   const dshHome = d.dshHome ?? env.DSH_HOME ?? join(homedir(), '.dsh')
   const interactive = isInteractiveSession(parsed, d.isTty ?? process.stdin.isTTY === true)
+  const packageVersion = d.packageVersion ?? readPackageVersion()
 
   // The default readline prompter is created lazily and owned by this run —
   // an unclosed one would hold stdin open after the answer is printed.
@@ -126,7 +141,7 @@ export async function runCli(argv: readonly string[], deps?: CliRuntimeDeps): Pr
   const prompterFor = (): CliPrompter | undefined => {
     if (!interactive) return undefined
     if (d.prompter !== undefined) return d.prompter
-    if (ownedPrompter === undefined) ownedPrompter = createReadlinePrompter(undefined, undefined, t)
+    if (ownedPrompter === undefined) ownedPrompter = createReadlinePrompter(undefined, undefined, t, env)
     return ownedPrompter
   }
 
@@ -142,7 +157,7 @@ export async function runCli(argv: readonly string[], deps?: CliRuntimeDeps): Pr
   const abortSignal = d.abortSignal ?? controller.signal
 
   try {
-    const verdict = staticVerdict(parsed, t, out, d.packageVersion ?? readPackageVersion())
+    const verdict = staticVerdict(parsed, t, out, packageVersion, theme)
     if (verdict !== undefined) return verdict
 
     if (parsed.command === 'setup') {
@@ -164,6 +179,11 @@ export async function runCli(argv: readonly string[], deps?: CliRuntimeDeps): Pr
         ...(d.uid === undefined ? {} : { uid: d.uid }),
         ...(d.macosAppPath === undefined ? {} : { macosAppPath: d.macosAppPath }),
         ...(d.systemUnitDir === undefined ? {} : { systemUnitDir: d.systemUnitDir }),
+        env,
+        ...(d.fetchImpl === undefined ? {} : { fetchImpl: d.fetchImpl }),
+        ...(d.openBrowser === undefined ? {} : { openBrowser: d.openBrowser }),
+        theme,
+        packageVersion,
       }
       return await runSetupCommand(setupCtx)
     }
@@ -210,6 +230,11 @@ export async function runCli(argv: readonly string[], deps?: CliRuntimeDeps): Pr
       ...(d.cwd === undefined ? {} : { cwd: d.cwd }),
       ...(d.pollIntervalMs === undefined ? {} : { pollIntervalMs: d.pollIntervalMs }),
       abortSignal,
+      env,
+      platform,
+      ...(d.fetchImpl === undefined ? {} : { fetchImpl: d.fetchImpl }),
+      ...(d.openBrowser === undefined ? {} : { openBrowser: d.openBrowser }),
+      theme,
     }
     switch (parsed.command) {
       case 'status': return await runStatusCommand(ctx)
@@ -233,6 +258,10 @@ export async function runCli(argv: readonly string[], deps?: CliRuntimeDeps): Pr
       }
     }
   } catch (error) {
+    if (error instanceof PromptAbortedError) {
+      out.write(`${theme.dim(t('common.cancelled'))}\n`)
+      return 130
+    }
     if (error instanceof MissingRequiredOptionError) {
       out.write(`${t('err.missingOption', { option: error.optionName })}\n`)
       return 1

@@ -101,17 +101,20 @@ npx dsh-zen-remote setup
 dsh-zen-remote status
 ```
 
-> 装完重启 `dsh web` 后，无头服务器既可凭自建网关的 `zr-net://` 链接直接入网，也可通过命令行生成手机扫码配对二维码。
+> 装完重启 `dsh web` 后，运行 `npx dsh-zen-remote setup` 可在终端交互选语言、完成 OAuth 授权登录（桌面终端支持浏览器一键授权，SSH 无头终端支持设备码 + 终端二维码）并自动测速选节点，也支持凭自建网关的 `zr-net://` 链接直接入网或生成手机扫码配对二维码。
 
 <details>
 <summary>高级安装：完整 CLI 子命令（<code>peer</code> / <code>host</code> / <code>client</code>）、手动 <code>link:</code> 开发装法、升级与卸载</summary>
 
 #### 无头服务器 CLI 工具（`dsh-zen-remote`）
 
-CLI 通过本机 `0600` 权限的 IPC socket（`~/.dsh/zen-remote-cli.sock`）驱动运行中的插件进程，Caddy 与 `cloudflared` 始终由插件进程托管；支持 `--lang zh|en` 切换输出语言，非交互脚本可加 `--yes` 附带参数零提问完成。
+CLI 通过本机 `0600` 权限的 IPC socket（`~/.dsh/zen-remote-cli.sock`）驱动运行中的插件进程，Caddy 与 `cloudflared` 始终由插件进程托管；`setup` 在未显式传入 `--lang zh|en` 或 `ZEN_REMOTE_LANG` 时会先在终端交互选择界面语言，TTY 下支持方向键（`↑/↓`、`Space`、`Enter`）操作，非交互脚本可加 `--yes` 附带参数零提问完成。
 
 ```sh
-# 节点端命令（role 为 peer 时可用，加入自建虚拟网络）
+# 节点端命令（role 为 peer 时可用，支持 OAuth 授权入网或自建 zr-net:// 邀请链接）
+npx dsh-zen-remote setup --role peer                             # 交互向导：选语言 → OAuth（浏览器 / 设备码）或 zr-net:// → 测速选节点
+dsh-zen-remote peer join --oauth-device [--network <id>] [--relay <id|auto>]
+dsh-zen-remote peer join --oauth-browser [--network <id>] [--relay <id|auto>]
 npx dsh-zen-remote setup --role peer --invite "zr-net://gw.example.com/0123456789abcdef#join-key" [--yes]
 dsh-zen-remote peer join "zr-net://gw.example.com/0123456789abcdef#join-key" [--name My-Mac] [--yes]
 dsh-zen-remote peer status                                     # 查看 nodeId、准入状态、网内设备、实时连接路径与 RTT（支持 --json）

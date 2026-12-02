@@ -483,7 +483,7 @@ zr-net://<host>[:port]/<networkId>[?tls=0|1][#<joinKey>]
 - 自建 `gateway-server` 默认支持**单端口（`19393/tcp`）原生 TLS**，也继续兼容 HTTP/WS 直连与外置 Nginx/Caddy 反代：管理员可挂载 `/certs` 目录或直接在控制台「网关管理 → 网关与发信设置 → TLS 与证书」上传/选择证书热开启 HTTPS/WSS，无需为了套反代放弃 `19393/tcp` 与 `19393/udp` + `19394/udp` 的统一端口方案。TLS 模式下节点严格校验证书信任链和主机名，失败不会静默改走明文；HTTP/WS 不提供网关控制面的 TLS 身份验证，节点会话内容仍使用独立的端到端加密和本地 TOFU。
 - `#<joinKey>` 只是**首次入网凭证**：入网挑战应答握手用它完成身份绑定，此后从不在 URL 路径里明文传输。
 - 链接在网关 Web 控制台生成；解析实现见 `src/peer/crypto.ts` 的 `parseInviteUri`。
-- CLI 入网：`npx dsh-zen-remote setup --role peer --invite "zr-net://…"`，或 `dsh-zen-remote peer join <uri>`；`peer status` 查看本机 nodeId、准入状态与网内设备的连接路径；`peer trust <nodeId>` 在身份变更拦截后显式信任新身份；`peer leave` 退网。
+- CLI 入网：`npx dsh-zen-remote setup`（未显式传 `--lang` / `ZEN_REMOTE_LANG` 时先交互选语言，TTY 下支持方向键操作；`--role peer` 默认提供 OAuth 浏览器 / SSH 设备码 + 终端二维码登录、选网/建网与边缘节点延迟探测，或切换 `zr-net://` 邀请链接），或 `dsh-zen-remote peer join --oauth` / `--oauth-browser` / `--oauth-device`（支持 `--network <id>` 与 `--relay <id|auto>`） / `<uri>`；`peer status` 查看本机 nodeId、准入状态与网内设备的连接路径；`peer trust <nodeId>` 在身份变更拦截后显式信任新身份；`peer leave` 退网。
 
 ### 连接路径优先级
 

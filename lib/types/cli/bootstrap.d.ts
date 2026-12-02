@@ -12,6 +12,7 @@ export interface CliPrompter {
     inputText(question: string, defaultValue?: string, validate?: (value: string) => string | undefined): Promise<string>;
     inputSecret?(question: string): Promise<string>;
     confirm(question: string, defaultYes?: boolean): Promise<boolean>;
+    setTranslator?(t: CliTranslator): void;
     close(): void;
 }
 /** Raised when a required value is missing in a run that must not prompt
@@ -32,7 +33,7 @@ export declare function promptOrFail<T>(params: {
     provided: T | undefined;
     ask: () => Promise<T>;
 }): Promise<T>;
-export declare function createReadlinePrompter(input?: Readable, output?: Writable, t?: CliTranslator): CliPrompter;
+export declare function createReadlinePrompter(input?: Readable, output?: Writable, t?: CliTranslator, env?: NodeJS.ProcessEnv): CliPrompter;
 export interface CandidateProfile {
     name: string;
     installed: boolean;

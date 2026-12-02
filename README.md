@@ -101,17 +101,20 @@ npx dsh-zen-remote setup
 dsh-zen-remote status
 ```
 
-> Once restarted, headless servers can join a self-hosted `zr-net://` virtual network or print phone QR pairing codes directly in the terminal.
+> Once restarted, `npx dsh-zen-remote setup` lets you pick your CLI language interactively, sign in via OAuth (one-click browser auth on desktop or device code + terminal QR on SSH/headless machines) with automatic relay edge latency probing, or join via a self-hosted `zr-net://` link and print phone QR pairing codes.
 
 <details>
 <summary>Advanced: Full CLI subcommands (<code>peer</code> / <code>host</code> / <code>client</code>), manual <code>link:</code> profile setup, upgrading &amp; uninstall</summary>
 
 #### Bundled Headless CLI (`dsh-zen-remote`)
 
-The CLI communicates with the running plugin over a `0600` local IPC socket (`~/.dsh/zen-remote-cli.sock`); Caddy and `cloudflared` remain managed by the plugin process. Pass `--lang zh|en` to switch output language, or `--yes` with flags for unattended scripts.
+The CLI communicates with the running plugin over a `0600` local IPC socket (`~/.dsh/zen-remote-cli.sock`); Caddy and `cloudflared` remain managed by the plugin process. When `--lang zh|en` or `ZEN_REMOTE_LANG` is not set, interactive `setup` begins with a language picker and supports keyboard navigation (`↑/↓`, `Space`, `Enter`) in TTYs; pass `--yes` with flags for unattended scripts.
 
 ```sh
-# Peer commands (when role is peer, join a self-hosted virtual network)
+# Peer commands (when role is peer, join via OAuth onboarding or a self-hosted zr-net:// invite)
+npx dsh-zen-remote setup --role peer                             # Interactive wizard: language → OAuth (browser / device code) or zr-net:// → edge probe
+dsh-zen-remote peer join --oauth-device [--network <id>] [--relay <id|auto>]
+dsh-zen-remote peer join --oauth-browser [--network <id>] [--relay <id|auto>]
 npx dsh-zen-remote setup --role peer --invite "zr-net://gw.example.com/0123456789abcdef#join-key" [--yes]
 dsh-zen-remote peer join "zr-net://gw.example.com/0123456789abcdef#join-key" [--name My-Mac] [--yes]
 dsh-zen-remote peer status                                     # nodeId, admission state, peers, paths & RTT (--json)
