@@ -37,16 +37,21 @@
   // "/"). The gateway sends Service-Worker-Allowed: / with the sw.js
   // response so Chrome permits a scope wider than the script's own directory.
   if ('serviceWorker' in navigator) {
-    window.addEventListener('load', () => {
+    var bootSw = function () {
       if (window.__DSH_PWA__ && window.__DSH_PWA__.hosted && window.__DSH_PWA__.hosted.statusUrl && typeof caches !== 'undefined') {
-        caches.open('dsh-mobile-pwa-meta-v1').then((cache) => {
+        caches.open('dsh-mobile-pwa-meta-v1').then(function (cache) {
           return cache.put('/__dsh_pwa_meta.json', new Response(JSON.stringify({
             statusUrl: window.__DSH_PWA__.hosted.statusUrl,
             lang: LANG
           }), { headers: { 'Content-Type': 'application/json' } }))
-        }).catch(() => {})
+        }).catch(function () {})
       }
-      navigator.serviceWorker.register('/pwa/sw.js', { scope: '/' }).then((reg) => {
+      navigator.serviceWorker.addEventListener('message', function (ev) {
+        if (ev && ev.data && ev.data.type === 'dsh-pwa-auth-lost') {
+          location.replace('/')
+        }
+      })
+      navigator.serviceWorker.register('/pwa/sw.js', { scope: '/' }).then(function (reg) {
         window.__DSH_PWA__.reg = reg
         if (window.__DSH_PWA__ && window.__DSH_PWA__.hosted && window.__DSH_PWA__.hosted.statusUrl) {
           var targetSw = reg.active || reg.waiting || reg.installing
@@ -54,10 +59,19 @@
             targetSw.postMessage({ type: 'dsh-hosted-meta', statusUrl: window.__DSH_PWA__.hosted.statusUrl, lang: LANG })
           }
         }
-      }).catch((err) => {
+        return navigator.serviceWorker.ready
+      }).then(function (readyReg) {
+        if (!document.getElementById('root')) return
+        var active = (readyReg && readyReg.active) || navigator.serviceWorker.controller
+        if (active && typeof active.postMessage === 'function') {
+          active.postMessage({ type: 'dsh-warm-shell' })
+        }
+      }).catch(function (err) {
         console.warn('[dsh-pwa] SW registration failed:', err)
       })
-    })
+    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootSw)
+    else bootSw()
   }
 
   // A paired device defaults to kind "auto" — the gateway never sets

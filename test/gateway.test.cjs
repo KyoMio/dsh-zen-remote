@@ -357,9 +357,15 @@ test('gateway: the inline remover handles DCL, late renders, missing #root and t
   late.fireDcl()
   assert.strictEqual(late.removed.length, 0, 'shell stays while the host is empty')
   assert.ok(late.observers.length >= 1, 'observer installed on #root')
+  // DSH mounts <div data-dsh-boot=""> while loading plugins — splash must remain visible
   late.root.childElementCount = 1
+  late.root.firstElementChild = { hasAttribute: (attr) => attr === 'data-dsh-boot' }
   late.observers[0].cb()
-  assert.strictEqual(late.removed.length, 1, 'removed when the host renders')
+  assert.strictEqual(late.removed.length, 0, 'splash stays visible over data-dsh-boot placeholder')
+  // Replaced by real workspace UI ([data-slot="root"]) — splash removes synchronously
+  late.root.firstElementChild = { hasAttribute: () => false }
+  late.observers[0].cb()
+  assert.strictEqual(late.removed.length, 1, 'removed when real workspace renders')
 
   const missing = runBootShellScript(script, { rootAvailable: false })
   missing.fireDcl()
@@ -370,6 +376,45 @@ test('gateway: the inline remover handles DCL, late renders, missing #root and t
   assert.strictEqual(stalled.removed.length, 0)
   stalled.timers[0]()
   assert.strictEqual(stalled.removed.length, 1, 'safety valve removes the shell')
+})
+
+test('gateway: gzips HTML and /pwa/* textual assets when Accept-Encoding: gzip is accepted', async () => {
+  const bigHtml = '<!doctype html><html><head><meta charset="utf-8"></head><body><div id="root"></div>' + 'a'.repeat(4000) + '</body></html>'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    res.end(bigHtml)
+  }
+
+  const rawRes = await new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: SHARED_PORT, path: '/', headers: { accept: 'text/html', 'accept-encoding': 'gzip' } }, (res) => {
+      const chunks = []
+      res.on('data', (c) => chunks.push(c))
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, buf: Buffer.concat(chunks) }))
+    })
+    req.on('error', reject)
+    req.end()
+  })
+  assert.strictEqual(rawRes.status, 200)
+  assert.strictEqual(rawRes.headers['content-encoding'], 'gzip')
+  assert.match(String(rawRes.headers.vary || ''), /Accept-Encoding/i)
+  const inflated = zlib.gunzipSync(rawRes.buf).toString('utf8')
+  assert.ok(inflated.includes('id="dsh-zen-boot"'))
+  assert.ok(inflated.includes('id="dsh-zen-boot-bar"'))
+  assert.ok(inflated.includes('history.replaceState'))
+  assert.ok(rawRes.buf.length < Buffer.byteLength(inflated, 'utf8') / 2)
+
+  const pwaRes = await new Promise((resolve, reject) => {
+    const req = http.request({ host: '127.0.0.1', port: SHARED_PORT, path: '/pwa/direct-client.js', headers: { 'accept-encoding': 'gzip' } }, (res) => {
+      const chunks = []
+      res.on('data', (c) => chunks.push(c))
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, buf: Buffer.concat(chunks) }))
+    })
+    req.on('error', reject)
+    req.end()
+  })
+  assert.strictEqual(pwaRes.status, 200)
+  assert.strictEqual(pwaRes.headers['content-encoding'], 'gzip')
+  assert.ok(zlib.gunzipSync(pwaRes.buf).toString('utf8').includes('DirectAwareWebSocket'))
 })
 
 test('gateway: non-SPA HTML (no <head> or no #root) gets no boot shell', async () => {

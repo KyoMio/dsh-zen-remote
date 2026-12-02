@@ -41,6 +41,7 @@ function loadSw(fetchImpl, opts) {
           if (o.putHangs) return new Promise(() => {})
           store.set(keyOf(reqOrKey), res)
         },
+        delete: async (reqOrKey) => store.delete(keyOf(reqOrKey)),
         addAll: async (urls) => {
           for (const u of urls) store.set(u, u === '/pwa/offline.html' ? new Response(OFFLINE_PAGE) : { ok: true })
         }
@@ -49,11 +50,12 @@ function loadSw(fetchImpl, opts) {
     keys: async () => Array.from(cacheStores.keys())
   }
   const fetchCalls = []
+  const clientMessages = []
   // Real Response objects are clone()-able; our plain test-double responses
   // need the same so sw.js's `res.clone()` (done before caching, so the
   // cached copy and the returned copy don't share one read body) doesn't throw.
   const fetchFn = async (req) => {
-    fetchCalls.push(req.url)
+    fetchCalls.push(typeof req === 'string' ? req : req.url)
     const res = await fetchImpl(req)
     if (res && typeof res.clone !== 'function') res.clone = () => res
     return res
@@ -61,19 +63,34 @@ function loadSw(fetchImpl, opts) {
   const self = {
     location: { origin: ORIGIN },
     skipWaiting() {},
+    clients: {
+      claim() {},
+      matchAll: async () => [{ postMessage: (m) => clientMessages.push(m) }]
+    },
     addEventListener: (type, fn) => { listeners[type] = fn }
   }
-  const context = vm.createContext({ self, caches, fetch: fetchFn, URL, Set, Response, console })
+  const context = vm.createContext({ self, caches, fetch: fetchFn, URL, Set, Response, Request, console })
   vm.runInContext(SW_SOURCE, context, { filename: 'sw.js' })
-  return { listeners, caches, fetchCalls, putCalls }
+  return { listeners, caches, fetchCalls, putCalls, clientMessages, cacheStores }
 }
 
 // Drives the captured 'fetch' listener the way the real dispatcher would:
 // event.respondWith(promise) synchronously stashes the promise to await.
 function dispatchFetch(sw, req) {
   let respondedWith
-  sw.listeners.fetch({ request: req, respondWith: (p) => { respondedWith = Promise.resolve(p) } })
-  return respondedWith
+  const waitPromises = []
+  sw.listeners.fetch({
+    request: req,
+    respondWith: (p) => { respondedWith = Promise.resolve(p) },
+    waitUntil: (p) => { waitPromises.push(Promise.resolve(p)) }
+  })
+  return Object.assign(Promise.resolve(respondedWith), {
+    waitUntilDone: async () => {
+      const r = await respondedWith
+      await Promise.all(waitPromises)
+      return r
+    }
+  })
 }
 
 // A cached marker plus the Content-Type the real response would carry;
@@ -340,15 +357,79 @@ test('sw: push notification uses monochrome badge-96.png for badge and icon-192.
   assert.strictEqual(calls[0].options.badge, '/pwa/icons/badge-96.png')
 })
 
-test('sw: bypasses cache for dynamic install-handoff manifest and pwa-handoff redirects', async () => {
-  const sw = loadSw(async () => ({ ok: true }))
-  for (const pathWithQuery of ['/pwa/manifest.json?handoff=tok123', '/lan-gate/pwa-handoff?t=tok123']) {
-    let called = false
-    sw.listeners.fetch({
-      request: { method: 'GET', url: ORIGIN + pathWithQuery, mode: pathWithQuery.includes('handoff=') ? 'cors' : 'navigate' },
-      respondWith: () => { called = true }
-    })
-    assert.strictEqual(called, false, `${pathWithQuery} must bypass SW fetch interception`)
-  }
+test('sw: bypasses dynamic install-handoff manifest, passes through cold pwa-handoff, and serves 0-RTT app-shell cache on repeat launches', async () => {
+  const spaHtml = [
+    '<!doctype html><html><head><base href="./">',
+    '<link rel="manifest" href="/pwa/manifest.json?handoff=secret7day">',
+    '<link rel="preload" as="script" href="plugins/??a/client.js&amp;rev=deadbeef01">',
+    '<script type="module" src="./assets/index-Abc12345.js"></script>',
+    '</head><body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>'
+  ].join('')
+
+  let authOk = true
+  let networkCount = 0
+  const sw = loadSw(async (req) => {
+    networkCount += 1
+    const u = typeof req === 'string' ? req : req.url
+    if (u.includes('/lan-gate/pwa-handoff')) {
+      return { status: 303, headers: { get: () => null }, marker: 'handoff-redirect' }
+    }
+    if (u.includes('/plugins/') || u.includes('/assets/')) {
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    }
+    if (!authOk) {
+      return new Response('<html><body>unpaired</body></html>', { status: 401, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    }
+    return new Response(spaHtml, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+  })
+
+  // Dynamic ?handoff= manifest must bypass SW interception cleanly
+  let manifestCalled = false
+  sw.listeners.fetch({
+    request: { method: 'GET', url: ORIGIN + '/pwa/manifest.json?handoff=tok123', mode: 'cors' },
+    respondWith: () => { manifestCalled = true }
+  })
+  assert.strictEqual(manifestCalled, false, '/pwa/manifest.json?handoff= must bypass SW fetch interception')
+
+  // Launch #1 on pwa-handoff with empty NAV_CACHE passes through directly (preserves Set-Cookie + 303 /)
+  const coldHandoff = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/lan-gate/pwa-handoff?t=tok123', mode: 'navigate' }).waitUntilDone()
+  assert.strictEqual(coldHandoff.marker, 'handoff-redirect')
   assert.strictEqual(sw.putCalls.length, 0)
+
+  // First / fetch populates sanitized NAV_CACHE and prewarms immutable JS/plugin URLs
+  const warmRoot = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  assert.strictEqual(warmRoot.status, 200)
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v1')
+  const cachedShell = await navCache.match('/__dsh_app_shell__')
+  assert.ok(cachedShell, 'NAV_CACHE stores sanitized SPA shell')
+  const cachedHtml = await cachedShell.text()
+  assert.ok(cachedHtml.includes('<base href="/">'), 'relative ./ base rewritten to root / for pwa-handoff 0-RTT cache')
+  assert.ok(!cachedHtml.includes('<base href="./">'), 'relative ./ base removed from cached shell')
+  assert.ok(cachedHtml.includes('href="/pwa/manifest.json"'), 'handoff token stripped from cached manifest link')
+  assert.ok(!cachedHtml.includes('secret7day'), 'handoff secret not retained in cached HTML')
+  const runtimeCache = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  assert.ok(await runtimeCache.match(ORIGIN + '/plugins/??a/client.js&rev=deadbeef01'), 'prewarmed plugin combo batch')
+  assert.ok(await runtimeCache.match(ORIGIN + '/assets/index-Abc12345.js'), 'prewarmed hashed app bundle')
+
+  // Launch #2 on pwa-handoff serves cached shell immediately (before slow/background revalidation)
+  const callsBefore = networkCount
+  const waitPromises = []
+  let respondedWith
+  sw.listeners.fetch({
+    request: { method: 'GET', url: ORIGIN + '/lan-gate/pwa-handoff?t=tok123', mode: 'navigate' },
+    respondWith: (p) => { respondedWith = Promise.resolve(p) },
+    waitUntil: (p) => { waitPromises.push(Promise.resolve(p)) }
+  })
+  const repeatHandoff = await respondedWith
+  assert.strictEqual(repeatHandoff.headers.get('X-DSH-SW-Shell'), '1', 'served 0-RTT from NAV_CACHE')
+  await Promise.all(waitPromises)
+  assert.ok(networkCount > callsBefore, 'background revalidation fetched /')
+
+  // Background 401 purges NAV_CACHE and notifies open clients to reload to pairing wall
+  authOk = false
+  let warmDone
+  sw.listeners.message({ data: { type: 'dsh-warm-shell' }, waitUntil: (p) => { warmDone = p } })
+  await warmDone
+  assert.strictEqual(await navCache.match('/__dsh_app_shell__'), undefined, 'NAV_CACHE purged on 401')
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(sw.clientMessages)), [{ type: 'dsh-pwa-auth-lost' }], 'auth-lost message broadcast')
 })

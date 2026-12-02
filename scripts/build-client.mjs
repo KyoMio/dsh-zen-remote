@@ -1,6 +1,9 @@
 import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, posix } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
+
+const jsPrinter = ts.createPrinter({ removeComments: true })
 
 const root = dirname(fileURLToPath(new URL('../package.json', import.meta.url)))
 const buildDir = join(root, '.client-build')
@@ -26,10 +29,13 @@ async function collectSources(dir, { rel = '' } = {}) {
         sources.set(k, v)
       }
     } else if (entry.isFile() && entry.name.endsWith('.js')) {
-      sources.set(
-        relPath,
-        (await readFile(abs, 'utf8')).replace(/\n?\/\/# sourceMappingURL=.*$/u, ''),
-      )
+      let body = (await readFile(abs, 'utf8')).replace(/\n?\/\/# sourceMappingURL=.*$/u, '')
+      const sf = ts.createSourceFile(relPath, body, ts.ScriptTarget.ES2022, false, ts.ScriptKind.JS)
+      body = jsPrinter.printFile(sf)
+      if (entry.name.endsWith('.css.js') || entry.name === 'wizard-css.js') {
+        body = body.replace(/\/\*[\s\S]*?\*\//g, '')
+      }
+      sources.set(relPath, body)
     }
   }
   return sources

@@ -71,11 +71,13 @@
 
 ---
 
-## ⚡ 冷启动：先画壳，再加载
+## ⚡ 冷启动：品牌启动屏、0-RTT 壳缓存与传输压缩
 
-DSH 的网页外壳是一个空的 `<div id="root">`，要等应用与插件 JS（约 1.7 MB 壳 + 约 12 MB 插件图，gzip 后约 5 MB）下载执行完才有内容；手机经反代冷启动时，这段时间就是一片空白。现在网关把此刻本该出现的手机主屏骨架——顶栏、两张会话卡、右下角的新建按钮——直接内联进第一帧 HTML，并在 DSH 第一次往 `#root` 渲染（通常是它自己的启动页）时同步摘掉。没有额外请求、不读任何会话数据、不挡触摸；显式「桌面」设备不注入，≥1024px 由 CSS 隐藏，桌面保持逐像素不变。
+DSH 的网页外壳是一个空的 `<div id="root">`，冷启动需等 HTML、壳资源及应用/插件 JS 下载执行完毕才渲染界面。本插件从三层压缩冷启动等待与白屏空档：
 
-首访之后，重复打开不再重新下载构建产物：DSH 的静态服务器对 `/assets/` 不发缓存头，网关给哈希形状（8+ 位且含数字或大小写混合）且响应不是 HTML 的文件补上 `Cache-Control: immutable`；service worker v4 也只对同一判定的内容寻址 URL（以及带 `?rev=<hex 构建修订>` 的插件批次）缓存优先，并且不会把登录页/错误页这类 HTML 响应存成资源（响应类型必须与 URL 声明的资源类型一致）。哈希随内容变，URL 就随版本变，不会出现「新 DOM 配旧 CSS」。首次访问仍要下载完整 JS（这一层只能由 DSH 上游解决），但用户从第一帧起看到的就是成型的界面，而不是白屏。
+- **品牌启动屏与实时进度（`#dsh-zen-boot`）**：网关将自适应明暗主题的品牌启动屏（内联徽标、进度条与由 `PerformanceObserver` 驱动的模块/工作区阶段提示，`z-index: 2147483010`）直接写进首帧 HTML，并在 `#root` 出现实界面之前跳过 DSH 自身的 `[data-dsh-boot]` 占位节点持续覆盖，避免从首帧到首屏之间出现二次白屏（保留 30 秒超时自动淡出兜底）；显式 `desktop` 设备不注入，≥1024px 由 CSS 隐藏。
+- **网关 Gzip 压缩与客户端瘦身**：网关对 HTML 与 `/pwa/*.{js,css,html,svg,json}` 文本资源在客户端支持 `Accept-Encoding: gzip` 且体积 ≥1024 字节时自动压缩输出并带 `Vary: Accept-Encoding`；构建期同步剥离 `lib/client.js` 中的 TS 与 CSS 注释（保留声明文件 `lib/types/` 注释）。
+- **Service Worker 0-RTT 壳缓存与预热（`NAV_CACHE` + `SHELL_CACHE` + `RUNTIME_CACHE`）**：首访落地 `/` 后，网关侧写入的引导脚本触发 `{ type: 'dsh-warm-shell' }` 异步缓存剥离 `?handoff=` 且将 `<base href="./">` 归一化为 `<base href="/">` 的 app shell（`NAV_CACHE`），并后台预热 `<head>` 声明的不可变 `/assets/*`、`/plugins/??*rev=*` 批次与 `/pwa/{app.css,touch-gestures.js,direct-client.js}`（`SHELL_CACHE` SWR）；二次从桌面图标冷启动 `/lan-gate/pwa-handoff` 或 `/` 时由 Service Worker 零网络等待直接返回缓存壳，同时在后台携带 `Accept: text/html` 静默校验 `/`（遇 `401/403` 或认证页立即清空 `NAV_CACHE` 并广播 `dsh-pwa-auth-lost` 退回配对墙）。
 
 ## 🚀 快速开始
 
