@@ -24,23 +24,39 @@ export function installPhoneChrome(ctx: ClientContext): void {
     const originalViewport = viewport?.content ?? ''
     const themeMeta = document.createElement('meta')
     themeMeta.name = 'theme-color'
+    let ownsThemeMeta = false
+    const statusBarCap = document.createElement('div')
+    statusBarCap.setAttribute('data-mobile-nav', 'status-bar-cap')
+    statusBarCap.setAttribute('aria-hidden', 'true')
     const bodyBg = (): string => getComputedStyle(document.body).backgroundColor
 
     const sync = (): void => {
       if (viewport !== null) viewport.content = 'width=device-width, initial-scale=1, viewport-fit=cover'
-      themeMeta.content = bodyBg()
-      if (themeMeta.parentElement === null) document.head.appendChild(themeMeta)
+      if (!ownsThemeMeta && document.head.querySelector('meta[name="theme-color"]') === null) {
+        themeMeta.content = bodyBg()
+        document.head.appendChild(themeMeta)
+        ownsThemeMeta = true
+      } else if (ownsThemeMeta) {
+        themeMeta.content = bodyBg()
+      }
+      if (statusBarCap.parentElement === null && document.body !== null) {
+        document.body.appendChild(statusBarCap)
+      }
     }
     const restore = (): void => {
       if (viewport !== null) viewport.content = originalViewport
-      themeMeta.remove()
+      if (ownsThemeMeta) {
+        themeMeta.remove()
+        ownsThemeMeta = false
+      }
+      statusBarCap.remove()
     }
     const onGestureStart = (event: Event) => event.preventDefault()
     if (narrow.matches) sync()
     const onChange = (event: MediaQueryListEvent) => (event.matches ? sync() : restore())
     narrow.addEventListener('change', onChange)
     const observer = new MutationObserver(() => {
-      if (narrow.matches) themeMeta.content = bodyBg()
+      if (narrow.matches && ownsThemeMeta) themeMeta.content = bodyBg()
     })
     observer.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] })
     document.addEventListener('gesturestart', onGestureStart)
@@ -51,6 +67,15 @@ export function installPhoneChrome(ctx: ClientContext): void {
       restore()
     }
   }, 'dsh-mobile-nav: status bar theme + viewport + zoom guard')
+}
+
+export function isEditableFocusTarget(target: EventTarget | null): boolean {
+  if (target === null || typeof target !== 'object') return false
+  if (typeof HTMLElement !== 'undefined' && !(target instanceof HTMLElement)) return false
+  const el = target as Element
+  if (typeof el.matches !== 'function' || typeof el.closest !== 'function') return false
+  if (el.matches('textarea, input, select')) return true
+  return el.closest('[data-composer-input], [contenteditable]:not([contenteditable="false"])') !== null
 }
 
 /**
@@ -169,8 +194,7 @@ export function installViewportHeal(ctx: ClientContext): void {
        specified anywhere, and a heal that runs too early is a silent no-op. */
     const timers: number[] = []
     const onFocusOut = (event: FocusEvent): void => {
-      if (!(event.target instanceof HTMLElement)) return
-      if (event.target.matches('textarea, input') !== true) return
+      if (!isEditableFocusTarget(event.target)) return
       timers.push(window.setTimeout(() => heal('blur'), 300), window.setTimeout(() => heal('blur'), 900))
     }
 

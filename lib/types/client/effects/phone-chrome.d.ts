@@ -17,6 +17,7 @@ import type { ClientContext } from '../compat/types.ts';
  *   touch-action: manipulation (which keeps pan and pinch zoom).
  */
 export declare function installPhoneChrome(ctx: ClientContext): void;
+export declare function isEditableFocusTarget(target: EventTarget | null): boolean;
 /**
  * Does the layout viewport sit shorter than the screen by at least the top
  * inset env() still claims? (S1.2 predicate, wired in S1.3.)

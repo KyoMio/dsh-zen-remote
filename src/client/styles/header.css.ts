@@ -39,6 +39,7 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
 [data-mobile-nav="header-activity"],
 [data-mobile-nav="header-info"],
 [data-mobile-nav="header-workbench"],
+[data-mobile-nav="status-bar-cap"],
 /* The workbench close pill's default-hidden used to live in compat.css.ts —
    but EVERYTHING in layout/compat/misc sits inside one shared
    (max-width: 1023px) block (opened at the top of layout, closed at the end
@@ -54,6 +55,20 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
 @media (max-width: 767px) {
   :root {
     --dsh-frame-overlay-top: calc(var(--mnav-sat) + 12px);
+  }
+
+  /* Solid top status-bar backing for standalone web apps so WebKit edge
+     sampling sees an opaque page-background strip above the scrolled content. */
+  [data-mobile-nav="status-bar-cap"] {
+    display: block;
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: var(--mnav-sat);
+    background: var(--dsw-alias-bg-base, #ffffff);
+    pointer-events: none;
+    z-index: 25;
   }
 
   /* The Files action targeted the dsh-web-ui-all (aionui) explorer sheet —
@@ -90,6 +105,7 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
     z-index: 2;
     padding: 0 8px 28px !important;
     border-bottom: none !important;
+    background: var(--dsw-alias-bg-base, #ffffff);
   }
   /* No header bottom line — fade instead (real-device round 2, 2026-08-17).
      The official header in rc.2 drew its border as a \`::after\` 1px bar; in

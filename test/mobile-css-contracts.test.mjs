@@ -5,6 +5,7 @@ import test from 'node:test'
 import { BASE_CSS } from '../src/client/styles/base.css.ts'
 import { COMPAT_CSS } from '../src/client/styles/compat.css.ts'
 import { CONTENT_CSS } from '../src/client/styles/content.css.ts'
+import { HEADER_CSS } from '../src/client/styles/header.css.ts'
 import { INFO_CSS } from '../src/client/styles/info.css.ts'
 import { LAYOUT_CSS } from '../src/client/styles/layout.css.ts'
 import { MISC_CSS } from '../src/client/styles/misc.css.ts'
@@ -29,6 +30,25 @@ test('tablet safe-area: >=1024px standalone rule and ungated :root variables', (
   const rootVars = /:root\s*\{[^}]*--mnav-sat:\s*env\(safe-area-inset-top,\s*0px\)[^}]*--mnav-sab:\s*env\(safe-area-inset-bottom,\s*0px\)[^}]*\}/.exec(BASE_CSS)
   assert.ok(rootVars, '--mnav-sat/--mnav-sab must stay defined on :root in BASE_CSS')
   assert.ok(!/@media[^{]*\{[^@]*:root\s*\{[^}]*--mnav-sat/.test(BASE_CSS))
+})
+
+test('iOS status-bar cap defaults hidden outside <768px and renders opaque fixed backing on phone', () => {
+  const phoneStart = HEADER_CSS.indexOf('@media (max-width: 767px)')
+  assert.ok(phoneStart > 0)
+  const globalPrefix = HEADER_CSS.slice(0, phoneStart)
+  const phoneBlock = HEADER_CSS.slice(phoneStart)
+
+  assert.match(globalPrefix, /\[data-mobile-nav="status-bar-cap"\][\s\S]*?\{\s*display:\s*none;\s*\}/)
+  const capRule = ruleBody(phoneBlock, '[data-mobile-nav="status-bar-cap"]', 'HEADER_CSS phone')
+  assert.match(capRule, /display:\s*block;/)
+  assert.match(capRule, /position:\s*fixed;/)
+  assert.match(capRule, /top:\s*0;/)
+  assert.match(capRule, /height:\s*var\(--mnav-sat\);/)
+  assert.match(capRule, /background:\s*var\(--dsw-alias-bg-base,\s*#ffffff\);/)
+  assert.match(capRule, /pointer-events:\s*none;/)
+
+  const headerRule = ruleBody(phoneBlock, '[data-phase] header', 'HEADER_CSS phone header')
+  assert.match(headerRule, /background:\s*var\(--dsw-alias-bg-base,\s*#ffffff\);/)
 })
 
 test('info-sheet stacking promotion and UI-1 turn-tail clock + info-card stat keys', () => {

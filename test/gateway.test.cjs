@@ -145,8 +145,10 @@ test('gateway: starts and reports pwa:true', async () => {
 test('gateway: serves PWA assets (/pwa/manifest.json, /pwa/sw.js)', async () => {
   const manifest = await request(SHARED_PORT, { path: '/pwa/manifest.json' })
   assert.strictEqual(manifest.status, 200)
-  assert.strictEqual(JSON.parse(manifest.body).display, 'standalone')
-  assert.strictEqual(JSON.parse(manifest.body).background_color, '#f9fafb')
+  const manifestJson = JSON.parse(manifest.body)
+  assert.strictEqual(manifestJson.display, 'standalone')
+  assert.strictEqual(manifestJson.background_color, '#ffffff')
+  assert.strictEqual(manifestJson.theme_color, '#ffffff')
 
   const sw = await request(SHARED_PORT, { path: '/pwa/sw.js' })
   assert.strictEqual(sw.status, 200)
@@ -177,6 +179,30 @@ test('gateway: strips an upstream-supplied manifest link so the gateway\'s own /
   assert.strictEqual(links.length, 1, 'exactly one manifest link survives')
   assert.ok(links[0].includes('/pwa/manifest.json'), 'the surviving link is the gateway\'s own')
   assert.ok(!page.body.includes('/manifest.webmanifest'), 'the shadowed upstream manifest link is gone')
+})
+
+test('gateway: strips upstream apple/mobile PWA meta and touch-icon links and avoids black-translucent', async () => {
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    res.end([
+      '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">',
+      '<meta name="apple-mobile-web-app-capable" content="yes">',
+      '<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">',
+      '<meta name="apple-mobile-web-app-title" content="DSH">',
+      '<meta name="mobile-web-app-capable" content="yes">',
+      '<link rel="apple-touch-icon" href="/apple-touch-icon.png" />',
+      '</head><body>ok</body></html>',
+    ].join(''))
+  }
+  const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html' } })
+  assert.strictEqual(page.status, 200)
+  assert.ok(!/apple-mobile-web-app-status-bar-style/i.test(page.body), 'strips apple status-bar-style meta')
+  assert.ok(!/black-translucent/i.test(page.body), 'never emits black-translucent')
+  assert.ok(!/apple-mobile-web-app-capable/i.test(page.body), 'strips deprecated apple-mobile-web-app-capable meta')
+  assert.ok(!/href="\/apple-touch-icon\.png"/i.test(page.body), 'strips duplicate upstream apple-touch-icon')
+  assert.ok(page.body.includes('<meta name="mobile-web-app-capable" content="yes">'))
+  assert.ok(page.body.includes('<meta name="apple-mobile-web-app-title" content="Zen Remote">'))
+  assert.ok(page.body.includes('<link rel="apple-touch-icon" href="/pwa/icons/icon-192.png">'))
 })
 
 test('gateway: injects manifest link, PWA bootstrap & app.css into HTML (local)', async () => {

@@ -171,12 +171,12 @@ PWA，再进来就是冷启动。插件自己的边缘手势也触发不了—�
 
 这套补偿原本止步于 1023px 断点，但网关对一切非 desktop 设备都注入 `viewport-fit=cover`，于是**宽幅平板的独立 PWA（≥1024px：iPad 横屏、12.9/13 吋 iPad 竖屏恰好 1024、安卓平板）**会画进状态栏下方而无人买单——顶部控件被系统区压住、难以点按。现由 `misc.css.ts` 一条 `(min-width: 1024px) and (display-mode: standalone)` 双门控的规则补偿：锚点是官方 AppFrame（`[data-shell-overlay]` 的直接父层，与 `findFrame()` 同源），`border-box` + 上下两个变量。桌面浏览器（display-mode 不匹配）、桌面 App（整个样式表被 `dshDesktop` 门挡掉、也拿不到 cover）与一切 `env()` 为 0 的环境构造性 no-op，≥1024px 桌面逐像素不变的硬约束不受影响；规则由 `scripts/check-tablet-safe-area.mjs` 钉住。
 
-在这套变量之上，iOS 26.x 的 Safari/PWA 上出现了一个已知系统缺陷：独立（加到主屏）PWA 第一次弹出软键盘后，布局视口会永久性地比屏幕矮一截（`innerHeight`/`visualViewport.height`/`100dvh` 一起变小），直到整个 app 被彻底退出重开。这不是本插件的 bug，社区已有记录（[参考文章](https://dev.to/cederhook/fixing-the-ios-standalone-pwa-keyboard-bug-that-shrinks-your-viewport-for-good-63d)），本插件只做了两层缓解，不是根治：
+在 iOS 26/27 独立（加到主屏）PWA 上，旧版 `<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">` 会触发系统级顶部渐隐/模糊与底部 `~59px` 视口缩水（`innerHeight` / `visualViewport.height` / `100dvh` 一起变矮）。网关 HTML 注入已移除 `black-translucent` 与冗余 Apple/theme-color 元标签、改按 W3C `manifest.json` 的 `display: standalone` 驱动全屏；手机端还挂了固定不透明的状态栏背衬（`[data-mobile-nav="status-bar-cap"]`）与头部实色背景（`[data-phase] header`），供 WebKit 顶部采样。针对真机上可能仍出现的视口缩水，本插件同时保留两层缓解：
 
 1. **视口下沉检测**——检测到系统在底部裁掉一截可视区域时，把底部安全区补偿归零，避免在已经空白的系统条上再叠一层空白；
-2. **主动摘窗重排**——在输入框失焦、冷启动 1 秒/3 秒、切回前台后各触发一次「强制页面重排」，逼 WebKit 重新测量视口；能不能真正治好缩水，取决于具体机型和 iOS 版本，失败几次后会自动停手不再重试。
+2. **主动摘窗重排**——在输入框（含 Lexical `[data-composer-input]` / `[contenteditable]` 与原生控件）失焦、冷启动 1 秒/3 秒、切回前台后各触发一次强制页面重排，逼 WebKit 重新测量视口；失败几次后会自动停手不再重试。
 
-苹果修好这个系统级问题之前，两层缓解只能减少影响面，不能保证每次都完全复原。
+另注：从旧版更新的 iPhone 主屏快捷方式会缓存安装时的状态栏元数据，需要从主屏幕删掉旧图标后在 Safari 重新「添加到主屏幕」才能清除旧的 `black-translucent` 快照；而会话页 `对话` 标签下方 `20px` 的 `header::after` 渐隐条是有意跨平台保留的内容淡入效果。
 
 ## 断点策略
 

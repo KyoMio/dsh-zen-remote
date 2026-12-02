@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { isViewportSunkBelowStatusBar as sunk } from '../src/client/effects/phone-chrome.ts'
+import { isEditableFocusTarget, isViewportSunkBelowStatusBar as sunk } from '../src/client/effects/phone-chrome.ts'
 import { composerLift, estimatedLift, keyboardLift as lift, safetyPad } from '../src/client/effects/keyboard-avoid.ts'
 import { KEYBOARD_DEFAULTS, parseClientConfig } from '../src/client/client-config.ts'
 import { COMPOSER_CSS } from '../src/client/styles/composer.css.ts'
@@ -17,6 +17,24 @@ test('isViewportSunkBelowStatusBar: standalone iOS sunk viewport vs Safari, blac
   assert.equal(sunk({ standalone: true, screenHeight: 2400, innerHeight: 2316, envTop: 0 }), false)
   assert.equal(sunk({ standalone: true, screenHeight: 800, innerHeight: 800, envTop: 0 }), false)
   assert.equal(sunk({ standalone: true, screenHeight: 852, innerHeight: 832, envTop: 59 }), false)
+})
+
+test('isEditableFocusTarget matches native inputs, data-composer-input, and contenteditable descendants', () => {
+  const makeEl = ({ matchSet = [], ancestors = [] } = {}) => ({
+    matches: (selector) => selector.split(',').map((s) => s.trim()).some((s) => matchSet.includes(s)),
+    closest: (selector) => {
+      const tokens = selector.split(',').map((s) => s.trim())
+      return ancestors.some((a) => tokens.includes(a)) ? {} : null
+    },
+  })
+
+  assert.equal(isEditableFocusTarget(makeEl({ matchSet: ['textarea'] })), true)
+  assert.equal(isEditableFocusTarget(makeEl({ matchSet: ['input'] })), true)
+  assert.equal(isEditableFocusTarget(makeEl({ ancestors: ['[data-composer-input]'] })), true)
+  assert.equal(isEditableFocusTarget(makeEl({ ancestors: ['[contenteditable]:not([contenteditable="false"])'] })), true)
+  assert.equal(isEditableFocusTarget(makeEl({ matchSet: ['[contenteditable="false"]'] })), false)
+  assert.equal(isEditableFocusTarget(makeEl({ matchSet: ['div'] })), false)
+  assert.equal(isEditableFocusTarget(null), false)
 })
 
 test('keyboard-avoid geometry, safetyPad, composerLift, CSS _root transform target, and clamped config', () => {

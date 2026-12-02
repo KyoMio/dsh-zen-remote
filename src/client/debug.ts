@@ -148,6 +148,7 @@ export function installDebugBadge(ctx: ClientContext): void {
     badge.addEventListener('click', onBadgeTap)
 
     const PLUGIN_STYLE_SELECTOR = 'style[data-plugin*="zen-remote"], style[data-plugin*="mobile"], style[data-plugin-css*="mobile"]'
+    const COMPOSER_INPUT = '[data-phase] :is(textarea, [data-composer-input])'
     const read = (): string => {
       const q = (sel: string) => !!document.querySelector(sel)
       const vis = (sel: string) => {
@@ -164,7 +165,7 @@ export function installDebugBadge(ctx: ClientContext): void {
         `css ${q(PLUGIN_STYLE_SELECTOR)}  frame ${!!frame}`,
         `previewCol ${vis('[data-aionui-preview-col]')}  explorerCol ${vis('[data-aionui-explorer-col]')}`,
         `previewOpen ${frame?.hasAttribute('data-aionui-preview-open') ?? '?'}  explorerOpen ${frame?.hasAttribute('data-aionui-explorer-open') ?? '?'}  previewFull ${frame?.hasAttribute('data-mobile-preview-full') ?? '?'}`,
-        `header ${vis('[data-phase] header')} h${Math.round(document.querySelector('[data-phase] header')?.getBoundingClientRect().height ?? 0)}  composer ${q('textarea')}`,
+        `header ${vis('[data-phase] header')} h${Math.round(document.querySelector('[data-phase] header')?.getBoundingClientRect().height ?? 0)}  composer ${q(COMPOSER_INPUT)}`,
         `sat ${getComputedStyle(document.documentElement).getPropertyValue('--mnav-sat').trim() || '?'}  sab ${getComputedStyle(document.documentElement).getPropertyValue('--mnav-sab').trim() || '?'}`,
         (() => {
           /* Bottom-gap forensics: real env values + who ends where. */
@@ -212,9 +213,10 @@ export function installDebugBadge(ctx: ClientContext): void {
                is the receipt — the inline value it wrote, or (env) when the
                normal compensation is in force. */
             `sunk? ${document.documentElement.dataset.mnavSunk ?? 'n/a'} standalone ${matchMedia('(display-mode: standalone)').matches} sabOvr ${document.documentElement.style.getPropertyValue('--mnav-sab') || '(env)'}`,
+            `statusBarMeta ${document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')?.getAttribute('content') ?? 'none'} themeMetas ${(document.head ?? document).querySelectorAll('meta[name="theme-color"]').length}`,
             `frameTop ${topOf('[data-mobile-nav="frame"]')} padTop ${framePadTop} headerTop ${topOf('[data-phase] header')} homeTopY ${topOf('[data-mobile-nav="home-top"]')}`,
-            `botFrame ${bottomOf('[data-mobile-nav="frame"]')} composer ${bottomOf('[data-phase] textarea')}`,
-            `taB ${pair('[data-phase] textarea')} cardB ${pair('[data-slot="conversation.composer.bar"] [class$="_card"]')}`,
+            `botFrame ${bottomOf('[data-mobile-nav="frame"]')} composer ${bottomOf(COMPOSER_INPUT)}`,
+            `taB ${pair(COMPOSER_INPUT)} cardB ${pair('[data-slot="conversation.composer.bar"] [class$="_card"]')}`,
             `barB ${pair('[data-slot="conversation.composer.bar"] > [class$="_root"]')} seatB ${pair('[class$="_composerSeat"]')} scrollB ${pair('[class$="_scrollBody"]')}`,
             `sabPad ${barRoot === null ? '—' : getComputedStyle(barRoot).paddingBottom}`,
             `botList ${bottomOf('[data-mobile-nav="home-list"]')} fab ${bottomOf('[data-mobile-nav="home-fab"]')}`,
