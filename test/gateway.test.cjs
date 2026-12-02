@@ -492,6 +492,8 @@ test('gateway: injected inline scripts have balanced braces (quoting bug guard)'
     assert.doesNotThrow(() => new vm.Script(s), 'inline script compiles: ' + s.slice(0, 40))
   }
   assert.ok(page.body.includes('randomUUID'), 'uuid polyfill present')
+  assert.ok(page.body.includes('consumeSessionListPrefetch'), 'session list prefetch wired into inject.js')
+  assert.ok(page.body.includes('dsh-mobile-nav.session-list'), 'auth-lost handler clears cached session list')
 })
 
 function deviceAttr(html) {

@@ -627,7 +627,7 @@ test('MobileHome: inline Zen badge resolution, cached harvested chips hydration,
     const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
     const patched = bundle.replace(
       '__modules["client/index.js"](__localRequire, module, module.exports);',
-      'return { home: __localRequire("./client/MobileHome.js"), chips: __localRequire("./client/MobileHomeChips.js"), nav: __localRequire("./client/nav-store.js") };',
+      'return { home: __localRequire("./client/MobileHome.js"), chips: __localRequire("./client/MobileHomeChips.js"), nav: __localRequire("./client/nav-store.js"), cache: __localRequire("./client/session-list-cache.js") };',
     )
     let mods
     new Function('window', patched)({
@@ -669,10 +669,98 @@ test('MobileHome: inline Zen badge resolution, cached harvested chips hydration,
     mods.nav.writeSavedWorkspace('all')
     assert.equal(mods.nav.readSavedWorkspace(), 'all')
     assert.equal(mods.nav.readSavedWorkspaceTitle(), undefined)
+
+    // 4. SWR session-list cache persists up to MAX_CACHED_SESSION_ROWS and filters by workspace
+    const oversized = Array.from({ length: 95 }, (_, idx) => ({
+      id: `s-${idx}`,
+      displayTitle: `Session ${idx}`,
+      updatedAt: 1000 + idx,
+      workspaceIds: idx % 2 === 0 ? ['ws-even'] : ['ws-odd'],
+      ...(idx === 0 ? { dot: 'done', statusText: 'Done' } : {}),
+    }))
+    mods.cache.writeCachedSessionRows(oversized)
+    const cachedSessions = mods.cache.readCachedSessionRows()
+    assert.equal(cachedSessions.length, mods.cache.MAX_CACHED_SESSION_ROWS)
+    assert.equal(cachedSessions[0].dot, 'done')
+    assert.equal(cachedSessions[0].statusText, 'Done')
+    assert.equal(mods.cache.filterCachedSessionRows(cachedSessions, 'ws-even').length, 40)
+    mockStorage.setItem(mods.cache.SESSION_LIST_CACHE_KEY, JSON.stringify([
+      { id: 'ok', displayTitle: 'Valid', updatedAt: 123, workspaceIds: ['ws-1', 99] },
+      { id: '', displayTitle: 'Bad id', updatedAt: 1, workspaceIds: [] },
+      { bad: true },
+    ]))
+    const sanitized = mods.cache.readCachedSessionRows()
+    assert.equal(sanitized.length, 1)
+    assert.deepEqual(sanitized[0].workspaceIds, ['ws-1'])
   } finally {
     if (origLs === undefined) delete globalThis.localStorage
     else Object.defineProperty(globalThis, 'localStorage', { value: origLs, configurable: true })
   }
+})
+
+test('inject.js: speculative t=0 /api/session/list prefetch rewrites rpcId once and bypasses filtered requests', async () => {
+  const vm = await import('node:vm')
+  const injectSrc = readFileSync(join(ROOT, 'pwa', 'inject.js'), 'utf8')
+  const networkCalls = []
+  let nextRespOk = true
+  const fakeFetch = async (url, init) => {
+    networkCalls.push({ url, method: init?.method, body: init?.body })
+    if (!nextRespOk) return new Response('nope', { status: 500 })
+    return new Response(JSON.stringify({
+      type: 'server-response',
+      rpcId: 'dsh-boot-prefetch-session-list',
+      result: { ok: true, value: { items: [{ sessionId: 's-1' }] } },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+  }
+  const win = {
+    location: { origin: 'https://d.example', pathname: '/' },
+    fetch: fakeFetch,
+    Response,
+    URL,
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    Notification: { permission: 'default' },
+    navigator: { language: 'zh-CN' },
+    document: {
+      readyState: 'loading',
+      documentElement: { getAttribute: () => null },
+      head: { appendChild() {} },
+      createElement: () => ({}),
+      addEventListener() {},
+      getElementById: () => null,
+    },
+    addEventListener() {},
+    __DSH_PWA__: { lang: 'zh' },
+  }
+  const sandbox = { window: win, document: win.document, navigator: win.navigator, localStorage: win.localStorage, Response, URL, Date, Math, Object, JSON, Promise, setTimeout, clearTimeout, console }
+  vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+
+  assert.equal(networkCalls.length, 1, 'boot immediately dispatches speculative POST /api/session/list')
+  assert.equal(networkCalls[0].url, '/api/session/list')
+
+  // Filtered request must not consume the prefetch
+  const filteredRes = await win.fetch('/api/session/list', {
+    method: 'POST',
+    body: JSON.stringify({ type: 'client-request', rpcId: 'r-filtered', method: 'session/list', payload: { args: { _request: { limit: 5 } } } }),
+  })
+  assert.equal(networkCalls.length, 2, 'filtered query bypasses prefetch and hits network')
+  assert.equal((await filteredRes.json()).rpcId, 'dsh-boot-prefetch-session-list')
+
+  // Unfiltered startup query consumes prefetch once and rewrites rpcId
+  const fastRes = await win.fetch('/api/session/list', {
+    method: 'POST',
+    body: JSON.stringify({ type: 'client-request', rpcId: 'dsh-real-rpc-99', method: 'session/list', payload: { args: { _request: {} } } }),
+  })
+  assert.equal(networkCalls.length, 2, 'consumed prefetched response without a new network call')
+  const fastJson = await fastRes.json()
+  assert.equal(fastJson.rpcId, 'dsh-real-rpc-99')
+  assert.equal(fastJson.result.value.items[0].sessionId, 's-1')
+
+  // Subsequent refresh after consumption goes to network normally
+  await win.fetch('/api/session/list', {
+    method: 'POST',
+    body: JSON.stringify({ type: 'client-request', rpcId: 'dsh-real-rpc-100', method: 'session/list', payload: { args: { _request: {} } } }),
+  })
+  assert.equal(networkCalls.length, 3, 'second unfiltered request hits network after prefetch is consumed')
 })
 
 

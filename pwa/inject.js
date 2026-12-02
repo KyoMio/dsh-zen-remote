@@ -48,6 +48,12 @@
       }
       navigator.serviceWorker.addEventListener('message', function (ev) {
         if (ev && ev.data && ev.data.type === 'dsh-pwa-auth-lost') {
+          try {
+            localStorage.removeItem('dsh-mobile-nav.session-list')
+            localStorage.removeItem('dsh-mobile-nav.harvested-chips')
+            localStorage.removeItem('dsh-mobile-nav.workspace')
+            localStorage.removeItem('dsh-mobile-nav.workspace-title')
+          } catch (e) {}
           location.replace('/')
         }
       })
@@ -92,6 +98,74 @@
     d.src = '/pwa/direct-client.js'
     d.async = true
     document.head.appendChild(d)
+  }
+
+  if (isNonDesktop && typeof window.fetch === 'function' && typeof window.Response === 'function') {
+    var origFetch = window.fetch.bind(window)
+    var prefetchPromise = origFetch('/api/session/list', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'client-request',
+        rpcId: 'dsh-boot-prefetch-session-list',
+        method: 'session/list',
+        payload: { args: { _request: {} } }
+      })
+    }).then(function (res) {
+      if (!res || !res.ok) return null
+      var ct = res.headers ? String(res.headers.get('content-type') || '').toLowerCase() : ''
+      if (ct.indexOf('application/json') === -1) return null
+      return res.json()
+    }).then(function (data) {
+      return data && data.type === 'server-response' && data.result && data.result.ok ? data : null
+    }).catch(function () {
+      return null
+    })
+    var sessionListPrefetch = { expiresAt: Date.now() + 15000, promise: prefetchPromise }
+
+    function consumeSessionListPrefetch(input, init) {
+      if (!sessionListPrefetch) return null
+      if (Date.now() > sessionListPrefetch.expiresAt) {
+        sessionListPrefetch = null
+        return null
+      }
+      var u = typeof input === 'string' ? input : (input && input.url ? input.url : '')
+      var parsed
+      try { parsed = new URL(u, window.location.origin) } catch (e) { return null }
+      if (parsed.origin !== window.location.origin || parsed.pathname !== '/api/session/list') return null
+      var method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase()
+      if (method !== 'POST') return null
+      var rawBody = init && typeof init.body === 'string' ? init.body : ''
+      if (!rawBody) return null
+      var reqBody
+      try { reqBody = JSON.parse(rawBody) } catch (e) { return null }
+      if (!reqBody || reqBody.type !== 'client-request' || reqBody.method !== 'session/list' || typeof reqBody.rpcId !== 'string') {
+        return null
+      }
+      var args = reqBody.payload && reqBody.payload.args
+      if (!args || !args._request || typeof args._request !== 'object' || Object.keys(args._request).length !== 0) {
+        return null
+      }
+      var entry = sessionListPrefetch
+      sessionListPrefetch = null
+      return entry.promise.then(function (data) {
+        if (data) {
+          return new Response(JSON.stringify(Object.assign({}, data, { rpcId: reqBody.rpcId })), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          })
+        }
+        return origFetch(input, init)
+      })
+    }
+
+    window.__DSH_PWA__.consumeSessionListPrefetch = consumeSessionListPrefetch
+    window.fetch = function (input, init) {
+      var prefetched = consumeSessionListPrefetch(input, init)
+      if (prefetched) return prefetched
+      return origFetch(input, init)
+    }
   }
 
   window.__DSH_PWA__.subscribe = function subscribe() {

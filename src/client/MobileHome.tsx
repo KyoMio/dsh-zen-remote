@@ -24,6 +24,13 @@ import { decideNewSessionAction } from '../client-data/new-session.ts'
 import { hiddenRemoteWorkspaceIds } from '../client-data/remote-workspace-visibility.ts'
 import { CLIENT_CONFIG_CHANGED_EVENT, clientConfig } from './client-config.ts'
 import { MobileHomeChips, MobileHomeChipsSheetBody } from './MobileHomeChips.tsx'
+import {
+  filterCachedSessionRows,
+  MAX_CACHED_SESSION_ROWS,
+  readCachedSessionRows,
+  writeCachedSessionRows,
+} from './session-list-cache.ts'
+import type { CachedSessionRow } from './session-list-cache.ts'
 
 export type MobileHomeProps =
   & PropsRuntime<'shell.overlay'>
@@ -348,9 +355,8 @@ export function MobileHome({
     [workspaces.items, hiddenFilterWorkspaceIds, selected],
   )
 
-  const rows = useMemo(() => {
+  const allVisibleRows = useMemo(() => {
     const archived = new Set(workspaces.archivedSessionIds)
-    const scope = selectedWorkspace === undefined ? null : new Set(selectedWorkspace.sessionIds)
     return sessions.ids
       .flatMap((id) => {
         const row = sessions.byId[id]
@@ -363,7 +369,6 @@ export function MobileHome({
       // (issue #9: forked branches were invisible on the phone).
       .filter((row) => !row.blank && row.origin !== 'subagent')
       .filter((row) => !archived.has(row.id))
-      .filter((row) => scope === null || scope.has(row.id))
       // A session that never completed a single turn is not established yet —
       // creating one from the FAB and backing out leaves these behind, and
       // they pile up as basename-titled rows (user report, 2026-08-25). The
@@ -379,7 +384,99 @@ export function MobileHome({
         return stats?.turns === undefined || stats.turns > 0
       })
       .sort((a, b) => b.updatedAt - a.updatedAt)
-  }, [sessions.ids, sessions.byId, current, workspaces.archivedSessionIds, selectedWorkspace])
+  }, [sessions.ids, sessions.byId, current, workspaces.archivedSessionIds])
+
+  const rows = useMemo(() => {
+    if (selectedWorkspace === undefined) return allVisibleRows
+    const scope = new Set(selectedWorkspace.sessionIds)
+    return allVisibleRows.filter((row) => scope.has(row.id))
+  }, [allVisibleRows, selectedWorkspace])
+
+  const cachedAll = useMemo(() => readCachedSessionRows(), [])
+  const [cacheExpired, setCacheExpired] = useState(false)
+  const liveSessionsReady = sessions.ids.length > 0
+  const liveWorkspaceScopeReady = selected === 'all' || workspaces.items.length > 0
+  const useCached = !cacheExpired && (!liveSessionsReady || !liveWorkspaceScopeReady) && cachedAll.length > 0
+
+  useEffect(() => {
+    if (liveSessionsReady || cachedAll.length === 0 || cacheExpired) return
+    const timer = setTimeout(() => setCacheExpired(true), 5000)
+    ;(timer as { unref?: () => void }).unref?.()
+    return () => clearTimeout(timer)
+  }, [liveSessionsReady, cachedAll.length, cacheExpired])
+
+  const lastCacheDigestRef = useRef<string>('')
+  useEffect(() => {
+    if (!liveSessionsReady) return
+    if (selected !== 'all' && !workspacesLoaded) return
+    const wsBySession = new Map<SessionId, string[]>()
+    for (const ws of workspaces.items) {
+      for (const sid of ws.sessionIds) {
+        const list = wsBySession.get(sid)
+        if (list !== undefined) list.push(ws.workspaceId)
+        else wsBySession.set(sid, [ws.workspaceId])
+      }
+    }
+    const snapshot: CachedSessionRow[] = []
+    for (const row of allVisibleRows.slice(0, MAX_CACHED_SESSION_ROWS)) {
+      const dot = dotState(row, pending.has(row.id))
+      const status = statusLine(row, dot, t)
+      const entry: CachedSessionRow = {
+        id: row.id,
+        displayTitle: row.displayTitle,
+        updatedAt: row.updatedAt,
+        workspaceIds: wsBySession.get(row.id) ?? [],
+      }
+      if (status !== undefined) entry.statusText = status
+      if (dot !== undefined) entry.dot = dot
+      snapshot.push(entry)
+    }
+    const digest = snapshot
+      .map((s) => `${s.id}:${s.updatedAt}:${s.displayTitle}:${s.dot ?? ''}:${s.statusText ?? ''}:${s.workspaceIds.join(',')}`)
+      .join('\n')
+    if (digest === lastCacheDigestRef.current) return
+    lastCacheDigestRef.current = digest
+    writeCachedSessionRows(snapshot)
+  }, [liveSessionsReady, selected, workspacesLoaded, workspaces.items, allVisibleRows, pending, t])
+
+  const displayRows = useMemo(() => {
+    if (useCached) {
+      return filterCachedSessionRows(cachedAll, selected).map((c) => {
+        const out: {
+          id: SessionId
+          displayTitle: string
+          updatedAt: number
+          dot?: StateDotState
+          status?: string
+        } = {
+          id: c.id,
+          displayTitle: c.displayTitle,
+          updatedAt: c.updatedAt,
+        }
+        if (c.dot !== undefined) out.dot = c.dot
+        if (c.statusText !== undefined) out.status = c.statusText
+        return out
+      })
+    }
+    return rows.map((row) => {
+      const dot = dotState(row, pending.has(row.id))
+      const status = statusLine(row, dot, t)
+      const out: {
+        id: SessionId
+        displayTitle: string
+        updatedAt: number
+        dot?: StateDotState
+        status?: string
+      } = {
+        id: row.id,
+        displayTitle: row.displayTitle,
+        updatedAt: row.updatedAt,
+      }
+      if (dot !== undefined) out.dot = dot
+      if (status !== undefined) out.status = status
+      return out
+    })
+  }, [useCached, cachedAll, selected, rows, pending, t])
 
   // The session header's back button (session scope) cannot hold this
   // store directly — a handle mounts under exactly one scope, and this one
@@ -579,9 +676,7 @@ export function MobileHome({
       />
 
       <ul data-mobile-nav="home-list">
-        {rows.map((row) => {
-          const dot = dotState(row, pending.has(row.id))
-          const status = statusLine(row, dot, t)
+        {displayRows.map((row) => {
           const initial = row.displayTitle.trim().charAt(0).toUpperCase()
           return (
             <SwipeRow
@@ -599,12 +694,12 @@ export function MobileHome({
                   onClick={() => guardClick(() => enter(() => openSession(row.id)))}
                 >
                   <span data-mobile-nav="home-row-avatar" aria-hidden="true">
-                    {dot !== undefined ? <StateDot state={dot} size={10} /> : initial}
+                    {row.dot !== undefined ? <StateDot state={row.dot} size={10} /> : initial}
                   </span>
                   <span data-mobile-nav="home-row-body">
                     <span data-mobile-nav="home-row-title">{row.displayTitle}</span>
-                    {status !== undefined && (
-                      <span data-mobile-nav="home-row-status">{status}</span>
+                    {row.status !== undefined && (
+                      <span data-mobile-nav="home-row-status">{row.status}</span>
                     )}
                   </span>
                   <time data-mobile-nav="home-row-time" dateTime={new Date(row.updatedAt).toISOString()}>
@@ -615,7 +710,7 @@ export function MobileHome({
             </SwipeRow>
           )
         })}
-        {rows.length === 0 && <li data-mobile-nav="home-empty">{t('noSessions')}</li>}
+        {displayRows.length === 0 && <li data-mobile-nav="home-empty">{t('noSessions')}</li>}
       </ul>
 
       <button

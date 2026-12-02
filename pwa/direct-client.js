@@ -265,6 +265,10 @@
   }
 
   window.fetch = function (input, init) {
+    if (window.__DSH_PWA__ && typeof window.__DSH_PWA__.consumeSessionListPrefetch === 'function') {
+      var prefetched = window.__DSH_PWA__.consumeSessionListPrefetch(input, init)
+      if (prefetched) return prefetched
+    }
     var urlStr = typeof input === 'string' ? input : (input && input.url ? input.url : '')
     var parsed
     try { parsed = new URL(urlStr, window.location.origin) } catch (e) {

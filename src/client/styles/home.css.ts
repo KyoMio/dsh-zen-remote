@@ -296,6 +296,8 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     position: relative;
     overflow: hidden;
     border-radius: 22px;
+    content-visibility: auto;
+    contain-intrinsic-size: 0 68px;
     /* The list is a flex column: without this, an overflowing list SHRINKS
        every row and the clip above slices the squashed card's bottom edge
        flat (real-device report, 2026-08-25). Rows keep natural height; the
