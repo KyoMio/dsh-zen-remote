@@ -483,6 +483,10 @@ Not on your machines. Peers connect via LAN direct or UDP hole-punching first, f
 **Is it free?**
 The plugin and self-hosted gateway are MIT-licensed open source.
 
+## Community
+
+This project is published on [Linux.do](https://linux.do) — discover us there and join the discussion.
+
 ## License
 
 [MIT](LICENSE)

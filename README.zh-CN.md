@@ -483,6 +483,10 @@ SSH 给你一条通往 shell 的通道；`dsh-zen-remote` 共享的是 DSH 会�
 **它是免费的吗？**
 插件和自建网关均为 MIT 协议的开源免费软件。
 
+## 社区
+
+本项目已发布到 [Linux.do](https://linux.do) 平台，可以在那里发现我们、参与讨论。
+
 ## License
 
 [MIT](LICENSE)
