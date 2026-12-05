@@ -88,6 +88,7 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   // / source session and auto-shares the NEW session from the result
   'session/create': { fields: ['request.workspaceId'] },
   'session/fork': { fields: ['request.sessionId'] },
+  'sidechat/fork': { fields: ['request.sessionId'] },
   // subagents (T31, both ids since T41a) — the parent locates the call and
   // DSH re-validates the parent-child link on every path; the child id is
   // ALSO share-checked through the parentOf inheritance, so a foreign child
@@ -202,6 +203,10 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   // error texts may carry endpoint or credential details the client never
   // shows (it keeps its own local failures instead).
   'session/modelCatalog': { fields: [], resultFilter: 'model-catalog' },
+  // DSH 0.2.3-alpha.4 moved the model catalog to `models/catalog` with the
+  // same request/response layout and failures filter; `relay-server.ts`
+  // translates between both names at the host boundary when needed.
+  'models/catalog': { fields: [], resultFilter: 'model-catalog' },
   'job/list': { fields: ['request.sessionId'], stream: true },
   'job/follow': { fields: ['request.sessionId'], stream: true },
   'job/kill': { fields: ['request.sessionId'] },
@@ -265,6 +270,14 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'forgePanel/changeRequestStates': { fields: [], stream: true, streamFilter: 'forge-states' },
   'sessionStatus/mark': { fields: ['sessionId'] },
   'sessionStatus/follow': { fields: [], stream: true, streamFilter: 'session-status' },
+  // Remote execution environments (DSH 0.2.3-alpha.4+): `state`, `setSelection`,
+  // and `clearSelection` are scoped by `sessionId`; `listDirectories` browses a
+  // host environment by handle and is additionally gated on `allowRemoteEnvironments`
+  // (default false) and the zero-share gate in `relay-server.ts`.
+  'environmentOption/state': { fields: ['sessionId'] },
+  'environmentOption/listDirectories': { fields: [] },
+  'environmentOption/setSelection': { fields: ['sessionId'] },
+  'environmentOption/clearSelection': { fields: ['sessionId'] },
   '$zr/events': { fields: [], stream: true, events: true },
 }
 

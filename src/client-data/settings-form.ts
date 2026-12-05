@@ -981,6 +981,7 @@ export type SettingsFieldName =
   | 'serverName'
   | 'idleHours'
   | 'autoShareNewSessions'
+  | 'allowRemoteEnvironments'
   | 'hideInactiveRemoteWorkspaces'
   | 'pluginBridgeConsent'
 
@@ -1006,6 +1007,7 @@ export const SETTINGS_FIELDS: readonly SettingsFieldSpec[] = [
   nameField('serverName', SERVER_NAME_MAX),
   hoursField('idleHours', IDLE_HOURS_MAX),
   boolField('autoShareNewSessions'),
+  boolField('allowRemoteEnvironments'),
   boolField('hideInactiveRemoteWorkspaces', true),
   consentField('pluginBridgeConsent'),
 ]
@@ -1183,6 +1185,7 @@ export interface ZenRemoteFormState extends SettingsFormShellState {
   serverName: SettingsFieldState
   idleHours: SettingsFieldState
   autoShareNewSessions: SettingsFieldState
+  allowRemoteEnvironments: SettingsFieldState
   hideInactiveRemoteWorkspaces: SettingsFieldState
   /** The consent map's staged state (PB-5). No text control renders it — the
    * 插件桥 toggles stage the next map wholesale — but its `invalid` flag

@@ -27,10 +27,12 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { SessionLogSnapshot } from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-session-query'
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
-// The two pure projection helpers are the canonical per-node rules from the
-// session package's browser-safe subpath. Duplicating them here would be a
+// The two pure projection helpers are the canonical per-node rules re-exported
+// from the session package's main entry. Duplicating them here would be a
 // second fold that silently drifts from the one every other consumer uses.
-import { deriveEventMessage, isAppendSurfaceEvent } from '@deepseek-ai/dsh-session/surface'
+// (dsh 0.2.3-alpha.4 removed the `./surface` subpath export; the main entry
+// still runtime-exports both helpers — verified in the published tarball.)
+import { deriveEventMessage, isAppendSurfaceEvent } from '@deepseek-ai/dsh-session'
 
 export const SHARE_EXPORT_ROUTE = '/_dsh/mobile-nav/share-export'
 

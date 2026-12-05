@@ -110,6 +110,14 @@ export interface RelayHandshake {
      * (`not-on-server`). Never normalized into `{}` here.
      */
     plugins?: Record<string, ServerPluginEntry>;
+    /**
+     * The server's relayed capability vocabulary, verbatim. Today the only entry
+     * is `models/catalog` — the relay registers the new catalog endpoint and
+     * translates at the host boundary. `undefined` from an older relay whose
+     * handshake predates the field: callers must read that as "legacy
+     * vocabulary only", never as "no capabilities at all".
+     */
+    capabilities?: readonly string[];
 }
 /**
  * One relay failure. `code` is the mapped reason (the contract's state

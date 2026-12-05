@@ -84,6 +84,7 @@ import { RelayError, defaultClock } from './relay-client.js'
 import type { RelayClient, RelayClock, RelayState } from './relay-client.js'
 import type { RelayPool } from './relay-pool.js'
 import { checkGatewayShape } from './intercept-shape.js'
+import { CATALOG_V2_CAPABILITY, invokeCatalogCompat } from './catalog-compat.js'
 import type { GatewayShapeCheck } from './intercept-shape.js'
 import { fromVirtual, isVirtual, toVirtual } from './virtual-id.js'
 import { INVOKE_BINARY_RESULT_METHODS, extractResultAttachments, restoreInvokeBinary, type ResultAttachment } from './invoke-binary.js'
@@ -166,6 +167,7 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'session/attachment': ['request.sessionId'],
   'session/create': ['request.workspaceId'],
   'session/fork': ['request.sessionId'],
+  'sidechat/fork': ['request.sessionId'],
   'subagents/prompt': ['request.childSessionId'],
   'subagents/selectModelByUser': ['request.childSessionId'],
   'subagents/interruptByParent': ['parentSessionId', 'childSessionId'],
@@ -231,6 +233,8 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'session/control': [],
   'session/list': [],
   'session/modelCatalog': [],
+  // DSH 0.2.3-alpha.4 moved modelCatalog to `models/catalog`.
+  'models/catalog': [],
   'job/list': ['request.sessionId'],
   'job/follow': ['request.sessionId'],
   'job/kill': ['request.sessionId'],
@@ -289,6 +293,10 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'forgePanel/changeRequestStates': [],
   'sessionStatus/mark': ['sessionId'],
   'sessionStatus/follow': [],
+  'environmentOption/state': ['sessionId'],
+  'environmentOption/listDirectories': [],
+  'environmentOption/setSelection': ['sessionId'],
+  'environmentOption/clearSelection': ['sessionId'],
   // The forwarded-event subscription (T32): the client reaches it through
   // relay.openStream('$zr','events') directly, never through the local
   // gateway — the empty fields entry exists to keep the two tables pinned
@@ -368,6 +376,7 @@ export const REMOTE_READ_METHODS: ReadonlySet<string> = new Set([
   '$zr/events',
   'session/list',
   'session/modelCatalog',
+  'models/catalog',
   'session/page',
   'session/projections',
   'session/attachment',
@@ -423,6 +432,8 @@ export const REMOTE_READ_METHODS: ReadonlySet<string> = new Set([
   'session/search',
   'agentPresets/list',
   'agentPresets/read',
+  'environmentOption/state',
+  'environmentOption/listDirectories',
 ])
 
 export function isRemoteWrite(endpoint: string): boolean {
@@ -1227,7 +1238,7 @@ export function rewriteFrame(endpoint: string, frame: unknown, serverId: string,
 
 export function rewriteResult(endpoint: string, value: unknown, serverId: string, remoteDefault?: unknown): unknown {
   const virtualize = (id: string): string => toVirtual(serverId, id)
-  if (endpoint === 'session/create' || endpoint === 'session/fork') {
+  if (endpoint === 'session/create' || endpoint === 'session/fork' || endpoint === 'sidechat/fork') {
     if (!isPlainObject(value) || typeof value.sessionId !== 'string') return value
     const agentPreset =
       endpoint === 'session/create' && typeof value.agentPreset === 'string' && value.agentPreset !== ''
@@ -1290,6 +1301,25 @@ export function rewriteResult(endpoint: string, value: unknown, serverId: string
       return value
     }
     return { ...value, selected: { ...value.selected, provider: virtualize(value.selected.provider) } }
+  }
+  if (endpoint === 'environmentOption/state') {
+    if (!isPlainObject(value)) return value
+    const hosts = Array.isArray(value.hosts)
+      ? value.hosts.map((host) =>
+          isPlainObject(host) && typeof host.handle === 'string' && host.handle !== ''
+            ? { ...host, handle: virtualize(host.handle) }
+            : host,
+        )
+      : value.hosts
+    const selection =
+      isPlainObject(value.selection) && typeof value.selection.host === 'string' && value.selection.host !== ''
+        ? { ...value.selection, host: virtualize(value.selection.host) }
+        : value.selection
+    return { ...value, hosts, selection }
+  }
+  if (endpoint === 'environmentOption/setSelection') {
+    if (!isPlainObject(value) || typeof value.host !== 'string' || value.host === '') return value
+    return { ...value, host: virtualize(value.host) }
   }
   return value
 }
@@ -1391,6 +1421,15 @@ function relayIdentityOf(client: RelayClient): MergerIdentity | undefined {
   const info = client.handshakeInfo
   if (info === undefined || info.serverId === '') return undefined
   return { serverId: info.serverId, serverName: info.serverName }
+}
+
+function relaySnapshotOf(client: RelayClient): { identity: MergerIdentity; capabilities?: readonly string[] } | undefined {
+  const info = client.handshakeInfo
+  if (info === undefined || info.serverId === '') return undefined
+  return {
+    identity: { serverId: info.serverId, serverName: info.serverName },
+    ...(info.capabilities !== undefined ? { capabilities: info.capabilities } : {}),
+  }
 }
 
 function createFrameChannel(): {
@@ -3744,27 +3783,36 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       ? serverCatalogCache.value.default
       : undefined
   }
-  const fetchServerCatalog = (identity: MergerIdentity): void => {
+  const fetchServerCatalog = (identity: MergerIdentity, capabilities?: readonly string[]): void => {
     const generation = catalogGeneration
-    void singleRelay.invoke('session', 'modelCatalog', {}, undefined).then(
-      (value) => {
+    const attempted = capabilities?.includes(CATALOG_V2_CAPABILITY) === true ? 'models/catalog' : 'session/modelCatalog'
+    void invokeCatalogCompat((ns, m, a, s) => singleRelay.invoke(ns, m, a, s), {}, undefined, capabilities).then(
+      ({ value }) => {
         rememberServerCatalog(identity, value, generation)
       },
       (error: unknown) => {
-        recordFailure('session/modelCatalog', error instanceof RelayError ? error.code : 'internal')
+        recordFailure(attempted, error instanceof RelayError ? error.code : 'internal')
       },
     )
   }
   const fetchServerCatalogFor = (entry: { serverId: string; displayName: string; client: RelayClient }): void => {
     const serverId = entry.serverId
     const generation = catalogGenerations.get(serverId) ?? 0
-    void entry.client.invoke('session', 'modelCatalog', {}, undefined).then(
-      (value) => {
+    let capabilities: readonly string[] | undefined
+    try {
+      capabilities = entry.client.handshakeInfo?.capabilities
+    } catch (error) {
+      recordFailure('models/catalog', error instanceof RelayError ? error.code : 'internal')
+      return
+    }
+    const attempted = capabilities?.includes(CATALOG_V2_CAPABILITY) === true ? 'models/catalog' : 'session/modelCatalog'
+    void invokeCatalogCompat((ns, m, a, s) => entry.client.invoke(ns, m, a, s), {}, undefined, capabilities).then(
+      ({ value }) => {
         if ((catalogGenerations.get(serverId) ?? 0) !== generation) return
         serverCatalogCaches.set(serverId, { identity: { serverId, serverName: entry.displayName }, value })
       },
       (error: unknown) => {
-        recordFailure('session/modelCatalog', error instanceof RelayError ? error.code : 'internal')
+        recordFailure(attempted, error instanceof RelayError ? error.code : 'internal')
       },
     )
   }
@@ -3884,14 +3932,14 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           historyCache?.markServerOnline(sid)
           prewarmScheduler?.onServerOnline(sid)
         }
-        const identity = relayIdentityOf(singleRelay)
-        if (identity !== undefined) fetchServerCatalog(identity)
+        const snap = relaySnapshotOf(singleRelay)
+        if (snap !== undefined) fetchServerCatalog(snap.identity, snap.capabilities)
       })
       if (singleRelay.state === 'online') {
-        const identity = relayIdentityOf(singleRelay)
-        if (identity !== undefined) {
-          lastSingleServerId = identity.serverId
-          fetchServerCatalog(identity)
+        const snap = relaySnapshotOf(singleRelay)
+        if (snap !== undefined) {
+          lastSingleServerId = snap.identity.serverId
+          fetchServerCatalog(snap.identity, snap.capabilities)
         }
       }
     } catch (error) {
@@ -4256,7 +4304,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (pageCacheable && pageParams !== undefined) {
         historyCache?.putPage(serverId, pageAddress as SessionAddressInput, pageParams, structuredClone(rewrittenValue))
       }
-      if ((endpoint === 'session/create' || endpoint === 'session/fork') && isPlainObject(rewrittenValue)) {
+      if ((endpoint === 'session/create' || endpoint === 'session/fork' || endpoint === 'sidechat/fork') && isPlainObject(rewrittenValue)) {
         rememberVirtualSessionId(rewrittenValue.sessionId)
       }
       return { ok: true, value: rewrittenValue }
@@ -4270,7 +4318,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       const rawDetails = error instanceof RelayError && isPlainObject(error.details) ? error.details : {}
       let details = rawDetails
       if (
-        (endpoint === 'session/create' || endpoint === 'session/fork') &&
+        (endpoint === 'session/create' || endpoint === 'session/fork' || endpoint === 'sidechat/fork') &&
         code === 'session/workspace-attach-failed' &&
         typeof rawDetails.sessionId === 'string' &&
         rawDetails.sessionId !== ''
@@ -4283,6 +4331,25 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           ...(typeof rawDetails.workspaceId === 'string' && rawDetails.workspaceId !== ''
             ? { workspaceId: toVirtual(serverId, rawDetails.workspaceId) }
             : {}),
+        }
+      } else if (
+        (code === 'session/not-found' || endpoint.startsWith('messageFeedback/')) &&
+        typeof rawDetails.sessionId === 'string' &&
+        rawDetails.sessionId !== ''
+      ) {
+        details = {
+          ...rawDetails,
+          sessionId: toVirtual(serverId, rawDetails.sessionId),
+        }
+      } else if (endpoint.startsWith('environmentOption/')) {
+        const hasHandle = typeof rawDetails.handle === 'string' && rawDetails.handle !== ''
+        const hasHost = typeof rawDetails.host === 'string' && rawDetails.host !== ''
+        if (hasHandle || hasHost) {
+          details = {
+            ...rawDetails,
+            ...(hasHandle ? { handle: toVirtual(serverId, rawDetails.handle as string) } : {}),
+            ...(hasHost ? { host: toVirtual(serverId, rawDetails.host as string) } : {}),
+          }
         }
       }
       return { ok: false, error: { code, message, details } }
@@ -4922,10 +4989,19 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           ? []
           : await Promise.all(
               online.map((entry) =>
-                entry.client.invoke('session', 'modelCatalog', {}, signal).then(
-                  (value) => ({ ok: true as const, value, serverId: entry.serverId as string }),
-                  (error: unknown) => ({ ok: false as const, error, serverId: entry.serverId as string }),
-                ),
+                Promise.resolve()
+                  .then(() =>
+                    invokeCatalogCompat(
+                      (ns, m, a, s) => entry.client.invoke(ns, m, a, s),
+                      {},
+                      signal,
+                      entry.client.handshakeInfo?.capabilities,
+                    ),
+                  )
+                  .then(
+                    ({ value }) => ({ ok: true as const, value, serverId: entry.serverId as string }),
+                    (error: unknown) => ({ ok: false as const, error, serverId: entry.serverId as string }),
+                  ),
               ),
             )
       const resultsByServer = new Map(settled.map((result) => [result.serverId, result]))
@@ -4953,11 +5029,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       }
       return { ok: true, value: acc }
     }
-    const identity = relayIdentityOf(singleRelay)
+    const snap = relaySnapshotOf(singleRelay)
+    const identity = snap?.identity
     if (identity !== undefined && singleRelay.state === 'online') {
       try {
         const generation = catalogGeneration
-        const remote = await singleRelay.invoke('session', 'modelCatalog', {}, signal)
+        const { value: remote } = await invokeCatalogCompat((ns, m, a, s) => singleRelay.invoke(ns, m, a, s), {}, signal, snap?.capabilities)
         rememberServerCatalog(identity, remote, generation)
         return { ok: true, value: mergeModelCatalogs(localEnvelope.value, remote, identity) }
       } catch (error) {
@@ -5215,6 +5292,63 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     }
   }
 
+  async function forwardEnvironmentListDirectories(
+    args: unknown,
+    signal: AbortSignal | undefined,
+    payload: unknown,
+    peer: unknown,
+  ): Promise<unknown> {
+    const rawHandle = isPlainObject(args) ? args.handle : undefined
+    const parts = typeof rawHandle === 'string' ? fromVirtual(rawHandle) : undefined
+    if (parts === undefined) {
+      return (chainTarget.dispatchRpc as (...callArgs: unknown[]) => unknown).call(
+        raw,
+        'environmentOption/listDirectories',
+        payload,
+        signal,
+        peer,
+      )
+    }
+    const verdict = validate('environmentOption/listDirectories', [parts])
+    if (!verdict.ok) return failEnvelope('environmentOption/listDirectories', verdict.code, verdict.message)
+    try {
+      const remoteArgs = { ...(args as Record<string, unknown>), handle: parts.id }
+      const value = await verdict.client.invoke('environmentOption', 'listDirectories', remoteArgs, signal)
+      return { ok: true, value }
+    } catch (error) {
+      const code = error instanceof RelayError ? error.code : 'internal'
+      recordFailure('environmentOption/listDirectories', code)
+      const message = code === 'not-shared' ? copy().closed : messageOf(error)
+      const rawDetails = error instanceof RelayError && isPlainObject(error.details) ? error.details : {}
+      const hasHandle = typeof rawDetails.handle === 'string' && rawDetails.handle !== ''
+      const hasHost = typeof rawDetails.host === 'string' && rawDetails.host !== ''
+      const details =
+        hasHandle || hasHost
+          ? {
+              ...rawDetails,
+              ...(hasHandle ? { handle: toVirtual(verdict.serverId, rawDetails.handle as string) } : {}),
+              ...(hasHost ? { host: toVirtual(verdict.serverId, rawDetails.host as string) } : {}),
+            }
+          : rawDetails
+      return { ok: false, error: { code, message, details } }
+    }
+  }
+
+  function routeEnvironmentSetSelection(args: unknown): { args: unknown } | { code: string; message: string } | undefined {
+    if (!isPlainObject(args)) return undefined
+    const sessionParts = typeof args.sessionId === 'string' ? fromVirtual(args.sessionId) : undefined
+    const handleParts = typeof args.handle === 'string' ? fromVirtual(args.handle) : undefined
+    if (sessionParts === undefined && handleParts === undefined) return undefined
+    const c = copy()
+    if (sessionParts === undefined || handleParts === undefined) {
+      return { code: 'remote-unsupported', message: c.unsupported }
+    }
+    if (handleParts.serverId !== sessionParts.serverId) {
+      return { code: 'remote-mismatch', message: c.mismatch }
+    }
+    return { args: { ...args, handle: handleParts.id } }
+  }
+
   function routeSelectModel(
     args: unknown,
     idField: 'sessionId' | 'childSessionId' = 'sessionId',
@@ -5329,13 +5463,23 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     if (endpoint === 'agentPresets/read') {
       return forwardAgentPresetRead(args, signal, payload, peer)
     }
+    if (endpoint === 'environmentOption/listDirectories') {
+      return forwardEnvironmentListDirectories(args, signal, payload, peer)
+    }
+    if (endpoint === 'environmentOption/setSelection') {
+      const routed = routeEnvironmentSetSelection(args)
+      if (routed !== undefined) {
+        if ('code' in routed) return failEnvelope(endpoint, routed.code, routed.message)
+        args = routed.args
+      }
+    }
     const fields = allClientFields(endpoint)
     const virtuals = collectVirtuals(fields, args)
     if (virtuals.length === 0) {
       if (endpoint === 'session/list') {
         return mergedSessionListCall(endpoint, payload, args, signal, peer)
       }
-      if (endpoint === 'session/modelCatalog') {
+      if (endpoint === 'session/modelCatalog' || endpoint === 'models/catalog') {
         return mergedModelCatalogCall(endpoint, payload, signal, peer)
       }
       if (endpoint === 'session/search') {

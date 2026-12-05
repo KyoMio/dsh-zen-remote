@@ -171,3 +171,10 @@ test('PAS-6b & T6: peer revoked banner, email login, logLevel select, no local R
   assert.equal(wizardSrc.includes('wizard.peer.revokedBanner'), true)
   assert.equal(wizardSrc.includes('wizard.peer.gatewayEmail'), true)
 })
+
+test('alpha.4: allowRemoteEnvironments toggle is wired in both SettingsSection and GatewayWizard', () => {
+  assert.equal(source.includes("bool(form.allowRemoteEnvironments, 'allowRemoteEnvironments'"), true)
+  assert.equal(wizardSrc.includes('allowRemoteEnvironments'), true)
+  assert.equal(wizardSrc.includes("t('wizard.allowRemoteEnvironments')"), true)
+  assert.equal(wizardSrc.includes("t('settings.fieldAllowRemoteEnvironments')"), true)
+})

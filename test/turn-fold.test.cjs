@@ -54,23 +54,30 @@ test('TURN_FOLD_CSS invariant: BORN_FOLDED covers every PROCESS_KINDS, phone + o
 
   assert.match(TURN_FOLD_CSS, /@media \(max-width: 767px\) \{[\s\S]*\[data-mnav-fold\]:not\(\[data-mnav-fold-open\]\) \{\s*display: none !important;/)
   assert.match(TURN_FOLD_CSS, /html\[data-mnav-desktop-fold\] \[data-mnav-fold\]:not\(\[data-mnav-fold-open\]\) \{\s*display: none !important;/)
-  assert.match(TURN_FOLD_CSS, /html\[data-mnav-desktop-fold\] \[data-chat-flow\] > \[data-mobile-nav="turn-fold"\] \{/)
+  assert.match(TURN_FOLD_CSS, /html\[data-mnav-desktop-fold\] \[data-phase\] \[data-chat-flow\] > \[data-mobile-nav="turn-fold"\] \{/)
 
   assert.ok(PROCESS_KINDS.length > 0)
   for (const kind of PROCESS_KINDS) {
     assert.ok(
-      TURN_FOLD_CSS.includes(`html[${ACTIVE}] [data-chat-flow] > [data-chat-flow-kind="${kind}"]:not([${OPEN}])`),
+      TURN_FOLD_CSS.includes(`html[${ACTIVE}] [data-phase] [data-chat-flow] > [data-chat-flow-kind="${kind}"]:not([${OPEN}])`),
       `"${kind}" must be born folded`,
     )
   }
   assert.ok(TURN_FOLD_CSS.includes(`[data-chat-flow-kind="assistant-step"]:not([${OPEN}]) ${THINK}:not([${OPEN}])`))
 
   assert.equal(BLANK, 'data-mnav-blank')
-  assert.match(TURN_FOLD_CSS, /@media \(max-width: 767px\) \{[\s\S]*\[data-chat-flow\] > \[data-mnav-blank\] \{\s*display: none !important;/)
-  assert.match(TURN_FOLD_CSS, /html\[data-mnav-desktop-fold\] \[data-chat-flow\] > \[data-mnav-blank\] \{\s*display: none !important;/)
+  assert.match(TURN_FOLD_CSS, /@media \(max-width: 767px\) \{[\s\S]*\[data-phase\] \[data-chat-flow\] > \[data-mnav-blank\] \{\s*display: none !important;/)
+  assert.match(TURN_FOLD_CSS, /html\[data-mnav-desktop-fold\] \[data-phase\] \[data-chat-flow\] > \[data-mnav-blank\] \{\s*display: none !important;/)
   assert.equal(/^\[data-mnav-blank\]/m.test(TURN_FOLD_CSS), false)
 
   const emitted = TURN_FOLD_CSS.replace(/\/\*[\s\S]*?\*\//g, '')
+  for (const match of emitted.matchAll(/\[data-chat-flow\]/g)) {
+    const prefix = emitted.slice(Math.max(0, match.index - 16), match.index)
+    assert.ok(prefix.endsWith('[data-phase] '), `TURN_FOLD_CSS must scope [data-chat-flow] under [data-phase] to exclude Sidechat (got "${prefix}[data-chat-flow]")`)
+  }
+  assert.match(effectSrc, /const FLOW = '\[data-phase\] \[data-chat-flow\]'/)
+  assert.match(effectSrc, /\[data-sidechat\]/)
+  assert.match(effectSrc, /closest\(SIDECHAT\)/)
   const phone = emitted.indexOf('@media (max-width: 767px) {')
   assert.notEqual(phone, -1)
   let depth = 0

@@ -163,6 +163,16 @@ test('decideInvoke: session/modelCatalog is allowed without any session field, r
   assert.deepEqual(decideStream('session', 'modelCatalog', {}, yes), { allow: false, reason: 'forbidden-method' })
 })
 
+test('decideInvoke: models/catalog 与旧端点同构放行，result 同标 model-catalog', () => {
+  // DSH 0.2.3-alpha.4+ 客户端调用 models/catalog，
+  // 形状同构、无参、同一 failures 清空过滤器——决策必须与 session/modelCatalog 完全一致。
+  assert.deepEqual(decideInvoke('models', 'catalog', {}, no), { allow: true, filter: 'model-catalog' })
+  assert.deepEqual(decideInvoke('models', 'catalog', undefined, no), { allow: true, filter: 'model-catalog' })
+  assert.deepEqual(decideStream('models', 'catalog', {}, yes), { allow: false, reason: 'forbidden-method' })
+  // 其余 models/* 不开：settings 面全局数据不经 relay
+  assert.deepEqual(decideInvoke('models', 'initializeDefaultModel', {}, yes), { allow: false, reason: 'forbidden-method' })
+})
+
 test('decideStream: the global streams allow unconditionally and carry their filter', () => {
   assert.deepEqual(decideStream('workspace', 'follow', {}, no), { allow: true, filter: 'workspace', sessionIds: [] })
   assert.deepEqual(decideStream('session', 'control', {}, no), { allow: true, filter: 'control', sessionIds: [] })
@@ -944,4 +954,21 @@ test('D23-6: forgePanel/{worktreeBases,revisit,reviewStage,changesLens} enforce 
     assert.deepEqual(decideInvoke('forgePanel', method, args, yes), { allow: false, reason: 'forbidden-method' }, `${method} invoke`)
     assert.deepEqual(decideStream('forgePanel', method, args, yes), { allow: false, reason: 'forbidden-method' }, `${method} stream`)
   }
+})
+
+test('alpha.4: sidechat/fork enforces request.sessionId while workspace/archiveAllSessions stays unregistered', () => {
+  assert.deepEqual(decideInvoke('sidechat', 'fork', { request: { sessionId: 'S-shared' } }, only(['S-shared'])), { allow: true })
+  assert.deepEqual(decideInvoke('sidechat', 'fork', { request: { sessionId: 'S-secret' } }, only(['S-shared'])), { allow: false, reason: 'not-shared' })
+  assert.deepEqual(decideInvoke('sidechat', 'fork', { sessionId: 'S-shared' }, yes), { allow: false, reason: 'no-session' })
+  assert.deepEqual(decideStream('sidechat', 'fork', { request: { sessionId: 'S-shared' } }, yes), { allow: false, reason: 'forbidden-method' })
+  assert.deepEqual(decideInvoke('workspace', 'archiveAllSessions', { request: { workspaceId: 'W-1' } }, yes), { allow: false, reason: 'forbidden-method' })
+
+  for (const method of ['state', 'setSelection', 'clearSelection']) {
+    assert.deepEqual(decideInvoke('environmentOption', method, { sessionId: 'S-shared' }, only(['S-shared'])), { allow: true }, method)
+    assert.deepEqual(decideInvoke('environmentOption', method, { sessionId: 'S-secret' }, only(['S-shared'])), { allow: false, reason: 'not-shared' }, method)
+    assert.deepEqual(decideInvoke('environmentOption', method, {}, yes), { allow: false, reason: 'no-session' }, method)
+    assert.deepEqual(decideStream('environmentOption', method, { sessionId: 'S-shared' }, yes), { allow: false, reason: 'forbidden-method' }, method)
+  }
+  assert.deepEqual(decideInvoke('environmentOption', 'listDirectories', { handle: 'ssh-1', path: '/srv' }, no), { allow: true })
+  assert.deepEqual(decideStream('environmentOption', 'listDirectories', { handle: 'ssh-1', path: '/srv' }, yes), { allow: false, reason: 'forbidden-method' })
 })

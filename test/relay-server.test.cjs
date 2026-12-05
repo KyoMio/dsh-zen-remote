@@ -42,6 +42,7 @@ function makeParts(name, overrides = {}) {
   const gateway = {
     invoke: async (call) => {
       calls.push(call)
+      if (overrides.invokeImpl !== undefined) return overrides.invokeImpl(call)
       if (overrides.throw !== undefined) throw overrides.throw
       return overrides.value !== undefined ? overrides.value : { echo: { namespace: call.namespace, method: call.method, args: call.args } }
     },
@@ -69,6 +70,7 @@ function makeParts(name, overrides = {}) {
       ...(overrides.fingerprints !== undefined ? { fingerprints: overrides.fingerprints } : {}),
     },
     ...(overrides.parentOf ? { parentOf: overrides.parentOf } : {}),
+    ...(overrides.getAllowRemoteEnvironments ? { getAllowRemoteEnvironments: overrides.getAllowRemoteEnvironments } : {}),
     ...(overrides.getApiFetch ? { getApiFetch: overrides.getApiFetch } : {}),
     ...(overrides.uploadCapBytes !== undefined ? { uploadCapBytes: overrides.uploadCapBytes } : {}),
     ...(overrides.drainDeadlineMs !== undefined ? { drainDeadlineMs: overrides.drainDeadlineMs } : {}),
@@ -231,6 +233,94 @@ test('invoke: a shared session is forwarded with args verbatim plus an abort sig
     assert.deepEqual(parts.calls[0].args, args, 'the gateway got the wire args untouched')
     assert.ok(parts.calls[0].signal instanceof AbortSignal, 'the call carries a cancellation signal')
     assert.equal(parts.calls[0].signal.aborted, false)
+  } finally { await server.stop() }
+})
+
+test('handshake: 能力声明——握手回包携带 capabilities:[models/catalog]', async () => {
+  // 客户端依据此能力声明决定优先调用哪个目录端点（旧 relay 无此字段时直接走旧端点）。
+  const parts = makeParts('handshake-caps')
+  const server = await startServer(parts.handler)
+  try {
+    const res = await server.fetch('/_dsh/zen-remote/relay/v1/handshake', post('/h', {}, AUTH))
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.equal(body.ok, true)
+    assert.ok(Array.isArray(body.capabilities), 'capabilities declared')
+    assert.ok(body.capabilities.includes('models/catalog'), 'models/catalog capability present')
+  } finally { await server.stop() }
+})
+
+test('invoke: 双端点平移——宿主只有旧端点时 models/catalog 自动翻译成 session/modelCatalog，结果照常过滤', async () => {
+  // 兼容未迁移的旧宿主：客户端调用 models/catalog 时，
+  // relay-server 在宿主边界撞 invocation-unavailable 后自动翻译重试。
+  const missing = new Error('no active Remote method exports this endpoint')
+  missing.code = 'gateway/invocation-unavailable'
+  const parts = makeParts('invoke-t52-translate', {
+    invokeImpl: (call) => {
+      if (call.namespace === 'models' && call.method === 'catalog') throw missing
+      if (call.namespace === 'session' && call.method === 'modelCatalog') {
+        return { default: { provider: 'p', model: 'm' }, routableProviders: ['p'], groups: [{ id: 'g', name: 'G', models: [] }], failures: [{ id: 'x', name: 'X', message: '宿主内部细节不该外泄' }] }
+      }
+      throw new Error(`unexpected ${call.namespace}/${call.method}`)
+    },
+  })
+  const server = await startServer(parts.handler)
+  try {
+    const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'models', method: 'catalog', args: {} }, AUTH))
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.equal(body.ok, true)
+    assert.deepEqual(
+      parts.calls.map((c) => `${c.namespace}/${c.method}`),
+      ['models/catalog', 'session/modelCatalog'],
+      'probe order on the host boundary: new first, legacy after the miss',
+    )
+    // model-catalog 结果过滤器对平移结果同构生效：failures 清空
+    assert.deepEqual(body.value.failures, [], 'failures emptied by the same filter after translation')
+    assert.equal(body.value.groups.length, 1)
+  } finally { await server.stop() }
+})
+
+test('invoke: T52 反向平移——宿主只有新端点时旧词汇 session/modelCatalog 翻译成 models/catalog', async () => {
+  // alpha 系宿主删了旧端点（alpha.4 实证 invocation-unavailable）：rc 客户端
+  // 打旧端点也必须通——双向平移，两个方向互不认识对方词汇都走得通。
+  const missing = new Error('no active Remote method exports this endpoint')
+  missing.code = 'gateway/invocation-unavailable'
+  const parts = makeParts('invoke-t52-reverse', {
+    invokeImpl: (call) => {
+      if (call.namespace === 'session' && call.method === 'modelCatalog') throw missing
+      if (call.namespace === 'models' && call.method === 'catalog') {
+        return { default: { provider: 'p', model: 'm' }, routableProviders: ['p'], groups: [], failures: [] }
+      }
+      throw new Error(`unexpected ${call.namespace}/${call.method}`)
+    },
+  })
+  const server = await startServer(parts.handler)
+  try {
+    const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'session', method: 'modelCatalog', args: {} }, AUTH))
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.equal(body.ok, true)
+    assert.deepEqual(parts.calls.map((c) => `${c.namespace}/${c.method}`), ['session/modelCatalog', 'models/catalog'])
+  } finally { await server.stop() }
+})
+
+test('invoke: T52 平移不吞业务错误——端点存在但执行失败原样穿透，不回退', async () => {
+  // 端点存在而业务失败（如 provider-models-unavailable）是宿主真实答案，
+  // 回退会伪装成另一次调用；必须原样穿透给客户端。
+  const biz = new Error('the account provider lists no model')
+  biz.code = 'models/provider-models-unavailable'
+  const parts = makeParts('invoke-t52-bizerr', {
+    invokeImpl: (call) => { throw biz },
+  })
+  const server = await startServer(parts.handler)
+  try {
+    const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'models', method: 'catalog', args: {} }, AUTH))
+    assert.equal(res.status, 200)
+    const body = await res.json()
+    assert.equal(body.ok, false)
+    assert.equal(body.error.code, 'models/provider-models-unavailable')
+    assert.equal(parts.calls.length, 1, 'no fallback on a business failure')
   } finally { await server.stop() }
 })
 
@@ -2796,6 +2886,115 @@ test('D23-a3 /side: session/fork origin:side auto-shares child and parentOf inhe
     assert.deepEqual(await forked.json(), { ok: true, value: { sessionId: 'side-new' } })
     assert.equal(parts.calls[1].args.request.origin, 'side')
     assert.equal(parts.store.isShared('side-new'), true)
+  } finally {
+    await server.stop()
+  }
+})
+
+test('alpha.4 /side: sidechat/fork auto-shares child session and refuses unshared source', async () => {
+  const parts = makeParts('sidechat-fork-alpha4', {
+    value: { sessionId: 'side-fork-1' },
+  })
+  parts.store.share('S-parent')
+  const server = await startServer(parts.handler)
+  try {
+    const sideForked = await server.fetch(
+      '/_dsh/zen-remote/relay/v1/invoke',
+      post('/_dsh/zen-remote/relay/v1/invoke', {
+        namespace: 'sidechat',
+        method: 'fork',
+        args: { request: { sessionId: 'S-parent' } },
+      }, AUTH),
+    )
+    assert.equal(sideForked.status, 200)
+    assert.deepEqual(await sideForked.json(), { ok: true, value: { sessionId: 'side-fork-1' } })
+    assert.equal(parts.store.isShared('side-fork-1'), true)
+
+    const sideDenied = await server.fetch(
+      '/_dsh/zen-remote/relay/v1/invoke',
+      post('/_dsh/zen-remote/relay/v1/invoke', {
+        namespace: 'sidechat',
+        method: 'fork',
+        args: { request: { sessionId: 'S-unshared' } },
+      }, AUTH),
+    )
+    assert.equal(sideDenied.status, 403)
+    assert.deepEqual(await sideDenied.json(), { ok: false, error: { code: 'not-shared' } })
+  } finally {
+    await server.stop()
+  }
+})
+
+test('alpha.4 environmentOption/*: defaults closed (forbidden-method), honors live toggle and zero-share gate', async () => {
+  let allowEnvs = false
+  const parts = makeParts('env-option-gate', {
+    getAllowRemoteEnvironments: () => allowEnvs,
+    invokeImpl: (call) => {
+      if (call.namespace === 'environmentOption' && call.method === 'state') {
+        return { hosts: [{ handle: 'ssh-1', displayName: 'GPU Box' }], selection: null, startDirectory: '/srv' }
+      }
+      if (call.namespace === 'environmentOption' && call.method === 'listDirectories') {
+        return { path: '/srv', root: '/', crumbs: [], directories: [], truncated: false }
+      }
+      return { host: 'ssh-1', cwd: '/srv/app' }
+    },
+  })
+  const server = await startServer(parts.handler)
+  try {
+    // 1. Default false -> all 4 methods refused with forbidden-method even when session is shared
+    parts.store.share('S-1')
+    for (const [method, args] of [
+      ['state', { sessionId: 'S-1' }],
+      ['listDirectories', { handle: 'ssh-1', path: '/srv' }],
+      ['setSelection', { sessionId: 'S-1', handle: 'ssh-1', cwd: '/srv/app' }],
+      ['clearSelection', { sessionId: 'S-1' }],
+    ]) {
+      const denied = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+        namespace: 'environmentOption',
+        method,
+        args,
+      }, AUTH))
+      assert.equal(denied.status, 403, method)
+      assert.deepEqual(await denied.json(), { ok: false, error: { code: 'forbidden-method' } }, method)
+    }
+    assert.equal(parts.calls.length, 0)
+
+    // 2. Flip live toggle true, but unshare all sessions -> listDirectories hits zero-share gate
+    allowEnvs = true
+    parts.store.unshare('S-1')
+    const zeroShare = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+      namespace: 'environmentOption',
+      method: 'listDirectories',
+      args: { handle: 'ssh-1', path: '/srv' },
+    }, AUTH))
+    assert.equal(zeroShare.status, 403)
+    assert.deepEqual(await zeroShare.json(), { ok: false, error: { code: 'not-shared' } })
+
+    // 3. Share a session -> all 4 allowed for shared session, unshared session still 403 not-shared
+    parts.store.share('S-1')
+    const stateOk = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+      namespace: 'environmentOption',
+      method: 'state',
+      args: { sessionId: 'S-1' },
+    }, AUTH))
+    assert.equal(stateOk.status, 200)
+    assert.equal((await stateOk.json()).ok, true)
+
+    const listOk = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+      namespace: 'environmentOption',
+      method: 'listDirectories',
+      args: { handle: 'ssh-1', path: '/srv' },
+    }, AUTH))
+    assert.equal(listOk.status, 200)
+    assert.equal((await listOk.json()).ok, true)
+
+    const unsharedState = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+      namespace: 'environmentOption',
+      method: 'state',
+      args: { sessionId: 'S-unshared' },
+    }, AUTH))
+    assert.equal(unsharedState.status, 403)
+    assert.deepEqual(await unsharedState.json(), { ok: false, error: { code: 'not-shared' } })
   } finally {
     await server.stop()
   }

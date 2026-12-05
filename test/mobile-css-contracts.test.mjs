@@ -243,3 +243,74 @@ test('phone hides floating better-sidebar dock-fallback and bottom-toggle button
   assert.ok(dockRule, 'phone header block must hide [data-dsh-dock-fallback] and [data-dsh-bottom-toggle]')
   assert.match(dockRule[1], /display:\s*none\s*!important;/)
 })
+
+test('alpha.4 cleanup: dead textarea rules removed; RecoveryCard, SessionPanelToggle, and phone Hero chips handled', () => {
+  assert.doesNotMatch(LAYOUT_CSS, /:has\(textarea|textarea:placeholder-shown/)
+  assert.doesNotMatch(MISC_CSS, /:has\(textarea|textarea:placeholder-shown/)
+
+  // RecoveryCard: lives inside the leading @media (max-width: 1023px) block opened in LAYOUT_CSS.
+  const phoneStart = MISC_CSS.indexOf('@media (max-width: 767px)')
+  const tabletStart = MISC_CSS.indexOf('@media (min-width: 768px) and (max-width: 1023px)')
+  const desktopStart = MISC_CSS.indexOf('@media (min-width: 1024px)')
+  assert.ok(phoneStart > 0 && tabletStart > phoneStart && desktopStart > tabletStart)
+
+  const mobile1023Prefix = MISC_CSS.slice(0, phoneStart)
+  const phoneMiscBlock = MISC_CSS.slice(phoneStart, tabletStart)
+  const tabletMiscBlock = MISC_CSS.slice(tabletStart, desktopStart)
+
+  const recoveryHide = ruleBody(
+    mobile1023Prefix,
+    '[data-shell-overlay]:has([data-mobile-nav="home"]) [data-slot-item="session-auto-resume.card"]',
+    'MISC_CSS <=1023px RecoveryCard home hide',
+  )
+  assert.match(recoveryHide, /display:\s*none\s*!important;/)
+
+  const recoveryCard = ruleBody(
+    mobile1023Prefix,
+    '[data-slot-item="session-auto-resume.card"] > section',
+    'MISC_CSS <=1023px RecoveryCard geometry',
+  )
+  assert.match(recoveryCard, /z-index:\s*25\s*!important;/)
+  assert.match(recoveryCard, /var\(--mnav-sat,\s*0px\)/)
+  assert.match(recoveryCard, /var\(--mnav-sab,\s*0px\)/)
+
+  // Phone hides SessionPanelToggle completely (right sidebar remains entry point).
+  const headerPhoneStart = HEADER_CSS.indexOf('@media (max-width: 767px)')
+  assert.doesNotMatch(HEADER_CSS.slice(0, headerPhoneStart), /data-session-panel-toggle/)
+  const phoneToggle = ruleBody(
+    HEADER_CSS.slice(headerPhoneStart),
+    '[data-phase] header [data-session-panel-toggle]',
+    'HEADER_CSS phone SessionPanelToggle',
+  )
+  assert.match(phoneToggle, /display:\s*none\s*!important;/)
+
+  // Tablet hides only the redundant .title inside SessionPanelToggle (icon + count stay visible).
+  const tabletToggleTitle = ruleBody(
+    tabletMiscBlock,
+    '[data-phase] header [data-session-panel-toggle] :is([class*="_title_"], [class$="_title"], [class*="_title "])',
+    'MISC_CSS tablet SessionPanelToggle title',
+  )
+  assert.match(tabletToggleTitle, /display:\s*none\s*!important;/)
+
+  // Phone Hero chips wrap cleanly across dual-gen hashed class names without overflow.
+  const heroRow = ruleBody(
+    phoneMiscBlock,
+    '[data-phase="hero"] :is([class*="_heroWorkspaceRow_"], [class$="_heroWorkspaceRow"], [class*="_heroWorkspaceRow "])',
+    'MISC_CSS phone heroWorkspaceRow',
+  )
+  assert.match(heroRow, /flex-wrap:\s*wrap\s*!important;/)
+
+  const heroOpts = ruleBody(
+    phoneMiscBlock,
+    '[data-phase="hero"] :is([class*="_heroOptions_"], [class$="_heroOptions"], [class*="_heroOptions "])',
+    'MISC_CSS phone heroOptions',
+  )
+  assert.match(heroOpts, /flex-wrap:\s*wrap\s*!important;/)
+
+  const envBtn = ruleBody(
+    phoneMiscBlock,
+    '[data-phase="hero"] [data-environment] button',
+    'MISC_CSS phone environment button',
+  )
+  assert.match(envBtn, /max-width:\s*min\(220px,\s*100%\)\s*!important;/)
+})

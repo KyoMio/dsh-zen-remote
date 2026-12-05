@@ -86,10 +86,15 @@ function createFakeRelay() {
     // fetch and the forwarded calls share one relay, and a test that needs
     // the cache filled must not clobber the value the forwarded call plays.
     invokeValues: {},
+    // Endpoints listed here reject with `gateway/invocation-unavailable`
+    // to exercise host-side capability fallback in tests.
+    endpointMissing: [],
     invokeThrow: undefined,
     streamFrames: [],
     streamThrow: undefined,
     state: 'online',
+    // Absent `capabilities` models a legacy relay; tests exercising new
+    // capability-routed behavior set `handshakeInfo.capabilities` explicitly.
     handshakeInfo: { relayProtocol: 1, serverId: SERVER_ID, serverName: '测试服务器', dshVersion: '0.0.0', fingerprints: {} },
     subscribe(listener) {
       listeners.add(listener)
@@ -101,6 +106,11 @@ function createFakeRelay() {
     },
     invoke(namespace, method, args, signal) {
       relay.invokes.push({ namespace, method, args, signal })
+      if (relay.endpointMissing.includes(`${namespace}/${method}`)) {
+        const error = new Error(`typert gateway: ${namespace}/${method}: no active Remote method exports this endpoint`)
+        error.code = 'gateway/invocation-unavailable'
+        return Promise.reject(error)
+      }
       const staged = relay.invokeValues[`${namespace}/${method}`]
       if (staged !== undefined) return Promise.resolve(staged)
       if (relay.invokeThrow) return Promise.reject(relay.invokeThrow)
@@ -255,7 +265,7 @@ function createControllableRelay(overrides = {}) {
   const listeners = new Set()
   const relay = {
     state: 'online',
-    handshakeInfo: { relayProtocol: 1, serverId: SERVER_ID, serverName: '主服务器', dshVersion: '0.0.0', fingerprints: {} },
+    handshakeInfo: { relayProtocol: 1, serverId: SERVER_ID, serverName: '主服务器', dshVersion: '0.0.0', fingerprints: {} }, // absent capabilities models a legacy relay
     invokes: [],
     streams: [],
     results: [],
@@ -263,11 +273,18 @@ function createControllableRelay(overrides = {}) {
     // Per-method answers staged over `invokeValue` (T52-fix2) — same shape
     // as createFakeRelay's.
     invokeValues: {},
+    // Endpoints listed here reject with `gateway/invocation-unavailable`.
+    endpointMissing: [],
     invokeThrow: undefined,
     resultValue: undefined,
     resultThrow: undefined,
     invoke(namespace, method, args, signal) {
       relay.invokes.push({ namespace, method, args, signal })
+      if (relay.endpointMissing.includes(`${namespace}/${method}`)) {
+        const error = new Error(`typert gateway: ${namespace}/${method}: no active Remote method exports this endpoint`)
+        error.code = 'gateway/invocation-unavailable'
+        return Promise.reject(error)
+      }
       const staged = relay.invokeValues[`${namespace}/${method}`]
       if (staged !== undefined) return Promise.resolve(staged)
       if (relay.invokeThrow) return Promise.reject(relay.invokeThrow)

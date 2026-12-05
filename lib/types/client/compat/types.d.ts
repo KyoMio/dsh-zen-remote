@@ -19,7 +19,7 @@ export interface MobileSessionRow {
     displayTitle: string;
     cwd?: string;
     parentId?: SessionId;
-    origin?: 'subagent';
+    origin?: 'subagent' | 'side';
     running: boolean;
     completed?: boolean;
     blank: boolean;

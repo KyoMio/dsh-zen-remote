@@ -1,32 +1,7 @@
 // misc — split from src/client/mobile.css.ts (2026-08-16), order preserved.
 // Do not reorder: styles/index.ts concatenates in this exact order.
 
-export const MISC_CSS = `  /* ---------- hero composer on mobile ----------
-     The official hero card carries a 2-line textarea plus a tall tool row,
-     which reads oversized on a phone. Tighten the empty-state rhythm: keep
-     the official centered hero, shrink the textarea line box, slim the card
-     padding and the tool row, and close the gap under the headline. */
-
-  [data-phase="hero"] [class$="_card"]:has(textarea) {
-    padding-top: 6px !important;
-    gap: 8px !important;
-  }
-  /* The official composer autosizes the textarea and writes an inline
-     height (2 lines on the hero empty state) on the textarea's scroll/grow
-     wrappers. :placeholder-shown lets us collapse the EMPTY state to one
-     line with !important; as soon as the user types, the pseudo-class no
-     longer matches and the autosizer's inline height takes over again — so
-     multi-line growth keeps working. */
-  [data-phase="hero"] textarea:placeholder-shown {
-    height: 28px !important;
-  }
-  [data-phase="hero"] [class$="_card"]:has(textarea:placeholder-shown) > [class$="_scroll"],
-  [data-phase="hero"] [class$="_card"]:has(textarea:placeholder-shown) [class$="_grow"] {
-    height: 28px !important;
-  }
-  [data-phase="hero"] [class$="_card"]:has(textarea) > [class$="_row"] {
-    padding-top: 2px !important;
-  }
+export const MISC_CSS = `  /* ---------- hero spacing on mobile ---------- */
   [data-phase="hero"] [class$="_headline"] {
     line-height: 1.15 !important;
     margin-bottom: 0 !important;
@@ -69,9 +44,22 @@ export const MISC_CSS = `  /* ---------- hero composer on mobile ----------
     transform: scale(.96) !important;
     transition: transform .12s !important;
   }
+  [data-shell-overlay]:has([data-mobile-nav="home"]) [data-slot-item="session-auto-resume.card"] {
+    display: none !important;
+  }
+  [data-slot-item="session-auto-resume.card"] > section {
+    top: calc(var(--mnav-sat, 0px) + var(--dsh-frame-chrome-top, 0px) + 64px) !important;
+    right: 12px !important;
+    left: 12px !important;
+    width: auto !important;
+    max-width: 340px !important;
+    margin-left: auto !important;
+    max-height: calc(100% - var(--mnav-sat, 0px) - var(--mnav-sab, 0px) - var(--dsh-frame-chrome-top, 0px) - 80px) !important;
+    z-index: 25 !important;
+  }
 }
 
-/* ---------- phone (<768px): DSH 0.2.2+ full-viewport Settings safe-area inset ---------- */
+/* ---------- phone (<768px): DSH 0.2.2+ full-viewport Settings safe-area inset + Hero chips ---------- */
 @media (max-width: 767px) {
   [data-shortcut-modal="settings"]:has(> [class$="_navTitle"]) {
     box-sizing: border-box !important;
@@ -82,6 +70,33 @@ export const MISC_CSS = `  /* ---------- hero composer on mobile ----------
     padding-bottom: var(--mnav-sab) !important;
     padding-left: env(safe-area-inset-left, 0px) !important;
     padding-right: env(safe-area-inset-right, 0px) !important;
+  }
+
+  [data-phase="hero"] :is([class*="_heroWorkspaceRow_"], [class$="_heroWorkspaceRow"], [class*="_heroWorkspaceRow "]) {
+    flex-wrap: wrap !important;
+    row-gap: 6px !important;
+    column-gap: 6px !important;
+    padding: 0 12px !important;
+    align-items: center !important;
+  }
+  [data-phase="hero"] :is([class*="_heroOptions_"], [class$="_heroOptions"], [class*="_heroOptions "]) {
+    flex: 1 1 auto !important;
+    flex-wrap: wrap !important;
+    gap: 6px !important;
+    margin-left: 0 !important;
+    max-width: 100% !important;
+  }
+  [data-phase="hero"] [data-environment] {
+    flex: 0 1 auto !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+  }
+  [data-phase="hero"] [data-environment] button {
+    max-width: min(220px, 100%) !important;
+    box-sizing: border-box !important;
+  }
+  [data-phase="hero"] [data-environment] button[data-selected] {
+    max-width: min(260px, 100%) !important;
   }
 }
 
@@ -126,6 +141,9 @@ export const MISC_CSS = `  /* ---------- hero composer on mobile ----------
   [aria-modal="true"] [class$="_section"] {
     width: 100% !important;
     max-width: none !important;
+  }
+  [data-phase] header [data-session-panel-toggle] :is([class*="_title_"], [class$="_title"], [class*="_title "]) {
+    display: none !important;
   }
 }
 

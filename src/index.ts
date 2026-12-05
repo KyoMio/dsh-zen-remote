@@ -1645,6 +1645,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           // Subagent reachability (T22c-fix): isAccessible walks the same
           // child→parent chain the activity tracker keeps fresh.
           parentOf: parentIndex.parentOf,
+          // Live volatile read per request (default false).
+          getAllowRemoteEnvironments: () => resolveConfig(config, readFileConfig(), process.env).values.allowRemoteEnvironments,
           serverInfo: {
             serverId: loadServerId(home),
             // serverName is a volatile row setting ({ get() } wrapped) that

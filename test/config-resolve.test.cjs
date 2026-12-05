@@ -491,6 +491,7 @@ test('a fully populated Config row resolves with EVERY source = row (T17)', asyn
     logLevel: 'debug',
     hideInactiveRemoteWorkspaces: false,
     hostedAutoApproveSameAccount: false,
+    allowRemoteEnvironments: true,
     serverUrl: 'https://gw.example', deviceToken: 'tok',
     turnFoldDesktop: true, keyboardLiftRatio: 0.5, keyboardLiftMaxPx: 300, keyboardSafetyPadPx: 10, maxUploadBytes: 1024,
   }
@@ -601,4 +602,16 @@ test('hideInactiveRemoteWorkspaces: default true, volatile, not a restart field'
   assert.equal(resolveConfig({ hideInactiveRemoteWorkspaces: 'bad' }, {}, {}).values.hideInactiveRemoteWorkspaces, true)
   assert.ok(!RESTART_FIELDS.includes('hideInactiveRemoteWorkspaces'))
   assert.equal(Config.dict.hideInactiveRemoteWorkspaces.meta?.volatile, true)
+})
+
+test('allowRemoteEnvironments: default false, volatile, not a restart field', async () => {
+  const { resolveConfig, DEFAULTS, Config } = await load()
+  const { RESTART_FIELDS } = await import(RESTART_FIELDS_URL)
+  assert.equal(DEFAULTS.allowRemoteEnvironments, false)
+  assert.equal(resolveConfig({}, {}, {}).values.allowRemoteEnvironments, false)
+  assert.equal(resolveConfig({ allowRemoteEnvironments: true }, {}, {}).values.allowRemoteEnvironments, true)
+  assert.equal(resolveConfig({}, { allowRemoteEnvironments: true }, {}).values.allowRemoteEnvironments, true)
+  assert.equal(resolveConfig({ allowRemoteEnvironments: 'bad' }, {}, {}).values.allowRemoteEnvironments, false)
+  assert.ok(!RESTART_FIELDS.includes('allowRemoteEnvironments'))
+  assert.equal(Config.dict.allowRemoteEnvironments.meta?.volatile, true)
 })

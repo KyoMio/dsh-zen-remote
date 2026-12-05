@@ -1187,6 +1187,14 @@ export function virtualizeProjectionValue(
   if (key === 'agentPreset') {
     return typeof value === 'string' && value !== '' ? toVirtual(serverId, value) : value
   }
+  if (key === 'sideConversations') {
+    if (!Array.isArray(value)) return value
+    return value.map((id) => (typeof id === 'string' && id !== '' ? toVirtual(serverId, id) : id))
+  }
+  if (key === 'workingDirectoryEnvironment') {
+    if (!isPlainObject(value) || typeof value.id !== 'string' || value.id === '') return value
+    return { ...value, id: toVirtual(serverId, value.id) }
+  }
   return value
 }
 

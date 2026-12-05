@@ -1233,6 +1233,35 @@ test('hideInactiveRemoteWorkspaces defaults to true in client mode and writes fa
   assert.deepEqual(savedOps, [{ op: 'set', path: ['hideInactiveRemoteWorkspaces'], value: false }])
 })
 
+test('allowRemoteEnvironments defaults to false and stages/saves true without restartPending', async () => {
+  let savedOps = null
+  const scope = {
+    getSnapshot: () => ({
+      status: 'ready',
+      value: { role: 'host' },
+      base: {},
+      user: { role: 'host' },
+      revision: 1,
+      writable: true,
+    }),
+    subscribe: () => () => {},
+    mutate: async (ops) => {
+      savedOps = ops
+      return true
+    },
+  }
+  const ctrl = new ZenRemoteSettingsForm(scope)
+  assert.equal(ctrl.getSnapshot().allowRemoteEnvironments.text, 'false')
+  assert.equal(ctrl.getSnapshot().dirty, false)
+
+  ctrl.stage('allowRemoteEnvironments', 'true')
+  assert.equal(ctrl.getSnapshot().dirty, true)
+  assert.equal(ctrl.getSnapshot().restartPending, false)
+  const landed = await ctrl.save()
+  assert.equal(landed, true)
+  assert.deepEqual(savedOps, [{ op: 'set', path: ['allowRemoteEnvironments'], value: true }])
+})
+
 test('T6 derivePeerStatusView: parses versionSync tolerantly and ignores absent/malformed blocks', () => {
   const withoutVersionSync = derivePeerStatusView({
     configured: true,

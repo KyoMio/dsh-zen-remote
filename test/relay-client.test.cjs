@@ -201,6 +201,27 @@ test('handshake: success stores the info and walks unpaired → connecting → o
   } finally { await relay.stop() }
 })
 
+test('handshake: capabilities 解析——声明的逐字保留，未声明的保持 undefined', async () => {
+  // 客户端路由依据：undefined（旧 relay）与「声明了但不含 models/catalog」
+  // 是两种信号但都走旧词汇；含则走新端点。关键是不许把 undefined 归一成 []——
+  // 丢了「对端太旧」和「对端新但不支持」的区分度（plugins 字段同款纪律）。
+  const relay = await startFakeRelay()
+  relay.scenario.handshake = () => [200, { ok: true, relayProtocol: 1, serverId: 'abcd1234', serverName: '假服务器', dshVersion: '9.9.9-test', fingerprints: {}, capabilities: ['models/catalog'] }]
+  try {
+    const { client } = makeClient(relay.port)
+    await client.connect()
+    assert.deepEqual(client.handshakeInfo.capabilities, ['models/catalog'])
+  } finally { await relay.stop() }
+
+  const relay2 = await startFakeRelay()
+  // HANDSHAKE_OK 默认无 capabilities 字段——旧 relay 形态
+  try {
+    const { client } = makeClient(relay2.port)
+    await client.connect()
+    assert.equal(client.handshakeInfo.capabilities, undefined, 'old relay leaves capabilities undefined')
+  } finally { await relay2.stop() }
+})
+
 test('handshake: a foreign relayProtocol is incompatible and the state says so', async () => {
   const relay = await startFakeRelay()
   relay.scenario.handshake = () => [200, { ok: true, relayProtocol: 2, serverId: 'x', serverName: 'n', dshVersion: 'v', fingerprints: {} }]

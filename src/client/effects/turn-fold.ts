@@ -20,7 +20,8 @@ async function desktopConfigured(): Promise<boolean> {
   return (await clientConfig()).turnFoldDesktop
 }
 
-const FLOW = '[data-chat-flow]'
+const FLOW = '[data-phase] [data-chat-flow]'
+const SIDECHAT = '[data-sidechat], [data-sidebar-chat]'
 
 /** DSH 0.1.7's official process-group root (ChatGroupSeat). A group nests
  * its OWN `data-chat-flow` layer whose rows BORN_FOLDED would hide by kind,
@@ -194,7 +195,7 @@ export function installTurnFold(ctx: ClientContext): void {
 
     const scan = (): void => {
       const flow = document.querySelector(FLOW)
-      if (flow === null) return
+      if (flow === null || flow.closest(SIDECHAT) !== null) return
       const transition = foldSuppressionTransition(
         document.querySelector(OFFICIAL_GROUP) !== null,
         suppressed,
@@ -273,6 +274,7 @@ export function installTurnFold(ctx: ClientContext): void {
         const parent = row.parentElement
         if (parent === null || !parent.matches(FLOW)) continue
         if (row.closest(OFFICIAL_GROUP) !== null) continue
+        if (row.closest(SIDECHAT) !== null) continue
         const thinks = [...row.querySelectorAll(THINK)]
         if (thinks.length > 0 && foldsWholeRow(row, thinks)) row.setAttribute(FOLD, '')
         else row.removeAttribute(FOLD)

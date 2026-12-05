@@ -131,6 +131,9 @@ export interface ZenRemoteConfig {
   /** Auto-approve hosted mobile grants authenticated by the same Console account
    * without waiting for an interactive desktop click. Default: false. */
   hostedAutoApproveSameAccount: boolean
+  /** Authorize paired remote clients to inspect and select this host's remote
+   * execution environments (`environmentOption/*`). Default: false. */
+  allowRemoteEnvironments: boolean
 }
 
 function defaultServerName(): string {
@@ -167,6 +170,7 @@ export const DEFAULTS: ZenRemoteConfig = {
   logLevel: 'info',
   hideInactiveRemoteWorkspaces: true,
   hostedAutoApproveSameAccount: true,
+  allowRemoteEnvironments: false,
 }
 
 // --- per-field validators -------------------------------------------------
@@ -418,6 +422,7 @@ const FIELDS: { [K in keyof ZenRemoteConfig]: FieldResolver<ZenRemoteConfig[K]> 
   logLevel: { env: envOneOf('LAN_GATE_LOG_LEVEL', 'info', 'debug', 'warn'), row: oneOf('info', 'debug', 'warn'), file: oneOf('info', 'debug', 'warn') },
   hideInactiveRemoteWorkspaces: { row: boolLike, file: boolLike },
   hostedAutoApproveSameAccount: { env: envBool('LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT', (raw) => raw === 'true' || raw === '1'), row: boolLike, file: boolLike },
+  allowRemoteEnvironments: { row: boolLike, file: boolLike },
 }
 
 /**
@@ -513,6 +518,7 @@ export function resolveConfig(
     logLevel: resolveField('logLevel', safeRow, safeFile, env, sources),
     hideInactiveRemoteWorkspaces: resolveField('hideInactiveRemoteWorkspaces', safeRow, safeFile, env, sources),
     hostedAutoApproveSameAccount: resolveField('hostedAutoApproveSameAccount', safeRow, safeFile, env, sources),
+    allowRemoteEnvironments: resolveField('allowRemoteEnvironments', safeRow, safeFile, env, sources),
   }
   return { values, sources }
 }
@@ -649,6 +655,7 @@ export const Config = z.object({
   // selectable in New Session workspace pickers (live-read, default true).
   hideInactiveRemoteWorkspaces: z.any().volatile(),
   hostedAutoApproveSameAccount: z.any().volatile(),
+  allowRemoteEnvironments: z.any().volatile(),
   // Client-half knobs (T16): where the phone finds the gateway, and the
   // pairing token it presents. `role('secret')` keeps the token out of every
   // settings wire surface, like the verifier plugin's API key.

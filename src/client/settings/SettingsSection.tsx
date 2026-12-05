@@ -1253,6 +1253,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
               <h3 className="zr-settings-card-title">{t('settings.shareTitle')}</h3>
               {text(form.idleHours, 'idleHours', t('settings.fieldIdleHours'), t('settings.fieldIdleHoursHint'), t('settings.invalidHours'), true)}
               {bool(form.autoShareNewSessions, 'autoShareNewSessions', t('settings.fieldAutoShare'), t('settings.fieldAutoShareHint'))}
+              {bool(form.allowRemoteEnvironments, 'allowRemoteEnvironments', t('settings.fieldAllowRemoteEnvironments'), t('settings.fieldAllowRemoteEnvironmentsHint'))}
 
               <h3 className="zr-settings-card-title">{t('settings.bridge.title')}</h3>
               {bridgeState === 'loading' && <p className="zr-settings-hint">{t('settings.bridge.loading')}</p>}

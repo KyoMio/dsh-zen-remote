@@ -1,9 +1,18 @@
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
 import type { SessionId, UseJobs } from './compat/types.ts';
 import { NS } from './locales.ts';
-export type MobileHeaderActionsProps = PropsRuntime<'conversation.session.header.actions'> & PropsLocale<typeof NS> & {
+export type MobileHeaderActionsProps = Omit<PropsRuntime<'conversation.session.header.actions'>, 'useSessionStatus'> & PropsLocale<typeof NS> & {
     useJobs: UseJobs;
     watchRows: (sessionId: SessionId) => () => void;
+    /**
+     * Per-session UI status map hook — a ≤0.2.2 global standard prop, moved in
+     * dsh 0.2.3-alpha.4 to `@deepseek-ai/dsh-client-ui-session-status` (not
+     * required as a compile-time dependency here). Optional so the reader works
+     * with or without that plugin loaded, falling back to `byId[id].running`.
+     */
+    useSessionStatus?: (<Selected>(selector: (m: ReadonlyMap<SessionId, {
+        running?: boolean | undefined;
+    }>) => Selected) => Selected) | undefined;
 };
 export interface ViewTabInfo {
     label: string;

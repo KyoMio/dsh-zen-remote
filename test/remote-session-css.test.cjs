@@ -122,7 +122,6 @@ const T53_TARGETS = [
   '[data-floating-window]:has([data-window-body])',
   '[data-sidebar-right-guide-entry="git"]',
   '[data-sidebar-right-guide-entry="subagent"]',
-  '[data-sidebar-right-guide-entry="sidechat"]',
   '[data-sidebar-right-guide-entry="files"]:not([aria-keyshortcuts])',
   '[data-dsh-dock-fallback]',
   '[data-dsh-guide-grid="true"] [class$="_moreSlot"]:has([data-guide-more="true"])',
@@ -154,6 +153,11 @@ test('PB-14: every T53 rule sits behind the bridge stamp and fires only while un
       `a bare (ungated) ${target} rule must not survive`,
     )
   }
+  assert.equal(
+    sheet.includes('[data-sidebar-right-guide-entry="sidechat"]'),
+    false,
+    'sidechat is an official plugin in DSH 0.2.3-alpha.4 and must not be suppressed under remote-session',
+  )
 })
 
 test('PB-14: the unbridged tab body spends the note variable as its ::before', () => {

@@ -10,6 +10,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { ShareStore } from './share-store.js'
 import { ensureServerIdMigrated, readStateFile, STATE_FILE_NAME, writeStateFile } from './state-store.js'
 import { decideHttpRoute, decideInvoke, decideStream, decideUploadQuery, parseEventResultBody } from './relay-access.js'
+import { isEndpointMissingError } from './catalog-compat.js'
 import {
   createForgeStatesState,
   createWorkspaceFollowState,
@@ -197,6 +198,10 @@ export interface RelayHandlerOptions {
   serverInfo: RelayServerInfo
   /** Ancestor lookup for subagent reachability; defaults to "no parent". */
   parentOf?: (id: string) => string | undefined
+  /** Live volatile toggle authorizing paired remote clients to inspect and
+   * select this host's remote execution environments (`environmentOption/*`).
+   * Defaults to `false` (off). */
+  getAllowRemoteEnvironments?: () => boolean
   /** The host's `/api` shared-fetch dispatcher (T41b), probed lazily per
    * request: `undefined` — no connection service, or no shared handler —
    * answers 501 `unsupported` instead of touching the network. The wiring
@@ -1289,6 +1294,9 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         dshVersion: serverInfo.dshVersion,
         fingerprints,
         plugins,
+        // Advertise supported relay capabilities so upgraded clients can target
+        // `models/catalog` directly while older relays stay on `session/modelCatalog`.
+        capabilities: ['models/catalog'],
         ...(deviceNameHeaderOf(req) !== undefined ? { deviceName: deviceNameHeaderOf(req) } : {}),
       })
       return
@@ -1434,6 +1442,16 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             return
           }
         }
+        if (namespace === 'environmentOption') {
+          if (options.getAllowRemoteEnvironments?.() !== true) {
+            responseJson(res, 403, { ok: false, error: { code: 'forbidden-method' } })
+            return
+          }
+          if (method === 'listDirectories' && store.list().length === 0) {
+            responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+            return
+          }
+        }
         if (namespace === 'workspace' && method === 'insertSessionBefore') {
           const request = isPlainObject(args) ? args.request : undefined
           const workspaceId =
@@ -1484,8 +1502,25 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
           return
         }
-        const value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
-        if (namespace === 'session' && (method === 'create' || method === 'fork')) {
+        // Dual-endpoint translation between `models/catalog` and
+        // `session/modelCatalog`: retry with the sibling endpoint only on
+        // missing-endpoint codes so business and permission errors pass through.
+        let value: unknown
+        if ((namespace === 'models' && method === 'catalog') || (namespace === 'session' && method === 'modelCatalog')) {
+          const alt = namespace === 'models' ? { namespace: 'session', method: 'modelCatalog' } : { namespace: 'models', method: 'catalog' }
+          try {
+            value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
+          } catch (error) {
+            if (!isEndpointMissingError(error)) throw error
+            value = await gateway.invoke(withPeer({ ...alt, args, signal: hangUp.signal }, options.getPeer))
+          }
+        } else {
+          value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
+        }
+        if (
+          (namespace === 'session' && (method === 'create' || method === 'fork')) ||
+          (namespace === 'sidechat' && method === 'fork')
+        ) {
           const created = isPlainObject(value) && typeof value.sessionId === 'string' ? value.sessionId : undefined
           if (created !== undefined) store.share(created)
         }

@@ -97,6 +97,10 @@ export const FINGERPRINT_GROUP_PACKAGES: Readonly<Record<string, string>> = {
   trajectory: '@deepseek-ai/dsh-client-ui-trajectory',
   forge: '@deepseek-ai/dsh-experimental-client-ui-forge',
   sessionStatus: '@deepseek-ai/dsh-client-ui-session-status',
+  models: '@deepseek-ai/dsh-api-settings-controller',
+  fileReferences: '@deepseek-ai/dsh-file-reference',
+  sidechat: '@deepseek-ai/dsh-experimental-client-ui-sidechat',
+  environmentOption: '@deepseek-ai/dsh-experimental-client-ui-environment',
 }
 
 const FINGERPRINT_CHARS = 12

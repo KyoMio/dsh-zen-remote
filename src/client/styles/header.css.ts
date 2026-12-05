@@ -342,6 +342,9 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
   [data-dsh-bottom-toggle] {
     display: none !important;
   }
+  [data-phase] header [data-session-panel-toggle] {
+    display: none !important;
+  }
   /* Native background-task / subagent entries (rewritten for DSH 0.1.1,
      2026-08-21). Three upstream changes killed the old "park the root as a
      zero-width anchor, hide the trigger, forward the tap" design at once:

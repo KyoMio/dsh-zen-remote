@@ -462,7 +462,7 @@ export declare function claimDeviceNameOf(displayText: string, fallback: string)
 export declare function oneOfField(field: string, options: readonly string[]): SettingsFieldSpec;
 export declare function boolField(field: string, defaultValue?: boolean): SettingsFieldSpec;
 export declare function consentField(field: string): SettingsFieldSpec;
-export type SettingsFieldName = 'role' | 'host' | 'port' | 'trustedProxies' | 'rateLimit' | 'vapidSubject' | 'pushSummary' | 'pushTurnEnd' | 'pushTool' | 'pushEnabled' | 'pushSessionName' | 'pushDebounceMs' | 'lang' | 'logLevel' | 'serverName' | 'idleHours' | 'autoShareNewSessions' | 'hideInactiveRemoteWorkspaces' | 'pluginBridgeConsent';
+export type SettingsFieldName = 'role' | 'host' | 'port' | 'trustedProxies' | 'rateLimit' | 'vapidSubject' | 'pushSummary' | 'pushTurnEnd' | 'pushTool' | 'pushEnabled' | 'pushSessionName' | 'pushDebounceMs' | 'lang' | 'logLevel' | 'serverName' | 'idleHours' | 'autoShareNewSessions' | 'allowRemoteEnvironments' | 'hideInactiveRemoteWorkspaces' | 'pluginBridgeConsent';
 export declare const SERVER_NAME_MAX = 40;
 export declare const IDLE_HOURS_MAX = 8760;
 export declare const SETTINGS_FIELDS: readonly SettingsFieldSpec[];
@@ -546,6 +546,7 @@ export interface ZenRemoteFormState extends SettingsFormShellState {
     serverName: SettingsFieldState;
     idleHours: SettingsFieldState;
     autoShareNewSessions: SettingsFieldState;
+    allowRemoteEnvironments: SettingsFieldState;
     hideInactiveRemoteWorkspaces: SettingsFieldState;
     /** The consent map's staged state (PB-5). No text control renders it — the
      * 插件桥 toggles stage the next map wholesale — but its `invalid` flag

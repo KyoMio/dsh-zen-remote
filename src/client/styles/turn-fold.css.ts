@@ -20,7 +20,7 @@ import { OPEN, PROCESS_KINDS, THINK } from '../effects/turn-fold.ts'
 
 const ACTIVE = 'data-mnav-fold-on'
 
-const STEP = `html[${ACTIVE}] [data-chat-flow] > [data-chat-flow-kind="assistant-step"]`
+const STEP = `html[${ACTIVE}] [data-phase] [data-chat-flow] > [data-chat-flow-kind="assistant-step"]`
 
 /**
  * Born folded — the reason a new tool call no longer blinks into view.
@@ -45,7 +45,7 @@ const STEP = `html[${ACTIVE}] [data-chat-flow] > [data-chat-flow-kind="assistant
  * and got an empty band (issue #3, 2026-08-25).
  */
 const BORN_FOLDED = [
-  ...PROCESS_KINDS.map((kind) => `html[${ACTIVE}] [data-chat-flow] > [data-chat-flow-kind="${kind}"]:not([${OPEN}])`),
+  ...PROCESS_KINDS.map((kind) => `html[${ACTIVE}] [data-phase] [data-chat-flow] > [data-chat-flow-kind="${kind}"]:not([${OPEN}])`),
   `${STEP}:not([${OPEN}]) ${THINK}:not([${OPEN}])`,
 ].join(',\n')
 
@@ -85,7 +85,7 @@ const rules = (scope: string): string => `
      reasoning is a <signature>…</signature>). Not a step: never counted on
      the chip and never released by the open override, it would only ever
      paint the flow column's 16px gap as a blank band. Literal mirror of BLANK in effects/turn-fold.ts. */
-  ${scope} [data-chat-flow] > [data-mnav-blank] {
+  ${scope} [data-phase] [data-chat-flow] > [data-mnav-blank] {
     display: none !important;
   }
 
@@ -95,7 +95,7 @@ const rules = (scope: string): string => `
      column with gap: 16px (ChatView.module.css) — align-self keeps the chip
      from stretching, and the negative block margin trims that generous gap
      back to something a 26px row can live in. */
-  ${scope} [data-chat-flow] > [data-mobile-nav="turn-fold"] {
+  ${scope} [data-phase] [data-chat-flow] > [data-mobile-nav="turn-fold"] {
     display: inline-flex;
     align-self: flex-start;
     align-items: center;
@@ -114,14 +114,14 @@ const rules = (scope: string): string => `
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
   }
-  ${scope} [data-chat-flow] > [data-mobile-nav="turn-fold"]:active {
+  ${scope} [data-phase] [data-chat-flow] > [data-mobile-nav="turn-fold"]:active {
     background: var(--dsw-alias-interactive-bg-pressed, rgba(0, 0, 0, .1));
   }
 
   /* Leading dot: idle turns get a quiet mark, a running turn gets the same
      business-primary colour the session header's own status dot uses
      (styles/header.css.ts) plus a breathing pulse. */
-  ${scope} [data-chat-flow] > [data-mobile-nav="turn-fold"]::before {
+  ${scope} [data-phase] [data-chat-flow] > [data-mobile-nav="turn-fold"]::before {
     content: '';
     flex: none;
     width: 6px;
@@ -130,7 +130,7 @@ const rules = (scope: string): string => `
     background: currentColor;
     opacity: .45;
   }
-  ${scope} [data-chat-flow] > [data-mobile-nav="turn-fold"][data-running]::before {
+  ${scope} [data-phase] [data-chat-flow] > [data-mobile-nav="turn-fold"][data-running]::before {
     background: var(--dsw-alias-state-business-primary, #4f6ef7);
     opacity: 1;
     animation: dsh-mobile-nav-breathe 1.4s var(--ds-ease-in-out, ease-in-out) infinite;
@@ -138,7 +138,7 @@ const rules = (scope: string): string => `
 
   /* Chevron drawn from two borders — no icon injection, no mask image, and
      it rotates to point up once the turn is open. */
-  ${scope} [data-chat-flow] > [data-mobile-nav="turn-fold"]::after {
+  ${scope} [data-phase] [data-chat-flow] > [data-mobile-nav="turn-fold"]::after {
     content: '';
     flex: none;
     width: 5px;
@@ -149,16 +149,16 @@ const rules = (scope: string): string => `
     transform: rotate(45deg);
     transition: transform .16s var(--ds-ease-out, ease-in-out);
   }
-  ${scope} [data-chat-flow] > [data-mobile-nav="turn-fold"][data-open]::after {
+  ${scope} [data-phase] [data-chat-flow] > [data-mobile-nav="turn-fold"][data-open]::after {
     margin-top: 3px;
     transform: rotate(-135deg);
   }
 
   @media (prefers-reduced-motion: reduce) {
-    ${scope} [data-chat-flow] > [data-mobile-nav="turn-fold"][data-running]::before {
+    ${scope} [data-phase] [data-chat-flow] > [data-mobile-nav="turn-fold"][data-running]::before {
       animation: none;
     }
-    ${scope} [data-chat-flow] > [data-mobile-nav="turn-fold"]::after {
+    ${scope} [data-phase] [data-chat-flow] > [data-mobile-nav="turn-fold"]::after {
       transition: none;
     }
   }

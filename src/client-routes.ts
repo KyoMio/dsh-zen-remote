@@ -940,6 +940,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             maxServers: values.maxServers,
             maxUploadBytes,
             autoShareNewSessions: values.autoShareNewSessions,
+            allowRemoteEnvironments: values.allowRemoteEnvironments,
             pluginBridgeConsent: values.pluginBridgeConsent,
             pushSummary: values.pushSummary,
             pushTurnEnd: values.pushTurnEnd,

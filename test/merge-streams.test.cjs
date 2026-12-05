@@ -1880,6 +1880,12 @@ test('API-6 mergeSessionSearch, mergeAgentPresetRosters & agentPreset projection
 
   assert.equal(virtualizeProjectionValue('agentPreset', 'ptc', SID), V('ptc'))
   assert.equal(virtualizeProjectionValue('agentPreset', '', SID), '')
+  assert.deepEqual(virtualizeProjectionValue('sideConversations', ['side-1', 'side-2', ''], SID), [V('side-1'), V('side-2'), ''])
+  assert.deepEqual(
+    virtualizeProjectionValue('workingDirectoryEnvironment', { id: 'ssh-prod', cwd: '/srv/app' }, SID),
+    { id: V('ssh-prod'), cwd: '/srv/app' },
+  )
+  assert.equal(virtualizeProjectionValue('workingDirectoryEnvironment', null, SID), null)
 })
 
 test('D23-5 createSessionStatusMerger(): holds until local baseline, virtualizes per server, re-baselines on shrink or removeServer', () => {

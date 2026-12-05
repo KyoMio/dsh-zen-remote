@@ -2633,5 +2633,162 @@ test('D23-a3 /side: session/fork preserves origin:side, virtualizes child id, an
     workspaceId: toVirtual(SERVER_ID, 'ws-1'),
   })
 
+  // alpha.4 sidechat/fork: unwraps request.sessionId, virtualizes child sessionId,
+  // and virtualizes session/workspace-attach-failed details.
+  relay.invokeThrow = undefined
+  relay.invokes.length = 0
+  relay.invokeValue = { sessionId: 'side-child-3' }
+  const sideForked = await gateway.rpcBridge(
+    'sidechat/fork',
+    { args: { request: { sessionId: VIRTUAL_ID } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(sideForked.ok, true)
+  assert.deepEqual(relay.invokes[0].args, { request: { sessionId: LOCAL_ID } })
+  assert.deepEqual(sideForked.value, { sessionId: toVirtual(SERVER_ID, 'side-child-3') })
+
+  relay.invokeThrow = new RelayError('session/workspace-attach-failed', 'attach failed', 200, undefined, {
+    sessionId: 'side-child-4',
+    workspaceId: 'ws-2',
+  })
+  const sidePartialFail = await gateway.rpcBridge(
+    'sidechat/fork',
+    { args: { request: { sessionId: VIRTUAL_ID } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(sidePartialFail.ok, false)
+  assert.equal(sidePartialFail.error.code, 'session/workspace-attach-failed')
+  assert.deepEqual(sidePartialFail.error.details, {
+    sessionId: toVirtual(SERVER_ID, 'side-child-4'),
+    workspaceId: toVirtual(SERVER_ID, 'ws-2'),
+  })
+
+  // alpha.4 messageFeedback/* throws RemoteError('session/not-found', ..., { sessionId })
+  relay.invokeThrow = new RelayError('session/not-found', 'session is not live', 200, undefined, {
+    sessionId: LOCAL_ID,
+  })
+  const fbErr = await gateway.rpcBridge(
+    'messageFeedback/list',
+    { args: { request: { sessionId: VIRTUAL_ID } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(fbErr.ok, false)
+  assert.equal(fbErr.error.code, 'session/not-found')
+  assert.deepEqual(fbErr.error.details, { sessionId: VIRTUAL_ID })
+
+  handle.uninstall()
+})
+
+test('alpha.4 environmentOption/*: virtualizes handles, routes listDirectories, and checks origin parity on setSelection', async () => {
+  const gateway = new FakeTypertGateway()
+  gateway.spec.rpc = {
+    'environmentOption/listDirectories': {
+      ok: true,
+      value: { path: '/local', root: '/', crumbs: [], directories: [], truncated: false },
+    },
+  }
+  const relay = createFakeRelay()
+  relay.invokeValues['environmentOption/state'] = {
+    hosts: [{ handle: 'ssh-prod', displayName: 'Prod' }],
+    selection: { host: 'ssh-prod', cwd: '/srv/app' },
+    startDirectory: '/srv',
+  }
+  relay.invokeValues['environmentOption/listDirectories'] = {
+    path: '/srv/app',
+    root: '/',
+    crumbs: [],
+    directories: [{ name: 'src', path: '/srv/app/src', hidden: false }],
+    truncated: false,
+  }
+  relay.invokeValues['environmentOption/setSelection'] = { host: 'ssh-prod', cwd: '/srv/app/src' }
+  relay.invokeValues['environmentOption/clearSelection'] = undefined
+  const { handle } = install(gateway, relay)
+
+  // 1. state: unwraps sessionId, virtualizes hosts[*].handle and selection.host
+  const stateRes = await gateway.rpcBridge('environmentOption/state', { args: { sessionId: VIRTUAL_ID } }, undefined, undefined)
+  assert.equal(stateRes.ok, true)
+  assert.deepEqual(relay.invokes[0].args, { sessionId: LOCAL_ID })
+  assert.deepEqual(stateRes.value, {
+    hosts: [{ handle: toVirtual(SERVER_ID, 'ssh-prod'), displayName: 'Prod' }],
+    selection: { host: toVirtual(SERVER_ID, 'ssh-prod'), cwd: '/srv/app' },
+    startDirectory: '/srv',
+  })
+
+  // 2. listDirectories: virtual handle routes to relay unwrapped; local handle passes to local gateway
+  const remoteList = await gateway.rpcBridge(
+    'environmentOption/listDirectories',
+    { args: { handle: toVirtual(SERVER_ID, 'ssh-prod'), path: '/srv/app' } },
+    undefined,
+    undefined,
+  )
+  assert.equal(remoteList.ok, true)
+  assert.deepEqual(relay.invokes[1].args, { handle: 'ssh-prod', path: '/srv/app' })
+  assert.equal(remoteList.value.path, '/srv/app')
+
+  const localList = await gateway.rpcBridge(
+    'environmentOption/listDirectories',
+    { args: { handle: 'local-ssh', path: '/local' } },
+    undefined,
+    undefined,
+  )
+  assert.equal(localList.ok, true)
+  assert.equal(localList.value.path, '/local')
+  assert.equal(relay.invokes.length, 2)
+
+  // 3. setSelection: unwraps matching virtual handle & virtualizes returned host
+  const setOk = await gateway.rpcBridge(
+    'environmentOption/setSelection',
+    { args: { sessionId: VIRTUAL_ID, handle: toVirtual(SERVER_ID, 'ssh-prod'), cwd: '/srv/app/src' } },
+    undefined,
+    undefined,
+  )
+  assert.equal(setOk.ok, true)
+  assert.deepEqual(relay.invokes[2].args, { sessionId: LOCAL_ID, handle: 'ssh-prod', cwd: '/srv/app/src' })
+  assert.deepEqual(setOk.value, { host: toVirtual(SERVER_ID, 'ssh-prod'), cwd: '/srv/app/src' })
+
+  // 4. setSelection: refuses local session + virtual handle, remote session + local handle, and cross-server mismatch
+  const badLocal = await gateway.rpcBridge(
+    'environmentOption/setSelection',
+    { args: { sessionId: 'local-sess', handle: toVirtual(SERVER_ID, 'ssh-prod'), cwd: '/srv' } },
+    undefined,
+    undefined,
+  )
+  assert.equal(badLocal.ok, false)
+  assert.equal(badLocal.error.code, 'remote-unsupported')
+
+  const badRemoteLocalHandle = await gateway.rpcBridge(
+    'environmentOption/setSelection',
+    { args: { sessionId: VIRTUAL_ID, handle: 'local-ssh', cwd: '/srv' } },
+    undefined,
+    undefined,
+  )
+  assert.equal(badRemoteLocalHandle.ok, false)
+  assert.equal(badRemoteLocalHandle.error.code, 'remote-unsupported')
+
+  const badCross = await gateway.rpcBridge(
+    'environmentOption/setSelection',
+    { args: { sessionId: VIRTUAL_ID, handle: toVirtual('deadbeef', 'ssh-other'), cwd: '/srv' } },
+    undefined,
+    undefined,
+  )
+  assert.equal(badCross.ok, false)
+  assert.equal(badCross.error.code, 'remote-mismatch')
+
+  // 5. listDirectories error details virtualize handle/host
+  delete relay.invokeValues['environmentOption/listDirectories']
+  relay.invokeThrow = new RelayError('environmentOption/unknown-host', 'unknown host', 200, undefined, { handle: 'ssh-prod' })
+  const listErr = await gateway.rpcBridge(
+    'environmentOption/listDirectories',
+    { args: { handle: toVirtual(SERVER_ID, 'ssh-prod'), path: '/srv' } },
+    undefined,
+    undefined,
+  )
+  assert.equal(listErr.ok, false)
+  assert.equal(listErr.error.code, 'environmentOption/unknown-host')
+  assert.deepEqual(listErr.error.details, { handle: toVirtual(SERVER_ID, 'ssh-prod') })
+
   handle.uninstall()
 })

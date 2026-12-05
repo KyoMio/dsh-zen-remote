@@ -112,11 +112,18 @@ function ActivityPill(
 }
 
 export type MobileHeaderActionsProps =
-  & PropsRuntime<'conversation.session.header.actions'>
+  & Omit<PropsRuntime<'conversation.session.header.actions'>, 'useSessionStatus'>
   & PropsLocale<typeof NS>
   & {
     useJobs: UseJobs
     watchRows: (sessionId: SessionId) => () => void
+    /**
+     * Per-session UI status map hook — a ≤0.2.2 global standard prop, moved in
+     * dsh 0.2.3-alpha.4 to `@deepseek-ai/dsh-client-ui-session-status` (not
+     * required as a compile-time dependency here). Optional so the reader works
+     * with or without that plugin loaded, falling back to `byId[id].running`.
+     */
+    useSessionStatus?: (<Selected>(selector: (m: ReadonlyMap<SessionId, { running?: boolean | undefined }>) => Selected) => Selected) | undefined
   }
 
 export interface ViewTabInfo {
@@ -180,10 +187,10 @@ export function MobileHeaderActions({
   useEffect(() => watchRows(sessionId), [sessionId, watchRows])
   const subagents = useSessions((s) => s.projectionsBySession[sessionId]?.values.subagentCatalog) ?? []
   const jobs = useJobs((s) => s.rows[sessionId]) ?? []
-  const statuses = useSessionStatus((m) => m)
+  const statuses = useSessionStatus === undefined ? undefined : useSessionStatus((m) => m)
   const byId = useSessions((s) => s.byId)
   const runningOf = (id: SessionId): boolean | undefined =>
-    statuses.get(id)?.running ?? byId[id]?.running
+    statuses?.get(id)?.running ?? byId[id]?.running
   const subagentRunning = subagents.some((e) => runningOf(e.id) === true)
   const jobRunning = jobs.some((j) => j.status === 'running' || j.status === 'stopping')
   const jobBad = jobs.some((j) => j.status === 'failed' || j.status === 'killed')

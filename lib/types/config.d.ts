@@ -122,6 +122,9 @@ export interface ZenRemoteConfig {
     /** Auto-approve hosted mobile grants authenticated by the same Console account
      * without waiting for an interactive desktop click. Default: false. */
     hostedAutoApproveSameAccount: boolean;
+    /** Authorize paired remote clients to inspect and select this host's remote
+     * execution environments (`environmentOption/*`). Default: false. */
+    allowRemoteEnvironments: boolean;
 }
 /** Defaults, one per field — exactly what layer 4 hands back. */
 export declare const DEFAULTS: ZenRemoteConfig;
@@ -246,6 +249,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     logLevel: z<any, any, "volatile">;
     hideInactiveRemoteWorkspaces: z<any, any, "volatile">;
     hostedAutoApproveSameAccount: z<any, any, "volatile">;
+    allowRemoteEnvironments: z<any, any, "volatile">;
     serverUrl: z<any, any, "volatile">;
     deviceToken: z<string, string, "volatile">;
     turnFoldDesktop: z<any, any, "volatile">;
@@ -282,6 +286,7 @@ export declare const Config: z<Schemastery.ObjectS<NoInfer<{
     logLevel: z<any, any, "volatile">;
     hideInactiveRemoteWorkspaces: z<any, any, "volatile">;
     hostedAutoApproveSameAccount: z<any, any, "volatile">;
+    allowRemoteEnvironments: z<any, any, "volatile">;
     serverUrl: z<any, any, "volatile">;
     deviceToken: z<string, string, "volatile">;
     turnFoldDesktop: z<any, any, "volatile">;

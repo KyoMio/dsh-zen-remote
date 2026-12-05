@@ -113,6 +113,10 @@ export interface RelayHandlerOptions {
     serverInfo: RelayServerInfo;
     /** Ancestor lookup for subagent reachability; defaults to "no parent". */
     parentOf?: (id: string) => string | undefined;
+    /** Live volatile toggle authorizing paired remote clients to inspect and
+     * select this host's remote execution environments (`environmentOption/*`).
+     * Defaults to `false` (off). */
+    getAllowRemoteEnvironments?: () => boolean;
     /** The host's `/api` shared-fetch dispatcher (T41b), probed lazily per
      * request: `undefined` — no connection service, or no shared handler —
      * answers 501 `unsupported` instead of touching the network. The wiring

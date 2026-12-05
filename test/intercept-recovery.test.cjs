@@ -982,6 +982,9 @@ test('T34-fix: every client-table method classifies read or write; the T31 write
     'forgePanel/setAutoMerge',
     'sessionStatus/mark',
     'forgePanel/reviewStage',
+    'sidechat/fork',
+    'environmentOption/setSelection',
+    'environmentOption/clearSelection',
   ])
   for (const endpoint of Object.keys(CLIENT_METHOD_FIELDS)) {
     assert.ok(

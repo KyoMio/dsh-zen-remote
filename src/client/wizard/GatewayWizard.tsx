@@ -330,6 +330,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [serverUrl, setServerUrl] = useState('')
   const [hostName, setHostName] = useState('')
   const [autoShare, setAutoShare] = useState(true)
+  const [allowRemoteEnvironments, setAllowRemoteEnvironments] = useState(false)
+  const [allowRemoteEnvsBusy, setAllowRemoteEnvsBusy] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
   const [savingConfig, setSavingConfig] = useState(false)
   const [hostSavedInSession, setHostSavedInSession] = useState(false)
@@ -488,12 +490,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     rowSeededRef.current = true
     const rowName = typeof config.rowValue('serverName') === 'string' ? (config.rowValue('serverName') as string) : ''
     const rowAutoShare = config.rowValue('autoShareNewSessions')
+    const rowAllowRemoteEnvs = config.rowValue('allowRemoteEnvironments')
     const rowClientUrl = typeof config.rowValue('serverUrl') === 'string' ? (config.rowValue('serverUrl') as string) : ''
     if (rowName !== '') {
       setHostName(rowName)
       setClientDeviceName(rowName)
     }
     if (typeof rowAutoShare === 'boolean') setAutoShare(rowAutoShare)
+    if (typeof rowAllowRemoteEnvs === 'boolean') setAllowRemoteEnvironments(rowAllowRemoteEnvs)
     if (rowClientUrl !== '') setClientServerUrl(rowClientUrl)
     if (effectiveClient) {
       setWizardRole('client')
@@ -1045,6 +1049,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         await props.saveRowFields({
           role: targetHostSaveRole(keepPeerRole),
           autoShareNewSessions: autoShare,
+          allowRemoteEnvironments,
           ...(hostName.trim() !== '' ? { serverName: hostName.trim() } : {}),
         })
         setProbedRole(keepPeerRole ? 'peer' : 'host')
@@ -1091,6 +1096,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         const baseFields: Record<string, unknown> = {
           role: targetHostSaveRole(keepPeerRole),
           autoShareNewSessions: autoShare,
+          allowRemoteEnvironments,
           ...(hostName.trim() !== '' ? { serverName: hostName.trim() } : {}),
         }
         if (path === 'lan') {
@@ -1573,6 +1579,20 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }
 
+  const toggleAllowRemoteEnvironments = async (next: boolean): Promise<void> => {
+    if (allowRemoteEnvsBusy || disabled) return
+    const prev = allowRemoteEnvironments
+    setAllowRemoteEnvironments(next)
+    setAllowRemoteEnvsBusy(true)
+    try {
+      await props.saveRowFields({ allowRemoteEnvironments: next })
+    } catch {
+      setAllowRemoteEnvironments(prev)
+    } finally {
+      setAllowRemoteEnvsBusy(false)
+    }
+  }
+
   const decideHostedPending = async (pendingId: string, action: 'approve-hosted' | 'reject-hosted'): Promise<void> => {
     if (hostedActionBusyId !== null || disabled) return
     setHostedActionBusyId(pendingId)
@@ -1811,6 +1831,19 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         })}
                 </p>
               </div>
+            </div>
+
+            <div className="zr-wizard-switchRow">
+              <div className="zr-wizard-bridgeMeta">
+                <span className="zr-wizard-lightName">{t('settings.fieldAllowRemoteEnvironments')}</span>
+                <span className="zr-wizard-hint">{t('wizard.allowRemoteEnvironmentsHint')}</span>
+              </div>
+              <Switch
+                checked={allowRemoteEnvironments}
+                disabled={disabled || allowRemoteEnvsBusy}
+                label={t('settings.fieldAllowRemoteEnvironments')}
+                onChange={(next) => { void toggleAllowRemoteEnvironments(next) }}
+              />
             </div>
 
             <div className="zr-wizard-footer">
@@ -2081,6 +2114,19 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
               )
             })()}
 
+            <div className="zr-wizard-switchRow">
+              <div className="zr-wizard-bridgeMeta">
+                <span className="zr-wizard-lightName">{t('settings.fieldAllowRemoteEnvironments')}</span>
+                <span className="zr-wizard-hint">{t('wizard.allowRemoteEnvironmentsHint')}</span>
+              </div>
+              <Switch
+                checked={allowRemoteEnvironments}
+                disabled={disabled || allowRemoteEnvsBusy}
+                label={t('settings.fieldAllowRemoteEnvironments')}
+                onChange={(next) => { void toggleAllowRemoteEnvironments(next) }}
+              />
+            </div>
+
             <div className="zr-wizard-footer">
               <div className="zr-wizard-row">
                 <button
@@ -2347,6 +2393,18 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   </div>
                 </>
               )}
+              <div className="zr-wizard-switchRow">
+                <div className="zr-wizard-bridgeMeta">
+                  <span className="zr-wizard-lightName">{t('settings.fieldAllowRemoteEnvironments')}</span>
+                  <span className="zr-wizard-hint">{t('wizard.allowRemoteEnvironmentsHint')}</span>
+                </div>
+                <Switch
+                  checked={allowRemoteEnvironments}
+                  disabled={disabled || allowRemoteEnvsBusy}
+                  label={t('settings.fieldAllowRemoteEnvironments')}
+                  onChange={(next) => { void toggleAllowRemoteEnvironments(next) }}
+                />
+              </div>
               {serverScopeBridges.length > 0 ? (
                 <div className="zr-wizard-bridgeSection">
                   <div className="zr-wizard-bridgeHead">
@@ -2427,6 +2485,19 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 </p>
                 <p className="zr-wizard-overviewSub">{statusSummary.text}</p>
               </div>
+            </div>
+
+            <div className="zr-wizard-switchRow">
+              <div className="zr-wizard-bridgeMeta">
+                <span className="zr-wizard-lightName">{t('settings.fieldAllowRemoteEnvironments')}</span>
+                <span className="zr-wizard-hint">{t('wizard.allowRemoteEnvironmentsHint')}</span>
+              </div>
+              <Switch
+                checked={allowRemoteEnvironments}
+                disabled={disabled || allowRemoteEnvsBusy}
+                label={t('settings.fieldAllowRemoteEnvironments')}
+                onChange={(next) => { void toggleAllowRemoteEnvironments(next) }}
+              />
             </div>
 
             <div className="zr-wizard-footer">
@@ -2834,6 +2905,17 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           />
                           <span>{t('wizard.autoShare')}</span>
                         </label>
+
+                        <label className="zr-wizard-checkRow">
+                          <input
+                            type="checkbox"
+                            checked={allowRemoteEnvironments}
+                            disabled={disabled}
+                            onChange={(event) => setAllowRemoteEnvironments(event.target.checked)}
+                          />
+                          <span>{t('wizard.allowRemoteEnvironments')}</span>
+                        </label>
+                        <p className="zr-wizard-hint">{t('wizard.allowRemoteEnvironmentsHint')}</p>
                       </div>
 
                       {path === 'lan' ? (

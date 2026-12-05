@@ -233,6 +233,14 @@ export interface RelayHandshake {
    * (`not-on-server`). Never normalized into `{}` here.
    */
   plugins?: Record<string, ServerPluginEntry>
+  /**
+   * The server's relayed capability vocabulary, verbatim. Today the only entry
+   * is `models/catalog` — the relay registers the new catalog endpoint and
+   * translates at the host boundary. `undefined` from an older relay whose
+   * handshake predates the field: callers must read that as "legacy
+   * vocabulary only", never as "no capabilities at all".
+   */
+  capabilities?: readonly string[]
 }
 
 /**
@@ -1541,6 +1549,11 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         // malformed field stays `undefined` so the comparison reads
         // server-too-old, never a silently empty table.
         ...(isRecord(payload.plugins) ? { plugins: payload.plugins as Record<string, ServerPluginEntry> } : {}),
+        // Preserve server capabilities verbatim; an omitted field stays
+        // `undefined` so callers route to legacy endpoints on older relays.
+        ...(Array.isArray(payload.capabilities)
+          ? { capabilities: payload.capabilities.filter((item): item is string => typeof item === 'string') }
+          : {}),
       }
       // Interface compatibility (T42): compare the handshake's group map
       // against this side's own, right here where both are fresh. A compute

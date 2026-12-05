@@ -1,4 +1,4 @@
-import type { ClientContext } from '../compat/types.ts'
+import type { ClientContext, SessionId } from '../compat/types.ts'
 import { mainSessionIdOf } from '../compat/types.ts'
 import { dotState } from '../session-dot.ts'
 
@@ -22,16 +22,30 @@ export function installHeaderStatusDot(ctx: ClientContext): void {
       const { byId } = ctx.sessions.list.getSnapshot()
       const current = mainSessionIdOf(byId)
       const row = current === undefined ? undefined : byId[current]
-      const status = current === undefined ? undefined
-        : ctx.get('uiSession')?.sessionStatus.getSnapshot().get(current)
-      const pending = status?.pendingInteraction !== undefined && status.pendingInteraction !== null
+      // Pending interaction source: read `uiSession.sessionStatus` when
+      // `@deepseek-ai/dsh-client-ui-session-status` (or ≤0.2.2 core) provides
+      // it, and fall back to `uiSession.pendingInteractions` (provided directly
+      // by `dsh-client-ui-session` since 0.2.3-alpha.4) when that plugin is
+      // absent. Either way the answer reduces to one boolean for the session.
+      const uiSession = ctx.get('uiSession') as {
+        sessionStatus?: { getSnapshot(): ReadonlyMap<SessionId, { pendingInteraction?: unknown }>, subscribe(l: () => void): () => void } | undefined
+        pendingInteractions?: { getSnapshot(): ReadonlyMap<SessionId, unknown>, subscribe(l: () => void): () => void } | undefined
+      } | undefined
+      const pending = current === undefined ? false
+        : uiSession?.sessionStatus !== undefined
+          ? uiSession.sessionStatus.getSnapshot().get(current)?.pendingInteraction != null
+          : uiSession?.pendingInteractions?.getSnapshot().get(current) != null
       const state = row === undefined ? undefined : dotState(row, pending)
       if (state === undefined) frame.removeAttribute('data-mobile-nav-dot')
       else frame.setAttribute('data-mobile-nav-dot', state)
     }
     apply()
     const unsubscribes: Array<() => void> = [ctx.sessions.list.subscribe(apply)]
-    const statusSource = ctx.get('uiSession')?.sessionStatus
+    const uiSessionForWatch = ctx.get('uiSession') as {
+      sessionStatus?: { subscribe(l: () => void): () => void } | undefined
+      pendingInteractions?: { subscribe(l: () => void): () => void } | undefined
+    } | undefined
+    const statusSource = uiSessionForWatch?.sessionStatus ?? uiSessionForWatch?.pendingInteractions
     if (statusSource !== undefined) unsubscribes.push(statusSource.subscribe(apply))
     return () => {
       for (const off of unsubscribes) off()
