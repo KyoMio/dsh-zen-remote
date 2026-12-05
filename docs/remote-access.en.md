@@ -626,4 +626,4 @@ Installing a plugin runs third-party code with your own permissions; being liste
 
 ## License
 
-MIT. The gateway `lib/lan-gate-server.cjs` extends `dsh-mobile-gate`; original MIT copyright/license retained — see [LICENSE](../LICENSE).
+MIT. Portions of `lib/lan-gate-server.cjs` derive from and extend `dsh-mobile-gate`; see [LICENSE](../LICENSE) and [NOTICE.md](../NOTICE.md).
