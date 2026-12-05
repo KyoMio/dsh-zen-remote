@@ -15,6 +15,7 @@
 <a href="https://www.npmjs.com/package/dsh-zen-remote"><img src="https://img.shields.io/npm/dm/dsh-zen-remote?style=flat-square&color=0B7285&label=downloads" alt="npm downloads"></a>
 <a href="https://github.com/KyoMio/dsh-zen-remote/actions/workflows/publish.yml"><img src="https://img.shields.io/github/actions/workflow/status/KyoMio/dsh-zen-remote/publish.yml?style=flat-square&label=publish&logo=githubactions&logoColor=white" alt="publish workflow"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0B7285?style=flat-square" alt="MIT"></a>
+<a href="https://dsh-plugin.org/plugins/kyomio/dsh-zen-remote"><img src="https://dsh-plugin.org/badges/listed.svg" alt="Listed on dsh-plugin.org"></a>
 <br>
 <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.1.7%20%E2%80%93%200.2.x-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.1.7 – 0.2.x">
 <img src="https://img.shields.io/node/v/dsh-zen-remote?style=flat-square&color=339933&logo=nodedotjs&logoColor=white" alt="Node">
@@ -23,7 +24,7 @@
 <img src="https://img.shields.io/badge/PWA-Web%20Push-5A0FC8?style=flat-square&logo=pwa&logoColor=white" alt="PWA + Web Push">
 </p>
 
-<p align="center"><a href="README.md">English</a></p>
+<p align="center"><a href="https://zen-remote.com/">官方网站</a> · <a href="https://zen-remote.com/docs/quickstart">在线文档与快速上手</a> · <a href="https://zen-remote.com/docs/self-hosted-quickstart">独立配对与自建教程</a> · <a href="README.md">English</a></p>
 
 **dsh-zen-remote 是什么？** 一个 DeepSeek Harness 开源插件：将多台电脑连成端到端加密的虚拟组网——设备无需公网 IP，中继网关可完全自建掌控；同时提供手机 PWA 与锁屏推送，也可指定主服务端与桌面客户端点对点配对。在 DSH「插件」页添加 `dsh-zen-remote` 安装，无头服务器可运行 `npx dsh-zen-remote setup`。MIT 开源。
 
@@ -460,6 +461,7 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 
 | 文档 | 内容范围 |
 | --- | --- |
+| [官方网站与在线文档](https://zen-remote.com/) | 图文上手教程、[5 步快速开始](https://zen-remote.com/docs/quickstart)、[不使用官方网关教程](https://zen-remote.com/docs/self-hosted-quickstart)与实战文章 |
 | [公网接入与中继协议](docs/remote-access.md) | 反向代理配置、设备角色与配对、中继方法表、节点虚拟组网、安全边界 |
 | [界面设计文档](docs/interface.md) | 响应式断点、设置与向导部件、移动端安全区体系、兼容插件清单 |
 | [插件桥开发文档](docs/plugin-bridge.md) | 协作声明接口、WebSocket 字节/JSON 帧隧道、Fail-Closed `503` 约定 |
@@ -467,7 +469,7 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 
 ## 上游致谢
 
-本插件的界面层衍生自 [mexiaosqwq/dsh-web-mobile](https://github.com/mexiaosqwq/dsh-web-mobile)，通道层衍生自 [zylzyqzz/dsh-mobile-pwa](https://github.com/zylzyqzz/dsh-mobile-pwa)（其自身衍生自 [Bernardxu123/dsh-mobile-gate](https://github.com/Bernardxu123/dsh-mobile-gate)），均为 MIT，原始版权行保留在 [LICENSE](LICENSE)。
+本插件的界面层部分复用并衍生自 [mexiaosqwq/dsh-web-mobile](https://github.com/mexiaosqwq/dsh-web-mobile)，通道层部分复用并衍生自 [zylzyqzz/dsh-mobile-pwa](https://github.com/zylzyqzz/dsh-mobile-pwa)（其自身衍生自 [Bernardxu123/dsh-mobile-gate](https://github.com/Bernardxu123/dsh-mobile-gate)），均为 MIT，原始版权与复用范围说明保留在 [NOTICE.md](NOTICE.md)。
 
 ## 常见问题（Q&A）
 

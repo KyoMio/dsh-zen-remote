@@ -15,6 +15,7 @@
 <a href="https://www.npmjs.com/package/dsh-zen-remote"><img src="https://img.shields.io/npm/dm/dsh-zen-remote?style=flat-square&color=0B7285&label=downloads" alt="npm downloads"></a>
 <a href="https://github.com/KyoMio/dsh-zen-remote/actions/workflows/publish.yml"><img src="https://img.shields.io/github/actions/workflow/status/KyoMio/dsh-zen-remote/publish.yml?style=flat-square&label=publish&logo=githubactions&logoColor=white" alt="publish workflow"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0B7285?style=flat-square" alt="MIT"></a>
+<a href="https://dsh-plugin.org/plugins/kyomio/dsh-zen-remote"><img src="https://dsh-plugin.org/badges/listed.svg" alt="Listed on dsh-plugin.org"></a>
 <br>
 <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.1.7%20%E2%80%93%200.2.x-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.1.7 – 0.2.x">
 <img src="https://img.shields.io/node/v/dsh-zen-remote?style=flat-square&color=339933&logo=nodedotjs&logoColor=white" alt="Node">
@@ -23,7 +24,7 @@
 <img src="https://img.shields.io/badge/PWA-Web%20Push-5A0FC8?style=flat-square&logo=pwa&logoColor=white" alt="PWA + Web Push">
 </p>
 
-<p align="center"><a href="README.zh-CN.md">中文文档</a></p>
+<p align="center"><a href="https://zen-remote.com/en">Website</a> · <a href="https://zen-remote.com/en/docs/quickstart">Quickstart Docs</a> · <a href="https://zen-remote.com/en/docs/self-hosted-quickstart">Self-Hosted Guide</a> · <a href="README.zh-CN.md">中文文档</a></p>
 
 **What is dsh-zen-remote?** An open-source plugin for DeepSeek Harness that links your computers into an end-to-end encrypted virtual mesh — no public IPs on your machines, and you control the self-hosted gateway. It also provides a phone PWA with lock-screen push notifications, or pairs specific hosts and desktops directly. Install via DSH Plugins (`dsh-zen-remote`) or `npx dsh-zen-remote setup`. MIT licensed.
 
@@ -460,6 +461,7 @@ In depth: [Public Access &amp; Relay Protocol](docs/remote-access.en.md) · [Int
 
 | Document | Scope |
 | --- | --- |
+| [Official Website &amp; Online Docs](https://zen-remote.com/en) | Visual walkthroughs, [5-step Quickstart](https://zen-remote.com/en/docs/quickstart), [Direct Pairing &amp; Self-Hosted Guide](https://zen-remote.com/en/docs/self-hosted-quickstart), and articles |
 | [Public Access &amp; Relay Protocol](docs/remote-access.en.md) | Reverse proxy snippets, device roles &amp; pairing, relay methods, peer virtual networking, security boundaries |
 | [Interface Design](docs/interface.md) | Responsive breakpoints, settings &amp; wizard components, mobile safe-area system, compatible plugins |
 | [Plugin Bridge Guide](docs/plugin-bridge.md) | Bridge declaration API, WebSocket byte/JSON-frame tunneling, fail-closed `503` contract |
@@ -467,7 +469,7 @@ In depth: [Public Access &amp; Relay Protocol](docs/remote-access.en.md) · [Int
 
 ## Upstream credits
 
-This plugin's interface layer derives from [mexiaosqwq/dsh-web-mobile](https://github.com/mexiaosqwq/dsh-web-mobile), and its channel layer from [zylzyqzz/dsh-mobile-pwa](https://github.com/zylzyqzz/dsh-mobile-pwa) (itself derived from [Bernardxu123/dsh-mobile-gate](https://github.com/Bernardxu123/dsh-mobile-gate)), both MIT. The original copyright lines are preserved in [LICENSE](LICENSE).
+Portions of this plugin's interface layer derive from [mexiaosqwq/dsh-web-mobile](https://github.com/mexiaosqwq/dsh-web-mobile), and portions of its channel layer derive from [zylzyqzz/dsh-mobile-pwa](https://github.com/zylzyqzz/dsh-mobile-pwa) (itself derived from [Bernardxu123/dsh-mobile-gate](https://github.com/Bernardxu123/dsh-mobile-gate)), both MIT. The original copyright notices are preserved in [NOTICE.md](NOTICE.md).
 
 ## Q&A
 
