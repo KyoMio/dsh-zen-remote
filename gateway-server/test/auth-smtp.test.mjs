@@ -178,6 +178,8 @@ function createMockSmtp(options = {}) {
         conn.sock.write(caps.map((cap, i) => `${i === caps.length - 1 ? '250 ' : '250-'}${cap}`).join('\r\n') + '\r\n');
       } else if (up === 'STARTTLS' && opts.stallAfterStarttls) {
         writeLine('220 2.0.0 Ready to start TLS');
+        sock.removeAllListeners('data');
+        conn.buf = '';
       } else if (up === 'STARTTLS' && opts.security === 'starttls') {
         writeLine('220 2.0.0 Ready to start TLS');
         sock.removeAllListeners('data');
