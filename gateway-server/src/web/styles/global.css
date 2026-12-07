@@ -792,60 +792,14 @@ button {
   margin: 0;
 }
 
-.invite-expired-status {
+.invite-action-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--danger);
-}
-
-.invite-expired-alert {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 12px 14px;
-  border: 1px solid var(--danger);
-  border-radius: 6px;
-  background: var(--danger-tint);
-}
-
-.invite-expired-icon {
-  flex: none;
-  margin-top: 2px;
-  color: var(--danger);
-}
-
-.invite-expired-body {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-  flex: 1;
-}
-
-.invite-expired-title {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 600;
-  line-height: 1.35;
-  color: var(--danger);
-}
-
-.invite-expired-desc {
-  margin: 0;
-  font-size: 13px;
-  line-height: 1.45;
-  color: var(--ink-2);
-}
-
-.invite-reset-btn {
-  align-self: flex-start;
-  margin-top: 6px;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+  gap: 5px;
+  flex-shrink: 0;
+  padding: 4px 10px;
+  min-height: 28px;
+  font-size: 12px;
 }
 
 .invite-box {
@@ -858,14 +812,17 @@ button {
   background: var(--surface-2);
 }
 
-.invite-box.is-expired {
+.invite-box.is-empty {
   border-style: dashed;
-  border-color: var(--line-strong);
-  opacity: 0.62;
 }
 
-.invite-box.is-expired .invite-key {
-  text-decoration: line-through;
+.invite-placeholder {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
   color: var(--ink-3);
 }
 
@@ -882,10 +839,6 @@ button {
   margin: 0;
   font-size: 12px;
   color: var(--ink-3);
-}
-
-.invite-hint.is-expired {
-  color: var(--ink-2);
 }
 
 .invite-parts-anchor {
@@ -915,6 +868,21 @@ button {
 .invite-parts-summary:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+.invite-parts-summary.is-disabled {
+  background: none;
+  border: 0;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  color: var(--ink-3);
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.invite-parts-summary.is-disabled::before {
+  content: '▸ ';
 }
 
 .invite-parts-list {
@@ -2417,11 +2385,6 @@ html[data-theme='dark'] dialog.modal::backdrop {
   }
 
   /* 单列窄屏：分项复制回退到正常文档流，不盖住下方设备表 */
-  .invite-reset-btn {
-    width: 100%;
-    justify-content: center;
-  }
-
   .invite-parts-list {
     position: static;
     margin-top: 8px;

@@ -169,7 +169,7 @@ node --experimental-sqlite dist/main.js
 ## 部署之后：三步建起一张网
 
 1. **登录控制台**：浏览器打开 `http://<主机>:19393/`，用初始管理员账号登录（密码在首次启动日志里；登录后改掉）。
-2. **创建虚拟网络**：选好成员上限与准入方式（口令邀请 / 人工审批 / 两者组合），创建后生成一条 `zr-net://…` 邀请链接。
+2. **创建虚拟网络**：选好成员上限与准入方式（口令邀请 / 人工审批 / 两者组合）；创建后默认不自动生成邀请链接，需要邀请新设备时在网络概览里点击「生成邀请链接」按需生成一条 `zr-net://…` 邀请链接（纯人工审批网络始终提供无口令入网链接）。
 3. **把邀请链接发给成员**：每台电脑在 `dsh-zen-remote` 插件的配置向导里选「节点端」并粘贴这条链接即可入网；开启人工审批的网络，新设备会出现在控制台的待审批列表里，点批准后自动上线。
 
 插件侧的入网步骤与数据如何加密传输，见主仓库 [../README.zh-CN.md](../README.zh-CN.md) 的「场景 C」与 [../docs/remote-access.md](../docs/remote-access.md) 的「节点端（peer）与虚拟网络组网」。
@@ -178,7 +178,7 @@ node --experimental-sqlite dist/main.js
 
 ## 邀请链接格式（`zr-net://`）
 
-Invite keys expire after **7 days** and authorize at most **10 devices** by default. Creation and rotation accept `inviteTtlHours` (integer `1–720`, default `168`) and `inviteMaxUses` (integer `1–1000`, default `10`). The console shows expiry and usage and can regenerate the link. Existing members can still reconnect; manual approvals do not consume uses. Existing links receive a seven-day migration grace period.
+新建网络默认不自动签发入网口令，需由用户在控制台点击「生成邀请链接」或调用 `POST /api/v1/networks/:id/rotate-key` 按需生成。默认有效期为 **30 分钟**、最多授权 **10 台设备**（支持传 `inviteTtlMinutes` `1–43200` 默认 `30` 或 `inviteTtlHours` `1–720`，以及 `inviteMaxUses` `1–1000` 默认 `10`）。到期或次数用尽后静默失效并禁用复制与分项复制，已入网设备可正常重连，人工审批不消耗次数，属主 OAuth 授权也不依赖有效邀请链接。从旧版本升级时，既有链接会保留 7 天迁移宽限期。
 
 控制台为每个网络生成的邀请链接统一只有 `zr-net://` 一种格式：
 
@@ -186,7 +186,7 @@ Invite keys expire after **7 days** and authorize at most **10 devices** by defa
 zr-net://<主机>[:<端口>]/<网络ID>[?tls=0|1][#<入网口令>]
 ```
 
-- `<网络ID>` 固定 16 位小写十六进制。每个网络（含仅人工审批的）创建时都会生成一个入网口令，控制台复制的完整链接始终带 `#<入网口令>` 后缀。在口令邀请 / 两者组合的准入方式下，`#<入网口令>` 是首次入网的免审凭证；在仅人工审批方式下口令不参与准入判定，手工删去 `#...` 也能正常提交入网申请（控制台的分项复制区会提示「手动审批模式无需入网口令」）。
+- `<网络ID>` 固定 16 位小写十六进制。口令邀请 / 两者组合的准入方式在按需生成有效邀请链接后，控制台复制的完整链接会带 `#<入网口令>` 后缀，作为首次入网的免审凭证；在仅人工审批方式下口令不参与准入判定，链接本身也不附带 `#<入网口令>`（控制台的分项复制区会提示「手动审批模式无需入网口令」）。
 - **省略端口时按 19393 处理**。站点走标准端口反代（HTTPS 443 / HTTP 80）时，控制台生成的链接会显式带上 `:443` / `:80`，避免被节点误回落到 19393；写了其他端口则原样保留。
 - `?tls=0|1` 只在传输方式与主机默认推断**不一致**时出现：回环、私网 IPv4（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）、链路本地、IPv6 ULA、CGNAT/Tailscale（`100.64.0.0/10`）与 `.local` / `.lan` 域名默认走明文，其余公网地址默认走 TLS。因此公网裸 IP 跑明文会带 `?tls=0`（如 `zr-net://203.0.113.10:19393/<网络ID>?tls=0#<口令>`），私网 IP 挂了 TLS 反代则会带 `?tls=1`（如 `zr-net://192.168.1.10/<网络ID>?tls=1#<口令>`）。
 - 节点端仍兼容**读取**旧式 `zr-net+insecure://`（等价默认明文）与 `zr-nets://`（等价默认 TLS）前缀，但新链接一律输出 `zr-net://`；手写链接也请统一用 `zr-net://` 加 `?tls=0|1`，不要再输出这两种旧前缀。

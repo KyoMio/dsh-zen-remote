@@ -1215,7 +1215,7 @@ export class PeerWsHub {
     // 字段，维持既有 deny + 关闭语义；多余字段对旧网关无影响（additive）。
     const pauseHold = message['pauseHold'] === true;
     let joinKeyMatched = false;
-    if (typeof proof === 'string') {
+    if (typeof proof === 'string' && network.joinKeyEnc !== '') {
       try {
         const joinKey = decryptSecret(network.joinKeyEnc, this.masterKey);
         joinKeyMatched = verifyJoinKeyProofHex({ joinKey, networkId, nodeId, challengeHex, proofHex: proof });

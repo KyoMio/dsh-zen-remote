@@ -15,6 +15,7 @@ import {
   DEFAULT_GROUP_CODE,
   DEFAULT_GROUP_ID,
   DEFAULT_GROUP_NAME,
+  DEFAULT_INVITE_MAX_USES,
   QUOTA_SETTINGS_KEYS,
   SETTINGS_KEYS,
   SEAT_OCCUPYING_STATUSES,
@@ -27,6 +28,7 @@ import {
   encodeSettingsValue,
   parseExtendedSettingsRows,
   parseSettingsRows,
+  resolveInviteTtlMs,
   validateGroupInput,
   PEER_DIRECT_MAX_RTT_MS_DEFAULT,
 } from './types.js';
@@ -44,6 +46,7 @@ import type {
   ExtendedSettingsPatch,
   ExtendedSystemSettings,
   GatewayStore,
+  InviteLinkOptions,
   IssueEmailOtpInput,
   JoinAttemptInput,
   MemberProfilePatch,
@@ -106,7 +109,7 @@ const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
   // 旧库平滑迁移：与下方 users 三条同款 ADD COLUMN IF NOT EXISTS（peer-network-switch T3）
   `ALTER TABLE networks ADD COLUMN IF NOT EXISTS peer_direct_max_rtt_ms INTEGER NOT NULL DEFAULT ${PEER_DIRECT_MAX_RTT_MS_DEFAULT}`,
   'ALTER TABLE networks ADD COLUMN IF NOT EXISTS join_key_expires_at TIMESTAMPTZ',
-  "UPDATE networks SET join_key_expires_at = CURRENT_TIMESTAMP + INTERVAL '7 days' WHERE join_key_expires_at IS NULL",
+  "UPDATE networks SET join_key_expires_at = CURRENT_TIMESTAMP + INTERVAL '7 days' WHERE join_key_expires_at IS NULL AND join_key_enc <> ''",
   'ALTER TABLE networks ADD COLUMN IF NOT EXISTS join_key_max_uses INTEGER NOT NULL DEFAULT 10',
   'ALTER TABLE networks ADD COLUMN IF NOT EXISTS join_key_uses INTEGER NOT NULL DEFAULT 0',
   `CREATE TABLE IF NOT EXISTS network_members (
@@ -258,7 +261,7 @@ function mapNetworkRow(row: Row): NetworkRecord {
     name: str(row.name),
     admissionMode: str(row.admission_mode) as AdmissionMode,
     joinKeyEnc: str(row.join_key_enc),
-    joinKeyExpiresAt: toIso(row.join_key_expires_at),
+    joinKeyExpiresAt: optIso(row.join_key_expires_at),
     joinKeyMaxUses: toNum(row.join_key_max_uses),
     joinKeyUses: toNum(row.join_key_uses),
     maxPeers: toNum(row.max_peers),
@@ -1205,6 +1208,8 @@ export class PgStore implements GatewayStore {
         }
       }
       const id = randomBytes(8).toString('hex');
+      const joinKeyEnc = input.joinKeyEnc ?? '';
+      const hasInvite = joinKeyEnc !== '';
       const inserted = await tx(
         'INSERT INTO networks (id, owner_id, name, admission_mode, join_key_enc, max_peers, peer_direct_max_rtt_ms, created_at, join_key_expires_at, join_key_max_uses) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *',
         [
@@ -1212,12 +1217,12 @@ export class PgStore implements GatewayStore {
           input.ownerId,
           input.name,
           input.admissionMode,
-          input.joinKeyEnc,
+          joinKeyEnc,
           input.maxPeers,
           input.peerDirectMaxRttMs ?? PEER_DIRECT_MAX_RTT_MS_DEFAULT,
           new Date(),
-          new Date(Date.now() + (input.inviteTtlHours ?? 168) * 3600_000),
-          input.inviteMaxUses ?? 10,
+          hasInvite ? new Date(Date.now() + resolveInviteTtlMs(input)) : null,
+          hasInvite ? (input.inviteMaxUses ?? DEFAULT_INVITE_MAX_USES) : 0,
         ],
       );
       return mapNetworkRow(inserted.rows[0] as Row);
@@ -1266,8 +1271,8 @@ export class PgStore implements GatewayStore {
     return this.getNetwork(id);
   }
 
-  async rotateNetworkJoinKey(id: string, newJoinKeyEnc: string, options: { inviteTtlHours?: number; inviteMaxUses?: number } = {}): Promise<void> {
-    await this.query('UPDATE networks SET join_key_enc = $2, join_key_expires_at = $3, join_key_max_uses = $4, join_key_uses = 0 WHERE id = $1', [id, newJoinKeyEnc, new Date(Date.now() + (options.inviteTtlHours ?? 168) * 3600_000), options.inviteMaxUses ?? 10]);
+  async rotateNetworkJoinKey(id: string, newJoinKeyEnc: string, options: InviteLinkOptions = {}): Promise<void> {
+    await this.query('UPDATE networks SET join_key_enc = $2, join_key_expires_at = $3, join_key_max_uses = $4, join_key_uses = 0 WHERE id = $1', [id, newJoinKeyEnc, new Date(Date.now() + resolveInviteTtlMs(options)), options.inviteMaxUses ?? DEFAULT_INVITE_MAX_USES]);
   }
 
   async deleteNetwork(id: string): Promise<void> {
@@ -1311,11 +1316,16 @@ export class PgStore implements GatewayStore {
       const effectiveMax = input.maxPeersCap !== undefined
         ? Math.min(toNum(networkRow.max_peers), input.maxPeersCap)
         : toNum(networkRow.max_peers);
-      const inviteUsable = Date.now() < Date.parse(toIso(networkRow.join_key_expires_at)) && toNum(networkRow.join_key_uses) < toNum(networkRow.join_key_max_uses);
-      const inviteMatched = input.joinKeyMatched && input.verifiedJoinKeyEnc === str(networkRow.join_key_enc);
+      const storedKeyEnc = str(networkRow.join_key_enc);
+      const expiresAtRaw = optIso(networkRow.join_key_expires_at);
+      const expiresAtMs = expiresAtRaw === null ? NaN : Date.parse(expiresAtRaw);
+      const inviteUsable = storedKeyEnc !== ''
+        && Number.isFinite(expiresAtMs)
+        && Date.now() < expiresAtMs
+        && toNum(networkRow.join_key_uses) < toNum(networkRow.join_key_max_uses);
+      const inviteMatched = input.joinKeyMatched && storedKeyEnc !== '' && input.verifiedJoinKeyEnc === storedKeyEnc;
       const pairing = input.pairingOwnerId !== undefined;
-      if (pairing && (input.pairingOwnerId !== str(networkRow.owner_id) || decisionExisting?.status === 'revoked' ||
-          (decisionExisting !== null && decisionExisting.publicKeyHex !== input.publicKeyHex))) return null;
+      if (pairing && input.pairingOwnerId !== str(networkRow.owner_id)) return null;
       const decision = decideJoinAttempt({
         admissionMode: str(networkRow.admission_mode) as AdmissionMode,
         maxPeers: effectiveMax,

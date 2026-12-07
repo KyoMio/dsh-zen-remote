@@ -24,7 +24,14 @@ import {
   sendOk,
 } from './auth.js';
 import type { RouteContext, RouteDef } from './auth.js';
-import { PEER_DIRECT_MAX_RTT_MS_MAX, PEER_DIRECT_MAX_RTT_MS_MIN } from '../store/types.js';
+import {
+  DEFAULT_INVITE_MAX_USES,
+  DEFAULT_INVITE_TTL_MINUTES,
+  MAX_INVITE_TTL_MINUTES,
+  MIN_INVITE_TTL_MINUTES,
+  PEER_DIRECT_MAX_RTT_MS_MAX,
+  PEER_DIRECT_MAX_RTT_MS_MIN,
+} from '../store/types.js';
 import { parseStoredAdvancedTuning } from '../store/advanced-tuning.js';
 import type {
   AdmissionMode,
@@ -43,14 +50,34 @@ function generateJoinKey(): string {
   return randomBytes(32).toString('hex');
 }
 
-function readInviteOptions(body: Record<string, unknown>): { inviteTtlHours: number; inviteMaxUses: number } {
-  const inviteTtlHours = body['inviteTtlHours'] === undefined ? 168 : body['inviteTtlHours'];
-  const inviteMaxUses = body['inviteMaxUses'] === undefined ? 10 : body['inviteMaxUses'];
-  if (!Number.isInteger(inviteTtlHours) || typeof inviteTtlHours !== 'number' || inviteTtlHours < 1 || inviteTtlHours > 720 ||
-      !Number.isInteger(inviteMaxUses) || typeof inviteMaxUses !== 'number' || inviteMaxUses < 1 || inviteMaxUses > 1000) {
-    throw new ApiError(400, 'INVALID_REQUEST', 'inviteTtlHours must be 1..720 and inviteMaxUses must be 1..1000 integers');
+function readInviteOptions(body: Record<string, unknown>): { inviteTtlMinutes: number; inviteMaxUses: number } {
+  const rawMinutes = body['inviteTtlMinutes'];
+  const rawHours = body['inviteTtlHours'];
+  if (rawMinutes !== undefined && rawHours !== undefined) {
+    throw new ApiError(400, 'INVALID_REQUEST', 'specify either inviteTtlMinutes or inviteTtlHours, not both');
   }
-  return { inviteTtlHours, inviteMaxUses };
+  let inviteTtlMinutes: number = DEFAULT_INVITE_TTL_MINUTES;
+  if (rawMinutes !== undefined) {
+    if (!Number.isInteger(rawMinutes) || typeof rawMinutes !== 'number' ||
+        rawMinutes < MIN_INVITE_TTL_MINUTES || rawMinutes > MAX_INVITE_TTL_MINUTES) {
+      throw new ApiError(
+        400,
+        'INVALID_REQUEST',
+        `inviteTtlMinutes must be an integer in ${MIN_INVITE_TTL_MINUTES}..${MAX_INVITE_TTL_MINUTES}`,
+      );
+    }
+    inviteTtlMinutes = rawMinutes;
+  } else if (rawHours !== undefined) {
+    if (!Number.isInteger(rawHours) || typeof rawHours !== 'number' || rawHours < 1 || rawHours > 720) {
+      throw new ApiError(400, 'INVALID_REQUEST', 'inviteTtlHours must be an integer in 1..720');
+    }
+    inviteTtlMinutes = rawHours * 60;
+  }
+  const inviteMaxUses = body['inviteMaxUses'] === undefined ? DEFAULT_INVITE_MAX_USES : body['inviteMaxUses'];
+  if (!Number.isInteger(inviteMaxUses) || typeof inviteMaxUses !== 'number' || inviteMaxUses < 1 || inviteMaxUses > 1000) {
+    throw new ApiError(400, 'INVALID_REQUEST', 'inviteMaxUses must be an integer in 1..1000');
+  }
+  return { inviteTtlMinutes, inviteMaxUses };
 }
 
 function isLoopbackOrPrivateHostname(hostname: string): boolean {
@@ -161,9 +188,14 @@ function parsePeerDirectMaxRttMs(value: unknown): number {
   return value;
 }
 
-/** 归属者视角的网络视图：解密 joinKey 拼完整 joinUri，附带设备统计 */
+/** 归属者视角的网络视图：仅在存在有效邀请时解密 joinKey 拼完整 joinUri，附带设备统计 */
 async function networkView(ctx: RouteContext, network: NetworkRecord): Promise<Record<string, unknown>> {
-  const joinKey = decryptSecret(network.joinKeyEnc, ctx.masterKey);
+  const hasInvite = network.joinKeyEnc !== '' && network.joinKeyExpiresAt !== null;
+  const inviteExpired = hasInvite && (
+    Date.now() >= Date.parse(network.joinKeyExpiresAt!) || network.joinKeyUses >= network.joinKeyMaxUses
+  );
+  const inviteActive = hasInvite && !inviteExpired;
+  const joinKey = inviteActive ? decryptSecret(network.joinKeyEnc, ctx.masterKey) : null;
   const members = await ctx.store.listMembers(network.id);
   let totalDevices = 0; // 占席位成员：authorized + paused + mismatch
   let pendingCount = 0;
@@ -175,9 +207,12 @@ async function networkView(ctx: RouteContext, network: NetworkRecord): Promise<R
     }
   }
   const endpoint = buildJoinEndpoint(ctx);
-  // PAS-1b：manual（所有设备都需要批准）模式生成无 #joinKey 邀请链接，避免“带口令即自动入网”的误导；
-  // 仍保留 response 中的 joinKey 字段以便切回 both 时沿用，真正准入逻辑始终以服务端 admissionMode 为准。
-  const uriSuffix = network.admissionMode === 'manual' ? '' : `#${joinKey}`;
+  // PAS-1b：manual（所有设备都需要批准）模式生成无 #joinKey 邀请链接；
+  // key/both 模式仅在有未过期的有效邀请时才返回 joinKey 与 joinUri。
+  const baseUri = `${endpoint.scheme}://${endpoint.authority}/${network.id}${endpoint.query}`;
+  const joinUri = network.admissionMode === 'manual'
+    ? baseUri
+    : (joinKey !== null ? `${baseUri}#${joinKey}` : null);
   return {
     id: network.id,
     name: network.name,
@@ -186,11 +221,11 @@ async function networkView(ctx: RouteContext, network: NetworkRecord): Promise<R
     peerDirectMaxRttMs: network.peerDirectMaxRttMs,
     createdAt: network.createdAt,
     joinKey,
-    inviteExpiresAt: network.joinKeyExpiresAt,
-    inviteMaxUses: network.joinKeyMaxUses,
-    inviteUses: network.joinKeyUses,
-    inviteExpired: Date.now() >= Date.parse(network.joinKeyExpiresAt) || network.joinKeyUses >= network.joinKeyMaxUses,
-    joinUri: `${endpoint.scheme}://${endpoint.authority}/${network.id}${endpoint.query}${uriSuffix}`,
+    inviteExpiresAt: hasInvite ? network.joinKeyExpiresAt : null,
+    inviteMaxUses: hasInvite ? network.joinKeyMaxUses : 0,
+    inviteUses: hasInvite ? network.joinKeyUses : 0,
+    inviteExpired,
+    joinUri,
     gatewayUrl: endpoint.gatewayUrl,
     onlineDevices: ctx.runtime.getOnlineCountByNetwork(network.id),
     totalDevices,
@@ -245,13 +280,15 @@ export async function createOwnedNetwork(ctx: RouteContext, user: UserRecord, bo
   }
   const ext = await ctx.store.getExtendedSettings();
   const defaultPeerDirectMaxRttMs = parseStoredAdvancedTuning(ext.advancedTuningJson).gateway.defaultPeerDirectMaxRttMs;
-  const joinKey = generateJoinKey();
+  const wantsInvite = body['inviteTtlMinutes'] !== undefined || body['inviteTtlHours'] !== undefined || body['inviteMaxUses'] !== undefined;
+  const inviteInput = wantsInvite
+    ? { joinKeyEnc: encryptSecret(generateJoinKey(), ctx.masterKey), ...readInviteOptions(body) }
+    : {};
   return await ctx.store.createNetwork({
     ownerId: user.id,
     name,
     admissionMode,
-    joinKeyEnc: encryptSecret(joinKey, ctx.masterKey),
-    ...readInviteOptions(body),
+    ...inviteInput,
     maxPeers,
     peerDirectMaxRttMs: defaultPeerDirectMaxRttMs,
   });

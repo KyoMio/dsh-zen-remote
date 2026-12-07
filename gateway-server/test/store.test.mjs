@@ -94,10 +94,70 @@ test('invites enforce atomic caps, expiry, reconnects, pending admission and rot
   const defaults = await store.getNetwork(network.id);
   assert.equal(defaults.joinKeyUses, 0);
   assert.equal(defaults.joinKeyMaxUses, 10);
-  assert.equal(defaults.joinKeyExpiresAt, new Date(now + 169 * 3600_000).toISOString());
-  t.mock.timers.tick(168 * 3600_000);
+  assert.equal(defaults.joinKeyExpiresAt, new Date(now + 3600_000 + 30 * 60_000).toISOString());
+  t.mock.timers.tick(30 * 60_000);
   await store.updateNetwork(network.id, { admissionMode: 'key' });
   await rejectsCode(join('time-expired'), 'invite-expired');
+});
+
+test('networks without invite key start inactive and still allow owner pairing admission', async () => {
+  const store = new SqliteStore();
+  try {
+    const owner = await store.createUser({ email: 'no-invite@example.com', role: 'admin', passwordHash: TENANT_HASH });
+    const other = await store.createUser({ email: 'other-owner@example.com', role: 'user', passwordHash: TENANT_HASH });
+    const net = await store.createNetwork({ ownerId: owner.id, name: 'OnDemand', admissionMode: 'both', maxPeers: 4 });
+    assert.equal(net.joinKeyEnc, '');
+    assert.equal(net.joinKeyExpiresAt, null);
+    assert.equal(net.joinKeyMaxUses, 0);
+    assert.equal(net.joinKeyUses, 0);
+
+    // 未生成邀请时，哪怕 joinKeyMatched=true / verifiedJoinKeyEnc='' 也不能免审入网
+    const pending = await store.upsertMemberJoinAttempt({
+      networkId: net.id,
+      nodeId: '11223344',
+      publicKeyHex: '11'.repeat(32),
+      joinKeyMatched: true,
+      verifiedJoinKeyEnc: '',
+    });
+    assert.equal(pending?.status, 'pending');
+
+    // key 模式下无邀请不能凭口令入网
+    await store.updateNetwork(net.id, { admissionMode: 'key' });
+    assert.equal(
+      await store.upsertMemberJoinAttempt({
+        networkId: net.id,
+        nodeId: '55667788',
+        publicKeyHex: '55'.repeat(32),
+        joinKeyMatched: true,
+        verifiedJoinKeyEnc: '',
+      }),
+      null,
+    );
+
+    // 属主 pairingOwnerId 在未生成邀请时仍可直接授权；非属主被拒
+    assert.equal(
+      await store.upsertMemberJoinAttempt({
+        networkId: net.id,
+        nodeId: '99aabbcc',
+        publicKeyHex: '99'.repeat(32),
+        joinKeyMatched: false,
+        pairingOwnerId: other.id,
+      }),
+      null,
+    );
+    const paired = await store.upsertMemberJoinAttempt({
+      networkId: net.id,
+      nodeId: '99aabbcc',
+      publicKeyHex: '99'.repeat(32),
+      joinKeyMatched: false,
+      pairingOwnerId: owner.id,
+    });
+    assert.equal(paired?.status, 'authorized');
+    assert.equal(paired?.deviceRole, 'owner');
+    assert.equal((await store.getNetwork(net.id))?.joinKeyUses, 0);
+  } finally {
+    await store.close();
+  }
 });
 
 test('rotating an invite invalidates an already verified admission without consuming the new quota', async (t) => {
@@ -596,7 +656,7 @@ describe('SqliteStore', () => {
     assert.equal(a.status, 'mismatch');
   });
 
-  test('入网判定：revoked 成员持正确口令重新入网 → 重新判定准入', async () => {
+  test('入网判定：revoked 成员持正确口令或属主 OAuth pairing 重新入网 → 重新判定准入', async () => {
     const revNet = await store.createNetwork({ ownerId: adminId, name: 'rev-net', admissionMode: 'manual', joinKeyEnc: 'enc', maxPeers: 4 });
     const p = await join(revNet, 'ffffffff', { matched: false });
     assert.equal(p.status, 'pending');
@@ -605,11 +665,35 @@ describe('SqliteStore', () => {
     assert.equal(before.status, 'revoked');
     const rejoined = await join(revNet, 'ffffffff', { matched: false });
     assert.equal(rejoined.status, 'pending');
+
     const revBothNet = await store.createNetwork({ ownerId: adminId, name: 'rev-both-net', admissionMode: 'both', joinKeyEnc: 'enc', maxPeers: 4 });
     await join(revBothNet, 'f0f0f0f0', { matched: false });
     await store.transitionMemberStatus(revBothNet.id, 'f0f0f0f0', 'reject');
     const reauthorized = await join(revBothNet, 'f0f0f0f0', { matched: true });
     assert.equal(reauthorized.status, 'authorized');
+
+    // 属主 pairingOwnerId 等同邀请链接：即使没有邀请链接或链接已过期，仍可覆盖 revoked 复活并记录 owner；换公钥走 mismatch
+    const oauthNet = await store.createNetwork({ ownerId: adminId, name: 'rev-oauth-net', admissionMode: 'both', maxPeers: 4 });
+    await join(oauthNet, 'e1e1e1e1', { matched: false });
+    await store.transitionMemberStatus(oauthNet.id, 'e1e1e1e1', 'reject');
+    const oauthResurrected = await store.upsertMemberJoinAttempt({
+      networkId: oauthNet.id,
+      nodeId: 'e1e1e1e1',
+      publicKeyHex: 'e1e1e1e1pub',
+      joinKeyMatched: false,
+      pairingOwnerId: adminId,
+    });
+    assert.equal(oauthResurrected?.status, 'authorized');
+    assert.equal(oauthResurrected?.deviceRole, 'owner');
+    const oauthMismatch = await store.upsertMemberJoinAttempt({
+      networkId: oauthNet.id,
+      nodeId: 'e1e1e1e1',
+      publicKeyHex: 'e1e1e1e1newpub',
+      joinKeyMatched: false,
+      pairingOwnerId: adminId,
+    });
+    assert.equal(oauthMismatch?.status, 'mismatch');
+    assert.equal(oauthMismatch?.candidatePublicKeyHex, 'e1e1e1e1newpub');
   });
 
   // 造出五种状态的成员：pending / authorized / paused / mismatch / revoked

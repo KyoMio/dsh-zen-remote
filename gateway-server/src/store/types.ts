@@ -434,6 +434,23 @@ export interface SessionIssued {
   expiresAt: string;
 }
 
+export const DEFAULT_INVITE_TTL_MINUTES = 30;
+export const DEFAULT_INVITE_MAX_USES = 10;
+export const MIN_INVITE_TTL_MINUTES = 1;
+export const MAX_INVITE_TTL_MINUTES = 720 * 60;
+
+export interface InviteLinkOptions {
+  inviteTtlMinutes?: number;
+  inviteTtlHours?: number;
+  inviteMaxUses?: number;
+}
+
+export function resolveInviteTtlMs(options?: Pick<InviteLinkOptions, 'inviteTtlMinutes' | 'inviteTtlHours'>): number {
+  if (options?.inviteTtlMinutes !== undefined) return options.inviteTtlMinutes * 60_000;
+  if (options?.inviteTtlHours !== undefined) return options.inviteTtlHours * 3600_000;
+  return DEFAULT_INVITE_TTL_MINUTES * 60_000;
+}
+
 export interface NetworkRecord {
   /** 16 位小写 hex，store 生成 */
   id: string;
@@ -441,9 +458,9 @@ export interface NetworkRecord {
   /** 最长 32 字符 */
   name: string;
   admissionMode: AdmissionMode;
-  /** AES-256-GCM 密文（master-key.encryptSecret），库里永不存明文口令 */
+  /** AES-256-GCM 密文（master-key.encryptSecret），库里永不存明文口令；空串表示未生成邀请链接 */
   joinKeyEnc: string;
-  joinKeyExpiresAt: string;
+  joinKeyExpiresAt: string | null;
   joinKeyMaxUses: number;
   joinKeyUses: number;
   maxPeers: number;
@@ -691,9 +708,10 @@ export interface CreateNetworkInput {
   ownerId: string;
   name: string;
   admissionMode: AdmissionMode;
-  joinKeyEnc: string;
+  joinKeyEnc?: string;
   maxPeers: number;
   peerDirectMaxRttMs?: number;
+  inviteTtlMinutes?: number;
   inviteTtlHours?: number;
   inviteMaxUses?: number;
 }
@@ -794,7 +812,7 @@ export interface GatewayStore {
   listPublicNetworks(): Promise<PublicNetworkSummary[]>;
   getNetwork(id: string): Promise<NetworkRecord | null>;
   updateNetwork(id: string, patch: NetworkPatch): Promise<NetworkRecord | null>;
-  rotateNetworkJoinKey(id: string, newJoinKeyEnc: string, options?: { inviteTtlHours?: number; inviteMaxUses?: number }): Promise<void>;
+  rotateNetworkJoinKey(id: string, newJoinKeyEnc: string, options?: InviteLinkOptions): Promise<void>;
   /** 级联删除 network_members */
   deleteNetwork(id: string): Promise<void>;
 

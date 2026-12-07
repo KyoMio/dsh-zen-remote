@@ -17,6 +17,7 @@ import {
   DEFAULT_GROUP_CODE,
   DEFAULT_GROUP_ID,
   DEFAULT_GROUP_NAME,
+  DEFAULT_INVITE_MAX_USES,
   QUOTA_SETTINGS_KEYS,
   SETTINGS_KEYS,
   SEAT_OCCUPYING_STATUSES,
@@ -29,6 +30,7 @@ import {
   encodeSettingsValue,
   parseExtendedSettingsRows,
   parseSettingsRows,
+  resolveInviteTtlMs,
   validateGroupInput,
   PEER_DIRECT_MAX_RTT_MS_DEFAULT,
 } from './types.js';
@@ -46,6 +48,7 @@ import type {
   ExtendedSettingsPatch,
   ExtendedSystemSettings,
   GatewayStore,
+  InviteLinkOptions,
   IssueEmailOtpInput,
   JoinAttemptInput,
   MemberProfilePatch,
@@ -231,7 +234,7 @@ function mapNetworkRow(row: Row): NetworkRecord {
     name: str(row.name),
     admissionMode: str(row.admission_mode) as AdmissionMode,
     joinKeyEnc: str(row.join_key_enc),
-    joinKeyExpiresAt: str(row.join_key_expires_at),
+    joinKeyExpiresAt: optText(row.join_key_expires_at),
     joinKeyMaxUses: toNum(row.join_key_max_uses),
     joinKeyUses: toNum(row.join_key_uses),
     maxPeers: toNum(row.max_peers),
@@ -308,7 +311,7 @@ export class SqliteStore implements GatewayStore {
     this.tx(() => {
       if (!present.has('join_key_expires_at')) {
         this.db.exec('ALTER TABLE networks ADD COLUMN join_key_expires_at TEXT');
-        this.db.prepare('UPDATE networks SET join_key_expires_at = ?').run(new Date(Date.now() + 168 * 3600_000).toISOString());
+        this.db.prepare("UPDATE networks SET join_key_expires_at = ? WHERE join_key_enc <> ''").run(new Date(Date.now() + 168 * 3600_000).toISOString());
       }
       if (!present.has('join_key_max_uses')) this.db.exec('ALTER TABLE networks ADD COLUMN join_key_max_uses INTEGER NOT NULL DEFAULT 10');
       if (!present.has('join_key_uses')) this.db.exec('ALTER TABLE networks ADD COLUMN join_key_uses INTEGER NOT NULL DEFAULT 0');
@@ -1059,6 +1062,8 @@ export class SqliteStore implements GatewayStore {
           throw new StoreError('quota-exceeded', `network quota exhausted (limit ${group.maxNetworks})`);
         }
       }
+      const joinKeyEnc = input.joinKeyEnc ?? '';
+      const hasInvite = joinKeyEnc !== '';
       this.db
         .prepare(
           'INSERT INTO networks (id, owner_id, name, admission_mode, join_key_enc, max_peers, peer_direct_max_rtt_ms, created_at, join_key_expires_at, join_key_max_uses) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -1068,12 +1073,12 @@ export class SqliteStore implements GatewayStore {
           input.ownerId,
           input.name,
           input.admissionMode,
-          input.joinKeyEnc,
+          joinKeyEnc,
           input.maxPeers,
           input.peerDirectMaxRttMs ?? PEER_DIRECT_MAX_RTT_MS_DEFAULT,
           nowIso(),
-          new Date(now + (input.inviteTtlHours ?? 168) * 3600_000).toISOString(),
-          input.inviteMaxUses ?? 10,
+          hasInvite ? new Date(now + resolveInviteTtlMs(input)).toISOString() : null,
+          hasInvite ? (input.inviteMaxUses ?? DEFAULT_INVITE_MAX_USES) : 0,
         );
     });
     const row = this.getNetworkRow(id);
@@ -1127,9 +1132,9 @@ export class SqliteStore implements GatewayStore {
     return updated === undefined ? null : mapNetworkRow(updated);
   }
 
-  async rotateNetworkJoinKey(id: string, newJoinKeyEnc: string, options: { inviteTtlHours?: number; inviteMaxUses?: number } = {}): Promise<void> {
+  async rotateNetworkJoinKey(id: string, newJoinKeyEnc: string, options: InviteLinkOptions = {}): Promise<void> {
     this.db.prepare('UPDATE networks SET join_key_enc = ?, join_key_expires_at = ?, join_key_max_uses = ?, join_key_uses = 0 WHERE id = ?')
-      .run(newJoinKeyEnc, new Date(Date.now() + (options.inviteTtlHours ?? 168) * 3600_000).toISOString(), options.inviteMaxUses ?? 10, id);
+      .run(newJoinKeyEnc, new Date(Date.now() + resolveInviteTtlMs(options)).toISOString(), options.inviteMaxUses ?? DEFAULT_INVITE_MAX_USES, id);
   }
 
   async deleteNetwork(id: string): Promise<void> {
@@ -1169,11 +1174,16 @@ export class SqliteStore implements GatewayStore {
       const effectiveMax = input.maxPeersCap !== undefined
         ? Math.min(toNum(network.max_peers), input.maxPeersCap)
         : toNum(network.max_peers);
-      const inviteUsable = Date.now() < Date.parse(str(network.join_key_expires_at)) && toNum(network.join_key_uses) < toNum(network.join_key_max_uses);
-      const inviteMatched = input.joinKeyMatched && input.verifiedJoinKeyEnc === str(network.join_key_enc);
+      const storedKeyEnc = str(network.join_key_enc);
+      const expiresAtRaw = optText(network.join_key_expires_at);
+      const expiresAtMs = expiresAtRaw === null ? NaN : Date.parse(expiresAtRaw);
+      const inviteUsable = storedKeyEnc !== ''
+        && Number.isFinite(expiresAtMs)
+        && Date.now() < expiresAtMs
+        && toNum(network.join_key_uses) < toNum(network.join_key_max_uses);
+      const inviteMatched = input.joinKeyMatched && storedKeyEnc !== '' && input.verifiedJoinKeyEnc === storedKeyEnc;
       const pairing = input.pairingOwnerId !== undefined;
-      if (pairing && (input.pairingOwnerId !== str(network.owner_id) || decisionExisting?.status === 'revoked' ||
-          (decisionExisting !== null && decisionExisting.publicKeyHex !== input.publicKeyHex))) return null;
+      if (pairing && input.pairingOwnerId !== str(network.owner_id)) return null;
       const decision = decideJoinAttempt({
         admissionMode: str(network.admission_mode) as AdmissionMode,
         maxPeers: effectiveMax,

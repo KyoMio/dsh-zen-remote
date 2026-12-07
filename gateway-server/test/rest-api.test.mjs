@@ -168,24 +168,63 @@ async function seedMember(store, netId, nodeId, state) {
   throw new Error(`unknown state ${state}`);
 }
 
-test('network invite options validate bounds and rotation resets usage and expiry', async (t) => {
+test('network invite options validate bounds and creation defaults to ungenerated until rotated', async (t) => {
   const handle = await startServer();
   t.after(() => stopServer(handle));
   const { cookie } = await seedSession(handle.store, { email: ADMIN_EMAIL, role: 'admin', passwordHash: ADMIN_HASH });
-  for (const options of [{ inviteTtlHours: 0 }, { inviteTtlHours: 721 }, { inviteTtlHours: 1.5 }, { inviteTtlHours: null }, { inviteMaxUses: 0 }, { inviteMaxUses: 1001 }, { inviteMaxUses: '10' }]) {
+
+  // 默认创建不自动生成邀请链接
+  const emptyNetRes = await api(handle.base, 'POST', '/api/v1/networks', { cookie, body: { name: 'NoInviteYet' } });
+  assert.equal(emptyNetRes.status, 200);
+  const emptyNet = emptyNetRes.json.data;
+  assert.equal(emptyNet.joinKey, null);
+  assert.equal(emptyNet.joinUri, null);
+  assert.equal(emptyNet.inviteExpiresAt, null);
+  assert.equal(emptyNet.inviteMaxUses, 0);
+  assert.equal(emptyNet.inviteUses, 0);
+  assert.equal(emptyNet.inviteExpired, false);
+
+  // 空 body 触发按需生成：默认 30 分钟有效期、10 次可用
+  const generatedRes = await api(handle.base, 'POST', `/api/v1/networks/${emptyNet.id}/rotate-key`, { cookie, body: {} });
+  assert.equal(generatedRes.status, 200);
+  const generated = generatedRes.json.data;
+  assert.match(generated.joinKey, /^[0-9a-f]{64}$/);
+  assert.ok(generated.joinUri.includes(`#${generated.joinKey}`));
+  assert.equal(generated.inviteMaxUses, 10);
+  assert.equal(generated.inviteUses, 0);
+  assert.equal(generated.inviteExpired, false);
+  const generatedTtlMs = Date.parse(generated.inviteExpiresAt) - Date.now();
+  assert.ok(generatedTtlMs > 29 * 60_000 && generatedTtlMs <= 30 * 60_000);
+
+  for (const options of [
+    { inviteTtlMinutes: 0 },
+    { inviteTtlMinutes: 43201 },
+    { inviteTtlMinutes: 1.5 },
+    { inviteTtlMinutes: 10, inviteTtlHours: 1 },
+    { inviteTtlHours: 0 },
+    { inviteTtlHours: 721 },
+    { inviteTtlHours: 1.5 },
+    { inviteTtlHours: null },
+    { inviteMaxUses: 0 },
+    { inviteMaxUses: 1001 },
+    { inviteMaxUses: '10' },
+  ]) {
     const bad = await api(handle.base, 'POST', '/api/v1/networks', { cookie, body: { name: 'Invalid', ...options } });
     assert.equal(bad.status, 400);
     assertEnvelopeError(bad.json, 'INVALID_REQUEST');
   }
-  const created = await api(handle.base, 'POST', '/api/v1/networks', { cookie, body: { name: 'Invites', admissionMode: 'key', inviteTtlHours: 1, inviteMaxUses: 1 } });
+  const created = await api(handle.base, 'POST', '/api/v1/networks', { cookie, body: { name: 'Invites', admissionMode: 'key', inviteTtlMinutes: 15, inviteMaxUses: 1 } });
   assert.equal(created.status, 200);
   const network = created.json.data;
   assert.equal(network.inviteMaxUses, 1);
+  assert.ok(Date.parse(network.inviteExpiresAt) <= Date.now() + 15 * 60_000);
   await handle.store.upsertMemberJoinAttempt({ networkId: network.id, nodeId: 'aaaaaaaa', publicKeyHex: 'public-a', joinKeyMatched: true, verifiedJoinKeyEnc: (await handle.store.getNetwork(network.id)).joinKeyEnc });
   const exhausted = await api(handle.base, 'GET', '/api/v1/networks', { cookie });
   const exhaustedNetwork = exhausted.json.data.find((item) => item.id === network.id);
   assert.equal(exhaustedNetwork.inviteExpired, true);
   assert.equal(exhaustedNetwork.inviteUses, 1);
+  assert.equal(exhaustedNetwork.joinKey, null);
+  assert.equal(exhaustedNetwork.joinUri, null);
   const badRotate = await api(handle.base, 'POST', `/api/v1/networks/${network.id}/rotate-key`, { cookie, body: { inviteMaxUses: 0 } });
   assert.equal(badRotate.status, 400);
   const rotated = await api(handle.base, 'POST', `/api/v1/networks/${network.id}/rotate-key`, { cookie, body: { inviteTtlHours: 720, inviteMaxUses: 1000 } });
@@ -462,23 +501,37 @@ describe('REST API /api/v1（主服务器）', () => {
   });
 
   describe('租户隔离与管理员门禁', () => {
-    test('tenant 建网：16 位 hex id + 完整 joinUri（publicUrl 缺省取请求 Host）', async () => {
+    test('tenant 建网：16 位 hex id，默认不生成邀请链接；rotate-key 后返回 30 分钟邀请与完整 joinUri', async () => {
       const res = await api(handle.base, 'POST', '/api/v1/networks', {
         cookie: tenantCookie,
         body: { name: 'tenant-net' },
       });
       assert.equal(res.status, 200);
       assert.equal(res.json.ok, true);
-      const data = res.json.data;
-      assert.match(data.id, /^[0-9a-f]{16}$/);
-      assert.equal(data.name, 'tenant-net');
-      assert.equal(data.admissionMode, 'both');
-      assert.equal(data.maxPeers, 4);
+      const initial = res.json.data;
+      assert.match(initial.id, /^[0-9a-f]{16}$/);
+      assert.equal(initial.name, 'tenant-net');
+      assert.equal(initial.admissionMode, 'both');
+      assert.equal(initial.maxPeers, 4);
+      assert.equal(initial.joinKey, null);
+      assert.equal(initial.joinUri, null);
+      assert.equal(initial.inviteExpiresAt, null);
+      assert.equal(initial.inviteMaxUses, 0);
+      assert.equal(initial.inviteUses, 0);
+      assert.equal(initial.inviteExpired, false);
+
+      const rotated = await api(handle.base, 'POST', `/api/v1/networks/${initial.id}/rotate-key`, {
+        cookie: tenantCookie,
+        body: {},
+      });
+      assert.equal(rotated.status, 200);
+      const data = rotated.json.data;
       assert.match(data.joinKey, /^[0-9a-f]{64}$/);
       assert.equal(data.inviteMaxUses, 10);
       assert.equal(data.inviteUses, 0);
       assert.equal(data.inviteExpired, false);
-      assert.ok(Date.parse(data.inviteExpiresAt) > Date.now() + 167 * 3600_000);
+      const ttlMs = Date.parse(data.inviteExpiresAt) - Date.now();
+      assert.ok(ttlMs > 29 * 60_000 && ttlMs <= 30 * 60_000);
       const host = new URL(handle.base).host;
       assert.equal(data.joinUri, `zr-net://${host}/${data.id}#${data.joinKey}`);
       assert.equal(data.gatewayUrl, `http://${host}`);
@@ -1030,12 +1083,17 @@ describe('publicUrl 主机与运行时统计注入（独立实例）', () => {
   after(async () => stopServer(handle));
 
   test('joinUri 的 publicHost 优先取 publicUrl 的 host:port（而非请求 Host）', async () => {
-    const res = await api(handle.base, 'POST', '/api/v1/networks', {
+    const createRes = await api(handle.base, 'POST', '/api/v1/networks', {
       cookie: tenantCookie,
       body: { name: 'via-public-url' },
     });
+    assert.equal(createRes.status, 200);
+    netId = createRes.json.data.id;
+    const res = await api(handle.base, 'POST', `/api/v1/networks/${netId}/rotate-key`, {
+      cookie: tenantCookie,
+      body: {},
+    });
     assert.equal(res.status, 200);
-    netId = res.json.data.id;
     assert.equal(res.json.data.joinUri, `zr-net://gw.example.com:8443/${netId}#${res.json.data.joinKey}`);
     assert.equal(res.json.data.gatewayUrl, 'https://gw.example.com:8443');
   });
@@ -1065,9 +1123,14 @@ describe('publicUrl 主机与运行时统计注入（独立实例）', () => {
   });
 
   test('PAS-1b：下线 /peer/v1/networks（404）、新增无泄漏 /peer/v1/ping（200）且 manual joinUri 省略 #joinKey', async () => {
-    const bothRes = await api(handle.base, 'POST', '/api/v1/networks', {
+    const createdBoth = await api(handle.base, 'POST', '/api/v1/networks', {
       cookie: tenantCookie,
       body: { name: 'both-net-pas1b', admissionMode: 'both' },
+    });
+    assert.equal(createdBoth.status, 200);
+    const bothRes = await api(handle.base, 'POST', `/api/v1/networks/${createdBoth.json.data.id}/rotate-key`, {
+      cookie: tenantCookie,
+      body: {},
     });
     assert.equal(bothRes.status, 200);
     assert.ok(bothRes.json.data.joinUri.includes(`#${bothRes.json.data.joinKey}`), 'both 模式邀请链接应附带 #joinKey');
@@ -1078,7 +1141,7 @@ describe('publicUrl 主机与运行时统计注入（独立实例）', () => {
     });
     assert.equal(manualRes.status, 200);
     assert.ok(!manualRes.json.data.joinUri.includes('#'), 'manual 模式邀请链接应省略 #joinKey');
-    assert.equal(typeof manualRes.json.data.joinKey, 'string');
+    assert.equal(manualRes.json.data.joinKey, null);
 
     const legacyPub = await api(handle.base, 'GET', '/peer/v1/networks');
     assert.equal(legacyPub.status, 404);
@@ -1091,7 +1154,7 @@ describe('publicUrl 主机与运行时统计注入（独立实例）', () => {
   test('PAS-1b：POST /peer/v1/leave 验签、防重放、归属校验、过期退网防踢新与幂等清除', async () => {
     const netRes = await api(handle.base, 'POST', '/api/v1/networks', {
       cookie: adminCookie,
-      body: { name: 'leave-rest-net', admissionMode: 'both' },
+      body: { name: 'leave-rest-net', admissionMode: 'both', inviteMaxUses: 10 },
     });
     assert.equal(netRes.status, 200);
     const netId = netRes.json.data.id;
@@ -1233,7 +1296,7 @@ describe('publicUrl 协议与缺省端口映射（HTTP 公网直连与无端口�
     const h = await startServer({ publicUrl: 'http://203.0.113.10:19393' });
     try {
       const { cookie } = await seedSession(h.store, { email: ADMIN_EMAIL, role: 'admin' });
-      const res = await api(h.base, 'POST', '/api/v1/networks', { cookie, body: { name: 'http-public' } });
+      const res = await api(h.base, 'POST', '/api/v1/networks', { cookie, body: { name: 'http-public', inviteMaxUses: 10 } });
       assert.equal(res.status, 200);
       assert.equal(
         res.json.data.joinUri,
@@ -1249,7 +1312,7 @@ describe('publicUrl 协议与缺省端口映射（HTTP 公网直连与无端口�
     const h = await startServer({ publicUrl: 'https://zr.example.com' });
     try {
       const { cookie } = await seedSession(h.store, { email: ADMIN_EMAIL, role: 'admin' });
-      const res = await api(h.base, 'POST', '/api/v1/networks', { cookie, body: { name: 'https-proxy' } });
+      const res = await api(h.base, 'POST', '/api/v1/networks', { cookie, body: { name: 'https-proxy', inviteMaxUses: 10 } });
       assert.equal(res.status, 200);
       assert.equal(
         res.json.data.joinUri,
@@ -1265,7 +1328,7 @@ describe('publicUrl 协议与缺省端口映射（HTTP 公网直连与无端口�
     const h = await startServer({ publicUrl: 'https://192.168.1.10' });
     try {
       const { cookie } = await seedSession(h.store, { email: ADMIN_EMAIL, role: 'admin' });
-      const res = await api(h.base, 'POST', '/api/v1/networks', { cookie, body: { name: 'https-private' } });
+      const res = await api(h.base, 'POST', '/api/v1/networks', { cookie, body: { name: 'https-private', inviteMaxUses: 10 } });
       assert.equal(res.status, 200);
       assert.equal(
         res.json.data.joinUri,
@@ -1281,7 +1344,7 @@ describe('publicUrl 协议与缺省端口映射（HTTP 公网直连与无端口�
     const h = await startServer({ publicUrl: 'http://192.168.1.10' });
     try {
       const { cookie } = await seedSession(h.store, { email: ADMIN_EMAIL, role: 'admin' });
-      const res = await api(h.base, 'POST', '/api/v1/networks', { cookie, body: { name: 'http-private' } });
+      const res = await api(h.base, 'POST', '/api/v1/networks', { cookie, body: { name: 'http-private', inviteMaxUses: 10 } });
       assert.equal(res.status, 200);
       assert.equal(
         res.json.data.joinUri,
@@ -1297,7 +1360,7 @@ describe('publicUrl 协议与缺省端口映射（HTTP 公网直连与无端口�
     const h = await startServer({ publicUrl: 'https://nas.local:8443' });
     try {
       const { cookie } = await seedSession(h.store, { email: ADMIN_EMAIL, role: 'admin' });
-      const res = await api(h.base, 'POST', '/api/v1/networks', { cookie, body: { name: 'https-mdns' } });
+      const res = await api(h.base, 'POST', '/api/v1/networks', { cookie, body: { name: 'https-mdns', inviteMaxUses: 10 } });
       assert.equal(res.status, 200);
       assert.equal(
         res.json.data.joinUri,
@@ -1316,7 +1379,7 @@ describe('publicUrl 协议与缺省端口映射（HTTP 公网直连与无端口�
       const res = await api(h.base, 'POST', '/api/v1/networks', {
         cookie,
         headers: { 'x-forwarded-proto': 'https' },
-        body: { name: 'xfp-https' },
+        body: { name: 'xfp-https', inviteMaxUses: 10 },
       });
       assert.equal(res.status, 200);
       const host = new URL(h.base).host;
@@ -1565,7 +1628,7 @@ describe('GC-6a GET /admin/runtime：运行态聚合与安全告警', () => {
 
     const net = await api(handle.base, 'POST', '/api/v1/networks', {
       cookie: tenantCookie,
-      body: { name: 'hot-net' },
+      body: { name: 'hot-net', inviteMaxUses: 10 },
     });
     assert.equal(net.status, 200);
     assert.ok(net.json.data.joinUri.startsWith('zr-net://203.0.113.10:19393/'));
@@ -2490,7 +2553,7 @@ describe('GC-6b GET/PATCH /admin/settings：扩展设置、SMTP 保存与热更�
     assert.equal(patch.status, 200);
     const net = await api(handle.base, 'POST', '/api/v1/networks', {
       cookie: tenantCookie,
-      body: { name: 'gc6b-hot-net' },
+      body: { name: 'gc6b-hot-net', inviteMaxUses: 10 },
     });
     assert.equal(net.status, 200);
     assert.ok(net.json.data.joinUri.startsWith('zr-net://203.0.113.10:19393/'), net.json.data.joinUri);
@@ -2507,7 +2570,7 @@ describe('GC-6b GET/PATCH /admin/settings：扩展设置、SMTP 保存与热更�
     assert.equal(patch2.status, 200);
     const net2 = await api(handle.base, 'POST', '/api/v1/networks', {
       cookie: tenantCookie,
-      body: { name: 'gc6b-hot-net-2' },
+      body: { name: 'gc6b-hot-net-2', inviteMaxUses: 10 },
     });
     assert.equal(net2.status, 200);
     assert.ok(net2.json.data.joinUri.startsWith('zr-net://gc6b.example.com:443/'), net2.json.data.joinUri);
@@ -2839,7 +2902,7 @@ describe('GT-3: 原生 TLS 管理接口（/api/v1/admin/tls*）与 HTTPS 请求�
         urlPath: '/api/v1/networks',
         host: 'native-gw.example:19393',
         cookie: sessionCookiePair,
-        bodyObj: { name: 'native-tls-net' },
+        bodyObj: { name: 'native-tls-net', inviteMaxUses: 10 },
       });
       assert.equal(nativeNet.status, 200);
       assert.equal(nativeNet.json.data.gatewayUrl, 'https://native-gw.example:19393');
@@ -2850,7 +2913,7 @@ describe('GT-3: 原生 TLS 管理接口（/api/v1/admin/tls*）与 HTTPS 请求�
         urlPath: '/api/v1/networks',
         host: '192.168.10.20:19393',
         cookie: sessionCookiePair,
-        bodyObj: { name: 'native-tls-lan' },
+        bodyObj: { name: 'native-tls-lan', inviteMaxUses: 10 },
       });
       assert.equal(nativePrivateNet.status, 200);
       assert.equal(nativePrivateNet.json.data.gatewayUrl, 'https://192.168.10.20:19393');

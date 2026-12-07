@@ -684,12 +684,12 @@ export function App() {
   );
 
   const handleRotateInviteKey = useCallback(
-    async (networkId: string): Promise<void> => {
+    async (networkId: string, toastKey: LocaleKey = 'toast.inviteReset'): Promise<void> => {
       setActionBusy(true);
       try {
         store.updateNetwork(await client.rotateInviteKey(networkId));
         void refreshNetworks();
-        showToast('toast.inviteReset');
+        showToast(toastKey);
       } catch (err) {
         showToast(authErrorToKey(err));
       } finally {
@@ -897,7 +897,7 @@ export function App() {
             ui={state.ui}
             onUi={handleUi}
             busy={actionBusy}
-            onCopyInvite={() => handleCopyInvite(selected.joinUri)}
+            onCopyInvite={() => { if (selected.joinUri !== null) handleCopyInvite(selected.joinUri); }}
             onCopyField={handleCopyField}
             quota={state.quota}
             locale={locale}
@@ -905,6 +905,7 @@ export function App() {
             onPatchNetwork={(patch) => handlePatchNetwork(selected.id, patch)}
             onDeleteNetwork={() => handleDeleteNetwork(selected.id)}
             onRotateInviteKey={() => handleRotateInviteKey(selected.id)}
+            onGenerateInvite={() => handleRotateInviteKey(selected.id, 'toast.inviteGenerated')}
             onMemberAction={(nodeId, action) => void handleMemberAction(selected.id, nodeId, action)}
             onRenameMember={(nodeId, name) => void handleRenameMember(selected.id, nodeId, name)}
             onEditNote={(nodeId, note) => void handleEditMemberNote(selected.id, nodeId, note)}

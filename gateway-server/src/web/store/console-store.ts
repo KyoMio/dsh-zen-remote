@@ -42,7 +42,7 @@ export interface SessionSlice {
 
 export type AdmissionMode = 'key' | 'manual' | 'both';
 
-/** GET /networks 的归属者视角网络视图（joinKey 是明文，仅归属者可见） */
+/** GET /networks 的归属者视角网络视图（joinKey 仅在存在有效邀请时由归属者可见） */
 export interface NetworkView {
   id: string;
   name: string;
@@ -51,9 +51,9 @@ export interface NetworkView {
   /** 节点端直连 RTT 上限（ms），0 = 不设上限（T3 peer-network-switch） */
   peerDirectMaxRttMs: number;
   createdAt: string;
-  joinKey: string;
-  joinUri: string;
-  inviteExpiresAt: string;
+  joinKey: string | null;
+  joinUri: string | null;
+  inviteExpiresAt: string | null;
   inviteMaxUses: number;
   inviteUses: number;
   inviteExpired: boolean;
