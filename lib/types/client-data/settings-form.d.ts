@@ -630,8 +630,14 @@ export interface PeerVersionPromptPlan {
 }
 export declare function shouldShowPeerVersionPrompt(view: PeerStatusView | undefined, isDismissed: (key: string) => boolean): PeerVersionPromptPlan;
 export declare const REMOTE_ENVIRONMENTS_MIN_DSH_VERSION = "0.2.3-alpha.4";
+export type RemoteEnvironmentsSupportStatus = 'supported' | 'unsupported' | 'unknown';
+export type RemoteEnvironmentsUnsupportedReason = 'version-too-old' | 'capability-missing' | null;
 export interface RemoteEnvironmentsSupport {
+    status: RemoteEnvironmentsSupportStatus;
+    canEnable: boolean;
     unsupported: boolean;
+    unknown: boolean;
+    reason: RemoteEnvironmentsUnsupportedReason;
     dshVersion: string | null;
     minVersion: string;
 }
@@ -639,6 +645,22 @@ export declare function deriveRemoteEnvironmentsSupport(input: {
     dshVersion?: unknown;
     remoteEnvironmentsSupported?: unknown;
 } | null | undefined): RemoteEnvironmentsSupport;
+export interface RemoteEnvironmentsControlState {
+    checked: boolean;
+    disabled: boolean;
+    canEnable: boolean;
+    canDisable: boolean;
+    authorizedWhileUnavailable: boolean;
+}
+export declare function resolveRemoteEnvironmentsControl(enabled: boolean, support: RemoteEnvironmentsSupport, baseDisabled: boolean): RemoteEnvironmentsControlState;
+export type RemoteEnvironmentsHintKey = 'wizard.allowRemoteEnvironmentsHint' | 'settings.fieldAllowRemoteEnvironmentsHint' | 'settings.remoteEnvsUnsupportedHint' | 'settings.remoteEnvsUnsupportedHintUnknown' | 'settings.remoteEnvsServiceMissingHint' | 'settings.remoteEnvsUnconfirmedHint' | 'settings.remoteEnvsAuthorizedUnsupportedHint' | 'settings.remoteEnvsAuthorizedUnsupportedUnknownHint' | 'settings.remoteEnvsAuthorizedUnconfirmedHint';
+export type RemoteEnvironmentsBadgeKey = 'settings.remoteEnvsMinVersionBadge' | 'settings.remoteEnvsAuthorizedBadge' | 'settings.remoteEnvsUnavailableBadge' | 'settings.remoteEnvsUnconfirmedBadge';
+export interface RemoteEnvironmentsPresentation {
+    hintKey: RemoteEnvironmentsHintKey;
+    hintParams?: Record<string, string>;
+    badgeKeys: readonly RemoteEnvironmentsBadgeKey[];
+}
+export declare function resolveRemoteEnvironmentsPresentation(enabled: boolean, support: RemoteEnvironmentsSupport, surface: 'wizard' | 'settings'): RemoteEnvironmentsPresentation;
 export declare function shouldShowLegacyGatewayModal(view: PeerStatusView | undefined, options: {
     sessionDismissed: boolean;
     permanentDismissed: boolean;

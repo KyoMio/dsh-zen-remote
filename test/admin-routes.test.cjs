@@ -22,6 +22,7 @@ const { pathToFileURL } = require('node:url')
 const { request, startResetServer } = require('./util.cjs')
 
 const ADMIN_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'admin-routes.js')).href
+const INDEX_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href
 
 function sendJson(res, status, body) {
   const bytes = Buffer.from(JSON.stringify(body))
@@ -1366,4 +1367,45 @@ test('GET admin/status exposes dshVersion and remoteEnvironmentsSupported when w
     assert.equal(body.dshVersion, '0.2.3-alpha.3')
     assert.equal(body.remoteEnvironmentsSupported, false)
   } finally { await closeServer(server) }
+})
+
+test('detectRemoteEnvironmentsSupported checks version floor and host typert.local.list() across all 5 cases', async () => {
+  const { detectRemoteEnvironmentsSupported } = await import(INDEX_URL)
+
+  assert.equal(detectRemoteEnvironmentsSupported('', () => undefined), undefined)
+  assert.equal(detectRemoteEnvironmentsSupported('unknown', () => ({ get: () => ({ local: { list: () => [] } }) })), undefined)
+  assert.equal(detectRemoteEnvironmentsSupported('0.2.3-alpha.4', () => ({ get: () => ({ local: { list: () => { throw new Error('boom') } } }) })), undefined)
+
+  let oldReadCount = 0
+  assert.equal(
+    detectRemoteEnvironmentsSupported('0.2.3-alpha.3', () => ({
+      get: (name) => name === 'typert'
+        ? { local: { list: () => { oldReadCount += 1; return [{ id: '@deepseek-ai/dsh-client-ui-environment#environmentOption/state', namespace: 'environmentOption' }] } } }
+        : undefined,
+    })),
+    false,
+  )
+  assert.equal(oldReadCount, 0)
+
+  let sessionOnlyReadCount = 0
+  assert.equal(
+    detectRemoteEnvironmentsSupported('0.2.3-alpha.4', () => ({
+      get: (name) => name === 'typert'
+        ? { local: { list: () => { sessionOnlyReadCount += 1; return [{ id: '@deepseek-ai/dsh-session#session/list', namespace: 'session' }] } } }
+        : undefined,
+    })),
+    false,
+  )
+  assert.equal(sessionOnlyReadCount, 1)
+
+  let supportedReadCount = 0
+  assert.equal(
+    detectRemoteEnvironmentsSupported('0.2.3-alpha.4', () => ({
+      get: (name) => name === 'typert'
+        ? { local: { list: () => { supportedReadCount += 1; return [{ id: '@deepseek-ai/dsh-client-ui-environment#environmentOption/state' }] } } }
+        : undefined,
+    })),
+    true,
+  )
+  assert.equal(supportedReadCount, 1)
 })

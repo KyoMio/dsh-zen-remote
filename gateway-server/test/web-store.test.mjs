@@ -34,6 +34,7 @@ import {
   formatRate,
   highestPluginVersion,
   inviteExpiryDelay,
+  isInviteLinkExpired,
   isMemberPluginOutdated,
   isQuotaExceeded,
   maskInviteUri,
@@ -1981,6 +1982,19 @@ describe('invite expiry localization', () => {
     assert.equal(inviteExpiryDelay('invalid', now), 0);
   });
 
+  test('treats manual admission mode as non-expiring while preserving expiry for key/both modes', () => {
+    const now = Date.parse('2026-01-01T00:00:00.000Z');
+    const past = new Date(now - 1000).toISOString();
+    const future = new Date(now + 60_000).toISOString();
+
+    assert.equal(isInviteLinkExpired({ admissionMode: 'manual', inviteExpired: true, inviteExpiresAt: past }, now), false);
+    assert.equal(isInviteLinkExpired({ admissionMode: 'manual', inviteExpired: false, inviteExpiresAt: past }, now), false);
+    assert.equal(isInviteLinkExpired({ admissionMode: 'both', inviteExpired: false, inviteExpiresAt: past }, now), true);
+    assert.equal(isInviteLinkExpired({ admissionMode: 'both', inviteExpired: true, inviteExpiresAt: future }, now), true);
+    assert.equal(isInviteLinkExpired({ admissionMode: 'both', inviteExpired: false, inviteExpiresAt: future }, now), false);
+    assert.equal(isInviteLinkExpired({ admissionMode: 'key', inviteExpired: true, inviteExpiresAt: past }, now), true);
+  });
+
   test('uses the active UI locale and handles missing or invalid dates', () => {
     const date = new Date(2026, 10, 29, 6, 0, 58);
     assert.equal(formatInviteExpiry(date.toISOString(), 'zh'), '2026/11/29 06:00');
@@ -3255,5 +3269,7 @@ describe('UX invariants: expired invite alert & hidden user-group/speed-limit ex
       !code.includes("dialog: 'network-settings', confirmTarget: 'rotate-key'"),
       'expired banner must not redirect to settings confirm modal',
     );
+    assert.ok(code.includes('isInviteLinkExpired'), 'NetworkView must derive expiry from isInviteLinkExpired');
+    assert.ok(code.includes('usesPassphrase'), 'NetworkView must gate passphrase expiry hint and timer on usesPassphrase');
   });
 });

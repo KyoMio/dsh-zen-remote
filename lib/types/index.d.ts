@@ -156,6 +156,10 @@ export declare function handleUpload(ctx: Context, maxBytes: number, req: Incomi
  * @returns admission wrapper relaying rejections and enforcing `owner` principal.
  */
 export declare function createAdmitFn(routeCtx: Context): (req: IncomingMessage) => AdminAdmission;
+export declare const REMOTE_ENVIRONMENTS_MIN_DSH_VERSION = "0.2.3-alpha.4";
+export declare function detectRemoteEnvironmentsSupported(dshVersion: string, reflect: () => {
+    get(name: string): unknown;
+} | undefined): boolean | undefined;
 /**
  * Host half: mount the upload route wherever a webServer and live sessions
  * exist. Both are injected INSIDE apply rather than declared as a top-level

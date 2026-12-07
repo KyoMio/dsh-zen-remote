@@ -612,6 +612,36 @@ export function createAdmitFn(routeCtx: Context): (req: IncomingMessage) => Admi
   }
 }
 
+export const REMOTE_ENVIRONMENTS_MIN_DSH_VERSION = '0.2.3-alpha.4'
+
+export function detectRemoteEnvironmentsSupported(
+  dshVersion: string,
+  reflect: () => { get(name: string): unknown } | undefined,
+): boolean | undefined {
+  if (parseSemver(dshVersion) !== null && compareSemver(dshVersion, REMOTE_ENVIRONMENTS_MIN_DSH_VERSION) < 0) {
+    return false
+  }
+  try {
+    const typert = reflect()?.get('typert') as { local?: { list?: () => unknown } } | undefined
+    const list = typert?.local?.list
+    if (typeof list !== 'function') return undefined
+    const descriptors = list.call(typert?.local)
+    if (!Array.isArray(descriptors) || descriptors.length === 0) return undefined
+    return descriptors.some(
+      (d) =>
+        typeof d === 'object'
+        && d !== null
+        && ((d as { namespace?: unknown }).namespace === 'environmentOption'
+          || (d as { service?: unknown }).service === 'environmentOption'
+          || (typeof (d as { id?: unknown }).id === 'string'
+            && ((d as { id: string }).id.startsWith('@deepseek-ai/dsh-client-ui-environment#')
+              || (d as { id: string }).id.startsWith('@deepseek-ai/dsh-experimental-client-ui-environment#')))),
+    )
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Host half: mount the upload route wherever a webServer and live sessions
  * exist. Both are injected INSIDE apply rather than declared as a top-level
@@ -1376,30 +1406,6 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         },
       },
     })
-    const detectRemoteEnvironmentsSupported = (
-      dshVersion: string,
-      reflect: () => { get(name: string): unknown } | undefined,
-    ): boolean | undefined => {
-      if (parseSemver(dshVersion) !== null) {
-        return compareSemver(dshVersion, '0.2.3-alpha.4') >= 0
-      }
-      try {
-        const typert = reflect()?.get('typert') as { local?: { list?: () => unknown } } | undefined
-        const list = typert?.local?.list
-        if (typeof list !== 'function') return undefined
-        const descriptors = list.call(typert?.local)
-        if (!Array.isArray(descriptors) || descriptors.length === 0) return undefined
-        return descriptors.some(
-          (d) =>
-            typeof d === 'object'
-            && d !== null
-            && ((typeof (d as { id?: unknown }).id === 'string' && (d as { id: string }).id.startsWith('@deepseek-ai/dsh-experimental-client-ui-environment#'))
-              || (d as { namespace?: unknown }).namespace === 'environmentOption'),
-        )
-      } catch {
-        return undefined
-      }
-    }
     const adminOptionsFor = (admit: (req: IncomingMessage) => AdminAdmission): AdminHandlerOptions => ({
       admit,
       gatewayBase: liveGatewayBase,

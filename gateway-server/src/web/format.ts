@@ -124,6 +124,14 @@ export function inviteExpiryDelay(iso: string | null, now = Date.now()): number 
   return Number.isFinite(expiresAt) ? Math.min(2_147_483_647, Math.max(0, expiresAt - now)) : 0;
 }
 
+export function isInviteLinkExpired(
+  network: Pick<NetworkView, 'admissionMode' | 'inviteExpired' | 'inviteExpiresAt'>,
+  now = Date.now(),
+): boolean {
+  if (network.admissionMode === 'manual') return false;
+  return network.inviteExpired || inviteExpiryDelay(network.inviteExpiresAt, now) === 0;
+}
+
 export function formatInviteExpiry(iso: string | null, locale: Locale): string {
   if (iso === null || !Number.isFinite(Date.parse(iso))) return '—';
   const date = new Date(iso);

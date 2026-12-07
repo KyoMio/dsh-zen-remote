@@ -33,6 +33,7 @@ import {
   formatRate,
   highestPluginVersion,
   inviteExpiryDelay,
+  isInviteLinkExpired,
   isMemberPluginOutdated,
   isQuotaExceeded,
   maskInviteUri,
@@ -498,8 +499,9 @@ export function NetworkView(props: NetworkViewProps) {
   const rotatingInviteRef = useRef(false);
   const mountedRef = useRef(true);
   const partsAnchorRef = useRef<HTMLDivElement | null>(null);
-  const inviteExpired = network.inviteExpired || inviteExpiryDelay(network.inviteExpiresAt, inviteNow) === 0;
-  const canCopyInvite = (): boolean => !network.inviteExpired && inviteExpiryDelay(network.inviteExpiresAt) > 0;
+  const usesPassphrase = network.admissionMode !== 'manual';
+  const inviteExpired = isInviteLinkExpired(network, inviteNow);
+  const canCopyInvite = (): boolean => !isInviteLinkExpired(network);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -521,6 +523,7 @@ export function NetworkView(props: NetworkViewProps) {
   };
 
   useEffect(() => {
+    if (!usesPassphrase) return;
     let timer: number | undefined;
     const update = (): void => {
       const now = Date.now();
@@ -530,7 +533,7 @@ export function NetworkView(props: NetworkViewProps) {
     };
     update();
     return () => window.clearTimeout(timer);
-  }, [network.id, network.inviteExpiresAt]);
+  }, [network.id, network.inviteExpiresAt, usesPassphrase]);
 
   // 切换网络即退出详情并收起分项浮层：详情和链接都属于具体网络
   useEffect(() => {
@@ -645,10 +648,12 @@ export function NetworkView(props: NetworkViewProps) {
               </span>
             )}
           </div>
-          <p className={`invite-hint${inviteExpired ? ' is-expired' : ''}`}>
-            {t('network.inviteExpiry', { time: formatInviteExpiry(network.inviteExpiresAt, effectiveLocale) })}
-            {' · '}{t('network.inviteUses', { used: network.inviteUses, max: network.inviteMaxUses })}
-          </p>
+          {usesPassphrase && (
+            <p className={`invite-hint${inviteExpired ? ' is-expired' : ''}`}>
+              {t('network.inviteExpiry', { time: formatInviteExpiry(network.inviteExpiresAt, effectiveLocale) })}
+              {' · '}{t('network.inviteUses', { used: network.inviteUses, max: network.inviteMaxUses })}
+            </p>
+          )}
           {inviteExpired && (
             <div className="invite-expired-alert" role="alert">
               <AlertIcon size={18} className="invite-expired-icon" />

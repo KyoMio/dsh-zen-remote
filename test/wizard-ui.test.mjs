@@ -36,6 +36,7 @@ import {
 } from '../src/client-data/wizard.ts'
 import { luckySteps, nginxSnippet, caddySnippet } from '../lib/wizard/proxy-snippets.js'
 import { qrMatrix } from '../src/client-data/qr.ts'
+import { ZenRemoteSettingsForm } from '../src/client-data/settings-form.ts'
 import {
   WIZARD_CF_TOKEN_ROUTE as HOST_CF_TOKEN_ROUTE,
   WIZARD_CADDY_START_ROUTE as HOST_CADDY_START_ROUTE,
@@ -1400,4 +1401,553 @@ test('wizard consolidates secondary switches into Advanced Options modal and avo
   await settle()
   const closedAdvDialog = collectNodes(tree, (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'wizard.advancedModal.title')
   assert.equal(closedAdvDialog.length, 0, 'Escape should close Advanced options modal')
+})
+
+function createComponentHarness(t, opts) {
+  const savedFetch = globalThis.fetch
+  const savedSetInterval = globalThis.setInterval
+  const savedClearInterval = globalThis.clearInterval
+  const savedDocument = globalThis.document
+  const intervals = []
+  let nextIntervalId = 1
+  const docListeners = new Map()
+  globalThis.document = {
+    addEventListener(type, fn) {
+      const set = docListeners.get(type) ?? new Set()
+      set.add(fn)
+      docListeners.set(type, set)
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn)
+    },
+    visibilityState: 'visible',
+  }
+  globalThis.setInterval = (fn, ms) => {
+    const id = nextIntervalId++
+    intervals.push({ id, fn, ms, cleared: false })
+    return id
+  }
+  globalThis.clearInterval = (id) => {
+    const item = intervals.find((entry) => entry.id === id)
+    if (item) item.cleared = true
+  }
+  const cleanups = []
+  globalThis.fetch = opts.fetch
+  t.after(() => {
+    for (const cleanup of cleanups) cleanup?.()
+    globalThis.fetch = savedFetch
+    globalThis.setInterval = savedSetInterval
+    globalThis.clearInterval = savedClearInterval
+    if (savedDocument === undefined) delete globalThis.document
+    else globalThis.document = savedDocument
+  })
+
+  const states = []
+  const refs = []
+  const memos = []
+  const effects = []
+  const callbacks = []
+  let hookIdx = 0
+  let dirty = false
+  const depsChanged = (prev, next) => {
+    if (prev === undefined || next === undefined) return true
+    if (prev.length !== next.length) return true
+    return next.some((v, i) => !Object.is(v, prev[i]))
+  }
+  const SwitchStub = (props) => ({ type: 'SwitchStub', props })
+  const ButtonStub = (props) => ({ type: 'ButtonStub', props })
+  const SettingsValueFieldStub = (props) => ({ type: 'SettingsValueFieldStub', props })
+  const SettingsFormStub = (props) => ({ type: 'SettingsFormStub', props })
+  const stubs = {
+    react: {
+      useState(init) {
+        const i = hookIdx++
+        if (!(i in states)) states[i] = typeof init === 'function' ? init() : init
+        const setState = (next) => {
+          const val = typeof next === 'function' ? next(states[i]) : next
+          if (!Object.is(val, states[i])) {
+            states[i] = val
+            dirty = true
+          }
+        }
+        return [states[i], setState]
+      },
+      useRef(init) {
+        const i = hookIdx++
+        if (!(i in refs)) refs[i] = { current: init }
+        return refs[i]
+      },
+      useCallback(fn, deps) {
+        const i = hookIdx++
+        const prev = callbacks[i]
+        if (prev === undefined || depsChanged(prev.deps, deps)) callbacks[i] = { fn, deps }
+        return callbacks[i].fn
+      },
+      useMemo(fn, deps) {
+        const i = hookIdx++
+        const prev = memos[i]
+        if (prev === undefined || depsChanged(prev.deps, deps)) memos[i] = { value: fn(), deps }
+        return memos[i].value
+      },
+      useEffect(fn, deps) {
+        const i = hookIdx++
+        const prev = effects[i]
+        const shouldRun = prev === undefined || depsChanged(prev.deps, deps)
+        effects[i] = { fn, deps, shouldRun }
+      },
+      useSyncExternalStore(_sub, getSnapshot) {
+        return getSnapshot()
+      },
+    },
+    'react/jsx-runtime': {
+      jsx: (type, props) => ({ type, props }),
+      jsxs: (type, props) => ({ type, props }),
+      Fragment: Symbol('Fragment'),
+    },
+    '@deepseek-ai/dsh-client-ui-primitives': {
+      Switch: SwitchStub,
+      Button: ButtonStub,
+      SettingsValueField: SettingsValueFieldStub,
+      SettingsForm: SettingsFormStub,
+    },
+  }
+
+  const bundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const patched = bundle.replace(
+    '__modules["client/index.js"](__localRequire, module, module.exports);',
+    `return __localRequire(${JSON.stringify(opts.entry)});`,
+  )
+  let mod
+  new Function('window', patched)({
+    __ModuleLoader__: {
+      load(reg) {
+        mod = reg.factory((id) => stubs[id] ?? {})
+      },
+    },
+  })
+
+  const collectNodes = (node, predicate, out = []) => {
+    if (node === null || node === undefined || typeof node !== 'object') return out
+    if (Array.isArray(node)) {
+      for (const child of node) collectNodes(child, predicate, out)
+      return out
+    }
+    if (predicate(node)) out.push(node)
+    if (node.props?.children !== undefined) collectNodes(node.props.children, predicate, out)
+    return out
+  }
+  const textOf = (node) => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    if (node && typeof node === 'object' && node.props?.children !== undefined) return textOf(node.props.children)
+    return ''
+  }
+
+  let tree = null
+  const renderCycle = () => {
+    hookIdx = 0
+    dirty = false
+    tree = opts.render(mod)
+    for (let i = 0; i < effects.length; i++) {
+      if (effects[i]?.shouldRun) {
+        effects[i].shouldRun = false
+        cleanups[i]?.()
+        cleanups[i] = effects[i].fn()
+      }
+    }
+  }
+  const settle = async () => {
+    for (let tick = 0; tick < 14; tick++) {
+      renderCycle()
+      await new Promise((resolve) => setTimeout(resolve, 15))
+      if (!dirty) break
+    }
+    renderCycle()
+  }
+
+  return {
+    SwitchStub,
+    collectNodes,
+    textOf,
+    getTree: () => tree,
+    settle,
+    renderCycle,
+  }
+}
+
+test('GatewayWizard gates allowRemoteEnvironments across all 5 capability states and prevents saving true unless confirmed', async (t) => {
+  let adminResponseMode = 'missing-fields'
+  const savedCalls = []
+  let allowRemoteEnvsRow = false
+
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          networkId: 'net-1',
+          nodeId: 'node-1',
+          gatewayState: 'authorized',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        if (adminResponseMode === 'failed') {
+          return new Response(JSON.stringify({ ok: false }), { status: 500 })
+        }
+        const extra = adminResponseMode === 'missing-fields'
+          ? {}
+          : adminResponseMode === 'old-version'
+            ? { dshVersion: '0.2.3-alpha.3', remoteEnvironmentsSupported: false }
+            : adminResponseMode === 'alpha4-no-service'
+              ? { dshVersion: '0.2.3-alpha.4', remoteEnvironmentsSupported: false }
+              : { dshVersion: '0.2.3-alpha.4', remoteEnvironmentsSupported: true }
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          ...extra,
+          gateway: { devices: [] },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/plugin-bridge')) {
+        return new Response(JSON.stringify({ value: { plugins: [] } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (key) => {
+          if (key === 'serverName') return 'mac-mini'
+          if (key === 'autoShareNewSessions') return true
+          if (key === 'allowRemoteEnvironments') return allowRemoteEnvsRow
+          if (key === 'role') return 'peer'
+          return undefined
+        },
+      },
+      saveRowFields: async (patch) => {
+        savedCalls.push(patch)
+        if (typeof patch.allowRemoteEnvironments === 'boolean') allowRemoteEnvsRow = patch.allowRemoteEnvironments
+      },
+    }),
+  })
+
+  await h.settle()
+  const advBtn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'wizard.advancedOptions')[0]
+  advBtn.props.onClick()
+  await h.settle()
+
+  const readModalSwitch = () => {
+    const dialog = h.collectNodes(h.getTree(), (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'wizard.advancedModal.title')[0]
+    const sw = h.collectNodes(dialog, (n) => n.type === h.SwitchStub).find((s) => s.props.label === 'settings.fieldAllowRemoteEnvironments')
+    return { dialog, sw }
+  }
+  const refreshHost = async () => {
+    const btn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'settings.client.statusRefresh')[0]
+    btn.props.onClick()
+    await h.settle()
+  }
+
+  for (const mode of ['missing-fields', 'failed', 'old-version', 'alpha4-no-service']) {
+    adminResponseMode = mode
+    await refreshHost()
+    const { sw } = readModalSwitch()
+    assert.equal(sw.props.disabled, true, `expected disabled=true for ${mode}`)
+    assert.equal(sw.props.checked, false, `expected checked=false for ${mode}`)
+    await sw.props.onChange(true)
+    await h.settle()
+    assert.equal(savedCalls.length, 0, `must not submit true when mode=${mode}`)
+  }
+
+  adminResponseMode = 'alpha4-supported'
+  await refreshHost()
+  const supported = readModalSwitch()
+  assert.equal(supported.sw.props.disabled, false)
+  assert.equal(supported.sw.props.checked, false)
+  await supported.sw.props.onChange(true)
+  await h.settle()
+  assert.deepEqual(savedCalls, [{ allowRemoteEnvironments: true }])
+})
+
+test('GatewayWizard keeps saved allowRemoteEnvironments=true revocable when host is unsupported, and persists revocation after recovery', async (t) => {
+  let adminDshVersion = '0.2.3-alpha.3'
+  let adminSupported = false
+  let allowRemoteEnvsRow = true
+  const savedCalls = []
+  const scopeListeners = new Set()
+  const snapshot = { scopeStatus: 'ready', deviceToken: { configured: false } }
+
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          networkId: 'net-1',
+          nodeId: 'node-1',
+          gatewayState: 'authorized',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          dshVersion: adminDshVersion,
+          remoteEnvironmentsSupported: adminSupported,
+          gateway: { devices: [] },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/plugin-bridge')) {
+        return new Response(JSON.stringify({ value: { plugins: [] } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: (cb) => {
+          scopeListeners.add(cb)
+          return () => scopeListeners.delete(cb)
+        },
+        getSnapshot: () => snapshot,
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (key) => {
+          if (key === 'serverName') return 'mac-mini'
+          if (key === 'autoShareNewSessions') return true
+          if (key === 'allowRemoteEnvironments') return allowRemoteEnvsRow
+          if (key === 'role') return 'peer'
+          return undefined
+        },
+      },
+      saveRowFields: async (patch) => {
+        savedCalls.push(patch)
+        if (typeof patch.allowRemoteEnvironments === 'boolean') {
+          allowRemoteEnvsRow = patch.allowRemoteEnvironments
+          for (const cb of scopeListeners) cb()
+        }
+      },
+    }),
+  })
+
+  await h.settle()
+  const advBtn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'wizard.advancedOptions')[0]
+  advBtn.props.onClick()
+  await h.settle()
+
+  const readModal = () => {
+    const dialog = h.collectNodes(h.getTree(), (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'wizard.advancedModal.title')[0]
+    const sw = h.collectNodes(dialog, (n) => n.type === h.SwitchStub).find((s) => s.props.label === 'settings.fieldAllowRemoteEnvironments')
+    const badges = h.collectNodes(dialog, (n) => n.props?.className === 'zr-wizard-deviceBadge').map((n) => h.textOf(n))
+    return { dialog, sw, badges }
+  }
+
+  const beforeRevoke = readModal()
+  assert.equal(beforeRevoke.sw.props.checked, true)
+  assert.equal(beforeRevoke.sw.props.disabled, false)
+  assert.ok(beforeRevoke.badges.includes('settings.remoteEnvsAuthorizedBadge'))
+  assert.ok(beforeRevoke.badges.includes('settings.remoteEnvsUnavailableBadge'))
+
+  await beforeRevoke.sw.props.onChange(false)
+  await h.settle()
+  assert.deepEqual(savedCalls, [{ allowRemoteEnvironments: false }])
+  assert.equal(allowRemoteEnvsRow, false)
+
+  const afterRevoke = readModal()
+  assert.equal(afterRevoke.sw.props.checked, false)
+  assert.equal(afterRevoke.sw.props.disabled, true)
+
+  adminDshVersion = '0.2.3-alpha.4'
+  adminSupported = true
+  const refreshBtn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'settings.client.statusRefresh')[0]
+  refreshBtn.props.onClick()
+  await h.settle()
+
+  const afterRecovery = readModal()
+  assert.equal(afterRecovery.sw.props.checked, false)
+  assert.equal(afterRecovery.sw.props.disabled, false)
+})
+
+test('SettingsSection keeps saved allowRemoteEnvironments=true checked and revocable/resettable when host is unsupported', async (t) => {
+  let rowValue = { role: 'host', allowRemoteEnvironments: true }
+  const scopeListeners = new Set()
+  const scope = {
+    getSnapshot: () => ({
+      status: 'ready',
+      value: rowValue,
+      base: {},
+      user: rowValue,
+      revision: 1,
+      writable: true,
+    }),
+    subscribe: (cb) => {
+      scopeListeners.add(cb)
+      return () => scopeListeners.delete(cb)
+    },
+    mutate: async () => true,
+  }
+  const form = new ZenRemoteSettingsForm(scope)
+  const shares = {
+    subscribe: () => () => {},
+    getSnapshot: () => ({ ready: true, role: 'host', entries: [] }),
+    unshare: async () => ({ ok: true }),
+    unshareAll: async () => ({ ok: true }),
+  }
+
+  const h = createComponentHarness(t, {
+    entry: './client/settings/SettingsSection.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          dshVersion: '0.2.3-alpha.3',
+          remoteEnvironmentsSupported: false,
+          gateway: { devices: [] },
+          config: { values: rowValue, sources: { allowRemoteEnvironments: 'row' } },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/plugin-bridge')) {
+        return new Response(JSON.stringify({ value: { plugins: [] } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => {
+      const rootEl = mod.SettingsSection({
+        t: (k) => k,
+        config: form,
+        shares,
+        runtime: { status: 'ready', writable: true },
+        view: 'full',
+      })
+      return rootEl.type(rootEl.props)
+    },
+  })
+
+  await h.settle()
+  const readRow = () => {
+    const sw = h.collectNodes(h.getTree(), (n) => n.type === h.SwitchStub && n.props.label === 'settings.fieldAllowRemoteEnvironments')[0]
+    const fieldNode = h.collectNodes(h.getTree(), (n) => n.key === 'allowRemoteEnvironments' || (n.props?.className === 'zr-settings-field' && h.collectNodes(n, (c) => c === sw).length > 0))[0]
+    const resetBtn = h.collectNodes(fieldNode, (n) => n.type === 'button' && h.textOf(n) === 'settings.reset')[0]
+    const badges = h.collectNodes(fieldNode, (n) => n.props?.className === 'zr-settings-badge').map((n) => h.textOf(n))
+    return { sw, resetBtn, badges }
+  }
+
+  const initial = readRow()
+  assert.ok(initial.sw, 'expected allowRemoteEnvironments Switch in SettingsSection')
+  assert.equal(initial.sw.props.checked, true)
+  assert.equal(initial.sw.props.disabled, false)
+  assert.equal(initial.resetBtn.props.disabled, false)
+  assert.ok(initial.badges.includes('settings.remoteEnvsAuthorizedBadge'))
+  assert.ok(initial.badges.includes('settings.remoteEnvsUnavailableBadge'))
+
+  initial.sw.props.onChange(false)
+  await h.settle()
+  assert.equal(form.getSnapshot().allowRemoteEnvironments.text, 'false')
+  const revoked = readRow()
+  assert.equal(revoked.sw.props.checked, false)
+  assert.equal(revoked.sw.props.disabled, true)
+})
+
+test('GatewayWizard ignores delayed JSON body from superseded peer status refresh', async (t) => {
+  let peerFetchCount = 0
+  let releaseFirstBody = null
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        peerFetchCount += 1
+        if (peerFetchCount === 1) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              await new Promise((resolve) => { releaseFirstBody = resolve })
+              return {
+                configured: true,
+                networkId: 'net-old',
+                nodeId: 'node-1',
+                gatewayState: 'authorized',
+                peers: [],
+              }
+            },
+          }
+        }
+        return new Response(JSON.stringify({
+          configured: true,
+          networkId: 'net-new',
+          nodeId: 'node-1',
+          gatewayState: 'authorized',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          dshVersion: '0.2.3-alpha.4',
+          remoteEnvironmentsSupported: true,
+          gateway: { devices: [] },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/plugin-bridge')) {
+        return new Response(JSON.stringify({ value: { plugins: [] } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (key) => (key === 'role' ? 'peer' : undefined),
+      },
+      saveRowFields: async () => {},
+    }),
+  })
+
+  await h.settle()
+  assert.ok(releaseFirstBody, 'expected first peer status fetch to be waiting on json()')
+
+  const refreshBtn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'settings.client.statusRefresh')[0]
+  refreshBtn.props.onClick()
+  await h.settle()
+
+  const subsAfterSecond = h.collectNodes(h.getTree(), (n) => n.props?.className === 'zr-wizard-overviewSub').map((n) => h.textOf(n))
+  assert.ok(subsAfterSecond.includes('net-new'), `expected net-new in overview, got ${JSON.stringify(subsAfterSecond)}`)
+
+  releaseFirstBody()
+  await h.settle()
+
+  const subsAfterLateFirst = h.collectNodes(h.getTree(), (n) => n.props?.className === 'zr-wizard-overviewSub').map((n) => h.textOf(n))
+  assert.ok(subsAfterLateFirst.includes('net-new'), `expected net-new after late first body, got ${JSON.stringify(subsAfterLateFirst)}`)
+  assert.equal(subsAfterLateFirst.includes('net-old'), false)
 })

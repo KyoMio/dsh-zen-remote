@@ -36,6 +36,7 @@ import {
   deriveSettingsView,
   localOpsAllowed,
   normalizePairingCode,
+  resolveRemoteEnvironmentsPresentation,
   shouldReloadAfterClientActivation,
   shouldShowPeerVersionPrompt,
   isRttCapDemotion,
@@ -1054,27 +1055,46 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     </div>
   )
 
-  const bool = (state: SettingsFieldState, field: string, label: string, hint: string, parentDisabled = false, badge?: string) => (
-    <div className="zr-settings-field" key={field} data-disabled={parentDisabled ? 'true' : undefined}>
-      <div className="zr-settings-head">
-        <span className="zr-settings-head-title">{label}</span>
-        {badge !== undefined && <span className="zr-settings-badge">{badge}</span>}
-        {state.overridden && <span className="zr-settings-badge">{t('settings.overridden')}</span>}
-        {state.overridden && (
-          <button type="button" className="zr-settings-reset" disabled={formDisabled || state.locked || parentDisabled} onClick={() => { config.resetField(field) }}>{t('settings.reset')}</button>
-        )}
-        <Switch
-          disabled={formDisabled || state.locked || parentDisabled}
-          checked={!parentDisabled && state.text === 'true'}
-          label={label}
-          onChange={(checked) => { config.stage(field, checked ? 'true' : 'false') }}
-        />
+  const bool = (
+    state: SettingsFieldState,
+    field: string,
+    label: string,
+    hint: string,
+    parentDisabled = false,
+    options?: { badges?: readonly string[]; disableEnableOnly?: boolean },
+  ) => {
+    const enabled = state.text === 'true'
+    const disableEnableOnly = options?.disableEnableOnly === true
+    const lockFromEnableOnly = disableEnableOnly && !enabled
+    const rowDisabled = parentDisabled || lockFromEnableOnly
+    const controlDisabled = formDisabled || state.locked || rowDisabled
+    return (
+      <div className="zr-settings-field" key={field} data-disabled={rowDisabled ? 'true' : undefined}>
+        <div className="zr-settings-head">
+          <span className="zr-settings-head-title">{label}</span>
+          {options?.badges?.map((badge) => (
+            <span className="zr-settings-badge" key={badge}>{badge}</span>
+          ))}
+          {state.overridden && <span className="zr-settings-badge">{t('settings.overridden')}</span>}
+          {state.overridden && (
+            <button type="button" className="zr-settings-reset" disabled={controlDisabled} onClick={() => { config.resetField(field) }}>{t('settings.reset')}</button>
+          )}
+          <Switch
+            disabled={controlDisabled}
+            checked={!parentDisabled && state.text === 'true'}
+            label={label}
+            onChange={(checked) => {
+              if (checked && disableEnableOnly) return
+              config.stage(field, checked ? 'true' : 'false')
+            }}
+          />
+        </div>
+        <p className="zr-settings-hint">{hint}</p>
+        {clearPreviewNote(state)}
+        {annotations(field)}
       </div>
-      <p className="zr-settings-hint">{hint}</p>
-      {clearPreviewNote(state)}
-      {annotations(field)}
-    </div>
-  )
+    )
+  }
   const pushOff = form.pushEnabled.text !== 'true'
 
   const deviceRow = (device: SettingsDeviceView) => (
@@ -1257,16 +1277,23 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
               <h3 className="zr-settings-card-title">{t('settings.shareTitle')}</h3>
               {text(form.idleHours, 'idleHours', t('settings.fieldIdleHours'), t('settings.fieldIdleHoursHint'), t('settings.invalidHours'), true)}
               {bool(form.autoShareNewSessions, 'autoShareNewSessions', t('settings.fieldAutoShare'), t('settings.fieldAutoShareHint'))}
-              {bool(form.allowRemoteEnvironments, 'allowRemoteEnvironments',
-                t('settings.fieldAllowRemoteEnvironments'),
-                remoteEnvsSupport.unsupported
-                  ? (remoteEnvsSupport.dshVersion !== null
-                      ? t('settings.remoteEnvsUnsupportedHint', { current: remoteEnvsSupport.dshVersion, min: remoteEnvsSupport.minVersion })
-                      : t('settings.remoteEnvsUnsupportedHintUnknown', { min: remoteEnvsSupport.minVersion }))
-                  : t('settings.fieldAllowRemoteEnvironmentsHint'),
-                remoteEnvsSupport.unsupported,
-                t('settings.remoteEnvsMinVersionBadge'),
-              )}
+              {(() => {
+                const allowRemoteEnvsEnabled = form.allowRemoteEnvironments.text === 'true'
+                const remoteEnvsPresentation = resolveRemoteEnvironmentsPresentation(
+                  allowRemoteEnvsEnabled,
+                  remoteEnvsSupport,
+                  'settings',
+                )
+                return bool(form.allowRemoteEnvironments, 'allowRemoteEnvironments',
+                  t('settings.fieldAllowRemoteEnvironments'),
+                  t(remoteEnvsPresentation.hintKey, remoteEnvsPresentation.hintParams),
+                  false,
+                  {
+                    badges: remoteEnvsPresentation.badgeKeys.map((key) => t(key)),
+                    disableEnableOnly: !remoteEnvsSupport.canEnable,
+                  },
+                )
+              })()}
 
               <h3 className="zr-settings-card-title">{t('settings.bridge.title')}</h3>
               {bridgeState === 'loading' && <p className="zr-settings-hint">{t('settings.bridge.loading')}</p>}
