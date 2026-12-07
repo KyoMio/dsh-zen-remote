@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import http from 'node:http'
-import net from 'node:net'
+import type net from 'node:net'
 import { networkInterfaces } from 'node:os'
 
 interface NdcDataChannel {
@@ -66,14 +66,35 @@ export const MAX_DC_MESSAGE_BYTES = 128 * 1024
 const MAX_WS_INBOUND_BYTES = 32 * 1024 * 1024
 const MAX_WS_OUTBOUND_BYTES = 64 * 1024 * 1024
 
+const DIRECT_PATH_FORBIDDEN_CHAR_RE = /[\u0000-\u001f\u007f\s\\]/
+const DIRECT_PATH_DECODED_CTL_RE = /[\u0000-\u001f\u007f]/
+const HTTP_METHOD_TOKEN_RE = /^[A-Z]{2,16}$/
+const HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
+const HTTP_HEADER_VALUE_BAD_RE = /[\r\n\u0000]/
+
+export function sanitizeDirectPath(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0) return null
+  if (!rawUrl.startsWith('/') || rawUrl.startsWith('//')) return null
+  if (DIRECT_PATH_FORBIDDEN_CHAR_RE.test(rawUrl)) return null
+  return rawUrl
+}
+
 export function isHostedForbiddenPath(rawUrl: string): boolean {
-  const raw = String(rawUrl || '/').split('?')[0] ?? '/'
+  const full = typeof rawUrl === 'string' && rawUrl.length > 0 ? rawUrl : '/'
+  if (sanitizeDirectPath(full) === null) return true
+  const raw = full.split('?')[0] ?? '/'
   let norm: string
+  let decoded: string
+  let decodedNorm: string
   try {
     norm = new URL(raw, 'http://x').pathname
+    decoded = decodeURIComponent(raw)
+    if (DIRECT_PATH_DECODED_CTL_RE.test(decoded)) return true
+    decodedNorm = new URL(decoded.replace(/[\\/]+/g, '/'), 'http://x').pathname
   } catch {
     return true
   }
+  const collapsedNorm = norm.replace(/\/+/g, '/')
   const check = (p: string): boolean => {
     if (
       p === '/lan-gate/status' ||
@@ -92,7 +113,10 @@ export function isHostedForbiddenPath(rawUrl: string): boolean {
     if (p === '/_dsh/zen-remote/hosted' || p.startsWith('/_dsh/zen-remote/hosted/')) return true
     return false
   }
-  return check(raw) || check(norm)
+  for (const candidate of [raw, norm, collapsedNorm, decoded, decodedNorm]) {
+    if (check(candidate) || check(candidate.toLowerCase())) return true
+  }
+  return false
 }
 
 export function listDesktopDirectHostIps(): string[] {
@@ -204,6 +228,7 @@ interface DirectSession {
   pc: NdcPeerConnection
   dc: NdcDataChannel | null
   wsSockets: Map<string, net.Socket>
+  wsPendingReqs: Map<string, http.ClientRequest>
   wsInChunks: Map<string, WsInboundAssembly>
   reqInStreams: Map<string, http.ClientRequest>
   pauseTargets: Set<{ pause(): void; resume(): void }>
@@ -287,6 +312,7 @@ export class HostedDirectBridge {
       pc,
       dc: null,
       wsSockets: new Map(),
+      wsPendingReqs: new Map(),
       wsInChunks: new Map(),
       reqInStreams: new Map(),
       pauseTargets: new Set(),
@@ -437,6 +463,10 @@ export class HostedDirectBridge {
       try { sock.destroy() } catch { /* ignore */ }
     }
     s.wsSockets.clear()
+    for (const req of s.wsPendingReqs.values()) {
+      try { req.destroy() } catch { /* ignore */ }
+    }
+    s.wsPendingReqs.clear()
     s.wsInChunks.clear()
     for (const req of s.reqInStreams.values()) {
       try { req.destroy() } catch { /* ignore */ }
@@ -542,7 +572,8 @@ export class HostedDirectBridge {
     inHeaders: Record<string, unknown>,
     contentLength?: number,
   ): http.ClientRequest | null {
-    if (isHostedForbiddenPath(reqPath)) {
+    const safePath = sanitizeDirectPath(reqPath)
+    if (safePath === null || isHostedForbiddenPath(safePath)) {
       this.#blockedRequests += 1
       const forbidden = Buffer.from(JSON.stringify({ ok: false, reason: 'hosted-forbidden' }), 'utf8')
       this.#sendJson(session, dc, {
@@ -552,6 +583,16 @@ export class HostedDirectBridge {
         headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
       })
       this.#sendJson(session, dc, { t: 'resChunk', id, dataB64: forbidden.toString('base64') })
+      this.#sendJson(session, dc, { t: 'resEnd', id })
+      return null
+    }
+    if (!HTTP_METHOD_TOKEN_RE.test(method)) {
+      this.#sendJson(session, dc, {
+        t: 'res',
+        id,
+        status: 400,
+        headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+      })
       this.#sendJson(session, dc, { t: 'resEnd', id })
       return null
     }
@@ -569,43 +610,51 @@ export class HostedDirectBridge {
       'x-zen-remote-device': session.deviceId,
     }
     for (const [k, v] of Object.entries(inHeaders)) {
+      if (!HTTP_HEADER_NAME_RE.test(k)) continue
       const lk = k.toLowerCase()
-      if (lk === 'host' || lk === 'connection' || lk === 'content-length' || lk.startsWith(':') || lk.startsWith('x-zen-remote-')) continue
-      if (typeof v === 'string') cleanHeaders[k] = v
+      if (lk === 'host' || lk === 'connection' || lk === 'content-length' || lk === 'transfer-encoding' || lk.startsWith(':') || lk.startsWith('x-zen-remote-')) continue
+      if (typeof v === 'string' && !HTTP_HEADER_VALUE_BAD_RE.test(v)) cleanHeaders[k] = v
     }
     if (session.authCookie && !Object.keys(cleanHeaders).some((k) => k.toLowerCase() === 'cookie')) {
       cleanHeaders['cookie'] = session.authCookie
     }
     if (contentLength !== undefined) cleanHeaders['content-length'] = String(contentLength)
 
-    const proxyReq = http.request({
-      host: '127.0.0.1',
-      port: targetPort,
-      method,
-      path: reqPath,
-      headers: cleanHeaders,
-    }, (proxyRes) => {
-      const outHeaders: Record<string, string> = {}
-      for (const [hk, hv] of Object.entries(proxyRes.headers)) {
-        if (typeof hv === 'string') outHeaders[hk] = hv
-        else if (Array.isArray(hv)) outHeaders[hk] = hv.join(', ')
-      }
-      this.#sendJson(session, dc, { t: 'res', id, status: proxyRes.statusCode ?? 502, headers: outHeaders })
-      session.pauseTargets.add(proxyRes)
-      proxyRes.on('data', (chunk) => {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-        for (let off = 0; off < buf.length; off += MAX_CHUNK_BYTES) {
-          const slice = buf.subarray(off, off + MAX_CHUNK_BYTES)
-          if (!this.#sendJson(session, dc, { t: 'resChunk', id, dataB64: slice.toString('base64') })) {
-            proxyRes.destroy()
-            return
-          }
+    let proxyReq: http.ClientRequest
+    try {
+      proxyReq = http.request({
+        host: '127.0.0.1',
+        port: targetPort,
+        method,
+        path: safePath,
+        headers: cleanHeaders,
+      }, (proxyRes) => {
+        const outHeaders: Record<string, string> = {}
+        for (const [hk, hv] of Object.entries(proxyRes.headers)) {
+          if (typeof hv === 'string') outHeaders[hk] = hv
+          else if (Array.isArray(hv)) outHeaders[hk] = hv.join(', ')
         }
+        this.#sendJson(session, dc, { t: 'res', id, status: proxyRes.statusCode ?? 502, headers: outHeaders })
+        session.pauseTargets.add(proxyRes)
+        proxyRes.on('data', (chunk) => {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          for (let off = 0; off < buf.length; off += MAX_CHUNK_BYTES) {
+            const slice = buf.subarray(off, off + MAX_CHUNK_BYTES)
+            if (!this.#sendJson(session, dc, { t: 'resChunk', id, dataB64: slice.toString('base64') })) {
+              proxyRes.destroy()
+              return
+            }
+          }
+        })
+        proxyRes.on('end', () => { session.pauseTargets.delete(proxyRes); this.#sendJson(session, dc, { t: 'resEnd', id }) })
+        proxyRes.on('close', () => session.pauseTargets.delete(proxyRes))
+        proxyRes.on('error', () => { session.pauseTargets.delete(proxyRes); this.#sendJson(session, dc, { t: 'resEnd', id, error: 'upstream-error' }) })
       })
-      proxyRes.on('end', () => { session.pauseTargets.delete(proxyRes); this.#sendJson(session, dc, { t: 'resEnd', id }) })
-      proxyRes.on('close', () => session.pauseTargets.delete(proxyRes))
-      proxyRes.on('error', () => { session.pauseTargets.delete(proxyRes); this.#sendJson(session, dc, { t: 'resEnd', id, error: 'upstream-error' }) })
-    })
+    } catch {
+      this.#sendJson(session, dc, { t: 'res', id, status: 400, headers: { 'content-type': 'text/plain' } })
+      this.#sendJson(session, dc, { t: 'resEnd', id })
+      return null
+    }
     proxyReq.on('error', () => {
       session.reqInStreams.delete(id)
       this.#sendJson(session, dc, { t: 'res', id, status: 502, headers: { 'content-type': 'text/plain' } })
@@ -669,9 +718,9 @@ export class HostedDirectBridge {
 
     if (t === 'wsOpen') {
       const id = String(msg['id'] ?? '')
-      const reqPath = String(msg['path'] ?? '/')
       if (!id) return
-      if (isHostedForbiddenPath(reqPath)) {
+      const safePath = sanitizeDirectPath(msg['path'] ?? '/')
+      if (safePath === null || isHostedForbiddenPath(safePath)) {
         this.#blockedRequests += 1
         this.#sendJson(session, dc, { t: 'wsClose', id, code: 4403, reason: 'hosted-forbidden' })
         return
@@ -682,120 +731,129 @@ export class HostedDirectBridge {
         return
       }
       this.#wsOpened += 1
-      const sock = net.connect(targetPort, '127.0.0.1')
-      session.wsSockets.set(id, sock)
-      let handshakeDone = false
-      let rxBuf: Buffer = Buffer.alloc(0)
-      let fragOpcode: number | null = null
-      let fragChunks: Buffer[] = []
-      let fragBytes = 0
       const wsKey = randomBytes(16).toString('base64')
-      sock.once('connect', () => {
-        const cookieLine = session.authCookie ? `Cookie: ${session.authCookie}\r\n` : ''
-        const rawReq =
-          `GET ${reqPath} HTTP/1.1\r\n` +
-          `Host: 127.0.0.1:${targetPort}\r\n` +
-          `Upgrade: websocket\r\n` +
-          `Connection: Upgrade\r\n` +
-          `Sec-WebSocket-Key: ${wsKey}\r\n` +
-          `Sec-WebSocket-Version: 13\r\n` +
-          `x-zen-remote-via: gateway\r\n` +
-          `x-zen-remote-role: web\r\n` +
-          cookieLine +
-          `x-zen-remote-device: ${session.deviceId}\r\n\r\n`
-        sock.write(rawReq)
-      })
-      sock.on('data', (chunk) => {
-        const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-        rxBuf = Buffer.concat([rxBuf, b])
-        if (!handshakeDone) {
-          const endIdx = rxBuf.indexOf('\r\n\r\n')
-          if (endIdx < 0) return
-          const headStr = rxBuf.subarray(0, endIdx).toString('utf8')
-          rxBuf = rxBuf.subarray(endIdx + 4)
-          if (!/^HTTP\/1\.[01]\s+101\s/i.test(headStr)) {
-            session.wsSockets.delete(id)
-            session.wsInChunks.delete(id)
-            sock.destroy()
-            this.#sendJson(session, dc, { t: 'wsClose', id, code: 1008, reason: 'upgrade-failed' })
-            return
-          }
-          handshakeDone = true
-          session.pauseTargets.add(sock)
-          this.#sendJson(session, dc, { t: 'wsOpenAck', id })
+      const upgradeHeaders: Record<string, string> = {
+        host: `127.0.0.1:${targetPort}`,
+        upgrade: 'websocket',
+        connection: 'Upgrade',
+        'sec-websocket-key': wsKey,
+        'sec-websocket-version': '13',
+        'x-zen-remote-via': 'gateway',
+        'x-zen-remote-role': 'web',
+        'x-zen-remote-device': session.deviceId,
+      }
+      if (session.authCookie) upgradeHeaders['cookie'] = session.authCookie
+      let upgradeReq: http.ClientRequest
+      try {
+        upgradeReq = http.request({
+          host: '127.0.0.1',
+          port: targetPort,
+          method: 'GET',
+          path: safePath,
+          headers: upgradeHeaders,
+          agent: false,
+        })
+      } catch {
+        this.#sendJson(session, dc, { t: 'wsClose', id, code: 1008, reason: 'upgrade-failed' })
+        return
+      }
+      session.wsPendingReqs.set(id, upgradeReq)
+      upgradeReq.once('upgrade', (_res, sock, head) => {
+        session.wsPendingReqs.delete(id)
+        if (session.closed) {
+          sock.destroy()
+          return
         }
-        const parsed = parseWsServerFrames(rxBuf)
-        rxBuf = parsed.rest
-        for (const f of parsed.frames) {
-          if (f.opcode === 0x8) {
-            this.#sendJson(session, dc, { t: 'wsClose', id, code: 1000, reason: '' })
-            session.wsSockets.delete(id)
-            session.wsInChunks.delete(id)
-            sock.destroy()
-            return
-          }
-          if (f.opcode === 0x9) {
-            sock.write(encodeWsClientFrame(f.payload, 0x0a))
-            continue
-          }
-          if (f.opcode === 0x0a) continue
-          if (f.opcode === 0x1 || f.opcode === 0x2) {
-            if (f.fin) {
-              fragOpcode = null
-              fragChunks = []
-              fragBytes = 0
-              this.#sendWsFrame(session, dc, id, f.payload, f.opcode === 0x2)
-            } else {
-              fragOpcode = f.opcode
-              fragChunks = [f.payload]
-              fragBytes = f.payload.length
+        session.wsSockets.set(id, sock)
+        session.pauseTargets.add(sock)
+        let rxBuf: Buffer = Buffer.alloc(0)
+        let fragOpcode: number | null = null
+        let fragChunks: Buffer[] = []
+        let fragBytes = 0
+        let wsClosed = false
+        const closeSocket = (code: number, reason: string): void => {
+          if (wsClosed) return
+          wsClosed = true
+          session.pauseTargets.delete(sock)
+          session.wsSockets.delete(id)
+          session.wsInChunks.delete(id)
+          sock.destroy()
+          this.#sendJson(session, dc, { t: 'wsClose', id, code, reason })
+        }
+        const processData = (chunk: Buffer | string): void => {
+          const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          rxBuf = Buffer.concat([rxBuf, b])
+          const parsed = parseWsServerFrames(rxBuf)
+          rxBuf = parsed.rest
+          for (const f of parsed.frames) {
+            if (f.opcode === 0x8) {
+              closeSocket(1000, '')
+              return
+            }
+            if (f.opcode === 0x9) {
+              sock.write(encodeWsClientFrame(f.payload, 0x0a))
+              continue
+            }
+            if (f.opcode === 0x0a) continue
+            if (f.opcode === 0x1 || f.opcode === 0x2) {
+              if (f.fin) {
+                fragOpcode = null
+                fragChunks = []
+                fragBytes = 0
+                this.#sendWsFrame(session, dc, id, f.payload, f.opcode === 0x2)
+              } else {
+                fragOpcode = f.opcode
+                fragChunks = [f.payload]
+                fragBytes = f.payload.length
+                if (fragBytes > MAX_WS_OUTBOUND_BYTES) {
+                  fragOpcode = null
+                  fragChunks = []
+                  fragBytes = 0
+                  closeSocket(1009, 'message-too-big')
+                  return
+                }
+              }
+            } else if (f.opcode === 0x0 && fragOpcode !== null) {
+              fragBytes += f.payload.length
               if (fragBytes > MAX_WS_OUTBOUND_BYTES) {
                 fragOpcode = null
                 fragChunks = []
                 fragBytes = 0
-                session.wsSockets.delete(id)
-                session.wsInChunks.delete(id)
-                sock.destroy()
-                this.#sendJson(session, dc, { t: 'wsClose', id, code: 1009, reason: 'message-too-big' })
+                closeSocket(1009, 'message-too-big')
                 return
               }
-            }
-          } else if (f.opcode === 0x0 && fragOpcode !== null) {
-            fragBytes += f.payload.length
-            if (fragBytes > MAX_WS_OUTBOUND_BYTES) {
-              fragOpcode = null
-              fragChunks = []
-              fragBytes = 0
-              session.wsSockets.delete(id)
-              session.wsInChunks.delete(id)
-              sock.destroy()
-              this.#sendJson(session, dc, { t: 'wsClose', id, code: 1009, reason: 'message-too-big' })
-              return
-            }
-            fragChunks.push(f.payload)
-            if (f.fin) {
-              const full = Buffer.concat(fragChunks, fragBytes)
-              const binary = fragOpcode === 0x2
-              fragOpcode = null
-              fragChunks = []
-              fragBytes = 0
-              this.#sendWsFrame(session, dc, id, full, binary)
+              fragChunks.push(f.payload)
+              if (f.fin) {
+                const full = Buffer.concat(fragChunks, fragBytes)
+                const binary = fragOpcode === 0x2
+                fragOpcode = null
+                fragChunks = []
+                fragBytes = 0
+                this.#sendWsFrame(session, dc, id, full, binary)
+              }
             }
           }
         }
+        this.#sendJson(session, dc, { t: 'wsOpenAck', id })
+        sock.on('data', processData)
+        sock.on('close', () => closeSocket(1000, ''))
+        sock.on('error', () => closeSocket(1011, 'upstream-error'))
+        if (head && head.length > 0) processData(head)
       })
-      sock.on('close', () => {
-        session.pauseTargets.delete(sock)
-        session.wsSockets.delete(id)
-        session.wsInChunks.delete(id)
-        this.#sendJson(session, dc, { t: 'wsClose', id, code: 1000, reason: '' })
+      upgradeReq.once('response', (res) => {
+        if (!session.wsPendingReqs.delete(id)) {
+          res.resume()
+          return
+        }
+        res.resume()
+        upgradeReq.destroy()
+        this.#sendJson(session, dc, { t: 'wsClose', id, code: 1008, reason: 'upgrade-failed' })
       })
-      sock.on('error', () => {
-        session.pauseTargets.delete(sock)
-        session.wsSockets.delete(id)
-        session.wsInChunks.delete(id)
+      upgradeReq.once('error', () => {
+        if (!session.wsPendingReqs.delete(id)) return
         this.#sendJson(session, dc, { t: 'wsClose', id, code: 1011, reason: 'upstream-error' })
       })
+      upgradeReq.end()
       return
     }
 
@@ -844,6 +902,11 @@ export class HostedDirectBridge {
     if (t === 'wsClose') {
       const id = String(msg['id'] ?? '')
       session.wsInChunks.delete(id)
+      const pending = session.wsPendingReqs.get(id)
+      if (pending) {
+        session.wsPendingReqs.delete(id)
+        try { pending.destroy() } catch { /* ignore */ }
+      }
       const sock = session.wsSockets.get(id)
       if (sock) {
         session.wsSockets.delete(id)

@@ -202,6 +202,149 @@ test('HostedDirectBridge: real node-datachannel P2P HTTP (>600KB), WS frames, an
   }
 })
 
+test('HostedDirectBridge: sanitizeDirectPath & isHostedForbiddenPath block CRLF, spaces, encoded admin paths, and double slashes', async () => {
+  const { sanitizeDirectPath, isHostedForbiddenPath } = await import(DIRECT_URL)
+
+  for (const allowed of ['/', '/api/ping', '/api/remote.mux?token=abc', '/api/files/my%20doc.txt?dl=1']) {
+    assert.equal(sanitizeDirectPath(allowed), allowed, `Expected sanitizeDirectPath to allow ${allowed}`)
+    assert.equal(isHostedForbiddenPath(allowed), false, `Expected isHostedForbiddenPath to allow ${allowed}`)
+  }
+
+  assert.equal(sanitizeDirectPath(''), null)
+  assert.equal(isHostedForbiddenPath(''), false)
+
+  for (const rejected of [
+    'http://127.0.0.1:3080/_dsh/zen-remote/admin/pair',
+    '//_dsh/zen-remote/admin/pair',
+    '/x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nPOST /_dsh/zen-remote/admin/pair HTTP/1.1\r\n\r\n',
+    '/ws/live\nInjected: 1',
+    '/ws/live\u0000',
+    '/ws/live with space',
+    '/_dsh\\zen-remote/admin/pair',
+  ]) {
+    assert.equal(sanitizeDirectPath(rejected), null, `Expected sanitizeDirectPath to reject ${JSON.stringify(rejected)}`)
+    assert.equal(isHostedForbiddenPath(rejected), true, `Expected isHostedForbiddenPath to reject ${JSON.stringify(rejected)}`)
+  }
+
+  for (const encodedForbidden of [
+    '/%5fdsh/zen-remote/admin/pair',
+    '/_dsh/zen-remote/%61dmin/pair',
+    '/_DSH/zen-remote/admin/pair',
+    '/x/%2e%2e/_dsh/zen-remote/admin/pair',
+    '/%5c_dsh/zen-remote/wizard/probe',
+    '/ws/%0d%0a',
+    '/%ZZ',
+  ]) {
+    assert.equal(isHostedForbiddenPath(encodedForbidden), true, `Expected isHostedForbiddenPath to block ${encodedForbidden}`)
+  }
+})
+
+test('HostedDirectBridge: wsOpen CRLF smuggling and malformed req/reqStart never reach upstream or cause unhandledRejection', async () => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  const ndc = await import('node-datachannel')
+
+  const rawPort = await freePort()
+  let rawBytesReceived = 0
+  let rawConnections = 0
+  const rawServer = net.createServer((sock) => {
+    rawConnections += 1
+    sock.on('data', (chunk) => { rawBytesReceived += chunk.length })
+    sock.end('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok')
+  })
+  await new Promise((r) => rawServer.listen(rawPort, '127.0.0.1', r))
+
+  const bridge = new HostedDirectBridge({ getTargetPort: () => rawPort })
+  const clientPc = new ndc.PeerConnection('smuggle-test', { iceServers: [] })
+  const clientCands = []
+  let offerSdp = null
+  const dcMessages = []
+  const waiters = []
+  const waitMsg = (pred, timeoutMs = 4000) => new Promise((resolve, reject) => {
+    const existing = dcMessages.findIndex(pred)
+    if (existing >= 0) { resolve(dcMessages.splice(existing, 1)[0]); return }
+    const timer = setTimeout(() => reject(new Error('datachannel msg timeout')), timeoutMs)
+    waiters.push({ pred, resolve: (m) => { clearTimeout(timer); resolve(m) } })
+  })
+  clientPc.onLocalCandidate((cand, mid) => clientCands.push({ candidate: cand, sdpMid: mid }))
+  clientPc.onLocalDescription((sdp) => { offerSdp = sdp })
+  const dc = clientPc.createDataChannel('dsh-direct')
+  const dcOpenPromise = new Promise((r) => dc.onOpen(r))
+  dc.onMessage((raw) => {
+    const msg = JSON.parse(String(raw))
+    const idx = waiters.findIndex((w) => w.pred(msg))
+    if (idx >= 0) { const [w] = waiters.splice(idx, 1); w.resolve(msg) }
+    else dcMessages.push(msg)
+  })
+  for (let i = 0; i < 30 && (!offerSdp || clientCands.length === 0); i++) {
+    await new Promise((r) => setTimeout(r, 30))
+  }
+  assert.ok(offerSdp)
+
+  const unhandled = []
+  const onUnhandled = (err) => unhandled.push(err)
+  process.on('unhandledRejection', onUnhandled)
+
+  try {
+    const signalRes = await bridge.handleSignal({
+      deviceId: 'dev-smuggle-1',
+      offerSdp,
+      candidates: clientCands,
+      stunServers: [],
+      authCookie: 'dsh-auth-test=signed-cookie-value',
+    })
+    assert.equal(signalRes.ok, true)
+    clientPc.setRemoteDescription(signalRes.answerSdp, signalRes.answerType || 'answer')
+    for (const c of signalRes.candidates) clientPc.addRemoteCandidate(c.candidate, c.mid || '0')
+    await dcOpenPromise
+
+    // 1. wsOpen CRLF smuggling MUST close with 4403 and send 0 bytes to upstream.
+    dc.sendMessage(JSON.stringify({
+      t: 'wsOpen',
+      id: 'ws-smuggle',
+      path: '/x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nPOST /_dsh/zen-remote/admin/pair HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}',
+    }))
+    const wsRes = await waitMsg((m) => m.t === 'wsClose' && m.id === 'ws-smuggle')
+    assert.equal(wsRes.code, 4403)
+    assert.equal(wsRes.reason, 'hosted-forbidden')
+    assert.equal(rawConnections, 0)
+    assert.equal(rawBytesReceived, 0)
+
+    // 2. req with CRLF path -> 403 hosted-forbidden, 0 bytes upstream.
+    dc.sendMessage(JSON.stringify({ t: 'req', id: 'req-crlf', method: 'GET', path: '/api/ping\r\nEvil: 1' }))
+    const crlfHead = await waitMsg((m) => m.t === 'res' && m.id === 'req-crlf')
+    assert.equal(crlfHead.status, 403)
+    await waitMsg((m) => m.t === 'resEnd' && m.id === 'req-crlf')
+    assert.equal(rawBytesReceived, 0)
+
+    // 3. reqStart with invalid method -> 400, 0 bytes upstream, no unhandledRejection.
+    dc.sendMessage(JSON.stringify({ t: 'reqStart', id: 'req-bad-method', method: 'GET\r\nX', path: '/api/ping' }))
+    const badMethodHead = await waitMsg((m) => m.t === 'res' && m.id === 'req-bad-method')
+    assert.equal(badMethodHead.status, 400)
+    await waitMsg((m) => m.t === 'resEnd' && m.id === 'req-bad-method')
+    assert.equal(rawBytesReceived, 0)
+
+    // 4. req with CRLF header value -> stripped cleanly, upstream still succeeds without crash.
+    dc.sendMessage(JSON.stringify({
+      t: 'req',
+      id: 'req-bad-hdr',
+      method: 'GET',
+      path: '/api/ping',
+      headers: { 'x-test': 'good\r\nInjected: 1', 'bad\r\nname': 'val' },
+    }))
+    const badHdrHead = await waitMsg((m) => m.t === 'res' && m.id === 'req-bad-hdr')
+    assert.equal(badHdrHead.status, 200)
+    await waitMsg((m) => m.t === 'resEnd' && m.id === 'req-bad-hdr')
+    assert.equal(unhandled.length, 0)
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+    try { dc.close() } catch {}
+    try { clientPc.close() } catch {}
+    bridge.close()
+    rawServer.close()
+    try { (ndc.cleanup || ndc.default?.cleanup)?.() } catch {}
+  }
+})
+
 test('/pwa/direct/signal over lan-gate-server enforces web role auth and passes hosted secret upstream', async () => {
   const upstreamPort = await freePort()
   const proxyPort = await freePort()

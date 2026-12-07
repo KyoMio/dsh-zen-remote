@@ -1173,6 +1173,43 @@ describe('publicUrl 主机与运行时统计注入（独立实例）', () => {
     });
     assert.equal(idemRes.status, 200);
     assert.deepEqual(idemRes.json.data, { networkId: netId, nodeId: node1, removed: false });
+
+    // 候选公钥签名不得删除合法成员记录（必须返 403 KEY_MISMATCH）
+    const joinKeyEnc = (await handle.store.getNetwork(netId)).joinKeyEnc;
+    await handle.store.upsertMemberJoinAttempt({
+      verifiedJoinKeyEnc: joinKeyEnc,
+      networkId: netId,
+      nodeId: node2,
+      name: 'collision-victim',
+      publicKeyHex: pub1,
+      joinKeyMatched: true,
+    });
+    const mismatched = await handle.store.upsertMemberJoinAttempt({
+      verifiedJoinKeyEnc: joinKeyEnc,
+      networkId: netId,
+      nodeId: node2,
+      name: 'collision-attacker',
+      publicKeyHex: pub2,
+      joinKeyMatched: true,
+    });
+    assert.equal(mismatched?.status, 'mismatch');
+    assert.equal(mismatched?.candidatePublicKeyHex, pub2);
+
+    const candTs = Date.now();
+    const candLeaveRes = await api(handle.base, 'POST', '/peer/v1/leave', {
+      body: {
+        networkId: netId,
+        nodeId: node2,
+        publicKeyHex: pub2,
+        timestamp: candTs,
+        signatureHex: signLeave(candTs, kp2, netId, node2),
+      },
+    });
+    assert.equal(candLeaveRes.status, 403);
+    assert.equal(candLeaveRes.json.error.code, 'KEY_MISMATCH');
+    const stillPresent = (await handle.store.listMembers(netId)).find((m) => m.nodeId === node2);
+    assert.ok(stillPresent);
+    assert.equal(stillPresent.publicKeyHex, pub1);
   });
 
   test('POST /peer/v1/leave 独立实例限流（15 分钟 60 次，第 61 次 429 RATE_LIMITED）', async () => {

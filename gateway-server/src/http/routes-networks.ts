@@ -511,10 +511,7 @@ function makeHandlePeerLeave(
     }
 
     const pubLower = publicKeyHex.toLowerCase();
-    const matchesActive = member.publicKeyHex.toLowerCase() === pubLower;
-    const matchesCandidate =
-      member.candidatePublicKeyHex !== null && member.candidatePublicKeyHex.toLowerCase() === pubLower;
-    if (!matchesActive && !matchesCandidate) {
+    if (member.publicKeyHex.toLowerCase() !== pubLower) {
       throw new ApiError(403, 'KEY_MISMATCH', 'public key does not match member record');
     }
 

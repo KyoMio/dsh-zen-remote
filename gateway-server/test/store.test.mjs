@@ -1562,6 +1562,47 @@ describe('PAS-1a：decideJoinAttempt 重连防复活、manual 强审批与 verif
     );
   });
 
+  test('decideJoinAttempt：已有非 revoked 成员无口令换钥（key/both/manual 全模式全状态）一律返回 reject', () => {
+    for (const admissionMode of ['key', 'both', 'manual']) {
+      for (const status of ['authorized', 'paused', 'pending', 'mismatch']) {
+        assert.equal(
+          decideJoinAttempt({
+            admissionMode,
+            maxPeers: 4,
+            capacityUsed: 1,
+            joinKeyMatched: false,
+            existing: { status, publicKeyHex: 'aa'.repeat(32) },
+            incomingPublicKeyHex: 'bb'.repeat(32),
+          }),
+          'reject',
+          `expected reject for mode=${admissionMode}, status=${status}, joinKeyMatched=false`,
+        );
+      }
+    }
+    assert.equal(
+      decideJoinAttempt({
+        admissionMode: 'manual',
+        maxPeers: 4,
+        capacityUsed: 1,
+        joinKeyMatched: true,
+        existing: { status: 'paused', publicKeyHex: 'aa'.repeat(32) },
+        incomingPublicKeyHex: 'bb'.repeat(32),
+      }),
+      'mismatch',
+    );
+    assert.equal(
+      decideJoinAttempt({
+        admissionMode: 'both',
+        maxPeers: 2,
+        capacityUsed: 2,
+        joinKeyMatched: true,
+        existing: { status: 'pending', publicKeyHex: 'aa'.repeat(32) },
+        incomingPublicKeyHex: 'bb'.repeat(32),
+      }),
+      'limit-reached',
+    );
+  });
+
   test('SqliteStore.upsertMemberJoinAttempt：重连遇删行/revoked 抛 member-removed；manual 显式重加转 pending 并刷新 createdAt', async () => {
     const dir = tmpDir('pas1a');
     const dbPath = path.join(dir, 'gateway.db');

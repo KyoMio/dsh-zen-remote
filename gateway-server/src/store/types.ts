@@ -576,9 +576,11 @@ export interface JoinDecisionInput {
 /**
  * 入网状态决策（PG-3 任务单语义 + PG-3-fix F2/F3 + PC-10 统一席位口径 + manual/both 全矩阵校准 + PAS-1a 防复活）：
  * - 已入网重连（isReconnect === true）且行缺失或为 revoked → 'removed'（阻断离线移除/拒批后携旧口令复活）；
- * - 已存在且非 revoked、公钥不同 → 'mismatch'（暂存候选，等管理员裁决）；但 pending（不占席）
- *   换钥滑入 mismatch（占席）是新增席位，满额时同样明确抛 'limit-reached'，不允许借道占席；
- *   authorized/paused → mismatch 是占席内的原位换钥，席位不变、不查容量；
+ * - 已存在且非 revoked、公钥不同：
+ *   - 未持有效邀请口令（!joinKeyMatched）→ 一律 'reject'（跨 key/both/manual 全模式，防止无口令换钥打成 mismatch）；
+ *   - 持有效邀请口令 → 'mismatch'（暂存候选，等管理员裁决）；但 pending（不占席）
+ *     换钥滑入 mismatch（占席）是新增席位，满额时同样明确抛 'limit-reached'，不允许借道占席；
+ *     authorized/paused → mismatch 是占席内的原位换钥，席位不变、不查容量；
  * - 已存在且非 revoked、公钥相同：
  *   - 若当前为 'pending' 且本次持有效口令（key/both 模式） → 按新准入校验席位升 'authorize' 或 'limit-reached'；
  *   - 若为 manual 模式、显式新入网（!isReconnect）且旧状态为 'authorized'（离线退网留存旧行） → 回落 'pending' 重批；
@@ -598,10 +600,7 @@ export function decideJoinAttempt(input: JoinDecisionInput): JoinDecision {
   const keyAdmitted = joinKeyMatched && (admissionMode === 'key' || admissionMode === 'both');
   if (existing !== null && existing.status !== 'revoked') {
     if (existing.publicKeyHex !== incomingPublicKeyHex) {
-      if (
-        (admissionMode === 'key' && !joinKeyMatched) ||
-        (admissionMode === 'both' && existing.status === 'authorized' && !joinKeyMatched)
-      ) {
+      if (!joinKeyMatched) {
         return 'reject';
       }
       if (existing.status === 'pending') {

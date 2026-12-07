@@ -1071,6 +1071,21 @@ function scanWebRtcDirectProtocolViolations({ bridgeText, clientText }) {
     if (
       ts.isCallExpression(node) &&
       ts.isPropertyAccessExpression(node.expression) &&
+      ts.isIdentifier(node.expression.expression) &&
+      node.expression.expression.text === 'net' &&
+      node.expression.name.text === 'connect'
+    ) {
+      offenders.push(`direct-bridge:${lineOf(bridgeSf, node)} raw net.connect() is forbidden; use http.request() for upstream HTTP/WebSocket upgrade`)
+    }
+    if (
+      (ts.isNoSubstitutionTemplateLiteral(node) || ts.isStringLiteral(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) &&
+      node.text.includes('HTTP/1.1')
+    ) {
+      offenders.push(`direct-bridge:${lineOf(bridgeSf, node)} hand-crafted HTTP/1.1 wire text is forbidden`)
+    }
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
       node.expression.name.text === 'sendMessage'
     ) {
       sendMessageCalls.push({ line: lineOf(bridgeSf, node), method: nextMethod, parentKind: node.parent?.kind })
@@ -1193,6 +1208,17 @@ test('⑨ WebRTC DataChannel protocol invariants (single queued send, no false-r
     clientText: realClient.replace('lastPongAt = Date.now()\n    var t = msg.t\n    if (t === \'pong\') {', 'var t = msg.t\n    if (t === \'pong\') {\n      lastPongAt = Date.now()'),
   })
   assert.ok(badKeepalive.some((msg) => msg.includes('lastPongAt')), `missed keepalive ordering: ${JSON.stringify(badKeepalive)}`)
+
+  // Negative proof (e): raw net.connect() or hand-crafted HTTP/1.1 wire string in direct-bridge
+  const badRawHttp = scanWebRtcDirectProtocolViolations({
+    bridgeText: realBridge.replace(
+      'upgradeReq = http.request({',
+      'const sock = net.connect(targetPort, \'127.0.0.1\'); sock.write(`GET ${safePath} HTTP/1.1\\r\\n`); upgradeReq = http.request({',
+    ),
+    clientText: realClient,
+  })
+  assert.ok(badRawHttp.some((msg) => msg.includes('net.connect()')), `missed raw net.connect: ${JSON.stringify(badRawHttp)}`)
+  assert.ok(badRawHttp.some((msg) => msg.includes('HTTP/1.1')), `missed raw HTTP/1.1 wire string: ${JSON.stringify(badRawHttp)}`)
 
   const offenders = scanWebRtcDirectProtocolViolations({ bridgeText: realBridge, clientText: realClient })
   assert.deepEqual(
