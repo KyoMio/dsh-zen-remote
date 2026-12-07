@@ -24,7 +24,7 @@ import { fileURLToPath } from 'node:url';
 import { extractTarGzSafely } from './archive.js';
 import { compareSemver, maxSemver, parseSemver, readPackageVersion, resolveAppRootPackagePath } from './version.js';
 
-export const CURRENT_BASE_COMPAT_EPOCH = 2;
+export const CURRENT_BASE_COMPAT_EPOCH = 3;
 export const GATEWAY_RELEASE_ASSET_NAME = 'zen-remote-gateway-bundle.tar.gz';
 export const DEFAULT_RELEASES_API_URL = 'https://api.github.com/repos/KyoMio/dsh-zen-remote/releases?per_page=20';
 export const DEFAULT_MIRROR_PREFIXES: readonly string[] = ['https://gh-proxy.com/', 'https://ghfast.top/'];
