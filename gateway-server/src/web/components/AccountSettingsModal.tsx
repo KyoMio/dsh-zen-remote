@@ -1,41 +1,25 @@
 // 账号设置弹窗（GC-8）：面向所有已登录用户（含初始 admin@local），基于
-// 升级后的原生 <dialog> Modal 封装。三个区块：
-//   1. 配额摘要：当前用户组与到期（含到期回退提醒）、已建网络数、单设备
-//      中转限速、本月网关中转流量进度条（formatBytesQuota + computeUsagePercent，
-//      ≥80% 高水位 / 超限给明确提示，档位色与 Quota Meter 规范一致）；
-//   2. 修改密码：当前密码 + 单个新密码（均带显隐开关），成功后 toast
+// 升级后的原生 <dialog> Modal 封装。两个区块：
+//   1. 修改密码：当前密码 + 单个新密码（均带显隐开关），成功后 toast
 //      「当前设备保持登录，其他设备已退出」（toast 由 App 统一弹）；
-//   3. 更换邮箱：当前密码 + 新邮箱；SMTP 已配置走两步（先向新邮箱发 6 位
+//   2. 更换邮箱：当前密码 + 新邮箱；SMTP 已配置走两步（先向新邮箱发 6 位
 //      验证码、60s 冷却重发，再核验换绑），未配置一步直改（方便初装
 //      admin@local 换绑真实邮箱）。
 // 表单状态全部组件内 useState：弹窗打开期间 SSE 只替换 topology 切片，
 // ui 引用不变、弹窗不卸载，正在输入的草稿不会被实时推送冲掉。
-// 换绑成功后 App 会重新 fetchMe：顶栏邮箱、配额摘要与本弹窗副标题即时刷新。
+// 换绑成功后 App 会重新 fetchMe：顶栏邮箱与本弹窗副标题即时刷新。
 import { useState } from 'react';
 import type { CSSProperties, FormEvent } from 'react';
 
-import {
-  computeUsagePercent,
-  formatBytesQuota,
-  formatQuotaExpiry,
-  formatRate,
-  isQuotaExceeded,
-  quotaUsageLevel,
-} from '../format';
-import type { UsageLevel } from '../format';
-import type { Locale, LocaleKey, TranslateFn } from '../i18n/locales';
+import type { LocaleKey, TranslateFn } from '../i18n/locales';
 import { ConsoleApiError } from '../store/console-store';
-import type { PublicUser, UserQuotaSummary } from '../store/console-store';
+import type { PublicUser } from '../store/console-store';
 import { OtpInput, PasswordField, useResendCooldown } from './LoginView';
 import { Modal } from './Modal';
 
 export interface AccountSettingsModalProps {
   t: TranslateFn;
-  /** formatQuotaExpiry / formatBytesQuota 的语言入参 */
-  locale: Locale;
   user: PublicUser;
-  /** /auth/me 的有效配额视图；登录态恒有，缺了就整段不渲染（防御） */
-  quota: UserQuotaSummary | null;
   /** 网关是否配置了发信服务：决定换邮箱走两步验证码还是一步直改 */
   smtpConfigured: boolean;
   onClose: () => void;
@@ -74,93 +58,6 @@ function accountErrorToKey(err: unknown): LocaleKey {
     default:
       return 'error.generic';
   }
-}
-
-/** 配额进度条的 4px 轨道。当前 CSP 允许 style 属性（style-src 含 'unsafe-inline'），样式内联在属性里。 */
-function UsageMeter(props: { percent: number; level: UsageLevel; label: string }) {
-  const fill = props.level === 'danger' ? 'var(--danger)' : props.level === 'warn' ? 'var(--warn)' : 'var(--accent)';
-  return (
-    <div
-      role="img"
-      aria-label={props.label}
-      style={{ height: 4, borderRadius: 999, background: 'var(--surface-2)', overflow: 'hidden' }}
-    >
-      <div style={{ height: '100%', width: `${props.percent}%`, borderRadius: 999, background: fill }} />
-    </div>
-  );
-}
-
-function QuotaSummarySection(props: { t: TranslateFn; locale: Locale; user: PublicUser; quota: UserQuotaSummary }) {
-  const { t, locale, user, quota } = props;
-  const percent = computeUsagePercent(quota.usedMonthlyRelayBytes, quota.monthlyRelayQuotaBytes);
-  const level = quotaUsageLevel(quota.usedMonthlyRelayBytes, quota.monthlyRelayQuotaBytes);
-  const exceeded = isQuotaExceeded(quota.usedMonthlyRelayBytes, quota.monthlyRelayQuotaBytes);
-  return (
-    <section>
-      <dl className="meta-grid" style={{ margin: '0 0 14px' }}>
-        <div className="meta-item">
-          <dt>{t('accountSettings.myGroup')}</dt>
-          <dd>
-            {quota.groupName}
-            {user.role === 'admin' && <span className="muted"> · {t('account.role.admin')}</span>}
-          </dd>
-        </div>
-        <div className="meta-item">
-          <dt>{t('accountSettings.expiresAt')}</dt>
-          <dd className="mono">{formatQuotaExpiry(quota.groupExpiresAt, locale)}</dd>
-          {quota.isExpiredFallback && <dd className="field-hint">{t('account.groupExpired')}</dd>}
-        </div>
-        <div className="meta-item">
-          <dt>{t('accountSettings.networkUsage')}</dt>
-          <dd className="mono">
-            {quota.usedNetworks} / {quota.maxNetworks === null ? t('common.unlimited') : quota.maxNetworks}
-          </dd>
-        </div>
-        <div className="meta-item">
-          <dt>{t('admin.perDeviceRelayLimit')}</dt>
-          <dd className="mono">{formatRate(quota.relayRateKbps)}</dd>
-          <dd className="field-hint">{t('admin.relayDirectHint')}</dd>
-        </div>
-      </dl>
-
-      {user.role === 'admin' && (
-        <p className="field-hint" style={{ margin: '-6px 0 12px' }}>
-          {t('account.adminQuotaNote')}
-        </p>
-      )}
-
-      <div className="field-label" style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginBottom: 6 }}>
-        <span>{t('accountSettings.monthlyTraffic')}</span>
-        <span className="mono">
-          {quota.monthlyRelayQuotaBytes === null
-            ? t('common.unlimited')
-            : t('common.usedOfLimit', {
-                used: formatBytesQuota(quota.usedMonthlyRelayBytes, locale),
-                limit: formatBytesQuota(quota.monthlyRelayQuotaBytes, locale),
-              })}
-        </span>
-      </div>
-      {percent !== null && (
-        <UsageMeter
-          percent={percent}
-          level={level}
-          label={t('common.usedOfLimit', {
-            used: formatBytesQuota(quota.usedMonthlyRelayBytes, locale),
-            limit: formatBytesQuota(quota.monthlyRelayQuotaBytes, locale),
-          })}
-        />
-      )}
-      {exceeded ? (
-        <p className="field-hint" style={{ margin: '6px 0 0' }}>
-          {t('overview.monthlyTrafficExceeded')}
-        </p>
-      ) : level === 'warn' && percent !== null ? (
-        <p className="field-hint" style={{ margin: '6px 0 0' }}>
-          {t('overview.monthlyTrafficNearLimit', { percent })}
-        </p>
-      ) : null}
-    </section>
-  );
 }
 
 function ChangePasswordSection(props: {
@@ -448,16 +345,10 @@ function ChangeEmailSection(props: {
 const separatorStyle: CSSProperties = { margin: '14px 6px' };
 
 export function AccountSettingsModal(props: AccountSettingsModalProps) {
-  const { t, locale, user, quota, smtpConfigured, onClose, onChangePassword, onRequestEmailChange, onConfirmEmailChange } = props;
+  const { t, user, smtpConfigured, onClose, onChangePassword, onRequestEmailChange, onConfirmEmailChange } = props;
   return (
     <Modal title={t('accountSettings.title')} subtitle={user.email} onClose={onClose}>
       <div className="modal-body">
-        {quota !== null && (
-          <>
-            <QuotaSummarySection t={t} locale={locale} user={user} quota={quota} />
-            <div className="menu-sep" style={separatorStyle} aria-hidden="true" />
-          </>
-        )}
         <ChangePasswordSection t={t} onChangePassword={onChangePassword} />
         <div className="menu-sep" style={separatorStyle} aria-hidden="true" />
         <ChangeEmailSection t={t} smtpConfigured={smtpConfigured} onRequestEmailChange={onRequestEmailChange} onConfirmEmailChange={onConfirmEmailChange} />

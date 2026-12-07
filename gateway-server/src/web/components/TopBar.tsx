@@ -4,17 +4,16 @@
 // 菜单开关状态存 store 的 ui 切片——SSE 合并不动这个切片，打开中的菜单
 // 不会被实时推送冲掉。样式受 Single Lift Rule 约束：只有菜单带投影。
 // GC-8：图标统一换 Icons.tsx 的 1.5px 线性矢量（裸 ▾ ✓ 与旧 <svg> 品牌标记
-// 全部替换）；账号菜单身份区展示当前用户组与到期（含到期回退提醒），并新增
-// 「账号设置…」入口（打开 AccountSettingsModal）；「网关管理」入口严格仅
-// role === 'admin' 渲染，普通用户不可见、不可点。
-// GC-10b：切换菜单底部展示当前用户组建网额度摘要（管理员显示「不限」），
-// 普通用户达组上限时禁用「新建网络…」并以 title 提示组上限；↑/↓ 焦点循环
+// 全部替换）；新增「账号设置…」入口（打开 AccountSettingsModal）；
+// 「网关管理」入口严格仅 role === 'admin' 渲染，普通用户不可见、不可点。
+// GC-10b：切换菜单底部展示建网额度摘要（管理员显示「不限」），
+// 普通用户达上限时禁用「新建网络…」；↑/↓ 焦点循环
 // 与打开预聚焦均跳过禁用项（:not([disabled])），键盘导航不会卡死。
 import { useCallback, useEffect, useRef } from 'react';
 import type { KeyboardEvent, MouseEvent as ReactMouseEvent } from 'react';
 
-import { effectiveNetworkMaxPeers, formatQuotaExpiry } from '../format';
-import type { Locale, TranslateFn } from '../i18n/locales';
+import { effectiveNetworkMaxPeers } from '../format';
+import type { TranslateFn } from '../i18n/locales';
 import { deriveNetworkCounts } from '../store/console-store';
 import type { NetworkView, PublicUser, TopologySnapshot, UiLocalState, UserQuotaSummary } from '../store/console-store';
 import {
@@ -34,10 +33,8 @@ export type ViewKind = 'networks' | 'admin';
 
 export interface TopBarProps {
   t: TranslateFn;
-  /** formatQuotaExpiry 的语言入参 */
-  locale: Locale;
   user: PublicUser;
-  /** 当前登录用户的有效配额视图（账号菜单身份区展示用户组与到期） */
+  /** 当前登录用户的有效配额视图（切换菜单底部展示建网额度） */
   quota: UserQuotaSummary | null;
   networks: NetworkView[];
   /** 全部拓扑切片（PC-20）：当前网络的计数改由它的 SSE 快照事实派生，其余网络回落 REST 值 */
@@ -160,7 +157,6 @@ function avatarInitial(email: string): string {
 export function TopBar(props: TopBarProps) {
   const {
     t,
-    locale,
     user,
     quota,
     networks,
@@ -295,8 +291,6 @@ export function TopBar(props: TopBarProps) {
                       used: quota.usedNetworks,
                       limit: quota.maxNetworks === null ? t('common.unlimited') : quota.maxNetworks,
                     })}
-                    {' · '}
-                    {quota.groupName}
                   </div>
                   {quotaCreateBlocked && quota.maxNetworks !== null && (
                     <div style={{ marginTop: 2, color: 'var(--warn)' }}>
@@ -356,17 +350,6 @@ export function TopBar(props: TopBarProps) {
               <div className="account-role">
                 {user.role === 'admin' ? t('account.role.admin') : t('account.role.user')}
               </div>
-              {/* 当前用户组与到期（GC-8）：到期回退默认组时给明确提醒 */}
-              {quota !== null && (
-                <div className="account-role">
-                  {t('account.groupLabel')}：{quota.groupName}
-                  {quota.isExpiredFallback
-                    ? ` · ${t('account.groupExpired')}`
-                    : quota.groupExpiresAt !== null
-                      ? ` · ${t('account.groupExpiryAt', { date: formatQuotaExpiry(quota.groupExpiresAt, locale) })}`
-                      : ''}
-                </div>
-              )}
             </div>
             <div className="menu-sep" aria-hidden="true" />
             <button

@@ -844,7 +844,6 @@ export function App() {
       </a>
       <TopBar
         t={t}
-        locale={locale}
         user={state.session.user}
         quota={state.quota}
         networks={state.networks}
@@ -942,9 +941,7 @@ export function App() {
       {state.ui.dialog === 'account-settings' && (
         <AccountSettingsModal
           t={t}
-          locale={locale}
           user={state.session.user}
-          quota={state.quota}
           smtpConfigured={state.publicPolicy.smtpConfigured}
           onClose={handleCloseAccountSettings}
           onChangePassword={handleChangeMyPassword}

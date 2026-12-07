@@ -45,7 +45,7 @@ import {
 } from '../format';
 import type { UsageLevel } from '../format';
 import { Modal } from './Modal';
-import { ChevronIcon, LockIcon, SettingsIcon } from './Icons';
+import { AlertIcon, ChevronIcon, LockIcon, RefreshIcon, SettingsIcon } from './Icons';
 import { DeviceDetail } from './DeviceDetail';
 import type {
   AdmissionMode,
@@ -224,11 +224,8 @@ function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPa
             disabled={busy || saving}
             onChange={(e) => setMaxPeersDraft(e.target.value)}
           />
-          {quota !== null && (
-            <p className="field-hint">
-              {!unlimitedPeers && `${t('network.groupPeerCap', { n: quota.maxPeersPerNetwork })} · `}
-              {t('network.groupRateCap', { rate: formatRate(quota.relayRateKbps) })}
-            </p>
+          {quota !== null && !unlimitedPeers && (
+            <p className="field-hint">{t('network.groupPeerCap', { n: quota.maxPeersPerNetwork })}</p>
           )}
           {unlimitedPeers && <p className="field-hint">{t('account.adminQuotaNote')}</p>}
           {grandfathered && <p className="field-hint">{t('network.grandfatheredPeerCap')}</p>}
@@ -377,14 +374,14 @@ export function NewNetworkModal({ t, ui, onUi, busy, onCreate, quota }: NewNetwo
   const valid = name.length >= 1 && name.length <= 32 && maxPeersValid && !quotaReached;
   const close = (): void => onUi({ dialog: null });
 
-  // 弹窗上方的建网额度（GC-9）：管理员上限标不限；组名随额度一起展示
+  // 弹窗上方的建网额度（GC-9）：管理员上限标不限
   const quotaSubtitle =
     quotaView === null
       ? undefined
-      : `${t('account.networkQuotaSummary', {
+      : t('account.networkQuotaSummary', {
           used: quotaView.usedNetworks,
           limit: networkLimit === null ? t('common.unlimited') : networkLimit,
-        })} · ${quotaView.groupName}`;
+        });
 
   return (
     <Modal title={t('network.newNetworkTitle')} subtitle={quotaSubtitle} onClose={close}>
@@ -497,9 +494,31 @@ export function NetworkView(props: NetworkViewProps) {
   const effectiveLocale = locale ?? readUiLocale();
   const [detailNodeId, setDetailNodeId] = useState<string | null>(null);
   const [inviteNow, setInviteNow] = useState(Date.now);
+  const [rotatingInvite, setRotatingInvite] = useState(false);
+  const rotatingInviteRef = useRef(false);
+  const mountedRef = useRef(true);
   const partsAnchorRef = useRef<HTMLDivElement | null>(null);
   const inviteExpired = network.inviteExpired || inviteExpiryDelay(network.inviteExpiresAt, inviteNow) === 0;
   const canCopyInvite = (): boolean => !network.inviteExpired && inviteExpiryDelay(network.inviteExpiresAt) > 0;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const handleResetExpiredInvite = async (): Promise<void> => {
+    if (busy || rotatingInviteRef.current) return;
+    rotatingInviteRef.current = true;
+    setRotatingInvite(true);
+    try {
+      await onRotateInviteKey();
+    } finally {
+      rotatingInviteRef.current = false;
+      if (mountedRef.current) setRotatingInvite(false);
+    }
+  };
 
   useEffect(() => {
     let timer: number | undefined;
@@ -516,6 +535,8 @@ export function NetworkView(props: NetworkViewProps) {
   // 切换网络即退出详情并收起分项浮层：详情和链接都属于具体网络
   useEffect(() => {
     setDetailNodeId(null);
+    rotatingInviteRef.current = false;
+    setRotatingInvite(false);
     const details = partsAnchorRef.current?.querySelector('details');
     if (details) details.open = false;
   }, [network.id]);
@@ -615,32 +636,46 @@ export function NetworkView(props: NetworkViewProps) {
             {t('network.deviceCount', { count: joinedCount, max: maxPeers })}
             {seatsFull && <span className="count-full"> {t('network.capacityFull')}</span>}
           </p>
-          {quotaView !== null && (
-            <p className="invite-hint">
-              {!unlimitedPeers && `${t('network.groupPeerCap', { n: quotaView.maxPeersPerNetwork })} · `}
-              {t('network.groupRateCap', { rate: formatRate(quotaView.relayRateKbps) })}
-            </p>
-          )}
-          <span className="field-label">{t('network.inviteLink')}</span>
-          <p className="invite-hint">
+          <div className="invite-head">
+            <span className="field-label">{t('network.inviteLink')}</span>
+            {inviteExpired && (
+              <span className="invite-expired-status">
+                <span className="dot danger" aria-hidden="true" />
+                {t('network.inviteExpiredTag')}
+              </span>
+            )}
+          </div>
+          <p className={`invite-hint${inviteExpired ? ' is-expired' : ''}`}>
             {t('network.inviteExpiry', { time: formatInviteExpiry(network.inviteExpiresAt, effectiveLocale) })}
             {' · '}{t('network.inviteUses', { used: network.inviteUses, max: network.inviteMaxUses })}
           </p>
           {inviteExpired && (
-            <p className="danger-hint">
-              {t('network.inviteExpired')}{' '}
-              <button type="button" className="btn" disabled={busy} onClick={() => onUi({ dialog: 'network-settings', confirmTarget: 'rotate-key' })}>
-                {t('network.rotateInviteLink')}
-              </button>
-            </p>
+            <div className="invite-expired-alert" role="alert">
+              <AlertIcon size={18} className="invite-expired-icon" />
+              <div className="invite-expired-body">
+                <p className="invite-expired-title">{t('network.inviteExpiredTitle')}</p>
+                <p className="invite-expired-desc">{t('network.inviteExpiredDesc')}</p>
+                <button
+                  type="button"
+                  className="btn primary invite-reset-btn"
+                  disabled={busy || rotatingInvite}
+                  onClick={() => void handleResetExpiredInvite()}
+                >
+                  <RefreshIcon size={14} />
+                  {rotatingInvite ? t('network.rotatingInviteLink') : t('network.rotateInviteLink')}
+                </button>
+              </div>
+            </div>
           )}
-          <div className="invite-box">
+          <div className={`invite-box${inviteExpired ? ' is-expired' : ''}`}>
             <code className="invite-key mono">{maskInviteUri(network.joinUri)}</code>
             <button type="button" className="btn primary" disabled={inviteExpired} onClick={() => { if (canCopyInvite()) onCopyInvite(); }}>
               {t('common.copy')}
             </button>
           </div>
-          <p className="invite-hint">{t(network.admissionMode === 'manual' ? 'network.inviteHintManual' : 'network.inviteHint')}</p>
+          {!inviteExpired && (
+            <p className="invite-hint">{t(network.admissionMode === 'manual' ? 'network.inviteHintManual' : 'network.inviteHint')}</p>
+          )}
           <div ref={partsAnchorRef} className="invite-parts-anchor">
             <details className="invite-parts">
               <summary className="invite-parts-summary">{t('network.copyPartsSummary')}</summary>

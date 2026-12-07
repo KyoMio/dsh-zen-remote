@@ -7,6 +7,10 @@
 // 与其余测试相同：.mjs 直接 import 编译产物 ../dist/。
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 
 import {
   LOCALES,
@@ -2636,11 +2640,11 @@ describe('GC-10b：grandfathered 词条与四切片独立失败 / 彻底清理',
     assert.ok('network.grandfatheredPeerCap' in LOCALES.en, 'en 缺少 network.grandfatheredPeerCap');
     assert.equal(
       LOCALES.zh['network.grandfatheredPeerCap'],
-      '当前上限来自历史配置，可保持不变或调低，但不能上调超过用户组上限',
+      '当前上限来自历史配置，可保持不变或调低，但不能上调超过当前账号上限',
     );
     assert.equal(
       LOCALES.en['network.grandfatheredPeerCap'],
-      'This limit comes from an earlier configuration — keep it unchanged or lower it, but it cannot be raised past the user group cap',
+      'This limit comes from an earlier configuration — keep it unchanged or lower it, but it cannot be raised past your account limit',
     );
     assert.ok(translate('zh', 'network.grandfatheredPeerCap').length > 0);
     assert.ok(translate('en', 'network.grandfatheredPeerCap').length > 0);
@@ -3150,5 +3154,106 @@ describe('T5 ConsoleClient 更新接口与插件版本提示判定', () => {
     });
     assert.equal(badHold.ok, false);
     assert.equal(badHold.errorKey, 'admin.advErrHoldOrder');
+  });
+});
+
+// ---------------------------------------------------------------- UX 门禁：失效邀请提示与隐藏用户组/限速
+
+describe('UX invariants: expired invite alert & hidden user-group/speed-limit exposures', () => {
+  const gatewayRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+  function stripComments(_filePath, source) {
+    const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, ts.LanguageVariant.Standard, source);
+    const chars = source.split('');
+    let token = scanner.scan();
+    while (token !== ts.SyntaxKind.EndOfFileToken) {
+      if (token === ts.SyntaxKind.SingleLineCommentTrivia || token === ts.SyntaxKind.MultiLineCommentTrivia) {
+        for (let i = scanner.getTokenStart(); i < scanner.getTokenEnd(); i++) {
+          if (chars[i] !== '\n') chars[i] = ' ';
+        }
+      }
+      token = scanner.scan();
+    }
+    return chars.join('');
+  }
+
+  test('new expired-invite locale keys exist in both zh and en and are non-empty', () => {
+    const keys = [
+      'network.inviteExpiredTag',
+      'network.inviteExpiredTitle',
+      'network.inviteExpiredDesc',
+      'network.rotatingInviteLink',
+    ];
+    for (const key of keys) {
+      assert.equal(typeof LOCALES.zh[key], 'string', `zh missing ${key}`);
+      assert.equal(typeof LOCALES.en[key], 'string', `en missing ${key}`);
+      assert.ok(LOCALES.zh[key].trim().length > 0, `zh['${key}'] must be non-empty`);
+      assert.ok(LOCALES.en[key].trim().length > 0, `en['${key}'] must be non-empty`);
+    }
+  });
+
+  test('no user-group or speed-limit wording in user-facing locales', () => {
+    const adminOnlyErrorKeys = new Set([
+      'error.cannotDeleteDefaultGroup',
+      'error.groupInUse',
+      'error.duplicateGroupCode',
+    ]);
+    const forbiddenPattern = /用户组|默认组|限速|user group|default group|group limit|your group|group's|speed limit|relay limit/i;
+    const offenders = [];
+
+    for (const [localeName, dict] of Object.entries(LOCALES)) {
+      for (const [key, value] of Object.entries(dict)) {
+        if (key.startsWith('admin.') || adminOnlyErrorKeys.has(key)) continue;
+        if (forbiddenPattern.test(value)) {
+          offenders.push(`${localeName}.${key}: ${value}`);
+        }
+      }
+    }
+    assert.deepEqual(offenders, []);
+  });
+
+  test('no user-group or speed-limit rendering in user-facing components', () => {
+    const userFacingFiles = [
+      'src/web/components/AccountSettingsModal.tsx',
+      'src/web/components/NetworkView.tsx',
+      'src/web/components/TopBar.tsx',
+      'src/web/components/DeviceDetail.tsx',
+      'src/web/components/LoginView.tsx',
+      'src/web/App.tsx',
+    ];
+    const forbiddenSymbols = [
+      'QuotaSummarySection',
+      'groupName',
+      'relayRateKbps',
+      'groupRateCap',
+      'perDeviceRelayLimit',
+      'account.groupLabel',
+      'accountSettings.myGroup',
+    ];
+    const offenders = [];
+
+    for (const rel of userFacingFiles) {
+      const abs = path.join(gatewayRoot, rel);
+      const code = stripComments(abs, fs.readFileSync(abs, 'utf8'));
+      for (const sym of forbiddenSymbols) {
+        if (code.includes(sym)) {
+          offenders.push(`${rel} contains ${sym}`);
+        }
+      }
+    }
+    assert.deepEqual(offenders, []);
+  });
+
+  test('NetworkView renders alert banner and triggers direct in-place rotate on expired invite', () => {
+    const abs = path.join(gatewayRoot, 'src/web/components/NetworkView.tsx');
+    const code = stripComments(abs, fs.readFileSync(abs, 'utf8'));
+    assert.ok(code.includes('invite-expired-alert'), 'missing .invite-expired-alert banner');
+    assert.ok(code.includes('role="alert"'), 'expired invite banner must have role="alert"');
+    assert.ok(code.includes('handleResetExpiredInvite'), 'missing direct in-place reset handler');
+    assert.ok(code.includes('onRotateInviteKey()'), 'in-place reset must invoke onRotateInviteKey()');
+    assert.ok(
+      !code.includes("dialog: 'network-settings', confirmTarget: 'rotate-key'"),
+      'expired banner must not redirect to settings confirm modal',
+    );
   });
 });
