@@ -1,6 +1,6 @@
 {
   "name": "dsh-zen-remote",
-  "version": "3.0.1",
+  "version": "3.0.2",
   "gatewayVersion": "0.2.5",
   "description": "Remote access and end-to-end encrypted multi-machine mesh plugin for DeepSeek Harness (DSH): control and approve sessions from a mobile PWA with lock-screen Web Push without needing a public IP on your workstation, take over host workspaces across paired desktops, bridge plugin panels, or self-host the open-source gateway via Docker. 面向 DeepSeek Harness 的远程访问与多机加密互联插件：无需工作电脑具备公网 IP，通过手机 PWA 与锁屏 Web Push 实时审批任务，并在多台桌面端间共享工作区与插件面板，配套网关开源可自建。",
   "license": "MIT",
