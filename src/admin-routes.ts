@@ -150,6 +150,10 @@ export interface AdminHandlerOptions {
   viewerCount?: (sessionId: string) => number
   projectionTimeoutMs?: number
   sessionQuery?: () => SessionQueryLike | undefined
+  /** Live DSH host version string (e.g. `0.2.3-alpha.4` or `'unknown'`). */
+  getDshVersion?: () => string
+  /** Whether the running DSH host supports remote execution environments (`environmentOption/*`). */
+  getRemoteEnvironmentsSupported?: () => boolean | undefined
   pluginBridge?: {
     registry: BridgeRegistry
     getConsent: () => Record<string, boolean>
@@ -312,7 +316,18 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
       ;(hostedObj as { pendingApprovals?: unknown }).pendingApprovals = []
     }
   }
-  responseJson(res, 200, { ok: true, gateway, gatewayReachable, gatewayStatus, config, viaGateway })
+  const dshVersion = options.getDshVersion?.()
+  const remoteEnvironmentsSupported = options.getRemoteEnvironmentsSupported?.()
+  responseJson(res, 200, {
+    ok: true,
+    gateway,
+    gatewayReachable,
+    gatewayStatus,
+    config,
+    viaGateway,
+    ...(typeof dshVersion === 'string' && dshVersion !== '' ? { dshVersion } : {}),
+    ...(typeof remoteEnvironmentsSupported === 'boolean' ? { remoteEnvironmentsSupported } : {}),
+  })
 }
 
 /** What one `session/projections` call can turn out to be. `no-gateway` is

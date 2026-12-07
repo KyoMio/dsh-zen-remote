@@ -1352,3 +1352,18 @@ test('PB-5 GET plugin-bridge: the existing rules hold — via-gateway refused, n
   const none = await request(adminPort, { method: 'GET', path: '/_dsh/zen-remote/admin/plugin-bridge' })
   assert.equal(none.status, 404)
 })
+
+test('GET admin/status exposes dshVersion and remoteEnvironmentsSupported when wired', async () => {
+  const { server, port } = await startBridgeAdmin({
+    ...makeOptions(gwPort),
+    getDshVersion: () => '0.2.3-alpha.3',
+    getRemoteEnvironmentsSupported: () => false,
+  })
+  try {
+    const res = await request(port, { method: 'GET', path: admin.ADMIN_STATUS_ROUTE })
+    assert.equal(res.status, 200)
+    const body = JSON.parse(res.body)
+    assert.equal(body.dshVersion, '0.2.3-alpha.3')
+    assert.equal(body.remoteEnvironmentsSupported, false)
+  } finally { await closeServer(server) }
+})

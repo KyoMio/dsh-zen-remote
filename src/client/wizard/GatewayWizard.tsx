@@ -50,6 +50,7 @@ import {
   claimDeviceNameOf,
   deriveClientStatusView,
   derivePeerStatusView,
+  deriveRemoteEnvironmentsSupport,
   deriveSettingsView,
   normalizePairingCode,
   shouldReloadAfterClientActivation,
@@ -321,6 +322,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
   const [modalOpen, setModalOpen] = useState(false)
   const [devicesModalOpen, setDevicesModalOpen] = useState(false)
+  const [advancedModalOpen, setAdvancedModalOpen] = useState(false)
   const [step, setStep] = useState<WizardStep>('pick')
   const [wizardRole, setWizardRole] = useState<WizardRole>('host')
   const [path, setPath] = useState<WizardPath>('caddy')
@@ -332,6 +334,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [autoShare, setAutoShare] = useState(true)
   const [allowRemoteEnvironments, setAllowRemoteEnvironments] = useState(false)
   const [allowRemoteEnvsBusy, setAllowRemoteEnvsBusy] = useState(false)
+  const [hostCapability, setHostCapability] = useState<{ dshVersion?: string; remoteEnvironmentsSupported?: boolean } | undefined>()
   const [formError, setFormError] = useState<string | null>(null)
   const [savingConfig, setSavingConfig] = useState(false)
   const [hostSavedInSession, setHostSavedInSession] = useState(false)
@@ -390,7 +393,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [adoptTunnelId, setAdoptTunnelId] = useState<string | undefined>()
   const [probedRole, setProbedRole] = useState<'host' | 'client' | 'peer' | null>(null)
   const [peerView, setPeerView] = useState<PeerStatusView | undefined>()
-  const [peerLoading, setPeerLoading] = useState(false)
+  const [peerRefreshing, setPeerRefreshing] = useState(false)
+  const [peerDismissBusy, setPeerDismissBusy] = useState(false)
   const [peerJoin, setPeerJoin] = useState<PeerJoinConfig>(() => emptyPeerJoin('invite'))
   const peerJoinMode = peerJoin.mode
   const [peerSelfHosted, setPeerSelfHosted] = useState(false)
@@ -452,7 +456,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [clientClaimBusy, setClientClaimBusy] = useState(false)
   const [clientClaimFail, setClientClaimFail] = useState<{ code: string; retryAfterMs?: number } | null>(null)
   const [clientView, setClientView] = useState<ClientConnectionView | undefined>()
-  const [clientLoading, setClientLoading] = useState(false)
+  const [clientRefreshing, setClientRefreshing] = useState(false)
   const [clientUnpairBusy, setClientUnpairBusy] = useState(false)
   const [serversModalOpen, setServersModalOpen] = useState(false)
   const [activeClientEntryId, setActiveClientEntryId] = useState<string | undefined>()
@@ -509,33 +513,59 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }, [roleSnapshot, probedRole, effectiveClient, effectivePeer, config])
 
-  const loadClientStatus = useCallback(async (): Promise<void> => {
-    setClientLoading(true)
+  useEffect(() => {
+    if (roleSnapshot.scopeStatus === 'loading' || modalOpen || allowRemoteEnvsBusy) return
+    const rowAllowRemoteEnvs = config.rowValue('allowRemoteEnvironments')
+    if (typeof rowAllowRemoteEnvs === 'boolean') setAllowRemoteEnvironments(rowAllowRemoteEnvs)
+  }, [roleSnapshot, modalOpen, allowRemoteEnvsBusy, config])
+
+  const clientTicketRef = useRef(0)
+  const clientManualCountRef = useRef(0)
+  const loadClientStatus = useCallback(async (options?: { manual?: boolean }): Promise<void> => {
+    const manual = options?.manual === true
+    const mine = ++clientTicketRef.current
+    if (manual) {
+      clientManualCountRef.current += 1
+      setClientRefreshing(true)
+    }
     try {
       const response = await fetch(CLIENT_STATUS_ROUTE)
-      if (response.ok) {
+      if (response.ok && mine === clientTicketRef.current) {
         const body = (await response.json()) as ClientStatusBody
         setClientView(deriveClientStatusView(body))
       }
     } catch {
     } finally {
-      setClientLoading(false)
+      if (manual) {
+        clientManualCountRef.current = Math.max(0, clientManualCountRef.current - 1)
+        if (clientManualCountRef.current === 0) setClientRefreshing(false)
+      }
     }
   }, [])
 
   // PG-9: the peer node's status poll — same shape as the client's, against
   // the peer status route. A non-peer row answers 503; the view then stays
   // undefined and the overview renders the not-joined copy.
-  const loadPeerStatus = useCallback(async (): Promise<void> => {
-    setPeerLoading(true)
+  const peerTicketRef = useRef(0)
+  const peerManualCountRef = useRef(0)
+  const loadPeerStatus = useCallback(async (options?: { manual?: boolean }): Promise<void> => {
+    const manual = options?.manual === true
+    const mine = ++peerTicketRef.current
+    if (manual) {
+      peerManualCountRef.current += 1
+      setPeerRefreshing(true)
+    }
     try {
       const response = await fetch(CLIENT_PEER_STATUS_ROUTE)
-      if (response.ok) {
+      if (response.ok && mine === peerTicketRef.current) {
         setPeerView(derivePeerStatusView(await response.json()))
       }
     } catch {
     } finally {
-      setPeerLoading(false)
+      if (manual) {
+        peerManualCountRef.current = Math.max(0, peerManualCountRef.current - 1)
+        if (peerManualCountRef.current === 0) setPeerRefreshing(false)
+      }
     }
   }, [])
 
@@ -707,6 +737,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
   const dismissPeerRevoked = async (): Promise<void> => {
     setPeerActionFailed(false)
+    setPeerDismissBusy(true)
     try {
       const response = await fetch(CLIENT_PEER_DISMISS_REVOKED_ROUTE, {
         method: 'POST',
@@ -718,6 +749,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       await loadPeerStatus()
     } catch {
       setPeerActionFailed(true)
+    } finally {
+      setPeerDismissBusy(false)
     }
   }
 
@@ -761,6 +794,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           setGatewayReachable(body.gatewayReachable === true)
           setViaGateway(body.viaGateway === true)
           setHostedStatus(body.gateway?.hosted ?? null)
+          setHostCapability({
+            ...(typeof body.dshVersion === 'string' ? { dshVersion: body.dshVersion } : {}),
+            ...(typeof body.remoteEnvironmentsSupported === 'boolean' ? { remoteEnvironmentsSupported: body.remoteEnvironmentsSupported } : {}),
+          })
           const derived = deriveSettingsView(body, { now: Date.now() })
           setAllDevices(derived.devices)
           if (derived.pairing?.role === 'desktop-client' && typeof body.gateway?.pairing?.expiresAt === 'number') {
@@ -783,6 +820,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     } catch {
     }
   }, [])
+
+  const refreshPeerOverview = useCallback(async (): Promise<void> => {
+    await Promise.all([loadPeerStatus({ manual: true }), loadHostStatus()])
+  }, [loadPeerStatus, loadHostStatus])
 
   const saveSelfDeviceName = async (draft: string): Promise<void> => {
     const trimmed = draft.trim()
@@ -839,11 +880,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
     if (effectivePeer) {
       void loadPeerStatus()
-      void loadHostStatus()
-      const handle = setInterval(() => {
-        void loadPeerStatus()
-        void loadHostStatus()
-      }, 5000)
+      const handle = setInterval(() => { void loadPeerStatus() }, 5000)
       return () => clearInterval(handle)
     }
     void loadHostStatus()
@@ -873,10 +910,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }
 
+  const advancedModalBusy = allowRemoteEnvsBusy || hostedAutoApproveBusy || bridgeBusyPlugin !== null
   useEffect(() => {
-    if ((!modalOpen && !devicesModalOpen && !serversModalOpen && !peerDevicesModalOpen) || card !== undefined || selfHostedAdvancedOpen) return
+    if ((!modalOpen && !devicesModalOpen && !serversModalOpen && !peerDevicesModalOpen && !advancedModalOpen) || card !== undefined || selfHostedAdvancedOpen) return
     const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape' && !savingConfig && !clientClaimBusy && !deviceBusy && peerBusyNode === null && !peerCloseLocked) {
+      if (event.key === 'Escape' && !savingConfig && !clientClaimBusy && !deviceBusy && peerBusyNode === null && !peerCloseLocked && !advancedModalBusy) {
         if (renamingDevice !== null) {
           setRenamingDevice(null)
           return
@@ -893,12 +931,16 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           setPeerDevicesModalOpen(false)
           return
         }
+        if (advancedModalOpen) {
+          setAdvancedModalOpen(false)
+          return
+        }
         setModalOpen(false)
       }
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
-  }, [modalOpen, devicesModalOpen, serversModalOpen, peerDevicesModalOpen, card, selfHostedAdvancedOpen, savingConfig, clientClaimBusy, deviceBusy, peerBusyNode, peerCloseLocked, renamingDevice])
+  }, [modalOpen, devicesModalOpen, serversModalOpen, peerDevicesModalOpen, advancedModalOpen, card, selfHostedAdvancedOpen, savingConfig, clientClaimBusy, deviceBusy, peerBusyNode, peerCloseLocked, advancedModalBusy, renamingDevice])
 
   // Seed the entry step AND the configure forms from the FIRST ready
   // wizard status on a host deployment — and on a PEER deployment too
@@ -947,8 +989,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }, [webPairRequested, startResult, pollVerdict])
 
   useEffect(() => {
-    if (!effectivePeer || hostedStatus?.enabled !== true) return
-    const handle = setInterval(() => { void loadHostStatus() }, 2500)
+    if (!effectivePeer) return
+    void loadHostStatus()
+    const intervalMs = hostedStatus?.enabled === true ? 2500 : 5000
+    const handle = setInterval(() => { void loadHostStatus() }, intervalMs)
     return () => clearInterval(handle)
   }, [effectivePeer, hostedStatus?.enabled, loadHostStatus])
 
@@ -1579,8 +1623,16 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }
 
+  const remoteEnvsSupport = deriveRemoteEnvironmentsSupport(hostCapability)
+  const remoteEnvsDisabled = disabled || allowRemoteEnvsBusy || remoteEnvsSupport.unsupported
+  const remoteEnvsHint = remoteEnvsSupport.unsupported
+    ? (remoteEnvsSupport.dshVersion !== null
+        ? t('settings.remoteEnvsUnsupportedHint', { current: remoteEnvsSupport.dshVersion, min: remoteEnvsSupport.minVersion })
+        : t('settings.remoteEnvsUnsupportedHintUnknown', { min: remoteEnvsSupport.minVersion }))
+    : t('wizard.allowRemoteEnvironmentsHint')
+
   const toggleAllowRemoteEnvironments = async (next: boolean): Promise<void> => {
-    if (allowRemoteEnvsBusy || disabled) return
+    if (allowRemoteEnvsBusy || disabled || remoteEnvsSupport.unsupported) return
     const prev = allowRemoteEnvironments
     setAllowRemoteEnvironments(next)
     setAllowRemoteEnvsBusy(true)
@@ -1833,28 +1885,15 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
               </div>
             </div>
 
-            <div className="zr-wizard-switchRow">
-              <div className="zr-wizard-bridgeMeta">
-                <span className="zr-wizard-lightName">{t('settings.fieldAllowRemoteEnvironments')}</span>
-                <span className="zr-wizard-hint">{t('wizard.allowRemoteEnvironmentsHint')}</span>
-              </div>
-              <Switch
-                checked={allowRemoteEnvironments}
-                disabled={disabled || allowRemoteEnvsBusy}
-                label={t('settings.fieldAllowRemoteEnvironments')}
-                onChange={(next) => { void toggleAllowRemoteEnvironments(next) }}
-              />
-            </div>
-
             <div className="zr-wizard-footer">
               <div className="zr-wizard-row">
                 <button
                   type="button"
                   className="zr-wizard-btn"
-                  disabled={clientLoading}
-                  onClick={() => { void loadClientStatus() }}
+                  disabled={clientRefreshing}
+                  onClick={() => { void loadClientStatus({ manual: true }) }}
                 >
-                  {clientLoading ? t('settings.client.statusRefreshing') : t('settings.client.statusRefresh')}
+                  {clientRefreshing ? t('settings.client.statusRefreshing') : t('settings.client.statusRefresh')}
                 </button>
                 <button
                   type="button"
@@ -1888,7 +1927,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 <button
                   type="button"
                   className="zr-wizard-btn"
-                  disabled={peerLoading}
+                  disabled={peerDismissBusy}
                   onClick={() => { void dismissPeerRevoked() }}
                 >
                   {t('wizard.peer.dismissRevoked')}
@@ -2114,28 +2153,15 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
               )
             })()}
 
-            <div className="zr-wizard-switchRow">
-              <div className="zr-wizard-bridgeMeta">
-                <span className="zr-wizard-lightName">{t('settings.fieldAllowRemoteEnvironments')}</span>
-                <span className="zr-wizard-hint">{t('wizard.allowRemoteEnvironmentsHint')}</span>
-              </div>
-              <Switch
-                checked={allowRemoteEnvironments}
-                disabled={disabled || allowRemoteEnvsBusy}
-                label={t('settings.fieldAllowRemoteEnvironments')}
-                onChange={(next) => { void toggleAllowRemoteEnvironments(next) }}
-              />
-            </div>
-
             <div className="zr-wizard-footer">
               <div className="zr-wizard-row">
                 <button
                   type="button"
                   className="zr-wizard-btn"
-                  disabled={peerLoading}
-                  onClick={() => { void loadPeerStatus() }}
+                  disabled={peerRefreshing}
+                  onClick={() => { void refreshPeerOverview() }}
                 >
-                  {peerLoading ? t('settings.client.statusRefreshing') : t('settings.client.statusRefresh')}
+                  {peerRefreshing ? t('settings.client.statusRefreshing') : t('settings.client.statusRefresh')}
                 </button>
                 <button
                   type="button"
@@ -2169,6 +2195,13 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   }}
                 >
                   {t('wizard.peer.rejoin')}
+                </button>
+                <button
+                  type="button"
+                  className="zr-wizard-btn"
+                  onClick={() => setAdvancedModalOpen(true)}
+                >
+                  {t('wizard.advancedOptions')}
                 </button>
               </div>
               <div className="zr-wizard-row">
@@ -2324,18 +2357,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       <p className="zr-wizard-hint" style={{ margin: 0 }}>{t('wizard.peer.pwaPairCodeHint')}</p>
                     </div>
                   ) : null}
-                  <div className="zr-wizard-switchRow">
-                    <div className="zr-wizard-bridgeMeta">
-                      <span className="zr-wizard-lightName">{t('wizard.peer.pwaAutoApprove')}</span>
-                      <span className="zr-wizard-hint">{t('wizard.peer.pwaAutoApproveHint')}</span>
-                    </div>
-                    <Switch
-                      checked={hostedStatus.autoApproveSameAccount !== false}
-                      disabled={disabled || hostedAutoApproveBusy}
-                      label={t('wizard.peer.pwaAutoApprove')}
-                      onChange={(next) => { void toggleHostedAutoApprove(next) }}
-                    />
-                  </div>
                 </>
               ) : (
                 <>
@@ -2393,42 +2414,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   </div>
                 </>
               )}
-              <div className="zr-wizard-switchRow">
-                <div className="zr-wizard-bridgeMeta">
-                  <span className="zr-wizard-lightName">{t('settings.fieldAllowRemoteEnvironments')}</span>
-                  <span className="zr-wizard-hint">{t('wizard.allowRemoteEnvironmentsHint')}</span>
-                </div>
-                <Switch
-                  checked={allowRemoteEnvironments}
-                  disabled={disabled || allowRemoteEnvsBusy}
-                  label={t('settings.fieldAllowRemoteEnvironments')}
-                  onChange={(next) => { void toggleAllowRemoteEnvironments(next) }}
-                />
-              </div>
-              {serverScopeBridges.length > 0 ? (
-                <div className="zr-wizard-bridgeSection">
-                  <div className="zr-wizard-bridgeHead">
-                    <p className="zr-wizard-sectionTitle">{t('settings.bridge.title')}</p>
-                    <p className="zr-wizard-hint">{t('settings.bridge.consentHint')}</p>
-                  </div>
-                  <div className="zr-wizard-bridgeList">
-                    {serverScopeBridges.map((row) => (
-                      <div key={row.plugin} className="zr-wizard-bridgeRow">
-                        <div className="zr-wizard-bridgeMeta">
-                          <span className="zr-wizard-bridgeName">{row.plugin}</span>
-                          <span className="zr-wizard-bridgeDesc">{t('settings.bridge.consentToggle')}</span>
-                        </div>
-                        <Switch
-                          checked={row.consent}
-                          disabled={disabled || bridgeBusyPlugin !== null}
-                          label={`${row.plugin} · ${t('settings.bridge.consentToggle')}`}
-                          onChange={(checked) => { void toggleWizardPluginConsent(row.plugin, checked) }}
-                        />
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
             </div>
           </>
         ) : (
@@ -2487,19 +2472,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
               </div>
             </div>
 
-            <div className="zr-wizard-switchRow">
-              <div className="zr-wizard-bridgeMeta">
-                <span className="zr-wizard-lightName">{t('settings.fieldAllowRemoteEnvironments')}</span>
-                <span className="zr-wizard-hint">{t('wizard.allowRemoteEnvironmentsHint')}</span>
-              </div>
-              <Switch
-                checked={allowRemoteEnvironments}
-                disabled={disabled || allowRemoteEnvsBusy}
-                label={t('settings.fieldAllowRemoteEnvironments')}
-                onChange={(next) => { void toggleAllowRemoteEnvironments(next) }}
-              />
-            </div>
-
             <div className="zr-wizard-footer">
               <div className="zr-wizard-row">
                 <button
@@ -2509,6 +2481,13 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   onClick={() => openWizardAt('pick', { role: 'host' })}
                 >
                   {t('wizard.overview.reconfigure')}
+                </button>
+                <button
+                  type="button"
+                  className="zr-wizard-btn"
+                  onClick={() => setAdvancedModalOpen(true)}
+                >
+                  {t('wizard.advancedOptions')}
                 </button>
               </div>
               <div className="zr-wizard-row">
@@ -2664,7 +2643,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                               <button
                                 type="button"
                                 className="zr-wizard-btn"
-                                disabled={peerLoading}
+                                disabled={peerDismissBusy}
                                 onClick={() => { void dismissPeerRevoked() }}
                               >
                                 {t('wizard.peer.dismissRevoked')}
@@ -2909,13 +2888,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         <label className="zr-wizard-checkRow">
                           <input
                             type="checkbox"
-                            checked={allowRemoteEnvironments}
-                            disabled={disabled}
+                            checked={!remoteEnvsSupport.unsupported && allowRemoteEnvironments}
+                            disabled={disabled || remoteEnvsSupport.unsupported}
                             onChange={(event) => setAllowRemoteEnvironments(event.target.checked)}
                           />
                           <span>{t('wizard.allowRemoteEnvironments')}</span>
+                          <span className="zr-wizard-deviceBadge">{t('settings.remoteEnvsMinVersionBadge')}</span>
                         </label>
-                        <p className="zr-wizard-hint">{t('wizard.allowRemoteEnvironmentsHint')}</p>
+                        <p className="zr-wizard-hint">{remoteEnvsHint}</p>
                       </div>
 
                       {path === 'lan' ? (
@@ -4016,7 +3996,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   <button
                     type="button"
                     className="zr-wizard-btn"
-                    disabled={peerLoading}
+                    disabled={peerDismissBusy}
                     onClick={() => { void dismissPeerRevoked() }}
                   >
                     {t('wizard.peer.dismissRevoked')}
@@ -4283,6 +4263,112 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                     </button>
                   </div>
                 </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {advancedModalOpen && !effectiveClient ? (
+        <div
+          data-zen-remote="wizard-modal"
+          onClick={() => {
+            if (!advancedModalBusy) setAdvancedModalOpen(false)
+          }}
+        >
+          <div
+            className="zr-wizard-modalDialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('wizard.advancedModal.title')}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="zr-wizard-modalHeader">
+              <div className="zr-wizard-headerText">
+                <p className="zr-wizard-modalTitle">{t('wizard.advancedModal.title')}</p>
+                <p className="zr-wizard-subtitle">{t('wizard.advancedModal.subtitle')}</p>
+              </div>
+              <button
+                type="button"
+                className="zr-wizard-cardCloseIcon"
+                aria-label={t('wizard.card.close')}
+                disabled={advancedModalBusy}
+                onClick={() => setAdvancedModalOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="zr-wizard-modalBody">
+              <div className="zr-wizard-switchRow zr-wizard-switchCard" data-disabled={remoteEnvsSupport.unsupported ? 'true' : undefined}>
+                <div className="zr-wizard-bridgeMeta">
+                  <div className="zr-wizard-switchTitleRow">
+                    <span className="zr-wizard-lightName">{t('settings.fieldAllowRemoteEnvironments')}</span>
+                    <span className="zr-wizard-deviceBadge">{t('settings.remoteEnvsMinVersionBadge')}</span>
+                  </div>
+                  <span className="zr-wizard-hint">{remoteEnvsHint}</span>
+                </div>
+                <Switch
+                  checked={!remoteEnvsSupport.unsupported && allowRemoteEnvironments}
+                  disabled={remoteEnvsDisabled}
+                  label={t('settings.fieldAllowRemoteEnvironments')}
+                  onChange={(next) => { void toggleAllowRemoteEnvironments(next) }}
+                />
+              </div>
+
+              {effectivePeer && hostedStatus?.enabled === true && hostedStatus?.certLoaded === true && typeof hostedStatus.fqdn === 'string' && hostedStatus.fqdn !== '' ? (
+                <div className="zr-wizard-switchRow zr-wizard-switchCard">
+                  <div className="zr-wizard-bridgeMeta">
+                    <span className="zr-wizard-lightName">{t('wizard.peer.pwaAutoApprove')}</span>
+                    <span className="zr-wizard-hint">{t('wizard.peer.pwaAutoApproveHint')}</span>
+                  </div>
+                  <Switch
+                    checked={hostedStatus.autoApproveSameAccount !== false}
+                    disabled={disabled || hostedAutoApproveBusy}
+                    label={t('wizard.peer.pwaAutoApprove')}
+                    onChange={(next) => { void toggleHostedAutoApprove(next) }}
+                  />
+                </div>
+              ) : null}
+
+              <div className="zr-wizard-bridgeSection">
+                <div className="zr-wizard-bridgeHead">
+                  <p className="zr-wizard-sectionTitle">{t('settings.bridge.title')}</p>
+                  <p className="zr-wizard-hint">{t('settings.bridge.consentHint')}</p>
+                </div>
+                {serverScopeBridges.length > 0 ? (
+                  <div className="zr-wizard-bridgeList">
+                    {serverScopeBridges.map((row) => (
+                      <div key={row.plugin} className="zr-wizard-bridgeRow">
+                        <div className="zr-wizard-bridgeMeta">
+                          <span className="zr-wizard-bridgeName">{row.plugin}</span>
+                          <span className="zr-wizard-bridgeDesc">{t('settings.bridge.consentToggle')}</span>
+                        </div>
+                        <Switch
+                          checked={row.consent}
+                          disabled={disabled || bridgeBusyPlugin !== null}
+                          label={`${row.plugin} · ${t('settings.bridge.consentToggle')}`}
+                          onChange={(checked) => { void toggleWizardPluginConsent(row.plugin, checked) }}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="zr-wizard-notice">{t('settings.bridge.empty')}</p>
+                )}
+              </div>
+            </div>
+
+            <div className="zr-wizard-modalFooter">
+              <div className="zr-wizard-row" />
+              <div className="zr-wizard-row">
+                <button
+                  type="button"
+                  className="zr-wizard-btn"
+                  disabled={advancedModalBusy}
+                  onClick={() => setAdvancedModalOpen(false)}
+                >
+                  {t('wizard.card.close')}
+                </button>
               </div>
             </div>
           </div>

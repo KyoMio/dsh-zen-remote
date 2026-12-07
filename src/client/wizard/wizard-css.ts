@@ -708,6 +708,8 @@ export const WIZARD_CSS = `
   min-width: 0;
 }
 [data-zen-remote="wizard"] .zr-wizard-lightName {
+  font-size: 13px;
+  line-height: 1.4;
   color: var(--dsw-alias-label-primary);
   font-weight: 500;
 }
@@ -1776,6 +1778,28 @@ body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
   justify-content: space-between;
   gap: 12px;
   padding-top: 4px;
+}
+[data-zen-remote="wizard"] .zr-wizard-switchRow [role="switch"] {
+  flex: none;
+}
+[data-zen-remote="wizard"] .zr-wizard-switchTitleRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-switchCard {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-3, var(--dsw-alias-bg-module-platform));
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-switchCard[data-disabled="true"] {
+  opacity: 0.65;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-bridgeSection {
+  margin-top: 0;
+  padding-top: 14px;
 }
 [data-zen-remote="wizard"] .zr-wizard-urlChip {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;

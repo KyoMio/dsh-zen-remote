@@ -54,6 +54,8 @@ export interface AdminStatusBody {
         sources?: Record<string, string>;
     };
     viaGateway?: boolean;
+    dshVersion?: string;
+    remoteEnvironmentsSupported?: boolean;
 }
 export declare const ADMIN_STATUS_ROUTE = "/_dsh/zen-remote/admin/status";
 export declare const ADMIN_PAIR_ROUTE = "/_dsh/zen-remote/admin/pair";
@@ -627,6 +629,16 @@ export interface PeerVersionPromptPlan {
     inferredLegacyGateway: boolean;
 }
 export declare function shouldShowPeerVersionPrompt(view: PeerStatusView | undefined, isDismissed: (key: string) => boolean): PeerVersionPromptPlan;
+export declare const REMOTE_ENVIRONMENTS_MIN_DSH_VERSION = "0.2.3-alpha.4";
+export interface RemoteEnvironmentsSupport {
+    unsupported: boolean;
+    dshVersion: string | null;
+    minVersion: string;
+}
+export declare function deriveRemoteEnvironmentsSupport(input: {
+    dshVersion?: unknown;
+    remoteEnvironmentsSupported?: unknown;
+} | null | undefined): RemoteEnvironmentsSupport;
 export declare function shouldShowLegacyGatewayModal(view: PeerStatusView | undefined, options: {
     sessionDismissed: boolean;
     permanentDismissed: boolean;

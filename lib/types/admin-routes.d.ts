@@ -55,6 +55,10 @@ export interface AdminHandlerOptions {
     viewerCount?: (sessionId: string) => number;
     projectionTimeoutMs?: number;
     sessionQuery?: () => SessionQueryLike | undefined;
+    /** Live DSH host version string (e.g. `0.2.3-alpha.4` or `'unknown'`). */
+    getDshVersion?: () => string;
+    /** Whether the running DSH host supports remote execution environments (`environmentOption/*`). */
+    getRemoteEnvironmentsSupported?: () => boolean | undefined;
     pluginBridge?: {
         registry: BridgeRegistry;
         getConsent: () => Record<string, boolean>;

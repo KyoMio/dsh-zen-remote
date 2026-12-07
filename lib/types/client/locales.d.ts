@@ -192,6 +192,9 @@ export declare const zh: {
     readonly 'settings.fieldAutoShareHint': "新建的会话自动共享给已配对的设备。";
     readonly 'settings.fieldAllowRemoteEnvironments': "允许远端使用本地的远程环境";
     readonly 'settings.fieldAllowRemoteEnvironmentsHint': "默认关闭。开启后，已配对的桌面客户端可在共享会话中查看并切换本机配置的远程执行环境（如 SSH 主机）并浏览其目录。";
+    readonly 'settings.remoteEnvsMinVersionBadge': "DSH 0.2.3-alpha.4+";
+    readonly 'settings.remoteEnvsUnsupportedHint': "当前 DSH 主程序版本为 {current}，需升级至 {min} 及以上版本后才可开启。";
+    readonly 'settings.remoteEnvsUnsupportedHintUnknown': "当前 DSH 主程序不支持远程执行环境，需升级至 {min} 及以上版本后才可开启。";
     readonly 'settings.fieldHideInactiveRemoteWorkspaces': "侧栏隐藏无活跃会话的远程工作区";
     readonly 'settings.fieldHideInactiveRemoteWorkspacesHint': "开启后，没有活跃共享会话的远程工作区不在侧栏显示，但新建会话选择工作区时仍可看到。";
     readonly 'settings.invalidName': "名称需要 1–40 个字符";
@@ -373,6 +376,9 @@ export declare const zh: {
     readonly 'wizard.autoShare': "新建会话自动共享给已配对的桌面客户端";
     readonly 'wizard.allowRemoteEnvironments': "允许已配对桌面端在共享会话中使用本机配置的远程环境（默认关闭）";
     readonly 'wizard.allowRemoteEnvironmentsHint': "开启后，远端可查看本机已注册的远程执行环境（如 SSH）并浏览目录；关闭时远端请求将被拒绝。";
+    readonly 'wizard.advancedOptions': "高级选项";
+    readonly 'wizard.advancedModal.title': "高级选项";
+    readonly 'wizard.advancedModal.subtitle': "配置本机的远程访问权限与插件桥转发";
     readonly 'wizard.lanUrl': "局域网 / Tailscale 访问地址（可选）";
     readonly 'wizard.lanUrlPlaceholder': "http://192.168.1.10:3088";
     readonly 'wizard.lanUrlHint': "填写本机局域网或 Tailscale 地址（如 http://192.168.1.10:3088），方便下一步直接生成手机扫码二维码与客户端连接信息";

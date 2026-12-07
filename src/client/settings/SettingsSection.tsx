@@ -32,6 +32,7 @@ import {
   clientStatusLineOf,
   deriveClientStatusView,
   derivePeerStatusView,
+  deriveRemoteEnvironmentsSupport,
   deriveSettingsView,
   localOpsAllowed,
   normalizePairingCode,
@@ -410,7 +411,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   }, [clientGate])
 
   const clientView = clientLoad.state === 'ready' || clientLoad.state === 'stale' ? clientLoad.view : undefined
-  const hostedGateway = (load.state === 'ready' || load.state === 'stale') ? load.body.gateway?.hosted : undefined
+  const adminBody = (load.state === 'ready' || load.state === 'stale') ? load.body : undefined
+  const hostedGateway = adminBody?.gateway?.hosted
+  const remoteEnvsSupport = deriveRemoteEnvironmentsSupport(adminBody)
   const serverRows: readonly ClientServerView[] = clientView?.servers ?? []
   // #56: the 立即重连 entries key off the REAL offline state, never the
   // presence of a scheduled retry — the ladder can legitimately sit
@@ -1051,10 +1054,11 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     </div>
   )
 
-  const bool = (state: SettingsFieldState, field: string, label: string, hint: string, parentDisabled = false) => (
+  const bool = (state: SettingsFieldState, field: string, label: string, hint: string, parentDisabled = false, badge?: string) => (
     <div className="zr-settings-field" key={field} data-disabled={parentDisabled ? 'true' : undefined}>
       <div className="zr-settings-head">
         <span className="zr-settings-head-title">{label}</span>
+        {badge !== undefined && <span className="zr-settings-badge">{badge}</span>}
         {state.overridden && <span className="zr-settings-badge">{t('settings.overridden')}</span>}
         {state.overridden && (
           <button type="button" className="zr-settings-reset" disabled={formDisabled || state.locked || parentDisabled} onClick={() => { config.resetField(field) }}>{t('settings.reset')}</button>
@@ -1253,7 +1257,16 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
               <h3 className="zr-settings-card-title">{t('settings.shareTitle')}</h3>
               {text(form.idleHours, 'idleHours', t('settings.fieldIdleHours'), t('settings.fieldIdleHoursHint'), t('settings.invalidHours'), true)}
               {bool(form.autoShareNewSessions, 'autoShareNewSessions', t('settings.fieldAutoShare'), t('settings.fieldAutoShareHint'))}
-              {bool(form.allowRemoteEnvironments, 'allowRemoteEnvironments', t('settings.fieldAllowRemoteEnvironments'), t('settings.fieldAllowRemoteEnvironmentsHint'))}
+              {bool(form.allowRemoteEnvironments, 'allowRemoteEnvironments',
+                t('settings.fieldAllowRemoteEnvironments'),
+                remoteEnvsSupport.unsupported
+                  ? (remoteEnvsSupport.dshVersion !== null
+                      ? t('settings.remoteEnvsUnsupportedHint', { current: remoteEnvsSupport.dshVersion, min: remoteEnvsSupport.minVersion })
+                      : t('settings.remoteEnvsUnsupportedHintUnknown', { min: remoteEnvsSupport.minVersion }))
+                  : t('settings.fieldAllowRemoteEnvironmentsHint'),
+                remoteEnvsSupport.unsupported,
+                t('settings.remoteEnvsMinVersionBadge'),
+              )}
 
               <h3 className="zr-settings-card-title">{t('settings.bridge.title')}</h3>
               {bridgeState === 'loading' && <p className="zr-settings-hint">{t('settings.bridge.loading')}</p>}

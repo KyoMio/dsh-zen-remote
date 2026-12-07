@@ -23,6 +23,7 @@ import {
   debugExportFileName,
   deriveClientStatusView,
   derivePeerStatusView,
+  deriveRemoteEnvironmentsSupport,
   isRttCapDemotion,
   deriveSettingsView,
   localOpsAllowed,
@@ -1306,4 +1307,42 @@ test('T6 derivePeerStatusView: parses versionSync tolerantly and ignores absent/
       undefined,
     )
   }
+})
+
+test('deriveRemoteEnvironmentsSupport checks DSH 0.2.3-alpha.4+ threshold and capability fallback', () => {
+  assert.deepEqual(deriveRemoteEnvironmentsSupport(undefined), {
+    unsupported: false,
+    dshVersion: null,
+    minVersion: '0.2.3-alpha.4',
+  })
+  assert.deepEqual(deriveRemoteEnvironmentsSupport({ dshVersion: '0.2.3-alpha.3' }), {
+    unsupported: true,
+    dshVersion: '0.2.3-alpha.3',
+    minVersion: '0.2.3-alpha.4',
+  })
+  assert.deepEqual(deriveRemoteEnvironmentsSupport({ dshVersion: '0.2.3-alpha.4' }), {
+    unsupported: false,
+    dshVersion: '0.2.3-alpha.4',
+    minVersion: '0.2.3-alpha.4',
+  })
+  assert.deepEqual(deriveRemoteEnvironmentsSupport({ dshVersion: '0.2.3' }), {
+    unsupported: false,
+    dshVersion: '0.2.3',
+    minVersion: '0.2.3-alpha.4',
+  })
+  assert.deepEqual(deriveRemoteEnvironmentsSupport({ dshVersion: '0.2.4' }), {
+    unsupported: false,
+    dshVersion: '0.2.4',
+    minVersion: '0.2.3-alpha.4',
+  })
+  assert.deepEqual(deriveRemoteEnvironmentsSupport({ dshVersion: 'unknown', remoteEnvironmentsSupported: false }), {
+    unsupported: true,
+    dshVersion: null,
+    minVersion: '0.2.3-alpha.4',
+  })
+  assert.deepEqual(deriveRemoteEnvironmentsSupport({ dshVersion: 'unknown', remoteEnvironmentsSupported: true }), {
+    unsupported: false,
+    dshVersion: null,
+    minVersion: '0.2.3-alpha.4',
+  })
 })

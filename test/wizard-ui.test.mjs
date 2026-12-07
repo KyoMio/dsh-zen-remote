@@ -1080,3 +1080,324 @@ test('derivePeerStatusView parses pauseReason and relayQuotaExhausted and wizard
   assert.match(pairing, /wizard\.peer\.pairing\.frozenBadge/)
   assert.match(success, /wizard\.peer\.relayQuotaExhaustedBanner/)
 })
+
+test('wizard consolidates secondary switches into Advanced Options modal and avoids background poll refresh flicker', async (t) => {
+  const wizard = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')
+  const advStart = wizard.indexOf('{advancedModalOpen && !effectiveClient ? (')
+  assert.ok(advStart > 0, 'expected Advanced Options modal block in GatewayWizard.tsx')
+  const overviewPart = wizard.slice(0, advStart)
+  const advModalPart = wizard.slice(advStart)
+
+  assert.equal(wizard.match(/label=\{t\('settings\.fieldAllowRemoteEnvironments'\)\}/g)?.length, 1)
+  assert.equal(overviewPart.includes("t('settings.fieldAllowRemoteEnvironments')"), false)
+  assert.equal(overviewPart.includes("t('wizard.peer.pwaAutoApprove')"), false)
+  assert.equal(overviewPart.includes("t('settings.bridge.title')"), false)
+  assert.equal(advModalPart.includes("t('settings.fieldAllowRemoteEnvironments')"), true)
+  assert.equal(advModalPart.includes("t('wizard.peer.pwaAutoApprove')"), true)
+  assert.equal(advModalPart.includes("t('settings.bridge.title')"), true)
+  assert.equal(wizard.match(/t\('wizard\.advancedOptions'\)/g)?.length, 2)
+  assert.match(wizard, /setInterval\(\(\) => \{ void loadPeerStatus\(\) \}, 5000\)/)
+  assert.match(wizard, /setInterval\(\(\) => \{ void loadClientStatus\(\) \}, 5000\)/)
+  assert.match(WIZARD_CSS, /\[data-zen-remote="wizard"\] \.zr-wizard-lightName\s*\{[^}]*font-size:\s*13px;/)
+
+  const savedFetch = globalThis.fetch
+  const savedSetInterval = globalThis.setInterval
+  const savedClearInterval = globalThis.clearInterval
+  const savedDocument = globalThis.document
+  const intervals = []
+  let nextIntervalId = 1
+  const docListeners = new Map()
+  globalThis.document = {
+    addEventListener(type, fn) {
+      const set = docListeners.get(type) ?? new Set()
+      set.add(fn)
+      docListeners.set(type, set)
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn)
+    },
+  }
+  globalThis.setInterval = (fn, ms) => {
+    const id = nextIntervalId++
+    intervals.push({ id, fn, ms, cleared: false })
+    return id
+  }
+  globalThis.clearInterval = (id) => {
+    const item = intervals.find((entry) => entry.id === id)
+    if (item) item.cleared = true
+  }
+
+  let deferredPeerResolve = null
+  let deferNextPeerFetch = false
+  let adminDshVersion = '0.2.3-alpha.4'
+  let adminRemoteEnvsSupported = true
+  globalThis.fetch = async (url) => {
+    const target = String(url)
+    if (target.endsWith('/client/peer/status')) {
+      if (deferNextPeerFetch) {
+        deferNextPeerFetch = false
+        return await new Promise((resolve) => {
+          deferredPeerResolve = () => resolve(new Response(JSON.stringify({
+            configured: true,
+            networkId: 'net-1',
+            nodeId: 'node-1',
+            gatewayState: 'authorized',
+            peers: [],
+          }), { status: 200 }))
+        })
+      }
+      return new Response(JSON.stringify({
+        configured: true,
+        networkId: 'net-1',
+        nodeId: 'node-1',
+        gatewayState: 'authorized',
+        peers: [],
+      }), { status: 200 })
+    }
+    if (target.endsWith('/wizard/status')) {
+      return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+    }
+    if (target.endsWith('/admin/status')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        gatewayReachable: true,
+        viaGateway: false,
+        dshVersion: adminDshVersion,
+        remoteEnvironmentsSupported: adminRemoteEnvsSupported,
+        gateway: {
+          devices: [],
+          hosted: {
+            enabled: true,
+            certLoaded: true,
+            fqdn: 'd-test.pwa.example.com',
+            autoApproveSameAccount: true,
+            pendingApprovals: [],
+          },
+        },
+      }), { status: 200 })
+    }
+    if (target.endsWith('/admin/plugin-bridge')) {
+      return new Response(JSON.stringify({
+        value: {
+          plugins: [{ plugin: 'dsh-better-sidebar', version: '1.0.0', hasServerScope: true, consent: true, adapted: false }],
+        },
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  t.after(() => {
+    globalThis.fetch = savedFetch
+    globalThis.setInterval = savedSetInterval
+    globalThis.clearInterval = savedClearInterval
+    if (savedDocument === undefined) delete globalThis.document
+    else globalThis.document = savedDocument
+  })
+
+  const states = []
+  const refs = []
+  const memos = []
+  const effects = []
+  const cleanups = []
+  const callbacks = []
+  let hookIdx = 0
+  let dirty = false
+  const depsChanged = (prev, next) => {
+    if (prev === undefined || next === undefined) return true
+    if (prev.length !== next.length) return true
+    return next.some((v, i) => !Object.is(v, prev[i]))
+  }
+  const SwitchStub = (props) => ({ type: 'SwitchStub', props })
+  const stubs = {
+    react: {
+      useState(init) {
+        const i = hookIdx++
+        if (!(i in states)) states[i] = typeof init === 'function' ? init() : init
+        const setState = (next) => {
+          const val = typeof next === 'function' ? next(states[i]) : next
+          if (!Object.is(val, states[i])) {
+            states[i] = val
+            dirty = true
+          }
+        }
+        return [states[i], setState]
+      },
+      useRef(init) {
+        const i = hookIdx++
+        if (!(i in refs)) refs[i] = { current: init }
+        return refs[i]
+      },
+      useCallback(fn, deps) {
+        const i = hookIdx++
+        const prev = callbacks[i]
+        if (prev === undefined || depsChanged(prev.deps, deps)) callbacks[i] = { fn, deps }
+        return callbacks[i].fn
+      },
+      useMemo(fn, deps) {
+        const i = hookIdx++
+        const prev = memos[i]
+        if (prev === undefined || depsChanged(prev.deps, deps)) memos[i] = { value: fn(), deps }
+        return memos[i].value
+      },
+      useEffect(fn, deps) {
+        const i = hookIdx++
+        const prev = effects[i]
+        const shouldRun = prev === undefined || depsChanged(prev.deps, deps)
+        effects[i] = { fn, deps, shouldRun }
+      },
+      useSyncExternalStore(_sub, getSnapshot) {
+        return getSnapshot()
+      },
+    },
+    'react/jsx-runtime': {
+      jsx: (type, props) => ({ type, props }),
+      jsxs: (type, props) => ({ type, props }),
+      Fragment: Symbol('Fragment'),
+    },
+    '@deepseek-ai/dsh-client-ui-primitives': {
+      Switch: SwitchStub,
+    },
+  }
+
+  const bundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const patched = bundle.replace(
+    '__modules["client/index.js"](__localRequire, module, module.exports);',
+    'return __localRequire("./client/wizard/GatewayWizard.js");',
+  )
+  let mod
+  new Function('window', patched)({
+    __ModuleLoader__: {
+      load(reg) {
+        mod = reg.factory((id) => stubs[id] ?? {})
+      },
+    },
+  })
+
+  const snapshot = { scopeStatus: 'ready', deviceToken: { configured: false } }
+  const configMock = {
+    subscribe: () => () => {},
+    getSnapshot: () => snapshot,
+    savedRoleIsClient: () => false,
+    savedRoleIsPeer: () => true,
+    rowRoleKnown: () => true,
+    rowValue: (key) => {
+      if (key === 'serverName') return 'mac-mini'
+      if (key === 'autoShareNewSessions') return true
+      if (key === 'allowRemoteEnvironments') return false
+      if (key === 'role') return 'peer'
+      return undefined
+    },
+  }
+  const wizardProps = {
+    t: (k) => k,
+    config: configMock,
+    saveRowFields: async () => {},
+  }
+
+  const collectNodes = (node, predicate, out = []) => {
+    if (node === null || node === undefined || typeof node !== 'object') return out
+    if (Array.isArray(node)) {
+      for (const child of node) collectNodes(child, predicate, out)
+      return out
+    }
+    if (predicate(node)) out.push(node)
+    if (node.props?.children !== undefined) collectNodes(node.props.children, predicate, out)
+    return out
+  }
+  const textOf = (node) => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    if (node && typeof node === 'object' && node.props?.children !== undefined) return textOf(node.props.children)
+    return ''
+  }
+
+  let tree = null
+  const renderCycle = () => {
+    hookIdx = 0
+    dirty = false
+    tree = mod.GatewayWizard(wizardProps)
+    for (let i = 0; i < effects.length; i++) {
+      if (effects[i]?.shouldRun) {
+        effects[i].shouldRun = false
+        cleanups[i]?.()
+        cleanups[i] = effects[i].fn()
+      }
+    }
+  }
+  const settle = async () => {
+    for (let tick = 0; tick < 12; tick++) {
+      renderCycle()
+      await new Promise((resolve) => setTimeout(resolve, 15))
+      if (!dirty) break
+    }
+    renderCycle()
+  }
+  t.after(() => {
+    for (const cleanup of cleanups) cleanup?.()
+  })
+
+  await settle()
+
+  const overviewSwitches = collectNodes(tree, (n) => n.type === SwitchStub)
+  assert.equal(overviewSwitches.length, 0, 'overview must not render inline switches')
+
+  const refreshBtn = collectNodes(tree, (n) => n.type === 'button' && textOf(n) === 'settings.client.statusRefresh')[0]
+  assert.ok(refreshBtn, 'expected Refresh button on peer overview')
+  assert.equal(refreshBtn.props.disabled, false)
+
+  const peerPoll = intervals.find((entry) => !entry.cleared && entry.ms === 5000)
+  assert.ok(peerPoll, 'expected 5000ms background poll interval')
+  deferNextPeerFetch = true
+  peerPoll.fn()
+  renderCycle()
+  const duringBgRefreshBtn = collectNodes(tree, (n) => n.type === 'button' && textOf(n).startsWith('settings.client.statusRefresh'))[0]
+  assert.equal(textOf(duringBgRefreshBtn), 'settings.client.statusRefresh', 'background poll must not swap button label')
+  assert.equal(duringBgRefreshBtn.props.disabled, false, 'background poll must not disable Refresh button')
+  deferredPeerResolve?.()
+  deferredPeerResolve = null
+  await settle()
+
+  deferNextPeerFetch = true
+  const currentRefreshBtn = collectNodes(tree, (n) => n.type === 'button' && textOf(n) === 'settings.client.statusRefresh')[0]
+  currentRefreshBtn.props.onClick()
+  renderCycle()
+  const duringManualRefreshBtn = collectNodes(tree, (n) => n.type === 'button' && textOf(n).startsWith('settings.client.statusRefresh'))[0]
+  assert.equal(textOf(duringManualRefreshBtn), 'settings.client.statusRefreshing')
+  assert.equal(duringManualRefreshBtn.props.disabled, true)
+  deferredPeerResolve?.()
+  deferredPeerResolve = null
+  await settle()
+  const afterManualRefreshBtn = collectNodes(tree, (n) => n.type === 'button' && textOf(n) === 'settings.client.statusRefresh')[0]
+  assert.equal(afterManualRefreshBtn.props.disabled, false)
+
+  const advBtn = collectNodes(tree, (n) => n.type === 'button' && textOf(n) === 'wizard.advancedOptions')[0]
+  assert.ok(advBtn, 'expected Advanced options button in overview footer')
+  advBtn.props.onClick()
+  await settle()
+
+  const advDialog = collectNodes(tree, (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'wizard.advancedModal.title')[0]
+  assert.ok(advDialog, 'expected Advanced options modal dialog when opened')
+  const modalSwitches = collectNodes(advDialog, (n) => n.type === SwitchStub)
+  const switchLabels = modalSwitches.map((s) => s.props.label)
+  assert.equal(switchLabels.filter((l) => l === 'settings.fieldAllowRemoteEnvironments').length, 1)
+  assert.equal(switchLabels.includes('wizard.peer.pwaAutoApprove'), true)
+  assert.equal(switchLabels.includes('dsh-better-sidebar · settings.bridge.consentToggle'), true)
+  const supportedBadge = collectNodes(advDialog, (n) => textOf(n) === 'settings.remoteEnvsMinVersionBadge')
+  assert.ok(supportedBadge.length >= 1, 'expected DSH 0.2.3-alpha.4+ version badge in modal')
+  const supportedRemoteEnvSwitch = modalSwitches.find((s) => s.props.label === 'settings.fieldAllowRemoteEnvironments')
+  assert.equal(supportedRemoteEnvSwitch.props.disabled, false)
+
+  adminDshVersion = '0.2.3-alpha.3'
+  adminRemoteEnvsSupported = false
+  currentRefreshBtn.props.onClick()
+  await settle()
+  const unsupportedDialog = collectNodes(tree, (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'wizard.advancedModal.title')[0]
+  const unsupportedSwitch = collectNodes(unsupportedDialog, (n) => n.type === SwitchStub).find((s) => s.props.label === 'settings.fieldAllowRemoteEnvironments')
+  assert.equal(unsupportedSwitch.props.disabled, true, 'remote environments switch must auto-disable below 0.2.3-alpha.4')
+  assert.equal(unsupportedSwitch.props.checked, false)
+  assert.ok(collectNodes(unsupportedDialog, (n) => textOf(n) === 'settings.remoteEnvsUnsupportedHint').length >= 1)
+
+  for (const listener of docListeners.get('keydown') ?? []) listener({ key: 'Escape' })
+  await settle()
+  const closedAdvDialog = collectNodes(tree, (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'wizard.advancedModal.title')
+  assert.equal(closedAdvDialog.length, 0, 'Escape should close Advanced options modal')
+})

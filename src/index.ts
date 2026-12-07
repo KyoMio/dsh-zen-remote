@@ -81,6 +81,7 @@ import { ADAPTERS } from './adapters/index.js'
 // src/adapters/ touches the disk.
 import { betterSidebarSurfaceDigest, extractBetterSidebarSurface, surfaceLooksHealthy } from './adapters/dsh-better-sidebar/surface.js'
 import { createRelayHandler, loadServerId, RELAY_PREFIX, resolveDshVersion } from './relay-server.js'
+import { compareSemver, parseSemver } from './peer/version-sync.js'
 import type { RelayGateway, RelayHandler } from './relay-server.js'
 import { createBridgeRegistry, compareBridges } from './plugin-bridge.js'
 import { createWizardHandler, WIZARD_ROUTE_PREFIX } from './wizard/routes.js'
@@ -1375,6 +1376,30 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         },
       },
     })
+    const detectRemoteEnvironmentsSupported = (
+      dshVersion: string,
+      reflect: () => { get(name: string): unknown } | undefined,
+    ): boolean | undefined => {
+      if (parseSemver(dshVersion) !== null) {
+        return compareSemver(dshVersion, '0.2.3-alpha.4') >= 0
+      }
+      try {
+        const typert = reflect()?.get('typert') as { local?: { list?: () => unknown } } | undefined
+        const list = typert?.local?.list
+        if (typeof list !== 'function') return undefined
+        const descriptors = list.call(typert?.local)
+        if (!Array.isArray(descriptors) || descriptors.length === 0) return undefined
+        return descriptors.some(
+          (d) =>
+            typeof d === 'object'
+            && d !== null
+            && ((typeof (d as { id?: unknown }).id === 'string' && (d as { id: string }).id.startsWith('@deepseek-ai/dsh-experimental-client-ui-environment#'))
+              || (d as { namespace?: unknown }).namespace === 'environmentOption'),
+        )
+      } catch {
+        return undefined
+      }
+    }
     const adminOptionsFor = (admit: (req: IncomingMessage) => AdminAdmission): AdminHandlerOptions => ({
       admit,
       gatewayBase: liveGatewayBase,
@@ -1413,6 +1438,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         getConsent: effectivePluginConsent,
         adaptedPlugins: () => new Set(adapters.filter((adapter) => adapterOwnsRegistryEntry(adapter, registry.get(adapter.plugin))).map((adapter) => adapter.plugin)),
       },
+      getDshVersion: () => resolveDshVersion(),
+      getRemoteEnvironmentsSupported: () => detectRemoteEnvironmentsSupported(resolveDshVersion(), reflectNow),
     })
     // The CLI IPC delegate's OWN handler instances (CLI-1): same options,
     // same managers, same verification session as the browser routes below

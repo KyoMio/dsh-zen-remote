@@ -2,8 +2,10 @@ import { withPeer } from './owner-peer.js'
 import { controlProjectionFrame } from './merge-streams.js'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { Readable, Transform } from 'node:stream'
+import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { gzip } from 'node:zlib'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -325,11 +327,22 @@ export function loadServerId(home: string): string {
 export function resolveDshVersion(): string {
   const fromEnv = process.env.DSH_CLIENT_VERSION
   if (typeof fromEnv === 'string' && fromEnv !== '') return fromEnv
-  try {
-    const require = createRequire(import.meta.url)
-    const pkg = require('@deepseek-ai/dsh/package.json') as { version?: unknown }
-    if (pkg !== null && typeof pkg === 'object' && typeof pkg.version === 'string') return pkg.version
-  } catch {
+  const anchors: string[] = []
+  const entry = process.argv[1]
+  if (typeof entry === 'string' && entry !== '') {
+    try {
+      anchors.push(pathToFileURL(realpathSync(resolve(entry))).href)
+    } catch {
+    }
+  }
+  anchors.push(import.meta.url)
+  for (const anchor of anchors) {
+    try {
+      const require = createRequire(anchor)
+      const pkg = require('@deepseek-ai/dsh/package.json') as { version?: unknown }
+      if (pkg !== null && typeof pkg === 'object' && typeof pkg.version === 'string') return pkg.version
+    } catch {
+    }
   }
   return 'unknown'
 }

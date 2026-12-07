@@ -62,6 +62,8 @@ export interface AdminStatusBody {
     sources?: Record<string, string>
   }
   viaGateway?: boolean
+  dshVersion?: string
+  remoteEnvironmentsSupported?: boolean
 }
 
 export const ADMIN_STATUS_ROUTE = '/_dsh/zen-remote/admin/status'
@@ -1634,6 +1636,34 @@ export function shouldShowPeerVersionPrompt(
     pluginDismissKey,
     consoleUrl,
     inferredLegacyGateway: vs.inferredLegacyGateway,
+  }
+}
+
+export const REMOTE_ENVIRONMENTS_MIN_DSH_VERSION = '0.2.3-alpha.4'
+
+export interface RemoteEnvironmentsSupport {
+  unsupported: boolean
+  dshVersion: string | null
+  minVersion: string
+}
+
+export function deriveRemoteEnvironmentsSupport(
+  input: { dshVersion?: unknown; remoteEnvironmentsSupported?: unknown } | null | undefined,
+): RemoteEnvironmentsSupport {
+  const rawVersion = typeof input?.dshVersion === 'string' ? input.dshVersion : null
+  const parsed = parseClientSemver(rawVersion)
+  let unsupported = false
+  if (input?.remoteEnvironmentsSupported === false) {
+    unsupported = true
+  } else if (input?.remoteEnvironmentsSupported === true) {
+    unsupported = false
+  } else if (parsed !== null) {
+    unsupported = compareClientSemver(parsed.normalized, REMOTE_ENVIRONMENTS_MIN_DSH_VERSION) < 0
+  }
+  return {
+    unsupported,
+    dshVersion: parsed?.normalized ?? null,
+    minVersion: REMOTE_ENVIRONMENTS_MIN_DSH_VERSION,
   }
 }
 
