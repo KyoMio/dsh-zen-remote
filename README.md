@@ -423,7 +423,7 @@ Legacy environment variables (outrank row settings): `LAN_GATE_PORT`, `LAN_GATE_
 In depth: [Public Access &amp; Relay Protocol](docs/remote-access.en.md) · [Interface Design](docs/interface.md) · [Plugin Bridge Guide](docs/plugin-bridge.md) · [Self-Hosted Gateway](gateway-server/README.md)
 
 <details>
-<summary>Expand state files, known limitations &amp; adapted third-party plugins</summary>
+<summary>Expand state files &amp; known limitations</summary>
 
 **Data &amp; state files**
 - The plugin reports nothing to any third party. Pairing state lives in `~/.dsh/lan-gate-state.json`; the unified state file `~/.dsh/zen-remote-state.json` (`0600`) stores local `serverId`, `sessions` share table, `servers` list, and peer state (`peerIdentity`, `peerNetwork`, `pinnedPeers`); managed Cloudflare tokens live in `0600` files under `~/.dsh/zen-remote-ingress/`.
@@ -433,19 +433,6 @@ In depth: [Public Access &amp; Relay Protocol](docs/remote-access.en.md) · [Int
 - Switching between different servers or recreating a workspace with the same ID requires reloading the client page once.
 - "Export session" and server-local OS dialogs ("Reveal in Finder" / "Open in app") are hidden in remote sessions.
 - DSH's own Settings RPCs are loopback-only by upstream design, so plugin settings must be edited on the machine running DSH rather than through a remote browser.
-
-**Third-party plugins with mobile &amp; bridge adaptations**
-
-| Plugin | Adaptation summary | Version tested |
-| --- | --- | --- |
-| [dsh-better-sidebar](https://github.com/omdsh-dev/DSH-better-sidebar) | Full-screen mobile right-sidebar drawer with notch safe-area padding and swipe-back; **Plugin Bridge** built-in adapter with wire-surface matching | Built-in adapter |
-| [@nanmicoder/dsh-agent-teams](https://github.com/NanmiCoder/dsh-agent-teams) | Repositions AgentTeams floating pill below session header and preserves parent session back-link | 0.1.9 |
-| [@ychris12138/dsh-usage-stats](https://github.com/Ychris12138/dsh-usage-stats) | Moves usage &amp; balance entry into the mobile home chips bar | 0.2.9 |
-| [@opendsh/dsh-plugin-scheduled-tasks](https://github.com/Ceelog/dsh-plugins) | Moves scheduled tasks entry into the mobile home chips bar | 0.2.3 |
-| dsh-at-file | Deduplicates `.dsh-uploads/` attachment rows on mobile | 0.6.7 |
-| [@ace-zone/dsh-market](https://www.npmjs.com/package/@ace-zone/dsh-market) | Compacts marketplace modal header on mobile so the close button stays reachable | 0.1.66 |
-| [dsh-vision-toolkit](https://www.npmjs.com/package/@anionex/dsh-vision-toolkit) | Works with mobile attachment uploads for image Q&amp;A/OCR | — |
-| [dsh-web-ui bundle](https://www.npmjs.com/package/@linxin666/dsh-web-ui-all) | Mobile width-constrained centered overlays for file tree / preview | — |
 
 </details>
 
