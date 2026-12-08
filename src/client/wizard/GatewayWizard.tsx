@@ -45,6 +45,7 @@ import {
   CLIENT_RECONNECT_ROUTE,
   CLIENT_STATUS_ROUTE,
   CLIENT_UNPAIR_ROUTE,
+  IDLE_HOURS_MAX,
   awaitClientStatusReady,
   canSubmitClientPairing,
   claimDeviceNameOf,
@@ -52,6 +53,8 @@ import {
   derivePeerStatusView,
   deriveRemoteEnvironmentsSupport,
   deriveSettingsView,
+  hoursField,
+  intField,
   normalizePairingCode,
   resolveRemoteEnvironmentsControl,
   resolveRemoteEnvironmentsPresentation,
@@ -59,6 +62,8 @@ import {
   shouldShowPeerVersionPrompt,
   type GatewayHostedStatus,
   type PeerStatusView,
+  type SettingsFieldName,
+  type SettingsFieldView,
 } from '../../client-data/settings-form.ts'
 import { qrPngDataUrl } from '../../client-data/qr.ts'
 import { readAdminBridgeRow, togglePluginConsent, type AdminBridgeRowView } from '../../client-data/plugin-bridge.ts'
@@ -104,6 +109,7 @@ import {
   type WizardVerifyStart,
 } from '../../client-data/wizard.ts'
 import { NS } from '../locales.ts'
+import { clientConfig, notifyClientConfigChanged } from '../client-config.ts'
 import { copyTextToClipboard } from '../clipboard.ts'
 import { OFFICIAL_GATEWAY, PeerOAuthPairing, type PeerOAuthActions, type PeerOAuthFooterState } from './PeerOAuthPairing.tsx'
 import { emptyPeerJoin, PeerAdvancedJoin, PeerAdvancedModal, validatePeerJoin, type PeerJoinConfig } from './PeerAdvancedJoin.tsx'
@@ -121,6 +127,18 @@ export interface GatewayWizardProps extends PropsRuntime<'plugins.bundle.config'
 }
 
 type StartFailureKey = 'wizard.startFailedProbe' | 'wizard.startFailedRuntime' | 'wizard.startFailedGateway' | 'wizard.startFailedPair' | 'wizard.startFailedUrl'
+
+const IDLE_HOURS_FIELD_SPEC = hoursField('idleHours', IDLE_HOURS_MAX)
+const PUSH_DEBOUNCE_FIELD_SPEC = intField('pushDebounceMs', 0, Number.MAX_SAFE_INTEGER)
+const PUSH_LANG_OPTIONS = ['auto', 'zh', 'en'] as const
+
+const isBooleanValue = (value: unknown): value is boolean => typeof value === 'boolean'
+const isValidIdleHours = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= IDLE_HOURS_MAX
+const isValidDebounceMs = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isInteger(value) && value >= 0
+const isValidPushLang = (value: unknown): value is 'auto' | 'zh' | 'en' =>
+  value === 'auto' || value === 'zh' || value === 'en'
 
 function startFailureCopy(result: Extract<WizardVerifyStart, { ok: false }>): { key: StartFailureKey; params: Record<string, string> } {
   switch (result.reason) {
@@ -426,6 +444,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [renamingSelfBusy, setRenamingSelfBusy] = useState(false)
   const [bridgeRows, setBridgeRows] = useState<readonly AdminBridgeRowView[]>([])
   const [bridgeBusyPlugin, setBridgeBusyPlugin] = useState<string | null>(null)
+  const [adminFields, setAdminFields] = useState<Partial<Record<SettingsFieldName, SettingsFieldView>> | undefined>()
+  const [clientHideInactive, setClientHideInactive] = useState<boolean | undefined>()
+  const [advBusyField, setAdvBusyField] = useState<string | null>(null)
+  const [advOverrides, setAdvOverrides] = useState<Partial<Record<SettingsFieldName, unknown>>>({})
+  const [idleHoursDraft, setIdleHoursDraft] = useState('48')
+  const [idleHoursInvalid, setIdleHoursInvalid] = useState(false)
+  const [pushDebounceDraft, setPushDebounceDraft] = useState('15000')
+  const [pushDebounceInvalid, setPushDebounceInvalid] = useState(false)
   // PG-9-fix: the role-keep flag. The phone-PWA flows run under
   // wizardRole 'host' — when the user entered them from a PEER surface the
   // channel saves must write `role: 'peer'` (targetHostSaveRole), or the
@@ -806,6 +832,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
             ...(typeof body.remoteEnvironmentsSupported === 'boolean' ? { remoteEnvironmentsSupported: body.remoteEnvironmentsSupported } : {}),
           })
           const derived = deriveSettingsView(body, { now: Date.now() })
+          if (body.config !== undefined) setAdminFields(derived.fields)
           setAllDevices(derived.devices)
           if (derived.pairing?.role === 'desktop-client' && typeof body.gateway?.pairing?.expiresAt === 'number') {
             setDesktopPairing({ code: derived.pairing.code, expiresAt: body.gateway.pairing.expiresAt })
@@ -852,9 +879,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
   const toggleWizardPluginConsent = async (plugin: string, allow: boolean): Promise<void> => {
     setBridgeBusyPlugin(plugin)
+    const prevRows = bridgeRows
+    setBridgeRows((rows) => rows.map((row) => (row.plugin === plugin ? { ...row, consent: allow } : row)))
     try {
       let current: Record<string, boolean> = {}
-      const raw = config.rowValue('pluginBridgeConsent')
+      const raw = config.rowValue('pluginBridgeConsent') ?? adminFields?.pluginBridgeConsent?.value
       if (typeof raw === 'string' && raw.trim() !== '') {
         try {
           const parsed: unknown = JSON.parse(raw)
@@ -866,9 +895,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         current = raw as Record<string, boolean>
       }
       const next = togglePluginConsent(current, plugin, allow)
-      await props.saveRowFields({ pluginBridgeConsent: JSON.stringify(next) })
+      await props.saveRowFields({ pluginBridgeConsent: next })
       await loadHostStatus()
     } catch {
+      setBridgeRows(prevRows)
     } finally {
       setBridgeBusyPlugin(null)
     }
@@ -1791,6 +1821,202 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   })
   const serverScopeBridges = useMemo(() => bridgeRows.filter((row) => row.hasServerScope), [bridgeRows])
 
+  useEffect(() => {
+    if (!advancedModalOpen || !effectiveClient) return
+    let cancelled = false
+    void clientConfig().then((cfg) => {
+      if (!cancelled) setClientHideInactive(cfg.hideInactiveRemoteWorkspaces)
+    })
+    return () => { cancelled = true }
+  }, [advancedModalOpen, effectiveClient])
+
+  const readModalField = useCallback(<T,>(
+    field: SettingsFieldName,
+    isValid: (v: unknown) => v is T,
+    fallback: T,
+  ): { value: T; locked: boolean; fromFile: boolean } => {
+    const fv = adminFields?.[field]
+    const locked = fv?.locked === true
+    const fromFile = fv?.fromFile === true
+    const candidates: unknown[] = locked
+      ? [fv?.value, config.rowValue(field), fallback]
+      : [
+          Object.hasOwn(advOverrides, field) ? advOverrides[field] : undefined,
+          config.rowValue(field),
+          fv?.value,
+          field === 'hideInactiveRemoteWorkspaces' ? clientHideInactive : undefined,
+          fallback,
+        ]
+    for (const candidate of candidates) {
+      if (isValid(candidate)) return { value: candidate, locked, fromFile }
+    }
+    return { value: fallback, locked, fromFile }
+  }, [adminFields, advOverrides, clientHideInactive, config])
+
+  const hideInactiveState = readModalField('hideInactiveRemoteWorkspaces', isBooleanValue, true)
+  const idleHoursState = readModalField('idleHours', isValidIdleHours, 48)
+  const autoShareModalState = readModalField('autoShareNewSessions', isBooleanValue, false)
+  const pushEnabledState = readModalField('pushEnabled', isBooleanValue, true)
+  const pushSessionNameState = readModalField('pushSessionName', isBooleanValue, false)
+  const pushSummaryState = readModalField('pushSummary', isBooleanValue, false)
+  const pushTurnEndState = readModalField('pushTurnEnd', isBooleanValue, false)
+  const pushToolState = readModalField('pushTool', isBooleanValue, true)
+  const pushDebounceState = readModalField('pushDebounceMs', isValidDebounceMs, 15000)
+  const langState = readModalField('lang', isValidPushLang, 'auto')
+  const pushOff = !pushEnabledState.value
+
+  const prevAdvModalOpenRef = useRef(false)
+  const lastSyncedIdleRef = useRef(48)
+  const lastSyncedDebounceRef = useRef(15000)
+  useEffect(() => {
+    if (!advancedModalOpen) {
+      if (prevAdvModalOpenRef.current) {
+        prevAdvModalOpenRef.current = false
+        setAdvOverrides({})
+        setIdleHoursInvalid(false)
+        setPushDebounceInvalid(false)
+      }
+      return
+    }
+    const justOpened = !prevAdvModalOpenRef.current
+    prevAdvModalOpenRef.current = true
+    if (justOpened || lastSyncedIdleRef.current !== idleHoursState.value) {
+      lastSyncedIdleRef.current = idleHoursState.value
+      setIdleHoursDraft(String(idleHoursState.value))
+      setIdleHoursInvalid(false)
+    }
+    if (justOpened || lastSyncedDebounceRef.current !== pushDebounceState.value) {
+      lastSyncedDebounceRef.current = pushDebounceState.value
+      setPushDebounceDraft(String(pushDebounceState.value))
+      setPushDebounceInvalid(false)
+    }
+  }, [advancedModalOpen, idleHoursState.value, pushDebounceState.value])
+
+  const saveModalBoolean = async (
+    field:
+      | 'hideInactiveRemoteWorkspaces'
+      | 'autoShareNewSessions'
+      | 'pushEnabled'
+      | 'pushSessionName'
+      | 'pushSummary'
+      | 'pushTurnEnd'
+      | 'pushTool',
+    next: boolean,
+  ): Promise<void> => {
+    if (disabled || advBusyField !== null) return
+    if (adminFields?.[field]?.locked === true) return
+    const hadOverride = Object.hasOwn(advOverrides, field)
+    const prevOverride = advOverrides[field]
+    const prevAutoShare = autoShare
+    setAdvOverrides((prev) => ({ ...prev, [field]: next }))
+    if (field === 'autoShareNewSessions') setAutoShare(next)
+    setAdvBusyField(field)
+    try {
+      await props.saveRowFields({ [field]: next })
+      if (field === 'hideInactiveRemoteWorkspaces') {
+        setClientHideInactive(next)
+        notifyClientConfigChanged()
+      }
+      if (!effectiveClient) await loadHostStatus()
+    } catch {
+      if (field === 'autoShareNewSessions') setAutoShare(prevAutoShare)
+      setAdvOverrides((prev) => {
+        const copy = { ...prev }
+        if (hadOverride) copy[field] = prevOverride
+        else delete copy[field]
+        return copy
+      })
+    } finally {
+      setAdvBusyField(null)
+    }
+  }
+
+  const saveModalSelect = async (field: 'lang', next: string): Promise<void> => {
+    if (disabled || advBusyField !== null) return
+    if (!isValidPushLang(next)) return
+    if (adminFields?.[field]?.locked === true) return
+    const hadOverride = Object.hasOwn(advOverrides, field)
+    const prevOverride = advOverrides[field]
+    setAdvOverrides((prev) => ({ ...prev, [field]: next }))
+    setAdvBusyField(field)
+    try {
+      await props.saveRowFields({ [field]: next })
+      if (!effectiveClient) await loadHostStatus()
+    } catch {
+      setAdvOverrides((prev) => {
+        const copy = { ...prev }
+        if (hadOverride) copy[field] = prevOverride
+        else delete copy[field]
+        return copy
+      })
+    } finally {
+      setAdvBusyField(null)
+    }
+  }
+
+  const commitNumericField = async (field: 'idleHours' | 'pushDebounceMs', rawText: string): Promise<void> => {
+    if (disabled || advBusyField !== null) return
+    if (adminFields?.[field]?.locked === true) return
+    const spec = field === 'idleHours' ? IDLE_HOURS_FIELD_SPEC : PUSH_DEBOUNCE_FIELD_SPEC
+    const currentValue = field === 'idleHours' ? idleHoursState.value : pushDebounceState.value
+    const setInvalid = field === 'idleHours' ? setIdleHoursInvalid : setPushDebounceInvalid
+    const setDraft = field === 'idleHours' ? setIdleHoursDraft : setPushDebounceDraft
+    const parsed = spec.parse(rawText)
+    if (parsed === undefined) {
+      setInvalid(true)
+      return
+    }
+    setInvalid(false)
+    if (parsed.kind === 'set' && parsed.value === currentValue) {
+      setDraft(String(currentValue))
+      return
+    }
+    const hadOverride = Object.hasOwn(advOverrides, field)
+    const prevOverride = advOverrides[field]
+    setAdvBusyField(field)
+    try {
+      if (parsed.kind === 'clear') {
+        setAdvOverrides((prev) => {
+          const copy = { ...prev }
+          delete copy[field]
+          return copy
+        })
+        await props.saveRowFields({}, { unset: [field] })
+        const fallbackValue = field === 'idleHours' ? 48 : 15000
+        setDraft(String(fallbackValue))
+      } else {
+        const nextNum = parsed.value as number
+        setAdvOverrides((prev) => ({ ...prev, [field]: nextNum }))
+        setDraft(String(nextNum))
+        await props.saveRowFields({ [field]: nextNum })
+      }
+      if (!effectiveClient) await loadHostStatus()
+    } catch {
+      setAdvOverrides((prev) => {
+        const copy = { ...prev }
+        if (hadOverride) copy[field] = prevOverride
+        else delete copy[field]
+        return copy
+      })
+    } finally {
+      setAdvBusyField(null)
+    }
+  }
+
+  const modalFieldMeta = (field: SettingsFieldName): ReactNode => {
+    const fv = adminFields?.[field]
+    if (fv === undefined || (!fv.fromFile && !fv.locked)) return null
+    return (
+      <>
+        {fv.fromFile ? <span className="zr-wizard-hint">{t('settings.sourceFileBadge')}</span> : null}
+        {fv.locked ? <span className="zr-wizard-advError" data-invalid="true">{t('settings.sourceEnvBadge')}</span> : null}
+      </>
+    )
+  }
+
+  const idleHoursDirty = idleHoursDraft !== String(idleHoursState.value) && !idleHoursInvalid
+  const pushDebounceDirty = pushDebounceDraft !== String(pushDebounceState.value) && !pushDebounceInvalid
+
   const openWizardAt = (targetStep: WizardStep, options?: { role?: WizardRole; target?: 'web' | 'desktop-client'; keepPeerRole?: boolean; resumePeerSelect?: boolean }): void => {
     setFormError(null)
     setSelfHostedAdvancedOpen(false)
@@ -1919,6 +2145,13 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   onClick={() => openWizardAt('pick', { role: 'client' })}
                 >
                   {t('wizard.overview.reconfigure')}
+                </button>
+                <button
+                  type="button"
+                  className="zr-wizard-btn"
+                  onClick={() => setAdvancedModalOpen(true)}
+                >
+                  {t('wizard.advancedOptions')}
                 </button>
               </div>
               <div className="zr-wizard-row">
@@ -4292,7 +4525,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           </div>
         </div>
       ) : null}
-      {advancedModalOpen && !effectiveClient ? (
+      {advancedModalOpen ? (
         <div
           data-zen-remote="wizard-modal"
           onClick={() => {
@@ -4323,65 +4556,287 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
             </div>
 
             <div className="zr-wizard-modalBody">
-              <div className="zr-wizard-switchRow zr-wizard-switchCard" data-disabled={modalRemoteEnvsControl.disabled ? 'true' : undefined}>
-                <div className="zr-wizard-bridgeMeta">
-                  <div className="zr-wizard-switchTitleRow">
-                    <span className="zr-wizard-lightName">{t('settings.fieldAllowRemoteEnvironments')}</span>
-                    {remoteEnvsPresentation.badgeKeys.map((key) => (
-                      <span key={key} className="zr-wizard-deviceBadge">{t(key)}</span>
-                    ))}
+              {(effectivePeer || effectiveClient) ? (
+                <section className="zr-wizard-advGroup" data-group="display">
+                  <div className="zr-wizard-advGroupHead">
+                    <p className="zr-wizard-advGroupTitle">{t('wizard.advancedModal.groupDisplay')}</p>
                   </div>
-                  <span className="zr-wizard-hint">{remoteEnvsHint}</span>
-                </div>
-                <Switch
-                  checked={modalRemoteEnvsControl.checked}
-                  disabled={modalRemoteEnvsControl.disabled}
-                  label={t('settings.fieldAllowRemoteEnvironments')}
-                  onChange={(next) => { void toggleAllowRemoteEnvironments(next) }}
-                />
-              </div>
-
-              {effectivePeer && hostedStatus?.enabled === true && hostedStatus?.certLoaded === true && typeof hostedStatus.fqdn === 'string' && hostedStatus.fqdn !== '' ? (
-                <div className="zr-wizard-switchRow zr-wizard-switchCard">
-                  <div className="zr-wizard-bridgeMeta">
-                    <span className="zr-wizard-lightName">{t('wizard.peer.pwaAutoApprove')}</span>
-                    <span className="zr-wizard-hint">{t('wizard.peer.pwaAutoApproveHint')}</span>
-                  </div>
-                  <Switch
-                    checked={hostedStatus.autoApproveSameAccount !== false}
-                    disabled={disabled || hostedAutoApproveBusy}
-                    label={t('wizard.peer.pwaAutoApprove')}
-                    onChange={(next) => { void toggleHostedAutoApprove(next) }}
-                  />
-                </div>
-              ) : null}
-
-              <div className="zr-wizard-bridgeSection">
-                <div className="zr-wizard-bridgeHead">
-                  <p className="zr-wizard-sectionTitle">{t('settings.bridge.title')}</p>
-                  <p className="zr-wizard-hint">{t('settings.bridge.consentHint')}</p>
-                </div>
-                {serverScopeBridges.length > 0 ? (
-                  <div className="zr-wizard-bridgeList">
-                    {serverScopeBridges.map((row) => (
-                      <div key={row.plugin} className="zr-wizard-bridgeRow">
+                  <div className="zr-wizard-advGroupCard">
+                    <div className="zr-wizard-advItem" data-disabled={hideInactiveState.locked ? 'true' : undefined}>
+                      <div className="zr-wizard-advSwitchRow">
                         <div className="zr-wizard-bridgeMeta">
-                          <span className="zr-wizard-bridgeName">{row.plugin}</span>
-                          <span className="zr-wizard-bridgeDesc">{t('settings.bridge.consentToggle')}</span>
+                          <span className="zr-wizard-lightName">{t('settings.fieldHideInactiveRemoteWorkspaces')}</span>
+                          <span className="zr-wizard-hint">{t('settings.fieldHideInactiveRemoteWorkspacesHint')}</span>
                         </div>
                         <Switch
-                          checked={row.consent}
-                          disabled={disabled || bridgeBusyPlugin !== null}
-                          label={`${row.plugin} · ${t('settings.bridge.consentToggle')}`}
-                          onChange={(checked) => { void toggleWizardPluginConsent(row.plugin, checked) }}
+                          checked={hideInactiveState.value}
+                          disabled={disabled || hideInactiveState.locked || advBusyField !== null}
+                          label={t('settings.fieldHideInactiveRemoteWorkspaces')}
+                          onChange={(next) => { void saveModalBoolean('hideInactiveRemoteWorkspaces', next) }}
                         />
                       </div>
-                    ))}
+                      {modalFieldMeta('hideInactiveRemoteWorkspaces')}
+                    </div>
                   </div>
-                ) : (
-                  <p className="zr-wizard-notice">{t('settings.bridge.empty')}</p>
-                )}
-              </div>
+                </section>
+              ) : null}
+
+              {!effectiveClient ? (
+                <>
+                  <section className="zr-wizard-advGroup" data-group="share">
+                    <div className="zr-wizard-advGroupHead">
+                      <p className="zr-wizard-advGroupTitle">{t('settings.shareTitle')}</p>
+                    </div>
+                    <div className="zr-wizard-advGroupCard">
+                      <div className="zr-wizard-advItem" data-disabled={idleHoursState.locked ? 'true' : undefined}>
+                        <div className="zr-wizard-bridgeMeta">
+                          <label className="zr-wizard-lightName" htmlFor="zr-wizard-idleHours">{t('settings.fieldIdleHours')}</label>
+                          <div className="zr-wizard-advControlRow">
+                            <input
+                              id="zr-wizard-idleHours"
+                              type="text"
+                              inputMode="decimal"
+                              className="zr-wizard-input zr-wizard-advInput"
+                              aria-label={t('settings.fieldIdleHours')}
+                              data-invalid={idleHoursInvalid ? 'true' : undefined}
+                              disabled={disabled || idleHoursState.locked || advBusyField === 'idleHours'}
+                              value={idleHoursDraft}
+                              onChange={(event) => {
+                                const nextText = event.currentTarget.value
+                                setIdleHoursDraft(nextText)
+                                setIdleHoursInvalid(IDLE_HOURS_FIELD_SPEC.parse(nextText) === undefined)
+                              }}
+                              onKeyDown={(event) => {
+                                if (event.key === 'Enter') {
+                                  event.preventDefault()
+                                  void commitNumericField('idleHours', idleHoursDraft)
+                                }
+                              }}
+                              onBlur={() => { void commitNumericField('idleHours', idleHoursDraft) }}
+                            />
+                            {idleHoursDirty ? (
+                              <button
+                                type="button"
+                                className="zr-wizard-btn"
+                                disabled={disabled || idleHoursState.locked || advBusyField !== null}
+                                onMouseDown={(event) => event.preventDefault()}
+                                onClick={() => { void commitNumericField('idleHours', idleHoursDraft) }}
+                              >
+                                {advBusyField === 'idleHours' ? t('settings.saving') : t('settings.save')}
+                              </button>
+                            ) : null}
+                          </div>
+                          {idleHoursInvalid ? (
+                            <p className="zr-wizard-advError" data-invalid="true">{t('settings.invalidHours')}</p>
+                          ) : null}
+                          <span className="zr-wizard-hint">{t('settings.fieldIdleHoursHint')}</span>
+                        </div>
+                        {modalFieldMeta('idleHours')}
+                      </div>
+
+                      <div className="zr-wizard-advItem" data-disabled={autoShareModalState.locked ? 'true' : undefined}>
+                        <div className="zr-wizard-advSwitchRow">
+                          <div className="zr-wizard-bridgeMeta">
+                            <span className="zr-wizard-lightName">{t('settings.fieldAutoShare')}</span>
+                            <span className="zr-wizard-hint">{t('settings.fieldAutoShareHint')}</span>
+                          </div>
+                          <Switch
+                            checked={autoShareModalState.value}
+                            disabled={disabled || autoShareModalState.locked || advBusyField !== null}
+                            label={t('settings.fieldAutoShare')}
+                            onChange={(next) => { void saveModalBoolean('autoShareNewSessions', next) }}
+                          />
+                        </div>
+                        {modalFieldMeta('autoShareNewSessions')}
+                      </div>
+
+                      <div className="zr-wizard-advItem" data-disabled={modalRemoteEnvsControl.disabled ? 'true' : undefined}>
+                        <div className="zr-wizard-advSwitchRow">
+                          <div className="zr-wizard-bridgeMeta">
+                            <div className="zr-wizard-switchTitleRow">
+                              <span className="zr-wizard-lightName">{t('settings.fieldAllowRemoteEnvironments')}</span>
+                              {remoteEnvsPresentation.badgeKeys.map((key) => (
+                                <span key={key} className="zr-wizard-deviceBadge">{t(key)}</span>
+                              ))}
+                            </div>
+                            <span className="zr-wizard-hint">{remoteEnvsHint}</span>
+                          </div>
+                          <Switch
+                            checked={modalRemoteEnvsControl.checked}
+                            disabled={modalRemoteEnvsControl.disabled}
+                            label={t('settings.fieldAllowRemoteEnvironments')}
+                            onChange={(next) => { void toggleAllowRemoteEnvironments(next) }}
+                          />
+                        </div>
+                        {modalFieldMeta('allowRemoteEnvironments')}
+                      </div>
+
+                      {effectivePeer && hostedStatus?.enabled === true && hostedStatus?.certLoaded === true && typeof hostedStatus.fqdn === 'string' && hostedStatus.fqdn !== '' ? (
+                        <div className="zr-wizard-advItem">
+                          <div className="zr-wizard-advSwitchRow">
+                            <div className="zr-wizard-bridgeMeta">
+                              <span className="zr-wizard-lightName">{t('wizard.peer.pwaAutoApprove')}</span>
+                              <span className="zr-wizard-hint">{t('wizard.peer.pwaAutoApproveHint')}</span>
+                            </div>
+                            <Switch
+                              checked={hostedStatus.autoApproveSameAccount !== false}
+                              disabled={disabled || hostedAutoApproveBusy}
+                              label={t('wizard.peer.pwaAutoApprove')}
+                              onChange={(next) => { void toggleHostedAutoApprove(next) }}
+                            />
+                          </div>
+                        </div>
+                      ) : null}
+                    </div>
+                  </section>
+
+                  <section className="zr-wizard-advGroup" data-group="push">
+                    <div className="zr-wizard-advGroupHead">
+                      <p className="zr-wizard-advGroupTitle">{t('settings.pushTitle')}</p>
+                      <p className="zr-wizard-hint">{t('settings.reloadNote')}</p>
+                    </div>
+                    <div className="zr-wizard-advGroupCard">
+                      <div className="zr-wizard-advItem" data-disabled={pushEnabledState.locked ? 'true' : undefined}>
+                        <div className="zr-wizard-advSwitchRow">
+                          <div className="zr-wizard-bridgeMeta">
+                            <span className="zr-wizard-lightName">{t('settings.fieldPushEnabled')}</span>
+                            <span className="zr-wizard-hint">{t('settings.fieldPushEnabledHint')}</span>
+                          </div>
+                          <Switch
+                            checked={pushEnabledState.value}
+                            disabled={disabled || pushEnabledState.locked || advBusyField !== null}
+                            label={t('settings.fieldPushEnabled')}
+                            onChange={(next) => { void saveModalBoolean('pushEnabled', next) }}
+                          />
+                        </div>
+                        {modalFieldMeta('pushEnabled')}
+                      </div>
+
+                      {([
+                        ['pushSessionName', pushSessionNameState, 'settings.fieldPushSessionName', 'settings.fieldPushSessionNameHint'],
+                        ['pushSummary', pushSummaryState, 'settings.fieldPushSummary', 'settings.fieldPushSummaryHint'],
+                        ['pushTurnEnd', pushTurnEndState, 'settings.fieldPushTurnEnd', 'settings.fieldPushTurnEndHint'],
+                        ['pushTool', pushToolState, 'settings.fieldPushTool', 'settings.fieldPushToolHint'],
+                      ] as const).map(([field, state, labelKey, hintKey]) => (
+                        <div key={field} className="zr-wizard-advItem" data-disabled={pushOff || state.locked ? 'true' : undefined}>
+                          <div className="zr-wizard-advSwitchRow">
+                            <div className="zr-wizard-bridgeMeta">
+                              <span className="zr-wizard-lightName">{t(labelKey)}</span>
+                              <span className="zr-wizard-hint">{t(hintKey)}</span>
+                            </div>
+                            <Switch
+                              checked={!pushOff && state.value}
+                              disabled={disabled || state.locked || pushOff || advBusyField !== null}
+                              label={t(labelKey)}
+                              onChange={(next) => { void saveModalBoolean(field, next) }}
+                            />
+                          </div>
+                          {modalFieldMeta(field)}
+                        </div>
+                      ))}
+
+                      <div className="zr-wizard-advItem" data-disabled={pushDebounceState.locked ? 'true' : undefined}>
+                        <div className="zr-wizard-bridgeMeta">
+                          <label className="zr-wizard-lightName" htmlFor="zr-wizard-pushDebounceMs">{t('settings.fieldPushDebounceMs')}</label>
+                          <div className="zr-wizard-advControlRow">
+                            <input
+                              id="zr-wizard-pushDebounceMs"
+                              type="text"
+                              inputMode="numeric"
+                              className="zr-wizard-input zr-wizard-advInput"
+                              aria-label={t('settings.fieldPushDebounceMs')}
+                              data-invalid={pushDebounceInvalid ? 'true' : undefined}
+                              disabled={disabled || pushDebounceState.locked || advBusyField === 'pushDebounceMs'}
+                              value={pushDebounceDraft}
+                              onChange={(event) => {
+                                const nextText = event.currentTarget.value
+                                setPushDebounceDraft(nextText)
+                                setPushDebounceInvalid(PUSH_DEBOUNCE_FIELD_SPEC.parse(nextText) === undefined)
+                              }}
+                              onKeyDown={(event) => {
+                                if (event.key === 'Enter') {
+                                  event.preventDefault()
+                                  void commitNumericField('pushDebounceMs', pushDebounceDraft)
+                                }
+                              }}
+                              onBlur={() => { void commitNumericField('pushDebounceMs', pushDebounceDraft) }}
+                            />
+                            {pushDebounceDirty ? (
+                              <button
+                                type="button"
+                                className="zr-wizard-btn"
+                                disabled={disabled || pushDebounceState.locked || advBusyField !== null}
+                                onMouseDown={(event) => event.preventDefault()}
+                                onClick={() => { void commitNumericField('pushDebounceMs', pushDebounceDraft) }}
+                              >
+                                {advBusyField === 'pushDebounceMs' ? t('settings.saving') : t('settings.save')}
+                              </button>
+                            ) : null}
+                          </div>
+                          {pushDebounceInvalid ? (
+                            <p className="zr-wizard-advError" data-invalid="true">{t('settings.invalidNonNegativeInt')}</p>
+                          ) : null}
+                          <span className="zr-wizard-hint">{t('settings.fieldPushDebounceMsHint')}</span>
+                        </div>
+                        {modalFieldMeta('pushDebounceMs')}
+                      </div>
+
+                      <div className="zr-wizard-advItem" data-disabled={langState.locked ? 'true' : undefined}>
+                        <div className="zr-wizard-bridgeMeta">
+                          <label className="zr-wizard-lightName" htmlFor="zr-wizard-lang">{t('settings.fieldLang')}</label>
+                          <div className="zr-wizard-advControlRow">
+                            <select
+                              id="zr-wizard-lang"
+                              className="zr-wizard-advSelect"
+                              aria-label={t('settings.fieldLang')}
+                              disabled={disabled || langState.locked || advBusyField !== null}
+                              value={langState.value}
+                              onChange={(event) => { void saveModalSelect('lang', event.currentTarget.value) }}
+                            >
+                              {PUSH_LANG_OPTIONS.map((option) => (
+                                <option key={option} value={option}>
+                                  {option === 'auto' ? t('settings.langAuto') : option === 'zh' ? t('settings.langZh') : t('settings.langEn')}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <span className="zr-wizard-hint">{t('settings.fieldLangHint')}</span>
+                        </div>
+                        {modalFieldMeta('lang')}
+                      </div>
+                    </div>
+                  </section>
+
+                  <section className="zr-wizard-advGroup" data-group="bridge">
+                    <div className="zr-wizard-advGroupHead">
+                      <p className="zr-wizard-advGroupTitle">{t('settings.bridge.title')}</p>
+                      <p className="zr-wizard-hint">{t('settings.bridge.consentHint')}</p>
+                    </div>
+                    <div className="zr-wizard-advGroupCard">
+                      {serverScopeBridges.length > 0 ? (
+                        serverScopeBridges.map((row) => (
+                          <div key={row.plugin} className="zr-wizard-advItem">
+                            <div className="zr-wizard-advSwitchRow">
+                              <div className="zr-wizard-bridgeMeta">
+                                <span className="zr-wizard-lightName">{row.plugin}</span>
+                                <span className="zr-wizard-bridgeDesc">{t('settings.bridge.consentToggle')}</span>
+                              </div>
+                              <Switch
+                                checked={row.consent}
+                                disabled={disabled || bridgeBusyPlugin !== null}
+                                label={`${row.plugin} · ${t('settings.bridge.consentToggle')}`}
+                                onChange={(checked) => { void toggleWizardPluginConsent(row.plugin, checked) }}
+                              />
+                            </div>
+                          </div>
+                        ))
+                      ) : (
+                        <p className="zr-wizard-advEmpty">{t('settings.bridge.empty')}</p>
+                      )}
+                    </div>
+                  </section>
+                </>
+              ) : null}
             </div>
 
             <div className="zr-wizard-modalFooter">

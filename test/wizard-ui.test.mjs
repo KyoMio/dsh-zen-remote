@@ -1084,7 +1084,7 @@ test('derivePeerStatusView parses pauseReason and relayQuotaExhausted and wizard
 
 test('wizard consolidates secondary switches into Advanced Options modal and avoids background poll refresh flicker', async (t) => {
   const wizard = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')
-  const advStart = wizard.indexOf('{advancedModalOpen && !effectiveClient ? (')
+  const advStart = wizard.indexOf('{advancedModalOpen ? (')
   assert.ok(advStart > 0, 'expected Advanced Options modal block in GatewayWizard.tsx')
   const overviewPart = wizard.slice(0, advStart)
   const advModalPart = wizard.slice(advStart)
@@ -1096,7 +1096,7 @@ test('wizard consolidates secondary switches into Advanced Options modal and avo
   assert.equal(advModalPart.includes("t('settings.fieldAllowRemoteEnvironments')"), true)
   assert.equal(advModalPart.includes("t('wizard.peer.pwaAutoApprove')"), true)
   assert.equal(advModalPart.includes("t('settings.bridge.title')"), true)
-  assert.equal(wizard.match(/t\('wizard\.advancedOptions'\)/g)?.length, 2)
+  assert.equal(wizard.match(/t\('wizard\.advancedOptions'\)/g)?.length, 3)
   assert.match(wizard, /setInterval\(\(\) => \{ void loadPeerStatus\(\) \}, 5000\)/)
   assert.match(wizard, /setInterval\(\(\) => \{ void loadClientStatus\(\) \}, 5000\)/)
   assert.match(WIZARD_CSS, /\[data-zen-remote="wizard"\] \.zr-wizard-lightName\s*\{[^}]*font-size:\s*13px;/)
@@ -1524,6 +1524,9 @@ function createComponentHarness(t, opts) {
         mod = reg.factory((id) => stubs[id] ?? {})
       },
     },
+    dispatchEvent(event) {
+      return globalThis.window?.dispatchEvent?.(event) ?? true
+    },
   })
 
   const collectNodes = (node, predicate, out = []) => {
@@ -1950,4 +1953,385 @@ test('GatewayWizard ignores delayed JSON body from superseded peer status refres
   const subsAfterLateFirst = h.collectNodes(h.getTree(), (n) => n.props?.className === 'zr-wizard-overviewSub').map((n) => h.textOf(n))
   assert.ok(subsAfterLateFirst.includes('net-new'), `expected net-new after late first body, got ${JSON.stringify(subsAfterLateFirst)}`)
   assert.equal(subsAfterLateFirst.includes('net-old'), false)
+})
+
+test('GatewayWizard Advanced Options modal renders grouped Display, Remote Sharing, Push, and Bridge settings and saves each cleanly', async (t) => {
+  const rowStore = {
+    role: 'peer',
+    serverName: 'mac-mini',
+    idleHours: 48,
+    autoShareNewSessions: false,
+    allowRemoteEnvironments: false,
+    pushEnabled: true,
+    pushSessionName: false,
+    pushSummary: false,
+    pushTurnEnd: false,
+    pushTool: true,
+    pushDebounceMs: 15000,
+    lang: 'auto',
+    hideInactiveRemoteWorkspaces: true,
+    pluginBridgeConsent: {},
+  }
+  const savedCalls = []
+  const listeners = new Set()
+  const configEvents = []
+  const savedWindow = globalThis.window
+  const savedCustomEvent = globalThis.CustomEvent
+  globalThis.CustomEvent = class MockCustomEvent {
+    constructor(type) { this.type = type }
+  }
+  globalThis.window = {
+    dispatchEvent(event) {
+      configEvents.push(event.type)
+      return true
+    },
+  }
+  t.after(() => {
+    if (savedWindow === undefined) delete globalThis.window
+    else globalThis.window = savedWindow
+    if (savedCustomEvent === undefined) delete globalThis.CustomEvent
+    else globalThis.CustomEvent = savedCustomEvent
+  })
+
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          networkId: 'net-1',
+          nodeId: 'node-1',
+          gatewayState: 'authorized',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          dshVersion: '0.2.3-alpha.4',
+          remoteEnvironmentsSupported: true,
+          gateway: { devices: [] },
+          config: {
+            values: { ...rowStore },
+            sources: { idleHours: 'row', pushDebounceMs: 'row', pushEnabled: 'env' },
+          },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/plugin-bridge')) {
+        const bsConsent = Object.hasOwn(rowStore.pluginBridgeConsent, 'dsh-better-sidebar')
+          ? rowStore.pluginBridgeConsent['dsh-better-sidebar'] === true
+          : true
+        const otherConsent = Object.hasOwn(rowStore.pluginBridgeConsent, 'other-panel')
+          ? rowStore.pluginBridgeConsent['other-panel'] === true
+          : false
+        return new Response(JSON.stringify({
+          value: {
+            plugins: [
+              { plugin: 'dsh-better-sidebar', version: '0.25.0', hasServerScope: true, consent: bsConsent, adapted: true },
+              { plugin: 'other-panel', version: '1.0.0', hasServerScope: true, consent: otherConsent, adapted: false },
+            ],
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: (cb) => {
+          listeners.add(cb)
+          return () => listeners.delete(cb)
+        },
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (key) => rowStore[key],
+      },
+      saveRowFields: async (fields, options) => {
+        savedCalls.push({ fields, options })
+        Object.assign(rowStore, fields)
+        for (const k of options?.unset ?? []) delete rowStore[k]
+        for (const cb of listeners) cb()
+      },
+    }),
+  })
+
+  await h.settle()
+  const advBtn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'wizard.advancedOptions')[0]
+  advBtn.props.onClick()
+  await h.settle()
+
+  const getDialog = () => h.collectNodes(h.getTree(), (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'wizard.advancedModal.title')[0]
+  const dialog = getDialog()
+  assert.ok(dialog)
+
+  const groups = h.collectNodes(dialog, (n) => n.props?.className === 'zr-wizard-advGroup').map((g) => g.props['data-group'])
+  assert.deepEqual(groups, ['display', 'share', 'push', 'bridge'])
+
+  const switches = () => h.collectNodes(getDialog(), (n) => n.type === h.SwitchStub)
+  const findSwitch = (label) => switches().find((s) => s.props.label === label)
+
+  // Env lock on pushEnabled must reflect in disabled state and source badge
+  const pushMaster = findSwitch('settings.fieldPushEnabled')
+  assert.equal(pushMaster.props.disabled, true)
+  assert.ok(h.collectNodes(getDialog(), (n) => h.textOf(n) === 'settings.sourceEnvBadge').length >= 1)
+
+  // Hide inactive remote workspaces saves false + notifies client config listeners
+  const hideSwitch = findSwitch('settings.fieldHideInactiveRemoteWorkspaces')
+  assert.equal(hideSwitch.props.checked, true)
+  await hideSwitch.props.onChange(false)
+  await h.settle()
+  assert.deepEqual(savedCalls.at(-1), { fields: { hideInactiveRemoteWorkspaces: false }, options: undefined })
+  assert.ok(configEvents.includes('zr:client-config-changed'))
+  assert.equal(findSwitch('settings.fieldHideInactiveRemoteWorkspaces').props.checked, false)
+
+  // Auto-share saves boolean
+  await findSwitch('settings.fieldAutoShare').props.onChange(true)
+  await h.settle()
+  assert.deepEqual(savedCalls.at(-1), { fields: { autoShareNewSessions: true }, options: undefined })
+
+  // Numeric validation & save on idleHours (invalid never saves; valid saves on Enter)
+  const readInput = (id) => h.collectNodes(getDialog(), (n) => n.props?.id === id)[0]
+  const countBeforeBad = savedCalls.length
+  readInput('zr-wizard-idleHours').props.onChange({ currentTarget: { value: '0' } })
+  await h.settle()
+  assert.ok(h.collectNodes(getDialog(), (n) => h.textOf(n) === 'settings.invalidHours').length === 1)
+  await readInput('zr-wizard-idleHours').props.onBlur()
+  await h.settle()
+  assert.equal(savedCalls.length, countBeforeBad)
+
+  readInput('zr-wizard-idleHours').props.onChange({ currentTarget: { value: '24' } })
+  await h.settle()
+  await readInput('zr-wizard-idleHours').props.onKeyDown({ key: 'Enter', preventDefault() {} })
+  await h.settle()
+  assert.deepEqual(savedCalls.at(-1), { fields: { idleHours: 24 }, options: undefined })
+
+  // Numeric unset on empty string
+  readInput('zr-wizard-idleHours').props.onChange({ currentTarget: { value: '' } })
+  await h.settle()
+  await readInput('zr-wizard-idleHours').props.onBlur()
+  await h.settle()
+  assert.deepEqual(savedCalls.at(-1), { fields: {}, options: { unset: ['idleHours'] } })
+
+  // Push debounce validation & save; lang select save
+  const countBeforeDebounceBad = savedCalls.length
+  readInput('zr-wizard-pushDebounceMs').props.onChange({ currentTarget: { value: '-5' } })
+  await h.settle()
+  assert.ok(h.collectNodes(getDialog(), (n) => h.textOf(n) === 'settings.invalidNonNegativeInt').length === 1)
+  assert.equal(savedCalls.length, countBeforeDebounceBad)
+
+  readInput('zr-wizard-pushDebounceMs').props.onChange({ currentTarget: { value: '5000' } })
+  await h.settle()
+  await readInput('zr-wizard-pushDebounceMs').props.onKeyDown({ key: 'Enter', preventDefault() {} })
+  await h.settle()
+  assert.deepEqual(savedCalls.at(-1), { fields: { pushDebounceMs: 5000 }, options: undefined })
+
+  const langSelect = h.collectNodes(getDialog(), (n) => n.props?.id === 'zr-wizard-lang')[0]
+  await langSelect.props.onChange({ currentTarget: { value: 'en' } })
+  await h.settle()
+  assert.deepEqual(savedCalls.at(-1), { fields: { lang: 'en' }, options: undefined })
+
+  // Plugin bridge defaults: dsh-better-sidebar ON, other-panel OFF; toggle writes plain object (not JSON string)
+  const bsSwitch = findSwitch('dsh-better-sidebar · settings.bridge.consentToggle')
+  const otherSwitch = findSwitch('other-panel · settings.bridge.consentToggle')
+  assert.equal(bsSwitch.props.checked, true)
+  assert.equal(otherSwitch.props.checked, false)
+  await bsSwitch.props.onChange(false)
+  await h.settle()
+  assert.deepEqual(savedCalls.at(-1), { fields: { pluginBridgeConsent: { 'dsh-better-sidebar': false } }, options: undefined })
+  assert.equal(findSwitch('dsh-better-sidebar · settings.bridge.consentToggle').props.checked, false)
+})
+
+test('GatewayWizard exposes Display group in Client role, omits it in Host role, and disables dependent push toggles when pushEnabled is false', async (t) => {
+  await t.test('Host role omits Display group and disables dependent push toggles when pushEnabled is false', async (st) => {
+    const hostCalls = []
+    const hostHarness = createComponentHarness(st, {
+      entry: './client/wizard/GatewayWizard.js',
+      fetch: async (url) => {
+        const target = String(url)
+        if (target.endsWith('/wizard/status')) return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+        if (target.endsWith('/admin/status')) {
+          return new Response(JSON.stringify({
+            ok: true,
+            gatewayReachable: true,
+            viaGateway: false,
+            dshVersion: '0.2.3-alpha.4',
+            remoteEnvironmentsSupported: true,
+            gateway: { devices: [] },
+          }), { status: 200 })
+        }
+        if (target.endsWith('/admin/plugin-bridge')) return new Response(JSON.stringify({ value: { plugins: [] } }), { status: 200 })
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      render: (mod) => mod.GatewayWizard({
+        t: (k) => k,
+        config: {
+          subscribe: () => () => {},
+          getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+          savedRoleIsClient: () => false,
+          savedRoleIsPeer: () => false,
+          rowRoleKnown: () => true,
+          rowValue: (key) => {
+            if (key === 'role') return 'host'
+            if (key === 'pushEnabled') return false
+            if (key === 'pushTool') return true
+            return undefined
+          },
+        },
+        saveRowFields: async (fields) => { hostCalls.push(fields) },
+      }),
+    })
+    await hostHarness.settle()
+    hostHarness.collectNodes(hostHarness.getTree(), (n) => n.type === 'button' && hostHarness.textOf(n) === 'wizard.advancedOptions')[0].props.onClick()
+    await hostHarness.settle()
+    const hostDialog = hostHarness.collectNodes(hostHarness.getTree(), (n) => n.props?.role === 'dialog')[0]
+    assert.deepEqual(
+      hostHarness.collectNodes(hostDialog, (n) => n.props?.className === 'zr-wizard-advGroup').map((g) => g.props['data-group']),
+      ['share', 'push', 'bridge'],
+    )
+    for (const label of ['settings.fieldPushSessionName', 'settings.fieldPushSummary', 'settings.fieldPushTurnEnd', 'settings.fieldPushTool']) {
+      const sw = hostHarness.collectNodes(hostDialog, (n) => n.type === hostHarness.SwitchStub && n.props.label === label)[0]
+      assert.equal(sw.props.disabled, true, `host modal ${label} disabled when pushEnabled=false`)
+      assert.equal(sw.props.checked, false, `host modal ${label} unchecked when pushEnabled=false`)
+    }
+    assert.equal(hostCalls.length, 0)
+  })
+
+  await t.test('Client role exposes Advanced options button and renders Display group', async (st) => {
+    const clientCalls = []
+    const clientHarness = createComponentHarness(st, {
+      entry: './client/wizard/GatewayWizard.js',
+      fetch: async (url) => {
+        const target = String(url)
+        if (target.endsWith('/client/status')) {
+          return new Response(JSON.stringify({
+            configured: true,
+            servers: [{ entryId: 'srv-1', serverUrl: 'https://dsh.example.com', serverName: 'mac-mini', state: 'connected' }],
+          }), { status: 200 })
+        }
+        if (target.endsWith('/mobile-nav/client-config')) {
+          return new Response(JSON.stringify({ hideInactiveRemoteWorkspaces: true }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      render: (mod) => mod.GatewayWizard({
+        t: (k) => k,
+        config: {
+          subscribe: () => () => {},
+          getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+          savedRoleIsClient: () => true,
+          savedRoleIsPeer: () => false,
+          rowRoleKnown: () => true,
+          rowValue: (key) => (key === 'role' ? 'client' : undefined),
+        },
+        saveRowFields: async (fields) => { clientCalls.push(fields) },
+      }),
+    })
+    await clientHarness.settle()
+    const clientAdvBtn = clientHarness.collectNodes(clientHarness.getTree(), (n) => n.type === 'button' && clientHarness.textOf(n) === 'wizard.advancedOptions')[0]
+    assert.ok(clientAdvBtn, 'client overview must also expose Advanced options')
+    clientAdvBtn.props.onClick()
+    await clientHarness.settle()
+    const clientDialog = clientHarness.collectNodes(clientHarness.getTree(), (n) => n.props?.role === 'dialog')[0]
+    assert.deepEqual(
+      clientHarness.collectNodes(clientDialog, (n) => n.props?.className === 'zr-wizard-advGroup').map((g) => g.props['data-group']),
+      ['display'],
+    )
+    const clientHideSwitch = clientHarness.collectNodes(clientDialog, (n) => n.type === clientHarness.SwitchStub && n.props.label === 'settings.fieldHideInactiveRemoteWorkspaces')[0]
+    assert.equal(clientHideSwitch.props.checked, true)
+    await clientHideSwitch.props.onChange(false)
+    await clientHarness.settle()
+    assert.deepEqual(clientCalls, [{ hideInactiveRemoteWorkspaces: false }])
+  })
+})
+
+test('SettingsSection uses effective bridge row consent default (dsh-better-sidebar ON, other plugins OFF) when unset in pluginBridgeConsent', async (t) => {
+  let rowValue = { role: 'host' }
+  const listeners = new Set()
+  const scope = {
+    getSnapshot: () => ({
+      status: 'ready',
+      value: rowValue,
+      base: {},
+      user: rowValue,
+      revision: 1,
+      writable: true,
+    }),
+    subscribe: (cb) => {
+      listeners.add(cb)
+      return () => listeners.delete(cb)
+    },
+    mutate: async () => true,
+  }
+  const form = new ZenRemoteSettingsForm(scope)
+  const shares = {
+    subscribe: () => () => {},
+    getSnapshot: () => ({ ready: true, role: 'host', entries: [] }),
+    unshare: async () => ({ ok: true }),
+    unshareAll: async () => ({ ok: true }),
+  }
+
+  const h = createComponentHarness(t, {
+    entry: './client/settings/SettingsSection.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: { devices: [] },
+          config: { values: rowValue, sources: {} },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/plugin-bridge')) {
+        return new Response(JSON.stringify({
+          value: {
+            plugins: [
+              { plugin: 'dsh-better-sidebar', version: '0.25.0', hasServerScope: true, consent: true, adapted: true },
+              { plugin: 'other-panel', version: '1.0.0', hasServerScope: true, consent: false, adapted: false },
+            ],
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => {
+      const rootEl = mod.SettingsSection({
+        t: (k) => k,
+        config: form,
+        shares,
+        runtime: { status: 'ready', writable: true },
+        view: 'full',
+      })
+      return rootEl.type(rootEl.props)
+    },
+  })
+
+  await h.settle()
+  const consentSwitches = () => h.collectNodes(h.getTree(), (n) => n.type === h.SwitchStub && n.props.label === 'settings.bridge.consentToggle')
+  const initial = consentSwitches()
+  assert.equal(initial.length, 2)
+  assert.equal(initial[0].props.checked, true, 'dsh-better-sidebar defaults ON when unset in pluginBridgeConsent')
+  assert.equal(initial[1].props.checked, false, 'other-panel defaults OFF when unset in pluginBridgeConsent')
+
+  // Staging one plugin leaves the other plugin at its own default
+  initial[1].props.onChange(true)
+  await h.settle()
+  const afterEnableOther = consentSwitches()
+  assert.equal(afterEnableOther[0].props.checked, true)
+  assert.equal(afterEnableOther[1].props.checked, true)
+
+  afterEnableOther[0].props.onChange(false)
+  await h.settle()
+  const afterDisableSidebar = consentSwitches()
+  assert.equal(afterDisableSidebar[0].props.checked, false)
+  assert.equal(afterDisableSidebar[1].props.checked, true)
 })

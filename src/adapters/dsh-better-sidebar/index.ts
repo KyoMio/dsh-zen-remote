@@ -16,7 +16,8 @@
  * model spend (commit-message generation), documented as such; NO path
  * fencing; `open.external` refuses for a remote session; `settings.*` and
  * `/sidebar/bundle` stay local; the adapter registers as whole-machine
- * data (consent per plugin, default off). PB-15 left the 0.26.0 WebSocket
+ * data (defaultConsent ON for dsh-better-sidebar unless explicitly disabled;
+ * other plugins remain default off). PB-15 left the 0.26.0 WebSocket
  * `/sidebar/ws/sidechat` undeclared; PB-26b bridges it — its ids ride the
  * post-handshake JSON frames (`{"op":"watch","threadIds":[...]}`), which
  * the json-body upgrade gate locates, classifies and rewrites frame by
@@ -60,6 +61,7 @@ const apiMethodOf = (pathname: string): string => sidebarMethodNameOf(pathname) 
 
 export const dshBetterSidebarAdapter: BridgeAdapter = {
   plugin: 'dsh-better-sidebar',
+  defaultConsent: true,
   // 0.26.1 (perf patch): JSON-api method set, routes and WebSocket paths
   // identical to 0.26.0's wire surface (verified against the npm build;
   // lib/index.js itself differs — a perf refactor, not byte-identical).

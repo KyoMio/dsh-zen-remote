@@ -1318,7 +1318,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                         <div className="zr-settings-head">
                           <label>{t('settings.bridge.consentToggle')}</label>
                           <Switch
-                            checked={peerRole ? current[row.plugin] !== false : current[row.plugin] === true}
+                            checked={Object.hasOwn(current, row.plugin) ? current[row.plugin] === true : row.consent}
                             onChange={(checked) => {
                               config.stage('pluginBridgeConsent', JSON.stringify(togglePluginConsent(current, row.plugin, checked)))
                             }}

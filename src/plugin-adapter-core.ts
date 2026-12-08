@@ -183,6 +183,7 @@ export interface NormalizedAdapter {
   /** What went into the registry: version = the INSTALLED version, digest
    * = {@link digest}, routes = the forwardable (non-local) ones. */
   declaration: NormalizedDeclaration
+  defaultConsent: boolean
   hooks: AdapterHooks
 }
 
@@ -255,11 +256,14 @@ function validateRequiresSurface(value: unknown, index: number): string | readon
 export function normalizeAdapter(input: unknown, installedVersion: string, options?: { surfaceDigest?: string }): NormalizedAdapter {
   if (!isRecord(input)) fail('adapter', 'expected an object')
   for (const key of Object.keys(input)) {
-    if (key !== 'plugin' && key !== 'versions' && key !== 'routes' && key !== 'client' && key !== 'server' && key !== 'surfaces') {
+    if (key !== 'plugin' && key !== 'versions' && key !== 'routes' && key !== 'client' && key !== 'server' && key !== 'surfaces' && key !== 'defaultConsent') {
       fail(key, 'unknown field (typo guard)')
     }
   }
-  const { plugin, versions, routes } = input
+  const { plugin, versions, routes, defaultConsent } = input
+  if (defaultConsent !== undefined && typeof defaultConsent !== 'boolean') {
+    fail('defaultConsent', 'must be a boolean')
+  }
   if (typeof plugin !== 'string' || plugin === '' || plugin.length > 214 || !PLUGIN_PATTERN.test(plugin)) {
     fail('plugin', `"${String(plugin)}" is not an npm package name`)
   }
@@ -446,7 +450,7 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
       hooks.server = { request: (ctx) => server.request!(ctx) }
     }
   }
-  return { plugin, versions: [...versions] as string[], routes: normalized, digest, declaration, hooks }
+  return { plugin, versions: [...versions] as string[], routes: normalized, digest, declaration, defaultConsent: defaultConsent === true, hooks }
 }
 
 /** The digest of one adapter's route table: sha256 over a canonical JSON of

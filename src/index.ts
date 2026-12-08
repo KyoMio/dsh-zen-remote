@@ -927,14 +927,15 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   const hasExplicitLocalIngress = (values: { ingressMode: string; host: string; ingressPublicUrl: string }): boolean =>
     values.ingressMode !== 'off' || values.host !== '127.0.0.1' || values.ingressPublicUrl !== ''
   const pluginLoopbackSecret = randomBytes(32).toString('hex')
-  const effectivePluginConsent = (device?: string): Record<string, boolean> => {
+  const defaultConsentPlugins = new Set(
+    ADAPTERS.filter((adapter) => adapter.defaultConsent === true).map((adapter) => adapter.plugin),
+  )
+  const effectivePluginConsent = (_device?: string): Record<string, boolean> => {
     const resolved = resolveConfig(config, readFileConfig(), process.env)
     const rawConsent = resolved.values.pluginBridgeConsent
-    if (resolved.values.role !== 'peer') return rawConsent
-    if (device !== undefined && !device.startsWith('peer:')) return rawConsent
     const merged: Record<string, boolean> = { ...rawConsent }
-    for (const declaration of registry.list()) {
-      if (!(declaration.plugin in merged)) merged[declaration.plugin] = true
+    for (const plugin of defaultConsentPlugins) {
+      if (!Object.hasOwn(merged, plugin)) merged[plugin] = true
     }
     return merged
   }

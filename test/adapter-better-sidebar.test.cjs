@@ -120,7 +120,9 @@ test('PB-15: the 0.26.0 additions carry the right dispositions; both versions no
   // outside `versions`, so each list entry must normalize clean. 0.30.1 and
   // 0.33.0 are wire-identical to 0.30.0 (same `394de9f588d37092` surface
   // digest).
-  const { adapter } = await loadAdapter()
+  const { adapter, rawAdapter } = await loadAdapter()
+  assert.equal(rawAdapter.defaultConsent, true, 'dsh-better-sidebar adapter defaults whole-machine consent ON')
+  assert.equal(adapter.defaultConsent, true)
   assert.deepEqual(adapter.versions, ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4'])
   for (const version of ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4']) {
     const core = await importLib('plugin-adapter-core.js')

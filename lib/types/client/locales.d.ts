@@ -386,7 +386,8 @@ export declare const zh: {
     readonly 'wizard.allowRemoteEnvironmentsHint': "开启后，远端可查看本机已注册的远程执行环境（如 SSH）并浏览目录；关闭时远端请求将被拒绝。";
     readonly 'wizard.advancedOptions': "高级选项";
     readonly 'wizard.advancedModal.title': "高级选项";
-    readonly 'wizard.advancedModal.subtitle': "配置本机的远程访问权限与插件桥转发";
+    readonly 'wizard.advancedModal.subtitle': "分组管理本机的界面显示、远程共享、推送通知与插件桥";
+    readonly 'wizard.advancedModal.groupDisplay': "界面与显示";
     readonly 'wizard.lanUrl': "局域网 / Tailscale 访问地址（可选）";
     readonly 'wizard.lanUrlPlaceholder': "http://192.168.1.10:3088";
     readonly 'wizard.lanUrlHint': "填写本机局域网或 Tailscale 地址（如 http://192.168.1.10:3088），方便下一步直接生成手机扫码二维码与客户端连接信息";
