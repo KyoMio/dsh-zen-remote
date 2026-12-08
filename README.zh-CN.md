@@ -17,7 +17,7 @@
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0B7285?style=flat-square" alt="MIT"></a>
 <a href="https://dsh-plugin.org/plugins/kyomio/dsh-zen-remote"><img src="https://dsh-plugin.org/badges/listed.svg" alt="Listed on dsh-plugin.org"></a>
 <br>
-<img src="https://img.shields.io/badge/DeepSeek%20Harness-0.1.7%20%E2%80%93%200.2.x-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.1.7 – 0.2.x">
+<img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2.1%20%E2%80%93%200.2.x-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.2.1 – 0.2.x">
 <img src="https://img.shields.io/node/v/dsh-zen-remote?style=flat-square&color=339933&logo=nodedotjs&logoColor=white" alt="Node">
 <img src="https://img.shields.io/badge/E2EE-X25519%20%2B%20AES--GCM-0D9488?style=flat-square" alt="E2EE X25519 + AES-GCM">
 <img src="https://img.shields.io/badge/P2P%20Mesh-UDP%20%2B%20Relay-5B4CF0?style=flat-square" alt="P2P Mesh UDP + Relay">
@@ -26,9 +26,7 @@
 
 <p align="center"><a href="https://zen-remote.com/">官方网站</a> · <a href="https://zen-remote.com/docs/quickstart">在线文档与快速上手</a> · <a href="https://zen-remote.com/docs/self-hosted-quickstart">独立配对与自建教程</a> · <a href="README.md">English</a></p>
 
-**dsh-zen-remote 是什么？** 一个 DeepSeek Harness 开源插件：将多台电脑连成端到端加密的虚拟组网——设备无需公网 IP，中继网关可完全自建掌控；同时提供手机 PWA 与锁屏推送，也可指定主服务端与桌面客户端点对点配对。在 DSH「插件」页添加 `dsh-zen-remote` 安装，无头服务器可运行 `npx dsh-zen-remote setup`。MIT 开源。
-
-**dsh-zen-remote 是什么？** 一个 DeepSeek Harness 开源插件：将多台电脑连成端到端加密的虚拟组网——设备无需公网 IP，中继网关可完全自建掌控；同时提供手机 PWA 与锁屏推送，也可指定主服务端与桌面客户端点对点配对。在 DSH「插件」页添加 `dsh-zen-remote` 安装，无头服务器可运行 `npx dsh-zen-remote setup`。MIT 开源。
+**dsh-zen-remote 是什么？** 一个 DeepSeek Harness 开源插件：将多台电脑连成端到端加密的虚拟组网，工作设备无需公网 IP。你可以完全自建开源中继网关（`gateway-server/`），也可以使用官方提供的网关服务（[zen-remote.com](https://zen-remote.com/)），支持一键 OAuth 登录入网、多边缘节点择优接入与手机 PWA 扫码即开；PWA 经过离线缓存优化，单次缓存后即可做到秒开。同时提供锁屏推送与独立主从点对点配对。在 DSH「插件」页添加 `dsh-zen-remote` 安装，无头服务器可运行 `npx dsh-zen-remote setup`。MIT 开源。
 
 <p align="center">
   <picture>
@@ -186,12 +184,20 @@ cd ~/.dsh/profiles/desktop && pnpm install
 
 多台电脑跨局域网 / 家宽 / NAT 连成一张双向互通网：**成员电脑无需公网 IP，也无需两两输入配对码**，并且本机原有的手机 PWA 扫码访问与锁屏推送完整保留。
 
-官方浏览器授权和设备码 OAuth 仅在构建时注入了 `ZR_OFFICIAL_PAIRING_ORIGIN` 的插件中可用。开源网关不提供 OAuth，请使用网关账号密码、邀请或人工审批入网。
+> [!TIP]
+> 不想维护服务器？试试官方网关服务 → [zen-remote.com](https://zen-remote.com/)，支持一键登录入网、多边缘节点择优接入与免公网 IP 手机扫码即开 PWA，详见[5 步快速开始](https://zen-remote.com/docs/quickstart)。
 
-#### 1. 部署自建中继网关（`gateway-server/`，个人或团队仅需部署一台）
+#### 1. 方式一：使用官方网关服务（免自建服务器）
+
+- **一键 OAuth 登录入网**：在 DSH 向导或命令行（`--oauth-browser`）中可浏览器一键授权，SSH/无头机器支持设备码 + 终端二维码（`--oauth-device`），重启后自动记住登录态与所选节点。
+- **多边缘节点择优接入**：自动探测各边缘中继延迟并选择最优节点，也支持随时手动切换。
+- **免公网 IP 手机扫码即开 PWA**：在 DSH 内生成一次性「手机扫码直登」二维码或预授权链接，手机扫码即可访问；优先建立点对点直连，连不通时自动切换加密中转，支持在**「高级选项」**开关同账号免审批（`hostedAutoApproveSameAccount`）。iOS 添加到主屏幕后，7 天内打开登录即可自动承接并长期保持登录状态；该模式下默认关闭本地 `3088` 端口，仍可随时切回自建反代方案。
+- **端到端加密**：与自建网关同样使用 X25519 + AES-256-GCM 密封，主站和边缘节点均不持有会话密钥。
+
+#### 2. 方式二：部署自建中继网关（`gateway-server/`，个人或团队仅需部署一台）
 
 > [!IMPORTANT]
-> `gateway-server/` 与本仓库同仓维护，但**不会打入 `dsh-zen-remote` 的 npm 发布包**；仅在需要搭建 `peer` 虚拟网络时单独部署（`host` 与 `client` 模式无需此服务）。
+> `gateway-server/` 与本仓库同仓维护，但**不会打入 `dsh-zen-remote` 的 npm 发布包**；仅在需要自建 `peer` 虚拟网络时单独部署（`host` 与 `client` 模式无需此服务）。开源自建网关不依赖外部 OAuth 服务，使用 `zr-net://` 邀请链接、网关账号密码或人工审批入网。
 
 ```sh
 docker build -t zr-gateway ./gateway-server
@@ -208,38 +214,41 @@ docker run -d --name zr-gateway \
 ```
 
 - **首次启动**：通过 `docker logs zr-gateway` 获取 `admin@local` 一次性初始密码，浏览器打开 `http://<主机>:19393/` 登录并创建虚拟网络，复制生成的 `zr-net://…` 邀请链接。
-- **内置原生 TLS 与管理能力**：支持 `19393/tcp` 单端口内置 HTTPS/WSS、五态成员准入（`待审批` / `已授权` / `已暂停` / `身份变更` / `已吊销`）、双 UDP 口 STUN 协调（`19393/udp` + `19394/udp`）与网关统一下发直连延迟上限（`peerDirectMaxRttMs`）。详见 [`gateway-server/README.zh-CN.md`](gateway-server/README.zh-CN.md)。
+- **内置原生 TLS、热更新与管理能力**（`gateway-server` v0.2.5）：支持 `19393/tcp` 单端口内置 HTTPS/WSS、容器内自动热更新与 15 秒失败自动回滚、五态成员准入（`待审批` / `已授权` / `已暂停` / `身份变更` / `已吊销`）、双 UDP 口 STUN 协调（`19393/udp` + `19394/udp`）与网关统一下发直连延迟上限（`peerDirectMaxRttMs`）。详见 [`gateway-server/README.zh-CN.md`](gateway-server/README.zh-CN.md)。
 
-#### 2. 在 DSH 界面或终端一键入网
+#### 3. 在 DSH 界面或终端一键入网
 
 打开**「插件」页 → `dsh-zen-remote` → 开始配置向导 → 第 1 步选择「作为节点端（Peer Node）」**：
 
-1. **第 2 步——三种入网入口**：
-   - **粘贴邀请链接（`zr-net://…`）**：粘贴在网关控制台生成的邀请链接（明文网关链接会带 `?tls=0`；人工审批模式下 `#入网口令` 可省略；老式 `zr-nets://` / `zr-net+insecure://` 链接仍兼容解析）。也可展开**「高级：分项填写」**分别填写网关地址、16 位网络 ID 与可选口令。
-   - **输入网关地址（账号登录）**：填写网关地址并登录你的网关账号（密码仅在内存中用于拉取名下网络列表，绝不落盘），选择目标网络并加入。
+1. **第 2 步——选择官方接入或自建入网**：
+   - **官方网关（OAuth 授权登录）**：支持浏览器一键授权（或无头终端设备码登录），选定网络后自动测速选择最优边缘节点。
+   - **自建网关：粘贴邀请链接（`zr-net://…`）**：粘贴在网关控制台生成的邀请链接（明文网关链接会带 `?tls=0`；人工审批模式下 `#入网口令` 可省略；老式 `zr-nets://` / `zr-net+insecure://` 链接仍兼容解析）。也可展开**「高级：分项填写」**分别填写网关地址、16 位网络 ID 与可选口令。
+   - **自建网关：账号登录**：填写网关地址并登录你的网关账号（密码仅在内存中用于拉取名下网络列表，绝不落盘），选择目标网络并加入。
    - **审批放行**：若网络开启了人工审批，向导显示「等待网络管理员批准」，管理员在控制台批准后自动上线。
 2. **第 3 步——三灯连通与自动互挂**：三盏状态灯（**本机身份已就绪**、**网络准入状态**、**设备发现与会话同步**）全绿后，网内在线电脑已开启远程的会话会自动出现在侧边栏（格式为**「设备名 · 工作区名」**），你本机开启远程的会话也会同步出现在对端。
 3. **日常节点控制与手机双栖能力**：
-   - 总览卡实时显示**网络与设备互通**状态（`本机已挂载 X / M 台远端设备`、局域网直连 vs 经网关中转数量），同时保留**「手机 / 浏览器接入（PWA）」**入口与**插件桥开关**。
+   - 总览卡实时显示**网络与设备互通**状态（`本机已挂载 X / M 台远端设备`、局域网直连 vs 经网关中转数量），同时保留**「手机 / 浏览器接入（PWA）」**入口与**「高级选项」**弹窗（收拢**插件桥**与各类权限开关）。
    - 点**「管理网络设备」**可查看每台设备的实时连接路径（**局域网直连** / **直连** / **经网关中转** / **离线** / **身份异常**）与延迟（`ms`），逐台切换**「挂载会话」/「忽略」**、触发**立即重探**，或在对端重装触发本地 TOFU `mismatch` 阻断时核对并点**「信任新身份」**。
 
-| 第 1 步：选择节点端角色 | 第 2 步：粘贴 `zr-net://` 邀请链接 | 第 3 步：三灯连通验证 |
+| 第 1 步：选择节点端角色 | 第 2 步：粘贴 `zr-net://` 邀请链接 | 第 3 步：已接入与多节点择优 |
 | --- | --- | --- |
-| ![配置向导第 1 步：选择节点端角色](docs/images/wizard-step1-role-path.png) | ![配置向导第 2 步：粘贴 zr-net:// 邀请链接](docs/images/wizard-step2-peer-join.png) | ![配置向导第 3 步：节点三灯验证](docs/images/wizard-step3-verify-pair.png) |
+| ![配置向导第 1 步：选择节点端角色](docs/images/wizard-step1-role-path.png) | ![配置向导第 2 步：粘贴 zr-net:// 邀请链接](docs/images/wizard-step2-peer-join.png) | ![配置向导第 3 步：已成功接入网络与多边缘节点择优](docs/images/wizard-step3-verify-pair.png) |
 
 ```sh
-# 无头服务器终端一步入网
+# 无头服务器终端一步入网（官方 OAuth 或自建邀请链接）
+npx dsh-zen-remote setup --role peer
+dsh-zen-remote peer join --oauth-device
 npx dsh-zen-remote setup --role peer --invite "zr-net://gw.example.com/0123456789abcdef#join-key"
 dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备、实时路径与 RTT（支持 --json）
 ```
 
-#### 3. 传输路径优先序与端到端加密（网关盲转密文）
+#### 4. 传输路径优先序与端到端加密（网关盲转密文）
 
 | 优先级 | 路径 | 工作机制 |
 | --- | --- | --- |
 | **1** | **局域网直连（`lan`）** | 同网段内直接通信（已排除 CGNAT `100.64.0.0/10` 等慢隧道网段误判） |
-| **2** | **UDP 打洞直连（`p2p`）** | 通过网关双 UDP STUN 端口（`19393/udp` + `19394/udp`）协调穿透，带自适应平滑 RTT 的滑动窗 ARQ 流控 |
-| **3** | **端到端加密网关中转（`relay`）** | **1 秒无感兜底**（或实测直连 RTT 持续高于网关 `peerDirectMaxRttMs` 上限时自动降级）；后台按 **5s → 15s → 60s** 退避静默重探，满足条件自动升回直连 |
+| **2** | **UDP 打洞直连（`p2p`）** | 支持 IPv4 + IPv6 双栈穿透，通过网关双 UDP STUN 端口（`19393/udp` + `19394/udp`）协调穿透，带自适应平滑 RTT 的滑动窗 ARQ 流控 |
+| **3** | **端到端加密网关中转（`relay`）** | **1 秒无感兜底**（或实测直连 RTT 持续高于网关 `peerDirectMaxRttMs` 上限时自动降级）；后台按 **3s → 8s → 25s** 退避静默重探，满足条件自动升回直连 |
 
 - **端到端加密中转**：节点之间会话流量使用每会话临时 **X25519 + AES-256-GCM** 密封，并由节点 Ed25519 长期身份签名绑定。中转 DATA 帧包含 28 字节明文路由头和密文载荷。握手包含公开的设备公钥及节点／网络标识；控制面可见成员、驻点与连接元数据。主站和边缘均不持有会话解密密钥，无法读取会话正文。
 
@@ -302,18 +311,18 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 
 | 功能面 | 已接入的 DSH 官方接口 | 隔离与边界说明 |
 | --- | --- | --- |
-| **会话、队列与子智能体** | `session/follow`, `page`, `projections`, `list`, `control`, `search`, `create`, `fork`, `rename`, `selectModel`, `modelCatalog`, `prompt`, `cancel`, `updateQueue`, `attachment`, `sessionFeedback/record`；`subagents/prompt`, `interruptByUser` / `interruptByParent`；`$zr/events`（审批与提问转发）；`workspace/follow`, `pinSession`, `unpinSession`, `archiveSession`, `unarchiveSession`, `insertSessionBefore` | 全局流/列表（`list`、`search`、`follow`、`control`、`@` 引用候选）按共享表逐行过滤；`dsh-session:` 正文/排队/斜杠命令引用在服务端逐一校验；`modelCatalog` 按 `serverId` 隔离且清空服务端 `failures` |
+| **会话、队列与子智能体** | `session/follow`, `page`, `projections`, `list`, `control`, `search`, `create`, `fork`, `rename`, `selectModel`, `modelCatalog`, `prompt`, `cancel`, `updateQueue`, `attachment`, `sessionFeedback/record`, 远程已读/未读状态同步；`/side` 官方旁聊与 `sidechat/fork`；`subagents/prompt`, `selectModelByUser`, 子智能体传图, `interruptByUser` / `interruptByParent`；`$zr/events`（审批与提问转发）；`workspace/follow`, `pinSession`, `unpinSession`, `archiveSession`, `unarchiveSession`, `insertSessionBefore` | 全局流/列表（`list`、`search`、`follow`、`control`、`@` 引用候选）按共享表逐行过滤；`dsh-session:` 正文/排队/斜杠命令引用在服务端逐一校验；`modelCatalog` 按 `serverId` 隔离且清空服务端 `failures`；内存预热缓存与协商式 gzip 加速远端会话重开 |
 | **工作区文件、Diff 与预览** | `workspaceFiles/list`, `changes`, `read`, `readBytes`, `stat`, `search`；`officeKit/render` 与 `officeToPdf/render`（服务端 LibreOffice PDF 预览）；HTTP `/api/changes.summary`、`/api/changes.diff`、`/api/session/uploadFileBinary`、`/api/file`（正文内联图片与媒体） | 涉及服务端本机弹窗或导出日志的路由（`/api/session.export`、`/api/changes.open`、`/api/present.open`、`/api/present.host`）在远程会话中刻意禁用/隐藏 |
 | **服务端远程终端** | `terminal/attach`（0.2.2+ 全双工 PTY 流）、`watch`、`environment`、`shells`、`create`、`write`、`resize`、`rename`、`close`、`follow`、`list`、`retain` | 在服务方机器以宿主系统用户运行；关闭会话远程访问时立即终止其远程终端流 |
-| **Forge 面板（Git / PR / Worktree）** *(DSH 0.2.2+)* | 全部 31 个会话级 `forgePanel/*` 接口（`follow`, `branches`, `diffBases`, `localCommits`, `localDiff`, `localText`, `changeRequest*`, `*Worktree`, `review*`, `merge` 等）+ 全局 PR 状态流 `forgePanel/changeRequestStates` | 全局 PR 状态流按工作区/会话过滤；较旧版本 DSH 自动降级而不影响核心对话 |
-| **目标、命令、预设与交互工具** | `goals/get\|create\|edit\|complete\|pause\|resume\|clear`；`commands/list\|execute`；`agentPresets/list\|read\|select`；`sessionReferenceResolver/candidates`；`userQuestions/answer\|attachWait`；`actionCards/act`；`toolResults/watch`；`agentTeams/setEnabled`；`pluginRecommendations/describe`；`job/list\|follow\|kill`；`skills/list`；`messageFeedback/*`；`schedule/list` | 服务端没有任何共享会话时，`agentPresets/list` 返回空、`read` 拒绝；共享任意会话后可读取全机预设名册与 YAML（不含按会话的细分过滤） |
+| **Forge 面板（Git / PR / Worktree）** *(DSH 0.2.2+)* | 全部 31+ 个会话级 `forgePanel/*` 接口（`follow`, `branches`, `diffBases`, `localCommits`, `localDiff`, `localText`, `localWrite`, `setAutoMerge`, `changeRequest*`, `*Worktree`, `review*`, `merge` 等）+ 全局 PR 状态流 `forgePanel/changeRequestStates` | 全局 PR 状态流按工作区/会话过滤；较旧版本 DSH 自动降级而不影响核心对话 |
+| **目标、命令、预设与交互工具** | `goals/get\|create\|edit\|complete\|pause\|resume\|clear`；`commands/list\|execute`；`agentPresets/list\|read\|select`；`sessionReferenceResolver/candidates`；`userQuestions/answer\|attachWait`；`actionCards/act`；`toolResults/watch`；`agentTeams/setEnabled`；`pluginRecommendations/describe`；`job/list\|follow\|kill`；`skills/list`；`messageFeedback/*`；`schedule/list`；`environmentOption/*` *（远程执行环境，DSH `0.2.3-alpha.4+`，受 `allowRemoteEnvironments` 控制）* | 服务端没有任何共享会话时，`agentPresets/list` 返回空、`read` 拒绝；共享任意会话后可读取全机预设名册与 YAML（不含按会话的细分过滤）。`allowRemoteEnvironments` 默认关闭并在「高级选项」中按需开启，开启后已配对桌面端可查看并切换主机的 SSH 等远程执行环境 |
 
 ### `dsh-better-sidebar` 兼容说明
 
-`dsh-zen-remote` 内置针对 **`dsh-better-sidebar`** 的专用适配器（`src/adapters/dsh-better-sidebar/`），并通过接口表面摘要（wire-surface SHA-256）自动匹配，接口不变的补丁更新无需等待 `zen-remote` 发版即可直接适配：
+`dsh-zen-remote` 内置针对 **`dsh-better-sidebar`** 的专用适配器（`src/adapters/dsh-better-sidebar/`，兼容 `0.33.x` 与 `0.34.x` 版本），并通过接口表面摘要（wire-surface SHA-256）自动匹配，接口不变的补丁更新无需等待 `zen-remote` 发版即可直接适配：
 
-- **远程可用能力**：`/sidebar/api/*`（文件树、编辑器、Git 提交图与历史、任务面板、旁聊）、`/sidebar/file`、`/sidebar/sidechat-image`、`/sidebar/archive`、`/sidebar/upload`、`/sidebar/write`、`/sidebar/html` 预览，以及全部三条 WebSocket 流（`/sidebar/ws/agent-opens`、`/sidebar/ws/fs-watch` 和按帧改写会话 ID 的 `/sidebar/ws/sidechat`）。
-- **安全边界**：归类为整机数据（需服务方在设置页「插件桥」显式打开同意开关，默认**关闭**）；服务端钩子自动剥离客户端传入的 `cwd`，强制按已校验的会话 ID 解析目录；远程会话中禁止 `open.external`；静态资源 `/sidebar/bundle` 留在本机加载。
+- **远程可用能力**：`/sidebar/api/*`（文件树、编辑器、Git 提交图与历史、任务面板、旁聊）、`selection.translate` 选区翻译、`/sidebar/file`、`/sidebar/sidechat-image`、`/sidebar/archive`、`/sidebar/upload`、`/sidebar/write`、`/sidebar/html` 预览，以及全部三条 WebSocket 流（`/sidebar/ws/agent-opens`、`/sidebar/ws/fs-watch` 和按帧改写会话 ID 的 `/sidebar/ws/sidechat`）。
+- **安全边界**：归类为整机数据（需服务方在「高级选项 → 插件桥」显式打开同意开关，默认**关闭**）；服务端钩子自动剥离客户端传入的 `cwd`，强制按已校验的会话 ID 解析目录；远程会话中禁止 `open.external` 与按工作区寻址的 `clues.*` 线索库路由；静态资源 `/sidebar/bundle` 留在本机加载。
 - **未桥接保护**：若 `dsh-better-sidebar` 版本不在适配范围内或未开启同意开关，远程面板请求会统一返回 `503`，不会误读你本地电脑的文件。
 
 ---
@@ -349,8 +358,9 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 
 `peer` 与 `host` 两种角色均默认挂载完整的移动端 Web 界面与锁屏推送能力：
 
-- **移动端 PWA 界面**：会话列表主屏 + 独立会话页两级页面栈（左缘右滑返回、安卓返回手势接管、首帧骨架屏与内容哈希长缓存）、主屏插件 chips 自动发现、底部重排 composer 与附件上传、会话信息卡（六格统计含 `tok/s`、导出日志、重命名、Fork、归档、一键导出 PNG 分享长图、远程访问开关）。**首次加载需耐心等待资源拉取并写入离线缓存，后续打开与切换将会更快**；在手机浏览器直接访问网关首页时，头一屏会自动弹出「添加到主屏幕（PWA）」引导卡片（已安装为 PWA 独立应用打开或桌面端不弹出）。
-- **锁屏推送通知** *（载荷全程 `aes128gcm` 端到端加密；可通过 `pushEnabled` 一键总开关停用，或开启 `pushSessionName` 在正文首行显示 `来源会话：<会话名>`）*：
+- **移动端 PWA 界面与单次缓存秒开**：会话列表主屏 + 独立会话页两级页面栈（左缘右滑返回、安卓返回手势接管、内联首帧骨架屏、壳体/图标/内容哈希资源离线缓存与会话目录 SWR 预载）。**完成首次缓存加载后，后续打开与切换可做到秒开**，同时后台静默同步最新状态。支持自动发现主屏全局面板 chips、记住上次工作区筛选、底部重排 composer 与附件上传、会话信息卡（六格统计含 `tok/s`、导出日志、重命名、Fork、归档、一键导出 PNG 分享长图、远程访问开关）。在手机浏览器直接访问网关首页时，头一屏会自动弹出「添加到主屏幕（PWA）」引导卡片（已安装为 PWA 独立应用打开或桌面端不弹出）。
+- **官方网关扫码即开（免公网 IP）**：在 DSH 内生成一次性「手机扫码直登」二维码或预授权链接，手机无需公网 IP、端口映射或自配反代即可扫码打开；优先走点对点直连，连不通时自动切换端到端加密中转，iOS 添加到主屏幕后 7 天内打开登录即可自动承接并长期保持登录状态，并支持可选手动审批。
+- **锁屏推送通知** *（载荷全程 `aes128gcm` 端到端加密；可通过 `pushEnabled` 一键总开关停用，在设置页按单台已配对设备独立暂停或恢复通知，或开启 `pushSessionName` 在正文首行显示 `来源会话：<会话名>`）*：
   1. **系统自动触发（`pushEnabled` 开启时恒开，不受最小间隔压制）**：
      - **工具等待授权**：超过 `DSH_PUSH_APPROVAL_GRACE_MS`（默认 5 秒，留给自动审批插件先处理）仍未决时推送「DSH 等你授权」。
      - **模型提问等待回答（`ask_user_question`）**：推送「DSH 等你回答」。
@@ -360,7 +370,7 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 
 ## 6. 进阶配置与字段参考
 
-日常配对与组网均可在顶部**「远程访问与设备配对」向导**（或 `npx dsh-zen-remote setup`）完成；如需微调底层字段，在插件详情页的**「包含的组件」**下再次点击 `dsh-zen-remote` 展开配置。
+日常配对、组网与权限开关（`allowRemoteEnvironments`、`hostedAutoApproveSameAccount`、**插件桥**）均可在顶部**「远程访问与设备配对」向导**及其**「高级选项」**弹窗中完成（或使用 `npx dsh-zen-remote setup`）；如需微调底层字段，在插件详情页的**「包含的组件」**下再次点击 `dsh-zen-remote` 展开配置。
 
 <details>
 <summary>展开查看全部配置字段参考表与环境变量</summary>
@@ -369,7 +379,7 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `role` | `host` | `peer` 加入自建虚拟网络并保留本机网关/推送/共享能力；`host` 运行单机网关 + 推送 + 共享；`client` 仅作为桌面客户端连接远端 |
+| `role` | `host` | `peer` 加入官方或自建虚拟网络并保留本机网关/推送/共享能力；`host` 运行单机网关 + 推送 + 共享；`client` 仅作为桌面客户端连接远端 |
 | `serverName` | 电脑名 | **设备名称**（≤ 40 字），作工作区侧边栏前缀或登记名（客户端改名会向已配对服务端单向广播） |
 | `port` | `3088` | 本地网关端口；被占用时自动向上递增重试（最多 `+20`） |
 | `host` | `127.0.0.1` | 网关监听地址；本机反代/隧道保持 `127.0.0.1`，局域网/Tailscale 直连设为 `0.0.0.0` |
@@ -389,6 +399,9 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 | `maxServers` | `8` | 最多同时挂载几台服务端（`1..64`，现场读取；环境变量 `LAN_GATE_MAX_SERVERS` 优先）。`peer` 模式下远端挂载上限为 `min(maxPeers - 1, maxServers)` |
 | `logLevel` | `info` | `ctx.logger` 与诊断日志环级别：`info` / `debug` / `warn`（现场读取；环境变量 `LAN_GATE_LOG_LEVEL` 优先） |
 | `autoShareNewSessions` | 关 | 新建会话是否自动开启远程共享 |
+| `hideInactiveRemoteWorkspaces` | 开 | 在侧栏与手机工作区筛选抽屉中隐藏没有活跃共享会话的远程工作区分组（新建会话选择工作区时仍显示全部） |
+| `hostedAutoApproveSameAccount` | 关 | 官方网关同账号手机扫码登录时自动放行，无需在桌面端二次点击批准 |
+| `allowRemoteEnvironments` | 关 | 允许已配对桌面端查看并切换本机配置的远程执行环境（需 DSH `0.2.3-alpha.4+`） |
 | `pluginBridgeConsent` | `{}` | 插件桥整机数据授权表（插件名 → 布尔值） |
 | `serverUrl` / `deviceToken` | 空 | 旧版单服务端客户端字段，首次启动时自动迁入 `~/.dsh/zen-remote-state.json` |
 | `turnFoldDesktop` | 关 | 是否在桌面端宽度也默认折叠回合中间过程 |
@@ -410,7 +423,7 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 深度说明：[公网接入与中继协议](docs/remote-access.md) · [界面设计文档](docs/interface.md) · [插件桥文档](docs/plugin-bridge.md) · [自建网关部署文档](gateway-server/README.zh-CN.md)
 
 <details>
-<summary>展开查看状态文件与隐私说明、已知限制、iOS PWA 适配与已适配第三方插件列表</summary>
+<summary>展开查看状态文件与隐私说明、已知限制与已适配第三方插件列表</summary>
 
 **状态文件与数据隐私**
 - 插件自身不向任何第三方收集或上报数据。网关配对状态存于 `~/.dsh/lan-gate-state.json`；主进程三合一状态文件 `~/.dsh/zen-remote-state.json`（`0600`）统一保存本机 `serverId`、共享会话表 `sessions`、客户端列表 `servers` 以及节点端状态（`peerIdentity`、`peerNetwork`、`pinnedPeers`）；托管的 Cloudflare 令牌以 `0600` 权限存于 `~/.dsh/zen-remote-ingress/`。
@@ -420,10 +433,6 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 - 切换服务端或服务端重建同 ID 工作区后，需刷新一次客户端页面以重新加载侧边栏分组。
 - 远程会话禁用「导出会话」，并隐藏会在服务方本机弹窗的「在访达中显示 / 在应用中打开」按钮。
 - 经反向代理在外部浏览器访问时，DSH 宿主自身的「设置」页不可修改（DSH 官方设计将设置 RPC 限制为本机回环连接），修改插件配置请直接在服务方本机操作。
-
-**iOS 独立 PWA 已知系统问题**
-- **iOS 26.x 独立 PWA 视口缩水**：添加到主屏幕后底部可能少一条状态栏高度（iOS WebKit 缺陷），插件已内置三层缓解，彻底恢复需划掉 App 重开。
-- **iOS 26+ 顶部系统渐进模糊**：从主屏幕打开时顶部约 95px 区域可能出现系统合成层模糊遮罩（`WKScrollPocket`），点进任意会话再返回列表页即可消除。
 
 **已适配的第三方插件**
 
@@ -476,34 +485,20 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 ## 常见问题（Q&A）
 
 **dsh-zen-remote 与 Tailscale / ZeroTier 有什么区别？**
-两者都能跨网络互联多台机器，但 `dsh-zen-remote` 工作在 DSH 会话层：直接提供活跃会话共享、手机 PWA 与锁屏推送通知——而不只是 IP 连通性。中继网关可自建（Docker 或 Node.js 部署，MIT 开源），支持 `zr-net://` 邀请链接，并可按网络开启设备手动审批。
+两者都能跨网络互联多台机器，但 `dsh-zen-remote` 工作在 DSH 会话层：直接提供活跃会话共享、手机 PWA 与锁屏推送通知——而不只是 IP 连通性。既可使用官方网关服务（[zen-remote.com](https://zen-remote.com/)），也可自建开源中继网关（Docker 或 Node.js 部署，MIT 开源），支持 `zr-net://` 邀请链接与可选设备手动审批。
 
 **与基于 SSH 的远程工具有什么区别？**
 SSH 给你一条通往 shell 的通道；`dsh-zen-remote` 共享的是 DSH 会话本身——包括手机 PWA 操控、锁屏推送和多设备组网。可以把它理解为「AI 编程会话的远程控制」，而不是「远程终端」。
 
 **需要公网 IP 或端口转发吗？**
-工作设备不需要。节点优先走局域网直连或 UDP 打洞直连，打不通时回退到端到端加密中继。单机 `host` 模式也可通过局域网或 Cloudflare Tunnel 接入，无需公网 IP。
+工作设备不需要。节点优先走局域网直连或 UDP 打洞直连，打不通时回退到端到端加密中继——网关只能看到 28 字节路由头和密文，不持有解密密钥。使用官方网关服务时，手机 PWA 也无需公网 IP 或反向代理；单机 `host` 模式同样可通过局域网或 Cloudflare Tunnel 接入。
 
 **它是免费的吗？**
-插件和自建网关均为 MIT 协议的开源免费软件。
+插件和自建网关 `gateway-server` 均为 MIT 协议的开源免费软件。如果你不想自己维护网关服务器，也可选用官方提供的网关服务（[zen-remote.com](https://zen-remote.com/)）。
 
 ## 社区
 
 本项目已发布到 [Linux.do](https://linux.do) 平台，可以在那里发现我们、参与讨论。
-
-## 常见问题（Q&A）
-
-**dsh-zen-remote 与 Tailscale / ZeroTier 有什么区别？**
-两者都能跨网络互联多台机器，但 `dsh-zen-remote` 工作在 DSH 会话层：直接提供活跃会话共享、手机 PWA 与锁屏推送通知——而不只是 IP 连通性。中继网关可自建（Docker 或 Node.js 部署，MIT 开源），支持 `zr-net://` 邀请链接，并可按网络开启设备手动审批。
-
-**与基于 SSH 的远程工具有什么区别？**
-SSH 给你一条通往 shell 的通道；`dsh-zen-remote` 共享的是 DSH 会话本身——包括手机 PWA 操控、锁屏推送和多设备组网。可以把它理解为「AI 编程会话的远程控制」，而不是「远程终端」。
-
-**需要公网 IP 或端口转发吗？**
-工作设备不需要。节点优先走局域网直连或 UDP 打洞直连，打不通时回退到端到端加密中继——网关只能看到 28 字节路由头和密文，不持有解密密钥。单机 `host` 模式也可通过局域网或 Cloudflare Tunnel 接入，无需公网 IP。
-
-**它是免费的吗？**
-插件和自建网关均为 MIT 协议的开源免费软件。
 
 ## License
 

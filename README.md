@@ -17,7 +17,7 @@
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0B7285?style=flat-square" alt="MIT"></a>
 <a href="https://dsh-plugin.org/plugins/kyomio/dsh-zen-remote"><img src="https://dsh-plugin.org/badges/listed.svg" alt="Listed on dsh-plugin.org"></a>
 <br>
-<img src="https://img.shields.io/badge/DeepSeek%20Harness-0.1.7%20%E2%80%93%200.2.x-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.1.7 – 0.2.x">
+<img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2.1%20%E2%80%93%200.2.x-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.2.1 – 0.2.x">
 <img src="https://img.shields.io/node/v/dsh-zen-remote?style=flat-square&color=339933&logo=nodedotjs&logoColor=white" alt="Node">
 <img src="https://img.shields.io/badge/E2EE-X25519%20%2B%20AES--GCM-0D9488?style=flat-square" alt="E2EE X25519 + AES-GCM">
 <img src="https://img.shields.io/badge/P2P%20Mesh-UDP%20%2B%20Relay-5B4CF0?style=flat-square" alt="P2P Mesh UDP + Relay">
@@ -26,9 +26,7 @@
 
 <p align="center"><a href="https://zen-remote.com/en">Website</a> · <a href="https://zen-remote.com/en/docs/quickstart">Quickstart Docs</a> · <a href="https://zen-remote.com/en/docs/self-hosted-quickstart">Self-Hosted Guide</a> · <a href="README.zh-CN.md">中文文档</a></p>
 
-**What is dsh-zen-remote?** An open-source plugin for DeepSeek Harness that links your computers into an end-to-end encrypted virtual mesh — no public IPs on your machines, and you control the self-hosted gateway. It also provides a phone PWA with lock-screen push notifications, or pairs specific hosts and desktops directly. Install via DSH Plugins (`dsh-zen-remote`) or `npx dsh-zen-remote setup`. MIT licensed.
-
-**What is dsh-zen-remote?** An open-source plugin for DeepSeek Harness that links your computers into an end-to-end encrypted virtual mesh — no public IPs on your machines, and you control the self-hosted gateway. It also provides a phone PWA with lock-screen push notifications, or pairs specific hosts and desktops directly. Install via DSH Plugins (`dsh-zen-remote`) or `npx dsh-zen-remote setup`. MIT licensed.
+**What is dsh-zen-remote?** An open-source plugin for DeepSeek Harness that links your computers into an end-to-end encrypted virtual mesh with no public IPs on your machines. You can self-host the open-source relay gateway (`gateway-server/`), or use the official gateway service ([zen-remote.com](https://zen-remote.com/en)) for one-click OAuth sign-in, automatic multi-edge selection, and a scan-to-open phone PWA that opens near-instantly after its first cached load. It also supports lock-screen push notifications and standalone host/client pairing. Install via DSH Plugins (`dsh-zen-remote`) or `npx dsh-zen-remote setup`. MIT licensed.
 
 <p align="center">
   <picture>
@@ -186,12 +184,20 @@ Open **Plugins → `dsh-zen-remote`** in DSH. The **Remote Access &amp; Device P
 
 Link multiple computers across LANs, home routers, and NATs into one bidirectional mesh — **zero public IPs on member computers** and **no per-machine pairing codes**, while keeping each computer's own Phone / Browser PWA and Web Push fully active.
 
-Official browser and device-code OAuth are available only in plugin builds with a build-time `ZR_OFFICIAL_PAIRING_ORIGIN`. The open-source gateway does not provide OAuth: use a gateway account and password, an invite, or manual approval.
+> [!TIP]
+> Don't want to maintain a server? Try the official gateway service -> [zen-remote.com](https://zen-remote.com/en) for one-click sign-in, automatic multi-edge selection, and scan-to-open phone PWA without a public IP. See the [5-step Quickstart](https://zen-remote.com/en/docs/quickstart).
 
-#### 1. Deploy the Self-Hosted Relay Gateway (`gateway-server/`, Once per Team or Self)
+#### 1. Option A: Official Gateway Service (No Server Needed)
+
+- **One-click OAuth sign-in**: use browser one-click authorization in the DSH setup wizard or CLI (`--oauth-browser`), or device code plus terminal QR (`--oauth-device`) on SSH and headless machines. Sign-in state and your selected edge persist across restarts.
+- **Multi-edge latency selection**: automatically probes available relay edges and joins the lowest-latency node, with manual switching supported anytime.
+- **Scan-to-open Hosted PWA (no public IP or reverse proxy)**: generate a one-time QR code or pre-authorized link from DSH to open directly on your phone. Connections try peer-to-peer first and fall back to encrypted relay automatically, with optional manual login approval (`hostedAutoApproveSameAccount` in **Advanced Options**). After adding to the iOS home screen, opening the PWA within 7 days transfers your login automatically for long-term persistence, and local port `3088` stays off by default (you can switch back to self-hosted ingress anytime).
+- **End-to-end encrypted**: uses the same X25519 + AES-256-GCM encryption as self-hosting; neither the gateway nor relay edges hold session keys.
+
+#### 2. Option B: Self-Hosted Relay Gateway (`gateway-server/`, Once per Team or Self)
 
 > [!IMPORTANT]
-> `gateway-server/` lives in this repository for source co-maintenance and is **excluded from the `dsh-zen-remote` npm package**. Deploying it is only needed for `peer` virtual networks (`host` and `client` modes work standalone without it).
+> `gateway-server/` lives in this repository for source co-maintenance and is **excluded from the `dsh-zen-remote` npm package**. Deploying it is only needed if you self-host a `peer` virtual network (`host` and `client` modes work standalone without it). The open-source gateway has no external OAuth server; join with a `zr-net://` invite link, a gateway account, or manual approval.
 
 ```sh
 docker build -t zr-gateway ./gateway-server
@@ -208,38 +214,41 @@ docker run -d --name zr-gateway \
 ```
 
 - **First boot**: check `docker logs zr-gateway` for the one-time initial password of `admin@local`, sign in at `http://<host>:19393/`, create a virtual network, and copy the `zr-net://…` invite link.
-- **Native TLS &amp; full operations**: supports single-port built-in HTTPS/WSS on `19393/tcp`, five-state member admission (`pending` / `authorized` / `paused` / `mismatch` / `revoked`), dual-UDP STUN coordination (`19393/udp` + `19394/udp`), and gateway-pushed direct RTT caps (`peerDirectMaxRttMs`). See [`gateway-server/README.md`](gateway-server/README.md).
+- **Native TLS, hot updates & full operations** (`gateway-server` v0.2.5): supports single-port built-in HTTPS/WSS on `19393/tcp`, container hot-updates with 15s automatic rollback, five-state member admission (`pending` / `authorized` / `paused` / `mismatch` / `revoked`), dual-UDP STUN coordination (`19393/udp` + `19394/udp`), and gateway-pushed direct RTT caps (`peerDirectMaxRttMs`). See [`gateway-server/README.md`](gateway-server/README.md).
 
-#### 2. Join from DSH UI or Headless CLI
+#### 3. Join from DSH UI or Headless CLI
 
 In **Plugins → `dsh-zen-remote` → Start Setup Wizard → Step 1**, select **Peer Node (`peer`)**:
 
 1. **Step 2 — Choose how to join**:
-   - **Paste Invite Link (`zr-net://…`)**: paste the link from the gateway console (`?tls=0` for plaintext gateways; `#join-key` is optional when manual approval is enabled; legacy `zr-nets://` and `zr-net+insecure://` links still parse). Expand **Advanced split-fill** to enter Gateway URL, 16-hex Network ID, and optional join passphrase separately.
-   - **Sign in with Gateway Account**: enter the gateway URL, email, and password (used strictly in memory to list permitted networks — never saved to disk), pick a network, and click **Sign In &amp; Join**.
+   - **Official Gateway (OAuth Sign-In)**: sign in with one click in your browser (or via device code on headless machines), pick your network, and probe the best relay edge automatically.
+   - **Self-Hosted Paste Invite Link (`zr-net://…`)**: paste the link from your gateway console (`?tls=0` for plaintext gateways; `#join-key` is optional when manual approval is enabled; legacy `zr-nets://` and `zr-net+insecure://` links still parse). Expand **Advanced split-fill** to enter Gateway URL, 16-hex Network ID, and optional join passphrase separately.
+   - **Self-Hosted Gateway Account**: enter the gateway URL, email, and password (used strictly in memory to list permitted networks — never saved to disk), pick a network, and click **Sign In &amp; Join**.
    - **Manual Approval**: if required by the network, the wizard waits in *"pending approval"* and activates automatically once an admin approves the device.
 2. **Step 3 — Verify &amp; Auto-Mount**: once all three lights (**Local identity ready**, **Network admission**, **Peer discovery &amp; session sync**) turn green, online peers' remote-enabled sessions mount automatically into your sidebar under `"Device Name · Workspace Name"` — and sessions you share appear in theirs.
 3. **Day-to-Day Peer &amp; Dual-PWA Controls**:
-   - The overview card shows **Network &amp; Peer Interop** (`Mounted X / M remote devices`, live `LAN Direct` vs `Gateway Relay` counts) alongside your **Phone / Browser Access (PWA)** section and **Plugin Bridge** toggles.
+   - The overview card shows **Network &amp; Peer Interop** (`Mounted X / M remote devices`, live `LAN Direct` vs `Gateway Relay` counts) alongside your **Phone / Browser Access (PWA)** section and **Advanced Options** (including **Plugin Bridge** and permission toggles).
    - Click **Manage Network Devices** to inspect each peer's path (**LAN Direct**, **P2P Direct**, **Gateway Relay**, **Offline**, **Identity Anomaly**) and RTT (`ms`), toggle **Mount Sessions / Ignore** per peer, trigger a **Re-probe**, or explicitly **Trust New Identity** after a local TOFU `mismatch` block.
 
-| Step 1: Choose Peer Node | Step 2: Paste `zr-net://` Invite | Step 3: Peer Readiness Lights |
+| Step 1: Choose Peer Node | Step 2: Paste `zr-net://` Invite | Step 3: Connected &amp; Edge Selection |
 | --- | --- | --- |
-| ![Wizard Step 1: Choose Peer Node](docs/images/wizard-step1-role-path.png) | ![Wizard Step 2: Join with zr-net:// invite](docs/images/wizard-step2-peer-join.png) | ![Wizard Step 3: Peer 3-light verification](docs/images/wizard-step3-verify-pair.png) |
+| ![Wizard Step 1: Choose Peer Node](docs/images/wizard-step1-role-path.png) | ![Wizard Step 2: Join with zr-net:// invite](docs/images/wizard-step2-peer-join.png) | ![Wizard Step 3: Connected network and multi-edge latency selection](docs/images/wizard-step3-verify-pair.png) |
 
 ```sh
-# Headless server one-liner
+# Headless server one-liners (OAuth or self-hosted invite)
+npx dsh-zen-remote setup --role peer
+dsh-zen-remote peer join --oauth-device
 npx dsh-zen-remote setup --role peer --invite "zr-net://gw.example.com/0123456789abcdef#join-key"
 dsh-zen-remote peer status         # nodeId, admission state, peer paths & RTT (--json)
 ```
 
-#### 3. Transport Paths &amp; End-to-End Blind Relay
+#### 4. Transport Paths &amp; End-to-End Blind Relay
 
 | Priority | Path | How it works |
 | --- | --- | --- |
 | **1st** | **LAN Direct (`lan`)** | Direct socket on shared local subnets (excludes CGNAT `100.64.0.0/10` tunnel ranges from misdetection as LAN) |
-| **2nd** | **UDP Hole-Punch P2P (`p2p`)** | Coordinated via the gateway's dual UDP STUN ports (`19393/udp` + `19394/udp`) with adaptive sliding-window ARQ |
-| **3rd** | **E2EE Gateway Relay (`relay`)** | **1-second seamless fallback** if direct setup doesn't land (or if measured direct RTT stays above the gateway's `peerDirectMaxRttMs` cap); background **5s → 15s → 60s** re-probe upgrades back automatically |
+| **2nd** | **UDP Hole-Punch P2P (`p2p`)** | IPv4 + IPv6 dual-stack UDP hole-punching coordinated via the gateway's dual UDP STUN ports (`19393/udp` + `19394/udp`) with adaptive sliding-window ARQ |
+| **3rd** | **E2EE Gateway Relay (`relay`)** | **1-second seamless fallback** if direct setup doesn't land (or if measured direct RTT stays above the gateway's `peerDirectMaxRttMs` cap); background **3s → 8s → 25s** re-probe upgrades back automatically |
 
 - **End-to-end encrypted relay**: traffic between peers is sealed with per-session ephemeral **X25519 + AES-256-GCM** bound to each machine's Ed25519 identity. Relayed DATA frames have a 28-byte cleartext routing header and an encrypted payload. The handshake exposes public keys and node/network identifiers; the control plane sees membership, relay assignment, and connection metadata. Neither the gateway nor relay edges hold session keys or can read session content.
 
@@ -302,18 +311,18 @@ Every remote RPC/stream/HTTP route is guarded by a strict **per-method allowlist
 
 | Surface | Supported Official DSH Interfaces | Isolation &amp; Notes |
 | --- | --- | --- |
-| **Sessions, Queue &amp; Subagents** | `session/follow`, `page`, `projections`, `list`, `control`, `search`, `create`, `fork`, `rename`, `selectModel`, `modelCatalog`, `prompt`, `cancel`, `updateQueue`, `attachment`, `sessionFeedback/record`; `subagents/prompt`, `interruptByUser` / `interruptByParent`; `$zr/events` (approval &amp; question forwarding); `workspace/follow`, `pinSession`, `unpinSession`, `archiveSession`, `unarchiveSession`, `insertSessionBefore` | Global streams/lists (`list`, `search`, `follow`, `control`, `@` candidates) are row-filtered by the share table; `dsh-session:` references in prompts, queue edits, and slash commands are validated server-side; `modelCatalog` isolates per-server groups and clears host `failures` |
+| **Sessions, Queue &amp; Subagents** | `session/follow`, `page`, `projections`, `list`, `control`, `search`, `create`, `fork`, `rename`, `selectModel`, `modelCatalog`, `prompt`, `cancel`, `updateQueue`, `attachment`, `sessionFeedback/record`, remote read/unread sync; `/side` sidechat &amp; `sidechat/fork`; `subagents/prompt`, `selectModelByUser`, image upload, `interruptByUser` / `interruptByParent`; `$zr/events` (approval &amp; question forwarding); `workspace/follow`, `pinSession`, `unpinSession`, `archiveSession`, `unarchiveSession`, `insertSessionBefore` | Global streams/lists (`list`, `search`, `follow`, `control`, `@` candidates) are row-filtered by the share table; `dsh-session:` references in prompts, queue edits, and slash commands are validated server-side; `modelCatalog` isolates per-server groups and clears host `failures`; in-memory warm cache and negotiated gzip accelerate session reopening |
 | **Workspace Files, Diffs &amp; Previews** | `workspaceFiles/list`, `changes`, `read`, `readBytes`, `stat`, `search`; `officeKit/render` &amp; `officeToPdf/render` (server-side LibreOffice PDF preview); HTTP `/api/changes.summary`, `/api/changes.diff`, `/api/session/uploadFileBinary`, `/api/file` (inline Markdown images/media) | Host-local OS actions (`/api/session.export`, `/api/changes.open`, `/api/present.open`, `/api/present.host`) are intentionally disabled/hidden in remote sessions |
 | **Server Terminal** | `terminal/attach` (0.2.2+ full-duplex PTY), `watch`, `environment`, `shells`, `create`, `write`, `resize`, `rename`, `close`, `follow`, `list`, `retain` | Runs on the serving machine as its OS user; closing remote access on a session terminates its remote terminal streams immediately |
-| **Forge Panel (Git / PR / Worktree)** *(DSH 0.2.2+)* | All 31 session-scoped `forgePanel/*` endpoints (`follow`, `branches`, `diffBases`, `localCommits`, `localDiff`, `localText`, `changeRequest*`, `*Worktree`, `review*`, `merge`, …) + global `forgePanel/changeRequestStates` stream | PR badge stream is filtered per workspace/session; older DSH hosts degrade gracefully without breaking core chat |
-| **Goals, Commands, Presets &amp; Interactive Tools** | `goals/get\|create\|edit\|complete\|pause\|resume\|clear`; `commands/list\|execute`; `agentPresets/list\|read\|select`; `sessionReferenceResolver/candidates`; `userQuestions/answer\|attachWait`; `actionCards/act`; `toolResults/watch`; `agentTeams/setEnabled`; `pluginRecommendations/describe`; `job/list\|follow\|kill`; `skills/list`; `messageFeedback/*`; `schedule/list` | When at least one session is shared, `agentPresets` exposes the serving machine's preset roster/YAML; when zero sessions are shared, `agentPresets/list` returns empty and `read` refuses |
+| **Forge Panel (Git / PR / Worktree)** *(DSH 0.2.2+)* | All 31+ session-scoped `forgePanel/*` endpoints (`follow`, `branches`, `diffBases`, `localCommits`, `localDiff`, `localText`, `localWrite`, `setAutoMerge`, `changeRequest*`, `*Worktree`, `review*`, `merge`, …) + global `forgePanel/changeRequestStates` stream | PR badge stream is filtered per workspace/session; older DSH hosts degrade gracefully without breaking core chat |
+| **Goals, Commands, Presets &amp; Interactive Tools** | `goals/get\|create\|edit\|complete\|pause\|resume\|clear`; `commands/list\|execute`; `agentPresets/list\|read\|select`; `sessionReferenceResolver/candidates`; `userQuestions/answer\|attachWait`; `actionCards/act`; `toolResults/watch`; `agentTeams/setEnabled`; `pluginRecommendations/describe`; `job/list\|follow\|kill`; `skills/list`; `messageFeedback/*`; `schedule/list`; `environmentOption/*` *(remote execution environments, DSH `0.2.3-alpha.4+`, gated by `allowRemoteEnvironments`)* | When at least one session is shared, `agentPresets` exposes the serving machine's preset roster/YAML; when zero sessions are shared, `agentPresets/list` returns empty and `read` refuses. `allowRemoteEnvironments` defaults to OFF and is toggled in **Advanced Options** so paired desktops can view/switch the host's configured SSH/remote execution environments |
 
 ### `dsh-better-sidebar` Compatibility
 
-`dsh-zen-remote` ships a dedicated built-in adapter (`src/adapters/dsh-better-sidebar/`) for **`dsh-better-sidebar`** with wire-surface digest matching, so compatible releases bridge automatically without requiring `dsh-zen-remote` updates on every minor patch:
+`dsh-zen-remote` ships a dedicated built-in adapter (`src/adapters/dsh-better-sidebar/`) for **`dsh-better-sidebar`** (including `0.33.x` and `0.34.x` builds) with wire-surface digest matching, so compatible releases bridge automatically without requiring `dsh-zen-remote` updates on every minor patch:
 
-- **Bridged surfaces**: `/sidebar/api/*` (file browser, editor, Git graph/history, tasks, sidechat), `/sidebar/file`, `/sidebar/sidechat-image`, `/sidebar/archive`, `/sidebar/upload`, `/sidebar/write`, `/sidebar/html` preview, plus all three WebSocket feeds (`/sidebar/ws/agent-opens`, `/sidebar/ws/fs-watch`, and frame-rewritten `/sidebar/ws/sidechat`).
-- **Safety boundaries**: classified as whole-machine data (requires explicit per-plugin owner consent under **Plugin Bridge**, default **OFF**); strips client-supplied `cwd` server-side so paths always resolve from the verified session; blocks `open.external` in remote sessions; keeps `/sidebar/bundle` local.
+- **Bridged surfaces**: `/sidebar/api/*` (file browser, editor, Git graph/history, tasks, sidechat), `selection.translate`, `/sidebar/file`, `/sidebar/sidechat-image`, `/sidebar/archive`, `/sidebar/upload`, `/sidebar/write`, `/sidebar/html` preview, plus all three WebSocket feeds (`/sidebar/ws/agent-opens`, `/sidebar/ws/fs-watch`, and frame-rewritten `/sidebar/ws/sidechat`).
+- **Safety boundaries**: classified as whole-machine data (requires explicit per-plugin owner consent under **Advanced Options → Plugin Bridge**, default **OFF**); strips client-supplied `cwd` server-side so paths always resolve from the verified session; blocks `open.external` and workspace-scoped `clues.*` routes in remote sessions; keeps `/sidebar/bundle` local.
 - **Unbridged fallback**: if `dsh-better-sidebar` is on an unsupported version or consent is disabled, its host-file panels return fail-closed `503` rather than silently reading your local machine's disk.
 
 ---
@@ -349,8 +358,9 @@ See the full specification in [Plugin Bridge Guide](docs/plugin-bridge.md).
 
 Both `peer` and `host` roles run the built-in mobile web experience and Web Push engine:
 
-- **Mobile App Shell**: two-level page stack (session list home + session page with edge swipe-back and Android back-gesture support, inline boot skeleton, content-hashed asset caching), auto-discovered plugin home chips, compact mobile composer with bottom sheets &amp; camera/file attachment uploads, and a session info card (6-tile stats with `tok/s` output speed, log export, rename, fork, archive, one-tap full-conversation PNG share image, and remote access switch). **First load may take a moment while assets download and cache; subsequent opens will be much faster.** Opening the gateway home page in a mobile phone browser automatically shows an install-to-home-screen PWA prompt on the first screen (hidden when already opened as a standalone PWA or on desktop).
-- **Lock-Screen Web Push** *(end-to-end encrypted `aes128gcm`; toggle `pushEnabled` globally or enable `pushSessionName` to prepend `Session: <name>`)*:
+- **Mobile App Shell &amp; Instant Cached Reopen**: two-level page stack (session list home + session page with edge swipe-back and Android back-gesture support, inline boot skeleton, offline app-shell/icon/content-hashed asset caching, and preloaded SWR session catalog). **After a single cached load, subsequent opens render near-instantly** while live state syncs in the background. Includes auto-discovered plugin home chips, remembered workspace filter, compact mobile composer with bottom sheets and camera/file attachment uploads, and a session info card (6-tile stats with `tok/s` output speed, log export, rename, fork, archive, one-tap full-conversation PNG share image, and remote access switch). Opening the gateway home page in a mobile phone browser automatically shows an install-to-home-screen PWA prompt on the first screen (hidden when already opened as a standalone PWA or on desktop).
+- **Scan-to-Open Hosted PWA (Official Gateway)**: generate a one-time QR code or pre-authorized link from DSH to open the PWA on your phone with zero public IPs, port forwarding, or reverse proxies. Uses peer-to-peer direct connections first with automatic encrypted relay fallback, transfers your login automatically for long-term persistence when you open the iOS home-screen PWA within 7 days of adding it, and supports optional manual device approval.
+- **Lock-Screen Web Push** *(end-to-end encrypted `aes128gcm`; toggle `pushEnabled` globally, pause/resume notifications per paired device in settings, or enable `pushSessionName` to prepend `Session: <name>`)*:
   1. **System-triggered (always active when `pushEnabled` is on, never suppressed by debounce)**:
      - **Tool waiting for approval**: pushes *"DSH needs your approval"* after `DSH_PUSH_APPROVAL_GRACE_MS` (default `5s` so fast auto-approvers handle it without buzzing your phone).
      - **`ask_user_question` waiting for input**: pushes *"DSH is waiting for your answer"*.
@@ -360,7 +370,7 @@ Both `peer` and `host` roles run the built-in mobile web experience and Web Push
 
 ## 6. Advanced Settings &amp; Field Reference
 
-Day-to-day setup and device management are handled in the **Remote Access &amp; Device Pairing Wizard** (or `npx dsh-zen-remote setup`). To fine-tune individual low-level fields, click `dsh-zen-remote` a second time under **Included components** on the plugin detail page.
+Day-to-day setup, device management, and permission switches (`allowRemoteEnvironments`, `hostedAutoApproveSameAccount`, **Plugin Bridge**) are handled in the **Remote Access &amp; Device Pairing Wizard** and its **Advanced Options** modal (or `npx dsh-zen-remote setup`). To fine-tune individual low-level fields, click `dsh-zen-remote` a second time under **Included components** on the plugin detail page.
 
 <details>
 <summary>Expand full configuration field reference table &amp; environment variables</summary>
@@ -369,7 +379,7 @@ Each field resolves in order: **environment variable &gt; plugin row settings &g
 
 | Field | Default | What it does |
 | --- | --- | --- |
-| `role` | `host` | `peer` joins a self-hosted virtual network while keeping serving halves (gateway, push, sharing) mounted; `host` runs gateway + push + sharing; `client` connects to paired hosts only |
+| `role` | `host` | `peer` joins an official or self-hosted virtual network while keeping serving halves (gateway, push, sharing) mounted; `host` runs gateway + push + sharing; `client` connects to paired hosts only |
 | `serverName` | computer name | **Device name** (≤ 40 chars): sidebar group title on a serving machine, registered name on a client (renaming on a client broadcasts one-way to paired servers) |
 | `port` | `3088` | Gateway port; retries upward (up to `+20`) if occupied |
 | `host` | `127.0.0.1` | Gateway bind address (`127.0.0.1` for local proxy/tunnel, `0.0.0.0` for LAN/Tailscale direct) |
@@ -389,6 +399,9 @@ Each field resolves in order: **environment variable &gt; plugin row settings &g
 | `maxServers` | `8` | Paired host limit (`1..64`, live read; env `LAN_GATE_MAX_SERVERS` outranks). In `peer` mode, remote mounts are bounded by `min(maxPeers - 1, maxServers)` |
 | `logLevel` | `info` | Logging threshold (`info` / `debug` / `warn`, live read; env `LAN_GATE_LOG_LEVEL` outranks) |
 | `autoShareNewSessions` | off | Automatically enable remote access on newly created sessions |
+| `hideInactiveRemoteWorkspaces` | on | Hide remote workspace groups with no active shared sessions from the sidebar and mobile filter drawer (all workspaces remain available when creating a new session) |
+| `hostedAutoApproveSameAccount` | off | Auto-approve official-gateway mobile sign-ins authenticated by the same account without waiting for a desktop confirmation click |
+| `allowRemoteEnvironments` | off | Allow paired desktops to inspect and switch this host's configured remote execution environments (requires DSH `0.2.3-alpha.4+`) |
 | `pluginBridgeConsent` | `{}` | Whole-machine data consent map (`pluginName -> boolean`) for the Plugin Bridge |
 | `serverUrl` / `deviceToken` | empty | Legacy single-server client fields, auto-migrated into `~/.dsh/zen-remote-state.json` on first start |
 | `turnFoldDesktop` | off | Enable turn-process folding on desktop widths as well as mobile |
@@ -410,7 +423,7 @@ Legacy environment variables (outrank row settings): `LAN_GATE_PORT`, `LAN_GATE_
 In depth: [Public Access &amp; Relay Protocol](docs/remote-access.en.md) · [Interface Design](docs/interface.md) · [Plugin Bridge Guide](docs/plugin-bridge.md) · [Self-Hosted Gateway](gateway-server/README.md)
 
 <details>
-<summary>Expand state files, known limitations, iOS PWA notes &amp; adapted third-party plugins</summary>
+<summary>Expand state files, known limitations &amp; adapted third-party plugins</summary>
 
 **Data &amp; state files**
 - The plugin reports nothing to any third party. Pairing state lives in `~/.dsh/lan-gate-state.json`; the unified state file `~/.dsh/zen-remote-state.json` (`0600`) stores local `serverId`, `sessions` share table, `servers` list, and peer state (`peerIdentity`, `peerNetwork`, `pinnedPeers`); managed Cloudflare tokens live in `0600` files under `~/.dsh/zen-remote-ingress/`.
@@ -420,10 +433,6 @@ In depth: [Public Access &amp; Relay Protocol](docs/remote-access.en.md) · [Int
 - Switching between different servers or recreating a workspace with the same ID requires reloading the client page once.
 - "Export session" and server-local OS dialogs ("Reveal in Finder" / "Open in app") are hidden in remote sessions.
 - DSH's own Settings RPCs are loopback-only by upstream design, so plugin settings must be edited on the machine running DSH rather than through a remote browser.
-
-**iOS standalone PWA notes**
-- **iOS 26.x viewport shrinkage**: home-screen PWAs may lose a status-bar height at the bottom (an iOS WebKit bug); three mitigation layers are built in, and restarting the PWA restores full height.
-- **iOS 26+ top progressive blur**: opening from the home screen may show a system `WKScrollPocket` blur across the top ~95px; entering any session and navigating back to the list clears it.
 
 **Third-party plugins with mobile &amp; bridge adaptations**
 
@@ -476,34 +485,20 @@ Portions of this plugin's interface layer derive from [mexiaosqwq/dsh-web-mobile
 ## Q&A
 
 **How is dsh-zen-remote different from Tailscale/ZeroTier?**
-Both connect machines across private networks, but `dsh-zen-remote` operates at the DSH session layer: it provides live session sharing, a phone PWA, and lock-screen push notifications — not just IP connectivity. The relay gateway is self-hostable (Docker or Node.js, MIT), with `zr-net://` invite links and optional manual device approval.
+Both connect machines across private networks, but `dsh-zen-remote` operates at the DSH session layer: it provides live session sharing, a phone PWA, and lock-screen push notifications — not just IP connectivity. You can use the official gateway service ([zen-remote.com](https://zen-remote.com/en)) or self-host the open-source relay gateway (Docker or Node.js, MIT) with `zr-net://` invite links and optional manual device approval.
 
 **How is it different from SSH-based remote tools?**
 SSH gives you a channel to a shell. `dsh-zen-remote` shares the DSH session itself — including phone PWA control, lock-screen push, and multi-device mesh. Think "remote control for an AI coding session," not "remote terminal."
 
 **Do I need a public IP or port forwarding?**
-Not on your machines. Peers connect via LAN direct or UDP hole-punching first, falling back to end-to-end encrypted relaying. Standalone `host` mode also works without a public IP over LAN or Cloudflare Tunnel.
+Not on your machines. Peers connect via LAN direct or UDP hole-punching first, falling back to an end-to-end encrypted relay where the gateway sees only a 28-byte routing header and ciphertext (no decryption keys). With the official gateway service, your phone PWA also needs no public IP or reverse proxy; standalone `host` mode works without a public IP over LAN or Cloudflare Tunnel as well.
 
 **Is it free?**
-The plugin and self-hosted gateway are MIT-licensed open source.
+The plugin and self-hosted `gateway-server` are MIT-licensed open source. If you prefer not to run your own gateway server, an optional official gateway service is also available at [zen-remote.com](https://zen-remote.com/en).
 
 ## Community
 
 This project is published on [Linux.do](https://linux.do) — discover us there and join the discussion.
-
-## Q&A
-
-**How is dsh-zen-remote different from Tailscale/ZeroTier?**
-Both connect machines across private networks, but `dsh-zen-remote` operates at the DSH session layer: it provides live session sharing, a phone PWA, and lock-screen push notifications — not just IP connectivity. The relay gateway is self-hostable (Docker or Node.js, MIT), with `zr-net://` invite links and optional manual device approval.
-
-**How is it different from SSH-based remote tools?**
-SSH gives you a channel to a shell. `dsh-zen-remote` shares the DSH session itself — including phone PWA control, lock-screen push, and multi-device mesh. Think "remote control for an AI coding session," not "remote terminal."
-
-**Do I need a public IP or port forwarding?**
-Not on your machines. Peers connect via LAN direct or UDP hole-punching first, falling back to an end-to-end encrypted relay where the gateway sees only a 28-byte routing header and ciphertext (no decryption keys). Standalone `host` mode also works without a public IP over LAN or Cloudflare Tunnel.
-
-**Is it free?**
-The plugin and self-hosted gateway are MIT-licensed open source.
 
 ## License
 
