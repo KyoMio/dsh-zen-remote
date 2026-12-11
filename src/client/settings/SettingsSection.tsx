@@ -1735,11 +1735,6 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                 <span className="zr-settings-head-title">
                   {t('wizard.peer.pwaHostedReady', { url: hostedPresentation.readyUrl })}
                 </span>
-                {hostedPresentation.readyMode === 'gateway-tls' && (
-                  <span className="zr-settings-badge" data-live="true" data-zen-remote="pwa-gateway-tls-badge">
-                    {t('wizard.peer.pwaGatewayTlsBadge')}
-                  </span>
-                )}
               </div>
               <div className="zr-settings-device-actions">
                 <Button

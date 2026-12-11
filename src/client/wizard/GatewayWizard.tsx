@@ -2534,11 +2534,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                     <span className="zr-wizard-lightName">
                       {t('wizard.peer.pwaHostedReady', { url: hostedPresentation.readyUrl })}
                     </span>
-                    {hostedPresentation.readyMode === 'gateway-tls' ? (
-                      <span className="zr-wizard-deviceBadge" data-zen-remote="pwa-gateway-tls-badge">
-                        {t('wizard.peer.pwaGatewayTlsBadge')}
-                      </span>
-                    ) : null}
                     <button
                       type="button"
                       className="zr-wizard-linkBtn"

@@ -407,9 +407,6 @@ export function DeviceDetail(props: DeviceDetailProps) {
                 <div>
                   <div className="pwa-inline-row">
                     <code className="mono">{member.pwaUrl}</code>
-                    <span className={member.pwaSubdomain ? 'badge ok' : 'badge muted'}>
-                      {member.pwaSubdomain ? t('devices.pwaBadgeCustom') : t('devices.pwaBadgeAuto')}
-                    </span>
                     <button
                       type="button"
                       className="btn ghost"

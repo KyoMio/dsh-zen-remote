@@ -683,4 +683,13 @@ test('peer mode UI hides local Host phone-channel config and avoids box-in-box n
   assert.ok(settingsSrc.includes('className="zr-settings-ticket" data-zen-remote="settings-hosted-ticket"'))
   assert.ok(!settingsSrc.includes("wizard.peer.pwaLocalClosed"))
   assert.ok(settingsCss.includes('.zr-settings-ticket'))
+
+  assert.ok(!wizardSrc.includes('pwa-gateway-tls-badge'))
+  assert.ok(!settingsSrc.includes('pwa-gateway-tls-badge'))
+  assert.ok(!wizardSrc.includes('wizard.peer.pwaGatewayTlsBadge'))
+  assert.ok(!settingsSrc.includes('wizard.peer.pwaGatewayTlsBadge'))
+  const localesSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'client', 'locales.ts'), 'utf8')
+  assert.ok(!localesSrc.includes('网关终结'))
+  assert.ok(!localesSrc.includes('Gateway-terminated'))
+  assert.ok(!localesSrc.includes('多 SAN'))
 })
