@@ -339,6 +339,13 @@ async function handlePatchSettings(ctx: RouteContext): Promise<void> {
     extPatch.pwaAllowUserSubdomain = body['pwaAllowUserSubdomain'];
   }
   if (body['pwaBaseDomain'] !== undefined) {
+    if (ctx.tls?.getRuntimeFlags().tlsEnabled === true) {
+      throw new ApiError(
+        400,
+        'PWA_BASE_DOMAIN_TLS_LOCKED',
+        'pwaBaseDomain is derived from the active TLS certificate and cannot be edited manually in native TLS mode',
+      );
+    }
     if (body['pwaBaseDomain'] === null || body['pwaBaseDomain'] === '') {
       extPatch.pwaBaseDomain = null;
     } else if (typeof body['pwaBaseDomain'] === 'string') {

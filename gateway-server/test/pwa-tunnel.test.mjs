@@ -372,7 +372,7 @@ describe('PWA Tunnel Domain & State Machine', () => {
     assert.equal(missingWildcard.reason, 'cert_missing_wildcard');
     assert.equal(missingWildcard.consoleCoveredByCert, true);
 
-    const mismatchWildcard = evaluatePwaTunnelState({
+    const nativeWithStaleBase = evaluatePwaTunnelState({
       pwaTunnelEnabled: true,
       pwaBaseDomain: 'other.example.com',
       pwaAllowUserSubdomain: true,
@@ -382,8 +382,9 @@ describe('PWA Tunnel Domain & State Machine', () => {
       tlsEnabled: true,
       certSan: ['zr.example.com', '*.zr.example.com'],
     });
-    assert.equal(mismatchWildcard.status, 'misconfigured');
-    assert.equal(mismatchWildcard.reason, 'cert_wildcard_mismatch');
+    assert.equal(nativeWithStaleBase.status, 'ready');
+    assert.equal(nativeWithStaleBase.reason, 'ok');
+    assert.equal(nativeWithStaleBase.baseDomain, 'zr.example.com');
 
     const readyNative = evaluatePwaTunnelState({
       pwaTunnelEnabled: true,
@@ -1264,6 +1265,79 @@ describe('Full Gateway Wildcard PWA Tunnel End-to-End', () => {
       const rt2 = await apiJson(base, 'GET', '/api/v1/admin/runtime', { cookie });
       assert.equal(rt2.json.data.pwaTunnel.externalVerified, false);
       assert.equal(rt2.json.data.pwaTunnel.externalVerifiedAt, null);
+    } finally {
+      await new Promise((resolve) => server.close(() => resolve()));
+      await store.close();
+    }
+  });
+
+  test('PATCH /api/v1/admin/settings rejects manual pwaBaseDomain edits when native TLS is enabled', async () => {
+    const store = new SqliteStore({
+      seed: { allowSignup: false, maxNetworksPerUser: 3, defaultMaxPeers: 8, relayRateKbps: 1024 },
+    });
+    const admin = await store.createUser({
+      email: 'admin@local',
+      passwordHash: await hashPassword('StrongAdminPassword#2026'),
+      role: 'admin',
+    });
+    assert.ok(admin.id);
+    const fakeTls = {
+      getRuntimeFlags: () => ({
+        tlsEnabled: true,
+        activeCertExpired: false,
+        activeCertExpiringSoon: false,
+        reloadFailed: false,
+      }),
+      getStatus: async () => ({
+        enabled: true,
+        running: true,
+        certFile: 'fullchain.pem',
+        keyFile: 'privkey.pem',
+        certExists: true,
+        keyExists: true,
+        writable: true,
+        source: 'managed',
+        subject: 'CN=zr.example.com',
+        san: ['zr.example.com', '*.zr.example.com'],
+        notBefore: null,
+        notAfter: null,
+        fingerprintSha256: null,
+        expired: false,
+        expiringSoon: false,
+        reloadError: null,
+        certSource: 'file',
+        suggestedHttpsUrl: null,
+      }),
+      putCertificate: async () => { throw new Error('unused'); },
+      updateSettings: async () => { throw new Error('unused'); },
+      reload: async () => { throw new Error('unused'); },
+    };
+    const server = createGatewayApiServer({
+      store,
+      masterKey: deriveMasterKeyFromSecret('tls-locked-base-secret'),
+      publicUrl: 'https://zr.example.com:19393',
+      tls: fakeTls,
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+      const loginRes = await apiJson(base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'admin@local', password: 'StrongAdminPassword#2026' },
+      });
+      const cookie = loginRes.cookie;
+      const blocked = await apiJson(base, 'PATCH', '/api/v1/admin/settings', {
+        cookie,
+        body: { pwaBaseDomain: 'other.example.com' },
+      });
+      assert.equal(blocked.status, 400);
+      assert.equal(blocked.json.error.code, 'PWA_BASE_DOMAIN_TLS_LOCKED');
+
+      const allowed = await apiJson(base, 'PATCH', '/api/v1/admin/settings', {
+        cookie,
+        body: { pwaAllowUserSubdomain: false },
+      });
+      assert.equal(allowed.status, 200);
+      assert.equal(allowed.json.data.pwaAllowUserSubdomain, false);
     } finally {
       await new Promise((resolve) => server.close(() => resolve()));
       await store.close();

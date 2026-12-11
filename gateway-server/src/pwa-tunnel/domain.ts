@@ -303,7 +303,7 @@ export function evaluatePwaTunnelState(input: EvaluatePwaTunnelInput): PwaTunnel
       ? consoleHost !== null && sanCoversHost(input.certSan, consoleHost)
       : null;
 
-  const effectiveBaseCandidate = configuredBase ?? (tlsMode === 'native' ? suggestedBaseDomain : null);
+  const effectiveBaseCandidate = tlsMode === 'native' ? suggestedBaseDomain : configuredBase;
   const externalVerified =
     tlsMode === 'external' &&
     configuredBase !== null &&

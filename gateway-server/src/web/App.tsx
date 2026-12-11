@@ -126,6 +126,8 @@ function authErrorToKey(err: unknown): LocaleKey {
       return 'error.userSubdomainDisabled';
     case 'PWA_BASE_DOMAIN_REQUIRED':
       return 'error.pwaBaseDomainRequired';
+    case 'PWA_BASE_DOMAIN_TLS_LOCKED':
+      return 'error.pwaBaseDomainTlsLocked';
     case 'NETWORK_ERROR':
     case 'NO_TRANSPORT':
       return 'error.network';

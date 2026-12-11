@@ -1471,11 +1471,15 @@ export function PwaTunnelSection(props: {
   const badge = pwaStatusBadgeInfo(diag, t);
   const reasonHintKey = pwaReasonHintKey(diag);
   const tlsMode = diag?.tlsMode ?? (tls?.enabled ? 'native' : 'external');
+  const isNativeTls = tlsMode === 'native';
   const detectedWildcards = diag?.detectedWildcardBases ?? [];
   const tutorialUrl =
     diag?.tutorialUrl ??
     (readLocale() === 'en' ? 'https://zen-remote.com/en/docs/gateway' : 'https://zen-remote.com/docs/gateway');
   const trimmedDraft = baseDomainDraft.trim().toLowerCase().replace(/^\*\./, '');
+  const displayedBaseDomain = isNativeTls
+    ? (diag?.baseDomain ?? diag?.suggestedBaseDomain ?? '')
+    : baseDomainDraft;
 
   const handleSave = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();
@@ -1486,7 +1490,7 @@ export function PwaTunnelSection(props: {
     try {
       const updated = await client.updateAdminSettings({
         pwaTunnelEnabled: enabledDraft,
-        pwaBaseDomain: trimmedDraft === '' ? null : trimmedDraft,
+        ...(isNativeTls ? {} : { pwaBaseDomain: trimmedDraft === '' ? null : trimmedDraft }),
         pwaAllowUserSubdomain: allowUserDraft,
       });
       onSettingsChanged(updated);
@@ -1504,7 +1508,7 @@ export function PwaTunnelSection(props: {
     setVerifying(true);
     setVerifyFeedback(null);
     try {
-      const target = trimmedDraft !== '' ? trimmedDraft : undefined;
+      const target = !isNativeTls && trimmedDraft !== '' ? trimmedDraft : undefined;
       const result = await client.verifyAdminPwaTunnel(target);
       if (result.verified) {
         setVerifyFeedback({
@@ -1637,15 +1641,18 @@ export function PwaTunnelSection(props: {
                 type="text"
                 autoCapitalize="none"
                 autoCorrect="off"
-                placeholder={t('admin.pwaBaseDomainPlaceholder')}
-                value={baseDomainDraft}
+                disabled={isNativeTls}
+                readOnly={isNativeTls}
+                placeholder={isNativeTls ? t('admin.pwaBaseDomainPlaceholderNative') : t('admin.pwaBaseDomainPlaceholder')}
+                value={displayedBaseDomain}
                 onChange={(e) => {
+                  if (isNativeTls) return;
                   setBaseDomainDraft(e.target.value);
                   setSaved(false);
                   setSaveErrorKey(null);
                 }}
               />
-              {diag?.suggestedBaseDomain && diag.suggestedBaseDomain !== trimmedDraft && (
+              {!isNativeTls && diag?.suggestedBaseDomain && diag.suggestedBaseDomain !== trimmedDraft && (
                 <button
                   type="button"
                   className="btn ghost"
@@ -1660,7 +1667,7 @@ export function PwaTunnelSection(props: {
               )}
             </div>
             <p className="field-hint">
-              {tlsMode === 'native' ? t('admin.pwaBaseDomainHintNative') : t('admin.pwaBaseDomainHintExternal')}
+              {isNativeTls ? t('admin.pwaBaseDomainHintNative') : t('admin.pwaBaseDomainHintExternal')}
             </p>
           </div>
 
@@ -1700,7 +1707,7 @@ export function PwaTunnelSection(props: {
             <button
               type="button"
               className="btn"
-              disabled={verifying || (trimmedDraft === '' && !diag?.baseDomain)}
+              disabled={verifying || (isNativeTls ? !diag?.baseDomain : trimmedDraft === '' && !diag?.baseDomain)}
               onClick={() => {
                 void handleVerify();
               }}

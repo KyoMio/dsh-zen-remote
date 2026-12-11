@@ -657,3 +657,30 @@ test('Plugin self-hosted gateway-tls pipeline: ZRH1P HTTP/WS proxy, security bou
     fs.rmSync(tempDir, { recursive: true, force: true })
   }
 })
+
+test('peer mode UI hides local Host phone-channel config and avoids box-in-box nesting in GatewayWizard', () => {
+  const wizardSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'client', 'wizard', 'GatewayWizard.tsx'), 'utf8')
+  const wizardCss = fs.readFileSync(path.join(__dirname, '..', 'src', 'client', 'wizard', 'wizard-css.ts'), 'utf8')
+  const settingsSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'client', 'settings', 'SettingsSection.tsx'), 'utf8')
+  const settingsCss = fs.readFileSync(path.join(__dirname, '..', 'src', 'client', 'settings', 'settings-css.ts'), 'utf8')
+
+  const phoneStart = wizardSrc.indexOf('data-zen-remote="wizard-phone"')
+  assert.ok(phoneStart > 0)
+  const phoneEnd = wizardSrc.indexOf('<div className="zr-wizard-overviewGrid">', phoneStart)
+  assert.ok(phoneEnd > phoneStart)
+  const phoneSlice = wizardSrc.slice(phoneStart, phoneEnd)
+  assert.ok(!phoneSlice.includes('wizard.peer.configurePhoneAccess'), 'peer wizard phone section must not offer Host ingress config')
+  assert.ok(!phoneSlice.includes('wizard.peer.pwaConfigSelfHosted'), 'peer wizard phone section must not offer self-hosted Host ingress switch')
+  assert.ok(!phoneSlice.includes('wizard.peer.pwaLocalClosed'), 'peer wizard phone section must not show local Host closed notice')
+  assert.ok(phoneSlice.includes('className="zr-wizard-guidance"'), 'guidance block uses flat layout')
+  assert.ok(phoneSlice.includes('wizard.peer.pwaAwaitingGateway'))
+
+  const inlineCardRule = wizardCss.slice(wizardCss.indexOf('.zr-wizard-inlineCard'), wizardCss.indexOf('.zr-wizard-switchRow'))
+  assert.ok(!inlineCardRule.includes('border:'), 'zr-wizard-inlineCard must stay borderless to prevent box-in-box')
+
+  assert.ok(settingsSrc.includes('{!peerRole && (\n                <>\n                  <h3 className="zr-settings-card-title">{t(\'settings.gatewayTitle\')}</h3>'))
+  assert.ok(settingsSrc.includes('{!peerRole && (\n            <>\n              <h3 className="zr-settings-card-title">{t(\'settings.pairingTitle\')}</h3>'))
+  assert.ok(settingsSrc.includes('className="zr-settings-ticket" data-zen-remote="settings-hosted-ticket"'))
+  assert.ok(!settingsSrc.includes("wizard.peer.pwaLocalClosed"))
+  assert.ok(settingsCss.includes('.zr-settings-ticket'))
+})

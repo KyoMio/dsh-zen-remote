@@ -567,7 +567,8 @@ export const ZH = {
   'admin.pwaAllowUserSubdomainLabel': '允许网络拥有者自定义设备子域名',
   'admin.pwaBaseDomainLabel': '泛域名基础域',
   'admin.pwaBaseDomainPlaceholder': '如 zr.example.com 或 example.com',
-  'admin.pwaBaseDomainHintNative': '留空时自动选用当前证书中的第一个泛域名基础域（推荐填写网关主域名，证书同时包含主域与 *.主域）',
+  'admin.pwaBaseDomainPlaceholderNative': '由当前生效证书的 *.泛域名 SAN 自动推导',
+  'admin.pwaBaseDomainHintNative': '网关原生 TLS 模式下由当前证书的 *.泛域名 SAN 自动推导并锁定，不可手动修改；如需更换请替换 TLS 证书',
   'admin.pwaBaseDomainHintExternal': '填写已解析 *.该域名 到本网关并在外置反向代理绑定泛域名证书的基础域',
   'admin.pwaSuggestedApply': '一键填入：{domain}',
   'admin.pwaDetectedWildcardsLabel': '证书识别到的泛域名',
@@ -607,6 +608,7 @@ export const ZH = {
   'error.duplicatePwaSubdomain': '该子域名已被其他设备使用，请换一个',
   'error.userSubdomainDisabled': '管理员已禁用自定义设备子域名',
   'error.pwaBaseDomainRequired': '请先填写并保存泛域名基础域后再执行自检',
+  'error.pwaBaseDomainTlsLocked': '网关原生 TLS 模式下泛域名基础域由证书自动推导锁定，不支持手动修改',
 } as const;
 
 export const EN: Record<LocaleKey, string> = {
@@ -1153,7 +1155,8 @@ export const EN: Record<LocaleKey, string> = {
   'admin.pwaAllowUserSubdomainLabel': 'Allow network owners to customize device subdomains',
   'admin.pwaBaseDomainLabel': 'Wildcard base domain',
   'admin.pwaBaseDomainPlaceholder': 'e.g. zr.example.com or example.com',
-  'admin.pwaBaseDomainHintNative': 'Leave blank to use the first wildcard base from the active TLS certificate (recommended: main domain with both main and *.main SANs)',
+  'admin.pwaBaseDomainPlaceholderNative': 'Auto-derived from active TLS certificate *.wildcard SAN',
+  'admin.pwaBaseDomainHintNative': 'Auto-derived and locked from the active certificate *.wildcard SAN in native TLS mode; replace the TLS certificate to change it',
   'admin.pwaBaseDomainHintExternal': 'Enter the base domain whose *.base wildcard DNS and HTTPS reverse proxy point to this gateway',
   'admin.pwaSuggestedApply': 'Use suggested: {domain}',
   'admin.pwaDetectedWildcardsLabel': 'Detected certificate wildcards',
@@ -1193,6 +1196,7 @@ export const EN: Record<LocaleKey, string> = {
   'error.duplicatePwaSubdomain': 'This subdomain is already used by another device',
   'error.userSubdomainDisabled': 'Custom device subdomains are disabled by the administrator',
   'error.pwaBaseDomainRequired': 'Save a wildcard base domain before running verification',
+  'error.pwaBaseDomainTlsLocked': 'Wildcard base domain is locked to the active certificate in native TLS mode',
 };
 
 export const LOCALES: Record<Locale, Record<LocaleKey, string>> = { zh: ZH, en: EN };

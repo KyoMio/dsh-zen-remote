@@ -1266,14 +1266,18 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
 
           {!clientRole && (
             <>
-              <h3 className="zr-settings-card-title">{t('settings.gatewayTitle')}</h3>
-              {text(form.host, 'host', t('settings.fieldHost'), t('settings.fieldHostHint'), '', false, t('settings.fieldHostNote'))}
-              {text(form.port, 'port', t('settings.fieldPort'), t('settings.fieldPortHint'), t('settings.invalidPort'), true)}
-              {text(form.trustedProxies, 'trustedProxies', t('settings.fieldTrustedProxies'), t('settings.fieldTrustedProxiesHint'), '')}
-              {text(form.rateLimit, 'rateLimit', t('settings.fieldRateLimit'), t('settings.fieldRateLimitHint'), t('settings.invalidPositiveInt'), true)}
-              {text(form.vapidSubject, 'vapidSubject', t('settings.fieldVapidSubject'), t('settings.fieldVapidSubjectHint'), '')}
+              {!peerRole && (
+                <>
+                  <h3 className="zr-settings-card-title">{t('settings.gatewayTitle')}</h3>
+                  {text(form.host, 'host', t('settings.fieldHost'), t('settings.fieldHostHint'), '', false, t('settings.fieldHostNote'))}
+                  {text(form.port, 'port', t('settings.fieldPort'), t('settings.fieldPortHint'), t('settings.invalidPort'), true)}
+                  {text(form.trustedProxies, 'trustedProxies', t('settings.fieldTrustedProxies'), t('settings.fieldTrustedProxiesHint'), '')}
+                  {text(form.rateLimit, 'rateLimit', t('settings.fieldRateLimit'), t('settings.fieldRateLimitHint'), t('settings.invalidPositiveInt'), true)}
+                </>
+              )}
 
               <h3 className="zr-settings-card-title">{t('settings.pushTitle')}</h3>
+              {text(form.vapidSubject, 'vapidSubject', t('settings.fieldVapidSubject'), t('settings.fieldVapidSubjectHint'), '')}
               {bool(form.pushEnabled, 'pushEnabled', t('settings.fieldPushEnabled'), t('settings.fieldPushEnabledHint'))}
               {bool(form.pushSessionName, 'pushSessionName', t('settings.fieldPushSessionName'), t('settings.fieldPushSessionNameHint'), pushOff)}
               {bool(form.pushSummary, 'pushSummary', t('settings.fieldPushSummary'), t('settings.fieldPushSummaryHint'), pushOff)}
@@ -1786,7 +1790,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                 </Button>
               </div>
               {hostedTicketBox !== null && hostedTicketBox.expiresAt > now && (
-                <div className="zr-settings-version-pill" data-zen-remote="settings-hosted-ticket" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 8 }}>
+                <div className="zr-settings-ticket" data-zen-remote="settings-hosted-ticket">
                   <span className="zr-settings-head-title">{t('wizard.peer.pwaTicketTitle')}</span>
                   {hostedTicketBox.qrDataUrl !== null && (
                     <img
@@ -1841,17 +1845,19 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                   </div>
                 </div>
               )}
-              <p className="zr-settings-status-line" data-down={data !== undefined && !data.gatewayReachable && !data.gatewayAbnormal && !peerRole ? 'true' : undefined}>
-                {data === undefined
-                  ? ''
-                  : data.gatewayAbnormal
-                    ? t('settings.gatewayAbnormal', { code: data.gatewayStatus })
-                    : data.gatewayReachable
-                      ? t('settings.gatewayRunning', { port: data.gatewayPort ?? '?', target: data.gatewayTarget ?? '?' })
-                      : peerRole
-                        ? t('wizard.peer.pwaLocalClosed')
+              {!peerRole ? (
+                <p className="zr-settings-status-line" data-down={data !== undefined && !data.gatewayReachable && !data.gatewayAbnormal ? 'true' : undefined}>
+                  {data === undefined
+                    ? ''
+                    : data.gatewayAbnormal
+                      ? t('settings.gatewayAbnormal', { code: data.gatewayStatus })
+                      : data.gatewayReachable
+                        ? t('settings.gatewayRunning', { port: data.gatewayPort ?? '?', target: data.gatewayTarget ?? '?' })
                         : t('settings.gatewayDown')}
-              </p>
+                </p>
+              ) : hostedPresentation.guidanceReasonKey === null ? (
+                <p className="zr-settings-hint">{t('wizard.peer.pwaAwaitingGateway')}</p>
+              ) : null}
             </>
           )}
 
@@ -1885,40 +1891,44 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
             </div>
           )}
 
-          <h3 className="zr-settings-card-title">{t('settings.pairingTitle')}</h3>
-          <div className="zr-settings-role-cards">
-            {PAIR_ROLES.map((role) => (
-              <label className="zr-settings-role-card" key={role} data-active={pairRole === role ? 'true' : undefined}>
-                <span className="zr-settings-role-card-title">
-                  <input
-                    type="radio"
-                    name="zr-settings-pair-role"
-                    checked={pairRole === role}
-                    onChange={() => { setPairRole(role) }}
-                  />
-                  {role === 'web' ? t('settings.deviceRoleWeb') : t('settings.deviceRoleDesktop')}
-                </span>
-                <span className="zr-settings-hint">
-                  {role === 'web' ? t('settings.pairingWebGuide') : t('settings.pairingDesktopGuide')}
-                </span>
-              </label>
-            ))}
-          </div>
-          <div className="zr-settings-row" style={{ paddingBottom: 12 }}>
-            <Button variant="outline" size="sm" disabled={!localOps || pairBusy} onClick={() => { void runPair() }}>
-              {pairBusy ? t('settings.pairingGenerating') : t('settings.pairingGenerate')}
-            </Button>
-            {pairFailed && <span className="zr-settings-hint" data-invalid="true">{t('settings.pairingFail')}</span>}
-          </div>
-          {shownPairing !== null && (
-            <div className="zr-settings-field">
-              <div className="zr-settings-head">
-                <span className="zr-settings-head-title">{t('settings.pairingCodeLabel')}</span>
-                <span className="zr-settings-badge">{shownPairing.role === 'web' ? t('settings.deviceRoleWeb') : t('settings.deviceRoleDesktop')}</span>
-                <span className="zr-settings-badge" data-warn="true">{t('settings.pairingRemaining', { count: shownPairing.remainingSeconds })}</span>
+          {!peerRole && (
+            <>
+              <h3 className="zr-settings-card-title">{t('settings.pairingTitle')}</h3>
+              <div className="zr-settings-role-cards">
+                {PAIR_ROLES.map((role) => (
+                  <label className="zr-settings-role-card" key={role} data-active={pairRole === role ? 'true' : undefined}>
+                    <span className="zr-settings-role-card-title">
+                      <input
+                        type="radio"
+                        name="zr-settings-pair-role"
+                        checked={pairRole === role}
+                        onChange={() => { setPairRole(role) }}
+                      />
+                      {role === 'web' ? t('settings.deviceRoleWeb') : t('settings.deviceRoleDesktop')}
+                    </span>
+                    <span className="zr-settings-hint">
+                      {role === 'web' ? t('settings.pairingWebGuide') : t('settings.pairingDesktopGuide')}
+                    </span>
+                  </label>
+                ))}
               </div>
-              <p className="zr-settings-pair-code">{shownPairing.code}</p>
-            </div>
+              <div className="zr-settings-row" style={{ paddingBottom: 12 }}>
+                <Button variant="outline" size="sm" disabled={!localOps || pairBusy} onClick={() => { void runPair() }}>
+                  {pairBusy ? t('settings.pairingGenerating') : t('settings.pairingGenerate')}
+                </Button>
+                {pairFailed && <span className="zr-settings-hint" data-invalid="true">{t('settings.pairingFail')}</span>}
+              </div>
+              {shownPairing !== null && (
+                <div className="zr-settings-field">
+                  <div className="zr-settings-head">
+                    <span className="zr-settings-head-title">{t('settings.pairingCodeLabel')}</span>
+                    <span className="zr-settings-badge">{shownPairing.role === 'web' ? t('settings.deviceRoleWeb') : t('settings.deviceRoleDesktop')}</span>
+                    <span className="zr-settings-badge" data-warn="true">{t('settings.pairingRemaining', { count: shownPairing.remainingSeconds })}</span>
+                  </div>
+                  <p className="zr-settings-pair-code">{shownPairing.code}</p>
+                </div>
+              )}
+            </>
           )}
 
           <h3 className="zr-settings-card-title">{t('settings.devicesTitle')}</h3>

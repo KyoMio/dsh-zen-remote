@@ -2588,14 +2588,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                     >
                       {t('wizard.peer.managePairedDevices')}
                     </button>
-                    <button
-                      type="button"
-                      className="zr-wizard-linkBtn"
-                      disabled={disabled}
-                      onClick={() => openWizardAt('configure', { role: 'host', keepPeerRole: true })}
-                    >
-                      {t('wizard.peer.pwaConfigSelfHosted')}
-                    </button>
                   </div>
                   {hostedWebPair !== null && hostedWebPair.expiresAt > now ? (
                     <div className="zr-wizard-inlineCard" data-zen-remote="wizard-hosted-pair-code">
@@ -2629,7 +2621,22 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
               ) : (
                 <>
                   {hostedPresentation.guidanceReasonKey !== null ? (
-                    <div className="zr-wizard-inlineCard" data-zen-remote="pwa-hosted-guidance">
+                    <div className="zr-wizard-guidance" data-zen-remote="pwa-hosted-guidance">
+                      <div className="zr-wizard-serviceInfo">
+                        <span
+                          className="zr-wizard-dot"
+                          data-state={hostedPresentation.guidance?.status === 'misconfigured' ? 'fail' : 'pending'}
+                        />
+                        <span className="zr-wizard-lightName">
+                          {t(
+                            hostedPresentation.guidance?.status === 'misconfigured'
+                              ? 'wizard.peer.pwaMisconfiguredTitle'
+                              : hostedPresentation.guidance?.status === 'disabled'
+                                ? 'wizard.peer.pwaDisabledTitle'
+                                : 'wizard.peer.pwaNotConfiguredTitle',
+                          )}
+                        </span>
+                      </div>
                       <p className="zr-wizard-hint" style={{ margin: 0 }}>{t(hostedPresentation.guidanceReasonKey)}</p>
                       <div className="zr-wizard-row">
                         <a
@@ -2650,61 +2657,44 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             {t('wizard.peer.pwaOpenGatewayConsole')}
                           </a>
                         ) : null}
+                        {allDevices.length > 0 ? (
+                          <button
+                            type="button"
+                            className="zr-wizard-btn"
+                            onClick={() => {
+                              setDeviceError(false)
+                              setRenamingDevice(null)
+                              setDevicesModalOpen(true)
+                            }}
+                          >
+                            {t('wizard.peer.managePairedDevices')}
+                          </button>
+                        ) : null}
                       </div>
                     </div>
-                  ) : null}
-                  <div className="zr-wizard-serviceInfo">
-                    <span
-                      className="zr-wizard-dot"
-                      data-state={gatewayReachable ? 'pass' : (wizardStatus?.mode === 'off' || wizardStatus?.mode === undefined) ? 'pending' : 'fail'}
-                    />
-                    <span className="zr-wizard-lightName">
-                      {gatewayReachable
-                        ? t('wizard.overview.gatewayReady', { port: String(upstreamPortOf(wizardStatus)) })
-                        : (wizardStatus?.mode === 'off' || wizardStatus?.mode === undefined)
-                          ? t('wizard.peer.pwaLocalClosed')
-                          : t('wizard.overview.gatewayDown')}
-                    </span>
-                    {gatewayReachable ? (
-                      <span className="zr-wizard-hint">{pathName(path)}{resolvedHostEndpoint !== '' ? ` · ${resolvedHostEndpoint}` : ''}</span>
-                    ) : null}
-                  </div>
-                  <p className="zr-wizard-hint">
-                    {allDevices.length > 0
-                      ? t('wizard.overview.devicesSummary', { web: String(webDeviceCount), desktop: String(desktopDevices.length) })
-                      : t('wizard.overview.devicesNone')}
-                  </p>
-                  <div className="zr-wizard-row">
-                    {gatewayReachable ? (
-                      <button
-                        type="button"
-                        className="zr-wizard-btn zr-wizard-btnPrimary"
-                        disabled={disabled}
-                        onClick={() => openWizardAt('verify', { role: 'host', target: 'web', keepPeerRole: true })}
-                      >
-                        {t('wizard.peer.pairPhone')}
-                      </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      className={`zr-wizard-btn${!gatewayReachable ? ' zr-wizard-btnPrimary' : ''}`}
-                      disabled={disabled}
-                      onClick={() => openWizardAt('configure', { role: 'host', keepPeerRole: true })}
-                    >
-                      {t('wizard.peer.configurePhoneAccess')}
-                    </button>
-                    <button
-                      type="button"
-                      className="zr-wizard-btn"
-                      onClick={() => {
-                        setDeviceError(false)
-                        setRenamingDevice(null)
-                        setDevicesModalOpen(true)
-                      }}
-                    >
-                      {t('wizard.peer.managePairedDevices')}
-                    </button>
-                  </div>
+                  ) : (
+                    <>
+                      <div className="zr-wizard-serviceInfo">
+                        <span className="zr-wizard-dot" data-state="pending" />
+                        <span className="zr-wizard-lightName">{t('wizard.peer.pwaAwaitingGateway')}</span>
+                      </div>
+                      {allDevices.length > 0 ? (
+                        <div className="zr-wizard-row">
+                          <button
+                            type="button"
+                            className="zr-wizard-btn"
+                            onClick={() => {
+                              setDeviceError(false)
+                              setRenamingDevice(null)
+                              setDevicesModalOpen(true)
+                            }}
+                          >
+                            {t('wizard.peer.managePairedDevices')}
+                          </button>
+                        </div>
+                      ) : null}
+                    </>
+                  )}
                 </>
               )}
             </div>

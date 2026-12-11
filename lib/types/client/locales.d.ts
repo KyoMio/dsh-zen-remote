@@ -781,6 +781,10 @@ export declare const zh: {
     readonly 'wizard.peer.pwaHostedReady': "手机托管访问已就绪 · {url}";
     readonly 'wizard.peer.pwaCopyUrl': "复制访问地址";
     readonly 'wizard.peer.pwaLocalClosed': "本地手机接入未开启（默认关闭）";
+    readonly 'wizard.peer.pwaAwaitingGateway': "加入网关网络后，手机将通过网关自动接入 PWA";
+    readonly 'wizard.peer.pwaNotConfiguredTitle': "泛域名手机接入待配置";
+    readonly 'wizard.peer.pwaMisconfiguredTitle': "泛域名手机接入配置需调整";
+    readonly 'wizard.peer.pwaDisabledTitle': "网关未开启手机 PWA 隧道";
     readonly 'wizard.peer.pwaDirectQr': "手机扫码直登";
     readonly 'wizard.peer.pwaPairCode': "生成配对码";
     readonly 'wizard.peer.pwaAutoApprove': "允许同账号控制台扫码直登";
