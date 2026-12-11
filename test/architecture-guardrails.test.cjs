@@ -1565,3 +1565,143 @@ test('⑫ CLI OAuth cancel isolation, edge-probe safety parity, setup flag forwa
     `CLI OAuth/UX 护栏失败（命中：${offenders[0] ?? ''}）。`,
   )
 })
+
+// ---------------------------------------------------------------------------
+// ⑬ PWA 界面去术语、Peer/Host 通道 UI 隔离、内置证书泛域只读锁定、
+//    DeviceDetail 6 栏网格与内置 PWA 能力可选装配边界（/correct 门禁）。
+// ---------------------------------------------------------------------------
+function scanPwaTunnelAndRoleDecouplingInvariants({
+  clientLocalesText,
+  wizardText,
+  settingsText,
+  adminLocalesText,
+  adminGatewayText,
+  adminRoutesText,
+  networksRoutesText,
+  deviceDetailText,
+  gatewayMainText,
+  gatewayServerText,
+}) {
+  const offenders = []
+
+  // (a) No internal TLS/SAN jargon or retired status badges in user-facing UI/copy
+  const jargonRe = /pwa-gateway-tls-badge|网关终结|Gateway-terminated|multi-SAN|多\s*SAN/
+  for (const [label, text] of [
+    ['src/client/locales.ts', clientLocalesText],
+    ['src/client/wizard/GatewayWizard.tsx', wizardText],
+    ['src/client/settings/SettingsSection.tsx', settingsText],
+    ['gateway-server/src/web/i18n/locales.ts', adminLocalesText],
+  ]) {
+    const m = jargonRe.exec(text)
+    if (m) {
+      offenders.push(`${label} 不得向普通用户暴露内部技术术语或已退场徽标（命中 "${m[0]}"），请改用直白文案`)
+    }
+  }
+
+  // (b) Peer/Host UI decoupling: Peer mode must not surface Host phone ingress setup or pairing sections
+  if (wizardText.includes('configurePhoneAccess') || wizardText.includes('pwaLocalClosed')) {
+    offenders.push('src/client/wizard/GatewayWizard.tsx 不得在 peer 角色下暴露 Host 本地手机接入配置（configurePhoneAccess / pwaLocalClosed）')
+  }
+  const hasGatewayTitleGate = /\{!peerRole\s*&&\s*\([\s\S]{0,160}settings\.gatewayTitle/.test(settingsText)
+  const hasPairingTitleGate = /\{!peerRole\s*&&\s*\([\s\S]{0,160}settings\.pairingTitle/.test(settingsText)
+  if (!hasGatewayTitleGate || !hasPairingTitleGate) {
+    offenders.push('src/client/settings/SettingsSection.tsx 必须用 !peerRole 隔离本地网关监听（settings.gatewayTitle）与设备配对（settings.pairingTitle）区块')
+  }
+
+  // (c) Native TLS base-domain single-source-of-truth lock
+  if (!adminRoutesText.includes('PWA_BASE_DOMAIN_TLS_LOCKED')) {
+    offenders.push('gateway-server/src/http/routes-admin.ts 必须在内置证书启用时拒绝手动修改 pwaBaseDomain（PWA_BASE_DOMAIN_TLS_LOCKED）')
+  }
+  const domainInputSliceIdx = adminGatewayText.indexOf('id="admin-pwa-base-domain"')
+  const domainInputSlice = domainInputSliceIdx === -1 ? '' : adminGatewayText.slice(domainInputSliceIdx, domainInputSliceIdx + 350)
+  if (!domainInputSlice.includes('disabled={isNativeTls}')) {
+    offenders.push('gateway-server/src/web/components/AdminGatewaySettings.tsx #admin-pwa-base-domain 必须在 isNativeTls 时置灰禁用（disabled={isNativeTls}）')
+  }
+
+  // (d) DeviceDetail 6-field meta-grid + standalone PwaMobileCard + opt-in builtInPwaTunnel seam
+  const metaGridMatch = /<dl className="meta-grid">([\s\S]*?)<\/dl>/.exec(deviceDetailText)
+  const metaItemCount = metaGridMatch ? (metaGridMatch[1].match(/className="meta-item"/g) ?? []).length : 0
+  if (metaItemCount !== 6) {
+    offenders.push(`gateway-server/src/web/components/DeviceDetail.tsx .meta-grid 必须保持 6 个字段（当前 ${metaItemCount}），手机访问卡片请保持独立渲染在 </dl> 下方`)
+  }
+  const metaCloseIdx = deviceDetailText.indexOf('</dl>')
+  const pwaCardIdx = deviceDetailText.indexOf('<PwaMobileCard')
+  if (metaCloseIdx === -1 || pwaCardIdx === -1 || pwaCardIdx < metaCloseIdx) {
+    offenders.push('gateway-server/src/web/components/DeviceDetail.tsx 必须在 </dl> 下方独立挂载 <PwaMobileCard>')
+  }
+
+  if (!gatewayMainText.includes('builtInPwaTunnel')) {
+    offenders.push('gateway-server/src/main.ts StartGatewayOptions 必须提供 builtInPwaTunnel 可选开关以支持下游按需关闭内置 PWA 隧道')
+  }
+  if (!/hasPwaTunnel\s*\?\s*buildPwaTunnelRoutes\(\)\s*:\s*\[\]/.test(gatewayServerText)) {
+    offenders.push('gateway-server/src/server.ts 必须按 options.pwaTunnel !== undefined 条件挂载 buildPwaTunnelRoutes()')
+  }
+  if (!/ctx\.pwaTunnel\s*!==\s*undefined\s*\?\s*await computePwaTunnelState/.test(adminRoutesText)) {
+    offenders.push('gateway-server/src/http/routes-admin.ts /admin/runtime 仅可在 ctx.pwaTunnel !== undefined 时计算并返回 pwaTunnel')
+  }
+  if (!/if\s*\('pwaSubdomain'\s+in\s+body\)\s*\{\s*if\s*\(ctx\.pwaTunnel\s*===\s*undefined\)/.test(networksRoutesText)) {
+    offenders.push('gateway-server/src/http/routes-networks.ts PATCH members 必须在 ctx.pwaTunnel === undefined 时拒绝修改 pwaSubdomain')
+  }
+
+  return offenders
+}
+
+test('⑬ self-hosted PWA UI hygiene, Peer/Host UI decoupling, native TLS base-domain lock, and opt-in sync isolation seam', () => {
+  const realInputs = {
+    clientLocalesText: read('src/client/locales.ts'),
+    wizardText: read('src/client/wizard/GatewayWizard.tsx'),
+    settingsText: read('src/client/settings/SettingsSection.tsx'),
+    adminLocalesText: read('gateway-server/src/web/i18n/locales.ts'),
+    adminGatewayText: read('gateway-server/src/web/components/AdminGatewaySettings.tsx'),
+    adminRoutesText: read('gateway-server/src/http/routes-admin.ts'),
+    networksRoutesText: read('gateway-server/src/http/routes-networks.ts'),
+    deviceDetailText: read('gateway-server/src/web/components/DeviceDetail.tsx'),
+    gatewayMainText: read('gateway-server/src/main.ts'),
+    gatewayServerText: read('gateway-server/src/server.ts'),
+  }
+
+  // Negative proof (a): internal TLS badge or jargon reintroduced into UI copy
+  const badJargon = scanPwaTunnelAndRoleDecouplingInvariants({
+    ...realInputs,
+    clientLocalesText: `${realInputs.clientLocalesText}\nconst bad = '网关终结 TLS'`,
+    wizardText: `${realInputs.wizardText}\nconst badge = 'pwa-gateway-tls-badge'`,
+  })
+  assert.ok(badJargon.some((m) => m.includes('src/client/locales.ts')), `missed jargon regression: ${JSON.stringify(badJargon)}`)
+  assert.ok(badJargon.some((m) => m.includes('GatewayWizard.tsx')), `missed retired badge regression: ${JSON.stringify(badJargon)}`)
+
+  // Negative proof (b): Peer mode re-exposes Host phone ingress button or drops !peerRole guard in SettingsSection
+  const badDecouple = scanPwaTunnelAndRoleDecouplingInvariants({
+    ...realInputs,
+    wizardText: `${realInputs.wizardText}\nt('wizard.peer.configurePhoneAccess')`,
+    settingsText: realInputs.settingsText.replace('{!peerRole && (\n                <>\n                  <h3 className="zr-settings-card-title">{t(\'settings.gatewayTitle\')}', '{true && (\n                <>\n                  <h3 className="zr-settings-card-title">{t(\'settings.gatewayTitle\')}'),
+  })
+  assert.ok(badDecouple.some((m) => m.includes('configurePhoneAccess')), `missed wizard peer/host decoupling guard: ${JSON.stringify(badDecouple)}`)
+  assert.ok(badDecouple.some((m) => m.includes('SettingsSection.tsx')), `missed settings !peerRole guard: ${JSON.stringify(badDecouple)}`)
+
+  // Negative proof (c): native TLS lock dropped on backend or UI input enabled
+  const badTlsLock = scanPwaTunnelAndRoleDecouplingInvariants({
+    ...realInputs,
+    adminRoutesText: realInputs.adminRoutesText.replaceAll('PWA_BASE_DOMAIN_TLS_LOCKED', 'OTHER_CODE'),
+    adminGatewayText: realInputs.adminGatewayText.replace('disabled={isNativeTls}', 'disabled={false}'),
+  })
+  assert.ok(badTlsLock.some((m) => m.includes('PWA_BASE_DOMAIN_TLS_LOCKED')), `missed native TLS backend lock: ${JSON.stringify(badTlsLock)}`)
+  assert.ok(badTlsLock.some((m) => m.includes('disabled={isNativeTls}')), `missed native TLS input lock: ${JSON.stringify(badTlsLock)}`)
+
+  // Negative proof (d): 7th meta-item stuffed into .meta-grid or builtInPwaTunnel route guard dropped
+  const badLayoutAndSeam = scanPwaTunnelAndRoleDecouplingInvariants({
+    ...realInputs,
+    deviceDetailText: realInputs.deviceDetailText.replace('</dl>', '<div className="meta-item"><dt>Extra</dt></div></dl>'),
+    gatewayServerText: realInputs.gatewayServerText.replace('hasPwaTunnel ? buildPwaTunnelRoutes() : []', 'buildPwaTunnelRoutes()'),
+    networksRoutesText: realInputs.networksRoutesText.replace('if (ctx.pwaTunnel === undefined)', 'if (false && ctx.pwaTunnel === undefined)'),
+  })
+  assert.ok(badLayoutAndSeam.some((m) => m.includes('.meta-grid')), `missed 6-field .meta-grid invariant: ${JSON.stringify(badLayoutAndSeam)}`)
+  assert.ok(badLayoutAndSeam.some((m) => m.includes('server.ts')), `missed conditional buildPwaTunnelRoutes invariant: ${JSON.stringify(badLayoutAndSeam)}`)
+  assert.ok(badLayoutAndSeam.some((m) => m.includes('routes-networks.ts')), `missed pwaSubdomain opt-out invariant: ${JSON.stringify(badLayoutAndSeam)}`)
+
+  const offenders = scanPwaTunnelAndRoleDecouplingInvariants(realInputs)
+  assert.deepEqual(
+    offenders,
+    [],
+    `PWA 隧道隔离与界面护栏失败（命中：${offenders[0] ?? ''}）。`,
+  )
+})
