@@ -460,15 +460,15 @@ open 的体上限 1 MiB（超出 413）；每设备并发隧道上限 8，超出
 
 ## 🕸️ 节点端（peer）与虚拟网络组网
 
-`role: peer` 是第三种运行角色：本机保留 `host` 的全部服务能力（手机/浏览器扫码访问、锁屏推送、会话共享照常挂载），同时以成员身份加入一台自建中继网关（`gateway-server/`，部署见 [`gateway-server/README.md`](../gateway-server/README.md)）组织的虚拟网络。网内多台电脑自动双向发现，把彼此**已开启远程**的会话挂进各自侧边栏——无需公网 IP，无需逐台配对码，一条邀请链接入网。
+`role: peer` 加入托管控制台或自建中继网关（`gateway-server/`，部署见 [`gateway-server/README.md`](../gateway-server/README.md)）组织的虚拟网络：对端共享会话经直连/密文中转互挂，手机 PWA 与锁屏推送默认由所连网关统一承接（客户端 UI 隐藏单机 `host` 监听与本地配对表单）；仅在不接入外部网关时，才切回独立单机 `host` 角色（`:3088`）。网内多台电脑自动双向发现，把彼此**已开启远程**的会话挂进各自侧边栏——无需公网 IP，无需逐台配对码，一条邀请链接或 OAuth 授权入网。
 
 ### 三角色对比
 
 | 角色 | `servesRole`（对外服务：网关 / 中继 / 推送半边照常挂载） | `connectsRole`（对外连接：中继客户端 / 连接池照常拨出） | 一句话 |
 | --- | --- | --- | --- |
-| `host`（默认） | ✅ | ❌ | 本机是服务端：手机扫码连入、桌面客户端连入 |
+| `host`（默认） | ✅ | ❌ | 单机免网关服务端：手机扫码连入、桌面客户端连入（`:3088`） |
 | `client` | ❌ | ✅ | 本机是子客户端：连接别人的服务端，不对外服务 |
-| `peer` | ✅ | ✅ | 本机既是服务端又是网内成员：保留手机扫码与推送，同时加入虚拟网络 |
+| `peer` | ✅ | ✅ | 节点端加入虚拟网络：通过所连网关提供手机 PWA 与推送，同时跨机双向互挂（共享语义沿用服务端白名单；UI 不再展示单机 `host` 配置） |
 
 角色判定纪律：`resolveRole` 只认精确字符串 `client` / `peer`，其余一律降级 `host`——配置打错字不会砍掉半个插件。`role: peer` 与 `maxServers`（`LAN_GATE_MAX_SERVERS`，1–64，默认 8）均可在进阶配置表中调整；peer 模式下网络下发的成员上限 `maxPeersFromGateway` 包含本机，远端挂载上限按它减 1 计算；本机显式配置 `maxServers` 时取两者较小值，不改写用户配置。成员离开或被本机忽略后自动补挂等待中的合格节点；降低本机挂载上限不会强制断开已有挂载，管理员撤销准入仍会立即拆除对应节点。
 
@@ -507,12 +507,12 @@ zr-net://<host>[:port]/<networkId>[?tls=0|1][#<joinKey>]
 
 ### 自建网关泛域名手机 PWA 隧道（`gateway-tls`）
 
-自建 `gateway-server` 支持通过**单张含泛域名的多 SAN 证书**（推荐 `zr.example.com` + `*.zr.example.com`，或复用已有的 `*.example.com`）直接为网内每台 `peer` 设备提供独立 HTTPS Origin 的手机 PWA 入口，无需在每台电脑上重复配置 Cloudflare Tunnel 或本机反代：
+自建 `gateway-server` 支持通过**单张含泛域名的证书**（推荐 `zr.example.com` + `*.zr.example.com`，或复用已有的 `*.example.com`）直接为网内每台 `peer` 设备提供独立 HTTPS Origin 的手机 PWA 入口，无需在每台电脑上重复配置 Cloudflare Tunnel 或本机反代：
 
-- **域名分配**：设备入网后自动获得 `https://d-<routeId>.<baseDomain>`（非 `443` 端口自动携带 `:端口`）；管理员或网络所有者也可在网关控制台设备详情页为设备设置自定义单标签子域名（如 `studio.<baseDomain>`）。
-- **证书与外置反代识别**：内置单端口 TLS 模式直接解析 `/certs` 证书 SAN 中的 `*.<base>` 自动识别；外置 Nginx / Caddy / OpenResty 反代模式下需在网关控制台填入基础域名并点击「主动验证泛域名 HTTPS」（通过随机探针域名校验 DNS + 可信 CA 证书链）。若仅配置单域名证书，PC 间 `peer` 组网仍可正常运作，但不开启该多机手机 PWA 入口。
-- **插件侧状态同步**：节点在 `/peer/v1/ws` 的 `welcome` 与实时 `hosted-pwa-updated` 事件中接收 `hostedPwa` 状态，并同步体现在 `/_dsh/zen-remote/admin/status` 的 `hostedGuidance` 与设置页 / 向导「手机 / 浏览器接入（PWA）」卡片内。就绪时自动拉起本机 `lan-gate` 托管回环监听并用 `ZRH1P` 前导行承载 `gateway-tls` 明文 HTTP/WebSocket 复用流（继续强制 `isLocalDirect = false` 与管理/配对路径 `403` 隔离，并以 gateway 下发的 STUN 地址尝试 WebRTC 直连升级）；处于 `unconfigured_external`（外置反代尚未配置泛域名）或证书缺少泛域名时，向导与设置页同步展示原因说明、配置教程链接（`https://zen-remote.com/docs/gateway`）与网关控制台跳转入口。
-- **安全边界差异**：该模式下手机 HTTPS TLS 终结在用户自建的 `gateway-server`（或其前置反代），控制台会明确标注「经自建网关中继 · 网关终结 TLS」。网关代理时会剥离控制台 `zr_gw_session` Cookie 与伪造的 `x-zen-remote-*` 头；设备身份仍由电脑本机 `lan-gate` 签发的 `lg_device` HttpOnly Cookie 与配对审批壁垒保护。
+- **域名分配与预授权登录**：设备入网后自动获得 `https://d-<routeId>.<baseDomain>`（非 `443` 端口自动携带 `:端口`）；管理员或网络所有者可在控制台设备详情页下方的独立 **`手机快速访问`（`PwaMobileCard`）** 卡片内设置自定义子域名（如 `studio.<baseDomain>`），或签发 5 分钟单次 `?grant=` 预授权链接与二维码直接免配对码登录。
+- **证书锁定与外置反代识别**：网关内置 TLS 开启时，由 `activeCert` 识别 `*.<base>` 并**锁定只读 `pwaBaseDomain`**（后端拒改返回 `PWA_BASE_DOMAIN_TLS_LOCKED`，更换需替换证书）；外置 Nginx / Caddy / OpenResty 反代模式下需在网关控制台填入基础域名并点击「主动验证泛域名 HTTPS」（通过随机探针域名校验 DNS + 可信 CA 证书链）。若仅配置单域名证书，PC 间 `peer` 组网仍可正常运作，但不开启该多机手机 PWA 入口。
+- **插件侧状态同步**：节点在 `/peer/v1/ws` 的 `welcome` 与实时 `hosted-pwa-updated` 事件中接收 `hostedPwa` 状态，并同步体现在 `/_dsh/zen-remote/admin/status` 的 `hostedGuidance` 与扁平化向导 / 设置页「手机 / 浏览器接入（PWA）」卡片内。就绪时自动拉起本机 `lan-gate` 托管回环监听并用 `ZRH1P` 前导行承载 `gateway-tls` 明文 HTTP/WebSocket 复用流（继续强制 `isLocalDirect = false` 与管理/配对路径 `403` 隔离，并以 gateway 下发的 STUN 地址尝试 WebRTC 直连升级）；处于 `unconfigured_external`（外置反代尚未配置泛域名）或证书缺少泛域名时，向导与设置页同步展示直白引导、教程链接（`https://zen-remote.com/docs/gateway`）与网关控制台入口。
+- **安全边界差异**：该模式下手机 HTTPS TLS 终结在用户自建的 `gateway-server`（或其前置反代）；用户面向界面不展示内部 TLS 徽标。网关代理时会剥离控制台 `zr_gw_session` Cookie 与伪造的 `x-zen-remote-*` 头；设备身份仍由电脑本机 `lan-gate` 签发的 `lg_device` HttpOnly Cookie 与配对审批壁垒保护。
 
 ### 网关与节点升级顺序
 

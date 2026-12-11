@@ -2,7 +2,7 @@
 
 > [中文文档](README.zh-CN.md)
 
-The **standalone self-hosted gateway** for the `dsh-zen-remote` plugin: a self-hosted virtual-network relay server + Web management console. Deploy this only when you want to link multiple computers (or a team) into a self-hosted peer mesh; the plugin's built-in phone QR pairing and desktop-client host pairing work without this service.
+The **standalone self-hosted gateway** for the `dsh-zen-remote` plugin: a self-hosted virtual-network relay server + Web management console. Deploy this when you want to link multiple computers into a self-hosted peer mesh or give every joined peer a zero-config wildcard phone PWA login; standalone `host` / `client` single-machine pairing works without this service.
 
 It performs four core jobs:
 
@@ -159,11 +159,11 @@ If you must share port `443` behind an external Nginx/Caddy proxy, keep built-in
 
 ### 3. Wildcard Mobile PWA Tunnel (`d-<routeId>.<baseDomain>`)
 
-Configure **1 multi-SAN wildcard certificate** (recommended: `zr.example.com` + `*.zr.example.com`, or an existing `*.example.com`) so every joined peer automatically receives an HTTPS mobile PWA origin without running per-desktop tunnels:
+Configure **1 wildcard certificate** (recommended: covering both `zr.example.com` and `*.zr.example.com`, or reusing an existing `*.example.com`) so every joined peer automatically receives an HTTPS mobile PWA origin without running per-desktop tunnels:
 
-1. **Native TLS**: upload or mount the wildcard certificate under `/certs` (`ZR_GATEWAY_CERT_DIR`). The gateway auto-detects `*.<base>` SANs and exposes configuration under **Gateway Admin → Gateway Settings → Mobile PWA wildcard tunnel** (`https://zen-remote.com/en/docs/gateway`).
-2. **External wildcard reverse proxy**: point wildcard DNS (`*.zr.example.com`) and your Nginx / Caddy / OpenResty wildcard server block (`server_name zr.example.com *.zr.example.com;`) to `127.0.0.1:19393`, forwarding the original `Host`, `Upgrade`, `Connection`, and `X-Real-IP` headers, then click **Verify wildcard HTTPS** in the console to test `https://zr-probe-<nonce>.<baseDomain>/api/v1/pwa-probe`.
-3. **Custom device subdomains**: each active device defaults to `https://d-<routeId>.<baseDomain>` (plus `:port` if non-443). Owners or admins can assign a custom label (`<label>.<baseDomain>`) inline from **Device Detail**.
+1. **Built-in TLS (auto-locked base domain)**: upload or mount the wildcard certificate under `/certs` (`ZR_GATEWAY_CERT_DIR`). The gateway extracts `*.<base>` from the active certificate automatically and locks the read-only base-domain input under **Gateway Admin → Gateway Settings → Mobile PWA wildcard tunnel** (replace the certificate to change it; see `https://zen-remote.com/en/docs/gateway`).
+2. **External wildcard reverse proxy**: point wildcard DNS (`*.zr.example.com`) and your Nginx / Caddy / OpenResty wildcard server block (`server_name zr.example.com *.zr.example.com;`) to `127.0.0.1:19393`, forwarding the original `Host`, `Upgrade`, `Connection`, and `X-Real-IP` headers, then enter the base domain and click **Verify wildcard HTTPS** in the console to test `https://zr-probe-<nonce>.<baseDomain>/api/v1/pwa-probe`.
+3. **Custom device subdomains & pre-authorized QR login**: each active device defaults to `https://d-<routeId>.<baseDomain>` (plus `:port` if non-443). From the standalone **Device Detail → Mobile access** card, owners or admins can assign a custom label (`<label>.<baseDomain>`), toggle **Auto-approve same-account login**, and mint a 5-minute single-use `?grant=` pre-authorized URL and QR code.
 
 ---
 

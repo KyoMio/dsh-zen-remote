@@ -356,7 +356,7 @@ export declare const zh: {
     readonly downloadBusy: "下载中…";
     readonly downloadFailed: "下载失败";
     readonly 'wizard.title': "远程访问与设备配对";
-    readonly 'wizard.subtitle': "配置本机作为服务端（开放手机与另一台电脑连入）或作为客户端连接远端主机";
+    readonly 'wizard.subtitle': "配置本机作为节点端加入网关设备网络，或独立运行服务端 / 桌面客户端";
     readonly 'wizard.off': "局域网模式 / 待配置";
     readonly 'wizard.step.pick': "选择角色与接入";
     readonly 'wizard.step.configure': "填写连接参数";
@@ -550,7 +550,7 @@ export declare const zh: {
     readonly 'wizard.overview.pairPhone': "配对手机 / 扫码";
     readonly 'wizard.overview.pairDesktop': "配对另一台电脑";
     readonly 'wizard.overview.clientDetail': "连接详情与配对向导";
-    readonly 'wizard.overview.emptyIntro': "尚未完成远程访问配置。点击右侧按钮启动向导，按步骤配置本机作为服务端（开放手机与另一台电脑连入）或作为桌面客户端连接远端主机。";
+    readonly 'wizard.overview.emptyIntro': "尚未完成远程访问配置。点击右侧按钮启动向导，按步骤接入网关设备网络，或配置独立服务端 / 桌面客户端。";
     readonly 'wizard.modal.title': "远程访问与配对向导";
     readonly 'wizard.modal.stepTag': "第 {num} 步";
     readonly 'wizard.modal.step1Desc': "选择本机作为节点端（Peer Node）、服务端或桌面客户端，并选择对应入网方式";
@@ -586,8 +586,8 @@ export declare const zh: {
     readonly 'wizard.client.continueAdd': "+ 继续添加另一台";
     readonly 'wizard.client.serverPicker': "选择要查看的服务端";
     readonly 'wizard.role.peer': "作为节点端（Peer Node）";
-    readonly 'wizard.role.peerDesc': "加入设备网络，与其他电脑双向互通会话，同时保留手机扫码访问本机";
-    readonly 'wizard.role.peerPickNote': "切为节点端后，本机加入一台网关组织的设备网络，与网内电脑互相查看会话；本机原有的手机扫码访问不受影响。点击「下一步」粘贴邀请链接或输入中继网关地址申请入网。";
+    readonly 'wizard.role.peerDesc': "加入网关设备网络，与其他电脑双向互通会话，并通过网关支持手机扫码访问";
+    readonly 'wizard.role.peerPickNote': "作为节点端接入网关设备网络后，可与网内电脑双向互通会话，并通过所连网关直接支持手机扫码访问；无需另行在电脑上配置独立服务端入口。";
     readonly 'wizard.peer.modeInvite': "粘贴邀请链接";
     readonly 'wizard.peer.pairing.timeout': "请求已超时，请重新开始。";
     readonly 'wizard.peer.pairing.denied': "授权或入网请求已被拒绝。";
@@ -712,7 +712,7 @@ export declare const zh: {
     readonly 'wizard.peer.joining': "正在加入网络…";
     readonly 'wizard.peer.rejoin': "更换网络 / 重新入网";
     readonly 'wizard.peer.leave': "退出网络";
-    readonly 'wizard.peer.leaveConfirm': "退出后将断开与网内所有设备的互通（手机扫码访问不受影响），确定继续？";
+    readonly 'wizard.peer.leaveConfirm': "退出后将断开与网内所有设备的互通及经网关的手机访问，确定继续？";
     readonly 'wizard.peer.lightIdentity': "本机身份已就绪";
     readonly 'wizard.peer.lightAdmission': "网络准入状态";
     readonly 'wizard.peer.lightDiscovery': "设备发现与会话同步";
@@ -818,7 +818,7 @@ export declare const zh: {
     readonly 'wizard.peer.trustOk': "已信任新身份，正在重新连接";
     readonly 'wizard.peer.actionFailed': "操作失败，请重试";
     readonly 'settings.peer.title': "网络与设备互通";
-    readonly 'settings.peer.subtitle': "作为节点端与其他电脑互挂会话；下方保留手机 / 浏览器接入的配置";
+    readonly 'settings.peer.subtitle': "作为节点端与其他电脑互挂会话，并通过所连网关提供手机快速访问";
     readonly 'settings.peer.notConfigured': "尚未加入设备网络——可直接在下方粘贴邀请链接或输入中继网关地址（由网关侧手动审批）加入";
     readonly 'wizard.peer.incompatible': "版本不兼容";
     readonly 'wizard.peer.incompatibleHint': "网关与当前插件协议版本不兼容，请同步升级网关容器与 DSH 插件后再重新接入。";

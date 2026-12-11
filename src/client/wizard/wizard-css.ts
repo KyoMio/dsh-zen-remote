@@ -1261,7 +1261,10 @@ body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-peerStripLabel {
   font-weight: 600;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: break-word;
+  text-align: center;
+  line-height: 1.25;
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-peerStripLabelShort {
   display: none;

@@ -2,7 +2,7 @@
 
 > [English](README.md)
 
-`dsh-zen-remote` 插件的**独立自建网关**：一台自托管的虚拟网络中继服务 + Web 管理控制台。只在你要为自己的多台电脑（或一个团队）搭一条自建组网通道时才需要部署它；只用插件本体的手机扫码 / 桌面配对功能不需要这个服务。
+`dsh-zen-remote` 插件的**独立自建网关**：一台自托管的虚拟网络中继服务 + Web 管理控制台。只在你要为自己的多台电脑（或一个团队）搭一条自建组网通道，或免去逐台电脑配隧道直接扫码进手机 PWA 时才需要部署它；只用插件本体做单机 / 局域网桌面配对不需要这个服务。
 
 它做四件事：
 
@@ -167,11 +167,11 @@ node --experimental-sqlite dist/main.js
 
 ### 3. 泛域名手机 PWA 隧道（`d-<routeId>.<baseDomain>`）
 
-只需为网关配置 **1 张含泛域名的证书**（推荐 `zr.example.com` + `*.zr.example.com`，或复用已有 `*.example.com`），接入网络的每台电脑无需单独申请域名或配置本地隧道，即可通过 `/peer/v1/ws` 自动获得独立 HTTPS 手机访问入口（教程见 `https://zen-remote.com/docs/gateway`）：
+只需为网关配置 **1 张含泛域名的证书**（推荐同时包含 `zr.example.com` + `*.zr.example.com`，或复用已有 `*.example.com`），接入网络的每台电脑无需单独申请域名或配置本地隧道，即可通过 `/peer/v1/ws` 自动获得独立 HTTPS 手机访问入口（教程见 `https://zen-remote.com/docs/gateway`）：
 
-1. **网关原生单端口 TLS**：将包含泛域名 SAN 的证书挂载到 `/certs`（或在控制台上传），网关会自动识别证书里的 `*.<baseDomain>`，可在「**网关管理 → 网关设置 → 手机 PWA 泛域名隧道**」一键启用或自定义基础域。
-2. **外置泛域名反向代理**：将泛解析（`*.zr.example.com`）与 Nginx / Caddy / OpenResty 泛域名站点（如 `server_name zr.example.com *.zr.example.com;`）转发到网关，务必透传原始 `Host`、`Upgrade`、`Connection` 与覆盖后的 `X-Real-IP`，随后在控制台填写基础域并点击「**主动验证泛域名 HTTPS**」自检。
-3. **自定义设备子域名**：每台在线设备默认分配 `https://d-<routeId>.<baseDomain>`（非 443 端口自动附带 `:端口`），可在「**设备详情 → 手机访问**」行内设置自定义子域名（如 `studio.zr.example.com`）。
+1. **网关内置证书（自动锁定基础域）**：将包含泛域名的证书挂载到 `/certs`（或在控制台上传），网关会自动从生效证书提取 `*.<baseDomain>` 并启用、置灰锁定「**泛域名基础域**」（如需更换请替换证书），无需手动填写，也无需再去外网验证域名解析之外的网关配置。
+2. **外置泛域名反向代理**：将泛解析（`*.zr.example.com`）与 Nginx / Caddy / OpenResty 泛域名站点（如 `server_name zr.example.com *.zr.example.com;`）转发到网关，务必透传原始 `Host`、`Upgrade`、`Connection` 与覆盖后的 `X-Real-IP`，随后在「**网关管理 → 网关设置 → 手机 PWA 泛域名隧道**」填写基础域并点击「**主动验证泛域名 HTTPS**」自检。
+3. **自定义子域名与预授权二维码**：每台在线设备默认分配 `https://d-<routeId>.<baseDomain>`（非 443 端口自动附带 `:端口`），在控制台「**设备详情 → 手机快速访问**」独立卡片内支持设置自定义子域名（如 `studio.zr.example.com`）、开关「允许同账号免确认直登」，以及直接生成 **5 分钟一次性的扫码二维码与 `?grant=` 预授权链接**。
 
 ---
 

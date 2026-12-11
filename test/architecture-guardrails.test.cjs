@@ -1607,6 +1607,11 @@ function scanPwaTunnelAndRoleDecouplingInvariants({
   if (!hasGatewayTitleGate || !hasPairingTitleGate) {
     offenders.push('src/client/settings/SettingsSection.tsx 必须用 !peerRole 隔离本地网关监听（settings.gatewayTitle）与设备配对（settings.pairingTitle）区块')
   }
+  const stalePeerHostRe = /本机原有的手机扫码访问不受影响|同时保留手机扫码访问本机|下方保留手机 \/ 浏览器接入的配置|手机扫码访问不受影响|keeping phone QR access|phone QR access keeps working|phone \/ browser access settings stay below/
+  const staleLocaleMatch = stalePeerHostRe.exec(clientLocalesText)
+  if (staleLocaleMatch) {
+    offenders.push(`src/client/locales.ts 不得再出现已废弃的 Peer+Host 混杂文案（命中 "${staleLocaleMatch[0]}"），Peer 模式下手机访问直接走所连网关`)
+  }
 
   // (c) Native TLS base-domain single-source-of-truth lock
   if (!adminRoutesText.includes('PWA_BASE_DOMAIN_TLS_LOCKED')) {
@@ -1669,14 +1674,16 @@ test('⑬ self-hosted PWA UI hygiene, Peer/Host UI decoupling, native TLS base-d
   assert.ok(badJargon.some((m) => m.includes('src/client/locales.ts')), `missed jargon regression: ${JSON.stringify(badJargon)}`)
   assert.ok(badJargon.some((m) => m.includes('GatewayWizard.tsx')), `missed retired badge regression: ${JSON.stringify(badJargon)}`)
 
-  // Negative proof (b): Peer mode re-exposes Host phone ingress button or drops !peerRole guard in SettingsSection
+  // Negative proof (b): Peer mode re-exposes Host phone ingress button, drops !peerRole guard, or reintroduces stale Peer+Host locale copy
   const badDecouple = scanPwaTunnelAndRoleDecouplingInvariants({
     ...realInputs,
     wizardText: `${realInputs.wizardText}\nt('wizard.peer.configurePhoneAccess')`,
     settingsText: realInputs.settingsText.replace('{!peerRole && (\n                <>\n                  <h3 className="zr-settings-card-title">{t(\'settings.gatewayTitle\')}', '{true && (\n                <>\n                  <h3 className="zr-settings-card-title">{t(\'settings.gatewayTitle\')}'),
+    clientLocalesText: `${realInputs.clientLocalesText}\n'wizard.role.peerPickNote': '本机原有的手机扫码访问不受影响',`,
   })
   assert.ok(badDecouple.some((m) => m.includes('configurePhoneAccess')), `missed wizard peer/host decoupling guard: ${JSON.stringify(badDecouple)}`)
   assert.ok(badDecouple.some((m) => m.includes('SettingsSection.tsx')), `missed settings !peerRole guard: ${JSON.stringify(badDecouple)}`)
+  assert.ok(badDecouple.some((m) => m.includes('src/client/locales.ts') && m.includes('Peer+Host')), `missed stale Peer+Host locale guard: ${JSON.stringify(badDecouple)}`)
 
   // Negative proof (c): native TLS lock dropped on backend or UI input enabled
   const badTlsLock = scanPwaTunnelAndRoleDecouplingInvariants({
