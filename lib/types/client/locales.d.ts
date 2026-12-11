@@ -851,6 +851,7 @@ export declare const zh: {
     readonly 'settings.telemetry.hint': "默认开启：发送按自然月 UTC 轮换的匿名 installHash（不关联账号或设备）及插件/宿主版本、平台架构、功能开关布尔值、粗粒度资源分桶、每日计数、向导配置步骤事件与闭集错误码；绝不采集会话内容、用户名、域名或文件路径。即使使用自建网关，未禁用时仍仅向官方遥测端点上报。可随时在此关闭，或通过 ZR_TELEMETRY=0 / DO_NOT_TRACK=1 禁用。";
     readonly 'settings.telemetry.envDisabled': "已由环境变量或构建配置禁用：{reason}";
     readonly 'settings.telemetry.saveFailed': "保存统计设置失败，已保留当前生效状态。";
+    readonly 'settings.telemetry.rowSyncFailed': "本地已停用匿名统计，但插件配置行保存失败（可能存在版本冲突），请刷新后重试。";
     readonly 'settings.telemetry.preview': "预览最近 20 条上报";
     readonly 'settings.telemetry.previewTitle': "最近上报的遥测数据";
     readonly 'settings.telemetry.previewEmpty': "当前会话尚未发送任何遥测数据。";

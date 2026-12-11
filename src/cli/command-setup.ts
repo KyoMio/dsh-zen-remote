@@ -594,7 +594,7 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
 
   let explicitTelemetryHandled = false
   if (ctx.args.options.telemetry === 'off') {
-    const ack = await requestTelemetryAck(ipc, false)
+    const ack = await requestTelemetryAck(ipc, false, false)
     if (!ack.ok) {
       ctx.stdout.write(`${ack.envDisabledReason !== undefined ? t('status.telemetry.envDisabled', { reason: ack.envDisabledReason }) : t('setup.telemetry.ackFailed')}\n`)
       return 1
@@ -661,21 +661,25 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
     }
     if (explicitFlag !== undefined || (telemetryPreview !== null && telemetryPreview.prompted === false && telemetryPreview.envDisabled !== true)) {
       let keepTelemetry: boolean
+      let disclosed = false
       if (explicitFlag === 'on') {
-        if (telemetryPreview === null || telemetryPreview.prompted !== true) {
+        if (telemetryPreview === null || (telemetryPreview.prompted !== true && telemetryPreview.envDisabled !== true)) {
           ctx.stdout.write(`${t('setup.telemetry.disclosure')}\n`)
         }
+        disclosed = telemetryPreview?.envDisabled !== true
         keepTelemetry = true
       } else if (explicitFlag === 'off') {
         keepTelemetry = false
       } else {
         ctx.stdout.write(`${t('setup.telemetry.disclosure')}\n`)
-        keepTelemetry = telemetryPreview?.enabled !== false
+        disclosed = true
+        const defaultKeep = telemetryPreview?.enabled !== false && telemetryPreview?.optedOut !== true
+        keepTelemetry = defaultKeep
         if (ctx.interactive && ctx.prompter !== undefined) {
-          keepTelemetry = await ctx.prompter.confirm(t('setup.telemetry.prompt'), true)
+          keepTelemetry = await ctx.prompter.confirm(t('setup.telemetry.prompt'), defaultKeep)
         }
       }
-      const ack = await requestTelemetryAck(ipc, keepTelemetry)
+      const ack = await requestTelemetryAck(ipc, keepTelemetry, disclosed)
       if (!ack.ok) {
         ctx.stdout.write(`${ack.envDisabledReason !== undefined ? t('status.telemetry.envDisabled', { reason: ack.envDisabledReason }) : t('setup.telemetry.ackFailed')}\n`)
         return false

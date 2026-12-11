@@ -100,6 +100,7 @@ export interface TelemetryPreviewBody {
   ok?: boolean
   enabled?: boolean
   effectiveEnabled?: boolean
+  optedOut?: boolean
   prompted?: boolean
   envDisabled?: boolean
   envDisabledReason?: string

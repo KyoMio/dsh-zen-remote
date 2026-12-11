@@ -359,7 +359,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const [telemetryPreview, setTelemetryPreview] = useState<TelemetryPreviewBody | null>(null)
   const [telemetryViaBlocked, setTelemetryViaBlocked] = useState(false)
   const [telemetryBusy, setTelemetryBusy] = useState(false)
-  const [telemetrySaveError, setTelemetrySaveError] = useState(false)
+  const [telemetrySaveError, setTelemetrySaveError] = useState<'saveFailed' | 'rowSyncFailed' | null>(null)
   const [telemetryModalOpen, setTelemetryModalOpen] = useState(false)
   const [hostedUrlCopied, setHostedUrlCopied] = useState(false)
   const [hostedTicketBusy, setHostedTicketBusy] = useState(false)
@@ -751,20 +751,23 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     return () => { window.clearInterval(timer) }
   }, [statusPoll, hostedGateway?.enabled, loadStatus])
 
-  const loadTelemetryPreview = useCallback(async (): Promise<void> => {
+  const loadTelemetryPreview = useCallback(async (): Promise<TelemetryPreviewBody | null> => {
     try {
       const res = await fetch(CLIENT_TELEMETRY_PREVIEW_ROUTE)
       if (res.status === 403) {
         setTelemetryViaBlocked(true)
-        return
+        return null
       }
-      if (!res.ok) return
+      if (!res.ok) return null
       const body = (await res.json()) as TelemetryPreviewBody
       if (body?.ok === true) {
         setTelemetryViaBlocked(false)
         setTelemetryPreview(body)
+        return body
       }
+      return null
     } catch {
+      return null
     }
   }, [])
 
@@ -802,28 +805,70 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const telemetryLocked = telemetryEnvDisabled || form.telemetryEnabled.locked || telemetryViaBlocked || data?.viaGateway === true
   const telemetryChecked = telemetryEnvDisabled
     ? false
-    : telemetryPreview?.enabled ?? (form.telemetryEnabled.text !== 'false')
+    : telemetryPreview?.effectiveEnabled ?? (form.telemetryEnabled.text !== 'false')
 
   const toggleTelemetry = async (checked: boolean): Promise<void> => {
     if (telemetryBusy || telemetryLocked) return
     setTelemetryBusy(true)
-    setTelemetrySaveError(false)
+    setTelemetrySaveError(null)
     try {
-      const rowWrote = await config.writeField('telemetryEnabled', checked)
+      if (!checked) {
+        let ackPreview: TelemetryPreviewBody | null = null
+        let ackOk = false
+        try {
+          const res = await fetch(CLIENT_TELEMETRY_ACK_ROUTE, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: false, persist: true }),
+          })
+          const body = (await res.json().catch(() => null)) as (TelemetryPreviewBody & { data?: TelemetryPreviewBody }) | null
+          ackPreview = res.ok ? (body?.ok === true ? body : null) : (body?.data?.ok === true ? body.data : null)
+          if (ackPreview !== null) setTelemetryPreview(ackPreview)
+          ackOk = res.ok && body?.ok === true && body?.applied !== false
+        } catch {
+          ackOk = false
+        }
+        if (!ackOk) {
+          if (ackPreview === null) await loadTelemetryPreview()
+          setTelemetrySaveError('saveFailed')
+          return
+        }
+        if (form.writable) {
+          const rowWrote = await config.writeField('telemetryEnabled', false)
+          if (!rowWrote) {
+            const refreshed = await loadTelemetryPreview()
+            const effective = (refreshed ?? ackPreview)?.effectiveEnabled
+            setTelemetrySaveError(effective === false ? 'rowSyncFailed' : 'saveFailed')
+            return
+          }
+        }
+        return
+      }
+
+      if (form.writable) {
+        const rowWrote = await config.writeField('telemetryEnabled', true)
+        if (!rowWrote) {
+          await loadTelemetryPreview()
+          setTelemetrySaveError('saveFailed')
+          return
+        }
+      }
       const res = await fetch(CLIENT_TELEMETRY_ACK_ROUTE, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled: checked, persist: !rowWrote }),
+        body: JSON.stringify({ enabled: true, persist: true, disclosed: true }),
       })
       const body = (await res.json().catch(() => null)) as (TelemetryPreviewBody & { data?: TelemetryPreviewBody }) | null
+      const ackPreview = res.ok ? (body?.ok === true ? body : null) : (body?.data?.ok === true ? body.data : null)
+      if (ackPreview !== null) setTelemetryPreview(ackPreview)
       if (!res.ok || body?.ok !== true || body?.applied === false) {
-        if (body?.data?.ok === true) setTelemetryPreview(body.data)
-        setTelemetrySaveError(true)
+        if (ackPreview === null) await loadTelemetryPreview()
+        setTelemetrySaveError('saveFailed')
         return
       }
-      setTelemetryPreview(body)
     } catch {
-      setTelemetrySaveError(true)
+      await loadTelemetryPreview()
+      setTelemetrySaveError('saveFailed')
     } finally {
       setTelemetryBusy(false)
     }
@@ -2382,9 +2427,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
               {t('settings.telemetry.envDisabled', { reason: telemetryPreview?.envDisabledReason ?? 'env' })}
             </p>
           )}
-          {telemetrySaveError && (
+          {telemetrySaveError !== null && (
             <p className="zr-settings-hint" data-invalid="true" role="alert">
-              {t('settings.telemetry.saveFailed')}
+              {t(telemetrySaveError === 'rowSyncFailed' ? 'settings.telemetry.rowSyncFailed' : 'settings.telemetry.saveFailed')}
             </p>
           )}
         </div>

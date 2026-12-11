@@ -70,7 +70,7 @@ export declare function renderPeerSection(t: CliTranslator, peer: ServerRow | nu
  * answered status, 1 when the ping itself or the debug round-trip failed.
  */
 export declare function runStatusCommand(ctx: CliExecutionContext): Promise<number>;
-export declare function requestTelemetryAck(ipc: CliIpcClient, enabled: boolean): Promise<{
+export declare function requestTelemetryAck(ipc: CliIpcClient, enabled: boolean, disclosed?: boolean): Promise<{
     ok: true;
     body: ServerRow;
 } | {

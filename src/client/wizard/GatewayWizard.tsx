@@ -423,9 +423,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [peerRefreshing, setPeerRefreshing] = useState(false)
   const [peerDismissBusy, setPeerDismissBusy] = useState(false)
   const [telemetryPreview, setTelemetryPreview] = useState<TelemetryPreviewBody | null>(null)
+  const [telemetryViaBlocked, setTelemetryViaBlocked] = useState(false)
   const [telemetryAckBusy, setTelemetryAckBusy] = useState(false)
   const [telemetryAckError, setTelemetryAckError] = useState(false)
-  const [telemetryModalSaveError, setTelemetryModalSaveError] = useState(false)
+  const [telemetryModalSaveError, setTelemetryModalSaveError] = useState<'saveFailed' | 'rowSyncFailed' | null>(null)
   const flowIdRef = useRef<string | null>(null)
   if (flowIdRef.current === null) {
     const bytes = new Uint8Array(8)
@@ -462,6 +463,25 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       body: JSON.stringify({ flowId, surface: 'web_wizard', ...stepInput }),
     }).catch(() => {})
   }, [])
+  const refreshTelemetryPreview = useCallback(async (): Promise<TelemetryPreviewBody | null> => {
+    try {
+      const response = await fetch(CLIENT_TELEMETRY_PREVIEW_ROUTE)
+      if (response.status === 403) {
+        setTelemetryViaBlocked(true)
+        return null
+      }
+      if (!response.ok) return null
+      const body = (await response.json().catch(() => null)) as TelemetryPreviewBody | null
+      if (body?.ok === true) {
+        setTelemetryViaBlocked(false)
+        setTelemetryPreview(body)
+        return body
+      }
+      return null
+    } catch {
+      return null
+    }
+  }, [])
   const handleTelemetryDisclosure = async (enabled: boolean): Promise<void> => {
     if (telemetryAckBusy) return
     setTelemetryAckBusy(true)
@@ -470,7 +490,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       const response = await fetch(CLIENT_TELEMETRY_ACK_ROUTE, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enabled }),
+        body: JSON.stringify({ enabled, persist: true, disclosed: true }),
       })
       const body = (await response.json().catch(() => null)) as (TelemetryPreviewBody & { data?: TelemetryPreviewBody }) | null
       if (!response.ok || body?.ok !== true || body?.applied === false) {
@@ -493,9 +513,17 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     let cancelled = false
     void fetch(CLIENT_TELEMETRY_PREVIEW_ROUTE)
       .then(async (response) => {
-        if (!response.ok || cancelled) return
+        if (cancelled) return
+        if (response.status === 403) {
+          setTelemetryViaBlocked(true)
+          return
+        }
+        if (!response.ok) return
         const body = (await response.json()) as TelemetryPreviewBody
-        if (!cancelled && body?.ok === true) setTelemetryPreview(body)
+        if (!cancelled && body?.ok === true) {
+          setTelemetryViaBlocked(false)
+          setTelemetryPreview(body)
+        }
       })
       .catch(() => {})
     return () => { cancelled = true }
@@ -2060,11 +2088,15 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         setAdvOverrides({})
         setIdleHoursInvalid(false)
         setPushDebounceInvalid(false)
+        setTelemetryModalSaveError(null)
       }
       return
     }
     const justOpened = !prevAdvModalOpenRef.current
     prevAdvModalOpenRef.current = true
+    if (justOpened) {
+      void refreshTelemetryPreview()
+    }
     if (justOpened || lastSyncedIdleRef.current !== idleHoursState.value) {
       lastSyncedIdleRef.current = idleHoursState.value
       setIdleHoursDraft(String(idleHoursState.value))
@@ -2075,7 +2107,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       setPushDebounceDraft(String(pushDebounceState.value))
       setPushDebounceInvalid(false)
     }
-  }, [advancedModalOpen, idleHoursState.value, pushDebounceState.value])
+  }, [advancedModalOpen, idleHoursState.value, pushDebounceState.value, refreshTelemetryPreview])
 
   const saveModalBoolean = async (
     field:
@@ -2091,12 +2123,111 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   ): Promise<void> => {
     if (disabled || advBusyField !== null) return
     if (adminFields?.[field]?.locked === true) return
-    if (field === 'telemetryEnabled') {
-      if (telemetryPreview?.envDisabled === true) return
-      setTelemetryModalSaveError(false)
-    }
     const hadOverride = Object.hasOwn(advOverrides, field)
     const prevOverride = advOverrides[field]
+    if (field === 'telemetryEnabled') {
+      if (telemetryViaBlocked || telemetryPreview?.envDisabled === true) return
+      setTelemetryModalSaveError(null)
+      setAdvBusyField('telemetryEnabled')
+      try {
+        if (!next) {
+          let ackPreview: TelemetryPreviewBody | null = null
+          let ackOk = false
+          try {
+            const res = await fetch(CLIENT_TELEMETRY_ACK_ROUTE, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ enabled: false, persist: true }),
+            })
+            const body = (await res.json().catch(() => null)) as (TelemetryPreviewBody & { data?: TelemetryPreviewBody }) | null
+            ackPreview = res.ok ? (body?.ok === true ? body : null) : (body?.data?.ok === true ? body.data : null)
+            if (ackPreview !== null) setTelemetryPreview(ackPreview)
+            ackOk = res.ok && body?.ok === true && body?.applied !== false
+          } catch {
+            ackOk = false
+          }
+          if (!ackOk) {
+            const refreshed = ackPreview === null ? await refreshTelemetryPreview() : ackPreview
+            if (refreshed?.effectiveEnabled === false) {
+              setAdvOverrides((prev) => ({ ...prev, telemetryEnabled: false }))
+            }
+            setTelemetryModalSaveError('saveFailed')
+            return
+          }
+          setAdvOverrides((prev) => ({ ...prev, telemetryEnabled: false }))
+          try {
+            await props.saveRowFields({ telemetryEnabled: false })
+            if (!effectiveClient) await loadHostStatus()
+          } catch {
+            const refreshed = await refreshTelemetryPreview()
+            const effective = (refreshed ?? ackPreview)?.effectiveEnabled
+            if (effective === false) {
+              setAdvOverrides((prev) => ({ ...prev, telemetryEnabled: false }))
+            } else {
+              setAdvOverrides((prev) => {
+                const copy = { ...prev }
+                if (hadOverride) copy.telemetryEnabled = prevOverride
+                else delete copy.telemetryEnabled
+                return copy
+              })
+            }
+            setTelemetryModalSaveError(effective === false ? 'rowSyncFailed' : 'saveFailed')
+          }
+          return
+        }
+
+        setAdvOverrides((prev) => ({ ...prev, telemetryEnabled: true }))
+        try {
+          await props.saveRowFields({ telemetryEnabled: true })
+        } catch {
+          await refreshTelemetryPreview()
+          setAdvOverrides((prev) => {
+            const copy = { ...prev }
+            if (hadOverride) copy.telemetryEnabled = prevOverride
+            else delete copy.telemetryEnabled
+            return copy
+          })
+          setTelemetryModalSaveError('saveFailed')
+          return
+        }
+        try {
+          const res = await fetch(CLIENT_TELEMETRY_ACK_ROUTE, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: true, persist: true, disclosed: true }),
+          })
+          const body = (await res.json().catch(() => null)) as (TelemetryPreviewBody & { data?: TelemetryPreviewBody }) | null
+          const ackPreview = res.ok ? (body?.ok === true ? body : null) : (body?.data?.ok === true ? body.data : null)
+          if (ackPreview !== null) setTelemetryPreview(ackPreview)
+          if (!res.ok || body?.ok !== true || body?.applied === false) {
+            const refreshed = ackPreview === null ? await refreshTelemetryPreview() : ackPreview
+            if (refreshed?.effectiveEnabled !== true) {
+              setAdvOverrides((prev) => {
+                const copy = { ...prev }
+                if (hadOverride) copy.telemetryEnabled = prevOverride
+                else delete copy.telemetryEnabled
+                return copy
+              })
+            }
+            setTelemetryModalSaveError('saveFailed')
+            return
+          }
+          if (!effectiveClient) await loadHostStatus()
+        } catch {
+          await refreshTelemetryPreview()
+          setAdvOverrides((prev) => {
+            const copy = { ...prev }
+            if (hadOverride) copy.telemetryEnabled = prevOverride
+            else delete copy.telemetryEnabled
+            return copy
+          })
+          setTelemetryModalSaveError('saveFailed')
+        }
+      } finally {
+        setAdvBusyField(null)
+      }
+      return
+    }
     const prevAutoShare = autoShare
     setAdvOverrides((prev) => ({ ...prev, [field]: next }))
     if (field === 'autoShareNewSessions') setAutoShare(next)
@@ -2106,24 +2237,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       if (field === 'hideInactiveRemoteWorkspaces') {
         setClientHideInactive(next)
         notifyClientConfigChanged()
-      }
-      if (field === 'telemetryEnabled') {
-        const res = await fetch(CLIENT_TELEMETRY_ACK_ROUTE, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ enabled: next, persist: false }),
-        })
-        const body = (await res.json().catch(() => null)) as (TelemetryPreviewBody & { data?: TelemetryPreviewBody }) | null
-        if (!res.ok || body?.ok === false || body?.applied === false) {
-          if (body?.data?.ok === true) setTelemetryPreview(body.data)
-          setTelemetryModalSaveError(true)
-          throw new Error('telemetry-persist-failed')
-        }
-        setTelemetryPreview((prev) => (
-          body?.ok === true && typeof body.enabled === 'boolean'
-            ? body
-            : prev === null ? null : { ...prev, enabled: next }
-        ))
       }
       if (!effectiveClient) await loadHostStatus()
     } catch {
@@ -2260,7 +2373,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       </div>
 
       {statusLoaded && viaGateway && !effectiveClient ? <p className="zr-wizard-notice" data-tone="error">{t('wizard.remoteOnly')}</p> : null}
-      {!viaGateway && telemetryPreview?.prompted === false && telemetryPreview?.envDisabled !== true ? (
+      {!viaGateway && telemetryPreview?.prompted === false && telemetryPreview?.envDisabled !== true && telemetryPreview?.enabled !== false && telemetryPreview?.optedOut !== true ? (
         <div className="zr-wizard-telemetryBanner" data-zen-remote="wizard-telemetry-banner">
           <p className="zr-wizard-telemetryTitle">{t('wizard.telemetryBannerTitle')}</p>
           <p className="zr-wizard-telemetryBody">{t('wizard.telemetryBannerBody')}</p>
@@ -5096,7 +5209,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 <div className="zr-wizard-advGroupCard">
                   <div
                     className="zr-wizard-advItem"
-                    data-disabled={(telemetryEnabledState.locked || telemetryPreview?.envDisabled === true) ? 'true' : undefined}
+                    data-disabled={(telemetryViaBlocked || telemetryEnabledState.locked || telemetryPreview?.envDisabled === true) ? 'true' : undefined}
                   >
                     <div className="zr-wizard-advSwitchRow">
                       <div className="zr-wizard-bridgeMeta">
@@ -5107,15 +5220,15 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             {t('settings.telemetry.envDisabled', { reason: telemetryPreview.envDisabledReason ?? 'env' })}
                           </span>
                         ) : null}
-                        {telemetryModalSaveError ? (
+                        {telemetryModalSaveError !== null ? (
                           <span className="zr-wizard-advError" data-invalid="true" role="alert">
-                            {t('settings.telemetry.saveFailed')}
+                            {t(telemetryModalSaveError === 'rowSyncFailed' ? 'settings.telemetry.rowSyncFailed' : 'settings.telemetry.saveFailed')}
                           </span>
                         ) : null}
                       </div>
                       <Switch
-                        checked={telemetryPreview?.envDisabled === true ? false : (telemetryPreview?.enabled ?? telemetryEnabledState.value)}
-                        disabled={disabled || telemetryEnabledState.locked || telemetryPreview?.envDisabled === true || advBusyField !== null}
+                        checked={telemetryPreview?.envDisabled === true ? false : (telemetryPreview?.effectiveEnabled ?? telemetryEnabledState.value)}
+                        disabled={disabled || telemetryViaBlocked || telemetryEnabledState.locked || telemetryPreview?.envDisabled === true || advBusyField !== null}
                         label={t('settings.telemetry.toggle')}
                         onChange={(next) => { void saveModalBoolean('telemetryEnabled', next) }}
                       />

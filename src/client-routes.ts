@@ -866,8 +866,13 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           responseJson(res, 400, { ok: false, error: { code: 'bad-request', message: '`enabled` boolean is required' } })
           return
         }
+        if (body.disclosed !== undefined && typeof body.disclosed !== 'boolean') {
+          responseJson(res, 400, { ok: false, error: { code: 'bad-request', message: '`disclosed` must be a boolean' } })
+          return
+        }
         const persist = body.persist === false ? false : true
-        const result = await telemetry.ack({ enabled: body.enabled, persist })
+        const disclosed = body.disclosed === true
+        const result = await telemetry.ack({ enabled: body.enabled, persist, disclosed })
         if (!result.persisted || !result.applied) {
           responseJson(res, 500, {
             ok: false,

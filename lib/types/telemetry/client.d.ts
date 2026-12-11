@@ -40,6 +40,7 @@ export interface TelemetryPreviewResult {
     ok: true;
     enabled: boolean;
     effectiveEnabled: boolean;
+    optedOut: boolean;
     prompted: boolean;
     envDisabled: boolean;
     envDisabledReason?: TelemetryHardDisableReason;
@@ -91,6 +92,7 @@ export interface TelemetryClient {
     ack: (input: {
         enabled: boolean;
         persist?: boolean;
+        disclosed?: boolean;
     }) => Promise<TelemetryAckResult>;
     recordSetupStep: (input: TelemetrySetupStepInput) => void;
     recordError: (input: TelemetryErrorInput) => void;

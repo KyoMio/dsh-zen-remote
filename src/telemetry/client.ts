@@ -93,6 +93,7 @@ export interface TelemetryPreviewResult {
   ok: true
   enabled: boolean
   effectiveEnabled: boolean
+  optedOut: boolean
   prompted: boolean
   envDisabled: boolean
   envDisabledReason?: TelemetryHardDisableReason
@@ -143,7 +144,7 @@ export interface TelemetryClient {
   refreshConfig: () => void
   flush: (options?: { forceHeartbeatCheck?: boolean }) => Promise<void>
   preview: () => TelemetryPreviewResult
-  ack: (input: { enabled: boolean; persist?: boolean }) => Promise<TelemetryAckResult>
+  ack: (input: { enabled: boolean; persist?: boolean; disclosed?: boolean }) => Promise<TelemetryAckResult>
   recordSetupStep: (input: TelemetrySetupStepInput) => void
   recordError: (input: TelemetryErrorInput) => void
   incrementCounter: (key: keyof TelemetryDailyCounters, delta?: number) => void
@@ -261,30 +262,36 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
 
   function resolveEffectiveState(): {
     enabled: boolean
+    configEnabled: boolean
     envDisabled: boolean
     envDisabledReason?: TelemetryHardDisableReason
     prompted: boolean
     persistedOptOut: boolean
+    optedOut: boolean
     endpoint: string | null
     canTransmit: boolean
   } {
-    let enabled = false
+    let configEnabled = false
     try {
-      enabled = options.getEnabled() === true
+      configEnabled = options.getEnabled() === true
     } catch {
-      enabled = false
+      configEnabled = false
     }
     const envDisabled = isTelemetryHardDisabled(env, officialOrigin)
     const envDisabledReason = envDisabled ? detectHardDisableReason(env, officialOrigin) : undefined
     const endpoint = envDisabled ? null : resolveTelemetryEndpoint(env, officialOrigin)
     const { prompted, persistedOptOut } = readPersistedFlags()
-    const canTransmit = enabled && !envDisabled && !persistedOptOut && !optOutLatch && endpoint !== null && prompted
+    const optedOut = persistedOptOut || optOutLatch
+    const enabled = configEnabled && !optedOut
+    const canTransmit = enabled && !envDisabled && endpoint !== null && prompted
     return {
       enabled,
+      configEnabled,
       envDisabled,
       ...(envDisabledReason !== undefined ? { envDisabledReason } : {}),
       prompted,
       persistedOptOut,
+      optedOut,
       endpoint,
       canTransmit,
     }
@@ -783,7 +790,7 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     } catch {
       existingSalt = undefined
     }
-    const effectiveEnabled = state.enabled && !state.envDisabled && !state.persistedOptOut && !optOutLatch && state.endpoint !== null
+    const effectiveEnabled = state.enabled && !state.envDisabled && state.endpoint !== null
     const installHashPreview = effectiveEnabled && existingSalt !== undefined
       ? computeInstallHash(existingSalt, new Date(clock.now()))
       : undefined
@@ -800,6 +807,7 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
       ok: true,
       enabled: state.enabled,
       effectiveEnabled,
+      optedOut: state.optedOut,
       prompted: state.prompted,
       envDisabled: state.envDisabled,
       ...(state.envDisabledReason !== undefined ? { envDisabledReason: state.envDisabledReason } : {}),
@@ -817,14 +825,16 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     }
   }
 
-  async function ack(input: { enabled: boolean; persist?: boolean }): Promise<TelemetryAckResult> {
+  async function ack(input: { enabled: boolean; persist?: boolean; disclosed?: boolean }): Promise<TelemetryAckResult> {
     const mySeq = ++ackSeq
     const shouldPersist = input.persist !== false
     if (!input.enabled) {
       optOutLatch = true
       purgePendingState()
+      let optOutPersisted = false
       try {
         writeTelemetryProgress(options.stateFile, { dailyCounters: null, optOut: true })
+        optOutPersisted = true
       } catch {
         // Best-effort opt-out marker on disk; main config write still runs below
       }
@@ -837,8 +847,10 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
         }
       }
       const after = resolveEffectiveState()
-      let applied = mySeq === ackSeq && saved && !after.enabled
-      if (applied && !after.prompted) {
+      const persistedOnDisk = optOutPersisted || !after.configEnabled
+      const persisted = saved && persistedOnDisk
+      let applied = mySeq === ackSeq && persisted && !after.enabled
+      if (applied && input.disclosed === true && !after.prompted) {
         try {
           markTelemetryPrompted(options.stateFile, true)
         } catch {
@@ -851,7 +863,7 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
       }
       return {
         ...preview(),
-        persisted: saved,
+        persisted,
         applied,
       }
     }
@@ -865,10 +877,13 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
       }
     }
     const after = resolveEffectiveState()
-    let applied = mySeq === ackSeq && saved && after.enabled && !after.envDisabled
+    let applied = mySeq === ackSeq && saved && after.configEnabled && !after.envDisabled
     if (applied) {
       try {
-        writeTelemetryProgress(options.stateFile, { optOut: false, prompted: true })
+        writeTelemetryProgress(options.stateFile, {
+          optOut: false,
+          ...(input.disclosed === true && !after.prompted ? { prompted: true } : {}),
+        })
       } catch {
         applied = false
       }
@@ -879,7 +894,7 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     }
     return {
       ...preview(),
-      persisted: saved,
+      persisted: saved && applied,
       applied,
     }
   }
