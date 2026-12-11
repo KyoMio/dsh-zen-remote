@@ -352,7 +352,7 @@ export const ZH = {
   'admin.groupDeleted': '用户组已删除',
 
   'admin.publicUrl': '公网访问地址',
-  'admin.publicUrlHint': '保存后立即对新的邀请链接生效；留空则自动推断',
+  'admin.publicUrlHint': '保存后立即对新的邀请链接与手机访问地址生效；反代部署或公网端口与监听端口不同时请填写外部 HTTPS 地址',
   'admin.publicUrlFallback': '当前自动推断为 {url}',
   'admin.requireEmailVerification': '注册必须验证邮箱',
   'admin.requireEmailVerificationNeedsSmtp': '先在「发信服务」标签页配置发信服务才能开启',
@@ -957,7 +957,7 @@ export const EN: Record<LocaleKey, string> = {
   'admin.groupDeleted': 'Group deleted',
 
   'admin.publicUrl': 'Public URL',
-  'admin.publicUrlHint': 'Applies to new invite links immediately after saving; leave blank to auto-detect',
+  'admin.publicUrlHint': 'Applies immediately to new invite links and mobile PWA URLs; set your external HTTPS URL when using a reverse proxy or port forwarding',
   'admin.publicUrlFallback': 'Auto-detected for now: {url}',
   'admin.requireEmailVerification': 'Require email verification to sign up',
   'admin.requireEmailVerificationNeedsSmtp': 'Configure email delivery in the Email tab first',

@@ -41,7 +41,6 @@ import {
 } from '../dist/pwa-tunnel/protocol.js';
 import {
   computePwaTunnelState,
-  extractTrustedConsoleOrigin,
 } from '../dist/pwa-tunnel/routes.js';
 import { PROBE_HEADER, PROBE_PATH, WildcardProbeRegistry, verifyWildcardDomain } from '../dist/pwa-tunnel/probe.js';
 import { PwaGrantStore } from '../dist/pwa-tunnel/grants.js';
@@ -1698,8 +1697,8 @@ describe('Full Gateway Wildcard PWA Tunnel End-to-End', () => {
   });
 });
 
-describe('Review R2 Regressions: Native TLS Fallback, QR Capacity v9-v13 & Stale UI Guards', () => {
-  test('Finding #2: native TLS ready without publicUrl across request/background/topology + spoofing resistance', async () => {
+describe('Review R2-R4 Regressions: Authoritative Public URL, Dual-Port Isolation, QR Capacity & Stale UI Guards', () => {
+  test('Finding #2 / R3 #1: authoritative publicUrl isolation across two networks and alternating entry ports', async () => {
     const store = new SqliteStore({
       seed: { allowSignup: false, maxNetworksPerUser: 3, defaultMaxPeers: 8, relayRateKbps: 1024 },
     });
@@ -1712,32 +1711,46 @@ describe('Review R2 Regressions: Native TLS Fallback, QR Capacity v9-v13 & Stale
       }),
       getActiveCertSan: () => ['gw.example.test', '*.gw.example.test'],
     };
+    const fakeExternalTls = {
+      getRuntimeFlags: () => ({
+        tlsEnabled: false,
+        activeCertExpired: false,
+        activeCertExpiringSoon: false,
+        reloadFailed: false,
+      }),
+      getActiveCertSan: () => [],
+    };
     try {
-      await store.updateExtendedSettings({ pwaTunnelEnabled: true });
-      const bgState = await computePwaTunnelState({
+      await store.updateExtendedSettings({ pwaTunnelEnabled: true, pwaBaseDomain: 'proxy.example.test' });
+      const bgNative = await computePwaTunnelState({
         store,
         tls: fakeTls,
         fallbackPublicPort: 19393,
       });
-      const reqState = await computePwaTunnelState({
-        store,
-        tls: fakeTls,
-        req: {
-          headers: { host: 'gw.example.test:19393' },
-          socket: { encrypted: true },
-        },
-        fallbackPublicPort: 19393,
-      });
-      await store.updateExtendedSettings({ publicUrl: 'https://gw.example.test:19393' });
-      const explicitState = await computePwaTunnelState({ store, tls: fakeTls });
+      assert.equal(bgNative.status, 'ready');
+      assert.equal(bgNative.reason, 'ok');
+      assert.equal(bgNative.publicPort, 19393);
+      assert.equal(bgNative.consoleHost, null);
+      assert.equal(bgNative.consoleCoveredByCert, null);
 
-      assert.equal(bgState.status, 'ready');
-      assert.equal(bgState.reason, 'ok');
-      assert.equal(bgState.publicPort, 19393);
-      assert.equal(reqState.status, 'ready');
-      assert.equal(reqState.publicPort, 19393);
-      assert.equal(explicitState.status, 'ready');
-      assert.equal(explicitState.publicPort, 19393);
+      const blankExternal = await computePwaTunnelState({
+        store,
+        tls: fakeExternalTls,
+        fallbackPublicPort: 19393,
+      });
+      assert.equal(blankExternal.status, 'misconfigured');
+      assert.equal(blankExternal.reason, 'http_public_url');
+
+      await store.updateExtendedSettings({ publicUrl: 'https://gw.example.test:24443' });
+      const explicitNative = await computePwaTunnelState({
+        store,
+        tls: fakeTls,
+        fallbackPublicPort: 19393,
+      });
+      assert.equal(explicitNative.status, 'ready');
+      assert.equal(explicitNative.publicPort, 24443);
+      assert.equal(explicitNative.consoleHost, 'gw.example.test');
+      assert.equal(explicitNative.consoleCoveredByCert, true);
 
       const explicitHttp = evaluatePwaTunnelState({
         pwaTunnelEnabled: true,
@@ -1752,28 +1765,36 @@ describe('Review R2 Regressions: Native TLS Fallback, QR Capacity v9-v13 & Stale
       });
       assert.equal(explicitHttp.status, 'misconfigured');
       assert.equal(explicitHttp.reason, 'http_public_url');
-
-      assert.equal(
-        extractTrustedConsoleOrigin({ headers: { host: '127.0.0.1:19393' }, socket: { encrypted: true } }),
-        null,
-      );
-      assert.equal(
-        extractTrustedConsoleOrigin({ headers: { host: 'gw.example.test:19393' }, socket: {} }),
-        null,
-      );
-      assert.equal(
-        extractTrustedConsoleOrigin({ headers: { host: 'd-0123456789abcdef.gw.example.test:19393' }, socket: { encrypted: true } }),
-        null,
-      );
-      assert.equal(
-        extractTrustedConsoleOrigin({ headers: { host: 'gw.example.test:19393' }, socket: { encrypted: true } }),
-        'https://gw.example.test:19393',
-      );
     } finally {
       await store.close();
     }
 
-    const dataDir = fs.mkdtempSync(path.join(TMP_ROOT, 'native-no-publicurl-'));
+    const connectAuthedPeer = async (wsBase, netId, joinKey, name, tls) => {
+      const id = generatePeerIdentity();
+      const routeId = deriveHostedRouteId(netId, id.nodeId);
+      const conn = await connectWs(`${wsBase}/peer/v1/ws`, tls ? { rejectUnauthorized: false } : {});
+      const ch = await conn.nextJson();
+      const ts = Date.now();
+      conn.ws.send(JSON.stringify({
+        type: 'auth',
+        networkId: netId,
+        nodeId: id.nodeId,
+        publicKeyHex: id.publicKeyHex,
+        timestamp: ts,
+        signatureHex: id.signChallenge(netId, ch.challengeHex, ts),
+        name,
+        joinKeyProofHex: createHmac('sha256', Buffer.from(joinKey, 'utf8'))
+          .update(`zr-join-v1|${netId}|${id.nodeId}|${ch.challengeHex}`)
+          .digest('hex'),
+      }));
+      const welcome = await conn.nextJson();
+      assert.equal(welcome.type, 'welcome');
+      assert.equal(welcome.status, 'authorized');
+      return { id, routeId, conn };
+    };
+
+    // Scenario 1: Native TLS with blank publicUrl -> locked to listener port, then explicit :24443 across alternating ports
+    const dataDir = fs.mkdtempSync(path.join(TMP_ROOT, 'native-multi-port-'));
     const cert = generateSanCert({
       cn: 'gw.example.test',
       san: 'DNS:gw.example.test,DNS:*.gw.example.test,IP:127.0.0.1',
@@ -1790,70 +1811,194 @@ describe('Review R2 Regressions: Native TLS Fallback, QR Capacity v9-v13 & Stale
       defaultMaxPeers: 8,
       relayRateKbps: 10240,
     });
+    let peerA = null;
+    let peerB = null;
     try {
-      const loginPlain = await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+      await gw.store.createUser({
+        email: 'alice@example.com',
+        passwordHash: await hashPassword('StrongAlicePassword#2026'),
+        role: 'user',
+      });
+      await gw.store.createUser({
+        email: 'bob@example.com',
+        passwordHash: await hashPassword('StrongBobPassword#2026'),
+        role: 'user',
+      });
+      const adminCookie = (await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
         body: { email: 'admin@local', password: 'StrongAdminPassword#2026' },
-      });
-      const adminCookie = loginPlain.cookie;
-      const netRes = await apiJson(gw.base, 'POST', '/api/v1/networks', {
-        cookie: adminCookie,
-        body: { name: 'Native Wildcard Net', admissionMode: 'both', maxPeers: 8 },
-      });
-      const netId = netRes.json.data.id;
-      const peerId = generatePeerIdentity();
-      await gw.store.upsertMemberJoinAttempt({
-        networkId: netId,
-        nodeId: peerId.nodeId,
-        publicKeyHex: peerId.publicKeyHex,
-        name: 'Mac Studio',
-        joinKeyMatched: true,
-        isReconnect: false,
-      });
+      })).cookie;
+      const aliceCookie = (await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'alice@example.com', password: 'StrongAlicePassword#2026' },
+      })).cookie;
+      const bobCookie = (await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'bob@example.com', password: 'StrongBobPassword#2026' },
+      })).cookie;
+
+      const netARot = await apiJson(
+        gw.base,
+        'POST',
+        `/api/v1/networks/${(await apiJson(gw.base, 'POST', '/api/v1/networks', { cookie: aliceCookie, body: { name: 'Alice Net', admissionMode: 'both', maxPeers: 8 } })).json.data.id}/rotate-key`,
+        { cookie: aliceCookie, body: { inviteMaxUses: 10, inviteTtlHours: 1 } },
+      );
+      const netA = netARot.json.data;
+      const netBRot = await apiJson(
+        gw.base,
+        'POST',
+        `/api/v1/networks/${(await apiJson(gw.base, 'POST', '/api/v1/networks', { cookie: bobCookie, body: { name: 'Bob Net', admissionMode: 'both', maxPeers: 8 } })).json.data.id}/rotate-key`,
+        { cookie: bobCookie, body: { inviteMaxUses: 10, inviteTtlHours: 1 } },
+      );
+      const netB = netBRot.json.data;
 
       await apiJson(gw.base, 'PUT', '/api/v1/admin/tls/certificate', {
         cookie: adminCookie,
         body: { certPem: cert.certPem, keyPem: cert.keyPem, enableTls: true },
       });
-      await apiJson(`https://127.0.0.1:${gw.port}`, 'PATCH', '/api/v1/admin/settings', {
+      const tlsBase = `https://127.0.0.1:${gw.port}`;
+      const wssBase = `wss://127.0.0.1:${gw.port}`;
+      await apiJson(tlsBase, 'PATCH', '/api/v1/admin/settings', {
         cookie: adminCookie,
         body: { pwaTunnelEnabled: true },
         rejectUnauthorized: false,
       });
 
-      // Unauthenticated forged Host header must not poison observed origin
-      const spoofRes = await apiJson(`https://127.0.0.1:${gw.port}`, 'GET', '/', {
-        headers: { host: 'evil.example.test:9999' },
-        rejectUnauthorized: false,
-      });
-      assert.ok(spoofRes.status >= 200);
+      peerA = await connectAuthedPeer(wssBase, netA.id, netA.joinKey, 'Alice Mac', true);
+      peerB = await connectAuthedPeer(wssBase, netB.id, netB.joinKey, 'Bob Mac', true);
 
-      const coldBgSnap = await gw.hub.renderTopology(netId);
-      assert.equal(coldBgSnap?.pwaTunnel?.status, 'ready');
-      assert.equal(coldBgSnap?.pwaTunnel?.reason, 'ok');
-      assert.equal(coldBgSnap?.pwaTunnel?.publicPort, gw.port);
-      assert.equal(coldBgSnap?.pwaTunnel?.consoleHost, null);
-      assert.match(coldBgSnap?.members[0]?.pwaUrl ?? '', new RegExp(`^https://d-[a-f0-9]{16}\\.gw\\.example\\.test:${gw.port}$`));
+      const expectedBlankUrlA = `https://d-${peerA.routeId}.gw.example.test:${gw.port}`;
+      const expectedBlankUrlB = `https://d-${peerB.routeId}.gw.example.test:${gw.port}`;
 
-      // Authenticated HTTPS console call records trusted external console origin
-      const httpsTopo = await apiJson(`https://127.0.0.1:${gw.port}`, 'GET', `/api/v1/networks/${netId}/topology`, {
+      const queryAssign = async (peer, netId, hostHeader) => {
+        const ts = Date.now();
+        const pathname = '/api/v1/hosted-pwa/assignment';
+        return apiJson(tlsBase, 'GET', pathname, {
+          headers: {
+            host: hostHeader,
+            'x-zr-network-id': netId,
+            'x-zr-node-id': peer.id.nodeId,
+            'x-zr-timestamp': String(ts),
+            'x-zr-signature': peer.id.signHostedAuth(netId, 'GET', pathname, ts),
+          },
+          rejectUnauthorized: false,
+        });
+      };
+
+      const assertBlankPortInvariant = async (requestHost) => {
+        const bgA = await gw.hub.renderTopology(netA.id);
+        assert.equal(bgA?.pwaTunnel?.status, 'ready');
+        assert.equal(bgA?.pwaTunnel?.consoleHost, null);
+        assert.equal(bgA?.pwaTunnel?.publicPort, gw.port);
+        assert.equal(bgA?.members[0]?.pwaUrl, expectedBlankUrlA);
+
+        const httpA = await apiJson(tlsBase, 'GET', `/api/v1/networks/${netA.id}/topology`, {
+          cookie: aliceCookie,
+          headers: { host: requestHost },
+          rejectUnauthorized: false,
+        });
+        assert.equal(httpA.json.data.pwaTunnel.publicPort, gw.port);
+        assert.equal(httpA.json.data.pwaTunnel.consoleHost, null);
+        assert.equal(httpA.json.data.members[0].pwaUrl, expectedBlankUrlA);
+
+        const grantA = await apiJson(tlsBase, 'POST', `/api/v1/networks/${netA.id}/members/${peerA.id.nodeId}/pwa-grant`, {
+          cookie: aliceCookie,
+          headers: { host: requestHost, origin: `https://${requestHost}` },
+          body: { autoApprove: true },
+          rejectUnauthorized: false,
+        });
+        assert.equal(grantA.status, 201);
+        assert.equal(grantA.json.data.publicUrl, expectedBlankUrlA);
+
+        const assignA = await queryAssign(peerA, netA.id, requestHost);
+        assert.equal(assignA.status, 200);
+        assert.equal(assignA.json.data.publicUrl, expectedBlankUrlA);
+        assert.equal(
+          assignA.json.data.statusUrl,
+          `https://gw.example.test:${gw.port}/api/v1/hosted-pwa/status?routeId=${peerA.routeId}`,
+        );
+      };
+
+      await assertBlankPortInvariant(`gw.example.test:${gw.port}`);
+
+      // Alternating authenticated user/peer/admin and anonymous spoof requests across :24443 and :gw.port must NEVER alter netA
+      for (const entryHost of ['gw.example.test:24443', `gw.example.test:${gw.port}`, 'gw.example.test:24443']) {
+        await apiJson(tlsBase, 'GET', `/api/v1/networks/${netB.id}/topology`, {
+          cookie: bobCookie,
+          headers: { host: entryHost },
+          rejectUnauthorized: false,
+        });
+        const bobAssign = await queryAssign(peerB, netB.id, entryHost);
+        assert.equal(bobAssign.json.data.publicUrl, expectedBlankUrlB);
+        const rt = await apiJson(tlsBase, 'GET', '/api/v1/admin/runtime', {
+          cookie: adminCookie,
+          headers: { host: entryHost },
+          rejectUnauthorized: false,
+        });
+        assert.equal(rt.json.data.pwaTunnel.publicPort, gw.port);
+        assert.equal(rt.json.data.pwaTunnel.consoleHost, null);
+        assert.equal(rt.json.data.pwaTunnel.consoleCoveredByCert, null);
+        await apiJson(tlsBase, 'GET', '/', {
+          headers: { host: 'evil.example.test:9999', 'x-forwarded-proto': 'https' },
+          rejectUnauthorized: false,
+        });
+        await assertBlankPortInvariant(`gw.example.test:${gw.port}`);
+      }
+
+      // Admin pins explicit external HTTPS URL -> both networks switch to :24443 and remain immune to LAN/WAN alternating access
+      await apiJson(tlsBase, 'PATCH', '/api/v1/admin/settings', {
         cookie: adminCookie,
-        headers: { host: `gw.example.test:${gw.port}` },
+        headers: { host: `gw.example.test:${gw.port}`, origin: `https://gw.example.test:${gw.port}` },
+        body: { publicUrl: 'https://gw.example.test:24443' },
         rejectUnauthorized: false,
       });
-      assert.equal(httpsTopo.status, 200);
-      assert.equal(httpsTopo.json.data.pwaTunnel.status, 'ready');
-      assert.equal(httpsTopo.json.data.pwaTunnel.consoleHost, 'gw.example.test');
-      assert.equal(httpsTopo.json.data.pwaTunnel.publicPort, gw.port);
 
-      const warmBgSnap = await gw.hub.renderTopology(netId);
-      assert.equal(warmBgSnap?.pwaTunnel?.consoleHost, 'gw.example.test');
-      assert.equal(warmBgSnap?.members[0]?.pwaUrl, httpsTopo.json.data.members[0].pwaUrl);
+      const expectedExplicitUrlA = `https://d-${peerA.routeId}.gw.example.test:24443`;
+      const expectedExplicitUrlB = `https://d-${peerB.routeId}.gw.example.test:24443`;
+      for (const entryHost of [`gw.example.test:${gw.port}`, 'gw.example.test:24443', `lan.example.test:${gw.port}`]) {
+        await apiJson(tlsBase, 'GET', `/api/v1/networks/${netB.id}/topology`, {
+          cookie: bobCookie,
+          headers: { host: entryHost },
+          rejectUnauthorized: false,
+        });
+        await queryAssign(peerB, netB.id, entryHost);
+        const rtExplicit = await apiJson(tlsBase, 'GET', '/api/v1/admin/runtime', {
+          cookie: adminCookie,
+          headers: { host: entryHost },
+          rejectUnauthorized: false,
+        });
+        assert.equal(rtExplicit.json.data.pwaTunnel.publicPort, 24443);
+        assert.equal(rtExplicit.json.data.pwaTunnel.consoleCoveredByCert, true);
+
+        const bgA = await gw.hub.renderTopology(netA.id);
+        const bgB = await gw.hub.renderTopology(netB.id);
+        assert.equal(bgA?.pwaTunnel?.publicPort, 24443);
+        assert.equal(bgB?.pwaTunnel?.publicPort, 24443);
+        assert.equal(bgA?.members[0]?.pwaUrl, expectedExplicitUrlA);
+        assert.equal(bgB?.members[0]?.pwaUrl, expectedExplicitUrlB);
+
+        const httpA = await apiJson(tlsBase, 'GET', `/api/v1/networks/${netA.id}/topology`, {
+          cookie: aliceCookie,
+          headers: { host: entryHost },
+          rejectUnauthorized: false,
+        });
+        assert.equal(httpA.json.data.pwaTunnel.publicPort, 24443);
+        assert.equal(httpA.json.data.members[0].pwaUrl, expectedExplicitUrlA);
+
+        const grantA = await apiJson(tlsBase, 'POST', `/api/v1/networks/${netA.id}/members/${peerA.id.nodeId}/pwa-grant`, {
+          cookie: aliceCookie,
+          headers: { host: entryHost, origin: `https://${entryHost}` },
+          body: { autoApprove: true },
+          rejectUnauthorized: false,
+        });
+        assert.equal(grantA.json.data.publicUrl, expectedExplicitUrlA);
+        assert.equal((await queryAssign(peerA, netA.id, entryHost)).json.data.publicUrl, expectedExplicitUrlA);
+      }
     } finally {
+      if (peerA !== null) await peerA.conn.close().catch(() => {});
+      if (peerB !== null) await peerB.conn.close().catch(() => {});
       await gw.close();
     }
 
-    // External TLS proxy mode propagates authenticated X-Forwarded-Proto=https to topology
-    const proxyDir = fs.mkdtempSync(path.join(TMP_ROOT, 'ext-proxy-observed-'));
+    // Scenario 2: External reverse-proxy mode requires explicit HTTPS publicUrl and resists X-Forwarded-Proto/Host drift
+    const proxyDir = fs.mkdtempSync(path.join(TMP_ROOT, 'ext-proxy-authoritative-'));
     const gwExt = await startGateway({
       port: 0,
       udpAltPort: 0,
@@ -1868,44 +2013,116 @@ describe('Review R2 Regressions: Native TLS Fallback, QR Capacity v9-v13 & Stale
       trustedProxies: ['127.0.0.1'],
       pwaBaseDomain: 'proxy.example.test',
     });
+    let extPeerA = null;
+    let extPeerB = null;
     try {
-      const login = await apiJson(gwExt.base, 'POST', '/api/v1/auth/login', {
+      await gwExt.store.createUser({
+        email: 'alice@example.com',
+        passwordHash: await hashPassword('StrongAlicePassword#2026'),
+        role: 'user',
+      });
+      await gwExt.store.createUser({
+        email: 'bob@example.com',
+        passwordHash: await hashPassword('StrongBobPassword#2026'),
+        role: 'user',
+      });
+      const adminCookie = (await apiJson(gwExt.base, 'POST', '/api/v1/auth/login', {
         body: { email: 'admin@local', password: 'StrongAdminPassword#2026' },
-      });
-      const netRes = await apiJson(gwExt.base, 'POST', '/api/v1/networks', {
-        cookie: login.cookie,
-        body: { name: 'Proxy Net', admissionMode: 'both', maxPeers: 8 },
-      });
-      const netId = netRes.json.data.id;
-      const beforeTopo = await apiJson(gwExt.base, 'GET', `/api/v1/networks/${netId}/topology`, {
-        cookie: login.cookie,
-      });
-      assert.equal(beforeTopo.json.data.pwaTunnel.reason, 'http_public_url');
+      })).cookie;
+      const aliceCookie = (await apiJson(gwExt.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'alice@example.com', password: 'StrongAlicePassword#2026' },
+      })).cookie;
+      const bobCookie = (await apiJson(gwExt.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'bob@example.com', password: 'StrongBobPassword#2026' },
+      })).cookie;
 
-      const proxiedTopo = await apiJson(gwExt.base, 'GET', `/api/v1/networks/${netId}/topology`, {
-        cookie: login.cookie,
+      const netA = (await apiJson(
+        gwExt.base,
+        'POST',
+        `/api/v1/networks/${(await apiJson(gwExt.base, 'POST', '/api/v1/networks', { cookie: aliceCookie, body: { name: 'Proxy A', admissionMode: 'both', maxPeers: 8 } })).json.data.id}/rotate-key`,
+        { cookie: aliceCookie, body: { inviteMaxUses: 10, inviteTtlHours: 1 } },
+      )).json.data;
+      const netB = (await apiJson(
+        gwExt.base,
+        'POST',
+        `/api/v1/networks/${(await apiJson(gwExt.base, 'POST', '/api/v1/networks', { cookie: bobCookie, body: { name: 'Proxy B', admissionMode: 'both', maxPeers: 8 } })).json.data.id}/rotate-key`,
+        { cookie: bobCookie, body: { inviteMaxUses: 10, inviteTtlHours: 1 } },
+      )).json.data;
+
+      const wsBase = `ws://127.0.0.1:${gwExt.port}`;
+      extPeerA = await connectAuthedPeer(wsBase, netA.id, netA.joinKey, 'Ext A', false);
+      extPeerB = await connectAuthedPeer(wsBase, netB.id, netB.joinKey, 'Ext B', false);
+
+      // Even authenticated X-Forwarded-Proto=https + Host does NOT flip blank publicUrl into ready
+      await apiJson(gwExt.base, 'GET', `/api/v1/networks/${netB.id}/topology`, {
+        cookie: bobCookie,
+        headers: { host: 'console.proxy.example.test:19393', 'x-forwarded-proto': 'https' },
+      });
+      const tsB = Date.now();
+      await apiJson(gwExt.base, 'GET', '/api/v1/hosted-pwa/assignment', {
         headers: {
-          host: 'console.proxy.example.test',
+          host: 'console.proxy.example.test:24443',
           'x-forwarded-proto': 'https',
+          'x-zr-network-id': netB.id,
+          'x-zr-node-id': extPeerB.id.nodeId,
+          'x-zr-timestamp': String(tsB),
+          'x-zr-signature': extPeerB.id.signHostedAuth(netB.id, 'GET', '/api/v1/hosted-pwa/assignment', tsB),
         },
       });
-      assert.equal(proxiedTopo.status, 200);
-      assert.equal(proxiedTopo.json.data.pwaTunnel.status, 'ready');
-      assert.equal(proxiedTopo.json.data.pwaTunnel.consoleHost, 'console.proxy.example.test');
+      assert.equal((await gwExt.hub.renderTopology(netA.id))?.pwaTunnel?.reason, 'http_public_url');
+      assert.equal(
+        (await apiJson(gwExt.base, 'GET', `/api/v1/networks/${netA.id}/topology`, { cookie: aliceCookie })).json.data.pwaTunnel.reason,
+        'http_public_url',
+      );
+      assert.equal(
+        (await apiJson(gwExt.base, 'GET', '/api/v1/admin/runtime', { cookie: adminCookie })).json.data.pwaTunnel.reason,
+        'http_public_url',
+      );
 
-      const bgAfterProxy = await gwExt.hub.renderTopology(netId);
-      assert.equal(bgAfterProxy?.pwaTunnel?.status, 'ready');
-      assert.equal(bgAfterProxy?.pwaTunnel?.consoleHost, 'console.proxy.example.test');
+      // Admin configures explicit external HTTPS URL -> pinned across alternating port accesses
+      await apiJson(gwExt.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { publicUrl: 'https://console.proxy.example.test:24443' },
+      });
+      const expectedExtA = `https://d-${extPeerA.routeId}.proxy.example.test:24443`;
+      const expectedExtB = `https://d-${extPeerB.routeId}.proxy.example.test:24443`;
+
+      for (const reqHost of ['console.proxy.example.test:19393', 'console.proxy.example.test:24443']) {
+        await apiJson(gwExt.base, 'GET', `/api/v1/networks/${netB.id}/topology`, {
+          cookie: bobCookie,
+          headers: { host: reqHost, 'x-forwarded-proto': 'https' },
+        });
+        const bgA = await gwExt.hub.renderTopology(netA.id);
+        const bgB = await gwExt.hub.renderTopology(netB.id);
+        assert.equal(bgA?.pwaTunnel?.status, 'ready');
+        assert.equal(bgA?.pwaTunnel?.consoleHost, 'console.proxy.example.test');
+        assert.equal(bgA?.pwaTunnel?.publicPort, 24443);
+        assert.equal(bgA?.members[0]?.pwaUrl, expectedExtA);
+        assert.equal(bgB?.members[0]?.pwaUrl, expectedExtB);
+
+        const grantA = await apiJson(gwExt.base, 'POST', `/api/v1/networks/${netA.id}/members/${extPeerA.id.nodeId}/pwa-grant`, {
+          cookie: aliceCookie,
+          headers: { host: reqHost, origin: `https://${reqHost}`, 'x-forwarded-proto': 'https' },
+          body: { autoApprove: true },
+        });
+        assert.equal(grantA.status, 201);
+        assert.equal(grantA.json.data.publicUrl, expectedExtA);
+      }
 
       const unknownSubRes = await apiJson(gwExt.base, 'GET', '/', {
-        headers: {
-          host: 'unknown.proxy.example.test',
-          'x-forwarded-proto': 'https',
-        },
+        headers: { host: 'unknown.proxy.example.test:24443', 'x-forwarded-proto': 'https' },
       });
       assert.equal(unknownSubRes.status, 404);
       assert.ok(unknownSubRes.text.includes('Device Not Found'));
+
+      const consoleHitRes = await apiJson(gwExt.base, 'GET', '/api/v1/auth/me', {
+        cookie: aliceCookie,
+        headers: { host: 'console.proxy.example.test:24443', 'x-forwarded-proto': 'https' },
+      });
+      assert.equal(consoleHitRes.status, 200);
     } finally {
+      if (extPeerA !== null) await extPeerA.conn.close().catch(() => {});
+      if (extPeerB !== null) await extPeerB.conn.close().catch(() => {});
       await gwExt.close();
     }
   });

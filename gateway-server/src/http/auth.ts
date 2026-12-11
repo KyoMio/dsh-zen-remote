@@ -211,8 +211,6 @@ export interface RouteContext {
     grants?: PwaGrantStore;
     isPeerOnline?: (networkId: string, nodeId: string) => boolean;
     probeRequestFn?: ProbeRequestFn;
-    observeConsoleRequest?: (req: IncomingMessage) => void;
-    getObservedConsoleUrl?: () => string | null;
     getFallbackPublicPort?: () => number | null;
   };
 }
@@ -398,7 +396,6 @@ export async function requireUser(ctx: RouteContext): Promise<UserRecord> {
   if (token !== null) {
     const user = await ctx.store.getSessionUser(hashToken(token), Date.now());
     if (user !== null) {
-      ctx.pwaTunnel?.observeConsoleRequest?.(ctx.req);
       return user;
     }
   }
@@ -443,7 +440,6 @@ export async function requireAdmin(ctx: RouteContext): Promise<UserRecord> {
     if (adminApiKeyHash === null || !constantTimeEqualText(hashToken(bearer), adminApiKeyHash)) {
       throw new ApiError(401, 'INVALID_API_KEY', 'invalid admin API key');
     }
-    ctx.pwaTunnel?.observeConsoleRequest?.(ctx.req);
     return SYSTEM_API_ADMIN;
   }
   const user = await requireUser(ctx);

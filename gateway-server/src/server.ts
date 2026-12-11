@@ -3,7 +3,7 @@
 import http from 'node:http';
 import { IncomingMessage, ServerResponse } from 'node:http';
 
-import { buildAuthRoutes, isCrossSiteWrite, matchRoute, NOOP_RUNTIME_STATS, requestClientIp, requestIsHttps, sendError, storeErrorToApiError } from './http/auth.js';
+import { buildAuthRoutes, isCrossSiteWrite, matchRoute, NOOP_RUNTIME_STATS, requestClientIp, sendError, storeErrorToApiError } from './http/auth.js';
 import type {
   ApiServerConfig,
   GatewayHooks,
@@ -30,7 +30,6 @@ import { PwaGrantStore } from './pwa-tunnel/grants.js';
 import { WildcardProbeRegistry, type ProbeRequestFn } from './pwa-tunnel/probe.js';
 import {
   buildPwaTunnelRoutes,
-  extractTrustedConsoleOrigin,
   isLoopbackHostname,
   resolveIncomingPwaTarget,
   resolvePwaTunnelRequestState,
@@ -106,8 +105,6 @@ export interface GatewayApiServerOptions {
     grants?: PwaGrantStore;
     isPeerOnline?: (networkId: string, nodeId: string) => boolean;
     probeRequestFn?: ProbeRequestFn;
-    observeConsoleRequest?: (req: IncomingMessage) => void;
-    getObservedConsoleUrl?: () => string | null;
     getFallbackPublicPort?: () => number | null;
   };
 }
@@ -243,18 +240,12 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
   const probeRegistry = hasPwaTunnel ? (options.pwaTunnel?.probeRegistry ?? new WildcardProbeRegistry()) : null;
   const grantStore = hasPwaTunnel ? (options.pwaTunnel?.grants ?? new PwaGrantStore()) : undefined;
   const pwaTunnel = hasPwaTunnel ? options.pwaTunnel?.tunnel : undefined;
-  let fallbackObservedUrl: string | null = null;
   const fallbackPort =
     options.runtimeMeta !== undefined &&
     Number.isInteger(options.runtimeMeta.listenPort) &&
     options.runtimeMeta.listenPort > 0
       ? options.runtimeMeta.listenPort
       : null;
-  const observeConsoleRequest = options.pwaTunnel?.observeConsoleRequest ?? ((req: IncomingMessage): void => {
-    const origin = extractTrustedConsoleOrigin(req);
-    if (origin !== null) fallbackObservedUrl = origin;
-  });
-  const getObservedConsoleUrl = options.pwaTunnel?.getObservedConsoleUrl ?? (() => fallbackObservedUrl);
   const getFallbackPublicPort = options.pwaTunnel?.getFallbackPublicPort ?? (() => fallbackPort);
 
   const deps: DispatchDeps = {
@@ -284,8 +275,6 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
           grants: grantStore,
           isPeerOnline: options.pwaTunnel?.isPeerOnline,
           probeRequestFn: options.pwaTunnel?.probeRequestFn,
-          observeConsoleRequest,
-          getObservedConsoleUrl,
           getFallbackPublicPort,
         },
       } : {}),
@@ -311,11 +300,9 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
     if (hostname === null || isLoopbackHostname(hostname)) return false;
 
     const { ext, state } = await resolvePwaTunnelRequestState({
-      req,
       store: cachedStore,
       tls: options.tls,
       configPublicUrl: options.publicUrl,
-      lastConsoleUrl: getObservedConsoleUrl(),
       fallbackPublicPort: getFallbackPublicPort(),
     });
     const probeBase = state.baseDomain ?? ext.pwaBaseDomain ?? state.suggestedBaseDomain;

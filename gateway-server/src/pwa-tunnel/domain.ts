@@ -36,7 +36,6 @@ export interface EvaluatePwaTunnelInput {
   pwaExternalProxyVerifiedAt: string | null;
   effectivePublicUrl: string | null;
   fallbackPublicPort?: number | null;
-  transportIsHttps?: boolean;
   tlsEnabled: boolean;
   certSan: readonly string[];
   locale?: 'zh' | 'en';
@@ -306,11 +305,11 @@ export function evaluatePwaTunnelState(input: EvaluatePwaTunnelInput): PwaTunnel
       ? input.fallbackPublicPort
       : null;
   const publicPort = parsed.port ?? (input.effectivePublicUrl === null && input.tlsEnabled ? validFallbackPort : null);
-  const isHttps = parsed.isHttps || (input.effectivePublicUrl === null && (input.tlsEnabled || input.transportIsHttps === true));
+  const isHttps = parsed.isHttps || (input.effectivePublicUrl === null && input.tlsEnabled);
   const suggestedBaseDomain = pickSuggestedBaseDomain(tlsMode, detectedWildcardBases, consoleHost);
   const consoleCoveredByCert =
-    tlsMode === 'native'
-      ? consoleHost !== null && sanCoversHost(input.certSan, consoleHost)
+    tlsMode === 'native' && consoleHost !== null
+      ? sanCoversHost(input.certSan, consoleHost)
       : null;
 
   const effectiveBaseCandidate = tlsMode === 'native' ? suggestedBaseDomain : configuredBase;

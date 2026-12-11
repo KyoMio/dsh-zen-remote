@@ -445,8 +445,6 @@ async function handlePatchMember(ctx: RouteContext, params: Record<string, strin
       store: ctx.store,
       tls: ctx.tls,
       configPublicUrl: ctx.config.publicUrl,
-      req: ctx.req,
-      observedPublicUrl: ctx.pwaTunnel.getObservedConsoleUrl?.(),
       fallbackPublicPort: ctx.pwaTunnel.getFallbackPublicPort?.(),
     });
     const validation = validateDeviceSubdomain(body['pwaSubdomain'], {

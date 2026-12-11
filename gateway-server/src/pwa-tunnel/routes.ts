@@ -5,7 +5,6 @@ import {
   SlidingWindowRateLimiter,
   readJsonObjectBody,
   requestClientIp,
-  requestIsHttps,
   requireAdmin,
   requireUser,
   runHook,
@@ -25,7 +24,7 @@ import type {
   GatewayStore,
   MemberRecord,
 } from '../store/types.js';
-import { sanitizeRedirectHost, type GatewayTlsBridge } from '../tls/dual-protocol-server.js';
+import { type GatewayTlsBridge } from '../tls/dual-protocol-server.js';
 import {
   deriveHostedRouteId,
   evaluatePwaTunnelState,
@@ -33,6 +32,7 @@ import {
   matchPwaRequestLabel,
   normalizeBaseDomain,
   resolveDevicePwaAddress,
+  sanCoversHost,
   type PwaTunnelState,
 } from './domain.js';
 import { verifyWildcardDomain } from './probe.js';
@@ -53,7 +53,7 @@ export interface MemberPwaTopologyFields {
 
 export interface EffectivePublicUrlResolution {
   url: string | null;
-  source: 'settings' | 'env' | 'request' | 'none';
+  source: 'settings' | 'env' | 'none';
 }
 
 export interface IncomingPwaRouteMatch {
@@ -69,35 +69,20 @@ export function isLoopbackHostname(hostname: string): boolean {
   return hostname === '127.0.0.1' || hostname === '::1' || hostname === 'localhost';
 }
 
-export function extractTrustedConsoleOrigin(req: IncomingMessage): string | null {
-  if (!requestIsHttps(req)) return null;
-  const rawHost = readSingleHeader(req, 'host');
-  const safeHost = sanitizeRedirectHost(rawHost);
-  if (safeHost === null) return null;
-  const hostname = extractHostnameFromHeader(safeHost);
-  if (hostname === null || isLoopbackHostname(hostname)) return null;
-  if (hostname.startsWith('d-') || hostname.startsWith('zr-probe-')) return null;
-  return `https://${safeHost}`;
-}
-
 export async function resolvePwaTunnelRequestState(opts: {
-  req: IncomingMessage;
   store: GatewayStore;
   tls?: Pick<GatewayTlsBridge, 'getRuntimeFlags' | 'getActiveCertSan'>;
   configPublicUrl?: string;
-  lastConsoleUrl?: string | null;
   fallbackPublicPort?: number | null;
   ext?: ExtendedSystemSettings;
 }): Promise<{ ext: ExtendedSystemSettings; state: PwaTunnelState }> {
   const ext = opts.ext ?? await opts.store.getExtendedSettings();
   const tlsEnabled = opts.tls?.getRuntimeFlags().tlsEnabled ?? false;
   const certSan = opts.tls?.getActiveCertSan?.() ?? [];
-  const effectiveUrl =
-    typeof ext.publicUrl === 'string' && ext.publicUrl.length > 0
-      ? ext.publicUrl
-      : typeof opts.configPublicUrl === 'string' && opts.configPublicUrl.length > 0
-        ? opts.configPublicUrl
-        : opts.lastConsoleUrl ?? null;
+  const effective = resolveEffectivePublicUrl({
+    extPublicUrl: ext.publicUrl,
+    configPublicUrl: opts.configPublicUrl,
+  });
 
   const state = evaluatePwaTunnelState({
     pwaTunnelEnabled: ext.pwaTunnelEnabled,
@@ -105,9 +90,8 @@ export async function resolvePwaTunnelRequestState(opts: {
     pwaAllowUserSubdomain: ext.pwaAllowUserSubdomain,
     pwaExternalProxyVerifiedBase: ext.pwaExternalProxyVerifiedBase,
     pwaExternalProxyVerifiedAt: ext.pwaExternalProxyVerifiedAt,
-    effectivePublicUrl: effectiveUrl,
+    effectivePublicUrl: effective.url,
     fallbackPublicPort: opts.fallbackPublicPort,
-    transportIsHttps: tlsEnabled || requestIsHttps(opts.req),
     tlsEnabled,
     certSan,
     locale: 'zh',
@@ -120,7 +104,6 @@ export async function resolveIncomingPwaTarget(opts: {
   store: GatewayStore;
   tls?: Pick<GatewayTlsBridge, 'getRuntimeFlags' | 'getActiveCertSan'>;
   configPublicUrl?: string;
-  lastConsoleUrl?: string | null;
   fallbackPublicPort?: number | null;
   ext?: ExtendedSystemSettings;
   state?: PwaTunnelState;
@@ -131,11 +114,9 @@ export async function resolveIncomingPwaTarget(opts: {
   const state =
     opts.state ??
     (await resolvePwaTunnelRequestState({
-      req: opts.req,
       store: opts.store,
       tls: opts.tls,
       configPublicUrl: opts.configPublicUrl,
-      lastConsoleUrl: opts.lastConsoleUrl,
       fallbackPublicPort: opts.fallbackPublicPort,
       ext: opts.ext,
     })).state;
@@ -167,25 +148,12 @@ export async function resolveIncomingPwaTarget(opts: {
 export function resolveEffectivePublicUrl(opts: {
   extPublicUrl: string | null;
   configPublicUrl?: string;
-  req?: IncomingMessage;
-  observedPublicUrl?: string | null;
 }): EffectivePublicUrlResolution {
   if (typeof opts.extPublicUrl === 'string' && opts.extPublicUrl.length > 0) {
     return { url: opts.extPublicUrl, source: 'settings' };
   }
   if (typeof opts.configPublicUrl === 'string' && opts.configPublicUrl.length > 0) {
     return { url: opts.configPublicUrl, source: 'env' };
-  }
-  if (opts.req !== undefined) {
-    const rawHost = opts.req.headers['host'];
-    const hostHeader = Array.isArray(rawHost) ? rawHost[0] : rawHost;
-    if (typeof hostHeader === 'string' && hostHeader.trim().length > 0) {
-      const proto = requestIsHttps(opts.req) ? 'https' : 'http';
-      return { url: `${proto}://${hostHeader.trim()}`, source: 'request' };
-    }
-  }
-  if (typeof opts.observedPublicUrl === 'string' && opts.observedPublicUrl.length > 0) {
-    return { url: opts.observedPublicUrl, source: 'request' };
   }
   return { url: null, source: 'none' };
 }
@@ -208,8 +176,6 @@ export async function computePwaTunnelState(opts: {
   store: GatewayStore;
   tls?: Pick<GatewayTlsBridge, 'getRuntimeFlags' | 'getActiveCertSan'>;
   configPublicUrl?: string;
-  req?: IncomingMessage;
-  observedPublicUrl?: string | null;
   fallbackPublicPort?: number | null;
   locale?: 'zh' | 'en';
 }): Promise<PwaTunnelState> {
@@ -217,8 +183,6 @@ export async function computePwaTunnelState(opts: {
   const effective = resolveEffectivePublicUrl({
     extPublicUrl: ext.publicUrl,
     configPublicUrl: opts.configPublicUrl,
-    req: opts.req,
-    observedPublicUrl: opts.observedPublicUrl,
   });
   const tlsEnabled = opts.tls?.getRuntimeFlags().tlsEnabled ?? false;
   const certSan = opts.tls?.getActiveCertSan?.() ?? [];
@@ -230,7 +194,6 @@ export async function computePwaTunnelState(opts: {
     pwaExternalProxyVerifiedAt: ext.pwaExternalProxyVerifiedAt,
     effectivePublicUrl: effective.url,
     fallbackPublicPort: opts.fallbackPublicPort,
-    transportIsHttps: tlsEnabled || (opts.req !== undefined && requestIsHttps(opts.req)),
     tlsEnabled,
     certSan,
     locale: opts.locale ?? 'zh',
@@ -331,12 +294,18 @@ async function verifyHostedPeerRequest(ctx: RouteContext): Promise<{
     throw new ApiError(401, 'INVALID_SIGNATURE', 'invalid hosted peer signature');
   }
 
-  ctx.pwaTunnel?.observeConsoleRequest?.(ctx.req);
   return { networkId, nodeId, member };
 }
 
-function buildPublicStunServers(ctx: RouteContext, state: PwaTunnelState): string[] {
-  const host = state.consoleHost;
+function resolveAssignmentConsoleHost(state: PwaTunnelState, certSan: readonly string[]): string | null {
+  if (state.consoleHost !== null) return state.consoleHost;
+  if (state.tlsMode === 'native' && state.baseDomain !== null && sanCoversHost(certSan, state.baseDomain)) {
+    return state.baseDomain;
+  }
+  return null;
+}
+
+function buildPublicStunServers(ctx: RouteContext, host: string | null): string[] {
   const meta = ctx.config.runtimeMeta;
   if (host === null || meta === undefined || meta.udpPort <= 0) return [];
   const servers = [`stun:${host}:${meta.udpPort}`];
@@ -353,8 +322,6 @@ async function handleGetHostedAssignment(ctx: RouteContext): Promise<void> {
     store: ctx.store,
     tls: ctx.tls,
     configPublicUrl: ctx.config.publicUrl,
-    req: ctx.req,
-    observedPublicUrl: ctx.pwaTunnel?.getObservedConsoleUrl?.(),
     fallbackPublicPort: ctx.pwaTunnel?.getFallbackPublicPort?.(),
     locale,
   });
@@ -380,9 +347,12 @@ async function handleGetHostedAssignment(ctx: RouteContext): Promise<void> {
     baseDomain: state.baseDomain,
     publicPort: state.publicPort,
   });
+  const certSan = ctx.tls?.getActiveCertSan?.() ?? [];
+  const consoleHost = resolveAssignmentConsoleHost(state, certSan);
   const portSuffix = state.publicPort !== null && state.publicPort !== 443 ? `:${state.publicPort}` : '';
-  const statusOrigin = state.consoleHost !== null ? `https://${state.consoleHost}${portSuffix}` : '';
+  const statusOrigin = consoleHost !== null ? `https://${consoleHost}${portSuffix}` : '';
   const statusUrl = `${statusOrigin}/api/v1/hosted-pwa/status?routeId=${encodeURIComponent(addr.routeId)}`;
+  const vapidHost = consoleHost ?? state.baseDomain;
   const generation = ctx.pwaTunnel?.tunnel?.getRouteGeneration(addr.routeId) ?? 1;
 
   sendOk(ctx.res, {
@@ -397,8 +367,8 @@ async function handleGetHostedAssignment(ctx: RouteContext): Promise<void> {
     fqdn: addr.fqdn,
     publicUrl: addr.publicUrl,
     statusUrl,
-    vapidSubject: state.consoleHost !== null ? `mailto:pwa@${state.consoleHost}` : 'mailto:pwa@localhost',
-    stunServers: buildPublicStunServers(ctx, state),
+    vapidSubject: vapidHost !== null ? `mailto:pwa@${vapidHost}` : 'mailto:pwa@localhost',
+    stunServers: buildPublicStunServers(ctx, consoleHost),
     tutorialUrl: state.tutorialUrl,
   });
 }
@@ -467,8 +437,6 @@ async function handleAdminVerifyWildcard(ctx: RouteContext): Promise<void> {
     store: ctx.store,
     tls: ctx.tls,
     configPublicUrl: ctx.config.publicUrl,
-    req: ctx.req,
-    observedPublicUrl: ctx.pwaTunnel?.getObservedConsoleUrl?.(),
     fallbackPublicPort: ctx.pwaTunnel?.getFallbackPublicPort?.(),
   });
 
@@ -545,8 +513,6 @@ async function handleCreatePwaGrant(ctx: RouteContext, params: Record<string, st
     store: ctx.store,
     tls: ctx.tls,
     configPublicUrl: ctx.config.publicUrl,
-    req: ctx.req,
-    observedPublicUrl: ctx.pwaTunnel?.getObservedConsoleUrl?.(),
     fallbackPublicPort: ctx.pwaTunnel?.getFallbackPublicPort?.(),
     locale: resolveRequestLocale(ctx),
   });
