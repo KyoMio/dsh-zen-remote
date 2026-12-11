@@ -530,13 +530,7 @@ export class PeerWsHub {
     this.maxClientWireCompatLevel = options.wireCompatRange?.maxClientLevel ?? GATEWAY_WIRE_COMPAT_LEVEL;
     this.hostedPwa = options.hostedPwa;
     this.onUnhandledUpgrade = options.onUnhandledUpgrade;
-    if (this.hostedPwa !== undefined) {
-      void Promise.resolve(this.hostedPwa.getWelcomeSummary())
-        .then((summary) => {
-          if (!this.closed) this.cachedHostedPwaWelcome = summary;
-        })
-        .catch(() => {});
-    }
+    this.refreshHostedPwaWelcome();
     this.limiter = new PeerRateLimiter({ now: this.now });
     void this.store
       .getSettings()
@@ -1367,7 +1361,8 @@ export class PeerWsHub {
     if (this.hostedPwa !== undefined && this.cachedHostedPwaWelcome === null) {
       try {
         this.cachedHostedPwaWelcome = await this.hostedPwa.getWelcomeSummary();
-      } catch {
+      } catch (err) {
+        console.warn('[gateway] hosted pwa welcome summary load failed:', err instanceof Error ? err.message : String(err));
       }
     }
 
@@ -1521,64 +1516,115 @@ export class PeerWsHub {
         return;
       }
     }
-    // 受月度配额约束的属主视图（非 admin 且组设了 monthlyRelayQuotaBytes）；null = 不受约束
+    const traffic = this.authorizeRelayTraffic({
+      conn,
+      networkId: conn.networkId,
+      bytes: buf.length,
+      isDataFrame,
+      scope: { networkId: conn.networkId, nodeId: conn.nodeId, peerNodeId: header.dstNodeId },
+    });
+    if (traffic.kind === 'defer_or_quota') {
+      if (allowDefer) {
+        const sourceAdmission = conn.stunAdmission;
+        const targetAdmission = target.stunAdmission;
+        if (this.relayMeter?.deferFrame(conn.networkId, buf.length, isDataFrame, () => {
+          if (conn.stunAdmission !== sourceAdmission || target.stunAdmission !== targetAdmission ||
+              this.conns.get(conn.networkId)?.get(conn.nodeId) !== conn ||
+              this.conns.get(conn.networkId)?.get(target.nodeId) !== target) return;
+          this.relayBinary(conn, buf, false);
+        })) return;
+      }
+      this.recordMonthlyQuotaDrop(conn.networkId);
+      return;
+    }
+    if (traffic.kind !== 'ok') {
+      return;
+    }
+    target.ws.send(buf, { binary: true }, () => {/* 写失败由 close 事件兜底 */});
+    if (traffic.usedMeter) {
+      return;
+    }
+    this.recordPendingRelayBytes(conn.networkId, conn.ownerId, buf.length);
+  }
+
+  private recordMonthlyQuotaDrop(networkId: string): void {
+    this.monthlyQuotaDroppedByNetwork.set(
+      networkId,
+      (this.monthlyQuotaDroppedByNetwork.get(networkId) ?? 0) + 1,
+    );
+  }
+
+  private recordPendingRelayBytes(networkId: string, ownerId: string, bytes: number): void {
+    // GC-fix-batch1 R5：放行的帧无条件记账——不限于 DATA、不要求快照已加载，保证与 flushMemberTelemetry 同口径。
+    this.networkOwnerById.set(networkId, ownerId);
+    this.pendingRelayBytesByOwner.set(
+      ownerId,
+      (this.pendingRelayBytesByOwner.get(ownerId) ?? 0) + bytes,
+    );
+  }
+
+  private authorizeRelayTraffic(opts: {
+    conn: ConnState;
+    networkId: string;
+    bytes: number;
+    isDataFrame: boolean;
+    scope: { networkId: string; nodeId: string; peerNodeId: string };
+  }):
+    | { kind: 'ok'; usedMeter: boolean }
+    | { kind: 'defer_or_quota' }
+    | { kind: 'quota' }
+    | { kind: 'rate' }
+    | { kind: 'unavailable' } {
+    const quota = this.currentOwnerQuota(opts.networkId);
     const meteredQuota =
       quota !== null && !quota.isAdmin && quota.monthlyRelayQuotaBytes !== null ? quota : null;
     let charge: (() => void) | null | undefined;
-    try { charge = this.relayMeter?.reserveFrame(conn.networkId, buf.length, isDataFrame, this.relayDirection(conn)); }
-    catch { return; }
-    if (charge === null && allowDefer) {
-      const sourceAdmission = conn.stunAdmission;
-      const targetAdmission = target.stunAdmission;
-      if (this.relayMeter?.deferFrame(conn.networkId, buf.length, isDataFrame, () => {
-        if (conn.stunAdmission !== sourceAdmission || target.stunAdmission !== targetAdmission ||
-            this.conns.get(conn.networkId)?.get(conn.nodeId) !== conn ||
-            this.conns.get(conn.networkId)?.get(target.nodeId) !== target) return;
-        this.relayBinary(conn, buf, false);
-      })) return;
+    try {
+      charge = this.relayMeter?.reserveFrame(opts.networkId, opts.bytes, opts.isDataFrame, this.relayDirection(opts.conn));
+    } catch (err) {
+      console.warn('[gateway] relay usage reserve failed:', err instanceof Error ? err.message : String(err));
+      return { kind: 'unavailable' };
     }
-    if (charge === null || (this.relayMeter === undefined &&
-        isDataFrame && meteredQuota !== null && meteredQuota.monthlyRelayQuotaBytes !== null &&
-        meteredQuota.dbUsedBytes + (this.pendingRelayBytesByOwner.get(meteredQuota.ownerId) ?? 0) >= meteredQuota.monthlyRelayQuotaBytes
-    )) {
-      // 月度配额耗尽：DATA 静默丢弃（可观测计数），控制帧照常转发
-      this.monthlyQuotaDroppedByNetwork.set(
-        conn.networkId,
-        (this.monthlyQuotaDroppedByNetwork.get(conn.networkId) ?? 0) + 1,
-      );
-      return;
+    if (charge === null) {
+      return { kind: 'defer_or_quota' };
+    }
+    if (
+      this.relayMeter === undefined &&
+      opts.isDataFrame &&
+      meteredQuota !== null &&
+      meteredQuota.monthlyRelayQuotaBytes !== null &&
+      meteredQuota.dbUsedBytes + (this.pendingRelayBytesByOwner.get(meteredQuota.ownerId) ?? 0) >=
+        meteredQuota.monthlyRelayQuotaBytes
+    ) {
+      this.recordMonthlyQuotaDrop(opts.networkId);
+      return { kind: 'quota' };
     }
     const configuredRateKbps = quota === null ? this.rateKbps : quota.relayRateKbps;
-    const distributed = this.relayAuthority?.metersNetwork(conn.networkId) ?? false;
-    const effectiveRateKbps = distributed && this.relayAuthority !== undefined
-      ? this.relayAuthority.rateShare(configuredRateKbps) : configuredRateKbps;
+    const distributed = this.relayAuthority?.metersNetwork(opts.networkId) ?? false;
+    const effectiveRateKbps =
+      distributed && this.relayAuthority !== undefined
+        ? this.relayAuthority.rateShare(configuredRateKbps)
+        : configuredRateKbps;
     const controlRateBytesPerSec = Math.min(
       this.controlRateMaxBytesPerSec,
       Math.max(64 * 1024, Math.ceil(effectiveRateKbps * 1024 * 0.12)),
     );
-    const scope = { networkId: conn.networkId, nodeId: conn.nodeId, peerNodeId: header.dstNodeId };
-    const allowed = isDataFrame
-      ? this.limiter.tryRelay(scope, buf.length, effectiveRateKbps, distributed)
-      : this.limiter.tryRelayControl(scope, buf.length, controlRateBytesPerSec);
+    const allowed = opts.isDataFrame
+      ? this.limiter.tryRelay(opts.scope, opts.bytes, effectiveRateKbps, distributed)
+      : this.limiter.tryRelayControl(opts.scope, opts.bytes, controlRateBytesPerSec);
     if (!allowed) {
-      return;
+      return { kind: 'rate' };
     }
     if (charge !== undefined) {
-      try { charge(); } catch { console.warn('[gateway] primary relay usage journal failed'); return; }
+      try {
+        charge();
+      } catch (err) {
+        console.warn('[gateway] primary relay usage journal failed:', err instanceof Error ? err.message : String(err));
+        return { kind: 'unavailable' };
+      }
+      return { kind: 'ok', usedMeter: true };
     }
-    target.ws.send(buf, { binary: true }, () => {/* 写失败由 close 事件兜底 */});
-    if (charge !== undefined) {
-      return;
-    }
-    // GC-fix-batch1 R5：放行的帧无条件记账——不限于 DATA、不要求快照已加载。
-    // 快照缺失（冷缓存）时旧代码漏记，flush 后扣不到、月度门禁判定值永久偏低
-    // （泄漏）；limiter 记账与 flushMemberTelemetry 落库都是全帧类型口径，这里的
-    // 未刷盘增量必须同口径才能与 dbUsedBytes 收敛。
-    this.networkOwnerById.set(conn.networkId, conn.ownerId);
-    this.pendingRelayBytesByOwner.set(
-      conn.ownerId,
-      (this.pendingRelayBytesByOwner.get(conn.ownerId) ?? 0) + buf.length,
-    );
+    return { kind: 'ok', usedMeter: false };
   }
 
   /** 拉取并返回一个网络的属主配额快照；网络/属主不存在或 store 暂不可用返回 null（不缓存） */
@@ -2366,7 +2412,10 @@ export class PeerWsHub {
 
     const topologyExtension =
       this.hostedPwa?.getTopologyExtension !== undefined
-        ? await this.hostedPwa.getTopologyExtension(networkId, members).catch(() => undefined)
+        ? await this.hostedPwa.getTopologyExtension(networkId, members).catch((err) => {
+            console.warn('[gateway] hosted pwa topology extension failed:', err instanceof Error ? err.message : String(err));
+            return undefined;
+          })
         : undefined;
 
     const rows: TopologyMemberRow[] = members.map((member) => {
@@ -2517,8 +2566,25 @@ export class PeerWsHub {
     if (conn === undefined || conn.state !== 'authorized' || conn.ws.readyState !== conn.ws.OPEN) {
       return false;
     }
-    conn.ws.send(buf, { binary: true }, () => {});
+    conn.ws.send(buf, { binary: true }, (err) => {
+      if (err && !this.closed) {
+        console.warn('[gateway] hosted pwa ws send failed:', err instanceof Error ? err.message : String(err));
+      }
+    });
     return true;
+  }
+
+  private refreshHostedPwaWelcome(): void {
+    if (this.hostedPwa === undefined || this.closed) return;
+    void Promise.resolve(this.hostedPwa.getWelcomeSummary())
+      .then((summary) => {
+        if (!this.closed) this.cachedHostedPwaWelcome = summary;
+      })
+      .catch((err) => {
+        if (!this.closed) {
+          console.warn('[gateway] hosted pwa welcome summary refresh failed:', err instanceof Error ? err.message : String(err));
+        }
+      });
   }
 
   /** Enforce gateway monthly quota and per-network/device rate cap for PWA tunnel bytes. */
@@ -2527,83 +2593,39 @@ export class PeerWsHub {
     nodeId: string,
     bytes: number,
     onLeaseSettled?: (ready: boolean) => void,
-  ): { allowed: boolean; retryAfterMs: number; deferred?: boolean } {
-    if (this.closed || bytes <= 0) return { allowed: false, retryAfterMs: 0 };
+  ): { allowed: boolean; retryAfterMs: number; deferred?: boolean; reason?: 'quota' | 'rate' | 'unavailable' } {
+    if (this.closed || bytes <= 0) return { allowed: false, retryAfterMs: 0, reason: 'unavailable' };
     const conn = this.conns.get(networkId)?.get(nodeId);
     if (conn === undefined || conn.state !== 'authorized') {
-      return { allowed: false, retryAfterMs: 0 };
+      return { allowed: false, retryAfterMs: 0, reason: 'unavailable' };
     }
-    const quota = this.currentOwnerQuota(networkId);
-    const meteredQuota =
-      quota !== null && !quota.isAdmin && quota.monthlyRelayQuotaBytes !== null ? quota : null;
-    if (
-      this.relayMeter === undefined &&
-      meteredQuota !== null &&
-      meteredQuota.monthlyRelayQuotaBytes !== null &&
-      meteredQuota.dbUsedBytes + (this.pendingRelayBytesByOwner.get(meteredQuota.ownerId) ?? 0) >=
-        meteredQuota.monthlyRelayQuotaBytes
-    ) {
-      this.monthlyQuotaDroppedByNetwork.set(
-        networkId,
-        (this.monthlyQuotaDroppedByNetwork.get(networkId) ?? 0) + 1,
-      );
-      return { allowed: false, retryAfterMs: 0 };
-    }
-
-    const direction = this.relayDirection(conn);
-    let charge: (() => void) | null | undefined;
-    try {
-      charge = this.relayMeter?.reserveFrame(networkId, bytes, true, direction);
-    } catch {
-      return { allowed: false, retryAfterMs: 0 };
-    }
-    if (charge === null) {
+    const result = this.authorizeRelayTraffic({
+      conn,
+      networkId,
+      bytes,
+      isDataFrame: true,
+      scope: { networkId, nodeId, peerNodeId: '__pwa__' },
+    });
+    if (result.kind === 'defer_or_quota') {
       if (onLeaseSettled !== undefined && this.relayMeter?.onLeaseSettled(networkId, true, onLeaseSettled)) {
         return { allowed: false, retryAfterMs: 0, deferred: true };
       }
-      this.monthlyQuotaDroppedByNetwork.set(
-        networkId,
-        (this.monthlyQuotaDroppedByNetwork.get(networkId) ?? 0) + 1,
-      );
-      return { allowed: false, retryAfterMs: 0 };
+      this.recordMonthlyQuotaDrop(networkId);
+      return { allowed: false, retryAfterMs: 0, reason: 'quota' };
     }
-
-    const configuredRateKbps = quota === null ? this.rateKbps : quota.relayRateKbps;
-    const distributed = this.relayAuthority?.metersNetwork(networkId) ?? false;
-    const effectiveRateKbps =
-      distributed && this.relayAuthority !== undefined
-        ? this.relayAuthority.rateShare(configuredRateKbps)
-        : configuredRateKbps;
-    const scope = { networkId, nodeId, peerNodeId: '__pwa__' };
-    if (!this.limiter.tryRelay(scope, bytes, effectiveRateKbps, distributed)) {
-      return { allowed: false, retryAfterMs: 50 };
+    if (result.kind === 'quota') return { allowed: false, retryAfterMs: 0, reason: 'quota' };
+    if (result.kind === 'rate') return { allowed: false, retryAfterMs: 50, reason: 'rate' };
+    if (result.kind === 'unavailable') return { allowed: false, retryAfterMs: 0, reason: 'unavailable' };
+    if (!result.usedMeter) {
+      this.recordPendingRelayBytes(networkId, conn.ownerId, bytes);
     }
-    if (charge !== undefined) {
-      try {
-        charge();
-      } catch {
-        return { allowed: false, retryAfterMs: 0 };
-      }
-      return { allowed: true, retryAfterMs: 0 };
-    }
-    this.networkOwnerById.set(networkId, conn.ownerId);
-    this.pendingRelayBytesByOwner.set(
-      conn.ownerId,
-      (this.pendingRelayBytesByOwner.get(conn.ownerId) ?? 0) + bytes,
-    );
     return { allowed: true, retryAfterMs: 0 };
   }
 
   /** Push `{ type: 'hosted-pwa-updated' }` to peers and refresh open SSE topology streams. */
   notifyHostedPwaUpdated(networkId?: string, nodeId?: string): void {
     if (this.closed) return;
-    if (this.hostedPwa !== undefined) {
-      void Promise.resolve(this.hostedPwa.getWelcomeSummary())
-        .then((summary) => {
-          if (!this.closed) this.cachedHostedPwaWelcome = summary;
-        })
-        .catch(() => {});
-    }
+    this.refreshHostedPwaWelcome();
     if (networkId !== undefined && nodeId !== undefined) {
       const conn = this.conns.get(networkId)?.get(nodeId);
       if (conn !== undefined && conn.state === 'authorized') {

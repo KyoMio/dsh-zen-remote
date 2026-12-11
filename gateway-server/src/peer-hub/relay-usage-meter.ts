@@ -167,9 +167,18 @@ export class RelayUsageMeter {
     const key = slot(networkId, isData);
     const loading = this.#loading.get(key);
     if (this.#stop || loading === undefined) return false;
+    let settled = false;
+    const finish = (ready: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cb(ready);
+    };
+    const timer = setTimeout(() => finish(false), DEFER_TIMEOUT_MS);
+    timer.unref();
     void loading.then(
-      () => cb(!this.#stop && this.#leases.has(key)),
-      () => cb(false),
+      () => finish(!this.#stop && this.#leases.has(key)),
+      () => finish(false),
     );
     return true;
   }

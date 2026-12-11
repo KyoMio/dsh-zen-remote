@@ -31,6 +31,7 @@ import type { PeerVersionSyncEvaluation } from './version-sync.js';
 import type { PeerRevokedNotice } from '../state-store.js';
 import type { RelayPool } from '../relay-pool.js';
 import type { RelayEdgeProbe } from './edge-relay.js';
+import { type HostedPwaGuidance } from '../hosted-pwa/guidance.js';
 export type PeerGatewayState = 'unconfigured' | 'connecting' | 'pending-approval' | 'authorized' | 'mismatch' | 'paused' | 'revoked' | 'incompatible' | 'offline';
 export type PeerMemberState = 'eligible' | 'identity-mismatch' | 'disabled';
 export type PeerMemberPath = 'lan' | 'p2p' | 'relay' | 'blocked' | 'none';
@@ -124,6 +125,8 @@ export interface PeerEngineOptions {
         origin: string;
         generation: number;
     }) => void;
+    onHostedGuidance?: (guidance: HostedPwaGuidance | null) => void;
+    onHostedUpdated?: () => void;
     onLeave?: () => void;
 }
 export interface PeerEngineLeaveResult {

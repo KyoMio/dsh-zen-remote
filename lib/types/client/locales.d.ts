@@ -795,6 +795,15 @@ export declare const zh: {
     readonly 'wizard.peer.pwaPairCodeBoxTitle': "Web 端配对码";
     readonly 'wizard.peer.pwaPairCodeHint': "若在手机直接打开了登录地址，请输入上方 8 位配对码完成配对";
     readonly 'wizard.peer.pwaConfigSelfHosted': "自建接入方案";
+    readonly 'wizard.peer.pwaGatewayTlsBadge': "经自建网关中继 · 网关终结 TLS";
+    readonly 'wizard.peer.pwaGuideExternalUnconfigured': "当前自建网关运行在外部 TLS / 反代模式且尚未完成泛域名 PWA 配置。请按教程配好泛域名解析、1 张多 SAN 泛域证书与反向代理，并在网关后台保存验证。";
+    readonly 'wizard.peer.pwaGuideCertMissingWildcard': "当前自建网关证书缺少泛域名（*.域名）条目，PC 端组网不受影响；如需每台电脑自动获得手机 PWA 入口，请换用含泛域名的 1 张多 SAN 证书。";
+    readonly 'wizard.peer.pwaGuideCertWildcardMismatch': "网关设置的 PWA 基础域名与当前泛域名证书不匹配，请前往网关控制台核对并修正基础域名或更新对应证书。";
+    readonly 'wizard.peer.pwaGuideHttpPublicUrl': "当前自建网关对外地址不是 HTTPS，浏览器无法安全安装手机 PWA 或推送通知；请先配置 HTTPS 与泛域名证书。";
+    readonly 'wizard.peer.pwaGuideDisabled': "自建网关当前未开启手机 PWA 泛域名隧道；如需免本机反代直接扫码进手机端，请在网关后台开启并验证泛域名配置。";
+    readonly 'wizard.peer.pwaOpenTutorial': "查看配置教程";
+    readonly 'wizard.peer.pwaOpenGatewayConsole': "前往网关控制台配置";
+    readonly 'wizard.peer.pwaTutorialUrl': "https://zen-remote.com/docs/gateway";
     readonly 'wizard.peer.switchRole': "切换角色";
     readonly 'wizard.peer.pairPhone': "手机扫码配对";
     readonly 'wizard.peer.configurePhoneAccess': "配置手机接入方案";

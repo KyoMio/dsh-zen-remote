@@ -6,6 +6,7 @@ import type { SettingsFormLabels } from '@deepseek-ai/dsh-client-ui-primitives'
 import { notifyClientConfigChanged } from '../client-config.ts'
 import {
   ADMIN_ACTION_ROUTE,
+  ADMIN_HOSTED_TICKET_ROUTE,
   ADMIN_PAIR_ROUTE,
   ADMIN_PLUGIN_BRIDGE_ROUTE,
   ADMIN_PUSH_TEST_ROUTE,
@@ -36,6 +37,7 @@ import {
   deriveSettingsView,
   localOpsAllowed,
   normalizePairingCode,
+  resolveHostedPwaPresentation,
   resolveRemoteEnvironmentsPresentation,
   shouldReloadAfterClientActivation,
   shouldShowPeerVersionPrompt,
@@ -62,6 +64,8 @@ import type {
   ZenRemoteSettingsForm,
 } from '../../client-data/settings-form.ts'
 import { NS } from '../locales.ts'
+import { copyTextToClipboard } from '../clipboard.ts'
+import { qrPngDataUrl } from '../../client-data/qr.ts'
 import { remoteDropDiagnostics } from '../effects/remote-drop.ts'
 import { describeShare } from '../../client-data/shares.ts'
 import type { ShareEntryView, SharesStore } from '../../client-data/shares.ts'
@@ -349,6 +353,10 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const [renaming, setRenaming] = useState<{ id: string, draft: string } | null>(null)
   const [pushTest, setPushTest] = useState<PushTest>({ state: 'idle' })
   const [debugBusy, setDebugBusy] = useState(false)
+  const [hostedUrlCopied, setHostedUrlCopied] = useState(false)
+  const [hostedTicketBusy, setHostedTicketBusy] = useState(false)
+  const [hostedTicketCopied, setHostedTicketCopied] = useState(false)
+  const [hostedTicketBox, setHostedTicketBox] = useState<{ loginUrl: string; qrDataUrl: string | null; expiresAt: number } | null>(null)
 
   const [pairUrl, setPairUrl] = useState('')
   const [pairUrlTouched, setPairUrlTouched] = useState(false)
@@ -487,6 +495,11 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     : undefined
   const clientRole = config.savedRoleIsClient()
   const peerRole = config.savedRoleIsPeer()
+  const hostedPresentation = resolveHostedPwaPresentation({
+    role: peerRole ? 'peer' : clientRole ? 'client' : 'host',
+    hostedStatus: hostedGateway,
+    hostedGuidance: adminBody?.hostedGuidance,
+  })
 
   const [peerView, setPeerView] = useState<PeerStatusView | undefined>()
   const [peerBusyNode, setPeerBusyNode] = useState<string | null>(null)
@@ -1712,17 +1725,135 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
 
       {!clientRole && (
         <div className="zr-settings-card">
-          <p className="zr-settings-status-line" data-down={data !== undefined && !data.gatewayReachable && !data.gatewayAbnormal && !peerRole ? 'true' : undefined}>
-            {data === undefined
-              ? ''
-              : data.gatewayAbnormal
-                ? t('settings.gatewayAbnormal', { code: data.gatewayStatus })
-                : data.gatewayReachable
-                  ? t('settings.gatewayRunning', { port: data.gatewayPort ?? '?', target: data.gatewayTarget ?? '?' })
-                  : peerRole
-                    ? t('wizard.peer.pwaLocalClosed')
-                    : t('settings.gatewayDown')}
-          </p>
+          {hostedPresentation.readyUrl !== null ? (
+            <div className="zr-settings-field" data-zen-remote="settings-hosted-ready">
+              <div className="zr-settings-head">
+                <span className="zr-settings-head-title">
+                  {t('wizard.peer.pwaHostedReady', { url: hostedPresentation.readyUrl })}
+                </span>
+                {hostedPresentation.readyMode === 'gateway-tls' && (
+                  <span className="zr-settings-badge" data-live="true" data-zen-remote="pwa-gateway-tls-badge">
+                    {t('wizard.peer.pwaGatewayTlsBadge')}
+                  </span>
+                )}
+              </div>
+              <div className="zr-settings-device-actions">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={!localOps || hostedTicketBusy}
+                  onClick={() => {
+                    if (hostedTicketBusy || !localOps) return
+                    setHostedTicketBusy(true)
+                    setHostedTicketCopied(false)
+                    void fetch(ADMIN_HOSTED_TICKET_ROUTE, {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({}),
+                    })
+                      .then(async (res) => {
+                        if (!res.ok) return
+                        const body = (await res.json()) as { ok?: unknown; loginUrl?: unknown; expiresAt?: unknown }
+                        if (body?.ok === true && typeof body.loginUrl === 'string' && body.loginUrl !== '' && typeof body.expiresAt === 'number') {
+                          setHostedTicketBox({
+                            loginUrl: body.loginUrl,
+                            qrDataUrl: qrPngDataUrl(body.loginUrl, { scale: 5, margin: 3 }),
+                            expiresAt: body.expiresAt,
+                          })
+                          setNow(Date.now())
+                        }
+                      })
+                      .catch((err) => { console.warn('[dsh-zen-remote] hosted ticket mint failed:', err) })
+                      .finally(() => { setHostedTicketBusy(false) })
+                  }}
+                >
+                  {hostedTicketBusy ? t('settings.pairingGenerating') : t('wizard.peer.pwaDirectQr')}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    if (hostedPresentation.readyUrl === null) return
+                    void copyTextToClipboard(hostedPresentation.readyUrl).then((ok) => {
+                      if (ok) {
+                        setHostedUrlCopied(true)
+                        window.setTimeout(() => setHostedUrlCopied(false), 1800)
+                      }
+                    })
+                  }}
+                >
+                  {hostedUrlCopied ? t('wizard.card.copied') : t('wizard.peer.pwaCopyUrl')}
+                </Button>
+              </div>
+              {hostedTicketBox !== null && hostedTicketBox.expiresAt > now && (
+                <div className="zr-settings-version-pill" data-zen-remote="settings-hosted-ticket" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 8 }}>
+                  <span className="zr-settings-head-title">{t('wizard.peer.pwaTicketTitle')}</span>
+                  {hostedTicketBox.qrDataUrl !== null && (
+                    <img
+                      src={hostedTicketBox.qrDataUrl}
+                      alt={t('wizard.peer.pwaTicketTitle')}
+                      width={148}
+                      height={148}
+                    />
+                  )}
+                  <span className="zr-settings-hint">{hostedTicketBox.loginUrl}</span>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      void copyTextToClipboard(hostedTicketBox.loginUrl).then((ok) => {
+                        if (ok) {
+                          setHostedTicketCopied(true)
+                          window.setTimeout(() => setHostedTicketCopied(false), 1800)
+                        }
+                      })
+                    }}
+                  >
+                    {hostedTicketCopied ? t('wizard.card.copied') : t('wizard.peer.pwaTicketCopy')}
+                  </Button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              {hostedPresentation.guidanceReasonKey !== null && (
+                <div className="zr-settings-version-pill" data-zen-remote="pwa-hosted-guidance">
+                  <span>{t(hostedPresentation.guidanceReasonKey)}</span>
+                  <div className="zr-settings-version-actions">
+                    <a
+                      className="zr-settings-version-link"
+                      href={hostedPresentation.tutorialUrl ?? t('wizard.peer.pwaTutorialUrl')}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      {t('wizard.peer.pwaOpenTutorial')}
+                    </a>
+                    {hostedPresentation.consoleUrl !== null && (
+                      <a
+                        className="zr-settings-version-link"
+                        href={hostedPresentation.consoleUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        {t('wizard.peer.pwaOpenGatewayConsole')}
+                      </a>
+                    )}
+                  </div>
+                </div>
+              )}
+              <p className="zr-settings-status-line" data-down={data !== undefined && !data.gatewayReachable && !data.gatewayAbnormal && !peerRole ? 'true' : undefined}>
+                {data === undefined
+                  ? ''
+                  : data.gatewayAbnormal
+                    ? t('settings.gatewayAbnormal', { code: data.gatewayStatus })
+                    : data.gatewayReachable
+                      ? t('settings.gatewayRunning', { port: data.gatewayPort ?? '?', target: data.gatewayTarget ?? '?' })
+                      : peerRole
+                        ? t('wizard.peer.pwaLocalClosed')
+                        : t('settings.gatewayDown')}
+              </p>
+            </>
+          )}
 
           {(hostedGateway?.pendingApprovals?.length ?? 0) > 0 && (
             <div className="zr-settings-field" data-zen-remote="hosted-pending-approvals">

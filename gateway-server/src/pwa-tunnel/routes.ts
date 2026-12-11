@@ -18,7 +18,11 @@ import {
   normalizeNodeId,
   verifyEd25519,
 } from '../peer-hub/peer-crypto.js';
-import type { GatewayStore, MemberRecord } from '../store/types.js';
+import type {
+  ExtendedSystemSettings,
+  GatewayStore,
+  MemberRecord,
+} from '../store/types.js';
 import type { GatewayTlsBridge } from '../tls/dual-protocol-server.js';
 import {
   deriveHostedRouteId,
@@ -55,12 +59,45 @@ export interface IncomingPwaRouteMatch {
   state: PwaTunnelState;
   label: string;
   fqdn: string;
-  routeId: string;
+  routeId: string | null;
   target: PwaTunnelTarget | null;
 }
 
 export function isLoopbackHostname(hostname: string): boolean {
   return hostname === '127.0.0.1' || hostname === '::1' || hostname === 'localhost';
+}
+
+export async function resolvePwaTunnelRequestState(opts: {
+  req: IncomingMessage;
+  store: GatewayStore;
+  tls?: Pick<GatewayTlsBridge, 'getRuntimeFlags' | 'getActiveCertSan'>;
+  configPublicUrl?: string;
+  lastConsoleUrl?: string | null;
+  ext?: ExtendedSystemSettings;
+}): Promise<{ ext: ExtendedSystemSettings; state: PwaTunnelState }> {
+  const ext = opts.ext ?? await opts.store.getExtendedSettings();
+  const tlsEnabled = opts.tls?.getRuntimeFlags().tlsEnabled ?? false;
+  const certSan = opts.tls?.getActiveCertSan?.() ?? [];
+  const effectiveUrl =
+    typeof ext.publicUrl === 'string' && ext.publicUrl.length > 0
+      ? ext.publicUrl
+      : typeof opts.configPublicUrl === 'string' && opts.configPublicUrl.length > 0
+        ? opts.configPublicUrl
+        : opts.lastConsoleUrl ?? null;
+
+  const state = evaluatePwaTunnelState({
+    pwaTunnelEnabled: ext.pwaTunnelEnabled,
+    pwaBaseDomain: ext.pwaBaseDomain,
+    pwaAllowUserSubdomain: ext.pwaAllowUserSubdomain,
+    pwaExternalProxyVerifiedBase: ext.pwaExternalProxyVerifiedBase,
+    pwaExternalProxyVerifiedAt: ext.pwaExternalProxyVerifiedAt,
+    effectivePublicUrl: effectiveUrl,
+    transportIsHttps: tlsEnabled || requestIsHttps(opts.req),
+    tlsEnabled,
+    certSan,
+    locale: 'zh',
+  });
+  return { ext, state };
 }
 
 export async function resolveIncomingPwaTarget(opts: {
@@ -69,41 +106,22 @@ export async function resolveIncomingPwaTarget(opts: {
   tls?: Pick<GatewayTlsBridge, 'getRuntimeFlags' | 'getActiveCertSan'>;
   configPublicUrl?: string;
   lastConsoleUrl?: string | null;
+  ext?: ExtendedSystemSettings;
+  state?: PwaTunnelState;
 }): Promise<IncomingPwaRouteMatch | null> {
   const hostname = extractHostnameFromHeader(opts.req.headers['host']);
   if (hostname === null || isLoopbackHostname(hostname)) return null;
 
-  const ext = await opts.store.getExtendedSettings();
-  const tlsEnabled = opts.tls?.getRuntimeFlags().tlsEnabled ?? false;
-  const certSan = opts.tls?.getActiveCertSan?.() ?? [];
-  const hasExplicitPublicUrl =
-    (typeof ext.publicUrl === 'string' && ext.publicUrl.length > 0) ||
-    (typeof opts.configPublicUrl === 'string' && opts.configPublicUrl.length > 0);
-  const fallbackUrl =
-    hasExplicitPublicUrl
-      ? null
-      : opts.lastConsoleUrl ?? (tlsEnabled || requestIsHttps(opts.req) ? 'https://gateway.local' : null);
-  const effectiveUrl =
-    typeof ext.publicUrl === 'string' && ext.publicUrl.length > 0
-      ? ext.publicUrl
-      : typeof opts.configPublicUrl === 'string' && opts.configPublicUrl.length > 0
-        ? opts.configPublicUrl
-        : fallbackUrl;
-
-  let state = evaluatePwaTunnelState({
-    pwaTunnelEnabled: ext.pwaTunnelEnabled,
-    pwaBaseDomain: ext.pwaBaseDomain,
-    pwaAllowUserSubdomain: ext.pwaAllowUserSubdomain,
-    pwaExternalProxyVerifiedBase: ext.pwaExternalProxyVerifiedBase,
-    pwaExternalProxyVerifiedAt: ext.pwaExternalProxyVerifiedAt,
-    effectivePublicUrl: effectiveUrl,
-    tlsEnabled,
-    certSan,
-    locale: 'zh',
-  });
-  if (!hasExplicitPublicUrl && !opts.lastConsoleUrl && state.consoleHost === 'gateway.local') {
-    state = { ...state, consoleHost: null };
-  }
+  const state =
+    opts.state ??
+    (await resolvePwaTunnelRequestState({
+      req: opts.req,
+      store: opts.store,
+      tls: opts.tls,
+      configPublicUrl: opts.configPublicUrl,
+      lastConsoleUrl: opts.lastConsoleUrl,
+      ext: opts.ext,
+    })).state;
 
   const candidateBase = state.baseDomain ?? state.configuredBaseDomain;
   const label = matchPwaRequestLabel(hostname, {
@@ -115,10 +133,7 @@ export async function resolveIncomingPwaTarget(opts: {
   }
 
   const target = state.status === 'ready' ? await opts.store.findMemberByPwaLabel(label) : null;
-  const routeId =
-    target !== null
-      ? deriveHostedRouteId(target.networkId, target.nodeId)
-      : deriveHostedRouteId('0000000000000000', '00000000');
+  const routeId = target !== null ? deriveHostedRouteId(target.networkId, target.nodeId) : null;
   return {
     hostname,
     state,
@@ -152,12 +167,12 @@ export function resolveEffectivePublicUrl(opts: {
 }
 
 function resolveRequestLocale(ctx: RouteContext): 'zh' | 'en' {
-  try {
-    const url = new URL(ctx.req.url ?? '/', 'http://gateway.internal');
-    const qLocale = url.searchParams.get('locale')?.trim().toLowerCase();
+  const rawUrl = ctx.req.url ?? '';
+  const queryStart = rawUrl.indexOf('?');
+  if (queryStart !== -1) {
+    const qLocale = new URLSearchParams(rawUrl.slice(queryStart + 1)).get('locale')?.trim().toLowerCase();
     if (qLocale === 'en') return 'en';
     if (qLocale === 'zh') return 'zh';
-  } catch {
   }
   const acceptLang = ctx.req.headers['accept-language'];
   const first = Array.isArray(acceptLang) ? acceptLang[0] : acceptLang;
@@ -290,13 +305,13 @@ async function verifyHostedPeerRequest(ctx: RouteContext): Promise<{
   return { networkId, nodeId, member };
 }
 
-function buildPublicStunServers(ctx: RouteContext, state: PwaTunnelState): Array<{ urls: string }> {
+function buildPublicStunServers(ctx: RouteContext, state: PwaTunnelState): string[] {
   const host = state.consoleHost;
   const meta = ctx.config.runtimeMeta;
   if (host === null || meta === undefined || meta.udpPort <= 0) return [];
-  const servers = [{ urls: `stun:${host}:${meta.udpPort}` }];
+  const servers = [`stun:${host}:${meta.udpPort}`];
   if (meta.udpAltPort > 0 && meta.udpAltPort !== meta.udpPort) {
-    servers.push({ urls: `stun:${host}:${meta.udpAltPort}` });
+    servers.push(`stun:${host}:${meta.udpAltPort}`);
   }
   return servers;
 }

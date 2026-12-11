@@ -1476,6 +1476,26 @@ export class PgStore implements GatewayStore {
     }
   }
 
+  private mapPwaLookup(row: Row): PwaMemberLookup {
+    return {
+      networkId: str(row.network_id),
+      nodeId: str(row.node_id),
+      status: decodeMemberStatus(str(row.status)),
+      name: optText(row.name),
+      pwaSubdomain: optText(row.pwa_subdomain),
+    };
+  }
+
+  private findPwaLookupByRouteId(rows: Row[], targetRouteId: string): PwaMemberLookup | null {
+    for (const raw of rows) {
+      const row = raw as Row;
+      if (deriveHostedRouteId(str(row.network_id), str(row.node_id)) === targetRouteId) {
+        return this.mapPwaLookup(row);
+      }
+    }
+    return null;
+  }
+
   async findMemberByPwaLabel(label: string): Promise<PwaMemberLookup | null> {
     const normalized = label.trim().toLowerCase();
     if (normalized.length === 0) return null;
@@ -1484,37 +1504,15 @@ export class PgStore implements GatewayStore {
       [normalized],
     );
     if (direct.rows.length > 0) {
-      const row = direct.rows[0] as Row;
-      return {
-        networkId: str(row.network_id),
-        nodeId: str(row.node_id),
-        status: decodeMemberStatus(str(row.status)),
-        name: optText(row.name),
-        pwaSubdomain: optText(row.pwa_subdomain),
-      };
+      return this.mapPwaLookup(direct.rows[0] as Row);
     }
     const autoMatch = /^d-([a-f0-9]{16})$/.exec(normalized);
     if (autoMatch === null) return null;
-    const targetRouteId = autoMatch[1] as string;
     const candidates = await this.query(
       "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE status <> 'revoked' AND pwa_subdomain IS NULL",
       [],
     );
-    for (const raw of candidates.rows) {
-      const row = raw as Row;
-      const netId = str(row.network_id);
-      const nodeId = str(row.node_id);
-      if (deriveHostedRouteId(netId, nodeId) === targetRouteId) {
-        return {
-          networkId: netId,
-          nodeId,
-          status: decodeMemberStatus(str(row.status)),
-          name: optText(row.name),
-          pwaSubdomain: null,
-        };
-      }
-    }
-    return null;
+    return this.findPwaLookupByRouteId(candidates.rows as Row[], autoMatch[1] as string);
   }
 
   async findMemberByHostedRouteId(routeId: string): Promise<PwaMemberLookup | null> {
@@ -1524,21 +1522,7 @@ export class PgStore implements GatewayStore {
       "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE status <> 'revoked'",
       [],
     );
-    for (const raw of rows) {
-      const row = raw as Row;
-      const netId = str(row.network_id);
-      const nodeId = str(row.node_id);
-      if (deriveHostedRouteId(netId, nodeId) === normalized) {
-        return {
-          networkId: netId,
-          nodeId,
-          status: decodeMemberStatus(str(row.status)),
-          name: optText(row.name),
-          pwaSubdomain: optText(row.pwa_subdomain),
-        };
-      }
-    }
-    return null;
+    return this.findPwaLookupByRouteId(rows as Row[], normalized);
   }
 
   async removeMember(networkId: string, nodeId: string): Promise<void> {

@@ -183,6 +183,12 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
       consumeTunnelTraffic: (networkId, nodeId, bytes, onLeaseSettled) =>
         hub.consumeTunnelTraffic(networkId, nodeId, bytes, onLeaseSettled),
     });
+    const loadPwaState = () =>
+      computePwaTunnelState({
+        store,
+        tls: tlsBridge,
+        configPublicUrl: config.publicUrl,
+      });
     const hub = new PeerWsHub({
       store,
       masterKey,
@@ -197,11 +203,7 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
       ...(config.peerReconnectGraceMs !== undefined ? { reconnectGraceMs: config.peerReconnectGraceMs } : {}),
       hostedPwa: {
         getWelcomeSummary: async () => {
-          const s = await computePwaTunnelState({
-            store,
-            tls: tlsBridge,
-            configPublicUrl: config.publicUrl,
-          });
+          const s = await loadPwaState();
           return {
             mode: s.mode,
             status: s.status,
@@ -218,11 +220,7 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
           pwaTunnel.onPeerDisconnected(networkId, nodeId);
         },
         getTopologyExtension: async (_networkId, members) => {
-          const s = await computePwaTunnelState({
-            store,
-            tls: tlsBridge,
-            configPublicUrl: config.publicUrl,
-          });
+          const s = await loadPwaState();
           return buildTopologyPwaFields(members, s);
         },
       },

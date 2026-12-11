@@ -1440,9 +1440,6 @@ function pwaReasonHintKey(diag: PwaTunnelDiagnosticView | null): LocaleKey | nul
   }
 }
 
-/**
- * Self-hosted Wildcard Mobile PWA Tunnel configuration panel (Scheme A).
- */
 export function PwaTunnelSection(props: {
   t: TranslateFn;
   client: ConsoleClient;

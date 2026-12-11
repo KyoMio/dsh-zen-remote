@@ -27,7 +27,7 @@ import type { GatewayTlsBridge } from './tls/dual-protocol-server.js';
 import type { GatewayUpdateBridge } from './update/update-manager.js';
 import { extractHostnameFromHeader } from './pwa-tunnel/domain.js';
 import { WildcardProbeRegistry, type ProbeRequestFn } from './pwa-tunnel/probe.js';
-import { buildPwaTunnelRoutes, computePwaTunnelState, isLoopbackHostname, resolveIncomingPwaTarget } from './pwa-tunnel/routes.js';
+import { buildPwaTunnelRoutes, isLoopbackHostname, resolveIncomingPwaTarget, resolvePwaTunnelRequestState } from './pwa-tunnel/routes.js';
 import type { SelfHostedPwaTunnel } from './pwa-tunnel/tunnel-proxy.js';
 import { ApiError } from './http/auth.js';
 import { StoreError } from './store/types.js';
@@ -279,11 +279,12 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
     const hostname = extractHostnameFromHeader(req.headers['host']);
     if (hostname === null || isLoopbackHostname(hostname)) return false;
 
-    const ext = await cachedStore.getExtendedSettings();
-    const state = await computePwaTunnelState({
+    const { ext, state } = await resolvePwaTunnelRequestState({
+      req,
       store: cachedStore,
       tls: options.tls,
-      configPublicUrl: options.publicUrl ?? lastConsoleUrl ?? undefined,
+      configPublicUrl: options.publicUrl,
+      lastConsoleUrl,
     });
     const probeBase = state.baseDomain ?? ext.pwaBaseDomain ?? state.suggestedBaseDomain;
     if (probeRegistry.tryRespondProbe(req, res, hostname, probeBase)) {
@@ -293,9 +294,8 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
       const matched = await resolveIncomingPwaTarget({
         req,
         store: cachedStore,
-        tls: options.tls,
-        configPublicUrl: options.publicUrl,
-        lastConsoleUrl,
+        ext,
+        state,
       });
       if (matched !== null) {
         await pwaTunnel.handleHttpRequest({

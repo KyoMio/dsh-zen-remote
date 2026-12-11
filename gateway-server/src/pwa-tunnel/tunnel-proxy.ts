@@ -22,7 +22,7 @@ const OPEN_TIMEOUT_MS = 10_000;
 const IDLE_TIMEOUT_MS = 5 * 60_000;
 const RATE_RETRY_MAX_WAIT_MS = 15_000;
 
-const HOP_BY_HOP_REQUEST_HEADERS = new Set([
+const HOP_BY_HOP_HEADERS = new Set([
   'connection',
   'keep-alive',
   'proxy-connection',
@@ -32,15 +32,12 @@ const HOP_BY_HOP_REQUEST_HEADERS = new Set([
   'upgrade',
 ]);
 
-const HOP_BY_HOP_RESPONSE_HEADERS = new Set([
-  'connection',
-  'keep-alive',
-  'proxy-connection',
-  'te',
-  'trailer',
-  'transfer-encoding',
-  'upgrade',
-]);
+export interface ConsumeTrafficResult {
+  allowed: boolean;
+  retryAfterMs: number;
+  deferred?: boolean;
+  reason?: 'quota' | 'rate' | 'unavailable';
+}
 
 export interface PwaTunnelHubBridge {
   isPeerOnline(networkId: string, nodeId: string): boolean;
@@ -50,11 +47,7 @@ export interface PwaTunnelHubBridge {
     nodeId: string,
     bytes: number,
     onLeaseSettled?: (ready: boolean) => void,
-  ): {
-    allowed: boolean;
-    retryAfterMs: number;
-    deferred?: boolean;
-  };
+  ): ConsumeTrafficResult;
 }
 
 export interface PwaTunnelTarget {
@@ -74,9 +67,6 @@ export interface RouteReadinessRecord {
   updatedAt: number;
 }
 
-/**
- * Remove `zr_gw_session` cookie entries while preserving all application cookies (such as `lg_device`).
- */
 export function sanitizeCookieHeader(rawCookie: string | string[] | undefined): string | undefined {
   const combined = Array.isArray(rawCookie) ? rawCookie.join('; ') : rawCookie;
   if (typeof combined !== 'string' || combined.trim().length === 0) return undefined;
@@ -92,9 +82,6 @@ export function sanitizeCookieHeader(rawCookie: string | string[] | undefined): 
   return kept.length > 0 ? kept.join('; ') : undefined;
 }
 
-/**
- * Strip `zr_gw_session`, strip incoming `x-zen-remote-*`, and set forwarding headers.
- */
 export function sanitizeTunnelRequestHeaders(
   rawHeaders: IncomingMessage['headers'],
   opts: {
@@ -109,7 +96,7 @@ export function sanitizeTunnelRequestHeaders(
     const key = rawKey.toLowerCase();
     if (key === 'cookie') continue;
     if (key.startsWith('x-zen-remote-')) continue;
-    if (!opts.preserveUpgrade && HOP_BY_HOP_REQUEST_HEADERS.has(key)) continue;
+    if (!opts.preserveUpgrade && HOP_BY_HOP_HEADERS.has(key)) continue;
     if (opts.preserveUpgrade && (key === 'proxy-connection' || key === 'keep-alive' || key === 'te' || key === 'trailer')) {
       continue;
     }
@@ -386,20 +373,7 @@ class TunnelDuplex extends Duplex {
         return;
       }
       case HostedFrameType.RST: {
-        this.streamClosed = true;
-        this.clearTimers();
-        this.owner.deleteStream(this.streamKey, this.networkId, this.nodeId);
-        const err = new Error('peer reset tunnel stream');
-        if (!this.opened) {
-          const reject = this.onOpenReject;
-          this.onOpenResolve = null;
-          this.onOpenReject = null;
-          reject?.(err);
-        }
-        this.rejectPendingWrites(err);
-        if (!this.destroyed) {
-          super.destroy(err);
-        }
+        this.abortWithError(new Error('peer reset tunnel stream'));
         return;
       }
       default:
@@ -424,7 +398,11 @@ class TunnelDuplex extends Duplex {
         return;
       }
       if (!traffic.allowed && traffic.retryAfterMs === 0) {
-        this.destroy(new Error('monthly relay quota exceeded'));
+        this.destroy(
+          new Error(
+            traffic.reason === 'unavailable' ? 'relay meter or peer unavailable' : 'monthly relay quota exceeded',
+          ),
+        );
         return;
       }
       this.pendingIn.shift();
@@ -530,7 +508,11 @@ class TunnelDuplex extends Duplex {
       }
       if (!traffic.allowed) {
         if (traffic.retryAfterMs === 0) {
-          this.destroy(new Error('monthly relay quota exceeded'));
+          this.destroy(
+            new Error(
+              traffic.reason === 'unavailable' ? 'relay meter or peer unavailable' : 'monthly relay quota exceeded',
+            ),
+          );
           return;
         }
         this.retryWaitMs += traffic.retryAfterMs;
@@ -603,6 +585,10 @@ class TunnelDuplex extends Duplex {
   }
 
   abortFromDisconnect(err: Error): void {
+    this.abortWithError(err);
+  }
+
+  private abortWithError(err: Error): void {
     if (this.streamClosed) return;
     this.streamClosed = true;
     this.clearTimers();
@@ -648,20 +634,13 @@ function memberCountKey(networkId: string, nodeId: string): string {
   return `${networkId}|${nodeId}`;
 }
 
-/**
- * Self-hosted wildcard PWA HTTP/WebSocket proxy multiplexing `0x5A48` binary frames over `/peer/v1/ws`.
- */
 export class SelfHostedPwaTunnel {
-  private hub: PwaTunnelHubBridge;
+  private readonly hub: PwaTunnelHubBridge;
   private readonly streams = new Map<string, TunnelDuplex>();
   private readonly streamsByMember = new Map<string, Set<TunnelDuplex>>();
   private readonly routes = new Map<string, RouteReadinessRecord>();
 
   constructor(hub: PwaTunnelHubBridge) {
-    this.hub = hub;
-  }
-
-  setHub(hub: PwaTunnelHubBridge): void {
     this.hub = hub;
   }
 
@@ -730,7 +709,7 @@ export class SelfHostedPwaTunnel {
     nodeId: string,
     bytes: number,
     onLeaseSettled?: (ready: boolean) => void,
-  ): { allowed: boolean; retryAfterMs: number; deferred?: boolean } {
+  ): ConsumeTrafficResult {
     return (
       this.hub.consumeTunnelTraffic?.(networkId, nodeId, bytes, onLeaseSettled) ?? {
         allowed: true,
@@ -870,55 +849,71 @@ export class SelfHostedPwaTunnel {
     return { ok: true };
   }
 
-  matchTargetLabel(hostname: string, state: PwaTunnelState): string | null {
-    return matchPwaRequestLabel(hostname, {
-      baseDomain: state.baseDomain,
-      consoleHost: state.consoleHost,
-    });
+  private async openPreparedTarget(opts: {
+    req: IncomingMessage;
+    target: PwaTunnelTarget | null;
+    routeId: string | null;
+    state: PwaTunnelState;
+    fqdn: string;
+    clientIp: string;
+    fallbackEn: string;
+    fallbackZh: string;
+  }): Promise<
+    | { ok: true; duplex: TunnelDuplex; target: PwaTunnelTarget; routeId: string; hostHeader: string }
+    | { ok: false; status: 404 | 503; titleZh: string; titleEn: string; bodyZh: string; bodyEn: string; detail?: string }
+  > {
+    const routeKey = opts.routeId ?? '';
+    const check = this.checkTargetAvailability(opts.target, routeKey, opts.state);
+    if (!check.ok) return check;
+    const target = opts.target!;
+    const routeId = opts.routeId!;
+    const hostHeader = typeof opts.req.headers['host'] === 'string' && opts.req.headers['host'].length > 0 ? opts.req.headers['host'] : opts.fqdn;
+    try {
+      const duplex = await this.openStream({
+        networkId: target.networkId,
+        nodeId: target.nodeId,
+        routeId,
+        generation: this.getRouteGeneration(routeId),
+        sni: opts.fqdn,
+        clientIp: opts.clientIp,
+      });
+      return { ok: true, duplex, target, routeId, hostHeader };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 503,
+        titleZh: '桌面端暂时无法连接',
+        titleEn: 'Desktop Unreachable',
+        bodyZh: opts.fallbackZh,
+        bodyEn: opts.fallbackEn,
+        detail: err instanceof Error ? err.message : undefined,
+      };
+    }
   }
 
   async handleHttpRequest(opts: {
     req: IncomingMessage;
     res: ServerResponse;
     target: PwaTunnelTarget | null;
-    routeId: string;
+    routeId: string | null;
     state: PwaTunnelState;
     fqdn: string;
     clientIp: string;
   }): Promise<void> {
-    const { req, res, target, routeId, state, fqdn, clientIp } = opts;
-    const check = this.checkTargetAvailability(target, routeId, state);
-    if (!check.ok || target === null) {
-      sendHtmlError(res, check.ok ? 503 : check.status, check.ok ? '设备不可用' : check.titleZh, check.ok ? 'Unavailable' : check.titleEn, check.ok ? '' : check.bodyZh, check.ok ? '' : check.bodyEn);
+    const { req, res } = opts;
+    const prepared = await this.openPreparedTarget({
+      ...opts,
+      fallbackZh: '无法连接到目标桌面端本地服务，请确认桌面端正常运行后刷新。',
+      fallbackEn: 'Failed to reach the desktop endpoint over the gateway link.',
+    });
+    if (!prepared.ok) {
+      sendHtmlError(res, prepared.status, prepared.titleZh, prepared.titleEn, prepared.bodyZh, prepared.bodyEn, prepared.detail);
       return;
     }
-
-    const hostHeader = typeof req.headers['host'] === 'string' && req.headers['host'].length > 0 ? req.headers['host'] : fqdn;
-    let duplex: TunnelDuplex;
-    try {
-      duplex = await this.openStream({
-        networkId: target.networkId,
-        nodeId: target.nodeId,
-        routeId,
-        generation: this.getRouteGeneration(routeId),
-        sni: fqdn,
-        clientIp,
-      });
-    } catch (err) {
-      sendHtmlError(
-        res,
-        503,
-        '桌面端暂时无法连接',
-        'Desktop Unreachable',
-        '无法连接到目标桌面端本地服务，请确认桌面端正常运行后刷新。',
-        'Failed to reach the desktop endpoint over the gateway link.',
-        err instanceof Error ? err.message : undefined,
-      );
-      return;
-    }
+    const { duplex, hostHeader } = prepared;
 
     const sanitizedHeaders = sanitizeTunnelRequestHeaders(req.headers, {
-      clientIp,
+      clientIp: opts.clientIp,
       hostHeader,
       preserveUpgrade: false,
     });
@@ -948,7 +943,7 @@ export class SelfHostedPwaTunnel {
           res.statusCode = proxyRes.statusCode ?? 502;
           for (const [key, value] of Object.entries(proxyRes.headers)) {
             if (value === undefined) continue;
-            if (HOP_BY_HOP_RESPONSE_HEADERS.has(key.toLowerCase())) continue;
+            if (HOP_BY_HOP_HEADERS.has(key.toLowerCase())) continue;
             res.setHeader(key, value);
           }
           proxyRes.on('aborted', () => {
@@ -1007,52 +1002,26 @@ export class SelfHostedPwaTunnel {
     socket: Duplex;
     head: Buffer;
     target: PwaTunnelTarget | null;
-    routeId: string;
+    routeId: string | null;
     state: PwaTunnelState;
     fqdn: string;
     clientIp: string;
   }): Promise<void> {
-    const { req, socket, head, target, routeId, state, fqdn, clientIp } = opts;
-    const check = this.checkTargetAvailability(target, routeId, state);
-    if (!check.ok || target === null) {
-      const status = check.ok ? 503 : check.status;
-      const html = renderTunnelErrorHtml({
-        status,
-        titleZh: check.ok ? '设备不可用' : check.titleZh,
-        titleEn: check.ok ? 'Unavailable' : check.titleEn,
-        bodyZh: check.ok ? '' : check.bodyZh,
-        bodyEn: check.ok ? '' : check.bodyEn,
-      });
-      writeRawUpgradeError(socket, status, status === 404 ? 'Not Found' : 'Service Unavailable', html);
+    const { req, socket, head } = opts;
+    const prepared = await this.openPreparedTarget({
+      ...opts,
+      fallbackZh: '无法建立实时 WebSocket 隧道。',
+      fallbackEn: 'Failed to open WebSocket tunnel stream.',
+    });
+    if (!prepared.ok) {
+      const html = renderTunnelErrorHtml(prepared);
+      writeRawUpgradeError(socket, prepared.status, prepared.status === 404 ? 'Not Found' : 'Service Unavailable', html);
       return;
     }
-
-    const hostHeader = typeof req.headers['host'] === 'string' && req.headers['host'].length > 0 ? req.headers['host'] : fqdn;
-    let duplex: TunnelDuplex;
-    try {
-      duplex = await this.openStream({
-        networkId: target.networkId,
-        nodeId: target.nodeId,
-        routeId,
-        generation: this.getRouteGeneration(routeId),
-        sni: fqdn,
-        clientIp,
-      });
-    } catch (err) {
-      const html = renderTunnelErrorHtml({
-        status: 503,
-        titleZh: '桌面端暂时无法连接',
-        titleEn: 'Desktop Unreachable',
-        bodyZh: '无法建立实时 WebSocket 隧道。',
-        bodyEn: 'Failed to open WebSocket tunnel stream.',
-        detail: err instanceof Error ? err.message : undefined,
-      });
-      writeRawUpgradeError(socket, 503, 'Service Unavailable', html);
-      return;
-    }
+    const { duplex, hostHeader } = prepared;
 
     const sanitizedHeaders = sanitizeTunnelRequestHeaders(req.headers, {
-      clientIp,
+      clientIp: opts.clientIp,
       hostHeader,
       preserveUpgrade: true,
     });

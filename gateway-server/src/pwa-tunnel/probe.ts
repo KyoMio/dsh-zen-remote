@@ -51,9 +51,6 @@ function constantTimeTokenMatch(expected: string, actual: string): boolean {
   return timingSafeEqual(a, b);
 }
 
-/**
- * Ephemeral nonce/token registry used by wildcard HTTPS verification probes.
- */
 export class WildcardProbeRegistry {
   private readonly active = new Map<string, ProbeEntry>();
   private readonly now: () => number;
@@ -237,14 +234,6 @@ function classifyProbeError(err: unknown): { code: ProbeErrorCode; message: stri
     codeStr.startsWith('ERR_TLS')
   ) {
     return { code: 'TLS_UNTRUSTED', message: msg };
-  }
-  if (
-    codeStr === 'ECONNREFUSED' ||
-    codeStr === 'ECONNRESET' ||
-    codeStr === 'EHOSTUNREACH' ||
-    codeStr === 'ENETUNREACH'
-  ) {
-    return { code: 'CONNECTION_REFUSED', message: msg };
   }
   return { code: 'CONNECTION_REFUSED', message: msg };
 }

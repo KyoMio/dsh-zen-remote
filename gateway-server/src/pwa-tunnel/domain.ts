@@ -35,6 +35,7 @@ export interface EvaluatePwaTunnelInput {
   pwaExternalProxyVerifiedBase: string | null;
   pwaExternalProxyVerifiedAt: string | null;
   effectivePublicUrl: string | null;
+  transportIsHttps?: boolean;
   tlsEnabled: boolean;
   certSan: readonly string[];
   locale?: 'zh' | 'en';
@@ -70,9 +71,6 @@ const IPV4_LITERAL_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 const NUMERIC_ONLY_RE = /^\d+$/;
 const BASE_DOMAIN_MAX_LEN = 190;
 
-/**
- * Resolve the locale-specific public gateway documentation URL.
- */
 export function getHostedPwaTutorialUrl(locale: 'zh' | 'en' = 'zh'): string {
   return locale === 'en' ? HOSTED_PWA_TUTORIAL_URL_EN : HOSTED_PWA_TUTORIAL_URL_ZH;
 }
@@ -87,9 +85,6 @@ export function deriveHostedRouteId(networkId: string, nodeId: string): string {
     .slice(0, 16);
 }
 
-/**
- * Parse a raw Host header (optional brackets / port) into its lowercase hostname.
- */
 export function extractHostnameFromHeader(rawHost: string | string[] | undefined): string | null {
   const first = Array.isArray(rawHost) ? rawHost[0] : rawHost;
   if (typeof first !== 'string') return null;
@@ -111,9 +106,6 @@ export function extractHostnameFromHeader(rawHost: string | string[] | undefined
   return trimmed;
 }
 
-/**
- * Normalize and validate a wildcard base domain (e.g. `zr.example.com` or `*.zr.example.com` -> `zr.example.com`).
- */
 export function normalizeBaseDomain(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   let value = raw.trim().toLowerCase();
@@ -140,9 +132,6 @@ function stripOptionalSanPrefix(entry: string): string {
   return trimmed;
 }
 
-/**
- * Extract unique normalized `<base>` domains from SAN wildcard entries (`*.<base>`).
- */
 export function extractWildcardBasesFromSan(san: readonly string[]): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
@@ -302,14 +291,12 @@ function pickSuggestedBaseDomain(
   return null;
 }
 
-/**
- * Evaluate the complete Self-Hosted Wildcard PWA Tunnel state from settings, public URL, and TLS state.
- */
 export function evaluatePwaTunnelState(input: EvaluatePwaTunnelInput): PwaTunnelState {
   const tlsMode: PwaTunnelTlsMode = input.tlsEnabled ? 'native' : 'external';
   const configuredBase = normalizeBaseDomain(input.pwaBaseDomain);
   const detectedWildcardBases = extractWildcardBasesFromSan(input.certSan);
-  const { isHttps, host: consoleHost, port: publicPort } = parseEffectivePublicUrl(input.effectivePublicUrl);
+  const { isHttps: parsedIsHttps, host: consoleHost, port: publicPort } = parseEffectivePublicUrl(input.effectivePublicUrl);
+  const isHttps = parsedIsHttps || (input.effectivePublicUrl === null && input.transportIsHttps === true);
   const suggestedBaseDomain = pickSuggestedBaseDomain(tlsMode, detectedWildcardBases, consoleHost);
   const consoleCoveredByCert =
     tlsMode === 'native'
@@ -392,11 +379,19 @@ export function evaluatePwaTunnelState(input: EvaluatePwaTunnelInput): PwaTunnel
     };
   }
 
+  if (configuredBase === null) {
+    return {
+      ...common,
+      status: 'unconfigured_external',
+      reason: 'external_domain_required',
+      baseDomain: null,
+    };
+  }
   return {
     ...common,
     status: 'ready',
     reason: 'ok',
-    baseDomain: configuredBase as string,
+    baseDomain: configuredBase,
   };
 }
 

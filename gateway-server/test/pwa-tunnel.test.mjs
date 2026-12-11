@@ -711,7 +711,7 @@ describe('Full Gateway Wildcard PWA Tunnel End-to-End', () => {
     const netSocketMap = new Map();
     try {
       // Create tenant + network + login admin
-      const tenant = await gw.store.createUser({
+      await gw.store.createUser({
         email: 'tenant@example.com',
         passwordHash: await hashPassword('StrongTenantPassword#2026'),
         role: 'user',
@@ -1103,9 +1103,14 @@ describe('Full Gateway Wildcard PWA Tunnel End-to-End', () => {
         cookie: adminCookie,
         body: { monthlyRelayQuotaBytes: null },
       });
-      await new Promise((r) => setTimeout(r, 300));
-      const afterQuotaLift = await apiJson(gw.base, 'GET', '/check', { headers: { host: 'studio.zr.example.com' } });
-      assert.equal(afterQuotaLift.status, 200);
+      let afterQuotaLift = null;
+      await waitFor(async () => {
+        const res = await apiJson(gw.base, 'GET', '/check', { headers: { host: 'studio.zr.example.com' } });
+        if (res.status !== 200) return false;
+        afterQuotaLift = res;
+        return true;
+      }, 3000);
+      assert.equal(afterQuotaLift?.status, 200);
 
       // Admin TLS SAN detection: enabling TLS cuts plaintext WS -> reconnecting over wss:// gets cert_missing_wildcard in welcome
       const httpsBase = `https://127.0.0.1:${gw.port}`;

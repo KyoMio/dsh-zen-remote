@@ -98,10 +98,6 @@ export class HostedSpliceClient {
     return true
   }
 
-  get activeStreams(): number {
-    return this.#streams.size
-  }
-
   reset(): void {
     for (const stream of [...this.#streams.values()]) {
       this.#cleanupStream(stream, true)
@@ -109,9 +105,7 @@ export class HostedSpliceClient {
   }
 
   #sendRst(connHash: number): void {
-    try {
-      this.opts.sendFrame(encodeHostedFrame(HostedFrameType.RST, connHash, 0))
-    } catch { /* ignore when control tunnel already closed */ }
+    this.opts.sendFrame(encodeHostedFrame(HostedFrameType.RST, connHash, 0))
   }
 
   #cleanupStream(stream: ActiveHostedStream, notifyRemote: boolean): void {
@@ -220,7 +214,8 @@ export class HostedSpliceClient {
       const sig = createHmac('sha256', secret)
         .update(`${meta.routeId}|${meta.generation}|${meta.clientIp}`)
         .digest('hex')
-      socket.write(`ZRH1 ${meta.routeId} ${meta.generation} ${meta.clientIp} ${sig}\n`)
+      const prefaceTag = meta.transport === 'plain-http' ? 'ZRH1P' : 'ZRH1'
+      socket.write(`${prefaceTag} ${meta.routeId} ${meta.generation} ${meta.clientIp} ${sig}\n`)
       stream.connected = true
       if (!this.opts.sendFrame(encodeHostedFrame(HostedFrameType.OPEN_OK, connHash, stream.recvWindow))) {
         this.#cleanupStream(stream, false)

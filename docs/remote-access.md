@@ -505,6 +505,15 @@ zr-net://<host>[:port]/<networkId>[?tls=0|1][#<joinKey>]
 - 暂停保留网络成员记录并停止业务连接；新版节点保留受限控制连接，恢复后无需重新入网。身份变更仍需管理员和相关节点分别确认各自的信任记录。
 - 网络上限包含本机，`authorized / paused / mismatch` 占席位，待审批和已吊销不占。缩容保留已有挂载，暂时出现 `N > M` 会如实显示并阻止新增；扩容再补挂。
 
+### 自建网关泛域名手机 PWA 隧道（`gateway-tls`）
+
+自建 `gateway-server` 支持通过**单张含泛域名的多 SAN 证书**（推荐 `zr.example.com` + `*.zr.example.com`，或复用已有的 `*.example.com`）直接为网内每台 `peer` 设备提供独立 HTTPS Origin 的手机 PWA 入口，无需在每台电脑上重复配置 Cloudflare Tunnel 或本机反代：
+
+- **域名分配**：设备入网后自动获得 `https://d-<routeId>.<baseDomain>`（非 `443` 端口自动携带 `:端口`）；管理员或网络所有者也可在网关控制台设备详情页为设备设置自定义单标签子域名（如 `studio.<baseDomain>`）。
+- **证书与外置反代识别**：内置单端口 TLS 模式直接解析 `/certs` 证书 SAN 中的 `*.<base>` 自动识别；外置 Nginx / Caddy / OpenResty 反代模式下需在网关控制台填入基础域名并点击「主动验证泛域名 HTTPS」（通过随机探针域名校验 DNS + 可信 CA 证书链）。若仅配置单域名证书，PC 间 `peer` 组网仍可正常运作，但不开启该多机手机 PWA 入口。
+- **插件侧状态同步**：节点在 `/peer/v1/ws` 的 `welcome` 与实时 `hosted-pwa-updated` 事件中接收 `hostedPwa` 状态，并同步体现在 `/_dsh/zen-remote/admin/status` 的 `hostedGuidance` 与设置页 / 向导「手机 / 浏览器接入（PWA）」卡片内。就绪时自动拉起本机 `lan-gate` 托管回环监听并用 `ZRH1P` 前导行承载 `gateway-tls` 明文 HTTP/WebSocket 复用流（继续强制 `isLocalDirect = false` 与管理/配对路径 `403` 隔离，并以 gateway 下发的 STUN 地址尝试 WebRTC 直连升级）；处于 `unconfigured_external`（外置反代尚未配置泛域名）或证书缺少泛域名时，向导与设置页同步展示原因说明、配置教程链接（`https://zen-remote.com/docs/gateway`）与网关控制台跳转入口。
+- **安全边界差异**：该模式下手机 HTTPS TLS 终结在用户自建的 `gateway-server`（或其前置反代），控制台会明确标注「经自建网关中继 · 网关终结 TLS」。网关代理时会剥离控制台 `zr_gw_session` Cookie 与伪造的 `x-zen-remote-*` 头；设备身份仍由电脑本机 `lan-gate` 签发的 `lg_device` HttpOnly Cookie 与配对审批壁垒保护。
+
 ### 网关与节点升级顺序
 
 先备份网关数据库与 `master.key`，升级独立网关，再逐台升级节点。新网关接受 `blocked` 路径及未知延迟 `null`；旧网关可能丢弃这些遥测行，不能因控制台缺边就断言业务链路不存在。混合版本也可能无法原地恢复暂停连接，应完成双方升级后再验收恢复行为。

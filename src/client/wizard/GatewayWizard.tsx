@@ -56,11 +56,13 @@ import {
   hoursField,
   intField,
   normalizePairingCode,
+  resolveHostedPwaPresentation,
   resolveRemoteEnvironmentsControl,
   resolveRemoteEnvironmentsPresentation,
   shouldReloadAfterClientActivation,
   shouldShowPeerVersionPrompt,
   type GatewayHostedStatus,
+  type HostedPwaGuidance,
   type PeerStatusView,
   type SettingsFieldName,
   type SettingsFieldView,
@@ -371,6 +373,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [desktopPairBusy, setDesktopPairBusy] = useState(false)
   const [desktopCopied, setDesktopCopied] = useState(false)
   const [hostedStatus, setHostedStatus] = useState<GatewayHostedStatus | null>(null)
+  const [hostedGuidance, setHostedGuidance] = useState<HostedPwaGuidance | null>(null)
   const [hostedTicketModal, setHostedTicketModal] = useState<{ loginUrl: string; qrDataUrl: string | null; expiresAt: number } | null>(null)
   const [hostedTicketBusy, setHostedTicketBusy] = useState(false)
   const [hostedUrlCopied, setHostedUrlCopied] = useState(false)
@@ -827,6 +830,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           setGatewayReachable(body.gatewayReachable === true)
           setViaGateway(body.viaGateway === true)
           setHostedStatus(body.gateway?.hosted ?? null)
+          setHostedGuidance(body.hostedGuidance ?? null)
           setHostCapability({
             ...(typeof body.dshVersion === 'string' ? { dshVersion: body.dshVersion } : {}),
             ...(typeof body.remoteEnvironmentsSupported === 'boolean' ? { remoteEnvironmentsSupported: body.remoteEnvironmentsSupported } : {}),
@@ -1612,7 +1616,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           setNow(Date.now())
         }
       }
-    } catch {
+    } catch (err) {
+      console.warn('[dsh-zen-remote] hosted ticket mint failed:', err)
     } finally {
       setHostedTicketBusy(false)
     }
@@ -1635,7 +1640,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           setNow(Date.now())
         }
       }
-    } catch {
+    } catch (err) {
+      console.warn('[dsh-zen-remote] hosted web pair failed:', err)
     } finally {
       setHostedWebPairBusy(false)
     }
@@ -1676,6 +1682,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     remoteEnvsSupport,
     'wizard',
   )
+  const hostedPresentation = resolveHostedPwaPresentation({
+    role: effectivePeer ? 'peer' : 'host',
+    hostedStatus,
+    hostedGuidance,
+  })
   const remoteEnvsHint = t(remoteEnvsPresentation.hintKey, remoteEnvsPresentation.hintParams)
 
   const toggleAllowRemoteEnvironments = async (next: boolean): Promise<void> => {
@@ -2516,18 +2527,24 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 </div>
               ) : null}
 
-              {hostedStatus?.enabled === true && hostedStatus?.certLoaded === true && typeof hostedStatus.fqdn === 'string' && hostedStatus.fqdn !== '' ? (
+              {hostedPresentation.readyUrl !== null ? (
                 <>
                   <div className="zr-wizard-serviceInfo">
                     <span className="zr-wizard-dot" data-state="pass" />
                     <span className="zr-wizard-lightName">
-                      {t('wizard.peer.pwaHostedReady', { url: `https://${hostedStatus.fqdn}/` })}
+                      {t('wizard.peer.pwaHostedReady', { url: hostedPresentation.readyUrl })}
                     </span>
+                    {hostedPresentation.readyMode === 'gateway-tls' ? (
+                      <span className="zr-wizard-deviceBadge" data-zen-remote="pwa-gateway-tls-badge">
+                        {t('wizard.peer.pwaGatewayTlsBadge')}
+                      </span>
+                    ) : null}
                     <button
                       type="button"
                       className="zr-wizard-linkBtn"
                       onClick={() => {
-                        void copyTextToClipboard(`https://${hostedStatus.fqdn}/`).then((ok) => {
+                        if (hostedPresentation.readyUrl === null) return
+                        void copyTextToClipboard(hostedPresentation.readyUrl).then((ok) => {
                           if (ok) {
                             setHostedUrlCopied(true)
                             setTimeout(() => setHostedUrlCopied(false), 1800)
@@ -2611,6 +2628,31 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 </>
               ) : (
                 <>
+                  {hostedPresentation.guidanceReasonKey !== null ? (
+                    <div className="zr-wizard-inlineCard" data-zen-remote="pwa-hosted-guidance">
+                      <p className="zr-wizard-hint" style={{ margin: 0 }}>{t(hostedPresentation.guidanceReasonKey)}</p>
+                      <div className="zr-wizard-row">
+                        <a
+                          className="zr-wizard-btn zr-wizard-btnPrimary"
+                          href={hostedPresentation.tutorialUrl ?? t('wizard.peer.pwaTutorialUrl')}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          {t('wizard.peer.pwaOpenTutorial')}
+                        </a>
+                        {hostedPresentation.consoleUrl !== null ? (
+                          <a
+                            className="zr-wizard-btn"
+                            href={hostedPresentation.consoleUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            {t('wizard.peer.pwaOpenGatewayConsole')}
+                          </a>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : null}
                   <div className="zr-wizard-serviceInfo">
                     <span
                       className="zr-wizard-dot"
@@ -4671,7 +4713,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         {modalFieldMeta('allowRemoteEnvironments')}
                       </div>
 
-                      {effectivePeer && hostedStatus?.enabled === true && hostedStatus?.certLoaded === true && typeof hostedStatus.fqdn === 'string' && hostedStatus.fqdn !== '' ? (
+                      {effectivePeer && hostedPresentation.readyUrl !== null ? (
                         <div className="zr-wizard-advItem">
                           <div className="zr-wizard-advSwitchRow">
                             <div className="zr-wizard-bridgeMeta">
@@ -4679,7 +4721,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                               <span className="zr-wizard-hint">{t('wizard.peer.pwaAutoApproveHint')}</span>
                             </div>
                             <Switch
-                              checked={hostedStatus.autoApproveSameAccount !== false}
+                              checked={hostedStatus?.autoApproveSameAccount !== false}
                               disabled={disabled || hostedAutoApproveBusy}
                               label={t('wizard.peer.pwaAutoApprove')}
                               onChange={(next) => { void toggleHostedAutoApprove(next) }}
