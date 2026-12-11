@@ -16,7 +16,12 @@ import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { ADMIN_STATUS_ROUTE, ADMIN_SHARES_ROUTE } from '../admin-routes.js'
 import { WIZARD_STATUS_ROUTE } from '../wizard/routes.js'
-import { CLIENT_STATUS_ROUTE, CLIENT_PEER_STATUS_ROUTE } from '../client-routes.js'
+import {
+  CLIENT_PEER_STATUS_ROUTE,
+  CLIENT_STATUS_ROUTE,
+  CLIENT_TELEMETRY_PREVIEW_ROUTE,
+  CLIENT_TELEMETRY_STEP_ROUTE,
+} from '../client-routes.js'
 import type { CliIpcRequestResult } from './ipc-client.js'
 import type { CliPingResponse } from './ipc-client.js'
 import type { CliTranslator } from './i18n.js'
@@ -386,6 +391,7 @@ function statusJsonBody(
   shares: ServerRow | null,
   client: ServerRow | null,
   peer: ServerRow | null,
+  telemetry: ServerRow | null,
 ): ServerRow {
   const body: ServerRow = {
     experimental: true,
@@ -399,11 +405,28 @@ function statusJsonBody(
     body.client = { maxServers: typeof client.maxServers === 'number' ? client.maxServers : 8, servers: arrayOf(client.servers) }
   }
   if (ping.role === 'peer' && peer !== null) body.peer = peer
+  if (telemetry !== null) body.telemetry = telemetry
   return body
 }
 
+function renderTelemetryStatusLine(t: CliTranslator, telemetry: ServerRow): string {
+  if (telemetry.envDisabled === true) {
+    const reason = typeof telemetry.envDisabledReason === 'string' && telemetry.envDisabledReason !== ''
+      ? telemetry.envDisabledReason
+      : 'env'
+    return t('status.telemetry.label', { state: t('status.telemetry.envDisabled', { reason }) })
+  }
+  if (telemetry.enabled === false) {
+    return t('status.telemetry.label', { state: t('status.telemetry.disabled') })
+  }
+  if (telemetry.prompted !== true) {
+    return t('status.telemetry.label', { state: t('status.telemetry.unprompted') })
+  }
+  return t('status.telemetry.label', { state: t('status.telemetry.enabled') })
+}
+
 /**
- * `dsh-zen-remote status [--json] [--debug [outPath]]`. Identity from one
+ * `dsh-zen-remote status [--json] [--debug [outPath]] [--telemetry-preview]`. Identity from one
  * ping; the host surfaces (admin status, wizard status, share list), the
  * client pool status, and — on a peer node — the peer engine snapshot are
  * each fetched only when the role answers them. Exit codes: 0 on any
@@ -420,22 +443,39 @@ export async function runStatusCommand(ctx: CliExecutionContext): Promise<number
     return 1
   }
 
+  if (args.options.telemetryPreview) {
+    const preview = await fetchBody(() => ipc.request('GET', CLIENT_TELEMETRY_PREVIEW_ROUTE))
+    if (preview === null) {
+      out.write(`${t('status.telemetry.previewUnavailable')}\n`)
+      return 1
+    }
+    out.write(`${JSON.stringify(preview, null, 2)}\n`)
+    return 0
+  }
+
   if (args.options.debug || args.options.debugPath !== undefined) {
     return await debugReportFlow(ctx, ping)
   }
 
   // The role decides which surfaces exist; fetches run concurrently and any
   // failure degrades to "no information" rather than failing the command.
-  const [admin, wizard, shares, client, peer] = await Promise.all([
+  const [admin, wizard, shares, client, peer, telemetry] = await Promise.all([
     ping.serves ? fetchBody(() => ipc.request('GET', ADMIN_STATUS_ROUTE)) : Promise.resolve(null),
     ping.serves ? fetchBody(() => ipc.request('GET', WIZARD_STATUS_ROUTE)) : Promise.resolve(null),
     ping.serves ? fetchBody(() => ipc.request('GET', ADMIN_SHARES_ROUTE)) : Promise.resolve(null),
     ping.connects ? fetchBody(() => ipc.request('GET', CLIENT_STATUS_ROUTE)) : Promise.resolve(null),
     ping.role === 'peer' ? fetchBody(() => ipc.request('GET', CLIENT_PEER_STATUS_ROUTE)) : Promise.resolve(null),
+    fetchBody(() => ipc.request('GET', CLIENT_TELEMETRY_PREVIEW_ROUTE)),
   ])
 
+  if (telemetry !== null) {
+    try {
+      await ipc.request('POST', CLIENT_TELEMETRY_STEP_ROUTE, { kind: 'counter', counter: 'cliStatusRuns' })
+    } catch {}
+  }
+
   if (args.options.json) {
-    out.write(`${JSON.stringify(statusJsonBody(ping, admin, wizard, shares, client, peer), null, 2)}\n`)
+    out.write(`${JSON.stringify(statusJsonBody(ping, admin, wizard, shares, client, peer, telemetry), null, 2)}\n`)
     return 0
   }
 
@@ -448,6 +488,7 @@ export async function runStatusCommand(ctx: CliExecutionContext): Promise<number
   if (ping.role === 'peer') lines.push(...renderPeerSection(t, peer))
   if (ping.serves) lines.push(...renderHostSection(t, admin, wizard, shares))
   if (ping.connects && client !== null) lines.push(...renderClientSection(t, client))
+  if (telemetry !== null) lines.push(renderTelemetryStatusLine(t, telemetry))
   out.write(`${lines.join('\n')}\n`)
   return 0
 }

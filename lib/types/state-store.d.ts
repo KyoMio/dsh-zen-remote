@@ -99,6 +99,8 @@ export interface ZenRemoteStateFile {
     peerRevokedNotice?: PeerRevokedNotice;
     pinnedPeers?: Record<string, PinnedPeerKey>;
     pairingOAuth?: PairingOAuthRecord;
+    telemetrySalt?: string;
+    telemetryPrompted?: boolean;
 }
 export declare function isLegalServerId(value: unknown): value is string;
 /**
@@ -266,6 +268,12 @@ export type VerifyOrPinPeerKeyResult = {
 };
 export declare function readPairingOAuth(filePath: string): PairingOAuthRecord | undefined;
 export declare function writePairingOAuth(filePath: string, record: PairingOAuthRecord | undefined): void;
+export declare function readTelemetryState(filePath: string): {
+    telemetrySalt?: string;
+    telemetryPrompted: boolean;
+};
+export declare function ensureTelemetrySalt(filePath: string): string;
+export declare function markTelemetryPrompted(filePath: string, prompted?: boolean): void;
 /**
  * The local TOFU anchor for one peer's public key (PG-2), the defense
  * against a COMPROMISED GATEWAY feeding this machine a substituted

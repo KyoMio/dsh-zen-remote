@@ -134,6 +134,9 @@ export interface ZenRemoteConfig {
   /** Authorize paired remote clients to inspect and select this host's remote
    * execution environments (`environmentOption/*`). Default: false. */
   allowRemoteEnvironments: boolean
+  /** Opt-out anonymous diagnostics & usage telemetry (default true; gated on
+   * first-run disclosure and hard-disabled by ZR_TELEMETRY=0 / DO_NOT_TRACK=1). */
+  telemetryEnabled: boolean
 }
 
 function defaultServerName(): string {
@@ -171,6 +174,7 @@ export const DEFAULTS: ZenRemoteConfig = {
   hideInactiveRemoteWorkspaces: true,
   hostedAutoApproveSameAccount: true,
   allowRemoteEnvironments: false,
+  telemetryEnabled: true,
 }
 
 // --- per-field validators -------------------------------------------------
@@ -423,6 +427,18 @@ const FIELDS: { [K in keyof ZenRemoteConfig]: FieldResolver<ZenRemoteConfig[K]> 
   hideInactiveRemoteWorkspaces: { row: boolLike, file: boolLike },
   hostedAutoApproveSameAccount: { env: envBool('LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT', (raw) => raw === 'true' || raw === '1'), row: boolLike, file: boolLike },
   allowRemoteEnvironments: { row: boolLike, file: boolLike },
+  telemetryEnabled: {
+    env: (env) => {
+      const dnt = env.DO_NOT_TRACK?.trim().toLowerCase()
+      if (dnt === '1' || dnt === 'true') return false
+      const raw = env.ZR_TELEMETRY?.trim().toLowerCase()
+      if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false
+      if (raw === '1' || raw === 'true' || raw === 'on' || raw === 'yes') return true
+      return undefined
+    },
+    row: boolLike,
+    file: boolLike,
+  },
 }
 
 /**
@@ -519,6 +535,7 @@ export function resolveConfig(
     hideInactiveRemoteWorkspaces: resolveField('hideInactiveRemoteWorkspaces', safeRow, safeFile, env, sources),
     hostedAutoApproveSameAccount: resolveField('hostedAutoApproveSameAccount', safeRow, safeFile, env, sources),
     allowRemoteEnvironments: resolveField('allowRemoteEnvironments', safeRow, safeFile, env, sources),
+    telemetryEnabled: resolveField('telemetryEnabled', safeRow, safeFile, env, sources),
   }
   return { values, sources }
 }
@@ -656,6 +673,7 @@ export const Config = z.object({
   hideInactiveRemoteWorkspaces: z.any().volatile(),
   hostedAutoApproveSameAccount: z.any().volatile(),
   allowRemoteEnvironments: z.any().volatile(),
+  telemetryEnabled: z.any().volatile(),
   // Client-half knobs (T16): where the phone finds the gateway, and the
   // pairing token it presents. `role('secret')` keeps the token out of every
   // settings wire surface, like the verifier plugin's API key.

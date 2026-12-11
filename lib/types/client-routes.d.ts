@@ -8,6 +8,7 @@ import type { PeerEngine } from './peer/engine.js';
 import type { BridgeStatus } from './plugin-bridge.js';
 import type { RelayClient } from './relay-client.js';
 import type { RelayPool } from './relay-pool.js';
+import type { TelemetryClient } from './telemetry/client.js';
 export declare const CLIENT_ROUTE_PREFIX = "/_dsh/zen-remote/client";
 export declare const CLIENT_CLAIM_ROUTE = "/_dsh/zen-remote/client/claim";
 export declare const CLIENT_STATUS_ROUTE = "/_dsh/zen-remote/client/status";
@@ -40,6 +41,9 @@ export declare const CLIENT_REMOTE_STATUS_ROUTE = "/_dsh/zen-remote/client/remot
  * diagnostics are a machine-local export, and the gateway must never be able
  * to fetch this machine's report for its own device table either. */
 export declare const CLIENT_DEBUG_REPORT_ROUTE = "/_dsh/zen-remote/client/debug-report";
+export declare const CLIENT_TELEMETRY_PREVIEW_ROUTE = "/_dsh/zen-remote/client/telemetry-preview";
+export declare const CLIENT_TELEMETRY_ACK_ROUTE = "/_dsh/zen-remote/client/telemetry-ack";
+export declare const CLIENT_TELEMETRY_STEP_ROUTE = "/_dsh/zen-remote/client/telemetry-step";
 export declare const CLIENT_UNSHARE_ROUTE = "/_dsh/zen-remote/client/unshare";
 export declare const CLIENT_CURRENT_SESSION_ROUTE = "/_dsh/zen-remote/client/current-session";
 export declare const CLIENT_UNPAIR_ROUTE = "/_dsh/zen-remote/client/unpair";
@@ -106,6 +110,7 @@ export interface ClientHandlerOptions {
     getPeerNetworkOrigin?: () => string | undefined;
     pairingStateFile?: string | undefined;
     getHostedDiagnostics?: () => Record<string, unknown> | undefined;
+    telemetry?: TelemetryClient | undefined;
 }
 export type ClientHandler = (req: IncomingMessage, res: ServerResponse) => Promise<void>;
 /**

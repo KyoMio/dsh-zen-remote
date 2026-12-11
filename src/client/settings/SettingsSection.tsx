@@ -23,6 +23,8 @@ import {
   CLIENT_PEER_TRUST_ROUTE,
   CLIENT_RECONNECT_ROUTE,
   CLIENT_STATUS_ROUTE,
+  CLIENT_TELEMETRY_ACK_ROUTE,
+  CLIENT_TELEMETRY_PREVIEW_ROUTE,
   CLIENT_UNPAIR_ROUTE,
   MAX_PAIRED_SERVERS,
   awaitClientStatusReady,
@@ -61,6 +63,7 @@ import type {
   SettingsFieldState,
   SettingsFieldView,
   SettingsPairingView,
+  TelemetryPreviewBody,
   ZenRemoteSettingsForm,
 } from '../../client-data/settings-form.ts'
 import { NS } from '../locales.ts'
@@ -353,6 +356,10 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const [renaming, setRenaming] = useState<{ id: string, draft: string } | null>(null)
   const [pushTest, setPushTest] = useState<PushTest>({ state: 'idle' })
   const [debugBusy, setDebugBusy] = useState(false)
+  const [telemetryPreview, setTelemetryPreview] = useState<TelemetryPreviewBody | null>(null)
+  const [telemetryViaBlocked, setTelemetryViaBlocked] = useState(false)
+  const [telemetryBusy, setTelemetryBusy] = useState(false)
+  const [telemetryModalOpen, setTelemetryModalOpen] = useState(false)
   const [hostedUrlCopied, setHostedUrlCopied] = useState(false)
   const [hostedTicketBusy, setHostedTicketBusy] = useState(false)
   const [hostedTicketCopied, setHostedTicketCopied] = useState(false)
@@ -742,6 +749,79 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     const timer = window.setInterval(() => { loadStatus() }, 2500)
     return () => { window.clearInterval(timer) }
   }, [statusPoll, hostedGateway?.enabled, loadStatus])
+
+  const loadTelemetryPreview = useCallback(async (): Promise<void> => {
+    try {
+      const res = await fetch(CLIENT_TELEMETRY_PREVIEW_ROUTE)
+      if (res.status === 403) {
+        setTelemetryViaBlocked(true)
+        return
+      }
+      if (!res.ok) return
+      const body = (await res.json()) as TelemetryPreviewBody
+      if (body?.ok === true) {
+        setTelemetryViaBlocked(false)
+        setTelemetryPreview(body)
+      }
+    } catch {
+    }
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    fetch(CLIENT_TELEMETRY_PREVIEW_ROUTE)
+      .then(async (res) => {
+        if (cancelled) return
+        if (res.status === 403) {
+          setTelemetryViaBlocked(true)
+          return
+        }
+        if (!res.ok) return
+        const body = (await res.json()) as TelemetryPreviewBody
+        if (!cancelled && body?.ok === true) {
+          setTelemetryViaBlocked(false)
+          setTelemetryPreview(body)
+        }
+      })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [])
+
+  useEffect(() => {
+    if (!telemetryModalOpen) return
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setTelemetryModalOpen(false)
+    }
+    document.addEventListener('keydown', onKey)
+    return () => { document.removeEventListener('keydown', onKey) }
+  }, [telemetryModalOpen])
+
+  const telemetryEnvDisabled = telemetryPreview?.envDisabled === true
+  const telemetryLocked = telemetryEnvDisabled || form.telemetryEnabled.locked || telemetryViaBlocked || data?.viaGateway === true
+  const telemetryChecked = telemetryEnvDisabled
+    ? false
+    : telemetryPreview?.enabled ?? (form.telemetryEnabled.text !== 'false')
+
+  const toggleTelemetry = async (checked: boolean): Promise<void> => {
+    if (telemetryBusy || telemetryLocked) return
+    setTelemetryBusy(true)
+    try {
+      const rowWrote = await config.writeField('telemetryEnabled', checked)
+      const res = await fetch(CLIENT_TELEMETRY_ACK_ROUTE, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: checked, persist: !rowWrote }),
+      })
+      if (res.ok) {
+        const body = (await res.json()) as TelemetryPreviewBody
+        if (body?.ok === true) setTelemetryPreview(body)
+      }
+    } catch {
+    } finally {
+      setTelemetryBusy(false)
+    }
+  }
 
   const fieldEntries = data === undefined ? [] : Object.entries(data.fields)
   const lockedKey = fieldEntries
@@ -2260,6 +2340,93 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
               )}
             </>
           )}
+        </div>
+      )}
+
+      <div className="zr-settings-card" data-zen-remote="settings-telemetry">
+        <div className="zr-settings-field" data-disabled={telemetryLocked ? 'true' : undefined}>
+          <div className="zr-settings-head">
+            <span className="zr-settings-head-title">{t('settings.telemetry.title')}</span>
+            <span style={{ flex: 1 }} />
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={telemetryViaBlocked || data?.viaGateway === true}
+              onClick={() => {
+                setTelemetryModalOpen(true)
+                void loadTelemetryPreview()
+              }}
+            >
+              {t('settings.telemetry.preview')}
+            </Button>
+          </div>
+          <div className="zr-settings-head">
+            <span className="zr-settings-hint" style={{ margin: 0 }}>{t('settings.telemetry.toggle')}</span>
+            <span style={{ flex: 1 }} />
+            <Switch
+              checked={telemetryChecked}
+              disabled={telemetryBusy || telemetryLocked || (!form.writable && telemetryPreview === null)}
+              label={t('settings.telemetry.toggle')}
+              onChange={(checked) => { void toggleTelemetry(checked) }}
+            />
+          </div>
+          <p className="zr-settings-hint">{t('settings.telemetry.hint')}</p>
+          {telemetryEnvDisabled && (
+            <p className="zr-settings-hint">
+              {t('settings.telemetry.envDisabled', { reason: telemetryPreview?.envDisabledReason ?? 'env' })}
+            </p>
+          )}
+        </div>
+      </div>
+
+      {telemetryModalOpen && (
+        <div
+          className="zr-settings-modalBackdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('settings.telemetry.previewTitle')}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setTelemetryModalOpen(false)
+          }}
+        >
+          <div className="zr-settings-modal">
+            <div className="zr-settings-modalHead">
+              <span className="zr-settings-head-title">{t('settings.telemetry.previewTitle')}</span>
+              <span style={{ flex: 1 }} />
+              <Button variant="ghost" size="sm" onClick={() => setTelemetryModalOpen(false)}>
+                {t('settings.telemetry.close')}
+              </Button>
+            </div>
+            {telemetryPreview?.endpoint && (
+              <p className="zr-settings-hint">{t('settings.telemetry.endpoint', { endpoint: telemetryPreview.endpoint })}</p>
+            )}
+            <p className="zr-settings-hint">
+              {t('settings.telemetry.previewPending', { count: String(telemetryPreview?.pendingCount ?? 0) })}
+            </p>
+            {telemetryPreview && telemetryPreview.effectiveEnabled === false && (
+              <p className="zr-settings-hint">{t('settings.telemetry.previewDisabled')}</p>
+            )}
+            {(telemetryPreview?.recentPayloads?.length ?? 0) > 0 ? (
+              telemetryPreview!.recentPayloads!.map((entry, idx) => (
+                <div key={`${entry.sentAt}-${idx}`}>
+                  <p className="zr-settings-hint">
+                    {t('settings.telemetry.previewSentAt', { time: new Date(entry.sentAt).toLocaleString() })}
+                  </p>
+                  <pre className="zr-settings-pre">{JSON.stringify(entry.batch, null, 2)}</pre>
+                </div>
+              ))
+            ) : (
+              <>
+                <p className="zr-settings-hint">{t('settings.telemetry.previewEmpty')}</p>
+                {telemetryPreview?.nextSampleBatch && (
+                  <>
+                    <p className="zr-settings-hint">{t('settings.telemetry.previewSample')}</p>
+                    <pre className="zr-settings-pre">{JSON.stringify(telemetryPreview.nextSampleBatch, null, 2)}</pre>
+                  </>
+                )}
+              </>
+            )}
+          </div>
         </div>
       )}
 

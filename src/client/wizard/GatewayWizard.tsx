@@ -44,6 +44,9 @@ import {
   CLIENT_PEER_TRUST_ROUTE,
   CLIENT_RECONNECT_ROUTE,
   CLIENT_STATUS_ROUTE,
+  CLIENT_TELEMETRY_ACK_ROUTE,
+  CLIENT_TELEMETRY_PREVIEW_ROUTE,
+  CLIENT_TELEMETRY_STEP_ROUTE,
   CLIENT_UNPAIR_ROUTE,
   IDLE_HOURS_MAX,
   awaitClientStatusReady,
@@ -66,6 +69,7 @@ import {
   type PeerStatusView,
   type SettingsFieldName,
   type SettingsFieldView,
+  type TelemetryPreviewBody,
 } from '../../client-data/settings-form.ts'
 import { qrPngDataUrl } from '../../client-data/qr.ts'
 import { readAdminBridgeRow, togglePluginConsent, type AdminBridgeRowView } from '../../client-data/plugin-bridge.ts'
@@ -418,6 +422,81 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [peerView, setPeerView] = useState<PeerStatusView | undefined>()
   const [peerRefreshing, setPeerRefreshing] = useState(false)
   const [peerDismissBusy, setPeerDismissBusy] = useState(false)
+  const [telemetryPreview, setTelemetryPreview] = useState<TelemetryPreviewBody | null>(null)
+  const [telemetryAckBusy, setTelemetryAckBusy] = useState(false)
+  const flowIdRef = useRef<string | null>(null)
+  if (flowIdRef.current === null) {
+    const bytes = new Uint8Array(8)
+    if (typeof globalThis.crypto?.getRandomValues === 'function') {
+      globalThis.crypto.getRandomValues(bytes)
+    } else {
+      for (let i = 0; i < 8; i += 1) bytes[i] = Math.floor(Math.random() * 256)
+    }
+    flowIdRef.current = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  }
+  const emitSetupStep = useCallback((stepInput: {
+    role?: 'host' | 'client' | 'peer'
+    path: 'official_oauth' | 'self_hosted_invite' | 'caddy' | 'cloudflared' | 'external' | 'lan' | 'desktop_pair'
+    stage:
+      | 'role_picked'
+      | 'oauth_started'
+      | 'oauth_completed'
+      | 'invite_entered'
+      | 'caddy_setup'
+      | 'cf_setup'
+      | 'verify_started'
+      | 'verify_completed'
+      | 'device_paired'
+      | 'setup_completed'
+    outcome: 'enter' | 'ok' | 'fail' | 'cancel'
+    errorCode?: string
+    durationBucket?: 'lt1s' | '1-5s' | '5-30s' | '30-120s' | 'gt120s'
+  }): void => {
+    const flowId = flowIdRef.current
+    if (flowId === null) return
+    void fetch(CLIENT_TELEMETRY_STEP_ROUTE, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ flowId, surface: 'web_wizard', ...stepInput }),
+    }).catch(() => {})
+  }, [])
+  const handleTelemetryDisclosure = async (enabled: boolean): Promise<void> => {
+    if (telemetryAckBusy) return
+    setTelemetryAckBusy(true)
+    try {
+      const response = await fetch(CLIENT_TELEMETRY_ACK_ROUTE, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      })
+      if (response.ok) {
+        const body = (await response.json()) as TelemetryPreviewBody
+        if (body?.ok === true) setTelemetryPreview(body)
+        else setTelemetryPreview((prev) => ({ ...(prev ?? {}), prompted: true, enabled }))
+      } else {
+        setTelemetryPreview((prev) => ({ ...(prev ?? {}), prompted: true, enabled }))
+      }
+      if (!enabled) {
+        setAdvOverrides((prev) => ({ ...prev, telemetryEnabled: false }))
+        await props.saveRowFields({ telemetryEnabled: false }).catch(() => {})
+      }
+    } catch {
+      setTelemetryPreview((prev) => ({ ...(prev ?? {}), prompted: true, enabled }))
+    } finally {
+      setTelemetryAckBusy(false)
+    }
+  }
+  useEffect(() => {
+    let cancelled = false
+    void fetch(CLIENT_TELEMETRY_PREVIEW_ROUTE)
+      .then(async (response) => {
+        if (!response.ok || cancelled) return
+        const body = (await response.json()) as TelemetryPreviewBody
+        if (!cancelled && body?.ok === true) setTelemetryPreview(body)
+      })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [])
   const [peerJoin, setPeerJoin] = useState<PeerJoinConfig>(() => emptyPeerJoin('invite'))
   const peerJoinMode = peerJoin.mode
   const [peerSelfHosted, setPeerSelfHosted] = useState(false)
@@ -669,10 +748,26 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }
 
+  const prevOAuthStageRef = useRef<PeerOAuthFooterState['stage']>('input')
+  useEffect(() => {
+    const prev = prevOAuthStageRef.current
+    const cur = peerOAuthUi.stage
+    if (prev === cur) return
+    prevOAuthStageRef.current = cur
+    if (cur === 'authorize') {
+      emitSetupStep({ role: 'peer', path: 'official_oauth', stage: 'oauth_started', outcome: 'enter' })
+    } else if (cur === 'select') {
+      emitSetupStep({ role: 'peer', path: 'official_oauth', stage: 'oauth_completed', outcome: 'ok' })
+    } else if (cur === 'online') {
+      emitSetupStep({ role: 'peer', path: 'official_oauth', stage: 'setup_completed', outcome: 'ok' })
+    }
+  }, [peerOAuthUi.stage, emitSetupStep])
+
   const runPeerJoin = async (): Promise<void> => {
     setFormError(null)
     setPeerFail(null)
     setWizardRole('peer')
+    emitSetupStep({ role: 'peer', path: 'self_hosted_invite', stage: 'invite_entered', outcome: 'enter' })
     const usingSelectionStep = peerJoinMode === 'gateway' && peerSelectionToken !== '' && peerSelectedNetId !== ''
     const rawInput = peerGatewayUrl.trim()
     const advancedError = validatePeerJoin(peerJoin)
@@ -707,6 +802,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         networks?: Array<{ id: string; name: string }>
       }
       if (response.ok && body.ok === true) {
+        emitSetupStep({ role: 'peer', path: 'self_hosted_invite', stage: 'device_paired', outcome: 'ok' })
         setSelfHostedAdvancedOpen(false)
         setPeerJoin(emptyPeerJoin('invite'))
         setPeerGatewayPassword('')
@@ -743,9 +839,17 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           setPeerSelectedNetId('')
         }
         setPeerFail(errCode === 'invalid-invite' && peerJoinMode === 'gateway' ? 'invalid-gateway' : errCode)
+        emitSetupStep({
+          role: 'peer',
+          path: 'self_hosted_invite',
+          stage: 'device_paired',
+          outcome: 'fail',
+          errorCode: errCode.includes('timeout') ? 'timeout' : 'unknown',
+        })
       }
     } catch {
       setPeerFail('unexpected')
+      emitSetupStep({ role: 'peer', path: 'self_hosted_invite', stage: 'device_paired', outcome: 'fail', errorCode: 'network_error' })
     } finally {
       setPeerBusy(false)
     }
@@ -1005,6 +1109,25 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }, [wizardStatus, effectiveClient, effectivePeer])
 
   const pollVerdict = poll?.result
+  const prevPollVerdictRef = useRef<WizardVerifyPoll['result'] | undefined>(undefined)
+  useEffect(() => {
+    if (pollVerdict === prevPollVerdictRef.current) return
+    prevPollVerdictRef.current = pollVerdict
+    const stepPath: 'caddy' | 'cloudflared' | 'external' | 'lan' = path
+    const saveRole = targetHostSaveRole(keepPeerRole)
+    if (pollVerdict === 'pass') {
+      emitSetupStep({ role: saveRole, path: stepPath, stage: 'verify_completed', outcome: 'ok' })
+      emitSetupStep({ role: saveRole, path: stepPath, stage: 'setup_completed', outcome: 'ok' })
+    } else if (pollVerdict === 'cookie-insecure' || pollVerdict === 'code-expired' || pollVerdict === 'stale') {
+      emitSetupStep({
+        role: saveRole,
+        path: stepPath,
+        stage: 'verify_completed',
+        outcome: 'fail',
+        errorCode: pollVerdict === 'code-expired' ? 'token_expired' : 'probe_failed',
+      })
+    }
+  }, [pollVerdict, path, keepPeerRole, emitSetupStep])
   useEffect(() => {
     const active = webPairRequested
       && startResult?.ok === true
@@ -1255,6 +1378,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         setAdoptTunnelId(undefined)
       }
       await loadHostStatus()
+      emitSetupStep({
+        role: targetHostSaveRole(keepPeerRole),
+        path,
+        stage: 'role_picked',
+        outcome: 'ok',
+      })
       setHostSavedInSession(true)
       setStep('verify')
     } finally {
@@ -1264,6 +1393,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
   const startVerification = async (): Promise<void> => {
     const publicUrl = resolvedVerifyUrl
+    const verifyPath: 'caddy' | 'cloudflared' | 'external' | 'lan' = path
+    const verifyRole = targetHostSaveRole(keepPeerRole)
+    emitSetupStep({ role: verifyRole, path: verifyPath, stage: 'verify_started', outcome: 'enter' })
     setNotWired(false)
     setWebPairRequested(true)
     setProbingUrl(true)
@@ -1279,9 +1411,19 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       }
       const body = (await response.json()) as WizardVerifyStart
       if (body.ok) setGatewayReachable(true)
+      emitSetupStep({
+        role: verifyRole,
+        path: verifyPath,
+        stage: 'verify_started',
+        outcome: body.ok ? 'ok' : 'fail',
+        ...(body.ok ? {} : {
+          errorCode: body.reason === 'gateway-unreachable' ? 'gateway_unavailable' : 'probe_failed',
+        }),
+      })
       setStartResult(body)
       setPoll(body.ok ? { result: 'not-started' } : undefined)
     } catch {
+      emitSetupStep({ role: verifyRole, path: verifyPath, stage: 'verify_started', outcome: 'fail', errorCode: 'network_error' })
       setStartResult({ ok: false, reason: 'gateway-unreachable' })
       setPoll(undefined)
     } finally {
@@ -1413,14 +1555,24 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           return
         }
         setClientPairCode('')
+        emitSetupStep({ role: 'client', path: 'desktop_pair', stage: 'device_paired', outcome: 'ok' })
+        emitSetupStep({ role: 'client', path: 'desktop_pair', stage: 'setup_completed', outcome: 'ok' })
         await loadClientStatus()
         setStep('verify')
       } else {
         const failReason = body && typeof body.code === 'string' ? body.code : 'unexpected'
         const retryAfterMs = body && typeof body.retryAfterMs === 'number' ? body.retryAfterMs : undefined
+        emitSetupStep({
+          role: 'client',
+          path: 'desktop_pair',
+          stage: 'device_paired',
+          outcome: 'fail',
+          errorCode: failReason === 'role-mismatch' ? 'claim_role_mismatch' : 'claim_rejected',
+        })
         setClientClaimFail(retryAfterMs === undefined ? { code: failReason } : { code: failReason, retryAfterMs })
       }
     } catch {
+      emitSetupStep({ role: 'client', path: 'desktop_pair', stage: 'device_paired', outcome: 'fail', errorCode: 'network_error' })
       setClientClaimFail({ code: 'unreachable' })
     } finally {
       setClientClaimBusy(false)
@@ -1489,6 +1641,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const startCaddy = async (): Promise<void> => {
     setCaddyStartError(undefined)
     setCaddyBusy(true)
+    const caddyRole = targetHostSaveRole(keepPeerRole)
+    emitSetupStep({ role: caddyRole, path: 'caddy', stage: 'caddy_setup', outcome: 'enter' })
     try {
       const parsedPort = Number(httpsPort.trim())
       const response = await fetch(WIZARD_CADDY_START_ROUTE, {
@@ -1503,14 +1657,24 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       if (body?.ok === true) {
         setCaddyState('running')
         setTunnelState('stopped')
+        emitSetupStep({ role: caddyRole, path: 'caddy', stage: 'caddy_setup', outcome: 'ok' })
         return
       }
       if (response.status === 501) {
         setNotWired(true)
         return
       }
-      setCaddyStartError(caddyFailureCopy(String(body?.error ?? ''), typeof body?.detail === 'string' ? body.detail : undefined, typeof body?.installUrl === 'string' ? body.installUrl : undefined))
+      const errStr = String(body?.error ?? '')
+      emitSetupStep({
+        role: caddyRole,
+        path: 'caddy',
+        stage: 'caddy_setup',
+        outcome: 'fail',
+        errorCode: errStr.includes('install') ? 'caddy_install_failed' : errStr.includes('crash') ? 'caddy_crash_loop' : 'caddy_start_failed',
+      })
+      setCaddyStartError(caddyFailureCopy(errStr, typeof body?.detail === 'string' ? body.detail : undefined, typeof body?.installUrl === 'string' ? body.installUrl : undefined))
     } catch {
+      emitSetupStep({ role: caddyRole, path: 'caddy', stage: 'caddy_setup', outcome: 'fail', errorCode: 'caddy_start_failed' })
       setCaddyStartError({ key: 'wizard.caddy.failSpawn', params: {} })
     } finally {
       setCaddyBusy(false)
@@ -1546,6 +1710,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
   const setupTunnelNow = async (tunnelId?: string): Promise<void> => {
     setTunnelBusy(true)
+    const tunnelRole = targetHostSaveRole(keepPeerRole)
+    emitSetupStep({ role: tunnelRole, path: 'cloudflared', stage: 'cf_setup', outcome: 'enter' })
     try {
       const response = await fetch(WIZARD_TUNNEL_SETUP_ROUTE, {
         method: 'POST',
@@ -1557,8 +1723,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       if (body.ok) {
         setTunnelState('running')
         setCaddyState('stopped')
+        emitSetupStep({ role: tunnelRole, path: 'cloudflared', stage: 'cf_setup', outcome: 'ok' })
+      } else {
+        emitSetupStep({ role: tunnelRole, path: 'cloudflared', stage: 'cf_setup', outcome: 'fail', errorCode: 'cf_start_failed' })
       }
     } catch {
+      emitSetupStep({ role: tunnelRole, path: 'cloudflared', stage: 'cf_setup', outcome: 'fail', errorCode: 'network_error' })
       setTunnelResult({ ok: false, reason: 'network' })
     } finally {
       setTunnelBusy(false)
@@ -1865,6 +2035,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }, [adminFields, advOverrides, clientHideInactive, config])
 
   const hideInactiveState = readModalField('hideInactiveRemoteWorkspaces', isBooleanValue, true)
+  const telemetryEnabledState = readModalField('telemetryEnabled', isBooleanValue, true)
   const idleHoursState = readModalField('idleHours', isValidIdleHours, 48)
   const autoShareModalState = readModalField('autoShareNewSessions', isBooleanValue, false)
   const pushEnabledState = readModalField('pushEnabled', isBooleanValue, true)
@@ -1911,11 +2082,13 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       | 'pushSessionName'
       | 'pushSummary'
       | 'pushTurnEnd'
-      | 'pushTool',
+      | 'pushTool'
+      | 'telemetryEnabled',
     next: boolean,
   ): Promise<void> => {
     if (disabled || advBusyField !== null) return
     if (adminFields?.[field]?.locked === true) return
+    if (field === 'telemetryEnabled' && telemetryPreview?.envDisabled === true) return
     const hadOverride = Object.hasOwn(advOverrides, field)
     const prevOverride = advOverrides[field]
     const prevAutoShare = autoShare
@@ -1927,6 +2100,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       if (field === 'hideInactiveRemoteWorkspaces') {
         setClientHideInactive(next)
         notifyClientConfigChanged()
+      }
+      if (field === 'telemetryEnabled') {
+        setTelemetryPreview((prev) => (prev === null ? null : { ...prev, enabled: next }))
       }
       if (!effectiveClient) await loadHostStatus()
     } catch {
@@ -2063,6 +2239,30 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       </div>
 
       {statusLoaded && viaGateway && !effectiveClient ? <p className="zr-wizard-notice" data-tone="error">{t('wizard.remoteOnly')}</p> : null}
+      {!viaGateway && telemetryPreview?.prompted === false && telemetryPreview?.envDisabled !== true ? (
+        <div className="zr-wizard-telemetryBanner" data-zen-remote="wizard-telemetry-banner">
+          <p className="zr-wizard-telemetryTitle">{t('wizard.telemetryBannerTitle')}</p>
+          <p className="zr-wizard-telemetryBody">{t('wizard.telemetryBannerBody')}</p>
+          <div className="zr-wizard-telemetryActions">
+            <button
+              type="button"
+              className="zr-wizard-btn zr-wizard-btnPrimary"
+              disabled={telemetryAckBusy}
+              onClick={() => { void handleTelemetryDisclosure(true) }}
+            >
+              {t('wizard.telemetryBannerConfirm')}
+            </button>
+            <button
+              type="button"
+              className="zr-wizard-btn"
+              disabled={telemetryAckBusy}
+              onClick={() => { void handleTelemetryDisclosure(false) }}
+            >
+              {t('wizard.telemetryBannerDisable')}
+            </button>
+          </div>
+        </div>
+      ) : null}
       {notWired ? <p className="zr-wizard-notice">{t('wizard.notWired')}</p> : null}
 
       {configured ? (
@@ -4864,6 +5064,36 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   </section>
                 </>
               ) : null}
+
+              <section className="zr-wizard-advGroup" data-group="privacy">
+                <div className="zr-wizard-advGroupHead">
+                  <p className="zr-wizard-advGroupTitle">{t('wizard.advancedModal.groupPrivacy')}</p>
+                </div>
+                <div className="zr-wizard-advGroupCard">
+                  <div
+                    className="zr-wizard-advItem"
+                    data-disabled={(telemetryEnabledState.locked || telemetryPreview?.envDisabled === true) ? 'true' : undefined}
+                  >
+                    <div className="zr-wizard-advSwitchRow">
+                      <div className="zr-wizard-bridgeMeta">
+                        <span className="zr-wizard-lightName">{t('settings.telemetry.toggle')}</span>
+                        <span className="zr-wizard-hint">{t('settings.telemetry.hint')}</span>
+                        {telemetryPreview?.envDisabled === true ? (
+                          <span className="zr-wizard-hint">
+                            {t('settings.telemetry.envDisabled', { reason: telemetryPreview.envDisabledReason ?? 'env' })}
+                          </span>
+                        ) : null}
+                      </div>
+                      <Switch
+                        checked={telemetryPreview?.envDisabled === true ? false : (telemetryPreview?.enabled ?? telemetryEnabledState.value)}
+                        disabled={disabled || telemetryEnabledState.locked || telemetryPreview?.envDisabled === true || advBusyField !== null}
+                        label={t('settings.telemetry.toggle')}
+                        onChange={(next) => { void saveModalBoolean('telemetryEnabled', next) }}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </section>
             </div>
 
             <div className="zr-wizard-modalFooter">

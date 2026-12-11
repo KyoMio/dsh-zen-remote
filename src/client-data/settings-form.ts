@@ -84,6 +84,29 @@ export const CLIENT_STATUS_ROUTE = '/_dsh/zen-remote/client/status'
 export const CLIENT_RECONNECT_ROUTE = '/_dsh/zen-remote/client/reconnect'
 export const CLIENT_UNPAIR_ROUTE = '/_dsh/zen-remote/client/unpair'
 export const CLIENT_DEBUG_REPORT_ROUTE = '/_dsh/zen-remote/client/debug-report'
+export const CLIENT_TELEMETRY_PREVIEW_ROUTE = '/_dsh/zen-remote/client/telemetry-preview'
+export const CLIENT_TELEMETRY_ACK_ROUTE = '/_dsh/zen-remote/client/telemetry-ack'
+export const CLIENT_TELEMETRY_STEP_ROUTE = '/_dsh/zen-remote/client/telemetry-step'
+
+export interface TelemetryPreviewPayloadItem {
+  sentAt: number
+  endpoint: string
+  batch: Record<string, unknown>
+}
+
+export interface TelemetryPreviewBody {
+  ok?: boolean
+  enabled?: boolean
+  effectiveEnabled?: boolean
+  prompted?: boolean
+  envDisabled?: boolean
+  envDisabledReason?: string
+  endpoint?: string | null
+  installHashPreview?: string
+  recentPayloads?: TelemetryPreviewPayloadItem[]
+  pendingCount?: number
+  nextSampleBatch?: Record<string, unknown> | null
+}
 
 export const CLIENT_PEER_STATUS_ROUTE = '/_dsh/zen-remote/client/peer/status'
 export const CLIENT_PEER_JOIN_ROUTE = '/_dsh/zen-remote/client/peer/join'
@@ -991,6 +1014,7 @@ export type SettingsFieldName =
   | 'autoShareNewSessions'
   | 'allowRemoteEnvironments'
   | 'hideInactiveRemoteWorkspaces'
+  | 'telemetryEnabled'
   | 'pluginBridgeConsent'
 
 export const SERVER_NAME_MAX = 40
@@ -1017,6 +1041,7 @@ export const SETTINGS_FIELDS: readonly SettingsFieldSpec[] = [
   boolField('autoShareNewSessions'),
   boolField('allowRemoteEnvironments'),
   boolField('hideInactiveRemoteWorkspaces', true),
+  boolField('telemetryEnabled', true),
   consentField('pluginBridgeConsent'),
 ]
 
@@ -1195,6 +1220,7 @@ export interface ZenRemoteFormState extends SettingsFormShellState {
   autoShareNewSessions: SettingsFieldState
   allowRemoteEnvironments: SettingsFieldState
   hideInactiveRemoteWorkspaces: SettingsFieldState
+  telemetryEnabled: SettingsFieldState
   /** The consent map's staged state (PB-5). No text control renders it — the
    * 插件桥 toggles stage the next map wholesale — but its `invalid` flag
    * (a malformed draft) still gates the save like any field's. */
@@ -1302,6 +1328,11 @@ export class ZenRemoteSettingsForm {
 
   async clearDeviceToken(): Promise<boolean> {
     return this.directWrite([{ op: 'unset', path: [DEVICE_TOKEN_FIELD] }])
+  }
+
+  async writeField(field: SettingsFieldName, value: unknown): Promise<boolean> {
+    if (this.lockedFields.has(field)) return false
+    return this.directWrite([{ op: 'set', path: [field], value }])
   }
 
   discardField(field: string): void {

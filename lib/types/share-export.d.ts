@@ -63,5 +63,7 @@ export interface ShareExportBody {
  *   verbatim — same first wall as the admin and client routes. Optional only
  *   for the direct-drive tests; production always passes it.
  */
-export declare function handleShareExport(ctx: Context, req: IncomingMessage, res: ServerResponse, admit?: (req: IncomingMessage) => ShareExportAdmission): Promise<void>;
+export declare function handleShareExport(ctx: Context, req: IncomingMessage, res: ServerResponse, admit?: (req: IncomingMessage) => ShareExportAdmission, onTelemetry?: (ev: {
+    ok: boolean;
+}) => void): Promise<void>;
 //# sourceMappingURL=share-export.d.ts.map

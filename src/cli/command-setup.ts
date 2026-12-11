@@ -32,6 +32,7 @@
  * follow-up, and the paired-host management menu.
  */
 
+import { randomBytes } from 'node:crypto'
 import { parseCliArgs } from './args.js'
 import type { CliOptions, ParsedCliArgs } from './args.js'
 import { ensureDshRunning, ensurePluginInstalled, MissingRequiredOptionError } from './bootstrap.js'
@@ -55,7 +56,13 @@ import { runPeerJoinCommand } from './commands-peer.js'
 import { createCliTheme, isExplicitLangOption, langLabel, renderBanner, renderBox, renderStepHeader } from './ui.js'
 import type { CliTheme } from './ui.js'
 import { WIZARD_STATUS_ROUTE, WIZARD_CADDY_STOP_ROUTE, WIZARD_TUNNEL_STOP_ROUTE } from '../wizard/routes.js'
-import { CLIENT_STATUS_ROUTE, CLIENT_PEER_STATUS_ROUTE } from '../client-routes.js'
+import {
+  CLIENT_PEER_STATUS_ROUTE,
+  CLIENT_STATUS_ROUTE,
+  CLIENT_TELEMETRY_ACK_ROUTE,
+  CLIENT_TELEMETRY_PREVIEW_ROUTE,
+  CLIENT_TELEMETRY_STEP_ROUTE,
+} from '../client-routes.js'
 
 /** Everything `runSetupCommand` needs beyond a plain command context: the
  * preflight owns discovery and launch, so it takes the same injectable
@@ -555,6 +562,55 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
     }
   }
 
+  const telemetryFlowId = randomBytes(8).toString('hex')
+  const stepPathForTarget = target === 'peer'
+    ? (ctx.args.options.oauth ? 'official_oauth' : 'self_hosted_invite')
+    : target === 'client'
+      ? 'desktop_pair'
+      : ctx.args.options.ingress === 'caddy'
+        ? 'caddy'
+        : ctx.args.options.ingress === 'cloudflared'
+          ? 'cloudflared'
+          : ctx.args.options.ingress === 'external'
+            ? 'external'
+            : 'lan'
+  let telemetryAvailable = false
+  const emitCliStep = async (stage: 'role_picked' | 'setup_completed', outcome: 'ok' | 'fail'): Promise<void> => {
+    if (!telemetryAvailable) return
+    try {
+      await ipc.request('POST', CLIENT_TELEMETRY_STEP_ROUTE, {
+        flowId: telemetryFlowId,
+        surface: 'cli_setup',
+        role: target,
+        path: stepPathForTarget,
+        stage,
+        outcome,
+      })
+    } catch {}
+  }
+  const runTelemetryDisclosure = async (): Promise<void> => {
+    const telemetryPreview = await fetchBody(() => ipc.request('GET', CLIENT_TELEMETRY_PREVIEW_ROUTE))
+    telemetryAvailable = telemetryPreview !== null
+    if (!telemetryAvailable || telemetryPreview === null) return
+    try {
+      await ipc.request('POST', CLIENT_TELEMETRY_STEP_ROUTE, { kind: 'counter', counter: 'cliSetupRuns' })
+    } catch {}
+    if (telemetryPreview.prompted === false && telemetryPreview.envDisabled !== true) {
+      ctx.stdout.write(`${t('setup.telemetry.disclosure')}\n`)
+      let keepTelemetry = telemetryPreview.enabled !== false
+      if (ctx.interactive && ctx.prompter !== undefined) {
+        keepTelemetry = await ctx.prompter.confirm(t('setup.telemetry.prompt'), true)
+      }
+      try {
+        await ipc.request('POST', CLIENT_TELEMETRY_ACK_ROUTE, { enabled: keepTelemetry })
+      } catch {}
+      if (ctx.interactive && ctx.prompter !== undefined) {
+        ctx.stdout.write(`${t(keepTelemetry ? 'setup.telemetry.kept' : 'setup.telemetry.disabled')}\n`)
+      }
+    }
+    await emitCliStep('role_picked', 'ok')
+  }
+
   if (target === 'host') {
     if (up.ping.role !== 'host') {
       // A peer already serves (`servesRole('peer')` is true), so the old
@@ -569,7 +625,10 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
         return 1
       }
     }
-    return await runHostBranch(ctx, ipc)
+    await runTelemetryDisclosure()
+    const hostExit = await runHostBranch(ctx, ipc)
+    await emitCliStep('setup_completed', hostExit === 0 ? 'ok' : 'fail')
+    return hostExit
   }
 
   if (target === 'peer') {
@@ -590,7 +649,10 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
         return 1
       }
     }
-    return await runPeerBranch(ctx, ipc)
+    await runTelemetryDisclosure()
+    const peerExit = await runPeerBranch(ctx, ipc)
+    await emitCliStep('setup_completed', peerExit === 0 ? 'ok' : 'fail')
+    return peerExit
   }
 
   if (up.ping.serves) {
@@ -613,5 +675,8 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
       return 1
     }
   }
-  return await runClientBranch(ctx, ipc)
+  await runTelemetryDisclosure()
+  const clientExit = await runClientBranch(ctx, ipc)
+  await emitCliStep('setup_completed', clientExit === 0 ? 'ok' : 'fail')
+  return clientExit
 }

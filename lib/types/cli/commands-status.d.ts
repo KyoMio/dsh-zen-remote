@@ -63,7 +63,7 @@ export declare function serverLineText(t: CliTranslator, row: ServerRow): string
  * alone) instead of failing the command. */
 export declare function renderPeerSection(t: CliTranslator, peer: ServerRow | null): string[];
 /**
- * `dsh-zen-remote status [--json] [--debug [outPath]]`. Identity from one
+ * `dsh-zen-remote status [--json] [--debug [outPath]] [--telemetry-preview]`. Identity from one
  * ping; the host surfaces (admin status, wizard status, share list), the
  * client pool status, and — on a peer node — the peer engine snapshot are
  * each fetched only when the role answers them. Exit codes: 0 on any

@@ -19,6 +19,7 @@ const SERVER_ID_PATTERN = /^[0-9a-f]{8}$/
  * persisted shape (PG-2). */
 const KEY_HEX_PATTERN = /^[0-9a-f]{64}$/
 const RELAY_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/
+const TELEMETRY_SALT_PATTERN = /^[0-9a-f]{16,128}$/
 
 export interface PersistedShareRow {
   sharedAt: number
@@ -124,6 +125,8 @@ export interface ZenRemoteStateFile {
   peerRevokedNotice?: PeerRevokedNotice
   pinnedPeers?: Record<string, PinnedPeerKey>
   pairingOAuth?: PairingOAuthRecord
+  telemetrySalt?: string
+  telemetryPrompted?: boolean
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -284,6 +287,12 @@ function readStateFileStrict(filePath: string): ZenRemoteStateFile {
     if (pinnedPeers !== undefined) state.pinnedPeers = pinnedPeers
     const pairingOAuth = normalizePairingOAuth(parsed.pairingOAuth)
     if (pairingOAuth !== undefined) state.pairingOAuth = pairingOAuth
+    if (typeof parsed.telemetrySalt === 'string' && TELEMETRY_SALT_PATTERN.test(parsed.telemetrySalt)) {
+      state.telemetrySalt = parsed.telemetrySalt
+    }
+    if (typeof parsed.telemetryPrompted === 'boolean') {
+      state.telemetryPrompted = parsed.telemetryPrompted
+    }
     return state
   }
   // Not a legal version:1 container. Salvage a bare legal serverId (the
@@ -372,6 +381,12 @@ export function writeStateFile(filePath: string, updater: (current: ZenRemoteSta
   if (merged.peerRevokedNotice !== undefined) out.peerRevokedNotice = merged.peerRevokedNotice
   if (merged.pinnedPeers !== undefined) out.pinnedPeers = merged.pinnedPeers
   if (merged.pairingOAuth !== undefined) out.pairingOAuth = merged.pairingOAuth
+  if (typeof merged.telemetrySalt === 'string' && TELEMETRY_SALT_PATTERN.test(merged.telemetrySalt)) {
+    out.telemetrySalt = merged.telemetrySalt
+  }
+  if (typeof merged.telemetryPrompted === 'boolean') {
+    out.telemetryPrompted = merged.telemetryPrompted
+  }
   mkdirSync(dirname(filePath), { recursive: true })
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}`
   const fd = openSync(tmpPath, 'w', 0o600)
@@ -757,6 +772,31 @@ export function readPairingOAuth(filePath: string): PairingOAuthRecord | undefin
 
 export function writePairingOAuth(filePath: string, record: PairingOAuthRecord | undefined): void {
   writeStateFile(filePath, (current) => ({ ...current, version: 1, pairingOAuth: record }))
+}
+
+export function readTelemetryState(filePath: string): { telemetrySalt?: string; telemetryPrompted: boolean } {
+  const state = readStateFile(filePath)
+  return {
+    ...(state.telemetrySalt !== undefined ? { telemetrySalt: state.telemetrySalt } : {}),
+    telemetryPrompted: state.telemetryPrompted === true,
+  }
+}
+
+export function ensureTelemetrySalt(filePath: string): string {
+  repairStateFilePermissions(filePath)
+  const current = readStateFileStrict(filePath)
+  if (current.telemetrySalt !== undefined) return current.telemetrySalt
+  const salt = randomBytes(32).toString('hex')
+  writeStateFile(filePath, (fresh) => ({
+    ...fresh,
+    version: 1,
+    telemetrySalt: fresh.telemetrySalt ?? salt,
+  }))
+  return readStateFileStrict(filePath).telemetrySalt ?? salt
+}
+
+export function markTelemetryPrompted(filePath: string, prompted = true): void {
+  writeStateFile(filePath, (current) => ({ ...current, version: 1, telemetryPrompted: prompted }))
 }
 
 /**

@@ -90,7 +90,7 @@ function printHelp(t: CliTranslator, out: { write(text: string): void }, theme: 
       'lang', 'json', 'socket', 'wait', 'yes', 'noWait', 'debug', 'role', 'profile',
       'ingress', 'domain', 'cfToken', 'email', 'httpsPort', 'publicUrl', 'tunnelId',
       'proxy', 'deviceRole', 'hostUrl', 'code', 'name', 'invite',
-      'oauth', 'oauthBrowser', 'oauthDevice', 'network', 'relay', 'all',
+      'oauth', 'oauthBrowser', 'oauthDevice', 'network', 'relay', 'all', 'telemetryPreview',
     ] as const).map((option) => formatHelpLine(theme, t(`help.option.${option}`))),
     '',
     theme.bold(t('help.examplesTitle')),
@@ -213,10 +213,13 @@ export async function runCli(argv: readonly string[], deps?: CliRuntimeDeps): Pr
       discover,
       ...(d.macosAppPath === undefined ? {} : { macosAppPath: d.macosAppPath }),
       ...(d.systemUnitDir === undefined ? {} : { systemUnitDir: d.systemUnitDir }),
-      stdout: out,
+      stdout: parsed.options.telemetryPreview ? { write: () => {} } : out,
       t,
     })
-    if (!up.started) return 1
+    if (!up.started) {
+      if (parsed.options.telemetryPreview && up.message !== '') out.write(`${up.message}\n`)
+      return 1
+    }
     const ipc = up.client
     const prompter = prompterFor()
     const ctx = {

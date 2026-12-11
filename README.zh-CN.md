@@ -402,13 +402,14 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 | `hideInactiveRemoteWorkspaces` | 开 | 在侧栏与手机工作区筛选抽屉中隐藏没有活跃共享会话的远程工作区分组（新建会话选择工作区时仍显示全部） |
 | `hostedAutoApproveSameAccount` | 开 | `peer` 模式下网关手机扫码 / 预授权链接直登时默认免桌面端二次确认，关掉则需在桌面端点击允许 |
 | `allowRemoteEnvironments` | 关 | 允许已配对桌面端查看并切换本机配置的远程执行环境（需 DSH `0.2.3-alpha.4+`） |
+| `telemetryEnabled` | 开 | 匿名使用统计与诊断上报开关（首 run 告知确认后生效；`ZR_TELEMETRY=0` / `DO_NOT_TRACK=1` 强制硬关闭） |
 | `pluginBridgeConsent` | `{}` | 插件桥整机数据授权表（插件名 → 布尔值） |
 | `serverUrl` / `deviceToken` | 空 | 旧版单服务端客户端字段，首次启动时自动迁入 `~/.dsh/zen-remote-state.json` |
 | `turnFoldDesktop` | 关 | 是否在桌面端宽度也默认折叠回合中间过程 |
 | `keyboardLiftRatio` / `keyboardLiftMaxPx` / `keyboardSafetyPadPx` | `0.42` / `400` / `15` | 软键盘高度不可见环境下的输入框抬升校准参数 |
 | `maxUploadBytes` | `20 MB` | 手机端单次附件上传大小上限 |
 
-历史环境变量（优先级高于插件行）：`LAN_GATE_PORT`、`LAN_GATE_HOST`、`LAN_GATE_TARGET_PORT`、`LAN_GATE_RATE_LIMIT`、`LAN_GATE_TRUSTED_PROXIES`、`LAN_GATE_VAPID_SUBJECT`、`LAN_GATE_LANG`、`LAN_GATE_LOG_LEVEL`、`LAN_GATE_MAX_SERVERS`、`DSH_PUSH_ENABLED`、`DSH_PUSH_SESSION_NAME`、`DSH_PUSH_TURN_END`、`DSH_PUSH_EVENTS`、`DSH_PUSH_DEBOUNCE_MS`、`DSH_PUSH_SUMMARY`、`DSH_PUSH_TOOL`、`DSH_PUSH_LANG`、`DSH_PUSH_APPROVAL_GRACE_MS`。
+历史环境变量（优先级高于插件行）：`LAN_GATE_PORT`、`LAN_GATE_HOST`、`LAN_GATE_TARGET_PORT`、`LAN_GATE_RATE_LIMIT`、`LAN_GATE_TRUSTED_PROXIES`、`LAN_GATE_VAPID_SUBJECT`、`LAN_GATE_LANG`、`LAN_GATE_LOG_LEVEL`、`LAN_GATE_MAX_SERVERS`、`DSH_PUSH_ENABLED`、`DSH_PUSH_SESSION_NAME`、`DSH_PUSH_TURN_END`、`DSH_PUSH_EVENTS`、`DSH_PUSH_DEBOUNCE_MS`、`DSH_PUSH_SUMMARY`、`DSH_PUSH_TOOL`、`DSH_PUSH_LANG`、`DSH_PUSH_APPROVAL_GRACE_MS`，以及遥测控制变量 `ZR_TELEMETRY`、`DO_NOT_TRACK`、`ZR_TELEMETRY_ENDPOINT`。
 
 </details>
 
@@ -426,7 +427,8 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 <summary>展开查看状态文件与隐私说明与已知限制</summary>
 
 **状态文件与数据隐私**
-- 插件自身不向任何第三方收集或上报数据。网关配对状态存于 `~/.dsh/lan-gate-state.json`；主进程三合一状态文件 `~/.dsh/zen-remote-state.json`（`0600`）统一保存本机 `serverId`、共享会话表 `sessions`、客户端列表 `servers` 以及节点端状态（`peerIdentity`、`peerNetwork`、`pinnedPeers`）；托管的 Cloudflare 令牌以 `0600` 权限存于 `~/.dsh/zen-remote-ingress/`。
+- 网关配对状态存于 `~/.dsh/lan-gate-state.json`；主进程三合一状态文件 `~/.dsh/zen-remote-state.json`（`0600`）统一保存本机 `serverId`、共享会话表 `sessions`、客户端列表 `servers`、节点端状态（`peerIdentity`、`peerNetwork`、`pinnedPeers`）以及匿名遥测告知状态与按月轮换盐（`telemetryPrompted`、`telemetrySalt`）；托管的 Cloudflare 令牌以 `0600` 权限存于 `~/.dsh/zen-remote-ingress/`。
+- **可选退出的匿名诊断与遥测**：默认开启但严格等待向导或 CLI `setup` 首次告知确认后才首次发送；仅上报严格闭集字段（插件/DSH 版本、系统架构、角色与接入模式、功能开关布尔值、分桶数量、配置步骤漏斗与结构化错误码——绝不含对话内容、用户名、域名、路径或令牌），`installHash` 按自然月（UTC）自动轮换；可在插件设置里点击「预览最近 20 条上报」或运行 `dsh-zen-remote status --telemetry-preview` 逐条核对，并随时通过设置开关、`ZR_TELEMETRY=0` 或 `DO_NOT_TRACK=1` 彻底关闭。
 
 **已知限制**
 - 同时打开多个 DSH 窗口时，客户端对「当前正打开哪个会话」的判断可能存在偏差。

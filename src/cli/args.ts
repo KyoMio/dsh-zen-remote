@@ -75,6 +75,7 @@ export interface CliOptions {
   oauth?: boolean
   oauthBrowser?: boolean
   oauthDevice?: boolean
+  telemetryPreview?: boolean
   relay?: string
   all: boolean
   /** Unrecognized `--flags`, collected instead of crashing — the command
@@ -118,7 +119,7 @@ const VALUE_OPTIONS: Readonly<Record<string, 'lang' | 'socket' | 'wait' | 'role'
 }
 
 /** Boolean switches. `-y` is the only short alias (the one SPEC names). */
-const BOOLEAN_OPTIONS: Readonly<Record<string, 'json' | 'yes' | 'noWait' | 'all' | 'oauth' | 'oauthBrowser' | 'oauthDevice'>> = {
+const BOOLEAN_OPTIONS: Readonly<Record<string, 'json' | 'yes' | 'noWait' | 'all' | 'oauth' | 'oauthBrowser' | 'oauthDevice' | 'telemetryPreview'>> = {
   '--json': 'json',
   '--yes': 'yes',
   '-y': 'yes',
@@ -127,6 +128,7 @@ const BOOLEAN_OPTIONS: Readonly<Record<string, 'json' | 'yes' | 'noWait' | 'all'
   '--oauth': 'oauth',
   '--oauth-browser': 'oauthBrowser',
   '--oauth-device': 'oauthDevice',
+  '--telemetry-preview': 'telemetryPreview',
 }
 
 const KNOWN_ROLES = new Set(['host', 'client', 'peer'])
@@ -196,6 +198,7 @@ function setBooleanFlag(field: (typeof BOOLEAN_OPTIONS)[string], options: CliOpt
     case 'oauth': options.oauth = true; return
     case 'oauthBrowser': options.oauthBrowser = true; return
     case 'oauthDevice': options.oauthDevice = true; return
+    case 'telemetryPreview': options.telemetryPreview = true; return
   }
 }
 

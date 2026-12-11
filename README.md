@@ -402,13 +402,14 @@ Each field resolves in order: **environment variable &gt; plugin row settings &g
 | `hideInactiveRemoteWorkspaces` | on | Hide remote workspace groups with no active shared sessions from the sidebar and mobile filter drawer (all workspaces remain available when creating a new session) |
 | `hostedAutoApproveSameAccount` | on | Auto-approve gateway QR / `?grant=` mobile sign-ins in `peer` mode without waiting for a desktop approval click |
 | `allowRemoteEnvironments` | off | Allow paired desktops to inspect and switch this host's configured remote execution environments (requires DSH `0.2.3-alpha.4+`) |
+| `telemetryEnabled` | on | Opt-out anonymous usage &amp; diagnostic telemetry (gated on first-run disclosure; `ZR_TELEMETRY=0` / `DO_NOT_TRACK=1` disable hard) |
 | `pluginBridgeConsent` | `{}` | Whole-machine data consent map (`pluginName -> boolean`) for the Plugin Bridge |
 | `serverUrl` / `deviceToken` | empty | Legacy single-server client fields, auto-migrated into `~/.dsh/zen-remote-state.json` on first start |
 | `turnFoldDesktop` | off | Enable turn-process folding on desktop widths as well as mobile |
 | `keyboardLiftRatio` / `keyboardLiftMaxPx` / `keyboardSafetyPadPx` | `0.42` / `400` / `15` | Soft-keyboard lift calibration fallback |
 | `maxUploadBytes` | `20 MB` | Mobile attachment upload cap |
 
-Legacy environment variables (outrank row settings): `LAN_GATE_PORT`, `LAN_GATE_HOST`, `LAN_GATE_TARGET_PORT`, `LAN_GATE_RATE_LIMIT`, `LAN_GATE_TRUSTED_PROXIES`, `LAN_GATE_VAPID_SUBJECT`, `LAN_GATE_LANG`, `LAN_GATE_LOG_LEVEL`, `LAN_GATE_MAX_SERVERS`, `DSH_PUSH_ENABLED`, `DSH_PUSH_SESSION_NAME`, `DSH_PUSH_TURN_END`, `DSH_PUSH_EVENTS`, `DSH_PUSH_DEBOUNCE_MS`, `DSH_PUSH_SUMMARY`, `DSH_PUSH_TOOL`, `DSH_PUSH_LANG`, `DSH_PUSH_APPROVAL_GRACE_MS`.
+Legacy environment variables (outrank row settings): `LAN_GATE_PORT`, `LAN_GATE_HOST`, `LAN_GATE_TARGET_PORT`, `LAN_GATE_RATE_LIMIT`, `LAN_GATE_TRUSTED_PROXIES`, `LAN_GATE_VAPID_SUBJECT`, `LAN_GATE_LANG`, `LAN_GATE_LOG_LEVEL`, `LAN_GATE_MAX_SERVERS`, `DSH_PUSH_ENABLED`, `DSH_PUSH_SESSION_NAME`, `DSH_PUSH_TURN_END`, `DSH_PUSH_EVENTS`, `DSH_PUSH_DEBOUNCE_MS`, `DSH_PUSH_SUMMARY`, `DSH_PUSH_TOOL`, `DSH_PUSH_LANG`, `DSH_PUSH_APPROVAL_GRACE_MS`, plus telemetry controls `ZR_TELEMETRY`, `DO_NOT_TRACK`, `ZR_TELEMETRY_ENDPOINT`.
 
 </details>
 
@@ -426,7 +427,8 @@ In depth: [Public Access &amp; Relay Protocol](docs/remote-access.en.md) · [Int
 <summary>Expand state files &amp; known limitations</summary>
 
 **Data &amp; state files**
-- The plugin reports nothing to any third party. Pairing state lives in `~/.dsh/lan-gate-state.json`; the unified state file `~/.dsh/zen-remote-state.json` (`0600`) stores local `serverId`, `sessions` share table, `servers` list, and peer state (`peerIdentity`, `peerNetwork`, `pinnedPeers`); managed Cloudflare tokens live in `0600` files under `~/.dsh/zen-remote-ingress/`.
+- Pairing state lives in `~/.dsh/lan-gate-state.json`; the unified state file `~/.dsh/zen-remote-state.json` (`0600`) stores local `serverId`, `sessions` share table, `servers` list, peer state (`peerIdentity`, `peerNetwork`, `pinnedPeers`), and telemetry consent/salt (`telemetryPrompted`, `telemetrySalt`); managed Cloudflare tokens live in `0600` files under `~/.dsh/zen-remote-ingress/`.
+- **Opt-out anonymous diagnostics &amp; telemetry**: enabled by default after explicit first-run disclosure in the Wizard / CLI `setup`, strictly bounded to closed-set enums (versions, platform/arch, role/ingress mode, boolean feature switches, bucketed counts, setup funnel stages, and structured subsystem error codes — never session text, prompts, domains, usernames, file paths, or tokens), rotated monthly via an anonymized `installHash`, inspectable via Settings → **Preview recent 20 payloads** or `dsh-zen-remote status --telemetry-preview`, and disabled at any time via plugin settings, `ZR_TELEMETRY=0`, or `DO_NOT_TRACK=1`.
 
 **Known limitations**
 - With multiple DSH windows open simultaneously on a client, active-session detection may occasionally dismiss a closed session early.

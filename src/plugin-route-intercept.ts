@@ -376,6 +376,7 @@ export interface InstallPluginRouteInterceptOptions {
    * keyed by `${kind}:${plugin}:${reason}`; defaults to 5 minutes (`0` disables). */
   refusalLogWindowMs?: number
   now?: () => number
+  onTelemetryRefusal?: (reason: string) => void
 }
 
 export interface PluginRouteInterceptHandle {
@@ -609,6 +610,7 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
     refusalsByReason[reason] = (refusalsByReason[reason] ?? 0) + 1
     if (recentFailures.length >= MAX_FAILURES) recentFailures.shift()
     recentFailures.push({ time: new Date().toISOString(), plugin, reason })
+    try { options.onTelemetryRefusal?.(reason) } catch {}
   }
 
   const answerUnbridged = (res: ServerResponse, plugin: string, reason: string): void => {

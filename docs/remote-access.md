@@ -300,6 +300,9 @@ sudo cloudflared service install      # 通了再装成常驻服务
 | `LAN_GATE_LOG_LEVEL` | `info` | `ctx.logger` 与诊断日志环的日志级别：`info` / `debug` / `warn`；`debug` 额外记录逐请求明细行。现场读取，改了不用重载插件行 |
 | `LAN_GATE_RELAY_SECRET` | （自动生成） | 中继共享密钥，2.0 起桌面应用端的请求靠它向 DSH 的中继路由自证「标记头是网关写的」。**由插件在每次加载主入口时现生成**（32 字节随机数经环境变量交给网关子进程，无条件覆盖），**不可由外部指定**——宿主环境里手工设置的值会在子进程启动时被覆盖或删除；插件没带（client 角色、旧式独立加载）时密钥功能关闭，网关对空密钥不加头 |
 | `DSH_PUSH_LANG` | `zh` | 推送通知本身的文案语言（等授权 / 等回答 / 回合完成）。2.0 起它只是对设置里 `lang` 的环境变量覆盖；都不设时中文。这里**不做自动探测**：通知是宿主进程生成的，既没有请求头，`launchd` 也不给它 `LANG`（中文用户的机器上 `Intl` 照样报 `en-US`）。要英文就显式设 `en` |
+| `ZR_TELEMETRY` | `1`（默认开启） | 设为 `0`/`false`/`off`/`no` 时**强制关闭**全部匿名遥测与统计上报（现场清空内存队列、取消定时器，设置页开关禁用且零出站请求） |
+| `DO_NOT_TRACK` | 未设置 | 设为 `1`/`true` 时与 `ZR_TELEMETRY=0` 同样强制关闭全部匿名遥测 |
+| `ZR_TELEMETRY_ENDPOINT` | （跟随 `OFFICIAL_PAIRING_ORIGIN`） | 覆盖匿名遥测上报目标 URL（默认向官方配对源的 `/api/v1/telemetry/events` 发送） |
 
 除了环境变量，**推荐在 DSH「插件」页的设置区块里改配置**（全部字段的字段表见根 README）；`~/.dsh/lan-gate.config.json` 作为旧配置仍然生效。每个字段的优先级是 **环境变量 > 插件行设置 > `lan-gate.config.json` > 默认值**，某层的值不合法时该层视为未设置（手写坏 `port: "abc"` 会露出文件层的端口，而不是报错）。文件键名 = 环境变量去掉前缀转小驼峰：
 
@@ -610,9 +613,11 @@ npm test   # 起 mock 上游，跑 gateway/auth/push 三组测试：反代与注
 
 ---
 
-## 🩺 排障：先要诊断包，再要截图
+## 🩺 排障与匿名诊断说明
 
 反馈问题（GitHub issue）时，先在**出问题那台机器**的插件设置页最底部点「导出诊断信息」，把下载的 JSON 直接附上——它包含版本、角色、配置形态（不含地址与令牌）、全部拦截/改道诊断计数、上传改道探针（`installedVia` 能看出 fetch-route 是经 inject 还是兜底装的）、近 300 条插件事件日志（只记事件码与 id 形态，不含对话内容；子客户端插件路由与 WebSocket 升级拒绝日志按 `(kind, plugin, reason)` 以 5 分钟窗口节流 `info` 输出并附带前窗抑制次数，窗口内重复拒绝改走 `debug` 通道且 `diagnostics().refused` / `refusalsByReason` 仍逐次精确累加，防止高频轮询洗空 300 条 `logRing`），并经过两层脱敏（绝对路径只留叶子、URL 主机名降级为地址类型、token 形态串打码）。主服务端与子客户端各导一份效果最好。远程设备经网关**拿不到**这份报告（via 墙拒绝）——它只能在本机导出。
+
+此外，插件内置**默认开启、首次向导告知确认后才启用的匿名遥测**（`telemetryEnabled`，非重启热更新字段）：在出站前严格经 `parseTelemetryBatch` 闭集校验，仅发送版本号、平台/架构、角色与接入方式、功能开关布尔值、分桶规模、配置步骤漏斗与结构化错误码；`installHash` 由 `~/.dsh/zen-remote-state.json` 中的本机 `telemetrySalt` 结合当前 UTC 年月单向哈希生成并按月轮换，`flowId` 仅存内存不落盘。三条本机接口（`/_dsh/zen-remote/client/telemetry-preview|ack|step`）受 `x-zen-remote-via` 403 拒绝墙保护；离线或非 2xx 静默丢弃并按 `60s..6h` 指数退避，不回填历史、不刷 `logRing`。通过设置页「隐私与诊断 → 预览最近 20 条上报」或 CLI `dsh-zen-remote status --telemetry-preview` 可随时审查，通过设置开关、`ZR_TELEMETRY=0`、`DO_NOT_TRACK=1` 或构建时留空 `OFFICIAL_PAIRING_ORIGIN` 可即时停用并清空待发队列。
 
 ---
 

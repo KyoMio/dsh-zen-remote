@@ -40,6 +40,7 @@
 | `src/virtual-id.ts` | `zr~<serverId>~<id>` 虚拟 id 算术（纯函数零依赖；client-data 半边许可 import，先例 remote-drop / remote-status） |
 | `src/log-ring.ts` | 诊断导出内存日志环（CU-1）：上限 300 条不落盘；两分支 logWarn/logInfo 收口双写（logger + 环），生命周期事件 push 进环 |
 | `src/debug-report.ts` + `src/debug-redact.ts` | 诊断报告装配与脱敏（CU-2，纯逻辑零 DSH import）：五板块、配置按字段名挑选（秘密构造性缺席）；脱敏 URL 走哨兵摘出-还原（userinfo→`<token>@`、host→地址类型、端口 path 保留、query 长值 token 化）、家目录折叠先于 token 趟；`test/debug-report.test.mjs` 真值表钉住 |
+| `src/telemetry/{schema,env,client}.ts` | 默认开启、首次向导告知确认后才上报的闭集匿名遥测与诊断：`schema.ts` 定义全部闭集枚举、按月 UTC 轮换 `installHash` 与严格 `parseTelemetryBatch`；`env.ts` 解析 `ZR_TELEMETRY` / `DO_NOT_TRACK` / `ZR_TELEMETRY_ENDPOINT` / `OFFICIAL_PAIRING_ORIGIN`；`client.ts` 实现先门控再建盐、热开关清队列与退避定时器、15min 同键去重 + 50/day 错误上限、1 次/UTC 日心跳、最近 20 条内存预览环及离线静默丢弃 `60s..6h` 指数退避 |
 | `src/merge-streams.ts` | 三条全局流/列表的本地 + 远程合并状态机（侧边栏远程分组） |
 | `src/fingerprint.ts` | DSH 接口指纹：规范化描述符 → 分组 JSON Schema 哈希，供握手比对 |
 | `src/restart-fields.ts` / `restart-watcher.ts` | 需重启字段的指纹监测，变化即重载插件行 |

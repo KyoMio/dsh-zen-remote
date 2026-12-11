@@ -53,6 +53,7 @@ export interface CliOptions {
     oauth?: boolean;
     oauthBrowser?: boolean;
     oauthDevice?: boolean;
+    telemetryPreview?: boolean;
     relay?: string;
     all: boolean;
     /** Unrecognized `--flags`, collected instead of crashing — the command

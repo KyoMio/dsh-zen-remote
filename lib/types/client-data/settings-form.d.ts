@@ -74,6 +74,27 @@ export declare const CLIENT_STATUS_ROUTE = "/_dsh/zen-remote/client/status";
 export declare const CLIENT_RECONNECT_ROUTE = "/_dsh/zen-remote/client/reconnect";
 export declare const CLIENT_UNPAIR_ROUTE = "/_dsh/zen-remote/client/unpair";
 export declare const CLIENT_DEBUG_REPORT_ROUTE = "/_dsh/zen-remote/client/debug-report";
+export declare const CLIENT_TELEMETRY_PREVIEW_ROUTE = "/_dsh/zen-remote/client/telemetry-preview";
+export declare const CLIENT_TELEMETRY_ACK_ROUTE = "/_dsh/zen-remote/client/telemetry-ack";
+export declare const CLIENT_TELEMETRY_STEP_ROUTE = "/_dsh/zen-remote/client/telemetry-step";
+export interface TelemetryPreviewPayloadItem {
+    sentAt: number;
+    endpoint: string;
+    batch: Record<string, unknown>;
+}
+export interface TelemetryPreviewBody {
+    ok?: boolean;
+    enabled?: boolean;
+    effectiveEnabled?: boolean;
+    prompted?: boolean;
+    envDisabled?: boolean;
+    envDisabledReason?: string;
+    endpoint?: string | null;
+    installHashPreview?: string;
+    recentPayloads?: TelemetryPreviewPayloadItem[];
+    pendingCount?: number;
+    nextSampleBatch?: Record<string, unknown> | null;
+}
 export declare const CLIENT_PEER_STATUS_ROUTE = "/_dsh/zen-remote/client/peer/status";
 export declare const CLIENT_PEER_JOIN_ROUTE = "/_dsh/zen-remote/client/peer/join";
 export declare const CLIENT_PEER_PAIRING_ROUTE = "/_dsh/zen-remote/client/peer/pairing";
@@ -470,7 +491,7 @@ export declare function claimDeviceNameOf(displayText: string, fallback: string)
 export declare function oneOfField(field: string, options: readonly string[]): SettingsFieldSpec;
 export declare function boolField(field: string, defaultValue?: boolean): SettingsFieldSpec;
 export declare function consentField(field: string): SettingsFieldSpec;
-export type SettingsFieldName = 'role' | 'host' | 'port' | 'trustedProxies' | 'rateLimit' | 'vapidSubject' | 'pushSummary' | 'pushTurnEnd' | 'pushTool' | 'pushEnabled' | 'pushSessionName' | 'pushDebounceMs' | 'lang' | 'logLevel' | 'serverName' | 'idleHours' | 'autoShareNewSessions' | 'allowRemoteEnvironments' | 'hideInactiveRemoteWorkspaces' | 'pluginBridgeConsent';
+export type SettingsFieldName = 'role' | 'host' | 'port' | 'trustedProxies' | 'rateLimit' | 'vapidSubject' | 'pushSummary' | 'pushTurnEnd' | 'pushTool' | 'pushEnabled' | 'pushSessionName' | 'pushDebounceMs' | 'lang' | 'logLevel' | 'serverName' | 'idleHours' | 'autoShareNewSessions' | 'allowRemoteEnvironments' | 'hideInactiveRemoteWorkspaces' | 'telemetryEnabled' | 'pluginBridgeConsent';
 export declare const SERVER_NAME_MAX = 40;
 export declare const IDLE_HOURS_MAX = 8760;
 export declare const SETTINGS_FIELDS: readonly SettingsFieldSpec[];
@@ -556,6 +577,7 @@ export interface ZenRemoteFormState extends SettingsFormShellState {
     autoShareNewSessions: SettingsFieldState;
     allowRemoteEnvironments: SettingsFieldState;
     hideInactiveRemoteWorkspaces: SettingsFieldState;
+    telemetryEnabled: SettingsFieldState;
     /** The consent map's staged state (PB-5). No text control renders it — the
      * 插件桥 toggles stage the next map wholesale — but its `invalid` flag
      * (a malformed draft) still gates the save like any field's. */
@@ -602,6 +624,7 @@ export declare class ZenRemoteSettingsForm {
     rowRoleKnown(): boolean;
     writeClientPairing(serverUrl: string, token: string, deviceName: string): Promise<boolean>;
     clearDeviceToken(): Promise<boolean>;
+    writeField(field: SettingsFieldName, value: unknown): Promise<boolean>;
     discardField(field: string): void;
     hasDraft(field: string): boolean;
     private directWrite;
