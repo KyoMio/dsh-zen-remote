@@ -7,6 +7,8 @@
 import { randomBytes } from 'node:crypto';
 
 import { decryptSecret, encryptSecret } from '../master-key.js';
+import { validateDeviceSubdomain } from '../pwa-tunnel/domain.js';
+import { computePwaTunnelState } from '../pwa-tunnel/routes.js';
 import {
   normalizeNetworkId,
   normalizeNodeId,
@@ -431,17 +433,42 @@ async function handlePatchMember(ctx: RouteContext, params: Record<string, strin
       throw new ApiError(400, 'INVALID_REQUEST', 'note must be a string or null');
     }
   }
-  if (!('name' in patch) && !('note' in patch)) {
-    throw new ApiError(400, 'INVALID_REQUEST', 'at least one of name or note is required');
+  if ('pwaSubdomain' in body) {
+    const ext = await ctx.store.getExtendedSettings();
+    if (user.role !== 'admin' && !ext.pwaAllowUserSubdomain) {
+      throw new ApiError(403, 'USER_SUBDOMAIN_DISABLED', 'custom device subdomains are disabled by the administrator');
+    }
+    const tunnelState = await computePwaTunnelState({
+      store: ctx.store,
+      tls: ctx.tls,
+      configPublicUrl: ctx.config.publicUrl,
+      req: ctx.req,
+    });
+    const validation = validateDeviceSubdomain(body['pwaSubdomain'], {
+      baseDomain: tunnelState.baseDomain ?? tunnelState.configuredBaseDomain,
+      consoleHost: tunnelState.consoleHost,
+    });
+    if (!validation.ok) {
+      throw new ApiError(400, validation.code, validation.message);
+    }
+    patch.pwaSubdomain = validation.value;
+  }
+  if (!('name' in patch) && !('note' in patch) && !('pwaSubdomain' in patch)) {
+    throw new ApiError(400, 'INVALID_REQUEST', 'at least one of name, note, or pwaSubdomain is required');
   }
   const member = await ctx.store.updateMemberProfile(networkId, nodeId, patch);
-  await runHook(ctx.hooks.onMemberChanged, {
-    networkId: member.networkId,
-    nodeId: member.nodeId,
-    action: 'rename',
-    status: member.status,
-    name: member.name,
-  });
+  if ('name' in patch || 'note' in patch) {
+    await runHook(ctx.hooks.onMemberChanged, {
+      networkId: member.networkId,
+      nodeId: member.nodeId,
+      action: 'rename',
+      status: member.status,
+      name: member.name,
+    });
+  }
+  if ('pwaSubdomain' in patch) {
+    await runHook(ctx.hooks.onHostedPwaUpdated, member.networkId, member.nodeId);
+  }
   sendOk(ctx.res, { member });
 }
 

@@ -25,6 +25,14 @@ import type { AdvancedTuningSettings } from '../store/advanced-tuning.js';
 import type { GatewayTlsBridge } from '../tls/dual-protocol-server.js';
 import { ZR_NATIVE_TLS_SYMBOL } from '../tls/dual-protocol-server.js';
 import type { GatewayUpdateBridge } from '../update/update-manager.js';
+import type {
+  PwaTunnelMode,
+  PwaTunnelReason,
+  PwaTunnelStatus,
+  PwaTunnelTlsMode,
+} from '../pwa-tunnel/domain.js';
+import type { ProbeRequestFn, WildcardProbeRegistry } from '../pwa-tunnel/probe.js';
+import type { SelfHostedPwaTunnel } from '../pwa-tunnel/tunnel-proxy.js';
 import { normalizePublicKeyHex } from '../peer-hub/peer-crypto.js';
 import type { OwnerPermits } from '../peer-hub/owner-permits.js';
 import type {
@@ -111,6 +119,8 @@ export interface GatewayHooks {
   onQuotaChanged?: (userId?: string) => void | Promise<void>;
   /** GC-6a：用户删除后通知实时层断开其全部在线节点 */
   onUserDeleted?: (userId: string) => void | Promise<void>;
+  /** Notify online peers and topology subscribers after PWA tunnel or subdomain changes */
+  onHostedPwaUpdated?: (networkId?: string, nodeId?: string) => void | Promise<void>;
 }
 
 /** 一对节点间的路径观测 + 该节点对的实时中转速率 */
@@ -142,6 +152,23 @@ export interface TopologyMemberRow {
   lastSeenAt: string | null;
   /** 在线节点上报的插件语义版本号；离线或旧客户端为 null */
   pluginVersion: string | null;
+  pwaRouteId?: string;
+  pwaSubdomain?: string | null;
+  pwaFqdn?: string | null;
+  pwaUrl?: string | null;
+}
+
+export interface TopologyPwaTunnelSummary {
+  mode: PwaTunnelMode;
+  status: PwaTunnelStatus;
+  reason: PwaTunnelReason;
+  tlsMode: PwaTunnelTlsMode;
+  baseDomain: string | null;
+  suggestedBaseDomain: string | null;
+  consoleHost: string | null;
+  publicPort: number | null;
+  allowUserSubdomain: boolean;
+  tutorialUrl: string;
 }
 
 /** GET /networks/:id/topology 与 SSE 共用的完整快照 */
@@ -151,6 +178,7 @@ export interface NetworkTopologySnapshot {
   pending: Array<{ nodeId: string; name: string | null; lastIp: string | null }>;
   members: TopologyMemberRow[];
   links: TopologyLink[];
+  pwaTunnel?: TopologyPwaTunnelSummary;
 }
 
 /** 拓扑数据的窄接口：PG-5 的 ws-hub 实现，routes-topology 只依赖这里 */
@@ -175,6 +203,13 @@ export interface RouteContext {
   tls?: GatewayTlsBridge;
   /** T5 容器内热更新控制器；未装配时 /api/v1/admin/update* 与 /admin/runtime 回落只读摘要 */
   update?: GatewayUpdateBridge;
+  /** Wildcard mobile PWA tunnel controller and probe dependencies */
+  pwaTunnel?: {
+    probeRegistry: WildcardProbeRegistry;
+    tunnel?: SelfHostedPwaTunnel;
+    isPeerOnline?: (networkId: string, nodeId: string) => boolean;
+    probeRequestFn?: ProbeRequestFn;
+  };
 }
 
 export type RouteHandler = (ctx: RouteContext, params: Record<string, string>) => Promise<void>;
@@ -214,6 +249,8 @@ export function storeErrorToApiError(err: StoreError): ApiError {
   switch (err.code) {
     case 'duplicate-email':
       return new ApiError(409, 'EMAIL_TAKEN', 'email already registered');
+    case 'duplicate-pwa-subdomain':
+      return new ApiError(409, 'DUPLICATE_PWA_SUBDOMAIN', 'pwa subdomain already in use');
     case 'quota-exceeded':
       return new ApiError(409, 'QUOTA_EXCEEDED', 'network quota exhausted');
     case 'limit-reached':

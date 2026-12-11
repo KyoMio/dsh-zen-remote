@@ -94,6 +94,7 @@ node --experimental-sqlite dist/main.js
 | `ZR_GATEWAY_PORT` | `19393` | 主端口（1–65535）：TCP 承载 Web 控制台与 `/peer/v1/ws` WebSocket，同端口号的 UDP 承载 STUN 主口 |
 | `ZR_GATEWAY_UDP_ALT_PORT` | 主端口 + 1（即 `19394`） | 辅助 UDP 口（1–65535）：用于对端 NAT 类型探测；设 `0` 关闭（关闭后打洞成功率下降，不推荐） |
 | `ZR_GATEWAY_PUBLIC_URL` | （空） | 反向代理后的对外 URL（不带末尾斜杠，如 `https://zr.example.com`）；设置后邀请链接用这个域名拼接。不设则用本机地址 |
+| `ZR_GATEWAY_PWA_BASE_DOMAIN` | （空） | 可选的手机 PWA 泛域名基础域（如 `zr.example.com` 或 `example.com`）；空库或首次初始化该键时自动写入并启用隧道 |
 | `ZR_GATEWAY_DATA_DIR` | `./data` | 数据目录：SQLite 库与 `0600` 权限的 `master.key`。Docker 镜像里固定为 `/data` |
 | `ZR_GATEWAY_CERT_DIR` | `./certs`（Docker 内固定为 `/certs`） | TLS 证书目录：存放 `fullchain.pem` / `privkey.pem` 或其他可选证书文件，管理面板上传与宿主机续期共用 |
 | `ZR_GATEWAY_DATABASE_URL` | （空） | PostgreSQL 连接串；未设则使用内置 SQLite（WAL 模式）。小规模部署用默认 SQLite 即可 |
@@ -163,6 +164,14 @@ node --experimental-sqlite dist/main.js
 3. **UDP 防火墙直通**：无论是否启用原生 TLS 或外置反代，宿主机防火墙与云厂商安全组都必须放行 `19393/udp` 与 `19394/udp`，容器端口映射也要保留 UDP；TCP 反代不代替 UDP 探测转发。
 
 4. **设置对外地址**：配置域名或反代入口后，建议在控制台「网关热配置」或环境变量 `ZR_GATEWAY_PUBLIC_URL` 填入完整公网访问 URL，控制台会立即按该地址与 TLS 状态生成正确 `zr-net://` 邀请链接（如内置 TLS 为 `19393` 可填 `https://zr.example.com:19393`）。
+
+### 3. 泛域名手机 PWA 隧道（`d-<routeId>.<baseDomain>`）
+
+只需为网关配置 **1 张含泛域名的证书**（推荐 `zr.example.com` + `*.zr.example.com`，或复用已有 `*.example.com`），接入网络的每台电脑无需单独申请域名或配置本地隧道，即可通过 `/peer/v1/ws` 自动获得独立 HTTPS 手机访问入口（教程见 `https://zen-remote.com/docs/gateway`）：
+
+1. **网关原生单端口 TLS**：将包含泛域名 SAN 的证书挂载到 `/certs`（或在控制台上传），网关会自动识别证书里的 `*.<baseDomain>`，可在「**网关管理 → 网关设置 → 手机 PWA 泛域名隧道**」一键启用或自定义基础域。
+2. **外置泛域名反向代理**：将泛解析（`*.zr.example.com`）与 Nginx / Caddy / OpenResty 泛域名站点（如 `server_name zr.example.com *.zr.example.com;`）转发到网关，务必透传原始 `Host`、`Upgrade`、`Connection` 与覆盖后的 `X-Real-IP`，随后在控制台填写基础域并点击「**主动验证泛域名 HTTPS**」自检。
+3. **自定义设备子域名**：每台在线设备默认分配 `https://d-<routeId>.<baseDomain>`（非 443 端口自动附带 `:端口`），可在「**设备详情 → 手机访问**」行内设置自定义子域名（如 `studio.zr.example.com`）。
 
 ---
 

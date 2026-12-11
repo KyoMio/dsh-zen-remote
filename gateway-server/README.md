@@ -93,6 +93,7 @@ All optional; defaults apply when omitted. Invalid configuration values fail fas
 | `ZR_GATEWAY_PORT` | `19393` | Primary port (`1–65535`): TCP serves the Web console & `/peer/v1/ws` WebSocket; UDP on the same port is the primary STUN socket |
 | `ZR_GATEWAY_UDP_ALT_PORT` | primary + 1 (`19394`) | Secondary UDP port (`1–65535`) for NAT classification; set `0` to disable (lowers direct hole-punch success rate, not recommended) |
 | `ZR_GATEWAY_PUBLIC_URL` | *(empty)* | External public URL without a trailing slash (e.g. `https://zr.example.com` or `https://zr.example.com:19393`), used to build `zr-net://` invite links |
+| `ZR_GATEWAY_PWA_BASE_DOMAIN` | *(empty)* | Optional wildcard base domain for self-hosted mobile PWA tunnels (e.g. `zr.example.com` or `example.com`); seeds `pwa_base_domain` and enables the tunnel on first initialization |
 | `ZR_GATEWAY_DATA_DIR` | `./data` (`/data` in Docker) | Data directory storing SQLite DB and `0600` `master.key` |
 | `ZR_GATEWAY_CERT_DIR` | `./certs` (`/certs` in Docker) | TLS certificate directory (`fullchain.pem` / `privkey.pem` or other selectable PEM files) |
 | `ZR_GATEWAY_DATABASE_URL` | *(empty)* | PostgreSQL connection string; omit to use built-in SQLite (WAL mode) |
@@ -155,6 +156,14 @@ If you must share port `443` behind an external Nginx/Caddy proxy, keep built-in
 2. **Disable proxy buffering on SSE**: live topology updates use `/api/v1/networks/<networkId>/events` (`text/event-stream`). In Nginx, add `proxy_buffering off;` on that location (Caddy streams SSE unbuffered by default).
 3. **Open UDP in the host firewall / cloud security group**: `19393/udp` and `19394/udp` must remain reachable directly (and mapped in Docker) regardless of whether TLS terminates on the gateway or an external proxy — TCP proxies cannot forward UDP STUN probes.
 4. **Set the public URL**: configure `ZR_GATEWAY_PUBLIC_URL` (or set it live under **Gateway Settings**) so generated `zr-net://` links carry the exact external origin and port.
+
+### 3. Wildcard Mobile PWA Tunnel (`d-<routeId>.<baseDomain>`)
+
+Configure **1 multi-SAN wildcard certificate** (recommended: `zr.example.com` + `*.zr.example.com`, or an existing `*.example.com`) so every joined peer automatically receives an HTTPS mobile PWA origin without running per-desktop tunnels:
+
+1. **Native TLS**: upload or mount the wildcard certificate under `/certs` (`ZR_GATEWAY_CERT_DIR`). The gateway auto-detects `*.<base>` SANs and exposes configuration under **Gateway Admin → Gateway Settings → Mobile PWA wildcard tunnel** (`https://zen-remote.com/en/docs/gateway`).
+2. **External wildcard reverse proxy**: point wildcard DNS (`*.zr.example.com`) and your Nginx / Caddy / OpenResty wildcard server block (`server_name zr.example.com *.zr.example.com;`) to `127.0.0.1:19393`, forwarding the original `Host`, `Upgrade`, `Connection`, and `X-Real-IP` headers, then click **Verify wildcard HTTPS** in the console to test `https://zr-probe-<nonce>.<baseDomain>/api/v1/pwa-probe`.
+3. **Custom device subdomains**: each active device defaults to `https://d-<routeId>.<baseDomain>` (plus `:port` if non-443). Owners or admins can assign a custom label (`<label>.<baseDomain>`) inline from **Device Detail**.
 
 ---
 

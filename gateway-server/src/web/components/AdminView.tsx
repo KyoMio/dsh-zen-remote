@@ -34,6 +34,7 @@ import { AdminAdvancedSettings } from './AdminAdvancedSettings';
 import {
   ApiKeySection,
   HotConfigForm,
+  PwaTunnelSection,
   SmtpSettingsSection,
   TlsCertSection,
   UpdateSettingsSection,
@@ -128,6 +129,18 @@ export function adminErrorToKey(err: unknown): LocaleKey {
       return 'error.tlsKeyEncrypted';
     case 'TLS_CERT_KEY_MISMATCH':
       return 'error.tlsCertKeyMismatch';
+    case 'INVALID_DOMAIN':
+      return 'error.invalidDomain';
+    case 'INVALID_SUBDOMAIN':
+      return 'error.invalidSubdomain';
+    case 'SUBDOMAIN_RESERVED':
+      return 'error.subdomainReserved';
+    case 'DUPLICATE_PWA_SUBDOMAIN':
+      return 'error.duplicatePwaSubdomain';
+    case 'USER_SUBDOMAIN_DISABLED':
+      return 'error.userSubdomainDisabled';
+    case 'PWA_BASE_DOMAIN_REQUIRED':
+      return 'error.pwaBaseDomainRequired';
     case 'NETWORK_ERROR':
     case 'NO_TRANSPORT':
       return 'error.network';
@@ -672,6 +685,17 @@ export function AdminView(props: AdminViewProps) {
                 runtime={runtime}
                 onSettingsChanged={onSettingsChanged}
                 onRefreshGroups={onRefreshGroups}
+                onRefreshRuntime={onRefreshRuntime}
+              />
+            </section>
+            <section className="settings-section">
+              <PwaTunnelSection
+                t={t}
+                client={client}
+                settings={settings}
+                runtime={runtime}
+                tls={tls}
+                onSettingsChanged={onSettingsChanged}
                 onRefreshRuntime={onRefreshRuntime}
               />
             </section>

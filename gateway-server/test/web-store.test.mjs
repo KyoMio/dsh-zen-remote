@@ -382,6 +382,9 @@ function makeAdminSettings(overrides = {}) {
     sessionTtlDays: 7,
     autoUpdateEnabled: true,
     forceRelay: false,
+    pwaTunnelEnabled: false,
+    pwaBaseDomain: null,
+    pwaAllowUserSubdomain: true,
     advancedTuning: {
       gateway: {
         defaultPeerDirectMaxRttMs: 300,

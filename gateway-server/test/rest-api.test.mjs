@@ -829,6 +829,9 @@ describe('REST API /api/v1（主服务器）', () => {
         sessionTtlDays: 7,
         autoUpdateEnabled: true,
         forceRelay: false,
+        pwaTunnelEnabled: false,
+        pwaBaseDomain: null,
+        pwaAllowUserSubdomain: true,
         advancedTuning: DEFAULT_ADVANCED_TUNING,
         defaultGroupId: 'grp_default',
         smtp: {
@@ -1581,6 +1584,7 @@ describe('GC-6a GET /admin/runtime：运行态聚合与安全告警', () => {
       'onlineDevices',
       'publicUrlEffective',
       'publicUrlSource',
+      'pwaTunnel',
       'secretSource',
       'securityWarnings',
       'smtpConfigured',

@@ -276,6 +276,10 @@ export class TlsManager {
     return this.secureContext;
   }
 
+  getActiveCertSan(): string[] {
+    return this.activeCert?.san ? [...this.activeCert.san] : [];
+  }
+
   getRuntimeFlags(): RuntimeTlsFlags {
     const nowMs = this.now();
     // 动态重算当前时刻的过期状态（即使用户不重启网关，天数推移也要触发安全告警）

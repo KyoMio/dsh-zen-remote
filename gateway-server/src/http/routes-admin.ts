@@ -14,6 +14,8 @@ import { renderSmtpTestEmail } from '../mail/templates.js';
 import type { MailLocale } from '../mail/templates.js';
 import { generatePassword, hashPassword } from '../master-key.js';
 import { DEFAULT_GROUP_ID, validateGroupInput } from '../store/types.js';
+import { normalizeBaseDomain } from '../pwa-tunnel/domain.js';
+import { computePwaTunnelState } from '../pwa-tunnel/routes.js';
 import {
   DEFAULT_ADVANCED_TUNING,
   mergeAndValidateAdvancedTuning,
@@ -139,6 +141,9 @@ async function buildSettingsView(ctx: RouteContext): Promise<Record<string, unkn
     sessionTtlDays: ext.sessionTtlDays,
     autoUpdateEnabled: ext.autoUpdateEnabled,
     forceRelay: ext.forceRelay,
+    pwaTunnelEnabled: ext.pwaTunnelEnabled,
+    pwaBaseDomain: ext.pwaBaseDomain,
+    pwaAllowUserSubdomain: ext.pwaAllowUserSubdomain,
     advancedTuning: parseStoredAdvancedTuning(ext.advancedTuningJson),
     defaultGroupId: groups.find((g) => g.isDefault)?.id ?? DEFAULT_GROUP_ID,
     smtp: {
@@ -321,6 +326,35 @@ async function handlePatchSettings(ctx: RouteContext): Promise<void> {
     extPatch.forceRelay = body['forceRelay'];
   }
   const ext = await ctx.store.getExtendedSettings();
+  if (body['pwaTunnelEnabled'] !== undefined) {
+    if (typeof body['pwaTunnelEnabled'] !== 'boolean') {
+      throw new ApiError(400, 'INVALID_REQUEST', 'pwaTunnelEnabled must be a boolean');
+    }
+    extPatch.pwaTunnelEnabled = body['pwaTunnelEnabled'];
+  }
+  if (body['pwaAllowUserSubdomain'] !== undefined) {
+    if (typeof body['pwaAllowUserSubdomain'] !== 'boolean') {
+      throw new ApiError(400, 'INVALID_REQUEST', 'pwaAllowUserSubdomain must be a boolean');
+    }
+    extPatch.pwaAllowUserSubdomain = body['pwaAllowUserSubdomain'];
+  }
+  if (body['pwaBaseDomain'] !== undefined) {
+    if (body['pwaBaseDomain'] === null || body['pwaBaseDomain'] === '') {
+      extPatch.pwaBaseDomain = null;
+    } else if (typeof body['pwaBaseDomain'] === 'string') {
+      const normalized = normalizeBaseDomain(body['pwaBaseDomain']);
+      if (normalized === null) {
+        throw new ApiError(400, 'INVALID_DOMAIN', 'pwaBaseDomain must be a valid DNS domain');
+      }
+      extPatch.pwaBaseDomain = normalized;
+    } else {
+      throw new ApiError(400, 'INVALID_REQUEST', 'pwaBaseDomain must be a string or null');
+    }
+    if (extPatch.pwaBaseDomain !== ext.pwaBaseDomain) {
+      extPatch.pwaExternalProxyVerifiedBase = null;
+      extPatch.pwaExternalProxyVerifiedAt = null;
+    }
+  }
   let nextAdvancedTuning: AdvancedTuningSettings | undefined;
   if (body['advancedTuning'] !== undefined) {
     if (body['advancedTuning'] === null) {
@@ -393,6 +427,14 @@ async function handlePatchSettings(ctx: RouteContext): Promise<void> {
   }
   if (nextAdvancedTuning !== undefined) {
     await runHook(ctx.hooks.onAdvancedTuningChanged, nextAdvancedTuning);
+  }
+  if (
+    extPatch.pwaTunnelEnabled !== undefined ||
+    extPatch.pwaBaseDomain !== undefined ||
+    extPatch.pwaAllowUserSubdomain !== undefined ||
+    extPatch.publicUrl !== undefined
+  ) {
+    await runHook(ctx.hooks.onHostedPwaUpdated);
   }
   sendOk(ctx.res, await buildSettingsView(ctx));
 }
@@ -475,6 +517,13 @@ async function handleGetRuntime(ctx: RouteContext): Promise<void> {
     securityWarnings.push('TLS_RELOAD_FAILED');
   }
 
+  const pwaTunnel = await computePwaTunnelState({
+    store: ctx.store,
+    tls: ctx.tls,
+    configPublicUrl: ctx.config.publicUrl,
+    req: ctx.req,
+  });
+
   sendOk(ctx.res, {
     listenPort,
     udpPort,
@@ -489,6 +538,7 @@ async function handleGetRuntime(ctx: RouteContext): Promise<void> {
     totalLiveRelayKbps,
     cumulativeRelayBytes,
     securityWarnings,
+    pwaTunnel,
     update: ctx.update !== undefined
       ? ctx.update.getRuntimeSummary(ext.autoUpdateEnabled)
       : fallbackUpdateRuntimeSummary(ext.autoUpdateEnabled),

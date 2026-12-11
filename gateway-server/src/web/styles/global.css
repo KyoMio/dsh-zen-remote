@@ -2586,3 +2586,31 @@ html[data-theme='dark'] dialog.modal::backdrop {
   background: var(--warn-tint);
   border: 1px solid var(--line);
 }
+
+.badge.ok {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.badge.muted {
+  border-color: var(--line-strong);
+  color: var(--ink-3);
+}
+
+.pwa-inline-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pwa-inline-row code {
+  overflow-wrap: anywhere;
+}
+
+.pwa-subdomain-editor {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}

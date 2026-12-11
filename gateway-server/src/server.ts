@@ -3,7 +3,7 @@
 import http from 'node:http';
 import { IncomingMessage, ServerResponse } from 'node:http';
 
-import { buildAuthRoutes, isCrossSiteWrite, matchRoute, NOOP_RUNTIME_STATS, sendError, storeErrorToApiError } from './http/auth.js';
+import { buildAuthRoutes, isCrossSiteWrite, matchRoute, NOOP_RUNTIME_STATS, requestClientIp, requestIsHttps, sendError, storeErrorToApiError } from './http/auth.js';
 import type {
   ApiServerConfig,
   GatewayHooks,
@@ -25,6 +25,10 @@ import { createStaticHost } from './http/static-host.js';
 import type { StaticHost } from './http/static-host.js';
 import type { GatewayTlsBridge } from './tls/dual-protocol-server.js';
 import type { GatewayUpdateBridge } from './update/update-manager.js';
+import { extractHostnameFromHeader } from './pwa-tunnel/domain.js';
+import { WildcardProbeRegistry, type ProbeRequestFn } from './pwa-tunnel/probe.js';
+import { buildPwaTunnelRoutes, computePwaTunnelState, isLoopbackHostname, resolveIncomingPwaTarget } from './pwa-tunnel/routes.js';
+import type { SelfHostedPwaTunnel } from './pwa-tunnel/tunnel-proxy.js';
 import { ApiError } from './http/auth.js';
 import { StoreError } from './store/types.js';
 import type { ExtendedSystemSettings, GatewayStore } from './store/types.js';
@@ -89,6 +93,12 @@ export interface GatewayApiServerOptions {
   ownerPermits?: OwnerPermits;
   relayAuthority?: RelayAuthority;
   onRelayNat?: (record: NatObservation) => void;
+  pwaTunnel?: {
+    tunnel?: SelfHostedPwaTunnel;
+    probeRegistry?: WildcardProbeRegistry;
+    isPeerOnline?: (networkId: string, nodeId: string) => boolean;
+    probeRequestFn?: ProbeRequestFn;
+  };
 }
 
 /**
@@ -218,6 +228,9 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
   const cachedStore = Object.create(options.store) as GatewayStore;
   cachedStore.getExtendedSettings = getExtendedSettingsCached;
 
+  const probeRegistry = options.pwaTunnel?.probeRegistry ?? new WildcardProbeRegistry();
+  const pwaTunnel = options.pwaTunnel?.tunnel;
+
   const deps: DispatchDeps = {
     routes: [
       ...buildAuthRoutes(),
@@ -225,6 +238,7 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
       ...buildNetworkRoutes(),
       ...(options.relayAuthority !== undefined ? buildRelayControlRoutes(options.relayAuthority, options.onRelayNat) : []),
       ...buildAdminRoutes(),
+      ...buildPwaTunnelRoutes(),
       ...(options.topology !== undefined ? buildTopologyRoutes() : []),
     ],
     ctx: {
@@ -237,24 +251,84 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
       topology: options.topology,
       tls: options.tls,
       update: options.update,
+      pwaTunnel: {
+        probeRegistry,
+        tunnel: pwaTunnel,
+        isPeerOnline: options.pwaTunnel?.isPeerOnline,
+        probeRequestFn: options.pwaTunnel?.probeRequestFn,
+      },
     },
   };
+  let lastConsoleUrl: string | null = null;
   const staticHost: StaticHost | null = options.staticRoot !== undefined ? createStaticHost(options.staticRoot) : null;
   const runDispatch = (req: IncomingMessage, res: ServerResponse): void => {
     dispatch(req, res, deps).catch(() => {
       sendError(res, 500, 'INTERNAL', 'internal server error');
     });
   };
-  return (req, res) => {
+  const runConsoleOrDispatch = (req: IncomingMessage, res: ServerResponse): void => {
     if (staticHost === null || !isConsolePath(req)) {
       runDispatch(req, res);
       return;
     }
     void staticHost(req, res).then((handled) => {
-      // 静态层只对非 GET/HEAD 返回 false，而 isConsolePath 已把这类请求挡在外面；
-      // 这条分支仅作为两道闸门语义不一致时的兜底
       if (!handled) runDispatch(req, res);
     });
+  };
+  const tryHandlePwaHost = async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
+    const hostname = extractHostnameFromHeader(req.headers['host']);
+    if (hostname === null || isLoopbackHostname(hostname)) return false;
+
+    const ext = await cachedStore.getExtendedSettings();
+    const state = await computePwaTunnelState({
+      store: cachedStore,
+      tls: options.tls,
+      configPublicUrl: options.publicUrl ?? lastConsoleUrl ?? undefined,
+    });
+    const probeBase = state.baseDomain ?? ext.pwaBaseDomain ?? state.suggestedBaseDomain;
+    if (probeRegistry.tryRespondProbe(req, res, hostname, probeBase)) {
+      return true;
+    }
+    if (pwaTunnel !== undefined) {
+      const matched = await resolveIncomingPwaTarget({
+        req,
+        store: cachedStore,
+        tls: options.tls,
+        configPublicUrl: options.publicUrl,
+        lastConsoleUrl,
+      });
+      if (matched !== null) {
+        await pwaTunnel.handleHttpRequest({
+          req,
+          res,
+          target: matched.target,
+          routeId: matched.routeId,
+          state: matched.state,
+          fqdn: matched.fqdn,
+          clientIp: requestClientIp(req),
+        });
+        return true;
+      }
+    }
+    const rawHost = Array.isArray(req.headers['host']) ? req.headers['host'][0] : req.headers['host'];
+    if (typeof rawHost === 'string' && rawHost.trim().length > 0) {
+      lastConsoleUrl = `${requestIsHttps(req) ? 'https' : 'http'}://${rawHost.trim()}`;
+    }
+    return false;
+  };
+  return (req, res) => {
+    const hostname = extractHostnameFromHeader(req.headers['host']);
+    if (hostname === null || isLoopbackHostname(hostname)) {
+      runConsoleOrDispatch(req, res);
+      return;
+    }
+    void tryHandlePwaHost(req, res)
+      .then((handled) => {
+        if (!handled) runConsoleOrDispatch(req, res);
+      })
+      .catch(() => {
+        if (!res.headersSent) sendError(res, 500, 'INTERNAL', 'internal server error');
+      });
   };
 }
 

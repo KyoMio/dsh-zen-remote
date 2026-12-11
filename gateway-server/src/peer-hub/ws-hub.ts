@@ -51,7 +51,10 @@ import type {
   NetworkTopologySnapshot,
   TopologyLink,
   TopologyMemberRow,
+  TopologyPwaTunnelSummary,
 } from '../http/auth.js';
+import { isHostedFrameBuffer } from '../pwa-tunnel/protocol.js';
+import type { MemberPwaTopologyFields } from '../pwa-tunnel/routes.js';
 import { decryptSecret } from '../master-key.js';
 import {
   normalizeNetworkId,
@@ -174,6 +177,16 @@ export interface PeerWsHubOptions {
   getLatestKnownPluginVersion?: () => string | null;
   /** 协议兼容代次范围（缺省 level=1, [1, 1]；单测可覆写驱动不兼容拒绝） */
   wireCompatRange?: { level?: number; minClientLevel?: number; maxClientLevel?: number };
+  hostedPwa?: {
+    getWelcomeSummary: () => Promise<Record<string, unknown>> | Record<string, unknown>;
+    onHostedFrame: (networkId: string, nodeId: string, buf: Buffer) => void;
+    onPeerDisconnected: (networkId: string, nodeId: string) => void;
+    getTopologyExtension?: (networkId: string, members: MemberRecord[]) => Promise<{
+      pwaTunnel: TopologyPwaTunnelSummary;
+      byNodeId: Map<string, MemberPwaTopologyFields>;
+    }>;
+  };
+  onUnhandledUpgrade?: (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
 }
 
 /**
@@ -372,6 +385,9 @@ export class PeerWsHub {
   private readonly wireCompatLevel: number;
   private readonly minClientWireCompatLevel: number;
   private readonly maxClientWireCompatLevel: number;
+  private readonly hostedPwa: PeerWsHubOptions['hostedPwa'];
+  private readonly onUnhandledUpgrade: PeerWsHubOptions['onUnhandledUpgrade'];
+  private cachedHostedPwaWelcome: Record<string, unknown> | null = null;
   private observedRecommendedGatewayVersion: string | null = null;
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   /** 已授权在线路由表：networkId → nodeId → 连接 */
@@ -512,6 +528,15 @@ export class PeerWsHub {
     this.wireCompatLevel = options.wireCompatRange?.level ?? GATEWAY_WIRE_COMPAT_LEVEL;
     this.minClientWireCompatLevel = options.wireCompatRange?.minClientLevel ?? GATEWAY_WIRE_COMPAT_LEVEL;
     this.maxClientWireCompatLevel = options.wireCompatRange?.maxClientLevel ?? GATEWAY_WIRE_COMPAT_LEVEL;
+    this.hostedPwa = options.hostedPwa;
+    this.onUnhandledUpgrade = options.onUnhandledUpgrade;
+    if (this.hostedPwa !== undefined) {
+      void Promise.resolve(this.hostedPwa.getWelcomeSummary())
+        .then((summary) => {
+          if (!this.closed) this.cachedHostedPwaWelcome = summary;
+        })
+        .catch(() => {});
+    }
     this.limiter = new PeerRateLimiter({ now: this.now });
     void this.store
       .getSettings()
@@ -550,8 +575,9 @@ export class PeerWsHub {
     }
   }
 
-  /** 挂到宿主 server 的 upgrade 事件；仅放行 /peer/v1/ws，其余路径直接销毁 */
-  attach(server: HttpServer): void {
+  /** 挂到宿主 server 的 upgrade 事件；放行 /peer/v1/ws，其余路径转交可选回调或销毁 */
+  attach(server: HttpServer, onUnhandledUpgrade?: (req: IncomingMessage, socket: Duplex, head: Buffer) => void): void {
+    const unhandledHandler = onUnhandledUpgrade ?? this.onUnhandledUpgrade;
     server.on('upgrade', (req: IncomingMessage, socket: Duplex, head: Buffer) => {
       let pathname = '';
       try {
@@ -560,6 +586,10 @@ export class PeerWsHub {
         pathname = '';
       }
       if (pathname !== WS_PATH) {
+        if (unhandledHandler !== undefined) {
+          unhandledHandler(req, socket, head);
+          return;
+        }
         socket.destroy();
         return;
       }
@@ -761,7 +791,14 @@ export class PeerWsHub {
       if (conn !== null) this.touchConnAlive(conn);
       if (isBinary) {
         if (phase !== 'authed') return;
-        this.relayBinary(conn, toBuffer(data));
+        const buf = toBuffer(data);
+        if (isHostedFrameBuffer(buf)) {
+          if (conn !== null && conn.state === 'authorized' && this.hostedPwa !== undefined) {
+            this.hostedPwa.onHostedFrame(conn.networkId, conn.nodeId, buf);
+          }
+          return;
+        }
+        this.relayBinary(conn, buf);
         return;
       }
       const message = parseJsonObject(data);
@@ -1066,6 +1103,7 @@ export class PeerWsHub {
       peers,
       ...this.welcomeVersionFields(conn.networkId, conn.pluginVersion),
       ...(stunPorts !== null ? { stun: stunPorts } : {}),
+      ...(this.cachedHostedPwaWelcome !== null ? { hostedPwa: this.cachedHostedPwaWelcome } : {}),
     });
   }
 
@@ -1324,6 +1362,13 @@ export class PeerWsHub {
         this.observedRecommendedGatewayVersion,
         recommendedGatewayVersion,
       );
+    }
+
+    if (this.hostedPwa !== undefined && this.cachedHostedPwaWelcome === null) {
+      try {
+        this.cachedHostedPwaWelcome = await this.hostedPwa.getWelcomeSummary();
+      } catch {
+      }
     }
 
     switch (member.status) {
@@ -1778,6 +1823,7 @@ export class PeerWsHub {
       this.ownerQuotaByNetwork.clear();
     },
     onForceRelayChanged: (forceRelay: boolean) => this.onForceRelayChanged(forceRelay),
+    onHostedPwaUpdated: (networkId?: string, nodeId?: string) => this.notifyHostedPwaUpdated(networkId, nodeId),
     onAdvancedTuningChanged: (tuning: AdvancedTuningSettings) => this.onAdvancedTuningChanged(tuning),
     onUserDisabled: (userId: string) => this.onUserDisabled(userId),
   };
@@ -2007,6 +2053,7 @@ export class PeerWsHub {
     if (net !== undefined && net.get(conn.nodeId) === conn) {
       net.delete(conn.nodeId);
       if (net.size === 0) this.conns.delete(conn.networkId);
+      this.hostedPwa?.onPeerDisconnected(conn.networkId, conn.nodeId);
     }
     if (conn.relayAdmission !== undefined) {
       this.relayAuthority?.remove(conn.relayAdmission);
@@ -2317,8 +2364,14 @@ export class PeerWsHub {
     const online = this.conns.get(networkId) ?? new Map<string, ConnState>();
     const rates = this.limiter.snapshotNetworkRates(networkId);
 
+    const topologyExtension =
+      this.hostedPwa?.getTopologyExtension !== undefined
+        ? await this.hostedPwa.getTopologyExtension(networkId, members).catch(() => undefined)
+        : undefined;
+
     const rows: TopologyMemberRow[] = members.map((member) => {
       const conn = online.get(member.nodeId);
+      const pwaFields = topologyExtension?.byNodeId.get(member.nodeId);
       return {
         nodeId: member.nodeId,
         name: member.name,
@@ -2331,6 +2384,7 @@ export class PeerWsHub {
         cumulativeRelayBytes: member.cumulativeRelayBytes,
         lastSeenAt: member.lastSeenAt,
         pluginVersion: conn?.pluginVersion ?? null,
+        ...(pwaFields !== undefined ? pwaFields : {}),
       };
     });
     const links: TopologyLink[] = [];
@@ -2364,6 +2418,7 @@ export class PeerWsHub {
       pending: pendingRows,
       members: rows,
       links,
+      ...(topologyExtension !== undefined ? { pwaTunnel: topologyExtension.pwaTunnel } : {}),
     };
   }
 
@@ -2446,6 +2501,131 @@ export class PeerWsHub {
       if (last !== undefined && Math.abs(total - last) < 1e-9) continue;
       this.lastPublishedKbps.set(networkId, total);
       void this.publishTopology(networkId);
+    }
+  }
+
+  /** Check if a peer currently holds an authorized active WS connection. */
+  isPeerOnline(networkId: string, nodeId: string): boolean {
+    const conn = this.conns.get(networkId)?.get(nodeId);
+    return !this.closed && conn !== undefined && conn.state === 'authorized' && conn.ws.readyState === conn.ws.OPEN;
+  }
+
+  /** Forward a `0x5A48` tunnel frame over an active peer's `/peer/v1/ws` link. */
+  sendHostedFrame(networkId: string, nodeId: string, buf: Buffer): boolean {
+    if (this.closed) return false;
+    const conn = this.conns.get(networkId)?.get(nodeId);
+    if (conn === undefined || conn.state !== 'authorized' || conn.ws.readyState !== conn.ws.OPEN) {
+      return false;
+    }
+    conn.ws.send(buf, { binary: true }, () => {});
+    return true;
+  }
+
+  /** Enforce gateway monthly quota and per-network/device rate cap for PWA tunnel bytes. */
+  consumeTunnelTraffic(
+    networkId: string,
+    nodeId: string,
+    bytes: number,
+    onLeaseSettled?: (ready: boolean) => void,
+  ): { allowed: boolean; retryAfterMs: number; deferred?: boolean } {
+    if (this.closed || bytes <= 0) return { allowed: false, retryAfterMs: 0 };
+    const conn = this.conns.get(networkId)?.get(nodeId);
+    if (conn === undefined || conn.state !== 'authorized') {
+      return { allowed: false, retryAfterMs: 0 };
+    }
+    const quota = this.currentOwnerQuota(networkId);
+    const meteredQuota =
+      quota !== null && !quota.isAdmin && quota.monthlyRelayQuotaBytes !== null ? quota : null;
+    if (
+      this.relayMeter === undefined &&
+      meteredQuota !== null &&
+      meteredQuota.monthlyRelayQuotaBytes !== null &&
+      meteredQuota.dbUsedBytes + (this.pendingRelayBytesByOwner.get(meteredQuota.ownerId) ?? 0) >=
+        meteredQuota.monthlyRelayQuotaBytes
+    ) {
+      this.monthlyQuotaDroppedByNetwork.set(
+        networkId,
+        (this.monthlyQuotaDroppedByNetwork.get(networkId) ?? 0) + 1,
+      );
+      return { allowed: false, retryAfterMs: 0 };
+    }
+
+    const direction = this.relayDirection(conn);
+    let charge: (() => void) | null | undefined;
+    try {
+      charge = this.relayMeter?.reserveFrame(networkId, bytes, true, direction);
+    } catch {
+      return { allowed: false, retryAfterMs: 0 };
+    }
+    if (charge === null) {
+      if (onLeaseSettled !== undefined && this.relayMeter?.onLeaseSettled(networkId, true, onLeaseSettled)) {
+        return { allowed: false, retryAfterMs: 0, deferred: true };
+      }
+      this.monthlyQuotaDroppedByNetwork.set(
+        networkId,
+        (this.monthlyQuotaDroppedByNetwork.get(networkId) ?? 0) + 1,
+      );
+      return { allowed: false, retryAfterMs: 0 };
+    }
+
+    const configuredRateKbps = quota === null ? this.rateKbps : quota.relayRateKbps;
+    const distributed = this.relayAuthority?.metersNetwork(networkId) ?? false;
+    const effectiveRateKbps =
+      distributed && this.relayAuthority !== undefined
+        ? this.relayAuthority.rateShare(configuredRateKbps)
+        : configuredRateKbps;
+    const scope = { networkId, nodeId, peerNodeId: '__pwa__' };
+    if (!this.limiter.tryRelay(scope, bytes, effectiveRateKbps, distributed)) {
+      return { allowed: false, retryAfterMs: 50 };
+    }
+    if (charge !== undefined) {
+      try {
+        charge();
+      } catch {
+        return { allowed: false, retryAfterMs: 0 };
+      }
+      return { allowed: true, retryAfterMs: 0 };
+    }
+    this.networkOwnerById.set(networkId, conn.ownerId);
+    this.pendingRelayBytesByOwner.set(
+      conn.ownerId,
+      (this.pendingRelayBytesByOwner.get(conn.ownerId) ?? 0) + bytes,
+    );
+    return { allowed: true, retryAfterMs: 0 };
+  }
+
+  /** Push `{ type: 'hosted-pwa-updated' }` to peers and refresh open SSE topology streams. */
+  notifyHostedPwaUpdated(networkId?: string, nodeId?: string): void {
+    if (this.closed) return;
+    if (this.hostedPwa !== undefined) {
+      void Promise.resolve(this.hostedPwa.getWelcomeSummary())
+        .then((summary) => {
+          if (!this.closed) this.cachedHostedPwaWelcome = summary;
+        })
+        .catch(() => {});
+    }
+    if (networkId !== undefined && nodeId !== undefined) {
+      const conn = this.conns.get(networkId)?.get(nodeId);
+      if (conn !== undefined && conn.state === 'authorized') {
+        sendJson(conn.ws, { type: 'hosted-pwa-updated' });
+      }
+      void this.publishTopology(networkId);
+      return;
+    }
+    if (networkId !== undefined) {
+      this.broadcast(networkId, { type: 'hosted-pwa-updated' });
+      void this.publishTopology(networkId);
+      return;
+    }
+    for (const net of this.conns.values()) {
+      for (const conn of net.values()) {
+        if (conn.state === 'authorized') {
+          sendJson(conn.ws, { type: 'hosted-pwa-updated' });
+        }
+      }
+    }
+    for (const subscribedNetId of this.subscribers.keys()) {
+      void this.publishTopology(subscribedNetId);
     }
   }
 
