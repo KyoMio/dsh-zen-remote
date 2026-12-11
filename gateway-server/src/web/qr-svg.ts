@@ -1,22 +1,29 @@
 interface QrVersion {
   readonly version: number;
   readonly size: number;
-  readonly blocks: number;
-  readonly dataPerBlock: number;
+  readonly g1Blocks: number;
+  readonly g1Data: number;
+  readonly g2Blocks: number;
+  readonly g2Data: number;
   readonly eccPerBlock: number;
   readonly alignment: readonly number[] | null;
   readonly capacity: number;
 }
 
 const VERSIONS: readonly QrVersion[] = [
-  { version: 1, size: 21, blocks: 1, dataPerBlock: 19, eccPerBlock: 7, alignment: null, capacity: 17 },
-  { version: 2, size: 25, blocks: 1, dataPerBlock: 34, eccPerBlock: 10, alignment: [6, 18], capacity: 32 },
-  { version: 3, size: 29, blocks: 1, dataPerBlock: 55, eccPerBlock: 15, alignment: [6, 22], capacity: 53 },
-  { version: 4, size: 33, blocks: 1, dataPerBlock: 80, eccPerBlock: 20, alignment: [6, 26], capacity: 78 },
-  { version: 5, size: 37, blocks: 1, dataPerBlock: 108, eccPerBlock: 26, alignment: [6, 30], capacity: 106 },
-  { version: 6, size: 41, blocks: 2, dataPerBlock: 68, eccPerBlock: 18, alignment: [6, 34], capacity: 134 },
-  { version: 7, size: 45, blocks: 2, dataPerBlock: 78, eccPerBlock: 20, alignment: [6, 22, 38], capacity: 154 },
-  { version: 8, size: 49, blocks: 2, dataPerBlock: 97, eccPerBlock: 24, alignment: [6, 24, 42], capacity: 192 },
+  { version: 1, size: 21, g1Blocks: 1, g1Data: 19, g2Blocks: 0, g2Data: 0, eccPerBlock: 7, alignment: null, capacity: 17 },
+  { version: 2, size: 25, g1Blocks: 1, g1Data: 34, g2Blocks: 0, g2Data: 0, eccPerBlock: 10, alignment: [6, 18], capacity: 32 },
+  { version: 3, size: 29, g1Blocks: 1, g1Data: 55, g2Blocks: 0, g2Data: 0, eccPerBlock: 15, alignment: [6, 22], capacity: 53 },
+  { version: 4, size: 33, g1Blocks: 1, g1Data: 80, g2Blocks: 0, g2Data: 0, eccPerBlock: 20, alignment: [6, 26], capacity: 78 },
+  { version: 5, size: 37, g1Blocks: 1, g1Data: 108, g2Blocks: 0, g2Data: 0, eccPerBlock: 26, alignment: [6, 30], capacity: 106 },
+  { version: 6, size: 41, g1Blocks: 2, g1Data: 68, g2Blocks: 0, g2Data: 0, eccPerBlock: 18, alignment: [6, 34], capacity: 134 },
+  { version: 7, size: 45, g1Blocks: 2, g1Data: 78, g2Blocks: 0, g2Data: 0, eccPerBlock: 20, alignment: [6, 22, 38], capacity: 154 },
+  { version: 8, size: 49, g1Blocks: 2, g1Data: 97, g2Blocks: 0, g2Data: 0, eccPerBlock: 24, alignment: [6, 24, 42], capacity: 192 },
+  { version: 9, size: 53, g1Blocks: 2, g1Data: 116, g2Blocks: 0, g2Data: 0, eccPerBlock: 30, alignment: [6, 26, 46], capacity: 230 },
+  { version: 10, size: 57, g1Blocks: 2, g1Data: 68, g2Blocks: 2, g2Data: 69, eccPerBlock: 18, alignment: [6, 28, 50], capacity: 271 },
+  { version: 11, size: 61, g1Blocks: 4, g1Data: 81, g2Blocks: 0, g2Data: 0, eccPerBlock: 20, alignment: [6, 30, 54], capacity: 321 },
+  { version: 12, size: 65, g1Blocks: 2, g1Data: 92, g2Blocks: 2, g2Data: 93, eccPerBlock: 24, alignment: [6, 32, 58], capacity: 367 },
+  { version: 13, size: 69, g1Blocks: 4, g1Data: 107, g2Blocks: 0, g2Data: 0, eccPerBlock: 26, alignment: [6, 34, 62], capacity: 425 },
 ];
 
 const EXP = new Uint8Array(512);
@@ -77,10 +84,11 @@ class BitBuffer {
 }
 
 function buildCodewords(text: Uint8Array, version: QrVersion): Uint8Array {
-  const totalData = version.blocks * version.dataPerBlock;
+  const totalData = version.g1Blocks * version.g1Data + version.g2Blocks * version.g2Data;
+  const countBits = version.version >= 10 ? 16 : 8;
   const buffer = new BitBuffer();
   buffer.push(0b0100, 4);
-  buffer.push(text.length, 8);
+  buffer.push(text.length, countBits);
   for (const byte of text) buffer.push(byte, 8);
   buffer.push(0, Math.min(4, totalData * 8 - buffer.bits.length));
   while (buffer.bits.length % 8 !== 0) buffer.push(0, 1);
@@ -94,17 +102,30 @@ function buildCodewords(text: Uint8Array, version: QrVersion): Uint8Array {
 
   const dataBlocks: Uint8Array[] = [];
   const eccBlocks: Uint8Array[] = [];
-  for (let i = 0; i < version.blocks; i++) {
-    const slice = Uint8Array.from(bytes.slice(i * version.dataPerBlock, (i + 1) * version.dataPerBlock));
+  let offset = 0;
+  for (let i = 0; i < version.g1Blocks; i++) {
+    const slice = Uint8Array.from(bytes.slice(offset, offset + version.g1Data));
+    offset += version.g1Data;
     dataBlocks.push(slice);
     eccBlocks.push(rsRemainder(slice, version.eccPerBlock));
   }
+  for (let i = 0; i < version.g2Blocks; i++) {
+    const slice = Uint8Array.from(bytes.slice(offset, offset + version.g2Data));
+    offset += version.g2Data;
+    dataBlocks.push(slice);
+    eccBlocks.push(rsRemainder(slice, version.eccPerBlock));
+  }
+  const maxData = Math.max(version.g1Data, version.g2Data);
   const interleaved: number[] = [];
-  for (let col = 0; col < version.dataPerBlock; col++) {
-    for (let b = 0; b < version.blocks; b++) interleaved.push(dataBlocks[b]![col]!);
+  for (let col = 0; col < maxData; col++) {
+    for (const block of dataBlocks) {
+      if (col < block.length) interleaved.push(block[col]!);
+    }
   }
   for (let col = 0; col < version.eccPerBlock; col++) {
-    for (let b = 0; b < version.blocks; b++) interleaved.push(eccBlocks[b]![col]!);
+    for (const block of eccBlocks) {
+      interleaved.push(block[col]!);
+    }
   }
   return Uint8Array.from(interleaved);
 }

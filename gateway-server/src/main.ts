@@ -7,7 +7,7 @@
 // ZR_GATEWAY_ADMIN_PASSWORD 时生成 16 位随机密码，仅在创建成功的输出里
 // 打印一次（result.generatedPassword），已建库重启绝不重复创建或改密。
 import fs from 'node:fs';
-import http from 'node:http';
+import http, { type IncomingMessage } from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -38,7 +38,12 @@ import { readPackageVersion, resolveAppRootPackagePath } from './update/version.
 import { requestClientIp } from './http/auth.js';
 import { PwaGrantStore } from './pwa-tunnel/grants.js';
 import { WildcardProbeRegistry } from './pwa-tunnel/probe.js';
-import { buildTopologyPwaFields, computePwaTunnelState, resolveIncomingPwaTarget } from './pwa-tunnel/routes.js';
+import {
+  buildTopologyPwaFields,
+  computePwaTunnelState,
+  extractTrustedConsoleOrigin,
+  resolveIncomingPwaTarget,
+} from './pwa-tunnel/routes.js';
 import { SelfHostedPwaTunnel } from './pwa-tunnel/tunnel-proxy.js';
 
 /** Convention exit code consumed by `bootstrap.ts` to hot-swap without exiting PID 1. */
@@ -190,11 +195,24 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
             hub.consumeTunnelTraffic(networkId, nodeId, bytes, onLeaseSettled),
         })
       : undefined;
+    let boundListenPort: number | null = config.port > 0 ? config.port : null;
+    let observedConsoleUrl: string | null = null;
+    const observeConsoleRequest = (req: IncomingMessage): void => {
+      const origin = extractTrustedConsoleOrigin(req);
+      if (origin !== null && origin !== observedConsoleUrl) {
+        observedConsoleUrl = origin;
+        if (config.publicUrl === undefined) {
+          hub.notifyHostedPwaUpdated();
+        }
+      }
+    };
     const loadPwaState = () =>
       computePwaTunnelState({
         store,
         tls: tlsBridge,
         configPublicUrl: config.publicUrl,
+        observedPublicUrl: observedConsoleUrl,
+        fallbackPublicPort: boundListenPort,
       });
     const hub: PeerWsHub = new PeerWsHub({
       store,
@@ -238,6 +256,8 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
             store,
             tls: tlsBridge,
             configPublicUrl: config.publicUrl,
+            lastConsoleUrl: observedConsoleUrl,
+            fallbackPublicPort: boundListenPort,
           })
             .then((matched) => {
               if (matched === null) {
@@ -332,6 +352,9 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
           probeRegistry,
           grants: grantStore,
           isPeerOnline: (networkId: string, nodeId: string) => hub.isPeerOnline(networkId, nodeId),
+          observeConsoleRequest,
+          getObservedConsoleUrl: () => observedConsoleUrl,
+          getFallbackPublicPort: () => boundListenPort,
         },
       } : {}),
     });
@@ -344,6 +367,7 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
     });
     tlsManager.setHooks({
       onContextChange: (next) => {
+        observedConsoleUrl = null;
         dualServer.setMode(next);
         if (enableBuiltInPwaTunnel) {
           hub.notifyHostedPwaUpdated();
@@ -357,6 +381,10 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
 
     const address = server.address();
     const port = address !== null && typeof address === 'object' ? address.port : config.port;
+    boundListenPort = port;
+    if (enableBuiltInPwaTunnel && config.port === 0) {
+      hub.notifyHostedPwaUpdated();
+    }
     const base = `${tlsManager.isEnabled() ? 'https' : 'http'}://127.0.0.1:${port}`;
     const closeBudgetMs = options.closeBudgetMs ?? DEFAULT_CLOSE_BUDGET_MS;
     const abortStepBudgetMs = options.abortStepBudgetMs ?? ABORT_STEP_BUDGET_MS;

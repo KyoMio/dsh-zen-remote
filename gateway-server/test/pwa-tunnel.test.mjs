@@ -5,9 +5,11 @@ import { createHash, createHmac, generateKeyPairSync, sign } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import { createRequire, Module } from 'node:module';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
+import ts from 'typescript';
 import WebSocket, { WebSocketServer } from 'ws';
 
 import { resolveGatewayConfig } from '../dist/config.js';
@@ -37,9 +39,14 @@ import {
   isHostedFrameBuffer,
   parseOpenPayload,
 } from '../dist/pwa-tunnel/protocol.js';
+import {
+  computePwaTunnelState,
+  extractTrustedConsoleOrigin,
+} from '../dist/pwa-tunnel/routes.js';
 import { PROBE_HEADER, PROBE_PATH, WildcardProbeRegistry, verifyWildcardDomain } from '../dist/pwa-tunnel/probe.js';
 import { PwaGrantStore } from '../dist/pwa-tunnel/grants.js';
-import { qrPngDataUrl } from '../dist/web/qr-svg.js';
+import { qrMatrix, qrPngDataUrl } from '../dist/web/qr-svg.js';
+import { LOCALES } from '../dist/web/i18n/locales.js';
 import { makeTmpDir, waitFor } from './helpers/fixtures.mjs';
 
 const TMP_ROOT = makeTmpDir('zr-pwa-tunnel-test-');
@@ -1688,5 +1695,488 @@ describe('Full Gateway Wildcard PWA Tunnel End-to-End', () => {
     } finally {
       await gw.close();
     }
+  });
+});
+
+describe('Review R2 Regressions: Native TLS Fallback, QR Capacity v9-v13 & Stale UI Guards', () => {
+  test('Finding #2: native TLS ready without publicUrl across request/background/topology + spoofing resistance', async () => {
+    const store = new SqliteStore({
+      seed: { allowSignup: false, maxNetworksPerUser: 3, defaultMaxPeers: 8, relayRateKbps: 1024 },
+    });
+    const fakeTls = {
+      getRuntimeFlags: () => ({
+        tlsEnabled: true,
+        activeCertExpired: false,
+        activeCertExpiringSoon: false,
+        reloadFailed: false,
+      }),
+      getActiveCertSan: () => ['gw.example.test', '*.gw.example.test'],
+    };
+    try {
+      await store.updateExtendedSettings({ pwaTunnelEnabled: true });
+      const bgState = await computePwaTunnelState({
+        store,
+        tls: fakeTls,
+        fallbackPublicPort: 19393,
+      });
+      const reqState = await computePwaTunnelState({
+        store,
+        tls: fakeTls,
+        req: {
+          headers: { host: 'gw.example.test:19393' },
+          socket: { encrypted: true },
+        },
+        fallbackPublicPort: 19393,
+      });
+      await store.updateExtendedSettings({ publicUrl: 'https://gw.example.test:19393' });
+      const explicitState = await computePwaTunnelState({ store, tls: fakeTls });
+
+      assert.equal(bgState.status, 'ready');
+      assert.equal(bgState.reason, 'ok');
+      assert.equal(bgState.publicPort, 19393);
+      assert.equal(reqState.status, 'ready');
+      assert.equal(reqState.publicPort, 19393);
+      assert.equal(explicitState.status, 'ready');
+      assert.equal(explicitState.publicPort, 19393);
+
+      const explicitHttp = evaluatePwaTunnelState({
+        pwaTunnelEnabled: true,
+        pwaBaseDomain: null,
+        pwaAllowUserSubdomain: true,
+        pwaExternalProxyVerifiedBase: null,
+        pwaExternalProxyVerifiedAt: null,
+        effectivePublicUrl: 'http://gw.example.test:19393',
+        fallbackPublicPort: 19393,
+        tlsEnabled: true,
+        certSan: ['gw.example.test', '*.gw.example.test'],
+      });
+      assert.equal(explicitHttp.status, 'misconfigured');
+      assert.equal(explicitHttp.reason, 'http_public_url');
+
+      assert.equal(
+        extractTrustedConsoleOrigin({ headers: { host: '127.0.0.1:19393' }, socket: { encrypted: true } }),
+        null,
+      );
+      assert.equal(
+        extractTrustedConsoleOrigin({ headers: { host: 'gw.example.test:19393' }, socket: {} }),
+        null,
+      );
+      assert.equal(
+        extractTrustedConsoleOrigin({ headers: { host: 'd-0123456789abcdef.gw.example.test:19393' }, socket: { encrypted: true } }),
+        null,
+      );
+      assert.equal(
+        extractTrustedConsoleOrigin({ headers: { host: 'gw.example.test:19393' }, socket: { encrypted: true } }),
+        'https://gw.example.test:19393',
+      );
+    } finally {
+      await store.close();
+    }
+
+    const dataDir = fs.mkdtempSync(path.join(TMP_ROOT, 'native-no-publicurl-'));
+    const cert = generateSanCert({
+      cn: 'gw.example.test',
+      san: 'DNS:gw.example.test,DNS:*.gw.example.test,IP:127.0.0.1',
+    });
+    const gw = await startGateway({
+      port: 0,
+      udpAltPort: 0,
+      dataDir,
+      certDir: path.join(dataDir, 'certs'),
+      adminUser: 'admin@local',
+      adminPassword: 'StrongAdminPassword#2026',
+      allowSignup: false,
+      maxNetworksPerUser: 5,
+      defaultMaxPeers: 8,
+      relayRateKbps: 10240,
+    });
+    try {
+      const loginPlain = await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'admin@local', password: 'StrongAdminPassword#2026' },
+      });
+      const adminCookie = loginPlain.cookie;
+      const netRes = await apiJson(gw.base, 'POST', '/api/v1/networks', {
+        cookie: adminCookie,
+        body: { name: 'Native Wildcard Net', admissionMode: 'both', maxPeers: 8 },
+      });
+      const netId = netRes.json.data.id;
+      const peerId = generatePeerIdentity();
+      await gw.store.upsertMemberJoinAttempt({
+        networkId: netId,
+        nodeId: peerId.nodeId,
+        publicKeyHex: peerId.publicKeyHex,
+        name: 'Mac Studio',
+        joinKeyMatched: true,
+        isReconnect: false,
+      });
+
+      await apiJson(gw.base, 'PUT', '/api/v1/admin/tls/certificate', {
+        cookie: adminCookie,
+        body: { certPem: cert.certPem, keyPem: cert.keyPem, enableTls: true },
+      });
+      await apiJson(`https://127.0.0.1:${gw.port}`, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { pwaTunnelEnabled: true },
+        rejectUnauthorized: false,
+      });
+
+      // Unauthenticated forged Host header must not poison observed origin
+      const spoofRes = await apiJson(`https://127.0.0.1:${gw.port}`, 'GET', '/', {
+        headers: { host: 'evil.example.test:9999' },
+        rejectUnauthorized: false,
+      });
+      assert.ok(spoofRes.status >= 200);
+
+      const coldBgSnap = await gw.hub.renderTopology(netId);
+      assert.equal(coldBgSnap?.pwaTunnel?.status, 'ready');
+      assert.equal(coldBgSnap?.pwaTunnel?.reason, 'ok');
+      assert.equal(coldBgSnap?.pwaTunnel?.publicPort, gw.port);
+      assert.equal(coldBgSnap?.pwaTunnel?.consoleHost, null);
+      assert.match(coldBgSnap?.members[0]?.pwaUrl ?? '', new RegExp(`^https://d-[a-f0-9]{16}\\.gw\\.example\\.test:${gw.port}$`));
+
+      // Authenticated HTTPS console call records trusted external console origin
+      const httpsTopo = await apiJson(`https://127.0.0.1:${gw.port}`, 'GET', `/api/v1/networks/${netId}/topology`, {
+        cookie: adminCookie,
+        headers: { host: `gw.example.test:${gw.port}` },
+        rejectUnauthorized: false,
+      });
+      assert.equal(httpsTopo.status, 200);
+      assert.equal(httpsTopo.json.data.pwaTunnel.status, 'ready');
+      assert.equal(httpsTopo.json.data.pwaTunnel.consoleHost, 'gw.example.test');
+      assert.equal(httpsTopo.json.data.pwaTunnel.publicPort, gw.port);
+
+      const warmBgSnap = await gw.hub.renderTopology(netId);
+      assert.equal(warmBgSnap?.pwaTunnel?.consoleHost, 'gw.example.test');
+      assert.equal(warmBgSnap?.members[0]?.pwaUrl, httpsTopo.json.data.members[0].pwaUrl);
+    } finally {
+      await gw.close();
+    }
+
+    // External TLS proxy mode propagates authenticated X-Forwarded-Proto=https to topology
+    const proxyDir = fs.mkdtempSync(path.join(TMP_ROOT, 'ext-proxy-observed-'));
+    const gwExt = await startGateway({
+      port: 0,
+      udpAltPort: 0,
+      dataDir: proxyDir,
+      certDir: path.join(proxyDir, 'certs'),
+      adminUser: 'admin@local',
+      adminPassword: 'StrongAdminPassword#2026',
+      allowSignup: false,
+      maxNetworksPerUser: 5,
+      defaultMaxPeers: 8,
+      relayRateKbps: 10240,
+      trustedProxies: ['127.0.0.1'],
+      pwaBaseDomain: 'proxy.example.test',
+    });
+    try {
+      const login = await apiJson(gwExt.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'admin@local', password: 'StrongAdminPassword#2026' },
+      });
+      const netRes = await apiJson(gwExt.base, 'POST', '/api/v1/networks', {
+        cookie: login.cookie,
+        body: { name: 'Proxy Net', admissionMode: 'both', maxPeers: 8 },
+      });
+      const netId = netRes.json.data.id;
+      const beforeTopo = await apiJson(gwExt.base, 'GET', `/api/v1/networks/${netId}/topology`, {
+        cookie: login.cookie,
+      });
+      assert.equal(beforeTopo.json.data.pwaTunnel.reason, 'http_public_url');
+
+      const proxiedTopo = await apiJson(gwExt.base, 'GET', `/api/v1/networks/${netId}/topology`, {
+        cookie: login.cookie,
+        headers: {
+          host: 'console.proxy.example.test',
+          'x-forwarded-proto': 'https',
+        },
+      });
+      assert.equal(proxiedTopo.status, 200);
+      assert.equal(proxiedTopo.json.data.pwaTunnel.status, 'ready');
+      assert.equal(proxiedTopo.json.data.pwaTunnel.consoleHost, 'console.proxy.example.test');
+
+      const bgAfterProxy = await gwExt.hub.renderTopology(netId);
+      assert.equal(bgAfterProxy?.pwaTunnel?.status, 'ready');
+      assert.equal(bgAfterProxy?.pwaTunnel?.consoleHost, 'console.proxy.example.test');
+
+      const unknownSubRes = await apiJson(gwExt.base, 'GET', '/', {
+        headers: {
+          host: 'unknown.proxy.example.test',
+          'x-forwarded-proto': 'https',
+        },
+      });
+      assert.equal(unknownSubRes.status, 404);
+      assert.ok(unknownSubRes.text.includes('Device Not Found'));
+    } finally {
+      await gwExt.close();
+    }
+  });
+
+  test('Finding #3: qrMatrix/qrPngDataUrl support versions 9-13 (up to 425 bytes) and return null at 426', () => {
+    assert.ok(LOCALES.zh['devices.pwaQrTooLongHint'] && LOCALES.en['devices.pwaQrTooLongHint']);
+    const expectedSizes = [
+      [195, 53],
+      [230, 53],
+      [250, 57],
+      [300, 61],
+      [346, 65],
+      [425, 69],
+    ];
+    for (const [len, modules] of expectedSizes) {
+      const prefix = 'https://sub.example.test/lan-gate/hosted/redeem?grant=';
+      const payload = `${prefix}${'a'.repeat(len - prefix.length)}`;
+      assert.equal(payload.length, len);
+      const matrix = qrMatrix(payload);
+      assert.ok(matrix !== null, `expected matrix for ${len} bytes`);
+      assert.equal(matrix.length, modules);
+      const pngUrl = qrPngDataUrl(payload, { scale: 6, margin: 3 });
+      assert.ok(typeof pngUrl === 'string' && pngUrl.startsWith('data:image/png;base64,'));
+    }
+    assert.equal(qrMatrix('x'.repeat(426)), null);
+    assert.equal(qrPngDataUrl('x'.repeat(426), { scale: 6, margin: 3 }), null);
+  });
+
+  test('Finding #1: DeviceDetail keys PwaMobileCard by network/device/URL and stale mint resolves cleanly without overwriting B', async () => {
+    const gatewayRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+    const localReq = createRequire(path.join(gatewayRoot, 'package.json'));
+    const cache = new Map();
+
+    // Minimal deterministic React hook runtime to drive PwaMobileCard async transitions cleanly
+    let hookStates = [];
+    let hookIndex = 0;
+    let pendingEffects = [];
+    const mountedEffects = [];
+    let forceRender = () => {};
+
+    const createElement = (type, props, ...children) => ({
+      type,
+      props: { ...(props ?? {}), children: children.length <= 1 ? children[0] : children },
+      key: props?.key ?? null,
+    });
+    const fakeReact = {
+      createElement,
+      Fragment: ({ children }) => children,
+      useId: () => `id-${hookIndex++}`,
+      useRef: (init) => {
+        const idx = hookIndex++;
+        if (hookStates[idx] === undefined) hookStates[idx] = { current: init };
+        return hookStates[idx];
+      },
+      useState: (init) => {
+        const idx = hookIndex++;
+        if (hookStates[idx] === undefined) {
+          hookStates[idx] = typeof init === 'function' ? init() : init;
+        }
+        const set = (updater) => {
+          hookStates[idx] = typeof updater === 'function' ? updater(hookStates[idx]) : updater;
+          forceRender();
+        };
+        return [hookStates[idx], set];
+      },
+      useEffect: (fn, deps) => {
+        const idx = hookIndex++;
+        const prev = mountedEffects[idx];
+        const changed = prev === undefined || deps === undefined || !deps.every((d, i) => Object.is(d, prev.deps[i]));
+        if (changed) {
+          pendingEffects.push({ idx, fn, deps });
+        }
+      },
+    };
+
+    const loadTsx = (absPath) => {
+      if (cache.has(absPath)) return cache.get(absPath).exports;
+      const mod = new Module(absPath);
+      cache.set(absPath, mod);
+      mod.require = (id) => {
+        if (id === 'react') return fakeReact;
+        if (id === 'react/jsx-runtime') {
+          const jsx = (type, props, key) => ({ type, props: props ?? {}, key: key ?? null });
+          return { Fragment: fakeReact.Fragment, jsx, jsxs: jsx };
+        }
+        if (id.startsWith('.')) {
+          const resolved = path.resolve(path.dirname(absPath), id);
+          for (const ext of ['.tsx', '.ts', '.js']) {
+            if (fs.existsSync(resolved + ext)) return loadTsx(resolved + ext);
+          }
+        }
+        return localReq(id);
+      };
+      const source = fs.readFileSync(absPath, 'utf8');
+      const transpiled = ts.transpileModule(source, {
+        compilerOptions: {
+          module: ts.ModuleKind.CommonJS,
+          target: ts.ScriptTarget.ES2022,
+          jsx: ts.JsxEmit.ReactJSX,
+          esModuleInterop: true,
+        },
+        fileName: absPath,
+      }).outputText;
+      mod._compile(transpiled, absPath);
+      return mod.exports;
+    };
+
+    const { PwaMobileCard, buildPwaCardTargetKey } = loadTsx(
+      path.join(gatewayRoot, 'src/web/components/PwaMobileCard.tsx'),
+    );
+    const { DeviceDetail } = loadTsx(path.join(gatewayRoot, 'src/web/components/DeviceDetail.tsx'));
+
+    assert.notEqual(
+      buildPwaCardTargetKey({ networkId: 'n1', nodeId: 'a', pwaUrl: 'https://a.test' }),
+      buildPwaCardTargetKey({ networkId: 'n2', nodeId: 'a', pwaUrl: 'https://a.test' }),
+    );
+    assert.notEqual(
+      buildPwaCardTargetKey({ networkId: 'n1', nodeId: 'a', pwaUrl: 'https://a.test' }),
+      buildPwaCardTargetKey({ networkId: 'n1', nodeId: 'a', pwaUrl: 'https://a2.test' }),
+    );
+
+    const findNodes = (node, pred, acc = []) => {
+      if (node === null || node === undefined || typeof node !== 'object') return acc;
+      if (Array.isArray(node)) {
+        for (const item of node) findNodes(item, pred, acc);
+        return acc;
+      }
+      if (pred(node)) acc.push(node);
+      if (node.props?.children !== undefined) findNodes(node.props.children, pred, acc);
+      return acc;
+    };
+
+    // DeviceDetail binds network/device/URL composite key onto PwaMobileCard
+    hookStates = [];
+    hookIndex = 0;
+    const detailTree = DeviceDetail({
+      t: (k) => k,
+      topology: {
+        network: { id: 'net-1', name: 'N', admissionMode: 'both', maxPeers: 8 },
+        summary: { onlineDevices: 1, pendingCount: 0, totalLiveRelayKbps: 0 },
+        pending: [],
+        members: [],
+        links: [],
+        pwaTunnel: { status: 'ready', reason: 'ok', mode: 'gateway-tls', tlsMode: 'native', baseDomain: 'example.test', suggestedBaseDomain: null, consoleHost: null, publicPort: null, allowUserSubdomain: true, tutorialUrl: 'https://example.test' },
+      },
+      member: {
+        networkId: 'net-1',
+        nodeId: 'dev-a',
+        name: 'A',
+        note: null,
+        online: true,
+        status: 'authorized',
+        cumulativeRelayBytes: 0,
+        pluginVersion: '1.0.0',
+        natType: 'unknown',
+        pwaSubdomain: null,
+        pwaUrl: 'https://dev-a.example.test',
+      },
+      ui: { dialog: null, confirmTarget: null },
+      onUi: () => {},
+      busy: false,
+      onBack: () => {},
+      onSelectDevice: () => {},
+      onMemberAction: () => {},
+      onRemoveMember: () => {},
+    });
+    const cardEls = findNodes(detailTree, (n) => n.type === PwaMobileCard);
+    assert.equal(cardEls.length, 1);
+    assert.equal(cardEls[0].key, 'net-1:dev-a:https://dev-a.example.test');
+    assert.equal(cardEls[0].props.networkId, 'net-1');
+
+    // In-place prop transition in PwaMobileCard must discard in-flight mint result from A
+    hookStates = [];
+    hookIndex = 0;
+    pendingEffects = [];
+    mountedEffects.length = 0;
+    globalThis.window ??= { setTimeout, clearTimeout };
+
+    let resolveMintA;
+    let currentProps = null;
+    let lastTree = null;
+    const renderCard = (nextProps) => {
+      currentProps = nextProps;
+      hookIndex = 0;
+      pendingEffects = [];
+      lastTree = PwaMobileCard(currentProps);
+      for (const eff of pendingEffects) {
+        mountedEffects[eff.idx]?.cleanup?.();
+        const cleanup = eff.fn();
+        mountedEffects[eff.idx] = { deps: eff.deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined };
+      }
+      return lastTree;
+    };
+    forceRender = () => {
+      if (currentProps !== null) {
+        hookIndex = 0;
+        pendingEffects = [];
+        lastTree = PwaMobileCard(currentProps);
+      }
+    };
+
+    const devA = {
+      networkId: 'net-1',
+      nodeId: 'dev-a',
+      name: 'A',
+      note: null,
+      online: true,
+      status: 'authorized',
+      cumulativeRelayBytes: 0,
+      pluginVersion: '1.0.0',
+      natType: 'unknown',
+      pwaSubdomain: null,
+      pwaUrl: 'https://dev-a.example.test',
+    };
+    const devB = { ...devA, nodeId: 'dev-b', name: 'B', pwaUrl: 'https://dev-b.example.test' };
+    const baseProps = {
+      t: (k) => k,
+      networkId: 'net-1',
+      pwaTunnel: { status: 'ready', reason: 'ok', mode: 'gateway-tls', tlsMode: 'native', baseDomain: 'example.test', suggestedBaseDomain: null, consoleHost: null, publicPort: null, allowUserSubdomain: true, tutorialUrl: 'https://example.test' },
+      member: devA,
+      onMintGrant: () => new Promise((r) => { resolveMintA = r; }),
+    };
+
+    renderCard(baseProps);
+    const genBtns = findNodes(lastTree, (n) => n.type === 'button' && String(n.props?.children).includes('pwaGenerateQr'));
+    assert.equal(genBtns.length, 1);
+    const pendingClick = genBtns[0].props.onClick();
+
+    renderCard({ ...baseProps, member: devB });
+    resolveMintA({
+      grantId: 'g1',
+      routeId: 'r1',
+      fqdn: 'd-r1.example.test',
+      publicUrl: 'https://dev-a.example.test',
+      token: 'tok-a',
+      loginUrl: 'https://dev-a.example.test/demo',
+      autoApprove: true,
+      expiresAt: '2026-12-11T12:10:00Z',
+    });
+    await pendingClick;
+
+    const displayedUrlsAfterSwitch = findNodes(lastTree, (n) => n.props?.className === 'mono pwa-mobile-url');
+    assert.equal(displayedUrlsAfterSwitch.length, 0);
+
+    // Same device receiving >425-byte link shows explicit copy fallback notice instead of broken QR
+    const tooLongUrl = `https://sub.example.test/lan-gate/hosted/redeem?grant=${'z'.repeat(400)}`;
+    let resolveLong;
+    renderCard({
+      ...baseProps,
+      member: devB,
+      onMintGrant: () => new Promise((r) => { resolveLong = r; }),
+    });
+    const genLongBtn = findNodes(lastTree, (n) => n.type === 'button' && String(n.props?.children).includes('pwaGenerateQr'))[0];
+    const pLong = genLongBtn.props.onClick();
+    resolveLong({
+      grantId: 'g2',
+      routeId: 'r2',
+      fqdn: 'dev-b.example.test',
+      publicUrl: 'https://dev-b.example.test',
+      token: 'z'.repeat(400),
+      loginUrl: tooLongUrl,
+      autoApprove: true,
+      expiresAt: '2026-12-11T12:10:00Z',
+    });
+    await pLong;
+
+    assert.equal(findNodes(lastTree, (n) => n.props?.className === 'pwa-mobile-qr-img').length, 0);
+    const fallbackHints = findNodes(
+      lastTree,
+      (n) => n.type === 'p' && String(n.props?.children).includes('devices.pwaQrTooLongHint'),
+    );
+    assert.equal(fallbackHints.length, 1);
   });
 });

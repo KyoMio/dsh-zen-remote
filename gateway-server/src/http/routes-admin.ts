@@ -530,6 +530,8 @@ async function handleGetRuntime(ctx: RouteContext): Promise<void> {
         tls: ctx.tls,
         configPublicUrl: ctx.config.publicUrl,
         req: ctx.req,
+        observedPublicUrl: ctx.pwaTunnel.getObservedConsoleUrl?.(),
+        fallbackPublicPort: ctx.pwaTunnel.getFallbackPublicPort?.(),
       })
     : undefined;
 

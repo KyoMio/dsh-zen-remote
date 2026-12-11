@@ -367,8 +367,10 @@ export function DeviceDetail(props: DeviceDetailProps) {
 
       {topology.pwaTunnel !== undefined && member.status === 'authorized' && (
         <PwaMobileCard
+          key={`${topology.network?.id ?? ''}:${member.nodeId}:${member.pwaUrl ?? ''}`}
           t={t}
           locale={locale}
+          networkId={topology.network?.id}
           pwaTunnel={topology.pwaTunnel}
           member={member}
           isAdmin={isAdmin}

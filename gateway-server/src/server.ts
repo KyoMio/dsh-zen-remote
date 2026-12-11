@@ -28,7 +28,13 @@ import type { GatewayUpdateBridge } from './update/update-manager.js';
 import { extractHostnameFromHeader } from './pwa-tunnel/domain.js';
 import { PwaGrantStore } from './pwa-tunnel/grants.js';
 import { WildcardProbeRegistry, type ProbeRequestFn } from './pwa-tunnel/probe.js';
-import { buildPwaTunnelRoutes, isLoopbackHostname, resolveIncomingPwaTarget, resolvePwaTunnelRequestState } from './pwa-tunnel/routes.js';
+import {
+  buildPwaTunnelRoutes,
+  extractTrustedConsoleOrigin,
+  isLoopbackHostname,
+  resolveIncomingPwaTarget,
+  resolvePwaTunnelRequestState,
+} from './pwa-tunnel/routes.js';
 import type { SelfHostedPwaTunnel } from './pwa-tunnel/tunnel-proxy.js';
 import { ApiError } from './http/auth.js';
 import { StoreError } from './store/types.js';
@@ -100,6 +106,9 @@ export interface GatewayApiServerOptions {
     grants?: PwaGrantStore;
     isPeerOnline?: (networkId: string, nodeId: string) => boolean;
     probeRequestFn?: ProbeRequestFn;
+    observeConsoleRequest?: (req: IncomingMessage) => void;
+    getObservedConsoleUrl?: () => string | null;
+    getFallbackPublicPort?: () => number | null;
   };
 }
 
@@ -234,6 +243,19 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
   const probeRegistry = hasPwaTunnel ? (options.pwaTunnel?.probeRegistry ?? new WildcardProbeRegistry()) : null;
   const grantStore = hasPwaTunnel ? (options.pwaTunnel?.grants ?? new PwaGrantStore()) : undefined;
   const pwaTunnel = hasPwaTunnel ? options.pwaTunnel?.tunnel : undefined;
+  let fallbackObservedUrl: string | null = null;
+  const fallbackPort =
+    options.runtimeMeta !== undefined &&
+    Number.isInteger(options.runtimeMeta.listenPort) &&
+    options.runtimeMeta.listenPort > 0
+      ? options.runtimeMeta.listenPort
+      : null;
+  const observeConsoleRequest = options.pwaTunnel?.observeConsoleRequest ?? ((req: IncomingMessage): void => {
+    const origin = extractTrustedConsoleOrigin(req);
+    if (origin !== null) fallbackObservedUrl = origin;
+  });
+  const getObservedConsoleUrl = options.pwaTunnel?.getObservedConsoleUrl ?? (() => fallbackObservedUrl);
+  const getFallbackPublicPort = options.pwaTunnel?.getFallbackPublicPort ?? (() => fallbackPort);
 
   const deps: DispatchDeps = {
     routes: [
@@ -262,11 +284,13 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
           grants: grantStore,
           isPeerOnline: options.pwaTunnel?.isPeerOnline,
           probeRequestFn: options.pwaTunnel?.probeRequestFn,
+          observeConsoleRequest,
+          getObservedConsoleUrl,
+          getFallbackPublicPort,
         },
       } : {}),
     },
   };
-  let lastConsoleUrl: string | null = null;
   const staticHost: StaticHost | null = options.staticRoot !== undefined ? createStaticHost(options.staticRoot) : null;
   const runDispatch = (req: IncomingMessage, res: ServerResponse): void => {
     dispatch(req, res, deps).catch(() => {
@@ -291,7 +315,8 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
       store: cachedStore,
       tls: options.tls,
       configPublicUrl: options.publicUrl,
-      lastConsoleUrl,
+      lastConsoleUrl: getObservedConsoleUrl(),
+      fallbackPublicPort: getFallbackPublicPort(),
     });
     const probeBase = state.baseDomain ?? ext.pwaBaseDomain ?? state.suggestedBaseDomain;
     if (probeRegistry !== null && probeRegistry.tryRespondProbe(req, res, hostname, probeBase)) {
@@ -316,10 +341,6 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
         });
         return true;
       }
-    }
-    const rawHost = Array.isArray(req.headers['host']) ? req.headers['host'][0] : req.headers['host'];
-    if (typeof rawHost === 'string' && rawHost.trim().length > 0) {
-      lastConsoleUrl = `${requestIsHttps(req) ? 'https' : 'http'}://${rawHost.trim()}`;
     }
     return false;
   };

@@ -35,6 +35,7 @@ export interface EvaluatePwaTunnelInput {
   pwaExternalProxyVerifiedBase: string | null;
   pwaExternalProxyVerifiedAt: string | null;
   effectivePublicUrl: string | null;
+  fallbackPublicPort?: number | null;
   transportIsHttps?: boolean;
   tlsEnabled: boolean;
   certSan: readonly string[];
@@ -295,8 +296,17 @@ export function evaluatePwaTunnelState(input: EvaluatePwaTunnelInput): PwaTunnel
   const tlsMode: PwaTunnelTlsMode = input.tlsEnabled ? 'native' : 'external';
   const configuredBase = normalizeBaseDomain(input.pwaBaseDomain);
   const detectedWildcardBases = extractWildcardBasesFromSan(input.certSan);
-  const { isHttps: parsedIsHttps, host: consoleHost, port: publicPort } = parseEffectivePublicUrl(input.effectivePublicUrl);
-  const isHttps = parsedIsHttps || (input.effectivePublicUrl === null && input.transportIsHttps === true);
+  const parsed = parseEffectivePublicUrl(input.effectivePublicUrl);
+  const consoleHost = parsed.host;
+  const validFallbackPort =
+    typeof input.fallbackPublicPort === 'number' &&
+    Number.isInteger(input.fallbackPublicPort) &&
+    input.fallbackPublicPort >= 1 &&
+    input.fallbackPublicPort <= 65535
+      ? input.fallbackPublicPort
+      : null;
+  const publicPort = parsed.port ?? (input.effectivePublicUrl === null && input.tlsEnabled ? validFallbackPort : null);
+  const isHttps = parsed.isHttps || (input.effectivePublicUrl === null && (input.tlsEnabled || input.transportIsHttps === true));
   const suggestedBaseDomain = pickSuggestedBaseDomain(tlsMode, detectedWildcardBases, consoleHost);
   const consoleCoveredByCert =
     tlsMode === 'native'

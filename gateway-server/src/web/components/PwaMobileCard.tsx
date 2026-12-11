@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 
 import { copyTextToClipboard } from '../clipboard';
 import { formatInviteExpiry } from '../format';
@@ -15,6 +15,7 @@ import { EditIcon } from './Icons';
 export interface PwaMobileCardProps {
   t: TranslateFn;
   locale?: Locale;
+  networkId?: string;
   pwaTunnel: TopologyPwaTunnelSummary;
   member: TopologyMemberRow;
   isAdmin?: boolean;
@@ -23,6 +24,21 @@ export interface PwaMobileCardProps {
   onEditSubdomain?: (nodeId: string, pwaSubdomain: string | null) => Promise<LocaleKey | null>;
   onMintGrant?: (nodeId: string, autoApprove: boolean) => Promise<DevicePwaGrantResult>;
   onOpenAdminGateway?: () => void;
+}
+
+/** Build an unambiguous identity key for the currently rendered device and PWA URL target. */
+export function buildPwaCardTargetKey(target: {
+  networkId?: string | null;
+  nodeId: string;
+  pwaUrl?: string | null;
+  pwaSubdomain?: string | null;
+}): string {
+  return JSON.stringify([
+    target.networkId ?? null,
+    target.nodeId,
+    target.pwaUrl ?? null,
+    target.pwaSubdomain ?? null,
+  ]);
 }
 
 function pwaNotReadyMessageKey(pwaTunnel: TopologyPwaTunnelSummary): LocaleKey {
@@ -45,6 +61,7 @@ export function PwaMobileCard(props: PwaMobileCardProps) {
   const {
     t,
     locale,
+    networkId,
     pwaTunnel,
     member,
     isAdmin = false,
@@ -56,6 +73,19 @@ export function PwaMobileCard(props: PwaMobileCardProps) {
   } = props;
 
   const effectiveLocale = locale ?? 'zh';
+  const activeTargetKey = buildPwaCardTargetKey({
+    networkId,
+    nodeId: member.nodeId,
+    pwaUrl: member.pwaUrl,
+    pwaSubdomain: member.pwaSubdomain,
+  });
+  const isMountedRef = useRef(true);
+  const activeTargetKeyRef = useRef(activeTargetKey);
+  activeTargetKeyRef.current = activeTargetKey;
+  const grantReqSeqRef = useRef(0);
+  const subdomainReqSeqRef = useRef(0);
+  const copiedTimerRef = useRef<number | null>(null);
+
   const [grant, setGrant] = useState<DevicePwaGrantResult | null>(null);
   const [autoApprove, setAutoApprove] = useState(true);
   const [busyGrant, setBusyGrant] = useState(false);
@@ -69,20 +99,48 @@ export function PwaMobileCard(props: PwaMobileCardProps) {
   const subdomainErrorId = useId();
 
   useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      grantReqSeqRef.current += 1;
+      subdomainReqSeqRef.current += 1;
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    grantReqSeqRef.current += 1;
+    subdomainReqSeqRef.current += 1;
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = null;
+    }
+    setBusyGrant(false);
+    setSubdomainBusy(false);
     setGrant(null);
     setGrantErrorKey(null);
     setCopiedLogin(false);
     setEditingSubdomain(false);
     setDraftSubdomain(member.pwaSubdomain ?? '');
     setSubdomainErrorKey(null);
-  }, [member.nodeId, member.pwaSubdomain, member.pwaUrl]);
+  }, [activeTargetKey, member.pwaSubdomain]);
 
   const submitSubdomain = async (nextSubdomain: string | null): Promise<void> => {
     if (onEditSubdomain === undefined || subdomainBusy) return;
+    const targetNodeId = member.nodeId;
+    const reqSeq = ++subdomainReqSeqRef.current;
+    const reqTargetKey = activeTargetKeyRef.current;
+    const isStale = (): boolean =>
+      !isMountedRef.current || subdomainReqSeqRef.current !== reqSeq || activeTargetKeyRef.current !== reqTargetKey;
+
     setSubdomainBusy(true);
     setSubdomainErrorKey(null);
     try {
-      const errKey = await onEditSubdomain(member.nodeId, nextSubdomain);
+      const errKey = await onEditSubdomain(targetNodeId, nextSubdomain);
+      if (isStale()) return;
       if (errKey !== null) {
         setSubdomainErrorKey(errKey);
         return;
@@ -90,40 +148,64 @@ export function PwaMobileCard(props: PwaMobileCardProps) {
       setEditingSubdomain(false);
       setGrant(null);
     } finally {
-      setSubdomainBusy(false);
+      if (!isStale()) {
+        setSubdomainBusy(false);
+      }
     }
   };
 
   const handleGenerateQr = async (): Promise<void> => {
     if (onMintGrant === undefined || busyGrant || busy || !member.online) return;
+    const targetNodeId = member.nodeId;
+    const reqSeq = ++grantReqSeqRef.current;
+    const reqTargetKey = activeTargetKeyRef.current;
+    const isStale = (): boolean =>
+      !isMountedRef.current || grantReqSeqRef.current !== reqSeq || activeTargetKeyRef.current !== reqTargetKey;
+
     setBusyGrant(true);
     setGrantErrorKey(null);
     setCopiedLogin(false);
     try {
-      const minted = await onMintGrant(member.nodeId, autoApprove);
+      const minted = await onMintGrant(targetNodeId, autoApprove);
+      if (isStale()) return;
       setGrant(minted);
     } catch (err) {
+      if (isStale()) return;
       if (err instanceof ConsoleApiError && err.code === 'PEER_OFFLINE') {
         setGrantErrorKey('devices.pwaDesktopOffline');
       } else {
         setGrantErrorKey('devices.pwaGrantError');
       }
     } finally {
-      setBusyGrant(false);
+      if (!isStale()) {
+        setBusyGrant(false);
+      }
     }
+  };
+
+  const scheduleCopiedReset = (): void => {
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+    }
+    copiedTimerRef.current = window.setTimeout(() => {
+      copiedTimerRef.current = null;
+      if (isMountedRef.current) {
+        setCopiedLogin(false);
+      }
+    }, 1800);
   };
 
   const handleCopyLogin = async (url: string): Promise<void> => {
     if (onCopyField !== undefined) {
       onCopyField(url, 'devices.pwaLoginLinkCopied');
       setCopiedLogin(true);
-      window.setTimeout(() => setCopiedLogin(false), 1800);
+      scheduleCopiedReset();
       return;
     }
     const ok = await copyTextToClipboard(url);
-    if (ok) {
+    if (ok && isMountedRef.current) {
       setCopiedLogin(true);
-      window.setTimeout(() => setCopiedLogin(false), 1800);
+      scheduleCopiedReset();
     }
   };
 
@@ -329,6 +411,11 @@ export function PwaMobileCard(props: PwaMobileCardProps) {
                       <p className="pwa-mobile-hint">
                         {grant.autoApprove ? t('devices.pwaGrantAutoHint') : t('devices.pwaGrantManualHint')}
                       </p>
+                      {qrImgUrl === null && (
+                        <p className="pwa-mobile-hint" role="status">
+                          {t('devices.pwaQrTooLongHint')}
+                        </p>
+                      )}
                     </>
                   )}
 
