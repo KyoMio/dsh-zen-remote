@@ -257,7 +257,7 @@ async function detectHostedOfflineReason() {
     })
     if (!res || !res.ok || typeof res.json !== 'function') return 'edge_outage'
     const payload = await res.json()
-    const raw = (payload && payload.data && payload.data.status) || (payload && payload.status) || ''
+    const raw = (payload && payload.data && (payload.data.state || payload.data.status)) || (payload && (payload.state || payload.status)) || ''
     if (raw === 'desktop_offline' || raw === 'not_found') return 'desktop_offline'
     if (raw === 'entitlement_paused') return 'entitlement_paused'
     return 'edge_outage'
