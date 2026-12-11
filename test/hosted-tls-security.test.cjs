@@ -178,6 +178,32 @@ test('hosted TLS/H2 loopback listener, 32-conn cap, HMAC preface, VAPID promotio
     assert.equal(reloadOk.status, 200)
     assert.equal(JSON.parse(reloadOk.body).certLoaded, true)
 
+    // 1b. Unauthenticated crawler surface: /robots.txt blocks indexing and unpaired HTML carries X-Robots-Tag.
+    const robotsGet = await hostedH2Request(hostedPort, hostedSecret, routeId, '198.51.100.6', fqdn, certInfo.certPem, {
+      ':method': 'GET',
+      ':path': '/robots.txt'
+    })
+    assert.equal(robotsGet.status, 200)
+    assert.match(String(robotsGet.headers['content-type'] || ''), /^text\/plain/i)
+    assert.equal(robotsGet.headers['x-robots-tag'], 'noindex, nofollow')
+    assert.equal(robotsGet.body, 'User-agent: *\nDisallow: /\n')
+    assert.equal(seenUpstream.length, 0)
+
+    const robotsHead = await hostedH2Request(hostedPort, hostedSecret, routeId, '198.51.100.6', fqdn, certInfo.certPem, {
+      ':method': 'HEAD',
+      ':path': '/robots.txt'
+    })
+    assert.equal(robotsHead.status, 200)
+    assert.equal(robotsHead.headers['x-robots-tag'], 'noindex, nofollow')
+    assert.equal(robotsHead.body, '')
+
+    const unpairedHome = await hostedH2Request(hostedPort, hostedSecret, routeId, '198.51.100.6', fqdn, certInfo.certPem, {
+      ':method': 'GET',
+      ':path': '/'
+    })
+    assert.equal(unpairedHome.status, 401)
+    assert.equal(unpairedHome.headers['x-robots-tag'], 'noindex, nofollow')
+
     // 2. Invalid/missing HMAC preface closes socket before TLS.
     const badSock = await connectHostedRaw(hostedPort, 'ZRH1 wrong 1 1.2.3.4 ' + '0'.repeat(64) + '\n')
     assert.equal(await waitSocketClose(badSock), true)
