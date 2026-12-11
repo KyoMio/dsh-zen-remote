@@ -22,6 +22,7 @@ import type {
   AdminUpdateView,
   ConsoleClient,
   GatewayRuntimeStatus,
+  PwaTunnelDiagnosticView,
   SmtpSecurity,
   UiLocalState,
   UserGroup,
@@ -1401,6 +1402,324 @@ export function UpdateSettingsSection(props: {
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+function pwaStatusBadgeInfo(
+  diag: PwaTunnelDiagnosticView | null,
+  t: TranslateFn,
+): { label: string; badgeClass: string } {
+  if (diag === null) return { label: t('admin.pwaStatusDisabled'), badgeClass: 'badge muted' };
+  switch (diag.status) {
+    case 'ready':
+      return { label: t('admin.pwaStatusReady'), badgeClass: 'badge ok' };
+    case 'unconfigured_external':
+      return { label: t('admin.pwaStatusUnconfiguredExternal'), badgeClass: 'badge' };
+    case 'misconfigured':
+      return { label: t('admin.pwaStatusMisconfigured'), badgeClass: 'badge danger' };
+    case 'disabled':
+    default:
+      return { label: t('admin.pwaStatusDisabled'), badgeClass: 'badge muted' };
+  }
+}
+
+function pwaReasonHintKey(diag: PwaTunnelDiagnosticView | null): LocaleKey | null {
+  if (diag === null) return null;
+  switch (diag.reason) {
+    case 'external_domain_required':
+      return 'admin.pwaHintExternalGuide';
+    case 'http_public_url':
+      return 'admin.pwaHintHttpPublicUrl';
+    case 'cert_missing_wildcard':
+      return 'admin.pwaHintCertMissingWildcard';
+    case 'cert_wildcard_mismatch':
+      return 'admin.pwaHintCertMismatch';
+    default:
+      return null;
+  }
+}
+
+export function PwaTunnelSection(props: {
+  t: TranslateFn;
+  client: ConsoleClient;
+  settings: AdminSettingsData;
+  runtime: GatewayRuntimeStatus | null;
+  tls: AdminTlsView | null;
+  onSettingsChanged: AdminGatewaySettingsProps['onSettingsChanged'];
+  onRefreshRuntime: AdminGatewaySettingsProps['onRefreshRuntime'];
+}) {
+  const { t, client, settings, runtime, tls, onSettingsChanged, onRefreshRuntime } = props;
+  const diag = runtime?.pwaTunnel ?? null;
+
+  const [enabledDraft, setEnabledDraft] = useState(settings.pwaTunnelEnabled);
+  const [baseDomainDraft, setBaseDomainDraft] = useState(settings.pwaBaseDomain ?? '');
+  const [allowUserDraft, setAllowUserDraft] = useState(settings.pwaAllowUserSubdomain);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [saveErrorKey, setSaveErrorKey] = useState<LocaleKey | null>(null);
+
+  const [verifying, setVerifying] = useState(false);
+  const [verifyFeedback, setVerifyFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    setEnabledDraft(settings.pwaTunnelEnabled);
+    setBaseDomainDraft(settings.pwaBaseDomain ?? '');
+    setAllowUserDraft(settings.pwaAllowUserSubdomain);
+  }, [settings]);
+
+  const badge = pwaStatusBadgeInfo(diag, t);
+  const reasonHintKey = pwaReasonHintKey(diag);
+  const tlsMode = diag?.tlsMode ?? (tls?.enabled ? 'native' : 'external');
+  const isNativeTls = tlsMode === 'native';
+  const detectedWildcards = diag?.detectedWildcardBases ?? [];
+  const tutorialUrl =
+    diag?.tutorialUrl ??
+    (readLocale() === 'en' ? 'https://zen-remote.com/en/docs/gateway' : 'https://zen-remote.com/docs/gateway');
+  const trimmedDraft = baseDomainDraft.trim().toLowerCase().replace(/^\*\./, '');
+  const displayedBaseDomain = isNativeTls
+    ? (diag?.baseDomain ?? diag?.suggestedBaseDomain ?? '')
+    : baseDomainDraft;
+
+  const handleSave = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
+    event.preventDefault();
+    if (saving) return;
+    setSaving(true);
+    setSaved(false);
+    setSaveErrorKey(null);
+    try {
+      const updated = await client.updateAdminSettings({
+        pwaTunnelEnabled: enabledDraft,
+        ...(isNativeTls ? {} : { pwaBaseDomain: trimmedDraft === '' ? null : trimmedDraft }),
+        pwaAllowUserSubdomain: allowUserDraft,
+      });
+      onSettingsChanged(updated);
+      void onRefreshRuntime();
+      setSaved(true);
+    } catch (err) {
+      setSaveErrorKey(adminErrorToKey(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleVerify = async (): Promise<void> => {
+    if (verifying) return;
+    setVerifying(true);
+    setVerifyFeedback(null);
+    try {
+      const target = !isNativeTls && trimmedDraft !== '' ? trimmedDraft : undefined;
+      const result = await client.verifyAdminPwaTunnel(target);
+      if (result.verified) {
+        setVerifyFeedback({
+          ok: true,
+          text: t('admin.pwaVerifySuccess', { fqdn: result.fqdn }),
+        });
+        void onRefreshRuntime();
+      } else {
+        setVerifyFeedback({
+          ok: false,
+          text: t('admin.pwaVerifyFailed', {
+            code: result.code ?? 'HTTP_ERROR',
+            message: result.message ?? '',
+          }),
+        });
+      }
+    } catch (err) {
+      setVerifyFeedback({
+        ok: false,
+        text: t(adminErrorToKey(err)),
+      });
+    } finally {
+      setVerifying(false);
+    }
+  };
+
+  return (
+    <div>
+      <p className="section-title" style={{ margin: '0 0 6px' }}>
+        {t('admin.pwaSectionTitle')}
+      </p>
+      <p className="field-hint" style={{ margin: '0 0 12px' }}>
+        {t('admin.pwaSectionDesc')}{' '}
+        <a href={tutorialUrl} target="_blank" rel="noreferrer">
+          {t('admin.pwaTutorialLink')}
+        </a>
+      </p>
+
+      <div className="tls-status-card">
+        <div className="tls-status-head">
+          <span className="field-label">{t('admin.pwaStatusLabel')}</span>
+          <span className={badge.badgeClass}>{badge.label}</span>
+        </div>
+
+        <dl className="tls-meta-grid">
+          <div>
+            <dt>{t('admin.pwaTlsModeLabel')}</dt>
+            <dd>{tlsMode === 'native' ? t('admin.pwaTlsModeNative') : t('admin.pwaTlsModeExternal')}</dd>
+          </div>
+          {tlsMode === 'native' ? (
+            <div>
+              <dt>{t('admin.pwaDetectedWildcardsLabel')}</dt>
+              <dd className="mono">
+                {detectedWildcards.length > 0
+                  ? detectedWildcards.map((b) => `*.${b}`).join(', ')
+                  : t('admin.pwaDetectedWildcardsNone')}
+              </dd>
+            </div>
+          ) : (
+            <div>
+              <dt>{t('admin.pwaExternalVerifyButton')}</dt>
+              <dd>
+                {diag?.externalVerified ? (
+                  <span className="badge ok">{t('admin.pwaExternalVerifiedBadge')}</span>
+                ) : (
+                  <span className="badge muted">{t('admin.pwaExternalUnverifiedBadge')}</span>
+                )}
+                {diag?.externalVerified && diag.externalVerifiedAt && (
+                  <span className="field-hint" style={{ marginLeft: 8 }}>
+                    {t('admin.pwaExternalVerifiedAt', {
+                      time: new Intl.DateTimeFormat(
+                        document.documentElement.lang || (readLocale() === 'zh' ? 'zh-CN' : 'en-US'),
+                        { dateStyle: 'medium', timeStyle: 'short' },
+                      ).format(new Date(diag.externalVerifiedAt)),
+                    })}
+                  </span>
+                )}
+              </dd>
+            </div>
+          )}
+        </dl>
+
+        {reasonHintKey !== null && (
+          <p className={diag?.status === 'misconfigured' ? 'form-error' : 'field-hint'} style={{ marginTop: 10 }}>
+            {t(reasonHintKey)}
+          </p>
+        )}
+        {tlsMode === 'native' && diag !== null && diag.consoleCoveredByCert === false && (
+          <p className="field-hint" style={{ marginTop: 6 }}>
+            {t('admin.pwaHintConsoleNotCovered')}
+          </p>
+        )}
+      </div>
+
+      <form
+        style={{ marginTop: 14 }}
+        onSubmit={(e) => {
+          void handleSave(e);
+        }}
+      >
+        <div className="setting-form">
+          <div className="setting-row">
+            <div>
+              <span id="admin-pwa-enable-label">{t('admin.pwaEnableLabel')}</span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={enabledDraft}
+              aria-labelledby="admin-pwa-enable-label"
+              className={enabledDraft ? 'switch on' : 'switch'}
+              disabled={saving}
+              onClick={() => {
+                setEnabledDraft((prev) => !prev);
+                setSaved(false);
+              }}
+            >
+              <span className="switch-knob" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div className="field">
+            <label className="field-label" htmlFor="admin-pwa-base-domain">
+              {t('admin.pwaBaseDomainLabel')}
+            </label>
+            <div className="pwa-inline-row">
+              <input
+                id="admin-pwa-base-domain"
+                className="input mono"
+                type="text"
+                autoCapitalize="none"
+                autoCorrect="off"
+                disabled={isNativeTls}
+                readOnly={isNativeTls}
+                placeholder={isNativeTls ? t('admin.pwaBaseDomainPlaceholderNative') : t('admin.pwaBaseDomainPlaceholder')}
+                value={displayedBaseDomain}
+                onChange={(e) => {
+                  if (isNativeTls) return;
+                  setBaseDomainDraft(e.target.value);
+                  setSaved(false);
+                  setSaveErrorKey(null);
+                }}
+              />
+              {!isNativeTls && diag?.suggestedBaseDomain && diag.suggestedBaseDomain !== trimmedDraft && (
+                <button
+                  type="button"
+                  className="btn ghost"
+                  disabled={saving}
+                  onClick={() => {
+                    setBaseDomainDraft(diag.suggestedBaseDomain ?? '');
+                    setSaved(false);
+                  }}
+                >
+                  {t('admin.pwaSuggestedApply', { domain: diag.suggestedBaseDomain })}
+                </button>
+              )}
+            </div>
+            <p className="field-hint">
+              {isNativeTls ? t('admin.pwaBaseDomainHintNative') : t('admin.pwaBaseDomainHintExternal')}
+            </p>
+          </div>
+
+          <div className="setting-row">
+            <div>
+              <span id="admin-pwa-user-subdomain-label">{t('admin.pwaAllowUserSubdomainLabel')}</span>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={allowUserDraft}
+              aria-labelledby="admin-pwa-user-subdomain-label"
+              className={allowUserDraft ? 'switch on' : 'switch'}
+              disabled={saving}
+              onClick={() => {
+                setAllowUserDraft((prev) => !prev);
+                setSaved(false);
+              }}
+            >
+              <span className="switch-knob" aria-hidden="true" />
+            </button>
+          </div>
+
+          {saveErrorKey !== null && <p className="form-error">{t(saveErrorKey)}</p>}
+          {verifyFeedback !== null && (
+            <p className={verifyFeedback.ok ? 'form-status-ok' : 'form-error'} role="status">
+              {verifyFeedback.text}
+            </p>
+          )}
+
+          <div className="tls-actions-row">
+            {saved && saveErrorKey === null && (
+              <p className="form-status-ok" role="status">
+                {t('toast.saved')}
+              </p>
+            )}
+            <button
+              type="button"
+              className="btn"
+              disabled={verifying || (isNativeTls ? !diag?.baseDomain : trimmedDraft === '' && !diag?.baseDomain)}
+              onClick={() => {
+                void handleVerify();
+              }}
+            >
+              {verifying ? t('admin.pwaExternalVerifying') : t('admin.pwaExternalVerifyButton')}
+            </button>
+            <button type="submit" className="btn primary" disabled={saving}>
+              {t('common.save')}
+            </button>
+          </div>
+        </div>
+      </form>
     </div>
   );
 }

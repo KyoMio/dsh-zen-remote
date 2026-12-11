@@ -50,6 +50,7 @@ import { ChevronIcon, LockIcon, RefreshIcon, SettingsIcon } from './Icons';
 import { DeviceDetail } from './DeviceDetail';
 import type {
   AdmissionMode,
+  DevicePwaGrantResult,
   MemberAction,
   NetworkView as NetworkSummary,
   TopologySnapshot,
@@ -84,6 +85,7 @@ export interface NetworkViewProps {
   locale?: Locale;
   /** 已知最新插件版本（来自管理员运行态或 Releases）；缺省仅按同网络节点最高版本号比对 */
   latestPluginVersion?: string | null;
+  isAdmin?: boolean;
   onPatchNetwork: (patch: NetworkPatchInput) => Promise<boolean>;
   onDeleteNetwork: () => Promise<void>;
   onRotateInviteKey: () => Promise<void>;
@@ -91,6 +93,9 @@ export interface NetworkViewProps {
   onMemberAction: (nodeId: string, action: MemberAction) => void;
   onRenameMember?: (nodeId: string, name: string) => void;
   onEditNote?: (nodeId: string, note: string) => void;
+  onEditSubdomain?: (nodeId: string, pwaSubdomain: string | null) => Promise<LocaleKey | null>;
+  onMintPwaGrant?: (nodeId: string, autoApprove: boolean) => Promise<DevicePwaGrantResult>;
+  onOpenAdminGateway?: () => void;
   onRemoveMember: (nodeId: string) => void;
 }
 
@@ -492,7 +497,11 @@ export function NetworkView(props: NetworkViewProps) {
     onMemberAction,
     onRenameMember,
     onEditNote,
+    onEditSubdomain,
+    onMintPwaGrant,
+    onOpenAdminGateway,
     onRemoveMember,
+    isAdmin = false,
   } = props;
   // formatBytesQuota 的语言实参跟随真实界面语言（GC-10b：App 接线 locale prop），
   // 未传时回落本机读取——沿用 Modal.resolveCloseLabel 的同一 resolveLocale 先例
@@ -630,7 +639,13 @@ export function NetworkView(props: NetworkViewProps) {
         onMemberAction={onMemberAction}
         onRenameMember={onRenameMember}
         onEditNote={onEditNote}
+        onEditSubdomain={onEditSubdomain}
+        onMintPwaGrant={onMintPwaGrant}
+        onCopyField={onCopyField}
+        onOpenAdminGateway={onOpenAdminGateway}
         onRemoveMember={onRemoveMember}
+        isAdmin={isAdmin}
+        locale={effectiveLocale}
       />
     );
   }

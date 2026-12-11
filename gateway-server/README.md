@@ -2,7 +2,7 @@
 
 > [中文文档](README.zh-CN.md)
 
-The **standalone self-hosted gateway** for the `dsh-zen-remote` plugin: a self-hosted virtual-network relay server + Web management console. Deploy this only when you want to link multiple computers (or a team) into a self-hosted peer mesh; the plugin's built-in phone QR pairing and desktop-client host pairing work without this service.
+The **standalone self-hosted gateway** for the `dsh-zen-remote` plugin: a self-hosted virtual-network relay server + Web management console. Deploy this when you want to link multiple computers into a self-hosted peer mesh or give every joined peer a zero-config wildcard phone PWA login; standalone `host` / `client` single-machine pairing works without this service.
 
 It performs four core jobs:
 
@@ -48,7 +48,7 @@ docker run -d --name zr-gateway \
   kyomio/zen-remote-gateway:latest
 ```
 
-- `-e ZR_GATEWAY_PUBLIC_URL`: set this to the external URL peers and browsers will use to reach the gateway (for an external HTTPS reverse proxy on port `443`, use `https://zr.example.com`; for built-in single-port native TLS on `19393`, use `https://zr.example.com:19393`; you can also omit it for local LAN testing or hot-configure it later in the Web console).
+- `-e ZR_GATEWAY_PUBLIC_URL`: set this to the external URL peers and browsers will use to reach the gateway (for an external HTTPS reverse proxy on port `443`, use `https://zr.example.com`; for built-in single-port native TLS on `19393`, use `https://zr.example.com:19393`; you can also omit it for local LAN testing or hot-configure it later in the Web console). When set (or omitted with built-in TLS falling back to the active listener port), mobile PWA device URLs derive strictly from that configured origin plus the wildcard domain and never shift based on incoming client request headers — always set the external HTTPS URL when using a reverse proxy or port forwarding.
 - **Ports**: `19393/tcp` (Web console + WebSocket, supports built-in HTTPS/WSS), `19393/udp` (primary STUN port), and `19394/udp` (secondary STUN port). **Map TCP and UDP separately.** The primary UDP port handles reflexive address discovery; the secondary UDP port refines NAT classification (without the secondary port, classification falls back to unknown while direct hole-punching and relay fallback still work). Peers discover the advertised probe ports from the gateway's welcome message — keep config, port mappings, and firewall rules aligned when changing ports; TCP reverse proxies do not forward UDP.
 - **Data volume & certificate directory**: the container runs as non-root (`zr`, `uid=100:gid=101`) with `/data` and `/certs`. A named volume (`-v zr-gateway-data:/data`) is recommended (Docker initializes volume ownership automatically). When bind-mounting a host directory on Linux (`-v $(pwd)/data:/data`), run `mkdir -p ./data && sudo chown 100:101 ./data` first. Preserve `/data` across upgrades: it holds both the SQLite database and the auto-generated `master.key` (`0600`).
 - **Certificate mount permissions (`-v $(pwd)/certs:/certs`)**:
@@ -93,6 +93,7 @@ All optional; defaults apply when omitted. Invalid configuration values fail fas
 | `ZR_GATEWAY_PORT` | `19393` | Primary port (`1–65535`): TCP serves the Web console & `/peer/v1/ws` WebSocket; UDP on the same port is the primary STUN socket |
 | `ZR_GATEWAY_UDP_ALT_PORT` | primary + 1 (`19394`) | Secondary UDP port (`1–65535`) for NAT classification; set `0` to disable (lowers direct hole-punch success rate, not recommended) |
 | `ZR_GATEWAY_PUBLIC_URL` | *(empty)* | External public URL without a trailing slash (e.g. `https://zr.example.com` or `https://zr.example.com:19393`), used to build `zr-net://` invite links |
+| `ZR_GATEWAY_PWA_BASE_DOMAIN` | *(empty)* | Optional wildcard base domain for self-hosted mobile PWA tunnels (e.g. `zr.example.com` or `example.com`); seeds `pwa_base_domain` and enables the tunnel on first initialization |
 | `ZR_GATEWAY_DATA_DIR` | `./data` (`/data` in Docker) | Data directory storing SQLite DB and `0600` `master.key` |
 | `ZR_GATEWAY_CERT_DIR` | `./certs` (`/certs` in Docker) | TLS certificate directory (`fullchain.pem` / `privkey.pem` or other selectable PEM files) |
 | `ZR_GATEWAY_DATABASE_URL` | *(empty)* | PostgreSQL connection string; omit to use built-in SQLite (WAL mode) |
@@ -154,7 +155,15 @@ If you must share port `443` behind an external Nginx/Caddy proxy, keep built-in
    Configure `ZR_GATEWAY_TRUSTED_PROXIES` (e.g. `127.0.0.1`) so `/peer/v1/ws` per-IP pre-auth limits (`ZR_GATEWAY_MAX_PRE_AUTH_PER_IP`) isolate clients behind the trusted proxy; only a single proxy-overwritten `X-Real-IP` header from a listed proxy IP is accepted.
 2. **Disable proxy buffering on SSE**: live topology updates use `/api/v1/networks/<networkId>/events` (`text/event-stream`). In Nginx, add `proxy_buffering off;` on that location (Caddy streams SSE unbuffered by default).
 3. **Open UDP in the host firewall / cloud security group**: `19393/udp` and `19394/udp` must remain reachable directly (and mapped in Docker) regardless of whether TLS terminates on the gateway or an external proxy — TCP proxies cannot forward UDP STUN probes.
-4. **Set the public URL**: configure `ZR_GATEWAY_PUBLIC_URL` (or set it live under **Gateway Settings**) so generated `zr-net://` links carry the exact external origin and port.
+4. **Set the public URL**: configure `ZR_GATEWAY_PUBLIC_URL` (or set it live under **Gateway Settings**) so generated `zr-net://` links and mobile PWA device URLs always carry the exact external HTTPS origin and port, even when users or peers also connect from LAN endpoints on a different port.
+
+### 3. Wildcard Mobile PWA Tunnel (`d-<routeId>.<baseDomain>`)
+
+Configure **1 wildcard certificate** (recommended: covering both `zr.example.com` and `*.zr.example.com`, or reusing an existing `*.example.com`) so every joined peer automatically receives an HTTPS mobile PWA origin without running per-desktop tunnels:
+
+1. **Built-in TLS (auto-locked base domain)**: upload or mount the wildcard certificate under `/certs` (`ZR_GATEWAY_CERT_DIR`). The gateway extracts `*.<base>` from the active certificate automatically and locks the read-only base-domain input under **Gateway Admin → Gateway Settings → Mobile PWA wildcard tunnel** (replace the certificate to change it; see `https://zen-remote.com/en/docs/gateway`).
+2. **External wildcard reverse proxy**: point wildcard DNS (`*.zr.example.com`) and your Nginx / Caddy / OpenResty wildcard server block (`server_name zr.example.com *.zr.example.com;`) to `127.0.0.1:19393`, forwarding the original `Host`, `Upgrade`, `Connection`, and `X-Real-IP` headers, then enter the base domain and click **Verify wildcard HTTPS** in the console to test `https://zr-probe-<nonce>.<baseDomain>/api/v1/pwa-probe`.
+3. **Custom device subdomains & pre-authorized QR login**: each active device defaults to `https://d-<routeId>.<baseDomain>` (plus `:port` if non-443). From the standalone **Device Detail → Mobile access** card, owners or admins can assign a custom label (`<label>.<baseDomain>`), toggle **Auto-approve same-account login**, and mint a 5-minute single-use `?grant=` pre-authorized URL and QR code.
 
 ---
 
@@ -199,7 +208,7 @@ Admins access **Gateway Admin** from the top bar, organized into six functional 
 
 - **Users**: create accounts (with optional auto-generated 16-char password shown once), reset passwords (shown once and clears all old sessions), enable/disable/delete accounts, and manage group assignment & expiration.
 - **User Groups**: create/edit user groups and switch the default signup group (default and in-use groups cannot be deleted).
-- **Gateway Settings**: hot-edit the public URL (`publicUrl`, takes effect immediately on new invite links without restart; falls back to `ZR_GATEWAY_PUBLIC_URL`, then request headers), self-signup toggle, email verification toggle, default group, and session TTL (`1–90` days).
+- **Gateway Settings**: hot-edit the public URL (`publicUrl`, takes effect immediately on new invite links and mobile PWA URLs without restart; falls back to `ZR_GATEWAY_PUBLIC_URL` — for mobile PWA, reverse-proxy deployments must set an explicit HTTPS public URL, while built-in TLS falls back to the wildcard certificate domain and active listener port), self-signup toggle, email verification toggle, default group, and session TTL (`1–90` days).
 - **TLS & Certificates**: inspect active certificate domain, issuer, remaining validity, and SHA-256 fingerprint; hot-toggle single-port native TLS; select files from `ZR_GATEWAY_CERT_DIR` or reload from disk; or upload/paste `fullchain.pem` and `privkey.pem` directly.
 - **Email Service**: live SMTP configuration and test-email delivery (`TLS` / `STARTTLS` / plaintext; SMTP credentials are encrypted at rest with AES-256-GCM and never echoed back).
 - **API Keys**: generate, rotate, or revoke the administrator API key for programmatic management.

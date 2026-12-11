@@ -1,6 +1,14 @@
+import { type HostedPwaGuidance, type HostedPwaTunnelMode } from './guidance.js';
 export interface HostedAssignment {
     enabled: boolean;
-    reason?: string;
+    mode?: HostedPwaTunnelMode;
+    status?: string;
+    reason?: string | null;
+    tlsMode?: string | null;
+    baseDomain?: string | null;
+    suggestedBaseDomain?: string | null;
+    tutorialUrl?: string | null;
+    publicUrl?: string | null;
     routeId?: string;
     generation?: number;
     fqdn?: string;
@@ -42,11 +50,14 @@ export interface HostedPwaManagerOptions {
     getLocalGatewayPort: () => number | null;
     getHostedSecret: () => string;
     allowedGatewayOrigin?: string;
+    allowedModes?: readonly HostedPwaTunnelMode[];
     fetchImpl?: typeof fetch;
     now?: () => number;
     syncIntervalMs?: number;
     pollIntervalMs?: number;
     onAssignment?: (assignment: HostedAssignment) => void;
+    onGuidance?: (guidance: HostedPwaGuidance | null) => void;
+    locale?: () => 'zh' | 'en';
     onLog?: (line: string) => void;
 }
 export declare class HostedPwaManager {
@@ -56,6 +67,7 @@ export declare class HostedPwaManager {
     get assignment(): HostedAssignment | null;
     start(): void;
     stop(): void;
+    syncNow(): Promise<HostedAssignment | null>;
     syncOnce(): Promise<HostedAssignment | null>;
     redeemGrant(grant: string, routeIdOverride?: string): Promise<{
         ok: boolean;

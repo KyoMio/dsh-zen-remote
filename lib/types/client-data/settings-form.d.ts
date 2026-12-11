@@ -1,4 +1,6 @@
 import { type PluginBridgeStatusView } from './plugin-bridge.ts';
+import type { HostedPwaGuidance, HostedPwaTunnelMode } from '../hosted-pwa/guidance.ts';
+export type { HostedPwaGuidance, HostedPwaTunnelMode };
 export type ConfigSource = 'env' | 'row' | 'file' | 'default';
 export interface AdminDevice {
     id: string;
@@ -26,12 +28,15 @@ export interface HostedPendingApproval {
 }
 export interface GatewayHostedStatus {
     enabled: boolean;
+    mode?: HostedPwaTunnelMode;
     port?: number | null;
     maxConns?: number;
     activeConns?: number;
     certLoaded?: boolean;
+    ready?: boolean;
     routeId?: string | null;
     fqdn?: string | null;
+    publicUrl?: string | null;
     autoApproveSameAccount?: boolean;
     pendingApprovals?: HostedPendingApproval[];
 }
@@ -56,6 +61,7 @@ export interface AdminStatusBody {
     viaGateway?: boolean;
     dshVersion?: string;
     remoteEnvironmentsSupported?: boolean;
+    hostedGuidance?: HostedPwaGuidance | null;
 }
 export declare const ADMIN_STATUS_ROUTE = "/_dsh/zen-remote/admin/status";
 export declare const ADMIN_PAIR_ROUTE = "/_dsh/zen-remote/admin/pair";
@@ -665,4 +671,18 @@ export declare function shouldShowLegacyGatewayModal(view: PeerStatusView | unde
     sessionDismissed: boolean;
     permanentDismissed: boolean;
 }): boolean;
+export type HostedPwaGuidanceReasonKey = 'wizard.peer.pwaGuideExternalUnconfigured' | 'wizard.peer.pwaGuideCertMissingWildcard' | 'wizard.peer.pwaGuideCertWildcardMismatch' | 'wizard.peer.pwaGuideHttpPublicUrl' | 'wizard.peer.pwaGuideDisabled';
+export interface HostedPwaPresentation {
+    readyUrl: string | null;
+    readyMode: HostedPwaTunnelMode | null;
+    guidanceReasonKey: HostedPwaGuidanceReasonKey | null;
+    guidance: HostedPwaGuidance | null;
+    tutorialUrl: string | null;
+    consoleUrl: string | null;
+}
+export declare function resolveHostedPwaPresentation(input: {
+    role: 'host' | 'peer' | 'client' | string | undefined;
+    hostedStatus: GatewayHostedStatus | null | undefined;
+    hostedGuidance: HostedPwaGuidance | null | undefined;
+}): HostedPwaPresentation;
 //# sourceMappingURL=settings-form.d.ts.map

@@ -4,6 +4,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 
 import { generatePassword, hashPassword } from '../master-key.js';
+import { deriveHostedRouteId } from '../pwa-tunnel/domain.js';
 import {
   ARCHIVE_RELAY_BATCHES, ARCHIVE_RELAY_LEASES, INSERT_RELAY_BATCH_DIRECTIONS, RELAY_LEDGER_SCHEMA, SELECT_RELAY_BATCH, UNLINK_RELAY_DIRECTIONS,
   balanceForLease, checkLeaseRequest, checkUsageBatch, outstandingAfterBatch, relayBatchDirectionValues,
@@ -55,6 +56,7 @@ import type {
   NatType,
   NetworkPatch,
   NetworkRecord,
+  PwaMemberLookup,
   RelayLease,
   RelayLeaseRequest,
   RelayLedgerTotals,
@@ -117,6 +119,7 @@ const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
     node_id TEXT NOT NULL,
     name TEXT,
     note TEXT,
+    pwa_subdomain TEXT,
     status TEXT NOT NULL CHECK (status IN ('pending','authorized','paused','mismatch','revoked')),
     public_key_hex TEXT NOT NULL,
     candidate_public_key_hex TEXT,
@@ -129,6 +132,8 @@ const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
     PRIMARY KEY (network_id, node_id)
   )`,
   "ALTER TABLE network_members ADD COLUMN IF NOT EXISTS device_role TEXT CHECK (device_role IN ('owner', 'member'))",
+  'ALTER TABLE network_members ADD COLUMN IF NOT EXISTS pwa_subdomain TEXT',
+  'CREATE UNIQUE INDEX IF NOT EXISTS idx_members_pwa_subdomain ON network_members(pwa_subdomain) WHERE pwa_subdomain IS NOT NULL',
   // GC-2：用户组 / 月度中转流量 / 邮箱 OTP
   `CREATE TABLE IF NOT EXISTS user_groups (
     id TEXT PRIMARY KEY,
@@ -278,6 +283,7 @@ function mapMemberRow(row: Row): MemberRecord {
     nodeId: str(row.node_id),
     name: optText(row.name),
     note: optText(row.note),
+    pwaSubdomain: optText(row.pwa_subdomain),
     status: decodeMemberStatus(str(row.status)),
     publicKeyHex: str(row.public_key_hex),
     deviceRole: row.device_role === 'owner' || row.device_role === 'member' ? row.device_role : null,
@@ -1437,20 +1443,86 @@ export class PgStore implements GatewayStore {
   }
 
   async updateMemberProfile(networkId: string, nodeId: string, patch: MemberProfilePatch): Promise<MemberRecord> {
-    return this.inTransaction(async (tx) => {
-      const found = await tx('SELECT * FROM network_members WHERE network_id = $1 AND node_id = $2', [networkId, nodeId]);
-      if (found.rows.length === 0) {
-        throw new StoreError('member-not-found', `member ${nodeId} does not exist in network ${networkId}`);
+    try {
+      return await this.inTransaction(async (tx) => {
+        const found = await tx('SELECT * FROM network_members WHERE network_id = $1 AND node_id = $2', [networkId, nodeId]);
+        if (found.rows.length === 0) {
+          throw new StoreError('member-not-found', `member ${nodeId} does not exist in network ${networkId}`);
+        }
+        const row = found.rows[0] as Row;
+        const nextName = 'name' in patch ? (patch.name ?? null) : (typeof row.name === 'string' ? row.name : null);
+        const nextNote = 'note' in patch ? (patch.note ?? null) : (typeof row.note === 'string' ? row.note : null);
+        const nextPwaSubdomain = 'pwaSubdomain' in patch ? (patch.pwaSubdomain ?? null) : optText(row.pwa_subdomain);
+        if (nextPwaSubdomain !== null) {
+          const conflict = await tx(
+            'SELECT network_id, node_id FROM network_members WHERE pwa_subdomain = $1 AND NOT (network_id = $2 AND node_id = $3) LIMIT 1',
+            [nextPwaSubdomain, networkId, nodeId],
+          );
+          if (conflict.rows.length > 0) {
+            throw new StoreError('duplicate-pwa-subdomain', `pwa subdomain ${nextPwaSubdomain} is already in use`);
+          }
+        }
+        const updated = await tx(
+          'UPDATE network_members SET name = $3, note = $4, pwa_subdomain = $5 WHERE network_id = $1 AND node_id = $2 RETURNING *',
+          [networkId, nodeId, nextName, nextNote, nextPwaSubdomain],
+        );
+        return mapMemberRow(updated.rows[0] as Row);
+      });
+    } catch (error) {
+      if (isPgUniqueViolation(error)) {
+        throw new StoreError('duplicate-pwa-subdomain', 'pwa subdomain is already in use');
       }
-      const row = found.rows[0] as Row;
-      const nextName = 'name' in patch ? (patch.name ?? null) : (typeof row.name === 'string' ? row.name : null);
-      const nextNote = 'note' in patch ? (patch.note ?? null) : (typeof row.note === 'string' ? row.note : null);
-      const updated = await tx(
-        'UPDATE network_members SET name = $3, note = $4 WHERE network_id = $1 AND node_id = $2 RETURNING *',
-        [networkId, nodeId, nextName, nextNote],
-      );
-      return mapMemberRow(updated.rows[0] as Row);
-    });
+      throw error;
+    }
+  }
+
+  private mapPwaLookup(row: Row): PwaMemberLookup {
+    return {
+      networkId: str(row.network_id),
+      nodeId: str(row.node_id),
+      status: decodeMemberStatus(str(row.status)),
+      name: optText(row.name),
+      pwaSubdomain: optText(row.pwa_subdomain),
+    };
+  }
+
+  private findPwaLookupByRouteId(rows: Row[], targetRouteId: string): PwaMemberLookup | null {
+    for (const raw of rows) {
+      const row = raw as Row;
+      if (deriveHostedRouteId(str(row.network_id), str(row.node_id)) === targetRouteId) {
+        return this.mapPwaLookup(row);
+      }
+    }
+    return null;
+  }
+
+  async findMemberByPwaLabel(label: string): Promise<PwaMemberLookup | null> {
+    const normalized = label.trim().toLowerCase();
+    if (normalized.length === 0) return null;
+    const direct = await this.query(
+      "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE pwa_subdomain = $1 AND status <> 'revoked' LIMIT 1",
+      [normalized],
+    );
+    if (direct.rows.length > 0) {
+      return this.mapPwaLookup(direct.rows[0] as Row);
+    }
+    const autoMatch = /^d-([a-f0-9]{16})$/.exec(normalized);
+    if (autoMatch === null) return null;
+    const candidates = await this.query(
+      "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE status <> 'revoked' AND pwa_subdomain IS NULL",
+      [],
+    );
+    return this.findPwaLookupByRouteId(candidates.rows as Row[], autoMatch[1] as string);
+  }
+
+  async findMemberByHostedRouteId(routeId: string): Promise<PwaMemberLookup | null> {
+    const normalized = routeId.trim().toLowerCase();
+    if (!/^[a-f0-9]{16}$/.test(normalized)) return null;
+    const { rows } = await this.query(
+      "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE status <> 'revoked'",
+      [],
+    );
+    return this.findPwaLookupByRouteId(rows as Row[], normalized);
   }
 
   async removeMember(networkId: string, nodeId: string): Promise<void> {

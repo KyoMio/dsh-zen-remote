@@ -67,6 +67,8 @@ import type { RelayPool, RelayPoolEntryView } from '../relay-pool.js'
 import { WsClient } from './ws-client.js'
 import { PeerEdgeRelay } from './edge-relay.js'
 import type { RelayEdgeProbe } from './edge-relay.js'
+import { parseHostedPwaGuidance, type HostedPwaGuidance } from '../hosted-pwa/guidance.js'
+import { isHostedFrameBuffer } from '../hosted-pwa/protocol.js'
 
 export type PeerGatewayState =
   | 'unconfigured'
@@ -165,6 +167,8 @@ export interface PeerEngineOptions {
   edgeRelayOrigin?: string | null
   onHostedFrame?: (bytes: Buffer) => void
   onHostedReceiveReady?: (edge: { origin: string; generation: number }) => void
+  onHostedGuidance?: (guidance: HostedPwaGuidance | null) => void
+  onHostedUpdated?: () => void
   onLeave?: () => void
 }
 
@@ -909,9 +913,15 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     client.on('message', (data, isBinary) => {
       if (ws !== client || authTimedOut) return
       if (isBinary) {
+        if (gatewayState !== 'authorized') return
+        const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer)
+        if (isHostedFrameBuffer(buf)) {
+          options.onHostedFrame?.(buf)
+          return
+        }
         // 二进制帧只属于已入网连接；网关对挂起连接本来就不路由，这里再
         // 过一遍 TOFU 闸：非 eligible 成员的帧一律不进 mux。
-        if (gatewayState !== 'authorized' || mux === null) return
+        if (mux === null) return
         receiveRelayFrame(data)
         return
       }
@@ -1125,7 +1135,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         }
         armPathReport()
         schedulePathReport()
+        options.onHostedGuidance?.(parseHostedPwaGuidance(message['hostedPwa']))
       } else {
+        options.onHostedGuidance?.(null)
         selfContinuityId = null
         for (const existingId of [...members.keys()]) memberGone(existingId)
         if (status === 'pending') {
@@ -1142,6 +1154,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
           gatewayState = 'paused'
         }
       }
+      return
+    }
+    if (type === 'hosted-pwa-updated' && gatewayState === 'authorized') {
+      options.onHostedUpdated?.()
       return
     }
     if (edgeRelayEnabled && gatewayState === 'authorized' && edgeRelay.handle(message)) return
@@ -2277,7 +2293,18 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     },
 
     sendHostedFrame(bytes: Uint8Array): boolean {
-      return edgeRelay.sendHostedFrame(bytes)
+      if (edgeRelayEnabled && edgeRelay.relayId !== null) {
+        return edgeRelay.sendHostedFrame(bytes)
+      }
+      if (ws !== null && ws.state === 'open' && gatewayState === 'authorized') {
+        try {
+          ws.send(bytes)
+          return true
+        } catch {
+          return false
+        }
+      }
+      return false
     },
 
     hostedContext() {

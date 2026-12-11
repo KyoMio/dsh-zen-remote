@@ -424,15 +424,15 @@ The open body caps at 1 MiB (413 past it); each device holds at most 8 concurren
 
 ## Peer nodes & virtual networking
 
-`role: peer` is the third role: the machine keeps every serving half of a `host` (phone/browser QR access, lock-screen push, session sharing stay mounted) while joining a virtual network organized by a self-hosted relay gateway (`gateway-server/`, deployment in [`gateway-server/README.md`](../gateway-server/README.md)). Member machines discover each other automatically in both directions and mount each other's **remote-enabled** sessions into their sidebars — no public IP, no per-machine pairing codes, one invite link per machine.
+`role: peer` joins a virtual network organized by the hosted console or a self-hosted relay gateway (`gateway-server/`, deployment in [`gateway-server/README.md`](../gateway-server/README.md)): peers exchange shared sessions via direct/encrypted-relay links while mobile PWA access and lock-screen push route through the connected gateway (the plugin UI hides standalone `host` listener and local pairing forms); switch back to standalone `host` (`:3088`) only when operating without any external gateway. Member machines discover each other automatically in both directions and mount each other's **remote-enabled** sessions into their sidebars — no public IP, no per-machine pairing codes, one invite link or OAuth grant per machine.
 
 ### The three roles compared
 
 | Role | `servesRole` (serving halves mounted: gateway / relay / push) | `connectsRole` (dial-out halves mounted: relay client / pool) | In one line |
 | --- | --- | --- | --- |
-| `host` (default) | ✅ | ❌ | This machine is a server: phones and desktop clients connect in |
+| `host` (default) | ✅ | ❌ | Standalone zero-gateway server: phones and desktop clients connect in (`:3088`) |
 | `client` | ❌ | ✅ | This machine is a sub-client: connects to others, serves nobody |
-| `peer` | ✅ | ✅ | This machine is both a server and a network member: keeps phone QR access and push, joins the virtual network |
+| `peer` | ✅ | ✅ | Peer node in a virtual network: gateway-backed mobile PWA & push plus bidirectional mesh (uses server share allowlist; UI hides standalone `host` forms) |
 
 Role resolution discipline: `resolveRole` accepts only the exact strings `client` / `peer` — anything else degrades to `host`, so a typo cannot amputate half the plugin. `role: peer` and `maxServers` (`LAN_GATE_MAX_SERVERS`, 1–64, default 8) are tunable in the advanced settings table; in peer mode the network-reported `maxPeersFromGateway` includes this machine, so the remote mount limit is that value minus one. An explicit local `maxServers` further limits it without being overwritten. When a member leaves or is ignored locally, eligible waiting peers fill the available slots. Lowering the local mount limit does not forcibly disconnect existing mounts; an administrator revoking admission still removes that peer immediately.
 
@@ -467,6 +467,15 @@ Ordinary known-length peer uploads and all `RelayClient` request paths (in addit
 - By default, `peer join` waits for readiness and exits nonzero on timeout while reporting the last state. Successful `--no-wait` means submitted only; JSON distinguishes `submitted` from `ready`. Ctrl-C during the wait returns 130 without withdrawing an already submitted join request.
 - Pausing retains the membership record and stops business connections. Updated nodes retain a restricted control connection and can resume without rejoining. Changed identities still require separate trust decisions at the gateway and affected nodes.
 - The network limit includes this machine. `authorized / paused / mismatch` occupy seats; pending and revoked members do not. Shrinking preserves existing mounts, reports `N > M` honestly and blocks additions; increasing the limit fills eligible slots again.
+
+### Self-hosted wildcard mobile PWA tunnel (`gateway-tls`)
+
+Self-hosted `gateway-server` supports serving an isolated HTTPS mobile PWA origin for every joined `peer` device using **1 wildcard certificate** (recommended: covering `zr.example.com` and `*.zr.example.com`, or reusing an existing `*.example.com` cert), eliminating per-desktop Cloudflare Tunnel or local reverse-proxy setup:
+
+- **Device origins & pre-authorized grants**: each authorized peer receives `https://d-<routeId>.<baseDomain>` (appending `:port` when non-443). From the standalone **Device Detail → Mobile access (`PwaMobileCard`)** section, owners or administrators can assign a custom single-label subdomain (e.g. `studio.<baseDomain>`) or mint 5-minute single-use `?grant=` login links and QR codes.
+- **Certificate lock & reverse-proxy verification**: when built-in single-port TLS is active, the gateway derives `*.<base>` directly from `/certs` and **locks `pwaBaseDomain` read-only** (`PWA_BASE_DOMAIN_TLS_LOCKED`; replace the certificate to change it). External Nginx / Caddy / OpenResty proxies pair explicit `pwaBaseDomain` configuration with an active wildcard HTTPS probe (`https://zr-probe-<nonce>.<baseDomain>/api/v1/pwa-probe`). Single-domain certificates still run PC-to-PC peer mesh normally without wildcard mobile origins.
+- **Synchronized plugin lifecycle & guidance**: peers receive `hostedPwa` state in `welcome` and `hosted-pwa-updated` events over `/peer/v1/ws`, surfaced via `hostedGuidance` on `/_dsh/zen-remote/admin/status` in both the Onboarding Wizard and Settings PWA sections (`peer` UI keeps standalone `host` listener and local pairing forms hidden). When `ready`, the plugin activates `lan-gate` dynamically and accepts HMAC-verified `ZRH1P` loopback streams for `gateway-tls` (preserving `isLocalDirect = false`, `403` admin/pairing route blocking, `Secure` `lg_device` cookies, and WebRTC STUN direct upgrade). When `unconfigured_external` or missing a wildcard certificate, the plugin displays the synced guidance banner with direct links to `https://zen-remote.com/en/docs/gateway` and the gateway console without conflating `peer` mode with standalone `host` ingress.
+- **Security boundary**: in `gateway-tls` mode, client HTTPS TLS terminates on your self-hosted gateway (or its front reverse proxy), while internal TLS labels stay out of end-user UI. The gateway strips `zr_gw_session` cookies and forged `x-zen-remote-*` headers, while desktop-side `lg_device` cookies and pairing approval stay enforced by local `lan-gate`.
 
 ### Gateway and node upgrade order
 

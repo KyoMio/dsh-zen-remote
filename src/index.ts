@@ -59,6 +59,7 @@ import { createPeerEngine } from './peer/engine.js'
 import type { PeerEngine } from './peer/engine.js'
 import { HostedDirectBridge, type HostedDirectSignalRequest, type HostedDirectSignalResponse } from './hosted-pwa/direct-bridge.js'
 import { HostedPwaManager, isOfficialGatewayOrigin } from './hosted-pwa/manager.js'
+import type { HostedPwaGuidance } from './hosted-pwa/guidance.js'
 import { HostedSpliceClient } from './hosted-pwa/splice-client.js'
 import { volatileUpdateTouchesServerName } from './relay-client.js'
 import type { RelayClient } from './relay-client.js'
@@ -81,7 +82,7 @@ import { ADAPTERS } from './adapters/index.js'
 // src/adapters/ touches the disk.
 import { betterSidebarSurfaceDigest, extractBetterSidebarSurface, surfaceLooksHealthy } from './adapters/dsh-better-sidebar/surface.js'
 import { createRelayHandler, loadServerId, RELAY_PREFIX, resolveDshVersion } from './relay-server.js'
-import { compareSemver, parseSemver } from './peer/version-sync.js'
+import { compareSemver, parseSemver, sanitizeConsoleOrigin } from './peer/version-sync.js'
 import type { RelayGateway, RelayHandler } from './relay-server.js'
 import { createBridgeRegistry, compareBridges } from './plugin-bridge.js'
 import { createWizardHandler, WIZARD_ROUTE_PREFIX } from './wizard/routes.js'
@@ -923,6 +924,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   let servingHostedDirectRevoke: ((deviceId?: string) => void) | undefined
   let servingHostedVapidSubject: (() => string | undefined) | undefined
   let servingWebServerPort: number | undefined
+  let currentHostedGuidance: HostedPwaGuidance | null = null
   let gatewayControl: { ensureStarted(opts?: { hosted?: boolean }): void; stop(): void; isRunning(): boolean } | undefined
   const hasExplicitLocalIngress = (values: { ingressMode: string; host: string; ingressPublicUrl: string }): boolean =>
     values.ingressMode !== 'off' || values.host !== '127.0.0.1' || values.ingressPublicUrl !== ''
@@ -1447,6 +1449,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       },
       getDshVersion: () => resolveDshVersion(),
       getRemoteEnvironmentsSupported: () => detectRemoteEnvironmentsSupported(resolveDshVersion(), reflectNow),
+      getHostedGuidance: () => currentHostedGuidance,
     })
     // The CLI IPC delegate's OWN handler instances (CLI-1): same options,
     // same managers, same verification session as the browser routes below
@@ -1941,7 +1944,50 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     let peerIdentityError: string | undefined
     let hostedSplice: HostedSpliceClient | undefined
     let hostedManager: HostedPwaManager | undefined
+    let selfHostedManager: HostedPwaManager | undefined
     let hostedDirectBridge: HostedDirectBridge | undefined
+    let peerRowDisposed = false
+    const syncPeerGatewayControl = (): void => {
+      if (peerRowDisposed || effective.values.role !== 'peer') return
+      const currentValues = resolveConfig(config, readFileConfig(), process.env).values
+      const curOrigin = peerEngine?.hostedContext?.().gatewayOrigin ?? readPeerNetwork(clientStateFile)?.gatewayHttpOrigin ?? null
+      const isOfficialNow = isOfficialGatewayOrigin(curOrigin, OFFICIAL_PAIRING_ORIGIN)
+      const selfHostedReadyNow = !isOfficialNow && currentHostedGuidance?.status === 'ready'
+      if (isOfficialNow || selfHostedReadyNow || hasExplicitLocalIngress(currentValues)) {
+        gatewayControl?.ensureStarted({ hosted: isOfficialNow || selfHostedReadyNow })
+      } else {
+        gatewayControl?.stop()
+      }
+    }
+    const activeHostedManager = (): HostedPwaManager | undefined => {
+      const curOrigin = peerEngine?.hostedContext?.().gatewayOrigin ?? readPeerNetwork(clientStateFile)?.gatewayHttpOrigin ?? null
+      return isOfficialGatewayOrigin(curOrigin, OFFICIAL_PAIRING_ORIGIN) ? hostedManager : selfHostedManager
+    }
+    const applySelfHostedGuidance = (guidance: HostedPwaGuidance | null): void => {
+      if (peerRowDisposed) return
+      const curOrigin = peerEngine?.hostedContext?.().gatewayOrigin ?? readPeerNetwork(clientStateFile)?.gatewayHttpOrigin ?? null
+      if (curOrigin === null || isOfficialGatewayOrigin(curOrigin, OFFICIAL_PAIRING_ORIGIN)) {
+        currentHostedGuidance = null
+        return
+      }
+      const wasReady = currentHostedGuidance?.status === 'ready'
+      currentHostedGuidance = guidance === null
+        ? null
+        : {
+            ...guidance,
+            gatewayConsoleUrl: sanitizeConsoleOrigin(curOrigin),
+          }
+      const nextReady = guidance !== null && guidance.status === 'ready'
+      if (nextReady) {
+        if (!wasReady) hostedSplice?.reset()
+        syncPeerGatewayControl()
+        selfHostedManager?.start()
+        return
+      }
+      selfHostedManager?.stop()
+      if (wasReady) hostedSplice?.reset()
+      syncPeerGatewayControl()
+    }
     const peerEngine: PeerEngine | undefined = effective.values.role === 'peer'
       ? (() => {
           try {
@@ -1972,12 +2018,26 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             hostedManager?.start()
             void hostedManager?.syncOnce().catch(() => {})
           },
-          onLeave: () => {
-            hostedManager?.stop()
-            hostedSplice?.reset()
-            if (!hasExplicitLocalIngress(resolveConfig(config, readFileConfig(), process.env).values)) {
-              gatewayControl?.stop()
+          onHostedGuidance: (guidance) => {
+            if (peerRowDisposed) return
+            applySelfHostedGuidance(guidance)
+            if (guidance !== null && guidance.status === 'ready' && currentHostedGuidance !== null) {
+              void selfHostedManager?.syncNow().catch(() => {})
             }
+          },
+          onHostedUpdated: () => {
+            if (peerRowDisposed) return
+            const mgr = activeHostedManager()
+            const curOrigin = engine.hostedContext?.().gatewayOrigin ?? null
+            if (curOrigin === null || mgr === undefined) return
+            void mgr.syncNow().catch(() => {})
+          },
+          onLeave: () => {
+            currentHostedGuidance = null
+            hostedManager?.stop()
+            selfHostedManager?.stop()
+            hostedSplice?.reset()
+            syncPeerGatewayControl()
           },
           log: (line) => { ring.push('info', 'peer: %s', line) },
           debug: (line) => { ring.push('debug', 'peer: %s', line) },
@@ -1995,20 +2055,34 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
               getLocalGatewayPort: () => servingHostedGatewayPort?.() ?? null,
               getHostedSecret: () => servingHostedSecret ?? '',
               allowedGatewayOrigin: OFFICIAL_PAIRING_ORIGIN,
+              locale: resolveActiveLang,
               onLog: (line) => { ring.push('warn', 'hosted-manager: %s', line) },
+            })
+            selfHostedManager = new HostedPwaManager({
+              dshHome: home,
+              identity: peerIdentity,
+              getContext: () => engine.hostedContext?.() ?? { gatewayOrigin: null, networkId: null, relayId: null, generation: undefined },
+              getLocalGatewayPort: () => servingHostedGatewayPort?.() ?? null,
+              getHostedSecret: () => servingHostedSecret ?? '',
+              allowedModes: ['gateway-tls'],
+              locale: resolveActiveLang,
+              onGuidance: (guidance) => {
+                applySelfHostedGuidance(guidance)
+              },
+              onLog: (line) => { ring.push('warn', 'self-hosted-manager: %s', line) },
             })
             hostedDirectBridge = new HostedDirectBridge({
               getTargetPort: () => servingWebServerPort ?? resolveConfig(config, readFileConfig(), process.env).values.targetPort ?? 3080,
-              getStunServers: () => hostedManager?.assignment?.stunServers ?? [],
+              getStunServers: () => activeHostedManager()?.assignment?.stunServers ?? [],
               onLog: (line) => { ring.push('warn', 'hosted-direct: %s', line) },
             })
-            servingHostedGrantRedeemer = (grant, routeId) => hostedManager!.redeemGrant(grant, routeId)
+            servingHostedGrantRedeemer = (grant, routeId) => activeHostedManager()!.redeemGrant(grant, routeId)
             servingHostedDirectSignal = (body) => hostedDirectBridge!.handleSignal(body)
             servingHostedDirectRevoke = (deviceId) => {
               if (deviceId) hostedDirectBridge?.revokeDevice(deviceId)
               else hostedDirectBridge?.revokeAllDevices()
             }
-            servingHostedVapidSubject = () => hostedManager?.assignment?.vapidSubject
+            servingHostedVapidSubject = () => activeHostedManager()?.assignment?.vapidSubject
             return engine
           } catch (error) {
             peerIdentityError = 'state-file-unreadable'
@@ -2030,8 +2104,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // The peer engine (when present) dies in the same breath — its virtual
     // mounts, its WS link and its punch sockets all belong to this row.
     ctx.effect(() => () => {
+      peerRowDisposed = true
+      currentHostedGuidance = null
       hostedDirectBridge?.close()
       hostedManager?.stop()
+      selfHostedManager?.stop()
       hostedSplice?.reset()
       peerEngine?.stop()
       if (livePeerEngine === peerEngine) livePeerEngine = undefined
@@ -2069,15 +2146,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       try {
         const off = ctx.on('loader/volatile-update', (paths) => {
           peerEngine?.refreshMounts()
-          if (effective.values.role === 'peer') {
-            const currentValues = resolveConfig(config, readFileConfig(), process.env).values
-            const isOfficialNow = isOfficialGatewayOrigin(peerEngine?.hostedContext?.().gatewayOrigin ?? null, OFFICIAL_PAIRING_ORIGIN)
-            if (isOfficialNow || hasExplicitLocalIngress(currentValues)) {
-              gatewayControl?.ensureStarted({ hosted: isOfficialNow })
-            } else {
-              gatewayControl?.stop()
-            }
-          }
+          syncPeerGatewayControl()
           if (!volatileUpdateTouchesServerName(paths)) return
           const name = unwrapVolatile(row.serverName)
           if (typeof name === 'string' && name.trim() !== '') {
@@ -2534,16 +2603,19 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       onCurrentSession,
       getLogSnapshot: () => ring.snapshot(),
       ...(servingGatewaySummary === undefined ? {} : { getGatewaySummary: servingGatewaySummary }),
-      ...(hostedManager === undefined && hostedDirectBridge === undefined && hostedSplice === undefined ? {} : {
-        getHostedDiagnostics: () => ({
-          enabled: hostedManager?.assignment?.enabled === true,
-          ready: hostedManager?.assignment?.ready === true,
-          routeId: hostedManager?.assignment?.routeId ?? null,
-          homeRelayId: hostedManager?.assignment?.homeRelayId ?? null,
-          edgeGeneration: hostedManager?.assignment?.generation ?? null,
-          ...(hostedSplice === undefined ? {} : { spliceStreams: hostedSplice.activeStreams }),
-          ...(hostedDirectBridge === undefined ? {} : { directBridge: hostedDirectBridge.stats() }),
-        }),
+      ...(hostedManager === undefined && selfHostedManager === undefined && hostedDirectBridge === undefined && hostedSplice === undefined ? {} : {
+        getHostedDiagnostics: () => {
+          const active = activeHostedManager()
+          return {
+            enabled: active?.assignment?.enabled === true,
+            ready: active?.assignment?.ready === true,
+            routeId: active?.assignment?.routeId ?? null,
+            homeRelayId: active?.assignment?.homeRelayId ?? null,
+            edgeGeneration: active?.assignment?.generation ?? null,
+            ...(hostedSplice === undefined ? {} : { spliceStreams: hostedSplice.activeStreamCount }),
+            ...(hostedDirectBridge === undefined ? {} : { directBridge: hostedDirectBridge.stats() }),
+          }
+        },
       }),
       getProfileName: profileName,
       getPluginVersion: () => pluginVersion,

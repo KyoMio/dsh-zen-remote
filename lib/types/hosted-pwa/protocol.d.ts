@@ -29,6 +29,7 @@ export interface HostedFrame {
     streamSeq: number;
     payload: Buffer;
 }
+export type HostedTransportMode = 'tls' | 'plain-http';
 export interface HostedOpenMeta {
     v: 1;
     routeId: string;
@@ -36,6 +37,7 @@ export interface HostedOpenMeta {
     connId: string;
     sni: string;
     clientIp: string;
+    transport?: HostedTransportMode;
 }
 export declare function fnv1a32(input: string): number;
 export declare function isHostedFrameBuffer(buf: Uint8Array): boolean;

@@ -67,6 +67,57 @@ export type MemberStatus = 'pending' | 'authorized' | 'paused' | 'mismatch' | 'r
 export type NatType = 'cone' | 'symmetric' | 'public' | 'unknown';
 
 /** GET /networks/:id/topology 与 SSE 共用的完整快照（镜像服务端 NetworkTopologySnapshot） */
+export type PwaTunnelStatus = 'ready' | 'unconfigured_external' | 'misconfigured' | 'disabled';
+export type PwaTunnelReason =
+  | 'ok'
+  | 'external_domain_required'
+  | 'disabled'
+  | 'http_public_url'
+  | 'cert_missing_wildcard'
+  | 'cert_wildcard_mismatch';
+export type PwaTunnelTlsMode = 'native' | 'external';
+
+export interface TopologyPwaTunnelSummary {
+  mode: 'gateway-tls';
+  status: PwaTunnelStatus;
+  reason: PwaTunnelReason;
+  tlsMode: PwaTunnelTlsMode;
+  baseDomain: string | null;
+  suggestedBaseDomain: string | null;
+  consoleHost: string | null;
+  publicPort: number | null;
+  allowUserSubdomain: boolean;
+  tutorialUrl: string;
+}
+
+export interface PwaTunnelDiagnosticView extends TopologyPwaTunnelSummary {
+  configuredBaseDomain: string | null;
+  detectedWildcardBases: string[];
+  consoleCoveredByCert: boolean | null;
+  externalVerified: boolean;
+  externalVerifiedAt: string | null;
+}
+
+export interface AdminPwaVerifyResult {
+  verified: boolean;
+  fqdn: string;
+  baseDomain: string;
+  verifiedAt?: string;
+  code?: string;
+  message?: string;
+}
+
+export interface DevicePwaGrantResult {
+  grantId: string;
+  routeId: string;
+  fqdn: string;
+  publicUrl: string;
+  token: string;
+  loginUrl: string;
+  autoApprove: boolean;
+  expiresAt: string;
+}
+
 export interface TopologySnapshot {
   network: { id: string; name: string; admissionMode: AdmissionMode; maxPeers: number };
   /** totalLiveRelayKbps 数值单位：KB/s = 1024 字节/秒（PC-17 契约，不是 kilobits） */
@@ -74,6 +125,7 @@ export interface TopologySnapshot {
   pending: Array<{ nodeId: string; name: string | null; lastIp: string | null }>;
   members: TopologyMemberRow[];
   links: TopologyLink[];
+  pwaTunnel?: TopologyPwaTunnelSummary;
 }
 
 export interface TopologyMemberRow {
@@ -92,6 +144,10 @@ export interface TopologyMemberRow {
   lastSeenAt: string | null;
   /** 对端在 WS hello 中自报的插件版本号（老节点可能省略或为 null） */
   pluginVersion?: string | null;
+  pwaRouteId?: string;
+  pwaSubdomain?: string | null;
+  pwaFqdn?: string | null;
+  pwaUrl?: string | null;
 }
 
 export interface TopologyLink {
@@ -280,6 +336,7 @@ export interface GatewayRuntimeStatus {
   totalLiveRelayKbps: number;
   cumulativeRelayBytes: number;
   securityWarnings: SecurityWarning[];
+  pwaTunnel?: PwaTunnelDiagnosticView;
   update?: AdminUpdateRuntimeSummary;
 }
 
@@ -636,6 +693,9 @@ export interface AdminSettingsData {
   defaultGroupId: string;
   autoUpdateEnabled: boolean;
   forceRelay: boolean;
+  pwaTunnelEnabled: boolean;
+  pwaBaseDomain: string | null;
+  pwaAllowUserSubdomain: boolean;
   advancedTuning: AdvancedTuningSettings;
   smtp: AdminSmtpView;
   adminApiKey: AdminApiKeyView;
@@ -666,6 +726,9 @@ export interface AdminSettingsPatch {
   defaultGroupId?: string;
   autoUpdateEnabled?: boolean;
   forceRelay?: boolean;
+  pwaTunnelEnabled?: boolean;
+  pwaBaseDomain?: string | null;
+  pwaAllowUserSubdomain?: boolean;
   advancedTuning?: AdvancedTuningPatch | null;
   smtp?: AdminSmtpDraft | null;
 }
@@ -1497,7 +1560,11 @@ export class ConsoleClient {
     await this.request('POST', `/api/v1/networks/${encodeURIComponent(networkId)}/members/${encodeURIComponent(nodeId)}/${action}`);
   }
 
-  async patchMember(networkId: string, nodeId: string, patch: { name?: string | null; note?: string | null }): Promise<void> {
+  async patchMember(
+    networkId: string,
+    nodeId: string,
+    patch: { name?: string | null; note?: string | null; pwaSubdomain?: string | null },
+  ): Promise<void> {
     await this.request('PATCH', `/api/v1/networks/${encodeURIComponent(networkId)}/members/${encodeURIComponent(nodeId)}`, patch);
   }
 
@@ -1651,6 +1718,28 @@ export class ConsoleClient {
   /** 确认并关闭最近一次自动回滚告警 */
   async dismissUpdateRollback(): Promise<AdminUpdateView> {
     return this.request('POST', '/api/v1/admin/update/dismiss-rollback');
+  }
+
+  /** Trigger an active wildcard HTTPS verification probe on the gateway. */
+  async verifyAdminPwaTunnel(baseDomain?: string): Promise<AdminPwaVerifyResult> {
+    return this.request(
+      'POST',
+      '/api/v1/admin/pwa-tunnel/verify',
+      baseDomain !== undefined ? { baseDomain } : {},
+    );
+  }
+
+  /** Mint a single-use pre-authorized mobile PWA login link for a device. */
+  async mintDevicePwaGrant(
+    networkId: string,
+    nodeId: string,
+    input: { autoApprove?: boolean; deviceLabel?: string } = {},
+  ): Promise<DevicePwaGrantResult> {
+    return this.request(
+      'POST',
+      `/api/v1/networks/${encodeURIComponent(networkId)}/members/${encodeURIComponent(nodeId)}/pwa-grant`,
+      input,
+    );
   }
 
   /**

@@ -84,6 +84,11 @@ export interface ExtendedSystemSettings extends SystemSettings {
   forceRelay: boolean;
   /** 高级参数 JSON（键 advanced_tuning；null = 全量使用默认推荐值） */
   advancedTuningJson: string | null;
+  pwaTunnelEnabled: boolean;
+  pwaBaseDomain: string | null;
+  pwaExternalProxyVerifiedBase: string | null;
+  pwaExternalProxyVerifiedAt: string | null;
+  pwaAllowUserSubdomain: boolean;
 }
 
 export type ExtendedSettingsPatch = Partial<ExtendedSystemSettings>;
@@ -104,6 +109,11 @@ export const DEFAULT_EXTENDED_SETTINGS: ExtendedSystemSettings = {
   autoUpdateEnabled: true,
   forceRelay: false,
   advancedTuningJson: null,
+  pwaTunnelEnabled: false,
+  pwaBaseDomain: null,
+  pwaExternalProxyVerifiedBase: null,
+  pwaExternalProxyVerifiedAt: null,
+  pwaAllowUserSubdomain: true,
 };
 
 /** 三项配额键：settings ↔ 默认组双向同步只同步这三个键 */
@@ -137,6 +147,11 @@ export const SETTINGS_KEYS: Readonly<Record<keyof ExtendedSystemSettings, string
   autoUpdateEnabled: 'auto_update_enabled',
   forceRelay: 'force_relay',
   advancedTuningJson: 'advanced_tuning',
+  pwaTunnelEnabled: 'pwa_tunnel_enabled',
+  pwaBaseDomain: 'pwa_base_domain',
+  pwaExternalProxyVerifiedBase: 'pwa_ext_verified_base',
+  pwaExternalProxyVerifiedAt: 'pwa_ext_verified_at',
+  pwaAllowUserSubdomain: 'pwa_allow_user_subdomain',
 };
 
 /** settings 值统一以字符串存 key-value 表（null 存空串，读取时空串解析回 null） */
@@ -201,6 +216,11 @@ export function parseExtendedSettingsRows(rows: ReadonlyArray<Record<string, unk
     autoUpdateEnabled: map.get(SETTINGS_KEYS.autoUpdateEnabled) !== 'false',
     forceRelay: map.get(SETTINGS_KEYS.forceRelay) === 'true',
     advancedTuningJson: text('advancedTuningJson'),
+    pwaTunnelEnabled: map.get(SETTINGS_KEYS.pwaTunnelEnabled) === 'true',
+    pwaBaseDomain: text('pwaBaseDomain'),
+    pwaExternalProxyVerifiedBase: text('pwaExternalProxyVerifiedBase'),
+    pwaExternalProxyVerifiedAt: text('pwaExternalProxyVerifiedAt'),
+    pwaAllowUserSubdomain: map.get(SETTINGS_KEYS.pwaAllowUserSubdomain) !== 'false',
   };
 }
 
@@ -475,6 +495,7 @@ export interface MemberRecord {
   nodeId: string;
   name: string | null;
   note: string | null;
+  pwaSubdomain: string | null;
   status: MemberStatus;
   publicKeyHex: string;
   deviceRole: 'owner' | 'member' | null;
@@ -505,6 +526,15 @@ export const PEER_DIRECT_MAX_RTT_MS_MAX = 10000;
 export interface MemberProfilePatch {
   name?: string | null;
   note?: string | null;
+  pwaSubdomain?: string | null;
+}
+
+export interface PwaMemberLookup {
+  networkId: string;
+  nodeId: string;
+  status: MemberStatus;
+  name: string | null;
+  pwaSubdomain: string | null;
 }
 
 export interface JoinAttemptInput {
@@ -549,6 +579,7 @@ export type StoreErrorCode =
   | 'invite-expired'
   | 'relay-ledger-conflict'
   | 'duplicate-email'
+  | 'duplicate-pwa-subdomain'
   | 'quota-exceeded'
   | 'limit-reached'
   | 'invalid-transition'
@@ -828,6 +859,8 @@ export interface GatewayStore {
   updateMemberProfile(networkId: string, nodeId: string, patch: MemberProfilePatch): Promise<MemberRecord>;
   removeMember(networkId: string, nodeId: string): Promise<void>;
   listMembers(networkId: string): Promise<MemberRecord[]>;
+  findMemberByPwaLabel(label: string): Promise<PwaMemberLookup | null>;
+  findMemberByHostedRouteId(routeId: string): Promise<PwaMemberLookup | null>;
   /** 批量累加中继字节并更新 lastIp / natType / lastSeenAt */
   flushMemberTelemetry(updates: TelemetryUpdate[]): Promise<void>;
 

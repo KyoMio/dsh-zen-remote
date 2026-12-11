@@ -7,7 +7,7 @@
 
 <p align="center">
   <b>One DeepSeek Harness plugin, three roles — built for cross-machine peer mesh.</b><br>
-  Link computers into an end-to-end encrypted virtual mesh with zero public IPs, keep phone PWA &amp; lock-screen push active, or pair specific hosts and desktop clients.
+  Link computers into an end-to-end encrypted virtual mesh with zero public IPs and gateway-served phone PWA + lock-screen push, or pair single machines standalone without a gateway.
 </p>
 
 <p align="center">
@@ -38,8 +38,8 @@
 
 | Role | Best for | Session sharing | Phone PWA &amp; Push | Needs public IP? |
 | --- | --- | --- | --- | --- |
-| **Peer Node (`peer`)** | Multiple computers forming a two-way mesh across LANs / NATs | **Bidirectional** — mounts peers' shared sessions &amp; shares yours | **Yes** — full PWA &amp; push stay active | **No** (LAN / UDP hole-punch + E2EE relay) |
-| **Host (`host`, default)** | Always-on workstation / server accessed from phone &amp; paired desktops | Shares chosen sessions outbound (`1 → N`) | Yes (gateway + Web Push) | Optional (Caddy / Tunnel / Proxy / LAN) |
+| **Peer Node (`peer`)** | Multiple computers forming a two-way mesh across LANs / NATs, or gateway-served mobile control without public IPs | **Bidirectional** — mounts peers' shared sessions &amp; shares yours | **Via gateway** — scan-to-open PWA &amp; push (official or self-hosted wildcard gateway; no local Host / 3088 setup) | **No** (LAN / UDP hole-punch + E2EE relay) |
+| **Host (`host`, default)** | Standalone workstation / server accessed directly from phone &amp; paired desktops without a gateway | Shares chosen sessions outbound (`1 → N`) | Yes (local gateway `:3088` + Web Push) | Optional (Caddy / Tunnel / Proxy / LAN) |
 | **Desktop Client (`client`)** | Secondary computer mounting sessions from specific hosts | Connects inbound to up to **8 hosts** (`N → 1`) | No (doesn't bind port `3088`) | No |
 
 | Gateway Web Console (`Studio-Mesh`) | Peer Network Device Manager |
@@ -120,7 +120,7 @@ npx dsh-zen-remote setup --role peer --invite "zr-net://gw.example.com/012345678
 dsh-zen-remote peer join "zr-net://gw.example.com/0123456789abcdef#join-key" [--name My-Mac] [--yes]
 dsh-zen-remote peer status                                     # nodeId, admission state, peers, paths & RTT (--json)
 dsh-zen-remote peer trust <nodeId>                             # explicitly trust a peer's new identity after a mismatch
-dsh-zen-remote peer leave [--yes]                              # leave the network (phone/browser QR access stays intact)
+dsh-zen-remote peer leave [--yes]                              # leave the virtual network
 
 # Host commands (when role is host)
 dsh-zen-remote host device pair --device-role web              # mint a phone/browser pairing code + terminal QR (or desktop-client)
@@ -182,7 +182,7 @@ Open **Plugins → `dsh-zen-remote`** in DSH. The **Remote Access &amp; Device P
 
 ### Mode A: Peer Node Virtual Mesh (`peer`, Recommended)
 
-Link multiple computers across LANs, home routers, and NATs into one bidirectional mesh — **zero public IPs on member computers** and **no per-machine pairing codes**, while keeping each computer's own Phone / Browser PWA and Web Push fully active.
+Link multiple computers across LANs, home routers, and NATs into one bidirectional mesh — **zero public IPs on member computers** and **no per-machine pairing codes**, with Phone / Browser PWA and lock-screen push served cleanly through the connected gateway without configuring per-machine Host tunnels or port forwarding.
 
 > [!TIP]
 > Don't want to maintain a server? Try the official gateway service -> [zen-remote.com](https://zen-remote.com/en) for one-click sign-in, automatic multi-edge selection, and scan-to-open phone PWA without a public IP. See the [5-step Quickstart](https://zen-remote.com/en/docs/quickstart).
@@ -191,7 +191,7 @@ Link multiple computers across LANs, home routers, and NATs into one bidirection
 
 - **One-click OAuth sign-in**: use browser one-click authorization in the DSH setup wizard or CLI (`--oauth-browser`), or device code plus terminal QR (`--oauth-device`) on SSH and headless machines. Sign-in state and your selected edge persist across restarts.
 - **Multi-edge latency selection**: automatically probes available relay edges and joins the lowest-latency node, with manual switching supported anytime.
-- **Scan-to-open Hosted PWA (no public IP or reverse proxy)**: generate a one-time QR code or pre-authorized link from DSH to open directly on your phone. Connections try peer-to-peer first and fall back to encrypted relay automatically, with optional manual login approval (`hostedAutoApproveSameAccount` in **Advanced Options**). After adding to the iOS home screen, opening the PWA within 7 days transfers your login automatically for long-term persistence, and local port `3088` stays off by default (you can switch back to self-hosted ingress anytime).
+- **Scan-to-open Hosted PWA (no public IP or reverse proxy)**: generate a one-time QR code or pre-authorized link from DSH or the gateway console to open directly on your phone. Connections try peer-to-peer first and fall back to encrypted relay automatically, with optional manual approval (`hostedAutoApproveSameAccount` in **Advanced Options**, on by default). After adding to the iOS home screen, opening the PWA within 7 days transfers your login automatically for long-term persistence, and `peer` mode keeps standalone Host ingress/pairing UI hidden.
 - **End-to-end encrypted**: uses the same X25519 + AES-256-GCM encryption as self-hosting; neither the gateway nor relay edges hold session keys.
 
 #### 2. Option B: Self-Hosted Relay Gateway (`gateway-server/`, Once per Team or Self)
@@ -214,7 +214,7 @@ docker run -d --name zr-gateway \
 ```
 
 - **First boot**: check `docker logs zr-gateway` for the one-time initial password of `admin@local`, sign in at `http://<host>:19393/`, create a virtual network, and copy the `zr-net://…` invite link.
-- **Native TLS, hot updates & full operations** (`gateway-server` v0.2.5): supports single-port built-in HTTPS/WSS on `19393/tcp`, container hot-updates with 15s automatic rollback, five-state member admission (`pending` / `authorized` / `paused` / `mismatch` / `revoked`), dual-UDP STUN coordination (`19393/udp` + `19394/udp`), and gateway-pushed direct RTT caps (`peerDirectMaxRttMs`). See [`gateway-server/README.md`](gateway-server/README.md).
+- **Native TLS, wildcard mobile PWA tunnel & hot updates** (`gateway-server` v0.2.5): supports single-port built-in HTTPS/WSS on `19393/tcp`, **1 wildcard HTTPS certificate enabling scan-to-open phone PWA across every joined peer** (auto-locking base domain from built-in cert + standalone Device Detail `Mobile access` card for custom subdomains & `?grant=` QR links), container hot-updates with 15s automatic rollback, five-state member admission (`pending` / `authorized` / `paused` / `mismatch` / `revoked`), dual-UDP STUN coordination (`19393/udp` + `19394/udp`), and gateway-pushed direct RTT caps (`peerDirectMaxRttMs`). See [`gateway-server/README.md`](gateway-server/README.md).
 
 #### 3. Join from DSH UI or Headless CLI
 
@@ -226,8 +226,8 @@ In **Plugins → `dsh-zen-remote` → Start Setup Wizard → Step 1**, select **
    - **Self-Hosted Gateway Account**: enter the gateway URL, email, and password (used strictly in memory to list permitted networks — never saved to disk), pick a network, and click **Sign In &amp; Join**.
    - **Manual Approval**: if required by the network, the wizard waits in *"pending approval"* and activates automatically once an admin approves the device.
 2. **Step 3 — Verify &amp; Auto-Mount**: once all three lights (**Local identity ready**, **Network admission**, **Peer discovery &amp; session sync**) turn green, online peers' remote-enabled sessions mount automatically into your sidebar under `"Device Name · Workspace Name"` — and sessions you share appear in theirs.
-3. **Day-to-Day Peer &amp; Dual-PWA Controls**:
-   - The overview card shows **Network &amp; Peer Interop** (`Mounted X / M remote devices`, live `LAN Direct` vs `Gateway Relay` counts) alongside your **Phone / Browser Access (PWA)** section and **Advanced Options** (including **Plugin Bridge** and permission toggles).
+3. **Day-to-Day Peer &amp; Mobile PWA Controls**:
+   - The overview card shows **Network &amp; Peer Interop** (`Mounted X / M remote devices`, live `LAN Direct` vs `Gateway Relay` counts) alongside your gateway-backed **Phone / Browser Access (PWA)** panel (or synced setup link if your self-hosted gateway still needs a wildcard cert) and **Advanced Options** (including **Plugin Bridge** and permission toggles), without cluttering the UI with standalone Host listener/pairing forms.
    - Click **Manage Network Devices** to inspect each peer's path (**LAN Direct**, **P2P Direct**, **Gateway Relay**, **Offline**, **Identity Anomaly**) and RTT (`ms`), toggle **Mount Sessions / Ignore** per peer, trigger a **Re-probe**, or explicitly **Trust New Identity** after a local TOFU `mismatch` block.
 
 | Step 1: Choose Peer Node | Step 2: Paste `zr-net://` Invite | Step 3: Connected &amp; Edge Selection |
@@ -356,10 +356,10 @@ See the full specification in [Plugin Bridge Guide](docs/plugin-bridge.md).
 
 ## 5. Mobile PWA &amp; Lock-Screen Push
 
-Both `peer` and `host` roles run the built-in mobile web experience and Web Push engine:
+Both `peer` (gateway-backed) and `host` (standalone local `:3088`) provide the full mobile web experience and Web Push engine cleanly for their own topology:
 
 - **Mobile App Shell &amp; Instant Cached Reopen**: two-level page stack (session list home + session page with edge swipe-back and Android back-gesture support, inline boot skeleton, offline app-shell/icon/content-hashed asset caching, and preloaded SWR session catalog). **After a single cached load, subsequent opens render near-instantly** while live state syncs in the background. Includes auto-discovered plugin home chips, remembered workspace filter, compact mobile composer with bottom sheets and camera/file attachment uploads, and a session info card (6-tile stats with `tok/s` output speed, log export, rename, fork, archive, one-tap full-conversation PNG share image, and remote access switch). Opening the gateway home page in a mobile phone browser automatically shows an install-to-home-screen PWA prompt on the first screen (hidden when already opened as a standalone PWA or on desktop).
-- **Scan-to-Open Hosted PWA (Official Gateway)**: generate a one-time QR code or pre-authorized link from DSH to open the PWA on your phone with zero public IPs, port forwarding, or reverse proxies. Uses peer-to-peer direct connections first with automatic encrypted relay fallback, transfers your login automatically for long-term persistence when you open the iOS home-screen PWA within 7 days of adding it, and supports optional manual device approval.
+- **Scan-to-Open PWA via Gateway (`peer`, Official or Self-Hosted Wildcard Gateway)**: generate a one-time QR code or pre-authorized `?grant=` link from DSH or the gateway console's **Device Detail → Mobile access** card to open the PWA on your phone with zero per-machine public IPs, port forwarding, or per-desktop reverse proxies. Uses peer-to-peer direct connections first with automatic encrypted relay fallback, transfers your login automatically for long-term persistence when you open the iOS home-screen PWA within 7 days of adding it, and lets you toggle auto-approve vs desktop manual confirmation. If you want zero dependency on any external gateway for one computer, switch to standalone `host` mode.
 - **Lock-Screen Web Push** *(end-to-end encrypted `aes128gcm`; toggle `pushEnabled` globally, pause/resume notifications per paired device in settings, or enable `pushSessionName` to prepend `Session: <name>`)*:
   1. **System-triggered (always active when `pushEnabled` is on, never suppressed by debounce)**:
      - **Tool waiting for approval**: pushes *"DSH needs your approval"* after `DSH_PUSH_APPROVAL_GRACE_MS` (default `5s` so fast auto-approvers handle it without buzzing your phone).
@@ -379,7 +379,7 @@ Each field resolves in order: **environment variable &gt; plugin row settings &g
 
 | Field | Default | What it does |
 | --- | --- | --- |
-| `role` | `host` | `peer` joins an official or self-hosted virtual network while keeping serving halves (gateway, push, sharing) mounted; `host` runs gateway + push + sharing; `client` connects to paired hosts only |
+| `role` | `host` | `peer` joins an official or self-hosted virtual network (cross-machine mesh + gateway-backed mobile PWA &amp; push); `host` runs standalone local gateway (`:3088`) + push + direct pairing; `client` connects to paired hosts only |
 | `serverName` | computer name | **Device name** (≤ 40 chars): sidebar group title on a serving machine, registered name on a client (renaming on a client broadcasts one-way to paired servers) |
 | `port` | `3088` | Gateway port; retries upward (up to `+20`) if occupied |
 | `host` | `127.0.0.1` | Gateway bind address (`127.0.0.1` for local proxy/tunnel, `0.0.0.0` for LAN/Tailscale direct) |
@@ -400,7 +400,7 @@ Each field resolves in order: **environment variable &gt; plugin row settings &g
 | `logLevel` | `info` | Logging threshold (`info` / `debug` / `warn`, live read; env `LAN_GATE_LOG_LEVEL` outranks) |
 | `autoShareNewSessions` | off | Automatically enable remote access on newly created sessions |
 | `hideInactiveRemoteWorkspaces` | on | Hide remote workspace groups with no active shared sessions from the sidebar and mobile filter drawer (all workspaces remain available when creating a new session) |
-| `hostedAutoApproveSameAccount` | off | Auto-approve official-gateway mobile sign-ins authenticated by the same account without waiting for a desktop confirmation click |
+| `hostedAutoApproveSameAccount` | on | Auto-approve gateway QR / `?grant=` mobile sign-ins in `peer` mode without waiting for a desktop approval click |
 | `allowRemoteEnvironments` | off | Allow paired desktops to inspect and switch this host's configured remote execution environments (requires DSH `0.2.3-alpha.4+`) |
 | `pluginBridgeConsent` | `{}` | Whole-machine data consent map (`pluginName -> boolean`) for the Plugin Bridge |
 | `serverUrl` / `deviceToken` | empty | Legacy single-server client fields, auto-migrated into `~/.dsh/zen-remote-state.json` on first start |

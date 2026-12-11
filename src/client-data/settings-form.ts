@@ -1,5 +1,7 @@
 import { RESTART_FIELDS } from '../restart-fields.ts'
 import { derivePluginBridgeStatuses, type PluginBridgeStatusView } from './plugin-bridge.ts'
+import type { HostedPwaGuidance, HostedPwaTunnelMode } from '../hosted-pwa/guidance.ts'
+export type { HostedPwaGuidance, HostedPwaTunnelMode }
 
 export type ConfigSource = 'env' | 'row' | 'file' | 'default'
 
@@ -32,12 +34,15 @@ export interface HostedPendingApproval {
 
 export interface GatewayHostedStatus {
   enabled: boolean
+  mode?: HostedPwaTunnelMode
   port?: number | null
   maxConns?: number
   activeConns?: number
   certLoaded?: boolean
+  ready?: boolean
   routeId?: string | null
   fqdn?: string | null
+  publicUrl?: string | null
   autoApproveSameAccount?: boolean
   pendingApprovals?: HostedPendingApproval[]
 }
@@ -64,6 +69,7 @@ export interface AdminStatusBody {
   viaGateway?: boolean
   dshVersion?: string
   remoteEnvironmentsSupported?: boolean
+  hostedGuidance?: HostedPwaGuidance | null
 }
 
 export const ADMIN_STATUS_ROUTE = '/_dsh/zen-remote/admin/status'
@@ -1824,4 +1830,88 @@ export function shouldShowLegacyGatewayModal(
   if (vs.inferredLegacyGateway) return true
   if (vs.gatewayVersion === null) return true
   return parseClientSemver(vs.gatewayVersion) !== null && compareClientSemver(vs.gatewayVersion, '0.2.0') < 0
+}
+
+export type HostedPwaGuidanceReasonKey =
+  | 'wizard.peer.pwaGuideExternalUnconfigured'
+  | 'wizard.peer.pwaGuideCertMissingWildcard'
+  | 'wizard.peer.pwaGuideCertWildcardMismatch'
+  | 'wizard.peer.pwaGuideHttpPublicUrl'
+  | 'wizard.peer.pwaGuideDisabled'
+
+export interface HostedPwaPresentation {
+  readyUrl: string | null
+  readyMode: HostedPwaTunnelMode | null
+  guidanceReasonKey: HostedPwaGuidanceReasonKey | null
+  guidance: HostedPwaGuidance | null
+  tutorialUrl: string | null
+  consoleUrl: string | null
+}
+
+function safeExternalHttpUrl(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string' || raw.trim() === '') return null
+  try {
+    const parsed = new URL(raw.trim())
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    return parsed.origin + parsed.pathname.replace(/\/+$/, '')
+  } catch {
+    return null
+  }
+}
+
+export function resolveHostedPwaPresentation(input: {
+  role: 'host' | 'peer' | 'client' | string | undefined
+  hostedStatus: GatewayHostedStatus | null | undefined
+  hostedGuidance: HostedPwaGuidance | null | undefined
+}): HostedPwaPresentation {
+  const hs = input.hostedStatus
+  const guidance = input.hostedGuidance ?? null
+  const isReady = hs?.enabled === true
+    && (hs.ready === true || hs.certLoaded === true)
+    && ((typeof hs.publicUrl === 'string' && hs.publicUrl !== '') || (typeof hs.fqdn === 'string' && hs.fqdn !== ''))
+  if (isReady) {
+    const baseRaw = (typeof hs.publicUrl === 'string' && hs.publicUrl !== '')
+      ? hs.publicUrl
+      : `https://${hs.fqdn}`
+    const readyUrl = `${baseRaw.replace(/\/+$/, '')}/`
+    const readyMode: HostedPwaTunnelMode = hs.mode === 'gateway-tls' || guidance?.mode === 'gateway-tls'
+      ? 'gateway-tls'
+      : 'tls-passthrough'
+    return {
+      readyUrl,
+      readyMode,
+      guidanceReasonKey: null,
+      guidance,
+      tutorialUrl: safeExternalHttpUrl(guidance?.tutorialUrl),
+      consoleUrl: safeExternalHttpUrl(guidance?.gatewayConsoleUrl),
+    }
+  }
+  if (input.role !== 'peer' || guidance === null || guidance.status === 'ready') {
+    return {
+      readyUrl: null,
+      readyMode: null,
+      guidanceReasonKey: null,
+      guidance: null,
+      tutorialUrl: null,
+      consoleUrl: null,
+    }
+  }
+  let guidanceReasonKey: HostedPwaGuidanceReasonKey = 'wizard.peer.pwaGuideDisabled'
+  if (guidance.status === 'unconfigured_external' || guidance.reason === 'external_domain_required') {
+    guidanceReasonKey = 'wizard.peer.pwaGuideExternalUnconfigured'
+  } else if (guidance.reason === 'cert_missing_wildcard') {
+    guidanceReasonKey = 'wizard.peer.pwaGuideCertMissingWildcard'
+  } else if (guidance.reason === 'cert_wildcard_mismatch') {
+    guidanceReasonKey = 'wizard.peer.pwaGuideCertWildcardMismatch'
+  } else if (guidance.reason === 'http_public_url') {
+    guidanceReasonKey = 'wizard.peer.pwaGuideHttpPublicUrl'
+  }
+  return {
+    readyUrl: null,
+    readyMode: null,
+    guidanceReasonKey,
+    guidance,
+    tutorialUrl: safeExternalHttpUrl(guidance.tutorialUrl),
+    consoleUrl: safeExternalHttpUrl(guidance.gatewayConsoleUrl),
+  }
 }

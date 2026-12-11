@@ -4,6 +4,7 @@ import type { BridgeRegistry } from './plugin-bridge.js';
 import type { RelayGateway } from './relay-server.js';
 import type { AgentStatusLike } from './share-ops.js';
 import type { ShareStore } from './share-store.js';
+import type { HostedPwaGuidance } from './hosted-pwa/guidance.js';
 /** Prefix all admin routes live under (one webServer prefix registration). */
 export declare const ADMIN_ROUTE_PREFIX = "/_dsh/zen-remote/admin";
 export declare const ADMIN_STATUS_ROUTE = "/_dsh/zen-remote/admin/status";
@@ -59,6 +60,8 @@ export interface AdminHandlerOptions {
     getDshVersion?: () => string;
     /** Whether the running DSH host supports remote execution environments (`environmentOption/*`). */
     getRemoteEnvironmentsSupported?: () => boolean | undefined;
+    /** Synchronized hosted / gateway-tls PWA diagnostic guidance for peer mode. */
+    getHostedGuidance?: () => HostedPwaGuidance | null;
     pluginBridge?: {
         registry: BridgeRegistry;
         getConsent: () => Record<string, boolean>;

@@ -1138,6 +1138,11 @@ describe('SqliteStore GC-2 扩展', () => {
         autoUpdateEnabled: true,
         forceRelay: false,
         advancedTuningJson: null,
+        pwaTunnelEnabled: false,
+        pwaBaseDomain: null,
+        pwaExternalProxyVerifiedBase: null,
+        pwaExternalProxyVerifiedAt: null,
+        pwaAllowUserSubdomain: true,
       });
       const updated = await store.updateExtendedSettings({
         requireEmailVerification: true,

@@ -1,0 +1,412 @@
+import { describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import WebSocket, { WebSocketServer } from 'ws';
+
+import { createPeerEngine } from '../../lib/peer/engine.js';
+import { createRelayPool } from '../../lib/relay-pool.js';
+import { HostedPwaManager } from '../../lib/hosted-pwa/manager.js';
+import { HostedSpliceClient } from '../../lib/hosted-pwa/splice-client.js';
+import { ensurePeerIdentity } from '../../lib/state-store.js';
+
+import { startGateway } from '../dist/main.js';
+import { deriveHostedRouteId } from '../dist/pwa-tunnel/domain.js';
+import { ADMIN_EMAIL, ADMIN_PASSWORD, makeTmpDir, waitFor } from './helpers/fixtures.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const LAN_GATE_SCRIPT = path.resolve(HERE, '..', '..', 'lib', 'lan-gate-server.cjs');
+
+async function freeTcpPort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      srv.close(() => resolve(addr.port));
+    });
+  });
+}
+
+async function canConnectTcp(port) {
+  return new Promise((resolve) => {
+    const s = net.connect(port, '127.0.0.1', () => { s.destroy(); resolve(true); });
+    s.on('error', () => resolve(false));
+  });
+}
+
+async function httpRequest(baseUrl, method, urlPath, { headers = {}, cookie, body, sendOrigin = true } = {}) {
+  const target = new URL(urlPath, baseUrl);
+  const payload = body !== undefined ? JSON.stringify(body) : undefined;
+  const reqHeaders = { ...headers };
+  if (cookie) reqHeaders.cookie = cookie;
+  if (payload !== undefined) {
+    reqHeaders['content-type'] = 'application/json';
+    reqHeaders['content-length'] = String(Buffer.byteLength(payload));
+    if (sendOrigin !== false && !reqHeaders.origin) reqHeaders.origin = baseUrl;
+  }
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: target.hostname,
+        port: Number(target.port),
+        path: target.pathname + target.search,
+        method,
+        headers: reqHeaders,
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('error', reject);
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          const setCookies = res.headers['set-cookie'] ?? [];
+          let json = null;
+          try {
+            json = text ? JSON.parse(text) : null;
+          } catch {
+            json = null;
+          }
+          resolve({ status: res.statusCode ?? 0, headers: res.headers, setCookies, text, json });
+        });
+      },
+    );
+    req.setTimeout(5000, () => req.destroy(new Error(`timeout: ${method} ${urlPath}`)));
+    req.on('error', reject);
+    if (payload !== undefined) req.write(payload);
+    req.end();
+  });
+}
+
+describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngine <-> lan-gate)', () => {
+  test('Full stack: external unconfigured guidance -> live wildcard activation -> QR ticket -> cookie/header strip -> WS echo -> custom subdomain', { timeout: 25_000 }, async () => {
+    const tmpRoot = makeTmpDir('zr-cross-pwa-e2e-');
+    const gwDataDir = path.join(tmpRoot, 'gw-data');
+    const pluginHome = path.join(tmpRoot, 'plugin-home');
+    fs.mkdirSync(gwDataDir, { recursive: true });
+    fs.mkdirSync(pluginHome, { recursive: true });
+
+    const upstreamPort = await freeTcpPort();
+    const lanPort = await freeTcpPort();
+    const hostedLoopPort = await freeTcpPort();
+    const hostedSecret = crypto.randomBytes(24).toString('hex');
+    const relaySecret = crypto.randomBytes(24).toString('hex');
+
+    let manager = null;
+    const observedUpstream = [];
+    const upstreamWss = new WebSocketServer({ noServer: true });
+    const upstreamServer = http.createServer((req, res) => {
+      if (req.url === '/_dsh/zen-remote/hosted/redeem-grant' && req.method === 'POST') {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          if (req.headers['x-zen-remote-hosted-secret'] !== hostedSecret) {
+            res.writeHead(403, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, reason: 'forbidden' }));
+            return;
+          }
+          let body = {};
+          try {
+            body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+          } catch {}
+          Promise.resolve(
+            manager?.redeemGrant(
+              typeof body.grant === 'string' ? body.grant : '',
+              typeof body.routeId === 'string' ? body.routeId : undefined,
+            ),
+          )
+            .then((out) => {
+              const ok = Boolean(out && out.ok);
+              res.writeHead(ok ? 200 : 403, { 'content-type': 'application/json' });
+              res.end(JSON.stringify(out ?? { ok: false, reason: 'not-ready' }));
+            })
+            .catch(() => {
+              res.writeHead(403, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ ok: false, reason: 'error' }));
+            });
+        });
+        return;
+      }
+      observedUpstream.push({
+        method: req.method,
+        url: req.url,
+        headers: req.headers,
+      });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        url: req.url,
+        cookie: req.headers.cookie ?? '',
+        spoofedHeader: req.headers['x-zen-remote-user'] ?? null,
+        xfp: req.headers['x-forwarded-proto'] ?? null,
+      }));
+    });
+    upstreamServer.on('upgrade', (req, socket, head) => {
+      upstreamWss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on('message', (data) => ws.send(`dsh-ws:${data.toString('utf8')}`));
+      });
+    });
+    await new Promise((r) => upstreamServer.listen(upstreamPort, '127.0.0.1', r));
+
+    const gw = await startGateway({
+      port: 0,
+      udpAltPort: 0,
+      dataDir: gwDataDir,
+      certDir: path.join(gwDataDir, 'certs'),
+      adminUser: ADMIN_EMAIL,
+      adminPassword: ADMIN_PASSWORD,
+      allowSignup: false,
+      maxNetworksPerUser: 5,
+      defaultMaxPeers: 8,
+      relayRateKbps: 10240,
+      publicUrl: 'https://zr.local',
+    });
+
+    const lanChild = spawn(process.execPath, [LAN_GATE_SCRIPT], {
+      env: {
+        ...process.env,
+        DSH_HOME: pluginHome,
+        LAN_GATE_PORT: String(lanPort),
+        LAN_GATE_HOST: '127.0.0.1',
+        LAN_GATE_TARGET_PORT: String(upstreamPort),
+        LAN_GATE_RELAY_SECRET: relaySecret,
+        LAN_GATE_HOSTED_SECRET: hostedSecret,
+        LAN_GATE_HOSTED_PORT: String(hostedLoopPort),
+        LAN_GATE_HOSTED_ENABLED: '1',
+        LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT: 'true',
+        LAN_GATE_HOSTED_GRANT_VERIFY_URL: `http://127.0.0.1:${upstreamPort}/_dsh/zen-remote/hosted/redeem-grant`,
+        LAN_GATE_NO_BROWSER: '1',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let wsClient = null;
+    let peerEngine = null;
+    let splice = null;
+    const relayPool = createRelayPool({
+      stateFile: path.join(pluginHome, 'zen-remote-state.json'),
+      skipPersistedServers: true,
+    });
+
+    try {
+      await waitFor(() => canConnectTcp(lanPort), 5000);
+      await waitFor(() => canConnectTcp(hostedLoopPort), 5000);
+
+      const login = await httpRequest(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: ADMIN_EMAIL, password: ADMIN_PASSWORD },
+      });
+      assert.equal(login.status, 200);
+      const adminCookie = login.setCookies[0].split(';', 1)[0];
+
+      const netRes = await httpRequest(gw.base, 'POST', '/api/v1/networks', {
+        cookie: adminCookie,
+        body: { name: 'Cross E2E Net', admissionMode: 'both', maxPeers: 8 },
+      });
+      assert.equal(netRes.status, 200);
+      const rotRes = await httpRequest(gw.base, 'POST', `/api/v1/networks/${netRes.json.data.id}/rotate-key`, {
+        cookie: adminCookie,
+        body: { inviteMaxUses: 8, inviteTtlHours: 1 },
+      });
+      const network = rotRes.json.data;
+
+      const identity = ensurePeerIdentity(path.join(pluginHome, 'zen-remote-state.json'));
+      const routeId = deriveHostedRouteId(network.id, identity.nodeId);
+
+      let guidance = null;
+      splice = new HostedSpliceClient({
+        getHostedPort: () => hostedLoopPort,
+        getHostedSecret: () => hostedSecret,
+        sendFrame: (buf) => peerEngine.sendHostedFrame(buf),
+      });
+
+      peerEngine = createPeerEngine({
+        stateFile: path.join(pluginHome, 'zen-remote-state.json'),
+        identity,
+        relayPool,
+        relayHandler: () => undefined,
+        relaySecret: () => relaySecret,
+        serverName: () => 'Cross-E2E-Desktop',
+        onHostedFrame: (buf) => splice.handleFrame(buf),
+        onHostedGuidance: (g) => {
+          guidance = g;
+        },
+        onHostedUpdated: () => {
+          void manager.syncNow();
+        },
+      });
+
+      manager = new HostedPwaManager({
+        dshHome: pluginHome,
+        identity,
+        getContext: () => peerEngine.hostedContext(),
+        getLocalGatewayPort: () => lanPort,
+        getHostedSecret: () => hostedSecret,
+        allowedModes: ['gateway-tls'],
+        onGuidance: (g) => {
+          guidance = g;
+        },
+      });
+
+      const joinRes = await peerEngine.joinNetwork(`zr-net+insecure://127.0.0.1:${gw.port}/${network.id}#${network.joinKey}`);
+      assert.equal(joinRes.ok, true);
+      await waitFor(() => guidance !== null && peerEngine.status().gatewayState === 'authorized', 5000);
+      assert.equal(guidance.status, 'unconfigured_external');
+      assert.equal(guidance.reason, 'external_domain_required');
+      assert.equal(guidance.tutorialUrl, 'https://zen-remote.com/docs/gateway');
+
+      // Enable wildcard domain via admin settings -> hosted-pwa-updated -> manager syncs readiness
+      const patchRes = await httpRequest(gw.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { pwaTunnelEnabled: true, pwaBaseDomain: 'zr.local', pwaAllowUserSubdomain: true },
+      });
+      assert.equal(patchRes.status, 200);
+
+      await waitFor(async () => {
+        if (guidance?.status !== 'ready') return false;
+        const st = await httpRequest(gw.base, 'GET', `/api/v1/hosted-pwa/status?routeId=${routeId}`);
+        return st.status === 200 && st.json?.data?.state === 'ready';
+      }, 5000);
+
+      // Generate preapproved QR ticket on lan-gate
+      const autoHost = `d-${routeId}.zr.local`;
+      const ticketRes = await httpRequest(`http://127.0.0.1:${lanPort}`, 'POST', '/lan-gate/hosted/preapproved-ticket', {
+        body: { name: 'iPhone 16 Pro' },
+        sendOrigin: false,
+      });
+      assert.equal(ticketRes.status, 200);
+      assert.equal(ticketRes.json.fqdn, autoHost);
+      assert.ok(ticketRes.json.loginUrl.startsWith(`https://${autoHost}/lan-gate/hosted/redeem?ticket=`));
+      const redeemPath = new URL(ticketRes.json.loginUrl).pathname + new URL(ticketRes.json.loginUrl).search;
+
+      // Redeem through real gateway-server Host routing -> PeerEngine 0x5A48 -> HostedSpliceClient ZRH1P -> lan-gate
+      const redeemRes = await httpRequest(gw.base, 'GET', redeemPath, {
+        headers: { host: autoHost, accept: 'application/json' },
+      });
+      assert.equal(redeemRes.status, 200, redeemRes.text);
+      const lgCookieHdr = redeemRes.setCookies.find((c) => c.startsWith('lg_device='));
+      assert.ok(lgCookieHdr && lgCookieHdr.includes('Secure'), 'redeemed cookie must carry Secure over hosted ingress');
+      const deviceCookie = lgCookieHdr.split(';', 1)[0];
+
+      // Hosted security: /lan-gate/status blocked via gateway tunnel
+      const adminBlocked = await httpRequest(gw.base, 'GET', '/lan-gate/status', {
+        headers: { host: autoHost },
+        cookie: deviceCookie,
+      });
+      assert.equal(adminBlocked.status, 403);
+      assert.equal(adminBlocked.json?.reason, 'hosted-forbidden');
+
+      // Cookie & forged header stripping across real gateway -> lan-gate -> upstream
+      const apiRes = await httpRequest(gw.base, 'GET', '/hello-e2e', {
+        headers: {
+          host: autoHost,
+          'x-zen-remote-user': 'attacker',
+        },
+        cookie: `zr_gw_session=secret-gw; ${deviceCookie}`,
+      });
+      assert.equal(apiRes.status, 200, apiRes.text);
+      assert.equal(apiRes.json.spoofedHeader, null);
+      assert.equal(apiRes.json.xfp, 'https');
+      const forwardedCookie = observedUpstream.at(-1)?.headers.cookie ?? '';
+      assert.ok(!forwardedCookie.includes('zr_gw_session'), 'gateway must strip zr_gw_session');
+
+      // Real WebSocket round-trip through full pipeline
+      wsClient = new WebSocket(`ws://127.0.0.1:${gw.port}/live-ws`, {
+        headers: { host: autoHost, cookie: deviceCookie },
+      });
+      await new Promise((resolve, reject) => {
+        wsClient.once('open', resolve);
+        wsClient.once('error', reject);
+      });
+      wsClient.send('real-full-stack');
+      const wsReply = await new Promise((resolve, reject) => {
+        wsClient.once('message', (msg) => resolve(msg.toString('utf8')));
+        setTimeout(() => reject(new Error('WS echo timeout')), 3000);
+      });
+      assert.equal(wsReply, 'dsh-ws:real-full-stack');
+      wsClient.close();
+      wsClient = null;
+
+      // Custom subdomain assignment -> manager updates lan-gate -> new subdomain serves, old auto returns 404
+      const customPatch = await httpRequest(gw.base, 'PATCH', `/api/v1/networks/${network.id}/members/${identity.nodeId}`, {
+        cookie: adminCookie,
+        body: { pwaSubdomain: 'macbook' },
+      });
+      assert.equal(customPatch.status, 200);
+      await waitFor(() => manager.assignment?.fqdn === 'macbook.zr.local', 5000);
+
+      const customGet = await httpRequest(gw.base, 'GET', '/custom-check', {
+        headers: { host: 'macbook.zr.local' },
+        cookie: deviceCookie,
+      });
+      assert.equal(customGet.status, 200);
+      assert.equal(customGet.json.url, '/custom-check');
+
+      const oldAutoGet = await httpRequest(gw.base, 'GET', '/custom-check', {
+        headers: { host: autoHost },
+        cookie: deviceCookie,
+      });
+      assert.equal(oldAutoGet.status, 404);
+
+      // Console-minted single-use pre-authorized grant (?grant=...) flow through custom subdomain
+      const grantRes = await httpRequest(
+        gw.base,
+        'POST',
+        `/api/v1/networks/${network.id}/members/${identity.nodeId}/pwa-grant`,
+        {
+          cookie: adminCookie,
+          body: { autoApprove: true },
+        },
+      );
+      assert.equal(grantRes.status, 201, grantRes.text);
+      assert.equal(grantRes.json.data.fqdn, 'macbook.zr.local');
+      assert.ok(grantRes.json.data.loginUrl.startsWith('https://macbook.zr.local/lan-gate/hosted/redeem?grant='));
+      const grantPath = new URL(grantRes.json.data.loginUrl).pathname + new URL(grantRes.json.data.loginUrl).search;
+
+      const grantRedeem = await httpRequest(gw.base, 'GET', grantPath, {
+        headers: { host: 'macbook.zr.local' },
+      });
+      assert.equal(grantRedeem.status, 303, grantRedeem.text);
+      assert.equal(grantRedeem.headers.location, '/');
+      const grantCookieHdr = grantRedeem.setCookies.find((c) => c.startsWith('lg_device='));
+      assert.ok(grantCookieHdr && grantCookieHdr.includes('Secure'), 'grant cookie must carry Secure over hosted ingress');
+      const grantCookie = grantCookieHdr.split(';', 1)[0];
+
+      const grantAuthedGet = await httpRequest(gw.base, 'GET', '/grant-e2e-check', {
+        headers: { host: 'macbook.zr.local' },
+        cookie: grantCookie,
+      });
+      assert.equal(grantAuthedGet.status, 200);
+      assert.equal(grantAuthedGet.json.url, '/grant-e2e-check');
+
+      const grantReplay = await httpRequest(gw.base, 'GET', grantPath, {
+        headers: { host: 'macbook.zr.local' },
+      });
+      assert.equal(grantReplay.status, 403);
+    } finally {
+      if (wsClient) wsClient.terminate();
+      for (const c of upstreamWss.clients) c.terminate();
+      upstreamWss.close();
+      upstreamServer.closeAllConnections?.();
+      upstreamServer.close();
+      manager?.stop();
+      splice?.reset();
+      peerEngine?.stop();
+      relayPool.stop();
+      if (lanChild.exitCode === null) {
+        const exited = new Promise((resolve) => lanChild.once('exit', resolve));
+        lanChild.kill('SIGTERM');
+        await Promise.race([exited, new Promise((r) => setTimeout(r, 2000))]);
+        if (lanChild.exitCode === null) lanChild.kill('SIGKILL');
+      }
+      await gw.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});

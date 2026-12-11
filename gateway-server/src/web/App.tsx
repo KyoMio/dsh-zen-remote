@@ -114,6 +114,20 @@ function authErrorToKey(err: unknown): LocaleKey {
       return 'error.invalidApiKey';
     case 'NOTE_TOO_LONG':
       return 'error.noteTooLong';
+    case 'INVALID_DOMAIN':
+      return 'error.invalidDomain';
+    case 'INVALID_SUBDOMAIN':
+      return 'error.invalidSubdomain';
+    case 'SUBDOMAIN_RESERVED':
+      return 'error.subdomainReserved';
+    case 'DUPLICATE_PWA_SUBDOMAIN':
+      return 'error.duplicatePwaSubdomain';
+    case 'USER_SUBDOMAIN_DISABLED':
+      return 'error.userSubdomainDisabled';
+    case 'PWA_BASE_DOMAIN_REQUIRED':
+      return 'error.pwaBaseDomainRequired';
+    case 'PWA_BASE_DOMAIN_TLS_LOCKED':
+      return 'error.pwaBaseDomainTlsLocked';
     case 'NETWORK_ERROR':
     case 'NO_TRANSPORT':
       return 'error.network';
@@ -664,6 +678,23 @@ export function App() {
     [refreshTopology, showToast],
   );
 
+  const handleEditMemberSubdomain = useCallback(
+    async (networkId: string, nodeId: string, pwaSubdomain: string | null): Promise<LocaleKey | null> => {
+      setActionBusy(true);
+      try {
+        await client.patchMember(networkId, nodeId, { pwaSubdomain });
+        await refreshTopology(networkId);
+        showToast('toast.saved');
+        return null;
+      } catch (err) {
+        return authErrorToKey(err);
+      } finally {
+        setActionBusy(false);
+      }
+    },
+    [refreshTopology, showToast],
+  );
+
   const handlePatchNetwork = useCallback(
     async (networkId: string, patch: NetworkPatchInput): Promise<boolean> => {
       setActionBusy(true);
@@ -902,6 +933,7 @@ export function App() {
             quota={state.quota}
             locale={locale}
             latestPluginVersion={state.adminRuntime?.update?.latestPluginVersion ?? null}
+            isAdmin={isAdmin}
             onPatchNetwork={(patch) => handlePatchNetwork(selected.id, patch)}
             onDeleteNetwork={() => handleDeleteNetwork(selected.id)}
             onRotateInviteKey={() => handleRotateInviteKey(selected.id)}
@@ -909,6 +941,9 @@ export function App() {
             onMemberAction={(nodeId, action) => void handleMemberAction(selected.id, nodeId, action)}
             onRenameMember={(nodeId, name) => void handleRenameMember(selected.id, nodeId, name)}
             onEditNote={(nodeId, note) => void handleEditMemberNote(selected.id, nodeId, note)}
+            onEditSubdomain={(nodeId, pwaSubdomain) => handleEditMemberSubdomain(selected.id, nodeId, pwaSubdomain)}
+            onMintPwaGrant={(nodeId, autoApprove) => client.mintDevicePwaGrant(selected.id, nodeId, { autoApprove })}
+            onOpenAdminGateway={() => setView('admin')}
             onRemoveMember={(nodeId) => void handleRemoveMember(selected.id, nodeId)}
           />
         ) : (

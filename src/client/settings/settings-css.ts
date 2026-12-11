@@ -273,4 +273,11 @@ body[data-ds-dark-theme] [data-zen-remote="settings"] .zr-settings-version-pill 
   color: inherit;
   text-decoration: underline;
 }
+[data-zen-remote="settings"] .zr-settings-ticket {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding-top: 8px;
+}
 `

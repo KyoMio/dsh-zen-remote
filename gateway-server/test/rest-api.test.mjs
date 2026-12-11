@@ -829,6 +829,9 @@ describe('REST API /api/v1（主服务器）', () => {
         sessionTtlDays: 7,
         autoUpdateEnabled: true,
         forceRelay: false,
+        pwaTunnelEnabled: false,
+        pwaBaseDomain: null,
+        pwaAllowUserSubdomain: true,
         advancedTuning: DEFAULT_ADVANCED_TUNING,
         defaultGroupId: 'grp_default',
         smtp: {
