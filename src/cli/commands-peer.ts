@@ -2,6 +2,7 @@ import { promptOrFail, MissingRequiredOptionError } from './bootstrap.js'
 import { parseGatewayJoinInput } from '../peer/crypto.js'
 import type { ParsedGatewayJoinInput } from '../peer/crypto.js'
 import { OFFICIAL_PAIRING_ORIGIN } from '../official-pairing-origin.js'
+import { isOfficialGatewayOrigin } from '../hosted-pwa/manager.js'
 import {
   CLIENT_PEER_STATUS_ROUTE,
   CLIENT_PEER_JOIN_ROUTE,
@@ -295,7 +296,14 @@ async function resolveInvite(ctx: CliExecutionContext): Promise<{ raw: string; p
  * JSON document on stdout with every human line on stderr — failures
  * included (`ok:false` / `submitted` / `ready:false` / `reason`).
  */
-export async function runPeerJoinCommand(ctx: CliExecutionContext): Promise<number> {
+export interface PeerJoinHooks {
+  onPathPicked?: (path: 'official_oauth' | 'self_hosted_invite') => Promise<void> | void
+}
+
+export async function runPeerJoinCommand(
+  ctx: CliExecutionContext,
+  hooks?: PeerJoinHooks,
+): Promise<number> {
   const { t, ipc, args } = ctx
   const out = ctx.stdout
   const human = args.options.json ? ctx.stderr ?? process.stderr : out
@@ -333,8 +341,15 @@ export async function runPeerJoinCommand(ctx: CliExecutionContext): Promise<numb
       || args.options.oauthDevice === true
     const officialHost = officialHostOf()
     const providedTarget = ctx.args.target ?? ctx.args.options.invite
+    let notifiedPath: 'official_oauth' | 'self_hosted_invite' | undefined
+    const notifyPathPicked = async (path: 'official_oauth' | 'self_hosted_invite'): Promise<void> => {
+      if (notifiedPath === path) return
+      notifiedPath = path
+      await hooks?.onPathPicked?.(path)
+    }
 
     if (explicitOAuth) {
+      await notifyPathPicked('official_oauth')
       if (
         (args.options.oauthBrowser === true && args.options.oauthDevice === true)
         || args.options.noWait
@@ -380,6 +395,13 @@ export async function runPeerJoinCommand(ctx: CliExecutionContext): Promise<numb
         0,
       )
       useOfficialOAuth = pickedMode === 0
+      await notifyPathPicked(useOfficialOAuth ? 'official_oauth' : 'self_hosted_invite')
+    } else if (!useOfficialOAuth && providedTarget !== undefined) {
+      await notifyPathPicked(
+        OFFICIAL_PAIRING_ORIGIN !== '' && isOfficialGatewayOrigin(providedTarget, OFFICIAL_PAIRING_ORIGIN)
+          ? 'official_oauth'
+          : 'self_hosted_invite',
+      )
     }
 
     if (args.options.name !== undefined && !(await writeDisplayName(ctx, args.options.name))) return 1
@@ -415,9 +437,17 @@ export async function runPeerJoinCommand(ctx: CliExecutionContext): Promise<numb
 
     if (!useOfficialOAuth) {
       const resolvedJoin = await resolveInvite(ctx)
-      if (resolvedJoin === null) return 1
+      if (resolvedJoin === null) {
+        await notifyPathPicked('self_hosted_invite')
+        return 1
+      }
       gatewayAddress = resolvedJoin.raw
       parsedJoin = resolvedJoin.parsed
+      await notifyPathPicked(
+        OFFICIAL_PAIRING_ORIGIN !== '' && isOfficialGatewayOrigin(gatewayAddress, OFFICIAL_PAIRING_ORIGIN)
+          ? 'official_oauth'
+          : 'self_hosted_invite',
+      )
       if (parsedJoin.kind === 'gateway') {
         gatewayEmail = (await promptOrFail({
           optionName: 'email',

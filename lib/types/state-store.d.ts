@@ -102,6 +102,7 @@ export interface ZenRemoteStateFile {
     pairingOAuth?: PairingOAuthRecord;
     telemetrySalt?: string;
     telemetryPrompted?: boolean;
+    telemetryOptOut?: boolean;
     telemetryLastHeartbeatDay?: string;
     telemetryDailyCounters?: TelemetryDailyCounters;
 }
@@ -274,6 +275,7 @@ export declare function writePairingOAuth(filePath: string, record: PairingOAuth
 export declare function readTelemetryState(filePath: string): {
     telemetrySalt?: string;
     telemetryPrompted: boolean;
+    telemetryOptOut: boolean;
     telemetryLastHeartbeatDay?: string;
     telemetryDailyCounters?: TelemetryDailyCounters;
 };
@@ -282,6 +284,8 @@ export declare function markTelemetryPrompted(filePath: string, prompted?: boole
 export declare function writeTelemetryProgress(filePath: string, patch: {
     lastHeartbeatDay?: string | null;
     dailyCounters?: TelemetryDailyCounters | null;
+    optOut?: boolean;
+    prompted?: boolean;
 }): void;
 /**
  * The local TOFU anchor for one peer's public key (PG-2), the defense

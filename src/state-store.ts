@@ -129,6 +129,7 @@ export interface ZenRemoteStateFile {
   pairingOAuth?: PairingOAuthRecord
   telemetrySalt?: string
   telemetryPrompted?: boolean
+  telemetryOptOut?: boolean
   telemetryLastHeartbeatDay?: string
   telemetryDailyCounters?: TelemetryDailyCounters
 }
@@ -314,6 +315,9 @@ function readStateFileStrict(filePath: string): ZenRemoteStateFile {
     if (typeof parsed.telemetryPrompted === 'boolean') {
       state.telemetryPrompted = parsed.telemetryPrompted
     }
+    if (typeof parsed.telemetryOptOut === 'boolean') {
+      state.telemetryOptOut = parsed.telemetryOptOut
+    }
     if (typeof parsed.telemetryLastHeartbeatDay === 'string' && TELEMETRY_DAY_PATTERN.test(parsed.telemetryLastHeartbeatDay)) {
       state.telemetryLastHeartbeatDay = parsed.telemetryLastHeartbeatDay
     }
@@ -414,6 +418,9 @@ export function writeStateFile(filePath: string, updater: (current: ZenRemoteSta
   }
   if (typeof merged.telemetryPrompted === 'boolean') {
     out.telemetryPrompted = merged.telemetryPrompted
+  }
+  if (typeof merged.telemetryOptOut === 'boolean') {
+    out.telemetryOptOut = merged.telemetryOptOut
   }
   if (typeof merged.telemetryLastHeartbeatDay === 'string' && TELEMETRY_DAY_PATTERN.test(merged.telemetryLastHeartbeatDay)) {
     out.telemetryLastHeartbeatDay = merged.telemetryLastHeartbeatDay
@@ -812,6 +819,7 @@ export function writePairingOAuth(filePath: string, record: PairingOAuthRecord |
 export function readTelemetryState(filePath: string): {
   telemetrySalt?: string
   telemetryPrompted: boolean
+  telemetryOptOut: boolean
   telemetryLastHeartbeatDay?: string
   telemetryDailyCounters?: TelemetryDailyCounters
 } {
@@ -819,6 +827,7 @@ export function readTelemetryState(filePath: string): {
   return {
     ...(state.telemetrySalt !== undefined ? { telemetrySalt: state.telemetrySalt } : {}),
     telemetryPrompted: state.telemetryPrompted === true,
+    telemetryOptOut: state.telemetryOptOut === true,
     ...(state.telemetryLastHeartbeatDay !== undefined ? { telemetryLastHeartbeatDay: state.telemetryLastHeartbeatDay } : {}),
     ...(state.telemetryDailyCounters !== undefined ? { telemetryDailyCounters: state.telemetryDailyCounters } : {}),
   }
@@ -843,7 +852,12 @@ export function markTelemetryPrompted(filePath: string, prompted = true): void {
 
 export function writeTelemetryProgress(
   filePath: string,
-  patch: { lastHeartbeatDay?: string | null; dailyCounters?: TelemetryDailyCounters | null },
+  patch: {
+    lastHeartbeatDay?: string | null
+    dailyCounters?: TelemetryDailyCounters | null
+    optOut?: boolean
+    prompted?: boolean
+  },
 ): void {
   writeStateFile(filePath, (current) => {
     const next: ZenRemoteStateFile = { ...current, version: 1 }
@@ -856,6 +870,12 @@ export function writeTelemetryProgress(
       next.telemetryDailyCounters = patch.dailyCounters === null || patch.dailyCounters === undefined
         ? undefined
         : normalizeTelemetryDailyCounters(patch.dailyCounters)
+    }
+    if ('optOut' in patch && typeof patch.optOut === 'boolean') {
+      next.telemetryOptOut = patch.optOut ? true : undefined
+    }
+    if ('prompted' in patch && typeof patch.prompted === 'boolean') {
+      next.telemetryPrompted = patch.prompted
     }
     return next
   })

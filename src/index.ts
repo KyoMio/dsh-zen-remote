@@ -3003,9 +3003,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           ? rawMax
           : DEFAULT_MAX_UPLOAD_BYTES
         res.once('finish', () => {
-          if (res.statusCode >= 200 && res.statusCode < 300) {
-            telemetryClient.incrementCounter('remoteUploads')
-          } else if (res.statusCode >= 500) {
+          if (res.statusCode >= 500) {
             telemetryClient.recordError({ subsystem: 'share_export', errorCode: 'upload_failed', httpStatus: res.statusCode })
           }
         })

@@ -77,6 +77,7 @@ export interface CreateTelemetryClientOptions {
     initialHeartbeatDelayMs?: number;
     flushIntervalMs?: number;
     heartbeatCheckIntervalMs?: number;
+    counterPersistDelayMs?: number;
     fetchTimeoutMs?: number;
 }
 export interface TelemetryClient {

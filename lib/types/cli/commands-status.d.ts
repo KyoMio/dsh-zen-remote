@@ -11,7 +11,7 @@
  * renderer is shared with `commands-client.ts` (`client list` prints the
  * same rows), so the two surfaces cannot drift.
  */
-import type { CliIpcRequestResult } from './ipc-client.js';
+import type { CliIpcClient, CliIpcRequestResult } from './ipc-client.js';
 import type { CliTranslator } from './i18n.js';
 import type { CliExecutionContext } from './context.js';
 /** One pool `servers` row (client/status), defensively typed — the command
@@ -70,5 +70,12 @@ export declare function renderPeerSection(t: CliTranslator, peer: ServerRow | nu
  * answered status, 1 when the ping itself or the debug round-trip failed.
  */
 export declare function runStatusCommand(ctx: CliExecutionContext): Promise<number>;
+export declare function requestTelemetryAck(ipc: CliIpcClient, enabled: boolean): Promise<{
+    ok: true;
+    body: ServerRow;
+} | {
+    ok: false;
+    envDisabledReason?: string;
+}>;
 export declare function runTelemetryCommand(ctx: CliExecutionContext, action: 'on' | 'off' | 'status' | 'preview'): Promise<number>;
 //# sourceMappingURL=commands-status.d.ts.map

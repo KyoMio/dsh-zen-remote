@@ -23,8 +23,7 @@ import {
   CLIENT_TELEMETRY_PREVIEW_ROUTE,
   CLIENT_TELEMETRY_STEP_ROUTE,
 } from '../client-routes.js'
-import type { CliIpcRequestResult } from './ipc-client.js'
-import type { CliPingResponse } from './ipc-client.js'
+import type { CliIpcClient, CliIpcRequestResult, CliPingResponse } from './ipc-client.js'
 import type { CliTranslator } from './i18n.js'
 import type { CliExecutionContext } from './context.js'
 
@@ -417,7 +416,7 @@ function renderTelemetryStatusLine(t: CliTranslator, telemetry: ServerRow): stri
       : 'env'
     return t('status.telemetry.label', { state: t('status.telemetry.envDisabled', { reason }) })
   }
-  if (telemetry.enabled === false) {
+  if (telemetry.enabled === false || telemetry.effectiveEnabled === false) {
     return t('status.telemetry.label', { state: t('status.telemetry.disabled') })
   }
   if (telemetry.prompted !== true) {
@@ -494,6 +493,26 @@ export async function runStatusCommand(ctx: CliExecutionContext): Promise<number
   return 0
 }
 
+export async function requestTelemetryAck(
+  ipc: CliIpcClient,
+  enabled: boolean,
+): Promise<{ ok: true; body: ServerRow } | { ok: false; envDisabledReason?: string }> {
+  try {
+    const ackRes = await ipc.request('POST', CLIENT_TELEMETRY_ACK_ROUTE, { enabled })
+    const body = plainOf(ackRes.body)
+    if (ackRes.status >= 200 && ackRes.status < 300 && body?.ok === true && body.applied === true) {
+      return { ok: true, body }
+    }
+    const detail = plainOf(body?.data) ?? body
+    if (detail?.envDisabled === true && typeof detail.envDisabledReason === 'string') {
+      return { ok: false, envDisabledReason: detail.envDisabledReason }
+    }
+    return { ok: false }
+  } catch {
+    return { ok: false }
+  }
+}
+
 export async function runTelemetryCommand(
   ctx: CliExecutionContext,
   action: 'on' | 'off' | 'status' | 'preview',
@@ -514,25 +533,24 @@ export async function runTelemetryCommand(
     return 0
   }
   const enabled = action === 'on'
-  let ackRes: CliIpcRequestResult
-  try {
-    ackRes = await ipc.request('POST', CLIENT_TELEMETRY_ACK_ROUTE, { enabled })
-  } catch {
-    out.write(`${t('setup.telemetry.ackFailed')}\n`)
-    return 1
+  if (enabled) {
+    const preview = await fetchBody(() => ipc.request('GET', CLIENT_TELEMETRY_PREVIEW_ROUTE))
+    if (preview === null || preview.prompted !== true) {
+      const disclosureOut = args.options.json ? (ctx.stderr ?? process.stderr) : out
+      disclosureOut.write(`${t('setup.telemetry.disclosure')}\n`)
+    }
   }
-  const body = plainOf(ackRes.body)
-  if (ackRes.status < 200 || ackRes.status >= 300 || body?.ok !== true || body.applied !== true) {
-    const detail = plainOf(body?.data) ?? body
-    if (detail?.envDisabled === true && typeof detail.envDisabledReason === 'string') {
-      out.write(`${t('status.telemetry.envDisabled', { reason: detail.envDisabledReason })}\n`)
+  const ack = await requestTelemetryAck(ipc, enabled)
+  if (!ack.ok) {
+    if (ack.envDisabledReason !== undefined) {
+      out.write(`${t('status.telemetry.envDisabled', { reason: ack.envDisabledReason })}\n`)
     } else {
       out.write(`${t('setup.telemetry.ackFailed')}\n`)
     }
     return 1
   }
   if (args.options.json) {
-    out.write(`${JSON.stringify(body, null, 2)}\n`)
+    out.write(`${JSON.stringify(ack.body, null, 2)}\n`)
     return 0
   }
   out.write(`${t(enabled ? 'setup.telemetry.kept' : 'setup.telemetry.disabled')}\n`)

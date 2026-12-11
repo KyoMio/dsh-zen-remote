@@ -43,7 +43,7 @@ import type { CliExecutionContext } from './context.js'
 import type { CliIpcClient, CliPingResponse } from './ipc-client.js'
 import { createTranslator, resolveCliLang } from './i18n.js'
 import type { CliTranslator } from './i18n.js'
-import { fetchBody, plainOf, serverLineText } from './commands-status.js'
+import { fetchBody, plainOf, requestTelemetryAck, serverLineText } from './commands-status.js'
 import type { ServerRow } from './commands-status.js'
 import {
   runHostDevicePairCommand,
@@ -59,7 +59,6 @@ import { WIZARD_STATUS_ROUTE, WIZARD_CADDY_STOP_ROUTE, WIZARD_TUNNEL_STOP_ROUTE 
 import {
   CLIENT_PEER_STATUS_ROUTE,
   CLIENT_STATUS_ROUTE,
-  CLIENT_TELEMETRY_ACK_ROUTE,
   CLIENT_TELEMETRY_PREVIEW_ROUTE,
   CLIENT_TELEMETRY_STEP_ROUTE,
 } from '../client-routes.js'
@@ -282,7 +281,11 @@ interface SetupBranchOutcome {
   path: TelemetrySetupPath
 }
 
-async function runHostBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Promise<SetupBranchOutcome> {
+async function runHostBranch(
+  ctx: SetupCommandContext,
+  ipc: CliIpcClient,
+  onPathPicked: (path: TelemetrySetupPath) => Promise<void>,
+): Promise<SetupBranchOutcome> {
   const { t, args } = ctx
   const out = ctx.stdout
   const options = args.options
@@ -330,6 +333,7 @@ async function runHostBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Promi
   }
 
   const resolvedPath = toHostTelemetryPath(keep ? textOf(wizard, 'mode') : (mode ?? 'lan'))
+  await onPathPicked(resolvedPath)
 
   if (!keep && mode !== undefined) {
     const startCode = await runHostIngressStartCommand(
@@ -384,12 +388,17 @@ function printClientList(ctx: SetupCommandContext, servers: readonly ServerRow[]
   for (const row of servers) ctx.stdout.write(`  ${serverLineText(t, row)}\n`)
 }
 
-async function runClientBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Promise<SetupBranchOutcome> {
+async function runClientBranch(
+  ctx: SetupCommandContext,
+  ipc: CliIpcClient,
+  onPathPicked: (path: TelemetrySetupPath) => Promise<void>,
+): Promise<SetupBranchOutcome> {
   const { t, args } = ctx
   const out = ctx.stdout
   const options = args.options
 
   printStepHeader(ctx, 'setup.step2ClientTitle')
+  await onPathPicked('desktop_pair')
 
   const hostUrl = options.hostUrl ?? args.target
   const providedPair = hostUrl !== undefined && options.code !== undefined
@@ -483,7 +492,11 @@ async function runClientBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Pro
  * join POST and the bounded admission wait), then summarize the node state
  * next to the local gateway state.
  */
-async function runPeerBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Promise<SetupBranchOutcome> {
+async function runPeerBranch(
+  ctx: SetupCommandContext,
+  ipc: CliIpcClient,
+  onPathPicked: (path: TelemetrySetupPath) => Promise<void>,
+): Promise<SetupBranchOutcome> {
   const { t, args } = ctx
   const out = ctx.stdout
   const options = args.options
@@ -492,6 +505,7 @@ async function runPeerBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Promi
 
   const invite = options.invite ?? args.target
   const explicitOAuth = options.oauth === true || options.oauthBrowser === true || options.oauthDevice === true
+  let pickedPath: TelemetrySetupPath | undefined
   const resolvePeerPath = (peerStatus: ServerRow | null): TelemetrySetupPath => {
     if (explicitOAuth) return 'official_oauth'
     const origin = textOf(peerStatus, 'gatewayOrigin')
@@ -501,19 +515,28 @@ async function runPeerBranch(ctx: SetupCommandContext, ipc: CliIpcClient): Promi
     if (invite !== undefined && isOfficialGatewayOrigin(invite, OFFICIAL_PAIRING_ORIGIN)) {
       return 'official_oauth'
     }
-    return 'self_hosted_invite'
+    return pickedPath ?? 'self_hosted_invite'
   }
   const current = await fetchBody(() => ipc.request('GET', CLIENT_PEER_STATUS_ROUTE))
   const alreadyIn = current?.configured === true
   const keepCurrent = alreadyIn && invite === undefined && !explicitOAuth && ctx.interactive && ctx.prompter !== undefined
     ? await ctx.prompter.confirm(t('setup.peerKeepQuestion'), true)
     : alreadyIn && invite === undefined && !explicitOAuth
-  if (!keepCurrent) {
+  if (keepCurrent) {
+    const keepPath = resolvePeerPath(current)
+    pickedPath = keepPath
+    await onPathPicked(keepPath)
+  } else {
     // The SAME join flow `peer join` uses; the invite rides the positional
     // or the carried `--invite`, so the inner flow reads the same values.
     const pairArgv = ['peer', 'join', ...carryOptionArgs(options)]
     if (options.invite === undefined && invite !== undefined) pairArgv.push(invite)
-    const joinCode = await runPeerJoinCommand(commandCtx(ctx, pairArgv, ipc))
+    const joinCode = await runPeerJoinCommand(commandCtx(ctx, pairArgv, ipc), {
+      onPathPicked: async (path) => {
+        pickedPath = path
+        await onPathPicked(path)
+      },
+    })
     if (joinCode !== 0) {
       const failedStatus = await fetchBody(() => ipc.request('GET', CLIENT_PEER_STATUS_ROUTE))
       return { exitCode: joinCode, path: resolvePeerPath(failedStatus) }
@@ -569,6 +592,17 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
   const { t } = ctx
   const waitSeconds = Math.max(0.05, ctx.args.options.wait)
 
+  let explicitTelemetryHandled = false
+  if (ctx.args.options.telemetry === 'off') {
+    const ack = await requestTelemetryAck(ipc, false)
+    if (!ack.ok) {
+      ctx.stdout.write(`${ack.envDisabledReason !== undefined ? t('status.telemetry.envDisabled', { reason: ack.envDisabledReason }) : t('setup.telemetry.ackFailed')}\n`)
+      return 1
+    }
+    ctx.stdout.write(`${t('setup.telemetry.disabled')}\n`)
+    explicitTelemetryHandled = true
+  }
+
   const target = await resolveTargetRole(ctx, up.ping)
   if (target === undefined) return 1
 
@@ -594,6 +628,7 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
 
   const telemetryFlowId = randomBytes(8).toString('hex')
   let telemetryAvailable = false
+  let rolePickedEmitted = false
   const emitCliStep = async (
     stage: 'role_picked' | 'setup_completed',
     outcome: 'ok' | 'fail',
@@ -611,50 +646,45 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
       })
     } catch {}
   }
+  const emitRolePicked = async (stepPath: TelemetrySetupPath): Promise<void> => {
+    if (rolePickedEmitted) return
+    rolePickedEmitted = true
+    await emitCliStep('role_picked', 'ok', stepPath)
+  }
   const runTelemetryDisclosure = async (): Promise<boolean> => {
-    const telemetryPreview = await fetchBody(() => ipc.request('GET', CLIENT_TELEMETRY_PREVIEW_ROUTE))
-    telemetryAvailable = telemetryPreview !== null
-    if (!telemetryAvailable || telemetryPreview === null) return true
+    if (explicitTelemetryHandled) return true
     const explicitFlag = ctx.args.options.telemetry
-    if (explicitFlag !== undefined || (telemetryPreview.prompted === false && telemetryPreview.envDisabled !== true)) {
+    const telemetryPreview = await fetchBody(() => ipc.request('GET', CLIENT_TELEMETRY_PREVIEW_ROUTE))
+    if (telemetryPreview === null && explicitFlag === undefined) {
+      telemetryAvailable = false
+      return true
+    }
+    if (explicitFlag !== undefined || (telemetryPreview !== null && telemetryPreview.prompted === false && telemetryPreview.envDisabled !== true)) {
       let keepTelemetry: boolean
-      if (explicitFlag !== undefined) {
-        keepTelemetry = explicitFlag === 'on'
+      if (explicitFlag === 'on') {
+        if (telemetryPreview === null || telemetryPreview.prompted !== true) {
+          ctx.stdout.write(`${t('setup.telemetry.disclosure')}\n`)
+        }
+        keepTelemetry = true
+      } else if (explicitFlag === 'off') {
+        keepTelemetry = false
       } else {
         ctx.stdout.write(`${t('setup.telemetry.disclosure')}\n`)
-        keepTelemetry = telemetryPreview.enabled !== false
+        keepTelemetry = telemetryPreview?.enabled !== false
         if (ctx.interactive && ctx.prompter !== undefined) {
           keepTelemetry = await ctx.prompter.confirm(t('setup.telemetry.prompt'), true)
         }
       }
-      let ackOk = false
-      let ackEnvReason: string | undefined
-      try {
-        const ackRes = await ipc.request('POST', CLIENT_TELEMETRY_ACK_ROUTE, { enabled: keepTelemetry })
-        const ackBody = plainOf(ackRes.body)
-        if (ackRes.status >= 200 && ackRes.status < 300 && ackBody?.ok === true && ackBody.applied === true) {
-          ackOk = true
-        } else {
-          const detail = plainOf(ackBody?.data) ?? ackBody
-          if (detail?.envDisabled === true && typeof detail.envDisabledReason === 'string') {
-            ackEnvReason = detail.envDisabledReason
-          }
-        }
-      } catch {
-        ackOk = false
-      }
-      if (!ackOk) {
-        if (ackEnvReason !== undefined) {
-          ctx.stdout.write(`${t('status.telemetry.envDisabled', { reason: ackEnvReason })}\n`)
-        } else {
-          ctx.stdout.write(`${t('setup.telemetry.ackFailed')}\n`)
-        }
+      const ack = await requestTelemetryAck(ipc, keepTelemetry)
+      if (!ack.ok) {
+        ctx.stdout.write(`${ack.envDisabledReason !== undefined ? t('status.telemetry.envDisabled', { reason: ack.envDisabledReason }) : t('setup.telemetry.ackFailed')}\n`)
         return false
       }
       if (explicitFlag !== undefined || (ctx.interactive && ctx.prompter !== undefined)) {
         ctx.stdout.write(`${t(keepTelemetry ? 'setup.telemetry.kept' : 'setup.telemetry.disabled')}\n`)
       }
     }
+    telemetryAvailable = true
     try {
       await ipc.request('POST', CLIENT_TELEMETRY_STEP_ROUTE, { kind: 'counter', counter: 'cliSetupRuns' })
     } catch {}
@@ -676,8 +706,7 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
       }
     }
     if (!(await runTelemetryDisclosure())) return 1
-    const hostOutcome = await runHostBranch(ctx, ipc)
-    await emitCliStep('role_picked', 'ok', hostOutcome.path)
+    const hostOutcome = await runHostBranch(ctx, ipc, emitRolePicked)
     await emitCliStep('setup_completed', hostOutcome.exitCode === 0 ? 'ok' : 'fail', hostOutcome.path)
     return hostOutcome.exitCode
   }
@@ -701,8 +730,7 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
       }
     }
     if (!(await runTelemetryDisclosure())) return 1
-    const peerOutcome = await runPeerBranch(ctx, ipc)
-    await emitCliStep('role_picked', 'ok', peerOutcome.path)
+    const peerOutcome = await runPeerBranch(ctx, ipc, emitRolePicked)
     await emitCliStep('setup_completed', peerOutcome.exitCode === 0 ? 'ok' : 'fail', peerOutcome.path)
     return peerOutcome.exitCode
   }
@@ -728,8 +756,7 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
     }
   }
   if (!(await runTelemetryDisclosure())) return 1
-  const clientOutcome = await runClientBranch(ctx, ipc)
-  await emitCliStep('role_picked', 'ok', clientOutcome.path)
+  const clientOutcome = await runClientBranch(ctx, ipc, emitRolePicked)
   await emitCliStep('setup_completed', clientOutcome.exitCode === 0 ? 'ok' : 'fail', clientOutcome.path)
   return clientOutcome.exitCode
 }
