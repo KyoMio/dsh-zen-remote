@@ -942,6 +942,7 @@ export function App() {
             onRenameMember={(nodeId, name) => void handleRenameMember(selected.id, nodeId, name)}
             onEditNote={(nodeId, note) => void handleEditMemberNote(selected.id, nodeId, note)}
             onEditSubdomain={(nodeId, pwaSubdomain) => handleEditMemberSubdomain(selected.id, nodeId, pwaSubdomain)}
+            onMintPwaGrant={(nodeId, autoApprove) => client.mintDevicePwaGrant(selected.id, nodeId, { autoApprove })}
             onOpenAdminGateway={() => setView('admin')}
             onRemoveMember={(nodeId) => void handleRemoveMember(selected.id, nodeId)}
           />

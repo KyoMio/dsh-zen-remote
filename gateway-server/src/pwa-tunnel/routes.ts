@@ -7,12 +7,14 @@ import {
   requestClientIp,
   requestIsHttps,
   requireAdmin,
+  requireUser,
   runHook,
   sendOk,
   type RouteContext,
   type RouteDef,
   type TopologyPwaTunnelSummary,
 } from '../http/auth.js';
+import { loadOwnedNetwork } from '../http/routes-networks.js';
 import {
   normalizeNetworkId,
   normalizeNodeId,
@@ -489,13 +491,106 @@ async function handleAdminVerifyWildcard(ctx: RouteContext): Promise<void> {
   });
 }
 
+async function handleCreatePwaGrant(ctx: RouteContext, params: Record<string, string>): Promise<void> {
+  const user = await requireUser(ctx);
+  const network = await loadOwnedNetwork(ctx, user.id, params['id'] ?? '');
+  const nodeId = normalizeNodeId(params['nodeId'] ?? '');
+  if (nodeId === null) {
+    throw new ApiError(404, 'MEMBER_NOT_FOUND', 'device not found');
+  }
+  const member = (await ctx.store.listMembers(network.id)).find((m) => m.nodeId === nodeId);
+  if (member === undefined) {
+    throw new ApiError(404, 'MEMBER_NOT_FOUND', 'device not found');
+  }
+  if (member.status !== 'authorized') {
+    throw new ApiError(409, 'MEMBER_NOT_AUTHORIZED', 'device is not authorized');
+  }
+  const grants = ctx.pwaTunnel?.grants;
+  if (grants === undefined) {
+    throw new ApiError(503, 'PWA_TUNNEL_UNAVAILABLE', 'mobile PWA grant store is not available');
+  }
+  const state = await computePwaTunnelState({
+    store: ctx.store,
+    tls: ctx.tls,
+    configPublicUrl: ctx.config.publicUrl,
+    req: ctx.req,
+    locale: resolveRequestLocale(ctx),
+  });
+  if (state.status !== 'ready') {
+    throw new ApiError(409, 'PWA_TUNNEL_NOT_READY', 'mobile PWA tunnel is not ready');
+  }
+  if (ctx.pwaTunnel?.isPeerOnline !== undefined && !ctx.pwaTunnel.isPeerOnline(network.id, member.nodeId)) {
+    throw new ApiError(409, 'PEER_OFFLINE', 'device is offline');
+  }
+  const body = await readJsonObjectBody(ctx.req);
+  if (body['autoApprove'] !== undefined && typeof body['autoApprove'] !== 'boolean') {
+    throw new ApiError(400, 'INVALID_REQUEST', 'autoApprove must be a boolean');
+  }
+  if (body['deviceLabel'] !== undefined && typeof body['deviceLabel'] !== 'string') {
+    throw new ApiError(400, 'INVALID_REQUEST', 'deviceLabel must be a string');
+  }
+  const autoApprove = body['autoApprove'] !== false;
+  const deviceLabel = typeof body['deviceLabel'] === 'string' && body['deviceLabel'].trim().length > 0
+    ? body['deviceLabel'].trim().slice(0, 40)
+    : null;
+  const addr = resolveDevicePwaAddress({
+    networkId: network.id,
+    nodeId: member.nodeId,
+    pwaSubdomain: member.pwaSubdomain,
+    baseDomain: state.baseDomain,
+    publicPort: state.publicPort,
+  });
+  const created = grants.createGrant({
+    routeId: addr.routeId,
+    networkId: network.id,
+    nodeId: member.nodeId,
+    ownerId: user.id,
+    autoApprove,
+    deviceLabel,
+  });
+  sendOk(ctx.res, {
+    grantId: created.grantId,
+    routeId: addr.routeId,
+    fqdn: addr.fqdn,
+    publicUrl: addr.publicUrl,
+    token: created.rawToken,
+    loginUrl: `${addr.publicUrl}/lan-gate/hosted/redeem?grant=${encodeURIComponent(created.rawToken)}`,
+    autoApprove: created.autoApprove,
+    expiresAt: created.expiresAt,
+  }, 201);
+}
+
+async function handleRedeemPwaGrant(ctx: RouteContext): Promise<void> {
+  const { networkId, nodeId } = await verifyHostedPeerRequest(ctx);
+  const body = await readJsonObjectBody(ctx.req);
+  const routeId = typeof body['routeId'] === 'string' ? body['routeId'].trim().toLowerCase() : '';
+  const token = typeof body['token'] === 'string' ? body['token'] : '';
+  const expectedRouteId = deriveHostedRouteId(networkId, nodeId);
+  if (routeId !== expectedRouteId || token.length < 16) {
+    throw new ApiError(404, 'GRANT_NOT_FOUND', 'grant not found or expired');
+  }
+  const redeemed = ctx.pwaTunnel?.grants?.redeemGrant(routeId, token) ?? null;
+  if (redeemed === null) {
+    throw new ApiError(404, 'GRANT_NOT_FOUND', 'grant not found or expired');
+  }
+  sendOk(ctx.res, {
+    grantId: redeemed.grantId,
+    routeId: redeemed.routeId,
+    autoApprove: redeemed.autoApprove,
+    deviceLabel: redeemed.deviceLabel,
+    redeemedAt: redeemed.redeemedAt,
+  });
+}
+
 export function buildPwaTunnelRoutes(): RouteDef[] {
   const statusRateLimiter = new SlidingWindowRateLimiter(STATUS_RATE_WINDOW_MS, STATUS_RATE_MAX);
   return [
     { method: 'GET', path: '/api/v1/hosted-pwa/assignment', handler: handleGetHostedAssignment },
     { method: 'PUT', path: '/api/v1/hosted-pwa/routes/:routeId/readiness', handler: handlePutHostedReadiness },
+    { method: 'POST', path: '/api/v1/hosted-pwa/grants/redeem', handler: handleRedeemPwaGrant },
     { method: 'GET', path: '/api/v1/hosted-pwa/status', handler: makeHandleGetHostedStatus(statusRateLimiter) },
     { method: 'OPTIONS', path: '/api/v1/hosted-pwa/status', handler: handleOptionsHostedStatus },
+    { method: 'POST', path: '/api/v1/networks/:id/members/:nodeId/pwa-grant', handler: handleCreatePwaGrant },
     { method: 'POST', path: '/api/v1/admin/pwa-tunnel/verify', handler: handleAdminVerifyWildcard },
   ];
 }

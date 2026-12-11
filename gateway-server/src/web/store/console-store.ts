@@ -107,6 +107,17 @@ export interface AdminPwaVerifyResult {
   message?: string;
 }
 
+export interface DevicePwaGrantResult {
+  grantId: string;
+  routeId: string;
+  fqdn: string;
+  publicUrl: string;
+  token: string;
+  loginUrl: string;
+  autoApprove: boolean;
+  expiresAt: string;
+}
+
 export interface TopologySnapshot {
   network: { id: string; name: string; admissionMode: AdmissionMode; maxPeers: number };
   /** totalLiveRelayKbps 数值单位：KB/s = 1024 字节/秒（PC-17 契约，不是 kilobits） */
@@ -1715,6 +1726,19 @@ export class ConsoleClient {
       'POST',
       '/api/v1/admin/pwa-tunnel/verify',
       baseDomain !== undefined ? { baseDomain } : {},
+    );
+  }
+
+  /** Mint a single-use pre-authorized mobile PWA login link for a device. */
+  async mintDevicePwaGrant(
+    networkId: string,
+    nodeId: string,
+    input: { autoApprove?: boolean; deviceLabel?: string } = {},
+  ): Promise<DevicePwaGrantResult> {
+    return this.request(
+      'POST',
+      `/api/v1/networks/${encodeURIComponent(networkId)}/members/${encodeURIComponent(nodeId)}/pwa-grant`,
+      input,
     );
   }
 

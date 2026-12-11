@@ -26,6 +26,7 @@ import type { StaticHost } from './http/static-host.js';
 import type { GatewayTlsBridge } from './tls/dual-protocol-server.js';
 import type { GatewayUpdateBridge } from './update/update-manager.js';
 import { extractHostnameFromHeader } from './pwa-tunnel/domain.js';
+import { PwaGrantStore } from './pwa-tunnel/grants.js';
 import { WildcardProbeRegistry, type ProbeRequestFn } from './pwa-tunnel/probe.js';
 import { buildPwaTunnelRoutes, isLoopbackHostname, resolveIncomingPwaTarget, resolvePwaTunnelRequestState } from './pwa-tunnel/routes.js';
 import type { SelfHostedPwaTunnel } from './pwa-tunnel/tunnel-proxy.js';
@@ -96,6 +97,7 @@ export interface GatewayApiServerOptions {
   pwaTunnel?: {
     tunnel?: SelfHostedPwaTunnel;
     probeRegistry?: WildcardProbeRegistry;
+    grants?: PwaGrantStore;
     isPeerOnline?: (networkId: string, nodeId: string) => boolean;
     probeRequestFn?: ProbeRequestFn;
   };
@@ -228,8 +230,10 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
   const cachedStore = Object.create(options.store) as GatewayStore;
   cachedStore.getExtendedSettings = getExtendedSettingsCached;
 
-  const probeRegistry = options.pwaTunnel?.probeRegistry ?? new WildcardProbeRegistry();
-  const pwaTunnel = options.pwaTunnel?.tunnel;
+  const hasPwaTunnel = options.pwaTunnel !== undefined;
+  const probeRegistry = hasPwaTunnel ? (options.pwaTunnel?.probeRegistry ?? new WildcardProbeRegistry()) : null;
+  const grantStore = hasPwaTunnel ? (options.pwaTunnel?.grants ?? new PwaGrantStore()) : undefined;
+  const pwaTunnel = hasPwaTunnel ? options.pwaTunnel?.tunnel : undefined;
 
   const deps: DispatchDeps = {
     routes: [
@@ -238,7 +242,7 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
       ...buildNetworkRoutes(),
       ...(options.relayAuthority !== undefined ? buildRelayControlRoutes(options.relayAuthority, options.onRelayNat) : []),
       ...buildAdminRoutes(),
-      ...buildPwaTunnelRoutes(),
+      ...(hasPwaTunnel ? buildPwaTunnelRoutes() : []),
       ...(options.topology !== undefined ? buildTopologyRoutes() : []),
     ],
     ctx: {
@@ -251,12 +255,15 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
       topology: options.topology,
       tls: options.tls,
       update: options.update,
-      pwaTunnel: {
-        probeRegistry,
-        tunnel: pwaTunnel,
-        isPeerOnline: options.pwaTunnel?.isPeerOnline,
-        probeRequestFn: options.pwaTunnel?.probeRequestFn,
-      },
+      ...(hasPwaTunnel && probeRegistry !== null ? {
+        pwaTunnel: {
+          probeRegistry,
+          tunnel: pwaTunnel,
+          grants: grantStore,
+          isPeerOnline: options.pwaTunnel?.isPeerOnline,
+          probeRequestFn: options.pwaTunnel?.probeRequestFn,
+        },
+      } : {}),
     },
   };
   let lastConsoleUrl: string | null = null;
@@ -287,7 +294,7 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
       lastConsoleUrl,
     });
     const probeBase = state.baseDomain ?? ext.pwaBaseDomain ?? state.suggestedBaseDomain;
-    if (probeRegistry.tryRespondProbe(req, res, hostname, probeBase)) {
+    if (probeRegistry !== null && probeRegistry.tryRespondProbe(req, res, hostname, probeBase)) {
       return true;
     }
     if (pwaTunnel !== undefined) {
@@ -317,8 +324,8 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
     return false;
   };
   return (req, res) => {
-    const hostname = extractHostnameFromHeader(req.headers['host']);
-    if (hostname === null || isLoopbackHostname(hostname)) {
+    const hostname = hasPwaTunnel ? extractHostnameFromHeader(req.headers['host']) : null;
+    if (!hasPwaTunnel || hostname === null || isLoopbackHostname(hostname)) {
       runConsoleOrDispatch(req, res);
       return;
     }

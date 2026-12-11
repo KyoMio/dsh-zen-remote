@@ -99,9 +99,41 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
     const hostedSecret = crypto.randomBytes(24).toString('hex');
     const relaySecret = crypto.randomBytes(24).toString('hex');
 
+    let manager = null;
     const observedUpstream = [];
     const upstreamWss = new WebSocketServer({ noServer: true });
     const upstreamServer = http.createServer((req, res) => {
+      if (req.url === '/_dsh/zen-remote/hosted/redeem-grant' && req.method === 'POST') {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          if (req.headers['x-zen-remote-hosted-secret'] !== hostedSecret) {
+            res.writeHead(403, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, reason: 'forbidden' }));
+            return;
+          }
+          let body = {};
+          try {
+            body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+          } catch {}
+          Promise.resolve(
+            manager?.redeemGrant(
+              typeof body.grant === 'string' ? body.grant : '',
+              typeof body.routeId === 'string' ? body.routeId : undefined,
+            ),
+          )
+            .then((out) => {
+              const ok = Boolean(out && out.ok);
+              res.writeHead(ok ? 200 : 403, { 'content-type': 'application/json' });
+              res.end(JSON.stringify(out ?? { ok: false, reason: 'not-ready' }));
+            })
+            .catch(() => {
+              res.writeHead(403, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ ok: false, reason: 'error' }));
+            });
+        });
+        return;
+      }
       observedUpstream.push({
         method: req.method,
         url: req.url,
@@ -148,6 +180,8 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
         LAN_GATE_HOSTED_SECRET: hostedSecret,
         LAN_GATE_HOSTED_PORT: String(hostedLoopPort),
         LAN_GATE_HOSTED_ENABLED: '1',
+        LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT: 'true',
+        LAN_GATE_HOSTED_GRANT_VERIFY_URL: `http://127.0.0.1:${upstreamPort}/_dsh/zen-remote/hosted/redeem-grant`,
         LAN_GATE_NO_BROWSER: '1',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -155,7 +189,6 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
 
     let wsClient = null;
     let peerEngine = null;
-    let manager = null;
     let splice = null;
     const relayPool = createRelayPool({
       stateFile: path.join(pluginHome, 'zen-remote-state.json'),
@@ -320,6 +353,42 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
         cookie: deviceCookie,
       });
       assert.equal(oldAutoGet.status, 404);
+
+      // Console-minted single-use pre-authorized grant (?grant=...) flow through custom subdomain
+      const grantRes = await httpRequest(
+        gw.base,
+        'POST',
+        `/api/v1/networks/${network.id}/members/${identity.nodeId}/pwa-grant`,
+        {
+          cookie: adminCookie,
+          body: { autoApprove: true },
+        },
+      );
+      assert.equal(grantRes.status, 201, grantRes.text);
+      assert.equal(grantRes.json.data.fqdn, 'macbook.zr.local');
+      assert.ok(grantRes.json.data.loginUrl.startsWith('https://macbook.zr.local/lan-gate/hosted/redeem?grant='));
+      const grantPath = new URL(grantRes.json.data.loginUrl).pathname + new URL(grantRes.json.data.loginUrl).search;
+
+      const grantRedeem = await httpRequest(gw.base, 'GET', grantPath, {
+        headers: { host: 'macbook.zr.local' },
+      });
+      assert.equal(grantRedeem.status, 303, grantRedeem.text);
+      assert.equal(grantRedeem.headers.location, '/');
+      const grantCookieHdr = grantRedeem.setCookies.find((c) => c.startsWith('lg_device='));
+      assert.ok(grantCookieHdr && grantCookieHdr.includes('Secure'), 'grant cookie must carry Secure over hosted ingress');
+      const grantCookie = grantCookieHdr.split(';', 1)[0];
+
+      const grantAuthedGet = await httpRequest(gw.base, 'GET', '/grant-e2e-check', {
+        headers: { host: 'macbook.zr.local' },
+        cookie: grantCookie,
+      });
+      assert.equal(grantAuthedGet.status, 200);
+      assert.equal(grantAuthedGet.json.url, '/grant-e2e-check');
+
+      const grantReplay = await httpRequest(gw.base, 'GET', grantPath, {
+        headers: { host: 'macbook.zr.local' },
+      });
+      assert.equal(grantReplay.status, 403);
     } finally {
       if (wsClient) wsClient.terminate();
       for (const c of upstreamWss.clients) c.terminate();

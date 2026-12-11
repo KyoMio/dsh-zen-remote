@@ -11,7 +11,7 @@
 import { useEffect, useId, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 
-import type { LocaleKey, TranslateFn } from '../i18n/locales';
+import type { Locale, LocaleKey, TranslateFn } from '../i18n/locales';
 import {
   derivePeerConnRow,
   displayName,
@@ -25,7 +25,9 @@ import {
   relativeTime,
 } from '../format';
 import { ChevronIcon, EditIcon } from './Icons';
+import { PwaMobileCard } from './PwaMobileCard';
 import type {
+  DevicePwaGrantResult,
   MemberAction,
   NatType,
   TopologyMemberRow,
@@ -35,6 +37,7 @@ import type {
 
 export interface DeviceDetailProps {
   t: TranslateFn;
+  locale?: Locale;
   topology: TopologySnapshot;
   member: TopologyMemberRow;
   latestPluginVersion?: string | null;
@@ -50,6 +53,7 @@ export interface DeviceDetailProps {
   /** 编辑设备备注（PATCH /networks/:id/members/:nodeId 的 note 字段）；缺省时备注只读展示 */
   onEditNote?: (nodeId: string, note: string) => void;
   onEditSubdomain?: (nodeId: string, pwaSubdomain: string | null) => Promise<LocaleKey | null>;
+  onMintPwaGrant?: (nodeId: string, autoApprove: boolean) => Promise<DevicePwaGrantResult>;
   onCopyField?: (value: string, toastKey: LocaleKey) => void;
   onOpenAdminGateway?: () => void;
   onRemoveMember: (nodeId: string) => void;
@@ -74,6 +78,7 @@ function natWord(natType: NatType, t: TranslateFn): string {
 export function DeviceDetail(props: DeviceDetailProps) {
   const {
     t,
+    locale,
     topology,
     member,
     latestPluginVersion,
@@ -87,6 +92,7 @@ export function DeviceDetail(props: DeviceDetailProps) {
     onRenameMember,
     onEditNote,
     onEditSubdomain,
+    onMintPwaGrant,
     onCopyField,
     onOpenAdminGateway,
     onRemoveMember,
@@ -97,25 +103,17 @@ export function DeviceDetail(props: DeviceDetailProps) {
   const [draftName, setDraftName] = useState(member.name ?? '');
   const [editingNote, setEditingNote] = useState(false);
   const [draftNote, setDraftNote] = useState(member.note ?? '');
-  const [editingSubdomain, setEditingSubdomain] = useState(false);
-  const [draftSubdomain, setDraftSubdomain] = useState(member.pwaSubdomain ?? '');
-  const [subdomainErrorKey, setSubdomainErrorKey] = useState<LocaleKey | null>(null);
-  const [subdomainBusy, setSubdomainBusy] = useState(false);
-  const subdomainErrorId = useId();
 
   useEffect(() => {
     setEditingName(false);
     setDraftName(member.name ?? '');
     setEditingNote(false);
     setDraftNote(member.note ?? '');
-    setEditingSubdomain(false);
-    setDraftSubdomain(member.pwaSubdomain ?? '');
-    setSubdomainErrorKey(null);
-  }, [member.nodeId, member.name, member.note, member.pwaSubdomain]);
+  }, [member.nodeId, member.name, member.note]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || ui.dialog !== null || editingName || editingNote || editingSubdomain) return;
+      if (event.key !== 'Escape' || ui.dialog !== null || editingName || editingNote) return;
       event.preventDefault();
       onBack();
     };
@@ -123,7 +121,7 @@ export function DeviceDetail(props: DeviceDetailProps) {
     return () => {
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [onBack, ui.dialog, editingName, editingNote, editingSubdomain]);
+  }, [onBack, ui.dialog, editingName, editingNote]);
 
   const commitRename = (): void => {
     const trimmed = draftName.trim();
@@ -148,40 +146,6 @@ export function DeviceDetail(props: DeviceDetailProps) {
     setEditingNote(false);
     setDraftNote(member.note ?? '');
   };
-
-  const submitSubdomain = async (nextValue: string | null): Promise<void> => {
-    if (onEditSubdomain === undefined || subdomainBusy) return;
-    setSubdomainBusy(true);
-    setSubdomainErrorKey(null);
-    try {
-      const errKey = await onEditSubdomain(member.nodeId, nextValue);
-      if (errKey === null) {
-        setEditingSubdomain(false);
-        setDraftSubdomain(nextValue ?? '');
-      } else {
-        setSubdomainErrorKey(errKey);
-      }
-    } finally {
-      setSubdomainBusy(false);
-    }
-  };
-
-  const pwaTunnel = topology.pwaTunnel;
-  const pwaNotReadyKey = ((): LocaleKey => {
-    switch (pwaTunnel?.reason) {
-      case 'external_domain_required':
-        return 'devices.pwaNotReadyExternal';
-      case 'http_public_url':
-        return 'devices.pwaNotReadyHttp';
-      case 'cert_missing_wildcard':
-        return 'devices.pwaNotReadyCertMissing';
-      case 'cert_wildcard_mismatch':
-        return 'devices.pwaNotReadyCertMismatch';
-      case 'disabled':
-      default:
-        return 'devices.pwaNotReadyDisabled';
-    }
-  })();
 
   const status = memberStatusView(member.status, member.online, t);
   const confirmTarget = `remove-member:${member.nodeId}`;
@@ -399,133 +363,22 @@ export function DeviceDetail(props: DeviceDetailProps) {
             </dd>
           )}
         </div>
-        {member.status !== 'pending' && member.status !== 'revoked' && pwaTunnel !== undefined && (
-          <div className="meta-item">
-            <dt>{t('devices.pwaSectionLabel')}</dt>
-            <dd>
-              {pwaTunnel.status === 'ready' && member.pwaUrl ? (
-                <div>
-                  <div className="pwa-inline-row">
-                    <code className="mono">{member.pwaUrl}</code>
-                    <button
-                      type="button"
-                      className="btn ghost"
-                      disabled={busy}
-                      onClick={() => onCopyField?.(member.pwaUrl ?? '', 'devices.pwaUrlCopied')}
-                    >
-                      {t('devices.pwaCopyUrl')}
-                    </button>
-                    {(isAdmin || pwaTunnel.allowUserSubdomain) && onEditSubdomain !== undefined && !editingSubdomain && (
-                      <button
-                        type="button"
-                        className="btn ghost"
-                        disabled={busy}
-                        onClick={() => {
-                          setDraftSubdomain(member.pwaSubdomain ?? '');
-                          setSubdomainErrorKey(null);
-                          setEditingSubdomain(true);
-                        }}
-                      >
-                        <EditIcon size={14} /> {t('devices.pwaEditSubdomain')}
-                      </button>
-                    )}
-                  </div>
-                  {editingSubdomain && (
-                    <div className="pwa-subdomain-editor">
-                      <div className="pwa-inline-row">
-                        <input
-                          className="input mono"
-                          type="text"
-                          autoFocus
-                          aria-label={t('devices.pwaEditSubdomain')}
-                          aria-invalid={subdomainErrorKey !== null}
-                          aria-describedby={subdomainErrorKey !== null ? subdomainErrorId : undefined}
-                          placeholder={t('devices.pwaSubdomainPlaceholder')}
-                          value={draftSubdomain}
-                          disabled={subdomainBusy}
-                          onChange={(e) => {
-                            setDraftSubdomain(e.target.value);
-                            setSubdomainErrorKey(null);
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              void submitSubdomain(draftSubdomain.trim().toLowerCase() || null);
-                            } else if (e.key === 'Escape') {
-                              e.preventDefault();
-                              setEditingSubdomain(false);
-                              setDraftSubdomain(member.pwaSubdomain ?? '');
-                              setSubdomainErrorKey(null);
-                            }
-                          }}
-                        />
-                        {pwaTunnel.baseDomain && (
-                          <span className="mono muted">
-                            .{pwaTunnel.baseDomain}
-                            {pwaTunnel.publicPort !== null && pwaTunnel.publicPort !== 443 ? `:${pwaTunnel.publicPort}` : ''}
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          className="btn primary"
-                          disabled={subdomainBusy || busy}
-                          onClick={() => {
-                            void submitSubdomain(draftSubdomain.trim().toLowerCase() || null);
-                          }}
-                        >
-                          {t('common.save')}
-                        </button>
-                        {member.pwaSubdomain !== null && member.pwaSubdomain !== undefined && (
-                          <button
-                            type="button"
-                            className="btn"
-                            disabled={subdomainBusy || busy}
-                            onClick={() => {
-                              void submitSubdomain(null);
-                            }}
-                          >
-                            {t('devices.pwaResetSubdomain')}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="btn"
-                          disabled={subdomainBusy}
-                          onClick={() => {
-                            setEditingSubdomain(false);
-                            setDraftSubdomain(member.pwaSubdomain ?? '');
-                            setSubdomainErrorKey(null);
-                          }}
-                        >
-                          {t('common.cancel')}
-                        </button>
-                      </div>
-                      <p className="field-hint">{t('devices.pwaSubdomainHint')}</p>
-                      {subdomainErrorKey !== null && (
-                        <p id={subdomainErrorId} className="form-error" role="alert">
-                          {t(subdomainErrorKey)}
-                        </p>
-                      )}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div className="pwa-inline-row">
-                  <span className="muted">{t(pwaNotReadyKey)}</span>
-                  <a href={pwaTunnel.tutorialUrl} target="_blank" rel="noreferrer">
-                    {t('devices.pwaGuideLink')}
-                  </a>
-                  {isAdmin && onOpenAdminGateway !== undefined && (
-                    <button type="button" className="btn ghost" onClick={onOpenAdminGateway}>
-                      {t('devices.pwaOpenAdminSettings')}
-                    </button>
-                  )}
-                </div>
-              )}
-            </dd>
-          </div>
-        )}
       </dl>
+
+      {topology.pwaTunnel !== undefined && member.status === 'authorized' && (
+        <PwaMobileCard
+          t={t}
+          locale={locale}
+          pwaTunnel={topology.pwaTunnel}
+          member={member}
+          isAdmin={isAdmin}
+          busy={busy}
+          onCopyField={onCopyField}
+          onEditSubdomain={onEditSubdomain}
+          onMintGrant={onMintPwaGrant}
+          onOpenAdminGateway={onOpenAdminGateway}
+        />
+      )}
 
       <h3 className="section-title">{t('devices.connectionsTitle')}</h3>
       {rows.length === 0 ? (

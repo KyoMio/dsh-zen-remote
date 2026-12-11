@@ -38,6 +38,8 @@ import {
   parseOpenPayload,
 } from '../dist/pwa-tunnel/protocol.js';
 import { PROBE_HEADER, PROBE_PATH, WildcardProbeRegistry, verifyWildcardDomain } from '../dist/pwa-tunnel/probe.js';
+import { PwaGrantStore } from '../dist/pwa-tunnel/grants.js';
+import { qrPngDataUrl } from '../dist/web/qr-svg.js';
 import { makeTmpDir, waitFor } from './helpers/fixtures.mjs';
 
 const TMP_ROOT = makeTmpDir('zr-pwa-tunnel-test-');
@@ -1368,5 +1370,323 @@ describe('Full Gateway Wildcard PWA Tunnel End-to-End', () => {
     await client.patchMember('net1', 'aabbccdd', { pwaSubdomain: 'studio' });
     assert.equal(calls[1].url, '/api/v1/networks/net1/members/aabbccdd');
     assert.deepEqual(JSON.parse(calls[1].init.body), { pwaSubdomain: 'studio' });
+  });
+
+  test('ConsoleClient.mintDevicePwaGrant & qrPngDataUrl produce QR login payload', async () => {
+    const calls = [];
+    const client = new ConsoleClient({
+      fetchImpl: async (url, init = {}) => {
+        calls.push({ url, init });
+        return {
+          status: 201,
+          json: async () => ({
+            ok: true,
+            data: {
+              grantId: '0123456789abcdef01234567',
+              routeId: '0011223344556677',
+              fqdn: 'studio.zr.example.com',
+              publicUrl: 'https://studio.zr.example.com',
+              token: 'a'.repeat(48),
+              loginUrl: `https://studio.zr.example.com/lan-gate/hosted/redeem?grant=${'a'.repeat(48)}`,
+              autoApprove: false,
+              expiresAt: '2026-12-10T00:05:00.000Z',
+            },
+          }),
+        };
+      },
+    });
+    const grant = await client.mintDevicePwaGrant('net1', 'aabbccdd', { autoApprove: false });
+    assert.equal(calls[0].url, '/api/v1/networks/net1/members/aabbccdd/pwa-grant');
+    assert.deepEqual(JSON.parse(calls[0].init.body), { autoApprove: false });
+    assert.equal(grant.autoApprove, false);
+
+    const pngUrl = qrPngDataUrl(grant.loginUrl, { scale: 6, margin: 3 });
+    assert.ok(typeof pngUrl === 'string' && pngUrl.startsWith('data:image/png;base64,'));
+    const rawPng = Buffer.from(pngUrl.slice('data:image/png;base64,'.length), 'base64');
+    assert.deepEqual([...rawPng.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  });
+
+  test('PwaGrantStore lifecycle: single-use redeem, route check, expiry, revokeMember, revokeNetwork', () => {
+    const store = new PwaGrantStore();
+    const g1 = store.createGrant({
+      routeId: 'route-1',
+      networkId: 'net-a',
+      nodeId: 'node-1',
+      ownerId: 'user-1',
+      autoApprove: true,
+      deviceLabel: '  iPhone  ',
+      ttlMs: 1000,
+      now: 10_000,
+    });
+    assert.equal(store.size, 1);
+    assert.equal(store.redeemGrant('wrong-route', g1.rawToken, 10_100), null);
+    assert.equal(store.size, 1);
+
+    const redeemed = store.redeemGrant('route-1', g1.rawToken, 10_200);
+    assert.ok(redeemed !== null);
+    assert.equal(redeemed.grantId, g1.grantId);
+    assert.equal(redeemed.autoApprove, true);
+    assert.equal(redeemed.deviceLabel, 'iPhone');
+    assert.equal(store.size, 0);
+    assert.equal(store.redeemGrant('route-1', g1.rawToken, 10_300), null);
+
+    const gExpired = store.createGrant({
+      routeId: 'route-1',
+      networkId: 'net-a',
+      nodeId: 'node-1',
+      ownerId: 'user-1',
+      ttlMs: 500,
+      now: 20_000,
+    });
+    assert.equal(store.redeemGrant('route-1', gExpired.rawToken, 20_500), null);
+
+    const gKeep = store.createGrant({
+      routeId: 'route-2',
+      networkId: 'net-a',
+      nodeId: 'node-2',
+      ownerId: 'user-1',
+      now: 30_000,
+    });
+    const gRevoke = store.createGrant({
+      routeId: 'route-1',
+      networkId: 'net-a',
+      nodeId: 'node-1',
+      ownerId: 'user-1',
+      now: 30_000,
+    });
+    store.revokeMember('net-a', 'node-1');
+    assert.equal(store.redeemGrant('route-1', gRevoke.rawToken, 30_100), null);
+    assert.ok(store.redeemGrant('route-2', gKeep.rawToken, 30_100) !== null);
+
+    const gNet = store.createGrant({
+      routeId: 'route-3',
+      networkId: 'net-b',
+      nodeId: 'node-3',
+      ownerId: 'user-1',
+      now: 40_000,
+    });
+    store.revokeNetwork('net-b');
+    assert.equal(store.redeemGrant('route-3', gNet.rawToken, 40_100), null);
+  });
+
+  test('POST /pwa-grant & /hosted-pwa/grants/redeem enforce readiness, online status, single-use, and member revocation', async () => {
+    const dataDir = fs.mkdtempSync(path.join(TMP_ROOT, 'grant-gw-'));
+    const gw = await startGateway({
+      port: 0,
+      udpAltPort: 0,
+      dataDir,
+      certDir: path.join(dataDir, 'certs'),
+      adminUser: 'admin@local',
+      adminPassword: 'StrongAdminPassword#2026',
+      allowSignup: false,
+      maxNetworksPerUser: 5,
+      defaultMaxPeers: 8,
+      relayRateKbps: 10240,
+      publicUrl: 'https://zr.example.com',
+    });
+
+    let peerConn = null;
+    try {
+      const login = await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'admin@local', password: 'StrongAdminPassword#2026' },
+      });
+      const cookie = login.cookie;
+      const netRes = await apiJson(gw.base, 'POST', '/api/v1/networks', {
+        cookie,
+        body: { name: 'Grant Net', admissionMode: 'both', maxPeers: 8 },
+      });
+      const rotRes = await apiJson(gw.base, 'POST', `/api/v1/networks/${netRes.json.data.id}/rotate-key`, {
+        cookie,
+        body: { inviteMaxUses: 4, inviteTtlHours: 1 },
+      });
+      const net = rotRes.json.data;
+      const peerId = generatePeerIdentity();
+      const routeId = deriveHostedRouteId(net.id, peerId.nodeId);
+
+      // Connect peer briefly to register, then disconnect before tunnel is configured
+      peerConn = await connectWs(`ws://127.0.0.1:${gw.port}/peer/v1/ws`);
+      const challenge = await peerConn.nextJson();
+      const authTs = Date.now();
+      peerConn.ws.send(JSON.stringify({
+        type: 'auth',
+        networkId: net.id,
+        nodeId: peerId.nodeId,
+        publicKeyHex: peerId.publicKeyHex,
+        timestamp: authTs,
+        signatureHex: peerId.signChallenge(net.id, challenge.challengeHex, authTs),
+        name: 'Desktop Grant',
+        joinKeyProofHex: createHmac('sha256', Buffer.from(net.joinKey, 'utf8'))
+          .update(`zr-join-v1|${net.id}|${peerId.nodeId}|${challenge.challengeHex}`)
+          .digest('hex'),
+      }));
+      const welcome = await peerConn.nextJson();
+      assert.equal(welcome.type, 'welcome');
+
+      // Tunnel unconfigured -> 409 PWA_TUNNEL_NOT_READY
+      const notReady = await apiJson(gw.base, 'POST', `/api/v1/networks/${net.id}/members/${peerId.nodeId}/pwa-grant`, {
+        cookie,
+        body: { autoApprove: true },
+      });
+      assert.equal(notReady.status, 409);
+      assert.equal(notReady.json.error.code, 'PWA_TUNNEL_NOT_READY');
+
+      // Enable wildcard domain & mark verified
+      await apiJson(gw.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie,
+        body: { pwaTunnelEnabled: true, pwaBaseDomain: 'zr.example.com' },
+      });
+      await gw.store.updateExtendedSettings({
+        pwaExternalProxyVerifiedBase: 'zr.example.com',
+        pwaExternalProxyVerifiedAt: new Date().toISOString(),
+      });
+
+      // Disconnect peer -> 409 PEER_OFFLINE
+      peerConn.ws.close();
+      peerConn = null;
+      await waitFor(async () => {
+        const topo = await apiJson(gw.base, 'GET', `/api/v1/networks/${net.id}/topology`, { cookie });
+        return topo.json?.data?.members?.find((m) => m.nodeId === peerId.nodeId)?.online === false;
+      }, 5000);
+      const offlineGrant = await apiJson(gw.base, 'POST', `/api/v1/networks/${net.id}/members/${peerId.nodeId}/pwa-grant`, {
+        cookie,
+        body: { autoApprove: true },
+      });
+      assert.equal(offlineGrant.status, 409);
+      assert.equal(offlineGrant.json.error.code, 'PEER_OFFLINE');
+
+      // Reconnect peer -> mint grant succeeds (201), peer redeems once (200), replay fails (404)
+      peerConn = await connectWs(`ws://127.0.0.1:${gw.port}/peer/v1/ws`);
+      const c2 = await peerConn.nextJson();
+      const ts2 = Date.now();
+      peerConn.ws.send(JSON.stringify({
+        type: 'auth',
+        networkId: net.id,
+        nodeId: peerId.nodeId,
+        publicKeyHex: peerId.publicKeyHex,
+        timestamp: ts2,
+        signatureHex: peerId.signChallenge(net.id, c2.challengeHex, ts2),
+        name: 'Desktop Grant',
+      }));
+      assert.equal((await peerConn.nextJson()).type, 'welcome');
+
+      const minted = await apiJson(gw.base, 'POST', `/api/v1/networks/${net.id}/members/${peerId.nodeId}/pwa-grant`, {
+        cookie,
+        body: { autoApprove: false, deviceLabel: 'Phone' },
+      });
+      assert.equal(minted.status, 201);
+      assert.equal(minted.json.data.routeId, routeId);
+      assert.equal(minted.json.data.autoApprove, false);
+      assert.ok(minted.json.data.loginUrl.endsWith(`/lan-gate/hosted/redeem?grant=${encodeURIComponent(minted.json.data.token)}`));
+
+      const redeemPath = '/api/v1/hosted-pwa/grants/redeem';
+      const rTs1 = Date.now();
+      const redeemed = await apiJson(gw.base, 'POST', redeemPath, {
+        headers: {
+          'x-zr-network-id': net.id,
+          'x-zr-node-id': peerId.nodeId,
+          'x-zr-timestamp': String(rTs1),
+          'x-zr-signature': peerId.signHostedAuth(net.id, 'POST', redeemPath, rTs1),
+        },
+        body: { routeId, token: minted.json.data.token },
+      });
+      assert.equal(redeemed.status, 200);
+      assert.equal(redeemed.json.data.grantId, minted.json.data.grantId);
+      assert.equal(redeemed.json.data.autoApprove, false);
+      assert.equal(redeemed.json.data.deviceLabel, 'Phone');
+
+      const rTs2 = Date.now();
+      const replay = await apiJson(gw.base, 'POST', redeemPath, {
+        headers: {
+          'x-zr-network-id': net.id,
+          'x-zr-node-id': peerId.nodeId,
+          'x-zr-timestamp': String(rTs2),
+          'x-zr-signature': peerId.signHostedAuth(net.id, 'POST', redeemPath, rTs2),
+        },
+        body: { routeId, token: minted.json.data.token },
+      });
+      assert.equal(replay.status, 404);
+
+      // Pause member -> outstanding grants invalidated before redeem
+      const minted2 = await apiJson(gw.base, 'POST', `/api/v1/networks/${net.id}/members/${peerId.nodeId}/pwa-grant`, {
+        cookie,
+        body: { autoApprove: true },
+      });
+      assert.equal(minted2.status, 201);
+      await apiJson(gw.base, 'POST', `/api/v1/networks/${net.id}/members/${peerId.nodeId}/pause`, { cookie, body: {} });
+      await apiJson(gw.base, 'POST', `/api/v1/networks/${net.id}/members/${peerId.nodeId}/resume`, { cookie, body: {} });
+      const rTs3 = Date.now();
+      const afterPauseRedeem = await apiJson(gw.base, 'POST', redeemPath, {
+        headers: {
+          'x-zr-network-id': net.id,
+          'x-zr-node-id': peerId.nodeId,
+          'x-zr-timestamp': String(rTs3),
+          'x-zr-signature': peerId.signHostedAuth(net.id, 'POST', redeemPath, rTs3),
+        },
+        body: { routeId, token: minted2.json.data.token },
+      });
+      assert.equal(afterPauseRedeem.status, 404);
+    } finally {
+      peerConn?.ws.close();
+      await gw.close();
+    }
+  });
+
+  test('startGateway({ builtInPwaTunnel: false }) omits built-in tunnel routes and runtime/topology fields', async () => {
+    const dataDir = fs.mkdtempSync(path.join(TMP_ROOT, 'optout-gw-'));
+    const gw = await startGateway(
+      {
+        port: 0,
+        udpAltPort: 0,
+        dataDir,
+        certDir: path.join(dataDir, 'certs'),
+        adminUser: 'admin@local',
+        adminPassword: 'StrongAdminPassword#2026',
+        allowSignup: false,
+        maxNetworksPerUser: 5,
+        defaultMaxPeers: 8,
+        relayRateKbps: 10240,
+        publicUrl: 'https://zr.example.com',
+      },
+      { builtInPwaTunnel: false },
+    );
+
+    try {
+      const login = await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'admin@local', password: 'StrongAdminPassword#2026' },
+      });
+      const cookie = login.cookie;
+      const runtime = await apiJson(gw.base, 'GET', '/api/v1/admin/runtime', { cookie });
+      assert.equal(runtime.status, 200);
+      assert.equal('pwaTunnel' in runtime.json.data, false);
+
+      const netRes = await apiJson(gw.base, 'POST', '/api/v1/networks', {
+        cookie,
+        body: { name: 'Opt-Out Net', admissionMode: 'both', maxPeers: 8 },
+      });
+      const netId = netRes.json.data.id;
+      const topo = await apiJson(gw.base, 'GET', `/api/v1/networks/${netId}/topology`, { cookie });
+      assert.equal(topo.status, 200);
+      assert.equal('pwaTunnel' in topo.json.data, false);
+
+      const hostedStatus = await apiJson(gw.base, 'GET', '/api/v1/hosted-pwa/status?routeId=0000000000000000');
+      assert.equal(hostedStatus.status, 404);
+
+      const verifyRes = await apiJson(gw.base, 'POST', '/api/v1/admin/pwa-tunnel/verify', { cookie, body: {} });
+      assert.equal(verifyRes.status, 404);
+
+      const mintRes = await apiJson(gw.base, 'POST', `/api/v1/networks/${netId}/members/aabbccdd/pwa-grant`, {
+        cookie,
+        body: { autoApprove: true },
+      });
+      assert.equal(mintRes.status, 404);
+
+      const patchSub = await apiJson(gw.base, 'PATCH', `/api/v1/networks/${netId}/members/aabbccdd`, {
+        cookie,
+        body: { pwaSubdomain: 'mac' },
+      });
+      assert.equal(patchSub.status, 404);
+    } finally {
+      await gw.close();
+    }
   });
 });

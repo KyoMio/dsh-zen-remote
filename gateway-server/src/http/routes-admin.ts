@@ -524,12 +524,14 @@ async function handleGetRuntime(ctx: RouteContext): Promise<void> {
     securityWarnings.push('TLS_RELOAD_FAILED');
   }
 
-  const pwaTunnel = await computePwaTunnelState({
-    store: ctx.store,
-    tls: ctx.tls,
-    configPublicUrl: ctx.config.publicUrl,
-    req: ctx.req,
-  });
+  const pwaTunnel = ctx.pwaTunnel !== undefined
+    ? await computePwaTunnelState({
+        store: ctx.store,
+        tls: ctx.tls,
+        configPublicUrl: ctx.config.publicUrl,
+        req: ctx.req,
+      })
+    : undefined;
 
   sendOk(ctx.res, {
     listenPort,
@@ -545,7 +547,7 @@ async function handleGetRuntime(ctx: RouteContext): Promise<void> {
     totalLiveRelayKbps,
     cumulativeRelayBytes,
     securityWarnings,
-    pwaTunnel,
+    ...(pwaTunnel !== undefined ? { pwaTunnel } : {}),
     update: ctx.update !== undefined
       ? ctx.update.getRuntimeSummary(ext.autoUpdateEnabled)
       : fallbackUpdateRuntimeSummary(ext.autoUpdateEnabled),

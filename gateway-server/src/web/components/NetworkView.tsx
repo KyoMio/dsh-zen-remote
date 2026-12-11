@@ -50,6 +50,7 @@ import { ChevronIcon, LockIcon, RefreshIcon, SettingsIcon } from './Icons';
 import { DeviceDetail } from './DeviceDetail';
 import type {
   AdmissionMode,
+  DevicePwaGrantResult,
   MemberAction,
   NetworkView as NetworkSummary,
   TopologySnapshot,
@@ -93,6 +94,7 @@ export interface NetworkViewProps {
   onRenameMember?: (nodeId: string, name: string) => void;
   onEditNote?: (nodeId: string, note: string) => void;
   onEditSubdomain?: (nodeId: string, pwaSubdomain: string | null) => Promise<LocaleKey | null>;
+  onMintPwaGrant?: (nodeId: string, autoApprove: boolean) => Promise<DevicePwaGrantResult>;
   onOpenAdminGateway?: () => void;
   onRemoveMember: (nodeId: string) => void;
 }
@@ -496,6 +498,7 @@ export function NetworkView(props: NetworkViewProps) {
     onRenameMember,
     onEditNote,
     onEditSubdomain,
+    onMintPwaGrant,
     onOpenAdminGateway,
     onRemoveMember,
     isAdmin = false,
@@ -637,10 +640,12 @@ export function NetworkView(props: NetworkViewProps) {
         onRenameMember={onRenameMember}
         onEditNote={onEditNote}
         onEditSubdomain={onEditSubdomain}
+        onMintPwaGrant={onMintPwaGrant}
         onCopyField={onCopyField}
         onOpenAdminGateway={onOpenAdminGateway}
         onRemoveMember={onRemoveMember}
         isAdmin={isAdmin}
+        locale={effectiveLocale}
       />
     );
   }

@@ -690,17 +690,19 @@ export function AdminView(props: AdminViewProps) {
                 onRefreshRuntime={onRefreshRuntime}
               />
             </section>
-            <section className="settings-section">
-              <PwaTunnelSection
-                t={t}
-                client={client}
-                settings={settings}
-                runtime={runtime}
-                tls={tls}
-                onSettingsChanged={onSettingsChanged}
-                onRefreshRuntime={onRefreshRuntime}
-              />
-            </section>
+            {runtime?.pwaTunnel !== undefined && (
+              <section className="settings-section">
+                <PwaTunnelSection
+                  t={t}
+                  client={client}
+                  settings={settings}
+                  runtime={runtime}
+                  tls={tls}
+                  onSettingsChanged={onSettingsChanged}
+                  onRefreshRuntime={onRefreshRuntime}
+                />
+              </section>
+            )}
             <section className="settings-section">
               <UpdateSettingsSection
                 t={t}

@@ -434,6 +434,9 @@ async function handlePatchMember(ctx: RouteContext, params: Record<string, strin
     }
   }
   if ('pwaSubdomain' in body) {
+    if (ctx.pwaTunnel === undefined) {
+      throw new ApiError(404, 'PWA_TUNNEL_UNAVAILABLE', 'mobile PWA tunnel is not enabled');
+    }
     const ext = await ctx.store.getExtendedSettings();
     if (user.role !== 'admin' && !ext.pwaAllowUserSubdomain) {
       throw new ApiError(403, 'USER_SUBDOMAIN_DISABLED', 'custom device subdomains are disabled by the administrator');

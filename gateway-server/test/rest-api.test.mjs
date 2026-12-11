@@ -1584,7 +1584,6 @@ describe('GC-6a GET /admin/runtime：运行态聚合与安全告警', () => {
       'onlineDevices',
       'publicUrlEffective',
       'publicUrlSource',
-      'pwaTunnel',
       'secretSource',
       'securityWarnings',
       'smtpConfigured',

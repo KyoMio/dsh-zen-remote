@@ -31,6 +31,7 @@ import type {
   PwaTunnelStatus,
   PwaTunnelTlsMode,
 } from '../pwa-tunnel/domain.js';
+import type { PwaGrantStore } from '../pwa-tunnel/grants.js';
 import type { ProbeRequestFn, WildcardProbeRegistry } from '../pwa-tunnel/probe.js';
 import type { SelfHostedPwaTunnel } from '../pwa-tunnel/tunnel-proxy.js';
 import { normalizePublicKeyHex } from '../peer-hub/peer-crypto.js';
@@ -207,6 +208,7 @@ export interface RouteContext {
   pwaTunnel?: {
     probeRegistry: WildcardProbeRegistry;
     tunnel?: SelfHostedPwaTunnel;
+    grants?: PwaGrantStore;
     isPeerOnline?: (networkId: string, nodeId: string) => boolean;
     probeRequestFn?: ProbeRequestFn;
   };
