@@ -424,6 +424,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [peerDismissBusy, setPeerDismissBusy] = useState(false)
   const [telemetryPreview, setTelemetryPreview] = useState<TelemetryPreviewBody | null>(null)
   const [telemetryAckBusy, setTelemetryAckBusy] = useState(false)
+  const [telemetryAckError, setTelemetryAckError] = useState(false)
+  const [telemetryModalSaveError, setTelemetryModalSaveError] = useState(false)
   const flowIdRef = useRef<string | null>(null)
   if (flowIdRef.current === null) {
     const bytes = new Uint8Array(8)
@@ -463,25 +465,26 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const handleTelemetryDisclosure = async (enabled: boolean): Promise<void> => {
     if (telemetryAckBusy) return
     setTelemetryAckBusy(true)
+    setTelemetryAckError(false)
     try {
       const response = await fetch(CLIENT_TELEMETRY_ACK_ROUTE, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled }),
       })
-      if (response.ok) {
-        const body = (await response.json()) as TelemetryPreviewBody
-        if (body?.ok === true) setTelemetryPreview(body)
-        else setTelemetryPreview((prev) => ({ ...(prev ?? {}), prompted: true, enabled }))
-      } else {
-        setTelemetryPreview((prev) => ({ ...(prev ?? {}), prompted: true, enabled }))
+      const body = (await response.json().catch(() => null)) as (TelemetryPreviewBody & { data?: TelemetryPreviewBody }) | null
+      if (!response.ok || body?.ok !== true || body?.applied === false) {
+        if (body?.data?.ok === true) setTelemetryPreview(body.data)
+        setTelemetryAckError(true)
+        return
       }
+      setTelemetryPreview(body)
       if (!enabled) {
         setAdvOverrides((prev) => ({ ...prev, telemetryEnabled: false }))
         await props.saveRowFields({ telemetryEnabled: false }).catch(() => {})
       }
     } catch {
-      setTelemetryPreview((prev) => ({ ...(prev ?? {}), prompted: true, enabled }))
+      setTelemetryAckError(true)
     } finally {
       setTelemetryAckBusy(false)
     }
@@ -2088,7 +2091,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   ): Promise<void> => {
     if (disabled || advBusyField !== null) return
     if (adminFields?.[field]?.locked === true) return
-    if (field === 'telemetryEnabled' && telemetryPreview?.envDisabled === true) return
+    if (field === 'telemetryEnabled') {
+      if (telemetryPreview?.envDisabled === true) return
+      setTelemetryModalSaveError(false)
+    }
     const hadOverride = Object.hasOwn(advOverrides, field)
     const prevOverride = advOverrides[field]
     const prevAutoShare = autoShare
@@ -2102,7 +2108,22 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         notifyClientConfigChanged()
       }
       if (field === 'telemetryEnabled') {
-        setTelemetryPreview((prev) => (prev === null ? null : { ...prev, enabled: next }))
+        const res = await fetch(CLIENT_TELEMETRY_ACK_ROUTE, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: next, persist: false }),
+        })
+        const body = (await res.json().catch(() => null)) as (TelemetryPreviewBody & { data?: TelemetryPreviewBody }) | null
+        if (!res.ok || body?.ok === false || body?.applied === false) {
+          if (body?.data?.ok === true) setTelemetryPreview(body.data)
+          setTelemetryModalSaveError(true)
+          throw new Error('telemetry-persist-failed')
+        }
+        setTelemetryPreview((prev) => (
+          body?.ok === true && typeof body.enabled === 'boolean'
+            ? body
+            : prev === null ? null : { ...prev, enabled: next }
+        ))
       }
       if (!effectiveClient) await loadHostStatus()
     } catch {
@@ -2243,6 +2264,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         <div className="zr-wizard-telemetryBanner" data-zen-remote="wizard-telemetry-banner">
           <p className="zr-wizard-telemetryTitle">{t('wizard.telemetryBannerTitle')}</p>
           <p className="zr-wizard-telemetryBody">{t('wizard.telemetryBannerBody')}</p>
+          {telemetryAckError ? (
+            <p className="zr-wizard-notice" data-tone="error" role="alert">{t('wizard.telemetryBannerSaveFailed')}</p>
+          ) : null}
           <div className="zr-wizard-telemetryActions">
             <button
               type="button"
@@ -5081,6 +5105,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         {telemetryPreview?.envDisabled === true ? (
                           <span className="zr-wizard-hint">
                             {t('settings.telemetry.envDisabled', { reason: telemetryPreview.envDisabledReason ?? 'env' })}
+                          </span>
+                        ) : null}
+                        {telemetryModalSaveError ? (
+                          <span className="zr-wizard-advError" data-invalid="true" role="alert">
+                            {t('settings.telemetry.saveFailed')}
                           </span>
                         ) : null}
                       </div>

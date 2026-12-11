@@ -136,8 +136,10 @@ dsh-zen-remote client pair http://192.168.1.2:3088 --code 12345678 [--name My-Ma
 dsh-zen-remote client list                                     # list paired hosts (up to 8) and connection states
 dsh-zen-remote client unpair <hostUrl|entryId|--all> [--yes]   # remove one or all paired hosts
 
-# Diagnostics
+# Diagnostics & Telemetry
 dsh-zen-remote status --debug                                  # export redacted diagnostics report
+dsh-zen-remote setup --telemetry off                           # opt out during headless setup
+dsh-zen-remote telemetry <on|off|status|preview>               # toggle telemetry or inspect recent 20 payloads
 ```
 
 #### Manual Profile Edit / Local Development (`link:`)
@@ -409,7 +411,7 @@ Each field resolves in order: **environment variable &gt; plugin row settings &g
 | `keyboardLiftRatio` / `keyboardLiftMaxPx` / `keyboardSafetyPadPx` | `0.42` / `400` / `15` | Soft-keyboard lift calibration fallback |
 | `maxUploadBytes` | `20 MB` | Mobile attachment upload cap |
 
-Legacy environment variables (outrank row settings): `LAN_GATE_PORT`, `LAN_GATE_HOST`, `LAN_GATE_TARGET_PORT`, `LAN_GATE_RATE_LIMIT`, `LAN_GATE_TRUSTED_PROXIES`, `LAN_GATE_VAPID_SUBJECT`, `LAN_GATE_LANG`, `LAN_GATE_LOG_LEVEL`, `LAN_GATE_MAX_SERVERS`, `DSH_PUSH_ENABLED`, `DSH_PUSH_SESSION_NAME`, `DSH_PUSH_TURN_END`, `DSH_PUSH_EVENTS`, `DSH_PUSH_DEBOUNCE_MS`, `DSH_PUSH_SUMMARY`, `DSH_PUSH_TOOL`, `DSH_PUSH_LANG`, `DSH_PUSH_APPROVAL_GRACE_MS`, plus telemetry controls `ZR_TELEMETRY`, `DO_NOT_TRACK`, `ZR_TELEMETRY_ENDPOINT`.
+Legacy environment variables (outrank row settings): `LAN_GATE_PORT`, `LAN_GATE_HOST`, `LAN_GATE_TARGET_PORT`, `LAN_GATE_RATE_LIMIT`, `LAN_GATE_TRUSTED_PROXIES`, `LAN_GATE_VAPID_SUBJECT`, `LAN_GATE_LANG`, `LAN_GATE_LOG_LEVEL`, `LAN_GATE_MAX_SERVERS`, `DSH_PUSH_ENABLED`, `DSH_PUSH_SESSION_NAME`, `DSH_PUSH_TURN_END`, `DSH_PUSH_EVENTS`, `DSH_PUSH_DEBOUNCE_MS`, `DSH_PUSH_SUMMARY`, `DSH_PUSH_TOOL`, `DSH_PUSH_LANG`, `DSH_PUSH_APPROVAL_GRACE_MS`, plus telemetry hard-disable controls `ZR_TELEMETRY`, `DO_NOT_TRACK`.
 
 </details>
 
@@ -428,7 +430,7 @@ In depth: [Public Access &amp; Relay Protocol](docs/remote-access.en.md) · [Int
 
 **Data &amp; state files**
 - Pairing state lives in `~/.dsh/lan-gate-state.json`; the unified state file `~/.dsh/zen-remote-state.json` (`0600`) stores local `serverId`, `sessions` share table, `servers` list, peer state (`peerIdentity`, `peerNetwork`, `pinnedPeers`), and telemetry consent/salt (`telemetryPrompted`, `telemetrySalt`); managed Cloudflare tokens live in `0600` files under `~/.dsh/zen-remote-ingress/`.
-- **Opt-out anonymous diagnostics &amp; telemetry**: enabled by default after explicit first-run disclosure in the Wizard / CLI `setup`, strictly bounded to closed-set enums (versions, platform/arch, role/ingress mode, boolean feature switches, bucketed counts, setup funnel stages, and structured subsystem error codes — never session text, prompts, domains, usernames, file paths, or tokens), rotated monthly via an anonymized `installHash`, inspectable via Settings → **Preview recent 20 payloads** or `dsh-zen-remote status --telemetry-preview`, and disabled at any time via plugin settings, `ZR_TELEMETRY=0`, or `DO_NOT_TRACK=1`.
+- **Opt-out anonymous diagnostics &amp; telemetry**: enabled by default after explicit first-run disclosure in the Wizard / CLI `setup` (reports strictly go only to the official endpoint even when using a self-hosted gateway, unless disabled), strictly bounded to closed-set enums (versions, platform/arch, role/ingress mode, boolean feature switches, coarse resource buckets, daily counters, setup funnel stages, and structured subsystem error codes — never session text, prompts, domains, usernames, file paths, or tokens), rotated monthly via an anonymized `installHash`, inspectable via Settings → **Preview recent 20 payloads**, `dsh-zen-remote telemetry preview`, or `dsh-zen-remote status --telemetry-preview`, and disabled at any time via plugin settings, `dsh-zen-remote setup --telemetry off`, `dsh-zen-remote telemetry off`, `ZR_TELEMETRY=0`, or `DO_NOT_TRACK=1`.
 
 **Known limitations**
 - With multiple DSH windows open simultaneously on a client, active-session detection may occasionally dismiss a closed session early.

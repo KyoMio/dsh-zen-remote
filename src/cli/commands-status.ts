@@ -19,6 +19,7 @@ import { WIZARD_STATUS_ROUTE } from '../wizard/routes.js'
 import {
   CLIENT_PEER_STATUS_ROUTE,
   CLIENT_STATUS_ROUTE,
+  CLIENT_TELEMETRY_ACK_ROUTE,
   CLIENT_TELEMETRY_PREVIEW_ROUTE,
   CLIENT_TELEMETRY_STEP_ROUTE,
 } from '../client-routes.js'
@@ -490,5 +491,50 @@ export async function runStatusCommand(ctx: CliExecutionContext): Promise<number
   if (ping.connects && client !== null) lines.push(...renderClientSection(t, client))
   if (telemetry !== null) lines.push(renderTelemetryStatusLine(t, telemetry))
   out.write(`${lines.join('\n')}\n`)
+  return 0
+}
+
+export async function runTelemetryCommand(
+  ctx: CliExecutionContext,
+  action: 'on' | 'off' | 'status' | 'preview',
+): Promise<number> {
+  const { t, ipc, args } = ctx
+  const out = ctx.stdout
+  if (action === 'preview' || action === 'status') {
+    const preview = await fetchBody(() => ipc.request('GET', CLIENT_TELEMETRY_PREVIEW_ROUTE))
+    if (preview === null) {
+      out.write(`${t('status.telemetry.previewUnavailable')}\n`)
+      return 1
+    }
+    if (action === 'preview' || args.options.json) {
+      out.write(`${JSON.stringify(preview, null, 2)}\n`)
+      return 0
+    }
+    out.write(`${renderTelemetryStatusLine(t, preview)}\n`)
+    return 0
+  }
+  const enabled = action === 'on'
+  let ackRes: CliIpcRequestResult
+  try {
+    ackRes = await ipc.request('POST', CLIENT_TELEMETRY_ACK_ROUTE, { enabled })
+  } catch {
+    out.write(`${t('setup.telemetry.ackFailed')}\n`)
+    return 1
+  }
+  const body = plainOf(ackRes.body)
+  if (ackRes.status < 200 || ackRes.status >= 300 || body?.ok !== true || body.applied !== true) {
+    const detail = plainOf(body?.data) ?? body
+    if (detail?.envDisabled === true && typeof detail.envDisabledReason === 'string') {
+      out.write(`${t('status.telemetry.envDisabled', { reason: detail.envDisabledReason })}\n`)
+    } else {
+      out.write(`${t('setup.telemetry.ackFailed')}\n`)
+    }
+    return 1
+  }
+  if (args.options.json) {
+    out.write(`${JSON.stringify(body, null, 2)}\n`)
+    return 0
+  }
+  out.write(`${t(enabled ? 'setup.telemetry.kept' : 'setup.telemetry.disabled')}\n`)
   return 0
 }

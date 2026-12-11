@@ -867,8 +867,16 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           return
         }
         const persist = body.persist === false ? false : true
-        const preview = await telemetry.ack({ enabled: body.enabled, persist })
-        responseJson(res, 200, preview)
+        const result = await telemetry.ack({ enabled: body.enabled, persist })
+        if (!result.persisted || !result.applied) {
+          responseJson(res, 500, {
+            ok: false,
+            error: { code: 'telemetry-persist-failed', message: 'Failed to persist telemetry setting' },
+            data: result,
+          })
+          return
+        }
+        responseJson(res, 200, result)
         return
       }
       if (route === CLIENT_TELEMETRY_STEP_ROUTE) {

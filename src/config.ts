@@ -433,7 +433,6 @@ const FIELDS: { [K in keyof ZenRemoteConfig]: FieldResolver<ZenRemoteConfig[K]> 
       if (dnt === '1' || dnt === 'true') return false
       const raw = env.ZR_TELEMETRY?.trim().toLowerCase()
       if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false
-      if (raw === '1' || raw === 'true' || raw === 'on' || raw === 'yes') return true
       return undefined
     },
     row: boolLike,

@@ -136,8 +136,10 @@ dsh-zen-remote client pair http://192.168.1.2:3088 --code 12345678 [--name My-Ma
 dsh-zen-remote client list                                     # 列出已配对的主服务端及在线状态
 dsh-zen-remote client unpair <hostUrl|entryId|--all> [--yes]   # 移除单台或全部已配对的主服务端
 
-# 诊断导出
+# 诊断导出与匿名遥测
 dsh-zen-remote status --debug                                  # 导出脱敏诊断报告
+dsh-zen-remote setup --telemetry off                           # 在无头配置中显式关闭匿名遥测
+dsh-zen-remote telemetry <on|off|status|preview>               # 开关遥测、查看状态或预览最近 20 条上报
 ```
 
 #### 手动编辑 Profile / 本地开发（`link:` 安装）
@@ -409,7 +411,7 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 | `keyboardLiftRatio` / `keyboardLiftMaxPx` / `keyboardSafetyPadPx` | `0.42` / `400` / `15` | 软键盘高度不可见环境下的输入框抬升校准参数 |
 | `maxUploadBytes` | `20 MB` | 手机端单次附件上传大小上限 |
 
-历史环境变量（优先级高于插件行）：`LAN_GATE_PORT`、`LAN_GATE_HOST`、`LAN_GATE_TARGET_PORT`、`LAN_GATE_RATE_LIMIT`、`LAN_GATE_TRUSTED_PROXIES`、`LAN_GATE_VAPID_SUBJECT`、`LAN_GATE_LANG`、`LAN_GATE_LOG_LEVEL`、`LAN_GATE_MAX_SERVERS`、`DSH_PUSH_ENABLED`、`DSH_PUSH_SESSION_NAME`、`DSH_PUSH_TURN_END`、`DSH_PUSH_EVENTS`、`DSH_PUSH_DEBOUNCE_MS`、`DSH_PUSH_SUMMARY`、`DSH_PUSH_TOOL`、`DSH_PUSH_LANG`、`DSH_PUSH_APPROVAL_GRACE_MS`，以及遥测控制变量 `ZR_TELEMETRY`、`DO_NOT_TRACK`、`ZR_TELEMETRY_ENDPOINT`。
+历史环境变量（优先级高于插件行）：`LAN_GATE_PORT`、`LAN_GATE_HOST`、`LAN_GATE_TARGET_PORT`、`LAN_GATE_RATE_LIMIT`、`LAN_GATE_TRUSTED_PROXIES`、`LAN_GATE_VAPID_SUBJECT`、`LAN_GATE_LANG`、`LAN_GATE_LOG_LEVEL`、`LAN_GATE_MAX_SERVERS`、`DSH_PUSH_ENABLED`、`DSH_PUSH_SESSION_NAME`、`DSH_PUSH_TURN_END`、`DSH_PUSH_EVENTS`、`DSH_PUSH_DEBOUNCE_MS`、`DSH_PUSH_SUMMARY`、`DSH_PUSH_TOOL`、`DSH_PUSH_LANG`、`DSH_PUSH_APPROVAL_GRACE_MS`，以及遥测硬关闭变量 `ZR_TELEMETRY`、`DO_NOT_TRACK`。
 
 </details>
 
@@ -428,7 +430,7 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 
 **状态文件与数据隐私**
 - 网关配对状态存于 `~/.dsh/lan-gate-state.json`；主进程三合一状态文件 `~/.dsh/zen-remote-state.json`（`0600`）统一保存本机 `serverId`、共享会话表 `sessions`、客户端列表 `servers`、节点端状态（`peerIdentity`、`peerNetwork`、`pinnedPeers`）以及匿名遥测告知状态与按月轮换盐（`telemetryPrompted`、`telemetrySalt`）；托管的 Cloudflare 令牌以 `0600` 权限存于 `~/.dsh/zen-remote-ingress/`。
-- **可选退出的匿名诊断与遥测**：默认开启但严格等待向导或 CLI `setup` 首次告知确认后才首次发送；仅上报严格闭集字段（插件/DSH 版本、系统架构、角色与接入模式、功能开关布尔值、分桶数量、配置步骤漏斗与结构化错误码——绝不含对话内容、用户名、域名、路径或令牌），`installHash` 按自然月（UTC）自动轮换；可在插件设置里点击「预览最近 20 条上报」或运行 `dsh-zen-remote status --telemetry-preview` 逐条核对，并随时通过设置开关、`ZR_TELEMETRY=0` 或 `DO_NOT_TRACK=1` 彻底关闭。
+- **可选退出的匿名诊断与遥测**：默认开启但严格等待向导或 CLI `setup` 首次告知确认后才首次发送（即使使用自建网关，未禁用时仍仅向官方遥测端点上报）；仅上报严格闭集字段（插件/DSH 版本、系统架构、角色与接入模式、功能开关布尔值、粗粒度资源分桶、每日计数、配置步骤漏斗与结构化错误码——绝不含对话内容、用户名、域名、路径或令牌），`installHash` 按自然月（UTC）自动轮换；可在插件设置里点击「预览最近 20 条上报」，或运行 `dsh-zen-remote telemetry preview` / `dsh-zen-remote status --telemetry-preview` 逐条核对，并随时通过设置开关、`dsh-zen-remote setup --telemetry off`、`dsh-zen-remote telemetry off`、`ZR_TELEMETRY=0` 或 `DO_NOT_TRACK=1` 彻底关闭。
 
 **已知限制**
 - 同时打开多个 DSH 窗口时，客户端对「当前正打开哪个会话」的判断可能存在偏差。

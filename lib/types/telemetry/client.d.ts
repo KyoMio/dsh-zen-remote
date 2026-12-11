@@ -23,10 +23,17 @@ export interface TelemetryClock {
     setInterval: (fn: () => void, ms: number) => ReturnType<typeof setInterval>;
     clearInterval: (handle: ReturnType<typeof setInterval>) => void;
 }
+export type TelemetryPayloadOutcome = 'ok' | 'http_error' | 'network_error';
 export interface TelemetryPreviewPayloadEntry {
     sentAt: number;
     endpoint: string;
+    outcome: TelemetryPayloadOutcome;
+    httpStatus?: number;
     batch: TelemetryBatch;
+}
+export interface TelemetryAckResult extends TelemetryPreviewResult {
+    persisted: boolean;
+    applied: boolean;
 }
 export type TelemetryHardDisableReason = 'ZR_TELEMETRY' | 'DO_NOT_TRACK' | 'ZR_OFFICIAL_PAIRING_ORIGIN' | 'no_official_origin';
 export interface TelemetryPreviewResult {
@@ -83,7 +90,7 @@ export interface TelemetryClient {
     ack: (input: {
         enabled: boolean;
         persist?: boolean;
-    }) => Promise<TelemetryPreviewResult>;
+    }) => Promise<TelemetryAckResult>;
     recordSetupStep: (input: TelemetrySetupStepInput) => void;
     recordError: (input: TelemetryErrorInput) => void;
     incrementCounter: (key: keyof TelemetryDailyCounters, delta?: number) => void;

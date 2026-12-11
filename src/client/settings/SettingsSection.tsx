@@ -359,6 +359,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const [telemetryPreview, setTelemetryPreview] = useState<TelemetryPreviewBody | null>(null)
   const [telemetryViaBlocked, setTelemetryViaBlocked] = useState(false)
   const [telemetryBusy, setTelemetryBusy] = useState(false)
+  const [telemetrySaveError, setTelemetrySaveError] = useState(false)
   const [telemetryModalOpen, setTelemetryModalOpen] = useState(false)
   const [hostedUrlCopied, setHostedUrlCopied] = useState(false)
   const [hostedTicketBusy, setHostedTicketBusy] = useState(false)
@@ -806,6 +807,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const toggleTelemetry = async (checked: boolean): Promise<void> => {
     if (telemetryBusy || telemetryLocked) return
     setTelemetryBusy(true)
+    setTelemetrySaveError(false)
     try {
       const rowWrote = await config.writeField('telemetryEnabled', checked)
       const res = await fetch(CLIENT_TELEMETRY_ACK_ROUTE, {
@@ -813,11 +815,15 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled: checked, persist: !rowWrote }),
       })
-      if (res.ok) {
-        const body = (await res.json()) as TelemetryPreviewBody
-        if (body?.ok === true) setTelemetryPreview(body)
+      const body = (await res.json().catch(() => null)) as (TelemetryPreviewBody & { data?: TelemetryPreviewBody }) | null
+      if (!res.ok || body?.ok !== true || body?.applied === false) {
+        if (body?.data?.ok === true) setTelemetryPreview(body.data)
+        setTelemetrySaveError(true)
+        return
       }
+      setTelemetryPreview(body)
     } catch {
+      setTelemetrySaveError(true)
     } finally {
       setTelemetryBusy(false)
     }
@@ -2376,6 +2382,11 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
               {t('settings.telemetry.envDisabled', { reason: telemetryPreview?.envDisabledReason ?? 'env' })}
             </p>
           )}
+          {telemetrySaveError && (
+            <p className="zr-settings-hint" data-invalid="true" role="alert">
+              {t('settings.telemetry.saveFailed')}
+            </p>
+          )}
         </div>
       </div>
 
@@ -2411,6 +2422,12 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                 <div key={`${entry.sentAt}-${idx}`}>
                   <p className="zr-settings-hint">
                     {t('settings.telemetry.previewSentAt', { time: new Date(entry.sentAt).toLocaleString() })}
+                    {' · '}
+                    {entry.outcome === 'http_error'
+                      ? t('settings.telemetry.outcomeHttpError', { status: String(entry.httpStatus ?? '?') })
+                      : entry.outcome === 'network_error'
+                        ? t('settings.telemetry.outcomeNetworkError')
+                        : t('settings.telemetry.outcomeOk', { status: String(entry.httpStatus ?? 202) })}
                   </p>
                   <pre className="zr-settings-pre">{JSON.stringify(entry.batch, null, 2)}</pre>
                 </div>

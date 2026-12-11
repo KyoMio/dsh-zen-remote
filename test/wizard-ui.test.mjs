@@ -2560,8 +2560,187 @@ test('SettingsSection renders Privacy & Telemetry switch + preview modal and loc
   })
   await hLocked.settle()
   const lockedCard = hLocked.collectNodes(hLocked.getTree(), (n) => n.props?.['data-zen-remote'] === 'settings-telemetry')[0]
-  const lockedToggle = hLocked.collectNodes(lockedCard, (n) => n.type === hLocked.SwitchStub && n.props.label === 'settings.telemetry.toggle')[0]
+  const lockedToggle = hLocked.collectNodes(lockedCard, (n) => hLocked.SwitchStub && n.type === hLocked.SwitchStub && n.props.label === 'settings.telemetry.toggle')[0]
   assert.equal(lockedToggle.props.disabled, true)
   assert.equal(lockedToggle.props.checked, false)
   assert.ok(hLocked.collectNodes(lockedCard, (n) => hLocked.textOf(n) === 'settings.telemetry.envDisabled').length === 1)
+})
+
+test('GatewayWizard & SettingsSection show errors and retain state when telemetry-ack returns 500 or applied:false; preview renders outcome', async (t) => {
+  // 1. GatewayWizard banner stays open & displays error on 500
+  const savedOnFail = []
+  const hw = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/telemetry-preview')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          enabled: true,
+          effectiveEnabled: false,
+          prompted: false,
+          envDisabled: false,
+          endpoint: 'https://pairing.example.com/api/v1/telemetry/events',
+          recentPayloads: [],
+          pendingCount: 0,
+          nextSampleBatch: null,
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/telemetry-ack')) {
+        return new Response(JSON.stringify({
+          ok: false,
+          error: { code: 'telemetry-persist-failed', message: 'Failed to persist telemetry setting' },
+          data: {
+            ok: true,
+            enabled: true,
+            effectiveEnabled: false,
+            prompted: false,
+            envDisabled: false,
+            persisted: false,
+            applied: false,
+            recentPayloads: [],
+            pendingCount: 0,
+            nextSampleBatch: null,
+          },
+        }), { status: 500 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({ ok: true, gatewayReachable: true, viaGateway: false, gateway: { devices: [] } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => false,
+        rowRoleKnown: () => true,
+        rowValue: (key) => (key === 'role' ? 'host' : key === 'telemetryEnabled' ? true : undefined),
+      },
+      saveRowFields: async (fields) => { savedOnFail.push(fields) },
+    }),
+  })
+  await hw.settle()
+  const banner = hw.collectNodes(hw.getTree(), (n) => n.props?.['data-zen-remote'] === 'wizard-telemetry-banner')[0]
+  assert.ok(banner)
+  const disableBtn = hw.collectNodes(banner, (n) => n.type === 'button' && hw.textOf(n) === 'wizard.telemetryBannerDisable')[0]
+  await disableBtn.props.onClick()
+  await hw.settle()
+  assert.equal(savedOnFail.length, 0, 'failed ack must not write row or dismiss banner')
+  const stillOpenBanner = hw.collectNodes(hw.getTree(), (n) => n.props?.['data-zen-remote'] === 'wizard-telemetry-banner')[0]
+  assert.ok(stillOpenBanner, 'banner must stay visible when persistence fails')
+  assert.ok(hw.collectNodes(stillOpenBanner, (n) => hw.textOf(n) === 'wizard.telemetryBannerSaveFailed').length === 1)
+
+  // 2. SettingsSection shows error on 500 ack & renders outcome in preview modal
+  const form = new ZenRemoteSettingsForm({
+    subscribe: () => () => {},
+    getSnapshot: () => ({
+      status: 'ready',
+      revision: 1,
+      writable: true,
+      value: { role: 'host', telemetryEnabled: true },
+      user: { role: 'host', telemetryEnabled: true },
+    }),
+    mutate: async () => true,
+  })
+  const shares = {
+    subscribe: () => () => {},
+    getSnapshot: () => ({ ready: true, role: 'host', entries: [] }),
+    unshare: async () => ({ ok: true }),
+    unshareAll: async () => ({ ok: true }),
+  }
+  const hs = createComponentHarness(t, {
+    entry: './client/settings/SettingsSection.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/telemetry-preview')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          enabled: true,
+          effectiveEnabled: true,
+          prompted: true,
+          envDisabled: false,
+          endpoint: 'https://pairing.example.com/api/v1/telemetry/events',
+          recentPayloads: [
+            {
+              sentAt: 1765368000000,
+              endpoint: 'https://pairing.example.com/api/v1/telemetry/events',
+              outcome: 'http_error',
+              httpStatus: 503,
+              batch: { schemaVersion: 1, installHash: '0123456789abcdef', events: [] },
+            },
+            {
+              sentAt: 1765367000000,
+              endpoint: 'https://pairing.example.com/api/v1/telemetry/events',
+              outcome: 'network_error',
+              batch: { schemaVersion: 1, installHash: '0123456789abcdef', events: [] },
+            },
+          ],
+          pendingCount: 0,
+          nextSampleBatch: null,
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/telemetry-ack')) {
+        return new Response(JSON.stringify({
+          ok: false,
+          error: { code: 'telemetry-persist-failed', message: 'Failed to persist telemetry setting' },
+          data: {
+            ok: true,
+            enabled: true,
+            effectiveEnabled: false,
+            prompted: true,
+            envDisabled: false,
+            persisted: false,
+            applied: false,
+            recentPayloads: [],
+            pendingCount: 0,
+            nextSampleBatch: null,
+          },
+        }), { status: 500 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          role: 'host',
+          viaGateway: false,
+          gatewayReachable: true,
+          config: { values: { role: 'host', telemetryEnabled: true }, sources: {} },
+          gateway: { devices: [] },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => {
+      const rootEl = mod.SettingsSection({
+        t: (k) => k,
+        config: form,
+        shares,
+        runtime: { status: 'ready', writable: true },
+        view: 'full',
+      })
+      return rootEl.type(rootEl.props)
+    },
+  })
+  await hs.settle()
+  const card = hs.collectNodes(hs.getTree(), (n) => n.props?.['data-zen-remote'] === 'settings-telemetry')[0]
+  const toggle = hs.collectNodes(card, (n) => n.type === hs.SwitchStub && n.props.label === 'settings.telemetry.toggle')[0]
+  await toggle.props.onChange(false)
+  await hs.settle()
+  const cardAfter = hs.collectNodes(hs.getTree(), (n) => n.props?.['data-zen-remote'] === 'settings-telemetry')[0]
+  const toggleAfter = hs.collectNodes(cardAfter, (n) => n.type === hs.SwitchStub && n.props.label === 'settings.telemetry.toggle')[0]
+  assert.equal(toggleAfter.props.checked, true, 'toggle must revert/stay on server state when ack fails')
+  assert.ok(hs.collectNodes(cardAfter, (n) => hs.textOf(n) === 'settings.telemetry.saveFailed').length === 1)
+
+  const previewBtn = hs.collectNodes(cardAfter, (n) => typeof n.props?.onClick === 'function' && hs.textOf(n) === 'settings.telemetry.preview')[0]
+  previewBtn.props.onClick()
+  await hs.settle()
+  const dialog = hs.collectNodes(hs.getTree(), (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'settings.telemetry.previewTitle')[0]
+  const dialogText = hs.textOf(dialog)
+  assert.match(dialogText, /settings\.telemetry\.outcomeHttpError/)
+  assert.match(dialogText, /settings\.telemetry\.outcomeNetworkError/)
 })

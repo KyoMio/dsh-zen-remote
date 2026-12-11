@@ -46,21 +46,7 @@ export function resolveTelemetryEndpoint(
 ): string | null {
   if (isTelemetryHardDisabled(env, officialOrigin)) return null
 
-  const explicitEndpoint = env.ZR_TELEMETRY_ENDPOINT?.trim()
-  if (explicitEndpoint !== undefined && explicitEndpoint !== '') {
-    const parsed = parseSafeTelemetryUrl(explicitEndpoint)
-    if (parsed === null) return null
-    if (parsed.pathname === '' || parsed.pathname === '/') {
-      return `${parsed.origin}${TELEMETRY_EVENTS_PATH}`
-    }
-    return `${parsed.origin}${parsed.pathname}`
-  }
-
-  const runtimeOriginRaw = env.ZR_OFFICIAL_PAIRING_ORIGIN?.trim()
-  const originCandidate = runtimeOriginRaw !== undefined && runtimeOriginRaw !== ''
-    ? runtimeOriginRaw
-    : officialOrigin.trim()
-  const parsedOrigin = parseSafeTelemetryUrl(originCandidate)
+  const parsedOrigin = parseSafeTelemetryUrl(officialOrigin.trim())
   if (parsedOrigin === null) return null
   return `${parsedOrigin.origin}${TELEMETRY_EVENTS_PATH}`
 }

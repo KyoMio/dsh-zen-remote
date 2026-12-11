@@ -70,4 +70,5 @@ export declare function renderPeerSection(t: CliTranslator, peer: ServerRow | nu
  * answered status, 1 when the ping itself or the debug round-trip failed.
  */
 export declare function runStatusCommand(ctx: CliExecutionContext): Promise<number>;
+export declare function runTelemetryCommand(ctx: CliExecutionContext, action: 'on' | 'off' | 'status' | 'preview'): Promise<number>;
 //# sourceMappingURL=commands-status.d.ts.map

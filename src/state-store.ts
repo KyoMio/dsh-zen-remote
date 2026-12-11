@@ -3,6 +3,7 @@ import { chmodSync, closeSync, fsyncSync, mkdirSync, openSync, readFileSync, ren
 import { dirname, join } from 'node:path'
 import { normalizeServerUrl } from './client-pairing.js'
 import { generatePeerIdentity, verifySelfCertifyingNodeId } from './peer/crypto.js'
+import type { TelemetryDailyCounters } from './telemetry/schema.js'
 
 export const STATE_FILE_NAME = 'zen-remote-state.json'
 
@@ -20,6 +21,7 @@ const SERVER_ID_PATTERN = /^[0-9a-f]{8}$/
 const KEY_HEX_PATTERN = /^[0-9a-f]{64}$/
 const RELAY_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/
 const TELEMETRY_SALT_PATTERN = /^[0-9a-f]{16,128}$/
+const TELEMETRY_DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/
 
 export interface PersistedShareRow {
   sharedAt: number
@@ -127,6 +129,8 @@ export interface ZenRemoteStateFile {
   pairingOAuth?: PairingOAuthRecord
   telemetrySalt?: string
   telemetryPrompted?: boolean
+  telemetryLastHeartbeatDay?: string
+  telemetryDailyCounters?: TelemetryDailyCounters
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -247,6 +251,23 @@ function normalizePairingOAuth(value: unknown): PairingOAuthRecord | undefined {
   return { gateway, token, expiresAt }
 }
 
+function clampTelemetryCounter(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 0
+  return Math.min(999, Math.max(0, Math.trunc(value)))
+}
+
+function normalizeTelemetryDailyCounters(value: unknown): TelemetryDailyCounters | undefined {
+  if (!isPlainObject(value)) return undefined
+  return {
+    mobileVisits: clampTelemetryCounter(value.mobileVisits),
+    shareImageExports: clampTelemetryCounter(value.shareImageExports),
+    remoteUploads: clampTelemetryCounter(value.remoteUploads),
+    pushesSent: clampTelemetryCounter(value.pushesSent),
+    cliSetupRuns: clampTelemetryCounter(value.cliSetupRuns),
+    cliStatusRuns: clampTelemetryCounter(value.cliStatusRuns),
+  }
+}
+
 /**
  * Read and parse the state file, propagating storage failures. A missing
  * file (ENOENT) is the normal first run and reads as empty; a DAMAGED file
@@ -292,6 +313,13 @@ function readStateFileStrict(filePath: string): ZenRemoteStateFile {
     }
     if (typeof parsed.telemetryPrompted === 'boolean') {
       state.telemetryPrompted = parsed.telemetryPrompted
+    }
+    if (typeof parsed.telemetryLastHeartbeatDay === 'string' && TELEMETRY_DAY_PATTERN.test(parsed.telemetryLastHeartbeatDay)) {
+      state.telemetryLastHeartbeatDay = parsed.telemetryLastHeartbeatDay
+    }
+    const telemetryCounters = normalizeTelemetryDailyCounters(parsed.telemetryDailyCounters)
+    if (telemetryCounters !== undefined) {
+      state.telemetryDailyCounters = telemetryCounters
     }
     return state
   }
@@ -386,6 +414,13 @@ export function writeStateFile(filePath: string, updater: (current: ZenRemoteSta
   }
   if (typeof merged.telemetryPrompted === 'boolean') {
     out.telemetryPrompted = merged.telemetryPrompted
+  }
+  if (typeof merged.telemetryLastHeartbeatDay === 'string' && TELEMETRY_DAY_PATTERN.test(merged.telemetryLastHeartbeatDay)) {
+    out.telemetryLastHeartbeatDay = merged.telemetryLastHeartbeatDay
+  }
+  const normalizedCounters = normalizeTelemetryDailyCounters(merged.telemetryDailyCounters)
+  if (normalizedCounters !== undefined) {
+    out.telemetryDailyCounters = normalizedCounters
   }
   mkdirSync(dirname(filePath), { recursive: true })
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}`
@@ -774,11 +809,18 @@ export function writePairingOAuth(filePath: string, record: PairingOAuthRecord |
   writeStateFile(filePath, (current) => ({ ...current, version: 1, pairingOAuth: record }))
 }
 
-export function readTelemetryState(filePath: string): { telemetrySalt?: string; telemetryPrompted: boolean } {
+export function readTelemetryState(filePath: string): {
+  telemetrySalt?: string
+  telemetryPrompted: boolean
+  telemetryLastHeartbeatDay?: string
+  telemetryDailyCounters?: TelemetryDailyCounters
+} {
   const state = readStateFile(filePath)
   return {
     ...(state.telemetrySalt !== undefined ? { telemetrySalt: state.telemetrySalt } : {}),
     telemetryPrompted: state.telemetryPrompted === true,
+    ...(state.telemetryLastHeartbeatDay !== undefined ? { telemetryLastHeartbeatDay: state.telemetryLastHeartbeatDay } : {}),
+    ...(state.telemetryDailyCounters !== undefined ? { telemetryDailyCounters: state.telemetryDailyCounters } : {}),
   }
 }
 
@@ -797,6 +839,26 @@ export function ensureTelemetrySalt(filePath: string): string {
 
 export function markTelemetryPrompted(filePath: string, prompted = true): void {
   writeStateFile(filePath, (current) => ({ ...current, version: 1, telemetryPrompted: prompted }))
+}
+
+export function writeTelemetryProgress(
+  filePath: string,
+  patch: { lastHeartbeatDay?: string | null; dailyCounters?: TelemetryDailyCounters | null },
+): void {
+  writeStateFile(filePath, (current) => {
+    const next: ZenRemoteStateFile = { ...current, version: 1 }
+    if ('lastHeartbeatDay' in patch) {
+      next.telemetryLastHeartbeatDay = typeof patch.lastHeartbeatDay === 'string' && TELEMETRY_DAY_PATTERN.test(patch.lastHeartbeatDay)
+        ? patch.lastHeartbeatDay
+        : undefined
+    }
+    if ('dailyCounters' in patch) {
+      next.telemetryDailyCounters = patch.dailyCounters === null || patch.dailyCounters === undefined
+        ? undefined
+        : normalizeTelemetryDailyCounters(patch.dailyCounters)
+    }
+    return next
+  })
 }
 
 /**

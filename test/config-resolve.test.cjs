@@ -617,7 +617,7 @@ test('allowRemoteEnvironments: default false, volatile, not a restart field', as
   assert.equal(Config.dict.allowRemoteEnvironments.meta?.volatile, true)
 })
 
-test('telemetryEnabled: default true, volatile, not a restart field, respects ZR_TELEMETRY and DO_NOT_TRACK', async () => {
+test('telemetryEnabled: default true, volatile, not a restart field, env only hard-disables and never overrides opt-out', async () => {
   const { resolveConfig, DEFAULTS, Config } = await load()
   const { RESTART_FIELDS } = await import(RESTART_FIELDS_URL)
   assert.equal(DEFAULTS.telemetryEnabled, true)
@@ -626,6 +626,14 @@ test('telemetryEnabled: default true, volatile, not a restart field, respects ZR
   assert.equal(resolveConfig({}, { telemetryEnabled: false }, {}).values.telemetryEnabled, false)
   assert.equal(resolveConfig({ telemetryEnabled: true }, {}, { ZR_TELEMETRY: '0' }).values.telemetryEnabled, false)
   assert.equal(resolveConfig({ telemetryEnabled: true }, {}, { DO_NOT_TRACK: '1' }).values.telemetryEnabled, false)
+  for (const onVal of ['1', 'true', 'on', 'yes']) {
+    const rowOptOut = resolveConfig({ telemetryEnabled: false }, {}, { ZR_TELEMETRY: onVal })
+    assert.equal(rowOptOut.values.telemetryEnabled, false, `ZR_TELEMETRY=${onVal} must not override row opt-out`)
+    assert.equal(rowOptOut.sources.telemetryEnabled, 'row')
+    const fileOptOut = resolveConfig({}, { telemetryEnabled: false }, { ZR_TELEMETRY: onVal })
+    assert.equal(fileOptOut.values.telemetryEnabled, false, `ZR_TELEMETRY=${onVal} must not override file opt-out`)
+    assert.equal(fileOptOut.sources.telemetryEnabled, 'file')
+  }
   assert.equal(resolveConfig({ telemetryEnabled: 'bad' }, {}, {}).values.telemetryEnabled, true)
   assert.ok(!RESTART_FIELDS.includes('telemetryEnabled'))
   assert.equal(Config.dict.telemetryEnabled.meta?.volatile, true)

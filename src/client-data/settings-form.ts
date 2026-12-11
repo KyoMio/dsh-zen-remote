@@ -91,6 +91,8 @@ export const CLIENT_TELEMETRY_STEP_ROUTE = '/_dsh/zen-remote/client/telemetry-st
 export interface TelemetryPreviewPayloadItem {
   sentAt: number
   endpoint: string
+  outcome?: 'ok' | 'http_error' | 'network_error'
+  httpStatus?: number
   batch: Record<string, unknown>
 }
 
@@ -106,6 +108,8 @@ export interface TelemetryPreviewBody {
   recentPayloads?: TelemetryPreviewPayloadItem[]
   pendingCount?: number
   nextSampleBatch?: Record<string, unknown> | null
+  persisted?: boolean
+  applied?: boolean
 }
 
 export const CLIENT_PEER_STATUS_ROUTE = '/_dsh/zen-remote/client/peer/status'

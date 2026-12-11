@@ -848,21 +848,26 @@ export declare const zh: {
     readonly pwaInstallDismissAria: "关闭安装提示";
     readonly 'settings.telemetry.title': "匿名诊断与使用遥测";
     readonly 'settings.telemetry.toggle': "启用匿名统计与故障上报";
-    readonly 'settings.telemetry.hint': "默认开启：每天最多发送一次汇总指标（插件版本、宿主版本、平台架构、功能开关布尔值、分桶计数与结构化错误码），绝不采集会话内容、用户名、域名或文件路径。可随时在此关闭，或通过环境变量 ZR_TELEMETRY=0 / DO_NOT_TRACK=1 禁用。";
+    readonly 'settings.telemetry.hint': "默认开启：发送按自然月 UTC 轮换的匿名 installHash（不关联账号或设备）及插件/宿主版本、平台架构、功能开关布尔值、粗粒度资源分桶、每日计数、向导配置步骤事件与闭集错误码；绝不采集会话内容、用户名、域名或文件路径。即使使用自建网关，未禁用时仍仅向官方遥测端点上报。可随时在此关闭，或通过 ZR_TELEMETRY=0 / DO_NOT_TRACK=1 禁用。";
     readonly 'settings.telemetry.envDisabled': "已由环境变量或构建配置禁用：{reason}";
+    readonly 'settings.telemetry.saveFailed': "保存统计设置失败，已保留当前生效状态。";
     readonly 'settings.telemetry.preview': "预览最近 20 条上报";
     readonly 'settings.telemetry.previewTitle': "最近上报的遥测数据";
     readonly 'settings.telemetry.previewEmpty': "当前会话尚未发送任何遥测数据。";
     readonly 'settings.telemetry.previewSample': "下一条待发送心跳结构示例（仅作结构预览，不会额外发送）：";
     readonly 'settings.telemetry.previewSentAt': "发送于 {time}";
+    readonly 'settings.telemetry.outcomeOk': "成功 (HTTP {status})";
+    readonly 'settings.telemetry.outcomeHttpError': "HTTP 失败 ({status})";
+    readonly 'settings.telemetry.outcomeNetworkError': "网络失败";
     readonly 'settings.telemetry.previewPending': "待发送队列：{count} 条";
     readonly 'settings.telemetry.previewDisabled': "当前已关闭遥测上报。";
     readonly 'settings.telemetry.close': "关闭";
     readonly 'settings.telemetry.endpoint': "接收地址：{endpoint}";
     readonly 'wizard.telemetryBannerTitle': "匿名使用统计与诊断说明";
-    readonly 'wizard.telemetryBannerBody': "为帮助定位配对与连接故障，Zen Remote 默认开启匿名统计（仅包含版本、平台、脱敏功能开关、分桶计数和错误码；绝不含会话内容、账号或域名；可随时关闭）。";
+    readonly 'wizard.telemetryBannerBody': "为帮助定位配对与连接故障，Zen Remote 默认开启匿名诊断与使用统计（包含版本、平台、脱敏功能开关、粗粒度资源分桶、每日计数、向导配置步骤事件与闭集错误码，使用按自然月 UTC 轮换的匿名 installHash、不关联账号或设备；绝不含会话内容、账号或域名；即使使用自建网关，未关闭时仍仅向官方遥测端点上报，可随时关闭）。";
     readonly 'wizard.telemetryBannerConfirm': "知道了，保持开启";
     readonly 'wizard.telemetryBannerDisable': "关闭统计";
+    readonly 'wizard.telemetryBannerSaveFailed': "未能保存隐私设置，请重试或通过环境变量 ZR_TELEMETRY=0 禁用。";
     readonly 'wizard.advancedModal.groupPrivacy': "隐私与诊断";
 };
 /** English dictionary, key-identical to the Chinese source of truth. */

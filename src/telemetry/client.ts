@@ -1,4 +1,4 @@
-import { readTelemetryState, ensureTelemetrySalt, markTelemetryPrompted } from '../state-store.js'
+import { readTelemetryState, ensureTelemetrySalt, markTelemetryPrompted, writeTelemetryProgress } from '../state-store.js'
 import { isTelemetryHardDisabled, resolveTelemetryEndpoint } from './env.js'
 import { OFFICIAL_PAIRING_ORIGIN } from '../official-pairing-origin.js'
 import {
@@ -67,10 +67,19 @@ export interface TelemetryClock {
   clearInterval: (handle: ReturnType<typeof setInterval>) => void
 }
 
+export type TelemetryPayloadOutcome = 'ok' | 'http_error' | 'network_error'
+
 export interface TelemetryPreviewPayloadEntry {
   sentAt: number
   endpoint: string
+  outcome: TelemetryPayloadOutcome
+  httpStatus?: number
   batch: TelemetryBatch
+}
+
+export interface TelemetryAckResult extends TelemetryPreviewResult {
+  persisted: boolean
+  applied: boolean
 }
 
 export type TelemetryHardDisableReason =
@@ -132,7 +141,7 @@ export interface TelemetryClient {
   refreshConfig: () => void
   flush: (options?: { forceHeartbeatCheck?: boolean }) => Promise<void>
   preview: () => TelemetryPreviewResult
-  ack: (input: { enabled: boolean; persist?: boolean }) => Promise<TelemetryPreviewResult>
+  ack: (input: { enabled: boolean; persist?: boolean }) => Promise<TelemetryAckResult>
   recordSetupStep: (input: TelemetrySetupStepInput) => void
   recordError: (input: TelemetryErrorInput) => void
   incrementCounter: (key: keyof TelemetryDailyCounters, delta?: number) => void
@@ -212,6 +221,19 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
   let currentUtcDay = utcDayKey(new Date(clock.now()))
   let lastHeartbeatDay: string | null = null
   let dailyCounters = defaultDailyCounters()
+  try {
+    const persisted = readTelemetryState(options.stateFile)
+    if (persisted.telemetryLastHeartbeatDay !== undefined) {
+      lastHeartbeatDay = persisted.telemetryLastHeartbeatDay
+    }
+    if (persisted.telemetryDailyCounters !== undefined) {
+      dailyCounters = { ...persisted.telemetryDailyCounters }
+    }
+  } catch {
+    // Degrade to empty in-memory progress if state cannot be read
+  }
+  let optOutLatch = false
+  let ackSeq = 0
   let dailyErrorCount = 0
   const errorSeenAt = new Map<string, number>()
 
@@ -246,7 +268,7 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     const envDisabledReason = envDisabled ? detectHardDisableReason(env, officialOrigin) : undefined
     const endpoint = envDisabled ? null : resolveTelemetryEndpoint(env, officialOrigin)
     const prompted = readPrompted()
-    const canTransmit = enabled && !envDisabled && endpoint !== null && prompted
+    const canTransmit = enabled && !envDisabled && !optOutLatch && endpoint !== null && prompted
     return {
       enabled,
       envDisabled,
@@ -261,7 +283,6 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     const today = utcDayKey(new Date(clock.now()))
     if (today === currentUtcDay) return
     currentUtcDay = today
-    dailyCounters = defaultDailyCounters()
     dailyErrorCount = 0
     errorSeenAt.clear()
   }
@@ -281,7 +302,7 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     }
   }
 
-  function purgePendingState(): void {
+  function clearRuntimePendingState(): void {
     cancelTimers()
     if (activeFetchController !== null) {
       activeFetchController.abort()
@@ -293,6 +314,17 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     dailyCounters = defaultDailyCounters()
     dailyErrorCount = 0
     errorSeenAt.clear()
+  }
+
+  function purgePendingState(): void {
+    clearRuntimePendingState()
+    try {
+      if (readTelemetryState(options.stateFile).telemetryDailyCounters !== undefined) {
+        writeTelemetryProgress(options.stateFile, { dailyCounters: null })
+      }
+    } catch {
+      // Best-effort clear on disk; never throw on opt-out
+    }
   }
 
   function buildHeartbeatEvent(snap: TelemetrySnapshot): TelemetryHeartbeatEvent {
@@ -343,6 +375,12 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     const snap = options.getSnapshot()
     enqueueEvent(buildHeartbeatEvent(snap))
     lastHeartbeatDay = currentUtcDay
+    dailyCounters = defaultDailyCounters()
+    try {
+      writeTelemetryProgress(options.stateFile, { lastHeartbeatDay: currentUtcDay, dailyCounters: null })
+    } catch {
+      // Best-effort persistence; never break heartbeat enqueue
+    }
     return true
   }
 
@@ -439,10 +477,17 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     nextAllowedSendAt = clock.now() + backoff
   }
 
+  function recordRecentPayload(entry: TelemetryPreviewPayloadEntry): void {
+    recentPayloads.unshift(entry)
+    if (recentPayloads.length > RECENT_PREVIEW_LIMIT) {
+      recentPayloads.length = RECENT_PREVIEW_LIMIT
+    }
+  }
+
   async function runFlush(forceHeartbeatCheck = false): Promise<void> {
     const state = resolveEffectiveState()
     if (!state.canTransmit || state.endpoint === null) {
-      if (!state.enabled || state.envDisabled) purgePendingState()
+      if (!state.enabled || state.envDisabled || optOutLatch) purgePendingState()
       return
     }
     if (forceHeartbeatCheck) maybeEnqueueHeartbeat(true)
@@ -459,7 +504,7 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     while (queue.length > 0) {
       const freshState = resolveEffectiveState()
       if (!freshState.canTransmit || freshState.endpoint === null) {
-        if (!freshState.enabled || freshState.envDisabled) purgePendingState()
+        if (!freshState.enabled || freshState.envDisabled || optOutLatch) purgePendingState()
         return
       }
       if (clock.now() < nextAllowedSendAt) return
@@ -474,15 +519,24 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
       const timeoutHandle = unrefTimer(clock.setTimeout(() => {
         controller.abort()
       }, fetchTimeoutMs))
+      const attemptAt = clock.now()
 
       try {
         const res = await fetchImpl(freshState.endpoint, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(batch),
+          redirect: 'error',
           signal: controller.signal,
         })
         if (!res.ok) {
+          recordRecentPayload({
+            sentAt: attemptAt,
+            endpoint: freshState.endpoint,
+            outcome: 'http_error',
+            httpStatus: res.status,
+            batch,
+          })
           recordFailureBackoff()
           // Silent drop without backfill on HTTP failure
           queue = []
@@ -490,15 +544,20 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
         }
         consecutiveFailures = 0
         nextAllowedSendAt = 0
-        recentPayloads.unshift({
-          sentAt: clock.now(),
+        recordRecentPayload({
+          sentAt: attemptAt,
           endpoint: freshState.endpoint,
+          outcome: 'ok',
+          httpStatus: res.status,
           batch,
         })
-        if (recentPayloads.length > RECENT_PREVIEW_LIMIT) {
-          recentPayloads.length = RECENT_PREVIEW_LIMIT
-        }
       } catch {
+        recordRecentPayload({
+          sentAt: attemptAt,
+          endpoint: freshState.endpoint,
+          outcome: 'network_error',
+          batch,
+        })
         recordFailureBackoff()
         // Silent drop without backfill on network/timeout failure
         queue = []
@@ -528,12 +587,12 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
 
   function stop(): void {
     started = false
-    purgePendingState()
+    clearRuntimePendingState()
   }
 
   function refreshConfig(): void {
     const state = resolveEffectiveState()
-    if (!state.enabled || state.envDisabled) {
+    if (!state.enabled || state.envDisabled || optOutLatch) {
       purgePendingState()
       return
     }
@@ -622,11 +681,12 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
   function incrementCounter(key: keyof TelemetryDailyCounters, delta = 1): void {
     try {
       const state = resolveEffectiveState()
-      if (!state.enabled || state.envDisabled || !state.prompted) return
+      if (!state.enabled || state.envDisabled || optOutLatch || !state.prompted) return
       rollDayIfNeeded()
       const step = Number.isFinite(delta) ? Math.max(0, Math.trunc(delta)) : 0
       if (step === 0) return
       dailyCounters[key] = clampCounter(dailyCounters[key] + step)
+      writeTelemetryProgress(options.stateFile, { dailyCounters: { ...dailyCounters } })
     } catch {
       // Never propagate telemetry errors to caller
     }
@@ -635,10 +695,11 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
   function observeGatewayDevices(devices: readonly TelemetryGatewayDevice[]): void {
     try {
       const state = resolveEffectiveState()
-      if (!state.enabled || state.envDisabled || !state.prompted) return
+      if (!state.enabled || state.envDisabled || optOutLatch || !state.prompted) return
       rollDayIfNeeded()
       let mobile = false
       let desktop = false
+      let counterIncremented = false
       for (const dev of devices) {
         if (typeof dev.id !== 'string' || dev.id === '') continue
         if (dev.role === 'desktop-client') {
@@ -651,12 +712,16 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
         const prev = lastSeenByDeviceId.get(dev.id)
         if (devicesSeeded && (prev === undefined || lastSeen > prev)) {
           dailyCounters.mobileVisits = clampCounter(dailyCounters.mobileVisits + 1)
+          counterIncremented = true
         }
         lastSeenByDeviceId.set(dev.id, lastSeen)
       }
       devicesSeeded = true
       lastPairedMobile = mobile
       lastPairedDesktop = desktop
+      if (counterIncremented) {
+        writeTelemetryProgress(options.stateFile, { dailyCounters: { ...dailyCounters } })
+      }
     } catch {
       // Never propagate telemetry errors to caller
     }
@@ -670,10 +735,10 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     } catch {
       existingSalt = undefined
     }
-    const installHashPreview = state.enabled && !state.envDisabled && existingSalt !== undefined
+    const effectiveEnabled = state.enabled && !state.envDisabled && !optOutLatch && state.endpoint !== null
+    const installHashPreview = effectiveEnabled && existingSalt !== undefined
       ? computeInstallHash(existingSalt, new Date(clock.now()))
       : undefined
-    const effectiveEnabled = state.enabled && !state.envDisabled && state.endpoint !== null
     let nextSampleBatch: TelemetryBatch | null = null
     if (effectiveEnabled) {
       const sampleHash = installHashPreview ?? '0000000000000000'
@@ -695,6 +760,8 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
       recentPayloads: recentPayloads.map((item) => ({
         sentAt: item.sentAt,
         endpoint: item.endpoint,
+        outcome: item.outcome,
+        ...(item.httpStatus !== undefined ? { httpStatus: item.httpStatus } : {}),
         batch: item.batch,
       })),
       pendingCount: queue.length,
@@ -702,18 +769,47 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     }
   }
 
-  async function ack(input: { enabled: boolean; persist?: boolean }): Promise<TelemetryPreviewResult> {
-    markTelemetryPrompted(options.stateFile, true)
-    const shouldPersist = input.persist !== false
-    if (shouldPersist && options.setEnabled !== undefined) {
-      await options.setEnabled(input.enabled)
-    }
+  async function ack(input: { enabled: boolean; persist?: boolean }): Promise<TelemetryAckResult> {
+    const mySeq = ++ackSeq
     if (!input.enabled) {
+      optOutLatch = true
       purgePendingState()
-    } else {
-      refreshConfig()
     }
-    return preview()
+    const shouldPersist = input.persist !== false
+    let saved = true
+    if (shouldPersist && options.setEnabled !== undefined) {
+      try {
+        saved = Boolean(await options.setEnabled(input.enabled))
+      } catch {
+        saved = false
+      }
+    }
+    const after = resolveEffectiveState()
+    let applied = mySeq === ackSeq && (input.enabled ? (saved && after.enabled) : (saved && !after.enabled))
+    if (applied) {
+      try {
+        markTelemetryPrompted(options.stateFile, true)
+      } catch {
+        applied = false
+      }
+    }
+    if (applied) {
+      if (input.enabled) {
+        optOutLatch = false
+        refreshConfig()
+      } else {
+        optOutLatch = true
+        purgePendingState()
+      }
+    } else if (!input.enabled) {
+      optOutLatch = true
+      purgePendingState()
+    }
+    return {
+      ...preview(),
+      persisted: saved,
+      applied,
+    }
   }
 
   return {
