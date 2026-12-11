@@ -31,6 +31,7 @@ import {
   extractHostnameFromHeader,
   matchPwaRequestLabel,
   normalizeBaseDomain,
+  resolveActiveDeviceSubdomain,
   resolveDevicePwaAddress,
   sanCoversHost,
   type PwaTunnelState,
@@ -41,6 +42,7 @@ import type { PwaTunnelTarget } from './tunnel-proxy.js';
 const PEER_AUTH_TIMESTAMP_WINDOW_MS = 5 * 60_000;
 const SIGNATURE_HEX_RE = /^[0-9a-fA-F]{128}$/;
 const ROUTE_ID_RE = /^[a-f0-9]{16,32}$/;
+const AUTO_PWA_LABEL_RE = /^d-([a-f0-9]{16})$/;
 const STATUS_RATE_WINDOW_MS = 60_000;
 const STATUS_RATE_MAX = 120;
 
@@ -130,9 +132,38 @@ export async function resolveIncomingPwaTarget(opts: {
     return null;
   }
 
-  const target = state.status === 'ready' ? await opts.store.findMemberByPwaLabel(label) : null;
-  if (target === null && state.consoleHost === null && !label.startsWith('d-')) {
+  const autoMatch = AUTO_PWA_LABEL_RE.exec(label);
+  if (state.consoleHost === null && autoMatch === null) {
     return null;
+  }
+
+  let target: PwaTunnelTarget | null = null;
+  if (state.status === 'ready') {
+    if (autoMatch !== null) {
+      const candidate = await opts.store.findMemberByHostedRouteId(autoMatch[1]!);
+      if (
+        candidate !== null &&
+        resolveActiveDeviceSubdomain({
+          pwaSubdomain: candidate.pwaSubdomain,
+          baseDomain: candidateBase,
+          consoleHost: state.consoleHost,
+        }) === null
+      ) {
+        target = candidate;
+      }
+    } else {
+      const candidate = await opts.store.findMemberByPwaLabel(label);
+      if (
+        candidate !== null &&
+        resolveActiveDeviceSubdomain({
+          pwaSubdomain: candidate.pwaSubdomain,
+          baseDomain: candidateBase,
+          consoleHost: state.consoleHost,
+        }) === label
+      ) {
+        target = candidate;
+      }
+    }
   }
   const routeId = target !== null ? deriveHostedRouteId(target.networkId, target.nodeId) : null;
   return {
@@ -231,6 +262,7 @@ export function buildTopologyPwaFields(
         nodeId: member.nodeId,
         pwaSubdomain: member.pwaSubdomain,
         baseDomain: state.baseDomain,
+        consoleHost: state.consoleHost,
         publicPort: state.publicPort,
       });
       byNodeId.set(member.nodeId, {
@@ -345,6 +377,7 @@ async function handleGetHostedAssignment(ctx: RouteContext): Promise<void> {
     nodeId,
     pwaSubdomain: member.pwaSubdomain,
     baseDomain: state.baseDomain,
+    consoleHost: state.consoleHost,
     publicPort: state.publicPort,
   });
   const certSan = ctx.tls?.getActiveCertSan?.() ?? [];
@@ -538,6 +571,7 @@ async function handleCreatePwaGrant(ctx: RouteContext, params: Record<string, st
     nodeId: member.nodeId,
     pwaSubdomain: member.pwaSubdomain,
     baseDomain: state.baseDomain,
+    consoleHost: state.consoleHost,
     publicPort: state.publicPort,
   });
   const created = grants.createGrant({

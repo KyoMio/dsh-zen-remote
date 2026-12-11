@@ -199,12 +199,19 @@ export function validateDeviceSubdomain(
       message: 'd- and zr-probe- prefixes are reserved',
     };
   }
+  const normalizedConsoleHost =
+    typeof opts.consoleHost === 'string' && opts.consoleHost.trim().length > 0
+      ? opts.consoleHost.trim().toLowerCase()
+      : null;
+  if (normalizedConsoleHost === null) {
+    return {
+      ok: false,
+      code: 'SUBDOMAIN_RESERVED',
+      message: 'custom device subdomains require a configured gateway public URL',
+    };
+  }
   const normalizedBase = opts.baseDomain !== null ? normalizeBaseDomain(opts.baseDomain) : null;
-  if (
-    normalizedBase !== null &&
-    opts.consoleHost !== null &&
-    `${trimmed}.${normalizedBase}` === opts.consoleHost.trim().toLowerCase()
-  ) {
+  if (normalizedBase !== null && `${trimmed}.${normalizedBase}` === normalizedConsoleHost) {
     return {
       ok: false,
       code: 'SUBDOMAIN_RESERVED',
@@ -215,6 +222,25 @@ export function validateDeviceSubdomain(
 }
 
 /**
+ * Resolve the effective active custom subdomain for a device, suspending any custom label when the
+ * authoritative console host is unset or collides with it.
+ */
+export function resolveActiveDeviceSubdomain(input: {
+  pwaSubdomain: string | null;
+  baseDomain: string;
+  consoleHost: string | null;
+}): string | null {
+  if (typeof input.pwaSubdomain !== 'string' || input.pwaSubdomain.trim().length === 0) {
+    return null;
+  }
+  const checked = validateDeviceSubdomain(input.pwaSubdomain, {
+    baseDomain: input.baseDomain,
+    consoleHost: input.consoleHost,
+  });
+  return checked.ok ? checked.value : null;
+}
+
+/**
  * Build the pure FQDN (`<label>.<baseDomain>`) and HTTPS public URL (including non-443 port) for a device.
  */
 export function resolveDevicePwaAddress(input: {
@@ -222,15 +248,17 @@ export function resolveDevicePwaAddress(input: {
   nodeId: string;
   pwaSubdomain: string | null;
   baseDomain: string;
+  consoleHost: string | null;
   publicPort: number | null;
 }): DevicePwaAddress {
   const routeId = deriveHostedRouteId(input.networkId, input.nodeId);
-  const normalizedCustom =
-    typeof input.pwaSubdomain === 'string' && input.pwaSubdomain.trim().length > 0
-      ? input.pwaSubdomain.trim().toLowerCase()
-      : null;
-  const isCustom = normalizedCustom !== null;
-  const label = isCustom ? normalizedCustom : `d-${routeId}`;
+  const activeCustom = resolveActiveDeviceSubdomain({
+    pwaSubdomain: input.pwaSubdomain,
+    baseDomain: input.baseDomain,
+    consoleHost: input.consoleHost,
+  });
+  const isCustom = activeCustom !== null;
+  const label = isCustom ? activeCustom : `d-${routeId}`;
   const fqdn = `${label}.${input.baseDomain}`;
   const portSuffix = input.publicPort !== null && input.publicPort !== 443 ? `:${input.publicPort}` : '';
   return {

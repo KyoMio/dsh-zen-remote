@@ -26,6 +26,7 @@ import {
   extractWildcardBasesFromSan,
   getHostedPwaTutorialUrl,
   normalizeBaseDomain,
+  resolveActiveDeviceSubdomain,
   resolveDevicePwaAddress,
   sanCoversHost,
   validateDeviceSubdomain,
@@ -296,12 +297,16 @@ describe('PWA Tunnel Domain & State Machine', () => {
     assert.equal(validateDeviceSubdomain('d-abcd', { baseDomain: 'zr.example.com', consoleHost: 'zr.example.com' }).code, 'SUBDOMAIN_RESERVED');
     assert.equal(validateDeviceSubdomain('zr-probe-123', { baseDomain: 'zr.example.com', consoleHost: 'zr.example.com' }).code, 'SUBDOMAIN_RESERVED');
     assert.equal(validateDeviceSubdomain('gw', { baseDomain: 'example.com', consoleHost: 'gw.example.com' }).code, 'SUBDOMAIN_RESERVED');
+    assert.equal(validateDeviceSubdomain('desk', { baseDomain: 'lab.example', consoleHost: null }).code, 'SUBDOMAIN_RESERVED');
+    assert.deepEqual(validateDeviceSubdomain(null, { baseDomain: 'lab.example', consoleHost: null }), { ok: true, value: null });
+    assert.deepEqual(validateDeviceSubdomain('', { baseDomain: 'lab.example', consoleHost: null }), { ok: true, value: null });
 
     const autoAddr = resolveDevicePwaAddress({
       networkId: '0123456789abcdef',
       nodeId: 'aabbccdd',
       pwaSubdomain: null,
       baseDomain: 'zr.example.com',
+      consoleHost: 'zr.example.com',
       publicPort: 443,
     });
     assert.equal(autoAddr.isCustom, false);
@@ -314,11 +319,38 @@ describe('PWA Tunnel Domain & State Machine', () => {
       nodeId: 'aabbccdd',
       pwaSubdomain: 'studio',
       baseDomain: 'zr.example.com',
+      consoleHost: 'desk.zr.example.com',
       publicPort: 8443,
     });
     assert.equal(customPortAddr.isCustom, true);
     assert.equal(customPortAddr.fqdn, 'studio.zr.example.com');
     assert.equal(customPortAddr.publicUrl, 'https://studio.zr.example.com:8443');
+
+    const suspendedWhenNoConsole = resolveDevicePwaAddress({
+      networkId: '0123456789abcdef',
+      nodeId: 'aabbccdd',
+      pwaSubdomain: 'studio',
+      baseDomain: 'zr.example.com',
+      consoleHost: null,
+      publicPort: 19393,
+    });
+    assert.equal(suspendedWhenNoConsole.isCustom, false);
+    assert.equal(suspendedWhenNoConsole.label, `d-${autoAddr.routeId}`);
+    assert.equal(suspendedWhenNoConsole.publicUrl, `https://d-${autoAddr.routeId}.zr.example.com:19393`);
+
+    const suspendedWhenCollision = resolveDevicePwaAddress({
+      networkId: '0123456789abcdef',
+      nodeId: 'aabbccdd',
+      pwaSubdomain: 'studio',
+      baseDomain: 'zr.example.com',
+      consoleHost: 'studio.zr.example.com',
+      publicPort: 443,
+    });
+    assert.equal(suspendedWhenCollision.isCustom, false);
+    assert.equal(suspendedWhenCollision.label, `d-${autoAddr.routeId}`);
+    assert.equal(resolveActiveDeviceSubdomain({ pwaSubdomain: 'studio', baseDomain: 'zr.example.com', consoleHost: null }), null);
+    assert.equal(resolveActiveDeviceSubdomain({ pwaSubdomain: 'studio', baseDomain: 'zr.example.com', consoleHost: 'studio.zr.example.com' }), null);
+    assert.equal(resolveActiveDeviceSubdomain({ pwaSubdomain: 'studio', baseDomain: 'zr.example.com', consoleHost: 'desk.zr.example.com' }), 'studio');
   });
 
   test('evaluatePwaTunnelState discriminated statuses, strict https enforcement, and tutorial URLs', () => {
@@ -2395,5 +2427,288 @@ describe('Review R2-R4 Regressions: Authoritative Public URL, Dual-Port Isolatio
       (n) => n.type === 'p' && String(n.props?.children).includes('devices.pwaQrTooLongHint'),
     );
     assert.equal(fallbackHints.length, 1);
+  });
+
+  test('R4 Blocker: console host reservation and custom subdomain suspension across unset/cleared/colliding publicUrl', async () => {
+    const startMockUpstream = async (tag) => {
+      const srv = http.createServer((_req, res) => {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ upstream: tag }));
+      });
+      await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+      return {
+        port: srv.address().port,
+        close: async () => {
+          srv.closeAllConnections?.();
+          await new Promise((resolve) => srv.close(resolve));
+        },
+      };
+    };
+
+    const upA = await startMockUpstream('peer-a');
+    const upB = await startMockUpstream('peer-b');
+    const dataDir = fs.mkdtempSync(path.join(TMP_ROOT, 'r4-console-reserve-'));
+    const cert = generateSanCert({
+      cn: 'lab.example',
+      san: 'DNS:lab.example,DNS:*.lab.example,IP:127.0.0.1',
+    });
+    const gw = await startGateway({
+      port: 0,
+      udpAltPort: 0,
+      dataDir,
+      certDir: path.join(dataDir, 'certs'),
+      adminUser: 'admin@local',
+      adminPassword: 'StrongAdminPassword#2026',
+      allowSignup: false,
+      maxNetworksPerUser: 5,
+      defaultMaxPeers: 8,
+      relayRateKbps: 10240,
+    });
+    const sockets = new Set();
+    let peerA = null;
+    let peerB = null;
+    try {
+      await gw.store.createUser({
+        email: 'alice@example.com',
+        passwordHash: await hashPassword('StrongAlicePassword#2026'),
+        role: 'user',
+      });
+      const adminCookie = (await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'admin@local', password: 'StrongAdminPassword#2026' },
+      })).cookie;
+      const aliceCookie = (await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'alice@example.com', password: 'StrongAlicePassword#2026' },
+      })).cookie;
+
+      const netA = (await apiJson(
+        gw.base,
+        'POST',
+        `/api/v1/networks/${(await apiJson(gw.base, 'POST', '/api/v1/networks', { cookie: aliceCookie, body: { name: 'Reserve A', admissionMode: 'both', maxPeers: 8 } })).json.data.id}/rotate-key`,
+        { cookie: aliceCookie, body: { inviteMaxUses: 10, inviteTtlHours: 1 } },
+      )).json.data;
+      const netB = (await apiJson(
+        gw.base,
+        'POST',
+        `/api/v1/networks/${(await apiJson(gw.base, 'POST', '/api/v1/networks', { cookie: adminCookie, body: { name: 'Reserve B', admissionMode: 'both', maxPeers: 8 } })).json.data.id}/rotate-key`,
+        { cookie: adminCookie, body: { inviteMaxUses: 10, inviteTtlHours: 1 } },
+      )).json.data;
+
+      await apiJson(gw.base, 'PUT', '/api/v1/admin/tls/certificate', {
+        cookie: adminCookie,
+        body: { certPem: cert.certPem, keyPem: cert.keyPem, enableTls: true },
+      });
+      const tlsBase = `https://127.0.0.1:${gw.port}`;
+      const wssBase = `wss://127.0.0.1:${gw.port}`;
+      await apiJson(tlsBase, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { pwaTunnelEnabled: true, pwaAllowUserSubdomain: true },
+        rejectUnauthorized: false,
+      });
+
+      const wirePeer = async (net, name, upstreamPort) => {
+        const id = generatePeerIdentity();
+        const routeId = deriveHostedRouteId(net.id, id.nodeId);
+        const conn = await connectWs(`${wssBase}/peer/v1/ws`, { rejectUnauthorized: false });
+        const ch = await conn.nextJson();
+        const ts = Date.now();
+        conn.ws.send(JSON.stringify({
+          type: 'auth',
+          networkId: net.id,
+          nodeId: id.nodeId,
+          publicKeyHex: id.publicKeyHex,
+          timestamp: ts,
+          signatureHex: id.signChallenge(net.id, ch.challengeHex, ts),
+          name,
+          joinKeyProofHex: createHmac('sha256', Buffer.from(net.joinKey, 'utf8'))
+            .update(`zr-join-v1|${net.id}|${id.nodeId}|${ch.challengeHex}`)
+            .digest('hex'),
+        }));
+        const welcome = await conn.nextJson();
+        assert.equal(welcome.status, 'authorized');
+        const map = new Map();
+        conn.onBinary((buf) => {
+          const frame = decodeHostedFrame(buf);
+          if (frame === null) return;
+          const hash = frame.connHash;
+          if (frame.type === HostedFrameType.OPEN) {
+            const parsed = parseOpenPayload(frame.payload);
+            const sock = new http.Agent().createConnection({ host: '127.0.0.1', port: upstreamPort });
+            sockets.add(sock);
+            const st = { sock, seq: 0 };
+            map.set(hash, st);
+            sock.once('connect', () => {
+              conn.ws.send(encodeHostedFrame(HostedFrameType.OPEN_OK, hash, HOSTED_DEFAULT_WINDOW_BYTES), { binary: true });
+              if (parsed?.initialBytes.length) sock.write(parsed.initialBytes);
+            });
+            sock.on('data', (chunk) => {
+              conn.ws.send(encodeHostedFrame(HostedFrameType.DATA, hash, st.seq++, chunk), { binary: true });
+            });
+            sock.on('end', () => {
+              conn.ws.send(encodeHostedFrame(HostedFrameType.FIN, hash, st.seq++), { binary: true });
+            });
+            sock.on('close', () => sockets.delete(sock));
+          } else if (frame.type === HostedFrameType.DATA) {
+            map.get(hash)?.sock.write(frame.payload);
+          } else if (frame.type === HostedFrameType.FIN) {
+            map.get(hash)?.sock.end();
+          } else if (frame.type === HostedFrameType.RST) {
+            map.get(hash)?.sock.destroy();
+            map.delete(hash);
+          }
+        });
+        const readyTs = Date.now();
+        const readyPath = `/api/v1/hosted-pwa/routes/${routeId}/readiness`;
+        const readyRes = await apiJson(tlsBase, 'PUT', readyPath, {
+          headers: {
+            'x-zr-network-id': net.id,
+            'x-zr-node-id': id.nodeId,
+            'x-zr-timestamp': String(readyTs),
+            'x-zr-signature': id.signHostedAuth(net.id, 'PUT', readyPath, readyTs),
+          },
+          body: { ready: true },
+          rejectUnauthorized: false,
+        });
+        assert.equal(readyRes.status, 200);
+        return { id, routeId, conn, netId: net.id };
+      };
+
+      const fetchAssign = async (peer) => {
+        const ts = Date.now();
+        const pathname = '/api/v1/hosted-pwa/assignment';
+        return apiJson(tlsBase, 'GET', pathname, {
+          headers: {
+            'x-zr-network-id': peer.netId,
+            'x-zr-node-id': peer.id.nodeId,
+            'x-zr-timestamp': String(ts),
+            'x-zr-signature': peer.id.signHostedAuth(peer.netId, 'GET', pathname, ts),
+          },
+          rejectUnauthorized: false,
+        });
+      };
+
+      const patchSubdomain = async (cookie, peer, pwaSubdomain) =>
+        apiJson(tlsBase, 'PATCH', `/api/v1/networks/${peer.netId}/members/${peer.id.nodeId}`, {
+          cookie,
+          body: { pwaSubdomain },
+          rejectUnauthorized: false,
+        });
+
+      const mintGrant = async (cookie, peer) =>
+        apiJson(tlsBase, 'POST', `/api/v1/networks/${peer.netId}/members/${peer.id.nodeId}/pwa-grant`, {
+          cookie,
+          body: { autoApprove: true },
+          rejectUnauthorized: false,
+        });
+
+      const hitHost = async (host, pathname = '/probe', cookie) =>
+        apiJson(tlsBase, 'GET', pathname, {
+          ...(cookie !== undefined ? { cookie } : {}),
+          headers: { host },
+          rejectUnauthorized: false,
+        });
+
+      peerA = await wirePeer(netA, 'Peer A', upA.port);
+      peerB = await wirePeer(netB, 'Peer B', upB.port);
+      const autoUrlA = `https://d-${peerA.routeId}.lab.example:${gw.port}`;
+      const autoUrlB = `https://d-${peerB.routeId}.lab.example:${gw.port}`;
+
+      // 1) publicUrl unset (consoleHost === null): both user & admin rejected from setting custom alias, console hosts reach console
+      const userBlockedUnset = await patchSubdomain(aliceCookie, peerA, 'desk');
+      assert.equal(userBlockedUnset.status, 400);
+      assert.equal(userBlockedUnset.json.error.code, 'SUBDOMAIN_RESERVED');
+      const adminBlockedUnset = await patchSubdomain(adminCookie, peerB, 'desk');
+      assert.equal(adminBlockedUnset.status, 400);
+      assert.equal(adminBlockedUnset.json.error.code, 'SUBDOMAIN_RESERVED');
+      assert.equal((await hitHost(`desk.lab.example:${gw.port}`, '/api/v1/auth/me', aliceCookie)).status, 200);
+      assert.equal((await hitHost(`d-${peerA.routeId}.lab.example:${gw.port}`)).json.upstream, 'peer-a');
+
+      // 2) Set explicit publicUrl=console.lab.example -> 'desk' allowed, 'console' rejected SUBDOMAIN_RESERVED
+      await apiJson(tlsBase, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { publicUrl: `https://console.lab.example:${gw.port}` },
+        rejectUnauthorized: false,
+      });
+      assert.equal((await patchSubdomain(aliceCookie, peerA, 'console')).json.error.code, 'SUBDOMAIN_RESERVED');
+      const setDeskOk = await patchSubdomain(aliceCookie, peerA, 'desk');
+      assert.equal(setDeskOk.status, 200);
+      assert.equal(setDeskOk.json.data.member.pwaSubdomain, 'desk');
+      assert.equal((await hitHost(`desk.lab.example:${gw.port}`)).json.upstream, 'peer-a');
+      assert.equal((await hitHost(`d-${peerA.routeId}.lab.example:${gw.port}`)).status, 404);
+      assert.equal((await hitHost(`console.lab.example:${gw.port}`, '/api/v1/auth/me', aliceCookie)).status, 200);
+
+      // 3) Clear publicUrl while peerA keeps stored pwaSubdomain='desk' -> suspended across links, grant, assignment & routing
+      await apiJson(tlsBase, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { publicUrl: null },
+        rejectUnauthorized: false,
+      });
+      const bgCleared = await gw.hub.renderTopology(netA.id);
+      assert.equal(bgCleared?.members[0]?.pwaSubdomain, 'desk');
+      assert.equal(bgCleared?.members[0]?.pwaUrl, autoUrlA);
+      const httpCleared = await apiJson(tlsBase, 'GET', `/api/v1/networks/${netA.id}/topology`, {
+        cookie: aliceCookie,
+        rejectUnauthorized: false,
+      });
+      assert.equal(httpCleared.json.data.members[0].pwaUrl, autoUrlA);
+      assert.equal((await fetchAssign(peerA)).json.data.publicUrl, autoUrlA);
+      assert.equal((await mintGrant(aliceCookie, peerA)).json.data.publicUrl, autoUrlA);
+      // Request to desk.lab.example now goes to console (200 JSON user) instead of peer-a; auto route works
+      const clearedConsoleHit = await hitHost(`desk.lab.example:${gw.port}`, '/api/v1/auth/me', aliceCookie);
+      assert.equal(clearedConsoleHit.status, 200);
+      assert.equal(clearedConsoleHit.json.ok, true);
+      assert.equal((await hitHost(`d-${peerA.routeId}.lab.example:${gw.port}`)).json.upstream, 'peer-a');
+      assert.equal((await patchSubdomain(aliceCookie, peerA, 'studio')).json.error.code, 'SUBDOMAIN_RESERVED');
+
+      // 4) Admin sets publicUrl matching peerA's stored alias 'desk' -> peerA stays suspended onto autoUrlA while peerB uses 'studio'
+      await apiJson(tlsBase, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { publicUrl: `https://desk.lab.example:${gw.port}` },
+        rejectUnauthorized: false,
+      });
+      const bgColliding = await gw.hub.renderTopology(netA.id);
+      assert.equal(bgColliding?.members[0]?.pwaSubdomain, 'desk');
+      assert.equal(bgColliding?.members[0]?.pwaUrl, autoUrlA);
+      assert.equal((await fetchAssign(peerA)).json.data.publicUrl, autoUrlA);
+      assert.equal((await mintGrant(aliceCookie, peerA)).json.data.publicUrl, autoUrlA);
+      const collidingConsoleHit = await hitHost(`desk.lab.example:${gw.port}`, '/api/v1/auth/me', aliceCookie);
+      assert.equal(collidingConsoleHit.status, 200);
+      assert.equal(collidingConsoleHit.json.ok, true);
+      assert.equal((await hitHost(`d-${peerA.routeId}.lab.example:${gw.port}`)).json.upstream, 'peer-a');
+
+      const setStudioB = await patchSubdomain(adminCookie, peerB, 'studio');
+      assert.equal(setStudioB.status, 200);
+      assert.equal((await hitHost(`studio.lab.example:${gw.port}`)).json.upstream, 'peer-b');
+      assert.equal((await hitHost(`d-${peerB.routeId}.lab.example:${gw.port}`)).status, 404);
+
+      // 5) Move console to non-colliding admin.lab.example -> peerA's stored 'desk' resumes; then clear publicUrl & let user reset alias
+      await apiJson(tlsBase, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { publicUrl: `https://admin.lab.example:${gw.port}` },
+        rejectUnauthorized: false,
+      });
+      assert.equal((await gw.hub.renderTopology(netA.id))?.members[0]?.pwaUrl, `https://desk.lab.example:${gw.port}`);
+      assert.equal((await hitHost(`desk.lab.example:${gw.port}`)).json.upstream, 'peer-a');
+      assert.equal((await hitHost(`studio.lab.example:${gw.port}`)).json.upstream, 'peer-b');
+      assert.equal((await hitHost(`d-${peerA.routeId}.lab.example:${gw.port}`)).status, 404);
+
+      await apiJson(tlsBase, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { publicUrl: null },
+        rejectUnauthorized: false,
+      });
+      assert.equal((await gw.hub.renderTopology(netB.id))?.members[0]?.pwaUrl, autoUrlB);
+      const clearedByUser = await patchSubdomain(aliceCookie, peerA, null);
+      assert.equal(clearedByUser.status, 200);
+      assert.equal(clearedByUser.json.data.member.pwaSubdomain, null);
+      assert.equal((await gw.hub.renderTopology(netA.id))?.members[0]?.pwaUrl, autoUrlA);
+    } finally {
+      for (const s of sockets) s.destroy();
+      if (peerA !== null) await peerA.conn.close().catch(() => {});
+      if (peerB !== null) await peerB.conn.close().catch(() => {});
+      await gw.close();
+      await upA.close();
+      await upB.close();
+    }
   });
 });
