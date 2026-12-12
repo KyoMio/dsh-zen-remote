@@ -86,16 +86,19 @@ export const MISC_CSS = `  /* ---------- hero spacing on mobile ---------- */
     margin-left: 0 !important;
     max-width: 100% !important;
   }
-  [data-phase="hero"] [data-environment] {
+  [data-phase="hero"] [data-environment],
+  [data-phase="hero"] [data-exec-host] {
     flex: 0 1 auto !important;
     min-width: 0 !important;
     max-width: 100% !important;
   }
-  [data-phase="hero"] [data-environment] button {
+  [data-phase="hero"] [data-environment] button,
+  [data-phase="hero"] [data-exec-host] button {
     max-width: min(220px, 100%) !important;
     box-sizing: border-box !important;
   }
-  [data-phase="hero"] [data-environment] button[data-selected] {
+  [data-phase="hero"] [data-environment] button[data-selected],
+  [data-phase="hero"] [data-exec-host] button[data-selected] {
     max-width: min(260px, 100%) !important;
   }
 }
@@ -144,6 +147,15 @@ export const MISC_CSS = `  /* ---------- hero spacing on mobile ---------- */
   }
   [data-phase] header [data-session-panel-toggle] :is([class*="_title_"], [class$="_title"], [class*="_title "]) {
     display: none !important;
+  }
+  [data-phase] .md-table-wide table {
+    width: max-content !important;
+    max-width: max-content !important;
+  }
+  [data-phase] .md-table-wide th,
+  [data-phase] .md-table-wide td {
+    max-width: min(30vw, 320px) !important;
+    min-width: 100px !important;
   }
 }
 

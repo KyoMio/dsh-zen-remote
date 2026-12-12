@@ -10,6 +10,7 @@ import { promisify } from 'node:util'
 import { gzip } from 'node:zlib'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { ShareStore } from './share-store.js'
+import { createDeferredRewindTracker, type DeferredRewindTracker } from './share-ops.js'
 import { ensureServerIdMigrated, readStateFile, STATE_FILE_NAME, writeStateFile } from './state-store.js'
 import { decideHttpRoute, decideInvoke, decideStream, decideUploadQuery, parseEventResultBody } from './relay-access.js'
 import { isEndpointMissingError } from './catalog-compat.js'
@@ -200,6 +201,8 @@ export interface RelayHandlerOptions {
   serverInfo: RelayServerInfo
   /** Ancestor lookup for subagent reachability; defaults to "no parent". */
   parentOf?: (id: string) => string | undefined
+  /** Shared coordinator pausing `onSessionCreated` while relay `rewind/rewind` awaits. */
+  deferredRewinds?: DeferredRewindTracker
   /** Live volatile toggle authorizing paired remote clients to inspect and
    * select this host's remote execution environments (`environmentOption/*`).
    * Defaults to `false` (off). */
@@ -1095,6 +1098,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
   const drainDeadlineMs = options.drainDeadlineMs ?? DRAIN_DEADLINE_MS
   const drainSlackBytes = options.drainSlackBytes ?? DRAIN_SLACK_BYTES
   const parentOf = options.parentOf ?? (() => undefined)
+  const deferredRewinds = options.deferredRewinds ?? createDeferredRewindTracker()
   const compressFrame = options.compressFrame ?? ((input: Buffer) => gzipAsync(input, { level: 1 }))
   const isAccessible = (sessionId: string): boolean => store.isAccessible(sessionId, parentOf)
 
@@ -1428,6 +1432,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         if (!res.writableEnded) hangUp.abort()
       }
       res.on('close', onClientGone)
+      let unsharedDuringRewind: Set<string> | undefined
       try {
         if (namespace === 'job' && method === 'kill') {
           const request = isPlainObject(args) ? args.request : undefined
@@ -1455,7 +1460,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             return
           }
         }
-        if (namespace === 'environmentOption') {
+        if (namespace === 'environmentOption' || namespace === 'execHostOption') {
           if (options.getAllowRemoteEnvironments?.() !== true) {
             responseJson(res, 403, { ok: false, error: { code: 'forbidden-method' } })
             return
@@ -1527,6 +1532,24 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             if (!isEndpointMissingError(error)) throw error
             value = await gateway.invoke(withPeer({ ...alt, args, signal: hangUp.signal }, options.getPeer))
           }
+        } else if (namespace === 'rewind' && method === 'rewind') {
+          const rewindSourceId =
+            isPlainObject(args) && isPlainObject(args.request) && typeof args.request.sessionId === 'string'
+              ? args.request.sessionId
+              : ''
+          const releaseRewind = deferredRewinds.acquire(rewindSourceId)
+          const unshared = new Set<string>()
+          unsharedDuringRewind = unshared
+          const unsubRewind = store.subscribe((ev) => {
+            if (ev.type === 'unshared') unshared.add(ev.sessionId)
+            else if (ev.type === 'shared') unshared.delete(ev.sessionId)
+          })
+          try {
+            value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
+          } finally {
+            unsubRewind()
+            releaseRewind()
+          }
         } else {
           value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
         }
@@ -1536,6 +1559,28 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         ) {
           const created = isPlainObject(value) && typeof value.sessionId === 'string' ? value.sessionId : undefined
           if (created !== undefined) store.share(created)
+        } else if (namespace === 'rewind' && method === 'rewind') {
+          if (!decideInvoke(namespace, method, args, isAccessible).allow) {
+            responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+            return
+          }
+          const created =
+            isPlainObject(value) && typeof value.newSessionId === 'string' && value.newSessionId !== ''
+              ? value.newSessionId
+              : undefined
+          if (created === undefined) {
+            await responseCompressedJson(req, res, 200, { ok: false, error: { code: 'gateway/internal' } })
+            return
+          }
+          if (unsharedDuringRewind?.has(created)) {
+            responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+            return
+          }
+          store.share(created)
+          if (!isAccessible(created)) {
+            responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+            return
+          }
         }
         const travels =
           decision.filter === 'session-list'
@@ -1586,6 +1631,31 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         const wire = isBinaryMethod ? markInvokeBinary(travels) : travels
         await responseCompressedJson(req, res, 200, { ok: true, value: wire })
       } catch (error) {
+        if (namespace === 'rewind' && method === 'rewind') {
+          if (!decideInvoke(namespace, method, args, isAccessible).allow) {
+            responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+            return
+          }
+          const env = errorEnvelopeOf(error)
+          if (env.error.code === 'session/workspace-attach-failed') {
+            const partialChild =
+              isPlainObject(env.error.details) &&
+              typeof env.error.details.sessionId === 'string' &&
+              env.error.details.sessionId !== ''
+                ? env.error.details.sessionId
+                : undefined
+            if (partialChild !== undefined && unsharedDuringRewind?.has(partialChild)) {
+              responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+              return
+            }
+            if (partialChild === undefined || !isAccessible(partialChild)) {
+              await responseCompressedJson(req, res, 200, { ok: false, error: { code: 'gateway/internal' } })
+              return
+            }
+          }
+          await responseCompressedJson(req, res, 200, env)
+          return
+        }
         await responseCompressedJson(req, res, 200, errorEnvelopeOf(error))
       } finally {
         res.off('close', onClientGone)

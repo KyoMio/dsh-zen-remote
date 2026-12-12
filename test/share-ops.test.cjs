@@ -18,7 +18,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const { restoreBusy, onSessionCreated, isBlankSession, isFirstTurnStart } = require('../lib/share-ops.js')
+const { restoreBusy, onSessionCreated, isBlankSession, isFirstTurnStart, createDeferredRewindTracker } = require('../lib/share-ops.js')
 const { createShareStore } = require('../lib/share-store.js')
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-share-ops-'))
@@ -110,6 +110,13 @@ test('onSessionCreated: a fork follows an accessible source, shared directly or 
   )
   assert.equal(store.isShared('fork-1'), true)
 
+  assert.equal(
+    onSessionCreated({ id: 'rewind-1', origin: 'rewind', parentSession: 'source', isSeeded: true }, { store, autoShare: false, parentOf: noopParent }),
+    true,
+    'rewind continuation of a shared source joins the table',
+  )
+  assert.equal(store.isShared('rewind-1'), true)
+
   store.share('shared-ancestor')
   assert.equal(
     onSessionCreated({ id: 'fork-2', parentSession: 'child-of-shared', isSeeded: true }, { store, autoShare: false, parentOf }),
@@ -188,6 +195,14 @@ test('isBlankSession: identifies unseeded non-subagent sessions with no turn/sta
   )
   assert.equal(
     isBlankSession({
+      header: { id: 'rewind-1', origin: 'rewind', isSeeded: true, parentSession: 'src' },
+      snapshotEvents: () => [],
+    }),
+    false,
+    'a seeded rewind child is never treated as a blank placeholder',
+  )
+  assert.equal(
+    isBlankSession({
       header: { id: 'child-1', isSeeded: false, origin: 'subagent', parentSession: 'p' },
       snapshotEvents: () => [],
     }),
@@ -234,4 +249,62 @@ test('isFirstTurnStart: matches only turn 1 of an unseeded top-level session', (
     isFirstTurnStart({ header: { id: 'sub-1', isSeeded: false, origin: 'subagent' } }, { type: 'turn/start', data: { turn: 1 } }),
     false,
   )
+})
+
+test('createDeferredRewindTracker: ref-counts concurrent acquires, handles idempotent release and empty id', () => {
+  const tracker = createDeferredRewindTracker()
+  const noop = tracker.acquire('')
+  assert.equal(tracker.has(''), false)
+  noop()
+
+  const release1 = tracker.acquire('S-1')
+  const release2 = tracker.acquire('S-1')
+  assert.equal(tracker.has('S-1'), true)
+
+  release1()
+  release1()
+  assert.equal(tracker.has('S-1'), true)
+
+  release2()
+  assert.equal(tracker.has('S-1'), false)
+})
+
+test('onSessionCreated: defers rewind children of active relay rewinds under both autoShare modes while keeping local rewinds and ordinary forks shared', () => {
+  for (const autoShare of [false, true]) {
+    const store = makeStore()
+    store.share('S-src')
+    const tracker = createDeferredRewindTracker()
+    const release = tracker.acquire('S-src')
+
+    assert.equal(
+      onSessionCreated(
+        { id: 'rewind-relay', origin: 'rewind', parentSession: 'S-src', isSeeded: true },
+        { store, autoShare, parentOf: noopParent, isDeferredRewindParent: tracker.has },
+      ),
+      false,
+      `autoShare=${autoShare}: relay rewind child must wait until post-await auth`,
+    )
+    assert.equal(store.isShared('rewind-relay'), false)
+
+    assert.equal(
+      onSessionCreated(
+        { id: 'fork-ordinary', parentSession: 'S-src', isSeeded: true },
+        { store, autoShare, parentOf: noopParent, isDeferredRewindParent: tracker.has },
+      ),
+      true,
+      `autoShare=${autoShare}: ordinary fork shares immediately`,
+    )
+    assert.equal(store.isShared('fork-ordinary'), true)
+
+    release()
+    assert.equal(
+      onSessionCreated(
+        { id: 'rewind-local', origin: 'rewind', parentSession: 'S-src', isSeeded: true },
+        { store, autoShare, parentOf: noopParent, isDeferredRewindParent: tracker.has },
+      ),
+      true,
+      `autoShare=${autoShare}: local rewind after release shares immediately`,
+    )
+    assert.equal(store.isShared('rewind-local'), true)
+  }
 })

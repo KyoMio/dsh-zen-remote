@@ -42,11 +42,11 @@ export interface MobileSessionRow {
   displayTitle: string
   cwd?: string
   parentId?: SessionId
-  // dsh 0.2.3-alpha.4 widened the durable origin vocabulary to 'subagent' | 'side'
-  // (the side-session classification). The only consumer read is the subagent
-  // filter in MobileHome, which compares against 'subagent' either way, so
-  // widening the mirror type is safe on every channel.
-  origin?: 'subagent' | 'side'
+  // dsh 0.2.3-alpha.4 widened the durable origin vocabulary to 'subagent' | 'side',
+  // and 0.3.0-alpha.1 adds 'rewind' (forked continuation of a retracted turn).
+  // The only consumer read is the subagent filter in MobileHome, which compares
+  // against 'subagent' either way, so widening the mirror type is safe on every channel.
+  origin?: 'subagent' | 'side' | 'rewind'
   running: boolean
   completed?: boolean
   blank: boolean

@@ -19,6 +19,7 @@ const path = require('node:path')
 const { createRelayHandler, loadServerId, encodeSessionReferenceUri, decodeSessionReferenceUri } = require('../lib/relay-server.js')
 const { decodeBinaryEnvelope, BINARY_ENVELOPE_ENCODING } = require('../lib/invoke-binary.js')
 const { createShareStore } = require('../lib/share-store.js')
+const { createDeferredRewindTracker, onSessionCreated } = require('../lib/share-ops.js')
 const { MAX_INVOKE_BODY_BYTES } = require('../lib/upload-limits.js')
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-relay-'))
@@ -59,6 +60,7 @@ function makeParts(name, overrides = {}) {
     },
   }
   const store = createShareStore({ file: path.join(home, 'shares.json'), idleHours: 48 })
+  const deferredRewinds = overrides.deferredRewinds ?? createDeferredRewindTracker()
   const handler = createRelayHandler({
     secret: overrides.secret !== undefined ? overrides.secret : SECRET,
     store,
@@ -70,6 +72,7 @@ function makeParts(name, overrides = {}) {
       ...(overrides.fingerprints !== undefined ? { fingerprints: overrides.fingerprints } : {}),
     },
     ...(overrides.parentOf ? { parentOf: overrides.parentOf } : {}),
+    deferredRewinds,
     ...(overrides.getAllowRemoteEnvironments ? { getAllowRemoteEnvironments: overrides.getAllowRemoteEnvironments } : {}),
     ...(overrides.getApiFetch ? { getApiFetch: overrides.getApiFetch } : {}),
     ...(overrides.uploadCapBytes !== undefined ? { uploadCapBytes: overrides.uploadCapBytes } : {}),
@@ -77,7 +80,7 @@ function makeParts(name, overrides = {}) {
     ...(overrides.drainSlackBytes !== undefined ? { drainSlackBytes: overrides.drainSlackBytes } : {}),
     ...(overrides.compressFrame !== undefined ? { compressFrame: overrides.compressFrame } : {}),
   })
-  return { handler, calls, streamCalls, gateway, store, home }
+  return { handler, calls, streamCalls, gateway, store, deferredRewinds, home }
 }
 
 /** Mount the handler alone on an OS-assigned port. */
@@ -2997,5 +3000,466 @@ test('alpha.4 environmentOption/*: defaults closed (forbidden-method), honors li
     assert.deepEqual(await unsharedState.json(), { ok: false, error: { code: 'not-shared' } })
   } finally {
     await server.stop()
+  }
+})
+
+test('0.3.0-alpha.1 execHostOption/*: defaults closed (forbidden-method), honors live toggle and zero-share gate', async () => {
+  let allowEnvs = false
+  const parts = makeParts('exec-host-option-gate', {
+    getAllowRemoteEnvironments: () => allowEnvs,
+    invokeImpl: (call) => {
+      if (call.namespace === 'execHostOption' && call.method === 'state') {
+        return { hosts: [{ handle: 'ssh-1', displayName: 'GPU Box' }], selection: null }
+      }
+      if (call.namespace === 'execHostOption' && call.method === 'listDirectories') {
+        return { path: '/srv', root: '/', home: '/home/u', crumbs: [], directories: [], truncated: false }
+      }
+      return { host: 'ssh-1', cwd: '/srv/app' }
+    },
+  })
+  const server = await startServer(parts.handler)
+  try {
+    parts.store.share('S-1')
+    for (const [method, args] of [
+      ['state', { sessionId: 'S-1' }],
+      ['listDirectories', { handle: 'ssh-1', path: '/srv' }],
+      ['setSelection', { sessionId: 'S-1', handle: 'ssh-1', cwd: '/srv/app' }],
+      ['clearSelection', { sessionId: 'S-1' }],
+    ]) {
+      const denied = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+        namespace: 'execHostOption',
+        method,
+        args,
+      }, AUTH))
+      assert.equal(denied.status, 403, method)
+      assert.deepEqual(await denied.json(), { ok: false, error: { code: 'forbidden-method' } }, method)
+    }
+    assert.equal(parts.calls.length, 0)
+
+    allowEnvs = true
+    parts.store.unshare('S-1')
+    const zeroShare = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+      namespace: 'execHostOption',
+      method: 'listDirectories',
+      args: { handle: 'ssh-1', path: '/srv' },
+    }, AUTH))
+    assert.equal(zeroShare.status, 403)
+    assert.deepEqual(await zeroShare.json(), { ok: false, error: { code: 'not-shared' } })
+
+    parts.store.share('S-1')
+    const stateOk = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+      namespace: 'execHostOption',
+      method: 'state',
+      args: { sessionId: 'S-1' },
+    }, AUTH))
+    assert.equal(stateOk.status, 200)
+    assert.equal((await stateOk.json()).ok, true)
+
+    const listOk = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+      namespace: 'execHostOption',
+      method: 'listDirectories',
+      args: { handle: 'ssh-1', path: '/srv' },
+    }, AUTH))
+    assert.equal(listOk.status, 200)
+    assert.equal((await listOk.json()).ok, true)
+  } finally {
+    await server.stop()
+  }
+})
+
+test('0.3.0-alpha.1 rewind/rewind: auto-shares newSessionId on success, rejects missing/empty newSessionId as gateway/internal, refuses unshared source', async () => {
+  let reply = { newSessionId: 'rewound-1', sourceArchived: true }
+  const parts = makeParts('rewind-relay', {
+    invokeImpl: () => reply,
+  })
+  parts.store.share('S-src')
+  const server = await startServer(parts.handler)
+  try {
+    const okRes = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+      namespace: 'rewind',
+      method: 'rewind',
+      args: { request: { sessionId: 'S-src', retractedUserMessageId: 'msg-1' } },
+    }, AUTH))
+    assert.equal(okRes.status, 200)
+    assert.deepEqual(await okRes.json(), { ok: true, value: { newSessionId: 'rewound-1', sourceArchived: true } })
+    assert.equal(parts.store.isShared('rewound-1'), true)
+
+    const beforeCount = parts.store.list().length
+    for (const malformedReply of [{ newSessionId: '', sourceArchived: false }, { sourceArchived: false }]) {
+      reply = malformedReply
+      const emptyIdRes = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+        namespace: 'rewind',
+        method: 'rewind',
+        args: { request: { sessionId: 'S-src', retractedUserMessageId: 'msg-2' } },
+      }, AUTH))
+      assert.equal(emptyIdRes.status, 200)
+      assert.deepEqual(await emptyIdRes.json(), { ok: false, error: { code: 'gateway/internal' } })
+      assert.equal(parts.store.list().length, beforeCount)
+    }
+
+    const deniedRes = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+      namespace: 'rewind',
+      method: 'rewind',
+      args: { request: { sessionId: 'S-unshared', retractedUserMessageId: 'msg-1' } },
+    }, AUTH))
+    assert.equal(deniedRes.status, 403)
+    assert.deepEqual(await deniedRes.json(), { ok: false, error: { code: 'not-shared' } })
+  } finally {
+    await server.stop()
+  }
+})
+
+test('0.3.0-alpha.1 rewind/rewind: defers creation hook in flight, refuses 403 without sharing child when source revoked (autoShare false & true)', async () => {
+  for (const autoShare of [false, true]) {
+    let markEntered
+    const invokeEntered = new Promise((resolve) => {
+      markEntered = resolve
+    })
+    let releaseInvoke
+    const invokeGate = new Promise((resolve) => {
+      releaseInvoke = resolve
+    })
+    let hookShared = null
+    let parts
+    parts = makeParts(`rewind-revoked-inflight-${autoShare}`, {
+      invokeImpl: async () => {
+        hookShared = onSessionCreated(
+          { id: 'rewound-revoked', origin: 'rewind', parentSession: 'S-src', isSeeded: true },
+          { store: parts.store, autoShare, parentOf: () => undefined, isDeferredRewindParent: parts.deferredRewinds.has },
+        )
+        markEntered()
+        return await invokeGate
+      },
+    })
+    parts.store.share('S-src')
+    const server = await startServer(parts.handler)
+    try {
+      const pendingRes = server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+        namespace: 'rewind',
+        method: 'rewind',
+        args: { request: { sessionId: 'S-src', retractedUserMessageId: 'msg-1' } },
+      }, AUTH))
+      await invokeEntered
+      assert.equal(hookShared, false, `autoShare=${autoShare}: onSessionCreated must defer while relay rewind is in flight`)
+      assert.equal(parts.store.isShared('rewound-revoked'), false)
+
+      parts.store.unshare('S-src', 'manual')
+      releaseInvoke({ newSessionId: 'rewound-revoked', sourceArchived: true })
+
+      const revokedRes = await pendingRes
+      assert.equal(revokedRes.status, 403)
+      assert.deepEqual(await revokedRes.json(), { ok: false, error: { code: 'not-shared' } })
+      assert.equal(parts.store.isShared('rewound-revoked'), false)
+      assert.equal(parts.deferredRewinds.has('S-src'), false)
+    } finally {
+      await server.stop()
+    }
+  }
+})
+
+test('0.3.0-alpha.1 rewind/rewind: shares deferred child on success, preserves manual child revoke during archival, and releases hold on error', async () => {
+  // 1. Success after deferred creation hook
+  {
+    let markEntered
+    const invokeEntered = new Promise((resolve) => {
+      markEntered = resolve
+    })
+    let releaseInvoke
+    const invokeGate = new Promise((resolve) => {
+      releaseInvoke = resolve
+    })
+    let hookShared = null
+    let parts
+    parts = makeParts('rewind-deferred-success', {
+      invokeImpl: async () => {
+        hookShared = onSessionCreated(
+          { id: 'rewound-ok', origin: 'rewind', parentSession: 'S-src', isSeeded: true },
+          { store: parts.store, autoShare: false, parentOf: () => undefined, isDeferredRewindParent: parts.deferredRewinds.has },
+        )
+        markEntered()
+        return await invokeGate
+      },
+    })
+    parts.store.share('S-src')
+    const server = await startServer(parts.handler)
+    try {
+      const pendingRes = server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+        namespace: 'rewind',
+        method: 'rewind',
+        args: { request: { sessionId: 'S-src', retractedUserMessageId: 'msg-1' } },
+      }, AUTH))
+      await invokeEntered
+      assert.equal(hookShared, false)
+      assert.equal(parts.store.isShared('rewound-ok'), false)
+
+      releaseInvoke({ newSessionId: 'rewound-ok', sourceArchived: true })
+      const okRes = await pendingRes
+      assert.equal(okRes.status, 200)
+      assert.equal(parts.store.isShared('rewound-ok'), true)
+      assert.equal(parts.deferredRewinds.has('S-src'), false)
+    } finally {
+      await server.stop()
+    }
+  }
+
+  // 2. Child manually revoked during archival returns 403 not-shared and is not re-shared on completion
+  {
+    let markEntered
+    const invokeEntered = new Promise((resolve) => {
+      markEntered = resolve
+    })
+    let releaseInvoke
+    const invokeGate = new Promise((resolve) => {
+      releaseInvoke = resolve
+    })
+    let hookShared = null
+    let parts
+    parts = makeParts('rewind-child-revoked', {
+      invokeImpl: async () => {
+        hookShared = onSessionCreated(
+          { id: 'rewound-manual-off', origin: 'rewind', parentSession: 'S-src', isSeeded: true },
+          { store: parts.store, autoShare: false, parentOf: () => undefined, isDeferredRewindParent: parts.deferredRewinds.has },
+        )
+        markEntered()
+        return await invokeGate
+      },
+    })
+    parts.store.share('S-src')
+    const server = await startServer(parts.handler)
+    try {
+      const pendingRes = server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+        namespace: 'rewind',
+        method: 'rewind',
+        args: { request: { sessionId: 'S-src', retractedUserMessageId: 'msg-1' } },
+      }, AUTH))
+      await invokeEntered
+      assert.equal(hookShared, false)
+
+      parts.store.share('rewound-manual-off')
+      parts.store.unshare('rewound-manual-off', 'manual')
+      releaseInvoke({ newSessionId: 'rewound-manual-off', sourceArchived: true })
+
+      const res = await pendingRes
+      assert.equal(res.status, 403)
+      assert.deepEqual(await res.json(), { ok: false, error: { code: 'not-shared' } })
+      assert.equal(parts.store.isShared('rewound-manual-off'), false)
+      assert.equal(parts.deferredRewinds.has('S-src'), false)
+    } finally {
+      await server.stop()
+    }
+  }
+
+  // 3. Active source + workspace-attach-failed translates inaccessible child into terminal gateway/internal and releases hold
+  {
+    const err = Object.assign(
+      new Error('session "rewound-unattached" could not attach to workspace "ws-9"'),
+      { code: 'session/workspace-attach-failed', details: { sessionId: 'rewound-unattached', workspaceId: 'ws-9' } },
+    )
+    let hookShared = null
+    let parts
+    parts = makeParts('rewind-error-release', {
+      invokeImpl: async () => {
+        hookShared = onSessionCreated(
+          { id: 'rewound-unattached', origin: 'rewind', parentSession: 'S-src', isSeeded: true },
+          { store: parts.store, autoShare: false, parentOf: () => undefined, isDeferredRewindParent: parts.deferredRewinds.has },
+        )
+        throw err
+      },
+    })
+    parts.store.share('S-src')
+    const server = await startServer(parts.handler)
+    try {
+      const failRes = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+        namespace: 'rewind',
+        method: 'rewind',
+        args: { request: { sessionId: 'S-src', retractedUserMessageId: 'msg-1' } },
+      }, AUTH))
+      assert.equal(hookShared, false)
+      assert.equal(failRes.status, 200)
+      assert.deepEqual(await failRes.json(), { ok: false, error: { code: 'gateway/internal' } })
+      assert.equal(parts.store.isShared('rewound-unattached'), false)
+      assert.equal(parts.deferredRewinds.has('S-src'), false)
+
+      assert.equal(
+        onSessionCreated(
+          { id: 'rewind-local-after-err', origin: 'rewind', parentSession: 'S-src', isSeeded: true },
+          { store: parts.store, autoShare: false, parentOf: () => undefined, isDeferredRewindParent: parts.deferredRewinds.has },
+        ),
+        true,
+      )
+      assert.equal(parts.store.isShared('rewind-local-after-err'), true)
+    } finally {
+      await server.stop()
+    }
+  }
+})
+
+test('0.3.0-alpha.1 rewind/rewind: rechecks authorization on rejection (source/child revoke) and preserves fork-unavailable for shared source', async () => {
+  // a. Source revoked in flight + workspace-attach-failed returns 403 not-shared without leaking child or workspace IDs
+  {
+    let markEntered
+    const invokeEntered = new Promise((resolve) => {
+      markEntered = resolve
+    })
+    let releaseReject
+    const invokeGate = new Promise((resolve) => {
+      releaseReject = resolve
+    })
+    let hookShared = null
+    let parts
+    parts = makeParts('rewind-reject-source-revoked', {
+      invokeImpl: async () => {
+        hookShared = onSessionCreated(
+          { id: 'rewound-err-revoked', origin: 'rewind', parentSession: 'S-src', isSeeded: true },
+          { store: parts.store, autoShare: false, parentOf: () => undefined, isDeferredRewindParent: parts.deferredRewinds.has },
+        )
+        markEntered()
+        await invokeGate
+        throw Object.assign(
+          new Error('session "rewound-err-revoked" could not attach to workspace "ws-secret"'),
+          { code: 'session/workspace-attach-failed', details: { sessionId: 'rewound-err-revoked', workspaceId: 'ws-secret' } },
+        )
+      },
+    })
+    parts.store.share('S-src')
+    const server = await startServer(parts.handler)
+    try {
+      const pendingRes = server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+        namespace: 'rewind',
+        method: 'rewind',
+        args: { request: { sessionId: 'S-src', retractedUserMessageId: 'msg-1' } },
+      }, AUTH))
+      await invokeEntered
+      assert.equal(hookShared, false)
+
+      parts.store.unshare('S-src', 'manual')
+      releaseReject()
+
+      const res = await pendingRes
+      assert.equal(res.status, 403)
+      const rawText = await res.text()
+      assert.equal(rawText.includes('rewound-err-revoked'), false)
+      assert.equal(rawText.includes('ws-secret'), false)
+      assert.deepEqual(JSON.parse(rawText), { ok: false, error: { code: 'not-shared' } })
+      assert.equal(parts.store.isShared('rewound-err-revoked'), false)
+      assert.equal(parts.deferredRewinds.has('S-src'), false)
+    } finally {
+      await server.stop()
+    }
+  }
+
+  // b. Source revoked in flight + fork-unavailable returns 403 not-shared
+  {
+    let markEntered
+    const invokeEntered = new Promise((resolve) => {
+      markEntered = resolve
+    })
+    let releaseReject
+    const invokeGate = new Promise((resolve) => {
+      releaseReject = resolve
+    })
+    const parts = makeParts('rewind-reject-fork-unavail-revoked', {
+      invokeImpl: async () => {
+        markEntered()
+        await invokeGate
+        throw Object.assign(new Error('no completed prefix'), {
+          code: 'session/fork-unavailable',
+          details: { sessionId: 'S-src' },
+        })
+      },
+    })
+    parts.store.share('S-src')
+    const server = await startServer(parts.handler)
+    try {
+      const pendingRes = server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+        namespace: 'rewind',
+        method: 'rewind',
+        args: { request: { sessionId: 'S-src', retractedUserMessageId: 'msg-1' } },
+      }, AUTH))
+      await invokeEntered
+      parts.store.unshare('S-src', 'manual')
+      releaseReject()
+
+      const res = await pendingRes
+      assert.equal(res.status, 403)
+      assert.deepEqual(await res.json(), { ok: false, error: { code: 'not-shared' } })
+    } finally {
+      await server.stop()
+    }
+  }
+
+  // d. Active source + manual child revoke in flight + workspace-attach-failed returns 403 not-shared
+  {
+    let markEntered
+    const invokeEntered = new Promise((resolve) => {
+      markEntered = resolve
+    })
+    let releaseReject
+    const invokeGate = new Promise((resolve) => {
+      releaseReject = resolve
+    })
+    let parts
+    parts = makeParts('rewind-reject-child-revoked', {
+      invokeImpl: async () => {
+        onSessionCreated(
+          { id: 'rewound-err-manual-off', origin: 'rewind', parentSession: 'S-src', isSeeded: true },
+          { store: parts.store, autoShare: false, parentOf: () => undefined, isDeferredRewindParent: parts.deferredRewinds.has },
+        )
+        markEntered()
+        await invokeGate
+        throw Object.assign(
+          new Error('session "rewound-err-manual-off" could not attach to workspace "ws-9"'),
+          { code: 'session/workspace-attach-failed', details: { sessionId: 'rewound-err-manual-off', workspaceId: 'ws-9' } },
+        )
+      },
+    })
+    parts.store.share('S-src')
+    const server = await startServer(parts.handler)
+    try {
+      const pendingRes = server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+        namespace: 'rewind',
+        method: 'rewind',
+        args: { request: { sessionId: 'S-src', retractedUserMessageId: 'msg-1' } },
+      }, AUTH))
+      await invokeEntered
+      parts.store.share('rewound-err-manual-off')
+      parts.store.unshare('rewound-err-manual-off', 'manual')
+      releaseReject()
+
+      const res = await pendingRes
+      assert.equal(res.status, 403)
+      assert.deepEqual(await res.json(), { ok: false, error: { code: 'not-shared' } })
+      assert.equal(parts.store.isShared('rewound-err-manual-off'), false)
+    } finally {
+      await server.stop()
+    }
+  }
+
+  // e. Active source + fork-unavailable passes through HTTP 200 error envelope with details
+  {
+    const parts = makeParts('rewind-reject-fork-unavail-shared', {
+      invokeImpl: async () => {
+        throw Object.assign(new Error('no completed prefix'), {
+          code: 'session/fork-unavailable',
+          details: { sessionId: 'S-src' },
+        })
+      },
+    })
+    parts.store.share('S-src')
+    const server = await startServer(parts.handler)
+    try {
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+        namespace: 'rewind',
+        method: 'rewind',
+        args: { request: { sessionId: 'S-src', retractedUserMessageId: 'msg-1' } },
+      }, AUTH))
+      assert.equal(res.status, 200)
+      assert.deepEqual(await res.json(), {
+        ok: false,
+        error: { code: 'session/fork-unavailable', message: 'no completed prefix', details: { sessionId: 'S-src' } },
+      })
+    } finally {
+      await server.stop()
+    }
   }
 })

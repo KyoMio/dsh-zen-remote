@@ -247,7 +247,7 @@ function unwrapSlotItems(container: Element): HTMLElement[] {
 }
 
 function harvestPanelName(el: HTMLElement): string {
-  const title = el.querySelector('[class$="_panelTitle"]')?.textContent?.trim() ?? ''
+  const title = el.querySelector(':is([class$="_panelTitle"], [class*="_panelTitle "])')?.textContent?.trim() ?? ''
   if (title !== '') return title
   const label = (el.getAttribute('aria-label') ?? '').trim()
   if (label !== '') return label

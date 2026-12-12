@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { ShareStore } from './share-store.js';
+import { type DeferredRewindTracker } from './share-ops.js';
 import type { ServerPluginEntry, BridgeRegistry } from './plugin-bridge.js';
 import { type PluginTunnelRoutes } from './plugin-tunnel.js';
 import type { PluginLoopback } from './plugin-loopback.js';
@@ -113,6 +114,8 @@ export interface RelayHandlerOptions {
     serverInfo: RelayServerInfo;
     /** Ancestor lookup for subagent reachability; defaults to "no parent". */
     parentOf?: (id: string) => string | undefined;
+    /** Shared coordinator pausing `onSessionCreated` while relay `rewind/rewind` awaits. */
+    deferredRewinds?: DeferredRewindTracker;
     /** Live volatile toggle authorizing paired remote clients to inspect and
      * select this host's remote execution environments (`environmentOption/*`).
      * Defaults to `false` (off). */

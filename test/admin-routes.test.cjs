@@ -1408,4 +1408,17 @@ test('detectRemoteEnvironmentsSupported checks version floor and host typert.loc
     true,
   )
   assert.equal(supportedReadCount, 1)
+
+  for (const descriptor of [
+    { id: '@deepseek-ai/dsh-client-ui-exec-host#execHostOption/state', namespace: 'execHostOption' },
+    { id: 'custom#execHostOption', service: 'execHostOption' },
+    { id: '@deepseek-ai/dsh-client-ui-exec-host#execHostOption/state' },
+  ]) {
+    assert.equal(
+      detectRemoteEnvironmentsSupported('0.3.0-alpha.1', () => ({
+        get: (name) => (name === 'typert' ? { local: { list: () => [descriptor] } } : undefined),
+      })),
+      true,
+    )
+  }
 })

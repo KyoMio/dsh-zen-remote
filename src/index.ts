@@ -45,7 +45,7 @@ import { ADMIN_ROUTE_PREFIX, admitRejectionCode, createAdminHandler } from './ad
 import type { AdminHandlerOptions, SessionQueryLike } from './admin-routes.js'
 import { CLIENT_ROUTE_PREFIX, createClientHandler } from './client-routes.js'
 import { responseJson, sameOriginPost } from './http.js'
-import { isBlankSession, isFirstTurnStart, onSessionCreated, restoreBusy } from './share-ops.js'
+import { createDeferredRewindTracker, isBlankSession, isFirstTurnStart, onSessionCreated, restoreBusy } from './share-ops.js'
 import type { AgentStatusLike, TurnBoundaryLike } from './share-ops.js'
 import type { AdminAdmission } from './admin-routes.js'
 import { startRestartWatcher } from './restart-watcher.js'
@@ -642,10 +642,14 @@ export function detectRemoteEnvironmentsSupported(
         typeof d === 'object'
         && d !== null
         && ((d as { namespace?: unknown }).namespace === 'environmentOption'
+          || (d as { namespace?: unknown }).namespace === 'execHostOption'
           || (d as { service?: unknown }).service === 'environmentOption'
+          || (d as { service?: unknown }).service === 'execHostOption'
           || (typeof (d as { id?: unknown }).id === 'string'
             && ((d as { id: string }).id.startsWith('@deepseek-ai/dsh-client-ui-environment#')
-              || (d as { id: string }).id.startsWith('@deepseek-ai/dsh-experimental-client-ui-environment#')))),
+              || (d as { id: string }).id.startsWith('@deepseek-ai/dsh-experimental-client-ui-environment#')
+              || (d as { id: string }).id.startsWith('@deepseek-ai/dsh-client-ui-exec-host#')
+              || (d as { id: string }).id.startsWith('@deepseek-ai/dsh-experimental-client-ui-exec-host#')))),
     )
   } catch {
     return undefined
@@ -1196,6 +1200,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // string) — so a background child's motion refreshes its ancestors'
     // clocks and the relay can walk the same chain for reachability.
     const parentIndex = createParentIndex()
+    const deferredRewinds = createDeferredRewindTracker()
     const tracker = createActivityTracker(store, parentIndex.parentOf)
     // Track sessions explicitly unshared by a user or client during this row's
     // lifetime so the `turn/start` (turn 1) fallback for `reuseLive` blank
@@ -1226,6 +1231,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
               store,
               autoShare: resolveConfig(config, readFileConfig(), process.env).values.autoShareNewSessions,
               parentOf: parentIndex.parentOf,
+              isDeferredRewindParent: deferredRewinds.has,
             })
           } catch (error) {
             logWarn('dsh-zen-remote cannot share new session "%s": %s', sessionId, message(error))
@@ -1272,6 +1278,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             store,
             autoShare: resolveConfig(config, readFileConfig(), process.env).values.autoShareNewSessions,
             parentOf: parentIndex.parentOf,
+            isDeferredRewindParent: deferredRewinds.has,
           })
         } catch (error) {
           logWarn('dsh-zen-remote cannot share new session "%s": %s', agent.id, message(error))
@@ -1838,6 +1845,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           // Subagent reachability (T22c-fix): isAccessible walks the same
           // child→parent chain the activity tracker keeps fresh.
           parentOf: parentIndex.parentOf,
+          deferredRewinds,
           // Live volatile read per request (default false).
           getAllowRemoteEnvironments: () => resolveConfig(config, readFileConfig(), process.env).values.allowRemoteEnvironments,
           serverInfo: {
