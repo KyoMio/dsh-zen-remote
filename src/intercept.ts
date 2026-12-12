@@ -1887,14 +1887,30 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
   const ASK_RETRY_FIRST_MS = 2_000
   const ASK_RETRY_SECOND_MS = 10_000
   let retryTimer: unknown = undefined
+  let retryTimerAt: number | undefined = undefined
   let midFlightBatches: string[] = []
   let askingNow: string[] = []
   const latestLiveStatus = new Map<string, boolean>()
   const scheduleRetry = (): void => {
-    if (retryTimer !== undefined || retryAt.size === 0) return
+    if (!alive || retryAt.size === 0) {
+      if (retryTimer !== undefined) {
+        clock.clearTimeout(retryTimer)
+        retryTimer = undefined
+        retryTimerAt = undefined
+      }
+      return
+    }
     const earliest = Math.min(...retryAt.values())
+    if (retryTimer !== undefined && retryTimerAt === earliest) return
+    if (retryTimer !== undefined) {
+      clock.clearTimeout(retryTimer)
+      retryTimer = undefined
+      retryTimerAt = undefined
+    }
+    retryTimerAt = earliest
     retryTimer = clock.setTimeout(() => {
       retryTimer = undefined
+      retryTimerAt = undefined
       if (!alive) return
       const nowMs = clock.now()
       const due: string[] = []
@@ -1905,6 +1921,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
         }
       }
       if (due.length > 0) runSummarySync(due)
+      scheduleRetry()
     }, Math.max(0, earliest - clock.now()))
   }
   const runSummarySync = (triggerIds: readonly string[] = []): void => {
@@ -1920,7 +1937,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
     const identity = relayIdentityOf(relay)
     if (identity === undefined || relay.state !== 'online') return
     summarySyncInFlight = true
-    askingNow = [...triggerIds]
+    askingNow = [...new Set(triggerIds)]
     for (const id of askingNow) askAttempts.set(id, (askAttempts.get(id) ?? 0) + 1)
     void relay.invoke('session', 'list', { _request: {} }, undefined).then(
       (value) => {
@@ -2047,6 +2064,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
       if (retryTimer !== undefined) {
         clock.clearTimeout(retryTimer)
         retryTimer = undefined
+        retryTimerAt = undefined
       }
       runStatusSync()
     }
@@ -2223,7 +2241,11 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
     }
   } finally {
     alive = false
-    if (retryTimer !== undefined) clock.clearTimeout(retryTimer)
+    if (retryTimer !== undefined) {
+      clock.clearTimeout(retryTimer)
+      retryTimer = undefined
+      retryTimerAt = undefined
+    }
     offState()
     offSyncRequest()
     if (signal !== undefined) signal.removeEventListener('abort', onExternalAbort)
@@ -3102,6 +3124,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   const ASK_RETRY_FIRST_MS = 2_000
   const ASK_RETRY_SECOND_MS = 10_000
   let retryTimer: unknown = undefined
+  let retryTimerAt: number | undefined = undefined
   let midFlightBatches: string[] = []
   let askingNow: string[] = []
   let summarySyncInFlight = false
@@ -3117,10 +3140,25 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   }
 
   const scheduleRetry = (): void => {
-    if (retryTimer !== undefined || retryAt.size === 0) return
+    if (!alive || retryAt.size === 0) {
+      if (retryTimer !== undefined) {
+        clock.clearTimeout(retryTimer)
+        retryTimer = undefined
+        retryTimerAt = undefined
+      }
+      return
+    }
     const earliest = Math.min(...retryAt.values())
+    if (retryTimer !== undefined && retryTimerAt === earliest) return
+    if (retryTimer !== undefined) {
+      clock.clearTimeout(retryTimer)
+      retryTimer = undefined
+      retryTimerAt = undefined
+    }
+    retryTimerAt = earliest
     retryTimer = clock.setTimeout(() => {
       retryTimer = undefined
+      retryTimerAt = undefined
       if (!alive) return
       const nowMs = clock.now()
       const due: string[] = []
@@ -3131,6 +3169,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         }
       }
       if (due.length > 0) runSummarySync(due)
+      scheduleRetry()
     }, Math.max(0, earliest - clock.now()))
   }
   const runSummarySync = (triggerIds: readonly string[] = []): void => {
@@ -3143,13 +3182,14 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       midFlightBatches.push(...triggerIds)
       return
     }
+    const uniqueTriggerIds = [...new Set(triggerIds)]
     const rounds: { slot: PoolEventSlot; ids: string[] }[] = []
-    if (triggerIds.length === 0) {
+    if (uniqueTriggerIds.length === 0) {
       for (const slot of [...slots.values()]) {
         if (slot.client.state === 'online') rounds.push({ slot, ids: [] })
       }
     } else {
-      for (const id of triggerIds) {
+      for (const id of uniqueTriggerIds) {
         const parts = fromVirtual(id)
         if (parts === undefined) continue
         const slot = slots.get(parts.serverId)
@@ -3164,7 +3204,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     }
     if (rounds.length === 0) return
     summarySyncInFlight = true
-    askingNow = [...triggerIds]
+    askingNow = rounds.flatMap((round) => round.ids)
     for (const round of rounds) {
       for (const id of round.ids) askAttempts.set(id, (askAttempts.get(id) ?? 0) + 1)
     }
@@ -3289,14 +3329,20 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     )
   }
   const noteFirstOnline = (slot: PoolEventSlot): void => {
-    askedForGood.clear()
-    askAttempts.clear()
-    retryAt.clear()
-    latestLiveStatus.clear()
-    if (retryTimer !== undefined) {
-      clock.clearTimeout(retryTimer)
-      retryTimer = undefined
+    const belongsHere = (id: string): boolean => fromVirtual(id)?.serverId === slot.serverId
+    for (const id of [...askedForGood]) {
+      if (belongsHere(id)) askedForGood.delete(id)
     }
+    for (const id of [...askAttempts.keys()]) {
+      if (belongsHere(id)) askAttempts.delete(id)
+    }
+    for (const id of [...retryAt.keys()]) {
+      if (belongsHere(id)) retryAt.delete(id)
+    }
+    for (const id of [...latestLiveStatus.keys()]) {
+      if (belongsHere(id)) latestLiveStatus.delete(id)
+    }
+    scheduleRetry()
     runStatusSync(slot)
     runSummarySync()
   }
@@ -3416,6 +3462,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     for (const id of [...retryAt.keys()]) {
       if (belongsHere(id)) retryAt.delete(id)
     }
+    scheduleRetry()
     for (const id of [...latestLiveStatus.keys()]) {
       if (belongsHere(id)) {
         toRemove.add(id)
@@ -3588,7 +3635,11 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     }
   } finally {
     alive = false
-    if (retryTimer !== undefined) clock.clearTimeout(retryTimer)
+    if (retryTimer !== undefined) {
+      clock.clearTimeout(retryTimer)
+      retryTimer = undefined
+      retryTimerAt = undefined
+    }
     offSyncRequest()
     offPool()
     offServerRemoved()

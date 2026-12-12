@@ -1883,6 +1883,73 @@ test('0.3.0-alpha.1 rewind/rewind: summarySync retries first session/list timeou
   }
 })
 
+test('0.3.0-alpha.1 rewind/rewind: deduplicates queued mid-flight ids so status flips do not exhaust retry budget', async () => {
+  const { clock, advance } = manualClock()
+  const relay = createControllableRelay()
+  relay.invokeValues = {
+    'session/modelCatalog': SERVER_CATALOG,
+    'rewind/rewind': { newSessionId: 'rewound-dup', sourceArchived: true },
+  }
+  enforceSessionListWireShape(relay)
+  const baseInvoke = relay.invoke.bind(relay)
+  let resolveRound0
+  let listRound = 0
+  relay.invoke = function (ns, m, args, signal) {
+    if (ns === 'session' && m === 'list') {
+      relay.invokes.push({ namespace: ns, method: m, args, signal })
+      listRound += 1
+      if (listRound === 1) {
+        return new Promise((resolve) => {
+          resolveRound0 = resolve
+        })
+      }
+      if (listRound === 2) {
+        return Promise.reject(new RelayError('timeout', 'timed out'))
+      }
+      return Promise.resolve({
+        items: [
+          { sessionId: 'other-id', updatedAt: 10 },
+          { sessionId: 'rewound-dup', origin: 'rewind', updatedAt: 100 },
+        ],
+      })
+    }
+    return baseInvoke(ns, m, args, signal)
+  }
+  const { gateway, iterator, localGate, handle } = await openMergedEvents(relay, { clock })
+  localGate.push(READY)
+  await readSome(iterator, 1)
+  await waitForStream(relay, 1)
+
+  handle.nudgeSummarySync([toVirtual(SERVER_ID, 'other-id')])
+  await flushAsync()
+  assert.equal(listRound, 1)
+
+  // Queue 'rewound-dup' three times while round 0 is still in flight (rewind + running true + running false)
+  await gateway.rpcBridge(
+    'rewind/rewind',
+    { args: { request: { sessionId: toVirtual(SERVER_ID, 'src-dup'), retractedUserMessageId: 'msg-1' } } },
+    undefined,
+    gateway.operatorPeer(),
+  )
+  relay.streams[0].gate.push({ type: 'emit', event: 'api-session/status', args: ['rewound-dup', true] })
+  relay.streams[0].gate.push({ type: 'emit', event: 'api-session/status', args: ['rewound-dup', false] })
+  await readSome(iterator, 2)
+  await flushAsync()
+  assert.equal(listRound, 1)
+
+  resolveRound0({ items: [{ sessionId: 'other-id', updatedAt: 10 }] })
+  const [addedOther] = await readSome(iterator, 1)
+  assert.deepEqual(addedOther.args, [{ sessionId: toVirtual(SERVER_ID, 'other-id'), updatedAt: 10 }])
+  await flushAsync()
+  assert.equal(listRound, 2, 'single deduplicated round ran for rewound-dup and timed out once')
+
+  await advance(2_000)
+  assert.equal(listRound, 3, 'rewound-dup still has retry budget and retries at +2s')
+  const [addedDup] = await readSome(iterator, 1)
+  assert.deepEqual(addedDup.args, [{ sessionId: toVirtual(SERVER_ID, 'rewound-dup'), origin: 'rewind', updatedAt: 100 }])
+  await iterator.return?.(undefined)
+})
+
 const LOCAL_CATALOG = {
   default: { provider: 'deepseek-account', model: 'deepseek-v4-pro' },
   routableProviders: ['deepseek-account', 'openai-custom'],

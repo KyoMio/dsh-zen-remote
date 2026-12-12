@@ -1742,3 +1742,194 @@ test('0.3.0-alpha.1 rewind/rewind in pool mode: summarySync retries rejected ses
   })
   assert.equal(relayA.invokes.filter((i) => i.namespace === 'session' && i.method === 'list').length, listCallsBefore + 2)
 })
+
+test('0.3.0-alpha.1 rewind/rewind in pool mode: duplicate queued ids consume only one attempt per round', async (t) => {
+  const clock = fakeClock()
+  const relayA = createMultiRelay(SID_A)
+  relayA.invokeValues['session/list'] = {
+    items: [{ sessionId: 'src-dup', updatedAt: 10, running: false }],
+    hasMore: false,
+  }
+  relayA.invokeValues['rewind/rewind'] = { newSessionId: 'child-dup', sourceArchived: true }
+  const baseInvoke = relayA.invoke.bind(relayA)
+  let interceptActive = false
+  let roundAfterReady = 0
+  let resolveRound0
+  relayA.invoke = function (namespace, method, args, signal) {
+    if (namespace === 'session' && method === 'list' && interceptActive) {
+      relayA.invokes.push({ namespace, method, args, signal })
+      roundAfterReady += 1
+      if (roundAfterReady === 1) {
+        return new Promise((resolve) => {
+          resolveRound0 = resolve
+        })
+      }
+      if (roundAfterReady === 2) {
+        return Promise.reject(new RelayError('timeout', 'timed out'))
+      }
+    }
+    return baseInvoke(namespace, method, args, signal)
+  }
+  const pool = createFakePool([makeEntry(SID_A, 'NodeA', relayA)])
+  const evLocalGate = createGate(undefined)
+  const gateway = new FakeTypertGateway({
+    rpc: { 'session/list': { ok: true, value: { items: [], hasMore: false } } },
+  })
+  gateway.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+    gateway.streamCalls.push({ endpoint, payload, uplink, peer, signal: legSignal, control })
+    return evLocalGate.iterable
+  }
+  const { handle } = installPool(gateway, pool, { clock })
+  t.after(() => handle.uninstall())
+
+  const evAc = new AbortController()
+  const evIter = (await gateway.wireTap('$events', { args: {} }, undefined, undefined, evAc.signal, { signal: evAc.signal }))[Symbol.asyncIterator]()
+  t.after(async () => {
+    evAc.abort()
+    await evIter.return?.()
+  })
+
+  evLocalGate.push({ type: 'ready' })
+  await readUntil(evIter, (f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VA('src-dup'))
+  await settle()
+
+  interceptActive = true
+  handle.nudgeSummarySync([VA('other-id')])
+  await settle()
+  assert.equal(roundAfterReady, 1)
+
+  await gateway.rpcBridge(
+    'rewind/rewind',
+    { args: { request: { sessionId: VA('src-dup'), retractedUserMessageId: 'msg-1' } } },
+    undefined,
+    gateway.operatorPeer(),
+  )
+  relayA.streams[0].gate.push({ type: 'emit', event: 'api-session/status', args: ['child-dup', true] })
+  relayA.streams[0].gate.push({ type: 'emit', event: 'api-session/status', args: ['child-dup', false] })
+  await readUntil(evIter, (f) => f.event === 'api-session/status' && f.args?.[0] === VA('child-dup') && f.args?.[1] === false)
+  await settle()
+  assert.equal(roundAfterReady, 1)
+
+  relayA.invokeValues['session/list'] = {
+    items: [
+      { sessionId: 'src-dup', updatedAt: 10, running: false },
+      { sessionId: 'other-id', updatedAt: 20, running: false },
+      { sessionId: 'child-dup', origin: 'rewind', updatedAt: 100, running: false },
+    ],
+    hasMore: false,
+  }
+  resolveRound0({
+    items: [
+      { sessionId: 'src-dup', updatedAt: 10, running: false },
+      { sessionId: 'other-id', updatedAt: 20, running: false },
+    ],
+    hasMore: false,
+  })
+  await settle()
+  assert.equal(roundAfterReady, 2)
+  assert.ok(clock.pending >= 1)
+
+  clock.advance(2_000)
+  const added = await readUntil(evIter, (f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VA('child-dup'))
+  assert.equal(roundAfterReady, 3)
+  assert.ok(added.some((f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VA('child-dup')))
+})
+
+test('0.3.0-alpha.1 rewind/rewind in pool mode: removing or offlining server A before 2s retry does not strand server B 3s retry', async (t) => {
+  for (const mode of ['remove', 'offline']) {
+    const clock = fakeClock()
+    const relayA = createMultiRelay(SID_A)
+    const relayB = createMultiRelay(SID_B)
+    const childB = mode === 'remove' ? 'child-b' : 'child-b-offline'
+    relayA.invokeValues['session/list'] = { items: [{ sessionId: 'src-a', updatedAt: 10, running: false }], hasMore: false }
+    relayB.invokeValues['session/list'] = { items: [{ sessionId: 'src-b', updatedAt: 10, running: false }], hasMore: false }
+    relayA.invokeValues['rewind/rewind'] = { newSessionId: 'child-a', sourceArchived: true }
+    relayB.invokeValues['rewind/rewind'] = { newSessionId: childB, sourceArchived: true }
+
+    let failNextA = false
+    let failNextB = false
+    const baseA = relayA.invoke.bind(relayA)
+    relayA.invoke = (ns, m, a, s) => {
+      if (ns === 'session' && m === 'list' && failNextA) {
+        failNextA = false
+        relayA.invokes.push({ namespace: ns, method: m, args: a, signal: s })
+        return Promise.reject(new RelayError('timeout', 'timed out'))
+      }
+      return baseA(ns, m, a, s)
+    }
+    const baseB = relayB.invoke.bind(relayB)
+    relayB.invoke = (ns, m, a, s) => {
+      if (ns === 'session' && m === 'list' && failNextB) {
+        failNextB = false
+        relayB.invokes.push({ namespace: ns, method: m, args: a, signal: s })
+        return Promise.reject(new RelayError('timeout', 'timed out'))
+      }
+      return baseB(ns, m, a, s)
+    }
+
+    const pool = createFakePool([makeEntry(SID_A, 'NodeA', relayA), makeEntry(SID_B, 'NodeB', relayB)])
+    const evLocalGate = createGate(undefined)
+    const gateway = new FakeTypertGateway({
+      rpc: { 'session/list': { ok: true, value: { items: [], hasMore: false } } },
+    })
+    gateway.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+      gateway.streamCalls.push({ endpoint, payload, uplink, peer, signal: legSignal, control })
+      return evLocalGate.iterable
+    }
+    const { handle } = installPool(gateway, pool, { clock })
+    t.after(() => handle.uninstall())
+
+    const evAc = new AbortController()
+    const evIter = (await gateway.wireTap('$events', { args: {} }, undefined, undefined, evAc.signal, { signal: evAc.signal }))[Symbol.asyncIterator]()
+    t.after(async () => {
+      evAc.abort()
+      await evIter.return?.()
+    })
+
+    evLocalGate.push({ type: 'ready' })
+    await readUntil(evIter, (f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VB('src-b'))
+    await settle()
+
+    const listBBase = relayB.invokes.filter((i) => i.namespace === 'session' && i.method === 'list').length
+    const bCallsSinceRewind = () => relayB.invokes.filter((i) => i.namespace === 'session' && i.method === 'list').length - listBBase
+
+    // t = 0: A rewind times out -> retry armed at t = 2_000
+    failNextA = true
+    await gateway.rpcBridge('rewind/rewind', { args: { request: { sessionId: VA('src-a'), retractedUserMessageId: 'm1' } } }, undefined, gateway.operatorPeer())
+    await settle()
+
+    // t = 1_000: B rewind times out -> retry scheduled at t = 3_000
+    clock.advance(1_000)
+    failNextB = true
+    relayB.invokeValues['session/list'] = {
+      items: [
+        { sessionId: 'src-b', updatedAt: 10, running: false },
+        { sessionId: childB, origin: 'rewind', updatedAt: 100, running: false },
+      ],
+      hasMore: false,
+    }
+    await gateway.rpcBridge('rewind/rewind', { args: { request: { sessionId: VB('src-b'), retractedUserMessageId: 'm2' } } }, undefined, gateway.operatorPeer())
+    await settle()
+    assert.equal(bCallsSinceRewind(), 1)
+
+    // t = 1_500: server A leaves or goes offline before its 2_000 deadline
+    clock.advance(500)
+    if (mode === 'remove') {
+      pool.remove(`entry-${SID_A}`)
+      handle.notePoolEvent({ removedServerId: SID_A })
+    } else {
+      relayA.transition('offline')
+    }
+    await settle()
+
+    // t = 2_000 -> A deadline passes cleanly; t = 3_000 -> B retry still fires and announces childB
+    clock.advance(500)
+    await settle()
+    assert.equal(bCallsSinceRewind(), 1, `${mode}: B should not fire early at 2_000`)
+
+    clock.advance(1_000)
+    const added = await readUntil(evIter, (f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VB(childB))
+    assert.equal(bCallsSinceRewind(), 2, `${mode}: B retry must not be stranded after A stops`)
+    assert.ok(added.some((f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VB(childB)))
+  }
+})
