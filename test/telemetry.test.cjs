@@ -291,43 +291,54 @@ test('schema: parseTelemetryBatch accepts closed enums and rejects poison/unknow
   }
 })
 
-test('0-outbound proof: pre-disclosure, disabled default/config, dynamic off, restart off, ZR_TELEMETRY=0, DO_NOT_TRACK=1, empty officialOrigin', async () => {
+test('default diagnostics run on a fresh install without opening the wizard or marking a notice as shown', async (t) => {
+  const { client, configMod, stateStore } = await loadTelemetry()
+  const { dir, stateFile } = makeTempState('zr-tele-default-')
+  const fake = makeFakeClock()
+  const events = []
+  const tc = client.createTelemetryClient({
+    stateFile,
+    env: {},
+    officialOrigin: 'https://pairing.example.com',
+    getEnabled: () => configMod.resolveConfig({}, {}, {}).values.telemetryEnabled,
+    getSnapshot: () => sampleSnapshot(),
+    fetchImpl: async (_url, init) => {
+      events.push(...JSON.parse(init.body).events)
+      return new Response('{}', { status: 202 })
+    },
+    clock: fake.clock,
+    initialHeartbeatDelayMs: 1_000,
+    counterPersistDelayMs: 50,
+  })
+  t.after(() => {
+    tc.stop()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  tc.start()
+  assert.equal(tc.preview().effectiveEnabled, true)
+  tc.incrementCounter('remoteUploads', 3)
+  tc.observeGatewayDevices([])
+  tc.observeGatewayDevices([{ id: 'phone', lastSeen: 10 }])
+  await fake.advanceBy(100)
+  assert.equal(stateStore.readTelemetryState(stateFile).telemetryDailyCounters?.remoteUploads, 3)
+  await fake.advanceBy(900)
+  const heartbeat = events.find((event) => event.type === 'heartbeat')
+  assert.ok(heartbeat)
+  assert.equal(heartbeat.dailyCounters.remoteUploads, 3)
+  assert.equal(heartbeat.dailyCounters.mobileVisits, 1)
+  tc.recordSetupStep({ flowId: '0123456789abcdef', surface: 'web_wizard', path: 'caddy', stage: 'caddy_setup', outcome: 'ok' })
+  tc.recordError({ subsystem: 'push', errorCode: 'push_failed' })
+  await tc.flush()
+  assert.ok(events.some((event) => event.type === 'setup_step'))
+  assert.ok(events.some((event) => event.type === 'error'))
+  assert.equal(tc.preview().prompted, false)
+  assert.equal(stateStore.readTelemetryState(stateFile).telemetryPrompted, false)
+})
+
+test('0-outbound proof: disabled config, dynamic off, restart off, ZR_TELEMETRY=0, DO_NOT_TRACK=1, empty officialOrigin', async () => {
   const { client, env, stateStore } = await loadTelemetry()
 
-  // 1. Pre-disclosure: telemetryEnabled=true by default, telemetryPrompted=false -> 0 outbound fetches, 0 salt written
-  {
-    const { dir, stateFile } = makeTempState('zr-tele-pre-')
-    try {
-      const fake = makeFakeClock()
-      let fetchCalls = 0
-      const tc = client.createTelemetryClient({
-        stateFile,
-        env: {},
-        officialOrigin: 'https://pairing.example.com',
-        getEnabled: () => true,
-        getSnapshot: () => sampleSnapshot(),
-        fetchImpl: async () => {
-          fetchCalls += 1
-          return new Response('{}', { status: 202 })
-        },
-        clock: fake.clock,
-      })
-      tc.start()
-      tc.recordSetupStep({ flowId: '0123456789abcdef', surface: 'web_wizard', path: 'caddy', stage: 'caddy_setup', outcome: 'ok' })
-      tc.recordError({ subsystem: 'push', errorCode: 'push_failed' })
-      tc.incrementCounter('remoteUploads', 3)
-      await fake.advanceBy(60 * 60 * 1000)
-      await tc.flush({ forceHeartbeatCheck: true })
-      tc.stop()
-
-      assert.equal(fetchCalls, 0, 'no outbound fetch allowed before first-run disclosure')
-      assert.equal(stateStore.readTelemetryState(stateFile).telemetrySalt, undefined, 'salt must not be generated before permitted transmission')
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true })
-    }
-  }
-
-  // 2. Dynamic disable & simulated restart off: immediately purges queue, cancels timers, aborts in-flight fetch, 0 outbound after disable
+  // Dynamic disable cancels timers, aborts the active fetch and clears the queue.
   {
     const { dir, stateFile } = makeTempState('zr-tele-dyn-')
     try {
@@ -404,7 +415,7 @@ test('0-outbound proof: pre-disclosure, disabled default/config, dynamic off, re
     }
   }
 
-  // 3. Hard-disable env combinations & empty officialOrigin
+  // Hard-disable env combinations & empty officialOrigin
   const hardCases = [
     { env: { ZR_TELEMETRY: '0' }, origin: 'https://pairing.example.com', reason: 'ZR_TELEMETRY' },
     { env: { ZR_TELEMETRY: 'false' }, origin: 'https://pairing.example.com', reason: 'ZR_TELEMETRY' },
@@ -630,7 +641,7 @@ test('client-routes: x-zen-remote-via 403 wall, remoteStatusOnly reachability, v
     import(libUrl('cli/main.js')),
     import(pathToFileURL(path.join(ROOT, 'src', 'client-data', 'settings-form.ts')).href),
   ])
-  const dir = fs.mkdtempSync('/tmp/zrtel-')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zrtel-'))
   const stateFile = path.join(dir, 'zen-remote-state.json')
 
   // Route constant parity between client-routes & client-data/settings-form
@@ -746,6 +757,12 @@ test('client-routes: x-zen-remote-via 403 wall, remoteStatusOnly reachability, v
     const pre = await httpRequest(port, { method: 'GET', route: clientRoutes.CLIENT_TELEMETRY_PREVIEW_ROUTE })
     assert.equal(pre.status, 200)
     assert.equal(JSON.parse(pre.body).prompted, false)
+    const statusBuf = []
+    const statusExit = await mainMod.runCli(['telemetry', 'status', '--lang', 'en'], {
+      dshHome: dir, isTty: false, stdout: { write: (s) => statusBuf.push(s) }, packageVersion: '3.0.2',
+    })
+    assert.equal(statusExit, 0)
+    assert.match(statusBuf.join(''), /Telemetry: enabled/)
 
     // Invalid poison telemetry-step returns 400
     const badStep = await httpRequest(port, {
@@ -755,7 +772,7 @@ test('client-routes: x-zen-remote-via 403 wall, remoteStatusOnly reachability, v
     })
     assert.equal(badStep.status, 400)
 
-    // CLI setup first-run disclosure + opt-out ("No") prevents ANY outbound send
+    // Fresh interactive setup inherits the default without asking or saving a choice.
     const setupBuf = []
     const setupExit = await mainMod.runCli(
       ['setup', '--role', 'host', '--ingress', 'lan', '--lang', 'en', '--host-url', 'http://127.0.0.1:3088', '--no-wait'],
@@ -769,7 +786,7 @@ test('client-routes: x-zen-remote-via 403 wall, remoteStatusOnly reachability, v
           selectMulti: async () => ({ indices: [0], customNames: [] }),
           inputText: async () => '',
           confirm: async (question) => {
-            if (/anonymous diagnostics/i.test(question)) return false
+            assert.doesNotMatch(question, /anonymous diagnostics/i)
             return false
           },
           close() {},
@@ -777,18 +794,17 @@ test('client-routes: x-zen-remote-via 403 wall, remoteStatusOnly reachability, v
       },
     )
     assert.equal(setupExit, 0)
-    assert.equal(stateStore.readTelemetryState(stateFile).telemetryPrompted, true)
-    assert.equal(sentToGateway.length, 0, 'declining telemetry during CLI setup must produce 0 outbound telemetry fetches')
-    assert.match(setupBuf.join(''), /anonymous diagnostics/i)
+    assert.doesNotMatch(setupBuf.join(''), /anonymous diagnostics|legal\/privacy/i)
+    assert.equal(stateStore.readTelemetryState(stateFile).telemetryPrompted, false)
+    assert.equal(tc.preview().effectiveEnabled, true)
 
     // CLI status --telemetry-preview flag parsing & command execution
     const parsedArgs = cliArgs.parseCliArgs(['status', '--telemetry-preview'])
     assert.equal(parsedArgs.options.telemetryPreview, true)
 
-    await tc.ack({ enabled: true })
-    tc.recordSetupStep({ flowId: 'abcdef0123456789', surface: 'cli_cmd', path: 'lan', stage: 'setup_completed', outcome: 'ok' })
     await tc.flush()
     assert.equal(sentToGateway.length, 1)
+    assert.ok(sentToGateway[0].events.some((event) => event.type === 'setup_step' && event.stage === 'setup_completed'))
 
     const previewOut = []
     const statusPreviewCode = await mainMod.runCli(['status', '--telemetry-preview'], {
@@ -986,7 +1002,7 @@ test('P0 #2: opt-out persistence failure leaves prompted=false, returns HTTP 500
   const mainMod = await import(libUrl('cli/main.js'))
 
   for (const mode of ['return-false', 'throw']) {
-    const dir = fs.mkdtempSync('/tmp/zrtel-fail-')
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zrtel-fail-'))
     const stateFile = path.join(dir, 'zen-remote-state.json')
     let outboundCalls = 0
     let persistedEnabled = true
@@ -1079,7 +1095,8 @@ test('P0 #2: opt-out persistence failure leaves prompted=false, returns HTTP 500
       assert.equal(setupOut.join('').includes(tEn('setup.telemetry.ackFailed')), true)
       tc.stop()
 
-      // Simulated restart keeps 0 outbound because prompted remained false
+      // The persisted opt-out survives a failed config write and restart.
+      assert.equal(stateStore.readTelemetryState(stateFile).telemetryOptOut, true)
       let restartCalls = 0
       const restarted = client.createTelemetryClient({
         stateFile,
@@ -1225,30 +1242,30 @@ test('P1 #6 & #7: multi-day restart counter attribution, 503 zero-backfill, and 
   }
 })
 
-test('P1 #8 & #9: CLI setup first-run opt-in increments cliSetupRuns=1, interactive caddy emits path=caddy, --oauth-device emits path=official_oauth, and disclosure copy covers essentials', async () => {
+test('CLI setup counts a fresh run by default, records Caddy and OAuth paths, and keeps manual diagnostics copy', async () => {
   const { client, clientRoutes, cliI18n, configWriter } = await loadTelemetry()
   const ipcServerMod = await import(libUrl('cli/ipc-server.js'))
   const mainMod = await import(libUrl('cli/main.js'))
 
   // Disclosure copy completeness (CLI i18n + client locales)
   const localesMod = await import(pathToFileURL(path.join(ROOT, 'src', 'client', 'locales.ts')).href)
-  for (const text of [
-    cliI18n.createTranslator('en')('setup.telemetry.disclosure'),
-    cliI18n.createTranslator('zh')('setup.telemetry.disclosure'),
-    localesMod.en['wizard.telemetryBannerBody'],
-    localesMod.zh['wizard.telemetryBannerBody'],
-    localesMod.en['settings.telemetry.hint'],
-    localesMod.zh['settings.telemetry.hint'],
-  ]) {
-    assert.match(text, /installHash/)
-    assert.match(text, /UTC/)
-    assert.match(text, /官方|official/i)
-    assert.match(text, /自建网关|self-hosted gateway/i)
+  for (const lang of ['zh', 'en']) {
+    const cli = cliI18n.createTranslator(lang)('setup.telemetry.disclosure')
+    const policy = lang === 'zh' ? 'https://zen-remote.com/legal/privacy' : 'https://zen-remote.com/en/legal/privacy'
+    assert.ok(cli.includes(policy))
+    for (const text of [cli, localesMod[lang]['settings.telemetry.hint']]) {
+      assert.match(text, /匿名|anonymous/i)
+      assert.match(text, /仅.*插件状态|only plugin status/i)
+      assert.match(text, /不含任何会话数据|no session data/i)
+      assert.match(text, /默认开启|on by default/i)
+      assert.match(text, /随时关闭|turn .*off anytime/i)
+      assert.doesNotMatch(text, /installHash|自建网关|self-hosted gateway/i)
+    }
   }
 
-  // 1. First-run CLI opt-in + interactive Caddy path -> cliSetupRuns=1 & path='caddy'
+  // 1. Default interactive Caddy path -> cliSetupRuns=1 & path='caddy'
   {
-    const dir = fs.mkdtempSync('/tmp/zrtel-caddy-')
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zrtel-caddy-'))
     const stateFile = path.join(dir, 'zen-remote-state.json')
     const rowConfig = { role: 'host' }
     const posted = []
@@ -1334,7 +1351,7 @@ test('P1 #8 & #9: CLI setup first-run opt-in increments cliSetupRuns=1, interact
           },
           inputSecret: async () => 'cf-tok',
           confirm: async (question) => {
-            if (/anonymous diagnostics/i.test(question)) return true // opt-in!
+            assert.doesNotMatch(question, /anonymous diagnostics/i)
             return false
           },
           close() {},
@@ -1345,8 +1362,8 @@ test('P1 #8 & #9: CLI setup first-run opt-in increments cliSetupRuns=1, interact
       await tc.flush({ forceHeartbeatCheck: true })
       const allEvents = posted.flatMap((b) => b.events)
       const hb = allEvents.find((e) => e.type === 'heartbeat')
-      assert.ok(hb, 'first-run opt-in must emit heartbeat')
-      assert.equal(hb.dailyCounters.cliSetupRuns, 1, 'first-run opt-in must increment cliSetupRuns=1')
+      assert.ok(hb, 'default setup must emit heartbeat')
+      assert.equal(hb.dailyCounters.cliSetupRuns, 1, 'default setup must increment cliSetupRuns=1')
       const steps = allEvents.filter((e) => e.type === 'setup_step')
       assert.ok(steps.length >= 2)
       for (const s of steps) {
@@ -1361,7 +1378,7 @@ test('P1 #8 & #9: CLI setup first-run opt-in increments cliSetupRuns=1, interact
 
   // 2. Peer --oauth-device setup emits path='official_oauth' (never self_hosted_invite)
   {
-    const dir = fs.mkdtempSync('/tmp/zrtel-oauth-')
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zrtel-oauth-'))
     const stateFile = path.join(dir, 'zen-remote-state.json')
     const rowConfig = { role: 'peer' }
     const posted = []
@@ -1539,7 +1556,7 @@ test('R2 P0 #2: persistent telemetryOptOut survives config-write failure on alre
   }
 })
 
-test('R2 P0 #8a: first-run setup --telemetry on and telemetry on print zh/en disclosure BEFORE ack & outbound send', async () => {
+test('CLI setup never displays a diagnostics notice or saves an implicit choice in zh/en, while telemetry on keeps its disclosure', async () => {
   const { client, clientRoutes, cliI18n, configWriter } = await loadTelemetry()
   const ipcServerMod = await import(libUrl('cli/ipc-server.js'))
   const mainMod = await import(libUrl('cli/main.js'))
@@ -1548,8 +1565,8 @@ test('R2 P0 #8a: first-run setup --telemetry on and telemetry on print zh/en dis
     const t = cliI18n.createTranslator(lang)
     const expectedDisclosure = t('setup.telemetry.disclosure')
 
-    for (const mode of ['setup-flag', 'telemetry-on']) {
-      const dir = fs.mkdtempSync('/tmp/zrtel-disc-')
+    for (const mode of ['setup-default', 'setup-flag', 'telemetry-on']) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zrtel-disc-'))
       const stateFile = path.join(dir, 'zen-remote-state.json')
       const rowConfig = { role: 'host' }
       const timeline = []
@@ -1589,9 +1606,8 @@ test('R2 P0 #8a: first-run setup --telemetry on and telemetry on print zh/en dis
           writeConfig: ({ set, unset }) => configWriter.writeCliConfig({ dshHome: dir, row: rowConfig, env: {}, set, unset }),
           clientHandler: (req, res) => {
             const u = String(req.url).split('?')[0]
-            if (u === clientRoutes.CLIENT_TELEMETRY_ACK_ROUTE) {
-              timeline.push('post_ack')
-            }
+            if (u === clientRoutes.CLIENT_TELEMETRY_PREVIEW_ROUTE) timeline.push('preview')
+            if (u === clientRoutes.CLIENT_TELEMETRY_ACK_ROUTE) timeline.push('post_ack')
             void handler(req, res)
           },
           adminHandler: (_req, res) => jsonResp(res, 200, { ok: true, gatewayReachable: true, gateway: { state: 'running', port: 3088, devices: [] }, config: { values: { port: 3088 }, sources: {} } }),
@@ -1617,9 +1633,10 @@ test('R2 P0 #8a: first-run setup --telemetry on and telemetry on print zh/en dis
 
       try {
         const stdoutChunks = []
-        const argv = mode === 'setup-flag'
-          ? ['setup', '--role', 'host', '--ingress', 'lan', '--telemetry', 'on', '--no-wait', '--yes', '--lang', lang]
-          : ['telemetry', 'on', '--lang', lang]
+        const argv = mode === 'telemetry-on'
+          ? ['telemetry', 'on', '--lang', lang]
+          : ['setup', '--role', 'host', '--ingress', 'lan', '--no-wait', '--yes', '--lang', lang,
+              ...(mode === 'setup-flag' ? ['--telemetry', 'on'] : [])]
         const code = await mainMod.runCli(argv, {
           dshHome: dir,
           isTty: false,
@@ -1633,13 +1650,20 @@ test('R2 P0 #8a: first-run setup --telemetry on and telemetry on print zh/en dis
         })
         assert.equal(code, 0, `${mode} (${lang}) failed: ${stdoutChunks.join('')}`)
         await tc.flush({ forceHeartbeatCheck: true })
-        assert.ok(stdoutChunks.join('').includes(expectedDisclosure), `${mode} (${lang}) must output disclosure`)
-        const discIdx = timeline.indexOf('disclosure_stdout')
+        assert.equal(tc.preview().effectiveEnabled, true)
+        assert.equal(tc.preview().prompted, mode === 'telemetry-on')
         const ackIdx = timeline.indexOf('post_ack')
         const fetchIdx = timeline.indexOf('outbound_fetch')
-        assert.ok(discIdx !== -1 && ackIdx !== -1 && fetchIdx !== -1, `incomplete timeline ${JSON.stringify(timeline)}`)
-        assert.ok(discIdx < ackIdx, `disclosure must precede post_ack: ${JSON.stringify(timeline)}`)
-        assert.ok(ackIdx < fetchIdx, `post_ack must precede outbound_fetch: ${JSON.stringify(timeline)}`)
+        assert.ok(fetchIdx >= 0)
+        if (mode === 'telemetry-on') {
+          const discIdx = timeline.indexOf('disclosure_stdout')
+          assert.ok(discIdx >= 0 && discIdx < ackIdx)
+        } else {
+          assert.doesNotMatch(stdoutChunks.join(''), /legal\/privacy|是否保持开启|keep anonymous diagnostics/i)
+          assert.ok(!timeline.includes('preview'))
+        }
+        if (mode === 'setup-default') assert.equal(ackIdx, -1)
+        else assert.ok(ackIdx >= 0 && ackIdx < fetchIdx)
         tc.stop()
       } finally {
         await ipcHandle.close()
@@ -1648,9 +1672,9 @@ test('R2 P0 #8a: first-run setup --telemetry on and telemetry on print zh/en dis
     }
   }
 
-  // setup --telemetry on when GET /telemetry-preview returns 500 still prints disclosure & calls ACK (exits 1 if ACK fails)
+  // Explicit setup flags do not depend on preview availability. An unsuccessful write still fails setup.
   for (const ackShouldFail of [false, true]) {
-    const dir = fs.mkdtempSync('/tmp/zrtel-on500-')
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zrtel-on500-'))
     const stateFile = path.join(dir, 'zen-remote-state.json')
     const rowConfig = { role: 'host' }
     const timeline = []
@@ -1732,7 +1756,7 @@ test('R2 P0 #8a: first-run setup --telemetry on and telemetry on print zh/en dis
         },
       )
       assert.equal(code, ackShouldFail ? 1 : 0)
-      assert.deepEqual(timeline, ['disclosure_stdout', 'post_ack'])
+      assert.deepEqual(timeline, ['post_ack'])
       tc.stop()
     } finally {
       await ipcHandle.close()
@@ -1748,7 +1772,7 @@ test('R2 P0 #8b: setup --telemetry off works when preview returns 500 and persis
 
   // (a) Preview returns 500 -> setup --telemetry off still sends ACK; succeeds when ACK=200, exits 1 when ACK=500
   for (const ackShouldFail of [false, true]) {
-    const dir = fs.mkdtempSync('/tmp/zrtel-prev500-')
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zrtel-prev500-'))
     const stateFile = path.join(dir, 'zen-remote-state.json')
     stateStore.markTelemetryPrompted(stateFile, true)
     const rowConfig = { role: 'host' }
@@ -1835,7 +1859,7 @@ test('R2 P0 #8b: setup --telemetry off works when preview returns 500 and persis
 
   // (b) setup --role peer --telemetry off where role switch times out STILL persisted enabled=false BEFORE role switch
   {
-    const dir = fs.mkdtempSync('/tmp/zrtel-rolesw-')
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zrtel-rolesw-'))
     const stateFile = path.join(dir, 'zen-remote-state.json')
     const rowConfig = { role: 'host' }
     const order = []
@@ -1895,7 +1919,7 @@ test('R2 P1 #8c: interactive host setup emits role_picked immediately before ing
   const ipcServerMod = await import(libUrl('cli/ipc-server.js'))
   const mainMod = await import(libUrl('cli/main.js'))
 
-  const dir = fs.mkdtempSync('/tmp/zrtel-8c-')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zrtel-8c-'))
   const stateFile = path.join(dir, 'zen-remote-state.json')
   const rowConfig = { role: 'host' }
   const posted = []
@@ -1990,7 +2014,7 @@ test('R2 P1 #8c: interactive host setup emits role_picked immediately before ing
         selectMulti: async () => ({ indices: [0], customNames: [] }),
         inputText: async (question) => (/domain/i.test(question) ? 'tea.example.com' : ''),
         inputSecret: async () => 'cf-tok',
-        confirm: async (question) => (/anonymous diagnostics/i.test(question) ? true : false),
+        confirm: async () => false,
         close() {},
       },
     })
@@ -2017,7 +2041,7 @@ test('R2 P1 #8c: interactive host setup emits role_picked immediately before ing
 
   // Also verify interactive peer setup emits role_picked(official_oauth) BEFORE pairing network call
   {
-    const dir = fs.mkdtempSync('/tmp/zrtel-8cp-')
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zrtel-8cp-'))
     const stateFile = path.join(dir, 'zen-remote-state.json')
     const rowConfig = { role: 'peer' }
     const ipcLog = []
@@ -2095,7 +2119,7 @@ test('R2 P1 #8c: interactive host setup emits role_picked immediately before ing
           },
           selectMulti: async () => ({ indices: [0], customNames: [] }),
           inputText: async () => '',
-          confirm: async (question) => (/anonymous diagnostics/i.test(question) ? true : false),
+          confirm: async () => false,
           close() {},
         },
       })
@@ -2118,7 +2142,7 @@ test('R2 P1 #8c: interactive host setup emits role_picked immediately before ing
 
   // Also verify client setup emits role_picked(desktop_pair) BEFORE client/claim network call
   {
-    const dir = fs.mkdtempSync('/tmp/zrtel-8cc-')
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zrtel-8cc-'))
     const stateFile = path.join(dir, 'zen-remote-state.json')
     const rowConfig = { role: 'client' }
     const ipcLog = []
@@ -2357,7 +2381,7 @@ test('R2 P1 #12 & counter coalescing: rapid increments coalesce to 1 write, stop
   // Host receiver UPLOAD_ROUTE upload must NOT increment remoteUploads
   const indexMod = await import(libUrl('index.js'))
   const { clientRoutes } = await loadTelemetry()
-  const hostDir = fs.mkdtempSync('/tmp/zrtel-up-')
+  const hostDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zrtel-up-'))
   const workspaceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-tele-ws-'))
   const prevHome = process.env.DSH_HOME
   const disposers = []
@@ -2444,12 +2468,12 @@ test('R2 P1 #12 & counter coalescing: rapid increments coalesce to 1 write, stop
   }
 })
 
-test('R3 P0 #2: zh/en fresh install telemetry off & setup --telemetry off keep prompted=false, then telemetry on & setup --telemetry on print disclosure BEFORE ack & outbound send', async () => {
+test('CLI setup preserves opt-out until explicitly re-enabled in zh/en', async () => {
   const { client, clientRoutes, stateStore, cliI18n, configWriter } = await loadTelemetry()
   const ipcServerMod = await import(libUrl('cli/ipc-server.js'))
   const mainMod = await import(libUrl('cli/main.js'))
 
-  // Direct ack({ enabled: true }) without disclosed=true on an unprompted install keeps prompted=false and sends 0 outbound
+  // A direct enable leaves notice history intact and allows transmission.
   {
     const { dir, stateFile } = makeTempState('zr-tele-nodisc-')
     try {
@@ -2470,7 +2494,7 @@ test('R3 P0 #2: zh/en fresh install telemetry off & setup --telemetry off keep p
       assert.equal(res.prompted, false)
       assert.equal(stateStore.readTelemetryState(stateFile).telemetryPrompted, false)
       await tc.flush({ forceHeartbeatCheck: true })
-      assert.equal(outbound, 0, 'ack({ enabled: true }) without disclosed must not transmit on unprompted install')
+      assert.equal(outbound, 1, 'prompt history must not pause an enabled client')
       tc.stop()
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
@@ -2482,7 +2506,7 @@ test('R3 P0 #2: zh/en fresh install telemetry off & setup --telemetry off keep p
     const expectedDisclosure = t('setup.telemetry.disclosure')
 
     for (const sequence of ['off-then-telemetry-on', 'off-then-setup-on', 'setup-off-then-setup-on']) {
-      const dir = fs.mkdtempSync('/tmp/zrtel-r3-p02-')
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zrtel-r3-p02-'))
       const stateFile = path.join(dir, 'zen-remote-state.json')
       const rowConfig = { role: 'host' }
       const timeline = []
@@ -2581,7 +2605,34 @@ test('R3 P0 #2: zh/en fresh install telemetry off & setup --telemetry off keep p
         assert.equal(statusCode, 0)
         assert.equal(statusOut.join('').includes(t('status.telemetry.disabled')), true)
 
-        // Step 2: Re-enable via telemetry on / setup --telemetry on -> MUST print disclosure BEFORE ACK & BEFORE outbound fetch
+        if (sequence === 'setup-off-then-setup-on') {
+          timeline.length = 0
+          const output = []
+          const code = await mainMod.runCli(['setup', '--lang', lang, '--no-wait'], {
+            dshHome: dir,
+            isTty: true,
+            stdout: { isTTY: true, write: (s) => output.push(s) },
+            packageVersion: '3.0.2',
+            prompter: {
+              selectOne: async () => 0,
+              selectMulti: async () => ({ indices: [0], customNames: [] }),
+              inputText: async () => '',
+              confirm: async (question) => {
+                assert.doesNotMatch(question, /匿名诊断|anonymous diagnostics/i)
+                return false
+              },
+              close() {},
+            },
+          })
+          assert.equal(code, 0)
+          await tc.flush({ forceHeartbeatCheck: true })
+          assert.doesNotMatch(output.join(''), /匿名诊断|anonymous diagnostics|legal\/privacy/i)
+          assert.deepEqual(timeline, [], 'ordinary setup must not write preferences or send diagnostics after opt-out')
+          assert.equal(stateStore.readTelemetryState(stateFile).telemetryOptOut, true)
+          assert.equal(tc.preview().effectiveEnabled, false)
+        }
+
+        // An explicit on flag can re-enable diagnostics without accepting a notice.
         timeline.length = 0
         const onOut = []
         const onArgv = sequence === 'off-then-telemetry-on'
@@ -2601,14 +2652,14 @@ test('R3 P0 #2: zh/en fresh install telemetry off & setup --telemetry off keep p
         assert.equal(onCode, 0, `${sequence} (${lang}) on failed: ${onOut.join('')}`)
         await tc.flush({ forceHeartbeatCheck: true })
 
-        assert.ok(onOut.join('').includes(expectedDisclosure), `${sequence} (${lang}) must display disclosure`)
+        const standalone = sequence === 'off-then-telemetry-on'
         const discIdx = timeline.indexOf('disclosure_stdout')
         const ackIdx = timeline.indexOf('post_ack')
         const fetchIdx = timeline.indexOf('outbound_fetch')
-        assert.ok(discIdx !== -1 && ackIdx !== -1 && fetchIdx !== -1, `${sequence} (${lang}) incomplete timeline: ${JSON.stringify(timeline)}`)
-        assert.ok(discIdx < ackIdx, `${sequence} (${lang}) disclosure must precede post_ack: ${JSON.stringify(timeline)}`)
-        assert.ok(ackIdx < fetchIdx, `${sequence} (${lang}) post_ack must precede outbound_fetch: ${JSON.stringify(timeline)}`)
-        assert.equal(stateStore.readTelemetryState(stateFile).telemetryPrompted, true)
+        if (standalone) assert.ok(discIdx >= 0 && discIdx < ackIdx)
+        else assert.equal(discIdx, -1)
+        assert.ok(ackIdx >= 0 && ackIdx < fetchIdx)
+        assert.equal(stateStore.readTelemetryState(stateFile).telemetryPrompted, standalone)
         assert.equal(stateStore.readTelemetryState(stateFile).telemetryOptOut, false)
         assert.equal(tc.preview().optedOut, false)
         assert.equal(tc.preview().effectiveEnabled, true)
@@ -2620,126 +2671,13 @@ test('R3 P0 #2: zh/en fresh install telemetry off & setup --telemetry off keep p
       }
     }
 
-    // Also verify setup --telemetry off -> interactive setup (without --telemetry flag) prints disclosure BEFORE ACK & outbound send
-    {
-      const dir = fs.mkdtempSync('/tmp/zrtel-r3-inter-')
-      const stateFile = path.join(dir, 'zen-remote-state.json')
-      const rowConfig = { role: 'host' }
-      const timeline = []
-      let postedCount = 0
-      const tc = client.createTelemetryClient({
-        stateFile,
-        env: {},
-        officialOrigin: 'https://pairing.example.com',
-        getEnabled: () => configWriter.writeCliConfig({ dshHome: dir, row: rowConfig, env: {} }).values.telemetryEnabled,
-        setEnabled: (enabled) => configWriter.writeCliConfig({ dshHome: dir, row: rowConfig, env: {}, set: { telemetryEnabled: enabled } }).ok,
-        getSnapshot: () => sampleSnapshot({ role: 'host', gatewayKind: 'none', ingressMode: 'off' }),
-        fetchImpl: async () => {
-          postedCount += 1
-          timeline.push('outbound_fetch')
-          return new Response('{}', { status: 202 })
-        },
-        initialHeartbeatDelayMs: 5_000,
-      })
-      tc.start()
-      const handler = clientRoutes.createClientHandler({
-        admit: () => ({ peer: {} }),
-        getRowConfig: () => rowConfig,
-        remoteStatusOnly: true,
-        telemetry: tc,
-      })
-      const jsonResp = (res, status, body) => {
-        const buf = Buffer.from(JSON.stringify(body))
-        res.writeHead(status, { 'content-type': 'application/json', 'content-length': String(buf.length) })
-        res.end(buf)
-      }
-      const ipcHandle = await ipcServerMod.createCliIpcServer({
-        dshHome: dir,
-        delegate: {
-          role: () => 'host',
-          serverName: () => 'r3-inter-box',
-          profileName: () => undefined,
-          pluginVersion: () => '3.0.2',
-          writeConfig: ({ set, unset }) => configWriter.writeCliConfig({ dshHome: dir, row: rowConfig, env: {}, set, unset }),
-          clientHandler: (req, res) => {
-            const u = String(req.url).split('?')[0]
-            if (u === clientRoutes.CLIENT_TELEMETRY_ACK_ROUTE) timeline.push('post_ack')
-            void handler(req, res)
-          },
-          adminHandler: (_req, res) => jsonResp(res, 200, { ok: true, gatewayReachable: true, gateway: { state: 'running', port: 3088, devices: [] }, config: { values: { port: 3088 }, sources: {} } }),
-          wizardHandler: async (req, res) => {
-            const u = String(req.url).split('?')[0]
-            for await (const _c of req) {}
-            if (u === '/_dsh/zen-remote/admin/wizard/status') {
-              jsonResp(res, 200, { ok: true, mode: 'lan', domain: '', httpsPort: 443, publicUrl: 'http://127.0.0.1:3088', gatewayActualPort: 3088, lanAddress: '127.0.0.1' })
-              return
-            }
-            if (u === '/_dsh/zen-remote/admin/wizard/verify') {
-              if (req.method === 'POST') {
-                jsonResp(res, 200, { ok: true, pairingCode: 'ABCD1234', publicUrl: 'http://127.0.0.1:3088', expiresAt: Date.now() + 60_000 })
-                return
-              }
-              jsonResp(res, 200, { result: 'pass', deviceId: 'dev1', at: Date.now() })
-              return
-            }
-            jsonResp(res, 200, { ok: true })
-          },
-        },
-      })
-      try {
-        const offCode = await mainMod.runCli(
-          ['setup', '--role', 'host', '--ingress', 'lan', '--telemetry', 'off', '--no-wait', '--yes', '--lang', lang],
-          { dshHome: dir, isTty: false, stdout: { write: () => {} }, packageVersion: '3.0.2' },
-        )
-        assert.equal(offCode, 0)
-        assert.equal(stateStore.readTelemetryState(stateFile).telemetryPrompted, false)
-
-        timeline.length = 0
-        const out = []
-        const interactiveCode = await mainMod.runCli(['setup', '--lang', lang, '--no-wait'], {
-          dshHome: dir,
-          isTty: true,
-          stdout: {
-            isTTY: true,
-            write: (s) => {
-              out.push(s)
-              if (s.includes(expectedDisclosure)) timeline.push('disclosure_stdout')
-            },
-          },
-          packageVersion: '3.0.2',
-          prompter: {
-            selectOne: async () => 0,
-            selectMulti: async () => ({ indices: [0], customNames: [] }),
-            inputText: async () => '',
-            confirm: async (question) => {
-              if (question === t('setup.telemetry.prompt')) return true
-              return false
-            },
-            close() {},
-          },
-        })
-        assert.equal(interactiveCode, 0)
-        await tc.flush({ forceHeartbeatCheck: true })
-        const discIdx = timeline.indexOf('disclosure_stdout')
-        const ackIdx = timeline.indexOf('post_ack')
-        const fetchIdx = timeline.indexOf('outbound_fetch')
-        assert.ok(discIdx !== -1 && ackIdx !== -1 && fetchIdx !== -1, `interactive (${lang}) incomplete timeline: ${JSON.stringify(timeline)}`)
-        assert.ok(discIdx < ackIdx && ackIdx < fetchIdx)
-        assert.equal(stateStore.readTelemetryState(stateFile).telemetryPrompted, true)
-        assert.ok(postedCount >= 1)
-        tc.stop()
-      } finally {
-        await ipcHandle.close()
-        fs.rmSync(dir, { recursive: true, force: true })
-      }
-    }
   }
 })
 
 test('R3 P0 #1: real host-wired opt-out survives row revision conflict across restart and re-enables cleanly', async () => {
   const { clientRoutes, stateStore } = await loadTelemetry()
   const indexMod = await import(libUrl('index.js'))
-  const hostDir = fs.mkdtempSync('/tmp/zrtel-r3-host-')
+  const hostDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zrtel-r3-host-'))
   const stateFile = path.join(hostDir, 'zen-remote-state.json')
   const savedFetch = globalThis.fetch
   const outboundCalls = []

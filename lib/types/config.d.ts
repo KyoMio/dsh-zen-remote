@@ -125,8 +125,7 @@ export interface ZenRemoteConfig {
     /** Authorize paired remote clients to inspect and select this host's remote
      * execution environments (`environmentOption/*`). Default: false. */
     allowRemoteEnvironments: boolean;
-    /** Opt-out anonymous diagnostics & usage telemetry (default true; gated on
-     * first-run disclosure and hard-disabled by ZR_TELEMETRY=0 / DO_NOT_TRACK=1). */
+    /** Anonymous diagnostics default to on. ZR_TELEMETRY=0 and DO_NOT_TRACK=1 override this setting. */
     telemetryEnabled: boolean;
 }
 /** Defaults, one per field — exactly what layer 4 hands back. */

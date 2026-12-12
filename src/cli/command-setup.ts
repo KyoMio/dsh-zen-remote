@@ -59,7 +59,6 @@ import { WIZARD_STATUS_ROUTE, WIZARD_CADDY_STOP_ROUTE, WIZARD_TUNNEL_STOP_ROUTE 
 import {
   CLIENT_PEER_STATUS_ROUTE,
   CLIENT_STATUS_ROUTE,
-  CLIENT_TELEMETRY_PREVIEW_ROUTE,
   CLIENT_TELEMETRY_STEP_ROUTE,
 } from '../client-routes.js'
 import { isOfficialGatewayOrigin } from '../hosted-pwa/manager.js'
@@ -592,15 +591,14 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
   const { t } = ctx
   const waitSeconds = Math.max(0.05, ctx.args.options.wait)
 
-  let explicitTelemetryHandled = false
-  if (ctx.args.options.telemetry === 'off') {
-    const ack = await requestTelemetryAck(ipc, false, false)
+  const telemetry = ctx.args.options.telemetry
+  if (telemetry === 'off') {
+    const ack = await requestTelemetryAck(ipc, false)
     if (!ack.ok) {
       ctx.stdout.write(`${ack.envDisabledReason !== undefined ? t('status.telemetry.envDisabled', { reason: ack.envDisabledReason }) : t('setup.telemetry.ackFailed')}\n`)
       return 1
     }
     ctx.stdout.write(`${t('setup.telemetry.disabled')}\n`)
-    explicitTelemetryHandled = true
   }
 
   const target = await resolveTargetRole(ctx, up.ping)
@@ -651,47 +649,18 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
     rolePickedEmitted = true
     await emitCliStep('role_picked', 'ok', stepPath)
   }
-  const runTelemetryDisclosure = async (): Promise<boolean> => {
-    if (explicitTelemetryHandled) return true
-    const explicitFlag = ctx.args.options.telemetry
-    const telemetryPreview = await fetchBody(() => ipc.request('GET', CLIENT_TELEMETRY_PREVIEW_ROUTE))
-    if (telemetryPreview === null && explicitFlag === undefined) {
-      telemetryAvailable = false
-      return true
-    }
-    if (explicitFlag !== undefined || (telemetryPreview !== null && telemetryPreview.prompted === false && telemetryPreview.envDisabled !== true)) {
-      let keepTelemetry: boolean
-      let disclosed = false
-      if (explicitFlag === 'on') {
-        if (telemetryPreview === null || (telemetryPreview.prompted !== true && telemetryPreview.envDisabled !== true)) {
-          ctx.stdout.write(`${t('setup.telemetry.disclosure')}\n`)
-        }
-        disclosed = telemetryPreview?.envDisabled !== true
-        keepTelemetry = true
-      } else if (explicitFlag === 'off') {
-        keepTelemetry = false
-      } else {
-        ctx.stdout.write(`${t('setup.telemetry.disclosure')}\n`)
-        disclosed = true
-        const defaultKeep = telemetryPreview?.enabled !== false && telemetryPreview?.optedOut !== true
-        keepTelemetry = defaultKeep
-        if (ctx.interactive && ctx.prompter !== undefined) {
-          keepTelemetry = await ctx.prompter.confirm(t('setup.telemetry.prompt'), defaultKeep)
-        }
-      }
-      const ack = await requestTelemetryAck(ipc, keepTelemetry, disclosed)
+  const startSetupTelemetry = async (): Promise<boolean> => {
+    if (telemetry === 'off') return true
+    if (telemetry === 'on') {
+      const ack = await requestTelemetryAck(ipc, true)
       if (!ack.ok) {
         ctx.stdout.write(`${ack.envDisabledReason !== undefined ? t('status.telemetry.envDisabled', { reason: ack.envDisabledReason }) : t('setup.telemetry.ackFailed')}\n`)
         return false
       }
-      if (explicitFlag !== undefined || (ctx.interactive && ctx.prompter !== undefined)) {
-        ctx.stdout.write(`${t(keepTelemetry ? 'setup.telemetry.kept' : 'setup.telemetry.disabled')}\n`)
-      }
+      ctx.stdout.write(`${t('setup.telemetry.kept')}\n`)
     }
-    telemetryAvailable = true
-    try {
-      await ipc.request('POST', CLIENT_TELEMETRY_STEP_ROUTE, { kind: 'counter', counter: 'cliSetupRuns' })
-    } catch {}
+    const counter = await fetchBody(() => ipc.request('POST', CLIENT_TELEMETRY_STEP_ROUTE, { kind: 'counter', counter: 'cliSetupRuns' }))
+    telemetryAvailable = counter?.ok === true
     return true
   }
 
@@ -709,7 +678,7 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
         return 1
       }
     }
-    if (!(await runTelemetryDisclosure())) return 1
+    if (!(await startSetupTelemetry())) return 1
     const hostOutcome = await runHostBranch(ctx, ipc, emitRolePicked)
     await emitCliStep('setup_completed', hostOutcome.exitCode === 0 ? 'ok' : 'fail', hostOutcome.path)
     return hostOutcome.exitCode
@@ -733,7 +702,7 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
         return 1
       }
     }
-    if (!(await runTelemetryDisclosure())) return 1
+    if (!(await startSetupTelemetry())) return 1
     const peerOutcome = await runPeerBranch(ctx, ipc, emitRolePicked)
     await emitCliStep('setup_completed', peerOutcome.exitCode === 0 ? 'ok' : 'fail', peerOutcome.path)
     return peerOutcome.exitCode
@@ -759,7 +728,7 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
       return 1
     }
   }
-  if (!(await runTelemetryDisclosure())) return 1
+  if (!(await startSetupTelemetry())) return 1
   const clientOutcome = await runClientBranch(ctx, ipc, emitRolePicked)
   await emitCliStep('setup_completed', clientOutcome.exitCode === 0 ? 'ok' : 'fail', clientOutcome.path)
   return clientOutcome.exitCode

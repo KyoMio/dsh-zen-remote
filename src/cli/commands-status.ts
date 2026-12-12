@@ -419,9 +419,6 @@ function renderTelemetryStatusLine(t: CliTranslator, telemetry: ServerRow): stri
   if (telemetry.enabled === false || telemetry.effectiveEnabled === false || telemetry.optedOut === true) {
     return t('status.telemetry.label', { state: t('status.telemetry.disabled') })
   }
-  if (telemetry.prompted !== true) {
-    return t('status.telemetry.label', { state: t('status.telemetry.unprompted') })
-  }
   return t('status.telemetry.label', { state: t('status.telemetry.enabled') })
 }
 

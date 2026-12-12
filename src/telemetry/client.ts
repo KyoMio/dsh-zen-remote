@@ -283,7 +283,9 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     const { prompted, persistedOptOut } = readPersistedFlags()
     const optedOut = persistedOptOut || optOutLatch
     const enabled = configEnabled && !optedOut
-    const canTransmit = enabled && !envDisabled && endpoint !== null && prompted
+    // Prompt history controls the CLI reminder only. An explicit opt-out wins
+    // whether it came from the plugin row, the state file or this process.
+    const canTransmit = enabled && !envDisabled && endpoint !== null
     return {
       enabled,
       configEnabled,
@@ -313,9 +315,7 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
   }
 
   function persistDirtyCounters(): void {
-    if (!countersDirty || optOutLatch) return
-    const state = resolveEffectiveState()
-    if (!state.enabled || state.envDisabled || state.persistedOptOut || !state.prompted) return
+    if (!countersDirty || !resolveEffectiveState().canTransmit) return
     try {
       writeTelemetryProgress(options.stateFile, { dailyCounters: { ...dailyCounters } })
       countersDirty = false
@@ -731,8 +731,7 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
 
   function incrementCounter(key: keyof TelemetryDailyCounters, delta = 1): void {
     try {
-      const state = resolveEffectiveState()
-      if (!state.enabled || state.envDisabled || state.persistedOptOut || optOutLatch || !state.prompted) return
+      if (!resolveEffectiveState().canTransmit) return
       rollDayIfNeeded()
       const step = Number.isFinite(delta) ? Math.max(0, Math.trunc(delta)) : 0
       if (step === 0) return
@@ -749,8 +748,7 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
 
   function observeGatewayDevices(devices: readonly TelemetryGatewayDevice[]): void {
     try {
-      const state = resolveEffectiveState()
-      if (!state.enabled || state.envDisabled || state.persistedOptOut || optOutLatch || !state.prompted) return
+      if (!resolveEffectiveState().canTransmit) return
       rollDayIfNeeded()
       let mobile = false
       let desktop = false
@@ -790,7 +788,7 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     } catch {
       existingSalt = undefined
     }
-    const effectiveEnabled = state.enabled && !state.envDisabled && state.endpoint !== null
+    const effectiveEnabled = state.canTransmit
     const installHashPreview = effectiveEnabled && existingSalt !== undefined
       ? computeInstallHash(existingSalt, new Date(clock.now()))
       : undefined
