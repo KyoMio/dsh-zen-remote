@@ -1670,3 +1670,75 @@ test('0.3.0-alpha.1 rewind/rewind in pool mode: nudges summarySync and emits api
   })
   assert.equal(relayA.invokes.filter((i) => i.namespace === 'session' && i.method === 'list').length, listCallsBefore + 1)
 })
+
+test('0.3.0-alpha.1 rewind/rewind in pool mode: summarySync retries rejected session/list with bounded backoff', async (t) => {
+  const clock = fakeClock()
+  const relayA = createMultiRelay(SID_A)
+  relayA.invokeValues['session/list'] = {
+    items: [{ sessionId: 'src-no-ws', updatedAt: 10, running: false }],
+    hasMore: false,
+  }
+  relayA.invokeValues['rewind/rewind'] = { newSessionId: 'child-timeout-ok', sourceArchived: true }
+  const baseInvoke = relayA.invoke.bind(relayA)
+  let failRewindList = false
+  relayA.invoke = function (namespace, method, args, signal) {
+    if (namespace === 'session' && method === 'list' && failRewindList) {
+      failRewindList = false
+      relayA.invokes.push({ namespace, method, args, signal })
+      return Promise.reject(new RelayError('timeout', 'timed out'))
+    }
+    return baseInvoke(namespace, method, args, signal)
+  }
+  const pool = createFakePool([makeEntry(SID_A, 'NodeA', relayA)])
+  const evLocalGate = createGate(undefined)
+  const gateway = new FakeTypertGateway({
+    rpc: { 'session/list': { ok: true, value: { items: [], hasMore: false } } },
+  })
+  gateway.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+    gateway.streamCalls.push({ endpoint, payload, uplink, peer, signal: legSignal, control })
+    return evLocalGate.iterable
+  }
+  const { handle } = installPool(gateway, pool, { clock })
+  t.after(() => handle.uninstall())
+
+  const evAc = new AbortController()
+  const evIter = (await gateway.wireTap('$events', { args: {} }, undefined, undefined, evAc.signal, { signal: evAc.signal }))[Symbol.asyncIterator]()
+  t.after(async () => {
+    evAc.abort()
+    await evIter.return?.()
+  })
+
+  evLocalGate.push({ type: 'ready' })
+  await readUntil(evIter, (f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VA('src-no-ws'))
+  await settle()
+
+  failRewindList = true
+  relayA.invokeValues['session/list'] = {
+    items: [
+      { sessionId: 'src-no-ws', updatedAt: 10, running: false },
+      { sessionId: 'child-timeout-ok', origin: 'rewind', updatedAt: 100, running: false },
+    ],
+    hasMore: false,
+  }
+  const listCallsBefore = relayA.invokes.filter((i) => i.namespace === 'session' && i.method === 'list').length
+  const rewindRes = await gateway.rpcBridge(
+    'rewind/rewind',
+    { args: { request: { sessionId: VA('src-no-ws'), retractedUserMessageId: 'msg-1' } } },
+    undefined,
+    gateway.operatorPeer(),
+  )
+  assert.equal(rewindRes.ok, true)
+  await settle()
+  assert.equal(relayA.invokes.filter((i) => i.namespace === 'session' && i.method === 'list').length, listCallsBefore + 1)
+  assert.ok(clock.pending >= 1)
+
+  clock.advance(2_000)
+  const added = await readUntil(evIter, (f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VA('child-timeout-ok'))
+  const addedFrame = added.find((f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VA('child-timeout-ok'))
+  assert.deepEqual(addedFrame, {
+    type: 'emit',
+    event: 'api-session/added',
+    args: [{ sessionId: VA('child-timeout-ok'), origin: 'rewind', updatedAt: 100, running: false }],
+  })
+  assert.equal(relayA.invokes.filter((i) => i.namespace === 'session' && i.method === 'list').length, listCallsBefore + 2)
+})

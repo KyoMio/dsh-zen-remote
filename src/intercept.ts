@@ -1959,9 +1959,24 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
       },
       (error: unknown) => {
         summarySyncInFlight = false
-        midFlightBatches = []
+        const round = askingNow
         askingNow = []
+        const queued = midFlightBatches
+        midFlightBatches = []
         recordFailure('session/list', error instanceof RelayError ? error.code : 'internal')
+        if (!alive || relay.state !== 'online') return
+        for (const id of round) {
+          if (announced.has(id)) {
+            retryAt.delete(id)
+            continue
+          }
+          const attempts = askAttempts.get(id) ?? 0
+          if (attempts >= MAX_ASK_ATTEMPTS) askedForGood.add(id)
+          else retryAt.set(id, clock.now() + (attempts <= 1 ? ASK_RETRY_FIRST_MS : ASK_RETRY_SECOND_MS))
+        }
+        scheduleRetry()
+        const nextQueued = queued.filter((id) => !announced.has(id) && !askedForGood.has(id) && !retryAt.has(id))
+        if (nextQueued.length > 0) runSummarySync(nextQueued)
       },
     )
   }
@@ -3169,6 +3184,21 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       for (const result of results) {
         if (result.error !== undefined) {
           recordFailure('session/list', result.error instanceof RelayError ? result.error.code : 'internal')
+          if (
+            !result.round.slot.removed &&
+            slots.get(result.round.slot.serverId) === result.round.slot &&
+            result.round.slot.client.state === 'online'
+          ) {
+            for (const id of result.round.ids) {
+              if (announced.has(id)) {
+                retryAt.delete(id)
+                continue
+              }
+              const attempts = askAttempts.get(id) ?? 0
+              if (attempts >= MAX_ASK_ATTEMPTS) askedForGood.add(id)
+              else retryAt.set(id, clock.now() + (attempts <= 1 ? ASK_RETRY_FIRST_MS : ASK_RETRY_SECOND_MS))
+            }
+          }
           continue
         }
         if (result.round.slot.removed || slots.get(result.round.slot.serverId) !== result.round.slot) continue
@@ -3205,7 +3235,8 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       scheduleRetry()
       const queued = midFlightBatches
       midFlightBatches = []
-      if (queued.length > 0) runSummarySync(queued)
+      const nextQueued = queued.filter((id) => !askedForGood.has(id) && !retryAt.has(id))
+      if (nextQueued.length > 0) runSummarySync(nextQueued)
     })
   }
   const handleForwardedBatch = (ids: readonly string[]): void => {
