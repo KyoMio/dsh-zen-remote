@@ -311,8 +311,7 @@ test('alpha.4 cleanup: dead textarea rules removed; RecoveryCard, SessionPanelTo
   assert.ok(envBtnMatch, 'MISC_CSS phone: combined [data-environment]/[data-exec-host] button rule is missing')
   assert.match(envBtnMatch[1], /max-width:\s*min\(220px,\s*100%\)\s*!important;/)
 
-  // 0.3.0-alpha.1: Hero [data-exec-host], tablet .md-table-wide horizontal scroll,
-  // and compat.css.ts sparing DeviceSection's <li class="..._row"> grid rows.
+  // 0.3.0-alpha.1: Hero [data-exec-host] and tablet .md-table-wide horizontal scroll.
   assert.match(phoneMiscBlock, /\[data-phase="hero"\] \[data-exec-host\] button\[data-selected\]/)
   const tabletWideTable = ruleBody(tabletMiscBlock, '[data-phase] .md-table-wide table', 'MISC_CSS tablet wide table')
   assert.match(tabletWideTable, /width:\s*max-content\s*!important;/)
@@ -322,8 +321,22 @@ test('alpha.4 cleanup: dead textarea rules removed; RecoveryCard, SessionPanelTo
   assert.match(tabletWideCells, /min-width:\s*100px\s*!important;/)
   assert.doesNotMatch(phoneMiscBlock, /\.md-table-wide/)
   assert.doesNotMatch(MISC_CSS.slice(desktopStart), /\.md-table-wide/)
+})
 
-  const compatRowRule = ruleBody(COMPAT_CSS, '[aria-modal="true"] [class$="_section"] :not(li)[class$="_row"]', 'COMPAT_CSS settings row')
-  assert.match(compatRowRule, /flex-direction:\s*column\s*!important;/)
-  assert.doesNotMatch(COMPAT_CSS, /\[aria-modal="true"\]\s+\[class\$="_section"\]\s+\[class\$="_row"\]/)
+test('settings wrap the label without stretching switches, action buttons or device grids', () => {
+  // RC.1 puts the 36px switch directly in the last slot. Its thumb only travels 16px.
+  assert.doesNotMatch(COMPAT_CSS, /\[class\$="_row"\]\s*>\s*:last-child[^{]*\{[^}]*\swidth:\s*100%/)
+  const settings = '[data-shortcut-modal="settings"]'
+  const row = `${settings} [class$="_section"] :not(li)[class$="_row"]`
+  const body = ruleBody(COMPAT_CSS, row, 'settings row')
+  assert.match(body, /flex-wrap:\s*wrap/)
+  assert.doesNotMatch(body, /flex-direction:\s*column|align-items:\s*stretch/)
+  assert.doesNotMatch(COMPAT_CSS, /\[class\$="_section"\]\s+\[class\$="_row"\]/)
+
+  const themes = ruleBody(LAYOUT_CSS, `${settings} [class$="_cubeRow"]`, 'settings appearance')
+  assert.match(themes, /grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\)/)
+  // The selected tab appends a second CSS module class after _navCell.
+  assert.match(COMPAT_CSS, /\[class\*="_navCell "\][^{]*\{[^}]*min-width:\s*0/)
+  const header = ruleBody(COMPAT_CSS, `${settings} > [class$="_header"]`, 'settings toolbar')
+  assert.match(header, /justify-content:\s*flex-end/)
 })
