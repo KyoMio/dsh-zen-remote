@@ -403,7 +403,7 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 | `autoShareNewSessions` | 关 | 新建会话是否自动开启远程共享 |
 | `hideInactiveRemoteWorkspaces` | 开 | 在侧栏与手机工作区筛选抽屉中隐藏没有活跃共享会话的远程工作区分组（新建会话选择工作区时仍显示全部） |
 | `hostedAutoApproveSameAccount` | 开 | `peer` 模式下网关手机扫码 / 预授权链接直登时默认免桌面端二次确认，关掉则需在桌面端点击允许 |
-| `allowRemoteEnvironments` | 关 | 允许已配对桌面端查看并切换本机配置的远程执行环境（需 DSH `0.2.3-alpha.4+`） |
+| `allowRemoteEnvironments` | 关 | 允许已配对桌面端查看并切换本机配置的远程执行环境。仅当 DSH `0.2.3-alpha.4+` 已启用远程执行环境服务时显示此开关。隐藏期间保留原设置。 |
 | `telemetryEnabled` | 开 | 匿名使用统计与诊断上报开关（首 run 告知确认后生效；`ZR_TELEMETRY=0` / `DO_NOT_TRACK=1` 强制硬关闭） |
 | `pluginBridgeConsent` | `{}` | 插件桥整机数据授权表（插件名 → 布尔值） |
 | `serverUrl` / `deviceToken` | 空 | 旧版单服务端客户端字段，首次启动时自动迁入 `~/.dsh/zen-remote-state.json` |

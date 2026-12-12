@@ -35,14 +35,13 @@ import {
   clientStatusLineOf,
   deriveClientStatusView,
   derivePeerStatusView,
-  deriveRemoteEnvironmentsSupport,
   deriveSettingsView,
   localOpsAllowed,
   normalizePairingCode,
   resolveHostedPwaPresentation,
-  resolveRemoteEnvironmentsPresentation,
   shouldReloadAfterClientActivation,
   shouldShowPeerVersionPrompt,
+  shouldShowRemoteEnvironments,
   isRttCapDemotion,
   type PeerStatusDeviceView,
   type PeerStatusView,
@@ -430,7 +429,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const clientView = clientLoad.state === 'ready' || clientLoad.state === 'stale' ? clientLoad.view : undefined
   const adminBody = (load.state === 'ready' || load.state === 'stale') ? load.body : undefined
   const hostedGateway = adminBody?.gateway?.hosted
-  const remoteEnvsSupport = deriveRemoteEnvironmentsSupport(adminBody)
+  const showRemoteEnvironments = load.state === 'ready' && shouldShowRemoteEnvironments(load.body)
   const serverRows: readonly ClientServerView[] = clientView?.servers ?? []
   // #56: the 立即重连 entries key off the REAL offline state, never the
   // presence of a scheduled retry — the ladder can legitimately sit
@@ -884,8 +883,11 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     .map(([field]) => field)
     .join(',')
   useEffect(() => {
-    config.setLockedFields(lockedKey === '' ? [] : lockedKey.split(','))
-  }, [lockedKey, config])
+    const locked = lockedKey === '' ? [] : lockedKey.split(',')
+    // A draft from before the service was disabled must not ride along with another edit.
+    if (!showRemoteEnvironments) locked.push('allowRemoteEnvironments')
+    config.setLockedFields(locked)
+  }, [lockedKey, showRemoteEnvironments, config])
   useEffect(() => {
     config.setRowInvalidFields(rowInvalidKey === '' ? [] : rowInvalidKey.split(','))
   }, [rowInvalidKey, config])
@@ -1205,20 +1207,14 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     label: string,
     hint: string,
     parentDisabled = false,
-    options?: { badges?: readonly string[]; disableEnableOnly?: boolean },
+    badge?: string,
   ) => {
-    const enabled = state.text === 'true'
-    const disableEnableOnly = options?.disableEnableOnly === true
-    const lockFromEnableOnly = disableEnableOnly && !enabled
-    const rowDisabled = parentDisabled || lockFromEnableOnly
-    const controlDisabled = formDisabled || state.locked || rowDisabled
+    const controlDisabled = formDisabled || state.locked || parentDisabled
     return (
-      <div className="zr-settings-field" key={field} data-disabled={rowDisabled ? 'true' : undefined}>
+      <div className="zr-settings-field" key={field} data-disabled={parentDisabled ? 'true' : undefined}>
         <div className="zr-settings-head">
           <span className="zr-settings-head-title">{label}</span>
-          {options?.badges?.map((badge) => (
-            <span className="zr-settings-badge" key={badge}>{badge}</span>
-          ))}
+          {badge && <span className="zr-settings-badge">{badge}</span>}
           {state.overridden && <span className="zr-settings-badge">{t('settings.overridden')}</span>}
           {state.overridden && (
             <button type="button" className="zr-settings-reset" disabled={controlDisabled} onClick={() => { config.resetField(field) }}>{t('settings.reset')}</button>
@@ -1227,10 +1223,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
             disabled={controlDisabled}
             checked={!parentDisabled && state.text === 'true'}
             label={label}
-            onChange={(checked) => {
-              if (checked && disableEnableOnly) return
-              config.stage(field, checked ? 'true' : 'false')
-            }}
+            onChange={(checked) => { config.stage(field, checked ? 'true' : 'false') }}
           />
         </div>
         <p className="zr-settings-hint">{hint}</p>
@@ -1425,23 +1418,12 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
               <h3 className="zr-settings-card-title">{t('settings.shareTitle')}</h3>
               {text(form.idleHours, 'idleHours', t('settings.fieldIdleHours'), t('settings.fieldIdleHoursHint'), t('settings.invalidHours'), true)}
               {bool(form.autoShareNewSessions, 'autoShareNewSessions', t('settings.fieldAutoShare'), t('settings.fieldAutoShareHint'))}
-              {(() => {
-                const allowRemoteEnvsEnabled = form.allowRemoteEnvironments.text === 'true'
-                const remoteEnvsPresentation = resolveRemoteEnvironmentsPresentation(
-                  allowRemoteEnvsEnabled,
-                  remoteEnvsSupport,
-                  'settings',
-                )
-                return bool(form.allowRemoteEnvironments, 'allowRemoteEnvironments',
-                  t('settings.fieldAllowRemoteEnvironments'),
-                  t(remoteEnvsPresentation.hintKey, remoteEnvsPresentation.hintParams),
-                  false,
-                  {
-                    badges: remoteEnvsPresentation.badgeKeys.map((key) => t(key)),
-                    disableEnableOnly: !remoteEnvsSupport.canEnable,
-                  },
-                )
-              })()}
+              {showRemoteEnvironments && bool(form.allowRemoteEnvironments, 'allowRemoteEnvironments',
+                t('settings.fieldAllowRemoteEnvironments'),
+                t('settings.fieldAllowRemoteEnvironmentsHint'),
+                false,
+                t('settings.remoteEnvsMinVersionBadge'),
+              )}
 
               <h3 className="zr-settings-card-title">{t('settings.bridge.title')}</h3>
               {bridgeState === 'loading' && <p className="zr-settings-hint">{t('settings.bridge.loading')}</p>}

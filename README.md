@@ -403,7 +403,7 @@ Each field resolves in order: **environment variable &gt; plugin row settings &g
 | `autoShareNewSessions` | off | Automatically enable remote access on newly created sessions |
 | `hideInactiveRemoteWorkspaces` | on | Hide remote workspace groups with no active shared sessions from the sidebar and mobile filter drawer (all workspaces remain available when creating a new session) |
 | `hostedAutoApproveSameAccount` | on | Auto-approve gateway QR / `?grant=` mobile sign-ins in `peer` mode without waiting for a desktop approval click |
-| `allowRemoteEnvironments` | off | Allow paired desktops to inspect and switch this host's configured remote execution environments (requires DSH `0.2.3-alpha.4+`) |
+| `allowRemoteEnvironments` | off | Allow paired desktops to inspect and switch this host’s remote execution environments. The switch appears only when DSH `0.2.3-alpha.4+` has the execution host service enabled. Hiding it preserves the saved setting. |
 | `telemetryEnabled` | on | Opt-out anonymous usage &amp; diagnostic telemetry (gated on first-run disclosure; `ZR_TELEMETRY=0` / `DO_NOT_TRACK=1` disable hard) |
 | `pluginBridgeConsent` | `{}` | Whole-machine data consent map (`pluginName -> boolean`) for the Plugin Bridge |
 | `serverUrl` / `deviceToken` | empty | Legacy single-server client fields, auto-migrated into `~/.dsh/zen-remote-state.json` on first start |

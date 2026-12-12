@@ -193,16 +193,6 @@ export declare const zh: {
     readonly 'settings.fieldAllowRemoteEnvironments': "允许远端使用本地的远程环境";
     readonly 'settings.fieldAllowRemoteEnvironmentsHint': "默认关闭。开启后，已配对的桌面客户端可在共享会话中查看并切换本机配置的远程执行环境（如 SSH 主机）并浏览其目录。";
     readonly 'settings.remoteEnvsMinVersionBadge': "DSH 0.2.3-alpha.4+";
-    readonly 'settings.remoteEnvsAuthorizedBadge': "已授权";
-    readonly 'settings.remoteEnvsUnavailableBadge': "当前不可用";
-    readonly 'settings.remoteEnvsUnconfirmedBadge': "待确认";
-    readonly 'settings.remoteEnvsUnsupportedHint': "当前 DSH 主程序版本为 {current}，需升级至 {min} 及以上版本后才可开启。";
-    readonly 'settings.remoteEnvsUnsupportedHintUnknown': "当前 DSH 主程序不支持远程执行环境，需升级至 {min} 及以上版本后才可开启。";
-    readonly 'settings.remoteEnvsServiceMissingHint': "当前 DSH 主程序（{current}）未加载远程执行环境服务，启用该服务后才可开启。";
-    readonly 'settings.remoteEnvsUnconfirmedHint': "尚未确认当前 DSH 宿主是否支持远程执行环境，确认支持后才可开启。";
-    readonly 'settings.remoteEnvsAuthorizedUnsupportedHint': "当前已授权，但 DSH 主程序版本为 {current}（需 {min} 及以上），暂不可用；你现在即可关闭以撤销授权。";
-    readonly 'settings.remoteEnvsAuthorizedUnsupportedUnknownHint': "当前已授权，但当前宿主暂不支持远程执行环境，目前不可用；你现在即可关闭以撤销授权。";
-    readonly 'settings.remoteEnvsAuthorizedUnconfirmedHint': "当前已授权，但尚未确认宿主支持状态，暂不可用；你现在即可关闭以撤销授权。";
     readonly 'settings.fieldHideInactiveRemoteWorkspaces': "侧栏隐藏无活跃会话的远程工作区";
     readonly 'settings.fieldHideInactiveRemoteWorkspacesHint': "开启后，没有活跃共享会话的远程工作区不在侧栏显示，但新建会话选择工作区时仍可看到。";
     readonly 'settings.invalidName': "名称需要 1–40 个字符";

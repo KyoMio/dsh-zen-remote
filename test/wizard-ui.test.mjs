@@ -1395,9 +1395,8 @@ test('wizard consolidates secondary switches into Advanced Options modal and avo
   await settle()
   const unsupportedDialog = collectNodes(tree, (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'wizard.advancedModal.title')[0]
   const unsupportedSwitch = collectNodes(unsupportedDialog, (n) => n.type === SwitchStub).find((s) => s.props.label === 'settings.fieldAllowRemoteEnvironments')
-  assert.equal(unsupportedSwitch.props.disabled, true, 'remote environments switch must auto-disable below 0.2.3-alpha.4')
-  assert.equal(unsupportedSwitch.props.checked, false)
-  assert.ok(collectNodes(unsupportedDialog, (n) => textOf(n) === 'settings.remoteEnvsUnsupportedHint').length >= 1)
+  assert.equal(unsupportedSwitch, undefined, 'older hosts must hide the remote environments row')
+  assert.doesNotMatch(textOf(unsupportedDialog), /settings\.(fieldAllowRemoteEnvironments|remoteEnvs)|wizard\.allowRemoteEnvironments/)
 
   for (const listener of docListeners.get('keydown') ?? []) listener({ key: 'Escape' })
   await settle()
@@ -1585,7 +1584,7 @@ function createComponentHarness(t, opts) {
   }
 }
 
-test('GatewayWizard gates allowRemoteEnvironments across all 5 capability states and prevents saving true unless confirmed', async (t) => {
+test('GatewayWizard only shows allowRemoteEnvironments after the host confirms the service', async (t) => {
   let adminResponseMode = 'missing-fields'
   const savedCalls = []
   let allowRemoteEnvsRow = false
@@ -1672,11 +1671,10 @@ test('GatewayWizard gates allowRemoteEnvironments across all 5 capability states
   for (const mode of ['missing-fields', 'failed', 'old-version', 'alpha4-no-service']) {
     adminResponseMode = mode
     await refreshHost()
-    const { sw } = readModalSwitch()
-    assert.equal(sw.props.disabled, true, `expected disabled=true for ${mode}`)
-    assert.equal(sw.props.checked, false, `expected checked=false for ${mode}`)
-    await sw.props.onChange(true)
-    await h.settle()
+    const { dialog, sw } = readModalSwitch()
+    assert.ok(dialog)
+    assert.equal(sw, undefined, `expected remote environments hidden for ${mode}`)
+    assert.doesNotMatch(h.textOf(dialog), /settings\.(fieldAllowRemoteEnvironments|remoteEnvs)|wizard\.allowRemoteEnvironments/)
     assert.equal(savedCalls.length, 0, `must not submit true when mode=${mode}`)
   }
 
@@ -1688,10 +1686,14 @@ test('GatewayWizard gates allowRemoteEnvironments across all 5 capability states
   await supported.sw.props.onChange(true)
   await h.settle()
   assert.deepEqual(savedCalls, [{ allowRemoteEnvironments: true }])
+
+  adminResponseMode = 'failed'
+  await refreshHost()
+  assert.equal(readModalSwitch().sw, undefined)
 })
 
-test('GatewayWizard keeps saved allowRemoteEnvironments=true revocable when host is unsupported, and persists revocation after recovery', async (t) => {
-  let adminDshVersion = '0.2.3-alpha.3'
+test('GatewayWizard hides saved allowRemoteEnvironments until the DSH execution host is enabled again', async (t) => {
+  const adminDshVersion = '0.3.0-rc.1'
   let adminSupported = false
   let allowRemoteEnvsRow = true
   const savedCalls = []
@@ -1766,38 +1768,37 @@ test('GatewayWizard keeps saved allowRemoteEnvironments=true revocable when host
   const readModal = () => {
     const dialog = h.collectNodes(h.getTree(), (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'wizard.advancedModal.title')[0]
     const sw = h.collectNodes(dialog, (n) => n.type === h.SwitchStub).find((s) => s.props.label === 'settings.fieldAllowRemoteEnvironments')
-    const badges = h.collectNodes(dialog, (n) => n.props?.className === 'zr-wizard-deviceBadge').map((n) => h.textOf(n))
-    return { dialog, sw, badges }
+    return { dialog, sw }
   }
 
-  const beforeRevoke = readModal()
-  assert.equal(beforeRevoke.sw.props.checked, true)
-  assert.equal(beforeRevoke.sw.props.disabled, false)
-  assert.ok(beforeRevoke.badges.includes('settings.remoteEnvsAuthorizedBadge'))
-  assert.ok(beforeRevoke.badges.includes('settings.remoteEnvsUnavailableBadge'))
+  const initial = readModal()
+  assert.ok(initial.dialog)
+  assert.equal(initial.sw, undefined)
+  assert.doesNotMatch(h.textOf(initial.dialog), /settings\.(fieldAllowRemoteEnvironments|remoteEnvs)|wizard\.allowRemoteEnvironments/)
+  assert.deepEqual(savedCalls, [])
 
-  await beforeRevoke.sw.props.onChange(false)
-  await h.settle()
-  assert.deepEqual(savedCalls, [{ allowRemoteEnvironments: false }])
-  assert.equal(allowRemoteEnvsRow, false)
-
-  const afterRevoke = readModal()
-  assert.equal(afterRevoke.sw.props.checked, false)
-  assert.equal(afterRevoke.sw.props.disabled, true)
-
-  adminDshVersion = '0.2.3-alpha.4'
   adminSupported = true
   const refreshBtn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'settings.client.statusRefresh')[0]
   refreshBtn.props.onClick()
   await h.settle()
 
   const afterRecovery = readModal()
-  assert.equal(afterRecovery.sw.props.checked, false)
+  assert.equal(afterRecovery.sw.props.checked, true)
   assert.equal(afterRecovery.sw.props.disabled, false)
+  await afterRecovery.sw.props.onChange(false)
+  await h.settle()
+  assert.deepEqual(savedCalls, [{ allowRemoteEnvironments: false }])
+  assert.equal(readModal().sw.props.checked, false)
+
+  adminSupported = false
+  refreshBtn.props.onClick()
+  await h.settle()
+  assert.equal(readModal().sw, undefined)
 })
 
-test('SettingsSection keeps saved allowRemoteEnvironments=true checked and revocable/resettable when host is unsupported', async (t) => {
-  let rowValue = { role: 'host', allowRemoteEnvironments: true }
+test('SettingsSection hides allowRemoteEnvironments and excludes hidden edits from saves until DSH enables it', async (t) => {
+  const rowValue = { role: 'host', allowRemoteEnvironments: true, autoShareNewSessions: false }
+  const saved = []
   const scopeListeners = new Set()
   const scope = {
     getSnapshot: () => ({
@@ -1812,7 +1813,7 @@ test('SettingsSection keeps saved allowRemoteEnvironments=true checked and revoc
       scopeListeners.add(cb)
       return () => scopeListeners.delete(cb)
     },
-    mutate: async () => true,
+    mutate: async (ops) => { saved.push(ops); return true },
   }
   const form = new ZenRemoteSettingsForm(scope)
   const shares = {
@@ -1822,7 +1823,7 @@ test('SettingsSection keeps saved allowRemoteEnvironments=true checked and revoc
     unshareAll: async () => ({ ok: true }),
   }
 
-  const h = createComponentHarness(t, {
+  const mount = (supported) => createComponentHarness(t, {
     entry: './client/settings/SettingsSection.js',
     fetch: async (url) => {
       const target = String(url)
@@ -1831,8 +1832,8 @@ test('SettingsSection keeps saved allowRemoteEnvironments=true checked and revoc
           ok: true,
           gatewayReachable: true,
           viaGateway: false,
-          dshVersion: '0.2.3-alpha.3',
-          remoteEnvironmentsSupported: false,
+          dshVersion: '0.3.0-rc.1',
+          remoteEnvironmentsSupported: supported,
           gateway: { devices: [] },
           config: { values: rowValue, sources: { allowRemoteEnvironments: 'row' } },
         }), { status: 200 })
@@ -1854,29 +1855,39 @@ test('SettingsSection keeps saved allowRemoteEnvironments=true checked and revoc
     },
   })
 
-  await h.settle()
-  const readRow = () => {
-    const sw = h.collectNodes(h.getTree(), (n) => n.type === h.SwitchStub && n.props.label === 'settings.fieldAllowRemoteEnvironments')[0]
-    const fieldNode = h.collectNodes(h.getTree(), (n) => n.key === 'allowRemoteEnvironments' || (n.props?.className === 'zr-settings-field' && h.collectNodes(n, (c) => c === sw).length > 0))[0]
-    const resetBtn = h.collectNodes(fieldNode, (n) => n.type === 'button' && h.textOf(n) === 'settings.reset')[0]
-    const badges = h.collectNodes(fieldNode, (n) => n.props?.className === 'zr-settings-badge').map((n) => h.textOf(n))
-    return { sw, resetBtn, badges }
+  const findSwitch = (h) => h.collectNodes(h.getTree(), (n) => n.type === h.SwitchStub && n.props.label === 'settings.fieldAllowRemoteEnvironments')[0]
+  for (const supported of [undefined, false]) {
+    const h = mount(supported)
+    h.renderCycle()
+    assert.equal(findSwitch(h), undefined)
+    await h.settle()
+    assert.equal(findSwitch(h), undefined)
+    assert.doesNotMatch(h.textOf(h.getTree()), /settings\.(fieldAllowRemoteEnvironments|remoteEnvs)/)
+    assert.match(h.textOf(h.getTree()), /settings\.fieldAutoShare/)
+    h.dispose()
   }
 
-  const initial = readRow()
-  assert.ok(initial.sw, 'expected allowRemoteEnvironments Switch in SettingsSection')
-  assert.equal(initial.sw.props.checked, true)
-  assert.equal(initial.sw.props.disabled, false)
-  assert.equal(initial.resetBtn.props.disabled, false)
-  assert.ok(initial.badges.includes('settings.remoteEnvsAuthorizedBadge'))
-  assert.ok(initial.badges.includes('settings.remoteEnvsUnavailableBadge'))
+  const active = mount(true)
+  await active.settle()
+  const sw = findSwitch(active)
+  assert.equal(sw.props.checked, true)
+  assert.equal(sw.props.disabled, false)
+  const row = active.collectNodes(active.getTree(), (n) => n.props?.className === 'zr-settings-field' && active.textOf(n).includes('settings.fieldAllowRemoteEnvironments'))[0]
+  const reset = active.collectNodes(row, (n) => n.type === 'button' && active.textOf(n) === 'settings.reset')[0]
+  assert.equal(reset.props.disabled, false)
+  assert.match(active.textOf(active.getTree()), /settings\.fieldAllowRemoteEnvironmentsHint/)
+  sw.props.onChange(false)
+  await active.settle()
+  assert.equal(findSwitch(active).props.checked, false)
+  active.dispose()
 
-  initial.sw.props.onChange(false)
-  await h.settle()
-  assert.equal(form.getSnapshot().allowRemoteEnvironments.text, 'false')
-  const revoked = readRow()
-  assert.equal(revoked.sw.props.checked, false)
-  assert.equal(revoked.sw.props.disabled, true)
+  const hidden = mount(false)
+  await hidden.settle()
+  assert.equal(findSwitch(hidden), undefined)
+  const autoShare = hidden.collectNodes(hidden.getTree(), (n) => n.type === hidden.SwitchStub && n.props.label === 'settings.fieldAutoShare')[0]
+  autoShare.props.onChange(true)
+  assert.equal(await form.save(), true)
+  assert.deepEqual(saved, [[{ op: 'set', path: ['autoShareNewSessions'], value: true }]])
 })
 
 test('GatewayWizard ignores delayed JSON body from superseded peer status refresh', async (t) => {

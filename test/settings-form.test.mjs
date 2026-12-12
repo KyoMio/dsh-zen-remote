@@ -23,17 +23,15 @@ import {
   debugExportFileName,
   deriveClientStatusView,
   derivePeerStatusView,
-  deriveRemoteEnvironmentsSupport,
   isRttCapDemotion,
   deriveSettingsView,
   localOpsAllowed,
   normalizePairingCode,
-  resolveRemoteEnvironmentsControl,
-  resolveRemoteEnvironmentsPresentation,
   savedRowRole,
   settingsPollOf,
   settingsRoleOf,
   shouldReloadAfterClientActivation,
+  shouldShowRemoteEnvironments,
 } from '../src/client-data/settings-form.ts'
 import {
   bridgeSectionState,
@@ -1311,110 +1309,18 @@ test('T6 derivePeerStatusView: parses versionSync tolerantly and ignores absent/
   }
 })
 
-test('deriveRemoteEnvironmentsSupport distinguishes supported, unsupported, and unknown states across all 5 cases', () => {
-  assert.deepEqual(deriveRemoteEnvironmentsSupport(undefined), {
-    status: 'unknown',
-    canEnable: false,
-    unsupported: false,
-    unknown: true,
-    reason: null,
-    dshVersion: null,
-    minVersion: '0.2.3-alpha.4',
-  })
-  assert.deepEqual(deriveRemoteEnvironmentsSupport({ dshVersion: '0.2.3-alpha.4' }), {
-    status: 'unknown',
-    canEnable: false,
-    unsupported: false,
-    unknown: true,
-    reason: null,
-    dshVersion: '0.2.3-alpha.4',
-    minVersion: '0.2.3-alpha.4',
-  })
-  assert.deepEqual(deriveRemoteEnvironmentsSupport({ dshVersion: '0.2.3-alpha.3', remoteEnvironmentsSupported: true }), {
-    status: 'unsupported',
-    canEnable: false,
-    unsupported: true,
-    unknown: false,
-    reason: 'version-too-old',
-    dshVersion: '0.2.3-alpha.3',
-    minVersion: '0.2.3-alpha.4',
-  })
-  assert.deepEqual(deriveRemoteEnvironmentsSupport({ dshVersion: '0.2.3-alpha.4', remoteEnvironmentsSupported: false }), {
-    status: 'unsupported',
-    canEnable: false,
-    unsupported: true,
-    unknown: false,
-    reason: 'capability-missing',
-    dshVersion: '0.2.3-alpha.4',
-    minVersion: '0.2.3-alpha.4',
-  })
-  assert.deepEqual(deriveRemoteEnvironmentsSupport({ dshVersion: '0.2.3-alpha.4', remoteEnvironmentsSupported: true }), {
-    status: 'supported',
-    canEnable: true,
-    unsupported: false,
-    unknown: false,
-    reason: null,
-    dshVersion: '0.2.3-alpha.4',
-    minVersion: '0.2.3-alpha.4',
-  })
-  assert.deepEqual(deriveRemoteEnvironmentsSupport({ dshVersion: 'unknown', remoteEnvironmentsSupported: false }), {
-    status: 'unsupported',
-    canEnable: false,
-    unsupported: true,
-    unknown: false,
-    reason: 'capability-missing',
-    dshVersion: null,
-    minVersion: '0.2.3-alpha.4',
-  })
-  assert.deepEqual(deriveRemoteEnvironmentsSupport({ dshVersion: 'unknown', remoteEnvironmentsSupported: true }), {
-    status: 'supported',
-    canEnable: true,
-    unsupported: false,
-    unknown: false,
-    reason: null,
-    dshVersion: null,
-    minVersion: '0.2.3-alpha.4',
-  })
-})
+test('remote environments require a registered DSH service, even on recent versions', () => {
+  const rc = { ok: true, dshVersion: '0.3.0-rc.1' }
+  assert.equal(shouldShowRemoteEnvironments(undefined), false)
+  assert.equal(shouldShowRemoteEnvironments(rc), false)
+  assert.equal(shouldShowRemoteEnvironments({ ...rc, remoteEnvironmentsSupported: false }), false)
+  assert.equal(shouldShowRemoteEnvironments({ ...rc, remoteEnvironmentsSupported: 'true' }), false)
+  assert.equal(shouldShowRemoteEnvironments({ ...rc, ok: false, remoteEnvironmentsSupported: true }), false)
+  assert.equal(shouldShowRemoteEnvironments({ ...rc, remoteEnvironmentsSupported: true }), true)
 
-test('resolveRemoteEnvironmentsControl and Presentation keep existing authorization visible and revocable when unavailable', () => {
-  const unknownSupport = deriveRemoteEnvironmentsSupport(undefined)
-  assert.deepEqual(resolveRemoteEnvironmentsControl(false, unknownSupport, false), {
-    checked: false,
-    disabled: true,
-    canEnable: false,
-    canDisable: true,
-    authorizedWhileUnavailable: false,
-  })
-  assert.deepEqual(resolveRemoteEnvironmentsControl(true, unknownSupport, false), {
-    checked: true,
-    disabled: false,
-    canEnable: false,
-    canDisable: true,
-    authorizedWhileUnavailable: true,
-  })
-
-  const oldSupport = deriveRemoteEnvironmentsSupport({ dshVersion: '0.2.3-alpha.3', remoteEnvironmentsSupported: false })
-  assert.deepEqual(resolveRemoteEnvironmentsControl(true, oldSupport, false), {
-    checked: true,
-    disabled: false,
-    canEnable: false,
-    canDisable: true,
-    authorizedWhileUnavailable: true,
-  })
-  assert.deepEqual(resolveRemoteEnvironmentsPresentation(true, oldSupport, 'wizard'), {
-    hintKey: 'settings.remoteEnvsAuthorizedUnsupportedHint',
-    hintParams: { current: '0.2.3-alpha.3', min: '0.2.3-alpha.4' },
-    badgeKeys: [
-      'settings.remoteEnvsMinVersionBadge',
-      'settings.remoteEnvsAuthorizedBadge',
-      'settings.remoteEnvsUnavailableBadge',
-    ],
-  })
-  const serviceMissing = deriveRemoteEnvironmentsSupport({ dshVersion: '0.2.3-alpha.4', remoteEnvironmentsSupported: false })
-  assert.deepEqual(resolveRemoteEnvironmentsPresentation(false, serviceMissing, 'settings'), {
-    hintKey: 'settings.remoteEnvsServiceMissingHint',
-    hintParams: { current: '0.2.3-alpha.4', min: '0.2.3-alpha.4' },
-    badgeKeys: ['settings.remoteEnvsMinVersionBadge'],
-  })
+  const enabled = { ok: true, remoteEnvironmentsSupported: true }
+  assert.equal(shouldShowRemoteEnvironments({ ...enabled, dshVersion: '0.2.3-alpha.3' }), false)
+  assert.equal(shouldShowRemoteEnvironments({ ...enabled, dshVersion: '0.2.3-alpha.4' }), true)
+  assert.equal(shouldShowRemoteEnvironments({ ...enabled, dshVersion: 'unknown' }), true)
+  assert.equal(shouldShowRemoteEnvironments({ ok: true, dshVersion: 'unknown', remoteEnvironmentsSupported: false }), false)
 })

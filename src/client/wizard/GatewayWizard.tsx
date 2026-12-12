@@ -54,16 +54,14 @@ import {
   claimDeviceNameOf,
   deriveClientStatusView,
   derivePeerStatusView,
-  deriveRemoteEnvironmentsSupport,
   deriveSettingsView,
   hoursField,
   intField,
   normalizePairingCode,
   resolveHostedPwaPresentation,
-  resolveRemoteEnvironmentsControl,
-  resolveRemoteEnvironmentsPresentation,
   shouldReloadAfterClientActivation,
   shouldShowPeerVersionPrompt,
+  shouldShowRemoteEnvironments,
   type GatewayHostedStatus,
   type HostedPwaGuidance,
   type PeerStatusView,
@@ -360,7 +358,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [autoShare, setAutoShare] = useState(true)
   const [allowRemoteEnvironments, setAllowRemoteEnvironments] = useState(false)
   const [allowRemoteEnvsBusy, setAllowRemoteEnvsBusy] = useState(false)
-  const [hostCapability, setHostCapability] = useState<{ dshVersion?: string; remoteEnvironmentsSupported?: boolean } | undefined>()
+  const [showRemoteEnvironments, setShowRemoteEnvironments] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
   const [savingConfig, setSavingConfig] = useState(false)
   const [hostSavedInSession, setHostSavedInSession] = useState(false)
@@ -959,17 +957,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         const body = (await wizardResponse.json()) as WizardStatusBody
         if (mine === hostTicketRef.current && body?.ok === true) setWizardStatus(body)
       }
-      if (adminResponse.ok) {
-        const body = (await adminResponse.json()) as AdminStatusBody
-        if (mine === hostTicketRef.current && body?.ok === true) {
+      const body = adminResponse.ok ? (await adminResponse.json()) as AdminStatusBody : undefined
+      if (mine === hostTicketRef.current) {
+        setShowRemoteEnvironments(shouldShowRemoteEnvironments(body))
+        if (body?.ok === true) {
           setGatewayReachable(body.gatewayReachable === true)
           setViaGateway(body.viaGateway === true)
           setHostedStatus(body.gateway?.hosted ?? null)
           setHostedGuidance(body.hostedGuidance ?? null)
-          setHostCapability({
-            ...(typeof body.dshVersion === 'string' ? { dshVersion: body.dshVersion } : {}),
-            ...(typeof body.remoteEnvironmentsSupported === 'boolean' ? { remoteEnvironmentsSupported: body.remoteEnvironmentsSupported } : {}),
-          })
           const derived = deriveSettingsView(body, { now: Date.now() })
           if (body.config !== undefined) setAdminFields(derived.fields)
           setAllDevices(derived.devices)
@@ -991,6 +986,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       }
       if (mine === hostTicketRef.current) setStatusLoaded(true)
     } catch {
+      if (mine === hostTicketRef.current) setShowRemoteEnvironments(false)
     }
   }, [])
 
@@ -1288,7 +1284,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         await props.saveRowFields({
           role: targetHostSaveRole(keepPeerRole),
           autoShareNewSessions: autoShare,
-          allowRemoteEnvironments,
+          ...(showRemoteEnvironments ? { allowRemoteEnvironments } : {}),
           ...(hostName.trim() !== '' ? { serverName: hostName.trim() } : {}),
         })
         setProbedRole(keepPeerRole ? 'peer' : 'host')
@@ -1335,7 +1331,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         const baseFields: Record<string, unknown> = {
           role: targetHostSaveRole(keepPeerRole),
           autoShareNewSessions: autoShare,
-          allowRemoteEnvironments,
+          ...(showRemoteEnvironments ? { allowRemoteEnvironments } : {}),
           ...(hostName.trim() !== '' ? { serverName: hostName.trim() } : {}),
         }
         if (path === 'lan') {
@@ -1867,32 +1863,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }
 
-  const remoteEnvsSupport = deriveRemoteEnvironmentsSupport(hostCapability)
-  const modalRemoteEnvsControl = resolveRemoteEnvironmentsControl(
-    allowRemoteEnvironments,
-    remoteEnvsSupport,
-    disabled || allowRemoteEnvsBusy,
-  )
-  const configureRemoteEnvsControl = resolveRemoteEnvironmentsControl(
-    allowRemoteEnvironments,
-    remoteEnvsSupport,
-    disabled,
-  )
-  const remoteEnvsPresentation = resolveRemoteEnvironmentsPresentation(
-    allowRemoteEnvironments,
-    remoteEnvsSupport,
-    'wizard',
-  )
   const hostedPresentation = resolveHostedPwaPresentation({
     role: effectivePeer ? 'peer' : 'host',
     hostedStatus,
     hostedGuidance,
   })
-  const remoteEnvsHint = t(remoteEnvsPresentation.hintKey, remoteEnvsPresentation.hintParams)
 
   const toggleAllowRemoteEnvironments = async (next: boolean): Promise<void> => {
-    if (allowRemoteEnvsBusy || disabled) return
-    if (next && !remoteEnvsSupport.canEnable) return
+    if (!showRemoteEnvironments || allowRemoteEnvsBusy || disabled) return
     const prev = allowRemoteEnvironments
     setAllowRemoteEnvironments(next)
     setAllowRemoteEnvsBusy(true)
@@ -3500,23 +3478,21 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           <span>{t('wizard.autoShare')}</span>
                         </label>
 
-                        <label className="zr-wizard-checkRow">
-                          <input
-                            type="checkbox"
-                            checked={configureRemoteEnvsControl.checked}
-                            disabled={configureRemoteEnvsControl.disabled}
-                            onChange={(event) => {
-                              const next = event.target.checked
-                              if (next && !remoteEnvsSupport.canEnable) return
-                              setAllowRemoteEnvironments(next)
-                            }}
-                          />
-                          <span>{t('wizard.allowRemoteEnvironments')}</span>
-                          {remoteEnvsPresentation.badgeKeys.map((key) => (
-                            <span key={key} className="zr-wizard-deviceBadge">{t(key)}</span>
-                          ))}
-                        </label>
-                        <p className="zr-wizard-hint">{remoteEnvsHint}</p>
+                        {showRemoteEnvironments && (
+                          <>
+                            <label className="zr-wizard-checkRow">
+                              <input
+                                type="checkbox"
+                                checked={allowRemoteEnvironments}
+                                disabled={disabled}
+                                onChange={(event) => setAllowRemoteEnvironments(event.target.checked)}
+                              />
+                              <span>{t('wizard.allowRemoteEnvironments')}</span>
+                              <span className="zr-wizard-deviceBadge">{t('settings.remoteEnvsMinVersionBadge')}</span>
+                            </label>
+                            <p className="zr-wizard-hint">{t('wizard.allowRemoteEnvironmentsHint')}</p>
+                          </>
+                        )}
                       </div>
 
                       {path === 'lan' ? (
@@ -5014,26 +4990,26 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         {modalFieldMeta('autoShareNewSessions')}
                       </div>
 
-                      <div className="zr-wizard-advItem" data-disabled={modalRemoteEnvsControl.disabled ? 'true' : undefined}>
-                        <div className="zr-wizard-advSwitchRow">
-                          <div className="zr-wizard-bridgeMeta">
-                            <div className="zr-wizard-switchTitleRow">
-                              <span className="zr-wizard-lightName">{t('settings.fieldAllowRemoteEnvironments')}</span>
-                              {remoteEnvsPresentation.badgeKeys.map((key) => (
-                                <span key={key} className="zr-wizard-deviceBadge">{t(key)}</span>
-                              ))}
+                      {showRemoteEnvironments && (
+                        <div className="zr-wizard-advItem" data-disabled={disabled || allowRemoteEnvsBusy ? 'true' : undefined}>
+                          <div className="zr-wizard-advSwitchRow">
+                            <div className="zr-wizard-bridgeMeta">
+                              <div className="zr-wizard-switchTitleRow">
+                                <span className="zr-wizard-lightName">{t('settings.fieldAllowRemoteEnvironments')}</span>
+                                <span className="zr-wizard-deviceBadge">{t('settings.remoteEnvsMinVersionBadge')}</span>
+                              </div>
+                              <span className="zr-wizard-hint">{t('wizard.allowRemoteEnvironmentsHint')}</span>
                             </div>
-                            <span className="zr-wizard-hint">{remoteEnvsHint}</span>
+                            <Switch
+                              checked={allowRemoteEnvironments}
+                              disabled={disabled || allowRemoteEnvsBusy}
+                              label={t('settings.fieldAllowRemoteEnvironments')}
+                              onChange={(next) => { void toggleAllowRemoteEnvironments(next) }}
+                            />
                           </div>
-                          <Switch
-                            checked={modalRemoteEnvsControl.checked}
-                            disabled={modalRemoteEnvsControl.disabled}
-                            label={t('settings.fieldAllowRemoteEnvironments')}
-                            onChange={(next) => { void toggleAllowRemoteEnvironments(next) }}
-                          />
+                          {modalFieldMeta('allowRemoteEnvironments')}
                         </div>
-                        {modalFieldMeta('allowRemoteEnvironments')}
-                      </div>
+                      )}
 
                       {effectivePeer && hostedPresentation.readyUrl !== null ? (
                         <div className="zr-wizard-advItem">
