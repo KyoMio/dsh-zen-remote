@@ -444,7 +444,9 @@ export declare const zh: {
     readonly 'wizard.startFailedGateway': "本地网关未响应，请检查网关运行状态";
     readonly 'wizard.startFailedPair': "无法生成配对码（{detail}）";
     readonly 'wizard.startFailedUrl': "公网地址格式无效";
-    readonly 'wizard.remoteOnly': "安全限制：公网接入向导仅限在服务端本机操作";
+    readonly 'wizard.remoteOnly': "当前为远程访问。如需更改接入配置，请在服务端本机操作。";
+    readonly 'wizard.pwaConnected': "已连接到服务端";
+    readonly 'wizard.statusUnavailable': "状态暂不可用";
     readonly 'wizard.notWired': "当前服务端版本不支持此功能，请升级后重试";
     readonly 'wizard.card.proxyTitle': "反向代理配置参考";
     readonly 'wizard.card.tokenTitle': "获取 Cloudflare API 令牌";

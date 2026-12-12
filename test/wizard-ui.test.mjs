@@ -1890,6 +1890,68 @@ test('SettingsSection hides allowRemoteEnvironments and excludes hidden edits fr
   assert.deepEqual(saved, [[{ op: 'set', path: ['autoShareNewSessions'], value: true }]])
 })
 
+test('GatewayWizard through a paired browser keeps PWA and peer connectivity separate', async (t) => {
+  const admin = { ok: true, viaGateway: true, gatewayReachable: true, gateway: { port: 48329, devices: [] } }
+  const calls = []
+  const mount = (role) => createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      calls.push(String(url))
+      return String(url).endsWith('/admin/status')
+        ? Response.json({ ...admin, config: { values: { role } } })
+        : Response.json({ error: { code: 'via-gateway' } }, { status: 403 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k, args) => [k, ...Object.values(args ?? {})].join(' '),
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => role === 'peer',
+        rowRoleKnown: () => true,
+        rowValue: (key) => key === 'role' ? role : undefined,
+      },
+      saveRowFields: async () => {},
+    }),
+  })
+  const host = mount('host')
+  await host.settle()
+  assert.match(host.textOf(host.getTree()), /wizard\.overview\.gatewayReady 48329/)
+  assert.doesNotMatch(host.textOf(host.getTree()), /3088|wizard\.path\.caddy|wizard\.desktop\.addressFallback/)
+  host.dispose()
+
+  const h = mount('peer')
+  const text = () => h.textOf(h.getTree())
+  const refresh = async () => {
+    h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'settings.client.statusRefresh')[0].props.onClick()
+    await h.settle()
+  }
+  await h.settle()
+  assert.match(text(), /wizard\.pwaConnected/)
+  assert.doesNotMatch(text(), /notJoined|peerNetworkNone|peerConnNone|pwaAwaitingGateway/)
+  admin.peerOverview = { gatewayState: 'authorized', directCount: 1, relayCount: 2, peerCount: 3, mountedCount: 1 }
+  calls.length = 0
+  await refresh()
+  assert.deepEqual(calls, ['/_dsh/zen-remote/admin/status'])
+  assert.match(text(), /wizard\.peer\.pairing\.online/)
+  assert.match(text(), /wizard\.overview\.peerConnSummary 1 2/)
+  assert.match(text(), /wizard\.overview\.peerNetworkCount 4/)
+  assert.match(text(), /wizard\.overview\.peerMountedCount 1/)
+  assert.doesNotMatch(text(), /notJoined|pwaAwaitingGateway/)
+  admin.peerOverview = { gatewayState: 'offline', directCount: 0, relayCount: 0, peerCount: 3, mountedCount: 1 }
+  await refresh()
+  assert.match(text(), /wizard\.peer\.offline/)
+  assert.match(text(), /wizard\.pwaConnected/)
+  assert.match(text(), /wizard\.overview\.peerConnNone/)
+  assert.doesNotMatch(text(), /wizard\.overview\.peerNetworkCount/)
+  assert.doesNotMatch(text(), /wizard\.peer\.pairing\.online/)
+  admin.ok = false
+  await refresh()
+  assert.match(text(), /settings\.refreshFailed/)
+  assert.doesNotMatch(text(), /wizard\.pwaConnected/)
+  h.dispose()
+})
+
 test('GatewayWizard ignores delayed JSON body from superseded peer status refresh', async (t) => {
   let peerFetchCount = 0
   let releaseFirstBody = null

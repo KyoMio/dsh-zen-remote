@@ -9,6 +9,7 @@ import { restoreBusy } from './share-ops.js'
 import type { AgentStatusLike } from './share-ops.js'
 import type { ShareStore } from './share-store.js'
 import type { HostedPwaGuidance } from './hosted-pwa/guidance.js'
+import type { PeerEngineStatus } from './peer/engine.js'
 
 /** Prefix all admin routes live under (one webServer prefix registration). */
 export const ADMIN_ROUTE_PREFIX = '/_dsh/zen-remote/admin'
@@ -157,6 +158,7 @@ export interface AdminHandlerOptions {
   getRemoteEnvironmentsSupported?: () => boolean | undefined
   /** Synchronized hosted / gateway-tls PWA diagnostic guidance for peer mode. */
   getHostedGuidance?: () => HostedPwaGuidance | null
+  getPeerStatus?: () => PeerEngineStatus | undefined
   pluginBridge?: {
     registry: BridgeRegistry
     getConsent: () => Record<string, boolean>
@@ -287,6 +289,22 @@ function testPushPayload(lang: ZenRemoteConfig['lang']): { title: string; body: 
   return { ...(lang === 'en' ? TEST_PUSH_COPY.en : TEST_PUSH_COPY.zh), tag: TEST_PUSH_TAG }
 }
 
+// The browser can see connection counts. Identities, network IDs, endpoints
+// and the roster stay on the local-only peer/status route.
+function peerOverview({ gatewayState, peers, relayQuotaExhausted }: PeerEngineStatus) {
+  const active = peers.filter(peer => peer.state === 'eligible')
+  // The engine keeps its last paths during reconnect. Direct links can
+  // survive that interval, while relays need an authorized gateway.
+  const relayAvailable = gatewayState === 'authorized' && !relayQuotaExhausted
+  return {
+    gatewayState,
+    peerCount: peers.length,
+    directCount: active.filter(peer => peer.path === 'lan' || peer.path === 'p2p').length,
+    relayCount: relayAvailable ? active.filter(peer => peer.path === 'relay').length : 0,
+    mountedCount: peers.filter(peer => peer.mounted).length,
+  }
+}
+
 async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const viaGateway = req.headers['x-zen-remote-via'] !== undefined
   const config = publicConfigSnapshot(options.getConfig())
@@ -322,6 +340,7 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
   const dshVersion = options.getDshVersion?.()
   const remoteEnvironmentsSupported = options.getRemoteEnvironmentsSupported?.()
   const hostedGuidance = options.getHostedGuidance?.() ?? null
+  const peer = viaGateway && config.values.role === 'peer' ? options.getPeerStatus?.() : undefined
   responseJson(res, 200, {
     ok: true,
     gateway,
@@ -329,6 +348,7 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
     gatewayStatus,
     config,
     viaGateway,
+    ...(peer !== undefined ? { peerOverview: peerOverview(peer) } : {}),
     ...(typeof dshVersion === 'string' && dshVersion !== '' ? { dshVersion } : {}),
     ...(typeof remoteEnvironmentsSupported === 'boolean' ? { remoteEnvironmentsSupported } : {}),
     ...(hostedGuidance !== null ? { hostedGuidance } : {}),

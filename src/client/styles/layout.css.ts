@@ -492,21 +492,28 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
     justify-content: center !important;
     background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, .06)) !important;
   }
-  /* Appearance mode cards: the official cube row renders three tall
-     vertical cards (~268px) that eat half the sheet. Turn them into a
-     compact horizontal trio (icon + label inline, equal widths).
-     Relies on the official cube-row class name of this version. */
-  [aria-modal="true"] [class$="_cubeRow"] {
+  /* The host grid collapses to one column below 360px of card space.
+     Keep three equal buttons and stack just the icons on narrow phones. */
+  [data-shortcut-modal="settings"] [class$="_cubeRow"] {
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
     gap: 6px !important;
   }
-  [aria-modal="true"] [class$="_cubeRow"] > * {
+  [data-shortcut-modal="settings"] [class$="_cubeRow"] > * {
     flex: 1 1 0 !important;
     flex-direction: row !important;
     align-items: center !important;
     justify-content: center !important;
-    gap: 6px !important;
-    padding: 10px 8px !important;
+    gap: 4px !important;
+    padding: 10px 3px !important;
     min-height: 0 !important;
+  }
+  @media (max-width: 374px) {
+    [data-shortcut-modal="settings"] [class$="_cubeRow"] > * {
+      flex-direction: column !important;
+    }
+    [data-shortcut-modal="settings"] [class$="_navIcon"]:has(+ [class$="_navLabel"]) {
+      display: none !important;
+    }
   }
   /* Content: the options scroll area gets bottom breathing room so the last
      row never sits flush against the sheet's rounded corner. */
