@@ -3,7 +3,8 @@
 const SHELL_CACHE = 'dsh-mobile-pwa-shell-v7'
 const RUNTIME_CACHE = 'dsh-mobile-pwa-runtime-v4'
 const META_CACHE = 'dsh-mobile-pwa-meta-v1'
-const NAV_CACHE = 'dsh-mobile-pwa-nav-v1'
+// v3 pages can start a second session list from inline code before validation.
+const NAV_CACHE = 'dsh-mobile-pwa-nav-v4'
 const META_KEY = '/__dsh_pwa_meta.json'
 const APP_SHELL_KEY = '/__dsh_app_shell__'
 const OFFLINE_PATH = '/pwa/offline.html'
@@ -80,9 +81,13 @@ const T = (String((typeof navigator !== 'undefined' && navigator.language) || ''
 })
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(SHELL_CACHE).then((cache) => cache.addAll([...SHELL_PATHS]))
-  )
+  // A failed icon request must not keep a broken worker active. Existing assets
+  // in this shell version are reusable, and a missed path fills on first use.
+  event.waitUntil(caches.open(SHELL_CACHE).then((cache) =>
+    Promise.allSettled([...SHELL_PATHS].map(async (path) => {
+      if (!await cache.match(path)) await cache.addAll([path])
+    }))
+  ))
   // Safe to activate immediately: this worker only decides how *future*
   // fetches are served (cache-first for the static shell and content-addressed
   // build output, network-first for everything else). A tab that's already
@@ -105,16 +110,15 @@ self.addEventListener('activate', (event) => {
           .filter((k) => k !== SHELL_CACHE && k !== RUNTIME_CACHE && k !== META_CACHE && k !== NAV_CACHE)
           .map((k) => caches.delete(k))
       )
-    )
+    ).then(() => self.clients.claim())
   )
-  self.clients.claim()
 })
 
 self.addEventListener('message', (event) => {
   const msg = event && event.data
   if (!msg) return
   if (msg.type === 'dsh-warm-shell') {
-    const warm = revalidateAppShell()
+    const warm = revalidateAppShell(event)
     if (typeof event.waitUntil === 'function') event.waitUntil(warm)
     return
   }
@@ -154,7 +158,14 @@ self.addEventListener('fetch', (event) => {
   }
 
   if (req.method === 'GET' && isImmutableUrl(url)) {
-    event.respondWith(cacheFirst(req, RUNTIME_CACHE, (res) => immutablePayloadOk(url, res)))
+    // A network retry of the HTML alone can replay the same broken bootstrap
+    // from CacheStorage or the browser's immutable HTTP cache.
+    // Leave already validated chunks alone on a congested tunnel.
+    const retry = req.referrer && req.referrer.startsWith(self.location.origin + '/?') &&
+      new URL(req.referrer).searchParams.get('__dsh_pwa_retry') === '1' &&
+      (url.pathname === '/plugins/' && url.search.startsWith('??@deepseek-ai/dsh-client-modules/client.js&') ||
+        /^\/assets\/index-[\w-]+\.js$/.test(url.pathname))
+    event.respondWith(cacheFirst(req, RUNTIME_CACHE, (res) => immutablePayloadOk(url, res), retry))
     return
   }
 
@@ -201,11 +212,22 @@ async function staleWhileRevalidate(req, cacheName, event, accept) {
   return net
 }
 
-async function cacheFirst(req, cacheName, accept) {
+async function cacheFirst(req, cacheName, accept, reload) {
   const cache = await caches.open(cacheName)
-  const cached = await cache.match(req)
-  if (cached) return cached
-  const res = await fetch(req)
+  if (!reload) {
+    const cached = await cache.match(req)
+    if (cached && cached.ok && (!accept || accept(cached))) return cached
+  }
+  const request = reload ? new Request(req, { cache: 'reload' }) : req
+  let res
+  try {
+    res = await fetch(request)
+  } catch (err) {
+    // A dropped TLS connection during an immutable script fetch can stop
+    // the loader before the page has a chance to display a retry button.
+    if (!accept || req.destination !== 'script') throw err
+    res = await fetch(request)
+  }
   if (res && res.ok && !isEndlessResponse(res) && (!accept || accept(res))) {
     cache.put(req, res.clone()).catch(() => {})
   }
@@ -320,7 +342,7 @@ function extractImmutableUrlsFromHtml(html) {
   const urls = []
   const seen = new Set()
   const add = (raw) => {
-    if (!raw || urls.length >= 24) return
+    if (!raw) return
     const unescaped = raw.replace(/&amp;/g, '&')
     if (/^(?:https?:|data:|blob:|mailto:|#)/i.test(unescaped)) return
     let parsed
@@ -341,7 +363,8 @@ function extractImmutableUrlsFromHtml(html) {
 async function prewarmImmutableUrls(urls) {
   try {
     const swrFull = Array.from(PWA_SWR_PATHS).map((p) => self.location.origin + p)
-    const all = Array.isArray(urls) ? urls.slice() : []
+    // Limit speculative requests, never the version comparison.
+    const all = Array.isArray(urls) ? urls.slice(0, 24) : []
     for (let j = 0; j < swrFull.length; j += 1) {
       if (all.indexOf(swrFull[j]) === -1) all.push(swrFull[j])
     }
@@ -368,16 +391,34 @@ async function storeAppShellIfValid(res) {
     const text = await res.text()
     if (!isSpaShellHtml(res, text)) return false
     const clean = sanitizeShellHtml(text)
+    const urls = extractImmutableUrlsFromHtml(clean)
     const cache = await caches.open(NAV_CACHE)
     await cache.put(APP_SHELL_KEY, new Response(clean, {
       status: 200,
-      headers: { 'Content-Type': 'text/html; charset=utf-8', 'X-DSH-SW-Shell': '1' }
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'X-DSH-SW-Shell': '1',
+        'X-DSH-SW-Assets': urls.join('|')
+      }
     }))
-    await prewarmImmutableUrls(extractImmutableUrlsFromHtml(clean))
+    await prewarmImmutableUrls(urls)
     return true
   } catch (e) {
     return false
   }
+}
+
+async function broadcastToClients(payload) {
+  try {
+    if (self.clients && typeof self.clients.matchAll === 'function') {
+      const list = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
+      for (const client of list) {
+        if (client && typeof client.postMessage === 'function') {
+          client.postMessage(payload)
+        }
+      }
+    }
+  } catch (e) {}
 }
 
 async function notifyAuthLost() {
@@ -386,44 +427,154 @@ async function notifyAuthLost() {
     if (typeof cache.delete === 'function') await cache.delete(APP_SHELL_KEY)
     if (typeof caches.delete === 'function') await caches.delete(RUNTIME_CACHE)
   } catch (e) {}
-  try {
-    if (self.clients && typeof self.clients.matchAll === 'function') {
-      const list = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
-      for (const client of list) {
-        if (client && typeof client.postMessage === 'function') {
-          client.postMessage({ type: 'dsh-pwa-auth-lost' })
-        }
-      }
-    }
-  } catch (e) {}
+  await broadcastToClients({ type: 'dsh-pwa-auth-lost' })
 }
 
-async function revalidateAppShell() {
-  const rootUrl = self.location.origin + '/'
-  const rootReq = typeof Request === 'function'
-    ? new Request(rootUrl, { credentials: 'same-origin', cache: 'no-store', headers: { accept: 'text/html' } })
-    : { url: rootUrl, method: 'GET', mode: 'navigate', headers: { accept: 'text/html' } }
-  try {
-    const res = await fetch(rootReq)
-    if (!res) return
-    if (res.status === 401 || res.status === 403) {
-      await notifyAuthLost()
-      return
+let activeRevalidation = null
+let unreachable = false
+
+async function revalidateAppShell(launch, confirm, handoff) {
+  const shared = activeRevalidation
+  if (!shared) activeRevalidation = (async () => {
+    const rootUrl = self.location.origin + '/'
+    const rootReq = typeof Request === 'function'
+      ? new Request(rootUrl, { credentials: 'same-origin', cache: 'no-store', headers: { accept: 'text/html' } })
+      : { url: rootUrl, method: 'GET', mode: 'navigate', headers: { accept: 'text/html' } }
+    if (rootReq.headers && typeof rootReq.headers.set === 'function') {
+      rootReq.headers.set('x-dsh-sw-revalidate', '1')
+    } else if (rootReq.headers) {
+      rootReq.headers['x-dsh-sw-revalidate'] = '1'
     }
-    if (!res.ok || !isHtmlResponse(res) || typeof res.text !== 'function') return
-    const text = await res.text()
-    if (isSpaShellHtml(res, text)) {
-      const clean = sanitizeShellHtml(text)
-      const cache = await caches.open(NAV_CACHE)
-      await cache.put(APP_SHELL_KEY, new Response(clean, {
-        status: 200,
-        headers: { 'Content-Type': 'text/html; charset=utf-8', 'X-DSH-SW-Shell': '1' }
-      }))
-      await prewarmImmutableUrls(extractImmutableUrlsFromHtml(clean))
-    } else {
-      await notifyAuthLost()
+    try {
+      let res = await fetch(rootReq)
+      // The installed start_url keeps its one-use ticket. A paired phone
+      // needs only the root check. Redeem only for a missing device cookie.
+      if (handoff && res && res.status === 401) {
+        try {
+          await fetch(handoff)
+          res = await fetch(rootReq)
+        } catch (e) { /* The original 401 remains authoritative. */ }
+      }
+      if (!res) return null
+      if (res.status === 401 || res.status === 403) {
+        await notifyAuthLost()
+        return null
+      }
+      if (res.status >= 500 && res.status <= 599) {
+        const reason = await detectHostedOfflineReason()
+        unreachable = true
+        await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'unreachable', reason })
+        return null
+      }
+      if (!res.ok || !isHtmlResponse(res) || typeof res.text !== 'function') return null
+      const text = await res.text()
+      if (isSpaShellHtml(res, text)) {
+        const clean = sanitizeShellHtml(text)
+        const urls = extractImmutableUrlsFromHtml(clean)
+        const nextSig = urls.join('|')
+        let prevSig = ''
+        try {
+          const cache = await caches.open(NAV_CACHE)
+          const prev = await cache.match(APP_SHELL_KEY)
+          const hdrSig = prev && prev.headers && typeof prev.headers.get === 'function'
+            ? prev.headers.get('X-DSH-SW-Assets')
+            : null
+          if (typeof hdrSig === 'string') {
+            prevSig = hdrSig
+          } else if (prev && !prev.bodyUsed && typeof prev.text === 'function') {
+            const prevText = await (typeof prev.clone === 'function' ? prev.clone() : prev).text()
+            prevSig = extractImmutableUrlsFromHtml(prevText).join('|')
+          }
+          await cache.put(APP_SHELL_KEY, new Response(clean, {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/html; charset=utf-8',
+              'X-DSH-SW-Shell': '1',
+              'X-DSH-SW-Assets': nextSig
+            }
+          }))
+        } catch (e) { /* Quota failure does not invalidate the live version. */ }
+        if (unreachable) {
+          unreachable = false
+          await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'reachable' })
+        }
+        if (prevSig && nextSig !== prevSig) {
+          await broadcastToClients({ type: 'dsh-pwa-shell-updated' })
+        }
+        return { html: clean, urls }
+      } else if (text.indexOf('data-dsh-tap-through') === -1) {
+        await notifyAuthLost()
+      }
+      return null
+    } catch (e) {
+      const reason = await detectHostedOfflineReason()
+      unreachable = true
+      await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'unreachable', reason })
     }
-  } catch (e) {}
+  })().finally(() => {
+    activeRevalidation = null
+  })
+  const current = await (shared || activeRevalidation)
+  if (confirm) confirm(current)
+  if (!current) return
+  const { urls } = current
+  // A warm tab can miss the broadcast while its inline script is still parsing.
+  const entry = launch && launch.data.entry
+  if (entry && launch.source && !urls.includes(entry) &&
+      urls.some((url) => url.startsWith(self.location.origin + '/assets/index-') && url.endsWith('.js'))) {
+    launch.source.postMessage({ type: 'dsh-pwa-entry-changed' })
+  }
+  if (!shared) await prewarmImmutableUrls(urls)
+}
+
+// A host restart may change only the layout batch. Until the complete graph
+// matches, the only safe part to stream is the shell without external scripts.
+function splitLaunchHtml(html) {
+  const end = html.lastIndexOf('</body>')
+  if (end < 0 || !html.includes('id="dsh-zen-boot"')) return null
+  const body = html.slice(0, end)
+  const entry = /<script\b(?=[^>]*\stype\s*=\s*["']module["'])[^>]*\ssrc\s*=\s*["'](?:\.\/|\/)?assets\/index-[\w-]+\.js["'][^>]*>\s*<\/script>/i.exec(body)
+  if (!entry) return null
+  const bootstrap = /<script\b[^>]*\ssrc\s*=\s*["'](?:\.\/|\/)?plugins\/\?\?@deepseek-ai\/dsh-client-modules\/client\.js&(?:amp;)?rev=[a-f0-9]+["'][^>]*>\s*<\/script>/i.exec(body)
+  const splash = (bootstrap ? body.replace(bootstrap[0], '') : body).replace(entry[0], '')
+  if (/<script\b[^>]*\ssrc\s*=/i.test(splash)) return null
+  return { splash, scripts: (bootstrap ? bootstrap[0] : '') + entry[0], suffix: html.slice(end) }
+}
+
+async function serveCachedLaunch(cached, handoff, event) {
+  let confirm
+  const checked = new Promise((resolve) => { confirm = resolve })
+  event.waitUntil(revalidateAppShell(null, confirm, handoff).catch(() => confirm(null)))
+  const html = await cached.text()
+  const parts = splitLaunchHtml(html)
+  const signature = extractImmutableUrlsFromHtml(html).join('|')
+  const retry = '<script>location.replace("/?__dsh_pwa_retry=1")</script>'
+  // Streaming changes only when the splash paints. Both paths use the same
+  // launch decision, including on a timeout while the HMR socket is live.
+  async function finish() {
+    let timer
+    const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve(null), 8000) })
+    const current = await Promise.race([checked, timeout]).finally(() => clearTimeout(timer))
+    if (current === null) return retry + (parts ? parts.suffix : '')
+    if (!parts) return current ? current.html : html
+    if (current && current.urls.join('|') !== signature) return retry + parts.suffix
+    const verified = current ? '<script>if(window.__DSH_PWA__)window.__DSH_PWA__.shellChecked=true</script>' : ''
+    return verified + parts.scripts + parts.suffix
+  }
+  if (!parts || typeof ReadableStream !== 'function' || typeof TextEncoder !== 'function') {
+    return new Response((parts ? parts.splash : '') + await finish(), { headers: cached.headers })
+  }
+  const encoder = new TextEncoder()
+  const stream = new ReadableStream({
+    async start(controller) {
+      controller.enqueue(encoder.encode(parts.splash))
+      const tail = await finish()
+      if (controller.desiredSize === null) return
+      controller.enqueue(encoder.encode(tail))
+      controller.close()
+    },
+  })
+  return new Response(stream, { headers: cached.headers })
 }
 
 async function handleAppShellNavigation(req, url, event) {
@@ -432,15 +583,11 @@ async function handleAppShellNavigation(req, url, event) {
     const cached = await cache.match(APP_SHELL_KEY)
     if (cached) {
       const hasHandoffToken = url.pathname === '/lan-gate/pwa-handoff' && url.searchParams && url.searchParams.has('t')
-      const bg = hasHandoffToken
-        ? fetch(req).catch(() => null).then(() => revalidateAppShell())
-        : revalidateAppShell()
-      if (event && typeof event.waitUntil === 'function') event.waitUntil(bg)
-      return cached
+      return await serveCachedLaunch(cached, hasHandoffToken ? req : null, event)
     }
   } catch (e) {}
   if (url.pathname === '/lan-gate/pwa-handoff') {
-    return fetch(req)
+    return networkFirstNavigation(req)
   }
   const res = await networkFirstNavigation(req)
   if (res && res.ok && isHtmlResponse(res) && typeof res.clone === 'function') {

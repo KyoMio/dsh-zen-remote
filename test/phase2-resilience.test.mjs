@@ -184,7 +184,7 @@ test('HostedDirectBridge: revokeDevice closes only the revoked device sessions',
   assert.equal(bridge.stats().activeSessions, 0)
 })
 
-test('sw: warm handoff still sends background token exchange, rejects HTML on SWR paths, and deletes runtime cache on auth loss', async () => {
+test('sw: a rejected icon handoff cannot launch the cached app, and HTML cannot poison the SWR cache', async () => {
   const listeners = {}
   const cacheStores = new Map()
   const deletedCaches = []
@@ -229,7 +229,7 @@ test('sw: warm handoff still sends background token exchange, rejects HTML on SW
       }
       rootCalls += 1
       if (rootCalls === 1) {
-        return new Response('<html><head><base href="./"></head><body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>', { status: 200, headers: { 'Content-Type': 'text/html' } })
+        return new Response('<html><head><base href="./"><script type="module" src="./assets/index-OldHash1.js"></script></head><body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>', { status: 200, headers: { 'Content-Type': 'text/html' } })
       }
       return new Response('unauthorized', { status: 401, headers: { 'Content-Type': 'text/html' } })
     },
@@ -238,6 +238,10 @@ test('sw: warm handoff still sends background token exchange, rejects HTML on SW
     Headers,
     Request,
     Response,
+    ReadableStream,
+    TextEncoder,
+    setTimeout,
+    clearTimeout,
     Promise,
     console,
   })
@@ -258,7 +262,10 @@ test('sw: warm handoff still sends background token exchange, rejects HTML on SW
 
   await dispatch({ method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
   const handoffRes = await dispatch({ method: 'GET', url: ORIGIN + '/lan-gate/pwa-handoff?t=tokabc', mode: 'navigate' })
-  assert.equal(handoffRes.headers.get('X-DSH-SW-Shell'), '1', 'repeat launch keeps 0-RTT cached shell')
+  const body = await handoffRes.text()
+  assert.match(body, /id="dsh-zen-boot"/)
+  assert.doesNotMatch(body, /index-OldHash1/, 'a second 401 must keep the previous entry out of the document')
+  assert.match(body, /__dsh_pwa_retry=1/)
   assert.ok(fetchCalls.includes(ORIGIN + '/lan-gate/pwa-handoff?t=tokabc'), 'background handoff request still reaches gateway')
   assert.ok(deletedCaches.includes('dsh-mobile-pwa-runtime-v4'), 'auth loss drops RUNTIME_CACHE')
 
