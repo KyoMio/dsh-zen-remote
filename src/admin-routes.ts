@@ -332,6 +332,8 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
     ;(gateway as { pairing?: unknown }).pairing = null
     ;(gateway as { lastForwardedSource?: unknown }).lastForwardedSource = null
     ;(gateway as { lastWebClaim?: unknown }).lastWebClaim = null
+    // The local boot history can contain request paths from other devices.
+    delete (gateway as { pwaDiag?: unknown }).pwaDiag
     const hostedObj = (gateway as { hosted?: unknown }).hosted
     if (hostedObj !== null && typeof hostedObj === 'object') {
       ;(hostedObj as { pendingApprovals?: unknown }).pendingApprovals = []

@@ -83,7 +83,8 @@ export class HostedPwaManager {
   #timer: ReturnType<typeof setInterval> | null = null
   #retryTimer: ReturnType<typeof setTimeout> | null = null
   #retryDelayMs = 300
-  #syncing = false
+  #syncing: ReturnType<HostedPwaManagerOptions['getContext']> | null = null
+  #resync = false
   #stopped = false
   #lastAssignment: HostedAssignment | null = null
   #lastCertId: string | null = null
@@ -108,6 +109,7 @@ export class HostedPwaManager {
 
   stop(): void {
     this.#stopped = true
+    this.#resync = false
     if (this.#timer !== null) {
       clearInterval(this.#timer)
       this.#timer = null
@@ -135,7 +137,7 @@ export class HostedPwaManager {
   }
 
   async syncOnce(): Promise<HostedAssignment | null> {
-    if (this.#stopped || this.#syncing) return this.#lastAssignment
+    if (this.#stopped) return this.#lastAssignment
     const ctx = this.opts.getContext()
     if (!ctx.gatewayOrigin || !ctx.networkId) return null
     if (
@@ -145,13 +147,24 @@ export class HostedPwaManager {
       return null
     }
 
+    // A receiver can change while discovery or a lease request is in flight.
+    // Serialize writes, but never lose the new route until the next 10 min poll.
+    const active = this.#syncing
+    if (active !== null) {
+      if (ctx.gatewayOrigin !== active.gatewayOrigin || ctx.networkId !== active.networkId ||
+          ctx.relayId !== active.relayId || ctx.generation !== active.generation) {
+        this.#resync = true
+      }
+      return this.#lastAssignment
+    }
     if (this.#retryTimer !== null) {
       clearTimeout(this.#retryTimer)
       this.#retryTimer = null
     }
-    this.#syncing = true
+    this.#syncing = ctx
     try {
       const assignment = await this.#peerRequest<HostedAssignment>(ctx.gatewayOrigin, ctx.networkId, 'GET', '/api/v1/hosted-pwa/assignment')
+      if (this.#stopped || this.#resync) return this.#lastAssignment
       if (!assignment) {
         this.#scheduleRetry()
         return null
@@ -217,10 +230,15 @@ export class HostedPwaManager {
         && ctx.generation !== this.#lastEdgeGeneration
       if (ctx.relayId !== null && (ctx.relayId !== assignment.homeRelayId || edgeGenerationChanged || leaseNearExpiry)) {
         const leasePath = `/api/v1/hosted-pwa/routes/${encodeURIComponent(assignment.routeId)}/leases`
-        await this.#peerRequest(ctx.gatewayOrigin, ctx.networkId, 'POST', leasePath, {
+        const lease = await this.#peerRequest<{ ok?: boolean }>(ctx.gatewayOrigin, ctx.networkId, 'POST', leasePath, {
           homeRelayId: ctx.relayId,
           ...(typeof ctx.generation === 'number' ? { generation: ctx.generation } : {}),
         })
+        if (this.#stopped || this.#resync) return this.#lastAssignment
+        if (!lease || lease.ok === false) {
+          this.#scheduleRetry()
+          return null
+        }
       }
       if (typeof ctx.generation === 'number') {
         this.#lastEdgeGeneration = ctx.generation
@@ -313,7 +331,11 @@ export class HostedPwaManager {
       this.#scheduleRetry()
       return null
     } finally {
-      this.#syncing = false
+      this.#syncing = null
+      if (this.#resync && !this.#stopped) {
+        this.#resync = false
+        void this.syncOnce()
+      }
     }
   }
 

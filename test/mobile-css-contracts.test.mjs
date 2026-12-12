@@ -384,3 +384,34 @@ test('settings wrap the label without stretching switches, action buttons or dev
   const header = ruleBody(COMPAT_CSS, `${settings} > [class$="_header"]`, 'settings toolbar')
   assert.match(header, /justify-content:\s*flex-end/)
 })
+
+test('phone home list avoids mass content-visibility and idle will-change GPU layers while resting transform: none', () => {
+  const phoneStart = HOME_CSS.indexOf('@media (max-width: 767px)')
+  assert.ok(phoneStart > 0)
+  const phoneBlock = HOME_CSS.slice(phoneStart)
+
+  const homeRule = ruleBody(phoneBlock, '[data-mobile-nav="home"]', 'HOME_CSS phone home')
+  assert.match(homeRule, /transform:\s*none;/)
+  assert.doesNotMatch(homeRule, /transform:\s*translateX\(0\)/)
+
+  const swipeRule = ruleBody(phoneBlock, '[data-mobile-nav="home-swipe"]', 'HOME_CSS phone home-swipe')
+  assert.doesNotMatch(swipeRule, /content-visibility:\s*auto/)
+  assert.doesNotMatch(swipeRule, /contain-intrinsic-size:/)
+
+  const swipeCardRule = ruleBody(phoneBlock, '[data-mobile-nav="home-swipe-card"]', 'HOME_CSS phone home-swipe-card')
+  assert.doesNotMatch(swipeCardRule, /will-change:\s*transform/)
+
+  const archiveRule = ruleBody(phoneBlock, '[data-mobile-nav="home-archive"]', 'HOME_CSS phone home-archive')
+  assert.doesNotMatch(archiveRule, /will-change:\s*transform/)
+  assert.match(archiveRule, /visibility:\s*hidden;/)
+  assert.match(archiveRule, /transform:\s*translateX\(88px\);/)
+
+  assert.match(
+    phoneBlock,
+    /\[data-mobile-nav="home-swipe"\]\[data-swiping="1"\] \[data-mobile-nav="home-swipe-card"\],\s*\[data-mobile-nav="home-swipe"\]\[data-swiping="1"\] \[data-mobile-nav="home-archive"\]\s*\{\s*will-change:\s*transform;\s*\}/,
+  )
+  assert.match(
+    phoneBlock,
+    /\[data-mobile-nav="home-swipe"\]\[data-swiping="1"\] \[data-mobile-nav="home-archive"\]\s*\{\s*visibility:\s*visible;\s*\}/,
+  )
+})

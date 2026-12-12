@@ -1,73 +1,90 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0f1115">
+  <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
+  <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#151517">
   <title>Offline · Zen Remote</title>
   <style>
-    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-    html, body { margin: 0; padding: 0; }
     body {
-      min-height: 100dvh; display: flex; align-items: center; justify-content: center;
-      font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-      background: radial-gradient(1100px 700px at 50% -10%, #1b2233 0%, #0f1115 55%);
-      color: #e6e8ec; padding: max(20px, env(safe-area-inset-top)) 16px;
+      --zb-bg: #fff; --zb-sub: #667085; --zb-track: rgba(15,17,21,.08); --zb-accent: #3D5CFF;
+      box-sizing: border-box; min-height: 100vh; min-height: 100dvh; margin: 0;
+      display: flex; flex-direction: column; align-items: center; gap: 12px;
+      padding: max(16px, env(safe-area-inset-top)) 24px max(16px, env(safe-area-inset-bottom));
+      background: var(--zb-bg); color: #111318; text-align: center;
+      font-family: -apple-system, system-ui, "Segoe UI", "PingFang SC", sans-serif;
       -webkit-text-size-adjust: 100%;
     }
-    .card { width: 100%; max-width: 420px; text-align: center; }
-    .brand { display: inline-flex; align-items: center; gap: 10px; margin: 0 auto 14px;
-      font-size: 14px; font-weight: 600; letter-spacing: .01em; color: #c7d2fe; }
-    .brand svg { width: 22px; height: 22px; display: block; flex: none; }
-    h1 { font-size: 20px; margin: 0 0 8px; }
-    p { font-size: 14px; line-height: 1.8; color: #9aa3b2; margin: 0; }
-    .spin { width: 32px; height: 32px; margin: 24px auto 0; border-radius: 50%;
-      border: 3px solid #2a2f3a; border-top-color: #4c8dff; animation: a .9s linear infinite; }
-    @keyframes a { to { transform: rotate(360deg); } }
+    @media (prefers-color-scheme: dark) {
+      body {
+        --zb-bg: #151517; --zb-sub: #9aa3b2; --zb-track: rgba(255,255,255,.12);
+        --zb-accent: #8299ff; color: #f4f5f7;
+      }
+    }
+    .zb-mark { width: 52px; height: 52px; display: block; margin-top: auto; color: var(--zb-accent); }
+    .zb-title { font-size: 18px; font-weight: 600; letter-spacing: -.01em; line-height: 1.25; }
+    .zb-track {
+      width: 176px; height: 3px; border-radius: 99px; background: var(--zb-track);
+      overflow: hidden; margin: 8px 0 4px;
+    }
+    .zb-bar {
+      width: 38%; height: 100%; border-radius: 99px; background: var(--zb-accent);
+      animation: dsh-zen-boot-slide 1.5s ease-in-out infinite;
+    }
+    @keyframes dsh-zen-boot-slide { from { transform: translateX(-100%) } to { transform: translateX(265%) } }
+    @media (prefers-reduced-motion: reduce) { .zb-bar { animation: none; width: 100%; opacity: .45; } }
+    h1 { font-size: 14px; font-weight: 400; line-height: 1.5; max-width: 320px; margin: 0; }
+    p { font-size: 13px; line-height: 1.5; color: var(--zb-sub); max-width: 300px; margin: 0; }
+    button {
+      margin: 8px 0 auto; appearance: none; border: 0; border-radius: 999px;
+      padding: 0 24px; min-height: 48px; background: var(--zb-accent); color: var(--zb-bg);
+      font-family: inherit; font-size: 14px; font-weight: 600; line-height: 1.4;
+      cursor: pointer; touch-action: manipulation;
+    }
   </style>
 </head>
 <body>
-  <div class="card">
-    <div class="brand">
-      <svg viewBox="0 0 256 256" fill="#5C7BFF" aria-hidden="true">
-        <path d="M74 35 H182 L236 128 L224 149 H136 L181 71 H53 Z"/>
-        <path d="M182 221 H74 L20 128 L32 107 H120 L75 185 H203 Z"/>
-      </svg>
-      <span>Zen Remote</span>
-    </div>
-    <h1>Offline</h1>
-    <p></p>
-    <div class="spin"></div>
-  </div>
+  <svg class="zb-mark" viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">
+    <path d="M74 35 H182 L236 128 L224 149 H136 L181 71 H53 Z"/>
+    <path d="M182 221 H74 L20 128 L32 107 H120 L75 185 H203 Z"/>
+  </svg>
+  <div class="zb-title">Zen Remote</div>
+  <div class="zb-track" aria-hidden="true"><div class="zb-bar"></div></div>
+  <h1 role="status">Offline</h1>
+  <p>Check your connection. We’ll retry automatically.</p>
+  <button type="button" data-act="retry">Retry</button>
   <script>
-    // Served straight from disk with no gateway injection, so the language
-    // comes from the browser itself.
+    // This page is also served directly from the offline cache.
     var zh = String(navigator.language || '').toLowerCase().indexOf('zh') === 0
     document.documentElement.lang = zh ? 'zh-CN' : 'en'
     var params = new URLSearchParams(location.search || '')
     var reason = params.get('reason') || window.__DSH_OFFLINE_REASON__ || ''
     var COPY = {
       desktop_offline: {
-        zh: ['电脑端未在线', '你的桌面端 DSH 当前处于离线或休眠状态。<br>请确认电脑保持开机且 dsh-zen-remote 正在运行。'],
-        en: ['Desktop Offline', 'Your desktop DSH host is offline or asleep.<br>Check that your computer stays awake and dsh-zen-remote is running.']
+        zh: ['电脑端未在线', '请确认电脑已唤醒并正在运行 DSH。<br>连接恢复后会自动重试。'],
+        en: ['Desktop Offline', 'Check that your computer is awake and running DSH.<br>We’ll retry automatically.']
       },
       entitlement_paused: {
-        zh: ['托管接入已暂停', '当前设备的托管访问状态已暂停。<br>请在网关控制面板核对访问状态后再试。'],
-        en: ['Hosted Access Paused', 'Hosted access for this device is currently paused.<br>Check your gateway control panel status and try again.']
+        zh: ['托管接入已暂停', '请在电脑上检查托管接入状态，恢复后重试。'],
+        en: ['Hosted Access Paused', 'Check hosted access on your computer, then retry.']
       },
       edge_outage: {
-        zh: ['接入节点暂不可达', '边缘接入节点当前无响应或正在恢复中。<br>将在连接恢复后自动重连，请稍候。'],
-        en: ['Edge Node Unavailable', 'The access node timed out or is recovering.<br>This page will reconnect automatically once reachable.']
+        zh: ['接入节点暂不可达', '暂时无法连接，稍后会自动重试。'],
+        en: ['Edge Node Unavailable', 'Unable to connect. We’ll retry automatically.']
       },
       fallback: {
-        zh: ['离线', '无法连接到 DSH 服务器。<br>请在服务器侧确认网关与 DSH 仍在运行。'],
-        en: ['Offline', 'Cannot reach the DSH server.<br>Check on the server side that the gateway and DSH are still running.']
+        zh: ['离线', '请检查网络连接，稍后会自动重试。'],
+        en: ['Offline', 'Check your connection. We’ll retry automatically.']
       }
     }
-    var pair = (COPY[reason] || COPY.fallback)[zh ? 'zh' : 'en']
+    var copy = Object.prototype.hasOwnProperty.call(COPY, reason) ? COPY[reason] : COPY.fallback
+    var pair = copy[zh ? 'zh' : 'en']
     document.title = pair[0] + ' · Zen Remote'
     document.querySelector('h1').textContent = pair[0]
     document.querySelector('p').innerHTML = pair[1]
+    var retry = document.querySelector('button')
+    retry.textContent = zh ? '重试' : 'Retry'
     var attempt = 0
     try {
       attempt = Math.min(3, Math.max(0, Number(sessionStorage.getItem('dsh_offline_retry') || 0) | 0))
@@ -75,11 +92,14 @@
     } catch (e) {}
     var baseDelay = Math.min(30000, 5000 * Math.pow(2, attempt))
     var delay = Math.round(baseDelay * (0.8 + Math.random() * 0.4))
-    if (typeof setTimeout === 'function') {
-      setTimeout(function () { location.reload() }, delay)
-    } else {
-      setInterval(function () { location.reload() }, delay)
+    function reconnect() {
+      if (retry.disabled) return
+      retry.disabled = true
+      location.reload()
     }
+    retry.onclick = reconnect
+    if (typeof setTimeout === 'function') setTimeout(reconnect, delay)
+    else setInterval(reconnect, delay)
   </script>
 </body>
 </html>

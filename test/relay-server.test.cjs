@@ -73,6 +73,7 @@ function makeParts(name, overrides = {}) {
     },
     ...(overrides.parentOf ? { parentOf: overrides.parentOf } : {}),
     deferredRewinds,
+    hasRewind: overrides.hasRewind,
     ...(overrides.getAllowRemoteEnvironments ? { getAllowRemoteEnvironments: overrides.getAllowRemoteEnvironments } : {}),
     ...(overrides.getApiFetch ? { getApiFetch: overrides.getApiFetch } : {}),
     ...(overrides.uploadCapBytes !== undefined ? { uploadCapBytes: overrides.uploadCapBytes } : {}),
@@ -3062,6 +3063,24 @@ test('0.3.0-alpha.1 execHostOption/*: defaults closed (forbidden-method), honors
     }, AUTH))
     assert.equal(listOk.status, 200)
     assert.equal((await listOk.json()).ok, true)
+  } finally {
+    await server.stop()
+  }
+})
+
+test('0.3.0-rc.1: missing rewind service is reported only after checking the share', async () => {
+  const parts = makeParts('no-rewind', { hasRewind: () => false })
+  const server = await startServer(parts.handler)
+  const url = '/_dsh/zen-remote/relay/v1/invoke'
+  const call = () => server.fetch(url, post(url, {
+    namespace: 'rewind', method: 'rewind', args: { request: { sessionId: 's1', retractedUserMessageId: 'm' } },
+  }, AUTH))
+  try {
+    assert.equal((await call()).status, 403)
+    parts.store.share('s1')
+    assert.deepEqual(await (await call()).json(), { ok: false, error: { code: 'gateway/invocation-unavailable' } })
+    assert.equal(parts.calls.length, 0)
+    assert.equal(parts.deferredRewinds.has('s1'), false)
   } finally {
     await server.stop()
   }

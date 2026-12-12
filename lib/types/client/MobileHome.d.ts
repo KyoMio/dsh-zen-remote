@@ -1,7 +1,14 @@
 import type { PropsLocale, PropsRuntime, PropsStore } from '@deepseek-ai/dsh-client-ui-slots';
-import type { SessionId, UsePendingInteractions, WorkspaceId } from './compat/types.ts';
+import type { ConnectionStateLike, SessionId, UseConnectionState, UsePendingInteractions, WorkspaceId } from './compat/types.ts';
 import { NS } from './locales.ts';
 import type { createNavStore } from './nav-store.ts';
+export type MobileConnectionBannerState = 'offline' | 'disconnected' | 'connecting';
+export declare function resolveMobileConnectionBanner(input: {
+    connectionState: ConnectionStateLike | undefined;
+    browserOffline: boolean;
+    revalidationUnreachable: boolean;
+    liveCatalogReady: boolean;
+}): MobileConnectionBannerState | null;
 export type MobileHomeProps = PropsRuntime<'shell.overlay'> & PropsStore<ReturnType<typeof createNavStore>> & PropsLocale<typeof NS> & {
     openSession: (id: SessionId) => void;
     startSession: (workspaceId?: WorkspaceId) => void;
@@ -12,6 +19,8 @@ export type MobileHomeProps = PropsRuntime<'shell.overlay'> & PropsStore<ReturnT
      * undefined（见组件里 EMPTY_PENDING_HOOK 兜底）。
      */
     useSessionPendingInteraction?: UsePendingInteractions;
+    useConnectionState?: UseConnectionState;
+    reconnectHost?: () => void;
 };
 /**
  * The site's own favicon, read at runtime from `document.head` (real-device
@@ -35,5 +44,5 @@ export declare function resolveSiteIcon(raw: string | undefined, origin: string)
  * all navigation from the injected official actions; nothing here reads the
  * official DOM.
  */
-export declare function MobileHome({ useSessions, useWorkspaces, useSessionPendingInteraction, useStore, actions, openSession, startSession, downloadSessionLog, archiveSession, t, }: MobileHomeProps): import("react").JSX.Element | null;
+export declare function MobileHome({ useSessions, useWorkspaces, useSessionPendingInteraction, useConnectionState, reconnectHost, useStore, actions, openSession, startSession, downloadSessionLog, archiveSession, t, }: MobileHomeProps): import("react").JSX.Element | null;
 //# sourceMappingURL=MobileHome.d.ts.map

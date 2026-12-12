@@ -44,7 +44,7 @@ import { createActivityTracker, createParentIndex, seedParentIndexFromSnapshots,
 import { ADMIN_ROUTE_PREFIX, admitRejectionCode, createAdminHandler } from './admin-routes.js'
 import type { AdminHandlerOptions, SessionQueryLike } from './admin-routes.js'
 import { CLIENT_ROUTE_PREFIX, createClientHandler } from './client-routes.js'
-import { responseJson, sameOriginPost } from './http.js'
+import { guardRemoteConnection, responseJson, sameOriginPost } from './http.js'
 import { createDeferredRewindTracker, isBlankSession, isFirstTurnStart, onSessionCreated, restoreBusy } from './share-ops.js'
 import type { AgentStatusLike, TurnBoundaryLike } from './share-ops.js'
 import type { AdminAdmission } from './admin-routes.js'
@@ -1053,6 +1053,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     refreshGatewayDevices: () => servingGatewayDevices?.() ?? Promise.resolve(undefined),
   })
   if (servesRole(effective.values.role)) {
+    // Run before DSH's own webserver/request listener for browser QR login.
+    ctx.on('webserver/request', guardRemoteConnection, { prepend: true })
     // A row that switched from client to host must not leave a stale relay
     // client where getRelayClient() can find it (T23a-fix) — and no stale
     // pool either where getRelayPool() can (MS-5; a peer row rebuilds its
@@ -1642,10 +1644,12 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           ? webCtx.webServer.register({
               kind: 'prefix',
               path: '/_dsh/zen-remote/hosted',
+              // The gateway authenticates these internal calls with its per-process secret.
+              auth: 'anonymous',
               handler: async (req, res) => {
-                const supplied = String(req.headers['x-zen-remote-hosted-secret'] || '')
-                const expected = servingHostedSecret ?? ''
-                if (expected === '' || supplied.length !== expected.length || !timingSafeEqual(Buffer.from(supplied), Buffer.from(expected))) {
+                const supplied = Buffer.from(String(req.headers['x-zen-remote-hosted-secret'] || ''))
+                const expected = Buffer.from(servingHostedSecret ?? '')
+                if (!expected.length || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
                   responseJson(res, 403, { ok: false, reason: 'forbidden' })
                   return
                 }
@@ -1676,7 +1680,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
                     return
                   }
                   if (subPath === '/_dsh/zen-remote/hosted/direct-signal') {
-                    if (servingHostedDirectSignal === undefined) {
+                    if (servingHostedDirectSignal === undefined || webCtx.webServer.protocol === 'https:') {
                       responseJson(res, 503, { ok: false, reason: 'direct-unavailable' })
                       return
                     }
@@ -1848,6 +1852,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           // child→parent chain the activity tracker keeps fresh.
           parentOf: parentIndex.parentOf,
           deferredRewinds,
+          hasRewind: () => typeof (reflectNow()?.get('rewind') as { rewind?: unknown } | undefined)?.rewind === 'function',
           // Live volatile read per request (default false).
           getAllowRemoteEnvironments: () => resolveConfig(config, readFileConfig(), process.env).values.allowRemoteEnvironments,
           serverInfo: {

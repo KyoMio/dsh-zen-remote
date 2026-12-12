@@ -805,5 +805,335 @@ test('inject.js: speculative t=0 /api/session/list prefetch rewrites rpcId once 
   assert.equal(networkCalls.length, 3, 'second unfiltered request hits network after prefetch is consumed')
 })
 
+test('MobileHome: the connection banner follows catalog readiness and connectivity', async () => {
+  const { en, zh } = await import('../src/client/locales.ts')
+
+  assert.equal(typeof zh.connConnecting, 'string')
+  assert.equal(typeof en.connConnecting, 'string')
+  assert.ok(zh.loadingSessions && en.loadingSessions)
+
+  // Verify resolveMobileConnectionBanner pure helper compiled into lib/client.js.
+  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
+  const patched = bundle.replace(
+    '__modules["client/index.js"](__localRequire, module, module.exports);',
+    'return { home: __localRequire("./client/MobileHome.js") };',
+  )
+  let mods
+  new Function('window', patched)({
+    __ModuleLoader__: {
+      load(reg) {
+        mods = reg.factory(() => new Proxy({}, { get: () => () => null }))
+      },
+    },
+  })
+  assert.equal(typeof mods.home.resolveMobileConnectionBanner, 'function', 'MobileHome must export resolveMobileConnectionBanner')
+  assert.equal(mods.home.resolveMobileConnectionBanner({ connectionState: 'connected', browserOffline: false, revalidationUnreachable: false, liveCatalogReady: true }), null)
+  assert.equal(mods.home.resolveMobileConnectionBanner({ connectionState: 'connected', browserOffline: false, revalidationUnreachable: true, liveCatalogReady: true }), null)
+  assert.equal(mods.home.resolveMobileConnectionBanner({ connectionState: 'connecting', browserOffline: false, revalidationUnreachable: false, liveCatalogReady: false }), 'connecting')
+  assert.equal(mods.home.resolveMobileConnectionBanner({ connectionState: undefined, browserOffline: false, revalidationUnreachable: false, liveCatalogReady: false }), 'connecting')
+  assert.equal(mods.home.resolveMobileConnectionBanner({ connectionState: 'disconnected', browserOffline: false, revalidationUnreachable: false, liveCatalogReady: true }), 'disconnected')
+  assert.equal(mods.home.resolveMobileConnectionBanner({ connectionState: 'connected', browserOffline: true, revalidationUnreachable: false, liveCatalogReady: true }), 'offline')
+})
+
+async function launchFixture(standalone = false, overrides = {}) {
+  const vm = await import('node:vm')
+  const injectSrc = readFileSync(join(ROOT, 'pwa', 'inject.js'), 'utf8')
+  const makeEl = (tag) => {
+    const el = {
+      tagName: String(tag || 'DIV').toUpperCase(),
+      id: '',
+      textContent: '',
+      innerHTML: '',
+      style: { cssText: '' },
+      children: [],
+      parentNode: null,
+      attributes: {},
+      listeners: {},
+      get childElementCount() { return this.children.length },
+      get firstElementChild() { return this.children[0] || null },
+      appendChild(child) { child.parentNode = this; this.children.push(child); return child },
+      remove() {
+        if (!this.parentNode) return
+        this.parentNode.children = this.parentNode.children.filter((c) => c !== this)
+        this.parentNode = null
+      },
+      setAttribute(k, v) { this.attributes[k] = String(v) },
+      removeAttribute(k) { delete this.attributes[k] },
+      getAttribute(k) { return this.attributes[k] ?? null },
+      hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) },
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) },
+      querySelector(sel) {
+        if (sel === '[data-mobile-nav="home"]') return this._findByAttr('data-mobile-nav', 'home')
+        if (sel === '[data-mobile-nav="home-row"]') return this._findByAttr('data-mobile-nav', 'home-row')
+        if (sel === '[data-mobile-nav="home-empty"]') return this._findByAttr('data-mobile-nav', 'home-empty')
+        if (sel === '[data-mobile-nav="home-loading"]') return this._findByAttr('data-mobile-nav', 'home-loading')
+        if (sel === '[data-dsh-boot]') return this.children.find((c) => c.hasAttribute('data-dsh-boot')) || null
+        if (sel === '[data-act="retry"]') return this._findByAttr('data-act', 'retry')
+        return null
+      },
+      _findByAttr(k, v) {
+        for (const c of this.children) {
+          if (c.getAttribute(k) === v) return c
+          const nested = c._findByAttr?.(k, v)
+          if (nested) return nested
+        }
+        return null
+      },
+    }
+    return el
+  }
+
+  const body = makeEl('body')
+  const boot = makeEl('div'); boot.id = 'dsh-zen-boot'
+  const bootMsg = boot.appendChild(makeEl('div'))
+  bootMsg.id = 'dsh-zen-boot-msg'
+  bootMsg.textContent = 'Starting…'
+  const retry = boot.appendChild(makeEl('button'))
+  retry.setAttribute('data-act', 'retry')
+  retry.hidden = true
+  const root = makeEl('div'); root.id = 'root'
+  body.appendChild(boot)
+  body.appendChild(root)
+
+  const findById = (node, id) => {
+    if (node.id === id) return node
+    for (const c of node.children) {
+      const hit = findById(c, id)
+      if (hit) return hit
+    }
+    return null
+  }
+
+  const winListeners = {}
+  const swListeners = {}
+  const timers = []
+  const intervals = []
+  const navigations = []
+  const sessionStore = new Map()
+  const win = {
+    location: { origin: 'https://d.example', pathname: '/', replace: (url) => navigations.push(url) },
+    matchMedia: (query) => ({ matches: query.includes('767px') }),
+    fetch: async () => Response.json({
+      type: 'server-response',
+      result: { ok: true, value: { items: [
+        { sessionId: 'allowed' }, { sessionId: 'other' }, { sessionId: 'child', origin: 'subagent' },
+      ] } },
+    }),
+    Response,
+    URL,
+    localStorage: {
+      getItem: (key) => key === 'dsh-mobile-nav.workspace' ? 'pinned' :
+        JSON.stringify(['missing', 'allowed', 'child', 'other'].map((id) => ({
+          id, displayTitle: '<b>' + id, workspaceIds: [id === 'other' ? 'second' : 'pinned'],
+        }))),
+      removeItem() {},
+    },
+    sessionStorage: {
+      getItem: (k) => (sessionStore.has(k) ? sessionStore.get(k) : null),
+      setItem: (k, v) => { sessionStore.set(k, String(v)) },
+    },
+    Notification: { permission: 'default' },
+    navigator: {
+      language: 'zh-CN',
+      standalone,
+      serviceWorker: {
+        addEventListener: (t, fn) => { (swListeners[t] ||= []).push(fn) },
+        register: async () => ({}),
+        ready: Promise.resolve({}),
+      },
+    },
+    document: {
+      readyState: 'loading',
+      documentElement: { getAttribute: () => null },
+      head: makeEl('head'),
+      body,
+      createElement: (tag) => makeEl(tag),
+      addEventListener(type, fn) { if (type === 'readystatechange') this.interactive = fn },
+      getElementById: (id) => findById(body, id),
+    },
+    addEventListener: (t, fn) => { (winListeners[t] ||= []).push(fn) },
+    removeEventListener: (t, fn) => { winListeners[t] = (winListeners[t] || []).filter((listener) => listener !== fn) },
+    dispatchEvent: (ev) => { for (const fn of winListeners[ev.type] || []) fn(ev); return true },
+    __DSH_PWA__: { lang: 'en', hosted: { routeId: 'r1' } },
+    ...overrides,
+  }
+
+  const sandbox = {
+    window: win,
+    document: win.document,
+    navigator: win.navigator,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+    location: win.location,
+    CustomEvent: globalThis.CustomEvent,
+    Response,
+    URL,
+    Date,
+    Math,
+    Object,
+    JSON,
+    Promise,
+    setTimeout: (fn, ms) => { const entry = { fn, ms, cleared: false }; timers.push(entry); return timers.length },
+    clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true },
+    setInterval: (fn, ms) => { const entry = { fn, ms, cleared: false }; intervals.push(entry); return intervals.length },
+    clearInterval: (id) => { if (intervals[id - 1]) intervals[id - 1].cleared = true },
+    console,
+  }
+  vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+  win.__DSH_PWA__.startBootShell(boot)
+  win.document.interactive()
+  const transport = (phase) => win.dispatchEvent(new CustomEvent('dsh-pwa:connection-state', { detail: { phase } }))
+  const revalidate = (status, reason) => {
+    for (const fn of swListeners.message) fn({ data: { type: 'dsh-pwa-revalidation-status', status, reason } })
+  }
+  const advanceTo = (ms) => {
+    for (const t of timers) {
+      if (!t.cleared && t.ms <= ms) {
+        t.cleared = true
+        t.fn()
+      }
+    }
+  }
+
+  return { boot, bootMsg, retry, win, advanceTo, transport, revalidate, findById, body, root, navigations, swListeners, intervals, makeEl }
+}
+
+test('phone startup diagnostics omit page error text', async () => {
+  const diagnostics = []
+  const { win } = await launchFixture(true, {
+    fetch: async (url, init) => {
+      if (url === '/pwa/diag') diagnostics.push(JSON.parse(init.body))
+      return Response.json({})
+    },
+  })
+  win.dispatchEvent({ type: 'error', message: 'private workspace name' })
+  assert.equal(diagnostics.find((item) => item.ev === 'pageerror')?.detail, 'error')
+  assert.doesNotMatch(JSON.stringify(diagnostics), /private workspace name/)
+})
+
+test('standalone startup keeps one splash, without a second workspace stream or provisional list', async () => {
+  for (const warm of [false, true]) {
+    let reads = 0
+    let sockets = 0
+    const { boot, bootMsg, win, body, root, makeEl, intervals, advanceTo, retry } = await launchFixture(true, {
+      localStorage: {
+        getItem: (key) => warm && key === 'dsh-mobile-nav.session-list'
+          ? JSON.stringify([{ id: 'allowed', displayTitle: 'Example', workspaceIds: [] }]) : null,
+        removeItem() {},
+      },
+      WebSocket: class { constructor() { sockets++ } },
+      fetch: async (url) => {
+        if (url === '/api/session/list') reads++
+        return Response.json({ type: 'server-response', result: { ok: true, value: { items: [{ sessionId: 'allowed' }] } } })
+      },
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(reads, 1, 'session prefetch still runs')
+    assert.equal(sockets, 0)
+    assert.equal(win.__DSH_PWA__.launchList, undefined)
+    assert.equal(boot.children.some((el) => el.className === 'zb-list'), false)
+    assert.equal(bootMsg.textContent, 'Starting…')
+
+    const check = () => { for (const iv of intervals) if (!iv.cleared) iv.fn() }
+    const home = root.appendChild(makeEl('div'))
+    home.setAttribute('data-mobile-nav', 'home')
+    home.setAttribute('aria-hidden', 'false')
+    home.setAttribute('aria-busy', 'true')
+    check()
+    assert.equal(boot.parentNode, body, 'mounting the home frame alone does not expose an unfinished list')
+    advanceTo(20000)
+    assert.equal(retry.hidden, false, 'a stalled catalog still offers a retry')
+    const row = home.appendChild(makeEl(warm ? 'button' : 'li'))
+    row.setAttribute('data-mobile-nav', warm ? 'home-row' : 'home-empty')
+    home.setAttribute('aria-busy', 'false')
+    check()
+    assert.equal(boot.parentNode, null, 'both a real row and a confirmed empty state can release the splash')
+    home.setAttribute('aria-busy', 'true')
+    check()
+    assert.equal(boot.parentNode, null, 'refreshes do not cover an already usable home')
+  }
+})
+
+test('a previously cached mobile client cannot flash its placeholder rows before the real list', async () => {
+  const { body, root, boot, intervals, makeEl } = await launchFixture(true)
+  const home = root.appendChild(makeEl('div'))
+  home.setAttribute('data-mobile-nav', 'home')
+  home.setAttribute('aria-hidden', 'false')
+  const placeholders = home.appendChild(makeEl('li'))
+  placeholders.setAttribute('data-mobile-nav', 'home-loading')
+  const check = () => { for (const iv of intervals) if (!iv.cleared) iv.fn() }
+  check()
+  assert.equal(boot.parentNode, body)
+  home.setAttribute('aria-hidden', 'true')
+  check()
+  assert.equal(boot.parentNode, null, 'a hidden home does not block the session page')
+})
+
+test('inject.js: one startup status and action follow elapsed time and explicit failures', async () => {
+  const { boot, bootMsg, retry, win, advanceTo, transport, revalidate, findById, body, root, navigations, swListeners, intervals, makeEl } = await launchFixture()
+  for (const phase of ['road-b', 'direct', 'reconnecting']) transport(phase)
+  advanceTo(7999)
+  assert.equal(bootMsg.textContent, 'Starting…')
+  assert.equal(retry.hidden, true)
+  advanceTo(8000)
+  assert.match(bootMsg.textContent, /Preparing/)
+  assert.equal(retry.hidden, true, 'preparation has no action')
+
+  win.navigator.onLine = false
+  win.dispatchEvent(new CustomEvent('offline'))
+  assert.match(bootMsg.textContent, /offline/)
+  assert.equal(retry.hidden, false)
+  win.navigator.onLine = true
+  win.dispatchEvent(new CustomEvent('online'))
+  assert.match(bootMsg.textContent, /Preparing/)
+  advanceTo(19999)
+  assert.equal(retry.hidden, true)
+  advanceTo(20000)
+  assert.match(bootMsg.textContent, /longer than usual/)
+  assert.equal(retry.hidden, false)
+  assert.deepEqual(navigations, [], 'a slow startup never retries by itself')
+
+  boot.remove()
+  revalidate('unreachable', 'desktop_offline')
+  assert.equal(findById(body, 'dsh-zen-boot'), boot, 'a missing shell is restored in place')
+  assert.match(bootMsg.textContent, /computer is offline/)
+  assert.equal(retry.hidden, false)
+  revalidate('unreachable', 'entitlement_paused')
+  transport('direct')
+  advanceTo(30000)
+  assert.match(bootMsg.textContent, /paused/, 'an explicit issue stays actionable past the CSS fallback deadline')
+  assert.equal(boot.getAttribute('data-state'), 'issue')
+  assert.equal(retry.hidden, false)
+  revalidate('reachable')
+  assert.match(bootMsg.textContent, /longer than usual/, 'recovery resumes the current wait phase')
+  assert.equal(boot.getAttribute('data-state'), 'slow')
+  assert.equal(body.children.length, 2, 'only the root and original shell are attached')
+  retry.listeners.click[0]()
+  assert.deepEqual(navigations, ['/?__dsh_pwa_retry=1'])
+  navigations.length = 0
+
+  // Shell updated before real UI mounts triggers a single guarded reload
+  for (const fn of swListeners.message || []) fn({ data: { type: 'dsh-pwa-shell-updated' } })
+  for (const fn of swListeners.message || []) fn({ data: { type: 'dsh-pwa-shell-updated' } })
+  assert.deepEqual(navigations, ['/?__dsh_pwa_retry=1'], 'shell update bypasses cached HTML exactly once')
+
+  const placeholder = root.appendChild(makeEl('div'))
+  placeholder.setAttribute('data-dsh-boot', '')
+  for (const iv of intervals) { if (!iv.cleared) iv.fn() }
+  assert.equal(findById(body, 'dsh-zen-boot'), boot)
+  placeholder.remove()
+  const frame = root.appendChild(makeEl('div'))
+  for (const iv of intervals) { if (!iv.cleared) iv.fn() }
+  assert.equal(findById(body, 'dsh-zen-boot'), boot, 'a bare React frame is not a usable phone home')
+  frame.setAttribute('data-mobile-nav', 'home')
+  for (const iv of intervals) { if (!iv.cleared) iv.fn() }
+  assert.equal(findById(body, 'dsh-zen-boot'), boot, 'no rows and no empty state yet')
+  frame.appendChild(makeEl('button')).setAttribute('data-mobile-nav', 'home-row')
+  for (const iv of intervals) { if (!iv.cleared) iv.fn() }
+  assert.equal(findById(body, 'dsh-zen-boot'), null, 'real UI dismisses the shell even without MutationObserver')
+  revalidate('unreachable', 'edge_outage')
+  assert.equal(body.children.length, 1, 'a connection event never covers mounted UI')
+})
+
 
 

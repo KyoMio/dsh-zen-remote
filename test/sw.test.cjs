@@ -365,7 +365,8 @@ test('sw: warm navigation serves the precached offline page and recovers at the 
   online = false
   const offline = await (await dispatchFetch(sw, req)).text()
   assert.strictEqual(offline, OFFLINE_PAGE)
-  assert.match(offline, /<h1>Offline<\/h1>/)
+  assert.match(offline, /<h1 role="status">Offline<\/h1>/)
+  assert.match(offline, /data-act="retry"/)
 
   online = true
   assert.strictEqual(await (await dispatchFetch(sw, req)).text(), '<h1>Session page</h1>')

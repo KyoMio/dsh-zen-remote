@@ -21,6 +21,8 @@
   var pingTimer = null
   var lastPongAt = 0
   var restartTimer = null
+  var iceConnectTimer = null
+  var iceDisconnectTimer = null
   var restartAttempt = 0
   var connecting = false
 
@@ -32,6 +34,29 @@
     fallbacks: 0,
     iceRestarts: 0,
     rttMs: null
+  }
+
+  function emitConnectionState(phase, reason) {
+    var detail = {
+      phase: phase,
+      mode: mode,
+      reason: reason || '',
+      updatedAt: Date.now()
+    }
+    pwa.connectionState = detail
+    if (typeof pwa.diag === 'function') {
+      pwa.diag('rtc-' + phase, reason || '')
+    }
+    if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      try {
+        window.dispatchEvent(new CustomEvent('dsh-pwa:connection-state', { detail: detail }))
+      } catch (e) {}
+    }
+  }
+
+  function clearIceTimers() {
+    if (iceConnectTimer) { clearTimeout(iceConnectTimer); iceConnectTimer = null }
+    if (iceDisconnectTimer) { clearTimeout(iceDisconnectTimer); iceDisconnectTimer = null }
   }
 
   pwa.directStats = function () {
@@ -52,13 +77,15 @@
   }
 
   function fallbackToRoadB(reason, shouldRestart) {
+    clearIceTimers()
+    connecting = false
     if (mode === 'direct') stats.fallbacks += 1
     mode = 'road-b'
     stats.mode = 'road-b'
     if (pingTimer) { clearInterval(pingTimer); pingTimer = null }
     pendingHttp.forEach(function (entry) {
       if (entry.started) {
-        try { entry.controller.error(new Error('direct-fallback:' + reason)) } catch (e) {}
+        try { entry.controller && entry.controller.error(new Error('direct-fallback:' + reason)) } catch (e) {}
       } else if (entry.nonIdempotent) {
         entry.reject(new Error('direct-fallback-non-idempotent:' + reason))
       } else {
@@ -68,10 +95,13 @@
     pendingHttp.clear()
     pendingWs.forEach(function (ws) { ws._closeFromBridge(1006, reason) })
     pendingWs.clear()
-    try { if (dc) dc.close() } catch (e) {}
-    try { if (pc) pc.close() } catch (e) {}
+    var channel = dc
+    var peer = pc
     dc = null
     pc = null
+    try { if (channel) channel.close() } catch (e) {}
+    try { if (peer) peer.close() } catch (e) {}
+    emitConnectionState('road-b', reason)
     if (shouldRestart) scheduleIceRestart()
   }
 
@@ -117,11 +147,20 @@
       var h = pendingHttp.get(id)
       if (!h) return
       h.started = true
+      var status = msg.status || 200
+      if (status === 401 && h.path && h.path.indexOf('/api/') === 0) {
+        h.authRejected = true
+      }
       var headers = new Headers(msg.headers || {})
+      if (status === 101 || status === 204 || status === 205 || status === 304) {
+        h.controller = null
+        h.resolve(new Response(null, { status: status, headers: headers }))
+        return
+      }
       var stream = new ReadableStream({
         start: function (controller) { h.controller = controller }
       })
-      h.resolve(new Response(stream, { status: msg.status || 200, headers: headers }))
+      h.resolve(new Response(stream, { status: status, headers: headers }))
       return
     }
     if (t === 'resChunk') {
@@ -138,6 +177,9 @@
       if (he.controller) {
         if (msg.error) he.controller.error(new Error(msg.error))
         else he.controller.close()
+      }
+      if (he.authRejected && mode === 'direct') {
+        fallbackToRoadB('direct-auth-rejected', true)
       }
       return
     }
@@ -181,6 +223,9 @@
         pendingWs.delete(id)
         ws._rxChunks = null
         ws._closeFromBridge(msg.code || 1000, msg.reason || '')
+        if (mode === 'direct' && (msg.code === 1008 || msg.reason === 'upgrade-failed')) {
+          fallbackToRoadB('direct-auth-rejected', true)
+        }
       }
     }
   }
@@ -188,6 +233,8 @@
   function connectDirect() {
     if (connecting) return
     connecting = true
+    clearIceTimers()
+    emitConnectionState(restartAttempt > 0 ? 'reconnecting' : 'connecting', restartAttempt > 0 ? 'ice-restart' : 'boot')
     var stuns = Array.isArray(pwa.hosted.stunServers) ? pwa.hosted.stunServers : []
     var iceServers = stuns.map(function (u) { return { urls: u } })
     var peer = new RTCPeerConnection({ iceServers: iceServers })
@@ -197,18 +244,36 @@
 
     channel.onopen = function () {
       if (dc !== channel) return
+      clearIceTimers()
       mode = 'direct'
       stats.mode = 'direct'
       restartAttempt = 0
+      emitConnectionState('direct', 'channel-open')
       startWatchdog()
     }
     channel.onclose = function () { if (dc === channel) fallbackToRoadB('dc-closed', true) }
     channel.onerror = function () { if (dc === channel) fallbackToRoadB('dc-error', true) }
-    channel.onmessage = onDcMessage
+    channel.onmessage = function (ev) { if (dc === channel) onDcMessage(ev) }
     peer.oniceconnectionstatechange = function () {
       if (pc !== peer) return
-      if (peer.iceConnectionState === 'failed' || peer.iceConnectionState === 'closed' || peer.iceConnectionState === 'disconnected') {
-        fallbackToRoadB('ice-' + peer.iceConnectionState, true)
+      var st = peer.iceConnectionState
+      if (st === 'connected' || st === 'completed') {
+        if (iceDisconnectTimer) { clearTimeout(iceDisconnectTimer); iceDisconnectTimer = null }
+        return
+      }
+      if (st === 'failed' || st === 'closed') {
+        fallbackToRoadB('ice-' + st, true)
+        return
+      }
+      if (st === 'disconnected' && mode === 'direct' && dc && dc.readyState === 'open') {
+        if (!iceDisconnectTimer) {
+          iceDisconnectTimer = setTimeout(function () {
+            iceDisconnectTimer = null
+            if (pc === peer && peer.iceConnectionState === 'disconnected') {
+              fallbackToRoadB('ice-disconnected', true)
+            }
+          }, 2000)
+        }
       }
     }
 
@@ -218,6 +283,7 @@
     }
 
     peer.createOffer().then(function (offer) {
+      if (pc !== peer) return
       return peer.setLocalDescription(offer).then(function () {
         if (peer.iceGatheringState === 'complete') return
         return new Promise(function (resolve) {
@@ -227,6 +293,7 @@
           }
         })
       }).then(function () {
+        if (pc !== peer) return
         var signalCtrl = typeof AbortController === 'function' ? new AbortController() : null
         var signalTimer = signalCtrl ? setTimeout(function () { try { signalCtrl.abort() } catch (e) {} }, 8000) : null
         return NativeFetch('/pwa/direct/signal', Object.assign({
@@ -244,9 +311,11 @@
         })
       })
     }).then(function (res) {
+      if (pc !== peer) return
       if (!res.ok) throw new Error('signal-' + res.status)
       return res.json()
     }).then(function (ans) {
+      if (pc !== peer) return
       connecting = false
       if (!ans || !ans.ok || !ans.answerSdp) {
         fallbackToRoadB('no-answer', true)
@@ -254,14 +323,23 @@
       }
       sessionId = ans.sessionId || sessionId
       return peer.setRemoteDescription({ type: ans.answerType || 'answer', sdp: ans.answerSdp }).then(function () {
+        if (pc !== peer) return
         if (Array.isArray(ans.candidates)) {
           ans.candidates.forEach(function (c) {
             if (c && c.candidate) peer.addIceCandidate({ candidate: c.candidate, sdpMid: c.mid || '0' }).catch(function () {})
           })
         }
+        if (pc === peer && dc === channel && channel.readyState !== 'open' && !iceConnectTimer) {
+          iceConnectTimer = setTimeout(function () {
+            iceConnectTimer = null
+            if (pc === peer && dc === channel && channel.readyState !== 'open') {
+              fallbackToRoadB('ice-connect-timeout', true)
+            }
+          }, 8000)
+        }
       })
     }).catch(function () {
-      connecting = false
+      if (pc !== peer) return
       fallbackToRoadB('signal-error', true)
     })
   }
@@ -276,6 +354,7 @@
       if (prefetched) return prefetched
     }
     var urlStr = typeof input === 'string' ? input : (input && input.url ? input.url : '')
+    if (input instanceof URL) urlStr = input.href
     var parsed
     try { parsed = new URL(urlStr, window.location.origin) } catch (e) {
       stats.roadBRequests += 1
@@ -297,6 +376,10 @@
       Object.keys(rawHdrs).forEach(function (k) { hdrs[k] = String(rawHdrs[k]) })
     }
     var bodyPromise = Promise.resolve(null)
+    if (typeof Request === 'function' && input instanceof Request && input.body != null && (!init || init.body == null)) {
+      stats.roadBRequests += 1
+      return NativeFetch(input, init)
+    }
     if (init && init.body != null) {
       if (typeof init.body === 'string') {
         bodyPromise = Promise.resolve(new TextEncoder().encode(init.body))
@@ -319,6 +402,7 @@
         }
         stats.directRequests += 1
         pendingHttp.set(id, {
+          path: parsed.pathname,
           started: false,
           nonIdempotent: !isIdempotent,
           resolve: resolve,
@@ -361,6 +445,19 @@
 
     var id = 'w' + (++reqSeq)
     var listeners = { open: [], message: [], close: [], error: [] }
+    function dispatchWs(evName, propName, evObj) {
+      var propFn = wsObj[propName]
+      if (typeof propFn === 'function') propFn(evObj)
+      var list = listeners[evName] ? listeners[evName].slice() : []
+      if (listeners[evName]) {
+        listeners[evName] = listeners[evName].filter(function (item) {
+          return !item.once || list.indexOf(item) === -1
+        })
+      }
+      for (var li = 0; li < list.length; li += 1) {
+        list[li].fn(evObj)
+      }
+    }
     var wsObj = {
       CONNECTING: WS_CONNECTING,
       OPEN: WS_OPEN,
@@ -377,10 +474,14 @@
       onclose: null,
       onerror: null,
       _rxChunks: null,
-      addEventListener: function (ev, fn) { if (listeners[ev]) listeners[ev].push(fn) },
+      addEventListener: function (ev, fn, opts) {
+        if (listeners[ev] && typeof fn === 'function') {
+          listeners[ev].push({ fn: fn, once: Boolean(opts && opts.once) })
+        }
+      },
       removeEventListener: function (ev, fn) {
         if (!listeners[ev]) return
-        listeners[ev] = listeners[ev].filter(function (f) { return f !== fn })
+        listeners[ev] = listeners[ev].filter(function (f) { return f.fn !== fn })
       },
       send: function (data) {
         if (wsObj.readyState !== WS_OPEN || !dc || dc.readyState !== 'open') throw new Error('WebSocket is not open')
@@ -408,25 +509,27 @@
       },
       _openFromBridge: function () {
         wsObj.readyState = WS_OPEN
-        var ev = { type: 'open' }
-        if (typeof wsObj.onopen === 'function') wsObj.onopen(ev)
-        listeners.open.forEach(function (f) { f(ev) })
+        dispatchWs('open', 'onopen', { type: 'open' })
       },
       _messageFromBridge: function (bytes, isBin) {
         var data = isBin
           ? (wsObj.binaryType === 'blob' && typeof Blob === 'function' ? new Blob([bytes]) : bytes.slice().buffer)
           : new TextDecoder().decode(bytes)
-        var ev = { type: 'message', data: data }
-        if (typeof wsObj.onmessage === 'function') wsObj.onmessage(ev)
-        listeners.message.forEach(function (f) { f(ev) })
+        dispatchWs('message', 'onmessage', { type: 'message', data: data })
       },
       _closeFromBridge: function (code, reason) {
         if (wsObj.readyState === WS_CLOSED) return
         wsObj.readyState = WS_CLOSED
         wsObj._rxChunks = null
-        var ev = { type: 'close', code: code, reason: reason }
-        if (typeof wsObj.onclose === 'function') wsObj.onclose(ev)
-        listeners.close.forEach(function (f) { f(ev) })
+        if (code === 1006) {
+          dispatchWs('error', 'onerror', { type: 'error' })
+        }
+        dispatchWs('close', 'onclose', {
+          type: 'close',
+          code: code,
+          reason: reason,
+          wasClean: code === 1000
+        })
       }
     }
     pendingWs.set(id, wsObj)
@@ -446,6 +549,7 @@
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', function () {
       if (document.visibilityState === 'hidden') {
+        if (restartTimer) { clearTimeout(restartTimer); restartTimer = null }
         fallbackToRoadB('visibility-hidden', false)
       } else {
         fallbackToRoadB('visibility-resume', true)

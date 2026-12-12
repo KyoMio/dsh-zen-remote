@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import http from 'node:http'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import {
@@ -2449,18 +2450,20 @@ test('SettingsSection uses effective bridge row consent default (dsh-better-side
   assert.equal(afterDisableSidebar[1].props.checked, true)
 })
 
-test('GatewayWizard shows first-run telemetry disclosure banner, persists opt-out via ack, and wires Privacy switch in Advanced modal', async (t) => {
+test('GatewayWizard leaves first-run privacy choices to Advanced options and never auto-confirms telemetry', async (t) => {
   const savedCalls = []
   const ackCalls = []
+  let previewRequested = false
   const h = createComponentHarness(t, {
     entry: './client/wizard/GatewayWizard.js',
     fetch: async (url, init) => {
       const target = String(url)
       if (target.endsWith('/client/telemetry-preview')) {
+        previewRequested = true
         return new Response(JSON.stringify({
           ok: true,
           enabled: true,
-          effectiveEnabled: false,
+          effectiveEnabled: true,
           prompted: false,
           envDisabled: false,
           endpoint: 'https://pairing.example.com/api/v1/telemetry/events',
@@ -2476,7 +2479,7 @@ test('GatewayWizard shows first-run telemetry disclosure banner, persists opt-ou
           ok: true,
           enabled: body.enabled,
           effectiveEnabled: body.enabled,
-          prompted: true,
+          prompted: body.disclosed === true,
           envDisabled: false,
           endpoint: 'https://pairing.example.com/api/v1/telemetry/events',
           recentPayloads: [],
@@ -2498,7 +2501,7 @@ test('GatewayWizard shows first-run telemetry disclosure banner, persists opt-ou
       return new Response(JSON.stringify({ ok: true }), { status: 200 })
     },
     render: (mod) => mod.GatewayWizard({
-      t: (k) => k,
+      t: (k) => zh[k] ?? k,
       config: {
         subscribe: () => () => {},
         getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
@@ -2512,16 +2515,29 @@ test('GatewayWizard shows first-run telemetry disclosure banner, persists opt-ou
   })
 
   await h.settle()
-  const banner = h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'wizard-telemetry-banner')[0]
-  assert.ok(banner, 'unprompted local wizard must render first-run telemetry disclosure banner')
-  const disableBtn = h.collectNodes(banner, (n) => n.type === 'button' && h.textOf(n) === 'wizard.telemetryBannerDisable')[0]
-  assert.ok(disableBtn)
-  await disableBtn.props.onClick()
+  assert.equal(h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'wizard-telemetry-banner').length, 0)
+  assert.ok(!h.textOf(h.getTree()).includes(zh['settings.telemetry.hint']))
+  assert.equal(previewRequested, false)
+  assert.deepEqual(ackCalls, [])
+  assert.deepEqual(savedCalls, [])
+
+  const advanced = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === zh['wizard.advancedOptions'])[0]
+  advanced.props.onClick()
+  await h.settle()
+  const privacy = h.collectNodes(h.getTree(), (n) => n.props?.['data-group'] === 'privacy')[0]
+  assert.match(h.textOf(privacy), /不含任何会话数据/)
+  const policy = h.collectNodes(privacy, (n) => n.type === 'a' && h.textOf(n).includes('隐私政策'))[0]
+  assert.equal(policy?.props.href, 'https://zen-remote.com/legal/privacy')
+  assert.equal(previewRequested, true)
+  assert.deepEqual(ackCalls, [])
+  assert.deepEqual(savedCalls, [])
+  const toggle = h.collectNodes(privacy, (n) => n.type === h.SwitchStub && n.props.label === zh['settings.telemetry.toggle'])[0]
+  assert.equal(toggle.props.checked, true)
+  toggle.props.onChange(false)
   await h.settle()
 
-  assert.deepEqual(ackCalls, [{ enabled: false, persist: true, disclosed: true }])
+  assert.deepEqual(ackCalls, [{ enabled: false, persist: true }])
   assert.deepEqual(savedCalls, [{ telemetryEnabled: false }])
-  assert.equal(h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'wizard-telemetry-banner').length, 0)
   h.dispose()
 })
 
@@ -2563,15 +2579,9 @@ test('SettingsSection renders Privacy & Telemetry switch + preview modal and loc
           envDisabled: envDisabledMode,
           ...(envDisabledMode ? { envDisabledReason: 'ZR_TELEMETRY' } : {}),
           endpoint: envDisabledMode ? null : 'https://pairing.example.com/api/v1/telemetry/events',
-          recentPayloads: [
-            {
-              sentAt: 1765368000000,
-              endpoint: 'https://pairing.example.com/api/v1/telemetry/events',
-              batch: { schemaVersion: 1, installHash: '0123456789abcdef', events: [] },
-            },
-          ],
-          pendingCount: 0,
-          nextSampleBatch: null,
+          recentPayloads: [],
+          pendingCount: 37,
+          nextSampleBatch: { schemaVersion: 1, installHash: '0123456789abcdef', events: [] },
         }), { status: 200 })
       }
       if (target.endsWith('/client/telemetry-ack')) {
@@ -2602,7 +2612,7 @@ test('SettingsSection renders Privacy & Telemetry switch + preview modal and loc
     },
     render: (mod) => {
       const rootEl = mod.SettingsSection({
-        t: (k) => k,
+        t: (k) => en[k] ?? k,
         config: form,
         shares,
         runtime: { status: 'ready', writable: true },
@@ -2615,19 +2625,25 @@ test('SettingsSection renders Privacy & Telemetry switch + preview modal and loc
   await h.settle()
   const card = h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'settings-telemetry')[0]
   assert.ok(card, 'SettingsSection must render Privacy & Telemetry card')
-  const toggle = h.collectNodes(card, (n) => n.type === h.SwitchStub && n.props.label === 'settings.telemetry.toggle')[0]
+  const policy = h.collectNodes(card, (n) => n.type === 'a' && h.textOf(n).includes('Privacy Policy'))[0]
+  assert.equal(policy?.props.href, 'https://zen-remote.com/en/legal/privacy')
+  const toggle = h.collectNodes(card, (n) => n.type === h.SwitchStub && n.props.label === en['settings.telemetry.toggle'])[0]
   assert.equal(toggle.props.checked, true)
   await toggle.props.onChange(false)
   await h.settle()
   assert.deepEqual(opsLog, [{ op: 'set', path: ['telemetryEnabled'], value: false }])
   assert.equal(ackCount, 1)
 
-  const previewBtn = h.collectNodes(card, (n) => typeof n.props?.onClick === 'function' && h.textOf(n) === 'settings.telemetry.preview')[0]
+  const previewBtn = h.collectNodes(card, (n) => typeof n.props?.onClick === 'function' && h.textOf(n) === en['settings.telemetry.preview'])[0]
   assert.ok(previewBtn)
   previewBtn.props.onClick()
   await h.settle()
-  const dialog = h.collectNodes(h.getTree(), (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'settings.telemetry.previewTitle')[0]
-  assert.ok(dialog, 'Preview recent 20 payloads modal must open')
+  const dialog = h.collectNodes(h.getTree(), (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === en['settings.telemetry.previewTitle'])[0]
+  assert.ok(dialog, 'Telemetry preview modal must open')
+  assert.ok(h.textOf(dialog).includes(en['settings.telemetry.previewSample']))
+  assert.ok(!h.textOf(dialog).includes(en['settings.telemetry.previewEmpty']))
+  assert.doesNotMatch(h.textOf(dialog), /endpoint|pending|queue|pairing\.example\.com|37/i)
+  assert.match(h.textOf(dialog), /0123456789abcdef/)
   h.dispose()
 
   // Verify envDisabled locks toggle and shows reason
@@ -2683,7 +2699,7 @@ test('SettingsSection renders Privacy & Telemetry switch + preview modal and loc
 })
 
 test('GatewayWizard & SettingsSection show errors and retain state when telemetry-ack returns 500 or applied:false; preview renders outcome', async (t) => {
-  // 1. GatewayWizard banner stays open & displays error on 500
+  // 1. A failed opt-out in Advanced options keeps the effective switch state.
   const savedOnFail = []
   const hw = createComponentHarness(t, {
     entry: './client/wizard/GatewayWizard.js',
@@ -2693,7 +2709,7 @@ test('GatewayWizard & SettingsSection show errors and retain state when telemetr
         return new Response(JSON.stringify({
           ok: true,
           enabled: true,
-          effectiveEnabled: false,
+          effectiveEnabled: true,
           prompted: false,
           envDisabled: false,
           endpoint: 'https://pairing.example.com/api/v1/telemetry/events',
@@ -2709,7 +2725,7 @@ test('GatewayWizard & SettingsSection show errors and retain state when telemetr
           data: {
             ok: true,
             enabled: true,
-            effectiveEnabled: false,
+            effectiveEnabled: true,
             prompted: false,
             envDisabled: false,
             persisted: false,
@@ -2742,15 +2758,15 @@ test('GatewayWizard & SettingsSection show errors and retain state when telemetr
     }),
   })
   await hw.settle()
-  const banner = hw.collectNodes(hw.getTree(), (n) => n.props?.['data-zen-remote'] === 'wizard-telemetry-banner')[0]
-  assert.ok(banner)
-  const disableBtn = hw.collectNodes(banner, (n) => n.type === 'button' && hw.textOf(n) === 'wizard.telemetryBannerDisable')[0]
-  await disableBtn.props.onClick()
+  const advanced = hw.collectNodes(hw.getTree(), (n) => n.type === 'button' && hw.textOf(n) === 'wizard.advancedOptions')[0]
+  advanced.props.onClick()
   await hw.settle()
-  assert.equal(savedOnFail.length, 0, 'failed ack must not write row or dismiss banner')
-  const stillOpenBanner = hw.collectNodes(hw.getTree(), (n) => n.props?.['data-zen-remote'] === 'wizard-telemetry-banner')[0]
-  assert.ok(stillOpenBanner, 'banner must stay visible when persistence fails')
-  assert.ok(hw.collectNodes(stillOpenBanner, (n) => hw.textOf(n) === 'wizard.telemetryBannerSaveFailed').length === 1)
+  const wizardToggle = () => hw.collectNodes(hw.getTree(), (n) => n.type === hw.SwitchStub && n.props.label === 'settings.telemetry.toggle')[0]
+  wizardToggle().props.onChange(false)
+  await hw.settle()
+  assert.equal(savedOnFail.length, 0, 'failed ack must not write the row')
+  assert.equal(wizardToggle().props.checked, true)
+  assert.ok(hw.textOf(hw.getTree()).includes('settings.telemetry.saveFailed'))
   hw.dispose()
 
   // 2. SettingsSection shows error on 500 ack & renders outcome in preview modal
@@ -2860,6 +2876,8 @@ test('GatewayWizard & SettingsSection show errors and retain state when telemetr
   const dialogText = hs.textOf(dialog)
   assert.match(dialogText, /settings\.telemetry\.outcomeHttpError/)
   assert.match(dialogText, /settings\.telemetry\.outcomeNetworkError/)
+  assert.match(dialogText, /0123456789abcdef/)
+  assert.doesNotMatch(dialogText, /endpoint|pending|queue|previewSample/i)
   hs.dispose()
 })
 
@@ -3031,7 +3049,7 @@ test('registerGatewayWizard saveRowFields rejects on mutate=false; GatewayWizard
 
   // 2. Fresh install opted out via CLI (prompted: false, optedOut: true) -> Wizard hides banner, Settings shows hint & switch OFF, toggling ON in UI sends disclosed: true
   {
-    const dir = mkdtempSync('/tmp/zr-ui-optout-')
+    const dir = mkdtempSync(path.join(tmpdir(), 'zr-ui-optout-'))
     const stateFile = path.join(dir, 'zen-remote-state.json')
     const fake = makeFakeClock(Date.parse('2026-12-10T10:00:00Z'))
     const outbound = []
@@ -3072,6 +3090,7 @@ test('registerGatewayWizard saveRowFields rejects on mutate=false; GatewayWizard
       await hw.settle()
       const dialog = hw.collectNodes(hw.getTree(), (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'wizard.advancedModal.title')[0]
       assert.ok(hw.textOf(dialog).includes('settings.telemetry.hint'), 'Advanced modal must show disclosure hint next to toggle')
+      assert.ok(hw.collectNodes(dialog, (n) => n.type === 'a' && n.props.href === 'settings.telemetry.privacyPolicyUrl').length)
       const sw = hw.collectNodes(dialog, (n) => n.type === hw.SwitchStub && n.props.label === 'settings.telemetry.toggle')[0]
       assert.equal(sw.props.checked, false, 'Wizard switch must bind to effectiveEnabled=false even when row still has true')
 
@@ -3089,8 +3108,16 @@ test('registerGatewayWizard saveRowFields rejects on mutate=false; GatewayWizard
   }
 
   // 3. GatewayWizard Advanced modal AND SettingsSection opt-out with row revision conflict -> ACK runs FIRST, optOut persists across restart, switch shows false, re-enable works
+  const changeTelemetry = async (ui, enabled) => {
+    ui.findToggle().toggle.props.onChange(enabled)
+    // The switch stays disabled until the HTTP response and row write settle.
+    await t.waitFor(() => {
+      ui.h.renderCycle()
+      assert.equal(ui.findToggle().toggle.props.disabled, false)
+    }, { interval: 15 })
+  }
   for (const surface of ['wizard', 'settings']) {
-    const dir = mkdtempSync(`/tmp/zr-ui-rev-${surface}-`)
+    const dir = mkdtempSync(path.join(tmpdir(), `zr-ui-rev-${surface}-`))
     const stateFile = path.join(dir, 'zen-remote-state.json')
     const fake = makeFakeClock(Date.parse('2026-12-10T10:00:00Z'))
     const outbound = []
@@ -3206,8 +3233,7 @@ test('registerGatewayWizard saveRowFields rejects on mutate=false; GatewayWizard
       assert.equal(ui1.findToggle().toggle.props.checked, true)
 
       // Toggle OFF while row mutate fails with revision conflict (returns false)
-      await ui1.findToggle().toggle.props.onChange(false)
-      await ui1.h.settle()
+      await changeTelemetry(ui1, false)
 
       assert.deepEqual(timeline, ['telemetry-ack', 'row-mutate'], `${surface}: telemetry-ack must run BEFORE row mutate on opt-out`)
       assert.equal(rowState.telemetryEnabled, true, 'row remained at true due to conflict')
@@ -3234,8 +3260,7 @@ test('registerGatewayWizard saveRowFields rejects on mutate=false; GatewayWizard
 
         // Attempting to re-enable while row conflict still fails must fail safely without enabling telemetry
         timeline.length = 0
-        await ui2.findToggle().toggle.props.onChange(true)
-        await ui2.h.settle()
+        await changeTelemetry(ui2, true)
         assert.deepEqual(timeline, ['row-mutate'], `${surface}: failed row write on re-enable must not call telemetry-ack`)
         assert.equal(host2.tc.preview().effectiveEnabled, false)
         assert.equal(ui2.findToggle().toggle.props.checked, false)
@@ -3244,8 +3269,7 @@ test('registerGatewayWizard saveRowFields rejects on mutate=false; GatewayWizard
         // Resolve conflict and re-enable -> clears optOut and resumes outbound
         conflictOnMutate = false
         timeline.length = 0
-        await ui2.findToggle().toggle.props.onChange(true)
-        await ui2.h.settle()
+        await changeTelemetry(ui2, true)
         assert.deepEqual(timeline, ['row-mutate', 'telemetry-ack'])
         assert.equal(host2.tc.preview().effectiveEnabled, true)
         assert.equal(host2.tc.preview().optedOut, false)

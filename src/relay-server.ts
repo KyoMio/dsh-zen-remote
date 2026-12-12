@@ -203,6 +203,7 @@ export interface RelayHandlerOptions {
   parentOf?: (id: string) => string | undefined
   /** Shared coordinator pausing `onSessionCreated` while relay `rewind/rewind` awaits. */
   deferredRewinds?: DeferredRewindTracker
+  hasRewind?: () => boolean
   /** Live volatile toggle authorizing paired remote clients to inspect and
    * select this host's remote execution environments (`environmentOption/*`).
    * Defaults to `false` (off). */
@@ -1533,6 +1534,10 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             value = await gateway.invoke(withPeer({ ...alt, args, signal: hangUp.signal }, options.getPeer))
           }
         } else if (namespace === 'rewind' && method === 'rewind') {
+          if (options.hasRewind?.() === false) {
+            responseJson(res, 200, { ok: false, error: { code: 'gateway/invocation-unavailable' } })
+            return
+          }
           const rewindSourceId =
             isPlainObject(args) && isPlainObject(args.request) && typeof args.request.sessionId === 'string'
               ? args.request.sessionId

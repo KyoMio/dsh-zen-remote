@@ -123,4 +123,16 @@ export type RenameResult = Promise<{
  * `@deepseek-ai/dsh-client-ui-session/client` 拿类型——那个包 0.1.1 装不到。
  */
 export type UsePendingInteractions = <S>(sel: (m: ReadonlyMap<SessionId, unknown>) => S, eq?: (a: S, b: S) => boolean) => S;
+/** Minimal structural mirror of `dsh-client-connection`'s connection state. */
+export type ConnectionStateLike = 'connected' | 'disconnected' | 'connecting';
+/** Optional `ctx.connection` handle resolved lazily when provided by the host. */
+export interface ConnectionLike {
+    readonly state: {
+        getSnapshot(): ConnectionStateLike | undefined;
+        subscribe(listener: () => void): () => void;
+    };
+    reconnect?(): void;
+}
+/** Slot-injected selector hook matching `hooks: { connectionState }` -> `useConnectionState`. */
+export type UseConnectionState = <S>(sel: (state: ConnectionStateLike | undefined) => S, eq?: (a: S, b: S) => boolean) => S;
 //# sourceMappingURL=types.d.ts.map

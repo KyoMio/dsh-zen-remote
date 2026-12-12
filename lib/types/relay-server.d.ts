@@ -116,6 +116,7 @@ export interface RelayHandlerOptions {
     parentOf?: (id: string) => string | undefined;
     /** Shared coordinator pausing `onSessionCreated` while relay `rewind/rewind` awaits. */
     deferredRewinds?: DeferredRewindTracker;
+    hasRewind?: () => boolean;
     /** Live volatile toggle authorizing paired remote clients to inspect and
      * select this host's remote execution environments (`environmentOption/*`).
      * Defaults to `false` (off). */

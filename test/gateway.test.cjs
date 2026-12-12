@@ -159,6 +159,8 @@ test('gateway: /pwa/sw.js response carries Service-Worker-Allowed: / so it can c
   const sw = await request(SHARED_PORT, { path: '/pwa/sw.js' })
   assert.strictEqual(sw.status, 200)
   assert.strictEqual(sw.headers['service-worker-allowed'], '/')
+  const offline = await request(SHARED_PORT, { path: '/pwa/offline.html' })
+  assert.ok(sw.body.includes(JSON.stringify(offline.body)), 'a failed cache install still shows the same offline UI')
 
   const manifest = await request(SHARED_PORT, { path: '/pwa/manifest.json' })
   assert.strictEqual(manifest.headers['service-worker-allowed'], undefined)
@@ -215,13 +217,15 @@ test('gateway: injects manifest link, PWA bootstrap & app.css into HTML (local)'
   assert.ok(!page.body.includes('href="/lan-gate/admin"'), 'no admin entry chip in injected HTML anymore')
 })
 
-test('injects after DSH bootstrap, before </head>', async () => {
+test('starts the mobile session request before plugin preloads and keeps app CSS after DSH bootstrap', async () => {
   const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html' } })
   assert.strictEqual(page.status, 200)
   const html = page.body
   const BOOTSTRAP = '<script src="/plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=testrev"></script>'
   const headEnd = html.indexOf('</head>')
   assert.ok(html.includes(BOOTSTRAP), 'fixture bootstrap script present after proxying')
+  const catalog = html.indexOf("origFetch('/api/session/list'")
+  assert.ok(catalog > 0 && catalog < html.indexOf('<link rel="preload"'), 'session request precedes the first large batch')
   assert.ok(html.indexOf('/pwa/app.css') > html.indexOf(BOOTSTRAP),
     '注入位置改了会让 0.1.2 的客户端引导拿不到模块表：app.css must come after the DSH bootstrap script')
   for (const marker of ['/pwa/app.css', 'window.__DSH_PWA__', '/pwa/manifest.json']) {
@@ -235,7 +239,7 @@ test('injects after DSH bootstrap, before </head>', async () => {
     'nothing the gateway injected may follow the __DSH_BOOT_READY__ settlement script')
 })
 
-test('gateway: first-paint shell is inlined for phones, presentation-only, and absent for explicit desktop devices', async () => {
+test('gateway: first-paint shell is self-contained on phones and absent on explicit desktop devices', async () => {
   const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html' } })
   assert.strictEqual(page.status, 200)
   const html = page.body
@@ -246,17 +250,18 @@ test('gateway: first-paint shell is inlined for phones, presentation-only, and a
   assert.ok(html.includes('animation:dsh-zen-boot-expire 30s'), 'CSS-only auto-hide fallback exists')
   assert.ok(html.includes('html[data-ds-theme-source="dark"] #dsh-zen-boot'), 'shell fills follow the host\'s resolved theme')
   assert.ok(html.includes('html[data-ds-theme-source="light"] #dsh-zen-boot'), 'including an explicitly pinned light theme')
-  assert.ok(html.includes('new MutationObserver'), 'an inline observer removes it when DSH renders')
-  assert.ok(html.includes('DOMContentLoaded'), 'and removes it synchronously when the host is already there')
-  assert.ok(html.includes('clearTimeout'), 'the safety valve is cancelled on normal removal')
-  assert.ok(html.includes('aria-hidden="true"'), 'placeholder is hidden from assistive tech')
-  assert.ok(html.includes('pointer-events:none'), 'placeholder cannot eat clicks')
   const bodyOpen = html.search(/<body[^>]*>/i)
   const shellAt = html.indexOf('id="dsh-zen-boot"')
   const bootReady = html.indexOf('__DSH_BOOT_READY__')
   assert.ok(bodyOpen >= 0 && shellAt > bodyOpen, 'shell lives in <body>')
   assert.ok(bootReady < 0 || shellAt < bootReady, 'shell is parsed before DSH settles')
   const shell = html.slice(html.indexOf('<style data-dsh-zen-boot>'), html.indexOf('</script>', shellAt))
+  assert.match(shell, /id="dsh-zen-boot-msg"[^>]*role="status"/, 'status changes are announced')
+  assert.match(shell, /<button[^>]*data-act="retry"[^>]*hidden/, 'the single retry action starts hidden')
+  assert.match(shell, /\.zb-bar\{[^}]*animation:[^}]*infinite/, 'the progress bar loops')
+  assert.match(shell, /prefers-reduced-motion:\s*reduce[^}]*\.zb-bar\{[^}]*animation:none/, 'the bar respects reduced motion')
+  assert.match(shell, /dsh-zen-boot-expire\{[^@]*visibility:hidden/, 'CSS hides an unmanaged shell')
+  assert.doesNotMatch(shell, /scaleX|PerformanceObserver|aria-valuenow/, 'no simulated progress')
   assert.ok(!/https?:\/\//.test(shell), 'placeholder references no external URL')
   assert.ok(!/url\(/.test(html.slice(html.indexOf('<style data-dsh-zen-boot>'), shellAt)),
     'placeholder CSS loads no images or fonts')
@@ -305,18 +310,15 @@ test('gateway: only content-addressed /assets/ gets immutable caching', async ()
 })
 
 function extractBootShellScript(html) {
-  const start = html.indexOf('(function(){var el=document.getElementById("dsh-zen-boot")')
-  if (start < 0) throw new Error('boot shell remover not found')
-  const endMark = '})()</script>'
-  const end = html.indexOf(endMark, start)
-  if (end < 0) throw new Error('boot shell remover is not closed')
-  return html.slice(start, end + endMark.length - '</script>'.length)
+  const match = html.slice(html.indexOf('id="dsh-zen-boot"')).match(/<script>([\s\S]*?)<\/script>/)
+  assert.ok(match, 'the inlined shell includes a startup script')
+  return match[1]
 }
 function runBootShellScript(script, opts) {
   const removed = []
   const shell = { parentNode: { removeChild: (node) => removed.push(node) } }
   const root = { childElementCount: opts.rootChildren || 0 }
-  let rootAvailable = opts.rootAvailable !== false
+  const rootAvailable = opts.rootAvailable !== false
   let dcl = null
   const observers = []
   function MutationObserver(cb) { this.cb = cb; this.observe = () => {}; this.disconnect = () => { this.disconnected = true }; observers.push(this) }
@@ -326,25 +328,16 @@ function runBootShellScript(script, opts) {
     getElementById: (id) => id === 'dsh-zen-boot' ? shell : (id === 'root' && rootAvailable ? root : null),
     addEventListener: (type, fn) => { if (type === 'DOMContentLoaded') dcl = fn }
   }
-  const timers = []
-  const sandbox = {
-    document,
-    MutationObserver,
-    setTimeout: (fn) => { timers.push(fn); return timers.length },
-    clearTimeout: (id) => { if (id > 0) timers[id - 1] = null }
-  }
-  vm.runInContext(script, vm.createContext(sandbox), { filename: 'boot-shell.js' })
+  vm.runInNewContext(script, { document, MutationObserver }, { filename: 'boot-shell.js' })
   return {
     removed,
     root,
     observers,
-    timers,
     fireDcl: () => { assert.strictEqual(typeof dcl, 'function'); dcl() },
-    makeRootAvailable: () => { rootAvailable = true }
   }
 }
 
-test('gateway: the inline remover handles DCL, late renders, missing #root and the safety valve', async () => {
+test('gateway: without the head script, the inline fallback dismisses on real UI and skips the host placeholder', async () => {
   const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html' } })
   const script = extractBootShellScript(page.body)
 
@@ -370,12 +363,6 @@ test('gateway: the inline remover handles DCL, late renders, missing #root and t
   const missing = runBootShellScript(script, { rootAvailable: false })
   missing.fireDcl()
   assert.strictEqual(missing.removed.length, 1, 'a document without #root is not the SPA')
-
-  const stalled = runBootShellScript(script, { rootChildren: 0 })
-  stalled.fireDcl()
-  assert.strictEqual(stalled.removed.length, 0)
-  stalled.timers[0]()
-  assert.strictEqual(stalled.removed.length, 1, 'safety valve removes the shell')
 })
 
 test('gateway: gzips HTML and /pwa/* textual assets when Accept-Encoding: gzip is accepted', async () => {
@@ -569,7 +556,17 @@ test('auth exchange: a cookie-less HTML GET is swapped for the upstream token, t
     const cookies = first.headers['set-cookie'] || []
     assert.ok(Array.isArray(cookies) && cookies.length > 0, 'the upstream set-cookie is passed through')
     assert.match(cookies[0], /^dsh-auth-x=v;/, 'the upstream cookie value arrives verbatim')
+    assert.match(cookies[0], /;\s*SameSite=Lax\b/i, 'SameSite=Strict is relaxed to SameSite=Lax so standalone redirects carry it')
+    assert.doesNotMatch(cookies[0], /;\s*SameSite=Strict\b/i, 'SameSite=Strict must not remain on exchanged cookie')
     assert.ok(String(first.headers.location || '').indexOf('dsh-auth-retry=1') >= 0, 'location carries the retry marker')
+
+    const paired = await pairDevice(port, 'https-auth-phone')
+    const httpsFirst = await request(port, { path: '/from-https', headers: Object.assign({ accept: 'text/html', cookie: paired.cookie }, REMOTE_HEADERS) })
+    assert.strictEqual(httpsFirst.status, 303)
+    const httpsCookies = httpsFirst.headers['set-cookie'] || []
+    assert.ok(httpsCookies.length > 0)
+    assert.match(httpsCookies[0], /;\s*SameSite=Lax\b/i)
+    assert.match(httpsCookies[0], /;\s*Secure\b/i, 'HTTPS forwarded exchange ensures Secure attribute')
 
     const cookie = String(cookies[0]).split(';')[0]
     const second = await request(port, { path: first.headers.location, headers: { accept: 'text/html', cookie } })
@@ -592,6 +589,22 @@ test('auth exchange: a cookie-less HTML GET is swapped for the upstream token, t
   } finally { await stop() }
 })
 
+test('auth exchange: paired mobile homepage gets HTML and renewed DSH cookie in one response', async () => {
+  const { port, stop } = await bootAuth()
+  try {
+    const paired = await pairDevice(port, 'paired-home')
+    const headers = { ...REMOTE_HEADERS, accept: 'text/html', cookie: paired.cookie }
+    const first = await request(port, { path: '/', headers })
+    assert.equal(first.status, 200)
+    assert.match(first.body, /id="dsh-zen-boot"/)
+    assert.match(first.headers['set-cookie'][0], /^dsh-auth-x=v;.*Secure/i)
+    const normal = await request(port, { path: '/', headers: { ...headers, 'sec-fetch-site': 'cross-site' } })
+    assert.equal(normal.status, 303, 'cross-site navigation keeps the redirect handshake')
+  } finally {
+    await stop()
+  }
+})
+
 test('auth exchange: 0.1.1 mode (no token env) passes the upstream 401 through untouched', async () => {
   const target = await startMockAuthTarget(0)
   const gw = startGateway(0, target.server.address().port)
@@ -611,8 +624,245 @@ test('auth exchange guard: an upstream that rejects even the token gets the tap-
     assert.notEqual(res.status, 303, 'the guard must not redirect again')
     assert.ok(res.status >= 200 && res.status < 300, 'the guard serves a page')
     assert.ok(res.body.indexOf('href="/"') >= 0, 'the guard page carries the same-site tap-through link')
+    assert.ok(res.body.includes('data-dsh-tap-through="1"'), 'tap-through page carries machine-detectable marker')
     assert.strictEqual(res.headers['location'], undefined)
   } finally { await stop() }
+})
+
+test('auth exchange: SW revalidation (x-dsh-sw-revalidate: 1) transparently returns 200 injected HTML + normalized Set-Cookie without 303 redirect', async () => {
+  const okBoot = await bootAuth()
+  try {
+    const paired = await pairDevice(okBoot.port, 'sw-reval-phone')
+    const res = await request(okBoot.port, {
+      path: '/',
+      headers: {
+        ...REMOTE_HEADERS,
+        accept: 'text/html',
+        'x-dsh-sw-revalidate': '1',
+        cookie: paired.cookie + '; dsh-auth-old=stale'
+      }
+    })
+    assert.strictEqual(res.status, 200, 'SW revalidation must get 200 directly instead of 303')
+    assert.strictEqual(res.headers['location'], undefined, 'SW revalidation must not redirect')
+    const setCookies = res.headers['set-cookie'] || []
+    assert.ok(Array.isArray(setCookies) && setCookies.length > 0, 'refreshed Set-Cookie is returned')
+    assert.match(setCookies[0], /^dsh-auth-x=v;/i)
+    assert.match(setCookies[0], /;\s*SameSite=Lax\b/i)
+    assert.match(setCookies[0], /;\s*Secure\b/i)
+    assert.ok(res.body.includes('/pwa/app.css'), 'response contains injected PWA bootstrap')
+    assert.ok(res.body.includes('id="dsh-zen-boot"'), 'response contains boot splash HTML')
+  } finally {
+    await okBoot.stop()
+  }
+
+  const badBoot = await bootAuth({ tokenOk: false })
+  try {
+    const pairedBad = await pairDevice(badBoot.port, 'sw-reval-fail-phone')
+    const failRes = await request(badBoot.port, {
+      path: '/',
+      headers: {
+        ...REMOTE_HEADERS,
+        accept: 'text/html',
+        'x-dsh-sw-revalidate': '1',
+        cookie: pairedBad.cookie + '; dsh-auth-old=stale'
+      }
+    })
+    assert.strictEqual(failRes.status, 503, 'failed token exchange on SW revalidation returns 503, never 200 tap-through page')
+    assert.ok(!failRes.body.includes('data-dsh-tap-through'), 'must not return tap-through HTML on SW revalidation')
+  } finally {
+    await badBoot.stop()
+  }
+})
+
+test('auth exchange: Road B WebSocket upgrade and paired web /plugins/ requests refresh stale dsh-auth cookie automatically', async () => {
+  const seen = []
+  const upgrades = []
+  const tunnels = new Set()
+  const upstream = http.createServer((req, res) => {
+    const u = req.url || '/'
+    seen.push({ method: req.method, path: u, headers: req.headers })
+    if (u.includes('token=TESTTOKEN')) {
+      res.writeHead(303, {
+        location: '/',
+        'set-cookie': 'dsh-auth-fresh=ok; Path=/; HttpOnly; SameSite=Strict'
+      })
+      res.end()
+      return
+    }
+    const ck = String(req.headers.cookie || '')
+    if (!ck.includes('dsh-auth-fresh=ok')) {
+      res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end('401 Unauthorized')
+      return
+    }
+    if (u.startsWith('/plugins/events')) {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+      res.end(': ok\n\n')
+      return
+    }
+    if (u.startsWith('/plugins/')) {
+      res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8' })
+      res.end('/* fresh plugin js */')
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end('{"ok":true}')
+  })
+  upstream.on('upgrade', (req, sock) => {
+    upgrades.push({ path: req.url, headers: req.headers })
+    const ck = String(req.headers.cookie || '')
+    if (!ck.includes('dsh-auth-fresh=ok')) {
+      sock.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
+      return
+    }
+    tunnels.add(sock)
+    sock.on('close', () => tunnels.delete(sock))
+    const accept = crypto.createHash('sha1').update(String(req.headers['sec-websocket-key']) + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
+    sock.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n')
+    sock.on('error', () => {})
+  })
+  await new Promise((resolve, reject) => {
+    upstream.on('error', reject)
+    upstream.listen(0, '127.0.0.1', resolve)
+  })
+  const upPort = upstream.address().port
+  const gw = startGateway(0, upPort, { LAN_GATE_UPSTREAM_TOKEN_URL: `http://127.0.0.1:${upPort}/?token=TESTTOKEN` })
+  const port = await gw.ready
+  const { rawUpgrade } = require('./util.cjs')
+  try {
+    const paired = await pairDevice(port, 'roadb-refresh-phone')
+    const staleCookie = paired.cookie + '; dsh-auth-old=stale'
+
+    const eventsRes = await request(port, {
+      path: '/plugins/events',
+      headers: { ...REMOTE_HEADERS, accept: 'text/event-stream', cookie: staleCookie }
+    })
+    assert.strictEqual(eventsRes.status, 200, '/plugins/events succeeds with stale dsh-auth cookie refreshed')
+    const evCookies = eventsRes.headers['set-cookie'] || []
+    assert.ok(evCookies.some((c) => /^dsh-auth-fresh=ok;/i.test(c) && /SameSite=Lax/i.test(c) && /Secure/i.test(c)))
+
+    const sameNameOldValue = paired.cookie + '; dsh-auth-fresh=expired'
+    const jsRes = await request(port, {
+      path: '/plugins/??test/client.js&rev=a1b2c3d4',
+      headers: { ...REMOTE_HEADERS, cookie: sameNameOldValue }
+    })
+    assert.strictEqual(jsRes.status, 200, '/plugins/ bundle succeeds with stale dsh-auth cookie refreshed')
+
+    const ws = await rawUpgrade(port, '/api/remote.mux', { ...REMOTE_HEADERS, cookie: sameNameOldValue })
+    try {
+      assert.match(ws.buf, /^HTTP\/1\.1 101 Switching Protocols/m, 'Road B WebSocket upgrade succeeds after cookie refresh')
+    } finally {
+      try { ws.sock.destroy() } catch {}
+    }
+    assert.equal(seen.filter((r) => r.path.includes('token=TESTTOKEN')).length, 1)
+    assert.strictEqual(upgrades.length, 1, 'upstream received the upgraded WebSocket request')
+    assert.ok(String(upgrades[0].headers.cookie || '').includes('dsh-auth-fresh=ok'), 'upstream upgrade carries fresh dsh-auth cookie')
+    assert.ok(!String(upgrades[0].headers.cookie || '').includes('dsh-auth-old=stale'), 'stale dsh-auth cookie removed from upgrade')
+    assert.ok(!String(upgrades[0].headers.cookie || '').includes('lg_device='), 'gateway device cookie stays stripped')
+  } finally {
+    tunnels.forEach((s) => { try { s.destroy() } catch {} })
+    await stopAll({ close: (cb) => upstream.close(cb) }, gw.child)
+  }
+})
+
+test('gateway: a retired bootstrap revision refreshes the whole launch once, never a mixed plugin graph', async () => {
+  const paired = await pairDevice(SHARED_PORT, 'upgrade-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie }
+  const bootstrap = '/plugins/??@deepseek-ai/dsh-client-modules/client.js&rev='
+  const live = '123456789abc'
+  const old = '987654321abc'
+  let homeStatus = 200
+  sharedHandler = (req, res) => {
+    if (req.url !== '/') { res.writeHead(404); res.end('missing'); return }
+    res.writeHead(homeStatus, { 'Content-Type': 'text/html; charset=utf-8' })
+    res.end('<html><head><script src="plugins/??@deepseek-ai/dsh-client-modules/client.js&amp;rev=' + live + '"></script></head><body><div id="root"></div></body></html>')
+  }
+  const retired = await request(SHARED_PORT, { path: bootstrap + old, headers })
+  assert.equal(retired.status, 200)
+  assert.match(retired.headers['content-type'], /javascript/)
+  assert.equal(retired.headers['cache-control'], 'no-store')
+  assert.equal(retired.headers.vary, '*')
+  const probe = sharedSeen.find((entry) => entry.path === '/')
+  assert.equal(probe.headers['x-zen-remote-role'], 'web')
+  assert.ok(!String(probe.headers.cookie).includes('lg_device='))
+  const origin = 'https://example.test'
+  const window = {}
+  window.top = window
+  const calls = []
+  window.stop = () => calls.push('stop')
+  const location = { origin, pathname: '/lan-gate/pwa-handoff', search: '?t=expired', replace: (path) => calls.push(path) }
+  const document = { currentScript: { src: origin + bootstrap + old } }
+  const run = (desktop) => vm.runInNewContext(retired.body, { document, window, location, URL, URLSearchParams, matchMedia: () => ({ matches: desktop }) })
+  run(true)
+  assert.deepEqual(calls, [])
+  run(false)
+  location.pathname = '/'
+  location.search = '?__dsh_pwa_retry=1'
+  run(false)
+  assert.deepEqual(calls, ['stop', '/?__dsh_pwa_retry=1'])
+  for (const path of [bootstrap + live, bootstrap + old + '&extra=1', '/plugins/??other/client.js&rev=' + old]) {
+    assert.equal((await request(SHARED_PORT, { path, headers })).status, 404)
+  }
+  homeStatus = 401
+  assert.equal((await request(SHARED_PORT, { path: bootstrap + old, headers })).status, 404)
+})
+
+test('pwa diag: identify failed bootstrap responses before the app starts without persisting request data', async () => {
+  const paired = await pairDevice(SHARED_PORT, 'launch-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie }
+  sharedHandler = (_req, res) => { res.writeHead(404); res.end() }
+  await request(SHARED_PORT, { path: '/plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=0123deadbeef', headers })
+  await request(SHARED_PORT, { path: '/pwa/sw.js', headers })
+  const status = JSON.parse((await request(SHARED_PORT, { path: '/lan-gate/status' })).body)
+  assert.deepEqual(status.pwaDiag.slice(-2).map(({ ev, detail }) => [ev, detail]), [
+    ['launch-bootstrap', '404'], ['launch-worker', '200']
+  ])
+  assert.ok(!JSON.stringify(status.pwaDiag).includes('0123deadbeef'))
+  assert.ok(!JSON.stringify(status.pwaDiag).includes(paired.cookie))
+})
+
+test('pwa diag: POST /pwa/diag records closed-set diagnostics into /lan-gate/status ring buffer (paired/local only, capped)', async () => {
+  const anon = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/pwa/diag',
+    headers: REMOTE_HEADERS,
+    body: { ev: 'boot', detail: 'unpaired' }
+  })
+  assert.strictEqual(anon.status, 401)
+
+  const paired = await pairDevice(SHARED_PORT, 'diag-phone')
+  const postOk = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/pwa/diag',
+    headers: { ...REMOTE_HEADERS, cookie: paired.cookie },
+    body: {
+      ev: 'ui-mounted',
+      detail: 'home-ready',
+      mode: 'road-b',
+      rootCount: 1,
+      hasHome: true,
+      textLen: 412,
+      secretLeak: 'should-not-store'
+    }
+  })
+  assert.strictEqual(postOk.status, 200)
+  assert.deepStrictEqual(JSON.parse(postOk.body), { ok: true })
+
+  for (let i = 0; i < 70; i++) {
+    await request(SHARED_PORT, {
+      method: 'POST',
+      path: '/pwa/diag',
+      headers: { ...REMOTE_HEADERS, cookie: paired.cookie },
+      body: { ev: `tick-${i}`, detail: 'cap-check' }
+    })
+  }
+  const status = JSON.parse((await request(SHARED_PORT, { path: '/lan-gate/status' })).body)
+  assert.ok(Array.isArray(status.pwaDiag), 'status includes pwaDiag array')
+  assert.ok(status.pwaDiag.length <= 60, `pwaDiag ring buffer capped at 60 (got ${status.pwaDiag.length})`)
+  const last = status.pwaDiag[status.pwaDiag.length - 1]
+  assert.strictEqual(last.ev, 'tick-69')
+  assert.strictEqual(last.src, 'client')
+  assert.strictEqual(JSON.stringify(status.pwaDiag).includes('should-not-store'), false, 'extra unknown fields are dropped')
 })
 
 test('GW-5: a proxy signature from an untrusted socket is recorded as lastForwardedSource', async (t) => {
@@ -803,4 +1053,248 @@ test('WebPush: subscribe requires a paired device; send delivers VAPID-signed en
     await stopAll(target, gw.child)
     if (push201.server.listening) await new Promise((r) => push201.server.close(r))
   }
+})
+
+test('gateway + inject.js: one shell handles failed boot, blank root recovery and lost pairing', async () => {
+  const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': 'zh-CN' } })
+  const injectSrc = page.body.match(/<script>(window\.__DSH_PWA__=[\s\S]*?)<\/script>/)[1]
+  let textWrites = 0
+  const docListeners = {}
+  const makeEl = (tag) => {
+    const el = {
+      tagName: String(tag || 'DIV').toUpperCase(),
+      id: '',
+      get textContent() { return this._text ?? '' },
+      set textContent(text) { this._text = text; textWrites++ },
+      innerHTML: '',
+      style: { cssText: '' },
+      children: [],
+      parentNode: null,
+      attributes: {},
+      listeners: {},
+      get childElementCount() { return this.children.length },
+      get firstElementChild() { return this.children[0] || null },
+      appendChild(child) { child.parentNode = this; this.children.push(child); return child },
+      remove() {
+        if (!this.parentNode) return
+        this.parentNode.children = this.parentNode.children.filter((c) => c !== this)
+        this.parentNode = null
+      },
+      setAttribute(k, v) { this.attributes[k] = String(v) },
+      getAttribute(k) { return this.attributes[k] ?? null },
+      hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) },
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) },
+      querySelector(sel) {
+        if (sel === '[data-dsh-boot]') return this.children.find((c) => c.hasAttribute('data-dsh-boot')) || null
+        if (sel === '[data-act="retry"]') return this._findByAttr('data-act', 'retry')
+        return null
+      },
+      _findByAttr(k, v) {
+        for (const c of this.children) {
+          if (c.getAttribute(k) === v) return c
+          const nested = c._findByAttr && c._findByAttr(k, v)
+          if (nested) return nested
+        }
+        return null
+      }
+    }
+    return el
+  }
+  const findById = (node, id) => {
+    if (node.id === id) return node
+    for (const c of node.children) {
+      const hit = findById(c, id)
+      if (hit) return hit
+    }
+    return null
+  }
+
+  const body = makeEl('body')
+  const boot = makeEl('div')
+  boot.id = 'dsh-zen-boot'
+  const msg = boot.appendChild(makeEl('div'))
+  msg.id = 'dsh-zen-boot-msg'
+  msg.textContent = '正在启动…'
+  const retry = boot.appendChild(makeEl('button'))
+  retry.setAttribute('data-act', 'retry')
+  retry.hidden = true
+  const root = makeEl('div'); root.id = 'root'
+  body.appendChild(boot)
+  body.appendChild(root)
+
+  const observers = []
+  function FakeMutationObserver(cb) {
+    this.cb = cb
+    this.targets = []
+    this.disconnected = false
+    this.observe = (target) => { this.targets.push(target); this.disconnected = false }
+    this.disconnect = () => { this.disconnected = true }
+    observers.push(this)
+  }
+
+  const timers = []
+  const intervals = []
+  const swListeners = {}
+  const removedKeys = []
+  const replacedUrls = []
+  const win = {
+    location: { origin: 'https://d.example', pathname: '/', reload: () => {}, replace: (u) => replacedUrls.push(u) },
+    fetch: async () => new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    Response,
+    URL,
+    localStorage: {
+      getItem: () => null,
+      setItem: () => {},
+      removeItem: (k) => removedKeys.push(k)
+    },
+    sessionStorage: { getItem: () => null, setItem: () => {} },
+    Notification: { permission: 'default' },
+    navigator: {
+      language: 'zh-CN',
+      serviceWorker: {
+        addEventListener: (t, fn) => { (swListeners[t] ||= []).push(fn) },
+        register: async () => ({}),
+        ready: Promise.resolve({})
+      }
+    },
+    document: {
+      readyState: 'loading',
+      documentElement: { getAttribute: () => null },
+      head: makeEl('head'),
+      body,
+      createElement: (tag) => makeEl(tag),
+      addEventListener: (t, fn) => { (docListeners[t] ||= []).push(fn) },
+      getElementById: (id) => findById(body, id),
+      querySelector: (sel) => {
+        if (sel === '[data-mobile-nav="home"]') return body._findByAttr('data-mobile-nav', 'home')
+        return null
+      }
+    },
+    addEventListener: () => {},
+    dispatchEvent: () => true,
+    __DSH_PWA__: { lang: 'zh', hosted: { routeId: 'r1' } }
+  }
+
+  const sandbox = {
+    window: win,
+    location: win.location,
+    document: win.document,
+    navigator: win.navigator,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+    MutationObserver: FakeMutationObserver,
+    CustomEvent: globalThis.CustomEvent,
+    Response,
+    URL,
+    Date,
+    Math,
+    Object,
+    JSON,
+    Promise,
+    setTimeout: (fn, ms) => { const entry = { fn, ms, cleared: false }; timers.push(entry); return timers.length },
+    clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true },
+    setInterval: (fn, ms) => { const entry = { fn, ms, cleared: false }; intervals.push(entry); return intervals.length },
+    clearInterval: (id) => { if (intervals[id - 1]) intervals[id - 1].cleared = true },
+    console
+  }
+
+  vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+  vm.runInNewContext(extractBootShellScript(page.body), sandbox, { filename: 'boot-shell.js' })
+  assert.equal(retry.hidden, true)
+  timers.find((t) => t.ms === 8000).fn()
+  assert.match(msg.textContent, /正在准备/, 'the shell advances even while the parser is waiting')
+  assert.equal(retry.hidden, true)
+  win.document.readyState = 'interactive'
+  for (const cb of docListeners.readystatechange ?? []) cb()
+  assert.equal(swListeners.message?.length, 1, 'register before a slow module can block DOMContentLoaded')
+  const failure = makeEl('div')
+  failure.setAttribute('data-dsh-boot', '')
+  failure.textContent = 'HARNESS Failed to load plugins'
+  root.appendChild(failure)
+  const notify = () => { for (const obs of observers) { if (!obs.disconnected) obs.cb() } }
+  notify()
+  assert.strictEqual(findById(body, 'dsh-zen-boot'), boot)
+  assert.match(msg.textContent, /加载失败/)
+  assert.equal(retry.hidden, false, 'a failed bootstrap exposes the original retry control')
+  const writes = textWrites
+  notify()
+  assert.equal(textWrites, writes, 'repeated failure notifications cannot recursively mutate the guard')
+  assert.deepEqual(replacedUrls, ['/?__dsh_pwa_retry=1'], 'one automatic network retry on bootstrap failure')
+  win.location.search = '?__dsh_pwa_retry=1'
+  notify()
+  assert.equal(replacedUrls.length, 1, 'failed network retries stop automatically')
+  retry.listeners.click[0]()
+  assert.equal(replacedUrls.pop(), '/?__dsh_pwa_retry=1', 'manual retry bypasses the cached navigation')
+  replacedUrls.length = 0
+  failure.remove()
+  for (const cb of docListeners.DOMContentLoaded ?? []) cb()
+  assert.equal(swListeners.message.length, 1)
+  const realChild = makeEl('div')
+  root.appendChild(realChild)
+  for (const obs of observers) { if (!obs.disconnected) obs.cb() }
+  assert.strictEqual(findById(body, 'dsh-zen-boot'), null)
+
+  assert.ok(timers.find((t) => t.ms === 20000).cleared, 'a completed boot cancels the slow message')
+  // A transient empty root should never cover a recovered workspace.
+  realChild.remove()
+  notify()
+  root.appendChild(realChild)
+  notify()
+  assert.ok(timers.find((t) => t.ms === 1500).cleared)
+  assert.strictEqual(findById(body, 'dsh-zen-boot'), null)
+  realChild.remove()
+  for (const obs of observers) { if (!obs.disconnected && obs.targets.includes(root)) obs.cb() }
+  assert.strictEqual(findById(body, 'dsh-zen-boot'), null, 'guard waits for 1500ms debounce before appearing')
+  const blankTimer = timers.find((t) => !t.cleared && t.ms === 1500)
+  assert.ok(blankTimer, 'post-mount empty #root arms 1500ms blank watchdog timer')
+  blankTimer.fn()
+  const guardAfterBlank = findById(body, 'dsh-zen-boot')
+  assert.strictEqual(guardAfterBlank, boot, 'a persistent blank root restores the original shell')
+  assert.strictEqual(guardAfterBlank.querySelector('[data-act="retry"]'), retry)
+  assert.equal(retry.hidden, false)
+
+  // Restoring real UI in #root clears #dsh-zen-boot automatically
+  const recoveredChild = makeEl('div')
+  recoveredChild.setAttribute('data-mobile-nav', 'home')
+  recoveredChild.textContent = 'Workspaces'
+  root.appendChild(recoveredChild)
+  for (const obs of observers) { if (!obs.disconnected && obs.targets.includes(root)) obs.cb() }
+  assert.strictEqual(findById(body, 'dsh-zen-boot'), null, 'guard removes itself when #root recovers')
+
+  // Collapsed/visually blank #root child post-mount (no home shell, zero height, empty innerText) -> triggers guard after 1500ms
+  recoveredChild.remove()
+  const emptyShell = makeEl('div')
+  root.appendChild(emptyShell)
+  root.getBoundingClientRect = () => ({ height: 0, width: 393 })
+  root.innerText = '   '
+  for (const obs of observers) { if (!obs.disconnected && obs.targets.includes(root)) obs.cb() }
+  const hiddenHome = makeEl('div')
+  hiddenHome.setAttribute('data-mobile-nav', 'home')
+  hiddenHome.setAttribute('aria-hidden', 'true')
+  root.appendChild(hiddenHome)
+  notify()
+  const collapsedTimer = timers.findLast((t) => !t.cleared && t.ms === 1500)
+  assert.ok(collapsedTimer, 'collapsed empty post-mount UI arms 1500ms blank watchdog timer')
+  collapsedTimer.fn()
+  assert.ok(findById(body, 'dsh-zen-boot'), 'collapsed empty post-mount UI displays #dsh-zen-boot')
+
+  // A fixed workspace can paint text with a collapsed parent.
+  root.innerText = 'Sessions loaded'
+  for (const obs of observers) { if (!obs.disconnected && obs.targets.includes(root)) obs.cb() }
+  assert.strictEqual(findById(body, 'dsh-zen-boot'), null, 'guard clears once visible UI text recovers')
+
+  // dsh-pwa-auth-lost after mount still displays guard overlay, clears all 4 nav keys, and calls location.replace('/')
+  for (const fn of swListeners.message || []) fn({ data: { type: 'dsh-pwa-auth-lost' } })
+  notify()
+  assert.strictEqual(findById(body, 'dsh-zen-boot'), boot, 'auth loss covers the workspace until navigation')
+  assert.match(msg.textContent, /配对/)
+  assert.equal(retry.textContent, '重新配对')
+  assert.equal(retry.hidden, false)
+  assert.deepStrictEqual(removedKeys.sort(), [
+    'dsh-mobile-nav.harvested-chips',
+    'dsh-mobile-nav.session-list',
+    'dsh-mobile-nav.workspace',
+    'dsh-mobile-nav.workspace-title'
+  ])
+  assert.deepStrictEqual(replacedUrls, ['/'])
 })

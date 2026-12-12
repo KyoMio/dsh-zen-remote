@@ -84,7 +84,7 @@ function makeCtx() {
     provide(name, value) { provides.push({ name, value }); return () => {} },
     // Cordis's on() returns an unsubscribe; the effects capture and return
     // it (the T43 credentials watcher's disposer calls it on teardown).
-    on(event, listener) { listeners.push({ event, listener }); return () => {} },
+    on(event, listener, options) { listeners.push({ event, listener, options }); return () => {} },
     inject() {},
     effect(fn) { effects.push(trackEffect(fn)) },
     logger: { warn: (...args) => warns.push(args) },
@@ -432,6 +432,23 @@ function makeWiringCtx(record) {
   return ctx
 }
 
+test('peer hosted control route authenticates by gateway secret without a browser cookie', async (t) => {
+  const index = await import(INDEX_URL)
+  const record = { plugins: [], routes: [] }
+  index.apply(makeWiringCtx(record), { role: 'peer' })
+  const route = record.routes.find((r) => r.path === '/_dsh/zen-remote/hosted')
+  assert.equal(route.auth, 'anonymous')
+  const server = http.createServer(route.handler)
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const signal = (headers) => request(server.address().port, { path: route.path + '/direct-signal', method: 'POST', headers })
+  assert.equal((await signal({})).status, 403)
+  assert.equal((await signal({ 'x-zen-remote-hosted-secret': 'x'.repeat(64) })).status, 403)
+  const gateway = record.plugins.find((c) => c.module.name === 'dsh-zen-remote-gateway')
+  const authorized = await signal({ 'x-zen-remote-hosted-secret': gateway.config.hostedSecret })
+  assert.ok([400, 503].includes(authorized.status), 'authenticated request reaches SDP validation or unavailable bridge')
+})
+
 test('T22a: the host role registers the relay prefix route and mints a fresh 64-hex relaySecret per apply', async () => {
   const index = await import(INDEX_URL)
   const { RELAY_PREFIX } = await import(RELAY_URL)
@@ -490,6 +507,40 @@ function fakeRes() {
     off() {},
   }
 }
+
+test('host and peer refuse DSH browser delegation before dispatch only for gateway requests', async () => {
+  const index = await import(INDEX_URL)
+  for (const role of ['host', 'peer']) {
+    const { ctx, listeners } = makeCtx()
+    index.apply(ctx, { role })
+    const guard = listeners.find(l => l.event === 'webserver/request')
+    assert.equal(guard.options.prepend, true, 'must precede the native QR login handler')
+    const via = { 'x-zen-remote-via': 'gateway' }
+    const check = async (url, headers, blocked, method = 'POST') => {
+      const res = fakeRes()
+      let forwarded = false
+      await guard.listener({ method, url, headers }, res, async () => { forwarded = true })
+      assert.equal(forwarded, !blocked, role + ' ' + url)
+      assert.equal(res.status, blocked ? 403 : 0)
+      if (blocked) assert.equal(JSON.parse(res.body).error.code, 'via-gateway')
+    }
+    for (const url of [
+      '/api/remoteConnection/create', '/api/remoteConnection/loginUrl?lang=en',
+      '/api/remoteConnection/decidePairing', '/api/remoteConnection/pairingRequests',
+      '/api/remoteConnection/cancel', '/api/remoteConnection/status/extra',
+      '/api/other/../remoteConnection/create', '/api/remoteConnection/futureMethod',
+      '/pairing/request', '/pairing/status', '/pairing/cancel', '/?login=qr',
+    ]) {
+      await check(url, via, true)
+      await check(url, {}, false)
+    }
+    await check('/api/remoteConnection/create', { 'x-zen-remote-via': '' }, true)
+    for (const url of [
+      '/api/remoteConnection/status', '/api/session/list', '/api/remoteConnectionOther/create', '/api/remoteAccess/follow',
+      '/_dsh/zen-remote/admin/shares', '/?handoff=ok', '/plugins/??client.js&rev=123',
+    ]) await check(url, via, false)
+  }
+})
 
 test('T22a-fix: the minted relaySecret opens the registered relay handler, a wrong one does not', async () => {
   const index = await import(INDEX_URL)
@@ -554,8 +605,8 @@ test('T22c + T17: the host role subscribes session/event and starts sweeper + re
     // T33a adds the fresh-creation feed right behind the activity feed; T17b
     // adds the loader's volatile-update signal (the restart watcher's
     // immediate trigger) with the watcher effect.
-    ['session/event', 'agent/created', 'loader/volatile-update'],
-    'the host role subscribes the session/event and agent/created feeds plus the volatile-update signal',
+    ['webserver/request', 'session/event', 'agent/created', 'loader/volatile-update'],
+    'the host guards browser delegation, subscribes to session feeds and watches volatile updates',
   )
   assert.equal(typeof host.listeners[0].listener, 'function')
   // The sweeper is registered through ctx.effect, whose callback returns the

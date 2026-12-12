@@ -1,3 +1,14 @@
+// DSH renders the navigation button outside the feature's own slot.
+// Match its language-independent icon and also cover direct section opens.
+export const PWA_REMOTE_CONNECTION_CSS = `
+[data-shortcut-modal="settings"] nav button:has([data-icon^="dsw-icon-remote-connection-"]),
+[data-plugin="@deepseek-ai/dsh-client-remote-connection"],
+[data-slot="settings.remoteConnection.content"],
+[data-slot="settings.remoteConnection.extensions"] {
+  display: none !important;
+}
+`
+
 export const SETTINGS_CSS = `
 [data-zen-remote="settings"] {
   display: flex;
@@ -102,6 +113,13 @@ export const SETTINGS_CSS = `
 }
 [data-zen-remote="settings"] .zr-settings-hint[data-invalid="true"] {
   color: var(--dsw-alias-state-error-primary, #d5304f);
+}
+[data-zen-remote="settings"] .zr-settings-link {
+  color: var(--dsw-alias-label-secondary);
+  text-decoration: underline;
+}
+[data-zen-remote="settings"] .zr-settings-link:hover {
+  color: var(--dsw-alias-label-primary);
 }
 [data-zen-remote="settings"] .zr-settings-check-row {
   display: flex;

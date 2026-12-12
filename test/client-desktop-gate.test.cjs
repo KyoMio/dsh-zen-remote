@@ -132,6 +132,41 @@ test('plain web: the settings page registers the same way', async () => {
   assert.equal(formsCalls.slotsRegistered[0].options.key, 'dsh-zen-remote#dsh-zen-remote')
 })
 
+test('the PWA hides native DSH remote login even in wide layouts, leaving local settings alone', async (t) => {
+  const { registerSettingsPage } = await import('../src/client/settings/register-settings.ts')
+  const { SETTINGS_CSS } = await import('../src/client/settings/settings-css.ts')
+  t.after(() => {
+    delete globalThis.window
+    delete globalThis.document
+    delete globalThis.dshDesktop
+  })
+  const styles = (win) => {
+    globalThis.window = win
+    let style
+    globalThis.document = {
+      createElement: () => ({ dataset: {}, remove() { style = undefined } }),
+      head: { appendChild(tag) { style = tag } },
+    }
+    const { ctx, calls } = fakeCtx()
+    registerSettingsPage(ctx, stubSection)
+    const dispose = calls.effects.find(e => e.label === 'dsh-zen-remote: settings styles').producer()
+    const css = style.textContent
+    dispose()
+    assert.equal(style, undefined)
+    return css
+  }
+  assert.equal(styles({ innerWidth: 390 }), SETTINGS_CSS)
+  for (const innerWidth of [390, 1280]) {
+    const css = styles({ __DSH_PWA__: {}, innerWidth })
+    assert.ok(css.includes(SETTINGS_CSS))
+    assert.match(css, /nav button:has\(\[data-icon\^="dsw-icon-remote-connection-"/)
+    assert.match(css, /settings\.remoteConnection\.content/)
+    assert.match(css, /@deepseek-ai\/dsh-client-remote-connection/)
+  }
+  globalThis.dshDesktop = {}
+  assert.equal(styles({ __DSH_PWA__: {} }), SETTINGS_CSS)
+})
+
 test('configForms is lazy: nothing outside the ctx.inject callback touches it', async () => {
   const { registerSettingsPage } = await import('../src/client/settings/register-settings.ts')
   const { ctx, calls } = fakeCtx()

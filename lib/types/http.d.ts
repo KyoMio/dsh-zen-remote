@@ -12,6 +12,12 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
  * a default-src 'none' CSP since no route serves executable content. */
 export declare function responseJson(res: ServerResponse, status: number, body: unknown): void;
 /**
+ * DSH sees the gateway's authenticated browser as an owner. Keep its native
+ * login invitations and approvals local, including the anonymous redemption
+ * routes which run before the /api dispatcher. Both PWA transports set via.
+ */
+export declare function guardRemoteConnection(req: IncomingMessage, res: ServerResponse, next: () => Promise<void>): Promise<void>;
+/**
  * Accept a state-changing request only from this DSH Web application's origin.
  *
  * The gateway half rewrites `Origin`/`Host` to the upstream origin

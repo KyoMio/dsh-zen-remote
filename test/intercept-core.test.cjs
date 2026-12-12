@@ -2512,7 +2512,7 @@ test('PR78-3: mergedMultiSnapshotStream reattaches when a re-paired RelayClient 
   handle.uninstall()
 })
 
-test('PR78-R3-L1: mergedMultiSnapshotStream skips reopen after forbidden-method until host reconnects or handshake changes', async () => {
+async function checkUnsupportedStream(code) {
   const gateway = new FakeTypertGateway()
   const localGate = createGate()
   const origOpen = gateway.openWireStream.bind(gateway)
@@ -2530,7 +2530,7 @@ test('PR78-R3-L1: mergedMultiSnapshotStream skips reopen after forbidden-method 
       openAttempts += 1
       if (rejectUnsupported) {
         return (async function* () {
-          throw new RelayError('forbidden-method', 'forbidden method', 403)
+          throw new RelayError(code, code, 403)
         })()
       }
     }
@@ -2566,8 +2566,8 @@ test('PR78-R3-L1: mergedMultiSnapshotStream skips reopen after forbidden-method 
 
   await waitUntil(() => openAttempts === 1)
   await new Promise((r) => setTimeout(r, 25))
-  assert.equal(scheduledTimers.length, 0, 'forbidden-method must not arm a reopen timer')
-  assert.equal(handle.diagnostics().recentFailures.some((f) => f.code === 'forbidden-method'), false)
+  assert.equal(scheduledTimers.length, 0, code + ' must not arm a reopen timer')
+  assert.equal(handle.diagnostics().recentFailures.some((f) => f.code === code), false)
 
   relay.transition('online')
   await new Promise((r) => setTimeout(r, 20))
@@ -2598,7 +2598,11 @@ test('PR78-R3-L1: mergedMultiSnapshotStream skips reopen after forbidden-method 
   void iter2.return?.()
   localGate.finish()
   handle.uninstall()
-})
+}
+
+for (const code of ['forbidden-method', 'gateway/invocation-unavailable']) {
+  test('PR78-R3-L1: skip stream reopen until reconnect after ' + code, () => checkUnsupportedStream(code))
+}
 
 test('D23-a3 /side: session/fork preserves origin:side, virtualizes child id, and virtualizes workspace-attach-failed details', async () => {
   const gateway = new FakeTypertGateway()

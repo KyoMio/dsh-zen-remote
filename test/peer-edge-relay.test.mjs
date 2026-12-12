@@ -220,6 +220,7 @@ function startMockRelayEdgeServer(t, options = {}) {
     )
     sockets.add(socket)
     socket.on('close', () => sockets.delete(socket))
+    options.onConnection?.(socket)
     socket.write(encodeWsText(JSON.stringify({ type: 'challenge', challengeHex: 'b'.repeat(64) })))
     socket.on('data', () => {
       if (socket.readySent) return
@@ -299,6 +300,8 @@ test('manual preferredRelayId switches immediately, stays pinned over faster edg
 })
 
 test('pinned preferredRelayId retries on short interval and reclaims route after transient fallback', async (t) => {
+  let relay
+  t.after(() => relay?.reset())
   const pinnedOrigin = await startMockRelayEdgeServer(t, { generation: 11 })
   const backupOrigin = await startMockRelayEdgeServer(t, { generation: 12 })
 
@@ -310,6 +313,7 @@ test('pinned preferredRelayId retries on short interval and reclaims route after
   })
 
   let pinnedReady = false
+  const tickets = []
   const catalog = {
     type: 'relay-catalog',
     relays: [
@@ -318,11 +322,12 @@ test('pinned preferredRelayId retries on short interval and reclaims route after
     ],
     residences: [],
   }
-  const relay = new PeerEdgeRelay({
+  relay = new PeerEdgeRelay({
     identity: testIdentity(),
     probeImpl: async (origin) => (origin === pinnedOrigin ? 140 : 60),
     control(message) {
       if (message.type === 'relay-ticket') {
+        tickets.push(message.relayId)
         const ticket = message.relayId === 'pinned' && !pinnedReady ? null : `ticket-${message.relayId}`
         relay.handle({ type: 'relay-ticket', requestId: message.requestId, ticket })
       } else if (message.type === 'relay-catalog') {
@@ -333,7 +338,6 @@ test('pinned preferredRelayId retries on short interval and reclaims route after
     routeChanged() {},
     receiveRouteChanged() {},
   })
-  t.after(() => relay.reset())
 
   relay.setPreferredRelay('pinned')
   relay.handle(catalog)
@@ -347,6 +351,11 @@ test('pinned preferredRelayId retries on short interval and reclaims route after
   assert.ok(scheduled.some((entry) => entry.ms === 3_000 || entry.ms === 15_000), 'schedules fast retry when pinned relay is absent')
   assert.ok(!scheduled.some((entry) => entry.ms === 300_000), 'does not sleep for 5m while missing preferred relay')
 
+  tickets.length = 0
+  relay.handle(catalog)
+  await new Promise(setImmediate)
+  assert.deepEqual(tickets, ['pinned'], 'failed preferred probe must not replace the live backup and reset hosted downloads')
+
   // Once pinned edge recovers, firing the scheduled retry reclaims the pinned edge
   pinnedReady = true
   const retry = scheduled.findLast((entry) => entry.ms === 3_000 || entry.ms === 15_000)
@@ -356,4 +365,57 @@ test('pinned preferredRelayId retries on short interval and reclaims route after
     await new Promise((resolve) => setTimeout(resolve, 10))
   }
   assert.equal(relay.relayId, 'pinned', 'reclaims pinned edge on short retry interval')
+})
+
+test('short-lived preferred receive sockets yield to a stable backup without changing the preference', async (t) => {
+  let relay
+  t.after(() => relay?.reset())
+  let now = 1000
+  t.mock.method(Date, 'now', () => now)
+  let socket
+  const pinned = await startMockRelayEdgeServer(t, { onConnection: (s) => { socket = s } })
+  const backup = await startMockRelayEdgeServer(t)
+  const catalog = {
+    type: 'relay-catalog',
+    relays: [{ relayId: 'pinned', origin: pinned }, { relayId: 'backup', origin: backup }],
+    residences: [],
+  }
+  let reachable = true
+  const events = []
+  relay = new PeerEdgeRelay({
+    identity: testIdentity(),
+    probeImpl: async (origin) => origin === pinned ? (reachable ? 45 : null) : 140,
+    control(message) {
+      if (message.type === 'relay-ticket') relay.handle({ type: 'relay-ticket', requestId: message.requestId, ticket: 'ticket' })
+      else if (message.type === 'relay-catalog') relay.handle(catalog)
+    },
+    receive() {},
+    routeChanged() {},
+    receiveRouteChanged(edge) { events.push(edge?.origin ?? null) },
+  })
+  async function waitForRoutes(count) {
+    for (let i = 0; i < 60 && events.length < count; i++) await new Promise((resolve) => setTimeout(resolve, 10))
+    assert.equal(events.length, count)
+    await new Promise(setImmediate)
+  }
+  relay.setPreferredRelay('pinned')
+  relay.handle(catalog)
+  await waitForRoutes(1)
+  now += 4000
+  socket.destroy()
+  await waitForRoutes(3)
+  assert.deepEqual(events, [pinned, null, backup])
+  assert.equal(relay.preferredRelayId, 'pinned')
+  relay.handle(catalog)
+  await new Promise(setImmediate)
+  assert.equal(relay.relayId, 'backup')
+  now += 60_000
+  reachable = false
+  relay.handle(catalog)
+  await new Promise(setImmediate)
+  assert.equal(relay.relayId, 'backup')
+  reachable = true
+  relay.handle(catalog)
+  await waitForRoutes(4)
+  assert.equal(relay.relayId, 'pinned')
 })

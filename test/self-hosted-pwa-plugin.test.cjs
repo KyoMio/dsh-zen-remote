@@ -236,13 +236,26 @@ test('Plugin self-hosted gateway-tls pipeline: ZRH1P HTTP/WS proxy, security bou
 
   // Mock DSH backend (HTTP + WS echo)
   const upstreamServer = http.createServer((req, res) => {
-    if (req.url === '/') {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end('<html><body><div id="root">dsh-ok</div></body></html>')
-      return
-    }
-    res.writeHead(200, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ path: req.url, host: req.headers.host || '', xfp: req.headers['x-forwarded-proto'] || '' }))
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8')
+      if (req.url === '/') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+        res.end('<html><body><div id="root">dsh-ok</div></body></html>')
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        path: req.url,
+        method: req.method,
+        host: req.headers.host || '',
+        xfp: req.headers['x-forwarded-proto'] || '',
+        via: req.headers['x-zen-remote-via'] || null,
+        origin: req.headers.origin || null,
+        body,
+      }))
+    })
   })
   upstreamServer.on('upgrade', (req, socket) => {
     const key = req.headers['sec-websocket-key']
@@ -571,6 +584,60 @@ test('Plugin self-hosted gateway-tls pipeline: ZRH1P HTTP/WS proxy, security bou
     const homeRaw = await tunnelExchange(`GET / HTTP/1.1\r\nHost: ${fqdn}:19393\r\nCookie: ${deviceCookie}\r\nConnection: close\r\n\r\n`)
     assert.match(homeRaw, /^HTTP\/1\.1 200 /m)
     assert.match(homeRaw, /dsh-ok/)
+
+    const parseHttpJsonBody = (rawResponse) => {
+      const sep = rawResponse.indexOf('\r\n\r\n')
+      assert.ok(sep >= 0, 'expected complete HTTP response headers')
+      const head = rawResponse.slice(0, sep)
+      const bodyBuf = Buffer.from(rawResponse.slice(sep + 4), 'utf8')
+      if (/transfer-encoding:\s*chunked/i.test(head)) {
+        const chunks = []
+        let pos = 0
+        while (pos < bodyBuf.length) {
+          const nl = bodyBuf.indexOf('\r\n', pos)
+          if (nl < 0) break
+          const size = parseInt(bodyBuf.subarray(pos, nl).toString('ascii'), 16)
+          if (!Number.isFinite(size) || size <= 0) break
+          chunks.push(bodyBuf.subarray(nl + 2, nl + 2 + size))
+          pos = nl + 2 + size + 2
+        }
+        return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      }
+      return JSON.parse(bodyBuf.toString('utf8'))
+    }
+
+    // 3b. Exact /_dsh/zen-remote/admin/shares GET & POST pass over ZRH1P while other admin paths stay blocked
+    const sharesGetRaw = await tunnelExchange(
+      `GET /_dsh/zen-remote/admin/shares HTTP/1.1\r\nHost: ${fqdn}:19393\r\nCookie: ${deviceCookie}\r\nConnection: close\r\n\r\n`,
+    )
+    assert.match(sharesGetRaw, /^HTTP\/1\.1 200 /m)
+    const sharesGetJson = parseHttpJsonBody(sharesGetRaw)
+    assert.equal(sharesGetJson.path, '/_dsh/zen-remote/admin/shares')
+    assert.equal(sharesGetJson.via, 'gateway')
+
+    const sharesPostPayload = JSON.stringify({ action: 'share', sessionId: 's-1' })
+    const sharesPostRaw = await tunnelExchange(
+      `POST /_dsh/zen-remote/admin/shares HTTP/1.1\r\nHost: ${fqdn}:19393\r\nOrigin: https://${fqdn}:19393\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(sharesPostPayload)}\r\nCookie: ${deviceCookie}\r\nConnection: close\r\n\r\n${sharesPostPayload}`,
+    )
+    assert.match(sharesPostRaw, /^HTTP\/1\.1 200 /m)
+    const sharesPostJson = parseHttpJsonBody(sharesPostRaw)
+    assert.equal(sharesPostJson.method, 'POST')
+    assert.equal(sharesPostJson.via, 'gateway')
+    assert.equal(sharesPostJson.body, sharesPostPayload)
+
+    for (const blockedAdmin of ['/_dsh/zen-remote/admin/pair', '/_dsh/zen-remote/admin/shares/../pair']) {
+      const blockedAdminRaw = await tunnelExchange(
+        `POST ${blockedAdmin} HTTP/1.1\r\nHost: ${fqdn}:19393\r\nContent-Type: application/json\r\nContent-Length: 2\r\nCookie: ${deviceCookie}\r\nConnection: close\r\n\r\n{}`,
+      )
+      assert.match(blockedAdminRaw, /^HTTP\/1\.1 403 /m, `Expected 403 for ${blockedAdmin}`)
+      assert.match(blockedAdminRaw, /hosted-forbidden/)
+    }
+
+    const sharesWsKey = crypto.randomBytes(16).toString('base64')
+    const sharesWsBlockedRaw = await tunnelExchange(
+      `GET /_dsh/zen-remote/admin/shares HTTP/1.1\r\nHost: ${fqdn}:19393\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${sharesWsKey}\r\nSec-WebSocket-Version: 13\r\nCookie: ${deviceCookie}\r\n\r\n`,
+    )
+    assert.match(sharesWsBlockedRaw, /^HTTP\/1\.1 403 /m)
 
     // 4. WebSocket Upgrade over 0x5A48 + ZRH1P works bidirectionally
     const wsHash = nextConnHash++

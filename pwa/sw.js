@@ -8,6 +8,7 @@ const NAV_CACHE = 'dsh-mobile-pwa-nav-v4'
 const META_KEY = '/__dsh_pwa_meta.json'
 const APP_SHELL_KEY = '/__dsh_app_shell__'
 const OFFLINE_PATH = '/pwa/offline.html'
+const OFFLINE_TEMPLATE = ''
 
 const SHELL_PATHS = new Set([
   '/pwa/manifest.json',
@@ -85,7 +86,9 @@ self.addEventListener('install', (event) => {
   // in this shell version are reusable, and a missed path fills on first use.
   event.waitUntil(caches.open(SHELL_CACHE).then((cache) =>
     Promise.allSettled([...SHELL_PATHS].map(async (path) => {
-      if (!await cache.match(path)) await cache.addAll([path])
+      if (path === OFFLINE_PATH && OFFLINE_TEMPLATE) {
+        await cache.put(path, new Response(OFFLINE_TEMPLATE, { headers: { 'Content-Type': 'text/html; charset=utf-8' } }))
+      } else if (!await cache.match(path)) await cache.addAll([path])
     }))
   ))
   // Safe to activate immediately: this worker only decides how *future*
@@ -291,7 +294,9 @@ async function detectHostedOfflineReason() {
 
 async function buildOfflineFallbackResponse() {
   const reason = await detectHostedOfflineReason()
-  const cached = await caches.open(SHELL_CACHE).then((cache) => cache.match(OFFLINE_PATH)).catch(() => undefined)
+  const cached = OFFLINE_TEMPLATE
+    ? new Response(OFFLINE_TEMPLATE, { headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    : await caches.open(SHELL_CACHE).then((cache) => cache.match(OFFLINE_PATH)).catch(() => undefined)
   if (cached) {
     if (!reason || typeof cached.text !== 'function') return cached
     try {

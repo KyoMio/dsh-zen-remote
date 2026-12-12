@@ -2403,7 +2403,12 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
               onChange={(checked) => { void toggleTelemetry(checked) }}
             />
           </div>
-          <p className="zr-settings-hint">{t('settings.telemetry.hint')}</p>
+          <p className="zr-settings-hint">
+            {t('settings.telemetry.hint')}{' '}
+            <a className="zr-settings-link" href={t('settings.telemetry.privacyPolicyUrl')} target="_blank" rel="noreferrer">
+              {t('settings.telemetry.privacyPolicy')}
+            </a>
+          </p>
           {telemetryEnvDisabled && (
             <p className="zr-settings-hint">
               {t('settings.telemetry.envDisabled', { reason: telemetryPreview?.envDisabledReason ?? 'env' })}
@@ -2435,17 +2440,11 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                 {t('settings.telemetry.close')}
               </Button>
             </div>
-            {telemetryPreview?.endpoint && (
-              <p className="zr-settings-hint">{t('settings.telemetry.endpoint', { endpoint: telemetryPreview.endpoint })}</p>
-            )}
-            <p className="zr-settings-hint">
-              {t('settings.telemetry.previewPending', { count: String(telemetryPreview?.pendingCount ?? 0) })}
-            </p>
             {telemetryPreview && telemetryPreview.effectiveEnabled === false && (
               <p className="zr-settings-hint">{t('settings.telemetry.previewDisabled')}</p>
             )}
-            {(telemetryPreview?.recentPayloads?.length ?? 0) > 0 ? (
-              telemetryPreview!.recentPayloads!.map((entry, idx) => (
+            {telemetryPreview?.recentPayloads?.length ? (
+              telemetryPreview.recentPayloads.map((entry, idx) => (
                 <div key={`${entry.sentAt}-${idx}`}>
                   <p className="zr-settings-hint">
                     {t('settings.telemetry.previewSentAt', { time: new Date(entry.sentAt).toLocaleString() })}
@@ -2459,16 +2458,13 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                   <pre className="zr-settings-pre">{JSON.stringify(entry.batch, null, 2)}</pre>
                 </div>
               ))
-            ) : (
+            ) : telemetryPreview?.nextSampleBatch ? (
               <>
-                <p className="zr-settings-hint">{t('settings.telemetry.previewEmpty')}</p>
-                {telemetryPreview?.nextSampleBatch && (
-                  <>
-                    <p className="zr-settings-hint">{t('settings.telemetry.previewSample')}</p>
-                    <pre className="zr-settings-pre">{JSON.stringify(telemetryPreview.nextSampleBatch, null, 2)}</pre>
-                  </>
-                )}
+                <p className="zr-settings-hint">{t('settings.telemetry.previewSample')}</p>
+                <pre className="zr-settings-pre">{JSON.stringify(telemetryPreview.nextSampleBatch, null, 2)}</pre>
               </>
+            ) : (
+              <p className="zr-settings-hint">{t('settings.telemetry.previewEmpty')}</p>
             )}
           </div>
         </div>

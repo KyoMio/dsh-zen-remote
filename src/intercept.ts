@@ -84,7 +84,7 @@ import { RelayError, defaultClock } from './relay-client.js'
 import type { RelayClient, RelayClock, RelayState } from './relay-client.js'
 import type { RelayPool } from './relay-pool.js'
 import { checkGatewayShape } from './intercept-shape.js'
-import { CATALOG_V2_CAPABILITY, invokeCatalogCompat } from './catalog-compat.js'
+import { CATALOG_V2_CAPABILITY, invokeCatalogCompat, isEndpointMissingError } from './catalog-compat.js'
 import type { GatewayShapeCheck } from './intercept-shape.js'
 import { fromVirtual, isVirtual, toVirtual } from './virtual-id.js'
 import { INVOKE_BINARY_RESULT_METHODS, extractResultAttachments, restoreInvokeBinary, type ResultAttachment } from './invoke-binary.js'
@@ -2941,7 +2941,7 @@ async function* mergedMultiSnapshotStream(deps: MultiSnapshotStreamDeps): AsyncG
             pushAll(merger.onRemote(slot.serverId, frame))
           }
         } catch (error) {
-          if (error instanceof RelayError && error.code === 'forbidden-method') {
+          if (error instanceof RelayError && (error.code === 'forbidden-method' || isEndpointMissingError(error))) {
             markEndpointUnsupported?.(slot.client, endpoint)
             unsupported = true
           } else if (alive && !slot.removed && !controller.signal.aborted && signal?.aborted !== true) {

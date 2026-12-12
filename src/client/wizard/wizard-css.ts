@@ -1955,32 +1955,4 @@ body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
   color: var(--dsw-alias-label-primary);
   word-break: break-all;
 }
-[data-zen-remote="wizard"] .zr-wizard-telemetryBanner {
-  margin: 8px 0 12px;
-  padding: 12px 14px;
-  border-radius: 10px;
-  border: 1px solid var(--dsw-alias-border-l2);
-  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-module-platform));
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-[data-zen-remote="wizard"] .zr-wizard-telemetryTitle {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--dsw-alias-label-primary);
-}
-[data-zen-remote="wizard"] .zr-wizard-telemetryBody {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--dsw-alias-label-secondary);
-}
-[data-zen-remote="wizard"] .zr-wizard-telemetryActions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 2px;
-}
 `
