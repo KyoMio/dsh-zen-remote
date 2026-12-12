@@ -2512,7 +2512,7 @@ test('PR78-3: mergedMultiSnapshotStream reattaches when a re-paired RelayClient 
   handle.uninstall()
 })
 
-test('PR78-R3-L1: mergedMultiSnapshotStream skips reopen after forbidden-method until host reconnects or handshake changes', async () => {
+async function checkUnsupportedStream(code) {
   const gateway = new FakeTypertGateway()
   const localGate = createGate()
   const origOpen = gateway.openWireStream.bind(gateway)
@@ -2530,7 +2530,7 @@ test('PR78-R3-L1: mergedMultiSnapshotStream skips reopen after forbidden-method 
       openAttempts += 1
       if (rejectUnsupported) {
         return (async function* () {
-          throw new RelayError('forbidden-method', 'forbidden method', 403)
+          throw new RelayError(code, code, 403)
         })()
       }
     }
@@ -2566,8 +2566,8 @@ test('PR78-R3-L1: mergedMultiSnapshotStream skips reopen after forbidden-method 
 
   await waitUntil(() => openAttempts === 1)
   await new Promise((r) => setTimeout(r, 25))
-  assert.equal(scheduledTimers.length, 0, 'forbidden-method must not arm a reopen timer')
-  assert.equal(handle.diagnostics().recentFailures.some((f) => f.code === 'forbidden-method'), false)
+  assert.equal(scheduledTimers.length, 0, code + ' must not arm a reopen timer')
+  assert.equal(handle.diagnostics().recentFailures.some((f) => f.code === code), false)
 
   relay.transition('online')
   await new Promise((r) => setTimeout(r, 20))
@@ -2598,7 +2598,11 @@ test('PR78-R3-L1: mergedMultiSnapshotStream skips reopen after forbidden-method 
   void iter2.return?.()
   localGate.finish()
   handle.uninstall()
-})
+}
+
+for (const code of ['forbidden-method', 'gateway/invocation-unavailable']) {
+  test('PR78-R3-L1: skip stream reopen until reconnect after ' + code, () => checkUnsupportedStream(code))
+}
 
 test('D23-a3 /side: session/fork preserves origin:side, virtualizes child id, and virtualizes workspace-attach-failed details', async () => {
   const gateway = new FakeTypertGateway()
@@ -2789,6 +2793,216 @@ test('alpha.4 environmentOption/*: virtualizes handles, routes listDirectories, 
   assert.equal(listErr.ok, false)
   assert.equal(listErr.error.code, 'environmentOption/unknown-host')
   assert.deepEqual(listErr.error.details, { handle: toVirtual(SERVER_ID, 'ssh-prod') })
+
+  handle.uninstall()
+})
+
+test('0.3.0-alpha.1 execHostOption/*: virtualizes handles, routes listDirectories, and checks origin parity on setSelection', async () => {
+  const gateway = new FakeTypertGateway()
+  gateway.spec.rpc = {
+    'execHostOption/listDirectories': {
+      ok: true,
+      value: { path: '/local', root: '/', home: '/home/local', crumbs: [], directories: [], truncated: false },
+    },
+  }
+  const relay = createFakeRelay()
+  relay.invokeValues['execHostOption/state'] = {
+    hosts: [{ handle: 'ssh-prod', displayName: 'Prod' }],
+    selection: { host: 'ssh-prod', cwd: '/srv/app' },
+  }
+  relay.invokeValues['execHostOption/listDirectories'] = {
+    path: '/srv/app',
+    root: '/',
+    home: '/home/srv',
+    crumbs: [],
+    directories: [{ name: 'src', path: '/srv/app/src', hidden: false }],
+    truncated: false,
+  }
+  relay.invokeValues['execHostOption/setSelection'] = { host: 'ssh-prod', cwd: '/srv/app/src' }
+  relay.invokeValues['execHostOption/clearSelection'] = undefined
+  const { handle } = install(gateway, relay)
+
+  const stateRes = await gateway.rpcBridge('execHostOption/state', { args: { sessionId: VIRTUAL_ID } }, undefined, undefined)
+  assert.equal(stateRes.ok, true)
+  assert.deepEqual(relay.invokes[0].args, { sessionId: LOCAL_ID })
+  assert.deepEqual(stateRes.value, {
+    hosts: [{ handle: toVirtual(SERVER_ID, 'ssh-prod'), displayName: 'Prod' }],
+    selection: { host: toVirtual(SERVER_ID, 'ssh-prod'), cwd: '/srv/app' },
+  })
+
+  const remoteList = await gateway.rpcBridge(
+    'execHostOption/listDirectories',
+    { args: { handle: toVirtual(SERVER_ID, 'ssh-prod'), path: '/srv/app' } },
+    undefined,
+    undefined,
+  )
+  assert.equal(remoteList.ok, true)
+  assert.deepEqual(relay.invokes[1].args, { handle: 'ssh-prod', path: '/srv/app' })
+  assert.equal(remoteList.value.path, '/srv/app')
+
+  const localList = await gateway.rpcBridge(
+    'execHostOption/listDirectories',
+    { args: { handle: 'local-ssh', path: '/local' } },
+    undefined,
+    undefined,
+  )
+  assert.equal(localList.ok, true)
+  assert.equal(localList.value.path, '/local')
+  assert.equal(relay.invokes.length, 2)
+
+  const setOk = await gateway.rpcBridge(
+    'execHostOption/setSelection',
+    { args: { sessionId: VIRTUAL_ID, handle: toVirtual(SERVER_ID, 'ssh-prod'), cwd: '/srv/app/src' } },
+    undefined,
+    undefined,
+  )
+  assert.equal(setOk.ok, true)
+  assert.deepEqual(relay.invokes[2].args, { sessionId: LOCAL_ID, handle: 'ssh-prod', cwd: '/srv/app/src' })
+  assert.deepEqual(setOk.value, { host: toVirtual(SERVER_ID, 'ssh-prod'), cwd: '/srv/app/src' })
+
+  const clearOk = await gateway.rpcBridge(
+    'execHostOption/clearSelection',
+    { args: { sessionId: VIRTUAL_ID } },
+    undefined,
+    undefined,
+  )
+  assert.equal(clearOk.ok, true)
+  assert.deepEqual(relay.invokes[3].args, { sessionId: LOCAL_ID })
+
+  const badLocal = await gateway.rpcBridge(
+    'execHostOption/setSelection',
+    { args: { sessionId: 'local-sess', handle: toVirtual(SERVER_ID, 'ssh-prod'), cwd: '/srv' } },
+    undefined,
+    undefined,
+  )
+  assert.equal(badLocal.ok, false)
+  assert.equal(badLocal.error.code, 'remote-unsupported')
+
+  const badRemoteLocalHandle = await gateway.rpcBridge(
+    'execHostOption/setSelection',
+    { args: { sessionId: VIRTUAL_ID, handle: 'local-ssh', cwd: '/srv' } },
+    undefined,
+    undefined,
+  )
+  assert.equal(badRemoteLocalHandle.ok, false)
+  assert.equal(badRemoteLocalHandle.error.code, 'remote-unsupported')
+
+  const badCross = await gateway.rpcBridge(
+    'execHostOption/setSelection',
+    { args: { sessionId: VIRTUAL_ID, handle: toVirtual('deadbeef', 'ssh-other'), cwd: '/srv' } },
+    undefined,
+    undefined,
+  )
+  assert.equal(badCross.ok, false)
+  assert.equal(badCross.error.code, 'remote-mismatch')
+
+  delete relay.invokeValues['execHostOption/listDirectories']
+  relay.invokeThrow = new RelayError('execHostOption/refused', 'session locked', 200, undefined, { host: 'ssh-prod', reason: 'sessionLocked' })
+  const listErr = await gateway.rpcBridge(
+    'execHostOption/listDirectories',
+    { args: { handle: toVirtual(SERVER_ID, 'ssh-prod'), path: '/srv' } },
+    undefined,
+    undefined,
+  )
+  assert.equal(listErr.ok, false)
+  assert.equal(listErr.error.code, 'execHostOption/refused')
+  assert.deepEqual(listErr.error.details, { host: toVirtual(SERVER_ID, 'ssh-prod'), reason: 'sessionLocked' })
+
+  handle.uninstall()
+})
+
+test('0.3.0-alpha.1: agentPresets/composed, sidechat/archiveUnused, terminal/handBack, and rewind/rewind rewrite ids and error details', async () => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const { handle } = install(gateway, relay)
+
+  // agentPresets/composed: unwraps agentId, virtualizes non-empty preset string, passes null through
+  relay.invokeValues['agentPresets/composed'] = 'reviewer'
+  const composedHit = await gateway.rpcBridge('agentPresets/composed', { args: { agentId: VIRTUAL_ID } }, undefined, undefined)
+  assert.equal(composedHit.ok, true)
+  assert.deepEqual(relay.invokes[0].args, { agentId: LOCAL_ID })
+  assert.equal(composedHit.value, toVirtual(SERVER_ID, 'reviewer'))
+
+  relay.invokeValues['agentPresets/composed'] = null
+  const composedNull = await gateway.rpcBridge('agentPresets/composed', { args: { agentId: VIRTUAL_ID } }, undefined, undefined)
+  assert.equal(composedNull.ok, true)
+  assert.equal(composedNull.value, null)
+
+  // sidechat/archiveUnused: unwraps request.sessionId and passes { archived } through
+  relay.invokeValues['sidechat/archiveUnused'] = { archived: true }
+  const archiveRes = await gateway.rpcBridge('sidechat/archiveUnused', { args: { request: { sessionId: VIRTUAL_ID } } }, undefined, undefined)
+  assert.equal(archiveRes.ok, true)
+  assert.deepEqual(relay.invokes[2].args, { request: { sessionId: LOCAL_ID } })
+  assert.deepEqual(archiveRes.value, { archived: true })
+
+  // terminal/handBack: unwraps agentId and forwards outcome
+  relay.invokeValues['terminal/handBack'] = 'needs-confirmation'
+  const handBackRes = await gateway.rpcBridge('terminal/handBack', { args: { agentId: VIRTUAL_ID, id: 'term-1', confirmed: false } }, undefined, undefined)
+  assert.equal(handBackRes.ok, true)
+  assert.deepEqual(relay.invokes[3].args, { agentId: LOCAL_ID, id: 'term-1', confirmed: false })
+  assert.equal(handBackRes.value, 'needs-confirmation')
+
+  // rewind/rewind: unwraps request.sessionId, virtualizes newSessionId, keeps sourceArchived,
+  // virtualizes rewind/in-flight & session/fork-unavailable details, and turns
+  // session/workspace-attach-failed into terminal gateway/internal.
+  relay.invokeValues['rewind/rewind'] = { newSessionId: 'rewound-9', sourceArchived: true }
+  const rewindOk = await gateway.rpcBridge(
+    'rewind/rewind',
+    { args: { request: { sessionId: VIRTUAL_ID, retractedUserMessageId: 'msg-1' } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(rewindOk.ok, true)
+  assert.deepEqual(relay.invokes[4].args, { request: { sessionId: LOCAL_ID, retractedUserMessageId: 'msg-1' } })
+  assert.deepEqual(rewindOk.value, { newSessionId: toVirtual(SERVER_ID, 'rewound-9'), sourceArchived: true })
+
+  delete relay.invokeValues['rewind/rewind']
+  for (const [code, details, expectedDetails] of [
+    ['rewind/in-flight', { sessionId: LOCAL_ID }, { sessionId: VIRTUAL_ID }],
+    ['session/fork-unavailable', { sessionId: LOCAL_ID }, { sessionId: VIRTUAL_ID }],
+  ]) {
+    relay.invokeThrow = new RelayError(code, 'err', 200, undefined, details)
+    const errRes = await gateway.rpcBridge(
+      'rewind/rewind',
+      { args: { request: { sessionId: VIRTUAL_ID, retractedUserMessageId: 'msg-2' } } },
+      undefined,
+      undefined,
+    )
+    assert.equal(errRes.ok, false, code)
+    assert.equal(errRes.error.code, code)
+    assert.deepEqual(errRes.error.details, expectedDetails, code)
+  }
+
+  relay.invokeThrow = new RelayError(
+    'session/workspace-attach-failed',
+    'session "rewound-10" could not attach to workspace "ws-9"',
+    200,
+    undefined,
+    { sessionId: 'rewound-10', workspaceId: 'ws-9' },
+  )
+  const attachErrRes = await gateway.rpcBridge(
+    'rewind/rewind',
+    { args: { request: { sessionId: VIRTUAL_ID, retractedUserMessageId: 'msg-2' } } },
+    undefined,
+    undefined,
+  )
+  assert.deepEqual(attachErrRes, {
+    ok: false,
+    error: { code: 'gateway/internal', message: 'rewind failed: workspace attachment failed', details: {} },
+  })
+  assert.equal(attachErrRes.error.message.includes('rewound-10'), false)
+  assert.equal(attachErrRes.error.message.includes('ws-9'), false)
+
+  relay.invokeThrow = new RelayError('not-shared', 'not-shared', 403)
+  const notSharedErrRes = await gateway.rpcBridge(
+    'rewind/rewind',
+    { args: { request: { sessionId: VIRTUAL_ID, retractedUserMessageId: 'msg-3' } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(notSharedErrRes.ok, false)
+  assert.equal(notSharedErrRes.error.code, 'not-shared')
+  assert.deepEqual(notSharedErrRes.error.details, {})
 
   handle.uninstall()
 })

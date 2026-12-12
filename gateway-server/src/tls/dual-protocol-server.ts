@@ -33,6 +33,7 @@ export interface GatewayTlsBridge {
   putCertificate(input: ApplyCertificateInput): Promise<AdminTlsView>;
   updateSettings(input: ApplySettingsInput): Promise<AdminTlsView>;
   reload(): Promise<AdminTlsView>;
+  getActiveCertSan?(): string[];
 }
 
 export interface DualProtocolMode {

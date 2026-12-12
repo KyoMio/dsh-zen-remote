@@ -119,9 +119,27 @@ export function quotaUsageLevel(used: number, limit: number | null): UsageLevel 
   return 'ok';
 }
 
+export type InviteLinkState = 'manual' | 'active' | 'inactive';
+
 export function inviteExpiryDelay(iso: string | null, now = Date.now()): number {
   const expiresAt = iso === null ? NaN : Date.parse(iso);
   return Number.isFinite(expiresAt) ? Math.min(2_147_483_647, Math.max(0, expiresAt - now)) : 0;
+}
+
+export function resolveInviteLinkState(
+  network: Pick<NetworkView, 'admissionMode' | 'joinKey' | 'joinUri' | 'inviteExpired' | 'inviteExpiresAt'>,
+  now = Date.now(),
+): InviteLinkState {
+  if (network.admissionMode === 'manual') return 'manual';
+  if (
+    network.joinUri !== null
+    && network.joinKey !== null
+    && !network.inviteExpired
+    && inviteExpiryDelay(network.inviteExpiresAt, now) > 0
+  ) {
+    return 'active';
+  }
+  return 'inactive';
 }
 
 export function isInviteLinkExpired(
@@ -129,6 +147,7 @@ export function isInviteLinkExpired(
   now = Date.now(),
 ): boolean {
   if (network.admissionMode === 'manual') return false;
+  if (network.inviteExpiresAt === null) return network.inviteExpired;
   return network.inviteExpired || inviteExpiryDelay(network.inviteExpiresAt, now) === 0;
 }
 

@@ -87,6 +87,18 @@ async function navOfflineReason(statusResponseImpl) {
 
 test('sw offline attribution classifies desktop_offline, entitlement_paused, and edge_outage cleanly', async () => {
   assert.equal(
+    await navOfflineReason(() => new Response(JSON.stringify({ ok: true, data: { state: 'desktop_offline' } }), { status: 200 })),
+    'desktop_offline'
+  )
+  assert.equal(
+    await navOfflineReason(() => new Response(JSON.stringify({ ok: true, data: { state: 'entitlement_paused' } }), { status: 200 })),
+    'entitlement_paused'
+  )
+  assert.equal(
+    await navOfflineReason(() => new Response(JSON.stringify({ ok: true, data: { state: 'not_found' } }), { status: 200 })),
+    'desktop_offline'
+  )
+  assert.equal(
     await navOfflineReason(() => new Response(JSON.stringify({ ok: true, data: { status: 'desktop_offline' } }), { status: 200 })),
     'desktop_offline'
   )

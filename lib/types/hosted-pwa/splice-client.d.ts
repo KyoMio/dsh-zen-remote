@@ -12,7 +12,6 @@ export declare class HostedSpliceClient {
     constructor(opts: HostedSpliceClientOptions);
     get activeStreamCount(): number;
     handleFrame(raw: Uint8Array): boolean;
-    get activeStreams(): number;
     reset(): void;
 }
 //# sourceMappingURL=splice-client.d.ts.map

@@ -1,0 +1,2717 @@
+import { after, describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash, createHmac, generateKeyPairSync, sign } from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import { createRequire, Module } from 'node:module';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+import ts from 'typescript';
+import WebSocket, { WebSocketServer } from 'ws';
+
+import { resolveGatewayConfig } from '../dist/config.js';
+import { startGateway } from '../dist/main.js';
+import { loadOrCreateMasterKey, deriveMasterKeyFromSecret, hashPassword } from '../dist/master-key.js';
+import { createGatewayApiServer } from '../dist/server.js';
+import { PgStore } from '../dist/store/pg-store.js';
+import { SqliteStore } from '../dist/store/sqlite-store.js';
+import { StoreError } from '../dist/store/types.js';
+import { ConsoleClient } from '../dist/web/store/console-store.js';
+import {
+  deriveHostedRouteId,
+  evaluatePwaTunnelState,
+  extractWildcardBasesFromSan,
+  getHostedPwaTutorialUrl,
+  normalizeBaseDomain,
+  resolveActiveDeviceSubdomain,
+  resolveDevicePwaAddress,
+  sanCoversHost,
+  validateDeviceSubdomain,
+} from '../dist/pwa-tunnel/domain.js';
+import {
+  HOSTED_DEFAULT_WINDOW_BYTES,
+  HostedFrameType,
+  decodeHostedFrame,
+  encodeHostedFrame,
+  encodeOpenPayload,
+  isHostedFrameBuffer,
+  parseOpenPayload,
+} from '../dist/pwa-tunnel/protocol.js';
+import {
+  computePwaTunnelState,
+} from '../dist/pwa-tunnel/routes.js';
+import { PROBE_HEADER, PROBE_PATH, WildcardProbeRegistry, verifyWildcardDomain } from '../dist/pwa-tunnel/probe.js';
+import { PwaGrantStore } from '../dist/pwa-tunnel/grants.js';
+import { qrMatrix, qrPngDataUrl } from '../dist/web/qr-svg.js';
+import { LOCALES } from '../dist/web/i18n/locales.js';
+import { makeTmpDir, waitFor } from './helpers/fixtures.mjs';
+
+const TMP_ROOT = makeTmpDir('zr-pwa-tunnel-test-');
+after(() => {
+  fs.rmSync(TMP_ROOT, { recursive: true, force: true });
+});
+
+function generateSanCert({ cn, san }) {
+  const dir = fs.mkdtempSync(path.join(TMP_ROOT, 'cert-'));
+  const confPath = path.join(dir, 'ext.cnf');
+  const keyPath = path.join(dir, 'privkey.pem');
+  const certPath = path.join(dir, 'fullchain.pem');
+  fs.writeFileSync(
+    confPath,
+    `[req]\ndistinguished_name=dn\nx509_extensions=v3\nprompt=no\n[dn]\nCN=${cn}\n[v3]\nsubjectAltName=${san}\n`,
+  );
+  execFileSync(
+    'openssl',
+    [
+      'req',
+      '-x509',
+      '-newkey',
+      'rsa:2048',
+      '-nodes',
+      '-days',
+      '30',
+      '-keyout',
+      keyPath,
+      '-out',
+      certPath,
+      '-config',
+      confPath,
+      '-extensions',
+      'v3',
+    ],
+    { stdio: 'ignore' },
+  );
+  return {
+    certPem: fs.readFileSync(certPath, 'utf8'),
+    keyPem: fs.readFileSync(keyPath, 'utf8'),
+  };
+}
+
+function generatePeerIdentity() {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const spki = publicKey.export({ type: 'spki', format: 'der' });
+  const rawPub = spki.subarray(spki.length - 32);
+  const publicKeyHex = rawPub.toString('hex');
+  const nodeId = createHash('sha256').update(rawPub).digest('hex').slice(0, 8);
+  return {
+    nodeId,
+    publicKeyHex,
+    signChallenge: (networkId, challengeHex, timestamp) =>
+      sign(null, Buffer.from(`zr-gw-auth-v1|${networkId}|${nodeId}|${challengeHex}|${timestamp}`, 'utf8'), privateKey).toString('hex'),
+    signHostedAuth: (networkId, method, pathname, timestamp) =>
+      sign(
+        null,
+        Buffer.from(`zr-hosted-auth-v1|${networkId}|${nodeId}|${method.toUpperCase()}|${pathname}|${timestamp}`, 'utf8'),
+        privateKey,
+      ).toString('hex'),
+  };
+}
+
+async function apiJson(base, method, urlPath, { body, cookie, headers = {}, rejectUnauthorized = true } = {}) {
+  const url = new URL(base + urlPath);
+  const isHttps = url.protocol === 'https:';
+  const payload = body !== undefined ? JSON.stringify(body) : undefined;
+  const reqHeaders = { ...headers };
+  if (cookie !== undefined) reqHeaders.cookie = cookie;
+  if (payload !== undefined) {
+    reqHeaders['content-type'] = 'application/json';
+    reqHeaders['content-length'] = String(Buffer.byteLength(payload));
+    if (!reqHeaders.origin) reqHeaders.origin = base;
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finishResolve = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const finishReject = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const req = (isHttps ? https : http).request(
+      {
+        hostname: url.hostname,
+        port: Number(url.port) || (isHttps ? 443 : 80),
+        path: url.pathname + url.search,
+        method,
+        headers: reqHeaders,
+        rejectUnauthorized,
+        agent: false,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('error', finishReject);
+        res.on('close', () => {
+          if (!res.complete) {
+            finishReject(new Error(`incomplete response on ${method} ${urlPath}`));
+          }
+        });
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          const setCookie = res.headers['set-cookie']?.[0];
+          const cookieVal = setCookie ? setCookie.split(';', 1)[0] : undefined;
+          let json = null;
+          try {
+            json = text.length > 0 ? JSON.parse(text) : null;
+          } catch {
+            json = null;
+          }
+          finishResolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            text,
+            json,
+            cookie: cookieVal,
+          });
+        });
+      },
+    );
+    req.setTimeout(5000, () => {
+      req.destroy(new Error(`apiJson request timeout: ${method} ${urlPath}`));
+    });
+    req.on('error', finishReject);
+    if (payload !== undefined) req.write(payload);
+    req.end();
+  });
+}
+
+function connectWs(url, options = {}) {
+  const { rawMessages = false, ...wsOptions } = options;
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url, wsOptions);
+    const jsonQueue = [];
+    const jsonWaiters = [];
+    const binaryHandlers = [];
+
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) {
+        const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+        for (const handler of binaryHandlers) handler(buf);
+        return;
+      }
+      if (rawMessages) {
+        const text = Buffer.from(data).toString('utf8');
+        const waiter = jsonWaiters.shift();
+        if (waiter !== undefined) waiter(text);
+        else jsonQueue.push(text);
+        return;
+      }
+      const parsed = JSON.parse(Buffer.from(data).toString('utf8'));
+      const waiter = jsonWaiters.shift();
+      if (waiter !== undefined) waiter(parsed);
+      else jsonQueue.push(parsed);
+    });
+
+    ws.once('open', () => {
+      resolve({
+        ws,
+        nextJson: (timeoutMs = 5000) => {
+          const timeoutErr = new Error('timeout waiting for WS JSON message');
+          return new Promise((res, rej) => {
+            if (jsonQueue.length > 0) {
+              res(jsonQueue.shift());
+              return;
+            }
+            const timer = setTimeout(() => {
+              const idx = jsonWaiters.indexOf(onMsg);
+              if (idx !== -1) jsonWaiters.splice(idx, 1);
+              rej(timeoutErr);
+            }, timeoutMs);
+            const onMsg = (msg) => {
+              clearTimeout(timer);
+              res(msg);
+            };
+            jsonWaiters.push(onMsg);
+          });
+        },
+        onBinary: (fn) => {
+          binaryHandlers.push(fn);
+        },
+        close: () =>
+          new Promise((res) => {
+            if (ws.readyState === ws.CLOSED) {
+              res();
+              return;
+            }
+            ws.once('close', () => res());
+            ws.close();
+          }),
+      });
+    });
+    ws.once('error', reject);
+  });
+}
+
+describe('PWA Tunnel Domain & State Machine', () => {
+  test('normalizeBaseDomain, extractWildcardBasesFromSan, sanCoversHost, deriveHostedRouteId', () => {
+    assert.equal(normalizeBaseDomain('  *.ZR.Example.COM '), 'zr.example.com');
+    assert.equal(normalizeBaseDomain('example.com'), 'example.com');
+    assert.equal(normalizeBaseDomain('localhost'), null);
+    assert.equal(normalizeBaseDomain('127.0.0.1'), null);
+    assert.equal(normalizeBaseDomain('https://example.com'), null);
+    assert.equal(normalizeBaseDomain('example.com:8443'), null);
+    assert.equal(normalizeBaseDomain('example.com/path'), null);
+    assert.equal(normalizeBaseDomain(`${'a'.repeat(185)}.com`), null);
+
+    const bases = extractWildcardBasesFromSan([
+      'zr.example.com',
+      '*.ZR.Example.com',
+      'DNS:*.alt.example.org',
+      '*.alt.example.org',
+      '*.localhost',
+    ]);
+    assert.deepEqual(bases, ['zr.example.com', 'alt.example.org']);
+
+    assert.equal(sanCoversHost(['*.zr.example.com'], 'a.zr.example.com'), true);
+    assert.equal(sanCoversHost(['*.zr.example.com'], 'a.b.zr.example.com'), false);
+    assert.equal(sanCoversHost(['*.zr.example.com'], 'zr.example.com'), false);
+    assert.equal(sanCoversHost(['zr.example.com', '*.zr.example.com'], 'zr.example.com'), true);
+
+    const id1 = deriveHostedRouteId('NET_AABB', 'Node1122');
+    const id2 = deriveHostedRouteId('net_aabb', 'node1122');
+    assert.equal(id1, id2);
+    assert.match(id1, /^[a-f0-9]{16}$/);
+  });
+
+  test('validateDeviceSubdomain & resolveDevicePwaAddress', () => {
+    assert.deepEqual(validateDeviceSubdomain(null, { baseDomain: 'zr.example.com', consoleHost: 'zr.example.com' }), {
+      ok: true,
+      value: null,
+    });
+    assert.deepEqual(validateDeviceSubdomain('   ', { baseDomain: 'zr.example.com', consoleHost: 'zr.example.com' }), {
+      ok: true,
+      value: null,
+    });
+    assert.deepEqual(validateDeviceSubdomain('Mac-Studio1', { baseDomain: 'zr.example.com', consoleHost: 'zr.example.com' }), {
+      ok: true,
+      value: 'mac-studio1',
+    });
+    assert.equal(validateDeviceSubdomain('-bad', { baseDomain: 'zr.example.com', consoleHost: 'zr.example.com' }).code, 'INVALID_SUBDOMAIN');
+    assert.equal(validateDeviceSubdomain('d-abcd', { baseDomain: 'zr.example.com', consoleHost: 'zr.example.com' }).code, 'SUBDOMAIN_RESERVED');
+    assert.equal(validateDeviceSubdomain('zr-probe-123', { baseDomain: 'zr.example.com', consoleHost: 'zr.example.com' }).code, 'SUBDOMAIN_RESERVED');
+    assert.equal(validateDeviceSubdomain('gw', { baseDomain: 'example.com', consoleHost: 'gw.example.com' }).code, 'SUBDOMAIN_RESERVED');
+    assert.equal(validateDeviceSubdomain('desk', { baseDomain: 'lab.example', consoleHost: null }).code, 'SUBDOMAIN_RESERVED');
+    assert.deepEqual(validateDeviceSubdomain(null, { baseDomain: 'lab.example', consoleHost: null }), { ok: true, value: null });
+    assert.deepEqual(validateDeviceSubdomain('', { baseDomain: 'lab.example', consoleHost: null }), { ok: true, value: null });
+
+    const autoAddr = resolveDevicePwaAddress({
+      networkId: '0123456789abcdef',
+      nodeId: 'aabbccdd',
+      pwaSubdomain: null,
+      baseDomain: 'zr.example.com',
+      consoleHost: 'zr.example.com',
+      publicPort: 443,
+    });
+    assert.equal(autoAddr.isCustom, false);
+    assert.equal(autoAddr.label, `d-${autoAddr.routeId}`);
+    assert.equal(autoAddr.fqdn, `d-${autoAddr.routeId}.zr.example.com`);
+    assert.equal(autoAddr.publicUrl, `https://d-${autoAddr.routeId}.zr.example.com`);
+
+    const customPortAddr = resolveDevicePwaAddress({
+      networkId: '0123456789abcdef',
+      nodeId: 'aabbccdd',
+      pwaSubdomain: 'studio',
+      baseDomain: 'zr.example.com',
+      consoleHost: 'desk.zr.example.com',
+      publicPort: 8443,
+    });
+    assert.equal(customPortAddr.isCustom, true);
+    assert.equal(customPortAddr.fqdn, 'studio.zr.example.com');
+    assert.equal(customPortAddr.publicUrl, 'https://studio.zr.example.com:8443');
+
+    const suspendedWhenNoConsole = resolveDevicePwaAddress({
+      networkId: '0123456789abcdef',
+      nodeId: 'aabbccdd',
+      pwaSubdomain: 'studio',
+      baseDomain: 'zr.example.com',
+      consoleHost: null,
+      publicPort: 19393,
+    });
+    assert.equal(suspendedWhenNoConsole.isCustom, false);
+    assert.equal(suspendedWhenNoConsole.label, `d-${autoAddr.routeId}`);
+    assert.equal(suspendedWhenNoConsole.publicUrl, `https://d-${autoAddr.routeId}.zr.example.com:19393`);
+
+    const suspendedWhenCollision = resolveDevicePwaAddress({
+      networkId: '0123456789abcdef',
+      nodeId: 'aabbccdd',
+      pwaSubdomain: 'studio',
+      baseDomain: 'zr.example.com',
+      consoleHost: 'studio.zr.example.com',
+      publicPort: 443,
+    });
+    assert.equal(suspendedWhenCollision.isCustom, false);
+    assert.equal(suspendedWhenCollision.label, `d-${autoAddr.routeId}`);
+    assert.equal(resolveActiveDeviceSubdomain({ pwaSubdomain: 'studio', baseDomain: 'zr.example.com', consoleHost: null }), null);
+    assert.equal(resolveActiveDeviceSubdomain({ pwaSubdomain: 'studio', baseDomain: 'zr.example.com', consoleHost: 'studio.zr.example.com' }), null);
+    assert.equal(resolveActiveDeviceSubdomain({ pwaSubdomain: 'studio', baseDomain: 'zr.example.com', consoleHost: 'desk.zr.example.com' }), 'studio');
+  });
+
+  test('evaluatePwaTunnelState discriminated statuses, strict https enforcement, and tutorial URLs', () => {
+    assert.equal(getHostedPwaTutorialUrl('zh'), 'https://zen-remote.com/docs/gateway');
+    assert.equal(getHostedPwaTutorialUrl('en'), 'https://zen-remote.com/en/docs/gateway');
+
+    const unconfigured = evaluatePwaTunnelState({
+      pwaTunnelEnabled: false,
+      pwaBaseDomain: null,
+      pwaAllowUserSubdomain: true,
+      pwaExternalProxyVerifiedBase: null,
+      pwaExternalProxyVerifiedAt: null,
+      effectivePublicUrl: 'https://gw.example.com',
+      tlsEnabled: false,
+      certSan: [],
+      locale: 'en',
+    });
+    assert.equal(unconfigured.status, 'unconfigured_external');
+    assert.equal(unconfigured.reason, 'external_domain_required');
+    assert.equal(unconfigured.tutorialUrl, 'https://zen-remote.com/en/docs/gateway');
+
+    const disabledExt = evaluatePwaTunnelState({
+      pwaTunnelEnabled: false,
+      pwaBaseDomain: 'example.com',
+      pwaAllowUserSubdomain: true,
+      pwaExternalProxyVerifiedBase: null,
+      pwaExternalProxyVerifiedAt: null,
+      effectivePublicUrl: 'https://gw.example.com',
+      tlsEnabled: false,
+      certSan: [],
+    });
+    assert.equal(disabledExt.status, 'disabled');
+    assert.equal(disabledExt.reason, 'disabled');
+
+    const httpUrl = evaluatePwaTunnelState({
+      pwaTunnelEnabled: true,
+      pwaBaseDomain: 'example.com',
+      pwaAllowUserSubdomain: true,
+      pwaExternalProxyVerifiedBase: null,
+      pwaExternalProxyVerifiedAt: null,
+      effectivePublicUrl: 'http://127.0.0.1:19393',
+      tlsEnabled: false,
+      certSan: [],
+    });
+    assert.equal(httpUrl.status, 'misconfigured');
+    assert.equal(httpUrl.reason, 'http_public_url');
+
+    const missingWildcard = evaluatePwaTunnelState({
+      pwaTunnelEnabled: true,
+      pwaBaseDomain: 'zr.example.com',
+      pwaAllowUserSubdomain: true,
+      pwaExternalProxyVerifiedBase: null,
+      pwaExternalProxyVerifiedAt: null,
+      effectivePublicUrl: 'https://zr.example.com:19393',
+      tlsEnabled: true,
+      certSan: ['zr.example.com'],
+    });
+    assert.equal(missingWildcard.status, 'misconfigured');
+    assert.equal(missingWildcard.reason, 'cert_missing_wildcard');
+    assert.equal(missingWildcard.consoleCoveredByCert, true);
+
+    const nativeWithStaleBase = evaluatePwaTunnelState({
+      pwaTunnelEnabled: true,
+      pwaBaseDomain: 'other.example.com',
+      pwaAllowUserSubdomain: true,
+      pwaExternalProxyVerifiedBase: null,
+      pwaExternalProxyVerifiedAt: null,
+      effectivePublicUrl: 'https://zr.example.com:19393',
+      tlsEnabled: true,
+      certSan: ['zr.example.com', '*.zr.example.com'],
+    });
+    assert.equal(nativeWithStaleBase.status, 'ready');
+    assert.equal(nativeWithStaleBase.reason, 'ok');
+    assert.equal(nativeWithStaleBase.baseDomain, 'zr.example.com');
+
+    const readyNative = evaluatePwaTunnelState({
+      pwaTunnelEnabled: true,
+      pwaBaseDomain: null,
+      pwaAllowUserSubdomain: true,
+      pwaExternalProxyVerifiedBase: null,
+      pwaExternalProxyVerifiedAt: null,
+      effectivePublicUrl: 'https://zr.example.com:19393',
+      tlsEnabled: true,
+      certSan: ['zr.example.com', '*.zr.example.com'],
+    });
+    assert.equal(readyNative.status, 'ready');
+    assert.equal(readyNative.reason, 'ok');
+    assert.equal(readyNative.tlsMode, 'native');
+    assert.equal(readyNative.baseDomain, 'zr.example.com');
+    assert.equal(readyNative.publicPort, 19393);
+    assert.equal(readyNative.consoleCoveredByCert, true);
+  });
+});
+
+describe('Config, SqliteStore & PgStore PWA Tunnel Parity', () => {
+  test('ZR_GATEWAY_PWA_BASE_DOMAIN validates and seeds store cleanly', async () => {
+    assert.throws(() => resolveGatewayConfig({ ZR_GATEWAY_PWA_BASE_DOMAIN: 'not-a-domain' }));
+    const cfg = resolveGatewayConfig({ ZR_GATEWAY_PWA_BASE_DOMAIN: '*.GW.Example.COM' });
+    assert.equal(cfg.pwaBaseDomain, 'gw.example.com');
+
+    const dataDir = fs.mkdtempSync(path.join(TMP_ROOT, 'seed-env-'));
+    const gw = await startGateway({ ...cfg, dataDir, port: 0, udpAltPort: 0 });
+    try {
+      const ext = await gw.store.getExtendedSettings();
+      assert.equal(ext.pwaBaseDomain, 'gw.example.com');
+      assert.equal(ext.pwaTunnelEnabled, true);
+      assert.equal(ext.pwaAllowUserSubdomain, true);
+    } finally {
+      await gw.close();
+    }
+  });
+
+  test('SQLite migration, partial unique pwa_subdomain, findMemberByPwaLabel & findMemberByHostedRouteId', async () => {
+    const dbPath = path.join(TMP_ROOT, 'legacy-migrate.sqlite');
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      CREATE TABLE system_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE users (
+        id TEXT PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        role TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE networks (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        admission_mode TEXT NOT NULL,
+        join_key_enc TEXT NOT NULL,
+        max_peers INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE network_members (
+        network_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        name TEXT,
+        note TEXT,
+        status TEXT NOT NULL,
+        public_key_hex TEXT NOT NULL,
+        candidate_public_key_hex TEXT,
+        last_ip TEXT,
+        nat_type TEXT NOT NULL DEFAULT 'unknown',
+        cumulative_relay_bytes INTEGER NOT NULL DEFAULT 0,
+        last_seen_at TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (network_id, node_id)
+      );
+    `);
+    legacy.close();
+
+    const store = new SqliteStore({ path: dbPath });
+    try {
+      const user = await store.createUser({ email: 'u@example.com', passwordHash: await hashPassword('VeryStrongPass#123'), role: 'user' });
+      const net = await store.createNetwork({ ownerId: user.id, name: 'net', admissionMode: 'both', joinKeyEnc: 'k', maxPeers: 8 });
+      const m1 = await store.upsertMemberJoinAttempt({ networkId: net.id, nodeId: '1111aaaa', publicKeyHex: 'aa'.repeat(32), joinKeyMatched: true });
+      const m2 = await store.upsertMemberJoinAttempt({ networkId: net.id, nodeId: '2222bbbb', publicKeyHex: 'bb'.repeat(32), joinKeyMatched: true });
+      assert.equal(m1.pwaSubdomain, null);
+
+      const route1 = deriveHostedRouteId(net.id, '1111aaaa');
+      const byAuto = await store.findMemberByPwaLabel(`d-${route1}`);
+      assert.equal(byAuto?.nodeId, '1111aaaa');
+      assert.equal((await store.findMemberByHostedRouteId(route1))?.nodeId, '1111aaaa');
+
+      const updated1 = await store.updateMemberProfile(net.id, '1111aaaa', { pwaSubdomain: 'mac' });
+      assert.equal(updated1.pwaSubdomain, 'mac');
+      assert.equal(await store.findMemberByPwaLabel(`d-${route1}`), null);
+      assert.equal((await store.findMemberByPwaLabel('mac'))?.nodeId, '1111aaaa');
+      assert.equal((await store.findMemberByHostedRouteId(route1))?.pwaSubdomain, 'mac');
+
+      await assert.rejects(
+        () => store.updateMemberProfile(net.id, m2.nodeId, { pwaSubdomain: 'mac' }),
+        (err) => err instanceof StoreError && err.code === 'duplicate-pwa-subdomain',
+      );
+      await store.updateMemberProfile(net.id, '1111aaaa', { pwaSubdomain: null });
+      const updated2 = await store.updateMemberProfile(net.id, m2.nodeId, { pwaSubdomain: 'mac' });
+      assert.equal(updated2.pwaSubdomain, 'mac');
+    } finally {
+      await store.close();
+    }
+  });
+
+  test('PgStore PWA lookup & duplicate-pwa-subdomain parity against SQLite-backed mock PG driver', async () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec(`
+      CREATE TABLE system_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE networks (id TEXT PRIMARY KEY, owner_id TEXT, name TEXT);
+      CREATE TABLE network_members (
+        network_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        name TEXT,
+        note TEXT,
+        pwa_subdomain TEXT,
+        status TEXT NOT NULL,
+        public_key_hex TEXT NOT NULL,
+        candidate_public_key_hex TEXT,
+        device_role TEXT,
+        last_ip TEXT,
+        nat_type TEXT NOT NULL DEFAULT 'unknown',
+        cumulative_relay_bytes INTEGER NOT NULL DEFAULT 0,
+        last_seen_at TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (network_id, node_id)
+      );
+      CREATE UNIQUE INDEX idx_members_pwa_subdomain ON network_members(pwa_subdomain) WHERE pwa_subdomain IS NOT NULL;
+    `);
+    db.prepare(`INSERT INTO network_members VALUES ('net1', 'aa001122', 'A', NULL, NULL, 'authorized', 'pk1', NULL, 'owner', NULL, 'unknown', 0, NULL, '2026-01-01T00:00:00Z')`).run();
+    db.prepare(`INSERT INTO network_members VALUES ('net1', 'bb001122', 'B', NULL, NULL, 'authorized', 'pk2', NULL, 'member', NULL, 'unknown', 0, NULL, '2026-01-01T00:00:00Z')`).run();
+
+    const pg = new PgStore(async (sql, params = []) => {
+      if (/^(BEGIN|COMMIT|ROLLBACK)$/i.test(sql.trim())) {
+        return { rows: [] };
+      }
+      const values = [];
+      const sqliteSql = sql.replace(/\$(\d+)/g, (_, idx) => {
+        values.push(params[Number(idx) - 1]);
+        return '?';
+      });
+      if (/^\s*(SELECT|INSERT|UPDATE|DELETE).*RETURNING\b/is.test(sqliteSql) || /^\s*SELECT\b/i.test(sqliteSql)) {
+        return { rows: db.prepare(sqliteSql).all(...values) };
+      }
+      db.prepare(sqliteSql).run(...values);
+      return { rows: [] };
+    });
+
+    const routeA = deriveHostedRouteId('net1', 'aa001122');
+    assert.equal((await pg.findMemberByPwaLabel(`d-${routeA}`))?.nodeId, 'aa001122');
+    const updated = await pg.updateMemberProfile('net1', 'aa001122', { pwaSubdomain: 'studio' });
+    assert.equal(updated.pwaSubdomain, 'studio');
+    assert.equal((await pg.findMemberByPwaLabel('studio'))?.nodeId, 'aa001122');
+    assert.equal((await pg.findMemberByHostedRouteId(routeA))?.pwaSubdomain, 'studio');
+    await assert.rejects(
+      () => pg.updateMemberProfile('net1', 'bb001122', { pwaSubdomain: 'studio' }),
+      (err) => err instanceof StoreError && err.code === 'duplicate-pwa-subdomain',
+    );
+    db.close();
+  });
+});
+
+describe('0x5A48 Codec & Wildcard Probe', () => {
+  test('0x5A48 OPEN metadata preserves transport plain-http cleanly', () => {
+    const payload = encodeOpenPayload({
+      v: 1,
+      routeId: '0123456789abcdef',
+      generation: 2,
+      connId: 'conn-12345678',
+      sni: 'studio.zr.example.com',
+      clientIp: '203.0.113.10',
+      transport: 'plain-http',
+    });
+    const frame = encodeHostedFrame(HostedFrameType.OPEN, 0x11223344, HOSTED_DEFAULT_WINDOW_BYTES, payload);
+    assert.equal(isHostedFrameBuffer(frame), true);
+    const decoded = decodeHostedFrame(frame);
+    assert.ok(decoded !== null);
+    assert.equal(decoded.type, HostedFrameType.OPEN);
+    assert.equal(decoded.streamSeq, HOSTED_DEFAULT_WINDOW_BYTES);
+    const open = parseOpenPayload(decoded.payload);
+    assert.equal(open?.meta.transport, 'plain-http');
+    assert.equal(open?.meta.sni, 'studio.zr.example.com');
+  });
+
+  test('WildcardProbeRegistry + verifyWildcardDomain classifies success and all error codes', async () => {
+    const registry = new WildcardProbeRegistry();
+
+    const success = await verifyWildcardDomain({
+      baseDomain: 'zr.example.com',
+      publicPort: 443,
+      registry,
+      requestFn: async ({ hostname, path: reqPath, token }) => {
+        let statusCode = 0;
+        let body = '';
+        const fakeReq = { method: 'GET', url: reqPath, headers: { [PROBE_HEADER]: token } };
+        const fakeRes = {
+          statusCode: 200,
+          setHeader() {},
+          end(chunk) {
+            statusCode = this.statusCode;
+            body = chunk ? String(chunk) : '';
+          },
+        };
+        const handled = registry.tryRespondProbe(fakeReq, fakeRes, hostname, 'zr.example.com');
+        assert.equal(handled, true);
+        return { statusCode, body };
+      },
+    });
+    assert.equal(success.ok, true);
+
+    const errorCases = [
+      [{ code: 'ENOTFOUND', message: 'not found' }, 'DNS_ERROR'],
+      [{ code: 'ERR_TLS_CERT_ALTNAME_INVALID', message: 'altname' }, 'TLS_CERT_MISMATCH'],
+      [{ code: 'DEPTH_ZERO_SELF_SIGNED_CERT', message: 'self signed' }, 'TLS_UNTRUSTED'],
+      [{ code: 'ECONNREFUSED', message: 'refused' }, 'CONNECTION_REFUSED'],
+      [{ code: 'TIMEOUT', message: 'timed out' }, 'TIMEOUT'],
+    ];
+    for (const [errObj, expectedCode] of errorCases) {
+      const res = await verifyWildcardDomain({
+        baseDomain: 'zr.example.com',
+        publicPort: 443,
+        registry,
+        requestFn: async () => {
+          throw Object.assign(new Error(errObj.message), { code: errObj.code });
+        },
+      });
+      assert.equal(res.ok, false);
+      assert.equal(res.code, expectedCode);
+    }
+
+    const httpErr = await verifyWildcardDomain({
+      baseDomain: 'zr.example.com',
+      publicPort: 443,
+      registry,
+      requestFn: async () => ({ statusCode: 502, body: 'Bad Gateway' }),
+    });
+    assert.equal(httpErr.ok, false);
+    assert.equal(httpErr.code, 'HTTP_ERROR');
+
+    const proxyMismatch = await verifyWildcardDomain({
+      baseDomain: 'zr.example.com',
+      publicPort: 443,
+      registry,
+      requestFn: async () => ({ statusCode: 200, body: '<html>Not Gateway</html>' }),
+    });
+    assert.equal(proxyMismatch.ok, false);
+    assert.equal(proxyMismatch.code, 'PROXY_MISMATCH');
+  });
+});
+
+describe('Full Gateway Wildcard PWA Tunnel End-to-End', () => {
+  test('HTTP GET/POST + >256KiB streaming + WS Upgrade + Cookie/Header stripping + Subdomains + Native SAN', async () => {
+    const dataDir = fs.mkdtempSync(path.join(TMP_ROOT, 'e2e-gw-'));
+    const gw = await startGateway({
+      port: 0,
+      udpAltPort: 0,
+      dataDir,
+      certDir: path.join(dataDir, 'certs'),
+      adminUser: 'admin@local',
+      adminPassword: 'StrongAdminPassword#2026',
+      allowSignup: true,
+      maxNetworksPerUser: 5,
+      defaultMaxPeers: 8,
+      relayRateKbps: 10240,
+      publicUrl: 'https://zr.example.com',
+    });
+
+    const upstreamWsServer = new WebSocketServer({ noServer: true });
+    const upstreamRequests = [];
+    const upstreamHttp = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        upstreamRequests.push({
+          method: req.method,
+          url: req.url,
+          headers: req.headers,
+          body: Buffer.concat(chunks),
+        });
+        if (req.url === '/large') {
+          res.statusCode = 200;
+          res.setHeader('content-type', 'application/octet-stream');
+          res.end(Buffer.alloc(320 * 1024, 0x41));
+          return;
+        }
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            cookie: req.headers.cookie ?? '',
+            xff: req.headers['x-forwarded-for'] ?? '',
+            xfp: req.headers['x-forwarded-proto'] ?? '',
+            xfh: req.headers['x-forwarded-host'] ?? '',
+            spoofed: req.headers['x-zen-remote-user'] ?? null,
+            body: Buffer.concat(chunks).toString('utf8'),
+          }),
+        );
+      });
+    });
+    upstreamHttp.on('upgrade', (req, socket, head) => {
+      upstreamRequests.push({
+        method: 'UPGRADE',
+        url: req.url,
+        headers: req.headers,
+      });
+      upstreamWsServer.handleUpgrade(req, socket, head, (ws) => {
+        ws.on('message', (msg) => ws.send(`echo:${msg.toString()}`));
+      });
+    });
+    await new Promise((resolve) => upstreamHttp.listen(0, '127.0.0.1', resolve));
+    const upstreamPort = upstreamHttp.address().port;
+
+    let peerConn = null;
+    let wsClient = null;
+    const netSocketMap = new Map();
+    try {
+      // Create tenant + network + login admin
+      await gw.store.createUser({
+        email: 'tenant@example.com',
+        passwordHash: await hashPassword('StrongTenantPassword#2026'),
+        role: 'user',
+      });
+      const adminLogin = await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'admin@local', password: 'StrongAdminPassword#2026' },
+      });
+      const adminCookie = adminLogin.cookie;
+      const tenantLogin = await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'tenant@example.com', password: 'StrongTenantPassword#2026' },
+      });
+      const tenantCookie = tenantLogin.cookie;
+
+      const createdNetRes = await apiJson(gw.base, 'POST', '/api/v1/networks', {
+        cookie: tenantCookie,
+        body: { name: 'Tunnel Net', admissionMode: 'both', maxPeers: 8 },
+      });
+      assert.equal(createdNetRes.status, 200);
+      const rotateRes = await apiJson(gw.base, 'POST', `/api/v1/networks/${createdNetRes.json.data.id}/rotate-key`, {
+        cookie: tenantCookie,
+        body: { inviteMaxUses: 10, inviteTtlHours: 1 },
+      });
+      assert.equal(rotateRes.status, 200);
+      const net = rotateRes.json.data;
+      const joinKey = net.joinKey;
+      assert.ok(typeof joinKey === 'string' && joinKey.length > 0);
+
+      // Connect peer WebSocket & authenticate
+      const peerId = generatePeerIdentity();
+      const routeId = deriveHostedRouteId(net.id, peerId.nodeId);
+      peerConn = await connectWs(`ws://127.0.0.1:${gw.port}/peer/v1/ws`);
+      const challenge = await peerConn.nextJson();
+      const authTs = Date.now();
+      peerConn.ws.send(
+        JSON.stringify({
+          type: 'auth',
+          networkId: net.id,
+          nodeId: peerId.nodeId,
+          publicKeyHex: peerId.publicKeyHex,
+          timestamp: authTs,
+          signatureHex: peerId.signChallenge(net.id, challenge.challengeHex, authTs),
+          name: 'Studio Mac',
+          joinKeyProofHex: createHmac('sha256', Buffer.from(joinKey, 'utf8'))
+            .update(`zr-join-v1|${net.id}|${peerId.nodeId}|${challenge.challengeHex}`)
+            .digest('hex'),
+          pauseHold: true,
+        }),
+      );
+      const welcome = await peerConn.nextJson();
+      assert.equal(welcome.type, 'welcome');
+      assert.equal(welcome.status, 'authorized');
+      assert.equal(welcome.hostedPwa.status, 'unconfigured_external');
+      assert.equal(welcome.hostedPwa.reason, 'external_domain_required');
+
+      // Peer queries assignment while unconfigured
+      const assignTs1 = Date.now();
+      const assignPath = '/api/v1/hosted-pwa/assignment';
+      const assign1 = await apiJson(gw.base, 'GET', assignPath, {
+        headers: {
+          'x-zr-network-id': net.id,
+          'x-zr-node-id': peerId.nodeId,
+          'x-zr-timestamp': String(assignTs1),
+          'x-zr-signature': peerId.signHostedAuth(net.id, 'GET', assignPath, assignTs1),
+        },
+      });
+      assert.equal(assign1.status, 200);
+      assert.equal(assign1.json.data.enabled, false);
+      assert.equal(assign1.json.data.status, 'unconfigured_external');
+
+      // Admin enables wildcard domain in settings -> peer receives hosted-pwa-updated
+      const badDomain = await apiJson(gw.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { pwaBaseDomain: 'localhost' },
+      });
+      assert.equal(badDomain.status, 400);
+      assert.equal(badDomain.json.error.code, 'INVALID_DOMAIN');
+
+      const patchReady = await apiJson(gw.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { pwaTunnelEnabled: true, pwaBaseDomain: 'zr.example.com', pwaAllowUserSubdomain: true },
+      });
+      assert.equal(patchReady.status, 200);
+      assert.equal(patchReady.json.data.pwaTunnelEnabled, true);
+      assert.equal(patchReady.json.data.pwaBaseDomain, 'zr.example.com');
+
+      const updatedMsg = await peerConn.nextJson();
+      assert.equal(updatedMsg.type, 'hosted-pwa-updated');
+
+      // Peer queries assignment while ready
+      const assignTs2 = Date.now();
+      const assign2 = await apiJson(gw.base, 'GET', assignPath, {
+        headers: {
+          'x-zr-network-id': net.id,
+          'x-zr-node-id': peerId.nodeId,
+          'x-zr-timestamp': String(assignTs2),
+          'x-zr-signature': peerId.signHostedAuth(net.id, 'GET', assignPath, assignTs2),
+        },
+      });
+      assert.equal(assign2.status, 200);
+      assert.equal(assign2.json.data.enabled, true);
+      assert.equal(assign2.json.data.routeId, routeId);
+      assert.equal(assign2.json.data.fqdn, `d-${routeId}.zr.example.com`);
+      assert.equal(assign2.json.data.publicUrl, `https://d-${routeId}.zr.example.com`);
+
+      // Before readiness=true -> status endpoint returns desktop_offline with CORS *
+      const statusBefore = await apiJson(gw.base, 'GET', `/api/v1/hosted-pwa/status?routeId=${routeId}`);
+      assert.equal(statusBefore.status, 200);
+      assert.equal(statusBefore.headers['access-control-allow-origin'], '*');
+      assert.equal(statusBefore.json.data.state, 'desktop_offline');
+
+      // Peer reports readiness=true (forged routeId rejected 403)
+      const badReadTs = Date.now();
+      const badReadPath = '/api/v1/hosted-pwa/routes/0000000000000000/readiness';
+      const badRead = await apiJson(gw.base, 'PUT', badReadPath, {
+        headers: {
+          'x-zr-network-id': net.id,
+          'x-zr-node-id': peerId.nodeId,
+          'x-zr-timestamp': String(badReadTs),
+          'x-zr-signature': peerId.signHostedAuth(net.id, 'PUT', badReadPath, badReadTs),
+        },
+        body: { ready: true },
+      });
+      assert.equal(badRead.status, 403);
+
+      const readTs = Date.now();
+      const readPath = `/api/v1/hosted-pwa/routes/${routeId}/readiness`;
+      const readOk = await apiJson(gw.base, 'PUT', readPath, {
+        headers: {
+          'x-zr-network-id': net.id,
+          'x-zr-node-id': peerId.nodeId,
+          'x-zr-timestamp': String(readTs),
+          'x-zr-signature': peerId.signHostedAuth(net.id, 'PUT', readPath, readTs),
+        },
+        body: { ready: true },
+      });
+      assert.equal(readOk.status, 200);
+
+      const statusReady = await apiJson(gw.base, 'GET', `/api/v1/hosted-pwa/status?routeId=${routeId}`);
+      assert.equal(statusReady.json.data.state, 'ready');
+
+      const unknownStatus = await apiJson(gw.base, 'GET', '/api/v1/hosted-pwa/status?routeId=ffffffffffffffff');
+      assert.equal(unknownStatus.json.data.state, 'not_found');
+
+      // Wire peer-side 0x5A48 handler piping to upstreamHttp
+      peerConn.onBinary((buf) => {
+        const frame = decodeHostedFrame(buf);
+        if (frame === null) return;
+        const hash = frame.connHash;
+        if (frame.type === HostedFrameType.OPEN) {
+          const parsed = parseOpenPayload(frame.payload);
+          assert.equal(parsed?.meta.transport, 'plain-http');
+          const sock = new http.Agent().createConnection({ host: '127.0.0.1', port: upstreamPort });
+          const state = { sock, seq: 0, unacked: 0 };
+          netSocketMap.set(hash, state);
+          sock.once('connect', () => {
+            peerConn.ws.send(
+              encodeHostedFrame(HostedFrameType.OPEN_OK, hash, HOSTED_DEFAULT_WINDOW_BYTES),
+              { binary: true },
+            );
+            if (parsed.initialBytes.length > 0) sock.write(parsed.initialBytes);
+          });
+          sock.on('data', (chunk) => {
+            for (let off = 0; off < chunk.length; off += 32_768) {
+              const slice = chunk.subarray(off, off + 32_768);
+              peerConn.ws.send(
+                encodeHostedFrame(HostedFrameType.DATA, hash, state.seq++, slice),
+                { binary: true },
+              );
+            }
+          });
+          sock.on('end', () => {
+            peerConn.ws.send(encodeHostedFrame(HostedFrameType.FIN, hash, state.seq++), { binary: true });
+          });
+          sock.on('error', () => {
+            peerConn.ws.send(encodeHostedFrame(HostedFrameType.RST, hash, 0), { binary: true });
+          });
+        } else if (frame.type === HostedFrameType.DATA) {
+          const st = netSocketMap.get(hash);
+          if (st !== undefined && frame.payload.length > 0) {
+            st.sock.write(frame.payload);
+            st.unacked += frame.payload.length;
+            if (st.unacked >= 262_144) {
+              const d = st.unacked;
+              st.unacked = 0;
+              peerConn.ws.send(encodeHostedFrame(HostedFrameType.CREDIT, hash, d), { binary: true });
+            }
+          }
+        } else if (frame.type === HostedFrameType.FIN) {
+          netSocketMap.get(hash)?.sock.end();
+        } else if (frame.type === HostedFrameType.RST) {
+          netSocketMap.get(hash)?.sock.destroy();
+          netSocketMap.delete(hash);
+        }
+      });
+
+      // Verify unknown subdomain -> friendly 404 HTML
+      const notFoundRes = await apiJson(gw.base, 'GET', '/', {
+        headers: { host: 'unknown.zr.example.com' },
+      });
+      assert.equal(notFoundRes.status, 404);
+      assert.ok(notFoundRes.text.includes('Device Not Found'));
+
+      // Verify auto-assigned subdomain HTTP POST + cookie & x-zen-remote-* sanitization
+      const pwaHost = `d-${routeId}.zr.example.com`;
+      const tunnelPost = await apiJson(gw.base, 'POST', '/hello?x=1', {
+        headers: {
+          host: pwaHost,
+          cookie: 'zr_gw_session=secret-gw-cookie; lg_device=dev-token-123; theme=dark',
+          'x-zen-remote-user': 'attacker-spoof',
+          origin: 'https://evil.example.org',
+        },
+        body: { ok: 'yes' },
+      });
+      assert.equal(tunnelPost.status, 200, tunnelPost.text);
+      assert.equal(tunnelPost.json.cookie, 'lg_device=dev-token-123; theme=dark');
+      assert.equal(tunnelPost.json.spoofed, null);
+      assert.equal(tunnelPost.json.xfp, 'https');
+      assert.equal(tunnelPost.json.xfh, pwaHost);
+      assert.equal(tunnelPost.json.body, JSON.stringify({ ok: 'yes' }));
+
+      // Verify >256KiB streaming response & CREDIT backpressure
+      const largeRes = await apiJson(gw.base, 'GET', '/large', {
+        headers: { host: pwaHost },
+      });
+      assert.equal(largeRes.status, 200);
+      assert.equal(Buffer.byteLength(largeRes.text), 320 * 1024);
+
+      // Verify WebSocket Upgrade over 0x5A48 tunnel + zr_gw_session stripping
+      wsClient = await connectWs(`ws://127.0.0.1:${gw.port}/ws`, {
+        rawMessages: true,
+        headers: {
+          host: pwaHost,
+          cookie: 'zr_gw_session=secret-cookie; lg_device=ws-dev-456',
+          'x-zen-remote-token': 'forged',
+        },
+      });
+      wsClient.ws.send('ping-tunnel');
+      const wsReply = await wsClient.nextJson();
+      assert.equal(wsReply, 'echo:ping-tunnel');
+      await wsClient.close();
+      wsClient = null;
+      const wsUp = upstreamRequests.find((r) => r.method === 'UPGRADE');
+      assert.equal(wsUp.headers.cookie, 'lg_device=ws-dev-456');
+      assert.equal(wsUp.headers['x-zen-remote-token'], undefined);
+
+      // Verify tunnel traffic is accounted in hub limiter / telemetry flush
+      await gw.hub.flushTelemetry();
+      const updatedMember = (await gw.store.listMembers(net.id)).find((m) => m.nodeId === peerId.nodeId);
+      assert.ok(updatedMember.cumulativeRelayBytes >= 320 * 1024, `expected tunnel bytes metered, got ${updatedMember.cumulativeRelayBytes}`);
+
+      // Custom subdomain lifecycle: owner sets 'studio' -> SSE/topology updates + peer receives hosted-pwa-updated
+      const setCustom = await apiJson(gw.base, 'PATCH', `/api/v1/networks/${net.id}/members/${peerId.nodeId}`, {
+        cookie: tenantCookie,
+        body: { pwaSubdomain: 'studio' },
+      });
+      assert.equal(setCustom.status, 200);
+      assert.equal(setCustom.json.data.member.pwaSubdomain, 'studio');
+      assert.equal((await peerConn.nextJson()).type, 'hosted-pwa-updated');
+
+      const topo = await apiJson(gw.base, 'GET', `/api/v1/networks/${net.id}/topology`, { cookie: tenantCookie });
+      assert.equal(topo.status, 200);
+      assert.equal(topo.json.data.pwaTunnel.status, 'ready');
+      assert.equal(topo.json.data.members[0].pwaFqdn, 'studio.zr.example.com');
+      assert.equal(topo.json.data.members[0].pwaUrl, 'https://studio.zr.example.com');
+
+      // Custom subdomain routes cleanly; old auto-route now returns 404
+      const customGet = await apiJson(gw.base, 'GET', '/check', { headers: { host: 'studio.zr.example.com' } });
+      assert.equal(customGet.status, 200);
+      const oldAutoGet = await apiJson(gw.base, 'GET', '/check', { headers: { host: pwaHost } });
+      assert.equal(oldAutoGet.status, 404);
+
+      // Disable user subdomains -> tenant gets 403, admin can still modify on admin-owned network
+      await apiJson(gw.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { pwaAllowUserSubdomain: false },
+      });
+      assert.equal((await peerConn.nextJson()).type, 'hosted-pwa-updated');
+      const blockedTenantPatch = await apiJson(gw.base, 'PATCH', `/api/v1/networks/${net.id}/members/${peerId.nodeId}`, {
+        cookie: tenantCookie,
+        body: { pwaSubdomain: 'other' },
+      });
+      assert.equal(blockedTenantPatch.status, 403);
+      assert.equal(blockedTenantPatch.json.error.code, 'USER_SUBDOMAIN_DISABLED');
+
+      const adminNet = (
+        await apiJson(gw.base, 'POST', '/api/v1/networks', {
+          cookie: adminCookie,
+          body: { name: 'Admin Net', admissionMode: 'both' },
+        })
+      ).json.data;
+      const admPeer = generatePeerIdentity();
+      await gw.store.upsertMemberJoinAttempt({
+        networkId: adminNet.id,
+        nodeId: admPeer.nodeId,
+        publicKeyHex: admPeer.publicKeyHex,
+        name: 'Admin Mac',
+        joinKeyMatched: true,
+        isReconnect: false,
+      });
+      const adminOverride = await apiJson(
+        gw.base,
+        'PATCH',
+        `/api/v1/networks/${adminNet.id}/members/${admPeer.nodeId}`,
+        { cookie: adminCookie, body: { pwaSubdomain: 'adm-alias' } },
+      );
+      assert.equal(adminOverride.status, 200);
+      assert.equal(adminOverride.json.data.member.pwaSubdomain, 'adm-alias');
+
+      // Re-enable user subdomains -> tenant can clear back to auto d-<routeId> and restore 'studio'
+      await apiJson(gw.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { pwaAllowUserSubdomain: true },
+      });
+      assert.equal((await peerConn.nextJson()).type, 'hosted-pwa-updated');
+      const tenantClear = await apiJson(gw.base, 'PATCH', `/api/v1/networks/${net.id}/members/${peerId.nodeId}`, {
+        cookie: tenantCookie,
+        body: { pwaSubdomain: null },
+      });
+      assert.equal(tenantClear.status, 200);
+      assert.equal(tenantClear.json.data.member.pwaSubdomain, null);
+      assert.equal((await peerConn.nextJson()).type, 'hosted-pwa-updated');
+      assert.equal((await apiJson(gw.base, 'GET', '/check', { headers: { host: pwaHost } })).status, 200);
+
+      const tenantRestoreStudio = await apiJson(
+        gw.base,
+        'PATCH',
+        `/api/v1/networks/${net.id}/members/${peerId.nodeId}`,
+        { cookie: tenantCookie, body: { pwaSubdomain: 'studio' } },
+      );
+      assert.equal(tenantRestoreStudio.status, 200);
+      assert.equal((await peerConn.nextJson()).type, 'hosted-pwa-updated');
+
+      // Pause member -> subdomain returns 503 Device Unavailable HTML; resume -> 200 OK again
+      const pauseRes = await apiJson(gw.base, 'POST', `/api/v1/networks/${net.id}/members/${peerId.nodeId}/pause`, {
+        cookie: tenantCookie,
+        body: {},
+      });
+      assert.equal(pauseRes.status, 200);
+      assert.equal((await peerConn.nextJson()).type, 'paused');
+      const pausedHttp = await apiJson(gw.base, 'GET', '/check', { headers: { host: 'studio.zr.example.com' } });
+      assert.equal(pausedHttp.status, 503);
+      assert.ok(pausedHttp.text.includes('Device Unavailable'));
+
+      const resumeRes = await apiJson(gw.base, 'POST', `/api/v1/networks/${net.id}/members/${peerId.nodeId}/resume`, {
+        cookie: tenantCookie,
+        body: {},
+      });
+      assert.equal(resumeRes.status, 200);
+      const resumedWelcome = await peerConn.nextJson();
+      assert.equal(resumedWelcome.type, 'welcome');
+      assert.equal(resumedWelcome.status, 'authorized');
+      const startingHttp = await apiJson(gw.base, 'GET', '/check', { headers: { host: 'studio.zr.example.com' } });
+      assert.equal(startingHttp.status, 503);
+      assert.ok(startingHttp.text.includes('Desktop Tunnel Starting'));
+      const reReadyTs = Date.now();
+      const reReadyRes = await apiJson(gw.base, 'PUT', readPath, {
+        headers: {
+          'x-zr-network-id': net.id,
+          'x-zr-node-id': peerId.nodeId,
+          'x-zr-timestamp': String(reReadyTs),
+          'x-zr-signature': peerId.signHostedAuth(net.id, 'PUT', readPath, reReadyTs),
+        },
+        body: { ready: true },
+      });
+      assert.equal(reReadyRes.status, 200);
+      const resumedHttp = await apiJson(gw.base, 'GET', '/check', { headers: { host: 'studio.zr.example.com' } });
+      assert.equal(resumedHttp.status, 200);
+
+      // Monthly quota exhaustion blocks tunnel traffic cleanly, then lifting restores access
+      const groupsRes = await apiJson(gw.base, 'GET', '/api/v1/admin/groups', { cookie: adminCookie });
+      assert.equal(groupsRes.status, 200);
+      const defaultGroup = groupsRes.json.data.find((g) => g.isDefault);
+      assert.ok(defaultGroup !== undefined);
+      await apiJson(gw.base, 'PATCH', `/api/v1/admin/groups/${defaultGroup.id}`, {
+        cookie: adminCookie,
+        body: { monthlyRelayQuotaBytes: 300_000 },
+      });
+      // Drain any pre-PATCH cached lease slice, then confirm subsequent chunked upload hits 503 quota block
+      await assert.rejects(
+        () => apiJson(gw.base, 'GET', '/large', { headers: { host: 'studio.zr.example.com' } }),
+      );
+      const quotaBlocked = await apiJson(gw.base, 'POST', '/check', {
+        headers: { host: 'studio.zr.example.com' },
+        body: { pad: 'x'.repeat(40_000) },
+      });
+      assert.equal(quotaBlocked.status, 503);
+      assert.ok(quotaBlocked.text.includes('monthly relay quota exceeded'));
+      await apiJson(gw.base, 'PATCH', `/api/v1/admin/groups/${defaultGroup.id}`, {
+        cookie: adminCookie,
+        body: { monthlyRelayQuotaBytes: null },
+      });
+      let afterQuotaLift = null;
+      await waitFor(async () => {
+        const res = await apiJson(gw.base, 'GET', '/check', { headers: { host: 'studio.zr.example.com' } });
+        if (res.status !== 200) return false;
+        afterQuotaLift = res;
+        return true;
+      }, 3000);
+      assert.equal(afterQuotaLift?.status, 200);
+
+      // Admin TLS SAN detection: enabling TLS cuts plaintext WS -> reconnecting over wss:// gets cert_missing_wildcard in welcome
+      const httpsBase = `https://127.0.0.1:${gw.port}`;
+      const singleCert = generateSanCert({ cn: 'zr.example.com', san: 'DNS:zr.example.com,IP:127.0.0.1' });
+      const uploadSingle = await apiJson(gw.base, 'PUT', '/api/v1/admin/tls/certificate', {
+        cookie: adminCookie,
+        body: { certPem: singleCert.certPem, keyPem: singleCert.keyPem, enableTls: true },
+      });
+      assert.equal(uploadSingle.status, 200);
+      await waitFor(() => peerConn.ws.readyState === peerConn.ws.CLOSED, 2000);
+      peerConn = await connectWs(`wss://127.0.0.1:${gw.port}/peer/v1/ws`, { rejectUnauthorized: false });
+      const tlsChallenge = await peerConn.nextJson();
+      const tlsAuthTs = Date.now();
+      peerConn.ws.send(
+        JSON.stringify({
+          type: 'auth',
+          networkId: net.id,
+          nodeId: peerId.nodeId,
+          publicKeyHex: peerId.publicKeyHex,
+          timestamp: tlsAuthTs,
+          signatureHex: peerId.signChallenge(net.id, tlsChallenge.challengeHex, tlsAuthTs),
+          reconnect: true,
+        }),
+      );
+      const tlsWelcome = await peerConn.nextJson();
+      assert.equal(tlsWelcome.status, 'authorized');
+      assert.equal(tlsWelcome.hostedPwa.status, 'misconfigured');
+      assert.equal(tlsWelcome.hostedPwa.reason, 'cert_missing_wildcard');
+
+      const rtSingle = await apiJson(httpsBase, 'GET', '/api/v1/admin/runtime', {
+        cookie: adminCookie,
+        rejectUnauthorized: false,
+      });
+      assert.equal(rtSingle.json.data.pwaTunnel.status, 'misconfigured');
+      assert.equal(rtSingle.json.data.pwaTunnel.reason, 'cert_missing_wildcard');
+
+      // Live certificate swap over active wss:// stays connected and pushes hosted-pwa-updated
+      const wildcardCert = generateSanCert({
+        cn: 'zr.example.com',
+        san: 'DNS:zr.example.com,DNS:*.zr.example.com,IP:127.0.0.1',
+      });
+      const uploadWild = await apiJson(httpsBase, 'PUT', '/api/v1/admin/tls/certificate', {
+        cookie: adminCookie,
+        body: { certPem: wildcardCert.certPem, keyPem: wildcardCert.keyPem, enableTls: true },
+        rejectUnauthorized: false,
+      });
+      assert.equal(uploadWild.status, 200);
+      assert.equal((await peerConn.nextJson()).type, 'hosted-pwa-updated');
+      const rtWild = await apiJson(httpsBase, 'GET', '/api/v1/admin/runtime', {
+        cookie: adminCookie,
+        rejectUnauthorized: false,
+      });
+      assert.equal(rtWild.json.data.pwaTunnel.status, 'ready');
+      assert.deepEqual(rtWild.json.data.pwaTunnel.detectedWildcardBases, ['zr.example.com']);
+      assert.equal(rtWild.json.data.pwaTunnel.consoleCoveredByCert, true);
+
+      // Turn native TLS off -> wss:// disconnects cleanly and offline subdomain returns 503 HTML
+      await apiJson(httpsBase, 'PATCH', '/api/v1/admin/tls', {
+        cookie: adminCookie,
+        body: { enabled: false },
+        rejectUnauthorized: false,
+      });
+      await waitFor(() => !gw.hub.isPeerOnline(net.id, peerId.nodeId), 2000);
+      const offlineRes = await apiJson(gw.base, 'GET', '/', { headers: { host: 'studio.zr.example.com' } });
+      assert.equal(offlineRes.status, 503);
+      assert.ok(offlineRes.text.includes('Desktop Offline'));
+    } finally {
+      if (wsClient !== null) wsClient.ws.terminate();
+      for (const client of upstreamWsServer.clients) client.terminate();
+      for (const st of netSocketMap.values()) st.sock.destroy();
+      if (peerConn !== null) await peerConn.close().catch(() => {});
+      upstreamWsServer.close();
+      upstreamHttp.closeAllConnections?.();
+      await new Promise((res) => upstreamHttp.close(() => res()));
+      await gw.close();
+    }
+  });
+
+  test('POST /api/v1/admin/pwa-tunnel/verify updates verified state & resets on pwaBaseDomain change', async () => {
+    const store = new SqliteStore({
+      seed: { allowSignup: false, maxNetworksPerUser: 3, defaultMaxPeers: 8, relayRateKbps: 1024 },
+    });
+    const admin = await store.createUser({
+      email: 'admin@local',
+      passwordHash: await hashPassword('StrongAdminPassword#2026'),
+      role: 'admin',
+    });
+    assert.ok(admin.id);
+    const probeRegistry = new WildcardProbeRegistry();
+    let probeOutcome = 'ok';
+    const server = createGatewayApiServer({
+      store,
+      masterKey: deriveMasterKeyFromSecret('verify-route-secret'),
+      publicUrl: 'https://zr.example.com',
+      pwaTunnel: {
+        probeRegistry,
+        probeRequestFn: async ({ hostname, path: reqPath, token }) => {
+          if (probeOutcome === 'mismatch') {
+            return { statusCode: 200, body: 'not-gateway' };
+          }
+          let statusCode = 0;
+          let body = '';
+          probeRegistry.tryRespondProbe(
+            { method: 'GET', url: reqPath, headers: { [PROBE_HEADER]: token } },
+            {
+              statusCode: 200,
+              setHeader() {},
+              end(chunk) {
+                statusCode = this.statusCode;
+                body = chunk ? String(chunk) : '';
+              },
+            },
+            hostname,
+            'zr.example.com',
+          );
+          return { statusCode, body };
+        },
+      },
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+      const loginRes = await apiJson(base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'admin@local', password: 'StrongAdminPassword#2026' },
+      });
+      const cookie = loginRes.cookie;
+      await apiJson(base, 'PATCH', '/api/v1/admin/settings', {
+        cookie,
+        body: { pwaTunnelEnabled: true, pwaBaseDomain: 'zr.example.com' },
+      });
+
+      probeOutcome = 'mismatch';
+      const failedVerify = await apiJson(base, 'POST', '/api/v1/admin/pwa-tunnel/verify', { cookie, body: {} });
+      assert.equal(failedVerify.status, 200);
+      assert.equal(failedVerify.json.data.verified, false);
+      assert.equal(failedVerify.json.data.code, 'PROXY_MISMATCH');
+
+      probeOutcome = 'ok';
+      const okVerify = await apiJson(base, 'POST', '/api/v1/admin/pwa-tunnel/verify', { cookie, body: {} });
+      assert.equal(okVerify.status, 200);
+      assert.equal(okVerify.json.data.verified, true);
+      const rt1 = await apiJson(base, 'GET', '/api/v1/admin/runtime', { cookie });
+      assert.equal(rt1.json.data.pwaTunnel.externalVerified, true);
+      assert.ok(typeof rt1.json.data.pwaTunnel.externalVerifiedAt === 'string');
+
+      // Changing pwaBaseDomain resets verified base + timestamp
+      await apiJson(base, 'PATCH', '/api/v1/admin/settings', {
+        cookie,
+        body: { pwaBaseDomain: 'other.example.com' },
+      });
+      const rt2 = await apiJson(base, 'GET', '/api/v1/admin/runtime', { cookie });
+      assert.equal(rt2.json.data.pwaTunnel.externalVerified, false);
+      assert.equal(rt2.json.data.pwaTunnel.externalVerifiedAt, null);
+    } finally {
+      await new Promise((resolve) => server.close(() => resolve()));
+      await store.close();
+    }
+  });
+
+  test('PATCH /api/v1/admin/settings rejects manual pwaBaseDomain edits when native TLS is enabled', async () => {
+    const store = new SqliteStore({
+      seed: { allowSignup: false, maxNetworksPerUser: 3, defaultMaxPeers: 8, relayRateKbps: 1024 },
+    });
+    const admin = await store.createUser({
+      email: 'admin@local',
+      passwordHash: await hashPassword('StrongAdminPassword#2026'),
+      role: 'admin',
+    });
+    assert.ok(admin.id);
+    const fakeTls = {
+      getRuntimeFlags: () => ({
+        tlsEnabled: true,
+        activeCertExpired: false,
+        activeCertExpiringSoon: false,
+        reloadFailed: false,
+      }),
+      getStatus: async () => ({
+        enabled: true,
+        running: true,
+        certFile: 'fullchain.pem',
+        keyFile: 'privkey.pem',
+        certExists: true,
+        keyExists: true,
+        writable: true,
+        source: 'managed',
+        subject: 'CN=zr.example.com',
+        san: ['zr.example.com', '*.zr.example.com'],
+        notBefore: null,
+        notAfter: null,
+        fingerprintSha256: null,
+        expired: false,
+        expiringSoon: false,
+        reloadError: null,
+        certSource: 'file',
+        suggestedHttpsUrl: null,
+      }),
+      putCertificate: async () => { throw new Error('unused'); },
+      updateSettings: async () => { throw new Error('unused'); },
+      reload: async () => { throw new Error('unused'); },
+    };
+    const server = createGatewayApiServer({
+      store,
+      masterKey: deriveMasterKeyFromSecret('tls-locked-base-secret'),
+      publicUrl: 'https://zr.example.com:19393',
+      tls: fakeTls,
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${server.address().port}`;
+    try {
+      const loginRes = await apiJson(base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'admin@local', password: 'StrongAdminPassword#2026' },
+      });
+      const cookie = loginRes.cookie;
+      const blocked = await apiJson(base, 'PATCH', '/api/v1/admin/settings', {
+        cookie,
+        body: { pwaBaseDomain: 'other.example.com' },
+      });
+      assert.equal(blocked.status, 400);
+      assert.equal(blocked.json.error.code, 'PWA_BASE_DOMAIN_TLS_LOCKED');
+
+      const allowed = await apiJson(base, 'PATCH', '/api/v1/admin/settings', {
+        cookie,
+        body: { pwaAllowUserSubdomain: false },
+      });
+      assert.equal(allowed.status, 200);
+      assert.equal(allowed.json.data.pwaAllowUserSubdomain, false);
+    } finally {
+      await new Promise((resolve) => server.close(() => resolve()));
+      await store.close();
+    }
+  });
+
+  test('ConsoleClient calls verifyAdminPwaTunnel & patchMember({ pwaSubdomain })', async () => {
+    const calls = [];
+    const client = new ConsoleClient({
+      fetchImpl: async (url, init = {}) => {
+        calls.push({ url, init });
+        return {
+          status: 200,
+          json: async () => ({
+            ok: true,
+            data: url.includes('verify')
+              ? { verified: true, fqdn: 'zr-probe-1234.zr.example.com', baseDomain: 'zr.example.com', verifiedAt: '2026-12-10T00:00:00.000Z' }
+              : { member: { nodeId: 'aabbccdd', pwaSubdomain: 'studio' } },
+          }),
+        };
+      },
+    });
+    const verified = await client.verifyAdminPwaTunnel('zr.example.com');
+    assert.equal(verified.verified, true);
+    assert.equal(calls[0].url, '/api/v1/admin/pwa-tunnel/verify');
+    assert.deepEqual(JSON.parse(calls[0].init.body), { baseDomain: 'zr.example.com' });
+
+    await client.patchMember('net1', 'aabbccdd', { pwaSubdomain: 'studio' });
+    assert.equal(calls[1].url, '/api/v1/networks/net1/members/aabbccdd');
+    assert.deepEqual(JSON.parse(calls[1].init.body), { pwaSubdomain: 'studio' });
+  });
+
+  test('ConsoleClient.mintDevicePwaGrant & qrPngDataUrl produce QR login payload', async () => {
+    const calls = [];
+    const client = new ConsoleClient({
+      fetchImpl: async (url, init = {}) => {
+        calls.push({ url, init });
+        return {
+          status: 201,
+          json: async () => ({
+            ok: true,
+            data: {
+              grantId: '0123456789abcdef01234567',
+              routeId: '0011223344556677',
+              fqdn: 'studio.zr.example.com',
+              publicUrl: 'https://studio.zr.example.com',
+              token: 'a'.repeat(48),
+              loginUrl: `https://studio.zr.example.com/lan-gate/hosted/redeem?grant=${'a'.repeat(48)}`,
+              autoApprove: false,
+              expiresAt: '2026-12-10T00:05:00.000Z',
+            },
+          }),
+        };
+      },
+    });
+    const grant = await client.mintDevicePwaGrant('net1', 'aabbccdd', { autoApprove: false });
+    assert.equal(calls[0].url, '/api/v1/networks/net1/members/aabbccdd/pwa-grant');
+    assert.deepEqual(JSON.parse(calls[0].init.body), { autoApprove: false });
+    assert.equal(grant.autoApprove, false);
+
+    const pngUrl = qrPngDataUrl(grant.loginUrl, { scale: 6, margin: 3 });
+    assert.ok(typeof pngUrl === 'string' && pngUrl.startsWith('data:image/png;base64,'));
+    const rawPng = Buffer.from(pngUrl.slice('data:image/png;base64,'.length), 'base64');
+    assert.deepEqual([...rawPng.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  });
+
+  test('PwaGrantStore lifecycle: single-use redeem, route check, expiry, revokeMember, revokeNetwork', () => {
+    const store = new PwaGrantStore();
+    const g1 = store.createGrant({
+      routeId: 'route-1',
+      networkId: 'net-a',
+      nodeId: 'node-1',
+      ownerId: 'user-1',
+      autoApprove: true,
+      deviceLabel: '  iPhone  ',
+      ttlMs: 1000,
+      now: 10_000,
+    });
+    assert.equal(store.size, 1);
+    assert.equal(store.redeemGrant('wrong-route', g1.rawToken, 10_100), null);
+    assert.equal(store.size, 1);
+
+    const redeemed = store.redeemGrant('route-1', g1.rawToken, 10_200);
+    assert.ok(redeemed !== null);
+    assert.equal(redeemed.grantId, g1.grantId);
+    assert.equal(redeemed.autoApprove, true);
+    assert.equal(redeemed.deviceLabel, 'iPhone');
+    assert.equal(store.size, 0);
+    assert.equal(store.redeemGrant('route-1', g1.rawToken, 10_300), null);
+
+    const gExpired = store.createGrant({
+      routeId: 'route-1',
+      networkId: 'net-a',
+      nodeId: 'node-1',
+      ownerId: 'user-1',
+      ttlMs: 500,
+      now: 20_000,
+    });
+    assert.equal(store.redeemGrant('route-1', gExpired.rawToken, 20_500), null);
+
+    const gKeep = store.createGrant({
+      routeId: 'route-2',
+      networkId: 'net-a',
+      nodeId: 'node-2',
+      ownerId: 'user-1',
+      now: 30_000,
+    });
+    const gRevoke = store.createGrant({
+      routeId: 'route-1',
+      networkId: 'net-a',
+      nodeId: 'node-1',
+      ownerId: 'user-1',
+      now: 30_000,
+    });
+    store.revokeMember('net-a', 'node-1');
+    assert.equal(store.redeemGrant('route-1', gRevoke.rawToken, 30_100), null);
+    assert.ok(store.redeemGrant('route-2', gKeep.rawToken, 30_100) !== null);
+
+    const gNet = store.createGrant({
+      routeId: 'route-3',
+      networkId: 'net-b',
+      nodeId: 'node-3',
+      ownerId: 'user-1',
+      now: 40_000,
+    });
+    store.revokeNetwork('net-b');
+    assert.equal(store.redeemGrant('route-3', gNet.rawToken, 40_100), null);
+  });
+
+  test('POST /pwa-grant & /hosted-pwa/grants/redeem enforce readiness, online status, single-use, and member revocation', async () => {
+    const dataDir = fs.mkdtempSync(path.join(TMP_ROOT, 'grant-gw-'));
+    const gw = await startGateway({
+      port: 0,
+      udpAltPort: 0,
+      dataDir,
+      certDir: path.join(dataDir, 'certs'),
+      adminUser: 'admin@local',
+      adminPassword: 'StrongAdminPassword#2026',
+      allowSignup: false,
+      maxNetworksPerUser: 5,
+      defaultMaxPeers: 8,
+      relayRateKbps: 10240,
+      publicUrl: 'https://zr.example.com',
+    });
+
+    let peerConn = null;
+    try {
+      const login = await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'admin@local', password: 'StrongAdminPassword#2026' },
+      });
+      const cookie = login.cookie;
+      const netRes = await apiJson(gw.base, 'POST', '/api/v1/networks', {
+        cookie,
+        body: { name: 'Grant Net', admissionMode: 'both', maxPeers: 8 },
+      });
+      const rotRes = await apiJson(gw.base, 'POST', `/api/v1/networks/${netRes.json.data.id}/rotate-key`, {
+        cookie,
+        body: { inviteMaxUses: 4, inviteTtlHours: 1 },
+      });
+      const net = rotRes.json.data;
+      const peerId = generatePeerIdentity();
+      const routeId = deriveHostedRouteId(net.id, peerId.nodeId);
+
+      // Connect peer briefly to register, then disconnect before tunnel is configured
+      peerConn = await connectWs(`ws://127.0.0.1:${gw.port}/peer/v1/ws`);
+      const challenge = await peerConn.nextJson();
+      const authTs = Date.now();
+      peerConn.ws.send(JSON.stringify({
+        type: 'auth',
+        networkId: net.id,
+        nodeId: peerId.nodeId,
+        publicKeyHex: peerId.publicKeyHex,
+        timestamp: authTs,
+        signatureHex: peerId.signChallenge(net.id, challenge.challengeHex, authTs),
+        name: 'Desktop Grant',
+        joinKeyProofHex: createHmac('sha256', Buffer.from(net.joinKey, 'utf8'))
+          .update(`zr-join-v1|${net.id}|${peerId.nodeId}|${challenge.challengeHex}`)
+          .digest('hex'),
+      }));
+      const welcome = await peerConn.nextJson();
+      assert.equal(welcome.type, 'welcome');
+
+      // Tunnel unconfigured -> 409 PWA_TUNNEL_NOT_READY
+      const notReady = await apiJson(gw.base, 'POST', `/api/v1/networks/${net.id}/members/${peerId.nodeId}/pwa-grant`, {
+        cookie,
+        body: { autoApprove: true },
+      });
+      assert.equal(notReady.status, 409);
+      assert.equal(notReady.json.error.code, 'PWA_TUNNEL_NOT_READY');
+
+      // Enable wildcard domain & mark verified
+      await apiJson(gw.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie,
+        body: { pwaTunnelEnabled: true, pwaBaseDomain: 'zr.example.com' },
+      });
+      await gw.store.updateExtendedSettings({
+        pwaExternalProxyVerifiedBase: 'zr.example.com',
+        pwaExternalProxyVerifiedAt: new Date().toISOString(),
+      });
+
+      // Disconnect peer -> 409 PEER_OFFLINE
+      peerConn.ws.close();
+      peerConn = null;
+      await waitFor(async () => {
+        const topo = await apiJson(gw.base, 'GET', `/api/v1/networks/${net.id}/topology`, { cookie });
+        return topo.json?.data?.members?.find((m) => m.nodeId === peerId.nodeId)?.online === false;
+      }, 5000);
+      const offlineGrant = await apiJson(gw.base, 'POST', `/api/v1/networks/${net.id}/members/${peerId.nodeId}/pwa-grant`, {
+        cookie,
+        body: { autoApprove: true },
+      });
+      assert.equal(offlineGrant.status, 409);
+      assert.equal(offlineGrant.json.error.code, 'PEER_OFFLINE');
+
+      // Reconnect peer -> mint grant succeeds (201), peer redeems once (200), replay fails (404)
+      peerConn = await connectWs(`ws://127.0.0.1:${gw.port}/peer/v1/ws`);
+      const c2 = await peerConn.nextJson();
+      const ts2 = Date.now();
+      peerConn.ws.send(JSON.stringify({
+        type: 'auth',
+        networkId: net.id,
+        nodeId: peerId.nodeId,
+        publicKeyHex: peerId.publicKeyHex,
+        timestamp: ts2,
+        signatureHex: peerId.signChallenge(net.id, c2.challengeHex, ts2),
+        name: 'Desktop Grant',
+      }));
+      assert.equal((await peerConn.nextJson()).type, 'welcome');
+
+      const minted = await apiJson(gw.base, 'POST', `/api/v1/networks/${net.id}/members/${peerId.nodeId}/pwa-grant`, {
+        cookie,
+        body: { autoApprove: false, deviceLabel: 'Phone' },
+      });
+      assert.equal(minted.status, 201);
+      assert.equal(minted.json.data.routeId, routeId);
+      assert.equal(minted.json.data.autoApprove, false);
+      assert.ok(minted.json.data.loginUrl.endsWith(`/lan-gate/hosted/redeem?grant=${encodeURIComponent(minted.json.data.token)}`));
+
+      const redeemPath = '/api/v1/hosted-pwa/grants/redeem';
+      const rTs1 = Date.now();
+      const redeemed = await apiJson(gw.base, 'POST', redeemPath, {
+        headers: {
+          'x-zr-network-id': net.id,
+          'x-zr-node-id': peerId.nodeId,
+          'x-zr-timestamp': String(rTs1),
+          'x-zr-signature': peerId.signHostedAuth(net.id, 'POST', redeemPath, rTs1),
+        },
+        body: { routeId, token: minted.json.data.token },
+      });
+      assert.equal(redeemed.status, 200);
+      assert.equal(redeemed.json.data.grantId, minted.json.data.grantId);
+      assert.equal(redeemed.json.data.autoApprove, false);
+      assert.equal(redeemed.json.data.deviceLabel, 'Phone');
+
+      const rTs2 = Date.now();
+      const replay = await apiJson(gw.base, 'POST', redeemPath, {
+        headers: {
+          'x-zr-network-id': net.id,
+          'x-zr-node-id': peerId.nodeId,
+          'x-zr-timestamp': String(rTs2),
+          'x-zr-signature': peerId.signHostedAuth(net.id, 'POST', redeemPath, rTs2),
+        },
+        body: { routeId, token: minted.json.data.token },
+      });
+      assert.equal(replay.status, 404);
+
+      // Pause member -> outstanding grants invalidated before redeem
+      const minted2 = await apiJson(gw.base, 'POST', `/api/v1/networks/${net.id}/members/${peerId.nodeId}/pwa-grant`, {
+        cookie,
+        body: { autoApprove: true },
+      });
+      assert.equal(minted2.status, 201);
+      await apiJson(gw.base, 'POST', `/api/v1/networks/${net.id}/members/${peerId.nodeId}/pause`, { cookie, body: {} });
+      await apiJson(gw.base, 'POST', `/api/v1/networks/${net.id}/members/${peerId.nodeId}/resume`, { cookie, body: {} });
+      const rTs3 = Date.now();
+      const afterPauseRedeem = await apiJson(gw.base, 'POST', redeemPath, {
+        headers: {
+          'x-zr-network-id': net.id,
+          'x-zr-node-id': peerId.nodeId,
+          'x-zr-timestamp': String(rTs3),
+          'x-zr-signature': peerId.signHostedAuth(net.id, 'POST', redeemPath, rTs3),
+        },
+        body: { routeId, token: minted2.json.data.token },
+      });
+      assert.equal(afterPauseRedeem.status, 404);
+    } finally {
+      peerConn?.ws.close();
+      await gw.close();
+    }
+  });
+
+  test('startGateway({ builtInPwaTunnel: false }) omits built-in tunnel routes and runtime/topology fields', async () => {
+    const dataDir = fs.mkdtempSync(path.join(TMP_ROOT, 'optout-gw-'));
+    const gw = await startGateway(
+      {
+        port: 0,
+        udpAltPort: 0,
+        dataDir,
+        certDir: path.join(dataDir, 'certs'),
+        adminUser: 'admin@local',
+        adminPassword: 'StrongAdminPassword#2026',
+        allowSignup: false,
+        maxNetworksPerUser: 5,
+        defaultMaxPeers: 8,
+        relayRateKbps: 10240,
+        publicUrl: 'https://zr.example.com',
+      },
+      { builtInPwaTunnel: false },
+    );
+
+    try {
+      const login = await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'admin@local', password: 'StrongAdminPassword#2026' },
+      });
+      const cookie = login.cookie;
+      const runtime = await apiJson(gw.base, 'GET', '/api/v1/admin/runtime', { cookie });
+      assert.equal(runtime.status, 200);
+      assert.equal('pwaTunnel' in runtime.json.data, false);
+
+      const netRes = await apiJson(gw.base, 'POST', '/api/v1/networks', {
+        cookie,
+        body: { name: 'Opt-Out Net', admissionMode: 'both', maxPeers: 8 },
+      });
+      const netId = netRes.json.data.id;
+      const topo = await apiJson(gw.base, 'GET', `/api/v1/networks/${netId}/topology`, { cookie });
+      assert.equal(topo.status, 200);
+      assert.equal('pwaTunnel' in topo.json.data, false);
+
+      const hostedStatus = await apiJson(gw.base, 'GET', '/api/v1/hosted-pwa/status?routeId=0000000000000000');
+      assert.equal(hostedStatus.status, 404);
+
+      const verifyRes = await apiJson(gw.base, 'POST', '/api/v1/admin/pwa-tunnel/verify', { cookie, body: {} });
+      assert.equal(verifyRes.status, 404);
+
+      const mintRes = await apiJson(gw.base, 'POST', `/api/v1/networks/${netId}/members/aabbccdd/pwa-grant`, {
+        cookie,
+        body: { autoApprove: true },
+      });
+      assert.equal(mintRes.status, 404);
+
+      const patchSub = await apiJson(gw.base, 'PATCH', `/api/v1/networks/${netId}/members/aabbccdd`, {
+        cookie,
+        body: { pwaSubdomain: 'mac' },
+      });
+      assert.equal(patchSub.status, 404);
+    } finally {
+      await gw.close();
+    }
+  });
+});
+
+describe('Review R2-R4 Regressions: Authoritative Public URL, Dual-Port Isolation, QR Capacity & Stale UI Guards', () => {
+  test('Finding #2 / R3 #1: authoritative publicUrl isolation across two networks and alternating entry ports', async () => {
+    const store = new SqliteStore({
+      seed: { allowSignup: false, maxNetworksPerUser: 3, defaultMaxPeers: 8, relayRateKbps: 1024 },
+    });
+    const fakeTls = {
+      getRuntimeFlags: () => ({
+        tlsEnabled: true,
+        activeCertExpired: false,
+        activeCertExpiringSoon: false,
+        reloadFailed: false,
+      }),
+      getActiveCertSan: () => ['gw.example.test', '*.gw.example.test'],
+    };
+    const fakeExternalTls = {
+      getRuntimeFlags: () => ({
+        tlsEnabled: false,
+        activeCertExpired: false,
+        activeCertExpiringSoon: false,
+        reloadFailed: false,
+      }),
+      getActiveCertSan: () => [],
+    };
+    try {
+      await store.updateExtendedSettings({ pwaTunnelEnabled: true, pwaBaseDomain: 'proxy.example.test' });
+      const bgNative = await computePwaTunnelState({
+        store,
+        tls: fakeTls,
+        fallbackPublicPort: 19393,
+      });
+      assert.equal(bgNative.status, 'ready');
+      assert.equal(bgNative.reason, 'ok');
+      assert.equal(bgNative.publicPort, 19393);
+      assert.equal(bgNative.consoleHost, null);
+      assert.equal(bgNative.consoleCoveredByCert, null);
+
+      const blankExternal = await computePwaTunnelState({
+        store,
+        tls: fakeExternalTls,
+        fallbackPublicPort: 19393,
+      });
+      assert.equal(blankExternal.status, 'misconfigured');
+      assert.equal(blankExternal.reason, 'http_public_url');
+
+      await store.updateExtendedSettings({ publicUrl: 'https://gw.example.test:24443' });
+      const explicitNative = await computePwaTunnelState({
+        store,
+        tls: fakeTls,
+        fallbackPublicPort: 19393,
+      });
+      assert.equal(explicitNative.status, 'ready');
+      assert.equal(explicitNative.publicPort, 24443);
+      assert.equal(explicitNative.consoleHost, 'gw.example.test');
+      assert.equal(explicitNative.consoleCoveredByCert, true);
+
+      const explicitHttp = evaluatePwaTunnelState({
+        pwaTunnelEnabled: true,
+        pwaBaseDomain: null,
+        pwaAllowUserSubdomain: true,
+        pwaExternalProxyVerifiedBase: null,
+        pwaExternalProxyVerifiedAt: null,
+        effectivePublicUrl: 'http://gw.example.test:19393',
+        fallbackPublicPort: 19393,
+        tlsEnabled: true,
+        certSan: ['gw.example.test', '*.gw.example.test'],
+      });
+      assert.equal(explicitHttp.status, 'misconfigured');
+      assert.equal(explicitHttp.reason, 'http_public_url');
+    } finally {
+      await store.close();
+    }
+
+    const connectAuthedPeer = async (wsBase, netId, joinKey, name, tls) => {
+      const id = generatePeerIdentity();
+      const routeId = deriveHostedRouteId(netId, id.nodeId);
+      const conn = await connectWs(`${wsBase}/peer/v1/ws`, tls ? { rejectUnauthorized: false } : {});
+      const ch = await conn.nextJson();
+      const ts = Date.now();
+      conn.ws.send(JSON.stringify({
+        type: 'auth',
+        networkId: netId,
+        nodeId: id.nodeId,
+        publicKeyHex: id.publicKeyHex,
+        timestamp: ts,
+        signatureHex: id.signChallenge(netId, ch.challengeHex, ts),
+        name,
+        joinKeyProofHex: createHmac('sha256', Buffer.from(joinKey, 'utf8'))
+          .update(`zr-join-v1|${netId}|${id.nodeId}|${ch.challengeHex}`)
+          .digest('hex'),
+      }));
+      const welcome = await conn.nextJson();
+      assert.equal(welcome.type, 'welcome');
+      assert.equal(welcome.status, 'authorized');
+      return { id, routeId, conn };
+    };
+
+    // Scenario 1: Native TLS with blank publicUrl -> locked to listener port, then explicit :24443 across alternating ports
+    const dataDir = fs.mkdtempSync(path.join(TMP_ROOT, 'native-multi-port-'));
+    const cert = generateSanCert({
+      cn: 'gw.example.test',
+      san: 'DNS:gw.example.test,DNS:*.gw.example.test,IP:127.0.0.1',
+    });
+    const gw = await startGateway({
+      port: 0,
+      udpAltPort: 0,
+      dataDir,
+      certDir: path.join(dataDir, 'certs'),
+      adminUser: 'admin@local',
+      adminPassword: 'StrongAdminPassword#2026',
+      allowSignup: false,
+      maxNetworksPerUser: 5,
+      defaultMaxPeers: 8,
+      relayRateKbps: 10240,
+    });
+    let peerA = null;
+    let peerB = null;
+    try {
+      await gw.store.createUser({
+        email: 'alice@example.com',
+        passwordHash: await hashPassword('StrongAlicePassword#2026'),
+        role: 'user',
+      });
+      await gw.store.createUser({
+        email: 'bob@example.com',
+        passwordHash: await hashPassword('StrongBobPassword#2026'),
+        role: 'user',
+      });
+      const adminCookie = (await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'admin@local', password: 'StrongAdminPassword#2026' },
+      })).cookie;
+      const aliceCookie = (await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'alice@example.com', password: 'StrongAlicePassword#2026' },
+      })).cookie;
+      const bobCookie = (await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'bob@example.com', password: 'StrongBobPassword#2026' },
+      })).cookie;
+
+      const netARot = await apiJson(
+        gw.base,
+        'POST',
+        `/api/v1/networks/${(await apiJson(gw.base, 'POST', '/api/v1/networks', { cookie: aliceCookie, body: { name: 'Alice Net', admissionMode: 'both', maxPeers: 8 } })).json.data.id}/rotate-key`,
+        { cookie: aliceCookie, body: { inviteMaxUses: 10, inviteTtlHours: 1 } },
+      );
+      const netA = netARot.json.data;
+      const netBRot = await apiJson(
+        gw.base,
+        'POST',
+        `/api/v1/networks/${(await apiJson(gw.base, 'POST', '/api/v1/networks', { cookie: bobCookie, body: { name: 'Bob Net', admissionMode: 'both', maxPeers: 8 } })).json.data.id}/rotate-key`,
+        { cookie: bobCookie, body: { inviteMaxUses: 10, inviteTtlHours: 1 } },
+      );
+      const netB = netBRot.json.data;
+
+      await apiJson(gw.base, 'PUT', '/api/v1/admin/tls/certificate', {
+        cookie: adminCookie,
+        body: { certPem: cert.certPem, keyPem: cert.keyPem, enableTls: true },
+      });
+      const tlsBase = `https://127.0.0.1:${gw.port}`;
+      const wssBase = `wss://127.0.0.1:${gw.port}`;
+      await apiJson(tlsBase, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { pwaTunnelEnabled: true },
+        rejectUnauthorized: false,
+      });
+
+      peerA = await connectAuthedPeer(wssBase, netA.id, netA.joinKey, 'Alice Mac', true);
+      peerB = await connectAuthedPeer(wssBase, netB.id, netB.joinKey, 'Bob Mac', true);
+
+      const expectedBlankUrlA = `https://d-${peerA.routeId}.gw.example.test:${gw.port}`;
+      const expectedBlankUrlB = `https://d-${peerB.routeId}.gw.example.test:${gw.port}`;
+
+      const queryAssign = async (peer, netId, hostHeader) => {
+        const ts = Date.now();
+        const pathname = '/api/v1/hosted-pwa/assignment';
+        return apiJson(tlsBase, 'GET', pathname, {
+          headers: {
+            host: hostHeader,
+            'x-zr-network-id': netId,
+            'x-zr-node-id': peer.id.nodeId,
+            'x-zr-timestamp': String(ts),
+            'x-zr-signature': peer.id.signHostedAuth(netId, 'GET', pathname, ts),
+          },
+          rejectUnauthorized: false,
+        });
+      };
+
+      const assertBlankPortInvariant = async (requestHost) => {
+        const bgA = await gw.hub.renderTopology(netA.id);
+        assert.equal(bgA?.pwaTunnel?.status, 'ready');
+        assert.equal(bgA?.pwaTunnel?.consoleHost, null);
+        assert.equal(bgA?.pwaTunnel?.publicPort, gw.port);
+        assert.equal(bgA?.members[0]?.pwaUrl, expectedBlankUrlA);
+
+        const httpA = await apiJson(tlsBase, 'GET', `/api/v1/networks/${netA.id}/topology`, {
+          cookie: aliceCookie,
+          headers: { host: requestHost },
+          rejectUnauthorized: false,
+        });
+        assert.equal(httpA.json.data.pwaTunnel.publicPort, gw.port);
+        assert.equal(httpA.json.data.pwaTunnel.consoleHost, null);
+        assert.equal(httpA.json.data.members[0].pwaUrl, expectedBlankUrlA);
+
+        const grantA = await apiJson(tlsBase, 'POST', `/api/v1/networks/${netA.id}/members/${peerA.id.nodeId}/pwa-grant`, {
+          cookie: aliceCookie,
+          headers: { host: requestHost, origin: `https://${requestHost}` },
+          body: { autoApprove: true },
+          rejectUnauthorized: false,
+        });
+        assert.equal(grantA.status, 201);
+        assert.equal(grantA.json.data.publicUrl, expectedBlankUrlA);
+
+        const assignA = await queryAssign(peerA, netA.id, requestHost);
+        assert.equal(assignA.status, 200);
+        assert.equal(assignA.json.data.publicUrl, expectedBlankUrlA);
+        assert.equal(
+          assignA.json.data.statusUrl,
+          `https://gw.example.test:${gw.port}/api/v1/hosted-pwa/status?routeId=${peerA.routeId}`,
+        );
+      };
+
+      await assertBlankPortInvariant(`gw.example.test:${gw.port}`);
+
+      // Alternating authenticated user/peer/admin and anonymous spoof requests across :24443 and :gw.port must NEVER alter netA
+      for (const entryHost of ['gw.example.test:24443', `gw.example.test:${gw.port}`, 'gw.example.test:24443']) {
+        await apiJson(tlsBase, 'GET', `/api/v1/networks/${netB.id}/topology`, {
+          cookie: bobCookie,
+          headers: { host: entryHost },
+          rejectUnauthorized: false,
+        });
+        const bobAssign = await queryAssign(peerB, netB.id, entryHost);
+        assert.equal(bobAssign.json.data.publicUrl, expectedBlankUrlB);
+        const rt = await apiJson(tlsBase, 'GET', '/api/v1/admin/runtime', {
+          cookie: adminCookie,
+          headers: { host: entryHost },
+          rejectUnauthorized: false,
+        });
+        assert.equal(rt.json.data.pwaTunnel.publicPort, gw.port);
+        assert.equal(rt.json.data.pwaTunnel.consoleHost, null);
+        assert.equal(rt.json.data.pwaTunnel.consoleCoveredByCert, null);
+        await apiJson(tlsBase, 'GET', '/', {
+          headers: { host: 'evil.example.test:9999', 'x-forwarded-proto': 'https' },
+          rejectUnauthorized: false,
+        });
+        await assertBlankPortInvariant(`gw.example.test:${gw.port}`);
+      }
+
+      // Admin pins explicit external HTTPS URL -> both networks switch to :24443 and remain immune to LAN/WAN alternating access
+      await apiJson(tlsBase, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        headers: { host: `gw.example.test:${gw.port}`, origin: `https://gw.example.test:${gw.port}` },
+        body: { publicUrl: 'https://gw.example.test:24443' },
+        rejectUnauthorized: false,
+      });
+
+      const expectedExplicitUrlA = `https://d-${peerA.routeId}.gw.example.test:24443`;
+      const expectedExplicitUrlB = `https://d-${peerB.routeId}.gw.example.test:24443`;
+      for (const entryHost of [`gw.example.test:${gw.port}`, 'gw.example.test:24443', `lan.example.test:${gw.port}`]) {
+        await apiJson(tlsBase, 'GET', `/api/v1/networks/${netB.id}/topology`, {
+          cookie: bobCookie,
+          headers: { host: entryHost },
+          rejectUnauthorized: false,
+        });
+        await queryAssign(peerB, netB.id, entryHost);
+        const rtExplicit = await apiJson(tlsBase, 'GET', '/api/v1/admin/runtime', {
+          cookie: adminCookie,
+          headers: { host: entryHost },
+          rejectUnauthorized: false,
+        });
+        assert.equal(rtExplicit.json.data.pwaTunnel.publicPort, 24443);
+        assert.equal(rtExplicit.json.data.pwaTunnel.consoleCoveredByCert, true);
+
+        const bgA = await gw.hub.renderTopology(netA.id);
+        const bgB = await gw.hub.renderTopology(netB.id);
+        assert.equal(bgA?.pwaTunnel?.publicPort, 24443);
+        assert.equal(bgB?.pwaTunnel?.publicPort, 24443);
+        assert.equal(bgA?.members[0]?.pwaUrl, expectedExplicitUrlA);
+        assert.equal(bgB?.members[0]?.pwaUrl, expectedExplicitUrlB);
+
+        const httpA = await apiJson(tlsBase, 'GET', `/api/v1/networks/${netA.id}/topology`, {
+          cookie: aliceCookie,
+          headers: { host: entryHost },
+          rejectUnauthorized: false,
+        });
+        assert.equal(httpA.json.data.pwaTunnel.publicPort, 24443);
+        assert.equal(httpA.json.data.members[0].pwaUrl, expectedExplicitUrlA);
+
+        const grantA = await apiJson(tlsBase, 'POST', `/api/v1/networks/${netA.id}/members/${peerA.id.nodeId}/pwa-grant`, {
+          cookie: aliceCookie,
+          headers: { host: entryHost, origin: `https://${entryHost}` },
+          body: { autoApprove: true },
+          rejectUnauthorized: false,
+        });
+        assert.equal(grantA.json.data.publicUrl, expectedExplicitUrlA);
+        assert.equal((await queryAssign(peerA, netA.id, entryHost)).json.data.publicUrl, expectedExplicitUrlA);
+      }
+    } finally {
+      if (peerA !== null) await peerA.conn.close().catch(() => {});
+      if (peerB !== null) await peerB.conn.close().catch(() => {});
+      await gw.close();
+    }
+
+    // Scenario 2: External reverse-proxy mode requires explicit HTTPS publicUrl and resists X-Forwarded-Proto/Host drift
+    const proxyDir = fs.mkdtempSync(path.join(TMP_ROOT, 'ext-proxy-authoritative-'));
+    const gwExt = await startGateway({
+      port: 0,
+      udpAltPort: 0,
+      dataDir: proxyDir,
+      certDir: path.join(proxyDir, 'certs'),
+      adminUser: 'admin@local',
+      adminPassword: 'StrongAdminPassword#2026',
+      allowSignup: false,
+      maxNetworksPerUser: 5,
+      defaultMaxPeers: 8,
+      relayRateKbps: 10240,
+      trustedProxies: ['127.0.0.1'],
+      pwaBaseDomain: 'proxy.example.test',
+    });
+    let extPeerA = null;
+    let extPeerB = null;
+    try {
+      await gwExt.store.createUser({
+        email: 'alice@example.com',
+        passwordHash: await hashPassword('StrongAlicePassword#2026'),
+        role: 'user',
+      });
+      await gwExt.store.createUser({
+        email: 'bob@example.com',
+        passwordHash: await hashPassword('StrongBobPassword#2026'),
+        role: 'user',
+      });
+      const adminCookie = (await apiJson(gwExt.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'admin@local', password: 'StrongAdminPassword#2026' },
+      })).cookie;
+      const aliceCookie = (await apiJson(gwExt.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'alice@example.com', password: 'StrongAlicePassword#2026' },
+      })).cookie;
+      const bobCookie = (await apiJson(gwExt.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'bob@example.com', password: 'StrongBobPassword#2026' },
+      })).cookie;
+
+      const netA = (await apiJson(
+        gwExt.base,
+        'POST',
+        `/api/v1/networks/${(await apiJson(gwExt.base, 'POST', '/api/v1/networks', { cookie: aliceCookie, body: { name: 'Proxy A', admissionMode: 'both', maxPeers: 8 } })).json.data.id}/rotate-key`,
+        { cookie: aliceCookie, body: { inviteMaxUses: 10, inviteTtlHours: 1 } },
+      )).json.data;
+      const netB = (await apiJson(
+        gwExt.base,
+        'POST',
+        `/api/v1/networks/${(await apiJson(gwExt.base, 'POST', '/api/v1/networks', { cookie: bobCookie, body: { name: 'Proxy B', admissionMode: 'both', maxPeers: 8 } })).json.data.id}/rotate-key`,
+        { cookie: bobCookie, body: { inviteMaxUses: 10, inviteTtlHours: 1 } },
+      )).json.data;
+
+      const wsBase = `ws://127.0.0.1:${gwExt.port}`;
+      extPeerA = await connectAuthedPeer(wsBase, netA.id, netA.joinKey, 'Ext A', false);
+      extPeerB = await connectAuthedPeer(wsBase, netB.id, netB.joinKey, 'Ext B', false);
+
+      // Even authenticated X-Forwarded-Proto=https + Host does NOT flip blank publicUrl into ready
+      await apiJson(gwExt.base, 'GET', `/api/v1/networks/${netB.id}/topology`, {
+        cookie: bobCookie,
+        headers: { host: 'console.proxy.example.test:19393', 'x-forwarded-proto': 'https' },
+      });
+      const tsB = Date.now();
+      await apiJson(gwExt.base, 'GET', '/api/v1/hosted-pwa/assignment', {
+        headers: {
+          host: 'console.proxy.example.test:24443',
+          'x-forwarded-proto': 'https',
+          'x-zr-network-id': netB.id,
+          'x-zr-node-id': extPeerB.id.nodeId,
+          'x-zr-timestamp': String(tsB),
+          'x-zr-signature': extPeerB.id.signHostedAuth(netB.id, 'GET', '/api/v1/hosted-pwa/assignment', tsB),
+        },
+      });
+      assert.equal((await gwExt.hub.renderTopology(netA.id))?.pwaTunnel?.reason, 'http_public_url');
+      assert.equal(
+        (await apiJson(gwExt.base, 'GET', `/api/v1/networks/${netA.id}/topology`, { cookie: aliceCookie })).json.data.pwaTunnel.reason,
+        'http_public_url',
+      );
+      assert.equal(
+        (await apiJson(gwExt.base, 'GET', '/api/v1/admin/runtime', { cookie: adminCookie })).json.data.pwaTunnel.reason,
+        'http_public_url',
+      );
+
+      // Admin configures explicit external HTTPS URL -> pinned across alternating port accesses
+      await apiJson(gwExt.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { publicUrl: 'https://console.proxy.example.test:24443' },
+      });
+      const expectedExtA = `https://d-${extPeerA.routeId}.proxy.example.test:24443`;
+      const expectedExtB = `https://d-${extPeerB.routeId}.proxy.example.test:24443`;
+
+      for (const reqHost of ['console.proxy.example.test:19393', 'console.proxy.example.test:24443']) {
+        await apiJson(gwExt.base, 'GET', `/api/v1/networks/${netB.id}/topology`, {
+          cookie: bobCookie,
+          headers: { host: reqHost, 'x-forwarded-proto': 'https' },
+        });
+        const bgA = await gwExt.hub.renderTopology(netA.id);
+        const bgB = await gwExt.hub.renderTopology(netB.id);
+        assert.equal(bgA?.pwaTunnel?.status, 'ready');
+        assert.equal(bgA?.pwaTunnel?.consoleHost, 'console.proxy.example.test');
+        assert.equal(bgA?.pwaTunnel?.publicPort, 24443);
+        assert.equal(bgA?.members[0]?.pwaUrl, expectedExtA);
+        assert.equal(bgB?.members[0]?.pwaUrl, expectedExtB);
+
+        const grantA = await apiJson(gwExt.base, 'POST', `/api/v1/networks/${netA.id}/members/${extPeerA.id.nodeId}/pwa-grant`, {
+          cookie: aliceCookie,
+          headers: { host: reqHost, origin: `https://${reqHost}`, 'x-forwarded-proto': 'https' },
+          body: { autoApprove: true },
+        });
+        assert.equal(grantA.status, 201);
+        assert.equal(grantA.json.data.publicUrl, expectedExtA);
+      }
+
+      const unknownSubRes = await apiJson(gwExt.base, 'GET', '/', {
+        headers: { host: 'unknown.proxy.example.test:24443', 'x-forwarded-proto': 'https' },
+      });
+      assert.equal(unknownSubRes.status, 404);
+      assert.ok(unknownSubRes.text.includes('Device Not Found'));
+
+      const consoleHitRes = await apiJson(gwExt.base, 'GET', '/api/v1/auth/me', {
+        cookie: aliceCookie,
+        headers: { host: 'console.proxy.example.test:24443', 'x-forwarded-proto': 'https' },
+      });
+      assert.equal(consoleHitRes.status, 200);
+    } finally {
+      if (extPeerA !== null) await extPeerA.conn.close().catch(() => {});
+      if (extPeerB !== null) await extPeerB.conn.close().catch(() => {});
+      await gwExt.close();
+    }
+  });
+
+  test('Finding #3: qrMatrix/qrPngDataUrl support versions 9-13 (up to 425 bytes) and return null at 426', () => {
+    assert.ok(LOCALES.zh['devices.pwaQrTooLongHint'] && LOCALES.en['devices.pwaQrTooLongHint']);
+    const expectedSizes = [
+      [195, 53],
+      [230, 53],
+      [250, 57],
+      [300, 61],
+      [346, 65],
+      [425, 69],
+    ];
+    for (const [len, modules] of expectedSizes) {
+      const prefix = 'https://sub.example.test/lan-gate/hosted/redeem?grant=';
+      const payload = `${prefix}${'a'.repeat(len - prefix.length)}`;
+      assert.equal(payload.length, len);
+      const matrix = qrMatrix(payload);
+      assert.ok(matrix !== null, `expected matrix for ${len} bytes`);
+      assert.equal(matrix.length, modules);
+      const pngUrl = qrPngDataUrl(payload, { scale: 6, margin: 3 });
+      assert.ok(typeof pngUrl === 'string' && pngUrl.startsWith('data:image/png;base64,'));
+    }
+    assert.equal(qrMatrix('x'.repeat(426)), null);
+    assert.equal(qrPngDataUrl('x'.repeat(426), { scale: 6, margin: 3 }), null);
+  });
+
+  test('Finding #1: DeviceDetail keys PwaMobileCard by network/device/URL and stale mint resolves cleanly without overwriting B', async (t) => {
+    const gatewayRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+    const localReq = createRequire(path.join(gatewayRoot, 'package.json'));
+    const cache = new Map();
+
+    // Minimal deterministic React hook runtime to drive PwaMobileCard async transitions cleanly
+    let hookStates = [];
+    let hookIndex = 0;
+    let pendingEffects = [];
+    const mountedEffects = [];
+    let forceRender = () => {};
+
+    const createElement = (type, props, ...children) => ({
+      type,
+      props: { ...(props ?? {}), children: children.length <= 1 ? children[0] : children },
+      key: props?.key ?? null,
+    });
+    const fakeReact = {
+      createElement,
+      Fragment: ({ children }) => children,
+      useId: () => `id-${hookIndex++}`,
+      useRef: (init) => {
+        const idx = hookIndex++;
+        if (hookStates[idx] === undefined) hookStates[idx] = { current: init };
+        return hookStates[idx];
+      },
+      useState: (init) => {
+        const idx = hookIndex++;
+        if (hookStates[idx] === undefined) {
+          hookStates[idx] = typeof init === 'function' ? init() : init;
+        }
+        const set = (updater) => {
+          hookStates[idx] = typeof updater === 'function' ? updater(hookStates[idx]) : updater;
+          forceRender();
+        };
+        return [hookStates[idx], set];
+      },
+      useEffect: (fn, deps) => {
+        const idx = hookIndex++;
+        const prev = mountedEffects[idx];
+        const changed = prev === undefined || deps === undefined || !deps.every((d, i) => Object.is(d, prev.deps[i]));
+        if (changed) {
+          pendingEffects.push({ idx, fn, deps });
+        }
+      },
+    };
+
+    const loadTsx = (absPath) => {
+      if (cache.has(absPath)) return cache.get(absPath).exports;
+      const mod = new Module(absPath);
+      cache.set(absPath, mod);
+      mod.require = (id) => {
+        if (id === 'react') return fakeReact;
+        if (id === 'react/jsx-runtime') {
+          const jsx = (type, props, key) => ({ type, props: props ?? {}, key: key ?? null });
+          return { Fragment: fakeReact.Fragment, jsx, jsxs: jsx };
+        }
+        if (id.startsWith('.')) {
+          const resolved = path.resolve(path.dirname(absPath), id);
+          for (const ext of ['.tsx', '.ts', '.js']) {
+            if (fs.existsSync(resolved + ext)) return loadTsx(resolved + ext);
+          }
+        }
+        return localReq(id);
+      };
+      const source = fs.readFileSync(absPath, 'utf8');
+      const transpiled = ts.transpileModule(source, {
+        compilerOptions: {
+          module: ts.ModuleKind.CommonJS,
+          target: ts.ScriptTarget.ES2022,
+          jsx: ts.JsxEmit.ReactJSX,
+          esModuleInterop: true,
+        },
+        fileName: absPath,
+      }).outputText;
+      mod._compile(transpiled, absPath);
+      return mod.exports;
+    };
+
+    const { PwaMobileCard, buildPwaCardTargetKey } = loadTsx(
+      path.join(gatewayRoot, 'src/web/components/PwaMobileCard.tsx'),
+    );
+    const { DeviceDetail } = loadTsx(path.join(gatewayRoot, 'src/web/components/DeviceDetail.tsx'));
+
+    assert.notEqual(
+      buildPwaCardTargetKey({ networkId: 'n1', nodeId: 'a', pwaUrl: 'https://a.test' }),
+      buildPwaCardTargetKey({ networkId: 'n2', nodeId: 'a', pwaUrl: 'https://a.test' }),
+    );
+    assert.notEqual(
+      buildPwaCardTargetKey({ networkId: 'n1', nodeId: 'a', pwaUrl: 'https://a.test' }),
+      buildPwaCardTargetKey({ networkId: 'n1', nodeId: 'a', pwaUrl: 'https://a2.test' }),
+    );
+
+    const findNodes = (node, pred, acc = []) => {
+      if (node === null || node === undefined || typeof node !== 'object') return acc;
+      if (Array.isArray(node)) {
+        for (const item of node) findNodes(item, pred, acc);
+        return acc;
+      }
+      if (pred(node)) acc.push(node);
+      if (node.props?.children !== undefined) findNodes(node.props.children, pred, acc);
+      return acc;
+    };
+
+    // DeviceDetail binds network/device/URL composite key onto PwaMobileCard
+    hookStates = [];
+    hookIndex = 0;
+    const detailTree = DeviceDetail({
+      t: (k) => k,
+      topology: {
+        network: { id: 'net-1', name: 'N', admissionMode: 'both', maxPeers: 8 },
+        summary: { onlineDevices: 1, pendingCount: 0, totalLiveRelayKbps: 0 },
+        pending: [],
+        members: [],
+        links: [],
+        pwaTunnel: { status: 'ready', reason: 'ok', mode: 'gateway-tls', tlsMode: 'native', baseDomain: 'example.test', suggestedBaseDomain: null, consoleHost: null, publicPort: null, allowUserSubdomain: true, tutorialUrl: 'https://example.test' },
+      },
+      member: {
+        networkId: 'net-1',
+        nodeId: 'dev-a',
+        name: 'A',
+        note: null,
+        online: true,
+        status: 'authorized',
+        cumulativeRelayBytes: 0,
+        pluginVersion: '1.0.0',
+        natType: 'unknown',
+        pwaSubdomain: null,
+        pwaUrl: 'https://dev-a.example.test',
+      },
+      ui: { dialog: null, confirmTarget: null },
+      onUi: () => {},
+      busy: false,
+      onBack: () => {},
+      onSelectDevice: () => {},
+      onMemberAction: () => {},
+      onRemoveMember: () => {},
+    });
+    const cardEls = findNodes(detailTree, (n) => n.type === PwaMobileCard);
+    assert.equal(cardEls.length, 1);
+    assert.equal(cardEls[0].key, 'net-1:dev-a:https://dev-a.example.test');
+    assert.equal(cardEls[0].props.networkId, 'net-1');
+
+    // In-place prop transition in PwaMobileCard must discard in-flight mint result from A
+    hookStates = [];
+    hookIndex = 0;
+    pendingEffects = [];
+    mountedEffects.length = 0;
+    if (!Object.hasOwn(globalThis, 'window')) {
+      globalThis.window = { setTimeout, clearTimeout };
+      t.after(() => { delete globalThis.window; });
+    }
+
+    let resolveMintA;
+    let currentProps = null;
+    let lastTree = null;
+    const renderCard = (nextProps) => {
+      currentProps = nextProps;
+      hookIndex = 0;
+      pendingEffects = [];
+      lastTree = PwaMobileCard(currentProps);
+      for (const eff of pendingEffects) {
+        mountedEffects[eff.idx]?.cleanup?.();
+        const cleanup = eff.fn();
+        mountedEffects[eff.idx] = { deps: eff.deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined };
+      }
+      return lastTree;
+    };
+    forceRender = () => {
+      if (currentProps !== null) {
+        hookIndex = 0;
+        pendingEffects = [];
+        lastTree = PwaMobileCard(currentProps);
+      }
+    };
+
+    const devA = {
+      networkId: 'net-1',
+      nodeId: 'dev-a',
+      name: 'A',
+      note: null,
+      online: true,
+      status: 'authorized',
+      cumulativeRelayBytes: 0,
+      pluginVersion: '1.0.0',
+      natType: 'unknown',
+      pwaSubdomain: null,
+      pwaUrl: 'https://dev-a.example.test',
+    };
+    const devB = { ...devA, nodeId: 'dev-b', name: 'B', pwaUrl: 'https://dev-b.example.test' };
+    const baseProps = {
+      t: (k) => k,
+      networkId: 'net-1',
+      pwaTunnel: { status: 'ready', reason: 'ok', mode: 'gateway-tls', tlsMode: 'native', baseDomain: 'example.test', suggestedBaseDomain: null, consoleHost: null, publicPort: null, allowUserSubdomain: true, tutorialUrl: 'https://example.test' },
+      member: devA,
+      onMintGrant: () => new Promise((r) => { resolveMintA = r; }),
+    };
+
+    renderCard(baseProps);
+    const genBtns = findNodes(lastTree, (n) => n.type === 'button' && String(n.props?.children).includes('pwaGenerateQr'));
+    assert.equal(genBtns.length, 1);
+    const pendingClick = genBtns[0].props.onClick();
+
+    renderCard({ ...baseProps, member: devB });
+    resolveMintA({
+      grantId: 'g1',
+      routeId: 'r1',
+      fqdn: 'd-r1.example.test',
+      publicUrl: 'https://dev-a.example.test',
+      token: 'tok-a',
+      loginUrl: 'https://dev-a.example.test/demo',
+      autoApprove: true,
+      expiresAt: '2026-12-11T12:10:00Z',
+    });
+    await pendingClick;
+
+    const displayedUrlsAfterSwitch = findNodes(lastTree, (n) => n.props?.className === 'mono pwa-mobile-url');
+    assert.equal(displayedUrlsAfterSwitch.length, 0);
+
+    // Same device receiving >425-byte link shows explicit copy fallback notice instead of broken QR
+    const tooLongUrl = `https://sub.example.test/lan-gate/hosted/redeem?grant=${'z'.repeat(400)}`;
+    let resolveLong;
+    renderCard({
+      ...baseProps,
+      member: devB,
+      onMintGrant: () => new Promise((r) => { resolveLong = r; }),
+    });
+    const genLongBtn = findNodes(lastTree, (n) => n.type === 'button' && String(n.props?.children).includes('pwaGenerateQr'))[0];
+    const pLong = genLongBtn.props.onClick();
+    resolveLong({
+      grantId: 'g2',
+      routeId: 'r2',
+      fqdn: 'dev-b.example.test',
+      publicUrl: 'https://dev-b.example.test',
+      token: 'z'.repeat(400),
+      loginUrl: tooLongUrl,
+      autoApprove: true,
+      expiresAt: '2026-12-11T12:10:00Z',
+    });
+    await pLong;
+
+    assert.equal(findNodes(lastTree, (n) => n.props?.className === 'pwa-mobile-qr-img').length, 0);
+    const fallbackHints = findNodes(
+      lastTree,
+      (n) => n.type === 'p' && String(n.props?.children).includes('devices.pwaQrTooLongHint'),
+    );
+    assert.equal(fallbackHints.length, 1);
+  });
+
+  test('R4 Blocker: console host reservation and custom subdomain suspension across unset/cleared/colliding publicUrl', async () => {
+    const startMockUpstream = async (tag) => {
+      const srv = http.createServer((_req, res) => {
+        res.statusCode = 200;
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ upstream: tag }));
+      });
+      await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+      return {
+        port: srv.address().port,
+        close: async () => {
+          srv.closeAllConnections?.();
+          await new Promise((resolve) => srv.close(resolve));
+        },
+      };
+    };
+
+    const upA = await startMockUpstream('peer-a');
+    const upB = await startMockUpstream('peer-b');
+    const dataDir = fs.mkdtempSync(path.join(TMP_ROOT, 'r4-console-reserve-'));
+    const cert = generateSanCert({
+      cn: 'lab.example',
+      san: 'DNS:lab.example,DNS:*.lab.example,IP:127.0.0.1',
+    });
+    const gw = await startGateway({
+      port: 0,
+      udpAltPort: 0,
+      dataDir,
+      certDir: path.join(dataDir, 'certs'),
+      adminUser: 'admin@local',
+      adminPassword: 'StrongAdminPassword#2026',
+      allowSignup: false,
+      maxNetworksPerUser: 5,
+      defaultMaxPeers: 8,
+      relayRateKbps: 10240,
+    });
+    const sockets = new Set();
+    let peerA = null;
+    let peerB = null;
+    try {
+      await gw.store.createUser({
+        email: 'alice@example.com',
+        passwordHash: await hashPassword('StrongAlicePassword#2026'),
+        role: 'user',
+      });
+      const adminCookie = (await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'admin@local', password: 'StrongAdminPassword#2026' },
+      })).cookie;
+      const aliceCookie = (await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'alice@example.com', password: 'StrongAlicePassword#2026' },
+      })).cookie;
+
+      const netA = (await apiJson(
+        gw.base,
+        'POST',
+        `/api/v1/networks/${(await apiJson(gw.base, 'POST', '/api/v1/networks', { cookie: aliceCookie, body: { name: 'Reserve A', admissionMode: 'both', maxPeers: 8 } })).json.data.id}/rotate-key`,
+        { cookie: aliceCookie, body: { inviteMaxUses: 10, inviteTtlHours: 1 } },
+      )).json.data;
+      const netB = (await apiJson(
+        gw.base,
+        'POST',
+        `/api/v1/networks/${(await apiJson(gw.base, 'POST', '/api/v1/networks', { cookie: adminCookie, body: { name: 'Reserve B', admissionMode: 'both', maxPeers: 8 } })).json.data.id}/rotate-key`,
+        { cookie: adminCookie, body: { inviteMaxUses: 10, inviteTtlHours: 1 } },
+      )).json.data;
+
+      await apiJson(gw.base, 'PUT', '/api/v1/admin/tls/certificate', {
+        cookie: adminCookie,
+        body: { certPem: cert.certPem, keyPem: cert.keyPem, enableTls: true },
+      });
+      const tlsBase = `https://127.0.0.1:${gw.port}`;
+      const wssBase = `wss://127.0.0.1:${gw.port}`;
+      await apiJson(tlsBase, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { pwaTunnelEnabled: true, pwaAllowUserSubdomain: true },
+        rejectUnauthorized: false,
+      });
+
+      const wirePeer = async (net, name, upstreamPort) => {
+        const id = generatePeerIdentity();
+        const routeId = deriveHostedRouteId(net.id, id.nodeId);
+        const conn = await connectWs(`${wssBase}/peer/v1/ws`, { rejectUnauthorized: false });
+        const ch = await conn.nextJson();
+        const ts = Date.now();
+        conn.ws.send(JSON.stringify({
+          type: 'auth',
+          networkId: net.id,
+          nodeId: id.nodeId,
+          publicKeyHex: id.publicKeyHex,
+          timestamp: ts,
+          signatureHex: id.signChallenge(net.id, ch.challengeHex, ts),
+          name,
+          joinKeyProofHex: createHmac('sha256', Buffer.from(net.joinKey, 'utf8'))
+            .update(`zr-join-v1|${net.id}|${id.nodeId}|${ch.challengeHex}`)
+            .digest('hex'),
+        }));
+        const welcome = await conn.nextJson();
+        assert.equal(welcome.status, 'authorized');
+        const map = new Map();
+        conn.onBinary((buf) => {
+          const frame = decodeHostedFrame(buf);
+          if (frame === null) return;
+          const hash = frame.connHash;
+          if (frame.type === HostedFrameType.OPEN) {
+            const parsed = parseOpenPayload(frame.payload);
+            const sock = new http.Agent().createConnection({ host: '127.0.0.1', port: upstreamPort });
+            sockets.add(sock);
+            const st = { sock, seq: 0 };
+            map.set(hash, st);
+            sock.once('connect', () => {
+              conn.ws.send(encodeHostedFrame(HostedFrameType.OPEN_OK, hash, HOSTED_DEFAULT_WINDOW_BYTES), { binary: true });
+              if (parsed?.initialBytes.length) sock.write(parsed.initialBytes);
+            });
+            sock.on('data', (chunk) => {
+              conn.ws.send(encodeHostedFrame(HostedFrameType.DATA, hash, st.seq++, chunk), { binary: true });
+            });
+            sock.on('end', () => {
+              conn.ws.send(encodeHostedFrame(HostedFrameType.FIN, hash, st.seq++), { binary: true });
+            });
+            sock.on('close', () => sockets.delete(sock));
+          } else if (frame.type === HostedFrameType.DATA) {
+            map.get(hash)?.sock.write(frame.payload);
+          } else if (frame.type === HostedFrameType.FIN) {
+            map.get(hash)?.sock.end();
+          } else if (frame.type === HostedFrameType.RST) {
+            map.get(hash)?.sock.destroy();
+            map.delete(hash);
+          }
+        });
+        const readyTs = Date.now();
+        const readyPath = `/api/v1/hosted-pwa/routes/${routeId}/readiness`;
+        const readyRes = await apiJson(tlsBase, 'PUT', readyPath, {
+          headers: {
+            'x-zr-network-id': net.id,
+            'x-zr-node-id': id.nodeId,
+            'x-zr-timestamp': String(readyTs),
+            'x-zr-signature': id.signHostedAuth(net.id, 'PUT', readyPath, readyTs),
+          },
+          body: { ready: true },
+          rejectUnauthorized: false,
+        });
+        assert.equal(readyRes.status, 200);
+        return { id, routeId, conn, netId: net.id };
+      };
+
+      const fetchAssign = async (peer) => {
+        const ts = Date.now();
+        const pathname = '/api/v1/hosted-pwa/assignment';
+        return apiJson(tlsBase, 'GET', pathname, {
+          headers: {
+            'x-zr-network-id': peer.netId,
+            'x-zr-node-id': peer.id.nodeId,
+            'x-zr-timestamp': String(ts),
+            'x-zr-signature': peer.id.signHostedAuth(peer.netId, 'GET', pathname, ts),
+          },
+          rejectUnauthorized: false,
+        });
+      };
+
+      const patchSubdomain = async (cookie, peer, pwaSubdomain) =>
+        apiJson(tlsBase, 'PATCH', `/api/v1/networks/${peer.netId}/members/${peer.id.nodeId}`, {
+          cookie,
+          body: { pwaSubdomain },
+          rejectUnauthorized: false,
+        });
+
+      const mintGrant = async (cookie, peer) =>
+        apiJson(tlsBase, 'POST', `/api/v1/networks/${peer.netId}/members/${peer.id.nodeId}/pwa-grant`, {
+          cookie,
+          body: { autoApprove: true },
+          rejectUnauthorized: false,
+        });
+
+      const hitHost = async (host, pathname = '/probe', cookie) =>
+        apiJson(tlsBase, 'GET', pathname, {
+          ...(cookie !== undefined ? { cookie } : {}),
+          headers: { host },
+          rejectUnauthorized: false,
+        });
+
+      peerA = await wirePeer(netA, 'Peer A', upA.port);
+      peerB = await wirePeer(netB, 'Peer B', upB.port);
+      const autoUrlA = `https://d-${peerA.routeId}.lab.example:${gw.port}`;
+      const autoUrlB = `https://d-${peerB.routeId}.lab.example:${gw.port}`;
+
+      // 1) publicUrl unset (consoleHost === null): both user & admin rejected from setting custom alias, console hosts reach console
+      const userBlockedUnset = await patchSubdomain(aliceCookie, peerA, 'desk');
+      assert.equal(userBlockedUnset.status, 400);
+      assert.equal(userBlockedUnset.json.error.code, 'SUBDOMAIN_RESERVED');
+      const adminBlockedUnset = await patchSubdomain(adminCookie, peerB, 'desk');
+      assert.equal(adminBlockedUnset.status, 400);
+      assert.equal(adminBlockedUnset.json.error.code, 'SUBDOMAIN_RESERVED');
+      assert.equal((await hitHost(`desk.lab.example:${gw.port}`, '/api/v1/auth/me', aliceCookie)).status, 200);
+      assert.equal((await hitHost(`d-${peerA.routeId}.lab.example:${gw.port}`)).json.upstream, 'peer-a');
+
+      // 2) Set explicit publicUrl=console.lab.example -> 'desk' allowed, 'console' rejected SUBDOMAIN_RESERVED
+      await apiJson(tlsBase, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { publicUrl: `https://console.lab.example:${gw.port}` },
+        rejectUnauthorized: false,
+      });
+      assert.equal((await patchSubdomain(aliceCookie, peerA, 'console')).json.error.code, 'SUBDOMAIN_RESERVED');
+      const setDeskOk = await patchSubdomain(aliceCookie, peerA, 'desk');
+      assert.equal(setDeskOk.status, 200);
+      assert.equal(setDeskOk.json.data.member.pwaSubdomain, 'desk');
+      assert.equal((await hitHost(`desk.lab.example:${gw.port}`)).json.upstream, 'peer-a');
+      assert.equal((await hitHost(`d-${peerA.routeId}.lab.example:${gw.port}`)).status, 404);
+      assert.equal((await hitHost(`console.lab.example:${gw.port}`, '/api/v1/auth/me', aliceCookie)).status, 200);
+
+      // 3) Clear publicUrl while peerA keeps stored pwaSubdomain='desk' -> suspended across links, grant, assignment & routing
+      await apiJson(tlsBase, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { publicUrl: null },
+        rejectUnauthorized: false,
+      });
+      const bgCleared = await gw.hub.renderTopology(netA.id);
+      assert.equal(bgCleared?.members[0]?.pwaSubdomain, 'desk');
+      assert.equal(bgCleared?.members[0]?.pwaUrl, autoUrlA);
+      const httpCleared = await apiJson(tlsBase, 'GET', `/api/v1/networks/${netA.id}/topology`, {
+        cookie: aliceCookie,
+        rejectUnauthorized: false,
+      });
+      assert.equal(httpCleared.json.data.members[0].pwaUrl, autoUrlA);
+      assert.equal((await fetchAssign(peerA)).json.data.publicUrl, autoUrlA);
+      assert.equal((await mintGrant(aliceCookie, peerA)).json.data.publicUrl, autoUrlA);
+      // Request to desk.lab.example now goes to console (200 JSON user) instead of peer-a; auto route works
+      const clearedConsoleHit = await hitHost(`desk.lab.example:${gw.port}`, '/api/v1/auth/me', aliceCookie);
+      assert.equal(clearedConsoleHit.status, 200);
+      assert.equal(clearedConsoleHit.json.ok, true);
+      assert.equal((await hitHost(`d-${peerA.routeId}.lab.example:${gw.port}`)).json.upstream, 'peer-a');
+      assert.equal((await patchSubdomain(aliceCookie, peerA, 'studio')).json.error.code, 'SUBDOMAIN_RESERVED');
+
+      // 4) Admin sets publicUrl matching peerA's stored alias 'desk' -> peerA stays suspended onto autoUrlA while peerB uses 'studio'
+      await apiJson(tlsBase, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { publicUrl: `https://desk.lab.example:${gw.port}` },
+        rejectUnauthorized: false,
+      });
+      const bgColliding = await gw.hub.renderTopology(netA.id);
+      assert.equal(bgColliding?.members[0]?.pwaSubdomain, 'desk');
+      assert.equal(bgColliding?.members[0]?.pwaUrl, autoUrlA);
+      assert.equal((await fetchAssign(peerA)).json.data.publicUrl, autoUrlA);
+      assert.equal((await mintGrant(aliceCookie, peerA)).json.data.publicUrl, autoUrlA);
+      const collidingConsoleHit = await hitHost(`desk.lab.example:${gw.port}`, '/api/v1/auth/me', aliceCookie);
+      assert.equal(collidingConsoleHit.status, 200);
+      assert.equal(collidingConsoleHit.json.ok, true);
+      assert.equal((await hitHost(`d-${peerA.routeId}.lab.example:${gw.port}`)).json.upstream, 'peer-a');
+
+      const setStudioB = await patchSubdomain(adminCookie, peerB, 'studio');
+      assert.equal(setStudioB.status, 200);
+      assert.equal((await hitHost(`studio.lab.example:${gw.port}`)).json.upstream, 'peer-b');
+      assert.equal((await hitHost(`d-${peerB.routeId}.lab.example:${gw.port}`)).status, 404);
+
+      // 5) Move console to non-colliding admin.lab.example -> peerA's stored 'desk' resumes; then clear publicUrl & let user reset alias
+      await apiJson(tlsBase, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { publicUrl: `https://admin.lab.example:${gw.port}` },
+        rejectUnauthorized: false,
+      });
+      assert.equal((await gw.hub.renderTopology(netA.id))?.members[0]?.pwaUrl, `https://desk.lab.example:${gw.port}`);
+      assert.equal((await hitHost(`desk.lab.example:${gw.port}`)).json.upstream, 'peer-a');
+      assert.equal((await hitHost(`studio.lab.example:${gw.port}`)).json.upstream, 'peer-b');
+      assert.equal((await hitHost(`d-${peerA.routeId}.lab.example:${gw.port}`)).status, 404);
+
+      await apiJson(tlsBase, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { publicUrl: null },
+        rejectUnauthorized: false,
+      });
+      assert.equal((await gw.hub.renderTopology(netB.id))?.members[0]?.pwaUrl, autoUrlB);
+      const clearedByUser = await patchSubdomain(aliceCookie, peerA, null);
+      assert.equal(clearedByUser.status, 200);
+      assert.equal(clearedByUser.json.data.member.pwaSubdomain, null);
+      assert.equal((await gw.hub.renderTopology(netA.id))?.members[0]?.pwaUrl, autoUrlA);
+    } finally {
+      for (const s of sockets) s.destroy();
+      if (peerA !== null) await peerA.conn.close().catch(() => {});
+      if (peerB !== null) await peerB.conn.close().catch(() => {});
+      await gw.close();
+      await upA.close();
+      await upB.close();
+    }
+  });
+});

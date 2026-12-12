@@ -33,7 +33,6 @@ import {
   formatRate,
   highestPluginVersion,
   inviteExpiryDelay,
-  isInviteLinkExpired,
   isMemberPluginOutdated,
   isQuotaExceeded,
   maskInviteUri,
@@ -41,15 +40,17 @@ import {
   quotaUsageLevel,
   relativeText,
   relativeTime,
+  resolveInviteLinkState,
   summarizeMemberConnections,
   summarizeNetworkPairs,
 } from '../format';
 import type { UsageLevel } from '../format';
 import { Modal } from './Modal';
-import { AlertIcon, ChevronIcon, LockIcon, RefreshIcon, SettingsIcon } from './Icons';
+import { ChevronIcon, LockIcon, RefreshIcon, SettingsIcon } from './Icons';
 import { DeviceDetail } from './DeviceDetail';
 import type {
   AdmissionMode,
+  DevicePwaGrantResult,
   MemberAction,
   NetworkView as NetworkSummary,
   TopologySnapshot,
@@ -84,12 +85,17 @@ export interface NetworkViewProps {
   locale?: Locale;
   /** 已知最新插件版本（来自管理员运行态或 Releases）；缺省仅按同网络节点最高版本号比对 */
   latestPluginVersion?: string | null;
+  isAdmin?: boolean;
   onPatchNetwork: (patch: NetworkPatchInput) => Promise<boolean>;
   onDeleteNetwork: () => Promise<void>;
   onRotateInviteKey: () => Promise<void>;
+  onGenerateInvite?: () => Promise<void>;
   onMemberAction: (nodeId: string, action: MemberAction) => void;
   onRenameMember?: (nodeId: string, name: string) => void;
   onEditNote?: (nodeId: string, note: string) => void;
+  onEditSubdomain?: (nodeId: string, pwaSubdomain: string | null) => Promise<LocaleKey | null>;
+  onMintPwaGrant?: (nodeId: string, autoApprove: boolean) => Promise<DevicePwaGrantResult>;
+  onOpenAdminGateway?: () => void;
   onRemoveMember: (nodeId: string) => void;
 }
 
@@ -274,29 +280,31 @@ function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPa
 
         <div className="danger-zone">
           <p className="danger-title">{t('network.dangerZone')}</p>
-          <div className="danger-row">
-            <div>
-              <span>{t('network.rotateInviteLink')}</span>
-              <p className="danger-hint">{t('network.rotateHint')}</p>
+          {resolveInviteLinkState(network) === 'active' && (
+            <div className="danger-row">
+              <div>
+                <span>{t('network.rotateInviteLink')}</span>
+                <p className="danger-hint">{t('network.rotateHint')}</p>
+              </div>
+              <button
+                type="button"
+                data-confirm-trigger
+                className={confirmingRotate ? 'btn danger solid' : 'btn danger'}
+                disabled={busy || saving}
+                onClick={() => {
+                  if (busy || inFlight.current) return;
+                  if (confirmingRotate) {
+                    onUi({ confirmTarget: null });
+                    void runAction(onRotate);
+                  } else {
+                    onUi({ confirmTarget: 'rotate-key' });
+                  }
+                }}
+              >
+                {confirmingRotate ? t('common.confirmReset') : t('common.reset')}
+              </button>
             </div>
-            <button
-              type="button"
-              data-confirm-trigger
-              className={confirmingRotate ? 'btn danger solid' : 'btn danger'}
-              disabled={busy || saving}
-              onClick={() => {
-                if (busy || inFlight.current) return;
-                if (confirmingRotate) {
-                  onUi({ confirmTarget: null });
-                  void runAction(onRotate);
-                } else {
-                  onUi({ confirmTarget: 'rotate-key' });
-                }
-              }}
-            >
-              {confirmingRotate ? t('common.confirmReset') : t('common.reset')}
-            </button>
-          </div>
+          )}
           <div className="danger-row">
             <div>
               <span>{t('network.deleteNetwork')}</span>
@@ -485,23 +493,29 @@ export function NetworkView(props: NetworkViewProps) {
     onPatchNetwork,
     onDeleteNetwork,
     onRotateInviteKey,
+    onGenerateInvite,
     onMemberAction,
     onRenameMember,
     onEditNote,
+    onEditSubdomain,
+    onMintPwaGrant,
+    onOpenAdminGateway,
     onRemoveMember,
+    isAdmin = false,
   } = props;
   // formatBytesQuota 的语言实参跟随真实界面语言（GC-10b：App 接线 locale prop），
   // 未传时回落本机读取——沿用 Modal.resolveCloseLabel 的同一 resolveLocale 先例
   const effectiveLocale = locale ?? readUiLocale();
   const [detailNodeId, setDetailNodeId] = useState<string | null>(null);
   const [inviteNow, setInviteNow] = useState(Date.now);
-  const [rotatingInvite, setRotatingInvite] = useState(false);
-  const rotatingInviteRef = useRef(false);
+  const [generatingInvite, setGeneratingInvite] = useState(false);
+  const generatingInviteRef = useRef(false);
   const mountedRef = useRef(true);
   const partsAnchorRef = useRef<HTMLDivElement | null>(null);
-  const usesPassphrase = network.admissionMode !== 'manual';
-  const inviteExpired = isInviteLinkExpired(network, inviteNow);
-  const canCopyInvite = (): boolean => !isInviteLinkExpired(network);
+  const inviteState = resolveInviteLinkState(network, inviteNow);
+  const inviteAvailable = inviteState !== 'inactive';
+  const usesPassphrase = inviteState !== 'manual';
+  const canCopyInvite = (): boolean => resolveInviteLinkState(network) !== 'inactive';
 
   useEffect(() => {
     mountedRef.current = true;
@@ -510,20 +524,20 @@ export function NetworkView(props: NetworkViewProps) {
     };
   }, []);
 
-  const handleResetExpiredInvite = async (): Promise<void> => {
-    if (busy || rotatingInviteRef.current) return;
-    rotatingInviteRef.current = true;
-    setRotatingInvite(true);
+  const handleGenerateInvite = async (): Promise<void> => {
+    if (busy || generatingInviteRef.current) return;
+    generatingInviteRef.current = true;
+    setGeneratingInvite(true);
     try {
-      await onRotateInviteKey();
+      await (onGenerateInvite ?? onRotateInviteKey)();
     } finally {
-      rotatingInviteRef.current = false;
-      if (mountedRef.current) setRotatingInvite(false);
+      generatingInviteRef.current = false;
+      if (mountedRef.current) setGeneratingInvite(false);
     }
   };
 
   useEffect(() => {
-    if (!usesPassphrase) return;
+    if (inviteState !== 'active') return;
     let timer: number | undefined;
     const update = (): void => {
       const now = Date.now();
@@ -533,13 +547,19 @@ export function NetworkView(props: NetworkViewProps) {
     };
     update();
     return () => window.clearTimeout(timer);
-  }, [network.id, network.inviteExpiresAt, usesPassphrase]);
+  }, [network.id, network.inviteExpiresAt, inviteState]);
+
+  useEffect(() => {
+    if (inviteAvailable) return;
+    const details = partsAnchorRef.current?.querySelector('details');
+    if (details) details.open = false;
+  }, [inviteAvailable]);
 
   // 切换网络即退出详情并收起分项浮层：详情和链接都属于具体网络
   useEffect(() => {
     setDetailNodeId(null);
-    rotatingInviteRef.current = false;
-    setRotatingInvite(false);
+    generatingInviteRef.current = false;
+    setGeneratingInvite(false);
     const details = partsAnchorRef.current?.querySelector('details');
     if (details) details.open = false;
   }, [network.id]);
@@ -591,7 +611,7 @@ export function NetworkView(props: NetworkViewProps) {
   const monthlyPercent = quotaView !== null ? computeUsagePercent(quotaView.usedMonthlyRelayBytes, quotaView.monthlyRelayQuotaBytes) : null;
   const monthlyLevel = quotaView !== null ? quotaUsageLevel(quotaView.usedMonthlyRelayBytes, quotaView.monthlyRelayQuotaBytes) : 'ok';
   const monthlyExceeded = quotaView !== null ? isQuotaExceeded(quotaView.usedMonthlyRelayBytes, quotaView.monthlyRelayQuotaBytes) : false;
-  const headlessCommand = buildHeadlessJoinCommand(network.joinUri);
+  const headlessCommand = network.joinUri !== null ? buildHeadlessJoinCommand(network.joinUri) : '';
 
   // 连接对统计（cell 3）：严格按双向直连归并口径
   const pairSummary = summarizeNetworkPairs(joinedMembers, links);
@@ -619,7 +639,13 @@ export function NetworkView(props: NetworkViewProps) {
         onMemberAction={onMemberAction}
         onRenameMember={onRenameMember}
         onEditNote={onEditNote}
+        onEditSubdomain={onEditSubdomain}
+        onMintPwaGrant={onMintPwaGrant}
+        onCopyField={onCopyField}
+        onOpenAdminGateway={onOpenAdminGateway}
         onRemoveMember={onRemoveMember}
+        isAdmin={isAdmin}
+        locale={effectiveLocale}
       />
     );
   }
@@ -641,118 +667,130 @@ export function NetworkView(props: NetworkViewProps) {
           </p>
           <div className="invite-head">
             <span className="field-label">{t('network.inviteLink')}</span>
-            {inviteExpired && (
-              <span className="invite-expired-status">
-                <span className="dot danger" aria-hidden="true" />
-                {t('network.inviteExpiredTag')}
-              </span>
+            {usesPassphrase && (
+              <button
+                type="button"
+                className={inviteState === 'active' ? 'btn ghost invite-action-btn' : 'btn primary invite-action-btn'}
+                disabled={busy || generatingInvite}
+                onClick={() => void handleGenerateInvite()}
+              >
+                {inviteState === 'active' && <RefreshIcon size={13} />}
+                {generatingInvite
+                  ? t('network.generatingInviteLink')
+                  : t(inviteState === 'active' ? 'network.regenerateInviteLink' : 'network.generateInviteLink')}
+              </button>
             )}
           </div>
-          {usesPassphrase && (
-            <p className={`invite-hint${inviteExpired ? ' is-expired' : ''}`}>
+          {inviteState === 'active' && (
+            <p className="invite-hint">
               {t('network.inviteExpiry', { time: formatInviteExpiry(network.inviteExpiresAt, effectiveLocale) })}
               {' · '}{t('network.inviteUses', { used: network.inviteUses, max: network.inviteMaxUses })}
             </p>
           )}
-          {inviteExpired && (
-            <div className="invite-expired-alert" role="alert">
-              <AlertIcon size={18} className="invite-expired-icon" />
-              <div className="invite-expired-body">
-                <p className="invite-expired-title">{t('network.inviteExpiredTitle')}</p>
-                <p className="invite-expired-desc">{t('network.inviteExpiredDesc')}</p>
-                <button
-                  type="button"
-                  className="btn primary invite-reset-btn"
-                  disabled={busy || rotatingInvite}
-                  onClick={() => void handleResetExpiredInvite()}
-                >
-                  <RefreshIcon size={14} />
-                  {rotatingInvite ? t('network.rotatingInviteLink') : t('network.rotateInviteLink')}
+          <div className={`invite-box${inviteAvailable ? '' : ' is-empty'}`}>
+            {inviteAvailable && network.joinUri !== null ? (
+              <>
+                <code className="invite-key mono">{maskInviteUri(network.joinUri)}</code>
+                <button type="button" className="btn primary" onClick={() => { if (canCopyInvite()) onCopyInvite(); }}>
+                  {t('common.copy')}
                 </button>
-              </div>
-            </div>
-          )}
-          <div className={`invite-box${inviteExpired ? ' is-expired' : ''}`}>
-            <code className="invite-key mono">{maskInviteUri(network.joinUri)}</code>
-            <button type="button" className="btn primary" disabled={inviteExpired} onClick={() => { if (canCopyInvite()) onCopyInvite(); }}>
-              {t('common.copy')}
-            </button>
+              </>
+            ) : (
+              <>
+                <span className="invite-placeholder">{t('network.inviteEmpty')}</span>
+                <button type="button" className="btn" disabled>
+                  {t('common.copy')}
+                </button>
+              </>
+            )}
           </div>
-          {!inviteExpired && (
-            <p className="invite-hint">{t(network.admissionMode === 'manual' ? 'network.inviteHintManual' : 'network.inviteHint')}</p>
-          )}
+          <p className="invite-hint">
+            {t(
+              inviteState === 'inactive'
+                ? 'network.inviteEmptyHint'
+                : inviteState === 'manual'
+                  ? 'network.inviteHintManual'
+                  : 'network.inviteHint',
+            )}
+          </p>
           <div ref={partsAnchorRef} className="invite-parts-anchor">
-            <details className="invite-parts">
-              <summary className="invite-parts-summary">{t('network.copyPartsSummary')}</summary>
-              <div className="invite-parts-list">
-                <div className="invite-part-row">
-                  <span className="invite-part-label">{t('network.partGatewayUrl')}</span>
-                  <code className="invite-part-value mono" title={network.gatewayUrl || undefined}>
-                    {network.gatewayUrl || '—'}
-                  </code>
-                <button
-                  type="button"
-                  className="btn ghost"
-                  disabled={!network.gatewayUrl}
-                  onClick={() => onCopyField?.(network.gatewayUrl, 'toast.gatewayUrlCopied')}
-                >
-                  {t('common.copy')}
-                </button>
-              </div>
-              <div className="invite-part-row">
-                <span className="invite-part-label">{t('network.partNetworkId')}</span>
-                <code className="invite-part-value mono" title={network.id}>
-                  {network.id}
-                </code>
-                <button
-                  type="button"
-                  className="btn ghost"
-                  onClick={() => onCopyField?.(network.id, 'toast.networkIdCopied')}
-                >
-                  {t('common.copy')}
-                </button>
-              </div>
-              <div className="invite-part-row">
-                <span className="invite-part-label">{t('network.partJoinPassphrase')}</span>
-                {network.admissionMode === 'manual' ? (
-                  <span className="invite-part-note">{t('network.partPassphraseManualNote')}</span>
-                ) : (
-                  <>
-                    <code className="invite-part-value mono">••••••••••••</code>
+            {!inviteAvailable ? (
+              <button type="button" className="invite-parts-summary is-disabled" disabled>
+                {t('network.copyPartsSummary')}
+              </button>
+            ) : (
+              <details className="invite-parts">
+                <summary className="invite-parts-summary">{t('network.copyPartsSummary')}</summary>
+                <div className="invite-parts-list">
+                  <div className="invite-part-row">
+                    <span className="invite-part-label">{t('network.partGatewayUrl')}</span>
+                    <code className="invite-part-value mono" title={network.gatewayUrl || undefined}>
+                      {network.gatewayUrl || '—'}
+                    </code>
                     <button
                       type="button"
                       className="btn ghost"
-                      disabled={inviteExpired}
-                      onClick={() => { if (canCopyInvite()) onCopyField?.(network.joinKey, 'toast.joinPassphraseCopied'); }}
+                      disabled={!network.gatewayUrl}
+                      onClick={() => onCopyField?.(network.gatewayUrl, 'toast.gatewayUrlCopied')}
                     >
                       {t('common.copy')}
                     </button>
-                  </>
-                )}
-              </div>
-              {/* 第 4 项（GC-9）：一键加入命令行。界面只展示掩码（# 后口令
-                  换圆点，与 maskInviteUri 同界），复制按钮交完整命令给 App 的
-                  分项复制回调——不以明文破坏 joinKey 隐藏约定。 */}
-              <div className="invite-part-row">
-                <span className="invite-part-label">{t('network.partHeadlessCommand')}</span>
-                <code
-                  className="invite-part-value mono"
-                  title={maskHeadlessCommand(headlessCommand)}
-                >
-                  {maskHeadlessCommand(headlessCommand)}
-                </code>
-                <button
-                  type="button"
-                  className="btn ghost"
-                  disabled={inviteExpired}
-                  onClick={() => { if (canCopyInvite()) onCopyField?.(headlessCommand, 'toast.headlessCommandCopied'); }}
-                >
-                  {t('common.copy')}
-                </button>
-                <span className="invite-part-note">{t('network.headlessCommandHint')}</span>
-              </div>
-            </div>
-          </details>
+                  </div>
+                  <div className="invite-part-row">
+                    <span className="invite-part-label">{t('network.partNetworkId')}</span>
+                    <code className="invite-part-value mono" title={network.id}>
+                      {network.id}
+                    </code>
+                    <button
+                      type="button"
+                      className="btn ghost"
+                      onClick={() => onCopyField?.(network.id, 'toast.networkIdCopied')}
+                    >
+                      {t('common.copy')}
+                    </button>
+                  </div>
+                  <div className="invite-part-row">
+                    <span className="invite-part-label">{t('network.partJoinPassphrase')}</span>
+                    {network.admissionMode === 'manual' ? (
+                      <span className="invite-part-note">{t('network.partPassphraseManualNote')}</span>
+                    ) : (
+                      <>
+                        <code className="invite-part-value mono">••••••••••••</code>
+                        <button
+                          type="button"
+                          className="btn ghost"
+                          disabled={network.joinKey === null}
+                          onClick={() => { if (canCopyInvite() && network.joinKey !== null) onCopyField?.(network.joinKey, 'toast.joinPassphraseCopied'); }}
+                        >
+                          {t('common.copy')}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                  {/* 第 4 项（GC-9）：一键加入命令行。界面只展示掩码（# 后口令
+                      换圆点，与 maskInviteUri 同界），复制按钮交完整命令给 App 的
+                      分项复制回调——不以明文破坏 joinKey 隐藏约定。 */}
+                  <div className="invite-part-row">
+                    <span className="invite-part-label">{t('network.partHeadlessCommand')}</span>
+                    <code
+                      className="invite-part-value mono"
+                      title={maskHeadlessCommand(headlessCommand)}
+                    >
+                      {maskHeadlessCommand(headlessCommand)}
+                    </code>
+                    <button
+                      type="button"
+                      className="btn ghost"
+                      disabled={network.joinUri === null}
+                      onClick={() => { if (canCopyInvite() && network.joinUri !== null) onCopyField?.(headlessCommand, 'toast.headlessCommandCopied'); }}
+                    >
+                      {t('common.copy')}
+                    </button>
+                    <span className="invite-part-note">{t('network.headlessCommandHint')}</span>
+                  </div>
+                </div>
+              </details>
+            )}
           </div>
         </section>
 

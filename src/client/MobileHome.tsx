@@ -10,7 +10,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
 import { agentPresetOf, mainSessionIdOf } from './compat/types.ts'
-import type { MobileSessionRow, SessionId, UsePendingInteractions, WorkspaceId } from './compat/types.ts'
+import type { ConnectionStateLike, MobileSessionRow, SessionId, UseConnectionState, UsePendingInteractions, WorkspaceId } from './compat/types.ts'
 import { NS } from './locales.ts'
 import { GO_HOME_EVENT, readSavedWorkspaceTitle, writeSavedWorkspaceTitle } from './nav-store.ts'
 import { hasLayer, popLayer, pushLayer } from './history-nav.ts'
@@ -50,7 +50,24 @@ interface DeferredInstallPromptEvent {
 interface DshPwaRuntime extends StandaloneCheckWindow {
   __DSH_PWA__?: {
     deferredInstallPrompt?: DeferredInstallPromptEvent | null
+    revalidationStatus?: { status?: string; reason?: string } | null
   }
+}
+
+export type MobileConnectionBannerState = 'offline' | 'disconnected' | 'connecting'
+
+export function resolveMobileConnectionBanner(input: {
+  connectionState: ConnectionStateLike | undefined
+  browserOffline: boolean
+  revalidationUnreachable: boolean
+  liveCatalogReady: boolean
+}): MobileConnectionBannerState | null {
+  if (input.browserOffline) return 'offline'
+  if (input.connectionState === 'connected') return null
+  if (input.connectionState === 'disconnected' || input.revalidationUnreachable) return 'disconnected'
+  if (input.connectionState === 'connecting') return 'connecting'
+  if (input.connectionState === undefined && !input.liveCatalogReady) return 'connecting'
+  return null
 }
 
 const PWA_INSTALL_PROMPT_READY_EVENT = 'dsh-pwa:install-prompt-ready'
@@ -70,6 +87,8 @@ export type MobileHomeProps =
      * undefined（见组件里 EMPTY_PENDING_HOOK 兜底）。
      */
     useSessionPendingInteraction?: UsePendingInteractions
+    useConnectionState?: UseConnectionState
+    reconnectHost?: () => void
   }
 
 const PHONE_QUERY = '(max-width: 767px)'
@@ -78,6 +97,9 @@ const EMPTY_PENDING_MAP: ReadonlyMap<SessionId, unknown> = new Map()
 
 const EMPTY_PENDING_HOOK: UsePendingInteractions =
   <S,>(sel: (m: ReadonlyMap<SessionId, unknown>) => S) => sel(EMPTY_PENDING_MAP)
+
+const EMPTY_CONNECTION_HOOK: UseConnectionState =
+  <S,>(sel: (state: ConnectionStateLike | undefined) => S) => sel(undefined)
 
 /** Swipe geometry: reveal width of the archive action / settle threshold. */
 const SWIPE_REVEAL = 88
@@ -171,9 +193,11 @@ function SwipeRow({ open, onOpenChange, onArchive, archiveLabel, children }: {
   }
 
   const motion = dragging ? { transition: 'none' as const } : {}
+  const swiping = dragging || open
   return (
     <li
       data-mobile-nav="home-swipe"
+      data-swiping={swiping ? '1' : undefined}
       onTouchStart={onTouchStart}
       onTouchMove={onTouchMove}
       onTouchEnd={onTouchEnd}
@@ -184,14 +208,14 @@ function SwipeRow({ open, onOpenChange, onArchive, archiveLabel, children }: {
         data-mobile-nav="home-archive"
         tabIndex={open ? 0 : -1}
         aria-hidden={!open}
-        style={{ transform: `translateX(${SWIPE_REVEAL + shift}px)`, ...motion }}
+        style={swiping ? { transform: `translateX(${SWIPE_REVEAL + shift}px)`, ...motion } : undefined}
         onClick={onArchive}
       >
         {archiveLabel}
       </button>
       <div
         data-mobile-nav="home-swipe-card"
-        style={{ transform: `translateX(${shift}px)`, ...motion }}
+        style={swiping ? { transform: `translateX(${shift}px)`, ...motion } : undefined}
       >
         {children(guardClick)}
       </div>
@@ -297,6 +321,8 @@ export function MobileHome({
   useSessions,
   useWorkspaces,
   useSessionPendingInteraction,
+  useConnectionState,
+  reconnectHost,
   useStore,
   actions,
   openSession,
@@ -312,6 +338,15 @@ export function MobileHome({
   const pinned = useStore((s) => s.workspace)
   const sessions = useSessions((s) => s)
   const workspaces = useWorkspaces((s) => s)
+  const connectionHook = useConnectionState ?? EMPTY_CONNECTION_HOOK
+  const connectionState = connectionHook((s) => s)
+  const [browserOffline, setBrowserOffline] = useState(() =>
+    typeof navigator !== 'undefined' && navigator.onLine === false,
+  )
+  const [revalidationUnreachable, setRevalidationUnreachable] = useState(() =>
+    typeof window !== 'undefined'
+    && (window as DshPwaRuntime).__DSH_PWA__?.revalidationStatus?.status === 'unreachable',
+  )
   const [sheet, setSheet] = useState<'filter' | 'chips' | 'new-session' | null>(null)
   const [hideInactiveRemote, setHideInactiveRemote] = useState(true)
   const [standalonePwa, setStandalonePwa] = useState(() =>
@@ -351,6 +386,27 @@ export function MobileHome({
       window.removeEventListener(PWA_APP_INSTALLED_EVENT, onInstalled)
     }
   }, [])
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const onOnline = (): void => setBrowserOffline(false)
+    const onOffline = (): void => setBrowserOffline(true)
+    const onRevalidation = (ev: Event): void => {
+      const detail = (ev as CustomEvent<{ status?: string }>).detail
+      setRevalidationUnreachable(detail?.status === 'unreachable')
+    }
+    window.addEventListener('online', onOnline)
+    window.addEventListener('offline', onOffline)
+    window.addEventListener('dsh-pwa:revalidation-status', onRevalidation)
+    return () => {
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('offline', onOffline)
+      window.removeEventListener('dsh-pwa:revalidation-status', onRevalidation)
+    }
+  }, [])
+  useEffect(() => {
+    if (connectionState === 'connected') setRevalidationUnreachable(false)
+  }, [connectionState])
+
   useEffect(() => {
     let cancelled = false
     const load = (): void => {
@@ -469,11 +525,11 @@ export function MobileHome({
   const useCached = (!cacheExpired || hasAuthoritativePhase) && !liveCatalogReady && cachedAll.length > 0
 
   useEffect(() => {
-    if (hasAuthoritativePhase || liveCatalogReady || cachedAll.length === 0 || cacheExpired) return
+    if (hasAuthoritativePhase || liveCatalogReady || cacheExpired) return
     const timer = setTimeout(() => setCacheExpired(true), 10000)
     ;(timer as { unref?: () => void }).unref?.()
     return () => clearTimeout(timer)
-  }, [hasAuthoritativePhase, liveCatalogReady, cachedAll.length, cacheExpired])
+  }, [hasAuthoritativePhase, liveCatalogReady, cacheExpired])
 
   const lastCacheDigestRef = useRef<string>('')
   useEffect(() => {
@@ -675,8 +731,29 @@ export function MobileHome({
     setTimeout(() => observer.disconnect(), 1000)
   }
 
+  const connectionBanner = resolveMobileConnectionBanner({
+    connectionState,
+    browserOffline,
+    revalidationUnreachable,
+    liveCatalogReady: liveCatalogReady || cacheExpired,
+  })
+  const waitingForConnection = phone && connectionBanner !== null
+  const [showConnection, setShowConnection] = useState(false)
+  useEffect(() => {
+    if (!waitingForConnection) {
+      setShowConnection(false)
+      return
+    }
+    // A reconnect cycles through several phases. Keep one grace period.
+    const timer = setTimeout(() => setShowConnection(true), 3000)
+    return () => clearTimeout(timer)
+  }, [waitingForConnection])
+
   if (!phone) return null
 
+  // Only the initial launch observes this flag. A cached catalog uses the
+  // same interactive rows as a live one, including the workspace filter.
+  const waitingForRows = !liveCatalogReady && !cacheExpired && !(useCached && displayRows.length > 0)
   const title = selected === 'all'
     ? t('allWorkspaces')
     : (selectedWorkspace?.title ?? readSavedWorkspaceTitle() ?? t('allWorkspaces'))
@@ -726,6 +803,15 @@ export function MobileHome({
     }
   }
 
+  const bannerState = showConnection ? connectionBanner : null
+  const bannerText = bannerState === 'offline'
+    ? t('connOffline')
+    : bannerState === 'disconnected'
+      ? t('connReconnecting')
+      : bannerState === 'connecting'
+        ? t('connConnecting')
+        : null
+
   return (
     <>
       {view === 'session' && (
@@ -738,7 +824,18 @@ export function MobileHome({
           <IconChevronLeftOutlineRegular size={20} />
         </button>
       )}
-    <div data-mobile-nav="home" data-view={view} aria-hidden={view === 'session'}>
+      {view === 'session' && bannerState !== null && bannerText !== null && (
+        <div data-mobile-nav="session-conn-banner" data-state={bannerState} role="status" aria-live="polite">
+          <span data-mobile-nav="conn-banner-dot" aria-hidden="true" />
+          <span data-mobile-nav="conn-banner-text">{bannerText}</span>
+          {(bannerState === 'disconnected' || bannerState === 'offline') && (
+            <button type="button" data-mobile-nav="conn-banner-retry" onClick={() => reconnectHost?.()}>
+              {t('connRetry')}
+            </button>
+          )}
+        </div>
+      )}
+    <div data-mobile-nav="home" data-view={view} aria-hidden={view === 'session'} aria-busy={waitingForRows}>
       <div data-mobile-nav="home-top">
         {siteIcon.builtinBadge ? (
           <svg
@@ -781,6 +878,18 @@ export function MobileHome({
         </button>
       </div>
 
+      {view === 'home' && bannerState !== null && bannerText !== null && (
+        <div data-mobile-nav="conn-banner" data-state={bannerState} role="status" aria-live="polite">
+          <span data-mobile-nav="conn-banner-dot" aria-hidden="true" />
+          <span data-mobile-nav="conn-banner-text">{bannerText}</span>
+          {(bannerState === 'disconnected' || bannerState === 'offline') && (
+            <button type="button" data-mobile-nav="conn-banner-retry" onClick={() => reconnectHost?.()}>
+              {t('connRetry')}
+            </button>
+          )}
+        </div>
+      )}
+
       <MobileHomeChips
         t={t}
         sessionId={current}
@@ -789,7 +898,7 @@ export function MobileHome({
         onCustomize={() => setSheet('chips')}
       />
 
-      <ul data-mobile-nav="home-list">
+      <ul data-mobile-nav="home-list" aria-label={waitingForRows ? t('loadingSessions') : undefined}>
         {displayRows.map((row) => {
           const initial = row.displayTitle.trim().charAt(0).toUpperCase()
           return (
@@ -824,7 +933,9 @@ export function MobileHome({
             </SwipeRow>
           )
         })}
-        {displayRows.length === 0 && <li data-mobile-nav="home-empty">{t('noSessions')}</li>}
+        {displayRows.length === 0 && !waitingForRows && (
+          <li data-mobile-nav="home-empty">{t('noSessions')}</li>
+        )}
       </ul>
 
       <button

@@ -1,3 +1,5 @@
+import { CONVERSATION_HEADER } from '../compat/conversation-header.ts'
+
 // layout — split from src/client/mobile.css.ts (2026-08-16), order preserved.
 // Do not reorder: styles/index.ts concatenates in this exact order.
 
@@ -10,11 +12,8 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
      - touch-action: manipulation kills double-tap-to-zoom (and the 300ms
        tap delay) while keeping pan and pinch zoom; the client also
        suppresses legacy-iOS gesturestart as a fallback.
-     - With the client's viewport-fit=cover, env(safe-area-inset-top) is the
-       status bar / notch height; the rules below push the app content below
-       it so the status bar never covers anything. Off notched phones (or in
-       a normal browser tab where the layout viewport already sits below the
-       status bar) the inset is 0 and nothing shifts. */
+     - The frame clears any top safe area the browser reports. With the
+       standard viewport already below the status bar the inset is 0. */
   html,
   body {
     touch-action: manipulation !important;
@@ -237,18 +236,16 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
   /* --- Session header on mobile ---
      Layout goal: [toggle] [session title] [mode badge] in a row, with the
      Session log capsule removed from the header (relocated to the drawer
-     footer). Stable structural hooks only:
-       [data-phase] header                     the session header element
-       header > :first-child                   titleRow (titleCluster + utilities)
-       header > :first-child > :last-child     headerUtilities (Session log seat) */
-  [data-phase] header {
+     footer). The question composer also has a header and _headerActions
+     under the same data-phase. Scope the reflow to the navigation slot. */
+  ${CONVERSATION_HEADER} {
     padding-right: 12px !important;
   }
   /* Give the title row a lane clear of the absolutely-placed toggle, then
      balance the header: with header padding-right 12px, a 20px left
      padding puts the title's geometric center exactly on the viewport
      center (measured 195/195 at 390px). */
-  [data-phase] header > :first-child {
+  ${CONVERSATION_HEADER} > :first-child {
     padding-left: 20px !important;
   }
   /* The directory toggle sits at the far left of the header (the header
@@ -271,7 +268,7 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
     top: auto !important;
     z-index: auto !important;
   }
-  [data-phase] header [class$="_headerActions"] {
+  ${CONVERSATION_HEADER} [class$="_headerActions"] {
     flex: 0 1 auto !important;
     min-width: 0 !important;
     margin-left: auto !important;
@@ -280,7 +277,7 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
   /* The session title/crumb must yield space on mobile so the mode label and
      subagent cluster are not squeezed to a single letter. Cap it at ~24vw and
      let it truncate with ellipsis. */
-  [data-phase] header [class$="_crumbs"] {
+  ${CONVERSATION_HEADER} [class$="_crumbs"] {
     flex: 0 1 auto !important;
     min-width: 0 !important;
     max-width: 24vw !important;
@@ -290,7 +287,7 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
      block container, keep its icon absolutely positioned on the left, and let
      it size naturally up to 42vw so the mode name stays readable while the
      subagent/Files cluster still fits on a phone. */
-  [data-phase] header [class$="_label"]:has(> svg) {
+  ${CONVERSATION_HEADER} [class$="_label"]:has(> svg) {
     order: 1 !important;
     flex: 0 1 auto !important;
     min-width: 0 !important;
@@ -304,7 +301,7 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
     text-overflow: ellipsis !important;
     white-space: nowrap !important;
   }
-  [data-phase] header [class$="_label"]:has(> svg) > svg {
+  ${CONVERSATION_HEADER} [class$="_label"]:has(> svg) > svg {
     position: absolute !important;
     left: 0 !important;
     top: 50% !important;
@@ -312,7 +309,7 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
   }
   /* Subagent/jobs helpers: keep their triggers on one line and never let the
      row grow artificial empty space. */
-  [data-phase] header [class$="_root"]:has(> button[class$="_trigger"]) {
+  ${CONVERSATION_HEADER} [class$="_root"]:has(> button[class$="_trigger"]) {
     order: 2 !important;
     flex: 0 0 auto !important;
     min-width: max-content !important;
@@ -323,17 +320,17 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
        fully on screen and never clips the tree's status dots. */
     position: static !important;
   }
-  [data-phase] header [class$="_root"]:has(> button[class$="_trigger"]) > button,
-  [data-phase] header [class$="_root"]:has(> button[class$="_trigger"]) > button * {
+  ${CONVERSATION_HEADER} [class$="_root"]:has(> button[class$="_trigger"]) > button,
+  ${CONVERSATION_HEADER} [class$="_root"]:has(> button[class$="_trigger"]) > button * {
     white-space: nowrap !important;
   }
-  [data-phase] header [data-mobile-nav="files"] {
+  ${CONVERSATION_HEADER} [data-mobile-nav="files"] {
     order: 3 !important;
     flex: 0 0 auto !important;
   }
   /* Session log download: gone from the header row on mobile (the utilities
      seat holds only the session-log-export capsule). */
-  [data-phase] header > :first-child > :last-child {
+  ${CONVERSATION_HEADER} > :first-child > :last-child {
     display: none !important;
   }
 
@@ -347,7 +344,7 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
      clamp the width, instead of right-aligning to a trigger near the right
      edge (which pushed the panel left off-screen and clipped the status dots).
      Also cap the height so the panel does not run into the composer/task bar. */
-  [data-phase] header [class$="_menu"] {
+  ${CONVERSATION_HEADER} [class$="_menu"] {
     left: 8px !important;
     right: auto !important;
     width: min(336px, calc(100vw - 16px)) !important;
@@ -495,21 +492,28 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
     justify-content: center !important;
     background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, .06)) !important;
   }
-  /* Appearance mode cards: the official cube row renders three tall
-     vertical cards (~268px) that eat half the sheet. Turn them into a
-     compact horizontal trio (icon + label inline, equal widths).
-     Relies on the official cube-row class name of this version. */
-  [aria-modal="true"] [class$="_cubeRow"] {
+  /* The host grid collapses to one column below 360px of card space.
+     Keep three equal buttons and stack just the icons on narrow phones. */
+  [data-shortcut-modal="settings"] [class$="_cubeRow"] {
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
     gap: 6px !important;
   }
-  [aria-modal="true"] [class$="_cubeRow"] > * {
+  [data-shortcut-modal="settings"] [class$="_cubeRow"] > * {
     flex: 1 1 0 !important;
     flex-direction: row !important;
     align-items: center !important;
     justify-content: center !important;
-    gap: 6px !important;
-    padding: 10px 8px !important;
+    gap: 4px !important;
+    padding: 10px 3px !important;
     min-height: 0 !important;
+  }
+  @media (max-width: 374px) {
+    [data-shortcut-modal="settings"] [class$="_cubeRow"] > * {
+      flex-direction: column !important;
+    }
+    [data-shortcut-modal="settings"] [class$="_navIcon"]:has(+ [class$="_navLabel"]) {
+      display: none !important;
+    }
   }
   /* Content: the options scroll area gets bottom breathing room so the last
      row never sits flush against the sheet's rounded corner. */

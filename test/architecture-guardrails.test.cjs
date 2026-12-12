@@ -248,8 +248,7 @@ function* cssRules(css) {
   let chunk = ''
   let quote = null
   let inComment = false
-  let braceDepth = 0
-  let keyframesDepth = -1
+  const blocks = []
   for (let i = 0; i < css.length; i++) {
     const ch = css[i]
     const next = css[i + 1]
@@ -267,20 +266,20 @@ function* cssRules(css) {
     if (ch === '/' && next === '*') { inComment = true; chunk += ch; continue }
     if (ch === '"' || ch === "'") { quote = ch; chunk += ch; continue }
     if (ch === '{') {
-      const clean = chunk.replace(/\/\*[\s\S]*?\*\//g, '').trimStart()
-      const isAtRule = clean.startsWith('@')
-      const isKeyframes = /^@(?:-[a-z]+-)?keyframes\b/i.test(clean)
-      if (keyframesDepth === -1) {
-        if (isKeyframes) keyframesDepth = braceDepth
-        yield { head: chunk, isAtRule }
-      }
-      braceDepth += 1
+      const head = chunk.replace(/\/\*[\s\S]*?\*\//g, '').trim()
+      blocks.push({ head, start: i + 1 })
       chunk = ''
       continue
     }
     if (ch === '}') {
-      braceDepth = Math.max(0, braceDepth - 1)
-      if (keyframesDepth !== -1 && braceDepth <= keyframesDepth) keyframesDepth = -1
+      const block = blocks.pop()
+      if (block && !block.head.startsWith('@') && !blocks.some(b => /^@(?:-[a-z]+-)?keyframes\b/i.test(b.head))) {
+        yield {
+          head: block.head,
+          body: css.slice(block.start, i).replace(/\/\*[\s\S]*?\*\//g, ''),
+          parents: blocks.map(b => b.head),
+        }
+      }
       chunk = ''
       continue
     }
@@ -364,9 +363,7 @@ test('③ no unjustified deep child-combinator chains or nested :has() depth gue
     const matched = new Set()
     matchedBySheet.set(where, matched)
     for (const rule of cssRules(css)) {
-      if (rule.isAtRule) continue
-      const stripped = rule.head.replace(/\/\*[\s\S]*?\*\//g, '')
-      for (const selector of splitSelectorList(stripped)) {
+      for (const selector of splitSelectorList(rule.head)) {
         const sel = selector.trim().replace(/\s+/g, ' ')
         if (!sel || !isDeepChainOrHas(sel)) continue
         if (approved.has(sel)) {
@@ -407,6 +404,114 @@ test('③ no unjustified deep child-combinator chains or nested :has() depth gue
     [],
     `test/css-depth-allowlist.json 存在已失效的豁免条目（目标选择器或样式表已不在 lib/client.js 中）。请从 test/css-depth-allowlist.json 删除这些过时条目：${stale[0] ?? ''}`,
   )
+})
+
+// A phase can contain both the navigation bar and a question card. Catch
+// copies of the slot selector too, so CSS and imperative lookups move together.
+function rawConversationHeaders(file, text) {
+  if (file === 'src/client/compat/conversation-header.ts' || !/\bheader\b/.test(text)) return []
+  const hits = []
+  const inspect = (literal, line) => {
+    const clean = literal.replace(/\/\*[\s\S]*?\*\//g, (comment) => comment.replace(/[^\n]/g, ' '))
+    const candidates = [
+      /\[data-(?:phase|mobile-view)\b[^\]]*\]\s*(?:>\s*)?header\b/,
+      /\[data-mobile-nav=["']frame["']\](?::not\([^)]*\))?\s+header\b/,
+      /\[data-slot=["']conversation\.header["']\]\s+header\b/,
+      /^header\s+\[role=["']tablist["']\]/,
+    ]
+    for (const pattern of candidates) {
+      const match = pattern.exec(clean)
+      if (!match) continue
+      const at = line + clean.slice(0, match.index).split('\n').length - 1
+      hits.push(`${file}:${at} ${match[0]}`)
+    }
+  }
+  if (file.endsWith('.css')) {
+    inspect(text, 1)
+  } else {
+    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    const visit = (node) => {
+      if (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node)) inspect(node.text, lineOf(sf, node))
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return hits
+}
+
+test('③ conversation header selectors share one host slot boundary', () => {
+  // e4fef7ad: both the overlay and the home hide rule could reach the question card.
+  assert.equal(rawConversationHeaders('overlay.ts', "const HEADER = '[data-phase] header'").length, 1)
+  assert.equal(rawConversationHeaders('home.css', '[data-mobile-nav="frame"] header[class*="_header"] { display:none }').length, 1)
+  const files = [...srcFiles.filter((f) => f.startsWith('src/client/')), 'pwa/app.css']
+  const hits = files.flatMap((file) => rawConversationHeaders(file, read(file)))
+  assert.deepEqual(hits, [], '会话顶栏必须引用 src/client/compat/conversation-header.ts 的 CONVERSATION_HEADER，裸 header 会误选提问抽屉。')
+})
+
+// Examine every rule, including later overrides. A correct header::after
+// does not cancel a second strip painted on the scroll body or app shell.
+const FADE_OWNER = '[data-mobile-view="session"] [data-phase="active"] [data-slot="conversation.header"] header:not([class$="_headerBlank"])::after'
+
+function checkMessageEdges(css, source) {
+  const errors = []
+  let owners = 0
+  for (const { head, body, parents } of cssRules(css)) {
+    const gradient = /\b[\w-]+-gradient\s*\(/i.test(body)
+    const mask = /(?:^|;)\s*(?:-webkit-)?mask(?:-image)?\s*:(?!\s*none\s*(?:[;!]|$))/i.test(body)
+    for (const raw of splitSelectorList(head)) {
+      const sel = raw.trim().replace(/\s+/g, ' ').replaceAll("'", '"')
+      const where = `${source}: ${sel}`
+      if (sel === FADE_OWNER) {
+        owners++
+        if (!gradient || !parents.some(p => /^@media\s*\(\s*max-width\s*:\s*767px\s*\)$/i.test(p))) {
+          errors.push(`${where} 必须在手机断点内绘制渐隐`)
+        }
+        continue
+      }
+      // Check the surface being painted, not a spinner/icon inside it.
+      const target = sel.split(/[\s>+~]/).at(-1)
+      if (mask && target.includes('_scrollBody')) {
+        errors.push(`${where} 禁止给消息滚动区加 mask，iOS 会把消息画到顶栏上`)
+        continue
+      }
+      const edge = /^(?:html|body|:root|header)\b|_(?:scrollBody|composerSeat|header(?:Blank)?)\b/.test(target)
+        || /\[data-(?:question-key|phase)\b|\[data-slot="conversation\.header"\]/.test(target)
+        || /\[data-mobile-nav="(?:frame|home|home-top|status-bar-cap)"\]/.test(target)
+      const paintedStrip = /::?(?:before|after)$/.test(target) && /(?:^|;)\s*background(?:-image)?\s*:/.test(body)
+      if (edge && (gradient || paintedStrip)) {
+        errors.push(`${where} 多余的消息渐隐可能覆盖首页、空白页头或提问卡片`)
+      }
+    }
+  }
+  return { errors, owners }
+}
+
+test('③ message fade has one phone-only owner in the active conversation, never the scroller or shell', () => {
+  const { MOBILE_CSS } = require('../src/client/styles/index.ts')
+  const mobile = checkMessageEdges(MOBILE_CSS, 'src/client/styles')
+  const shell = checkMessageEdges(read('pwa/app.css'), 'pwa/app.css')
+  const fix = '请只在 src/client/styles/header.css.ts 的前台会话顶栏 ::after 绘制消息渐隐，底部沿用宿主 composerSeat。'
+  assert.deepEqual([...mobile.errors, ...shell.errors], [], fix)
+  assert.equal(mobile.owners, 1, fix)
+  assert.equal(shell.owners, 0, fix)
+
+  // A shallow CI checkout cannot read past revisions. Replay the offending
+  // selectors alongside a valid fade, just as a second stylesheet would.
+  const valid = `@media (max-width: 767px) { ${FADE_OWNER} { background: linear-gradient(white, transparent); } }`
+  const wrong = [
+    // e9846649 (pre-4386ac74)
+    '[class$="_scrollBody"] { -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 20px, #000 calc(100% - 26px), transparent 100%); }',
+    // 2bf22392, a4a600f9, e4fef7ad
+    ...['[data-phase] header::after', '[data-mobile-nav="home"][data-view="session"]::after', '[data-phase="active"] header:not([class$="_headerBlank"])::after']
+      .map(selector => `${selector} { background: linear-gradient(to bottom, var(--dsw-alias-bg-base), transparent); }`),
+  ]
+  for (const rule of wrong) {
+    const replay = checkMessageEdges(valid + rule, 'historical')
+    assert.equal(replay.owners, 1)
+    assert.equal(replay.errors.length, 1, `漏检历史渐隐规则 ${rule}`)
+  }
+  const icon = '[data-slot="conversation.header"] header button::after { mask: radial-gradient(black, transparent) }'
+  assert.deepEqual(checkMessageEdges(icon, 'icon').errors, [])
 })
 
 // ---------------------------------------------------------------------------
@@ -1375,6 +1480,43 @@ function scanPwaColdStartInvariants({ swText, lanGateText, injectText, iconFiles
   return offenders
 }
 
+// The inline script may prefetch session/list and clear credentials on
+// revocation. Only MobileHome can filter and present the resulting catalog.
+function scanLaunchLists(inject, home) {
+  const offenders = []
+  for (const [file, text] of [['pwa/inject.js', inject], ['src/client/MobileHome.tsx', home]]) {
+    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    function visit(node) {
+      if (file === 'pwa/inject.js' && ts.isStringLiteralLike(node)) {
+        const call = node.parent
+        const readsCatalog = node.text === 'dsh-mobile-nav.session-list' &&
+          ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression) &&
+          call.expression.name.text === 'getItem'
+        if (readsCatalog || node.text === 'workspace/follow') {
+          offenders.push(file + ':' + lineOf(sf, node) + ' 启动脚本只预取 session/list，工作区订阅与缓存列表交给 MobileHome。')
+        }
+      }
+      // A selector in inject.js still needs to recognize older clients.
+      if (ts.isJsxAttribute(node) && node.name.getText(sf) === 'data-mobile-nav' &&
+          node.initializer && ts.isStringLiteral(node.initializer) && node.initializer.text === 'home-loading') {
+        offenders.push(file + ':' + lineOf(sf, node) + ' 等待目录时保持 aria-busy，让统一启动页覆盖首页，移除占位行。')
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(sf)
+  }
+  return offenders
+}
+
+test('⑪ only the mobile home owns the launch list, with no placeholder rows', () => {
+  const preview = "localStorage.getItem('dsh-mobile-nav.session-list'); socket.send({ endpoint: 'workspace/follow' })"
+  const skeleton = '<li data-mobile-nav="home-loading">{[0, 1, 2, 3, 4].map(i => <span key={i} />)}</li>'
+  assert.ok(scanLaunchLists(preview, '').some((message) => message.includes('pwa/inject.js')))
+  assert.ok(scanLaunchLists('', skeleton).some((message) => message.includes('MobileHome.tsx')))
+  const offenders = scanLaunchLists(read('pwa/inject.js'), read('src/client/MobileHome.tsx'))
+  assert.deepEqual(offenders, [], offenders.join('\n'))
+})
+
 test('⑪ PWA cold-start invariants (all pwa/icons precached, NAV_CACHE base/accept hygiene, boot splash gating)', () => {
   const realSw = read('pwa/sw.js')
   const realLanGate = read('lib/lan-gate-server.cjs')
@@ -1563,5 +1705,152 @@ test('⑫ CLI OAuth cancel isolation, edge-probe safety parity, setup flag forwa
     offenders,
     [],
     `CLI OAuth/UX 护栏失败（命中：${offenders[0] ?? ''}）。`,
+  )
+})
+
+// ---------------------------------------------------------------------------
+// ⑬ PWA 界面去术语、Peer/Host 通道 UI 隔离、内置证书泛域只读锁定、
+//    DeviceDetail 6 栏网格与内置 PWA 能力可选装配边界（/correct 门禁）。
+// ---------------------------------------------------------------------------
+function scanPwaTunnelAndRoleDecouplingInvariants({
+  clientLocalesText,
+  wizardText,
+  settingsText,
+  adminLocalesText,
+  adminGatewayText,
+  adminRoutesText,
+  networksRoutesText,
+  deviceDetailText,
+  gatewayMainText,
+  gatewayServerText,
+}) {
+  const offenders = []
+
+  // (a) No internal TLS/SAN jargon or retired status badges in user-facing UI/copy
+  const jargonRe = /pwa-gateway-tls-badge|网关终结|Gateway-terminated|multi-SAN|多\s*SAN/
+  for (const [label, text] of [
+    ['src/client/locales.ts', clientLocalesText],
+    ['src/client/wizard/GatewayWizard.tsx', wizardText],
+    ['src/client/settings/SettingsSection.tsx', settingsText],
+    ['gateway-server/src/web/i18n/locales.ts', adminLocalesText],
+  ]) {
+    const m = jargonRe.exec(text)
+    if (m) {
+      offenders.push(`${label} 不得向普通用户暴露内部技术术语或已退场徽标（命中 "${m[0]}"），请改用直白文案`)
+    }
+  }
+
+  // (b) Peer/Host UI decoupling: Peer mode must not surface Host phone ingress setup or pairing sections
+  if (wizardText.includes('configurePhoneAccess') || wizardText.includes('pwaLocalClosed')) {
+    offenders.push('src/client/wizard/GatewayWizard.tsx 不得在 peer 角色下暴露 Host 本地手机接入配置（configurePhoneAccess / pwaLocalClosed）')
+  }
+  const hasGatewayTitleGate = /\{!peerRole\s*&&\s*\([\s\S]{0,160}settings\.gatewayTitle/.test(settingsText)
+  const hasPairingTitleGate = /\{!peerRole\s*&&\s*\([\s\S]{0,160}settings\.pairingTitle/.test(settingsText)
+  if (!hasGatewayTitleGate || !hasPairingTitleGate) {
+    offenders.push('src/client/settings/SettingsSection.tsx 必须用 !peerRole 隔离本地网关监听（settings.gatewayTitle）与设备配对（settings.pairingTitle）区块')
+  }
+  const stalePeerHostRe = /本机原有的手机扫码访问不受影响|同时保留手机扫码访问本机|下方保留手机 \/ 浏览器接入的配置|手机扫码访问不受影响|keeping phone QR access|phone QR access keeps working|phone \/ browser access settings stay below/
+  const staleLocaleMatch = stalePeerHostRe.exec(clientLocalesText)
+  if (staleLocaleMatch) {
+    offenders.push(`src/client/locales.ts 不得再出现已废弃的 Peer+Host 混杂文案（命中 "${staleLocaleMatch[0]}"），Peer 模式下手机访问直接走所连网关`)
+  }
+
+  // (c) Native TLS base-domain single-source-of-truth lock
+  if (!adminRoutesText.includes('PWA_BASE_DOMAIN_TLS_LOCKED')) {
+    offenders.push('gateway-server/src/http/routes-admin.ts 必须在内置证书启用时拒绝手动修改 pwaBaseDomain（PWA_BASE_DOMAIN_TLS_LOCKED）')
+  }
+  const domainInputSliceIdx = adminGatewayText.indexOf('id="admin-pwa-base-domain"')
+  const domainInputSlice = domainInputSliceIdx === -1 ? '' : adminGatewayText.slice(domainInputSliceIdx, domainInputSliceIdx + 350)
+  if (!domainInputSlice.includes('disabled={isNativeTls}')) {
+    offenders.push('gateway-server/src/web/components/AdminGatewaySettings.tsx #admin-pwa-base-domain 必须在 isNativeTls 时置灰禁用（disabled={isNativeTls}）')
+  }
+
+  // (d) DeviceDetail 6-field meta-grid + standalone PwaMobileCard + opt-in builtInPwaTunnel seam
+  const metaGridMatch = /<dl className="meta-grid">([\s\S]*?)<\/dl>/.exec(deviceDetailText)
+  const metaItemCount = metaGridMatch ? (metaGridMatch[1].match(/className="meta-item"/g) ?? []).length : 0
+  if (metaItemCount !== 6) {
+    offenders.push(`gateway-server/src/web/components/DeviceDetail.tsx .meta-grid 必须保持 6 个字段（当前 ${metaItemCount}），手机访问卡片请保持独立渲染在 </dl> 下方`)
+  }
+  const metaCloseIdx = deviceDetailText.indexOf('</dl>')
+  const pwaCardIdx = deviceDetailText.indexOf('<PwaMobileCard')
+  if (metaCloseIdx === -1 || pwaCardIdx === -1 || pwaCardIdx < metaCloseIdx) {
+    offenders.push('gateway-server/src/web/components/DeviceDetail.tsx 必须在 </dl> 下方独立挂载 <PwaMobileCard>')
+  }
+
+  if (!gatewayMainText.includes('builtInPwaTunnel')) {
+    offenders.push('gateway-server/src/main.ts StartGatewayOptions 必须提供 builtInPwaTunnel 可选开关以支持下游按需关闭内置 PWA 隧道')
+  }
+  if (!/hasPwaTunnel\s*\?\s*buildPwaTunnelRoutes\(\)\s*:\s*\[\]/.test(gatewayServerText)) {
+    offenders.push('gateway-server/src/server.ts 必须按 options.pwaTunnel !== undefined 条件挂载 buildPwaTunnelRoutes()')
+  }
+  if (!/ctx\.pwaTunnel\s*!==\s*undefined\s*\?\s*await computePwaTunnelState/.test(adminRoutesText)) {
+    offenders.push('gateway-server/src/http/routes-admin.ts /admin/runtime 仅可在 ctx.pwaTunnel !== undefined 时计算并返回 pwaTunnel')
+  }
+  if (!/if\s*\('pwaSubdomain'\s+in\s+body\)\s*\{\s*if\s*\(ctx\.pwaTunnel\s*===\s*undefined\)/.test(networksRoutesText)) {
+    offenders.push('gateway-server/src/http/routes-networks.ts PATCH members 必须在 ctx.pwaTunnel === undefined 时拒绝修改 pwaSubdomain')
+  }
+
+  return offenders
+}
+
+test('⑬ self-hosted PWA UI hygiene, Peer/Host UI decoupling, native TLS base-domain lock, and opt-in sync isolation seam', () => {
+  const realInputs = {
+    clientLocalesText: read('src/client/locales.ts'),
+    wizardText: read('src/client/wizard/GatewayWizard.tsx'),
+    settingsText: read('src/client/settings/SettingsSection.tsx'),
+    adminLocalesText: read('gateway-server/src/web/i18n/locales.ts'),
+    adminGatewayText: read('gateway-server/src/web/components/AdminGatewaySettings.tsx'),
+    adminRoutesText: read('gateway-server/src/http/routes-admin.ts'),
+    networksRoutesText: read('gateway-server/src/http/routes-networks.ts'),
+    deviceDetailText: read('gateway-server/src/web/components/DeviceDetail.tsx'),
+    gatewayMainText: read('gateway-server/src/main.ts'),
+    gatewayServerText: read('gateway-server/src/server.ts'),
+  }
+
+  // Negative proof (a): internal TLS badge or jargon reintroduced into UI copy
+  const badJargon = scanPwaTunnelAndRoleDecouplingInvariants({
+    ...realInputs,
+    clientLocalesText: `${realInputs.clientLocalesText}\nconst bad = '网关终结 TLS'`,
+    wizardText: `${realInputs.wizardText}\nconst badge = 'pwa-gateway-tls-badge'`,
+  })
+  assert.ok(badJargon.some((m) => m.includes('src/client/locales.ts')), `missed jargon regression: ${JSON.stringify(badJargon)}`)
+  assert.ok(badJargon.some((m) => m.includes('GatewayWizard.tsx')), `missed retired badge regression: ${JSON.stringify(badJargon)}`)
+
+  // Negative proof (b): Peer mode re-exposes Host phone ingress button, drops !peerRole guard, or reintroduces stale Peer+Host locale copy
+  const badDecouple = scanPwaTunnelAndRoleDecouplingInvariants({
+    ...realInputs,
+    wizardText: `${realInputs.wizardText}\nt('wizard.peer.configurePhoneAccess')`,
+    settingsText: realInputs.settingsText.replace('{!peerRole && (\n                <>\n                  <h3 className="zr-settings-card-title">{t(\'settings.gatewayTitle\')}', '{true && (\n                <>\n                  <h3 className="zr-settings-card-title">{t(\'settings.gatewayTitle\')}'),
+    clientLocalesText: `${realInputs.clientLocalesText}\n'wizard.role.peerPickNote': '本机原有的手机扫码访问不受影响',`,
+  })
+  assert.ok(badDecouple.some((m) => m.includes('configurePhoneAccess')), `missed wizard peer/host decoupling guard: ${JSON.stringify(badDecouple)}`)
+  assert.ok(badDecouple.some((m) => m.includes('SettingsSection.tsx')), `missed settings !peerRole guard: ${JSON.stringify(badDecouple)}`)
+  assert.ok(badDecouple.some((m) => m.includes('src/client/locales.ts') && m.includes('Peer+Host')), `missed stale Peer+Host locale guard: ${JSON.stringify(badDecouple)}`)
+
+  // Negative proof (c): native TLS lock dropped on backend or UI input enabled
+  const badTlsLock = scanPwaTunnelAndRoleDecouplingInvariants({
+    ...realInputs,
+    adminRoutesText: realInputs.adminRoutesText.replaceAll('PWA_BASE_DOMAIN_TLS_LOCKED', 'OTHER_CODE'),
+    adminGatewayText: realInputs.adminGatewayText.replace('disabled={isNativeTls}', 'disabled={false}'),
+  })
+  assert.ok(badTlsLock.some((m) => m.includes('PWA_BASE_DOMAIN_TLS_LOCKED')), `missed native TLS backend lock: ${JSON.stringify(badTlsLock)}`)
+  assert.ok(badTlsLock.some((m) => m.includes('disabled={isNativeTls}')), `missed native TLS input lock: ${JSON.stringify(badTlsLock)}`)
+
+  // Negative proof (d): 7th meta-item stuffed into .meta-grid or builtInPwaTunnel route guard dropped
+  const badLayoutAndSeam = scanPwaTunnelAndRoleDecouplingInvariants({
+    ...realInputs,
+    deviceDetailText: realInputs.deviceDetailText.replace('</dl>', '<div className="meta-item"><dt>Extra</dt></div></dl>'),
+    gatewayServerText: realInputs.gatewayServerText.replace('hasPwaTunnel ? buildPwaTunnelRoutes() : []', 'buildPwaTunnelRoutes()'),
+    networksRoutesText: realInputs.networksRoutesText.replace('if (ctx.pwaTunnel === undefined)', 'if (false && ctx.pwaTunnel === undefined)'),
+  })
+  assert.ok(badLayoutAndSeam.some((m) => m.includes('.meta-grid')), `missed 6-field .meta-grid invariant: ${JSON.stringify(badLayoutAndSeam)}`)
+  assert.ok(badLayoutAndSeam.some((m) => m.includes('server.ts')), `missed conditional buildPwaTunnelRoutes invariant: ${JSON.stringify(badLayoutAndSeam)}`)
+  assert.ok(badLayoutAndSeam.some((m) => m.includes('routes-networks.ts')), `missed pwaSubdomain opt-out invariant: ${JSON.stringify(badLayoutAndSeam)}`)
+
+  const offenders = scanPwaTunnelAndRoleDecouplingInvariants(realInputs)
+  assert.deepEqual(
+    offenders,
+    [],
+    `PWA 隧道隔离与界面护栏失败（命中：${offenders[0] ?? ''}）。`,
   )
 })

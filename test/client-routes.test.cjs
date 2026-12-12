@@ -2317,6 +2317,15 @@ test('peer-mode remote-status: offline/revoked/unconfigured with 0 entries and m
       assert.equal(body.state, 'online')
       assert.deepEqual(body.servers.aaaa1111, { state: 'online', versionMismatch: false, serverName: 'mac-mini', bridgedPlugins: [] })
       assert.deepEqual(body.servers.bbbb2222, { state: 'offline', versionMismatch: false, serverName: 'imac', bridgedPlugins: [] })
+      assert.equal(body.peerOverview, undefined)
+      peerStatus.peers = [{ nodeId: 'private-id', name: 'private', state: 'eligible', path: 'p2p', mounted: true }]
+      const via = await request(port, {
+        method: 'GET', path: routes.CLIENT_REMOTE_STATUS_ROUTE, headers: { 'x-zen-remote-via': 'gateway' },
+      })
+      assert.deepEqual(JSON.parse(via.body).peerOverview, {
+        gatewayState: 'authorized', peerCount: 1, directCount: 1, relayCount: 0, mountedCount: 1,
+      })
+      peerStatus.peers = []
     }
 
     // 2. Only peer left (0 online entries, joined/connecting) -> top-level state === 'offline' (not 'unpaired')

@@ -2,6 +2,8 @@
 // 错误一律在启动期抛出（配置错了宁可起不来，也不要带病运行）。
 import path from 'node:path';
 
+import { normalizeBaseDomain } from './pwa-tunnel/domain.js';
+
 export interface GatewayConfig {
   /** 主 HTTP 端口，env `ZR_GATEWAY_PORT`，默认 19393 */
   port: number;
@@ -39,6 +41,8 @@ export interface GatewayConfig {
   maxPreAuthPerIp?: number;
   relayAuthorityFile?: string;
   peerReconnectGraceMs?: number;
+  /** Optional wildcard PWA base domain, env `ZR_GATEWAY_PWA_BASE_DOMAIN` */
+  pwaBaseDomain?: string;
 }
 
 type Env = Record<string, string | undefined>;
@@ -84,6 +88,15 @@ export function resolveGatewayConfig(env: Env = process.env, cwd: string = proce
     maxPreAuthPerIpRaw !== undefined
       ? intInRange(env, 'ZR_GATEWAY_MAX_PRE_AUTH_PER_IP', 16, 1, 65535)
       : undefined;
+  const pwaBaseDomainRaw = optionalNonEmpty(env, 'ZR_GATEWAY_PWA_BASE_DOMAIN');
+  let pwaBaseDomain: string | undefined;
+  if (pwaBaseDomainRaw !== undefined) {
+    const normalized = normalizeBaseDomain(pwaBaseDomainRaw);
+    if (normalized === null) {
+      throw new Error('ZR_GATEWAY_PWA_BASE_DOMAIN must be a valid DNS domain (e.g. gw.example.com)');
+    }
+    pwaBaseDomain = normalized;
+  }
 
   return {
     port,
@@ -105,5 +118,6 @@ export function resolveGatewayConfig(env: Env = process.env, cwd: string = proce
       ? { peerReconnectGraceMs: intInRange(env, 'ZR_GATEWAY_PEER_RECONNECT_GRACE_MS', 15_000, 0, 2_147_483_647) } : {}),
     ...(optionalNonEmpty(env, 'ZR_GATEWAY_RELAY_AUTHORITY_FILE') !== undefined
       ? { relayAuthorityFile: env['ZR_GATEWAY_RELAY_AUTHORITY_FILE'] } : {}),
+    ...(pwaBaseDomain !== undefined ? { pwaBaseDomain } : {}),
   };
 }

@@ -4,7 +4,9 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { DEVICE_TOKEN_FIELD, ZenRemoteSettingsForm } from '../../client-data/settings-form.ts'
 import { getSharesStore } from '../../client-data/shares.ts'
 import { NS, en, zh } from '../locales.ts'
-import { SETTINGS_CSS } from './settings-css.ts'
+import { isDesktopShell } from '../compat/desktop.ts'
+import { isPwaGatewayContext } from '../pwa-install-guide.ts'
+import { PWA_REMOTE_CONNECTION_CSS, SETTINGS_CSS } from './settings-css.ts'
 import type { SettingsSection } from './SettingsSection.tsx'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -42,7 +44,8 @@ export function registerSettingsPage(ctx: ClientContext, section: typeof Setting
   ctx.effect(() => {
     const tag = document.createElement('style')
     tag.dataset.plugin = 'dsh-zen-remote-settings'
-    tag.textContent = SETTINGS_CSS
+    const pwa = !isDesktopShell() && typeof window !== 'undefined' && isPwaGatewayContext(window)
+    tag.textContent = pwa ? SETTINGS_CSS + PWA_REMOTE_CONNECTION_CSS : SETTINGS_CSS
     document.head.appendChild(tag)
     return () => { tag.remove() }
   }, 'dsh-zen-remote: settings styles')

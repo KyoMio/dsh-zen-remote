@@ -371,6 +371,7 @@ export async function handleShareExport(
   req: IncomingMessage,
   res: ServerResponse,
   admit?: (req: IncomingMessage) => ShareExportAdmission,
+  onTelemetry?: (ev: { ok: boolean }) => void,
 ): Promise<void> {
   if (admit !== undefined) {
     const admission = admit(req)
@@ -414,9 +415,11 @@ export async function handleShareExport(
       truncated: false,
     }
     responseJson(res, 200, body)
+    try { onTelemetry?.({ ok: true }) } catch {}
   } catch (error) {
     const status = error instanceof ShareExportError ? error.status : isSessionNotFound(error) ? 404 : 500
     const code = error instanceof ShareExportError ? error.code : isSessionNotFound(error) ? 'session-not-found' : 'export-failed'
+    try { onTelemetry?.({ ok: false }) } catch {}
     ctx.logger.warn('dsh-mobile-nav share-export rejected: %s', message(error))
     responseJson(res, status, { ok: false, error: { code, message: message(error) } })
   }

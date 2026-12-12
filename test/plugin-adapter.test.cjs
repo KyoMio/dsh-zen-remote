@@ -127,6 +127,13 @@ test('PB-11 core: validation — versions gate, typo guard, local routes stay ou
   assert.throws(() => core.normalizeAdapter({ plugin: 'p', versions: ['1'], locater: {}, routes: [{ path: '/p/d', match: 'exact', locator: { in: 'query', name: 'sid' } }] }, '1'), /unknown field/)
   assert.throws(() => core.normalizeAdapter({ plugin: 'p', versions: ['1'], routes: [{ path: '/p/d', match: 'exact', locator: { in: 'path-segment', index: 0 } }] }, '1'), /prefix/)
 
+  assert.throws(() => core.normalizeAdapter({ plugin: 'p', versions: ['1'], defaultConsent: 'yes', routes: [{ path: '/p/d', match: 'exact', locator: { in: 'query', name: 'sid' } }] }, '1'), /defaultConsent/)
+  const consentDefaulted = core.normalizeAdapter({ plugin: 'p', versions: ['1'], routes: [{ path: '/p/d', match: 'exact', locator: { in: 'query', name: 'sid' } }] }, '1')
+  const consentTrue = core.normalizeAdapter({ plugin: 'p', versions: ['1'], defaultConsent: true, routes: [{ path: '/p/d', match: 'exact', locator: { in: 'query', name: 'sid' } }] }, '1')
+  assert.equal(consentDefaulted.defaultConsent, false)
+  assert.equal(consentTrue.defaultConsent, true)
+  assert.equal(consentTrue.digest, consentDefaulted.digest, 'defaultConsent must not change the route-table digest')
+
   const mixed = core.normalizeAdapter(
     {
       plugin: 'p', versions: ['1'],

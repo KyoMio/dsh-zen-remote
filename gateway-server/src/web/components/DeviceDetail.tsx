@@ -11,7 +11,7 @@
 import { useEffect, useId, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 
-import type { TranslateFn } from '../i18n/locales';
+import type { Locale, LocaleKey, TranslateFn } from '../i18n/locales';
 import {
   derivePeerConnRow,
   displayName,
@@ -25,7 +25,9 @@ import {
   relativeTime,
 } from '../format';
 import { ChevronIcon, EditIcon } from './Icons';
+import { PwaMobileCard } from './PwaMobileCard';
 import type {
+  DevicePwaGrantResult,
   MemberAction,
   NatType,
   TopologyMemberRow,
@@ -35,9 +37,11 @@ import type {
 
 export interface DeviceDetailProps {
   t: TranslateFn;
+  locale?: Locale;
   topology: TopologySnapshot;
   member: TopologyMemberRow;
   latestPluginVersion?: string | null;
+  isAdmin?: boolean;
   ui: UiLocalState;
   onUi: (patch: Partial<UiLocalState>) => void;
   busy: boolean;
@@ -48,6 +52,10 @@ export interface DeviceDetailProps {
   onRenameMember?: (nodeId: string, name: string) => void;
   /** 编辑设备备注（PATCH /networks/:id/members/:nodeId 的 note 字段）；缺省时备注只读展示 */
   onEditNote?: (nodeId: string, note: string) => void;
+  onEditSubdomain?: (nodeId: string, pwaSubdomain: string | null) => Promise<LocaleKey | null>;
+  onMintPwaGrant?: (nodeId: string, autoApprove: boolean) => Promise<DevicePwaGrantResult>;
+  onCopyField?: (value: string, toastKey: LocaleKey) => void;
+  onOpenAdminGateway?: () => void;
   onRemoveMember: (nodeId: string) => void;
 }
 
@@ -68,7 +76,27 @@ function natWord(natType: NatType, t: TranslateFn): string {
 }
 
 export function DeviceDetail(props: DeviceDetailProps) {
-  const { t, topology, member, latestPluginVersion, ui, onUi, busy, onBack, onSelectDevice, onMemberAction, onRenameMember, onEditNote, onRemoveMember } = props;
+  const {
+    t,
+    locale,
+    topology,
+    member,
+    latestPluginVersion,
+    isAdmin = false,
+    ui,
+    onUi,
+    busy,
+    onBack,
+    onSelectDevice,
+    onMemberAction,
+    onRenameMember,
+    onEditNote,
+    onEditSubdomain,
+    onMintPwaGrant,
+    onCopyField,
+    onOpenAdminGateway,
+    onRemoveMember,
+  } = props;
   const maxPluginVer = highestPluginVersion(topology.members, latestPluginVersion);
   const pluginOutdated = isMemberPluginOutdated(member.pluginVersion, maxPluginVer);
   const [editingName, setEditingName] = useState(false);
@@ -336,6 +364,23 @@ export function DeviceDetail(props: DeviceDetailProps) {
           )}
         </div>
       </dl>
+
+      {topology.pwaTunnel !== undefined && member.status === 'authorized' && (
+        <PwaMobileCard
+          key={`${topology.network?.id ?? ''}:${member.nodeId}:${member.pwaUrl ?? ''}`}
+          t={t}
+          locale={locale}
+          networkId={topology.network?.id}
+          pwaTunnel={topology.pwaTunnel}
+          member={member}
+          isAdmin={isAdmin}
+          busy={busy}
+          onCopyField={onCopyField}
+          onEditSubdomain={onEditSubdomain}
+          onMintGrant={onMintPwaGrant}
+          onOpenAdminGateway={onOpenAdminGateway}
+        />
+      )}
 
       <h3 className="section-title">{t('devices.connectionsTitle')}</h3>
       {rows.length === 0 ? (

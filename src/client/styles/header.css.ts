@@ -1,3 +1,5 @@
+import { CONVERSATION_HEADER } from '../compat/conversation-header.ts'
+
 // header — session-page header five-piece reflow (S2, 2026-08-17). Scoped
 // entirely to (max-width: 767px) and appended LAST (after home.css.ts) so
 // its rules win ties against the shared <=1023px block in layout.css.ts —
@@ -57,8 +59,9 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
     --dsh-frame-overlay-top: calc(var(--mnav-sat) + 12px);
   }
 
-  /* Solid top status-bar backing for standalone web apps so WebKit edge
-     sampling sees an opaque page-background strip above the scrolled content. */
+  /* In standalone auto-fit the inset can be zero. WebKit samples a 2px
+     band 4px from the edge, where the transparent shell overlay can cover
+     the sticky bar. Keep that band solid without adding layout padding. */
   [data-mobile-nav="status-bar-cap"] {
     display: block;
     position: fixed;
@@ -69,6 +72,12 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
     background: var(--dsw-alias-bg-base, #ffffff);
     pointer-events: none;
     z-index: 35;
+  }
+
+  @media (display-mode: standalone) {
+    [data-mobile-nav="status-bar-cap"] {
+      min-height: 6px;
+    }
   }
 
   /* The Files action targeted the dsh-web-ui-all (aionui) explorer sheet —
@@ -93,10 +102,12 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      had zero horizontal padding, so the utilities button cluster's right
      edge sat flush against the screen edge (x=390 at 390px width, no
      margin). The 92px grid columns absorb this fine — they're fixed track
-     widths, only the center 1fr column shrinks by 16px. */
-  [data-phase] header {
+     widths, only the center 1fr column shrinks by 16px.
+     AppFrame already insets the conversation's overflow-hidden root.
+     A second inset here shifts the bar over the first messages. */
+  ${CONVERSATION_HEADER} {
     position: sticky;
-    top: var(--mnav-sat);
+    top: 0;
     /* Above the scroller's plain and relative-positioned message content, so
        the ::after fade strip below actually paints over the messages sliding
        under it (positioned z-auto boxes otherwise win by DOM order — the
@@ -108,22 +119,11 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
     border-bottom: none !important;
     background: var(--dsw-alias-bg-base, #ffffff);
   }
-  /* No header bottom line — fade instead (real-device round 2, 2026-08-17).
-     The official header in rc.2 drew its border as a \`::after\` 1px bar; in
-     rc.3 (2026-10-25) the host replaced that pseudo-element with a plain 0.5px
-     border-bottom (cleared above) and added a blank 0px header in the hero
-     phase (\`_headerBlank\`). Declaring \`content: ''\` + \`position: absolute;
-     left: 0; right: 0\` explicitly on \`[data-phase="active"] header:not([class$="_headerBlank"])::after\`
-     keeps the 20px fade strip anchored right below the real session header on
-     both rc.2 and rc.3 without touching the scroll container:
-     - When the session header is display:none on the list page, ::after is
-       not generated at all (unlike _scrollBody::before, which stayed in flow
-       at y=0 whenever the header was hidden or blank and showed up at the top
-       of the window on iOS standalone PWA launch before data-view mutated).
-     - :not([class$="_headerBlank"]) excludes the 0-height blank header.
-     - color-mix instead of the transparent keyword: plain \`transparent\` is
-       rgba(0,0,0,0) — WebKit interpolates it through grey. */
-  [data-phase="active"] header:not([class$="_headerBlank"])::after {
+  /* The conversation can stay active behind Home. Wait for the session
+     view and anchor the fade to the navigation slot. The question card
+     owns a separate header in the same phase. Mixing the base color down
+     to zero alpha avoids a grey fringe in WebKit. */
+  [data-mobile-view="session"] [data-phase="active"] ${CONVERSATION_HEADER}:not([class$="_headerBlank"])::after {
     content: '';
     position: absolute;
     left: 0;
@@ -134,11 +134,6 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
     pointer-events: none;
     background: linear-gradient(to bottom, var(--dsw-alias-bg-base), color-mix(in srgb, var(--dsw-alias-bg-base) 0%, transparent)) !important;
   }
-  [data-mobile-nav="frame"]:not([data-mobile-view="session"]) [data-phase] header::after,
-  body:has([data-mobile-nav="home"]:not([data-view="session"])) [data-phase] header::after {
-    content: none !important;
-    display: none !important;
-  }
   /* grid-row: 1 on every item is load-bearing, not decoration (S2.1 fix for
      the "标题被挤下去" report). The three items are placed with explicit
      grid-column but arrive in DOM order crumbs(2) → headerActions(1) →
@@ -147,7 +142,7 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      implicit SECOND row. Measured at 390px: row1 = crumbs 28px, row2 =
      back button 44px, titleRow = 72px with the title stuck at the top
      instead of centered. Pinning the row makes it one 48px band again. */
-  [data-phase] header [class$="_titleRow"] {
+  ${CONVERSATION_HEADER} [class$="_titleRow"] {
     position: relative;
     /* UX-2 (2026-11-04): the host gives this row container-type: inline-size,
        which implies layout containment — making the row the containing block
@@ -166,7 +161,7 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
   }
   /* Flatten the official cluster so its two children (crumbs, headerActions)
      become direct grid items of titleRow instead of a nested flex box. */
-  [data-phase] header [class$="_titleCluster"] {
+  ${CONVERSATION_HEADER} [class$="_titleCluster"] {
     display: contents;
   }
   /* margin-left: 0 cancels layout.css.ts's shared <=1023px
@@ -175,7 +170,7 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      inside our grid column it instead shoves the back button 48px right of
      the column's start — the auto margin absorbs the leftover space
      between the button's content width and the 92px column). */
-  [data-phase] header [class$="_headerActions"] {
+  ${CONVERSATION_HEADER} [class$="_headerActions"] {
     grid-column: 1;
     grid-row: 1;
     justify-self: start;
@@ -190,8 +185,8 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      to the drawer footer on every narrow width). That selector is repeated
      here at equal specificity so the later source order wins the display
      property; the class-suffix selector alone (0,2,1) would silently lose. */
-  [data-phase] header [class$="_headerUtilities"],
-  [data-phase] header > :first-child > :last-child {
+  ${CONVERSATION_HEADER} [class$="_headerUtilities"],
+  ${CONVERSATION_HEADER} > :first-child > :last-child {
     grid-column: 3;
     grid-row: 1;
     justify-self: end;
@@ -213,7 +208,7 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      390px — the value this rule used to silently inherit once its own
      max-width was dropped in favor of stretch), so that must be reset to
      none here too. */
-  [data-phase] header [class$="_crumbs"] {
+  ${CONVERSATION_HEADER} [class$="_crumbs"] {
     grid-column: 2;
     grid-row: 1;
     justify-self: stretch;
@@ -232,17 +227,17 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      back button and the home stack stay the way back. Main sessions render
      a single span with no segs at all, so :not(:last-child) never matches
      there. */
-  [data-phase] header [class$="_crumbSeg"]:not(:last-child) {
+  ${CONVERSATION_HEADER} [class$="_crumbSeg"]:not(:last-child) {
     display: none !important;
   }
   /* With the parent seg gone, the current seg's own leading "/" would
      dangle before the title; the dissolved trigger container's stray
      separator is covered by this same rule (its slot rules below hide it
      too). One blanket rule instead of per-segment cases. */
-  [data-phase] header [class$="_crumbSep"] {
+  ${CONVERSATION_HEADER} [class$="_crumbSep"] {
     display: none !important;
   }
-  [data-phase] header [class$="_crumbSeg"]:last-child {
+  ${CONVERSATION_HEADER} [class$="_crumbSeg"]:last-child {
     display: flex;
     align-items: center;
     min-width: 0;
@@ -254,8 +249,8 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      suffix selector alone silently missed the one element that matters
      (measured live: the title stayed 14px while the rule sat in the bundle,
      2026-08-17). */
-  [data-phase] header [class$="_crumb"],
-  [data-phase] header [class$="_crumbCurrent"] {
+  ${CONVERSATION_HEADER} [class$="_crumb"],
+  ${CONVERSATION_HEADER} [class$="_crumbCurrent"] {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -275,7 +270,7 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      data-mobile-nav-dot on the frame). A ::after on the title crumb keeps
      it truly inline with the (centered, truncated) text instead of a
      separately positioned box that would fight the centering math. */
-  [data-phase] header [class$="_crumbCurrent"]::after {
+  ${CONVERSATION_HEADER} [class$="_crumbCurrent"]::after {
     content: '';
     display: none;
     width: 6px;
@@ -284,16 +279,16 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
     border-radius: 50%;
     vertical-align: middle;
   }
-  [data-mobile-nav="frame"][data-mobile-nav-dot] header [class$="_crumbCurrent"]::after {
+  [data-mobile-nav="frame"][data-mobile-nav-dot] ${CONVERSATION_HEADER} [class$="_crumbCurrent"]::after {
     display: inline-block;
   }
-  [data-mobile-nav="frame"][data-mobile-nav-dot="ongoing"] header [class$="_crumbCurrent"]::after {
+  [data-mobile-nav="frame"][data-mobile-nav-dot="ongoing"] ${CONVERSATION_HEADER} [class$="_crumbCurrent"]::after {
     background: var(--dsw-alias-state-business-primary, #4f6ef7);
   }
-  [data-mobile-nav="frame"][data-mobile-nav-dot="warning"] header [class$="_crumbCurrent"]::after {
+  [data-mobile-nav="frame"][data-mobile-nav-dot="warning"] ${CONVERSATION_HEADER} [class$="_crumbCurrent"]::after {
     background: var(--dsw-alias-state-warn-primary, #d97706);
   }
-  [data-mobile-nav="frame"][data-mobile-nav-dot="done"] header [class$="_crumbCurrent"]::after {
+  [data-mobile-nav="frame"][data-mobile-nav-dot="done"] ${CONVERSATION_HEADER} [class$="_crumbCurrent"]::after {
     background: var(--dsw-alias-state-success-primary, #16a34a);
   }
 
@@ -304,11 +299,11 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      Scoped by the slots' own [data-slot] wrapper (a stable, non-hashed
      contract marker) rather than enumerating each registrant, so a future
      third-party header action is hidden by default too. */
-  [data-phase] header [data-slot="conversation.session.header.actions"] > :not([data-slot-item]),
-  [data-phase] header [data-slot="conversation.session.header.actions"] > [data-slot-item] > *,
-  [data-phase] header [data-slot="conversation.session.header.utilities"] > :not([data-slot-item]),
-  [data-phase] header [data-slot="conversation.session.header.utilities"] > [data-slot-item] > *,
-  [data-phase] header [class$="_headerUtilities"] > :not([data-slot="conversation.session.header.utilities"]) {
+  ${CONVERSATION_HEADER} [data-slot="conversation.session.header.actions"] > :not([data-slot-item]),
+  ${CONVERSATION_HEADER} [data-slot="conversation.session.header.actions"] > [data-slot-item] > *,
+  ${CONVERSATION_HEADER} [data-slot="conversation.session.header.utilities"] > :not([data-slot-item]),
+  ${CONVERSATION_HEADER} [data-slot="conversation.session.header.utilities"] > [data-slot-item] > *,
+  ${CONVERSATION_HEADER} [class$="_headerUtilities"] > :not([data-slot="conversation.session.header.utilities"]) {
     display: none !important;
   }
   /* DSH 0.1.5's third titleRow child: the right sidebar's ExpandButton
@@ -336,13 +331,13 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      class suffix — reaches the tie, and the later source order here wins
      it. The slot wrapper rule below needs no help: nothing !important
      fights it, so its (0,2,1) settles the button. */
-  [data-phase] header [data-conversation-header-corner][class$="_headerCorner"],
-  [data-phase] header [data-slot="conversation.session.header.corner"],
+  ${CONVERSATION_HEADER} [data-conversation-header-corner][class$="_headerCorner"],
+  ${CONVERSATION_HEADER} [data-slot="conversation.session.header.corner"],
   [data-dsh-dock-fallback],
   [data-dsh-bottom-toggle] {
     display: none !important;
   }
-  [data-phase] header [data-session-panel-toggle] {
+  ${CONVERSATION_HEADER} [data-session-panel-toggle] {
     display: none !important;
   }
   /* Native background-task / subagent entries (rewritten for DSH 0.1.1,
@@ -376,14 +371,14 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      native-trigger-overlay.ts now pins container + trigger to the pill's
      rect together (its inline display beats this rule's !important, style
      attribute outranks selectors at author-important). */
-  [data-phase] header [data-slot="conversation.session.header.actions"] [data-team-action]:has(> button[class$="_trigger"]) {
+  ${CONVERSATION_HEADER} [data-slot="conversation.session.header.actions"] [data-team-action]:has(> button[class$="_trigger"]) {
     display: contents !important;
   }
-  [data-phase] header [data-slot="conversation.session.header.lineage"] > *:has(> button[class$="_trigger"]) {
+  ${CONVERSATION_HEADER} [data-slot="conversation.session.header.lineage"] > *:has(> button[class$="_trigger"]) {
     display: none !important;
   }
-  [data-phase] header [data-slot="conversation.session.header.actions"] [class$="_separator"],
-  [data-phase] header [data-slot="conversation.session.header.lineage"] [class$="_separator"] {
+  ${CONVERSATION_HEADER} [data-slot="conversation.session.header.actions"] [class$="_separator"],
+  ${CONVERSATION_HEADER} [data-slot="conversation.session.header.lineage"] [class$="_separator"] {
     display: none !important;
   }
   /* The popovers themselves portal to <body> as position:fixed layers
@@ -412,25 +407,25 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      specificity (0,3,1), higher than the [data-slot] wrapper rule (0,2,1) —
      display wins on specificity before source order, so a same-selector
      override is needed here too. */
-  [data-phase] header [class$="_label"]:has(> svg) {
+  ${CONVERSATION_HEADER} [class$="_label"]:has(> svg) {
     display: none !important;
   }
-  [data-phase] header [data-slot="conversation.session.header.actions"] [data-mobile-nav="header-back"] {
+  ${CONVERSATION_HEADER} [data-slot="conversation.session.header.actions"] [data-mobile-nav="header-back"] {
     display: inline-flex !important;
   }
   /* header-viewrow is position:absolute (see below), so its re-shown
      display value must match the flex layout its own rule declares. */
-  [data-phase] header [data-slot="conversation.session.header.actions"] [data-mobile-nav="header-viewrow"] {
+  ${CONVERSATION_HEADER} [data-slot="conversation.session.header.actions"] [data-mobile-nav="header-viewrow"] {
     display: flex !important;
   }
   /* Our own chip lives in the same slot, so the blanket hide above swallows
      it unless it is named here too (it was, on the first build: the chip
      rendered with the right counts and painted nothing). */
-  [data-phase] header [data-slot="conversation.session.header.actions"] [data-mobile-nav="header-activity"] {
+  ${CONVERSATION_HEADER} [data-slot="conversation.session.header.actions"] [data-mobile-nav="header-activity"] {
     display: inline-flex !important;
   }
-  [data-phase] header [data-slot="conversation.session.header.utilities"] [data-mobile-nav="header-info"],
-  [data-phase] header [data-slot="conversation.session.header.utilities"] [data-mobile-nav="header-workbench"] {
+  ${CONVERSATION_HEADER} [data-slot="conversation.session.header.utilities"] [data-mobile-nav="header-info"],
+  ${CONVERSATION_HEADER} [data-slot="conversation.session.header.utilities"] [data-mobile-nav="header-workbench"] {
     display: inline-flex !important;
   }
 
@@ -460,7 +455,7 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      @container (width<=480px) against _titleRow's container-type: inline-size.
      Shedding container-type on _titleRow above (UX-2) disabled that container
      query, so hide the label explicitly on phone and keep only the icon. */
-  [data-phase] header [data-team-action] [class$="_triggerLabel"] {
+  ${CONVERSATION_HEADER} [data-team-action] [class$="_triggerLabel"] {
     display: none !important;
   }
 
@@ -506,7 +501,7 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      dispatches synthetically and fires React's handler regardless of
      rendering — only real pointer hit-testing needs a box, and this plugin
      never relies on it (MobileSessionHeader always calls .click()). */
-  [data-phase] header [class$="_tabs"][role="tablist"] {
+  ${CONVERSATION_HEADER} [class$="_tabs"][role="tablist"] {
     display: none;
   }
   /* DSH 0.2.1-rc.3 split the row: div._tabs (no role) now wraps the
@@ -524,7 +519,7 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
      ignores transforms), visibility:hidden + pointer-events:none so it is
      never seen or hit. Its tabs still take the synthetic .click() the view
      switcher sends — the same reasoning as the display:none rule above. */
-  [data-phase] header [class$="_tabs"]:has(> [data-conversation-tabs]) {
+  ${CONVERSATION_HEADER} [class$="_tabs"]:has(> [data-conversation-tabs]) {
     position: absolute !important;
     top: 0;
     left: 0;

@@ -2,11 +2,19 @@ import { X509Certificate } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { signHostedPeerAuth } from '../peer/crypto.js'
+import { normalizeStunServerList, type HostedPwaGuidance, type HostedPwaTunnelMode } from './guidance.js'
 import { buildEcdsaCsrPem, ensureHostedKeyMaterial, writeFileAtomic0600 } from './csr.js'
 
 export interface HostedAssignment {
   enabled: boolean
-  reason?: string
+  mode?: HostedPwaTunnelMode
+  status?: string
+  reason?: string | null
+  tlsMode?: string | null
+  baseDomain?: string | null
+  suggestedBaseDomain?: string | null
+  tutorialUrl?: string | null
+  publicUrl?: string | null
   routeId?: string
   generation?: number
   fqdn?: string
@@ -57,11 +65,14 @@ export interface HostedPwaManagerOptions {
   getLocalGatewayPort: () => number | null
   getHostedSecret: () => string
   allowedGatewayOrigin?: string
+  allowedModes?: readonly HostedPwaTunnelMode[]
   fetchImpl?: typeof fetch
   now?: () => number
   syncIntervalMs?: number
   pollIntervalMs?: number
   onAssignment?: (assignment: HostedAssignment) => void
+  onGuidance?: (guidance: HostedPwaGuidance | null) => void
+  locale?: () => 'zh' | 'en'
   onLog?: (line: string) => void
 }
 
@@ -71,8 +82,9 @@ const CERT_RENEW_BUFFER_MS = 14 * 24 * 3600_000
 export class HostedPwaManager {
   #timer: ReturnType<typeof setInterval> | null = null
   #retryTimer: ReturnType<typeof setTimeout> | null = null
-  #retryDelayMs = 5_000
-  #syncing = false
+  #retryDelayMs = 300
+  #syncing: ReturnType<HostedPwaManagerOptions['getContext']> | null = null
+  #resync = false
   #stopped = false
   #lastAssignment: HostedAssignment | null = null
   #lastCertId: string | null = null
@@ -90,13 +102,14 @@ export class HostedPwaManager {
     if (this.#timer !== null) return
     const interval = Math.max(5000, this.opts.syncIntervalMs ?? DEFAULT_SYNC_INTERVAL_MS)
     this.#timer = setInterval(() => {
-      void this.syncOnce().catch(() => {})
+      void this.syncOnce()
     }, interval)
     this.#timer.unref()
   }
 
   stop(): void {
     this.#stopped = true
+    this.#resync = false
     if (this.#timer !== null) {
       clearInterval(this.#timer)
       this.#timer = null
@@ -107,19 +120,24 @@ export class HostedPwaManager {
     }
   }
 
+  async syncNow(): Promise<HostedAssignment | null> {
+    this.#stopped = false
+    return this.syncOnce()
+  }
+
   #scheduleRetry(): void {
     if (this.#stopped || this.#retryTimer !== null) return
     const delay = this.#retryDelayMs
     this.#retryDelayMs = Math.min(30_000, this.#retryDelayMs * 2)
     this.#retryTimer = setTimeout(() => {
       this.#retryTimer = null
-      if (!this.#stopped) void this.syncOnce().catch(() => {})
+      if (!this.#stopped) void this.syncOnce()
     }, delay)
     this.#retryTimer.unref()
   }
 
   async syncOnce(): Promise<HostedAssignment | null> {
-    if (this.#stopped || this.#syncing) return this.#lastAssignment
+    if (this.#stopped) return this.#lastAssignment
     const ctx = this.opts.getContext()
     if (!ctx.gatewayOrigin || !ctx.networkId) return null
     if (
@@ -129,22 +147,78 @@ export class HostedPwaManager {
       return null
     }
 
+    // A receiver can change while discovery or a lease request is in flight.
+    // Serialize writes, but never lose the new route until the next 10 min poll.
+    const active = this.#syncing
+    if (active !== null) {
+      if (ctx.gatewayOrigin !== active.gatewayOrigin || ctx.networkId !== active.networkId ||
+          ctx.relayId !== active.relayId || ctx.generation !== active.generation) {
+        this.#resync = true
+      }
+      return this.#lastAssignment
+    }
     if (this.#retryTimer !== null) {
       clearTimeout(this.#retryTimer)
       this.#retryTimer = null
     }
-    this.#syncing = true
+    this.#syncing = ctx
     try {
       const assignment = await this.#peerRequest<HostedAssignment>(ctx.gatewayOrigin, ctx.networkId, 'GET', '/api/v1/hosted-pwa/assignment')
+      if (this.#stopped || this.#resync) return this.#lastAssignment
       if (!assignment) {
         this.#scheduleRetry()
         return null
       }
-      this.#lastAssignment = assignment
-      this.opts.onAssignment?.(assignment)
+      const resolvedMode: HostedPwaTunnelMode = assignment.mode === 'gateway-tls' ? 'gateway-tls' : 'tls-passthrough'
+      if (this.opts.allowedModes !== undefined && !this.opts.allowedModes.includes(resolvedMode)) {
+        return null
+      }
+      const stunServers = normalizeStunServerList(assignment.stunServers)
+      const normalizedAssignment: HostedAssignment = { ...assignment, stunServers }
+      this.#lastAssignment = normalizedAssignment
+      this.opts.onAssignment?.(normalizedAssignment)
+      this.opts.onGuidance?.({
+        mode: resolvedMode,
+        status: assignment.status ?? (assignment.enabled ? 'ready' : 'disabled'),
+        reason: assignment.reason ?? null,
+        tlsMode: assignment.tlsMode ?? null,
+        baseDomain: assignment.baseDomain ?? null,
+        suggestedBaseDomain: assignment.suggestedBaseDomain ?? null,
+        tutorialUrl: assignment.tutorialUrl ?? null,
+        fqdn: assignment.fqdn ?? null,
+        publicUrl: assignment.publicUrl ?? (assignment.fqdn ? `https://${assignment.fqdn}` : null),
+        updatedAt: (this.opts.now ?? Date.now)(),
+      })
 
       if (!assignment.enabled || !assignment.routeId || !assignment.fqdn) {
-        return assignment
+        return normalizedAssignment
+      }
+
+      if (resolvedMode === 'gateway-tls') {
+        const publicUrl = (typeof assignment.publicUrl === 'string' && assignment.publicUrl !== '')
+          ? assignment.publicUrl
+          : `https://${assignment.fqdn}`
+        await this.#reloadGatewayCert({
+          mode: 'gateway-tls',
+          routeId: assignment.routeId,
+          fqdn: assignment.fqdn,
+          publicUrl,
+          statusUrl: assignment.statusUrl ?? '',
+          stunServers,
+          ...(assignment.vapidSubject ? { vapidSubject: assignment.vapidSubject } : {}),
+        })
+        await this.#peerRequest(
+          ctx.gatewayOrigin,
+          ctx.networkId,
+          'PUT',
+          `/api/v1/hosted-pwa/routes/${encodeURIComponent(assignment.routeId)}/readiness`,
+          {
+            ready: true,
+            generation: typeof assignment.generation === 'number' && Number.isInteger(assignment.generation) ? assignment.generation : 1,
+          },
+        )
+        this.#retryDelayMs = 300
+        return normalizedAssignment
       }
 
       const nowMs = (this.opts.now ?? Date.now)()
@@ -156,10 +230,15 @@ export class HostedPwaManager {
         && ctx.generation !== this.#lastEdgeGeneration
       if (ctx.relayId !== null && (ctx.relayId !== assignment.homeRelayId || edgeGenerationChanged || leaseNearExpiry)) {
         const leasePath = `/api/v1/hosted-pwa/routes/${encodeURIComponent(assignment.routeId)}/leases`
-        await this.#peerRequest(ctx.gatewayOrigin, ctx.networkId, 'POST', leasePath, {
+        const lease = await this.#peerRequest<{ ok?: boolean }>(ctx.gatewayOrigin, ctx.networkId, 'POST', leasePath, {
           homeRelayId: ctx.relayId,
           ...(typeof ctx.generation === 'number' ? { generation: ctx.generation } : {}),
         })
+        if (this.#stopped || this.#resync) return this.#lastAssignment
+        if (!lease || lease.ok === false) {
+          this.#scheduleRetry()
+          return null
+        }
       }
       if (typeof ctx.generation === 'number') {
         this.#lastEdgeGeneration = ctx.generation
@@ -228,7 +307,7 @@ export class HostedPwaManager {
           routeId: assignment.routeId,
           fqdn: assignment.fqdn,
           statusUrl: assignment.statusUrl ?? '',
-          stunServers: assignment.stunServers ?? [],
+          stunServers,
           ...(assignment.vapidSubject ? { vapidSubject: assignment.vapidSubject } : {}),
         })
         await this.#peerRequest(
@@ -246,13 +325,17 @@ export class HostedPwaManager {
       } else {
         this.#scheduleRetry()
       }
-      return assignment
+      return normalizedAssignment
     } catch (err) {
       this.opts.onLog?.(`hosted manager sync failed: ${err instanceof Error ? err.message : String(err)}`)
       this.#scheduleRetry()
       return null
     } finally {
-      this.#syncing = false
+      this.#syncing = null
+      if (this.#resync && !this.#stopped) {
+        this.#resync = false
+        void this.syncOnce()
+      }
     }
   }
 
@@ -316,10 +399,12 @@ export class HostedPwaManager {
   }
 
   async #reloadGatewayCert(payload: {
-    keyPem: string
-    certPem: string
+    mode?: HostedPwaTunnelMode
+    keyPem?: string
+    certPem?: string
     routeId: string
     fqdn: string
+    publicUrl?: string
     statusUrl: string
     stunServers: string[]
     vapidSubject?: string
@@ -363,6 +448,7 @@ export class HostedPwaManager {
     )
     const doFetch = this.opts.fetchImpl ?? fetch
     const url = new URL(pathname, gatewayOrigin).toString()
+    const locale = this.opts.locale?.()
     const res = await doFetch(url, {
       method,
       headers: {
@@ -370,6 +456,7 @@ export class HostedPwaManager {
         'x-zr-node-id': this.opts.identity.nodeId,
         'x-zr-timestamp': String(timestamp),
         'x-zr-signature': sig,
+        ...(locale ? { 'accept-language': locale } : {}),
         ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),

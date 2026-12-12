@@ -24,6 +24,35 @@ export function responseJson(res: ServerResponse, status: number, body: unknown)
 }
 
 /**
+ * DSH sees the gateway's authenticated browser as an owner. Keep its native
+ * login invitations and approvals local, including the anonymous redemption
+ * routes which run before the /api dispatcher. Both PWA transports set via.
+ */
+export async function guardRemoteConnection(req: IncomingMessage, res: ServerResponse, next: () => Promise<void>): Promise<void> {
+  if (req.headers['x-zen-remote-via'] === undefined) return next()
+  let url: URL
+  try {
+    url = new URL(req.url ?? '/', 'http://dsh.internal')
+  } catch {
+    responseJson(res, 400, { ok: false, error: { code: 'invalid-url' } })
+    return
+  }
+  const path = url.pathname
+  // DSH refreshes this credential-free status on every browser reconnect,
+  // even when Settings is closed. All other methods stay local by default.
+  if (path === '/api/remoteConnection/status') return next()
+  if (
+    path === '/api/remoteConnection' || path.startsWith('/api/remoteConnection/') ||
+    path.startsWith('/pairing/') ||
+    (path === '/' && req.method === 'POST' && url.searchParams.get('login') === 'qr')
+  ) {
+    responseJson(res, 403, { ok: false, error: { code: 'via-gateway' } })
+    return
+  }
+  return next()
+}
+
+/**
  * Accept a state-changing request only from this DSH Web application's origin.
  *
  * The gateway half rewrites `Origin`/`Host` to the upstream origin

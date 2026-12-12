@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { isEditableFocusTarget, isViewportSunkBelowStatusBar as sunk } from '../src/client/effects/phone-chrome.ts'
+import { installPhoneChrome, isEditableFocusTarget, isViewportSunkBelowStatusBar as sunk } from '../src/client/effects/phone-chrome.ts'
 import { composerLift, estimatedLift, keyboardLift as lift, safetyPad } from '../src/client/effects/keyboard-avoid.ts'
 import { KEYBOARD_DEFAULTS, parseClientConfig } from '../src/client/client-config.ts'
 import { COMPOSER_CSS } from '../src/client/styles/composer.css.ts'
@@ -8,6 +8,63 @@ import { createSnapshotStore, defineStore, workspaceTitleOf } from '../src/clien
 import { mainSessionIdOf } from '../src/client/compat/types.ts'
 import { isDesktopShell } from '../src/client/compat/desktop.ts'
 import { clamped } from '../lib/index.js'
+
+test('phone chrome attaches one solid status-bar backing, restores the host and remounts after resize', (t) => {
+  const viewport = { content: 'width=device-width, initial-scale=1, viewport-fit=cover' }
+  const original = viewport.content
+  const media = Object.assign(new EventTarget(), { matches: true })
+  const body = {
+    children: new Set(),
+    appendChild(el) { this.children.add(el); el.parentElement = this },
+  }
+  const doc = Object.assign(new EventTarget(), {
+    body,
+    head: { querySelector: () => null, appendChild(el) { el.parentElement = this } },
+    querySelector: (selector) => selector === 'meta[name="viewport"]' ? viewport : null,
+    createElement: () => ({
+      parentElement: null,
+      setAttribute(key, value) { this[key] = value },
+      remove() { body.children.delete(this); this.parentElement = null },
+    }),
+  })
+  const globals = {
+    window: { matchMedia: () => media },
+    document: doc,
+    getComputedStyle: () => ({ backgroundColor: 'rgb(21, 21, 23)' }),
+    MutationObserver: class { observe() {} disconnect() {} },
+  }
+  for (const [key, value] of Object.entries(globals)) {
+    const before = Object.getOwnPropertyDescriptor(globalThis, key)
+    t.after(() => {
+      if (before) Object.defineProperty(globalThis, key, before)
+      else delete globalThis[key]
+    })
+    globalThis[key] = value
+  }
+
+  let dispose
+  installPhoneChrome({ effect: start => { dispose = start() } })
+  const assertPhone = () => {
+    const caps = [...body.children].filter(node => node['data-mobile-nav'] === 'status-bar-cap')
+    assert.equal(caps.length, 1, 'installPhoneChrome must mount the fixed backing in document.body')
+    assert.equal(caps[0]['aria-hidden'], 'true')
+    assert.equal(viewport.content, 'width=device-width, initial-scale=1')
+  }
+  const resize = (matches) => {
+    media.matches = matches
+    media.dispatchEvent(Object.assign(new Event('change'), { matches }))
+  }
+  assertPhone()
+  resize(false)
+  assert.equal(body.children.size, 0)
+  assert.equal(viewport.content, original)
+  resize(true)
+  assertPhone()
+  dispose()
+  resize(true)
+  assert.equal(body.children.size, 0)
+  assert.equal(viewport.content, original)
+})
 
 test('isViewportSunkBelowStatusBar: standalone iOS sunk viewport vs Safari, black-translucent, landscape, Android, partial', () => {
   assert.equal(sunk({ standalone: true, screenHeight: 852, innerHeight: 793, envTop: 59 }), true)

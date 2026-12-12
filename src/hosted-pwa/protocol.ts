@@ -34,6 +34,8 @@ export interface HostedFrame {
   payload: Buffer
 }
 
+export type HostedTransportMode = 'tls' | 'plain-http'
+
 export interface HostedOpenMeta {
   v: 1
   routeId: string
@@ -41,6 +43,7 @@ export interface HostedOpenMeta {
   connId: string
   sni: string
   clientIp: string
+  transport?: HostedTransportMode
 }
 
 export function fnv1a32(input: string): number {
@@ -159,7 +162,8 @@ export function parseOpenPayload(payload: Buffer): { meta: HostedOpenMeta; initi
     obj.sni.length > 255 ||
     typeof obj.clientIp !== 'string' ||
     obj.clientIp.length === 0 ||
-    obj.clientIp.length > 64
+    obj.clientIp.length > 64 ||
+    (obj.transport !== undefined && obj.transport !== 'tls' && obj.transport !== 'plain-http')
   ) {
     return null
   }

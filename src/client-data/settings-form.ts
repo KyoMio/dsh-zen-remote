@@ -1,5 +1,7 @@
 import { RESTART_FIELDS } from '../restart-fields.ts'
 import { derivePluginBridgeStatuses, type PluginBridgeStatusView } from './plugin-bridge.ts'
+import type { HostedPwaGuidance, HostedPwaTunnelMode } from '../hosted-pwa/guidance.ts'
+export type { HostedPwaGuidance, HostedPwaTunnelMode }
 
 export type ConfigSource = 'env' | 'row' | 'file' | 'default'
 
@@ -32,12 +34,15 @@ export interface HostedPendingApproval {
 
 export interface GatewayHostedStatus {
   enabled: boolean
+  mode?: HostedPwaTunnelMode
   port?: number | null
   maxConns?: number
   activeConns?: number
   certLoaded?: boolean
+  ready?: boolean
   routeId?: string | null
   fqdn?: string | null
+  publicUrl?: string | null
   autoApproveSameAccount?: boolean
   pendingApprovals?: HostedPendingApproval[]
 }
@@ -62,8 +67,16 @@ export interface AdminStatusBody {
     sources?: Record<string, string>
   }
   viaGateway?: boolean
+  peerOverview?: {
+    gatewayState: string
+    peerCount: number
+    directCount: number
+    relayCount: number
+    mountedCount: number
+  }
   dshVersion?: string
   remoteEnvironmentsSupported?: boolean
+  hostedGuidance?: HostedPwaGuidance | null
 }
 
 export const ADMIN_STATUS_ROUTE = '/_dsh/zen-remote/admin/status'
@@ -78,6 +91,34 @@ export const CLIENT_STATUS_ROUTE = '/_dsh/zen-remote/client/status'
 export const CLIENT_RECONNECT_ROUTE = '/_dsh/zen-remote/client/reconnect'
 export const CLIENT_UNPAIR_ROUTE = '/_dsh/zen-remote/client/unpair'
 export const CLIENT_DEBUG_REPORT_ROUTE = '/_dsh/zen-remote/client/debug-report'
+export const CLIENT_TELEMETRY_PREVIEW_ROUTE = '/_dsh/zen-remote/client/telemetry-preview'
+export const CLIENT_TELEMETRY_ACK_ROUTE = '/_dsh/zen-remote/client/telemetry-ack'
+export const CLIENT_TELEMETRY_STEP_ROUTE = '/_dsh/zen-remote/client/telemetry-step'
+
+export interface TelemetryPreviewPayloadItem {
+  sentAt: number
+  endpoint: string
+  outcome?: 'ok' | 'http_error' | 'network_error'
+  httpStatus?: number
+  batch: Record<string, unknown>
+}
+
+export interface TelemetryPreviewBody {
+  ok?: boolean
+  enabled?: boolean
+  effectiveEnabled?: boolean
+  optedOut?: boolean
+  prompted?: boolean
+  envDisabled?: boolean
+  envDisabledReason?: string
+  endpoint?: string | null
+  installHashPreview?: string
+  recentPayloads?: TelemetryPreviewPayloadItem[]
+  pendingCount?: number
+  nextSampleBatch?: Record<string, unknown> | null
+  persisted?: boolean
+  applied?: boolean
+}
 
 export const CLIENT_PEER_STATUS_ROUTE = '/_dsh/zen-remote/client/peer/status'
 export const CLIENT_PEER_JOIN_ROUTE = '/_dsh/zen-remote/client/peer/join'
@@ -985,6 +1026,7 @@ export type SettingsFieldName =
   | 'autoShareNewSessions'
   | 'allowRemoteEnvironments'
   | 'hideInactiveRemoteWorkspaces'
+  | 'telemetryEnabled'
   | 'pluginBridgeConsent'
 
 export const SERVER_NAME_MAX = 40
@@ -1011,6 +1053,7 @@ export const SETTINGS_FIELDS: readonly SettingsFieldSpec[] = [
   boolField('autoShareNewSessions'),
   boolField('allowRemoteEnvironments'),
   boolField('hideInactiveRemoteWorkspaces', true),
+  boolField('telemetryEnabled', true),
   consentField('pluginBridgeConsent'),
 ]
 
@@ -1189,6 +1232,7 @@ export interface ZenRemoteFormState extends SettingsFormShellState {
   autoShareNewSessions: SettingsFieldState
   allowRemoteEnvironments: SettingsFieldState
   hideInactiveRemoteWorkspaces: SettingsFieldState
+  telemetryEnabled: SettingsFieldState
   /** The consent map's staged state (PB-5). No text control renders it — the
    * 插件桥 toggles stage the next map wholesale — but its `invalid` flag
    * (a malformed draft) still gates the save like any field's. */
@@ -1296,6 +1340,11 @@ export class ZenRemoteSettingsForm {
 
   async clearDeviceToken(): Promise<boolean> {
     return this.directWrite([{ op: 'unset', path: [DEVICE_TOKEN_FIELD] }])
+  }
+
+  async writeField(field: SettingsFieldName, value: unknown): Promise<boolean> {
+    if (this.lockedFields.has(field)) return false
+    return this.directWrite([{ op: 'set', path: [field], value }])
   }
 
   discardField(field: string): void {
@@ -1641,176 +1690,10 @@ export function shouldShowPeerVersionPrompt(
 
 export const REMOTE_ENVIRONMENTS_MIN_DSH_VERSION = '0.2.3-alpha.4'
 
-export type RemoteEnvironmentsSupportStatus = 'supported' | 'unsupported' | 'unknown'
-
-export type RemoteEnvironmentsUnsupportedReason = 'version-too-old' | 'capability-missing' | null
-
-export interface RemoteEnvironmentsSupport {
-  status: RemoteEnvironmentsSupportStatus
-  canEnable: boolean
-  unsupported: boolean
-  unknown: boolean
-  reason: RemoteEnvironmentsUnsupportedReason
-  dshVersion: string | null
-  minVersion: string
-}
-
-export function deriveRemoteEnvironmentsSupport(
-  input: { dshVersion?: unknown; remoteEnvironmentsSupported?: unknown } | null | undefined,
-): RemoteEnvironmentsSupport {
-  const rawVersion = typeof input?.dshVersion === 'string' ? input.dshVersion : null
-  const parsed = parseClientSemver(rawVersion)
-  const dshVersion = parsed?.normalized ?? null
-  if (parsed !== null && compareClientSemver(parsed.normalized, REMOTE_ENVIRONMENTS_MIN_DSH_VERSION) < 0) {
-    return {
-      status: 'unsupported',
-      canEnable: false,
-      unsupported: true,
-      unknown: false,
-      reason: 'version-too-old',
-      dshVersion,
-      minVersion: REMOTE_ENVIRONMENTS_MIN_DSH_VERSION,
-    }
-  }
-  if (input?.remoteEnvironmentsSupported === false) {
-    return {
-      status: 'unsupported',
-      canEnable: false,
-      unsupported: true,
-      unknown: false,
-      reason: 'capability-missing',
-      dshVersion,
-      minVersion: REMOTE_ENVIRONMENTS_MIN_DSH_VERSION,
-    }
-  }
-  if (input?.remoteEnvironmentsSupported === true) {
-    return {
-      status: 'supported',
-      canEnable: true,
-      unsupported: false,
-      unknown: false,
-      reason: null,
-      dshVersion,
-      minVersion: REMOTE_ENVIRONMENTS_MIN_DSH_VERSION,
-    }
-  }
-  return {
-    status: 'unknown',
-    canEnable: false,
-    unsupported: false,
-    unknown: true,
-    reason: null,
-    dshVersion,
-    minVersion: REMOTE_ENVIRONMENTS_MIN_DSH_VERSION,
-  }
-}
-
-export interface RemoteEnvironmentsControlState {
-  checked: boolean
-  disabled: boolean
-  canEnable: boolean
-  canDisable: boolean
-  authorizedWhileUnavailable: boolean
-}
-
-export function resolveRemoteEnvironmentsControl(
-  enabled: boolean,
-  support: RemoteEnvironmentsSupport,
-  baseDisabled: boolean,
-): RemoteEnvironmentsControlState {
-  return {
-    checked: enabled,
-    disabled: enabled ? baseDisabled : (baseDisabled || !support.canEnable),
-    canEnable: !baseDisabled && support.canEnable,
-    canDisable: !baseDisabled,
-    authorizedWhileUnavailable: enabled && !support.canEnable,
-  }
-}
-
-export type RemoteEnvironmentsHintKey =
-  | 'wizard.allowRemoteEnvironmentsHint'
-  | 'settings.fieldAllowRemoteEnvironmentsHint'
-  | 'settings.remoteEnvsUnsupportedHint'
-  | 'settings.remoteEnvsUnsupportedHintUnknown'
-  | 'settings.remoteEnvsServiceMissingHint'
-  | 'settings.remoteEnvsUnconfirmedHint'
-  | 'settings.remoteEnvsAuthorizedUnsupportedHint'
-  | 'settings.remoteEnvsAuthorizedUnsupportedUnknownHint'
-  | 'settings.remoteEnvsAuthorizedUnconfirmedHint'
-
-export type RemoteEnvironmentsBadgeKey =
-  | 'settings.remoteEnvsMinVersionBadge'
-  | 'settings.remoteEnvsAuthorizedBadge'
-  | 'settings.remoteEnvsUnavailableBadge'
-  | 'settings.remoteEnvsUnconfirmedBadge'
-
-export interface RemoteEnvironmentsPresentation {
-  hintKey: RemoteEnvironmentsHintKey
-  hintParams?: Record<string, string>
-  badgeKeys: readonly RemoteEnvironmentsBadgeKey[]
-}
-
-export function resolveRemoteEnvironmentsPresentation(
-  enabled: boolean,
-  support: RemoteEnvironmentsSupport,
-  surface: 'wizard' | 'settings',
-): RemoteEnvironmentsPresentation {
-  if (support.status === 'supported') {
-    return {
-      hintKey: surface === 'wizard' ? 'wizard.allowRemoteEnvironmentsHint' : 'settings.fieldAllowRemoteEnvironmentsHint',
-      badgeKeys: ['settings.remoteEnvsMinVersionBadge'],
-    }
-  }
-  if (support.status === 'unknown') {
-    if (enabled) {
-      return {
-        hintKey: 'settings.remoteEnvsAuthorizedUnconfirmedHint',
-        badgeKeys: [
-          'settings.remoteEnvsMinVersionBadge',
-          'settings.remoteEnvsAuthorizedBadge',
-          'settings.remoteEnvsUnavailableBadge',
-        ],
-      }
-    }
-    return {
-      hintKey: 'settings.remoteEnvsUnconfirmedHint',
-      badgeKeys: ['settings.remoteEnvsMinVersionBadge', 'settings.remoteEnvsUnconfirmedBadge'],
-    }
-  }
-  if (enabled) {
-    return {
-      hintKey: support.reason === 'version-too-old' && support.dshVersion !== null
-        ? 'settings.remoteEnvsAuthorizedUnsupportedHint'
-        : 'settings.remoteEnvsAuthorizedUnsupportedUnknownHint',
-      hintParams: support.reason === 'version-too-old' && support.dshVersion !== null
-        ? { current: support.dshVersion, min: support.minVersion }
-        : { min: support.minVersion },
-      badgeKeys: [
-        'settings.remoteEnvsMinVersionBadge',
-        'settings.remoteEnvsAuthorizedBadge',
-        'settings.remoteEnvsUnavailableBadge',
-      ],
-    }
-  }
-  if (support.reason === 'version-too-old' && support.dshVersion !== null) {
-    return {
-      hintKey: 'settings.remoteEnvsUnsupportedHint',
-      hintParams: { current: support.dshVersion, min: support.minVersion },
-      badgeKeys: ['settings.remoteEnvsMinVersionBadge'],
-    }
-  }
-  if (support.dshVersion !== null) {
-    return {
-      hintKey: 'settings.remoteEnvsServiceMissingHint',
-      hintParams: { current: support.dshVersion, min: support.minVersion },
-      badgeKeys: ['settings.remoteEnvsMinVersionBadge'],
-    }
-  }
-  return {
-    hintKey: 'settings.remoteEnvsUnsupportedHintUnknown',
-    hintParams: { min: support.minVersion },
-    badgeKeys: ['settings.remoteEnvsMinVersionBadge'],
-  }
+export function shouldShowRemoteEnvironments(status: AdminStatusBody | undefined): boolean {
+  return status?.ok === true
+    && status.remoteEnvironmentsSupported === true
+    && compareClientSemver(status.dshVersion, REMOTE_ENVIRONMENTS_MIN_DSH_VERSION) >= 0
 }
 
 export function shouldShowLegacyGatewayModal(
@@ -1824,4 +1707,88 @@ export function shouldShowLegacyGatewayModal(
   if (vs.inferredLegacyGateway) return true
   if (vs.gatewayVersion === null) return true
   return parseClientSemver(vs.gatewayVersion) !== null && compareClientSemver(vs.gatewayVersion, '0.2.0') < 0
+}
+
+export type HostedPwaGuidanceReasonKey =
+  | 'wizard.peer.pwaGuideExternalUnconfigured'
+  | 'wizard.peer.pwaGuideCertMissingWildcard'
+  | 'wizard.peer.pwaGuideCertWildcardMismatch'
+  | 'wizard.peer.pwaGuideHttpPublicUrl'
+  | 'wizard.peer.pwaGuideDisabled'
+
+export interface HostedPwaPresentation {
+  readyUrl: string | null
+  readyMode: HostedPwaTunnelMode | null
+  guidanceReasonKey: HostedPwaGuidanceReasonKey | null
+  guidance: HostedPwaGuidance | null
+  tutorialUrl: string | null
+  consoleUrl: string | null
+}
+
+function safeExternalHttpUrl(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string' || raw.trim() === '') return null
+  try {
+    const parsed = new URL(raw.trim())
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    return parsed.origin + parsed.pathname.replace(/\/+$/, '')
+  } catch {
+    return null
+  }
+}
+
+export function resolveHostedPwaPresentation(input: {
+  role: 'host' | 'peer' | 'client' | string | undefined
+  hostedStatus: GatewayHostedStatus | null | undefined
+  hostedGuidance: HostedPwaGuidance | null | undefined
+}): HostedPwaPresentation {
+  const hs = input.hostedStatus
+  const guidance = input.hostedGuidance ?? null
+  const isReady = hs?.enabled === true
+    && (hs.ready === true || hs.certLoaded === true)
+    && ((typeof hs.publicUrl === 'string' && hs.publicUrl !== '') || (typeof hs.fqdn === 'string' && hs.fqdn !== ''))
+  if (isReady) {
+    const baseRaw = (typeof hs.publicUrl === 'string' && hs.publicUrl !== '')
+      ? hs.publicUrl
+      : `https://${hs.fqdn}`
+    const readyUrl = `${baseRaw.replace(/\/+$/, '')}/`
+    const readyMode: HostedPwaTunnelMode = hs.mode === 'gateway-tls' || guidance?.mode === 'gateway-tls'
+      ? 'gateway-tls'
+      : 'tls-passthrough'
+    return {
+      readyUrl,
+      readyMode,
+      guidanceReasonKey: null,
+      guidance,
+      tutorialUrl: safeExternalHttpUrl(guidance?.tutorialUrl),
+      consoleUrl: safeExternalHttpUrl(guidance?.gatewayConsoleUrl),
+    }
+  }
+  if (input.role !== 'peer' || guidance === null || guidance.status === 'ready') {
+    return {
+      readyUrl: null,
+      readyMode: null,
+      guidanceReasonKey: null,
+      guidance: null,
+      tutorialUrl: null,
+      consoleUrl: null,
+    }
+  }
+  let guidanceReasonKey: HostedPwaGuidanceReasonKey = 'wizard.peer.pwaGuideDisabled'
+  if (guidance.status === 'unconfigured_external' || guidance.reason === 'external_domain_required') {
+    guidanceReasonKey = 'wizard.peer.pwaGuideExternalUnconfigured'
+  } else if (guidance.reason === 'cert_missing_wildcard') {
+    guidanceReasonKey = 'wizard.peer.pwaGuideCertMissingWildcard'
+  } else if (guidance.reason === 'cert_wildcard_mismatch') {
+    guidanceReasonKey = 'wizard.peer.pwaGuideCertWildcardMismatch'
+  } else if (guidance.reason === 'http_public_url') {
+    guidanceReasonKey = 'wizard.peer.pwaGuideHttpPublicUrl'
+  }
+  return {
+    readyUrl: null,
+    readyMode: null,
+    guidanceReasonKey,
+    guidance,
+    tutorialUrl: safeExternalHttpUrl(guidance.tutorialUrl),
+    consoleUrl: safeExternalHttpUrl(guidance.gatewayConsoleUrl),
+  }
 }

@@ -1,3 +1,14 @@
+// DSH renders the navigation button outside the feature's own slot.
+// Match its language-independent icon and also cover direct section opens.
+export const PWA_REMOTE_CONNECTION_CSS = `
+[data-shortcut-modal="settings"] nav button:has([data-icon^="dsw-icon-remote-connection-"]),
+[data-plugin="@deepseek-ai/dsh-client-remote-connection"],
+[data-slot="settings.remoteConnection.content"],
+[data-slot="settings.remoteConnection.extensions"] {
+  display: none !important;
+}
+`
+
 export const SETTINGS_CSS = `
 [data-zen-remote="settings"] {
   display: flex;
@@ -102,6 +113,13 @@ export const SETTINGS_CSS = `
 }
 [data-zen-remote="settings"] .zr-settings-hint[data-invalid="true"] {
   color: var(--dsw-alias-state-error-primary, #d5304f);
+}
+[data-zen-remote="settings"] .zr-settings-link {
+  color: var(--dsw-alias-label-secondary);
+  text-decoration: underline;
+}
+[data-zen-remote="settings"] .zr-settings-link:hover {
+  color: var(--dsw-alias-label-primary);
 }
 [data-zen-remote="settings"] .zr-settings-check-row {
   display: flex;
@@ -272,5 +290,53 @@ body[data-ds-dark-theme] [data-zen-remote="settings"] .zr-settings-version-pill 
   font-weight: 500;
   color: inherit;
   text-decoration: underline;
+}
+[data-zen-remote="settings"] .zr-settings-ticket {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding-top: 8px;
+}
+[data-zen-remote="settings"] .zr-settings-modalBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+[data-zen-remote="settings"] .zr-settings-modal {
+  width: 680px;
+  max-width: 100%;
+  max-height: 82vh;
+  overflow: auto;
+  border-radius: 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-module-platform));
+  padding: 18px 20px;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+[data-zen-remote="settings"] .zr-settings-modalHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+[data-zen-remote="settings"] .zr-settings-pre {
+  margin: 4px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-1, rgba(0, 0, 0, 0.14));
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-x: auto;
+  white-space: pre;
 }
 `

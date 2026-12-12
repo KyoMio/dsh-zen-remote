@@ -1191,7 +1191,7 @@ export function virtualizeProjectionValue(
     if (!Array.isArray(value)) return value
     return value.map((id) => (typeof id === 'string' && id !== '' ? toVirtual(serverId, id) : id))
   }
-  if (key === 'workingDirectoryEnvironment') {
+  if (key === 'workingDirectoryEnvironment' || key === 'workingDirectoryHost') {
     if (!isPlainObject(value) || typeof value.id !== 'string' || value.id === '') return value
     return { ...value, id: toVirtual(serverId, value.id) }
   }

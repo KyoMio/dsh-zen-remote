@@ -43,6 +43,7 @@ function statusBody() {
     devices: [{ id: 'dev-1', name: 'Test Phone', role: 'web', kind: 'auto', createdAt: 1, lastSeen: 2, ua: 'ua', hasPush: false }],
     pushSubscriptions: 0,
     lastForwardedSource: { ip: '198.51.100.7', at: 1698249600000 },
+    pwaDiag: [{ ev: 'boot', detail: 'local-only' }],
     lastWebClaim: { id: 'dev-1', secure: true, at: 1698249660000 },
   }
 }
@@ -148,6 +149,7 @@ test('GET status relays the gateway payload and adds the live config', async () 
   assert.equal(body.gatewayReachable, true)
   assert.equal(body.gatewayStatus, 200)
   assert.equal(body.viaGateway, false)
+  assert.deepEqual(body.gateway.pwaDiag, [{ ev: 'boot', detail: 'local-only' }])
   assert.equal(body.gateway.pairing.code, 'TESTCODE', 'the operator sees the live pairing code')
   assert.equal(body.gateway.devices[0].id, 'dev-1')
   assert.deepEqual(body.gateway.lastForwardedSource, { ip: '198.51.100.7', at: 1698249600000 }, 'the local operator sees the untrusted-proxy detection (GW-fix-2/L1)')
@@ -157,12 +159,39 @@ test('GET status relays the gateway payload and adds the live config', async () 
   assert.equal(body.config.values.lang, 'zh')
 })
 
+test('a paired browser receives live peer counts without the private peer roster', async (t) => {
+  let state = 'authorized'
+  const { server, port } = await startAdminServer({
+    ...makeOptions(gwPort),
+    getConfig: () => ({ values: { role: 'peer' }, sources: {} }),
+    getPeerStatus: () => ({
+      gatewayState: state, nodeId: 'local-id', networkId: 'private-id', deniedReason: 'private',
+      peers: ['lan', 'p2p', 'relay', 'blocked'].map((path, i) => ({
+        name: 'private', nodeId: String(i), path, state: 'eligible', mounted: i === 0,
+      })),
+    }),
+  })
+  t.after(() => closeServer(server))
+  const read = async (headers) => JSON.parse((await request(port, { path: admin.ADMIN_STATUS_ROUTE, headers })).body)
+  assert.equal((await read({})).peerOverview, undefined)
+  const via = { 'x-zen-remote-via': 'gateway' }
+  assert.deepEqual((await read(via)).peerOverview, {
+    gatewayState: 'authorized', peerCount: 4, directCount: 2, relayCount: 1, mountedCount: 1,
+  })
+  state = 'offline'
+  const disconnected = (await read(via)).peerOverview
+  assert.equal(disconnected.gatewayState, 'offline')
+  assert.equal(disconnected.relayCount, 0, 'cached relay paths cannot carry traffic after disconnect')
+  assert.equal(disconnected.directCount, 2, 'a direct path can outlive the gateway connection')
+})
+
 test('a via-gateway caller may read status (pairing stripped) but never POST', async () => {
   const via = { 'x-zen-remote-via': 'gateway' }
   const res = await request(adminPort, { method: 'GET', path: admin.ADMIN_STATUS_ROUTE, headers: via })
   assert.equal(res.status, 200)
   const body = JSON.parse(res.body)
   assert.equal(body.viaGateway, true)
+  assert.equal(Object.hasOwn(body.gateway, 'pwaDiag'), false)
   assert.equal(body.gateway.pairing, null, 'the live pairing code must not reach a remote device')
   assert.equal(body.gateway.lastForwardedSource, null, 'the untrusted-proxy detection must not reach a remote device either (GW-fix-2/L1)')
   assert.equal(body.gateway.lastWebClaim, null, 'the web-claim record must not reach a remote device either (GW-9)')
@@ -1408,4 +1437,17 @@ test('detectRemoteEnvironmentsSupported checks version floor and host typert.loc
     true,
   )
   assert.equal(supportedReadCount, 1)
+
+  for (const descriptor of [
+    { id: '@deepseek-ai/dsh-client-ui-exec-host#execHostOption/state', namespace: 'execHostOption' },
+    { id: 'custom#execHostOption', service: 'execHostOption' },
+    { id: '@deepseek-ai/dsh-client-ui-exec-host#execHostOption/state' },
+  ]) {
+    assert.equal(
+      detectRemoteEnvironmentsSupported('0.3.0-alpha.1', () => ({
+        get: (name) => (name === 'typert' ? { local: { list: () => [descriptor] } } : undefined),
+      })),
+      true,
+    )
+  }
 })

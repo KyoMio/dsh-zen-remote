@@ -67,6 +67,8 @@ import type { RelayPool, RelayPoolEntryView } from '../relay-pool.js'
 import { WsClient } from './ws-client.js'
 import { PeerEdgeRelay } from './edge-relay.js'
 import type { RelayEdgeProbe } from './edge-relay.js'
+import { parseHostedPwaGuidance, type HostedPwaGuidance } from '../hosted-pwa/guidance.js'
+import { isHostedFrameBuffer } from '../hosted-pwa/protocol.js'
 
 export type PeerGatewayState =
   | 'unconfigured'
@@ -165,7 +167,20 @@ export interface PeerEngineOptions {
   edgeRelayOrigin?: string | null
   onHostedFrame?: (bytes: Buffer) => void
   onHostedReceiveReady?: (edge: { origin: string; generation: number }) => void
+  onHostedGuidance?: (guidance: HostedPwaGuidance | null) => void
+  onHostedUpdated?: () => void
   onLeave?: () => void
+  onTelemetryError?: (ev: {
+    subsystem: 'peer_ws' | 'peer_punch' | 'peer_relay'
+    errorCode:
+      | 'key_mismatch'
+      | 'ws_handshake_failed'
+      | 'ws_keepalive_timeout'
+      | 'ws_denied'
+      | 'version_incompatible'
+      | 'punch_timeout'
+      | 'quota_exceeded'
+  }) => void
 }
 
 export interface PeerEngineLeaveResult {
@@ -604,6 +619,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     punch?.dropPeer(member.nodeId)
     schedulePathReport()
     log(`peer engine: TOFU key-mismatch for ${member.nodeId} — blocked locally until trustPeer()`)
+    try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: 'key_mismatch' }) } catch {}
   }
 
   const selfLanIpSignature = (): string => {
@@ -883,6 +899,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       client = new WsClient(`${net.gatewayWsUrl.replace(/\/+$/, '')}/peer/v1/ws`, {}, { maxPendingBytes: 16 * 1024 * 1024 })
     } catch (err) {
       log(`peer engine: ws dial failed: ${err instanceof Error ? err.message : String(err)}`)
+      try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: 'ws_handshake_failed' }) } catch {}
       gatewayState = 'offline'
       scheduleReconnect()
       return
@@ -903,15 +920,22 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         authTimedOut = true
         gatewayState = 'offline'
         log('peer engine: gateway authentication timeout')
+        try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: 'ws_keepalive_timeout' }) } catch {}
         client.close(1000, 'authentication timeout')
       }, wsAuthTimeoutMs)
     })
     client.on('message', (data, isBinary) => {
       if (ws !== client || authTimedOut) return
       if (isBinary) {
+        if (gatewayState !== 'authorized') return
+        const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer)
+        if (isHostedFrameBuffer(buf)) {
+          options.onHostedFrame?.(buf)
+          return
+        }
         // 二进制帧只属于已入网连接；网关对挂起连接本来就不路由，这里再
         // 过一遍 TOFU 闸：非 eligible 成员的帧一律不进 mux。
-        if (gatewayState !== 'authorized' || mux === null) return
+        if (mux === null) return
         receiveRelayFrame(data)
         return
       }
@@ -945,6 +969,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     })
     client.on('error', (err) => {
       log(`peer engine: gateway ws error: ${err.message}`)
+      try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: 'ws_handshake_failed' }) } catch {}
     })
   }
 
@@ -1125,7 +1150,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         }
         armPathReport()
         schedulePathReport()
+        options.onHostedGuidance?.(parseHostedPwaGuidance(message['hostedPwa']))
       } else {
+        options.onHostedGuidance?.(null)
         selfContinuityId = null
         for (const existingId of [...members.keys()]) memberGone(existingId)
         if (status === 'pending') {
@@ -1142,6 +1169,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
           gatewayState = 'paused'
         }
       }
+      return
+    }
+    if (type === 'hosted-pwa-updated' && gatewayState === 'authorized') {
+      options.onHostedUpdated?.()
       return
     }
     if (edgeRelayEnabled && gatewayState === 'authorized' && edgeRelay.handle(message)) return
@@ -1171,6 +1202,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
           options.relayPool.unmountVirtual(id)
         }
         log(`peer engine: gateway version incompatible (${reason}) — retrying in 5m`)
+        try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: 'version_incompatible' }) } catch {}
         if (incompatibleRetryTimer !== null) clock.clearTimeout(incompatibleRetryTimer)
         incompatibleRetryTimer = clock.setTimeout(() => {
           incompatibleRetryTimer = null
@@ -1231,6 +1263,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       relayQuotaExhausted = false
       gatewayState = 'revoked'
       log(`peer engine: gateway denied (${reason || 'no reason'})`)
+      try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: 'ws_denied' }) } catch {}
       return
     }
     if (type === 'paused') {
@@ -1248,7 +1281,11 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       return
     }
     if (type === 'relay-quota-status' && gatewayState === 'authorized') {
-      relayQuotaExhausted = message['exhausted'] === true
+      const nextExhausted = message['exhausted'] === true
+      if (nextExhausted && !relayQuotaExhausted) {
+        try { options.onTelemetryError?.({ subsystem: 'peer_relay', errorCode: 'quota_exceeded' }) } catch {}
+      }
+      relayQuotaExhausted = nextExhausted
       return
     }
     if (gatewayState !== 'authorized') return
@@ -1579,6 +1616,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
 
   const onPunchFallback = (nodeId: string): void => {
     log(`peer engine: punch fallback ${nodeId} (window expired)`)
+    try { options.onTelemetryError?.({ subsystem: 'peer_punch', errorCode: 'punch_timeout' }) } catch {}
     const member = members.get(nodeId)
     if (member === undefined) return
     member.path = 'relay'
@@ -1664,6 +1702,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     if (member.directMissedPings < 2) return
     if (member.directActive) {
       demoteDirect(member, 'path-lost', 'keepalive unanswered ×2')
+      try { options.onTelemetryError?.({ subsystem: 'peer_punch', errorCode: 'ws_keepalive_timeout' }) } catch {}
     } else {
       member.directGoodStreak = 0
     }
@@ -2277,7 +2316,18 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     },
 
     sendHostedFrame(bytes: Uint8Array): boolean {
-      return edgeRelay.sendHostedFrame(bytes)
+      if (edgeRelayEnabled && edgeRelay.relayId !== null) {
+        return edgeRelay.sendHostedFrame(bytes)
+      }
+      if (ws !== null && ws.state === 'open' && gatewayState === 'authorized') {
+        try {
+          ws.send(bytes)
+          return true
+        } catch {
+          return false
+        }
+      }
+      return false
     },
 
     hostedContext() {

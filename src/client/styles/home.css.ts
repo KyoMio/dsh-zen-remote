@@ -1,3 +1,5 @@
+import { CONVERSATION_HEADER } from '../compat/conversation-header.ts'
+
 // home — phone-only app shell (S1, 2026-08-17): the full-screen session list
 // and the two-level page stack. Appended LAST so its rules win the ties
 // against the shared <=1023px block in layout/compat/misc.
@@ -130,7 +132,7 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     background: var(--dsw-alias-bg-base, #ffffff);
     color: var(--dsw-alias-label-primary, inherit);
     padding-top: var(--mnav-sat);
-    transform: translateX(0);
+    transform: none;
     opacity: 1;
     transition:
       transform .3s var(--ds-ease-in-out, ease-in-out),
@@ -169,13 +171,11 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
      The gate is this page's own marker: data-view="session" means a session
      is open, so the rule lapses exactly when the host header is wanted again
      (verified: entering a session restores display:grid, the back button in
-     that header stays tappable, and going back hides it once more). Two
-     selectors on purpose — the class suffix survives CSS-module hash renames,
-     the structural one survives a rename of the class itself. */
-  [data-mobile-nav="frame"]:not([data-mobile-view="session"]) header[class*="_header"],
-  [data-mobile-nav="frame"]:not([data-mobile-view="session"]) header:has([class*="_titleRow"]),
-  body:has([data-mobile-nav="home"]:not([data-view="session"])) [data-mobile-nav="frame"] header[class*="_header"],
-  body:has([data-mobile-nav="home"]:not([data-view="session"])) [data-mobile-nav="frame"] header:has([class*="_titleRow"]) {
+     that header stays tappable, and going back hides it once more).
+     The conversation.header slot excludes the question card, which also
+     has a header with the _header class suffix. */
+  [data-mobile-nav="frame"]:not([data-mobile-view="session"]) ${CONVERSATION_HEADER},
+  body:has([data-mobile-nav="home"]:not([data-view="session"])) [data-mobile-nav="frame"] ${CONVERSATION_HEADER} {
     display: none !important;
   }
   @media (prefers-reduced-motion: reduce) {
@@ -296,8 +296,6 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     position: relative;
     overflow: hidden;
     border-radius: 22px;
-    content-visibility: auto;
-    contain-intrinsic-size: 0 68px;
     /* The list is a flex column: without this, an overflowing list SHRINKS
        every row and the clip above slices the squashed card's bottom edge
        flat (real-device report, 2026-08-25). Rows keep natural height; the
@@ -321,7 +319,6 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     position: relative;
     z-index: 1;
     transition: transform .22s var(--ds-ease-out, ease-out);
-    will-change: transform;
   }
   /* Inset pill, not a full-bleed slab (real-device feedback: hard edges).
      5px breathing room on three sides inside the 88px reveal; its own
@@ -342,8 +339,16 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     font-weight: 600;
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
+    visibility: hidden;
+    transform: translateX(88px);
     transition: transform .22s var(--ds-ease-out, ease-out);
+  }
+  [data-mobile-nav="home-swipe"][data-swiping="1"] [data-mobile-nav="home-swipe-card"],
+  [data-mobile-nav="home-swipe"][data-swiping="1"] [data-mobile-nav="home-archive"] {
     will-change: transform;
+  }
+  [data-mobile-nav="home-swipe"][data-swiping="1"] [data-mobile-nav="home-archive"] {
+    visibility: visible;
   }
   [data-mobile-nav="home-archive"]:active {
     filter: brightness(.9);
@@ -793,6 +798,110 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     cursor: pointer;
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
+  }
+
+  [data-mobile-nav="conn-banner"] {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 2px 16px 8px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    border: 1px solid rgba(61, 92, 255, .24);
+    background: rgba(61, 92, 255, .08);
+    color: var(--dsw-alias-label-primary, #111318);
+    font-size: 12.5px;
+    line-height: 1.35;
+    flex: 0 0 auto;
+  }
+  [data-mobile-nav="session-conn-banner"] {
+    position: fixed;
+    top: calc(var(--mnav-sat) + 52px);
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 25;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    max-width: calc(100vw - 32px);
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid rgba(61, 92, 255, .28);
+    background: var(--dsw-alias-bg-base, rgba(255, 255, 255, .96));
+    color: var(--dsw-alias-label-primary, #111318);
+    font-size: 12px;
+    line-height: 1.3;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, .14);
+    pointer-events: auto;
+  }
+  [data-mobile-nav="conn-banner"][data-state="disconnected"],
+  [data-mobile-nav="conn-banner"][data-state="offline"],
+  [data-mobile-nav="session-conn-banner"][data-state="disconnected"],
+  [data-mobile-nav="session-conn-banner"][data-state="offline"] {
+    border-color: rgba(217, 119, 6, .34);
+    background: rgba(217, 119, 6, .12);
+  }
+  body[data-ds-dark-theme] [data-mobile-nav="conn-banner"],
+  html[data-ds-theme-source="dark"] [data-mobile-nav="conn-banner"] {
+    border-color: rgba(110, 139, 255, .28);
+    background: rgba(110, 139, 255, .14);
+    color: var(--dsw-alias-label-primary, #f4f5f7);
+  }
+  body[data-ds-dark-theme] [data-mobile-nav="session-conn-banner"],
+  html[data-ds-theme-source="dark"] [data-mobile-nav="session-conn-banner"] {
+    border-color: rgba(110, 139, 255, .32);
+    background: rgba(28, 30, 36, .95);
+    color: var(--dsw-alias-label-primary, #f4f5f7);
+  }
+  body[data-ds-dark-theme] [data-mobile-nav="conn-banner"][data-state="disconnected"],
+  body[data-ds-dark-theme] [data-mobile-nav="conn-banner"][data-state="offline"],
+  body[data-ds-dark-theme] [data-mobile-nav="session-conn-banner"][data-state="disconnected"],
+  body[data-ds-dark-theme] [data-mobile-nav="session-conn-banner"][data-state="offline"] {
+    border-color: rgba(245, 158, 11, .38);
+    background: rgba(245, 158, 11, .16);
+  }
+  [data-mobile-nav="conn-banner-dot"] {
+    width: 7px;
+    height: 7px;
+    flex: none;
+    border-radius: 999px;
+    background: #3D5CFF;
+    animation: dsh-conn-pulse 1.4s ease-in-out infinite;
+  }
+  [data-state="disconnected"] [data-mobile-nav="conn-banner-dot"],
+  [data-state="offline"] [data-mobile-nav="conn-banner-dot"] {
+    background: #d97706;
+    animation: none;
+  }
+  [data-mobile-nav="conn-banner-text"] {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  [data-mobile-nav="conn-banner-retry"] {
+    flex: none;
+    padding: 3px 10px;
+    border: none;
+    border-radius: 999px;
+    background: rgba(217, 119, 6, .18);
+    color: inherit;
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+  @keyframes dsh-conn-pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: .35; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    [data-mobile-nav="conn-banner-dot"] {
+      animation: none;
+    }
   }
 }
 `

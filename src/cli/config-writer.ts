@@ -20,6 +20,7 @@ export const ENV_VAR_BY_FIELD: Readonly<Partial<Record<keyof ZenRemoteConfig, st
   pushSessionName: 'DSH_PUSH_SESSION_NAME',
   maxServers: 'LAN_GATE_MAX_SERVERS',
   logLevel: 'LAN_GATE_LOG_LEVEL',
+  telemetryEnabled: 'ZR_TELEMETRY',
 }
 
 export interface WriteCliConfigOptions {
@@ -224,7 +225,12 @@ export function writeCliConfig(options: WriteCliConfigOptions): WriteCliConfigRe
     const sources = snapshot.sources as Record<string, ConfigSource>
     for (const key of targetKeys) {
       if (sources[key] !== 'env') continue
-      return { ok: false, code: 'env-shadowed', field: key, envVar: ENV_VAR_BY_FIELD[key as keyof ZenRemoteConfig] ?? key }
+      let envVar = ENV_VAR_BY_FIELD[key as keyof ZenRemoteConfig] ?? key
+      if (key === 'telemetryEnabled') {
+        const dnt = env.DO_NOT_TRACK?.trim().toLowerCase()
+        if (dnt === '1' || dnt === 'true') envVar = 'DO_NOT_TRACK'
+      }
+      return { ok: false, code: 'env-shadowed', field: key, envVar }
     }
 
     const merged: Record<string, unknown> = { ...readFileAt(options.dshHome) }

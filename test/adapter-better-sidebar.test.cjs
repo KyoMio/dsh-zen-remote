@@ -120,9 +120,11 @@ test('PB-15: the 0.26.0 additions carry the right dispositions; both versions no
   // outside `versions`, so each list entry must normalize clean. 0.30.1 and
   // 0.33.0 are wire-identical to 0.30.0 (same `394de9f588d37092` surface
   // digest).
-  const { adapter } = await loadAdapter()
-  assert.deepEqual(adapter.versions, ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0'])
-  for (const version of ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0']) {
+  const { adapter, rawAdapter } = await loadAdapter()
+  assert.equal(rawAdapter.defaultConsent, true, 'dsh-better-sidebar adapter defaults whole-machine consent ON')
+  assert.equal(adapter.defaultConsent, true)
+  assert.deepEqual(adapter.versions, ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4'])
+  for (const version of ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4']) {
     const core = await importLib('plugin-adapter-core.js')
     const adaptersMod = await importLib('adapters/index.js')
     const raw = adaptersMod.ADAPTERS.find((entry) => entry.plugin === 'dsh-better-sidebar')
@@ -208,6 +210,7 @@ const SURFACE_DIGEST_BY_VERSION = {
   '0.30.1': '394de9f588d37092',
   '0.33.0': '394de9f588d37092',
   '0.34.0-alpha.0': '4988812a1d408484',
+  '0.34.0-alpha.4': '3a32d16ca2975659',
 }
 
 async function loadAdapter(version = '0.25.0') {
@@ -1264,7 +1267,7 @@ test('0.34.0-alpha.0: the surface digest is whitelisted; the extractor widened n
   // byte-identical digest (excluding the requiresSurface-gated 0.34 routes).
   const pre34Only = { ...raw, routes: raw.routes.filter((route) => route.requiresSurface === undefined) }
   for (const version of raw.versions) {
-    if (version === '0.34.0-alpha.0') continue
+    if (version === '0.34.0-alpha.0' || version === '0.34.0-alpha.4') continue
     const gated = core.normalizeAdapter(raw, version, { surfaceDigest: SURFACE_DIGEST_BY_VERSION[version] })
     const baseline = core.normalizeAdapter(pre34Only, version)
     assert.equal(gated.digest, baseline.digest, `${version} keeps pre-0.34 digest byte-identical`)
@@ -1405,6 +1408,131 @@ test('PB-27 r4: the panel hint is scoped to the clue surface alone — an annota
   } finally {
     handle.uninstall()
     await host.stop()
+  }
+})
+
+// ---- 0.34.0-alpha.4: official sidechat digest, clues share gates, forwarding ----
+
+test('0.34.0-alpha.4: digest is whitelisted, gated clues/share routes stay active, and forwarding/denies hold across both halves', async () => {
+  const core = await importLib('plugin-adapter-core.js')
+  const surfaceMod = await importLib('adapters/dsh-better-sidebar/surface.js')
+  const adaptersMod = await importLib('adapters/index.js')
+  const raw = adaptersMod.ADAPTERS.find((entry) => entry.plugin === 'dsh-better-sidebar')
+  assert.equal(typeof raw.surfaces['3a32d16ca2975659'], 'string', 'the 0.34.0-alpha.4 generation is whitelisted')
+
+  const sharePaths = [
+    '/sidebar/clues/share/export-preview',
+    '/sidebar/clues/share/export',
+    '/sidebar/clues/share/import-preview',
+    '/sidebar/clues/share/import',
+  ]
+  const listed = core.normalizeAdapter(raw, '0.34.0-alpha.4', { surfaceDigest: '3a32d16ca2975659' })
+  assert.equal(listed.declaration.version, '0.34.0-alpha.4')
+  for (const sharePath of sharePaths) {
+    assert.ok(listed.routes.some((route) => route.path === sharePath), `${sharePath} is retained on 0.34.0-alpha.4`)
+  }
+  const unlisted = core.normalizeAdapter(raw, '0.34.0-alpha.5', { surfaceDigest: '3a32d16ca2975659' })
+  assert.equal(unlisted.declaration.version, '0.34.0-alpha.5')
+  for (const sharePath of sharePaths) {
+    assert.ok(unlisted.routes.some((route) => route.path === sharePath), `${sharePath} is retained for unlisted 0.34.0-alpha.4 wire-identical builds`)
+  }
+
+  const auditBundle = '/tmp/bs-alpha4-audit/pkg-side/package/lib/index.js'
+  if (fs.existsSync(auditBundle)) {
+    const surface = surfaceMod.extractBetterSidebarSurface(fs.readFileSync(auditBundle, 'utf8'))
+    assert.equal(surfaceMod.surfaceLooksHealthy(surface), true, 'alpha.4 bundle surface meets health threshold')
+    assert.equal(surfaceMod.betterSidebarSurfaceDigest(surface), '3a32d16ca2975659', 'alpha.4 bundle hashes to expected digest')
+  }
+
+  // Client half: deny hook + forward wall with panelHint=local + normal forwarding
+  const host = await startFakeHost()
+  const relay = fakeRelayClient()
+  const handle = await installedIntercept(host, relay, listed, { currentSession: virtual('session-a') })
+  try {
+    const clueDeny = await host.get('/sidebar/api/clues.list', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ workspaceId: 'ws-1' }),
+    })
+    assert.equal(clueDeny.status, 503)
+    assert.equal((await clueDeny.json()).error.reason, 'remote-clues-unsupported')
+
+    for (const sharePath of sharePaths) {
+      const shareDeny = await host.get(sharePath, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ workspaceId: 'ws-1' }),
+      })
+      assert.equal(shareDeny.status, 503, `${sharePath} refuses via deny hook`)
+      assert.equal((await shareDeny.json()).error.reason, 'remote-clues-unsupported')
+
+      const shareWall = await host.get(`${sharePath}?sessionId=${encodeURIComponent(virtual('session-a'))}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-zen-remote-panel-session': 'local' },
+        body: JSON.stringify({ workspaceId: 'ws-1' }),
+      })
+      assert.equal(shareWall.status, 503, `${sharePath} refuses on client forward wall even with panelHint=local`)
+      assert.equal((await shareWall.json()).error.reason, 'remote-clues-unsupported')
+    }
+    assert.equal(relay.forwarded.length, 0, 'no clue or share route crossed the relay')
+
+    const tree = await host.get('/sidebar/api/fs.tree', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: virtual('session-a'), path: 'src' }),
+    })
+    assert.equal(tree.status, 200)
+    assert.equal(relay.forwarded.length, 1)
+    assert.equal(JSON.parse(relay.forwarded[0].body).sessionId, 'session-a')
+
+    const translateHookVerdict = raw.client.request({
+      method: 'POST',
+      pathname: '/sidebar/api/selection.translate',
+      route: raw.routes[0],
+      query: new URLSearchParams(),
+      body: { sessionId: 'session-a', text: 'hello', language: 'zh' },
+    })
+    assert.deepEqual(translateHookVerdict, { allow: true, headerTimeoutMs: 120_000 })
+  } finally {
+    handle.uninstall()
+    await host.stop()
+  }
+
+  // Server half: clues.* and share routes refuse 403; changes.ops strips wait & cwd; fs.tree forwards
+  const loopbackHits = []
+  const server = await startServerSide({ loopbackHits, adapterVersion: '0.34.0-alpha.4' })
+  try {
+    const clueSrv = await server.pluginPost('/sidebar/api/clues.list', '', {
+      body: JSON.stringify({ sessionId: 'session-a', workspaceId: 'ws-1' }),
+    })
+    assert.equal(clueSrv.status, 403)
+    assert.equal((await clueSrv.json()).error.code, 'remote-clues-unsupported')
+
+    for (const sharePath of sharePaths) {
+      const shareSrv = await server.pluginPost(sharePath, 'sessionId=session-a', {
+        body: JSON.stringify({ workspaceId: 'ws-1' }),
+      })
+      assert.equal(shareSrv.status, 403, `${sharePath} refuses 403 on server half`)
+      assert.equal((await shareSrv.json()).error.code, 'remote-clues-unsupported')
+    }
+    assert.equal(loopbackHits.length, 0)
+
+    const opsSrv = await server.pluginPost('/sidebar/api/changes.ops', '', {
+      body: JSON.stringify({ sessionId: 'session-a', afterSeq: 3, wait: true, cwd: '/leaked' }),
+    })
+    assert.equal(opsSrv.status, 200)
+    const opsBody = JSON.parse(loopbackHits[0].body)
+    assert.equal(opsBody.wait, undefined)
+    assert.equal(opsBody.cwd, undefined)
+    assert.equal(opsBody.afterSeq, 3)
+
+    const treeSrv = await server.pluginPost('/sidebar/api/fs.tree', '', {
+      body: JSON.stringify({ sessionId: 'session-a', path: 'src' }),
+    })
+    assert.equal(treeSrv.status, 200)
+    assert.equal(loopbackHits.length, 2)
+  } finally {
+    await server.stop()
   }
 })
 

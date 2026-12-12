@@ -116,6 +116,7 @@ export interface InstallPluginRouteInterceptOptions {
      * keyed by `${kind}:${plugin}:${reason}`; defaults to 5 minutes (`0` disables). */
     refusalLogWindowMs?: number;
     now?: () => number;
+    onTelemetryRefusal?: (reason: string) => void;
 }
 export interface PluginRouteInterceptHandle {
     uninstall(): void;

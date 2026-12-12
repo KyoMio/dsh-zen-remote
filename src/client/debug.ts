@@ -1,3 +1,4 @@
+import { CONVERSATION_HEADER } from './compat/conversation-header.ts'
 import type { ClientContext } from './compat/types.ts'
 import { COMPOSER_INPUT_SELECTOR } from './compat/composer-input.ts'
 /**
@@ -166,7 +167,7 @@ export function installDebugBadge(ctx: ClientContext): void {
         `css ${q(PLUGIN_STYLE_SELECTOR)}  frame ${!!frame}`,
         `previewCol ${vis('[data-aionui-preview-col]')}  explorerCol ${vis('[data-aionui-explorer-col]')}`,
         `previewOpen ${frame?.hasAttribute('data-aionui-preview-open') ?? '?'}  explorerOpen ${frame?.hasAttribute('data-aionui-explorer-open') ?? '?'}  previewFull ${frame?.hasAttribute('data-mobile-preview-full') ?? '?'}`,
-        `header ${vis('[data-phase] header')} h${Math.round(document.querySelector('[data-phase] header')?.getBoundingClientRect().height ?? 0)}  composer ${q(COMPOSER_INPUT)}`,
+        `header ${vis(CONVERSATION_HEADER)} h${Math.round(document.querySelector(CONVERSATION_HEADER)?.getBoundingClientRect().height ?? 0)}  composer ${q(COMPOSER_INPUT)}`,
         `sat ${getComputedStyle(document.documentElement).getPropertyValue('--mnav-sat').trim() || '?'}  sab ${getComputedStyle(document.documentElement).getPropertyValue('--mnav-sab').trim() || '?'}`,
         (() => {
           /* Bottom-gap forensics: real env values + who ends where. */
@@ -215,7 +216,7 @@ export function installDebugBadge(ctx: ClientContext): void {
                normal compensation is in force. */
             `sunk? ${document.documentElement.dataset.mnavSunk ?? 'n/a'} standalone ${matchMedia('(display-mode: standalone)').matches} sabOvr ${document.documentElement.style.getPropertyValue('--mnav-sab') || '(env)'}`,
             `statusBarMeta ${document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]')?.getAttribute('content') ?? 'none'} themeMetas ${(document.head ?? document).querySelectorAll('meta[name="theme-color"]').length} vp ${document.querySelector('meta[name="viewport"]')?.getAttribute('content') ?? 'none'}`,
-            `frameTop ${topOf('[data-mobile-nav="frame"]')} padTop ${framePadTop} headerTop ${topOf('[data-phase] header')} homeTopY ${topOf('[data-mobile-nav="home-top"]')}`,
+            `frameTop ${topOf('[data-mobile-nav="frame"]')} padTop ${framePadTop} headerTop ${topOf(CONVERSATION_HEADER)} homeTopY ${topOf('[data-mobile-nav="home-top"]')}`,
             `botFrame ${bottomOf('[data-mobile-nav="frame"]')} composer ${bottomOf(COMPOSER_INPUT)}`,
             `taB ${pair(COMPOSER_INPUT)} cardB ${pair('[data-slot="conversation.composer.bar"] [class$="_card"]')}`,
             `barB ${pair('[data-slot="conversation.composer.bar"] > [class$="_root"]')} seatB ${pair('[class$="_composerSeat"]')} scrollB ${pair('[class$="_scrollBody"]')}`,

@@ -26,7 +26,16 @@
       iosBody: '在 iPhone 上，推送通知只对「添加到主屏幕」后的应用生效。请先用 Safari 的分享菜单添加到主屏幕，再从主屏图标打开本页。',
       on: '开启',
       off: '暂不',
-      close: '知道了'
+      close: '知道了',
+      preparing: '正在准备工作区…',
+      slow: '加载时间较长，可以继续等待或重试',
+      bootFailed: '页面加载失败，请重试',
+      offline: '网络已断开，请检查网络连接',
+      desktopOffline: '电脑端未在线，请确认电脑已唤醒',
+      edgeOutage: '暂时无法连接，请稍后重试',
+      paused: '托管接入已暂停，请检查电脑端状态',
+      authLost: '配对已失效，请重新配对',
+      pair: '重新配对'
     },
     en: {
       unsupported: 'This browser does not support push notifications',
@@ -38,7 +47,16 @@
       iosBody: 'On iPhone, push notifications only work for apps added to the Home Screen. First use Safari’s Share menu to add this page to the Home Screen, then open it from the Home Screen icon.',
       on: 'Enable',
       off: 'Not now',
-      close: 'Got it'
+      close: 'Got it',
+      preparing: 'Preparing your workspace…',
+      slow: 'This is taking longer than usual. You can wait or retry.',
+      bootFailed: 'The page couldn’t load. Please try again.',
+      offline: 'You’re offline. Check your connection.',
+      desktopOffline: 'Your computer is offline. Check that it’s awake.',
+      edgeOutage: 'Unable to connect. Please try again later.',
+      paused: 'Hosted access is paused. Check your computer.',
+      authLost: 'Your pairing has expired. Pair this device again.',
+      pair: 'Pair again'
     }
   }[LANG]
 
@@ -57,7 +75,12 @@
         }).catch(function () {})
       }
       navigator.serviceWorker.addEventListener('message', function (ev) {
-        if (ev && ev.data && ev.data.type === 'dsh-pwa-auth-lost') {
+        if (!ev || !ev.data) return
+        if (ev.data.type === 'dsh-pwa-auth-lost') {
+          reportPwaDiag('sw-auth-lost', '')
+          authLost = true
+          stopBootGuard()
+          showBoot('issue', T.authLost)
           try {
             localStorage.removeItem('dsh-mobile-nav.session-list')
             localStorage.removeItem('dsh-mobile-nav.harvested-chips')
@@ -65,6 +88,21 @@
             localStorage.removeItem('dsh-mobile-nav.workspace-title')
           } catch (e) {}
           location.replace('/')
+          return
+        }
+        if (ev.data.type === 'dsh-pwa-revalidation-status') {
+          window.__DSH_PWA__.revalidationStatus = ev.data
+          if (ev.data.status === 'unreachable') reportPwaDiag('sw-unreachable', ev.data.reason || '')
+          if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+            try {
+              window.dispatchEvent(new CustomEvent('dsh-pwa:revalidation-status', { detail: ev.data }))
+            } catch (e) {}
+          }
+          return
+        }
+        if (ev.data.type === 'dsh-pwa-shell-updated' || ev.data.type === 'dsh-pwa-entry-changed') {
+          reportPwaDiag('sw-shell-updated', '')
+          handleShellUpdatedReload(ev.data.type === 'dsh-pwa-entry-changed')
         }
       })
       navigator.serviceWorker.register('/pwa/sw.js', { scope: '/' }).then(function (reg) {
@@ -77,17 +115,16 @@
         }
         return navigator.serviceWorker.ready
       }).then(function (readyReg) {
-        if (!document.getElementById('root')) return
+        if (window.__DSH_PWA__.shellChecked || !document.getElementById('root')) return
         var active = (readyReg && readyReg.active) || navigator.serviceWorker.controller
         if (active && typeof active.postMessage === 'function') {
-          active.postMessage({ type: 'dsh-warm-shell' })
+          var entry = typeof document.querySelector === 'function' && document.querySelector('script[type="module"][src]')
+          active.postMessage({ type: 'dsh-warm-shell', entry: entry && entry.src })
         }
       }).catch(function (err) {
         console.warn('[dsh-pwa] SW registration failed:', err)
       })
     }
-    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootSw)
-    else bootSw()
   }
 
   // A paired device defaults to kind "auto" — the gateway never sets
@@ -97,6 +134,285 @@
   // app.css's own `:not([data-lan-device="desktop"])` gate here instead:
   // anything that isn't explicitly desktop gets touch gestures.
   var isNonDesktop = document.documentElement.getAttribute('data-lan-device') !== 'desktop'
+  function isDesktopWidth() {
+    return typeof window.matchMedia === 'function' && window.matchMedia('(min-width: 1024px)').matches
+  }
+  function isRealUiMounted() {
+    var root = typeof document.getElementById === 'function' ? document.getElementById('root') : null
+    if (!root || !root.childElementCount) return false
+    if (
+      root.childElementCount === 1 &&
+      root.firstElementChild &&
+      typeof root.firstElementChild.hasAttribute === 'function' &&
+      root.firstElementChild.hasAttribute('data-dsh-boot')
+    ) {
+      return false
+    }
+    // React can mount the frame before the phone has rows or an empty state.
+    // An older client bundle signals this gap with its loading placeholder.
+    var home = typeof root.querySelector === 'function' && root.querySelector('[data-mobile-nav="home"]')
+    if (!home) return !(typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 767px)').matches)
+    if (home.getAttribute('aria-hidden') === 'true') return true
+    if (home.getAttribute('aria-busy') === 'true' || home.querySelector('[data-mobile-nav="home-loading"]')) return false
+    return Boolean(home.querySelector('[data-mobile-nav="home-row"]') || home.querySelector('[data-mobile-nav="home-empty"]'))
+  }
+  function isBootPageFailed() {
+    var root = typeof document.getElementById === 'function' ? document.getElementById('root') : null
+    if (!root || typeof root.querySelector !== 'function') return false
+    var bootEl = root.querySelector('[data-dsh-boot]')
+    if (!bootEl) return false
+    var txt = String(bootEl.textContent || '')
+    return txt.indexOf('Failed to load') !== -1 || txt.indexOf('web boot:') !== -1
+  }
+  var bootShell = null
+  var waitPhase = 'starting'
+  var bootGuardStopped = false
+  var authLost = false
+  var unreachableReason = null
+  var preparingTimer = null
+  var slowTimer = null
+  var guardPollTimer = null
+  var guardObserver = null
+  var postMountBlankTimer = null
+  var diagSent = 0
+
+  function connectionIssue() {
+    if (navigator.onLine === false) return T.offline
+    if (unreachableReason === 'desktop_offline') return T.desktopOffline
+    if (unreachableReason === 'entitlement_paused') return T.paused
+    return unreachableReason !== null ? T.edgeOutage : ''
+  }
+
+  function reportPwaDiag(ev, detail) {
+    try {
+      var fetchFn = window && typeof window.fetch === 'function'
+        ? window.fetch.bind(window)
+        : (typeof fetch === 'function' ? fetch : null)
+      if (diagSent >= 25 || !fetchFn) return
+      diagSent += 1
+      var root = typeof document.getElementById === 'function' ? document.getElementById('root') : null
+      var home = typeof document.querySelector === 'function' ? document.querySelector('[data-mobile-nav="home"]') : null
+      var txtRaw = root && typeof root.innerText === 'string'
+        ? root.innerText
+        : (document.body && typeof document.body.innerText === 'string' ? document.body.innerText : '')
+      var pwaObj = window.__DSH_PWA__
+      var st = pwaObj && typeof pwaObj.directStats === 'function' ? pwaObj.directStats() : null
+      var modeVal = st && st.mode ? String(st.mode) : (pwaObj && pwaObj.connectionState && pwaObj.connectionState.mode ? String(pwaObj.connectionState.mode) : '')
+      fetchFn('/pwa/diag', {
+        method: 'POST',
+        credentials: 'same-origin',
+        keepalive: true,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ev: String(ev || '').slice(0, 40),
+          detail: String(detail || '').slice(0, 80),
+          mode: modeVal.slice(0, 16),
+          rootCount: root ? root.childElementCount : -1,
+          hasHome: Boolean(home),
+          textLen: txtRaw.trim().length
+        })
+      }).catch(function () {})
+    } catch (e) {}
+  }
+  window.__DSH_PWA__.diag = reportPwaDiag
+
+  function isPostMountUiVisuallyBlank() {
+    var home = typeof document.querySelector === 'function' ? document.querySelector('[data-mobile-nav="home"]') : null
+    if (home && home.getAttribute('aria-hidden') !== 'true') return false
+    if (!isRealUiMounted()) return true
+    var root = document.getElementById('root')
+    // A fixed workspace can be visible even when its parent has no height.
+    if (typeof root.innerText === 'string') return !root.innerText.trim()
+    if (typeof root.getBoundingClientRect !== 'function') return false
+    var rect = root.getBoundingClientRect()
+    return !rect || rect.height < 40
+  }
+
+  var BOOT_ID = ['dsh', 'zen', 'boot'].join('-')
+  var retrySearch = '?__dsh_pwa_retry=1'
+  var retryStarted = false
+  var userInteracted = false
+  var entryFailed = false
+
+  function isRetryNavigation() {
+    return window.location && /(?:^\?|&)__dsh_pwa_retry=1(?:&|$)/.test(window.location.search)
+  }
+
+  function retryFromNetwork() {
+    if (window.location && typeof window.location.replace === 'function') {
+      window.location.replace('/' + retrySearch)
+    }
+  }
+
+  // Retain the gateway's element when detached. A later blank page or a
+  // lost pairing reuses its status, action and theme without a second layer.
+  function startBootShell(el) {
+    if (!el || !isNonDesktop || isDesktopWidth() || bootShell) return false
+    var msg = document.getElementById(BOOT_ID + '-msg')
+    var action = el.querySelector('[data-act="retry"]')
+    if (!msg || !action) return false
+    bootShell = { el: el, msg: msg, action: action, initial: msg.textContent }
+    action.addEventListener('click', function () {
+      if (authLost) location.replace('/')
+      else retryFromNetwork()
+    })
+    preparingTimer = setTimeout(function () {
+      waitPhase = 'preparing'
+      syncBootGuardState()
+    }, 8000)
+    slowTimer = setTimeout(function () {
+      waitPhase = 'slow'
+      syncBootGuardState()
+    }, 20000)
+    if (navigator.onLine === false) showBoot('issue', T.offline)
+    return true
+  }
+  if (isNonDesktop) window.__DSH_PWA__.startBootShell = startBootShell
+
+  function showBoot(state, text) {
+    if (!bootShell || isDesktopWidth()) return
+    var el = bootShell.el
+    if (bootShell.msg.textContent !== text) bootShell.msg.textContent = text
+    if (el.getAttribute('data-state') !== state) el.setAttribute('data-state', state)
+    bootShell.action.hidden = state !== 'slow' && state !== 'issue'
+    if (authLost) bootShell.action.textContent = T.pair
+    if (!el.parentNode) document.body.appendChild(el)
+  }
+
+  function syncPostMountBlankState() {
+    if (authLost || !bootShell) return
+    if (!isPostMountUiVisuallyBlank()) {
+      if (postMountBlankTimer) clearTimeout(postMountBlankTimer)
+      postMountBlankTimer = null
+      if (bootShell.el.parentNode) bootShell.el.remove()
+      return
+    }
+    if (postMountBlankTimer || bootShell.el.parentNode) return
+    postMountBlankTimer = setTimeout(function () {
+      postMountBlankTimer = null
+      if (authLost || !isPostMountUiVisuallyBlank()) return
+      reportPwaDiag('guard-blank', unreachableReason || 'empty-post-mount')
+      showBoot('issue', connectionIssue() || T.bootFailed)
+    }, 1500)
+  }
+
+  function stopBootGuard() {
+    bootGuardStopped = true
+    clearTimeout(preparingTimer)
+    clearTimeout(slowTimer)
+    if (guardPollTimer) clearInterval(guardPollTimer)
+    if (guardObserver) guardObserver.disconnect()
+  }
+
+  function onUiMounted() {
+    stopBootGuard()
+    if (bootShell) bootShell.el.remove()
+    reportPwaDiag('ui-mounted', '')
+    var root = document.getElementById('root')
+    if (!root || !bootShell || typeof MutationObserver !== 'function') return
+    var observer = new MutationObserver(syncPostMountBlankState)
+    observer.observe(root, { childList: true, subtree: true, attributeFilter: ['aria-hidden'] })
+    syncPostMountBlankState()
+  }
+
+  function syncBootGuardState() {
+    if (bootGuardStopped) return
+    if (isRealUiMounted()) {
+      onUiMounted()
+      return
+    }
+    if (entryFailed || isBootPageFailed()) {
+      showBoot('issue', T.bootFailed)
+      if (!retryStarted && !isRetryNavigation()) {
+        retryStarted = true
+        reportPwaDiag('boot-failed', entryFailed ? 'entry' : 'plugins')
+        retryFromNetwork()
+      }
+      return
+    }
+    if (!bootShell) return
+    var issue = connectionIssue()
+    if (issue) showBoot('issue', issue)
+    else showBoot(waitPhase, waitPhase === 'starting' ? bootShell.initial : T[waitPhase])
+  }
+
+  function handleShellUpdatedReload(entryChanged) {
+    if (!isNonDesktop || isDesktopWidth() || authLost || retryStarted || isRetryNavigation()) return
+    if (isRealUiMounted()) {
+      if (!entryChanged || userInteracted || !document.querySelector('[data-mobile-nav="home"][aria-hidden="false"]')) return
+    }
+    try {
+      if (typeof sessionStorage !== 'undefined' && typeof sessionStorage.getItem === 'function') {
+        var prevAt = Number(sessionStorage.getItem('dsh_shell_reload_at') || 0)
+        if (prevAt > 0 && Date.now() - prevAt < 15000) return
+        sessionStorage.setItem('dsh_shell_reload_at', String(Date.now()))
+      }
+    } catch (e) {}
+    retryStarted = true
+    retryFromNetwork()
+  }
+
+  function installBootConnectionGuard() {
+    if (!isNonDesktop || !document.body || isDesktopWidth()) return
+    if (typeof document.getElementById !== 'function' || bootGuardStopped) return
+    if (!document.getElementById('root')) {
+      stopBootGuard()
+      if (bootShell) bootShell.el.remove()
+      return
+    }
+    if (!bootShell) startBootShell(document.getElementById(BOOT_ID))
+    reportPwaDiag('boot', isRetryNavigation() ? 'retry' : 'interactive')
+    if (typeof window.addEventListener === 'function') {
+      var noteInteraction = function () { userInteracted = true }
+      window.addEventListener('pointerdown', noteInteraction, { once: true, capture: true })
+      window.addEventListener('keydown', noteInteraction, { once: true, capture: true })
+      window.addEventListener('error', function (ev) {
+        var target = ev && ev.target
+        if (!bootGuardStopped && target && target.tagName === 'SCRIPT' && target.type === 'module' &&
+            target === document.querySelector('script[type="module"][src]')) {
+          entryFailed = true
+          syncBootGuardState()
+          return
+        }
+        reportPwaDiag('pageerror', 'error')
+      }, true)
+    }
+    function syncConnection() {
+      if (authLost) return
+      if (!bootGuardStopped) syncBootGuardState()
+      else if (bootShell && bootShell.el.parentNode) showBoot('issue', connectionIssue() || T.bootFailed)
+    }
+    window.addEventListener('offline', syncConnection)
+    window.addEventListener('online', syncConnection)
+    window.addEventListener('dsh-pwa:revalidation-status', function (ev) {
+      var detail = ev && ev.detail
+      if (!detail) return
+      if (detail.status === 'reachable') unreachableReason = null
+      else if (detail.status === 'unreachable') unreachableReason = detail.reason || ''
+      else return
+      syncConnection()
+    })
+    if (typeof MutationObserver === 'function') {
+      guardObserver = new MutationObserver(syncBootGuardState)
+      guardObserver.observe(document.getElementById('root'), {
+        childList: true, subtree: true, characterData: true, attributeFilter: ['data-dsh-boot', 'aria-busy', 'aria-hidden']
+      })
+    } else if (typeof setInterval === 'function') {
+      guardPollTimer = setInterval(syncBootGuardState, 500)
+    }
+    syncBootGuardState()
+  }
+
+  function startBoot() {
+    installBootConnectionGuard()
+    if (typeof bootSw === 'function') bootSw()
+  }
+  if (document.readyState !== 'loading') startBoot()
+  else if (typeof document.addEventListener === 'function') {
+    // The parser reaches interactive before deferred modules finish downloading.
+    document.addEventListener('readystatechange', startBoot, { once: true })
+  }
+
   if (isNonDesktop) {
     var g = document.createElement('script')
     g.src = '/pwa/touch-gestures.js'
@@ -114,6 +430,7 @@
     var origFetch = window.fetch.bind(window)
     var prefetchPromise = origFetch('/api/session/list', {
       method: 'POST',
+      priority: 'high',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

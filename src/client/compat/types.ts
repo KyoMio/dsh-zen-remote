@@ -42,11 +42,11 @@ export interface MobileSessionRow {
   displayTitle: string
   cwd?: string
   parentId?: SessionId
-  // dsh 0.2.3-alpha.4 widened the durable origin vocabulary to 'subagent' | 'side'
-  // (the side-session classification). The only consumer read is the subagent
-  // filter in MobileHome, which compares against 'subagent' either way, so
-  // widening the mirror type is safe on every channel.
-  origin?: 'subagent' | 'side'
+  // dsh 0.2.3-alpha.4 widened the durable origin vocabulary to 'subagent' | 'side',
+  // and 0.3.0-alpha.1 adds 'rewind' (forked continuation of a retracted turn).
+  // The only consumer read is the subagent filter in MobileHome, which compares
+  // against 'subagent' either way, so widening the mirror type is safe on every channel.
+  origin?: 'subagent' | 'side' | 'rewind'
   running: boolean
   completed?: boolean
   blank: boolean
@@ -162,3 +162,19 @@ export type RenameResult = Promise<
  */
 export type UsePendingInteractions =
   <S>(sel: (m: ReadonlyMap<SessionId, unknown>) => S, eq?: (a: S, b: S) => boolean) => S
+
+/** Minimal structural mirror of `dsh-client-connection`'s connection state. */
+export type ConnectionStateLike = 'connected' | 'disconnected' | 'connecting'
+
+/** Optional `ctx.connection` handle resolved lazily when provided by the host. */
+export interface ConnectionLike {
+  readonly state: {
+    getSnapshot(): ConnectionStateLike | undefined
+    subscribe(listener: () => void): () => void
+  }
+  reconnect?(): void
+}
+
+/** Slot-injected selector hook matching `hooks: { connectionState }` -> `useConnectionState`. */
+export type UseConnectionState =
+  <S>(sel: (state: ConnectionStateLike | undefined) => S, eq?: (a: S, b: S) => boolean) => S

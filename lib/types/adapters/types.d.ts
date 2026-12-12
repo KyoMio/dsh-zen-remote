@@ -38,6 +38,10 @@ export interface BridgeAdapter {
      * part of the route-table digest — this is an admission credential, not a
      * wire contract. */
     surfaces?: Readonly<Record<string, string>>;
+    /** When true, server-scope whole-machine data consent defaults ON unless
+     * `pluginBridgeConsent[plugin]` is explicitly set in config. Other plugins
+     * default OFF. Never part of the route-table wire digest. */
+    defaultConsent?: boolean;
     /** The sub-client half: rewrite or refuse on the way OUT to the relay,
      * and map the answer's real session ids back to virtual form. */
     client?: {

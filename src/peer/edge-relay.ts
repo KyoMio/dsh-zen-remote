@@ -11,7 +11,7 @@ type Residence = { relayId: string; nodeId: string; generation: number; expiresA
 type TicketWaiter = (ticket: string | null) => void
 type Dialed = { ws: WsClient; generation: number; stun: unknown; maxFrameBytes: number }
 type EdgeObservation = { origin: string; generation: number; stun: unknown; maxFrameBytes: number }
-type ReceiveLink = Dialed & Endpoint
+type ReceiveLink = Dialed & Endpoint & { openedAt: number }
 export type RelayEdgeProbe = { relayId: string; name?: string; rttMs: number | null }
 
 const CONFIRM_PROBE_MS = 3_000
@@ -131,6 +131,8 @@ export class PeerEdgeRelay {
   #receivedCatalog = false
   #observations: RelayEdgeProbe[] = []
   #preferredRelayId: string | null = null
+  #preferredDrops = 0
+  #preferredRetryAt = 0
   #rescanAfterProbe = false
   #forceAutoSwitch = false
   #epoch = 0
@@ -173,6 +175,8 @@ export class PeerEdgeRelay {
     if (relayId !== null && !RELAY_ID_PATTERN.test(relayId)) return
     if (this.#preferredRelayId === relayId) return
     this.#preferredRelayId = relayId
+    this.#preferredDrops = 0
+    this.#preferredRetryAt = 0
     this.#forceAutoSwitch = relayId === null
     this.#candidate = null
     this.#currentMissStreak = 0
@@ -253,7 +257,9 @@ export class PeerEdgeRelay {
     if (recovering || confirming) {
       period = CONFIRM_PROBE_MS
     } else if (missingPreferred) {
-      period = now < this.#recoveryUntil ? CONFIRM_PROBE_MS : PREFERRED_RETRY_MS
+      period = this.#preferredRetryAt > now
+        ? this.#preferredRetryAt - now
+        : now < this.#recoveryUntil ? CONFIRM_PROBE_MS : PREFERRED_RETRY_MS
     } else if (this.#receiver === null) {
       const base = OFFLINE_BACKOFF_MS[Math.min(this.#offlineProbeStep, OFFLINE_BACKOFF_MS.length - 1)]!
       period = Math.min(60_000, Math.round(base * (0.85 + Math.random() * 0.3)))
@@ -338,9 +344,21 @@ export class PeerEdgeRelay {
       ws.once('close', (code) => {
         if (!ready) finish(null)
         if (epoch === this.#epoch && this.#receiver?.ws === ws) {
+          const now = Date.now()
+          if (this.#receiver.relayId === this.#preferredRelayId) {
+            // A successful handshake followed by an immediate drop is not
+            // recovery. Give active hosted downloads a stable fallback.
+            if (now - this.#receiver.openedAt < RECOVERY_WINDOW_MS) {
+              this.#preferredDrops = Math.min(this.#preferredDrops + 1, 4)
+              this.#preferredRetryAt = now + Math.min(IDLE_PROBE_MS, RECOVERY_WINDOW_MS * 2 ** this.#preferredDrops)
+            } else {
+              this.#preferredDrops = 0
+              this.#preferredRetryAt = 0
+            }
+          }
           this.#receiver = null
           this.#currentMissStreak = 0
-          this.#recoveryUntil = Date.now() + RECOVERY_WINDOW_MS
+          this.#recoveryUntil = now + RECOVERY_WINDOW_MS
           this.#scheduleProbe()
           this.opts.receiveRouteChanged(null)
           this.refresh()
@@ -456,7 +474,16 @@ export class PeerEdgeRelay {
           this.#candidate = null
           return
         }
-        candidates = [preferredEndpoint, ...available.filter((sample) => sample.relayId !== preferredId)]
+        const cooling = Date.now() < this.#preferredRetryAt
+        if (old?.ws.state === 'open' && this.#catalog.has(old.relayId)) {
+          // Re-dialing the live backup changes its generation and tears down
+          // every hosted TLS stream even when the preferred dial failed.
+          if (cooling || !available.some((sample) => sample.relayId === preferredId)) return
+          candidates = [preferredEndpoint]
+        } else {
+          const alternatives = available.filter((sample) => sample.relayId !== preferredId)
+          candidates = cooling ? [...alternatives, preferredEndpoint] : [preferredEndpoint, ...alternatives]
+        }
       } else {
         const forceSwitch = this.#forceAutoSwitch
         this.#forceAutoSwitch = false
@@ -502,7 +529,7 @@ export class PeerEdgeRelay {
         return
       }
       if (this.#epoch !== epoch || next.ws.state !== 'open') { next.ws.close(); return }
-      this.#receiver = { ...next, relayId: selected.relayId, origin: selected.origin }
+      this.#receiver = { ...next, relayId: selected.relayId, origin: selected.origin, openedAt: Date.now() }
       this.#offlineProbeStep = 0
       this.#currentMissStreak = 0
       this.opts.receiveRouteChanged({
@@ -537,6 +564,8 @@ export class PeerEdgeRelay {
     for (const [socket, timer] of this.#retiring) { clearTimeout(timer); socket.close() }
     this.#receiver?.ws.close()
     this.#receiver = null
+    this.#preferredDrops = 0
+    this.#preferredRetryAt = 0
     this.#candidate = null
     this.#currentMissStreak = 0
     this.#probe = null

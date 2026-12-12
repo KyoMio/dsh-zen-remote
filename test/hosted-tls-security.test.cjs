@@ -105,9 +105,19 @@ test('hosted TLS/H2 loopback listener, 32-conn cap, HMAC preface, VAPID promotio
   const seenUpstream = []
   let wsUpgraded = false
   const upstream = http.createServer((req, res) => {
-    seenUpstream.push({ url: req.url, headers: req.headers })
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-    res.end('<!doctype html><html><head><title>Test</title></head><body><div id="root">ok</div></body></html>')
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8')
+      seenUpstream.push({ url: req.url, method: req.method, headers: req.headers, body })
+      if (req.url === '/_dsh/zen-remote/admin/shares') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, shares: [], method: req.method }))
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><html><head><title>Test</title></head><body><div id="root">ok</div></body></html>')
+    })
   })
   upstream.on('upgrade', (req, socket) => {
     seenUpstream.push({ upgrade: true, url: req.url, headers: req.headers })
@@ -178,6 +188,40 @@ test('hosted TLS/H2 loopback listener, 32-conn cap, HMAC preface, VAPID promotio
     assert.equal(reloadOk.status, 200)
     assert.equal(JSON.parse(reloadOk.body).certLoaded, true)
 
+    // 1b. Unauthenticated crawler surface: /robots.txt blocks indexing and unpaired HTML carries X-Robots-Tag.
+    const robotsGet = await hostedH2Request(hostedPort, hostedSecret, routeId, '198.51.100.6', fqdn, certInfo.certPem, {
+      ':method': 'GET',
+      ':path': '/robots.txt'
+    })
+    assert.equal(robotsGet.status, 200)
+    assert.match(String(robotsGet.headers['content-type'] || ''), /^text\/plain/i)
+    assert.equal(robotsGet.headers['x-robots-tag'], 'noindex, nofollow')
+    assert.equal(robotsGet.body, 'User-agent: *\nDisallow: /\n')
+    assert.equal(seenUpstream.length, 0)
+
+    const robotsHead = await hostedH2Request(hostedPort, hostedSecret, routeId, '198.51.100.6', fqdn, certInfo.certPem, {
+      ':method': 'HEAD',
+      ':path': '/robots.txt'
+    })
+    assert.equal(robotsHead.status, 200)
+    assert.equal(robotsHead.headers['x-robots-tag'], 'noindex, nofollow')
+    assert.equal(robotsHead.body, '')
+
+    const unpairedHome = await hostedH2Request(hostedPort, hostedSecret, routeId, '198.51.100.6', fqdn, certInfo.certPem, {
+      ':method': 'GET',
+      ':path': '/'
+    })
+    assert.equal(unpairedHome.status, 401)
+    assert.equal(unpairedHome.headers['x-robots-tag'], 'noindex, nofollow')
+
+    const unpairedShares = await hostedH2Request(hostedPort, hostedSecret, routeId, '198.51.100.6', fqdn, certInfo.certPem, {
+      ':method': 'GET',
+      ':path': '/_dsh/zen-remote/admin/shares',
+      accept: 'application/json'
+    })
+    assert.equal(unpairedShares.status, 401)
+    assert.equal(seenUpstream.length, 0)
+
     // 2. Invalid/missing HMAC preface closes socket before TLS.
     const badSock = await connectHostedRaw(hostedPort, 'ZRH1 wrong 1 1.2.3.4 ' + '0'.repeat(64) + '\n')
     assert.equal(await waitSocketClose(badSock), true)
@@ -220,6 +264,36 @@ test('hosted TLS/H2 loopback listener, 32-conn cap, HMAC preface, VAPID promotio
     assert.equal(seenUpstream[0].headers['x-zen-remote-via'], 'gateway')
     assert.equal(seenUpstream[0].headers['x-forwarded-for'], '198.51.100.7')
 
+    // 4b. Authenticated /_dsh/zen-remote/admin/shares GET & POST pass hosted ingress with rewritten Origin.
+    const sharesGetRes = await hostedH2Request(hostedPort, hostedSecret, routeId, '198.51.100.7', fqdn, certInfo.certPem, {
+      ':method': 'GET',
+      ':path': '/_dsh/zen-remote/admin/shares',
+      accept: 'application/json',
+      cookie: cookieVal
+    })
+    assert.equal(sharesGetRes.status, 200)
+    assert.equal(JSON.parse(sharesGetRes.body).ok, true)
+    assert.equal(seenUpstream[1].url, '/_dsh/zen-remote/admin/shares')
+    assert.equal(seenUpstream[1].method, 'GET')
+    assert.equal(seenUpstream[1].headers['x-zen-remote-via'], 'gateway')
+
+    const sharesPostBody = JSON.stringify({ action: 'share', sessionId: 'sess-h2' })
+    const sharesPostRes = await hostedH2Request(hostedPort, hostedSecret, routeId, '198.51.100.7', fqdn, certInfo.certPem, {
+      ':method': 'POST',
+      ':path': '/_dsh/zen-remote/admin/shares',
+      origin: `https://${fqdn}`,
+      'sec-fetch-site': 'same-origin',
+      'content-type': 'application/json',
+      cookie: cookieVal
+    }, sharesPostBody)
+    assert.equal(sharesPostRes.status, 200)
+    assert.equal(JSON.parse(sharesPostRes.body).method, 'POST')
+    assert.equal(seenUpstream[2].url, '/_dsh/zen-remote/admin/shares')
+    assert.equal(seenUpstream[2].method, 'POST')
+    assert.equal(seenUpstream[2].headers['x-zen-remote-via'], 'gateway')
+    assert.equal(seenUpstream[2].headers.origin, `http://127.0.0.1:${upstreamPort}`)
+    assert.equal(seenUpstream[2].body, sharesPostBody)
+
     // 5. Security redline: all admin/local paths return 403 even with authenticated cookie & forged headers.
     const forbiddenPaths = [
       '/lan-gate/status',
@@ -232,6 +306,14 @@ test('hosted TLS/H2 loopback listener, 32-conn cap, HMAC preface, VAPID promotio
       '/pwa/push/send',
       '/_dsh/zen-remote/admin',
       '/_dsh/zen-remote/admin/settings',
+      '/_dsh/zen-remote/admin/pair',
+      '/_dsh/zen-remote/admin/status',
+      '/_dsh/zen-remote/admin/shares/',
+      '/_dsh/zen-remote/admin/shares/extra',
+      '/_dsh/zen-remote/admin/shares/../pair',
+      '/_dsh/zen-remote/admin/%73hares',
+      '/_DSH/zen-remote/admin/shares',
+      '/_dsh/zen-remote/admin//shares',
       '/_dsh/zen-remote/wizard',
       '/_dsh/zen-remote/hosted/direct-signal',
       '/foo/../_dsh/zen-remote/admin'
@@ -257,6 +339,14 @@ test('hosted TLS/H2 loopback listener, 32-conn cap, HMAC preface, VAPID promotio
     const badWsResp = await new Promise((r) => wsTlsBad.once('data', (d) => r(d.toString('utf8'))))
     assert.match(badWsResp, /^HTTP\/1\.1 403 /)
     wsTlsBad.destroy()
+
+    const wsRawSharesBad = await connectHostedRaw(hostedPort, hmacPreface(hostedSecret, routeId, 1, '198.51.100.7'))
+    const wsTlsSharesBad = tls.connect({ socket: wsRawSharesBad, servername: fqdn, ca: certInfo.certPem, ALPNProtocols: ['http/1.1'] })
+    await new Promise((r, j) => { wsTlsSharesBad.once('secureConnect', r); wsTlsSharesBad.once('error', j) })
+    wsTlsSharesBad.write(`GET /_dsh/zen-remote/admin/shares HTTP/1.1\r\nHost: ${fqdn}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nCookie: ${cookieVal}\r\n\r\n`)
+    const badSharesWsResp = await new Promise((r) => wsTlsSharesBad.once('data', (d) => r(d.toString('utf8'))))
+    assert.match(badSharesWsResp, /^HTTP\/1\.1 403 /)
+    wsTlsSharesBad.destroy()
 
     const wsRawOk = await connectHostedRaw(hostedPort, hmacPreface(hostedSecret, routeId, 1, '198.51.100.7'))
     const wsTlsOk = tls.connect({ socket: wsRawOk, servername: fqdn, ca: certInfo.certPem, ALPNProtocols: ['http/1.1'] })

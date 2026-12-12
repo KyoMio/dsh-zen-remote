@@ -491,7 +491,7 @@ async function waitForFile(filePath, predicate = () => true, timeoutMs = 3000) {
 }
 
 describe('T4 bootstrap supervisor & pack-release', () => {
-  test('1) 退出码 75 秒级热切到新版本且父进程不退出；2) 超时(120ms)与崩溃自动回滚并写 lastRollback', async () => {
+  test('1) 退出码 75 秒级热切到新版本且父进程不退出；2) 超时与崩溃自动回滚并写 lastRollback', async (t) => {
     const dataDir = makeExtractDir('t4-sup-data');
     const baseAppDir = makeExtractDir('t4-sup-base');
     fs.mkdirSync(path.join(baseAppDir, 'dist'), { recursive: true });
@@ -572,9 +572,13 @@ describe('T4 bootstrap supervisor & pack-release', () => {
     const supPromise = runBootstrapSupervisor({
       dataDir,
       baseAppDir,
-      verifyTimeoutMs: 120,
+      verifyTimeoutMs: 1000,
       signalTarget,
       env: { ...process.env, ZR_GATEWAY_DATA_DIR: dataDir },
+    });
+    t.after(async () => {
+      signalTarget.emit('SIGTERM');
+      assert.equal(await supPromise, 0);
     });
 
     await waitForFile(logFile, (c) => c.includes('boot:base:base'));
@@ -590,8 +594,7 @@ describe('T4 bootstrap supervisor & pack-release', () => {
     });
     fs.writeFileSync(path.join(dataDir, 'switch-to-0.3.0'), '1');
 
-    await waitForFile(logFile, (c) => c.includes('boot:0.3.0:hot-update'));
-    await new Promise((r) => setTimeout(r, 40));
+    await waitForFile(logFile, (c) => c.includes('boot:0.3.0:hot-update') && !readReleaseState(dataDir).pendingVerify);
     const after030 = readReleaseState(dataDir);
     assert.equal(after030.pendingVerify, false);
     assert.equal(after030.activeVersion, '0.3.0');
@@ -634,13 +637,9 @@ describe('T4 bootstrap supervisor & pack-release', () => {
     const afterCrashRb = readReleaseState(dataDir);
     assert.equal(afterCrashRb.activeVersion, '0.3.0');
     assert.equal(afterCrashRb.lastRollback?.failedVersion, '0.5.0');
-
-    signalTarget.emit('SIGTERM');
-    const exitCode = await supPromise;
-    assert.equal(exitCode, 0);
   });
 
-  test('3) 镜像升级后 baseVersion >= activeVersion 时「谁新跑谁」自动切回基础镜像', async () => {
+  test('3) 镜像升级后 baseVersion >= activeVersion 时「谁新跑谁」自动切回基础镜像', async (t) => {
     const dataDir = makeExtractDir('t4-newer-base-data');
     const baseAppDir = makeExtractDir('t4-newer-base-app');
     fs.mkdirSync(path.join(baseAppDir, 'dist'), { recursive: true });
@@ -676,20 +675,21 @@ describe('T4 bootstrap supervisor & pack-release', () => {
     const supPromise = runBootstrapSupervisor({
       dataDir,
       baseAppDir,
-      verifyTimeoutMs: 120,
+      verifyTimeoutMs: 1000,
       signalTarget,
       env: { ...process.env, ZR_GATEWAY_DATA_DIR: dataDir },
     });
 
+    t.after(async () => {
+      signalTarget.emit('SIGTERM');
+      assert.equal(await supPromise, 0);
+    });
     const ran = await waitForFile(path.join(dataDir, 'ran.txt'));
     assert.equal(ran, 'base:0.4.0');
     const state = readReleaseState(dataDir);
     assert.equal(state.activeVersion, null);
     assert.equal(state.pendingVerify, false);
     assert.equal(state.baseVersionSeen, '0.4.0');
-
-    signalTarget.emit('SIGTERM');
-    assert.equal(await supPromise, 0);
   });
 
   test('4) pack-release.mjs 产物可被 extractTarGzSafely 解包并通过 dist/main.js --self-check', () => {

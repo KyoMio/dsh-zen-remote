@@ -42,6 +42,7 @@ import {
   missingPluginVersionLabel,
   validNetworkSettingsDraft,
   quotaUsageLevel,
+  resolveInviteLinkState,
   resolvePairLink,
   summarizeMemberConnections,
   summarizeNetworkPairs,
@@ -266,6 +267,10 @@ function makeNetworkView(id, name, overrides = {}) {
     createdAt: '2026-01-01T00:00:00.000Z',
     joinKey: 'a'.repeat(64),
     joinUri: `zr-net://gw.local/${id}#${'a'.repeat(64)}`,
+    inviteExpiresAt: '2026-12-31T00:00:00.000Z',
+    inviteMaxUses: 10,
+    inviteUses: 0,
+    inviteExpired: false,
     gatewayUrl: 'http://gw.local',
     onlineDevices: 1,
     totalDevices: 3,
@@ -377,6 +382,9 @@ function makeAdminSettings(overrides = {}) {
     sessionTtlDays: 7,
     autoUpdateEnabled: true,
     forceRelay: false,
+    pwaTunnelEnabled: false,
+    pwaBaseDomain: null,
+    pwaAllowUserSubdomain: true,
     advancedTuning: {
       gateway: {
         defaultPeerDirectMaxRttMs: 300,
@@ -1982,10 +1990,12 @@ describe('invite expiry localization', () => {
     assert.equal(inviteExpiryDelay('invalid', now), 0);
   });
 
-  test('treats manual admission mode as non-expiring while preserving expiry for key/both modes', () => {
+  test('treats manual admission mode as always ready and classifies key/both links across ungenerated, active, and expired states', () => {
     const now = Date.parse('2026-01-01T00:00:00.000Z');
     const past = new Date(now - 1000).toISOString();
     const future = new Date(now + 60_000).toISOString();
+    const key = 'a'.repeat(64);
+    const uri = `zr-net://gw.local/0123456789abcdef#${key}`;
 
     assert.equal(isInviteLinkExpired({ admissionMode: 'manual', inviteExpired: true, inviteExpiresAt: past }, now), false);
     assert.equal(isInviteLinkExpired({ admissionMode: 'manual', inviteExpired: false, inviteExpiresAt: past }, now), false);
@@ -1993,6 +2003,13 @@ describe('invite expiry localization', () => {
     assert.equal(isInviteLinkExpired({ admissionMode: 'both', inviteExpired: true, inviteExpiresAt: future }, now), true);
     assert.equal(isInviteLinkExpired({ admissionMode: 'both', inviteExpired: false, inviteExpiresAt: future }, now), false);
     assert.equal(isInviteLinkExpired({ admissionMode: 'key', inviteExpired: true, inviteExpiresAt: past }, now), true);
+
+    assert.equal(resolveInviteLinkState({ admissionMode: 'manual', joinKey: null, joinUri: 'zr-net://gw.local/0123456789abcdef', inviteExpired: false, inviteExpiresAt: null }, now), 'manual');
+    assert.equal(resolveInviteLinkState({ admissionMode: 'both', joinKey: null, joinUri: null, inviteExpired: false, inviteExpiresAt: null }, now), 'inactive');
+    assert.equal(resolveInviteLinkState({ admissionMode: 'both', joinKey: key, joinUri: uri, inviteExpired: false, inviteExpiresAt: future }, now), 'active');
+    assert.equal(resolveInviteLinkState({ admissionMode: 'both', joinKey: key, joinUri: uri, inviteExpired: false, inviteExpiresAt: past }, now), 'inactive');
+    assert.equal(resolveInviteLinkState({ admissionMode: 'both', joinKey: key, joinUri: uri, inviteExpired: true, inviteExpiresAt: future }, now), 'inactive');
+    assert.equal(resolveInviteLinkState({ admissionMode: 'key', joinKey: null, joinUri: null, inviteExpired: true, inviteExpiresAt: past }, now), 'inactive');
   });
 
   test('uses the active UI locale and handles missing or invalid dates', () => {
@@ -2084,7 +2101,7 @@ describe('GC-7b：GC-5/GC-6 管理文案插值', () => {
     assert.ok(translate('en', 'error.signupFailed').includes('Could not create account'));
     assert.ok(translate('en', 'error.weakPassword').includes('10 characters'));
     assert.equal(translate('en', 'network.inviteUses', { used: 2, max: 10 }), 'Used 2 / 10');
-    assert.equal(translate('en', 'network.inviteExpired'), 'Expired or used up — regenerate');
+    assert.equal(translate('en', 'network.generateInviteLink'), 'Generate invite link');
     assert.equal(translate('zh', 'admin.kpiAccountsSub', { users: 3, groups: 2 }), '3 位用户 · 2 个用户组');
     assert.equal(translate('en', 'admin.kpiAccountsSub', { users: 3, groups: 2 }), '3 users · 2 groups');
     assert.equal(LOCALES.zh['network.admissionBoth'], '有邀请链接就自动加入，否则需要手动批准');
@@ -3173,7 +3190,7 @@ describe('T5 ConsoleClient 更新接口与插件版本提示判定', () => {
 
 // ---------------------------------------------------------------- UX 门禁：失效邀请提示与隐藏用户组/限速
 
-describe('UX invariants: expired invite alert & hidden user-group/speed-limit exposures', () => {
+describe('UX invariants: on-demand short-lived invite & hidden user-group/speed-limit exposures', () => {
   const gatewayRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
   function stripComments(_filePath, source) {
@@ -3191,12 +3208,14 @@ describe('UX invariants: expired invite alert & hidden user-group/speed-limit ex
     return chars.join('');
   }
 
-  test('new expired-invite locale keys exist in both zh and en and are non-empty', () => {
+  test('on-demand invite locale keys exist in both zh and en and are non-empty', () => {
     const keys = [
-      'network.inviteExpiredTag',
-      'network.inviteExpiredTitle',
-      'network.inviteExpiredDesc',
-      'network.rotatingInviteLink',
+      'network.inviteEmpty',
+      'network.inviteEmptyHint',
+      'network.generateInviteLink',
+      'network.generatingInviteLink',
+      'network.regenerateInviteLink',
+      'toast.inviteGenerated',
     ];
     for (const key of keys) {
       assert.equal(typeof LOCALES.zh[key], 'string', `zh missing ${key}`);
@@ -3258,18 +3277,19 @@ describe('UX invariants: expired invite alert & hidden user-group/speed-limit ex
     assert.deepEqual(offenders, []);
   });
 
-  test('NetworkView renders alert banner and triggers direct in-place rotate on expired invite', () => {
+  test('NetworkView keeps expired/empty invite calm (no alert chrome) and disables copy and split-copy when inactive', () => {
     const abs = path.join(gatewayRoot, 'src/web/components/NetworkView.tsx');
     const code = stripComments(abs, fs.readFileSync(abs, 'utf8'));
-    assert.ok(code.includes('invite-expired-alert'), 'missing .invite-expired-alert banner');
-    assert.ok(code.includes('role="alert"'), 'expired invite banner must have role="alert"');
-    assert.ok(code.includes('handleResetExpiredInvite'), 'missing direct in-place reset handler');
-    assert.ok(code.includes('onRotateInviteKey()'), 'in-place reset must invoke onRotateInviteKey()');
+    assert.ok(!code.includes('invite-expired-alert'), 'must not render .invite-expired-alert banner');
+    assert.ok(!code.includes('role="alert"'), 'must not render role="alert" for expired invites');
+    assert.ok(code.includes('resolveInviteLinkState'), 'NetworkView must derive invite state from resolveInviteLinkState');
+    assert.ok(code.includes('handleGenerateInvite'), 'missing in-place generate invite handler');
+    assert.ok(code.includes('onGenerateInvite ?? onRotateInviteKey'), 'generate handler must call onGenerateInvite or onRotateInviteKey');
+    assert.ok(code.includes('invite-parts-summary is-disabled'), 'split-copy trigger must render disabled state when inactive');
+    assert.ok(code.includes('<span className="invite-placeholder">'), 'inactive invite box must show neutral placeholder');
     assert.ok(
       !code.includes("dialog: 'network-settings', confirmTarget: 'rotate-key'"),
-      'expired banner must not redirect to settings confirm modal',
+      'invite generation must not redirect to settings confirm modal',
     );
-    assert.ok(code.includes('isInviteLinkExpired'), 'NetworkView must derive expiry from isInviteLinkExpired');
-    assert.ok(code.includes('usesPassphrase'), 'NetworkView must gate passphrase expiry hint and timer on usesPassphrase');
   });
 });

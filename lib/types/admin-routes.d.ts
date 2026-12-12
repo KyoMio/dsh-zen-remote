@@ -4,6 +4,8 @@ import type { BridgeRegistry } from './plugin-bridge.js';
 import type { RelayGateway } from './relay-server.js';
 import type { AgentStatusLike } from './share-ops.js';
 import type { ShareStore } from './share-store.js';
+import type { HostedPwaGuidance } from './hosted-pwa/guidance.js';
+import type { PeerEngineStatus } from './peer/engine.js';
 /** Prefix all admin routes live under (one webServer prefix registration). */
 export declare const ADMIN_ROUTE_PREFIX = "/_dsh/zen-remote/admin";
 export declare const ADMIN_STATUS_ROUTE = "/_dsh/zen-remote/admin/status";
@@ -59,6 +61,9 @@ export interface AdminHandlerOptions {
     getDshVersion?: () => string;
     /** Whether the running DSH host supports remote execution environments (`environmentOption/*`). */
     getRemoteEnvironmentsSupported?: () => boolean | undefined;
+    /** Synchronized hosted / gateway-tls PWA diagnostic guidance for peer mode. */
+    getHostedGuidance?: () => HostedPwaGuidance | null;
+    getPeerStatus?: () => PeerEngineStatus | undefined;
     pluginBridge?: {
         registry: BridgeRegistry;
         getConsent: () => Record<string, boolean>;
@@ -80,6 +85,13 @@ export interface SessionQueryLike {
     observeSession(sessionId: string): Promise<SessionObservationLike>;
 }
 export type AdminHandler = (req: IncomingMessage, res: ServerResponse) => Promise<void>;
+export declare function peerOverview({ gatewayState, peers, relayQuotaExhausted }: PeerEngineStatus): {
+    gatewayState: import("./peer/engine.js").PeerGatewayState;
+    peerCount: number;
+    directCount: number;
+    relayCount: number;
+    mountedCount: number;
+};
 /**
  * Build the admin route handler for one plugin row. The returned handler
  * owns the full response lifecycle of every request under

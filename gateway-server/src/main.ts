@@ -35,6 +35,15 @@ import {
   type UpdateManagerOptions,
 } from './update/update-manager.js';
 import { readPackageVersion, resolveAppRootPackagePath } from './update/version.js';
+import { requestClientIp } from './http/auth.js';
+import { PwaGrantStore } from './pwa-tunnel/grants.js';
+import { WildcardProbeRegistry } from './pwa-tunnel/probe.js';
+import {
+  buildTopologyPwaFields,
+  computePwaTunnelState,
+  resolveIncomingPwaTarget,
+} from './pwa-tunnel/routes.js';
+import { SelfHostedPwaTunnel } from './pwa-tunnel/tunnel-proxy.js';
 
 /** Convention exit code consumed by `bootstrap.ts` to hot-swap without exiting PID 1. */
 export const UPDATE_RESTART_EXIT_CODE = 75;
@@ -83,6 +92,8 @@ export interface StartGatewayOptions {
   /** 触发更新重启回调 */
   onUpdateRestart?: () => void;
   verifyJoinPermit?: VerifyJoinPermit;
+  /** Enable the built-in self-hosted wildcard PWA tunnel (default true). */
+  builtInPwaTunnel?: boolean;
 }
 
 /** 关停墙钟预算缺省值：末批一小批 + 逐层关闭的正常量级，余量给慢盘 */
@@ -113,6 +124,7 @@ async function openStore(config: GatewayConfig): Promise<GatewayStore> {
     defaultMaxPeers: config.defaultMaxPeers,
     relayRateKbps: config.relayRateKbps,
     ...(config.autoUpdateEnabled !== undefined ? { autoUpdateEnabled: config.autoUpdateEnabled } : {}),
+    ...(config.pwaBaseDomain !== undefined ? { pwaBaseDomain: config.pwaBaseDomain, pwaTunnelEnabled: true } : {}),
   };
   if (config.databaseUrl !== undefined) {
     return PgStore.connect(config.databaseUrl, seed);
@@ -163,7 +175,34 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
       reserve: (input) => store.reserveRelayLease(input),
       settle: (input) => store.settleRelayBatch(input),
     }, { onError: (message) => console.warn(`[gateway] ${message}`) });
-    const hub = new PeerWsHub({
+    const tlsBridge: GatewayTlsBridge = {
+      getRuntimeFlags: () => tlsManager.getRuntimeFlags(),
+      getStatus: () => tlsManager.getStatus(),
+      putCertificate: (input) => tlsManager.applyCertificateUpload(store, input),
+      updateSettings: (input) => tlsManager.applySettings(store, input),
+      reload: () => tlsManager.reloadFromDisk(),
+      getActiveCertSan: () => tlsManager.getActiveCertSan(),
+    };
+    const enableBuiltInPwaTunnel = options.builtInPwaTunnel !== false;
+    const probeRegistry = enableBuiltInPwaTunnel ? new WildcardProbeRegistry() : undefined;
+    const grantStore = enableBuiltInPwaTunnel ? new PwaGrantStore() : undefined;
+    const pwaTunnel: SelfHostedPwaTunnel | undefined = enableBuiltInPwaTunnel
+      ? new SelfHostedPwaTunnel({
+          isPeerOnline: (networkId, nodeId) => hub.isPeerOnline(networkId, nodeId),
+          sendHostedFrame: (networkId, nodeId, buf) => hub.sendHostedFrame(networkId, nodeId, buf),
+          consumeTunnelTraffic: (networkId, nodeId, bytes, onLeaseSettled) =>
+            hub.consumeTunnelTraffic(networkId, nodeId, bytes, onLeaseSettled),
+        })
+      : undefined;
+    let boundListenPort: number | null = config.port > 0 ? config.port : null;
+    const loadPwaState = () =>
+      computePwaTunnelState({
+        store,
+        tls: tlsBridge,
+        configPublicUrl: config.publicUrl,
+        fallbackPublicPort: boundListenPort,
+      });
+    const hub: PeerWsHub = new PeerWsHub({
       store,
       masterKey,
       verifyJoinPermit: async (value, binding) =>
@@ -175,6 +214,59 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
       ...(config.trustedProxies !== undefined ? { trustedProxies: config.trustedProxies } : {}),
       ...(config.maxPreAuthPerIp !== undefined ? { maxPreAuthPerIp: config.maxPreAuthPerIp } : {}),
       ...(config.peerReconnectGraceMs !== undefined ? { reconnectGraceMs: config.peerReconnectGraceMs } : {}),
+      ...(enableBuiltInPwaTunnel && pwaTunnel !== undefined ? {
+        hostedPwa: {
+          getWelcomeSummary: async () => {
+            const s = await loadPwaState();
+            return {
+              mode: s.mode,
+              status: s.status,
+              reason: s.reason,
+              tlsMode: s.tlsMode,
+              baseDomain: s.baseDomain,
+              tutorialUrl: s.tutorialUrl,
+            };
+          },
+          onHostedFrame: (networkId, nodeId, buf) => {
+            pwaTunnel.handlePeerBinaryFrame(networkId, nodeId, buf);
+          },
+          onPeerDisconnected: (networkId, nodeId) => {
+            pwaTunnel.onPeerDisconnected(networkId, nodeId);
+          },
+          getTopologyExtension: async (_networkId, members) => {
+            const s = await loadPwaState();
+            return buildTopologyPwaFields(members, s);
+          },
+        },
+        onUnhandledUpgrade: (req, socket, head) => {
+          void resolveIncomingPwaTarget({
+            req,
+            store,
+            tls: tlsBridge,
+            configPublicUrl: config.publicUrl,
+            fallbackPublicPort: boundListenPort,
+          })
+            .then((matched) => {
+              if (matched === null) {
+                socket.destroy();
+                return;
+              }
+              return pwaTunnel.handleUpgradeRequest({
+                req,
+                socket,
+                head,
+                target: matched.target,
+                routeId: matched.routeId,
+                state: matched.state,
+                fqdn: matched.fqdn,
+                clientIp: requestClientIp(req),
+              });
+            })
+            .catch(() => {
+              if (!socket.destroyed) socket.destroy();
+            });
+        },
+      } : {}),
     });
     const udp = new UdpStunService({
       primaryPort: config.port,
@@ -187,13 +279,6 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
     udpPorts = await udp.bind();
 
     const staticRoot = options.staticRoot ?? fileURLToPath(new URL('./public', import.meta.url));
-    const tlsBridge: GatewayTlsBridge = {
-      getRuntimeFlags: () => tlsManager.getRuntimeFlags(),
-      getStatus: () => tlsManager.getStatus(),
-      putCertificate: (input) => tlsManager.applyCertificateUpload(store, input),
-      updateSettings: (input) => tlsManager.applySettings(store, input),
-      reload: () => tlsManager.reloadFromDisk(),
-    };
     const updateBridge = createGatewayUpdateBridge({
       updateManager,
       supervisorManaged,
@@ -229,6 +314,18 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
       runtime: hub,
       hooks: {
         ...hub.hooks,
+        ...(grantStore !== undefined ? {
+          onMemberChanged: async (event) => {
+            if (event.status !== 'authorized') {
+              grantStore.revokeMember(event.networkId, event.nodeId);
+            }
+            await hub.hooks.onMemberChanged?.(event);
+          },
+          onNetworkDeleted: async (networkId) => {
+            grantStore.revokeNetwork(networkId);
+            await hub.hooks.onNetworkDeleted?.(networkId);
+          },
+        } : {}),
         onQuotaChanged: (userId?: string) => hub.refreshQuota(userId),
         onUserDeleted: (userId: string) => hub.evictUser(userId),
       },
@@ -236,6 +333,15 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
       staticRoot,
       tls: tlsBridge,
       update: updateBridge,
+      ...(enableBuiltInPwaTunnel && probeRegistry !== undefined && grantStore !== undefined && pwaTunnel !== undefined ? {
+        pwaTunnel: {
+          tunnel: pwaTunnel,
+          probeRegistry,
+          grants: grantStore,
+          isPeerOnline: (networkId: string, nodeId: string) => hub.isPeerOnline(networkId, nodeId),
+          getFallbackPublicPort: () => boundListenPort,
+        },
+      } : {}),
     });
     const dualServer = createDualProtocolServer({
       requestHandler,
@@ -245,7 +351,12 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
       },
     });
     tlsManager.setHooks({
-      onContextChange: (next) => dualServer.setMode(next),
+      onContextChange: (next) => {
+        dualServer.setMode(next);
+        if (enableBuiltInPwaTunnel) {
+          hub.notifyHostedPwaUpdated();
+        }
+      },
     });
     const server = dualServer.httpServer;
     hub.attach(server);
@@ -254,6 +365,10 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
 
     const address = server.address();
     const port = address !== null && typeof address === 'object' ? address.port : config.port;
+    boundListenPort = port;
+    if (enableBuiltInPwaTunnel && config.port === 0) {
+      hub.notifyHostedPwaUpdated();
+    }
     const base = `${tlsManager.isEnabled() ? 'https' : 'http'}://127.0.0.1:${port}`;
     const closeBudgetMs = options.closeBudgetMs ?? DEFAULT_CLOSE_BUDGET_MS;
     const abortStepBudgetMs = options.abortStepBudgetMs ?? ABORT_STEP_BUDGET_MS;

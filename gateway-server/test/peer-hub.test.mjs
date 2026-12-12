@@ -411,7 +411,7 @@ async function login(base, email, password) {
 
 async function createNetwork(gw, { mode = 'key', maxPeers } = {}) {
   const res = await api(gw.base, 'POST', '/api/v1/networks', {
-    body: { name: `net-${Math.random().toString(36).slice(2, 8)}`, admissionMode: mode, ...(maxPeers !== undefined ? { maxPeers } : {}) },
+    body: { name: `net-${Math.random().toString(36).slice(2, 8)}`, admissionMode: mode, ...(maxPeers !== undefined ? { maxPeers } : {}), inviteMaxUses: 10 },
     cookie: gw.tenantCookie,
   });
   assert.equal(res.status, 200, JSON.stringify(res.json));
@@ -2950,7 +2950,7 @@ describe('GC-3 用户组限速与月度中转配额', () => {
       const netSlow = await createNetwork(gw, { mode: 'key', maxPeers: 4 });
       const slow = await joinPair(gw, netSlow, clock);
       const netFastRes = await api(gw.base, 'POST', '/api/v1/networks', {
-        body: { name: 'gc3-fast-net', admissionMode: 'key', maxPeers: 4 },
+        body: { name: 'gc3-fast-net', admissionMode: 'key', maxPeers: 4, inviteMaxUses: 10 },
         cookie: fastCookie,
       });
       assert.equal(netFastRes.status, 200, JSON.stringify(netFastRes.json));

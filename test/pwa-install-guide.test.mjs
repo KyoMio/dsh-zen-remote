@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import http from 'node:http'
 import { createRequire } from 'node:module'
 import test from 'node:test'
+import vm from 'node:vm'
 import {
   PWA_INSTALL_SNOOZE_MS,
   detectPwaInstallPlatform,
@@ -99,7 +101,7 @@ test('gateway pairing page & mobile boot shell include first-load note in zh and
   })
   assert.equal(zhPair.status, 401)
   assert.match(zhPair.body, /data-pwa-load-hint="1"/)
-  assert.match(zhPair.body, /首次加载需耐心等待/)
+  assert.match(zhPair.body, /data-pwa-load-hint="1">首次加载需耐心等待，后续加载将会更快</)
 
   const enPair = await request(port, {
     path: '/',
@@ -115,7 +117,10 @@ test('gateway pairing page & mobile boot shell include first-load note in zh and
     headers: { ...REMOTE_HEADERS, cookie, 'accept-language': 'zh-CN,zh;q=0.9', accept: 'text/html' },
   })
   assert.equal(zhApp.status, 200)
+  assert.doesNotMatch(zhApp.body, /zb-list|prepareLaunchList|zen-launch/, 'only the mobile app may render session rows')
   assert.match(zhApp.body, /class="zb-tip">首次加载需耐心等待，后续加载将会更快</)
+  assert.match(zhApp.body, /id="dsh-zen-boot-msg"[^>]*>正在启动…</)
+  assert.match(zhApp.body, /data-act="retry"[^>]*>重试</)
   assert.match(zhApp.body, /dsh-pwa:install-prompt-ready/)
 
   const enApp = await request(port, {
@@ -123,5 +128,44 @@ test('gateway pairing page & mobile boot shell include first-load note in zh and
     headers: { ...REMOTE_HEADERS, cookie, 'accept-language': 'en-US,en;q=0.9', accept: 'text/html' },
   })
   assert.equal(enApp.status, 200)
-  assert.match(enApp.body, /class="zb-tip">First load may take a moment; subsequent visits will be much faster</)
+  assert.match(enApp.body, /class="zb-tip">First load may take a moment. Subsequent visits will be much faster.</)
+  assert.match(enApp.body, /id="dsh-zen-boot-msg"[^>]*>Starting…</)
+  assert.match(enApp.body, /data-act="retry"[^>]*>Retry</)
+})
+
+test('offline page localizes its action and supports both automatic and manual retry', () => {
+  const page = readFileSync(new URL('../pwa/offline.html', import.meta.url), 'utf8')
+  const script = page.match(/<script>([\s\S]*?)<\/script>/)[1]
+  assert.match(page, /<button[^>]*data-act="retry"/)
+  assert.match(page, /prefers-color-scheme:\s*dark/)
+  assert.match(page, /prefers-reduced-motion:\s*reduce/)
+  assert.doesNotMatch(page, /(?:src|href)=|url\(/)
+  for (const [language, reason, title, label, manual] of [
+    ['zh-CN', 'desktop_offline', '电脑端未在线', '重试', true],
+    ['en-US', 'entitlement_paused', 'Hosted Access Paused', 'Retry', false],
+    ['zh-CN', 'edge_outage', '接入节点暂不可达', '重试', false],
+    ['en-US', '', 'Offline', 'Retry', true],
+  ]) {
+    const nodes = { h1: {}, p: {}, button: {} }
+    let reloads = 0
+    let timer
+    vm.runInNewContext(script, {
+      navigator: { language },
+      window: { __DSH_OFFLINE_REASON__: reason },
+      document: { documentElement: {}, querySelector: (selector) => nodes[selector] },
+      location: { search: '', reload: () => { reloads++ } },
+      URLSearchParams,
+      setTimeout(fn, delay) { timer = { fn, delay } },
+    })
+    assert.equal(nodes.h1.textContent, title)
+    assert.equal(nodes.button.textContent, label)
+    assert.ok(timer.delay >= 4000 && timer.delay <= 6000)
+    assert.equal(reloads, 0)
+    if (manual) {
+      nodes.button.onclick()
+      assert.equal(reloads, 1)
+    }
+    timer.fn()
+    assert.equal(reloads, 1, 'automatic retry never races an existing manual reload')
+  }
 })

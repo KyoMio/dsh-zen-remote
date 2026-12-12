@@ -76,10 +76,10 @@
         "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):not(:has([class*=\"ZuhsRW\"])) [class$=\"_header\"] > :last-child",
         "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):not(:has([class*=\"ZuhsRW\"])):has([class$=\"_navList\"])",
         "[aria-modal=\"true\"]:not(:has(> :first-child > :last-child > button)):not([data-mobile-nav=\"info-sheet\"]):not([data-mobile-nav=\"share-range-sheet\"]):not([data-shortcut-modal=\"settings\"])",
-        "[data-phase] header > :first-child > :last-child",
-        "[data-phase] header [class$=\"_label\"]:has(> svg) > svg",
-        "[data-phase] header [class$=\"_root\"]:has(> button[class$=\"_trigger\"]) > button",
-        "[data-phase] header [class$=\"_root\"]:has(> button[class$=\"_trigger\"]) > button *"
+        "[data-slot=\"conversation.header\"] header > :first-child > :last-child",
+        "[data-slot=\"conversation.header\"] header [class$=\"_label\"]:has(> svg) > svg",
+        "[data-slot=\"conversation.header\"] header [class$=\"_root\"]:has(> button[class$=\"_trigger\"]) > button",
+        "[data-slot=\"conversation.header\"] header [class$=\"_root\"]:has(> button[class$=\"_trigger\"]) > button *"
       ]
     },
     "client/styles/misc.css.js#MISC_CSS": {
@@ -92,10 +92,10 @@
     "client/styles/header.css.js#HEADER_CSS": {
       "reason": "phone session header (< 768px) five-piece reflow over ConversationSessionHeader title-cluster, [data-slot-item] list-item roots, and actions/lineage triggers documented in header.css.ts.",
       "selectors": [
-        "[data-phase] header > :first-child > :last-child",
-        "[data-phase] header [data-slot=\"conversation.session.header.actions\"] > [data-slot-item] > *",
-        "[data-phase] header [data-slot=\"conversation.session.header.lineage\"] > *:has(> button[class$=\"_trigger\"])",
-        "[data-phase] header [data-slot=\"conversation.session.header.utilities\"] > [data-slot-item] > *"
+        "[data-slot=\"conversation.header\"] header > :first-child > :last-child",
+        "[data-slot=\"conversation.header\"] header [data-slot=\"conversation.session.header.actions\"] > [data-slot-item] > *",
+        "[data-slot=\"conversation.header\"] header [data-slot=\"conversation.session.header.lineage\"] > *:has(> button[class$=\"_trigger\"])",
+        "[data-slot=\"conversation.header\"] header [data-slot=\"conversation.session.header.utilities\"] > [data-slot-item] > *"
       ]
     },
     "client/styles/remote-session.css.js#REMOTE_SESSION_CSS": {

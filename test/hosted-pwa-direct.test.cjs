@@ -811,3 +811,394 @@ test('HostedDirectBridge + direct-client.js: chunking 1.4MB WS frames, RFC 6455 
     try { (ndc.cleanup || ndc.default?.cleanup)?.() } catch {}
   }
 })
+
+test('direct-client.js: emits connection state, tolerates transient ICE disconnect, handles 204/Request bodies and WS once/error close', async () => {
+  let intervalId = 0
+  let timeoutId = 0
+  const timeouts = new Map()
+  const events = []
+  const roadBFetches = []
+
+  class FakeDc {
+    constructor(label) { this.label = label; this.readyState = 'connecting'; this.sent = [] }
+    send(raw) {
+      this.sent.push(raw)
+      const msg = JSON.parse(raw)
+      if (msg.t === 'req' && msg.path === '/api/no-content') {
+        this.onmessage?.({ data: JSON.stringify({ t: 'res', id: msg.id, status: 204, headers: {} }) })
+        this.onmessage?.({ data: JSON.stringify({ t: 'resEnd', id: msg.id }) })
+      }
+    }
+    close() { this.readyState = 'closed' }
+  }
+
+  let onVisibility
+  let rejectOldSignal
+  const oldSignal = new Promise((_, reject) => { rejectOldSignal = reject })
+  let signals = 0
+  let activePc = null
+  let activeDc = null
+  let autoOpenOnRemoteDesc = true
+
+  class FakePeerConnection {
+    constructor() {
+      activePc = this
+      this.iceConnectionState = 'new'
+      this.iceGatheringState = 'complete'
+      this.localDescription = { sdp: 'v=0', type: 'offer' }
+    }
+    createDataChannel(label) { activeDc = new FakeDc(label); return activeDc }
+    createOffer() { return Promise.resolve({ sdp: 'v=0', type: 'offer' }) }
+    setLocalDescription() { return Promise.resolve() }
+    setRemoteDescription() {
+      if (autoOpenOnRemoteDesc) {
+        this.iceConnectionState = 'connected'
+        activeDc.readyState = 'open'
+        activeDc.onopen?.()
+      } else {
+        this.iceConnectionState = 'checking'
+      }
+      return Promise.resolve()
+    }
+    addIceCandidate() { return Promise.resolve() }
+    close() { this.iceConnectionState = 'closed' }
+  }
+
+  const fakeWindow = {
+    location: { origin: 'https://pwa.test', host: 'pwa.test', protocol: 'https:' },
+    __DSH_PWA__: { hosted: { routeId: 'r1', stunServers: ['stun:s.test:19393'] } },
+    RTCPeerConnection: FakePeerConnection,
+    WebSocket: function FakeNativeWs(url) { this.url = url; this.native = true },
+    dispatchEvent: (ev) => { events.push({ type: ev.type, detail: ev.detail }); return true },
+    fetch: async (input, init) => {
+      const url = typeof input === 'string' ? input : input.url
+      if (String(url).includes('/pwa/direct/signal')) {
+        if (++signals === 1) return oldSignal
+        return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's1', answerSdp: 'v=0', answerType: 'answer', candidates: [] }) }
+      }
+      const bodyText = input instanceof Request ? await input.text() : (init && init.body)
+      roadBFetches.push({ url: String(url), body: bodyText })
+      return new Response(JSON.stringify({ roadB: true, body: bodyText }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+  }
+
+  const ctx = vm.createContext({
+    window: fakeWindow,
+    document: { visibilityState: 'visible', addEventListener: (_, cb) => { onVisibility = cb } },
+    CustomEvent: globalThis.CustomEvent,
+    RTCPeerConnection: FakePeerConnection,
+    Headers: globalThis.Headers,
+    ReadableStream: globalThis.ReadableStream,
+    Response: globalThis.Response,
+    Request: globalThis.Request,
+    URL,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    ArrayBuffer,
+    Map,
+    Date,
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    setInterval: (_fn, ms) => { const id = ++intervalId; return id },
+    clearInterval: () => {},
+    setTimeout: (fn, ms) => { const id = ++timeoutId; timeouts.set(id, { fn, ms }); return id },
+    clearTimeout: (id) => timeouts.delete(id)
+  })
+
+  vm.runInContext(DIRECT_CLIENT_JS, ctx)
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r))
+
+  assert.equal(signals, 1)
+  ctx.document.visibilityState = 'hidden'
+  onVisibility()
+  ctx.document.visibilityState = 'visible'
+  onVisibility()
+  for (const [id, timer] of [...timeouts]) { timeouts.delete(id); timer.fn() }
+  await new Promise((r) => setImmediate(r))
+  assert.equal(signals, 2)
+  assert.equal(activeDc.readyState, 'open')
+  rejectOldSignal(new Error('late signaling failure'))
+  await new Promise((r) => setImmediate(r))
+  assert.equal(activeDc.readyState, 'open', 'a stale offer cannot close the new channel')
+  assert.equal(fakeWindow.__DSH_PWA__.connectionState?.phase, 'direct')
+  assert.ok(events.some((e) => e.type === 'dsh-pwa:connection-state' && e.detail.phase === 'connecting'))
+  assert.ok(events.some((e) => e.type === 'dsh-pwa:connection-state' && e.detail.phase === 'direct'))
+
+  // Null-body 204 status over DataChannel must resolve cleanly instead of throwing RangeError/TypeError.
+  const res204 = await fakeWindow.fetch('/api/no-content')
+  assert.equal(res204.status, 204)
+
+  // Request instance carrying a body must not have its body silently dropped over DataChannel.
+  const reqObj = new Request('https://pwa.test/api/rpc', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"ping":1}' })
+  const reqRes = await fakeWindow.fetch(reqObj)
+  const reqJson = await reqRes.json()
+  assert.equal(reqJson.body, '{"ping":1}', 'Request body must be preserved on fallback to NativeFetch')
+
+  // Transient ICE 'disconnected' must wait for grace window and stay direct when ICE recovers.
+  activePc.iceConnectionState = 'disconnected'
+  activePc.oniceconnectionstatechange?.()
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct', 'transient ICE disconnect must not immediately drop open DataChannel')
+  activePc.iceConnectionState = 'connected'
+  activePc.oniceconnectionstatechange?.()
+  assert.equal(timeouts.size, 0, 'recovery cancels the disconnect grace timer')
+
+  // Sustained ICE 'disconnected' falls back once grace timer fires, emitting error + non-clean close and { once: true }.
+  const ws = new fakeWindow.WebSocket('wss://pwa.test/api/ws')
+  let openCount = 0
+  let errCount = 0
+  let closeEv = null
+  ws.addEventListener('open', () => { openCount += 1 }, { once: true })
+  ws.addEventListener('error', () => { errCount += 1 })
+  ws.addEventListener('close', (ev) => { closeEv = ev })
+  activeDc.onmessage({ data: JSON.stringify({ t: 'wsOpenAck', id: JSON.parse(activeDc.sent[activeDc.sent.length - 1]).id }) })
+  ws._openFromBridge()
+  assert.equal(openCount, 1, '{ once: true } listener must fire only once even if duplicate event fires')
+
+  activePc.iceConnectionState = 'disconnected'
+  activePc.oniceconnectionstatechange?.()
+  assert.equal(timeouts.size, 1, 'grace timer scheduled for sustained ICE disconnect')
+  for (const [id, t] of [...timeouts.entries()]) { timeouts.delete(id); t.fn() }
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'road-b')
+  assert.equal(errCount, 1, '1006 abnormal fallback emits error before close')
+  assert.equal(closeEv?.wasClean, false)
+  assert.equal(closeEv?.code, 1006)
+  assert.equal(fakeWindow.__DSH_PWA__.connectionState?.phase, 'road-b')
+
+  // Off-LAN ICE connect timeout settles to road-b cleanly rather than staying wedged connecting.
+  autoOpenOnRemoteDesc = false
+  for (const [id, t] of [...timeouts.entries()]) { timeouts.delete(id); t.fn() }
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r))
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'road-b')
+  const connectTimeoutEntry = [...timeouts.entries()].find(([, t]) => t.ms >= 5000)
+  assert.ok(connectTimeoutEntry, 'stuck ICE connect must arm a connect timeout')
+  timeouts.delete(connectTimeoutEntry[0])
+  connectTimeoutEntry[1].fn()
+  assert.ok(events.some((e) => e.detail.phase === 'road-b' && e.detail.reason === 'ice-connect-timeout'))
+})
+
+test('/pwa/direct/signal refreshes stale dsh-auth-* cookie via UPSTREAM_TOKEN before signaling HostedDirectBridge', async () => {
+  const upstreamPort = await freePort()
+  const proxyPort = await freePort()
+  const hostedSecret = crypto.randomBytes(32).toString('hex')
+  const routeId = '5555666677778888'
+  const fqdn = `d-${routeId}.example.test`
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-sig-auth-'))
+  const certInfo = makeTestCert(dir, fqdn)
+  const tokenHits = []
+  const signalHits = []
+
+  const upstream = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (c) => { raw += c })
+    req.on('end', () => {
+      if (String(req.url || '').startsWith('/?token=')) {
+        tokenHits.push({ url: req.url, headers: req.headers })
+        res.writeHead(303, {
+          Location: '/',
+          'Set-Cookie': 'dsh-auth-new=fresh; Path=/; HttpOnly; SameSite=Strict'
+        })
+        res.end()
+        return
+      }
+      if (req.url === '/_dsh/zen-remote/hosted/direct-signal') {
+        signalHits.push({ url: req.url, headers: req.headers, body: JSON.parse(raw || '{}') })
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, sessionId: 'sess-fresh', answerSdp: 'v=0', answerType: 'answer', candidates: [] }))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+  })
+  await new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r))
+
+  const gw = startGateway(proxyPort, upstreamPort, {
+    LAN_GATE_HOSTED_SECRET: hostedSecret,
+    LAN_GATE_HOSTED_PORT: '0',
+    LAN_GATE_HOSTED_ROUTE_ID: routeId,
+    LAN_GATE_UPSTREAM_TOKEN_URL: `http://127.0.0.1:${upstreamPort}/?token=FRESH_TOKEN`
+  })
+
+  try {
+    await gw.ready
+    let hostedPort = null
+    for (let i = 0; i < 20; i++) {
+      const s = await request(gw.port, { method: 'GET', path: '/lan-gate/status' })
+      const p = JSON.parse(s.body)
+      if (p.hosted && p.hosted.port) { hostedPort = p.hosted.port; break }
+      await new Promise((r) => setTimeout(r, 40))
+    }
+    await request(gw.port, { method: 'POST', path: '/lan-gate/hosted/reload-cert', body: { keyPem: certInfo.keyPem, certPem: certInfo.certPem, routeId } })
+    const ticket = JSON.parse((await request(gw.port, { method: 'POST', path: '/lan-gate/hosted/preapproved-ticket' })).body).ticket
+
+    const sig = crypto.createHmac('sha256', hostedSecret).update(`${routeId}|1|198.51.100.3`).digest('hex')
+    const sock = net.connect(hostedPort, '127.0.0.1')
+    await new Promise((r) => sock.once('connect', r))
+    sock.write(`ZRH1 ${routeId} 1 198.51.100.3 ${sig}\n`)
+    const tlsSock = tls.connect({ socket: sock, servername: fqdn, ca: certInfo.certPem, ALPNProtocols: ['h2'] })
+    await new Promise((r, j) => { tlsSock.once('secureConnect', r); tlsSock.once('error', j) })
+    const c = http2.connect(`https://${fqdn}`, { createConnection: () => tlsSock })
+    try {
+      const h2Req = (headers, body) => new Promise((resolve, reject) => {
+        const r = c.request(headers)
+        let status = 0, hdrs = {}
+        const chunks = []
+        r.on('response', (h) => { status = h[':status']; hdrs = h })
+        r.on('data', (d) => chunks.push(d))
+        r.on('end', () => resolve({ status, headers: hdrs, body: Buffer.concat(chunks).toString('utf8') }))
+        r.on('error', reject)
+        if (body) r.end(body); else r.end()
+      })
+      const red = await h2Req({ ':method': 'GET', ':path': `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket)}` })
+      const cookie = String(red.headers['set-cookie'][0]).split(';')[0]
+
+      const sigRes = await h2Req({
+        ':method': 'POST',
+        ':path': '/pwa/direct/signal',
+        cookie: `${cookie}; dsh-auth-old=stale; theme=dark`,
+        'content-type': 'application/json'
+      }, JSON.stringify({ offerSdp: 'v=0' }))
+      assert.equal(sigRes.status, 200)
+      assert.equal(tokenHits.length, 1, 'gateway must exchange upstream token when stale auth cookie does not match current target')
+      assert.equal(signalHits.length, 1)
+      assert.equal(signalHits[0].body.authCookie, 'theme=dark; dsh-auth-new=fresh')
+      const raced = await h2Req({
+        ':method': 'POST',
+        ':path': '/pwa/direct/signal',
+        cookie: `${cookie}; dsh-auth-new=expired; theme=dark`,
+        'content-type': 'application/json'
+      }, JSON.stringify({ offerSdp: 'v=0' }))
+      assert.equal(raced.status, 200)
+      assert.equal(signalHits[1].body.authCookie, 'theme=dark; dsh-auth-new=fresh')
+      assert.equal(tokenHits.length, 1, 'a concurrent stale request reuses the new cookie pair')
+      const setCookies = Array.isArray(sigRes.headers['set-cookie'])
+        ? sigRes.headers['set-cookie']
+        : (sigRes.headers['set-cookie'] ? [sigRes.headers['set-cookie']] : [])
+      assert.ok(
+        setCookies.some((entry) => entry.includes('dsh-auth-new=fresh') && /;\s*SameSite=Lax\b/i.test(entry) && /;\s*Secure\b/i.test(entry)),
+        `expected Set-Cookie with dsh-auth-new=fresh, SameSite=Lax, Secure, got ${JSON.stringify(setCookies)}`
+      )
+    } finally {
+      c.close()
+    }
+  } finally {
+    try { gw.child.kill('SIGTERM') } catch {}
+    await new Promise((r) => gw.child.exitCode !== null ? r() : gw.child.once('exit', r))
+    upstream.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.rmSync(gw.home, { recursive: true, force: true })
+  }
+})
+
+test('direct-client.js: falls back to road-b and schedules ICE restart when DataChannel receives wsClose 1008 or /api/* 401', async () => {
+  let intervalId = 0
+  let timeoutId = 0
+  const timeouts = new Map()
+  const events = []
+
+  class FakeDc {
+    constructor(label) { this.label = label; this.readyState = 'connecting'; this.sent = [] }
+    send(raw) { this.sent.push(raw) }
+    close() { this.readyState = 'closed' }
+  }
+
+  let activeDc = null
+  class FakePeerConnection {
+    constructor() {
+      this.iceConnectionState = 'new'
+      this.iceGatheringState = 'complete'
+      this.localDescription = { sdp: 'v=0', type: 'offer' }
+    }
+    createDataChannel(label) { activeDc = new FakeDc(label); return activeDc }
+    createOffer() { return Promise.resolve({ sdp: 'v=0', type: 'offer' }) }
+    setLocalDescription() { return Promise.resolve() }
+    setRemoteDescription() {
+      this.iceConnectionState = 'connected'
+      activeDc.readyState = 'open'
+      activeDc.onopen?.()
+      return Promise.resolve()
+    }
+    addIceCandidate() { return Promise.resolve() }
+    close() { this.iceConnectionState = 'closed' }
+  }
+
+  const fakeWindow = {
+    location: { origin: 'https://pwa.test', host: 'pwa.test', protocol: 'https:' },
+    __DSH_PWA__: { hosted: { routeId: 'r1', stunServers: ['stun:s.test:19393'] } },
+    RTCPeerConnection: FakePeerConnection,
+    WebSocket: function FakeNativeWs(url) { this.url = url; this.native = true },
+    dispatchEvent: (ev) => { events.push({ type: ev.type, detail: ev.detail }); return true },
+    fetch: async (input) => {
+      const url = typeof input === 'string' ? input : input.url
+      if (String(url).includes('/pwa/direct/signal')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's1', answerSdp: 'v=0', answerType: 'answer', candidates: [] }) }
+      }
+      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+  }
+
+  const ctx = vm.createContext({
+    window: fakeWindow,
+    document: { visibilityState: 'visible', addEventListener: () => {} },
+    CustomEvent: globalThis.CustomEvent,
+    RTCPeerConnection: FakePeerConnection,
+    Headers: globalThis.Headers,
+    ReadableStream: globalThis.ReadableStream,
+    Response: globalThis.Response,
+    Request: globalThis.Request,
+    URL,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    ArrayBuffer,
+    Map,
+    Date,
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    setInterval: () => ++intervalId,
+    clearInterval: () => {},
+    setTimeout: (fn, ms) => { const id = ++timeoutId; timeouts.set(id, { fn, ms }); return id },
+    clearTimeout: (id) => timeouts.delete(id)
+  })
+
+  vm.runInContext(DIRECT_CLIENT_JS, ctx)
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r))
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+
+  // Case 1: wsClose 1008 upgrade-failed triggers fallback to road-b + ICE restart
+  const ws = new fakeWindow.WebSocket('wss://pwa.test/api/remote.mux')
+  const wsOpenMsg = JSON.parse(activeDc.sent[activeDc.sent.length - 1])
+  assert.equal(wsOpenMsg.t, 'wsOpen')
+  let wsCloseEv = null
+  ws.addEventListener('close', (ev) => { wsCloseEv = ev })
+  activeDc.onmessage({ data: JSON.stringify({ t: 'wsClose', id: wsOpenMsg.id, code: 1008, reason: 'upgrade-failed' }) })
+  assert.equal(wsCloseEv?.code, 1008)
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'road-b')
+  assert.ok(fakeWindow.__DSH_PWA__.directStats().iceRestarts >= 1)
+  assert.ok(events.some((e) => e.type === 'dsh-pwa:connection-state' && e.detail.phase === 'road-b' && e.detail.reason === 'direct-auth-rejected'))
+
+  // Re-open DataChannel via scheduled ICE restart
+  const restartsBefore = fakeWindow.__DSH_PWA__.directStats().iceRestarts
+  events.length = 0
+  for (const [id, t] of [...timeouts.entries()]) { timeouts.delete(id); t.fn() }
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r))
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+
+  // Case 2: HTTP 401 on /api/* over DataChannel resolves 401 then falls back to road-b + schedules ICE restart
+  const fetchPromise = fakeWindow.fetch('/api/session/list', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
+  })
+  for (let i = 0; i < 4 && activeDc.sent.length === 0; i++) await new Promise((r) => setImmediate(r))
+  const reqMsg = JSON.parse(activeDc.sent[activeDc.sent.length - 1])
+  assert.equal(reqMsg.t, 'req')
+  activeDc.onmessage({ data: JSON.stringify({ t: 'res', id: reqMsg.id, status: 401, headers: { 'content-type': 'application/json' } }) })
+  activeDc.onmessage({ data: JSON.stringify({ t: 'resEnd', id: reqMsg.id }) })
+  const res = await fetchPromise
+  assert.equal(res.status, 401)
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'road-b')
+  assert.ok(fakeWindow.__DSH_PWA__.directStats().iceRestarts > restartsBefore)
+  assert.ok(events.some((e) => e.type === 'dsh-pwa:connection-state' && e.detail.phase === 'road-b' && e.detail.reason === 'direct-auth-rejected'))
+})

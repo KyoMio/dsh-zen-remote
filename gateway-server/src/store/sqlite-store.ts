@@ -6,6 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { generatePassword, hashPassword } from '../master-key.js';
+import { deriveHostedRouteId } from '../pwa-tunnel/domain.js';
 import {
   ARCHIVE_RELAY_BATCHES, ARCHIVE_RELAY_LEASES, INSERT_RELAY_BATCH_DIRECTIONS, RELAY_LEDGER_SCHEMA, SELECT_RELAY_BATCH, UNLINK_RELAY_DIRECTIONS,
   balanceForLease, checkLeaseRequest, checkUsageBatch, outstandingAfterBatch, relayBatchDirectionValues,
@@ -17,6 +18,7 @@ import {
   DEFAULT_GROUP_CODE,
   DEFAULT_GROUP_ID,
   DEFAULT_GROUP_NAME,
+  DEFAULT_INVITE_MAX_USES,
   QUOTA_SETTINGS_KEYS,
   SETTINGS_KEYS,
   SEAT_OCCUPYING_STATUSES,
@@ -29,6 +31,7 @@ import {
   encodeSettingsValue,
   parseExtendedSettingsRows,
   parseSettingsRows,
+  resolveInviteTtlMs,
   validateGroupInput,
   PEER_DIRECT_MAX_RTT_MS_DEFAULT,
 } from './types.js';
@@ -46,6 +49,7 @@ import type {
   ExtendedSettingsPatch,
   ExtendedSystemSettings,
   GatewayStore,
+  InviteLinkOptions,
   IssueEmailOtpInput,
   JoinAttemptInput,
   MemberProfilePatch,
@@ -54,6 +58,7 @@ import type {
   NatType,
   NetworkPatch,
   NetworkRecord,
+  PwaMemberLookup,
   RelayLease,
   RelayLeaseRequest,
   RelayLedgerTotals,
@@ -141,6 +146,7 @@ CREATE TABLE IF NOT EXISTS network_members (
   node_id TEXT NOT NULL,
   name TEXT,
   note TEXT,
+  pwa_subdomain TEXT,
   status TEXT NOT NULL CHECK (status IN ('pending','authorized','paused','mismatch','revoked')),
   public_key_hex TEXT NOT NULL,
   candidate_public_key_hex TEXT,
@@ -231,7 +237,7 @@ function mapNetworkRow(row: Row): NetworkRecord {
     name: str(row.name),
     admissionMode: str(row.admission_mode) as AdmissionMode,
     joinKeyEnc: str(row.join_key_enc),
-    joinKeyExpiresAt: str(row.join_key_expires_at),
+    joinKeyExpiresAt: optText(row.join_key_expires_at),
     joinKeyMaxUses: toNum(row.join_key_max_uses),
     joinKeyUses: toNum(row.join_key_uses),
     maxPeers: toNum(row.max_peers),
@@ -249,6 +255,7 @@ function mapMemberRow(row: Row): MemberRecord {
     nodeId: str(row.node_id),
     name: typeof row.name === 'string' ? row.name : null,
     note: typeof row.note === 'string' ? row.note : null,
+    pwaSubdomain: typeof row.pwa_subdomain === 'string' && row.pwa_subdomain.length > 0 ? row.pwa_subdomain : null,
     status: decodeMemberStatus(str(row.status)),
     publicKeyHex: str(row.public_key_hex),
     deviceRole: row.device_role === 'owner' || row.device_role === 'member' ? row.device_role : null,
@@ -278,9 +285,14 @@ export class SqliteStore implements GatewayStore {
     this.db.exec(RELAY_LEDGER_SCHEMA.join(';\n'));
     this.migrateUserColumns();
     this.migrateNetworkColumns();
-    if (!this.db.prepare('PRAGMA table_info(network_members)').all().some((column) => column.name === 'device_role')) {
+    const memberColumns = this.db.prepare('PRAGMA table_info(network_members)').all();
+    if (!memberColumns.some((column) => column.name === 'device_role')) {
       this.db.exec("ALTER TABLE network_members ADD COLUMN device_role TEXT CHECK (device_role IN ('owner', 'member'))");
     }
+    if (!memberColumns.some((column) => column.name === 'pwa_subdomain')) {
+      this.db.exec('ALTER TABLE network_members ADD COLUMN pwa_subdomain TEXT');
+    }
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_members_pwa_subdomain ON network_members(pwa_subdomain) WHERE pwa_subdomain IS NOT NULL');
     // 无 seed 的重开也做缺键补齐 + 默认组兜底（INSERT OR IGNORE 不会覆盖已有值）
     this.seedSettings(options.seed ?? {});
   }
@@ -308,7 +320,7 @@ export class SqliteStore implements GatewayStore {
     this.tx(() => {
       if (!present.has('join_key_expires_at')) {
         this.db.exec('ALTER TABLE networks ADD COLUMN join_key_expires_at TEXT');
-        this.db.prepare('UPDATE networks SET join_key_expires_at = ?').run(new Date(Date.now() + 168 * 3600_000).toISOString());
+        this.db.prepare("UPDATE networks SET join_key_expires_at = ? WHERE join_key_enc <> ''").run(new Date(Date.now() + 168 * 3600_000).toISOString());
       }
       if (!present.has('join_key_max_uses')) this.db.exec('ALTER TABLE networks ADD COLUMN join_key_max_uses INTEGER NOT NULL DEFAULT 10');
       if (!present.has('join_key_uses')) this.db.exec('ALTER TABLE networks ADD COLUMN join_key_uses INTEGER NOT NULL DEFAULT 0');
@@ -1059,6 +1071,8 @@ export class SqliteStore implements GatewayStore {
           throw new StoreError('quota-exceeded', `network quota exhausted (limit ${group.maxNetworks})`);
         }
       }
+      const joinKeyEnc = input.joinKeyEnc ?? '';
+      const hasInvite = joinKeyEnc !== '';
       this.db
         .prepare(
           'INSERT INTO networks (id, owner_id, name, admission_mode, join_key_enc, max_peers, peer_direct_max_rtt_ms, created_at, join_key_expires_at, join_key_max_uses) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
@@ -1068,12 +1082,12 @@ export class SqliteStore implements GatewayStore {
           input.ownerId,
           input.name,
           input.admissionMode,
-          input.joinKeyEnc,
+          joinKeyEnc,
           input.maxPeers,
           input.peerDirectMaxRttMs ?? PEER_DIRECT_MAX_RTT_MS_DEFAULT,
           nowIso(),
-          new Date(now + (input.inviteTtlHours ?? 168) * 3600_000).toISOString(),
-          input.inviteMaxUses ?? 10,
+          hasInvite ? new Date(now + resolveInviteTtlMs(input)).toISOString() : null,
+          hasInvite ? (input.inviteMaxUses ?? DEFAULT_INVITE_MAX_USES) : 0,
         );
     });
     const row = this.getNetworkRow(id);
@@ -1127,9 +1141,9 @@ export class SqliteStore implements GatewayStore {
     return updated === undefined ? null : mapNetworkRow(updated);
   }
 
-  async rotateNetworkJoinKey(id: string, newJoinKeyEnc: string, options: { inviteTtlHours?: number; inviteMaxUses?: number } = {}): Promise<void> {
+  async rotateNetworkJoinKey(id: string, newJoinKeyEnc: string, options: InviteLinkOptions = {}): Promise<void> {
     this.db.prepare('UPDATE networks SET join_key_enc = ?, join_key_expires_at = ?, join_key_max_uses = ?, join_key_uses = 0 WHERE id = ?')
-      .run(newJoinKeyEnc, new Date(Date.now() + (options.inviteTtlHours ?? 168) * 3600_000).toISOString(), options.inviteMaxUses ?? 10, id);
+      .run(newJoinKeyEnc, new Date(Date.now() + resolveInviteTtlMs(options)).toISOString(), options.inviteMaxUses ?? DEFAULT_INVITE_MAX_USES, id);
   }
 
   async deleteNetwork(id: string): Promise<void> {
@@ -1169,11 +1183,16 @@ export class SqliteStore implements GatewayStore {
       const effectiveMax = input.maxPeersCap !== undefined
         ? Math.min(toNum(network.max_peers), input.maxPeersCap)
         : toNum(network.max_peers);
-      const inviteUsable = Date.now() < Date.parse(str(network.join_key_expires_at)) && toNum(network.join_key_uses) < toNum(network.join_key_max_uses);
-      const inviteMatched = input.joinKeyMatched && input.verifiedJoinKeyEnc === str(network.join_key_enc);
+      const storedKeyEnc = str(network.join_key_enc);
+      const expiresAtRaw = optText(network.join_key_expires_at);
+      const expiresAtMs = expiresAtRaw === null ? NaN : Date.parse(expiresAtRaw);
+      const inviteUsable = storedKeyEnc !== ''
+        && Number.isFinite(expiresAtMs)
+        && Date.now() < expiresAtMs
+        && toNum(network.join_key_uses) < toNum(network.join_key_max_uses);
+      const inviteMatched = input.joinKeyMatched && storedKeyEnc !== '' && input.verifiedJoinKeyEnc === storedKeyEnc;
       const pairing = input.pairingOwnerId !== undefined;
-      if (pairing && (input.pairingOwnerId !== str(network.owner_id) || decisionExisting?.status === 'revoked' ||
-          (decisionExisting !== null && decisionExisting.publicKeyHex !== input.publicKeyHex))) return null;
+      if (pairing && input.pairingOwnerId !== str(network.owner_id)) return null;
       const decision = decideJoinAttempt({
         admissionMode: str(network.admission_mode) as AdmissionMode,
         maxPeers: effectiveMax,
@@ -1297,13 +1316,80 @@ export class SqliteStore implements GatewayStore {
       }
       const nextName = 'name' in patch ? (patch.name ?? null) : (typeof existing.name === 'string' ? existing.name : null);
       const nextNote = 'note' in patch ? (patch.note ?? null) : (typeof existing.note === 'string' ? existing.note : null);
-      this.db
-        .prepare('UPDATE network_members SET name = ?, note = ? WHERE network_id = ? AND node_id = ?')
-        .run(nextName, nextNote, networkId, nodeId);
+      const nextPwaSubdomain =
+        'pwaSubdomain' in patch
+          ? (patch.pwaSubdomain ?? null)
+          : (typeof existing.pwa_subdomain === 'string' && existing.pwa_subdomain.length > 0 ? existing.pwa_subdomain : null);
+      if (nextPwaSubdomain !== null) {
+        const conflict = this.db
+          .prepare('SELECT network_id, node_id FROM network_members WHERE pwa_subdomain = ? AND NOT (network_id = ? AND node_id = ?) LIMIT 1')
+          .get(nextPwaSubdomain, networkId, nodeId);
+        if (conflict !== undefined) {
+          throw new StoreError('duplicate-pwa-subdomain', `pwa subdomain ${nextPwaSubdomain} is already in use`);
+        }
+      }
+      try {
+        this.db
+          .prepare('UPDATE network_members SET name = ?, note = ?, pwa_subdomain = ? WHERE network_id = ? AND node_id = ?')
+          .run(nextName, nextNote, nextPwaSubdomain, networkId, nodeId);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('UNIQUE constraint failed') && msg.includes('pwa_subdomain')) {
+          throw new StoreError('duplicate-pwa-subdomain', `pwa subdomain ${nextPwaSubdomain ?? ''} is already in use`);
+        }
+        throw err;
+      }
       const updated = this.getMemberRow(networkId, nodeId);
       if (updated === undefined) throw new StoreError('member-not-found', 'member disappeared after profile update');
       return mapMemberRow(updated);
     });
+  }
+
+  private mapPwaLookup(row: Row): PwaMemberLookup {
+    return {
+      networkId: str(row.network_id),
+      nodeId: str(row.node_id),
+      status: decodeMemberStatus(str(row.status)),
+      name: optText(row.name),
+      pwaSubdomain: optText(row.pwa_subdomain),
+    };
+  }
+
+  private findPwaLookupByRouteId(rows: Row[], targetRouteId: string): PwaMemberLookup | null {
+    for (const row of rows) {
+      if (deriveHostedRouteId(str(row.network_id), str(row.node_id)) === targetRouteId) {
+        return this.mapPwaLookup(row);
+      }
+    }
+    return null;
+  }
+
+  async findMemberByPwaLabel(label: string): Promise<PwaMemberLookup | null> {
+    const normalized = label.trim().toLowerCase();
+    if (normalized.length === 0) return null;
+    const direct = this.db
+      .prepare(
+        "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE pwa_subdomain = ? AND status <> 'revoked' LIMIT 1",
+      )
+      .get(normalized) as Row | undefined;
+    if (direct !== undefined) {
+      return this.mapPwaLookup(direct);
+    }
+    const autoMatch = /^d-([a-f0-9]{16})$/.exec(normalized);
+    if (autoMatch === null) return null;
+    const candidates = this.db
+      .prepare("SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE status <> 'revoked' AND pwa_subdomain IS NULL")
+      .all() as Row[];
+    return this.findPwaLookupByRouteId(candidates, autoMatch[1] as string);
+  }
+
+  async findMemberByHostedRouteId(routeId: string): Promise<PwaMemberLookup | null> {
+    const normalized = routeId.trim().toLowerCase();
+    if (!/^[a-f0-9]{16}$/.test(normalized)) return null;
+    const rows = this.db
+      .prepare("SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE status <> 'revoked'")
+      .all() as Row[];
+    return this.findPwaLookupByRouteId(rows, normalized);
   }
 
   async removeMember(networkId: string, nodeId: string): Promise<void> {

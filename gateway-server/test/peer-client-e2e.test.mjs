@@ -184,6 +184,7 @@ async function createNetwork(gw, { mode = 'key', peerDirectMaxRttMs = 0, maxPeer
       name: `net-${Math.random().toString(36).slice(2, 8)}`,
       admissionMode: mode,
       ...(maxPeers !== undefined ? { maxPeers } : {}),
+      ...(mode === 'manual' ? {} : { inviteMaxUses: 10 }),
     },
     cookie: gw.adminCookie,
   });

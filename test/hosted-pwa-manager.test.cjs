@@ -26,6 +26,52 @@ function makeTestCert(dir, cn) {
   return fs.readFileSync(certPath, 'utf8')
 }
 
+test('HostedPwaManager: a newer receiver supersedes in-flight discovery and rejected lease updates are retried', async (t) => {
+  const { HostedPwaManager } = await import(MANAGER_URL)
+  const { generatePeerIdentity } = await import(CRYPTO_URL)
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-lease-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const first = Promise.withResolvers()
+  const leases = []
+  let lookups = 0
+  let edge = { relayId: 'old', generation: 1 }
+  let rejectLease = false
+  const manager = new HostedPwaManager({
+    dshHome: home,
+    identity: generatePeerIdentity(),
+    getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'test', ...edge }),
+    getLocalGatewayPort: () => null,
+    getHostedSecret: () => 'test',
+    fetchImpl: async (url, init) => {
+      if (url.endsWith('/assignment')) {
+        if (++lookups === 1) await first.promise
+        return Response.json({ enabled: true, routeId: 'route', fqdn: 'test.example.test', homeRelayId: lookups <= 2 ? 'other' : 'backup' })
+      }
+      if (url.endsWith('/leases')) {
+        leases.push(JSON.parse(init.body))
+        if (rejectLease) return new Response(null, { status: 503 })
+      }
+      return Response.json({ ok: true })
+    },
+  })
+  t.after(() => manager.stop())
+  const syncing = manager.syncOnce()
+  edge = { relayId: 'backup', generation: 2 }
+  await manager.syncOnce()
+  await manager.syncOnce()
+  first.resolve()
+  await syncing
+  await new Promise(setImmediate)
+  assert.deepEqual(leases, [{ homeRelayId: 'backup', generation: 2 }])
+  assert.equal(lookups, 2)
+  edge = { relayId: 'backup', generation: 3 }
+  rejectLease = true
+  assert.equal(await manager.syncOnce(), null)
+  rejectLease = false
+  await manager.syncOnce()
+  assert.deepEqual(leases.map(row => row.generation), [2, 3, 3])
+})
+
 test('HostedPwaManager + CSR: builds valid ECDSA PKCS#10 CSR, authenticates via Ed25519, syncs cert & ARI, redeems grant', async () => {
   const { buildEcdsaCsrPem, ensureHostedKeyMaterial } = await import(CSR_URL)
   const { HostedPwaManager } = await import(MANAGER_URL)

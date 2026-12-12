@@ -1,3 +1,5 @@
+import { CONVERSATION_HEADER } from '../compat/conversation-header.ts'
+
 // misc — split from src/client/mobile.css.ts (2026-08-16), order preserved.
 // Do not reorder: styles/index.ts concatenates in this exact order.
 
@@ -44,6 +46,9 @@ export const MISC_CSS = `  /* ---------- hero spacing on mobile ---------- */
     transform: scale(.96) !important;
     transition: transform .12s !important;
   }
+  html:has(link[rel="manifest"]) [data-slot="shell.overlay"] [data-plugin="@deepseek-ai/dsh-experimental-inspector"] button[class$="_launcher"] {
+    display: none !important;
+  }
   [data-shell-overlay]:has([data-mobile-nav="home"]) [data-slot-item="session-auto-resume.card"] {
     display: none !important;
   }
@@ -86,16 +91,19 @@ export const MISC_CSS = `  /* ---------- hero spacing on mobile ---------- */
     margin-left: 0 !important;
     max-width: 100% !important;
   }
-  [data-phase="hero"] [data-environment] {
+  [data-phase="hero"] [data-environment],
+  [data-phase="hero"] [data-exec-host] {
     flex: 0 1 auto !important;
     min-width: 0 !important;
     max-width: 100% !important;
   }
-  [data-phase="hero"] [data-environment] button {
+  [data-phase="hero"] [data-environment] button,
+  [data-phase="hero"] [data-exec-host] button {
     max-width: min(220px, 100%) !important;
     box-sizing: border-box !important;
   }
-  [data-phase="hero"] [data-environment] button[data-selected] {
+  [data-phase="hero"] [data-environment] button[data-selected],
+  [data-phase="hero"] [data-exec-host] button[data-selected] {
     max-width: min(260px, 100%) !important;
   }
 }
@@ -142,8 +150,17 @@ export const MISC_CSS = `  /* ---------- hero spacing on mobile ---------- */
     width: 100% !important;
     max-width: none !important;
   }
-  [data-phase] header [data-session-panel-toggle] :is([class*="_title_"], [class$="_title"], [class*="_title "]) {
+  ${CONVERSATION_HEADER} [data-session-panel-toggle] :is([class*="_title_"], [class$="_title"], [class*="_title "]) {
     display: none !important;
+  }
+  [data-phase] .md-table-wide table {
+    width: max-content !important;
+    max-width: max-content !important;
+  }
+  [data-phase] .md-table-wide th,
+  [data-phase] .md-table-wide td {
+    max-width: min(30vw, 320px) !important;
+    min-width: 100px !important;
   }
 }
 
@@ -162,11 +179,9 @@ export const MISC_CSS = `  /* ---------- hero spacing on mobile ---------- */
 }
 
 /* ---------- tablet standalone PWA: pay the safe area above 1023px ---------- */
-/* The gateway serves viewport-fit=cover to every non-desktop device (see
-   coverViewport in lan-gate-server), phone-chrome only manages the meta at
-   <=1023px, and every compensation rule in layout.css lives behind the same
-   1023px breakpoint and the data-mobile-nav frame marker MobileNavOverlay
-   only sets there. A wide tablet's home-screen PWA — iPad landscape, the
+/* An upstream viewport-fit=cover can extend the page under system bars.
+   The frame marker and padding in layout.css apply only at <=1023px.
+   A wide tablet's home-screen PWA — iPad landscape, the
    12.9"/13" iPad portrait at exactly 1024, Android tablets — therefore
    painted under the status bar with nothing paying the inset: the top row
    of controls sat in the system area and was hard to tap.

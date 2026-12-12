@@ -288,10 +288,8 @@ export const COMPAT_CSS = `  /* ---------- dsh-web-ui family compatibility -----
   }
 
   /* ---------- dsh-web-ui polish: settings sheet ----------
-     The official dialog is a desktop two-column form; on a phone the
-     label/control split leaves a huge dead gap and long descriptions wrap
-     into tall stacks. Stack each row (text above, control full-width) and
-     keep the nav tabs on ONE horizontally scrolling row. */
+     Keep the tabs on one scrolling row. The active cell has a second
+     class after _navCell and needs the same metrics as inactive cells. */
 
   /* Nav tabs: single scrolling row instead of the 3-per-row grid — seven
      categories wrap into three rows on a phone (~130px of sheet height);
@@ -353,15 +351,16 @@ export const COMPAT_CSS = `  /* ---------- dsh-web-ui family compatibility -----
   html:has([data-mobile-nav="frame"]) [aria-modal="true"]:has([class$="_navList"]) [class$="_navList"]::-webkit-scrollbar-track {
     background: transparent !important;
   }
-  html:has([data-mobile-nav="frame"]) [aria-modal="true"]:has([class$="_navList"]) [class$="_navCell"] {
+  html:has([data-mobile-nav="frame"]) [aria-modal="true"]:has([class$="_navList"]) :is([class$="_navCell"], [class*="_navCell "]) {
     flex: 0 0 auto !important;
+    min-width: 0 !important;
     white-space: nowrap !important;
-    padding: 6px 8px !important;
+    padding: 6px !important;
     gap: 6px !important;
     font-size: 13px !important;
     justify-content: flex-start !important;
   }
-  html:has([data-mobile-nav="frame"]) [aria-modal="true"]:has([class$="_navList"]) [class$="_navCell"] svg {
+  html:has([data-mobile-nav="frame"]) [aria-modal="true"]:has([class$="_navList"]) :is([class$="_navCell"], [class*="_navCell "]) svg {
     width: 14px !important;
     height: 14px !important;
     flex: none !important;
@@ -373,24 +372,32 @@ export const COMPAT_CSS = `  /* ---------- dsh-web-ui family compatibility -----
   html:has([data-mobile-nav="frame"]) [aria-modal="true"]:has([class$="_navList"]) [class$="_header"] [class$="_actions"] {
     display: none !important;
   }
-  html:has([data-mobile-nav="frame"]) [aria-modal="true"]:has([class$="_navList"]) [class$="_header"] [class$="_actions"] [class$="_action"] {
-    font-size: 13px !important;
-    padding: 6px 12px !important;
-    min-height: 0 !important;
+  [data-shortcut-modal="settings"] > [class$="_header"] {
+    justify-content: flex-end;
   }
-  /* Setting rows: text on top, control below at full width. */
-  [aria-modal="true"] [class$="_section"] [class$="_row"] {
-    flex-direction: column !important;
-    align-items: stretch !important;
-    gap: 8px !important;
+  /* DSH 0.3 puts switches and action buttons directly in the row. Only the
+     text should grow. DeviceSection's <li> grids and stacked font fields
+     have their own responsive layout. */
+  [data-shortcut-modal="settings"] [class$="_section"] :not(li)[class$="_row"] {
+    flex-wrap: wrap;
+    gap: 12px;
   }
-  [aria-modal="true"] [class$="_section"] [class$="_row"] > :first-child {
-    width: 100% !important;
-    max-width: none !important;
+  [data-shortcut-modal="settings"] [class$="_section"] :not(li)[class$="_row"] > div:first-child:not(:only-child) {
+    flex: 1 1 8rem;
+    min-width: 0;
+    padding-inline-end: 0;
+    overflow-wrap: anywhere;
   }
-  [aria-modal="true"] [class$="_section"] [class$="_row"] > :last-child {
-    width: 100% !important;
-    max-width: none !important;
+  [data-shortcut-modal="settings"] [class$="_section"] :not(li)[class$="_row"] > :last-child:not(:only-child) {
+    margin-inline-start: auto;
+    max-width: 100%;
+  }
+  [data-shortcut-modal="settings"] [class$="_settingText"] {
+    padding-inline-end: 0;
+  }
+  [data-shortcut-modal="settings"] [class$="_linkRow"]:has(> [class$="_linkPreview"]) {
+    flex-direction: row;
+    align-items: center;
   }
   /* Appearance mode group: give the cube row a consistent bordered
      segmented look (the official borders differ per state). */

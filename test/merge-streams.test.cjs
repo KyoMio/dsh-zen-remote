@@ -11,7 +11,7 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 
-const { createWorkspaceMerger, createControlMerger, createForgeStatesMerger, createSessionStatusMerger, mergeSessionList, mergeModelCatalogs, mergeSessionSearch, mergeAgentPresetRosters, resolveRemotePresetName, virtualizeProjectionValue, sessionSummaryAddedFrames, virtualSessionIdsInWorkspaceFrames, virtualizeModelSelectionValue, localWorkspaceLists, composeMergedWorkspaceFrames } = require('../lib/merge-streams.js')
+const { createWorkspaceMerger, createControlMerger, createForgeStatesMerger, createSessionStatusMerger, mergeSessionList, mergeModelCatalogs, mergeSessionSearch, mergeAgentPresetRosters, resolveRemotePresetName, virtualizeProjectionValue, virtualizeProjectionValues, sessionSummaryAddedFrames, virtualSessionIdsInWorkspaceFrames, virtualizeModelSelectionValue, localWorkspaceLists, composeMergedWorkspaceFrames } = require('../lib/merge-streams.js')
 const { toVirtual, VIRTUAL_GROUP_NAME_MARK, encodeServerIdZeroWidth, decodeServerIdZeroWidth } = require('../lib/virtual-id.js')
 
 const SID = 'a1b2c3d4'
@@ -1886,6 +1886,15 @@ test('API-6 mergeSessionSearch, mergeAgentPresetRosters & agentPreset projection
     { id: V('ssh-prod'), cwd: '/srv/app' },
   )
   assert.equal(virtualizeProjectionValue('workingDirectoryEnvironment', null, SID), null)
+  assert.deepEqual(
+    virtualizeProjectionValue('workingDirectoryHost', { id: 'ssh-prod', cwd: '/srv/app' }, SID),
+    { id: V('ssh-prod'), cwd: '/srv/app' },
+  )
+  assert.equal(virtualizeProjectionValue('workingDirectoryHost', null, SID), null)
+  assert.deepEqual(
+    virtualizeProjectionValues({ workingDirectoryHost: { id: 'ssh-prod', cwd: '/srv/app' } }, SID),
+    { workingDirectoryHost: { id: V('ssh-prod'), cwd: '/srv/app' } },
+  )
 })
 
 test('D23-5 createSessionStatusMerger(): holds until local baseline, virtualizes per server, re-baselines on shrink or removeServer', () => {

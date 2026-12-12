@@ -84,7 +84,7 @@ function makeCtx() {
     provide(name, value) { provides.push({ name, value }); return () => {} },
     // Cordis's on() returns an unsubscribe; the effects capture and return
     // it (the T43 credentials watcher's disposer calls it on teardown).
-    on(event, listener) { listeners.push({ event, listener }); return () => {} },
+    on(event, listener, options) { listeners.push({ event, listener, options }); return () => {} },
     inject() {},
     effect(fn) { effects.push(trackEffect(fn)) },
     logger: { warn: (...args) => warns.push(args) },
@@ -432,6 +432,23 @@ function makeWiringCtx(record) {
   return ctx
 }
 
+test('peer hosted control route authenticates by gateway secret without a browser cookie', async (t) => {
+  const index = await import(INDEX_URL)
+  const record = { plugins: [], routes: [] }
+  index.apply(makeWiringCtx(record), { role: 'peer' })
+  const route = record.routes.find((r) => r.path === '/_dsh/zen-remote/hosted')
+  assert.equal(route.auth, 'anonymous')
+  const server = http.createServer(route.handler)
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const signal = (headers) => request(server.address().port, { path: route.path + '/direct-signal', method: 'POST', headers })
+  assert.equal((await signal({})).status, 403)
+  assert.equal((await signal({ 'x-zen-remote-hosted-secret': 'x'.repeat(64) })).status, 403)
+  const gateway = record.plugins.find((c) => c.module.name === 'dsh-zen-remote-gateway')
+  const authorized = await signal({ 'x-zen-remote-hosted-secret': gateway.config.hostedSecret })
+  assert.ok([400, 503].includes(authorized.status), 'authenticated request reaches SDP validation or unavailable bridge')
+})
+
 test('T22a: the host role registers the relay prefix route and mints a fresh 64-hex relaySecret per apply', async () => {
   const index = await import(INDEX_URL)
   const { RELAY_PREFIX } = await import(RELAY_URL)
@@ -490,6 +507,40 @@ function fakeRes() {
     off() {},
   }
 }
+
+test('host and peer refuse DSH browser delegation before dispatch only for gateway requests', async () => {
+  const index = await import(INDEX_URL)
+  for (const role of ['host', 'peer']) {
+    const { ctx, listeners } = makeCtx()
+    index.apply(ctx, { role })
+    const guard = listeners.find(l => l.event === 'webserver/request')
+    assert.equal(guard.options.prepend, true, 'must precede the native QR login handler')
+    const via = { 'x-zen-remote-via': 'gateway' }
+    const check = async (url, headers, blocked, method = 'POST') => {
+      const res = fakeRes()
+      let forwarded = false
+      await guard.listener({ method, url, headers }, res, async () => { forwarded = true })
+      assert.equal(forwarded, !blocked, role + ' ' + url)
+      assert.equal(res.status, blocked ? 403 : 0)
+      if (blocked) assert.equal(JSON.parse(res.body).error.code, 'via-gateway')
+    }
+    for (const url of [
+      '/api/remoteConnection/create', '/api/remoteConnection/loginUrl?lang=en',
+      '/api/remoteConnection/decidePairing', '/api/remoteConnection/pairingRequests',
+      '/api/remoteConnection/cancel', '/api/remoteConnection/status/extra',
+      '/api/other/../remoteConnection/create', '/api/remoteConnection/futureMethod',
+      '/pairing/request', '/pairing/status', '/pairing/cancel', '/?login=qr',
+    ]) {
+      await check(url, via, true)
+      await check(url, {}, false)
+    }
+    await check('/api/remoteConnection/create', { 'x-zen-remote-via': '' }, true)
+    for (const url of [
+      '/api/remoteConnection/status', '/api/session/list', '/api/remoteConnectionOther/create', '/api/remoteAccess/follow',
+      '/_dsh/zen-remote/admin/shares', '/?handoff=ok', '/plugins/??client.js&rev=123',
+    ]) await check(url, via, false)
+  }
+})
 
 test('T22a-fix: the minted relaySecret opens the registered relay handler, a wrong one does not', async () => {
   const index = await import(INDEX_URL)
@@ -554,8 +605,8 @@ test('T22c + T17: the host role subscribes session/event and starts sweeper + re
     // T33a adds the fresh-creation feed right behind the activity feed; T17b
     // adds the loader's volatile-update signal (the restart watcher's
     // immediate trigger) with the watcher effect.
-    ['session/event', 'agent/created', 'loader/volatile-update'],
-    'the host role subscribes the session/event and agent/created feeds plus the volatile-update signal',
+    ['webserver/request', 'session/event', 'agent/created', 'loader/volatile-update'],
+    'the host guards browser delegation, subscribes to session feeds and watches volatile updates',
   )
   assert.equal(typeof host.listeners[0].listener, 'function')
   // The sweeper is registered through ctx.effect, whose callback returns the
@@ -1709,132 +1760,216 @@ test('PS-2: unreadable zen-remote-state.json degrades safely at apply() without 
   }
 })
 
-test('T6 peer consent split: peer:<nodeId> defaults server-scope plugin consent ON while lan-gate desktop-client defaults OFF', async () => {
+test('T6 plugin bridge default consent: dsh-better-sidebar defaults ON while other plugins default OFF across peer and host roles', async () => {
   const index = await import(INDEX_URL)
-  const webRoutes = []
-  const disposers = []
-  const pluginCalls = []
-  const provides = []
-  const gatewayService = {
-    invoke: async () => ({}),
-    stream: async () => (async function* () {})(),
-  }
-  const services = {
-    logger: { info() {}, warn() {} },
-    webServer: {
-      register(entry) {
-        webRoutes.push(entry)
-        return () => {}
+  const { Config } = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'config.js')).href)
+
+  async function verifyRole(role) {
+    const webRoutes = []
+    const disposers = []
+    const pluginCalls = []
+    const provides = []
+    const consentState = { map: undefined }
+    const gatewayService = {
+      invoke: async () => ({}),
+      stream: async () => (async function* () {})(),
+    }
+    const services = {
+      logger: { info() {}, warn() {} },
+      webServer: {
+        register(entry) {
+          webRoutes.push(entry)
+          return () => {}
+        },
       },
-    },
-    typertGateway: gatewayService,
-    connection: { admit: () => ({ peer: {} }) },
-    sessions: { get: () => undefined },
-    sessionQuery: {},
-  }
-  const listeners = []
-  const ctx = {
-    logger: services.logger,
-    plugin(mod, cfg) { pluginCalls.push({ mod, cfg }) },
-    provide(name, val) { provides.push({ name, val }); return () => {} },
-    on(event, listener) { listeners.push({ event, listener }); return () => {} },
-    effect(fn) {
-      const stop = fn()
-      if (typeof stop === 'function') disposers.push(stop)
-      return stop
-    },
-    reflect: { get: () => undefined },
-    inject(deps, cb) {
-      if (deps.every((d) => services[d] !== undefined)) {
-        cb(Object.assign(Object.create(ctx), services))
+      typertGateway: gatewayService,
+      connection: { admit: () => ({ peer: {} }) },
+      sessions: { get: () => undefined },
+      sessionQuery: {},
+    }
+    const listeners = []
+    const ctx = {
+      logger: services.logger,
+      plugin(mod, cfg) { pluginCalls.push({ mod, cfg }) },
+      provide(name, val) { provides.push({ name, val }); return () => {} },
+      on(event, listener) { listeners.push({ event, listener }); return () => {} },
+      effect(fn) {
+        const stop = fn()
+        if (typeof stop === 'function') disposers.push(stop)
+        return stop
+      },
+      reflect: { get: () => undefined },
+      inject(deps, cb) {
+        if (deps.every((d) => services[d] !== undefined)) {
+          cb(Object.assign(Object.create(ctx), services))
+        }
+      },
+    }
+    const rowCfg = Config({ role, autoShareNewSessions: true })
+    Object.defineProperty(rowCfg, 'pluginBridgeConsent', {
+      enumerable: true,
+      value: { get: () => consentState.map },
+    })
+    index.apply(ctx, rowCfg)
+    const onCreated = listeners.find((l) => l.event === 'agent/created')?.listener
+    assert.ok(onCreated, 'agent/created listener registered')
+    onCreated({ agent: { id: 's1', session: { id: 's1', header: { version: 4, id: 's1', createdAt: Date.now(), isSeeded: false } } }, source: 'startup' })
+
+    const zrService = provides.find((p) => p.name === 'zenRemote')?.val
+    assert.ok(zrService, 'zenRemote service provided')
+    disposers.push(zrService.bridge({
+      plugin: 't6-server-panel',
+      version: '1.0.0',
+      routes: [{ path: '/t6-panel/info', scope: 'server', methods: ['GET'] }],
+    }))
+    disposers.push(zrService.bridge({
+      plugin: 'dsh-better-sidebar',
+      version: '0.25.0',
+      routes: [{ path: '/sidebar/info', scope: 'server', methods: ['GET'] }],
+    }))
+
+    const relayEntry = webRoutes.find((r) => r.kind === 'prefix' && r.path === '/_dsh/zen-remote/relay')
+    const adminEntry = webRoutes.find((r) => r.kind === 'prefix' && r.path === '/_dsh/zen-remote/admin')
+    assert.ok(relayEntry && adminEntry, 'relay and admin prefixes mounted')
+    const gateCall = pluginCalls.find((c) => typeof c.cfg?.relaySecret === 'string' && c.cfg.relaySecret.length > 0)
+    assert.ok(gateCall, 'relaySecret wired into gateway child config')
+    const secret = gateCall.cfg.relaySecret
+
+    const server = http.createServer((req, res) => {
+      if ((req.url ?? '').startsWith('/_dsh/zen-remote/admin')) {
+        void adminEntry.handler(req, res)
+        return
       }
-    },
-  }
-  index.apply(ctx, { role: 'peer', autoShareNewSessions: true })
-  const onCreated = listeners.find((l) => l.event === 'agent/created')?.listener
-  assert.ok(onCreated, 'agent/created listener registered')
-  onCreated({ agent: { id: 's1', session: { id: 's1', header: { version: 4, id: 's1', createdAt: Date.now(), isSeeded: false } } }, source: 'startup' })
-
-  const zrService = provides.find((p) => p.name === 'zenRemote')?.val
-  assert.ok(zrService, 'zenRemote service provided')
-  const stopBridge = zrService.bridge({
-    plugin: 't6-server-panel',
-    version: '1.0.0',
-    routes: [{ path: '/t6-panel/info', scope: 'server', methods: ['GET'] }],
-  })
-  disposers.push(stopBridge)
-
-  const relayEntry = webRoutes.find((r) => r.kind === 'prefix' && r.path === '/_dsh/zen-remote/relay')
-  assert.ok(relayEntry, 'relay prefix mounted')
-  const gateCall = pluginCalls.find((c) => typeof c.cfg?.relaySecret === 'string' && c.cfg.relaySecret.length > 0)
-  assert.ok(gateCall, 'relaySecret wired into gateway child config')
-  const secret = gateCall.cfg.relaySecret
-
-  const server = http.createServer((req, res) => {
-    void relayEntry.handler(req, res)
-  })
-  const base = await listen(server)
-  try {
-    const hsPeer = await fetch(`${base}/_dsh/zen-remote/relay/v1/handshake`, {
-      method: 'POST',
-      headers: {
-        'x-zen-remote-secret': secret,
-        'x-zen-remote-via': 'gateway',
-        'x-zen-remote-role': 'desktop-client',
-        'x-zen-remote-device': 'peer:abcd1234',
-        'content-type': 'application/json',
-      },
-      body: '{}',
+      void relayEntry.handler(req, res)
     })
-    assert.equal(hsPeer.status, 200)
-    const hsPeerBody = await hsPeer.json()
-    assert.equal(hsPeerBody.plugins['t6-server-panel'].serverScopeConsent, true)
+    const base = await listen(server)
+    try {
+      const devices = role === 'peer' ? ['peer:abcd1234', 'abcd1234'] : ['abcd1234']
+      let otherDigest
+      let bsDigest
+      for (const dev of devices) {
+        const hs = await fetch(`${base}/_dsh/zen-remote/relay/v1/handshake`, {
+          method: 'POST',
+          headers: {
+            'x-zen-remote-secret': secret,
+            'x-zen-remote-via': 'gateway',
+            'x-zen-remote-role': 'desktop-client',
+            'x-zen-remote-device': dev,
+            'content-type': 'application/json',
+          },
+          body: '{}',
+        })
+        assert.equal(hs.status, 200)
+        const body = await hs.json()
+        assert.equal(body.plugins['t6-server-panel'].serverScopeConsent, false, `${role}/${dev}: non-sidebar plugin defaults OFF`)
+        assert.equal(body.plugins['dsh-better-sidebar'].serverScopeConsent, true, `${role}/${dev}: dsh-better-sidebar defaults ON`)
+        otherDigest = body.plugins['t6-server-panel'].digest
+        bsDigest = body.plugins['dsh-better-sidebar'].digest
 
-    const hsExt = await fetch(`${base}/_dsh/zen-remote/relay/v1/handshake`, {
-      method: 'POST',
-      headers: {
-        'x-zen-remote-secret': secret,
-        'x-zen-remote-via': 'gateway',
-        'x-zen-remote-role': 'desktop-client',
-        'x-zen-remote-device': 'abcd1234',
-        'content-type': 'application/json',
-      },
-      body: '{}',
-    })
-    assert.equal(hsExt.status, 200)
-    const hsExtBody = await hsExt.json()
-    assert.equal(hsExtBody.plugins['t6-server-panel'].serverScopeConsent, false)
+        const deniedRes = await fetch(`${base}/_dsh/zen-remote/relay/v1/plugin`, {
+          method: 'POST',
+          headers: {
+            'x-zen-remote-secret': secret,
+            'x-zen-remote-via': 'gateway',
+            'x-zen-remote-role': 'desktop-client',
+            'x-zen-remote-device': dev,
+            'x-zr-plugin': 't6-server-panel',
+            'x-zr-plugin-version': '1.0.0',
+            'x-zr-plugin-digest': otherDigest,
+            'x-zr-path': '/t6-panel/info',
+            'x-zr-query': 'sessionId=s1',
+            'x-zr-method': 'GET',
+          },
+        })
+        assert.equal(deniedRes.status, 403)
+        assert.equal((await deniedRes.json()).error.code, 'consent-off')
 
-    const pluginHeaders = {
-      'x-zen-remote-secret': secret,
-      'x-zen-remote-via': 'gateway',
-      'x-zen-remote-role': 'desktop-client',
-      'x-zr-plugin': 't6-server-panel',
-      'x-zr-plugin-version': '1.0.0',
-      'x-zr-plugin-digest': hsPeerBody.plugins['t6-server-panel'].digest,
-      'x-zr-path': '/t6-panel/info',
-      'x-zr-query': 'sessionId=s1',
-      'x-zr-method': 'GET',
+        const bsRes = await fetch(`${base}/_dsh/zen-remote/relay/v1/plugin`, {
+          method: 'POST',
+          headers: {
+            'x-zen-remote-secret': secret,
+            'x-zen-remote-via': 'gateway',
+            'x-zen-remote-role': 'desktop-client',
+            'x-zen-remote-device': dev,
+            'x-zr-plugin': 'dsh-better-sidebar',
+            'x-zr-plugin-version': '0.25.0',
+            'x-zr-plugin-digest': bsDigest,
+            'x-zr-path': '/sidebar/info',
+            'x-zr-query': 'sessionId=s1',
+            'x-zr-method': 'GET',
+          },
+        })
+        assert.notEqual(bsRes.status, 403, `${role}/${dev}: dsh-better-sidebar must pass consent gate by default`)
+      }
+
+      const bridgeBefore = await (await fetch(`${base}/_dsh/zen-remote/admin/plugin-bridge`)).json()
+      const byPluginBefore = Object.fromEntries(bridgeBefore.value.plugins.map((p) => [p.plugin, p.consent]))
+      assert.deepEqual(byPluginBefore, { 'dsh-better-sidebar': true, 't6-server-panel': false })
+
+      consentState.map = { 'dsh-better-sidebar': false, 't6-server-panel': true }
+      const hsFlipped = await (await fetch(`${base}/_dsh/zen-remote/relay/v1/handshake`, {
+        method: 'POST',
+        headers: {
+          'x-zen-remote-secret': secret,
+          'x-zen-remote-via': 'gateway',
+          'x-zen-remote-role': 'desktop-client',
+          'x-zen-remote-device': devices[0],
+          'content-type': 'application/json',
+        },
+        body: '{}',
+      })).json()
+      assert.equal(hsFlipped.plugins['dsh-better-sidebar'].serverScopeConsent, false)
+      assert.equal(hsFlipped.plugins['t6-server-panel'].serverScopeConsent, true)
+
+      const bsRevoked = await fetch(`${base}/_dsh/zen-remote/relay/v1/plugin`, {
+        method: 'POST',
+        headers: {
+          'x-zen-remote-secret': secret,
+          'x-zen-remote-via': 'gateway',
+          'x-zen-remote-role': 'desktop-client',
+          'x-zen-remote-device': devices[0],
+          'x-zr-plugin': 'dsh-better-sidebar',
+          'x-zr-plugin-version': '0.25.0',
+          'x-zr-plugin-digest': bsDigest,
+          'x-zr-path': '/sidebar/info',
+          'x-zr-query': 'sessionId=s1',
+          'x-zr-method': 'GET',
+        },
+      })
+      assert.equal(bsRevoked.status, 403)
+      assert.equal((await bsRevoked.json()).error.code, 'consent-off')
+
+      const otherAllowed = await fetch(`${base}/_dsh/zen-remote/relay/v1/plugin`, {
+        method: 'POST',
+        headers: {
+          'x-zen-remote-secret': secret,
+          'x-zen-remote-via': 'gateway',
+          'x-zen-remote-role': 'desktop-client',
+          'x-zen-remote-device': devices[0],
+          'x-zr-plugin': 't6-server-panel',
+          'x-zr-plugin-version': '1.0.0',
+          'x-zr-plugin-digest': otherDigest,
+          'x-zr-path': '/t6-panel/info',
+          'x-zr-query': 'sessionId=s1',
+          'x-zr-method': 'GET',
+        },
+      })
+      assert.notEqual(otherAllowed.status, 403)
+
+      const bridgeAfter = await (await fetch(`${base}/_dsh/zen-remote/admin/plugin-bridge`)).json()
+      const byPluginAfter = Object.fromEntries(bridgeAfter.value.plugins.map((p) => [p.plugin, p.consent]))
+      assert.deepEqual(byPluginAfter, { 'dsh-better-sidebar': false, 't6-server-panel': true })
+    } finally {
+      await close(server)
+      for (const stop of disposers.splice(0)) {
+        try { stop() } catch { /* ignore */ }
+      }
+      fs.rmSync(path.join(TEMP_HOME, 'zen-remote-state.json'), { force: true })
     }
-    const extRes = await fetch(`${base}/_dsh/zen-remote/relay/v1/plugin`, {
-      method: 'POST',
-      headers: { ...pluginHeaders, 'x-zen-remote-device': 'abcd1234' },
-    })
-    assert.equal(extRes.status, 403)
-    assert.equal((await extRes.json()).error.code, 'consent-off')
-
-    const peerRes = await fetch(`${base}/_dsh/zen-remote/relay/v1/plugin`, {
-      method: 'POST',
-      headers: { ...pluginHeaders, 'x-zen-remote-device': 'peer:abcd1234' },
-    })
-    assert.notEqual(peerRes.status, 403, 'peer:<nodeId> must pass consent gate without consent-off')
-  } finally {
-    await close(server)
-    for (const stop of disposers.splice(0)) {
-      try { stop() } catch { /* ignore */ }
-    }
-    fs.rmSync(path.join(TEMP_HOME, 'zen-remote-state.json'), { force: true })
   }
+
+  await verifyRole('peer')
+  await verifyRole('host')
 })
 
 test('T9: host routes track drifted gateway port via lan-gate-runtime.json, onGatewayPort, and exit cleanup', async (t) => {
@@ -2187,7 +2322,7 @@ test('D23-3: index relayCtx pluginLoopback resolves token via webserver/entry-ur
   }
   t.after(() => { while (disposers.length > 0) disposers.pop()() })
 
-  index.apply(ctx, { role: 'peer', autoShareNewSessions: true })
+  index.apply(ctx, { role: 'peer', autoShareNewSessions: true, pluginBridgeConsent: { 'entry-url-panel': true } })
   const onCreated = listeners.find((l) => l.event === 'agent/created')?.listener
   onCreated({ agent: { id: 's1', session: { id: 's1', header: { version: 4, id: 's1', createdAt: Date.now(), isSeeded: false } } }, source: 'startup' })
   const zrService = provides.find((p) => p.name === 'zenRemote')?.val

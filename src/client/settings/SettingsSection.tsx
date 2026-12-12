@@ -6,6 +6,7 @@ import type { SettingsFormLabels } from '@deepseek-ai/dsh-client-ui-primitives'
 import { notifyClientConfigChanged } from '../client-config.ts'
 import {
   ADMIN_ACTION_ROUTE,
+  ADMIN_HOSTED_TICKET_ROUTE,
   ADMIN_PAIR_ROUTE,
   ADMIN_PLUGIN_BRIDGE_ROUTE,
   ADMIN_PUSH_TEST_ROUTE,
@@ -22,6 +23,8 @@ import {
   CLIENT_PEER_TRUST_ROUTE,
   CLIENT_RECONNECT_ROUTE,
   CLIENT_STATUS_ROUTE,
+  CLIENT_TELEMETRY_ACK_ROUTE,
+  CLIENT_TELEMETRY_PREVIEW_ROUTE,
   CLIENT_UNPAIR_ROUTE,
   MAX_PAIRED_SERVERS,
   awaitClientStatusReady,
@@ -32,13 +35,13 @@ import {
   clientStatusLineOf,
   deriveClientStatusView,
   derivePeerStatusView,
-  deriveRemoteEnvironmentsSupport,
   deriveSettingsView,
   localOpsAllowed,
   normalizePairingCode,
-  resolveRemoteEnvironmentsPresentation,
+  resolveHostedPwaPresentation,
   shouldReloadAfterClientActivation,
   shouldShowPeerVersionPrompt,
+  shouldShowRemoteEnvironments,
   isRttCapDemotion,
   type PeerStatusDeviceView,
   type PeerStatusView,
@@ -59,9 +62,12 @@ import type {
   SettingsFieldState,
   SettingsFieldView,
   SettingsPairingView,
+  TelemetryPreviewBody,
   ZenRemoteSettingsForm,
 } from '../../client-data/settings-form.ts'
 import { NS } from '../locales.ts'
+import { copyTextToClipboard } from '../clipboard.ts'
+import { qrPngDataUrl } from '../../client-data/qr.ts'
 import { remoteDropDiagnostics } from '../effects/remote-drop.ts'
 import { describeShare } from '../../client-data/shares.ts'
 import type { ShareEntryView, SharesStore } from '../../client-data/shares.ts'
@@ -349,6 +355,15 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const [renaming, setRenaming] = useState<{ id: string, draft: string } | null>(null)
   const [pushTest, setPushTest] = useState<PushTest>({ state: 'idle' })
   const [debugBusy, setDebugBusy] = useState(false)
+  const [telemetryPreview, setTelemetryPreview] = useState<TelemetryPreviewBody | null>(null)
+  const [telemetryViaBlocked, setTelemetryViaBlocked] = useState(false)
+  const [telemetryBusy, setTelemetryBusy] = useState(false)
+  const [telemetrySaveError, setTelemetrySaveError] = useState<'saveFailed' | 'rowSyncFailed' | null>(null)
+  const [telemetryModalOpen, setTelemetryModalOpen] = useState(false)
+  const [hostedUrlCopied, setHostedUrlCopied] = useState(false)
+  const [hostedTicketBusy, setHostedTicketBusy] = useState(false)
+  const [hostedTicketCopied, setHostedTicketCopied] = useState(false)
+  const [hostedTicketBox, setHostedTicketBox] = useState<{ loginUrl: string; qrDataUrl: string | null; expiresAt: number } | null>(null)
 
   const [pairUrl, setPairUrl] = useState('')
   const [pairUrlTouched, setPairUrlTouched] = useState(false)
@@ -414,7 +429,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const clientView = clientLoad.state === 'ready' || clientLoad.state === 'stale' ? clientLoad.view : undefined
   const adminBody = (load.state === 'ready' || load.state === 'stale') ? load.body : undefined
   const hostedGateway = adminBody?.gateway?.hosted
-  const remoteEnvsSupport = deriveRemoteEnvironmentsSupport(adminBody)
+  const showRemoteEnvironments = load.state === 'ready' && shouldShowRemoteEnvironments(load.body)
   const serverRows: readonly ClientServerView[] = clientView?.servers ?? []
   // #56: the 立即重连 entries key off the REAL offline state, never the
   // presence of a scheduled retry — the ladder can legitimately sit
@@ -487,6 +502,11 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     : undefined
   const clientRole = config.savedRoleIsClient()
   const peerRole = config.savedRoleIsPeer()
+  const hostedPresentation = resolveHostedPwaPresentation({
+    role: peerRole ? 'peer' : clientRole ? 'client' : 'host',
+    hostedStatus: hostedGateway,
+    hostedGuidance: adminBody?.hostedGuidance,
+  })
 
   const [peerView, setPeerView] = useState<PeerStatusView | undefined>()
   const [peerBusyNode, setPeerBusyNode] = useState<string | null>(null)
@@ -730,6 +750,129 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     return () => { window.clearInterval(timer) }
   }, [statusPoll, hostedGateway?.enabled, loadStatus])
 
+  const loadTelemetryPreview = useCallback(async (): Promise<TelemetryPreviewBody | null> => {
+    try {
+      const res = await fetch(CLIENT_TELEMETRY_PREVIEW_ROUTE)
+      if (res.status === 403) {
+        setTelemetryViaBlocked(true)
+        return null
+      }
+      if (!res.ok) return null
+      const body = (await res.json()) as TelemetryPreviewBody
+      if (body?.ok === true) {
+        setTelemetryViaBlocked(false)
+        setTelemetryPreview(body)
+        return body
+      }
+      return null
+    } catch {
+      return null
+    }
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    fetch(CLIENT_TELEMETRY_PREVIEW_ROUTE)
+      .then(async (res) => {
+        if (cancelled) return
+        if (res.status === 403) {
+          setTelemetryViaBlocked(true)
+          return
+        }
+        if (!res.ok) return
+        const body = (await res.json()) as TelemetryPreviewBody
+        if (!cancelled && body?.ok === true) {
+          setTelemetryViaBlocked(false)
+          setTelemetryPreview(body)
+        }
+      })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [])
+
+  useEffect(() => {
+    if (!telemetryModalOpen) return
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setTelemetryModalOpen(false)
+    }
+    document.addEventListener('keydown', onKey)
+    return () => { document.removeEventListener('keydown', onKey) }
+  }, [telemetryModalOpen])
+
+  const telemetryEnvDisabled = telemetryPreview?.envDisabled === true
+  const telemetryLocked = telemetryEnvDisabled || form.telemetryEnabled.locked || telemetryViaBlocked || data?.viaGateway === true
+  const telemetryChecked = telemetryEnvDisabled
+    ? false
+    : telemetryPreview?.effectiveEnabled ?? (form.telemetryEnabled.text !== 'false')
+
+  const toggleTelemetry = async (checked: boolean): Promise<void> => {
+    if (telemetryBusy || telemetryLocked) return
+    setTelemetryBusy(true)
+    setTelemetrySaveError(null)
+    try {
+      if (!checked) {
+        let ackPreview: TelemetryPreviewBody | null = null
+        let ackOk = false
+        try {
+          const res = await fetch(CLIENT_TELEMETRY_ACK_ROUTE, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: false, persist: true }),
+          })
+          const body = (await res.json().catch(() => null)) as (TelemetryPreviewBody & { data?: TelemetryPreviewBody }) | null
+          ackPreview = res.ok ? (body?.ok === true ? body : null) : (body?.data?.ok === true ? body.data : null)
+          if (ackPreview !== null) setTelemetryPreview(ackPreview)
+          ackOk = res.ok && body?.ok === true && body?.applied !== false
+        } catch {
+          ackOk = false
+        }
+        if (!ackOk) {
+          if (ackPreview === null) await loadTelemetryPreview()
+          setTelemetrySaveError('saveFailed')
+          return
+        }
+        if (form.writable) {
+          const rowWrote = await config.writeField('telemetryEnabled', false)
+          if (!rowWrote) {
+            const refreshed = await loadTelemetryPreview()
+            const effective = (refreshed ?? ackPreview)?.effectiveEnabled
+            setTelemetrySaveError(effective === false ? 'rowSyncFailed' : 'saveFailed')
+            return
+          }
+        }
+        return
+      }
+
+      if (form.writable) {
+        const rowWrote = await config.writeField('telemetryEnabled', true)
+        if (!rowWrote) {
+          await loadTelemetryPreview()
+          setTelemetrySaveError('saveFailed')
+          return
+        }
+      }
+      const res = await fetch(CLIENT_TELEMETRY_ACK_ROUTE, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: true, persist: true, disclosed: true }),
+      })
+      const body = (await res.json().catch(() => null)) as (TelemetryPreviewBody & { data?: TelemetryPreviewBody }) | null
+      const ackPreview = res.ok ? (body?.ok === true ? body : null) : (body?.data?.ok === true ? body.data : null)
+      if (ackPreview !== null) setTelemetryPreview(ackPreview)
+      if (!res.ok || body?.ok !== true || body?.applied === false) {
+        if (ackPreview === null) await loadTelemetryPreview()
+        setTelemetrySaveError('saveFailed')
+        return
+      }
+    } catch {
+      await loadTelemetryPreview()
+      setTelemetrySaveError('saveFailed')
+    } finally {
+      setTelemetryBusy(false)
+    }
+  }
+
   const fieldEntries = data === undefined ? [] : Object.entries(data.fields)
   const lockedKey = fieldEntries
     .filter(([, fv]) => fv.locked)
@@ -740,8 +883,11 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     .map(([field]) => field)
     .join(',')
   useEffect(() => {
-    config.setLockedFields(lockedKey === '' ? [] : lockedKey.split(','))
-  }, [lockedKey, config])
+    const locked = lockedKey === '' ? [] : lockedKey.split(',')
+    // A draft from before the service was disabled must not ride along with another edit.
+    if (!showRemoteEnvironments) locked.push('allowRemoteEnvironments')
+    config.setLockedFields(locked)
+  }, [lockedKey, showRemoteEnvironments, config])
   useEffect(() => {
     config.setRowInvalidFields(rowInvalidKey === '' ? [] : rowInvalidKey.split(','))
   }, [rowInvalidKey, config])
@@ -1061,20 +1207,14 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     label: string,
     hint: string,
     parentDisabled = false,
-    options?: { badges?: readonly string[]; disableEnableOnly?: boolean },
+    badge?: string,
   ) => {
-    const enabled = state.text === 'true'
-    const disableEnableOnly = options?.disableEnableOnly === true
-    const lockFromEnableOnly = disableEnableOnly && !enabled
-    const rowDisabled = parentDisabled || lockFromEnableOnly
-    const controlDisabled = formDisabled || state.locked || rowDisabled
+    const controlDisabled = formDisabled || state.locked || parentDisabled
     return (
-      <div className="zr-settings-field" key={field} data-disabled={rowDisabled ? 'true' : undefined}>
+      <div className="zr-settings-field" key={field} data-disabled={parentDisabled ? 'true' : undefined}>
         <div className="zr-settings-head">
           <span className="zr-settings-head-title">{label}</span>
-          {options?.badges?.map((badge) => (
-            <span className="zr-settings-badge" key={badge}>{badge}</span>
-          ))}
+          {badge && <span className="zr-settings-badge">{badge}</span>}
           {state.overridden && <span className="zr-settings-badge">{t('settings.overridden')}</span>}
           {state.overridden && (
             <button type="button" className="zr-settings-reset" disabled={controlDisabled} onClick={() => { config.resetField(field) }}>{t('settings.reset')}</button>
@@ -1083,10 +1223,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
             disabled={controlDisabled}
             checked={!parentDisabled && state.text === 'true'}
             label={label}
-            onChange={(checked) => {
-              if (checked && disableEnableOnly) return
-              config.stage(field, checked ? 'true' : 'false')
-            }}
+            onChange={(checked) => { config.stage(field, checked ? 'true' : 'false') }}
           />
         </div>
         <p className="zr-settings-hint">{hint}</p>
@@ -1253,14 +1390,18 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
 
           {!clientRole && (
             <>
-              <h3 className="zr-settings-card-title">{t('settings.gatewayTitle')}</h3>
-              {text(form.host, 'host', t('settings.fieldHost'), t('settings.fieldHostHint'), '', false, t('settings.fieldHostNote'))}
-              {text(form.port, 'port', t('settings.fieldPort'), t('settings.fieldPortHint'), t('settings.invalidPort'), true)}
-              {text(form.trustedProxies, 'trustedProxies', t('settings.fieldTrustedProxies'), t('settings.fieldTrustedProxiesHint'), '')}
-              {text(form.rateLimit, 'rateLimit', t('settings.fieldRateLimit'), t('settings.fieldRateLimitHint'), t('settings.invalidPositiveInt'), true)}
-              {text(form.vapidSubject, 'vapidSubject', t('settings.fieldVapidSubject'), t('settings.fieldVapidSubjectHint'), '')}
+              {!peerRole && (
+                <>
+                  <h3 className="zr-settings-card-title">{t('settings.gatewayTitle')}</h3>
+                  {text(form.host, 'host', t('settings.fieldHost'), t('settings.fieldHostHint'), '', false, t('settings.fieldHostNote'))}
+                  {text(form.port, 'port', t('settings.fieldPort'), t('settings.fieldPortHint'), t('settings.invalidPort'), true)}
+                  {text(form.trustedProxies, 'trustedProxies', t('settings.fieldTrustedProxies'), t('settings.fieldTrustedProxiesHint'), '')}
+                  {text(form.rateLimit, 'rateLimit', t('settings.fieldRateLimit'), t('settings.fieldRateLimitHint'), t('settings.invalidPositiveInt'), true)}
+                </>
+              )}
 
               <h3 className="zr-settings-card-title">{t('settings.pushTitle')}</h3>
+              {text(form.vapidSubject, 'vapidSubject', t('settings.fieldVapidSubject'), t('settings.fieldVapidSubjectHint'), '')}
               {bool(form.pushEnabled, 'pushEnabled', t('settings.fieldPushEnabled'), t('settings.fieldPushEnabledHint'))}
               {bool(form.pushSessionName, 'pushSessionName', t('settings.fieldPushSessionName'), t('settings.fieldPushSessionNameHint'), pushOff)}
               {bool(form.pushSummary, 'pushSummary', t('settings.fieldPushSummary'), t('settings.fieldPushSummaryHint'), pushOff)}
@@ -1277,23 +1418,12 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
               <h3 className="zr-settings-card-title">{t('settings.shareTitle')}</h3>
               {text(form.idleHours, 'idleHours', t('settings.fieldIdleHours'), t('settings.fieldIdleHoursHint'), t('settings.invalidHours'), true)}
               {bool(form.autoShareNewSessions, 'autoShareNewSessions', t('settings.fieldAutoShare'), t('settings.fieldAutoShareHint'))}
-              {(() => {
-                const allowRemoteEnvsEnabled = form.allowRemoteEnvironments.text === 'true'
-                const remoteEnvsPresentation = resolveRemoteEnvironmentsPresentation(
-                  allowRemoteEnvsEnabled,
-                  remoteEnvsSupport,
-                  'settings',
-                )
-                return bool(form.allowRemoteEnvironments, 'allowRemoteEnvironments',
-                  t('settings.fieldAllowRemoteEnvironments'),
-                  t(remoteEnvsPresentation.hintKey, remoteEnvsPresentation.hintParams),
-                  false,
-                  {
-                    badges: remoteEnvsPresentation.badgeKeys.map((key) => t(key)),
-                    disableEnableOnly: !remoteEnvsSupport.canEnable,
-                  },
-                )
-              })()}
+              {showRemoteEnvironments && bool(form.allowRemoteEnvironments, 'allowRemoteEnvironments',
+                t('settings.fieldAllowRemoteEnvironments'),
+                t('settings.fieldAllowRemoteEnvironmentsHint'),
+                false,
+                t('settings.remoteEnvsMinVersionBadge'),
+              )}
 
               <h3 className="zr-settings-card-title">{t('settings.bridge.title')}</h3>
               {bridgeState === 'loading' && <p className="zr-settings-hint">{t('settings.bridge.loading')}</p>}
@@ -1318,7 +1448,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                         <div className="zr-settings-head">
                           <label>{t('settings.bridge.consentToggle')}</label>
                           <Switch
-                            checked={peerRole ? current[row.plugin] !== false : current[row.plugin] === true}
+                            checked={Object.hasOwn(current, row.plugin) ? current[row.plugin] === true : row.consent}
                             onChange={(checked) => {
                               config.stage('pluginBridgeConsent', JSON.stringify(togglePluginConsent(current, row.plugin, checked)))
                             }}
@@ -1712,17 +1842,132 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
 
       {!clientRole && (
         <div className="zr-settings-card">
-          <p className="zr-settings-status-line" data-down={data !== undefined && !data.gatewayReachable && !data.gatewayAbnormal && !peerRole ? 'true' : undefined}>
-            {data === undefined
-              ? ''
-              : data.gatewayAbnormal
-                ? t('settings.gatewayAbnormal', { code: data.gatewayStatus })
-                : data.gatewayReachable
-                  ? t('settings.gatewayRunning', { port: data.gatewayPort ?? '?', target: data.gatewayTarget ?? '?' })
-                  : peerRole
-                    ? t('wizard.peer.pwaLocalClosed')
-                    : t('settings.gatewayDown')}
-          </p>
+          {hostedPresentation.readyUrl !== null ? (
+            <div className="zr-settings-field" data-zen-remote="settings-hosted-ready">
+              <div className="zr-settings-head">
+                <span className="zr-settings-head-title">
+                  {t('wizard.peer.pwaHostedReady', { url: hostedPresentation.readyUrl })}
+                </span>
+              </div>
+              <div className="zr-settings-device-actions">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={!localOps || hostedTicketBusy}
+                  onClick={() => {
+                    if (hostedTicketBusy || !localOps) return
+                    setHostedTicketBusy(true)
+                    setHostedTicketCopied(false)
+                    void fetch(ADMIN_HOSTED_TICKET_ROUTE, {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({}),
+                    })
+                      .then(async (res) => {
+                        if (!res.ok) return
+                        const body = (await res.json()) as { ok?: unknown; loginUrl?: unknown; expiresAt?: unknown }
+                        if (body?.ok === true && typeof body.loginUrl === 'string' && body.loginUrl !== '' && typeof body.expiresAt === 'number') {
+                          setHostedTicketBox({
+                            loginUrl: body.loginUrl,
+                            qrDataUrl: qrPngDataUrl(body.loginUrl, { scale: 5, margin: 3 }),
+                            expiresAt: body.expiresAt,
+                          })
+                          setNow(Date.now())
+                        }
+                      })
+                      .catch((err) => { console.warn('[dsh-zen-remote] hosted ticket mint failed:', err) })
+                      .finally(() => { setHostedTicketBusy(false) })
+                  }}
+                >
+                  {hostedTicketBusy ? t('settings.pairingGenerating') : t('wizard.peer.pwaDirectQr')}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    if (hostedPresentation.readyUrl === null) return
+                    void copyTextToClipboard(hostedPresentation.readyUrl).then((ok) => {
+                      if (ok) {
+                        setHostedUrlCopied(true)
+                        window.setTimeout(() => setHostedUrlCopied(false), 1800)
+                      }
+                    })
+                  }}
+                >
+                  {hostedUrlCopied ? t('wizard.card.copied') : t('wizard.peer.pwaCopyUrl')}
+                </Button>
+              </div>
+              {hostedTicketBox !== null && hostedTicketBox.expiresAt > now && (
+                <div className="zr-settings-ticket" data-zen-remote="settings-hosted-ticket">
+                  <span className="zr-settings-head-title">{t('wizard.peer.pwaTicketTitle')}</span>
+                  {hostedTicketBox.qrDataUrl !== null && (
+                    <img
+                      src={hostedTicketBox.qrDataUrl}
+                      alt={t('wizard.peer.pwaTicketTitle')}
+                      width={148}
+                      height={148}
+                    />
+                  )}
+                  <span className="zr-settings-hint">{hostedTicketBox.loginUrl}</span>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => {
+                      void copyTextToClipboard(hostedTicketBox.loginUrl).then((ok) => {
+                        if (ok) {
+                          setHostedTicketCopied(true)
+                          window.setTimeout(() => setHostedTicketCopied(false), 1800)
+                        }
+                      })
+                    }}
+                  >
+                    {hostedTicketCopied ? t('wizard.card.copied') : t('wizard.peer.pwaTicketCopy')}
+                  </Button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              {hostedPresentation.guidanceReasonKey !== null && (
+                <div className="zr-settings-version-pill" data-zen-remote="pwa-hosted-guidance">
+                  <span>{t(hostedPresentation.guidanceReasonKey)}</span>
+                  <div className="zr-settings-version-actions">
+                    <a
+                      className="zr-settings-version-link"
+                      href={hostedPresentation.tutorialUrl ?? t('wizard.peer.pwaTutorialUrl')}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      {t('wizard.peer.pwaOpenTutorial')}
+                    </a>
+                    {hostedPresentation.consoleUrl !== null && (
+                      <a
+                        className="zr-settings-version-link"
+                        href={hostedPresentation.consoleUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        {t('wizard.peer.pwaOpenGatewayConsole')}
+                      </a>
+                    )}
+                  </div>
+                </div>
+              )}
+              {!peerRole ? (
+                <p className="zr-settings-status-line" data-down={data !== undefined && !data.gatewayReachable && !data.gatewayAbnormal ? 'true' : undefined}>
+                  {data === undefined
+                    ? ''
+                    : data.gatewayAbnormal
+                      ? t('settings.gatewayAbnormal', { code: data.gatewayStatus })
+                      : data.gatewayReachable
+                        ? t('settings.gatewayRunning', { port: data.gatewayPort ?? '?', target: data.gatewayTarget ?? '?' })
+                        : t('settings.gatewayDown')}
+                </p>
+              ) : hostedPresentation.guidanceReasonKey === null ? (
+                <p className="zr-settings-hint">{t('wizard.peer.pwaAwaitingGateway')}</p>
+              ) : null}
+            </>
+          )}
 
           {(hostedGateway?.pendingApprovals?.length ?? 0) > 0 && (
             <div className="zr-settings-field" data-zen-remote="hosted-pending-approvals">
@@ -1754,40 +1999,44 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
             </div>
           )}
 
-          <h3 className="zr-settings-card-title">{t('settings.pairingTitle')}</h3>
-          <div className="zr-settings-role-cards">
-            {PAIR_ROLES.map((role) => (
-              <label className="zr-settings-role-card" key={role} data-active={pairRole === role ? 'true' : undefined}>
-                <span className="zr-settings-role-card-title">
-                  <input
-                    type="radio"
-                    name="zr-settings-pair-role"
-                    checked={pairRole === role}
-                    onChange={() => { setPairRole(role) }}
-                  />
-                  {role === 'web' ? t('settings.deviceRoleWeb') : t('settings.deviceRoleDesktop')}
-                </span>
-                <span className="zr-settings-hint">
-                  {role === 'web' ? t('settings.pairingWebGuide') : t('settings.pairingDesktopGuide')}
-                </span>
-              </label>
-            ))}
-          </div>
-          <div className="zr-settings-row" style={{ paddingBottom: 12 }}>
-            <Button variant="outline" size="sm" disabled={!localOps || pairBusy} onClick={() => { void runPair() }}>
-              {pairBusy ? t('settings.pairingGenerating') : t('settings.pairingGenerate')}
-            </Button>
-            {pairFailed && <span className="zr-settings-hint" data-invalid="true">{t('settings.pairingFail')}</span>}
-          </div>
-          {shownPairing !== null && (
-            <div className="zr-settings-field">
-              <div className="zr-settings-head">
-                <span className="zr-settings-head-title">{t('settings.pairingCodeLabel')}</span>
-                <span className="zr-settings-badge">{shownPairing.role === 'web' ? t('settings.deviceRoleWeb') : t('settings.deviceRoleDesktop')}</span>
-                <span className="zr-settings-badge" data-warn="true">{t('settings.pairingRemaining', { count: shownPairing.remainingSeconds })}</span>
+          {!peerRole && (
+            <>
+              <h3 className="zr-settings-card-title">{t('settings.pairingTitle')}</h3>
+              <div className="zr-settings-role-cards">
+                {PAIR_ROLES.map((role) => (
+                  <label className="zr-settings-role-card" key={role} data-active={pairRole === role ? 'true' : undefined}>
+                    <span className="zr-settings-role-card-title">
+                      <input
+                        type="radio"
+                        name="zr-settings-pair-role"
+                        checked={pairRole === role}
+                        onChange={() => { setPairRole(role) }}
+                      />
+                      {role === 'web' ? t('settings.deviceRoleWeb') : t('settings.deviceRoleDesktop')}
+                    </span>
+                    <span className="zr-settings-hint">
+                      {role === 'web' ? t('settings.pairingWebGuide') : t('settings.pairingDesktopGuide')}
+                    </span>
+                  </label>
+                ))}
               </div>
-              <p className="zr-settings-pair-code">{shownPairing.code}</p>
-            </div>
+              <div className="zr-settings-row" style={{ paddingBottom: 12 }}>
+                <Button variant="outline" size="sm" disabled={!localOps || pairBusy} onClick={() => { void runPair() }}>
+                  {pairBusy ? t('settings.pairingGenerating') : t('settings.pairingGenerate')}
+                </Button>
+                {pairFailed && <span className="zr-settings-hint" data-invalid="true">{t('settings.pairingFail')}</span>}
+              </div>
+              {shownPairing !== null && (
+                <div className="zr-settings-field">
+                  <div className="zr-settings-head">
+                    <span className="zr-settings-head-title">{t('settings.pairingCodeLabel')}</span>
+                    <span className="zr-settings-badge">{shownPairing.role === 'web' ? t('settings.deviceRoleWeb') : t('settings.deviceRoleDesktop')}</span>
+                    <span className="zr-settings-badge" data-warn="true">{t('settings.pairingRemaining', { count: shownPairing.remainingSeconds })}</span>
+                  </div>
+                  <p className="zr-settings-pair-code">{shownPairing.code}</p>
+                </div>
+              )}
+            </>
           )}
 
           <h3 className="zr-settings-card-title">{t('settings.devicesTitle')}</h3>
@@ -2124,6 +2373,100 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
               )}
             </>
           )}
+        </div>
+      )}
+
+      <div className="zr-settings-card" data-zen-remote="settings-telemetry">
+        <div className="zr-settings-field" data-disabled={telemetryLocked ? 'true' : undefined}>
+          <div className="zr-settings-head">
+            <span className="zr-settings-head-title">{t('settings.telemetry.title')}</span>
+            <span style={{ flex: 1 }} />
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={telemetryViaBlocked || data?.viaGateway === true}
+              onClick={() => {
+                setTelemetryModalOpen(true)
+                void loadTelemetryPreview()
+              }}
+            >
+              {t('settings.telemetry.preview')}
+            </Button>
+          </div>
+          <div className="zr-settings-head">
+            <span className="zr-settings-hint" style={{ margin: 0 }}>{t('settings.telemetry.toggle')}</span>
+            <span style={{ flex: 1 }} />
+            <Switch
+              checked={telemetryChecked}
+              disabled={telemetryBusy || telemetryLocked || (!form.writable && telemetryPreview === null)}
+              label={t('settings.telemetry.toggle')}
+              onChange={(checked) => { void toggleTelemetry(checked) }}
+            />
+          </div>
+          <p className="zr-settings-hint">
+            {t('settings.telemetry.hint')}{' '}
+            <a className="zr-settings-link" href={t('settings.telemetry.privacyPolicyUrl')} target="_blank" rel="noreferrer">
+              {t('settings.telemetry.privacyPolicy')}
+            </a>
+          </p>
+          {telemetryEnvDisabled && (
+            <p className="zr-settings-hint">
+              {t('settings.telemetry.envDisabled', { reason: telemetryPreview?.envDisabledReason ?? 'env' })}
+            </p>
+          )}
+          {telemetrySaveError !== null && (
+            <p className="zr-settings-hint" data-invalid="true" role="alert">
+              {t(telemetrySaveError === 'rowSyncFailed' ? 'settings.telemetry.rowSyncFailed' : 'settings.telemetry.saveFailed')}
+            </p>
+          )}
+        </div>
+      </div>
+
+      {telemetryModalOpen && (
+        <div
+          className="zr-settings-modalBackdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('settings.telemetry.previewTitle')}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setTelemetryModalOpen(false)
+          }}
+        >
+          <div className="zr-settings-modal">
+            <div className="zr-settings-modalHead">
+              <span className="zr-settings-head-title">{t('settings.telemetry.previewTitle')}</span>
+              <span style={{ flex: 1 }} />
+              <Button variant="ghost" size="sm" onClick={() => setTelemetryModalOpen(false)}>
+                {t('settings.telemetry.close')}
+              </Button>
+            </div>
+            {telemetryPreview && telemetryPreview.effectiveEnabled === false && (
+              <p className="zr-settings-hint">{t('settings.telemetry.previewDisabled')}</p>
+            )}
+            {telemetryPreview?.recentPayloads?.length ? (
+              telemetryPreview.recentPayloads.map((entry, idx) => (
+                <div key={`${entry.sentAt}-${idx}`}>
+                  <p className="zr-settings-hint">
+                    {t('settings.telemetry.previewSentAt', { time: new Date(entry.sentAt).toLocaleString() })}
+                    {' · '}
+                    {entry.outcome === 'http_error'
+                      ? t('settings.telemetry.outcomeHttpError', { status: String(entry.httpStatus ?? '?') })
+                      : entry.outcome === 'network_error'
+                        ? t('settings.telemetry.outcomeNetworkError')
+                        : t('settings.telemetry.outcomeOk', { status: String(entry.httpStatus ?? 202) })}
+                  </p>
+                  <pre className="zr-settings-pre">{JSON.stringify(entry.batch, null, 2)}</pre>
+                </div>
+              ))
+            ) : telemetryPreview?.nextSampleBatch ? (
+              <>
+                <p className="zr-settings-hint">{t('settings.telemetry.previewSample')}</p>
+                <pre className="zr-settings-pre">{JSON.stringify(telemetryPreview.nextSampleBatch, null, 2)}</pre>
+              </>
+            ) : (
+              <p className="zr-settings-hint">{t('settings.telemetry.previewEmpty')}</p>
+            )}
+          </div>
         </div>
       )}
 

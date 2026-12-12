@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import http from 'node:http'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
 import {
   caddyFailureCopy,
@@ -1084,7 +1087,7 @@ test('derivePeerStatusView parses pauseReason and relayQuotaExhausted and wizard
 
 test('wizard consolidates secondary switches into Advanced Options modal and avoids background poll refresh flicker', async (t) => {
   const wizard = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')
-  const advStart = wizard.indexOf('{advancedModalOpen && !effectiveClient ? (')
+  const advStart = wizard.indexOf('{advancedModalOpen ? (')
   assert.ok(advStart > 0, 'expected Advanced Options modal block in GatewayWizard.tsx')
   const overviewPart = wizard.slice(0, advStart)
   const advModalPart = wizard.slice(advStart)
@@ -1096,7 +1099,7 @@ test('wizard consolidates secondary switches into Advanced Options modal and avo
   assert.equal(advModalPart.includes("t('settings.fieldAllowRemoteEnvironments')"), true)
   assert.equal(advModalPart.includes("t('wizard.peer.pwaAutoApprove')"), true)
   assert.equal(advModalPart.includes("t('settings.bridge.title')"), true)
-  assert.equal(wizard.match(/t\('wizard\.advancedOptions'\)/g)?.length, 2)
+  assert.equal(wizard.match(/t\('wizard\.advancedOptions'\)/g)?.length, 3)
   assert.match(wizard, /setInterval\(\(\) => \{ void loadPeerStatus\(\) \}, 5000\)/)
   assert.match(wizard, /setInterval\(\(\) => \{ void loadClientStatus\(\) \}, 5000\)/)
   assert.match(WIZARD_CSS, /\[data-zen-remote="wizard"\] \.zr-wizard-lightName\s*\{[^}]*font-size:\s*13px;/)
@@ -1393,9 +1396,8 @@ test('wizard consolidates secondary switches into Advanced Options modal and avo
   await settle()
   const unsupportedDialog = collectNodes(tree, (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'wizard.advancedModal.title')[0]
   const unsupportedSwitch = collectNodes(unsupportedDialog, (n) => n.type === SwitchStub).find((s) => s.props.label === 'settings.fieldAllowRemoteEnvironments')
-  assert.equal(unsupportedSwitch.props.disabled, true, 'remote environments switch must auto-disable below 0.2.3-alpha.4')
-  assert.equal(unsupportedSwitch.props.checked, false)
-  assert.ok(collectNodes(unsupportedDialog, (n) => textOf(n) === 'settings.remoteEnvsUnsupportedHint').length >= 1)
+  assert.equal(unsupportedSwitch, undefined, 'older hosts must hide the remote environments row')
+  assert.doesNotMatch(textOf(unsupportedDialog), /settings\.(fieldAllowRemoteEnvironments|remoteEnvs)|wizard\.allowRemoteEnvironments/)
 
   for (const listener of docListeners.get('keydown') ?? []) listener({ key: 'Escape' })
   await settle()
@@ -1431,16 +1433,20 @@ function createComponentHarness(t, opts) {
     const item = intervals.find((entry) => entry.id === id)
     if (item) item.cleared = true
   }
+  let disposed = false
   const cleanups = []
   globalThis.fetch = opts.fetch
-  t.after(() => {
+  const dispose = () => {
+    if (disposed) return
+    disposed = true
     for (const cleanup of cleanups) cleanup?.()
     globalThis.fetch = savedFetch
     globalThis.setInterval = savedSetInterval
     globalThis.clearInterval = savedClearInterval
     if (savedDocument === undefined) delete globalThis.document
     else globalThis.document = savedDocument
-  })
+  }
+  t.after(dispose)
 
   const states = []
   const refs = []
@@ -1524,6 +1530,9 @@ function createComponentHarness(t, opts) {
         mod = reg.factory((id) => stubs[id] ?? {})
       },
     },
+    dispatchEvent(event) {
+      return globalThis.window?.dispatchEvent?.(event) ?? true
+    },
   })
 
   const collectNodes = (node, predicate, out = []) => {
@@ -1572,10 +1581,11 @@ function createComponentHarness(t, opts) {
     getTree: () => tree,
     settle,
     renderCycle,
+    dispose,
   }
 }
 
-test('GatewayWizard gates allowRemoteEnvironments across all 5 capability states and prevents saving true unless confirmed', async (t) => {
+test('GatewayWizard only shows allowRemoteEnvironments after the host confirms the service', async (t) => {
   let adminResponseMode = 'missing-fields'
   const savedCalls = []
   let allowRemoteEnvsRow = false
@@ -1662,11 +1672,10 @@ test('GatewayWizard gates allowRemoteEnvironments across all 5 capability states
   for (const mode of ['missing-fields', 'failed', 'old-version', 'alpha4-no-service']) {
     adminResponseMode = mode
     await refreshHost()
-    const { sw } = readModalSwitch()
-    assert.equal(sw.props.disabled, true, `expected disabled=true for ${mode}`)
-    assert.equal(sw.props.checked, false, `expected checked=false for ${mode}`)
-    await sw.props.onChange(true)
-    await h.settle()
+    const { dialog, sw } = readModalSwitch()
+    assert.ok(dialog)
+    assert.equal(sw, undefined, `expected remote environments hidden for ${mode}`)
+    assert.doesNotMatch(h.textOf(dialog), /settings\.(fieldAllowRemoteEnvironments|remoteEnvs)|wizard\.allowRemoteEnvironments/)
     assert.equal(savedCalls.length, 0, `must not submit true when mode=${mode}`)
   }
 
@@ -1678,10 +1687,14 @@ test('GatewayWizard gates allowRemoteEnvironments across all 5 capability states
   await supported.sw.props.onChange(true)
   await h.settle()
   assert.deepEqual(savedCalls, [{ allowRemoteEnvironments: true }])
+
+  adminResponseMode = 'failed'
+  await refreshHost()
+  assert.equal(readModalSwitch().sw, undefined)
 })
 
-test('GatewayWizard keeps saved allowRemoteEnvironments=true revocable when host is unsupported, and persists revocation after recovery', async (t) => {
-  let adminDshVersion = '0.2.3-alpha.3'
+test('GatewayWizard hides saved allowRemoteEnvironments until the DSH execution host is enabled again', async (t) => {
+  const adminDshVersion = '0.3.0-rc.1'
   let adminSupported = false
   let allowRemoteEnvsRow = true
   const savedCalls = []
@@ -1756,38 +1769,37 @@ test('GatewayWizard keeps saved allowRemoteEnvironments=true revocable when host
   const readModal = () => {
     const dialog = h.collectNodes(h.getTree(), (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'wizard.advancedModal.title')[0]
     const sw = h.collectNodes(dialog, (n) => n.type === h.SwitchStub).find((s) => s.props.label === 'settings.fieldAllowRemoteEnvironments')
-    const badges = h.collectNodes(dialog, (n) => n.props?.className === 'zr-wizard-deviceBadge').map((n) => h.textOf(n))
-    return { dialog, sw, badges }
+    return { dialog, sw }
   }
 
-  const beforeRevoke = readModal()
-  assert.equal(beforeRevoke.sw.props.checked, true)
-  assert.equal(beforeRevoke.sw.props.disabled, false)
-  assert.ok(beforeRevoke.badges.includes('settings.remoteEnvsAuthorizedBadge'))
-  assert.ok(beforeRevoke.badges.includes('settings.remoteEnvsUnavailableBadge'))
+  const initial = readModal()
+  assert.ok(initial.dialog)
+  assert.equal(initial.sw, undefined)
+  assert.doesNotMatch(h.textOf(initial.dialog), /settings\.(fieldAllowRemoteEnvironments|remoteEnvs)|wizard\.allowRemoteEnvironments/)
+  assert.deepEqual(savedCalls, [])
 
-  await beforeRevoke.sw.props.onChange(false)
-  await h.settle()
-  assert.deepEqual(savedCalls, [{ allowRemoteEnvironments: false }])
-  assert.equal(allowRemoteEnvsRow, false)
-
-  const afterRevoke = readModal()
-  assert.equal(afterRevoke.sw.props.checked, false)
-  assert.equal(afterRevoke.sw.props.disabled, true)
-
-  adminDshVersion = '0.2.3-alpha.4'
   adminSupported = true
   const refreshBtn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'settings.client.statusRefresh')[0]
   refreshBtn.props.onClick()
   await h.settle()
 
   const afterRecovery = readModal()
-  assert.equal(afterRecovery.sw.props.checked, false)
+  assert.equal(afterRecovery.sw.props.checked, true)
   assert.equal(afterRecovery.sw.props.disabled, false)
+  await afterRecovery.sw.props.onChange(false)
+  await h.settle()
+  assert.deepEqual(savedCalls, [{ allowRemoteEnvironments: false }])
+  assert.equal(readModal().sw.props.checked, false)
+
+  adminSupported = false
+  refreshBtn.props.onClick()
+  await h.settle()
+  assert.equal(readModal().sw, undefined)
 })
 
-test('SettingsSection keeps saved allowRemoteEnvironments=true checked and revocable/resettable when host is unsupported', async (t) => {
-  let rowValue = { role: 'host', allowRemoteEnvironments: true }
+test('SettingsSection hides allowRemoteEnvironments and excludes hidden edits from saves until DSH enables it', async (t) => {
+  const rowValue = { role: 'host', allowRemoteEnvironments: true, autoShareNewSessions: false }
+  const saved = []
   const scopeListeners = new Set()
   const scope = {
     getSnapshot: () => ({
@@ -1802,7 +1814,7 @@ test('SettingsSection keeps saved allowRemoteEnvironments=true checked and revoc
       scopeListeners.add(cb)
       return () => scopeListeners.delete(cb)
     },
-    mutate: async () => true,
+    mutate: async (ops) => { saved.push(ops); return true },
   }
   const form = new ZenRemoteSettingsForm(scope)
   const shares = {
@@ -1812,7 +1824,7 @@ test('SettingsSection keeps saved allowRemoteEnvironments=true checked and revoc
     unshareAll: async () => ({ ok: true }),
   }
 
-  const h = createComponentHarness(t, {
+  const mount = (supported) => createComponentHarness(t, {
     entry: './client/settings/SettingsSection.js',
     fetch: async (url) => {
       const target = String(url)
@@ -1821,8 +1833,8 @@ test('SettingsSection keeps saved allowRemoteEnvironments=true checked and revoc
           ok: true,
           gatewayReachable: true,
           viaGateway: false,
-          dshVersion: '0.2.3-alpha.3',
-          remoteEnvironmentsSupported: false,
+          dshVersion: '0.3.0-rc.1',
+          remoteEnvironmentsSupported: supported,
           gateway: { devices: [] },
           config: { values: rowValue, sources: { allowRemoteEnvironments: 'row' } },
         }), { status: 200 })
@@ -1844,29 +1856,134 @@ test('SettingsSection keeps saved allowRemoteEnvironments=true checked and revoc
     },
   })
 
-  await h.settle()
-  const readRow = () => {
-    const sw = h.collectNodes(h.getTree(), (n) => n.type === h.SwitchStub && n.props.label === 'settings.fieldAllowRemoteEnvironments')[0]
-    const fieldNode = h.collectNodes(h.getTree(), (n) => n.key === 'allowRemoteEnvironments' || (n.props?.className === 'zr-settings-field' && h.collectNodes(n, (c) => c === sw).length > 0))[0]
-    const resetBtn = h.collectNodes(fieldNode, (n) => n.type === 'button' && h.textOf(n) === 'settings.reset')[0]
-    const badges = h.collectNodes(fieldNode, (n) => n.props?.className === 'zr-settings-badge').map((n) => h.textOf(n))
-    return { sw, resetBtn, badges }
+  const findSwitch = (h) => h.collectNodes(h.getTree(), (n) => n.type === h.SwitchStub && n.props.label === 'settings.fieldAllowRemoteEnvironments')[0]
+  for (const supported of [undefined, false]) {
+    const h = mount(supported)
+    h.renderCycle()
+    assert.equal(findSwitch(h), undefined)
+    await h.settle()
+    assert.equal(findSwitch(h), undefined)
+    assert.doesNotMatch(h.textOf(h.getTree()), /settings\.(fieldAllowRemoteEnvironments|remoteEnvs)/)
+    assert.match(h.textOf(h.getTree()), /settings\.fieldAutoShare/)
+    h.dispose()
   }
 
-  const initial = readRow()
-  assert.ok(initial.sw, 'expected allowRemoteEnvironments Switch in SettingsSection')
-  assert.equal(initial.sw.props.checked, true)
-  assert.equal(initial.sw.props.disabled, false)
-  assert.equal(initial.resetBtn.props.disabled, false)
-  assert.ok(initial.badges.includes('settings.remoteEnvsAuthorizedBadge'))
-  assert.ok(initial.badges.includes('settings.remoteEnvsUnavailableBadge'))
+  const active = mount(true)
+  await active.settle()
+  const sw = findSwitch(active)
+  assert.equal(sw.props.checked, true)
+  assert.equal(sw.props.disabled, false)
+  const row = active.collectNodes(active.getTree(), (n) => n.props?.className === 'zr-settings-field' && active.textOf(n).includes('settings.fieldAllowRemoteEnvironments'))[0]
+  const reset = active.collectNodes(row, (n) => n.type === 'button' && active.textOf(n) === 'settings.reset')[0]
+  assert.equal(reset.props.disabled, false)
+  assert.match(active.textOf(active.getTree()), /settings\.fieldAllowRemoteEnvironmentsHint/)
+  sw.props.onChange(false)
+  await active.settle()
+  assert.equal(findSwitch(active).props.checked, false)
+  active.dispose()
 
-  initial.sw.props.onChange(false)
+  const hidden = mount(false)
+  await hidden.settle()
+  assert.equal(findSwitch(hidden), undefined)
+  const autoShare = hidden.collectNodes(hidden.getTree(), (n) => n.type === hidden.SwitchStub && n.props.label === 'settings.fieldAutoShare')[0]
+  autoShare.props.onChange(true)
+  assert.equal(await form.save(), true)
+  assert.deepEqual(saved, [[{ op: 'set', path: ['autoShareNewSessions'], value: true }]])
+})
+
+test('GatewayWizard through a paired browser keeps PWA and peer connectivity separate', async (t) => {
+  const admin = { ok: true, viaGateway: true, gatewayReachable: true, gateway: { port: 48329, devices: [] } }
+  const calls = []
+  let hosted = false
+  const mount = (role) => createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      calls.push(String(url))
+      if (hosted && String(url).endsWith('/admin/status')) {
+        return Response.json({ ok: false, reason: 'hosted-forbidden' }, { status: 403 })
+      }
+      if (hosted && String(url).endsWith('/client/remote-status')) {
+        return admin.ok
+          ? Response.json({ peerMode: true, state: 'online', peerOverview: admin.peerOverview })
+          : Response.json({}, { status: 401 })
+      }
+      return String(url).endsWith('/admin/status')
+        ? Response.json({ ...admin, config: { values: { role } } })
+        : Response.json({ error: { code: 'via-gateway' } }, { status: 403 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k, args) => [k, ...Object.values(args ?? {})].join(' '),
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => role === 'peer',
+        rowRoleKnown: () => true,
+        rowValue: (key) => key === 'role' ? role : undefined,
+      },
+      saveRowFields: async () => {},
+    }),
+  })
+  const host = mount('host')
+  await host.settle()
+  assert.match(host.textOf(host.getTree()), /wizard\.overview\.gatewayReady 48329/)
+  assert.doesNotMatch(host.textOf(host.getTree()), /3088|wizard\.path\.caddy|wizard\.desktop\.addressFallback/)
+  host.dispose()
+
+  let h = mount('peer')
+  const text = () => h.textOf(h.getTree())
+  const refresh = async () => {
+    h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'settings.client.statusRefresh')[0].props.onClick()
+    await h.settle()
+  }
   await h.settle()
-  assert.equal(form.getSnapshot().allowRemoteEnvironments.text, 'false')
-  const revoked = readRow()
-  assert.equal(revoked.sw.props.checked, false)
-  assert.equal(revoked.sw.props.disabled, true)
+  assert.match(text(), /wizard\.pwaConnected/)
+  assert.doesNotMatch(text(), /notJoined|peerNetworkNone|peerConnNone|pwaAwaitingGateway/)
+  admin.peerOverview = { gatewayState: 'authorized', directCount: 1, relayCount: 2, peerCount: 3, mountedCount: 1 }
+  calls.length = 0
+  await refresh()
+  assert.deepEqual(calls, ['/_dsh/zen-remote/admin/status'])
+  assert.match(text(), /wizard\.peer\.pairing\.online/)
+  assert.match(text(), /wizard\.overview\.peerConnSummary 1 2/)
+  assert.match(text(), /wizard\.overview\.peerNetworkCount 4/)
+  assert.match(text(), /wizard\.overview\.peerMountedCount 1/)
+  assert.doesNotMatch(text(), /notJoined|pwaAwaitingGateway/)
+  admin.peerOverview = { gatewayState: 'offline', directCount: 0, relayCount: 0, peerCount: 3, mountedCount: 1 }
+  await refresh()
+  assert.match(text(), /wizard\.peer\.offline/)
+  assert.match(text(), /wizard\.pwaConnected/)
+  assert.match(text(), /wizard\.overview\.peerConnNone/)
+  assert.doesNotMatch(text(), /wizard\.overview\.peerNetworkCount/)
+  assert.doesNotMatch(text(), /wizard\.peer\.pairing\.online/)
+  admin.ok = false
+  await refresh()
+  assert.match(text(), /settings\.refreshFailed/)
+  assert.doesNotMatch(text(), /wizard\.pwaConnected/)
+  h.dispose()
+
+  hosted = true
+  admin.ok = true
+  admin.peerOverview = { gatewayState: 'authorized', directCount: 1, relayCount: 0, peerCount: 1, mountedCount: 1 }
+  h = mount('peer')
+  await h.settle()
+  assert.match(text(), /wizard\.pwaConnected/)
+  assert.match(text(), /wizard\.remoteOnly/)
+  assert.match(text(), /wizard\.overview\.peerConnSummary 1 0/)
+  assert.match(text(), /wizard\.overview\.peerNetworkCount 2/)
+  assert.doesNotMatch(text(), /statusUnavailable|pwaAwaitingGateway/)
+  calls.length = 0
+  admin.ok = false
+  await refresh()
+  assert.deepEqual(calls, ['/_dsh/zen-remote/client/remote-status'])
+  assert.match(text(), /settings\.refreshFailed/)
+  assert.doesNotMatch(text(), /pwaConnected|peerConnSummary|peer\.pairing\.online/)
+  admin.ok = true
+  admin.peerOverview = { gatewayState: 'unconfigured', directCount: 0, relayCount: 0, peerCount: 0, mountedCount: 0 }
+  await refresh()
+  assert.match(text(), /wizard\.pwaConnected/)
+  assert.match(text(), /wizard\.overview\.peerNetworkNone/)
+  assert.doesNotMatch(text(), /statusUnavailable|refreshFailed/)
+  h.dispose()
 })
 
 test('GatewayWizard ignores delayed JSON body from superseded peer status refresh', async (t) => {
@@ -1950,4 +2067,1232 @@ test('GatewayWizard ignores delayed JSON body from superseded peer status refres
   const subsAfterLateFirst = h.collectNodes(h.getTree(), (n) => n.props?.className === 'zr-wizard-overviewSub').map((n) => h.textOf(n))
   assert.ok(subsAfterLateFirst.includes('net-new'), `expected net-new after late first body, got ${JSON.stringify(subsAfterLateFirst)}`)
   assert.equal(subsAfterLateFirst.includes('net-old'), false)
+})
+
+test('GatewayWizard Advanced Options modal renders grouped Display, Remote Sharing, Push, and Bridge settings and saves each cleanly', async (t) => {
+  const rowStore = {
+    role: 'peer',
+    serverName: 'mac-mini',
+    idleHours: 48,
+    autoShareNewSessions: false,
+    allowRemoteEnvironments: false,
+    pushEnabled: true,
+    pushSessionName: false,
+    pushSummary: false,
+    pushTurnEnd: false,
+    pushTool: true,
+    pushDebounceMs: 15000,
+    lang: 'auto',
+    hideInactiveRemoteWorkspaces: true,
+    pluginBridgeConsent: {},
+  }
+  const savedCalls = []
+  const listeners = new Set()
+  const configEvents = []
+  const savedWindow = globalThis.window
+  const savedCustomEvent = globalThis.CustomEvent
+  globalThis.CustomEvent = class MockCustomEvent {
+    constructor(type) { this.type = type }
+  }
+  globalThis.window = {
+    dispatchEvent(event) {
+      configEvents.push(event.type)
+      return true
+    },
+  }
+  t.after(() => {
+    if (savedWindow === undefined) delete globalThis.window
+    else globalThis.window = savedWindow
+    if (savedCustomEvent === undefined) delete globalThis.CustomEvent
+    else globalThis.CustomEvent = savedCustomEvent
+  })
+
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          networkId: 'net-1',
+          nodeId: 'node-1',
+          gatewayState: 'authorized',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          dshVersion: '0.2.3-alpha.4',
+          remoteEnvironmentsSupported: true,
+          gateway: { devices: [] },
+          config: {
+            values: { ...rowStore },
+            sources: { idleHours: 'row', pushDebounceMs: 'row', pushEnabled: 'env' },
+          },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/plugin-bridge')) {
+        const bsConsent = Object.hasOwn(rowStore.pluginBridgeConsent, 'dsh-better-sidebar')
+          ? rowStore.pluginBridgeConsent['dsh-better-sidebar'] === true
+          : true
+        const otherConsent = Object.hasOwn(rowStore.pluginBridgeConsent, 'other-panel')
+          ? rowStore.pluginBridgeConsent['other-panel'] === true
+          : false
+        return new Response(JSON.stringify({
+          value: {
+            plugins: [
+              { plugin: 'dsh-better-sidebar', version: '0.25.0', hasServerScope: true, consent: bsConsent, adapted: true },
+              { plugin: 'other-panel', version: '1.0.0', hasServerScope: true, consent: otherConsent, adapted: false },
+            ],
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: (cb) => {
+          listeners.add(cb)
+          return () => listeners.delete(cb)
+        },
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (key) => rowStore[key],
+      },
+      saveRowFields: async (fields, options) => {
+        savedCalls.push({ fields, options })
+        Object.assign(rowStore, fields)
+        for (const k of options?.unset ?? []) delete rowStore[k]
+        for (const cb of listeners) cb()
+      },
+    }),
+  })
+
+  await h.settle()
+  const advBtn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'wizard.advancedOptions')[0]
+  advBtn.props.onClick()
+  await h.settle()
+
+  const getDialog = () => h.collectNodes(h.getTree(), (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'wizard.advancedModal.title')[0]
+  const dialog = getDialog()
+  assert.ok(dialog)
+
+  const groups = h.collectNodes(dialog, (n) => n.props?.className === 'zr-wizard-advGroup').map((g) => g.props['data-group'])
+  assert.deepEqual(groups, ['display', 'share', 'push', 'bridge', 'privacy'])
+
+  const switches = () => h.collectNodes(getDialog(), (n) => n.type === h.SwitchStub)
+  const findSwitch = (label) => switches().find((s) => s.props.label === label)
+
+  // Env lock on pushEnabled must reflect in disabled state and source badge
+  const pushMaster = findSwitch('settings.fieldPushEnabled')
+  assert.equal(pushMaster.props.disabled, true)
+  assert.ok(h.collectNodes(getDialog(), (n) => h.textOf(n) === 'settings.sourceEnvBadge').length >= 1)
+
+  // Hide inactive remote workspaces saves false + notifies client config listeners
+  const hideSwitch = findSwitch('settings.fieldHideInactiveRemoteWorkspaces')
+  assert.equal(hideSwitch.props.checked, true)
+  await hideSwitch.props.onChange(false)
+  await h.settle()
+  assert.deepEqual(savedCalls.at(-1), { fields: { hideInactiveRemoteWorkspaces: false }, options: undefined })
+  assert.ok(configEvents.includes('zr:client-config-changed'))
+  assert.equal(findSwitch('settings.fieldHideInactiveRemoteWorkspaces').props.checked, false)
+
+  // Auto-share saves boolean
+  await findSwitch('settings.fieldAutoShare').props.onChange(true)
+  await h.settle()
+  assert.deepEqual(savedCalls.at(-1), { fields: { autoShareNewSessions: true }, options: undefined })
+
+  // Numeric validation & save on idleHours (invalid never saves; valid saves on Enter)
+  const readInput = (id) => h.collectNodes(getDialog(), (n) => n.props?.id === id)[0]
+  const countBeforeBad = savedCalls.length
+  readInput('zr-wizard-idleHours').props.onChange({ currentTarget: { value: '0' } })
+  await h.settle()
+  assert.ok(h.collectNodes(getDialog(), (n) => h.textOf(n) === 'settings.invalidHours').length === 1)
+  await readInput('zr-wizard-idleHours').props.onBlur()
+  await h.settle()
+  assert.equal(savedCalls.length, countBeforeBad)
+
+  readInput('zr-wizard-idleHours').props.onChange({ currentTarget: { value: '24' } })
+  await h.settle()
+  await readInput('zr-wizard-idleHours').props.onKeyDown({ key: 'Enter', preventDefault() {} })
+  await h.settle()
+  assert.deepEqual(savedCalls.at(-1), { fields: { idleHours: 24 }, options: undefined })
+
+  // Numeric unset on empty string
+  readInput('zr-wizard-idleHours').props.onChange({ currentTarget: { value: '' } })
+  await h.settle()
+  await readInput('zr-wizard-idleHours').props.onBlur()
+  await h.settle()
+  assert.deepEqual(savedCalls.at(-1), { fields: {}, options: { unset: ['idleHours'] } })
+
+  // Push debounce validation & save; lang select save
+  const countBeforeDebounceBad = savedCalls.length
+  readInput('zr-wizard-pushDebounceMs').props.onChange({ currentTarget: { value: '-5' } })
+  await h.settle()
+  assert.ok(h.collectNodes(getDialog(), (n) => h.textOf(n) === 'settings.invalidNonNegativeInt').length === 1)
+  assert.equal(savedCalls.length, countBeforeDebounceBad)
+
+  readInput('zr-wizard-pushDebounceMs').props.onChange({ currentTarget: { value: '5000' } })
+  await h.settle()
+  await readInput('zr-wizard-pushDebounceMs').props.onKeyDown({ key: 'Enter', preventDefault() {} })
+  await h.settle()
+  assert.deepEqual(savedCalls.at(-1), { fields: { pushDebounceMs: 5000 }, options: undefined })
+
+  const langSelect = h.collectNodes(getDialog(), (n) => n.props?.id === 'zr-wizard-lang')[0]
+  await langSelect.props.onChange({ currentTarget: { value: 'en' } })
+  await h.settle()
+  assert.deepEqual(savedCalls.at(-1), { fields: { lang: 'en' }, options: undefined })
+
+  // Plugin bridge defaults: dsh-better-sidebar ON, other-panel OFF; toggle writes plain object (not JSON string)
+  const bsSwitch = findSwitch('dsh-better-sidebar · settings.bridge.consentToggle')
+  const otherSwitch = findSwitch('other-panel · settings.bridge.consentToggle')
+  assert.equal(bsSwitch.props.checked, true)
+  assert.equal(otherSwitch.props.checked, false)
+  await bsSwitch.props.onChange(false)
+  await h.settle()
+  assert.deepEqual(savedCalls.at(-1), { fields: { pluginBridgeConsent: { 'dsh-better-sidebar': false } }, options: undefined })
+  assert.equal(findSwitch('dsh-better-sidebar · settings.bridge.consentToggle').props.checked, false)
+})
+
+test('GatewayWizard exposes Display group in Client role, omits it in Host role, and disables dependent push toggles when pushEnabled is false', async (t) => {
+  await t.test('Host role omits Display group and disables dependent push toggles when pushEnabled is false', async (st) => {
+    const hostCalls = []
+    const hostHarness = createComponentHarness(st, {
+      entry: './client/wizard/GatewayWizard.js',
+      fetch: async (url) => {
+        const target = String(url)
+        if (target.endsWith('/wizard/status')) return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+        if (target.endsWith('/admin/status')) {
+          return new Response(JSON.stringify({
+            ok: true,
+            gatewayReachable: true,
+            viaGateway: false,
+            dshVersion: '0.2.3-alpha.4',
+            remoteEnvironmentsSupported: true,
+            gateway: { devices: [] },
+          }), { status: 200 })
+        }
+        if (target.endsWith('/admin/plugin-bridge')) return new Response(JSON.stringify({ value: { plugins: [] } }), { status: 200 })
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      render: (mod) => mod.GatewayWizard({
+        t: (k) => k,
+        config: {
+          subscribe: () => () => {},
+          getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+          savedRoleIsClient: () => false,
+          savedRoleIsPeer: () => false,
+          rowRoleKnown: () => true,
+          rowValue: (key) => {
+            if (key === 'role') return 'host'
+            if (key === 'pushEnabled') return false
+            if (key === 'pushTool') return true
+            return undefined
+          },
+        },
+        saveRowFields: async (fields) => { hostCalls.push(fields) },
+      }),
+    })
+    await hostHarness.settle()
+    hostHarness.collectNodes(hostHarness.getTree(), (n) => n.type === 'button' && hostHarness.textOf(n) === 'wizard.advancedOptions')[0].props.onClick()
+    await hostHarness.settle()
+    const hostDialog = hostHarness.collectNodes(hostHarness.getTree(), (n) => n.props?.role === 'dialog')[0]
+    assert.deepEqual(
+      hostHarness.collectNodes(hostDialog, (n) => n.props?.className === 'zr-wizard-advGroup').map((g) => g.props['data-group']),
+      ['share', 'push', 'bridge', 'privacy'],
+    )
+    for (const label of ['settings.fieldPushSessionName', 'settings.fieldPushSummary', 'settings.fieldPushTurnEnd', 'settings.fieldPushTool']) {
+      const sw = hostHarness.collectNodes(hostDialog, (n) => n.type === hostHarness.SwitchStub && n.props.label === label)[0]
+      assert.equal(sw.props.disabled, true, `host modal ${label} disabled when pushEnabled=false`)
+      assert.equal(sw.props.checked, false, `host modal ${label} unchecked when pushEnabled=false`)
+    }
+    assert.equal(hostCalls.length, 0)
+  })
+
+  await t.test('Client role exposes Advanced options button and renders Display group', async (st) => {
+    const clientCalls = []
+    const clientHarness = createComponentHarness(st, {
+      entry: './client/wizard/GatewayWizard.js',
+      fetch: async (url) => {
+        const target = String(url)
+        if (target.endsWith('/client/status')) {
+          return new Response(JSON.stringify({
+            configured: true,
+            servers: [{ entryId: 'srv-1', serverUrl: 'https://dsh.example.com', serverName: 'mac-mini', state: 'connected' }],
+          }), { status: 200 })
+        }
+        if (target.endsWith('/mobile-nav/client-config')) {
+          return new Response(JSON.stringify({ hideInactiveRemoteWorkspaces: true }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      render: (mod) => mod.GatewayWizard({
+        t: (k) => k,
+        config: {
+          subscribe: () => () => {},
+          getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+          savedRoleIsClient: () => true,
+          savedRoleIsPeer: () => false,
+          rowRoleKnown: () => true,
+          rowValue: (key) => (key === 'role' ? 'client' : undefined),
+        },
+        saveRowFields: async (fields) => { clientCalls.push(fields) },
+      }),
+    })
+    await clientHarness.settle()
+    const clientAdvBtn = clientHarness.collectNodes(clientHarness.getTree(), (n) => n.type === 'button' && clientHarness.textOf(n) === 'wizard.advancedOptions')[0]
+    assert.ok(clientAdvBtn, 'client overview must also expose Advanced options')
+    clientAdvBtn.props.onClick()
+    await clientHarness.settle()
+    const clientDialog = clientHarness.collectNodes(clientHarness.getTree(), (n) => n.props?.role === 'dialog')[0]
+    assert.deepEqual(
+      clientHarness.collectNodes(clientDialog, (n) => n.props?.className === 'zr-wizard-advGroup').map((g) => g.props['data-group']),
+      ['display', 'privacy'],
+    )
+    const clientHideSwitch = clientHarness.collectNodes(clientDialog, (n) => n.type === clientHarness.SwitchStub && n.props.label === 'settings.fieldHideInactiveRemoteWorkspaces')[0]
+    assert.equal(clientHideSwitch.props.checked, true)
+    await clientHideSwitch.props.onChange(false)
+    await clientHarness.settle()
+    assert.deepEqual(clientCalls, [{ hideInactiveRemoteWorkspaces: false }])
+  })
+})
+
+test('SettingsSection uses effective bridge row consent default (dsh-better-sidebar ON, other plugins OFF) when unset in pluginBridgeConsent', async (t) => {
+  let rowValue = { role: 'host' }
+  const listeners = new Set()
+  const scope = {
+    getSnapshot: () => ({
+      status: 'ready',
+      value: rowValue,
+      base: {},
+      user: rowValue,
+      revision: 1,
+      writable: true,
+    }),
+    subscribe: (cb) => {
+      listeners.add(cb)
+      return () => listeners.delete(cb)
+    },
+    mutate: async () => true,
+  }
+  const form = new ZenRemoteSettingsForm(scope)
+  const shares = {
+    subscribe: () => () => {},
+    getSnapshot: () => ({ ready: true, role: 'host', entries: [] }),
+    unshare: async () => ({ ok: true }),
+    unshareAll: async () => ({ ok: true }),
+  }
+
+  const h = createComponentHarness(t, {
+    entry: './client/settings/SettingsSection.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: { devices: [] },
+          config: { values: rowValue, sources: {} },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/plugin-bridge')) {
+        return new Response(JSON.stringify({
+          value: {
+            plugins: [
+              { plugin: 'dsh-better-sidebar', version: '0.25.0', hasServerScope: true, consent: true, adapted: true },
+              { plugin: 'other-panel', version: '1.0.0', hasServerScope: true, consent: false, adapted: false },
+            ],
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => {
+      const rootEl = mod.SettingsSection({
+        t: (k) => k,
+        config: form,
+        shares,
+        runtime: { status: 'ready', writable: true },
+        view: 'full',
+      })
+      return rootEl.type(rootEl.props)
+    },
+  })
+
+  await h.settle()
+  const consentSwitches = () => h.collectNodes(h.getTree(), (n) => n.type === h.SwitchStub && n.props.label === 'settings.bridge.consentToggle')
+  const initial = consentSwitches()
+  assert.equal(initial.length, 2)
+  assert.equal(initial[0].props.checked, true, 'dsh-better-sidebar defaults ON when unset in pluginBridgeConsent')
+  assert.equal(initial[1].props.checked, false, 'other-panel defaults OFF when unset in pluginBridgeConsent')
+
+  // Staging one plugin leaves the other plugin at its own default
+  initial[1].props.onChange(true)
+  await h.settle()
+  const afterEnableOther = consentSwitches()
+  assert.equal(afterEnableOther[0].props.checked, true)
+  assert.equal(afterEnableOther[1].props.checked, true)
+
+  afterEnableOther[0].props.onChange(false)
+  await h.settle()
+  const afterDisableSidebar = consentSwitches()
+  assert.equal(afterDisableSidebar[0].props.checked, false)
+  assert.equal(afterDisableSidebar[1].props.checked, true)
+})
+
+test('GatewayWizard leaves first-run privacy choices to Advanced options and never auto-confirms telemetry', async (t) => {
+  const savedCalls = []
+  const ackCalls = []
+  let previewRequested = false
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url, init) => {
+      const target = String(url)
+      if (target.endsWith('/client/telemetry-preview')) {
+        previewRequested = true
+        return new Response(JSON.stringify({
+          ok: true,
+          enabled: true,
+          effectiveEnabled: true,
+          prompted: false,
+          envDisabled: false,
+          endpoint: 'https://pairing.example.com/api/v1/telemetry/events',
+          recentPayloads: [],
+          pendingCount: 0,
+          nextSampleBatch: null,
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/telemetry-ack')) {
+        const body = JSON.parse(String(init?.body ?? '{}'))
+        ackCalls.push(body)
+        return new Response(JSON.stringify({
+          ok: true,
+          enabled: body.enabled,
+          effectiveEnabled: body.enabled,
+          prompted: body.disclosed === true,
+          envDisabled: false,
+          endpoint: 'https://pairing.example.com/api/v1/telemetry/events',
+          recentPayloads: [],
+          pendingCount: 0,
+          nextSampleBatch: null,
+        }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: { devices: [] },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => zh[k] ?? k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => false,
+        rowRoleKnown: () => true,
+        rowValue: (key) => (key === 'role' ? 'host' : key === 'telemetryEnabled' ? true : undefined),
+      },
+      saveRowFields: async (fields) => { savedCalls.push(fields) },
+    }),
+  })
+
+  await h.settle()
+  assert.equal(h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'wizard-telemetry-banner').length, 0)
+  assert.ok(!h.textOf(h.getTree()).includes(zh['settings.telemetry.hint']))
+  assert.equal(previewRequested, false)
+  assert.deepEqual(ackCalls, [])
+  assert.deepEqual(savedCalls, [])
+
+  const advanced = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === zh['wizard.advancedOptions'])[0]
+  advanced.props.onClick()
+  await h.settle()
+  const privacy = h.collectNodes(h.getTree(), (n) => n.props?.['data-group'] === 'privacy')[0]
+  assert.match(h.textOf(privacy), /不含任何会话数据/)
+  const policy = h.collectNodes(privacy, (n) => n.type === 'a' && h.textOf(n).includes('隐私政策'))[0]
+  assert.equal(policy?.props.href, 'https://zen-remote.com/legal/privacy')
+  assert.equal(previewRequested, true)
+  assert.deepEqual(ackCalls, [])
+  assert.deepEqual(savedCalls, [])
+  const toggle = h.collectNodes(privacy, (n) => n.type === h.SwitchStub && n.props.label === zh['settings.telemetry.toggle'])[0]
+  assert.equal(toggle.props.checked, true)
+  toggle.props.onChange(false)
+  await h.settle()
+
+  assert.deepEqual(ackCalls, [{ enabled: false, persist: true }])
+  assert.deepEqual(savedCalls, [{ telemetryEnabled: false }])
+  h.dispose()
+})
+
+test('SettingsSection renders Privacy & Telemetry switch + preview modal and locks when envDisabled', async (t) => {
+  const opsLog = []
+  let ackCount = 0
+  const form = new ZenRemoteSettingsForm({
+    subscribe: () => () => {},
+    getSnapshot: () => ({
+      status: 'ready',
+      revision: 1,
+      writable: true,
+      value: { role: 'host', telemetryEnabled: true },
+      user: { role: 'host', telemetryEnabled: true },
+    }),
+    mutate: async (ops) => {
+      opsLog.push(...ops)
+      return true
+    },
+  })
+  const shares = {
+    subscribe: () => () => {},
+    getSnapshot: () => ({ ready: true, role: 'host', entries: [] }),
+    unshare: async () => ({ ok: true }),
+    unshareAll: async () => ({ ok: true }),
+  }
+
+  let envDisabledMode = false
+  const h = createComponentHarness(t, {
+    entry: './client/settings/SettingsSection.js',
+    fetch: async (url, init) => {
+      const target = String(url)
+      if (target.endsWith('/client/telemetry-preview')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          enabled: !envDisabledMode,
+          effectiveEnabled: !envDisabledMode,
+          prompted: true,
+          envDisabled: envDisabledMode,
+          ...(envDisabledMode ? { envDisabledReason: 'ZR_TELEMETRY' } : {}),
+          endpoint: envDisabledMode ? null : 'https://pairing.example.com/api/v1/telemetry/events',
+          recentPayloads: [],
+          pendingCount: 37,
+          nextSampleBatch: { schemaVersion: 1, installHash: '0123456789abcdef', events: [] },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/telemetry-ack')) {
+        ackCount += 1
+        const body = JSON.parse(String(init?.body ?? '{}'))
+        return new Response(JSON.stringify({
+          ok: true,
+          enabled: body.enabled,
+          effectiveEnabled: body.enabled,
+          prompted: true,
+          envDisabled: false,
+          recentPayloads: [],
+          pendingCount: 0,
+          nextSampleBatch: null,
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          role: 'host',
+          viaGateway: false,
+          gatewayReachable: true,
+          config: { values: { role: 'host', telemetryEnabled: true }, sources: {} },
+          gateway: { devices: [] },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => {
+      const rootEl = mod.SettingsSection({
+        t: (k) => en[k] ?? k,
+        config: form,
+        shares,
+        runtime: { status: 'ready', writable: true },
+        view: 'full',
+      })
+      return rootEl.type(rootEl.props)
+    },
+  })
+
+  await h.settle()
+  const card = h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'settings-telemetry')[0]
+  assert.ok(card, 'SettingsSection must render Privacy & Telemetry card')
+  const policy = h.collectNodes(card, (n) => n.type === 'a' && h.textOf(n).includes('Privacy Policy'))[0]
+  assert.equal(policy?.props.href, 'https://zen-remote.com/en/legal/privacy')
+  const toggle = h.collectNodes(card, (n) => n.type === h.SwitchStub && n.props.label === en['settings.telemetry.toggle'])[0]
+  assert.equal(toggle.props.checked, true)
+  await toggle.props.onChange(false)
+  await h.settle()
+  assert.deepEqual(opsLog, [{ op: 'set', path: ['telemetryEnabled'], value: false }])
+  assert.equal(ackCount, 1)
+
+  const previewBtn = h.collectNodes(card, (n) => typeof n.props?.onClick === 'function' && h.textOf(n) === en['settings.telemetry.preview'])[0]
+  assert.ok(previewBtn)
+  previewBtn.props.onClick()
+  await h.settle()
+  const dialog = h.collectNodes(h.getTree(), (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === en['settings.telemetry.previewTitle'])[0]
+  assert.ok(dialog, 'Telemetry preview modal must open')
+  assert.ok(h.textOf(dialog).includes(en['settings.telemetry.previewSample']))
+  assert.ok(!h.textOf(dialog).includes(en['settings.telemetry.previewEmpty']))
+  assert.doesNotMatch(h.textOf(dialog), /endpoint|pending|queue|pairing\.example\.com|37/i)
+  assert.match(h.textOf(dialog), /0123456789abcdef/)
+  h.dispose()
+
+  // Verify envDisabled locks toggle and shows reason
+  envDisabledMode = true
+  const hLocked = createComponentHarness(t, {
+    entry: './client/settings/SettingsSection.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/telemetry-preview')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          enabled: true,
+          effectiveEnabled: false,
+          prompted: true,
+          envDisabled: true,
+          envDisabledReason: 'ZR_TELEMETRY',
+          endpoint: null,
+          recentPayloads: [],
+          pendingCount: 0,
+          nextSampleBatch: null,
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          role: 'host',
+          viaGateway: false,
+          gatewayReachable: true,
+          config: { values: { role: 'host', telemetryEnabled: true }, sources: {} },
+          gateway: { devices: [] },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => {
+      const rootEl = mod.SettingsSection({
+        t: (k) => k,
+        config: form,
+        shares,
+        runtime: { status: 'ready', writable: true },
+        view: 'full',
+      })
+      return rootEl.type(rootEl.props)
+    },
+  })
+  await hLocked.settle()
+  const lockedCard = hLocked.collectNodes(hLocked.getTree(), (n) => n.props?.['data-zen-remote'] === 'settings-telemetry')[0]
+  const lockedToggle = hLocked.collectNodes(lockedCard, (n) => hLocked.SwitchStub && n.type === hLocked.SwitchStub && n.props.label === 'settings.telemetry.toggle')[0]
+  assert.equal(lockedToggle.props.disabled, true)
+  assert.equal(lockedToggle.props.checked, false)
+  assert.ok(hLocked.collectNodes(lockedCard, (n) => hLocked.textOf(n) === 'settings.telemetry.envDisabled').length === 1)
+  hLocked.dispose()
+})
+
+test('GatewayWizard & SettingsSection show errors and retain state when telemetry-ack returns 500 or applied:false; preview renders outcome', async (t) => {
+  // 1. A failed opt-out in Advanced options keeps the effective switch state.
+  const savedOnFail = []
+  const hw = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/telemetry-preview')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          enabled: true,
+          effectiveEnabled: true,
+          prompted: false,
+          envDisabled: false,
+          endpoint: 'https://pairing.example.com/api/v1/telemetry/events',
+          recentPayloads: [],
+          pendingCount: 0,
+          nextSampleBatch: null,
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/telemetry-ack')) {
+        return new Response(JSON.stringify({
+          ok: false,
+          error: { code: 'telemetry-persist-failed', message: 'Failed to persist telemetry setting' },
+          data: {
+            ok: true,
+            enabled: true,
+            effectiveEnabled: true,
+            prompted: false,
+            envDisabled: false,
+            persisted: false,
+            applied: false,
+            recentPayloads: [],
+            pendingCount: 0,
+            nextSampleBatch: null,
+          },
+        }), { status: 500 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({ ok: true, gatewayReachable: true, viaGateway: false, gateway: { devices: [] } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => false,
+        rowRoleKnown: () => true,
+        rowValue: (key) => (key === 'role' ? 'host' : key === 'telemetryEnabled' ? true : undefined),
+      },
+      saveRowFields: async (fields) => { savedOnFail.push(fields) },
+    }),
+  })
+  await hw.settle()
+  const advanced = hw.collectNodes(hw.getTree(), (n) => n.type === 'button' && hw.textOf(n) === 'wizard.advancedOptions')[0]
+  advanced.props.onClick()
+  await hw.settle()
+  const wizardToggle = () => hw.collectNodes(hw.getTree(), (n) => n.type === hw.SwitchStub && n.props.label === 'settings.telemetry.toggle')[0]
+  wizardToggle().props.onChange(false)
+  await hw.settle()
+  assert.equal(savedOnFail.length, 0, 'failed ack must not write the row')
+  assert.equal(wizardToggle().props.checked, true)
+  assert.ok(hw.textOf(hw.getTree()).includes('settings.telemetry.saveFailed'))
+  hw.dispose()
+
+  // 2. SettingsSection shows error on 500 ack & renders outcome in preview modal
+  const form = new ZenRemoteSettingsForm({
+    subscribe: () => () => {},
+    getSnapshot: () => ({
+      status: 'ready',
+      revision: 1,
+      writable: true,
+      value: { role: 'host', telemetryEnabled: true },
+      user: { role: 'host', telemetryEnabled: true },
+    }),
+    mutate: async () => true,
+  })
+  const shares = {
+    subscribe: () => () => {},
+    getSnapshot: () => ({ ready: true, role: 'host', entries: [] }),
+    unshare: async () => ({ ok: true }),
+    unshareAll: async () => ({ ok: true }),
+  }
+  const hs = createComponentHarness(t, {
+    entry: './client/settings/SettingsSection.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/telemetry-preview')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          enabled: true,
+          effectiveEnabled: true,
+          prompted: true,
+          envDisabled: false,
+          endpoint: 'https://pairing.example.com/api/v1/telemetry/events',
+          recentPayloads: [
+            {
+              sentAt: 1765368000000,
+              endpoint: 'https://pairing.example.com/api/v1/telemetry/events',
+              outcome: 'http_error',
+              httpStatus: 503,
+              batch: { schemaVersion: 1, installHash: '0123456789abcdef', events: [] },
+            },
+            {
+              sentAt: 1765367000000,
+              endpoint: 'https://pairing.example.com/api/v1/telemetry/events',
+              outcome: 'network_error',
+              batch: { schemaVersion: 1, installHash: '0123456789abcdef', events: [] },
+            },
+          ],
+          pendingCount: 0,
+          nextSampleBatch: null,
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/telemetry-ack')) {
+        return new Response(JSON.stringify({
+          ok: false,
+          error: { code: 'telemetry-persist-failed', message: 'Failed to persist telemetry setting' },
+          data: {
+            ok: true,
+            enabled: true,
+            effectiveEnabled: false,
+            prompted: true,
+            envDisabled: false,
+            persisted: false,
+            applied: false,
+            recentPayloads: [],
+            pendingCount: 0,
+            nextSampleBatch: null,
+          },
+        }), { status: 500 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          role: 'host',
+          viaGateway: false,
+          gatewayReachable: true,
+          config: { values: { role: 'host', telemetryEnabled: true }, sources: {} },
+          gateway: { devices: [] },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => {
+      const rootEl = mod.SettingsSection({
+        t: (k) => k,
+        config: form,
+        shares,
+        runtime: { status: 'ready', writable: true },
+        view: 'full',
+      })
+      return rootEl.type(rootEl.props)
+    },
+  })
+  await hs.settle()
+  const card = hs.collectNodes(hs.getTree(), (n) => n.props?.['data-zen-remote'] === 'settings-telemetry')[0]
+  const toggle = hs.collectNodes(card, (n) => n.type === hs.SwitchStub && n.props.label === 'settings.telemetry.toggle')[0]
+  await toggle.props.onChange(false)
+  await hs.settle()
+  const cardAfter = hs.collectNodes(hs.getTree(), (n) => n.props?.['data-zen-remote'] === 'settings-telemetry')[0]
+  const toggleAfter = hs.collectNodes(cardAfter, (n) => n.type === hs.SwitchStub && n.props.label === 'settings.telemetry.toggle')[0]
+  assert.equal(toggleAfter.props.checked, false, 'toggle must match effectiveEnabled=false when optOutLatch stops process')
+  assert.ok(hs.collectNodes(cardAfter, (n) => hs.textOf(n) === 'settings.telemetry.saveFailed').length === 1)
+
+  const previewBtn = hs.collectNodes(cardAfter, (n) => typeof n.props?.onClick === 'function' && hs.textOf(n) === 'settings.telemetry.preview')[0]
+  previewBtn.props.onClick()
+  await hs.settle()
+  const dialog = hs.collectNodes(hs.getTree(), (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'settings.telemetry.previewTitle')[0]
+  const dialogText = hs.textOf(dialog)
+  assert.match(dialogText, /settings\.telemetry\.outcomeHttpError/)
+  assert.match(dialogText, /settings\.telemetry\.outcomeNetworkError/)
+  assert.match(dialogText, /0123456789abcdef/)
+  assert.doesNotMatch(dialogText, /endpoint|pending|queue|previewSample/i)
+  hs.dispose()
+})
+
+test('registerGatewayWizard saveRowFields rejects on mutate=false; GatewayWizard banner hides while opted out; Wizard & Settings handle row revision conflict on telemetry opt-out and re-enable', async (t) => {
+  // 1. registerGatewayWizard saveRowFields must throw when scope.mutate returns false (revision conflict)
+  let capturedWizardProps
+  let formsCb
+  registerGatewayWizard({
+    effect: () => () => {},
+    inject(services, cb) { if (services.includes('configForms')) formsCb = cb },
+  }, () => null)
+  formsCb({
+    effect(producer) { producer(); return () => {} },
+    configForms: {
+      get: () => ({
+        getSnapshot: () => ({ status: 'ready', value: { telemetryEnabled: true }, base: {}, user: {}, revision: 7, writable: true }),
+        subscribe: () => () => {},
+        mutate: async () => false,
+      }),
+    },
+    slots: {
+      inject(_name, factory) { factory(); return () => {} },
+      register(options) { capturedWizardProps = options.inject(); return () => {} },
+    },
+  })
+  await assert.rejects(
+    () => capturedWizardProps.saveRowFields({ telemetryEnabled: false }),
+    /row-save-failed/,
+  )
+
+  const telemetryClientMod = await import('../lib/telemetry/client.js')
+  const clientRoutesMod = await import('../lib/client-routes.js')
+  const stateStoreMod = await import('../lib/state-store.js')
+
+  // Helper: deterministic fake clock for TelemetryClient
+  const makeFakeClock = (startMs) => {
+    let nowMs = startMs
+    let nextId = 1
+    const timers = new Map()
+    const runDue = async () => {
+      while (true) {
+        let earliest = null
+        for (const item of timers.values()) {
+          if (item.at <= nowMs && (earliest === null || item.at < earliest.at)) earliest = item
+        }
+        if (earliest === null) break
+        if (earliest.intervalMs !== undefined) earliest.at = nowMs + earliest.intervalMs
+        else timers.delete(earliest.id)
+        earliest.fn()
+        await Promise.resolve()
+        await Promise.resolve()
+      }
+    }
+    return {
+      clock: {
+        now: () => nowMs,
+        setTimeout: (fn, ms) => {
+          const id = nextId++
+          timers.set(id, { id, fn, at: nowMs + Math.max(0, ms) })
+          return id
+        },
+        clearTimeout: (id) => { timers.delete(id) },
+        setInterval: (fn, ms) => {
+          const id = nextId++
+          timers.set(id, { id, fn, at: nowMs + Math.max(1, ms), intervalMs: Math.max(1, ms) })
+          return id
+        },
+        clearInterval: (id) => { timers.delete(id) },
+      },
+      advanceBy: async (ms) => {
+        nowMs += ms
+        await runDue()
+      },
+    }
+  }
+
+  const realFetch = globalThis.fetch
+  const startTelemetryHost = async ({ stateFile, rowState, fake, onOutbound, timeline }) => {
+    let fileEnabled = true
+    const tc = telemetryClientMod.createTelemetryClient({
+      stateFile,
+      env: {},
+      officialOrigin: 'https://pairing.example.com',
+      getEnabled: () => (rowState.telemetryEnabled === false ? false : fileEnabled),
+      setEnabled: (enabled) => {
+        fileEnabled = enabled
+        return true
+      },
+      getSnapshot: () => ({
+        pluginVersion: '3.0.2',
+        dshMinor: '0.3',
+        platform: 'darwin',
+        arch: 'arm64',
+        role: 'host',
+        gatewayKind: 'none',
+        ingressMode: 'off',
+        flags: {
+          pushEnabled: true,
+          pushTurnEnd: false,
+          pushSummary: false,
+          pushTool: true,
+          autoShareNewSessions: false,
+          allowRemoteEnvironments: false,
+          hostedAutoApproveSameAccount: false,
+          hasPluginBridgeConsent: false,
+          hasMobilePaired: false,
+          hasDesktopClientPaired: false,
+        },
+        buckets: { pairedServers: '0', sharedSessions: '0', peerDevices: '0' },
+      }),
+      fetchImpl: async (url, init) => {
+        onOutbound({ url: String(url), body: JSON.parse(String(init?.body ?? '{}')) })
+        return new Response('{}', { status: 202 })
+      },
+      clock: fake.clock,
+      initialHeartbeatDelayMs: 500,
+    })
+    tc.start()
+    const handler = clientRoutesMod.createClientHandler({
+      admit: () => ({ peer: {} }),
+      getRowConfig: () => ({ role: 'host', telemetryEnabled: rowState.telemetryEnabled }),
+      remoteStatusOnly: true,
+      telemetry: tc,
+    })
+    const server = http.createServer((req, res) => {
+      const u = String(req.url).split('?')[0]
+      if (u === clientRoutesMod.CLIENT_TELEMETRY_ACK_ROUTE) timeline?.push('telemetry-ack')
+      void handler(req, res)
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const port = server.address().port
+    const baseUrl = `http://127.0.0.1:${port}`
+    return {
+      tc,
+      port,
+      fetchAdapter: async (url, init) => {
+        const target = String(url)
+        if (target.startsWith('/_dsh/zen-remote/client/telemetry-')) {
+          const res = await realFetch(`${baseUrl}${target}`, {
+            ...init,
+            headers: {
+              ...(init?.headers ?? {}),
+              origin: baseUrl,
+            },
+          })
+          return res
+        }
+        if (target.endsWith('/wizard/status')) {
+          return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+        }
+        if (target.endsWith('/admin/status')) {
+          return new Response(JSON.stringify({
+            ok: true,
+            role: 'host',
+            viaGateway: false,
+            gatewayReachable: true,
+            config: { values: { role: 'host', telemetryEnabled: rowState.telemetryEnabled }, sources: {} },
+            gateway: { devices: [] },
+          }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      close: async () => {
+        tc.stop()
+        await new Promise((resolve) => server.close(resolve))
+      },
+    }
+  }
+
+  // 2. Fresh install opted out via CLI (prompted: false, optedOut: true) -> Wizard hides banner, Settings shows hint & switch OFF, toggling ON in UI sends disclosed: true
+  {
+    const dir = mkdtempSync(path.join(tmpdir(), 'zr-ui-optout-'))
+    const stateFile = path.join(dir, 'zen-remote-state.json')
+    const fake = makeFakeClock(Date.parse('2026-12-10T10:00:00Z'))
+    const outbound = []
+    const rowState = { telemetryEnabled: true }
+    const host1 = await startTelemetryHost({ stateFile, rowState, fake, onOutbound: (e) => outbound.push(e) })
+    try {
+      await host1.tc.ack({ enabled: false, persist: true, disclosed: false })
+      assert.equal(stateStoreMod.readTelemetryState(stateFile).telemetryPrompted, false)
+      assert.equal(stateStoreMod.readTelemetryState(stateFile).telemetryOptOut, true)
+
+      const hw = createComponentHarness(t, {
+        entry: './client/wizard/GatewayWizard.js',
+        fetch: host1.fetchAdapter,
+        render: (mod) => mod.GatewayWizard({
+          t: (k) => k,
+          config: {
+            subscribe: () => () => {},
+            getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+            savedRoleIsClient: () => false,
+            savedRoleIsPeer: () => false,
+            rowRoleKnown: () => true,
+            rowValue: (key) => (key === 'role' ? 'host' : key === 'telemetryEnabled' ? rowState.telemetryEnabled : undefined),
+          },
+          saveRowFields: async (fields) => {
+            Object.assign(rowState, fields)
+          },
+        }),
+      })
+      await hw.settle()
+      assert.equal(
+        hw.collectNodes(hw.getTree(), (n) => n.props?.['data-zen-remote'] === 'wizard-telemetry-banner').length,
+        0,
+        'fresh install opted out via CLI must NOT show disclosure banner while disabled',
+      )
+
+      const advBtn = hw.collectNodes(hw.getTree(), (n) => n.type === 'button' && hw.textOf(n) === 'wizard.advancedOptions')[0]
+      advBtn.props.onClick()
+      await hw.settle()
+      const dialog = hw.collectNodes(hw.getTree(), (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'wizard.advancedModal.title')[0]
+      assert.ok(hw.textOf(dialog).includes('settings.telemetry.hint'), 'Advanced modal must show disclosure hint next to toggle')
+      assert.ok(hw.collectNodes(dialog, (n) => n.type === 'a' && n.props.href === 'settings.telemetry.privacyPolicyUrl').length)
+      // The saved row is true until the local HTTP preview returns the CLI override.
+      let sw
+      await t.waitFor(() => {
+        hw.renderCycle()
+        sw = hw.collectNodes(hw.getTree(), (n) => n.type === hw.SwitchStub && n.props.label === 'settings.telemetry.toggle')[0]
+        assert.equal(sw.props.checked, false, 'Wizard switch must bind to effectiveEnabled=false even when row still has true')
+      }, { interval: 15 })
+
+      await sw.props.onChange(true)
+      await hw.settle()
+      await fake.advanceBy(1_000)
+      assert.equal(stateStoreMod.readTelemetryState(stateFile).telemetryPrompted, true)
+      assert.equal(stateStoreMod.readTelemetryState(stateFile).telemetryOptOut, false)
+      assert.ok(outbound.length >= 1, 'enabling from UI after CLI off must mark disclosed/prompted and resume sending')
+      hw.dispose()
+    } finally {
+      await host1.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  // 3. GatewayWizard Advanced modal AND SettingsSection opt-out with row revision conflict -> ACK runs FIRST, optOut persists across restart, switch shows false, re-enable works
+  const changeTelemetry = async (ui, enabled) => {
+    ui.findToggle().toggle.props.onChange(enabled)
+    // The switch stays disabled until the HTTP response and row write settle.
+    await t.waitFor(() => {
+      ui.h.renderCycle()
+      assert.equal(ui.findToggle().toggle.props.disabled, false)
+    }, { interval: 15 })
+  }
+  for (const surface of ['wizard', 'settings']) {
+    const dir = mkdtempSync(path.join(tmpdir(), `zr-ui-rev-${surface}-`))
+    const stateFile = path.join(dir, 'zen-remote-state.json')
+    const fake = makeFakeClock(Date.parse('2026-12-10T10:00:00Z'))
+    const outbound = []
+    const timeline = []
+    const rowState = { telemetryEnabled: true }
+    let conflictOnMutate = true
+
+    stateStoreMod.markTelemetryPrompted(stateFile, true)
+    const host1 = await startTelemetryHost({ stateFile, rowState, fake, onOutbound: (e) => outbound.push(e), timeline })
+    try {
+      const mountSurface = async (host) => {
+        if (surface === 'wizard') {
+          let registeredInject
+          let formsCbLocal
+          registerGatewayWizard({
+            effect: () => () => {},
+            inject(services, cb) { if (services.includes('configForms')) formsCbLocal = cb },
+          }, () => null)
+          formsCbLocal({
+            effect(producer) { producer(); return () => {} },
+            configForms: {
+              get: () => ({
+                getSnapshot: () => ({ status: 'ready', value: { role: 'host', telemetryEnabled: rowState.telemetryEnabled }, base: {}, user: {}, revision: 1, writable: true }),
+                subscribe: () => () => {},
+                mutate: async (ops) => {
+                  timeline.push('row-mutate')
+                  if (conflictOnMutate) return false
+                  for (const op of ops) {
+                    if (op.op === 'set' && op.path.length === 1) rowState[op.path[0]] = op.value
+                  }
+                  return true
+                },
+              }),
+            },
+            slots: {
+              inject(_name, factory) { factory(); return () => {} },
+              register(options) { registeredInject = options.inject(); return () => {} },
+            },
+          })
+          const h = createComponentHarness(t, {
+            entry: './client/wizard/GatewayWizard.js',
+            fetch: host.fetchAdapter,
+            render: (mod) => mod.GatewayWizard({
+              t: (k) => k,
+              config: registeredInject.config,
+              saveRowFields: registeredInject.saveRowFields,
+            }),
+          })
+          await h.settle()
+          const advBtn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'wizard.advancedOptions')[0]
+          advBtn.props.onClick()
+          await h.settle()
+          const findToggle = () => {
+            const dlg = h.collectNodes(h.getTree(), (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'wizard.advancedModal.title')[0]
+            return {
+              container: dlg,
+              toggle: h.collectNodes(dlg, (n) => n.type === h.SwitchStub && n.props.label === 'settings.telemetry.toggle')[0],
+            }
+          }
+          return { h, findToggle }
+        }
+
+        const form = new ZenRemoteSettingsForm({
+          subscribe: () => () => {},
+          getSnapshot: () => ({
+            status: 'ready',
+            revision: 1,
+            writable: true,
+            value: { role: 'host', telemetryEnabled: rowState.telemetryEnabled },
+            user: { role: 'host', telemetryEnabled: rowState.telemetryEnabled },
+          }),
+          mutate: async (ops) => {
+            timeline.push('row-mutate')
+            if (conflictOnMutate) return false
+            for (const op of ops) {
+              if (op.op === 'set' && op.path.length === 1) rowState[op.path[0]] = op.value
+            }
+            return true
+          },
+        })
+        const shares = {
+          subscribe: () => () => {},
+          getSnapshot: () => ({ ready: true, role: 'host', entries: [] }),
+          unshare: async () => ({ ok: true }),
+          unshareAll: async () => ({ ok: true }),
+        }
+        const h = createComponentHarness(t, {
+          entry: './client/settings/SettingsSection.js',
+          fetch: host.fetchAdapter,
+          render: (mod) => {
+            const rootEl = mod.SettingsSection({
+              t: (k) => k,
+              config: form,
+              shares,
+              runtime: { status: 'ready', writable: true },
+              view: 'full',
+            })
+            return rootEl.type(rootEl.props)
+          },
+        })
+        await h.settle()
+        const findToggle = () => {
+          const card = h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'settings-telemetry')[0]
+          return {
+            container: card,
+            toggle: h.collectNodes(card, (n) => n.type === h.SwitchStub && n.props.label === 'settings.telemetry.toggle')[0],
+          }
+        }
+        return { h, findToggle }
+      }
+
+      const ui1 = await mountSurface(host1)
+      assert.equal(ui1.findToggle().toggle.props.checked, true)
+
+      // Toggle OFF while row mutate fails with revision conflict (returns false)
+      await changeTelemetry(ui1, false)
+
+      assert.deepEqual(timeline, ['telemetry-ack', 'row-mutate'], `${surface}: telemetry-ack must run BEFORE row mutate on opt-out`)
+      assert.equal(rowState.telemetryEnabled, true, 'row remained at true due to conflict')
+      assert.equal(stateStoreMod.readTelemetryState(stateFile).telemetryOptOut, true)
+      assert.equal(host1.tc.preview().effectiveEnabled, false)
+      assert.equal(host1.tc.preview().optedOut, true)
+      assert.equal(ui1.findToggle().toggle.props.checked, false, `${surface}: switch must stay false aligned with effectiveEnabled=false`)
+      assert.ok(ui1.h.collectNodes(ui1.findToggle().container, (n) => ui1.h.textOf(n) === 'settings.telemetry.rowSyncFailed').length === 1)
+
+      await fake.advanceBy(60_000)
+      assert.equal(outbound.length, 0, `${surface}: opt-out must stop all outbound packets in current process`)
+      ui1.h.dispose()
+      await host1.close()
+
+      // Simulated restart with row STILL stuck at telemetryEnabled=true
+      const host2 = await startTelemetryHost({ stateFile, rowState, fake, onOutbound: (e) => outbound.push(e), timeline })
+      try {
+        const ui2 = await mountSurface(host2)
+        assert.equal(host2.tc.preview().effectiveEnabled, false)
+        await t.waitFor(() => {
+          ui2.h.renderCycle()
+          assert.equal(ui2.findToggle().toggle.props.checked, false, `${surface}: restarted UI must reflect effectiveEnabled=false despite stale row`)
+        }, { interval: 15 })
+        host2.tc.recordError({ subsystem: 'push', errorCode: 'push_failed' })
+        await fake.advanceBy(60_000)
+        assert.equal(outbound.length, 0, `${surface}: restarted host must send 0 outbound packets`)
+
+        // Attempting to re-enable while row conflict still fails must fail safely without enabling telemetry
+        timeline.length = 0
+        await changeTelemetry(ui2, true)
+        assert.deepEqual(timeline, ['row-mutate'], `${surface}: failed row write on re-enable must not call telemetry-ack`)
+        assert.equal(host2.tc.preview().effectiveEnabled, false)
+        assert.equal(ui2.findToggle().toggle.props.checked, false)
+        assert.ok(ui2.h.collectNodes(ui2.findToggle().container, (n) => ui2.h.textOf(n) === 'settings.telemetry.saveFailed').length === 1)
+
+        // Resolve conflict and re-enable -> clears optOut and resumes outbound
+        conflictOnMutate = false
+        timeline.length = 0
+        await changeTelemetry(ui2, true)
+        assert.deepEqual(timeline, ['row-mutate', 'telemetry-ack'])
+        assert.equal(host2.tc.preview().effectiveEnabled, true)
+        assert.equal(host2.tc.preview().optedOut, false)
+        assert.equal(stateStoreMod.readTelemetryState(stateFile).telemetryOptOut, false)
+        assert.equal(ui2.findToggle().toggle.props.checked, true)
+
+        await fake.advanceBy(2_000)
+        assert.ok(outbound.length >= 1, `${surface}: re-enabling after conflict resolution must resume outbound telemetry`)
+        ui2.h.dispose()
+      } finally {
+        await host2.close()
+      }
+    } finally {
+      await host1.close().catch(() => {})
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
 })

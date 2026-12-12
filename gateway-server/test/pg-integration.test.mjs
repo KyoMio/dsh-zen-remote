@@ -351,6 +351,7 @@ function runTestChild(mode, schema, deadlineMs) {
     t.after(() => legacy.close());
     const owner = await legacy.createUser({ email: 'legacy@local', passwordHash: 'unused', role: 'admin' });
     const network = await legacy.createNetwork({ ownerId: owner.id, name: 'Legacy invite', admissionMode: 'key', joinKeyEnc: enc('legacy-key'), maxPeers: 8 });
+    const ungenerated = await legacy.createNetwork({ ownerId: owner.id, name: 'Ungenerated', admissionMode: 'both', maxPeers: 8 });
     await legacy.close();
     await withRootClient(url, c => c.query('ALTER TABLE networks DROP COLUMN join_key_expires_at, DROP COLUMN join_key_max_uses, DROP COLUMN join_key_uses'));
     const beforeMigration = Date.now();
@@ -361,8 +362,29 @@ function runTestChild(mode, schema, deadlineMs) {
     assert.ok(grace <= Date.now() + 7 * 86_400_000);
     assert.equal(migrated.joinKeyMaxUses, 10);
     assert.equal(migrated.joinKeyUses, 0);
+    const migratedEmpty = await legacy.getNetwork(ungenerated.id);
+    assert.equal(migratedEmpty.joinKeyExpiresAt, null);
     await legacy.initSchema();
     assert.deepEqual(await legacy.getNetwork(network.id), migrated);
+    assert.deepEqual(await legacy.getNetwork(ungenerated.id), migratedEmpty);
+  });
+
+  test('owner pairingOwnerId resurrects revoked members and skips invite when ungenerated', async (t) => {
+    const network = await store.createNetwork({ ownerId: adminId, name: 'PG OAuth Revoked', admissionMode: 'both', maxPeers: 4 });
+    t.after(() => store.deleteNetwork(network.id));
+    assert.equal(network.joinKeyEnc, '');
+    assert.equal(network.joinKeyExpiresAt, null);
+    await store.upsertMemberJoinAttempt({ networkId: network.id, nodeId: 'a1b2c3d4', publicKeyHex: 'aa'.repeat(32), joinKeyMatched: false });
+    await store.transitionMemberStatus(network.id, 'a1b2c3d4', 'reject');
+    const resurrected = await store.upsertMemberJoinAttempt({
+      networkId: network.id,
+      nodeId: 'a1b2c3d4',
+      publicKeyHex: 'aa'.repeat(32),
+      joinKeyMatched: false,
+      pairingOwnerId: adminId,
+    });
+    assert.equal(resurrected?.status, 'authorized');
+    assert.equal(resurrected?.deviceRole, 'owner');
   });
 
   test('invite rotation rejects previously verified joins without consuming the new quota', async (t) => {
@@ -676,6 +698,9 @@ function runTestChild(mode, schema, deadlineMs) {
     sessionTtlDays: 7,
     autoUpdateEnabled: true,
     forceRelay: false,
+    pwaTunnelEnabled: false,
+    pwaBaseDomain: null,
+    pwaAllowUserSubdomain: true,
     advancedTuning: DEFAULT_ADVANCED_TUNING,
     defaultGroupId: 'grp_default',
     smtp: {

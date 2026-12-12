@@ -7,7 +7,7 @@
 
 <p align="center">
   <b>One DeepSeek Harness plugin, three roles — built for cross-machine peer mesh.</b><br>
-  Link computers into an end-to-end encrypted virtual mesh with zero public IPs, keep phone PWA &amp; lock-screen push active, or pair specific hosts and desktop clients.
+  Link computers into an end-to-end encrypted virtual mesh with zero public IPs and gateway-served phone PWA + lock-screen push, or pair single machines standalone without a gateway.
 </p>
 
 <p align="center">
@@ -17,7 +17,7 @@
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0B7285?style=flat-square" alt="MIT"></a>
 <a href="https://dsh-plugin.org/plugins/kyomio/dsh-zen-remote"><img src="https://dsh-plugin.org/badges/listed.svg" alt="Listed on dsh-plugin.org"></a>
 <br>
-<img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2.1%20%E2%80%93%200.2.x-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.2.1 – 0.2.x">
+<img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2.1%20%E2%80%93%200.3.0--rc.1-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.2.1 – 0.3.0-rc.1">
 <img src="https://img.shields.io/node/v/dsh-zen-remote?style=flat-square&color=339933&logo=nodedotjs&logoColor=white" alt="Node">
 <img src="https://img.shields.io/badge/E2EE-X25519%20%2B%20AES--GCM-0D9488?style=flat-square" alt="E2EE X25519 + AES-GCM">
 <img src="https://img.shields.io/badge/P2P%20Mesh-UDP%20%2B%20Relay-5B4CF0?style=flat-square" alt="P2P Mesh UDP + Relay">
@@ -38,8 +38,8 @@
 
 | Role | Best for | Session sharing | Phone PWA &amp; Push | Needs public IP? |
 | --- | --- | --- | --- | --- |
-| **Peer Node (`peer`)** | Multiple computers forming a two-way mesh across LANs / NATs | **Bidirectional** — mounts peers' shared sessions &amp; shares yours | **Yes** — full PWA &amp; push stay active | **No** (LAN / UDP hole-punch + E2EE relay) |
-| **Host (`host`, default)** | Always-on workstation / server accessed from phone &amp; paired desktops | Shares chosen sessions outbound (`1 → N`) | Yes (gateway + Web Push) | Optional (Caddy / Tunnel / Proxy / LAN) |
+| **Peer Node (`peer`)** | Multiple computers forming a two-way mesh across LANs / NATs, or gateway-served mobile control without public IPs | **Bidirectional** — mounts peers' shared sessions &amp; shares yours | **Via gateway** — scan-to-open PWA &amp; push (official or self-hosted wildcard gateway; no local Host / 3088 setup) | **No** (LAN / UDP hole-punch + E2EE relay) |
+| **Host (`host`, default)** | Standalone workstation / server accessed directly from phone &amp; paired desktops without a gateway | Shares chosen sessions outbound (`1 → N`) | Yes (local gateway `:3088` + Web Push) | Optional (Caddy / Tunnel / Proxy / LAN) |
 | **Desktop Client (`client`)** | Secondary computer mounting sessions from specific hosts | Connects inbound to up to **8 hosts** (`N → 1`) | No (doesn't bind port `3088`) | No |
 
 | Gateway Web Console (`Studio-Mesh`) | Peer Network Device Manager |
@@ -120,7 +120,7 @@ npx dsh-zen-remote setup --role peer --invite "zr-net://gw.example.com/012345678
 dsh-zen-remote peer join "zr-net://gw.example.com/0123456789abcdef#join-key" [--name My-Mac] [--yes]
 dsh-zen-remote peer status                                     # nodeId, admission state, peers, paths & RTT (--json)
 dsh-zen-remote peer trust <nodeId>                             # explicitly trust a peer's new identity after a mismatch
-dsh-zen-remote peer leave [--yes]                              # leave the network (phone/browser QR access stays intact)
+dsh-zen-remote peer leave [--yes]                              # leave the virtual network
 
 # Host commands (when role is host)
 dsh-zen-remote host device pair --device-role web              # mint a phone/browser pairing code + terminal QR (or desktop-client)
@@ -136,8 +136,10 @@ dsh-zen-remote client pair http://192.168.1.2:3088 --code 12345678 [--name My-Ma
 dsh-zen-remote client list                                     # list paired hosts (up to 8) and connection states
 dsh-zen-remote client unpair <hostUrl|entryId|--all> [--yes]   # remove one or all paired hosts
 
-# Diagnostics
+# Diagnostics & Telemetry
 dsh-zen-remote status --debug                                  # export redacted diagnostics report
+dsh-zen-remote setup --telemetry off                           # opt out during headless setup
+dsh-zen-remote telemetry <on|off|status|preview>               # toggle telemetry or inspect recent 20 payloads
 ```
 
 #### Manual Profile Edit / Local Development (`link:`)
@@ -148,7 +150,7 @@ Add the dependency to the profile's `package.json` (`~/.dsh/profiles/desktop` fo
 // ~/.dsh/profiles/desktop/package.json
 {
   "dependencies": {
-    "dsh-zen-remote": "^3.0.2"        // for local development: "link:/path/to/dsh-zen-remote"
+    "dsh-zen-remote": "^3.1.0"        // for local development: "link:/path/to/dsh-zen-remote"
   },
   "dsh": {
     "profile": {
@@ -182,7 +184,7 @@ Open **Plugins → `dsh-zen-remote`** in DSH. The **Remote Access &amp; Device P
 
 ### Mode A: Peer Node Virtual Mesh (`peer`, Recommended)
 
-Link multiple computers across LANs, home routers, and NATs into one bidirectional mesh — **zero public IPs on member computers** and **no per-machine pairing codes**, while keeping each computer's own Phone / Browser PWA and Web Push fully active.
+Link multiple computers across LANs, home routers, and NATs into one bidirectional mesh — **zero public IPs on member computers** and **no per-machine pairing codes**, with Phone / Browser PWA and lock-screen push served cleanly through the connected gateway without configuring per-machine Host tunnels or port forwarding.
 
 > [!TIP]
 > Don't want to maintain a server? Try the official gateway service -> [zen-remote.com](https://zen-remote.com/en) for one-click sign-in, automatic multi-edge selection, and scan-to-open phone PWA without a public IP. See the [5-step Quickstart](https://zen-remote.com/en/docs/quickstart).
@@ -191,7 +193,7 @@ Link multiple computers across LANs, home routers, and NATs into one bidirection
 
 - **One-click OAuth sign-in**: use browser one-click authorization in the DSH setup wizard or CLI (`--oauth-browser`), or device code plus terminal QR (`--oauth-device`) on SSH and headless machines. Sign-in state and your selected edge persist across restarts.
 - **Multi-edge latency selection**: automatically probes available relay edges and joins the lowest-latency node, with manual switching supported anytime.
-- **Scan-to-open Hosted PWA (no public IP or reverse proxy)**: generate a one-time QR code or pre-authorized link from DSH to open directly on your phone. Connections try peer-to-peer first and fall back to encrypted relay automatically, with optional manual login approval (`hostedAutoApproveSameAccount` in **Advanced Options**). After adding to the iOS home screen, opening the PWA within 7 days transfers your login automatically for long-term persistence, and local port `3088` stays off by default (you can switch back to self-hosted ingress anytime).
+- **Scan-to-open Hosted PWA (no public IP or reverse proxy)**: generate a one-time QR code or pre-authorized link from DSH or the gateway console to open directly on your phone. Connections try peer-to-peer first and use encrypted relay when direct access is unavailable or DSH itself listens over HTTPS, with optional manual approval (`hostedAutoApproveSameAccount` in **Advanced Options**, on by default). After adding to the iOS home screen, opening the PWA within 7 days transfers your login automatically for long-term persistence, and `peer` mode keeps standalone Host ingress/pairing UI hidden.
 - **End-to-end encrypted**: uses the same X25519 + AES-256-GCM encryption as self-hosting; neither the gateway nor relay edges hold session keys.
 
 #### 2. Option B: Self-Hosted Relay Gateway (`gateway-server/`, Once per Team or Self)
@@ -213,8 +215,8 @@ docker run -d --name zr-gateway \
   zr-gateway
 ```
 
-- **First boot**: check `docker logs zr-gateway` for the one-time initial password of `admin@local`, sign in at `http://<host>:19393/`, create a virtual network, and copy the `zr-net://…` invite link.
-- **Native TLS, hot updates & full operations** (`gateway-server` v0.2.5): supports single-port built-in HTTPS/WSS on `19393/tcp`, container hot-updates with 15s automatic rollback, five-state member admission (`pending` / `authorized` / `paused` / `mismatch` / `revoked`), dual-UDP STUN coordination (`19393/udp` + `19394/udp`), and gateway-pushed direct RTT caps (`peerDirectMaxRttMs`). See [`gateway-server/README.md`](gateway-server/README.md).
+- **First boot**: check `docker logs zr-gateway` for the one-time initial password of `admin@local`, sign in at `http://<host>:19393/`, create a virtual network, and generate and copy a `zr-net://…` invite link.
+- **Native TLS, wildcard mobile PWA tunnel & hot updates** (wildcard mobile access requires plugin 3.1.0 and gateway 0.2.6 or later): supports single-port built-in HTTPS/WSS on `19393/tcp`, **1 wildcard HTTPS certificate enabling scan-to-open phone PWA across every joined peer** (auto-locking base domain from built-in cert + standalone Device Detail `Mobile access` card for custom subdomains & `?grant=` QR links), container hot-updates with 15s automatic rollback, five-state member admission (`pending` / `authorized` / `paused` / `mismatch` / `revoked`), dual-UDP STUN coordination (`19393/udp` + `19394/udp`), and gateway-pushed direct RTT caps (`peerDirectMaxRttMs`). See [`gateway-server/README.md`](gateway-server/README.md).
 
 #### 3. Join from DSH UI or Headless CLI
 
@@ -226,8 +228,8 @@ In **Plugins → `dsh-zen-remote` → Start Setup Wizard → Step 1**, select **
    - **Self-Hosted Gateway Account**: enter the gateway URL, email, and password (used strictly in memory to list permitted networks — never saved to disk), pick a network, and click **Sign In &amp; Join**.
    - **Manual Approval**: if required by the network, the wizard waits in *"pending approval"* and activates automatically once an admin approves the device.
 2. **Step 3 — Verify &amp; Auto-Mount**: once all three lights (**Local identity ready**, **Network admission**, **Peer discovery &amp; session sync**) turn green, online peers' remote-enabled sessions mount automatically into your sidebar under `"Device Name · Workspace Name"` — and sessions you share appear in theirs.
-3. **Day-to-Day Peer &amp; Dual-PWA Controls**:
-   - The overview card shows **Network &amp; Peer Interop** (`Mounted X / M remote devices`, live `LAN Direct` vs `Gateway Relay` counts) alongside your **Phone / Browser Access (PWA)** section and **Advanced Options** (including **Plugin Bridge** and permission toggles).
+3. **Day-to-Day Peer &amp; Mobile PWA Controls**:
+   - The overview card shows **Network &amp; Peer Interop** (`Mounted X / M remote devices`, live `LAN Direct` vs `Gateway Relay` counts) alongside your gateway-backed **Phone / Browser Access (PWA)** panel (or synced setup link if your self-hosted gateway still needs a wildcard cert) and **Advanced Options** (including **Plugin Bridge** and permission toggles), without cluttering the UI with standalone Host listener/pairing forms.
    - Click **Manage Network Devices** to inspect each peer's path (**LAN Direct**, **P2P Direct**, **Gateway Relay**, **Offline**, **Identity Anomaly**) and RTT (`ms`), toggle **Mount Sessions / Ignore** per peer, trigger a **Re-probe**, or explicitly **Trust New Identity** after a local TOFU `mismatch` block.
 
 | Step 1: Choose Peer Node | Step 2: Paste `zr-net://` Invite | Step 3: Connected &amp; Edge Selection |
@@ -311,18 +313,20 @@ Every remote RPC/stream/HTTP route is guarded by a strict **per-method allowlist
 
 | Surface | Supported Official DSH Interfaces | Isolation &amp; Notes |
 | --- | --- | --- |
-| **Sessions, Queue &amp; Subagents** | `session/follow`, `page`, `projections`, `list`, `control`, `search`, `create`, `fork`, `rename`, `selectModel`, `modelCatalog`, `prompt`, `cancel`, `updateQueue`, `attachment`, `sessionFeedback/record`, remote read/unread sync; `/side` sidechat &amp; `sidechat/fork`; `subagents/prompt`, `selectModelByUser`, image upload, `interruptByUser` / `interruptByParent`; `$zr/events` (approval &amp; question forwarding); `workspace/follow`, `pinSession`, `unpinSession`, `archiveSession`, `unarchiveSession`, `insertSessionBefore` | Global streams/lists (`list`, `search`, `follow`, `control`, `@` candidates) are row-filtered by the share table; `dsh-session:` references in prompts, queue edits, and slash commands are validated server-side; `modelCatalog` isolates per-server groups and clears host `failures`; in-memory warm cache and negotiated gzip accelerate session reopening |
+| **Sessions, Queue &amp; Subagents** | `session/follow`, `page`, `projections`, `list`, `control`, `search`, `create`, `fork`, `rename`, `selectModel`, `modelCatalog`, `prompt`, `cancel`, `updateQueue`, `attachment`, `sessionFeedback/record`, remote read/unread sync; `/side` sidechat &amp; `sidechat/fork\|archiveUnused`; `subagents/prompt`, `selectModelByUser`, image upload, `interruptByUser` / `interruptByParent`; `$zr/events` (approval &amp; question forwarding); `workspace/follow`, `pinSession`, `unpinSession`, `archiveSession`, `unarchiveSession`, `insertSessionBefore` | Global streams/lists (`list`, `search`, `follow`, `control`, `@` candidates) are row-filtered by the share table; `dsh-session:` references in prompts, queue edits, and slash commands are validated server-side; `modelCatalog` isolates per-server groups and clears host `failures`; in-memory warm cache and negotiated gzip accelerate session reopening |
 | **Workspace Files, Diffs &amp; Previews** | `workspaceFiles/list`, `changes`, `read`, `readBytes`, `stat`, `search`; `officeKit/render` &amp; `officeToPdf/render` (server-side LibreOffice PDF preview); HTTP `/api/changes.summary`, `/api/changes.diff`, `/api/session/uploadFileBinary`, `/api/file` (inline Markdown images/media) | Host-local OS actions (`/api/session.export`, `/api/changes.open`, `/api/present.open`, `/api/present.host`) are intentionally disabled/hidden in remote sessions |
-| **Server Terminal** | `terminal/attach` (0.2.2+ full-duplex PTY), `watch`, `environment`, `shells`, `create`, `write`, `resize`, `rename`, `close`, `follow`, `list`, `retain` | Runs on the serving machine as its OS user; closing remote access on a session terminates its remote terminal streams immediately |
+| **Server Terminal** | `terminal/attach` (0.2.2+ full-duplex PTY), `watch`, `environment`, `shells`, `create`, `write`, `resize`, `rename`, `close`, `follow`, `list`, `retain`, `handBack` | Runs on the serving machine as its OS user; closing remote access on a session terminates its remote terminal streams immediately |
 | **Forge Panel (Git / PR / Worktree)** *(DSH 0.2.2+)* | All 31+ session-scoped `forgePanel/*` endpoints (`follow`, `branches`, `diffBases`, `localCommits`, `localDiff`, `localText`, `localWrite`, `setAutoMerge`, `changeRequest*`, `*Worktree`, `review*`, `merge`, …) + global `forgePanel/changeRequestStates` stream | PR badge stream is filtered per workspace/session; older DSH hosts degrade gracefully without breaking core chat |
-| **Goals, Commands, Presets &amp; Interactive Tools** | `goals/get\|create\|edit\|complete\|pause\|resume\|clear`; `commands/list\|execute`; `agentPresets/list\|read\|select`; `sessionReferenceResolver/candidates`; `userQuestions/answer\|attachWait`; `actionCards/act`; `toolResults/watch`; `agentTeams/setEnabled`; `pluginRecommendations/describe`; `job/list\|follow\|kill`; `skills/list`; `messageFeedback/*`; `schedule/list`; `environmentOption/*` *(remote execution environments, DSH `0.2.3-alpha.4+`, gated by `allowRemoteEnvironments`)* | When at least one session is shared, `agentPresets` exposes the serving machine's preset roster/YAML; when zero sessions are shared, `agentPresets/list` returns empty and `read` refuses. `allowRemoteEnvironments` defaults to OFF and is toggled in **Advanced Options** so paired desktops can view/switch the host's configured SSH/remote execution environments |
+| **Goals, Commands, Presets &amp; Interactive Tools** | `goals/get\|create\|edit\|complete\|pause\|resume\|clear`; `commands/list\|execute`; `agentPresets/list\|read\|select\|composed`; `sessionReferenceResolver/candidates`; `userQuestions/answer\|attachWait`; `actionCards/act`; `toolResults/watch`; `agentTeams/setEnabled`; `pluginRecommendations/describe`; `job/list\|follow\|kill`; `skills/list`; `messageFeedback/*`; `schedule/list`; `execHostOption/*` (formerly `environmentOption/*`) *(remote execution environments, DSH `0.2.3-alpha.4+`, gated by `allowRemoteEnvironments`)* | When at least one session is shared, `agentPresets` exposes the serving machine's preset roster/YAML; when zero sessions are shared, `agentPresets/list` returns empty and `read` refuses. `allowRemoteEnvironments` defaults to OFF and is toggled in **Advanced Options** so paired desktops can view/switch the host's configured SSH/remote execution environments |
+
+DSH `0.3.0-rc.1` removed experimental message rewind. Only older hosts with the `rewind` service can perform a rewind. Existing rewound sessions remain accessible.
 
 ### `dsh-better-sidebar` Compatibility
 
 `dsh-zen-remote` ships a dedicated built-in adapter (`src/adapters/dsh-better-sidebar/`) for **`dsh-better-sidebar`** (including `0.33.x` and `0.34.x` builds) with wire-surface digest matching, so compatible releases bridge automatically without requiring `dsh-zen-remote` updates on every minor patch:
 
-- **Bridged surfaces**: `/sidebar/api/*` (file browser, editor, Git graph/history, tasks, sidechat), `selection.translate`, `/sidebar/file`, `/sidebar/sidechat-image`, `/sidebar/archive`, `/sidebar/upload`, `/sidebar/write`, `/sidebar/html` preview, plus all three WebSocket feeds (`/sidebar/ws/agent-opens`, `/sidebar/ws/fs-watch`, and frame-rewritten `/sidebar/ws/sidechat`).
-- **Safety boundaries**: classified as whole-machine data (requires explicit per-plugin owner consent under **Advanced Options → Plugin Bridge**, default **OFF**); strips client-supplied `cwd` server-side so paths always resolve from the verified session; blocks `open.external` and workspace-scoped `clues.*` routes in remote sessions; keeps `/sidebar/bundle` local.
+- **Bridged surfaces**: `/sidebar/api/*` (file browser, editor, Git graph/history, tasks, sidechat), `selection.translate`, `/sidebar/file`, `/sidebar/sidechat-image`, `/sidebar/archive`, `/sidebar/upload`, `/sidebar/write`, `/sidebar/html` preview, plus version-specific WebSocket feeds (`/sidebar/ws/agent-opens`, `/sidebar/ws/fs-watch`, and frame-rewritten `/sidebar/ws/sidechat`). Starting with `0.34.0-alpha.4`, side chats use DSH directly and the plugin’s own side-chat routes are no longer forwarded.
+- **Safety boundaries**: classified as whole-machine data (this adapter defaults to **ON**, including file writes and Git operations. Share only with trusted devices. Explicit choices in **Advanced Options → Plugin Bridge** take precedence); strips client-supplied `cwd` server-side so paths always resolve from the verified session; blocks `open.external` and workspace-scoped `clues.*` routes in remote sessions; keeps `/sidebar/bundle` local.
 - **Unbridged fallback**: if `dsh-better-sidebar` is on an unsupported version or consent is disabled, its host-file panels return fail-closed `503` rather than silently reading your local machine's disk.
 
 ---
@@ -347,7 +351,7 @@ Third-party DSH plugins whose session panels query their own backend routes on D
 2. **Handshake Digest Verification**: at connect time, both machines exchange `{ plugin, version, digest16 }` (a 16-hex SHA-256 of the normalized declaration). Both ends must match on plugin name, exact version, and declaration digest.
 3. **Session vs. Whole-Machine Scope**:
    - `scope: 'session'` — authorized automatically per request against the share table.
-   - `scope: 'server'` — requires explicit host-owner consent in **Settings → Plugin Bridge** (default **OFF**).
+   - `scope: 'server'` — the host owner manages machine-wide access per plugin in **Settings → Plugin Bridge**. Only `dsh-better-sidebar` defaults to **ON**. All others default to **OFF**.
 4. **Fail-Closed Guarantee**: any failure (`not-on-server`, `version-mismatch`, `declaration-mismatch`, `consent-off`, `route-denied`, `bad-query`, `offline`, etc.) returns a uniform `503` (`x-zen-remote: unbridged`) — remote panels **never** fall back to local machine data.
 
 See the full specification in [Plugin Bridge Guide](docs/plugin-bridge.md).
@@ -356,10 +360,10 @@ See the full specification in [Plugin Bridge Guide](docs/plugin-bridge.md).
 
 ## 5. Mobile PWA &amp; Lock-Screen Push
 
-Both `peer` and `host` roles run the built-in mobile web experience and Web Push engine:
+Both `peer` (gateway-backed) and `host` (standalone local `:3088`) provide the full mobile web experience and Web Push engine cleanly for their own topology:
 
-- **Mobile App Shell &amp; Instant Cached Reopen**: two-level page stack (session list home + session page with edge swipe-back and Android back-gesture support, inline boot skeleton, offline app-shell/icon/content-hashed asset caching, and preloaded SWR session catalog). **After a single cached load, subsequent opens render near-instantly** while live state syncs in the background. Includes auto-discovered plugin home chips, remembered workspace filter, compact mobile composer with bottom sheets and camera/file attachment uploads, and a session info card (6-tile stats with `tok/s` output speed, log export, rename, fork, archive, one-tap full-conversation PNG share image, and remote access switch). Opening the gateway home page in a mobile phone browser automatically shows an install-to-home-screen PWA prompt on the first screen (hidden when already opened as a standalone PWA or on desktop).
-- **Scan-to-Open Hosted PWA (Official Gateway)**: generate a one-time QR code or pre-authorized link from DSH to open the PWA on your phone with zero public IPs, port forwarding, or reverse proxies. Uses peer-to-peer direct connections first with automatic encrypted relay fallback, transfers your login automatically for long-term persistence when you open the iOS home-screen PWA within 7 days of adding it, and supports optional manual device approval.
+- **Mobile App Shell &amp; Instant Cached Reopen**: two-level page stack (session list home + session page with edge swipe-back and Android back-gesture support, a unified launch screen, offline app-shell/icon/content-hashed asset caching, and preloaded SWR session catalog). The home page can show cached conversations while the app refreshes them in the background. Includes auto-discovered plugin home chips, remembered workspace filter, compact mobile composer with bottom sheets and camera/file attachment uploads, and a session info card (6-tile stats with `tok/s` output speed, log export, rename, fork, archive, one-tap full-conversation PNG share image, and remote access switch). Opening the gateway home page in a mobile phone browser automatically shows an install-to-home-screen PWA prompt on the first screen (hidden when already opened as a standalone PWA or on desktop).
+- **Scan-to-Open PWA via Gateway (`peer`, Official or Self-Hosted Wildcard Gateway)**: generate a one-time QR code or pre-authorized `?grant=` link from DSH or the gateway console's **Device Detail → Mobile access** card to open the PWA on your phone with zero per-machine public IPs, port forwarding, or per-desktop reverse proxies. Uses peer-to-peer direct connections first with encrypted relay fallback when direct access is unavailable or DSH itself listens over HTTPS, transfers your login automatically for long-term persistence when you open the iOS home-screen PWA within 7 days of adding it, and lets you toggle auto-approve vs desktop manual confirmation. If you want zero dependency on any external gateway for one computer, switch to standalone `host` mode.
 - **Lock-Screen Web Push** *(end-to-end encrypted `aes128gcm`; toggle `pushEnabled` globally, pause/resume notifications per paired device in settings, or enable `pushSessionName` to prepend `Session: <name>`)*:
   1. **System-triggered (always active when `pushEnabled` is on, never suppressed by debounce)**:
      - **Tool waiting for approval**: pushes *"DSH needs your approval"* after `DSH_PUSH_APPROVAL_GRACE_MS` (default `5s` so fast auto-approvers handle it without buzzing your phone).
@@ -379,7 +383,7 @@ Each field resolves in order: **environment variable &gt; plugin row settings &g
 
 | Field | Default | What it does |
 | --- | --- | --- |
-| `role` | `host` | `peer` joins an official or self-hosted virtual network while keeping serving halves (gateway, push, sharing) mounted; `host` runs gateway + push + sharing; `client` connects to paired hosts only |
+| `role` | `host` | `peer` joins an official or self-hosted virtual network (cross-machine mesh + gateway-backed mobile PWA &amp; push); `host` runs standalone local gateway (`:3088`) + push + direct pairing; `client` connects to paired hosts only |
 | `serverName` | computer name | **Device name** (≤ 40 chars): sidebar group title on a serving machine, registered name on a client (renaming on a client broadcasts one-way to paired servers) |
 | `port` | `3088` | Gateway port; retries upward (up to `+20`) if occupied |
 | `host` | `127.0.0.1` | Gateway bind address (`127.0.0.1` for local proxy/tunnel, `0.0.0.0` for LAN/Tailscale direct) |
@@ -400,15 +404,16 @@ Each field resolves in order: **environment variable &gt; plugin row settings &g
 | `logLevel` | `info` | Logging threshold (`info` / `debug` / `warn`, live read; env `LAN_GATE_LOG_LEVEL` outranks) |
 | `autoShareNewSessions` | off | Automatically enable remote access on newly created sessions |
 | `hideInactiveRemoteWorkspaces` | on | Hide remote workspace groups with no active shared sessions from the sidebar and mobile filter drawer (all workspaces remain available when creating a new session) |
-| `hostedAutoApproveSameAccount` | off | Auto-approve official-gateway mobile sign-ins authenticated by the same account without waiting for a desktop confirmation click |
-| `allowRemoteEnvironments` | off | Allow paired desktops to inspect and switch this host's configured remote execution environments (requires DSH `0.2.3-alpha.4+`) |
+| `hostedAutoApproveSameAccount` | on | Auto-approve gateway QR / `?grant=` mobile sign-ins in `peer` mode without waiting for a desktop approval click |
+| `allowRemoteEnvironments` | off | Allow paired desktops to inspect and switch this host’s remote execution environments. The switch appears only when DSH `0.2.3-alpha.4+` has the execution host service enabled. Hiding it preserves the saved setting. |
+| `telemetryEnabled` | on | Anonymous diagnostics. Set `ZR_TELEMETRY=0` or `DO_NOT_TRACK=1` to disable reporting before startup. |
 | `pluginBridgeConsent` | `{}` | Whole-machine data consent map (`pluginName -> boolean`) for the Plugin Bridge |
 | `serverUrl` / `deviceToken` | empty | Legacy single-server client fields, auto-migrated into `~/.dsh/zen-remote-state.json` on first start |
 | `turnFoldDesktop` | off | Enable turn-process folding on desktop widths as well as mobile |
 | `keyboardLiftRatio` / `keyboardLiftMaxPx` / `keyboardSafetyPadPx` | `0.42` / `400` / `15` | Soft-keyboard lift calibration fallback |
 | `maxUploadBytes` | `20 MB` | Mobile attachment upload cap |
 
-Legacy environment variables (outrank row settings): `LAN_GATE_PORT`, `LAN_GATE_HOST`, `LAN_GATE_TARGET_PORT`, `LAN_GATE_RATE_LIMIT`, `LAN_GATE_TRUSTED_PROXIES`, `LAN_GATE_VAPID_SUBJECT`, `LAN_GATE_LANG`, `LAN_GATE_LOG_LEVEL`, `LAN_GATE_MAX_SERVERS`, `DSH_PUSH_ENABLED`, `DSH_PUSH_SESSION_NAME`, `DSH_PUSH_TURN_END`, `DSH_PUSH_EVENTS`, `DSH_PUSH_DEBOUNCE_MS`, `DSH_PUSH_SUMMARY`, `DSH_PUSH_TOOL`, `DSH_PUSH_LANG`, `DSH_PUSH_APPROVAL_GRACE_MS`.
+Legacy environment variables (outrank row settings): `LAN_GATE_PORT`, `LAN_GATE_HOST`, `LAN_GATE_TARGET_PORT`, `LAN_GATE_RATE_LIMIT`, `LAN_GATE_TRUSTED_PROXIES`, `LAN_GATE_VAPID_SUBJECT`, `LAN_GATE_LANG`, `LAN_GATE_LOG_LEVEL`, `LAN_GATE_MAX_SERVERS`, `DSH_PUSH_ENABLED`, `DSH_PUSH_SESSION_NAME`, `DSH_PUSH_TURN_END`, `DSH_PUSH_EVENTS`, `DSH_PUSH_DEBOUNCE_MS`, `DSH_PUSH_SUMMARY`, `DSH_PUSH_TOOL`, `DSH_PUSH_LANG`, `DSH_PUSH_APPROVAL_GRACE_MS`, plus telemetry hard-disable controls `ZR_TELEMETRY`, `DO_NOT_TRACK`.
 
 </details>
 
@@ -426,7 +431,8 @@ In depth: [Public Access &amp; Relay Protocol](docs/remote-access.en.md) · [Int
 <summary>Expand state files &amp; known limitations</summary>
 
 **Data &amp; state files**
-- The plugin reports nothing to any third party. Pairing state lives in `~/.dsh/lan-gate-state.json`; the unified state file `~/.dsh/zen-remote-state.json` (`0600`) stores local `serverId`, `sessions` share table, `servers` list, and peer state (`peerIdentity`, `peerNetwork`, `pinnedPeers`); managed Cloudflare tokens live in `0600` files under `~/.dsh/zen-remote-ingress/`.
+- Pairing state lives in `~/.dsh/lan-gate-state.json`; the unified state file `~/.dsh/zen-remote-state.json` (`0600`) stores local `serverId`, `sessions` share table, `servers` list, peer state (`peerIdentity`, `peerNetwork`, `pinnedPeers`), and diagnostic preferences and salt (`telemetryOptOut`, `telemetryPrompted`, `telemetrySalt`); managed Cloudflare tokens live in `0600` files under `~/.dsh/zen-remote-ingress/`.
+- **Anonymous diagnostics** are on by default. The plugin can report directly to the official service from startup, even in standalone mode or with a self-hosted gateway. Reports include a monthly rotating ID, versions, platform, role, connection type, feature flags, resource count ranges, daily action counts, setup steps and error codes. They exclude session text, paths, domains and account details. See the [Privacy Policy](https://zen-remote.com/en/legal/privacy). Inspect the last 20 attempts, including failures, in Settings or with `dsh-zen-remote telemetry preview`. Turn reporting off in Settings or with `dsh-zen-remote telemetry off`. Set `ZR_TELEMETRY=0` or `DO_NOT_TRACK=1` before first launch to opt out.
 
 **Known limitations**
 - With multiple DSH windows open simultaneously on a client, active-session detection may occasionally dismiss a closed session early.

@@ -162,6 +162,27 @@ export class RelayUsageMeter {
     return true;
   }
 
+  /** Invoke `cb(ready)` once an in-flight lease request for `networkId` settles, returning false if none is active. */
+  onLeaseSettled(networkId: string, isData: boolean, cb: (ready: boolean) => void): boolean {
+    const key = slot(networkId, isData);
+    const loading = this.#loading.get(key);
+    if (this.#stop || loading === undefined) return false;
+    let settled = false;
+    const finish = (ready: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cb(ready);
+    };
+    const timer = setTimeout(() => finish(false), DEFER_TIMEOUT_MS);
+    timer.unref();
+    void loading.then(
+      () => finish(!this.#stop && this.#leases.has(key)),
+      () => finish(false),
+    );
+    return true;
+  }
+
   prepareNetwork(networkId: string, includeData = true): void {
     if (!this.#leases.has(slot(networkId, false))) this.#request(networkId, false);
     if (includeData && !this.#leases.has(slot(networkId, true))) this.#request(networkId, true);

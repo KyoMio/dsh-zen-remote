@@ -320,7 +320,7 @@ const PUSH_TOOL_SESSION_WINDOW_MS = 60_000
 const PUSH_TOOL_GLOBAL_WINDOW_MS = 60 * 60_000
 const PUSH_TOOL_GLOBAL_MAX = 20
 
-function registerPushTool(ctx, gate, pushToolEnabled, gatewayPort) {
+function registerPushTool(ctx, gate, pushToolEnabled, gatewayPort, onPushTelemetry) {
   if (!pushToolEnabled) {
     console.log('[dsh-zen-remote-push] push_notify disabled (DSH_PUSH_TOOL=0 / pushTool:false)')
     return
@@ -331,7 +331,7 @@ function registerPushTool(ctx, gate, pushToolEnabled, gatewayPort) {
   // registered. inject() defers the callback until the service exists (the
   // same pattern vision-toolkit uses for webServer) and still degrades
   // gracefully: hosts without a tools service simply never fire it.
-  ctx.inject(['tools'], (toolsCtx) => registerPushToolWith(toolsCtx, toolsCtx.tools, gate, gatewayPort))
+  ctx.inject(['tools'], (toolsCtx) => registerPushToolWith(toolsCtx, toolsCtx.tools, gate, gatewayPort, onPushTelemetry))
 
   ctx.inject(['systemPrompt'], (promptCtx) => {
     if (!promptCtx.systemPrompt) return
@@ -344,7 +344,7 @@ function registerPushTool(ctx, gate, pushToolEnabled, gatewayPort) {
   })
 }
 
-function registerPushToolWith(ctx, tools, gate, gatewayPort) {
+function registerPushToolWith(ctx, tools, gate, gatewayPort, onPushTelemetry) {
   if (!tools) {
     console.log('[dsh-zen-remote-push] "tools" service not present — push_notify not registered')
     return
@@ -411,8 +411,15 @@ function registerPushToolWith(ctx, tools, gate, gatewayPort) {
       gate.arm(now)
       try {
         const result = await sendPush(args.title, args.body, gatewayPort)
-        return { delivered: (result && typeof result.sent === 'number') ? result.sent : 0 }
+        const delivered = (result && typeof result.sent === 'number') ? result.sent : 0
+        if (onPushTelemetry) {
+          try { onPushTelemetry({ ok: true, sent: delivered }) } catch {}
+        }
+        return { delivered }
       } catch (e) {
+        if (onPushTelemetry) {
+          try { onPushTelemetry({ ok: false }) } catch {}
+        }
         console.warn(`[dsh-zen-remote-push] push_notify send failed: ${String(e && e.message || e)}`)
         return { delivered: 0 }
       }
@@ -422,6 +429,7 @@ function registerPushToolWith(ctx, tools, gate, gatewayPort) {
 }
 
 export function apply(ctx, config) {
+  const onPushTelemetry = typeof config?.onPushTelemetry === 'function' ? config.onPushTelemetry : undefined
   const values = resolveConfig(config ?? {}, readFileConfig(), process.env).values
   const pushEnabled = values.pushEnabled !== false
   if (!pushEnabled) {
@@ -479,7 +487,20 @@ export function apply(ctx, config) {
   }
   const fire = (input) => {
     const decision = gate.decide(input)
-    if (decision.shouldNotify) sendPush(decision.title, decision.body, gatewayPort).catch(() => {})
+    if (decision.shouldNotify) {
+      sendPush(decision.title, decision.body, gatewayPort).then(
+        (result) => {
+          if (onPushTelemetry) {
+            try { onPushTelemetry({ ok: true, sent: (result && typeof result.sent === 'number') ? result.sent : 0 }) } catch {}
+          }
+        },
+        () => {
+          if (onPushTelemetry) {
+            try { onPushTelemetry({ ok: false }) } catch {}
+          }
+        },
+      )
+    }
     return decision
   }
 
@@ -553,5 +574,5 @@ export function apply(ctx, config) {
 
   console.log(`[dsh-zen-remote-push] approval/question notifications on (approval grace ${graceMs}ms); turn-end (${events.join(', ')}) ${cfg.turnEndEnabled ? 'on' : 'off — set DSH_PUSH_TURN_END=1 to enable'}`)
 
-  registerPushTool(ctx, gate, values.pushTool !== false, gatewayPort)
+  registerPushTool(ctx, gate, values.pushTool !== false, gatewayPort, onPushTelemetry)
 }

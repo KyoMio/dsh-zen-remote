@@ -249,6 +249,41 @@ test('password login issues one-time owner permits bound to the device and netwo
   assert.equal((await api(base, 'GET', '/api/v1/networks', { cookie })).json.data.find((row) => row.id === network.id).inviteUses, 0);
 });
 
+test('owner pairing permit overrides a rejected (revoked) member even without an active invite', async (t) => {
+  const gateway = await startTestGateway();
+  t.after(() => gateway.close());
+  const base = `http://127.0.0.1:${gateway.port}`;
+  const cookie = await login(base, ADMIN_EMAIL, ADMIN_PASSWORD);
+  const network = (await api(base, 'POST', '/api/v1/networks', { cookie, body: { name: 'Revoked owner permit', admissionMode: 'both' } })).json.data;
+  assert.equal(network.joinKey, null);
+  const node = identity();
+
+  // First connect without key or permit -> pending, then reject in console -> status becomes revoked
+  const firstWs = await wsOpen(base);
+  t.after(() => firstWs.terminate());
+  await authNode(firstWs, node, { networkId: network.id, name: 'revoked-dev' });
+  assert.equal((await wsJson(firstWs)).status, 'pending');
+  firstWs.close();
+  await wsClosed(firstWs);
+  const rejectRes = await api(base, 'POST', `/api/v1/networks/${network.id}/members/${node.nodeId}/reject`, { cookie, body: {} });
+  assert.equal(rejectRes.status, 200);
+  assert.equal(rejectRes.json.data.member.status, 'revoked');
+
+  // Owner authenticates via permit -> overrides revoked status and authorizes as owner
+  const proof = await api(base, 'POST', '/api/v1/auth/login', {
+    body: { email: ADMIN_EMAIL, password: ADMIN_PASSWORD, devicePublicKeyHex: node.publicKeyHex },
+  });
+  assert.equal(proof.status, 200);
+  const permit = proof.json.data.ownerPermits[network.id];
+  const permitWs = await wsOpen(base);
+  t.after(() => permitWs.terminate());
+  await authNode(permitWs, node, { networkId: network.id, joinPermit: permit, name: 'revoked-dev' });
+  const welcome = await wsJson(permitWs);
+  assert.equal(welcome.type, 'welcome');
+  assert.equal(welcome.status, 'authorized');
+  assert.equal((await gateway.store.listMembers(network.id)).find(({ nodeId }) => nodeId === node.nodeId)?.deviceRole, 'owner');
+});
+
 test('unused password owner permits expire', () => {
   let now = 1000;
   const permits = new OwnerPermits(() => now);
@@ -438,7 +473,14 @@ describe('完整实例：API + WS + UDP 同进程协同', () => {
         cookie,
       });
       assert.equal(created.status, 200, JSON.stringify(created.json));
-      const net = created.json.data;
+      assert.equal(created.json.data.joinKey, null);
+      assert.equal(created.json.data.joinUri, null);
+      const rotated = await api(gw.base, 'POST', `/api/v1/networks/${created.json.data.id}/rotate-key`, {
+        body: {},
+        cookie,
+      });
+      assert.equal(rotated.status, 200, JSON.stringify(rotated.json));
+      const net = rotated.json.data;
       assert.match(net.id, /^[0-9a-f]{16}$/);
       assert.ok(net.joinKey.length >= 32);
       assert.match(net.joinUri, /^zr-net:\/\//);
@@ -456,7 +498,7 @@ describe('完整实例：API + WS + UDP 同进程协同', () => {
     const gw = await startTestGateway();
     try {
       const cookie = await login(gw.base, ADMIN_EMAIL, ADMIN_PASSWORD);
-      const created = await api(gw.base, 'POST', '/api/v1/networks', { body: { name: 'net-ws', admissionMode: 'key' }, cookie });
+      const created = await api(gw.base, 'POST', '/api/v1/networks', { body: { name: 'net-ws', admissionMode: 'key', inviteMaxUses: 10 }, cookie });
       const net = created.json.data;
 
       const node = identity();
@@ -505,7 +547,7 @@ describe('完整实例：API + WS + UDP 同进程协同', () => {
       assert.notEqual(gw.udpPorts.primaryPort, 0);
 
       const cookie = await login(gw.base, ADMIN_EMAIL, ADMIN_PASSWORD);
-      const created = await api(gw.base, 'POST', '/api/v1/networks', { body: { name: 'net-udp', admissionMode: 'key' }, cookie });
+      const created = await api(gw.base, 'POST', '/api/v1/networks', { body: { name: 'net-udp', admissionMode: 'key', inviteMaxUses: 10 }, cookie });
       const net = created.json.data;
 
       const node = identity();
@@ -581,7 +623,7 @@ describe('welcome 公布真实 UDP STUN 端口', () => {
       );
 
       const cookie = await login(gw.base, ADMIN_EMAIL, ADMIN_PASSWORD);
-      const created = await api(gw.base, 'POST', '/api/v1/networks', { body: { name: 'net-stun-default', admissionMode: 'key' }, cookie });
+      const created = await api(gw.base, 'POST', '/api/v1/networks', { body: { name: 'net-stun-default', admissionMode: 'key', inviteMaxUses: 10 }, cookie });
       const net = created.json.data;
 
       const node = identity();
@@ -612,7 +654,7 @@ describe('welcome 公布真实 UDP STUN 端口', () => {
       assert.equal(gw.udpPorts.altPort, altPort);
 
       const cookie = await login(gw.base, ADMIN_EMAIL, ADMIN_PASSWORD);
-      const created = await api(gw.base, 'POST', '/api/v1/networks', { body: { name: 'net-stun-alt', admissionMode: 'key' }, cookie });
+      const created = await api(gw.base, 'POST', '/api/v1/networks', { body: { name: 'net-stun-alt', admissionMode: 'key', inviteMaxUses: 10 }, cookie });
       const net = created.json.data;
 
       const node = identity();
@@ -696,7 +738,7 @@ describe('UDP 启动窗口：回调安全与端口就绪时序', () => {
       );
 
       const cookie = await login(base, ADMIN_EMAIL, ADMIN_PASSWORD);
-      const created = await api(base, 'POST', '/api/v1/networks', { body: { name: 'net-fix1', admissionMode: 'key' }, cookie });
+      const created = await api(base, 'POST', '/api/v1/networks', { body: { name: 'net-fix1', admissionMode: 'key', inviteMaxUses: 10 }, cookie });
       const net = created.json.data;
       const node = identity();
       ws = await wsOpen(base);
@@ -776,7 +818,7 @@ describe('PC-19 第二片：停止接收后补末批与有界退出', () => {
   async function driveRelayTraffic(gw) {
     const cookie = await login(gw.base, ADMIN_EMAIL, ADMIN_PASSWORD);
     const created = await api(gw.base, 'POST', '/api/v1/networks', {
-      body: { name: 'pc19-shutdown-net', admissionMode: 'key' },
+      body: { name: 'pc19-shutdown-net', admissionMode: 'key', inviteMaxUses: 10 },
       cookie,
     });
     assert.equal(created.status, 200, JSON.stringify(created.json));
@@ -1193,6 +1235,9 @@ describe('PC-07 部署配置播种：resolveGatewayConfig → startGateway 生�
     sessionTtlDays: 7,
     autoUpdateEnabled: true,
     forceRelay: false,
+    pwaTunnelEnabled: false,
+    pwaBaseDomain: null,
+    pwaAllowUserSubdomain: true,
     advancedTuning: DEFAULT_ADVANCED_TUNING,
     defaultGroupId: 'grp_default',
     smtp: {
@@ -1458,7 +1503,7 @@ describe('GT-5：单端口原生 TLS 热切换、HTTPS/WSS 入网与重启持久
       const netRes = await httpsRequestRaw(port, 'POST', '/api/v1/networks', {
         ca: certPem,
         cookie,
-        body: { name: 'gt5-tls-net', admissionMode: 'key' },
+        body: { name: 'gt5-tls-net', admissionMode: 'key', inviteMaxUses: 10 },
       });
       assert.equal(netRes.status, 200, netRes.text);
       const net = netRes.json.data;

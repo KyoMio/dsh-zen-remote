@@ -138,10 +138,43 @@ export function restoreBusy(store: ShareStore, listAgents: () => readonly AgentS
   }
 }
 
+export interface DeferredRewindTracker {
+  acquire(sourceSessionId: string): () => void
+  has(sourceSessionId: string): boolean
+}
+
+/**
+ * Tracks relay-originated `rewind/rewind` invocations in flight by source
+ * session id so `onSessionCreated` defers auto-sharing their `origin: 'rewind'`
+ * child until post-await authorization succeeds. Ref-counted so an overlapping
+ * rejected call cannot drop an active invocation's hold.
+ */
+export function createDeferredRewindTracker(): DeferredRewindTracker {
+  const counts = new Map<string, number>()
+  return {
+    acquire(sourceSessionId: string): () => void {
+      if (sourceSessionId === '') return () => {}
+      counts.set(sourceSessionId, (counts.get(sourceSessionId) ?? 0) + 1)
+      let released = false
+      return () => {
+        if (released) return
+        released = true
+        const next = (counts.get(sourceSessionId) ?? 0) - 1
+        if (next <= 0) counts.delete(sourceSessionId)
+        else counts.set(sourceSessionId, next)
+      }
+    },
+    has(sourceSessionId: string): boolean {
+      return (counts.get(sourceSessionId) ?? 0) > 0
+    },
+  }
+}
+
 export interface OnSessionCreatedOptions {
   store: ShareStore
   autoShare: boolean
   parentOf: (id: string) => string | undefined
+  isDeferredRewindParent?: (parentSession: string) => boolean
 }
 
 export function onSessionCreated(
@@ -149,11 +182,12 @@ export function onSessionCreated(
   options: OnSessionCreatedOptions,
 ): boolean {
   if (header === null || typeof header !== 'object') return false
-  const { store, autoShare, parentOf } = options
+  const { store, autoShare, parentOf, isDeferredRewindParent } = options
   if (header.origin === 'subagent') return false
   const { id, parentSession } = header
   if (typeof id !== 'string' || id === '') return false
   if (typeof parentSession === 'string' && parentSession !== '') {
+    if (header.origin === 'rewind' && isDeferredRewindParent?.(parentSession) === true) return false
     return store.isAccessible(parentSession, parentOf) || autoShare ? store.share(id) : false
   }
   return autoShare ? store.share(id) : false

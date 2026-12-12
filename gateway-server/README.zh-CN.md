@@ -2,7 +2,7 @@
 
 > [English](README.md)
 
-`dsh-zen-remote` 插件的**独立自建网关**：一台自托管的虚拟网络中继服务 + Web 管理控制台。只在你要为自己的多台电脑（或一个团队）搭一条自建组网通道时才需要部署它；只用插件本体的手机扫码 / 桌面配对功能不需要这个服务。
+`dsh-zen-remote` 插件的**独立自建网关**：一台自托管的虚拟网络中继服务 + Web 管理控制台。只在你要为自己的多台电脑（或一个团队）搭一条自建组网通道，或免去逐台电脑配隧道直接扫码进手机 PWA 时才需要部署它；只用插件本体做单机 / 局域网桌面配对不需要这个服务。
 
 它做四件事：
 
@@ -94,6 +94,7 @@ node --experimental-sqlite dist/main.js
 | `ZR_GATEWAY_PORT` | `19393` | 主端口（1–65535）：TCP 承载 Web 控制台与 `/peer/v1/ws` WebSocket，同端口号的 UDP 承载 STUN 主口 |
 | `ZR_GATEWAY_UDP_ALT_PORT` | 主端口 + 1（即 `19394`） | 辅助 UDP 口（1–65535）：用于对端 NAT 类型探测；设 `0` 关闭（关闭后打洞成功率下降，不推荐） |
 | `ZR_GATEWAY_PUBLIC_URL` | （空） | 反向代理后的对外 URL（不带末尾斜杠，如 `https://zr.example.com`）；设置后邀请链接用这个域名拼接。不设则用本机地址 |
+| `ZR_GATEWAY_PWA_BASE_DOMAIN` | （空） | 可选的手机 PWA 泛域名基础域（如 `zr.example.com` 或 `example.com`）；空库或首次初始化该键时自动写入并启用隧道 |
 | `ZR_GATEWAY_DATA_DIR` | `./data` | 数据目录：SQLite 库与 `0600` 权限的 `master.key`。Docker 镜像里固定为 `/data` |
 | `ZR_GATEWAY_CERT_DIR` | `./certs`（Docker 内固定为 `/certs`） | TLS 证书目录：存放 `fullchain.pem` / `privkey.pem` 或其他可选证书文件，管理面板上传与宿主机续期共用 |
 | `ZR_GATEWAY_DATABASE_URL` | （空） | PostgreSQL 连接串；未设则使用内置 SQLite（WAL 模式）。小规模部署用默认 SQLite 即可 |
@@ -162,14 +163,22 @@ node --experimental-sqlite dist/main.js
 
 3. **UDP 防火墙直通**：无论是否启用原生 TLS 或外置反代，宿主机防火墙与云厂商安全组都必须放行 `19393/udp` 与 `19394/udp`，容器端口映射也要保留 UDP；TCP 反代不代替 UDP 探测转发。
 
-4. **设置对外地址**：配置域名或反代入口后，建议在控制台「网关热配置」或环境变量 `ZR_GATEWAY_PUBLIC_URL` 填入完整公网访问 URL，控制台会立即按该地址与 TLS 状态生成正确 `zr-net://` 邀请链接（如内置 TLS 为 `19393` 可填 `https://zr.example.com:19393`）。
+4. **设置对外地址**：配置域名或反代入口后，请在控制台「网关热配置」或环境变量 `ZR_GATEWAY_PUBLIC_URL` 填入完整公网 HTTPS URL，控制台与手机 PWA 设备链接始终以该配置为准（原生 TLS 留空时固定回退为证书泛域名与真实监听端口，不随来访请求头漂移）。若通过反向代理访问，或公网转发端口与网关监听端口不同，务必显式填写外部 HTTPS 地址（如 `https://zr.example.com` 或 `https://zr.example.com:24443`）。
+
+### 3. 泛域名手机 PWA 隧道（`d-<routeId>.<baseDomain>`）
+
+只需为网关配置 **1 张含泛域名的证书**（推荐同时包含 `zr.example.com` + `*.zr.example.com`，或复用已有 `*.example.com`），接入网络的每台电脑无需单独申请域名或配置本地隧道，即可通过 `/peer/v1/ws` 自动获得独立 HTTPS 手机访问入口（教程见 `https://zen-remote.com/docs/gateway`）：
+
+1. **网关内置证书（自动锁定基础域）**：将包含泛域名的证书挂载到 `/certs`（或在控制台上传），网关会自动从生效证书提取 `*.<baseDomain>` 并启用、置灰锁定「**泛域名基础域**」（如需更换请替换证书），无需手动填写，也无需再去外网验证域名解析之外的网关配置。
+2. **外置泛域名反向代理**：将泛解析（`*.zr.example.com`）与 Nginx / Caddy / OpenResty 泛域名站点（如 `server_name zr.example.com *.zr.example.com;`）转发到网关，务必透传原始 `Host`、`Upgrade`、`Connection` 与覆盖后的 `X-Real-IP`，随后在「**网关管理 → 网关设置 → 手机 PWA 泛域名隧道**」填写基础域并点击「**主动验证泛域名 HTTPS**」自检。
+3. **自定义子域名与预授权二维码**：每台在线设备默认分配 `https://d-<routeId>.<baseDomain>`（非 443 端口自动附带 `:端口`），在控制台「**设备详情 → 手机快速访问**」独立卡片内支持设置自定义子域名（如 `studio.zr.example.com`）、开关「允许同账号免确认直登」，以及直接生成 **5 分钟一次性的扫码二维码与 `?grant=` 预授权链接**。
 
 ---
 
 ## 部署之后：三步建起一张网
 
 1. **登录控制台**：浏览器打开 `http://<主机>:19393/`，用初始管理员账号登录（密码在首次启动日志里；登录后改掉）。
-2. **创建虚拟网络**：选好成员上限与准入方式（口令邀请 / 人工审批 / 两者组合），创建后生成一条 `zr-net://…` 邀请链接。
+2. **创建虚拟网络**：选好成员上限与准入方式（口令邀请 / 人工审批 / 两者组合）；创建后默认不自动生成邀请链接，需要邀请新设备时在网络概览里点击「生成邀请链接」按需生成一条 `zr-net://…` 邀请链接（纯人工审批网络始终提供无口令入网链接）。
 3. **把邀请链接发给成员**：每台电脑在 `dsh-zen-remote` 插件的配置向导里选「节点端」并粘贴这条链接即可入网；开启人工审批的网络，新设备会出现在控制台的待审批列表里，点批准后自动上线。
 
 插件侧的入网步骤与数据如何加密传输，见主仓库 [../README.zh-CN.md](../README.zh-CN.md) 的「场景 C」与 [../docs/remote-access.md](../docs/remote-access.md) 的「节点端（peer）与虚拟网络组网」。
@@ -178,7 +187,7 @@ node --experimental-sqlite dist/main.js
 
 ## 邀请链接格式（`zr-net://`）
 
-Invite keys expire after **7 days** and authorize at most **10 devices** by default. Creation and rotation accept `inviteTtlHours` (integer `1–720`, default `168`) and `inviteMaxUses` (integer `1–1000`, default `10`). The console shows expiry and usage and can regenerate the link. Existing members can still reconnect; manual approvals do not consume uses. Existing links receive a seven-day migration grace period.
+新建网络默认不自动签发入网口令，需由用户在控制台点击「生成邀请链接」或调用 `POST /api/v1/networks/:id/rotate-key` 按需生成。默认有效期为 **30 分钟**、最多授权 **10 台设备**（支持传 `inviteTtlMinutes` `1–43200` 默认 `30` 或 `inviteTtlHours` `1–720`，以及 `inviteMaxUses` `1–1000` 默认 `10`）。到期或次数用尽后静默失效并禁用复制与分项复制，已入网设备可正常重连，人工审批不消耗次数，网络属主用账号密码登录后可凭一次性许可重新入网，无需有效邀请链接。人工审批网络仍需批准。从旧版本升级时，既有链接会保留 7 天迁移宽限期。
 
 控制台为每个网络生成的邀请链接统一只有 `zr-net://` 一种格式：
 
@@ -186,7 +195,7 @@ Invite keys expire after **7 days** and authorize at most **10 devices** by defa
 zr-net://<主机>[:<端口>]/<网络ID>[?tls=0|1][#<入网口令>]
 ```
 
-- `<网络ID>` 固定 16 位小写十六进制。每个网络（含仅人工审批的）创建时都会生成一个入网口令，控制台复制的完整链接始终带 `#<入网口令>` 后缀。在口令邀请 / 两者组合的准入方式下，`#<入网口令>` 是首次入网的免审凭证；在仅人工审批方式下口令不参与准入判定，手工删去 `#...` 也能正常提交入网申请（控制台的分项复制区会提示「手动审批模式无需入网口令」）。
+- `<网络ID>` 固定 16 位小写十六进制。口令邀请 / 两者组合的准入方式在按需生成有效邀请链接后，控制台复制的完整链接会带 `#<入网口令>` 后缀，作为首次入网的免审凭证；在仅人工审批方式下口令不参与准入判定，链接本身也不附带 `#<入网口令>`（控制台的分项复制区会提示「手动审批模式无需入网口令」）。
 - **省略端口时按 19393 处理**。站点走标准端口反代（HTTPS 443 / HTTP 80）时，控制台生成的链接会显式带上 `:443` / `:80`，避免被节点误回落到 19393；写了其他端口则原样保留。
 - `?tls=0|1` 只在传输方式与主机默认推断**不一致**时出现：回环、私网 IPv4（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）、链路本地、IPv6 ULA、CGNAT/Tailscale（`100.64.0.0/10`）与 `.local` / `.lan` 域名默认走明文，其余公网地址默认走 TLS。因此公网裸 IP 跑明文会带 `?tls=0`（如 `zr-net://203.0.113.10:19393/<网络ID>?tls=0#<口令>`），私网 IP 挂了 TLS 反代则会带 `?tls=1`（如 `zr-net://192.168.1.10/<网络ID>?tls=1#<口令>`）。
 - 节点端仍兼容**读取**旧式 `zr-net+insecure://`（等价默认明文）与 `zr-nets://`（等价默认 TLS）前缀，但新链接一律输出 `zr-net://`；手写链接也请统一用 `zr-net://` 加 `?tls=0|1`，不要再输出这两种旧前缀。
@@ -210,7 +219,7 @@ zr-net://<主机>[:<端口>]/<网络ID>[?tls=0|1][#<入网口令>]
 - **用户管理**：新建账号（可指定用户组与组到期时间；不填密码时生成 16 位随机初始密码，仅显示一次）、重置密码（同样只显示一次，并立即清除该账号所有旧会话）、停用 / 删除账号、调整所属用户组与到期时间；
 - **用户组**：新建 / 编辑用户组与配额、切换新用户默认组；默认组和仍有账号绑定的组不可删除；
 - **网关设置**：
-  - **公网访问地址**：在线热修改对外地址，保存后立即作用于之后生成的邀请链接，无需重启网关；留空则回落到环境变量 `ZR_GATEWAY_PUBLIC_URL`，两者都没设时从请求头推断；
+  - **公网访问地址**：在线热修改对外地址，保存后立即作用于之后生成的邀请链接与手机访问地址，无需重启网关；留空则回落到环境变量 `ZR_GATEWAY_PUBLIC_URL`（对于手机 PWA 通道，反代模式必须显式填写外部 HTTPS 地址，内置 TLS 留空时固定使用证书泛域名与当前监听端口）；
   - 开放注册开关、注册必须验证邮箱开关、新用户默认组与登录态有效期（1–90 天）；
 - **TLS 与证书**：查看当前激活证书域名、颁发者、剩余有效期与 SHA-256 指纹；在线切换单端口原生 TLS 开关、下拉选用 `ZR_GATEWAY_CERT_DIR` 目录中已有文件或立即从磁盘重载，并可直接选择文件/粘贴 PEM 文本写入 `fullchain.pem` 与 `privkey.pem`；
 - **发信服务**：在线配置 SMTP 并发送测试邮件，无需重启；支持 TLS（465）/ STARTTLS（587）/ 明文三种加密方式，发信账号口令以 AES-256-GCM 加密后落库，界面不回显；
