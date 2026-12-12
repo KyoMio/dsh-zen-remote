@@ -2146,3 +2146,209 @@ test('0.3.0-alpha.1 rewind/rewind in pool mode: reconnect summary timeout after 
   assert.equal(relayA.invokes.filter((i) => i.namespace === 'session' && i.method === 'list').length, aCallsBeforeDrain + 2)
   assert.ok(added.some((f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VA('child-a-reconn-timeout')))
 })
+
+test('0.3.0-alpha.1 rewind/rewind in pool mode: transient peer unmount before queued drain still retries reconnect summary timeout', async (t) => {
+  const clock = fakeClock()
+  const relayA = createMultiRelay(SID_A)
+  const relayB = createMultiRelay(SID_B)
+  relayA.invokeValues['session/list'] = { items: [{ sessionId: 'src-a', updatedAt: 10, running: false }], hasMore: false }
+  relayB.invokeValues['session/list'] = { items: [{ sessionId: 'src-b', updatedAt: 10, running: false }], hasMore: false }
+  relayA.invokeValues['rewind/rewind'] = { newSessionId: 'child-a-transient-unmount', sourceArchived: true }
+
+  let parkNextB = false
+  let resolveBList
+  const baseB = relayB.invoke.bind(relayB)
+  relayB.invoke = (ns, m, a, s) => {
+    if (ns === 'session' && m === 'list' && parkNextB) {
+      parkNextB = false
+      relayB.invokes.push({ namespace: ns, method: m, args: a, signal: s })
+      return new Promise((resolve) => {
+        resolveBList = resolve
+      })
+    }
+    return baseB(ns, m, a, s)
+  }
+
+  const pool = createFakePool([makeEntry(SID_A, 'NodeA', relayA), makeEntry(SID_B, 'NodeB', relayB)])
+  const evLocalGate = createGate(undefined)
+  const gateway = new FakeTypertGateway({
+    rpc: { 'session/list': { ok: true, value: { items: [], hasMore: false } } },
+  })
+  gateway.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+    gateway.streamCalls.push({ endpoint, payload, uplink, peer, signal: legSignal, control })
+    return evLocalGate.iterable
+  }
+  const { handle } = installPool(gateway, pool, { clock })
+  t.after(() => handle.uninstall())
+
+  const evAc = new AbortController()
+  const evIter = (await gateway.wireTap('$events', { args: {} }, undefined, undefined, evAc.signal, { signal: evAc.signal }))[Symbol.asyncIterator]()
+  t.after(async () => {
+    evAc.abort()
+    await evIter.return?.()
+  })
+
+  evLocalGate.push({ type: 'ready' })
+  await readUntil(evIter, (f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VB('src-b'))
+  await settle()
+
+  // Park B's session/list so A's workspace-less rewind queues in midFlightBatches with zero askAttempts
+  parkNextB = true
+  handle.nudgeSummarySync([VB('other-b-unmount')])
+  await settle()
+  assert.equal(typeof resolveBList, 'function')
+
+  const rewindRes = await gateway.rpcBridge(
+    'rewind/rewind',
+    { args: { request: { sessionId: VA('src-a'), retractedUserMessageId: 'm1' } } },
+    undefined,
+    gateway.operatorPeer(),
+  )
+  assert.equal(rewindRes.ok, true)
+  await settle()
+
+  // Transiently unmount A while its child ID is still queued behind B
+  pool.remove(`entry-${SID_A}`)
+  handle.notePoolEvent({ transientOfflineServerId: SID_A })
+  await settle()
+
+  resolveBList({
+    items: [
+      { sessionId: 'src-b', updatedAt: 10, running: false },
+      { sessionId: 'other-b-unmount', updatedAt: 20, running: false },
+    ],
+    hasMore: false,
+  })
+  await readUntil(evIter, (f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VB('other-b-unmount'))
+  await settle()
+
+  // Remount A with a fresh relay whose status sync succeeds (1st) and summary sync times out (2nd)
+  const relayA2 = createMultiRelay(SID_A)
+  relayA2.invokeValues['session/list'] = {
+    items: [
+      { sessionId: 'src-a', updatedAt: 10, running: false },
+      { sessionId: 'child-a-transient-unmount', origin: 'rewind', updatedAt: 100, running: false },
+    ],
+    hasMore: false,
+  }
+  const baseA2 = relayA2.invoke.bind(relayA2)
+  let a2ListCalls = 0
+  relayA2.invoke = (ns, m, a, s) => {
+    if (ns === 'session' && m === 'list') {
+      a2ListCalls += 1
+      if (a2ListCalls === 2) {
+        relayA2.invokes.push({ namespace: ns, method: m, args: a, signal: s })
+        return Promise.reject(new RelayError('timeout', 'timed out'))
+      }
+    }
+    return baseA2(ns, m, a, s)
+  }
+
+  pool.add(makeEntry(SID_A, 'NodeA', relayA2))
+  handle.notePoolEvent()
+  await settle()
+  await readUntil(evIter, (f) => f.event === 'api-session/status' && f.args?.[0] === VA('child-a-transient-unmount'))
+
+  assert.equal(relayA2.invokes.filter((i) => i.namespace === 'session' && i.method === 'list').length, 2)
+  assert.ok(clock.pending >= 1)
+
+  clock.advance(2_000)
+  const added = await readUntil(evIter, (f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VA('child-a-transient-unmount'))
+  assert.equal(relayA2.invokes.filter((i) => i.namespace === 'session' && i.method === 'list').length, 3)
+  assert.ok(added.some((f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VA('child-a-transient-unmount')))
+})
+
+test('summarySync in pool mode: multiple nudges before $events ready preserve all servers batches across initial timeout', async (t) => {
+  const clock = fakeClock()
+  const relayA = createMultiRelay(SID_A)
+  const relayB = createMultiRelay(SID_B)
+  relayA.invokeValues['session/list'] = {
+    items: [
+      { sessionId: 'pre-a-open', updatedAt: 10, running: false },
+      { sessionId: 'pre-a-ready', updatedAt: 20, running: false },
+    ],
+    hasMore: false,
+  }
+  relayB.invokeValues['session/list'] = {
+    items: [
+      { sessionId: 'pre-b-open', updatedAt: 10, running: false },
+      { sessionId: 'pre-b-ready', updatedAt: 20, running: false },
+    ],
+    hasMore: false,
+  }
+  let failNextSummaryA = true
+  let failNextSummaryB = true
+  const baseA = relayA.invoke.bind(relayA)
+  relayA.invoke = (ns, m, a, s) => {
+    if (ns === 'session' && m === 'list' && failNextSummaryA) {
+      failNextSummaryA = false
+      relayA.invokes.push({ namespace: ns, method: m, args: a, signal: s })
+      return Promise.reject(new RelayError('timeout', 'timed out'))
+    }
+    return baseA(ns, m, a, s)
+  }
+  const baseB = relayB.invoke.bind(relayB)
+  relayB.invoke = (ns, m, a, s) => {
+    if (ns === 'session' && m === 'list' && failNextSummaryB) {
+      failNextSummaryB = false
+      relayB.invokes.push({ namespace: ns, method: m, args: a, signal: s })
+      return Promise.reject(new RelayError('timeout', 'timed out'))
+    }
+    return baseB(ns, m, a, s)
+  }
+
+  const pool = bothPool(relayA, relayB)
+  const evLocalGate = createGate(undefined)
+  const gateway = new FakeTypertGateway({
+    rpc: { 'session/list': { ok: true, value: { items: [], hasMore: false } } },
+  })
+  gateway.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+    gateway.streamCalls.push({ endpoint, payload, uplink, peer, signal: legSignal, control })
+    return evLocalGate.iterable
+  }
+  const { handle } = installPool(gateway, pool, { clock })
+  t.after(() => handle.uninstall())
+
+  // Nudge consecutive batches before $events opens
+  handle.nudgeSummarySync([VA('pre-a-open')])
+  handle.nudgeSummarySync([VB('pre-b-open')])
+
+  const evAc = new AbortController()
+  const evIter = (await gateway.wireTap('$events', { args: {} }, undefined, undefined, evAc.signal, { signal: evAc.signal }))[Symbol.asyncIterator]()
+  t.after(async () => {
+    evAc.abort()
+    await evIter.return?.()
+  })
+  const firstFramePromise = evIter.next()
+  await settle()
+
+  // Nudge consecutive batches after $events opens (stream listener attached) but before local ready
+  handle.nudgeSummarySync([VA('pre-a-ready')])
+  handle.nudgeSummarySync([VB('pre-b-ready')])
+
+  evLocalGate.push({ type: 'ready' })
+  const firstFrame = await firstFramePromise
+  assert.deepEqual(firstFrame.value, { type: 'ready' })
+  await readUntil(evIter, (f) => f.event === 'api-session/status' && f.args?.[0] === VB('pre-b-ready'))
+  await settle()
+
+  assert.ok(clock.pending >= 1)
+  clock.advance(2_000)
+
+  const expected = new Set([VA('pre-a-open'), VA('pre-a-ready'), VB('pre-b-open'), VB('pre-b-ready')])
+  const seen = new Set()
+  const deadlineFrames = await readUntil(
+    evIter,
+    (f) => {
+      if (f.event === 'api-session/added' && typeof f.args?.[0]?.sessionId === 'string') {
+        seen.add(f.args[0].sessionId)
+      }
+      return [...expected].every((id) => seen.has(id))
+    },
+    20,
+  )
+  assert.ok(deadlineFrames.length > 0)
+  for (const id of expected) {
+    assert.ok(seen.has(id), `expected api-session/added for ${id}`)
+  }
+})

@@ -1809,11 +1809,19 @@ export interface SessionSummarySync {
 }
 
 function createSessionSummarySync(): SessionSummarySync {
+  const MAX_PENDING_IDS = 512
   const listeners = new Set<(ids: readonly string[]) => void>()
-  let pending: readonly string[] = []
+  const pending = new Set<string>()
   return {
     noteForwardedSessionIds(ids: readonly string[]): void {
-      pending = ids
+      for (const id of ids) {
+        pending.delete(id)
+        if (pending.size >= MAX_PENDING_IDS) {
+          const oldest = pending.keys().next()
+          if (oldest.done !== true) pending.delete(oldest.value)
+        }
+        pending.add(id)
+      }
       for (const listener of [...listeners]) listener(ids)
     },
     onForwardedSessionIds(fn: (ids: readonly string[]) => void): () => void {
@@ -1823,8 +1831,8 @@ function createSessionSummarySync(): SessionSummarySync {
       }
     },
     consumePendingRequest(): readonly string[] {
-      const was = pending
-      pending = []
+      const was = [...pending]
+      pending.clear()
       return was
     },
   }
@@ -1878,6 +1886,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
    * re-pulling the whole list on every workspace frame.
    */
   let deferredSummarySync = false
+  const deferredIds = new Set<string>()
   let summarySyncInFlight = false
   const announced = new Set<string>()
   const askAttempts = new Map<string, number>()
@@ -1930,6 +1939,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
     if (!alive) return
     if (!localOpened) {
       deferredSummarySync = true
+      for (const id of triggerIds) deferredIds.add(id)
       if (fullRefresh) pendingFullRefresh = true
       return
     }
@@ -2171,11 +2181,14 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
             channel.push(catalogRefreshFrame())
           }
           const pendingBatch = deps.summarySync.consumePendingRequest()
+          const deferredBatch = [...deferredIds]
+          deferredIds.clear()
+          const initialIds = [...new Set([...pendingBatch, ...deferredBatch])]
           const needsFull = pendingFullRefresh
           pendingFullRefresh = false
-          if (deferredSummarySync || pendingBatch.length > 0 || needsFull) {
+          if (deferredSummarySync || initialIds.length > 0 || needsFull) {
             deferredSummarySync = false
-            runSummarySync(pendingBatch, needsFull || pendingBatch.length === 0)
+            runSummarySync(initialIds, needsFull || initialIds.length === 0)
           }
           if (deferredStatusSync) {
             deferredStatusSync = false
@@ -3168,6 +3181,8 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   let askingNow: string[] = []
   let summarySyncInFlight = false
   let deferredSummarySync = false
+  const deferredIds = new Set<string>()
+  let deferredAllRefresh = false
   const latestLiveStatus = new Map<string, boolean>()
   let statusSeq = 0
   const liveStatusSeq = new Map<string, number>()
@@ -3216,7 +3231,10 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     const isAllRefresh = triggerIds.length === 0 && refreshServerIds.length === 0
     if (!localOpened) {
       deferredSummarySync = true
-      if (!isAllRefresh) {
+      for (const id of triggerIds) deferredIds.add(id)
+      if (isAllRefresh) {
+        deferredAllRefresh = true
+      } else {
         for (const sid of refreshServerIds) pendingRefreshServers.add(sid)
       }
       return
@@ -3252,7 +3270,16 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         const parts = fromVirtual(id)
         if (parts === undefined) continue
         const slot = slots.get(parts.serverId)
-        if (slot === undefined || slot.removed) continue
+        if (slot === undefined || slot.removed) {
+          if (
+            deps.isServerTransientOffline?.(parts.serverId) === true &&
+            !announced.has(id) &&
+            !askedForGood.has(id)
+          ) {
+            pendingOfflineIds.add(id)
+          }
+          continue
+        }
         if (slot.client.state !== 'online') {
           if (!announced.has(id) && !askedForGood.has(id)) pendingOfflineIds.add(id)
           continue
@@ -3303,10 +3330,21 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
                 if (!announced.has(id) && !askedForGood.has(id)) pendingOfflineIds.add(id)
               }
             }
+          } else if (deps.isServerTransientOffline?.(result.round.slot.serverId) === true) {
+            for (const id of result.round.ids) {
+              if (!announced.has(id) && !askedForGood.has(id)) pendingOfflineIds.add(id)
+            }
           }
           continue
         }
-        if (result.round.slot.removed || slots.get(result.round.slot.serverId) !== result.round.slot) continue
+        if (result.round.slot.removed || slots.get(result.round.slot.serverId) !== result.round.slot) {
+          if (deps.isServerTransientOffline?.(result.round.slot.serverId) === true) {
+            for (const id of result.round.ids) {
+              if (!announced.has(id) && !askedForGood.has(id)) pendingOfflineIds.add(id)
+            }
+          }
+          continue
+        }
         const frames = sessionSummaryAddedFrames(
           result.value,
           result.round.slot.serverId,
@@ -3545,6 +3583,9 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     for (const id of [...pendingOfflineIds]) {
       if (belongsHere(id)) pendingOfflineIds.delete(id)
     }
+    for (const id of [...deferredIds]) {
+      if (belongsHere(id)) deferredIds.delete(id)
+    }
     scheduleRetry()
     for (const id of [...latestLiveStatus.keys()]) {
       if (belongsHere(id)) {
@@ -3687,11 +3728,17 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
             channel.push(catalogRefreshFrame())
           }
           const pendingBatch = deps.summarySync.consumePendingRequest()
-          const refreshServers = [...pendingRefreshServers]
+          const deferredBatch = [...deferredIds]
+          deferredIds.clear()
+          const initialIds = [...new Set([...pendingBatch, ...deferredBatch])]
+          const refreshServers = deferredAllRefresh
+            ? [...new Set([...slots.keys(), ...pendingRefreshServers])]
+            : [...pendingRefreshServers]
+          deferredAllRefresh = false
           pendingRefreshServers.clear()
-          if (deferredSummarySync || pendingBatch.length > 0 || refreshServers.length > 0) {
+          if (deferredSummarySync || initialIds.length > 0 || refreshServers.length > 0) {
             deferredSummarySync = false
-            runSummarySync(pendingBatch, refreshServers)
+            runSummarySync(initialIds, refreshServers)
           }
           for (const slot of [...slots.values()]) {
             if (slot.statusDeferred) {
