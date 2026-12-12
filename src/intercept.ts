@@ -1889,6 +1889,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
   let retryTimer: unknown = undefined
   let retryTimerAt: number | undefined = undefined
   let midFlightBatches: string[] = []
+  let pendingFullRefresh = false
   let askingNow: string[] = []
   const latestLiveStatus = new Map<string, boolean>()
   const scheduleRetry = (): void => {
@@ -1924,14 +1925,16 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
       scheduleRetry()
     }, Math.max(0, earliest - clock.now()))
   }
-  const runSummarySync = (triggerIds: readonly string[] = []): void => {
+  const runSummarySync = (triggerIds: readonly string[] = [], fullRefresh = triggerIds.length === 0): void => {
     if (!alive) return
     if (!localOpened) {
       deferredSummarySync = true
+      if (fullRefresh) pendingFullRefresh = true
       return
     }
     if (summarySyncInFlight) {
       midFlightBatches.push(...triggerIds)
+      if (fullRefresh) pendingFullRefresh = true
       return
     }
     const identity = relayIdentityOf(relay)
@@ -1952,6 +1955,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
           const rowId = isPlainObject(row) && typeof row.sessionId === 'string' ? row.sessionId : undefined
           if (rowId === undefined) continue
           returned.add(rowId)
+          retryAt.delete(rowId)
           if (announced.has(rowId)) continue
           announced.add(rowId)
           channel.push(frame)
@@ -1972,7 +1976,9 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
         scheduleRetry()
         const queued = midFlightBatches
         midFlightBatches = []
-        if (queued.length > 0) runSummarySync(queued)
+        const needsFull = pendingFullRefresh
+        pendingFullRefresh = false
+        if (queued.length > 0 || needsFull) runSummarySync(queued, needsFull)
       },
       (error: unknown) => {
         summarySyncInFlight = false
@@ -1980,6 +1986,8 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
         askingNow = []
         const queued = midFlightBatches
         midFlightBatches = []
+        const needsFull = pendingFullRefresh
+        pendingFullRefresh = false
         recordFailure('session/list', error instanceof RelayError ? error.code : 'internal')
         if (!alive || relay.state !== 'online') return
         for (const id of round) {
@@ -1993,7 +2001,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
         }
         scheduleRetry()
         const nextQueued = queued.filter((id) => !announced.has(id) && !askedForGood.has(id) && !retryAt.has(id))
-        if (nextQueued.length > 0) runSummarySync(nextQueued)
+        if (nextQueued.length > 0 || needsFull) runSummarySync(nextQueued, needsFull)
       },
     )
   }
@@ -2056,19 +2064,17 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
     if (!firstOnline && key === refreshKey) return
     refreshKey = key
     pushRefresh()
+    let carryIds: string[] = []
     if (firstOnline) {
+      carryIds = [...retryAt.keys()]
       askedForGood.clear()
       askAttempts.clear()
       retryAt.clear()
       latestLiveStatus.clear()
-      if (retryTimer !== undefined) {
-        clock.clearTimeout(retryTimer)
-        retryTimer = undefined
-        retryTimerAt = undefined
-      }
+      scheduleRetry()
       runStatusSync()
     }
-    runSummarySync()
+    runSummarySync(carryIds, true)
   }
   const onlineWaiters: (() => void)[] = []
   const flushWaiters = (): void => {
@@ -2136,9 +2142,11 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
             channel.push(catalogRefreshFrame())
           }
           const pendingBatch = deps.summarySync.consumePendingRequest()
-          if (deferredSummarySync || pendingBatch.length > 0) {
+          const needsFull = pendingFullRefresh
+          pendingFullRefresh = false
+          if (deferredSummarySync || pendingBatch.length > 0 || needsFull) {
             deferredSummarySync = false
-            runSummarySync(pendingBatch)
+            runSummarySync(pendingBatch, needsFull || pendingBatch.length === 0)
           }
           if (deferredStatusSync) {
             deferredStatusSync = false
@@ -3126,6 +3134,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   let retryTimer: unknown = undefined
   let retryTimerAt: number | undefined = undefined
   let midFlightBatches: string[] = []
+  const pendingRefreshServers = new Set<string>()
   let askingNow: string[] = []
   let summarySyncInFlight = false
   let deferredSummarySync = false
@@ -3172,34 +3181,49 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       scheduleRetry()
     }, Math.max(0, earliest - clock.now()))
   }
-  const runSummarySync = (triggerIds: readonly string[] = []): void => {
+  const runSummarySync = (triggerIds: readonly string[] = [], refreshServerIds: readonly string[] = []): void => {
     if (!alive) return
+    const isAllRefresh = triggerIds.length === 0 && refreshServerIds.length === 0
     if (!localOpened) {
       deferredSummarySync = true
+      if (!isAllRefresh) {
+        for (const sid of refreshServerIds) pendingRefreshServers.add(sid)
+      }
       return
     }
     if (summarySyncInFlight) {
       midFlightBatches.push(...triggerIds)
+      if (isAllRefresh) {
+        for (const sid of slots.keys()) pendingRefreshServers.add(sid)
+      } else {
+        for (const sid of refreshServerIds) pendingRefreshServers.add(sid)
+      }
       return
     }
-    const uniqueTriggerIds = [...new Set(triggerIds)]
     const rounds: { slot: PoolEventSlot; ids: string[] }[] = []
-    if (uniqueTriggerIds.length === 0) {
+    const ensureRound = (slot: PoolEventSlot): { slot: PoolEventSlot; ids: string[] } => {
+      let round = rounds.find((candidate) => candidate.slot === slot)
+      if (round === undefined) {
+        round = { slot, ids: [] }
+        rounds.push(round)
+      }
+      return round
+    }
+    if (isAllRefresh) {
       for (const slot of [...slots.values()]) {
-        if (slot.client.state === 'online') rounds.push({ slot, ids: [] })
+        if (slot.client.state === 'online') ensureRound(slot)
       }
     } else {
-      for (const id of uniqueTriggerIds) {
+      for (const sid of new Set(refreshServerIds)) {
+        const slot = slots.get(sid)
+        if (slot !== undefined && slot.client.state === 'online') ensureRound(slot)
+      }
+      for (const id of new Set(triggerIds)) {
         const parts = fromVirtual(id)
         if (parts === undefined) continue
         const slot = slots.get(parts.serverId)
         if (slot === undefined || slot.client.state !== 'online') continue
-        let round = rounds.find((candidate) => candidate.slot === slot)
-        if (round === undefined) {
-          round = { slot, ids: [] }
-          rounds.push(round)
-        }
-        round.ids.push(id)
+        ensureRound(slot).ids.push(id)
       }
     }
     if (rounds.length === 0) return
@@ -3254,6 +3278,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
           if (rowId === undefined) continue
           noteSessionSeen(rowId)
           returned.add(rowId)
+          retryAt.delete(rowId)
           if (announced.has(rowId)) continue
           announced.add(rowId)
           channel.push(frame)
@@ -3275,8 +3300,10 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       scheduleRetry()
       const queued = midFlightBatches
       midFlightBatches = []
+      const queuedRefresh = [...pendingRefreshServers]
+      pendingRefreshServers.clear()
       const nextQueued = queued.filter((id) => !askedForGood.has(id) && !retryAt.has(id))
-      if (nextQueued.length > 0) runSummarySync(nextQueued)
+      if (nextQueued.length > 0 || queuedRefresh.length > 0) runSummarySync(nextQueued, queuedRefresh)
     })
   }
   const handleForwardedBatch = (ids: readonly string[]): void => {
@@ -3330,6 +3357,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   }
   const noteFirstOnline = (slot: PoolEventSlot): void => {
     const belongsHere = (id: string): boolean => fromVirtual(id)?.serverId === slot.serverId
+    const carryIds = [...retryAt.keys()].filter(belongsHere)
     for (const id of [...askedForGood]) {
       if (belongsHere(id)) askedForGood.delete(id)
     }
@@ -3344,7 +3372,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     }
     scheduleRetry()
     runStatusSync(slot)
-    runSummarySync()
+    runSummarySync(carryIds, [slot.serverId])
   }
 
   const pumpSlot = async (slot: PoolEventSlot): Promise<void> => {
@@ -3470,6 +3498,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       }
     }
     midFlightBatches = midFlightBatches.filter((id) => !belongsHere(id))
+    pendingRefreshServers.delete(serverId)
     askingNow = askingNow.filter((id) => !belongsHere(id))
     if (toRemove.size === 0) return
     if (!localOpened) {
@@ -3603,9 +3632,11 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
             channel.push(catalogRefreshFrame())
           }
           const pendingBatch = deps.summarySync.consumePendingRequest()
-          if (deferredSummarySync || pendingBatch.length > 0) {
+          const refreshServers = [...pendingRefreshServers]
+          pendingRefreshServers.clear()
+          if (deferredSummarySync || pendingBatch.length > 0 || refreshServers.length > 0) {
             deferredSummarySync = false
-            runSummarySync(pendingBatch)
+            runSummarySync(pendingBatch, refreshServers)
           }
           for (const slot of [...slots.values()]) {
             if (slot.statusDeferred) {

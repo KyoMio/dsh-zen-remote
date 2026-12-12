@@ -1933,3 +1933,114 @@ test('0.3.0-alpha.1 rewind/rewind in pool mode: removing or offlining server A b
     assert.ok(added.some((f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VB(childB)))
   }
 })
+
+test('0.3.0-alpha.1 rewind/rewind in pool mode: reconnect refresh on server A while server B session/list is in flight announces child without stranding', async (t) => {
+  for (const emptyRetryAtFirst of [false, true]) {
+    const clock = fakeClock()
+    const relayA = createMultiRelay(SID_A)
+    const relayB = createMultiRelay(SID_B)
+    const childA = emptyRetryAtFirst ? 'child-a-reconn-empty' : 'child-a-reconn'
+    const otherB = emptyRetryAtFirst ? 'other-b-2' : 'other-b'
+    relayA.invokeValues['session/list'] = { items: [{ sessionId: 'src-a', updatedAt: 10, running: false }], hasMore: false }
+    relayB.invokeValues['session/list'] = { items: [{ sessionId: 'src-b', updatedAt: 10, running: false }], hasMore: false }
+    relayA.invokeValues['rewind/rewind'] = { newSessionId: childA, sourceArchived: true }
+
+    let failNextA = false
+    let parkNextB = false
+    let resolveBList
+    const baseA = relayA.invoke.bind(relayA)
+    relayA.invoke = (ns, m, a, s) => {
+      if (ns === 'session' && m === 'list' && failNextA) {
+        failNextA = false
+        relayA.invokes.push({ namespace: ns, method: m, args: a, signal: s })
+        return Promise.reject(new RelayError('timeout', 'timed out'))
+      }
+      return baseA(ns, m, a, s)
+    }
+    const baseB = relayB.invoke.bind(relayB)
+    relayB.invoke = (ns, m, a, s) => {
+      if (ns === 'session' && m === 'list' && parkNextB) {
+        parkNextB = false
+        relayB.invokes.push({ namespace: ns, method: m, args: a, signal: s })
+        return new Promise((resolve) => {
+          resolveBList = resolve
+        })
+      }
+      return baseB(ns, m, a, s)
+    }
+
+    const pool = createFakePool([makeEntry(SID_A, 'NodeA', relayA), makeEntry(SID_B, 'NodeB', relayB)])
+    const evLocalGate = createGate(undefined)
+    const gateway = new FakeTypertGateway({
+      rpc: { 'session/list': { ok: true, value: { items: [], hasMore: false } } },
+    })
+    gateway.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+      gateway.streamCalls.push({ endpoint, payload, uplink, peer, signal: legSignal, control })
+      return evLocalGate.iterable
+    }
+    const { handle } = installPool(gateway, pool, { clock })
+    t.after(() => handle.uninstall())
+
+    const evAc = new AbortController()
+    const evIter = (await gateway.wireTap('$events', { args: {} }, undefined, undefined, evAc.signal, { signal: evAc.signal }))[Symbol.asyncIterator]()
+    t.after(async () => {
+      evAc.abort()
+      await evIter.return?.()
+    })
+
+    evLocalGate.push({ type: 'ready' })
+    await readUntil(evIter, (f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VB('src-b'))
+    await settle()
+
+    // A's workspace-less rewind list fails once (retry scheduled at +2s)
+    failNextA = true
+    await gateway.rpcBridge('rewind/rewind', { args: { request: { sessionId: VA('src-a'), retractedUserMessageId: 'm1' } } }, undefined, gateway.operatorPeer())
+    await settle()
+
+    if (emptyRetryAtFirst) {
+      // Offline before 2s, let timer fire empty so retryAt clears before reconnect
+      clock.advance(500)
+      relayA.transition('offline')
+      await settle()
+      clock.advance(1_500)
+      await settle()
+    } else {
+      relayA.transition('offline')
+      await settle()
+    }
+
+    // Start a parked summary list on B so summarySyncInFlight === true when A reconnects
+    parkNextB = true
+    handle.nudgeSummarySync([VB(otherB)])
+    await settle()
+    assert.equal(typeof resolveBList, 'function')
+
+    relayA.invokeValues['session/list'] = {
+      items: [
+        { sessionId: 'src-a', updatedAt: 10, running: false },
+        { sessionId: childA, origin: 'rewind', updatedAt: 100, running: false },
+      ],
+      hasMore: false,
+    }
+    relayA.transition('online')
+    await settle()
+
+    // Status sync runs, but reconnect refresh waits in pendingRefreshServers until B settles
+    const statusFrames = await readUntil(evIter, (f) => f.event === 'api-session/status' && f.args?.[0] === VA(childA))
+    assert.equal(
+      statusFrames.some((f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VA(childA)),
+      false,
+    )
+
+    // Resolving B immediately drains A's queued reconnect refresh without further nudges or timers
+    resolveBList({
+      items: [
+        { sessionId: 'src-b', updatedAt: 10, running: false },
+        { sessionId: otherB, updatedAt: 20, running: false },
+      ],
+      hasMore: false,
+    })
+    const afterB = await readUntil(evIter, (f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VA(childA))
+    assert.ok(afterB.some((f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VA(childA)))
+  }
+})
