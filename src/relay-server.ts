@@ -1568,16 +1568,18 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             isPlainObject(value) && typeof value.newSessionId === 'string' && value.newSessionId !== ''
               ? value.newSessionId
               : undefined
-          if (created !== undefined) {
-            if (unsharedDuringRewind?.has(created)) {
-              responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
-              return
-            }
-            store.share(created)
-            if (!isAccessible(created)) {
-              responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
-              return
-            }
+          if (created === undefined) {
+            await responseCompressedJson(req, res, 200, { ok: false, error: { code: 'gateway/internal' } })
+            return
+          }
+          if (unsharedDuringRewind?.has(created)) {
+            responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+            return
+          }
+          store.share(created)
+          if (!isAccessible(created)) {
+            responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+            return
           }
         }
         const travels =

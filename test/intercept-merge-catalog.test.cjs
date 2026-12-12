@@ -1740,6 +1740,43 @@ test('PB-26a: a nudge that lands BEFORE the $events stream opens is served at th
   await iterator.return?.(undefined)
 })
 
+test('0.3.0-alpha.1 rewind/rewind: nudges summarySync and emits api-session/added for workspace-less child', async () => {
+  const relay = createControllableRelay()
+  relay.invokeValues = {
+    'session/modelCatalog': SERVER_CATALOG,
+    'session/list': { items: [] },
+    'rewind/rewind': { newSessionId: 'rewound-no-ws', sourceArchived: true },
+  }
+  enforceSessionListWireShape(relay)
+  const { gateway, iterator, localGate } = await openMergedEvents(relay)
+  localGate.push(READY)
+  await readSome(iterator, 1)
+  await waitForStream(relay, 1)
+  const listCalls = () => relay.invokes.filter((call) => call.namespace === 'session' && call.method === 'list').length
+  assert.equal(listCalls(), 0)
+
+  relay.invokeValues['session/list'] = {
+    items: [{ sessionId: 'rewound-no-ws', origin: 'rewind', updatedAt: 100 }],
+  }
+  const rewindRes = await gateway.rpcBridge(
+    'rewind/rewind',
+    { args: { request: { sessionId: toVirtual(SERVER_ID, 'src-no-ws'), retractedUserMessageId: 'msg-1' } } },
+    undefined,
+    gateway.operatorPeer(),
+  )
+  assert.equal(rewindRes.ok, true)
+  assert.deepEqual(rewindRes.value, { newSessionId: toVirtual(SERVER_ID, 'rewound-no-ws'), sourceArchived: true })
+
+  const [added] = await readSome(iterator, 1)
+  assert.deepEqual(added, {
+    type: 'emit',
+    event: 'api-session/added',
+    args: [{ sessionId: toVirtual(SERVER_ID, 'rewound-no-ws'), origin: 'rewind', updatedAt: 100 }],
+  })
+  assert.equal(listCalls(), 1)
+  await iterator.return?.(undefined)
+})
+
 const LOCAL_CATALOG = {
   default: { provider: 'deepseek-account', model: 'deepseek-v4-pro' },
   routableProviders: ['deepseek-account', 'openai-custom'],

@@ -3067,7 +3067,7 @@ test('0.3.0-alpha.1 execHostOption/*: defaults closed (forbidden-method), honors
   }
 })
 
-test('0.3.0-alpha.1 rewind/rewind: auto-shares newSessionId on success, tolerates missing/empty newSessionId, refuses unshared source', async () => {
+test('0.3.0-alpha.1 rewind/rewind: auto-shares newSessionId on success, rejects missing/empty newSessionId as gateway/internal, refuses unshared source', async () => {
   let reply = { newSessionId: 'rewound-1', sourceArchived: true }
   const parts = makeParts('rewind-relay', {
     invokeImpl: () => reply,
@@ -3085,14 +3085,17 @@ test('0.3.0-alpha.1 rewind/rewind: auto-shares newSessionId on success, tolerate
     assert.equal(parts.store.isShared('rewound-1'), true)
 
     const beforeCount = parts.store.list().length
-    reply = { newSessionId: '', sourceArchived: false }
-    const emptyIdRes = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
-      namespace: 'rewind',
-      method: 'rewind',
-      args: { request: { sessionId: 'S-src', retractedUserMessageId: 'msg-2' } },
-    }, AUTH))
-    assert.equal(emptyIdRes.status, 200)
-    assert.equal(parts.store.list().length, beforeCount)
+    for (const malformedReply of [{ newSessionId: '', sourceArchived: false }, { sourceArchived: false }]) {
+      reply = malformedReply
+      const emptyIdRes = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+        namespace: 'rewind',
+        method: 'rewind',
+        args: { request: { sessionId: 'S-src', retractedUserMessageId: 'msg-2' } },
+      }, AUTH))
+      assert.equal(emptyIdRes.status, 200)
+      assert.deepEqual(await emptyIdRes.json(), { ok: false, error: { code: 'gateway/internal' } })
+      assert.equal(parts.store.list().length, beforeCount)
+    }
 
     const deniedRes = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
       namespace: 'rewind',

@@ -1613,3 +1613,60 @@ test('peer transient offline -> permanent removedServerId emits api-session/remo
   const wsRejoin = await readSome(wsIter, 4)
   assert.equal(wsRejoin[0].workspace.workspaceId, VA('#1~w-perm'))
 })
+
+test('0.3.0-alpha.1 rewind/rewind in pool mode: nudges summarySync and emits api-session/added for workspace-less child', async (t) => {
+  const relayA = createMultiRelay(SID_A)
+  relayA.invokeValues['session/list'] = {
+    items: [{ sessionId: 'src-no-ws', updatedAt: 10, running: false }],
+    hasMore: false,
+  }
+  relayA.invokeValues['rewind/rewind'] = { newSessionId: 'child-no-ws', sourceArchived: true }
+  const pool = createFakePool([makeEntry(SID_A, 'NodeA', relayA)])
+  const evLocalGate = createGate(undefined)
+  const gateway = new FakeTypertGateway({
+    rpc: { 'session/list': { ok: true, value: { items: [], hasMore: false } } },
+  })
+  gateway.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+    gateway.streamCalls.push({ endpoint, payload, uplink, peer, signal: legSignal, control })
+    return evLocalGate.iterable
+  }
+  const { handle } = installPool(gateway, pool)
+  t.after(() => handle.uninstall())
+
+  const evAc = new AbortController()
+  const evIter = (await gateway.wireTap('$events', { args: {} }, undefined, undefined, evAc.signal, { signal: evAc.signal }))[Symbol.asyncIterator]()
+  t.after(async () => {
+    evAc.abort()
+    await evIter.return?.()
+  })
+
+  evLocalGate.push({ type: 'ready' })
+  await readUntil(evIter, (f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VA('src-no-ws'))
+  await settle()
+
+  relayA.invokeValues['session/list'] = {
+    items: [
+      { sessionId: 'src-no-ws', updatedAt: 10, running: false },
+      { sessionId: 'child-no-ws', origin: 'rewind', updatedAt: 100, running: false },
+    ],
+    hasMore: false,
+  }
+  const listCallsBefore = relayA.invokes.filter((i) => i.namespace === 'session' && i.method === 'list').length
+  const rewindRes = await gateway.rpcBridge(
+    'rewind/rewind',
+    { args: { request: { sessionId: VA('src-no-ws'), retractedUserMessageId: 'msg-1' } } },
+    undefined,
+    gateway.operatorPeer(),
+  )
+  assert.equal(rewindRes.ok, true)
+  assert.deepEqual(rewindRes.value, { newSessionId: VA('child-no-ws'), sourceArchived: true })
+
+  const added = await readUntil(evIter, (f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VA('child-no-ws'))
+  const addedFrame = added.find((f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VA('child-no-ws'))
+  assert.deepEqual(addedFrame, {
+    type: 'emit',
+    event: 'api-session/added',
+    args: [{ sessionId: VA('child-no-ws'), origin: 'rewind', updatedAt: 100, running: false }],
+  })
+  assert.equal(relayA.invokes.filter((i) => i.namespace === 'session' && i.method === 'list').length, listCallsBefore + 1)
+})

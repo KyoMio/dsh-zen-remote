@@ -4322,7 +4322,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if ((endpoint === 'session/create' || endpoint === 'session/fork' || endpoint === 'sidechat/fork') && isPlainObject(rewrittenValue)) {
         rememberVirtualSessionId(rewrittenValue.sessionId)
       } else if (endpoint === 'rewind/rewind' && isPlainObject(rewrittenValue)) {
-        rememberVirtualSessionId(rewrittenValue.newSessionId)
+        const newSessionId = rewrittenValue.newSessionId
+        if (typeof newSessionId === 'string' && newSessionId !== '' && isVirtual(newSessionId)) {
+          rememberVirtualSessionId(newSessionId)
+          summarySync.noteForwardedSessionIds([newSessionId])
+        }
       }
       return { ok: true, value: rewrittenValue }
     } catch (error) {
