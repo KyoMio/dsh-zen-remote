@@ -118,8 +118,7 @@ self.addEventListener('message', (event) => {
   const msg = event && event.data
   if (!msg) return
   if (msg.type === 'dsh-warm-shell') {
-    const warm = revalidateAppShell(event)
-    if (typeof event.waitUntil === 'function') event.waitUntil(warm)
+    refreshAppShell(event)
     return
   }
   if (msg.type !== 'dsh-hosted-meta' || typeof msg.statusUrl !== 'string') return
@@ -360,7 +359,9 @@ function extractImmutableUrlsFromHtml(html) {
   return urls
 }
 
-async function prewarmImmutableUrls(urls) {
+let pairingEpoch = 0
+
+async function prewarmImmutableUrls(urls, epoch) {
   try {
     const swrFull = Array.from(PWA_SWR_PATHS).map((p) => self.location.origin + p)
     // Limit speculative requests, never the version comparison.
@@ -369,11 +370,13 @@ async function prewarmImmutableUrls(urls) {
       if (all.indexOf(swrFull[j]) === -1) all.push(swrFull[j])
     }
     for (let i = 0; i < all.length; i += 1) {
+      if (epoch !== pairingEpoch) return
       const targetUrl = all[i]
       try {
         const p = new URL(targetUrl)
         const c = await caches.open(PWA_SWR_PATHS.has(p.pathname) ? SHELL_CACHE : RUNTIME_CACHE)
         const hit = await c.match(targetUrl)
+        if (epoch !== pairingEpoch) return
         if (hit) continue
         const res = await fetch(typeof Request === 'function' ? new Request(targetUrl, { credentials: 'same-origin' }) : { url: targetUrl, method: 'GET' })
         const ok = PWA_SWR_PATHS.has(p.pathname) || immutablePayloadOk(p, res)
@@ -385,27 +388,44 @@ async function prewarmImmutableUrls(urls) {
   } catch (e) {}
 }
 
-async function storeAppShellIfValid(res) {
-  if (!res || typeof res.text !== 'function') return false
+function describeAppShell(text) {
+  const html = sanitizeShellHtml(text)
+  const urls = extractImmutableUrlsFromHtml(html)
+  return { html, urls, signature: urls.join('|') }
+}
+
+// A navigation and a warm-up write exactly the same sanitized document.
+// A write failure cannot undo a successful version check.
+async function cacheAppShell(shell, notify, epoch) {
+  if (epoch !== pairingEpoch) return
+  let changed = false
   try {
-    const text = await res.text()
-    if (!isSpaShellHtml(res, text)) return false
-    const clean = sanitizeShellHtml(text)
-    const urls = extractImmutableUrlsFromHtml(clean)
     const cache = await caches.open(NAV_CACHE)
-    await cache.put(APP_SHELL_KEY, new Response(clean, {
-      status: 200,
+    if (notify) {
+      const previous = await cache.match(APP_SHELL_KEY)
+      const signature = previous && previous.headers.get('X-DSH-SW-Assets')
+      changed = Boolean(signature && signature !== shell.signature)
+    }
+    if (epoch !== pairingEpoch) return
+    await cache.put(APP_SHELL_KEY, new Response(shell.html, {
       headers: {
         'Content-Type': 'text/html; charset=utf-8',
         'X-DSH-SW-Shell': '1',
-        'X-DSH-SW-Assets': urls.join('|')
+        'X-DSH-SW-Assets': shell.signature
       }
     }))
-    await prewarmImmutableUrls(urls)
-    return true
-  } catch (e) {
-    return false
-  }
+  } catch (e) { /* CacheStorage can be full or disabled. */ }
+  if (epoch !== pairingEpoch) return
+  if (changed) await broadcastToClients({ type: 'dsh-pwa-shell-updated' })
+  await prewarmImmutableUrls(shell.urls, epoch)
+}
+
+async function storeAppShellIfValid(res) {
+  const epoch = pairingEpoch
+  try {
+    const text = await res.text()
+    if (isSpaShellHtml(res, text)) await cacheAppShell(describeAppShell(text), false, epoch)
+  } catch (e) {}
 }
 
 async function broadcastToClients(payload) {
@@ -422,109 +442,87 @@ async function broadcastToClients(payload) {
 }
 
 async function notifyAuthLost() {
-  try {
-    const cache = await caches.open(NAV_CACHE)
-    if (typeof cache.delete === 'function') await cache.delete(APP_SHELL_KEY)
-    if (typeof caches.delete === 'function') await caches.delete(RUNTIME_CACHE)
-  } catch (e) {}
+  // Drop the cache handles themselves. An already issued put can still
+  // finish on the old handle, but the next device will not see its result.
+  pairingEpoch++
+  await Promise.allSettled([caches.delete(NAV_CACHE), caches.delete(RUNTIME_CACHE)])
   await broadcastToClients({ type: 'dsh-pwa-auth-lost' })
 }
 
 let activeRevalidation = null
 let unreachable = false
 
-async function revalidateAppShell(launch, confirm, handoff) {
-  const shared = activeRevalidation
-  if (!shared) activeRevalidation = (async () => {
-    const rootUrl = self.location.origin + '/'
-    const rootReq = typeof Request === 'function'
-      ? new Request(rootUrl, { credentials: 'same-origin', cache: 'no-store', headers: { accept: 'text/html' } })
-      : { url: rootUrl, method: 'GET', mode: 'navigate', headers: { accept: 'text/html' } }
-    if (rootReq.headers && typeof rootReq.headers.set === 'function') {
-      rootReq.headers.set('x-dsh-sw-revalidate', '1')
-    } else if (rootReq.headers) {
-      rootReq.headers['x-dsh-sw-revalidate'] = '1'
+async function revalidateAppShell(handoff) {
+  const rootUrl = self.location.origin + '/'
+  const rootReq = typeof Request === 'function'
+    ? new Request(rootUrl, { credentials: 'same-origin', cache: 'no-store', headers: { accept: 'text/html' } })
+    : { url: rootUrl, method: 'GET', mode: 'navigate', headers: { accept: 'text/html' } }
+  if (rootReq.headers && typeof rootReq.headers.set === 'function') {
+    rootReq.headers.set('x-dsh-sw-revalidate', '1')
+  } else if (rootReq.headers) {
+    rootReq.headers['x-dsh-sw-revalidate'] = '1'
+  }
+  try {
+    let res = await fetch(rootReq)
+    // The installed start_url keeps its one-use ticket. A paired phone
+    // needs only the root check. Redeem only for a missing device cookie.
+    if (handoff && res && res.status === 401) {
+      try {
+        await fetch(handoff)
+        res = await fetch(rootReq)
+      } catch (e) { /* The original 401 remains authoritative. */ }
     }
-    try {
-      let res = await fetch(rootReq)
-      // The installed start_url keeps its one-use ticket. A paired phone
-      // needs only the root check. Redeem only for a missing device cookie.
-      if (handoff && res && res.status === 401) {
-        try {
-          await fetch(handoff)
-          res = await fetch(rootReq)
-        } catch (e) { /* The original 401 remains authoritative. */ }
-      }
-      if (!res) return null
-      if (res.status === 401 || res.status === 403) {
-        await notifyAuthLost()
-        return null
-      }
-      if (res.status >= 500 && res.status <= 599) {
-        const reason = await detectHostedOfflineReason()
-        unreachable = true
-        await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'unreachable', reason })
-        return null
-      }
-      if (!res.ok || !isHtmlResponse(res) || typeof res.text !== 'function') return null
-      const text = await res.text()
-      if (isSpaShellHtml(res, text)) {
-        const clean = sanitizeShellHtml(text)
-        const urls = extractImmutableUrlsFromHtml(clean)
-        const nextSig = urls.join('|')
-        let prevSig = ''
-        try {
-          const cache = await caches.open(NAV_CACHE)
-          const prev = await cache.match(APP_SHELL_KEY)
-          const hdrSig = prev && prev.headers && typeof prev.headers.get === 'function'
-            ? prev.headers.get('X-DSH-SW-Assets')
-            : null
-          if (typeof hdrSig === 'string') {
-            prevSig = hdrSig
-          } else if (prev && !prev.bodyUsed && typeof prev.text === 'function') {
-            const prevText = await (typeof prev.clone === 'function' ? prev.clone() : prev).text()
-            prevSig = extractImmutableUrlsFromHtml(prevText).join('|')
-          }
-          await cache.put(APP_SHELL_KEY, new Response(clean, {
-            status: 200,
-            headers: {
-              'Content-Type': 'text/html; charset=utf-8',
-              'X-DSH-SW-Shell': '1',
-              'X-DSH-SW-Assets': nextSig
-            }
-          }))
-        } catch (e) { /* Quota failure does not invalidate the live version. */ }
-        if (unreachable) {
-          unreachable = false
-          await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'reachable' })
-        }
-        if (prevSig && nextSig !== prevSig) {
-          await broadcastToClients({ type: 'dsh-pwa-shell-updated' })
-        }
-        return { html: clean, urls }
-      } else if (text.indexOf('data-dsh-tap-through') === -1) {
-        await notifyAuthLost()
-      }
+    if (!res) return null
+    if (res.status === 401 || res.status === 403) {
+      await notifyAuthLost()
       return null
-    } catch (e) {
+    }
+    if (res.status >= 500 && res.status <= 599) {
       const reason = await detectHostedOfflineReason()
       unreachable = true
       await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'unreachable', reason })
+      return null
     }
-  })().finally(() => {
-    activeRevalidation = null
-  })
-  const current = await (shared || activeRevalidation)
-  if (confirm) confirm(current)
-  if (!current) return
-  const { urls } = current
-  // A warm tab can miss the broadcast while its inline script is still parsing.
-  const entry = launch && launch.data.entry
-  if (entry && launch.source && !urls.includes(entry) &&
-      urls.some((url) => url.startsWith(self.location.origin + '/assets/index-') && url.endsWith('.js'))) {
-    launch.source.postMessage({ type: 'dsh-pwa-entry-changed' })
+    if (!res.ok || !isHtmlResponse(res) || typeof res.text !== 'function') return null
+    const text = await res.text()
+    if (isSpaShellHtml(res, text)) return describeAppShell(text)
+    if (text.indexOf('data-dsh-tap-through') === -1) await notifyAuthLost()
+    return null
+  } catch (e) {
+    const reason = await detectHostedOfflineReason()
+    unreachable = true
+    await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'unreachable', reason })
   }
-  if (!shared) await prewarmImmutableUrls(urls)
+}
+
+// Share only the live version check. The event keeps background work alive
+// but a blocked cache or speculative fetch must not consume the launch deadline.
+function refreshAppShell(event, handoff) {
+  const epoch = pairingEpoch
+  const shared = activeRevalidation
+  if (!shared) {
+    activeRevalidation = revalidateAppShell(handoff).catch(() => null).finally(() => {
+      activeRevalidation = null
+    })
+  }
+  const checked = shared || activeRevalidation
+  const background = checked.then(async (current) => {
+    if (!current) return
+    // A warm tab can miss the broadcast while its inline script is still parsing.
+    const entry = event.data && event.data.entry
+    if (entry && event.source && !current.urls.includes(entry) &&
+        current.urls.some((url) => url.startsWith(self.location.origin + '/assets/index-') && url.endsWith('.js'))) {
+      event.source.postMessage({ type: 'dsh-pwa-entry-changed' })
+    }
+    if (shared) return
+    if (unreachable) {
+      unreachable = false
+      await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'reachable' })
+    }
+    await cacheAppShell(current, true, epoch)
+  })
+  if (typeof event.waitUntil === 'function') event.waitUntil(background)
+  return checked
 }
 
 // A host restart may change only the layout batch. Until the complete graph
@@ -542,9 +540,7 @@ function splitLaunchHtml(html) {
 }
 
 async function serveCachedLaunch(cached, handoff, event) {
-  let confirm
-  const checked = new Promise((resolve) => { confirm = resolve })
-  event.waitUntil(revalidateAppShell(null, confirm, handoff).catch(() => confirm(null)))
+  const checked = refreshAppShell(event, handoff)
   const html = await cached.text()
   const parts = splitLaunchHtml(html)
   const signature = extractImmutableUrlsFromHtml(html).join('|')
@@ -557,7 +553,7 @@ async function serveCachedLaunch(cached, handoff, event) {
     const current = await Promise.race([checked, timeout]).finally(() => clearTimeout(timer))
     if (current === null) return retry + (parts ? parts.suffix : '')
     if (!parts) return current ? current.html : html
-    if (current && current.urls.join('|') !== signature) return retry + parts.suffix
+    if (current && current.signature !== signature) return retry + parts.suffix
     const verified = current ? '<script>if(window.__DSH_PWA__)window.__DSH_PWA__.shellChecked=true</script>' : ''
     return verified + parts.scripts + parts.suffix
   }

@@ -43,6 +43,7 @@ function loadSw(fetchImpl, opts) {
         put: async (reqOrKey, res) => {
           putCalls.push(keyOf(reqOrKey))
           if (o.failNavWrite && keyOf(reqOrKey) === '/__dsh_app_shell__') throw new Error('quota')
+          if (o.beforeNavWrite && keyOf(reqOrKey) === '/__dsh_app_shell__') await o.beforeNavWrite()
           if (o.putHangs) return new Promise(() => {})
           store.set(keyOf(reqOrKey), res)
         },
@@ -500,7 +501,7 @@ test('sw: bypasses dynamic install-handoff manifest, passes through cold pwa-han
   let warmDone
   sw.listeners.message({ data: { type: 'dsh-warm-shell' }, waitUntil: (p) => { warmDone = p } })
   await warmDone
-  assert.strictEqual(await navCache.match('/__dsh_app_shell__'), undefined, 'NAV_CACHE purged on 401')
+  assert.strictEqual(await (await sw.caches.open('dsh-mobile-pwa-nav-v4')).match('/__dsh_app_shell__'), undefined, 'NAV_CACHE purged on 401')
   assert.deepStrictEqual(JSON.parse(JSON.stringify(sw.clientMessages)), [{ type: 'dsh-pwa-auth-lost' }], 'auth-lost message broadcast')
 })
 
@@ -663,6 +664,43 @@ test('sw: unfamiliar entry markup uses the verified live document, never stale e
   assert.match(invalid, /__dsh_pwa_retry=1/)
 })
 
+test('sw: verified navigation completes while CacheStorage is still writing the next launch', { timeout: 3000 }, async () => {
+  const root = { method: 'GET', mode: 'navigate', url: ORIGIN + '/' }
+  const entry = '<script type="module" src="/assets/index-DhwETCdw.js"></script>'
+  const page = '<html><head>' + entry + '</head><body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>'
+  const writing = Promise.withResolvers()
+  const writable = Promise.withResolvers()
+  let expire
+  let paired = true
+  const options = { setTimeout(fn) { expire = fn } }
+  const sw = loadSw(async (req) => {
+    if (!paired) return new Response(null, { status: 401 })
+    if (req.url !== root.url) return typed('asset', 'text/javascript')
+    return new Response(page, { headers: { 'Content-Type': 'text/html' } })
+  }, options)
+  await dispatchFetch(sw, root).waitUntilDone()
+  options.beforeNavWrite = () => { writing.resolve(); return writable.promise }
+  const launch = dispatchFetch(sw, root)
+  try {
+    const body = (await launch).text()
+    await writing.promise
+    // Advance the host deadline with only the local write outstanding.
+    await new Promise((resolve) => setImmediate(resolve))
+    expire()
+    const html = await body
+    assert.ok(html.includes(entry), 'do not wait for cache.put or asset prewarming to release the verified entry')
+    assert.doesNotMatch(html, /location\.replace/)
+    paired = false
+    await new Promise((resolve) => sw.listeners.message({ data: { type: 'dsh-warm-shell' }, waitUntil: resolve }))
+  } finally {
+    writable.resolve()
+    await launch.waitUntilDone()
+  }
+  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v4')
+  assert.equal(await nav.match('/__dsh_app_shell__'), undefined, 'finishing a previous write cannot undo revocation')
+  assert.equal(sw.cacheStores.has('dsh-mobile-pwa-runtime-v4'), false, 'a retired launch cannot restart prewarming')
+})
+
 test('sw: a slow host is not proof that the cached plugin graph can run', async () => {
   const entry = '<script type="module" src="/assets/index-HashOne1.js"></script>'
   const html = '<html><head>' + entry + '</head><body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>'
@@ -797,6 +835,6 @@ test('sw: revalidateAppShell sends x-dsh-sw-revalidate header and does not fire 
   let unauthDone
   sw.listeners.message({ data: { type: 'dsh-warm-shell' }, waitUntil: (p) => { unauthDone = p } })
   await unauthDone
-  assert.strictEqual(await navCache.match('/__dsh_app_shell__'), undefined, 'real 401 still purges NAV_CACHE')
+  assert.strictEqual(await (await sw.caches.open('dsh-mobile-pwa-nav-v4')).match('/__dsh_app_shell__'), undefined, 'real 401 still purges NAV_CACHE')
   assert.strictEqual(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), true, 'real 401 still broadcasts dsh-pwa-auth-lost')
 })
