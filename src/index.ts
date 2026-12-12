@@ -940,6 +940,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   let servingShareCount: (() => number) | undefined
   let servingGatewayDevices: (() => Promise<readonly TelemetryGatewayDevice[] | undefined>) | undefined
   let currentHostedGuidance: HostedPwaGuidance | null = null
+  let servingPeerEngine: PeerEngine | undefined
   let gatewayControl: { ensureStarted(opts?: { hosted?: boolean }): void; stop(): void; isRunning(): boolean } | undefined
   let watcherCheckNow: (() => void) | undefined
   const telemetryStateFile = join(home, 'zen-remote-state.json')
@@ -1606,6 +1607,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       getDshVersion: () => resolveDshVersion(),
       getRemoteEnvironmentsSupported: () => detectRemoteEnvironmentsSupported(resolveDshVersion(), reflectNow),
       getHostedGuidance: () => currentHostedGuidance,
+      getPeerStatus: () => servingPeerEngine?.status(),
     })
     // The CLI IPC delegate's OWN handler instances (CLI-1): same options,
     // same managers, same verification session as the browser routes below
@@ -2311,6 +2313,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         })()
       : undefined
     livePeerEngine = peerEngine
+    servingPeerEngine = peerEngine
     // PG-9 启动自动恢复：state 文件里已有 peerNetwork 记录（本机曾入网）
     // 就直接按 join 序列连回——重启 DSH 不再需要重新粘贴邀请链接。未入网
     // 时 resumeFromState() 自己回答 false，什么也不做。
@@ -2324,6 +2327,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // mounts, its WS link and its punch sockets all belong to this row.
     ctx.effect(() => () => {
       peerRowDisposed = true
+      if (servingPeerEngine === peerEngine) servingPeerEngine = undefined
       currentHostedGuidance = null
       hostedDirectBridge?.close()
       hostedManager?.stop()

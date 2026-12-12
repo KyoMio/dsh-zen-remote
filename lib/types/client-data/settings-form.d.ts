@@ -59,6 +59,13 @@ export interface AdminStatusBody {
         sources?: Record<string, string>;
     };
     viaGateway?: boolean;
+    peerOverview?: {
+        gatewayState: string;
+        peerCount: number;
+        directCount: number;
+        relayCount: number;
+        mountedCount: number;
+    };
     dshVersion?: string;
     remoteEnvironmentsSupported?: boolean;
     hostedGuidance?: HostedPwaGuidance | null;

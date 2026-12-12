@@ -563,6 +563,65 @@ export const WIZARD_CSS = `
   padding-top: 8px;
   border-top: 1px solid var(--dsw-alias-border-l2);
 }
+@media (max-width: 1023px) {
+  [data-zen-remote="wizard"] > .zr-wizard-footer,
+  [data-zen-remote="wizard"] .zr-wizard-overviewHead {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  [data-zen-remote="wizard"] > .zr-wizard-footer {
+    justify-content: flex-start;
+  }
+  [data-zen-remote="wizard"] > .zr-wizard-footer > .zr-wizard-row {
+    display: contents;
+  }
+  [data-zen-remote="wizard"] > .zr-wizard-footer .zr-wizard-btn,
+  [data-zen-remote="wizard"] > .zr-wizard-phoneSection .zr-wizard-btn,
+  [data-zen-remote="wizard"] .zr-wizard-overviewHead .zr-wizard-linkBtn {
+    box-sizing: border-box;
+    flex: none;
+    width: max-content;
+    max-width: 100%;
+    height: auto;
+    min-height: 34px;
+    padding: 6px 10px;
+    line-height: 1.4;
+  }
+  [data-zen-remote="wizard"] .zr-wizard-statusBadge {
+    box-sizing: border-box;
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  [data-zen-remote="wizard"] .zr-wizard-overviewHead .zr-wizard-linkBtn:disabled {
+    opacity: .5;
+    cursor: default;
+  }
+  [data-zen-remote="wizard"] > .zr-wizard-phoneSection .zr-wizard-lightName {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+}
+@media (max-width: 560px) {
+  [data-zen-remote="wizard"] {
+    padding: 14px;
+    gap: 12px;
+  }
+  [data-zen-remote="wizard"] .zr-wizard-overviewGrid {
+    gap: 8px;
+  }
+  [data-zen-remote="wizard"] .zr-wizard-overviewItem {
+    padding: 10px 12px;
+    gap: 4px;
+  }
+  [data-zen-remote="wizard"] .zr-wizard-overviewValue {
+    text-wrap: balance;
+  }
+  [data-zen-remote="wizard"] .zr-wizard-emptyText {
+    min-width: 0;
+    flex-basis: 100%;
+  }
+}
 /* PG-9-fix: the peer page's lower PWA section — the same visual separation
    the footer uses, so the two halves read as distinct panels. */
 [data-zen-remote="wizard"] .zr-wizard-phoneSection {

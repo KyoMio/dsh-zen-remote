@@ -157,6 +157,32 @@ test('GET status relays the gateway payload and adds the live config', async () 
   assert.equal(body.config.values.lang, 'zh')
 })
 
+test('a paired browser receives live peer counts without the private peer roster', async (t) => {
+  let state = 'authorized'
+  const { server, port } = await startAdminServer({
+    ...makeOptions(gwPort),
+    getConfig: () => ({ values: { role: 'peer' }, sources: {} }),
+    getPeerStatus: () => ({
+      gatewayState: state, nodeId: 'local-id', networkId: 'private-id', deniedReason: 'private',
+      peers: ['lan', 'p2p', 'relay', 'blocked'].map((path, i) => ({
+        name: 'private', nodeId: String(i), path, state: 'eligible', mounted: i === 0,
+      })),
+    }),
+  })
+  t.after(() => closeServer(server))
+  const read = async (headers) => JSON.parse((await request(port, { path: admin.ADMIN_STATUS_ROUTE, headers })).body)
+  assert.equal((await read({})).peerOverview, undefined)
+  const via = { 'x-zen-remote-via': 'gateway' }
+  assert.deepEqual((await read(via)).peerOverview, {
+    gatewayState: 'authorized', peerCount: 4, directCount: 2, relayCount: 1, mountedCount: 1,
+  })
+  state = 'offline'
+  const disconnected = (await read(via)).peerOverview
+  assert.equal(disconnected.gatewayState, 'offline')
+  assert.equal(disconnected.relayCount, 0, 'cached relay paths cannot carry traffic after disconnect')
+  assert.equal(disconnected.directCount, 2, 'a direct path can outlive the gateway connection')
+})
+
 test('a via-gateway caller may read status (pairing stripped) but never POST', async () => {
   const via = { 'x-zen-remote-via': 'gateway' }
   const res = await request(adminPort, { method: 'GET', path: admin.ADMIN_STATUS_ROUTE, headers: via })

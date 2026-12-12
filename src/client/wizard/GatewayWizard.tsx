@@ -364,8 +364,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [hostSavedInSession, setHostSavedInSession] = useState(false)
   const [wizardStatus, setWizardStatus] = useState<WizardStatusBody | undefined>()
   const [gatewayReachable, setGatewayReachable] = useState(false)
-  const [viaGateway, setViaGateway] = useState(false)
-  const [statusLoaded, setStatusLoaded] = useState(false)
+  const [remoteStatus, setRemoteStatus] = useState<AdminStatusBody>()
+  const [statusFailed, setStatusFailed] = useState(false)
+  const viaGateway = remoteStatus !== undefined
   const [allDevices, setAllDevices] = useState<readonly SettingsDeviceView[]>([])
   const [deviceBusy, setDeviceBusy] = useState(false)
   const [deviceError, setDeviceError] = useState(false)
@@ -609,7 +610,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const savedClient = config.savedRoleIsClient()
   const savedPeer = config.savedRoleIsPeer()
   const effectiveClient = savedClient || (probedRole === 'client' && !config.rowRoleKnown())
-  const effectivePeer = savedPeer || (probedRole === 'peer' && !config.rowRoleKnown())
+  const effectivePeer = remoteStatus?.config?.values?.role === 'peer' || savedPeer || (probedRole === 'peer' && !config.rowRoleKnown())
 
   useEffect(() => {
     if (config.rowRoleKnown()) return
@@ -949,20 +950,21 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     const mine = ++hostTicketRef.current
     try {
       const [wizardResponse, adminResponse, bridgeResponse] = await Promise.all([
-        fetch(WIZARD_STATUS_ROUTE),
+        viaGateway ? undefined : fetch(WIZARD_STATUS_ROUTE).catch(() => undefined),
         fetch(ADMIN_STATUS_ROUTE),
-        fetch(ADMIN_PLUGIN_BRIDGE_ROUTE).catch(() => undefined),
+        viaGateway ? undefined : fetch(ADMIN_PLUGIN_BRIDGE_ROUTE).catch(() => undefined),
       ])
-      if (wizardResponse.ok) {
+      if (wizardResponse?.ok) {
         const body = (await wizardResponse.json()) as WizardStatusBody
         if (mine === hostTicketRef.current && body?.ok === true) setWizardStatus(body)
       }
       const body = adminResponse.ok ? (await adminResponse.json()) as AdminStatusBody : undefined
       if (mine === hostTicketRef.current) {
         setShowRemoteEnvironments(shouldShowRemoteEnvironments(body))
+        setStatusFailed(body?.ok !== true)
         if (body?.ok === true) {
           setGatewayReachable(body.gatewayReachable === true)
-          setViaGateway(body.viaGateway === true)
+          setRemoteStatus(body.viaGateway === true ? body : undefined)
           setHostedStatus(body.gateway?.hosted ?? null)
           setHostedGuidance(body.hostedGuidance ?? null)
           const derived = deriveSettingsView(body, { now: Date.now() })
@@ -984,15 +986,22 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           setBridgeRows(parsed)
         }
       }
-      if (mine === hostTicketRef.current) setStatusLoaded(true)
     } catch {
-      if (mine === hostTicketRef.current) setShowRemoteEnvironments(false)
+      if (mine === hostTicketRef.current) {
+        setShowRemoteEnvironments(false)
+        setStatusFailed(true)
+      }
     }
-  }, [])
+  }, [viaGateway])
 
   const refreshPeerOverview = useCallback(async (): Promise<void> => {
+    if (viaGateway) {
+      setPeerRefreshing(true)
+      try { await loadHostStatus() } finally { setPeerRefreshing(false) }
+      return
+    }
     await Promise.all([loadPeerStatus({ manual: true }), loadHostStatus()])
-  }, [loadPeerStatus, loadHostStatus])
+  }, [viaGateway, loadPeerStatus, loadHostStatus])
 
   const saveSelfDeviceName = async (draft: string): Promise<void> => {
     const trimmed = draft.trim()
@@ -1051,6 +1060,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       return () => clearInterval(handle)
     }
     if (effectivePeer) {
+      // Paired browsers get the aggregate from the admin poll below.
+      if (viaGateway) return
       void loadPeerStatus()
       const handle = setInterval(() => { void loadPeerStatus() }, 5000)
       return () => clearInterval(handle)
@@ -1058,7 +1069,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     void loadHostStatus()
     const handle = setInterval(() => { void loadHostStatus() }, 5000)
     return () => clearInterval(handle)
-  }, [effectiveClient, effectivePeer, loadClientStatus, loadPeerStatus, loadHostStatus])
+  }, [effectiveClient, effectivePeer, viaGateway, loadClientStatus, loadPeerStatus, loadHostStatus])
 
   const runDeviceAction = async (payload: Record<string, unknown>): Promise<void> => {
     setDeviceBusy(true)
@@ -1923,7 +1934,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const hasSavedHostConfig = hostSavedInSession
     || config.rowValue('role') === 'host'
     || (typeof config.rowValue('ingressPublicUrl') === 'string' && (config.rowValue('ingressPublicUrl') as string).trim() !== '')
-  const configured = isWizardConfigured({
+  const configured = viaGateway || isWizardConfigured({
     effectiveClient,
     wizardStatus,
     pairedDeviceCount: webDeviceCount + desktopDevices.length,
@@ -1936,11 +1947,17 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   })
 
   const statusSummary = (() => {
+    if (viaGateway) {
+      return statusFailed
+        ? { state: 'pending' as const, text: t('wizard.statusUnavailable') }
+        : { state: 'pass' as const, text: t('wizard.pwaConnected') }
+    }
     if (effectivePeer) {
       // PG-9: the header badge mirrors the network admission state — green
       // once authorized, amber while joining or reconnecting, red on the
       // terminal verdicts.
-      const state = peerView?.gatewayState ?? 'unconfigured'
+      if (peerView === undefined) return { state: 'pending' as const, text: t('wizard.statusUnavailable') }
+      const state = peerView.gatewayState
       const light = state === 'authorized' ? 'pass' : state === 'mismatch' || state === 'revoked' || state === 'paused' || state === 'identity-error' ? 'fail' : 'pending'
       return {
         state: light as 'pass' | 'pending' | 'fail',
@@ -1994,17 +2011,36 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   // handshakes completed and syncing MAY START, never that session data has
   // finished synchronizing.
   const peerDevices: readonly PeerDeviceView[] = peerView?.peers ?? []
-  const peerSelfJoined = peerView?.configured === true && (peerView.gatewayState === 'authorized' || peerView.gatewayState === 'paused')
+  const remotePeer = remoteStatus?.peerOverview
+  const peerGatewayState = viaGateway ? remotePeer?.gatewayState : peerView?.gatewayState
+  const peerSelfJoined = peerGatewayState === 'authorized' || peerGatewayState === 'paused'
   const peerSummary = derivePeerOverviewSummary(peerDevices, {
     maxServers: peerView?.maxServers,
     mountedCount: peerView?.mountedCount,
     limitReached: peerView?.limitReached,
     maxPeers: peerView?.maxPeers,
   }, { includeSelf: peerSelfJoined })
-  const peerGatewayState = peerView?.gatewayState ?? 'unconfigured'
+  // A missing remote summary (e.g. an older host) says nothing about
+  // membership. Keep the read-only counts separate from the local roster.
+  const peerCounts = viaGateway ? remotePeer : peerView && { ...peerSummary, peerCount: peerDevices.length }
+  const networkCount = viaGateway
+    ? remotePeer && peerSelfJoined ? remotePeer.peerCount + 1 : undefined
+    : peerView && peerSummary.totalCount
+  const onlineCount = peerCounts && peerCounts.directCount + peerCounts.relayCount
+  const peerNetworkText = peerGatewayState === undefined ? t('wizard.statusUnavailable')
+    : peerGatewayState === 'unconfigured' ? t('wizard.overview.peerNetworkNone')
+    : viaGateway && peerGatewayState === 'authorized' ? t('wizard.peer.pairing.online')
+    : peerStateCopy(peerGatewayState, t, peerView?.deniedReason, peerView?.pauseReason)
+  const allPeersOnline = remotePeer && remotePeer.peerCount > 0 && onlineCount === remotePeer.peerCount
+  const peerConnectionLight = viaGateway ? (allPeersOnline ? 'pass' : 'pending') : peerSummary.connectionLight
+  const currentOrigin = viaGateway && typeof window !== 'undefined' ? window.location?.origin : undefined
+  const peerIdentity = hostName.trim() !== ''
+    ? `${hostName.trim()}${peerView?.nodeId ? ` · ${peerView.nodeId}` : ''}`
+    : peerView?.configured === false ? t('wizard.peer.notJoined') : peerView?.nodeId
+  const gatewayPort = viaGateway ? remoteStatus.gateway?.port : upstreamPortOf(wizardStatus)
   const peerLights = derivePeerWizardLights({
     identityReady: (peerView?.nodeId ?? '') !== '',
-    gatewayState: peerGatewayState,
+    gatewayState: peerGatewayState ?? 'unconfigured',
     mismatchCount: peerSummary.mismatchCount,
     limitReached: peerSummary.limitReached,
     sync: peerView?.sync,
@@ -2350,7 +2386,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         </div>
       </div>
 
-      {statusLoaded && viaGateway && !effectiveClient ? <p className="zr-wizard-notice" data-tone="error">{t('wizard.remoteOnly')}</p> : null}
+      {viaGateway ? <p className="zr-wizard-notice" data-tone={statusFailed ? 'error' : undefined}>
+        {t(statusFailed ? 'settings.refreshFailed' : 'wizard.remoteOnly')}
+      </p> : null}
       {!viaGateway && telemetryPreview?.prompted === false && telemetryPreview?.envDisabled !== true && telemetryPreview?.enabled !== false && telemetryPreview?.optedOut !== true ? (
         <div className="zr-wizard-telemetryBanner" data-zen-remote="wizard-telemetry-banner">
           <p className="zr-wizard-telemetryTitle">{t('wizard.telemetryBannerTitle')}</p>
@@ -2565,18 +2603,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                     </button>
                   </div>
                 ) : (
-                  <p className="zr-wizard-overviewSub">
-                    {hostName.trim() !== ''
-                      ? `${hostName.trim()}${peerView?.nodeId ? ` · ${peerView.nodeId}` : ''}`
-                      : (peerView?.configured === true ? peerView.nodeId : t('wizard.peer.notJoined'))}
-                  </p>
+                  <p className="zr-wizard-overviewSub">{viaGateway ? hostName.trim() || currentOrigin : peerIdentity}</p>
                 )}
               </div>
               <div className="zr-wizard-overviewItem">
                 <p className="zr-wizard-overviewLabel">{t('wizard.overview.peerNetworkLabel')}</p>
                 <p className="zr-wizard-overviewValue">
                   <span className="zr-wizard-dot" data-state={peerLights.admission} />
-                  <span>{(peerView?.configured === true || peerView?.gatewayState === 'identity-error') ? peerStateCopy(peerView!.gatewayState, t, peerView!.deniedReason, peerView!.pauseReason) : t('wizard.overview.peerNetworkNone')}</span>
+                  <span>{peerNetworkText}</span>
                 </p>
                 <p className="zr-wizard-overviewSub">{peerView?.networkId !== undefined ? peerView.networkId : ''}</p>
                 {peerView?.gatewayState === 'paused' && peerView.pauseReason === 'quota' ? (
@@ -2613,16 +2647,16 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
               <div className="zr-wizard-overviewItem">
                 <p className="zr-wizard-overviewLabel">{t('wizard.overview.peerConnLabel')}</p>
                 <p className="zr-wizard-overviewValue">
-                  <span className="zr-wizard-dot" data-state={peerSummary.connectionLight} />
+                  <span className="zr-wizard-dot" data-state={peerConnectionLight} />
                   <span>
-                    {peerDevices.length === 0
+                    {peerCounts === undefined ? t('wizard.statusUnavailable') : onlineCount === 0
                       ? t('wizard.overview.peerConnNone')
-                      : t('wizard.overview.peerConnSummary', { direct: String(peerSummary.directCount), relay: String(peerSummary.relayCount) })}
+                      : t('wizard.overview.peerConnSummary', { direct: String(peerCounts.directCount), relay: String(peerCounts.relayCount) })}
                   </span>
                 </p>
                 <p className="zr-wizard-overviewSub">
-                  {peerDevices.length > 0
-                    ? t('wizard.overview.peerDiscoveredCount', { total: String(peerDevices.length) })
+                  {peerCounts && peerCounts.peerCount > 0 && networkCount !== undefined
+                    ? t('wizard.overview.peerDiscoveredCount', { total: String(peerCounts.peerCount) })
                     : ''}
                 </p>
               </div>
@@ -2632,6 +2666,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   <button
                     type="button"
                     className="zr-wizard-linkBtn"
+                    disabled={disabled}
                     onClick={() => {
                       setPeerActionFailed(false)
                       setPeerNotice(undefined)
@@ -2642,16 +2677,16 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   </button>
                 </div>
                 <p className="zr-wizard-overviewValue" data-limit={peerSummary.limitReached ? 'true' : undefined}>
-                  <span className="zr-wizard-dot" data-state={peerSummary.devicesLight} />
+                  <span className="zr-wizard-dot" data-state={viaGateway ? peerLights.admission : peerSummary.devicesLight} />
                   <span>
-                    {peerView !== undefined
-                      ? t('wizard.overview.peerNetworkCount', { count: String(peerSummary.totalCount) })
-                      : '—'}
+                    {networkCount !== undefined
+                      ? t('wizard.overview.peerNetworkCount', { count: String(networkCount) })
+                      : t('wizard.statusUnavailable')}
                   </span>
                 </p>
-                {peerSummary.mountedCount !== undefined ? (
+                {peerCounts?.mountedCount !== undefined ? (
                   <p className="zr-wizard-overviewSub">
-                    {t('wizard.overview.peerMountedCount', { count: String(peerSummary.mountedCount) })}
+                    {t('wizard.overview.peerMountedCount', { count: String(peerCounts.mountedCount) })}
                   </p>
                 ) : null}
                 {peerSummary.limitReached === true || peerSummary.mismatchCount > 0 ? (
@@ -2743,6 +2778,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 <button
                   type="button"
                   className="zr-wizard-btn"
+                  disabled={disabled}
                   onClick={() => openWizardAt('pick', { role: 'peer' })}
                 >
                   {t('wizard.peer.switchRole')}
@@ -2750,6 +2786,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 <button
                   type="button"
                   className="zr-wizard-btn"
+                  disabled={disabled}
                   onClick={() => {
                     setPeerFail(null)
                     let isOfficialPeer = false
@@ -2785,7 +2822,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 <button
                   type="button"
                   className="zr-wizard-btn"
-                  disabled={peerView?.configured !== true}
+                  disabled={disabled || peerView?.configured !== true}
                   onClick={() => {
                     if (!window.confirm(t('wizard.peer.leaveConfirm'))) return
                     void runPeerLeave()
@@ -2985,8 +3022,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   ) : (
                     <>
                       <div className="zr-wizard-serviceInfo">
-                        <span className="zr-wizard-dot" data-state="pending" />
-                        <span className="zr-wizard-lightName">{t('wizard.peer.pwaAwaitingGateway')}</span>
+                        <span className="zr-wizard-dot" data-state={viaGateway ? statusSummary.state : 'pending'} />
+                        <span className="zr-wizard-lightName">{viaGateway ? statusSummary.text : t('wizard.peer.pwaAwaitingGateway')}</span>
                       </div>
                       {allDevices.length > 0 ? (
                         <div className="zr-wizard-row">
@@ -3023,7 +3060,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   <span className="zr-wizard-dot" data-state={gatewayReachable ? 'pass' : 'fail'} />
                   <span>
                     {gatewayReachable
-                      ? t('wizard.overview.gatewayReady', { port: String(upstreamPortOf(wizardStatus)) })
+                      ? t('wizard.overview.gatewayReady', { port: String(gatewayPort ?? '—') })
                       : t('wizard.overview.gatewayDown')}
                   </span>
                 </p>
@@ -3033,9 +3070,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 <p className="zr-wizard-overviewLabel">{t('wizard.overview.ingressLabel')}</p>
                 <p className="zr-wizard-overviewValue">
                   <span className="zr-wizard-dot" data-state={statusSummary.state === 'pass' ? 'pass' : 'pending'} />
-                  <span>{pathName(path)}</span>
+                  <span>{viaGateway ? statusSummary.text : pathName(path)}</span>
                 </p>
-                <p className="zr-wizard-overviewSub">{resolvedHostEndpoint}</p>
+                <p className="zr-wizard-overviewSub">{viaGateway ? currentOrigin : resolvedHostEndpoint}</p>
               </div>
               <div className="zr-wizard-overviewItem">
                 <div className="zr-wizard-overviewHead">
@@ -3061,7 +3098,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       : t('wizard.overview.devicesNone')}
                   </span>
                 </p>
-                <p className="zr-wizard-overviewSub">{statusSummary.text}</p>
+                {!viaGateway ? <p className="zr-wizard-overviewSub">{statusSummary.text}</p> : null}
               </div>
             </div>
 
