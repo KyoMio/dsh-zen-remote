@@ -409,6 +409,48 @@ test('③ no unjustified deep child-combinator chains or nested :has() depth gue
   )
 })
 
+// A phase can contain both the navigation bar and a question card. Catch
+// copies of the slot selector too, so CSS and imperative lookups move together.
+function rawConversationHeaders(file, text) {
+  if (file === 'src/client/compat/conversation-header.ts' || !/\bheader\b/.test(text)) return []
+  const hits = []
+  const inspect = (literal, line) => {
+    const clean = literal.replace(/\/\*[\s\S]*?\*\//g, (comment) => comment.replace(/[^\n]/g, ' '))
+    const candidates = [
+      /\[data-(?:phase|mobile-view)\b[^\]]*\]\s*(?:>\s*)?header\b/,
+      /\[data-mobile-nav=["']frame["']\](?::not\([^)]*\))?\s+header\b/,
+      /\[data-slot=["']conversation\.header["']\]\s+header\b/,
+      /^header\s+\[role=["']tablist["']\]/,
+    ]
+    for (const pattern of candidates) {
+      const match = pattern.exec(clean)
+      if (!match) continue
+      const at = line + clean.slice(0, match.index).split('\n').length - 1
+      hits.push(`${file}:${at} ${match[0]}`)
+    }
+  }
+  if (file.endsWith('.css')) {
+    inspect(text, 1)
+  } else {
+    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    const visit = (node) => {
+      if (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node)) inspect(node.text, lineOf(sf, node))
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return hits
+}
+
+test('③ conversation header selectors share one host slot boundary', () => {
+  // e4fef7ad: both the overlay and the home hide rule could reach the question card.
+  assert.equal(rawConversationHeaders('overlay.ts', "const HEADER = '[data-phase] header'").length, 1)
+  assert.equal(rawConversationHeaders('home.css', '[data-mobile-nav="frame"] header[class*="_header"] { display:none }').length, 1)
+  const files = [...srcFiles.filter((f) => f.startsWith('src/client/')), 'pwa/app.css']
+  const hits = files.flatMap((file) => rawConversationHeaders(file, read(file)))
+  assert.deepEqual(hits, [], '会话顶栏必须引用 src/client/compat/conversation-header.ts 的 CONVERSATION_HEADER，裸 header 会误选提问抽屉。')
+})
+
 // ---------------------------------------------------------------------------
 // ④ via 拒止墙完整性 — BEHAVIORAL: the real handlers run over real sockets
 // with recording stubs so every managed route must reject via-gateway BEFORE

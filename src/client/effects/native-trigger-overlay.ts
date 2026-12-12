@@ -1,3 +1,4 @@
+import { CONVERSATION_HEADER as HEADER } from '../compat/conversation-header.ts'
 /**
  * Lay each official header trigger transparently over the activity pill that
  * stands in for it, so a real finger tap lands on the official element.
@@ -24,7 +25,6 @@
 import type { ClientContext } from '../compat/types.ts'
 
 const PHONE = '(max-width: 767px)'
-const HEADER = '[data-slot="conversation.header"] header'
 
 const PAIRS: ReadonlyArray<{ pill: string, trigger: string }> = [
   {

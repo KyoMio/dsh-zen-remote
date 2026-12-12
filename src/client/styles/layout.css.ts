@@ -1,3 +1,5 @@
+import { CONVERSATION_HEADER } from '../compat/conversation-header.ts'
+
 // layout — split from src/client/mobile.css.ts (2026-08-16), order preserved.
 // Do not reorder: styles/index.ts concatenates in this exact order.
 
@@ -236,14 +238,14 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
      Session log capsule removed from the header (relocated to the drawer
      footer). The question composer also has a header and _headerActions
      under the same data-phase. Scope the reflow to the navigation slot. */
-  [data-slot="conversation.header"] header {
+  ${CONVERSATION_HEADER} {
     padding-right: 12px !important;
   }
   /* Give the title row a lane clear of the absolutely-placed toggle, then
      balance the header: with header padding-right 12px, a 20px left
      padding puts the title's geometric center exactly on the viewport
      center (measured 195/195 at 390px). */
-  [data-slot="conversation.header"] header > :first-child {
+  ${CONVERSATION_HEADER} > :first-child {
     padding-left: 20px !important;
   }
   /* The directory toggle sits at the far left of the header (the header
@@ -266,7 +268,7 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
     top: auto !important;
     z-index: auto !important;
   }
-  [data-slot="conversation.header"] header [class$="_headerActions"] {
+  ${CONVERSATION_HEADER} [class$="_headerActions"] {
     flex: 0 1 auto !important;
     min-width: 0 !important;
     margin-left: auto !important;
@@ -275,7 +277,7 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
   /* The session title/crumb must yield space on mobile so the mode label and
      subagent cluster are not squeezed to a single letter. Cap it at ~24vw and
      let it truncate with ellipsis. */
-  [data-slot="conversation.header"] header [class$="_crumbs"] {
+  ${CONVERSATION_HEADER} [class$="_crumbs"] {
     flex: 0 1 auto !important;
     min-width: 0 !important;
     max-width: 24vw !important;
@@ -285,7 +287,7 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
      block container, keep its icon absolutely positioned on the left, and let
      it size naturally up to 42vw so the mode name stays readable while the
      subagent/Files cluster still fits on a phone. */
-  [data-slot="conversation.header"] header [class$="_label"]:has(> svg) {
+  ${CONVERSATION_HEADER} [class$="_label"]:has(> svg) {
     order: 1 !important;
     flex: 0 1 auto !important;
     min-width: 0 !important;
@@ -299,7 +301,7 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
     text-overflow: ellipsis !important;
     white-space: nowrap !important;
   }
-  [data-slot="conversation.header"] header [class$="_label"]:has(> svg) > svg {
+  ${CONVERSATION_HEADER} [class$="_label"]:has(> svg) > svg {
     position: absolute !important;
     left: 0 !important;
     top: 50% !important;
@@ -307,7 +309,7 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
   }
   /* Subagent/jobs helpers: keep their triggers on one line and never let the
      row grow artificial empty space. */
-  [data-slot="conversation.header"] header [class$="_root"]:has(> button[class$="_trigger"]) {
+  ${CONVERSATION_HEADER} [class$="_root"]:has(> button[class$="_trigger"]) {
     order: 2 !important;
     flex: 0 0 auto !important;
     min-width: max-content !important;
@@ -318,17 +320,17 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
        fully on screen and never clips the tree's status dots. */
     position: static !important;
   }
-  [data-slot="conversation.header"] header [class$="_root"]:has(> button[class$="_trigger"]) > button,
-  [data-slot="conversation.header"] header [class$="_root"]:has(> button[class$="_trigger"]) > button * {
+  ${CONVERSATION_HEADER} [class$="_root"]:has(> button[class$="_trigger"]) > button,
+  ${CONVERSATION_HEADER} [class$="_root"]:has(> button[class$="_trigger"]) > button * {
     white-space: nowrap !important;
   }
-  [data-slot="conversation.header"] header [data-mobile-nav="files"] {
+  ${CONVERSATION_HEADER} [data-mobile-nav="files"] {
     order: 3 !important;
     flex: 0 0 auto !important;
   }
   /* Session log download: gone from the header row on mobile (the utilities
      seat holds only the session-log-export capsule). */
-  [data-slot="conversation.header"] header > :first-child > :last-child {
+  ${CONVERSATION_HEADER} > :first-child > :last-child {
     display: none !important;
   }
 
@@ -342,7 +344,7 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
      clamp the width, instead of right-aligning to a trigger near the right
      edge (which pushed the panel left off-screen and clipped the status dots).
      Also cap the height so the panel does not run into the composer/task bar. */
-  [data-slot="conversation.header"] header [class$="_menu"] {
+  ${CONVERSATION_HEADER} [class$="_menu"] {
     left: 8px !important;
     right: auto !important;
     width: min(336px, calc(100vw - 16px)) !important;

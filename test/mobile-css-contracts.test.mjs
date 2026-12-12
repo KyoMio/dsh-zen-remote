@@ -75,13 +75,7 @@ test('standalone phone keeps an opaque sample at the top even with zero safe-are
   assert.ok(height >= 6 && height <= 8, 'cover WebKit’s 4–6px sample without covering the title')
 })
 
-test('conversation header styling and its fade stay out of the rc.1 question composer', () => {
-  // The conversation.header and conversation.composer slots both contain a
-  // header with a _headerActions group inside the same active [data-phase].
-  for (const sheet of [LAYOUT_CSS, HOME_CSS, HEADER_CSS, INFO_CSS, MISC_CSS]) {
-    const css = sheet.replace(/\/\*[\s\S]*?\*\//g, '')
-    assert.doesNotMatch(css, /\[data-phase(?:="[^"]+")?\]\s+header\b|\[data-mobile-nav="frame"\]\S*\s+header\[class\*="_header"\]/)
-  }
+test('the message fade belongs to the active session header', () => {
   const fade = ruleBody(HEADER_CSS, '[data-mobile-view="session"] [data-phase="active"] [data-slot="conversation.header"] header:not([class$="_headerBlank"])::after', 'active session fade')
   assert.match(fade, /top:\s*100%/)
   assert.match(fade, /background:\s*linear-gradient\(/)

@@ -85,6 +85,7 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 | CLI 官方 OAuth 取消隔离（不复用已中止 `abortSignal`、仅挂起握手清理）、Web/CLI `/edge/v1/ping` 探测安全齐平、`setup` 参数透传与预检前语言选择、命令层零裸 ANSI | `test/architecture-guardrails.test.cjs` ⑫ + `test/cli-peer-commands.test.cjs` + `test/cli-setup.test.cjs`（`pnpm test`） |
 | 手机 PWA 界面去术语、Peer/Host 通道 UI 隔离、内置证书泛域只读锁定、`DeviceDetail` 6 栏网格 + 独立 `PwaMobileCard` 与 `builtInPwaTunnel` 可选装配边界 | `test/architecture-guardrails.test.cjs` ⑬ + `gateway-server/test/pwa-tunnel.test.mjs`（`pnpm test`） |
 | 远程访问方法双表同步、插件适配器可插拔 | `test/intercept-core.test.cjs`、`test/adapters-pluggable.test.cjs`（`pnpm test`） |
+| 会话顶栏排版、标签和按钮查找共用 `src/client/compat/conversation-header.ts` 的 `CONVERSATION_HEADER`，提问卡片的 `header` 保留宿主样式 | `test/architecture-guardrails.test.cjs` ③、`test/native-trigger-overlay.test.cjs`（`pnpm test`） |
 | 手机/平板安全区、实色 `sticky` 顶栏、`standalone` 底栏留白与手机端隐藏浮动底部面板开关（`[data-dsh-dock-fallback]` / `[data-dsh-bottom-toggle]`） | `test/mobile-css-contracts.test.mjs`、`scripts/check-tablet-safe-area.mjs`（`pnpm test`） |
 
 ## 深度文档

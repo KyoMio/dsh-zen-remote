@@ -249,8 +249,8 @@ async function bootOverlay({ phone, ...treeOpts }) {
 
 const OVERLAY_SRC = readFileSync(join(ROOT, 'src', 'client', 'effects', 'native-trigger-overlay.ts'), 'utf8')
 const HEADER_TSX = readFileSync(join(ROOT, 'src', 'client', 'MobileSessionHeader.tsx'), 'utf8')
-const HEADER_CSS = readFileSync(join(ROOT, 'src', 'client', 'styles', 'header.css.ts'), 'utf8')
-const LAYOUT_CSS = readFileSync(join(ROOT, 'src', 'client', 'styles', 'layout.css.ts'), 'utf8')
+const { HEADER_CSS } = require('../src/client/styles/header.css.ts')
+const { LAYOUT_CSS } = require('../src/client/styles/layout.css.ts')
 const phone = HEADER_CSS.slice(HEADER_CSS.indexOf('@media (max-width: 767px)'))
 
 test('both the overlay and the fallback check use lockstep tree/dialog and non-panel/non-schedule selectors', () => {

@@ -1,3 +1,5 @@
+import { CONVERSATION_HEADER } from '../compat/conversation-header.ts'
+
 // home — phone-only app shell (S1, 2026-08-17): the full-screen session list
 // and the two-level page stack. Appended LAST so its rules win the ties
 // against the shared <=1023px block in layout/compat/misc.
@@ -172,8 +174,8 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
      that header stays tappable, and going back hides it once more).
      The conversation.header slot excludes the question card, which also
      has a header with the _header class suffix. */
-  [data-mobile-nav="frame"]:not([data-mobile-view="session"]) [data-slot="conversation.header"] header,
-  body:has([data-mobile-nav="home"]:not([data-view="session"])) [data-mobile-nav="frame"] [data-slot="conversation.header"] header {
+  [data-mobile-nav="frame"]:not([data-mobile-view="session"]) ${CONVERSATION_HEADER},
+  body:has([data-mobile-nav="home"]:not([data-view="session"])) [data-mobile-nav="frame"] ${CONVERSATION_HEADER} {
     display: none !important;
   }
   @media (prefers-reduced-motion: reduce) {

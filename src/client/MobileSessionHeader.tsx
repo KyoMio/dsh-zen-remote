@@ -1,3 +1,4 @@
+import { CONVERSATION_HEADER as HEADER } from './compat/conversation-header.ts'
 import { useEffect, useState } from 'react'
 import type { ReactElement } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
@@ -66,7 +67,6 @@ type ActivityState = 'running' | 'done' | 'warning'
  * trigger's own class has no such tail, so anchor on the trigger and reach
  * the root through `:has()` instead of naming it.
  */
-const HEADER = '[data-slot="conversation.header"] header'
 /* UX-2 (2026-11-04): narrowed by the action-button class tail. The bare
    `button[aria-haspopup="tree"]` matched the breadcrumb's parent-session
    switcher first (`…_switcherTrigger` — also a tree popup), so both the
