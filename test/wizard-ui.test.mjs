@@ -3091,8 +3091,13 @@ test('registerGatewayWizard saveRowFields rejects on mutate=false; GatewayWizard
       const dialog = hw.collectNodes(hw.getTree(), (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'wizard.advancedModal.title')[0]
       assert.ok(hw.textOf(dialog).includes('settings.telemetry.hint'), 'Advanced modal must show disclosure hint next to toggle')
       assert.ok(hw.collectNodes(dialog, (n) => n.type === 'a' && n.props.href === 'settings.telemetry.privacyPolicyUrl').length)
-      const sw = hw.collectNodes(dialog, (n) => n.type === hw.SwitchStub && n.props.label === 'settings.telemetry.toggle')[0]
-      assert.equal(sw.props.checked, false, 'Wizard switch must bind to effectiveEnabled=false even when row still has true')
+      // The saved row is true until the local HTTP preview returns the CLI override.
+      let sw
+      await t.waitFor(() => {
+        hw.renderCycle()
+        sw = hw.collectNodes(hw.getTree(), (n) => n.type === hw.SwitchStub && n.props.label === 'settings.telemetry.toggle')[0]
+        assert.equal(sw.props.checked, false, 'Wizard switch must bind to effectiveEnabled=false even when row still has true')
+      }, { interval: 15 })
 
       await sw.props.onChange(true)
       await hw.settle()
@@ -3253,7 +3258,10 @@ test('registerGatewayWizard saveRowFields rejects on mutate=false; GatewayWizard
       try {
         const ui2 = await mountSurface(host2)
         assert.equal(host2.tc.preview().effectiveEnabled, false)
-        assert.equal(ui2.findToggle().toggle.props.checked, false, `${surface}: restarted UI must reflect effectiveEnabled=false despite stale row`)
+        await t.waitFor(() => {
+          ui2.h.renderCycle()
+          assert.equal(ui2.findToggle().toggle.props.checked, false, `${surface}: restarted UI must reflect effectiveEnabled=false despite stale row`)
+        }, { interval: 15 })
         host2.tc.recordError({ subsystem: 'push', errorCode: 'push_failed' })
         await fake.advanceBy(60_000)
         assert.equal(outbound.length, 0, `${surface}: restarted host must send 0 outbound packets`)
