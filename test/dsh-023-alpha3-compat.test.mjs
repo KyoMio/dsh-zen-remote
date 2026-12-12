@@ -9,11 +9,12 @@ import { INFO_CSS } from '../src/client/styles/info.css.ts'
 
 const ROOT = join(import.meta.dirname, '..')
 
-test('D23-a3 manifest: peerDependencies.react admits React 18 and 19 and engines.dsh admits 0.2.3-alpha.3', () => {
+test('D23-a3 manifest: peerDependencies.react admits React 18 and 19 and engines.dsh admits 0.3.0-alpha.1', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
   assert.match(pkg.peerDependencies.react, /\^18\.2\.0/)
   assert.match(pkg.peerDependencies.react, /\^19\.0\.0/)
-  assert.equal(pkg.engines.dsh, '>=0.2.1-alpha.2 <0.3.0-0')
+  assert.equal(pkg.engines.dsh, '>=0.2.1-alpha.2 <0.4.0-0')
+  assert.match(pkg.peerDependencies['@deepseek-ai/dsh-session'], /\^0\.3\.0-alpha\.1/)
 })
 
 test('D23-a3 module loader: lib/client.js registers via __ModuleLoader__.load and requires only platform externals', () => {
