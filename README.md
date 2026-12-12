@@ -216,7 +216,7 @@ docker run -d --name zr-gateway \
 ```
 
 - **First boot**: check `docker logs zr-gateway` for the one-time initial password of `admin@local`, sign in at `http://<host>:19393/`, create a virtual network, and generate and copy a `zr-net://…` invite link.
-- **Native TLS, wildcard mobile PWA tunnel & hot updates** (wildcard mobile access requires upcoming plugin and gateway releases): supports single-port built-in HTTPS/WSS on `19393/tcp`, **1 wildcard HTTPS certificate enabling scan-to-open phone PWA across every joined peer** (auto-locking base domain from built-in cert + standalone Device Detail `Mobile access` card for custom subdomains & `?grant=` QR links), container hot-updates with 15s automatic rollback, five-state member admission (`pending` / `authorized` / `paused` / `mismatch` / `revoked`), dual-UDP STUN coordination (`19393/udp` + `19394/udp`), and gateway-pushed direct RTT caps (`peerDirectMaxRttMs`). See [`gateway-server/README.md`](gateway-server/README.md).
+- **Native TLS, wildcard mobile PWA tunnel & hot updates** (wildcard mobile access requires plugin 3.1.0 and gateway 0.2.6 or later): supports single-port built-in HTTPS/WSS on `19393/tcp`, **1 wildcard HTTPS certificate enabling scan-to-open phone PWA across every joined peer** (auto-locking base domain from built-in cert + standalone Device Detail `Mobile access` card for custom subdomains & `?grant=` QR links), container hot-updates with 15s automatic rollback, five-state member admission (`pending` / `authorized` / `paused` / `mismatch` / `revoked`), dual-UDP STUN coordination (`19393/udp` + `19394/udp`), and gateway-pushed direct RTT caps (`peerDirectMaxRttMs`). See [`gateway-server/README.md`](gateway-server/README.md).
 
 #### 3. Join from DSH UI or Headless CLI
 

@@ -216,7 +216,7 @@ docker run -d --name zr-gateway \
 ```
 
 - **首次启动**：通过 `docker logs zr-gateway` 获取 `admin@local` 一次性初始密码，浏览器打开 `http://<主机>:19393/` 登录并创建虚拟网络，按需生成并复制 `zr-net://…` 邀请链接。
-- **内置原生 TLS、泛域名手机 PWA 隧道与热更新**（泛域名手机通道尚未发布，需配套升级插件和网关）：支持 `19393/tcp` 单端口内置 HTTPS/WSS、**1 张泛域名证书让全网电脑零本地隧道直接扫码进手机 PWA**（自动锁定证书泛域名 + 支持控制台独立卡片自定义子域名与生成 `?grant=` 二维码）、容器内自动热更新与 15 秒失败自动回滚、五态成员准入（`待审批` / `已授权` / `已暂停` / `身份变更` / `已吊销`）、双 UDP 口 STUN 协调（`19393/udp` + `19394/udp`）与网关统一下发直连延迟上限（`peerDirectMaxRttMs`）。详见 [`gateway-server/README.zh-CN.md`](gateway-server/README.zh-CN.md)。
+- **内置原生 TLS、泛域名手机 PWA 隧道与热更新**（泛域名手机通道需搭配插件 3.1.0 和网关 0.2.6 或以上版本）：支持 `19393/tcp` 单端口内置 HTTPS/WSS、**1 张泛域名证书让全网电脑零本地隧道直接扫码进手机 PWA**（自动锁定证书泛域名 + 支持控制台独立卡片自定义子域名与生成 `?grant=` 二维码）、容器内自动热更新与 15 秒失败自动回滚、五态成员准入（`待审批` / `已授权` / `已暂停` / `身份变更` / `已吊销`）、双 UDP 口 STUN 协调（`19393/udp` + `19394/udp`）与网关统一下发直连延迟上限（`peerDirectMaxRttMs`）。详见 [`gateway-server/README.zh-CN.md`](gateway-server/README.zh-CN.md)。
 
 #### 3. 在 DSH 界面或终端一键入网
 
