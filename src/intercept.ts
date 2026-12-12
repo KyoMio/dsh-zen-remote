@@ -4334,8 +4334,14 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       const message = code === 'not-shared' ? copy().closed : messageOf(error)
       const rawDetails = error instanceof RelayError && isPlainObject(error.details) ? error.details : {}
       let details = rawDetails
+      if (endpoint === 'rewind/rewind' && code === 'session/workspace-attach-failed') {
+        return {
+          ok: false,
+          error: { code: 'gateway/internal', message: 'rewind failed: workspace attachment failed', details: {} },
+        }
+      }
       if (
-        (endpoint === 'session/create' || endpoint === 'session/fork' || endpoint === 'sidechat/fork' || endpoint === 'rewind/rewind') &&
+        (endpoint === 'session/create' || endpoint === 'session/fork' || endpoint === 'sidechat/fork') &&
         code === 'session/workspace-attach-failed' &&
         typeof rawDetails.sessionId === 'string' &&
         rawDetails.sessionId !== ''

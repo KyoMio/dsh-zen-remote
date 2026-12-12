@@ -2939,7 +2939,8 @@ test('0.3.0-alpha.1: agentPresets/composed, sidechat/archiveUnused, terminal/han
   assert.equal(handBackRes.value, 'needs-confirmation')
 
   // rewind/rewind: unwraps request.sessionId, virtualizes newSessionId, keeps sourceArchived,
-  // and virtualizes rewind/in-flight, session/fork-unavailable & session/workspace-attach-failed details.
+  // virtualizes rewind/in-flight & session/fork-unavailable details, and turns
+  // session/workspace-attach-failed into terminal gateway/internal.
   relay.invokeValues['rewind/rewind'] = { newSessionId: 'rewound-9', sourceArchived: true }
   const rewindOk = await gateway.rpcBridge(
     'rewind/rewind',
@@ -2955,11 +2956,6 @@ test('0.3.0-alpha.1: agentPresets/composed, sidechat/archiveUnused, terminal/han
   for (const [code, details, expectedDetails] of [
     ['rewind/in-flight', { sessionId: LOCAL_ID }, { sessionId: VIRTUAL_ID }],
     ['session/fork-unavailable', { sessionId: LOCAL_ID }, { sessionId: VIRTUAL_ID }],
-    [
-      'session/workspace-attach-failed',
-      { sessionId: 'rewound-10', workspaceId: 'ws-9' },
-      { sessionId: toVirtual(SERVER_ID, 'rewound-10'), workspaceId: toVirtual(SERVER_ID, 'ws-9') },
-    ],
   ]) {
     relay.invokeThrow = new RelayError(code, 'err', 200, undefined, details)
     const errRes = await gateway.rpcBridge(
@@ -2972,6 +2968,37 @@ test('0.3.0-alpha.1: agentPresets/composed, sidechat/archiveUnused, terminal/han
     assert.equal(errRes.error.code, code)
     assert.deepEqual(errRes.error.details, expectedDetails, code)
   }
+
+  relay.invokeThrow = new RelayError(
+    'session/workspace-attach-failed',
+    'session "rewound-10" could not attach to workspace "ws-9"',
+    200,
+    undefined,
+    { sessionId: 'rewound-10', workspaceId: 'ws-9' },
+  )
+  const attachErrRes = await gateway.rpcBridge(
+    'rewind/rewind',
+    { args: { request: { sessionId: VIRTUAL_ID, retractedUserMessageId: 'msg-2' } } },
+    undefined,
+    undefined,
+  )
+  assert.deepEqual(attachErrRes, {
+    ok: false,
+    error: { code: 'gateway/internal', message: 'rewind failed: workspace attachment failed', details: {} },
+  })
+  assert.equal(attachErrRes.error.message.includes('rewound-10'), false)
+  assert.equal(attachErrRes.error.message.includes('ws-9'), false)
+
+  relay.invokeThrow = new RelayError('not-shared', 'not-shared', 403)
+  const notSharedErrRes = await gateway.rpcBridge(
+    'rewind/rewind',
+    { args: { request: { sessionId: VIRTUAL_ID, retractedUserMessageId: 'msg-3' } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(notSharedErrRes.ok, false)
+  assert.equal(notSharedErrRes.error.code, 'not-shared')
+  assert.deepEqual(notSharedErrRes.error.details, {})
 
   handle.uninstall()
 })

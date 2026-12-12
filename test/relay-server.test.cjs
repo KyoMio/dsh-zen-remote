@@ -3199,7 +3199,7 @@ test('0.3.0-alpha.1 rewind/rewind: shares deferred child on success, preserves m
     }
   }
 
-  // 2. Child manually revoked during archival is not re-shared on completion
+  // 2. Child manually revoked during archival returns 403 not-shared and is not re-shared on completion
   {
     let markEntered
     const invokeEntered = new Promise((resolve) => {
@@ -3237,7 +3237,8 @@ test('0.3.0-alpha.1 rewind/rewind: shares deferred child on success, preserves m
       releaseInvoke({ newSessionId: 'rewound-manual-off', sourceArchived: true })
 
       const res = await pendingRes
-      assert.equal(res.status, 200)
+      assert.equal(res.status, 403)
+      assert.deepEqual(await res.json(), { ok: false, error: { code: 'not-shared' } })
       assert.equal(parts.store.isShared('rewound-manual-off'), false)
       assert.equal(parts.deferredRewinds.has('S-src'), false)
     } finally {
@@ -3245,11 +3246,20 @@ test('0.3.0-alpha.1 rewind/rewind: shares deferred child on success, preserves m
     }
   }
 
-  // 3. Error path releases deferred hold and local rewind afterwards still shares
+  // 3. Active source + workspace-attach-failed translates inaccessible child into terminal gateway/internal and releases hold
   {
-    const err = Object.assign(new Error('attach failed'), { code: 'session/workspace-attach-failed' })
-    const parts = makeParts('rewind-error-release', {
+    const err = Object.assign(
+      new Error('session "rewound-unattached" could not attach to workspace "ws-9"'),
+      { code: 'session/workspace-attach-failed', details: { sessionId: 'rewound-unattached', workspaceId: 'ws-9' } },
+    )
+    let hookShared = null
+    let parts
+    parts = makeParts('rewind-error-release', {
       invokeImpl: async () => {
+        hookShared = onSessionCreated(
+          { id: 'rewound-unattached', origin: 'rewind', parentSession: 'S-src', isSeeded: true },
+          { store: parts.store, autoShare: false, parentOf: () => undefined, isDeferredRewindParent: parts.deferredRewinds.has },
+        )
         throw err
       },
     })
@@ -3261,9 +3271,10 @@ test('0.3.0-alpha.1 rewind/rewind: shares deferred child on success, preserves m
         method: 'rewind',
         args: { request: { sessionId: 'S-src', retractedUserMessageId: 'msg-1' } },
       }, AUTH))
+      assert.equal(hookShared, false)
       assert.equal(failRes.status, 200)
-      const body = await failRes.json()
-      assert.equal(body.ok, false)
+      assert.deepEqual(await failRes.json(), { ok: false, error: { code: 'gateway/internal' } })
+      assert.equal(parts.store.isShared('rewound-unattached'), false)
       assert.equal(parts.deferredRewinds.has('S-src'), false)
 
       assert.equal(
@@ -3274,6 +3285,176 @@ test('0.3.0-alpha.1 rewind/rewind: shares deferred child on success, preserves m
         true,
       )
       assert.equal(parts.store.isShared('rewind-local-after-err'), true)
+    } finally {
+      await server.stop()
+    }
+  }
+})
+
+test('0.3.0-alpha.1 rewind/rewind: rechecks authorization on rejection (source/child revoke) and preserves fork-unavailable for shared source', async () => {
+  // a. Source revoked in flight + workspace-attach-failed returns 403 not-shared without leaking child or workspace IDs
+  {
+    let markEntered
+    const invokeEntered = new Promise((resolve) => {
+      markEntered = resolve
+    })
+    let releaseReject
+    const invokeGate = new Promise((resolve) => {
+      releaseReject = resolve
+    })
+    let hookShared = null
+    let parts
+    parts = makeParts('rewind-reject-source-revoked', {
+      invokeImpl: async () => {
+        hookShared = onSessionCreated(
+          { id: 'rewound-err-revoked', origin: 'rewind', parentSession: 'S-src', isSeeded: true },
+          { store: parts.store, autoShare: false, parentOf: () => undefined, isDeferredRewindParent: parts.deferredRewinds.has },
+        )
+        markEntered()
+        await invokeGate
+        throw Object.assign(
+          new Error('session "rewound-err-revoked" could not attach to workspace "ws-secret"'),
+          { code: 'session/workspace-attach-failed', details: { sessionId: 'rewound-err-revoked', workspaceId: 'ws-secret' } },
+        )
+      },
+    })
+    parts.store.share('S-src')
+    const server = await startServer(parts.handler)
+    try {
+      const pendingRes = server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+        namespace: 'rewind',
+        method: 'rewind',
+        args: { request: { sessionId: 'S-src', retractedUserMessageId: 'msg-1' } },
+      }, AUTH))
+      await invokeEntered
+      assert.equal(hookShared, false)
+
+      parts.store.unshare('S-src', 'manual')
+      releaseReject()
+
+      const res = await pendingRes
+      assert.equal(res.status, 403)
+      const rawText = await res.text()
+      assert.equal(rawText.includes('rewound-err-revoked'), false)
+      assert.equal(rawText.includes('ws-secret'), false)
+      assert.deepEqual(JSON.parse(rawText), { ok: false, error: { code: 'not-shared' } })
+      assert.equal(parts.store.isShared('rewound-err-revoked'), false)
+      assert.equal(parts.deferredRewinds.has('S-src'), false)
+    } finally {
+      await server.stop()
+    }
+  }
+
+  // b. Source revoked in flight + fork-unavailable returns 403 not-shared
+  {
+    let markEntered
+    const invokeEntered = new Promise((resolve) => {
+      markEntered = resolve
+    })
+    let releaseReject
+    const invokeGate = new Promise((resolve) => {
+      releaseReject = resolve
+    })
+    const parts = makeParts('rewind-reject-fork-unavail-revoked', {
+      invokeImpl: async () => {
+        markEntered()
+        await invokeGate
+        throw Object.assign(new Error('no completed prefix'), {
+          code: 'session/fork-unavailable',
+          details: { sessionId: 'S-src' },
+        })
+      },
+    })
+    parts.store.share('S-src')
+    const server = await startServer(parts.handler)
+    try {
+      const pendingRes = server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+        namespace: 'rewind',
+        method: 'rewind',
+        args: { request: { sessionId: 'S-src', retractedUserMessageId: 'msg-1' } },
+      }, AUTH))
+      await invokeEntered
+      parts.store.unshare('S-src', 'manual')
+      releaseReject()
+
+      const res = await pendingRes
+      assert.equal(res.status, 403)
+      assert.deepEqual(await res.json(), { ok: false, error: { code: 'not-shared' } })
+    } finally {
+      await server.stop()
+    }
+  }
+
+  // d. Active source + manual child revoke in flight + workspace-attach-failed returns 403 not-shared
+  {
+    let markEntered
+    const invokeEntered = new Promise((resolve) => {
+      markEntered = resolve
+    })
+    let releaseReject
+    const invokeGate = new Promise((resolve) => {
+      releaseReject = resolve
+    })
+    let parts
+    parts = makeParts('rewind-reject-child-revoked', {
+      invokeImpl: async () => {
+        onSessionCreated(
+          { id: 'rewound-err-manual-off', origin: 'rewind', parentSession: 'S-src', isSeeded: true },
+          { store: parts.store, autoShare: false, parentOf: () => undefined, isDeferredRewindParent: parts.deferredRewinds.has },
+        )
+        markEntered()
+        await invokeGate
+        throw Object.assign(
+          new Error('session "rewound-err-manual-off" could not attach to workspace "ws-9"'),
+          { code: 'session/workspace-attach-failed', details: { sessionId: 'rewound-err-manual-off', workspaceId: 'ws-9' } },
+        )
+      },
+    })
+    parts.store.share('S-src')
+    const server = await startServer(parts.handler)
+    try {
+      const pendingRes = server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+        namespace: 'rewind',
+        method: 'rewind',
+        args: { request: { sessionId: 'S-src', retractedUserMessageId: 'msg-1' } },
+      }, AUTH))
+      await invokeEntered
+      parts.store.share('rewound-err-manual-off')
+      parts.store.unshare('rewound-err-manual-off', 'manual')
+      releaseReject()
+
+      const res = await pendingRes
+      assert.equal(res.status, 403)
+      assert.deepEqual(await res.json(), { ok: false, error: { code: 'not-shared' } })
+      assert.equal(parts.store.isShared('rewound-err-manual-off'), false)
+    } finally {
+      await server.stop()
+    }
+  }
+
+  // e. Active source + fork-unavailable passes through HTTP 200 error envelope with details
+  {
+    const parts = makeParts('rewind-reject-fork-unavail-shared', {
+      invokeImpl: async () => {
+        throw Object.assign(new Error('no completed prefix'), {
+          code: 'session/fork-unavailable',
+          details: { sessionId: 'S-src' },
+        })
+      },
+    })
+    parts.store.share('S-src')
+    const server = await startServer(parts.handler)
+    try {
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+        namespace: 'rewind',
+        method: 'rewind',
+        args: { request: { sessionId: 'S-src', retractedUserMessageId: 'msg-1' } },
+      }, AUTH))
+      assert.equal(res.status, 200)
+      assert.deepEqual(await res.json(), {
+        ok: false,
+        error: { code: 'session/fork-unavailable', message: 'no completed prefix', details: { sessionId: 'S-src' } },
+      })
     } finally {
       await server.stop()
     }

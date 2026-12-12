@@ -1432,6 +1432,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         if (!res.writableEnded) hangUp.abort()
       }
       res.on('close', onClientGone)
+      let unsharedDuringRewind: Set<string> | undefined
       try {
         if (namespace === 'job' && method === 'kill') {
           const request = isPlainObject(args) ? args.request : undefined
@@ -1523,7 +1524,6 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         // `session/modelCatalog`: retry with the sibling endpoint only on
         // missing-endpoint codes so business and permission errors pass through.
         let value: unknown
-        let unsharedDuringRewind: Set<string> | undefined
         if ((namespace === 'models' && method === 'catalog') || (namespace === 'session' && method === 'modelCatalog')) {
           const alt = namespace === 'models' ? { namespace: 'session', method: 'modelCatalog' } : { namespace: 'models', method: 'catalog' }
           try {
@@ -1568,7 +1568,17 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             isPlainObject(value) && typeof value.newSessionId === 'string' && value.newSessionId !== ''
               ? value.newSessionId
               : undefined
-          if (created !== undefined && !unsharedDuringRewind?.has(created)) store.share(created)
+          if (created !== undefined) {
+            if (unsharedDuringRewind?.has(created)) {
+              responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+              return
+            }
+            store.share(created)
+            if (!isAccessible(created)) {
+              responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+              return
+            }
+          }
         }
         const travels =
           decision.filter === 'session-list'
@@ -1619,6 +1629,31 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         const wire = isBinaryMethod ? markInvokeBinary(travels) : travels
         await responseCompressedJson(req, res, 200, { ok: true, value: wire })
       } catch (error) {
+        if (namespace === 'rewind' && method === 'rewind') {
+          if (!decideInvoke(namespace, method, args, isAccessible).allow) {
+            responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+            return
+          }
+          const env = errorEnvelopeOf(error)
+          if (env.error.code === 'session/workspace-attach-failed') {
+            const partialChild =
+              isPlainObject(env.error.details) &&
+              typeof env.error.details.sessionId === 'string' &&
+              env.error.details.sessionId !== ''
+                ? env.error.details.sessionId
+                : undefined
+            if (partialChild !== undefined && unsharedDuringRewind?.has(partialChild)) {
+              responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+              return
+            }
+            if (partialChild === undefined || !isAccessible(partialChild)) {
+              await responseCompressedJson(req, res, 200, { ok: false, error: { code: 'gateway/internal' } })
+              return
+            }
+          }
+          await responseCompressedJson(req, res, 200, env)
+          return
+        }
         await responseCompressedJson(req, res, 200, errorEnvelopeOf(error))
       } finally {
         res.off('close', onClientGone)
