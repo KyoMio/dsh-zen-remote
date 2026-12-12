@@ -149,7 +149,8 @@ function buildTree({
 } = {}) {
   const body = makeEl('body')
   const phase = makeEl('div', { 'data-phase': 'active' }, body)
-  const header = makeEl('header', {}, phase)
+  const slot = makeEl('div', { 'data-slot': 'conversation.header' }, phase)
+  const header = makeEl('header', {}, slot)
   const titleRow = makeEl('div', { class: 'KiGsTW_titleRow' }, header)
   const crumbs = makeEl('nav', { class: 'KiGsTW_crumbs' }, titleRow)
   const parentSeg = makeEl('div', { class: 'KiGsTW_crumbSeg' }, crumbs)
@@ -264,17 +265,17 @@ test('both the overlay and the fallback check use lockstep tree/dialog and non-p
 test('header CSS keeps unpinned subagent/job triggers hidden and only un-hides [data-team-action]', () => {
   assert.doesNotMatch(
     phone,
-    /\[data-phase\] header \[data-slot="conversation\.session\.header\.actions"\] :not\(\[data-slot-item\]\):has\(> button\[class\$="_trigger"\]\)/,
+    /\[data-slot="conversation\.header"\] header \[data-slot="conversation\.session\.header\.actions"\] :not\(\[data-slot-item\]\):has\(> button\[class\$="_trigger"\]\)/,
     'unpinned subagent/job triggers in header.actions must stay hidden instead of blanket display:contents',
   )
   assert.match(
     phone,
-    /\[data-phase\] header \[data-slot="conversation\.session\.header\.actions"\] \[data-team-action\]:has\(> button\[class\$="_trigger"\]\)\s*\{\s*display: contents !important;/,
+    /\[data-slot="conversation\.header"\] header \[data-slot="conversation\.session\.header\.actions"\] \[data-team-action\]:has\(> button\[class\$="_trigger"\]\)\s*\{\s*display: contents !important;/,
     'only [data-team-action] stays unhidden via display:contents',
   )
   assert.match(
     phone,
-    /\[data-phase\] header \[data-slot="conversation\.session\.header\.lineage"\] > \*:has\(> button\[class\$="_trigger"\]\)\s*\{\s*display: none !important;/,
+    /\[data-slot="conversation\.header"\] header \[data-slot="conversation\.session\.header\.lineage"\] > \*:has\(> button\[class\$="_trigger"\]\)\s*\{\s*display: none !important;/,
     'unpinned subagent triggers in header.lineage stay hidden until place() sets inline display:block !important',
   )
 })
@@ -323,7 +324,8 @@ test('re-syncs on data-mobile-view/data-view transitions, skips team/schedule tr
     multi.subPill.parentElement = multi.actionsSlot
 
     const sidePhase = makeEl('div', { 'data-phase': 'active' }, multi.body)
-    const sideHeader = makeEl('header', {}, sidePhase)
+    const sideSlot = makeEl('div', { 'data-slot': 'conversation.header' }, sidePhase)
+    const sideHeader = makeEl('header', {}, sideSlot)
     const sideRoot = makeEl('div', { class: 'ZxQ7_root' }, sideHeader)
     const sideTrig = makeEl('button', { class: 'ZxQ7_trigger', 'aria-haspopup': 'dialog' }, sideRoot)
     const sidePill = makeEl('button', { 'data-activity-kind': 'subagent' }, sideHeader)
@@ -334,6 +336,18 @@ test('re-syncs on data-mobile-view/data-view transitions, skips team/schedule tr
     assert.ok(multi.subPill.hasAttribute(OVERLAID))
     assert.ok(sidePill.hasAttribute(OVERLAID))
   } finally { multi.cleanup() }
+})
+
+test('a question header alongside the session header leaves activity pill targeting intact', async () => {
+  const sim = await bootOverlay({ phone: true })
+  try {
+    const composer = makeEl('div', { 'data-question-key': 'q' }, sim.phase)
+    const question = makeEl('header', {}, composer)
+    const button = makeEl('button', { class: 'Q_trigger' }, question)
+    sim.raf()
+    assert.ok(sim.jobTrigger.hasAttribute(TAKEN))
+    assertUnpinned(button, 'question action')
+  } finally { sim.cleanup() }
 })
 
 test('the overlay takes dialog subagent triggers too (0.2.2-rc.5) and ignores SessionPanelToggle (0.2.3-a3)', async () => {
@@ -363,7 +377,7 @@ test('the overlay takes dialog subagent triggers too (0.2.2-rc.5) and ignores Se
 test('header CSS hides non-slot _headerUtilities children (more menu) and gates activity-pill pointer-events on data-zen-overlaid', () => {
   assert.match(
     phone,
-    /\[data-phase\] header \[class\$="_headerUtilities"\] > :not\(\[data-slot="conversation\.session\.header\.utilities"\]\)\s*\{\s*display: none !important;/,
+    /\[data-slot="conversation\.header"\] header \[class\$="_headerUtilities"\] > :not\(\[data-slot="conversation\.session\.header\.utilities"\]\)\s*\{\s*display: none !important;/,
     'contextMenu.button sibling inside _headerUtilities must be hidden on phone',
   )
   assert.match(
@@ -478,7 +492,7 @@ test('the desktop width never pins anything', async () => {
 
 test('the titleRow sheds container-type inside the phone block', () => {
   assert.ok(phone.length > 0, 'header.css.ts lost its phone media query')
-  const rules = [...phone.matchAll(/\[data-phase\] header \[class\$="_titleRow"\]\s*\{([^}]*)\}/g)]
+  const rules = [...phone.matchAll(/\[data-slot="conversation\.header"\] header \[class\$="_titleRow"\]\s*\{([^}]*)\}/g)]
   assert.ok(
     rules.some(([, body]) => /container-type:\s*normal\s*!important/.test(body)),
     'container-type: inline-size makes titleRow the containing block for every descendant position:fixed',
@@ -488,12 +502,12 @@ test('the titleRow sheds container-type inside the phone block', () => {
 test('the breadcrumb parent link and separators hide; the trigger container stays', () => {
   assert.match(
     phone,
-    /\[data-phase\] header \[class\$="_crumbSeg"\]:not\(:last-child\)\s*\{[^}]*display:\s*none\s*!important/,
+    /\[data-slot="conversation\.header"\] header \[class\$="_crumbSeg"\]:not\(:last-child\)\s*\{[^}]*display:\s*none\s*!important/,
     'every crumb seg but the current one is hidden (0.2.1 parent crumbs own a tree popup)',
   )
   assert.match(
     phone,
-    /\[data-phase\] header \[class\$="_crumbSep"\]\s*\{[^}]*display:\s*none\s*!important/,
+    /\[data-slot="conversation\.header"\] header \[class\$="_crumbSep"\]\s*\{[^}]*display:\s*none\s*!important/,
     'the dangling separator before the current title is hidden',
   )
 })
@@ -523,7 +537,7 @@ test('back button orders before agent-team trigger and agent-team label stays hi
   assert.match(backRule[1], /order:\s*-1\b/, 'header-back must sit to the left of [data-team-action]')
   assert.match(
     phone,
-    /\[data-phase\] header \[data-team-action\] \[class\$="_triggerLabel"\]\s*\{[^}]*display:\s*none\s*!important/,
+    /\[data-slot="conversation\.header"\] header \[data-team-action\] \[class\$="_triggerLabel"\]\s*\{[^}]*display:\s*none\s*!important/,
     'shedding container-type on _titleRow disables the host container query, so hide _triggerLabel explicitly',
   )
 })

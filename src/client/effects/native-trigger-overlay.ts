@@ -24,7 +24,7 @@
 import type { ClientContext } from '../compat/types.ts'
 
 const PHONE = '(max-width: 767px)'
-const HEADER = '[data-phase] header'
+const HEADER = '[data-slot="conversation.header"] header'
 
 const PAIRS: ReadonlyArray<{ pill: string, trigger: string }> = [
   {

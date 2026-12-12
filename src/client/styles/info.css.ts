@@ -30,12 +30,12 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
      ([data-slot="…"] > * vs this attribute selector, both one attribute
      selector + !important) means source order decides the tie; this file
      is concatenated after header.css.ts in styles/index.ts, so it wins. */
-  [data-phase] header [data-slot="conversation.session.header.utilities"] [data-mobile-nav="info-layer"] {
+  [data-slot="conversation.header"] header [data-slot="conversation.session.header.utilities"] [data-mobile-nav="info-layer"] {
     display: block !important;
   }
 
-  /* The sheet renders inside the header, and \`[data-phase] header\` is a
-     stacking context of its own (position: relative + z-index: 2, set in
+  /* The sheet renders inside the header, and \`[data-slot="conversation.header"] header\` is a
+     stacking context of its own (position: sticky + z-index: 2, set in
      header.css.ts so the header's fade strip paints over the scroller). A
      child's z-index is scoped to that context, so the z:70 below competes not
      with the page but with the header's own 2 — and the host's composer seat
@@ -51,7 +51,7 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
      encode host DOM depth in a selector).
      Not raising the seat's own z-index instead: it belongs to the host and
      is shared with the scroll-to-bottom button and the composer sheets. */
-  [data-phase] header:has([data-mobile-nav="info-layer"]) {
+  [data-slot="conversation.header"] header:has([data-mobile-nav="info-layer"]) {
     z-index: 70;
   }
 

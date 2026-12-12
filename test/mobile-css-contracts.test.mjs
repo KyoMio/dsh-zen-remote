@@ -51,9 +51,12 @@ test('iOS status-bar cap and sticky opaque top bars on phone', () => {
   const capZ = Number(/z-index:\s*(\d+)/.exec(capRule)?.[1])
   assert.ok(Number.isFinite(capZ) && capZ > 30, 'status-bar-cap must stack above [data-mobile-nav="home"] (z-index: 30)')
 
-  const headerRule = ruleBody(phoneBlock, '[data-phase] header', 'HEADER_CSS phone header')
+  const headerRule = ruleBody(phoneBlock, '[data-slot="conversation.header"] header', 'HEADER_CSS phone header')
   assert.match(headerRule, /position:\s*sticky;/)
-  assert.match(headerRule, /top:\s*var\(--mnav-sat\);/)
+  // The host's overflow-hidden conversation begins at the frame's padded edge.
+  const frame = ruleBody(LAYOUT_CSS, '[data-mobile-nav="frame"]', 'LAYOUT_CSS frame')
+  assert.match(frame, /padding-top:\s*var\(--mnav-sat\)/)
+  assert.match(headerRule, /top:\s*0;/)
   assert.match(headerRule, /background:\s*var\(--dsw-alias-bg-base,\s*#ffffff\);/)
 
   const homePhoneStart = HOME_CSS.indexOf('@media (max-width: 767px)')
@@ -62,6 +65,27 @@ test('iOS status-bar cap and sticky opaque top bars on phone', () => {
   assert.match(homeTopRule, /position:\s*sticky;/)
   assert.match(homeTopRule, /top:\s*var\(--mnav-sat\);/)
   assert.match(homeTopRule, /background:\s*var\(--dsw-alias-bg-base,\s*#ffffff\);/)
+})
+
+test('standalone phone keeps an opaque sample at the top even with zero safe-area inset', () => {
+  const phone = HEADER_CSS.slice(HEADER_CSS.indexOf('@media (max-width: 767px)'))
+  const standalone = /@media\s*\(display-mode:\s*standalone\)\s*\{\s*\[data-mobile-nav="status-bar-cap"\]\s*\{([^}]+)\}/.exec(phone)
+  assert.ok(standalone, 'zero-inset standalone needs a nonempty fixed backing above the shell overlay')
+  const height = Number(/min-height:\s*(\d+)px/.exec(standalone[1])?.[1])
+  assert.ok(height >= 6 && height <= 8, 'cover WebKit’s 4–6px sample without covering the title')
+})
+
+test('conversation header styling and its fade stay out of the rc.1 question composer', () => {
+  // The conversation.header and conversation.composer slots both contain a
+  // header with a _headerActions group inside the same active [data-phase].
+  for (const sheet of [LAYOUT_CSS, HOME_CSS, HEADER_CSS, INFO_CSS, MISC_CSS]) {
+    const css = sheet.replace(/\/\*[\s\S]*?\*\//g, '')
+    assert.doesNotMatch(css, /\[data-phase(?:="[^"]+")?\]\s+header\b|\[data-mobile-nav="frame"\]\S*\s+header\[class\*="_header"\]/)
+  }
+  const fade = ruleBody(HEADER_CSS, '[data-mobile-view="session"] [data-phase="active"] [data-slot="conversation.header"] header:not([class$="_headerBlank"])::after', 'active session fade')
+  assert.match(fade, /top:\s*100%/)
+  assert.match(fade, /background:\s*linear-gradient\(/)
+  assert.match(fade, /pointer-events:\s*none/)
 })
 
 test('composer bar bottom clearance in phone browser and standalone PWA', () => {
@@ -82,7 +106,7 @@ test('info-sheet stacking promotion and UI-1 turn-tail clock + info-card stat ke
   const HOST_COMPOSER_SEAT = 7
   const HOST_SCROLL_TO_BOTTOM = 8
 
-  const promotion = /\[data-phase\]\s*header:has\(\[data-mobile-nav="info-layer"\]\)\s*\{([^}]*)\}/.exec(INFO_CSS)
+  const promotion = /\[data-slot="conversation\.header"\]\s*header:has\(\[data-mobile-nav="info-layer"\]\)\s*\{([^}]*)\}/.exec(INFO_CSS)
   assert.ok(promotion, 'header-promotion rule missing in INFO_CSS')
   const z = Number(/z-index:\s*(\d+)/.exec(promotion[1])?.[1])
   assert.ok(Number.isFinite(z) && z > HOST_SCROLL_TO_BOTTOM && z > HOST_COMPOSER_SEAT)
@@ -244,6 +268,19 @@ test('phone hides floating better-sidebar dock-fallback and bottom-toggle button
   assert.match(dockRule[1], /display:\s*none\s*!important;/)
 })
 
+test('mobile PWA hides only the inspector launcher in the shell overlay', () => {
+  // rc.1 renders an empty data-slot-item. The plugin name and button class survive locale changes.
+  const phoneStart = MISC_CSS.indexOf('@media (max-width: 767px)')
+  assert.ok(phoneStart > 0)
+  const launcher = ruleBody(
+    MISC_CSS.slice(0, phoneStart),
+    'html:has(link[rel="manifest"]) [data-slot="shell.overlay"] [data-plugin="@deepseek-ai/dsh-experimental-inspector"] button[class$="_launcher"]',
+    'MISC_CSS <=1023px PWA inspector launcher',
+  )
+  assert.match(launcher, /display:\s*none\s*!important;/)
+  assert.doesNotMatch(MISC_CSS.slice(phoneStart), /dsh-experimental-inspector/)
+})
+
 test('alpha.4 cleanup: dead textarea rules removed; RecoveryCard, SessionPanelToggle, and phone Hero chips handled', () => {
   assert.doesNotMatch(LAYOUT_CSS, /:has\(textarea|textarea:placeholder-shown/)
   assert.doesNotMatch(MISC_CSS, /:has\(textarea|textarea:placeholder-shown/)
@@ -279,7 +316,7 @@ test('alpha.4 cleanup: dead textarea rules removed; RecoveryCard, SessionPanelTo
   assert.doesNotMatch(HEADER_CSS.slice(0, headerPhoneStart), /data-session-panel-toggle/)
   const phoneToggle = ruleBody(
     HEADER_CSS.slice(headerPhoneStart),
-    '[data-phase] header [data-session-panel-toggle]',
+    '[data-slot="conversation.header"] header [data-session-panel-toggle]',
     'HEADER_CSS phone SessionPanelToggle',
   )
   assert.match(phoneToggle, /display:\s*none\s*!important;/)
@@ -287,7 +324,7 @@ test('alpha.4 cleanup: dead textarea rules removed; RecoveryCard, SessionPanelTo
   // Tablet hides only the redundant .title inside SessionPanelToggle (icon + count stay visible).
   const tabletToggleTitle = ruleBody(
     tabletMiscBlock,
-    '[data-phase] header [data-session-panel-toggle] :is([class*="_title_"], [class$="_title"], [class*="_title "])',
+    '[data-slot="conversation.header"] header [data-session-panel-toggle] :is([class*="_title_"], [class$="_title"], [class*="_title "])',
     'MISC_CSS tablet SessionPanelToggle title',
   )
   assert.match(tabletToggleTitle, /display:\s*none\s*!important;/)

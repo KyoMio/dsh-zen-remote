@@ -66,7 +66,7 @@ type ActivityState = 'running' | 'done' | 'warning'
  * trigger's own class has no such tail, so anchor on the trigger and reach
  * the root through `:has()` instead of naming it.
  */
-const HEADER = '[data-phase] header'
+const HEADER = '[data-slot="conversation.header"] header'
 /* UX-2 (2026-11-04): narrowed by the action-button class tail. The bare
    `button[aria-haspopup="tree"]` matched the breadcrumb's parent-session
    switcher first (`…_switcherTrigger` — also a tree popup), so both the
@@ -133,7 +133,7 @@ export interface ViewTabInfo {
 }
 
 export function readViewTabs(): ViewTabInfo[] {
-  const list = document.querySelector('header [role="tablist"]')
+  const list = document.querySelector(`${HEADER} [role="tablist"]`)
   if (list === null) return []
   return [...list.querySelectorAll<HTMLButtonElement>('[role="tab"]')].map((el) => ({
     label: el.textContent ?? '',

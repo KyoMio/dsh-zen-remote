@@ -165,18 +165,26 @@ PWA，再进来就是冷启动。插件自己的边缘手势也触发不了—�
 
 手机主屏顶栏连续点 5 下（或访问 `?mobile-nav-debug=1`）唤出悬浮诊断条，显示 URL/视口/媒体查询/浮层状态/JS 错误，手机端问题取证用。桌面调试时可以用 `?mobile-nav-inset=54` 或 `?mobile-nav-inset=54,34` 伪造安全区（假刘海），在没有真实刘海屏的浏览器里也能复现顶部/底部安全区相关的布局。
 
+宽度小于 1024px 的 PWA 页面会隐藏 DSH 实验诊断插件右下角的「卡顿采样」浮动按钮。此规则仅作用于按钮，诊断设置和其他浮层保持原样。
+
 ### 安全区体系与 iOS 26.x 视口缩水
 
 页面各表面的安全区留白统一收进两个可注入的 CSS 变量（`--mnav-sat`/`--mnav-sab`），平时读 `env(safe-area-inset-*)`，调试参数在时可以整体假冒——这是后面两层缓解的基础。
 
 这套补偿原本止步于 1023px 断点，若上游页面在非 desktop 设备带了 `viewport-fit=cover`，**宽幅平板的独立 PWA（≥1024px：iPad 横屏、12.9/13 吋 iPad 竖屏恰好 1024、安卓平板）**会画进状态栏下方而无人买单——顶部控件被系统区压住、难以点按。现由 `misc.css.ts` 一条 `(min-width: 1024px) and (display-mode: standalone)` 双门控的规则补偿：锚点是官方 AppFrame（`[data-shell-overlay]` 的直接父层，与 `findFrame()` 同源），`border-box` + 上下两个变量。桌面浏览器（display-mode 不匹配）、桌面 App（整个样式表被 `dshDesktop` 门挡掉）与一切 `env()` 为 0 的环境构造性 no-op，≥1024px 桌面逐像素不变的硬约束不受影响；规则由 `scripts/check-tablet-safe-area.mjs` 钉住。
 
-在 iOS 26/27 独立（加到主屏）PWA 上，旧版 `<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">` 与 `viewport-fit=cover` 会共同触发系统级顶部渐隐/模糊（`UIScrollEdgeEffect` 在 `_obscuredInsets.top == 0` 且顶部无 `fixed`/`sticky` 采样色块时保持启用）以及底部 `~59px` 视口缩水。网关 HTML 注入与客户端 `installPhoneChrome` 现已移除 `black-translucent`、冗余 Apple/theme-color 元标签与 `viewport-fit=cover`（规范化为标准的 `width=device-width, initial-scale=1`，即 `viewport-fit=auto`），让 WebKit 启用顶部安全区颜色扩展填充并隐藏系统顶部模糊带；同时在手机端将主屏顶栏（`[data-mobile-nav="home-top"]`）与会话顶栏（`[data-phase] header`）设为 `position: sticky; top: var(--mnav-sat)` + 实色背景，并保留高于主屏层的状态栏背衬（`[data-mobile-nav="status-bar-cap"]`，`z-index: 35`），确保即使在 `env(safe-area-inset-top)` 为 `0` 时顶部采样也能命中实色 `sticky` 容器。针对真机上可能仍出现的视口缩水，本插件同时保留两层缓解：
+在从主屏打开的 iOS PWA 中，旧版 `black-translucent` 和 `viewport-fit=cover` 组合曾出现状态栏渐隐、底部可用高度减少约 59px 的问题。网关与客户端 `installPhoneChrome` 统一使用 `width=device-width, initial-scale=1`，并移除上述设置及冗余的 Apple 和 theme-color 元标签。
+
+手机主屏与会话顶栏均使用实色背景和 `position: sticky`。主屏顶栏相对视口留出 `var(--mnav-sat)`，会话容器已由 AppFrame 留出安全区，故会话顶栏用 `top: 0`。独立 PWA 的固定背衬 `[data-mobile-nav="status-bar-cap"]` 至少高 6px，在安全区为零时也能覆盖 WebKit 距顶边 [4px](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/page/PageColorSampler.h#L42) 的 [2px 采样带](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/page/PageColorSampler.cpp#L275-L280)，不增加布局高度。
+
+对于真机上可能仍出现的视口缩水，插件保留以下两项补偿。
 
 1. **视口下沉检测**——检测到系统在底部裁掉一截可视区域时，把底部安全区补偿归零，避免在已经空白的系统条上再叠一层空白；
 2. **主动摘窗重排**——在输入框（含 Lexical `[data-composer-input]` / `[contenteditable]` 与原生控件）失焦、冷启动 1 秒/3 秒、切回前台后各触发一次强制页面重排，逼 WebKit 重新测量视口；失败几次后会自动停手不再重试。
 
-另注：从旧版更新的 iPhone 主屏快捷方式会缓存安装时的状态栏元数据，需要从主屏幕删掉旧图标后在 Safari 重新「添加到主屏幕」才能清除旧的 `black-translucent` 快照；而会话页 `对话` 标签下方 `20px` 的 `header::after` 渐隐条是有意跨平台保留的内容淡入效果。
+另注：从旧版更新的 iPhone 主屏快捷方式会缓存安装时的状态栏元数据，需要从主屏幕删掉旧图标后在 Safari 重新「添加到主屏幕」才能清除旧的 `black-translucent` 快照。
+
+会话页「对话」标签下方保留 20px 的内容渐隐。顶栏排版和按钮查找都限定在 `[data-slot="conversation.header"] header`，渐隐仅在会话前台显示。DSH 0.3.0-rc.1 的提问抽屉也有自己的 `header`，展开和收起均沿用宿主样式。
 
 ## 断点策略
 
