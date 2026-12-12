@@ -579,8 +579,11 @@ test('sw: paint the cached shell immediately but never start a retired layout ag
   const entry = '<script type="module" crossorigin src="./assets/index-HashOne1.js"></script>'
   const bootstrap = '<script src="plugins/??@deepseek-ai/dsh-client-modules/client.js&amp;rev=aabbccdd"></script>'
   const extra = Array.from({ length: 24 }, (_, i) => '<link href="/assets/part-' + (11223344 + i) + '.css">').join('')
-  const html = (rev) => '<html><head>' + extra + bootstrap + '<link rel="preload" as="script" href="plugins/??layout/client.js&amp;rev=' +
-    rev + '">' + entry + '</head><body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>'
+  const chunk = '<link href="./assets/chunk-HashOne1.js" rel="modulepreload">'
+  const style = '<link rel="preload" as="style" href="./assets/home-HashOne1.css">'
+  const layout = (rev) => '<link rel="preload" as="script" href="plugins/??layout/client.js&amp;rev=' + rev + '">'
+  const html = (rev) => '<html><head>' + extra + style + bootstrap + layout(rev) + chunk + entry +
+    '</head><body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>'
   const request = { method: 'GET', mode: 'navigate', url: ORIGIN + '/' }
   const response = (rev) => new Response(html(rev), { headers: { 'Content-Type': 'text/html' } })
   const pending = Promise.withResolvers()
@@ -597,16 +600,20 @@ test('sw: paint the cached shell immediately but never start a retired layout ag
   const shell = new TextDecoder().decode((await reader.read()).value)
   pending.resolve(response('55667788'))
   assert.ok(shell.includes('id="dsh-zen-boot"'))
+  assert.ok(shell.includes(style), 'styles remain available for the first frame')
+  assert.doesNotMatch(shell, /layout\/client\.js|chunk-HashOne1\.js/, 'the preload scanner must not fetch unverified scripts')
   assert.ok(!shell.includes(bootstrap), 'a retired parser-blocking bootstrap cannot delay the splash or the switch')
   assert.ok(!shell.includes(entry), 'the app must not connect while the previous plugin graph is still unverified')
   const decision = new TextDecoder().decode((await reader.read()).value)
   assert.match(decision, /location\.replace/)
+  assert.doesNotMatch(decision, /layout\/client\.js|chunk-HashOne1\.js/)
   assert.ok(!decision.includes(entry))
   await opening.waitUntilDone()
   nextRoot = () => response('55667788')
   const second = await dispatchFetch(sw, request).waitUntilDone()
   const current = await second.text()
-  assert.ok(current.includes('55667788') && current.includes(entry))
+  assert.ok(current.includes(layout('55667788')) && current.includes(chunk) && current.includes(entry))
+  assert.ok(current.indexOf(layout('55667788')) < current.indexOf(bootstrap), 'the current layout can preload before bootstrap runs')
   assert.ok(current.includes(bootstrap) && current.indexOf(bootstrap) < current.indexOf(entry))
   assert.ok(current.includes('shellChecked=true'), 'the client need not check the same shell again')
   assert.ok(!current.includes('location.replace'))

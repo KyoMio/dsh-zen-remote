@@ -534,9 +534,17 @@ function splitLaunchHtml(html) {
   const entry = /<script\b(?=[^>]*\stype\s*=\s*["']module["'])[^>]*\ssrc\s*=\s*["'](?:\.\/|\/)?assets\/index-[\w-]+\.js["'][^>]*>\s*<\/script>/i.exec(body)
   if (!entry) return null
   const bootstrap = /<script\b[^>]*\ssrc\s*=\s*["'](?:\.\/|\/)?plugins\/\?\?@deepseek-ai\/dsh-client-modules\/client\.js&(?:amp;)?rev=[a-f0-9]+["'][^>]*>\s*<\/script>/i.exec(body)
-  const splash = (bootstrap ? body.replace(bootstrap[0], '') : body).replace(entry[0], '')
-  if (/<script\b[^>]*\ssrc\s*=/i.test(splash)) return null
-  return { splash, scripts: (bootstrap ? bootstrap[0] : '') + entry[0], suffix: html.slice(end) }
+  const shell = (bootstrap ? body.replace(bootstrap[0], '') : body).replace(entry[0], '')
+  if (/<script\b[^>]*\ssrc\s*=/i.test(shell)) return null
+  // WebKit's preload scanner fetches retired batches as soon as it sees
+  // the link, even when the corresponding script has not been released.
+  const hints = []
+  const splash = shell.replace(/<link\b[^>]*>/gi, (tag) => {
+    if (!/\srel\s*=\s*["']?modulepreload\b/i.test(tag) && !/\sas\s*=\s*["']?script\b/i.test(tag)) return tag
+    hints.push(tag)
+    return ''
+  })
+  return { splash, scripts: hints.join('') + (bootstrap ? bootstrap[0] : '') + entry[0], suffix: html.slice(end) }
 }
 
 async function serveCachedLaunch(cached, handoff, event) {

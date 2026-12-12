@@ -84,6 +84,7 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 | SWR 会话目录权威 `phase === 'ready'` 门控（`isLiveCatalogReady`）与 `dsh-pwa-auth-lost` 全量清理导出的持久缓存键 | `test/architecture-guardrails.test.cjs` ⑩ + `test/dsh-023-alpha3-compat.test.mjs`（`pnpm test`） |
 | 全量 `pwa/icons/*` 预缓存、0-RTT `NAV_CACHE` `<base href="/">` / `accept: 'text/html'` 与 `#dsh-zen-boot` 跳过 `[data-dsh-boot]` 及层级顺序 | `test/architecture-guardrails.test.cjs` ⑪ + `test/sw.test.cjs` + `test/gateway.test.cjs`（`pnpm test`） |
 | 重启后原图标首次打开，缓存启动页先显示，入口与全部插件批次核对后再执行。流式与非流式响应共用判断，未知页面结构使用已核对的新文档，撤权不执行旧脚本 | `test/sw.test.cjs`、`test/phase2-resilience.test.mjs`（`pnpm test`） |
+| 缓存页的脚本预加载与脚本一起核对版本。保留首帧样式，切换版本时不请求旧插件 | `test/sw.test.cjs` 检查首段 HTML、换版响应和版本一致时的预加载顺序（`pnpm test`） |
 | 版本确认后立即交付页面，缓存写入和资源预热只在后台执行。撤权后旧写入不能恢复启动页或重启预热 | `test/sw.test.cjs` 阻塞写入并模拟撤权、`test/phase2-resilience.test.mjs`（`pnpm test`） |
 | 启动脚本可预取会话，列表展示只归 `MobileHome`。不展示简版列表或灰色骨架，正式首页出现后继续观察 20 秒并复测滚动 | `test/architecture-guardrails.test.cjs` ⑪（`pnpm test`）检查重复订阅、读取目录和占位行，`test/helpers/pwa-startup.mjs` 在真实页面检查可操作性和稳定性（手动联调） |
 | CLI 官方 OAuth 取消隔离（不复用已中止 `abortSignal`、仅挂起握手清理）、Web/CLI `/edge/v1/ping` 探测安全齐平、`setup` 参数透传与预检前语言选择、命令层零裸 ANSI | `test/architecture-guardrails.test.cjs` ⑫ + `test/cli-peer-commands.test.cjs` + `test/cli-setup.test.cjs`（`pnpm test`） |
