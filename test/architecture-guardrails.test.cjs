@@ -248,8 +248,7 @@ function* cssRules(css) {
   let chunk = ''
   let quote = null
   let inComment = false
-  let braceDepth = 0
-  let keyframesDepth = -1
+  const blocks = []
   for (let i = 0; i < css.length; i++) {
     const ch = css[i]
     const next = css[i + 1]
@@ -267,20 +266,20 @@ function* cssRules(css) {
     if (ch === '/' && next === '*') { inComment = true; chunk += ch; continue }
     if (ch === '"' || ch === "'") { quote = ch; chunk += ch; continue }
     if (ch === '{') {
-      const clean = chunk.replace(/\/\*[\s\S]*?\*\//g, '').trimStart()
-      const isAtRule = clean.startsWith('@')
-      const isKeyframes = /^@(?:-[a-z]+-)?keyframes\b/i.test(clean)
-      if (keyframesDepth === -1) {
-        if (isKeyframes) keyframesDepth = braceDepth
-        yield { head: chunk, isAtRule }
-      }
-      braceDepth += 1
+      const head = chunk.replace(/\/\*[\s\S]*?\*\//g, '').trim()
+      blocks.push({ head, start: i + 1 })
       chunk = ''
       continue
     }
     if (ch === '}') {
-      braceDepth = Math.max(0, braceDepth - 1)
-      if (keyframesDepth !== -1 && braceDepth <= keyframesDepth) keyframesDepth = -1
+      const block = blocks.pop()
+      if (block && !block.head.startsWith('@') && !blocks.some(b => /^@(?:-[a-z]+-)?keyframes\b/i.test(b.head))) {
+        yield {
+          head: block.head,
+          body: css.slice(block.start, i).replace(/\/\*[\s\S]*?\*\//g, ''),
+          parents: blocks.map(b => b.head),
+        }
+      }
       chunk = ''
       continue
     }
@@ -364,9 +363,7 @@ test('③ no unjustified deep child-combinator chains or nested :has() depth gue
     const matched = new Set()
     matchedBySheet.set(where, matched)
     for (const rule of cssRules(css)) {
-      if (rule.isAtRule) continue
-      const stripped = rule.head.replace(/\/\*[\s\S]*?\*\//g, '')
-      for (const selector of splitSelectorList(stripped)) {
+      for (const selector of splitSelectorList(rule.head)) {
         const sel = selector.trim().replace(/\s+/g, ' ')
         if (!sel || !isDeepChainOrHas(sel)) continue
         if (approved.has(sel)) {
@@ -449,6 +446,72 @@ test('③ conversation header selectors share one host slot boundary', () => {
   const files = [...srcFiles.filter((f) => f.startsWith('src/client/')), 'pwa/app.css']
   const hits = files.flatMap((file) => rawConversationHeaders(file, read(file)))
   assert.deepEqual(hits, [], '会话顶栏必须引用 src/client/compat/conversation-header.ts 的 CONVERSATION_HEADER，裸 header 会误选提问抽屉。')
+})
+
+// Examine every rule, including later overrides. A correct header::after
+// does not cancel a second strip painted on the scroll body or app shell.
+const FADE_OWNER = '[data-mobile-view="session"] [data-phase="active"] [data-slot="conversation.header"] header:not([class$="_headerBlank"])::after'
+
+function checkMessageEdges(css, source) {
+  const errors = []
+  let owners = 0
+  for (const { head, body, parents } of cssRules(css)) {
+    const gradient = /\b[\w-]+-gradient\s*\(/i.test(body)
+    const mask = /(?:^|;)\s*(?:-webkit-)?mask(?:-image)?\s*:(?!\s*none\s*(?:[;!]|$))/i.test(body)
+    for (const raw of splitSelectorList(head)) {
+      const sel = raw.trim().replace(/\s+/g, ' ').replaceAll("'", '"')
+      const where = `${source}: ${sel}`
+      if (sel === FADE_OWNER) {
+        owners++
+        if (!gradient || !parents.some(p => /^@media\s*\(\s*max-width\s*:\s*767px\s*\)$/i.test(p))) {
+          errors.push(`${where} 必须在手机断点内绘制渐隐`)
+        }
+        continue
+      }
+      // Check the surface being painted, not a spinner/icon inside it.
+      const target = sel.split(/[\s>+~]/).at(-1)
+      if (mask && target.includes('_scrollBody')) {
+        errors.push(`${where} 禁止给消息滚动区加 mask，iOS 会把消息画到顶栏上`)
+        continue
+      }
+      const edge = /^(?:html|body|:root|header)\b|_(?:scrollBody|composerSeat|header(?:Blank)?)\b/.test(target)
+        || /\[data-(?:question-key|phase)\b|\[data-slot="conversation\.header"\]/.test(target)
+        || /\[data-mobile-nav="(?:frame|home|home-top|status-bar-cap)"\]/.test(target)
+      const paintedStrip = /::?(?:before|after)$/.test(target) && /(?:^|;)\s*background(?:-image)?\s*:/.test(body)
+      if (edge && (gradient || paintedStrip)) {
+        errors.push(`${where} 多余的消息渐隐可能覆盖首页、空白页头或提问卡片`)
+      }
+    }
+  }
+  return { errors, owners }
+}
+
+test('③ message fade has one phone-only owner in the active conversation, never the scroller or shell', () => {
+  const { MOBILE_CSS } = require('../src/client/styles/index.ts')
+  const mobile = checkMessageEdges(MOBILE_CSS, 'src/client/styles')
+  const shell = checkMessageEdges(read('pwa/app.css'), 'pwa/app.css')
+  const fix = '请只在 src/client/styles/header.css.ts 的前台会话顶栏 ::after 绘制消息渐隐，底部沿用宿主 composerSeat。'
+  assert.deepEqual([...mobile.errors, ...shell.errors], [], fix)
+  assert.equal(mobile.owners, 1, fix)
+  assert.equal(shell.owners, 0, fix)
+
+  // A shallow CI checkout cannot read past revisions. Replay the offending
+  // selectors alongside a valid fade, just as a second stylesheet would.
+  const valid = `@media (max-width: 767px) { ${FADE_OWNER} { background: linear-gradient(white, transparent); } }`
+  const wrong = [
+    // e9846649 (pre-4386ac74)
+    '[class$="_scrollBody"] { -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 20px, #000 calc(100% - 26px), transparent 100%); }',
+    // 2bf22392, a4a600f9, e4fef7ad
+    ...['[data-phase] header::after', '[data-mobile-nav="home"][data-view="session"]::after', '[data-phase="active"] header:not([class$="_headerBlank"])::after']
+      .map(selector => `${selector} { background: linear-gradient(to bottom, var(--dsw-alias-bg-base), transparent); }`),
+  ]
+  for (const rule of wrong) {
+    const replay = checkMessageEdges(valid + rule, 'historical')
+    assert.equal(replay.owners, 1)
+    assert.equal(replay.errors.length, 1, `漏检历史渐隐规则 ${rule}`)
+  }
+  const icon = '[data-slot="conversation.header"] header button::after { mask: radial-gradient(black, transparent) }'
+  assert.deepEqual(checkMessageEdges(icon, 'icon').errors, [])
 })
 
 // ---------------------------------------------------------------------------

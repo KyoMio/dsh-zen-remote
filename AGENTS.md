@@ -86,6 +86,7 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 | 手机 PWA 界面去术语、Peer/Host 通道 UI 隔离、内置证书泛域只读锁定、`DeviceDetail` 6 栏网格 + 独立 `PwaMobileCard` 与 `builtInPwaTunnel` 可选装配边界 | `test/architecture-guardrails.test.cjs` ⑬ + `gateway-server/test/pwa-tunnel.test.mjs`（`pnpm test`） |
 | 远程访问方法双表同步、插件适配器可插拔 | `test/intercept-core.test.cjs`、`test/adapters-pluggable.test.cjs`（`pnpm test`） |
 | 会话顶栏排版、标签和按钮查找共用 `src/client/compat/conversation-header.ts` 的 `CONVERSATION_HEADER`，提问卡片的 `header` 保留宿主样式 | `test/architecture-guardrails.test.cjs` ③、`test/native-trigger-overlay.test.cjs`（`pnpm test`） |
+| 消息顶部渐隐只由手机前台非空会话顶栏 `::after` 绘制，滚动区禁用遮罩，首页与 PWA 外壳不重复绘制 | `test/architecture-guardrails.test.cjs` ③ 扫描完整样式与 `pwa/app.css`，`test/mobile-css-contracts.test.mjs` 检查位置（`pnpm test`） |
 | 手机/平板安全区、实色 `sticky` 顶栏、`standalone` 底栏留白与手机端隐藏浮动底部面板开关（`[data-dsh-dock-fallback]` / `[data-dsh-bottom-toggle]`） | `test/mobile-css-contracts.test.mjs`、`scripts/check-tablet-safe-area.mjs`（`pnpm test`） |
 
 ## 深度文档

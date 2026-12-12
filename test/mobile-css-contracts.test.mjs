@@ -77,6 +77,10 @@ test('standalone phone keeps an opaque sample at the top even with zero safe-are
 
 test('the message fade belongs to the active session header', () => {
   const fade = ruleBody(HEADER_CSS, '[data-mobile-view="session"] [data-phase="active"] [data-slot="conversation.header"] header:not([class$="_headerBlank"])::after', 'active session fade')
+  assert.match(fade, /content:\s*['"]{2}/)
+  assert.match(fade, /position:\s*absolute/)
+  assert.match(fade, /height:\s*20px\b/)
+  assert.match(fade, /bottom:\s*auto/)
   assert.match(fade, /top:\s*100%/)
   assert.match(fade, /background:\s*linear-gradient\(/)
   assert.match(fade, /pointer-events:\s*none/)
