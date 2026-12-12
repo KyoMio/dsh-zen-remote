@@ -1455,7 +1455,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             return
           }
         }
-        if (namespace === 'environmentOption') {
+        if (namespace === 'environmentOption' || namespace === 'execHostOption') {
           if (options.getAllowRemoteEnvironments?.() !== true) {
             responseJson(res, 403, { ok: false, error: { code: 'forbidden-method' } })
             return
@@ -1535,6 +1535,12 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           (namespace === 'sidechat' && method === 'fork')
         ) {
           const created = isPlainObject(value) && typeof value.sessionId === 'string' ? value.sessionId : undefined
+          if (created !== undefined) store.share(created)
+        } else if (namespace === 'rewind' && method === 'rewind') {
+          const created =
+            isPlainObject(value) && typeof value.newSessionId === 'string' && value.newSessionId !== ''
+              ? value.newSessionId
+              : undefined
           if (created !== undefined) store.share(created)
         }
         const travels =

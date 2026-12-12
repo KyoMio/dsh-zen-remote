@@ -168,6 +168,8 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'session/create': ['request.workspaceId'],
   'session/fork': ['request.sessionId'],
   'sidechat/fork': ['request.sessionId'],
+  'sidechat/archiveUnused': ['request.sessionId'],
+  'rewind/rewind': ['request.sessionId'],
   'subagents/prompt': ['request.childSessionId'],
   'subagents/selectModelByUser': ['request.childSessionId'],
   'subagents/interruptByParent': ['parentSessionId', 'childSessionId'],
@@ -190,6 +192,7 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'commands/list': ['agentId'],
   'commands/execute': ['agentId'],
   'agentPresets/select': ['agentId'],
+  'agentPresets/composed': ['agentId'],
   'sessionReferenceResolver/candidates': ['agentId'],
   'sessionFeedback/record': ['request.sessionId'],
   // file tree and previews (T41a) — the top-level workspaceFileScopeId IS the
@@ -220,6 +223,7 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'terminal/write': ['agentId'],
   'terminal/resize': ['agentId'],
   'terminal/rename': ['agentId'],
+  'terminal/handBack': ['agentId'],
   'terminal/close': ['agentId'],
   'terminal/follow': ['agentId'],
   // TA-1: the 0.2.2 duplex stream (follow+write+resize merged), located by
@@ -297,6 +301,10 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'environmentOption/listDirectories': [],
   'environmentOption/setSelection': ['sessionId'],
   'environmentOption/clearSelection': ['sessionId'],
+  'execHostOption/state': ['sessionId'],
+  'execHostOption/listDirectories': [],
+  'execHostOption/setSelection': ['sessionId'],
+  'execHostOption/clearSelection': ['sessionId'],
   // The forwarded-event subscription (T32): the client reaches it through
   // relay.openStream('$zr','events') directly, never through the local
   // gateway — the empty fields entry exists to keep the two tables pinned
@@ -432,8 +440,11 @@ export const REMOTE_READ_METHODS: ReadonlySet<string> = new Set([
   'session/search',
   'agentPresets/list',
   'agentPresets/read',
+  'agentPresets/composed',
   'environmentOption/state',
   'environmentOption/listDirectories',
+  'execHostOption/state',
+  'execHostOption/listDirectories',
 ])
 
 export function isRemoteWrite(endpoint: string): boolean {
@@ -1248,7 +1259,11 @@ export function rewriteResult(endpoint: string, value: unknown, serverId: string
       ? { ...value, sessionId: virtualize(value.sessionId), agentPreset }
       : { ...value, sessionId: virtualize(value.sessionId) }
   }
-  if (endpoint === 'agentPresets/select') {
+  if (endpoint === 'rewind/rewind') {
+    if (!isPlainObject(value) || typeof value.newSessionId !== 'string' || value.newSessionId === '') return value
+    return { ...value, newSessionId: virtualize(value.newSessionId) }
+  }
+  if (endpoint === 'agentPresets/select' || endpoint === 'agentPresets/composed') {
     return typeof value === 'string' && value !== '' ? virtualize(value) : value
   }
   if (endpoint === 'messageFeedback/list' || endpoint === 'messageFeedback/put' || endpoint === 'messageFeedback/delete') {
@@ -1302,7 +1317,7 @@ export function rewriteResult(endpoint: string, value: unknown, serverId: string
     }
     return { ...value, selected: { ...value.selected, provider: virtualize(value.selected.provider) } }
   }
-  if (endpoint === 'environmentOption/state') {
+  if (endpoint === 'environmentOption/state' || endpoint === 'execHostOption/state') {
     if (!isPlainObject(value)) return value
     const hosts = Array.isArray(value.hosts)
       ? value.hosts.map((host) =>
@@ -1317,7 +1332,7 @@ export function rewriteResult(endpoint: string, value: unknown, serverId: string
         : value.selection
     return { ...value, hosts, selection }
   }
-  if (endpoint === 'environmentOption/setSelection') {
+  if (endpoint === 'environmentOption/setSelection' || endpoint === 'execHostOption/setSelection') {
     if (!isPlainObject(value) || typeof value.host !== 'string' || value.host === '') return value
     return { ...value, host: virtualize(value.host) }
   }
@@ -4306,6 +4321,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       }
       if ((endpoint === 'session/create' || endpoint === 'session/fork' || endpoint === 'sidechat/fork') && isPlainObject(rewrittenValue)) {
         rememberVirtualSessionId(rewrittenValue.sessionId)
+      } else if (endpoint === 'rewind/rewind' && isPlainObject(rewrittenValue)) {
+        rememberVirtualSessionId(rewrittenValue.newSessionId)
       }
       return { ok: true, value: rewrittenValue }
     } catch (error) {
@@ -4318,7 +4335,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       const rawDetails = error instanceof RelayError && isPlainObject(error.details) ? error.details : {}
       let details = rawDetails
       if (
-        (endpoint === 'session/create' || endpoint === 'session/fork' || endpoint === 'sidechat/fork') &&
+        (endpoint === 'session/create' || endpoint === 'session/fork' || endpoint === 'sidechat/fork' || endpoint === 'rewind/rewind') &&
         code === 'session/workspace-attach-failed' &&
         typeof rawDetails.sessionId === 'string' &&
         rawDetails.sessionId !== ''
@@ -4333,7 +4350,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             : {}),
         }
       } else if (
-        (code === 'session/not-found' || endpoint.startsWith('messageFeedback/')) &&
+        (code === 'session/not-found' ||
+          code === 'rewind/in-flight' ||
+          code === 'session/fork-unavailable' ||
+          endpoint.startsWith('messageFeedback/')) &&
         typeof rawDetails.sessionId === 'string' &&
         rawDetails.sessionId !== ''
       ) {
@@ -4341,7 +4361,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           ...rawDetails,
           sessionId: toVirtual(serverId, rawDetails.sessionId),
         }
-      } else if (endpoint.startsWith('environmentOption/')) {
+      } else if (endpoint.startsWith('environmentOption/') || endpoint.startsWith('execHostOption/')) {
         const hasHandle = typeof rawDetails.handle === 'string' && rawDetails.handle !== ''
         const hasHost = typeof rawDetails.host === 'string' && rawDetails.host !== ''
         if (hasHandle || hasHost) {
@@ -5293,31 +5313,33 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   }
 
   async function forwardEnvironmentListDirectories(
+    namespace: 'environmentOption' | 'execHostOption',
     args: unknown,
     signal: AbortSignal | undefined,
     payload: unknown,
     peer: unknown,
   ): Promise<unknown> {
+    const endpoint = `${namespace}/listDirectories`
     const rawHandle = isPlainObject(args) ? args.handle : undefined
     const parts = typeof rawHandle === 'string' ? fromVirtual(rawHandle) : undefined
     if (parts === undefined) {
       return (chainTarget.dispatchRpc as (...callArgs: unknown[]) => unknown).call(
         raw,
-        'environmentOption/listDirectories',
+        endpoint,
         payload,
         signal,
         peer,
       )
     }
-    const verdict = validate('environmentOption/listDirectories', [parts])
-    if (!verdict.ok) return failEnvelope('environmentOption/listDirectories', verdict.code, verdict.message)
+    const verdict = validate(endpoint, [parts])
+    if (!verdict.ok) return failEnvelope(endpoint, verdict.code, verdict.message)
     try {
       const remoteArgs = { ...(args as Record<string, unknown>), handle: parts.id }
-      const value = await verdict.client.invoke('environmentOption', 'listDirectories', remoteArgs, signal)
+      const value = await verdict.client.invoke(namespace, 'listDirectories', remoteArgs, signal)
       return { ok: true, value }
     } catch (error) {
       const code = error instanceof RelayError ? error.code : 'internal'
-      recordFailure('environmentOption/listDirectories', code)
+      recordFailure(endpoint, code)
       const message = code === 'not-shared' ? copy().closed : messageOf(error)
       const rawDetails = error instanceof RelayError && isPlainObject(error.details) ? error.details : {}
       const hasHandle = typeof rawDetails.handle === 'string' && rawDetails.handle !== ''
@@ -5463,10 +5485,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     if (endpoint === 'agentPresets/read') {
       return forwardAgentPresetRead(args, signal, payload, peer)
     }
-    if (endpoint === 'environmentOption/listDirectories') {
-      return forwardEnvironmentListDirectories(args, signal, payload, peer)
+    if (endpoint === 'environmentOption/listDirectories' || endpoint === 'execHostOption/listDirectories') {
+      const namespace = endpoint === 'execHostOption/listDirectories' ? 'execHostOption' : 'environmentOption'
+      return forwardEnvironmentListDirectories(namespace, args, signal, payload, peer)
     }
-    if (endpoint === 'environmentOption/setSelection') {
+    if (endpoint === 'environmentOption/setSelection' || endpoint === 'execHostOption/setSelection') {
       const routed = routeEnvironmentSetSelection(args)
       if (routed !== undefined) {
         if ('code' in routed) return failEnvelope(endpoint, routed.code, routed.message)

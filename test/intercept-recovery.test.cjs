@@ -983,8 +983,13 @@ test('T34-fix: every client-table method classifies read or write; the T31 write
     'sessionStatus/mark',
     'forgePanel/reviewStage',
     'sidechat/fork',
+    'sidechat/archiveUnused',
+    'rewind/rewind',
+    'terminal/handBack',
     'environmentOption/setSelection',
     'environmentOption/clearSelection',
+    'execHostOption/setSelection',
+    'execHostOption/clearSelection',
   ])
   for (const endpoint of Object.keys(CLIENT_METHOD_FIELDS)) {
     assert.ok(
@@ -992,11 +997,11 @@ test('T34-fix: every client-table method classifies read or write; the T31 write
       `${endpoint} must be classified read or write`,
     )
   }
-  for (const endpoint of ['session/create', 'session/fork', 'subagents/prompt', 'subagents/interruptByParent', 'subagents/interruptByUser', 'fileUploads/upload']) {
+  for (const endpoint of ['session/create', 'session/fork', 'rewind/rewind', 'sidechat/archiveUnused', 'terminal/handBack', 'subagents/prompt', 'subagents/interruptByParent', 'subagents/interruptByUser', 'fileUploads/upload']) {
     assert.equal(isRemoteWrite(endpoint), true, endpoint)
   }
   // spot-check the read side (the full list lives in the source comment)
-  for (const endpoint of ['session/page', 'session/attachment', 'session/list', 'fileReferences/list', 'job/list', 'workspace/follow']) {
+  for (const endpoint of ['session/page', 'session/attachment', 'session/list', 'agentPresets/composed', 'execHostOption/state', 'execHostOption/listDirectories', 'fileReferences/list', 'job/list', 'workspace/follow']) {
     assert.equal(isRemoteWrite(endpoint), false, endpoint)
   }
   // TA-2: the duplex set names exactly the stream the host feeds an uplink

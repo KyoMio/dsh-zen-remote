@@ -972,3 +972,39 @@ test('alpha.4: sidechat/fork enforces request.sessionId while workspace/archiveA
   assert.deepEqual(decideInvoke('environmentOption', 'listDirectories', { handle: 'ssh-1', path: '/srv' }, no), { allow: true })
   assert.deepEqual(decideStream('environmentOption', 'listDirectories', { handle: 'ssh-1', path: '/srv' }, yes), { allow: false, reason: 'forbidden-method' })
 })
+
+test('0.3.0-alpha.1: execHostOption/*, rewind/rewind, sidechat/archiveUnused, agentPresets/composed, terminal/handBack and fail-closed endpoints', () => {
+  for (const method of ['state', 'setSelection', 'clearSelection']) {
+    assert.deepEqual(decideInvoke('execHostOption', method, { sessionId: 'S-shared' }, only(['S-shared'])), { allow: true }, method)
+    assert.deepEqual(decideInvoke('execHostOption', method, { sessionId: 'S-secret' }, only(['S-shared'])), { allow: false, reason: 'not-shared' }, method)
+    assert.deepEqual(decideInvoke('execHostOption', method, {}, yes), { allow: false, reason: 'no-session' }, method)
+    assert.deepEqual(decideStream('execHostOption', method, { sessionId: 'S-shared' }, yes), { allow: false, reason: 'forbidden-method' }, method)
+  }
+  assert.deepEqual(decideInvoke('execHostOption', 'listDirectories', { handle: 'ssh-1', path: '/srv' }, no), { allow: true })
+  assert.deepEqual(decideStream('execHostOption', 'listDirectories', { handle: 'ssh-1', path: '/srv' }, yes), { allow: false, reason: 'forbidden-method' })
+
+  for (const [namespace, method, validArgs, unsharedArgs] of [
+    ['sidechat', 'archiveUnused', { request: { sessionId: 'S-shared' } }, { request: { sessionId: 'S-secret' } }],
+    ['rewind', 'rewind', { request: { sessionId: 'S-shared', retractedUserMessageId: 'm1' } }, { request: { sessionId: 'S-secret', retractedUserMessageId: 'm1' } }],
+    ['agentPresets', 'composed', { agentId: 'S-shared' }, { agentId: 'S-secret' }],
+    ['terminal', 'handBack', { agentId: 'S-shared', id: 't1', confirmed: true }, { agentId: 'S-secret', id: 't1', confirmed: true }],
+  ]) {
+    assert.deepEqual(decideInvoke(namespace, method, validArgs, only(['S-shared'])), { allow: true }, `${namespace}/${method} shared`)
+    assert.deepEqual(decideInvoke(namespace, method, unsharedArgs, only(['S-shared'])), { allow: false, reason: 'not-shared' }, `${namespace}/${method} secret`)
+    assert.deepEqual(decideInvoke(namespace, method, {}, yes), { allow: false, reason: 'no-session' }, `${namespace}/${method} missing`)
+    assert.deepEqual(decideStream(namespace, method, validArgs, yes), { allow: false, reason: 'forbidden-method' }, `${namespace}/${method} stream`)
+  }
+
+  for (const [namespace, method, args] of [
+    ['workspace', 'archiveAllSessions', { request: { workspaceId: 'W-1' } }],
+    ['remoteConnection', 'status', {}],
+    ['deviceHub', 'list', {}],
+    ['forgePanel', 'providerHosts', { sessionId: 'S-shared' }],
+    ['forgePanel', 'reviewChangeState', { url: 'https://github.com/org/repo/pull/1' }],
+    ['connectors', 'list', {}],
+    ['sessionAutoResume', 'status', {}],
+  ]) {
+    assert.deepEqual(decideInvoke(namespace, method, args, yes), { allow: false, reason: 'forbidden-method' }, `${namespace}/${method} invoke`)
+    assert.deepEqual(decideStream(namespace, method, args, yes), { allow: false, reason: 'forbidden-method' }, `${namespace}/${method} stream`)
+  }
+})

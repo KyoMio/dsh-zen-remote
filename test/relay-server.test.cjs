@@ -2999,3 +2999,106 @@ test('alpha.4 environmentOption/*: defaults closed (forbidden-method), honors li
     await server.stop()
   }
 })
+
+test('0.3.0-alpha.1 execHostOption/*: defaults closed (forbidden-method), honors live toggle and zero-share gate', async () => {
+  let allowEnvs = false
+  const parts = makeParts('exec-host-option-gate', {
+    getAllowRemoteEnvironments: () => allowEnvs,
+    invokeImpl: (call) => {
+      if (call.namespace === 'execHostOption' && call.method === 'state') {
+        return { hosts: [{ handle: 'ssh-1', displayName: 'GPU Box' }], selection: null }
+      }
+      if (call.namespace === 'execHostOption' && call.method === 'listDirectories') {
+        return { path: '/srv', root: '/', home: '/home/u', crumbs: [], directories: [], truncated: false }
+      }
+      return { host: 'ssh-1', cwd: '/srv/app' }
+    },
+  })
+  const server = await startServer(parts.handler)
+  try {
+    parts.store.share('S-1')
+    for (const [method, args] of [
+      ['state', { sessionId: 'S-1' }],
+      ['listDirectories', { handle: 'ssh-1', path: '/srv' }],
+      ['setSelection', { sessionId: 'S-1', handle: 'ssh-1', cwd: '/srv/app' }],
+      ['clearSelection', { sessionId: 'S-1' }],
+    ]) {
+      const denied = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+        namespace: 'execHostOption',
+        method,
+        args,
+      }, AUTH))
+      assert.equal(denied.status, 403, method)
+      assert.deepEqual(await denied.json(), { ok: false, error: { code: 'forbidden-method' } }, method)
+    }
+    assert.equal(parts.calls.length, 0)
+
+    allowEnvs = true
+    parts.store.unshare('S-1')
+    const zeroShare = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+      namespace: 'execHostOption',
+      method: 'listDirectories',
+      args: { handle: 'ssh-1', path: '/srv' },
+    }, AUTH))
+    assert.equal(zeroShare.status, 403)
+    assert.deepEqual(await zeroShare.json(), { ok: false, error: { code: 'not-shared' } })
+
+    parts.store.share('S-1')
+    const stateOk = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+      namespace: 'execHostOption',
+      method: 'state',
+      args: { sessionId: 'S-1' },
+    }, AUTH))
+    assert.equal(stateOk.status, 200)
+    assert.equal((await stateOk.json()).ok, true)
+
+    const listOk = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+      namespace: 'execHostOption',
+      method: 'listDirectories',
+      args: { handle: 'ssh-1', path: '/srv' },
+    }, AUTH))
+    assert.equal(listOk.status, 200)
+    assert.equal((await listOk.json()).ok, true)
+  } finally {
+    await server.stop()
+  }
+})
+
+test('0.3.0-alpha.1 rewind/rewind: auto-shares newSessionId on success, tolerates missing/empty newSessionId, refuses unshared source', async () => {
+  let reply = { newSessionId: 'rewound-1', sourceArchived: true }
+  const parts = makeParts('rewind-relay', {
+    invokeImpl: () => reply,
+  })
+  parts.store.share('S-src')
+  const server = await startServer(parts.handler)
+  try {
+    const okRes = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+      namespace: 'rewind',
+      method: 'rewind',
+      args: { request: { sessionId: 'S-src', retractedUserMessageId: 'msg-1' } },
+    }, AUTH))
+    assert.equal(okRes.status, 200)
+    assert.deepEqual(await okRes.json(), { ok: true, value: { newSessionId: 'rewound-1', sourceArchived: true } })
+    assert.equal(parts.store.isShared('rewound-1'), true)
+
+    const beforeCount = parts.store.list().length
+    reply = { newSessionId: '', sourceArchived: false }
+    const emptyIdRes = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+      namespace: 'rewind',
+      method: 'rewind',
+      args: { request: { sessionId: 'S-src', retractedUserMessageId: 'msg-2' } },
+    }, AUTH))
+    assert.equal(emptyIdRes.status, 200)
+    assert.equal(parts.store.list().length, beforeCount)
+
+    const deniedRes = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+      namespace: 'rewind',
+      method: 'rewind',
+      args: { request: { sessionId: 'S-unshared', retractedUserMessageId: 'msg-1' } },
+    }, AUTH))
+    assert.equal(deniedRes.status, 403)
+    assert.deepEqual(await deniedRes.json(), { ok: false, error: { code: 'not-shared' } })
+  } finally {
+    await server.stop()
+  }
+})

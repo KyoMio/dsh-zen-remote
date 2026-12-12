@@ -110,6 +110,13 @@ test('onSessionCreated: a fork follows an accessible source, shared directly or 
   )
   assert.equal(store.isShared('fork-1'), true)
 
+  assert.equal(
+    onSessionCreated({ id: 'rewind-1', origin: 'rewind', parentSession: 'source', isSeeded: true }, { store, autoShare: false, parentOf: noopParent }),
+    true,
+    'rewind continuation of a shared source joins the table',
+  )
+  assert.equal(store.isShared('rewind-1'), true)
+
   store.share('shared-ancestor')
   assert.equal(
     onSessionCreated({ id: 'fork-2', parentSession: 'child-of-shared', isSeeded: true }, { store, autoShare: false, parentOf }),
@@ -185,6 +192,14 @@ test('isBlankSession: identifies unseeded non-subagent sessions with no turn/sta
     }),
     false,
     'a seeded fork is never treated as a blank placeholder',
+  )
+  assert.equal(
+    isBlankSession({
+      header: { id: 'rewind-1', origin: 'rewind', isSeeded: true, parentSession: 'src' },
+      snapshotEvents: () => [],
+    }),
+    false,
+    'a seeded rewind child is never treated as a blank placeholder',
   )
   assert.equal(
     isBlankSession({

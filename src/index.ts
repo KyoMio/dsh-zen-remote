@@ -642,10 +642,14 @@ export function detectRemoteEnvironmentsSupported(
         typeof d === 'object'
         && d !== null
         && ((d as { namespace?: unknown }).namespace === 'environmentOption'
+          || (d as { namespace?: unknown }).namespace === 'execHostOption'
           || (d as { service?: unknown }).service === 'environmentOption'
+          || (d as { service?: unknown }).service === 'execHostOption'
           || (typeof (d as { id?: unknown }).id === 'string'
             && ((d as { id: string }).id.startsWith('@deepseek-ai/dsh-client-ui-environment#')
-              || (d as { id: string }).id.startsWith('@deepseek-ai/dsh-experimental-client-ui-environment#')))),
+              || (d as { id: string }).id.startsWith('@deepseek-ai/dsh-experimental-client-ui-environment#')
+              || (d as { id: string }).id.startsWith('@deepseek-ai/dsh-client-ui-exec-host#')
+              || (d as { id: string }).id.startsWith('@deepseek-ai/dsh-experimental-client-ui-exec-host#')))),
     )
   } catch {
     return undefined
