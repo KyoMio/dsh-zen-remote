@@ -1893,10 +1893,19 @@ test('SettingsSection hides allowRemoteEnvironments and excludes hidden edits fr
 test('GatewayWizard through a paired browser keeps PWA and peer connectivity separate', async (t) => {
   const admin = { ok: true, viaGateway: true, gatewayReachable: true, gateway: { port: 48329, devices: [] } }
   const calls = []
+  let hosted = false
   const mount = (role) => createComponentHarness(t, {
     entry: './client/wizard/GatewayWizard.js',
     fetch: async (url) => {
       calls.push(String(url))
+      if (hosted && String(url).endsWith('/admin/status')) {
+        return Response.json({ ok: false, reason: 'hosted-forbidden' }, { status: 403 })
+      }
+      if (hosted && String(url).endsWith('/client/remote-status')) {
+        return admin.ok
+          ? Response.json({ peerMode: true, state: 'online', peerOverview: admin.peerOverview })
+          : Response.json({}, { status: 401 })
+      }
       return String(url).endsWith('/admin/status')
         ? Response.json({ ...admin, config: { values: { role } } })
         : Response.json({ error: { code: 'via-gateway' } }, { status: 403 })
@@ -1920,7 +1929,7 @@ test('GatewayWizard through a paired browser keeps PWA and peer connectivity sep
   assert.doesNotMatch(host.textOf(host.getTree()), /3088|wizard\.path\.caddy|wizard\.desktop\.addressFallback/)
   host.dispose()
 
-  const h = mount('peer')
+  let h = mount('peer')
   const text = () => h.textOf(h.getTree())
   const refresh = async () => {
     h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'settings.client.statusRefresh')[0].props.onClick()
@@ -1949,6 +1958,30 @@ test('GatewayWizard through a paired browser keeps PWA and peer connectivity sep
   await refresh()
   assert.match(text(), /settings\.refreshFailed/)
   assert.doesNotMatch(text(), /wizard\.pwaConnected/)
+  h.dispose()
+
+  hosted = true
+  admin.ok = true
+  admin.peerOverview = { gatewayState: 'authorized', directCount: 1, relayCount: 0, peerCount: 1, mountedCount: 1 }
+  h = mount('peer')
+  await h.settle()
+  assert.match(text(), /wizard\.pwaConnected/)
+  assert.match(text(), /wizard\.remoteOnly/)
+  assert.match(text(), /wizard\.overview\.peerConnSummary 1 0/)
+  assert.match(text(), /wizard\.overview\.peerNetworkCount 2/)
+  assert.doesNotMatch(text(), /statusUnavailable|pwaAwaitingGateway/)
+  calls.length = 0
+  admin.ok = false
+  await refresh()
+  assert.deepEqual(calls, ['/_dsh/zen-remote/client/remote-status'])
+  assert.match(text(), /settings\.refreshFailed/)
+  assert.doesNotMatch(text(), /pwaConnected|peerConnSummary|peer\.pairing\.online/)
+  admin.ok = true
+  admin.peerOverview = { gatewayState: 'unconfigured', directCount: 0, relayCount: 0, peerCount: 0, mountedCount: 0 }
+  await refresh()
+  assert.match(text(), /wizard\.pwaConnected/)
+  assert.match(text(), /wizard\.overview\.peerNetworkNone/)
+  assert.doesNotMatch(text(), /statusUnavailable|refreshFailed/)
   h.dispose()
 })
 

@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
-import { admitRejectionCode } from './admin-routes.js'
+import { admitRejectionCode, peerOverview } from './admin-routes.js'
 import type { AdminAdmission } from './admin-routes.js'
 import { classifyClaimResponse, classifyProbe, CLAIM_PATH, normalizeServerUrl, RELAY_PING_PATH } from './client-pairing.js'
 import type { ClaimOutcome, ProbeState } from './client-pairing.js'
@@ -1337,6 +1337,8 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             bridgedPlugins: first !== undefined ? bridgedOf(first.serverId, first.client) : [],
             servers,
             ...(peerEngine !== undefined ? { peerMode: true } : {}),
+            ...(peerStatus !== undefined && req.headers['x-zen-remote-via'] !== undefined
+              ? { peerOverview: peerOverview(peerStatus) } : {}),
           })
           return
         }

@@ -766,7 +766,7 @@ export const zh = {
   'wizard.overview.peerNetworkLabel': '当前网络与状态',
   'wizard.overview.peerNetworkNone': '未加入网络',
   'wizard.overview.peerConnLabel': '直连 / 中转连接',
-  'wizard.overview.peerConnSummary': '局域网直连 {direct} 台 · 经网关中转 {relay} 台',
+  'wizard.overview.peerConnSummary': '直连 {direct} 台 · 经网关中转 {relay} 台',
   'wizard.overview.peerConnNone': '暂无在线设备',
   'wizard.overview.peerDevicesLabel': '网内设备',
   // PC-11b: 挂载容量的统一口径——主行是本机已挂载 N / M 台远端设备（M 是本机

@@ -749,7 +749,7 @@ export declare const zh: {
     readonly 'wizard.overview.peerNetworkLabel': "当前网络与状态";
     readonly 'wizard.overview.peerNetworkNone': "未加入网络";
     readonly 'wizard.overview.peerConnLabel': "直连 / 中转连接";
-    readonly 'wizard.overview.peerConnSummary': "局域网直连 {direct} 台 · 经网关中转 {relay} 台";
+    readonly 'wizard.overview.peerConnSummary': "直连 {direct} 台 · 经网关中转 {relay} 台";
     readonly 'wizard.overview.peerConnNone': "暂无在线设备";
     readonly 'wizard.overview.peerDevicesLabel': "网内设备";
     readonly 'wizard.overview.peerMountCount': "本机已挂载 {count} / {max} 台远端设备";

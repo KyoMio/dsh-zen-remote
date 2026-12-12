@@ -85,6 +85,13 @@ export interface SessionQueryLike {
     observeSession(sessionId: string): Promise<SessionObservationLike>;
 }
 export type AdminHandler = (req: IncomingMessage, res: ServerResponse) => Promise<void>;
+export declare function peerOverview({ gatewayState, peers, relayQuotaExhausted }: PeerEngineStatus): {
+    gatewayState: import("./peer/engine.js").PeerGatewayState;
+    peerCount: number;
+    directCount: number;
+    relayCount: number;
+    mountedCount: number;
+};
 /**
  * Build the admin route handler for one plugin row. The returned handler
  * owns the full response lifecycle of every request under

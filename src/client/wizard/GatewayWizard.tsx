@@ -18,6 +18,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import type { ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { Switch } from '@deepseek-ai/dsh-client-ui-primitives'
+import { REMOTE_STATUS_ROUTE } from '../../client-data/remote-status.ts'
 import type {
   AdminStatusBody,
   ClaimRouteBody,
@@ -364,9 +365,13 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [hostSavedInSession, setHostSavedInSession] = useState(false)
   const [wizardStatus, setWizardStatus] = useState<WizardStatusBody | undefined>()
   const [gatewayReachable, setGatewayReachable] = useState(false)
-  const [remoteStatus, setRemoteStatus] = useState<AdminStatusBody>()
+  const [remoteStatus, setRemoteStatus] = useState<AdminStatusBody | {
+    hosted: true
+    peerOverview: AdminStatusBody['peerOverview']
+  }>()
   const [statusFailed, setStatusFailed] = useState(false)
   const viaGateway = remoteStatus !== undefined
+  const hosted = viaGateway && 'hosted' in remoteStatus
   const [allDevices, setAllDevices] = useState<readonly SettingsDeviceView[]>([])
   const [deviceBusy, setDeviceBusy] = useState(false)
   const [deviceError, setDeviceError] = useState(false)
@@ -610,7 +615,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const savedClient = config.savedRoleIsClient()
   const savedPeer = config.savedRoleIsPeer()
   const effectiveClient = savedClient || (probedRole === 'client' && !config.rowRoleKnown())
-  const effectivePeer = remoteStatus?.config?.values?.role === 'peer' || savedPeer || (probedRole === 'peer' && !config.rowRoleKnown())
+  const effectivePeer = hosted || remoteStatus?.config?.values?.role === 'peer' || savedPeer || (probedRole === 'peer' && !config.rowRoleKnown())
 
   useEffect(() => {
     if (config.rowRoleKnown()) return
@@ -951,14 +956,26 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     try {
       const [wizardResponse, adminResponse, bridgeResponse] = await Promise.all([
         viaGateway ? undefined : fetch(WIZARD_STATUS_ROUTE).catch(() => undefined),
-        fetch(ADMIN_STATUS_ROUTE),
+        hosted ? undefined : fetch(ADMIN_STATUS_ROUTE),
         viaGateway ? undefined : fetch(ADMIN_PLUGIN_BRIDGE_ROUTE).catch(() => undefined),
       ])
+      // Hosted HTTP and WebRTC both deny admin routes. After that explicit
+      // verdict, poll only the authenticated, read-only peer summary.
+      if (hosted || (adminResponse?.status === 403 && (await adminResponse.json())?.reason === 'hosted-forbidden')) {
+        const summary = await fetch(REMOTE_STATUS_ROUTE)
+          .then(response => response.ok ? response.json() : undefined)
+          .catch(() => undefined)
+        if (mine !== hostTicketRef.current) return
+        const connected = summary?.peerMode === true
+        setStatusFailed(!connected)
+        setRemoteStatus({ hosted: true, peerOverview: connected ? summary.peerOverview : undefined })
+        return
+      }
       if (wizardResponse?.ok) {
         const body = (await wizardResponse.json()) as WizardStatusBody
         if (mine === hostTicketRef.current && body?.ok === true) setWizardStatus(body)
       }
-      const body = adminResponse.ok ? (await adminResponse.json()) as AdminStatusBody : undefined
+      const body = adminResponse?.ok ? (await adminResponse.json()) as AdminStatusBody : undefined
       if (mine === hostTicketRef.current) {
         setShowRemoteEnvironments(shouldShowRemoteEnvironments(body))
         setStatusFailed(body?.ok !== true)
@@ -992,7 +1009,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         setStatusFailed(true)
       }
     }
-  }, [viaGateway])
+  }, [viaGateway, hosted])
 
   const refreshPeerOverview = useCallback(async (): Promise<void> => {
     if (viaGateway) {
@@ -2037,7 +2054,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const peerIdentity = hostName.trim() !== ''
     ? `${hostName.trim()}${peerView?.nodeId ? ` · ${peerView.nodeId}` : ''}`
     : peerView?.configured === false ? t('wizard.peer.notJoined') : peerView?.nodeId
-  const gatewayPort = viaGateway ? remoteStatus.gateway?.port : upstreamPortOf(wizardStatus)
+  const gatewayPort = hosted ? undefined : viaGateway ? remoteStatus.gateway?.port : upstreamPortOf(wizardStatus)
   const peerLights = derivePeerWizardLights({
     identityReady: (peerView?.nodeId ?? '') !== '',
     gatewayState: peerGatewayState ?? 'unconfigured',
@@ -2681,7 +2698,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   <span>
                     {networkCount !== undefined
                       ? t('wizard.overview.peerNetworkCount', { count: String(networkCount) })
-                      : t('wizard.statusUnavailable')}
+                      : peerGatewayState === 'unconfigured' ? t('wizard.overview.peerNetworkNone') : t('wizard.statusUnavailable')}
                   </span>
                 </p>
                 {peerCounts?.mountedCount !== undefined ? (

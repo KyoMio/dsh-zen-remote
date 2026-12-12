@@ -291,7 +291,7 @@ function testPushPayload(lang: ZenRemoteConfig['lang']): { title: string; body: 
 
 // The browser can see connection counts. Identities, network IDs, endpoints
 // and the roster stay on the local-only peer/status route.
-function peerOverview({ gatewayState, peers, relayQuotaExhausted }: PeerEngineStatus) {
+export function peerOverview({ gatewayState, peers, relayQuotaExhausted }: PeerEngineStatus) {
   const active = peers.filter(peer => peer.state === 'eligible')
   // The engine keeps its last paths during reconnect. Direct links can
   // survive that interval, while relays need an authorized gateway.
