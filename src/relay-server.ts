@@ -1537,6 +1537,10 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           const created = isPlainObject(value) && typeof value.sessionId === 'string' ? value.sessionId : undefined
           if (created !== undefined) store.share(created)
         } else if (namespace === 'rewind' && method === 'rewind') {
+          if (!decideInvoke(namespace, method, args, isAccessible).allow) {
+            responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+            return
+          }
           const created =
             isPlainObject(value) && typeof value.newSessionId === 'string' && value.newSessionId !== ''
               ? value.newSessionId

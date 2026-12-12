@@ -322,8 +322,11 @@ test('MobileHomeChips: scanPanelListFrom harvests panel rows, excludes More/unpi
     if (sel === 'button[class$="_panelRow"]') {
       return el.tagName === 'BUTTON' && cls.split(/\s+/).some((c) => c.endsWith('_panelRow'))
     }
-    if (sel === '[class$="_panelTitle"]' || sel === ':is([class$="_panelTitle"], [class*="_panelTitle "])') {
-      return cls.split(/\s+/).some((c) => c.endsWith('_panelTitle'))
+    if (sel === '[class$="_panelTitle"]') {
+      return cls.endsWith('_panelTitle')
+    }
+    if (sel === ':is([class$="_panelTitle"], [class*="_panelTitle "])') {
+      return cls.endsWith('_panelTitle') || cls.includes('_panelTitle ')
     }
     if (sel === '[class$="_panelGlyph"]') return cls.split(/\s+/).some((c) => c.endsWith('_panelGlyph'))
     if (sel === '[class$="_moreAnchor"]') return cls.split(/\s+/).some((c) => c.endsWith('_moreAnchor'))

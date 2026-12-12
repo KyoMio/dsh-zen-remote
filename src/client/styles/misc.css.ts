@@ -148,10 +148,6 @@ export const MISC_CSS = `  /* ---------- hero spacing on mobile ---------- */
   [data-phase] header [data-session-panel-toggle] :is([class*="_title_"], [class$="_title"], [class*="_title "]) {
     display: none !important;
   }
-  /* DSH 0.3.0 wide Markdown tables opt into horizontal scrolling via
-     .md-table-wide; restore natural table width on tablet so wide tables do
-     not collapse to 100% width while leaving phone (content.css.ts) and
-     desktop (>=1024px) untouched. */
   [data-phase] .md-table-wide table {
     width: max-content !important;
     max-width: max-content !important;

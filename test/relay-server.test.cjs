@@ -3102,3 +3102,39 @@ test('0.3.0-alpha.1 rewind/rewind: auto-shares newSessionId on success, tolerate
     await server.stop()
   }
 })
+
+test('0.3.0-alpha.1 rewind/rewind: refuses 403 and does not share child if source is unshared while invoke awaits', async () => {
+  let markEntered
+  const invokeEntered = new Promise((resolve) => {
+    markEntered = resolve
+  })
+  let releaseInvoke
+  const invokeGate = new Promise((resolve) => {
+    releaseInvoke = resolve
+  })
+  const parts = makeParts('rewind-revoked-inflight', {
+    invokeImpl: async () => {
+      markEntered()
+      return await invokeGate
+    },
+  })
+  parts.store.share('S-src')
+  const server = await startServer(parts.handler)
+  try {
+    const pendingRes = server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/_dsh/zen-remote/relay/v1/invoke', {
+      namespace: 'rewind',
+      method: 'rewind',
+      args: { request: { sessionId: 'S-src', retractedUserMessageId: 'msg-1' } },
+    }, AUTH))
+    await invokeEntered
+    parts.store.unshare('S-src')
+    releaseInvoke({ newSessionId: 'rewound-revoked', sourceArchived: true })
+
+    const revokedRes = await pendingRes
+    assert.equal(revokedRes.status, 403)
+    assert.deepEqual(await revokedRes.json(), { ok: false, error: { code: 'not-shared' } })
+    assert.equal(parts.store.isShared('rewound-revoked'), false)
+  } finally {
+    await server.stop()
+  }
+})
