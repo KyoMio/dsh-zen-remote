@@ -1950,6 +1950,85 @@ test('0.3.0-alpha.1 rewind/rewind: deduplicates queued mid-flight ids so status 
   await iterator.return?.(undefined)
 })
 
+test('0.3.0-alpha.1 rewind/rewind: reconnect summary timeout after offline timer expiry still retries child announce', async () => {
+  const { clock, advance } = manualClock()
+  const relay = createControllableRelay()
+  relay.invokeValues = {
+    'session/modelCatalog': SERVER_CATALOG,
+    'session/list': { items: [] },
+    'rewind/rewind': { newSessionId: 'rewound-offline-reconn', sourceArchived: true },
+  }
+  enforceSessionListWireShape(relay)
+  const baseInvoke = relay.invoke.bind(relay)
+  let listMode = 'fail-first'
+  relay.invoke = function (ns, m, args, signal) {
+    if (ns === 'session' && m === 'list') {
+      if (listMode === 'fail-first') {
+        listMode = 'normal'
+        relay.invokes.push({ namespace: ns, method: m, args, signal })
+        return Promise.reject(new RelayError('timeout', 'timed out'))
+      }
+      if (listMode === 'reconnect-status-then-fail-summary') {
+        // Call 1 on reconnect is runStatusSync; call 2 is runSummarySync which times out once
+        listMode = 'fail-next-summary'
+        return baseInvoke(ns, m, args, signal)
+      }
+      if (listMode === 'fail-next-summary') {
+        listMode = 'normal'
+        relay.invokes.push({ namespace: ns, method: m, args, signal })
+        return Promise.reject(new RelayError('timeout', 'timed out'))
+      }
+    }
+    return baseInvoke(ns, m, args, signal)
+  }
+  const { gateway, iterator, localGate } = await openMergedEvents(relay, { clock })
+  localGate.push(READY)
+  await readSome(iterator, 1)
+  await waitForStream(relay, 1)
+  const listCalls = () => relay.invokes.filter((call) => call.namespace === 'session' && call.method === 'list').length
+
+  // First attempt fails at t=0 -> retry scheduled at +2s
+  await gateway.rpcBridge(
+    'rewind/rewind',
+    { args: { request: { sessionId: toVirtual(SERVER_ID, 'src-offline-reconn'), retractedUserMessageId: 'msg-1' } } },
+    undefined,
+    gateway.operatorPeer(),
+  )
+  await flushAsync()
+  assert.equal(listCalls(), 1)
+
+  // Go offline before 2s and let timer fire offline so retryAt clears
+  await advance(500)
+  relay.transition('offline')
+  await flushAsync()
+  await advance(1_500)
+  assert.equal(listCalls(), 1)
+
+  // On reconnect: runStatusSync returns row (emits status), runSummarySync times out once, retry succeeds at +2s
+  relay.invokeValues['session/list'] = {
+    items: [{ sessionId: 'rewound-offline-reconn', origin: 'rewind', updatedAt: 100 }],
+  }
+  listMode = 'reconnect-status-then-fail-summary'
+  relay.transition('online')
+  await flushAsync()
+
+  // Reconnect emits llm/adapters-updated + api-session/status from runStatusSync; summary list timed out once
+  const reconnFrames = await readSome(iterator, 2)
+  assert.equal(reconnFrames[0].event, 'llm/adapters-updated')
+  assert.equal(reconnFrames[1].event, 'api-session/status')
+  assert.equal(listCalls(), 3)
+
+  await advance(2_000)
+  const [added] = await readSome(iterator, 1)
+  assert.deepEqual(added, {
+    type: 'emit',
+    event: 'api-session/added',
+    args: [{ sessionId: toVirtual(SERVER_ID, 'rewound-offline-reconn'), origin: 'rewind', updatedAt: 100 }],
+  })
+  assert.equal(listCalls(), 4)
+  await iterator.return?.(undefined)
+})
+
 const LOCAL_CATALOG = {
   default: { provider: 'deepseek-account', model: 'deepseek-v4-pro' },
   routableProviders: ['deepseek-account', 'openai-custom'],

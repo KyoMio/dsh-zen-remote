@@ -2044,3 +2044,105 @@ test('0.3.0-alpha.1 rewind/rewind in pool mode: reconnect refresh on server A wh
     assert.ok(afterB.some((f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VA(childA)))
   }
 })
+
+test('0.3.0-alpha.1 rewind/rewind in pool mode: reconnect summary timeout after offline timer expiry still retries child announce', async (t) => {
+  const clock = fakeClock()
+  const relayA = createMultiRelay(SID_A)
+  const relayB = createMultiRelay(SID_B)
+  relayA.invokeValues['session/list'] = { items: [{ sessionId: 'src-a', updatedAt: 10, running: false }], hasMore: false }
+  relayB.invokeValues['session/list'] = { items: [{ sessionId: 'src-b', updatedAt: 10, running: false }], hasMore: false }
+  relayA.invokeValues['rewind/rewind'] = { newSessionId: 'child-a-reconn-timeout', sourceArchived: true }
+
+  let failNextA = false
+  let parkNextB = false
+  let resolveBList
+  const baseA = relayA.invoke.bind(relayA)
+  relayA.invoke = (ns, m, a, s) => {
+    if (ns === 'session' && m === 'list' && failNextA) {
+      failNextA = false
+      relayA.invokes.push({ namespace: ns, method: m, args: a, signal: s })
+      return Promise.reject(new RelayError('timeout', 'timed out'))
+    }
+    return baseA(ns, m, a, s)
+  }
+  const baseB = relayB.invoke.bind(relayB)
+  relayB.invoke = (ns, m, a, s) => {
+    if (ns === 'session' && m === 'list' && parkNextB) {
+      parkNextB = false
+      relayB.invokes.push({ namespace: ns, method: m, args: a, signal: s })
+      return new Promise((resolve) => {
+        resolveBList = resolve
+      })
+    }
+    return baseB(ns, m, a, s)
+  }
+
+  const pool = createFakePool([makeEntry(SID_A, 'NodeA', relayA), makeEntry(SID_B, 'NodeB', relayB)])
+  const evLocalGate = createGate(undefined)
+  const gateway = new FakeTypertGateway({
+    rpc: { 'session/list': { ok: true, value: { items: [], hasMore: false } } },
+  })
+  gateway.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+    gateway.streamCalls.push({ endpoint, payload, uplink, peer, signal: legSignal, control })
+    return evLocalGate.iterable
+  }
+  const { handle } = installPool(gateway, pool, { clock })
+  t.after(() => handle.uninstall())
+
+  const evAc = new AbortController()
+  const evIter = (await gateway.wireTap('$events', { args: {} }, undefined, undefined, evAc.signal, { signal: evAc.signal }))[Symbol.asyncIterator]()
+  t.after(async () => {
+    evAc.abort()
+    await evIter.return?.()
+  })
+
+  evLocalGate.push({ type: 'ready' })
+  await readUntil(evIter, (f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VB('src-b'))
+  await settle()
+
+  // Initial list fails at t=0, offline at t=500, offline timer fires empty at t=2000 clearing retryAt
+  failNextA = true
+  await gateway.rpcBridge('rewind/rewind', { args: { request: { sessionId: VA('src-a'), retractedUserMessageId: 'm1' } } }, undefined, gateway.operatorPeer())
+  await settle()
+  clock.advance(500)
+  relayA.transition('offline')
+  await settle()
+  clock.advance(1_500)
+  await settle()
+
+  // B starts a parked list while A reconnects
+  parkNextB = true
+  handle.nudgeSummarySync([VB('other-b-timeout')])
+  await settle()
+
+  relayA.invokeValues['session/list'] = {
+    items: [
+      { sessionId: 'src-a', updatedAt: 10, running: false },
+      { sessionId: 'child-a-reconn-timeout', origin: 'rewind', updatedAt: 100, running: false },
+    ],
+    hasMore: false,
+  }
+  relayA.transition('online')
+  await settle()
+  await readUntil(evIter, (f) => f.event === 'api-session/status' && f.args?.[0] === VA('child-a-reconn-timeout'))
+
+  // Fail A's drained reconnect summary list once while A is online
+  const aCallsBeforeDrain = relayA.invokes.filter((i) => i.namespace === 'session' && i.method === 'list').length
+  failNextA = true
+  resolveBList({
+    items: [
+      { sessionId: 'src-b', updatedAt: 10, running: false },
+      { sessionId: 'other-b-timeout', updatedAt: 20, running: false },
+    ],
+    hasMore: false,
+  })
+  await settle()
+  assert.equal(relayA.invokes.filter((i) => i.namespace === 'session' && i.method === 'list').length, aCallsBeforeDrain + 1)
+  assert.ok(clock.pending >= 1)
+
+  // Advancing 2s triggers retry on A and emits api-session/added
+  clock.advance(2_000)
+  const added = await readUntil(evIter, (f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VA('child-a-reconn-timeout'))
+  assert.equal(relayA.invokes.filter((i) => i.namespace === 'session' && i.method === 'list').length, aCallsBeforeDrain + 2)
+  assert.ok(added.some((f) => f.event === 'api-session/added' && f.args?.[0]?.sessionId === VA('child-a-reconn-timeout')))
+})

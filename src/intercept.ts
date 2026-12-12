@@ -1883,6 +1883,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
   const askAttempts = new Map<string, number>()
   const askedForGood = new Set<string>()
   const retryAt = new Map<string, number>()
+  const pendingOfflineIds = new Set<string>()
   const MAX_ASK_ATTEMPTS = 3
   const ASK_RETRY_FIRST_MS = 2_000
   const ASK_RETRY_SECOND_MS = 10_000
@@ -1938,7 +1939,12 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
       return
     }
     const identity = relayIdentityOf(relay)
-    if (identity === undefined || relay.state !== 'online') return
+    if (identity === undefined || relay.state !== 'online') {
+      for (const id of triggerIds) {
+        if (!announced.has(id) && !askedForGood.has(id)) pendingOfflineIds.add(id)
+      }
+      return
+    }
     summarySyncInFlight = true
     askingNow = [...new Set(triggerIds)]
     for (const id of askingNow) askAttempts.set(id, (askAttempts.get(id) ?? 0) + 1)
@@ -1956,6 +1962,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
           if (rowId === undefined) continue
           returned.add(rowId)
           retryAt.delete(rowId)
+          pendingOfflineIds.delete(rowId)
           if (announced.has(rowId)) continue
           announced.add(rowId)
           channel.push(frame)
@@ -1967,11 +1974,16 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
         for (const id of round) {
           if (returned.has(id)) {
             retryAt.delete(id)
+            pendingOfflineIds.delete(id)
             continue
           }
           const attempts = askAttempts.get(id) ?? 0
-          if (attempts >= MAX_ASK_ATTEMPTS) askedForGood.add(id)
-          else retryAt.set(id, clock.now() + (attempts <= 1 ? ASK_RETRY_FIRST_MS : ASK_RETRY_SECOND_MS))
+          if (attempts >= MAX_ASK_ATTEMPTS) {
+            askedForGood.add(id)
+            pendingOfflineIds.delete(id)
+          } else {
+            retryAt.set(id, clock.now() + (attempts <= 1 ? ASK_RETRY_FIRST_MS : ASK_RETRY_SECOND_MS))
+          }
         }
         scheduleRetry()
         const queued = midFlightBatches
@@ -1989,15 +2001,29 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
         const needsFull = pendingFullRefresh
         pendingFullRefresh = false
         recordFailure('session/list', error instanceof RelayError ? error.code : 'internal')
-        if (!alive || relay.state !== 'online') return
+        if (!alive) return
+        if (relay.state !== 'online') {
+          for (const id of round) {
+            if (!announced.has(id) && !askedForGood.has(id)) pendingOfflineIds.add(id)
+          }
+          for (const id of queued) {
+            if (!announced.has(id) && !askedForGood.has(id)) pendingOfflineIds.add(id)
+          }
+          return
+        }
         for (const id of round) {
           if (announced.has(id)) {
             retryAt.delete(id)
+            pendingOfflineIds.delete(id)
             continue
           }
           const attempts = askAttempts.get(id) ?? 0
-          if (attempts >= MAX_ASK_ATTEMPTS) askedForGood.add(id)
-          else retryAt.set(id, clock.now() + (attempts <= 1 ? ASK_RETRY_FIRST_MS : ASK_RETRY_SECOND_MS))
+          if (attempts >= MAX_ASK_ATTEMPTS) {
+            askedForGood.add(id)
+            pendingOfflineIds.delete(id)
+          } else {
+            retryAt.set(id, clock.now() + (attempts <= 1 ? ASK_RETRY_FIRST_MS : ASK_RETRY_SECOND_MS))
+          }
         }
         scheduleRetry()
         const nextQueued = queued.filter((id) => !announced.has(id) && !askedForGood.has(id) && !retryAt.has(id))
@@ -2066,10 +2092,13 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
     pushRefresh()
     let carryIds: string[] = []
     if (firstOnline) {
-      carryIds = [...retryAt.keys()]
+      carryIds = [...new Set([...retryAt.keys(), ...pendingOfflineIds, ...askAttempts.keys()])].filter(
+        (id) => fromVirtual(id)?.serverId === identity.serverId && !announced.has(id) && !askedForGood.has(id),
+      )
       askedForGood.clear()
       askAttempts.clear()
       retryAt.clear()
+      pendingOfflineIds.clear()
       latestLiveStatus.clear()
       scheduleRetry()
       runStatusSync()
@@ -3128,6 +3157,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   const askAttempts = new Map<string, number>()
   const askedForGood = new Set<string>()
   const retryAt = new Map<string, number>()
+  const pendingOfflineIds = new Set<string>()
   const MAX_ASK_ATTEMPTS = 3
   const ASK_RETRY_FIRST_MS = 2_000
   const ASK_RETRY_SECOND_MS = 10_000
@@ -3222,7 +3252,11 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         const parts = fromVirtual(id)
         if (parts === undefined) continue
         const slot = slots.get(parts.serverId)
-        if (slot === undefined || slot.client.state !== 'online') continue
+        if (slot === undefined || slot.removed) continue
+        if (slot.client.state !== 'online') {
+          if (!announced.has(id) && !askedForGood.has(id)) pendingOfflineIds.add(id)
+          continue
+        }
         ensureRound(slot).ids.push(id)
       }
     }
@@ -3248,19 +3282,26 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       for (const result of results) {
         if (result.error !== undefined) {
           recordFailure('session/list', result.error instanceof RelayError ? result.error.code : 'internal')
-          if (
-            !result.round.slot.removed &&
-            slots.get(result.round.slot.serverId) === result.round.slot &&
-            result.round.slot.client.state === 'online'
-          ) {
-            for (const id of result.round.ids) {
-              if (announced.has(id)) {
-                retryAt.delete(id)
-                continue
+          if (!result.round.slot.removed && slots.get(result.round.slot.serverId) === result.round.slot) {
+            if (result.round.slot.client.state === 'online') {
+              for (const id of result.round.ids) {
+                if (announced.has(id)) {
+                  retryAt.delete(id)
+                  pendingOfflineIds.delete(id)
+                  continue
+                }
+                const attempts = askAttempts.get(id) ?? 0
+                if (attempts >= MAX_ASK_ATTEMPTS) {
+                  askedForGood.add(id)
+                  pendingOfflineIds.delete(id)
+                } else {
+                  retryAt.set(id, clock.now() + (attempts <= 1 ? ASK_RETRY_FIRST_MS : ASK_RETRY_SECOND_MS))
+                }
               }
-              const attempts = askAttempts.get(id) ?? 0
-              if (attempts >= MAX_ASK_ATTEMPTS) askedForGood.add(id)
-              else retryAt.set(id, clock.now() + (attempts <= 1 ? ASK_RETRY_FIRST_MS : ASK_RETRY_SECOND_MS))
+            } else {
+              for (const id of result.round.ids) {
+                if (!announced.has(id) && !askedForGood.has(id)) pendingOfflineIds.add(id)
+              }
             }
           }
           continue
@@ -3279,6 +3320,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
           noteSessionSeen(rowId)
           returned.add(rowId)
           retryAt.delete(rowId)
+          pendingOfflineIds.delete(rowId)
           if (announced.has(rowId)) continue
           announced.add(rowId)
           channel.push(frame)
@@ -3290,11 +3332,16 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         for (const id of result.round.ids) {
           if (returned.has(id)) {
             retryAt.delete(id)
+            pendingOfflineIds.delete(id)
             continue
           }
           const attempts = askAttempts.get(id) ?? 0
-          if (attempts >= MAX_ASK_ATTEMPTS) askedForGood.add(id)
-          else retryAt.set(id, clock.now() + (attempts <= 1 ? ASK_RETRY_FIRST_MS : ASK_RETRY_SECOND_MS))
+          if (attempts >= MAX_ASK_ATTEMPTS) {
+            askedForGood.add(id)
+            pendingOfflineIds.delete(id)
+          } else {
+            retryAt.set(id, clock.now() + (attempts <= 1 ? ASK_RETRY_FIRST_MS : ASK_RETRY_SECOND_MS))
+          }
         }
       }
       scheduleRetry()
@@ -3357,7 +3404,9 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
   }
   const noteFirstOnline = (slot: PoolEventSlot): void => {
     const belongsHere = (id: string): boolean => fromVirtual(id)?.serverId === slot.serverId
-    const carryIds = [...retryAt.keys()].filter(belongsHere)
+    const carryIds = [...new Set([...retryAt.keys(), ...pendingOfflineIds, ...askAttempts.keys()])].filter(
+      (id) => belongsHere(id) && !announced.has(id) && !askedForGood.has(id),
+    )
     for (const id of [...askedForGood]) {
       if (belongsHere(id)) askedForGood.delete(id)
     }
@@ -3366,6 +3415,9 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     }
     for (const id of [...retryAt.keys()]) {
       if (belongsHere(id)) retryAt.delete(id)
+    }
+    for (const id of [...pendingOfflineIds]) {
+      if (belongsHere(id)) pendingOfflineIds.delete(id)
     }
     for (const id of [...latestLiveStatus.keys()]) {
       if (belongsHere(id)) latestLiveStatus.delete(id)
@@ -3489,6 +3541,9 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     }
     for (const id of [...retryAt.keys()]) {
       if (belongsHere(id)) retryAt.delete(id)
+    }
+    for (const id of [...pendingOfflineIds]) {
+      if (belongsHere(id)) pendingOfflineIds.delete(id)
     }
     scheduleRetry()
     for (const id of [...latestLiveStatus.keys()]) {
