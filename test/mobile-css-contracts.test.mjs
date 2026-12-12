@@ -17,7 +17,7 @@ const ruleBody = (css, selector, label) => {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const match = new RegExp(`(?:^|\\n)\\s*${escaped}\\s*\\{([^}]*)\\}`).exec(css)
   assert.ok(match, `${label}: rule \`${selector}\` is gone`)
-  return match[1]
+  return match[1].replace(/\/\*[\s\S]*?\*\//g, '')
 }
 
 test('tablet safe-area: >=1024px standalone rule and ungated :root variables', () => {
@@ -49,7 +49,6 @@ test('iOS status-bar cap and sticky opaque top bars on phone', () => {
   assert.match(capRule, /background:\s*var\(--dsw-alias-bg-base,\s*#ffffff\);/)
   assert.match(capRule, /pointer-events:\s*none;/)
   const capZ = Number(/z-index:\s*(\d+)/.exec(capRule)?.[1])
-  assert.ok(Number.isFinite(capZ) && capZ > 30, 'status-bar-cap must stack above [data-mobile-nav="home"] (z-index: 30)')
 
   const headerRule = ruleBody(phoneBlock, '[data-slot="conversation.header"] header', 'HEADER_CSS phone header')
   assert.match(headerRule, /position:\s*sticky;/)
@@ -61,6 +60,16 @@ test('iOS status-bar cap and sticky opaque top bars on phone', () => {
 
   const homePhoneStart = HOME_CSS.indexOf('@media (max-width: 767px)')
   assert.ok(homePhoneStart > 0)
+  // rc.3 let the previous session show through the top of the list.
+  // Check against the installed host when the DSH dependency is updated.
+  const appFrame = fs.readFileSync(new URL('../node_modules/@deepseek-ai/dsh-client-ui-layout/src/client/AppFrame.module.css', import.meta.url), 'utf8')
+  const overlay = ruleBody(appFrame, '.overlayLayer', 'DSH AppFrame')
+  const home = ruleBody(HOME_CSS.slice(homePhoneStart), '[data-mobile-nav="home"]', 'HOME_CSS phone')
+  const overlayZ = Number(/z-index:\s*(\d+)/.exec(overlay)?.[1])
+  const homeZ = Number(/z-index:\s*(\d+)/.exec(home)?.[1])
+  assert.ok(overlayZ < homeZ && homeZ < capZ,
+    `Check the top strip in AppFrame and keep overlayLayer (${overlayZ}) < home (${homeZ}) < status-bar-cap (${capZ})`)
+
   const homeTopRule = ruleBody(HOME_CSS.slice(homePhoneStart), '[data-mobile-nav="home-top"]', 'HOME_CSS phone home-top')
   assert.match(homeTopRule, /position:\s*sticky;/)
   assert.match(homeTopRule, /top:\s*var\(--mnav-sat\);/)
