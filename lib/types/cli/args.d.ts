@@ -12,7 +12,12 @@
  * positional tokens ARE the command (`host device revoke dev-7` → three
  * command words + one target), everything flag-like is an option.
  */
-export type CliCommand = 'help' | 'version' | 'unknown' | 'setup' | 'status' | 'host.device.pair' | 'host.device.list' | 'host.device.revoke' | 'host.ingress.start' | 'host.ingress.stop' | 'host.ingress.verify' | 'host.ingress.snippet' | 'client.pair' | 'client.unpair' | 'client.list' | 'peer.join' | 'peer.status' | 'peer.trust' | 'peer.leave';
+export declare class BadOptionValueError extends Error {
+    readonly optionName: string;
+    readonly value: string;
+    constructor(optionName: string, value: string);
+}
+export type CliCommand = 'help' | 'version' | 'unknown' | 'setup' | 'status' | 'telemetry.on' | 'telemetry.off' | 'telemetry.status' | 'telemetry.preview' | 'host.device.pair' | 'host.device.list' | 'host.device.revoke' | 'host.ingress.start' | 'host.ingress.stop' | 'host.ingress.verify' | 'host.ingress.snippet' | 'client.pair' | 'client.unpair' | 'client.list' | 'peer.join' | 'peer.status' | 'peer.trust' | 'peer.leave';
 /** Why a `--role` value cannot be used as-is. `invalid` covers everything
  * the vocabulary does not know. Absent when the value is `host`, `client`
  * or `peer` — all three are legal since PG-10. */
@@ -53,6 +58,8 @@ export interface CliOptions {
     oauth?: boolean;
     oauthBrowser?: boolean;
     oauthDevice?: boolean;
+    telemetry?: 'on' | 'off';
+    telemetryPreview?: boolean;
     relay?: string;
     all: boolean;
     /** Unrecognized `--flags`, collected instead of crashing — the command

@@ -20,7 +20,10 @@ export declare function switchToPeerRole(ctx: CliExecutionContext): Promise<bool
  * JSON document on stdout with every human line on stderr — failures
  * included (`ok:false` / `submitted` / `ready:false` / `reason`).
  */
-export declare function runPeerJoinCommand(ctx: CliExecutionContext): Promise<number>;
+export interface PeerJoinHooks {
+    onPathPicked?: (path: 'official_oauth' | 'self_hosted_invite') => Promise<void> | void;
+}
+export declare function runPeerJoinCommand(ctx: CliExecutionContext, hooks?: PeerJoinHooks): Promise<number>;
 export declare function runPeerStatusCommand(ctx: CliExecutionContext): Promise<number>;
 export declare function runPeerTrustCommand(ctx: CliExecutionContext): Promise<number>;
 export declare function runPeerLeaveCommand(ctx: CliExecutionContext): Promise<number>;

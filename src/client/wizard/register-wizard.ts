@@ -71,7 +71,8 @@ export function registerGatewayWizard(ctx: ClientContext, section: typeof Gatewa
         ...Object.entries(fields).map(([key, value]) => ({ op: 'set' as const, path: [key], value })),
         ...(options?.unset ?? []).map((key) => ({ op: 'unset' as const, path: [key] })),
       ]
-      await scope.mutate(ops, snapshot.revision)
+      const saved = await scope.mutate(ops, snapshot.revision)
+      if (!saved) throw new Error('row-save-failed')
     }
     formsCtx.effect(() => formsCtx.slots.inject('plugins.bundle.config', () => formsCtx.slots.register({
       name: 'plugins.bundle.config',

@@ -184,6 +184,11 @@ export interface InstallFetchRouteInterceptOptions {
     /** Language for error messages (`'zh'` default, `'en'` English). Accepts a
      * getter for live resolution. */
     lang?: FetchRouteLang | (() => FetchRouteLang) | undefined;
+    onUploadTelemetry?: (ev: {
+        ok: boolean;
+        errorCode?: 'upload_failed' | 'network_error';
+        httpStatus?: number;
+    }) => void;
 }
 export interface FetchRouteInterceptHandle {
     /** Restore every attached entry — each ONLY while it still holds our

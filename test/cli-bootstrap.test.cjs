@@ -128,6 +128,12 @@ test('args: 命令路由全表——help/version/未知命令/host·client 子�
     { argv: ['client', 'unpair'], command: 'client.unpair' },
     { argv: ['client', 'unpair', 'srv-1'], command: 'client.unpair', target: 'srv-1' },
     { argv: ['client', 'list'], command: 'client.list' },
+    { argv: ['telemetry', 'on'], command: 'telemetry.on' },
+    { argv: ['telemetry', 'off'], command: 'telemetry.off' },
+    { argv: ['telemetry', 'status'], command: 'telemetry.status' },
+    { argv: ['telemetry', 'preview'], command: 'telemetry.preview' },
+    { argv: ['telemetry'], command: 'unknown', unknownCommand: 'telemetry' },
+    { argv: ['telemetry', 'bogus'], command: 'unknown', unknownCommand: 'telemetry bogus' },
   ]
   for (const c of cases) {
     const parsed = parseCliArgs(c.argv)
@@ -138,6 +144,11 @@ test('args: 命令路由全表——help/version/未知命令/host·client 子�
   }
   assert.equal(parseCliArgs(['client', 'unpair']).target, undefined)
   assert.equal(parseCliArgs(['client', 'list']).target, undefined)
+  assert.equal(parseCliArgs(['setup', '--telemetry', 'on']).options.telemetry, 'on')
+  assert.equal(parseCliArgs(['setup', '--telemetry', 'off']).options.telemetry, 'off')
+  const { BadOptionValueError } = await import(ARGS_URL)
+  assert.throws(() => parseCliArgs(['setup', '--telemetry', 'maybe']), BadOptionValueError)
+  assert.throws(() => parseCliArgs(['setup', '--telemetry']), BadOptionValueError)
 })
 
 test('args: 全局参数默认值与显式值；全局 flag 可放在命令之前', async () => {

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { parseCliArgs } from './args.js'
+import { BadOptionValueError, parseCliArgs } from './args.js'
 import type { ParsedCliArgs } from './args.js'
 import { createReadlinePrompter, ensureDshRunning, isInteractiveSession, MissingRequiredOptionError } from './bootstrap.js'
 import type { CliPrompter, ExecProbe } from './bootstrap.js'
@@ -10,7 +10,7 @@ import { discoverCliSockets } from './ipc-client.js'
 import { CLI_PROTOCOL_VERSION } from './ipc-server.js'
 import { createTranslator, resolveCliLang } from './i18n.js'
 import type { CliTranslator } from './i18n.js'
-import { runStatusCommand } from './commands-status.js'
+import { runStatusCommand, runTelemetryCommand } from './commands-status.js'
 import { runClientListCommand, runClientPairCommand, runClientUnpairCommand } from './commands-client.js'
 import {
   runPeerJoinCommand,
@@ -82,7 +82,7 @@ function printHelp(t: CliTranslator, out: { write(text: string): void }, theme: 
     '',
     theme.bold(t('help.commands')),
     ...([
-      'setup', 'status', 'hostDevice', 'hostIngress', 'clientPair', 'clientUnpair', 'clientList', 'peerFamily',
+      'setup', 'status', 'telemetry', 'hostDevice', 'hostIngress', 'clientPair', 'clientUnpair', 'clientList', 'peerFamily',
     ] as const).map((cmd) => formatHelpLine(theme, t(`help.command.${cmd}`))),
     '',
     theme.bold(t('help.options')),
@@ -90,7 +90,7 @@ function printHelp(t: CliTranslator, out: { write(text: string): void }, theme: 
       'lang', 'json', 'socket', 'wait', 'yes', 'noWait', 'debug', 'role', 'profile',
       'ingress', 'domain', 'cfToken', 'email', 'httpsPort', 'publicUrl', 'tunnelId',
       'proxy', 'deviceRole', 'hostUrl', 'code', 'name', 'invite',
-      'oauth', 'oauthBrowser', 'oauthDevice', 'network', 'relay', 'all',
+      'oauth', 'oauthBrowser', 'oauthDevice', 'network', 'relay', 'all', 'telemetry', 'telemetryPreview',
     ] as const).map((option) => formatHelpLine(theme, t(`help.option.${option}`))),
     '',
     theme.bold(t('help.examplesTitle')),
@@ -126,18 +126,19 @@ function staticVerdict(parsed: ParsedCliArgs, t: CliTranslator, out: { write(tex
 
 export async function runCli(argv: readonly string[], deps?: CliRuntimeDeps): Promise<number> {
   const d = deps ?? {}
-  const parsed = parseCliArgs(argv)
   const env = d.env ?? process.env
-  const t = createTranslator(resolveCliLang(parsed.options.lang, env))
   const out = d.stdout ?? process.stdout
+  const langIdx = argv.indexOf('--lang')
+  const preLang = langIdx !== -1 ? argv[langIdx + 1] : undefined
+  let t = createTranslator(resolveCliLang(preLang, env))
   const theme = d.theme ?? createCliTheme(out, env)
   const dshHome = d.dshHome ?? env.DSH_HOME ?? join(homedir(), '.dsh')
-  const interactive = isInteractiveSession(parsed, d.isTty ?? process.stdin.isTTY === true)
   const packageVersion = d.packageVersion ?? readPackageVersion()
 
   // The default readline prompter is created lazily and owned by this run —
   // an unclosed one would hold stdin open after the answer is printed.
   let ownedPrompter: CliPrompter | undefined
+  let interactive = false
   const prompterFor = (): CliPrompter | undefined => {
     if (!interactive) return undefined
     if (d.prompter !== undefined) return d.prompter
@@ -157,6 +158,9 @@ export async function runCli(argv: readonly string[], deps?: CliRuntimeDeps): Pr
   const abortSignal = d.abortSignal ?? controller.signal
 
   try {
+    const parsed = parseCliArgs(argv)
+    t = createTranslator(resolveCliLang(parsed.options.lang, env))
+    interactive = isInteractiveSession(parsed, d.isTty ?? process.stdin.isTTY === true)
     const verdict = staticVerdict(parsed, t, out, packageVersion, theme)
     if (verdict !== undefined) return verdict
 
@@ -203,6 +207,7 @@ export async function runCli(argv: readonly string[], deps?: CliRuntimeDeps): Pr
       })}\n`)
       return 1
     }
+    const quietDiscovery = parsed.options.telemetryPreview || parsed.command === 'telemetry.preview'
     const up = await ensureDshRunning({
       dshHome,
       waitSeconds: parsed.options.wait,
@@ -213,10 +218,13 @@ export async function runCli(argv: readonly string[], deps?: CliRuntimeDeps): Pr
       discover,
       ...(d.macosAppPath === undefined ? {} : { macosAppPath: d.macosAppPath }),
       ...(d.systemUnitDir === undefined ? {} : { systemUnitDir: d.systemUnitDir }),
-      stdout: out,
+      stdout: quietDiscovery ? { write: () => {} } : out,
       t,
     })
-    if (!up.started) return 1
+    if (!up.started) {
+      if (quietDiscovery && up.message !== '') out.write(`${up.message}\n`)
+      return 1
+    }
     const ipc = up.client
     const prompter = prompterFor()
     const ctx = {
@@ -238,6 +246,10 @@ export async function runCli(argv: readonly string[], deps?: CliRuntimeDeps): Pr
     }
     switch (parsed.command) {
       case 'status': return await runStatusCommand(ctx)
+      case 'telemetry.on': return await runTelemetryCommand(ctx, 'on')
+      case 'telemetry.off': return await runTelemetryCommand(ctx, 'off')
+      case 'telemetry.status': return await runTelemetryCommand(ctx, 'status')
+      case 'telemetry.preview': return await runTelemetryCommand(ctx, 'preview')
       case 'host.device.pair': return await runHostDevicePairCommand(ctx)
       case 'host.device.list': return await runHostDeviceListCommand(ctx)
       case 'host.device.revoke': return await runHostDeviceRevokeCommand(ctx)
@@ -258,6 +270,10 @@ export async function runCli(argv: readonly string[], deps?: CliRuntimeDeps): Pr
       }
     }
   } catch (error) {
+    if (error instanceof BadOptionValueError) {
+      out.write(`${t('err.badOptionValue', { option: error.optionName, value: error.value })}\n`)
+      return 1
+    }
     if (error instanceof PromptAbortedError) {
       out.write(`${theme.dim(t('common.cancelled'))}\n`)
       return 130

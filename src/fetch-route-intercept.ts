@@ -318,6 +318,7 @@ export interface InstallFetchRouteInterceptOptions {
   /** Language for error messages (`'zh'` default, `'en'` English). Accepts a
    * getter for live resolution. */
   lang?: FetchRouteLang | (() => FetchRouteLang) | undefined
+  onUploadTelemetry?: (ev: { ok: boolean; errorCode?: 'upload_failed' | 'network_error'; httpStatus?: number }) => void
 }
 
 export interface FetchRouteInterceptHandle {
@@ -502,6 +503,13 @@ export function installFetchRouteIntercept(options: InstallFetchRouteInterceptOp
         { sessionId: parts.id, name: firstQuery(url, 'name'), mediaType: firstQuery(url, 'mediaType'), body: request.body, bytes: declared },
         request.signal,
       )
+      try {
+        options.onUploadTelemetry?.(
+          result.status < 400
+            ? { ok: true }
+            : { ok: false, errorCode: 'upload_failed', httpStatus: result.status },
+        )
+      } catch {}
       return new Response(result.body, {
         status: result.status,
         headers: {
@@ -513,6 +521,13 @@ export function installFetchRouteIntercept(options: InstallFetchRouteInterceptOp
       counters.uploadRefused += 1
       const code = error instanceof RelayError ? error.code : 'internal'
       recordFailure('upload', code)
+      try {
+        options.onUploadTelemetry?.({
+          ok: false,
+          errorCode: error instanceof RelayError && LINK_DOWN_CODES.has(error.code) ? 'network_error' : 'upload_failed',
+          ...(error instanceof RelayError && error.status !== undefined ? { httpStatus: error.status } : {}),
+        })
+      } catch {}
       log?.('upload for %s failed through the relay: %s', sessionId, code)
       if (error instanceof RelayError && LINK_DOWN_CODES.has(error.code)) {
         // A link fact — but still the parseable 200 envelope (T51-fix): the

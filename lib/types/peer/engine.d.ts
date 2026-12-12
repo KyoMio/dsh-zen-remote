@@ -128,6 +128,10 @@ export interface PeerEngineOptions {
     onHostedGuidance?: (guidance: HostedPwaGuidance | null) => void;
     onHostedUpdated?: () => void;
     onLeave?: () => void;
+    onTelemetryError?: (ev: {
+        subsystem: 'peer_ws' | 'peer_punch' | 'peer_relay';
+        errorCode: 'key_mismatch' | 'ws_handshake_failed' | 'ws_keepalive_timeout' | 'ws_denied' | 'version_incompatible' | 'punch_timeout' | 'quota_exceeded';
+    }) => void;
 }
 export interface PeerEngineLeaveResult {
     ok: true;

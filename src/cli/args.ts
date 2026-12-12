@@ -13,12 +13,28 @@
  * command words + one target), everything flag-like is an option.
  */
 
+export class BadOptionValueError extends Error {
+  readonly optionName: string
+  readonly value: string
+
+  constructor(optionName: string, value: string) {
+    super(`invalid value for --${optionName}: ${value}`)
+    this.name = 'BadOptionValueError'
+    this.optionName = optionName
+    this.value = value
+  }
+}
+
 export type CliCommand =
   | 'help'
   | 'version'
   | 'unknown'
   | 'setup'
   | 'status'
+  | 'telemetry.on'
+  | 'telemetry.off'
+  | 'telemetry.status'
+  | 'telemetry.preview'
   | 'host.device.pair'
   | 'host.device.list'
   | 'host.device.revoke'
@@ -75,6 +91,8 @@ export interface CliOptions {
   oauth?: boolean
   oauthBrowser?: boolean
   oauthDevice?: boolean
+  telemetry?: 'on' | 'off'
+  telemetryPreview?: boolean
   relay?: string
   all: boolean
   /** Unrecognized `--flags`, collected instead of crashing — the command
@@ -92,7 +110,7 @@ export interface ParsedCliArgs {
   unknownCommand?: string
 }
 
-const VALUE_OPTIONS: Readonly<Record<string, 'lang' | 'socket' | 'wait' | 'role' | 'profile' | 'ingress' | 'mode' | 'domain' | 'cfToken' | 'email' | 'password' | 'network' | 'relay' | 'httpsPort' | 'publicUrl' | 'tunnelId' | 'proxy' | 'deviceRole' | 'hostUrl' | 'code' | 'name' | 'invite'>> = {
+const VALUE_OPTIONS: Readonly<Record<string, 'lang' | 'socket' | 'wait' | 'role' | 'profile' | 'ingress' | 'mode' | 'domain' | 'cfToken' | 'email' | 'password' | 'network' | 'relay' | 'httpsPort' | 'publicUrl' | 'tunnelId' | 'proxy' | 'deviceRole' | 'hostUrl' | 'code' | 'name' | 'invite' | 'telemetry'>> = {
   '--lang': 'lang',
   '--socket': 'socket',
   '--wait': 'wait',
@@ -115,10 +133,11 @@ const VALUE_OPTIONS: Readonly<Record<string, 'lang' | 'socket' | 'wait' | 'role'
   '--code': 'code',
   '--name': 'name',
   '--invite': 'invite',
+  '--telemetry': 'telemetry',
 }
 
 /** Boolean switches. `-y` is the only short alias (the one SPEC names). */
-const BOOLEAN_OPTIONS: Readonly<Record<string, 'json' | 'yes' | 'noWait' | 'all' | 'oauth' | 'oauthBrowser' | 'oauthDevice'>> = {
+const BOOLEAN_OPTIONS: Readonly<Record<string, 'json' | 'yes' | 'noWait' | 'all' | 'oauth' | 'oauthBrowser' | 'oauthDevice' | 'telemetryPreview'>> = {
   '--json': 'json',
   '--yes': 'yes',
   '-y': 'yes',
@@ -127,6 +146,7 @@ const BOOLEAN_OPTIONS: Readonly<Record<string, 'json' | 'yes' | 'noWait' | 'all'
   '--oauth': 'oauth',
   '--oauth-browser': 'oauthBrowser',
   '--oauth-device': 'oauthDevice',
+  '--telemetry-preview': 'telemetryPreview',
 }
 
 const KNOWN_ROLES = new Set(['host', 'client', 'peer'])
@@ -184,6 +204,13 @@ function assignValue(field: (typeof VALUE_OPTIONS)[string], raw: string, options
     case 'code': options.code = raw; return
     case 'name': options.name = raw; return
     case 'invite': options.invite = raw; return
+    case 'telemetry': {
+      if (raw !== 'on' && raw !== 'off') {
+        throw new BadOptionValueError('telemetry', raw)
+      }
+      options.telemetry = raw
+      return
+    }
   }
 }
 
@@ -196,6 +223,7 @@ function setBooleanFlag(field: (typeof BOOLEAN_OPTIONS)[string], options: CliOpt
     case 'oauth': options.oauth = true; return
     case 'oauthBrowser': options.oauthBrowser = true; return
     case 'oauthDevice': options.oauthDevice = true; return
+    case 'telemetryPreview': options.telemetryPreview = true; return
   }
 }
 
@@ -218,6 +246,12 @@ function routeCommand(positionals: readonly string[], options: CliOptions): Pars
     return { command: 'setup', options, ...(c2 === undefined ? {} : { target: c2 }) }
   }
   if (c1 === 'status') return { command: 'status', options }
+  if (c1 === 'telemetry') {
+    if ((c2 === 'on' || c2 === 'off' || c2 === 'status' || c2 === 'preview') && c3 === undefined) {
+      return { command: `telemetry.${c2}`, options }
+    }
+    return unknown([c1, c2, ...positionals.slice(2)])
+  }
 
   if (c1 === 'host') {
     if (c2 === 'device' && (c3 === 'pair' || c3 === 'list' || c3 === 'revoke')) {
@@ -302,7 +336,12 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     const valueField = VALUE_OPTIONS[token]
     if (valueField !== undefined) {
       const next = argv[index]
-      if (next === undefined || next.startsWith('-')) continue
+      if (next === undefined || next.startsWith('-')) {
+        if (valueField === 'telemetry') {
+          throw new BadOptionValueError('telemetry', next ?? '')
+        }
+        continue
+      }
       index += 1
       assignValue(valueField, next, options)
       continue
