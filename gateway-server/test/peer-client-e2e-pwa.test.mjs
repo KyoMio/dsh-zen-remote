@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
-import net from 'node:net';
+import { once } from 'node:events';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -22,24 +22,6 @@ import { ADMIN_EMAIL, ADMIN_PASSWORD, makeTmpDir, waitFor } from './helpers/fixt
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const LAN_GATE_SCRIPT = path.resolve(HERE, '..', '..', 'lib', 'lan-gate-server.cjs');
-
-async function freeTcpPort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      srv.close(() => resolve(addr.port));
-    });
-  });
-}
-
-async function canConnectTcp(port) {
-  return new Promise((resolve) => {
-    const s = net.connect(port, '127.0.0.1', () => { s.destroy(); resolve(true); });
-    s.on('error', () => resolve(false));
-  });
-}
 
 async function httpRequest(baseUrl, method, urlPath, { headers = {}, cookie, body, sendOrigin = true } = {}) {
   const target = new URL(urlPath, baseUrl);
@@ -86,16 +68,13 @@ async function httpRequest(baseUrl, method, urlPath, { headers = {}, cookie, bod
 }
 
 describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngine <-> lan-gate)', () => {
-  test('Full stack: external unconfigured guidance -> live wildcard activation -> QR ticket -> cookie/header strip -> WS echo -> custom subdomain', { timeout: 25_000 }, async () => {
+  test('Full stack: external unconfigured guidance -> live wildcard activation -> QR ticket -> cookie/header strip -> WS echo -> custom subdomain', { timeout: 25_000 }, async (t) => {
     const tmpRoot = makeTmpDir('zr-cross-pwa-e2e-');
     const gwDataDir = path.join(tmpRoot, 'gw-data');
     const pluginHome = path.join(tmpRoot, 'plugin-home');
     fs.mkdirSync(gwDataDir, { recursive: true });
     fs.mkdirSync(pluginHome, { recursive: true });
 
-    const upstreamPort = await freeTcpPort();
-    const lanPort = await freeTcpPort();
-    const hostedLoopPort = await freeTcpPort();
     const hostedSecret = crypto.randomBytes(24).toString('hex');
     const relaySecret = crypto.randomBytes(24).toString('hex');
 
@@ -142,7 +121,9 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({
         ok: true,
+        method: req.method,
         url: req.url,
+        via: req.headers['x-zen-remote-via'] ?? null,
         cookie: req.headers.cookie ?? '',
         spoofedHeader: req.headers['x-zen-remote-user'] ?? null,
         xfp: req.headers['x-forwarded-proto'] ?? null,
@@ -153,7 +134,15 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
         ws.on('message', (data) => ws.send(`dsh-ws:${data.toString('utf8')}`));
       });
     });
-    await new Promise((r) => upstreamServer.listen(upstreamPort, '127.0.0.1', r));
+    t.after(() => {
+      for (const c of upstreamWss.clients) c.terminate();
+      upstreamWss.close();
+      upstreamServer.closeAllConnections?.();
+      upstreamServer.close();
+    });
+    upstreamServer.listen(0, '127.0.0.1');
+    await once(upstreamServer, 'listening');
+    const upstreamPort = upstreamServer.address().port;
 
     const gw = await startGateway({
       port: 0,
@@ -169,16 +158,17 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       publicUrl: 'https://zr.local',
     });
 
+    t.after(() => gw.close());
     const lanChild = spawn(process.execPath, [LAN_GATE_SCRIPT], {
       env: {
         ...process.env,
         DSH_HOME: pluginHome,
-        LAN_GATE_PORT: String(lanPort),
+        LAN_GATE_PORT: '0',
         LAN_GATE_HOST: '127.0.0.1',
         LAN_GATE_TARGET_PORT: String(upstreamPort),
         LAN_GATE_RELAY_SECRET: relaySecret,
         LAN_GATE_HOSTED_SECRET: hostedSecret,
-        LAN_GATE_HOSTED_PORT: String(hostedLoopPort),
+        LAN_GATE_HOSTED_PORT: '0',
         LAN_GATE_HOSTED_ENABLED: '1',
         LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT: 'true',
         LAN_GATE_HOSTED_GRANT_VERIFY_URL: `http://127.0.0.1:${upstreamPort}/_dsh/zen-remote/hosted/redeem-grant`,
@@ -187,6 +177,14 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
+    t.after(async () => {
+      if (lanChild.exitCode !== null || lanChild.signalCode !== null) return;
+      const exited = once(lanChild, 'exit');
+      const timer = setTimeout(() => lanChild.kill('SIGKILL'), 2000);
+      lanChild.kill('SIGTERM');
+      try { await exited; } finally { clearTimeout(timer); }
+    });
+    t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
     let wsClient = null;
     let peerEngine = null;
     let splice = null;
@@ -196,8 +194,13 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
     });
 
     try {
-      await waitFor(() => canConnectTcp(lanPort), 5000);
-      await waitFor(() => canConnectTcp(hostedLoopPort), 5000);
+      const runtimePath = path.join(pluginHome, 'lan-gate-runtime.json');
+      await waitFor(() => {
+        if (!fs.existsSync(runtimePath)) return false;
+        const ports = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
+        return ports.pid === lanChild.pid && ports.port > 0 && ports.hostedPort > 0;
+      }, 'both gateway listeners');
+      const { port: lanPort, hostedPort: hostedLoopPort } = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
 
       const login = await httpRequest(gw.base, 'POST', '/api/v1/auth/login', {
         body: { email: ADMIN_EMAIL, password: ADMIN_PASSWORD },
@@ -302,6 +305,32 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       assert.equal(adminBlocked.status, 403);
       assert.equal(adminBlocked.json?.reason, 'hosted-forbidden');
 
+      const adminPairBlocked = await httpRequest(gw.base, 'POST', '/_dsh/zen-remote/admin/pair', {
+        headers: { host: autoHost },
+        cookie: deviceCookie,
+        body: {},
+      });
+      assert.equal(adminPairBlocked.status, 403);
+      assert.equal(adminPairBlocked.json?.reason, 'hosted-forbidden');
+
+      // Mobile info-card remote switch route passes through self-hosted PWA tunnel
+      const sharesGet = await httpRequest(gw.base, 'GET', '/_dsh/zen-remote/admin/shares', {
+        headers: { host: autoHost },
+        cookie: deviceCookie,
+      });
+      assert.equal(sharesGet.status, 200, sharesGet.text);
+      assert.equal(sharesGet.json?.url, '/_dsh/zen-remote/admin/shares');
+      assert.equal(observedUpstream.at(-1)?.headers['x-zen-remote-via'], 'gateway');
+
+      const sharesPost = await httpRequest(gw.base, 'POST', '/_dsh/zen-remote/admin/shares', {
+        headers: { host: autoHost, origin: `https://${autoHost}` },
+        cookie: deviceCookie,
+        body: { action: 'share', sessionId: 's-e2e' },
+      });
+      assert.equal(sharesPost.status, 200, sharesPost.text);
+      assert.equal(observedUpstream.at(-1)?.method, 'POST');
+      assert.equal(observedUpstream.at(-1)?.headers['x-zen-remote-via'], 'gateway');
+
       // Cookie & forged header stripping across real gateway -> lan-gate -> upstream
       const apiRes = await httpRequest(gw.base, 'GET', '/hello-e2e', {
         headers: {
@@ -324,11 +353,9 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
         wsClient.once('open', resolve);
         wsClient.once('error', reject);
       });
+      const echo = once(wsClient, 'message', { signal: AbortSignal.timeout(3000) });
       wsClient.send('real-full-stack');
-      const wsReply = await new Promise((resolve, reject) => {
-        wsClient.once('message', (msg) => resolve(msg.toString('utf8')));
-        setTimeout(() => reject(new Error('WS echo timeout')), 3000);
-      });
+      const wsReply = (await echo)[0].toString('utf8');
       assert.equal(wsReply, 'dsh-ws:real-full-stack');
       wsClient.close();
       wsClient = null;
@@ -391,22 +418,10 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       assert.equal(grantReplay.status, 403);
     } finally {
       if (wsClient) wsClient.terminate();
-      for (const c of upstreamWss.clients) c.terminate();
-      upstreamWss.close();
-      upstreamServer.closeAllConnections?.();
-      upstreamServer.close();
       manager?.stop();
       splice?.reset();
       peerEngine?.stop();
       relayPool.stop();
-      if (lanChild.exitCode === null) {
-        const exited = new Promise((resolve) => lanChild.once('exit', resolve));
-        lanChild.kill('SIGTERM');
-        await Promise.race([exited, new Promise((r) => setTimeout(r, 2000))]);
-        if (lanChild.exitCode === null) lanChild.kill('SIGKILL');
-      }
-      await gw.close();
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

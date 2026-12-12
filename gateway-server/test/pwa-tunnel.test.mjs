@@ -2183,7 +2183,7 @@ describe('Review R2-R4 Regressions: Authoritative Public URL, Dual-Port Isolatio
     assert.equal(qrPngDataUrl('x'.repeat(426), { scale: 6, margin: 3 }), null);
   });
 
-  test('Finding #1: DeviceDetail keys PwaMobileCard by network/device/URL and stale mint resolves cleanly without overwriting B', async () => {
+  test('Finding #1: DeviceDetail keys PwaMobileCard by network/device/URL and stale mint resolves cleanly without overwriting B', async (t) => {
     const gatewayRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
     const localReq = createRequire(path.join(gatewayRoot, 'package.json'));
     const cache = new Map();
@@ -2331,7 +2331,10 @@ describe('Review R2-R4 Regressions: Authoritative Public URL, Dual-Port Isolatio
     hookIndex = 0;
     pendingEffects = [];
     mountedEffects.length = 0;
-    globalThis.window ??= { setTimeout, clearTimeout };
+    if (!Object.hasOwn(globalThis, 'window')) {
+      globalThis.window = { setTimeout, clearTimeout };
+      t.after(() => { delete globalThis.window; });
+    }
 
     let resolveMintA;
     let currentProps = null;
