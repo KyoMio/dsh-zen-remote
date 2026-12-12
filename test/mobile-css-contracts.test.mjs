@@ -307,10 +307,23 @@ test('alpha.4 cleanup: dead textarea rules removed; RecoveryCard, SessionPanelTo
   )
   assert.match(heroOpts, /flex-wrap:\s*wrap\s*!important;/)
 
-  const envBtn = ruleBody(
-    phoneMiscBlock,
-    '[data-phase="hero"] [data-environment] button',
-    'MISC_CSS phone environment button',
-  )
-  assert.match(envBtn, /max-width:\s*min\(220px,\s*100%\)\s*!important;/)
+  const envBtnMatch = /\[data-phase="hero"\] \[data-environment\] button,\s*\[data-phase="hero"\] \[data-exec-host\] button\s*\{([^}]*)\}/.exec(phoneMiscBlock)
+  assert.ok(envBtnMatch, 'MISC_CSS phone: combined [data-environment]/[data-exec-host] button rule is missing')
+  assert.match(envBtnMatch[1], /max-width:\s*min\(220px,\s*100%\)\s*!important;/)
+
+  // 0.3.0-alpha.1: Hero [data-exec-host], tablet .md-table-wide horizontal scroll,
+  // and compat.css.ts sparing DeviceSection's <li class="..._row"> grid rows.
+  assert.match(phoneMiscBlock, /\[data-phase="hero"\] \[data-exec-host\] button\[data-selected\]/)
+  const tabletWideTable = ruleBody(tabletMiscBlock, '[data-phase] .md-table-wide table', 'MISC_CSS tablet wide table')
+  assert.match(tabletWideTable, /width:\s*max-content\s*!important;/)
+  assert.match(tabletWideTable, /max-width:\s*max-content\s*!important;/)
+  const tabletWideCells = ruleBody(tabletMiscBlock, '[data-phase] .md-table-wide th,\n  [data-phase] .md-table-wide td', 'MISC_CSS tablet wide cells')
+  assert.match(tabletWideCells, /max-width:\s*min\(30vw,\s*320px\)\s*!important;/)
+  assert.match(tabletWideCells, /min-width:\s*100px\s*!important;/)
+  assert.doesNotMatch(phoneMiscBlock, /\.md-table-wide/)
+  assert.doesNotMatch(MISC_CSS.slice(desktopStart), /\.md-table-wide/)
+
+  const compatRowRule = ruleBody(COMPAT_CSS, '[aria-modal="true"] [class$="_section"] :not(li)[class$="_row"]', 'COMPAT_CSS settings row')
+  assert.match(compatRowRule, /flex-direction:\s*column\s*!important;/)
+  assert.doesNotMatch(COMPAT_CSS, /\[aria-modal="true"\]\s+\[class\$="_section"\]\s+\[class\$="_row"\]/)
 })

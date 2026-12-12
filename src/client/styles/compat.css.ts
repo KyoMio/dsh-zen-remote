@@ -378,17 +378,19 @@ export const COMPAT_CSS = `  /* ---------- dsh-web-ui family compatibility -----
     padding: 6px 12px !important;
     min-height: 0 !important;
   }
-  /* Setting rows: text on top, control below at full width. */
-  [aria-modal="true"] [class$="_section"] [class$="_row"] {
+  /* Setting rows: text on top, control below at full width. Exclude <li>
+     list rows (e.g. DSH 0.3.0 DeviceSection's CSS Grid rows, which already
+     handle narrow containers via @container devices). */
+  [aria-modal="true"] [class$="_section"] :not(li)[class$="_row"] {
     flex-direction: column !important;
     align-items: stretch !important;
     gap: 8px !important;
   }
-  [aria-modal="true"] [class$="_section"] [class$="_row"] > :first-child {
+  [aria-modal="true"] [class$="_section"] :not(li)[class$="_row"] > :first-child {
     width: 100% !important;
     max-width: none !important;
   }
-  [aria-modal="true"] [class$="_section"] [class$="_row"] > :last-child {
+  [aria-modal="true"] [class$="_section"] :not(li)[class$="_row"] > :last-child {
     width: 100% !important;
     max-width: none !important;
   }

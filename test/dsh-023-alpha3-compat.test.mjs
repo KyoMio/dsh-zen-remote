@@ -322,7 +322,9 @@ test('MobileHomeChips: scanPanelListFrom harvests panel rows, excludes More/unpi
     if (sel === 'button[class$="_panelRow"]') {
       return el.tagName === 'BUTTON' && cls.split(/\s+/).some((c) => c.endsWith('_panelRow'))
     }
-    if (sel === '[class$="_panelTitle"]') return cls.split(/\s+/).some((c) => c.endsWith('_panelTitle'))
+    if (sel === '[class$="_panelTitle"]' || sel === ':is([class$="_panelTitle"], [class*="_panelTitle "])') {
+      return cls.split(/\s+/).some((c) => c.endsWith('_panelTitle'))
+    }
     if (sel === '[class$="_panelGlyph"]') return cls.split(/\s+/).some((c) => c.endsWith('_panelGlyph'))
     if (sel === '[class$="_moreAnchor"]') return cls.split(/\s+/).some((c) => c.endsWith('_moreAnchor'))
     if (sel === '[data-mobile-nav]') return 'data-mobile-nav' in el.attrs
@@ -438,6 +440,16 @@ test('MobileHomeChips: scanPanelListFrom harvests panel rows, excludes More/unpi
   entry3.appendChild(marketBtn)
   nav.appendChild(entry3)
 
+  // 0.3.0-alpha.1 multi-class panelTitle (`clsx(css.panelTitle, css.wide)`) without aria-label
+  const entry4 = makeEl('div', { class: 'SidebarRoot_panelEntry' })
+  const widePanelBtn = makeEl('button', { type: 'button', class: 'SidebarRoot_panelRow' })
+  const wideGlyph = makeEl('span', { class: 'SidebarRoot_panelGlyph', 'aria-hidden': 'true' })
+  wideGlyph.appendChild(makeEl('svg'))
+  widePanelBtn.appendChild(wideGlyph)
+  widePanelBtn.appendChild(makeEl('span', { class: 'SidebarRoot_panelTitle SidebarRoot_wide' }, '工作台'))
+  entry4.appendChild(widePanelBtn)
+  nav.appendChild(entry4)
+
   // More menu anchor and bare aria-haspopup="menu" button must both be skipped.
   const moreAnchor = makeEl('div', { class: 'SidebarRoot_moreAnchor' })
   moreAnchor.appendChild(makeEl('button', { type: 'button', class: 'SidebarRoot_panelRow', 'aria-label': '更多', 'aria-haspopup': 'menu' }))
@@ -506,10 +518,10 @@ test('MobileHomeChips: scanPanelListFrom harvests panel rows, excludes More/unpi
   })
 
   const panels = chipsMod.scanPanelListFrom(nav)
-  assert.deepEqual(panels.map((p) => p.name), ['插件', 'Skill / MCP', '自动化任务', '插件市场'])
-  assert.deepEqual(panels.map((p) => p.id), ['panel:插件', 'panel:Skill / MCP', 'panel:自动化任务', 'panel:插件市场'])
-  assert.deepEqual(panels.map((p) => p.kind), ['panel', 'panel', 'panel', 'panel'])
-  assert.deepEqual(panels.map((p) => p.el), [pluginsBtn, skillBtn, autoBtn, marketBtn])
+  assert.deepEqual(panels.map((p) => p.name), ['插件', 'Skill / MCP', '自动化任务', '插件市场', '工作台'])
+  assert.deepEqual(panels.map((p) => p.id), ['panel:插件', 'panel:Skill / MCP', 'panel:自动化任务', 'panel:插件市场', 'panel:工作台'])
+  assert.deepEqual(panels.map((p) => p.kind), ['panel', 'panel', 'panel', 'panel', 'panel'])
+  assert.deepEqual(panels.map((p) => p.el), [pluginsBtn, skillBtn, autoBtn, marketBtn, widePanelBtn])
 
   assert.match(panels[0].iconHtml, /^<svg/)
   assert.doesNotMatch(panels[0].iconHtml, /\bid=/)
@@ -538,7 +550,7 @@ test('MobileHomeChips: scanPanelListFrom harvests panel rows, excludes More/unpi
     const span = children.find((c) => c && typeof c === 'object' && c.type === 'span')
     return span?.props?.children
   })
-  assert.deepEqual(labels, ['插件', 'Skill / MCP', '自动化任务', '插件市场', 'Schedules'])
+  assert.deepEqual(labels, ['插件', 'Skill / MCP', '自动化任务', '插件市场', '工作台', 'Schedules'])
 
   renderedChips[0].props.onClick()
   assert.equal(openedViaWrapper, 1)
