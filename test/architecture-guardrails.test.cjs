@@ -1480,6 +1480,43 @@ function scanPwaColdStartInvariants({ swText, lanGateText, injectText, iconFiles
   return offenders
 }
 
+// The inline script may prefetch session/list and clear credentials on
+// revocation. Only MobileHome can filter and present the resulting catalog.
+function scanLaunchLists(inject, home) {
+  const offenders = []
+  for (const [file, text] of [['pwa/inject.js', inject], ['src/client/MobileHome.tsx', home]]) {
+    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    function visit(node) {
+      if (file === 'pwa/inject.js' && ts.isStringLiteralLike(node)) {
+        const call = node.parent
+        const readsCatalog = node.text === 'dsh-mobile-nav.session-list' &&
+          ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression) &&
+          call.expression.name.text === 'getItem'
+        if (readsCatalog || node.text === 'workspace/follow') {
+          offenders.push(file + ':' + lineOf(sf, node) + ' 启动脚本只预取 session/list，工作区订阅与缓存列表交给 MobileHome。')
+        }
+      }
+      // A selector in inject.js still needs to recognize older clients.
+      if (ts.isJsxAttribute(node) && node.name.getText(sf) === 'data-mobile-nav' &&
+          node.initializer && ts.isStringLiteral(node.initializer) && node.initializer.text === 'home-loading') {
+        offenders.push(file + ':' + lineOf(sf, node) + ' 等待目录时保持 aria-busy，让统一启动页覆盖首页，移除占位行。')
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(sf)
+  }
+  return offenders
+}
+
+test('⑪ only the mobile home owns the launch list, with no placeholder rows', () => {
+  const preview = "localStorage.getItem('dsh-mobile-nav.session-list'); socket.send({ endpoint: 'workspace/follow' })"
+  const skeleton = '<li data-mobile-nav="home-loading">{[0, 1, 2, 3, 4].map(i => <span key={i} />)}</li>'
+  assert.ok(scanLaunchLists(preview, '').some((message) => message.includes('pwa/inject.js')))
+  assert.ok(scanLaunchLists('', skeleton).some((message) => message.includes('MobileHome.tsx')))
+  const offenders = scanLaunchLists(read('pwa/inject.js'), read('src/client/MobileHome.tsx'))
+  assert.deepEqual(offenders, [], offenders.join('\n'))
+})
+
 test('⑪ PWA cold-start invariants (all pwa/icons precached, NAV_CACHE base/accept hygiene, boot splash gating)', () => {
   const realSw = read('pwa/sw.js')
   const realLanGate = read('lib/lan-gate-server.cjs')

@@ -57,7 +57,7 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 ### 界面时序与缓存
 
 - **要藏宿主刚渲染出来的东西，别用 `requestAnimationFrame`**：React 在该帧 rAF 阶段之后才提交 DOM，mutation 里排的 rAF 落在下一帧，中间帧已上屏（三次事故：2026-08-18 回复晚出、08-22 工具行先显后折、08-25 流式抖动）。选择器能表达的交给样式表（`turn-fold.css.ts` 的 `BORN_FOLDED`，读宿主自己的 `data-chat-flow-kind`/`data-variant`，第一帧即隐藏）；表达不了的放进 MutationObserver 回调同步做（微任务，先于渲染）；rAF 只留给容忍晚一帧的活（全量重扫、插 chip、改文案）。
-- **首帧壳只能内联注入**：冷启动占位壳由网关 `injectBootShell` 写进第一帧 HTML（`BOOT_SHELL_*` 内联常量，不放进 `pwa/app.css` 或客户端样式），DSH 一渲染 `#root` 同步摘除，带 30s CSS 渐隐兜底；不能挪进客户端插件（那个 bundle 正是首帧要等的东西）、不能引入额外请求；显式 `desktop` 设备不注入、≥1024px 由 CSS 隐藏。`test/gateway.test.cjs` 钉住。
+- **首帧壳只能内联注入**：网关 `injectBootShell` 将 `#dsh-zen-boot` 写进首帧 HTML，保留“首次加载需耐心等待，后续加载将会更快”。手机首页在真实列表或已确认的空状态可用时同步接管，深链可以直接进入会话。不能以 `#root` 有子节点或网络已连接为准。脚本未接管时保留 30 秒 CSS 淡出兜底。显式桌面设备不注入，≥1024px 隐藏。
 - **长缓存只给内容寻址 URL**：网关只给 `/assets/` 下**哈希形状**（8+ 位且含数字或大小写混合，排除 `vendor-bootstrap.css` 这类普通词）且非 HTML 的响应补 `immutable`（上游已有缓存头让上游说话）；service worker 只对同一判定与 `?rev=<hex>` 插件批次缓存优先；响应类型必须与 URL 声明一致，HTML/错误页不进资源缓存。给无哈希 URL 做长缓存就是重演 v2「新 DOM + 旧 CSS」事故。
 - **CSS 分工**：排版规则在 `src/client/styles/`；`pwa/app.css` 只留壳级（iOS 防缩放、安全区滚动补偿、代码块横滚）。两边抢同一元素是历史事故根源，加规则前先确认归属。
 
@@ -65,6 +65,7 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 
 - **同机联调必须用局域网 IP 连网关**：回环地址且无转发头被判定「本机直连」，不校验设备令牌——同机同时跑服务端与子客户端时 `serverUrl` 填局域网 IP。日常两台机器使用不受影响。
 - **改了界面就去真界面上量**：合成 DOM 猜不对宿主包裹层，静态自建页面会假阳性；打开 `127.0.0.1:3080` 读现有会话的 `getComputedStyle` 即可。**不要为验证建会话或发消息**（耗真实 token）。后台标签 rAF 不触发、chip 计 0 是观测假象，不是回归。
+- **PWA 启动验收**：保留配对，分别记录桌面图标首开、再次打开、DSH 重启后首次连接。记录入口、浏览器和样本数，局域网与托管域名分开。用已有长列表的隔离 Playwright 页面调用 `test/helpers/pwa-startup.mjs` 的 `measurePwaStartup(page, startUrl)`，计入重定向和自动重试，只报正式列表可命中且可滚动的耗时。空目录另验正常空态。真机还要用原图标核对，第二次打开成功不能替代第一次。
 
 ### 规则与机器门禁对照
 
@@ -84,6 +85,7 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 | 全量 `pwa/icons/*` 预缓存、0-RTT `NAV_CACHE` `<base href="/">` / `accept: 'text/html'` 与 `#dsh-zen-boot` 跳过 `[data-dsh-boot]` 及层级顺序 | `test/architecture-guardrails.test.cjs` ⑪ + `test/sw.test.cjs` + `test/gateway.test.cjs`（`pnpm test`） |
 | 重启后原图标首次打开，缓存启动页先显示，入口与全部插件批次核对后再执行。流式与非流式响应共用判断，未知页面结构使用已核对的新文档，撤权不执行旧脚本 | `test/sw.test.cjs`、`test/phase2-resilience.test.mjs`（`pnpm test`） |
 | 版本确认后立即交付页面，缓存写入和资源预热只在后台执行。撤权后旧写入不能恢复启动页或重启预热 | `test/sw.test.cjs` 阻塞写入并模拟撤权、`test/phase2-resilience.test.mjs`（`pnpm test`） |
+| 启动脚本可预取会话，列表展示只归 `MobileHome`。不展示简版列表或灰色骨架，正式首页出现后继续观察 20 秒并复测滚动 | `test/architecture-guardrails.test.cjs` ⑪（`pnpm test`）检查重复订阅、读取目录和占位行，`test/helpers/pwa-startup.mjs` 在真实页面检查可操作性和稳定性（手动联调） |
 | CLI 官方 OAuth 取消隔离（不复用已中止 `abortSignal`、仅挂起握手清理）、Web/CLI `/edge/v1/ping` 探测安全齐平、`setup` 参数透传与预检前语言选择、命令层零裸 ANSI | `test/architecture-guardrails.test.cjs` ⑫ + `test/cli-peer-commands.test.cjs` + `test/cli-setup.test.cjs`（`pnpm test`） |
 | 手机 PWA 界面去术语、Peer/Host 通道 UI 隔离、内置证书泛域只读锁定、`DeviceDetail` 6 栏网格 + 独立 `PwaMobileCard` 与 `builtInPwaTunnel` 可选装配边界 | `test/architecture-guardrails.test.cjs` ⑬ + `gateway-server/test/pwa-tunnel.test.mjs`（`pnpm test`） |
 | 远程访问方法双表同步、插件适配器可插拔 | `test/intercept-core.test.cjs`、`test/adapters-pluggable.test.cjs`（`pnpm test`） |
