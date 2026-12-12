@@ -82,10 +82,22 @@ export declare function isFirstTurnStart(session: {
  * plugin startup).
  */
 export declare function restoreBusy(store: ShareStore, listAgents: () => readonly AgentStatusLike[]): void;
+export interface DeferredRewindTracker {
+    acquire(sourceSessionId: string): () => void;
+    has(sourceSessionId: string): boolean;
+}
+/**
+ * Tracks relay-originated `rewind/rewind` invocations in flight by source
+ * session id so `onSessionCreated` defers auto-sharing their `origin: 'rewind'`
+ * child until post-await authorization succeeds. Ref-counted so an overlapping
+ * rejected call cannot drop an active invocation's hold.
+ */
+export declare function createDeferredRewindTracker(): DeferredRewindTracker;
 export interface OnSessionCreatedOptions {
     store: ShareStore;
     autoShare: boolean;
     parentOf: (id: string) => string | undefined;
+    isDeferredRewindParent?: (parentSession: string) => boolean;
 }
 export declare function onSessionCreated(header: CreatedSessionHeaderLike | undefined | null, options: OnSessionCreatedOptions): boolean;
 //# sourceMappingURL=share-ops.d.ts.map

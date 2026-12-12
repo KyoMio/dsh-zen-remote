@@ -102,6 +102,8 @@ export const FINGERPRINT_GROUP_PACKAGES: Readonly<Record<string, string>> = {
   sidechat: '@deepseek-ai/dsh-client-ui-sidechat',
   environmentOption: '@deepseek-ai/dsh-client-ui-environment',
   execHostOption: '@deepseek-ai/dsh-client-ui-exec-host',
+  rewind: '@deepseek-ai/dsh-client-ui-rewind',
+  agentPresets: '@deepseek-ai/dsh-agent-preset-registry',
 }
 
 const FINGERPRINT_CHARS = 12

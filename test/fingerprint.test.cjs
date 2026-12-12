@@ -401,7 +401,7 @@ test('compareFingerprints: hostile junk degrades to unavailable, never different
   assert.deepEqual(compareFingerprints(undefined, undefined), { identical: [], different: [], unavailable: [] })
 })
 
-test('API-3: FINGERPRINT_GROUP_PACKAGES covers all 19 package groups + events = 20 keys with registry-tier hashing and unavailable fallback', async () => {
+test('API-3: FINGERPRINT_GROUP_PACKAGES covers all 21 package groups + events = 22 keys with registry-tier hashing and unavailable fallback', async () => {
   const expectedGroups = [
     'session',
     'workspace',
@@ -422,6 +422,8 @@ test('API-3: FINGERPRINT_GROUP_PACKAGES covers all 19 package groups + events = 
     'sidechat',
     'environmentOption',
     'execHostOption',
+    'rewind',
+    'agentPresets',
   ]
   assert.deepEqual(Object.keys(FINGERPRINT_GROUP_PACKAGES), expectedGroups)
 
@@ -435,11 +437,13 @@ test('API-3: FINGERPRINT_GROUP_PACKAGES covers all 19 package groups + events = 
     { id: '@deepseek-ai/dsh-client-ui-sidechat#sidechat/fork', mode: 'invoke' },
     { id: '@deepseek-ai/dsh-client-ui-environment#environmentOption/state', mode: 'invoke' },
     { id: '@deepseek-ai/dsh-client-ui-exec-host#execHostOption/state', mode: 'invoke' },
+    { id: '@deepseek-ai/dsh-client-ui-rewind#rewind/rewind', mode: 'invoke' },
+    { id: '@deepseek-ai/dsh-agent-preset-registry#agentPresets/list', mode: 'invoke' },
   ]
   const fingerprints = await computeFingerprints({
     reflect: { get: (name) => (name === 'typert' ? { local: { list: () => fakeDescriptors } } : undefined) },
   })
-  assert.equal(Object.keys(fingerprints).length, 20)
+  assert.equal(Object.keys(fingerprints).length, 22)
   assert.match(fingerprints.forge, /^r:[0-9a-f]{12}$/)
   assert.match(fingerprints.agentTeam, /^r:[0-9a-f]{12}$/)
   assert.match(fingerprints.terminal, /^r:[0-9a-f]{12}$/)
@@ -449,6 +453,8 @@ test('API-3: FINGERPRINT_GROUP_PACKAGES covers all 19 package groups + events = 
   assert.match(fingerprints.sidechat, /^r:[0-9a-f]{12}$/)
   assert.match(fingerprints.environmentOption, /^r:[0-9a-f]{12}$/)
   assert.match(fingerprints.execHostOption, /^r:[0-9a-f]{12}$/)
+  assert.match(fingerprints.rewind, /^r:[0-9a-f]{12}$/)
+  assert.match(fingerprints.agentPresets, /^r:[0-9a-f]{12}$/)
   assert.equal(fingerprints.officeKit, FINGERPRINT_UNAVAILABLE)
 
   const peerFingerprints = { ...fingerprints, officeKit: 'r:112233445566' }
@@ -460,6 +466,8 @@ test('API-3: FINGERPRINT_GROUP_PACKAGES covers all 19 package groups + events = 
   assert.ok(diff.identical.includes('sidechat'))
   assert.ok(diff.identical.includes('environmentOption'))
   assert.ok(diff.identical.includes('execHostOption'))
+  assert.ok(diff.identical.includes('rewind'))
+  assert.ok(diff.identical.includes('agentPresets'))
   assert.ok(diff.unavailable.includes('officeKit'))
 })
 
@@ -472,7 +480,7 @@ test('D23-6: old host lacking sessionStatus / alpha.4 / 0.3.0 groups resolves to
           : undefined,
     },
   })
-  for (const key of ['sessionStatus', 'models', 'fileReferences', 'sidechat', 'environmentOption', 'execHostOption']) {
+  for (const key of ['sessionStatus', 'models', 'fileReferences', 'sidechat', 'environmentOption', 'execHostOption', 'rewind', 'agentPresets']) {
     assert.equal(hostFingerprints[key], FINGERPRINT_UNAVAILABLE, key)
   }
 
@@ -484,10 +492,12 @@ test('D23-6: old host lacking sessionStatus / alpha.4 / 0.3.0 groups resolves to
     sidechat: 'r:fedcba654321',
     environmentOption: 'r:001122334455',
     execHostOption: 'r:66778899aabb',
+    rewind: 'r:778899aabbcc',
+    agentPresets: 'r:8899aabbccdd',
   }
   const verdict = compareFingerprints(hostFingerprints, clientFingerprints)
   assert.deepEqual(verdict.different, [])
-  for (const key of ['sessionStatus', 'models', 'fileReferences', 'sidechat', 'environmentOption', 'execHostOption']) {
+  for (const key of ['sessionStatus', 'models', 'fileReferences', 'sidechat', 'environmentOption', 'execHostOption', 'rewind', 'agentPresets']) {
     assert.ok(verdict.unavailable.includes(key), key)
   }
 })

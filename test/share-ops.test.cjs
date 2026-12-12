@@ -18,7 +18,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const { restoreBusy, onSessionCreated, isBlankSession, isFirstTurnStart } = require('../lib/share-ops.js')
+const { restoreBusy, onSessionCreated, isBlankSession, isFirstTurnStart, createDeferredRewindTracker } = require('../lib/share-ops.js')
 const { createShareStore } = require('../lib/share-store.js')
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-share-ops-'))
@@ -249,4 +249,62 @@ test('isFirstTurnStart: matches only turn 1 of an unseeded top-level session', (
     isFirstTurnStart({ header: { id: 'sub-1', isSeeded: false, origin: 'subagent' } }, { type: 'turn/start', data: { turn: 1 } }),
     false,
   )
+})
+
+test('createDeferredRewindTracker: ref-counts concurrent acquires, handles idempotent release and empty id', () => {
+  const tracker = createDeferredRewindTracker()
+  const noop = tracker.acquire('')
+  assert.equal(tracker.has(''), false)
+  noop()
+
+  const release1 = tracker.acquire('S-1')
+  const release2 = tracker.acquire('S-1')
+  assert.equal(tracker.has('S-1'), true)
+
+  release1()
+  release1()
+  assert.equal(tracker.has('S-1'), true)
+
+  release2()
+  assert.equal(tracker.has('S-1'), false)
+})
+
+test('onSessionCreated: defers rewind children of active relay rewinds under both autoShare modes while keeping local rewinds and ordinary forks shared', () => {
+  for (const autoShare of [false, true]) {
+    const store = makeStore()
+    store.share('S-src')
+    const tracker = createDeferredRewindTracker()
+    const release = tracker.acquire('S-src')
+
+    assert.equal(
+      onSessionCreated(
+        { id: 'rewind-relay', origin: 'rewind', parentSession: 'S-src', isSeeded: true },
+        { store, autoShare, parentOf: noopParent, isDeferredRewindParent: tracker.has },
+      ),
+      false,
+      `autoShare=${autoShare}: relay rewind child must wait until post-await auth`,
+    )
+    assert.equal(store.isShared('rewind-relay'), false)
+
+    assert.equal(
+      onSessionCreated(
+        { id: 'fork-ordinary', parentSession: 'S-src', isSeeded: true },
+        { store, autoShare, parentOf: noopParent, isDeferredRewindParent: tracker.has },
+      ),
+      true,
+      `autoShare=${autoShare}: ordinary fork shares immediately`,
+    )
+    assert.equal(store.isShared('fork-ordinary'), true)
+
+    release()
+    assert.equal(
+      onSessionCreated(
+        { id: 'rewind-local', origin: 'rewind', parentSession: 'S-src', isSeeded: true },
+        { store, autoShare, parentOf: noopParent, isDeferredRewindParent: tracker.has },
+      ),
+      true,
+      `autoShare=${autoShare}: local rewind after release shares immediately`,
+    )
+    assert.equal(store.isShared('rewind-local'), true)
+  }
 })

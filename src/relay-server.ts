@@ -10,6 +10,7 @@ import { promisify } from 'node:util'
 import { gzip } from 'node:zlib'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { ShareStore } from './share-store.js'
+import { createDeferredRewindTracker, type DeferredRewindTracker } from './share-ops.js'
 import { ensureServerIdMigrated, readStateFile, STATE_FILE_NAME, writeStateFile } from './state-store.js'
 import { decideHttpRoute, decideInvoke, decideStream, decideUploadQuery, parseEventResultBody } from './relay-access.js'
 import { isEndpointMissingError } from './catalog-compat.js'
@@ -200,6 +201,8 @@ export interface RelayHandlerOptions {
   serverInfo: RelayServerInfo
   /** Ancestor lookup for subagent reachability; defaults to "no parent". */
   parentOf?: (id: string) => string | undefined
+  /** Shared coordinator pausing `onSessionCreated` while relay `rewind/rewind` awaits. */
+  deferredRewinds?: DeferredRewindTracker
   /** Live volatile toggle authorizing paired remote clients to inspect and
    * select this host's remote execution environments (`environmentOption/*`).
    * Defaults to `false` (off). */
@@ -1095,6 +1098,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
   const drainDeadlineMs = options.drainDeadlineMs ?? DRAIN_DEADLINE_MS
   const drainSlackBytes = options.drainSlackBytes ?? DRAIN_SLACK_BYTES
   const parentOf = options.parentOf ?? (() => undefined)
+  const deferredRewinds = options.deferredRewinds ?? createDeferredRewindTracker()
   const compressFrame = options.compressFrame ?? ((input: Buffer) => gzipAsync(input, { level: 1 }))
   const isAccessible = (sessionId: string): boolean => store.isAccessible(sessionId, parentOf)
 
@@ -1519,6 +1523,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         // `session/modelCatalog`: retry with the sibling endpoint only on
         // missing-endpoint codes so business and permission errors pass through.
         let value: unknown
+        let unsharedDuringRewind: Set<string> | undefined
         if ((namespace === 'models' && method === 'catalog') || (namespace === 'session' && method === 'modelCatalog')) {
           const alt = namespace === 'models' ? { namespace: 'session', method: 'modelCatalog' } : { namespace: 'models', method: 'catalog' }
           try {
@@ -1526,6 +1531,24 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           } catch (error) {
             if (!isEndpointMissingError(error)) throw error
             value = await gateway.invoke(withPeer({ ...alt, args, signal: hangUp.signal }, options.getPeer))
+          }
+        } else if (namespace === 'rewind' && method === 'rewind') {
+          const rewindSourceId =
+            isPlainObject(args) && isPlainObject(args.request) && typeof args.request.sessionId === 'string'
+              ? args.request.sessionId
+              : ''
+          const releaseRewind = deferredRewinds.acquire(rewindSourceId)
+          const unshared = new Set<string>()
+          unsharedDuringRewind = unshared
+          const unsubRewind = store.subscribe((ev) => {
+            if (ev.type === 'unshared') unshared.add(ev.sessionId)
+            else if (ev.type === 'shared') unshared.delete(ev.sessionId)
+          })
+          try {
+            value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
+          } finally {
+            unsubRewind()
+            releaseRewind()
           }
         } else {
           value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
@@ -1545,7 +1568,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             isPlainObject(value) && typeof value.newSessionId === 'string' && value.newSessionId !== ''
               ? value.newSessionId
               : undefined
-          if (created !== undefined) store.share(created)
+          if (created !== undefined && !unsharedDuringRewind?.has(created)) store.share(created)
         }
         const travels =
           decision.filter === 'session-list'
