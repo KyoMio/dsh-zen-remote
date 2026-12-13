@@ -1,7 +1,8 @@
 /**
  * The dsh-better-sidebar adapter (PB-12), written against EXACTLY
  * versions 0.25.0, 0.26.0, 0.26.1, 0.28.0-alpha.0, 0.28.0, 0.28.1, 0.28.2,
- * 0.30.0, 0.30.1, 0.33.0, 0.34.0-alpha.0 and 0.34.0-alpha.4 (PB-15 widened the list; 0.26.1 is a
+ * 0.30.0, 0.30.1, 0.33.0, 0.34.0-alpha.0, 0.34.0-alpha.4, 0.34.0, 0.34.1,
+ * 0.35.0 and 0.35.1 (PB-15 widened the list; 0.26.1 is a
  * perf-only patch with the same wire surface as 0.26.0; 0.26.0 is a JSON-api
  * superset of 0.25.0 — it grows fs.readPage and the sidechat dequeue/model/
  * models methods, and moves fs.write's content onto the new raw-text
@@ -54,7 +55,7 @@ const SIDEBAR_IMAGE_PROMPT_MAX_BODY_BYTES =
   SIDEBAR_MAX_BODY_BYTES + 4 * Math.ceil((20 * 1024 * 1024) / 3) + 4 * 8
 
 /** Surface generations that expose the four `/sidebar/clues/share/*` routes. */
-const CLUES_SHARE_SURFACES = ['4988812a1d408484', '3a32d16ca2975659'] as const
+const CLUES_SHARE_SURFACES = ['4988812a1d408484', '3a32d16ca2975659', '7614a30a431915da'] as const
 
 /** The method name out of a `/sidebar/api/*` pathname, or `''`. */
 const apiMethodOf = (pathname: string): string => sidebarMethodNameOf(pathname) ?? ''
@@ -129,7 +130,7 @@ export const dshBetterSidebarAdapter: BridgeAdapter = {
   // and `SIDEBAR_METHODS` entries remain registered so `0.25.0`–`0.34.0-alpha.0`
   // keep their identical route tables and digests while `0.34.0-alpha.4` stops
   // hitting them; `/sidebar/clues/share/*` stays gated on both 0.34 digests.
-  versions: ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4'],
+  versions: ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4', '0.34.0', '0.34.1', '0.35.0', '0.35.1'],
   // PB-19 (ADR-0003): the wire-surface whitelist. Keys are digest16 over the
   // PB-18 extractor's reduction (`surface.ts` beside this file) of the npm
   // builds' lib/index.js, computed off /tmp/bs-versions/{version}/lib/index.js:
@@ -155,6 +156,15 @@ export const dshBetterSidebarAdapter: BridgeAdapter = {
     // (verified against /tmp/bs-versions/), only the 0.34 surface is new.
     '4988812a1d408484': 'the 0.34.0-alpha.0 generation (clues + selection.translate)',
     '3a32d16ca2975659': 'the 0.34.0-alpha.4 generation (official sidechat, clues + selection.translate)',
+    // 0.34.0 (DSH >=0.3.0-rc.1, the rc line): the alpha line's wire surface
+    // plus exactly two dispatch entries — `git.init` and `git.commit-info`
+    // (verified 2026-12-13 by extracting every npm build 0.34.0/0.34.1/
+    // 0.35.0/0.35.1: all four hash to this one digest, byte-identical wire;
+    // the clue share routes stay, the method-only delta never touches a
+    // `/sidebar/*` literal). v0.35.x is client-only UI work over the same
+    // host surface. Both additions are session-scoped git methods forwarded
+    // through the same `/sidebar/api` route as every other git call.
+    '7614a30a431915da': 'the 0.34.0-rc generation (0.34.0–0.35.1 identical, + git.init/git.commit-info)',
   },
   routes: [
     {
