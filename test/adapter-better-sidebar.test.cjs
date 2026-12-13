@@ -123,8 +123,8 @@ test('PB-15: the 0.26.0 additions carry the right dispositions; both versions no
   const { adapter, rawAdapter } = await loadAdapter()
   assert.equal(rawAdapter.defaultConsent, true, 'dsh-better-sidebar adapter defaults whole-machine consent ON')
   assert.equal(adapter.defaultConsent, true)
-  assert.deepEqual(adapter.versions, ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4'])
-  for (const version of ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4']) {
+  assert.deepEqual(adapter.versions, ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4', '0.34.0', '0.34.1', '0.35.0', '0.35.1'])
+  for (const version of ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4', '0.34.0', '0.34.1', '0.35.0', '0.35.1']) {
     const core = await importLib('plugin-adapter-core.js')
     const adaptersMod = await importLib('adapters/index.js')
     const raw = adaptersMod.ADAPTERS.find((entry) => entry.plugin === 'dsh-better-sidebar')
@@ -211,6 +211,10 @@ const SURFACE_DIGEST_BY_VERSION = {
   '0.33.0': '394de9f588d37092',
   '0.34.0-alpha.0': '4988812a1d408484',
   '0.34.0-alpha.4': '3a32d16ca2975659',
+  '0.34.0': '7614a30a431915da',
+  '0.34.1': '7614a30a431915da',
+  '0.35.0': '7614a30a431915da',
+  '0.35.1': '7614a30a431915da',
 }
 
 async function loadAdapter(version = '0.25.0') {
@@ -1267,7 +1271,7 @@ test('0.34.0-alpha.0: the surface digest is whitelisted; the extractor widened n
   // byte-identical digest (excluding the requiresSurface-gated 0.34 routes).
   const pre34Only = { ...raw, routes: raw.routes.filter((route) => route.requiresSurface === undefined) }
   for (const version of raw.versions) {
-    if (version === '0.34.0-alpha.0' || version === '0.34.0-alpha.4') continue
+    if (version === '0.34.0-alpha.0' || version === '0.34.0-alpha.4' || version === '0.34.0' || version === '0.34.1' || version === '0.35.0' || version === '0.35.1') continue
     const gated = core.normalizeAdapter(raw, version, { surfaceDigest: SURFACE_DIGEST_BY_VERSION[version] })
     const baseline = core.normalizeAdapter(pre34Only, version)
     assert.equal(gated.digest, baseline.digest, `${version} keeps pre-0.34 digest byte-identical`)
@@ -1531,6 +1535,102 @@ test('0.34.0-alpha.4: digest is whitelisted, gated clues/share routes stay activ
     })
     assert.equal(treeSrv.status, 200)
     assert.equal(loopbackHits.length, 2)
+  } finally {
+    await server.stop()
+  }
+})
+
+// ---- 0.34.0-rc generation (0.34.0–0.35.1, DSH >=0.3.0-rc.1): rc-line whitelist, git additions, forwarding ----
+
+test('0.34.0-rc generation: digest is whitelisted across all four rc releases, git.init/git.commit-info forward, clues stay refused', async () => {
+  const core = await importLib('plugin-adapter-core.js')
+  const adaptersMod = await importLib('adapters/index.js')
+  const methodsMod = await importLib('adapters/dsh-better-sidebar/methods.js')
+  const raw = adaptersMod.ADAPTERS.find((entry) => entry.plugin === 'dsh-better-sidebar')
+  assert.equal(typeof raw.surfaces['7614a30a431915da'], 'string', 'the 0.34.0-rc generation is whitelisted')
+
+  // Every rc-line release normalizes and carries the four gated share routes
+  // (the rc wire surface still serves them — verified against the npm builds).
+  const sharePaths = [
+    '/sidebar/clues/share/export-preview',
+    '/sidebar/clues/share/export',
+    '/sidebar/clues/share/import-preview',
+    '/sidebar/clues/share/import',
+  ]
+  for (const version of ['0.34.0', '0.34.1', '0.35.0', '0.35.1']) {
+    const normalized = core.normalizeAdapter(raw, version, { surfaceDigest: '7614a30a431915da' })
+    assert.equal(normalized.declaration.version, version)
+    for (const sharePath of sharePaths) {
+      assert.ok(normalized.routes.some((route) => route.path === sharePath), `${version}: ${sharePath} is retained`)
+    }
+    // All four rc releases share the one digest, so their route tables —
+  }
+  // — and their declaration digests — are byte-identical for the same
+  // version string. Two different versions still differ by the version field.
+  const a = core.normalizeAdapter(raw, '0.34.1', { surfaceDigest: '7614a30a431915da' })
+  const b = core.normalizeAdapter(raw, '0.35.1', { surfaceDigest: '7614a30a431915da' })
+  assert.equal(a.routes.length, b.routes.length, 'rc releases produce the same route table shape')
+  assert.notEqual(a.digest, b.digest, 'the declaration digest keeps the version in the mix')
+
+  // An UNLISTED future rc release with the same wire surface registers too
+  // (the whole point of the surfaces whitelist).
+  const future = core.normalizeAdapter(raw, '0.35.9', { surfaceDigest: '7614a30a431915da' })
+  assert.equal(future.declaration.version, '0.35.9')
+
+  // The two rc-only methods are tabled with the right dispositions and
+  // forward end to end like every other git call.
+  assert.deepEqual(methodsMod.SIDEBAR_METHODS['git.init'], { kind: 'write', sessionField: 'sessionId' })
+  assert.deepEqual(methodsMod.SIDEBAR_METHODS['git.commit-info'], { kind: 'read', sessionField: 'sessionId' })
+
+  const host = await startFakeHost()
+  const relay = fakeRelayClient()
+  const handle = await installedIntercept(host, relay, a, { currentSession: virtual('session-a') })
+  try {
+    for (const method of ['git.init', 'git.commit-info']) {
+      const res = await host.get(`/sidebar/api/${method}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: virtual('session-a'), hash: 'abc123' }),
+      })
+      assert.equal(res.status, 200, `${method} forwards for a remote session`)
+    }
+    assert.equal(relay.forwarded.length, 2)
+    assert.equal(JSON.parse(relay.forwarded[0].body).sessionId, 'session-a')
+
+    // An unknown method still refuses — the table widening must not open the door.
+    const unknown = await host.get('/sidebar/api/git.invented-method', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: virtual('session-a') }),
+    })
+    assert.equal(unknown.status, 503, 'unknown methods still refuse')
+
+    // The clue family stays refused on the rc generation exactly as on alpha.
+    const clueDeny = await host.get('/sidebar/api/clues.list', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ workspaceId: 'ws-1' }),
+    })
+    assert.equal(clueDeny.status, 503)
+    assert.equal((await clueDeny.json()).error.reason, 'remote-clues-unsupported')
+  } finally {
+    handle.uninstall()
+    await host.stop()
+  }
+
+  // Server half: the rc generation forwards git.init with the cwd strip intact.
+  const loopbackHits = []
+  const server = await startServerSide({ loopbackHits, adapterVersion: '0.34.1' })
+  try {
+    const initSrv = await server.pluginPost('/sidebar/api/git.init', '', {
+      body: JSON.stringify({ sessionId: 'session-a', cwd: '/leaked' }),
+    })
+    assert.equal(initSrv.status, 200, 'git.init forwards on the server half')
+    assert.equal(JSON.parse(loopbackHits[0].body).cwd, undefined, 'the client cwd hint is stripped')
+    const infoSrv = await server.pluginPost('/sidebar/api/git.commit-info', '', {
+      body: JSON.stringify({ sessionId: 'session-a', hash: 'abc123' }),
+    })
+    assert.equal(infoSrv.status, 200, 'git.commit-info forwards on the server half')
   } finally {
     await server.stop()
   }
