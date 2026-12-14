@@ -4,6 +4,12 @@
 [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases)（tag 驱动自动生成）。
 界面半边的细节叙事另见 [`docs/interface.md`](docs/interface.md) 的「更新日志」一节。
 
+## 3.1.1（2026-12-13）
+
+### 修复
+
+- **修复 DSH `0.3.0-rc.1` 及更新宿主上远程会话的侧边栏面板桥接失效**。`dsh-better-sidebar` rc 线（v0.34.0 起）的线协议面相对 alpha 线新增两个 git 方法（`git.init`、`git.commit-info`），整体指纹随之变化而未入桥接白名单，桥接按失败关闭设计整代拒转——远程会话里的文件树、git、任务面板全部落空。本版将 rc 线指纹（四代版本 v0.34.0–v0.35.1 逐位相同）收录白名单并补齐方法表，桥接恢复；线索库依旧按设计在远程会话隐藏。本地使用与各旧版本宿主不受影响。
+
 ## 3.1.0（2026-12-12）
 
 ### 兼容

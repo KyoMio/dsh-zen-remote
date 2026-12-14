@@ -19,6 +19,11 @@ const PLUGIN_SOURCES = [
   '/tmp/bs-versions/0.30.1/lib/index.js',
   '/tmp/bs-versions/0.33.0/lib/index.js',
   '/tmp/bs-versions/0.34.0-alpha.0/lib/index.js',
+  '/tmp/bs-versions/0.34.0-alpha.4/lib/index.js',
+  '/tmp/bs-versions/0.34.0/lib/index.js',
+  '/tmp/bs-versions/0.34.1/lib/index.js',
+  '/tmp/bs-versions/0.35.0/lib/index.js',
+  '/tmp/bs-versions/0.35.1/lib/index.js',
 ]
 
 const absent = PLUGIN_SOURCES.filter((p) => !fs.existsSync(p))
@@ -71,6 +76,13 @@ assert.notEqual(digestOf('0.25.0'), digestOf('0.26.0'))
 assert.notEqual(digestOf('0.26.0'), digestOf('0.28.1'))
 assert.notEqual(digestOf('0.28.0'), digestOf('0.28.1'))
 assert.notEqual(digestOf('0.28.2'), digestOf('0.30.0'))
+// The rc line (0.34.0+) is ONE generation across every release to date —
+// a wire-identical drift here means a silent upstream surface change.
+assert.equal(digestOf('0.34.0'), digestOf('0.34.1'))
+assert.equal(digestOf('0.34.1'), digestOf('0.35.0'))
+assert.equal(digestOf('0.35.0'), digestOf('0.35.1'))
+assert.notEqual(digestOf('0.34.0-alpha.4'), digestOf('0.34.0'))
+assert.notEqual(digestOf('0.33.0'), digestOf('0.34.0'))
 
 const raw = adaptersMod.ADAPTERS.find((entry) => entry.plugin === 'dsh-better-sidebar')
 const computed = new Set()
@@ -89,12 +101,13 @@ assert.deepEqual(Object.keys(raw.surfaces).sort(), [...computed].sort())
 // for 0.34.0-alpha.0 alone. The byte-identity of the old tables against the
 // pre-gate zen-remote is pinned in test/adapter-better-sidebar.test.cjs.
 const coreMod = await importLib('plugin-adapter-core.js')
+const SHARE_GENERATIONS = new Set(['0.34.0-alpha.0', '0.34.0-alpha.4', '0.34.0', '0.34.1', '0.35.0', '0.35.1'])
 for (const version of raw.versions) {
   const digest = digestOf(version)
   const normalized = coreMod.normalizeAdapter(raw, version, { surfaceDigest: digest })
   const shareRoutes = normalized.routes.filter((route) => route.path.startsWith('/sidebar/clues/share/'))
-  if (version === '0.34.0-alpha.0') {
-    assert.equal(shareRoutes.length, 4, 'the 0.34 generation carries the four gated share routes')
+  if (SHARE_GENERATIONS.has(version)) {
+    assert.equal(shareRoutes.length, 4, `${version}: the 0.34+ generations carry the four gated share routes`)
   } else {
     assert.equal(shareRoutes.length, 0, `${version} keeps the pre-0.34 table — no share routes`)
   }
