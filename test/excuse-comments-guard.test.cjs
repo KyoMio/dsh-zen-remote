@@ -227,3 +227,53 @@ test('CLI 集成：子进程扫描临时违规目录必须非零退出并报告�
   assert.equal(dirtyRun.status, 1, `含违规注释目录应退出 1。stdout:\n${dirtyRun.stdout}`)
   assert.match(dirtyRun.stderr, /src\/bad\.ts:2 \[excuse-comment\]/)
 })
+
+
+test('CSS：.css 文件的 /* */ 注释同样受借口注释门禁约束，字符串与 url() 里的内容不算注释', async () => {
+  const { scanSource } = await loadScanner()
+  const bad = scanSource('pwa/app.css', '.a { color: red; }\n/* TODO: tidy this later */\n')
+  assert.equal(bad.length, 1)
+  assert.equal(bad[0].line, 2)
+  const workaround = scanSource('pwa/app.css', '/* dsh-mobile-nav does not add this workaround, so it stays here. */\n')
+  assert.equal(workaround.length, 1)
+  const notComment = scanSource('pwa/app.css', '.a { background: url(http://example.com/TODO.png); content: "// hack"; }\n')
+  assert.equal(notComment.length, 0)
+})
+
+test('CLI 集成：.css 文件进入扫描范围', (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'zr-guard-css-'))
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }))
+  mkdirSync(join(tmpDir, 'pwa'), { recursive: true })
+  writeFileSync(join(tmpDir, 'pwa', 'app.css'), '/* shell rules */\n.a { color: red; }\n')
+  const cleanRun = spawnSync(process.execPath, [guardPath, '--root', tmpDir], { encoding: 'utf8' })
+  assert.equal(cleanRun.status, 0, 'clean css should pass: ' + cleanRun.stderr)
+  assert.match(cleanRun.stdout, /1 files scanned/)
+  writeFileSync(join(tmpDir, 'pwa', 'app.css'), '/* TODO workaround hack */\n.a { color: red; }\n')
+  const dirtyRun = spawnSync(process.execPath, [guardPath, '--root', tmpDir], { encoding: 'utf8' })
+  assert.equal(dirtyRun.status, 1, 'css with an excuse comment should fail')
+  assert.match(dirtyRun.stderr, /pwa\/app\.css:1 \[excuse-comment\]/)
+})
+
+test('仓库没有 ESLint：源码里不应再出现不起作用的 eslint-disable 注释', () => {
+  const fs = require('node:fs')
+  const root = join(__dirname, '..')
+  const pkg = JSON.parse(fs.readFileSync(join(root, 'package.json'), 'utf8'))
+  const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) }
+  assert.ok(!Object.keys(deps).some((d) => /eslint/.test(d)), '若引入 ESLint，请删除本检查')
+  const offenders = []
+  const walkDir = (dir) => {
+    for (const entry of fs.readdirSync(join(root, dir), { withFileTypes: true })) {
+      const rel = dir + '/' + entry.name
+      if (entry.isDirectory()) {
+        if (entry.name === 'node_modules' || entry.name === 'dist') continue
+        walkDir(rel)
+      } else if (/\.(tsx?|mjs|cjs|js)$/.test(entry.name) && rel !== 'test/excuse-comments-guard.test.cjs') {
+        fs.readFileSync(join(root, rel), 'utf8').split('\n').forEach((line, i) => {
+          if (/eslint-disable/.test(line)) offenders.push(rel + ':' + (i + 1))
+        })
+      }
+    }
+  }
+  for (const dir of ['src', 'gateway-server/src', 'pwa', 'test', 'scripts']) walkDir(dir)
+  assert.deepEqual(offenders, [], '仓库没有配置 ESLint，eslint-disable 注释不起作用，请直接删掉：' + offenders.join(', '))
+})

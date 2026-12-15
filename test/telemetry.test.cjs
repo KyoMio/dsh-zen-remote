@@ -1898,7 +1898,7 @@ test('R2 P0 #8b: setup --telemetry off works when preview returns 500 and persis
     })
     try {
       const code = await mainMod.runCli(
-        ['setup', '--role', 'peer', '--telemetry', 'off', '--wait', '0.05', '--yes', '--lang', 'en'],
+        ['setup', '--role', 'peer', '--oauth', '--telemetry', 'off', '--wait', '0.05', '--yes', '--lang', 'en'],
         { dshHome: dir, isTty: false, pollIntervalMs: 10, stdout: { write: () => {} }, packageVersion: '3.0.2' },
       )
       assert.equal(code, 1, 'timed-out role switch exits 1')
@@ -2840,5 +2840,376 @@ test('R3 P0 #1: real host-wired opt-out survives row revision conflict across re
     if (prevHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = prevHome
     fs.rmSync(hostDir, { recursive: true, force: true })
+  }
+})
+
+test('Unit 1B schema: TELEMETRY_ERROR_CODES includes granular plugin-bridge refusal codes', async () => {
+  const { schema } = await loadTelemetry()
+  for (const code of [
+    'bridge_refused',
+    'bridge_not_consented',
+    'bridge_version_mismatch',
+    'bridge_not_on_server',
+    'bridge_route_denied',
+    'bridge_offline',
+  ]) {
+    assert.ok(schema.TELEMETRY_ERROR_CODES.includes(code), `missing telemetry error code: ${code}`)
+  }
+})
+
+test('Unit 1B state-transition flush: same-day role/device/visit/setup transitions flush within debounce, preserve dailyCounters, cap at 6/day, and reset on UTC rollover', async () => {
+  const { client, stateStore } = await loadTelemetry()
+  const { dir, stateFile } = makeTempState('zr-tele-transition-')
+  try {
+    stateStore.markTelemetryPrompted(stateFile, true)
+    const fake = makeFakeClock(Date.parse('2026-12-10T08:00:00Z'))
+    const baseFlags = { ...sampleSnapshot().flags, hasMobilePaired: false, hasDesktopClientPaired: false }
+    let snapshot = sampleSnapshot({ role: 'client', gatewayKind: 'none', ingressMode: 'off', flags: baseFlags })
+    const sentHeartbeats = []
+
+    const tc = client.createTelemetryClient({
+      stateFile,
+      env: {},
+      officialOrigin: 'https://pairing.example.com',
+      getEnabled: () => true,
+      getSnapshot: () => snapshot,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}'))
+        for (const ev of body.events ?? []) {
+          if (ev.type === 'heartbeat') sentHeartbeats.push(ev)
+        }
+        return new Response('{}', { status: 202 })
+      },
+      clock: fake.clock,
+      initialHeartbeatDelayMs: 500,
+      flushIntervalMs: 60_000,
+      heartbeatCheckIntervalMs: 24 * 60 * 60_000,
+      transitionDebounceMs: 5_000,
+    })
+
+    // Initial Day 1 boot heartbeat
+    tc.start()
+    await fake.advanceBy(600)
+    assert.equal(sentHeartbeats.length, 1)
+    assert.equal(sentHeartbeats[0].role, 'client')
+
+    // Incremented daily counters must NOT be reset on same-day transition flushes
+    tc.incrementCounter('pushesSent', 4)
+    tc.incrementCounter('remoteUploads', 2)
+
+    // Transition #1: rapid role flips coalesce into ONE transition heartbeat after 5s debounce
+    snapshot = sampleSnapshot({ role: 'peer', gatewayKind: 'none', ingressMode: 'off', flags: baseFlags })
+    tc.refreshConfig()
+    await fake.advanceBy(2_000)
+    assert.equal(sentHeartbeats.length, 1, 'debounce holds transition before 5s settles')
+    snapshot = sampleSnapshot({ role: 'host', gatewayKind: 'self_hosted', ingressMode: 'external', flags: baseFlags })
+    tc.refreshConfig()
+    await fake.advanceBy(4_000)
+    assert.equal(sentHeartbeats.length, 1, 're-armed debounce has not elapsed yet')
+    await fake.advanceBy(1_500)
+    assert.equal(sentHeartbeats.length, 2, 'settled role change emits same-day transition heartbeat')
+    assert.equal(sentHeartbeats[1].role, 'host')
+    assert.equal(sentHeartbeats[1].gatewayKind, 'self_hosted')
+    assert.equal(sentHeartbeats[1].ingressMode, 'external')
+    assert.equal(sentHeartbeats[1].dailyCounters.pushesSent, 4, 'same-day transition preserves pushesSent')
+    assert.equal(sentHeartbeats[1].dailyCounters.remoteUploads, 2, 'same-day transition preserves remoteUploads')
+
+    // Transition #2: initial observeGatewayDevices seed with lastSeen >= today UTC midnight
+    const todaySeenMs = Date.parse('2026-12-10T09:00:00Z')
+    tc.observeGatewayDevices([{ id: 'phone-seed', lastSeen: todaySeenMs }])
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 3, 'initial seed with today lastSeen triggers transition flush')
+    assert.equal(sentHeartbeats[2].flags.hasMobilePaired, true)
+    assert.equal(sentHeartbeats[2].dailyCounters.pushesSent, 4)
+    assert.equal(sentHeartbeats[2].dailyCounters.mobileVisits, 1, 'initial seed visit must send mobileVisits=1 matching transition key')
+
+    // Repeat seed-level visit or >1 mobileVisits increments do NOT burn extra transitions once hasMobileVisitsToday=1
+    tc.observeGatewayDevices([{ id: 'phone-seed', lastSeen: todaySeenMs + 60_000 }])
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 3, 'visit increment when hasMobileVisitsToday already 1 does not trigger another transition')
+
+    // Transition #3: desktop-client pairing flip false -> true
+    tc.observeGatewayDevices([
+      { id: 'phone-seed', lastSeen: todaySeenMs + 60_000 },
+      { id: 'desk-1', role: 'desktop-client', lastSeen: todaySeenMs + 60_000 },
+    ])
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 4, 'desktop-client pairing flip triggers transition flush')
+    assert.equal(sentHeartbeats[3].flags.hasDesktopClientPaired, true)
+
+    // Transition #4: recordSetupStep({ outcome: 'ok' }) triggers when snapshot state changed
+    snapshot = sampleSnapshot({ role: 'peer', gatewayKind: 'official', ingressMode: 'off', flags: baseFlags })
+    tc.recordSetupStep({ flowId: 'abcdef0123456789', surface: 'web_wizard', path: 'official_oauth', stage: 'setup_completed', outcome: 'ok' })
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 5, 'ok setup step triggers transition flush when fingerprint changed')
+    assert.equal(sentHeartbeats[4].gatewayKind, 'official')
+
+    // Transitions #5 and #6 via notifyStateChanged(); 7th same-day transition must hit daily cap (<= 6)
+    snapshot = sampleSnapshot({ role: 'host', gatewayKind: 'self_hosted', ingressMode: 'caddy', flags: baseFlags })
+    tc.notifyStateChanged()
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 6)
+
+    snapshot = sampleSnapshot({ role: 'host', gatewayKind: 'self_hosted', ingressMode: 'cloudflared', flags: baseFlags })
+    tc.notifyStateChanged()
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 7, '6th transition flush succeeds')
+
+    snapshot = sampleSnapshot({ role: 'client', gatewayKind: 'none', ingressMode: 'off', flags: baseFlags })
+    tc.notifyStateChanged()
+    await fake.advanceBy(10_000)
+    assert.equal(sentHeartbeats.length, 7, '7th same-day transition flush is blocked by daily cap of 6')
+
+    // Rollover to Day 2: carries accumulated dailyCounters (pushesSent=4, remoteUploads=2, mobileVisits=2: seed+repeat), resets dailyCounters + transition cap
+    fake.setNow(Date.parse('2026-12-11T00:05:00Z'))
+    await tc.flush({ forceHeartbeatCheck: true })
+    assert.equal(sentHeartbeats.length, 8)
+    assert.equal(sentHeartbeats[7].dailyCounters.pushesSent, 4, 'Day 2 heartbeat still carries Day 1 counters')
+    assert.equal(sentHeartbeats[7].dailyCounters.remoteUploads, 2)
+    assert.equal(sentHeartbeats[7].dailyCounters.mobileVisits, 2)
+
+    // After Day 2 rollover, transitions work again (and dailyCounters is now 0)
+    snapshot = sampleSnapshot({ role: 'host', gatewayKind: 'self_hosted', ingressMode: 'external', flags: baseFlags })
+    tc.notifyStateChanged()
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 9, 'Day 2 resets transition cap so new transitions flush')
+    assert.equal(sentHeartbeats[8].dailyCounters.pushesSent, 0)
+    tc.stop()
+    assert.equal(fake.activeTimerCount(), 0)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Unit 1B observeGatewayDevices: pre-midnight seed followed by 0->1 mobileVisits triggers transition flush', async () => {
+  const { client, stateStore } = await loadTelemetry()
+  const { dir, stateFile } = makeTempState('zr-tele-visits-0-1-')
+  try {
+    stateStore.markTelemetryPrompted(stateFile, true)
+    const fake = makeFakeClock(Date.parse('2026-12-10T10:00:00Z'))
+    const snapshot = sampleSnapshot({
+      role: 'host',
+      gatewayKind: 'self_hosted',
+      ingressMode: 'external',
+      flags: { ...sampleSnapshot().flags, hasMobilePaired: true },
+    })
+    const sentHeartbeats = []
+
+    const tc = client.createTelemetryClient({
+      stateFile,
+      env: {},
+      officialOrigin: 'https://pairing.example.com',
+      getEnabled: () => true,
+      getSnapshot: () => snapshot,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}'))
+        for (const ev of body.events ?? []) {
+          if (ev.type === 'heartbeat') sentHeartbeats.push(ev)
+        }
+        return new Response('{}', { status: 202 })
+      },
+      clock: fake.clock,
+      initialHeartbeatDelayMs: 500,
+      transitionDebounceMs: 5_000,
+    })
+
+    tc.start()
+    await fake.advanceBy(600)
+    assert.equal(sentHeartbeats.length, 1)
+
+    // Pre-midnight seed when flag already true -> mobileVisits=0, no new visit today
+    const yesterdayMs = Date.parse('2026-12-09T23:50:00Z')
+    tc.observeGatewayDevices([{ id: 'phone-1', lastSeen: yesterdayMs }])
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 1, 'yesterday seed with already-paired flag does not flush transition')
+
+    // Now mobileVisits transitions 0 -> 1
+    tc.observeGatewayDevices([{ id: 'phone-1', lastSeen: Date.parse('2026-12-10T10:05:00Z') }])
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 2, '0 -> 1 mobileVisits transition flushes same-day heartbeat')
+    assert.equal(sentHeartbeats[1].dailyCounters.mobileVisits, 1)
+
+    // 1 -> 2 mobileVisits does NOT fire another transition
+    tc.observeGatewayDevices([{ id: 'phone-1', lastSeen: Date.parse('2026-12-10T10:15:00Z') }])
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 2)
+    tc.stop()
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('A-P1-3 + A-P2-6 + A-P2-7: reload preserves role transition, daily cap, seed dedup & pairedServers transitions', async () => {
+  const { client, stateStore } = await loadTelemetry()
+  const { dir, stateFile } = makeTempState('zr-tele-reload-trans-')
+  try {
+    stateStore.markTelemetryPrompted(stateFile, true)
+    const fake = makeFakeClock(Date.parse('2026-12-10T08:00:00Z'))
+    const baseFlags = { ...sampleSnapshot().flags, hasMobilePaired: true, hasDesktopClientPaired: false }
+    let snapshot = sampleSnapshot({
+      role: 'host',
+      gatewayKind: 'none',
+      ingressMode: 'off',
+      flags: baseFlags,
+      buckets: { pairedServers: '0', sharedSessions: '0', peerDevices: '0' },
+    })
+    const sentHeartbeats = []
+    const makeClient = () => client.createTelemetryClient({
+      stateFile,
+      env: {},
+      officialOrigin: 'https://pairing.example.com',
+      getEnabled: () => true,
+      getSnapshot: () => snapshot,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}'))
+        for (const ev of body.events ?? []) {
+          if (ev.type === 'heartbeat') sentHeartbeats.push(ev)
+        }
+        return new Response('{}', { status: 202 })
+      },
+      clock: fake.clock,
+      initialHeartbeatDelayMs: 500,
+      transitionDebounceMs: 5_000,
+    })
+
+    // Boot #1: initial daily heartbeat + today mobile seed visit -> mobileVisits=1 flushed
+    const tc1 = makeClient()
+    tc1.start()
+    await fake.advanceBy(600)
+    assert.equal(sentHeartbeats.length, 1)
+    const todaySeenMs = Date.parse('2026-12-10T07:50:00Z')
+    tc1.observeGatewayDevices([{ id: 'phone-1', lastSeen: todaySeenMs }])
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 2)
+    assert.equal(sentHeartbeats[1].dailyCounters.mobileVisits, 1)
+    tc1.stop()
+
+    // Simulate reload with role changed to peer: must flush peer transition AND NOT double-count today's seed visit
+    snapshot = sampleSnapshot({ role: 'peer', gatewayKind: 'official', ingressMode: 'off', flags: baseFlags })
+    const tc2 = makeClient()
+    tc2.start()
+    tc2.observeGatewayDevices([{ id: 'phone-1', lastSeen: todaySeenMs }])
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 3, 'role change across plugin reload must flush transition heartbeat')
+    assert.equal(sentHeartbeats[2].role, 'peer')
+    assert.equal(sentHeartbeats[2].dailyCounters.mobileVisits, 1, 're-seeding same today visit across reload must not double-count')
+
+    // A-P2-7: client pairedServers bucket flip 0 -> 1 -> 0 triggers transitions
+    snapshot = sampleSnapshot({
+      role: 'client',
+      gatewayKind: 'none',
+      ingressMode: 'off',
+      flags: baseFlags,
+      buckets: { pairedServers: '1', sharedSessions: '0', peerDevices: '0' },
+    })
+    tc2.notifyStateChanged()
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 4, 'pairedServers 0 -> 1 triggers transition flush')
+    assert.equal(sentHeartbeats[3].buckets.pairedServers, '1')
+
+    // Burn remaining daily transitions up to cap=6, reload, and verify cap persists
+    snapshot = sampleSnapshot({ ...snapshot, buckets: { pairedServers: '2-3', sharedSessions: '0', peerDevices: '0' } })
+    tc2.notifyStateChanged()
+    await fake.advanceBy(5_500)
+    snapshot = sampleSnapshot({ ...snapshot, buckets: { pairedServers: '4+', sharedSessions: '0', peerDevices: '0' } })
+    tc2.notifyStateChanged()
+    await fake.advanceBy(5_500)
+    snapshot = sampleSnapshot({ ...snapshot, ingressMode: 'external' })
+    tc2.notifyStateChanged()
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 7, 'cap of 6 same-day transitions reached')
+    tc2.stop()
+
+    snapshot = sampleSnapshot({ ...snapshot, ingressMode: 'caddy' })
+    const tc3 = makeClient()
+    tc3.start()
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 7, 'daily transition cap persists across plugin reload')
+    tc3.stop()
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('B-P1-3: same-day restarts preserve persisted pairing flags until delayed device seed, avoiding false transition storm', async () => {
+  const { client, stateStore } = await loadTelemetry()
+  const { dir, stateFile } = makeTempState('zr-tele-restart-seed-')
+  try {
+    stateStore.markTelemetryPrompted(stateFile, true)
+    const fake = makeFakeClock(Date.parse('2026-12-10T08:00:00Z'))
+    // Mirror src/index.ts getSnapshot() which hardcodes pairing flags false before observeGatewayDevices.
+    let snapshot = sampleSnapshot({
+      role: 'host',
+      gatewayKind: 'none',
+      ingressMode: 'external',
+      flags: { ...sampleSnapshot().flags, hasMobilePaired: false, hasDesktopClientPaired: false },
+      buckets: { pairedServers: '0', sharedSessions: '0', peerDevices: '0' },
+    })
+    let devicesOnGateway = [{ id: 'phone-1', lastSeen: Date.parse('2026-12-10T07:50:00Z') }]
+    const sentHeartbeats = []
+    const makeClient = () => client.createTelemetryClient({
+      stateFile,
+      env: {},
+      officialOrigin: 'https://pairing.example.com',
+      getEnabled: () => true,
+      getSnapshot: () => snapshot,
+      refreshGatewayDevices: async () => devicesOnGateway,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}'))
+        for (const ev of body.events ?? []) {
+          if (ev.type === 'heartbeat') sentHeartbeats.push(ev)
+        }
+        return new Response('{}', { status: 202 })
+      },
+      clock: fake.clock,
+      initialHeartbeatDelayMs: 5_000,
+      transitionDebounceMs: 1_000,
+    })
+
+    // Boot #1: initial daily heartbeat discovers phone-1 and sets hasMobilePaired=true
+    const tc1 = makeClient()
+    tc1.start()
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 1)
+    assert.equal(sentHeartbeats[0].flags.hasMobilePaired, true)
+    tc1.stop()
+
+    // Restarts 1..3 on same UTC day: must emit 0 spurious true->false->true transitions even after deviceSeedTimer runs
+    for (let i = 0; i < 3; i += 1) {
+      const restarted = makeClient()
+      restarted.start()
+      await fake.advanceBy(10_000)
+      restarted.stop()
+      assert.equal(sentHeartbeats.length, 1, `same-day restart #${i + 1} must not emit spurious transition`)
+    }
+
+    // Restart #4 with role switch BEFORE deviceSeedTimer fires: persisted hasMobilePaired=true must be preserved
+    const tc4 = makeClient()
+    tc4.start()
+    snapshot = sampleSnapshot({
+      role: 'peer',
+      gatewayKind: 'official',
+      ingressMode: 'external',
+      flags: { ...sampleSnapshot().flags, hasMobilePaired: false, hasDesktopClientPaired: false },
+    })
+    tc4.notifyStateChanged()
+    await fake.advanceBy(1_500)
+    assert.equal(sentHeartbeats.length, 2, 'role change before device seed flushes once')
+    assert.equal(sentHeartbeats[1].role, 'peer')
+    assert.equal(sentHeartbeats[1].flags.hasMobilePaired, true, 'persisted pairing flag stays true until devicesSeeded')
+    await fake.advanceBy(5_000)
+    assert.equal(sentHeartbeats.length, 2, 'delayed phone-1 seed does not trigger duplicate flush')
+    tc4.stop()
+
+    // Restart #5 when all phones were unpaired offline: deviceSeedTimer observes [] and flushes false
+    devicesOnGateway = []
+    const tc5 = makeClient()
+    tc5.start()
+    await fake.advanceBy(7_000)
+    assert.equal(sentHeartbeats.length, 3, 'deviceSeedTimer discovers empty device list and flushes unpair')
+    assert.equal(sentHeartbeats[2].flags.hasMobilePaired, false)
+    tc5.stop()
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })

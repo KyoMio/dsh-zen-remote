@@ -9,6 +9,12 @@ import type { RemoteFetchBlockRule } from '../remote-fetch.ts';
 export declare const CLUE_API_PREFIX = "/sidebar/api/clues.";
 export declare const CLUE_API_EXACT = "/sidebar/api/clues";
 export declare const CLUE_SHARE_PREFIX = "/sidebar/clues/share/";
+export declare const SIDEBAR_WS_PATH_PREFIX = "/sidebar/ws/";
+/**
+ * Whether a same-origin WebSocket pathname targets `dsh-better-sidebar`'s
+ * background watch/sidechat upgrade routes (`/sidebar/ws/*`).
+ */
+export declare function isSidebarWsPath(pathname: string): boolean;
 /**
  * Whether one parsed pathname belongs to `dsh-better-sidebar`'s browser clue
  * surface (`/sidebar/api/clues.*`, `/sidebar/api/clues`, and

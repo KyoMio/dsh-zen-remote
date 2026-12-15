@@ -13,7 +13,7 @@
  * fullscreen dialogs, composer chrome, popover positioning, touch-target
  * sizing, double-tap-zoom suppression — now belongs entirely to the
  * @dsh-external/dsh-mobile-nav plugin. This file keeps only rules the PWA
- * shell itself needs: browser-behavior workarounds (iOS input zoom, text
+ * shell itself needs: browser-behavior guards (iOS input zoom, text
  * auto-resize) and the CSS side of this plugin's own touch gestures
  * (pinch-to-resize) implemented in touch-gestures.js.
  * None of the rules below duplicate dsh-mobile-nav, and the page does not
@@ -111,7 +111,7 @@ html:not([data-lan-device="desktop"]) [data-slot="conversation"] [data-phase] {
  * max() keeps the two goals from fighting — a hard 16px floor so iOS never
  * zooms, and everything above it still scaling with the pinch gesture.
  *
- * dsh-mobile-nav does not add this workaround, so it stays here. */
+ * dsh-mobile-nav does not add this guard, so it stays here. */
 @media (max-width: 1023px) {
   html:not([data-lan-device="desktop"]) input:not([type="file"]):not([type="checkbox"]):not([type="radio"]),
   html:not([data-lan-device="desktop"]) textarea,

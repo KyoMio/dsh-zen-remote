@@ -112,7 +112,7 @@ export interface WizardHandlerOptions {
    * that predates GW-9 — and both answer 501 like the placeholders. */
   verify?: {
     start: (input: { publicUrl: unknown; probeOnly?: boolean; allowUnprobed?: boolean }) => Promise<VerificationStartResult>
-    check: () => Promise<VerificationCheckResult>
+    check: (options?: { code?: string }) => Promise<VerificationCheckResult>
   }
 }
 
@@ -443,7 +443,8 @@ export function createWizardHandler(options: WizardHandlerOptions): WizardHandle
           return
         }
         if (method === 'GET') {
-          responseJson(res, 200, await verify.check())
+          const code = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('code') ?? undefined
+          responseJson(res, 200, await verify.check(code ? { code } : undefined))
           return
         }
         const body = await readJsonObject(req)

@@ -495,6 +495,7 @@ async function runPeerBranch(
   ctx: SetupCommandContext,
   ipc: CliIpcClient,
   onPathPicked: (path: TelemetrySetupPath) => Promise<void>,
+  commitPeerRole?: () => Promise<boolean>,
 ): Promise<SetupBranchOutcome> {
   const { t, args } = ctx
   const out = ctx.stdout
@@ -516,7 +517,7 @@ async function runPeerBranch(
     }
     return pickedPath ?? 'self_hosted_invite'
   }
-  const current = await fetchBody(() => ipc.request('GET', CLIENT_PEER_STATUS_ROUTE))
+  const current = commitPeerRole === undefined ? await fetchBody(() => ipc.request('GET', CLIENT_PEER_STATUS_ROUTE)) : null
   const alreadyIn = current?.configured === true
   const keepCurrent = alreadyIn && invite === undefined && !explicitOAuth && ctx.interactive && ctx.prompter !== undefined
     ? await ctx.prompter.confirm(t('setup.peerKeepQuestion'), true)
@@ -531,13 +532,17 @@ async function runPeerBranch(
     const pairArgv = ['peer', 'join', ...carryOptionArgs(options)]
     if (options.invite === undefined && invite !== undefined) pairArgv.push(invite)
     const joinCode = await runPeerJoinCommand(commandCtx(ctx, pairArgv, ipc), {
+      roleAlreadyConfirmed: commitPeerRole !== undefined,
+      commitPeerRole,
       onPathPicked: async (path) => {
         pickedPath = path
         await onPathPicked(path)
       },
     })
     if (joinCode !== 0) {
-      const failedStatus = await fetchBody(() => ipc.request('GET', CLIENT_PEER_STATUS_ROUTE))
+      const failedStatus = commitPeerRole === undefined
+        ? await fetchBody(() => ipc.request('GET', CLIENT_PEER_STATUS_ROUTE))
+        : null
       return { exitCode: joinCode, path: resolvePeerPath(failedStatus) }
     }
   }
@@ -626,7 +631,9 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
 
   const telemetryFlowId = randomBytes(8).toString('hex')
   let telemetryAvailable = false
+  let setupTelemetryStarted = false
   let rolePickedEmitted = false
+  let pendingRolePickedPath: TelemetrySetupPath | undefined
   const emitCliStep = async (
     stage: 'role_picked' | 'setup_completed',
     outcome: 'ok' | 'fail',
@@ -645,11 +652,14 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
     } catch {}
   }
   const emitRolePicked = async (stepPath: TelemetrySetupPath): Promise<void> => {
-    if (rolePickedEmitted) return
+    pendingRolePickedPath = stepPath
+    if (!telemetryAvailable || rolePickedEmitted) return
     rolePickedEmitted = true
     await emitCliStep('role_picked', 'ok', stepPath)
   }
   const startSetupTelemetry = async (): Promise<boolean> => {
+    if (setupTelemetryStarted) return true
+    setupTelemetryStarted = true
     if (telemetry === 'off') return true
     if (telemetry === 'on') {
       const ack = await requestTelemetryAck(ipc, true)
@@ -661,6 +671,9 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
     }
     const counter = await fetchBody(() => ipc.request('POST', CLIENT_TELEMETRY_STEP_ROUTE, { kind: 'counter', counter: 'cliSetupRuns' }))
     telemetryAvailable = counter?.ok === true
+    if (pendingRolePickedPath !== undefined) {
+      await emitRolePicked(pendingRolePickedPath)
+    }
     return true
   }
 
@@ -685,25 +698,28 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
   }
 
   if (target === 'peer') {
-    if (up.ping.role !== 'peer') {
-      // The PG-10 iron rule: switching to peer NEVER stops the managed
-      // Caddy / cloudflared children — `servesRole('peer')` is true, so the
-      // phone / browser gateway channel survives the switch.
+    if (up.ping.role === 'peer') {
+      if (!(await startSetupTelemetry())) return 1
+      const peerOutcome = await runPeerBranch(ctx, ipc, emitRolePicked)
+      await emitCliStep('setup_completed', peerOutcome.exitCode === 0 ? 'ok' : 'fail', peerOutcome.path)
+      return peerOutcome.exitCode
+    }
+    // Defer persisting role: 'peer' until mode choice, invite parsing,
+    // official-host guard, and OAuth option checks have all passed.
+    const commitSetupPeerRole = async (): Promise<boolean> => {
       ctx.stdout.write(`${t('setup.switchingToPeer')}\n`)
-      if (!(await writeConfigOrReport(commandCtx(ctx, ['status'], ipc), { role: 'peer' }))) return 1
+      if (!(await writeConfigOrReport(commandCtx(ctx, ['status'], ipc), { role: 'peer' }))) return false
       const peerReady = async (ping: CliPingResponse): Promise<boolean> => {
         if (ping.role !== 'peer') return false
-        // Past the reload window: the peer surface must answer before the
-        // wizard moves on.
         return (await fetchBody(() => ipc.request('GET', CLIENT_PEER_STATUS_ROUTE))) !== null
       }
       if (!(await pollUntil(peerReady))) {
         ctx.stdout.write(`${t('setup.roleSwitchTimeout', { seconds: waitSeconds })}\n`)
-        return 1
+        return false
       }
+      return await startSetupTelemetry()
     }
-    if (!(await startSetupTelemetry())) return 1
-    const peerOutcome = await runPeerBranch(ctx, ipc, emitRolePicked)
+    const peerOutcome = await runPeerBranch(ctx, ipc, emitRolePicked, commitSetupPeerRole)
     await emitCliStep('setup_completed', peerOutcome.exitCode === 0 ? 'ok' : 'fail', peerOutcome.path)
     return peerOutcome.exitCode
   }

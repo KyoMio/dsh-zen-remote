@@ -949,3 +949,77 @@ test('setup 语言选择：交互式不传 --lang 时先问语言并即时切换
     cleanup(home)
   }
 })
+
+test('B-P1-1: setup --role peer --invite <official> 在拦截或拒绝切 OAuth 前不写入 role=peer', { timeout: 20000 }, async () => {
+  const mods = await loadModules()
+  const { OFFICIAL_PAIRING_ORIGIN } = await import(pathToFileURL(path.join(ROOT, 'lib', 'official-pairing-origin.js')).href)
+  assert.ok(OFFICIAL_PAIRING_ORIGIN !== '', 'expected non-empty official pairing origin in default test env')
+  const apexHost = new URL(OFFICIAL_PAIRING_ORIGIN).hostname.replace(/^console\./i, '')
+  const officialInvite = `zr-net://relay.${apexHost}/0123456789abcdef#secret`
+
+  const home = makeHome('official-role-guard')
+  let handle
+  try {
+    const started = await startIpcServer(home, {
+      role: 'host',
+      wizard: WIZARD_STOPS,
+      admin: ADMIN_OK,
+    })
+    handle = started.handle
+    const { writes } = started.canned
+
+    // 1. Headless `--yes` must fail before calling writeConfig({ role: 'peer' })
+    const yesOut = captureStdout()
+    const yesCode = await mods.runCli(['setup', '--role', 'peer', '--invite', officialInvite, '--yes', '--lang', 'en'], runOpts({
+      home,
+      stdout: yesOut,
+      interactive: false,
+      pollIntervalMs: 15,
+    }))
+    assert.equal(yesCode, 1)
+    assert.match(yesOut.text(), /--oauth/u)
+    assert.equal(writes.length, 0, 'headless setup with official invite must not persist role=peer')
+
+    // 2. Interactive decline switching to OAuth must also leave role=host untouched
+    const declinePrompter = fakePrompter({ confirms: [false] })
+    const declineOut = captureStdout()
+    const declineCode = await mods.runCli(['setup', '--role', 'peer', '--invite', officialInvite, '--lang', 'en'], runOpts({
+      home,
+      stdout: declineOut,
+      prompter: declinePrompter,
+      isTty: true,
+      pollIntervalMs: 15,
+    }))
+    assert.equal(declineCode, 1)
+    assert.equal(writes.length, 0, 'declining OAuth switch in setup must not persist role=peer')
+
+    // 3. Passing both --oauth and --invite fails validation before persisting role=peer
+    const conflictOut = captureStdout()
+    const conflictCode = await mods.runCli(
+      ['setup', '--role', 'peer', '--oauth', '--invite', officialInvite, '--yes', '--lang', 'en'],
+      runOpts({ home, stdout: conflictOut, interactive: false, pollIntervalMs: 15 }),
+    )
+    assert.equal(conflictCode, 1)
+    assert.equal(writes.length, 0, '--oauth + --invite conflict in setup must not persist role=peer')
+
+    // 4. Interactive setup --role peer (no --invite): choosing self-hosted [1], pasting official invite, and declining OAuth switch must not persist role=peer
+    const interactiveBlockPrompter = fakePrompter({
+      selects: [1],
+      inputs: [officialInvite],
+      confirms: [false],
+    })
+    const interactiveBlockOut = captureStdout()
+    const interactiveBlockCode = await mods.runCli(['setup', '--role', 'peer', '--lang', 'en'], runOpts({
+      home,
+      stdout: interactiveBlockOut,
+      prompter: interactiveBlockPrompter,
+      isTty: true,
+      pollIntervalMs: 15,
+    }))
+    assert.equal(interactiveBlockCode, 1)
+    assert.equal(writes.length, 0, 'interactive self-hosted official invite block in setup must not persist role=peer')
+  } finally {
+    if (handle !== undefined) await handle.close()
+    cleanup(home)
+  }
+})

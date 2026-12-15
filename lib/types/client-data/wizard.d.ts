@@ -299,4 +299,15 @@ export declare function caddySnippetText(input: SnippetInput): string | null;
 export declare function luckyStepTexts(input: SnippetInput): string[] | null;
 export declare const SNIPPET_KINDS: readonly ["nginx", "caddy", "lucky"];
 export type SnippetKind = (typeof SNIPPET_KINDS)[number];
+export interface ActiveVerifyPairing {
+    publicUrl: string;
+    pairingCode: string;
+    expiresAt: number;
+}
+/** Normalize http(s) origin-only URLs identically to backend normalizeServerUrl (stripping trailing slashes and default ports). */
+export declare function normalizeVerifyUrl(raw: string): string;
+/** Return true when `pairing` carries a non-empty code matching `resolvedUrl` after URL normalization. */
+export declare function isVerifyPairingForUrl(pairing: ActiveVerifyPairing | null | undefined, resolvedUrl: string): pairing is ActiveVerifyPairing;
+/** Resolve active pairing metadata only when unexpired and matching the normalized verified URL. */
+export declare function resolveActiveVerifyPairing(pairing: ActiveVerifyPairing | null | undefined, resolvedUrl: string, nowMs: number): ActiveVerifyPairing | null;
 //# sourceMappingURL=wizard.d.ts.map

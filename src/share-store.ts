@@ -2,6 +2,7 @@ import { readFileSync, renameSync } from 'node:fs'
 import { basename } from 'node:path'
 import { isVirtual } from './virtual-id.js'
 import { ensureSharesMigrated, readStateFile, STATE_FILE_NAME, writeStateFile } from './state-store.js'
+import { isPlainObject } from './plain-object.js'
 
 /** One row of the table, as `list()` reports it. */
 export interface ShareEntry {
@@ -88,10 +89,6 @@ interface Row extends PersistedRow {
 
 function isValidId(id: unknown): id is string {
   return typeof id === 'string' && id.length > 0 && id.length <= MAX_ID_LENGTH
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function isFiniteNumber(value: unknown): value is number {

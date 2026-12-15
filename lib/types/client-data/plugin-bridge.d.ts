@@ -2,7 +2,7 @@
  * The plugin bridge's settings-page pure pieces (PB-5): the status → copy
  * mapping the 子客户端诊断区 renders, and the consent-toggle arithmetic the
  * 主服务端插件桥 section stages. Pure by the settings-form discipline — no
- * fetch, no clock, no context — so scripts/check-plugin-bridge-ui.mjs pins
+ * fetch, no clock, no context — so test/settings-form.test.mjs pins
  * every copy and every toggle shape.
  *
  * Deliberately import-free: this file rides the BROWSER bundle, and the
@@ -26,7 +26,10 @@ export interface PluginBridgeStatusView {
     stateKey: PluginBridgeStateKey;
     serverVersion: string | undefined;
 }
-export type PluginBridgeStateKey = 'settings.bridge.stateBridged' | 'settings.bridge.stateNotOnServer' | 'settings.bridge.stateVersionMismatch' | 'settings.bridge.stateDeclarationMismatch' | 'settings.bridge.stateConsentOff' | 'settings.bridge.stateOffline' | 'settings.bridge.stateServerTooOld';
+export type PluginBridgeStateKey = 'settings.bridge.stateBridged' | 'settings.bridge.stateNotOnServer' | 'settings.bridge.stateVersionMismatch' | 'settings.bridge.stateDeclarationMismatch' | 'settings.bridge.stateUnlistedVersion' | 'settings.bridge.stateConsentOff' | 'settings.bridge.stateOffline' | 'settings.bridge.stateServerTooOld';
+export type PluginBridgeHintKey = 'settings.bridge.hintNotOnServer' | 'settings.bridge.hintVersionMismatch' | 'settings.bridge.hintDeclarationMismatch' | 'settings.bridge.hintUnlistedVersion' | 'settings.bridge.hintConsentOff' | 'settings.bridge.hintOffline' | 'settings.bridge.hintServerTooOld';
+/** Return the actionable recovery guidance key for an unbridged plugin bridge state. */
+export declare function pluginBridgeHintKey(stateKey: PluginBridgeStateKey): PluginBridgeHintKey | undefined;
 /** Tolerant read of one `pluginBridge` wire array into the render rows,
  * input order kept (the route already sorts by plugin name). A malformed
  * entry is skipped, never thrown into the settings page. */

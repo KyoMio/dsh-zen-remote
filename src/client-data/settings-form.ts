@@ -40,6 +40,7 @@ export interface GatewayHostedStatus {
   activeConns?: number
   certLoaded?: boolean
   ready?: boolean
+  networkId?: string | null
   routeId?: string | null
   fqdn?: string | null
   publicUrl?: string | null
@@ -66,6 +67,7 @@ export interface AdminStatusBody {
     values?: Record<string, unknown>
     sources?: Record<string, string>
   }
+  ingressMode?: unknown
   viaGateway?: boolean
   peerOverview?: {
     gatewayState: string
@@ -420,6 +422,7 @@ export interface PeerStatusView {
   sync: PeerSyncReadinessView | undefined
   revokedNotice?: PeerRevokedNoticeView | undefined
   versionSync?: PeerVersionSyncView | undefined
+  joinedOfficialViaInvite?: boolean | undefined
 }
 
 export interface PeerVersionSyncView {
@@ -646,6 +649,7 @@ export function derivePeerStatusView(body: unknown): PeerStatusView {
     sync,
     ...(revokedNotice !== undefined ? { revokedNotice } : {}),
     ...(versionSync !== undefined ? { versionSync } : {}),
+    ...(safe.joinedOfficialViaInvite === true ? { joinedOfficialViaInvite: true } : {}),
   }
 }
 
@@ -1733,6 +1737,40 @@ function safeExternalHttpUrl(raw: string | null | undefined): string | null {
     return parsed.origin + parsed.pathname.replace(/\/+$/, '')
   } catch {
     return null
+  }
+}
+
+export interface HostedSuccessTicket {
+  loginUrl: string
+  qrDataUrl: string | null
+  expiresAt: number
+  networkId?: string | null | undefined
+  routeId?: string | null | undefined
+}
+
+export function ticketMatchesReadyUrl(
+  ticket: HostedSuccessTicket | null | undefined,
+  readyUrl: string | null,
+  expectedNetworkId?: string | null,
+  expectedRouteId?: string | null,
+): boolean {
+  if (ticket === null || ticket === undefined || readyUrl === null) return false
+  if (expectedNetworkId !== undefined && ticket.networkId !== undefined && ticket.networkId !== null) {
+    if (ticket.networkId !== expectedNetworkId) return false
+  }
+  if (
+    expectedRouteId !== undefined
+    && expectedRouteId !== null
+    && ticket.routeId !== undefined
+    && ticket.routeId !== null
+    && ticket.routeId !== expectedRouteId
+  ) {
+    return false
+  }
+  try {
+    return new URL(ticket.loginUrl).origin.toLowerCase() === new URL(readyUrl).origin.toLowerCase()
+  } catch {
+    return ticket.loginUrl.startsWith(readyUrl)
   }
 }
 

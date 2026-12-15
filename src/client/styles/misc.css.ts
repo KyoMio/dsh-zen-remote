@@ -1,6 +1,6 @@
 import { CONVERSATION_HEADER } from '../compat/conversation-header.ts'
 
-// misc — split from src/client/mobile.css.ts (2026-08-16), order preserved.
+// misc — split from the former mobile stylesheet (2026-08-16), order preserved.
 // Do not reorder: styles/index.ts concatenates in this exact order.
 
 export const MISC_CSS = `  /* ---------- hero spacing on mobile ---------- */
@@ -205,7 +205,7 @@ export const MISC_CSS = `  /* ---------- hero spacing on mobile ---------- */
    box-sizing is load-bearing (the S2.1 lesson, see the frame rule in
    layout.css): the official frame is height:100% content-box, and padding
    without border-box would grow it past the viewport instead of reserving
-   the strip. Pinned by scripts/check-tablet-safe-area.mjs. */
+   the strip. Pinned by test/mobile-css-contracts.test.mjs. */
 @media (min-width: 1024px) and (display-mode: standalone) {
   :has(> [data-shell-overlay]) {
     box-sizing: border-box !important;

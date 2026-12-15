@@ -27,6 +27,7 @@ import { isVirtual, fromVirtual } from './virtual-id.js'
 import { MAX_UPLOAD_BYTES } from './upload-limits.js'
 import type { BridgeLocator, NormalizedBridgeRoute, NormalizedDeclaration } from './plugin-bridge.js'
 import { BRIDGE_METHODS, DEFAULT_ROUTE_BODY_BYTES } from './plugin-bridge.js'
+import { isPlainObject as isRecord } from './plain-object.js'
 
 export { fromVirtual }
 
@@ -199,10 +200,6 @@ const MAX_ROUTES = 64
  * maxBody allows — both read the one constant since PB-20; raw media
  * uploads are exactly what an adapter exists to carry. */
 export const MAX_ADAPTER_BODY_BYTES = MAX_UPLOAD_BYTES
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 function fail(field: string, detail: string): never {
   throw new Error(`invalid adapter, ${field}: ${detail}`)

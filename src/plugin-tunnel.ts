@@ -8,6 +8,7 @@ import { adapterPathMatches, adapterTailShapeViolation, locateAdapterIds, type N
 import { routeLocatorOf, routeMaxBodyOf, routeMethodsOf, routePrefixOf, routeUpgradesOf } from './plugin-bridge.js'
 import type { BridgeRegistry, NormalizedBridgeRoute, NormalizedDeclaration } from './plugin-bridge.js'
 import type { PluginLoopback } from './plugin-loopback.js'
+import { isPlainObject as isRecord } from './plain-object.js'
 
 /** The shared validation verdict for the two plugin routes (PB-3, reused by
  * the tunnel open in PB-10): the whole chain from the coordinate headers to
@@ -236,10 +237,6 @@ function frameShareVerdict(route: NormalizedBridgeRoute, frame: Rfc6455Frame, is
 }
 
 const TUNNEL_CLIENT_HEADERS = ['sec-websocket-key', 'sec-websocket-version', 'sec-websocket-protocol', 'sec-websocket-extensions'] as const
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 function cleanHeaderValue(value: unknown): string | undefined {
   if (typeof value !== 'string' || value === '' || /[\r\n]/.test(value)) return undefined

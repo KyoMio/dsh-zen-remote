@@ -1,0 +1,669 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import test from 'node:test'
+
+import { isOfficialGatewayHost as managerIsOfficialGatewayHost } from '../lib/hosted-pwa/manager.js'
+import { isOfficialGatewayHost as inviteIsOfficialGatewayHost } from '../src/peer/invite.ts'
+import {
+  DESKTOP_ONBOARDING_DISMISS_STORAGE_KEY,
+  DESKTOP_ONBOARDING_SNOOZE_SESSION_KEY,
+  OFFICIAL_MIGRATION_SNOOZE_SESSION_KEY,
+  OPEN_WIZARD_EVENT,
+  consumePendingOpenWizardFocus,
+  deriveDesktopOnboardingState,
+} from '../src/client-data/desktop-onboarding.ts'
+import { en, zh } from '../src/client/locales.ts'
+
+test('isOfficialGatewayHost matches console/app/gateway apex and relay hosts across URI schemes and rejects non-official domains', () => {
+  const consoleOrigin = 'https://console.example.com'
+  for (const fn of [managerIsOfficialGatewayHost, inviteIsOfficialGatewayHost]) {
+    assert.equal(fn('console.example.com', consoleOrigin), true)
+    assert.equal(fn('CONSOLE.EXAMPLE.COM.', consoleOrigin), true)
+    assert.equal(fn('example.com', consoleOrigin), true)
+    assert.equal(fn('relay.example.com', consoleOrigin), true)
+    assert.equal(fn('https://console.example.com:443/signin', consoleOrigin), true)
+    assert.equal(fn('http://relay.example.com:8080/health', consoleOrigin), true)
+    assert.equal(fn('console.example.com:19393', consoleOrigin), true)
+    assert.equal(fn('zr-net://console.example.com/0123456789abcdef#secretkey', consoleOrigin), true)
+    assert.equal(fn('zr-nets://relay.example.com/0123456789abcdef', consoleOrigin), true)
+    assert.equal(fn('zr-net+insecure://example.com:19393/0123456789abcdef', consoleOrigin), true)
+    assert.equal(fn('zr-net://relay.example.com', consoleOrigin), true)
+
+    assert.equal(fn('sub.example.com', consoleOrigin), false)
+    assert.equal(fn('evil-console.example.com', consoleOrigin), false)
+    assert.equal(fn('console.example.com.evil.org', consoleOrigin), false)
+    assert.equal(fn('192.168.1.10:19393', consoleOrigin), false)
+    assert.equal(fn('gw.selfhosted.org', consoleOrigin), false)
+    assert.equal(fn('ftp://console.example.com', consoleOrigin), false)
+    assert.equal(fn('', consoleOrigin), false)
+    assert.equal(fn(null, consoleOrigin), false)
+    assert.equal(fn(undefined, consoleOrigin), false)
+    assert.equal(fn('console.example.com', ''), false)
+    assert.equal(fn('console.example.com', null), false)
+
+    assert.equal(fn('example.org', 'https://app.example.org'), true)
+    assert.equal(fn('relay.example.org', 'https://app.example.org'), true)
+    assert.equal(fn('example.net', 'https://gateway.example.net'), true)
+    assert.equal(fn('relay.example.net', 'https://gateway.example.net'), true)
+    assert.equal(fn('pairing.example.com', 'https://pairing.example.com'), true)
+    assert.equal(fn('relay.example.com', 'https://pairing.example.com'), false)
+    assert.equal(fn('example.com', 'https://pairing.example.com'), false)
+  }
+})
+
+test('deriveDesktopOnboardingState handles first-run, dismiss/snooze, and non-disruptive official invite migration', () => {
+  const base = {
+    viaGateway: false,
+    isDesktopViewport: true,
+    loaded: true,
+    role: 'host',
+    ingressMode: 'off',
+    authorizedDevicesCount: 0,
+    clientPaired: false,
+    peerView: undefined,
+    firstRunDismissed: false,
+    firstRunSnoozed: false,
+    migrationSnoozed: false,
+  }
+
+  assert.deepEqual(deriveDesktopOnboardingState(base), { kind: 'first_run_unconfigured' })
+  assert.deepEqual(deriveDesktopOnboardingState({ ...base, viaGateway: true }), { kind: 'hidden' })
+  assert.deepEqual(deriveDesktopOnboardingState({ ...base, isDesktopViewport: false }), { kind: 'hidden' })
+  assert.deepEqual(deriveDesktopOnboardingState({ ...base, loaded: false }), { kind: 'hidden' })
+  assert.deepEqual(deriveDesktopOnboardingState({ ...base, authorizedDevicesCount: 1 }), { kind: 'hidden' })
+  assert.deepEqual(deriveDesktopOnboardingState({ ...base, ingressMode: 'caddy' }), { kind: 'hidden' })
+  assert.deepEqual(deriveDesktopOnboardingState({ ...base, clientPaired: true }), { kind: 'hidden' })
+  assert.deepEqual(deriveDesktopOnboardingState({ ...base, role: 'client' }), { kind: 'hidden' })
+  assert.deepEqual(deriveDesktopOnboardingState({ ...base, firstRunDismissed: true }), { kind: 'hidden' })
+  assert.deepEqual(deriveDesktopOnboardingState({ ...base, firstRunSnoozed: true }), { kind: 'hidden' })
+
+  assert.deepEqual(
+    deriveDesktopOnboardingState({
+      ...base,
+      role: 'peer',
+      firstRunDismissed: true,
+      firstRunSnoozed: true,
+      peerView: {
+        configured: true,
+        gatewayOrigin: 'https://relay.example.com',
+        joinedOfficialViaInvite: true,
+      },
+    }),
+    { kind: 'official_invite_migration', gatewayHost: 'relay.example.com' },
+  )
+
+  assert.deepEqual(
+    deriveDesktopOnboardingState({
+      ...base,
+      role: 'peer',
+      migrationSnoozed: true,
+      peerView: {
+        configured: true,
+        gatewayOrigin: 'https://relay.example.com',
+        joinedOfficialViaInvite: true,
+      },
+    }),
+    { kind: 'hidden' },
+  )
+
+  assert.deepEqual(
+    deriveDesktopOnboardingState({
+      ...base,
+      role: 'peer',
+      peerView: {
+        configured: true,
+        gatewayOrigin: 'https://console.example.com',
+        joinedOfficialViaInvite: false,
+      },
+    }),
+    { kind: 'hidden' },
+  )
+})
+
+function mountPillHarness(opts) {
+  const states = {}
+  const refs = {}
+  const effects = []
+  const cleanups = []
+  const memos = []
+  const callbacks = []
+  let hookIdx = 0
+  let dirty = false
+  const depsChanged = (prev, next) => {
+    if (prev === undefined || next === undefined) return true
+    if (prev.length !== next.length) return true
+    return next.some((v, i) => !Object.is(v, prev[i]))
+  }
+
+  const savedWindow = globalThis.window
+  const savedDocument = globalThis.document
+  const savedFetch = globalThis.fetch
+  const savedCustomEvent = globalThis.CustomEvent
+
+  const dispatched = []
+  const localMap = opts.localStorageMap ?? new Map()
+  const sessionMap = opts.sessionStorageMap ?? new Map()
+  const storageOf = (m) => ({
+    getItem: (k) => m.get(k) ?? null,
+    setItem: (k, v) => { m.set(k, v) },
+  })
+
+  globalThis.fetch = opts.fetchFn
+  globalThis.CustomEvent = class FakeCustomEvent {
+    constructor(type, init) {
+      this.type = type
+      this.detail = init?.detail
+    }
+  }
+
+  globalThis.document = opts.documentMock ?? {
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }
+
+  globalThis.window = {
+    location: opts.viaGateway ? { origin: 'https://pwa.example.com', href: 'https://pwa.example.com/', search: '' } : { origin: 'http://127.0.0.1:3080', href: 'http://127.0.0.1:3080/', search: '' },
+    innerWidth: opts.isDesktop === false ? 375 : 1440,
+    innerHeight: 900,
+    matchMedia: () => ({
+      matches: opts.isDesktop !== false,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }),
+    localStorage: storageOf(localMap),
+    sessionStorage: storageOf(sessionMap),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    dispatchEvent: (ev) => {
+      dispatched.push(ev)
+      return true
+    },
+  }
+
+  const stubs = {
+    react: {
+      useState(init) {
+        const i = hookIdx++
+        if (!(i in states)) states[i] = typeof init === 'function' ? init() : init
+        const setState = (next) => {
+          const val = typeof next === 'function' ? next(states[i]) : next
+          if (!Object.is(val, states[i])) {
+            states[i] = val
+            dirty = true
+          }
+        }
+        return [states[i], setState]
+      },
+      useRef(init) {
+        const i = hookIdx++
+        if (!(i in refs)) refs[i] = { current: init }
+        return refs[i]
+      },
+      useCallback(fn, deps) {
+        const i = hookIdx++
+        const prev = callbacks[i]
+        if (prev === undefined || depsChanged(prev.deps, deps)) callbacks[i] = { fn, deps }
+        return callbacks[i]?.fn
+      },
+      useMemo(fn, deps) {
+        const i = hookIdx++
+        const prev = memos[i]
+        if (prev === undefined || depsChanged(prev.deps, deps)) memos[i] = { value: fn(), deps }
+        return memos[i]?.value
+      },
+      useEffect(fn, deps) {
+        const i = hookIdx++
+        const prev = effects[i]
+        const shouldRun = prev === undefined || depsChanged(prev.deps, deps)
+        effects[i] = { fn, deps, shouldRun }
+      },
+    },
+    'react/jsx-runtime': {
+      jsx: (type, props) => ({ type, props }),
+      jsxs: (type, props) => ({ type, props }),
+      Fragment: Symbol('Fragment'),
+    },
+  }
+
+  const bundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const patched = bundle.replace(
+    '__modules["client/index.js"](__localRequire, module, module.exports);',
+    'return __localRequire("./client/DesktopOnboardingPill.js");',
+  )
+  let mod = { DesktopOnboardingPill: () => null }
+  globalThis.window.__ModuleLoader__ = {
+    load(reg) {
+      mod = reg.factory((id) => stubs[id] ?? {})
+    },
+  }
+  new Function('window', patched)(globalThis.window)
+
+  const translator = (key, params) => {
+    let text = en[key] ?? String(key)
+    if (params) {
+      for (const [k, v] of Object.entries(params)) text = text.replace(`{${k}}`, v)
+    }
+    return text
+  }
+
+  let tree = null
+  const renderCycle = () => {
+    hookIdx = 0
+    dirty = false
+    tree = mod.DesktopOnboardingPill({ t: translator, openPluginsPanel: opts.openPluginsPanel })
+    for (let i = 0; i < effects.length; i++) {
+      const eff = effects[i]
+      if (eff?.shouldRun) {
+        eff.shouldRun = false
+        const prevCleanup = cleanups[i]
+        if (typeof prevCleanup === 'function') prevCleanup()
+        cleanups[i] = eff.fn()
+      }
+    }
+  }
+  const settle = async () => {
+    for (let tick = 0; tick < 12; tick++) {
+      renderCycle()
+      await new Promise((r) => setTimeout(r, 10))
+      if (!dirty) break
+    }
+    renderCycle()
+  }
+
+  const collect = (node, pred, out = []) => {
+    if (!node || typeof node !== 'object') return out
+    if (Array.isArray(node)) {
+      for (const c of node) collect(c, pred, out)
+      return out
+    }
+    if (pred(node)) out.push(node)
+    if (node.props?.children !== undefined) collect(node.props.children, pred, out)
+    return out
+  }
+
+  const textOf = (node) => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    if (node && typeof node === 'object') {
+      if (node.props?.children !== undefined) return textOf(node.props.children)
+    }
+    return ''
+  }
+
+  const dispose = () => {
+    for (const c of cleanups) {
+      if (typeof c === 'function') c()
+    }
+    globalThis.window = savedWindow
+    globalThis.document = savedDocument
+    globalThis.fetch = savedFetch
+    globalThis.CustomEvent = savedCustomEvent
+  }
+
+  return {
+    getTree: () => tree,
+    settle,
+    collect,
+    textOf,
+    dispatched,
+    localMap,
+    sessionMap,
+    dispose,
+  }
+}
+
+test('DesktopOnboardingPill renders zero DOM on narrow viewports or configured state, and drives setup/migration popovers', async () => {
+  consumePendingOpenWizardFocus()
+
+  const narrowHarness = mountPillHarness({
+    isDesktop: false,
+    fetchFn: async () => new Response(JSON.stringify({ ok: true, config: { values: { role: 'host', ingressMode: 'off' } }, gateway: { devices: [] } }), { status: 200 }),
+    openPluginsPanel: () => {},
+  })
+  try {
+    await narrowHarness.settle()
+    assert.equal(narrowHarness.getTree(), null)
+  } finally {
+    narrowHarness.dispose()
+  }
+
+  let openedPanels = 0
+  const localMap = new Map()
+  const sessionMap = new Map()
+  const firstRunHarness = mountPillHarness({
+    isDesktop: true,
+    localStorageMap: localMap,
+    sessionStorageMap: sessionMap,
+    fetchFn: async (url) => {
+      const u = String(url)
+      if (u.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({ ok: true, config: { values: { role: 'host', ingressMode: 'off' } }, gateway: { devices: [] } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ state: 'unpaired', servers: [] }), { status: 200 })
+    },
+    openPluginsPanel: () => { openedPanels += 1 },
+  })
+  try {
+    await firstRunHarness.settle()
+    const pills = firstRunHarness.collect(firstRunHarness.getTree(), (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))
+    assert.equal(pills.length, 1)
+    assert.equal(firstRunHarness.textOf(pills[0]), en['onboarding.pill.setup'])
+
+    pills[0].props.onClick()
+    await firstRunHarness.settle()
+
+    const dialogs = firstRunHarness.collect(firstRunHarness.getTree(), (n) => n.props?.role === 'dialog')
+    assert.equal(dialogs.length, 1)
+    const dialogText = firstRunHarness.textOf(dialogs[0])
+    assert.match(dialogText, /Set up in one minute and scan with your phone to connect\./)
+    for (const dict of [zh, en]) {
+      assert.equal(dict['onboarding.popover.setupBody'].includes('{host}'), false)
+      assert.equal(dict['onboarding.popover.migrationBody'].includes('{host}'), false)
+    }
+    const buttons = firstRunHarness.collect(dialogs[0], (n) => n.type === 'button')
+    const goSetupBtn = buttons.find((b) => firstRunHarness.textOf(b) === en['onboarding.popover.setupAction'])
+    const laterBtn = buttons.find((b) => firstRunHarness.textOf(b) === en['onboarding.popover.later'])
+    const dismissBtn = buttons.find((b) => firstRunHarness.textOf(b) === en['onboarding.popover.dismiss'])
+    assert.ok(goSetupBtn && laterBtn && dismissBtn)
+
+    goSetupBtn.props.onClick()
+    await firstRunHarness.settle()
+    assert.equal(openedPanels, 1)
+    assert.ok(firstRunHarness.dispatched.some((e) => e.type === OPEN_WIZARD_EVENT))
+
+    pills[0].props.onClick()
+    await firstRunHarness.settle()
+    const dismissBtn2 = firstRunHarness.collect(firstRunHarness.getTree(), (n) => n.type === 'button' && firstRunHarness.textOf(n) === en['onboarding.popover.dismiss'])[0]
+    dismissBtn2.props.onClick()
+    await firstRunHarness.settle()
+    assert.equal(localMap.get(DESKTOP_ONBOARDING_DISMISS_STORAGE_KEY), '1')
+    assert.equal(firstRunHarness.getTree(), null)
+  } finally {
+    firstRunHarness.dispose()
+  }
+
+  localMap.set(DESKTOP_ONBOARDING_DISMISS_STORAGE_KEY, '1')
+  sessionMap.set(DESKTOP_ONBOARDING_SNOOZE_SESSION_KEY, '1')
+  let migrationPanelOpens = 0
+  const migHarness = mountPillHarness({
+    isDesktop: true,
+    localStorageMap: localMap,
+    sessionStorageMap: sessionMap,
+    fetchFn: async (url) => {
+      const u = String(url)
+      if (u.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({ ok: true, config: { values: { role: 'peer', ingressMode: 'off' } }, gateway: { devices: [] } }), { status: 200 })
+      }
+      if (u.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          nodeId: 'aa11bb22',
+          gatewayState: 'authorized',
+          networkId: '0123456789abcdef',
+          gatewayOrigin: 'https://relay.example.com',
+          joinedOfficialViaInvite: true,
+          peers: [],
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ state: 'unpaired', servers: [] }), { status: 200 })
+    },
+    openPluginsPanel: () => { migrationPanelOpens += 1 },
+  })
+  try {
+    await migHarness.settle()
+    const pill = migHarness.collect(migHarness.getTree(), (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    assert.ok(pill, 'official_invite_migration pill remains visible even when first_run is dismissed/snoozed')
+    assert.equal(migHarness.textOf(pill), en['onboarding.pill.migration'])
+
+    pill.props.onClick()
+    await migHarness.settle()
+    const migDialogs = migHarness.collect(migHarness.getTree(), (n) => n.props?.role === 'dialog')
+    assert.equal(migDialogs.length, 1)
+    assert.match(migHarness.textOf(migDialogs[0]), /You are not signed in yet, so some plugin features are unavailable\. Switch as soon as possible\./)
+    const migAction = migHarness.collect(migHarness.getTree(), (n) => n.type === 'button' && migHarness.textOf(n) === en['onboarding.popover.migrationAction'])[0]
+    assert.ok(migAction)
+    migAction.props.onClick()
+    await migHarness.settle()
+    assert.equal(migrationPanelOpens, 1)
+    assert.ok(migHarness.dispatched.some((e) => e.type === OPEN_WIZARD_EVENT && e.detail?.focus === 'official_oauth'))
+
+    pill.props.onClick()
+    await migHarness.settle()
+    const migLater = migHarness.collect(migHarness.getTree(), (n) => n.type === 'button' && migHarness.textOf(n) === en['onboarding.popover.migrationLater'])[0]
+    migLater.props.onClick()
+    await migHarness.settle()
+    assert.equal(sessionMap.get(OFFICIAL_MIGRATION_SNOOZE_SESSION_KEY), '1')
+    assert.equal(migHarness.getTree(), null)
+  } finally {
+    migHarness.dispose()
+  }
+
+  let slotDecoyClicked = 0
+  let switchClicked = 0
+  let cardClicked = 0
+  let listMountedAt = 0
+  const pillSource = readFileSync(new URL('../src/client/DesktopOnboardingPill.tsx', import.meta.url), 'utf8')
+  assert.ok(!pillSource.includes('[data-plugin="dsh-zen-remote"]'), 'must not select generic [data-plugin="dsh-zen-remote"] slot wrappers or <style> tags')
+  const sidebarDecoyBtn = {
+    tagName: 'BUTTON',
+    textContent: 'dsh-zen-remote',
+    closest: (sel) => (sel.includes('[data-zen-remote]') ? { tagName: 'DIV' } : null),
+    getAttribute: () => null,
+    click: () => { slotDecoyClicked += 1 },
+  }
+  const cardElement = {
+    tagName: 'LI',
+    closest: () => null,
+    matches: () => false,
+    querySelector: (selector) => {
+      assert.ok(selector.includes('not([role="switch"])'), `expected non-switch trigger selector, got: ${selector}`)
+      return {
+        closest: () => null,
+        click: () => { cardClicked += 1 },
+      }
+    },
+    click: () => { switchClicked += 1 },
+  }
+  const delayedHarness = mountPillHarness({
+    isDesktop: true,
+    documentMock: {
+      querySelector: () => null,
+      querySelectorAll: (selector) => {
+        if (selector.includes('data-plugin-package="dsh-zen-remote"')) {
+          return listMountedAt > 0 && Date.now() >= listMountedAt ? [cardElement] : []
+        }
+        return [sidebarDecoyBtn]
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+    fetchFn: async (url) => {
+      const u = String(url)
+      if (u.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({ ok: true, config: { values: { role: 'host', ingressMode: 'off' } }, gateway: { devices: [] } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ state: 'unpaired', servers: [] }), { status: 200 })
+    },
+    openPluginsPanel: () => {
+      listMountedAt = Date.now() + 750
+    },
+  })
+  try {
+    await delayedHarness.settle()
+    const pill = delayedHarness.collect(delayedHarness.getTree(), (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    assert.ok(pill)
+    pill.props.onClick()
+    await delayedHarness.settle()
+    const cta = delayedHarness.collect(delayedHarness.getTree(), (n) => n.type === 'button' && delayedHarness.textOf(n) === en['onboarding.popover.setupAction'])[0]
+    assert.ok(cta)
+    cta.props.onClick()
+    await new Promise((r) => setTimeout(r, 1100))
+    assert.equal(slotDecoyClicked, 0, 'must never click own slot/sidebar decoy button')
+    assert.equal(cardClicked, 1, 'must click plugin card title trigger even after >600ms async Plugins list render')
+    assert.equal(switchClicked, 0, 'must never trigger enable switch')
+  } finally {
+    delayedHarness.dispose()
+  }
+
+  // A-P2-4: top-level ingressMode !== 'off' hides first-run pill and host role never polls CLIENT_STATUS_ROUTE
+  const fetchedRoutes = []
+  const configuredHostHarness = mountPillHarness({
+    isDesktop: true,
+    fetchFn: async (url) => {
+      fetchedRoutes.push(String(url))
+      return new Response(JSON.stringify({
+        ok: true,
+        ingressMode: 'caddy',
+        config: { values: { role: 'host' } },
+        gateway: { devices: [] },
+      }), { status: 200 })
+    },
+    openPluginsPanel: () => {},
+  })
+  try {
+    await configuredHostHarness.settle()
+    assert.equal(configuredHostHarness.getTree(), null, 'configured ingress host must stay hidden even with 0 devices')
+    assert.equal(
+      fetchedRoutes.some((u) => u.endsWith('/client/status')),
+      false,
+      'host role must not poll /_dsh/zen-remote/client/status',
+    )
+  } finally {
+    configuredHostHarness.dispose()
+  }
+
+  // A-P2-5: README/article anchor link mentioning "Zen Remote" is ignored while async plugin card still opens
+  let readmeLinkClicked = 0
+  let asyncCardClicked = 0
+  let cardAppearAt = 0
+  const readmeLinkDecoy = {
+    tagName: 'A',
+    textContent: 'Zen Remote docs',
+    closest: () => null,
+    hasAttribute: (attr) => attr === 'href',
+    getAttribute: () => null,
+    click: () => { readmeLinkClicked += 1 },
+  }
+  const realCardTrigger = {
+    closest: () => null,
+    click: () => { asyncCardClicked += 1 },
+  }
+  const realCard = {
+    tagName: 'LI',
+    closest: () => null,
+    matches: () => false,
+    querySelector: () => realCardTrigger,
+  }
+  const linkGuardHarness = mountPillHarness({
+    isDesktop: true,
+    documentMock: {
+      querySelector: () => null,
+      querySelectorAll: (selector) => {
+        if (selector.includes('data-plugin-package="dsh-zen-remote"')) {
+          return cardAppearAt > 0 && Date.now() >= cardAppearAt ? [realCard] : []
+        }
+        return [readmeLinkDecoy]
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+    fetchFn: async () => new Response(JSON.stringify({
+      ok: true,
+      ingressMode: 'off',
+      config: { values: { role: 'host' } },
+      gateway: { devices: [] },
+    }), { status: 200 }),
+    openPluginsPanel: () => {
+      cardAppearAt = Date.now() + 200
+    },
+  })
+  try {
+    await linkGuardHarness.settle()
+    const pill = linkGuardHarness.collect(linkGuardHarness.getTree(), (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    assert.ok(pill)
+    pill.props.onClick()
+    await linkGuardHarness.settle()
+    const cta = linkGuardHarness.collect(linkGuardHarness.getTree(), (n) => n.type === 'button' && linkGuardHarness.textOf(n) === en['onboarding.popover.setupAction'])[0]
+    assert.ok(cta)
+    cta.props.onClick()
+    await new Promise((r) => setTimeout(r, 450))
+    assert.equal(readmeLinkClicked, 0, 'must never click README/content anchor links matching Zen Remote')
+    assert.equal(asyncCardClicked, 1, 'must continue retrying and click plugin card once mounted')
+  } finally {
+    linkGuardHarness.dispose()
+  }
+
+  // B-P2-1: fallback trigger matching skips non-exact labels inside main and out-of-scope exact labels
+  let docsBtnClicked = 0
+  let searchBtnClicked = 0
+  let outOfScopeClicked = 0
+  let exactMainClicked = 0
+  const docsBtn = {
+    tagName: 'BUTTON',
+    textContent: 'Zen Remote documentation',
+    closest: (sel) => (sel.includes('main') ? {} : null),
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    click: () => { docsBtnClicked += 1 },
+  }
+  const searchBtn = {
+    tagName: 'BUTTON',
+    textContent: 'Search for dsh-zen-remote',
+    closest: (sel) => (sel.includes('main') ? {} : null),
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    click: () => { searchBtnClicked += 1 },
+  }
+  const outOfScopeExactBtn = {
+    tagName: 'BUTTON',
+    textContent: 'dsh-zen-remote',
+    closest: () => null,
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    click: () => { outOfScopeClicked += 1 },
+  }
+  const exactMainBtn = {
+    tagName: 'BUTTON',
+    textContent: 'dsh-zen-remote',
+    closest: (sel) => (sel.includes('main') ? {} : null),
+    getAttribute: (attr) => (attr === 'aria-label' ? '查看 dsh-zen-remote' : null),
+    hasAttribute: () => false,
+    click: () => { exactMainClicked += 1 },
+  }
+  const scopeGuardHarness = mountPillHarness({
+    isDesktop: true,
+    documentMock: {
+      querySelector: () => null,
+      querySelectorAll: (selector) => {
+        if (selector.includes('data-plugin-package="dsh-zen-remote"')) return []
+        return [docsBtn, searchBtn, outOfScopeExactBtn, exactMainBtn]
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+    fetchFn: async () => new Response(JSON.stringify({
+      ok: true,
+      ingressMode: 'off',
+      config: { values: { role: 'host' } },
+      gateway: { devices: [] },
+    }), { status: 200 }),
+    openPluginsPanel: () => {},
+  })
+  try {
+    await scopeGuardHarness.settle()
+    const pill = scopeGuardHarness.collect(scopeGuardHarness.getTree(), (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    pill.props.onClick()
+    await scopeGuardHarness.settle()
+    const cta = scopeGuardHarness.collect(scopeGuardHarness.getTree(), (n) => n.type === 'button' && scopeGuardHarness.textOf(n) === en['onboarding.popover.setupAction'])[0]
+    cta.props.onClick()
+    await new Promise((r) => setTimeout(r, 150))
+    assert.equal(docsBtnClicked, 0, 'must never click generic substring button like documentation')
+    assert.equal(searchBtnClicked, 0, 'must never click search button substring matching dsh-zen-remote')
+    assert.equal(outOfScopeClicked, 0, 'must never click fallback buttons outside plugins/main container')
+    assert.equal(exactMainClicked, 1, 'must click exact scoped plugin detail button')
+  } finally {
+    scopeGuardHarness.dispose()
+  }
+})

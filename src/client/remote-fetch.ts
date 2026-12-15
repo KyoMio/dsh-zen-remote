@@ -290,3 +290,222 @@ export function installRemoteApiFetch(host: FetchHost, options?: InstallRemoteAp
     wrappedFetch = undefined
   }
 }
+
+export interface RemoteWebSocketGuardState {
+  isRemoteSession: boolean
+  remoteStatusReady: boolean
+  bridged: boolean
+  classifySession?: (sessionId: string) => { isRemote: boolean; bridged: boolean }
+}
+
+export interface WebSocketHost {
+  WebSocket: typeof WebSocket
+  location: { href: string }
+  document?: { baseURI?: string }
+  __DSH_TRANSPORT__?: { streamBaseUrl?: string; apiBaseUrl?: string }
+}
+
+export interface InstallRemoteWebSocketGuardOptions {
+  getState: () => RemoteWebSocketGuardState
+  matchPath: (pathname: string) => boolean
+}
+
+export function resolveWebSocketBaseHref(host: Pick<WebSocketHost, 'location' | 'document' | '__DSH_TRANSPORT__'>): string {
+  const streamBase = host.__DSH_TRANSPORT__?.streamBaseUrl?.trim()
+  if (streamBase !== undefined && streamBase !== '') return streamBase
+  const apiBase = host.__DSH_TRANSPORT__?.apiBaseUrl?.trim()
+  if (apiBase !== undefined && apiBase !== '') return apiBase
+  const docBase = host.document?.baseURI?.trim()
+  if (docBase !== undefined && docBase !== '') return docBase
+  return host.location.href
+}
+
+export function resolveSameOriginWebSocketTarget(
+  url: unknown,
+  baseHref: string,
+): { pathname: string; searchParams: URLSearchParams } | undefined {
+  if (typeof url !== 'string' && !(url instanceof URL)) return undefined
+  let parsed: URL
+  let base: URL
+  try {
+    parsed = new URL(url, baseHref)
+    base = new URL(baseHref)
+  } catch {
+    return undefined
+  }
+  const protocolMatches =
+    parsed.protocol === base.protocol
+    || (base.protocol === 'http:' && parsed.protocol === 'ws:')
+    || (base.protocol === 'https:' && parsed.protocol === 'wss:')
+  if (!protocolMatches || parsed.host !== base.host) return undefined
+  const basePrefix = base.pathname.endsWith('/') ? base.pathname.slice(0, -1) : base.pathname
+  let pathname = parsed.pathname
+  if (basePrefix !== '' && basePrefix !== '/') {
+    if (pathname === basePrefix) {
+      pathname = '/'
+    } else if (pathname.startsWith(`${basePrefix}/`)) {
+      pathname = pathname.slice(basePrefix.length)
+    }
+  }
+  return { pathname, searchParams: parsed.searchParams }
+}
+
+/**
+ * Resolve a WebSocket constructor argument against `baseHref` and return its
+ * normalized pathname only when it targets the same host with matching HTTP/WS scheme.
+ */
+export function resolveSameOriginWebSocketPathname(url: unknown, baseHref: string): string | undefined {
+  return resolveSameOriginWebSocketTarget(url, baseHref)?.pathname
+}
+
+/**
+ * Circuit-breaker check: short-circuit same-origin WebSocket routes matched
+ * by `matchPath` after remote status has answered (`remoteStatusReady`),
+ * allowing explicit local-session sockets even while an unbridged remote session is active.
+ */
+export function shouldBlockRemoteWebSocket(
+  url: unknown,
+  baseHref: string,
+  state: RemoteWebSocketGuardState,
+  matchPath: (pathname: string) => boolean,
+): boolean {
+  if (!state.isRemoteSession || !state.remoteStatusReady) return false
+  const target = resolveSameOriginWebSocketTarget(url, baseHref)
+  if (target === undefined || !matchPath(target.pathname)) return false
+  const wsSessionId = target.searchParams.get('sessionId')
+  if (wsSessionId !== null && wsSessionId !== '' && state.classifySession !== undefined) {
+    const cls = state.classifySession(wsSessionId)
+    if (!cls.isRemote) return false
+    return !cls.bridged
+  }
+  return !state.bridged
+}
+
+function createBlockedWebSocket(resolvedUrl: string): WebSocket {
+  const target = new EventTarget() as unknown as {
+    readyState: number
+    url: string
+    protocol: string
+    extensions: string
+    bufferedAmount: number
+    binaryType: BinaryType
+    CONNECTING: number
+    OPEN: number
+    CLOSING: number
+    CLOSED: number
+    onopen: ((ev: Event) => unknown) | null
+    onerror: ((ev: Event) => unknown) | null
+    onclose: ((ev: CloseEvent) => unknown) | null
+    onmessage: ((ev: MessageEvent) => unknown) | null
+    send: () => void
+    close: () => void
+    addEventListener: EventTarget['addEventListener']
+    removeEventListener: EventTarget['removeEventListener']
+    dispatchEvent: EventTarget['dispatchEvent']
+  }
+  let closedByCaller = false
+  target.readyState = 0
+  target.url = resolvedUrl
+  target.protocol = ''
+  target.extensions = ''
+  target.bufferedAmount = 0
+  target.binaryType = 'blob'
+  target.CONNECTING = 0
+  target.OPEN = 1
+  target.CLOSING = 2
+  target.CLOSED = 3
+  target.onopen = null
+  target.onerror = null
+  target.onclose = null
+  target.onmessage = null
+  target.send = () => {}
+  target.close = () => {
+    closedByCaller = true
+    target.readyState = 3
+  }
+  queueMicrotask(() => {
+    target.readyState = 3
+    if (!closedByCaller) {
+      const errorEvent = new Event('error')
+      target.dispatchEvent(errorEvent)
+      target.onerror?.call(target as unknown as WebSocket, errorEvent)
+    }
+    const closeEvent = typeof CloseEvent === 'function'
+      ? new CloseEvent('close', { wasClean: false, code: 1006, reason: 'zr-plugin-unbridged' })
+      : (new Event('close') as unknown as CloseEvent)
+    target.dispatchEvent(closeEvent)
+    target.onclose?.call(target as unknown as WebSocket, closeEvent)
+  })
+  return target as unknown as WebSocket
+}
+
+let originalWebSocket: typeof WebSocket | undefined
+let wrappedWebSocket: typeof WebSocket | undefined
+let wsActive = false
+let wsOwnerToken: object | undefined
+let activeWebSocketOptions: InstallRemoteWebSocketGuardOptions | undefined
+
+/**
+ * Wrap `host.WebSocket` so confirmed-unbridged remote plugin sockets matching
+ * `options.matchPath` fail fast locally instead of spamming the host upgrade
+ * route. Returns an ownership-checked uninstaller.
+ */
+export function installRemoteWebSocketGuard(
+  host: WebSocketHost,
+  options: InstallRemoteWebSocketGuardOptions,
+): () => void {
+  const token: object = {}
+  activeWebSocketOptions = options
+  if (!wsActive) {
+    const Original = host.WebSocket
+    originalWebSocket = Original
+    const Wrapped = function WrappedWebSocket(
+      this: unknown,
+      url: string | URL,
+      protocols?: string | string[],
+    ): WebSocket {
+      if (wsActive && activeWebSocketOptions !== undefined) {
+        const wsBaseHref = resolveWebSocketBaseHref(host)
+        if (
+          shouldBlockRemoteWebSocket(
+            url,
+            wsBaseHref,
+            activeWebSocketOptions.getState(),
+            activeWebSocketOptions.matchPath,
+          )
+        ) {
+          let resolvedUrl = String(url)
+          try {
+            resolvedUrl = new URL(url, wsBaseHref).href
+          } catch {
+            // Keep string fallback if URL parsing rejects malformed input
+          }
+          return createBlockedWebSocket(resolvedUrl)
+        }
+      }
+      return protocols === undefined ? new Original(url) : new Original(url, protocols)
+    } as unknown as typeof WebSocket
+    Wrapped.prototype = Original.prototype
+    Object.defineProperties(Wrapped, {
+      CONNECTING: { value: Original.CONNECTING ?? 0, enumerable: true },
+      OPEN: { value: Original.OPEN ?? 1, enumerable: true },
+      CLOSING: { value: Original.CLOSING ?? 2, enumerable: true },
+      CLOSED: { value: Original.CLOSED ?? 3, enumerable: true },
+    })
+    wrappedWebSocket = Wrapped
+    host.WebSocket = Wrapped
+    wsActive = true
+  }
+  wsOwnerToken = token
+  return () => {
+    if (wsOwnerToken !== token) return
+    wsOwnerToken = undefined
+    wsActive = false
+    activeWebSocketOptions = undefined
+    if (wrappedWebSocket !== undefined && host.WebSocket === wrappedWebSocket && originalWebSocket !== undefined) {
+      host.WebSocket = originalWebSocket
+    }
+    originalWebSocket = undefined
+    wrappedWebSocket = undefined
+  }
+}

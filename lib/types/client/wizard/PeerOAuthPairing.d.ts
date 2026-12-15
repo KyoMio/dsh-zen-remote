@@ -1,5 +1,7 @@
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots';
+import { type GatewayHostedStatus, type HostedPwaPresentation } from '../../client-data/settings-form.ts';
 import type { NS } from '../locales.ts';
+import { type HostedSuccessTicket } from './PeerSuccess.tsx';
 export declare const OFFICIAL_GATEWAY: string;
 export type PeerOAuthStage = 'input' | 'authorize' | 'select' | 'joining' | 'online';
 export type PeerOAuthFooterState = {
@@ -15,7 +17,7 @@ export type PeerOAuthActions = {
     backToStart: () => void;
 };
 /** Multi-step OAuth pairing flow for connecting a peer node via the official gateway. */
-export declare function PeerOAuthPairing({ t, active, selectedRole, resumeToSelect, initialNetworkId, initialPreferredRelayId, onSelectRole, prepare, onStep, onDone, onRetestLive, onSelectRelay, actionsRef, onStateChange, }: PropsLocale<typeof NS> & {
+export declare function PeerOAuthPairing({ t, active, selectedRole, resumeToSelect, initialNetworkId, initialPreferredRelayId, onSelectRole, prepare, onStep, onDone, onRetestLive, onSelectRelay, actionsRef, onStateChange, hostedStatus, hostedStatusNetworkId, hostedPresentation, hostedTicket, hostedTicketBusy, onMintHostedTicket, onNetworkContextChange, disabled, }: PropsLocale<typeof NS> & {
     active: boolean;
     selectedRole?: boolean | undefined;
     resumeToSelect?: boolean | undefined;
@@ -31,5 +33,13 @@ export declare function PeerOAuthPairing({ t, active, selectedRole, resumeToSele
         current: PeerOAuthActions | null;
     } | undefined;
     onStateChange?: ((state: PeerOAuthFooterState) => void) | undefined;
+    hostedStatus?: GatewayHostedStatus | null | undefined;
+    hostedStatusNetworkId?: string | null | undefined;
+    hostedPresentation?: HostedPwaPresentation | undefined;
+    hostedTicket?: HostedSuccessTicket | null | undefined;
+    hostedTicketBusy?: boolean | undefined;
+    onMintHostedTicket?: (() => void) | undefined;
+    onNetworkContextChange?: ((networkId: string | null) => void) | undefined;
+    disabled?: boolean | undefined;
 }): import("react").JSX.Element;
 //# sourceMappingURL=PeerOAuthPairing.d.ts.map

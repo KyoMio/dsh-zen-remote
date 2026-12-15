@@ -7,21 +7,26 @@
   <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#151517">
   <title>Offline · Zen Remote</title>
   <style>
+    html { overflow-x: clip; color-scheme: light dark; }
     body {
       --zb-bg: #fff; --zb-sub: #667085; --zb-track: rgba(15,17,21,.08); --zb-accent: #3D5CFF;
+      --zb-card: rgba(15,17,21,.035); --zb-border: rgba(15,17,21,.10); --zb-muted: #717b8c;
+      --zb-warn: #f59e0b;
       box-sizing: border-box; min-height: 100vh; min-height: 100dvh; margin: 0;
       display: flex; flex-direction: column; align-items: center; gap: 12px;
       padding: max(16px, env(safe-area-inset-top)) 24px max(16px, env(safe-area-inset-bottom));
       background: var(--zb-bg); color: #111318; text-align: center;
       font-family: -apple-system, system-ui, "Segoe UI", "PingFang SC", sans-serif;
-      -webkit-text-size-adjust: 100%;
+      -webkit-text-size-adjust: 100%; overflow-x: clip;
     }
     @media (prefers-color-scheme: dark) {
       body {
         --zb-bg: #151517; --zb-sub: #9aa3b2; --zb-track: rgba(255,255,255,.12);
-        --zb-accent: #8299ff; color: #f4f5f7;
+        --zb-accent: #8299ff; --zb-card: rgba(255,255,255,.05); --zb-border: rgba(255,255,255,.11);
+        --zb-muted: #8b94a5; color: #f4f5f7;
       }
     }
+    [hidden] { display: none !important; }
     .zb-mark { width: 52px; height: 52px; display: block; margin-top: auto; color: var(--zb-accent); }
     .zb-title { font-size: 18px; font-weight: 600; letter-spacing: -.01em; line-height: 1.25; }
     .zb-track {
@@ -35,7 +40,27 @@
     @keyframes dsh-zen-boot-slide { from { transform: translateX(-100%) } to { transform: translateX(265%) } }
     @media (prefers-reduced-motion: reduce) { .zb-bar { animation: none; width: 100%; opacity: .45; } }
     h1 { font-size: 14px; font-weight: 400; line-height: 1.5; max-width: 320px; margin: 0; }
-    p { font-size: 13px; line-height: 1.5; color: var(--zb-sub); max-width: 300px; margin: 0; }
+    p { font-size: 13px; line-height: 1.5; color: var(--zb-sub); max-width: 300px; margin: 0; white-space: pre-line; }
+    .zb-shadow {
+      width: 100%; max-width: 340px; box-sizing: border-box; margin-top: 4px;
+      padding: 14px 16px; border-radius: 14px; text-align: left;
+      background: var(--zb-card); border: 1px solid var(--zb-border);
+    }
+    .zb-shadow-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .zb-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; background: var(--zb-warn); }
+    .zb-device { font-size: 14px; font-weight: 600; line-height: 1.35; min-width: 0; overflow-wrap: anywhere; }
+    .zb-meta {
+      margin-top: 4px; padding-left: 16px;
+      font-size: 12px; line-height: 1.4; color: var(--zb-sub); overflow-wrap: anywhere;
+    }
+    .zb-check-wrap { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--zb-border); }
+    .zb-check-title { font-size: 12px; font-weight: 600; line-height: 1.4; color: var(--zb-sub); margin-bottom: 6px; }
+    .zb-checklist {
+      margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 5px;
+      font-size: 12.5px; line-height: 1.45; color: var(--zb-sub);
+    }
+    .zb-checklist li { overflow-wrap: anywhere; }
+    .zb-poll { font-size: 12px; line-height: 1.4; color: var(--zb-muted); max-width: 320px; overflow-wrap: anywhere; }
     button {
       margin: 8px 0 auto; appearance: none; border: 0; border-radius: 999px;
       padding: 0 24px; min-height: 48px; background: var(--zb-accent); color: var(--zb-bg);
@@ -53,13 +78,29 @@
   <div class="zb-track" aria-hidden="true"><div class="zb-bar"></div></div>
   <h1 role="status">Offline</h1>
   <p>Check your connection. We’ll retry automatically.</p>
+  <div class="zb-shadow" data-shadow-card hidden>
+    <div class="zb-shadow-head">
+      <span class="zb-dot" aria-hidden="true"></span>
+      <span class="zb-device" data-shadow-device></span>
+    </div>
+    <div class="zb-meta" data-shadow-seen hidden></div>
+    <div class="zb-check-wrap" data-shadow-check-wrap hidden>
+      <div class="zb-check-title" data-shadow-check-title></div>
+      <ul class="zb-checklist">
+        <li data-shadow-tip="0"></li>
+        <li data-shadow-tip="1"></li>
+      </ul>
+    </div>
+  </div>
+  <div class="zb-poll" data-shadow-poll hidden></div>
   <button type="button" data-act="retry">Retry</button>
   <script>
     // This page is also served directly from the offline cache.
-    var zh = String(navigator.language || '').toLowerCase().indexOf('zh') === 0
+    var zh = String((typeof navigator !== 'undefined' && navigator.language) || '').toLowerCase().indexOf('zh') === 0
     document.documentElement.lang = zh ? 'zh-CN' : 'en'
     var params = new URLSearchParams(location.search || '')
-    var reason = params.get('reason') || window.__DSH_OFFLINE_REASON__ || ''
+    var meta = (window && window.__DSH_OFFLINE_META__) || {}
+    var reason = params.get('reason') || (window && window.__DSH_OFFLINE_REASON__) || meta.reason || ''
     var COPY = {
       desktop_offline: {
         zh: ['电脑端未在线', '请确认电脑已唤醒并正在运行 DSH。<br>连接恢复后会自动重试。'],
@@ -78,28 +119,410 @@
         en: ['Offline', 'Check your connection. We’ll retry automatically.']
       }
     }
-    var copy = Object.prototype.hasOwnProperty.call(COPY, reason) ? COPY[reason] : COPY.fallback
-    var pair = copy[zh ? 'zh' : 'en']
-    document.title = pair[0] + ' · Zen Remote'
-    document.querySelector('h1').textContent = pair[0]
-    document.querySelector('p').innerHTML = pair[1]
+    var SHADOW_COPY = zh ? {
+      defaultDevice: '桌面电脑',
+      lastSeenPrefix: '上次在线：',
+      justNow: '刚刚',
+      minAgo: function (n) { return n + ' 分钟前' },
+      hourAgo: function (n) { return n + ' 小时前' },
+      dayAgo: function (n) { return n + ' 天前' },
+      checkTitle: '唤醒检查',
+      tips: [
+        '唤醒电脑，并避免合盖休眠或系统自动睡眠',
+        '保持 DSH 桌面端运行并连接网络'
+      ],
+      pollWaitingInit: '正在等待设备恢复，将自动检测状态…',
+      pollAutoInit: '将自动检测连接状态…',
+      pollChecking: '正在检测电脑状态…',
+      pollWaiting: function (t) { return '上次检测 ' + t + ' · 等待唤醒' },
+      pollPaused: function (t) { return '上次检测 ' + t + ' · 等待恢复' },
+      pollEdge: function (t) { return '上次检测 ' + t + ' · 稍后重试' },
+      pollFailed: '状态检测失败，稍后自动重试'
+    } : {
+      defaultDevice: 'Desktop',
+      lastSeenPrefix: 'Last seen ',
+      justNow: 'just now',
+      minAgo: function (n) { return n + ' min ago' },
+      hourAgo: function (n) { return n + 'h ago' },
+      dayAgo: function (n) { return n + 'd ago' },
+      checkTitle: 'Wake checklist',
+      tips: [
+        'Wake your computer and prevent sleep or lid-close suspend',
+        'Keep DSH running on your computer with network access'
+      ],
+      pollWaitingInit: 'Waiting to wake — checking status automatically…',
+      pollAutoInit: 'Checking connection status automatically…',
+      pollChecking: 'Checking computer status…',
+      pollWaiting: function (t) { return 'Last checked ' + t + ' · Waiting to wake' },
+      pollPaused: function (t) { return 'Last checked ' + t + ' · Waiting to resume' },
+      pollEdge: function (t) { return 'Last checked ' + t + ' · Retrying shortly' },
+      pollFailed: 'Status check failed — retrying automatically'
+    }
+
+    var h1 = document.querySelector('h1')
+    var desc = document.querySelector('p')
     var retry = document.querySelector('button')
-    retry.textContent = zh ? '重试' : 'Retry'
-    var attempt = 0
-    try {
-      attempt = Math.min(3, Math.max(0, Number(sessionStorage.getItem('dsh_offline_retry') || 0) | 0))
-      sessionStorage.setItem('dsh_offline_retry', String(Math.min(3, attempt + 1)))
-    } catch (e) {}
-    var baseDelay = Math.min(30000, 5000 * Math.pow(2, attempt))
-    var delay = Math.round(baseDelay * (0.8 + Math.random() * 0.4))
+    var shadowCard = document.querySelector('[data-shadow-card]')
+    var shadowDevice = document.querySelector('[data-shadow-device]')
+    var shadowSeen = document.querySelector('[data-shadow-seen]')
+    var shadowCheckWrap = document.querySelector('[data-shadow-check-wrap]')
+    var shadowCheckTitle = document.querySelector('[data-shadow-check-title]')
+    var shadowTip0 = document.querySelector('[data-shadow-tip="0"]')
+    var shadowTip1 = document.querySelector('[data-shadow-tip="1"]')
+    var pollNote = document.querySelector('[data-shadow-poll]')
+
+    if (retry) retry.textContent = zh ? '重试' : 'Retry'
+    if (shadowCheckTitle) shadowCheckTitle.textContent = SHADOW_COPY.checkTitle
+    if (shadowTip0) shadowTip0.textContent = SHADOW_COPY.tips[0]
+    if (shadowTip1) shadowTip1.textContent = SHADOW_COPY.tips[1]
+
+    function trimDeviceName(raw) {
+      if (typeof raw !== 'string') return null
+      var s = raw.trim()
+      return s ? s.slice(0, 64) : null
+    }
+    function parseIsoMs(raw) {
+      if (typeof raw !== 'string') return NaN
+      var s = raw.trim()
+      if (!s || s.length > 64) return NaN
+      if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) return NaN
+      var ms = Date.parse(s)
+      return isFinite(ms) ? ms : NaN
+    }
+    function validStatusEndpoint(raw) {
+      if (typeof raw !== 'string') return ''
+      var s = raw.trim()
+      if (!/^https?:\/\/\S+$/i.test(s)) return ''
+      if (typeof URL === 'function') {
+        try {
+          var parsed = new URL(s)
+          return (parsed.protocol === 'http:' || parsed.protocol === 'https:') ? parsed.href : ''
+        } catch (e) {
+          return ''
+        }
+      }
+      return s
+    }
+    function formatRelativeSeen(iso) {
+      var ms = parseIsoMs(iso)
+      if (!isFinite(ms)) return ''
+      var diffSec = Math.floor((Date.now() - ms) / 1000)
+      if (diffSec < 60) return SHADOW_COPY.lastSeenPrefix + SHADOW_COPY.justNow
+      var diffMin = Math.floor(diffSec / 60)
+      if (diffMin < 60) return SHADOW_COPY.lastSeenPrefix + SHADOW_COPY.minAgo(diffMin)
+      var diffHour = Math.floor(diffMin / 60)
+      if (diffHour < 24) return SHADOW_COPY.lastSeenPrefix + SHADOW_COPY.hourAgo(diffHour)
+      return SHADOW_COPY.lastSeenPrefix + SHADOW_COPY.dayAgo(Math.floor(diffHour / 24))
+    }
+    function pad2(n) { return n < 10 ? '0' + n : String(n) }
+    function formatClock(iso) {
+      var ms = parseIsoMs(iso)
+      var d = isFinite(ms) ? new Date(ms) : new Date()
+      return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds())
+    }
+    function jitteredDelay(step) {
+      var base = Math.min(30000, 5000 * Math.pow(2, Math.min(3, Math.max(0, step))))
+      return Math.round(base * (0.8 + Math.random() * 0.4))
+    }
+
+    var shadowState = {
+      reason: reason,
+      deviceName: trimDeviceName(meta.deviceName),
+      lastSeenAt: isFinite(parseIsoMs(meta.lastSeenAt)) ? meta.lastSeenAt : null,
+      checkedAt: isFinite(parseIsoMs(meta.checkedAt)) ? meta.checkedAt : null
+    }
+
+    function renderReasonAndShadow(fromPoll) {
+      var r = shadowState.reason
+      var copy = Object.prototype.hasOwnProperty.call(COPY, r) ? COPY[r] : COPY.fallback
+      var pair = copy[zh ? 'zh' : 'en']
+      document.title = pair[0] + ' · Zen Remote'
+      if (h1) h1.textContent = pair[0]
+      if (desc) {
+        if (fromPoll) desc.textContent = String(pair[1]).replace(/<br\s*\/?>/gi, '\n')
+        else desc.innerHTML = pair[1]
+      }
+      var hasDeviceInfo = Boolean(shadowState.deviceName || shadowState.lastSeenAt)
+      var showShadow = r === 'desktop_offline' || (r !== 'entitlement_paused' && hasDeviceInfo)
+      if (shadowCard) shadowCard.hidden = !showShadow
+      if (showShadow) {
+        if (shadowDevice) shadowDevice.textContent = shadowState.deviceName || SHADOW_COPY.defaultDevice
+        var seenText = shadowState.lastSeenAt ? formatRelativeSeen(shadowState.lastSeenAt) : ''
+        if (shadowSeen) {
+          shadowSeen.textContent = seenText
+          shadowSeen.hidden = !seenText
+        }
+        if (shadowCheckWrap) shadowCheckWrap.hidden = r !== 'desktop_offline'
+      } else {
+        if (shadowSeen) shadowSeen.hidden = true
+        if (shadowCheckWrap) shadowCheckWrap.hidden = true
+      }
+    }
+
+    function setPollStatus(kind, checkedIso) {
+      if (!pollNote) return
+      var msg = ''
+      if (kind === 'checking') msg = SHADOW_COPY.pollChecking
+      else if (kind === 'error') msg = SHADOW_COPY.pollFailed
+      else if (kind === 'done') {
+        var clock = formatClock(checkedIso)
+        if (shadowState.reason === 'desktop_offline') msg = SHADOW_COPY.pollWaiting(clock)
+        else if (shadowState.reason === 'entitlement_paused') msg = SHADOW_COPY.pollPaused(clock)
+        else msg = SHADOW_COPY.pollEdge(clock)
+      } else if (kind === 'init') {
+        if (checkedIso) {
+          var initClock = formatClock(checkedIso)
+          if (shadowState.reason === 'desktop_offline') msg = SHADOW_COPY.pollWaiting(initClock)
+          else if (shadowState.reason === 'entitlement_paused') msg = SHADOW_COPY.pollPaused(initClock)
+          else msg = SHADOW_COPY.pollEdge(initClock)
+        } else {
+          msg = shadowState.reason === 'desktop_offline' ? SHADOW_COPY.pollWaitingInit : SHADOW_COPY.pollAutoInit
+        }
+      }
+      pollNote.textContent = msg
+      pollNote.hidden = !msg
+    }
+
+    renderReasonAndShadow(false)
+
+    var reloading = false
+    var pendingReloadOnVisible = false
+    var pollTimer = null
+    var pollTimeoutTimer = null
+    var activePollController = null
+    var pollInFlight = false
+    var pollAttempt = 0
+    var pollGeneration = 0
+    var consecutiveStatusErrors = 0
+    var POLL_TIMEOUT_MS = 6000
+    var statusEndpoint = validStatusEndpoint(meta.statusUrl)
+
+    function clearPollTimer() {
+      if (pollTimer !== null) {
+        if (typeof clearTimeout === 'function') clearTimeout(pollTimer)
+        pollTimer = null
+      }
+    }
+    function clearPollTimeout() {
+      if (pollTimeoutTimer !== null) {
+        if (typeof clearTimeout === 'function') clearTimeout(pollTimeoutTimer)
+        pollTimeoutTimer = null
+      }
+    }
+    function abortInFlightPoll() {
+      pollGeneration += 1
+      clearPollTimeout()
+      if (activePollController !== null) {
+        try { activePollController.abort() } catch (e) {}
+        activePollController = null
+      }
+      pollInFlight = false
+    }
     function reconnect() {
-      if (retry.disabled) return
-      retry.disabled = true
+      if (reloading || (retry && retry.disabled)) return
+      reloading = true
+      pendingReloadOnVisible = false
+      if (retry) retry.disabled = true
+      clearPollTimer()
+      abortInFlightPoll()
+      try { sessionStorage.removeItem('dsh_offline_retry') } catch (e) {}
       location.reload()
     }
-    retry.onclick = reconnect
-    if (typeof setTimeout === 'function') setTimeout(reconnect, delay)
-    else setInterval(reconnect, delay)
+    if (retry) retry.onclick = reconnect
+
+    function scheduleNextPoll() {
+      clearPollTimer()
+      if (reloading || document.hidden === true) return
+      var waitMs = jitteredDelay(pollAttempt)
+      if (typeof setTimeout === 'function') {
+        pollTimer = setTimeout(pollOnce, waitMs)
+      }
+    }
+
+    function fetchWithTimeout(url, baseInit, readBody) {
+      clearPollTimeout()
+      var ac = typeof AbortController === 'function' ? new AbortController() : null
+      activePollController = ac
+      var init = {}
+      var keys = Object.keys(baseInit || {})
+      for (var i = 0; i < keys.length; i++) init[keys[i]] = baseInit[keys[i]]
+      if (ac && ac.signal) init.signal = ac.signal
+      return new Promise(function (resolve, reject) {
+        var settled = false
+        pollTimeoutTimer = typeof setTimeout === 'function'
+          ? setTimeout(function () {
+              if (settled) return
+              settled = true
+              pollTimeoutTimer = null
+              if (activePollController === ac) activePollController = null
+              try { if (ac) ac.abort() } catch (e) {}
+              reject(new Error('poll_timeout'))
+            }, POLL_TIMEOUT_MS)
+          : null
+        Promise.resolve(fetch(url, init))
+          .then(function (res) {
+            return typeof readBody === 'function' ? readBody(res) : res
+          })
+          .then(
+            function (value) {
+              if (settled) return
+              settled = true
+              clearPollTimeout()
+              if (activePollController === ac) activePollController = null
+              resolve(value)
+            },
+            function (err) {
+              if (settled) return
+              settled = true
+              clearPollTimeout()
+              if (activePollController === ac) activePollController = null
+              reject(err)
+            }
+          )
+      })
+    }
+
+    function probeOriginShell() {
+      return fetchWithTimeout('/?zr_probe=' + Date.now(), {
+        cache: 'no-store',
+        credentials: 'same-origin'
+      }, function (res) {
+        if (!res || !res.ok) return false
+        var offlineHeader = res.headers && typeof res.headers.get === 'function'
+          ? res.headers.get('x-zen-remote-offline')
+          : null
+        if (offlineHeader === '1') return false
+        if (typeof res.text !== 'function') return true
+        return res.text().then(function (html) {
+          return typeof html === 'string' && (html.indexOf('id="root"') !== -1 || html.indexOf('id="dsh-zen-boot"') !== -1)
+        })
+      }).catch(function () {
+        return false
+      })
+    }
+
+    function pollOnce() {
+      clearPollTimer()
+      if (reloading || pollInFlight || document.hidden === true || !statusEndpoint) return
+      pollInFlight = true
+      var gen = ++pollGeneration
+      setPollStatus('checking')
+      fetchWithTimeout(statusEndpoint, { mode: 'cors', cache: 'no-store' }, function (res) {
+        if (!res || !res.ok || typeof res.json !== 'function') throw new Error('status_' + (res ? res.status : 0))
+        return res.json()
+      })
+        .then(function (payload) {
+          if (gen !== pollGeneration) return
+          pollInFlight = false
+          if (reloading) return
+          var data = payload && payload.data && typeof payload.data === 'object' ? payload.data : null
+          var root = payload && typeof payload === 'object' ? payload : null
+          var nextState = (data && (data.state || data.status)) || (root && (root.state || root.status)) || ''
+          if (nextState === 'ready') {
+            consecutiveStatusErrors = 0
+            if (document.hidden === true) {
+              pendingReloadOnVisible = true
+              return
+            }
+            reconnect()
+            return
+          }
+          if (document.hidden === true) return
+          consecutiveStatusErrors = 0
+          var nextName = data && Object.prototype.hasOwnProperty.call(data, 'deviceName')
+            ? data.deviceName
+            : (root && Object.prototype.hasOwnProperty.call(root, 'deviceName') ? root.deviceName : undefined)
+          var nextSeen = data && Object.prototype.hasOwnProperty.call(data, 'lastSeenAt')
+            ? data.lastSeenAt
+            : (root && Object.prototype.hasOwnProperty.call(root, 'lastSeenAt') ? root.lastSeenAt : undefined)
+          var nextChecked = (data && data.checkedAt) || (root && root.checkedAt)
+          shadowState.checkedAt = isFinite(parseIsoMs(nextChecked)) ? nextChecked : new Date().toISOString()
+
+          if (nextState === 'desktop_offline') {
+            shadowState.reason = 'desktop_offline'
+            if (nextName !== undefined) shadowState.deviceName = trimDeviceName(nextName)
+            if (nextSeen !== undefined) shadowState.lastSeenAt = isFinite(parseIsoMs(nextSeen)) ? nextSeen : null
+          } else if (nextState === 'not_found') {
+            shadowState.reason = 'desktop_offline'
+            shadowState.deviceName = null
+            shadowState.lastSeenAt = null
+          } else if (nextState === 'entitlement_paused') {
+            shadowState.reason = 'entitlement_paused'
+            shadowState.deviceName = null
+            shadowState.lastSeenAt = null
+          } else {
+            shadowState.reason = 'edge_outage'
+            shadowState.deviceName = null
+            shadowState.lastSeenAt = null
+          }
+          renderReasonAndShadow(true)
+          setPollStatus('done', shadowState.checkedAt)
+          pollAttempt = Math.min(3, pollAttempt + 1)
+          scheduleNextPoll()
+        })
+        .catch(function () {
+          if (gen !== pollGeneration) return
+          if (reloading || document.hidden === true) {
+            pollInFlight = false
+            return
+          }
+          consecutiveStatusErrors += 1
+          var finalizeError = function () {
+            pollInFlight = false
+            if (gen !== pollGeneration || reloading || document.hidden === true) return
+            renderReasonAndShadow(true)
+            setPollStatus('error')
+            pollAttempt = Math.min(3, pollAttempt + 1)
+            scheduleNextPoll()
+          }
+          if (consecutiveStatusErrors >= 3) {
+            probeOriginShell().then(function (recovered) {
+              if (gen !== pollGeneration || reloading) return
+              if (recovered) {
+                pollInFlight = false
+                consecutiveStatusErrors = 0
+                if (document.hidden === true) {
+                  pendingReloadOnVisible = true
+                  return
+                }
+                reconnect()
+                return
+              }
+              finalizeError()
+            })
+            return
+          }
+          finalizeError()
+        })
+    }
+
+    if (statusEndpoint && typeof fetch === 'function') {
+      setPollStatus('init', shadowState.checkedAt)
+      if (typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', function () {
+          if (reloading) return
+          if (document.hidden === true) {
+            clearPollTimer()
+            abortInFlightPoll()
+          } else if (pendingReloadOnVisible) {
+            reconnect()
+          } else {
+            pollAttempt = 0
+            if (!pollInFlight) pollOnce()
+          }
+        })
+      }
+      scheduleNextPoll()
+    } else {
+      var attempt = 0
+      try {
+        attempt = Math.min(3, Math.max(0, Number(sessionStorage.getItem('dsh_offline_retry') || 0) | 0))
+        sessionStorage.setItem('dsh_offline_retry', String(Math.min(3, attempt + 1)))
+      } catch (e) {}
+      var delay = jitteredDelay(attempt)
+      if (typeof setTimeout === 'function') setTimeout(reconnect, delay)
+      else setInterval(reconnect, delay)
+    }
   </script>
 </body>
 </html>

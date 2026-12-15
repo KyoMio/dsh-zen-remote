@@ -22,7 +22,11 @@ export declare function switchToPeerRole(ctx: CliExecutionContext): Promise<bool
  */
 export interface PeerJoinHooks {
     onPathPicked?: (path: 'official_oauth' | 'self_hosted_invite') => Promise<void> | void;
+    officialPairingOrigin?: string | undefined;
+    roleAlreadyConfirmed?: boolean | undefined;
+    commitPeerRole?: (() => Promise<boolean>) | undefined;
 }
+export declare function checkOfficialTargetBlocked(ctx: CliExecutionContext, targetInput: string, officialOrigin: string, hooks?: Pick<PeerJoinHooks, 'onPathPicked'>): Promise<'not-official' | 'switch-oauth' | 'blocked'>;
 export declare function runPeerJoinCommand(ctx: CliExecutionContext, hooks?: PeerJoinHooks): Promise<number>;
 export declare function runPeerStatusCommand(ctx: CliExecutionContext): Promise<number>;
 export declare function runPeerTrustCommand(ctx: CliExecutionContext): Promise<number>;

@@ -61,15 +61,24 @@ interface VerificationSession {
 
 export interface VerificationManager {
   start(input: { publicUrl: unknown; probeOnly?: boolean; allowUnprobed?: boolean }): Promise<VerificationStartResult>
-  check(): Promise<VerificationCheckResult>
+  check(options?: { code?: string }): Promise<VerificationCheckResult>
   hasSession(): boolean
 }
+
+const TERMINAL_REPLAY_TTL_MS = 60_000
 
 export function createVerificationManager(options: VerificationManagerOptions): VerificationManager {
   const fetchImpl = options.fetchImpl ?? fetch
   const timeoutMs = options.timeoutMs ?? 5000
   const now = options.now ?? Date.now
   let session: VerificationSession | null = null
+  let lastTerminal: { code: string; result: VerificationCheckResult; at: number } | null = null
+
+  const replayTerminal = (code?: string): VerificationCheckResult | null => {
+    if (code === undefined || code === '' || lastTerminal === null || lastTerminal.code !== code) return null
+    const elapsed = now() - lastTerminal.at
+    return elapsed >= 0 && elapsed < TERMINAL_REPLAY_TTL_MS ? lastTerminal.result : null
+  }
 
   const callGateway = async (method: 'GET' | 'POST', path: string, payload?: unknown): Promise<{ status: number; body: unknown } | null> => {
     try {
@@ -144,6 +153,7 @@ export function createVerificationManager(options: VerificationManagerOptions): 
         return { ok: false, reason: 'pair-refused', detail: pair === null ? null : pair.status }
       }
 
+      lastTerminal = null
       session = {
         publicUrl: normalized.url,
         code: pairBody.code,
@@ -161,42 +171,47 @@ export function createVerificationManager(options: VerificationManagerOptions): 
       }
     },
 
-    async check() {
-      if (session === null) return { result: 'not-started' }
+    async check(checkOptions?: { code?: string }) {
+      const current = session
+      if (current === null) return replayTerminal(checkOptions?.code) ?? { result: 'not-started' }
+      const finish = (outcome: VerificationCheckResult): VerificationCheckResult => {
+        if (session === current) {
+          lastTerminal = { code: current.code, result: outcome, at: now() }
+          session = null
+        }
+        return outcome
+      }
       const status = await readStatus()
+      if (session !== current) return replayTerminal(checkOptions?.code) ?? { result: 'not-started' }
       if (status === null) return { result: 'pending' }
       // The verified URL must still BE the deployed URL: a config or
       // gateway-port drift discards the session outright.
-      if (verificationFingerprint(options.getValues(), status.port) !== session.fingerprint) {
-        session = null
-        return { result: 'stale' }
+      if (verificationFingerprint(options.getValues(), status.port) !== current.fingerprint) {
+        return finish({ result: 'stale' })
       }
       // New devices first, expiry second: the claim itself proves the code
       // was still valid when it was redeemed, so a poll that lands moments
       // past the expiry must not swallow a pass.
-      const newcomers = status.deviceIds.filter((id) => !session!.knownDeviceIds.has(id))
+      const newcomers = status.deviceIds.filter((id) => !current.knownDeviceIds.has(id))
       if (newcomers.length > 0) {
         const deviceId = newcomers[newcomers.length - 1]
         const claim = status.lastWebClaim
         if (claim !== null && claim.id === deviceId) {
-          const isHttps = session.publicUrl.startsWith('https://')
-          session = null
+          const isHttps = current.publicUrl.startsWith('https://')
           // Plain http:// LAN/Tailscale pairing does not sit behind a TLS
           // reverse proxy and intentionally issues a non-Secure cookie.
-          if (isHttps && !claim.secure) return { result: 'cookie-insecure', deviceId }
-          return { result: 'pass', deviceId, at: claim.at }
+          if (isHttps && !claim.secure) return finish({ result: 'cookie-insecure', deviceId })
+          return finish({ result: 'pass', deviceId, at: claim.at })
         }
         if (status.deviceRoles.get(deviceId) === 'desktop-client') {
-          session = null
-          return { result: 'pass', deviceId, at: now() }
+          return finish({ result: 'pass', deviceId, at: now() })
         }
         // A claim record that has not surfaced (or names a different,
         // later claim): keep polling rather than bless an unverified cookie.
         return { result: 'pending' }
       }
-      if (now() >= session.expiresAt) {
-        session = null
-        return { result: 'code-expired' }
+      if (now() >= current.expiresAt) {
+        return finish({ result: 'code-expired' })
       }
       return { result: 'pending' }
     },

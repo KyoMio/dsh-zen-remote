@@ -1,7 +1,7 @@
 /**
  * S7 attachment plumbing: the string math plus the thumbnail registry.
  *
- * Kept free of React so `scripts/check-attach-upload.mjs` can import it
+ * Kept free of React so `test/upload-endpoint.test.mjs` can import it
  * directly under Node's type stripping.
  *
  * The one idea worth stating up front: **the composer draft is the only state

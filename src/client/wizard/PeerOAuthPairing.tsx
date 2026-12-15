@@ -1,9 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 
-import { CLIENT_PEER_LEAVE_ROUTE, CLIENT_PEER_PAIRING_ROUTE, CLIENT_PEER_STATUS_ROUTE, derivePeerStatusView, type PeerStatusView } from '../../client-data/settings-form.ts'
+import {
+  CLIENT_PEER_LEAVE_ROUTE,
+  CLIENT_PEER_PAIRING_ROUTE,
+  CLIENT_PEER_STATUS_ROUTE,
+  derivePeerStatusView,
+  type GatewayHostedStatus,
+  type HostedPwaPresentation,
+  type PeerStatusView,
+} from '../../client-data/settings-form.ts'
 import type { NS } from '../locales.ts'
-import { PeerSuccess, RelayProbeChips } from './PeerSuccess.tsx'
+import { PeerSuccess, RelayProbeChips, type HostedSuccessTicket } from './PeerSuccess.tsx'
 
 declare const __zrOfficialPairingOrigin: string
 export const OFFICIAL_GATEWAY = typeof __zrOfficialPairingOrigin === 'string' ? __zrOfficialPairingOrigin : ''
@@ -59,6 +67,14 @@ export function PeerOAuthPairing({
   onSelectRelay,
   actionsRef,
   onStateChange,
+  hostedStatus,
+  hostedStatusNetworkId,
+  hostedPresentation,
+  hostedTicket,
+  hostedTicketBusy,
+  onMintHostedTicket,
+  onNetworkContextChange,
+  disabled,
 }: PropsLocale<typeof NS> & {
   active: boolean
   selectedRole?: boolean | undefined
@@ -73,6 +89,14 @@ export function PeerOAuthPairing({
   onSelectRelay?: ((relayId: string | null) => Promise<void>) | undefined
   actionsRef?: { current: PeerOAuthActions | null } | undefined
   onStateChange?: ((state: PeerOAuthFooterState) => void) | undefined
+  hostedStatus?: GatewayHostedStatus | null | undefined
+  hostedStatusNetworkId?: string | null | undefined
+  hostedPresentation?: HostedPwaPresentation | undefined
+  hostedTicket?: HostedSuccessTicket | null | undefined
+  hostedTicketBusy?: boolean | undefined
+  onMintHostedTicket?: (() => void) | undefined
+  onNetworkContextChange?: ((networkId: string | null) => void) | undefined
+  disabled?: boolean | undefined
 }) {
   const [stage, setStage] = useState<PeerOAuthStage>('input')
   const [resuming, setResuming] = useState(() => active && resumeToSelect)
@@ -157,6 +181,12 @@ export function PeerOAuthPairing({
           : (result.networks[0]?.id ?? '')
         setSelected(preselected)
         setPreferredRelayId(initialPreferredRelayIdRef.current ?? null)
+        if (result.networks.length === 0) {
+          setCreating(true)
+          setName((current) => current.trim() === '' ? t('wizard.peer.pairing.defaultNetworkName') : current)
+        } else {
+          setCreating(false)
+        }
         setError('')
         started.current = true
         setStage('select')
@@ -232,6 +262,12 @@ export function PeerOAuthPairing({
               : (result.networks[0]?.id ?? '')
             setSelected(preselected)
             setPreferredRelayId(initialPreferredRelayIdRef.current ?? null)
+            if (result.networks.length === 0) {
+              setCreating(true)
+              setName((current) => current.trim() === '' ? t('wizard.peer.pairing.defaultNetworkName') : current)
+            } else {
+              setCreating(false)
+            }
             setStage('select')
             return
           }
@@ -250,6 +286,7 @@ export function PeerOAuthPairing({
             return
           }
           if (status?.networkId === selected && status?.gatewayState === 'authorized' && status.nodeId) {
+            onNetworkContextChange?.(status.networkId ?? null)
             setLive(status)
             setStage('online')
             return
@@ -266,6 +303,7 @@ export function PeerOAuthPairing({
           return
         }
         setError(err instanceof Error ? err.message : 'network')
+        if (stage === 'online') onNetworkContextChange?.(null)
         setStage(stage === 'joining' || stage === 'online' ? 'select' : 'input')
       }
     }
@@ -325,6 +363,7 @@ export function PeerOAuthPairing({
 
   const joinSelected = useCallback(() => {
     if (stage !== 'select' || selected === '') return
+    onNetworkContextChange?.(null)
     void run(async () => {
       await pairing('join', {
         networkId: selected,
@@ -333,15 +372,19 @@ export function PeerOAuthPairing({
       setPending(false)
       setStage('joining')
     })
-  }, [preferredRelayId, run, selected, stage])
+  }, [onNetworkContextChange, preferredRelayId, run, selected, stage])
 
   useEffect(() => {
     if (actionsRef !== undefined) {
       actionsRef.current = {
         cancel: () => { void cancel() },
         join: joinSelected,
-        backToSelect: () => setStage('select'),
+        backToSelect: () => {
+          onNetworkContextChange?.(null)
+          setStage('select')
+        },
         backToStart: () => {
+          onNetworkContextChange?.(null)
           setCreating(false)
           setRenaming('')
           setError('')
@@ -355,7 +398,7 @@ export function PeerOAuthPairing({
       canJoin: stage === 'select' && selected !== '' && networks.find((network) => network.id === selected)?.frozen !== true,
       selectedName: networks.find((network) => network.id === selected)?.name ?? '',
     })
-  }, [actionsRef, busy, cancel, joinSelected, networks, onStateChange, selected, stage])
+  }, [actionsRef, busy, cancel, joinSelected, networks, onNetworkContextChange, onStateChange, selected, stage])
 
   const best = preview?.reduce<RelayProbe | undefined>((current, probe) =>
     probe.rttMs !== null && (current?.rttMs == null || probe.rttMs < current.rttMs) ? probe : current, undefined)
@@ -496,6 +539,12 @@ export function PeerOAuthPairing({
                 submitCreate()
               }}
             >
+              {networks.length === 0 && (
+                <div className="zr-wizard-formStack" style={{ marginBottom: 8 }}>
+                  <strong>{t('wizard.peer.pairing.firstNetworkTitle')}</strong>
+                  <p className="zr-wizard-hint" style={{ margin: 0 }}>{t('wizard.peer.pairing.firstNetworkHint')}</p>
+                </div>
+              )}
               <div className="zr-wizard-fieldGrid2">
                 <div className="zr-wizard-field">
                   <label className="zr-wizard-label" htmlFor="zr-pairing-network-name">{t('wizard.peer.pairing.newName')}</label>
@@ -689,7 +738,10 @@ export function PeerOAuthPairing({
         status={live}
         networkLabel={networks.find((network) => network.id === selected)?.name}
         backLabel={t('wizard.peer.pairing.backNetworks')}
-        onBack={() => setStage('select')}
+        onBack={() => {
+          onNetworkContextChange?.(null)
+          setStage('select')
+        }}
         onDone={onDone}
         onRetest={onRetestLive !== undefined ? () => {
           setRetestLiveBusy(true)
@@ -701,6 +753,13 @@ export function PeerOAuthPairing({
         } : undefined}
         retestBusy={retestLiveBusy}
         hideActions={actionsRef !== undefined}
+        hostedStatus={hostedStatus}
+        hostedStatusNetworkId={hostedStatusNetworkId}
+        hostedPresentation={hostedPresentation}
+        hostedTicket={hostedTicket}
+        hostedTicketBusy={hostedTicketBusy}
+        onMintHostedTicket={onMintHostedTicket}
+        disabled={disabled}
       />}
     </div>
   )

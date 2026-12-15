@@ -6,7 +6,7 @@
  * under `[data-zen-remote="wizard-card"]`.
  *
  * Deliberately NO react-dom portal: `react-dom` is not a seed word of the
- * host browser module table (GW-fix-4 — `check-client-externals` gates the
+ * host browser module table (GW-fix-4 — `test/repo-hygiene.test.mjs` gates the
  * allowlist), so the overlay renders IN PLACE as a `position: fixed`
  * layer. That keeps the plugin version-agnostic; the z-index floor of
  * 1000 clears the Plugins page chrome, and no ancestor of the detail page

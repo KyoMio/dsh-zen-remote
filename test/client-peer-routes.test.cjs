@@ -1442,3 +1442,171 @@ test('CLIENT_PEER_STATUS_ROUTE forwards pauseReason and relayQuotaExhausted when
     await closeServer(server)
   }
 })
+
+function startDirectPeerClientServer(options) {
+  const handler = routes.createClientHandler({
+    admit: () => ({ peer: {} }),
+    getRowConfig: () => makeRow(),
+    ...options,
+  })
+  const server = http.createServer((req, res) => { void handler(req, res) })
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port })))
+}
+
+test('CLIENT_PEER_STATUS_ROUTE computes joinedOfficialViaInvite accurately without disrupting peerEngine', async () => {
+  let leftCalls = 0
+  const { engine } = makePeerEngine({
+    status: {
+      nodeId: 'abcd1234',
+      gatewayState: 'authorized',
+      networkId: '0123456789abcdef',
+      maxPeers: 8,
+      natType: 'cone',
+      peers: [],
+    },
+    leave: async () => { leftCalls += 1; return { gatewaySynced: true } },
+  })
+  let currentPeerNet = { gatewayHttpOrigin: 'https://relay.example.com' }
+  const { server, port } = await startDirectPeerClientServer({
+    getPeerEngine: () => engine,
+    getPeerNetwork: () => currentPeerNet,
+    officialPairingOrigin: 'https://console.example.com',
+  })
+  try {
+    // 1. Official relay host via invite link (different origin from console.*) -> true, engine kept live
+    let res = await request(port, { method: 'GET', path: PEER_STATUS_PATH })
+    assert.equal(res.status, 200)
+    assert.equal(JSON.parse(res.body).joinedOfficialViaInvite, true)
+    assert.equal(JSON.parse(res.body).gatewayState, 'authorized')
+    assert.equal(leftCalls, 0)
+
+    // 2. Same official console origin WITH joinKey -> true
+    currentPeerNet = { gatewayHttpOrigin: 'https://console.example.com', joinKey: 'shared-passphrase' }
+    res = await request(port, { method: 'GET', path: PEER_STATUS_PATH })
+    assert.equal(res.status, 200)
+    assert.equal(JSON.parse(res.body).joinedOfficialViaInvite, true)
+    assert.equal(leftCalls, 0)
+
+    // 3. Official OAuth keyless (console.* with no joinKey) -> omitted / false
+    currentPeerNet = { gatewayHttpOrigin: 'https://console.example.com' }
+    res = await request(port, { method: 'GET', path: PEER_STATUS_PATH })
+    assert.equal(res.status, 200)
+    assert.equal(JSON.parse(res.body).joinedOfficialViaInvite, undefined)
+
+    // 4. Self-hosted gateway -> omitted / false
+    currentPeerNet = { gatewayHttpOrigin: 'https://gw.selfhosted.org', joinKey: 'abc' }
+    res = await request(port, { method: 'GET', path: PEER_STATUS_PATH })
+    assert.equal(res.status, 200)
+    assert.equal(JSON.parse(res.body).joinedOfficialViaInvite, undefined)
+  } finally {
+    await closeServer(server)
+  }
+})
+
+test('CLIENT_PEER_JOIN_ROUTE blocks official hosts across invite, advanced, and gateway modes with official-gateway-use-oauth', async () => {
+  const { calls, engine } = makePeerEngine({})
+  let fetchedUrls = []
+  const { server, port } = await startDirectPeerClientServer({
+    getPeerEngine: () => engine,
+    officialPairingOrigin: 'https://console.example.com',
+    fetchImpl: async (url) => {
+      fetchedUrls.push(String(url))
+      throw new Error('should not contact official gateway via self-hosted join')
+    },
+  })
+  try {
+    const blockedPayloads = [
+      { inviteUri: 'zr-net://console.example.com/0123456789abcdef#secret' },
+      { inviteUri: 'zr-nets://relay.example.com/0123456789abcdef' },
+      { inviteUri: 'zr-net+insecure://example.com/0123456789abcdef' },
+      { mode: 'advanced', gatewayAddress: 'https://console.example.com', networkId: '0123456789abcdef', joinKey: 'abc' },
+      { mode: 'advanced', gatewayAddress: 'relay.example.com:19393', networkId: '0123456789abcdef' },
+      { gatewayUrl: 'https://console.example.com' },
+      { gatewayUrl: 'https://example.com:443', email: 'u@example.com', password: 'pw' },
+    ]
+    for (const payload of blockedPayloads) {
+      const res = await request(port, {
+        method: 'POST',
+        path: PEER_JOIN_PATH,
+        headers: { Origin: `http://127.0.0.1:${port}` },
+        body: payload,
+      })
+      assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(payload)}`)
+      assert.equal(JSON.parse(res.body).error?.code, 'official-gateway-use-oauth', `wrong error code for ${JSON.stringify(payload)}`)
+    }
+    assert.deepEqual(calls, [], 'official host joins must never reach engine.joinNetwork')
+    assert.deepEqual(fetchedUrls, [], 'official host gatewayUrl must never probe /peer/v1/ping')
+
+    // Self-hosted invite still passes straight through
+    const okRes = await request(port, {
+      method: 'POST',
+      path: PEER_JOIN_PATH,
+      headers: { Origin: `http://127.0.0.1:${port}` },
+      body: { inviteUri: 'zr-net://gw.selfhosted.org:19393/0123456789abcdef#secret' },
+    })
+    assert.equal(okRes.status, 200)
+    assert.equal(calls.length, 1)
+  } finally {
+    await closeServer(server)
+  }
+})
+
+test('CLIENT_PEER_JOIN_ROUTE gateway credential path notifies telemetry on joinNetwork success', async () => {
+  const { engine } = makePeerEngine({})
+  let stateChangedCount = 0
+  const { server, port } = await startDirectPeerClientServer({
+    getPeerEngine: () => engine,
+    officialPairingOrigin: 'https://console.example.com',
+    telemetry: {
+      recordSetupStep: () => {},
+      recordError: () => {},
+      incrementCounter: () => {},
+      notifyStateChanged: () => { stateChangedCount += 1 },
+    },
+    fetchImpl: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/peer/v1/ping')) {
+        return new Response(JSON.stringify({ ok: true, data: { gateway: true } }), { status: 200 })
+      }
+      if (target.endsWith('/api/v1/auth/login')) {
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'set-cookie': 'zr_gw_session=tok1; HttpOnly; Path=/' },
+        })
+      }
+      if (target.endsWith('/api/v1/networks')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          data: {
+            networks: [{
+              id: '0123456789abcdef',
+              name: 'Self Net',
+              admissionMode: 'manual',
+              joinUri: 'zr-net://203.0.113.99:19393/0123456789abcdef',
+            }],
+          },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/api/v1/auth/logout')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    },
+  })
+  try {
+    const res = await request(port, {
+      method: 'POST',
+      path: PEER_JOIN_PATH,
+      headers: { Origin: `http://127.0.0.1:${port}` },
+      body: {
+        gatewayUrl: 'http://203.0.113.99:19393',
+        email: 'user@selfhosted.org',
+        password: 'pw',
+      },
+    })
+    assert.equal(res.status, 200)
+    assert.equal(stateChangedCount, 1)
+  } finally {
+    await closeServer(server)
+  }
+})

@@ -11,6 +11,7 @@ import type { LogRingEntry } from './log-ring.js'
 import type { FetchRouteInterceptDiagnostics } from './fetch-route-intercept.js'
 import type { CurrentSessionRead, InterceptDiagnostics } from './intercept.js'
 import type { PluginRouteInterceptDiagnostics } from './plugin-route-intercept.js'
+import { isOfficialGatewayOrigin } from './hosted-pwa/manager.js'
 import { OFFICIAL_PAIRING_ORIGIN } from './official-pairing-origin.js'
 import { sanitizeConsoleOrigin } from './peer/version-sync.js'
 import {
@@ -18,6 +19,7 @@ import {
   buildKeylessInviteUri,
   formatInviteUri,
   isLoopbackOrPrivateHostname,
+  isOfficialGatewayHost,
   parseGatewayJoinInput,
   parseInviteUri,
 } from './peer/crypto.js'
@@ -188,7 +190,9 @@ export interface ClientHandlerOptions {
   getMaxServers?: () => number
   getPeerEngine?: () => PeerEngine | undefined
   getPeerIdentityError?: () => string | undefined
+  getPeerNetwork?: () => { gatewayHttpOrigin: string; joinKey?: string | undefined } | undefined
   getPeerNetworkOrigin?: () => string | undefined
+  officialPairingOrigin?: string | undefined
   pairingStateFile?: string | undefined
   getHostedDiagnostics?: () => Record<string, unknown> | undefined
   telemetry?: TelemetryClient | undefined
@@ -559,7 +563,14 @@ function peerStatusBodyOf(engine: PeerEngine, options: ClientHandlerOptions): Re
     directDemoteReason: peer.directDemoteReason,
     ...(peer.pluginVersion !== undefined ? { pluginVersion: peer.pluginVersion } : {}),
   }))
-  const gatewayOrigin = options.getPeerNetworkOrigin?.()
+  const peerNet = options.getPeerNetwork?.()
+  const gatewayOrigin = peerNet?.gatewayHttpOrigin ?? options.getPeerNetworkOrigin?.()
+  const officialOrigin = options.officialPairingOrigin ?? OFFICIAL_PAIRING_ORIGIN
+  const joinedOfficialViaInvite =
+    status.networkId !== null
+    && peerNet !== undefined
+    && isOfficialGatewayHost(peerNet.gatewayHttpOrigin, officialOrigin)
+    && (!isOfficialGatewayOrigin(peerNet.gatewayHttpOrigin, officialOrigin) || peerNet.joinKey !== undefined)
   const maxServers = effectiveMaxServers(options.pool, options)
   const mountedCount = status.peers.filter((peer) => peer.mounted).length
   const sync = peerSyncBodyOf(status, options.pool)
@@ -594,6 +605,7 @@ function peerStatusBodyOf(engine: PeerEngine, options: ClientHandlerOptions): Re
     peers,
     ...(sync !== undefined ? { sync } : {}),
     ...(versionSync !== undefined ? { versionSync } : {}),
+    ...(joinedOfficialViaInvite ? { joinedOfficialViaInvite: true } : {}),
   }
 }
 
@@ -1078,6 +1090,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           responseJson(res, paired.code === 'limit-reached' ? 409 : 400, { ok: false, code: paired.code })
           return
         }
+        options.telemetry?.notifyStateChanged()
         responseJson(res, 200, {
           ok: true,
           entryId: paired.entry.entryId,
@@ -1108,11 +1121,13 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         const body = await readJsonBody(req)
         if (body.all === true) {
           const removed = pool.unpairAll()
+          if (removed > 0) options.telemetry?.notifyStateChanged()
           responseJson(res, 200, { ok: true, removed })
           return
         }
         if (typeof body.entryId === 'string' && body.entryId !== '') {
           const removed = pool.unpair(body.entryId)
+          if (removed) options.telemetry?.notifyStateChanged()
           responseJson(res, 200, { ok: true, removed: removed ? 1 : 0 })
           return
         }
@@ -1620,6 +1635,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             const result = preferredRelayId === undefined
               ? await engine.joinNetwork(invite, permit)
               : await engine.joinNetwork(invite, permit, { preferredRelayId })
+            if (result.ok) options.telemetry?.notifyStateChanged()
             responseJson(res, result.ok ? 200 : 400, result)
           } else if (body.action === 'cancel') {
             await pairing.cancel()
@@ -1649,6 +1665,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           }
           const body = await readJsonBody(req)
           if (route === CLIENT_PEER_JOIN_ROUTE) {
+            const officialOrigin = options.officialPairingOrigin ?? OFFICIAL_PAIRING_ORIGIN
             if (body.mode === 'advanced') {
               if (typeof body.gatewayAddress !== 'string') {
                 responseJson(res, 400, { ok: false, error: { code: 'bad-adv-gateway' } })
@@ -1662,6 +1679,10 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
                 responseJson(res, 400, { ok: false, error: { code: 'bad-adv-join-key' } })
                 return
               }
+              if (isOfficialGatewayHost(body.gatewayAddress, officialOrigin)) {
+                responseJson(res, 400, { ok: false, error: { code: 'official-gateway-use-oauth' } })
+                return
+              }
               const assembled = assembleInviteUri({
                 gatewayAddress: body.gatewayAddress,
                 networkId: body.networkId,
@@ -1671,8 +1692,13 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
                 responseJson(res, 400, { ok: false, error: { code: assembled.code } })
                 return
               }
+              if (isOfficialGatewayHost(assembled.inviteUri, officialOrigin)) {
+                responseJson(res, 400, { ok: false, error: { code: 'official-gateway-use-oauth' } })
+                return
+              }
               const outcome = await engine.joinNetwork(assembled.inviteUri)
               if (outcome.ok) {
+                options.telemetry?.notifyStateChanged()
                 responseJson(res, 200, { ok: true })
               } else {
                 responseJson(res, 400, { ok: false, error: { code: outcome.code } })
@@ -1697,6 +1723,11 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
                 responseJson(res, 400, { ok: false, error: { code: 'selection-expired' } })
                 return
               }
+              if (isOfficialGatewayHost(selectedEntry.hostname, officialOrigin)) {
+                selectionCache.delete(selectionToken)
+                responseJson(res, 400, { ok: false, error: { code: 'official-gateway-use-oauth' } })
+                return
+              }
               const matched = selectedEntry.networks.find((n) => n.id === requestedNetworkId)
               if (!matched) {
                 responseJson(res, 404, { ok: false, error: { code: 'no-network' } })
@@ -1708,6 +1739,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
                 ? await engine.joinNetwork(synthesizedUri)
                 : await engine.joinNetwork(synthesizedUri, matched.ownerPermit)
               if (outcome.ok) {
+                options.telemetry?.notifyStateChanged()
                 responseJson(res, 200, {
                   ok: true,
                   networkId: matched.id,
@@ -1724,9 +1756,14 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
               responseJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'inviteUri or gatewayUrl (non-empty string) is required' } })
               return
             }
+            if (isOfficialGatewayHost(rawInput, officialOrigin)) {
+              responseJson(res, 400, { ok: false, error: { code: 'official-gateway-use-oauth' } })
+              return
+            }
             if (/^zr-net/i.test(rawInput)) {
               const outcome = await engine.joinNetwork(rawInput)
               if (outcome.ok) {
+                options.telemetry?.notifyStateChanged()
                 responseJson(res, 200, { ok: true })
               } else {
                 responseJson(res, 400, { ok: false, error: { code: outcome.code } })
@@ -1736,6 +1773,10 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             const parsed = parseGatewayJoinInput(rawInput)
             if (parsed === null || parsed.kind === 'invite') {
               responseJson(res, 400, { ok: false, error: { code: 'invalid-invite' } })
+              return
+            }
+            if (isOfficialGatewayHost(parsed.hostname, officialOrigin)) {
+              responseJson(res, 400, { ok: false, error: { code: 'official-gateway-use-oauth' } })
               return
             }
 
@@ -1933,6 +1974,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
               ? await engine.joinNetwork(synthesizedUri)
               : await engine.joinNetwork(synthesizedUri, matched.ownerPermit)
             if (outcome.ok) {
+              options.telemetry?.notifyStateChanged()
               responseJson(res, 200, {
                 ok: true,
                 networkId: matched.id,
@@ -1945,6 +1987,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           }
           if (route === CLIENT_PEER_LEAVE_ROUTE) {
             const out = await engine.leaveNetwork()
+            options.telemetry?.notifyStateChanged()
             const gatewaySynced =
               out !== null && typeof out === 'object' && typeof (out as { gatewaySynced?: unknown }).gatewaySynced === 'boolean'
                 ? (out as { gatewaySynced: boolean }).gatewaySynced

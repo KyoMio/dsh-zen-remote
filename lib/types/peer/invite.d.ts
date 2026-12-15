@@ -51,4 +51,5 @@ export declare function assembleInviteUri(input: {
     ok: false;
     code: AssembleInviteErrorCode;
 };
+export declare function isOfficialGatewayHost(input: string | null | undefined, expectedOrigin: string | null | undefined): boolean;
 //# sourceMappingURL=invite.d.ts.map

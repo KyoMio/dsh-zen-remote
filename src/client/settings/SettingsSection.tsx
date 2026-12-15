@@ -42,11 +42,12 @@ import {
   shouldReloadAfterClientActivation,
   shouldShowPeerVersionPrompt,
   shouldShowRemoteEnvironments,
+  ticketMatchesReadyUrl,
   isRttCapDemotion,
   type PeerStatusDeviceView,
   type PeerStatusView,
 } from '../../client-data/settings-form.ts'
-import { bridgeSectionState, togglePluginConsent } from '../../client-data/plugin-bridge.ts'
+import { bridgeSectionState, pluginBridgeHintKey, togglePluginConsent } from '../../client-data/plugin-bridge.ts'
 import type { PluginBridgeStatusView } from '../../client-data/plugin-bridge.ts'
 import { derivePeerOverviewSummary } from '../../client-data/wizard.ts'
 import { CURRENT_SESSION_STORAGE_KEY, parseCurrentSessionStorage } from '../../client-data/current-session.ts'
@@ -58,6 +59,7 @@ import type {
   ClientConnectionView,
   ClientServerView,
   ClientStatusBody,
+  HostedSuccessTicket,
   SettingsDeviceView,
   SettingsFieldState,
   SettingsFieldView,
@@ -71,6 +73,30 @@ import { qrPngDataUrl } from '../../client-data/qr.ts'
 import { remoteDropDiagnostics } from '../effects/remote-drop.ts'
 import { describeShare } from '../../client-data/shares.ts'
 import type { ShareEntryView, SharesStore } from '../../client-data/shares.ts'
+
+function BridgeDiagnosticRow({
+  row,
+  withPrefix,
+  t,
+}: {
+  row: PluginBridgeStatusView
+  withPrefix: boolean
+  t: PropsLocale<typeof NS>['t']
+}) {
+  const statusText = row.stateKey === 'settings.bridge.stateVersionMismatch'
+    ? t(row.stateKey, { version: row.serverVersion ?? '?' })
+    : t(row.stateKey)
+  const hintKey = pluginBridgeHintKey(row.stateKey)
+  return (
+    <div>
+      <p className="zr-settings-hint" data-invalid={hintKey !== undefined ? 'true' : undefined}>
+        {withPrefix ? `${t('settings.bridge.title')} · ` : ''}
+        {row.plugin} · {row.localVersion !== '' ? `v${row.localVersion}` : '—'} · {statusText}
+      </p>
+      {hintKey !== undefined && <p className="zr-settings-hint">{t(hintKey)}</p>}
+    </div>
+  )
+}
 
 export interface SettingsSectionProps extends PropsRuntime<'plugins.row.config'>, PropsLocale<typeof NS> {
   config: ZenRemoteSettingsForm
@@ -363,7 +389,8 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const [hostedUrlCopied, setHostedUrlCopied] = useState(false)
   const [hostedTicketBusy, setHostedTicketBusy] = useState(false)
   const [hostedTicketCopied, setHostedTicketCopied] = useState(false)
-  const [hostedTicketBox, setHostedTicketBox] = useState<{ loginUrl: string; qrDataUrl: string | null; expiresAt: number } | null>(null)
+  const [hostedTicketBox, setHostedTicketBox] = useState<HostedSuccessTicket | null>(null)
+  const hostedTicketSeqRef = useRef(0)
 
   const [pairUrl, setPairUrl] = useState('')
   const [pairUrlTouched, setPairUrlTouched] = useState(false)
@@ -557,6 +584,26 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     return () => { window.clearInterval(timer) }
   }, [peerRole, loadPeerStatus])
 
+  const hostedMatchesPeer = !peerRole
+    || hostedGateway?.networkId === undefined
+    || (peerView?.networkId !== undefined && peerView.networkId !== '' && hostedGateway.networkId === peerView.networkId)
+  const effectiveHostedReadyUrl = hostedMatchesPeer ? hostedPresentation.readyUrl : null
+  const activeHostedTicketBox = hostedTicketBox !== null
+    && hostedTicketBox.expiresAt > now
+    && effectiveHostedReadyUrl !== null
+    && ticketMatchesReadyUrl(
+      hostedTicketBox,
+      effectiveHostedReadyUrl,
+      peerRole ? peerView?.networkId : (hostedGateway?.networkId ?? undefined),
+      hostedGateway?.routeId ?? null,
+    )
+    ? hostedTicketBox
+    : null
+  useEffect(() => {
+    hostedTicketSeqRef.current += 1
+    setHostedTicketBox(null)
+  }, [peerView?.networkId, hostedGateway?.networkId, hostedGateway?.routeId, effectiveHostedReadyUrl])
+
   const peerSummary = peerView !== undefined
     ? derivePeerOverviewSummary(peerView.peers, {
         maxServers: peerView.maxServers,
@@ -738,11 +785,12 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const pairingShown = data?.pairing !== null && data?.pairing !== undefined
     || (freshPairing !== null && freshPairing.expiresAt > now)
   const hasPendingHosted = (hostedGateway?.pendingApprovals?.length ?? 0) > 0
+  const hasActiveHostedTicket = activeHostedTicketBox !== null
   useEffect(() => {
-    if (!pairingShown && !clientCountingDown && !hasPendingHosted) return
+    if (!pairingShown && !clientCountingDown && !hasPendingHosted && !hasActiveHostedTicket) return
     const timer = window.setInterval(() => { setNow(Date.now()) }, 1000)
     return () => { window.clearInterval(timer) }
-  }, [pairingShown, clientCountingDown, hasPendingHosted])
+  }, [pairingShown, clientCountingDown, hasPendingHosted, hasActiveHostedTicket])
 
   useEffect(() => {
     if (statusPoll !== 'admin' || hostedGateway?.enabled !== true) return
@@ -1842,11 +1890,11 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
 
       {!clientRole && (
         <div className="zr-settings-card">
-          {hostedPresentation.readyUrl !== null ? (
+          {effectiveHostedReadyUrl !== null ? (
             <div className="zr-settings-field" data-zen-remote="settings-hosted-ready">
               <div className="zr-settings-head">
                 <span className="zr-settings-head-title">
-                  {t('wizard.peer.pwaHostedReady', { url: hostedPresentation.readyUrl })}
+                  {t('wizard.peer.pwaHostedReady', { url: effectiveHostedReadyUrl })}
                 </span>
               </div>
               <div className="zr-settings-device-actions">
@@ -1856,21 +1904,42 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                   disabled={!localOps || hostedTicketBusy}
                   onClick={() => {
                     if (hostedTicketBusy || !localOps) return
+                    const expectedNetId = peerRole ? (peerView?.networkId ?? null) : (hostedGateway?.networkId ?? null)
+                    if (peerRole && hostedGateway?.networkId !== undefined && (expectedNetId === null || expectedNetId === '' || hostedGateway.networkId !== expectedNetId)) return
+                    const expectedRouteId = hostedGateway?.routeId ?? null
+                    const scopeNetworkId = hostedGateway?.networkId === undefined ? undefined : expectedNetId
+                    const seq = ++hostedTicketSeqRef.current
                     setHostedTicketBusy(true)
                     setHostedTicketCopied(false)
                     void fetch(ADMIN_HOSTED_TICKET_ROUTE, {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({}),
+                      body: JSON.stringify({
+                        ...(scopeNetworkId ? { networkId: scopeNetworkId } : {}),
+                        ...(expectedRouteId ? { routeId: expectedRouteId } : {}),
+                      }),
                     })
                       .then(async (res) => {
                         if (!res.ok) return
-                        const body = (await res.json()) as { ok?: unknown; loginUrl?: unknown; expiresAt?: unknown }
+                        const body = (await res.json()) as {
+                          ok?: unknown
+                          loginUrl?: unknown
+                          expiresAt?: unknown
+                          networkId?: unknown
+                          routeId?: unknown
+                        }
+                        if (seq !== hostedTicketSeqRef.current) return
                         if (body?.ok === true && typeof body.loginUrl === 'string' && body.loginUrl !== '' && typeof body.expiresAt === 'number') {
+                          const responseNetId = typeof body.networkId === 'string' && body.networkId !== '' ? body.networkId : null
+                          const responseRouteId = typeof body.routeId === 'string' && body.routeId !== '' ? body.routeId : null
+                          if (expectedNetId && responseNetId !== null && responseNetId !== expectedNetId) return
+                          if (expectedRouteId && responseRouteId !== null && responseRouteId !== expectedRouteId) return
                           setHostedTicketBox({
                             loginUrl: body.loginUrl,
                             qrDataUrl: qrPngDataUrl(body.loginUrl, { scale: 5, margin: 3 }),
                             expiresAt: body.expiresAt,
+                            ...(responseNetId !== null ? { networkId: responseNetId } : scopeNetworkId ? { networkId: scopeNetworkId } : {}),
+                            ...(responseRouteId !== null ? { routeId: responseRouteId } : expectedRouteId ? { routeId: expectedRouteId } : {}),
                           })
                           setNow(Date.now())
                         }
@@ -1885,8 +1954,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                   variant="ghost"
                   size="sm"
                   onClick={() => {
-                    if (hostedPresentation.readyUrl === null) return
-                    void copyTextToClipboard(hostedPresentation.readyUrl).then((ok) => {
+                    void copyTextToClipboard(effectiveHostedReadyUrl).then((ok) => {
                       if (ok) {
                         setHostedUrlCopied(true)
                         window.setTimeout(() => setHostedUrlCopied(false), 1800)
@@ -1897,23 +1965,23 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                   {hostedUrlCopied ? t('wizard.card.copied') : t('wizard.peer.pwaCopyUrl')}
                 </Button>
               </div>
-              {hostedTicketBox !== null && hostedTicketBox.expiresAt > now && (
+              {activeHostedTicketBox !== null && (
                 <div className="zr-settings-ticket" data-zen-remote="settings-hosted-ticket">
                   <span className="zr-settings-head-title">{t('wizard.peer.pwaTicketTitle')}</span>
-                  {hostedTicketBox.qrDataUrl !== null && (
+                  {activeHostedTicketBox.qrDataUrl !== null && (
                     <img
-                      src={hostedTicketBox.qrDataUrl}
+                      src={activeHostedTicketBox.qrDataUrl}
                       alt={t('wizard.peer.pwaTicketTitle')}
                       width={148}
                       height={148}
                     />
                   )}
-                  <span className="zr-settings-hint">{hostedTicketBox.loginUrl}</span>
+                  <span className="zr-settings-hint">{activeHostedTicketBox.loginUrl}</span>
                   <Button
                     variant="ghost"
                     size="sm"
                     onClick={() => {
-                      void copyTextToClipboard(hostedTicketBox.loginUrl).then((ok) => {
+                      void copyTextToClipboard(activeHostedTicketBox.loginUrl).then((ok) => {
                         if (ok) {
                           setHostedTicketCopied(true)
                           window.setTimeout(() => setHostedTicketCopied(false), 1800)
@@ -2322,12 +2390,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                     <label>{t('settings.bridge.title')}</label>
                   </div>
                   {clientView.pluginBridge.map((row: PluginBridgeStatusView) => (
-                    <p key={row.plugin} className="zr-settings-hint">
-                      {row.plugin} · {row.localVersion !== '' ? `v${row.localVersion}` : '—'} ·{' '}
-                      {row.stateKey === 'settings.bridge.stateVersionMismatch'
-                        ? t(row.stateKey, { version: row.serverVersion ?? '?' })
-                        : t(row.stateKey)}
-                    </p>
+                    <BridgeDiagnosticRow key={row.plugin} row={row} withPrefix={false} t={t} />
                   ))}
                 </div>
               )}
@@ -2360,12 +2423,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                         </p>
                       ))}
                       {server.pluginBridge.map((row: PluginBridgeStatusView) => (
-                        <p key={row.plugin} className="zr-settings-hint">
-                          {t('settings.bridge.title')} · {row.plugin} · {row.localVersion !== '' ? `v${row.localVersion}` : '—'} ·{' '}
-                          {row.stateKey === 'settings.bridge.stateVersionMismatch'
-                            ? t(row.stateKey, { version: row.serverVersion ?? '?' })
-                            : t(row.stateKey)}
-                        </p>
+                        <BridgeDiagnosticRow key={row.plugin} row={row} withPrefix t={t} />
                       ))}
                     </div>
                   ))}

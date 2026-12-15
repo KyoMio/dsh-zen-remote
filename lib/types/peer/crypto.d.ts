@@ -16,7 +16,7 @@ export declare function deriveNodeIdFromPublicKey(publicKeyHex: string): string;
  * `publicKeyHex` — the whole PKI of the peer network in one line.
  */
 export declare function verifySelfCertifyingNodeId(nodeId: string, publicKeyHex: string): boolean;
-export { assembleInviteUri, buildKeylessInviteUri, formatInviteUri, isLoopbackOrPrivateHostname, parseGatewayJoinInput, parseInviteUri, PEER_INVITE_DEFAULT_PORT, } from './invite.js';
+export { assembleInviteUri, buildKeylessInviteUri, formatInviteUri, isLoopbackOrPrivateHostname, isOfficialGatewayHost, parseGatewayJoinInput, parseInviteUri, PEER_INVITE_DEFAULT_PORT, } from './invite.js';
 export type { AssembleInviteErrorCode, ParsedGatewayJoinInput, ParsedInviteUri } from './invite.js';
 export declare function signGatewayChallenge(params: {
     privateKeyHex: string;

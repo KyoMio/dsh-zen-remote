@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { isPlainObject as isSharedPlainObject } from '../plain-object.js'
 
 export const TELEMETRY_SCHEMA_VERSION = 1 as const
 export const MAX_TELEMETRY_BATCH_EVENTS = 20
@@ -128,6 +129,11 @@ export const TELEMETRY_ERROR_CODES = [
   'webrtc_failed',
   'shape_mismatch',
   'bridge_refused',
+  'bridge_not_consented',
+  'bridge_version_mismatch',
+  'bridge_not_on_server',
+  'bridge_route_denied',
+  'bridge_offline',
   'push_failed',
   'share_export_failed',
   'upload_failed',
@@ -234,8 +240,8 @@ const COUNTER_KEYS: readonly (keyof TelemetryDailyCounters)[] = [
   'cliStatusRuns',
 ]
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+function isStrictPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!isSharedPlainObject(value)) return false
   const proto = Object.getPrototypeOf(value)
   if (proto === null || proto === Object.prototype) return true
   return proto.constructor?.name === 'Object' && Object.getPrototypeOf(proto) === null
@@ -298,7 +304,7 @@ function parseHeartbeatEvent(raw: Record<string, unknown>): TelemetryHeartbeatEv
   if (!isEnumValue(raw.gatewayKind, TELEMETRY_GATEWAY_KINDS)) return null
   if (!isEnumValue(raw.ingressMode, TELEMETRY_INGRESS_MODES)) return null
 
-  if (!isPlainObject(raw.flags) || !hasAllowedKeys(raw.flags, FLAG_KEYS)) return null
+  if (!isStrictPlainObject(raw.flags) || !hasAllowedKeys(raw.flags, FLAG_KEYS)) return null
   const flags = {} as TelemetryHeartbeatFlags
   for (const key of FLAG_KEYS) {
     const val = raw.flags[key]
@@ -306,14 +312,14 @@ function parseHeartbeatEvent(raw: Record<string, unknown>): TelemetryHeartbeatEv
     flags[key] = val
   }
 
-  if (!isPlainObject(raw.buckets) || !hasAllowedKeys(raw.buckets, ['pairedServers', 'sharedSessions', 'peerDevices'])) {
+  if (!isStrictPlainObject(raw.buckets) || !hasAllowedKeys(raw.buckets, ['pairedServers', 'sharedSessions', 'peerDevices'])) {
     return null
   }
   if (!isEnumValue(raw.buckets.pairedServers, PAIRED_SERVERS_BUCKETS)) return null
   if (!isEnumValue(raw.buckets.sharedSessions, SHARED_SESSIONS_BUCKETS)) return null
   if (!isEnumValue(raw.buckets.peerDevices, PEER_DEVICES_BUCKETS)) return null
 
-  if (!isPlainObject(raw.dailyCounters) || !hasAllowedKeys(raw.dailyCounters, COUNTER_KEYS)) return null
+  if (!isStrictPlainObject(raw.dailyCounters) || !hasAllowedKeys(raw.dailyCounters, COUNTER_KEYS)) return null
   const dailyCounters = {} as TelemetryDailyCounters
   for (const key of COUNTER_KEYS) {
     const val = raw.dailyCounters[key]
@@ -413,7 +419,7 @@ function parseErrorEvent(raw: Record<string, unknown>): TelemetryErrorEvent | nu
 }
 
 export function parseTelemetryBatch(input: unknown): TelemetryBatch | null {
-  if (!isPlainObject(input)) return null
+  if (!isStrictPlainObject(input)) return null
   if (!hasAllowedKeys(input, ['schemaVersion', 'installHash', 'events'])) return null
   if (input.schemaVersion !== TELEMETRY_SCHEMA_VERSION) return null
   if (typeof input.installHash !== 'string' || !HEX_16_RE.test(input.installHash)) return null
@@ -422,7 +428,7 @@ export function parseTelemetryBatch(input: unknown): TelemetryBatch | null {
 
   const events: TelemetryEvent[] = []
   for (const item of input.events) {
-    if (!isPlainObject(item)) return null
+    if (!isStrictPlainObject(item)) return null
     let parsed: TelemetryEvent | null = null
     if (item.type === 'heartbeat') parsed = parseHeartbeatEvent(item)
     else if (item.type === 'setup_step') parsed = parseSetupStepEvent(item)

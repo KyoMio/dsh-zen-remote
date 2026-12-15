@@ -115,4 +115,52 @@ export declare function rewriteRemoteApiUrl(input: unknown, method: string, base
  * @returns uninstaller function for this install generation.
  */
 export declare function installRemoteApiFetch(host: FetchHost, options?: InstallRemoteApiFetchOptions): () => void;
+export interface RemoteWebSocketGuardState {
+    isRemoteSession: boolean;
+    remoteStatusReady: boolean;
+    bridged: boolean;
+    classifySession?: (sessionId: string) => {
+        isRemote: boolean;
+        bridged: boolean;
+    };
+}
+export interface WebSocketHost {
+    WebSocket: typeof WebSocket;
+    location: {
+        href: string;
+    };
+    document?: {
+        baseURI?: string;
+    };
+    __DSH_TRANSPORT__?: {
+        streamBaseUrl?: string;
+        apiBaseUrl?: string;
+    };
+}
+export interface InstallRemoteWebSocketGuardOptions {
+    getState: () => RemoteWebSocketGuardState;
+    matchPath: (pathname: string) => boolean;
+}
+export declare function resolveWebSocketBaseHref(host: Pick<WebSocketHost, 'location' | 'document' | '__DSH_TRANSPORT__'>): string;
+export declare function resolveSameOriginWebSocketTarget(url: unknown, baseHref: string): {
+    pathname: string;
+    searchParams: URLSearchParams;
+} | undefined;
+/**
+ * Resolve a WebSocket constructor argument against `baseHref` and return its
+ * normalized pathname only when it targets the same host with matching HTTP/WS scheme.
+ */
+export declare function resolveSameOriginWebSocketPathname(url: unknown, baseHref: string): string | undefined;
+/**
+ * Circuit-breaker check: short-circuit same-origin WebSocket routes matched
+ * by `matchPath` after remote status has answered (`remoteStatusReady`),
+ * allowing explicit local-session sockets even while an unbridged remote session is active.
+ */
+export declare function shouldBlockRemoteWebSocket(url: unknown, baseHref: string, state: RemoteWebSocketGuardState, matchPath: (pathname: string) => boolean): boolean;
+/**
+ * Wrap `host.WebSocket` so confirmed-unbridged remote plugin sockets matching
+ * `options.matchPath` fail fast locally instead of spamming the host upgrade
+ * route. Returns an ownership-checked uninstaller.
+ */
+export declare function installRemoteWebSocketGuard(host: WebSocketHost, options: InstallRemoteWebSocketGuardOptions): () => void;
 //# sourceMappingURL=remote-fetch.d.ts.map

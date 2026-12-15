@@ -1,3 +1,5 @@
+import { isOfficialGatewayHost } from '../peer/crypto.js';
+export { isOfficialGatewayHost };
 import { type HostedPwaGuidance, type HostedPwaTunnelMode } from './guidance.js';
 export interface HostedAssignment {
     enabled: boolean;
@@ -68,6 +70,7 @@ export declare class HostedPwaManager {
     start(): void;
     stop(): void;
     syncNow(): Promise<HostedAssignment | null>;
+    clearLocalRoute(): Promise<void>;
     syncOnce(): Promise<HostedAssignment | null>;
     redeemGrant(grant: string, routeIdOverride?: string): Promise<{
         ok: boolean;

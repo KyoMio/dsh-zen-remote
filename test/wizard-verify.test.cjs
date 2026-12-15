@@ -1,6 +1,7 @@
 'use strict'
 const { test, before } = require('node:test')
 const assert = require('node:assert')
+const fs = require('node:fs')
 const http = require('node:http')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
@@ -317,4 +318,215 @@ test('check: pending until newcomer, cookie verdict, expiry, fingerprint drift, 
     assert.equal(checked.result, 'pass')
     assert.equal(checked.deviceId, 'dev-desktop')
   }
+})
+
+test('D-P2-2: concurrent check() calls snapshot session safely without TypeError when one clears session', async (t) => {
+  let reqCount = 0
+  let releaseFirstStatus
+  const firstStatusEntered = new Promise((resolve) => { releaseFirstStatus = { notify: resolve } })
+  let resumeFirstStatus
+  const firstStatusGate = new Promise((resolve) => { resumeFirstStatus = resolve })
+  const devices = []
+
+  const raceSrv = await serve((req, res) => {
+    const pathname = String(req.url).split('?')[0]
+    if (pathname === '/lan-gate/pair' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, code: 'RACE1234', expiresAt: Date.now() + 60_000, role: 'web' }))
+      return
+    }
+    if (pathname === '/lan-gate/status') {
+      reqCount += 1
+      if (reqCount === 1) {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ state: 'running', port: 3088, devices: [], lastWebClaim: null }))
+        return
+      }
+      if (reqCount === 2) {
+        releaseFirstStatus.notify()
+        void firstStatusGate.then(() => {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ state: 'running', port: 3088, devices: [], lastWebClaim: null }))
+        })
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        state: 'running',
+        port: 3088,
+        devices,
+        lastWebClaim: { id: 'dev-race', secure: true, at: 1700000012000 },
+      }))
+      return
+    }
+    res.writeHead(404)
+    res.end('{}')
+  })
+  t.after(() => raceSrv.server.close())
+
+  const manager = verify.createVerificationManager({
+    gatewayBase: `http://127.0.0.1:${raceSrv.port}`,
+    getValues: () => ({
+      role: 'host',
+      port: raceSrv.port,
+      host: '127.0.0.1',
+      ingressMode: 'caddy',
+      ingressDomain: 'dsh.example.com',
+      ingressHttpsPort: 443,
+      ingressPublicUrl: '',
+      trustedProxies: '',
+    }),
+    probe: async () => GOOD_PROBE,
+  })
+
+  const started = await manager.start({ publicUrl: 'https://dsh.example.com' })
+  assert.equal(started.ok, true)
+
+  const check1 = manager.check()
+  await firstStatusEntered
+  devices.push({ id: 'dev-race', role: 'web' })
+  const check2 = await manager.check()
+  assert.deepEqual(check2, { result: 'pass', deviceId: 'dev-race', at: 1700000012000 })
+  assert.equal(manager.hasSession(), false)
+
+  resumeFirstStatus()
+  const r1 = await check1
+  assert.deepEqual(r1, { result: 'not-started' })
+})
+
+test('E-P2-1: code-scoped check({ code }) replays terminal pass within TTL, preserves bare check() contract, and clears on start()', async () => {
+  let nowMs = 1_700_000_000_000
+  const devices = [{ id: 'dev-old', role: 'web' }]
+  let lastWebClaim = null
+  let pairSeq = 0
+
+  const manager = verify.createVerificationManager({
+    gatewayBase: 'http://mock-gw.local',
+    now: () => nowMs,
+    probe: async () => GOOD_PROBE,
+    getValues: () => ({
+      role: 'host',
+      port: 3088,
+      host: '127.0.0.1',
+      ingressMode: 'caddy',
+      ingressDomain: 'dsh.example.com',
+      ingressHttpsPort: 443,
+      ingressPublicUrl: '',
+      trustedProxies: '',
+    }),
+    fetchImpl: async (url, init) => {
+      const pathname = new URL(url).pathname
+      if (pathname === '/lan-gate/status') {
+        return new Response(JSON.stringify({ state: 'running', port: 3088, devices, lastWebClaim }), { status: 200 })
+      }
+      if (pathname === '/lan-gate/pair' && (init?.method ?? 'GET') === 'POST') {
+        pairSeq += 1
+        return new Response(JSON.stringify({ ok: true, code: `CODE-${pairSeq}`, expiresAt: nowMs + 600_000, role: 'web' }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    },
+  })
+
+  const s1 = await manager.start({ publicUrl: 'https://dsh.example.com' })
+  assert.equal(s1.ok, true)
+  devices.push({ id: 'dev-new', role: 'web' })
+  lastWebClaim = { id: 'dev-new', secure: true, at: nowMs + 500 }
+
+  assert.deepEqual(await manager.check({ code: 'CODE-1' }), { result: 'pass', deviceId: 'dev-new', at: nowMs + 500 })
+  assert.equal(manager.hasSession(), false)
+  // Code-scoped replay survives dropped response within TTL
+  assert.deepEqual(await manager.check({ code: 'CODE-1' }), { result: 'pass', deviceId: 'dev-new', at: nowMs + 500 })
+  // Mismatched code or bare check() still answers not-started
+  assert.deepEqual(await manager.check({ code: 'WRONG' }), { result: 'not-started' })
+  assert.deepEqual(await manager.check(), { result: 'not-started' })
+
+  // Replay expires after TTL (60_000 ms)
+  nowMs += 60_000
+  assert.deepEqual(await manager.check({ code: 'CODE-1' }), { result: 'not-started' })
+
+  // Starting a new session immediately clears prior session's terminal replay even within TTL
+  devices.push({ id: 'dev-second', role: 'web' })
+  lastWebClaim = { id: 'dev-second', secure: true, at: nowMs + 100 }
+  const s2 = await manager.start({ publicUrl: 'https://dsh.example.com' })
+  assert.equal(s2.ok, true)
+  // Force a stale session to populate lastTerminal for CODE-2:
+  assert.deepEqual(await manager.check({ code: 'CODE-2' }), { result: 'pending' })
+  devices.push({ id: 'dev-second-claim', role: 'web' })
+  lastWebClaim = { id: 'dev-second-claim', secure: true, at: nowMs + 200 }
+  assert.deepEqual(await manager.check({ code: 'CODE-2' }), { result: 'pass', deviceId: 'dev-second-claim', at: nowMs + 200 })
+  const s3 = await manager.start({ publicUrl: 'https://dsh.example.com' })
+  assert.equal(s3.ok, true)
+  assert.deepEqual(await manager.check({ code: 'CODE-2' }), { result: 'pending' })
+  nowMs += 600_000
+  assert.deepEqual(await manager.check({ code: 'CODE-3' }), { result: 'code-expired' })
+  assert.equal(manager.hasSession(), false)
+  assert.deepEqual(await manager.check({ code: 'CODE-2' }), { result: 'not-started' })
+})
+
+test('F-P2-1: wizard route forwards ?code= to verify.check and src/index.ts forwards options', async (t) => {
+  const routesMod = await load('wizard/routes.js')
+  const indexSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'index.ts'), 'utf8')
+  assert.match(indexSource, /check:\s*\(options\)\s*=>\s*verification\.check\(options\)/)
+  assert.doesNotMatch(indexSource, /check:\s*\(\)\s*=>\s*verification\.check\(\)/)
+
+  let nowMs = 1_700_000_000_000
+  const devices = [{ id: 'dev-old', role: 'web' }]
+  let lastWebClaim = null
+  const manager = verify.createVerificationManager({
+    gatewayBase: 'http://mock-gw.local',
+    now: () => nowMs,
+    probe: async () => GOOD_PROBE,
+    getValues: () => ({
+      role: 'host',
+      port: 3088,
+      host: '127.0.0.1',
+      ingressMode: 'caddy',
+      ingressDomain: 'dsh.example.com',
+      ingressHttpsPort: 443,
+      ingressPublicUrl: '',
+      trustedProxies: '',
+    }),
+    fetchImpl: async (url, init) => {
+      const pathname = new URL(url).pathname
+      if (pathname === '/lan-gate/status') {
+        return new Response(JSON.stringify({ state: 'running', port: 3088, devices, lastWebClaim }), { status: 200 })
+      }
+      if (pathname === '/lan-gate/pair' && (init?.method ?? 'GET') === 'POST') {
+        return new Response(JSON.stringify({ ok: true, code: 'CODE-1', expiresAt: nowMs + 600_000, role: 'web' }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    },
+  })
+
+  const handler = routesMod.createWizardHandler({
+    admit: () => ({ peer: {} }),
+    getConfig: () => ({ values: {}, sources: {} }),
+    verify: {
+      start: (input) => manager.start(input),
+      check: (options) => manager.check(options),
+    },
+  })
+  const srv = await serve((req, res) => { void handler(req, res) })
+  t.after(() => srv.server.close())
+
+  const base = `http://127.0.0.1:${srv.port}`
+  const started = await (await fetch(`${base}${routesMod.WIZARD_VERIFY_ROUTE}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ publicUrl: 'https://dsh.example.com' }),
+  })).json()
+  assert.equal(started.ok, true)
+  assert.equal(started.pairingCode, 'CODE-1')
+
+  devices.push({ id: 'dev-route', role: 'web' })
+  lastWebClaim = { id: 'dev-route', secure: true, at: nowMs + 250 }
+
+  const first = await (await fetch(`${base}${routesMod.WIZARD_VERIFY_ROUTE}?code=CODE-1`)).json()
+  assert.deepEqual(first, { result: 'pass', deviceId: 'dev-route', at: nowMs + 250 })
+
+  const replay = await (await fetch(`${base}${routesMod.WIZARD_VERIFY_ROUTE}?code=CODE-1`)).json()
+  assert.deepEqual(replay, { result: 'pass', deviceId: 'dev-route', at: nowMs + 250 })
+
+  const bare = await (await fetch(`${base}${routesMod.WIZARD_VERIFY_ROUTE}`)).json()
+  assert.deepEqual(bare, { result: 'not-started' })
 })

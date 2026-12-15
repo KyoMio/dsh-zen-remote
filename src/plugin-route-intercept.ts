@@ -9,6 +9,7 @@ import { fromVirtual, isVirtual, toVirtual } from './virtual-id.js'
 import { encodeRfc6455Frame, parseRfc6455Frames, type Rfc6455Frame } from './plugin-tunnel.js'
 import type { NormalizedAdapter, NormalizedAdapterRoute, AdapterIdHit, AdapterVerdict, AdapterRemoteVerdict } from './plugin-adapter-core.js'
 import { adapterPathMatches, classifyAdapterRequest, locateAdapterIds, rewriteAdapterRequest, adapterOwnsRegistryEntry, MAX_ADAPTER_RESPONSE_BUFFER_BYTES, ADAPTER_RESPONSE_HEADER_ALLOWLIST, AdapterMultiValueQueryError } from './plugin-adapter-core.js'
+import { isPlainObject as isRecord } from './plain-object.js'
 
 /** The RFC 6455 handshake GUID — the SHA-1 input of Sec-WebSocket-Accept. */
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
@@ -25,10 +26,6 @@ const HEADER_END = Buffer.from('\r\n\r\n', 'utf8')
  * lib/index.js:467-478 and 298-308; the probe verified them on real
  * 0.2.0-rc.2 / 0.2.1-alpha.2 instances). */
 export type WebServerShapeCheck = { ok: true } | { ok: false; reasons: string[] }
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 /** PB-22: the rewriteIds deep scan — every string in the parsed JSON that is
  * EXACTLY a key of `known` becomes its virtual form; everything else passes
@@ -375,6 +372,10 @@ export interface InstallPluginRouteInterceptOptions {
   /** Throttle window (ms) for repeated `plugin route/upgrade refused` `log` lines
    * keyed by `${kind}:${plugin}:${reason}`; defaults to 5 minutes (`0` disables). */
   refusalLogWindowMs?: number
+  /** Throttle window (ms) for `onTelemetryRefusal` on repeated WebSocket
+   * upgrade refusals keyed by `${plugin}:${reason}`; defaults to 5 minutes
+   * (`0` disables). */
+  refusalTelemetryWindowMs?: number
   now?: () => number
   onTelemetryRefusal?: (reason: string) => void
 }
@@ -387,6 +388,7 @@ export interface PluginRouteInterceptHandle {
 const MAX_FAILURES = 10
 
 const DEFAULT_REFUSAL_LOG_WINDOW_MS = 5 * 60_000
+const DEFAULT_REFUSAL_TELEMETRY_WINDOW_MS = 5 * 60_000
 
 interface DeclaredHit {
   plugin: string
@@ -554,8 +556,32 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
     options.refusalLogWindowMs !== undefined && Number.isFinite(options.refusalLogWindowMs) && options.refusalLogWindowMs >= 0
       ? options.refusalLogWindowMs
       : DEFAULT_REFUSAL_LOG_WINDOW_MS
+  const refusalTelemetryWindowMs =
+    options.refusalTelemetryWindowMs !== undefined && Number.isFinite(options.refusalTelemetryWindowMs) && options.refusalTelemetryWindowMs >= 0
+      ? options.refusalTelemetryWindowMs
+      : DEFAULT_REFUSAL_TELEMETRY_WINDOW_MS
   const now = options.now ?? Date.now
   const refusalLogGate = new Map<string, { lastLoggedAt: number; suppressed: number }>()
+  const refusalTelemetryWsGate = new Map<string, number>()
+
+  const emitTelemetryRefusal = (reason: string): void => {
+    try { options.onTelemetryRefusal?.(reason) } catch {}
+  }
+
+  const emitTelemetryWsRefusal = (plugin: string, reason: string): void => {
+    if (options.onTelemetryRefusal === undefined) return
+    if (refusalTelemetryWindowMs <= 0) {
+      emitTelemetryRefusal(reason)
+      return
+    }
+    const ts = now()
+    const key = `${plugin}:${reason}`
+    const lastAt = refusalTelemetryWsGate.get(key)
+    if (lastAt === undefined || ts - lastAt >= refusalTelemetryWindowMs || ts < lastAt) {
+      refusalTelemetryWsGate.set(key, ts)
+      emitTelemetryRefusal(reason)
+    }
+  }
 
   /** Throttle repeated identical refusal `log` lines over `refusalLogWindowMs`
    * so high-frequency polling does not wash out the diagnostic ring; repeats
@@ -588,8 +614,9 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
    * hand-written HTTP — same shape, same marker, then the socket dies
    * without the local plugin ever seeing the connection. */
   const answerUnbridgedSocket = (socket: Socket, plugin: string, reason: string): void => {
-    recordRefusal(plugin, reason)
+    recordRefusal(plugin, reason, false)
     logRefusal('upgrade', plugin, reason)
+    emitTelemetryWsRefusal(plugin, reason)
     const body = Buffer.from(JSON.stringify({ ok: false, error: { code: 'zr-plugin-unbridged', reason, plugin } }), 'utf8')
     try {
       socket.write(
@@ -605,12 +632,12 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
     }
   }
 
-  const recordRefusal = (plugin: string, reason: string): void => {
+  const recordRefusal = (plugin: string, reason: string, emitTelemetry = true): void => {
     refused += 1
     refusalsByReason[reason] = (refusalsByReason[reason] ?? 0) + 1
     if (recentFailures.length >= MAX_FAILURES) recentFailures.shift()
     recentFailures.push({ time: new Date().toISOString(), plugin, reason })
-    try { options.onTelemetryRefusal?.(reason) } catch {}
+    if (emitTelemetry) emitTelemetryRefusal(reason)
   }
 
   const answerUnbridged = (res: ServerResponse, plugin: string, reason: string): void => {
@@ -2065,8 +2092,9 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
       // The post-101 refusal channel: the handshake is OUT, so no HTTP
       // status fits anymore — the refusal is recorded and the socket dies.
       const refuseAndDie = (reason: string): void => {
-        recordRefusal(plugin, reason)
+        recordRefusal(plugin, reason, false)
         logRefusal('upgrade', plugin, reason)
+        emitTelemetryWsRefusal(plugin, reason)
         destroySocket()
       }
       // The deny wall (the HTTP halves' current-session rule, pre-101 — the

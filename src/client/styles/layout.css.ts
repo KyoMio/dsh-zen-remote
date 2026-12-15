@@ -1,6 +1,6 @@
 import { CONVERSATION_HEADER } from '../compat/conversation-header.ts'
 
-// layout — split from src/client/mobile.css.ts (2026-08-16), order preserved.
+// layout — split from the former mobile stylesheet (2026-08-16), order preserved.
 // Do not reorder: styles/index.ts concatenates in this exact order.
 
 export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */

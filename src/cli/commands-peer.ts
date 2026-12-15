@@ -2,7 +2,7 @@ import { promptOrFail, MissingRequiredOptionError } from './bootstrap.js'
 import { parseGatewayJoinInput } from '../peer/crypto.js'
 import type { ParsedGatewayJoinInput } from '../peer/crypto.js'
 import { OFFICIAL_PAIRING_ORIGIN } from '../official-pairing-origin.js'
-import { isOfficialGatewayOrigin } from '../hosted-pwa/manager.js'
+import { isOfficialGatewayHost, isOfficialGatewayOrigin } from '../hosted-pwa/manager.js'
 import {
   CLIENT_PEER_STATUS_ROUTE,
   CLIENT_PEER_JOIN_ROUTE,
@@ -298,6 +298,49 @@ async function resolveInvite(ctx: CliExecutionContext): Promise<{ raw: string; p
  */
 export interface PeerJoinHooks {
   onPathPicked?: (path: 'official_oauth' | 'self_hosted_invite') => Promise<void> | void
+  officialPairingOrigin?: string | undefined
+  roleAlreadyConfirmed?: boolean | undefined
+  commitPeerRole?: (() => Promise<boolean>) | undefined
+}
+
+export async function checkOfficialTargetBlocked(
+  ctx: CliExecutionContext,
+  targetInput: string,
+  officialOrigin: string,
+  hooks?: Pick<PeerJoinHooks, 'onPathPicked'>,
+): Promise<'not-official' | 'switch-oauth' | 'blocked'> {
+  const { t } = ctx
+  const out = ctx.stdout
+  const human = ctx.args.options.json ? ctx.stderr ?? process.stderr : out
+  const theme = ctx.theme ?? createCliTheme(human, ctx.env)
+  const officialHost = officialHostOf(officialOrigin)
+  if (officialOrigin === '' || !isOfficialGatewayHost(targetInput, officialOrigin)) {
+    return 'not-official'
+  }
+  const warningText = t('peer.oauth.officialHostWarning', { host: officialHost || 'official' })
+  human.write(`${theme.yellow('!')} ${warningText}\n`)
+  if (!ctx.interactive || ctx.prompter === undefined) {
+    if (ctx.args.options.json) {
+      out.write(`${JSON.stringify({
+        ok: false,
+        error: {
+          code: 'official-gateway-use-oauth',
+          message: warningText,
+        },
+      }, null, 2)}\n`)
+    }
+    return 'blocked'
+  }
+  const shouldSwitch = await ctx.prompter.confirm(
+    t('peer.oauth.officialHostSwitchConfirm', { host: officialHost || 'official' }),
+    true,
+  )
+  if (!shouldSwitch) {
+    human.write(`${theme.dim(t('common.cancel'))}\n`)
+    return 'blocked'
+  }
+  await hooks?.onPathPicked?.('official_oauth')
+  return 'switch-oauth'
 }
 
 export async function runPeerJoinCommand(
@@ -316,30 +359,49 @@ export async function runPeerJoinCommand(
     try {
       role = (await ipc.ping()).role
     } catch {}
-    if (role !== 'peer') {
+    let roleSwitchConfirmed = role === 'peer' || hooks?.roleAlreadyConfirmed === true
+    let roleCommitted = role === 'peer'
+
+    const ensurePeerRoleConfirmed = async (): Promise<boolean> => {
+      if (roleSwitchConfirmed) return true
       if (args.options.yes) {
-        human.write(`${t('peer.join.switching')}\n`)
-      } else if (ctx.interactive && ctx.prompter !== undefined) {
+        roleSwitchConfirmed = true
+        return true
+      }
+      if (ctx.interactive && ctx.prompter !== undefined) {
         const sure = await ctx.prompter.confirm(t('peer.join.confirmSwitch', { role }), false)
         if (!sure) {
           human.write(`${t('common.cancel')}\n`)
-          return 0
+          return false
         }
-        human.write(`${t('peer.join.switching')}\n`)
-      } else {
-        human.write(`${t('peer.join.needPeerRole', { role })}\n`)
-        return 1
+        roleSwitchConfirmed = true
+        return true
       }
+      human.write(`${t('peer.join.needPeerRole', { role })}\n`)
+      return false
+    }
+
+    const commitPeerRole = async (): Promise<boolean> => {
+      if (roleCommitted) return true
+      if (hooks?.commitPeerRole !== undefined) {
+        const committed = await hooks.commitPeerRole()
+        if (committed) roleCommitted = true
+        return committed
+      }
+      human.write(`${t('peer.join.switching')}\n`)
       if (!(await switchToPeerRole(ctx))) {
         human.write(`${t('setup.roleSwitchTimeout', { seconds: Math.max(0.05, args.options.wait) })}\n`)
-        return 1
+        return false
       }
+      roleCommitted = true
+      return true
     }
 
     const explicitOAuth = args.options.oauth === true
       || args.options.oauthBrowser === true
       || args.options.oauthDevice === true
-    const officialHost = officialHostOf()
+    const officialOrigin = hooks?.officialPairingOrigin ?? OFFICIAL_PAIRING_ORIGIN
+    const officialHost = officialHostOf(officialOrigin)
     const providedTarget = ctx.args.target ?? ctx.args.options.invite
     let notifiedPath: 'official_oauth' | 'self_hosted_invite' | undefined
     const notifyPathPicked = async (path: 'official_oauth' | 'self_hosted_invite'): Promise<void> => {
@@ -349,7 +411,6 @@ export async function runPeerJoinCommand(
     }
 
     if (explicitOAuth) {
-      await notifyPathPicked('official_oauth')
       if (
         (args.options.oauthBrowser === true && args.options.oauthDevice === true)
         || args.options.noWait
@@ -359,7 +420,7 @@ export async function runPeerJoinCommand(
         human.write(`${theme.red(t('peer.oauth.invalidOptions'))}\n`)
         return 1
       }
-      if (OFFICIAL_PAIRING_ORIGIN === '') {
+      if (officialOrigin === '') {
         human.write(`${theme.red(t('peer.oauth.unavailable'))}\n`)
         return 1
       }
@@ -368,8 +429,8 @@ export async function runPeerJoinCommand(
         const targetOrigin = (() => {
           try { return new URL(providedTarget.trim()).origin } catch { return '' }
         })()
-        const officialOrigin = new URL(OFFICIAL_PAIRING_ORIGIN).origin
-        if (parsedTarget === null || parsedTarget.kind !== 'gateway' || targetOrigin !== officialOrigin) {
+        const normalizedOfficialOrigin = new URL(officialOrigin).origin
+        if (parsedTarget === null || parsedTarget.kind !== 'gateway' || targetOrigin !== normalizedOfficialOrigin) {
           human.write(`${theme.red(t('peer.oauth.invalidOptions'))}\n`)
           return 1
         }
@@ -377,14 +438,38 @@ export async function runPeerJoinCommand(
     }
 
     let useOfficialOAuth = explicitOAuth
-    if (
+    let targetBlockedFromProvided = false
+    if (!useOfficialOAuth && providedTarget !== undefined) {
+      // Check official-host invite block before mutating role on disk.
+      const blockedCheck = await checkOfficialTargetBlocked(ctx, providedTarget, officialOrigin, hooks)
+      if (blockedCheck === 'blocked') return 1
+      if (blockedCheck === 'switch-oauth') {
+        useOfficialOAuth = true
+        targetBlockedFromProvided = true
+      }
+    }
+
+    if (!roleSwitchConfirmed) {
+      const confirmed = await ensurePeerRoleConfirmed()
+      if (!confirmed) return args.options.yes || (ctx.interactive && ctx.prompter !== undefined) ? 0 : 1
+    }
+
+    if (explicitOAuth) {
+      await notifyPathPicked('official_oauth')
+    } else if (!useOfficialOAuth && providedTarget !== undefined) {
+      await notifyPathPicked(
+        officialOrigin !== '' && isOfficialGatewayOrigin(providedTarget, officialOrigin)
+          ? 'official_oauth'
+          : 'self_hosted_invite',
+      )
+    } else if (
       !useOfficialOAuth
       && providedTarget === undefined
       && args.options.email === undefined
       && args.options.password === undefined
       && ctx.interactive
       && ctx.prompter !== undefined
-      && OFFICIAL_PAIRING_ORIGIN !== ''
+      && officialOrigin !== ''
     ) {
       const pickedMode = await ctx.prompter.selectOne(
         t('peer.oauth.modeQuestion'),
@@ -396,15 +481,7 @@ export async function runPeerJoinCommand(
       )
       useOfficialOAuth = pickedMode === 0
       await notifyPathPicked(useOfficialOAuth ? 'official_oauth' : 'self_hosted_invite')
-    } else if (!useOfficialOAuth && providedTarget !== undefined) {
-      await notifyPathPicked(
-        OFFICIAL_PAIRING_ORIGIN !== '' && isOfficialGatewayOrigin(providedTarget, OFFICIAL_PAIRING_ORIGIN)
-          ? 'official_oauth'
-          : 'self_hosted_invite',
-      )
     }
-
-    if (args.options.name !== undefined && !(await writeDisplayName(ctx, args.options.name))) return 1
 
     let oauthNetworkId: string | null = null
     let oauthPreferredRelayId: string | null | undefined
@@ -413,7 +490,9 @@ export async function runPeerJoinCommand(
     let gatewayEmail = ''
     let gatewayPassword = ''
 
-    if (useOfficialOAuth) {
+    const executeOfficialOAuth = async (): Promise<'ok' | 'switch-self-hosted' | number> => {
+      if (!(await commitPeerRole())) return 1
+      if (args.options.name !== undefined && !(await writeDisplayName(ctx, args.options.name))) return 1
       const forcedMode: OfficialOAuthMode | undefined = args.options.oauthDevice === true
         ? 'device'
         : args.options.oauthBrowser === true
@@ -428,10 +507,19 @@ export async function runPeerJoinCommand(
       if (outcome.ok) {
         oauthNetworkId = outcome.networkId
         oauthPreferredRelayId = outcome.preferredRelayId
-      } else if (outcome.code === 'switch-self-hosted') {
+        return 'ok'
+      }
+      if (outcome.code === 'switch-self-hosted') return 'switch-self-hosted'
+      return outcome.exitCode
+    }
+
+    if (useOfficialOAuth) {
+      const oauthResult = await executeOfficialOAuth()
+      if (oauthResult === 'switch-self-hosted') {
+        if (targetBlockedFromProvided) return 1
         useOfficialOAuth = false
-      } else {
-        return outcome.exitCode
+      } else if (oauthResult !== 'ok') {
+        return oauthResult
       }
     }
 
@@ -441,37 +529,48 @@ export async function runPeerJoinCommand(
         await notifyPathPicked('self_hosted_invite')
         return 1
       }
-      gatewayAddress = resolvedJoin.raw
-      parsedJoin = resolvedJoin.parsed
-      await notifyPathPicked(
-        OFFICIAL_PAIRING_ORIGIN !== '' && isOfficialGatewayOrigin(gatewayAddress, OFFICIAL_PAIRING_ORIGIN)
-          ? 'official_oauth'
-          : 'self_hosted_invite',
-      )
-      if (parsedJoin.kind === 'gateway') {
-        gatewayEmail = (await promptOrFail({
-          optionName: 'email',
-          interactive: ctx.interactive,
-          provided: args.options.email,
-          ask: async () => {
-            if (ctx.prompter === undefined) throw new MissingRequiredOptionError('email')
-            return await ctx.prompter.inputText(t('peer.join.promptEmail'))
-          },
-        })).trim()
-        gatewayPassword = await promptOrFail({
-          optionName: 'password',
-          interactive: ctx.interactive,
-          provided: args.options.password,
-          ask: async () => {
-            if (ctx.prompter === undefined) throw new MissingRequiredOptionError('password')
-            return ctx.prompter.inputSecret !== undefined
-              ? await ctx.prompter.inputSecret(t('peer.join.promptPassword'))
-              : await ctx.prompter.inputText(t('peer.join.promptPassword'))
-          },
-        })
-        if (gatewayEmail === '' || gatewayPassword === '') {
-          human.write(`${t('peer.error.credentialsRequired')}\n`)
-          return 1
+      const blockedCheck = await checkOfficialTargetBlocked(ctx, resolvedJoin.raw, officialOrigin, hooks)
+      if (blockedCheck === 'blocked') return 1
+      if (blockedCheck === 'switch-oauth') {
+        useOfficialOAuth = true
+        const oauthResult = await executeOfficialOAuth()
+        if (oauthResult === 'switch-self-hosted') return 1
+        if (oauthResult !== 'ok') return oauthResult
+      } else {
+        if (!(await commitPeerRole())) return 1
+        if (args.options.name !== undefined && !(await writeDisplayName(ctx, args.options.name))) return 1
+        gatewayAddress = resolvedJoin.raw
+        parsedJoin = resolvedJoin.parsed
+        await notifyPathPicked(
+          officialOrigin !== '' && isOfficialGatewayOrigin(gatewayAddress, officialOrigin)
+            ? 'official_oauth'
+            : 'self_hosted_invite',
+        )
+        if (parsedJoin.kind === 'gateway') {
+          gatewayEmail = (await promptOrFail({
+            optionName: 'email',
+            interactive: ctx.interactive,
+            provided: args.options.email,
+            ask: async () => {
+              if (ctx.prompter === undefined) throw new MissingRequiredOptionError('email')
+              return await ctx.prompter.inputText(t('peer.join.promptEmail'))
+            },
+          })).trim()
+          gatewayPassword = await promptOrFail({
+            optionName: 'password',
+            interactive: ctx.interactive,
+            provided: args.options.password,
+            ask: async () => {
+              if (ctx.prompter === undefined) throw new MissingRequiredOptionError('password')
+              return ctx.prompter.inputSecret !== undefined
+                ? await ctx.prompter.inputSecret(t('peer.join.promptPassword'))
+                : await ctx.prompter.inputText(t('peer.join.promptPassword'))
+            },
+          })
+          if (gatewayEmail === '' || gatewayPassword === '') {
+            human.write(`${t('peer.error.credentialsRequired')}\n`)
+            return 1
+          }
         }
       }
     }

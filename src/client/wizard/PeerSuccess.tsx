@@ -1,6 +1,16 @@
+import { useEffect, useRef, useState } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 
-import type { PeerStatusView } from '../../client-data/settings-form.ts'
+import {
+  ticketMatchesReadyUrl,
+  type GatewayHostedStatus,
+  type HostedPwaPresentation,
+  type HostedSuccessTicket,
+  type PeerStatusView,
+} from '../../client-data/settings-form.ts'
+export { ticketMatchesReadyUrl, type HostedSuccessTicket }
+import { pairingSecondsLeft } from '../../client-data/wizard.ts'
+import { copyTextToClipboard } from '../clipboard.ts'
 import type { NS } from '../locales.ts'
 
 type RelayProbe = { relayId: string; name?: string | undefined; rttMs: number | null }
@@ -78,8 +88,27 @@ function formatRelayRoute(t: PropsLocale<typeof NS>['t'], status: PeerStatusView
   return probe && probe.rttMs !== null ? `${label} · ${probe.rttMs} ms` : label
 }
 
-/** Displays active peer relay path, NAT classification, edge probes, and node details. */
-export function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone, onRetest, onSelectRelay, retestBusy, hideActions, hideEdgeSelector }: PropsLocale<typeof NS> & {
+/** Displays active peer Hosted PWA handoff QR hero, issuing status, and collapsed node diagnostics. */
+export function PeerSuccess({
+  t,
+  status,
+  networkLabel,
+  backLabel,
+  onBack,
+  onDone,
+  onRetest,
+  onSelectRelay,
+  retestBusy,
+  hideActions,
+  hideEdgeSelector,
+  hostedStatus,
+  hostedStatusNetworkId,
+  hostedPresentation,
+  hostedTicket,
+  hostedTicketBusy,
+  onMintHostedTicket,
+  disabled,
+}: PropsLocale<typeof NS> & {
   status: PeerStatusView
   networkLabel?: string | undefined
   backLabel: string
@@ -90,10 +119,78 @@ export function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone
   retestBusy?: boolean | undefined
   hideActions?: boolean | undefined
   hideEdgeSelector?: boolean | undefined
+  hostedStatus?: GatewayHostedStatus | null | undefined
+  hostedStatusNetworkId?: string | null | undefined
+  hostedPresentation?: HostedPwaPresentation | undefined
+  hostedTicket?: HostedSuccessTicket | null | undefined
+  hostedTicketBusy?: boolean | undefined
+  onMintHostedTicket?: (() => void) | undefined
+  disabled?: boolean | undefined
 }) {
   const controlState = status.gatewayState === 'authorized'
     ? t('wizard.peer.pairing.connected')
     : t('wizard.peer.pairing.reconnecting')
+  const [now, setNow] = useState(() => Date.now())
+  const [ticketCopied, setTicketCopied] = useState(false)
+  const [urlCopied, setUrlCopied] = useState(false)
+  const mintedScopeRef = useRef<string | null>(null)
+  const hostedMatchesNetwork = hostedStatusNetworkId === undefined
+    || (status.networkId !== undefined && status.networkId !== '' && hostedStatusNetworkId === status.networkId)
+  const readyUrl = hostedMatchesNetwork ? (hostedPresentation?.readyUrl ?? null) : null
+  const activeRouteId = hostedMatchesNetwork ? (hostedStatus?.routeId ?? null) : null
+  const scopeKey = readyUrl === null ? null : `${status.networkId ?? ''}|${activeRouteId ?? ''}|${readyUrl}`
+  const ticketMatches = ticketMatchesReadyUrl(hostedTicket, readyUrl, status.networkId, activeRouteId)
+  const activeTicket = ticketMatches && hostedTicket !== null && hostedTicket !== undefined && hostedTicket.expiresAt > now
+    ? hostedTicket
+    : null
+
+  useEffect(() => {
+    if (!ticketMatches || hostedTicket === null || hostedTicket === undefined || hostedTicket.expiresAt <= Date.now()) return
+    setNow(Date.now())
+    const handle = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(handle)
+  }, [ticketMatches, hostedTicket])
+
+  useEffect(() => {
+    if (!hostedMatchesNetwork) {
+      mintedScopeRef.current = null
+      return
+    }
+    if (
+      readyUrl === null
+      || scopeKey === null
+      || onMintHostedTicket === undefined
+      || disabled === true
+      || hostedTicketBusy === true
+    ) {
+      return
+    }
+    if (ticketMatches && hostedTicket !== null && hostedTicket !== undefined && hostedTicket.expiresAt > Date.now()) {
+      mintedScopeRef.current = scopeKey
+      return
+    }
+    if (mintedScopeRef.current === scopeKey) return
+    mintedScopeRef.current = scopeKey
+    onMintHostedTicket()
+  }, [hostedMatchesNetwork, readyUrl, scopeKey, ticketMatches, hostedTicket, hostedTicketBusy, disabled, onMintHostedTicket])
+
+  const guidanceOriginMatches = (() => {
+    const guidanceUrl = hostedPresentation?.guidance?.gatewayConsoleUrl
+    const peerOrigin = status.gatewayOrigin
+    if (!guidanceUrl || !peerOrigin) return true
+    try {
+      return new URL(guidanceUrl).origin.toLowerCase() === new URL(peerOrigin).origin.toLowerCase()
+    } catch {
+      return true
+    }
+  })()
+  const guidanceApplicable = hostedPresentation?.guidanceReasonKey != null
+    && (hostedMatchesNetwork || hostedStatusNetworkId === null)
+    && guidanceOriginMatches
+  const effectiveGuidance = guidanceApplicable ? hostedPresentation : undefined
+  const showIssuingHero = readyUrl === null
+    && effectiveGuidance?.guidanceReasonKey == null
+    && (!hostedMatchesNetwork || hostedStatus?.enabled === true || !hideEdgeSelector)
 
   return <div className="zr-wizard-formStack">
     <p role="status" className="zr-wizard-peerSuccess">
@@ -105,53 +202,155 @@ export function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone
         {t('wizard.peer.relayQuotaExhaustedBanner')}
       </p>
     )}
-    <div className="zr-wizard-statusCards">
-      <div className="zr-wizard-statusCard">
-        <span className="zr-wizard-statusLabel">{t('wizard.peer.pairing.relay')}</span>
-        <strong className="zr-wizard-statusValue">{formatRelayRoute(t, status, hideEdgeSelector)}</strong>
-      </div>
-      <div className="zr-wizard-statusCard">
-        <span className="zr-wizard-statusLabel">STUN / NAT</span>
-        <strong className="zr-wizard-statusValue">{formatNatLabel(t, status.natType)}</strong>
-      </div>
-      <div className="zr-wizard-statusCard">
-        <span className="zr-wizard-statusLabel">{t('wizard.peer.pairing.controlPlane')}</span>
-        <strong className="zr-wizard-statusValue">{controlState}</strong>
-      </div>
-    </div>
-    {!hideEdgeSelector && ((status.relayEdgeProbes && status.relayEdgeProbes.length > 0) || onRetest !== undefined) && (
-      <div className="zr-wizard-probeBox">
-        <div className="zr-wizard-probeHead">
-          <span className="zr-wizard-probeTitle">{t('wizard.peer.pairing.latency')}</span>
-          {onRetest !== undefined && (
-            <button
-              type="button"
-              className="zr-wizard-linkBtn"
-              disabled={retestBusy}
-              onClick={onRetest}
-            >
-              {retestBusy ? t('wizard.peer.pairing.measuring') : t('wizard.peer.pairing.retest')}
-            </button>
-          )}
+    {readyUrl !== null ? (
+      <div className="zr-wizard-peerHero" data-zen-remote="peer-success-handoff" data-state="ready">
+        <div className="zr-wizard-peerHeroHead">
+          <p className="zr-wizard-peerHeroTitle">{t('wizard.peer.success.qrHeroTitle')}</p>
+          <p className="zr-wizard-hint" style={{ margin: 0 }}>{t('wizard.peer.success.qrHeroHint')}</p>
         </div>
-        <p className="zr-wizard-probeNote">{t('wizard.peer.pairing.latencyNote')}</p>
-        {status.relayEdgeProbes && status.relayEdgeProbes.length > 0 ? (
-          <RelayProbeChips
-            t={t}
-            values={status.relayEdgeProbes}
-            recommended={status.relayRoute}
-            selected={status.preferredRelayId ?? null}
-            onSelect={onSelectRelay}
-            busy={retestBusy}
-          />
+        {activeTicket !== null ? (
+          <div className="zr-wizard-pairPanel">
+            {activeTicket.qrDataUrl !== null ? (
+              <img
+                className="zr-wizard-qr"
+                data-usable="true"
+                src={activeTicket.qrDataUrl}
+                alt={t('wizard.peer.success.qrHeroTitle')}
+                width={156}
+                height={156}
+              />
+            ) : null}
+            <div className="zr-wizard-pairMeta">
+              <span className="zr-wizard-countdown">
+                {t('wizard.pairingSeconds', { seconds: String(pairingSecondsLeft(activeTicket.expiresAt, now)) })}
+              </span>
+              <p className="zr-wizard-urlChip">{activeTicket.loginUrl}</p>
+              <div className="zr-wizard-row">
+                <button
+                  type="button"
+                  className="zr-wizard-btn zr-wizard-btnPrimary"
+                  onClick={() => {
+                    void copyTextToClipboard(activeTicket.loginUrl).then((ok) => {
+                      if (ok) {
+                        setTicketCopied(true)
+                        setTimeout(() => setTicketCopied(false), 1800)
+                      }
+                    })
+                  }}
+                >
+                  {ticketCopied ? t('wizard.card.copied') : t('wizard.peer.pwaTicketCopy')}
+                </button>
+                {onMintHostedTicket !== undefined && (
+                  <button
+                    type="button"
+                    className="zr-wizard-btn"
+                    disabled={disabled || hostedTicketBusy}
+                    onClick={onMintHostedTicket}
+                  >
+                    {hostedTicketBusy ? t('settings.pairingGenerating') : t('wizard.peer.success.qrRefreshBtn')}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
         ) : (
-          <p className="zr-wizard-hint">{t('wizard.peer.pairing.noMeasurements')}</p>
+          <div className="zr-wizard-formStack">
+            {hostedTicketBusy === true ? (
+              <div className="zr-wizard-row" role="status">
+                <span className="zr-wizard-spinner" aria-hidden="true" />
+                <span>{t('settings.pairingGenerating')}</span>
+              </div>
+            ) : null}
+            <p className="zr-wizard-urlChip">{readyUrl}</p>
+            <div className="zr-wizard-row">
+              {onMintHostedTicket !== undefined && (
+                <button
+                  type="button"
+                  className="zr-wizard-btn zr-wizard-btnPrimary"
+                  disabled={disabled || hostedTicketBusy}
+                  onClick={onMintHostedTicket}
+                >
+                  {hostedTicketBusy ? t('settings.pairingGenerating') : t('wizard.peer.success.qrMintBtn')}
+                </button>
+              )}
+              <button
+                type="button"
+                className="zr-wizard-btn"
+                onClick={() => {
+                  void copyTextToClipboard(readyUrl).then((ok) => {
+                    if (ok) {
+                      setUrlCopied(true)
+                      setTimeout(() => setUrlCopied(false), 1800)
+                    }
+                  })
+                }}
+              >
+                {urlCopied ? t('wizard.card.copied') : t('wizard.peer.pwaCopyUrl')}
+              </button>
+            </div>
+          </div>
         )}
       </div>
-    )}
+    ) : showIssuingHero ? (
+      <div className="zr-wizard-peerHero" data-zen-remote="peer-success-handoff" data-state="issuing">
+        <div className="zr-wizard-row" role="status">
+          <span className="zr-wizard-spinner" aria-hidden="true" />
+          <strong>{t('wizard.peer.success.issuingProgress')}</strong>
+        </div>
+        <p className="zr-wizard-hint" style={{ margin: 0 }}>{t('wizard.peer.success.issuingSubHint')}</p>
+      </div>
+    ) : effectiveGuidance?.guidanceReasonKey !== null && effectiveGuidance?.guidanceReasonKey !== undefined ? (
+      <div className="zr-wizard-notice" data-tone={effectiveGuidance.guidance?.status === 'misconfigured' ? 'warn' : undefined}>
+        <p style={{ margin: 0 }}>{t(effectiveGuidance.guidanceReasonKey)}</p>
+      </div>
+    ) : null}
     <details className="zr-wizard-statusDetails">
-      <summary>{t('wizard.peer.pairing.status')}</summary>
+      <summary>{t('wizard.peer.success.diagnosticsSummary')}</summary>
       <div className="zr-wizard-statusDetailsBody">
+        <div className="zr-wizard-statusCards">
+          <div className="zr-wizard-statusCard">
+            <span className="zr-wizard-statusLabel">{t('wizard.peer.pairing.relay')}</span>
+            <strong className="zr-wizard-statusValue">{formatRelayRoute(t, status, hideEdgeSelector)}</strong>
+          </div>
+          <div className="zr-wizard-statusCard">
+            <span className="zr-wizard-statusLabel">STUN / NAT</span>
+            <strong className="zr-wizard-statusValue">{formatNatLabel(t, status.natType)}</strong>
+          </div>
+          <div className="zr-wizard-statusCard">
+            <span className="zr-wizard-statusLabel">{t('wizard.peer.pairing.controlPlane')}</span>
+            <strong className="zr-wizard-statusValue">{controlState}</strong>
+          </div>
+        </div>
+        {!hideEdgeSelector && ((status.relayEdgeProbes && status.relayEdgeProbes.length > 0) || onRetest !== undefined) && (
+          <div className="zr-wizard-probeBox">
+            <div className="zr-wizard-probeHead">
+              <span className="zr-wizard-probeTitle">{t('wizard.peer.pairing.latency')}</span>
+              {onRetest !== undefined && (
+                <button
+                  type="button"
+                  className="zr-wizard-linkBtn"
+                  disabled={retestBusy}
+                  onClick={onRetest}
+                >
+                  {retestBusy ? t('wizard.peer.pairing.measuring') : t('wizard.peer.pairing.retest')}
+                </button>
+              )}
+            </div>
+            <p className="zr-wizard-probeNote">{t('wizard.peer.pairing.latencyNote')}</p>
+            {status.relayEdgeProbes && status.relayEdgeProbes.length > 0 ? (
+              <RelayProbeChips
+                t={t}
+                values={status.relayEdgeProbes}
+                recommended={status.relayRoute}
+                selected={status.preferredRelayId ?? null}
+                onSelect={onSelectRelay}
+                busy={retestBusy}
+              />
+            ) : (
+              <p className="zr-wizard-hint">{t('wizard.peer.pairing.noMeasurements')}</p>
+            )}
+          </div>
+        )}
         <p>{t('wizard.peer.pairing.nodeId')}: <code>{status.nodeId}</code></p>
         <p>{t('wizard.peer.pairing.mounted')}: <code>{status.mountedCount ?? '—'}</code></p>
       </div>

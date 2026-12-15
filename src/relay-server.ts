@@ -45,6 +45,7 @@ import { IF_VERSION_HEADER } from './preview-cache.js'
 import { MAX_INVOKE_BODY_BYTES, MAX_UPLOAD_BYTES } from './upload-limits.js'
 import type { NormalizedAdapter, AdapterVerdict } from './plugin-adapter-core.js'
 import { matchAdapterRoute, adapterTailShapeViolation, locateAdapterIds, adapterOwnsRegistryEntry, AdapterMultiValueQueryError } from './plugin-adapter-core.js'
+import { isPlainObject } from './plain-object.js'
 
 /**
  * Registration prefix on the host webServer. Deliberately WITHOUT the
@@ -744,10 +745,6 @@ function pumpUploadBody(
       res.off('close', onClientGone)
     },
   }
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function isEventId(value: unknown): value is string {

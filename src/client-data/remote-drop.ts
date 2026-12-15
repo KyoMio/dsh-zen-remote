@@ -21,7 +21,7 @@
  *   keys on, so the two ends cannot drift;
  * - `decideRemoteDrop` — the three trigger gates plus the directory rule,
  *   as a pure function over injectable data so the whole truth table is
- *   assertable in Node (scripts/check-remote-drop.mjs);
+ *   assertable in Node (test/remote-drop.test.mjs);
  * - `rewrapFiles` — the File re-wrap itself (Node >= 20 has File).
  *
  * Misjudgement direction is safe by construction: every gate failing open
@@ -169,7 +169,7 @@ export interface RemoteIntakeDecision {
  * (`no-entry-api` — an intake caller that cannot even enumerate its items
  * must not be intercepted blind). If either function's gate sequence or
  * drop-entry rule changes, update the other in the same commit; the truth
- * tables in scripts/check-remote-drop.mjs pin both sides.
+ * tables in test/remote-drop.test.mjs pin both sides.
  */
 export function decideRemoteIntake(input: RemoteIntakeInput): RemoteIntakeDecision {
   if (!input.trusted) return { action: 'passthrough', reason: 'untrusted-event' }

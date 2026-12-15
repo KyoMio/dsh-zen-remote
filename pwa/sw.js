@@ -124,9 +124,11 @@ self.addEventListener('message', (event) => {
     refreshAppShell(event)
     return
   }
-  if (msg.type !== 'dsh-hosted-meta' || typeof msg.statusUrl !== 'string') return
+  if (msg.type !== 'dsh-hosted-meta') return
+  const statusUrl = sanitizeStatusUrl(msg.statusUrl)
+  if (!statusUrl) return
   const save = caches.open(META_CACHE).then((cache) =>
-    cache.put(META_KEY, new Response(JSON.stringify({ statusUrl: msg.statusUrl, lang: msg.lang || '' }), {
+    cache.put(META_KEY, new Response(JSON.stringify({ statusUrl, lang: msg.lang || '' }), {
       headers: { 'Content-Type': 'application/json' }
     }))
   ).catch(() => {})
@@ -138,6 +140,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url)
 
   if (url.origin !== self.location.origin) return
+  if (url.searchParams.has('zr_probe')) return
   if (url.pathname === '/pwa/manifest.json' && url.search !== '') return
 
   if (req.mode === 'navigate') {
@@ -251,21 +254,76 @@ async function networkFirst(req, cacheName) {
   }
 }
 
+const KNOWN_HOSTED_STATES = new Set(['desktop_offline', 'ready', 'entitlement_paused', 'not_found'])
+
+function sanitizeStatusUrl(raw) {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    return parsed.href
+  } catch (e) {
+    return null
+  }
+}
+
+function sanitizeDeviceName(raw) {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  return trimmed ? trimmed.slice(0, 64) : null
+}
+
+function sanitizeIsoDate(raw) {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 64) return null
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) return null
+  return Number.isFinite(Date.parse(trimmed)) ? trimmed : null
+}
+
+function classifyHostedState(raw) {
+  if (raw === 'desktop_offline' || raw === 'not_found') return 'desktop_offline'
+  if (raw === 'entitlement_paused') return 'entitlement_paused'
+  return 'edge_outage'
+}
+
+function safeJsonForScript(value) {
+  return JSON.stringify(value === undefined ? null : value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029')
+}
+
 async function readHostedMeta() {
   try {
     const cache = await caches.open(META_CACHE)
     const hit = await cache.match(META_KEY)
     if (!hit || typeof hit.json !== 'function') return null
     const parsed = await hit.json()
-    return parsed && typeof parsed.statusUrl === 'string' && parsed.statusUrl ? parsed : null
+    const statusUrl = parsed && sanitizeStatusUrl(parsed.statusUrl)
+    return statusUrl ? { ...parsed, statusUrl } : null
   } catch (e) {
     return null
   }
 }
 
-async function detectHostedOfflineReason() {
-  const meta = await readHostedMeta()
-  if (!meta) return ''
+async function detectHostedOfflineMeta(preloadedMeta) {
+  const meta = preloadedMeta || await readHostedMeta()
+  if (!meta) return null
+  const statusUrl = sanitizeStatusUrl(meta.statusUrl)
+  if (!statusUrl) return null
+  const base = {
+    reason: 'edge_outage',
+    state: null,
+    deviceName: null,
+    lastSeenAt: null,
+    checkedAt: null,
+    statusUrl
+  }
   let timer = null
   try {
     let signal
@@ -274,42 +332,67 @@ async function detectHostedOfflineReason() {
       timer = setTimeout(() => { try { ac.abort() } catch (e) {} }, 2500)
       signal = ac.signal
     }
-    const res = await fetch(meta.statusUrl, {
+    const res = await fetch(statusUrl, {
       mode: 'cors',
       cache: 'no-store',
       ...(signal ? { signal } : {})
     })
-    if (!res || !res.ok || typeof res.json !== 'function') return 'edge_outage'
+    if (!res || !res.ok || typeof res.json !== 'function') return base
     const payload = await res.json()
-    const raw = (payload && payload.data && (payload.data.state || payload.data.status)) || (payload && (payload.state || payload.status)) || ''
-    if (raw === 'desktop_offline' || raw === 'not_found') return 'desktop_offline'
-    if (raw === 'entitlement_paused') return 'entitlement_paused'
-    return 'edge_outage'
+    const data = payload && payload.data && typeof payload.data === 'object' ? payload.data : null
+    const root = payload && typeof payload === 'object' ? payload : null
+    const rawState = (data && (data.state || data.status)) || (root && (root.state || root.status)) || ''
+    const state = typeof rawState === 'string' && KNOWN_HOSTED_STATES.has(rawState) ? rawState : null
+    const reason = classifyHostedState(rawState)
+    const deviceName = sanitizeDeviceName(data && data.deviceName !== undefined ? data.deviceName : root && root.deviceName)
+    const lastSeenAt = sanitizeIsoDate(data && data.lastSeenAt !== undefined ? data.lastSeenAt : root && root.lastSeenAt)
+    const checkedAt = sanitizeIsoDate(data && data.checkedAt !== undefined ? data.checkedAt : root && root.checkedAt)
+    return { reason, state, deviceName, lastSeenAt, checkedAt, statusUrl }
   } catch (e) {
-    return 'edge_outage'
+    return base
   } finally {
     if (timer !== null) clearTimeout(timer)
   }
 }
 
-async function buildOfflineFallbackResponse() {
-  const reason = await detectHostedOfflineReason()
+async function detectHostedOfflineReason() {
+  const info = await detectHostedOfflineMeta()
+  return info ? info.reason : ''
+}
+
+async function buildOfflineFallbackResponse(preloadedMeta) {
+  const offlineMeta = await detectHostedOfflineMeta(preloadedMeta)
+  const offlineHeaders = {
+    'Content-Type': 'text/html; charset=utf-8',
+    'X-Zen-Remote-Offline': '1'
+  }
   const cached = OFFLINE_TEMPLATE
-    ? new Response(OFFLINE_TEMPLATE, { headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    ? new Response(OFFLINE_TEMPLATE, { headers: offlineHeaders })
     : await caches.open(SHELL_CACHE).then((cache) => cache.match(OFFLINE_PATH)).catch(() => undefined)
   if (cached) {
-    if (!reason || typeof cached.text !== 'function') return cached
+    if (!offlineMeta || typeof cached.text !== 'function') {
+      if (typeof cached.text === 'function') {
+        try {
+          return new Response(await cached.text(), { headers: offlineHeaders })
+        } catch (e) {}
+      }
+      return cached
+    }
     try {
       const rawHtml = await cached.text()
-      const injected = rawHtml.replace('</head>', '<script>window.__DSH_OFFLINE_REASON__=' + JSON.stringify(reason) + ';</script></head>')
-      return new Response(injected, { headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      const injected = rawHtml.replace(
+        '</head>',
+        () => '<script>window.__DSH_OFFLINE_REASON__=' + safeJsonForScript(offlineMeta.reason) +
+          ';window.__DSH_OFFLINE_META__=' + safeJsonForScript(offlineMeta) + ';</script></head>'
+      )
+      return new Response(injected, { headers: offlineHeaders })
     } catch (e) {
       return cached
     }
   }
   return new Response(
     '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>' + T.offlineTitle + '</title><style>body{font-family:system-ui;background:#0f1115;color:#e6e8ec;display:grid;place-content:center;min-height:100vh;margin:0;padding:0 16px;text-align:center}p{max-width:24em;line-height:1.7}</style><script>setInterval(()=>location.reload(),4000)</script><h1>' + T.offlineTitle + '</h1><p>' + T.offlineBody + '</p>',
-    { headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+    { headers: offlineHeaders }
   )
 }
 
@@ -611,7 +694,7 @@ async function networkFirstNavigation(req) {
     const res = await fetch(req)
     if (res && res.status >= 502 && res.status <= 504) {
       const meta = await readHostedMeta()
-      if (meta) return await buildOfflineFallbackResponse()
+      if (meta) return await buildOfflineFallbackResponse(meta)
     }
     return res
   } catch (err) {

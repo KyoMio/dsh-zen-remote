@@ -34,6 +34,7 @@ export interface GatewayHostedStatus {
     activeConns?: number;
     certLoaded?: boolean;
     ready?: boolean;
+    networkId?: string | null;
     routeId?: string | null;
     fqdn?: string | null;
     publicUrl?: string | null;
@@ -58,6 +59,7 @@ export interface AdminStatusBody {
         values?: Record<string, unknown>;
         sources?: Record<string, string>;
     };
+    ingressMode?: unknown;
     viaGateway?: boolean;
     peerOverview?: {
         gatewayState: string;
@@ -278,6 +280,7 @@ export interface PeerStatusView {
     sync: PeerSyncReadinessView | undefined;
     revokedNotice?: PeerRevokedNoticeView | undefined;
     versionSync?: PeerVersionSyncView | undefined;
+    joinedOfficialViaInvite?: boolean | undefined;
 }
 export interface PeerVersionSyncView {
     pluginVersion: string;
@@ -685,6 +688,14 @@ export interface HostedPwaPresentation {
     tutorialUrl: string | null;
     consoleUrl: string | null;
 }
+export interface HostedSuccessTicket {
+    loginUrl: string;
+    qrDataUrl: string | null;
+    expiresAt: number;
+    networkId?: string | null | undefined;
+    routeId?: string | null | undefined;
+}
+export declare function ticketMatchesReadyUrl(ticket: HostedSuccessTicket | null | undefined, readyUrl: string | null, expectedNetworkId?: string | null, expectedRouteId?: string | null): boolean;
 export declare function resolveHostedPwaPresentation(input: {
     role: 'host' | 'peer' | 'client' | string | undefined;
     hostedStatus: GatewayHostedStatus | null | undefined;

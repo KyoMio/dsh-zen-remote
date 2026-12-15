@@ -3,6 +3,8 @@ import { mainSessionIdOf } from '../compat/types.ts'
 import { fromVirtual, isVirtual } from '../../virtual-id.ts'
 import { REMOTE_SESSION_CSS } from '../styles/remote-session.css.ts'
 import { BRIDGE_STAMP_ATTRIBUTE, BRIDGE_STAMP_PLUGIN, getRemoteStatusStore, shouldStampBridgeForSession, subscribeIfVirtual } from '../../client-data/remote-status.ts'
+import { isSidebarWsPath } from '../adapter-rules/better-sidebar-clues.ts'
+import { installRemoteWebSocketGuard } from '../remote-fetch.ts'
 import { en, zh } from '../locales.ts'
 import { REMOTE_SERVER_ATTRIBUTE } from '../../client-data/model-group-side.ts'
 
@@ -137,4 +139,31 @@ export function installRemoteSessionGuard(ctx: ClientContext): void {
       clear()
     }
   }, 'dsh-zen-remote: bridge stamp')
+
+  ctx.effect(() => {
+    if (typeof window === 'undefined' || typeof window.WebSocket !== 'function') {
+      return () => {}
+    }
+    const store = getRemoteStatusStore()
+    return installRemoteWebSocketGuard(window, {
+      matchPath: isSidebarWsPath,
+      getState: () => {
+        const snap = store.getSnapshot()
+        return {
+          isRemoteSession: document.documentElement.getAttribute('data-zr-remote-session') === '1',
+          remoteStatusReady: snap.ready === true,
+          bridged: shouldStampBridgeForSession(snap.view, currentMainSessionIdOf(ctx), BRIDGE_STAMP_PLUGIN),
+          classifySession: (sessionId: string) => {
+            if (!isVirtual(sessionId)) {
+              return { isRemote: false, bridged: true }
+            }
+            return {
+              isRemote: true,
+              bridged: shouldStampBridgeForSession(store.getSnapshot().view, sessionId, BRIDGE_STAMP_PLUGIN),
+            }
+          },
+        }
+      },
+    })
+  }, 'dsh-zen-remote: remote-sidebar ws guard')
 }

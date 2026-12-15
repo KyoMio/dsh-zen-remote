@@ -104,6 +104,7 @@ import { applyUnshadowedRowKeys, clearUnshadowedRowKeys, writeCliConfig } from '
 import { acquireCliIpcServer } from './cli/ipc-server.js'
 import type { CliIpcDelegate, CliRouteHandler } from './cli/ipc-server.js'
 import { createTelemetryClient, type TelemetryGatewayDevice } from './telemetry/client.js'
+import { mapBridgeRefusalToTelemetryCode } from './telemetry/bridge-refusal.js'
 import {
   bucketCount,
   normalizeArch,
@@ -161,7 +162,7 @@ try {
  * `Symbol.for('cordis.original')`). Bound LOCALLY instead of imported —
  * a runtime import would make the built lib depend on @deepseek-ai/cordis,
  * whose dev copy in this package's node_modules would shadow the host's
- * (the check-host-shadow gate fails the build for exactly that). Registered
+ * (a runtime import of @deepseek-ai/cordis would do exactly that). Registered
  * symbols are shared across module copies by design, so the lookup is
  * identity-exact; if cordis ever renames the key the lookup yields
  * undefined and the interception reports a refused install instead of
@@ -1542,7 +1543,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           }
           return out
         },
-        check: () => verification.check(),
+        check: (options) => verification.check(options),
       },
       getRuntime: () => buildRuntime(),
       trustProxy: {
@@ -2209,6 +2210,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             const curOrigin = engine.hostedContext?.().gatewayOrigin ?? null
             if (!isOfficialGatewayOrigin(curOrigin, OFFICIAL_PAIRING_ORIGIN)) {
               hostedManager?.stop()
+              void hostedManager?.clearLocalRoute().catch(() => {})
               hostedSplice?.reset()
               return
             }
@@ -2235,6 +2237,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             currentHostedGuidance = null
             hostedManager?.stop()
             selfHostedManager?.stop()
+            void hostedManager?.clearLocalRoute().catch(() => {})
+            void selfHostedManager?.clearLocalRoute().catch(() => {})
             hostedSplice?.reset()
             syncPeerGatewayControl()
           },
@@ -2824,8 +2828,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         onMintedVirtualIds: (ids) => { interceptHandle?.nudgeSummarySync(ids) },
         log: (format, ...args) => { logInfo(`dsh-zen-remote ${format}`, ...args) },
         debug: (format, ...args) => { logDebug(`dsh-zen-remote ${format}`, ...args) },
-        onTelemetryRefusal: () => {
-          telemetryClient.recordError({ subsystem: 'plugin_bridge', errorCode: 'bridge_refused' })
+        onTelemetryRefusal: (reason) => {
+          telemetryClient.recordError({
+            subsystem: 'plugin_bridge',
+            errorCode: mapBridgeRefusalToTelemetryCode(reason),
+          })
         },
       })
       pluginRouteHandle = handle
@@ -2854,6 +2861,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       // non-peer row — the routes then answer 503 peer-unavailable.
       getPeerEngine: () => peerEngine,
       getPeerIdentityError: () => peerIdentityError,
+      getPeerNetwork: () => readPeerNetwork(clientStateFile),
       getPeerNetworkOrigin: () => readPeerNetwork(clientStateFile)?.gatewayHttpOrigin,
       pairingStateFile: clientStateFile,
       getPluginBridgeStatusForServer: pluginBridgeStatusFor,

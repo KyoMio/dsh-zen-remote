@@ -742,3 +742,310 @@ test('PB-25a: the fields form cannot ride a stream route either', () => {
     /rewriteIds.*stream|stream.*rewriteIds/,
   )
 })
+
+test('Unit 1B: mapBridgeRefusalToTelemetryCode maps refusal strings to bounded telemetry error codes', () => {
+  const { mapBridgeRefusalToTelemetryCode } = require('../lib/telemetry/bridge-refusal.js')
+  const cases = [
+    ['not-consented', 'bridge_not_consented'],
+    ['consent-denied', 'bridge_not_consented'],
+    ['consent-off', 'bridge_not_consented'],
+    ['disabled', 'bridge_not_consented'],
+    ['version-mismatch', 'bridge_version_mismatch'],
+    ['unlisted-version', 'bridge_version_mismatch'],
+    ['surface-mismatch', 'bridge_version_mismatch'],
+    ['declaration-mismatch', 'bridge_version_mismatch'],
+    ['plugin-mismatch', 'bridge_version_mismatch'],
+    ['incompatible', 'bridge_version_mismatch'],
+    ['server-too-old', 'bridge_version_mismatch'],
+    ['not-on-server', 'bridge_not_on_server'],
+    ['not-installed', 'bridge_not_on_server'],
+    ['plugin-absent', 'bridge_not_on_server'],
+    ['plugin-unknown', 'bridge_not_on_server'],
+    ['route-denied', 'bridge_route_denied'],
+    ['remote-open-unsupported', 'bridge_route_denied'],
+    ['remote-clues-unsupported', 'bridge_route_denied'],
+    ['method-not-bridged', 'bridge_route_denied'],
+    ['route-undeclared', 'bridge_route_denied'],
+    ['method-undeclared', 'bridge_route_denied'],
+    ['adapter-method-unknown', 'bridge_route_denied'],
+    ['offline', 'bridge_offline'],
+    ['disconnected', 'bridge_offline'],
+    ['aborted', 'bridge_offline'],
+    ['some-unknown-reason', 'bridge_refused'],
+    ['toString', 'bridge_refused'],
+  ]
+  for (const [reason, expected] of cases) {
+    assert.equal(mapBridgeRefusalToTelemetryCode(reason), expected, `reason ${reason}`)
+  }
+})
+
+test('Unit 1B: WS upgrade refusals throttle telemetry per (plugin, reason) while keeping 503 and diagnostics accurate', async (t) => {
+  const net = require('node:net')
+  const { installPluginRouteIntercept } = require('../lib/plugin-route-intercept.js')
+  const { startFakeHost, startFakeRelay, fakeRelayClient } = require('./helpers/plugin-bridge-harness.cjs')
+
+  const sendUpgrade = (port, pathWithQuery) =>
+    new Promise((resolve, reject) => {
+      const socket = net.connect(port, '127.0.0.1')
+      const chunks = []
+      const timer = setTimeout(() => {
+        socket.destroy()
+        reject(new Error(`upgrade timed out for ${pathWithQuery}`))
+      }, 3000)
+      socket.on('connect', () => {
+        socket.write(
+          `GET ${pathWithQuery} HTTP/1.1\r\n` +
+            `Host: 127.0.0.1:${port}\r\n` +
+            `Upgrade: websocket\r\n` +
+            `Connection: Upgrade\r\n` +
+            `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n` +
+            `Sec-WebSocket-Version: 13\r\n` +
+            `\r\n`,
+        )
+      })
+      socket.on('data', (chunk) => chunks.push(chunk))
+      socket.on('close', () => {
+        clearTimeout(timer)
+        resolve(Buffer.concat(chunks).toString('utf8'))
+      })
+      socket.on('error', (err) => {
+        clearTimeout(timer)
+        reject(err)
+      })
+    })
+
+  const host = await startFakeHost({ localWs: 0 }, (raw, hits) => {
+    raw.upgrades.set('/sidebar/ws/fs-watch', {
+      path: '/sidebar/ws/fs-watch',
+      handler: () => { hits.localWs += 1 },
+    })
+    raw.upgrades.set('/other/ws/watch', {
+      path: '/other/ws/watch',
+      handler: () => { hits.localWs += 1 },
+    })
+  })
+  host.registerLocalPlugin()
+  const relay = await startFakeRelay()
+  const registry = createBridgeRegistry()
+  registry.register({
+    plugin: 'dsh-better-sidebar',
+    version: '1.0.0',
+    routes: [{ path: '/sidebar/ws/fs-watch', scope: 'session', upgrade: true }],
+  })
+  registry.register({
+    plugin: 'other-plugin',
+    version: '1.0.0',
+    routes: [{ path: '/other/ws/watch', scope: 'session', upgrade: true }],
+  })
+
+  let fakeNow = 10_000_000
+  const telemetryReasons = []
+  const handle = installPluginRouteIntercept({
+    webServer: host.raw,
+    registry,
+    relay: fakeRelayClient(relay.__port),
+    getServerId: () => 'abcd1234',
+    getStatus: () => [
+      { plugin: 'dsh-better-sidebar', bridged: false, reason: 'consent-off', localVersion: '1.0.0' },
+      { plugin: 'other-plugin', bridged: false, reason: 'consent-off', localVersion: '1.0.0' },
+    ],
+    now: () => fakeNow,
+    refusalTelemetryWindowMs: 5 * 60_000,
+    onTelemetryRefusal: (reason) => telemetryReasons.push(reason),
+  })
+  t.after(async () => {
+    handle.uninstall()
+    await relay.stop()
+    await host.stop()
+  })
+
+  const virtual = 'zr~abcd1234~session-1'
+  for (let i = 0; i < 6; i += 1) {
+    fakeNow += 1_000
+    const raw = await sendUpgrade(host.port, `/sidebar/ws/fs-watch?sessionId=${encodeURIComponent(virtual)}`)
+    assert.match(raw, /^HTTP\/1\.1 503 Service Unavailable/)
+    assert.match(raw, /x-zen-remote: unbridged/i)
+  }
+  assert.equal(telemetryReasons.length, 1, 'repeated WS refusals throttle to 1 telemetry callback per window')
+  assert.equal(handle.diagnostics().refused, 6, 'local diagnostics still count every refusal')
+  assert.equal(handle.diagnostics().refusalsByReason['consent-off'], 6)
+  assert.equal(handle.diagnostics().recentFailures.length, 6)
+
+  // Different plugin with same reason uses its own (plugin, reason) bucket
+  const otherRaw = await sendUpgrade(host.port, `/other/ws/watch?sessionId=${encodeURIComponent(virtual)}`)
+  assert.match(otherRaw, /^HTTP\/1\.1 503 Service Unavailable/)
+  assert.equal(telemetryReasons.length, 2, 'other plugin emits independently')
+
+  // Advancing past 5-minute window permits next telemetry report for first plugin
+  fakeNow += 5 * 60_000 + 1
+  const afterWindow = await sendUpgrade(host.port, `/sidebar/ws/fs-watch?sessionId=${encodeURIComponent(virtual)}`)
+  assert.match(afterWindow, /^HTTP\/1\.1 503 Service Unavailable/)
+  assert.equal(telemetryReasons.length, 3)
+  assert.equal(handle.diagnostics().refused, 8)
+  assert.equal(host.hits.localWs, 0)
+})
+
+test('Unit 1B: confirmed-unbridged remote /sidebar/ws/* circuit-breaker skips network without breaking bridged or local WS', async () => {
+  const { shouldBlockRemoteWebSocket, installRemoteWebSocketGuard } = await import(
+    '../src/client/remote-fetch.ts?' + Math.random()
+  )
+  const { isSidebarWsPath } = await import('../src/client/adapter-rules/better-sidebar-clues.ts')
+  const baseHref = 'https://dsh.test/'
+
+  assert.equal(
+    shouldBlockRemoteWebSocket('/sidebar/ws/fs-watch?sessionId=zr~a~b', baseHref, {
+      isRemoteSession: false,
+      remoteStatusReady: true,
+      bridged: false,
+    }, isSidebarWsPath),
+    false,
+    'local sessions never short-circuit',
+  )
+  assert.equal(
+    shouldBlockRemoteWebSocket('/sidebar/ws/fs-watch?sessionId=zr~a~b', baseHref, {
+      isRemoteSession: true,
+      remoteStatusReady: false,
+      bridged: false,
+    }, isSidebarWsPath),
+    false,
+    'startup race before remoteStatusReady never drops bridged WS',
+  )
+  assert.equal(
+    shouldBlockRemoteWebSocket('/sidebar/ws/fs-watch?sessionId=zr~a~b', baseHref, {
+      isRemoteSession: true,
+      remoteStatusReady: true,
+      bridged: true,
+    }, isSidebarWsPath),
+    false,
+    'genuinely bridged remote sessions keep real WebSocket',
+  )
+  assert.equal(
+    shouldBlockRemoteWebSocket('wss://dsh.test/panel/ws?sessionId=zr~a~b', baseHref, {
+      isRemoteSession: true,
+      remoteStatusReady: true,
+      bridged: false,
+    }, isSidebarWsPath),
+    false,
+    'non-sidebar WS routes are not intercepted',
+  )
+  assert.equal(
+    shouldBlockRemoteWebSocket('wss://other.test/sidebar/ws/fs-watch', baseHref, {
+      isRemoteSession: true,
+      remoteStatusReady: true,
+      bridged: false,
+    }, isSidebarWsPath),
+    false,
+    'cross-origin URLs are not intercepted',
+  )
+  assert.equal(
+    shouldBlockRemoteWebSocket('wss://dsh.test/sidebar/ws/fs-watch?sessionId=zr~a~b', baseHref, {
+      isRemoteSession: true,
+      remoteStatusReady: true,
+      bridged: false,
+    }, isSidebarWsPath),
+    true,
+    'confirmed-unbridged same-origin /sidebar/ws/* short-circuits',
+  )
+
+  const constructedUrls = []
+  class FakeWebSocket extends EventTarget {
+    static CONNECTING = 0
+    static OPEN = 1
+    static CLOSING = 2
+    static CLOSED = 3
+    constructor(url) {
+      super()
+      this.url = String(url)
+      constructedUrls.push(this.url)
+    }
+  }
+  let state = { isRemoteSession: true, remoteStatusReady: true, bridged: false }
+  const host = {
+    WebSocket: FakeWebSocket,
+    location: { href: 'http://127.0.0.1:3080/' },
+  }
+  const uninstall = installRemoteWebSocketGuard(host, {
+    matchPath: isSidebarWsPath,
+    getState: () => state,
+  })
+
+  assert.equal(host.WebSocket.CONNECTING, 0)
+  assert.equal(host.WebSocket.OPEN, 1)
+  assert.equal(host.WebSocket.CLOSING, 2)
+  assert.equal(host.WebSocket.CLOSED, 3)
+
+  // Confirmed unbridged remote /sidebar/ws/* must short-circuit cleanly and fire error + close
+  const blocked = new host.WebSocket('ws://127.0.0.1:3080/sidebar/ws/fs-watch?sessionId=zr~s~1')
+  assert.equal(constructedUrls.length, 0, 'blocked WS must not open underlying socket')
+  const events = []
+  blocked.addEventListener('error', () => events.push('error-listener'))
+  blocked.onerror = () => events.push('onerror')
+  await new Promise((resolve) => {
+    blocked.addEventListener('close', () => {
+      events.push('close-listener')
+    })
+    blocked.onclose = () => {
+      events.push('onclose')
+      resolve()
+    }
+  })
+  assert.equal(blocked.readyState, 3)
+  assert.deepEqual(events, ['error-listener', 'onerror', 'close-listener', 'onclose'])
+
+  // Switching to bridged allows real WebSocket construction
+  state = { isRemoteSession: true, remoteStatusReady: true, bridged: true }
+  const live = new host.WebSocket(new URL('ws://127.0.0.1:3080/sidebar/ws/agent-opens?sessionId=zr~s~1'))
+  assert.equal(constructedUrls.length, 1)
+  assert.equal(live instanceof FakeWebSocket, true)
+
+  uninstall()
+  assert.equal(host.WebSocket, FakeWebSocket)
+
+  // A-P2-8: Electron streamBaseUrl, subpath reverse proxy, and explicit local session exemption
+  assert.equal(
+    shouldBlockRemoteWebSocket('wss://dsh.test/proxy/3080/sidebar/ws/fs-watch?sessionId=zr~a~b', 'https://dsh.test/proxy/3080/', {
+      isRemoteSession: true,
+      remoteStatusReady: true,
+      bridged: false,
+    }, isSidebarWsPath),
+    true,
+    'subpath reverse proxy prefix must strip cleanly before matching sidebar WS path',
+  )
+  assert.equal(
+    shouldBlockRemoteWebSocket('ws://127.0.0.1:3080/sidebar/ws/fs-watch?sessionId=local-1', 'http://127.0.0.1:3080/', {
+      isRemoteSession: true,
+      remoteStatusReady: true,
+      bridged: false,
+      classifySession: (sid) => ({ isRemote: sid.startsWith('zr~'), bridged: false }),
+    }, isSidebarWsPath),
+    false,
+    'explicit local sessionId must pass through even while active session is unbridged remote',
+  )
+
+  const electronConstructed = []
+  class ElectronFakeWs extends FakeWebSocket {
+    constructor(url) {
+      super(url)
+      electronConstructed.push(this.url)
+    }
+  }
+  const electronHost = {
+    WebSocket: ElectronFakeWs,
+    location: { href: 'dsh-app://app/' },
+    __DSH_TRANSPORT__: { streamBaseUrl: 'http://127.0.0.1:3080' },
+  }
+  const uninstallElectron = installRemoteWebSocketGuard(electronHost, {
+    matchPath: isSidebarWsPath,
+    getState: () => ({
+      isRemoteSession: true,
+      remoteStatusReady: true,
+      bridged: false,
+      classifySession: (sid) => ({ isRemote: sid.startsWith('zr~'), bridged: false }),
+    }),
+  })
+  new electronHost.WebSocket('ws://127.0.0.1:3080/sidebar/ws/fs-watch?sessionId=zr~a~b')
+  assert.equal(electronConstructed.length, 0, 'Electron streamBaseUrl blocks unbridged remote WS')
+  new electronHost.WebSocket('ws://127.0.0.1:3080/sidebar/ws/fs-watch?sessionId=local-2')
+  assert.equal(electronConstructed.length, 1, 'Electron streamBaseUrl allows explicit local session WS')
+  uninstallElectron()
+})
