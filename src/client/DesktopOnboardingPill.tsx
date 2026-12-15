@@ -200,29 +200,34 @@ function isDesktopViewportNow(): boolean {
 
 const PLUGIN_DETAIL_OPEN_SELECTOR = '[data-plugin-detail="dsh-zen-remote"], [data-zen-remote="wizard"]'
 const PLUGIN_CARD_SELECTOR =
-  '[data-plugin-package="dsh-zen-remote"], [data-plugin-id="dsh-zen-remote"], [data-plugin="dsh-zen-remote"], [data-package="dsh-zen-remote"]'
+  '[data-plugin-package="dsh-zen-remote"], [data-plugin-id="dsh-zen-remote"], [data-package="dsh-zen-remote"]'
 const PLUGIN_TRIGGER_SELECTOR = 'button:not([role="switch"]), a, [role="button"]:not([role="switch"])'
 const NON_INTERACTIVE_TAGS = new Set(['STYLE', 'SCRIPT', 'LINK', 'META', 'TITLE'])
+const OWN_OR_SIDEBAR_SELECTOR = '[data-zen-remote], [data-mobile-nav], [data-slot="sidebar"]'
 const MAX_PLUGIN_DETAIL_ATTEMPTS = 40
 const PLUGIN_DETAIL_RETRY_MS = 75
+
+function isOwnOrSidebarElement(el: Element): boolean {
+  return typeof el.closest === 'function' && el.closest(OWN_OR_SIDEBAR_SELECTOR) !== null
+}
 
 function clickPluginDetailEntry(): boolean {
   if (typeof document === 'undefined') return false
   if (document.querySelector(PLUGIN_DETAIL_OPEN_SELECTOR) !== null) return true
   const scope = document.body ?? document
   for (const el of Array.from(scope.querySelectorAll<HTMLElement>(PLUGIN_CARD_SELECTOR))) {
-    if (NON_INTERACTIVE_TAGS.has(el.tagName)) continue
+    if (NON_INTERACTIVE_TAGS.has(el.tagName) || isOwnOrSidebarElement(el)) continue
     const target = el.matches(PLUGIN_TRIGGER_SELECTOR)
       ? el
       : el.querySelector<HTMLElement>(PLUGIN_TRIGGER_SELECTOR)
-    if (target !== null) {
+    if (target !== null && !isOwnOrSidebarElement(target)) {
       target.click()
       return true
     }
   }
   const candidates = Array.from(scope.querySelectorAll<HTMLElement>(PLUGIN_TRIGGER_SELECTOR))
   for (const el of candidates) {
-    if (el.closest('[data-zen-remote="desktop-onboarding"]') !== null) continue
+    if (isOwnOrSidebarElement(el)) continue
     if (el.getAttribute('role') === 'switch') continue
     const text = el.textContent ?? ''
     if (text.includes('dsh-zen-remote') || text.includes('Zen Remote')) {

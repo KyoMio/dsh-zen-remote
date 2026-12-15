@@ -431,22 +431,27 @@ test('DesktopOnboardingPill renders zero DOM on narrow viewports or configured s
     migHarness.dispose()
   }
 
-  let styleClicked = 0
+  let slotDecoyClicked = 0
   let switchClicked = 0
   let cardClicked = 0
   let listMountedAt = 0
-  const styleDecoy = {
-    tagName: 'STYLE',
-    matches: () => false,
-    querySelector: () => null,
-    click: () => { styleClicked += 1 },
+  const pillSource = readFileSync(new URL('../src/client/DesktopOnboardingPill.tsx', import.meta.url), 'utf8')
+  assert.ok(!pillSource.includes('[data-plugin="dsh-zen-remote"]'), 'must not select generic [data-plugin="dsh-zen-remote"] slot wrappers or <style> tags')
+  const sidebarDecoyBtn = {
+    tagName: 'BUTTON',
+    textContent: 'dsh-zen-remote',
+    closest: (sel) => (sel.includes('[data-zen-remote]') ? { tagName: 'DIV' } : null),
+    getAttribute: () => null,
+    click: () => { slotDecoyClicked += 1 },
   }
   const cardElement = {
     tagName: 'LI',
+    closest: () => null,
     matches: () => false,
     querySelector: (selector) => {
       assert.ok(selector.includes('not([role="switch"])'), `expected non-switch trigger selector, got: ${selector}`)
       return {
+        closest: () => null,
         click: () => { cardClicked += 1 },
       }
     },
@@ -458,9 +463,9 @@ test('DesktopOnboardingPill renders zero DOM on narrow viewports or configured s
       querySelector: () => null,
       querySelectorAll: (selector) => {
         if (selector.includes('data-plugin-package="dsh-zen-remote"')) {
-          return listMountedAt > 0 && Date.now() >= listMountedAt ? [styleDecoy, cardElement] : [styleDecoy]
+          return listMountedAt > 0 && Date.now() >= listMountedAt ? [cardElement] : []
         }
-        return []
+        return [sidebarDecoyBtn]
       },
       addEventListener: () => {},
       removeEventListener: () => {},
@@ -486,7 +491,7 @@ test('DesktopOnboardingPill renders zero DOM on narrow viewports or configured s
     assert.ok(cta)
     cta.props.onClick()
     await new Promise((r) => setTimeout(r, 1100))
-    assert.equal(styleClicked, 0, 'must never click <style data-plugin="dsh-zen-remote"> decoy')
+    assert.equal(slotDecoyClicked, 0, 'must never click own slot/sidebar decoy button')
     assert.equal(cardClicked, 1, 'must click plugin card title trigger even after >600ms async Plugins list render')
     assert.equal(switchClicked, 0, 'must never trigger enable switch')
   } finally {
