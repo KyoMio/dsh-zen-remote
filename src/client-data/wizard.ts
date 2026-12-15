@@ -662,3 +662,14 @@ export function luckyStepTexts(input: SnippetInput): string[] | null {
 
 export const SNIPPET_KINDS = ['nginx', 'caddy', 'lucky'] as const
 export type SnippetKind = (typeof SNIPPET_KINDS)[number]
+
+/** Preserve an active QR pairing result when a concurrent background probe resolves or fails. */
+export function mergeVerifyProbeResult(
+  prev: WizardVerifyStart | undefined,
+  next: WizardVerifyStart,
+): WizardVerifyStart {
+  if (prev?.ok === true && prev.pairingCode !== '') {
+    return prev
+  }
+  return next
+}

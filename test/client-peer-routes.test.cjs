@@ -1550,3 +1550,63 @@ test('CLIENT_PEER_JOIN_ROUTE blocks official hosts across invite, advanced, and 
     await closeServer(server)
   }
 })
+
+test('CLIENT_PEER_JOIN_ROUTE gateway credential path notifies telemetry on joinNetwork success', async () => {
+  const { engine } = makePeerEngine({})
+  let stateChangedCount = 0
+  const { server, port } = await startDirectPeerClientServer({
+    getPeerEngine: () => engine,
+    officialPairingOrigin: 'https://console.example.com',
+    telemetry: {
+      recordSetupStep: () => {},
+      recordError: () => {},
+      incrementCounter: () => {},
+      notifyStateChanged: () => { stateChangedCount += 1 },
+    },
+    fetchImpl: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/peer/v1/ping')) {
+        return new Response(JSON.stringify({ ok: true, data: { gateway: true } }), { status: 200 })
+      }
+      if (target.endsWith('/api/v1/auth/login')) {
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'set-cookie': 'zr_gw_session=tok1; HttpOnly; Path=/' },
+        })
+      }
+      if (target.endsWith('/api/v1/networks')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          data: {
+            networks: [{
+              id: '0123456789abcdef',
+              name: 'Self Net',
+              admissionMode: 'manual',
+              joinUri: 'zr-net://203.0.113.99:19393/0123456789abcdef',
+            }],
+          },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/api/v1/auth/logout')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    },
+  })
+  try {
+    const res = await request(port, {
+      method: 'POST',
+      path: PEER_JOIN_PATH,
+      headers: { Origin: `http://127.0.0.1:${port}` },
+      body: {
+        gatewayUrl: 'http://203.0.113.99:19393',
+        email: 'user@selfhosted.org',
+        password: 'pw',
+      },
+    })
+    assert.equal(res.status, 200)
+    assert.equal(stateChangedCount, 1)
+  } finally {
+    await closeServer(server)
+  }
+})

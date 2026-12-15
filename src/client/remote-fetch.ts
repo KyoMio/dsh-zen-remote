@@ -295,11 +295,14 @@ export interface RemoteWebSocketGuardState {
   isRemoteSession: boolean
   remoteStatusReady: boolean
   bridged: boolean
+  classifySession?: (sessionId: string) => { isRemote: boolean; bridged: boolean }
 }
 
 export interface WebSocketHost {
   WebSocket: typeof WebSocket
   location: { href: string }
+  document?: { baseURI?: string }
+  __DSH_TRANSPORT__?: { streamBaseUrl?: string; apiBaseUrl?: string }
 }
 
 export interface InstallRemoteWebSocketGuardOptions {
@@ -307,11 +310,20 @@ export interface InstallRemoteWebSocketGuardOptions {
   matchPath: (pathname: string) => boolean
 }
 
-/**
- * Resolve a WebSocket constructor argument against `baseHref` and return its
- * pathname only when it targets the same host with matching HTTP/WS scheme.
- */
-export function resolveSameOriginWebSocketPathname(url: unknown, baseHref: string): string | undefined {
+export function resolveWebSocketBaseHref(host: Pick<WebSocketHost, 'location' | 'document' | '__DSH_TRANSPORT__'>): string {
+  const streamBase = host.__DSH_TRANSPORT__?.streamBaseUrl?.trim()
+  if (streamBase !== undefined && streamBase !== '') return streamBase
+  const apiBase = host.__DSH_TRANSPORT__?.apiBaseUrl?.trim()
+  if (apiBase !== undefined && apiBase !== '') return apiBase
+  const docBase = host.document?.baseURI?.trim()
+  if (docBase !== undefined && docBase !== '') return docBase
+  return host.location.href
+}
+
+export function resolveSameOriginWebSocketTarget(
+  url: unknown,
+  baseHref: string,
+): { pathname: string; searchParams: URLSearchParams } | undefined {
   if (typeof url !== 'string' && !(url instanceof URL)) return undefined
   let parsed: URL
   let base: URL
@@ -326,13 +338,30 @@ export function resolveSameOriginWebSocketPathname(url: unknown, baseHref: strin
     || (base.protocol === 'http:' && parsed.protocol === 'ws:')
     || (base.protocol === 'https:' && parsed.protocol === 'wss:')
   if (!protocolMatches || parsed.host !== base.host) return undefined
-  return parsed.pathname
+  const basePrefix = base.pathname.endsWith('/') ? base.pathname.slice(0, -1) : base.pathname
+  let pathname = parsed.pathname
+  if (basePrefix !== '' && basePrefix !== '/') {
+    if (pathname === basePrefix) {
+      pathname = '/'
+    } else if (pathname.startsWith(`${basePrefix}/`)) {
+      pathname = pathname.slice(basePrefix.length)
+    }
+  }
+  return { pathname, searchParams: parsed.searchParams }
 }
 
 /**
- * Pure circuit-breaker check: short-circuit same-origin WebSocket routes matched
- * by `matchPath` only after remote status has answered (`remoteStatusReady`)
- * and confirmed the plugin bridge is inactive for the current remote session.
+ * Resolve a WebSocket constructor argument against `baseHref` and return its
+ * normalized pathname only when it targets the same host with matching HTTP/WS scheme.
+ */
+export function resolveSameOriginWebSocketPathname(url: unknown, baseHref: string): string | undefined {
+  return resolveSameOriginWebSocketTarget(url, baseHref)?.pathname
+}
+
+/**
+ * Circuit-breaker check: short-circuit same-origin WebSocket routes matched
+ * by `matchPath` after remote status has answered (`remoteStatusReady`),
+ * allowing explicit local-session sockets even while an unbridged remote session is active.
  */
 export function shouldBlockRemoteWebSocket(
   url: unknown,
@@ -340,9 +369,16 @@ export function shouldBlockRemoteWebSocket(
   state: RemoteWebSocketGuardState,
   matchPath: (pathname: string) => boolean,
 ): boolean {
-  if (!state.isRemoteSession || !state.remoteStatusReady || state.bridged) return false
-  const pathname = resolveSameOriginWebSocketPathname(url, baseHref)
-  return pathname !== undefined && matchPath(pathname)
+  if (!state.isRemoteSession || !state.remoteStatusReady) return false
+  const target = resolveSameOriginWebSocketTarget(url, baseHref)
+  if (target === undefined || !matchPath(target.pathname)) return false
+  const wsSessionId = target.searchParams.get('sessionId')
+  if (wsSessionId !== null && wsSessionId !== '' && state.classifySession !== undefined) {
+    const cls = state.classifySession(wsSessionId)
+    if (!cls.isRemote) return false
+    return !cls.bridged
+  }
+  return !state.bridged
 }
 
 function createBlockedWebSocket(resolvedUrl: string): WebSocket {
@@ -429,17 +465,18 @@ export function installRemoteWebSocketGuard(
       protocols?: string | string[],
     ): WebSocket {
       if (wsActive && activeWebSocketOptions !== undefined) {
+        const wsBaseHref = resolveWebSocketBaseHref(host)
         if (
           shouldBlockRemoteWebSocket(
             url,
-            host.location.href,
+            wsBaseHref,
             activeWebSocketOptions.getState(),
             activeWebSocketOptions.matchPath,
           )
         ) {
           let resolvedUrl = String(url)
           try {
-            resolvedUrl = new URL(url, host.location.href).href
+            resolvedUrl = new URL(url, wsBaseHref).href
           } catch {
             // Keep string fallback if URL parsing rejects malformed input
           }

@@ -307,7 +307,8 @@ export function peerOverview({ gatewayState, peers, relayQuotaExhausted }: PeerE
 
 async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const viaGateway = req.headers['x-zen-remote-via'] !== undefined
-  const config = publicConfigSnapshot(options.getConfig())
+  const rawConfig = options.getConfig()
+  const config = publicConfigSnapshot(rawConfig)
   let gateway: unknown = null
   let gatewayStatus: number | null = null
   let gatewayReachable = false
@@ -350,6 +351,7 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
     gatewayStatus,
     config,
     viaGateway,
+    ...(!viaGateway ? { ingressMode: rawConfig.values.ingressMode } : {}),
     ...(peer !== undefined ? { peerOverview: peerOverview(peer) } : {}),
     ...(typeof dshVersion === 'string' && dshVersion !== '' ? { dshVersion } : {}),
     ...(typeof remoteEnvironmentsSupported === 'boolean' ? { remoteEnvironmentsSupported } : {}),

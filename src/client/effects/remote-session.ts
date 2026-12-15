@@ -153,6 +153,15 @@ export function installRemoteSessionGuard(ctx: ClientContext): void {
           isRemoteSession: document.documentElement.getAttribute('data-zr-remote-session') === '1',
           remoteStatusReady: snap.ready === true,
           bridged: shouldStampBridgeForSession(snap.view, currentMainSessionIdOf(ctx), BRIDGE_STAMP_PLUGIN),
+          classifySession: (sessionId: string) => {
+            if (!isVirtual(sessionId)) {
+              return { isRemote: false, bridged: true }
+            }
+            return {
+              isRemote: true,
+              bridged: shouldStampBridgeForSession(store.getSnapshot().view, sessionId, BRIDGE_STAMP_PLUGIN),
+            }
+          },
         }
       },
     })

@@ -157,6 +157,37 @@ test('GET status relays the gateway payload and adds the live config', async () 
   assert.ok(body.config.values, 'config.values present')
   assert.ok(body.config.sources, 'config.sources present')
   assert.equal(body.config.values.lang, 'zh')
+  assert.equal(Object.hasOwn(body.config.values, 'ingressMode'), false, 'config.values must still strip ingressMode')
+})
+
+test('A-P2-4: local GET /admin/status surfaces top-level ingressMode while via-gateway omits it and config.values stays stripped', async () => {
+  const { server, port } = await startAdminServer({
+    ...makeOptions(gwPort),
+    getConfig: () => ({
+      values: { role: 'host', ingressMode: 'caddy', ingressDomain: 'secret.example.com', lang: 'en' },
+      sources: { role: 'row', ingressMode: 'row', ingressDomain: 'row', lang: 'default' },
+    }),
+  })
+  try {
+    const localRes = await request(port, { method: 'GET', path: admin.ADMIN_STATUS_ROUTE })
+    assert.equal(localRes.status, 200)
+    const localBody = JSON.parse(localRes.body)
+    assert.equal(localBody.ingressMode, 'caddy')
+    assert.equal(Object.hasOwn(localBody.config.values, 'ingressMode'), false)
+    assert.equal(localRes.body.includes('secret.example.com'), false)
+
+    const viaRes = await request(port, {
+      method: 'GET',
+      path: admin.ADMIN_STATUS_ROUTE,
+      headers: { 'x-zen-remote-via': 'gateway' },
+    })
+    assert.equal(viaRes.status, 200)
+    const viaBody = JSON.parse(viaRes.body)
+    assert.equal(Object.hasOwn(viaBody, 'ingressMode'), false)
+    assert.equal(Object.hasOwn(viaBody.config.values, 'ingressMode'), false)
+  } finally {
+    await closeServer(server)
+  }
 })
 
 test('a paired browser receives live peer counts without the private peer roster', async (t) => {

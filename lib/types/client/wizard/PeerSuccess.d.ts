@@ -18,6 +18,7 @@ export interface HostedSuccessTicket {
     qrDataUrl: string | null;
     expiresAt: number;
 }
+export declare function ticketMatchesReadyUrl(ticket: HostedSuccessTicket | null | undefined, readyUrl: string | null): boolean;
 /** Displays active peer Hosted PWA handoff QR hero, issuing status, and collapsed node diagnostics. */
 export declare function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone, onRetest, onSelectRelay, retestBusy, hideActions, hideEdgeSelector, hostedStatus, hostedPresentation, hostedTicket, hostedTicketBusy, onMintHostedTicket, disabled, }: PropsLocale<typeof NS> & {
     status: PeerStatusView;

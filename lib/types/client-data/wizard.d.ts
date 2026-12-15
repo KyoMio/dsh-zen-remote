@@ -299,4 +299,6 @@ export declare function caddySnippetText(input: SnippetInput): string | null;
 export declare function luckyStepTexts(input: SnippetInput): string[] | null;
 export declare const SNIPPET_KINDS: readonly ["nginx", "caddy", "lucky"];
 export type SnippetKind = (typeof SNIPPET_KINDS)[number];
+/** Preserve an active QR pairing result when a concurrent background probe resolves or fails. */
+export declare function mergeVerifyProbeResult(prev: WizardVerifyStart | undefined, next: WizardVerifyStart): WizardVerifyStart;
 //# sourceMappingURL=wizard.d.ts.map

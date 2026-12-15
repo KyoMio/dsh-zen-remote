@@ -140,6 +140,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url)
 
   if (url.origin !== self.location.origin) return
+  if (url.searchParams.has('zr_probe')) return
   if (url.pathname === '/pwa/manifest.json' && url.search !== '') return
 
   if (req.mode === 'navigate') {
@@ -361,11 +362,22 @@ async function detectHostedOfflineReason() {
 
 async function buildOfflineFallbackResponse(preloadedMeta) {
   const offlineMeta = await detectHostedOfflineMeta(preloadedMeta)
+  const offlineHeaders = {
+    'Content-Type': 'text/html; charset=utf-8',
+    'X-Zen-Remote-Offline': '1'
+  }
   const cached = OFFLINE_TEMPLATE
-    ? new Response(OFFLINE_TEMPLATE, { headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    ? new Response(OFFLINE_TEMPLATE, { headers: offlineHeaders })
     : await caches.open(SHELL_CACHE).then((cache) => cache.match(OFFLINE_PATH)).catch(() => undefined)
   if (cached) {
-    if (!offlineMeta || typeof cached.text !== 'function') return cached
+    if (!offlineMeta || typeof cached.text !== 'function') {
+      if (typeof cached.text === 'function') {
+        try {
+          return new Response(await cached.text(), { headers: offlineHeaders })
+        } catch (e) {}
+      }
+      return cached
+    }
     try {
       const rawHtml = await cached.text()
       const injected = rawHtml.replace(
@@ -373,14 +385,14 @@ async function buildOfflineFallbackResponse(preloadedMeta) {
         () => '<script>window.__DSH_OFFLINE_REASON__=' + safeJsonForScript(offlineMeta.reason) +
           ';window.__DSH_OFFLINE_META__=' + safeJsonForScript(offlineMeta) + ';</script></head>'
       )
-      return new Response(injected, { headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      return new Response(injected, { headers: offlineHeaders })
     } catch (e) {
       return cached
     }
   }
   return new Response(
     '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>' + T.offlineTitle + '</title><style>body{font-family:system-ui;background:#0f1115;color:#e6e8ec;display:grid;place-content:center;min-height:100vh;margin:0;padding:0 16px;text-align:center}p{max-width:24em;line-height:1.7}</style><script>setInterval(()=>location.reload(),4000)</script><h1>' + T.offlineTitle + '</h1><p>' + T.offlineBody + '</p>',
-    { headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+    { headers: offlineHeaders }
   )
 }
 

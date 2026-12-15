@@ -216,6 +216,7 @@ function runOfflineScript(opts = {}) {
     URLSearchParams,
     URL,
     Date: opts.Date || Date,
+    ...(opts.AbortController ? { AbortController: opts.AbortController } : {}),
     fetch: opts.fetch,
     setTimeout: (fn, delay) => {
       const id = nextTimerId++
@@ -471,4 +472,140 @@ test('offline.html polls statusUrl with backoff, pauses when hidden, handles dyn
   assert.equal(manual.reloads, 1)
   assert.equal(manual.elements.button.disabled, true)
   assert.equal(manual.pendingTimers.length, 0)
+})
+
+test('A-P2-10 & A-P2-11: offline.html clears stale shadow on not_found, aborts hung polls, defers hidden ready reloads, and probes origin on outage', async () => {
+  const statusUrl = 'https://status.example.test/status?routeId=hard-1'
+
+  // 1. not_found clears stale deviceName & lastSeenAt, and ready while hidden defers reload until visible.
+  let payload = {
+    ok: true,
+    data: { state: 'not_found', checkedAt: '2026-12-15T14:32:00.000Z' }
+  }
+  const sim = runOfflineScript({
+    lang: 'en-US',
+    reason: 'desktop_offline',
+    AbortController,
+    meta: {
+      reason: 'desktop_offline',
+      state: 'desktop_offline',
+      deviceName: 'Stale-Device',
+      lastSeenAt: '2026-12-15T14:10:00.000Z',
+      checkedAt: '2026-12-15T14:11:00.000Z',
+      statusUrl
+    },
+    fetch: async () => new Response(JSON.stringify(payload), { status: 200 })
+  })
+  await sim.runNextTimer()
+  assert.equal(sim.elements['[data-shadow-device]'].textContent, 'Desktop')
+  assert.equal(sim.elements['[data-shadow-seen]'].hidden, true)
+
+  // Return state='ready' right as document becomes hidden -> must defer reload until visibility returns.
+  const simHiddenReady = runOfflineScript({
+    lang: 'en-US',
+    reason: 'desktop_offline',
+    meta: { reason: 'desktop_offline', state: 'desktop_offline', statusUrl },
+    fetch: async () => {
+      simHiddenReady.doc.hidden = true
+      return new Response(JSON.stringify({ ok: true, data: { state: 'ready' } }), { status: 200 })
+    }
+  })
+  await simHiddenReady.runNextTimer()
+  assert.equal(simHiddenReady.reloads, 0, 'ready response arriving while hidden must not reload immediately')
+  simHiddenReady.doc.hidden = false
+  simHiddenReady.doc.dispatch('visibilitychange')
+  assert.equal(simHiddenReady.reloads, 1, 'deferred reload executes as soon as document becomes visible')
+
+  // 2. Hung fetch aborts via AbortController after 6000ms and unblocks pollInFlight for future polls.
+  const signals = []
+  let resolveSecond = null
+  let fetchIndex = 0
+  const simHung = runOfflineScript({
+    lang: 'en-US',
+    reason: 'desktop_offline',
+    AbortController,
+    meta: { reason: 'desktop_offline', state: 'desktop_offline', statusUrl },
+    fetch: (url, init) => {
+      fetchIndex += 1
+      signals.push(init.signal)
+      if (fetchIndex === 1) {
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => reject(new Error('aborted')))
+        })
+      }
+      return new Promise((resolve) => {
+        resolveSecond = () => resolve(new Response(JSON.stringify({ ok: true, data: { state: 'ready' } }), { status: 200 }))
+      })
+    }
+  })
+  // Trigger initial poll -> adds 6000ms timeout timer
+  simHung.pendingTimers[0] && await simHung.runNextTimer()
+  assert.equal(signals.length, 1)
+  assert.equal(signals[0].aborted, false)
+  // Trigger 6000ms timeout timer -> aborts hung fetch & schedules backoff retry
+  await simHung.runNextTimer()
+  assert.equal(signals[0].aborted, true, 'timeout must abort hung status fetch')
+  assert.ok(simHung.pendingTimers.length === 1, 'unblocked pollInFlight schedules retry timer')
+  // Retry fires cleanly
+  const retryPromise = simHung.runNextTimer()
+  assert.equal(signals.length, 2)
+  resolveSecond()
+  await retryPromise
+  assert.equal(simHung.reloads, 1)
+
+  // 3. After 3 consecutive /status failures, probes /?zr_probe=... on original PWA origin and reloads when live shell responds.
+  const requestedUrls = []
+  let probeOfflineFirst = true
+  const simProbe = runOfflineScript({
+    lang: 'en-US',
+    reason: 'edge_outage',
+    AbortController,
+    meta: { reason: 'edge_outage', state: 'edge_outage', statusUrl },
+    fetch: async (url) => {
+      const u = String(url)
+      requestedUrls.push(u)
+      if (u.startsWith('/?zr_probe=')) {
+        if (probeOfflineFirst) {
+          probeOfflineFirst = false
+          return new Response('<html>offline</html>', { status: 200, headers: { 'X-Zen-Remote-Offline': '1' } })
+        }
+        return new Response('<html><div id="root"></div></html>', { status: 200, headers: { 'Content-Type': 'text/html' } })
+      }
+      throw new Error('edge status unreachable')
+    }
+  })
+  // Error #1 & #2: no origin probe yet
+  await simProbe.runNextTimer()
+  await simProbe.runNextTimer()
+  assert.equal(requestedUrls.filter((u) => u.startsWith('/?zr_probe=')).length, 0)
+  // Error #3 -> probes origin, gets X-Zen-Remote-Offline: 1, does NOT reload
+  await simProbe.runNextTimer()
+  assert.equal(requestedUrls.filter((u) => u.startsWith('/?zr_probe=')).length, 1)
+  assert.equal(simProbe.reloads, 0)
+  // Error #4 -> probes origin, gets real shell (#root without offline header) -> reloads
+  await simProbe.runNextTimer()
+  assert.equal(requestedUrls.filter((u) => u.startsWith('/?zr_probe=')).length, 2)
+  assert.equal(simProbe.reloads, 1)
+})
+
+test('sw skips zr_probe recovery fetches and marks offline fallback responses with X-Zen-Remote-Offline', async () => {
+  const sw = loadSwWithMeta(async () => {
+    throw new Error('offline')
+  }, { statusUrl: 'https://status.example.test/status?routeId=probe-1', lang: 'en' })
+  await initWithMeta(sw)
+
+  let probeIntercepted = false
+  sw.listeners.fetch({
+    request: { method: 'GET', url: ORIGIN + '/?zr_probe=123', mode: 'cors' },
+    respondWith: () => { probeIntercepted = true }
+  })
+  assert.equal(probeIntercepted, false, 'zr_probe requests must bypass service worker interception')
+
+  let navPromise
+  sw.listeners.fetch({
+    request: { method: 'GET', url: ORIGIN + '/', mode: 'navigate' },
+    respondWith: (p) => { navPromise = Promise.resolve(p) }
+  })
+  const offlineRes = await navPromise
+  assert.equal(offlineRes.headers.get('X-Zen-Remote-Offline'), '1')
 })

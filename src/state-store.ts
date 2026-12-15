@@ -132,6 +132,9 @@ export interface ZenRemoteStateFile {
   telemetryOptOut?: boolean
   telemetryLastHeartbeatDay?: string
   telemetryDailyCounters?: TelemetryDailyCounters
+  telemetryTransitionDay?: string
+  telemetryLastTransitionKey?: string
+  telemetryTransitionFlushes?: number
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -325,6 +328,15 @@ function readStateFileStrict(filePath: string): ZenRemoteStateFile {
     if (telemetryCounters !== undefined) {
       state.telemetryDailyCounters = telemetryCounters
     }
+    if (typeof parsed.telemetryTransitionDay === 'string' && TELEMETRY_DAY_PATTERN.test(parsed.telemetryTransitionDay)) {
+      state.telemetryTransitionDay = parsed.telemetryTransitionDay
+    }
+    if (typeof parsed.telemetryLastTransitionKey === 'string' && parsed.telemetryLastTransitionKey.length > 0 && parsed.telemetryLastTransitionKey.length <= 200) {
+      state.telemetryLastTransitionKey = parsed.telemetryLastTransitionKey
+    }
+    if (typeof parsed.telemetryTransitionFlushes === 'number' && Number.isInteger(parsed.telemetryTransitionFlushes) && parsed.telemetryTransitionFlushes >= 0) {
+      state.telemetryTransitionFlushes = parsed.telemetryTransitionFlushes
+    }
     return state
   }
   // Not a legal version:1 container. Salvage a bare legal serverId (the
@@ -428,6 +440,15 @@ export function writeStateFile(filePath: string, updater: (current: ZenRemoteSta
   const normalizedCounters = normalizeTelemetryDailyCounters(merged.telemetryDailyCounters)
   if (normalizedCounters !== undefined) {
     out.telemetryDailyCounters = normalizedCounters
+  }
+  if (typeof merged.telemetryTransitionDay === 'string' && TELEMETRY_DAY_PATTERN.test(merged.telemetryTransitionDay)) {
+    out.telemetryTransitionDay = merged.telemetryTransitionDay
+  }
+  if (typeof merged.telemetryLastTransitionKey === 'string' && merged.telemetryLastTransitionKey.length > 0 && merged.telemetryLastTransitionKey.length <= 200) {
+    out.telemetryLastTransitionKey = merged.telemetryLastTransitionKey
+  }
+  if (typeof merged.telemetryTransitionFlushes === 'number' && Number.isInteger(merged.telemetryTransitionFlushes) && merged.telemetryTransitionFlushes >= 0) {
+    out.telemetryTransitionFlushes = merged.telemetryTransitionFlushes
   }
   mkdirSync(dirname(filePath), { recursive: true })
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}`
@@ -822,6 +843,9 @@ export function readTelemetryState(filePath: string): {
   telemetryOptOut: boolean
   telemetryLastHeartbeatDay?: string
   telemetryDailyCounters?: TelemetryDailyCounters
+  telemetryTransitionDay?: string
+  telemetryLastTransitionKey?: string
+  telemetryTransitionFlushes?: number
 } {
   const state = readStateFile(filePath)
   return {
@@ -830,6 +854,9 @@ export function readTelemetryState(filePath: string): {
     telemetryOptOut: state.telemetryOptOut === true,
     ...(state.telemetryLastHeartbeatDay !== undefined ? { telemetryLastHeartbeatDay: state.telemetryLastHeartbeatDay } : {}),
     ...(state.telemetryDailyCounters !== undefined ? { telemetryDailyCounters: state.telemetryDailyCounters } : {}),
+    ...(state.telemetryTransitionDay !== undefined ? { telemetryTransitionDay: state.telemetryTransitionDay } : {}),
+    ...(state.telemetryLastTransitionKey !== undefined ? { telemetryLastTransitionKey: state.telemetryLastTransitionKey } : {}),
+    ...(state.telemetryTransitionFlushes !== undefined ? { telemetryTransitionFlushes: state.telemetryTransitionFlushes } : {}),
   }
 }
 
@@ -855,6 +882,9 @@ export function writeTelemetryProgress(
   patch: {
     lastHeartbeatDay?: string | null
     dailyCounters?: TelemetryDailyCounters | null
+    transitionDay?: string | null
+    lastTransitionKey?: string | null
+    transitionFlushes?: number | null
     optOut?: boolean
     prompted?: boolean
   },
@@ -870,6 +900,21 @@ export function writeTelemetryProgress(
       next.telemetryDailyCounters = patch.dailyCounters === null || patch.dailyCounters === undefined
         ? undefined
         : normalizeTelemetryDailyCounters(patch.dailyCounters)
+    }
+    if ('transitionDay' in patch) {
+      next.telemetryTransitionDay = typeof patch.transitionDay === 'string' && TELEMETRY_DAY_PATTERN.test(patch.transitionDay)
+        ? patch.transitionDay
+        : undefined
+    }
+    if ('lastTransitionKey' in patch) {
+      next.telemetryLastTransitionKey = typeof patch.lastTransitionKey === 'string' && patch.lastTransitionKey.length > 0 && patch.lastTransitionKey.length <= 200
+        ? patch.lastTransitionKey
+        : undefined
+    }
+    if ('transitionFlushes' in patch) {
+      next.telemetryTransitionFlushes = typeof patch.transitionFlushes === 'number' && Number.isInteger(patch.transitionFlushes) && patch.transitionFlushes >= 0
+        ? patch.transitionFlushes
+        : undefined
     }
     if ('optOut' in patch && typeof patch.optOut === 'boolean') {
       next.telemetryOptOut = patch.optOut ? true : undefined

@@ -497,4 +497,92 @@ test('DesktopOnboardingPill renders zero DOM on narrow viewports or configured s
   } finally {
     delayedHarness.dispose()
   }
+
+  // A-P2-4: top-level ingressMode !== 'off' hides first-run pill and host role never polls CLIENT_STATUS_ROUTE
+  const fetchedRoutes = []
+  const configuredHostHarness = mountPillHarness({
+    isDesktop: true,
+    fetchFn: async (url) => {
+      fetchedRoutes.push(String(url))
+      return new Response(JSON.stringify({
+        ok: true,
+        ingressMode: 'caddy',
+        config: { values: { role: 'host' } },
+        gateway: { devices: [] },
+      }), { status: 200 })
+    },
+    openPluginsPanel: () => {},
+  })
+  try {
+    await configuredHostHarness.settle()
+    assert.equal(configuredHostHarness.getTree(), null, 'configured ingress host must stay hidden even with 0 devices')
+    assert.equal(
+      fetchedRoutes.some((u) => u.endsWith('/client/status')),
+      false,
+      'host role must not poll /_dsh/zen-remote/client/status',
+    )
+  } finally {
+    configuredHostHarness.dispose()
+  }
+
+  // A-P2-5: README/article anchor link mentioning "Zen Remote" is ignored while async plugin card still opens
+  let readmeLinkClicked = 0
+  let asyncCardClicked = 0
+  let cardAppearAt = 0
+  const readmeLinkDecoy = {
+    tagName: 'A',
+    textContent: 'Zen Remote docs',
+    closest: () => null,
+    hasAttribute: (attr) => attr === 'href',
+    getAttribute: () => null,
+    click: () => { readmeLinkClicked += 1 },
+  }
+  const realCardTrigger = {
+    closest: () => null,
+    click: () => { asyncCardClicked += 1 },
+  }
+  const realCard = {
+    tagName: 'LI',
+    closest: () => null,
+    matches: () => false,
+    querySelector: () => realCardTrigger,
+  }
+  const linkGuardHarness = mountPillHarness({
+    isDesktop: true,
+    documentMock: {
+      querySelector: () => null,
+      querySelectorAll: (selector) => {
+        if (selector.includes('data-plugin-package="dsh-zen-remote"')) {
+          return cardAppearAt > 0 && Date.now() >= cardAppearAt ? [realCard] : []
+        }
+        return [readmeLinkDecoy]
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+    fetchFn: async () => new Response(JSON.stringify({
+      ok: true,
+      ingressMode: 'off',
+      config: { values: { role: 'host' } },
+      gateway: { devices: [] },
+    }), { status: 200 }),
+    openPluginsPanel: () => {
+      cardAppearAt = Date.now() + 200
+    },
+  })
+  try {
+    await linkGuardHarness.settle()
+    const pill = linkGuardHarness.collect(linkGuardHarness.getTree(), (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    assert.ok(pill)
+    pill.props.onClick()
+    await linkGuardHarness.settle()
+    const cta = linkGuardHarness.collect(linkGuardHarness.getTree(), (n) => n.type === 'button' && linkGuardHarness.textOf(n) === en['onboarding.popover.setupAction'])[0]
+    assert.ok(cta)
+    cta.props.onClick()
+    await new Promise((r) => setTimeout(r, 450))
+    assert.equal(readmeLinkClicked, 0, 'must never click README/content anchor links matching Zen Remote')
+    assert.equal(asyncCardClicked, 1, 'must continue retrying and click plugin card once mounted')
+  } finally {
+    linkGuardHarness.dispose()
+  }
 })

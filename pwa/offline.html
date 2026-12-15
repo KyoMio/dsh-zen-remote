@@ -286,9 +286,15 @@
     renderReasonAndShadow(false)
 
     var reloading = false
+    var pendingReloadOnVisible = false
     var pollTimer = null
+    var pollTimeoutTimer = null
+    var activePollController = null
     var pollInFlight = false
     var pollAttempt = 0
+    var pollGeneration = 0
+    var consecutiveStatusErrors = 0
+    var POLL_TIMEOUT_MS = 6000
     var statusEndpoint = validStatusEndpoint(meta.statusUrl)
 
     function clearPollTimer() {
@@ -297,11 +303,28 @@
         pollTimer = null
       }
     }
+    function clearPollTimeout() {
+      if (pollTimeoutTimer !== null) {
+        if (typeof clearTimeout === 'function') clearTimeout(pollTimeoutTimer)
+        pollTimeoutTimer = null
+      }
+    }
+    function abortInFlightPoll() {
+      pollGeneration += 1
+      clearPollTimeout()
+      if (activePollController !== null) {
+        try { activePollController.abort() } catch (e) {}
+        activePollController = null
+      }
+      pollInFlight = false
+    }
     function reconnect() {
       if (reloading || (retry && retry.disabled)) return
       reloading = true
+      pendingReloadOnVisible = false
       if (retry) retry.disabled = true
       clearPollTimer()
+      abortInFlightPoll()
       try { sessionStorage.removeItem('dsh_offline_retry') } catch (e) {}
       location.reload()
     }
@@ -316,45 +339,118 @@
       }
     }
 
+    function fetchWithTimeout(url, baseInit) {
+      clearPollTimeout()
+      var ac = typeof AbortController === 'function' ? new AbortController() : null
+      activePollController = ac
+      var init = {}
+      var keys = Object.keys(baseInit || {})
+      for (var i = 0; i < keys.length; i++) init[keys[i]] = baseInit[keys[i]]
+      if (ac && ac.signal) init.signal = ac.signal
+      return new Promise(function (resolve, reject) {
+        var settled = false
+        pollTimeoutTimer = typeof setTimeout === 'function'
+          ? setTimeout(function () {
+              if (settled) return
+              settled = true
+              pollTimeoutTimer = null
+              if (activePollController === ac) activePollController = null
+              try { if (ac) ac.abort() } catch (e) {}
+              reject(new Error('poll_timeout'))
+            }, POLL_TIMEOUT_MS)
+          : null
+        Promise.resolve(fetch(url, init)).then(
+          function (res) {
+            if (settled) return
+            settled = true
+            clearPollTimeout()
+            if (activePollController === ac) activePollController = null
+            resolve(res)
+          },
+          function (err) {
+            if (settled) return
+            settled = true
+            clearPollTimeout()
+            if (activePollController === ac) activePollController = null
+            reject(err)
+          }
+        )
+      })
+    }
+
+    function probeOriginShell() {
+      return fetchWithTimeout('/?zr_probe=' + Date.now(), {
+        cache: 'no-store',
+        credentials: 'same-origin'
+      }).then(function (res) {
+        if (!res || !res.ok) return false
+        var offlineHeader = res.headers && typeof res.headers.get === 'function'
+          ? res.headers.get('x-zen-remote-offline')
+          : null
+        if (offlineHeader === '1') return false
+        if (typeof res.text !== 'function') return true
+        return res.text().then(function (html) {
+          return typeof html === 'string' && (html.indexOf('id="root"') !== -1 || html.indexOf('id="dsh-zen-boot"') !== -1)
+        })
+      }).catch(function () {
+        return false
+      })
+    }
+
     function pollOnce() {
       clearPollTimer()
       if (reloading || pollInFlight || document.hidden === true || !statusEndpoint) return
       pollInFlight = true
+      var gen = ++pollGeneration
       setPollStatus('checking')
-      fetch(statusEndpoint, { mode: 'cors', cache: 'no-store' })
+      fetchWithTimeout(statusEndpoint, { mode: 'cors', cache: 'no-store' })
         .then(function (res) {
           if (!res || !res.ok || typeof res.json !== 'function') throw new Error('status_' + (res ? res.status : 0))
           return res.json()
         })
         .then(function (payload) {
+          if (gen !== pollGeneration) return
           pollInFlight = false
           if (reloading) return
           var data = payload && payload.data && typeof payload.data === 'object' ? payload.data : null
           var root = payload && typeof payload === 'object' ? payload : null
           var nextState = (data && (data.state || data.status)) || (root && (root.state || root.status)) || ''
           if (nextState === 'ready') {
+            consecutiveStatusErrors = 0
+            if (document.hidden === true) {
+              pendingReloadOnVisible = true
+              return
+            }
             reconnect()
             return
           }
+          if (document.hidden === true) return
+          consecutiveStatusErrors = 0
           var nextName = data && Object.prototype.hasOwnProperty.call(data, 'deviceName')
             ? data.deviceName
             : (root && Object.prototype.hasOwnProperty.call(root, 'deviceName') ? root.deviceName : undefined)
-          if (nextName !== undefined) shadowState.deviceName = trimDeviceName(nextName)
           var nextSeen = data && Object.prototype.hasOwnProperty.call(data, 'lastSeenAt')
             ? data.lastSeenAt
             : (root && Object.prototype.hasOwnProperty.call(root, 'lastSeenAt') ? root.lastSeenAt : undefined)
-          if (nextSeen !== undefined) shadowState.lastSeenAt = isFinite(parseIsoMs(nextSeen)) ? nextSeen : null
           var nextChecked = (data && data.checkedAt) || (root && root.checkedAt)
           shadowState.checkedAt = isFinite(parseIsoMs(nextChecked)) ? nextChecked : new Date().toISOString()
 
-          if (nextState === 'desktop_offline' || nextState === 'not_found') {
+          if (nextState === 'desktop_offline') {
             shadowState.reason = 'desktop_offline'
+            if (nextName !== undefined) shadowState.deviceName = trimDeviceName(nextName)
+            if (nextSeen !== undefined) shadowState.lastSeenAt = isFinite(parseIsoMs(nextSeen)) ? nextSeen : null
+          } else if (nextState === 'not_found') {
+            shadowState.reason = 'desktop_offline'
+            shadowState.deviceName = null
+            shadowState.lastSeenAt = null
           } else if (nextState === 'entitlement_paused') {
             shadowState.reason = 'entitlement_paused'
             shadowState.deviceName = null
             shadowState.lastSeenAt = null
           } else {
             shadowState.reason = 'edge_outage'
+            shadowState.deviceName = null
+            shadowState.lastSeenAt = null
           }
           renderReasonAndShadow(true)
           setPollStatus('done', shadowState.checkedAt)
@@ -362,12 +458,38 @@
           scheduleNextPoll()
         })
         .catch(function () {
-          pollInFlight = false
-          if (reloading) return
-          renderReasonAndShadow(true)
-          setPollStatus('error')
-          pollAttempt = Math.min(3, pollAttempt + 1)
-          scheduleNextPoll()
+          if (gen !== pollGeneration) return
+          if (reloading || document.hidden === true) {
+            pollInFlight = false
+            return
+          }
+          consecutiveStatusErrors += 1
+          var finalizeError = function () {
+            pollInFlight = false
+            if (gen !== pollGeneration || reloading || document.hidden === true) return
+            renderReasonAndShadow(true)
+            setPollStatus('error')
+            pollAttempt = Math.min(3, pollAttempt + 1)
+            scheduleNextPoll()
+          }
+          if (consecutiveStatusErrors >= 3) {
+            probeOriginShell().then(function (recovered) {
+              if (gen !== pollGeneration || reloading) return
+              if (recovered) {
+                pollInFlight = false
+                consecutiveStatusErrors = 0
+                if (document.hidden === true) {
+                  pendingReloadOnVisible = true
+                  return
+                }
+                reconnect()
+                return
+              }
+              finalizeError()
+            })
+            return
+          }
+          finalizeError()
         })
     }
 
@@ -378,6 +500,9 @@
           if (reloading) return
           if (document.hidden === true) {
             clearPollTimer()
+            abortInFlightPoll()
+          } else if (pendingReloadOnVisible) {
+            reconnect()
           } else {
             pollAttempt = 0
             if (!pollInFlight) pollOnce()

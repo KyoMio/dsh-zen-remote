@@ -66,6 +66,7 @@ export interface AdminStatusBody {
     values?: Record<string, unknown>
     sources?: Record<string, string>
   }
+  ingressMode?: unknown
   viaGateway?: boolean
   peerOverview?: {
     gatewayState: string

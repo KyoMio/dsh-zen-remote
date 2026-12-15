@@ -105,6 +105,9 @@ export interface ZenRemoteStateFile {
     telemetryOptOut?: boolean;
     telemetryLastHeartbeatDay?: string;
     telemetryDailyCounters?: TelemetryDailyCounters;
+    telemetryTransitionDay?: string;
+    telemetryLastTransitionKey?: string;
+    telemetryTransitionFlushes?: number;
 }
 export declare function isLegalServerId(value: unknown): value is string;
 /**
@@ -278,12 +281,18 @@ export declare function readTelemetryState(filePath: string): {
     telemetryOptOut: boolean;
     telemetryLastHeartbeatDay?: string;
     telemetryDailyCounters?: TelemetryDailyCounters;
+    telemetryTransitionDay?: string;
+    telemetryLastTransitionKey?: string;
+    telemetryTransitionFlushes?: number;
 };
 export declare function ensureTelemetrySalt(filePath: string): string;
 export declare function markTelemetryPrompted(filePath: string, prompted?: boolean): void;
 export declare function writeTelemetryProgress(filePath: string, patch: {
     lastHeartbeatDay?: string | null;
     dailyCounters?: TelemetryDailyCounters | null;
+    transitionDay?: string | null;
+    lastTransitionKey?: string | null;
+    transitionFlushes?: number | null;
     optOut?: boolean;
     prompted?: boolean;
 }): void;

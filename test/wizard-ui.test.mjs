@@ -31,6 +31,7 @@ import {
   isValidHostname,
   isValidPort,
   luckyStepTexts,
+  mergeVerifyProbeResult,
   nginxSnippetText,
   pairingSecondsLeft,
   publicUrlFrom,
@@ -3421,6 +3422,21 @@ test('PeerSuccess collapses diagnostics inside details, renders issuing progress
   hostedTicket = null
   await h.settle()
   assert.equal(mintCount, 1, 'expired/cleared ticket on same readyUrl stays manual-refresh')
+
+  // Switching to a new network/route origin with an old-origin ticket must ignore the stale ticket and mint a fresh one.
+  hostedTicket = {
+    loginUrl: 'https://d-aa11bb22.pwa.example.com/lan-gate/hosted/redeem?ticket=old-net',
+    qrDataUrl: 'data:image/png;base64,OLD',
+    expiresAt: Date.now() + 60_000,
+  }
+  hostedPresentation = {
+    ...hostedPresentation,
+    readyUrl: 'https://d-cc33dd44.pwa.example.com/',
+  }
+  await h.settle()
+  assert.equal(mintCount, 2, 'switching readyUrl origin with stale ticket mints a fresh ticket')
+  const switchedHero = h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'peer-success-handoff' && n.props?.['data-state'] === 'ready')[0]
+  assert.equal(h.collectNodes(switchedHero, (n) => n.type === 'img' && n.props?.className === 'zr-wizard-qr').length, 0, 'stale origin QR is not rendered for new network route')
 })
 
 test('PeerAdvancedJoin and PeerAdvancedModal block official gateway URLs and offer one-click switch to OAuth', async (t) => {
@@ -3610,4 +3626,16 @@ test('GatewayWizard exposes non-expert pick cards, collapsed advanced details, a
   const advDetails = h.collectNodes(h.getTree(), (n) => n.type === 'details' && n.props?.className === 'zr-wizard-advancedDetails')
   assert.equal(advDetails.length, 1)
   assert.equal(advDetails[0].props.open, false, 'advanced/self-hosted options start collapsed')
+
+  // Verify mergeVerifyProbeResult never overwrites an active QR pairing result, while still updating un-paired failures.
+  const activeQr = { ok: true, pairingCode: 'PAIR-123', expiresAt: Date.now() + 60_000, reachability: 'reachable' }
+  assert.equal(
+    mergeVerifyProbeResult(activeQr, { ok: false, reason: 'gateway-unreachable' }),
+    activeQr,
+    'failed background probe must never clobber valid QR pairing result',
+  )
+  assert.deepEqual(
+    mergeVerifyProbeResult({ ok: false, reason: 'probe-failed' }, { ok: true, pairingCode: '', reachability: 'reachable' }),
+    { ok: true, pairingCode: '', reachability: 'reachable' },
+  )
 })

@@ -317,25 +317,6 @@ export async function runPeerJoinCommand(
     try {
       role = (await ipc.ping()).role
     } catch {}
-    if (role !== 'peer') {
-      if (args.options.yes) {
-        human.write(`${t('peer.join.switching')}\n`)
-      } else if (ctx.interactive && ctx.prompter !== undefined) {
-        const sure = await ctx.prompter.confirm(t('peer.join.confirmSwitch', { role }), false)
-        if (!sure) {
-          human.write(`${t('common.cancel')}\n`)
-          return 0
-        }
-        human.write(`${t('peer.join.switching')}\n`)
-      } else {
-        human.write(`${t('peer.join.needPeerRole', { role })}\n`)
-        return 1
-      }
-      if (!(await switchToPeerRole(ctx))) {
-        human.write(`${t('setup.roleSwitchTimeout', { seconds: Math.max(0.05, args.options.wait) })}\n`)
-        return 1
-      }
-    }
 
     const explicitOAuth = args.options.oauth === true
       || args.options.oauthBrowser === true
@@ -351,7 +332,6 @@ export async function runPeerJoinCommand(
     }
 
     if (explicitOAuth) {
-      await notifyPathPicked('official_oauth')
       if (
         (args.options.oauthBrowser === true && args.options.oauthDevice === true)
         || args.options.noWait
@@ -410,7 +390,45 @@ export async function runPeerJoinCommand(
 
     let useOfficialOAuth = explicitOAuth
     let targetBlockedFromProvided = false
-    if (
+    if (!useOfficialOAuth && providedTarget !== undefined) {
+      // Check official-host invite block before mutating role on disk.
+      const blockedCheck = await handleOfficialTargetBlocked(providedTarget)
+      if (blockedCheck === 'blocked') return 1
+      if (blockedCheck === 'switch-oauth') {
+        useOfficialOAuth = true
+        targetBlockedFromProvided = true
+      }
+    }
+
+    if (role !== 'peer') {
+      if (args.options.yes) {
+        human.write(`${t('peer.join.switching')}\n`)
+      } else if (ctx.interactive && ctx.prompter !== undefined) {
+        const sure = await ctx.prompter.confirm(t('peer.join.confirmSwitch', { role }), false)
+        if (!sure) {
+          human.write(`${t('common.cancel')}\n`)
+          return 0
+        }
+        human.write(`${t('peer.join.switching')}\n`)
+      } else {
+        human.write(`${t('peer.join.needPeerRole', { role })}\n`)
+        return 1
+      }
+      if (!(await switchToPeerRole(ctx))) {
+        human.write(`${t('setup.roleSwitchTimeout', { seconds: Math.max(0.05, args.options.wait) })}\n`)
+        return 1
+      }
+    }
+
+    if (explicitOAuth) {
+      await notifyPathPicked('official_oauth')
+    } else if (!useOfficialOAuth && providedTarget !== undefined) {
+      await notifyPathPicked(
+        officialOrigin !== '' && isOfficialGatewayOrigin(providedTarget, officialOrigin)
+          ? 'official_oauth'
+          : 'self_hosted_invite',
+      )
+    } else if (
       !useOfficialOAuth
       && providedTarget === undefined
       && args.options.email === undefined
@@ -429,19 +447,6 @@ export async function runPeerJoinCommand(
       )
       useOfficialOAuth = pickedMode === 0
       await notifyPathPicked(useOfficialOAuth ? 'official_oauth' : 'self_hosted_invite')
-    } else if (!useOfficialOAuth && providedTarget !== undefined) {
-      const blockedCheck = await handleOfficialTargetBlocked(providedTarget)
-      if (blockedCheck === 'blocked') return 1
-      if (blockedCheck === 'switch-oauth') {
-        useOfficialOAuth = true
-        targetBlockedFromProvided = true
-      } else {
-        await notifyPathPicked(
-          officialOrigin !== '' && isOfficialGatewayOrigin(providedTarget, officialOrigin)
-            ? 'official_oauth'
-            : 'self_hosted_invite',
-        )
-      }
     }
 
     if (args.options.name !== undefined && !(await writeDisplayName(ctx, args.options.name))) return 1

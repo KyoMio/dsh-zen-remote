@@ -202,6 +202,8 @@ const PLUGIN_DETAIL_OPEN_SELECTOR = '[data-plugin-detail="dsh-zen-remote"], [dat
 const PLUGIN_CARD_SELECTOR =
   '[data-plugin-package="dsh-zen-remote"], [data-plugin-id="dsh-zen-remote"], [data-package="dsh-zen-remote"]'
 const PLUGIN_TRIGGER_SELECTOR = 'button:not([role="switch"]), a, [role="button"]:not([role="switch"])'
+const PLUGIN_FALLBACK_TRIGGER_SELECTOR = 'button:not([role="switch"]), [role="button"]:not([role="switch"])'
+const CONTENT_ANCESTOR_SELECTOR = '[data-chat-flow-kind], [data-message-id], article, pre, code'
 const NON_INTERACTIVE_TAGS = new Set(['STYLE', 'SCRIPT', 'LINK', 'META', 'TITLE'])
 const OWN_OR_SIDEBAR_SELECTOR = '[data-zen-remote], [data-mobile-nav], [data-slot="sidebar"]'
 const MAX_PLUGIN_DETAIL_ATTEMPTS = 40
@@ -211,7 +213,14 @@ function isOwnOrSidebarElement(el: Element): boolean {
   return typeof el.closest === 'function' && el.closest(OWN_OR_SIDEBAR_SELECTOR) !== null
 }
 
-function clickPluginDetailEntry(): boolean {
+function isDisallowedContentLink(el: Element): boolean {
+  if (el.tagName === 'A') return true
+  if (typeof el.hasAttribute === 'function' && el.hasAttribute('href')) return true
+  if (typeof el.closest === 'function' && el.closest(CONTENT_ANCESTOR_SELECTOR) !== null) return true
+  return false
+}
+
+function clickPluginDetailEntry(clickedTargets?: WeakSet<Element>): boolean {
   if (typeof document === 'undefined') return false
   if (document.querySelector(PLUGIN_DETAIL_OPEN_SELECTOR) !== null) return true
   const scope = document.body ?? document
@@ -221,18 +230,22 @@ function clickPluginDetailEntry(): boolean {
       ? el
       : el.querySelector<HTMLElement>(PLUGIN_TRIGGER_SELECTOR)
     if (target !== null && !isOwnOrSidebarElement(target)) {
+      if (clickedTargets !== undefined && clickedTargets.has(target)) return true
+      clickedTargets?.add(target)
       target.click()
       return true
     }
   }
-  const candidates = Array.from(scope.querySelectorAll<HTMLElement>(PLUGIN_TRIGGER_SELECTOR))
+  const candidates = Array.from(scope.querySelectorAll<HTMLElement>(PLUGIN_FALLBACK_TRIGGER_SELECTOR))
   for (const el of candidates) {
-    if (isOwnOrSidebarElement(el)) continue
+    if (isOwnOrSidebarElement(el) || isDisallowedContentLink(el)) continue
     if (el.getAttribute('role') === 'switch') continue
+    if (clickedTargets !== undefined && clickedTargets.has(el)) continue
     const text = el.textContent ?? ''
     if (text.includes('dsh-zen-remote') || text.includes('Zen Remote')) {
+      clickedTargets?.add(el)
       el.click()
-      return true
+      return false
     }
   }
   return false
@@ -270,10 +283,7 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
   const loadSnapshot = useCallback(async (): Promise<void> => {
     if (viaGateway || !isDesktopViewport) return
     try {
-      const [adminRes, clientRes] = await Promise.all([
-        fetch(ADMIN_STATUS_ROUTE),
-        fetch(CLIENT_STATUS_ROUTE),
-      ])
+      const adminRes = await fetch(ADMIN_STATUS_ROUTE)
       if (!adminRes.ok) return
       const adminBody = (await adminRes.json().catch(() => undefined)) as AdminStatusBody | undefined
       if (!adminBody || adminBody.ok !== true) return
@@ -281,22 +291,27 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
       const rawRole = adminBody.config?.values?.role
       const role: 'host' | 'client' | 'peer' = rawRole === 'client' || rawRole === 'peer' ? rawRole : 'host'
       const rawIngressMode = (adminBody.gateway as { ingress?: { mode?: unknown } } | null)?.ingress?.mode
-      const ingressMode = typeof rawIngressMode === 'string'
-        ? rawIngressMode
-        : typeof adminBody.config?.values?.ingressMode === 'string'
-          ? adminBody.config.values.ingressMode
-          : 'off'
+      const ingressMode = typeof adminBody.ingressMode === 'string'
+        ? adminBody.ingressMode
+        : typeof rawIngressMode === 'string'
+          ? rawIngressMode
+          : typeof adminBody.config?.values?.ingressMode === 'string'
+            ? adminBody.config.values.ingressMode
+            : 'off'
       const rawDevices = adminBody.gateway?.devices
       const authorizedDevicesCount = Array.isArray(rawDevices) ? rawDevices.length : 0
 
       let clientPaired = adminBody.config?.values?.deviceToken === '[configured]'
-      if (clientRes.ok) {
-        const clientBody = (await clientRes.json().catch(() => undefined)) as { state?: unknown; servers?: unknown[] } | undefined
-        if (clientBody !== undefined) {
-          if (Array.isArray(clientBody.servers)) {
-            clientPaired = clientBody.servers.length > 0 || clientPaired
-          } else if (typeof clientBody.state === 'string' && clientBody.state !== 'unpaired') {
-            clientPaired = true
+      if (role === 'client') {
+        const clientRes = await fetch(CLIENT_STATUS_ROUTE)
+        if (clientRes.ok) {
+          const clientBody = (await clientRes.json().catch(() => undefined)) as { state?: unknown; servers?: unknown[] } | undefined
+          if (clientBody !== undefined) {
+            if (Array.isArray(clientBody.servers)) {
+              clientPaired = clientBody.servers.length > 0 || clientPaired
+            } else if (typeof clientBody.state === 'string' && clientBody.state !== 'unpaired') {
+              clientPaired = true
+            }
           }
         }
       }
@@ -406,8 +421,9 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
       window.dispatchEvent(new CustomEvent(OPEN_WIZARD_EVENT, { detail: { focus } }))
     }
     let attempts = 0
+    const clickedTargets = new WeakSet<Element>()
     const tryNavigateDetail = (): void => {
-      if (clickPluginDetailEntry()) {
+      if (clickPluginDetailEntry(clickedTargets)) {
         retryTimerRef.current = undefined
         if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
           window.dispatchEvent(new CustomEvent(OPEN_WIZARD_EVENT, { detail: { focus } }))

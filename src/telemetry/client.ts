@@ -233,17 +233,6 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
   let lastHeartbeatDay: string | null = null
   let dailyCounters = defaultDailyCounters()
   let countersDirty = false
-  try {
-    const persisted = readTelemetryState(options.stateFile)
-    if (persisted.telemetryLastHeartbeatDay !== undefined) {
-      lastHeartbeatDay = persisted.telemetryLastHeartbeatDay
-    }
-    if (persisted.telemetryDailyCounters !== undefined) {
-      dailyCounters = { ...persisted.telemetryDailyCounters }
-    }
-  } catch {
-    // Degrade to empty in-memory progress if state cannot be read
-  }
   let optOutLatch = false
   let ackSeq = 0
   let dailyErrorCount = 0
@@ -252,10 +241,35 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
   let devicesSeeded = false
   let lastPairedMobile = false
   let lastPairedDesktop = false
-  let sawMobileVisitTodayOnSeed = false
   const lastSeenByDeviceId = new Map<string, number>()
   let lastFlushedTransitionKey: string | null = null
   let transitionFlushesToday = 0
+  let mobileVisitReportedToday = false
+
+  function transitionKeyHasMobileVisit(key: string | null): boolean {
+    if (key === null) return false
+    return key.split('|')[5] === '1'
+  }
+
+  function hydratePersistedProgress(): void {
+    try {
+      const persisted = readTelemetryState(options.stateFile)
+      if (persisted.telemetryLastHeartbeatDay !== undefined) {
+        lastHeartbeatDay = persisted.telemetryLastHeartbeatDay
+      }
+      if (persisted.telemetryDailyCounters !== undefined) {
+        dailyCounters = { ...persisted.telemetryDailyCounters }
+      }
+      if (persisted.telemetryTransitionDay === currentUtcDay) {
+        lastFlushedTransitionKey = persisted.telemetryLastTransitionKey ?? null
+        transitionFlushesToday = persisted.telemetryTransitionFlushes ?? 0
+        mobileVisitReportedToday = transitionKeyHasMobileVisit(lastFlushedTransitionKey)
+      }
+    } catch {
+      // Degrade to empty in-memory progress if state cannot be read
+    }
+  }
+  hydratePersistedProgress()
 
   function readPersistedFlags(): { prompted: boolean; persistedOptOut: boolean } {
     try {
@@ -316,7 +330,7 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     errorSeenAt.clear()
     transitionFlushesToday = 0
     lastFlushedTransitionKey = null
-    sawMobileVisitTodayOnSeed = false
+    mobileVisitReportedToday = false
   }
 
   function utcMidnightMs(nowMs: number): number {
@@ -327,7 +341,7 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
   function computeTransitionKey(snap: TelemetrySnapshot): string {
     const hasMobilePaired = snap.flags.hasMobilePaired || (devicesSeeded && lastPairedMobile)
     const hasDesktopClientPaired = snap.flags.hasDesktopClientPaired || (devicesSeeded && lastPairedDesktop)
-    const hasMobileVisitsToday = dailyCounters.mobileVisits > 0 || sawMobileVisitTodayOnSeed
+    const hasMobileVisitsToday = dailyCounters.mobileVisits > 0 || mobileVisitReportedToday
     return [
       snap.role,
       snap.gatewayKind,
@@ -335,6 +349,7 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
       hasMobilePaired ? '1' : '0',
       hasDesktopClientPaired ? '1' : '0',
       hasMobileVisitsToday ? '1' : '0',
+      snap.buckets.pairedServers,
     ].join('|')
   }
 
@@ -401,17 +416,29 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     dailyErrorCount = 0
     errorSeenAt.clear()
     lastFlushedTransitionKey = null
-    sawMobileVisitTodayOnSeed = false
+    transitionFlushesToday = 0
+    mobileVisitReportedToday = false
   }
 
   function purgePendingState(): void {
     clearRuntimePendingState()
     try {
-      if (readTelemetryState(options.stateFile).telemetryDailyCounters !== undefined) {
-        writeTelemetryProgress(options.stateFile, { dailyCounters: null })
+      const persisted = readTelemetryState(options.stateFile)
+      if (
+        persisted.telemetryDailyCounters !== undefined
+        || persisted.telemetryTransitionDay !== undefined
+        || persisted.telemetryLastTransitionKey !== undefined
+        || persisted.telemetryTransitionFlushes !== undefined
+      ) {
+        writeTelemetryProgress(options.stateFile, {
+          dailyCounters: null,
+          transitionDay: null,
+          lastTransitionKey: null,
+          transitionFlushes: null,
+        })
       }
     } catch {
-      // Best-effort clear on disk; never throw on opt-out
+      // Never throw on opt-out state cleanup
     }
   }
 
@@ -462,8 +489,16 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     if (lastHeartbeatDay === currentUtcDay) return false
     const snap = options.getSnapshot()
     const hb = buildHeartbeatEvent(snap)
+    if (hb.dailyCounters.mobileVisits > 0) mobileVisitReportedToday = true
+    const nextTransitionKey = computeTransitionKey(snap)
     try {
-      writeTelemetryProgress(options.stateFile, { lastHeartbeatDay: currentUtcDay, dailyCounters: null })
+      writeTelemetryProgress(options.stateFile, {
+        lastHeartbeatDay: currentUtcDay,
+        dailyCounters: null,
+        transitionDay: currentUtcDay,
+        lastTransitionKey: nextTransitionKey,
+        transitionFlushes: 0,
+      })
     } catch {
       return false
     }
@@ -472,7 +507,8 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     countersDirty = false
     cancelCounterPersistTimer()
     cancelTransitionTimer()
-    lastFlushedTransitionKey = computeTransitionKey(snap)
+    lastFlushedTransitionKey = nextTransitionKey
+    transitionFlushesToday = 0
     enqueueEvent(hb)
     return true
   }
@@ -490,8 +526,20 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     // Keep dailyCounters intact on same-day transition upserts so the end-of-day
     // accumulation only resets when lastHeartbeatDay rolls to a new UTC day.
     const hb = buildHeartbeatEvent(snap)
-    lastFlushedTransitionKey = nextKey
-    transitionFlushesToday += 1
+    if (hb.dailyCounters.mobileVisits > 0) mobileVisitReportedToday = true
+    const persistedKey = computeTransitionKey(snap)
+    const nextFlushes = transitionFlushesToday + 1
+    try {
+      writeTelemetryProgress(options.stateFile, {
+        transitionDay: currentUtcDay,
+        lastTransitionKey: persistedKey,
+        transitionFlushes: nextFlushes,
+      })
+    } catch {
+      // Skip disk persistence error while retaining in-memory transition state
+    }
+    lastFlushedTransitionKey = persistedKey
+    transitionFlushesToday = nextFlushes
     enqueueEvent(hb)
     if (flushing !== null) {
       void flushing.then(() => {
@@ -729,9 +777,19 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
   function start(): void {
     started = true
     rollDayIfNeeded()
+    if (lastFlushedTransitionKey === null) {
+      hydratePersistedProgress()
+    }
     if (lastHeartbeatDay === currentUtcDay && lastFlushedTransitionKey === null) {
       try {
-        lastFlushedTransitionKey = computeTransitionKey(options.getSnapshot())
+        const baselineKey = computeTransitionKey(options.getSnapshot())
+        lastFlushedTransitionKey = baselineKey
+        mobileVisitReportedToday = transitionKeyHasMobileVisit(baselineKey)
+        writeTelemetryProgress(options.stateFile, {
+          transitionDay: currentUtcDay,
+          lastTransitionKey: baselineKey,
+          transitionFlushes: transitionFlushesToday,
+        })
       } catch {
         lastFlushedTransitionKey = null
       }
@@ -896,8 +954,8 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
       devicesSeeded = true
       lastPairedMobile = mobile
       lastPairedDesktop = desktop
-      if (!wasSeeded && sawTodayVisit) {
-        sawMobileVisitTodayOnSeed = true
+      if (!wasSeeded && sawTodayVisit && dailyCounters.mobileVisits === 0 && !mobileVisitReportedToday) {
+        dailyCounters.mobileVisits = 1
       }
       if (dailyCounters.mobileVisits > prevVisits) {
         countersDirty = true

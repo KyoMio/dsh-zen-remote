@@ -3180,6 +3180,29 @@ test('peer join 拦截官方地址非 OAuth 入网：非交互退出 1 并输出
     assert.equal(await mods.runPeerJoinCommand(ctxAccept, hooks), 0, ctxAccept.stdout.text())
     assert.ok(pairingActions.includes('join'), 'switched directly to OAuth pairing join')
     assert.equal(joinPosts.length, 0, 'blocked self-hosted join route never called')
+
+    // 5. Starting in role=host with --yes on an official target must NOT persist role=peer when blocked
+    let hostRole = 'host'
+    const hostWrites = []
+    const hostIpc = {
+      ping: async () => ({ ok: true, role: hostRole }),
+      writeConfig: async (payload) => {
+        hostWrites.push(payload)
+        if (payload?.set?.role) hostRole = payload.set.role
+        return { status: 200, body: { ok: true } }
+      },
+      request: ipc.request.bind(ipc),
+    }
+    const ctxHostBlocked = makeCtx(mods, {
+      argv: ['peer', 'join', 'zr-net://relay.example.com/0123456789abcdef#secret', '--yes', '--json'],
+      ipc: hostIpc,
+      lang: 'en',
+      interactive: false,
+    })
+    assert.equal(await mods.runPeerJoinCommand(ctxHostBlocked, hooks), 1)
+    assert.equal(JSON.parse(ctxHostBlocked.stdout.text()).error?.code, 'official-gateway-use-oauth')
+    assert.equal(hostRole, 'host', 'blocked official invite must keep existing host role')
+    assert.deepEqual(hostWrites, [], 'blocked official invite must not call writeConfig')
   } finally {
     if (handle !== undefined) await handle.close()
     cleanup(home)

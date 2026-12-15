@@ -87,6 +87,18 @@ export interface HostedSuccessTicket {
   expiresAt: number
 }
 
+export function ticketMatchesReadyUrl(
+  ticket: HostedSuccessTicket | null | undefined,
+  readyUrl: string | null,
+): boolean {
+  if (ticket === null || ticket === undefined || readyUrl === null) return false
+  try {
+    return new URL(ticket.loginUrl).origin.toLowerCase() === new URL(readyUrl).origin.toLowerCase()
+  } catch {
+    return ticket.loginUrl.startsWith(readyUrl)
+  }
+}
+
 /** Displays active peer Hosted PWA handoff QR hero, issuing status, and collapsed node diagnostics. */
 export function PeerSuccess({
   t,
@@ -132,16 +144,17 @@ export function PeerSuccess({
   const [urlCopied, setUrlCopied] = useState(false)
   const mintedReadyUrlRef = useRef<string | null>(null)
   const readyUrl = hostedPresentation?.readyUrl ?? null
-  const activeTicket = hostedTicket !== null && hostedTicket !== undefined && hostedTicket.expiresAt > now
+  const ticketMatches = ticketMatchesReadyUrl(hostedTicket, readyUrl)
+  const activeTicket = ticketMatches && hostedTicket !== null && hostedTicket !== undefined && hostedTicket.expiresAt > now
     ? hostedTicket
     : null
 
   useEffect(() => {
-    if (hostedTicket === null || hostedTicket === undefined || hostedTicket.expiresAt <= Date.now()) return
+    if (!ticketMatches || hostedTicket === null || hostedTicket === undefined || hostedTicket.expiresAt <= Date.now()) return
     setNow(Date.now())
     const handle = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(handle)
-  }, [hostedTicket])
+  }, [ticketMatches, hostedTicket])
 
   useEffect(() => {
     if (
@@ -152,14 +165,14 @@ export function PeerSuccess({
     ) {
       return
     }
-    if (hostedTicket !== null && hostedTicket !== undefined && hostedTicket.expiresAt > Date.now()) {
+    if (ticketMatches && hostedTicket !== null && hostedTicket !== undefined && hostedTicket.expiresAt > Date.now()) {
       mintedReadyUrlRef.current = readyUrl
       return
     }
     if (mintedReadyUrlRef.current === readyUrl) return
     mintedReadyUrlRef.current = readyUrl
     onMintHostedTicket()
-  }, [readyUrl, hostedTicket, hostedTicketBusy, disabled, onMintHostedTicket])
+  }, [readyUrl, ticketMatches, hostedTicket, hostedTicketBusy, disabled, onMintHostedTicket])
 
   const showIssuingHero = readyUrl === null
     && hostedPresentation?.guidanceReasonKey == null

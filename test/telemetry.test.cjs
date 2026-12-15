@@ -2921,6 +2921,7 @@ test('Unit 1B state-transition flush: same-day role/device/visit/setup transitio
     assert.equal(sentHeartbeats.length, 3, 'initial seed with today lastSeen triggers transition flush')
     assert.equal(sentHeartbeats[2].flags.hasMobilePaired, true)
     assert.equal(sentHeartbeats[2].dailyCounters.pushesSent, 4)
+    assert.equal(sentHeartbeats[2].dailyCounters.mobileVisits, 1, 'initial seed visit must send mobileVisits=1 matching transition key')
 
     // Repeat seed-level visit or >1 mobileVisits increments do NOT burn extra transitions once hasMobileVisitsToday=1
     tc.observeGatewayDevices([{ id: 'phone-seed', lastSeen: todaySeenMs + 60_000 }])
@@ -2959,13 +2960,13 @@ test('Unit 1B state-transition flush: same-day role/device/visit/setup transitio
     await fake.advanceBy(10_000)
     assert.equal(sentHeartbeats.length, 7, '7th same-day transition flush is blocked by daily cap of 6')
 
-    // Rollover to Day 2: carries accumulated dailyCounters (pushesSent=4, remoteUploads=2, mobileVisits=1), resets dailyCounters + transition cap
+    // Rollover to Day 2: carries accumulated dailyCounters (pushesSent=4, remoteUploads=2, mobileVisits=2: seed+repeat), resets dailyCounters + transition cap
     fake.setNow(Date.parse('2026-12-11T00:05:00Z'))
     await tc.flush({ forceHeartbeatCheck: true })
     assert.equal(sentHeartbeats.length, 8)
     assert.equal(sentHeartbeats[7].dailyCounters.pushesSent, 4, 'Day 2 heartbeat still carries Day 1 counters')
     assert.equal(sentHeartbeats[7].dailyCounters.remoteUploads, 2)
-    assert.equal(sentHeartbeats[7].dailyCounters.mobileVisits, 1)
+    assert.equal(sentHeartbeats[7].dailyCounters.mobileVisits, 2)
 
     // After Day 2 rollover, transitions work again (and dailyCounters is now 0)
     snapshot = sampleSnapshot({ role: 'host', gatewayKind: 'self_hosted', ingressMode: 'external', flags: baseFlags })
@@ -3033,6 +3034,98 @@ test('Unit 1B observeGatewayDevices: pre-midnight seed followed by 0->1 mobileVi
     await fake.advanceBy(5_500)
     assert.equal(sentHeartbeats.length, 2)
     tc.stop()
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('A-P1-3 + A-P2-6 + A-P2-7: reload preserves role transition, daily cap, seed dedup & pairedServers transitions', async () => {
+  const { client, stateStore } = await loadTelemetry()
+  const { dir, stateFile } = makeTempState('zr-tele-reload-trans-')
+  try {
+    stateStore.markTelemetryPrompted(stateFile, true)
+    const fake = makeFakeClock(Date.parse('2026-12-10T08:00:00Z'))
+    const baseFlags = { ...sampleSnapshot().flags, hasMobilePaired: true, hasDesktopClientPaired: false }
+    let snapshot = sampleSnapshot({
+      role: 'host',
+      gatewayKind: 'none',
+      ingressMode: 'off',
+      flags: baseFlags,
+      buckets: { pairedServers: '0', sharedSessions: '0', peerDevices: '0' },
+    })
+    const sentHeartbeats = []
+    const makeClient = () => client.createTelemetryClient({
+      stateFile,
+      env: {},
+      officialOrigin: 'https://pairing.example.com',
+      getEnabled: () => true,
+      getSnapshot: () => snapshot,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}'))
+        for (const ev of body.events ?? []) {
+          if (ev.type === 'heartbeat') sentHeartbeats.push(ev)
+        }
+        return new Response('{}', { status: 202 })
+      },
+      clock: fake.clock,
+      initialHeartbeatDelayMs: 500,
+      transitionDebounceMs: 5_000,
+    })
+
+    // Boot #1: initial daily heartbeat + today mobile seed visit -> mobileVisits=1 flushed
+    const tc1 = makeClient()
+    tc1.start()
+    await fake.advanceBy(600)
+    assert.equal(sentHeartbeats.length, 1)
+    const todaySeenMs = Date.parse('2026-12-10T07:50:00Z')
+    tc1.observeGatewayDevices([{ id: 'phone-1', lastSeen: todaySeenMs }])
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 2)
+    assert.equal(sentHeartbeats[1].dailyCounters.mobileVisits, 1)
+    tc1.stop()
+
+    // Simulate reload with role changed to peer: must flush peer transition AND NOT double-count today's seed visit
+    snapshot = sampleSnapshot({ role: 'peer', gatewayKind: 'official', ingressMode: 'off', flags: baseFlags })
+    const tc2 = makeClient()
+    tc2.start()
+    tc2.observeGatewayDevices([{ id: 'phone-1', lastSeen: todaySeenMs }])
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 3, 'role change across plugin reload must flush transition heartbeat')
+    assert.equal(sentHeartbeats[2].role, 'peer')
+    assert.equal(sentHeartbeats[2].dailyCounters.mobileVisits, 1, 're-seeding same today visit across reload must not double-count')
+
+    // A-P2-7: client pairedServers bucket flip 0 -> 1 -> 0 triggers transitions
+    snapshot = sampleSnapshot({
+      role: 'client',
+      gatewayKind: 'none',
+      ingressMode: 'off',
+      flags: baseFlags,
+      buckets: { pairedServers: '1', sharedSessions: '0', peerDevices: '0' },
+    })
+    tc2.notifyStateChanged()
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 4, 'pairedServers 0 -> 1 triggers transition flush')
+    assert.equal(sentHeartbeats[3].buckets.pairedServers, '1')
+
+    // Burn remaining daily transitions up to cap=6, reload, and verify cap persists
+    snapshot = sampleSnapshot({ ...snapshot, buckets: { pairedServers: '2-3', sharedSessions: '0', peerDevices: '0' } })
+    tc2.notifyStateChanged()
+    await fake.advanceBy(5_500)
+    snapshot = sampleSnapshot({ ...snapshot, buckets: { pairedServers: '4+', sharedSessions: '0', peerDevices: '0' } })
+    tc2.notifyStateChanged()
+    await fake.advanceBy(5_500)
+    snapshot = sampleSnapshot({ ...snapshot, ingressMode: 'external' })
+    tc2.notifyStateChanged()
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 7, 'cap of 6 same-day transitions reached')
+    tc2.stop()
+
+    snapshot = sampleSnapshot({ ...snapshot, ingressMode: 'caddy' })
+    const tc3 = makeClient()
+    tc3.start()
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 7, 'daily transition cap persists across plugin reload')
+    tc3.stop()
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

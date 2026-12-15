@@ -1974,6 +1974,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
               ? await engine.joinNetwork(synthesizedUri)
               : await engine.joinNetwork(synthesizedUri, matched.ownerPermit)
             if (outcome.ok) {
+              options.telemetry?.notifyStateChanged()
               responseJson(res, 200, {
                 ok: true,
                 networkId: matched.id,

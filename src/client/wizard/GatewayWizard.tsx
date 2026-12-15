@@ -95,6 +95,7 @@ import {
   initialStep,
   isValidPort,
   isWizardConfigured,
+  mergeVerifyProbeResult,
   pairingSecondsLeft,
   stepAfterPick,
   targetHostSaveRole,
@@ -395,6 +396,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [hostedTicketBusy, setHostedTicketBusy] = useState(false)
   const [advancedDetailsOpen, setAdvancedDetailsOpen] = useState(() => OFFICIAL_GATEWAY === '')
   const lanAutoVerifiedRef = useRef(false)
+  const verifyOpSeqRef = useRef(0)
   const startVerificationRef = useRef<() => Promise<void>>(async () => {})
   const [hostedUrlCopied, setHostedUrlCopied] = useState(false)
   const [hostedTicketCopied, setHostedTicketCopied] = useState(false)
@@ -1223,6 +1225,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
   const probeAccessUrl = useCallback(async (urlToProbe: string): Promise<void> => {
     if (urlToProbe === '') return
+    const seq = ++verifyOpSeqRef.current
     setNotWired(false)
     setProbingUrl(true)
     try {
@@ -1233,6 +1236,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       })
       let response = await sendProbe()
       for (let attempt = 0; attempt < 2; attempt++) {
+        if (seq !== verifyOpSeqRef.current) return
         if (response.status === 404) {
           await new Promise((resolve) => setTimeout(resolve, 900))
           response = await sendProbe()
@@ -1246,22 +1250,22 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         }
         break
       }
+      if (seq !== verifyOpSeqRef.current) return
       if (response.status === 501) {
         setNotWired(true)
         return
       }
       const body = (await response.json()) as WizardVerifyStart
+      if (seq !== verifyOpSeqRef.current) return
       if (body.ok) setGatewayReachable(true)
-      setStartResult((prev) => {
-        if (body.ok && prev?.ok === true && prev.pairingCode !== '' && body.pairingCode === '') {
-          return prev
-        }
-        return body
-      })
+      setStartResult((prev) => mergeVerifyProbeResult(prev, body))
     } catch {
-      setStartResult({ ok: false, reason: 'gateway-unreachable' })
+      if (seq !== verifyOpSeqRef.current) return
+      setStartResult((prev) => mergeVerifyProbeResult(prev, { ok: false, reason: 'gateway-unreachable' }))
     } finally {
-      setProbingUrl(false)
+      if (seq === verifyOpSeqRef.current) {
+        setProbingUrl(false)
+      }
     }
   }, [])
 
@@ -1276,6 +1280,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       void startVerificationRef.current()
       return
     }
+    if (webPairRequested) return
     void probeAccessUrl(resolvedVerifyUrl)
   }, [modalOpen, step, wizardRole, path, pairTarget, webPairRequested, disabled, resolvedVerifyUrl, caddyState, tunnelState, probeAccessUrl])
 
@@ -1426,6 +1431,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }
 
   const startVerification = async (): Promise<void> => {
+    const seq = ++verifyOpSeqRef.current
     const publicUrl = resolvedVerifyUrl
     const verifyPath: 'caddy' | 'cloudflared' | 'external' | 'lan' = path
     const verifyRole = targetHostSaveRole(keepPeerRole)
@@ -1439,11 +1445,13 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ publicUrl }),
       })
+      if (seq !== verifyOpSeqRef.current) return
       if (response.status === 501) {
         setNotWired(true)
         return
       }
       const body = (await response.json()) as WizardVerifyStart
+      if (seq !== verifyOpSeqRef.current) return
       if (body.ok) setGatewayReachable(true)
       emitSetupStep({
         role: verifyRole,
@@ -1457,11 +1465,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       setStartResult(body)
       setPoll(body.ok ? { result: 'not-started' } : undefined)
     } catch {
+      if (seq !== verifyOpSeqRef.current) return
       emitSetupStep({ role: verifyRole, path: verifyPath, stage: 'verify_started', outcome: 'fail', errorCode: 'network_error' })
       setStartResult({ ok: false, reason: 'gateway-unreachable' })
       setPoll(undefined)
     } finally {
-      setProbingUrl(false)
+      if (seq === verifyOpSeqRef.current) {
+        setProbingUrl(false)
+      }
     }
   }
   startVerificationRef.current = startVerification
@@ -1834,6 +1845,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     const ticket = await requestHostedTicket()
     if (ticket !== null) setHostedTicketModal(ticket)
   }
+
+  const peerNetworkKey = `${peerView?.networkId ?? ''}|${hostedStatus?.fqdn ?? ''}`
+  useEffect(() => {
+    setInlineHostedTicket(null)
+  }, [peerNetworkKey])
 
   const mintInlineHostedTicket = async (): Promise<void> => {
     const ticket = await requestHostedTicket()

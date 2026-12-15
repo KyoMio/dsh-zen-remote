@@ -1000,4 +1000,52 @@ test('Unit 1B: confirmed-unbridged remote /sidebar/ws/* circuit-breaker skips ne
 
   uninstall()
   assert.equal(host.WebSocket, FakeWebSocket)
+
+  // A-P2-8: Electron streamBaseUrl, subpath reverse proxy, and explicit local session exemption
+  assert.equal(
+    shouldBlockRemoteWebSocket('wss://dsh.test/proxy/3080/sidebar/ws/fs-watch?sessionId=zr~a~b', 'https://dsh.test/proxy/3080/', {
+      isRemoteSession: true,
+      remoteStatusReady: true,
+      bridged: false,
+    }, isSidebarWsPath),
+    true,
+    'subpath reverse proxy prefix must strip cleanly before matching sidebar WS path',
+  )
+  assert.equal(
+    shouldBlockRemoteWebSocket('ws://127.0.0.1:3080/sidebar/ws/fs-watch?sessionId=local-1', 'http://127.0.0.1:3080/', {
+      isRemoteSession: true,
+      remoteStatusReady: true,
+      bridged: false,
+      classifySession: (sid) => ({ isRemote: sid.startsWith('zr~'), bridged: false }),
+    }, isSidebarWsPath),
+    false,
+    'explicit local sessionId must pass through even while active session is unbridged remote',
+  )
+
+  const electronConstructed = []
+  class ElectronFakeWs extends FakeWebSocket {
+    constructor(url) {
+      super(url)
+      electronConstructed.push(this.url)
+    }
+  }
+  const electronHost = {
+    WebSocket: ElectronFakeWs,
+    location: { href: 'dsh-app://app/' },
+    __DSH_TRANSPORT__: { streamBaseUrl: 'http://127.0.0.1:3080' },
+  }
+  const uninstallElectron = installRemoteWebSocketGuard(electronHost, {
+    matchPath: isSidebarWsPath,
+    getState: () => ({
+      isRemoteSession: true,
+      remoteStatusReady: true,
+      bridged: false,
+      classifySession: (sid) => ({ isRemote: sid.startsWith('zr~'), bridged: false }),
+    }),
+  })
+  new electronHost.WebSocket('ws://127.0.0.1:3080/sidebar/ws/fs-watch?sessionId=zr~a~b')
+  assert.equal(electronConstructed.length, 0, 'Electron streamBaseUrl blocks unbridged remote WS')
+  new electronHost.WebSocket('ws://127.0.0.1:3080/sidebar/ws/fs-watch?sessionId=local-2')
+  assert.equal(electronConstructed.length, 1, 'Electron streamBaseUrl allows explicit local session WS')
+  uninstallElectron()
 })
