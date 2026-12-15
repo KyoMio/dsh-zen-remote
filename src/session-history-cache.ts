@@ -16,6 +16,8 @@
  *   slots (`2,000 ms`) that auto-close unconsumed upstream iterators.
  */
 
+import { isPlainObject as isRecord } from './plain-object.js'
+
 export const DEFAULT_MAX_TOTAL_BYTES = 64 * 1024 * 1024
 export const DEFAULT_MAX_BYTES_PER_SERVER = 24 * 1024 * 1024
 export const DEFAULT_MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
@@ -168,10 +170,6 @@ export interface SessionHistoryCache {
   parkHandoff(serverId: string, address: SessionAddressInput, payload: HandoffPayload): void
   takeHandoff(serverId: string, address: SessionAddressInput): HandoffPayload | undefined
   stats(): SessionHistoryCacheStats
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 /**

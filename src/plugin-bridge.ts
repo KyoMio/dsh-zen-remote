@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { MAX_UPLOAD_BYTES } from './upload-limits.js'
+import { isPlainObject } from './plain-object.js'
 
 /** Where a bridged route's caller supplies the session id. `'session'` — the
  * data is scoped to one session, forwarded after the server checks the share.
@@ -182,10 +183,6 @@ const PLUGIN_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/u
 const SESSION_PARAM_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,63}$/u
 
 const REWRITE_FIELD_SEGMENT_PATTERN = /^[A-Za-z0-9_-]+$/u
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 function fail(field: string, detail: string): never {
   throw new Error(`invalid bridge declaration, ${field}: ${detail}`)

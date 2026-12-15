@@ -14,6 +14,8 @@
  * for the settings surface via the client status route.
  */
 
+import { isPlainObject as isRecord } from './plain-object.js'
+
 export type GatewayShapeCheck = { ok: true; notes: string[] } | { ok: false; reasons: string[] }
 
 /** The exact dynamic call sites the 0.2.0-rc.1 constructor contains (spike
@@ -25,10 +27,6 @@ const DYNAMIC_OPEN_CALL = 'this.openWireStream(endpoint, payload, uplink, peer, 
 const DYNAMIC_OPEN_CALL_WINDOW = 'this.openWireStream(endpoint, payload, uplink, peer, control.signal, control, window)'
 const OPEN_ARITIES = [6, 7]
 const DYNAMIC_RPC_CALL = 'this.dispatchRpc(endpoint, payload, signal, peer)'
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null
-}
 
 export function checkGatewayShape(raw: unknown): GatewayShapeCheck {
   if (!isRecord(raw) || Array.isArray(raw)) {
@@ -47,7 +45,9 @@ export function checkGatewayShape(raw: unknown): GatewayShapeCheck {
   if (typeof dispatch !== 'function') reasons.push('prototype: dispatchRpc is not a function')
   else if (dispatch.length !== 4) reasons.push(`prototype: dispatchRpc has ${dispatch.length} parameters, expected 4`)
   const wireStream = raw.wireStream
-  if (!isRecord(wireStream) || typeof wireStream.open !== 'function') {
+  // 原本地 isRecord 不排除数组：数组走到这里时 wireStream.open 不是函数，结论不变；
+  // 这里显式写出对数组的接受，保持原判定。
+  if (!(isRecord(wireStream) || Array.isArray(wireStream)) || typeof (wireStream as Record<string, unknown>).open !== 'function') {
     reasons.push('wireStream.open is not a function')
   }
 

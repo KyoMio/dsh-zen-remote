@@ -9,6 +9,8 @@
  * `request.workspaceId` must merely be present (its validation is the relay
  * route's workspace probe, not this table).
  */
+import { isPlainObject } from './plain-object.js'
+
 type SessionField =
   | 'request.sessionId'
   | 'request.address'
@@ -306,10 +308,6 @@ export type InvokeDecision = { allow: true; filter?: InvokeFilter } | { allow: f
 export type StreamDecision =
   | { allow: true; filter?: StreamFilter; sessionIds: string[]; events?: true; uplink?: true }
   | { allow: false; reason: InvokeDenyReason }
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 /** An OWNED session id: present and a non-empty string, anything else means
  * "the field does not locate a session" (an empty id is garbage, not one). */

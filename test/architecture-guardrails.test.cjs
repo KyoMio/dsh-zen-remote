@@ -1854,3 +1854,91 @@ test('⑬ self-hosted PWA UI hygiene, Peer/Host UI decoupling, native TLS base-d
     `PWA 隧道隔离与界面护栏失败（命中：${offenders[0] ?? ''}）。`,
   )
 })
+
+// ---------------------------------------------------------------------------
+// ⑭ 共享判定函数单一来源：isPlainObject / isRecord / isLoopbackOrPrivateHostname
+// 只能在各自的共享模块里定义，别处再定义（含同名 const 箭头函数）即失败。
+// 此前 isPlainObject / isRecord 在 src/ 与 gateway-server/ 下有二十来份副本，
+// 其中两份不排除数组；isLoopbackOrPrivateHostname 的 invite.ts 副本漏了
+// IPv6 方括号剥离，与 gateway-server 的两份分叉。
+// ---------------------------------------------------------------------------
+const SHARED_HELPER_HOMES = {
+  isPlainObject: {
+    homes: ['src/plain-object.ts', 'gateway-server/src/plain-object.ts'],
+    hint: '请从 src/plain-object.ts 导入 isPlainObject（gateway-server 内从 gateway-server/src/plain-object.ts 导入）；需要不同语义时换一个名字，并基于共享函数组合',
+  },
+  isRecord: {
+    homes: ['src/plain-object.ts', 'gateway-server/src/plain-object.ts'],
+    hint: '请改为 import { isPlainObject as isRecord } from 共享模块（src/plain-object.ts；gateway-server 内为 gateway-server/src/plain-object.ts）',
+  },
+  isLoopbackOrPrivateHostname: {
+    homes: ['src/peer/invite.ts', 'gateway-server/src/http/hostname.ts'],
+    hint: '主仓请从 src/peer/invite.ts 导入，gateway-server 内请从 gateway-server/src/http/hostname.ts 导入；两边行为由 test/hostname-privacy-parity.test.mjs 比对',
+  },
+}
+// src/intercept.ts 的 isPlainObject 副本暂留：该文件的 summarySync 队列正在观察期，本次整改约定不改它。
+// 观察结束后把它也改为从 src/plain-object.ts 导入，并删掉这条豁免。
+const SHARED_HELPER_PENDING = new Set(['src/intercept.ts#isPlainObject'])
+
+function scanSharedHelperDefinitions(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    const visit = (node) => {
+      let name = null
+      if (ts.isFunctionDeclaration(node) && node.name) name = node.name.text
+      else if (
+        ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer &&
+        (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))
+      ) name = node.name.text
+      if (name !== null && Object.hasOwn(SHARED_HELPER_HOMES, name)) {
+        const rule = SHARED_HELPER_HOMES[name]
+        if (!rule.homes.includes(file) && !SHARED_HELPER_PENDING.has(file + '#' + name)) {
+          offenders.push(file + ':' + lineOf(sf, node) + ' 定义了 ' + name + '。' + rule.hint + '。')
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+function sharedHelperScanInputs() {
+  const gatewayFiles = walk(path.join(root, 'gateway-server/src'))
+    .filter((f) => /\.tsx?$/.test(f) && !f.endsWith('.d.ts'))
+    .map((f) => 'gateway-server/src/' + f)
+  return [...srcFiles, ...gatewayFiles].map((file) => ({ file, text: read(file) }))
+}
+
+test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname are defined only in their shared modules', () => {
+  // Negative proof: the pre-refactor copies (function and const-arrow forms) must be caught.
+  const pastCopies = [
+    { file: 'src/relay-filter.ts', text: "function isPlainObject(value) {\n  return typeof value === 'object' && value !== null && !Array.isArray(value)\n}\n" },
+    { file: 'src/relay-client.ts', text: "function isRecord(value) {\n  return typeof value === 'object' && value !== null && !Array.isArray(value)\n}\n" },
+    { file: 'src/invoke-binary.ts', text: "const isPlainObject = (value) => value !== null && typeof value === 'object'\n" },
+    { file: 'src/fetch-route-intercept.ts', text: "function isRecord(value) {\n  return typeof value === 'object' && value !== null\n}\n" },
+    { file: 'gateway-server/src/store/advanced-tuning.ts', text: "function isPlainObject(value) {\n  return typeof value === 'object' && value !== null && !Array.isArray(value);\n}\n" },
+    { file: 'gateway-server/src/http/routes-admin.ts', text: "function isLoopbackOrPrivateHostname(hostname) {\n  return false;\n}\n" },
+    { file: 'gateway-server/src/http/routes-networks.ts', text: "const isLoopbackOrPrivateHostname = (hostname) => false;\n" },
+  ]
+  const detected = scanSharedHelperDefinitions(pastCopies)
+  assert.strictEqual(detected.length, pastCopies.length, 'expected scanner to catch every past copy, got: ' + JSON.stringify(detected))
+  assert.ok(detected[0].includes('src/plain-object.ts'), 'failure message must point at the shared module: ' + detected[0])
+  assert.deepEqual(
+    scanSharedHelperDefinitions([
+      { file: 'src/relay-filter.ts', text: "import { isPlainObject } from './plain-object.js'\n" },
+      { file: 'src/plain-object.ts', text: 'export function isPlainObject(value) { return true }\n' },
+      { file: 'gateway-server/src/http/hostname.ts', text: 'export function isLoopbackOrPrivateHostname(h) { return false }\n' },
+    ]),
+    [],
+    'imports and the shared modules themselves must not be flagged',
+  )
+
+  const offenders = scanSharedHelperDefinitions(sharedHelperScanInputs())
+  assert.deepEqual(
+    offenders,
+    [],
+    '共享判定函数只能在共享模块里定义：\n  ' + offenders.join('\n  '),
+  )
+})

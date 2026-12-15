@@ -13,6 +13,8 @@
  * 纯逻辑：不 import DSH、不碰 I/O。
  */
 
+import { isPlainObject as isSharedPlainObject } from './plain-object.js'
+
 /** 标记键。线上只会出现服务端写入的标记；客户端只认这个键。 */
 export const BINARY_MARKER = '$zr-u8'
 
@@ -41,11 +43,13 @@ export const INVOKE_BINARY_RESULT_METHODS: ReadonlySet<string> = new Set([
 /** 深度上限：与其余 walker（share-store 祖先链、会话引用扫描）一致。 */
 const MAX_DEPTH = 16
 
-const isPlainObject = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === 'object' && !Array.isArray(value) && !isTypedArray(value)
-
 const isTypedArray = (value: unknown): value is ArrayBufferView =>
   ArrayBuffer.isView(value) === true && !(value instanceof DataView)
+
+// 有意排除 TypedArray：上面的分支已先把 TypedArray 单独编码成二进制标记，
+// 对象分支不能再把它当成普通对象遍历。基础判定来自共享模块。
+const isPlainObjectExcludingTypedArray = (value: unknown): value is Record<string, unknown> =>
+  isSharedPlainObject(value) && !isTypedArray(value)
 
 export function markInvokeBinary(value: unknown, depth = 0): unknown {
   if (depth >= MAX_DEPTH) return value
@@ -60,7 +64,7 @@ export function markInvokeBinary(value: unknown, depth = 0): unknown {
     }
     return changed ? out : value
   }
-  if (isPlainObject(value)) {
+  if (isPlainObjectExcludingTypedArray(value)) {
     let changed = false
     const out: Record<string, unknown> = {}
     for (const [key, item] of Object.entries(value)) {
@@ -84,7 +88,7 @@ export function restoreInvokeBinary(value: unknown, depth = 0): unknown {
     })
     return changed ? out : value
   }
-  if (isPlainObject(value)) {
+  if (isPlainObjectExcludingTypedArray(value)) {
     const marked = value[BINARY_MARKER]
     if (typeof marked === 'string' && Object.keys(value).length === 1) {
       return new Uint8Array(Buffer.from(marked, 'base64'))
@@ -127,7 +131,7 @@ export function extractResultAttachments(value: unknown): { value: unknown; atta
       })
       return changed ? out : input
     }
-    if (isPlainObject(input)) {
+    if (isPlainObjectExcludingTypedArray(input)) {
       let changed = false
       const out: Record<string, unknown> = {}
       for (const [key, item] of Object.entries(input)) {

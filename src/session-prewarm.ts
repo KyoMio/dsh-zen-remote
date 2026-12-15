@@ -17,6 +17,7 @@
 import { RelayError } from './relay-client.js'
 import type { RelayClient } from './relay-client.js'
 import type { CacheClock, SessionHistoryCache } from './session-history-cache.js'
+import { isPlainObject as isRecord } from './plain-object.js'
 
 export const DEFAULT_PREWARM_TOP_N = 16
 export const DEFAULT_PREWARM_IDLE_DELAY_MS = 300
@@ -100,10 +101,6 @@ interface ServerPrewarmState {
   unsupportedClient: RelayClient | undefined
   oversizedCursorBySession: Map<string, number>
   failedSessions: Set<string>
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function parseUpdatedAtMs(raw: unknown): number {

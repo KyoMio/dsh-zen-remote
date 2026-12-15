@@ -26,7 +26,8 @@ const BRACKETED_IPV6_PATTERN = /^\[[0-9A-Fa-f:.]+\]$/
 const PORT_PATTERN = /^\d+$/
 
 export function isLoopbackOrPrivateHostname(hostname: string): boolean {
-  const h = hostname.toLowerCase()
+  // URL.hostname 形式的 IPv6 字面量带方括号（如 [::1]），先去掉再判定，与 gateway-server/src/http/hostname.ts 对齐。
+  const h = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1).toLowerCase() : hostname.toLowerCase()
   if (h === 'localhost') return true
   if (h.endsWith('.local') || h.endsWith('.lan')) return true // mDNS names / home-router suffixes
   const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h)
