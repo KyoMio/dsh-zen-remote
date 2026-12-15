@@ -806,6 +806,7 @@ export const COMPAT_CSS = `  /* ---------- dsh-web-ui family compatibility -----
       overflow-wrap: anywhere;
     }
     html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_popupRow"] [class$="_typedInput"] {
+      flex: 1 1 100%;
       width: 100%;
       max-width: 100%;
       min-width: 0;

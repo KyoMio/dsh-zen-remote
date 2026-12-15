@@ -509,6 +509,7 @@ test('KMN-17 dsh-better-sidebar mobile settings & popups polish keeps desktop (>
   assert.match(popupRowTextBody, /overflow-wrap:\s*anywhere;/)
 
   const typedInputBody = ruleBody(phoneBlock, `${modalGate} [class$="_popupRow"] [class$="_typedInput"]`, 'KMN-17 typedInput')
+  assert.match(typedInputBody, /flex:\s*1 1 100%;/)
   assert.match(typedInputBody, /width:\s*100%;/)
   assert.match(typedInputBody, /max-width:\s*100%;/)
   assert.match(typedInputBody, /min-width:\s*0;/)
