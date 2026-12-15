@@ -59,6 +59,7 @@ import type { AdminUpdateRuntimeSummary, AdminUpdateView } from '../update/updat
 import { readPackageVersion, resolveAppRootPackagePath } from '../update/version.js';
 import { requestIsHttps } from './auth.js';
 import type { RouteContext, RouteDef, StoredSmtpConfig } from './auth.js';
+import { isLoopbackOrPrivateHostname } from './hostname.js';
 
 function parseIntInRange(value: unknown, min: number, max: number, label: string): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
@@ -83,29 +84,6 @@ function requireIntField(body: Record<string, unknown>, key: string): number {
     throw new ApiError(400, 'INVALID_REQUEST', `${key} must be an integer`);
   }
   return value;
-}
-
-/**
- * 内网/回环主机判定（GC-6a）：与 routes-networks.ts 保持逐字一致，改动判定规则必须两处同步。
- */
-function isLoopbackOrPrivateHostname(hostname: string): boolean {
-  const h = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1).toLowerCase() : hostname.toLowerCase();
-  if (h === 'localhost' || h === '::1') return true;
-  if (h.endsWith('.local') || h.endsWith('.lan')) return true;
-  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
-  if (v4 !== null) {
-    const a = Number(v4[1]);
-    const b = Number(v4[2]);
-    if (a > 255 || b > 255) return false;
-    if (a === 127 || a === 10) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    return false;
-  }
-  if (h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) return true;
-  return false;
 }
 
 /** groupId → 用户计数表（/admin/groups 与单组行共用） */

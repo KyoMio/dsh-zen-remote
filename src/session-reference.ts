@@ -35,6 +35,8 @@
  * Pure functions, no I/O; safe for both the host bundle and the tests.
  */
 
+import { isPlainObject } from './plain-object.js'
+
 /** The canonical reference shape, as {@link decodeSessionReferenceUri}
  * consumes it. Match group 1 is a mention's URI, group 2 a bare URI. */
 export const SESSION_REFERENCE_URI = /@\[(?:\\.|[^\\\]])*\]\((dsh-session:[^\s)]*)\)|(dsh-session:[A-Za-z0-9_-]+)/gu
@@ -60,10 +62,6 @@ export function decodeSessionReferenceUri(uri: string): string | undefined {
   } catch {
     return undefined
   }
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function visitTextBlocks(content: unknown, visit: (text: string) => string): boolean {

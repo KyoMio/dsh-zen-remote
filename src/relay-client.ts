@@ -60,6 +60,7 @@ import {
 } from './invoke-binary.js'
 import type { ServerPluginEntry } from './plugin-bridge.js'
 import { IF_VERSION_HEADER, PreviewCache, canonicalJson } from './preview-cache.js'
+import { isPlainObject as isRecord } from './plain-object.js'
 
 const RELAY_PROTOCOL = 1
 
@@ -569,10 +570,6 @@ export type FetchSessionSnapshotResult =
  */
 export function relayCredentialsDigest(serverUrl: string, token: string): string {
   return createHash('sha256').update(`${serverUrl}\n${token}`).digest('hex').slice(0, 16)
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 /**
