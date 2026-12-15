@@ -1740,6 +1740,40 @@ function safeExternalHttpUrl(raw: string | null | undefined): string | null {
   }
 }
 
+export interface HostedSuccessTicket {
+  loginUrl: string
+  qrDataUrl: string | null
+  expiresAt: number
+  networkId?: string | null | undefined
+  routeId?: string | null | undefined
+}
+
+export function ticketMatchesReadyUrl(
+  ticket: HostedSuccessTicket | null | undefined,
+  readyUrl: string | null,
+  expectedNetworkId?: string | null,
+  expectedRouteId?: string | null,
+): boolean {
+  if (ticket === null || ticket === undefined || readyUrl === null) return false
+  if (expectedNetworkId !== undefined && ticket.networkId !== undefined && ticket.networkId !== null) {
+    if (ticket.networkId !== expectedNetworkId) return false
+  }
+  if (
+    expectedRouteId !== undefined
+    && expectedRouteId !== null
+    && ticket.routeId !== undefined
+    && ticket.routeId !== null
+    && ticket.routeId !== expectedRouteId
+  ) {
+    return false
+  }
+  try {
+    return new URL(ticket.loginUrl).origin.toLowerCase() === new URL(readyUrl).origin.toLowerCase()
+  } catch {
+    return ticket.loginUrl.startsWith(readyUrl)
+  }
+}
+
 export function resolveHostedPwaPresentation(input: {
   role: 'host' | 'peer' | 'client' | string | undefined
   hostedStatus: GatewayHostedStatus | null | undefined

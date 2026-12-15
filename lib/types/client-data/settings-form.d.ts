@@ -688,6 +688,14 @@ export interface HostedPwaPresentation {
     tutorialUrl: string | null;
     consoleUrl: string | null;
 }
+export interface HostedSuccessTicket {
+    loginUrl: string;
+    qrDataUrl: string | null;
+    expiresAt: number;
+    networkId?: string | null | undefined;
+    routeId?: string | null | undefined;
+}
+export declare function ticketMatchesReadyUrl(ticket: HostedSuccessTicket | null | undefined, readyUrl: string | null, expectedNetworkId?: string | null, expectedRouteId?: string | null): boolean;
 export declare function resolveHostedPwaPresentation(input: {
     role: 'host' | 'peer' | 'client' | string | undefined;
     hostedStatus: GatewayHostedStatus | null | undefined;

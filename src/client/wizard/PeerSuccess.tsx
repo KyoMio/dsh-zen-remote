@@ -1,7 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 
-import type { GatewayHostedStatus, HostedPwaPresentation, PeerStatusView } from '../../client-data/settings-form.ts'
+import {
+  ticketMatchesReadyUrl,
+  type GatewayHostedStatus,
+  type HostedPwaPresentation,
+  type HostedSuccessTicket,
+  type PeerStatusView,
+} from '../../client-data/settings-form.ts'
+export { ticketMatchesReadyUrl, type HostedSuccessTicket }
 import { pairingSecondsLeft } from '../../client-data/wizard.ts'
 import { copyTextToClipboard } from '../clipboard.ts'
 import type { NS } from '../locales.ts'
@@ -79,40 +86,6 @@ function formatRelayRoute(t: PropsLocale<typeof NS>['t'], status: PeerStatusView
   const probe = status.relayEdgeProbes?.find((entry) => entry.relayId === status.relayRoute)
   const label = probe?.name || route
   return probe && probe.rttMs !== null ? `${label} · ${probe.rttMs} ms` : label
-}
-
-export interface HostedSuccessTicket {
-  loginUrl: string
-  qrDataUrl: string | null
-  expiresAt: number
-  networkId?: string | null | undefined
-  routeId?: string | null | undefined
-}
-
-export function ticketMatchesReadyUrl(
-  ticket: HostedSuccessTicket | null | undefined,
-  readyUrl: string | null,
-  expectedNetworkId?: string | null,
-  expectedRouteId?: string | null,
-): boolean {
-  if (ticket === null || ticket === undefined || readyUrl === null) return false
-  if (expectedNetworkId !== undefined && ticket.networkId !== undefined && ticket.networkId !== null) {
-    if (ticket.networkId !== expectedNetworkId) return false
-  }
-  if (
-    expectedRouteId !== undefined
-    && expectedRouteId !== null
-    && ticket.routeId !== undefined
-    && ticket.routeId !== null
-    && ticket.routeId !== expectedRouteId
-  ) {
-    return false
-  }
-  try {
-    return new URL(ticket.loginUrl).origin.toLowerCase() === new URL(readyUrl).origin.toLowerCase()
-  } catch {
-    return ticket.loginUrl.startsWith(readyUrl)
-  }
 }
 
 /** Displays active peer Hosted PWA handoff QR hero, issuing status, and collapsed node diagnostics. */
@@ -201,9 +174,22 @@ export function PeerSuccess({
     onMintHostedTicket()
   }, [hostedMatchesNetwork, readyUrl, scopeKey, ticketMatches, hostedTicket, hostedTicketBusy, disabled, onMintHostedTicket])
 
-  const effectivePresentation = hostedMatchesNetwork ? hostedPresentation : undefined
+  const guidanceOriginMatches = (() => {
+    const guidanceUrl = hostedPresentation?.guidance?.gatewayConsoleUrl
+    const peerOrigin = status.gatewayOrigin
+    if (!guidanceUrl || !peerOrigin) return true
+    try {
+      return new URL(guidanceUrl).origin.toLowerCase() === new URL(peerOrigin).origin.toLowerCase()
+    } catch {
+      return true
+    }
+  })()
+  const guidanceApplicable = hostedPresentation?.guidanceReasonKey != null
+    && (hostedMatchesNetwork || hostedStatusNetworkId === null)
+    && guidanceOriginMatches
+  const effectiveGuidance = guidanceApplicable ? hostedPresentation : undefined
   const showIssuingHero = readyUrl === null
-    && effectivePresentation?.guidanceReasonKey == null
+    && effectiveGuidance?.guidanceReasonKey == null
     && (!hostedMatchesNetwork || hostedStatus?.enabled === true || !hideEdgeSelector)
 
   return <div className="zr-wizard-formStack">
@@ -313,9 +299,9 @@ export function PeerSuccess({
         </div>
         <p className="zr-wizard-hint" style={{ margin: 0 }}>{t('wizard.peer.success.issuingSubHint')}</p>
       </div>
-    ) : effectivePresentation?.guidanceReasonKey !== null && effectivePresentation?.guidanceReasonKey !== undefined ? (
-      <div className="zr-wizard-notice" data-tone={effectivePresentation.guidance?.status === 'misconfigured' ? 'warn' : undefined}>
-        <p style={{ margin: 0 }}>{t(effectivePresentation.guidanceReasonKey)}</p>
+    ) : effectiveGuidance?.guidanceReasonKey !== null && effectiveGuidance?.guidanceReasonKey !== undefined ? (
+      <div className="zr-wizard-notice" data-tone={effectiveGuidance.guidance?.status === 'misconfigured' ? 'warn' : undefined}>
+        <p style={{ margin: 0 }}>{t(effectiveGuidance.guidanceReasonKey)}</p>
       </div>
     ) : null}
     <details className="zr-wizard-statusDetails">

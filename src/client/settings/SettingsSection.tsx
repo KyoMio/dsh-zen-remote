@@ -42,6 +42,7 @@ import {
   shouldReloadAfterClientActivation,
   shouldShowPeerVersionPrompt,
   shouldShowRemoteEnvironments,
+  ticketMatchesReadyUrl,
   isRttCapDemotion,
   type PeerStatusDeviceView,
   type PeerStatusView,
@@ -58,6 +59,7 @@ import type {
   ClientConnectionView,
   ClientServerView,
   ClientStatusBody,
+  HostedSuccessTicket,
   SettingsDeviceView,
   SettingsFieldState,
   SettingsFieldView,
@@ -387,7 +389,8 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const [hostedUrlCopied, setHostedUrlCopied] = useState(false)
   const [hostedTicketBusy, setHostedTicketBusy] = useState(false)
   const [hostedTicketCopied, setHostedTicketCopied] = useState(false)
-  const [hostedTicketBox, setHostedTicketBox] = useState<{ loginUrl: string; qrDataUrl: string | null; expiresAt: number } | null>(null)
+  const [hostedTicketBox, setHostedTicketBox] = useState<HostedSuccessTicket | null>(null)
+  const hostedTicketSeqRef = useRef(0)
 
   const [pairUrl, setPairUrl] = useState('')
   const [pairUrlTouched, setPairUrlTouched] = useState(false)
@@ -581,6 +584,26 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     return () => { window.clearInterval(timer) }
   }, [peerRole, loadPeerStatus])
 
+  const hostedMatchesPeer = !peerRole
+    || hostedGateway?.networkId === undefined
+    || (peerView?.networkId !== undefined && peerView.networkId !== '' && hostedGateway.networkId === peerView.networkId)
+  const effectiveHostedReadyUrl = hostedMatchesPeer ? hostedPresentation.readyUrl : null
+  const activeHostedTicketBox = hostedTicketBox !== null
+    && hostedTicketBox.expiresAt > now
+    && effectiveHostedReadyUrl !== null
+    && ticketMatchesReadyUrl(
+      hostedTicketBox,
+      effectiveHostedReadyUrl,
+      peerRole ? peerView?.networkId : (hostedGateway?.networkId ?? undefined),
+      hostedGateway?.routeId ?? null,
+    )
+    ? hostedTicketBox
+    : null
+  useEffect(() => {
+    hostedTicketSeqRef.current += 1
+    setHostedTicketBox(null)
+  }, [peerView?.networkId, hostedGateway?.networkId, hostedGateway?.routeId, effectiveHostedReadyUrl])
+
   const peerSummary = peerView !== undefined
     ? derivePeerOverviewSummary(peerView.peers, {
         maxServers: peerView.maxServers,
@@ -762,11 +785,12 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const pairingShown = data?.pairing !== null && data?.pairing !== undefined
     || (freshPairing !== null && freshPairing.expiresAt > now)
   const hasPendingHosted = (hostedGateway?.pendingApprovals?.length ?? 0) > 0
+  const hasActiveHostedTicket = activeHostedTicketBox !== null
   useEffect(() => {
-    if (!pairingShown && !clientCountingDown && !hasPendingHosted) return
+    if (!pairingShown && !clientCountingDown && !hasPendingHosted && !hasActiveHostedTicket) return
     const timer = window.setInterval(() => { setNow(Date.now()) }, 1000)
     return () => { window.clearInterval(timer) }
-  }, [pairingShown, clientCountingDown, hasPendingHosted])
+  }, [pairingShown, clientCountingDown, hasPendingHosted, hasActiveHostedTicket])
 
   useEffect(() => {
     if (statusPoll !== 'admin' || hostedGateway?.enabled !== true) return
@@ -1866,11 +1890,11 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
 
       {!clientRole && (
         <div className="zr-settings-card">
-          {hostedPresentation.readyUrl !== null ? (
+          {effectiveHostedReadyUrl !== null ? (
             <div className="zr-settings-field" data-zen-remote="settings-hosted-ready">
               <div className="zr-settings-head">
                 <span className="zr-settings-head-title">
-                  {t('wizard.peer.pwaHostedReady', { url: hostedPresentation.readyUrl })}
+                  {t('wizard.peer.pwaHostedReady', { url: effectiveHostedReadyUrl })}
                 </span>
               </div>
               <div className="zr-settings-device-actions">
@@ -1880,21 +1904,41 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                   disabled={!localOps || hostedTicketBusy}
                   onClick={() => {
                     if (hostedTicketBusy || !localOps) return
+                    const expectedNetId = peerRole ? (peerView?.networkId ?? null) : (hostedGateway?.networkId ?? null)
+                    if (peerRole && hostedGateway?.networkId !== undefined && (expectedNetId === null || expectedNetId === '' || hostedGateway.networkId !== expectedNetId)) return
+                    const expectedRouteId = hostedGateway?.routeId ?? null
+                    const seq = ++hostedTicketSeqRef.current
                     setHostedTicketBusy(true)
                     setHostedTicketCopied(false)
                     void fetch(ADMIN_HOSTED_TICKET_ROUTE, {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({}),
+                      body: JSON.stringify({
+                        ...(expectedNetId ? { networkId: expectedNetId } : {}),
+                        ...(expectedRouteId ? { routeId: expectedRouteId } : {}),
+                      }),
                     })
                       .then(async (res) => {
                         if (!res.ok) return
-                        const body = (await res.json()) as { ok?: unknown; loginUrl?: unknown; expiresAt?: unknown }
+                        const body = (await res.json()) as {
+                          ok?: unknown
+                          loginUrl?: unknown
+                          expiresAt?: unknown
+                          networkId?: unknown
+                          routeId?: unknown
+                        }
+                        if (seq !== hostedTicketSeqRef.current) return
                         if (body?.ok === true && typeof body.loginUrl === 'string' && body.loginUrl !== '' && typeof body.expiresAt === 'number') {
+                          const responseNetId = typeof body.networkId === 'string' && body.networkId !== '' ? body.networkId : null
+                          const responseRouteId = typeof body.routeId === 'string' && body.routeId !== '' ? body.routeId : null
+                          if (expectedNetId && responseNetId !== null && responseNetId !== expectedNetId) return
+                          if (expectedRouteId && responseRouteId !== null && responseRouteId !== expectedRouteId) return
                           setHostedTicketBox({
                             loginUrl: body.loginUrl,
                             qrDataUrl: qrPngDataUrl(body.loginUrl, { scale: 5, margin: 3 }),
                             expiresAt: body.expiresAt,
+                            networkId: responseNetId ?? expectedNetId,
+                            routeId: responseRouteId ?? expectedRouteId,
                           })
                           setNow(Date.now())
                         }
@@ -1909,8 +1953,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                   variant="ghost"
                   size="sm"
                   onClick={() => {
-                    if (hostedPresentation.readyUrl === null) return
-                    void copyTextToClipboard(hostedPresentation.readyUrl).then((ok) => {
+                    void copyTextToClipboard(effectiveHostedReadyUrl).then((ok) => {
                       if (ok) {
                         setHostedUrlCopied(true)
                         window.setTimeout(() => setHostedUrlCopied(false), 1800)
@@ -1921,23 +1964,23 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                   {hostedUrlCopied ? t('wizard.card.copied') : t('wizard.peer.pwaCopyUrl')}
                 </Button>
               </div>
-              {hostedTicketBox !== null && hostedTicketBox.expiresAt > now && (
+              {activeHostedTicketBox !== null && (
                 <div className="zr-settings-ticket" data-zen-remote="settings-hosted-ticket">
                   <span className="zr-settings-head-title">{t('wizard.peer.pwaTicketTitle')}</span>
-                  {hostedTicketBox.qrDataUrl !== null && (
+                  {activeHostedTicketBox.qrDataUrl !== null && (
                     <img
-                      src={hostedTicketBox.qrDataUrl}
+                      src={activeHostedTicketBox.qrDataUrl}
                       alt={t('wizard.peer.pwaTicketTitle')}
                       width={148}
                       height={148}
                     />
                   )}
-                  <span className="zr-settings-hint">{hostedTicketBox.loginUrl}</span>
+                  <span className="zr-settings-hint">{activeHostedTicketBox.loginUrl}</span>
                   <Button
                     variant="ghost"
                     size="sm"
                     onClick={() => {
-                      void copyTextToClipboard(hostedTicketBox.loginUrl).then((ok) => {
+                      void copyTextToClipboard(activeHostedTicketBox.loginUrl).then((ok) => {
                         if (ok) {
                           setHostedTicketCopied(true)
                           window.setTimeout(() => setHostedTicketCopied(false), 1800)

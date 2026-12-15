@@ -318,3 +318,77 @@ test('check: pending until newcomer, cookie verdict, expiry, fingerprint drift, 
     assert.equal(checked.deviceId, 'dev-desktop')
   }
 })
+
+test('D-P2-2: concurrent check() calls snapshot session safely without TypeError when one clears session', async (t) => {
+  let reqCount = 0
+  let releaseFirstStatus
+  const firstStatusEntered = new Promise((resolve) => { releaseFirstStatus = { notify: resolve } })
+  let resumeFirstStatus
+  const firstStatusGate = new Promise((resolve) => { resumeFirstStatus = resolve })
+  const devices = []
+
+  const raceSrv = await serve((req, res) => {
+    const pathname = String(req.url).split('?')[0]
+    if (pathname === '/lan-gate/pair' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, code: 'RACE1234', expiresAt: Date.now() + 60_000, role: 'web' }))
+      return
+    }
+    if (pathname === '/lan-gate/status') {
+      reqCount += 1
+      if (reqCount === 1) {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ state: 'running', port: 3088, devices: [], lastWebClaim: null }))
+        return
+      }
+      if (reqCount === 2) {
+        releaseFirstStatus.notify()
+        void firstStatusGate.then(() => {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ state: 'running', port: 3088, devices: [], lastWebClaim: null }))
+        })
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({
+        state: 'running',
+        port: 3088,
+        devices,
+        lastWebClaim: { id: 'dev-race', secure: true, at: 1700000012000 },
+      }))
+      return
+    }
+    res.writeHead(404)
+    res.end('{}')
+  })
+  t.after(() => raceSrv.server.close())
+
+  const manager = verify.createVerificationManager({
+    gatewayBase: `http://127.0.0.1:${raceSrv.port}`,
+    getValues: () => ({
+      role: 'host',
+      port: raceSrv.port,
+      host: '127.0.0.1',
+      ingressMode: 'caddy',
+      ingressDomain: 'dsh.example.com',
+      ingressHttpsPort: 443,
+      ingressPublicUrl: '',
+      trustedProxies: '',
+    }),
+    probe: async () => GOOD_PROBE,
+  })
+
+  const started = await manager.start({ publicUrl: 'https://dsh.example.com' })
+  assert.equal(started.ok, true)
+
+  const check1 = manager.check()
+  await firstStatusEntered
+  devices.push({ id: 'dev-race', role: 'web' })
+  const check2 = await manager.check()
+  assert.deepEqual(check2, { result: 'pass', deviceId: 'dev-race', at: 1700000012000 })
+  assert.equal(manager.hasSession(), false)
+
+  resumeFirstStatus()
+  const r1 = await check1
+  assert.deepEqual(r1, { result: 'not-started' })
+})

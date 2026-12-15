@@ -476,3 +476,89 @@ test('C-P1-2: reload-cert binds hosted.networkId, preapproved-ticket rejects mis
     fs.rmSync(tempDir, { recursive: true, force: true })
   }
 })
+
+test('D-P1-1: Hosted grant redeem keeps working in the same gateway subprocess across A -> clear -> B without re-sending grantVerifyUrl', async () => {
+  const upstreamPort = await freePort()
+  const grantPort = await freePort()
+  const hostedSecret = crypto.randomBytes(32).toString('hex')
+  const routeA = 'aaaa000011112222'
+  const routeB = 'bbbb333344445555'
+  const fqdnA = `d-${routeA}.example.test`
+  const fqdnB = `d-${routeB}.example.test`
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-grant-switch-'))
+  const certA = makeCert(tempDir, fqdnA)
+  const certB = makeCert(tempDir, fqdnB)
+  const grantCalls = []
+
+  const upstream = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' })
+    res.end('<html><body>ok</body></html>')
+  })
+  const grantSrv = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (c) => { raw += c })
+    req.on('end', () => {
+      grantCalls.push({ url: req.url, body: raw })
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, sameAccount: true, autoApprove: true, deviceLabel: 'Phone B' }))
+    })
+  })
+  await Promise.all([
+    new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r)),
+    new Promise((r) => grantSrv.listen(grantPort, '127.0.0.1', r)),
+  ])
+
+  const gw = startGateway(await freePort(), upstreamPort, {
+    LAN_GATE_HOSTED_SECRET: hostedSecret,
+    LAN_GATE_HOSTED_PORT: '0',
+    LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT: 'true',
+    LAN_GATE_HOSTED_GRANT_VERIFY_URL: `http://127.0.0.1:${grantPort}/verify`,
+  })
+  try {
+    await gw.ready
+
+    const loadA = await request(gw.port, {
+      method: 'POST',
+      path: '/lan-gate/hosted/reload-cert',
+      body: { keyPem: certA.keyPem, certPem: certA.certPem, routeId: routeA, fqdn: fqdnA, networkId: 'net-A' },
+    })
+    assert.equal(loadA.status, 200)
+
+    const clearRes = await request(gw.port, {
+      method: 'POST',
+      path: '/lan-gate/hosted/reload-cert',
+      body: { clear: true },
+    })
+    assert.equal(clearRes.status, 200)
+
+    // Load Network B deliberately omitting grantVerifyUrl (matches HostedPwaManager)
+    const loadB = await request(gw.port, {
+      method: 'POST',
+      path: '/lan-gate/hosted/reload-cert',
+      body: { keyPem: certB.keyPem, certPem: certB.certPem, routeId: routeB, fqdn: fqdnB, networkId: 'net-B' },
+    })
+    assert.equal(loadB.status, 200)
+
+    const statusB = JSON.parse((await request(gw.port, { path: '/lan-gate/status' })).body)
+    assert.equal(statusB.hosted.ready, true)
+    assert.equal(statusB.hosted.networkId, 'net-B')
+
+    const redeemB = await h2HostedReq(
+      statusB.hosted.port,
+      hostedSecret,
+      routeB,
+      '203.0.113.19',
+      fqdnB,
+      certB.certPem,
+      { ':method': 'GET', ':path': '/lan-gate/hosted/redeem?grant=g-netB', accept: 'application/json' },
+    )
+    assert.equal(redeemB.status, 200, `expected grant redeem to succeed after A -> clear -> B, got ${redeemB.status}: ${redeemB.body}`)
+    assert.match(String(redeemB.headers['set-cookie']?.[0] || ''), /^lg_device=/)
+    assert.equal(grantCalls.length, 1)
+  } finally {
+    upstream.closeAllConnections?.()
+    grantSrv.closeAllConnections?.()
+    await Promise.all([stopAll(upstream, gw.child), stopAll(grantSrv, null)])
+    fs.rmSync(tempDir, { recursive: true, force: true })
+  }
+})
