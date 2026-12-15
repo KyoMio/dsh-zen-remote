@@ -565,7 +565,7 @@ test('KMN-17 dsh-better-sidebar mobile settings & popups polish keeps desktop (>
   const pluginHeadBody = ruleBody(phoneBlock, `${modalGate} [class$="_pluginEntryHead"]`, 'KMN-17 pluginEntryHead')
   assert.match(pluginHeadBody, /flex-wrap:\s*wrap;/)
   assert.match(pluginHeadBody, /gap:\s*8px;/)
-  const pluginNameBody = ruleBody(phoneBlock, `${modalGate} [class$="_pluginName"]`, 'KMN-17 pluginName')
+  const pluginNameBody = ruleBody(phoneBlock, `${modalGate} :is([class$="_pluginName"], [class*="_pluginName "])`, 'KMN-17 pluginName')
   assert.match(pluginNameBody, /white-space:\s*normal;/)
   assert.match(pluginNameBody, /overflow-wrap:\s*anywhere;/)
   const pluginEntriesBody = ruleBody(phoneBlock, `${modalGate} [class$="_pluginEntries"]`, 'KMN-17 pluginEntries')

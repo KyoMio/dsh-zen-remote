@@ -198,22 +198,28 @@ function isDesktopViewportNow(): boolean {
   return window.innerWidth >= 1024
 }
 
+const PLUGIN_DETAIL_OPEN_SELECTOR = '[data-plugin-detail="dsh-zen-remote"], [data-zen-remote="wizard"]'
+const PLUGIN_CARD_SELECTOR =
+  '[data-plugin-package="dsh-zen-remote"], [data-plugin-id="dsh-zen-remote"], [data-plugin="dsh-zen-remote"], [data-package="dsh-zen-remote"]'
+const PLUGIN_TRIGGER_SELECTOR = 'button:not([role="switch"]), a, [role="button"]:not([role="switch"])'
+const MAX_PLUGIN_DETAIL_ATTEMPTS = 40
+const PLUGIN_DETAIL_RETRY_MS = 75
+
 function clickPluginDetailEntry(): boolean {
   if (typeof document === 'undefined') return false
-  if (document.querySelector('[data-plugin-detail="dsh-zen-remote"]') !== null) return true
-  const direct = document.querySelector<HTMLElement>(
-    '[data-plugin-id="dsh-zen-remote"], [data-plugin="dsh-zen-remote"], [data-package="dsh-zen-remote"]',
-  )
+  if (document.querySelector(PLUGIN_DETAIL_OPEN_SELECTOR) !== null) return true
+  const direct = document.querySelector<HTMLElement>(PLUGIN_CARD_SELECTOR)
   if (direct !== null) {
-    const target = direct.matches('button, a, [role="button"]')
+    const target = direct.matches(PLUGIN_TRIGGER_SELECTOR)
       ? direct
-      : direct.querySelector<HTMLElement>('button, a, [role="button"]') ?? direct
+      : direct.querySelector<HTMLElement>(PLUGIN_TRIGGER_SELECTOR) ?? direct
     target.click()
     return true
   }
-  const candidates = Array.from(document.querySelectorAll<HTMLElement>('button, a, [role="button"]'))
+  const candidates = Array.from(document.querySelectorAll<HTMLElement>(PLUGIN_TRIGGER_SELECTOR))
   for (const el of candidates) {
     if (el.closest('[data-zen-remote="desktop-onboarding"]') !== null) continue
+    if (el.getAttribute('role') === 'switch') continue
     const text = el.textContent ?? ''
     if (text.includes('dsh-zen-remote') || text.includes('Zen Remote')) {
       el.click()
@@ -382,6 +388,10 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
   const openWizard = (focus: OpenWizardFocus): void => {
     setPopoverOpen(false)
     setPendingOpenWizardFocus(focus)
+    if (retryTimerRef.current !== undefined) {
+      clearTimeout(retryTimerRef.current)
+      retryTimerRef.current = undefined
+    }
     openPluginsPanel()
     if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
       window.dispatchEvent(new CustomEvent(OPEN_WIZARD_EVENT, { detail: { focus } }))
@@ -389,14 +399,17 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
     let attempts = 0
     const tryNavigateDetail = (): void => {
       if (clickPluginDetailEntry()) {
+        retryTimerRef.current = undefined
         if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
           window.dispatchEvent(new CustomEvent(OPEN_WIZARD_EVENT, { detail: { focus } }))
         }
         return
       }
       attempts += 1
-      if (attempts < 10) {
-        retryTimerRef.current = setTimeout(tryNavigateDetail, 60)
+      if (attempts < MAX_PLUGIN_DETAIL_ATTEMPTS) {
+        retryTimerRef.current = setTimeout(tryNavigateDetail, PLUGIN_DETAIL_RETRY_MS)
+      } else {
+        retryTimerRef.current = undefined
       }
     }
     retryTimerRef.current = setTimeout(tryNavigateDetail, 0)

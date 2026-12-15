@@ -869,7 +869,7 @@ export const COMPAT_CSS = `  /* ---------- dsh-web-ui family compatibility -----
       flex-wrap: wrap;
       gap: 8px;
     }
-    html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_pluginName"] {
+    html:has([data-mobile-nav="frame"]) [aria-modal="true"] :is([class$="_pluginName"], [class*="_pluginName "]) {
       white-space: normal;
       overflow-wrap: anywhere;
     }

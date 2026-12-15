@@ -156,7 +156,7 @@ function mountPillHarness(opts) {
     }
   }
 
-  globalThis.document = {
+  globalThis.document = opts.documentMock ?? {
     querySelector: () => null,
     querySelectorAll: () => [],
     addEventListener: () => {},
@@ -429,5 +429,58 @@ test('DesktopOnboardingPill renders zero DOM on narrow viewports or configured s
     assert.equal(migHarness.getTree(), null)
   } finally {
     migHarness.dispose()
+  }
+
+  let switchClicked = 0
+  let cardClicked = 0
+  let listMountedAt = 0
+  const cardElement = {
+    matches: () => false,
+    querySelector: (selector) => {
+      assert.ok(selector.includes('not([role="switch"])'), `expected non-switch trigger selector, got: ${selector}`)
+      return {
+        click: () => { cardClicked += 1 },
+      }
+    },
+    click: () => { switchClicked += 1 },
+  }
+  const delayedHarness = mountPillHarness({
+    isDesktop: true,
+    documentMock: {
+      querySelector: (selector) => {
+        if (selector.includes('data-plugin-package="dsh-zen-remote"') && listMountedAt > 0 && Date.now() >= listMountedAt) {
+          return cardElement
+        }
+        return null
+      },
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+    fetchFn: async (url) => {
+      const u = String(url)
+      if (u.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({ ok: true, config: { values: { role: 'host', ingressMode: 'off' } }, gateway: { devices: [] } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ state: 'unpaired', servers: [] }), { status: 200 })
+    },
+    openPluginsPanel: () => {
+      listMountedAt = Date.now() + 750
+    },
+  })
+  try {
+    await delayedHarness.settle()
+    const pill = delayedHarness.collect(delayedHarness.getTree(), (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    assert.ok(pill)
+    pill.props.onClick()
+    await delayedHarness.settle()
+    const cta = delayedHarness.collect(delayedHarness.getTree(), (n) => n.type === 'button' && delayedHarness.textOf(n) === en['onboarding.popover.setupAction'])[0]
+    assert.ok(cta)
+    cta.props.onClick()
+    await new Promise((r) => setTimeout(r, 1100))
+    assert.equal(cardClicked, 1, 'must click plugin card title trigger even after >600ms async Plugins list render')
+    assert.equal(switchClicked, 0, 'must never trigger enable switch')
+  } finally {
+    delayedHarness.dispose()
   }
 })
