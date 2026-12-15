@@ -17,10 +17,12 @@ export interface HostedSuccessTicket {
     loginUrl: string;
     qrDataUrl: string | null;
     expiresAt: number;
+    networkId?: string | null | undefined;
+    routeId?: string | null | undefined;
 }
-export declare function ticketMatchesReadyUrl(ticket: HostedSuccessTicket | null | undefined, readyUrl: string | null): boolean;
+export declare function ticketMatchesReadyUrl(ticket: HostedSuccessTicket | null | undefined, readyUrl: string | null, expectedNetworkId?: string | null, expectedRouteId?: string | null): boolean;
 /** Displays active peer Hosted PWA handoff QR hero, issuing status, and collapsed node diagnostics. */
-export declare function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone, onRetest, onSelectRelay, retestBusy, hideActions, hideEdgeSelector, hostedStatus, hostedPresentation, hostedTicket, hostedTicketBusy, onMintHostedTicket, disabled, }: PropsLocale<typeof NS> & {
+export declare function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone, onRetest, onSelectRelay, retestBusy, hideActions, hideEdgeSelector, hostedStatus, hostedStatusNetworkId, hostedPresentation, hostedTicket, hostedTicketBusy, onMintHostedTicket, disabled, }: PropsLocale<typeof NS> & {
     status: PeerStatusView;
     networkLabel?: string | undefined;
     backLabel: string;
@@ -32,6 +34,7 @@ export declare function PeerSuccess({ t, status, networkLabel, backLabel, onBack
     hideActions?: boolean | undefined;
     hideEdgeSelector?: boolean | undefined;
     hostedStatus?: GatewayHostedStatus | null | undefined;
+    hostedStatusNetworkId?: string | null | undefined;
     hostedPresentation?: HostedPwaPresentation | undefined;
     hostedTicket?: HostedSuccessTicket | null | undefined;
     hostedTicketBusy?: boolean | undefined;

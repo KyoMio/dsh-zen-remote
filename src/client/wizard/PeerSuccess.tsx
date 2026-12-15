@@ -85,13 +85,29 @@ export interface HostedSuccessTicket {
   loginUrl: string
   qrDataUrl: string | null
   expiresAt: number
+  networkId?: string | null | undefined
+  routeId?: string | null | undefined
 }
 
 export function ticketMatchesReadyUrl(
   ticket: HostedSuccessTicket | null | undefined,
   readyUrl: string | null,
+  expectedNetworkId?: string | null,
+  expectedRouteId?: string | null,
 ): boolean {
   if (ticket === null || ticket === undefined || readyUrl === null) return false
+  if (expectedNetworkId !== undefined && ticket.networkId !== undefined && ticket.networkId !== null) {
+    if (ticket.networkId !== expectedNetworkId) return false
+  }
+  if (
+    expectedRouteId !== undefined
+    && expectedRouteId !== null
+    && ticket.routeId !== undefined
+    && ticket.routeId !== null
+    && ticket.routeId !== expectedRouteId
+  ) {
+    return false
+  }
   try {
     return new URL(ticket.loginUrl).origin.toLowerCase() === new URL(readyUrl).origin.toLowerCase()
   } catch {
@@ -113,6 +129,7 @@ export function PeerSuccess({
   hideActions,
   hideEdgeSelector,
   hostedStatus,
+  hostedStatusNetworkId,
   hostedPresentation,
   hostedTicket,
   hostedTicketBusy,
@@ -130,6 +147,7 @@ export function PeerSuccess({
   hideActions?: boolean | undefined
   hideEdgeSelector?: boolean | undefined
   hostedStatus?: GatewayHostedStatus | null | undefined
+  hostedStatusNetworkId?: string | null | undefined
   hostedPresentation?: HostedPwaPresentation | undefined
   hostedTicket?: HostedSuccessTicket | null | undefined
   hostedTicketBusy?: boolean | undefined
@@ -142,9 +160,13 @@ export function PeerSuccess({
   const [now, setNow] = useState(() => Date.now())
   const [ticketCopied, setTicketCopied] = useState(false)
   const [urlCopied, setUrlCopied] = useState(false)
-  const mintedReadyUrlRef = useRef<string | null>(null)
-  const readyUrl = hostedPresentation?.readyUrl ?? null
-  const ticketMatches = ticketMatchesReadyUrl(hostedTicket, readyUrl)
+  const mintedScopeRef = useRef<string | null>(null)
+  const hostedMatchesNetwork = hostedStatusNetworkId === undefined
+    || (status.networkId !== undefined && status.networkId !== '' && hostedStatusNetworkId === status.networkId)
+  const readyUrl = hostedMatchesNetwork ? (hostedPresentation?.readyUrl ?? null) : null
+  const activeRouteId = hostedMatchesNetwork ? (hostedStatus?.routeId ?? null) : null
+  const scopeKey = readyUrl === null ? null : `${status.networkId ?? ''}|${activeRouteId ?? ''}|${readyUrl}`
+  const ticketMatches = ticketMatchesReadyUrl(hostedTicket, readyUrl, status.networkId, activeRouteId)
   const activeTicket = ticketMatches && hostedTicket !== null && hostedTicket !== undefined && hostedTicket.expiresAt > now
     ? hostedTicket
     : null
@@ -157,8 +179,13 @@ export function PeerSuccess({
   }, [ticketMatches, hostedTicket])
 
   useEffect(() => {
+    if (!hostedMatchesNetwork) {
+      mintedScopeRef.current = null
+      return
+    }
     if (
       readyUrl === null
+      || scopeKey === null
       || onMintHostedTicket === undefined
       || disabled === true
       || hostedTicketBusy === true
@@ -166,17 +193,18 @@ export function PeerSuccess({
       return
     }
     if (ticketMatches && hostedTicket !== null && hostedTicket !== undefined && hostedTicket.expiresAt > Date.now()) {
-      mintedReadyUrlRef.current = readyUrl
+      mintedScopeRef.current = scopeKey
       return
     }
-    if (mintedReadyUrlRef.current === readyUrl) return
-    mintedReadyUrlRef.current = readyUrl
+    if (mintedScopeRef.current === scopeKey) return
+    mintedScopeRef.current = scopeKey
     onMintHostedTicket()
-  }, [readyUrl, ticketMatches, hostedTicket, hostedTicketBusy, disabled, onMintHostedTicket])
+  }, [hostedMatchesNetwork, readyUrl, scopeKey, ticketMatches, hostedTicket, hostedTicketBusy, disabled, onMintHostedTicket])
 
+  const effectivePresentation = hostedMatchesNetwork ? hostedPresentation : undefined
   const showIssuingHero = readyUrl === null
-    && hostedPresentation?.guidanceReasonKey == null
-    && (hostedStatus?.enabled === true || !hideEdgeSelector)
+    && effectivePresentation?.guidanceReasonKey == null
+    && (!hostedMatchesNetwork || hostedStatus?.enabled === true || !hideEdgeSelector)
 
   return <div className="zr-wizard-formStack">
     <p role="status" className="zr-wizard-peerSuccess">
@@ -285,9 +313,9 @@ export function PeerSuccess({
         </div>
         <p className="zr-wizard-hint" style={{ margin: 0 }}>{t('wizard.peer.success.issuingSubHint')}</p>
       </div>
-    ) : hostedPresentation?.guidanceReasonKey !== null && hostedPresentation?.guidanceReasonKey !== undefined ? (
-      <div className="zr-wizard-notice" data-tone={hostedPresentation.guidance?.status === 'misconfigured' ? 'warn' : undefined}>
-        <p style={{ margin: 0 }}>{t(hostedPresentation.guidanceReasonKey)}</p>
+    ) : effectivePresentation?.guidanceReasonKey !== null && effectivePresentation?.guidanceReasonKey !== undefined ? (
+      <div className="zr-wizard-notice" data-tone={effectivePresentation.guidance?.status === 'misconfigured' ? 'warn' : undefined}>
+        <p style={{ margin: 0 }}>{t(effectivePresentation.guidanceReasonKey)}</p>
       </div>
     ) : null}
     <details className="zr-wizard-statusDetails">

@@ -585,4 +585,76 @@ test('DesktopOnboardingPill renders zero DOM on narrow viewports or configured s
   } finally {
     linkGuardHarness.dispose()
   }
+
+  // B-P2-1: fallback trigger matching skips non-exact labels inside main and out-of-scope exact labels
+  let docsBtnClicked = 0
+  let searchBtnClicked = 0
+  let outOfScopeClicked = 0
+  let exactMainClicked = 0
+  const docsBtn = {
+    tagName: 'BUTTON',
+    textContent: 'Zen Remote documentation',
+    closest: (sel) => (sel.includes('main') ? {} : null),
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    click: () => { docsBtnClicked += 1 },
+  }
+  const searchBtn = {
+    tagName: 'BUTTON',
+    textContent: 'Search for dsh-zen-remote',
+    closest: (sel) => (sel.includes('main') ? {} : null),
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    click: () => { searchBtnClicked += 1 },
+  }
+  const outOfScopeExactBtn = {
+    tagName: 'BUTTON',
+    textContent: 'dsh-zen-remote',
+    closest: () => null,
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    click: () => { outOfScopeClicked += 1 },
+  }
+  const exactMainBtn = {
+    tagName: 'BUTTON',
+    textContent: 'dsh-zen-remote',
+    closest: (sel) => (sel.includes('main') ? {} : null),
+    getAttribute: (attr) => (attr === 'aria-label' ? '查看 dsh-zen-remote' : null),
+    hasAttribute: () => false,
+    click: () => { exactMainClicked += 1 },
+  }
+  const scopeGuardHarness = mountPillHarness({
+    isDesktop: true,
+    documentMock: {
+      querySelector: () => null,
+      querySelectorAll: (selector) => {
+        if (selector.includes('data-plugin-package="dsh-zen-remote"')) return []
+        return [docsBtn, searchBtn, outOfScopeExactBtn, exactMainBtn]
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+    fetchFn: async () => new Response(JSON.stringify({
+      ok: true,
+      ingressMode: 'off',
+      config: { values: { role: 'host' } },
+      gateway: { devices: [] },
+    }), { status: 200 }),
+    openPluginsPanel: () => {},
+  })
+  try {
+    await scopeGuardHarness.settle()
+    const pill = scopeGuardHarness.collect(scopeGuardHarness.getTree(), (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    pill.props.onClick()
+    await scopeGuardHarness.settle()
+    const cta = scopeGuardHarness.collect(scopeGuardHarness.getTree(), (n) => n.type === 'button' && scopeGuardHarness.textOf(n) === en['onboarding.popover.setupAction'])[0]
+    cta.props.onClick()
+    await new Promise((r) => setTimeout(r, 150))
+    assert.equal(docsBtnClicked, 0, 'must never click generic substring button like documentation')
+    assert.equal(searchBtnClicked, 0, 'must never click search button substring matching dsh-zen-remote')
+    assert.equal(outOfScopeClicked, 0, 'must never click fallback buttons outside plugins/main container')
+    assert.equal(exactMainClicked, 1, 'must click exact scoped plugin detail button')
+  } finally {
+    scopeGuardHarness.dispose()
+  }
 })

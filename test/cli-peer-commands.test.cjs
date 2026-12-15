@@ -3203,6 +3203,19 @@ test('peer join 拦截官方地址非 OAuth 入网：非交互退出 1 并输出
     assert.equal(JSON.parse(ctxHostBlocked.stdout.text()).error?.code, 'official-gateway-use-oauth')
     assert.equal(hostRole, 'host', 'blocked official invite must keep existing host role')
     assert.deepEqual(hostWrites, [], 'blocked official invite must not call writeConfig')
+
+    // 6. B-P1-1: interactive peer join in role=host declining official OAuth switch keeps host role untouched
+    const prompterHostDecline = fakePrompter({ confirms: [false] })
+    const ctxHostDecline = makeCtx(mods, {
+      argv: ['peer', 'join', 'zr-net://relay.example.com/0123456789abcdef#secret'],
+      ipc: hostIpc,
+      lang: 'en',
+      interactive: true,
+      prompter: prompterHostDecline,
+    })
+    assert.equal(await mods.runPeerJoinCommand(ctxHostDecline, hooks), 1)
+    assert.equal(hostRole, 'host', 'declining official invite OAuth switch must keep host role')
+    assert.deepEqual(hostWrites, [], 'declining official invite must not commit role switch to disk')
   } finally {
     if (handle !== undefined) await handle.close()
     cleanup(home)

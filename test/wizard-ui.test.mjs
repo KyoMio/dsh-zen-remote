@@ -31,7 +31,7 @@ import {
   isValidHostname,
   isValidPort,
   luckyStepTexts,
-  mergeVerifyProbeResult,
+  resolveActiveVerifyPairing,
   nginxSnippetText,
   pairingSecondsLeft,
   publicUrlFrom,
@@ -331,7 +331,7 @@ test('the self-hosted result uses the shared success view only after authorizati
   assert.match(success, /if \(hideEdgeSelector\) return t\('wizard\.peer\.pairing\.primary'\)/)
   assert.match(success, /!hideEdgeSelector && \(\(status\.relayEdgeProbes/)
   assert.match(pairing, /selected !== '' && \(preview === null \|\| preview\.length > 0\)/)
-  assert.match(pairing, /stage === 'online' && live !== undefined && <PeerSuccess[\s\S]*onBack=\{\(\) => setStage\('select'\)\}/)
+  assert.match(pairing, /stage === 'online' && live !== undefined && <PeerSuccess[\s\S]*onBack=\{\(\) => \{\s*onNetworkContextChange\?\.\(null\)\s*setStage\('select'\)\s*\}\}/)
   assert.match(wizard, /sessionStorage\.setItem\(PEER_JOIN_RESUME, peerJoinMode\)[\s\S]*window\.location\.reload\(\)/)
   assert.doesNotMatch(wizard, /PEER_LIGHT_ORDER/)
 })
@@ -3439,6 +3439,70 @@ test('PeerSuccess collapses diagnostics inside details, renders issuing progress
   assert.equal(h.collectNodes(switchedHero, (n) => n.type === 'img' && n.props?.className === 'zr-wizard-qr').length, 0, 'stale origin QR is not rendered for new network route')
 })
 
+test('B-P1-2: PeerSuccess rejects stale hostedStatus and tickets from another network until network affinity matches', async (t) => {
+  let mintCount = 0
+  let hostedStatusNetworkId = 'net-A'
+  let hostedStatus = { enabled: true, ready: true, routeId: 'route-A', fqdn: 'd-aa11bb22.pwa.example.com' }
+  let hostedPresentation = {
+    readyUrl: 'https://d-aa11bb22.pwa.example.com/',
+    readyMode: 'tls-passthrough',
+    guidanceReasonKey: null,
+  }
+  let hostedTicket = {
+    loginUrl: 'https://d-aa11bb22.pwa.example.com/lan-gate/hosted/redeem?ticket=netA',
+    qrDataUrl: 'data:image/png;base64,NETA',
+    expiresAt: Date.now() + 60_000,
+    networkId: 'net-A',
+    routeId: 'route-A',
+  }
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerSuccess.js',
+    fetch: async () => new Response('{}', { status: 200 }),
+    render: (mod) => mod.PeerSuccess({
+      t: (k, p) => {
+        let s = en[k] ?? k
+        if (p) for (const [pk, pv] of Object.entries(p)) s = s.replace(`{${pk}}`, pv)
+        return s
+      },
+      status: {
+        configured: true,
+        networkId: 'net-B',
+        nodeId: 'aa11bb22',
+        gatewayState: 'authorized',
+        natType: 'cone',
+        publicAddr: null,
+        peers: [],
+      },
+      networkLabel: 'Network B',
+      backLabel: 'Back',
+      onBack: () => {},
+      onDone: () => {},
+      hostedStatus,
+      hostedStatusNetworkId,
+      hostedPresentation,
+      hostedTicket,
+      hostedTicketBusy: false,
+      onMintHostedTicket: () => { mintCount += 1 },
+    }),
+  })
+  await h.settle()
+  assert.equal(mintCount, 0, 'must not auto-mint using stale Network A hosted status while showing Network B')
+  assert.equal(h.collectNodes(h.getTree(), (n) => n.type === 'img' && n.props?.className === 'zr-wizard-qr').length, 0, 'must not render Network A QR on Network B success screen')
+  assert.equal(h.collectNodes(h.getTree(), (n) => n.props?.['data-zen-remote'] === 'peer-success-handoff' && n.props?.['data-state'] === 'issuing').length, 1)
+
+  // Atomic host poll switches hostedStatusNetworkId to net-B while old net-A ticket is still in state
+  hostedStatusNetworkId = 'net-B'
+  hostedStatus = { enabled: true, ready: true, routeId: 'route-B', fqdn: 'd-cc33dd44.pwa.example.com' }
+  hostedPresentation = {
+    readyUrl: 'https://d-cc33dd44.pwa.example.com/',
+    readyMode: 'tls-passthrough',
+    guidanceReasonKey: null,
+  }
+  await h.settle()
+  assert.equal(mintCount, 1, 'auto-mints fresh ticket once hostedStatusNetworkId matches net-B')
+  assert.equal(h.collectNodes(h.getTree(), (n) => n.type === 'img' && n.props?.className === 'zr-wizard-qr').length, 0, 'refuses Net-A ticket for Net-B route even when net-B ready')
+})
+
 test('PeerAdvancedJoin and PeerAdvancedModal block official gateway URLs and offer one-click switch to OAuth', async (t) => {
   let switchedCount = 0
   const hInline = createComponentHarness(t, {
@@ -3627,15 +3691,31 @@ test('GatewayWizard exposes non-expert pick cards, collapsed advanced details, a
   assert.equal(advDetails.length, 1)
   assert.equal(advDetails[0].props.open, false, 'advanced/self-hosted options start collapsed')
 
-  // Verify mergeVerifyProbeResult never overwrites an active QR pairing result, while still updating un-paired failures.
-  const activeQr = { ok: true, pairingCode: 'PAIR-123', expiresAt: Date.now() + 60_000, reachability: 'reachable' }
+  // B-P2-2: resolveActiveVerifyPairing + deriveWizardLights let failed manual Retest turn light fail while keeping unexpired matching QR.
+  const fixedNow = Date.now()
+  const activeQr = { publicUrl: 'https://a.example.com', pairingCode: 'PAIR-123', expiresAt: fixedNow + 60_000 }
   assert.equal(
-    mergeVerifyProbeResult(activeQr, { ok: false, reason: 'gateway-unreachable' }),
+    resolveActiveVerifyPairing(activeQr, 'https://a.example.com', fixedNow),
     activeQr,
-    'failed background probe must never clobber valid QR pairing result',
+    'active matching QR remains visible when unexpired',
+  )
+  assert.equal(
+    resolveActiveVerifyPairing(activeQr, 'https://b.example.com', fixedNow),
+    null,
+    'QR is cleared when verified URL changes',
+  )
+  assert.equal(
+    resolveActiveVerifyPairing(activeQr, 'https://a.example.com', fixedNow + 60_000),
+    null,
+    'expired QR is hidden',
   )
   assert.deepEqual(
-    mergeVerifyProbeResult({ ok: false, reason: 'probe-failed' }, { ok: true, pairingCode: '', reachability: 'reachable' }),
-    { ok: true, pairingCode: '', reachability: 'reachable' },
+    deriveWizardLights({
+      gatewayReachable: true,
+      poll: { result: 'not-started' },
+      startResult: { ok: false, reason: 'probe-failed', detail: { kind: 'unreachable', message: 'timeout' } },
+    }),
+    { gateway: 'pass', publicUrl: 'fail', pairing: 'pending' },
+    'manual Retest failure turns publicUrl fail independently of active QR state',
   )
 })

@@ -201,11 +201,20 @@ function isDesktopViewportNow(): boolean {
 const PLUGIN_DETAIL_OPEN_SELECTOR = '[data-plugin-detail="dsh-zen-remote"], [data-zen-remote="wizard"]'
 const PLUGIN_CARD_SELECTOR =
   '[data-plugin-package="dsh-zen-remote"], [data-plugin-id="dsh-zen-remote"], [data-package="dsh-zen-remote"]'
+const PLUGIN_LIST_SCOPE_SELECTOR = '[data-panel="plugins"], [data-plugins-list], main, [role="main"]'
 const PLUGIN_TRIGGER_SELECTOR = 'button:not([role="switch"]), a, [role="button"]:not([role="switch"])'
 const PLUGIN_FALLBACK_TRIGGER_SELECTOR = 'button:not([role="switch"]), [role="button"]:not([role="switch"])'
 const CONTENT_ANCESTOR_SELECTOR = '[data-chat-flow-kind], [data-message-id], article, pre, code'
 const NON_INTERACTIVE_TAGS = new Set(['STYLE', 'SCRIPT', 'LINK', 'META', 'TITLE'])
 const OWN_OR_SIDEBAR_SELECTOR = '[data-zen-remote], [data-mobile-nav], [data-slot="sidebar"]'
+const EXACT_PLUGIN_TRIGGER_LABELS = new Set([
+  'dsh-zen-remote',
+  'zen remote',
+  '查看 dsh-zen-remote',
+  'view dsh-zen-remote',
+  '查看 zen remote',
+  'view zen remote',
+])
 const MAX_PLUGIN_DETAIL_ATTEMPTS = 40
 const PLUGIN_DETAIL_RETRY_MS = 75
 
@@ -218,6 +227,16 @@ function isDisallowedContentLink(el: Element): boolean {
   if (typeof el.hasAttribute === 'function' && el.hasAttribute('href')) return true
   if (typeof el.closest === 'function' && el.closest(CONTENT_ANCESTOR_SELECTOR) !== null) return true
   return false
+}
+
+function normalizeTriggerLabel(value: string | null | undefined): string {
+  return (value ?? '').trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+function isExactPluginDetailTrigger(el: Element): boolean {
+  const ariaLabel = typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : null
+  if (EXACT_PLUGIN_TRIGGER_LABELS.has(normalizeTriggerLabel(ariaLabel))) return true
+  return EXACT_PLUGIN_TRIGGER_LABELS.has(normalizeTriggerLabel(el.textContent))
 }
 
 function clickPluginDetailEntry(clickedTargets?: WeakSet<Element>): boolean {
@@ -240,9 +259,9 @@ function clickPluginDetailEntry(clickedTargets?: WeakSet<Element>): boolean {
   for (const el of candidates) {
     if (isOwnOrSidebarElement(el) || isDisallowedContentLink(el)) continue
     if (el.getAttribute('role') === 'switch') continue
+    if (typeof el.closest !== 'function' || el.closest(PLUGIN_LIST_SCOPE_SELECTOR) === null) continue
     if (clickedTargets !== undefined && clickedTargets.has(el)) continue
-    const text = el.textContent ?? ''
-    if (text.includes('dsh-zen-remote') || text.includes('Zen Remote')) {
+    if (isExactPluginDetailTrigger(el)) {
       clickedTargets?.add(el)
       el.click()
       return false

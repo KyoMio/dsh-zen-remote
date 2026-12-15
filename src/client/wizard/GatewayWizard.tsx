@@ -95,7 +95,8 @@ import {
   initialStep,
   isValidPort,
   isWizardConfigured,
-  mergeVerifyProbeResult,
+  resolveActiveVerifyPairing,
+  type ActiveVerifyPairing,
   pairingSecondsLeft,
   stepAfterPick,
   targetHostSaveRole,
@@ -390,10 +391,15 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [desktopPairBusy, setDesktopPairBusy] = useState(false)
   const [desktopCopied, setDesktopCopied] = useState(false)
   const [hostedStatus, setHostedStatus] = useState<GatewayHostedStatus | null>(null)
+  const [hostedStatusNetworkId, setHostedStatusNetworkId] = useState<string | null>(null)
   const [hostedGuidance, setHostedGuidance] = useState<HostedPwaGuidance | null>(null)
   const [hostedTicketModal, setHostedTicketModal] = useState<{ loginUrl: string; qrDataUrl: string | null; expiresAt: number } | null>(null)
   const [inlineHostedTicket, setInlineHostedTicket] = useState<HostedSuccessTicket | null>(null)
   const [hostedTicketBusy, setHostedTicketBusy] = useState(false)
+  const inlineTicketSeqRef = useRef(0)
+  const activeOAuthNetworkRef = useRef<string | null>(null)
+  const prevPeerNetworkIdRef = useRef<string | undefined>(undefined)
+  const wantPeerNetIdRef = useRef(false)
   const [advancedDetailsOpen, setAdvancedDetailsOpen] = useState(() => OFFICIAL_GATEWAY === '')
   const lanAutoVerifiedRef = useRef(false)
   const verifyOpSeqRef = useRef(0)
@@ -421,6 +427,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     setVersionDismissTick((n) => n + 1)
   }
   const [startResult, setStartResult] = useState<WizardVerifyStart | undefined>()
+  const [activePairing, setActivePairing] = useState<ActiveVerifyPairing | null>(null)
   const [probingUrl, setProbingUrl] = useState(false)
   const [webPairRequested, setWebPairRequested] = useState(false)
   const [poll, setPoll] = useState<WizardVerifyPoll | undefined>()
@@ -551,6 +558,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         setTunnelCheck(undefined)
         setAdoptTunnelId(undefined)
         setStartResult(undefined)
+        setActivePairing(null)
         setPoll(undefined)
         setWebPairRequested(false)
       }
@@ -687,6 +695,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
   useEffect(() => {
     if (modalOpen) return
+    inlineTicketSeqRef.current += 1
+    activeOAuthNetworkRef.current = null
+    setInlineHostedTicket(null)
     setPeerSelfHosted(false)
     setPeerStep(0)
     setPeerJoin(emptyPeerJoin('invite'))
@@ -921,14 +932,17 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     await loadPeerStatus()
   }
 
+  wantPeerNetIdRef.current = effectivePeer || (modalOpen && wizardRole === 'peer') || activeOAuthNetworkRef.current !== null
   const hostTicketRef = useRef(0)
   const loadHostStatus = useCallback(async (): Promise<void> => {
     const mine = ++hostTicketRef.current
     try {
-      const [wizardResponse, adminResponse, bridgeResponse] = await Promise.all([
+      const shouldFetchPeerNetId = !viaGateway && !hosted && wantPeerNetIdRef.current
+      const [wizardResponse, adminResponse, bridgeResponse, peerResponse] = await Promise.all([
         viaGateway ? undefined : fetch(WIZARD_STATUS_ROUTE).catch(() => undefined),
         hosted ? undefined : fetch(ADMIN_STATUS_ROUTE),
         viaGateway ? undefined : fetch(ADMIN_PLUGIN_BRIDGE_ROUTE).catch(() => undefined),
+        shouldFetchPeerNetId ? fetch(CLIENT_PEER_STATUS_ROUTE).catch(() => undefined) : Promise.resolve(undefined),
       ])
       // Hosted HTTP and WebRTC both deny admin routes. After that explicit
       // verdict, poll only the authenticated, read-only peer summary.
@@ -942,6 +956,13 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         setRemoteStatus({ hosted: true, peerOverview: connected ? summary.peerOverview : undefined })
         return
       }
+      let peerNetId: string | null = null
+      if (peerResponse?.ok === true) {
+        const peerBody = (await peerResponse.json().catch(() => undefined)) as { configured?: unknown; networkId?: unknown } | undefined
+        if (peerBody?.configured === true && typeof peerBody.networkId === 'string' && peerBody.networkId !== '') {
+          peerNetId = peerBody.networkId
+        }
+      }
       if (wizardResponse?.ok) {
         const body = (await wizardResponse.json()) as WizardStatusBody
         if (mine === hostTicketRef.current && body?.ok === true) setWizardStatus(body)
@@ -954,6 +975,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           setGatewayReachable(body.gatewayReachable === true)
           setRemoteStatus(body.viaGateway === true ? body : undefined)
           setHostedStatus(body.gateway?.hosted ?? null)
+          setHostedStatusNetworkId(peerNetId)
           setHostedGuidance(body.hostedGuidance ?? null)
           const derived = deriveSettingsView(body, { now: Date.now() })
           if (body.config !== undefined) setAdminFields(derived.fields)
@@ -1154,51 +1176,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       })
     }
   }, [pollVerdict, path, keepPeerRole, emitSetupStep])
-  useEffect(() => {
-    const active = webPairRequested
-      && startResult?.ok === true
-      && startResult.pairingCode !== ''
-      && (pollVerdict === undefined || pollVerdict === 'not-started' || pollVerdict === 'pending')
-    if (!active) return
-    let cancelled = false
-    const beat = async (): Promise<void> => {
-      try {
-        const response = await fetch(WIZARD_VERIFY_ROUTE)
-        if (!response.ok || cancelled) return
-        const body = (await response.json()) as WizardVerifyPoll
-        if (body?.result !== undefined && !cancelled) setPoll(body)
-      } catch {
-      }
-    }
-    const handle = setInterval(() => { void beat() }, 3000)
-    void beat()
-    return () => {
-      cancelled = true
-      clearInterval(handle)
-    }
-  }, [webPairRequested, startResult, pollVerdict])
-
-  useEffect(() => {
-    const pollActivePeerHosted = effectivePeer || (modalOpen && wizardRole === 'peer' && (peerStep > 0 || step === 'verify'))
-    if (!pollActivePeerHosted) return
-    void loadHostStatus()
-    const intervalMs = hostedStatus?.enabled === true ? 2500 : 5000
-    const handle = setInterval(() => { void loadHostStatus() }, intervalMs)
-    return () => clearInterval(handle)
-  }, [effectivePeer, modalOpen, wizardRole, peerStep, step, hostedStatus?.enabled, loadHostStatus])
-
-  const hasActiveCountdown = (webPairRequested && startResult?.ok === true && startResult.pairingCode !== '')
-    || (desktopPairing !== undefined && desktopPairing.expiresAt > now)
-    || (hostedTicketModal !== null && hostedTicketModal.expiresAt > now)
-    || (hostedWebPair !== null && hostedWebPair.expiresAt > now)
-    || (hostedStatus?.pendingApprovals?.length ?? 0) > 0
-    || clientView?.nextRetryAt !== undefined
-  useEffect(() => {
-    if (!hasActiveCountdown) return
-    const handle = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(handle)
-  }, [hasActiveCountdown])
-
   const disabled = !effectiveClient && viaGateway
   const tokenSaved = wizardStatus?.cfTokenConfigured === true || tokenNotice === 'saved'
   const effectiveCfToken = cfToken.trim() !== '' ? cfToken : (tokenSaved ? '__SAVED__' : '')
@@ -1222,6 +1199,52 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
     return ''
   }, [path, serverUrl, readiness, wizardStatus])
+
+  const visiblePairing = resolveActiveVerifyPairing(activePairing, resolvedVerifyUrl, now)
+
+  useEffect(() => {
+    const active = webPairRequested
+      && visiblePairing !== null
+      && (pollVerdict === undefined || pollVerdict === 'not-started' || pollVerdict === 'pending')
+    if (!active) return
+    let cancelled = false
+    const beat = async (): Promise<void> => {
+      try {
+        const response = await fetch(WIZARD_VERIFY_ROUTE)
+        if (!response.ok || cancelled) return
+        const body = (await response.json()) as WizardVerifyPoll
+        if (body?.result !== undefined && !cancelled) setPoll(body)
+      } catch {
+      }
+    }
+    const handle = setInterval(() => { void beat() }, 3000)
+    void beat()
+    return () => {
+      cancelled = true
+      clearInterval(handle)
+    }
+  }, [webPairRequested, visiblePairing, pollVerdict])
+
+  useEffect(() => {
+    const pollActivePeerHosted = effectivePeer || (modalOpen && wizardRole === 'peer' && (peerStep > 0 || step === 'verify'))
+    if (!pollActivePeerHosted) return
+    void loadHostStatus()
+    const intervalMs = hostedStatus?.enabled === true ? 2500 : 5000
+    const handle = setInterval(() => { void loadHostStatus() }, intervalMs)
+    return () => clearInterval(handle)
+  }, [effectivePeer, modalOpen, wizardRole, peerStep, step, hostedStatus?.enabled, loadHostStatus])
+
+  const hasActiveCountdown = (webPairRequested && visiblePairing !== null)
+    || (desktopPairing !== undefined && desktopPairing.expiresAt > now)
+    || (hostedTicketModal !== null && hostedTicketModal.expiresAt > now)
+    || (hostedWebPair !== null && hostedWebPair.expiresAt > now)
+    || (hostedStatus?.pendingApprovals?.length ?? 0) > 0
+    || clientView?.nextRetryAt !== undefined
+  useEffect(() => {
+    if (!hasActiveCountdown) return
+    const handle = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(handle)
+  }, [hasActiveCountdown])
 
   const probeAccessUrl = useCallback(async (urlToProbe: string): Promise<void> => {
     if (urlToProbe === '') return
@@ -1257,11 +1280,16 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       }
       const body = (await response.json()) as WizardVerifyStart
       if (seq !== verifyOpSeqRef.current) return
-      if (body.ok) setGatewayReachable(true)
-      setStartResult((prev) => mergeVerifyProbeResult(prev, body))
+      if (body.ok) {
+        setGatewayReachable(true)
+        if (body.pairingCode !== '') {
+          setActivePairing({ publicUrl: body.publicUrl, pairingCode: body.pairingCode, expiresAt: body.expiresAt })
+        }
+      }
+      setStartResult(body)
     } catch {
       if (seq !== verifyOpSeqRef.current) return
-      setStartResult((prev) => mergeVerifyProbeResult(prev, { ok: false, reason: 'gateway-unreachable' }))
+      setStartResult({ ok: false, reason: 'gateway-unreachable' })
     } finally {
       if (seq === verifyOpSeqRef.current) {
         setProbingUrl(false)
@@ -1448,6 +1476,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       if (seq !== verifyOpSeqRef.current) return
       if (response.status === 501) {
         setNotWired(true)
+        setActivePairing(null)
         return
       }
       const body = (await response.json()) as WizardVerifyStart
@@ -1463,11 +1492,15 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         }),
       })
       setStartResult(body)
+      setActivePairing(body.ok && body.pairingCode !== ''
+        ? { publicUrl: body.publicUrl, pairingCode: body.pairingCode, expiresAt: body.expiresAt }
+        : null)
       setPoll(body.ok ? { result: 'not-started' } : undefined)
     } catch {
       if (seq !== verifyOpSeqRef.current) return
       emitSetupStep({ role: verifyRole, path: verifyPath, stage: 'verify_started', outcome: 'fail', errorCode: 'network_error' })
       setStartResult({ ok: false, reason: 'gateway-unreachable' })
+      setActivePairing(null)
       setPoll(undefined)
     } finally {
       if (seq === verifyOpSeqRef.current) {
@@ -1846,14 +1879,37 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     if (ticket !== null) setHostedTicketModal(ticket)
   }
 
-  const peerNetworkKey = `${peerView?.networkId ?? ''}|${hostedStatus?.fqdn ?? ''}`
+  const handlePeerNetworkContextChange = useCallback((nextNetworkId: string | null): void => {
+    if (activeOAuthNetworkRef.current !== nextNetworkId) {
+      inlineTicketSeqRef.current += 1
+      activeOAuthNetworkRef.current = nextNetworkId
+      setInlineHostedTicket(null)
+      if (nextNetworkId === null) setHostedStatusNetworkId(null)
+    }
+  }, [])
+
   useEffect(() => {
-    setInlineHostedTicket(null)
-  }, [peerNetworkKey])
+    const nextId = peerView?.configured === true ? peerView.networkId : undefined
+    const prevId = prevPeerNetworkIdRef.current
+    prevPeerNetworkIdRef.current = nextId
+    if (prevId !== undefined && prevId !== nextId && activeOAuthNetworkRef.current === null) {
+      inlineTicketSeqRef.current += 1
+      setInlineHostedTicket(null)
+    }
+  }, [peerView?.configured, peerView?.networkId])
 
   const mintInlineHostedTicket = async (): Promise<void> => {
+    const seq = ++inlineTicketSeqRef.current
+    const expectedNetId = activeOAuthNetworkRef.current ?? peerView?.networkId ?? null
+    const expectedRouteId = hostedStatus?.routeId ?? null
     const ticket = await requestHostedTicket()
-    if (ticket !== null) setInlineHostedTicket(ticket)
+    if (ticket === null || seq !== inlineTicketSeqRef.current) return
+    if (activeOAuthNetworkRef.current !== null && activeOAuthNetworkRef.current !== expectedNetId) return
+    setInlineHostedTicket({
+      ...ticket,
+      networkId: expectedNetId,
+      routeId: expectedRouteId,
+    })
   }
 
   const mintHostedWebPair = async (): Promise<void> => {
@@ -1936,7 +1992,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }
 
   const verified = poll?.result === 'pass'
-  const qrImgUrl = startResult?.ok === true ? qrPngDataUrl(startResult.publicUrl, { scale: 6, margin: 4 }) : null
+  const qrImgUrl = visiblePairing !== null ? qrPngDataUrl(visiblePairing.publicUrl, { scale: 6, margin: 4 }) : null
 
   const stepLabel = (name: WizardStep): string => wizardRole === 'peer'
     ? name === 'pick' ? (t('wizard.peer.pairing.stepRole'))
@@ -3357,10 +3413,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             onRetestLive={runPeerReprobe}
                             onSelectRelay={runPeerSelectRelay}
                             hostedStatus={hostedStatus}
+                            hostedStatusNetworkId={hostedStatusNetworkId}
                             hostedPresentation={hostedPresentation}
                             hostedTicket={inlineHostedTicket}
                             hostedTicketBusy={hostedTicketBusy}
                             onMintHostedTicket={() => { void mintInlineHostedTicket() }}
+                            onNetworkContextChange={handlePeerNetworkContextChange}
                             disabled={disabled}
                             t={t}
                             prepare={async () => { setWizardRole('peer'); await preparePeerRole() }}
@@ -3374,6 +3432,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         {peerStep === 0 && <PeerPaneSwitch official active={showSelfHosted} disabled={peerBusy}
                           label={t('wizard.peer.pairing.official')} shortLabel={t('wizard.peer.pairing.officialShort')}
                           onClick={() => {
+                            handlePeerNetworkContextChange(null)
                             setWizardRole('peer')
                             setSelfHostedAdvancedOpen(false)
                             setPeerOAuthGeneration((generation) => generation + 1)
@@ -3940,6 +3999,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         }}
                         onDone={() => setModalOpen(false)}
                         hostedStatus={hostedStatus}
+                        hostedStatusNetworkId={hostedStatusNetworkId}
                         hostedPresentation={hostedPresentation}
                         hostedTicket={inlineHostedTicket}
                         hostedTicketBusy={hostedTicketBusy}
@@ -4124,7 +4184,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
                       {pairTarget === 'web' ? (
                         <>
-                          {webPairRequested && startResult?.ok === true && startResult.pairingCode !== '' ? (
+                          {webPairRequested && visiblePairing !== null ? (
                             <div className="zr-wizard-pairPanel">
                               {qrImgUrl !== null ? (
                                 <img
@@ -4138,8 +4198,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                               ) : null}
                               <div className="zr-wizard-pairMeta">
                                 <span className="zr-wizard-label">{t('wizard.pairingCode')}</span>
-                                <p className="zr-wizard-code">{startResult.pairingCode}</p>
-                                <p className="zr-wizard-countdown">{t('wizard.pairingSeconds', { seconds: String(pairingSecondsLeft(startResult.expiresAt, now)) })}</p>
+                                <p className="zr-wizard-code">{visiblePairing.pairingCode}</p>
+                                <p className="zr-wizard-countdown">{t('wizard.pairingSeconds', { seconds: String(pairingSecondsLeft(visiblePairing.expiresAt, now)) })}</p>
                                 <p className="zr-wizard-hint">{t('wizard.qrHint')}</p>
                               </div>
                             </div>

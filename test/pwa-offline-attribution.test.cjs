@@ -609,3 +609,85 @@ test('sw skips zr_probe recovery fetches and marks offline fallback responses wi
   const offlineRes = await navPromise
   assert.equal(offlineRes.headers.get('X-Zen-Remote-Offline'), '1')
 })
+
+test('B-P2-3: offline poll aborts stalled response body streams on status json and zr_probe text and recovers', async () => {
+  const statusUrl = 'https://status.example.test/status?routeId=body-stall'
+  const encoder = new TextEncoder()
+
+  // 1. Stalled status JSON ReadableStream body triggers 6000ms abort and recovers on next poll
+  let statusAttempt = 0
+  const statusSignals = []
+  const simStalledStatusBody = runOfflineScript({
+    lang: 'en-US',
+    reason: 'desktop_offline',
+    AbortController,
+    meta: { reason: 'desktop_offline', state: 'desktop_offline', statusUrl },
+    fetch: async (_url, init) => {
+      statusAttempt += 1
+      statusSignals.push(init.signal)
+      if (statusAttempt === 1) {
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode('{"ok":true'))
+            init.signal.addEventListener('abort', () => {
+              controller.error(new Error('stream_aborted'))
+            }, { once: true })
+          },
+        })
+        return new Response(stream, { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response(JSON.stringify({ ok: true, data: { state: 'ready' } }), { status: 200 })
+    },
+  })
+  await simStalledStatusBody.runNextTimer()
+  assert.equal(statusSignals[0].aborted, false, 'body still streaming before 6000ms timeout')
+  assert.equal(simStalledStatusBody.pendingTimers.length, 1)
+  assert.equal(simStalledStatusBody.pendingTimers[0].delay, 6000)
+  await simStalledStatusBody.runNextTimer()
+  assert.equal(statusSignals[0].aborted, true, 'timeout must abort stalled /status JSON body stream')
+  assert.equal(simStalledStatusBody.pendingTimers.length, 1, 'backoff retry scheduled after aborted body')
+  await simStalledStatusBody.runNextTimer()
+  assert.equal(simStalledStatusBody.reloads, 1)
+
+  // 2. Stalled /?zr_probe= HTML ReadableStream body triggers 6000ms abort and recovers on retry
+  let probeAttempt = 0
+  const probeSignals = []
+  const simStalledProbeBody = runOfflineScript({
+    lang: 'en-US',
+    reason: 'edge_outage',
+    AbortController,
+    meta: { reason: 'edge_outage', state: 'edge_outage', statusUrl },
+    fetch: async (url, init) => {
+      const u = String(url)
+      if (u.startsWith('/?zr_probe=')) {
+        probeAttempt += 1
+        probeSignals.push(init.signal)
+        if (probeAttempt === 1) {
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(encoder.encode('<html>'))
+              init.signal.addEventListener('abort', () => {
+                controller.error(new Error('probe_stream_aborted'))
+              }, { once: true })
+            },
+          })
+          return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/html' } })
+        }
+        return new Response('<html><div id="root"></div></html>', { status: 200, headers: { 'Content-Type': 'text/html' } })
+      }
+      throw new Error('edge status unreachable')
+    },
+  })
+  await simStalledProbeBody.runNextTimer()
+  await simStalledProbeBody.runNextTimer()
+  await simStalledProbeBody.runNextTimer()
+  assert.equal(probeSignals.length, 1)
+  assert.equal(probeSignals[0].aborted, false)
+  assert.equal(simStalledProbeBody.pendingTimers.length, 1)
+  assert.equal(simStalledProbeBody.pendingTimers[0].delay, 6000)
+  await simStalledProbeBody.runNextTimer()
+  assert.equal(probeSignals[0].aborted, true, 'timeout must abort stalled zr_probe text stream')
+  assert.equal(simStalledProbeBody.reloads, 0)
+  await simStalledProbeBody.runNextTimer()
+  assert.equal(simStalledProbeBody.reloads, 1)
+})

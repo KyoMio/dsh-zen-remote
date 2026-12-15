@@ -339,7 +339,7 @@
       }
     }
 
-    function fetchWithTimeout(url, baseInit) {
+    function fetchWithTimeout(url, baseInit, readBody) {
       clearPollTimeout()
       var ac = typeof AbortController === 'function' ? new AbortController() : null
       activePollController = ac
@@ -359,22 +359,26 @@
               reject(new Error('poll_timeout'))
             }, POLL_TIMEOUT_MS)
           : null
-        Promise.resolve(fetch(url, init)).then(
-          function (res) {
-            if (settled) return
-            settled = true
-            clearPollTimeout()
-            if (activePollController === ac) activePollController = null
-            resolve(res)
-          },
-          function (err) {
-            if (settled) return
-            settled = true
-            clearPollTimeout()
-            if (activePollController === ac) activePollController = null
-            reject(err)
-          }
-        )
+        Promise.resolve(fetch(url, init))
+          .then(function (res) {
+            return typeof readBody === 'function' ? readBody(res) : res
+          })
+          .then(
+            function (value) {
+              if (settled) return
+              settled = true
+              clearPollTimeout()
+              if (activePollController === ac) activePollController = null
+              resolve(value)
+            },
+            function (err) {
+              if (settled) return
+              settled = true
+              clearPollTimeout()
+              if (activePollController === ac) activePollController = null
+              reject(err)
+            }
+          )
       })
     }
 
@@ -382,7 +386,7 @@
       return fetchWithTimeout('/?zr_probe=' + Date.now(), {
         cache: 'no-store',
         credentials: 'same-origin'
-      }).then(function (res) {
+      }, function (res) {
         if (!res || !res.ok) return false
         var offlineHeader = res.headers && typeof res.headers.get === 'function'
           ? res.headers.get('x-zen-remote-offline')
@@ -403,11 +407,10 @@
       pollInFlight = true
       var gen = ++pollGeneration
       setPollStatus('checking')
-      fetchWithTimeout(statusEndpoint, { mode: 'cors', cache: 'no-store' })
-        .then(function (res) {
-          if (!res || !res.ok || typeof res.json !== 'function') throw new Error('status_' + (res ? res.status : 0))
-          return res.json()
-        })
+      fetchWithTimeout(statusEndpoint, { mode: 'cors', cache: 'no-store' }, function (res) {
+        if (!res || !res.ok || typeof res.json !== 'function') throw new Error('status_' + (res ? res.status : 0))
+        return res.json()
+      })
         .then(function (payload) {
           if (gen !== pollGeneration) return
           pollInFlight = false

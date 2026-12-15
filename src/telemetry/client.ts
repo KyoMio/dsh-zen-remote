@@ -217,6 +217,7 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
 
   let started = false
   let heartbeatTimer: ReturnType<typeof setTimeout> | null = null
+  let deviceSeedTimer: ReturnType<typeof setTimeout> | null = null
   let flushTimer: ReturnType<typeof setTimeout> | null = null
   let transitionTimer: ReturnType<typeof setTimeout> | null = null
   let periodicTimer: ReturnType<typeof setInterval> | null = null
@@ -241,14 +242,16 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
   let devicesSeeded = false
   let lastPairedMobile = false
   let lastPairedDesktop = false
+  let persistedMobilePaired = false
+  let persistedDesktopPaired = false
   const lastSeenByDeviceId = new Map<string, number>()
   let lastFlushedTransitionKey: string | null = null
   let transitionFlushesToday = 0
   let mobileVisitReportedToday = false
 
-  function transitionKeyHasMobileVisit(key: string | null): boolean {
+  function transitionKeyPartIsOne(key: string | null, index: number): boolean {
     if (key === null) return false
-    return key.split('|')[5] === '1'
+    return key.split('|')[index] === '1'
   }
 
   function hydratePersistedProgress(): void {
@@ -263,7 +266,9 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
       if (persisted.telemetryTransitionDay === currentUtcDay) {
         lastFlushedTransitionKey = persisted.telemetryLastTransitionKey ?? null
         transitionFlushesToday = persisted.telemetryTransitionFlushes ?? 0
-        mobileVisitReportedToday = transitionKeyHasMobileVisit(lastFlushedTransitionKey)
+        persistedMobilePaired = transitionKeyPartIsOne(lastFlushedTransitionKey, 3)
+        persistedDesktopPaired = transitionKeyPartIsOne(lastFlushedTransitionKey, 4)
+        mobileVisitReportedToday = transitionKeyPartIsOne(lastFlushedTransitionKey, 5)
       }
     } catch {
       // Degrade to empty in-memory progress if state cannot be read
@@ -330,6 +335,8 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     errorSeenAt.clear()
     transitionFlushesToday = 0
     lastFlushedTransitionKey = null
+    persistedMobilePaired = false
+    persistedDesktopPaired = false
     mobileVisitReportedToday = false
   }
 
@@ -339,8 +346,8 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
   }
 
   function computeTransitionKey(snap: TelemetrySnapshot): string {
-    const hasMobilePaired = snap.flags.hasMobilePaired || (devicesSeeded && lastPairedMobile)
-    const hasDesktopClientPaired = snap.flags.hasDesktopClientPaired || (devicesSeeded && lastPairedDesktop)
+    const hasMobilePaired = snap.flags.hasMobilePaired || (devicesSeeded ? lastPairedMobile : persistedMobilePaired)
+    const hasDesktopClientPaired = snap.flags.hasDesktopClientPaired || (devicesSeeded ? lastPairedDesktop : persistedDesktopPaired)
     const hasMobileVisitsToday = dailyCounters.mobileVisits > 0 || mobileVisitReportedToday
     return [
       snap.role,
@@ -390,6 +397,10 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
       clock.clearTimeout(heartbeatTimer)
       heartbeatTimer = null
     }
+    if (deviceSeedTimer !== null) {
+      clock.clearTimeout(deviceSeedTimer)
+      deviceSeedTimer = null
+    }
     if (flushTimer !== null) {
       clock.clearTimeout(flushTimer)
       flushTimer = null
@@ -417,6 +428,8 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     errorSeenAt.clear()
     lastFlushedTransitionKey = null
     transitionFlushesToday = 0
+    persistedMobilePaired = false
+    persistedDesktopPaired = false
     mobileVisitReportedToday = false
   }
 
@@ -443,8 +456,8 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
   }
 
   function buildHeartbeatEvent(snap: TelemetrySnapshot): TelemetryHeartbeatEvent {
-    const mobileFlag = snap.flags.hasMobilePaired || (devicesSeeded && lastPairedMobile)
-    const desktopFlag = snap.flags.hasDesktopClientPaired || (devicesSeeded && lastPairedDesktop)
+    const mobileFlag = snap.flags.hasMobilePaired || (devicesSeeded ? lastPairedMobile : persistedMobilePaired)
+    const desktopFlag = snap.flags.hasDesktopClientPaired || (devicesSeeded ? lastPairedDesktop : persistedDesktopPaired)
     return {
       type: 'heartbeat',
       pluginVersion: snap.pluginVersion,
@@ -509,6 +522,8 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     cancelTransitionTimer()
     lastFlushedTransitionKey = nextTransitionKey
     transitionFlushesToday = 0
+    persistedMobilePaired = hb.flags.hasMobilePaired
+    persistedDesktopPaired = hb.flags.hasDesktopClientPaired
     enqueueEvent(hb)
     return true
   }
@@ -540,6 +555,8 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
     }
     lastFlushedTransitionKey = persistedKey
     transitionFlushesToday = nextFlushes
+    persistedMobilePaired = hb.flags.hasMobilePaired
+    persistedDesktopPaired = hb.flags.hasDesktopClientPaired
     enqueueEvent(hb)
     if (flushing !== null) {
       void flushing.then(() => {
@@ -609,6 +626,24 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
           }
           maybeEnqueueHeartbeat()
           await flush()
+        })()
+      }, Math.max(0, initialHeartbeatDelayMs)))
+    } else if (
+      lastHeartbeatDay === currentUtcDay
+      && !devicesSeeded
+      && options.refreshGatewayDevices !== undefined
+      && deviceSeedTimer === null
+    ) {
+      deviceSeedTimer = unrefTimer(clock.setTimeout(() => {
+        deviceSeedTimer = null
+        void (async () => {
+          if (options.refreshGatewayDevices === undefined) return
+          try {
+            const devices = await options.refreshGatewayDevices()
+            if (devices !== undefined) observeGatewayDevices(devices)
+          } catch {
+            // Silent degrade
+          }
         })()
       }, Math.max(0, initialHeartbeatDelayMs)))
     }
@@ -784,7 +819,9 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
       try {
         const baselineKey = computeTransitionKey(options.getSnapshot())
         lastFlushedTransitionKey = baselineKey
-        mobileVisitReportedToday = transitionKeyHasMobileVisit(baselineKey)
+        persistedMobilePaired = transitionKeyPartIsOne(baselineKey, 3)
+        persistedDesktopPaired = transitionKeyPartIsOne(baselineKey, 4)
+        mobileVisitReportedToday = transitionKeyPartIsOne(baselineKey, 5)
         writeTelemetryProgress(options.stateFile, {
           transitionDay: currentUtcDay,
           lastTransitionKey: baselineKey,
@@ -963,6 +1000,7 @@ export function createTelemetryClient(options: CreateTelemetryClientOptions): Te
       }
       if (
         (!wasSeeded && sawTodayVisit)
+        || (!wasSeeded && (persistedMobilePaired !== mobile || persistedDesktopPaired !== desktop))
         || (prevVisits === 0 && dailyCounters.mobileVisits > 0)
         || (!prevPairedMobile && mobile)
         || (!prevPairedDesktop && desktop)

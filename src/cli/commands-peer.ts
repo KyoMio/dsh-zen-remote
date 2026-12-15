@@ -301,6 +301,46 @@ export interface PeerJoinHooks {
   officialPairingOrigin?: string | undefined
 }
 
+export async function checkOfficialTargetBlocked(
+  ctx: CliExecutionContext,
+  targetInput: string,
+  officialOrigin: string,
+  hooks?: Pick<PeerJoinHooks, 'onPathPicked'>,
+): Promise<'not-official' | 'switch-oauth' | 'blocked'> {
+  const { t } = ctx
+  const out = ctx.stdout
+  const human = ctx.args.options.json ? ctx.stderr ?? process.stderr : out
+  const theme = ctx.theme ?? createCliTheme(human, ctx.env)
+  const officialHost = officialHostOf(officialOrigin)
+  if (officialOrigin === '' || !isOfficialGatewayHost(targetInput, officialOrigin)) {
+    return 'not-official'
+  }
+  const warningText = t('peer.oauth.officialHostWarning', { host: officialHost || 'official' })
+  human.write(`${theme.yellow('!')} ${warningText}\n`)
+  if (!ctx.interactive || ctx.prompter === undefined) {
+    if (ctx.args.options.json) {
+      out.write(`${JSON.stringify({
+        ok: false,
+        error: {
+          code: 'official-gateway-use-oauth',
+          message: warningText,
+        },
+      }, null, 2)}\n`)
+    }
+    return 'blocked'
+  }
+  const shouldSwitch = await ctx.prompter.confirm(
+    t('peer.oauth.officialHostSwitchConfirm', { host: officialHost || 'official' }),
+    true,
+  )
+  if (!shouldSwitch) {
+    human.write(`${theme.dim(t('common.cancel'))}\n`)
+    return 'blocked'
+  }
+  await hooks?.onPathPicked?.('official_oauth')
+  return 'switch-oauth'
+}
+
 export async function runPeerJoinCommand(
   ctx: CliExecutionContext,
   hooks?: PeerJoinHooks,
@@ -317,6 +357,38 @@ export async function runPeerJoinCommand(
     try {
       role = (await ipc.ping()).role
     } catch {}
+    let roleSwitchConfirmed = role === 'peer'
+    let roleCommitted = role === 'peer'
+
+    const ensurePeerRoleConfirmed = async (): Promise<boolean> => {
+      if (roleSwitchConfirmed) return true
+      if (args.options.yes) {
+        roleSwitchConfirmed = true
+        return true
+      }
+      if (ctx.interactive && ctx.prompter !== undefined) {
+        const sure = await ctx.prompter.confirm(t('peer.join.confirmSwitch', { role }), false)
+        if (!sure) {
+          human.write(`${t('common.cancel')}\n`)
+          return false
+        }
+        roleSwitchConfirmed = true
+        return true
+      }
+      human.write(`${t('peer.join.needPeerRole', { role })}\n`)
+      return false
+    }
+
+    const commitPeerRole = async (): Promise<boolean> => {
+      if (roleCommitted) return true
+      human.write(`${t('peer.join.switching')}\n`)
+      if (!(await switchToPeerRole(ctx))) {
+        human.write(`${t('setup.roleSwitchTimeout', { seconds: Math.max(0.05, args.options.wait) })}\n`)
+        return false
+      }
+      roleCommitted = true
+      return true
+    }
 
     const explicitOAuth = args.options.oauth === true
       || args.options.oauthBrowser === true
@@ -358,41 +430,11 @@ export async function runPeerJoinCommand(
       }
     }
 
-    const handleOfficialTargetBlocked = async (
-      targetInput: string,
-    ): Promise<'not-official' | 'switch-oauth' | 'blocked'> => {
-      if (officialOrigin === '' || !isOfficialGatewayHost(targetInput, officialOrigin)) {
-        return 'not-official'
-      }
-      const warningText = t('peer.oauth.officialHostWarning', { host: officialHost || 'official' })
-      human.write(`${theme.yellow('!')} ${warningText}\n`)
-      if (!ctx.interactive || ctx.prompter === undefined) {
-        emitJson({
-          ok: false,
-          error: {
-            code: 'official-gateway-use-oauth',
-            message: warningText,
-          },
-        })
-        return 'blocked'
-      }
-      const shouldSwitch = await ctx.prompter.confirm(
-        t('peer.oauth.officialHostSwitchConfirm', { host: officialHost || 'official' }),
-        true,
-      )
-      if (!shouldSwitch) {
-        human.write(`${theme.dim(t('common.cancel'))}\n`)
-        return 'blocked'
-      }
-      await notifyPathPicked('official_oauth')
-      return 'switch-oauth'
-    }
-
     let useOfficialOAuth = explicitOAuth
     let targetBlockedFromProvided = false
     if (!useOfficialOAuth && providedTarget !== undefined) {
       // Check official-host invite block before mutating role on disk.
-      const blockedCheck = await handleOfficialTargetBlocked(providedTarget)
+      const blockedCheck = await checkOfficialTargetBlocked(ctx, providedTarget, officialOrigin, hooks)
       if (blockedCheck === 'blocked') return 1
       if (blockedCheck === 'switch-oauth') {
         useOfficialOAuth = true
@@ -400,24 +442,9 @@ export async function runPeerJoinCommand(
       }
     }
 
-    if (role !== 'peer') {
-      if (args.options.yes) {
-        human.write(`${t('peer.join.switching')}\n`)
-      } else if (ctx.interactive && ctx.prompter !== undefined) {
-        const sure = await ctx.prompter.confirm(t('peer.join.confirmSwitch', { role }), false)
-        if (!sure) {
-          human.write(`${t('common.cancel')}\n`)
-          return 0
-        }
-        human.write(`${t('peer.join.switching')}\n`)
-      } else {
-        human.write(`${t('peer.join.needPeerRole', { role })}\n`)
-        return 1
-      }
-      if (!(await switchToPeerRole(ctx))) {
-        human.write(`${t('setup.roleSwitchTimeout', { seconds: Math.max(0.05, args.options.wait) })}\n`)
-        return 1
-      }
+    if (!roleSwitchConfirmed) {
+      const confirmed = await ensurePeerRoleConfirmed()
+      if (!confirmed) return args.options.yes || (ctx.interactive && ctx.prompter !== undefined) ? 0 : 1
     }
 
     if (explicitOAuth) {
@@ -449,8 +476,6 @@ export async function runPeerJoinCommand(
       await notifyPathPicked(useOfficialOAuth ? 'official_oauth' : 'self_hosted_invite')
     }
 
-    if (args.options.name !== undefined && !(await writeDisplayName(ctx, args.options.name))) return 1
-
     let oauthNetworkId: string | null = null
     let oauthPreferredRelayId: string | null | undefined
     let gatewayAddress = ''
@@ -459,6 +484,8 @@ export async function runPeerJoinCommand(
     let gatewayPassword = ''
 
     const executeOfficialOAuth = async (): Promise<'ok' | 'switch-self-hosted' | number> => {
+      if (!(await commitPeerRole())) return 1
+      if (args.options.name !== undefined && !(await writeDisplayName(ctx, args.options.name))) return 1
       const forcedMode: OfficialOAuthMode | undefined = args.options.oauthDevice === true
         ? 'device'
         : args.options.oauthBrowser === true
@@ -495,7 +522,7 @@ export async function runPeerJoinCommand(
         await notifyPathPicked('self_hosted_invite')
         return 1
       }
-      const blockedCheck = await handleOfficialTargetBlocked(resolvedJoin.raw)
+      const blockedCheck = await checkOfficialTargetBlocked(ctx, resolvedJoin.raw, officialOrigin, hooks)
       if (blockedCheck === 'blocked') return 1
       if (blockedCheck === 'switch-oauth') {
         useOfficialOAuth = true
@@ -503,6 +530,8 @@ export async function runPeerJoinCommand(
         if (oauthResult === 'switch-self-hosted') return 1
         if (oauthResult !== 'ok') return oauthResult
       } else {
+        if (!(await commitPeerRole())) return 1
+        if (args.options.name !== undefined && !(await writeDisplayName(ctx, args.options.name))) return 1
         gatewayAddress = resolvedJoin.raw
         parsedJoin = resolvedJoin.parsed
         await notifyPathPicked(

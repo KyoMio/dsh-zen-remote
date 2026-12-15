@@ -52,7 +52,7 @@ import {
   writeConfigOrReport,
 } from './commands-host.js'
 import { runClientPairCommand, runClientUnpairCommand } from './commands-client.js'
-import { runPeerJoinCommand } from './commands-peer.js'
+import { checkOfficialTargetBlocked, runPeerJoinCommand } from './commands-peer.js'
 import { createCliTheme, isExplicitLangOption, langLabel, renderBanner, renderBox, renderStepHeader } from './ui.js'
 import type { CliTheme } from './ui.js'
 import { WIZARD_STATUS_ROUTE, WIZARD_CADDY_STOP_ROUTE, WIZARD_TUNNEL_STOP_ROUTE } from '../wizard/routes.js'
@@ -685,6 +685,31 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
   }
 
   if (target === 'peer') {
+    let effectiveCtx = ctx
+    const preInvite = ctx.args.options.invite ?? ctx.args.target
+    const explicitPeerOAuth = ctx.args.options.oauth === true
+      || ctx.args.options.oauthBrowser === true
+      || ctx.args.options.oauthDevice === true
+    if (!explicitPeerOAuth && preInvite !== undefined) {
+      // Check official-host invite block before writing role: 'peer' to disk.
+      const blockedCheck = await checkOfficialTargetBlocked(
+        commandCtx(ctx, ['peer', 'join', ...carryOptionArgs(ctx.args.options)], ipc),
+        preInvite,
+        OFFICIAL_PAIRING_ORIGIN,
+      )
+      if (blockedCheck === 'blocked') return 1
+      if (blockedCheck === 'switch-oauth') {
+        const { invite: _omitInvite, ...restOpts } = ctx.args.options
+        effectiveCtx = {
+          ...ctx,
+          args: {
+            ...ctx.args,
+            target: undefined,
+            options: { ...restOpts, oauth: true },
+          },
+        }
+      }
+    }
     if (up.ping.role !== 'peer') {
       // The PG-10 iron rule: switching to peer NEVER stops the managed
       // Caddy / cloudflared children — `servesRole('peer')` is true, so the
@@ -703,7 +728,7 @@ export async function runSetupCommand(initialCtx: SetupCommandContext): Promise<
       }
     }
     if (!(await startSetupTelemetry())) return 1
-    const peerOutcome = await runPeerBranch(ctx, ipc, emitRolePicked)
+    const peerOutcome = await runPeerBranch(effectiveCtx, ipc, emitRolePicked)
     await emitCliStep('setup_completed', peerOutcome.exitCode === 0 ? 'ok' : 'fail', peerOutcome.path)
     return peerOutcome.exitCode
   }

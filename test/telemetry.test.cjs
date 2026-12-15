@@ -3130,3 +3130,86 @@ test('A-P1-3 + A-P2-6 + A-P2-7: reload preserves role transition, daily cap, see
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('B-P1-3: same-day restarts preserve persisted pairing flags until delayed device seed, avoiding false transition storm', async () => {
+  const { client, stateStore } = await loadTelemetry()
+  const { dir, stateFile } = makeTempState('zr-tele-restart-seed-')
+  try {
+    stateStore.markTelemetryPrompted(stateFile, true)
+    const fake = makeFakeClock(Date.parse('2026-12-10T08:00:00Z'))
+    // Mirror src/index.ts getSnapshot() which hardcodes pairing flags false before observeGatewayDevices.
+    let snapshot = sampleSnapshot({
+      role: 'host',
+      gatewayKind: 'none',
+      ingressMode: 'external',
+      flags: { ...sampleSnapshot().flags, hasMobilePaired: false, hasDesktopClientPaired: false },
+      buckets: { pairedServers: '0', sharedSessions: '0', peerDevices: '0' },
+    })
+    let devicesOnGateway = [{ id: 'phone-1', lastSeen: Date.parse('2026-12-10T07:50:00Z') }]
+    const sentHeartbeats = []
+    const makeClient = () => client.createTelemetryClient({
+      stateFile,
+      env: {},
+      officialOrigin: 'https://pairing.example.com',
+      getEnabled: () => true,
+      getSnapshot: () => snapshot,
+      refreshGatewayDevices: async () => devicesOnGateway,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}'))
+        for (const ev of body.events ?? []) {
+          if (ev.type === 'heartbeat') sentHeartbeats.push(ev)
+        }
+        return new Response('{}', { status: 202 })
+      },
+      clock: fake.clock,
+      initialHeartbeatDelayMs: 5_000,
+      transitionDebounceMs: 1_000,
+    })
+
+    // Boot #1: initial daily heartbeat discovers phone-1 and sets hasMobilePaired=true
+    const tc1 = makeClient()
+    tc1.start()
+    await fake.advanceBy(5_500)
+    assert.equal(sentHeartbeats.length, 1)
+    assert.equal(sentHeartbeats[0].flags.hasMobilePaired, true)
+    tc1.stop()
+
+    // Restarts 1..3 on same UTC day: must emit 0 spurious true->false->true transitions even after deviceSeedTimer runs
+    for (let i = 0; i < 3; i += 1) {
+      const restarted = makeClient()
+      restarted.start()
+      await fake.advanceBy(10_000)
+      restarted.stop()
+      assert.equal(sentHeartbeats.length, 1, `same-day restart #${i + 1} must not emit spurious transition`)
+    }
+
+    // Restart #4 with role switch BEFORE deviceSeedTimer fires: persisted hasMobilePaired=true must be preserved
+    const tc4 = makeClient()
+    tc4.start()
+    snapshot = sampleSnapshot({
+      role: 'peer',
+      gatewayKind: 'official',
+      ingressMode: 'external',
+      flags: { ...sampleSnapshot().flags, hasMobilePaired: false, hasDesktopClientPaired: false },
+    })
+    tc4.notifyStateChanged()
+    await fake.advanceBy(1_500)
+    assert.equal(sentHeartbeats.length, 2, 'role change before device seed flushes once')
+    assert.equal(sentHeartbeats[1].role, 'peer')
+    assert.equal(sentHeartbeats[1].flags.hasMobilePaired, true, 'persisted pairing flag stays true until devicesSeeded')
+    await fake.advanceBy(5_000)
+    assert.equal(sentHeartbeats.length, 2, 'delayed phone-1 seed does not trigger duplicate flush')
+    tc4.stop()
+
+    // Restart #5 when all phones were unpaired offline: deviceSeedTimer observes [] and flushes false
+    devicesOnGateway = []
+    const tc5 = makeClient()
+    tc5.start()
+    await fake.advanceBy(7_000)
+    assert.equal(sentHeartbeats.length, 3, 'deviceSeedTimer discovers empty device list and flushes unpair')
+    assert.equal(sentHeartbeats[2].flags.hasMobilePaired, false)
+    tc5.stop()
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
