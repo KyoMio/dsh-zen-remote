@@ -1955,4 +1955,95 @@ body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
   color: var(--dsw-alias-label-primary);
   word-break: break-all;
 }
+[data-zen-remote="wizard-modal"] .zr-wizard-goalGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-goalCard {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-module-platform));
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-goalCard:hover:not(:disabled) {
+  border-color: var(--dsw-alias-label-secondary);
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-goalCard[data-selected="true"] {
+  border: 2px solid var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-layer-3, var(--dsw-alias-bg-module-platform));
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-goalCard:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-goalBadge {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 16px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-3, rgba(128, 128, 128, 0.14));
+  color: var(--dsw-alias-label-secondary);
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-goalBadge[data-tone="primary"] {
+  background: rgba(79, 110, 247, 0.14);
+  color: var(--dsw-alias-state-business-primary, #4f6ef7);
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-advancedDetails {
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--dsw-alias-bg-layer-2, transparent);
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-advancedDetails summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-secondary);
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-advancedDetails[open] summary {
+  color: var(--dsw-alias-label-primary);
+  margin-bottom: 10px;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-advancedBody {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-peerHero {
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 10px;
+  padding: 14px;
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-module-platform));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-peerHeroHead {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-peerHeroTitle {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary);
+}
+@media (max-width: 560px) {
+  [data-zen-remote="wizard-modal"] .zr-wizard-goalGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 `

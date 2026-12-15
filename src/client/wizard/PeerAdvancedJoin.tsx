@@ -1,8 +1,39 @@
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 
-import { assembleInviteUri, parseInviteUri, type AssembleInviteErrorCode } from '../../peer/invite.ts'
+import { assembleInviteUri, isOfficialGatewayHost, parseInviteUri, type AssembleInviteErrorCode } from '../../peer/invite.ts'
 import type { NS } from '../locales.ts'
 import { WizardCard } from './WizardCard.tsx'
+
+declare const __zrOfficialPairingOrigin: unknown
+
+function resolveOfficialOrigin(explicit?: string): string {
+  if (typeof explicit === 'string') return explicit
+  return typeof __zrOfficialPairingOrigin === 'string' ? __zrOfficialPairingOrigin : ''
+}
+
+function renderOfficialGatewayBlock({
+  t,
+  onSwitchToOfficialOAuth,
+}: {
+  t: PropsLocale<typeof NS>['t']
+  onSwitchToOfficialOAuth?: (() => void) | undefined
+}) {
+  return (
+    <div className="zr-wizard-notice" data-tone="warn" role="alert" data-zen-remote="official-gateway-block">
+      <p style={{ margin: '0 0 4px', fontWeight: 600 }}>{t('wizard.peer.officialBlockTitle')}</p>
+      <p style={{ margin: onSwitchToOfficialOAuth ? '0 0 8px' : 0 }}>{t('wizard.peer.officialBlockBody')}</p>
+      {onSwitchToOfficialOAuth ? (
+        <button
+          type="button"
+          className="zr-wizard-btn zr-wizard-btnPrimary"
+          onClick={onSwitchToOfficialOAuth}
+        >
+          {t('wizard.peer.officialBlockCta')}
+        </button>
+      ) : null}
+    </div>
+  )
+}
 
 export type PeerJoinMode = 'gateway' | 'invite' | 'advanced'
 export type PeerJoinConfig =
@@ -28,16 +59,20 @@ export function validatePeerJoin(config: PeerJoinConfig): AssembleInviteErrorCod
 }
 
 /** Compact inline zr-net:// invite form for the fixed-height self-hosted split pane. */
-export function PeerAdvancedJoin({ t, config, busy, error, onChange, onJoin, onOpenAdvanced, errorCopy }: PropsLocale<typeof NS> & {
+export function PeerAdvancedJoin({ t, config, busy, error, onChange, onJoin, onOpenAdvanced, onSwitchToOfficialOAuth, officialOrigin, errorCopy }: PropsLocale<typeof NS> & {
   config: PeerJoinConfig
   busy: boolean
   error: string | null
   onChange: (config: PeerJoinConfig) => void
   onJoin: () => void
   onOpenAdvanced: () => void
+  onSwitchToOfficialOAuth?: (() => void) | undefined
+  officialOrigin?: string | undefined
   errorCopy: (error: string) => string
 }) {
   const invite = config.mode === 'invite' ? config.inviteUri : ''
+  const resolvedOfficialOrigin = resolveOfficialOrigin(officialOrigin)
+  const officialHostBlocked = resolvedOfficialOrigin !== '' && isOfficialGatewayHost(invite, resolvedOfficialOrigin)
 
   return <div className="zr-wizard-formStack">
     <div className="zr-wizard-field">
@@ -71,7 +106,7 @@ export function PeerAdvancedJoin({ t, config, busy, error, onChange, onJoin, onO
       <button
         type="button"
         className="zr-wizard-btn zr-wizard-btnPrimary"
-        disabled={busy || invite.trim() === ''}
+        disabled={busy || invite.trim() === '' || officialHostBlocked}
         onClick={onJoin}
       >
         {busy ? t('wizard.peer.joining') : t('wizard.peer.join')}
@@ -86,6 +121,7 @@ export function PeerAdvancedJoin({ t, config, busy, error, onChange, onJoin, onO
         {t('wizard.peer.advancedOpenBtn')}
       </button>
     </div>
+    {officialHostBlocked && renderOfficialGatewayBlock({ t, onSwitchToOfficialOAuth })}
     {error !== null && <p role="alert" className="zr-wizard-notice" data-tone="error">{errorCopy(error)}</p>}
   </div>
 }
@@ -111,6 +147,8 @@ export function PeerAdvancedModal({
   onSelectedNetIdChange,
   onSubmit,
   onClose,
+  onSwitchToOfficialOAuth,
+  officialOrigin,
   errorCopy,
 }: PropsLocale<typeof NS> & {
   config: PeerJoinConfig
@@ -131,14 +169,21 @@ export function PeerAdvancedModal({
   onSelectedNetIdChange: (value: string) => void
   onSubmit: () => void
   onClose: () => void
+  onSwitchToOfficialOAuth?: (() => void) | undefined
+  officialOrigin?: string | undefined
   errorCopy: (error: string) => string
 }) {
   const tab: 'advanced' | 'gateway' = config.mode === 'gateway' ? 'gateway' : 'advanced'
   const address = config.mode === 'advanced' ? config.gatewayAddress : ''
   const networkId = config.mode === 'advanced' ? config.networkId : ''
   const joinKey = config.mode === 'advanced' ? config.joinKey : ''
+  const resolvedOfficialOrigin = resolveOfficialOrigin(officialOrigin)
+  const officialHostBlocked = resolvedOfficialOrigin !== '' && isOfficialGatewayHost(
+    tab === 'gateway' ? gatewayUrl : address,
+    resolvedOfficialOrigin,
+  )
 
-  const submitDisabled = busy || (tab === 'gateway' && (
+  const submitDisabled = busy || officialHostBlocked || (tab === 'gateway' && (
     selectionToken !== ''
       ? selectedNetId.trim() === ''
       : (gatewayUrl.trim() === '' || gatewayEmail.trim() === '' || gatewayPassword === '')
@@ -324,6 +369,7 @@ export function PeerAdvancedModal({
           onChange={(event) => onHostNameChange(event.currentTarget.value)}
         />
       </label>
+      {officialHostBlocked && renderOfficialGatewayBlock({ t, onSwitchToOfficialOAuth })}
       {error !== null && <p role="alert" className="zr-wizard-notice" data-tone="error">{errorCopy(error)}</p>}
     </div>
   </WizardCard>

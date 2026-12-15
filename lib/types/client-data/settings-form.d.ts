@@ -278,6 +278,7 @@ export interface PeerStatusView {
     sync: PeerSyncReadinessView | undefined;
     revokedNotice?: PeerRevokedNoticeView | undefined;
     versionSync?: PeerVersionSyncView | undefined;
+    joinedOfficialViaInvite?: boolean | undefined;
 }
 export interface PeerVersionSyncView {
     pluginVersion: string;

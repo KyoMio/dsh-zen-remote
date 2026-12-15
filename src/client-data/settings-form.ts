@@ -420,6 +420,7 @@ export interface PeerStatusView {
   sync: PeerSyncReadinessView | undefined
   revokedNotice?: PeerRevokedNoticeView | undefined
   versionSync?: PeerVersionSyncView | undefined
+  joinedOfficialViaInvite?: boolean | undefined
 }
 
 export interface PeerVersionSyncView {
@@ -646,6 +647,7 @@ export function derivePeerStatusView(body: unknown): PeerStatusView {
     sync,
     ...(revokedNotice !== undefined ? { revokedNotice } : {}),
     ...(versionSync !== undefined ? { versionSync } : {}),
+    ...(safe.joinedOfficialViaInvite === true ? { joinedOfficialViaInvite: true } : {}),
   }
 }
 

@@ -1,3 +1,5 @@
+import { isOfficialGatewayHost } from '../peer/crypto.js';
+export { isOfficialGatewayHost };
 import { type HostedPwaGuidance, type HostedPwaTunnelMode } from './guidance.js';
 export interface HostedAssignment {
     enabled: boolean;

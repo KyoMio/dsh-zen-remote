@@ -3079,3 +3079,109 @@ test('peer join 官方设备码 OAuth：SSH 默认设备码 + 二维码 + 建网
     cleanup(home)
   }
 })
+
+test('peer join 拦截官方地址非 OAuth 入网：非交互退出 1 并输出警告/JSON，交互可确认直接切官方 OAuth', async () => {
+  const mods = await loadModules(MAIN_URL, ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL, STATUS_URL, PEER_URL)
+  const home = makeHome('official-block')
+  let handle
+  try {
+    let joined = false
+    const joinPosts = []
+    const pairingActions = []
+    const clientRoutes = {
+      [ROUTES.peerStatus]: {
+        body: () => joined
+          ? peerStatusBody('authorized', {
+              extra: {
+                networkId: 'netofficial112233',
+                peers: [
+                  { nodeId: 'aa1b2c3d', name: '本机', mounted: true, path: 'lan', rttMs: 3 },
+                ],
+                sync: syncBlock({ readyCount: 1, mountedCandidateCount: 1, candidateCount: 1 }),
+              },
+            })
+          : peerStatusBody('idle', { configured: false }),
+      },
+      [ROUTES.peerJoin]: (res, seen) => {
+        joinPosts.push(seen.body)
+        const bytes = Buffer.from(JSON.stringify({ ok: true }))
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': String(bytes.length) })
+        res.end(bytes)
+      },
+      [ROUTES.peerPairing]: (res, seen) => {
+        const action = seen.body?.action
+        pairingActions.push(action)
+        let body = { ok: true }
+        if (action === 'status') body = { ok: true, state: 'ready', expiresAt: Date.now() + 60_000 }
+        else if (action === 'profile') body = { ok: true, email: 'user@example.com' }
+        else if (action === 'networks') body = { ok: true, networks: [{ id: 'netofficial112233', name: 'Official Net', admissionMode: 'both' }] }
+        else if (action === 'relays') body = { ok: true, relays: [] }
+        else if (action === 'join') joined = true
+        const bytes = Buffer.from(JSON.stringify(body))
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': String(bytes.length) })
+        res.end(bytes)
+      },
+    }
+
+    const { handle: h } = await startIpcServer(home, { role: 'peer', client: clientRoutes })
+    handle = h
+    const ipc = mods.createCliIpcClient(handle.socketPath)
+    const hooks = { officialPairingOrigin: 'https://console.example.com' }
+
+    // 1. Non-interactive official invite URI -> exit 1 with hard warning, zero join POSTs
+    const ctxNonInteractive = makeCtx(mods, {
+      argv: ['peer', 'join', 'zr-net://relay.example.com/0123456789abcdef#secret'],
+      ipc,
+      lang: 'zh',
+      interactive: false,
+    })
+    assert.equal(await mods.runPeerJoinCommand(ctxNonInteractive, hooks), 1)
+    assert.match(ctxNonInteractive.stdout.text(), /--oauth/u)
+    assert.equal(joinPosts.length, 0)
+
+    // 2. Non-interactive JSON mode on apex gateway URL -> exit 1 with official-gateway-use-oauth
+    const ctxJson = makeCtx(mods, {
+      argv: ['peer', 'join', 'https://example.com', '--json'],
+      ipc,
+      lang: 'en',
+      interactive: false,
+    })
+    assert.equal(await mods.runPeerJoinCommand(ctxJson, hooks), 1)
+    const parsedErr = JSON.parse(ctxJson.stdout.text())
+    assert.equal(parsedErr.ok, false)
+    assert.equal(parsedErr.error?.code, 'official-gateway-use-oauth')
+    assert.equal(joinPosts.length, 0)
+
+    // 3. Interactive decline -> exit 1, zero join POSTs
+    const prompterDecline = fakePrompter({ confirms: [false] })
+    const ctxDecline = makeCtx(mods, {
+      argv: ['peer', 'join', 'zr-net://console.example.com/0123456789abcdef#secret'],
+      ipc,
+      lang: 'en',
+      interactive: true,
+      prompter: prompterDecline,
+    })
+    assert.equal(await mods.runPeerJoinCommand(ctxDecline, hooks), 1)
+    assert.equal(joinPosts.length, 0)
+
+    // 4. Interactive confirm -> switches directly to runOfficialPairingFlow & succeeds
+    const prompterAccept = fakePrompter({
+      confirms: [true],
+      selects: [0, 0],
+    })
+    const ctxAccept = makeCtx(mods, {
+      argv: ['peer', 'join', 'zr-net://console.example.com/0123456789abcdef#secret'],
+      ipc,
+      lang: 'zh',
+      interactive: true,
+      prompter: prompterAccept,
+      pollIntervalMs: 10,
+    })
+    assert.equal(await mods.runPeerJoinCommand(ctxAccept, hooks), 0, ctxAccept.stdout.text())
+    assert.ok(pairingActions.includes('join'), 'switched directly to OAuth pairing join')
+    assert.equal(joinPosts.length, 0, 'blocked self-hosted join route never called')
+  } finally {
+    if (handle !== undefined) await handle.close()
+    cleanup(home)
+  }
+})

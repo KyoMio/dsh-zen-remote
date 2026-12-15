@@ -1,5 +1,5 @@
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots';
-import type { PeerStatusView } from '../../client-data/settings-form.ts';
+import type { GatewayHostedStatus, HostedPwaPresentation, PeerStatusView } from '../../client-data/settings-form.ts';
 import type { NS } from '../locales.ts';
 type RelayProbe = {
     relayId: string;
@@ -13,8 +13,13 @@ export declare function RelayProbeChips({ t, values, recommended, selected, onSe
     onSelect?: ((relayId: string | null) => void) | undefined;
     busy?: boolean | undefined;
 }): import("react").JSX.Element;
-/** Displays active peer relay path, NAT classification, edge probes, and node details. */
-export declare function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone, onRetest, onSelectRelay, retestBusy, hideActions, hideEdgeSelector }: PropsLocale<typeof NS> & {
+export interface HostedSuccessTicket {
+    loginUrl: string;
+    qrDataUrl: string | null;
+    expiresAt: number;
+}
+/** Displays active peer Hosted PWA handoff QR hero, issuing status, and collapsed node diagnostics. */
+export declare function PeerSuccess({ t, status, networkLabel, backLabel, onBack, onDone, onRetest, onSelectRelay, retestBusy, hideActions, hideEdgeSelector, hostedStatus, hostedPresentation, hostedTicket, hostedTicketBusy, onMintHostedTicket, disabled, }: PropsLocale<typeof NS> & {
     status: PeerStatusView;
     networkLabel?: string | undefined;
     backLabel: string;
@@ -25,6 +30,12 @@ export declare function PeerSuccess({ t, status, networkLabel, backLabel, onBack
     retestBusy?: boolean | undefined;
     hideActions?: boolean | undefined;
     hideEdgeSelector?: boolean | undefined;
+    hostedStatus?: GatewayHostedStatus | null | undefined;
+    hostedPresentation?: HostedPwaPresentation | undefined;
+    hostedTicket?: HostedSuccessTicket | null | undefined;
+    hostedTicketBusy?: boolean | undefined;
+    onMintHostedTicket?: (() => void) | undefined;
+    disabled?: boolean | undefined;
 }): import("react").JSX.Element;
 export {};
 //# sourceMappingURL=PeerSuccess.d.ts.map

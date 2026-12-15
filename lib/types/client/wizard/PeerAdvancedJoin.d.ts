@@ -16,17 +16,19 @@ export type PeerJoinConfig = {
 export declare function emptyPeerJoin(mode: PeerJoinMode): PeerJoinConfig;
 export declare function validatePeerJoin(config: PeerJoinConfig): AssembleInviteErrorCode | 'invalid-invite' | null;
 /** Compact inline zr-net:// invite form for the fixed-height self-hosted split pane. */
-export declare function PeerAdvancedJoin({ t, config, busy, error, onChange, onJoin, onOpenAdvanced, errorCopy }: PropsLocale<typeof NS> & {
+export declare function PeerAdvancedJoin({ t, config, busy, error, onChange, onJoin, onOpenAdvanced, onSwitchToOfficialOAuth, officialOrigin, errorCopy }: PropsLocale<typeof NS> & {
     config: PeerJoinConfig;
     busy: boolean;
     error: string | null;
     onChange: (config: PeerJoinConfig) => void;
     onJoin: () => void;
     onOpenAdvanced: () => void;
+    onSwitchToOfficialOAuth?: (() => void) | undefined;
+    officialOrigin?: string | undefined;
     errorCopy: (error: string) => string;
 }): import("react").JSX.Element;
 /** Popup WizardCard for manual self-hosted fields and gateway account sign-in. */
-export declare function PeerAdvancedModal({ t, config, hostName, gatewayUrl, gatewayEmail, gatewayPassword, selectionToken, candidateNetworks, selectedNetId, busy, error, onChange, onHostNameChange, onGatewayUrlChange, onGatewayEmailChange, onGatewayPasswordChange, onSelectedNetIdChange, onSubmit, onClose, errorCopy, }: PropsLocale<typeof NS> & {
+export declare function PeerAdvancedModal({ t, config, hostName, gatewayUrl, gatewayEmail, gatewayPassword, selectionToken, candidateNetworks, selectedNetId, busy, error, onChange, onHostNameChange, onGatewayUrlChange, onGatewayEmailChange, onGatewayPasswordChange, onSelectedNetIdChange, onSubmit, onClose, onSwitchToOfficialOAuth, officialOrigin, errorCopy, }: PropsLocale<typeof NS> & {
     config: PeerJoinConfig;
     hostName: string;
     gatewayUrl: string;
@@ -48,6 +50,8 @@ export declare function PeerAdvancedModal({ t, config, hostName, gatewayUrl, gat
     onSelectedNetIdChange: (value: string) => void;
     onSubmit: () => void;
     onClose: () => void;
+    onSwitchToOfficialOAuth?: (() => void) | undefined;
+    officialOrigin?: string | undefined;
     errorCopy: (error: string) => string;
 }): import("react").JSX.Element;
 //# sourceMappingURL=PeerAdvancedJoin.d.ts.map

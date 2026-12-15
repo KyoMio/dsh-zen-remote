@@ -1,9 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 
-import { CLIENT_PEER_LEAVE_ROUTE, CLIENT_PEER_PAIRING_ROUTE, CLIENT_PEER_STATUS_ROUTE, derivePeerStatusView, type PeerStatusView } from '../../client-data/settings-form.ts'
+import {
+  CLIENT_PEER_LEAVE_ROUTE,
+  CLIENT_PEER_PAIRING_ROUTE,
+  CLIENT_PEER_STATUS_ROUTE,
+  derivePeerStatusView,
+  type GatewayHostedStatus,
+  type HostedPwaPresentation,
+  type PeerStatusView,
+} from '../../client-data/settings-form.ts'
 import type { NS } from '../locales.ts'
-import { PeerSuccess, RelayProbeChips } from './PeerSuccess.tsx'
+import { PeerSuccess, RelayProbeChips, type HostedSuccessTicket } from './PeerSuccess.tsx'
 
 declare const __zrOfficialPairingOrigin: string
 export const OFFICIAL_GATEWAY = typeof __zrOfficialPairingOrigin === 'string' ? __zrOfficialPairingOrigin : ''
@@ -59,6 +67,12 @@ export function PeerOAuthPairing({
   onSelectRelay,
   actionsRef,
   onStateChange,
+  hostedStatus,
+  hostedPresentation,
+  hostedTicket,
+  hostedTicketBusy,
+  onMintHostedTicket,
+  disabled,
 }: PropsLocale<typeof NS> & {
   active: boolean
   selectedRole?: boolean | undefined
@@ -73,6 +87,12 @@ export function PeerOAuthPairing({
   onSelectRelay?: ((relayId: string | null) => Promise<void>) | undefined
   actionsRef?: { current: PeerOAuthActions | null } | undefined
   onStateChange?: ((state: PeerOAuthFooterState) => void) | undefined
+  hostedStatus?: GatewayHostedStatus | null | undefined
+  hostedPresentation?: HostedPwaPresentation | undefined
+  hostedTicket?: HostedSuccessTicket | null | undefined
+  hostedTicketBusy?: boolean | undefined
+  onMintHostedTicket?: (() => void) | undefined
+  disabled?: boolean | undefined
 }) {
   const [stage, setStage] = useState<PeerOAuthStage>('input')
   const [resuming, setResuming] = useState(() => active && resumeToSelect)
@@ -157,6 +177,12 @@ export function PeerOAuthPairing({
           : (result.networks[0]?.id ?? '')
         setSelected(preselected)
         setPreferredRelayId(initialPreferredRelayIdRef.current ?? null)
+        if (result.networks.length === 0) {
+          setCreating(true)
+          setName((current) => current.trim() === '' ? t('wizard.peer.pairing.defaultNetworkName') : current)
+        } else {
+          setCreating(false)
+        }
         setError('')
         started.current = true
         setStage('select')
@@ -232,6 +258,12 @@ export function PeerOAuthPairing({
               : (result.networks[0]?.id ?? '')
             setSelected(preselected)
             setPreferredRelayId(initialPreferredRelayIdRef.current ?? null)
+            if (result.networks.length === 0) {
+              setCreating(true)
+              setName((current) => current.trim() === '' ? t('wizard.peer.pairing.defaultNetworkName') : current)
+            } else {
+              setCreating(false)
+            }
             setStage('select')
             return
           }
@@ -496,6 +528,12 @@ export function PeerOAuthPairing({
                 submitCreate()
               }}
             >
+              {networks.length === 0 && (
+                <div className="zr-wizard-formStack" style={{ marginBottom: 8 }}>
+                  <strong>{t('wizard.peer.pairing.firstNetworkTitle')}</strong>
+                  <p className="zr-wizard-hint" style={{ margin: 0 }}>{t('wizard.peer.pairing.firstNetworkHint')}</p>
+                </div>
+              )}
               <div className="zr-wizard-fieldGrid2">
                 <div className="zr-wizard-field">
                   <label className="zr-wizard-label" htmlFor="zr-pairing-network-name">{t('wizard.peer.pairing.newName')}</label>
@@ -701,6 +739,12 @@ export function PeerOAuthPairing({
         } : undefined}
         retestBusy={retestLiveBusy}
         hideActions={actionsRef !== undefined}
+        hostedStatus={hostedStatus}
+        hostedPresentation={hostedPresentation}
+        hostedTicket={hostedTicket}
+        hostedTicketBusy={hostedTicketBusy}
+        onMintHostedTicket={onMintHostedTicket}
+        disabled={disabled}
       />}
     </div>
   )

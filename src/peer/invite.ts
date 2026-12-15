@@ -307,3 +307,60 @@ export function assembleInviteUri(input: {
   const query = tls === defaultTls ? '' : tls ? '?tls=1' : '?tls=0'
   return { ok: true, inviteUri: `zr-net://${parsed.rawHost}:${parsed.port}/${networkId}${query}${fragment}` }
 }
+
+const OFFICIAL_HOST_PREFIXES: ReadonlySet<string> = new Set(['console', 'app', 'gateway'])
+const ANY_SCHEME_PREFIX = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//
+
+function extractGatewayHostname(input: string): string | null {
+  const trimmed = input.trim()
+  if (trimmed === '') return null
+
+  const asInvite = parseInviteUri(trimmed)
+  if (asInvite !== null) {
+    return asInvite.hostname.toLowerCase().replace(/\.$/u, '')
+  }
+
+  let candidate: string
+  if (INVITE_SCHEME_PATTERN.test(trimmed)) {
+    candidate = trimmed.replace(INVITE_SCHEME_PATTERN, 'http://')
+  } else if (ANY_SCHEME_PREFIX.test(trimmed)) {
+    if (!/^(https?|wss?):\/\//i.test(trimmed)) return null
+    candidate = trimmed
+  } else {
+    candidate = `http://${trimmed}`
+  }
+
+  try {
+    const parsed = new URL(candidate)
+    const rawHost = parsed.hostname.toLowerCase().replace(/\.$/u, '')
+    const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost
+    return host === '' ? null : host
+  } catch {
+    return null
+  }
+}
+
+export function isOfficialGatewayHost(
+  input: string | null | undefined,
+  expectedOrigin: string | null | undefined,
+): boolean {
+  if (typeof input !== 'string' || typeof expectedOrigin !== 'string') return false
+  const expectedTrimmed = expectedOrigin.trim()
+  if (expectedTrimmed === '') return false
+  let officialHost: string
+  try {
+    officialHost = new URL(expectedTrimmed).hostname.toLowerCase().replace(/\.$/u, '')
+  } catch {
+    return false
+  }
+  if (officialHost === '') return false
+  const labels = officialHost.split('.')
+  const apex = labels.length >= 3 && OFFICIAL_HOST_PREFIXES.has(labels[0] ?? '')
+    ? labels.slice(1).join('.')
+    : undefined
+
+  const host = extractGatewayHostname(input)
+  if (host === null) return false
+  if (host === officialHost) return true
+  return apex !== undefined && (host === apex || host === `relay.${apex}`)
+}

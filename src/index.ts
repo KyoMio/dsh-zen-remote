@@ -2858,6 +2858,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       // non-peer row — the routes then answer 503 peer-unavailable.
       getPeerEngine: () => peerEngine,
       getPeerIdentityError: () => peerIdentityError,
+      getPeerNetwork: () => readPeerNetwork(clientStateFile),
       getPeerNetworkOrigin: () => readPeerNetwork(clientStateFile)?.gatewayHttpOrigin,
       pairingStateFile: clientStateFile,
       getPluginBridgeStatusForServer: pluginBridgeStatusFor,

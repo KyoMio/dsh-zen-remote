@@ -22,6 +22,7 @@ export declare function switchToPeerRole(ctx: CliExecutionContext): Promise<bool
  */
 export interface PeerJoinHooks {
     onPathPicked?: (path: 'official_oauth' | 'self_hosted_invite') => Promise<void> | void;
+    officialPairingOrigin?: string | undefined;
 }
 export declare function runPeerJoinCommand(ctx: CliExecutionContext, hooks?: PeerJoinHooks): Promise<number>;
 export declare function runPeerStatusCommand(ctx: CliExecutionContext): Promise<number>;

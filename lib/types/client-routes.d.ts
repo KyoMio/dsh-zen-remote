@@ -107,7 +107,12 @@ export interface ClientHandlerOptions {
     getMaxServers?: () => number;
     getPeerEngine?: () => PeerEngine | undefined;
     getPeerIdentityError?: () => string | undefined;
+    getPeerNetwork?: () => {
+        gatewayHttpOrigin: string;
+        joinKey?: string | undefined;
+    } | undefined;
     getPeerNetworkOrigin?: () => string | undefined;
+    officialPairingOrigin?: string | undefined;
     pairingStateFile?: string | undefined;
     getHostedDiagnostics?: () => Record<string, unknown> | undefined;
     telemetry?: TelemetryClient | undefined;
