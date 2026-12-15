@@ -315,9 +315,17 @@ export declare const zh: {
     readonly 'settings.bridge.stateNotOnServer': "服务端未安装";
     readonly 'settings.bridge.stateVersionMismatch': "版本不同（服务端 {version}）";
     readonly 'settings.bridge.stateDeclarationMismatch': "声明不一致";
+    readonly 'settings.bridge.stateUnlistedVersion': "插件版本未纳入桥接兼容列表";
     readonly 'settings.bridge.stateConsentOff': "服务端主人未允许整机数据";
     readonly 'settings.bridge.stateOffline': "中继离线";
     readonly 'settings.bridge.stateServerTooOld': "服务端 zen-remote 版本过旧";
+    readonly 'settings.bridge.hintNotOnServer': "请在主服务端安装并启用该插件后重载，以启用远程桥接。";
+    readonly 'settings.bridge.hintVersionMismatch': "请将本机与主服务端的该插件同步更新到相同版本并重载。";
+    readonly 'settings.bridge.hintDeclarationMismatch': "请将双端的该插件与 zen-remote 更新至匹配版本后重载。";
+    readonly 'settings.bridge.hintUnlistedVersion': "请更新 zen-remote 或切换至受支持的该插件版本后重载。";
+    readonly 'settings.bridge.hintConsentOff': "请在主服务端的 Zen Remote 设置中开启「允许转发整机数据」并保存。";
+    readonly 'settings.bridge.hintOffline': "请先恢复与主服务端的中继连接。";
+    readonly 'settings.bridge.hintServerTooOld': "请升级主服务端上的 zen-remote 插件并重载。";
     readonly 'settings.bridge.interceptOff': "本机改道未启用：{reason}";
     readonly remoteStatusOnline: "远程会话 · 已连接";
     readonly remoteStatusOffline: "服务端离线，正在重连";
@@ -341,7 +349,7 @@ export declare const zh: {
     readonly remoteStatusPeerOfflineClick: "远程节点已离线，无法操作";
     readonly remoteStatusUnshareFail: "关闭远程失败，请稍后再试";
     readonly remoteStatusUnshareFailCode: "关闭远程失败（{code}），请稍后再试";
-    readonly remoteBridgeUnbridgedNote: "better-sidebar 未在远程会话桥接（服务端未装同版本或未允许），文件与改动请以会话内消息为准";
+    readonly remoteBridgeUnbridgedNote: "better-sidebar 未在远程会话桥接（服务端未安装、版本不匹配或未允许整机数据），请在主服务端核对插件版本与桥接开关；文件与改动请以会话内消息为准";
     readonly remoteGroupOffline: "（离线）";
     readonly remoteGroupRevoked: "（令牌已吊销）";
     readonly remoteGroupUnpaired: "（已解除配对）";

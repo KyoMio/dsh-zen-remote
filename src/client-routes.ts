@@ -1078,6 +1078,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           responseJson(res, paired.code === 'limit-reached' ? 409 : 400, { ok: false, code: paired.code })
           return
         }
+        options.telemetry?.notifyStateChanged()
         responseJson(res, 200, {
           ok: true,
           entryId: paired.entry.entryId,
@@ -1108,11 +1109,13 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         const body = await readJsonBody(req)
         if (body.all === true) {
           const removed = pool.unpairAll()
+          if (removed > 0) options.telemetry?.notifyStateChanged()
           responseJson(res, 200, { ok: true, removed })
           return
         }
         if (typeof body.entryId === 'string' && body.entryId !== '') {
           const removed = pool.unpair(body.entryId)
+          if (removed) options.telemetry?.notifyStateChanged()
           responseJson(res, 200, { ok: true, removed: removed ? 1 : 0 })
           return
         }
@@ -1620,6 +1623,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             const result = preferredRelayId === undefined
               ? await engine.joinNetwork(invite, permit)
               : await engine.joinNetwork(invite, permit, { preferredRelayId })
+            if (result.ok) options.telemetry?.notifyStateChanged()
             responseJson(res, result.ok ? 200 : 400, result)
           } else if (body.action === 'cancel') {
             await pairing.cancel()
@@ -1673,6 +1677,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
               }
               const outcome = await engine.joinNetwork(assembled.inviteUri)
               if (outcome.ok) {
+                options.telemetry?.notifyStateChanged()
                 responseJson(res, 200, { ok: true })
               } else {
                 responseJson(res, 400, { ok: false, error: { code: outcome.code } })
@@ -1708,6 +1713,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
                 ? await engine.joinNetwork(synthesizedUri)
                 : await engine.joinNetwork(synthesizedUri, matched.ownerPermit)
               if (outcome.ok) {
+                options.telemetry?.notifyStateChanged()
                 responseJson(res, 200, {
                   ok: true,
                   networkId: matched.id,
@@ -1727,6 +1733,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             if (/^zr-net/i.test(rawInput)) {
               const outcome = await engine.joinNetwork(rawInput)
               if (outcome.ok) {
+                options.telemetry?.notifyStateChanged()
                 responseJson(res, 200, { ok: true })
               } else {
                 responseJson(res, 400, { ok: false, error: { code: outcome.code } })
@@ -1945,6 +1952,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           }
           if (route === CLIENT_PEER_LEAVE_ROUTE) {
             const out = await engine.leaveNetwork()
+            options.telemetry?.notifyStateChanged()
             const gatewaySynced =
               out !== null && typeof out === 'object' && typeof (out as { gatewaySynced?: unknown }).gatewaySynced === 'boolean'
                 ? (out as { gatewaySynced: boolean }).gatewaySynced

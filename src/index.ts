@@ -104,6 +104,7 @@ import { applyUnshadowedRowKeys, clearUnshadowedRowKeys, writeCliConfig } from '
 import { acquireCliIpcServer } from './cli/ipc-server.js'
 import type { CliIpcDelegate, CliRouteHandler } from './cli/ipc-server.js'
 import { createTelemetryClient, type TelemetryGatewayDevice } from './telemetry/client.js'
+import { mapBridgeRefusalToTelemetryCode } from './telemetry/bridge-refusal.js'
 import {
   bucketCount,
   normalizeArch,
@@ -2824,8 +2825,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         onMintedVirtualIds: (ids) => { interceptHandle?.nudgeSummarySync(ids) },
         log: (format, ...args) => { logInfo(`dsh-zen-remote ${format}`, ...args) },
         debug: (format, ...args) => { logDebug(`dsh-zen-remote ${format}`, ...args) },
-        onTelemetryRefusal: () => {
-          telemetryClient.recordError({ subsystem: 'plugin_bridge', errorCode: 'bridge_refused' })
+        onTelemetryRefusal: (reason) => {
+          telemetryClient.recordError({
+            subsystem: 'plugin_bridge',
+            errorCode: mapBridgeRefusalToTelemetryCode(reason),
+          })
         },
       })
       pluginRouteHandle = handle

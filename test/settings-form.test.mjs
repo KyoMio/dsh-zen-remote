@@ -1324,3 +1324,29 @@ test('remote environments require a registered DSH service, even on recent versi
   assert.equal(shouldShowRemoteEnvironments({ ...enabled, dshVersion: 'unknown' }), true)
   assert.equal(shouldShowRemoteEnvironments({ ok: true, dshVersion: 'unknown', remoteEnvironmentsSupported: false }), false)
 })
+
+test('Unit 1B: actionable bridge refusal guidance maps all unbridged reasons cleanly across ZH/EN', async () => {
+  const { derivePluginBridgeStatuses, pluginBridgeHintKey } = await import('../src/client-data/plugin-bridge.ts')
+  const { zh, en } = await import('../src/client/locales.ts')
+
+  const rows = derivePluginBridgeStatuses([
+    { plugin: 'p', bridged: true, localVersion: '1.0.0' },
+    { plugin: 'p', bridged: false, reason: 'not-consented', localVersion: '1.0.0' },
+    { plugin: 'p', bridged: false, reason: 'consent-off', localVersion: '1.0.0' },
+    { plugin: 'p', bridged: false, reason: 'unlisted-version', localVersion: '1.0.0' },
+    { plugin: 'p', bridged: false, reason: 'version-mismatch', localVersion: '1.0.0', serverVersion: '2.0.0' },
+    { plugin: 'p', bridged: false, reason: 'not-on-server', localVersion: '1.0.0' },
+    { plugin: 'p', bridged: false, reason: 'server-too-old', localVersion: '1.0.0' },
+    { plugin: 'p', bridged: false, reason: 'offline', localVersion: '1.0.0' },
+  ])
+  assert.equal(pluginBridgeHintKey(rows[0].stateKey), undefined)
+  assert.equal(rows[1].stateKey, 'settings.bridge.stateConsentOff')
+  assert.equal(rows[2].stateKey, 'settings.bridge.stateConsentOff')
+  assert.equal(rows[3].stateKey, 'settings.bridge.stateUnlistedVersion')
+  for (const row of rows.slice(1)) {
+    const hintKey = pluginBridgeHintKey(row.stateKey)
+    assert.ok(hintKey !== undefined, `missing hintKey for ${row.stateKey}`)
+    assert.ok(typeof zh[hintKey] === 'string' && zh[hintKey].length > 0, `missing zh copy for ${hintKey}`)
+    assert.ok(typeof en[hintKey] === 'string' && en[hintKey].length > 0, `missing en copy for ${hintKey}`)
+  }
+})

@@ -34,20 +34,56 @@ export type PluginBridgeStateKey =
   | 'settings.bridge.stateNotOnServer'
   | 'settings.bridge.stateVersionMismatch'
   | 'settings.bridge.stateDeclarationMismatch'
+  | 'settings.bridge.stateUnlistedVersion'
   | 'settings.bridge.stateConsentOff'
   | 'settings.bridge.stateOffline'
   | 'settings.bridge.stateServerTooOld'
 
-/** The reason → copy-key table, one entry per BridgeReason plus the
- * everything-else fallback (an unknown reason from a newer server reads as
- * 未桥接-generic — the offline copy, honest without inventing a claim). */
+export type PluginBridgeHintKey =
+  | 'settings.bridge.hintNotOnServer'
+  | 'settings.bridge.hintVersionMismatch'
+  | 'settings.bridge.hintDeclarationMismatch'
+  | 'settings.bridge.hintUnlistedVersion'
+  | 'settings.bridge.hintConsentOff'
+  | 'settings.bridge.hintOffline'
+  | 'settings.bridge.hintServerTooOld'
+
+/** The reason → copy-key table, one entry per BridgeReason plus aliases
+ * and the everything-else fallback (an unknown reason from a newer server
+ * reads as 未桥接-generic — the offline copy, honest without inventing a claim). */
 const REASON_KEYS: Readonly<Record<string, PluginBridgeStateKey>> = {
   'not-on-server': 'settings.bridge.stateNotOnServer',
+  'not-installed': 'settings.bridge.stateNotOnServer',
+  'plugin-absent': 'settings.bridge.stateNotOnServer',
+  'plugin-unknown': 'settings.bridge.stateNotOnServer',
   'version-mismatch': 'settings.bridge.stateVersionMismatch',
+  incompatible: 'settings.bridge.stateVersionMismatch',
+  'surface-mismatch': 'settings.bridge.stateVersionMismatch',
+  'plugin-mismatch': 'settings.bridge.stateVersionMismatch',
+  'unlisted-version': 'settings.bridge.stateUnlistedVersion',
   'declaration-mismatch': 'settings.bridge.stateDeclarationMismatch',
   'consent-off': 'settings.bridge.stateConsentOff',
+  'not-consented': 'settings.bridge.stateConsentOff',
+  'consent-denied': 'settings.bridge.stateConsentOff',
+  disabled: 'settings.bridge.stateConsentOff',
   offline: 'settings.bridge.stateOffline',
   'server-too-old': 'settings.bridge.stateServerTooOld',
+}
+
+const HINT_KEYS: Readonly<Record<PluginBridgeStateKey, PluginBridgeHintKey | undefined>> = {
+  'settings.bridge.stateBridged': undefined,
+  'settings.bridge.stateNotOnServer': 'settings.bridge.hintNotOnServer',
+  'settings.bridge.stateVersionMismatch': 'settings.bridge.hintVersionMismatch',
+  'settings.bridge.stateDeclarationMismatch': 'settings.bridge.hintDeclarationMismatch',
+  'settings.bridge.stateUnlistedVersion': 'settings.bridge.hintUnlistedVersion',
+  'settings.bridge.stateConsentOff': 'settings.bridge.hintConsentOff',
+  'settings.bridge.stateOffline': 'settings.bridge.hintOffline',
+  'settings.bridge.stateServerTooOld': 'settings.bridge.hintServerTooOld',
+}
+
+/** Return the actionable recovery guidance key for an unbridged plugin bridge state. */
+export function pluginBridgeHintKey(stateKey: PluginBridgeStateKey): PluginBridgeHintKey | undefined {
+  return HINT_KEYS[stateKey]
 }
 
 /** Tolerant read of one `pluginBridge` wire array into the render rows,

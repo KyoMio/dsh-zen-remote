@@ -79,12 +79,14 @@ export interface CreateTelemetryClientOptions {
     flushIntervalMs?: number;
     heartbeatCheckIntervalMs?: number;
     counterPersistDelayMs?: number;
+    transitionDebounceMs?: number;
     fetchTimeoutMs?: number;
 }
 export interface TelemetryClient {
     start: () => void;
     stop: () => void;
     refreshConfig: () => void;
+    notifyStateChanged: () => void;
     flush: (options?: {
         forceHeartbeatCheck?: boolean;
     }) => Promise<void>;

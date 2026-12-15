@@ -375,6 +375,10 @@ export interface InstallPluginRouteInterceptOptions {
   /** Throttle window (ms) for repeated `plugin route/upgrade refused` `log` lines
    * keyed by `${kind}:${plugin}:${reason}`; defaults to 5 minutes (`0` disables). */
   refusalLogWindowMs?: number
+  /** Throttle window (ms) for `onTelemetryRefusal` on repeated WebSocket
+   * upgrade refusals keyed by `${plugin}:${reason}`; defaults to 5 minutes
+   * (`0` disables). */
+  refusalTelemetryWindowMs?: number
   now?: () => number
   onTelemetryRefusal?: (reason: string) => void
 }
@@ -387,6 +391,7 @@ export interface PluginRouteInterceptHandle {
 const MAX_FAILURES = 10
 
 const DEFAULT_REFUSAL_LOG_WINDOW_MS = 5 * 60_000
+const DEFAULT_REFUSAL_TELEMETRY_WINDOW_MS = 5 * 60_000
 
 interface DeclaredHit {
   plugin: string
@@ -554,8 +559,32 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
     options.refusalLogWindowMs !== undefined && Number.isFinite(options.refusalLogWindowMs) && options.refusalLogWindowMs >= 0
       ? options.refusalLogWindowMs
       : DEFAULT_REFUSAL_LOG_WINDOW_MS
+  const refusalTelemetryWindowMs =
+    options.refusalTelemetryWindowMs !== undefined && Number.isFinite(options.refusalTelemetryWindowMs) && options.refusalTelemetryWindowMs >= 0
+      ? options.refusalTelemetryWindowMs
+      : DEFAULT_REFUSAL_TELEMETRY_WINDOW_MS
   const now = options.now ?? Date.now
   const refusalLogGate = new Map<string, { lastLoggedAt: number; suppressed: number }>()
+  const refusalTelemetryWsGate = new Map<string, number>()
+
+  const emitTelemetryRefusal = (reason: string): void => {
+    try { options.onTelemetryRefusal?.(reason) } catch {}
+  }
+
+  const emitTelemetryWsRefusal = (plugin: string, reason: string): void => {
+    if (options.onTelemetryRefusal === undefined) return
+    if (refusalTelemetryWindowMs <= 0) {
+      emitTelemetryRefusal(reason)
+      return
+    }
+    const ts = now()
+    const key = `${plugin}:${reason}`
+    const lastAt = refusalTelemetryWsGate.get(key)
+    if (lastAt === undefined || ts - lastAt >= refusalTelemetryWindowMs || ts < lastAt) {
+      refusalTelemetryWsGate.set(key, ts)
+      emitTelemetryRefusal(reason)
+    }
+  }
 
   /** Throttle repeated identical refusal `log` lines over `refusalLogWindowMs`
    * so high-frequency polling does not wash out the diagnostic ring; repeats
@@ -588,8 +617,9 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
    * hand-written HTTP — same shape, same marker, then the socket dies
    * without the local plugin ever seeing the connection. */
   const answerUnbridgedSocket = (socket: Socket, plugin: string, reason: string): void => {
-    recordRefusal(plugin, reason)
+    recordRefusal(plugin, reason, false)
     logRefusal('upgrade', plugin, reason)
+    emitTelemetryWsRefusal(plugin, reason)
     const body = Buffer.from(JSON.stringify({ ok: false, error: { code: 'zr-plugin-unbridged', reason, plugin } }), 'utf8')
     try {
       socket.write(
@@ -605,12 +635,12 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
     }
   }
 
-  const recordRefusal = (plugin: string, reason: string): void => {
+  const recordRefusal = (plugin: string, reason: string, emitTelemetry = true): void => {
     refused += 1
     refusalsByReason[reason] = (refusalsByReason[reason] ?? 0) + 1
     if (recentFailures.length >= MAX_FAILURES) recentFailures.shift()
     recentFailures.push({ time: new Date().toISOString(), plugin, reason })
-    try { options.onTelemetryRefusal?.(reason) } catch {}
+    if (emitTelemetry) emitTelemetryRefusal(reason)
   }
 
   const answerUnbridged = (res: ServerResponse, plugin: string, reason: string): void => {
@@ -2065,8 +2095,9 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
       // The post-101 refusal channel: the handshake is OUT, so no HTTP
       // status fits anymore — the refusal is recorded and the socket dies.
       const refuseAndDie = (reason: string): void => {
-        recordRefusal(plugin, reason)
+        recordRefusal(plugin, reason, false)
         logRefusal('upgrade', plugin, reason)
+        emitTelemetryWsRefusal(plugin, reason)
         destroySocket()
       }
       // The deny wall (the HTTP halves' current-session rule, pre-101 — the

@@ -46,7 +46,7 @@ import {
   type PeerStatusDeviceView,
   type PeerStatusView,
 } from '../../client-data/settings-form.ts'
-import { bridgeSectionState, togglePluginConsent } from '../../client-data/plugin-bridge.ts'
+import { bridgeSectionState, pluginBridgeHintKey, togglePluginConsent } from '../../client-data/plugin-bridge.ts'
 import type { PluginBridgeStatusView } from '../../client-data/plugin-bridge.ts'
 import { derivePeerOverviewSummary } from '../../client-data/wizard.ts'
 import { CURRENT_SESSION_STORAGE_KEY, parseCurrentSessionStorage } from '../../client-data/current-session.ts'
@@ -71,6 +71,30 @@ import { qrPngDataUrl } from '../../client-data/qr.ts'
 import { remoteDropDiagnostics } from '../effects/remote-drop.ts'
 import { describeShare } from '../../client-data/shares.ts'
 import type { ShareEntryView, SharesStore } from '../../client-data/shares.ts'
+
+function BridgeDiagnosticRow({
+  row,
+  withPrefix,
+  t,
+}: {
+  row: PluginBridgeStatusView
+  withPrefix: boolean
+  t: PropsLocale<typeof NS>['t']
+}) {
+  const statusText = row.stateKey === 'settings.bridge.stateVersionMismatch'
+    ? t(row.stateKey, { version: row.serverVersion ?? '?' })
+    : t(row.stateKey)
+  const hintKey = pluginBridgeHintKey(row.stateKey)
+  return (
+    <div>
+      <p className="zr-settings-hint" data-invalid={hintKey !== undefined ? 'true' : undefined}>
+        {withPrefix ? `${t('settings.bridge.title')} · ` : ''}
+        {row.plugin} · {row.localVersion !== '' ? `v${row.localVersion}` : '—'} · {statusText}
+      </p>
+      {hintKey !== undefined && <p className="zr-settings-hint">{t(hintKey)}</p>}
+    </div>
+  )
+}
 
 export interface SettingsSectionProps extends PropsRuntime<'plugins.row.config'>, PropsLocale<typeof NS> {
   config: ZenRemoteSettingsForm
@@ -2322,12 +2346,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                     <label>{t('settings.bridge.title')}</label>
                   </div>
                   {clientView.pluginBridge.map((row: PluginBridgeStatusView) => (
-                    <p key={row.plugin} className="zr-settings-hint">
-                      {row.plugin} · {row.localVersion !== '' ? `v${row.localVersion}` : '—'} ·{' '}
-                      {row.stateKey === 'settings.bridge.stateVersionMismatch'
-                        ? t(row.stateKey, { version: row.serverVersion ?? '?' })
-                        : t(row.stateKey)}
-                    </p>
+                    <BridgeDiagnosticRow key={row.plugin} row={row} withPrefix={false} t={t} />
                   ))}
                 </div>
               )}
@@ -2360,12 +2379,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                         </p>
                       ))}
                       {server.pluginBridge.map((row: PluginBridgeStatusView) => (
-                        <p key={row.plugin} className="zr-settings-hint">
-                          {t('settings.bridge.title')} · {row.plugin} · {row.localVersion !== '' ? `v${row.localVersion}` : '—'} ·{' '}
-                          {row.stateKey === 'settings.bridge.stateVersionMismatch'
-                            ? t(row.stateKey, { version: row.serverVersion ?? '?' })
-                            : t(row.stateKey)}
-                        </p>
+                        <BridgeDiagnosticRow key={row.plugin} row={row} withPrefix t={t} />
                       ))}
                     </div>
                   ))}

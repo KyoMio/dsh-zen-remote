@@ -26,7 +26,10 @@ export interface PluginBridgeStatusView {
     stateKey: PluginBridgeStateKey;
     serverVersion: string | undefined;
 }
-export type PluginBridgeStateKey = 'settings.bridge.stateBridged' | 'settings.bridge.stateNotOnServer' | 'settings.bridge.stateVersionMismatch' | 'settings.bridge.stateDeclarationMismatch' | 'settings.bridge.stateConsentOff' | 'settings.bridge.stateOffline' | 'settings.bridge.stateServerTooOld';
+export type PluginBridgeStateKey = 'settings.bridge.stateBridged' | 'settings.bridge.stateNotOnServer' | 'settings.bridge.stateVersionMismatch' | 'settings.bridge.stateDeclarationMismatch' | 'settings.bridge.stateUnlistedVersion' | 'settings.bridge.stateConsentOff' | 'settings.bridge.stateOffline' | 'settings.bridge.stateServerTooOld';
+export type PluginBridgeHintKey = 'settings.bridge.hintNotOnServer' | 'settings.bridge.hintVersionMismatch' | 'settings.bridge.hintDeclarationMismatch' | 'settings.bridge.hintUnlistedVersion' | 'settings.bridge.hintConsentOff' | 'settings.bridge.hintOffline' | 'settings.bridge.hintServerTooOld';
+/** Return the actionable recovery guidance key for an unbridged plugin bridge state. */
+export declare function pluginBridgeHintKey(stateKey: PluginBridgeStateKey): PluginBridgeHintKey | undefined;
 /** Tolerant read of one `pluginBridge` wire array into the render rows,
  * input order kept (the route already sorts by plugin name). A malformed
  * entry is skipped, never thrown into the settings page. */
