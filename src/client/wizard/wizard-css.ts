@@ -1205,6 +1205,14 @@ body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
   height: 100%;
   overflow-y: auto;
 }
+[data-zen-remote="wizard-modal"] .zr-wizard-peerSplit[data-focused="false"]:has([data-zen-remote="official-gateway-block"]) {
+  block-size: auto;
+  min-block-size: 232px;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-peerSplit[data-focused="false"]:has([data-zen-remote="official-gateway-block"]) .zr-wizard-peerFull {
+  height: auto;
+  overflow-y: visible;
+}
 [data-zen-remote="wizard-modal"] .zr-wizard-peerSplit[data-self-hosted="true"] {
   --zr-peer-divider: 12%;
   grid-template-columns: minmax(48px, 12fr) minmax(0, 88fr);

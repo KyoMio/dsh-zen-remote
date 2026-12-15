@@ -312,6 +312,7 @@ test('active split pane uses fixed desktop height and inline self-hosted join us
   const panel = readFileSync(new URL('../src/client/wizard/PeerAdvancedJoin.tsx', import.meta.url), 'utf8')
   const wizard = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')
   assert.match(WIZARD_CSS, /\.zr-wizard-peerSplit\[data-focused="false"\]\s*\{[^}]*block-size:\s*232px;/)
+  assert.match(WIZARD_CSS, /\.zr-wizard-peerSplit\[data-focused="false"\]:has\(\[data-zen-remote="official-gateway-block"\]\)\s*\{[^}]*block-size:\s*auto;\s*min-block-size:\s*232px;/)
   assert.match(WIZARD_CSS, /\.zr-wizard-peerFull\[data-active="true"\]\s*\{[^}]*position:\s*relative;/)
   assert.doesNotMatch(panel, /showModal\(|<dialog/)
   assert.match(panel, /<input[\s\S]*id="zr-wizard-peer-invite"/)
