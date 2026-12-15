@@ -12,7 +12,7 @@
  * File layout, and why it matters:
  * - The top half is PURE planning math (no DOM, no React). It may import
  *   ONLY the pure constants module of this directory (share-constants.ts):
- *   scripts/check-share-image.mjs imports this file through Node type
+ *   test/share-image.test.mjs imports this file through Node type
  *   stripping, which EXECUTES every value import — JSX or DOM code would
  *   break the check, and any other module would widen the client bundle.
  * - The DOM half below only MEASURES and EXECUTES the pure plan's decisions:

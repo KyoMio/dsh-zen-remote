@@ -23,7 +23,7 @@
  * regress past linear time.
  *
  * Hard rule for this file: no imports, no JSX, no DOM, no module side effects.
- * scripts/check-share-image.mjs loads it through Node type stripping, which
+ * test/share-image.test.mjs loads it through Node type stripping, which
  * EXECUTES every value import, and the client bundler inlines it next to
  * share-card without new externals.
  */

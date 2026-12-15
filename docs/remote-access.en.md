@@ -603,7 +603,7 @@ In addition, the plugin includes **opt-out anonymous diagnostics & usage telemet
 | `cordis.patch.yml` / `.example` | Bundle patch layer / static-mount example |
 | `test/gateway.test.cjs` | Smoke tests: gateway boot, `/pwa` asset serving, HTML injection |
 | `test/auth.test.cjs` | Pairing flow, tokens, lockout, v1-state archival, survives restart |
-| `test/push.test.cjs` | Push subscribe/send, VAPID encryption, expired-subscription cleanup |
+| `test/gateway.test.cjs` | Push subscribe/send, VAPID encryption, expired-subscription cleanup (the WebPush case) |
 | `test/util.cjs` | Shared test harness (boot/request/pair helpers) — not a test file itself |
 
 See [`AGENTS.md`](../AGENTS.md) for development conventions.

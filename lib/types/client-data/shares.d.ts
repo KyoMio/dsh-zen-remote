@@ -2,7 +2,7 @@
  * Session-sharing data for the browser half (T33b + T33b-fix): the
  * shared-session table behind the three entry points (session "…" menu
  * item, title-row remote icon, settings-page shared list).
- * Browser-import-free so scripts/check-shares.mjs drives it directly with a
+ * Browser-import-free so test/shares-store.test.mjs drives it directly with a
  * fake fetch:
  *
  * - `parseSharesBody(body, now)` maps the `GET /_dsh/zen-remote/admin/shares`

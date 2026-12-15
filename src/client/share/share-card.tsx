@@ -23,7 +23,7 @@ import { BASE_CARD_WIDTH, USER_BUBBLE_MAX_RATIO, USER_BUBBLE_PAD_X } from './sha
  * Local mirror of the GET /_dsh/mobile-nav/share-export response contract
  * (src/share-export.ts). NOT imported from there: that module transitively
  * requires node-only code, and the client bundle may only require the four
- * host-seeded externals (scripts/check-client-externals.mjs). The JSON shape
+ * host-seeded externals (test/repo-hygiene.test.mjs). The JSON shape
  * is the contract; the two definitions drift together only through the
  * integration test on the host side. */
 

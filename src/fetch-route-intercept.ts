@@ -69,7 +69,7 @@ export const FILE_MEDIA_PATH = '/api/file'
 
 /** The byte cap one forwarded file may answer with — defined once in
  * src/upload-limits.ts (the one home of every MiB-scale ceiling, per the
- * upload unification and scripts/check-upload-limits.mjs), re-exported
+ * upload unification and test/repo-hygiene.test.mjs), re-exported
  * here for the consumers the route narrative belongs to. */
 export { MAX_FILE_MEDIA_BYTES }
 

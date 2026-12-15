@@ -1,6 +1,6 @@
 /* dsh-zen-remote · share-export route (src/share-export.ts)
  *
- * Integration style borrowed from scripts/check-upload-endpoint.mjs: the REAL
+ * Integration style borrowed from test/upload-endpoint.test.mjs: the REAL
  * handler runs over a real node:http socket, with a fake sessionQuery service
  * standing in for the host. The fold helpers (isAppendSurfaceEvent /
  * deriveEventMessage) are the real ones from @deepseek-ai/dsh-session/surface
@@ -27,12 +27,12 @@ const { createServer } = require('node:http')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 
-// The handler is driven from the .ts source (check-upload-endpoint style:
+// The handler is driven from the .ts source (upload-endpoint test style:
 // Node >= 23.6 type stripping, no build needed). apply() is a different
 // story: src/index.ts imports './share-export.js' — the extension Node ESM
 // needs at runtime — which strip-only cannot map back to a .ts file, so the
 // wiring test imports the BUILT lib/index.js (the same committed artifact
-// check-client-externals.mjs reads).
+// test/repo-hygiene.test.mjs reads).
 const SHARE_URL = pathToFileURL(path.join(__dirname, '..', 'src', 'share-export.ts')).href
 
 const T = 1757500000000

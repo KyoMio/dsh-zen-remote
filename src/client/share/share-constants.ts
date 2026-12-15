@@ -4,7 +4,7 @@
  * template's own constraints, so a diverging copy would mis-bucket wide
  * content). Formerly duplicated as literals in share-card.tsx and re-derived
  * in rasterize.ts with a regex lock in the check script; both sides now
- * import this single module, and scripts/check-share-image.mjs asserts its
+ * import this single module, and test/share-image.test.mjs asserts its
  * values directly.
  *
  * Hard rule for this file: a pure leaf — no imports, no JSX, no DOM, no

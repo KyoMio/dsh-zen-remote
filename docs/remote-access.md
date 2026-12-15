@@ -640,7 +640,7 @@ npm test   # 起 mock 上游，跑 gateway/auth/push 三组测试：反代与注
 | `cordis.patch.yml` / `.example` | 插件 bundle 挂载层 / 静态挂载示例 |
 | `test/gateway.test.cjs` | 网关启停、`/pwa` 资源、HTML 注入的冒烟测试 |
 | `test/auth.test.cjs` | 配对流程、令牌、错码锁定、v1 状态归档、重启后设备存活 |
-| `test/push.test.cjs` | 推送订阅与发送、VAPID 加密、失效订阅自动清理 |
+| `test/gateway.test.cjs` | 推送订阅与发送、VAPID 加密、失效订阅自动清理（WebPush 用例） |
 | `test/util.cjs` | 测试共用的启动/请求/配对辅助函数（本身不是测试用例） |
 
 ---
