@@ -155,3 +155,320 @@ test('offline.html renders all 3 attributed states cleanly in ZH and EN with zer
     assert.ok(pHtml.length > 10)
   }
 })
+
+function buildOfflineDomHarness() {
+  const mkNode = () => ({
+    textContent: '',
+    innerHTML: '',
+    hidden: false,
+    disabled: false,
+    onclick: null
+  })
+  const elements = {
+    h1: mkNode(),
+    p: mkNode(),
+    button: mkNode(),
+    '[data-shadow-card]': mkNode(),
+    '[data-shadow-device]': mkNode(),
+    '[data-shadow-seen]': mkNode(),
+    '[data-shadow-check-wrap]': mkNode(),
+    '[data-shadow-check-title]': mkNode(),
+    '[data-shadow-tip="0"]': mkNode(),
+    '[data-shadow-tip="1"]': mkNode(),
+    '[data-shadow-poll]': mkNode()
+  }
+  const listeners = new Map()
+  const doc = {
+    hidden: false,
+    title: '',
+    documentElement: { lang: '' },
+    querySelector(sel) {
+      return elements[sel] || null
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, [])
+      listeners.get(type).push(fn)
+    },
+    dispatch(type) {
+      for (const fn of listeners.get(type) || []) fn({ type })
+    }
+  }
+  return { elements, doc }
+}
+
+function runOfflineScript(opts = {}) {
+  const { elements, doc } = buildOfflineDomHarness()
+  if (typeof opts.hidden === 'boolean') doc.hidden = opts.hidden
+  let reloads = 0
+  let nextTimerId = 1
+  const timers = new Map()
+  const clearedIds = []
+  const fetchCalls = []
+  const win = {
+    ...(opts.reason !== undefined ? { __DSH_OFFLINE_REASON__: opts.reason } : {}),
+    ...(opts.meta !== undefined ? { __DSH_OFFLINE_META__: opts.meta } : {})
+  }
+  const ctx = vm.createContext({
+    navigator: { language: opts.lang || 'en-US' },
+    location: { search: opts.search || '', reload: () => { reloads += 1 } },
+    window: win,
+    document: doc,
+    URLSearchParams,
+    URL,
+    Date: opts.Date || Date,
+    fetch: opts.fetch,
+    setTimeout: (fn, delay) => {
+      const id = nextTimerId++
+      timers.set(id, { id, fn, delay })
+      return id
+    },
+    clearTimeout: (id) => {
+      clearedIds.push(id)
+      timers.delete(id)
+    }
+  })
+  const scripts = [...(opts.html || OFFLINE_HTML).matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1])
+  assert.ok(scripts.length >= 1)
+  for (const code of scripts) vm.runInContext(code, ctx)
+  return {
+    elements,
+    doc,
+    win,
+    fetchCalls,
+    clearedIds,
+    get reloads() { return reloads },
+    get pendingTimers() { return [...timers.values()] },
+    runNextTimer: async () => {
+      const next = [...timers.values()][0]
+      if (!next) return null
+      timers.delete(next.id)
+      next.fn()
+      await new Promise((r) => setImmediate(r))
+      return next
+    }
+  }
+}
+
+test('sw injects validated __DSH_OFFLINE_META__ alongside __DSH_OFFLINE_REASON__ and escapes XSS payloads', async () => {
+  const xssName = '</script><img src=x>&\u2028\u2029$&$'
+  const lastSeenAt = '2026-12-15T14:00:00.000Z'
+  const checkedAt = '2026-12-15T14:05:00.000Z'
+  const statusUrl = 'https://status.example.test/status?routeId=shadow-1'
+
+  const sw = loadSwWithMeta(async (req) => {
+    if (typeof req === 'string' && req.includes('/status')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        data: {
+          state: 'desktop_offline',
+          deviceName: `  ${xssName}  `,
+          lastSeenAt,
+          checkedAt
+        }
+      }), { status: 200 })
+    }
+    return new Response('bad gateway', { status: 503 })
+  }, { statusUrl, lang: 'zh' })
+  await initWithMeta(sw)
+
+  let p
+  sw.listeners.fetch({
+    request: { method: 'GET', url: ORIGIN + '/', mode: 'navigate' },
+    respondWith: (x) => { p = Promise.resolve(x) }
+  })
+  const html = await (await p).text()
+  assert.match(html, /window\.__DSH_OFFLINE_REASON__="desktop_offline"/)
+  assert.ok(!html.includes('</script><img src=x>'), 'raw HTML must escape </script> inside injected metadata')
+  assert.ok(html.includes('\\u003c/script\\u003e\\u003cimg src=x\\u003e\\u0026'))
+
+  // Execute the injected metadata script + offline.html script together.
+  const sim = runOfflineScript({
+    html,
+    lang: 'zh-CN',
+    Date: class extends Date { static now() { return Date.parse(checkedAt) } },
+    fetch: async () => new Response(JSON.stringify({ ok: true, data: { state: 'desktop_offline' } }), { status: 200 })
+  })
+  assert.equal(sim.win.__DSH_OFFLINE_REASON__, 'desktop_offline')
+  assert.deepEqual(JSON.parse(JSON.stringify(sim.win.__DSH_OFFLINE_META__)), {
+    reason: 'desktop_offline',
+    state: 'desktop_offline',
+    deviceName: xssName,
+    lastSeenAt,
+    checkedAt,
+    statusUrl
+  })
+  assert.equal(sim.elements['[data-shadow-device]'].textContent, xssName)
+  assert.equal(sim.elements['[data-shadow-device]'].innerHTML, '')
+  assert.equal(sim.elements['[data-shadow-seen]'].textContent, '上次在线：5 分钟前')
+
+  // Reject invalid statusUrl, trim deviceName to 64 chars, and drop non-ISO timestamps.
+  const longName = 'A'.repeat(80)
+  const swSanitize = loadSwWithMeta(async (req) => {
+    if (typeof req === 'string' && req.includes('/status')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        data: {
+          state: 'desktop_offline',
+          deviceName: ` ${longName} `,
+          lastSeenAt: 'not-an-iso-timestamp',
+          checkedAt: 'yesterday'
+        }
+      }), { status: 200 })
+    }
+    throw new Error('network down')
+  }, { statusUrl: 'https://status.example.test/status?routeId=len', lang: 'en' })
+  await initWithMeta(swSanitize)
+  let p2
+  swSanitize.listeners.fetch({
+    request: { method: 'GET', url: ORIGIN + '/', mode: 'navigate' },
+    respondWith: (x) => { p2 = Promise.resolve(x) }
+  })
+  const html2 = await (await p2).text()
+  const sim2 = runOfflineScript({ html: html2, lang: 'en-US' })
+  assert.equal(sim2.win.__DSH_OFFLINE_META__.deviceName, 'A'.repeat(64))
+  assert.equal(sim2.win.__DSH_OFFLINE_META__.lastSeenAt, null)
+  assert.equal(sim2.win.__DSH_OFFLINE_META__.checkedAt, null)
+
+  // Reject unsafe non-http(s) statusUrl in dsh-hosted-meta.
+  const fetchedUrls = []
+  const swUnsafe = loadSwWithMeta(async (req) => {
+    fetchedUrls.push(typeof req === 'string' ? req : req.url)
+    throw new Error('network down')
+  }, { statusUrl: 'javascript:alert(1)' })
+  await initWithMeta(swUnsafe)
+  let p3
+  swUnsafe.listeners.fetch({
+    request: { method: 'GET', url: ORIGIN + '/', mode: 'navigate' },
+    respondWith: (x) => { p3 = Promise.resolve(x) }
+  })
+  const html3 = await (await p3).text()
+  assert.deepEqual(fetchedUrls, [ORIGIN + '/'])
+  assert.equal(html3, OFFLINE_HTML)
+})
+
+test('offline.html renders Device Shadow card, relative lastSeenAt, and wake checklist in ZH and EN', () => {
+  const nowMs = Date.parse('2026-12-15T14:30:00.000Z')
+  const FixedDate = class extends Date {
+    static now() { return nowMs }
+  }
+
+  for (const [lang, lastSeenAt, expectedSeen, expectedTitle, expectedCheckTitle] of [
+    ['zh-CN', '2026-12-15T14:29:40.000Z', '上次在线：刚刚', '电脑端未在线', '唤醒检查'],
+    ['zh-CN', '2026-12-15T14:18:00.000Z', '上次在线：12 分钟前', '电脑端未在线', '唤醒检查'],
+    ['zh-CN', '2026-12-15T11:30:00.000Z', '上次在线：3 小时前', '电脑端未在线', '唤醒检查'],
+    ['en-US', '2026-12-15T14:29:40.000Z', 'Last seen just now', 'Desktop Offline', 'Wake checklist'],
+    ['en-US', '2026-12-15T14:18:00.000Z', 'Last seen 12 min ago', 'Desktop Offline', 'Wake checklist'],
+    ['en-US', '2026-12-15T11:30:00.000Z', 'Last seen 3h ago', 'Desktop Offline', 'Wake checklist']
+  ]) {
+    const sim = runOfflineScript({
+      lang,
+      Date: FixedDate,
+      reason: 'desktop_offline',
+      meta: {
+        reason: 'desktop_offline',
+        state: 'desktop_offline',
+        deviceName: 'Kyomio-MacBook',
+        lastSeenAt
+      }
+    })
+    assert.equal(sim.elements.h1.textContent, expectedTitle)
+    assert.equal(sim.elements['[data-shadow-card]'].hidden, false)
+    assert.equal(sim.elements['[data-shadow-device]'].textContent, 'Kyomio-MacBook')
+    assert.equal(sim.elements['[data-shadow-device]'].innerHTML, '')
+    assert.equal(sim.elements['[data-shadow-seen]'].textContent, expectedSeen)
+    assert.equal(sim.elements['[data-shadow-seen]'].hidden, false)
+    assert.equal(sim.elements['[data-shadow-check-wrap]'].hidden, false)
+    assert.equal(sim.elements['[data-shadow-check-title]'].textContent, expectedCheckTitle)
+    assert.ok(sim.elements['[data-shadow-tip="0"]'].textContent.length > 8)
+    assert.ok(sim.elements['[data-shadow-tip="1"]'].textContent.length > 8)
+  }
+
+  // Without desktop_offline or device metadata, Device Shadow stays hidden.
+  const plain = runOfflineScript({ lang: 'en-US', reason: 'edge_outage' })
+  assert.equal(plain.elements['[data-shadow-card]'].hidden, true)
+  assert.equal(plain.elements['[data-shadow-check-wrap]'].hidden, true)
+})
+
+test('offline.html polls statusUrl with backoff, pauses when hidden, handles dynamic flips, and reloads on ready or Retry', async () => {
+  const statusUrl = 'https://status.example.test/status?routeId=poll-1'
+  const pollLog = []
+  let nextPayload = { ok: true, data: { state: 'desktop_offline', deviceName: 'Office-Mac', lastSeenAt: '2026-12-15T14:25:00.000Z', checkedAt: '2026-12-15T14:30:00.000Z' } }
+
+  const sim = runOfflineScript({
+    lang: 'en-US',
+    reason: 'desktop_offline',
+    meta: {
+      reason: 'desktop_offline',
+      state: 'desktop_offline',
+      deviceName: 'Initial-Mac',
+      lastSeenAt: '2026-12-15T14:20:00.000Z',
+      checkedAt: '2026-12-15T14:29:00.000Z',
+      statusUrl
+    },
+    fetch: async (url, init) => {
+      pollLog.push({ url, init })
+      return new Response(JSON.stringify(nextPayload), { status: 200 })
+    }
+  })
+
+  // Initial load schedules ~5s poll without reloading.
+  assert.equal(sim.reloads, 0)
+  assert.equal(sim.pendingTimers.length, 1)
+  assert.ok(sim.pendingTimers[0].delay >= 4000 && sim.pendingTimers[0].delay <= 6000)
+
+  // Poll 1: still desktop_offline -> updates device shadow, stays on page, backs off to ~10s.
+  await sim.runNextTimer()
+  assert.equal(pollLog.length, 1)
+  assert.equal(pollLog[0].url, statusUrl)
+  assert.deepEqual(JSON.parse(JSON.stringify(pollLog[0].init)), { mode: 'cors', cache: 'no-store' })
+  assert.equal(sim.reloads, 0)
+  assert.equal(sim.elements['[data-shadow-device]'].textContent, 'Office-Mac')
+  assert.ok(sim.pendingTimers[0].delay >= 8000 && sim.pendingTimers[0].delay <= 12000)
+
+  // Poll 2: flips dynamically from desktop_offline to entitlement_paused via textContent, backs off to ~20s.
+  nextPayload = { ok: true, data: { state: 'entitlement_paused', checkedAt: '2026-12-15T14:30:10.000Z' } }
+  await sim.runNextTimer()
+  assert.equal(sim.reloads, 0)
+  assert.equal(sim.elements.h1.textContent, 'Hosted Access Paused')
+  assert.ok(sim.elements.p.textContent.includes('Hosted access') || sim.elements.p.textContent.includes('hosted access'))
+  assert.equal(sim.elements['[data-shadow-card]'].hidden, true)
+  assert.equal(sim.elements['[data-shadow-check-wrap]'].hidden, true)
+  assert.ok(sim.pendingTimers[0].delay >= 16000 && sim.pendingTimers[0].delay <= 24000)
+
+  // Poll 3: still paused -> backs off to ~30s cap.
+  await sim.runNextTimer()
+  assert.ok(sim.pendingTimers[0].delay >= 24000 && sim.pendingTimers[0].delay <= 36000)
+
+  // Poll 4: remains capped at ~30s.
+  await sim.runNextTimer()
+  assert.ok(sim.pendingTimers[0].delay >= 24000 && sim.pendingTimers[0].delay <= 36000)
+
+  // Hiding the document clears the pending timer and skips polling until visible again.
+  sim.doc.hidden = true
+  sim.doc.dispatch('visibilitychange')
+  assert.equal(sim.pendingTimers.length, 0)
+  assert.ok(sim.clearedIds.length >= 1)
+
+  // Returning to foreground immediately polls; state === 'ready' triggers location.reload().
+  nextPayload = { ok: true, data: { state: 'ready', checkedAt: '2026-12-15T14:31:00.000Z' } }
+  sim.doc.hidden = false
+  sim.doc.dispatch('visibilitychange')
+  await new Promise((r) => setImmediate(r))
+  assert.equal(pollLog.length, 5)
+  assert.equal(sim.reloads, 1)
+  assert.equal(sim.elements.button.disabled, true)
+  assert.equal(sim.pendingTimers.length, 0)
+
+  // Explicit Retry click reloads even while desktop_offline.
+  const manual = runOfflineScript({
+    lang: 'zh-CN',
+    reason: 'desktop_offline',
+    meta: { reason: 'desktop_offline', state: 'desktop_offline', statusUrl },
+    fetch: async () => new Response(JSON.stringify({ state: 'desktop_offline' }), { status: 200 })
+  })
+  assert.equal(manual.reloads, 0)
+  manual.elements.button.onclick()
+  assert.equal(manual.reloads, 1)
+  assert.equal(manual.elements.button.disabled, true)
+  assert.equal(manual.pendingTimers.length, 0)
+})

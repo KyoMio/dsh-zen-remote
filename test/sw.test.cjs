@@ -846,3 +846,35 @@ test('sw: revalidateAppShell sends x-dsh-sw-revalidate header and does not fire 
   assert.strictEqual(await (await sw.caches.open('dsh-mobile-pwa-nav-v4')).match('/__dsh_app_shell__'), undefined, 'real 401 still purges NAV_CACHE')
   assert.strictEqual(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), true, 'real 401 still broadcasts dsh-pwa-auth-lost')
 })
+
+test('sw: hosted 503 navigation injects __DSH_OFFLINE_META__ while preserving unmodified offline fallback without hosted meta', async () => {
+  const statusUrl = 'https://status.example/hosted-status?routeId=r1'
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === statusUrl) {
+      return new Response(JSON.stringify({
+        ok: true,
+        data: {
+          state: 'desktop_offline',
+          deviceName: 'Studio-Mac',
+          lastSeenAt: '2026-12-15T14:00:00.000Z',
+          checkedAt: '2026-12-15T14:05:00.000Z'
+        }
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    return new Response('unavailable', { status: 503, headers: { 'Content-Type': 'text/plain' } })
+  })
+  let installed
+  sw.listeners.install({ waitUntil: (p) => { installed = p } })
+  await installed
+  let metaDone
+  sw.listeners.message({ data: { type: 'dsh-hosted-meta', statusUrl, lang: 'zh' }, waitUntil: (p) => { metaDone = p } })
+  await metaDone
+
+  const res = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const html = await res.text()
+  assert.match(html, /window\.__DSH_OFFLINE_REASON__="desktop_offline"/)
+  assert.match(html, /window\.__DSH_OFFLINE_META__=\{/)
+  assert.match(html, /"deviceName":"Studio-Mac"/)
+  assert.match(html, /"statusUrl":"https:\/\/status\.example\/hosted-status\?routeId=r1"/)
+})
