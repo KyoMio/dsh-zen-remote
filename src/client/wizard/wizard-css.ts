@@ -2038,6 +2038,13 @@ body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
   flex-direction: column;
   gap: 10px;
 }
+[data-zen-remote="wizard"] .zr-wizard-peerHero .zr-wizard-pairPanel,
+[data-zen-remote="wizard-modal"] .zr-wizard-peerHero .zr-wizard-pairPanel {
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
 [data-zen-remote="wizard-modal"] .zr-wizard-peerHeroHead {
   display: flex;
   flex-direction: column;

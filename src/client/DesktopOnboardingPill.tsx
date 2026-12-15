@@ -503,7 +503,7 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
           </div>
           <p className="zr-onboarding-popoverBody">
             {isMigration
-              ? t('onboarding.popover.migrationBody', { host: state.gatewayHost || 'official' })
+              ? t('onboarding.popover.migrationBody')
               : t('onboarding.popover.setupBody')}
           </p>
           <div className="zr-onboarding-popoverActions">

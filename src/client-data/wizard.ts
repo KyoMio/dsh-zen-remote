@@ -271,7 +271,7 @@ export function deriveWizardLights(input: {
   const publicFail = startProbeFailed || (poll !== undefined && poll.result !== 'pass' && !VERIFY_PENDING_RESULTS.has(poll.result))
   return {
     gateway: input.gatewayReachable ? 'pass' : 'fail',
-    publicUrl: (poll?.result === 'pass' || startProbePassed) ? 'pass' : publicFail ? 'fail' : 'pending',
+    publicUrl: startProbeFailed ? 'fail' : (poll?.result === 'pass' || startProbePassed) ? 'pass' : publicFail ? 'fail' : 'pending',
     pairing: poll?.result === 'pass' ? 'pass' : poll?.result === 'cookie-insecure' ? 'fail' : 'pending',
   }
 }
@@ -669,14 +669,43 @@ export interface ActiveVerifyPairing {
   expiresAt: number
 }
 
-/** Resolve active pairing metadata only when unexpired and matching the current verified URL. */
+/** Normalize http(s) origin-only URLs identically to backend normalizeServerUrl (stripping trailing slashes and default ports). */
+export function normalizeVerifyUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/u, '')
+  if (trimmed === '') return ''
+  try {
+    const parsed = new URL(trimmed)
+    if ((parsed.protocol === 'http:' || parsed.protocol === 'https:')
+      && parsed.pathname === '/'
+      && parsed.search === ''
+      && parsed.hash === ''
+      && parsed.username === ''
+      && parsed.password === '') {
+      return parsed.origin
+    }
+  } catch {
+  }
+  return trimmed
+}
+
+/** Return true when `pairing` carries a non-empty code matching `resolvedUrl` after URL normalization. */
+export function isVerifyPairingForUrl(
+  pairing: ActiveVerifyPairing | null | undefined,
+  resolvedUrl: string,
+): pairing is ActiveVerifyPairing {
+  if (pairing === null || pairing === undefined || pairing.pairingCode === '') return false
+  const pairingUrl = normalizeVerifyUrl(pairing.publicUrl)
+  const targetUrl = normalizeVerifyUrl(resolvedUrl)
+  return pairingUrl !== '' && pairingUrl === targetUrl
+}
+
+/** Resolve active pairing metadata only when unexpired and matching the normalized verified URL. */
 export function resolveActiveVerifyPairing(
   pairing: ActiveVerifyPairing | null | undefined,
   resolvedUrl: string,
   nowMs: number,
 ): ActiveVerifyPairing | null {
-  if (pairing === null || pairing === undefined) return null
-  if (pairing.pairingCode === '' || pairing.publicUrl !== resolvedUrl || pairing.expiresAt <= nowMs) {
+  if (!isVerifyPairingForUrl(pairing, resolvedUrl) || pairing.expiresAt <= nowMs) {
     return null
   }
   return pairing

@@ -299,6 +299,8 @@ async function resolveInvite(ctx: CliExecutionContext): Promise<{ raw: string; p
 export interface PeerJoinHooks {
   onPathPicked?: (path: 'official_oauth' | 'self_hosted_invite') => Promise<void> | void
   officialPairingOrigin?: string | undefined
+  roleAlreadyConfirmed?: boolean | undefined
+  commitPeerRole?: (() => Promise<boolean>) | undefined
 }
 
 export async function checkOfficialTargetBlocked(
@@ -357,7 +359,7 @@ export async function runPeerJoinCommand(
     try {
       role = (await ipc.ping()).role
     } catch {}
-    let roleSwitchConfirmed = role === 'peer'
+    let roleSwitchConfirmed = role === 'peer' || hooks?.roleAlreadyConfirmed === true
     let roleCommitted = role === 'peer'
 
     const ensurePeerRoleConfirmed = async (): Promise<boolean> => {
@@ -381,6 +383,11 @@ export async function runPeerJoinCommand(
 
     const commitPeerRole = async (): Promise<boolean> => {
       if (roleCommitted) return true
+      if (hooks?.commitPeerRole !== undefined) {
+        const committed = await hooks.commitPeerRole()
+        if (committed) roleCommitted = true
+        return committed
+      }
       human.write(`${t('peer.join.switching')}\n`)
       if (!(await switchToPeerRole(ctx))) {
         human.write(`${t('setup.roleSwitchTimeout', { seconds: Math.max(0.05, args.options.wait) })}\n`)

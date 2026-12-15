@@ -31,6 +31,8 @@ import {
   isValidHostname,
   isValidPort,
   luckyStepTexts,
+  isVerifyPairingForUrl,
+  normalizeVerifyUrl,
   resolveActiveVerifyPairing,
   nginxSnippetText,
   pairingSecondsLeft,
@@ -1583,6 +1585,11 @@ function createComponentHarness(t, opts) {
     getTree: () => tree,
     settle,
     renderCycle,
+    runIntervals: () => {
+      for (const entry of [...intervals]) {
+        if (!entry.cleared) entry.fn()
+      }
+    },
     dispose,
   }
 }
@@ -3718,4 +3725,300 @@ test('GatewayWizard exposes non-expert pick cards, collapsed advanced details, a
     { gateway: 'pass', publicUrl: 'fail', pairing: 'pending' },
     'manual Retest failure turns publicUrl fail independently of active QR state',
   )
+})
+
+test('C-P1-3, C-P2-2 & Image 3: normalizeVerifyUrl, deriveWizardLights startProbeFailed precedence, and peerHero flattened pairPanel CSS', async () => {
+  assert.equal(normalizeVerifyUrl('http://192.168.1.2:3088/'), 'http://192.168.1.2:3088')
+  assert.equal(normalizeVerifyUrl('https://EXAMPLE.COM:443/'), 'https://example.com')
+  assert.equal(normalizeVerifyUrl('http://Example.Com:80/'), 'http://example.com')
+  assert.equal(normalizeVerifyUrl('https://example.com:8443/'), 'https://example.com:8443')
+
+  const fixedNow = Date.now()
+  const activeQrTrailing = { publicUrl: 'https://a.example.com/', pairingCode: 'PAIR-123', expiresAt: fixedNow + 60_000 }
+  assert.equal(isVerifyPairingForUrl(activeQrTrailing, 'https://a.example.com'), true)
+  assert.equal(resolveActiveVerifyPairing(activeQrTrailing, 'https://a.example.com', fixedNow), activeQrTrailing)
+
+  assert.deepEqual(
+    deriveWizardLights({
+      gatewayReachable: true,
+      poll: { result: 'pass', deviceId: 'd1', at: 1 },
+      startResult: { ok: false, reason: 'probe-failed', detail: { kind: 'unreachable', message: 'timeout' } },
+    }),
+    { gateway: 'pass', publicUrl: 'fail', pairing: 'pass' },
+    'startProbeFailed turns publicUrl fail even when historical poll result was pass',
+  )
+
+  const heroPairRule = WIZARD_CSS.match(/\.zr-wizard-peerHero \.zr-wizard-pairPanel\s*\{([^}]*)\}/)
+  assert.ok(heroPairRule, 'peerHero flattened pairPanel CSS rule must exist')
+  assert.match(heroPairRule[1], /padding:\s*0;/)
+  assert.match(heroPairRule[1], /border:\s*none;/)
+  assert.match(heroPairRule[1], /border-radius:\s*0;/)
+  assert.match(heroPairRule[1], /background:\s*transparent;/)
+})
+
+test('C-P1-2: GatewayWizard refuses stale hosted.networkId ticket mints across network switch until /admin/status catches up', async (t) => {
+  const { OFFICIAL_PAIRING_ORIGIN } = await import(new URL('../lib/official-pairing-origin.js', import.meta.url).href)
+  assert.ok(OFFICIAL_PAIRING_ORIGIN !== '', 'expected non-empty official pairing origin in default test env')
+  const officialOrigin = new URL(OFFICIAL_PAIRING_ORIGIN).origin
+
+  let peerViewNet = 'net-A'
+  let adminHostedNet = 'net-A'
+  let responseNetOverride = null
+  const hostedTicketPosts = []
+
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url, init) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          nodeId: 'aa11bb22',
+          gatewayState: 'authorized',
+          networkId: peerViewNet,
+          gatewayOrigin: officialOrigin,
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: {
+            devices: [],
+            hosted: {
+              enabled: true,
+              ready: true,
+              networkId: adminHostedNet,
+              routeId: adminHostedNet === 'net-A' ? 'route-A' : 'route-B',
+              fqdn: adminHostedNet === 'net-A' ? 'd-aa11bb22.pwa.example.com' : 'd-cc33dd44.pwa.example.com',
+            },
+          },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/hosted-ticket')) {
+        const body = JSON.parse(String(init?.body ?? '{}'))
+        hostedTicketPosts.push(body)
+        const net = responseNetOverride ?? adminHostedNet
+        const route = net === 'net-A' ? 'route-A' : 'route-B'
+        const fqdn = net === 'net-A' ? 'd-aa11bb22.pwa.example.com' : 'd-cc33dd44.pwa.example.com'
+        return new Response(JSON.stringify({
+          ok: true,
+          ticket: `tk-${net}`,
+          loginUrl: `https://${fqdn}/lan-gate/hosted/redeem?ticket=tk-${net}`,
+          expiresAt: Date.now() + 300_000,
+          networkId: net,
+          routeId: route,
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/remote-status')) {
+        return new Response(JSON.stringify({ ok: true, config: { values: { role: 'peer' } } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (field) => (field === 'role' ? 'peer' : undefined),
+      },
+      snapshot: () => ({ status: 'ready', value: { role: 'peer' }, base: {}, user: { role: 'peer' }, revision: 1, writable: true }),
+      roleSnapshot: { role: { effective: 'peer', fromEnv: false }, host: { effective: '127.0.0.1' }, port: { effective: 3088 }, deviceToken: { configured: false } },
+      saveRowFields: async () => true,
+      reconcileClientConfig: () => {},
+    }),
+  })
+
+  const findOAuthNode = () => h.collectNodes(
+    h.getTree(),
+    (n) => typeof n.type === 'function' && n.props?.onMintHostedTicket !== undefined && n.props?.onNetworkContextChange !== undefined,
+  )[0]
+
+  await h.settle()
+  const rejoinBtn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'wizard.peer.rejoin')[0]
+  assert.ok(rejoinBtn, 'expected rejoin button on Peer Overview')
+  rejoinBtn.props.onClick()
+  await h.settle()
+
+  let oauthNode = findOAuthNode()
+  assert.ok(oauthNode, 'expected PeerOAuthPairing element in modal')
+  assert.equal(oauthNode.props.hostedStatusNetworkId, 'net-A')
+
+  // Simulate PeerOAuthPairing switching/selecting net-B while /admin/status still reports hosted.networkId=net-A
+  peerViewNet = 'net-B'
+  oauthNode.props.onNetworkContextChange('net-B')
+  await h.settle()
+  oauthNode = findOAuthNode()
+  assert.equal(oauthNode.props.hostedStatusNetworkId, 'net-A', 'hostedStatusNetworkId stays authoritatively bound to hosted.networkId')
+
+  oauthNode.props.onMintHostedTicket()
+  await h.settle()
+  assert.deepEqual(hostedTicketPosts, [], 'mintInlineHostedTicket refuses to POST /admin/hosted-ticket while hostedStatus.networkId !== net-B')
+
+  // First test mismatched response rejection even once /admin/status flips to net-B
+  adminHostedNet = 'net-B'
+  h.runIntervals()
+  await h.settle()
+  oauthNode = findOAuthNode()
+  assert.equal(oauthNode.props.hostedStatusNetworkId, 'net-B')
+
+  responseNetOverride = 'net-A'
+  oauthNode.props.onMintHostedTicket()
+  await h.settle()
+  assert.deepEqual(hostedTicketPosts, [{ networkId: 'net-B', routeId: 'route-B' }])
+  oauthNode = findOAuthNode()
+  assert.equal(oauthNode.props.hostedTicket, null, 'requestHostedTicket discards ticket whose response networkId mismatches expected scope')
+
+  // Now server returns matching networkId=net-B
+  responseNetOverride = null
+  oauthNode.props.onMintHostedTicket()
+  await h.settle()
+  oauthNode = findOAuthNode()
+  assert.equal(oauthNode.props.hostedTicket?.networkId, 'net-B')
+  assert.equal(oauthNode.props.hostedTicket?.routeId, 'route-B')
+})
+
+test('C-P2-1: GatewayWizard runs bounded post-expiry verification poll after QR hides on late pass or bounded retry cap', async (t) => {
+  const hostConfig = {
+    subscribe: () => () => {},
+    getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+    savedRoleIsClient: () => false,
+    savedRoleIsPeer: () => false,
+    rowRoleKnown: () => true,
+    rowValue: (field) => {
+      if (field === 'role') return 'host'
+      if (field === 'ingressMode') return 'caddy'
+      if (field === 'ingressDomain') return 'dsh.example.com'
+      if (field === 'ingressHttpsPort') return '443'
+      if (field === 'ingressCfToken') return 'tok'
+      if (field === 'ingressPublicUrl') return 'https://dsh.example.com'
+      return undefined
+    },
+  }
+  const renderHostWizard = (mod) => mod.GatewayWizard({
+    t: (k) => k,
+    config: hostConfig,
+    snapshot: () => ({
+      status: 'ready',
+      value: { role: 'host', ingressMode: 'caddy', ingressDomain: 'dsh.example.com', ingressHttpsPort: 443, ingressCfToken: 'tok' },
+      base: {},
+      user: { role: 'host', ingressMode: 'caddy', ingressDomain: 'dsh.example.com', ingressHttpsPort: 443, ingressCfToken: 'tok' },
+      revision: 1,
+      writable: true,
+    }),
+    roleSnapshot: { role: { effective: 'host', fromEnv: false }, host: { effective: '127.0.0.1' }, port: { effective: 3088 }, deviceToken: { configured: false } },
+    saveRowFields: async () => true,
+    reconcileClientConfig: () => {},
+  })
+
+  const wizardStatusOk = {
+    ok: true,
+    mode: 'caddy',
+    domain: 'dsh.example.com',
+    httpsPort: 443,
+    publicUrl: 'https://dsh.example.com',
+    gatewayActualPort: 3088,
+  }
+
+  // Subcase A: late terminal pass arrives on the post-expiry check after visible QR has hidden.
+  let subAExpiresAt = 0
+  let subAPollResult = { result: 'pending' }
+  const hA = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url, init) => {
+      const target = String(url)
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify(wizardStatusOk), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({ ok: true, gatewayReachable: true, viaGateway: false, gateway: { devices: [] } }), { status: 200 })
+      }
+      if (target.endsWith('/admin/wizard/verify')) {
+        if ((init?.method ?? 'GET') === 'POST') {
+          subAExpiresAt = Date.now() + 260
+          return new Response(JSON.stringify({
+            ok: true,
+            pairingCode: 'PAIR-EXP',
+            desktopPairingCode: 'DESK-1',
+            publicUrl: 'https://dsh.example.com/',
+            expiresAt: subAExpiresAt,
+          }), { status: 200 })
+        }
+        return new Response(JSON.stringify(subAPollResult), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+    },
+    render: renderHostWizard,
+  })
+  await hA.settle()
+  hA.collectNodes(hA.getTree(), (n) => n.type === 'button' && hA.textOf(n) === 'wizard.overview.pairPhone')[0].props.onClick()
+  await hA.settle()
+  hA.collectNodes(hA.getTree(), (n) => n.type === 'button' && hA.textOf(n) === 'wizard.startVerify')[0].props.onClick()
+  await hA.settle()
+  assert.ok(hA.textOf(hA.getTree()).includes('PAIR-EXP'), 'trailing-slash verify response displays active QR code before expiry')
+
+  subAPollResult = { result: 'pass', deviceId: 'dev-late', at: Date.now() }
+  const waitMsA = Math.max(20, subAExpiresAt + 140 - Date.now())
+  await new Promise((r) => setTimeout(r, waitMsA))
+  hA.runIntervals()
+  await hA.settle()
+  assert.equal(hA.textOf(hA.getTree()).includes('PAIR-EXP'), false, 'expired QR code is hidden past expiresAt')
+  assert.ok(hA.textOf(hA.getTree()).includes('wizard.verifyPass'), 'post-expiry poll receives terminal pass after QR hides')
+
+  // Subcase B: forever-pending verify stops cleanly with code-expired after 2 bounded post-expiry attempts.
+  let subBExpiresAt = 0
+  let getCount = 0
+  const hB = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url, init) => {
+      const target = String(url)
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify(wizardStatusOk), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({ ok: true, gatewayReachable: true, viaGateway: false, gateway: { devices: [] } }), { status: 200 })
+      }
+      if (target.endsWith('/admin/wizard/verify')) {
+        if ((init?.method ?? 'GET') === 'POST') {
+          subBExpiresAt = Date.now() + 260
+          return new Response(JSON.stringify({
+            ok: true,
+            pairingCode: 'PAIR-EXP',
+            desktopPairingCode: 'DESK-1',
+            publicUrl: 'https://dsh.example.com/',
+            expiresAt: subBExpiresAt,
+          }), { status: 200 })
+        }
+        getCount += 1
+        return new Response(JSON.stringify({ result: 'pending' }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+    },
+    render: renderHostWizard,
+  })
+  await hB.settle()
+  hB.collectNodes(hB.getTree(), (n) => n.type === 'button' && hB.textOf(n) === 'wizard.overview.pairPhone')[0].props.onClick()
+  await hB.settle()
+  hB.collectNodes(hB.getTree(), (n) => n.type === 'button' && hB.textOf(n) === 'wizard.startVerify')[0].props.onClick()
+  await hB.settle()
+  assert.ok(hB.textOf(hB.getTree()).includes('PAIR-EXP'))
+
+  const waitMsB = Math.max(20, subBExpiresAt + 140 - Date.now())
+  await new Promise((r) => setTimeout(r, waitMsB))
+  await hB.settle()
+  hB.runIntervals()
+  await hB.settle()
+  assert.ok(hB.textOf(hB.getTree()).includes('wizard.verifyExpired'), 'caps post-expiry attempts at 2 and emits code-expired')
+  const countAtExpiry = getCount
+  hB.runIntervals()
+  await hB.settle()
+  assert.equal(getCount, countAtExpiry, 'must stop polling once code-expired is reached')
 })

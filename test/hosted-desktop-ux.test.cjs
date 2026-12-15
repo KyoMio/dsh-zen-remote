@@ -391,3 +391,88 @@ test('iOS PWA handoff: 7-day persistence across restart, single-use disk deletio
     fs.rmSync(tempDir, { recursive: true, force: true })
   }
 })
+
+test('C-P1-2: reload-cert binds hosted.networkId, preapproved-ticket rejects mismatched networkId/routeId, and { clear: true } wipes stale state', async () => {
+  const upstreamPort = await freePort()
+  const hostedSecret = crypto.randomBytes(32).toString('hex')
+  const routeA = 'aaaa1111bbbb2222'
+  const netA = 'net-alpha'
+  const fqdnA = `d-${routeA}.example.test`
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-net-'))
+  const certA = makeCert(tempDir, fqdnA)
+  const upstream = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' })
+    res.end('<html><body>ok</body></html>')
+  })
+  await new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r))
+
+  const gw = startGateway(await freePort(), upstreamPort, {
+    LAN_GATE_HOSTED_SECRET: hostedSecret,
+    LAN_GATE_HOSTED_PORT: '0',
+  })
+  try {
+    await gw.ready
+
+    const reloadRes = await request(gw.port, {
+      method: 'POST',
+      path: '/lan-gate/hosted/reload-cert',
+      body: { keyPem: certA.keyPem, certPem: certA.certPem, routeId: routeA, fqdn: fqdnA, networkId: netA },
+    })
+    assert.equal(reloadRes.status, 200)
+
+    const statusA = JSON.parse((await request(gw.port, { path: '/lan-gate/status' })).body)
+    assert.equal(statusA.hosted.ready, true)
+    assert.equal(statusA.hosted.networkId, netA)
+    assert.equal(statusA.hosted.routeId, routeA)
+
+    const netMismatch = await request(gw.port, {
+      method: 'POST',
+      path: '/lan-gate/hosted/preapproved-ticket',
+      body: { networkId: 'net-beta', routeId: routeA },
+    })
+    assert.equal(netMismatch.status, 409)
+    assert.equal(JSON.parse(netMismatch.body).reason, 'network-mismatch')
+
+    const routeMismatch = await request(gw.port, {
+      method: 'POST',
+      path: '/lan-gate/hosted/preapproved-ticket',
+      body: { networkId: netA, routeId: 'wrong-route' },
+    })
+    assert.equal(routeMismatch.status, 409)
+    assert.equal(JSON.parse(routeMismatch.body).reason, 'route-mismatch')
+
+    const okTicket = await request(gw.port, {
+      method: 'POST',
+      path: '/lan-gate/hosted/preapproved-ticket',
+      body: { networkId: netA, routeId: routeA },
+    })
+    assert.equal(okTicket.status, 200)
+    const okTicketBody = JSON.parse(okTicket.body)
+    assert.equal(okTicketBody.networkId, netA)
+    assert.equal(okTicketBody.routeId, routeA)
+
+    const clearRes = await request(gw.port, {
+      method: 'POST',
+      path: '/lan-gate/hosted/reload-cert',
+      body: { clear: true },
+    })
+    assert.equal(clearRes.status, 200)
+
+    const statusCleared = JSON.parse((await request(gw.port, { path: '/lan-gate/status' })).body)
+    assert.equal(statusCleared.hosted.ready, false)
+    assert.equal(statusCleared.hosted.networkId, null)
+    assert.equal(statusCleared.hosted.routeId, null)
+
+    const afterClear = await request(gw.port, {
+      method: 'POST',
+      path: '/lan-gate/hosted/preapproved-ticket',
+      body: {},
+    })
+    assert.equal(afterClear.status, 409)
+    assert.equal(JSON.parse(afterClear.body).reason, 'hosted-not-ready')
+  } finally {
+    upstream.closeAllConnections?.()
+    await stopAll(upstream, gw.child)
+    fs.rmSync(tempDir, { recursive: true, force: true })
+  }
+})

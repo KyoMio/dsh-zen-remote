@@ -873,12 +873,12 @@ export declare const zh: {
     readonly 'onboarding.pill.setup': "手机远程：未配置";
     readonly 'onboarding.pill.migration': "官方连接：建议切换登录";
     readonly 'onboarding.popover.setupTitle': "开启手机远程访问";
-    readonly 'onboarding.popover.setupBody': "官方远程免费不限时（含固定基础配额），或同 Wi-Fi 扫码直连";
+    readonly 'onboarding.popover.setupBody': "一分钟快速配置，手机扫码直连。";
     readonly 'onboarding.popover.setupAction': "去配置向导";
     readonly 'onboarding.popover.later': "稍后提醒";
     readonly 'onboarding.popover.dismiss': "不再提示";
     readonly 'onboarding.popover.migrationTitle': "建议切换为官方账号登录";
-    readonly 'onboarding.popover.migrationBody': "当前连接保持不断开；切换为官方账号登录可解锁托管手机端 PWA 与边缘节点择优（{host}）";
+    readonly 'onboarding.popover.migrationBody': "当前未登录账号，部分插件功能无法使用，建议尽快切换";
     readonly 'onboarding.popover.migrationAction': "去平滑切换";
     readonly 'onboarding.popover.migrationLater': "稍后再说";
     readonly 'onboarding.popover.closeAria': "关闭提示";

@@ -770,6 +770,49 @@ export const COMPAT_CSS = `  /* ---------- dsh-web-ui family compatibility -----
       padding: 12px 14px;
       border-radius: 12px;
     }
+    [data-shortcut-modal="settings"] [class$="_section"][data-sidebar-settings] [class$="_group"] {
+      padding: 0;
+      border-radius: 0;
+    }
+    [data-shortcut-modal="settings"] [data-sidebar-settings] :is([class$="_hostToggle"], [class*="_hostToggle "]) {
+      box-sizing: border-box;
+      width: 100%;
+      padding-inline: 0;
+    }
+    [data-shortcut-modal="settings"] [data-sidebar-settings] [class$="_count"] {
+      flex: none;
+    }
+    [data-shortcut-modal="settings"] [data-sidebar-settings] :is([class$="_segmented"], [class$="_surfaceSegmented"]) {
+      max-width: 100%;
+      flex-wrap: wrap;
+    }
+    [data-shortcut-modal="settings"] [data-sidebar-settings] :is([class$="_orderRow"], [class*="_orderRow "]) {
+      flex-wrap: wrap;
+    }
+    [data-shortcut-modal="settings"] [data-sidebar-settings] [class$="_orderText"] {
+      flex: 1 1 140px;
+      min-width: 0;
+    }
+    [data-shortcut-modal="settings"] [data-sidebar-settings] :is([class$="_orderTitle"], [class$="_orderDesc"]) {
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    [data-shortcut-modal="settings"] [data-sidebar-settings] :is([class$="_smallButton"], [class*="_smallButton "]) {
+      height: auto;
+      min-height: 28px;
+      padding: 4px 10px;
+    }
+    [data-shortcut-modal="settings"] [data-sidebar-settings] [class$="_sourceControls"] {
+      flex-wrap: wrap;
+      max-width: 100%;
+    }
+    [data-shortcut-modal="settings"] [data-sidebar-settings] [class$="_cssTextArea"],
+    [data-shortcut-modal="settings"] [data-selection-settings] input,
+    [data-shortcut-modal="settings"] [data-selection-settings] textarea {
+      box-sizing: border-box;
+      width: 100%;
+      max-width: 100%;
+    }
     [data-shortcut-modal="settings"] [class$="_section"] [class$="_grid"] {
       grid-template-columns: repeat(auto-fill, minmax(min(148px, 100%), 1fr));
       gap: 10px;
@@ -875,6 +918,20 @@ export const COMPAT_CSS = `  /* ---------- dsh-web-ui family compatibility -----
     }
     html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_pluginEntries"] {
       max-height: min(56dvh, 460px);
+    }
+  }
+  @media (max-width: 480px) {
+    [data-shortcut-modal="settings"] [class$="_section"][data-sidebar-settings] :is([class$="_settingRow"], [class*="_settingRow "]) > div:first-child:not(:only-child) {
+      flex: 0 0 auto;
+      width: 100%;
+    }
+    [data-shortcut-modal="settings"] [class$="_section"][data-sidebar-settings] :is([class$="_settingRow"], [class*="_settingRow "]) > :last-child:not(:only-child) {
+      margin-inline-start: 0;
+    }
+    [data-shortcut-modal="settings"] [class$="_section"][data-sidebar-settings] [class$="_settingControl"] {
+      max-width: 100%;
+      width: 100%;
+      justify-content: flex-start;
     }
   }
   @media (max-width: 380px) {

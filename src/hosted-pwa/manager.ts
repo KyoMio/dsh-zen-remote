@@ -91,6 +91,7 @@ export class HostedPwaManager {
   #lastCertId: string | null = null
   #lastAriId: string | null = null
   #lastEdgeGeneration: number | undefined = undefined
+  #loadedNetworkId: string | null = null
 
   constructor(private readonly opts: HostedPwaManagerOptions) {}
 
@@ -137,6 +138,30 @@ export class HostedPwaManager {
     this.#retryTimer.unref()
   }
 
+  async clearLocalRoute(): Promise<void> {
+    this.#lastAssignment = null
+    this.#loadedNetworkId = null
+    let gwPort = this.opts.getLocalGatewayPort()
+    if (gwPort === null) {
+      try {
+        const raw = JSON.parse(readFileSync(join(this.opts.dshHome, 'lan-gate-runtime.json'), 'utf8')) as { port?: unknown }
+        if (typeof raw.port === 'number' && Number.isInteger(raw.port) && raw.port > 0) gwPort = raw.port
+      } catch { /* ignore */ }
+    }
+    if (gwPort === null) return
+    const doFetch = this.opts.fetchImpl ?? fetch
+    try {
+      await doFetch(`http://127.0.0.1:${gwPort}/lan-gate/hosted/reload-cert`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ clear: true }),
+        signal: AbortSignal.timeout(5_000),
+      })
+    } catch {
+      // Best-effort cleanup while local gateway restarts or stops
+    }
+  }
+
   async syncOnce(): Promise<HostedAssignment | null> {
     if (this.#stopped) return this.#lastAssignment
     const ctx = this.opts.getContext()
@@ -155,6 +180,9 @@ export class HostedPwaManager {
       if (ctx.gatewayOrigin !== active.gatewayOrigin || ctx.networkId !== active.networkId ||
           ctx.relayId !== active.relayId || ctx.generation !== active.generation) {
         this.#resync = true
+        if (ctx.networkId !== active.networkId) {
+          void this.clearLocalRoute()
+        }
       }
       return this.#lastAssignment
     }
@@ -164,6 +192,10 @@ export class HostedPwaManager {
     }
     this.#syncing = ctx
     try {
+      if (this.#loadedNetworkId !== null && this.#loadedNetworkId !== ctx.networkId) {
+        await this.clearLocalRoute()
+      }
+      if (this.#stopped || this.#resync) return this.#lastAssignment
       const assignment = await this.#peerRequest<HostedAssignment>(ctx.gatewayOrigin, ctx.networkId, 'GET', '/api/v1/hosted-pwa/assignment')
       if (this.#stopped || this.#resync) return this.#lastAssignment
       if (!assignment) {
@@ -199,8 +231,13 @@ export class HostedPwaManager {
         const publicUrl = (typeof assignment.publicUrl === 'string' && assignment.publicUrl !== '')
           ? assignment.publicUrl
           : `https://${assignment.fqdn}`
+        const latestCtx = this.opts.getContext()
+        if (this.#stopped || this.#resync || latestCtx.networkId !== ctx.networkId || latestCtx.gatewayOrigin !== ctx.gatewayOrigin) {
+          return this.#lastAssignment
+        }
         await this.#reloadGatewayCert({
           mode: 'gateway-tls',
+          networkId: ctx.networkId,
           routeId: assignment.routeId,
           fqdn: assignment.fqdn,
           publicUrl,
@@ -208,6 +245,7 @@ export class HostedPwaManager {
           stunServers,
           ...(assignment.vapidSubject ? { vapidSubject: assignment.vapidSubject } : {}),
         })
+        this.#loadedNetworkId = ctx.networkId
         await this.#peerRequest(
           ctx.gatewayOrigin,
           ctx.networkId,
@@ -302,15 +340,21 @@ export class HostedPwaManager {
       }
 
       if (certPem !== null) {
+        const latestCtx = this.opts.getContext()
+        if (this.#stopped || this.#resync || latestCtx.networkId !== ctx.networkId || latestCtx.gatewayOrigin !== ctx.gatewayOrigin) {
+          return this.#lastAssignment
+        }
         await this.#reloadGatewayCert({
           keyPem: material.keyPem,
           certPem,
+          networkId: ctx.networkId,
           routeId: assignment.routeId,
           fqdn: assignment.fqdn,
           statusUrl: assignment.statusUrl ?? '',
           stunServers,
           ...(assignment.vapidSubject ? { vapidSubject: assignment.vapidSubject } : {}),
         })
+        this.#loadedNetworkId = ctx.networkId
         await this.#peerRequest(
           ctx.gatewayOrigin,
           ctx.networkId,
@@ -403,6 +447,7 @@ export class HostedPwaManager {
     mode?: HostedPwaTunnelMode
     keyPem?: string
     certPem?: string
+    networkId: string
     routeId: string
     fqdn: string
     publicUrl?: string

@@ -2210,6 +2210,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             const curOrigin = engine.hostedContext?.().gatewayOrigin ?? null
             if (!isOfficialGatewayOrigin(curOrigin, OFFICIAL_PAIRING_ORIGIN)) {
               hostedManager?.stop()
+              void hostedManager?.clearLocalRoute().catch(() => {})
               hostedSplice?.reset()
               return
             }
@@ -2236,6 +2237,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             currentHostedGuidance = null
             hostedManager?.stop()
             selfHostedManager?.stop()
+            void hostedManager?.clearLocalRoute().catch(() => {})
+            void selfHostedManager?.clearLocalRoute().catch(() => {})
             hostedSplice?.reset()
             syncPeerGatewayControl()
           },

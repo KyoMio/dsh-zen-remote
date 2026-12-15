@@ -356,6 +356,12 @@ test('DesktopOnboardingPill renders zero DOM on narrow viewports or configured s
 
     const dialogs = firstRunHarness.collect(firstRunHarness.getTree(), (n) => n.props?.role === 'dialog')
     assert.equal(dialogs.length, 1)
+    const dialogText = firstRunHarness.textOf(dialogs[0])
+    assert.match(dialogText, /Set up in one minute and scan with your phone to connect\./)
+    for (const dict of [zh, en]) {
+      assert.equal(dict['onboarding.popover.setupBody'].includes('{host}'), false)
+      assert.equal(dict['onboarding.popover.migrationBody'].includes('{host}'), false)
+    }
     const buttons = firstRunHarness.collect(dialogs[0], (n) => n.type === 'button')
     const goSetupBtn = buttons.find((b) => firstRunHarness.textOf(b) === en['onboarding.popover.setupAction'])
     const laterBtn = buttons.find((b) => firstRunHarness.textOf(b) === en['onboarding.popover.later'])
@@ -413,6 +419,9 @@ test('DesktopOnboardingPill renders zero DOM on narrow viewports or configured s
 
     pill.props.onClick()
     await migHarness.settle()
+    const migDialogs = migHarness.collect(migHarness.getTree(), (n) => n.props?.role === 'dialog')
+    assert.equal(migDialogs.length, 1)
+    assert.match(migHarness.textOf(migDialogs[0]), /You are not signed in yet, so some plugin features are unavailable\. Switch as soon as possible\./)
     const migAction = migHarness.collect(migHarness.getTree(), (n) => n.type === 'button' && migHarness.textOf(n) === en['onboarding.popover.migrationAction'])[0]
     assert.ok(migAction)
     migAction.props.onClick()

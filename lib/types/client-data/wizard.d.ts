@@ -304,6 +304,10 @@ export interface ActiveVerifyPairing {
     pairingCode: string;
     expiresAt: number;
 }
-/** Resolve active pairing metadata only when unexpired and matching the current verified URL. */
+/** Normalize http(s) origin-only URLs identically to backend normalizeServerUrl (stripping trailing slashes and default ports). */
+export declare function normalizeVerifyUrl(raw: string): string;
+/** Return true when `pairing` carries a non-empty code matching `resolvedUrl` after URL normalization. */
+export declare function isVerifyPairingForUrl(pairing: ActiveVerifyPairing | null | undefined, resolvedUrl: string): pairing is ActiveVerifyPairing;
+/** Resolve active pairing metadata only when unexpired and matching the normalized verified URL. */
 export declare function resolveActiveVerifyPairing(pairing: ActiveVerifyPairing | null | undefined, resolvedUrl: string, nowMs: number): ActiveVerifyPairing | null;
 //# sourceMappingURL=wizard.d.ts.map

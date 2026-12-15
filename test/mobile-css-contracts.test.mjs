@@ -441,10 +441,16 @@ test('KMN-17 dsh-better-sidebar mobile settings & popups polish keeps desktop (>
   assert.doesNotMatch(MOBILE_CSS.slice(desktopIdx), /_rowText|_popupRow|_openWithEditorRow|_patternsChipRemove|_cardSettings|_pluginEntryHead/)
 
   const phoneStart = section.indexOf('@media (max-width: 767px) {')
+  const mobile480Start = section.indexOf('@media (max-width: 480px) {')
   const narrowStart = section.indexOf('@media (max-width: 380px) {')
-  assert.ok(phoneStart > 0 && narrowStart > phoneStart, 'expected 767px block followed by 380px override block')
+  assert.ok(
+    phoneStart > 0 && mobile480Start > phoneStart && narrowStart > mobile480Start,
+    'expected 767px block, 480px block, then 380px override block',
+  )
   const tabletAndPhonePrefix = section.slice(0, phoneStart)
-  const phoneBlock = section.slice(phoneStart, narrowStart)
+  const phoneBlock = section.slice(phoneStart, mobile480Start)
+  const mobile480Block = section.slice(mobile480Start, narrowStart)
+  const portalPopupBlock = section.slice(phoneStart, narrowStart)
   const narrowBlock = section.slice(narrowStart)
 
   // 1. Span rowText inside main settings section (<=1023px).
@@ -570,6 +576,86 @@ test('KMN-17 dsh-better-sidebar mobile settings & popups polish keeps desktop (>
   assert.match(pluginNameBody, /overflow-wrap:\s*anywhere;/)
   const pluginEntriesBody = ruleBody(phoneBlock, `${modalGate} [class$="_pluginEntries"]`, 'KMN-17 pluginEntries')
   assert.match(pluginEntriesBody, /max-height:\s*min\(56dvh,\s*460px\);/)
+
+  // 3b. All 7 better-sidebar dropdown sections (常规 / 标签页 / 开始页 / 划选操作 / 文件预览 / 线索来源 / 外观).
+  const sidebarGroupBody = ruleBody(
+    phoneBlock,
+    '[data-shortcut-modal="settings"] [class$="_section"][data-sidebar-settings] [class$="_group"]',
+    'KMN-17 sidebar double group padding reset',
+  )
+  assert.match(sidebarGroupBody, /padding:\s*0;/)
+  assert.match(sidebarGroupBody, /border-radius:\s*0;/)
+
+  assert.match(
+    ruleBody(phoneBlock, '[data-shortcut-modal="settings"] [data-sidebar-settings] :is([class$="_hostToggle"], [class*="_hostToggle "])', 'KMN-17 hostToggle'),
+    /width:\s*100%;/,
+  )
+  assert.match(
+    ruleBody(phoneBlock, '[data-shortcut-modal="settings"] [data-sidebar-settings] [class$="_count"]', 'KMN-17 count'),
+    /flex:\s*none;/,
+  )
+  const segmentedBody = ruleBody(
+    phoneBlock,
+    '[data-shortcut-modal="settings"] [data-sidebar-settings] :is([class$="_segmented"], [class$="_surfaceSegmented"])',
+    'KMN-17 segmented/surfaceSegmented',
+  )
+  assert.match(segmentedBody, /max-width:\s*100%;/)
+  assert.match(segmentedBody, /flex-wrap:\s*wrap;/)
+  assert.match(
+    ruleBody(phoneBlock, '[data-shortcut-modal="settings"] [data-sidebar-settings] :is([class$="_orderRow"], [class*="_orderRow "])', 'KMN-17 orderRow'),
+    /flex-wrap:\s*wrap;/,
+  )
+  assert.match(
+    ruleBody(phoneBlock, '[data-shortcut-modal="settings"] [data-sidebar-settings] [class$="_orderText"]', 'KMN-17 orderText'),
+    /min-width:\s*0;/,
+  )
+  assert.match(
+    ruleBody(phoneBlock, '[data-shortcut-modal="settings"] [data-sidebar-settings] :is([class$="_orderTitle"], [class$="_orderDesc"])', 'KMN-17 orderTitle/orderDesc'),
+    /overflow-wrap:\s*anywhere;/,
+  )
+  assert.match(
+    ruleBody(phoneBlock, '[data-shortcut-modal="settings"] [data-sidebar-settings] :is([class$="_smallButton"], [class*="_smallButton "])', 'KMN-17 smallButton'),
+    /height:\s*auto;/,
+  )
+  assert.match(
+    ruleBody(phoneBlock, '[data-shortcut-modal="settings"] [data-sidebar-settings] [class$="_sourceControls"]', 'KMN-17 sourceControls'),
+    /flex-wrap:\s*wrap;/,
+  )
+  const appearanceSelectionInputs = ruleBody(
+    phoneBlock,
+    '[data-shortcut-modal="settings"] [data-sidebar-settings] [class$="_cssTextArea"],\n    [data-shortcut-modal="settings"] [data-selection-settings] input,\n    [data-shortcut-modal="settings"] [data-selection-settings] textarea',
+    'KMN-17 cssTextArea and selection-settings inputs',
+  )
+  assert.match(appearanceSelectionInputs, /width:\s*100%;/)
+  assert.match(appearanceSelectionInputs, /max-width:\s*100%;/)
+
+  // 3c. @media (max-width: 480px) column-mode SettingRow flex-basis reset (must not run above 480px).
+  assert.doesNotMatch(phoneBlock, /_settingRow/)
+  assert.match(
+    ruleBody(
+      mobile480Block,
+      '[data-shortcut-modal="settings"] [class$="_section"][data-sidebar-settings] :is([class$="_settingRow"], [class*="_settingRow "]) > div:first-child:not(:only-child)',
+      'KMN-17 480px settingRow label reset',
+    ),
+    /flex:\s*0 0 auto;\s*width:\s*100%;/,
+  )
+  assert.match(
+    ruleBody(
+      mobile480Block,
+      '[data-shortcut-modal="settings"] [class$="_section"][data-sidebar-settings] :is([class$="_settingRow"], [class*="_settingRow "]) > :last-child:not(:only-child)',
+      'KMN-17 480px settingRow control margin reset',
+    ),
+    /margin-inline-start:\s*0;/,
+  )
+  assert.match(
+    ruleBody(
+      mobile480Block,
+      '[data-shortcut-modal="settings"] [class$="_section"][data-sidebar-settings] [class$="_settingControl"]',
+      'KMN-17 480px settingControl',
+    ),
+    /width:\s*100%;/,
+  )
+  assert.ok(portalPopupBlock.length > 0)
 
   // 4. Ultra-narrow <=380px single-column grid override.
   const narrowGridBody = ruleBody(narrowBlock, '[data-shortcut-modal="settings"] [class$="_section"] [class$="_grid"]', 'KMN-17 grid 380px')

@@ -992,6 +992,32 @@ test('B-P1-1: setup --role peer --invite <official> 在拦截或拒绝切 OAuth 
     }))
     assert.equal(declineCode, 1)
     assert.equal(writes.length, 0, 'declining OAuth switch in setup must not persist role=peer')
+
+    // 3. Passing both --oauth and --invite fails validation before persisting role=peer
+    const conflictOut = captureStdout()
+    const conflictCode = await mods.runCli(
+      ['setup', '--role', 'peer', '--oauth', '--invite', officialInvite, '--yes', '--lang', 'en'],
+      runOpts({ home, stdout: conflictOut, interactive: false, pollIntervalMs: 15 }),
+    )
+    assert.equal(conflictCode, 1)
+    assert.equal(writes.length, 0, '--oauth + --invite conflict in setup must not persist role=peer')
+
+    // 4. Interactive setup --role peer (no --invite): choosing self-hosted [1], pasting official invite, and declining OAuth switch must not persist role=peer
+    const interactiveBlockPrompter = fakePrompter({
+      selects: [1],
+      inputs: [officialInvite],
+      confirms: [false],
+    })
+    const interactiveBlockOut = captureStdout()
+    const interactiveBlockCode = await mods.runCli(['setup', '--role', 'peer', '--lang', 'en'], runOpts({
+      home,
+      stdout: interactiveBlockOut,
+      prompter: interactiveBlockPrompter,
+      isTty: true,
+      pollIntervalMs: 15,
+    }))
+    assert.equal(interactiveBlockCode, 1)
+    assert.equal(writes.length, 0, 'interactive self-hosted official invite block in setup must not persist role=peer')
   } finally {
     if (handle !== undefined) await handle.close()
     cleanup(home)

@@ -1898,7 +1898,7 @@ test('R2 P0 #8b: setup --telemetry off works when preview returns 500 and persis
     })
     try {
       const code = await mainMod.runCli(
-        ['setup', '--role', 'peer', '--telemetry', 'off', '--wait', '0.05', '--yes', '--lang', 'en'],
+        ['setup', '--role', 'peer', '--oauth', '--telemetry', 'off', '--wait', '0.05', '--yes', '--lang', 'en'],
         { dshHome: dir, isTty: false, pollIntervalMs: 10, stdout: { write: () => {} }, packageVersion: '3.0.2' },
       )
       assert.equal(code, 1, 'timed-out role switch exits 1')

@@ -34,6 +34,7 @@ export interface GatewayHostedStatus {
     activeConns?: number;
     certLoaded?: boolean;
     ready?: boolean;
+    networkId?: string | null;
     routeId?: string | null;
     fqdn?: string | null;
     publicUrl?: string | null;

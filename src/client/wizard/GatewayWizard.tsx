@@ -94,7 +94,9 @@ import {
   formSeedOf,
   initialStep,
   isValidPort,
+  isVerifyPairingForUrl,
   isWizardConfigured,
+  normalizeVerifyUrl,
   resolveActiveVerifyPairing,
   type ActiveVerifyPairing,
   pairingSecondsLeft,
@@ -391,7 +393,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [desktopPairBusy, setDesktopPairBusy] = useState(false)
   const [desktopCopied, setDesktopCopied] = useState(false)
   const [hostedStatus, setHostedStatus] = useState<GatewayHostedStatus | null>(null)
-  const [hostedStatusNetworkId, setHostedStatusNetworkId] = useState<string | null>(null)
   const [hostedGuidance, setHostedGuidance] = useState<HostedPwaGuidance | null>(null)
   const [hostedTicketModal, setHostedTicketModal] = useState<{ loginUrl: string; qrDataUrl: string | null; expiresAt: number } | null>(null)
   const [inlineHostedTicket, setInlineHostedTicket] = useState<HostedSuccessTicket | null>(null)
@@ -399,7 +400,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const inlineTicketSeqRef = useRef(0)
   const activeOAuthNetworkRef = useRef<string | null>(null)
   const prevPeerNetworkIdRef = useRef<string | undefined>(undefined)
-  const wantPeerNetIdRef = useRef(false)
   const [advancedDetailsOpen, setAdvancedDetailsOpen] = useState(() => OFFICIAL_GATEWAY === '')
   const lanAutoVerifiedRef = useRef(false)
   const verifyOpSeqRef = useRef(0)
@@ -932,17 +932,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     await loadPeerStatus()
   }
 
-  wantPeerNetIdRef.current = effectivePeer || (modalOpen && wizardRole === 'peer') || activeOAuthNetworkRef.current !== null
   const hostTicketRef = useRef(0)
   const loadHostStatus = useCallback(async (): Promise<void> => {
     const mine = ++hostTicketRef.current
     try {
-      const shouldFetchPeerNetId = !viaGateway && !hosted && wantPeerNetIdRef.current
-      const [wizardResponse, adminResponse, bridgeResponse, peerResponse] = await Promise.all([
+      const [wizardResponse, adminResponse, bridgeResponse] = await Promise.all([
         viaGateway ? undefined : fetch(WIZARD_STATUS_ROUTE).catch(() => undefined),
         hosted ? undefined : fetch(ADMIN_STATUS_ROUTE),
         viaGateway ? undefined : fetch(ADMIN_PLUGIN_BRIDGE_ROUTE).catch(() => undefined),
-        shouldFetchPeerNetId ? fetch(CLIENT_PEER_STATUS_ROUTE).catch(() => undefined) : Promise.resolve(undefined),
       ])
       // Hosted HTTP and WebRTC both deny admin routes. After that explicit
       // verdict, poll only the authenticated, read-only peer summary.
@@ -956,13 +953,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         setRemoteStatus({ hosted: true, peerOverview: connected ? summary.peerOverview : undefined })
         return
       }
-      let peerNetId: string | null = null
-      if (peerResponse?.ok === true) {
-        const peerBody = (await peerResponse.json().catch(() => undefined)) as { configured?: unknown; networkId?: unknown } | undefined
-        if (peerBody?.configured === true && typeof peerBody.networkId === 'string' && peerBody.networkId !== '') {
-          peerNetId = peerBody.networkId
-        }
-      }
       if (wizardResponse?.ok) {
         const body = (await wizardResponse.json()) as WizardStatusBody
         if (mine === hostTicketRef.current && body?.ok === true) setWizardStatus(body)
@@ -975,7 +965,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           setGatewayReachable(body.gatewayReachable === true)
           setRemoteStatus(body.viaGateway === true ? body : undefined)
           setHostedStatus(body.gateway?.hosted ?? null)
-          setHostedStatusNetworkId(peerNetId)
           setHostedGuidance(body.hostedGuidance ?? null)
           const derived = deriveSettingsView(body, { now: Date.now() })
           if (body.config !== undefined) setAdminFields(derived.fields)
@@ -1185,45 +1174,79 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   )
 
   const resolvedVerifyUrl = useMemo(() => {
+    let raw = ''
     if (path === 'external' || path === 'lan') {
       const trimmed = serverUrl.trim()
-      if (trimmed !== '') return trimmed
+      if (trimmed !== '') raw = trimmed
     }
-    if (readiness.ok && readiness.publicUrl !== '') return readiness.publicUrl
-    if (wizardStatus?.publicUrl !== undefined && wizardStatus.publicUrl !== '') return wizardStatus.publicUrl
-    if (path === 'lan') {
+    if (raw === '' && readiness.ok && readiness.publicUrl !== '') raw = readiness.publicUrl
+    if (raw === '' && wizardStatus?.publicUrl !== undefined && wizardStatus.publicUrl !== '') raw = wizardStatus.publicUrl
+    if (raw === '' && path === 'lan') {
       const lanHost = wizardStatus?.lanAddress !== undefined && wizardStatus.lanAddress !== ''
         ? wizardStatus.lanAddress
         : '127.0.0.1'
-      return `http://${lanHost}:${upstreamPortOf(wizardStatus)}`
+      raw = `http://${lanHost}:${upstreamPortOf(wizardStatus)}`
     }
-    return ''
+    return normalizeVerifyUrl(raw)
   }, [path, serverUrl, readiness, wizardStatus])
 
   const visiblePairing = resolveActiveVerifyPairing(activePairing, resolvedVerifyUrl, now)
+  const verifySession = isVerifyPairingForUrl(activePairing, resolvedVerifyUrl) ? activePairing : null
 
   useEffect(() => {
     const active = webPairRequested
-      && visiblePairing !== null
+      && verifySession !== null
       && (pollVerdict === undefined || pollVerdict === 'not-started' || pollVerdict === 'pending')
     if (!active) return
     let cancelled = false
-    const beat = async (): Promise<void> => {
-      try {
-        const response = await fetch(WIZARD_VERIFY_ROUTE)
-        if (!response.ok || cancelled) return
-        const body = (await response.json()) as WizardVerifyPoll
-        if (body?.result !== undefined && !cancelled) setPoll(body)
-      } catch {
+    let postExpiryAttempts = 0
+    let handle: ReturnType<typeof setInterval> | undefined
+    let expiryTimeout: ReturnType<typeof setTimeout> | undefined
+    const stop = (): void => {
+      if (handle !== undefined) {
+        clearInterval(handle)
+        handle = undefined
+      }
+      if (expiryTimeout !== undefined) {
+        clearTimeout(expiryTimeout)
+        expiryTimeout = undefined
       }
     }
-    const handle = setInterval(() => { void beat() }, 3000)
+    const beat = async (): Promise<void> => {
+      if (cancelled) return
+      const pastExpiry = Date.now() >= verifySession.expiresAt
+      if (pastExpiry) postExpiryAttempts += 1
+      try {
+        const response = await fetch(WIZARD_VERIFY_ROUTE)
+        if (cancelled) return
+        if (response.ok) {
+          const body = (await response.json()) as WizardVerifyPoll
+          if (!cancelled && body?.result !== undefined) {
+            setPoll(body)
+            if (body.result !== 'not-started' && body.result !== 'pending') {
+              stop()
+              return
+            }
+          }
+        }
+      } catch {
+      }
+      if (!cancelled && Date.now() >= verifySession.expiresAt && postExpiryAttempts >= 2) {
+        stop()
+        setPoll({ result: 'code-expired' })
+      }
+    }
+    handle = setInterval(() => { void beat() }, 3000)
+    const remainingMs = verifySession.expiresAt - Date.now()
+    if (remainingMs > 0) {
+      expiryTimeout = setTimeout(() => { void beat() }, remainingMs + 100)
+    }
     void beat()
     return () => {
       cancelled = true
-      clearInterval(handle)
+      stop()
     }
-  }, [webPairRequested, visiblePairing, pollVerdict])
+  }, [webPairRequested, verifySession, pollVerdict])
 
   useEffect(() => {
     const pollActivePeerHosted = effectivePeer || (modalOpen && wizardRole === 'peer' && (peerStep > 0 || step === 'verify'))
@@ -1844,7 +1867,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     servers: serverRows,
     ...(clientView !== undefined ? { maxServers: clientView.maxServers } : {}),
   })
-  const requestHostedTicket = async (): Promise<HostedSuccessTicket | null> => {
+  const hostedStatusNetworkId = hostedStatus === null ? null : (hostedStatus.networkId ?? null)
+  const requestHostedTicket = async (scope?: {
+    networkId?: string | null
+    routeId?: string | null
+  }): Promise<HostedSuccessTicket | null> => {
     if (hostedTicketBusy || disabled) return null
     setHostedTicketBusy(true)
     setHostedTicketCopied(false)
@@ -1852,15 +1879,30 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       const response = await fetch(ADMIN_HOSTED_TICKET_ROUTE, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({}),
+        body: JSON.stringify({
+          ...(scope?.networkId ? { networkId: scope.networkId } : {}),
+          ...(scope?.routeId ? { routeId: scope.routeId } : {}),
+        }),
       })
       if (response.ok) {
-        const body = (await response.json()) as { ok?: unknown; loginUrl?: unknown; expiresAt?: unknown }
+        const body = (await response.json()) as {
+          ok?: unknown
+          loginUrl?: unknown
+          expiresAt?: unknown
+          networkId?: unknown
+          routeId?: unknown
+        }
         if (body?.ok === true && typeof body.loginUrl === 'string' && body.loginUrl !== '' && typeof body.expiresAt === 'number') {
+          const responseNetId = typeof body.networkId === 'string' && body.networkId !== '' ? body.networkId : null
+          const responseRouteId = typeof body.routeId === 'string' && body.routeId !== '' ? body.routeId : null
+          if (scope?.networkId && responseNetId !== null && responseNetId !== scope.networkId) return null
+          if (scope?.routeId && responseRouteId !== null && responseRouteId !== scope.routeId) return null
           const ticket: HostedSuccessTicket = {
             loginUrl: body.loginUrl,
             qrDataUrl: qrPngDataUrl(body.loginUrl, { scale: 6, margin: 4 }),
             expiresAt: body.expiresAt,
+            ...(responseNetId !== null ? { networkId: responseNetId } : scope?.networkId ? { networkId: scope.networkId } : {}),
+            ...(responseRouteId !== null ? { routeId: responseRouteId } : scope?.routeId ? { routeId: scope.routeId } : {}),
           }
           setNow(Date.now())
           return ticket
@@ -1875,7 +1917,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }
 
   const mintHostedTicket = async (): Promise<void> => {
-    const ticket = await requestHostedTicket()
+    const scope = effectivePeer
+      ? { networkId: peerView?.networkId ?? hostedStatus?.networkId ?? null, routeId: hostedStatus?.routeId ?? null }
+      : undefined
+    const ticket = await requestHostedTicket(scope)
     if (ticket !== null) setHostedTicketModal(ticket)
   }
 
@@ -1884,7 +1929,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       inlineTicketSeqRef.current += 1
       activeOAuthNetworkRef.current = nextNetworkId
       setInlineHostedTicket(null)
-      if (nextNetworkId === null) setHostedStatusNetworkId(null)
     }
   }, [])
 
@@ -1899,16 +1943,17 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }, [peerView?.configured, peerView?.networkId])
 
   const mintInlineHostedTicket = async (): Promise<void> => {
-    const seq = ++inlineTicketSeqRef.current
     const expectedNetId = activeOAuthNetworkRef.current ?? peerView?.networkId ?? null
+    if (expectedNetId === null || hostedStatus?.networkId !== expectedNetId) return
     const expectedRouteId = hostedStatus?.routeId ?? null
-    const ticket = await requestHostedTicket()
+    const seq = ++inlineTicketSeqRef.current
+    const ticket = await requestHostedTicket({ networkId: expectedNetId, routeId: expectedRouteId })
     if (ticket === null || seq !== inlineTicketSeqRef.current) return
     if (activeOAuthNetworkRef.current !== null && activeOAuthNetworkRef.current !== expectedNetId) return
     setInlineHostedTicket({
       ...ticket,
-      networkId: expectedNetId,
-      routeId: expectedRouteId,
+      networkId: ticket.networkId ?? expectedNetId,
+      routeId: ticket.routeId ?? expectedRouteId,
     })
   }
 
