@@ -24,12 +24,9 @@
  */
 
 import { controlProjectionChanges } from './merge-streams.js'
+import { isPlainObject } from './plain-object.js'
 
 export type Accessibility = (sessionId: string) => boolean
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 /** Keep the string ids that pass the check. A non-array is a malformed frame
  * (T22b-fix): filter to [] — when the shape cannot be trusted, nothing may

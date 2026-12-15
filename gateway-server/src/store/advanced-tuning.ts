@@ -1,3 +1,5 @@
+import { isPlainObject } from '../plain-object.js';
+
 // 网关与节点端高级调优参数（Slice 1）：单一事实源定义、默认推荐值、
 // 单字段区间校验、跨字段不变量校验，以及容错存储读取与严格补丁合并。
 // 持久化复用既有 system_settings KV 表（键 advanced_tuning），零 DDL 迁移。
@@ -103,10 +105,6 @@ export const PEER_TUNING_INT_BOUNDS: Readonly<
 };
 
 export const DIRECT_PROMOTE_RATIO_BOUNDS: readonly [number, number] = [0.5, 0.95];
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
 
 export function cloneAdvancedTuning(tuning: AdvancedTuningSettings = DEFAULT_ADVANCED_TUNING): AdvancedTuningSettings {
   return {

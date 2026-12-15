@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 import { normalizeServerUrl } from './client-pairing.js'
 import { generatePeerIdentity, verifySelfCertifyingNodeId } from './peer/crypto.js'
 import type { TelemetryDailyCounters } from './telemetry/schema.js'
+import { isPlainObject } from './plain-object.js'
 
 export const STATE_FILE_NAME = 'zen-remote-state.json'
 
@@ -135,10 +136,6 @@ export interface ZenRemoteStateFile {
   telemetryTransitionDay?: string
   telemetryLastTransitionKey?: string
   telemetryTransitionFlushes?: number
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function isFiniteNumber(value: unknown): value is number {

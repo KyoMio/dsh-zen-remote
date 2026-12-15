@@ -22,7 +22,7 @@
  *
  * Deliberately ZERO relative imports: the check script imports this file
  * straight off src/ under Node's strip-only type stripping (the same seam
- * scripts/check-remote-drop.mjs uses for client-data/remote-drop.ts), and a
+ * test/remote-drop.test.mjs uses for client-data/remote-drop.ts), and a
  * `.js` specifier cannot resolve there. The address-class predicate below
  * therefore restates the pairing normalizer's private-network ranges; the
  * two are pinned against each other by a lib-level test in

@@ -9,6 +9,7 @@ import { fromVirtual, isVirtual, toVirtual } from './virtual-id.js'
 import { encodeRfc6455Frame, parseRfc6455Frames, type Rfc6455Frame } from './plugin-tunnel.js'
 import type { NormalizedAdapter, NormalizedAdapterRoute, AdapterIdHit, AdapterVerdict, AdapterRemoteVerdict } from './plugin-adapter-core.js'
 import { adapterPathMatches, classifyAdapterRequest, locateAdapterIds, rewriteAdapterRequest, adapterOwnsRegistryEntry, MAX_ADAPTER_RESPONSE_BUFFER_BYTES, ADAPTER_RESPONSE_HEADER_ALLOWLIST, AdapterMultiValueQueryError } from './plugin-adapter-core.js'
+import { isPlainObject as isRecord } from './plain-object.js'
 
 /** The RFC 6455 handshake GUID — the SHA-1 input of Sec-WebSocket-Accept. */
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
@@ -25,10 +26,6 @@ const HEADER_END = Buffer.from('\r\n\r\n', 'utf8')
  * lib/index.js:467-478 and 298-308; the probe verified them on real
  * 0.2.0-rc.2 / 0.2.1-alpha.2 instances). */
 export type WebServerShapeCheck = { ok: true } | { ok: false; reasons: string[] }
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 /** PB-22: the rewriteIds deep scan — every string in the parsed JSON that is
  * EXACTLY a key of `known` becomes its virtual form; everything else passes

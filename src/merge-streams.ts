@@ -1,4 +1,5 @@
 import { encodeServerIdZeroWidth, fromVirtual, isVirtual, toVirtual } from './virtual-id.js'
+import { isPlainObject } from './plain-object.js'
 
 export interface MergerIdentity {
   serverId: string
@@ -26,10 +27,6 @@ const ANNOTATION_SUFFIX_BY_LANG: Record<MergerLang, Record<Exclude<MergerAnnotat
 function resolveMergerLang(lang: MergerLang | (() => MergerLang) | undefined): MergerLang {
   const value = typeof lang === 'function' ? lang() : lang
   return value === 'en' ? 'en' : 'zh'
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function stringList(value: unknown): string[] {

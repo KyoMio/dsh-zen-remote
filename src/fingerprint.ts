@@ -67,6 +67,7 @@ import { readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { isPlainObject } from './plain-object.js'
 
 export const FINGERPRINT_UNAVAILABLE = 'unavailable'
 
@@ -139,10 +140,6 @@ export interface RelayCompatVerdict {
    * of different normalization tiers and are therefore not comparable.
    * Never a difference. */
   unavailable: string[]
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function shortHash(text: string): string {
