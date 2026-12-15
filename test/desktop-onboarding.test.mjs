@@ -431,10 +431,18 @@ test('DesktopOnboardingPill renders zero DOM on narrow viewports or configured s
     migHarness.dispose()
   }
 
+  let styleClicked = 0
   let switchClicked = 0
   let cardClicked = 0
   let listMountedAt = 0
+  const styleDecoy = {
+    tagName: 'STYLE',
+    matches: () => false,
+    querySelector: () => null,
+    click: () => { styleClicked += 1 },
+  }
   const cardElement = {
+    tagName: 'LI',
     matches: () => false,
     querySelector: (selector) => {
       assert.ok(selector.includes('not([role="switch"])'), `expected non-switch trigger selector, got: ${selector}`)
@@ -447,13 +455,13 @@ test('DesktopOnboardingPill renders zero DOM on narrow viewports or configured s
   const delayedHarness = mountPillHarness({
     isDesktop: true,
     documentMock: {
-      querySelector: (selector) => {
-        if (selector.includes('data-plugin-package="dsh-zen-remote"') && listMountedAt > 0 && Date.now() >= listMountedAt) {
-          return cardElement
+      querySelector: () => null,
+      querySelectorAll: (selector) => {
+        if (selector.includes('data-plugin-package="dsh-zen-remote"')) {
+          return listMountedAt > 0 && Date.now() >= listMountedAt ? [styleDecoy, cardElement] : [styleDecoy]
         }
-        return null
+        return []
       },
-      querySelectorAll: () => [],
       addEventListener: () => {},
       removeEventListener: () => {},
     },
@@ -478,6 +486,7 @@ test('DesktopOnboardingPill renders zero DOM on narrow viewports or configured s
     assert.ok(cta)
     cta.props.onClick()
     await new Promise((r) => setTimeout(r, 1100))
+    assert.equal(styleClicked, 0, 'must never click <style data-plugin="dsh-zen-remote"> decoy')
     assert.equal(cardClicked, 1, 'must click plugin card title trigger even after >600ms async Plugins list render')
     assert.equal(switchClicked, 0, 'must never trigger enable switch')
   } finally {
