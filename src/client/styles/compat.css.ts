@@ -752,6 +752,136 @@ export const COMPAT_CSS = `  /* ---------- dsh-web-ui family compatibility -----
     }
   }
 
+  /* ---------- dsh-better-sidebar: mobile settings & popups polish (KMN-17) ----------
+     SideCardSection renders main settings rows with <span className={css.rowText}>,
+     which misses the generic > div:first-child:not(:only-child) selector above.
+     FeatureSettingsRows, OpenWithSettings, and AddPluginModal mount inside body-portaled
+     Modal dialogs without [data-shortcut-modal="settings"], and SelectMenu dropdowns
+     portal to document.body as [role="menu"], so phone popup rules gate on
+     html:has([data-mobile-nav="frame"]). All rules stay inside the <=1023px /
+     <=767px / <=380px brackets so desktop (>=1024px) stays untouched. */
+  [data-shortcut-modal="settings"] [class$="_section"] :not(li)[class$="_row"] [class$="_rowText"] {
+    flex: 1 1 8rem;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  @media (max-width: 767px) {
+    [data-shortcut-modal="settings"] [class$="_section"] [class$="_group"] {
+      padding: 12px 14px;
+      border-radius: 12px;
+    }
+    [data-shortcut-modal="settings"] [class$="_section"] [class$="_grid"] {
+      grid-template-columns: repeat(auto-fill, minmax(min(148px, 100%), 1fr));
+      gap: 10px;
+    }
+    [data-shortcut-modal="settings"] [class$="_section"] :is([class$="_card"], [class*="_card "]) {
+      min-width: 0;
+    }
+    [data-shortcut-modal="settings"] [class$="_section"] [class$="_cardDesc"] {
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      max-width: 100%;
+      white-space: normal;
+      overflow: hidden;
+      overflow-wrap: anywhere;
+    }
+    [data-shortcut-modal="settings"] [class$="_section"] [class$="_cardSettings"] {
+      min-height: 36px;
+      padding: 8px 12px;
+    }
+
+    html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_popupRows"] {
+      max-height: min(62dvh, 520px);
+      padding-right: 0;
+    }
+    html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_popupRow"] {
+      flex-wrap: wrap;
+      gap: 10px 12px;
+      padding: 12px;
+    }
+    html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_popupRow"] [class$="_rowText"] {
+      flex: 1 1 8rem;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_popupRow"] [class$="_typedInput"] {
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
+      box-sizing: border-box;
+    }
+    html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_popupRow"] [class$="_control"] {
+      max-width: 100%;
+      min-width: 0;
+    }
+    html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_popupRow"] [class$="_control"]:has([class$="_typedInput"]) {
+      flex: 1 1 100%;
+    }
+    html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_popupRow"] [class$="_control"] span:has([class$="_selectAnchor"]) {
+      min-width: 0;
+      max-width: 100%;
+    }
+    html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_selectAnchor"] {
+      max-width: 100%;
+      min-width: 0;
+      flex: 1 1 100%;
+    }
+    html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_selectAnchorText"] {
+      flex: 1 1 auto;
+      min-width: 0;
+    }
+    html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_selectAnchor"] > svg {
+      flex: none;
+    }
+    html:has([data-mobile-nav="frame"]) :is([aria-modal="true"], [role="menu"]) [class$="_selectOption"] {
+      min-width: 0;
+      max-width: 100%;
+      white-space: normal;
+    }
+    html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_openWithEditorRow"] {
+      grid-template-columns: minmax(0, 1fr) auto;
+    }
+    html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_openWithEditorInput"],
+    html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_openWithEditorTemplate"] {
+      grid-column: 1 / -1;
+      min-width: 0;
+    }
+    html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_openWithFamily"] {
+      min-width: 0;
+    }
+    html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_openWithRemove"] {
+      min-width: 32px;
+      min-height: 32px;
+    }
+    html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_patternsChip"] {
+      max-width: 100%;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_patternsChipRemove"] {
+      flex: none;
+      min-width: 24px;
+      min-height: 24px;
+    }
+    html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_pluginEntryHead"] {
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_pluginName"] {
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    html:has([data-mobile-nav="frame"]) [aria-modal="true"] [class$="_pluginEntries"] {
+      max-height: min(56dvh, 460px);
+    }
+  }
+  @media (max-width: 380px) {
+    [data-shortcut-modal="settings"] [class$="_section"] [class$="_grid"] {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
   /* ---------- dsh-agent-teams: phone floater reposition (2026-08-18) ----------
      THIRD-PARTY COMPAT RULE — @nanmicoder/dsh-agent-teams (the AgentTeams
      activity floater: a collapsed badge + expandable panel, body-portaled
