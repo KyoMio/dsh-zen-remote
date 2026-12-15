@@ -14,7 +14,7 @@
  * per-row writeRow → release) so the raw pixels of the WHOLE image are never
  * held; only the compressed output accumulates, as a Blob.
  *
- * Module contract (same one share-flow.ts honors): scripts/check-share-image.mjs
+ * Module contract (same one share-flow.ts honors): test/share-image.test.mjs
  * imports this file through Node type stripping, which EXECUTES module scope —
  * so everything here is pure math at module scope, and every browser global
  * (CompressionStream, createImageBitmap, document, Blob) is touched only

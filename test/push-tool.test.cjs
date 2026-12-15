@@ -3,7 +3,7 @@
  * dsh-push.mjs is a Cordis host plugin, so it's exercised directly (not via
  * a spawned gateway process): a minimal fake ctx stands in for the tool
  * registry (`ctx.get('tools')`) and the Cordis effect scope (`ctx.effect`).
- * The actual encrypted send is out of scope here (covered by push.test.cjs
+ * The actual encrypted send is out of scope here (covered by the WebPush case in test/gateway.test.cjs
  * against the real gateway) — global.fetch is mocked so no real push is
  * ever attempted and no device receives anything.
  *

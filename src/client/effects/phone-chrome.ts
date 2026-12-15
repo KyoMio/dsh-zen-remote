@@ -97,7 +97,7 @@ export function isEditableFocusTarget(target: EventTarget | null): boolean {
  * landscape iPhone (top inset 0, the notch moves to left/right), iPad, and
  * Android — where standalone also loses status-bar height off innerHeight but
  * reports env top 0 — all fall through to false. Kept pure so the boundaries
- * are checkable off-device: scripts/check-sunk-viewport.mjs.
+ * are checkable off-device: test/mobile-viewport-compat.test.mjs.
  */
 export function isViewportSunkBelowStatusBar(input: {
   standalone: boolean

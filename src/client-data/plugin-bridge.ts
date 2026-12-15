@@ -2,7 +2,7 @@
  * The plugin bridge's settings-page pure pieces (PB-5): the status → copy
  * mapping the 子客户端诊断区 renders, and the consent-toggle arithmetic the
  * 主服务端插件桥 section stages. Pure by the settings-form discipline — no
- * fetch, no clock, no context — so scripts/check-plugin-bridge-ui.mjs pins
+ * fetch, no clock, no context — so test/settings-form.test.mjs pins
  * every copy and every toggle shape.
  *
  * Deliberately import-free: this file rides the BROWSER bundle, and the
