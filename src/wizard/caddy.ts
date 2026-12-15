@@ -48,7 +48,6 @@ function portOf(value: unknown): number | undefined {
  * characters (newlines foremost), quotes, braces. */
 function storageDirOf(value: unknown): string | undefined {
   if (typeof value !== 'string' || value === '') return undefined
-  // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u001f\u007f"{}]/.test(value)) return undefined
   return value
 }

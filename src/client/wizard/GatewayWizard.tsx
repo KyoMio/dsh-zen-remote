@@ -707,7 +707,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     setPeerSelectionToken('')
     setPeerCandidateNetworks([])
     setPeerSelectedNetId('')
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- stable setters only
   }, [modalOpen])
 
   useEffect(() => {

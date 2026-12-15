@@ -21,7 +21,8 @@ import { fileURLToPath } from 'node:url';
 const defaultRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 // ── 扫描范围与排除 ──
-const SCANNED_EXTS = ['.ts', '.tsx', '.mts', '.mjs', '.cjs', '.js'];
+// .css 只有 /* */ 注释，走 extractCssComments；其余扩展名走 JSX 感知的 JS 词法扫描。
+const SCANNED_EXTS = ['.ts', '.tsx', '.mts', '.mjs', '.cjs', '.js', '.css'];
 // dist 与 lib 同理是编译产物（gateway-server/dist 由子包 tsc 生成且被 .gitignore 排除），
 // 产物里的注释随源码裁决，不重复扫。
 const EXCLUDED_DIRS = new Set(['node_modules', 'lib', 'dist', 'assets', 'screenshots']);
@@ -310,6 +311,46 @@ const SCOPE_EXCUSE_RES = [
 const PROCESS_LIMIT_TAG_RE = /(?:任务单|白名单|评审范围|改动范围|放开.{0,4}文件|只允许改|不能改|不允许改|无法新增|不能新增|不允许新增|受限|名额)/;
 // 语序变体句型：因果副词短距离接「持有/复制/内联」类动词
 const CAUSAL_COPY_RE = /(?:故|所以|只能|只好)[^。\n]{0,8}(?:持有|保留|复制|拷贝|内联|复用)/;
+// CSS 注释提取：CSS 没有 // 注释，url(http://...) 与字符串里的 // 和引号都不是注释边界，
+// 所以只识别 /* ... */，并跳过引号字符串。
+export function extractCssComments(src) {
+  const out = [];
+  const len = src.length;
+  let line = 1;
+  let i = 0;
+  while (i < len) {
+    const ch = src[i];
+    if (ch === '\n') { line += 1; i += 1; continue; }
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i += 1;
+      while (i < len && src[i] !== q) {
+        if (src[i] === '\n') line += 1;
+        if (src[i] === '\\') i += 1;
+        i += 1;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      const startLine = line;
+      let end = i + 2;
+      let curLine = line;
+      while (end < len) {
+        if (src[end] === '\n') curLine += 1;
+        if (src[end] === '*' && src[end + 1] === '/') break;
+        end += 1;
+      }
+      out.push({ kind: 'block', startLine, endLine: curLine, text: src.slice(i + 2, end) });
+      line = curLine;
+      i = Math.min(end + 2, len);
+      continue;
+    }
+    i += 1;
+  }
+  return out;
+}
+
 function normalizeCommentBody(text) {
   return text
     .split('\n')
@@ -362,7 +403,8 @@ const ACTIVE_SITE_PATTERN = compileSitePattern(
 export function scanSource(rel, src) {
   const jsx = rel.endsWith('.tsx') || rel.endsWith('.jsx');
   const violations = [];
-  for (const c of extractComments(src, { jsx })) {
+  const comments = rel.endsWith('.css') ? extractCssComments(src) : extractComments(src, { jsx });
+  for (const c of comments) {
     if (isExcuse(c.text)) {
       violations.push({
         file: rel, line: c.startLine, rule: 'excuse-comment',

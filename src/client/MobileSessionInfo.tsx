@@ -321,7 +321,6 @@ export function MobileSessionInfo({
         setNotice(degraded)
       })
       .catch(shareFailed)
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- shareData is the trigger; helpers only touch setters and module functions.
   }, [shareData])
 
   if (!open) return null
