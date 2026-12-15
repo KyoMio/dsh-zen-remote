@@ -1,6 +1,7 @@
 'use strict'
 const { test, before } = require('node:test')
 const assert = require('node:assert')
+const fs = require('node:fs')
 const http = require('node:http')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
@@ -460,4 +461,72 @@ test('E-P2-1: code-scoped check({ code }) replays terminal pass within TTL, pres
   assert.deepEqual(await manager.check({ code: 'CODE-3' }), { result: 'code-expired' })
   assert.equal(manager.hasSession(), false)
   assert.deepEqual(await manager.check({ code: 'CODE-2' }), { result: 'not-started' })
+})
+
+test('F-P2-1: wizard route forwards ?code= to verify.check and src/index.ts forwards options', async (t) => {
+  const routesMod = await load('wizard/routes.js')
+  const indexSource = fs.readFileSync(path.join(__dirname, '..', 'src', 'index.ts'), 'utf8')
+  assert.match(indexSource, /check:\s*\(options\)\s*=>\s*verification\.check\(options\)/)
+  assert.doesNotMatch(indexSource, /check:\s*\(\)\s*=>\s*verification\.check\(\)/)
+
+  let nowMs = 1_700_000_000_000
+  const devices = [{ id: 'dev-old', role: 'web' }]
+  let lastWebClaim = null
+  const manager = verify.createVerificationManager({
+    gatewayBase: 'http://mock-gw.local',
+    now: () => nowMs,
+    probe: async () => GOOD_PROBE,
+    getValues: () => ({
+      role: 'host',
+      port: 3088,
+      host: '127.0.0.1',
+      ingressMode: 'caddy',
+      ingressDomain: 'dsh.example.com',
+      ingressHttpsPort: 443,
+      ingressPublicUrl: '',
+      trustedProxies: '',
+    }),
+    fetchImpl: async (url, init) => {
+      const pathname = new URL(url).pathname
+      if (pathname === '/lan-gate/status') {
+        return new Response(JSON.stringify({ state: 'running', port: 3088, devices, lastWebClaim }), { status: 200 })
+      }
+      if (pathname === '/lan-gate/pair' && (init?.method ?? 'GET') === 'POST') {
+        return new Response(JSON.stringify({ ok: true, code: 'CODE-1', expiresAt: nowMs + 600_000, role: 'web' }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    },
+  })
+
+  const handler = routesMod.createWizardHandler({
+    admit: () => ({ peer: {} }),
+    getConfig: () => ({ values: {}, sources: {} }),
+    verify: {
+      start: (input) => manager.start(input),
+      check: (options) => manager.check(options),
+    },
+  })
+  const srv = await serve((req, res) => { void handler(req, res) })
+  t.after(() => srv.server.close())
+
+  const base = `http://127.0.0.1:${srv.port}`
+  const started = await (await fetch(`${base}${routesMod.WIZARD_VERIFY_ROUTE}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ publicUrl: 'https://dsh.example.com' }),
+  })).json()
+  assert.equal(started.ok, true)
+  assert.equal(started.pairingCode, 'CODE-1')
+
+  devices.push({ id: 'dev-route', role: 'web' })
+  lastWebClaim = { id: 'dev-route', secure: true, at: nowMs + 250 }
+
+  const first = await (await fetch(`${base}${routesMod.WIZARD_VERIFY_ROUTE}?code=CODE-1`)).json()
+  assert.deepEqual(first, { result: 'pass', deviceId: 'dev-route', at: nowMs + 250 })
+
+  const replay = await (await fetch(`${base}${routesMod.WIZARD_VERIFY_ROUTE}?code=CODE-1`)).json()
+  assert.deepEqual(replay, { result: 'pass', deviceId: 'dev-route', at: nowMs + 250 })
+
+  const bare = await (await fetch(`${base}${routesMod.WIZARD_VERIFY_ROUTE}`)).json()
+  assert.deepEqual(bare, { result: 'not-started' })
 })

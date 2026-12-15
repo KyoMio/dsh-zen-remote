@@ -1543,7 +1543,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           }
           return out
         },
-        check: () => verification.check(),
+        check: (options) => verification.check(options),
       },
       getRuntime: () => buildRuntime(),
       trustProxy: {
