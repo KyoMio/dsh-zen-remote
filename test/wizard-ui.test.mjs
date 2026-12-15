@@ -3945,7 +3945,7 @@ test('C-P2-1: GatewayWizard runs bounded post-expiry verification poll after QR 
       if (target.endsWith('/admin/status')) {
         return new Response(JSON.stringify({ ok: true, gatewayReachable: true, viaGateway: false, gateway: { devices: [] } }), { status: 200 })
       }
-      if (target.endsWith('/admin/wizard/verify')) {
+      if (new URL(target, 'http://localhost').pathname.endsWith('/admin/wizard/verify')) {
         if ((init?.method ?? 'GET') === 'POST') {
           subAExpiresAt = Date.now() + 260
           return new Response(JSON.stringify({
@@ -3991,7 +3991,7 @@ test('C-P2-1: GatewayWizard runs bounded post-expiry verification poll after QR 
       if (target.endsWith('/admin/status')) {
         return new Response(JSON.stringify({ ok: true, gatewayReachable: true, viaGateway: false, gateway: { devices: [] } }), { status: 200 })
       }
-      if (target.endsWith('/admin/wizard/verify')) {
+      if (new URL(target, 'http://localhost').pathname.endsWith('/admin/wizard/verify')) {
         if ((init?.method ?? 'GET') === 'POST') {
           subBExpiresAt = Date.now() + 260
           return new Response(JSON.stringify({
@@ -4279,7 +4279,7 @@ test('D-P2-2: GatewayWizard serializes post-expiry verify polling, preserves lat
       const target = String(url)
       if (target.endsWith('/wizard/status')) return new Response(JSON.stringify(wizardStatusOk), { status: 200 })
       if (target.endsWith('/admin/status')) return new Response(JSON.stringify({ ok: true, gatewayReachable: true, viaGateway: false, gateway: { devices: [] } }), { status: 200 })
-      if (target.endsWith('/admin/wizard/verify')) {
+      if (new URL(target, 'http://localhost').pathname.endsWith('/admin/wizard/verify')) {
         if ((init?.method ?? 'GET') === 'POST') {
           expA = Date.now() + 260
           return new Response(JSON.stringify({
@@ -4339,7 +4339,7 @@ test('D-P2-2: GatewayWizard serializes post-expiry verify polling, preserves lat
       const target = String(url)
       if (target.endsWith('/wizard/status')) return new Response(JSON.stringify(wizardStatusOk), { status: 200 })
       if (target.endsWith('/admin/status')) return new Response(JSON.stringify({ ok: true, gatewayReachable: true, viaGateway: false, gateway: { devices: [] } }), { status: 200 })
-      if (target.endsWith('/admin/wizard/verify')) {
+      if (new URL(target, 'http://localhost').pathname.endsWith('/admin/wizard/verify')) {
         if ((init?.method ?? 'GET') === 'POST') {
           expB = Date.now() + 260
           return new Response(JSON.stringify({
@@ -4483,4 +4483,303 @@ test('D-P2-3: PeerSuccess renders disabled/unconfigured self-hosted guidance whe
   await hOtherNet.settle()
   assert.equal(hOtherNet.textOf(hOtherNet.getTree()).includes('wizard.peer.pwaGuideDisabled'), false)
   assert.equal(hOtherNet.collectNodes(hOtherNet.getTree(), (n) => n.props?.['data-state'] === 'issuing').length, 1)
+  hOtherNet.dispose()
+})
+
+test('E-P2-1: GatewayWizard timeout >= 7s + real AbortSignal drop recovers pass via ?code= from real createVerificationManager', async (t) => {
+  const { createVerificationManager } = await import(new URL('../lib/wizard/verify.js', import.meta.url).href)
+
+  let nowOffsetMs = 0
+  const devices = []
+  let lastWebClaim = null
+  let blockNextStatusRead = false
+  let notifyStatusReadBlocked
+  const statusReadBlocked = new Promise((resolve) => { notifyStatusReadBlocked = resolve })
+  let finishBlockedStatusRead
+  const blockedStatusGate = new Promise((resolve) => { finishBlockedStatusRead = resolve })
+  const abortTimeouts = []
+
+  const origSetTimeout = globalThis.setTimeout
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    if (ms === 8000 || ms === 4500) {
+      abortTimeouts.push({ fn, ms })
+      return origSetTimeout(() => {}, 60_000)
+    }
+    return origSetTimeout(fn, ms, ...rest)
+  }
+  t.after(() => { globalThis.setTimeout = origSetTimeout })
+
+  const verifyMgr = createVerificationManager({
+    gatewayBase: 'http://127.0.0.1:19999',
+    now: () => Date.now() + nowOffsetMs,
+    probe: async () => ({ kind: 'reached', root: 'gateway-pairing-page', admin: 'gateway-admin-403', ms: 1 }),
+    getValues: () => ({
+      role: 'host',
+      port: 3088,
+      host: '127.0.0.1',
+      ingressMode: 'caddy',
+      ingressDomain: 'dsh.example.com',
+      ingressHttpsPort: 443,
+      ingressPublicUrl: '',
+      trustedProxies: '',
+    }),
+    fetchImpl: async (url, init) => {
+      const pathname = new URL(String(url)).pathname
+      if (pathname === '/lan-gate/pair' && (init?.method ?? 'GET') === 'POST') {
+        return new Response(JSON.stringify({
+          ok: true,
+          code: 'PAIR-TIMEOUT',
+          expiresAt: Date.now() + nowOffsetMs + 500,
+          role: 'web',
+        }), { status: 200 })
+      }
+      if (pathname === '/lan-gate/status') {
+        if (blockNextStatusRead) {
+          blockNextStatusRead = false
+          notifyStatusReadBlocked()
+          await blockedStatusGate
+        }
+        return new Response(JSON.stringify({ state: 'running', port: 3088, devices, lastWebClaim }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    },
+  })
+
+  const hostConfig = {
+    subscribe: () => () => {},
+    getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+    savedRoleIsClient: () => false,
+    savedRoleIsPeer: () => false,
+    rowRoleKnown: () => true,
+    rowValue: (field) => {
+      if (field === 'role') return 'host'
+      if (field === 'ingressMode') return 'caddy'
+      if (field === 'ingressDomain') return 'dsh.example.com'
+      if (field === 'ingressHttpsPort') return '443'
+      if (field === 'ingressCfToken') return 'tok'
+      if (field === 'ingressPublicUrl') return 'https://dsh.example.com'
+      return undefined
+    },
+  }
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url, init) => {
+      const parsed = new URL(String(url), 'http://localhost')
+      if (parsed.pathname.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          mode: 'caddy',
+          domain: 'dsh.example.com',
+          httpsPort: 443,
+          publicUrl: 'https://dsh.example.com',
+          gatewayActualPort: 3088,
+        }), { status: 200 })
+      }
+      if (parsed.pathname.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({ ok: true, gatewayReachable: true, viaGateway: false, gateway: { devices: [] } }), { status: 200 })
+      }
+      if (parsed.pathname.endsWith('/admin/wizard/verify')) {
+        if ((init?.method ?? 'GET') === 'POST') {
+          const startRes = await verifyMgr.start({ publicUrl: 'https://dsh.example.com' })
+          return new Response(JSON.stringify(startRes), { status: 200 })
+        }
+        const code = parsed.searchParams.get('code') ?? undefined
+        const checkPromise = verifyMgr.check(code ? { code } : undefined)
+        const raced = await new Promise((resolve, reject) => {
+          if (init?.signal?.aborted) {
+            reject(new DOMException('Aborted', 'AbortError'))
+            return
+          }
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+          void checkPromise.then(resolve, reject)
+        })
+        return new Response(JSON.stringify(raced), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: hostConfig,
+      snapshot: () => ({
+        status: 'ready',
+        value: { role: 'host', ingressMode: 'caddy', ingressDomain: 'dsh.example.com', ingressHttpsPort: 443, ingressCfToken: 'tok' },
+        base: {},
+        user: { role: 'host', ingressMode: 'caddy', ingressDomain: 'dsh.example.com', ingressHttpsPort: 443, ingressCfToken: 'tok' },
+        revision: 1,
+        writable: true,
+      }),
+      roleSnapshot: { role: { effective: 'host', fromEnv: false }, host: { effective: '127.0.0.1' }, port: { effective: 3088 }, deviceToken: { configured: false } },
+      saveRowFields: async () => true,
+      reconcileClientConfig: () => {},
+    }),
+  })
+
+  await h.settle()
+  h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'wizard.overview.pairPhone')[0].props.onClick()
+  await h.settle()
+  h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'wizard.startVerify')[0].props.onClick()
+  await h.settle()
+  assert.ok(abortTimeouts.length >= 1)
+  assert.ok(abortTimeouts[0].ms >= 7000, `client verify poll timeout must exceed 5s backend timeout, got ${abortTimeouts[0].ms}ms`)
+
+  // Advance clock past expiry and block backend status read on post-expiry attempt #1
+  nowOffsetMs = 600
+  blockNextStatusRead = true
+  h.runIntervals()
+  await statusReadBlocked
+
+  // Trigger real AbortSignal on the in-flight client fetch before backend finishes
+  const latestTimer = abortTimeouts.at(-1)
+  latestTimer.fn()
+
+  // Backend finishes slightly later with valid claim -> clears session = null on pass
+  devices.push({ id: 'dev-abort-race', role: 'web' })
+  lastWebClaim = { id: 'dev-abort-race', secure: true, at: Date.now() }
+  finishBlockedStatusRead()
+  await h.settle()
+  assert.equal(verifyMgr.hasSession(), false)
+
+  // Client post-expiry retry #2 passes ?code=PAIR-TIMEOUT and recovers pass instead of expired
+  h.runIntervals()
+  await h.settle()
+  assert.ok(h.textOf(h.getTree()).includes('wizard.verifyPass'), 'client must recover terminal pass after abort race')
+  assert.equal(h.textOf(h.getTree()).includes('wizard.verifyExpired'), false)
+})
+
+test('E-P2-2: legacy hosted gateway omitting networkId works end-to-end across GatewayWizard and PeerSuccess while still dropping mismatched responses', async (t) => {
+  const { OFFICIAL_PAIRING_ORIGIN } = await import(new URL('../lib/official-pairing-origin.js', import.meta.url).href)
+  assert.ok(OFFICIAL_PAIRING_ORIGIN !== '')
+  const officialOrigin = new URL(OFFICIAL_PAIRING_ORIGIN).origin
+
+  const postedBodies = []
+  let forcedResponseNet = null
+  const gwFetch = async (url, init) => {
+    const target = String(url)
+    if (target.endsWith('/client/peer/status')) {
+      return new Response(JSON.stringify({
+        configured: true,
+        nodeId: 'aa11bb22',
+        gatewayState: 'authorized',
+        networkId: 'net-A',
+        gatewayOrigin: officialOrigin,
+        peers: [],
+      }), { status: 200 })
+    }
+    if (target.endsWith('/wizard/status')) {
+      return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+    }
+    if (target.endsWith('/admin/status')) {
+      // Legacy gateway payload deliberately omits networkId
+      return new Response(JSON.stringify({
+        ok: true,
+        gatewayReachable: true,
+        viaGateway: false,
+        gateway: {
+          devices: [],
+          hosted: {
+            enabled: true,
+            ready: true,
+            routeId: 'route-legacy',
+            fqdn: 'd-legacy.pwa.example.com',
+          },
+        },
+      }), { status: 200 })
+    }
+    if (target.endsWith('/admin/hosted-ticket')) {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      postedBodies.push(body)
+      return new Response(JSON.stringify({
+        ok: true,
+        ticket: 'tk-legacy',
+        loginUrl: 'https://d-legacy.pwa.example.com/lan-gate/hosted/redeem?ticket=tk-legacy',
+        expiresAt: Date.now() + 300_000,
+        ...(forcedResponseNet !== null ? { networkId: forcedResponseNet } : {}),
+      }), { status: 200 })
+    }
+    if (target.endsWith('/client/remote-status')) {
+      return new Response(JSON.stringify({ ok: true, config: { values: { role: 'peer' } } }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+  }
+  const hGw = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: gwFetch,
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (field) => (field === 'role' ? 'peer' : undefined),
+      },
+      snapshot: () => ({ status: 'ready', value: { role: 'peer' }, base: {}, user: { role: 'peer' }, revision: 1, writable: true }),
+      roleSnapshot: { role: { effective: 'peer', fromEnv: false }, host: { effective: '127.0.0.1' }, port: { effective: 3088 }, deviceToken: { configured: false } },
+      saveRowFields: async () => true,
+      reconcileClientConfig: () => {},
+    }),
+  })
+
+  await hGw.settle()
+  hGw.collectNodes(hGw.getTree(), (n) => n.type === 'button' && hGw.textOf(n) === 'wizard.peer.rejoin')[0].props.onClick()
+  await hGw.settle()
+
+  const getOAuthProps = () => hGw.collectNodes(
+    hGw.getTree(),
+    (n) => typeof n.type === 'function' && n.props?.onMintHostedTicket !== undefined,
+  )[0].props
+
+  const initialProps = getOAuthProps()
+  assert.equal(initialProps.hostedStatusNetworkId, undefined)
+
+  const hPeer = createComponentHarness(t, {
+    entry: './client/wizard/PeerSuccess.js',
+    fetch: gwFetch,
+    render: (mod) => {
+      const latest = getOAuthProps()
+      return mod.PeerSuccess({
+        t: (k) => k,
+        status: {
+          configured: true,
+          networkId: 'net-A',
+          nodeId: 'aa11bb22',
+          gatewayState: 'authorized',
+          natType: 'cone',
+          publicAddr: null,
+          peers: [],
+        },
+        networkLabel: 'Network A',
+        backLabel: 'Back',
+        onBack: () => {},
+        onDone: () => {},
+        hostedStatus: latest.hostedStatus,
+        hostedStatusNetworkId: latest.hostedStatusNetworkId,
+        hostedPresentation: latest.hostedPresentation,
+        hostedTicket: latest.hostedTicket,
+        hostedTicketBusy: latest.hostedTicketBusy,
+        onMintHostedTicket: latest.onMintHostedTicket,
+      })
+    },
+  })
+
+  await hPeer.settle()
+  await hGw.settle()
+  await hPeer.settle()
+
+  assert.deepEqual(postedBodies, [{ routeId: 'route-legacy' }], 'auto-mints legacy ticket without sending undefined networkId')
+  assert.equal(hPeer.collectNodes(hPeer.getTree(), (n) => n.type === 'img' && n.props?.className === 'zr-wizard-qr').length, 1)
+
+  // Manual click while server returns mismatched networkId=net-B drops the ticket rather than poisoning net-A
+  forcedResponseNet = 'net-B'
+  const prevTicket = getOAuthProps().hostedTicket
+  const refreshBtn = hPeer.collectNodes(hPeer.getTree(), (n) => n.type === 'button' && hPeer.textOf(n) === 'wizard.peer.success.qrRefreshBtn')[0]
+  assert.ok(refreshBtn, 'expected manual QR refresh button in PeerSuccess')
+  refreshBtn.props.onClick()
+  await hGw.settle()
+  await hPeer.settle()
+  assert.equal(postedBodies.length, 2)
+  assert.equal(getOAuthProps().hostedTicket, prevTicket, 'mismatched response networkId=net-B is rejected')
+  hPeer.dispose()
+  hGw.dispose()
 })

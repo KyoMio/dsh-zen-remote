@@ -110,7 +110,9 @@ export interface WizardHandlerOptions {
             probeOnly?: boolean;
             allowUnprobed?: boolean;
         }) => Promise<VerificationStartResult>;
-        check: () => Promise<VerificationCheckResult>;
+        check: (options?: {
+            code?: string;
+        }) => Promise<VerificationCheckResult>;
     };
 }
 export type WizardHandler = (req: IncomingMessage, res: ServerResponse) => Promise<void>;

@@ -1239,9 +1239,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       inFlight = true
       const controller = new AbortController()
       activeController = controller
-      const timeoutId = setTimeout(() => { controller.abort() }, 4500)
+      const timeoutId = setTimeout(() => { controller.abort() }, 8000)
       try {
-        const response = await fetch(WIZARD_VERIFY_ROUTE, { signal: controller.signal })
+        const pollUrl = `${WIZARD_VERIFY_ROUTE}?code=${encodeURIComponent(verifySession.pairingCode)}`
+        const response = await fetch(pollUrl, { signal: controller.signal })
         if (cancelled || finished) return
         if (response.ok) {
           const body = (await response.json()) as WizardVerifyPoll
@@ -1953,16 +1954,22 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }
 
   const mintHostedTicket = async (): Promise<void> => {
+    if (effectivePeer && hostedStatus === null) return
     const expectedNetId = effectivePeer ? (peerView?.networkId ?? null) : (hostedStatus?.networkId ?? null)
     if (effectivePeer && hostedStatus?.networkId !== undefined && (expectedNetId === null || expectedNetId === '' || hostedStatus.networkId !== expectedNetId)) return
     const expectedRouteId = hostedStatus?.routeId ?? null
+    const scopeNetworkId = hostedStatus?.networkId === undefined ? undefined : expectedNetId
     const seq = ++modalTicketSeqRef.current
-    const ticket = await requestHostedTicket({ networkId: expectedNetId, routeId: expectedRouteId })
+    const ticket = await requestHostedTicket({
+      ...(scopeNetworkId !== undefined ? { networkId: scopeNetworkId } : {}),
+      routeId: expectedRouteId,
+    })
     if (ticket === null || seq !== modalTicketSeqRef.current) return
+    if (expectedNetId !== null && ticket.networkId !== undefined && ticket.networkId !== null && ticket.networkId !== expectedNetId) return
     setHostedTicketModal({
       ...ticket,
-      networkId: ticket.networkId ?? expectedNetId,
-      routeId: ticket.routeId ?? expectedRouteId,
+      ...(ticket.networkId !== undefined ? { networkId: ticket.networkId } : scopeNetworkId ? { networkId: scopeNetworkId } : {}),
+      ...(ticket.routeId !== undefined ? { routeId: ticket.routeId } : expectedRouteId ? { routeId: expectedRouteId } : {}),
     })
   }
 
@@ -1996,17 +2003,23 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }, [peerView?.networkId, hostedStatus?.networkId, hostedStatus?.routeId, hostedStatus?.ready])
 
   const mintInlineHostedTicket = async (): Promise<void> => {
+    if (hostedStatus === null) return
     const expectedNetId = activeOAuthNetworkRef.current ?? peerView?.networkId ?? null
-    if (expectedNetId === null || hostedStatus?.networkId !== expectedNetId) return
-    const expectedRouteId = hostedStatus?.routeId ?? null
+    if (hostedStatus.networkId !== undefined && (expectedNetId === null || expectedNetId === '' || hostedStatus.networkId !== expectedNetId)) return
+    const expectedRouteId = hostedStatus.routeId ?? null
+    const scopeNetworkId = hostedStatus.networkId === undefined ? undefined : expectedNetId
     const seq = ++inlineTicketSeqRef.current
-    const ticket = await requestHostedTicket({ networkId: expectedNetId, routeId: expectedRouteId })
+    const ticket = await requestHostedTicket({
+      ...(scopeNetworkId !== undefined ? { networkId: scopeNetworkId } : {}),
+      routeId: expectedRouteId,
+    })
     if (ticket === null || seq !== inlineTicketSeqRef.current) return
+    if (expectedNetId !== null && ticket.networkId !== undefined && ticket.networkId !== null && ticket.networkId !== expectedNetId) return
     if (activeOAuthNetworkRef.current !== null && activeOAuthNetworkRef.current !== expectedNetId) return
     setInlineHostedTicket({
       ...ticket,
-      networkId: ticket.networkId ?? expectedNetId,
-      routeId: ticket.routeId ?? expectedRouteId,
+      ...(ticket.networkId !== undefined ? { networkId: ticket.networkId } : scopeNetworkId ? { networkId: scopeNetworkId } : {}),
+      ...(ticket.routeId !== undefined ? { routeId: ticket.routeId } : expectedRouteId ? { routeId: expectedRouteId } : {}),
     })
   }
 

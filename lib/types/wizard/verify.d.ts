@@ -48,7 +48,9 @@ export interface VerificationManager {
         probeOnly?: boolean;
         allowUnprobed?: boolean;
     }): Promise<VerificationStartResult>;
-    check(): Promise<VerificationCheckResult>;
+    check(options?: {
+        code?: string;
+    }): Promise<VerificationCheckResult>;
     hasSession(): boolean;
 }
 export declare function createVerificationManager(options: VerificationManagerOptions): VerificationManager;

@@ -392,3 +392,72 @@ test('D-P2-2: concurrent check() calls snapshot session safely without TypeError
   const r1 = await check1
   assert.deepEqual(r1, { result: 'not-started' })
 })
+
+test('E-P2-1: code-scoped check({ code }) replays terminal pass within TTL, preserves bare check() contract, and clears on start()', async () => {
+  let nowMs = 1_700_000_000_000
+  const devices = [{ id: 'dev-old', role: 'web' }]
+  let lastWebClaim = null
+  let pairSeq = 0
+
+  const manager = verify.createVerificationManager({
+    gatewayBase: 'http://mock-gw.local',
+    now: () => nowMs,
+    probe: async () => GOOD_PROBE,
+    getValues: () => ({
+      role: 'host',
+      port: 3088,
+      host: '127.0.0.1',
+      ingressMode: 'caddy',
+      ingressDomain: 'dsh.example.com',
+      ingressHttpsPort: 443,
+      ingressPublicUrl: '',
+      trustedProxies: '',
+    }),
+    fetchImpl: async (url, init) => {
+      const pathname = new URL(url).pathname
+      if (pathname === '/lan-gate/status') {
+        return new Response(JSON.stringify({ state: 'running', port: 3088, devices, lastWebClaim }), { status: 200 })
+      }
+      if (pathname === '/lan-gate/pair' && (init?.method ?? 'GET') === 'POST') {
+        pairSeq += 1
+        return new Response(JSON.stringify({ ok: true, code: `CODE-${pairSeq}`, expiresAt: nowMs + 600_000, role: 'web' }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    },
+  })
+
+  const s1 = await manager.start({ publicUrl: 'https://dsh.example.com' })
+  assert.equal(s1.ok, true)
+  devices.push({ id: 'dev-new', role: 'web' })
+  lastWebClaim = { id: 'dev-new', secure: true, at: nowMs + 500 }
+
+  assert.deepEqual(await manager.check({ code: 'CODE-1' }), { result: 'pass', deviceId: 'dev-new', at: nowMs + 500 })
+  assert.equal(manager.hasSession(), false)
+  // Code-scoped replay survives dropped response within TTL
+  assert.deepEqual(await manager.check({ code: 'CODE-1' }), { result: 'pass', deviceId: 'dev-new', at: nowMs + 500 })
+  // Mismatched code or bare check() still answers not-started
+  assert.deepEqual(await manager.check({ code: 'WRONG' }), { result: 'not-started' })
+  assert.deepEqual(await manager.check(), { result: 'not-started' })
+
+  // Replay expires after TTL (60_000 ms)
+  nowMs += 60_000
+  assert.deepEqual(await manager.check({ code: 'CODE-1' }), { result: 'not-started' })
+
+  // Starting a new session immediately clears prior session's terminal replay even within TTL
+  devices.push({ id: 'dev-second', role: 'web' })
+  lastWebClaim = { id: 'dev-second', secure: true, at: nowMs + 100 }
+  const s2 = await manager.start({ publicUrl: 'https://dsh.example.com' })
+  assert.equal(s2.ok, true)
+  // Force a stale session to populate lastTerminal for CODE-2:
+  assert.deepEqual(await manager.check({ code: 'CODE-2' }), { result: 'pending' })
+  devices.push({ id: 'dev-second-claim', role: 'web' })
+  lastWebClaim = { id: 'dev-second-claim', secure: true, at: nowMs + 200 }
+  assert.deepEqual(await manager.check({ code: 'CODE-2' }), { result: 'pass', deviceId: 'dev-second-claim', at: nowMs + 200 })
+  const s3 = await manager.start({ publicUrl: 'https://dsh.example.com' })
+  assert.equal(s3.ok, true)
+  assert.deepEqual(await manager.check({ code: 'CODE-2' }), { result: 'pending' })
+  nowMs += 600_000
+  assert.deepEqual(await manager.check({ code: 'CODE-3' }), { result: 'code-expired' })
+  assert.equal(manager.hasSession(), false)
+  assert.deepEqual(await manager.check({ code: 'CODE-2' }), { result: 'not-started' })
+})

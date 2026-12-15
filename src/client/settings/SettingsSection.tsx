@@ -1907,6 +1907,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                     const expectedNetId = peerRole ? (peerView?.networkId ?? null) : (hostedGateway?.networkId ?? null)
                     if (peerRole && hostedGateway?.networkId !== undefined && (expectedNetId === null || expectedNetId === '' || hostedGateway.networkId !== expectedNetId)) return
                     const expectedRouteId = hostedGateway?.routeId ?? null
+                    const scopeNetworkId = hostedGateway?.networkId === undefined ? undefined : expectedNetId
                     const seq = ++hostedTicketSeqRef.current
                     setHostedTicketBusy(true)
                     setHostedTicketCopied(false)
@@ -1914,7 +1915,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({
-                        ...(expectedNetId ? { networkId: expectedNetId } : {}),
+                        ...(scopeNetworkId ? { networkId: scopeNetworkId } : {}),
                         ...(expectedRouteId ? { routeId: expectedRouteId } : {}),
                       }),
                     })
@@ -1937,8 +1938,8 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                             loginUrl: body.loginUrl,
                             qrDataUrl: qrPngDataUrl(body.loginUrl, { scale: 5, margin: 3 }),
                             expiresAt: body.expiresAt,
-                            networkId: responseNetId ?? expectedNetId,
-                            routeId: responseRouteId ?? expectedRouteId,
+                            ...(responseNetId !== null ? { networkId: responseNetId } : scopeNetworkId ? { networkId: scopeNetworkId } : {}),
+                            ...(responseRouteId !== null ? { routeId: responseRouteId } : expectedRouteId ? { routeId: expectedRouteId } : {}),
                           })
                           setNow(Date.now())
                         }
