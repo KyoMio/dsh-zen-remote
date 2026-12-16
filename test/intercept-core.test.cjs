@@ -584,6 +584,8 @@ test('CLIENT_METHOD_FIELDS and OPTIONAL_CLIENT_METHOD_FIELDS match RELAY_METHODS
   assert.deepEqual(serverTable['workspaceFiles/search'], ['workspaceFileScopeId'])
   assert.deepEqual(serverTable['officeKit/render'], ['workspaceFileScopeId'])
   assert.deepEqual(serverTable['terminal/watch'], ['sessionId'])
+  assert.deepEqual(serverTable['userQuestions/holdTimeout'], ['agentId'])
+  assert.deepEqual(serverTable['userQuestions/watchTimeout'], ['agentId'])
   // Every field either table names is one of the known field types — a typo
   // on either side fails here instead of silently matching itself.
   const KNOWN = new Set([
@@ -593,6 +595,13 @@ test('CLIENT_METHOD_FIELDS and OPTIONAL_CLIENT_METHOD_FIELDS match RELAY_METHODS
   for (const fields of [...Object.values(serverTable), ...Object.values(serverOptionalTable)]) {
     for (const field of fields) assert.ok(KNOWN.has(field), `unknown field type: ${field}`)
   }
+})
+
+test('0.3.0-rc.3: question deadline remotes are bridged with session-scoped fields', () => {
+  assert.deepEqual(CLIENT_METHOD_FIELDS['userQuestions/holdTimeout'], ['agentId'])
+  assert.deepEqual(CLIENT_METHOD_FIELDS['userQuestions/watchTimeout'], ['agentId'])
+  assert.equal(isRemoteWrite('userQuestions/holdTimeout'), true)
+  assert.equal(isRemoteWrite('userQuestions/watchTimeout'), false)
 })
 
 test('diagnostics reports the shape verdict, the self-check and the failure ring', async () => {

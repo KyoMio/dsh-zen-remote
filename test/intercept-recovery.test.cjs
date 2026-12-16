@@ -942,6 +942,7 @@ test('T34-fix: every client-table method classifies read or write; the T31 write
     'goals/clear',
     'agentTeams/setEnabled',
     'userQuestions/answer',
+    'userQuestions/holdTimeout',
     'actionCards/act',
     'commands/execute',
     'agentPresets/select',

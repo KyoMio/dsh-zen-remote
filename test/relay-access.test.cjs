@@ -765,6 +765,7 @@ test('API-2: P0 session-scoped endpoints enforce invoke/stream mode and session 
   for (const [ns, method, args] of [
     ['agentTeams', 'setEnabled', { agentId: 'S-shared', enabled: true }],
     ['userQuestions', 'answer', { agentId: 'S-shared', callId: 'c1', answer: {} }],
+    ['userQuestions', 'holdTimeout', { agentId: 'S-shared', id: 'q1' }],
     ['actionCards', 'act', { agentId: 'S-shared', callId: 'c1', verb: 'confirm' }],
     ['pluginRecommendations', 'describe', { agentId: 'S-shared', callId: 'c1' }],
     ['goals', 'create', { agentId: 'S-shared', request: { title: 'g' } }],
@@ -776,6 +777,7 @@ test('API-2: P0 session-scoped endpoints enforce invoke/stream mode and session 
   }
   for (const [ns, method, args] of [
     ['userQuestions', 'attachWait', { agentId: 'S-shared', callId: 'c1' }],
+    ['userQuestions', 'watchTimeout', { agentId: 'S-shared', id: 'q1' }],
     ['toolResults', 'watch', { request: { sessionId: 'S-shared', toolCallId: 'c1' } }],
   ]) {
     assert.deepEqual(decideStream(ns, method, args, only(['S-shared'])), { allow: true, sessionIds: ['S-shared'] }, `${ns}/${method}`)
