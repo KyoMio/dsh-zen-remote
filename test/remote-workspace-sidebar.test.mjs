@@ -1947,3 +1947,170 @@ test('M30: wholesale sidebar container replacement recovers observer and decorat
   assert.equal(env.doc.head.querySelectorAll('[data-plugin="dsh-zen-remote-workspace-sidebar"]').length, 1)
   assert.equal(statusStore.listenerCount(), 1)
 })
+
+test('M30: simultaneous remote-row and sidebar-container removal with an unrelated tree recovers without touching it', async (t) => {
+  const env = setupEnvironment(t)
+
+  // Another [role="tree"] (a file tree) sits in its own panel outside #root.
+  const filePanel = env.doc.createElement('div')
+  env.doc.body.appendChild(filePanel)
+  const fileTree = env.doc.createElement('div')
+  fileTree.setAttribute('role', 'tree')
+  filePanel.appendChild(fileTree)
+  const fileSection = env.doc.createElement('div')
+  fileTree.appendChild(fileSection)
+  const fileRow = appendTextRow(fileSection, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'file:README.md',
+  }, 'README.md')
+
+  // Workspace sidebar with one local and one remote workspace row.
+  const root = env.doc.createElement('div')
+  root.setAttribute('id', 'root')
+  env.doc.body.appendChild(root)
+  const container1 = env.doc.createElement('div')
+  container1.setAttribute('data-slot', 'sidebar')
+  root.appendChild(container1)
+  const tree1 = env.doc.createElement('div')
+  tree1.setAttribute('role', 'tree')
+  container1.appendChild(tree1)
+  const localSection1 = env.doc.createElement('div')
+  tree1.appendChild(localSection1)
+  const localRow = appendTextRow(localSection1, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:local-1',
+  }, 'Local · Workspace')
+  const remoteSection1 = env.doc.createElement('div')
+  tree1.appendChild(remoteSection1)
+  const oldRemoteRow = appendTextRow(remoteSection1, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:zr~a1b2c3d4~ws-1',
+  }, 'MacStudio · 项目A（离线）')
+
+  const wsList = makeList(() => ({
+    items: [
+      { workspaceId: 'local-1', title: 'Local · Workspace', sessionIds: [] },
+      { workspaceId: 'zr~a1b2c3d4~ws-1', title: 'MacStudio · 项目A（离线）', sessionIds: [] },
+      { workspaceId: 'zr~b2c3d4e5~ws-2', title: 'Studio2 · Project B', sessionIds: [] },
+    ],
+  }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView())
+  const stats = []
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    onSync: (entry) => stats.push(entry),
+    ...desktopOptions(),
+  })
+  await flush()
+
+  assert.equal(textSpanOf(oldRemoteRow).textContent, '项目A')
+  assert.equal(oldRemoteRow.querySelectorAll(`[${WS_DECOR_ATTR}]`).length > 0, true)
+  assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 1)
+  let observer = env.activeObservers()[0]
+  assert.equal(observer.targetNodes.includes(tree1), true)
+  assert.equal(observer.targetNodes.includes(fileTree), false)
+
+  // In the same task React removes the remote row and the whole sidebar container.
+  tree1.removeChild(remoteSection1)
+  root.removeChild(container1)
+  await flush()
+
+  // The detached old row is cleaned even though its tree disconnected in the same batch.
+  assert.equal(oldRemoteRow.isConnected, false)
+  assert.equal(oldRemoteRow.querySelectorAll(`[${WS_DECOR_ATTR}]`).length, 0)
+  assert.equal(oldRemoteRow.querySelectorAll(`[${WS_META_ATTR}]`).length, 0)
+  assert.equal(oldRemoteRow.hasAttribute(WS_ROW_ATTR), false)
+  assert.equal(oldRemoteRow.hasAttribute(WS_STATE_ATTR), false)
+  assert.equal(textSpanOf(oldRemoteRow).getAttribute(WS_TITLE_ATTR), null)
+  assert.equal(textSpanOf(oldRemoteRow).textContent, 'MacStudio · 项目A（离线）')
+  assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 0)
+  assert.equal(env.doc.head.querySelectorAll('[data-plugin="dsh-zen-remote-workspace-sidebar"]').length, 0)
+  assert.equal(statusStore.listenerCount(), 0)
+
+  // The observer waits on the stable mount point, never on the unrelated file tree.
+  observer = env.activeObservers()[0]
+  assert.equal(observer.targetNodes.includes(fileTree), false, 'must not bind to the unrelated file tree')
+  assert.equal(observer.targetNodes.includes(filePanel), false)
+  assert.equal(observer.targetNodes.includes(tree1), false)
+  assert.equal(observer.targetNodes.includes(root), true, 'falls back to the #root mount point')
+  const mountRootEntry = observer.targets.find((entry) => entry.target === root)
+  assert.equal(mountRootEntry.options.childList, true)
+  assert.equal(mountRootEntry.options.subtree, true)
+
+  // The unrelated file tree stays inert and its own mutations do not disturb the mount observer.
+  assert.equal(textSpanOf(fileRow).textContent, 'README.md')
+  assert.equal(fileRow.querySelectorAll(`[${WS_DECOR_ATTR}]`).length, 0)
+  const syncsBeforeFileMutation = stats.length
+  const fileSection2 = env.doc.createElement('div')
+  fileTree.appendChild(fileSection2)
+  appendTextRow(fileSection2, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'file:notes.md',
+  }, 'notes.md')
+  await flush()
+  assert.equal(stats.length, syncsBeforeFileMutation)
+  assert.equal(env.activeObservers()[0], observer)
+
+  // New workspace sidebar mounts with the old row reused as a local row plus a new remote row.
+  oldRemoteRow.setAttribute('data-row-key', 'workspace:local-reused')
+  textSpanOf(oldRemoteRow).firstChild.nodeValue = 'Reused · Local'
+  const container2 = env.doc.createElement('div')
+  container2.setAttribute('data-slot', 'sidebar')
+  root.appendChild(container2)
+  const tree2 = env.doc.createElement('div')
+  tree2.setAttribute('role', 'tree')
+  container2.appendChild(tree2)
+  const localSection2 = env.doc.createElement('div')
+  tree2.appendChild(localSection2)
+  localSection2.appendChild(oldRemoteRow)
+  const remoteSection2 = env.doc.createElement('div')
+  tree2.appendChild(remoteSection2)
+  const newRemoteRow = appendTextRow(remoteSection2, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:zr~b2c3d4e5~ws-2',
+  }, 'Studio2 · Project B')
+  await flush()
+
+  // Reused local row keeps no remote decorations.
+  assert.equal(oldRemoteRow.isConnected, true)
+  assert.equal(textSpanOf(oldRemoteRow).textContent, 'Reused · Local')
+  assert.equal(oldRemoteRow.querySelectorAll(`[${WS_DECOR_ATTR}]`).length, 0)
+  assert.equal(oldRemoteRow.querySelectorAll(`[${WS_META_ATTR}]`).length, 0)
+  assert.equal(oldRemoteRow.hasAttribute(WS_ROW_ATTR), false)
+  assert.equal(oldRemoteRow.hasAttribute(WS_STATE_ATTR), false)
+  assert.equal(textSpanOf(oldRemoteRow).getAttribute(WS_TITLE_ATTR), null)
+  assert.equal(localRow.isConnected, false)
+
+  // New remote row gets the full decoration again.
+  assert.equal(textSpanOf(newRemoteRow).textContent, 'Project B')
+  assert.equal(newRemoteRow.getAttribute(WS_ROW_ATTR), '1')
+  assert.equal(newRemoteRow.getAttribute(WS_STATE_ATTR), 'online')
+  const meta = newRemoteRow.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'meta')
+  assert.notEqual(meta, undefined)
+  const host = meta.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'host')
+  const status = meta.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'status')
+  assert.equal(host.textContent, 'Studio2')
+  assert.equal(host.textContent.includes('DSH'), false)
+  assert.equal(status.getAttribute(WS_STATE_ATTR), 'online')
+  assert.ok(meta.children.indexOf(host) < meta.children.indexOf(status))
+  const headers = env.doc.querySelectorAll(`[${HEADER_ATTR}]`)
+  assert.equal(headers.length, 1)
+  assert.match(headers[0].textContent, /1 \/ 1 在线/)
+  assert.equal(env.doc.head.querySelectorAll('[data-plugin="dsh-zen-remote-workspace-sidebar"]').length, 1)
+  assert.equal(statusStore.listenerCount(), 1)
+
+  const treeObserver = env.activeObservers()[0]
+  assert.equal(treeObserver.targetNodes.includes(tree2), true)
+  assert.equal(treeObserver.targetNodes.includes(container2), true)
+  assert.equal(treeObserver.targetNodes.includes(root), true)
+  assert.equal(treeObserver.targetNodes.includes(fileTree), false)
+})
