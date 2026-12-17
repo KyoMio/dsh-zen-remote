@@ -589,6 +589,7 @@ export class PeerEdgeRelay {
   readonly #edgeMaxFrameBytes = new Map<string, number>()
   readonly #health = new Map<string, RelayHealth>()
   readonly #observationTags = new Map<string, string | null>()
+  readonly #identityRejectedRelays = new Set<string>()
   readonly #dialScopes = new Set<DialCancellation>()
   #localEgressTag: string | null = null
   readonly #vantagePenaltyMs: number
@@ -965,6 +966,7 @@ export class PeerEdgeRelay {
     if (hdr === null) return null
     const route = this.#routes.get(hdr.dstNodeId)
     if (route === undefined || route.expiresAt <= Date.now()) return null
+    if (this.#identityRejectedRelays.has(route.relayId)) return null
     const blocked = this.#blocked.get(hdr.dstNodeId)
     if (blocked?.generation === route.generation && blocked.until > Date.now()) return null
     const sender = this.#senders.get(route.relayId)
@@ -989,7 +991,9 @@ export class PeerEdgeRelay {
     epoch = this.#epoch,
     cancellation?: DialCancellation,
   ): Promise<string | null> {
-    if (epoch !== this.#epoch || cancellation?.cancelled === true) return Promise.resolve(null)
+    if (this.#identityRejectedRelays.has(relayId) || epoch !== this.#epoch || cancellation?.cancelled === true) {
+      return Promise.resolve(null)
+    }
     const requestId = randomBytes(12).toString('hex')
     return new Promise((resolve) => {
       let settled = false
@@ -1015,7 +1019,7 @@ export class PeerEdgeRelay {
   }
 
   #openReceiveAttempt(ep: Endpoint, epoch: number, cancellation: DialCancellation): ReceiveAttempt | null {
-    if (epoch !== this.#epoch || cancellation.cancelled) return null
+    if (this.#identityRejectedRelays.has(ep.relayId) || epoch !== this.#epoch || cancellation.cancelled) return null
     const url = new URL('/edge/v1/ws', ep.origin)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
     let ws: WsClient
@@ -1202,7 +1206,7 @@ export class PeerEdgeRelay {
   }
 
   async #dialSend(ep: Endpoint, epoch: number, cancellation: DialCancellation): Promise<Dialed | null> {
-    if (epoch !== this.#epoch || cancellation.cancelled) return null
+    if (this.#identityRejectedRelays.has(ep.relayId) || epoch !== this.#epoch || cancellation.cancelled) return null
     const ticket = await this.#ticket(ep.relayId, 'send', epoch, cancellation)
     if (ticket === null || epoch !== this.#epoch || cancellation.cancelled) return null
     const url = new URL('/edge/v1/ws', ep.origin)
@@ -1288,6 +1292,7 @@ export class PeerEdgeRelay {
   }
 
   #sender(relayId: string): Promise<WsClient | null> {
+    if (this.#identityRejectedRelays.has(relayId)) return Promise.resolve(null)
     const existing = this.#senders.get(relayId)
     if (existing?.state === 'open') return Promise.resolve(existing)
     const shared = this.#dialing.get(relayId)
@@ -1416,11 +1421,12 @@ export class PeerEdgeRelay {
   }
 
   async #dialCandidates(candidates: Endpoint[], epoch: number): Promise<{ selected: Endpoint; dialed: Dialed } | null> {
-    if (candidates.length === 0) return null
+    const allowed = candidates.filter((ep) => !this.#identityRejectedRelays.has(ep.relayId))
+    if (allowed.length === 0) return null
     const cancellation = new DialCancellation()
     this.#dialScopes.add(cancellation)
     try {
-      let remaining = [...candidates]
+      let remaining = [...allowed]
       while (remaining.length > 0) {
         if (epoch !== this.#epoch || cancellation.cancelled) return null
         const winner = await this.#raceChallenge(remaining, epoch, cancellation)
@@ -1464,7 +1470,7 @@ export class PeerEdgeRelay {
     })
     const pending = (async () => {
       const endpoints = [...this.#catalog.values()]
-      const identityRejected = new Set<string>()
+      const rejectedThisRound = new Set<string>()
       const probeOne = (ep: Endpoint): Promise<EdgeProbeInput | null> => {
         if (abort.signal.aborted || Date.now() >= roundDeadlineAt) return Promise.resolve(null)
         return new Promise((resolve) => {
@@ -1493,10 +1499,14 @@ export class PeerEdgeRelay {
       const samples = await Promise.all(endpoints.map(async (ep) => {
         const raw = await probeOne(ep)
         const normalized = normalizeProbe(raw, ep.relayId)
-        if (normalized.identityRejected) identityRejected.add(ep.relayId)
+        if (normalized.identityRejected) rejectedThisRound.add(ep.relayId)
         return normalized.sample === null ? null : { ...ep, sample: normalized.sample }
       }))
       if (this.#epoch !== epoch) return
+      for (const relayId of rejectedThisRound) this.#identityRejectedRelays.add(relayId)
+      for (const sample of samples) {
+        if (sample !== null) this.#identityRejectedRelays.delete(sample.relayId)
+      }
       const tags = new Map<string, string | null>()
       for (let i = 0; i < endpoints.length; i += 1) {
         tags.set(endpoints[i]!.relayId, samples[i]?.sample.egressTag ?? null)
@@ -1517,7 +1527,7 @@ export class PeerEdgeRelay {
             scoreMs: Math.round(sample.sample.scoreMs),
           }),
           vantageMismatch: mismatches.has(relayId),
-          ...(identityRejected.has(relayId) ? { identityRejected: true } : {}),
+          ...(this.#identityRejectedRelays.has(relayId) ? { identityRejected: true } : {}),
         }
       })
       const now = Date.now()
@@ -1535,7 +1545,7 @@ export class PeerEdgeRelay {
       const old = this.#receiver
       const preferredId = this.#preferredRelayId
       const preferredEndpoint = preferredId === null ? undefined : this.#catalog.get(preferredId)
-      const preferredRejected = preferredId !== null && identityRejected.has(preferredId)
+      const preferredRejected = preferredId !== null && this.#identityRejectedRelays.has(preferredId)
       let candidates: Endpoint[]
       if (preferredId !== null && preferredEndpoint !== undefined) {
         if (old !== null && old.ws.state === 'open' && old.relayId === preferredId) {
@@ -1676,6 +1686,7 @@ export class PeerEdgeRelay {
     this.#observations = []
     this.#observationTags.clear()
     this.#health.clear()
+    this.#identityRejectedRelays.clear()
     this.#localEgressTag = null
     this.#recoveryUntil = 0
     this.#routes.clear()
