@@ -205,6 +205,29 @@ function skipHtmlComment(text, from) {
 }
 const RAW_TEXT_TAGS = new Set(['script', 'style', 'title', 'textarea'])
 const FOREIGN_ROOT_TAGS = new Set(['svg', 'math'])
+function isSelfClosingTag(attrs) {
+  const s = String(attrs || '')
+  let i = 0
+  while (i < s.length) {
+    const ch = s.charAt(i)
+    if (/\s/.test(ch)) { i += 1; continue }
+    if (ch === '/') return i === s.length - 1
+    if (ch === '=') { i += 1; continue }
+    while (i < s.length && !/[\s/=>]/.test(s.charAt(i))) i += 1
+    while (i < s.length && /\s/.test(s.charAt(i))) i += 1
+    if (s.charAt(i) !== '=') continue
+    i += 1
+    while (i < s.length && /\s/.test(s.charAt(i))) i += 1
+    const quote = s.charAt(i)
+    if (quote === '"' || quote === "'") {
+      const closeQuote = s.indexOf(quote, i + 1)
+      i = closeQuote < 0 ? s.length : closeQuote + 1
+    } else {
+      while (i < s.length && !/\s/.test(s.charAt(i))) i += 1
+    }
+  }
+  return false
+}
 function eachHtmlTag(html, fn, includeClosing) {
   const text = String(html || '')
   const len = text.length
@@ -236,9 +259,11 @@ function eachHtmlTag(html, fn, includeClosing) {
     if (openEnd < 0) break
     const attrs = text.slice(nameEnd, openEnd)
     const tag = { name: tagName, attrs, start: lt, end: openEnd + 1, closeStart: -1, closeEnd: -1 }
-    const selfClosing = /\/$/.test(attrs)
-    const isRawText = !selfClosing && RAW_TEXT_TAGS.has(tagName) &&
-      (nameEnd === len || /[\s/>]/.test(text.charAt(nameEnd))) &&
+    const htmlRawText = RAW_TEXT_TAGS.has(tagName) &&
+      (nameEnd === len || /[\s/>]/.test(text.charAt(nameEnd)))
+    let selfClosing = isSelfClosingTag(attrs)
+    if (foreignDepth === 0 && htmlRawText) selfClosing = false
+    const isRawText = !selfClosing && htmlRawText &&
       !(foreignDepth > 0 && tagName === 'title')
     if (isRawText) {
       const closeRe = new RegExp('</' + tagName + '\\s*>', 'gi')
