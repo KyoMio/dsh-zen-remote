@@ -3007,3 +3007,79 @@ test('KMN-26: reload-cert clears stale hosted VAPID fallback on missing subject,
     await stopAll(target, gw.child)
   }
 })
+
+test('KMN-25: invalid configured LAN_GATE_VAPID_SUBJECT does not crash gateway startup', async () => {
+  const target = await startMockTarget(0)
+  const gw = startGateway(0, target.address().port, { LAN_GATE_VAPID_SUBJECT: 'https://test.invalid:badport' })
+  const port = await gw.ready
+  try {
+    const status = JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+    assert.equal(status.vapidSubjectStatus, 'missing')
+    assert.equal(status.vapidSubject, 'mailto:admin@localhost', 'missing status uses the safe placeholder for web-push')
+  } finally {
+    await stopAll(target, gw.child)
+  }
+})
+
+test('KMN-26: reload-cert VAPID clear/update failure returns 500 and rolls back hosted state', async () => {
+  const preloadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-vapid-reload-preload-'))
+  const preloadPath = path.join(preloadDir, 'preload.cjs')
+  fs.writeFileSync(preloadPath, [
+    "const Module = require('node:module')",
+    'const origLoad = Module._load',
+    'let placeholderCalls = 0',
+    'Module._load = function (request, parent, isMain) {',
+    '  const mod = origLoad.apply(this, arguments)',
+    "  if (request === 'web-push' && mod && typeof mod.setVapidDetails === 'function' && !mod.__zrWrapped) {",
+    '    const origSet = mod.setVapidDetails.bind(mod)',
+    '    mod.setVapidDetails = function (subject, pub, priv) {',
+    "      if (typeof subject === 'string' && subject.includes('boom-')) throw new Error('forced boom failure')",
+    "      if (subject === 'mailto:admin@localhost') {",
+    '        placeholderCalls += 1',
+    "        if (placeholderCalls > 1) throw new Error('forced placeholder failure')",
+    '      }',
+    '      return origSet(subject, pub, priv)',
+    '    }',
+    '    mod.__zrWrapped = true',
+    '  }',
+    '  return mod',
+    '}',
+  ].join('\n'))
+  const target = await startMockTarget(0)
+  const gw = startGateway(0, target.address().port, { NODE_OPTIONS: `--require ${preloadPath}` })
+  const port = await gw.ready
+  try {
+    const statusOf = async () => JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+    const reload = (body) => request(port, { method: 'POST', path: '/lan-gate/hosted/reload-cert', body })
+    const applied = await reload({ mode: 'gateway-tls', routeId: 'r1', fqdn: 'a.example.test', vapidSubject: 'mailto:ok-hosted@example.test' })
+    assert.equal(applied.status, 200)
+    let status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'hosted-fallback')
+    assert.equal(status.vapidSubject, 'mailto:ok-hosted@example.test')
+
+    const boom = await reload({ mode: 'gateway-tls', routeId: 'r1', fqdn: 'a.example.test', vapidSubject: 'mailto:boom-hosted@example.test' })
+    assert.equal(boom.status, 500)
+    assert.equal(JSON.parse(boom.body).ok, false)
+    status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'hosted-fallback')
+    assert.equal(status.vapidSubject, 'mailto:ok-hosted@example.test', 'failed hosted update keeps the previous subject')
+
+    const clearFail = await reload({ clear: true })
+    assert.equal(clearFail.status, 500)
+    assert.equal(JSON.parse(clearFail.body).ok, false)
+    status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'hosted-fallback', 'failed clear keeps the hosted fallback')
+    assert.equal(status.vapidSubject, 'mailto:ok-hosted@example.test')
+    assert.equal(status.hosted.routeId, 'r1', 'failed clear must not mutate hosted route state')
+    assert.equal(status.hosted.fqdn, 'a.example.test')
+
+    const emptyFail = await reload({ mode: 'gateway-tls', routeId: 'r1', fqdn: 'a.example.test' })
+    assert.equal(emptyFail.status, 500)
+    status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'hosted-fallback')
+    assert.equal(status.vapidSubject, 'mailto:ok-hosted@example.test')
+  } finally {
+    await stopAll(target, gw.child)
+    fs.rmSync(preloadDir, { recursive: true, force: true })
+  }
+})

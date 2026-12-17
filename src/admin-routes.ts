@@ -128,6 +128,17 @@ function publicConfigSnapshot(snapshot: AdminConfigSnapshot): AdminPublicConfig 
   }
 }
 
+function redactVapidConfig(config: AdminPublicConfig): AdminPublicConfig {
+  const values = { ...config.values } as Record<string, unknown>
+  const sources = { ...config.sources } as Record<string, unknown>
+  delete values.vapidSubject
+  delete sources.vapidSubject
+  return {
+    values: values as AdminPublicConfig['values'],
+    sources: sources as AdminPublicConfig['sources'],
+  }
+}
+
 export interface AdminHandlerOptions {
   /** The connection service's admit, injected by apply(); tests fake it. */
   admit: (req: IncomingMessage) => AdminAdmission
@@ -376,12 +387,13 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
   const vapidSubject = childAuthoritative && childVapidStatus !== undefined
     ? (gatewayVapidSubject ?? fallbackVapid.vapidSubject)
     : (vapid?.vapidSubject ?? gatewayVapidSubject ?? fallbackVapid.vapidSubject)
+  const responseConfig = viaGateway ? redactVapidConfig(config) : config
   responseJson(res, 200, {
     ok: true,
     gateway,
     gatewayReachable,
     gatewayStatus,
-    config,
+    config: responseConfig,
     viaGateway,
     vapidSubjectStatus,
     ...(viaGateway ? {} : { vapidSubject }),

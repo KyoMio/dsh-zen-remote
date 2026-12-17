@@ -92,8 +92,8 @@ export function apply(ctx, config) {
     return { env, values }
   }
 
-  const scheduleCrashRestart = (spawnedAt, outcome, hostedFlag, spawnedHandle) => {
-    if (disposed || config?.autoRestart === false) return
+  const scheduleCrashRestart = (spawnedAt, outcome, hostedFlag, spawnedHandle, myGen) => {
+    if (disposed || myGen !== generation || config?.autoRestart === false) return
     const supervised = Boolean(config && typeof config === 'object' && config.supervise === true)
     const crashed = outcome === null || (outcome.exitCode ?? 0) !== 0 || outcome.signal !== null
     if (!supervised && !crashed) return
@@ -105,7 +105,7 @@ export function apply(ctx, config) {
     crashTimes.push(now)
     if (crashTimes.length >= 5) {
       console.error(`[dsh-zen-remote-gateway] crash loop detected (${crashTimes.length} exits in 60s), pausing restarts`)
-      try { config?.gatewayEvent?.('crash-loop', { crashes: crashTimes.length }) } catch (e) {}
+      try { config?.gatewayEvent?.('crash-loop', { crashes: crashTimes.length, generation: myGen }) } catch (e) {}
       return
     }
     const delays = [1000, 2000, 4000, 8000, 15000]
@@ -113,7 +113,7 @@ export function apply(ctx, config) {
     clearRestartTimer()
     restartTimer = setTimeout(() => {
       restartTimer = null
-      if (!disposed) void start(hostedFlag)
+      if (!disposed && myGen === generation) void start(hostedFlag)
     }, delayMs)
     if (typeof restartTimer.unref === 'function') restartTimer.unref()
   }
@@ -194,20 +194,24 @@ export function apply(ctx, config) {
       starting = false
       running = true
       const spawnedAt = Date.now()
-      try { config?.gatewayEvent?.('spawn', { port: values.port, generation: myGen }) } catch (e) {}
       const spawnedHandle = handle
+      try { config?.gatewayEvent?.('spawn', { port: values.port, generation: myGen }) } catch (e) {}
       handle.done.then((outcome) => {
-        const unexpected = !disposed && running && handle === spawnedHandle && myGen === generation
+        const active = handle === spawnedHandle && myGen === generation
+        if (!active) return
+        const unexpected = !disposed && running
         if (handle === spawnedHandle) running = false
         console.log(`[dsh-zen-remote-gateway] gateway exited code=${outcome.exitCode} signal=${outcome.signal}`)
-        try { config?.gatewayEvent?.('exit', { code: outcome.exitCode, signal: outcome.signal }) } catch (e) {}
-        if (unexpected) scheduleCrashRestart(spawnedAt, outcome, hostedFlag, spawnedHandle)
+        try { config?.gatewayEvent?.('exit', { code: outcome.exitCode, signal: outcome.signal, generation: myGen }) } catch (e) {}
+        if (unexpected) scheduleCrashRestart(spawnedAt, outcome, hostedFlag, spawnedHandle, myGen)
       }).catch((err) => {
-        const unexpected = !disposed && running && handle === spawnedHandle && myGen === generation
+        const active = handle === spawnedHandle && myGen === generation
+        if (!active) return
+        const unexpected = !disposed && running
         if (handle === spawnedHandle) running = false
         console.error(`[dsh-zen-remote-gateway] spawn failed: ${String(err && err.message || err)}`)
-        try { config?.gatewayEvent?.('exit', { error: String(err && err.message || err) }) } catch (e) {}
-        if (unexpected) scheduleCrashRestart(spawnedAt, null, hostedFlag, spawnedHandle)
+        try { config?.gatewayEvent?.('exit', { error: String(err && err.message || err), generation: myGen }) } catch (e) {}
+        if (unexpected) scheduleCrashRestart(spawnedAt, null, hostedFlag, spawnedHandle, myGen)
       })
       if (timer) {
         // 子进程输出读两拍（T17b-fix）：1.5s 的一拍是老习惯，但网关遇到端口
@@ -220,7 +224,8 @@ export function apply(ctx, config) {
         // 宁可跳过也不重印整段尾——网关输出量级（131072 上限）远达不到。
         const offsets = { stdout: 0, stderr: 0 }
         const drainOnce = () => {
-          const collected = handle && handle.collected
+          if (disposed || myGen !== generation || handle !== spawnedHandle) return
+          const collected = spawnedHandle && spawnedHandle.collected
           if (!collected) return
           const streams = [
             ['stdout', (text) => console.log(`[dsh-zen-remote-gateway] ${text}`)],
@@ -235,6 +240,7 @@ export function apply(ctx, config) {
               if (stream === 'stdout') {
                 const m = read.text.match(/\[lan-gate\] listening on \S+:(\d+)/)
                 if (m) {
+                  if (disposed || myGen !== generation || handle !== spawnedHandle) return
                   const boundPort = Number(m[1])
                   try { config?.onGatewayPort?.(boundPort, myGen) } catch (e) {}
                 }
@@ -254,6 +260,7 @@ export function apply(ctx, config) {
 
   const stopChild = () => {
     clearRestartTimer()
+    const stoppedGen = generation
     generation += 1
     starting = false
     running = false
@@ -263,7 +270,7 @@ export function apply(ctx, config) {
       const h = handle
       handle = null
       try { h.terminate() } catch (e) {}
-      try { config?.gatewayEvent?.('exit', { code: 0, signal: 'SIGTERM' }) } catch (e) {}
+      try { config?.gatewayEvent?.('exit', { code: 0, signal: 'SIGTERM', generation: stoppedGen }) } catch (e) {}
     }
   }
 

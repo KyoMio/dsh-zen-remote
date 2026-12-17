@@ -1020,6 +1020,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   let servingHostedVapidSubject: (() => string | undefined) | undefined
   let oauthVapidSubject: string | undefined
   let confirmedOAuthVapid: string | undefined
+  let oauthVapidMaybeDirty = false
+  let oauthVapidWritePending = false
   let gatewayInstanceGen = 0
   let gatewayBindingKey: string | undefined
   let syncServingVapidSubject: (() => Promise<void>) | undefined
@@ -1189,26 +1191,31 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     }
     const gatewayEvent = (event: 'spawn' | 'exit' | 'crash-loop', detail: Record<string, unknown>): void => {
       try {
+        const reportedGen = typeof detail.generation === 'number' && Number.isInteger(detail.generation) && detail.generation > 0
+          ? detail.generation
+          : undefined
         if (event === 'spawn') {
-          const reportedGen = typeof detail.generation === 'number' && Number.isInteger(detail.generation) && detail.generation > 0
-            ? detail.generation
-            : gatewayInstanceGen + 1
-          gatewayInstanceGen = reportedGen
+          if (reportedGen !== undefined && reportedGen <= gatewayInstanceGen) return
+          gatewayInstanceGen = reportedGen ?? gatewayInstanceGen + 1
           liveGatewayPort = undefined
           gatewayBindingKey = undefined
           confirmedOAuthVapid = undefined
+          oauthVapidMaybeDirty = false
+          oauthVapidWritePending = false
           ring.push('info', 'gateway spawned (port=%s)', String(detail.port ?? '?'))
         }
-        else if (event === 'crash-loop') {
+        else {
+          if (reportedGen !== undefined && reportedGen !== gatewayInstanceGen) return
           liveGatewayPort = undefined
           gatewayBindingKey = undefined
           confirmedOAuthVapid = undefined
-          ring.push('warn', 'gateway crash loop circuit open (crashes=%s)', String(detail.crashes ?? '?'))
-        } else {
-          liveGatewayPort = undefined
-          gatewayBindingKey = undefined
-          confirmedOAuthVapid = undefined
-          ring.push('warn', 'gateway exited (code=%s signal=%s error=%s)', String(detail.code ?? '—'), String(detail.signal ?? '—'), String(detail.error ?? '—'))
+          oauthVapidMaybeDirty = false
+          oauthVapidWritePending = false
+          if (event === 'crash-loop') {
+            ring.push('warn', 'gateway crash loop circuit open (crashes=%s)', String(detail.crashes ?? '?'))
+          } else {
+            ring.push('warn', 'gateway exited (code=%s signal=%s error=%s)', String(detail.code ?? '—'), String(detail.signal ?? '—'), String(detail.error ?? '—'))
+          }
         }
       } catch { /* the ring must never break the wiring */ }
     }
@@ -1242,6 +1249,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         if (gatewayBindingKey !== key) {
           gatewayBindingKey = key
           confirmedOAuthVapid = undefined
+          oauthVapidMaybeDirty = false
+          oauthVapidWritePending = false
         }
         void syncServingVapidSubject?.()
       },
@@ -1524,10 +1533,15 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     } | undefined
     let oauthProfileInFlight: { key: string; requestId: number } | undefined
     let oauthProfileRequestSeq = 0
+    let oauthVapidSyncRunning = false
+    let oauthVapidSyncQueued = false
+    let oauthVapidSyncPromise: Promise<void> | undefined
     disposeVapidSync = () => {
       servingVapidAlive = false
       oauthProfileRequestSeq += 1
       oauthProfileInFlight = undefined
+      oauthVapidSyncQueued = false
+      oauthVapidWritePending = false
       oauthVapidClient.reset()
     }
     const confirmedGatewayBinding = (): { key: string; port: number } | undefined => {
@@ -1565,7 +1579,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         return { ok: false }
       }
     }
-    syncServingVapidSubject = async (): Promise<void> => {
+    const runVapidSyncOnce = async (): Promise<void> => {
       if (!servingVapidAlive) return
       try {
         const configuredAtStart = resolveConfig(config, readFileConfig(), process.env).values.vapidSubject
@@ -1672,38 +1686,84 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         if (binding === undefined) return
 
         if (desired !== undefined) {
-          if (confirmedOAuthVapid === desired) return
-          const result = await postVapidSubject(binding, { vapidSubject: desired, source: 'oauth-auto' })
+          if (confirmedOAuthVapid === desired && !oauthVapidMaybeDirty) return
+          oauthVapidMaybeDirty = true
+          oauthVapidWritePending = true
+          let result: Awaited<ReturnType<typeof postVapidSubject>>
+          try {
+            result = await postVapidSubject(binding, { vapidSubject: desired, source: 'oauth-auto' })
+          } finally {
+            if (gatewayBindingKey === binding.key) oauthVapidWritePending = false
+          }
           if (!servingVapidAlive) return
           if (gatewayBindingKey !== binding.key) return
-          if (confirmedOAuthVapid === desired) return
           const latestConfigured = resolveConfig(config, readFileConfig(), process.env).values.vapidSubject
           const latestRecord = readPairingOAuth(oauthVapidStateFile)
           const latestKey = latestRecord !== undefined && latestRecord.expiresAt > Date.now()
             ? oauthRecordKey(latestRecord)
             : undefined
+          const stateChanged = isRoutableVapidSubject(latestConfigured) || latestKey !== desiredKey
           if (
             result.ok
             && result.vapidSubjectStatus === 'oauth-auto'
             && result.vapidSubject === desired
-            && !isRoutableVapidSubject(latestConfigured)
-            && latestKey === desiredKey
+            && !stateChanged
             && oauthVapidSubject === desired
           ) {
             confirmedOAuthVapid = desired
+            oauthVapidMaybeDirty = false
             ring.push('info', 'vapid subject auto-filled from the official account email')
+          } else if (stateChanged) {
+            oauthVapidSyncQueued = true
           }
           return
         }
 
-        if (confirmedOAuthVapid === undefined) return
-        const result = await postVapidSubject(binding, { clearOAuth: true })
+        if (confirmedOAuthVapid === undefined && !oauthVapidMaybeDirty) return
+        oauthVapidMaybeDirty = true
+        oauthVapidWritePending = true
+        let clearResult: Awaited<ReturnType<typeof postVapidSubject>>
+        try {
+          clearResult = await postVapidSubject(binding, { clearOAuth: true })
+        } finally {
+          if (gatewayBindingKey === binding.key) oauthVapidWritePending = false
+        }
         if (!servingVapidAlive) return
         if (gatewayBindingKey !== binding.key) return
-        if (result.ok && result.vapidSubjectStatus !== 'oauth-auto') {
+        if (clearResult.ok && clearResult.vapidSubjectStatus !== 'oauth-auto') {
           confirmedOAuthVapid = undefined
+          oauthVapidMaybeDirty = false
+        }
+        const afterClearRecord = readPairingOAuth(oauthVapidStateFile)
+        const afterClearConfigured = resolveConfig(config, readFileConfig(), process.env).values.vapidSubject
+        if (
+          afterClearRecord !== undefined
+          && afterClearRecord.expiresAt > Date.now()
+          && !isRoutableVapidSubject(afterClearConfigured)
+        ) {
+          oauthVapidSyncQueued = true
         }
       } catch { /* the optional auto-fill must never break the row */ }
+    }
+    syncServingVapidSubject = (): Promise<void> => {
+      if (oauthVapidSyncRunning) {
+        oauthVapidSyncQueued = true
+        return oauthVapidSyncPromise ?? Promise.resolve()
+      }
+      oauthVapidSyncRunning = true
+      const run = (async () => {
+        try {
+          do {
+            oauthVapidSyncQueued = false
+            await runVapidSyncOnce()
+          } while (oauthVapidSyncQueued && servingVapidAlive)
+        } finally {
+          oauthVapidSyncRunning = false
+          oauthVapidSyncPromise = undefined
+        }
+      })()
+      oauthVapidSyncPromise = run
+      return run
     }
     const buildRuntime = async () => {
       const lanAddresses = detectLanCandidates()

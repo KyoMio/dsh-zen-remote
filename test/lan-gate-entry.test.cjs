@@ -352,3 +352,82 @@ test('D23-3: lan-gate awaits loader.await() when webserver/entry-url is register
     else process.env.LAN_GATE_UPSTREAM_TOKEN_URL = savedToken
   }
 })
+
+test('M23: stale handle exit and delayed stdout drain never emit events for a superseded generation', async () => {
+  const entry = await loadEntry()
+  const timers = []
+  const events = []
+  const ports = []
+  const handles = []
+  let control
+  let resolveExecutable
+  const makeCollector = () => {
+    let pending = ''
+    return {
+      push(text) { pending = text },
+      readFrom(offset) {
+        if (offset > 0 || pending === '') return { text: '', nextOffset: offset }
+        const text = pending
+        pending = ''
+        return { text, nextOffset: offset + text.length }
+      },
+    }
+  }
+  const ctx = {
+    webServer: { port: 3999 },
+    connection: { authenticatedUrl: (url) => `${url}?token=t` },
+    get(name) {
+      return name === 'timer' ? { timeout(fn, ms) { timers.push({ fn, ms, generation: handles.length }) } } : undefined
+    },
+    effect(fn) { return fn() },
+    subprocess: {
+      resolveExecutable: () => new Promise((resolve) => { resolveExecutable = resolve }),
+      spawn() {
+        let resolveDone
+        const done = new Promise((resolve) => { resolveDone = resolve })
+        const handle = {
+          collected: { stdout: makeCollector(), stderr: makeCollector() },
+          terminate() {},
+          done,
+          resolveDone,
+        }
+        handles.push(handle)
+        return handle
+      },
+    },
+  }
+  entry.apply(ctx, {
+    onGatewayControl(ctrl) { control = ctrl },
+    gatewayEvent(event, detail) { events.push({ event, detail }) },
+    onGatewayPort(port, gen) { ports.push({ port, gen }) },
+  })
+  resolveExecutable(process.execPath)
+  await FLUSH()
+  await FLUSH()
+  assert.equal(handles.length, 1)
+  assert.deepEqual(events.map((e) => [e.event, e.detail.generation]), [['spawn', 1]])
+
+  control.ensureStarted({ hosted: true })
+  resolveExecutable(process.execPath)
+  await FLUSH()
+  await FLUSH()
+  assert.equal(handles.length, 2)
+  assert.deepEqual(events.map((e) => [e.event, e.detail.generation]), [['spawn', 1], ['exit', 1], ['spawn', 3]])
+
+  // A delayed exit from the old handle must not emit an event for generation 1 again.
+  handles[0].resolveDone({ exitCode: 0, signal: null })
+  await FLUSH()
+  await FLUSH()
+  assert.deepEqual(events.map((e) => [e.event, e.detail.generation]), [['spawn', 1], ['exit', 1], ['spawn', 3]])
+
+  // Old generation stdout drain must be ignored; the active handle still reports its port.
+  handles[0].collected.stdout.push('[lan-gate] listening on 127.0.0.1:4444\n')
+  const oldDrains = timers.filter((t) => t.generation === 1)
+  for (const t of oldDrains) t.fn()
+  assert.deepEqual(ports, [], 'stale stdout output must not report a port')
+
+  handles[1].collected.stdout.push('[lan-gate] listening on 127.0.0.1:5555\n')
+  const newDrains = timers.filter((t) => t.generation === 2)
+  for (const t of newDrains) t.fn()
+  assert.deepEqual(ports, [{ port: 5555, gen: 3 }])
+})
