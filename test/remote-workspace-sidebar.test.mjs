@@ -625,6 +625,11 @@ function setupEnvironment(t) {
       if (existing !== undefined) existing.options = options
       else this.targets.push({ target, options })
     }
+    takeRecords() {
+      const records = this.queue
+      this.queue = []
+      return records
+    }
     disconnect() {
       this.targets = []
       this.queue = []
@@ -2387,4 +2392,205 @@ test('M29/M30: same-batch row key reuse moves remote ownership from tree A to tr
   await flush()
   assert.equal(textSpanOf(rowB).textContent, 'Project B')
   assert.equal(textSpanOf(rowA).textContent, 'Local · Reused')
+})
+
+test('M29/M30: switching trees drains pending removal records before disconnecting the old observer', async (t) => {
+  const env = setupEnvironment(t)
+
+  const treeA = env.doc.createElement('div')
+  treeA.setAttribute('role', 'tree')
+  env.doc.body.appendChild(treeA)
+  const sectionA = env.doc.createElement('div')
+  treeA.appendChild(sectionA)
+  const rowA = appendTextRow(sectionA, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:zr~a1b2c3d4~ws-1',
+  }, 'MacStudio · 项目A（离线）')
+  const sessionA = appendTextRow(sectionA, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'session:zr~a1b2c3d4~sess-1',
+  }, 'Remote session')
+
+  const treeB = env.doc.createElement('div')
+  treeB.setAttribute('role', 'tree')
+  env.doc.body.appendChild(treeB)
+  const sectionB = env.doc.createElement('div')
+  treeB.appendChild(sectionB)
+  const rowB = appendTextRow(sectionB, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:local-1',
+  }, 'Local · Workspace')
+
+  const wsList = makeList(() => ({
+    items: [
+      { workspaceId: 'local-1', title: 'Local · Workspace', sessionIds: [] },
+      { workspaceId: 'zr~a1b2c3d4~ws-1', title: 'MacStudio · 项目A（离线）', sessionIds: [] },
+      { workspaceId: 'zr~b2c3d4e5~ws-2', title: 'Studio2 · Project B', sessionIds: [] },
+    ],
+  }))
+  const sessList = makeList(() => ({
+    byId: {
+      'zr~a1b2c3d4~sess-1': { updatedAt: 1_700_000_000_000 - 12 * 60_000 },
+    },
+  }))
+  const statusStore = makeStatusStore(makeView())
+  const stats = []
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    onSync: (entry) => stats.push(entry),
+    ...desktopOptions(),
+  })
+  await flush()
+
+  // Tree A owns the decorated remote workspace and session rows.
+  assert.equal(textSpanOf(rowA).textContent, '项目A')
+  assert.equal(rowA.getAttribute(WS_ROW_ATTR), '1')
+  assert.equal(rowA.getAttribute(WS_STATE_ATTR), 'offline')
+  assert.equal(rowA.querySelectorAll(`[${WS_DECOR_ATTR}]`).length > 0, true)
+  assert.equal(sessionA.querySelectorAll(`[${SESS_DECOR_ATTR}]`).length, 1)
+  assert.equal(textSpanOf(rowB).textContent, 'Local · Workspace')
+  assert.equal(rowB.hasAttribute(WS_ROW_ATTR), false)
+  const observer = env.activeObservers()[0]
+  assert.equal(observer.targetNodes.includes(treeA), true)
+
+  // Codex R6 repro order: wsList.fire() queues syncDom ahead of the observer
+  // callback microtask; the same task removes tree A's remote rows and turns
+  // tree B's local row into a remote row. The removal records are still
+  // pending in takeRecords() when syncDom switches the observer to tree B.
+  wsList.fire()
+  sectionA.removeChild(rowA)
+  sectionA.removeChild(sessionA)
+  rowB.setAttribute('data-row-key', 'workspace:zr~b2c3d4e5~ws-2')
+  textSpanOf(rowB).firstChild.nodeValue = 'Studio2 · Project B'
+  assert.ok(observer.queue.length >= 2, 'removal records are pending before the observer callback runs')
+  await flush()
+
+  // Disconnecting the old observer must not discard pending removals: both
+  // detached rows are clean with their raw title restored.
+  assert.equal(rowA.isConnected, false)
+  assert.equal(rowA.querySelectorAll(`[${WS_DECOR_ATTR}]`).length, 0)
+  assert.equal(rowA.querySelectorAll(`[${WS_META_ATTR}]`).length, 0)
+  assert.equal(rowA.hasAttribute(WS_ROW_ATTR), false)
+  assert.equal(rowA.hasAttribute(WS_STATE_ATTR), false)
+  assert.equal(textSpanOf(rowA).getAttribute(WS_TITLE_ATTR), null)
+  assert.equal(textSpanOf(rowA).textContent, 'MacStudio · 项目A（离线）')
+  assert.equal(sessionA.isConnected, false)
+  assert.equal(sessionA.querySelectorAll(`[${SESS_DECOR_ATTR}]`).length, 0)
+  assert.equal(sessionA.querySelectorAll(`[${SESS_TIME_ATTR}]`).length, 0)
+
+  // Tree B takes over with the full decoration set.
+  assert.equal(observer.targetNodes.includes(treeB), true)
+  assert.equal(observer.targetNodes.includes(treeA), false)
+  assert.equal(textSpanOf(rowB).textContent, 'Project B')
+  assert.equal(textSpanOf(rowB).getAttribute(WS_TITLE_ATTR), '1')
+  assert.equal(rowB.getAttribute(WS_ROW_ATTR), '1')
+  assert.equal(rowB.getAttribute(WS_STATE_ATTR), 'online')
+  const meta = rowB.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'meta')
+  assert.notEqual(meta, undefined)
+  const host = meta.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'host')
+  const status = meta.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'status')
+  assert.equal(host.textContent, 'Studio2')
+  assert.equal(status.getAttribute(WS_STATE_ATTR), 'online')
+  const headers = env.doc.querySelectorAll(`[${HEADER_ATTR}]`)
+  assert.equal(headers.length, 1)
+  assert.equal(headers[0].parentElement, treeB)
+  assert.match(headers[0].textContent, /1 \/ 1 在线/)
+  assert.equal(statusStore.listenerCount(), 1)
+  assert.equal(stats[stats.length - 1].shortCircuited, false)
+
+  // Reuse tree A's old row as a local row and put it back: no residue remains.
+  rowA.setAttribute('data-row-key', 'workspace:local-reused')
+  textSpanOf(rowA).firstChild.nodeValue = 'Local · Reused'
+  sectionA.appendChild(rowA)
+  await flush()
+  assert.equal(rowA.isConnected, true)
+  assert.equal(textSpanOf(rowA).textContent, 'Local · Reused')
+  assert.equal(rowA.querySelectorAll(`[${WS_DECOR_ATTR}]`).length, 0)
+  assert.equal(rowA.querySelectorAll(`[${WS_META_ATTR}]`).length, 0)
+  assert.equal(rowA.hasAttribute(WS_ROW_ATTR), false)
+  assert.equal(rowA.hasAttribute(WS_STATE_ATTR), false)
+  assert.equal(textSpanOf(rowA).getAttribute(WS_TITLE_ATTR), null)
+
+  // Tree B stays live and decorated after the handoff.
+  const offlineView = makeView()
+  offlineView.servers.b2c3d4e5 = { state: 'offline', versionMismatch: false, serverName: 'Studio2', bridgedPlugins: [] }
+  statusStore.setView(offlineView)
+  await flush()
+  assert.equal(rowB.getAttribute(WS_STATE_ATTR), 'offline')
+  assert.match(env.doc.querySelectorAll(`[${HEADER_ATTR}]`)[0].textContent, /0 \/ 1 在线/)
+  assert.equal(textSpanOf(rowA).textContent, 'Local · Reused')
+})
+
+test('M29/M30: tracked detached rows are cleaned when an observer lacks takeRecords', async (t) => {
+  const env = setupEnvironment(t)
+
+  const treeA = env.doc.createElement('div')
+  treeA.setAttribute('role', 'tree')
+  env.doc.body.appendChild(treeA)
+  const sectionA = env.doc.createElement('div')
+  treeA.appendChild(sectionA)
+  const rowA = appendTextRow(sectionA, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:zr~a1b2c3d4~ws-1',
+  }, 'MacStudio · 项目A（离线）')
+
+  const treeB = env.doc.createElement('div')
+  treeB.setAttribute('role', 'tree')
+  env.doc.body.appendChild(treeB)
+  const sectionB = env.doc.createElement('div')
+  treeB.appendChild(sectionB)
+  const rowB = appendTextRow(sectionB, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:local-1',
+  }, 'Local · Workspace')
+
+  const wsList = makeList(() => ({
+    items: [
+      { workspaceId: 'local-1', title: 'Local · Workspace', sessionIds: [] },
+      { workspaceId: 'zr~a1b2c3d4~ws-1', title: 'MacStudio · 项目A（离线）', sessionIds: [] },
+      { workspaceId: 'zr~b2c3d4e5~ws-2', title: 'Studio2 · Project B', sessionIds: [] },
+    ],
+  }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView())
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    ...desktopOptions(),
+  })
+  await flush()
+
+  const observer = env.activeObservers()[0]
+  observer.takeRecords = undefined
+  wsList.fire()
+  sectionA.removeChild(rowA)
+  rowB.setAttribute('data-row-key', 'workspace:zr~b2c3d4e5~ws-2')
+  textSpanOf(rowB).firstChild.nodeValue = 'Studio2 · Project B'
+  await flush()
+
+  assert.equal(rowA.isConnected, false)
+  assert.equal(rowA.querySelectorAll(`[${WS_DECOR_ATTR}]`).length, 0)
+  assert.equal(rowA.querySelectorAll(`[${WS_META_ATTR}]`).length, 0)
+  assert.equal(rowA.hasAttribute(WS_ROW_ATTR), false)
+  assert.equal(rowA.hasAttribute(WS_STATE_ATTR), false)
+  assert.equal(textSpanOf(rowA).getAttribute(WS_TITLE_ATTR), null)
+  assert.equal(textSpanOf(rowA).textContent, 'MacStudio · 项目A（离线）')
+  assert.equal(textSpanOf(rowB).textContent, 'Project B')
+  assert.equal(rowB.getAttribute(WS_ROW_ATTR), '1')
+  assert.equal(observer.targetNodes.includes(treeB), true)
 })

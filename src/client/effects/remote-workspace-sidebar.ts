@@ -539,6 +539,21 @@ export function installRemoteWorkspaceSidebar(
     }
 
     const cleanupDecorations = (tree: Element | undefined, keepRows?: ActiveDecorRows): void => {
+      for (const node of Array.from(titleRestores.keys())) {
+        const row = owningRow(node)
+        if (keepRows !== undefined && row !== null && keepRows.workspace.has(row)) continue
+        if (node.isConnected && (tree === undefined || !tree.contains(node))) continue
+        const root = row ?? node.parentElement
+        if (root !== null) {
+          cleanRemovedSubtree(root)
+          continue
+        }
+        const record = titleRestores.get(node)
+        if (record !== undefined) {
+          restoreTitleRecord(node, record, false)
+          titleRestores.delete(node)
+        }
+      }
       if (tree !== undefined && tree.isConnected) {
         sweepStale(tree, keepRows ?? { workspace: new Set(), session: new Set(), titleHosts: new Set() })
       }
@@ -720,6 +735,28 @@ export function installRemoteWorkspaceSidebar(
       return true
     }
 
+    const drainObserverRecords = (): void => {
+      if (observer === undefined) return
+      const pending = typeof observer.takeRecords === 'function' ? observer.takeRecords() : []
+      for (const record of pending) {
+        if (record.type !== 'childList') continue
+        for (const node of Array.from(record.removedNodes)) {
+          if (node.nodeType === 1) {
+            const el = node as Element
+            if (el === headerEl) continue
+            cleanRemovedSubtree(el)
+          } else if (node.nodeType === 3) {
+            const text = node as Text
+            const saved = titleRestores.get(text)
+            if (saved !== undefined) {
+              restoreTitleRecord(text, saved, false)
+              titleRestores.delete(text)
+            }
+          }
+        }
+      }
+    }
+
     const syncObserverTarget = (): void => {
       if (observer === undefined) return
       if (treeEl !== undefined && treeEl.isConnected) {
@@ -728,6 +765,7 @@ export function installRemoteWorkspaceSidebar(
           syncDiscoveryObserver()
           return
         }
+        drainObserverRecords()
         observer.disconnect()
         observedMode = 'tree'
         observedTree = treeEl
@@ -754,6 +792,7 @@ export function installRemoteWorkspaceSidebar(
       const mount = findMountPoint()
       if (mount === null) return
       const ancestors = mountAncestors(mount)
+      drainObserverRecords()
       observer.disconnect()
       observedMode = 'mount'
       observedTree = undefined
@@ -1113,6 +1152,7 @@ export function installRemoteWorkspaceSidebar(
       const preferred = resolveTree()
       if (preferred === null || preferred === treeEl) return false
       if (!treeHasRemoteWorkspaceRows(preferred)) return false
+      drainObserverRecords()
       cleanupDecorations(treeEl)
       treeEl = preferred
       syncObserverTarget()
@@ -1343,6 +1383,7 @@ export function installRemoteWorkspaceSidebar(
         pendingForceScan = false
         ensureStatusSubscription(false)
         ensureTimer(false)
+        drainObserverRecords()
         observer?.disconnect()
         observer = undefined
         discoveryObserver?.disconnect()
@@ -1411,6 +1452,7 @@ export function installRemoteWorkspaceSidebar(
       for (const off of offs) off()
       ensureStatusSubscription(false)
       ensureTimer(false)
+      drainObserverRecords()
       observer?.disconnect()
       observer = undefined
       discoveryObserver?.disconnect()
