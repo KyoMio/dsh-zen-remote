@@ -15,7 +15,12 @@ const loadEntry = () => import('../lan-gate.mjs')
 
 async function spawnWith({ env = {}, config, webServerPort }) {
   const saved = { ...process.env }
-  for (const key of ['LAN_GATE_TARGET_PORT', 'LAN_GATE_UPSTREAM_TOKEN_URL']) delete process.env[key]
+  for (const key of [
+    'LAN_GATE_TARGET_PORT',
+    'LAN_GATE_UPSTREAM_TOKEN_URL',
+    'LAN_GATE_VAPID_SUBJECT',
+    'LAN_GATE_VAPID_SUBJECT_EXPLICIT',
+  ]) delete process.env[key]
   Object.assign(process.env, env)
   const spawned = []
   const ctx = {
@@ -140,6 +145,20 @@ test('lan-gate: the host process.env is never written', async () => {
 test('lan-gate: config variables reach the child env copy', async () => {
   const { opts } = await spawnWith({ config: { host: '0.0.0.0' }, webServerPort: 3999 })
   assert.equal(opts.env.LAN_GATE_HOST, '0.0.0.0')
+})
+
+test('lan-gate: passes the built-in VAPID default as non-explicit and user config as explicit', async () => {
+  const builtIn = await spawnWith({ webServerPort: 3999 })
+  assert.equal(builtIn.opts.env.LAN_GATE_VAPID_SUBJECT, 'mailto:support@zen-remote.com')
+  assert.equal(builtIn.opts.env.LAN_GATE_VAPID_SUBJECT_EXPLICIT, '0')
+
+  const fromRow = await spawnWith({ config: { vapidSubject: 'mailto:owner@example.com' }, webServerPort: 3999 })
+  assert.equal(fromRow.opts.env.LAN_GATE_VAPID_SUBJECT, 'mailto:owner@example.com')
+  assert.equal(fromRow.opts.env.LAN_GATE_VAPID_SUBJECT_EXPLICIT, '1')
+
+  const fromEnv = await spawnWith({ env: { LAN_GATE_VAPID_SUBJECT: 'mailto:env@example.com' }, webServerPort: 3999 })
+  assert.equal(fromEnv.opts.env.LAN_GATE_VAPID_SUBJECT, 'mailto:env@example.com')
+  assert.equal(fromEnv.opts.env.LAN_GATE_VAPID_SUBJECT_EXPLICIT, '1')
 })
 
 test('lan-gate: Windows .cmd/.bat wrapper from resolveExecutable falls back to real binary with ELECTRON_RUN_AS_NODE=1', async () => {

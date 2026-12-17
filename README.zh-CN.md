@@ -390,7 +390,7 @@ DSH `0.3.0-rc.1` 移除了实验性消息回溯。只有仍提供 `rewind` 服�
 | `targetPort` | （自动） | 本机 DSH Web UI 端口，留空自动探测宿主实际监听端口 |
 | `rateLimit` | `120` | 未配对请求每分钟速率上限（按真实客户端 IP 计数） |
 | `trustedProxies` | 空 | 逗号分隔的受信任反代 IP（反代不在本机时配置） |
-| `vapidSubject` | `mailto:admin@localhost` | Web Push 联系标识（**iOS 必须为真实邮箱或 `https://` 网址**） |
+| `vapidSubject` | `mailto:support@zen-remote.com` | Web Push 联系标识；内置默认值可路由、iOS 开箱即用，需要时可改为自己的 `mailto:` 邮箱或 `https://` 网址 |
 | `lang` | `auto` | 网关页面与通知语言：`auto`（跟随浏览器）、`zh`、`en` |
 | `pushEnabled` | 开 | 会话通知总开关；关闭后停用全部自动推送及 `push_notify` 工具 |
 | `pushSessionName` | 关 | 推送正文第一行加 `来源会话：<会话名>` |

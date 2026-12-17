@@ -2057,6 +2057,13 @@ test('in-app WebView pre-intercept leaves one-time hosted ticket/grant and hando
     assert.equal(r.headers['referrer-policy'], 'no-referrer')
     assert.match(r.body, new RegExp(expected))
     assert.match(r.body, /复制链接|Copy link/)
+    if (lang.startsWith('zh')) {
+      assert.ok(r.body.includes('如果无法自动复制，请长按上方链接手动复制：'), 'zh copy hint points at the link above it')
+      assert.equal(r.body.includes('长按下方链接手动复制'), false)
+    } else {
+      assert.ok(r.body.includes('If copying fails, long-press the link above to copy it manually:'), 'en copy hint points at the link above it')
+      assert.equal(r.body.includes('long-press the link below to copy it manually'), false)
+    }
     assert.equal(r.headers['set-cookie'], undefined, 'WebView escape page must not issue a device cookie')
   }
   const mixedAccept = await request(port, {
@@ -2438,13 +2445,26 @@ test('pwa/inject.js classifies push failures and enables the foreground reminder
   assert.ok(card, 'push failure card renders')
   assert.match(card.innerHTML, /通知权限已被拒绝/)
   assert.match(card.innerHTML, /Safari \/ Chrome/)
+  assert.match(card.innerHTML, /class="dsh-pwa-notif-head"/)
+  assert.match(card.innerHTML, /class="dsh-pwa-notif-badge"/)
+  assert.match(card.innerHTML, /<svg[^>]*viewBox="0 0 24 24"[^>]*stroke="currentColor"/)
+  assert.equal(card.innerHTML.includes('🔔'), false, 'notification card must not use a bell emoji')
+  const notifStyle = head.children.find((c) => c.id === 'dsh-pwa-notif-style')
+  assert.ok(notifStyle, 'notification card injects its adaptive style')
+  assert.match(notifStyle.textContent, /@media \(prefers-color-scheme:dark\)/)
+  assert.match(notifStyle.textContent, /html\[data-ds-theme-source="light"\] #dsh-pwa-notif-hint/)
+  assert.match(notifStyle.textContent, /html\[data-ds-theme-source="dark"\] #dsh-pwa-notif-hint/)
+  assert.match(notifStyle.textContent, /--n-bg:rgba\(255,255,255,\.97\)/)
+  assert.match(notifStyle.textContent, /--n-bg:rgba\(28,31,38,\.96\)/)
 
   pwa.remindForeground('会话 A')
   assert.match(doc.title, /^● /, 'foreground fallback sets a title cue')
   const reminder = body.children.find((c) => c.id === 'dsh-pwa-foreground-reminder')
   assert.ok(reminder, 'foreground fallback renders an in-app reminder')
-  assert.match(reminder.textContent, /智能体已完成当前任务/)
-  assert.ok(!reminder.textContent.includes('会话 A'), 'foreground fallback never leaks the session title')
+  assert.match(reminder.innerHTML, /智能体已完成当前任务/)
+  assert.match(reminder.innerHTML, /<svg[^>]*viewBox="0 0 24 24"/)
+  assert.equal(reminder.innerHTML.includes('🔔'), false, 'foreground reminder must not use a bell emoji')
+  assert.ok(!reminder.innerHTML.includes('会话 A'), 'foreground fallback never leaks the session title')
   assert.equal(systemNotifications.length, 0, 'foreground fallback never sends a system Notification')
 
   doc.visibilityState = 'hidden'
@@ -2487,8 +2507,8 @@ test('KMN-39: /lan-gate/vapid-subject hot IPC enforces precedence, validation, a
   try {
     const statusOf = async () => JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
     let status = await statusOf()
-    assert.equal(status.vapidSubject, 'mailto:admin@localhost')
-    assert.equal(status.vapidSubjectStatus, 'missing')
+    assert.equal(status.vapidSubject, 'mailto:support@zen-remote.com')
+    assert.equal(status.vapidSubjectStatus, 'configured')
 
     const withOrigin = await request(port, {
       method: 'POST',
@@ -2520,7 +2540,7 @@ test('KMN-39: /lan-gate/vapid-subject hot IPC enforces precedence, validation, a
     assert.equal(remote.status, 403)
     const get = await request(port, { method: 'GET', path: '/lan-gate/vapid-subject' })
     assert.equal(get.status, 405)
-    assert.equal((await statusOf()).vapidSubjectStatus, 'missing', 'rejected calls never mutate the subject')
+    assert.equal((await statusOf()).vapidSubjectStatus, 'configured', 'rejected calls never mutate the subject')
 
     const invalid = await request(port, {
       method: 'POST',
@@ -2529,7 +2549,7 @@ test('KMN-39: /lan-gate/vapid-subject hot IPC enforces precedence, validation, a
     })
     assert.equal(invalid.status, 200)
     assert.equal(JSON.parse(invalid.body).changed, false)
-    assert.equal((await statusOf()).vapidSubjectStatus, 'missing')
+    assert.equal((await statusOf()).vapidSubjectStatus, 'configured')
 
     const oauth = await request(port, {
       method: 'POST',
@@ -2592,6 +2612,56 @@ test('KMN-39: /lan-gate/vapid-subject hot IPC enforces precedence, validation, a
   }
 })
 
+test('KMN-39: explicit built-in default VAPID subject blocks OAuth, while non-explicit default allows hot override', async () => {
+  const target = await startMockTarget(0)
+  const explicitDefault = startGateway(0, target.address().port, {
+    LAN_GATE_VAPID_SUBJECT: 'mailto:support@zen-remote.com',
+    LAN_GATE_VAPID_SUBJECT_EXPLICIT: '1',
+  })
+  const defaultGw = startGateway(0, target.address().port, {})
+  const explicitPort = await explicitDefault.ready
+  const defaultPort = await defaultGw.ready
+  try {
+    const initial = JSON.parse((await request(explicitPort, { path: '/lan-gate/status' })).body)
+    assert.equal(initial.vapidSubjectStatus, 'configured')
+    assert.equal(initial.vapidSubject, 'mailto:support@zen-remote.com')
+    const blocked = await request(explicitPort, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(blocked.status, 200)
+    assert.equal(JSON.parse(blocked.body).changed, false)
+    const afterBlocked = JSON.parse((await request(explicitPort, { path: '/lan-gate/status' })).body)
+    assert.equal(afterBlocked.vapidSubjectStatus, 'configured')
+    assert.equal(afterBlocked.vapidSubject, 'mailto:support@zen-remote.com')
+
+    const builtIn = JSON.parse((await request(defaultPort, { path: '/lan-gate/status' })).body)
+    assert.equal(builtIn.vapidSubjectStatus, 'configured')
+    assert.equal(builtIn.vapidSubject, 'mailto:support@zen-remote.com')
+    const oauth = await request(defaultPort, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(oauth.status, 200)
+    assert.equal(JSON.parse(oauth.body).changed, true)
+    assert.equal(JSON.parse(oauth.body).vapidSubjectStatus, 'oauth-auto')
+    const cleared = await request(defaultPort, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { clearOAuth: true },
+    })
+    assert.equal(cleared.status, 200)
+    const afterClear = JSON.parse((await request(defaultPort, { path: '/lan-gate/status' })).body)
+    assert.equal(afterClear.vapidSubjectStatus, 'configured', 'clearing OAuth falls back to the built-in default')
+    assert.equal(afterClear.vapidSubject, 'mailto:support@zen-remote.com')
+  } finally {
+    await stopAll(target, explicitDefault.child)
+    await stopAll(null, defaultGw.child)
+  }
+})
+
 test('KMN-41/M16/M17: hosted iceServers stay out of pwaBoot and are served via authenticated /pwa/direct/ice', async () => {
   const target = await startMockTarget(0)
   const gw = startGateway(0, target.address().port, { LAN_GATE_HOSTED_ENABLED: '1' })
@@ -2605,7 +2675,7 @@ test('KMN-41/M16/M17: hosted iceServers stay out of pwaBoot and are served via a
       return { boot: vm.runInNewContext(`(${match[1]})`, {}), status: match[2], body: page.body }
     }
     let boot = await bootOf()
-    assert.equal(boot.status, 'missing')
+    assert.equal(boot.status, 'configured')
     assert.equal(boot.boot.hosted?.iceServers, undefined)
     assert.equal(boot.boot.hosted?.hasIceServers, undefined)
 
@@ -2718,7 +2788,7 @@ test('KMN-39: pwa/inject.js shows a missing-vapidSubject hint pointing at Zen Re
         this.parentNode = null
       }
     },
-    querySelector() { return null },
+    querySelector() { return { addEventListener() {}, remove() {} } },
   })
   const body = makeNode('body')
   const head = makeNode('head')
@@ -2788,6 +2858,19 @@ test('KMN-39: pwa/inject.js shows a missing-vapidSubject hint pointing at Zen Re
   assert.match(card.innerHTML, /推送联系人/)
   assert.match(card.innerHTML, /Zen Remote/)
   assert.match(card.innerHTML, /mailto:you@example\.com/)
+
+  win.__DSH_PWA__.vapidSubjectStatus = 'configured'
+  win.Notification.permission = 'default'
+  win.__DSH_PWA__.askPush(true)
+  const consent = body.children.find((c) => c.id === 'dsh-pwa-notif-hint')
+  assert.ok(consent, 'normal notification opt-in card renders')
+  assert.match(consent.innerHTML, /任务完成提醒/)
+  assert.equal(consent.innerHTML.includes('🔔'), false, 'card title dropped the bell emoji in favor of SVG')
+  assert.match(consent.innerHTML, /class="dsh-pwa-notif-badge"/)
+  assert.match(consent.innerHTML, /<svg[^>]*viewBox="0 0 24 24"/)
+  assert.match(consent.innerHTML, /dsh-pwa-notif-primary/)
+  assert.match(consent.innerHTML, /dsh-pwa-notif-secondary/)
+  assert.ok(head.children.some((c) => c.id === 'dsh-pwa-notif-style'), 'adaptive style element injected')
 })
 
 test('KMN-25: /lan-gate/vapid-subject enforces the shared strict VAPID subject contract vectors', async () => {
@@ -2829,7 +2912,7 @@ test('KMN-25: /lan-gate/vapid-subject enforces the shared strict VAPID subject c
       assert.equal(res.status, 200, `reject status for ${JSON.stringify(subject)}`)
       assert.equal(JSON.parse(res.body).changed, false, `reject vector ${JSON.stringify(subject)}`)
     }
-    assert.equal((await statusOf()).vapidSubjectStatus, 'missing')
+    assert.equal((await statusOf()).vapidSubjectStatus, 'configured')
 
     const accepts = [
       'mailto:localhost-alert@example.com',
@@ -2837,6 +2920,7 @@ test('KMN-25: /lan-gate/vapid-subject enforces the shared strict VAPID subject c
       'mailto:a@b.c',
       'mailto:foo@bar.baz',
       'mailto:admin@example.net',
+      'mailto:support@zen-remote.com',
       'https://example.com/push',
       'https://example.test',
       'https://example.com',
@@ -2871,7 +2955,7 @@ test('KMN-25: setVapidDetails failure keeps the previous VAPID slots and status 
     '    const origSet = mod.setVapidDetails.bind(mod)',
     '    mod.setVapidDetails = function (subject, pub, priv) {',
     "      if (typeof subject === 'string' && subject.includes('boom-')) throw new Error('forced boom failure')",
-    "      if (subject === 'mailto:admin@localhost') {",
+    "      if (subject === 'mailto:support@zen-remote.com') {",
     '        placeholderCalls += 1',
     "        if (placeholderCalls > 1) throw new Error('forced placeholder failure')",
     '      }',
@@ -2887,7 +2971,7 @@ test('KMN-25: setVapidDetails failure keeps the previous VAPID slots and status 
   const port = await gw.ready
   try {
     const statusOf = async () => JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
-    assert.equal((await statusOf()).vapidSubjectStatus, 'missing')
+    assert.equal((await statusOf()).vapidSubjectStatus, 'configured')
     const ok = await request(port, {
       method: 'POST',
       path: '/lan-gate/vapid-subject',
@@ -2973,7 +3057,7 @@ test('KMN-26: reload-cert clears stale hosted VAPID fallback on missing subject,
   try {
     const statusOf = async () => JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
     const reload = (body) => request(port, { method: 'POST', path: '/lan-gate/hosted/reload-cert', body })
-    assert.equal((await statusOf()).vapidSubjectStatus, 'missing')
+    assert.equal((await statusOf()).vapidSubjectStatus, 'configured')
 
     await reload({ mode: 'gateway-tls', routeId: 'r1', fqdn: 'a.example.test', vapidSubject: 'mailto:hosted-one@example.test' })
     let status = await statusOf()
@@ -2982,25 +3066,25 @@ test('KMN-26: reload-cert clears stale hosted VAPID fallback on missing subject,
 
     await reload({ mode: 'gateway-tls', routeId: 'r1', fqdn: 'a.example.test' })
     status = await statusOf()
-    assert.equal(status.vapidSubjectStatus, 'missing')
-    assert.equal(status.vapidSubject, 'mailto:admin@localhost')
+    assert.equal(status.vapidSubjectStatus, 'configured')
+    assert.equal(status.vapidSubject, 'mailto:support@zen-remote.com')
 
     await reload({ mode: 'gateway-tls', routeId: 'r1', fqdn: 'a.example.test', vapidSubject: 'mailto:hosted-two@example.test' })
     assert.equal((await statusOf()).vapidSubjectStatus, 'hosted-fallback')
     await reload({ mode: 'gateway-tls', routeId: 'r1', fqdn: 'a.example.test', vapidSubject: '' })
-    assert.equal((await statusOf()).vapidSubjectStatus, 'missing')
+    assert.equal((await statusOf()).vapidSubjectStatus, 'configured')
 
     await reload({ mode: 'gateway-tls', routeId: 'r1', fqdn: 'a.example.test', vapidSubject: 'mailto:hosted-three@example.test' })
     assert.equal((await statusOf()).vapidSubjectStatus, 'hosted-fallback')
     await reload({ mode: 'gateway-tls', routeId: 'r2', fqdn: 'b.example.test' })
-    assert.equal((await statusOf()).vapidSubjectStatus, 'missing')
+    assert.equal((await statusOf()).vapidSubjectStatus, 'configured')
 
     await reload({ mode: 'gateway-tls', routeId: 'r2', fqdn: 'b.example.test', vapidSubject: 'mailto:hosted-four@example.test' })
     assert.equal((await statusOf()).vapidSubjectStatus, 'hosted-fallback')
     await reload({ clear: true })
     status = await statusOf()
-    assert.equal(status.vapidSubjectStatus, 'missing')
-    assert.equal(status.vapidSubject, 'mailto:admin@localhost')
+    assert.equal(status.vapidSubjectStatus, 'configured')
+    assert.equal(status.vapidSubject, 'mailto:support@zen-remote.com')
 
     const oauth = await request(port, {
       method: 'POST',
@@ -3019,8 +3103,8 @@ test('KMN-26: reload-cert clears stale hosted VAPID fallback on missing subject,
     })
     assert.equal(cleared.status, 200)
     status = await statusOf()
-    assert.equal(status.vapidSubjectStatus, 'missing', 'clearing OAuth must not resurrect a cleared hosted fallback')
-    assert.equal(status.vapidSubject, 'mailto:admin@localhost')
+    assert.equal(status.vapidSubjectStatus, 'configured', 'clearing OAuth must not resurrect a cleared hosted fallback')
+    assert.equal(status.vapidSubject, 'mailto:support@zen-remote.com')
   } finally {
     await stopAll(target, gw.child)
   }
@@ -3033,7 +3117,7 @@ test('KMN-25: invalid configured LAN_GATE_VAPID_SUBJECT does not crash gateway s
   try {
     const status = JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
     assert.equal(status.vapidSubjectStatus, 'missing')
-    assert.equal(status.vapidSubject, 'mailto:admin@localhost', 'missing status uses the safe placeholder for web-push')
+    assert.equal(status.vapidSubject, 'mailto:support@zen-remote.com', 'missing status uses the safe default for web-push')
   } finally {
     await stopAll(target, gw.child)
   }
@@ -3679,7 +3763,7 @@ test('KMN-26: reload-cert VAPID clear/update failure returns 500 and rolls back 
     '    const origSet = mod.setVapidDetails.bind(mod)',
     '    mod.setVapidDetails = function (subject, pub, priv) {',
     "      if (typeof subject === 'string' && subject.includes('boom-')) throw new Error('forced boom failure')",
-    "      if (subject === 'mailto:admin@localhost') {",
+    "      if (subject === 'mailto:support@zen-remote.com') {",
     '        placeholderCalls += 1',
     "        if (placeholderCalls > 1) throw new Error('forced placeholder failure')",
     '      }',

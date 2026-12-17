@@ -369,7 +369,10 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
   const hostedGuidance = options.getHostedGuidance?.() ?? null
   const peer = viaGateway && config.values.role === 'peer' ? options.getPeerStatus?.() : undefined
   const vapid = options.getVapidSubjectStatus?.()
-  const fallbackVapid = classifyVapidSubject({ configured: config.values.vapidSubject })
+  const fallbackVapid = classifyVapidSubject({
+    configured: config.values.vapidSubject,
+    configuredSource: config.sources.vapidSubject,
+  })
   const gatewayVapid = gateway !== null && typeof gateway === 'object'
     ? (gateway as { vapidSubject?: unknown }).vapidSubject
     : undefined

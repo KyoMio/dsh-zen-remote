@@ -1384,6 +1384,7 @@ test('KMN-39: isRoutableVapidSubject matches the host validator and rejects plac
     'mailto:a@b.c',
     'mailto:foo@bar.baz',
     'mailto:admin@example.net',
+    'mailto:support@zen-remote.com',
     'https://example.com/push',
     'https://example.test',
     'https://example.com',
@@ -1400,11 +1401,15 @@ test('KMN-39: isRoutableVapidSubject matches the host validator and rejects plac
   assert.equal(host.vapidSubjectFromEmail('user@host.local'), undefined)
   assert.equal(host.vapidSubjectFromEmail(undefined), undefined)
 
-  assert.deepEqual(host.classifyVapidSubject({ configured: 'mailto:owner@example.com', oauthAuto: 'mailto:oauth@example.com', hostedFallback: 'mailto:hosted@example.com' }), {
+  assert.deepEqual(host.classifyVapidSubject({ configured: 'mailto:owner@example.com', configuredSource: 'row', oauthAuto: 'mailto:oauth@example.com', hostedFallback: 'mailto:hosted@example.com' }), {
     status: 'configured',
     vapidSubject: 'mailto:owner@example.com',
   })
-  assert.deepEqual(host.classifyVapidSubject({ configured: 'mailto:admin@localhost', oauthAuto: 'mailto:oauth@example.com', hostedFallback: 'mailto:hosted@example.com' }), {
+  assert.deepEqual(host.classifyVapidSubject({ configured: 'mailto:support@zen-remote.com', configuredSource: 'default', oauthAuto: 'mailto:oauth@example.com', hostedFallback: 'mailto:hosted@example.com' }), {
+    status: 'oauth-auto',
+    vapidSubject: 'mailto:oauth@example.com',
+  })
+  assert.deepEqual(host.classifyVapidSubject({ configured: 'mailto:admin@localhost', configuredSource: 'row', oauthAuto: 'mailto:oauth@example.com', hostedFallback: 'mailto:hosted@example.com' }), {
     status: 'oauth-auto',
     vapidSubject: 'mailto:oauth@example.com',
   })
@@ -1412,9 +1417,13 @@ test('KMN-39: isRoutableVapidSubject matches the host validator and rejects plac
     status: 'hosted-fallback',
     vapidSubject: 'mailto:hosted@example.com',
   })
-  assert.deepEqual(host.classifyVapidSubject({ configured: 'mailto:admin@localhost' }), {
+  assert.deepEqual(host.classifyVapidSubject({ configured: 'mailto:admin@localhost', configuredSource: 'row' }), {
     status: 'missing',
-    vapidSubject: 'mailto:admin@localhost',
+    vapidSubject: 'mailto:support@zen-remote.com',
+  })
+  assert.deepEqual(host.classifyVapidSubject({ configured: 'mailto:support@zen-remote.com', configuredSource: 'default' }), {
+    status: 'configured',
+    vapidSubject: 'mailto:support@zen-remote.com',
   })
 })
 
@@ -1442,11 +1451,11 @@ test('KMN-39: deriveSettingsView exposes vapidSubjectStatus and the effective va
   const missing = deriveSettingsView({
     ...STATUS,
     vapidSubjectStatus: 'missing',
-    vapidSubject: 'mailto:admin@localhost',
+    vapidSubject: 'mailto:support@zen-remote.com',
     config: { values: { ...VALUES, vapidSubject: 'mailto:admin@localhost' }, sources: SOURCES },
   }, { now: NOW })
   assert.equal(missing.vapidSubjectStatus, 'missing')
-  assert.equal(missing.vapidSubject, 'mailto:admin@localhost')
+  assert.equal(missing.vapidSubject, 'mailto:support@zen-remote.com')
 
   const absent = deriveSettingsView({ ok: true }, { now: NOW })
   assert.equal(absent.vapidSubjectStatus, 'missing')

@@ -1509,11 +1509,12 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // detection + the ACTUAL port for snippets/QR), plus our processes'
     // liveness for the projection.
     const liveGatewayBase = (): string => `http://127.0.0.1:${resolveLiveGatewayPort(getConfig().values.port)}`
-    // KMN-39: when the row has no routable vapidSubject, derive one from the
-    // active official OAuth account email and hand it to the running gateway
-    // through the local hot IPC route. Nothing writes back to the row or
-    // config file, so the restart watcher's fingerprint stays put and the
-    // gateway (plus any live hosted TLS stream) is never restarted.
+    // KMN-39: when the user has no explicit routable vapidSubject, derive one
+    // from the active official OAuth account email (overriding the built-in
+    // default) and hand it to the running gateway through the local hot IPC
+    // route. Nothing writes back to the row or config file, so the restart
+    // watcher's fingerprint stays put and the gateway (plus any live hosted
+    // TLS stream) is never restarted.
     const oauthVapidStateFile = join(home, 'zen-remote-state.json')
     const oauthVapidClient = new PairingOAuthClient((url, init) => fetch(url, init), {
       load: () => readPairingOAuth(oauthVapidStateFile),
@@ -1521,6 +1522,17 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       clear: () => {},
     })
     const oauthRecordKey = (record: { gateway: string; token: string }): string => `${record.gateway}|${record.token}`
+    const vapidConfigBlocksOAuth = (): boolean => {
+      const resolved = resolveConfig(config, readFileConfig(), process.env)
+      return resolved.sources.vapidSubject !== 'default' && isRoutableVapidSubject(resolved.values.vapidSubject)
+    }
+    const vapidStatusConfig = () => {
+      const resolved = resolveConfig(config, readFileConfig(), process.env)
+      return {
+        configured: resolved.values.vapidSubject,
+        configuredSource: resolved.sources.vapidSubject,
+      }
+    }
     const isVapidStatusValue = (value: unknown): value is VapidSubjectStatus =>
       value === 'configured' || value === 'oauth-auto' || value === 'hosted-fallback' || value === 'missing'
     let servingVapidAlive = true
@@ -1582,11 +1594,10 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     const runVapidSyncOnce = async (): Promise<boolean> => {
       if (!servingVapidAlive) return true
       try {
-        const configuredAtStart = resolveConfig(config, readFileConfig(), process.env).values.vapidSubject
-        const configRoutableAtStart = isRoutableVapidSubject(configuredAtStart)
+        const configBlocksOAuthAtStart = vapidConfigBlocksOAuth()
         let desired: string | undefined
         let desiredKey: string | undefined
-        if (!configRoutableAtStart) {
+        if (!configBlocksOAuthAtStart) {
           const record = readPairingOAuth(oauthVapidStateFile)
           const nowMs = Date.now()
           if (record !== undefined && record.expiresAt > nowMs) {
@@ -1618,12 +1629,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
                   && oauthProfileInFlight?.requestId === requestId
                 ) {
                   const currentRecord = readPairingOAuth(oauthVapidStateFile)
-                  const currentConfigured = resolveConfig(config, readFileConfig(), process.env).values.vapidSubject
                   if (
                     currentRecord !== undefined
                     && currentRecord.expiresAt > Date.now()
                     && oauthRecordKey(currentRecord) === key
-                    && !isRoutableVapidSubject(currentConfigured)
+                    && !vapidConfigBlocksOAuth()
                   ) {
                     const rawEmail = typeof profile.email === 'string' ? profile.email.trim() : ''
                     const valid = vapidSubjectFromEmail(rawEmail) !== undefined
@@ -1637,12 +1647,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
                   && oauthProfileInFlight?.requestId === requestId
                 ) {
                   const currentRecord = readPairingOAuth(oauthVapidStateFile)
-                  const currentConfigured = resolveConfig(config, readFileConfig(), process.env).values.vapidSubject
                   if (
                     currentRecord !== undefined
                     && currentRecord.expiresAt > Date.now()
                     && oauthRecordKey(currentRecord) === key
-                    && !isRoutableVapidSubject(currentConfigured)
+                    && !vapidConfigBlocksOAuth()
                   ) {
                     oauthProfileCache = { key, gateway: record.gateway, token: record.token, email: undefined, attemptedAt: Date.now() }
                   }
@@ -1668,16 +1677,15 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         }
 
         if (!servingVapidAlive) return true
-        const configuredNow = resolveConfig(config, readFileConfig(), process.env).values.vapidSubject
-        const configRoutableNow = isRoutableVapidSubject(configuredNow)
-        if (configRoutableNow) desired = undefined
+        const configBlocksOAuthNow = vapidConfigBlocksOAuth()
+        if (configBlocksOAuthNow) desired = undefined
         const currentRecordNow = readPairingOAuth(oauthVapidStateFile)
         const currentKeyNow = currentRecordNow !== undefined && currentRecordNow.expiresAt > Date.now()
           ? oauthRecordKey(currentRecordNow)
           : undefined
         // The account or config moved while this run was awaiting the profile;
         // discard the stale result and let the next trigger recompute.
-        const expectedKey = configRoutableNow ? currentKeyNow : desiredKey
+        const expectedKey = configBlocksOAuthNow ? currentKeyNow : desiredKey
         if (expectedKey !== currentKeyNow) return true
         if (oauthProfileInFlight !== undefined) return true
         oauthVapidSubject = desired
@@ -1697,12 +1705,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           }
           if (!servingVapidAlive) return true
           if (gatewayBindingKey !== binding.key) return true
-          const latestConfigured = resolveConfig(config, readFileConfig(), process.env).values.vapidSubject
           const latestRecord = readPairingOAuth(oauthVapidStateFile)
           const latestKey = latestRecord !== undefined && latestRecord.expiresAt > Date.now()
             ? oauthRecordKey(latestRecord)
             : undefined
-          const stateChanged = isRoutableVapidSubject(latestConfigured) || latestKey !== desiredKey
+          const stateChanged = vapidConfigBlocksOAuth() || latestKey !== desiredKey
           const applied = result.ok
             && result.vapidSubjectStatus === 'oauth-auto'
             && result.vapidSubject === desired
@@ -1733,11 +1740,10 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         confirmedOAuthVapid = undefined
         oauthVapidMaybeDirty = false
         const afterClearRecord = readPairingOAuth(oauthVapidStateFile)
-        const afterClearConfigured = resolveConfig(config, readFileConfig(), process.env).values.vapidSubject
         const afterClearKey = afterClearRecord !== undefined && afterClearRecord.expiresAt > Date.now()
           ? oauthRecordKey(afterClearRecord)
           : undefined
-        if (isRoutableVapidSubject(afterClearConfigured) !== configRoutableNow || afterClearKey !== currentKeyNow) {
+        if (vapidConfigBlocksOAuth() !== configBlocksOAuthNow || afterClearKey !== currentKeyNow) {
           oauthVapidSyncQueued = true
         }
         return true
@@ -1990,7 +1996,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       getHostedGuidance: () => currentHostedGuidance,
       getPeerStatus: () => servingPeerEngine?.status(),
       getVapidSubjectStatus: () => classifyVapidSubject({
-        configured: resolveConfig(config, readFileConfig(), process.env).values.vapidSubject,
+        ...vapidStatusConfig(),
         oauthAuto: oauthVapidSubject,
         hostedFallback: servingHostedVapidSubject?.(),
       }),

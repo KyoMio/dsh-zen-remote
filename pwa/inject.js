@@ -26,12 +26,12 @@
       pushReasonChannelUnreachable: '无法连接推送通道（常见于无 Google 服务的安卓设备或网络受限环境）。',
       pushReasonPermissionDenied: '通知权限已被拒绝，请到浏览器或系统的站点设置里重新允许。',
       pushReasonVapidInvalid: '服务器推送配置无效（VAPID 公钥或联系地址不合法）。请打开 DSH 设置 → Zen Remote → 推送，把「推送联系人」设为真实邮箱（mailto:you@example.com）。',
-      pushReasonVapidMissing: '服务器缺少有效的推送联系邮箱，iOS 远程通知会被 Apple 拒绝（localhost 不可用）。请打开 DSH 设置 → Zen Remote → 推送，把「推送联系人」设为真实邮箱（mailto:you@example.com）。',
+      pushReasonVapidMissing: '服务器推送联系人配置无效（如 localhost 或格式错误），iOS 远程通知会被 Apple 拒绝。请打开 DSH 设置 → Zen Remote → 推送，把「推送联系人」修正为真实邮箱（mailto:you@example.com），或留空恢复默认（mailto:support@zen-remote.com）。',
       pushBrowserGuidance: '建议改用系统浏览器（Safari / Chrome）打开并添加到主屏幕后再开启推送；推送不可用期间，应用内前台提醒会继续工作。',
       pushReminderBody: '智能体已完成当前任务',
-      cardTitle: '🔔 任务完成提醒',
+      cardTitle: '任务完成提醒',
       cardBody: '开启后，智能体干完活会推送通知到这台设备，即使你切到别的 App。通知不含对话内容。',
-      iosBody: '在 iPhone 上，推送通知只对「添加到主屏幕」后的应用生效。请先用 Safari 的分享菜单添加到主屏幕，再从主屏图标打开本页。',
+      iosBody: '在 iPhone 上，推送通知只对「添加到主屏幕」后的应用生效。请先通过浏览器分享菜单添加到主屏幕（推荐使用 Safari），再从主屏图标打开本页。',
       on: '开启',
       off: '暂不',
       close: '知道了',
@@ -57,12 +57,12 @@
       pushReasonChannelUnreachable: 'Cannot reach the push channel (common on Android devices without Google services or on restricted networks).',
       pushReasonPermissionDenied: 'Notification permission was denied. Please allow it again in the browser or system site settings.',
       pushReasonVapidInvalid: 'The server push configuration is invalid (VAPID public key or contact subject). Open DSH Settings → Zen Remote → Push and set "Push contact" to a real email (mailto:you@example.com).',
-      pushReasonVapidMissing: 'The server has no valid push contact email, so Apple rejects iOS remote notifications (localhost does not work). Open DSH Settings → Zen Remote → Push and set "Push contact" to a real email (mailto:you@example.com).',
+      pushReasonVapidMissing: 'The server push contact is invalid (for example localhost or a malformed address), so Apple rejects iOS remote notifications. Open DSH Settings → Zen Remote → Push and fix "Push contact" to a real email (mailto:you@example.com), or clear it to restore the default (mailto:support@zen-remote.com).',
       pushBrowserGuidance: 'Open this page in your system browser (Safari / Chrome), add it to the Home Screen, and enable push again. In-app foreground reminders keep working while push is unavailable.',
       pushReminderBody: 'Your agent finished the current task',
-      cardTitle: '🔔 Task Completion Reminder',
+      cardTitle: 'Task Completion Reminder',
       cardBody: 'When enabled, the agent will push a notification to this device when it finishes work, even if you switch to another app. Notifications do not include conversation content.',
-      iosBody: 'On iPhone, push notifications only work for apps added to the Home Screen. First use Safari’s Share menu to add this page to the Home Screen, then open it from the Home Screen icon.',
+      iosBody: 'On iPhone, push notifications only work for apps added to the Home Screen. First add this page to your Home Screen from your browser’s Share menu (Safari recommended), then open it from the Home Screen icon.',
       on: 'Enable',
       off: 'Not now',
       close: 'Got it',
@@ -421,6 +421,50 @@
     'html[data-ds-theme-source="light"] #dsh-zen-update-banner{background:rgba(255,255,255,.96);color:#111318;border-color:rgba(15,17,21,.12)}html[data-ds-theme-source="light"] #dsh-zen-update-banner button{background:#3D5CFF;color:#fff}' +
     'html[data-ds-theme-source="dark"] #dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}html[data-ds-theme-source="dark"] #dsh-zen-update-banner button{background:#8299ff;color:#151517}' +
     '@media (min-width:1024px){#dsh-zen-update-banner{display:none!important}}'
+  var NOTIF_BELL_SVG =
+    '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/>' +
+    '<path d="M13.73 21a2 2 0 0 1-3.46 0"/>' +
+    '</svg>'
+  var NOTIF_THEME_LIGHT =
+    '--n-bg:rgba(255,255,255,.97);--n-border:rgba(15,17,21,.10);--n-fg:#111318;--n-sub:#5c6470;' +
+    '--n-shadow:0 12px 32px rgba(15,17,21,.12);--n-badge-bg:rgba(61,92,255,.10);--n-badge-fg:#3D5CFF;' +
+    '--n-primary-bg:#111318;--n-primary-fg:#fff;--n-secondary-bg:rgba(15,17,21,.06);--n-secondary-fg:#111318'
+  var NOTIF_THEME_DARK =
+    '--n-bg:rgba(28,31,38,.96);--n-border:rgba(255,255,255,.12);--n-fg:#f4f5f7;--n-sub:#a3aab8;' +
+    '--n-shadow:0 12px 34px rgba(0,0,0,.48);--n-badge-bg:rgba(130,153,255,.16);--n-badge-fg:#8299ff;' +
+    '--n-primary-bg:#f4f5f7;--n-primary-fg:#111318;--n-secondary-bg:rgba(255,255,255,.09);--n-secondary-fg:#f4f5f7'
+  var NOTIF_HINT_CSS =
+    '#dsh-pwa-notif-hint,#dsh-pwa-foreground-reminder{' + NOTIF_THEME_LIGHT + '}' +
+    '#dsh-pwa-notif-hint{position:fixed;left:max(12px,env(safe-area-inset-left));right:max(12px,env(safe-area-inset-right));bottom:max(96px,calc(env(safe-area-inset-bottom) + 96px));z-index:2147483005;max-width:420px;margin:0 auto;box-sizing:border-box;padding:16px;border:1px solid var(--n-border);border-radius:16px;background:var(--n-bg);color:var(--n-fg);font:13px/1.55 -apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;box-shadow:var(--n-shadow);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}' +
+    '#dsh-pwa-notif-hint .dsh-pwa-notif-head{display:flex;align-items:center;gap:10px;margin-bottom:8px}' +
+    '#dsh-pwa-notif-hint .dsh-pwa-notif-badge{flex:none;width:32px;height:32px;border-radius:10px;display:grid;place-items:center;background:var(--n-badge-bg);color:var(--n-badge-fg)}' +
+    '#dsh-pwa-notif-hint .dsh-pwa-notif-badge svg{width:17px;height:17px;display:block}' +
+    '#dsh-pwa-notif-hint .dsh-pwa-notif-title{flex:1 1 auto;min-width:0;color:var(--n-fg);font-size:15px;font-weight:650;line-height:1.35}' +
+    '#dsh-pwa-notif-hint .dsh-pwa-notif-body{color:var(--n-sub);font-size:13px;line-height:1.55}' +
+    '#dsh-pwa-notif-hint .dsh-pwa-notif-actions{display:flex;gap:10px;margin-top:14px}' +
+    '#dsh-pwa-notif-hint button.dsh-pwa-notif-btn{appearance:none;-webkit-appearance:none;flex:1 1 0;min-height:40px;padding:0 14px;border:0;border-radius:11px;font:inherit;font-size:13.5px;font-weight:600;line-height:1.2;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}' +
+    '#dsh-pwa-notif-hint button.dsh-pwa-notif-primary{background:var(--n-primary-bg);color:var(--n-primary-fg)}' +
+    '#dsh-pwa-notif-hint button.dsh-pwa-notif-secondary{background:var(--n-secondary-bg);color:var(--n-secondary-fg);font-weight:500}' +
+    '#dsh-pwa-notif-hint button.dsh-pwa-notif-btn:active{opacity:.82}' +
+    '#dsh-pwa-foreground-reminder{position:fixed;left:max(12px,env(safe-area-inset-left));right:max(12px,env(safe-area-inset-right));bottom:max(96px,calc(env(safe-area-inset-bottom) + 96px));z-index:2147483004;max-width:420px;margin:0 auto;box-sizing:border-box;display:flex;align-items:center;gap:10px;padding:12px 14px;border:1px solid var(--n-border);border-radius:14px;background:var(--n-bg);color:var(--n-fg);font:13px/1.5 -apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;box-shadow:var(--n-shadow);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}' +
+    '#dsh-pwa-foreground-reminder .dsh-pwa-notif-badge{flex:none;width:28px;height:28px;border-radius:9px;display:grid;place-items:center;background:var(--n-badge-bg);color:var(--n-badge-fg)}' +
+    '#dsh-pwa-foreground-reminder .dsh-pwa-notif-badge svg{width:15px;height:15px;display:block}' +
+    '#dsh-pwa-foreground-reminder .dsh-pwa-notif-reminder-text{flex:1 1 auto;min-width:0;color:var(--n-fg)}' +
+    '@media (prefers-color-scheme:dark){#dsh-pwa-notif-hint,#dsh-pwa-foreground-reminder{' + NOTIF_THEME_DARK + '}}' +
+    'html[data-ds-theme-source="light"] #dsh-pwa-notif-hint,html[data-ds-theme-source="light"] #dsh-pwa-foreground-reminder{' + NOTIF_THEME_LIGHT + '}' +
+    'html[data-ds-theme-source="dark"] #dsh-pwa-notif-hint,html[data-ds-theme-source="dark"] #dsh-pwa-foreground-reminder{' + NOTIF_THEME_DARK + '}'
+  function ensureNotifStyle() {
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') return
+    if (typeof document.getElementById === 'function' && document.getElementById('dsh-pwa-notif-style')) return
+    var style = document.createElement('style')
+    style.id = 'dsh-pwa-notif-style'
+    style.textContent = NOTIF_HINT_CSS
+    var parent = document.head || document.body
+    if (parent && typeof parent.appendChild === 'function') {
+      parent.appendChild(style)
+    }
+  }
 
   function isIdleOnHome() {
     if (!isRealUiMounted()) return false
@@ -811,12 +855,20 @@
     try {
       if (typeof document !== 'undefined' && document.body && typeof document.createElement === 'function') {
         if (foregroundReminderEl && foregroundReminderEl.parentNode) foregroundReminderEl.remove()
+        ensureNotifStyle()
         var el = document.createElement('div')
         el.id = 'dsh-pwa-foreground-reminder'
         el.setAttribute('role', 'status')
         el.setAttribute('aria-live', 'polite')
-        el.style.cssText = 'position:fixed;left:max(12px,env(safe-area-inset-left));right:max(12px,env(safe-area-inset-right));bottom:max(96px,calc(env(safe-area-inset-bottom) + 96px));z-index:2147483004;max-width:420px;margin:0 auto;background:rgba(22,26,34,.96);border:1px solid #2a2f3a;border-radius:14px;padding:12px 14px;color:#e6e8ec;font:13px/1.5 system-ui;box-shadow:0 10px 30px rgba(0,0,0,.5)'
-        el.textContent = bodyText
+        var badgeEl = document.createElement('span')
+        badgeEl.className = 'dsh-pwa-notif-badge'
+        badgeEl.setAttribute('aria-hidden', 'true')
+        badgeEl.innerHTML = NOTIF_BELL_SVG
+        var textEl = document.createElement('span')
+        textEl.className = 'dsh-pwa-notif-reminder-text'
+        textEl.textContent = bodyText
+        el.appendChild(badgeEl)
+        el.appendChild(textEl)
         document.body.appendChild(el)
         foregroundReminderEl = el
         if (foregroundReminderTimer) clearTimeout(foregroundReminderTimer)
@@ -972,23 +1024,23 @@
   window.__DSH_PWA__.resyncPush = resyncPush
 
   function card(title, bodyHtml, buttonsHtml) {
+    ensureNotifStyle()
     var el = document.createElement('div')
     el.id = 'dsh-pwa-notif-hint'
-    el.style.cssText =
-      'position:fixed;left:max(12px,env(safe-area-inset-left));right:max(12px,env(safe-area-inset-right));' +
-      'bottom:max(96px,calc(env(safe-area-inset-bottom) + 96px));z-index:2147483005;max-width:420px;margin:0 auto;' +
-      'background:rgba(22,26,34,.96);border:1px solid #2a2f3a;border-radius:14px;' +
-      'padding:14px 16px;color:#e6e8ec;font:13px/1.6 system-ui;' +
-      '-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);box-shadow:0 10px 30px rgba(0,0,0,.5)'
-    el.innerHTML = '<div style="font-weight:600;margin-bottom:4px">' + title + '</div>' +
-      '<div style="color:#9aa3b2;margin-bottom:10px">' + bodyHtml + '</div>' +
-      '<div style="display:flex;gap:8px">' + buttonsHtml + '</div>'
+    el.setAttribute('role', 'dialog')
+    el.innerHTML =
+      '<div class="dsh-pwa-notif-head">' +
+        '<span class="dsh-pwa-notif-badge" aria-hidden="true">' + NOTIF_BELL_SVG + '</span>' +
+        '<div class="dsh-pwa-notif-title">' + title + '</div>' +
+      '</div>' +
+      '<div class="dsh-pwa-notif-body">' + bodyHtml + '</div>' +
+      '<div class="dsh-pwa-notif-actions">' + buttonsHtml + '</div>'
     document.body.appendChild(el)
     return el
   }
-  var BTN_ON = '<button data-act="on" style="flex:1;background:#4c8dff;color:#fff;border:0;border-radius:9px;padding:9px 0;font-weight:600">' + T.on + '</button>'
-  var BTN_OFF = '<button data-act="off" style="flex:1;background:#2a2f3a;color:#9aa3b2;border:0;border-radius:9px;padding:9px 0">' + T.off + '</button>'
-  var BTN_CLOSE = '<button data-act="off" style="flex:1;background:#2a2f3a;color:#9aa3b2;border:0;border-radius:9px;padding:9px 0">' + T.close + '</button>'
+  var BTN_ON = '<button type="button" class="dsh-pwa-notif-btn dsh-pwa-notif-primary" data-act="on">' + T.on + '</button>'
+  var BTN_OFF = '<button type="button" class="dsh-pwa-notif-btn dsh-pwa-notif-secondary" data-act="off">' + T.off + '</button>'
+  var BTN_CLOSE = '<button type="button" class="dsh-pwa-notif-btn dsh-pwa-notif-secondary" data-act="off">' + T.close + '</button>'
 
   window.__DSH_PWA__.askPush = function askPush(manual) {
     var old = document.getElementById('dsh-pwa-notif-hint')

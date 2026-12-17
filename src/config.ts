@@ -36,6 +36,10 @@ import z from '@deepseek-ai/schemastery'
 /** Where a resolved field value came from, in resolution order. */
 export type ConfigSource = 'env' | 'row' | 'file' | 'default'
 
+/** Built-in VAPID contact used when the user configures none. A routable
+ * address so iOS remote push works out of the box (KMN-39). */
+export const DEFAULT_VAPID_SUBJECT = 'mailto:support@zen-remote.com'
+
 /** Longest legal `serverName`, in characters. */
 const SERVER_NAME_MAX = 40
 
@@ -150,7 +154,7 @@ export const DEFAULTS: ZenRemoteConfig = {
   targetPort: undefined,
   rateLimit: 120,
   trustedProxies: '',
-  vapidSubject: 'mailto:admin@localhost',
+  vapidSubject: DEFAULT_VAPID_SUBJECT,
   lang: 'auto',
   pushEvents: 'agent/turn-stopping',
   pushDebounceMs: 15000,
@@ -235,16 +239,25 @@ export function isRoutableVapidSubject(value: unknown): boolean {
 
 /**
  * Classify the effective VAPID subject by precedence: explicit user config
- * (env / row / file) wins, then the official OAuth account email auto-fill,
- * then the hosted gateway fallback, then the unconfigured placeholder.
+ * (env / row / file) wins when routable, then the official OAuth account
+ * email auto-fill, then the hosted gateway fallback. An explicit but invalid
+ * value is `missing` (never passed to web-push: the effective subject falls
+ * back to {@link DEFAULT_VAPID_SUBJECT}), while an unconfigured host resolves
+ * to the built-in routable default as `configured` so iOS push works without
+ * any setup.
  */
 export function classifyVapidSubject(input: {
   configured: unknown
+  configuredSource?: ConfigSource
   oauthAuto?: unknown
   hostedFallback?: unknown
 }): { status: VapidSubjectStatus; vapidSubject: string } {
-  if (typeof input.configured === 'string' && isRoutableVapidSubject(input.configured)) {
-    return { status: 'configured', vapidSubject: input.configured }
+  const configured = typeof input.configured === 'string' ? input.configured : ''
+  const explicit = input.configuredSource === undefined
+    ? configured !== '' && configured !== DEFAULT_VAPID_SUBJECT
+    : input.configuredSource !== 'default'
+  if (explicit && isRoutableVapidSubject(configured)) {
+    return { status: 'configured', vapidSubject: configured }
   }
   if (typeof input.oauthAuto === 'string' && isRoutableVapidSubject(input.oauthAuto)) {
     return { status: 'oauth-auto', vapidSubject: input.oauthAuto }
@@ -252,10 +265,10 @@ export function classifyVapidSubject(input: {
   if (typeof input.hostedFallback === 'string' && isRoutableVapidSubject(input.hostedFallback)) {
     return { status: 'hosted-fallback', vapidSubject: input.hostedFallback }
   }
-  return {
-    status: 'missing',
-    vapidSubject: typeof input.configured === 'string' ? input.configured : '',
+  if (explicit && configured !== '') {
+    return { status: 'missing', vapidSubject: DEFAULT_VAPID_SUBJECT }
   }
+  return { status: 'configured', vapidSubject: DEFAULT_VAPID_SUBJECT }
 }
 
 // --- per-field validators -------------------------------------------------

@@ -30,6 +30,9 @@
 import z from '@deepseek-ai/schemastery';
 /** Where a resolved field value came from, in resolution order. */
 export type ConfigSource = 'env' | 'row' | 'file' | 'default';
+/** Built-in VAPID contact used when the user configures none. A routable
+ * address so iOS remote push works out of the box (KMN-39). */
+export declare const DEFAULT_VAPID_SUBJECT = "mailto:support@zen-remote.com";
 /** The effective configuration one resolved value set, defaults included. */
 export interface ZenRemoteConfig {
     /** Which half of the plugin runs in this DSH process. `'host'` serves the
@@ -144,11 +147,16 @@ export type VapidSubjectStatus = 'configured' | 'oauth-auto' | 'hosted-fallback'
 export declare function isRoutableVapidSubject(value: unknown): boolean;
 /**
  * Classify the effective VAPID subject by precedence: explicit user config
- * (env / row / file) wins, then the official OAuth account email auto-fill,
- * then the hosted gateway fallback, then the unconfigured placeholder.
+ * (env / row / file) wins when routable, then the official OAuth account
+ * email auto-fill, then the hosted gateway fallback. An explicit but invalid
+ * value is `missing` (never passed to web-push: the effective subject falls
+ * back to {@link DEFAULT_VAPID_SUBJECT}), while an unconfigured host resolves
+ * to the built-in routable default as `configured` so iOS push works without
+ * any setup.
  */
 export declare function classifyVapidSubject(input: {
     configured: unknown;
+    configuredSource?: ConfigSource;
     oauthAuto?: unknown;
     hostedFallback?: unknown;
 }): {

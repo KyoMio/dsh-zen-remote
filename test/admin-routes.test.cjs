@@ -1518,17 +1518,32 @@ test('KMN-39: admin/status exposes vapidSubjectStatus and the effective vapidSub
     await closeServer(configured.server)
   }
 
+  const builtIn = await startAdminServer({
+    ...makeOptions(gwPort),
+    getConfig: () => ({
+      values: { role: 'host', port: gwPort, lang: 'en', vapidSubject: 'mailto:support@zen-remote.com' },
+      sources: { role: 'default', port: 'default', lang: 'row', vapidSubject: 'default' },
+    }),
+  })
+  try {
+    const body = JSON.parse((await request(builtIn.port, { method: 'GET', path: admin.ADMIN_STATUS_ROUTE })).body)
+    assert.equal(body.vapidSubjectStatus, 'configured')
+    assert.equal(body.vapidSubject, 'mailto:support@zen-remote.com')
+  } finally {
+    await closeServer(builtIn.server)
+  }
+
   const missing = await startAdminServer({
     ...makeOptions(gwPort),
     getConfig: () => ({
       values: { role: 'host', port: gwPort, lang: 'en', vapidSubject: 'mailto:admin@localhost' },
-      sources: { role: 'default', port: 'default', lang: 'row', vapidSubject: 'default' },
+      sources: { role: 'default', port: 'default', lang: 'row', vapidSubject: 'row' },
     }),
   })
   try {
     const body = JSON.parse((await request(missing.port, { method: 'GET', path: admin.ADMIN_STATUS_ROUTE })).body)
     assert.equal(body.vapidSubjectStatus, 'missing')
-    assert.equal(body.vapidSubject, 'mailto:admin@localhost')
+    assert.equal(body.vapidSubject, 'mailto:support@zen-remote.com')
   } finally {
     await closeServer(missing.server)
   }

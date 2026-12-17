@@ -296,7 +296,7 @@ sudo cloudflared service install      # 通了再装成常驻服务
 | `LAN_GATE_TARGET_PORT` | `3080` | 本机 DSH Web UI 端口，网关反代到这里 |
 | `LAN_GATE_RATE_LIMIT` | `120` | **只对未配对/未认证请求**按真实客户端 IP 计的每分钟上限（保护配对页和配对接口）。本机和已配对设备不受限——它们的防线是令牌与吊销 |
 | `LAN_GATE_TRUSTED_PROXIES` | 空 | 逗号分隔的 IP 列表。反代和网关不在同一台机器（回环地址）时，把反代的出口 IP 填进来，网关才会信任它带来的 `X-Forwarded-For`/`X-Forwarded-Proto` |
-| `LAN_GATE_VAPID_SUBJECT` | `mailto:admin@localhost` | Web Push 的 VAPID 联系人字段。**务必改成真实邮箱或 https 网址**：Apple 会用 `403 BadJwtToken` 拒绝占位符，导致 iOS 设备静默收不到推送（Google/Mozilla 不校验）。填错时启动日志有告警 |
+| `LAN_GATE_VAPID_SUBJECT` | `mailto:support@zen-remote.com` | Web Push 的 VAPID 联系人字段；默认值可路由，iOS 推送开箱即用。显式填错（如 `mailto:admin@localhost` 或非法格式）时启动日志告警、状态显示缺失并安全回退到默认值；留空恢复默认 |
 | `LAN_GATE_LANG` | `auto` | 网关自己那几个页面（配对页、限流页、管理页）和注入到应用里的推送开关卡片用什么语言。`auto` 按请求的 `Accept-Language` 决定——配对访客唯一会主动交出的语言信号；没有这个头就用中文。`zh`/`en` 写死，不再看浏览器 |
 | `LAN_GATE_MAX_SERVERS` | `8` | 子客户端（`client`/`peer` 角色）最多同时配对几台服务端；整数 `1..64`。现场读取：改了不用重载插件行，下一次配对/状态查询就生效。peer 模式下网络下发上限包含本机：此变量未设置时远端上限为 `maxPeersFromGateway - 1`，设置过则取此变量与 `maxPeersFromGateway - 1` 的较小值 |
 | `LAN_GATE_LOG_LEVEL` | `info` | `ctx.logger` 与诊断日志环的日志级别：`info` / `debug` / `warn`；`debug` 额外记录逐请求明细行。现场读取，改了不用重载插件行 |

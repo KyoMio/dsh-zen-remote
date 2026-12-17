@@ -390,7 +390,7 @@ Each field resolves in order: **environment variable &gt; plugin row settings &g
 | `targetPort` | *(auto)* | Local DSH Web UI port; leave empty to auto-discover |
 | `rateLimit` | `120` | Per-minute cap on unpaired requests per client IP |
 | `trustedProxies` | empty | Comma-separated trusted proxy IPs when the reverse proxy runs on another machine |
-| `vapidSubject` | `mailto:admin@localhost` | Web Push contact (**must be a real `mailto:` or `https://` URL for iOS delivery**) |
+| `vapidSubject` | `mailto:support@zen-remote.com` | Web Push contact. The built-in default is routable and works for iOS out of the box; override with your own `mailto:` or `https://` URL if needed |
 | `lang` | `auto` | Gateway &amp; notification language: `auto` (browser `Accept-Language`), `zh`, or `en` |
 | `pushEnabled` | on | Master switch for session notifications; off stops automatic pushes and unregisters `push_notify` |
 | `pushSessionName` | off | Prepend `Session: <name>` to notification bodies |

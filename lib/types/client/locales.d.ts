@@ -115,7 +115,7 @@ export declare const zh: {
     readonly 'settings.fieldRateLimit': "限流（次/分钟）";
     readonly 'settings.fieldRateLimitHint': "尚未配对的请求每分钟允许的次数（按客户端 IP 计，已配对设备不受限），正整数。";
     readonly 'settings.fieldVapidSubject': "推送联系人";
-    readonly 'settings.fieldVapidSubjectHint': "VAPID subject，mailto: 或 https: 地址（iOS 远程通知请填真实邮箱）。留空清除。";
+    readonly 'settings.fieldVapidSubjectHint': "VAPID subject，mailto: 或 https: 地址；默认 mailto:support@zen-remote.com，iOS 推送开箱即用。留空恢复默认。";
     readonly 'settings.invalidPort': "需要 1–65535 的整数";
     readonly 'settings.invalidPositiveInt': "需要正整数";
     readonly 'settings.pushTitle': "推送";
@@ -128,9 +128,9 @@ export declare const zh: {
     readonly 'settings.vapidStatusOauthAutoDetail': "当前生效：{subject}。可在下方手动覆盖。";
     readonly 'settings.vapidStatusHostedFallback': "正在使用托管网关提供的推送联系邮箱";
     readonly 'settings.vapidStatusHostedFallbackDetail': "当前生效：{subject}。可在下方手动覆盖。";
-    readonly 'settings.vapidStatusMissingTitle': "iOS 远程通知尚未就绪";
-    readonly 'settings.vapidStatusMissing': "iOS 远程推送需要真实的联系邮箱（Apple 会拒绝 localhost）。请在下方「推送联系人」填写 mailto: 邮箱，例如 mailto:you@example.com。";
-    readonly 'settings.vapidStatusMissingAction': "填写推送联系人";
+    readonly 'settings.vapidStatusMissingTitle': "推送联系人设置无效";
+    readonly 'settings.vapidStatusMissing': "当前填写的「推送联系人」不是 Apple 可接受的真实地址（如 localhost 或格式错误）。请在下方修正为真实邮箱（例如 mailto:you@example.com），或留空恢复默认 mailto:support@zen-remote.com。";
+    readonly 'settings.vapidStatusMissingAction': "修改推送联系人";
     readonly 'settings.fieldPushEnabled': "启用会话通知";
     readonly 'settings.fieldPushEnabledHint': "总开关：关闭后停止所有自动推送，且不注册 push_notify 工具与系统提示词。";
     readonly 'settings.fieldPushSessionName': "推送来源会话名";
@@ -859,7 +859,7 @@ export declare const zh: {
     readonly pwaInstallNotNow: "暂不安装";
     readonly pwaInstallIosStep1: "点按 Safari 底部的「分享」按钮";
     readonly pwaInstallIosStep2: "向上滑动并选「添加到主屏幕」，再点右上角「添加」";
-    readonly pwaInstallIosSafariHint: "iOS 仅支持在 Safari 中添加到主屏幕：请复制当前地址并用 Safari 打开，再点底部「分享 → 添加到主屏幕」。";
+    readonly pwaInstallIosSafariHint: "在 iOS 的 Chrome / Edge 等浏览器中，也可直接点地址栏「分享 → 添加到主屏幕」保存为桌面应用；如当前浏览器找不到该入口或遇到推送异常，可复制链接改用 Safari 添加。";
     readonly pwaInstallOtherStep1: "点按浏览器右上角「菜单（⋮）」按钮";
     readonly pwaInstallOtherStep2: "选择「安装应用」或「添加到主屏幕」";
     readonly pwaInstallDismissAria: "关闭安装提示";
@@ -875,7 +875,7 @@ export declare const zh: {
     readonly pwaInstallWebviewStep1: "点按右上角「···」或分享按钮";
     readonly pwaInstallWebviewStep2: "选择「在默认浏览器中打开」（Safari / Chrome）";
     readonly pwaInstallWebviewStep3: "在系统浏览器中打开本页，再按提示添加到主屏幕";
-    readonly pwaInstallIosAltStep1: "在 Safari 中打开后点按底部「分享」按钮";
+    readonly pwaInstallIosAltStep1: "点按当前浏览器地址栏的「分享」按钮（或复制链接改用 Safari 打开）";
     readonly pwaInstallIosAltStep2: "向上滑动并选「添加到主屏幕」，再点右上角「添加」";
     readonly pwaInstallFirefoxStep1: "点按浏览器右上角「⋮」菜单";
     readonly pwaInstallFirefoxStep2: "选择「安装」或「添加到主屏幕」";

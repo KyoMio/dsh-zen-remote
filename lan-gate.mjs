@@ -52,12 +52,14 @@ export function apply(ctx, config) {
      LAN_GATE_TARGET_PORT=xyz）若原样漏过去，子进程鉴权地址会变成
      127.0.0.1:NaN。 */
   const childEnv = (hostedEnabled) => {
-    const values = resolveConfig(config ?? {}, readFileConfig(), process.env).values
+    const resolved = resolveConfig(config ?? {}, readFileConfig(), process.env)
+    const values = resolved.values
     const env = { ...process.env }
     for (const [key, envName] of Object.entries(CONFIG_ENV)) {
       if (values[key] !== undefined) env[envName] = String(values[key])
       else delete env[envName]
     }
+    env.LAN_GATE_VAPID_SUBJECT_EXPLICIT = resolved.sources.vapidSubject !== 'default' ? '1' : '0'
     const relaySecret = config && typeof config === 'object' ? config.relaySecret : undefined
     if (typeof relaySecret === 'string' && relaySecret !== '') env.LAN_GATE_RELAY_SECRET = relaySecret
     else delete env.LAN_GATE_RELAY_SECRET

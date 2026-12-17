@@ -1968,6 +1968,9 @@ test('⑮ KMN-39/41 VAPID hot IPC, hosted ICE isolation, and public mux telemetr
     'if (hasTurn && username !== undefined) entry.username = username',
     'function sanitizeHostedStunServers',
     'HOSTED_STUN_SERVERS = sanitizeHostedStunServers(body.stunServers)',
+    "const DEFAULT_VAPID_SUBJECT = 'mailto:support@zen-remote.com'",
+    'LAN_GATE_VAPID_SUBJECT_EXPLICIT',
+    'EXPLICIT_USER_VAPID',
   ]) {
     assert.ok(gatewaySrc.includes(needle), `lib/lan-gate-server.cjs missing ${needle}`)
   }
@@ -1977,6 +1980,8 @@ test('⑮ KMN-39/41 VAPID hot IPC, hosted ICE isolation, and public mux telemetr
     'getIceServers: () => activeHostedManager()?.assignment?.iceServers ?? []',
     'getVapidSubjectStatus: () => classifyVapidSubject({',
     'source: \'oauth-auto\'',
+    'configuredSource: resolved.sources.vapidSubject',
+    'vapidConfigBlocksOAuth',
   ]) {
     assert.ok(indexSrc.includes(needle), `src/index.ts missing ${needle}`)
   }
@@ -2006,4 +2011,40 @@ test('⑮ KMN-39/41 VAPID hot IPC, hosted ICE isolation, and public mux telemetr
   const injectSrc = read('pwa', 'inject.js')
   assert.ok(injectSrc.includes("vapidSubjectStatus === 'missing'"), 'inject.js must read the injected vapidSubjectStatus')
   assert.ok(injectSrc.includes('pushReasonVapidMissing'), 'inject.js must carry the missing-subject hint copy')
+})
+
+test('⑯ KMN-39/35 built-in VAPID default wiring and PWA reminder/WebView/iOS copy invariants', () => {
+  const configSrc = read('src', 'config.ts')
+  assert.ok(configSrc.includes("export const DEFAULT_VAPID_SUBJECT = 'mailto:support@zen-remote.com'"))
+  assert.ok(configSrc.includes('configuredSource?: ConfigSource'))
+  const adminSrc = read('src', 'admin-routes.ts')
+  assert.ok(adminSrc.includes('configuredSource: config.sources.vapidSubject'))
+  const lanGateSrc = read('lan-gate.mjs')
+  assert.ok(lanGateSrc.includes('LAN_GATE_VAPID_SUBJECT_EXPLICIT'))
+  assert.ok(lanGateSrc.includes("resolved.sources.vapidSubject !== 'default' ? '1' : '0'"))
+
+  const gatewaySrc = read('lib', 'lan-gate-server.cjs')
+  assert.ok(gatewaySrc.includes("webviewEscCopyHint: '如果无法自动复制，请长按上方链接手动复制：'"))
+  assert.ok(gatewaySrc.includes("webviewEscCopyHint: 'If copying fails, long-press the link above to copy it manually:'"))
+  assert.equal(gatewaySrc.includes('长按下方链接手动复制'), false, 'WebView hint must point at the link above it')
+  assert.equal(gatewaySrc.includes('long-press the link below to copy it manually'), false)
+
+  const injectSrc = read('pwa', 'inject.js')
+  for (const needle of [
+    "cardTitle: '任务完成提醒'",
+    "cardTitle: 'Task Completion Reminder'",
+    'NOTIF_BELL_SVG',
+    "style.id = 'dsh-pwa-notif-style'",
+    '#dsh-pwa-notif-hint,#dsh-pwa-foreground-reminder{',
+    'html[data-ds-theme-source="light"] #dsh-pwa-notif-hint',
+    'html[data-ds-theme-source="dark"] #dsh-pwa-notif-hint',
+    '@media (prefers-color-scheme:dark){#dsh-pwa-notif-hint,#dsh-pwa-foreground-reminder{',
+    'dsh-pwa-notif-primary',
+    'dsh-pwa-notif-secondary',
+    'dsh-pwa-notif-badge',
+  ]) {
+    assert.ok(injectSrc.includes(needle), `pwa/inject.js missing ${needle}`)
+  }
+  assert.equal(injectSrc.includes('🔔'), false, 'pwa/inject.js must not use a bell emoji')
+  assert.equal(injectSrc.includes('background:rgba(22,26,34,.96)'), false, 'notification card must not hardcode a dark background')
 })

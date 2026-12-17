@@ -174,6 +174,24 @@ test('zh and en locale key sets stay symmetric and carry the install guide / pus
   }
 })
 
+test('KMN-35: iOS non-Safari install guidance is no longer Safari-only and inject copy is softened', () => {
+  assert.equal(
+    zh.pwaInstallIosSafariHint,
+    '在 iOS 的 Chrome / Edge 等浏览器中，也可直接点地址栏「分享 → 添加到主屏幕」保存为桌面应用；如当前浏览器找不到该入口或遇到推送异常，可复制链接改用 Safari 添加。',
+  )
+  assert.equal(
+    en.pwaInstallIosSafariHint,
+    'On iOS 16.4+, Chrome and Edge also let you tap Share → "Add to Home Screen" directly. If that option is missing or push notifications misbehave, copy this link and add it from Safari instead.',
+  )
+  assert.equal(zh.pwaInstallIosAltStep1, '点按当前浏览器地址栏的「分享」按钮（或复制链接改用 Safari 打开）')
+  assert.equal(en.pwaInstallIosAltStep1, 'Tap the Share button in your current browser’s address bar (or copy the link and open it in Safari)')
+  assert.equal(zh.pwaInstallIosAltStep2, '向上滑动并选「添加到主屏幕」，再点右上角「添加」')
+  assert.equal(en.pwaInstallIosAltStep2, 'Scroll down, tap "Add to Home Screen", then tap "Add"')
+  const injectSrc = readFileSync(new URL('../pwa/inject.js', import.meta.url), 'utf8')
+  assert.ok(injectSrc.includes("iosBody: '在 iPhone 上，推送通知只对「添加到主屏幕」后的应用生效。请先通过浏览器分享菜单添加到主屏幕（推荐使用 Safari），再从主屏图标打开本页。'"))
+  assert.ok(injectSrc.includes("iosBody: 'On iPhone, push notifications only work for apps added to the Home Screen. First add this page to your Home Screen from your browser’s Share menu (Safari recommended), then open it from the Home Screen icon.'"))
+})
+
 test('gateway pairing page & mobile boot shell include first-load note in zh and en', async (t) => {
   const upstream = http.createServer((_req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
