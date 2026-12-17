@@ -12,7 +12,67 @@ type TicketWaiter = (ticket: string | null) => void
 type Dialed = { ws: WsClient; generation: number; stun: unknown; maxFrameBytes: number }
 type EdgeObservation = { origin: string; generation: number; stun: unknown; maxFrameBytes: number }
 type ReceiveLink = Dialed & Endpoint & { openedAt: number }
-export type RelayEdgeProbe = { relayId: string; name?: string; rttMs: number | null }
+
+export interface EdgePingSample {
+  rttMs: number
+  p50Ms: number
+  rttvarMs: number
+  lossRate: number
+  scoreMs: number
+  egressTag: string | null
+  relayId: string | null
+}
+
+export type EdgeProbeInput = number | Partial<EdgePingSample>
+
+export type RelayEdgeProbe = {
+  relayId: string
+  name?: string
+  rttMs: number | null
+  p50Ms?: number
+  rttvarMs?: number
+  lossRate?: number
+  scoreMs?: number
+  vantageMismatch?: boolean
+  stickyPenaltyMs?: number
+  ejected?: boolean
+}
+
+export interface EdgeDataPlaneSample {
+  relayId?: string
+  lossRate?: number
+  sentFrames?: number
+  lostFrames?: number
+  retransmits?: number
+  windowMs?: number
+}
+
+export interface EdgeTransportStall {
+  relayId?: string
+  idleMs?: number
+  reason?: string
+}
+
+interface RelayHealth {
+  strikes: number
+  stickyPenaltyMs: number
+  penaltyUpdatedAt: number
+  ejectedUntil: number
+  lossHighSince: number | null
+  stallTimes: number[]
+}
+
+interface PingResponse {
+  rttMs: number
+  relayId: string | null
+  egressTag: string | null
+}
+
+interface Measured extends Endpoint {
+  sample: EdgePingSample
+  effectiveScore: number
+  ejected: boolean
+}
 
 const CONFIRM_PROBE_MS = 3_000
 const PREFERRED_RETRY_MS = 15_000
@@ -23,16 +83,32 @@ const SENDER_FAIL_MAX_MS = 30_000
 const RECOVERY_WINDOW_MS = 30_000
 const OVERLAP_MS = 10_000
 const PING_TIMEOUT_MS = 1_500
+const BURST_SAMPLES = 4
+const BURST_BUDGET_MS = 3_000
+const LOSS_PENALTY_MS = 1_000
+const DEFAULT_VANTAGE_PENALTY_MS = 120
+const STICKY_PENALTY_BASE_MS = 250
+const STICKY_PENALTY_CAP_MS = 1_500
+const STICKY_HALF_LIFE_MS = 15 * 60_000
+const EJECT_BASE_MS = 30_000
+const EJECT_MAX_MS = 5 * 60_000
+const LOSS_THRESHOLD = 0.08
+const LOSS_SUSTAIN_MS = 10_000
+const MIN_LOSS_SAMPLE_FRAMES = 8
+const STALL_WINDOW_MS = 60_000
+const STALL_STRIKES = 2
+const HAPPY_EYEBALLS_DELAY_MS = 250
 const IDLE_SEND_GRACE_MS = 50_000
 const RELAY_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/
+const EGRESS_TAG_PATTERN = /^[0-9a-f]{12}$/
 
-async function singleHttpPing(parsed: URL, agent: http.Agent | https.Agent): Promise<number | null> {
+async function requestPing(parsed: URL, agent: http.Agent | https.Agent, timeoutMs: number): Promise<PingResponse | null> {
   const isHttps = parsed.protocol === 'https:'
   const port = parsed.port !== '' ? Number(parsed.port) : isHttps ? 443 : 80
   const start = performance.now()
-  return await new Promise<number | null>((resolve) => {
+  return await new Promise<PingResponse | null>((resolve) => {
     let settled = false
-    const done = (value: number | null): void => {
+    const done = (value: PingResponse | null): void => {
       if (settled) return
       settled = true
       resolve(value)
@@ -43,13 +119,19 @@ async function singleHttpPing(parsed: URL, agent: http.Agent | https.Agent): Pro
       path: '/edge/v1/ping',
       method: 'GET',
       agent,
-      timeout: PING_TIMEOUT_MS,
+      timeout: timeoutMs,
       ...(isHttps ? { rejectUnauthorized: true } : {}),
     }, (res) => {
       res.resume()
       const status = res.statusCode ?? 0
       if (status === 204 || (status >= 200 && status < 300)) {
-        done(Math.max(0, performance.now() - start))
+        const relayId = res.headers['x-zr-relay-id']
+        const egressTag = res.headers['x-zr-egress-tag']
+        done({
+          rttMs: Math.max(0, performance.now() - start),
+          relayId: typeof relayId === 'string' && RELAY_ID_PATTERN.test(relayId) ? relayId : null,
+          egressTag: typeof egressTag === 'string' && EGRESS_TAG_PATTERN.test(egressTag) ? egressTag : null,
+        })
       } else {
         done(null)
       }
@@ -61,6 +143,15 @@ async function singleHttpPing(parsed: URL, agent: http.Agent | https.Agent): Pro
     req.on('error', () => done(null))
     req.end()
   })
+}
+
+function finiteNonNegative(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+}
+
+function median(sorted: number[]): number {
+  const mid = sorted.length >> 1
+  return sorted.length % 2 === 0 ? (sorted[mid - 1]! + sorted[mid]!) / 2 : sorted[mid]!
 }
 
 /**
@@ -76,16 +167,112 @@ export async function probeEdgePing(origin: string): Promise<number | null> {
     return null
   }
   const isHttps = parsed.protocol === 'https:'
+  if (!isHttps && parsed.protocol !== 'http:') return null
   const agent = isHttps
     ? new https.Agent({ keepAlive: true, maxSockets: 2 })
     : new http.Agent({ keepAlive: true, maxSockets: 2 })
   try {
-    const first = await singleHttpPing(parsed, agent)
+    const first = await requestPing(parsed, agent, PING_TIMEOUT_MS)
     if (first === null) return null
-    const second = await singleHttpPing(parsed, agent)
-    return second ?? first
+    const second = await requestPing(parsed, agent, PING_TIMEOUT_MS)
+    return second?.rttMs ?? first.rttMs
   } finally {
     agent.destroy()
+  }
+}
+
+/**
+ * Warm up the keep-alive connection, then take a small burst of timed pings.
+ * Returns the composite score `p50 + 2 * rttvar + lossRate * 1000` plus the
+ * edge headers observed on the responses. A slow-but-healthy edge stops the
+ * burst early instead of counting budget exhaustion as loss.
+ */
+export async function probeEdgeSample(origin: string, options: {
+  samples?: number
+  perSampleTimeoutMs?: number
+  budgetMs?: number
+} = {}): Promise<EdgePingSample | null> {
+  let parsed: URL
+  try {
+    parsed = new URL(origin)
+  } catch {
+    return null
+  }
+  const isHttps = parsed.protocol === 'https:'
+  if (!isHttps && parsed.protocol !== 'http:') return null
+  const sampleCount = Math.min(8, Math.max(1, Math.floor(options.samples ?? BURST_SAMPLES)))
+  const perSampleTimeoutMs = options.perSampleTimeoutMs ?? PING_TIMEOUT_MS
+  const budgetMs = options.budgetMs ?? BURST_BUDGET_MS
+  const agent = isHttps
+    ? new https.Agent({ keepAlive: true, maxSockets: 2 })
+    : new http.Agent({ keepAlive: true, maxSockets: 2 })
+  try {
+    const startedAt = performance.now()
+    const warmup = await requestPing(parsed, agent, perSampleTimeoutMs)
+    if (warmup === null) return null
+    const rtts: number[] = []
+    let failures = 0
+    let attempted = 0
+    let relayId = warmup.relayId
+    let egressTag = warmup.egressTag
+    let lastRtt = warmup.rttMs
+    for (let i = 0; i < sampleCount; i += 1) {
+      const remaining = budgetMs - (performance.now() - startedAt)
+      if (remaining <= 0) break
+      if (rtts.length > 0 && remaining < Math.max(50, lastRtt * 1.5)) break
+      attempted += 1
+      const response = await requestPing(parsed, agent, Math.max(1, Math.min(perSampleTimeoutMs, Math.ceil(remaining))))
+      if (response === null) {
+        failures += 1
+        continue
+      }
+      rtts.push(response.rttMs)
+      lastRtt = response.rttMs
+      relayId = response.relayId ?? relayId
+      egressTag = response.egressTag ?? egressTag
+    }
+    if (rtts.length === 0) return null
+    const sorted = [...rtts].sort((a, b) => a - b)
+    const p50Ms = median(sorted)
+    const rttvarMs = sorted.reduce((sum, value) => sum + Math.abs(value - p50Ms), 0) / sorted.length
+    const lossRate = attempted > 0 ? failures / attempted : 0
+    return {
+      rttMs: Math.round(p50Ms),
+      p50Ms,
+      rttvarMs,
+      lossRate,
+      scoreMs: p50Ms + 2 * rttvarMs + lossRate * LOSS_PENALTY_MS,
+      egressTag,
+      relayId,
+    }
+  } finally {
+    agent.destroy()
+  }
+}
+
+function normalizeProbe(value: EdgeProbeInput | null | undefined): EdgePingSample | null {
+  if (value === null || value === undefined) return null
+  if (typeof value === 'number') {
+    const rtt = finiteNonNegative(value)
+    if (rtt === null) return null
+    return { rttMs: rtt, p50Ms: rtt, rttvarMs: 0, lossRate: 0, scoreMs: rtt, egressTag: null, relayId: null }
+  }
+  if (typeof value !== 'object') return null
+  const p50Ms = finiteNonNegative(value.p50Ms) ?? finiteNonNegative(value.rttMs)
+  if (p50Ms === null) return null
+  const rttvarMs = finiteNonNegative(value.rttvarMs) ?? 0
+  const lossRate = Math.min(1, finiteNonNegative(value.lossRate) ?? 0)
+  const scoreMs = finiteNonNegative(value.scoreMs) ?? p50Ms + 2 * rttvarMs + lossRate * LOSS_PENALTY_MS
+  const egressTag = typeof value.egressTag === 'string' && EGRESS_TAG_PATTERN.test(value.egressTag) ? value.egressTag : null
+  const relayId = typeof value.relayId === 'string' && RELAY_ID_PATTERN.test(value.relayId) ? value.relayId : null
+  return {
+    rttMs: finiteNonNegative(value.rttMs) ?? p50Ms,
+    p50Ms,
+    rttvarMs,
+    lossRate,
+    scoreMs,
+    egressTag,
+    relayId,
   }
 }
 
@@ -137,6 +324,11 @@ export class PeerEdgeRelay {
   #forceAutoSwitch = false
   #epoch = 0
   readonly #edgeMaxFrameBytes = new Map<string, number>()
+  readonly #health = new Map<string, RelayHealth>()
+  readonly #observationTags = new Map<string, string | null>()
+  #localEgressTag: string | null = null
+  readonly #vantagePenaltyMs: number
+  readonly #happyEyeballsDelayMs: number
 
   constructor(private readonly opts: {
     identity: { nodeId: string; publicKeyHex: string; privateKeyHex: string }
@@ -146,8 +338,13 @@ export class PeerEdgeRelay {
     routeChanged: (nodeId: string) => void
     receiveRouteChanged: (edge: EdgeObservation | null) => void
     onSenderFrameLimit?: (maxFrameBytes: number) => void
-    probeImpl?: (origin: string) => Promise<number | null>
-  }) {}
+    probeImpl?: (origin: string) => Promise<EdgeProbeInput | null>
+    vantagePenaltyMs?: number
+    happyEyeballsDelayMs?: number
+  }) {
+    this.#vantagePenaltyMs = finiteNonNegative(opts.vantagePenaltyMs) ?? DEFAULT_VANTAGE_PENALTY_MS
+    this.#happyEyeballsDelayMs = finiteNonNegative(opts.happyEyeballsDelayMs) ?? HAPPY_EYEBALLS_DELAY_MS
+  }
 
   get relayId(): string | null { return this.#receiver?.relayId ?? null }
   get preferredRelayId(): string | null { return this.#preferredRelayId }
@@ -164,7 +361,75 @@ export class PeerEdgeRelay {
     }
     return cap
   }
-  get probes(): readonly RelayEdgeProbe[] { return this.#observations }
+  get probes(): readonly RelayEdgeProbe[] {
+    const now = Date.now()
+    return this.#observations.map((observation) => {
+      const penalty = Math.round(this.#stickyPenalty(observation.relayId, now))
+      const ejected = this.#isEjected(observation.relayId, now)
+      return {
+        ...observation,
+        ...(penalty > 0 ? { stickyPenaltyMs: penalty } : {}),
+        ...(ejected ? { ejected: true } : {}),
+      }
+    })
+  }
+
+  /**
+   * The client's own STUN-mapped egress tag. Edges whose ping header tag
+   * differs from it are observed through a proxy egress (split tunnel).
+   */
+  setLocalEgressTag(tag: string | null): void {
+    const next = typeof tag === 'string' && EGRESS_TAG_PATTERN.test(tag) ? tag : null
+    if (this.#localEgressTag === next) return
+    this.#localEgressTag = next
+    if (this.#observations.length > 0) {
+      const mismatches = this.#computeMismatches(this.#observationTags)
+      this.#observations = this.#observations.map((observation) => ({
+        ...observation,
+        vantageMismatch: mismatches.has(observation.relayId),
+      }))
+    }
+    if (this.#receivedCatalog && this.#catalog.size > 1 && this.#probe === null) this.#measure()
+  }
+
+  /**
+   * Closed-loop data-plane loss report for the active receiver. A sustained
+   * >=8% loss over 10s adds a sticky strike; brief hiccups reset cleanly.
+   */
+  reportDataPlaneSample(sample: EdgeDataPlaneSample): void {
+    const relayId = sample.relayId ?? this.#receiver?.relayId ?? null
+    if (relayId === null || this.#receiver?.relayId !== relayId) return
+    const sentFrames = finiteNonNegative(sample.sentFrames)
+    if (sentFrames !== null && sentFrames < MIN_LOSS_SAMPLE_FRAMES) return
+    const lostFrames = finiteNonNegative(sample.lostFrames)
+    const reported = finiteNonNegative(sample.lossRate)
+    const lossRate = reported ?? (lostFrames !== null && sentFrames !== null && sentFrames > 0
+      ? Math.min(1, lostFrames / sentFrames)
+      : null)
+    if (lossRate === null) return
+    const now = Date.now()
+    const health = this.#healthFor(relayId, now)
+    if (lossRate >= LOSS_THRESHOLD) {
+      if (health.lossHighSince === null) health.lossHighSince = now
+      if (now - health.lossHighSince >= LOSS_SUSTAIN_MS) this.#recordStrike(relayId, now)
+    } else {
+      health.lossHighSince = null
+    }
+  }
+
+  /** Repeated keepalive pong timeouts on the active receiver count as a strike. */
+  reportTransportStall(sample: EdgeTransportStall = {}): void {
+    const relayId = sample.relayId ?? this.#receiver?.relayId ?? null
+    if (relayId === null || this.#receiver?.relayId !== relayId) return
+    const now = Date.now()
+    const health = this.#healthFor(relayId, now)
+    health.stallTimes = health.stallTimes.filter((at) => now - at <= STALL_WINDOW_MS)
+    health.stallTimes.push(now)
+    if (health.stallTimes.length >= STALL_STRIKES) {
+      health.stallTimes = []
+      this.#recordStrike(relayId, now)
+    }
+  }
 
   /**
    * Pin a manually chosen relay edge (`relayId`) or restore automatic RTT
@@ -243,6 +508,84 @@ export class PeerEdgeRelay {
 
   refresh(): void {
     this.opts.control({ type: 'relay-catalog' })
+  }
+
+  #healthFor(relayId: string, now: number): RelayHealth {
+    let health = this.#health.get(relayId)
+    if (health === undefined) {
+      health = {
+        strikes: 0,
+        stickyPenaltyMs: 0,
+        penaltyUpdatedAt: now,
+        ejectedUntil: 0,
+        lossHighSince: null,
+        stallTimes: [],
+      }
+      this.#health.set(relayId, health)
+    }
+    return health
+  }
+
+  #decayedPenalty(health: RelayHealth, now: number): number {
+    const elapsed = Math.max(0, now - health.penaltyUpdatedAt)
+    return health.stickyPenaltyMs * 0.5 ** (elapsed / STICKY_HALF_LIFE_MS)
+  }
+
+  #stickyPenalty(relayId: string, now: number): number {
+    const health = this.#health.get(relayId)
+    return health === undefined ? 0 : this.#decayedPenalty(health, now)
+  }
+
+  #isEjected(relayId: string, now: number): boolean {
+    const health = this.#health.get(relayId)
+    return health !== undefined && health.ejectedUntil > now
+  }
+
+  #recordStrike(relayId: string, now: number): void {
+    const health = this.#healthFor(relayId, now)
+    const decayed = this.#decayedPenalty(health, now)
+    health.strikes = Math.min(health.strikes + 1, 8)
+    health.stickyPenaltyMs = Math.min(STICKY_PENALTY_CAP_MS, decayed + STICKY_PENALTY_BASE_MS)
+    health.penaltyUpdatedAt = now
+    health.ejectedUntil = now + Math.min(EJECT_MAX_MS, EJECT_BASE_MS * 2 ** (health.strikes - 1))
+    health.lossHighSince = null
+    health.stallTimes = []
+    if (this.#preferredRelayId !== null || this.#receiver?.relayId !== relayId) return
+    if (this.#probe !== null) {
+      this.#rescanAfterProbe = true
+      return
+    }
+    this.#measure()
+  }
+
+  #computeMismatches(tags: Map<string, string | null>): Set<string> {
+    const mismatch = new Set<string>()
+    const counts = new Map<string, number>()
+    for (const tag of tags.values()) if (tag !== null) counts.set(tag, (counts.get(tag) ?? 0) + 1)
+    if (this.#localEgressTag !== null) {
+      for (const [relayId, tag] of tags) {
+        if (tag !== null && tag !== this.#localEgressTag) mismatch.add(relayId)
+      }
+      return mismatch
+    }
+    if (counts.size <= 1) return mismatch
+    let maxCount = 0
+    let unique = true
+    let majority: string | null = null
+    for (const [tag, count] of counts) {
+      if (count > maxCount) {
+        maxCount = count
+        majority = tag
+        unique = true
+      } else if (count === maxCount) {
+        unique = false
+      }
+    }
+    for (const [relayId, tag] of tags) {
+      if (tag === null) continue
+      if (!unique || majority === null || tag !== majority) mismatch.add(relayId)
+    }
+    return mismatch
   }
 
   #scheduleProbe(): void {
@@ -341,6 +684,9 @@ export class PeerEdgeRelay {
         resolve(value)
       }
       ws.on('error', () => {})
+      ws.on('stall', (idleMs: number) => {
+        if (ws === this.#receiver?.ws) this.reportTransportStall({ relayId: ep.relayId, idleMs })
+      })
       ws.once('close', (code) => {
         if (!ready) finish(null)
         if (epoch === this.#epoch && this.#receiver?.ws === ws) {
@@ -446,24 +792,122 @@ export class PeerEdgeRelay {
     return pending
   }
 
+  #dialCandidates(candidates: Endpoint[], epoch: number): Promise<{ selected: Endpoint; dialed: Dialed } | null> {
+    if (candidates.length === 0) return Promise.resolve(null)
+    if (candidates.length === 1) {
+      const only = candidates[0]!
+      return this.#dial(only, 'receive').then((dialed) => (dialed === null ? null : { selected: only, dialed }))
+    }
+    const delay = this.#happyEyeballsDelayMs
+    return new Promise((resolve) => {
+      let settled = false
+      let active = 0
+      let nextIndex = 0
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const clearTimer = (): void => {
+        if (timer !== null) {
+          clearTimeout(timer)
+          timer = null
+        }
+      }
+      const finish = (value: { selected: Endpoint; dialed: Dialed } | null): void => {
+        if (settled) return
+        settled = true
+        clearTimer()
+        resolve(value)
+      }
+      const armStagger = (): void => {
+        clearTimer()
+        if (settled || nextIndex >= candidates.length) return
+        timer = setTimeout(() => {
+          timer = null
+          if (settled) return
+          if (active > 0 && nextIndex < candidates.length) launch()
+        }, delay)
+        timer.unref()
+      }
+      const launch = (): void => {
+        if (settled || nextIndex >= candidates.length) return
+        const candidate = candidates[nextIndex++]!
+        active += 1
+        void this.#dial(candidate, 'receive').then((dialed) => {
+          active -= 1
+          if (settled) {
+            if (dialed !== null) dialed.ws.close()
+            return
+          }
+          if (dialed !== null) {
+            finish({ selected: candidate, dialed })
+            return
+          }
+          if (active === 0) {
+            if (nextIndex < candidates.length) {
+              launch()
+              armStagger()
+            } else {
+              finish(null)
+            }
+          } else {
+            armStagger()
+          }
+        })
+      }
+      launch()
+      armStagger()
+    })
+  }
+
   #measure(): void {
     if (this.#probe !== null) return
-    if (this.#catalog.size === 0) { this.#observations = []; return }
+    if (this.#catalog.size === 0) {
+      this.#observations = []
+      this.#observationTags.clear()
+      return
+    }
     const epoch = this.#epoch
-    const probeFn = this.opts.probeImpl ?? probeEdgePing
+    const probeFn = this.opts.probeImpl ?? probeEdgeSample
     const pending = (async () => {
       const endpoints = [...this.#catalog.values()]
       const samples = await Promise.all(endpoints.map(async (ep) => {
-        const elapsed = await probeFn(ep.origin).catch(() => null)
-        return elapsed === null ? null : { ...ep, elapsed }
+        const raw = await probeFn(ep.origin).catch(() => null)
+        const sample = normalizeProbe(raw)
+        return sample === null ? null : { ...ep, sample }
       }))
       if (this.#epoch !== epoch) return
-      this.#observations = endpoints.map(({ relayId, name }, index) => ({
-        relayId,
-        ...(name !== undefined ? { name } : {}),
-        rttMs: samples[index]?.elapsed === undefined ? null : Math.round(samples[index].elapsed),
-      }))
-      const available = samples.filter((sample) => sample !== null).sort((a, b) => a.elapsed - b.elapsed)
+      const tags = new Map<string, string | null>()
+      for (let i = 0; i < endpoints.length; i += 1) {
+        tags.set(endpoints[i]!.relayId, samples[i]?.sample.egressTag ?? null)
+      }
+      this.#observationTags.clear()
+      for (const [relayId, tag] of tags) this.#observationTags.set(relayId, tag)
+      const mismatches = this.#computeMismatches(tags)
+      this.#observations = endpoints.map(({ relayId, name }, index) => {
+        const sample = samples[index]
+        return {
+          relayId,
+          ...(name !== undefined ? { name } : {}),
+          rttMs: sample === null ? null : Math.round(sample.sample.p50Ms),
+          ...(sample === null ? {} : {
+            p50Ms: Math.round(sample.sample.p50Ms),
+            rttvarMs: Math.round(sample.sample.rttvarMs),
+            lossRate: sample.sample.lossRate,
+            scoreMs: Math.round(sample.sample.scoreMs),
+          }),
+          vantageMismatch: mismatches.has(relayId),
+        }
+      })
+      const now = Date.now()
+      const alignedExists = samples.some((sample) => sample !== null && !mismatches.has(sample.relayId))
+      const measured: Measured[] = samples.flatMap((sample) => {
+        if (sample === null) return []
+        const mismatch = mismatches.has(sample.relayId)
+        const penalty = this.#stickyPenalty(sample.relayId, now) + (mismatch && alignedExists ? this.#vantagePenaltyMs : 0)
+        return [{
+          ...sample,
+          effectiveScore: sample.sample.scoreMs + penalty,
+          ejected: this.#isEjected(sample.relayId, now),
+        }]
+      }).sort((a, b) => a.effectiveScore - b.effectiveScore)
       const old = this.#receiver
       const preferredId = this.#preferredRelayId
       const preferredEndpoint = preferredId === null ? undefined : this.#catalog.get(preferredId)
@@ -478,56 +922,66 @@ export class PeerEdgeRelay {
         if (old?.ws.state === 'open' && this.#catalog.has(old.relayId)) {
           // Re-dialing the live backup changes its generation and tears down
           // every hosted TLS stream even when the preferred dial failed.
-          if (cooling || !available.some((sample) => sample.relayId === preferredId)) return
+          if (cooling || !measured.some((sample) => sample.relayId === preferredId)) return
           candidates = [preferredEndpoint]
         } else {
-          const alternatives = available.filter((sample) => sample.relayId !== preferredId)
+          const alternatives = measured.filter((sample) => sample.relayId !== preferredId)
           candidates = cooling ? [...alternatives, preferredEndpoint] : [preferredEndpoint, ...alternatives]
         }
       } else {
         const forceSwitch = this.#forceAutoSwitch
         this.#forceAutoSwitch = false
-        const best = available[0]
+        const selectable = measured.filter((sample) => !sample.ejected)
+        const pool = selectable.length > 0 ? selectable : measured
+        const best = pool[0]
         if (best === undefined) {
           this.#candidate = null
           return
         }
-        const current = available.find((sample) => sample.relayId === old?.relayId)
+        const current = measured.find((sample) => sample.relayId === old?.relayId)
         if (current !== undefined) {
           this.#currentMissStreak = 0
+          if (selectable.length === 0) {
+            this.#candidate = null
+            return
+          }
           if (best.relayId === current.relayId) {
             this.#candidate = null
             return
           }
-          if (!forceSwitch) {
-            if (current.elapsed - best.elapsed < 20 || best.elapsed > current.elapsed * 0.75) {
+          if (current.ejected) {
+            candidates = pool
+          } else if (!forceSwitch) {
+            if (current.effectiveScore - best.effectiveScore < 20 || best.effectiveScore > current.effectiveScore * 0.75) {
               this.#candidate = null
               return
             }
             const streak = this.#candidate?.relayId === best.relayId ? this.#candidate.streak + 1 : 1
             this.#candidate = { relayId: best.relayId, streak }
             if (streak < 2) return
+            candidates = [best]
+          } else {
+            candidates = pool
           }
         } else if (old !== null && old.ws.state === 'open') {
-          this.#currentMissStreak += 1
-          if (this.#currentMissStreak < 2) {
-            this.#candidate = null
-            return
+          if (!this.#isEjected(old.relayId, now)) {
+            this.#currentMissStreak += 1
+            if (this.#currentMissStreak < 2) {
+              this.#candidate = null
+              return
+            }
           }
+          candidates = pool
+        } else {
+          candidates = pool
         }
-        candidates = current === undefined || forceSwitch ? available : [best]
       }
-      let selected = candidates[0]
-      let next = null
-      for (const sample of candidates) {
-        if (this.#epoch !== epoch) return
-        next = await this.#dial(sample, 'receive')
-        if (next !== null) { selected = sample; break }
-      }
-      if (next === null || selected === undefined) {
+      const outcome = await this.#dialCandidates(candidates, epoch)
+      if (outcome === null) {
         this.#candidate = null
         return
       }
+      const { selected, dialed: next } = outcome
       if (this.#epoch !== epoch || next.ws.state !== 'open') { next.ws.close(); return }
       this.#receiver = { ...next, relayId: selected.relayId, origin: selected.origin, openedAt: Date.now() }
       this.#offlineProbeStep = 0
@@ -577,6 +1031,9 @@ export class PeerEdgeRelay {
     this.#probePeriod = 0
     this.#receivedCatalog = false
     this.#observations = []
+    this.#observationTags.clear()
+    this.#health.clear()
+    this.#localEgressTag = null
     this.#recoveryUntil = 0
     this.#routes.clear()
     this.#blocked.clear()

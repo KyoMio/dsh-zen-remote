@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import WebSocket from 'ws';
 import { RelayAuthority } from '../dist/peer-hub/relay-authority.js';
-import { startRelayEdge } from '../dist/peer-hub/relay-edge.js';
+import { egressTagForIp, startRelayEdge } from '../dist/peer-hub/relay-edge.js';
 import { RelayTicketSigner } from '../dist/peer-hub/relay-ticket.js';
 import { RelayUsageMeter } from '../dist/peer-hub/relay-usage-meter.js';
 import { createGatewayApiServer } from '../dist/server.js';
@@ -19,7 +19,7 @@ const pluginLib = process.env.ZR_TEST_PLUGIN_LIB === undefined
   ? new URL('../../lib/', import.meta.url)
   : pathToFileURL(path.resolve(process.env.ZR_TEST_PLUGIN_LIB) + path.sep);
 const { generatePeerIdentity, signRelayEdgeProof } = await import(new URL('peer/crypto.js', pluginLib).href);
-const { probeStunNatType } = await import(new URL('peer/punch.js', pluginLib).href);
+const { egressTagForIp: peerEgressTagForIp, probeStunNatType } = await import(new URL('peer/punch.js', pluginLib).href);
 
 async function setup(t, name) {
   const dir = makeTmpDir(`zr-${name}-`);
@@ -172,6 +172,56 @@ test('usage journal replays a committed batch whose acknowledgement was lost', {
   assert.deepEqual(await store.getRelayLedgerTotals(owner.id, currentUtcYearMonth()), {
     dataBytes: 125, controlBytes: 44, reservedBytes: 0,
   });
+});
+
+test('edge ping exposes relay id and deterministic egress tag without leaking the raw IP', { timeout: 8000 }, async (t) => {
+  const { dir, store, network } = await setup(t, 'edge-ping');
+  const relayId = 'edge-ping';
+  const credential = randomBytes(32).toString('base64url');
+  const signer = new RelayTicketSigner(generateKeyPairSync('ed25519').privateKey);
+  const authority = new RelayAuthority(signer, [{ relayId, origin: 'http://127.0.0.1:9988', credential }], new Set([network.id]), () => {});
+  const server = createGatewayApiServer({ store, masterKey: randomBytes(32), relayAuthority: authority, onRelayNat: () => {} });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const edge = await startRelayEdge({
+    relayId, authority: origin, credential, host: '127.0.0.1', port: 0, journalPath: path.join(dir, 'edge.sqlite'),
+  });
+  t.after(async () => {
+    try { await edge.close(); }
+    finally { await new Promise((resolve) => server.close(resolve)); }
+  });
+  const pingUrl = `http://127.0.0.1:${edge.server.address().port}/edge/v1/ping`;
+  const first = await fetch(pingUrl);
+  const second = await fetch(pingUrl);
+  assert.equal(first.status, 204);
+  assert.equal(first.headers.get('cache-control'), 'no-store');
+  assert.equal(first.headers.get('x-zr-relay-id'), relayId);
+  const tag = first.headers.get('x-zr-egress-tag');
+  assert.match(tag, /^[0-9a-f]{12}$/);
+  assert.equal(second.headers.get('x-zr-egress-tag'), tag);
+  assert.equal(tag, egressTagForIp('127.0.0.1'));
+  assert.equal(tag, peerEgressTagForIp('127.0.0.1'));
+  assert.ok(!tag.includes('127.0.0'));
+  await edge.drain();
+  const drained = await fetch(pingUrl);
+  assert.equal(drained.status, 503);
+  assert.equal(drained.headers.get('x-zr-relay-id'), null);
+  assert.equal(drained.headers.get('x-zr-egress-tag'), null);
+});
+
+test('egressTagForIp buckets IPv4 /24 and IPv6 /48 identically in gateway and peer helpers', () => {
+  for (const fn of [egressTagForIp, peerEgressTagForIp]) {
+    assert.equal(fn('203.0.113.5'), fn('203.0.113.250'));
+    assert.notEqual(fn('203.0.113.5'), fn('203.0.114.5'));
+    assert.equal(fn('2001:db8:abcd::1'), fn('2001:db8:abcd:ffff::2'));
+    assert.notEqual(fn('2001:db8:abcd::1'), fn('2001:db8:abce::1'));
+    assert.equal(fn('::ffff:203.0.113.5'), fn('203.0.113.5'));
+    assert.match(fn('203.0.113.5'), /^[0-9a-f]{12}$/);
+    assert.equal(fn('not-an-ip'), null);
+    assert.equal(fn(''), null);
+    assert.equal(fn(null), null);
+  }
 });
 
 for (const scenario of [

@@ -62,6 +62,8 @@ export const ARQ_MAX_WINDOW = 2048
 export const ARQ_DEFAULT_RTO_MS = 120
 export const ARQ_DEFAULT_RTO_MAX_MS = 1000
 export const DEFAULT_STALL_SUSPECT_MS = 3_500
+const DEFAULT_TELEMETRY_WINDOW_MS = 4_000
+const TELEMETRY_MAX_ENTRIES = 4_096
 
 const SACK_BITMAP_MIN_BYTES = 8
 const SACK_BITMAP_MAX_BYTES = 192
@@ -113,6 +115,21 @@ export interface PeerArqOptions {
   sackCoalesceMs?: number
   pacing?: boolean
   reliableTransport?: boolean
+  telemetryWindowMs?: number
+}
+
+export interface ArqTelemetry {
+  sentFrames: number
+  lostFrames: number
+  lossRate: number
+  retransmits: number
+  windowMs: number
+}
+
+interface ArqTelemetryEntry {
+  at: number
+  lost: boolean
+  retransmits: number
 }
 
 interface TxWaiter {
@@ -134,6 +151,7 @@ interface TxFragment {
   txCount: number
   retransmitted: boolean
   deadline: number
+  telemetry: ArqTelemetryEntry
 }
 
 interface QueuedFragment {
@@ -252,6 +270,8 @@ export class PeerArqSession {
   private lastLossRtoOnly = false
   private pacing: boolean
   private reliableTransport: boolean
+  private readonly telemetryWindowMs: number
+  private readonly txTelemetry: ArqTelemetryEntry[] = []
   private readonly onStreamClosed: PeerArqOptions['onStreamClosed']
   private readonly onAdmissionClosed: PeerArqOptions['onAdmissionClosed']
   private readonly onStallSuspected: PeerArqOptions['onStallSuspected']
@@ -323,6 +343,11 @@ export class PeerArqSession {
     this.stallSuspectMs = stallSuspectMs
     this.pacing = options.pacing ?? false
     this.reliableTransport = options.reliableTransport ?? false
+    const telemetryWindowMs = options.telemetryWindowMs ?? DEFAULT_TELEMETRY_WINDOW_MS
+    if (!Number.isSafeInteger(telemetryWindowMs) || telemetryWindowMs < 1) {
+      throw new RangeError('telemetryWindowMs must be a positive integer')
+    }
+    this.telemetryWindowMs = telemetryWindowMs
     this.retryTimeoutMs = options.retryTimeoutMs ?? 30_000
     this.terminalTtlMs = options.terminalTtlMs ?? 60_000
     this.maxStreams = options.maxStreams ?? 128
@@ -465,6 +490,7 @@ export class PeerArqSession {
     this.terminal.clear()
     this.retired[0].length = this.retired[1].length = 0
     this.txStreams.clear()
+    this.txTelemetry.length = 0
     for (const rx of this.rxStreams.values()) this.clearSackTimer(rx)
     this.rxStreams.clear()
   }
@@ -704,6 +730,7 @@ export class PeerArqSession {
         frag.rto = this.effectiveInitialRto()
         frag.retransmitted = true
         frag.txCount += 1
+        this.noteRetransmit(frag, now, false)
         frag.lastSentAt = now
         frag.deadline = now + frag.rto
         this.trySendFrame(PeerFrameType.DATA, streamId, frag.payload, this.currentAck(streamId))
@@ -741,6 +768,39 @@ export class PeerArqSession {
 
   bufferedSendBytes(): number { return this.sendBytes }
   bufferedReceiveBytes(): number { return this.receiveBytes }
+
+  /** Rolling-window data-plane loss telemetry; no wire protocol involvement. */
+  telemetry(): ArqTelemetry {
+    const now = this.clock.now()
+    this.pruneTelemetry(now)
+    let lostFrames = 0
+    let retransmits = 0
+    for (const entry of this.txTelemetry) {
+      if (entry.lost) lostFrames += 1
+      retransmits += entry.retransmits
+    }
+    const sentFrames = this.txTelemetry.length
+    return {
+      sentFrames,
+      lostFrames,
+      lossRate: sentFrames > 0 ? lostFrames / sentFrames : 0,
+      retransmits,
+      windowMs: this.telemetryWindowMs,
+    }
+  }
+
+  private pruneTelemetry(now: number): void {
+    const cutoff = now - this.telemetryWindowMs
+    while (this.txTelemetry.length > 0 && (this.txTelemetry[0]!.at < cutoff || this.txTelemetry.length > TELEMETRY_MAX_ENTRIES)) {
+      this.txTelemetry.shift()
+    }
+  }
+
+  private noteRetransmit(frag: TxFragment, now: number, loss: boolean): void {
+    if (loss) frag.telemetry.lost = true
+    frag.telemetry.retransmits += 1
+    this.pruneTelemetry(now)
+  }
 
   private hasCapacity(id: number, bytes: number): boolean {
     const tx = this.txStreams.get(id)
@@ -1035,7 +1095,10 @@ export class PeerArqSession {
         txCount: 1,
         retransmitted: false,
         deadline: now + rto,
+        telemetry: { at: now, lost: false, retransmits: 0 },
       }
+      this.txTelemetry.push(frag.telemetry)
+      this.pruneTelemetry(now)
       pushed = true
       const wasEmpty = tx.inflight.size === 0
       tx.inflight.set(seq, frag)
@@ -1100,6 +1163,7 @@ export class PeerArqSession {
     }
     frag.retransmitted = true
     frag.txCount += 1
+    this.noteRetransmit(frag, now, true)
     frag.lastSentAt = now
     frag.rto = Math.min(frag.rto * 2, this.rtoMaxMs)
     frag.deadline = now + frag.rto
@@ -1270,6 +1334,7 @@ export class PeerArqSession {
           if (frag.txCount > 1 && now - frag.lastSentAt < fastCooldownMs) continue
           frag.retransmitted = true
           frag.txCount += 1
+          this.noteRetransmit(frag, now, true)
           frag.lastSentAt = now
           frag.rto = this.effectiveInitialRto()
           frag.deadline = now + frag.rto

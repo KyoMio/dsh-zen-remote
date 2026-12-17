@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import { generateKeyPairSync, createHash } from 'node:crypto'
 import http from 'node:http'
 import test from 'node:test'
-import { PeerEdgeRelay, probeEdgePing } from '../lib/peer/edge-relay.js'
+import { PeerArqSession } from '../lib/peer/arq.js'
+import { PeerEdgeRelay, probeEdgePing, probeEdgeSample } from '../lib/peer/edge-relay.js'
+import { egressTagForEndpoint, egressTagForIp } from '../lib/peer/punch.js'
 import { encodeFrameHeader, PEER_FRAME_MAGIC, PEER_FRAME_VERSION, PeerFrameType } from '../lib/peer/wire.js'
 
 function encodeWsText(text) {
@@ -214,19 +216,26 @@ function startMockRelayEdgeServer(t, options = {}) {
       socket.destroy()
       return
     }
-    const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
-    socket.write(
-      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
-    )
     sockets.add(socket)
     socket.on('close', () => sockets.delete(socket))
+    socket.on('end', () => { if (!socket.destroyed) socket.end() })
     options.onConnection?.(socket)
-    socket.write(encodeWsText(JSON.stringify({ type: 'challenge', challengeHex: 'b'.repeat(64) })))
-    socket.on('data', () => {
-      if (socket.readySent) return
-      socket.readySent = true
-      socket.write(encodeWsText(JSON.stringify({ type: 'ready', purpose: 'receive', generation: options.generation ?? 1, stun: null })))
-    })
+    if (options.blackhole === true) return
+    const respond = () => {
+      if (socket.destroyed) return
+      const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+      socket.write(
+        `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      )
+      socket.write(encodeWsText(JSON.stringify({ type: 'challenge', challengeHex: 'b'.repeat(64) })))
+      socket.on('data', () => {
+        if (socket.readySent) return
+        socket.readySent = true
+        socket.write(encodeWsText(JSON.stringify({ type: 'ready', purpose: 'receive', generation: options.generation ?? 1, stun: null })))
+      })
+    }
+    if (options.upgradeDelayMs) setTimeout(respond, options.upgradeDelayMs)
+    else respond()
   })
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
@@ -418,4 +427,307 @@ test('short-lived preferred receive sockets yield to a stable backup without cha
   relay.handle(catalog)
   await waitForRoutes(4)
   assert.equal(relay.relayId, 'pinned')
+})
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+test('probeEdgeSample bursts keep-alive samples, scores jitter and loss, and reads edge headers', async (t) => {
+  let hits = 0
+  const server = http.createServer((req, res) => {
+    if (req.url !== '/edge/v1/ping') { res.writeHead(404).end(); return }
+    hits += 1
+    res.writeHead(204, {
+      'cache-control': 'no-store',
+      'x-zr-relay-id': 'edge-a',
+      'x-zr-egress-tag': '0123456789ab',
+    }).end()
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const sample = await probeEdgeSample(`http://127.0.0.1:${server.address().port}`, { samples: 4 })
+  assert.ok(sample)
+  assert.equal(hits, 5, 'one warm-up plus four measured keep-alive pings')
+  assert.equal(sample.relayId, 'edge-a')
+  assert.equal(sample.egressTag, '0123456789ab')
+  assert.equal(sample.lossRate, 0)
+  assert.equal(sample.scoreMs, sample.p50Ms + 2 * sample.rttvarMs)
+  assert.equal(sample.rttMs, Math.round(sample.p50Ms))
+
+  let lossHits = 0
+  const lossy = http.createServer((_req, res) => {
+    lossHits += 1
+    if (lossHits === 3) { res.writeHead(500).end(); return }
+    res.writeHead(204).end()
+  })
+  await new Promise((resolve) => lossy.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => lossy.close(resolve)))
+  const lossySample = await probeEdgeSample(`http://127.0.0.1:${lossy.address().port}`, { samples: 4 })
+  assert.ok(lossySample)
+  assert.equal(lossHits, 5)
+  assert.equal(lossySample.lossRate, 0.25)
+  assert.equal(lossySample.scoreMs, lossySample.p50Ms + 2 * lossySample.rttvarMs + 250)
+})
+
+test('PeerArqSession telemetry reports rolling-window loss rate and retransmits', () => {
+  let now = 0
+  let nextTimer = 0
+  const timers = new Map()
+  const clock = {
+    now: () => now,
+    setTimeout: (fn, ms) => {
+      nextTimer += 1
+      timers.set(nextTimer, { fn, at: now + ms })
+      return nextTimer
+    },
+    clearTimeout: (id) => { timers.delete(id) },
+  }
+  const session = new PeerArqSession({
+    sendFrame: () => {},
+    clock,
+    rtoMs: 100,
+    rtoMaxMs: 1000,
+    windowSize: 4,
+    chunkSize: 10,
+    telemetryWindowMs: 1000,
+  })
+  for (let i = 0; i < 4; i += 1) void session.write(1, Buffer.alloc(10)).catch(() => {})
+  let stats = session.telemetry()
+  assert.equal(stats.sentFrames, 4)
+  assert.equal(stats.lostFrames, 0)
+  assert.equal(stats.lossRate, 0)
+  assert.equal(stats.retransmits, 0)
+  session.handleFrame(PeerFrameType.SACK, 1, new Uint8Array(0), 3)
+  now = 150
+  for (const [id, timer] of [...timers]) {
+    if (timer.at <= now) {
+      timers.delete(id)
+      timer.fn()
+    }
+  }
+  stats = session.telemetry()
+  assert.equal(stats.sentFrames, 4)
+  assert.equal(stats.lostFrames, 1)
+  assert.equal(stats.lossRate, 0.25)
+  assert.equal(stats.retransmits, 1)
+  assert.equal(stats.windowMs, 1000)
+  now = 2000
+  stats = session.telemetry()
+  assert.equal(stats.sentFrames, 0)
+  assert.equal(stats.lossRate, 0)
+  session.closeAll()
+})
+
+test('closed-loop ARQ loss ejects fake-fast sj-1, converges to tw-1, and ignores periodic HTTP probes and 3s hiccups', async (t) => {
+  let now = 1_000_000
+  t.mock.method(Date, 'now', () => now)
+  const sjOrigin = await startMockRelayEdgeServer(t, { generation: 1 })
+  const twOrigin = await startMockRelayEdgeServer(t, { generation: 2 })
+  const samples = new Map([
+    [sjOrigin, { rttMs: 18, p50Ms: 18, rttvarMs: 0, lossRate: 0, scoreMs: 18, egressTag: 'aaaaaaaaaaaa', relayId: 'sj-1' }],
+    [twOrigin, { rttMs: 62, p50Ms: 62, rttvarMs: 0, lossRate: 0, scoreMs: 62, egressTag: 'bbbbbbbbbbbb', relayId: 'tw-1' }],
+  ])
+  const routeEvents = []
+  const relay = new PeerEdgeRelay({
+    identity: testIdentity(),
+    happyEyeballsDelayMs: 20,
+    probeImpl: async (origin) => samples.get(origin) ?? null,
+    control(message) {
+      if (message.type === 'relay-ticket') relay.handle({ type: 'relay-ticket', requestId: message.requestId, ticket: `ticket-${message.relayId}` })
+    },
+    receive() {},
+    routeChanged() {},
+    receiveRouteChanged(edge) { routeEvents.push(edge?.origin ?? null) },
+  })
+  t.after(() => relay.reset())
+  const catalog = {
+    type: 'relay-catalog',
+    relays: [
+      { relayId: 'sj-1', name: 'San Jose (SJ)', origin: sjOrigin },
+      { relayId: 'tw-1', name: 'Taiwan (TW)', origin: twOrigin },
+    ],
+    residences: [],
+  }
+  relay.handle(catalog)
+  for (let i = 0; i < 100 && relay.relayId !== 'sj-1'; i += 1) await sleep(10)
+  assert.equal(relay.relayId, 'sj-1')
+
+  relay.reportDataPlaneSample({ relayId: 'sj-1', lossRate: 0.15, sentFrames: 40 })
+  for (let i = 1; i <= 9; i += 1) {
+    now += 1_000
+    relay.reportDataPlaneSample({ relayId: 'sj-1', lossRate: 0.15, sentFrames: 40 })
+  }
+  await sleep(30)
+  assert.equal(relay.relayId, 'sj-1', '9s of loss stays below the sustained threshold')
+  assert.equal(relay.probes.find((probe) => probe.relayId === 'sj-1')?.ejected ?? false, false)
+
+  now += 1_000
+  relay.reportDataPlaneSample({ relayId: 'sj-1', lossRate: 0.15, sentFrames: 40 })
+  for (let i = 0; i < 100 && relay.relayId !== 'tw-1'; i += 1) await sleep(10)
+  assert.equal(relay.relayId, 'tw-1')
+  const sjProbe = () => relay.probes.find((probe) => probe.relayId === 'sj-1')
+  const twProbe = () => relay.probes.find((probe) => probe.relayId === 'tw-1')
+  assert.equal(sjProbe()?.ejected, true)
+  assert.ok((sjProbe()?.stickyPenaltyMs ?? 0) >= 250)
+  assert.equal(sjProbe()?.vantageMismatch, true)
+  assert.equal(twProbe()?.ejected ?? false, false)
+
+  const routesAfterConverge = routeEvents.length
+  for (let i = 0; i < 20; i += 1) {
+    now += 30_000
+    relay.handle(catalog)
+    await sleep(25)
+    assert.equal(relay.relayId, 'tw-1', `stayed on tw-1 at periodic probe ${i}`)
+  }
+  assert.equal(routeEvents.length, routesAfterConverge)
+
+  for (let i = 0; i < 3; i += 1) {
+    now += 1_000
+    relay.reportDataPlaneSample({ relayId: 'tw-1', lossRate: 0.4, sentFrames: 40 })
+  }
+  for (let i = 0; i < 10; i += 1) {
+    now += 1_000
+    relay.reportDataPlaneSample({ relayId: 'tw-1', lossRate: 0, sentFrames: 40 })
+  }
+  await sleep(30)
+  assert.equal(relay.relayId, 'tw-1')
+  assert.equal(twProbe()?.ejected ?? false, false)
+  assert.equal(twProbe()?.stickyPenaltyMs ?? 0, 0)
+  assert.equal(routeEvents.length, routesAfterConverge)
+})
+
+test('vantage mismatch flags edges whose egress tag diverges from the STUN mapped address hash', async (t) => {
+  const directTag = egressTagForIp('203.0.113.5')
+  const proxyTag = egressTagForIp('198.51.100.7')
+  assert.notEqual(directTag, proxyTag)
+  assert.equal(egressTagForEndpoint('203.0.113.5:4567'), directTag)
+  assert.equal(egressTagForEndpoint('2001:db8:abcd::1:4567'), egressTagForIp('2001:db8:abcd::1'))
+  assert.equal(egressTagForEndpoint('not-an-ip:1234'), null)
+  assert.equal(egressTagForEndpoint(null), null)
+  const proxyOrigin = await startMockRelayEdgeServer(t, { generation: 1 })
+  const directOrigin = await startMockRelayEdgeServer(t, { generation: 2 })
+  const samples = new Map([
+    [proxyOrigin, { rttMs: 30, p50Ms: 30, rttvarMs: 0, lossRate: 0, scoreMs: 30, egressTag: proxyTag, relayId: 'proxy' }],
+    [directOrigin, { rttMs: 50, p50Ms: 50, rttvarMs: 0, lossRate: 0, scoreMs: 50, egressTag: directTag, relayId: 'direct' }],
+  ])
+  const makeRelay = () => {
+    const relay = new PeerEdgeRelay({
+      identity: testIdentity(),
+      happyEyeballsDelayMs: 20,
+      vantagePenaltyMs: 120,
+      probeImpl: async (origin) => samples.get(origin) ?? null,
+      control(message) {
+        if (message.type === 'relay-ticket') relay.handle({ type: 'relay-ticket', requestId: message.requestId, ticket: `ticket-${message.relayId}` })
+      },
+      receive() {},
+      routeChanged() {},
+      receiveRouteChanged() {},
+    })
+    t.after(() => relay.reset())
+    return relay
+  }
+  const catalog = {
+    type: 'relay-catalog',
+    relays: [
+      { relayId: 'proxy', origin: proxyOrigin },
+      { relayId: 'direct', origin: directOrigin },
+    ],
+    residences: [],
+  }
+  const aligned = makeRelay()
+  aligned.setLocalEgressTag(directTag)
+  aligned.handle(catalog)
+  for (let i = 0; i < 100 && aligned.relayId !== 'direct'; i += 1) await sleep(10)
+  assert.equal(aligned.relayId, 'direct')
+  const proxyProbe = aligned.probes.find((probe) => probe.relayId === 'proxy')
+  const directProbe = aligned.probes.find((probe) => probe.relayId === 'direct')
+  assert.equal(proxyProbe?.vantageMismatch, true)
+  assert.equal(directProbe?.vantageMismatch, false)
+  assert.equal(proxyProbe?.scoreMs, 30)
+  assert.equal(directProbe?.scoreMs, 50)
+
+  const late = makeRelay()
+  late.handle(catalog)
+  for (let i = 0; i < 100 && late.relayId !== 'proxy'; i += 1) await sleep(10)
+  assert.equal(late.relayId, 'proxy')
+  assert.equal(late.probes.find((probe) => probe.relayId === 'proxy')?.vantageMismatch, true)
+  late.setLocalEgressTag(directTag)
+  assert.equal(late.probes.find((probe) => probe.relayId === 'proxy')?.vantageMismatch, true)
+  for (let i = 0; i < 5 && late.relayId !== 'direct'; i += 1) {
+    await sleep(30)
+    late.handle(catalog)
+  }
+  assert.equal(late.relayId, 'direct')
+})
+
+test('Happy Eyeballs races the top two candidates when the primary blackholes', async (t) => {
+  const blackhole = await startMockRelayEdgeServer(t, { blackhole: true })
+  const fast = await startMockRelayEdgeServer(t, { generation: 2 })
+  const samples = new Map([
+    [blackhole, { rttMs: 10, p50Ms: 10, rttvarMs: 0, lossRate: 0, scoreMs: 10, egressTag: null, relayId: 'blackhole' }],
+    [fast, { rttMs: 60, p50Ms: 60, rttvarMs: 0, lossRate: 0, scoreMs: 60, egressTag: null, relayId: 'fast' }],
+  ])
+  const relay = new PeerEdgeRelay({
+    identity: testIdentity(),
+    happyEyeballsDelayMs: 40,
+    probeImpl: async (origin) => samples.get(origin) ?? null,
+    control(message) {
+      if (message.type === 'relay-ticket') relay.handle({ type: 'relay-ticket', requestId: message.requestId, ticket: `ticket-${message.relayId}` })
+    },
+    receive() {},
+    routeChanged() {},
+    receiveRouteChanged() {},
+  })
+  t.after(() => relay.reset())
+  const startedAt = performance.now()
+  relay.handle({
+    type: 'relay-catalog',
+    relays: [
+      { relayId: 'blackhole', origin: blackhole },
+      { relayId: 'fast', origin: fast },
+    ],
+    residences: [],
+  })
+  for (let i = 0; i < 150 && relay.relayId !== 'fast'; i += 1) await sleep(10)
+  const elapsed = performance.now() - startedAt
+  assert.equal(relay.relayId, 'fast')
+  assert.ok(elapsed < 1500, `expected failover well below the 4.5s serial dial timeout, got ${Math.round(elapsed)}ms`)
+})
+
+test('Happy Eyeballs closes the losing websocket when a slow primary connects after the secondary wins', async (t) => {
+  let primaryClosed = false
+  const primary = await startMockRelayEdgeServer(t, {
+    generation: 1,
+    upgradeDelayMs: 220,
+    onConnection: (socket) => { socket.on('close', () => { primaryClosed = true }) },
+  })
+  const secondary = await startMockRelayEdgeServer(t, { generation: 2 })
+  const samples = new Map([
+    [primary, { rttMs: 10, p50Ms: 10, rttvarMs: 0, lossRate: 0, scoreMs: 10, egressTag: null, relayId: 'primary' }],
+    [secondary, { rttMs: 60, p50Ms: 60, rttvarMs: 0, lossRate: 0, scoreMs: 60, egressTag: null, relayId: 'secondary' }],
+  ])
+  const relay = new PeerEdgeRelay({
+    identity: testIdentity(),
+    happyEyeballsDelayMs: 40,
+    probeImpl: async (origin) => samples.get(origin) ?? null,
+    control(message) {
+      if (message.type === 'relay-ticket') relay.handle({ type: 'relay-ticket', requestId: message.requestId, ticket: `ticket-${message.relayId}` })
+    },
+    receive() {},
+    routeChanged() {},
+    receiveRouteChanged() {},
+  })
+  t.after(() => relay.reset())
+  relay.handle({
+    type: 'relay-catalog',
+    relays: [
+      { relayId: 'primary', origin: primary },
+      { relayId: 'secondary', origin: secondary },
+    ],
+    residences: [],
+  })
+  for (let i = 0; i < 100 && relay.relayId !== 'secondary'; i += 1) await sleep(10)
+  assert.equal(relay.relayId, 'secondary')
+  for (let i = 0; i < 250 && !primaryClosed; i += 1) await sleep(10)
+  assert.equal(primaryClosed, true, 'late losing websocket must be closed cleanly')
+  assert.equal(relay.relayId, 'secondary')
 })

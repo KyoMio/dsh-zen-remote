@@ -89,6 +89,8 @@ export interface WsClientEvents {
   message: [data: Buffer, isBinary: boolean]
   close: [code: number, reason: string]
   error: [err: Error]
+  pong: [rttMs: number]
+  stall: [idleMs: number]
 }
 
 export class WsClient extends EventEmitter {
@@ -108,6 +110,7 @@ export class WsClient extends EventEmitter {
   private readonly pongTimeoutMs: number
   private readonly maxPendingBytes: number
   private lastActivityAt = 0
+  private pingSentAt: number | null = null
   private pingTimer: ReturnType<typeof setInterval> | null = null
   private pongTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -308,6 +311,11 @@ export class WsClient extends EventEmitter {
     }
     if (opcode === 0xa) {
       this.touchActivity()
+      if (this.pingSentAt !== null) {
+        const rttMs = Math.max(0, Date.now() - this.pingSentAt)
+        this.pingSentAt = null
+        this.emit('pong', rttMs)
+      }
       return
     }
     if (opcode === 0x1 || opcode === 0x2) {
@@ -367,11 +375,13 @@ export class WsClient extends EventEmitter {
     const elapsed = Date.now() - this.lastActivityAt
     const deadlineMs = this.pingIntervalMs + this.pongTimeoutMs
     if (elapsed > deadlineMs) {
+      this.emit('stall', elapsed)
       this.fail(new Error('ws client: keepalive pong timeout'))
       return
     }
     try {
       this.socket.write(encodeClientFrame(0x9, Buffer.alloc(0)))
+      if (this.pingSentAt === null) this.pingSentAt = Date.now()
     } catch {
     }
     if (this.pongTimer === null && this.state === 'open') {
@@ -380,6 +390,7 @@ export class WsClient extends EventEmitter {
         this.pongTimer = null
         if (this.state !== 'open') return
         if (Date.now() - this.lastActivityAt > this.pingIntervalMs + this.pongTimeoutMs) {
+          this.emit('stall', Date.now() - this.lastActivityAt)
           this.fail(new Error('ws client: keepalive pong timeout'))
         }
       }, waitMs)
@@ -396,6 +407,7 @@ export class WsClient extends EventEmitter {
   }
 
   private clearKeepalive(): void {
+    this.pingSentAt = null
     if (this.pingTimer !== null) {
       clearInterval(this.pingTimer)
       this.pingTimer = null

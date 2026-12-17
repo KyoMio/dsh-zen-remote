@@ -16,6 +16,7 @@ const vm = require('node:vm')
 const { freePort, request, startGateway } = require('./util.cjs')
 
 const DIRECT_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'direct-bridge.js')).href
+const GUIDANCE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'guidance.js')).href
 const DIRECT_CLIENT_JS = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'direct-client.js'), 'utf8')
 
 function makeTestCert(dir, cn) {
@@ -1201,4 +1202,148 @@ test('direct-client.js: falls back to road-b and schedules ICE restart when Data
   assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'road-b')
   assert.ok(fakeWindow.__DSH_PWA__.directStats().iceRestarts > restartsBefore)
   assert.ok(events.some((e) => e.type === 'dsh-pwa:connection-state' && e.detail.phase === 'road-b' && e.detail.reason === 'direct-auth-rejected'))
+})
+
+test('toNdcIceServers maps TURN-TLS/TCP/UDP and STUN entries for node-datachannel', async () => {
+  const { toNdcIceServers } = await import(DIRECT_URL)
+  const { normalizeIceServerList } = await import(GUIDANCE_URL)
+  const ndc = await import('node-datachannel')
+  const normalized = normalizeIceServerList([
+    { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u1', credential: 'p1' },
+    { urls: ['stun:stun.example.test:3478', 'turn:relay.example.test:3478?transport=udp'], username: 'u2', credential: 'p2' },
+    { urls: 'turn:relay.example.test:3478?transport=tcp', username: 'u3', credential: 'p3' },
+    { urls: 'http://evil.example.test:3478', username: 'bad', credential: 'bad' },
+  ])
+  const mapped = toNdcIceServers(normalized)
+  assert.deepEqual(mapped, [
+    { hostname: 'relay.example.test', port: 5349, username: 'u1', password: 'p1', relayType: 'TurnTls' },
+    'stun:stun.example.test:3478',
+    { hostname: 'relay.example.test', port: 3478, username: 'u2', password: 'p2', relayType: 'TurnUdp' },
+    { hostname: 'relay.example.test', port: 3478, username: 'u3', password: 'p3', relayType: 'TurnTcp' },
+  ])
+  const probePc = new ndc.PeerConnection('zr-ice-map', { iceServers: mapped })
+  probePc.close()
+})
+
+test('HostedDirectBridge accepts TURN-TLS iceServers from signal or host config', async () => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  const { normalizeIceServerList } = await import(GUIDANCE_URL)
+  const ndc = await import('node-datachannel')
+  const servers = normalizeIceServerList([
+    { urls: 'turns:127.0.0.1:1?transport=tcp', username: 'u', credential: 'p' },
+    { urls: 'stun:127.0.0.1:1' },
+  ])
+  const bridge = new HostedDirectBridge({
+    getTargetPort: () => 1,
+    getIceServers: () => servers,
+    getStunServers: () => ['stun:127.0.0.1:1'],
+    gatherTimeoutMs: 150,
+  })
+  const clientPc = new ndc.PeerConnection('mobile-ice-test', { iceServers: [] })
+  let offerSdp = null
+  clientPc.onLocalDescription((sdp) => { offerSdp = sdp })
+  clientPc.createDataChannel('dsh-direct')
+  for (let i = 0; i < 30 && !offerSdp; i += 1) await new Promise((r) => setTimeout(r, 20))
+  assert.ok(offerSdp)
+  try {
+    const viaInput = await bridge.handleSignal({ deviceId: 'ice-input', offerSdp, iceServers: servers })
+    assert.equal(viaInput.ok, true)
+    const viaHost = await bridge.handleSignal({ deviceId: 'ice-host', offerSdp })
+    assert.equal(viaHost.ok, true)
+  } finally {
+    clientPc.close()
+    bridge.close()
+  }
+})
+
+test('direct-client.js prefers hosted multi-edge iceServers (TURN-TLS) and falls back to stunServers', async () => {
+  async function boot(hosted) {
+    const pcConfigs = []
+    const signalBodies = []
+    let latestDc = null
+    class FakeDc {
+      constructor(label) { this.label = label; this.readyState = 'connecting'; this.sent = [] }
+      send(raw) {
+        this.sent.push(raw)
+        const msg = JSON.parse(raw)
+        if (msg.t === 'ping') this.onmessage?.({ data: JSON.stringify({ t: 'pong', ts: msg.ts }) })
+      }
+      close() { this.readyState = 'closed' }
+    }
+    class FakePeerConnection {
+      constructor(config) {
+        pcConfigs.push(config)
+        this.iceConnectionState = 'new'
+        this.iceGatheringState = 'complete'
+        this.localDescription = { sdp: 'v=0', type: 'offer' }
+      }
+      createDataChannel(label) { latestDc = new FakeDc(label); return latestDc }
+      createOffer() { return Promise.resolve({ sdp: 'v=0', type: 'offer' }) }
+      setLocalDescription() { return Promise.resolve() }
+      setRemoteDescription() {
+        this.iceConnectionState = 'connected'
+        latestDc.readyState = 'open'
+        latestDc.onopen?.()
+        return Promise.resolve()
+      }
+      addIceCandidate() { return Promise.resolve() }
+      close() { this.iceConnectionState = 'closed' }
+    }
+    const fakeWindow = {
+      location: { origin: 'https://pwa.test', host: 'pwa.test', protocol: 'https:' },
+      __DSH_PWA__: { hosted },
+      RTCPeerConnection: FakePeerConnection,
+      WebSocket: function FakeNativeWs(url) { this.url = url; this.native = true },
+      fetch: async (url, init) => {
+        if (String(url).includes('/pwa/direct/signal')) {
+          signalBodies.push(JSON.parse(init.body))
+          return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's1', answerSdp: 'v=0', answerType: 'answer', candidates: [] }) }
+        }
+        return { ok: true, status: 200, json: async () => ({}) }
+      },
+    }
+    let timerId = 0
+    const intervals = new Map()
+    const timeouts = new Map()
+    const ctx = vm.createContext({
+      window: fakeWindow,
+      document: { visibilityState: 'visible', addEventListener: () => {} },
+      RTCPeerConnection: FakePeerConnection,
+      Headers: globalThis.Headers,
+      ReadableStream: globalThis.ReadableStream,
+      Response: globalThis.Response,
+      URL,
+      TextEncoder,
+      TextDecoder,
+      Uint8Array,
+      ArrayBuffer,
+      Map,
+      Date,
+      atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+      btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+      setInterval: (fn, ms) => { const id = ++timerId; intervals.set(id, { fn, ms }); return id },
+      clearInterval: (id) => intervals.delete(id),
+      setTimeout: (fn, ms) => { const id = ++timerId; timeouts.set(id, { fn, ms }); return id },
+      clearTimeout: (id) => timeouts.delete(id),
+    })
+    vm.runInContext(DIRECT_CLIENT_JS, ctx)
+    for (let i = 0; i < 10; i += 1) await new Promise((r) => setImmediate(r))
+    return { pcConfigs, signalBodies }
+  }
+
+  const iceServers = [
+    { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u', credential: 'p' },
+    { urls: ['stun:edge.example.test:19393'] },
+  ]
+  const multi = await boot({ routeId: 'abcd', stunServers: ['stun:edge.example.test:19393'], iceServers })
+  assert.equal(multi.pcConfigs.length, 1)
+  assert.deepEqual(JSON.parse(JSON.stringify(multi.pcConfigs[0].iceServers)), iceServers)
+  assert.equal(multi.signalBodies.length, 1)
+  assert.deepEqual(JSON.parse(JSON.stringify(multi.signalBodies[0].iceServers)), iceServers)
+  assert.deepEqual(multi.signalBodies[0].stunServers, ['stun:edge.example.test:19393'])
+
+  const fallback = await boot({ routeId: 'abcd', stunServers: ['stun:edge.example.test:19393'] })
+  assert.equal(fallback.pcConfigs.length, 1)
+  assert.deepEqual(JSON.parse(JSON.stringify(fallback.pcConfigs[0].iceServers)), [{ urls: 'stun:edge.example.test:19393' }])
+  assert.equal('iceServers' in fallback.signalBodies[0], false)
 })

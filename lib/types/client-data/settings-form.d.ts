@@ -253,6 +253,13 @@ export interface PeerStatusView {
         relayId: string;
         name?: string;
         rttMs: number | null;
+        p50Ms?: number;
+        rttvarMs?: number;
+        lossRate?: number;
+        scoreMs?: number;
+        vantageMismatch?: boolean;
+        stickyPenaltyMs?: number;
+        ejected?: boolean;
     }>;
     maxPeers: number | undefined;
     /** PC-11a: this machine's EFFECTIVE remote-mount cap, verbatim from the

@@ -236,7 +236,16 @@
     clearIceTimers()
     emitConnectionState(restartAttempt > 0 ? 'reconnecting' : 'connecting', restartAttempt > 0 ? 'ice-restart' : 'boot')
     var stuns = Array.isArray(pwa.hosted.stunServers) ? pwa.hosted.stunServers : []
-    var iceServers = stuns.map(function (u) { return { urls: u } })
+    var hostedIce = Array.isArray(pwa.hosted.iceServers) ? pwa.hosted.iceServers : []
+    var iceServers = hostedIce.length > 0
+      ? hostedIce.map(function (entry) {
+        if (!entry || typeof entry !== 'object') return null
+        var out = { urls: entry.urls }
+        if (typeof entry.username === 'string' && entry.username !== '') out.username = entry.username
+        if (typeof entry.credential === 'string' && entry.credential !== '') out.credential = entry.credential
+        return out
+      }).filter(function (entry) { return entry !== null && entry.urls })
+      : stuns.map(function (u) { return { urls: u } })
     var peer = new RTCPeerConnection({ iceServers: iceServers })
     var channel = peer.createDataChannel('dsh-direct')
     pc = peer
@@ -296,16 +305,18 @@
         if (pc !== peer) return
         var signalCtrl = typeof AbortController === 'function' ? new AbortController() : null
         var signalTimer = signalCtrl ? setTimeout(function () { try { signalCtrl.abort() } catch (e) {} }, 8000) : null
+        var signalBody = {
+          offerSdp: peer.localDescription ? peer.localDescription.sdp : offer.sdp,
+          offerType: 'offer',
+          candidates: localCands,
+          stunServers: stuns,
+          sessionId: sessionId
+        }
+        if (hostedIce.length > 0) signalBody.iceServers = hostedIce
         return NativeFetch('/pwa/direct/signal', Object.assign({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            offerSdp: peer.localDescription ? peer.localDescription.sdp : offer.sdp,
-            offerType: 'offer',
-            candidates: localCands,
-            stunServers: stuns,
-            sessionId: sessionId
-          })
+          body: JSON.stringify(signalBody)
         }, signalCtrl ? { signal: signalCtrl.signal } : {})).finally(function () {
           if (signalTimer) clearTimeout(signalTimer)
         })

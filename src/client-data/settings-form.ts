@@ -395,7 +395,18 @@ export interface PeerStatusView {
   relayRoute?: string
   preferredRelayId?: string | null
   natType?: string
-  relayEdgeProbes?: Array<{ relayId: string; name?: string; rttMs: number | null }>
+  relayEdgeProbes?: Array<{
+    relayId: string
+    name?: string
+    rttMs: number | null
+    p50Ms?: number
+    rttvarMs?: number
+    lossRate?: number
+    scoreMs?: number
+    vantageMismatch?: boolean
+    stickyPenaltyMs?: number
+    ejected?: boolean
+  }>
   maxPeers: number | undefined
   /** PC-11a: this machine's EFFECTIVE remote-mount cap, verbatim from the
    * body when it carried a safe integer in the config's own 1..64 band
@@ -620,9 +631,28 @@ export function derivePeerStatusView(body: unknown): PeerStatusView {
     const relayId = asStringSet(probe.relayId)
     const name = asStringSet(probe.name)
     const rttMs = probe.rttMs
-    return relayId !== '' && (rttMs === null || (typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs >= 0))
-      ? [{ relayId, ...(name !== '' ? { name } : {}), rttMs }]
-      : []
+    if (relayId === '' || !(rttMs === null || (typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs >= 0))) return []
+    const nonNeg = (input: unknown): number | undefined =>
+      typeof input === 'number' && Number.isFinite(input) && input >= 0 ? input : undefined
+    const p50Ms = nonNeg(probe.p50Ms)
+    const rttvarMs = nonNeg(probe.rttvarMs)
+    const lossRate = typeof probe.lossRate === 'number' && Number.isFinite(probe.lossRate) && probe.lossRate >= 0 && probe.lossRate <= 1
+      ? probe.lossRate
+      : undefined
+    const scoreMs = nonNeg(probe.scoreMs)
+    const stickyPenaltyMs = nonNeg(probe.stickyPenaltyMs)
+    return [{
+      relayId,
+      ...(name !== '' ? { name } : {}),
+      rttMs,
+      ...(p50Ms !== undefined ? { p50Ms } : {}),
+      ...(rttvarMs !== undefined ? { rttvarMs } : {}),
+      ...(lossRate !== undefined ? { lossRate } : {}),
+      ...(scoreMs !== undefined ? { scoreMs } : {}),
+      ...(probe.vantageMismatch === true ? { vantageMismatch: true } : {}),
+      ...(stickyPenaltyMs !== undefined ? { stickyPenaltyMs } : {}),
+      ...(probe.ejected === true ? { ejected: true } : {}),
+    }]
   }) : undefined
   const pauseReason = safe.pauseReason === 'member' || safe.pauseReason === 'quota' ? safe.pauseReason : undefined
   const relayQuotaExhausted = safe.relayQuotaExhausted === true

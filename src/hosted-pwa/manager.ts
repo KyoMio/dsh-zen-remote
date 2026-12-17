@@ -3,7 +3,13 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { isOfficialGatewayHost, signHostedPeerAuth } from '../peer/crypto.js'
 export { isOfficialGatewayHost }
-import { normalizeStunServerList, type HostedPwaGuidance, type HostedPwaTunnelMode } from './guidance.js'
+import {
+  normalizeIceServerList,
+  normalizeStunServerList,
+  type HostedIceServer,
+  type HostedPwaGuidance,
+  type HostedPwaTunnelMode,
+} from './guidance.js'
 import { buildEcdsaCsrPem, ensureHostedKeyMaterial, writeFileAtomic0600 } from './csr.js'
 
 export interface HostedAssignment {
@@ -26,6 +32,7 @@ export interface HostedAssignment {
   statusUrl?: string
   vapidSubject?: string
   stunServers?: string[]
+  iceServers?: HostedIceServer[]
 }
 
 export interface HostedCertOrder {
@@ -207,7 +214,10 @@ export class HostedPwaManager {
         return null
       }
       const stunServers = normalizeStunServerList(assignment.stunServers)
+      const iceServers = normalizeIceServerList(assignment.iceServers)
       const normalizedAssignment: HostedAssignment = { ...assignment, stunServers }
+      if (iceServers.length > 0) normalizedAssignment.iceServers = iceServers
+      else delete normalizedAssignment.iceServers
       this.#lastAssignment = normalizedAssignment
       this.opts.onAssignment?.(normalizedAssignment)
       this.opts.onGuidance?.({
@@ -243,6 +253,7 @@ export class HostedPwaManager {
           publicUrl,
           statusUrl: assignment.statusUrl ?? '',
           stunServers,
+          iceServers,
           ...(assignment.vapidSubject ? { vapidSubject: assignment.vapidSubject } : {}),
         })
         this.#loadedNetworkId = ctx.networkId
@@ -352,6 +363,7 @@ export class HostedPwaManager {
           fqdn: assignment.fqdn,
           statusUrl: assignment.statusUrl ?? '',
           stunServers,
+          iceServers,
           ...(assignment.vapidSubject ? { vapidSubject: assignment.vapidSubject } : {}),
         })
         this.#loadedNetworkId = ctx.networkId
@@ -453,6 +465,7 @@ export class HostedPwaManager {
     publicUrl?: string
     statusUrl: string
     stunServers: string[]
+    iceServers: HostedIceServer[]
     vapidSubject?: string
   }): Promise<void> {
     let gwPort = this.opts.getLocalGatewayPort()

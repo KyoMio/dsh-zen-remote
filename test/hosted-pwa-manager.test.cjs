@@ -14,6 +14,7 @@ const { freePort } = require('./util.cjs')
 const CSR_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'csr.js')).href
 const MANAGER_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'manager.js')).href
 const CRYPTO_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'peer', 'crypto.js')).href
+const GUIDANCE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'guidance.js')).href
 
 function makeTestCert(dir, cn) {
   const keyPath = path.join(dir, 'signed.key.pem')
@@ -361,4 +362,91 @@ test('C-P1-2: HostedPwaManager clears local hosted route on network switch befor
     fs.rmSync(home, { recursive: true, force: true })
     fs.rmSync(certTemp, { recursive: true, force: true })
   }
+})
+
+test('HostedPwaManager validates multi-edge iceServers, forwards them in reload-cert, and keeps stunServers fallback', async (t) => {
+  const { HostedPwaManager } = await import(MANAGER_URL)
+  const { normalizeIceServerList, parseIceUrl } = await import(GUIDANCE_URL)
+  const { generatePeerIdentity } = await import(CRYPTO_URL)
+
+  assert.equal(parseIceUrl('http://evil.example.test:3478'), null)
+  assert.equal(parseIceUrl('ws://evil.example.test'), null)
+  assert.equal(parseIceUrl('turn:relay.example.test:3478?transport=sctp'), null)
+  assert.equal(parseIceUrl('turn:relay.example.test:0'), null)
+  assert.equal(parseIceUrl('turn:relay.example.test:3478')?.port, 3478)
+  assert.equal(parseIceUrl('turns:relay.example.test')?.port, 5349)
+  assert.deepEqual(parseIceUrl('turns:[2001:db8::1]:5349?transport=tcp'), {
+    scheme: 'turns', host: '2001:db8::1', port: 5349, transport: 'tcp',
+  })
+  assert.deepEqual(
+    normalizeIceServerList([
+      { urls: 'stuns:relay.example.test' },
+      { urls: 'turn:relay.example.test:3478' },
+      { urls: 'http://relay.example.test:3478', username: 'u', credential: 'p' },
+    ]),
+    [{ urls: 'stuns:relay.example.test' }],
+  )
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-ice-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const reloadCalls = []
+  let withIce = true
+  const fetchImpl = async (url, init) => {
+    const pathname = new URL(url).pathname
+    if (pathname === '/api/v1/hosted-pwa/assignment') {
+      return Response.json({
+        ok: true,
+        data: {
+          enabled: true,
+          mode: 'gateway-tls',
+          routeId: 'route-ice',
+          generation: 1,
+          fqdn: 'ice.example.test',
+          publicUrl: 'https://ice.example.test',
+          statusUrl: 'https://ice.example.test/status',
+          stunServers: ['stun:edge.example.test:19393'],
+          ...(withIce ? {
+            iceServers: [
+              { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u1', credential: 'p1' },
+              { urls: ['stun:edge.example.test:19393', 'turn:relay.example.test:3478?transport=udp'], username: 'u2', credential: 'p2' },
+              { urls: 'http://evil.example.test:3478', username: 'bad', credential: 'bad' },
+              { urls: 'turn:relay.example.test:3478', username: 'missing-credential' },
+              { urls: 'stun:stun.example.test:3478', username: '', credential: '' },
+            ],
+          } : {}),
+        },
+      })
+    }
+    if (pathname === '/lan-gate/hosted/reload-cert') {
+      reloadCalls.push(JSON.parse(init.body))
+      return Response.json({ ok: true })
+    }
+    return Response.json({ ok: true, data: { ready: true } })
+  }
+  const manager = new HostedPwaManager({
+    dshHome: home,
+    identity: generatePeerIdentity(),
+    getContext: () => ({ gatewayOrigin: 'https://gw.example.test', networkId: 'net-ice', relayId: 'edge-1', generation: 1 }),
+    getLocalGatewayPort: () => 31234,
+    getHostedSecret: () => 'sec',
+    fetchImpl,
+  })
+  t.after(() => manager.stop())
+  const first = await manager.syncOnce()
+  assert.deepEqual(first.stunServers, ['stun:edge.example.test:19393'])
+  assert.deepEqual(first.iceServers, [
+    { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u1', credential: 'p1' },
+    { urls: ['stun:edge.example.test:19393', 'turn:relay.example.test:3478?transport=udp'], username: 'u2', credential: 'p2' },
+    { urls: 'stun:stun.example.test:3478' },
+  ])
+  assert.equal(reloadCalls.length, 1)
+  assert.equal(reloadCalls[0].mode, 'gateway-tls')
+  assert.deepEqual(reloadCalls[0].stunServers, ['stun:edge.example.test:19393'])
+  assert.deepEqual(reloadCalls[0].iceServers, first.iceServers)
+
+  withIce = false
+  const second = await manager.syncOnce()
+  assert.equal('iceServers' in second, false)
+  assert.deepEqual(reloadCalls[1].iceServers, [])
+  assert.deepEqual(reloadCalls[1].stunServers, ['stun:edge.example.test:19393'])
 })

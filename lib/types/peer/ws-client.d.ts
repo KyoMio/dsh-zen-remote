@@ -20,6 +20,8 @@ export interface WsClientEvents {
     message: [data: Buffer, isBinary: boolean];
     close: [code: number, reason: string];
     error: [err: Error];
+    pong: [rttMs: number];
+    stall: [idleMs: number];
 }
 export declare class WsClient extends EventEmitter {
     readonly url: string;
@@ -37,6 +39,7 @@ export declare class WsClient extends EventEmitter {
     private readonly pongTimeoutMs;
     private readonly maxPendingBytes;
     private lastActivityAt;
+    private pingSentAt;
     private pingTimer;
     private pongTimer;
     constructor(url: string, headers?: Record<string, string>, options?: {
