@@ -3345,6 +3345,94 @@ test('gateway: style text containing < does not hide a following preload from ET
   assert.strictEqual(unchanged.status, 304, 'unchanged style+preload shell still answers 304')
 })
 
+test('gateway: unquoted attribute value ending in slash never turns <style> into a self-closing tag', async () => {
+  const graph = {
+    rev: 'm01-style-data-base',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let preload = '/assets/lazy-1234abcd.js'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<style data-base=/>.a::before{content:"<Go back"}</style>' +
+      '<link rel=preload as=script media="(width > 600px)" href=' + preload + '>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-style-data-base-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const first = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(first.status, 200)
+  assert.match(first.headers.etag, /^W\/"/, 'style with unquoted slash attribute keeps its launch ETag')
+  preload = '/assets/lazy-Zyx98765.js'
+  const second = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(second.status, 200, 'changing the preload after <style data-base=/> invalidates the ETag')
+  assert.notStrictEqual(second.headers.etag, first.headers.etag)
+  const unchanged = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': second.headers.etag } })
+  assert.strictEqual(unchanged.status, 304, 'unchanged <style data-base=/> shell still answers 304')
+})
+
+test('gateway: unquoted slash attribute keeps <svg data-x=/> open so <title> does not swallow the preload', async () => {
+  const graph = {
+    rev: 'm01-svg-data-x',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let preload = '/assets/lazy-Abc12345.js'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<svg data-x=/><title>Icon' +
+      '<link rel=preload as=script media="(width > 600px)" href=' + preload + '>' +
+      '</title></svg>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-svg-data-x-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const first = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(first.status, 200)
+  assert.match(first.headers.etag, /^W\/"/, 'svg with unquoted slash attribute keeps its launch ETag')
+  preload = '/assets/lazy-Zyx98765.js'
+  const second = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(second.status, 200, 'changing the preload inside SVG <title> invalidates the ETag')
+  assert.notStrictEqual(second.headers.etag, first.headers.etag)
+})
+
+test('gateway: <svg/> self-closes so a following HTML <title> stays raw text and ignores link text', async () => {
+  const graph = {
+    rev: 'm01-svg-self-close',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let titleLink = '/assets/title-Abc12345.js'
+  let preload = '/assets/lazy-1234abcd.js'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<svg/><title>Icon<link rel=preload as=script media="(width > 600px)" href=' + titleLink + '></title>' +
+      '<link rel=preload as=script media="(width > 600px)" href=' + preload + '>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-svg-self-close-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const first = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(first.status, 200)
+  assert.match(first.headers.etag, /^W\/"/, 'self-closing SVG shell keeps its launch ETag')
+  titleLink = '/assets/title-Zyx98765.js'
+  const titleChanged = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(titleChanged.status, 304, 'link text inside HTML <title> never enters the launch ETag')
+  preload = '/assets/lazy-Zyx98765.js'
+  const second = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(second.status, 200, 'changing the preload after HTML <title> invalidates the ETag')
+  assert.notStrictEqual(second.headers.etag, first.headers.etag)
+})
+
 test('gateway: duplicate </body> smuggling an event handler is denied ETag and 304', async () => {
   const graph = {
     rev: 'm02-dup-body',
