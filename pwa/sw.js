@@ -119,6 +119,7 @@ function isCacheEntryEligible(url, res) {
   const media = mediaTypeOf(responseContentType(res))
   if (media === '') return false
   if (pathname === OFFLINE_PATH) return media === 'text/html'
+  if (/\.html?$/i.test(pathname)) return false
   if (/\.css$/i.test(pathname)) return isCssMimeType(media)
   if (/\.(?:m?js)$/i.test(pathname)) return isJsMimeType(media)
   if (pathname === '/pwa/manifest.json') return media === 'application/manifest+json' || media === 'application/json'
@@ -203,14 +204,30 @@ function skipHtmlComment(text, from) {
   return close + 3
 }
 const RAW_TEXT_TAGS = new Set(['script', 'style', 'title', 'textarea'])
-function eachHtmlTag(html, fn) {
+const FOREIGN_ROOT_TAGS = new Set(['svg', 'math'])
+function eachHtmlTag(html, fn, includeClosing) {
   const text = String(html || '')
   const len = text.length
   let i = 0
+  let foreignDepth = 0
   while (i < len) {
     const lt = text.indexOf('<', i)
     if (lt < 0) break
     if (text.slice(lt, lt + 4) === '<!--') { i = skipHtmlComment(text, lt); continue }
+    if (text.charAt(lt + 1) === '/') {
+      let closeNameEnd = lt + 2
+      while (closeNameEnd < len && !/[\s/>]/.test(text.charAt(closeNameEnd))) closeNameEnd += 1
+      const closeName = text.slice(lt + 2, closeNameEnd).toLowerCase()
+      const closeEnd = findHtmlTagEnd(text, closeNameEnd)
+      if (closeEnd < 0) { i = lt + 2; continue }
+      if (FOREIGN_ROOT_TAGS.has(closeName) && foreignDepth > 0) foreignDepth -= 1
+      if (includeClosing) {
+        const closeAttrs = text.slice(closeNameEnd, closeEnd)
+        fn(closeName, closeAttrs, { name: closeName, attrs: closeAttrs, start: lt, end: closeEnd + 1, closeStart: -1, closeEnd: -1, closing: true })
+      }
+      i = closeEnd + 1
+      continue
+    }
     if (!/[A-Za-z]/.test(text.charAt(lt + 1))) { i = lt + 1; continue }
     let nameEnd = lt + 1
     while (nameEnd < len && !/[\s/><]/.test(text.charAt(nameEnd))) nameEnd += 1
@@ -219,8 +236,10 @@ function eachHtmlTag(html, fn) {
     if (openEnd < 0) break
     const attrs = text.slice(nameEnd, openEnd)
     const tag = { name: tagName, attrs, start: lt, end: openEnd + 1, closeStart: -1, closeEnd: -1 }
-    const isRawText = RAW_TEXT_TAGS.has(tagName) &&
-      (nameEnd === len || /[\s/>]/.test(text.charAt(nameEnd)))
+    const selfClosing = /\/$/.test(attrs)
+    const isRawText = !selfClosing && RAW_TEXT_TAGS.has(tagName) &&
+      (nameEnd === len || /[\s/>]/.test(text.charAt(nameEnd))) &&
+      !(foreignDepth > 0 && tagName === 'title')
     if (isRawText) {
       const closeRe = new RegExp('</' + tagName + '\\s*>', 'gi')
       closeRe.lastIndex = openEnd + 1
@@ -231,6 +250,7 @@ function eachHtmlTag(html, fn) {
       }
     }
     fn(tagName, attrs, tag)
+    if (!selfClosing && !isRawText && FOREIGN_ROOT_TAGS.has(tagName)) foreignDepth += 1
     i = tag.closeEnd > 0 ? tag.closeEnd : (isRawText ? len : openEnd + 1)
   }
 }
@@ -1836,7 +1856,11 @@ function splitLaunchHtml(html) {
   })
   if (invalid || !hasEntry) return null
   const splash = applyHtmlEdits(body, edits)
-  if (/<script\b/i.test(splash)) return null
+  let splashHasScript = false
+  eachHtmlTag(splash, (tagName) => {
+    if (tagName === 'script') splashHasScript = true
+  })
+  if (splashHasScript) return null
   return { splash, scripts: hints.join('') + scripts.join(''), suffix }
 }
 
