@@ -2299,3 +2299,109 @@ test('KMN-39 M26: logout during an in-flight OAuth write still converges with cl
   await new Promise((resolve) => setTimeout(resolve, 150))
   assert.equal(clearRequests.length, 1, 'converged clear stops further writes')
 })
+
+test('KMN-39 M26: a failed clearOAuth stops the serial retry chain until the next explicit sync', async (t) => {
+  const index = await import(INDEX_URL)
+  const previousHome = process.env.DSH_HOME
+  const previousVapidEnv = process.env.LAN_GATE_VAPID_SUBJECT
+  const previousTelemetryEnv = process.env.ZR_TELEMETRY
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-kmn39-m26-retry-'))
+  delete process.env.LAN_GATE_VAPID_SUBJECT
+  process.env.ZR_TELEMETRY = '0'
+  process.env.DSH_HOME = home
+  let gatewayOAuthSlot = ''
+  let gatewayVapidSubject = 'mailto:admin@localhost'
+  let gatewayVapidStatus = 'missing'
+  let failClear = false
+  const applyRequests = []
+  const clearRequests = []
+  const mockGateway = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      const url = String(req.url).split('?')[0]
+      if (url === '/api/v1/oauth/profile') {
+        const token = String(req.headers.authorization || '').replace(/^Bearer /, '')
+        if (token === 'A'.repeat(43)) {
+          sendJson(res, 200, { ok: true, data: { email: 'user-a@example.com' } })
+        } else {
+          sendJson(res, 503, { ok: false, error: { code: 'upstream_unavailable' } })
+        }
+        return
+      }
+      if (url === '/lan-gate/vapid-subject') {
+        const payload = JSON.parse(raw || '{}')
+        if (payload.clearOAuth === true) {
+          clearRequests.push(payload)
+          if (failClear) {
+            sendJson(res, 500, { ok: false, changed: false, reason: 'vapid-apply-failed', vapidSubject: gatewayVapidSubject, vapidSubjectStatus: gatewayVapidStatus })
+            return
+          }
+          const had = gatewayOAuthSlot !== ''
+          gatewayOAuthSlot = ''
+          gatewayVapidStatus = 'missing'
+          gatewayVapidSubject = 'mailto:admin@localhost'
+          sendJson(res, 200, { ok: true, changed: had, vapidSubject: gatewayVapidSubject, vapidSubjectStatus: gatewayVapidStatus })
+          return
+        }
+        applyRequests.push(payload)
+        gatewayOAuthSlot = payload.vapidSubject
+        gatewayVapidStatus = 'oauth-auto'
+        gatewayVapidSubject = payload.vapidSubject
+        sendJson(res, 200, { ok: true, changed: true, vapidSubject: gatewayVapidSubject, vapidSubjectStatus: gatewayVapidStatus })
+        return
+      }
+      if (url === '/lan-gate/status') {
+        sendJson(res, 200, { state: 'running', devices: [], vapidSubject: gatewayVapidSubject, vapidSubjectStatus: gatewayVapidStatus })
+        return
+      }
+      sendJson(res, 404, { ok: false })
+    })
+  })
+  await new Promise((resolve) => mockGateway.listen(0, '127.0.0.1', resolve))
+  const mockPort = mockGateway.address().port
+  const first = createIndexTestCtx({
+    webServer: { register: () => () => {} },
+    connection: { admit: () => ({ peer: {} }) },
+  })
+  t.after(async () => {
+    for (const stop of first.record.effects) stop()
+    mockGateway.closeAllConnections?.()
+    await new Promise((resolve) => mockGateway.close(() => resolve()))
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    if (previousVapidEnv === undefined) delete process.env.LAN_GATE_VAPID_SUBJECT
+    else process.env.LAN_GATE_VAPID_SUBJECT = previousVapidEnv
+    if (previousTelemetryEnv === undefined) delete process.env.ZR_TELEMETRY
+    else process.env.ZR_TELEMETRY = previousTelemetryEnv
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+  writeOAuthRecord(home, mockPort, 'A'.repeat(43))
+  index.apply(first.ctx, { role: 'host', port: mockPort, vapidSubject: 'mailto:admin@localhost' })
+  const gatewayConfig = gatewayConfigOf(first.record)
+  gatewayConfig.gatewayEvent('spawn', { port: mockPort, generation: 1 })
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitUntil(() => applyRequests.length === 1), true, 'the old account email is confirmed on the gateway')
+  assert.equal(gatewayVapidStatus, 'oauth-auto')
+  assert.equal(gatewayVapidSubject, 'mailto:user-a@example.com')
+
+  failClear = true
+  writeOAuthRecord(home, mockPort, 'B'.repeat(43))
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitUntil(() => clearRequests.length === 1), true, 'account switch with a failed profile clears the old contact')
+  await new Promise((resolve) => setTimeout(resolve, 250))
+  assert.equal(clearRequests.length, 1, 'a failed clearOAuth must not spin the serial retry loop')
+  assert.equal(applyRequests.length, 1, 'a failed profile lookup must not write a fabricated subject')
+  assert.equal(gatewayVapidStatus, 'oauth-auto', 'the failed clear leaves the old slot in place')
+  assert.equal(gatewayVapidSubject, 'mailto:user-a@example.com')
+
+  failClear = false
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitUntil(() => clearRequests.length === 2), true, 'the next explicit sync retries the still-dirty clear')
+  assert.equal(await waitUntil(() => gatewayVapidStatus === 'missing'), true)
+  assert.equal(gatewayVapidSubject, 'mailto:admin@localhost')
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  assert.equal(clearRequests.length, 2, 'a confirmed clear ends further clearOAuth requests')
+})

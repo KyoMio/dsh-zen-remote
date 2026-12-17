@@ -1579,8 +1579,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         return { ok: false }
       }
     }
-    const runVapidSyncOnce = async (): Promise<void> => {
-      if (!servingVapidAlive) return
+    const runVapidSyncOnce = async (): Promise<boolean> => {
+      if (!servingVapidAlive) return true
       try {
         const configuredAtStart = resolveConfig(config, readFileConfig(), process.env).values.vapidSubject
         const configRoutableAtStart = isRoutableVapidSubject(configuredAtStart)
@@ -1605,7 +1605,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             } else if (oauthProfileCache !== undefined && oauthProfileCache.key === key && nowMs - oauthProfileCache.attemptedAt < 60_000) {
               desired = undefined
             } else if (oauthProfileInFlight !== undefined && oauthProfileInFlight.key === key) {
-              return
+              return true
             } else {
               oauthVapidClient.reset()
               const requestId = ++oauthProfileRequestSeq
@@ -1667,7 +1667,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           desired = undefined
         }
 
-        if (!servingVapidAlive) return
+        if (!servingVapidAlive) return true
         const configuredNow = resolveConfig(config, readFileConfig(), process.env).values.vapidSubject
         const configRoutableNow = isRoutableVapidSubject(configuredNow)
         if (configRoutableNow) desired = undefined
@@ -1678,15 +1678,15 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         // The account or config moved while this run was awaiting the profile;
         // discard the stale result and let the next trigger recompute.
         const expectedKey = configRoutableNow ? currentKeyNow : desiredKey
-        if (expectedKey !== currentKeyNow) return
-        if (oauthProfileInFlight !== undefined) return
+        if (expectedKey !== currentKeyNow) return true
+        if (oauthProfileInFlight !== undefined) return true
         oauthVapidSubject = desired
 
         const binding = confirmedGatewayBinding()
-        if (binding === undefined) return
+        if (binding === undefined) return true
 
         if (desired !== undefined) {
-          if (confirmedOAuthVapid === desired && !oauthVapidMaybeDirty) return
+          if (confirmedOAuthVapid === desired && !oauthVapidMaybeDirty) return true
           oauthVapidMaybeDirty = true
           oauthVapidWritePending = true
           let result: Awaited<ReturnType<typeof postVapidSubject>>
@@ -1695,31 +1695,30 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           } finally {
             if (gatewayBindingKey === binding.key) oauthVapidWritePending = false
           }
-          if (!servingVapidAlive) return
-          if (gatewayBindingKey !== binding.key) return
+          if (!servingVapidAlive) return true
+          if (gatewayBindingKey !== binding.key) return true
           const latestConfigured = resolveConfig(config, readFileConfig(), process.env).values.vapidSubject
           const latestRecord = readPairingOAuth(oauthVapidStateFile)
           const latestKey = latestRecord !== undefined && latestRecord.expiresAt > Date.now()
             ? oauthRecordKey(latestRecord)
             : undefined
           const stateChanged = isRoutableVapidSubject(latestConfigured) || latestKey !== desiredKey
-          if (
-            result.ok
+          const applied = result.ok
             && result.vapidSubjectStatus === 'oauth-auto'
             && result.vapidSubject === desired
-            && !stateChanged
-            && oauthVapidSubject === desired
-          ) {
-            confirmedOAuthVapid = desired
-            oauthVapidMaybeDirty = false
-            ring.push('info', 'vapid subject auto-filled from the official account email')
-          } else if (stateChanged) {
+          if (!applied) return false
+          if (stateChanged) {
             oauthVapidSyncQueued = true
+            return true
           }
-          return
+          if (oauthVapidSubject !== desired) return false
+          confirmedOAuthVapid = desired
+          oauthVapidMaybeDirty = false
+          ring.push('info', 'vapid subject auto-filled from the official account email')
+          return true
         }
 
-        if (confirmedOAuthVapid === undefined && !oauthVapidMaybeDirty) return
+        if (confirmedOAuthVapid === undefined && !oauthVapidMaybeDirty) return true
         oauthVapidMaybeDirty = true
         oauthVapidWritePending = true
         let clearResult: Awaited<ReturnType<typeof postVapidSubject>>
@@ -1728,22 +1727,25 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         } finally {
           if (gatewayBindingKey === binding.key) oauthVapidWritePending = false
         }
-        if (!servingVapidAlive) return
-        if (gatewayBindingKey !== binding.key) return
-        if (clearResult.ok && clearResult.vapidSubjectStatus !== 'oauth-auto') {
-          confirmedOAuthVapid = undefined
-          oauthVapidMaybeDirty = false
-        }
+        if (!servingVapidAlive) return true
+        if (gatewayBindingKey !== binding.key) return true
+        if (!clearResult.ok || clearResult.vapidSubjectStatus === 'oauth-auto') return false
+        confirmedOAuthVapid = undefined
+        oauthVapidMaybeDirty = false
         const afterClearRecord = readPairingOAuth(oauthVapidStateFile)
         const afterClearConfigured = resolveConfig(config, readFileConfig(), process.env).values.vapidSubject
-        if (
-          afterClearRecord !== undefined
-          && afterClearRecord.expiresAt > Date.now()
-          && !isRoutableVapidSubject(afterClearConfigured)
-        ) {
+        const afterClearKey = afterClearRecord !== undefined && afterClearRecord.expiresAt > Date.now()
+          ? oauthRecordKey(afterClearRecord)
+          : undefined
+        if (isRoutableVapidSubject(afterClearConfigured) !== configRoutableNow || afterClearKey !== currentKeyNow) {
           oauthVapidSyncQueued = true
         }
-      } catch { /* the optional auto-fill must never break the row */ }
+        return true
+      } catch {
+        // The optional auto-fill must never break the row, and an unexpected
+        // throw must not turn into an unthrottled retry chain either.
+        return false
+      }
     }
     syncServingVapidSubject = (): Promise<void> => {
       if (oauthVapidSyncRunning) {
@@ -1755,7 +1757,10 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         try {
           do {
             oauthVapidSyncQueued = false
-            await runVapidSyncOnce()
+            if (!(await runVapidSyncOnce())) {
+              oauthVapidSyncQueued = false
+              break
+            }
           } while (oauthVapidSyncQueued && servingVapidAlive)
         } finally {
           oauthVapidSyncRunning = false
