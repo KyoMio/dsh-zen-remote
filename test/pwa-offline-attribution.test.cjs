@@ -36,10 +36,22 @@ function loadSwWithMeta(fetchImpl, metaPayload) {
     clients: { claim() {} },
     addEventListener: (type, fn) => { listeners[type] = fn }
   }
+  const fetchShellAssetAware = async (req) => {
+    const rawUrl = typeof req === 'string' ? req : (req && req.url ? req.url : '')
+    let pathname = ''
+    try { pathname = new URL(rawUrl, ORIGIN).pathname } catch (e) {}
+    if (pathname === '/pwa/offline.html') return new Response(OFFLINE_HTML, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (pathname === '/pwa/manifest.json') return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/manifest+json' } })
+    if (pathname.indexOf('/pwa/icons/') === 0) {
+      if (pathname.endsWith('.svg')) return new Response('<svg/>', { status: 200, headers: { 'Content-Type': 'image/svg+xml' } })
+      return new Response('png', { status: 200, headers: { 'Content-Type': 'image/png' } })
+    }
+    return fetchImpl(req)
+  }
   const context = vm.createContext({
     self,
     caches,
-    fetch: fetchImpl,
+    fetch: fetchShellAssetAware,
     URL,
     Set,
     Response,
