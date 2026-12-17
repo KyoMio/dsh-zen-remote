@@ -1966,6 +1966,8 @@ test('⑮ KMN-39/41 VAPID hot IPC, hosted ICE isolation, and public mux telemetr
     "if (key !== 'iceServers') sanitized[key] = body[key]",
     'function validHostedIceHost',
     'if (hasTurn && username !== undefined) entry.username = username',
+    'function sanitizeHostedStunServers',
+    'HOSTED_STUN_SERVERS = sanitizeHostedStunServers(body.stunServers)',
   ]) {
     assert.ok(gatewaySrc.includes(needle), `lib/lan-gate-server.cjs missing ${needle}`)
   }
@@ -1983,6 +1985,7 @@ test('⑮ KMN-39/41 VAPID hot IPC, hosted ICE isolation, and public mux telemetr
   assert.ok(bridgeSrc.includes('export function resolveHostedIceServers('), 'bridge must expose desktop-authoritative ICE resolution')
   assert.ok(!bridgeSrc.includes('input.iceServers'), 'bridge must ignore client iceServers')
   assert.ok(bridgeSrc.includes('sanitizeLegacyClientStunServers'), 'legacy client STUN fallback must be STUN-only validated')
+  assert.ok(bridgeSrc.includes('normalizeStunServerList(desktopStunRaw)'), 'desktop STUN fallback must reuse strict STUN parsing')
   const clientSrc = read('pwa', 'direct-client.js')
   for (const needle of [
     "NativeFetch('/pwa/direct/ice'",
@@ -1995,7 +1998,10 @@ test('⑮ KMN-39/41 VAPID hot IPC, hosted ICE isolation, and public mux telemetr
   assert.ok(!clientSrc.includes('pwa.hosted.iceServers'), 'direct-client must not read TURN credentials from boot HTML')
   assert.ok(!clientSrc.includes('signalBody.iceServers'), 'direct-client must not send iceServers in the signal body')
   const engineSrc = read('src', 'peer', 'engine.ts')
-  assert.ok(engineSrc.includes('mux.collectRelayArqTelemetry(relayLineKey(relayId, generation))'), 'engine must call the public line-scoped telemetry method')
+  assert.ok(engineSrc.includes('new RelayLineReporter('), 'engine must use the line-scoped telemetry reporter')
+  assert.ok(engineSrc.includes('relayLineKey(line.relayId, line.generation)'), 'send accounting key must bind the actual route generation')
+  assert.ok(engineSrc.includes('mux?.collectRelayArqTelemetry(lineKey)'), 'engine must call the public line-scoped telemetry method')
+  assert.ok(engineSrc.includes('mux?.forgetRelayArqTelemetry(lineKey)'), 'engine must clear stale generation windows')
   assert.ok(!/mux as unknown as[^\n]*sessions/.test(engineSrc), 'engine must not peek at PeerMux private sessions')
   const injectSrc = read('pwa', 'inject.js')
   assert.ok(injectSrc.includes("vapidSubjectStatus === 'missing'"), 'inject.js must read the injected vapidSubjectStatus')

@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url'
 import ts from 'typescript'
 import { PeerArqSession } from '../lib/peer/arq.js'
 import { generatePeerIdentity } from '../lib/peer/crypto.js'
-import { PeerEdgeRelay, probeEdgePing, probeEdgeSample } from '../lib/peer/edge-relay.js'
+import { PeerEdgeRelay, RelayLineReporter, probeEdgePing, probeEdgeSample, probeEdgeSampleResult, relayLineKey } from '../lib/peer/edge-relay.js'
 import { PeerMux } from '../lib/peer/mux.js'
 import { egressTagForEndpoint, egressTagForIp } from '../lib/peer/punch.js'
 import { encodeFrameHeader, PEER_FRAME_MAGIC, PEER_FRAME_VERSION, PeerFrameType } from '../lib/peer/wire.js'
@@ -207,9 +207,11 @@ test('single ping miss does not bypass hysteresis while receiver WS is open, and
 
 function startMockRelayEdgeServer(t, options = {}) {
   const sockets = new Set()
+  let connections = 0
   const server = http.createServer((req, res) => {
     if (req.url === '/edge/v1/ping') {
-      res.writeHead(204).end()
+      const extraHeaders = typeof options.pingHeaders === 'function' ? options.pingHeaders() : (options.pingHeaders ?? {})
+      res.writeHead(204, extraHeaders).end()
       return
     }
     res.writeHead(404).end()
@@ -225,6 +227,8 @@ function startMockRelayEdgeServer(t, options = {}) {
       return
     }
     sockets.add(socket)
+    connections += 1
+    const connectionIndex = connections
     socket.on('close', () => sockets.delete(socket))
     socket.on('end', () => { if (!socket.destroyed) socket.end() })
     options.onConnection?.(socket)
@@ -239,7 +243,11 @@ function startMockRelayEdgeServer(t, options = {}) {
       socket.on('data', () => {
         if (socket.readySent) return
         socket.readySent = true
-        socket.write(encodeWsText(JSON.stringify({ type: 'ready', purpose: 'receive', generation: options.generation ?? 1, stun: null })))
+        const purpose = options.purposeForConnection ? options.purposeForConnection(connectionIndex) : 'receive'
+        const generation = purpose === 'send'
+          ? 0
+          : (typeof options.generation === 'function' ? options.generation(connectionIndex) : (options.generation ?? 1))
+        socket.write(encodeWsText(JSON.stringify({ type: 'ready', purpose, generation, stun: null })))
       })
     }
     if (options.upgradeDelayMs) setTimeout(respond, options.upgradeDelayMs)
@@ -1320,20 +1328,30 @@ test('M15: edge relay rejects a mismatched X-ZR-Relay-Id and accepts legacy edge
   t.after(() => new Promise((resolve) => server.close(resolve)))
   const origin = `http://127.0.0.1:${server.address().port}`
   assert.equal(await probeEdgeSample(origin, { expectedRelayId: 'edge-a' }), null)
+  const rejectedResult = await probeEdgeSampleResult(origin, { expectedRelayId: 'edge-a' })
+  assert.equal(rejectedResult.sample, null)
+  assert.equal(rejectedResult.identityRejected, true)
   header = null
   const legacy = await probeEdgeSample(origin, { expectedRelayId: 'edge-a' })
   assert.ok(legacy)
   assert.equal(legacy.relayId, null)
   assert.equal(legacy.egressTag, null)
+  const legacyResult = await probeEdgeSampleResult(origin, { expectedRelayId: 'edge-a' })
+  assert.equal(legacyResult.identityRejected, false)
+  assert.ok(legacyResult.sample)
 
   const mockOrigin = await startMockRelayEdgeServer(t, { generation: 3 })
+  const tickets = []
   const relay = new PeerEdgeRelay({
     identity: testIdentity(),
     probeImpl: async (candidate) => (candidate === mockOrigin
       ? { rttMs: 10, p50Ms: 10, rttvarMs: 0, lossRate: 0, scoreMs: 10, egressTag: '0123456789ab', relayId: 'wrong-edge' }
       : null),
     control(message) {
-      if (message.type === 'relay-ticket') relay.handle({ type: 'relay-ticket', requestId: message.requestId, ticket: 'ticket' })
+      if (message.type === 'relay-ticket') {
+        tickets.push(message)
+        relay.handle({ type: 'relay-ticket', requestId: message.requestId, ticket: 'ticket' })
+      }
     },
     receive() {},
     routeChanged() {},
@@ -1344,6 +1362,8 @@ test('M15: edge relay rejects a mismatched X-ZR-Relay-Id and accepts legacy edge
   await sleep(40)
   assert.equal(relay.relayId, null)
   assert.equal(relay.probes[0]?.rttMs, null)
+  assert.equal(relay.probes[0]?.identityRejected, true)
+  assert.equal(tickets.length, 0)
 })
 
 test('M15: burst header drift is rejected instead of overwriting with the last response', async (t) => {
@@ -1470,6 +1490,226 @@ test('M15: reset aborts an in-flight probe round', async (t) => {
   assert.equal(signal.aborted, true)
 })
 
+test('M14: real PeerMux + PeerEdgeRelay line identity drives ejection and isolates route generations', async (t) => {
+  let now = 5_000_000
+  t.mock.method(Date, 'now', () => now)
+  const edgeAOrigin = await startMockRelayEdgeServer(t, {
+    generation: 1,
+    purposeForConnection: (index) => (index === 1 ? 'receive' : 'send'),
+  })
+  const edgeBOrigin = await startMockRelayEdgeServer(t, { generation: 2 })
+  const relay = new PeerEdgeRelay({
+    identity: testIdentity(),
+    happyEyeballsDelayMs: 20,
+    probeImpl: async (origin) => (origin === edgeAOrigin ? 10 : 50),
+    control(message) {
+      if (message.type === 'relay-ticket') {
+        relay.handle({ type: 'relay-ticket', requestId: message.requestId, ticket: `ticket-${message.relayId}` })
+      }
+    },
+    receive() {},
+    routeChanged: (nodeId) => { reporter?.routeChanged(nodeId) },
+    receiveRouteChanged() {},
+  })
+  t.after(() => relay.reset())
+  let reporter = null
+  const a = generatePeerIdentity()
+  const b = generatePeerIdentity()
+  let A = null
+  let B = null
+  reporter = new RelayLineReporter({
+    get relayId() { return relay.relayId },
+    get generation() { return relay.generation },
+    activeSendLines: (relayId) => relay.activeSendLines(relayId),
+    routeLine: (nodeId) => relay.routeLine(nodeId),
+    resetDataPlaneWindow: (relayId) => relay.resetDataPlaneWindow(relayId),
+    reportDataPlaneSample: (sample) => relay.reportDataPlaneSample(sample),
+  }, (lineKey) => A?.collectRelayArqTelemetry(lineKey) ?? null, (lineKey) => A?.forgetRelayArqTelemetry(lineKey))
+  const catalog = {
+    type: 'relay-catalog',
+    relays: [
+      { relayId: 'edge-a', origin: edgeAOrigin },
+      { relayId: 'edge-b', origin: edgeBOrigin },
+    ],
+    residences: [{ relayId: 'edge-a', nodeId: b.nodeId, generation: 7, expiresAt: now + 600_000 }],
+  }
+  relay.handle(catalog)
+  for (let i = 0; i < 120 && relay.relayId !== 'edge-a'; i += 1) await sleep(10)
+  assert.equal(relay.relayId, 'edge-a')
+  const probeFrame = Buffer.concat([
+    encodeFrameHeader({
+      magic: PEER_FRAME_MAGIC,
+      version: PEER_FRAME_VERSION,
+      frameType: PeerFrameType.DATA,
+      srcNodeId: a.nodeId,
+      dstNodeId: b.nodeId,
+      streamId: 1,
+      seq: 1n,
+      ack: 0,
+    }),
+    Buffer.alloc(16),
+  ])
+  let routeLine = null
+  for (let i = 0; i < 120 && routeLine === null; i += 1) {
+    routeLine = relay.trySendLine(probeFrame)
+    if (routeLine === null) await sleep(10)
+  }
+  assert.deepEqual(routeLine, { relayId: 'edge-a', generation: 7 })
+
+  let forwardToB = true
+  A = new PeerMux({
+    networkId: '0123456789abcdef',
+    identity: a,
+    sendGatewayBinary: (bytes) => {
+      const line = relay.trySendLine(bytes)
+      if (line === null) return null
+      if (forwardToB) setImmediate(() => B.handleGatewayFrame(bytes))
+      return relayLineKey(line.relayId, line.generation)
+    },
+    relayHandler: () => undefined,
+    relaySecret: () => 'test',
+  })
+  B = new PeerMux({
+    networkId: '0123456789abcdef',
+    identity: b,
+    sendGatewayBinary: (bytes) => {
+      setImmediate(() => A.handleGatewayFrame(bytes))
+      return null
+    },
+    relayHandler: () => async (_req, res) => { res.end('via relay') },
+    relaySecret: () => 'test',
+  })
+  t.after(() => { A.close(); B.close() })
+  A.ensureSession(b.nodeId, b.publicKeyHex, 'B')
+  B.ensureSession(a.nodeId, a.publicKeyHex, 'A')
+  A.setPeerTransportProfile(b.nodeId, { rtoMs: 20, rtoMaxMs: 100, stallSuspectMs: 60_000 })
+  A.enableRelayPath(b.nodeId)
+  for (let i = 0; i < 120; i += 1) {
+    const session = A.sessions.get(b.nodeId)
+    if (session?.ciphers !== null && session?.path === 'ws') break
+    await sleep(5)
+  }
+  assert.equal(A.sessionPath(b.nodeId), 'ws')
+  reporter.report()
+  forwardToB = false
+
+  for (let i = 0; i < 5; i += 1) {
+    void A.createFetchForPeer(b.nodeId)(`http://peer/old-${i}`, { method: 'POST', body: 'x'.repeat(20_000) }).catch(() => {})
+    await sleep(10)
+    now += 1_000
+    await sleep(30)
+    reporter.report()
+  }
+  const oldSample = A.collectRelayArqTelemetry('edge-a#7')
+  assert.ok(oldSample !== null && oldSample.sentFrames > 0 && oldSample.lostFrames > 0, 'real traffic accounting key matches query key')
+  assert.equal(relay.relayId, 'edge-a')
+  assert.equal(relay.probes.find((probe) => probe.relayId === 'edge-a')?.ejected ?? false, false)
+
+  now += 1_000
+  relay.handle({
+    type: 'relay-residence',
+    nodeId: b.nodeId,
+    residence: { relayId: 'edge-a', nodeId: b.nodeId, generation: 8, expiresAt: now + 600_000 },
+  })
+  assert.deepEqual(relay.activeSendLines('edge-a'), [{ relayId: 'edge-a', generation: 8 }])
+  assert.equal(A.collectRelayArqTelemetry('edge-a#7'), null, 'old generation telemetry is cleared on route change')
+  for (let i = 0; i < 12; i += 1) {
+    now += 1_000
+    reporter.report()
+  }
+  await sleep(20)
+  assert.equal(relay.relayId, 'edge-a', 'old generation loss must not eject the new generation')
+  assert.equal(relay.probes.find((probe) => probe.relayId === 'edge-a')?.ejected ?? false, false)
+  assert.equal(A.collectRelayArqTelemetry('edge-a#7'), null)
+
+  for (let i = 0; i < 5; i += 1) {
+    void A.createFetchForPeer(b.nodeId)(`http://peer/new-${i}`, { method: 'POST', body: 'x'.repeat(20_000) }).catch(() => {})
+    await sleep(10)
+    now += 1_000
+    await sleep(30)
+    reporter.report()
+  }
+  const newSample = A.collectRelayArqTelemetry('edge-a#8')
+  assert.ok(newSample !== null && newSample.lostFrames > 0, 'new generation loss is attributed to the new line')
+  assert.equal(A.collectRelayArqTelemetry('edge-a#7'), null)
+  for (let i = 0; i < 8; i += 1) {
+    void A.createFetchForPeer(b.nodeId)(`http://peer/new-more-${i}`, { method: 'POST', body: 'x'.repeat(20_000) }).catch(() => {})
+    await sleep(10)
+    now += 1_000
+    await sleep(30)
+    reporter.report()
+  }
+  for (let i = 0; i < 120 && relay.relayId !== 'edge-b'; i += 1) await sleep(10)
+  assert.equal(relay.relayId, 'edge-b')
+  assert.equal(relay.probes.find((probe) => probe.relayId === 'edge-a')?.ejected, true)
+})
+
+test('M15: identity-rejected preferredRelayId is never ticketed or dialed and recovers when identity matches', async (t) => {
+  const pinnedOrigin = await startMockRelayEdgeServer(t, { generation: 1 })
+  const backupOrigin = await startMockRelayEdgeServer(t, { generation: 2 })
+  let pinnedRelayId = 'wrong-edge'
+  const tickets = []
+  const relay = new PeerEdgeRelay({
+    identity: testIdentity(),
+    happyEyeballsDelayMs: 20,
+    probeImpl: async (origin) => (origin === pinnedOrigin
+      ? { rttMs: 10, p50Ms: 10, rttvarMs: 0, lossRate: 0, scoreMs: 10, egressTag: 'aaaaaaaaaaaa', relayId: pinnedRelayId }
+      : { rttMs: 60, p50Ms: 60, rttvarMs: 0, lossRate: 0, scoreMs: 60, egressTag: 'bbbbbbbbbbbb', relayId: 'backup' }),
+    control(message) {
+      if (message.type !== 'relay-ticket') return
+      tickets.push(message.relayId)
+      relay.handle({ type: 'relay-ticket', requestId: message.requestId, ticket: `ticket-${message.relayId}` })
+    },
+    receive() {},
+    routeChanged() {},
+    receiveRouteChanged() {},
+  })
+  t.after(() => relay.reset())
+  relay.setPreferredRelay('pinned')
+  relay.handle({
+    type: 'relay-catalog',
+    relays: [
+      { relayId: 'pinned', origin: pinnedOrigin },
+      { relayId: 'backup', origin: backupOrigin },
+    ],
+    residences: [],
+  })
+  for (let i = 0; i < 120 && relay.relayId !== 'backup'; i += 1) await sleep(10)
+  assert.equal(relay.relayId, 'backup')
+  assert.deepEqual(tickets, ['backup'], 'identity-rejected preferred relay must not be ticketed')
+  assert.equal(relay.probes.find((probe) => probe.relayId === 'pinned')?.identityRejected, true)
+
+  const onlyTickets = []
+  const onlyRelay = new PeerEdgeRelay({
+    identity: testIdentity(),
+    probeImpl: async () => ({
+      rttMs: 10, p50Ms: 10, rttvarMs: 0, lossRate: 0, scoreMs: 10,
+      egressTag: 'aaaaaaaaaaaa', relayId: pinnedRelayId,
+    }),
+    control(message) {
+      if (message.type !== 'relay-ticket') return
+      onlyTickets.push(message.relayId)
+      onlyRelay.handle({ type: 'relay-ticket', requestId: message.requestId, ticket: `ticket-${message.relayId}` })
+    },
+    receive() {},
+    routeChanged() {},
+    receiveRouteChanged() {},
+  })
+  t.after(() => onlyRelay.reset())
+  onlyRelay.setPreferredRelay('pinned')
+  onlyRelay.handle({ type: 'relay-catalog', relays: [{ relayId: 'pinned', origin: pinnedOrigin }], residences: [] })
+  await sleep(60)
+  assert.equal(onlyRelay.relayId, null)
+  assert.equal(onlyTickets.length, 0, 'identity-rejected preferred relay must not request tickets')
+  assert.equal(onlyRelay.probes[0]?.identityRejected, true)
+
+  pinnedRelayId = 'pinned'
+  onlyRelay.handle({ type: 'relay-catalog', relays: [{ relayId: 'pinned', origin: pinnedOrigin }], residences: [] })
+  for (let i = 0; i < 120 && onlyRelay.relayId !== 'pinned'; i += 1) await sleep(10)
+  assert.equal(onlyRelay.relayId, 'pinned')
+  assert.deepEqual(onlyTickets, ['pinned'])
+})
+
 test('KMN-41: PeerMux.collectRelayArqTelemetry is public and the engine never peeks at private sessions', async () => {
   const { PeerMux } = await import('../lib/peer/mux.js')
   const { generatePeerIdentity } = await import('../lib/peer/crypto.js')
@@ -1491,6 +1731,9 @@ test('KMN-41: PeerMux.collectRelayArqTelemetry is public and the engine never pe
     mux.close()
   }
   const engineSrc = readFileSync(new URL('../src/peer/engine.ts', import.meta.url), 'utf8')
-  assert.ok(engineSrc.includes('mux.collectRelayArqTelemetry(relayLineKey(relayId, generation))'))
+  assert.ok(engineSrc.includes('new RelayLineReporter('))
+  assert.ok(engineSrc.includes('relayLineKey(line.relayId, line.generation)'))
+  assert.ok(engineSrc.includes('mux?.collectRelayArqTelemetry(lineKey)'))
+  assert.ok(engineSrc.includes('mux?.forgetRelayArqTelemetry(lineKey)'))
   assert.ok(!/mux as unknown as[^\n]*sessions/.test(engineSrc), 'engine must not peek at PeerMux private sessions')
 })

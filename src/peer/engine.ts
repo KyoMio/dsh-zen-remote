@@ -65,7 +65,7 @@ import {
 import type { PeerRevokedNotice } from '../state-store.js'
 import type { RelayPool, RelayPoolEntryView } from '../relay-pool.js'
 import { WsClient } from './ws-client.js'
-import { PeerEdgeRelay } from './edge-relay.js'
+import { PeerEdgeRelay, RelayLineReporter, relayLineKey } from './edge-relay.js'
 import type { RelayEdgeProbe } from './edge-relay.js'
 import { parseHostedPwaGuidance, type HostedPwaGuidance } from '../hosted-pwa/guidance.js'
 import { isHostedFrameBuffer } from '../hosted-pwa/protocol.js'
@@ -495,6 +495,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let gatewayMaxRelayFrameBytes = 1200
   let edgeMaxRelayFrameBytes = 1200
   let lastWelcomeStun: unknown = null
+  let relayLineReporter: RelayLineReporter | null = null
   let activePeerTuning: PeerTuningConfig = { ...DEFAULT_PEER_TUNING }
   const members = new Map<string, MemberRec>()
   const offlinePeerNames = new Map<string, string>()
@@ -518,15 +519,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
   }
 
-  const relayLineKey = (relayId: string, generation: number): string => `${relayId}#${generation}`
-
   const sendGatewayBinary = (bytes: Uint8Array): string | null => {
     if (edgeRelayEnabled) {
       const line = edgeRelay.trySendLine(bytes)
-      if (line !== null) {
-        const generation = edgeRelay.generation
-        return generation === undefined ? null : relayLineKey(line.relayId, generation)
-      }
+      if (line !== null) return relayLineKey(line.relayId, line.generation)
     }
     if (ws === null || ws.state !== 'open') return null
     try {
@@ -558,7 +554,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     control: sendControl,
     receive: receiveRelayFrame,
     onHostedFrame: options.onHostedFrame,
-    routeChanged: (nodeId) => mux?.relayRouteChanged(nodeId),
+    routeChanged: (nodeId) => {
+      relayLineReporter?.routeChanged(nodeId)
+      mux?.relayRouteChanged(nodeId)
+    },
     receiveRouteChanged: (edge) => {
       edgeMaxRelayFrameBytes = edge === null ? 1200 : edge.maxFrameBytes
       syncMuxRelayFrameLimit()
@@ -575,6 +574,14 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       syncMuxRelayFrameLimit()
     },
   })
+  relayLineReporter = new RelayLineReporter({
+    get relayId() { return edgeRelay.relayId },
+    get generation() { return edgeRelay.generation },
+    activeSendLines: (relayId) => edgeRelay.activeSendLines(relayId),
+    routeLine: (nodeId) => edgeRelay.routeLine(nodeId),
+    resetDataPlaneWindow: (relayId) => edgeRelay.resetDataPlaneWindow(relayId),
+    reportDataPlaneSample: (sample) => edgeRelay.reportDataPlaneSample(sample),
+  }, (lineKey) => mux?.collectRelayArqTelemetry(lineKey) ?? null, (lineKey) => mux?.forgetRelayArqTelemetry(lineKey))
 
   const mountCount = (): number => {
     let count = 0
@@ -1042,7 +1049,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       const status = message['status']
       if (status !== 'authorized' && status !== 'pending' && status !== 'mismatch' && status !== 'paused') return
       pendingJoinPermit = undefined
-      if (!edgeRelayEnabled || gatewayState !== 'authorized' || status !== 'authorized') edgeRelay.reset()
+      if (!edgeRelayEnabled || gatewayState !== 'authorized' || status !== 'authorized') {
+        edgeRelay.reset()
+        relayLineReporter?.reset()
+      }
       if (wsClosedAfterOpen) {
         wsClosedAfterOpen = false
         selfWsReanchorEpoch += 1
@@ -1283,6 +1293,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       selfContinuityId = null
       stopAddressWatch()
       edgeRelay.reset()
+      relayLineReporter?.reset()
       relayQuotaExhausted = false
       if (gatewayState !== 'authorized') return
       connEpoch += 1
@@ -1561,13 +1572,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
 
   const reportRelayDataPlaneHealth = (): void => {
     if (!edgeRelayEnabled || mux === null) return
-    const relayId = edgeRelay.relayId
-    const generation = edgeRelay.generation
-    if (relayId === null || generation === undefined) return
-    const telemetry = mux.collectRelayArqTelemetry(relayLineKey(relayId, generation))
-    edgeRelay.reportDataPlaneSample(telemetry === null
-      ? { relayId, generation, sentFrames: 0, lostFrames: 0, lossRate: 0, retransmits: 0, windowMs: 0 }
-      : { ...telemetry, relayId, generation })
+    relayLineReporter?.report()
   }
 
   const armEdgeHealth = (): void => {
@@ -1961,6 +1966,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
 
   const resetActiveSession = (): void => {
     edgeRelay.reset()
+    relayLineReporter?.reset()
     pendingJoinPermit = undefined
     pauseReason = null
     relayQuotaExhausted = false
@@ -2087,7 +2093,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       const net = readPeerNetwork(stateFile)
       if (net === undefined) return false
       edgeRelayEnabled = isEdgeRelayAllowed(net.gatewayHttpOrigin)
-      if (!edgeRelayEnabled) edgeRelay.reset()
+      if (!edgeRelayEnabled) {
+        edgeRelay.reset()
+        relayLineReporter?.reset()
+      }
       edgeRelay.setPreferredRelay(edgeRelayEnabled ? (net.preferredRelayId ?? null) : null)
       capFromGateway = net.peerDirectMaxRttMsFromGateway ?? null
       networkId = net.networkId
@@ -2393,6 +2402,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       pauseReason = null
       relayQuotaExhausted = false
       edgeRelay.reset()
+      relayLineReporter?.reset()
       for (const member of [...members.values()]) unmountPeer(member, false)
       members.clear()
       offlinePeerNames.clear()

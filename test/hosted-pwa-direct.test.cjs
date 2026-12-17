@@ -355,6 +355,10 @@ test('/pwa/direct/signal over lan-gate-server enforces web role auth and passes 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-sig-'))
   const certInfo = makeTestCert(dir, fqdn)
   const upstreamHits = []
+  const expectedStunServers = [
+    'stun:edge.example.test:19393',
+    ...Array.from({ length: 15 }, (_, i) => `stun:cap${i}.example.test:3478`),
+  ]
 
   const upstream = http.createServer((req, res) => {
     let raw = ''
@@ -389,7 +393,14 @@ test('/pwa/direct/signal over lan-gate-server enforces web role auth and passes 
         keyPem: certInfo.keyPem,
         certPem: certInfo.certPem,
         routeId,
-        stunServers: ['stun:edge.example.test:19393'],
+        stunServers: [
+          'stun:edge.example.test:19393',
+          'stun:[:::]:3478',
+          'stun:host..com:3478',
+          'turns:evil.example.test:5349?transport=tcp',
+          'http://evil.example.test:3478',
+          ...Array.from({ length: 20 }, (_, i) => `stun:cap${i}.example.test:3478`),
+        ],
         iceServers: [
           { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u1', credential: 'p1' },
           { urls: 'stun:stun.example.test:3478', username: 'leak-user', credential: 'leak-pass' },
@@ -439,7 +450,7 @@ test('/pwa/direct/signal over lan-gate-server enforces web role auth and passes 
           { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u1', credential: 'p1' },
           { urls: 'stun:stun.example.test:3478' },
         ],
-        stunServers: ['stun:edge.example.test:19393'],
+        stunServers: expectedStunServers,
       })
 
       const sigRes = await h2Req({
@@ -1297,6 +1308,22 @@ test('HostedDirectBridge keeps desktop ICE authoritative and rejects client over
   assert.deepEqual(
     resolveHostedIceServers([], ['stun:desk.example.test:3478'], ['stun:client.example.test:3478']),
     ['stun:desk.example.test:3478'],
+  )
+  assert.deepEqual(
+    resolveHostedIceServers([], [
+      'stun:[:::]:3478',
+      'stun:host..com:3478',
+      'turns:evil.example.test:5349?transport=tcp',
+      'http://evil.example.test:3478',
+      'stun:desk.example.test:3478',
+      ...Array.from({ length: 20 }, (_, i) => `stun:d${i}.example.test:3478`),
+    ], ['stun:client.example.test:3478']),
+    ['stun:desk.example.test:3478', ...Array.from({ length: 15 }, (_, i) => `stun:d${i}.example.test:3478`)],
+  )
+  assert.deepEqual(
+    resolveHostedIceServers([], ['stun:[:::]:3478', 'turns:evil.example.test:5349?transport=tcp'], ['stun:client.example.test:3478']),
+    [],
+    'desktop STUN config that sanitizes to empty must not fall back to client input',
   )
   assert.deepEqual(
     resolveHostedIceServers([], [], [

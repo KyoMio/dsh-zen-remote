@@ -366,7 +366,7 @@ test('C-P1-2: HostedPwaManager clears local hosted route on network switch befor
 
 test('HostedPwaManager validates multi-edge iceServers, forwards them in reload-cert, and keeps stunServers fallback', async (t) => {
   const { HostedPwaManager } = await import(MANAGER_URL)
-  const { normalizeIceServerList, parseIceUrl } = await import(GUIDANCE_URL)
+  const { normalizeIceServerList, normalizeStunServerList, parseIceUrl } = await import(GUIDANCE_URL)
   const { generatePeerIdentity } = await import(CRYPTO_URL)
 
   assert.equal(parseIceUrl('http://evil.example.test:3478'), null)
@@ -395,6 +395,26 @@ test('HostedPwaManager validates multi-edge iceServers, forwards them in reload-
     ]),
     [{ urls: 'stuns:relay.example.test' }, { urls: 'stun:stun.example.test:3478' }],
   )
+  assert.deepEqual(
+    normalizeStunServerList([
+      'stun:ok.example.test:3478',
+      'stun:[:::]:3478',
+      'stun:host..com:3478',
+      'turns:evil.example.test:5349?transport=tcp',
+      'http://evil.example.test:3478',
+      'stuns:ok2.example.test',
+      ...Array.from({ length: 20 }, (_, i) => `stun:cap${i}.example.test:3478`),
+    ]),
+    [
+      'stun:ok.example.test:3478',
+      'stuns:ok2.example.test',
+      ...Array.from({ length: 14 }, (_, i) => `stun:cap${i}.example.test:3478`),
+    ],
+  )
+  const validStunServers = [
+    'stun:edge.example.test:19393',
+    ...Array.from({ length: 15 }, (_, i) => `stun:cap${i}.example.test:3478`),
+  ]
 
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-ice-'))
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
@@ -413,7 +433,14 @@ test('HostedPwaManager validates multi-edge iceServers, forwards them in reload-
           fqdn: 'ice.example.test',
           publicUrl: 'https://ice.example.test',
           statusUrl: 'https://ice.example.test/status',
-          stunServers: ['stun:edge.example.test:19393'],
+          stunServers: [
+            'stun:edge.example.test:19393',
+            'stun:[:::]:3478',
+            'stun:host..com:3478',
+            'turns:evil.example.test:5349?transport=tcp',
+            'http://evil.example.test:3478',
+            ...Array.from({ length: 20 }, (_, i) => `stun:cap${i}.example.test:3478`),
+          ],
           ...(withIce ? {
             iceServers: [
               { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u1', credential: 'p1' },
@@ -444,7 +471,7 @@ test('HostedPwaManager validates multi-edge iceServers, forwards them in reload-
   })
   t.after(() => manager.stop())
   const first = await manager.syncOnce()
-  assert.deepEqual(first.stunServers, ['stun:edge.example.test:19393'])
+  assert.deepEqual(first.stunServers, validStunServers)
   assert.deepEqual(first.iceServers, [
     { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u1', credential: 'p1' },
     { urls: ['stun:edge.example.test:19393', 'turn:relay.example.test:3478?transport=udp'], username: 'u2', credential: 'p2' },
@@ -453,7 +480,7 @@ test('HostedPwaManager validates multi-edge iceServers, forwards them in reload-
   assert.equal(reloadCalls.length, 1)
   assert.equal(reloadCalls[0].mode, 'gateway-tls')
   assert.equal(reloadCalls[0].vapidSubject, '', 'absent assignment vapidSubject is forwarded explicitly as empty')
-  assert.deepEqual(reloadCalls[0].stunServers, ['stun:edge.example.test:19393'])
+  assert.deepEqual(reloadCalls[0].stunServers, validStunServers)
   assert.deepEqual(reloadCalls[0].iceServers, first.iceServers)
 
   withIce = false
@@ -461,5 +488,5 @@ test('HostedPwaManager validates multi-edge iceServers, forwards them in reload-
   assert.equal('iceServers' in second, false)
   assert.deepEqual(reloadCalls[1].iceServers, [])
   assert.equal(reloadCalls[1].vapidSubject, '', 'empty assignment vapidSubject clears any stale hosted fallback')
-  assert.deepEqual(reloadCalls[1].stunServers, ['stun:edge.example.test:19393'])
+  assert.deepEqual(reloadCalls[1].stunServers, validStunServers)
 })

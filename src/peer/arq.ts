@@ -792,6 +792,17 @@ export class PeerArqSession {
     }
   }
 
+  /** Drop rolling-window entries for one line (or all lines when omitted). */
+  forgetTelemetry(line?: string): void {
+    if (line === undefined) {
+      this.txTelemetry.length = 0
+      return
+    }
+    for (let i = this.txTelemetry.length - 1; i >= 0; i -= 1) {
+      if (this.txTelemetry[i]!.line === line) this.txTelemetry.splice(i, 1)
+    }
+  }
+
   private pruneTelemetry(now: number): void {
     const cutoff = now - this.telemetryWindowMs
     while (this.txTelemetry.length > 0 && (this.txTelemetry[0]!.at < cutoff || this.txTelemetry.length > TELEMETRY_MAX_ENTRIES)) {

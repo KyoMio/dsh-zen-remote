@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import http from 'node:http'
 import https from 'node:https'
 import { isHostedFrameBuffer } from '../hosted-pwa/protocol.js'
+import type { ArqTelemetry } from './arq.js'
 import { signRelayEdgeProof } from './crypto.js'
 import { decodeFrameHeader, PeerFrameType } from './wire.js'
 import { WsClient } from './ws-client.js'
@@ -62,7 +63,11 @@ export interface EdgePingSample {
   relayId: string | null
 }
 
-export type EdgeProbeInput = number | Partial<EdgePingSample>
+export interface EdgeProbeRejection {
+  identityRejected: true
+}
+
+export type EdgeProbeInput = number | Partial<EdgePingSample> | EdgeProbeRejection
 
 export type RelayEdgeProbe = {
   relayId: string
@@ -75,11 +80,13 @@ export type RelayEdgeProbe = {
   vantageMismatch?: boolean
   stickyPenaltyMs?: number
   ejected?: boolean
+  identityRejected?: boolean
 }
 
 export interface EdgeDataPlaneSample {
   relayId?: string
   generation?: number
+  lineKey?: string
   lossRate?: number
   sentFrames?: number
   lostFrames?: number
@@ -100,6 +107,7 @@ interface RelayHealth {
   ejectedUntil: number
   lossHighSince: number | null
   lastSampleAt: number | null
+  lineKey: string | null
   stallTimes: number[]
 }
 
@@ -113,6 +121,143 @@ export interface ProbeContext {
   relayId: string
   signal: AbortSignal
   deadlineAt: number
+}
+
+export interface EdgeProbeResult {
+  sample: EdgePingSample | null
+  identityRejected: boolean
+}
+
+export function relayLineKey(relayId: string, generation: number): string {
+  return `${relayId}#${generation}`
+}
+
+export interface RelayLineReporterHost {
+  readonly relayId: string | null
+  readonly generation: number | undefined
+  activeSendLines(relayId: string): RelaySendLine[]
+  routeLine(nodeId: string): RelaySendLine | null
+  resetDataPlaneWindow(relayId: string): void
+  reportDataPlaneSample(sample: EdgeDataPlaneSample): void
+}
+
+/**
+ * Keeps ARQ telemetry bookkeeping keyed by the actual send route line
+ * (relayId + route generation). Only lines matching the current receive edge
+ * are queried; route/local generation changes clear stale windows and reset
+ * the edge-relay sustained-loss timer.
+ */
+export class RelayLineReporter {
+  readonly #host: RelayLineReporterHost
+  readonly #collect: (lineKey: string) => ArqTelemetry | null
+  readonly #forget: (lineKey: string) => void
+  readonly #nodeLines = new Map<string, { relayId: string; generation: number; key: string }>()
+  readonly #reported = new Map<string, Set<string>>()
+  #receiveLineKey: string | null = null
+
+  constructor(
+    host: RelayLineReporterHost,
+    collect: (lineKey: string) => ArqTelemetry | null,
+    forget: (lineKey: string) => void,
+  ) {
+    this.#host = host
+    this.#collect = collect
+    this.#forget = forget
+  }
+
+  #forgetLine(line: { relayId: string; key: string }): void {
+    this.#forget(line.key)
+    const set = this.#reported.get(line.relayId)
+    if (set !== undefined) {
+      set.delete(line.key)
+      if (set.size === 0) this.#reported.delete(line.relayId)
+    }
+    this.#host.resetDataPlaneWindow(line.relayId)
+  }
+
+  routeChanged(nodeId: string): void {
+    const line = this.#host.routeLine(nodeId)
+    const prev = this.#nodeLines.get(nodeId)
+    if (line === null) {
+      if (prev !== undefined) {
+        this.#nodeLines.delete(nodeId)
+        this.#forgetLine(prev)
+      }
+      return
+    }
+    const key = relayLineKey(line.relayId, line.generation)
+    if (prev !== undefined && prev.key === key) return
+    if (prev !== undefined) this.#forgetLine(prev)
+    this.#nodeLines.set(nodeId, { relayId: line.relayId, generation: line.generation, key })
+    this.#host.resetDataPlaneWindow(line.relayId)
+  }
+
+  report(): void {
+    const relayId = this.#host.relayId
+    const generation = this.#host.generation
+    if (relayId === null || generation === undefined) return
+    const receiveKey = relayLineKey(relayId, generation)
+    if (this.#receiveLineKey !== null && this.#receiveLineKey !== receiveKey) {
+      for (const set of this.#reported.values()) {
+        for (const key of [...set]) {
+          this.#forget(key)
+          const hash = key.indexOf('#')
+          if (hash > 0) this.#host.resetDataPlaneWindow(key.slice(0, hash))
+        }
+      }
+      for (const line of this.#host.activeSendLines(relayId)) {
+        this.#forget(relayLineKey(line.relayId, line.generation))
+        this.#host.resetDataPlaneWindow(line.relayId)
+      }
+      this.#reported.clear()
+      this.#host.resetDataPlaneWindow(relayId)
+    }
+    this.#receiveLineKey = receiveKey
+    const activeKeys = [...new Set(
+      this.#host.activeSendLines(relayId).map((line) => relayLineKey(line.relayId, line.generation)),
+    )].sort()
+    const current = new Set(activeKeys)
+    const previous = this.#reported.get(relayId) ?? new Set<string>()
+    let changed = previous.size !== current.size
+    if (!changed) {
+      for (const key of current) {
+        if (!previous.has(key)) {
+          changed = true
+          break
+        }
+      }
+    }
+    if (changed) {
+      for (const key of previous) {
+        if (!current.has(key)) this.#forget(key)
+      }
+      this.#host.resetDataPlaneWindow(relayId)
+      if (current.size === 0) this.#reported.delete(relayId)
+      else this.#reported.set(relayId, current)
+    }
+    let sentFrames = 0
+    let lostFrames = 0
+    let retransmits = 0
+    let windowMs = 0
+    for (const key of activeKeys) {
+      const sample = this.#collect(key)
+      if (sample === null) continue
+      sentFrames += sample.sentFrames
+      lostFrames += sample.lostFrames
+      retransmits += sample.retransmits
+      windowMs = Math.max(windowMs, sample.windowMs)
+    }
+    const combinedKey = activeKeys.join(',')
+    this.#host.reportDataPlaneSample(sentFrames === 0
+      ? { relayId, generation, lineKey: combinedKey, sentFrames: 0, lostFrames: 0, lossRate: 0, retransmits: 0, windowMs }
+      : { relayId, generation, lineKey: combinedKey, sentFrames, lostFrames, lossRate: lostFrames / sentFrames, retransmits, windowMs })
+  }
+
+  reset(): void {
+    this.#nodeLines.clear()
+    this.#reported.clear()
+    this.#receiveLineKey = null
+  }
 }
 
 interface Measured extends Endpoint {
@@ -261,24 +406,26 @@ export async function probeEdgePing(origin: string): Promise<number | null> {
  * edge headers observed on the responses. A slow-but-healthy edge stops the
  * burst early instead of counting budget exhaustion as loss.
  */
-export async function probeEdgeSample(origin: string, options: {
+export async function probeEdgeSampleResult(origin: string, options: {
   samples?: number
   perSampleTimeoutMs?: number
   budgetMs?: number
   expectedRelayId?: string
   signal?: AbortSignal
   deadlineAt?: number
-} = {}): Promise<EdgePingSample | null> {
+} = {}): Promise<EdgeProbeResult> {
+  const rejected: EdgeProbeResult = { sample: null, identityRejected: true }
+  const failed: EdgeProbeResult = { sample: null, identityRejected: false }
   const isAborted = (): boolean => options.signal?.aborted === true
-  if (isAborted()) return null
+  if (isAborted()) return failed
   let parsed: URL
   try {
     parsed = new URL(origin)
   } catch {
-    return null
+    return failed
   }
   const isHttps = parsed.protocol === 'https:'
-  if (!isHttps && parsed.protocol !== 'http:') return null
+  if (!isHttps && parsed.protocol !== 'http:') return failed
   const sampleCount = Math.min(8, Math.max(1, Math.floor(options.samples ?? BURST_SAMPLES)))
   const perSampleTimeoutMs = options.perSampleTimeoutMs ?? PING_TIMEOUT_MS
   const budgetMs = options.budgetMs ?? BURST_BUDGET_MS
@@ -289,18 +436,18 @@ export async function probeEdgeSample(origin: string, options: {
   try {
     const startedAt = performance.now()
     const warmup = await requestPing(parsed, agent, perSampleTimeoutMs, { signal: options.signal, deadlineAt })
-    if (warmup === null) return null
+    if (warmup === null) return failed
     let observedRelayId = warmup.relayId
     let observedEgressTag = warmup.egressTag
     if (options.expectedRelayId !== undefined && warmup.relayId !== null && warmup.relayId !== options.expectedRelayId) {
-      return null
+      return rejected
     }
     const rtts: number[] = []
     let failures = 0
     let attempted = 0
     let lastRtt = warmup.rttMs
     for (let i = 0; i < sampleCount; i += 1) {
-      if (isAborted()) return null
+      if (isAborted()) return failed
       const remaining = budgetMs - (performance.now() - startedAt)
       const deadlineRemaining = deadlineAt - Date.now()
       if (remaining <= 0 || deadlineRemaining <= 0) break
@@ -313,61 +460,82 @@ export async function probeEdgeSample(origin: string, options: {
         { signal: options.signal, deadlineAt },
       )
       if (response === null) {
-        if (isAborted()) return null
+        if (isAborted()) return failed
         failures += 1
         continue
       }
-      if (response.relayId !== observedRelayId || response.egressTag !== observedEgressTag) {
-        return null
-      }
+      if (response.relayId !== observedRelayId) return rejected
+      if (response.egressTag !== observedEgressTag) return failed
       if (options.expectedRelayId !== undefined && response.relayId !== null && response.relayId !== options.expectedRelayId) {
-        return null
+        return rejected
       }
       rtts.push(response.rttMs)
       lastRtt = response.rttMs
     }
-    if (rtts.length === 0) return null
+    if (rtts.length === 0) return failed
     const sorted = [...rtts].sort((a, b) => a - b)
     const p50Ms = median(sorted)
     const rttvarMs = sorted.reduce((sum, value) => sum + Math.abs(value - p50Ms), 0) / sorted.length
     const lossRate = attempted > 0 ? failures / attempted : 0
     return {
-      rttMs: Math.round(p50Ms),
-      p50Ms,
-      rttvarMs,
-      lossRate,
-      scoreMs: p50Ms + 2 * rttvarMs + lossRate * LOSS_PENALTY_MS,
-      egressTag: observedEgressTag,
-      relayId: observedRelayId,
+      identityRejected: false,
+      sample: {
+        rttMs: Math.round(p50Ms),
+        p50Ms,
+        rttvarMs,
+        lossRate,
+        scoreMs: p50Ms + 2 * rttvarMs + lossRate * LOSS_PENALTY_MS,
+        egressTag: observedEgressTag,
+        relayId: observedRelayId,
+      },
     }
   } finally {
     agent.destroy()
   }
 }
 
-function normalizeProbe(value: EdgeProbeInput | null | undefined): EdgePingSample | null {
-  if (value === null || value === undefined) return null
+export async function probeEdgeSample(origin: string, options: {
+  samples?: number
+  perSampleTimeoutMs?: number
+  budgetMs?: number
+  expectedRelayId?: string
+  signal?: AbortSignal
+  deadlineAt?: number
+} = {}): Promise<EdgePingSample | null> {
+  return (await probeEdgeSampleResult(origin, options)).sample
+}
+
+function normalizeProbe(value: EdgeProbeInput | null | undefined, expectedRelayId?: string): EdgeProbeResult {
+  const failed: EdgeProbeResult = { sample: null, identityRejected: false }
+  const rejected: EdgeProbeResult = { sample: null, identityRejected: true }
+  if (value === null || value === undefined) return failed
+  if (typeof value === 'object' && 'identityRejected' in value && value.identityRejected === true) return rejected
   if (typeof value === 'number') {
     const rtt = finiteNonNegative(value)
-    if (rtt === null) return null
-    return { rttMs: rtt, p50Ms: rtt, rttvarMs: 0, lossRate: 0, scoreMs: rtt, egressTag: null, relayId: null }
+    if (rtt === null) return failed
+    return { sample: { rttMs: rtt, p50Ms: rtt, rttvarMs: 0, lossRate: 0, scoreMs: rtt, egressTag: null, relayId: null }, identityRejected: false }
   }
-  if (typeof value !== 'object') return null
-  const p50Ms = finiteNonNegative(value.p50Ms) ?? finiteNonNegative(value.rttMs)
-  if (p50Ms === null) return null
-  const rttvarMs = finiteNonNegative(value.rttvarMs) ?? 0
-  const lossRate = Math.min(1, finiteNonNegative(value.lossRate) ?? 0)
-  const scoreMs = finiteNonNegative(value.scoreMs) ?? p50Ms + 2 * rttvarMs + lossRate * LOSS_PENALTY_MS
-  const egressTag = typeof value.egressTag === 'string' && EGRESS_TAG_PATTERN.test(value.egressTag) ? value.egressTag : null
-  const relayId = typeof value.relayId === 'string' && RELAY_ID_PATTERN.test(value.relayId) ? value.relayId : null
+  if (typeof value !== 'object') return failed
+  const row = value as Partial<EdgePingSample>
+  const p50Ms = finiteNonNegative(row.p50Ms) ?? finiteNonNegative(row.rttMs)
+  if (p50Ms === null) return failed
+  const rttvarMs = finiteNonNegative(row.rttvarMs) ?? 0
+  const lossRate = Math.min(1, finiteNonNegative(row.lossRate) ?? 0)
+  const scoreMs = finiteNonNegative(row.scoreMs) ?? p50Ms + 2 * rttvarMs + lossRate * LOSS_PENALTY_MS
+  const egressTag = typeof row.egressTag === 'string' && EGRESS_TAG_PATTERN.test(row.egressTag) ? row.egressTag : null
+  const relayId = typeof row.relayId === 'string' && RELAY_ID_PATTERN.test(row.relayId) ? row.relayId : null
+  if (relayId !== null && expectedRelayId !== undefined && relayId !== expectedRelayId) return rejected
   return {
-    rttMs: finiteNonNegative(value.rttMs) ?? p50Ms,
-    p50Ms,
-    rttvarMs,
-    lossRate,
-    scoreMs,
-    egressTag,
-    relayId,
+    sample: {
+      rttMs: finiteNonNegative(row.rttMs) ?? p50Ms,
+      p50Ms,
+      rttvarMs,
+      lossRate,
+      scoreMs,
+      egressTag,
+      relayId,
+    },
+    identityRejected: false,
   }
 }
 
@@ -505,6 +673,10 @@ export class PeerEdgeRelay {
       health.lossHighSince = null
     }
     health.lastSampleAt = now
+    if (sample.lineKey !== undefined) {
+      if (health.lineKey !== null && health.lineKey !== sample.lineKey) health.lossHighSince = null
+      health.lineKey = sample.lineKey
+    }
     if (sample.generation !== undefined && this.#receiver?.generation !== undefined &&
         sample.generation !== this.#receiver.generation) {
       health.lossHighSince = null
@@ -635,6 +807,7 @@ export class PeerEdgeRelay {
         ejectedUntil: 0,
         lossHighSince: null,
         lastSampleAt: null,
+        lineKey: null,
         stallTimes: [],
       }
       this.#health.set(relayId, health)
@@ -660,6 +833,36 @@ export class PeerEdgeRelay {
   #resetLossWindow(relayId: string): void {
     const health = this.#health.get(relayId)
     if (health !== undefined) health.lossHighSince = null
+  }
+
+  /** Reset the sustained-loss window for a relay edge (generation/route change). */
+  resetDataPlaneWindow(relayId: string): void {
+    const health = this.#health.get(relayId)
+    if (health === undefined) return
+    health.lossHighSince = null
+    health.lastSampleAt = null
+  }
+
+  /** Current valid send-route line for one peer node, if any. */
+  routeLine(nodeId: string): RelaySendLine | null {
+    const route = this.#routes.get(nodeId)
+    if (route === undefined || route.expiresAt <= Date.now()) return null
+    return { relayId: route.relayId, generation: route.generation }
+  }
+
+  /** Active send-route lines whose relay matches the given edge. */
+  activeSendLines(relayId: string): RelaySendLine[] {
+    const now = Date.now()
+    const out: RelaySendLine[] = []
+    const seen = new Set<string>()
+    for (const route of this.#routes.values()) {
+      if (route.relayId !== relayId || route.expiresAt <= now) continue
+      const key = relayLineKey(route.relayId, route.generation)
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push({ relayId: route.relayId, generation: route.generation })
+    }
+    return out
   }
 
   #recordStrike(relayId: string, now: number): void {
@@ -1251,14 +1454,17 @@ export class PeerEdgeRelay {
     const roundDeadlineAt = Date.now() + this.#probeRoundDeadlineMs
     const abort = new AbortController()
     this.#probeAbort = abort
-    const probeFn = this.opts.probeImpl ?? ((origin: string, context?: ProbeContext) =>
-      probeEdgeSample(origin, {
+    const probeFn = this.opts.probeImpl ?? (async (origin: string, context?: ProbeContext): Promise<EdgeProbeInput | null> => {
+      const result = await probeEdgeSampleResult(origin, {
         ...(context?.relayId === undefined ? {} : { expectedRelayId: context.relayId }),
         ...(context?.signal === undefined ? {} : { signal: context.signal }),
         ...(context?.deadlineAt === undefined ? {} : { deadlineAt: context.deadlineAt }),
-      }))
+      })
+      return result.identityRejected ? { identityRejected: true } : result.sample
+    })
     const pending = (async () => {
       const endpoints = [...this.#catalog.values()]
+      const identityRejected = new Set<string>()
       const probeOne = (ep: Endpoint): Promise<EdgeProbeInput | null> => {
         if (abort.signal.aborted || Date.now() >= roundDeadlineAt) return Promise.resolve(null)
         return new Promise((resolve) => {
@@ -1286,9 +1492,9 @@ export class PeerEdgeRelay {
       }
       const samples = await Promise.all(endpoints.map(async (ep) => {
         const raw = await probeOne(ep)
-        const sample = normalizeProbe(raw)
-        if (sample !== null && sample.relayId !== null && sample.relayId !== ep.relayId) return null
-        return sample === null ? null : { ...ep, sample }
+        const normalized = normalizeProbe(raw, ep.relayId)
+        if (normalized.identityRejected) identityRejected.add(ep.relayId)
+        return normalized.sample === null ? null : { ...ep, sample: normalized.sample }
       }))
       if (this.#epoch !== epoch) return
       const tags = new Map<string, string | null>()
@@ -1311,6 +1517,7 @@ export class PeerEdgeRelay {
             scoreMs: Math.round(sample.sample.scoreMs),
           }),
           vantageMismatch: mismatches.has(relayId),
+          ...(identityRejected.has(relayId) ? { identityRejected: true } : {}),
         }
       })
       const now = Date.now()
@@ -1328,6 +1535,7 @@ export class PeerEdgeRelay {
       const old = this.#receiver
       const preferredId = this.#preferredRelayId
       const preferredEndpoint = preferredId === null ? undefined : this.#catalog.get(preferredId)
+      const preferredRejected = preferredId !== null && identityRejected.has(preferredId)
       let candidates: Endpoint[]
       if (preferredId !== null && preferredEndpoint !== undefined) {
         if (old !== null && old.ws.state === 'open' && old.relayId === preferredId) {
@@ -1339,11 +1547,13 @@ export class PeerEdgeRelay {
         if (old?.ws.state === 'open' && this.#catalog.has(old.relayId)) {
           // Re-dialing the live backup changes its generation and tears down
           // every hosted TLS stream even when the preferred dial failed.
-          if (cooling || !measured.some((sample) => sample.relayId === preferredId)) return
+          if (cooling || preferredRejected || !measured.some((sample) => sample.relayId === preferredId)) return
           candidates = [preferredEndpoint]
         } else {
           const alternatives = measured.filter((sample) => sample.relayId !== preferredId)
-          candidates = cooling ? [...alternatives, preferredEndpoint] : [preferredEndpoint, ...alternatives]
+          candidates = preferredRejected
+            ? alternatives
+            : cooling ? [...alternatives, preferredEndpoint] : [preferredEndpoint, ...alternatives]
         }
       } else {
         const forceSwitch = this.#forceAutoSwitch

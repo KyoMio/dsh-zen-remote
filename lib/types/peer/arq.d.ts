@@ -192,6 +192,8 @@ export declare class PeerArqSession {
     bufferedReceiveBytes(): number;
     /** Rolling-window data-plane loss telemetry; optional line filter. */
     telemetry(line?: string): ArqTelemetry;
+    /** Drop rolling-window entries for one line (or all lines when omitted). */
+    forgetTelemetry(line?: string): void;
     private pruneTelemetry;
     private noteRetransmit;
     private hasCapacity;
