@@ -110,6 +110,60 @@ test('composer bar bottom clearance in phone browser and standalone PWA', () => 
   assert.match(standaloneBarRule, /padding-bottom:\s*clamp\(22px,\s*var\(--mnav-sab\),\s*28px\)\s*!important;/)
 })
 
+test('KMN-12 mobile attachment optimization stays strictly inside @media (max-width: 767px)', () => {
+  const phoneStart = COMPOSER_CSS.indexOf('@media (max-width: 767px) {')
+  const desktopStart = COMPOSER_CSS.indexOf('@media (min-width: 768px)')
+  assert.ok(phoneStart > 0 && desktopStart > phoneStart)
+  const phoneBlock = COMPOSER_CSS.slice(phoneStart, desktopStart)
+  const outsideBlock = COMPOSER_CSS.slice(0, phoneStart) + COMPOSER_CSS.slice(desktopStart)
+
+  const chips = /\[data-slot="conversation\.input\.dock"\] > \[data-mobile-nav="attach-chips"\],\s*\[data-slot="conversation\.input\.dock"\] > \[data-slot-item\] > \[data-mobile-nav="attach-chips"\] \{([^}]*)\}/.exec(phoneBlock)
+  assert.ok(chips, 'attach-chips dock rule missing from phone block')
+  assert.match(chips[1], /flex: 1 0 100% !important;/)
+  assert.match(chips[1], /order: 4 !important;/)
+  assert.match(chips[1], /flex-wrap: nowrap !important;/)
+  assert.match(chips[1], /overflow-x: auto !important;/)
+  assert.match(chips[1], /overflow-y: hidden !important;/)
+  assert.match(chips[1], /scrollbar-width: none !important;/)
+  assert.match(phoneBlock, /\[data-mobile-nav="attach-chips"\]::-webkit-scrollbar \{\s*display: none !important;/)
+
+  assert.match(ruleBody(phoneBlock, '[data-mobile-nav="attach-chip"]', 'KMN-12 attach-chip'), /max-width:\s*44vw;/)
+  const image = ruleBody(phoneBlock, '[data-mobile-nav="attach-chip"][data-kind="image"]', 'KMN-12 image chip')
+  assert.match(image, /width:\s*36px;/)
+  assert.match(image, /height:\s*36px;/)
+  assert.match(image, /border-radius:\s*8px;/)
+  const imageRemove = ruleBody(phoneBlock, '[data-kind="image"] > [data-mobile-nav="attach-chip-remove"]', 'KMN-12 image remove')
+  assert.match(imageRemove, /top:\s*1px;/)
+  assert.match(imageRemove, /right:\s*1px;/)
+  assert.match(imageRemove, /width:\s*16px;/)
+  assert.match(imageRemove, /height:\s*16px;/)
+  assert.match(ruleBody(phoneBlock, '[data-mobile-nav="attach-chip-name"]', 'KMN-12 chip name'), /text-overflow:\s*ellipsis;/)
+
+  const mirror = ruleBody(phoneBlock, '[data-slot="conversation.composer.bar"] [class$="_card"] [class$="_mirror"]', 'KMN-12 mirror')
+  assert.match(mirror, /min-height:\s*52px\s*!important;/)
+  const input = ruleBody(phoneBlock, '[data-slot="conversation.composer.bar"] [data-composer-input]', 'KMN-12 input')
+  assert.match(input, /min-height:\s*44px\s*!important;/)
+  const seat = ruleBody(phoneBlock, '[class$="_composerSeat"]', 'KMN-12 composer seat')
+  assert.match(seat, /--dsh-composer-text-max-height:\s*clamp\(112px,\s*28dvh,\s*156px\)\s*!important;/)
+
+  // Desktop / tablet: only the pre-existing hide rule; no KMN-12 geometry leaks.
+  for (const needle of [
+    'data-mobile-nav="attach-chip"',
+    'flex-wrap: nowrap !important;',
+    'overflow-x: auto !important;',
+    '44vw',
+    'width: 36px;',
+    'min-height: 44px !important;',
+    'clamp(112px, 28dvh, 156px)',
+    '--dsh-composer-text-max-height',
+  ]) {
+    assert.ok(!outsideBlock.includes(needle), `KMN-12 rule leaked outside phone block: ${needle}`)
+  }
+  const desktop = COMPOSER_CSS.slice(desktopStart)
+  assert.match(desktop, /@media \(min-width: 768px\) \{\s*\[data-mobile-nav="attach"\],\s*\[data-mobile-nav="attach-chips"\] \{\s*display: none !important;/)
+  assert.doesNotMatch(desktop, /@media \(min-width: 1024px\)/)
+})
+
 test('info-sheet stacking promotion and UI-1 turn-tail clock + info-card stat keys', () => {
   const HOST_COMPOSER_SEAT = 7
   const HOST_SCROLL_TO_BOTTOM = 8

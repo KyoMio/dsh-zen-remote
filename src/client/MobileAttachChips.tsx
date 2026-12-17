@@ -7,6 +7,7 @@ import {
   leafOf,
   mentionsIn,
   middleEllipsis,
+  originalNameFor,
   releaseThumbnailsExcept,
   thumbnailFor,
 } from './attach-upload.ts'
@@ -29,7 +30,7 @@ export function MobileAttachChips({ t, useInput, inputActions }: MobileAttachChi
   return (
     <div data-mobile-nav="attach-chips">
       {attachments.map((relPath) => {
-        const name = leafOf(relPath)
+        const name = originalNameFor(relPath) ?? leafOf(relPath)
         const preview = thumbnailFor(relPath)
         return (
           <span

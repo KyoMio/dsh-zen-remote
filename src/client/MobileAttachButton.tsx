@@ -4,7 +4,15 @@ import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots
 import { IconPaperclipOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SessionId } from './compat/types.ts'
 import { NS } from './locales.ts'
-import { appendDraftOf, parseUploadResponse, rememberThumbnail, uploadErrorSummary, uploadUrl, writeMention } from './attach-upload.ts'
+import {
+  appendDraftOf,
+  parseUploadResponse,
+  rememberOriginalName,
+  rememberThumbnail,
+  uploadErrorSummary,
+  uploadUrl,
+  writeMention,
+} from './attach-upload.ts'
 
 export type MobileAttachButtonProps =
   & PropsRuntime<'conversation.input.left'>
@@ -142,6 +150,7 @@ export function MobileAttachButton({ t, sessionId, useInput, inputActions, useSe
       for (const file of files) {
         const relPath = await uploadFile(sessionId, file)
         rememberThumbnail(relPath, file)
+        rememberOriginalName(relPath, file.name)
         written = writeMention(inputActions, (appends || liveDraft.current === written) ? written : liveDraft.current, relPath)
       }
     } catch (cause) {

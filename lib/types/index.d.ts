@@ -126,6 +126,19 @@ export declare function ensurePathInside(root: string, target: string): void;
  */
 export declare function safeUploadName(raw: string): string;
 /**
+ * Compact a sanitized leaf filename into a short, predictable ASCII leaf.
+ *
+ * Names at or under 16 UTF-8 bytes pass through untouched so the common case
+ * (`notes.txt`, `照片_(1).png`) keeps the browser's own label. Longer names
+ * collapse to `prefix-hash4.ext`: a short ASCII stem prefix, a 4-hex sha256
+ * digest of the full safe name (two different long names cannot share a leaf),
+ * and the original extension when it fits cleanly. `openUnique` still appends
+ * `-1`, `-2`, ... when the same long name is uploaded twice.
+ * @param safeName - output of {@link safeUploadName}.
+ * @returns the leaf name to write, at most 16 UTF-8 bytes before collision suffixes.
+ */
+export declare function compactUploadName(safeName: string): string;
+/**
  * Handle one `POST {@link UPLOAD_ROUTE}?session=<id>&name=<file>` request.
  *
  * Exported so an integration check can drive it with a plain node:http server
