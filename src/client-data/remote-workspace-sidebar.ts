@@ -125,19 +125,23 @@ export function resolveRemoteWorkspaceState(
 /**
  * Resolve ONE virtual workspace's server status without letting a multi-server
  * payload fall back to the global mirror (which describes the first pool
- * entry). When `view.servers` carries entries, a missing serverId is a strict
- * miss: the row falls back to its own title annotation or `unknown`. Only a
- * legacy payload without a populated `servers` dict may use the top-level
- * view.
+ * entry). A parsed payload whose body carried a plain `servers` object
+ * (`hasServersMap: true`, even an explicit `{}`) is strict: a missing
+ * serverId falls back to the row's own title annotation or `unknown`. Only a
+ * legacy payload without a `servers` object may use the top-level view.
  */
 export function resolveWorkspaceServerStatus(
   view: RemoteStatusView | undefined,
   workspaceId: string,
 ): RemoteServerStatusLookup {
   if (view === undefined) return { status: undefined, strictMissing: false }
-  const servers = view.servers
-  const hasServersDict = servers !== undefined && servers !== null && Object.keys(servers).length > 0
-  if (hasServersDict) {
+  const servers = view.servers ?? {}
+  // Hand-rolled views (tests, older fixtures) may omit the parse flag; infer
+  // strictness from a populated dict for them while parsed empty `{}` with
+  // `hasServersMap: true` stays strict.
+  const hasServersMap = view.hasServersMap === true ||
+    (view.hasServersMap === undefined && Object.keys(servers).length > 0)
+  if (hasServersMap) {
     const parts = fromVirtual(workspaceId)
     if (parts === undefined) return { status: undefined, strictMissing: true }
     const entry = servers[parts.serverId]

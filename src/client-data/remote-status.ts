@@ -34,6 +34,7 @@
 
 import { createLatestGate } from './settings-form.ts'
 import { fromVirtual, isVirtual } from '../virtual-id.ts'
+import { isPlainObject } from '../plain-object.ts'
 import { zh } from '../client/locales.ts'
 
 export const REMOTE_STATUS_ROUTE = '/_dsh/zen-remote/client/remote-status'
@@ -73,6 +74,10 @@ export interface RemoteStatusView {
    * without the field parses to the empty dict — the parts then fall back to
    * the top-level mirror. */
   servers: Readonly<Record<string, RemoteServerStatusView>>
+  /** Whether the GET body carried a plain `servers` object, even an empty
+   * one. Multi-server payloads must never fall back to the top-level mirror
+   * for a serverId the dict did not answer. */
+  hasServersMap: boolean
   /** Whether this view comes from a peer-mode node (PG-8/PG-9). */
   peerMode?: boolean
   /** When this view was parsed off a GET body. */
@@ -112,10 +117,13 @@ export function parseRemoteStatusBody(body: unknown, now: number): RemoteStatusV
     }
   }
   // MS-6: the per-server dict, keyed by the handshake serverId. A legacy
-  // body (or a broken one) parses to the EMPTY dict — the parts then read
-  // the top-level mirror, the pre-MS-6 answer.
+  // body without a `servers` object parses to the EMPTY dict with
+  // `hasServersMap: false` — the parts then read the top-level mirror, the
+  // pre-MS-6 answer. An explicit `servers: {}` sets `hasServersMap: true` so
+  // multi-server consumers never inherit another server's mirror state.
+  const hasServersMap = Object.prototype.hasOwnProperty.call(record, 'servers') && isPlainObject(record.servers)
   const servers: Record<string, RemoteServerStatusView> = {}
-  if (record.servers !== null && typeof record.servers === 'object' && !Array.isArray(record.servers)) {
+  if (hasServersMap) {
     for (const [serverId, entry] of Object.entries(record.servers as Record<string, unknown>)) {
       if (serverId === '') continue
       servers[serverId] = parseServerStatusEntry(entry)
@@ -125,6 +133,7 @@ export function parseRemoteStatusBody(body: unknown, now: number): RemoteStatusV
     ...parseServerStatusEntry(record),
     closed,
     servers,
+    hasServersMap,
     ...(record.peerMode === true ? { peerMode: true } : {}),
     asOf: now,
   }
