@@ -569,6 +569,16 @@ export function installRemoteWorkspaceSidebar(
       ) {
         cleanRemovedSubtree(detachedTree)
       }
+      for (const [node, record] of Array.from(titleRestores)) {
+        if (!titleRestores.has(node) || node.isConnected) continue
+        const row = owningRow(node)
+        if (row !== null) {
+          cleanRemovedSubtree(row)
+          continue
+        }
+        restoreTitleRecord(node, record, false)
+        titleRestores.delete(node)
+      }
       ensureStatusSubscription(false)
       ensureTimer(false)
       titleRestores.clear()
@@ -823,7 +833,9 @@ export function installRemoteWorkspaceSidebar(
       if (treeEl !== undefined && !treeEl.isConnected) {
         const detached = treeEl
         treeEl = undefined
+        drainObserverRecords()
         cleanupDetachedState(detached)
+        observer.disconnect()
       }
       if (treeEl === undefined) {
         const found = resolveTree()
@@ -1184,7 +1196,11 @@ export function installRemoteWorkspaceSidebar(
       }
       if (treeEl !== undefined) adoptPreferredTree()
       if (treeEl === undefined) {
-        if (hasDecorations || titleRestores.size > 0) cleanupDetachedState()
+        if (hasDecorations || titleRestores.size > 0) {
+          drainObserverRecords()
+          cleanupDetachedState()
+          observer?.disconnect()
+        }
         reportSync({
           workspaceRows: 0,
           sessionRows: 0,
