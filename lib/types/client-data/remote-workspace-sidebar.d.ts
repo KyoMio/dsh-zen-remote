@@ -1,0 +1,56 @@
+import { type RemoteStatusView } from './remote-status.ts';
+export type SidebarLang = 'zh' | 'en';
+export type RemoteWorkspaceAnnotation = 'none' | 'offline' | 'revoked' | 'unpaired' | 'mismatch';
+export type RemoteWorkspaceState = 'online' | 'offline' | 'revoked' | 'unpaired' | 'mismatch';
+export interface ParsedRemoteWorkspaceTitle {
+    readonly hostName: string;
+    readonly workspaceName: string;
+    readonly annotation: RemoteWorkspaceAnnotation;
+}
+export interface RemoteWorkspaceStateDescription {
+    readonly state: RemoteWorkspaceState;
+    readonly label: string;
+    readonly tooltip: string;
+    readonly showLabel: boolean;
+}
+export interface RemoteWorkspaceHeaderSummary {
+    readonly online: number;
+    readonly total: number;
+}
+export interface RemoteWorkspaceHeaderCopy {
+    readonly title: string;
+    readonly count: string;
+}
+export interface RemoteWorkspaceDisplay {
+    readonly serverId: string | undefined;
+    readonly hostName: string;
+    readonly workspaceName: string;
+    readonly annotation: RemoteWorkspaceAnnotation;
+    readonly state: RemoteWorkspaceState;
+    readonly statusLabel: string;
+    readonly statusTooltip: string;
+    readonly showStatusLabel: boolean;
+}
+/**
+ * Split the virtual workspace title produced by `merge-streams.ts`
+ * (`"${serverName} · ${workspaceName}${annotationSuffix}"`) into its host
+ * name, clean workspace name and merge annotation.
+ */
+export declare function parseRemoteWorkspaceTitle(rawTitle: string, knownServerName?: string): ParsedRemoteWorkspaceTitle;
+export declare function resolveRemoteWorkspaceState(annotation: RemoteWorkspaceAnnotation, serverStatus: {
+    readonly state: 'online' | 'offline' | 'revoked' | 'unpaired';
+    readonly versionMismatch?: boolean;
+} | undefined): RemoteWorkspaceState;
+export declare function isRemoteWorkspaceOnline(state: RemoteWorkspaceState): boolean;
+export declare function summarizeRemoteWorkspaceStates(states: readonly RemoteWorkspaceState[]): RemoteWorkspaceHeaderSummary;
+export declare function formatRemoteWorkspaceHeader(summary: RemoteWorkspaceHeaderSummary, lang: SidebarLang): RemoteWorkspaceHeaderCopy;
+export declare function describeRemoteWorkspaceState(state: RemoteWorkspaceState, lang: SidebarLang): RemoteWorkspaceStateDescription;
+export declare function resolveRemoteWorkspaceDisplay(params: {
+    readonly workspaceId: string;
+    readonly rawTitle: string;
+    readonly statusView: RemoteStatusView | undefined;
+    readonly lang: SidebarLang;
+}): RemoteWorkspaceDisplay;
+export declare function formatRelativeTime(updatedAt: number | undefined, now: number, lang: SidebarLang): string | undefined;
+export declare function normalizeSidebarLang(raw: string | undefined | null): SidebarLang;
+//# sourceMappingURL=remote-workspace-sidebar.d.ts.map
