@@ -48,8 +48,16 @@ export interface GatewayStatus {
     devices?: AdminDevice[];
     pairing?: AdminPairing | null;
     pushSubscriptions?: number;
+    vapidSubject?: string;
+    vapidSubjectStatus?: VapidSubjectStatus;
     hosted?: GatewayHostedStatus | null;
 }
+export type VapidSubjectStatus = 'configured' | 'oauth-auto' | 'hosted-fallback' | 'missing';
+/** Client-side mirror of the host/gateway RFC 8292 contact check
+ * (`src/config.ts`, `lib/lan-gate-server.cjs`): a routable `mailto:` or
+ * `https://` subject, rejecting empty/whitespace values, `localhost` and
+ * `*.local`. */
+export declare function isRoutableVapidSubject(value: unknown): boolean;
 export interface AdminStatusBody {
     ok?: boolean;
     gateway?: GatewayStatus | null;
@@ -59,6 +67,8 @@ export interface AdminStatusBody {
         values?: Record<string, unknown>;
         sources?: Record<string, string>;
     };
+    vapidSubjectStatus?: VapidSubjectStatus;
+    vapidSubject?: string;
     ingressMode?: unknown;
     viaGateway?: boolean;
     peerOverview?: {
@@ -548,6 +558,8 @@ export interface SettingsView {
     gatewayTarget: string | undefined;
     gatewayStatus: number | null;
     gatewayAbnormal: boolean;
+    vapidSubjectStatus: VapidSubjectStatus;
+    vapidSubject: string;
     fields: Record<SettingsFieldName, SettingsFieldView>;
     devices: SettingsDeviceView[];
     pairing: SettingsPairingView | null;

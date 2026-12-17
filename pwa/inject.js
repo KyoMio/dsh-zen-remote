@@ -25,7 +25,8 @@
       pushReasonUnsupported: '当前浏览器不支持 Web Push，或尚未把页面添加到主屏幕。',
       pushReasonChannelUnreachable: '无法连接推送通道（常见于无 Google 服务的安卓设备或网络受限环境）。',
       pushReasonPermissionDenied: '通知权限已被拒绝，请到浏览器或系统的站点设置里重新允许。',
-      pushReasonVapidInvalid: '服务器推送密钥配置无效（VAPID 公钥或联系地址不合法），请联系管理员检查网关配置。',
+      pushReasonVapidInvalid: '服务器推送配置无效（VAPID 公钥或联系地址不合法）。请打开 DSH 设置 → Zen Remote → 推送，把「推送联系人」设为真实邮箱（mailto:you@example.com）。',
+      pushReasonVapidMissing: '服务器缺少有效的推送联系邮箱，iOS 远程通知会被 Apple 拒绝（localhost 不可用）。请打开 DSH 设置 → Zen Remote → 推送，把「推送联系人」设为真实邮箱（mailto:you@example.com）。',
       pushBrowserGuidance: '建议改用系统浏览器（Safari / Chrome）打开并添加到主屏幕后再开启推送；推送不可用期间，应用内前台提醒会继续工作。',
       pushReminderBody: '智能体已完成当前任务',
       cardTitle: '🔔 任务完成提醒',
@@ -55,7 +56,8 @@
       pushReasonUnsupported: 'This browser does not support Web Push, or the page has not been added to the Home Screen yet.',
       pushReasonChannelUnreachable: 'Cannot reach the push channel (common on Android devices without Google services or on restricted networks).',
       pushReasonPermissionDenied: 'Notification permission was denied. Please allow it again in the browser or system site settings.',
-      pushReasonVapidInvalid: 'The server push key configuration is invalid (VAPID public key or contact subject). Ask the administrator to check the gateway configuration.',
+      pushReasonVapidInvalid: 'The server push configuration is invalid (VAPID public key or contact subject). Open DSH Settings → Zen Remote → Push and set "Push contact" to a real email (mailto:you@example.com).',
+      pushReasonVapidMissing: 'The server has no valid push contact email, so Apple rejects iOS remote notifications (localhost does not work). Open DSH Settings → Zen Remote → Push and set "Push contact" to a real email (mailto:you@example.com).',
       pushBrowserGuidance: 'Open this page in your system browser (Safari / Chrome), add it to the Home Screen, and enable push again. In-app foreground reminders keep working while push is unavailable.',
       pushReminderBody: 'Your agent finished the current task',
       cardTitle: '🔔 Task Completion Reminder',
@@ -684,8 +686,17 @@
   function pushReasonText(reason) {
     if (reason === 'unsupported') return T.pushReasonUnsupported
     if (reason === 'permission-denied') return T.pushReasonPermissionDenied
-    if (reason === 'vapid-invalid') return T.pushReasonVapidInvalid
+    if (reason === 'vapid-invalid') {
+      return (window.__DSH_PWA__ && window.__DSH_PWA__.vapidSubjectStatus === 'missing')
+        ? T.pushReasonVapidMissing
+        : T.pushReasonVapidInvalid
+    }
     return T.pushReasonChannelUnreachable
+  }
+
+  function vapidMissingHintHtml() {
+    if (!window.__DSH_PWA__ || window.__DSH_PWA__.vapidSubjectStatus !== 'missing') return ''
+    return '<div style="margin-top:6px">' + T.pushReasonVapidMissing + '</div>'
   }
 
   function markPushFailure(reason) {
@@ -759,7 +770,8 @@
   function showPushFailureCard(reason, manual) {
     markPushFailure(reason)
     var body = '<div>' + pushReasonText(reason) + '</div>' +
-      '<div style="margin-top:6px">' + T.pushBrowserGuidance + '</div>'
+      '<div style="margin-top:6px">' + T.pushBrowserGuidance + '</div>' +
+      (reason === 'vapid-invalid' ? '' : vapidMissingHintHtml())
     try {
       if (typeof document !== 'undefined' && document.body && typeof document.createElement === 'function') {
         var old = document.getElementById('dsh-pwa-notif-hint')
@@ -899,10 +911,14 @@
   window.__DSH_PWA__.askPush = function askPush(manual) {
     var old = document.getElementById('dsh-pwa-notif-hint')
     if (old) old.remove()
+    if (manual && window.__DSH_PWA__.vapidSubjectStatus === 'missing') {
+      showPushFailureCard('vapid-invalid', true)
+      return
+    }
     if (!pushSupported || (isIOS && !isStandalone)) {
       if (isIOS && !isStandalone) {
         markPushFailure('unsupported')
-        card(T.cardTitle, T.iosBody + '<div style="margin-top:6px">' + T.pushBrowserGuidance + '</div>', BTN_CLOSE)
+        card(T.cardTitle, T.iosBody + '<div style="margin-top:6px">' + T.pushBrowserGuidance + '</div>' + vapidMissingHintHtml(), BTN_CLOSE)
           .querySelector('[data-act="off"]').addEventListener('click', function () {
             var el = document.getElementById('dsh-pwa-notif-hint')
             if (el) el.remove()
@@ -921,7 +937,7 @@
     }
     if (window.Notification.permission === 'granted') { resyncPush(); return }
 
-    var el = card(T.cardTitle, T.cardBody, BTN_ON + BTN_OFF)
+    var el = card(T.cardTitle, T.cardBody + vapidMissingHintHtml(), BTN_ON + BTN_OFF)
     el.querySelector('[data-act="on"]').addEventListener('click', function () {
       el.remove()
       // Must run inside the click gesture: Safari rejects subscribe() otherwise.

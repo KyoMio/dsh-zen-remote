@@ -55,7 +55,29 @@ export interface GatewayStatus {
   devices?: AdminDevice[]
   pairing?: AdminPairing | null
   pushSubscriptions?: number
+  vapidSubject?: string
+  vapidSubjectStatus?: VapidSubjectStatus
   hosted?: GatewayHostedStatus | null
+}
+
+export type VapidSubjectStatus = 'configured' | 'oauth-auto' | 'hosted-fallback' | 'missing'
+
+/** Client-side mirror of the host/gateway RFC 8292 contact check
+ * (`src/config.ts`, `lib/lan-gate-server.cjs`): a routable `mailto:` or
+ * `https://` subject, rejecting empty/whitespace values, `localhost` and
+ * `*.local`. */
+export function isRoutableVapidSubject(value: unknown): boolean {
+  if (typeof value !== 'string' || value === '') return false
+  if (/[\s\u0000-\u001f\u007f]/.test(value)) return false
+  return /^(mailto:|https:\/\/)/.test(value)
+    && !/localhost|\.local(\b|$)/.test(value)
+    && /\./.test(value.replace(/^mailto:/, ''))
+}
+
+function vapidSubjectStatusOf(value: unknown): VapidSubjectStatus | undefined {
+  return value === 'configured' || value === 'oauth-auto' || value === 'hosted-fallback' || value === 'missing'
+    ? value
+    : undefined
 }
 
 export interface AdminStatusBody {
@@ -67,6 +89,8 @@ export interface AdminStatusBody {
     values?: Record<string, unknown>
     sources?: Record<string, string>
   }
+  vapidSubjectStatus?: VapidSubjectStatus
+  vapidSubject?: string
   ingressMode?: unknown
   viaGateway?: boolean
   peerOverview?: {
@@ -1128,6 +1152,8 @@ export interface SettingsView {
   gatewayTarget: string | undefined
   gatewayStatus: number | null
   gatewayAbnormal: boolean
+  vapidSubjectStatus: VapidSubjectStatus
+  vapidSubject: string
   fields: Record<SettingsFieldName, SettingsFieldView>
   devices: SettingsDeviceView[]
   pairing: SettingsPairingView | null
@@ -1206,6 +1232,15 @@ export function deriveSettingsView(status: AdminStatusBody, options: DeriveSetti
   const gatewayStatus = typeof status.gatewayStatus === 'number' && Number.isFinite(status.gatewayStatus)
     ? status.gatewayStatus
     : null
+  const configuredVapidSubject = typeof values.vapidSubject === 'string' ? values.vapidSubject : ''
+  const vapidSubjectStatus: VapidSubjectStatus = vapidSubjectStatusOf(status.vapidSubjectStatus)
+    ?? vapidSubjectStatusOf(gateway?.vapidSubjectStatus)
+    ?? (isRoutableVapidSubject(configuredVapidSubject) ? 'configured' : 'missing')
+  const vapidSubject = typeof status.vapidSubject === 'string' && status.vapidSubject !== ''
+    ? status.vapidSubject
+    : typeof gateway?.vapidSubject === 'string' && gateway.vapidSubject !== ''
+      ? gateway.vapidSubject
+      : configuredVapidSubject
   return {
     available: status.ok === true,
     role: values.role === 'client' ? 'client' : values.role === 'peer' ? 'peer' : 'host',
@@ -1215,6 +1250,8 @@ export function deriveSettingsView(status: AdminStatusBody, options: DeriveSetti
     gatewayTarget: typeof gateway?.target === 'string' ? gateway.target : undefined,
     gatewayStatus,
     gatewayAbnormal: gatewayStatus !== null && !(gatewayStatus >= 200 && gatewayStatus < 300),
+    vapidSubjectStatus,
+    vapidSubject,
     fields,
     devices,
     pairing,

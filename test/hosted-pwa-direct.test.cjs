@@ -1347,3 +1347,85 @@ test('direct-client.js prefers hosted multi-edge iceServers (TURN-TLS) and falls
   assert.deepEqual(JSON.parse(JSON.stringify(fallback.pcConfigs[0].iceServers)), [{ urls: 'stun:edge.example.test:19393' }])
   assert.equal('iceServers' in fallback.signalBodies[0], false)
 })
+
+test('KMN-41 index wiring: HostedDirectBridge gets getIceServers and /pwa/direct/signal forwards iceServers', async (t) => {
+  const index = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href)
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  const originalHandleSignal = HostedDirectBridge.prototype.handleSignal
+  const captured = []
+  HostedDirectBridge.prototype.handleSignal = async function (input) {
+    captured.push({
+      input,
+      getIceServers: typeof this.opts?.getIceServers === 'function' ? this.opts.getIceServers() : null,
+    })
+    return { ok: true, sessionId: 'sess-ice-wiring', answerSdp: 'v=0', answerType: 'answer', candidates: [] }
+  }
+  const previousHome = process.env.DSH_HOME
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-direct-wiring-'))
+  process.env.DSH_HOME = home
+  const routes = []
+  const effects = []
+  const plugins = []
+  const services = {
+    logger: { warn() {}, info() {}, debug() {} },
+    webServer: { register: (route) => { routes.push(route); return () => {} } },
+    connection: { admit: () => ({ peer: {} }) },
+  }
+  const scoped = (deps, cb) => {
+    if (!deps.every((dep) => services[dep] !== undefined)) return
+    cb({
+      get: (name) => services[name],
+      reflect: { get: (name) => services[name] },
+      inject: scoped,
+      effect: (fn) => {
+        const stop = fn()
+        if (typeof stop === 'function') effects.push(stop)
+        return stop
+      },
+      webServer: services.webServer,
+      connection: services.connection,
+    })
+  }
+  const ctx = {
+    plugin: (module, config) => { plugins.push({ module, config }) },
+    provide: () => () => {},
+    on: () => () => {},
+    inject: (deps, cb) => scoped(deps, cb),
+    effect: (fn) => {
+      const stop = fn()
+      if (typeof stop === 'function') effects.push(stop)
+    },
+    get: (name) => services[name],
+    reflect: { get: (name) => services[name] },
+    logger: { warn() {}, info() {}, debug() {} },
+  }
+  t.after(async () => {
+    HostedDirectBridge.prototype.handleSignal = originalHandleSignal
+    for (const stop of effects) stop()
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+  index.apply(ctx, { role: 'peer' })
+  const route = routes.find((r) => r.path === '/_dsh/zen-remote/hosted')
+  assert.ok(route, 'peer hosted control route mounted')
+  const gateway = plugins.find((p) => p.module.name === 'dsh-zen-remote-gateway')
+  assert.ok(gateway, 'gateway plugin recorded')
+  const server = http.createServer((req, res) => { void route.handler(req, res) })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const iceServers = [{ urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u', credential: 'p' }]
+    const res = await request(server.address().port, {
+      method: 'POST',
+      path: route.path + '/direct-signal',
+      headers: { 'x-zen-remote-hosted-secret': gateway.config.hostedSecret },
+      body: { deviceId: 'web', offerSdp: 'v=0', iceServers },
+    })
+    assert.equal(res.status, 200)
+    assert.equal(captured.length, 1)
+    assert.deepEqual(captured[0].input.iceServers, iceServers)
+    assert.deepEqual(captured[0].getIceServers, [], 'getIceServers is wired from the active hosted manager assignment')
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
+})

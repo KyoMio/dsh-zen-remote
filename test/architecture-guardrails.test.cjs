@@ -1942,3 +1942,39 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname are defined onl
     '共享判定函数只能在共享模块里定义：\n  ' + offenders.join('\n  '),
   )
 })
+
+// ---------------------------------------------------------------------------
+// ⑮ KMN-39/41 seams: hot VAPID subject IPC keeps the local/via walls, hosted
+//    iceServers flow through reload-cert into pwaBoot, the direct signal
+//    forwards iceServers, and the peer engine uses the public telemetry API.
+// ---------------------------------------------------------------------------
+test('⑮ KMN-39/41 VAPID hot IPC, hosted iceServers plumbing, and public mux telemetry wiring', () => {
+  const gatewaySrc = read('lib', 'lan-gate-server.cjs')
+  for (const needle of [
+    'function vapidSubjectStatus()',
+    "if (pathname === '/lan-gate/vapid-subject')",
+    "p === '/lan-gate/vapid-subject'",
+    "req.headers['x-zen-remote-via'] !== undefined",
+    'hostedObj.iceServers = HOSTED_ICE_SERVERS',
+    'HOSTED_ICE_SERVERS = sanitizeHostedIceServers(body.iceServers)',
+    'HOSTED_ICE_SERVERS = []',
+    'window.__DSH_PWA__.vapidSubjectStatus=',
+  ]) {
+    assert.ok(gatewaySrc.includes(needle), `lib/lan-gate-server.cjs missing ${needle}`)
+  }
+  const indexSrc = read('src', 'index.ts')
+  for (const needle of [
+    'getIceServers: () => activeHostedManager()?.assignment?.iceServers ?? []',
+    'Array.isArray(body.iceServers) ? { iceServers: body.iceServers',
+    'getVapidSubjectStatus: () => classifyVapidSubject({',
+    'source: \'oauth-auto\'',
+  ]) {
+    assert.ok(indexSrc.includes(needle), `src/index.ts missing ${needle}`)
+  }
+  const engineSrc = read('src', 'peer', 'engine.ts')
+  assert.ok(engineSrc.includes('mux.collectRelayArqTelemetry()'), 'engine must call the public telemetry method')
+  assert.ok(!/mux as unknown as[^\n]*sessions/.test(engineSrc), 'engine must not peek at PeerMux private sessions')
+  const injectSrc = read('pwa', 'inject.js')
+  assert.ok(injectSrc.includes("vapidSubjectStatus === 'missing'"), 'inject.js must read the injected vapidSubjectStatus')
+  assert.ok(injectSrc.includes('pushReasonVapidMissing'), 'inject.js must carry the missing-subject hint copy')
+})

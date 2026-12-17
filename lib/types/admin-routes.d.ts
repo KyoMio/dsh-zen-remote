@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { ConfigSource, ZenRemoteConfig } from './config.js';
+import type { ConfigSource, VapidSubjectStatus, ZenRemoteConfig } from './config.js';
 import type { BridgeRegistry } from './plugin-bridge.js';
 import type { RelayGateway } from './relay-server.js';
 import type { AgentStatusLike } from './share-ops.js';
@@ -64,6 +64,13 @@ export interface AdminHandlerOptions {
     /** Synchronized hosted / gateway-tls PWA diagnostic guidance for peer mode. */
     getHostedGuidance?: () => HostedPwaGuidance | null;
     getPeerStatus?: () => PeerEngineStatus | undefined;
+    /** Effective VAPID subject classification (KMN-39): explicit config, the
+     * official OAuth account email auto-fill, the hosted gateway fallback, or
+     * the unconfigured placeholder. */
+    getVapidSubjectStatus?: () => {
+        status: VapidSubjectStatus;
+        vapidSubject: string;
+    };
     pluginBridge?: {
         registry: BridgeRegistry;
         getConsent: () => Record<string, boolean>;

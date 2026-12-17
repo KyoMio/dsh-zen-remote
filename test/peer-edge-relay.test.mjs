@@ -731,3 +731,28 @@ test('Happy Eyeballs closes the losing websocket when a slow primary connects af
   assert.equal(primaryClosed, true, 'late losing websocket must be closed cleanly')
   assert.equal(relay.relayId, 'secondary')
 })
+
+test('KMN-41: PeerMux.collectRelayArqTelemetry is public and the engine never peeks at private sessions', async () => {
+  const { PeerMux } = await import('../lib/peer/mux.js')
+  const { generatePeerIdentity } = await import('../lib/peer/crypto.js')
+  const { readFileSync } = await import('node:fs')
+  const mux = new PeerMux({
+    networkId: '0123456789abcdef',
+    identity: generatePeerIdentity(),
+    sendGatewayBinary: null,
+    relayHandler: () => undefined,
+    relaySecret: () => 'test-secret',
+  })
+  try {
+    assert.equal(typeof mux.collectRelayArqTelemetry, 'function')
+    assert.equal(mux.collectRelayArqTelemetry(), null, 'no sessions -> null')
+    const peer = generatePeerIdentity()
+    mux.ensureSession(peer.nodeId, peer.publicKeyHex, 'peer')
+    assert.equal(mux.collectRelayArqTelemetry(), null, 'sessions off the relay path contribute nothing')
+  } finally {
+    mux.close()
+  }
+  const engineSrc = readFileSync(new URL('../src/peer/engine.ts', import.meta.url), 'utf8')
+  assert.ok(engineSrc.includes('mux.collectRelayArqTelemetry()'))
+  assert.ok(!/mux as unknown as[^\n]*sessions/.test(engineSrc), 'engine must not peek at PeerMux private sessions')
+})

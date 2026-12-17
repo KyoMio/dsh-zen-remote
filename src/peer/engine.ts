@@ -67,7 +67,6 @@ import type { RelayPool, RelayPoolEntryView } from '../relay-pool.js'
 import { WsClient } from './ws-client.js'
 import { PeerEdgeRelay } from './edge-relay.js'
 import type { RelayEdgeProbe } from './edge-relay.js'
-import type { ArqTelemetry } from './arq.js'
 import { parseHostedPwaGuidance, type HostedPwaGuidance } from '../hosted-pwa/guidance.js'
 import { isHostedFrameBuffer } from '../hosted-pwa/protocol.js'
 
@@ -258,38 +257,6 @@ const PEER_RELAY_HOLD_MS = 30_000
 const PEER_RELAY_HOLD_MAX_MS = 300_000
 const DIRECT_STABLE_RESET_MS = 120_000
 const EDGE_HEALTH_INTERVAL_MS = 1_500
-
-interface RelayArqTelemetrySource {
-  path?: string
-  closed?: boolean
-  arq?: { telemetry?: () => ArqTelemetry }
-}
-
-function collectRelayArqTelemetry(mux: PeerMux): ArqTelemetry | null {
-  const sessions = (mux as unknown as { sessions?: Map<string, RelayArqTelemetrySource> }).sessions
-  if (!(sessions instanceof Map)) return null
-  let sentFrames = 0
-  let lostFrames = 0
-  let retransmits = 0
-  let windowMs = 0
-  for (const session of sessions.values()) {
-    if (session.closed === true || session.path !== 'ws') continue
-    const sample = session.arq?.telemetry?.()
-    if (sample === undefined) continue
-    sentFrames += sample.sentFrames
-    lostFrames += sample.lostFrames
-    retransmits += sample.retransmits
-    windowMs = Math.max(windowMs, sample.windowMs)
-  }
-  if (sentFrames === 0 && windowMs === 0) return null
-  return {
-    sentFrames,
-    lostFrames,
-    lossRate: sentFrames > 0 ? lostFrames / sentFrames : 0,
-    retransmits,
-    windowMs,
-  }
-}
 
 const canonicalEndpoints = (lan: string[], reflexive: string | null): string => {
   const set = new Set<string>()
@@ -1584,7 +1551,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
 
   const reportRelayDataPlaneHealth = (): void => {
     if (!edgeRelayEnabled || edgeRelay.relayId === null || mux === null) return
-    const telemetry = collectRelayArqTelemetry(mux)
+    const telemetry = mux.collectRelayArqTelemetry()
     if (telemetry === null || telemetry.sentFrames === 0) return
     edgeRelay.reportDataPlaneSample(telemetry)
   }

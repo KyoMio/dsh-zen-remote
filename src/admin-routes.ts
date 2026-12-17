@@ -1,7 +1,8 @@
 import { withPeer } from './owner-peer.js'
 import { request as httpRequest } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import type { ConfigSource, ZenRemoteConfig } from './config.js'
+import { classifyVapidSubject } from './config.js'
+import type { ConfigSource, VapidSubjectStatus, ZenRemoteConfig } from './config.js'
 import { responseJson, sameOriginPost } from './http.js'
 import type { BridgeRegistry } from './plugin-bridge.js'
 import type { RelayGateway } from './relay-server.js'
@@ -159,6 +160,10 @@ export interface AdminHandlerOptions {
   /** Synchronized hosted / gateway-tls PWA diagnostic guidance for peer mode. */
   getHostedGuidance?: () => HostedPwaGuidance | null
   getPeerStatus?: () => PeerEngineStatus | undefined
+  /** Effective VAPID subject classification (KMN-39): explicit config, the
+   * official OAuth account email auto-fill, the hosted gateway fallback, or
+   * the unconfigured placeholder. */
+  getVapidSubjectStatus?: () => { status: VapidSubjectStatus; vapidSubject: string }
   pluginBridge?: {
     registry: BridgeRegistry
     getConsent: () => Record<string, boolean>
@@ -289,6 +294,13 @@ function testPushPayload(lang: ZenRemoteConfig['lang']): { title: string; body: 
   return { ...(lang === 'en' ? TEST_PUSH_COPY.en : TEST_PUSH_COPY.zh), tag: TEST_PUSH_TAG }
 }
 
+function isVapidSubjectStatus(value: unknown): value is VapidSubjectStatus {
+  return value === 'configured'
+    || value === 'oauth-auto'
+    || value === 'hosted-fallback'
+    || value === 'missing'
+}
+
 // The browser can see connection counts. Identities, network IDs, endpoints
 // and the roster stay on the local-only peer/status route.
 export function peerOverview({ gatewayState, peers, relayQuotaExhausted }: PeerEngineStatus) {
@@ -344,6 +356,18 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
   const remoteEnvironmentsSupported = options.getRemoteEnvironmentsSupported?.()
   const hostedGuidance = options.getHostedGuidance?.() ?? null
   const peer = viaGateway && config.values.role === 'peer' ? options.getPeerStatus?.() : undefined
+  const vapid = options.getVapidSubjectStatus?.()
+  const fallbackVapid = classifyVapidSubject({ configured: config.values.vapidSubject })
+  const gatewayVapid = gateway !== null && typeof gateway === 'object'
+    ? (gateway as { vapidSubject?: unknown }).vapidSubject
+    : undefined
+  const gatewayVapidStatus = gateway !== null && typeof gateway === 'object'
+    ? (gateway as { vapidSubjectStatus?: unknown }).vapidSubjectStatus
+    : undefined
+  const vapidSubjectStatus: VapidSubjectStatus = vapid?.status
+    ?? (isVapidSubjectStatus(gatewayVapidStatus) ? gatewayVapidStatus : fallbackVapid.status)
+  const vapidSubject = vapid?.vapidSubject
+    ?? (typeof gatewayVapid === 'string' && gatewayVapid !== '' ? gatewayVapid : fallbackVapid.vapidSubject)
   responseJson(res, 200, {
     ok: true,
     gateway,
@@ -351,6 +375,8 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
     gatewayStatus,
     config,
     viaGateway,
+    vapidSubjectStatus,
+    vapidSubject,
     ...(!viaGateway ? { ingressMode: rawConfig.values.ingressMode } : {}),
     ...(peer !== undefined ? { peerOverview: peerOverview(peer) } : {}),
     ...(typeof dshVersion === 'string' && dshVersion !== '' ? { dshVersion } : {}),

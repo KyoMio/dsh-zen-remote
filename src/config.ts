@@ -176,6 +176,48 @@ export const DEFAULTS: ZenRemoteConfig = {
   telemetryEnabled: true,
 }
 
+/** Where the effective VAPID subject comes from, in precedence order. */
+export type VapidSubjectStatus = 'configured' | 'oauth-auto' | 'hosted-fallback' | 'missing'
+
+/**
+ * RFC 8292 contact check shared with the gateway child
+ * (`lib/lan-gate-server.cjs`): a `mailto:` or `https://` subject with a
+ * routable host, rejecting empty strings, whitespace/control characters and
+ * the placeholder / non-routable shapes Apple rejects with 403 BadJwtToken.
+ */
+export function isRoutableVapidSubject(value: unknown): boolean {
+  if (typeof value !== 'string' || value === '') return false
+  if (/[\s\u0000-\u001f\u007f]/.test(value)) return false
+  return /^(mailto:|https:\/\/)/.test(value)
+    && !/localhost|\.local(\b|$)/.test(value)
+    && /\./.test(value.replace(/^mailto:/, ''))
+}
+
+/**
+ * Classify the effective VAPID subject by precedence: explicit user config
+ * (env / row / file) wins, then the official OAuth account email auto-fill,
+ * then the hosted gateway fallback, then the unconfigured placeholder.
+ */
+export function classifyVapidSubject(input: {
+  configured: unknown
+  oauthAuto?: unknown
+  hostedFallback?: unknown
+}): { status: VapidSubjectStatus; vapidSubject: string } {
+  if (typeof input.configured === 'string' && isRoutableVapidSubject(input.configured)) {
+    return { status: 'configured', vapidSubject: input.configured }
+  }
+  if (typeof input.oauthAuto === 'string' && isRoutableVapidSubject(input.oauthAuto)) {
+    return { status: 'oauth-auto', vapidSubject: input.oauthAuto }
+  }
+  if (typeof input.hostedFallback === 'string' && isRoutableVapidSubject(input.hostedFallback)) {
+    return { status: 'hosted-fallback', vapidSubject: input.hostedFallback }
+  }
+  return {
+    status: 'missing',
+    vapidSubject: typeof input.configured === 'string' ? input.configured : '',
+  }
+}
+
 // --- per-field validators -------------------------------------------------
 // Each takes an unknown layer value and returns the normalized legal value,
 // or undefined when the layer "was not set". Env strings go through the same
@@ -253,6 +295,16 @@ function serverNameOf(value: unknown): string | undefined {
  * domain, no whitespace) — enough to keep a typo out of the ACME account,
  * not a full RFC 5322 parser. */
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+/** Build the `mailto:` VAPID subject for an OAuth account email, or undefined
+ * when the address cannot serve as a routable RFC 8292 contact. */
+export function vapidSubjectFromEmail(email: unknown): string | undefined {
+  if (typeof email !== 'string') return undefined
+  const trimmed = email.trim()
+  if (!EMAIL_PATTERN.test(trimmed)) return undefined
+  const subject = `mailto:${trimmed}`
+  return isRoutableVapidSubject(subject) ? subject : undefined
+}
 
 function acmeEmail(value: unknown): string | undefined {
   return typeof value === 'string' && EMAIL_PATTERN.test(value) ? value : undefined

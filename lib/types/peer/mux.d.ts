@@ -35,6 +35,7 @@
  */
 import { ServerResponse } from 'node:http';
 import type { IncomingMessage } from 'node:http';
+import type { ArqTelemetry } from './arq.js';
 import type { PeerIdentityKeyPair } from './crypto.js';
 import type { PunchFrameSender } from './punch.js';
 import type { PeerFrameHeader } from './wire.js';
@@ -99,6 +100,12 @@ export declare class PeerMux {
     sessionPath(nodeId: string): PeerPath;
     hasActiveTraffic(nodeId: string): boolean;
     sessionIds(): string[];
+    /**
+     * Aggregate rolling-window data-plane telemetry over the sessions riding
+     * the gateway WS relay path. Returns null until a relay session has sampled
+     * traffic, so callers never report an empty sample as healthy.
+     */
+    collectRelayArqTelemetry(): ArqTelemetry | null;
     close(): void;
     /**
      * 打洞窗口过期（或直连路径事后失效）：把 WS 中转路径备好——还没有中转

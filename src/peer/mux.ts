@@ -40,6 +40,7 @@ import type { IncomingMessage } from 'node:http'
 import { Readable, Writable } from 'node:stream'
 
 import { ARQ_CHUNK_MAX_BYTES, ARQ_WS_CHUNK_MAX_BYTES, PeerArqSession, STREAM_HEADER_BYTES } from './arq.js'
+import type { ArqTelemetry } from './arq.js'
 import {
   buildPeerHandshakeEnvelope,
   derivePeerSessionCiphers,
@@ -396,6 +397,34 @@ export class PeerMux {
 
   sessionIds(): string[] {
     return [...this.sessions.keys()]
+  }
+
+  /**
+   * Aggregate rolling-window data-plane telemetry over the sessions riding
+   * the gateway WS relay path. Returns null until a relay session has sampled
+   * traffic, so callers never report an empty sample as healthy.
+   */
+  collectRelayArqTelemetry(): ArqTelemetry | null {
+    let sentFrames = 0
+    let lostFrames = 0
+    let retransmits = 0
+    let windowMs = 0
+    for (const session of this.sessions.values()) {
+      if (session.closed || session.path !== 'ws') continue
+      const sample = session.arq.telemetry()
+      sentFrames += sample.sentFrames
+      lostFrames += sample.lostFrames
+      retransmits += sample.retransmits
+      windowMs = Math.max(windowMs, sample.windowMs)
+    }
+    if (sentFrames === 0 && windowMs === 0) return null
+    return {
+      sentFrames,
+      lostFrames,
+      lossRate: sentFrames > 0 ? lostFrames / sentFrames : 0,
+      retransmits,
+      windowMs,
+    }
   }
 
   close(): void {

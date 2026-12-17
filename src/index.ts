@@ -39,7 +39,7 @@ declare module '@deepseek-ai/cordis' {
     'loader/volatile-update'(paths: string[][]): void
   }
 }
-import { readFileConfig, resolveConfig, unwrapVolatile, servesRole, connectsRole } from './config.js'
+import { readFileConfig, resolveConfig, unwrapVolatile, servesRole, connectsRole, classifyVapidSubject, isRoutableVapidSubject, vapidSubjectFromEmail } from './config.js'
 import { createActivityTracker, createParentIndex, seedParentIndexFromSnapshots, startSweeper, type PersistedSessionSnapshot } from './activity.js'
 import { ADMIN_ROUTE_PREFIX, admitRejectionCode, createAdminHandler } from './admin-routes.js'
 import type { AdminHandlerOptions, SessionQueryLike } from './admin-routes.js'
@@ -52,11 +52,12 @@ import { startRestartWatcher } from './restart-watcher.js'
 import { handleShareExport, SHARE_EXPORT_ROUTE } from './share-export.js'
 import { createShareStore } from './share-store.js'
 import { createRelayPool } from './relay-pool.js'
-import { ensurePeerIdentity, readPeerNetwork } from './state-store.js'
+import { ensurePeerIdentity, readPairingOAuth, readPeerNetwork } from './state-store.js'
 import { OFFICIAL_PAIRING_ORIGIN } from './official-pairing-origin.js'
 import type { RelayPool } from './relay-pool.js'
 import { createPeerEngine } from './peer/engine.js'
 import type { PeerEngine } from './peer/engine.js'
+import { PairingOAuthClient } from './peer/pairing-oauth.js'
 import { HostedDirectBridge, type HostedDirectSignalRequest, type HostedDirectSignalResponse } from './hosted-pwa/direct-bridge.js'
 import { HostedPwaManager, isOfficialGatewayOrigin } from './hosted-pwa/manager.js'
 import type { HostedPwaGuidance } from './hosted-pwa/guidance.js'
@@ -124,7 +125,7 @@ export type { BridgeDeclaration, ZenRemoteService } from './plugin-bridge.js'
 // plugin row's public surface stays on the main entry. The same-origin gate
 // moved to src/http.ts next to the response envelope (T14) but its export
 // stays here for test/upload-endpoint.test.mjs.
-export { Config, resolveRole, servesRole, connectsRole } from './config.js'
+export { Config, resolveRole, servesRole, connectsRole, isRoutableVapidSubject, classifyVapidSubject, vapidSubjectFromEmail } from './config.js'
 export { sameOriginPost } from './http.js'
 
 // The two sub-plugin entries the host role loads. They ship as plain .mjs at
@@ -1016,6 +1017,9 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   let servingHostedDirectSignal: ((body: HostedDirectSignalRequest) => Promise<HostedDirectSignalResponse>) | undefined
   let servingHostedDirectRevoke: ((deviceId?: string) => void) | undefined
   let servingHostedVapidSubject: (() => string | undefined) | undefined
+  let oauthVapidSubject: string | undefined
+  let oauthVapidApplied: string | undefined
+  let syncServingVapidSubject: (() => Promise<void>) | undefined
   let servingWebServerPort: number | undefined
   let servingShareCount: (() => number) | undefined
   let servingGatewayDevices: (() => Promise<readonly TelemetryGatewayDevice[] | undefined>) | undefined
@@ -1181,12 +1185,18 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     }
     const gatewayEvent = (event: 'spawn' | 'exit' | 'crash-loop', detail: Record<string, unknown>): void => {
       try {
-        if (event === 'spawn') ring.push('info', 'gateway spawned (port=%s)', String(detail.port ?? '?'))
+        if (event === 'spawn') {
+          ring.push('info', 'gateway spawned (port=%s)', String(detail.port ?? '?'))
+          oauthVapidApplied = undefined
+          void syncServingVapidSubject?.()
+        }
         else if (event === 'crash-loop') {
           liveGatewayPort = undefined
+          oauthVapidApplied = undefined
           ring.push('warn', 'gateway crash loop circuit open (crashes=%s)', String(detail.crashes ?? '?'))
         } else {
           liveGatewayPort = undefined
+          oauthVapidApplied = undefined
           ring.push('warn', 'gateway exited (code=%s signal=%s error=%s)', String(detail.code ?? '—'), String(detail.signal ?? '—'), String(detail.error ?? '—'))
         }
       } catch { /* the ring must never break the wiring */ }
@@ -1214,7 +1224,10 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     })
     Object.defineProperty(gatewayConfig, 'onGatewayPort', {
       value: (p: unknown) => {
-        if (typeof p === 'number' && Number.isInteger(p) && p >= 1 && p <= 65535) liveGatewayPort = p
+        if (typeof p === 'number' && Number.isInteger(p) && p >= 1 && p <= 65535) {
+          liveGatewayPort = p
+          void syncServingVapidSubject?.()
+        }
       },
       enumerable: false,
     })
@@ -1471,6 +1484,78 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // detection + the ACTUAL port for snippets/QR), plus our processes'
     // liveness for the projection.
     const liveGatewayBase = (): string => `http://127.0.0.1:${resolveLiveGatewayPort(getConfig().values.port)}`
+    // KMN-39: when the row has no routable vapidSubject, derive one from the
+    // active official OAuth account email and hand it to the running gateway
+    // through the local hot IPC route. Nothing writes back to the row or
+    // config file, so the restart watcher's fingerprint stays put and the
+    // gateway (plus any live hosted TLS stream) is never restarted.
+    const oauthVapidStateFile = join(home, 'zen-remote-state.json')
+    const oauthVapidClient = new PairingOAuthClient((url, init) => fetch(url, init), {
+      load: () => readPairingOAuth(oauthVapidStateFile),
+      save: () => {},
+      clear: () => {},
+    })
+    let oauthProfileCache: { token: string; email: string | undefined; attemptedAt: number } | undefined
+    let oauthProfileInFlight = false
+    syncServingVapidSubject = async (): Promise<void> => {
+      try {
+        const configured = resolveConfig(config, readFileConfig(), process.env).values.vapidSubject
+        if (isRoutableVapidSubject(configured)) {
+          oauthVapidSubject = undefined
+          return
+        }
+        const record = readPairingOAuth(oauthVapidStateFile)
+        const nowMs = Date.now()
+        if (record === undefined || record.expiresAt <= nowMs) {
+          oauthProfileCache = undefined
+          const hadOAuth = oauthVapidSubject !== undefined
+          oauthVapidSubject = undefined
+          if (hadOAuth && oauthVapidApplied !== undefined) {
+            oauthVapidApplied = undefined
+            try {
+              await fetch(`${liveGatewayBase()}/lan-gate/vapid-subject`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ clearOAuth: true }),
+                signal: AbortSignal.timeout(3000),
+              })
+            } catch { /* gateway down: nothing to clear */ }
+          }
+          return
+        }
+        if (oauthProfileCache !== undefined && oauthProfileCache.token !== record.token) oauthProfileCache = undefined
+        if (oauthProfileCache === undefined || oauthProfileCache.email === undefined) {
+          if (oauthProfileInFlight) return
+          if (oauthProfileCache !== undefined && oauthProfileCache.token === record.token && nowMs - oauthProfileCache.attemptedAt < 60_000) return
+          oauthProfileInFlight = true
+          try {
+            const profile = await oauthVapidClient.profile()
+            const rawEmail = typeof profile.email === 'string' ? profile.email.trim() : ''
+            const valid = vapidSubjectFromEmail(rawEmail) !== undefined
+            oauthProfileCache = { token: record.token, email: valid ? rawEmail : undefined, attemptedAt: nowMs }
+          } catch {
+            oauthProfileCache = { token: record.token, email: undefined, attemptedAt: nowMs }
+          } finally {
+            oauthProfileInFlight = false
+          }
+        }
+        const subject = oauthProfileCache?.email === undefined ? undefined : vapidSubjectFromEmail(oauthProfileCache.email)
+        oauthVapidSubject = subject
+        if (subject === undefined || oauthVapidApplied === subject) return
+        try {
+          const response = await fetch(`${liveGatewayBase()}/lan-gate/vapid-subject`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ vapidSubject: subject, source: 'oauth-auto' }),
+            signal: AbortSignal.timeout(3000),
+          })
+          if (response.ok) {
+            oauthVapidApplied = subject
+            ring.push('info', 'vapid subject auto-filled from the official account email')
+          }
+        } catch { /* gateway not listening yet: the spawn hook and poll retry */ }
+      } catch { /* the optional auto-fill must never break the row */ }
+    }
     const buildRuntime = async () => {
       const lanAddresses = detectLanCandidates()
       const lanAddress = (lanAddresses.find((c) => c.kind === 'lan') ?? lanAddresses[0])?.ip
@@ -1690,6 +1775,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       getRemoteEnvironmentsSupported: () => detectRemoteEnvironmentsSupported(resolveDshVersion(), reflectNow),
       getHostedGuidance: () => currentHostedGuidance,
       getPeerStatus: () => servingPeerEngine?.status(),
+      getVapidSubjectStatus: () => classifyVapidSubject({
+        configured: resolveConfig(config, readFileConfig(), process.env).values.vapidSubject,
+        oauthAuto: oauthVapidSubject,
+        hostedFallback: servingHostedVapidSubject?.(),
+      }),
     })
     // The CLI IPC delegate's OWN handler instances (CLI-1): same options,
     // same managers, same verification session as the browser routes below
@@ -1770,6 +1860,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
                       ...(typeof body.offerType === 'string' ? { offerType: body.offerType } : {}),
                       ...(Array.isArray(body.candidates) ? { candidates: body.candidates as HostedDirectSignalRequest['candidates'] } : {}),
                       ...(Array.isArray(body.stunServers) ? { stunServers: body.stunServers as string[] } : {}),
+                      ...(Array.isArray(body.iceServers) ? { iceServers: body.iceServers as HostedDirectSignalRequest['iceServers'] } : {}),
                       ...(typeof body.sessionId === 'string' ? { sessionId: body.sessionId } : {}),
                       ...(typeof body.authCookie === 'string' && body.authCookie !== '' ? { authCookie: body.authCookie } : {}),
                     }
@@ -2378,6 +2469,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             hostedDirectBridge = new HostedDirectBridge({
               getTargetPort: () => servingWebServerPort ?? resolveConfig(config, readFileConfig(), process.env).values.targetPort ?? 3080,
               getStunServers: () => activeHostedManager()?.assignment?.stunServers ?? [],
+              getIceServers: () => activeHostedManager()?.assignment?.iceServers ?? [],
               onLog: (line) => {
                 ring.push('warn', 'hosted-direct: %s', line)
                 if (/fail|error|closed/iu.test(line)) {
@@ -3042,6 +3134,19 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     }
     watcherCheckNow = () => watcher.checkNow()
     telemetryClient.start()
+    // KMN-39: keep the official-OAuth VAPID auto-fill converged with the
+    // gateway without adding a top-level effect (role-wiring pins the count).
+    // The 5s poll notices an OAuth session saved after pairing and retries a
+    // hot IPC that raced gateway startup; the spawn hook re-applies after a
+    // gateway restart. Nothing here touches a watched config field.
+    const syncVapid = servesRole(effective.values.role) ? syncServingVapidSubject : undefined
+    const vapidTimer = syncVapid === undefined
+      ? undefined
+      : setInterval(() => { void syncVapid() }, 5_000)
+    if (vapidTimer !== undefined && typeof (vapidTimer as { unref?: () => void }).unref === 'function') {
+      (vapidTimer as { unref: () => void }).unref()
+    }
+    if (syncVapid !== undefined) void syncVapid()
     // CLI-1: hot-swap THIS row generation's delegate into the module-level
     // IPC server (acquire is synchronous — apply() runs inside cordis; the
     // first bind completes in the background and the CLI client retries
@@ -3076,6 +3181,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     return () => {
       telemetryClient.stop()
       watcherCheckNow = undefined
+      if (vapidTimer !== undefined) clearInterval(vapidTimer)
+      if (syncServingVapidSubject === syncVapid) syncServingVapidSubject = undefined
       // Release THIS row's hold (a concurrent reload's new acquire keeps
       // the socket alive — that is the coordinator's grace window). The
       // managed ingress children die with the row here too: on compositions

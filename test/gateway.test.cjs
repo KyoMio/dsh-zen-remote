@@ -1926,3 +1926,278 @@ test('pwa/inject.js classifies push failures and enables the foreground reminder
   pwa.remindForeground('ignored')
   assert.equal(doc.title, 'DSH', 'no title cue when push is healthy')
 })
+
+test('KMN-39: /lan-gate/vapid-subject hot IPC enforces precedence, validation, and local-only walls', async () => {
+  const target = await startMockTarget(0)
+  const gw = startGateway(0, target.address().port, {})
+  const port = await gw.ready
+  try {
+    const statusOf = async () => JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+    let status = await statusOf()
+    assert.equal(status.vapidSubject, 'mailto:admin@localhost')
+    assert.equal(status.vapidSubjectStatus, 'missing')
+
+    const withOrigin = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      headers: { origin: `http://127.0.0.1:${port}` },
+      body: { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(withOrigin.status, 403)
+    const plain = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      headers: { 'content-type': 'text/plain' },
+      body: JSON.stringify({ vapidSubject: 'mailto:oauth@example.test' }),
+    })
+    assert.equal(plain.status, 415)
+    const via = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      headers: { 'x-zen-remote-via': 'gateway' },
+      body: { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(via.status, 403)
+    const remote = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      headers: REMOTE_HEADERS,
+      body: { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(remote.status, 403)
+    const get = await request(port, { method: 'GET', path: '/lan-gate/vapid-subject' })
+    assert.equal(get.status, 405)
+    assert.equal((await statusOf()).vapidSubjectStatus, 'missing', 'rejected calls never mutate the subject')
+
+    const invalid = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:admin@localhost', source: 'oauth-auto' },
+    })
+    assert.equal(invalid.status, 200)
+    assert.equal(JSON.parse(invalid.body).changed, false)
+    assert.equal((await statusOf()).vapidSubjectStatus, 'missing')
+
+    const oauth = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(oauth.status, 200)
+    assert.equal(JSON.parse(oauth.body).vapidSubjectStatus, 'oauth-auto')
+    status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'oauth-auto')
+    assert.equal(status.vapidSubject, 'mailto:oauth@example.test')
+
+    const hostedReload = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/hosted/reload-cert',
+      body: {
+        mode: 'gateway-tls',
+        routeId: 'route-1',
+        fqdn: 'push.example.test',
+        vapidSubject: 'mailto:hosted@example.test',
+      },
+    })
+    assert.equal(hostedReload.status, 200)
+    status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'oauth-auto', 'OAuth auto-fill outranks the hosted fallback')
+    assert.equal(status.vapidSubject, 'mailto:oauth@example.test')
+
+    const cleared = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { clearOAuth: true },
+    })
+    assert.equal(cleared.status, 200)
+    status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'hosted-fallback')
+    assert.equal(status.vapidSubject, 'mailto:hosted@example.test')
+  } finally {
+    await stopAll(null, gw.child)
+  }
+
+  const configuredGw = startGateway(0, target.address().port, { LAN_GATE_VAPID_SUBJECT: 'mailto:owner@example.test' })
+  const configuredPort = await configuredGw.ready
+  try {
+    const status = JSON.parse((await request(configuredPort, { path: '/lan-gate/status' })).body)
+    assert.equal(status.vapidSubjectStatus, 'configured')
+    assert.equal(status.vapidSubject, 'mailto:owner@example.test')
+    const overwrite = await request(configuredPort, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(overwrite.status, 200)
+    assert.equal(JSON.parse(overwrite.body).changed, false)
+    const after = JSON.parse((await request(configuredPort, { path: '/lan-gate/status' })).body)
+    assert.equal(after.vapidSubjectStatus, 'configured')
+    assert.equal(after.vapidSubject, 'mailto:owner@example.test')
+  } finally {
+    await stopAll(null, configuredGw.child)
+    await stopAll(target, null)
+  }
+})
+
+test('KMN-41: hosted reload-cert validates iceServers and pwaBoot exposes them with vapidSubjectStatus', async () => {
+  const target = await startMockTarget(0)
+  const gw = startGateway(0, target.address().port, { LAN_GATE_HOSTED_ENABLED: '1' })
+  const port = await gw.ready
+  try {
+    const bootOf = async () => {
+      const page = await request(port, { path: '/', headers: { accept: 'text/html' } })
+      assert.equal(page.status, 200)
+      const match = /window\.__DSH_PWA__=(\{[\s\S]*?\});window\.__DSH_PWA__\.vapidSubjectStatus="([a-z-]+)";/.exec(page.body)
+      assert.ok(match, 'pwaBoot shape present')
+      return { boot: vm.runInNewContext(`(${match[1]})`, {}), status: match[2] }
+    }
+    let boot = await bootOf()
+    assert.equal(boot.status, 'missing')
+    assert.equal(boot.boot.hosted?.iceServers, undefined)
+
+    const reload = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/hosted/reload-cert',
+      body: {
+        mode: 'gateway-tls',
+        routeId: 'ice-route',
+        fqdn: 'ice.example.test',
+        statusUrl: 'https://ice.example.test/status',
+        stunServers: ['stun:edge.example.test:19393'],
+        iceServers: [
+          { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u1', credential: 'p1' },
+          { urls: ['stun:edge.example.test:19393', 'turn:relay.example.test:3478?transport=udp'], username: 'u2', credential: 'p2' },
+          { urls: 'http://evil.example.test:3478', username: 'bad', credential: 'bad' },
+          { urls: 'turn:relay.example.test:3478', username: 'missing-credential' },
+          { urls: 'stun:stun.example.test:3478' },
+        ],
+      },
+    })
+    assert.equal(reload.status, 200)
+    boot = await bootOf()
+    assert.deepEqual(boot.boot.hosted.iceServers, [
+      { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u1', credential: 'p1' },
+      { urls: ['stun:edge.example.test:19393', 'turn:relay.example.test:3478?transport=udp'], username: 'u2', credential: 'p2' },
+      { urls: 'stun:stun.example.test:3478' },
+    ])
+    assert.deepEqual(boot.boot.hosted.stunServers, ['stun:edge.example.test:19393'])
+
+    const clearedIce = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/hosted/reload-cert',
+      body: {
+        mode: 'gateway-tls',
+        routeId: 'ice-route',
+        fqdn: 'ice.example.test',
+        stunServers: ['stun:edge.example.test:19393'],
+        iceServers: [],
+      },
+    })
+    assert.equal(clearedIce.status, 200)
+    boot = await bootOf()
+    assert.equal('iceServers' in boot.boot.hosted, false)
+    assert.deepEqual(boot.boot.hosted.stunServers, ['stun:edge.example.test:19393'])
+
+    const reset = await request(port, { method: 'POST', path: '/lan-gate/hosted/reload-cert', body: { clear: true } })
+    assert.equal(reset.status, 200)
+    boot = await bootOf()
+    assert.equal('iceServers' in (boot.boot.hosted ?? {}), false)
+    assert.equal('stunServers' in (boot.boot.hosted ?? {}), false)
+  } finally {
+    await stopAll(target, gw.child)
+  }
+})
+
+test('KMN-39: pwa/inject.js shows a missing-vapidSubject hint pointing at Zen Remote Push Settings', () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const makeNode = (tag) => ({
+    tagName: String(tag || '').toUpperCase(),
+    children: [],
+    parentNode: null,
+    style: {},
+    innerHTML: '',
+    textContent: '',
+    id: '',
+    attributes: {},
+    listeners: {},
+    setAttribute(k, v) { this.attributes[k] = String(v) },
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) },
+    appendChild(child) { child.parentNode = this; this.children.push(child); return child },
+    remove() {
+      if (this.parentNode) {
+        const idx = this.parentNode.children.indexOf(this)
+        if (idx >= 0) this.parentNode.children.splice(idx, 1)
+        this.parentNode = null
+      }
+    },
+    querySelector() { return null },
+  })
+  const body = makeNode('body')
+  const head = makeNode('head')
+  const doc = {
+    title: 'DSH',
+    visibilityState: 'visible',
+    readyState: 'loading',
+    documentElement: { getAttribute: () => null },
+    head,
+    body,
+    activeElement: body,
+    createElement: (tag) => makeNode(tag),
+    addEventListener: () => {},
+    getElementById: (id) => body.children.find((c) => c.id === id) || null,
+    querySelector: () => null,
+  }
+  const win = {
+    location: { origin: 'https://d.example', pathname: '/', search: '', href: 'https://d.example/' },
+    matchMedia: () => ({ matches: false }),
+    fetch: async () => new Response('{}', { status: 200 }),
+    Response,
+    URL,
+    PushManager: function PushManager() {},
+    Notification: { permission: 'denied' },
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    sessionStorage: { getItem: () => null, setItem: () => {} },
+    navigator: {
+      language: 'zh-CN',
+      userAgent: 'Mozilla/5.0 (Linux; Android 14)',
+      onLine: true,
+      serviceWorker: {
+        addEventListener: () => {},
+        register: async () => ({}),
+        ready: Promise.resolve({}),
+      },
+    },
+    document: doc,
+    addEventListener: () => {},
+    dispatchEvent: () => true,
+    __DSH_PWA__: { lang: 'zh', vapidSubjectStatus: 'missing' },
+  }
+  const sandbox = {
+    window: win,
+    location: win.location,
+    document: doc,
+    navigator: win.navigator,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+    CustomEvent: globalThis.CustomEvent,
+    Response,
+    URL,
+    Date,
+    Math,
+    Object,
+    JSON,
+    Promise,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    console,
+  }
+  vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+  win.__DSH_PWA__.askPush(true)
+  const card = body.children.find((c) => c.id === 'dsh-pwa-notif-hint')
+  assert.ok(card, 'opening notification status while missing shows a card')
+  assert.match(card.innerHTML, /推送联系人/)
+  assert.match(card.innerHTML, /Zen Remote/)
+  assert.match(card.innerHTML, /mailto:you@example\.com/)
+})

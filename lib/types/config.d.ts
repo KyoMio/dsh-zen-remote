@@ -130,6 +130,28 @@ export interface ZenRemoteConfig {
 }
 /** Defaults, one per field — exactly what layer 4 hands back. */
 export declare const DEFAULTS: ZenRemoteConfig;
+/** Where the effective VAPID subject comes from, in precedence order. */
+export type VapidSubjectStatus = 'configured' | 'oauth-auto' | 'hosted-fallback' | 'missing';
+/**
+ * RFC 8292 contact check shared with the gateway child
+ * (`lib/lan-gate-server.cjs`): a `mailto:` or `https://` subject with a
+ * routable host, rejecting empty strings, whitespace/control characters and
+ * the placeholder / non-routable shapes Apple rejects with 403 BadJwtToken.
+ */
+export declare function isRoutableVapidSubject(value: unknown): boolean;
+/**
+ * Classify the effective VAPID subject by precedence: explicit user config
+ * (env / row / file) wins, then the official OAuth account email auto-fill,
+ * then the hosted gateway fallback, then the unconfigured placeholder.
+ */
+export declare function classifyVapidSubject(input: {
+    configured: unknown;
+    oauthAuto?: unknown;
+    hostedFallback?: unknown;
+}): {
+    status: VapidSubjectStatus;
+    vapidSubject: string;
+};
 /**
  * Peel the loader's volatile wrapper off a row value. Schemastery hands
  * `.volatile()` fields to apply() as cosmokit `{ get() }` reference objects,
@@ -141,6 +163,9 @@ export declare const DEFAULTS: ZenRemoteConfig;
  * settings at operation time use this too.
  */
 export declare function unwrapVolatile(value: unknown): unknown;
+/** Build the `mailto:` VAPID subject for an OAuth account email, or undefined
+ * when the address cannot serve as a routable RFC 8292 contact. */
+export declare function vapidSubjectFromEmail(email: unknown): string | undefined;
 export declare function hostOf(value: unknown): string | undefined;
 /**
  * The effective configuration: every field resolved through the four layers.
