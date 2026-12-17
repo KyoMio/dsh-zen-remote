@@ -2493,6 +2493,142 @@ test('sw: <svg/> self-closes so a following HTML <title> stays raw text and keep
   await opening.waitUntilDone()
 })
 
+test('sw: empty unquoted attribute before a quoted > media link terminates and moves the preload to the verified tail', { timeout: 10000 }, async () => {
+  const manifest = {
+    rev: 'g-media-empty-value',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const preloadHref = '/assets/lazy-Abc12345.js'
+  const html = manifestHtml(manifest,
+    '<link data-x= media="(width > 600px)">' +
+    '<link rel=preload as=script media="(width > 600px)" href=' + preloadHref + '>')
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      if (rootCalls === 1) return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"media-empty"' } })
+      if (req && req.headers && typeof req.headers.get === 'function' && req.headers.get('if-none-match') === 'W/"media-empty"') {
+        return new Response(null, { status: 304, headers: { ETag: 'W/"media-empty"' } })
+      }
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"media-empty"' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const reader = (await opening).body.getReader()
+  const splash = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(splash.includes('<link data-x= media="(width > 600px)">'), 'the empty-attribute tag stays in the first frame')
+  assert.ok(!splash.includes(preloadHref), 'the following preload does not leak into the splash')
+  assert.doesNotMatch(splash, /<link\b[^>]*\brel=["']?preload/i, 'no script preload link remains in the splash')
+  const tail = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(tail.includes(preloadHref), 'the preload moves into the verified tail')
+  assert.ok(tail.includes('media="(width > 600px)"'), 'the preload keeps its media attribute in the tail')
+  assert.ok(tail.includes('index-HashOne1.js'), 'entry script remains in the tail')
+  await opening.waitUntilDone()
+})
+
+test('sw: NBSP in an unquoted SVG attribute keeps SVG <title> modulepreload out of the splash and follows URL changes', { timeout: 10000 }, async () => {
+  const manifest = {
+    rev: 'g-svg-nbsp',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let preloadHref = '/assets/a.js'
+  let etag = 'W/"svg-nbsp-v1"'
+  const htmlFor = (href) => manifestHtml(manifest,
+    '<svg data-x=foo\u00a0/><title><link rel="modulepreload" href="' + href + '"></title></svg>')
+  const seenIfNoneMatch = []
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      const inm = req && req.headers && typeof req.headers.get === 'function' ? req.headers.get('if-none-match') : null
+      if (inm) seenIfNoneMatch.push(inm)
+      if (inm === etag) return new Response(null, { status: 304, headers: { ETag: etag } })
+      return new Response(htmlFor(preloadHref), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: etag } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const firstOpening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const reader1 = (await firstOpening).body.getReader()
+  const splash = new TextDecoder().decode((await reader1.read()).value)
+  const tail = new TextDecoder().decode((await reader1.read()).value)
+  await firstOpening.waitUntilDone()
+  assert.ok(splash.includes('<svg data-x=foo\u00a0/><title>'), 'the open SVG root stays in the splash')
+  assert.ok(!splash.includes('/assets/a.js'), 'modulepreload inside SVG <title> does not leak into the splash')
+  assert.ok(tail.includes('/assets/a.js'), 'modulepreload inside SVG <title> moves into the verified tail')
+  assert.doesNotMatch(tail, /__dsh_pwa_retry=1/, 'the launch streams instead of retrying')
+
+  preloadHref = '/assets/b.js'
+  etag = 'W/"svg-nbsp-v2"'
+  const secondOpening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const reader2 = (await secondOpening).body.getReader()
+  const changedSplash = new TextDecoder().decode((await reader2.read()).value)
+  const changedTail = new TextDecoder().decode((await reader2.read()).value)
+  await secondOpening.waitUntilDone()
+  assert.strictEqual(seenIfNoneMatch[seenIfNoneMatch.length - 1], 'W/"svg-nbsp-v1"', 'the version check sends the cached shell ETag')
+  assert.ok(!changedSplash.includes('/assets/a.js'), 'the stale preload never returns to the splash')
+  assert.ok(changedTail.includes('/assets/b.js'), 'the changed modulepreload URL is delivered after revalidation')
+  assert.ok(!changedTail.includes('/assets/a.js'), 'the stale modulepreload URL is replaced in the tail')
+})
+
+test('sw: HTML5 self-closing attribute boundaries decide whether SVG <title> preloads enter the verified tail', { timeout: 10000 }, async () => {
+  const cases = [
+    { tag: '<svg / id="a"/>', selfClosing: true },
+    { tag: '<svg data-x="1" / >', selfClosing: false },
+    { tag: '<svg data-x=foo/>', selfClosing: false },
+    { tag: '<svg data-x=foo />', selfClosing: true }
+  ]
+  for (let idx = 0; idx < cases.length; idx++) {
+    const c = cases[idx]
+    const manifest = {
+      rev: 'g-selfclose-' + idx,
+      entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+      batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+    }
+    const innerHref = '/assets/inner-Abc12345.js'
+    const realHref = '/assets/lazy-1234abcd.js'
+    const title = '<title>Icon<link rel=preload as=script media="(width > 600px)" href=' + innerHref + '>' +
+      (c.selfClosing ? '</title>' : '</title></svg>')
+    const html = manifestHtml(manifest,
+      c.tag + title +
+      '<link rel=preload as=script media="(width > 600px)" href=' + realHref + '>')
+    const etag = 'W/"selfclose-' + idx + '"'
+    let rootCalls = 0
+    const sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') {
+        rootCalls += 1
+        if (rootCalls === 1) return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: etag } })
+        if (req && req.headers && typeof req.headers.get === 'function' && req.headers.get('if-none-match') === etag) {
+          return new Response(null, { status: 304, headers: { ETag: etag } })
+        }
+        return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: etag } })
+      }
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    })
+    await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+    const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+    const reader = (await opening).body.getReader()
+    const splash = new TextDecoder().decode((await reader.read()).value)
+    const tail = new TextDecoder().decode((await reader.read()).value)
+    await opening.waitUntilDone()
+    if (c.selfClosing) {
+      assert.ok(splash.includes(innerHref), c.tag + ' leaves HTML <title> link text in the splash')
+      assert.ok(!tail.includes(innerHref), c.tag + ' never moves HTML <title> text into the tail')
+      assert.ok(!splash.includes(realHref), c.tag + ' keeps the following preload out of the splash')
+      assert.ok(tail.includes(realHref), c.tag + ' moves the following preload into the tail')
+    } else {
+      assert.ok(splash.includes(c.tag), c.tag + ' stays in the splash')
+      assert.ok(!splash.includes(innerHref), c.tag + ' strips the SVG <title> preload from the splash')
+      assert.ok(tail.includes(innerHref), c.tag + ' moves the SVG <title> preload into the tail')
+    }
+  }
+})
+
 test('sw: a commented-out script in the shell never forces cached launches back to retry', async () => {
   const manifest = {
     rev: 'g-comment-script',

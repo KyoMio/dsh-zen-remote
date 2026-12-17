@@ -3433,6 +3433,112 @@ test('gateway: <svg/> self-closes so a following HTML <title> stays raw text and
   assert.notStrictEqual(second.headers.etag, first.headers.etag)
 })
 
+test('gateway: empty unquoted attribute before a quoted > media link terminates and signs the preload', { timeout: 10000 }, async () => {
+  const graph = {
+    rev: 'm01-media-empty-value',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let preload = '/assets/lazy-Abc12345.js'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<link data-x= media="(width > 600px)">' +
+      '<link rel=preload as=script media="(width > 600px)" href=' + preload + '>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-media-empty-value-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const first = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(first.status, 200)
+  assert.ok(first.body.includes(preload), 'the preload after the empty attribute tag is preserved')
+  assert.match(first.headers.etag, /^W\/"/, 'empty attribute before quoted > media keeps a launch ETag')
+  preload = '/assets/lazy-Zyx98765.js'
+  const second = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(second.status, 200, 'changing the preload after <link data-x= media="..."> invalidates the ETag')
+  assert.notStrictEqual(second.headers.etag, first.headers.etag)
+  const unchanged = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': second.headers.etag } })
+  assert.strictEqual(unchanged.status, 304, 'unchanged shell answers 304 promptly')
+})
+
+test('gateway: NBSP in an unquoted SVG attribute keeps SVG <title> modulepreload in the launch ETag', async () => {
+  const graph = {
+    rev: 'm01-svg-nbsp',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let preload = '/assets/a.js'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<svg data-x=foo\u00a0/><title><link rel="modulepreload" href="' + preload + '"></title></svg>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-svg-nbsp-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const first = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(first.status, 200)
+  assert.ok(first.body.includes('href="' + preload + '"'), 'modulepreload inside SVG <title> stays in the response')
+  assert.match(first.headers.etag, /^W\/"/, 'NBSP SVG shell keeps a launch ETag')
+  preload = '/assets/b.js'
+  const second = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(second.status, 200, 'changing the SVG <title> modulepreload after a NBSP value invalidates the ETag')
+  assert.notStrictEqual(second.headers.etag, first.headers.etag)
+  const unchanged = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': second.headers.etag } })
+  assert.strictEqual(unchanged.status, 304, 'unchanged NBSP SVG shell answers 304')
+})
+
+test('gateway: HTML5 self-closing attribute boundaries decide whether an SVG <title> preload signs the launch ETag', async () => {
+  const cases = [
+    { name: '<svg / id="a"/>', tag: '<svg / id="a"/>', selfClosing: true },
+    { name: '<svg data-x="1" / >', tag: '<svg data-x="1" / >', selfClosing: false },
+    { name: '<svg data-x=foo/>', tag: '<svg data-x=foo/>', selfClosing: false },
+    { name: '<svg data-x=foo />', tag: '<svg data-x=foo />', selfClosing: true }
+  ]
+  const paired = await pairDevice(SHARED_PORT, 'm01-self-closing-boundaries-phone')
+  const baseHeaders = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  for (let idx = 0; idx < cases.length; idx++) {
+    const c = cases[idx]
+    const graph = {
+      rev: 'm01-selfclose-' + idx,
+      entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+      batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+    }
+    let inner = '/assets/inner-Abc12345.js'
+    let real = '/assets/lazy-1234abcd.js'
+    sharedHandler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      const title = '<title>Icon<link rel=preload as=script media="(width > 600px)" href=' + inner + '>' +
+        (c.selfClosing ? '</title>' : '</title></svg>')
+      res.end('<!doctype html><html><head><base href="/">' +
+        '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+        c.tag + title +
+        '<link rel=preload as=script media="(width > 600px)" href=' + real + '>' +
+        '<script type=module src=/assets/index-HashOne1.js></script>' +
+        '</head><body><div id="root"></div></body></html>')
+    }
+    const first = await request(SHARED_PORT, { path: '/', headers: baseHeaders })
+    assert.strictEqual(first.status, 200, c.name)
+    assert.match(first.headers.etag, /^W\//, c.name + ' gets a launch ETag')
+    inner = '/assets/inner-Zyx98765.js'
+    const changed = await request(SHARED_PORT, { path: '/', headers: { ...baseHeaders, 'if-none-match': first.headers.etag } })
+    if (c.selfClosing) {
+      assert.strictEqual(changed.status, 304, c.name + ' closes <svg> so link text inside HTML <title> never signs the ETag')
+    } else {
+      assert.strictEqual(changed.status, 200, c.name + ' keeps <svg> open so the SVG <title> preload signs the ETag')
+      assert.notStrictEqual(changed.headers.etag, first.headers.etag, c.name + ' changes the ETag when the SVG <title> preload changes')
+    }
+    real = '/assets/lazy-Zyx98765.js'
+    const realChanged = await request(SHARED_PORT, { path: '/', headers: { ...baseHeaders, 'if-none-match': changed.headers.etag } })
+    assert.strictEqual(realChanged.status, 200, c.name + ' still signs the following preload')
+    assert.notStrictEqual(realChanged.headers.etag, changed.headers.etag, c.name + ' changes the ETag when the following preload changes')
+  }
+})
+
 test('gateway: duplicate </body> smuggling an event handler is denied ETag and 304', async () => {
   const graph = {
     rev: 'm02-dup-body',

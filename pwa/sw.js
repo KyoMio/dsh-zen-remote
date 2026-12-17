@@ -205,26 +205,38 @@ function skipHtmlComment(text, from) {
 }
 const RAW_TEXT_TAGS = new Set(['script', 'style', 'title', 'textarea'])
 const FOREIGN_ROOT_TAGS = new Set(['svg', 'math'])
+function isHtmlSpace(ch) {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f'
+}
 function isSelfClosingTag(attrs) {
   const s = String(attrs || '')
   let i = 0
   while (i < s.length) {
+    const start = i
     const ch = s.charAt(i)
-    if (/\s/.test(ch)) { i += 1; continue }
-    if (ch === '/') return i === s.length - 1
-    if (ch === '=') { i += 1; continue }
-    while (i < s.length && !/[\s/=>]/.test(s.charAt(i))) i += 1
-    while (i < s.length && /\s/.test(s.charAt(i))) i += 1
-    if (s.charAt(i) !== '=') continue
-    i += 1
-    while (i < s.length && /\s/.test(s.charAt(i))) i += 1
-    const quote = s.charAt(i)
-    if (quote === '"' || quote === "'") {
-      const closeQuote = s.indexOf(quote, i + 1)
-      i = closeQuote < 0 ? s.length : closeQuote + 1
+    if (isHtmlSpace(ch)) {
+      i += 1
+    } else if (ch === '/') {
+      if (i === s.length - 1) return true
+      i += 1
+    } else if (ch === '=') {
+      i += 1
     } else {
-      while (i < s.length && !/\s/.test(s.charAt(i))) i += 1
+      while (i < s.length && !isHtmlSpace(s.charAt(i)) && s.charAt(i) !== '/' && s.charAt(i) !== '=') i += 1
+      while (i < s.length && isHtmlSpace(s.charAt(i))) i += 1
+      if (s.charAt(i) === '=') {
+        i += 1
+        while (i < s.length && isHtmlSpace(s.charAt(i))) i += 1
+        const quote = s.charAt(i)
+        if (quote === '"' || quote === "'") {
+          const closeQuote = s.indexOf(quote, i + 1)
+          i = closeQuote < 0 ? s.length : closeQuote + 1
+        } else {
+          while (i < s.length && !isHtmlSpace(s.charAt(i))) i += 1
+        }
+      }
     }
+    if (i <= start) i = start + 1
   }
   return false
 }
@@ -239,7 +251,7 @@ function eachHtmlTag(html, fn, includeClosing) {
     if (text.slice(lt, lt + 4) === '<!--') { i = skipHtmlComment(text, lt); continue }
     if (text.charAt(lt + 1) === '/') {
       let closeNameEnd = lt + 2
-      while (closeNameEnd < len && !/[\s/>]/.test(text.charAt(closeNameEnd))) closeNameEnd += 1
+      while (closeNameEnd < len && !/[\t\n\f\r />]/.test(text.charAt(closeNameEnd))) closeNameEnd += 1
       const closeName = text.slice(lt + 2, closeNameEnd).toLowerCase()
       const closeEnd = findHtmlTagEnd(text, closeNameEnd)
       if (closeEnd < 0) { i = lt + 2; continue }
@@ -253,20 +265,20 @@ function eachHtmlTag(html, fn, includeClosing) {
     }
     if (!/[A-Za-z]/.test(text.charAt(lt + 1))) { i = lt + 1; continue }
     let nameEnd = lt + 1
-    while (nameEnd < len && !/[\s/><]/.test(text.charAt(nameEnd))) nameEnd += 1
+    while (nameEnd < len && !/[\t\n\f\r /><]/.test(text.charAt(nameEnd))) nameEnd += 1
     const tagName = text.slice(lt + 1, nameEnd).toLowerCase()
     const openEnd = findHtmlTagEnd(text, nameEnd)
     if (openEnd < 0) break
     const attrs = text.slice(nameEnd, openEnd)
     const tag = { name: tagName, attrs, start: lt, end: openEnd + 1, closeStart: -1, closeEnd: -1 }
     const htmlRawText = RAW_TEXT_TAGS.has(tagName) &&
-      (nameEnd === len || /[\s/>]/.test(text.charAt(nameEnd)))
+      (nameEnd === len || /[\t\n\f\r />]/.test(text.charAt(nameEnd)))
     let selfClosing = isSelfClosingTag(attrs)
     if (foreignDepth === 0 && htmlRawText) selfClosing = false
     const isRawText = !selfClosing && htmlRawText &&
       !(foreignDepth > 0 && tagName === 'title')
     if (isRawText) {
-      const closeRe = new RegExp('</' + tagName + '\\s*>', 'gi')
+      const closeRe = new RegExp('</' + tagName + '[\\t\\n\\f\\r ]*>', 'gi')
       closeRe.lastIndex = openEnd + 1
       const close = closeRe.exec(text)
       if (close) {
