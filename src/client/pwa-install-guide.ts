@@ -31,15 +31,19 @@ export interface PwaContextDocument {
   querySelector?: (selector: string) => unknown
 }
 
-export interface PwaInstallVisibilityInput {
+export interface PwaInstallEligibilityInput {
   phone: boolean
   desktopShell: boolean
   lanDevice?: string | undefined
   standalone: boolean
   pwaContext: boolean
   view: 'home' | 'session'
+}
+
+export interface PwaInstallVisibilityInput extends PwaInstallEligibilityInput {
   snoozedUntil: number | null
   now: number
+  manualOpen?: boolean
 }
 
 /** Detect whether the page is already running in an installed PWA / standalone window. */
@@ -100,14 +104,21 @@ export function shouldOfferCopyLink(platform: PwaInstallPlatform): boolean {
     || platform === 'other-mobile'
 }
 
-/** Decide whether the first-screen mobile PWA install prompt should render. */
-export function shouldShowPwaInstallGuide(input: PwaInstallVisibilityInput): boolean {
+/** Common gate for both the first-screen prompt and the manual re-open entry. */
+export function isPwaInstallGuideEligible(input: PwaInstallEligibilityInput): boolean {
   if (!input.phone) return false
   if (input.desktopShell) return false
   if (input.lanDevice === 'desktop') return false
   if (!input.pwaContext) return false
   if (input.standalone) return false
   if (input.view !== 'home') return false
+  return true
+}
+
+/** Decide whether the mobile PWA install guide should render. Manual re-open bypasses snooze only. */
+export function shouldShowPwaInstallGuide(input: PwaInstallVisibilityInput): boolean {
+  if (!isPwaInstallGuideEligible(input)) return false
+  if (input.manualOpen === true) return true
   if (input.snoozedUntil !== null && input.now < input.snoozedUntil) return false
   return true
 }

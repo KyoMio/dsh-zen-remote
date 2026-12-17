@@ -8,6 +8,7 @@ import {
   PWA_INSTALL_SNOOZE_MS,
   detectPwaInstallPlatform,
   isInAppWebViewUserAgent,
+  isPwaInstallGuideEligible,
   isPwaGatewayContext,
   isStandaloneDisplayMode,
   readPwaInstallSnooze,
@@ -41,6 +42,46 @@ test('shouldShowPwaInstallGuide: strictly gated to phone non-standalone gateway 
   assert.equal(shouldShowPwaInstallGuide({ ...base, view: 'session' }), false)
   assert.equal(shouldShowPwaInstallGuide({ ...base, snoozedUntil: 1_000_001 }), false)
   assert.equal(shouldShowPwaInstallGuide({ ...base, snoozedUntil: 1_000_000 }), true)
+})
+
+test('manual re-open bypasses snooze only; install success / standalone immediately closes the guide', () => {
+  const base = {
+    phone: true,
+    desktopShell: false,
+    lanDevice: 'phone',
+    standalone: false,
+    pwaContext: true,
+    view: 'home',
+    snoozedUntil: 2_000_000,
+    now: 1_000_000,
+  }
+  assert.equal(isPwaInstallGuideEligible(base), true)
+  assert.equal(shouldShowPwaInstallGuide(base), false, 'snoozed auto prompt stays hidden')
+  assert.equal(shouldShowPwaInstallGuide({ ...base, manualOpen: true }), true, 'manual open bypasses snooze')
+  assert.equal(
+    shouldShowPwaInstallGuide({ ...base, manualOpen: true, standalone: true }),
+    false,
+    'manual open must never bypass the non-standalone precondition',
+  )
+  for (const ineligible of [
+    { phone: false },
+    { desktopShell: true },
+    { lanDevice: 'desktop' },
+    { pwaContext: false },
+    { view: 'session' },
+  ]) {
+    assert.equal(
+      shouldShowPwaInstallGuide({ ...base, ...ineligible, manualOpen: true }),
+      false,
+      `manual open must not bypass ${JSON.stringify(ineligible)}`,
+    )
+  }
+  // Manual open -> install accepted / standalone: guide closes and stays closed.
+  const opened = { ...base, manualOpen: true }
+  assert.equal(shouldShowPwaInstallGuide(opened), true)
+  const afterInstall = { ...opened, standalone: true, manualOpen: false }
+  assert.equal(shouldShowPwaInstallGuide(afterInstall), false)
+  assert.equal(shouldShowPwaInstallGuide({ ...afterInstall, snoozedUntil: null }), false)
 })
 
 test('detectPwaInstallPlatform: seven mobile buckets, in-app WebView wins over deferred prompt', () => {

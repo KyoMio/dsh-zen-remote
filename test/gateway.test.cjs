@@ -2,8 +2,11 @@
 'use strict'
 const { test, before, after, beforeEach } = require('node:test')
 const assert = require('node:assert')
+const { execFileSync } = require('node:child_process')
 const net = require('node:net')
 const http = require('node:http')
+const http2 = require('node:http2')
+const tls = require('node:tls')
 const zlib = require('node:zlib')
 const vm = require('node:vm')
 const crypto = require('node:crypto')
@@ -1727,10 +1730,24 @@ test('in-app WebView pre-intercept leaves one-time hosted ticket/grant and hando
     })
     assert.equal(r.status, 200, `WebView ${ua} gets the escape page`)
     assert.match(String(r.headers['cache-control'] || ''), /no-store/)
+    assert.match(String(r.headers['content-security-policy'] || ''), /default-src 'none'/)
+    assert.match(String(r.headers['content-security-policy'] || ''), /script-src 'unsafe-inline'/)
+    assert.equal(r.headers['referrer-policy'], 'no-referrer')
     assert.match(r.body, new RegExp(expected))
     assert.match(r.body, /复制链接|Copy link/)
     assert.equal(r.headers['set-cookie'], undefined, 'WebView escape page must not issue a device cookie')
   }
+  const mixedAccept = await request(port, {
+    path: `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket)}`,
+    headers: { ...REMOTE_HEADERS, 'user-agent': wechatUa, accept: 'text/html,application/json' },
+  })
+  assert.equal(mixedAccept.status, 200, 'mixed Accept text/html,application/json still gets the escape page')
+  assert.match(mixedAccept.body, /请改用系统浏览器打开/)
+  const navigateJsonFirst = await request(port, {
+    path: `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket)}`,
+    headers: { ...REMOTE_HEADERS, 'user-agent': wechatUa, accept: 'application/json,text/html', 'sec-fetch-mode': 'navigate' },
+  })
+  assert.equal(navigateJsonFirst.status, 200, 'sec-fetch-mode: navigate overrides a JSON-first mixed Accept')
   const safariTicket = await request(port, {
     path: `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket)}`,
     headers: { ...REMOTE_HEADERS, 'user-agent': safariUa, accept: 'text/html' },
@@ -1748,6 +1765,22 @@ test('in-app WebView pre-intercept leaves one-time hosted ticket/grant and hando
   })
   assert.equal(apiRes.status, 200, 'explicit JSON API calls bypass the HTML pre-intercept')
   assert.equal(JSON.parse(apiRes.body).ok, true)
+
+  const ticketHead = JSON.parse((await request(port, {
+    method: 'POST', path: '/lan-gate/hosted/preapproved-ticket', body: { name: 'HEAD phone' },
+  })).body).ticket
+  const headRedeem = await request(port, {
+    method: 'HEAD',
+    path: `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticketHead)}`,
+    headers: { ...REMOTE_HEADERS, 'user-agent': safariUa, accept: 'text/html' },
+  })
+  assert.equal(headRedeem.status, 405, 'HEAD cannot redeem a one-time hosted ticket')
+  assert.equal(headRedeem.headers['set-cookie'], undefined)
+  const safariAfterHead = await request(port, {
+    path: `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticketHead)}`,
+    headers: { ...REMOTE_HEADERS, 'user-agent': safariUa, accept: 'text/html' },
+  })
+  assert.equal(safariAfterHead.status, 303, 'the ticket survives a HEAD request')
 
   for (const ua of [wechatUa, qqUa, feishuUa]) {
     const r = await request(port, {
@@ -1784,6 +1817,13 @@ test('in-app WebView pre-intercept leaves one-time hosted ticket/grant and hando
     assert.match(r.body, /复制链接|Copy link/)
     assert.equal(r.headers['set-cookie'], undefined, 'WebView handoff escape must not consume the token')
   }
+  const headHandoff = await request(port, {
+    method: 'HEAD',
+    path: `/lan-gate/pwa-handoff?t=${encodeURIComponent(handoff)}`,
+    headers: { ...REMOTE_HEADERS, 'user-agent': safariUa, accept: 'text/html' },
+  })
+  assert.equal(headHandoff.status, 405, 'HEAD cannot redeem the install handoff token')
+  assert.equal(headHandoff.headers['set-cookie'], undefined)
   const safariHandoff = await request(port, {
     path: `/lan-gate/pwa-handoff?t=${encodeURIComponent(handoff)}`,
     headers: { ...REMOTE_HEADERS, 'user-agent': safariUa, accept: 'text/html' },
@@ -1792,17 +1832,172 @@ test('in-app WebView pre-intercept leaves one-time hosted ticket/grant and hando
   assert.equal(safariHandoff.headers.location, '/')
   assert.match(String(safariHandoff.headers['set-cookie']?.[0] || ''), /^lg_device=/)
 
-  const pairLandingWebView = await request(port, {
-    path: '/?code=ABCD2345',
-    headers: { ...REMOTE_HEADERS, 'user-agent': wechatUa, accept: 'text/html', 'accept-language': 'zh-CN,zh;q=0.9' },
+  for (const landingPath of ['/?code=ABCD2345', '/', '/pair', '/?handoff=ignored']) {
+    const pairLandingWebView = await request(port, {
+      path: landingPath,
+      headers: { ...REMOTE_HEADERS, 'user-agent': wechatUa, accept: 'text/html', 'accept-language': 'zh-CN,zh;q=0.9' },
+    })
+    assert.equal(pairLandingWebView.status, 200, `pairing landing ${landingPath} in WebView gets the escape page`)
+    assert.match(pairLandingWebView.body, /请改用系统浏览器打开/)
+  }
+  const mixedLandingWebView = await request(port, {
+    path: '/',
+    headers: { ...REMOTE_HEADERS, 'user-agent': wechatUa, accept: 'text/html,application/json' },
   })
-  assert.equal(pairLandingWebView.status, 200, 'pairing link landing in WebView gets the escape page')
-  assert.match(pairLandingWebView.body, /请改用系统浏览器打开/)
+  assert.equal(mixedLandingWebView.status, 200, 'mixed Accept cannot bypass the WebView landing intercept')
+  assert.match(mixedLandingWebView.body, /请改用系统浏览器打开/)
   const pairLandingSafari = await request(port, {
     path: '/?code=ABCD2345',
     headers: { ...REMOTE_HEADERS, 'user-agent': safariUa, accept: 'text/html' },
   })
   assert.equal(pairLandingSafari.status, 401, 'system browser still gets the normal pairing page')
+
+  // M18: POST /lan-gate/pair/claim inside an in-app WebView is refused without consuming the code.
+  const gen = await request(port, { method: 'POST', path: '/lan-gate/pair' })
+  const pairCode = JSON.parse(gen.body).code
+  assert.ok(pairCode)
+  const blockedClaim = await request(port, {
+    method: 'POST', path: '/lan-gate/pair/claim',
+    headers: { ...REMOTE_HEADERS, 'user-agent': wechatUa },
+    body: { code: pairCode, name: 'WebView' },
+  })
+  assert.equal(blockedClaim.status, 403)
+  assert.equal(JSON.parse(blockedClaim.body).reason, 'webview-blocked')
+  assert.equal(blockedClaim.headers['set-cookie'], undefined)
+  const safariClaim = await request(port, {
+    method: 'POST', path: '/lan-gate/pair/claim',
+    headers: { ...REMOTE_HEADERS, 'user-agent': safariUa },
+    body: { code: pairCode, name: 'Safari' },
+  })
+  assert.equal(safariClaim.status, 200, 'the one-time pairing code survives the WebView rejection')
+  assert.equal(JSON.parse(safariClaim.body).ok, true)
+
+  // M19: untrusted forwarded host/proto are ignored; the validated Host is used.
+  let hostedPort = null
+  for (let i = 0; i < 30 && !hostedPort; i++) {
+    const status = JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+    if (status.hosted && status.hosted.port) hostedPort = status.hosted.port
+    else await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  assert.ok(hostedPort, 'hosted loopback listener is bound')
+  const untrustedTicket = JSON.parse((await request(port, {
+    method: 'POST', path: '/lan-gate/hosted/preapproved-ticket', body: { name: 'untrusted host' },
+  })).body).ticket
+  const hostedSig = crypto.createHmac('sha256', 'test-hosted-secret')
+    .update('route-kmn35|1|198.51.100.3').digest('hex')
+  const rawEscape = await new Promise((resolve, reject) => {
+    const sock = net.connect(hostedPort, '127.0.0.1', () => {
+      sock.write(
+        'ZRH1P route-kmn35 1 198.51.100.3 ' + hostedSig + '\n' +
+        'GET /lan-gate/hosted/redeem?ticket=' + encodeURIComponent(untrustedTicket) + ' HTTP/1.1\r\n' +
+        'Host: d-kmn35.example.test\r\n' +
+        'X-Forwarded-Host: attacker.example\r\n' +
+        'X-Forwarded-Proto: http\r\n' +
+        'User-Agent: ' + wechatUa + '\r\n' +
+        'Accept: text/html\r\n' +
+        'Connection: close\r\n\r\n',
+      )
+    })
+    let out = ''
+    sock.on('data', (chunk) => { out += chunk.toString('utf8') })
+    sock.on('end', () => resolve(out))
+    sock.on('error', reject)
+  })
+  assert.match(rawEscape, /^HTTP\/1\.1 200 /)
+  assert.ok(!rawEscape.includes('attacker.example'), 'untrusted X-Forwarded-Host must not reach the escape page')
+  assert.match(rawEscape, /value="https:\/\/d-kmn35\.example\.test\/lan-gate\/hosted\/redeem\?ticket=/)
+  assert.match(rawEscape, /content-security-policy:/i)
+  assert.match(rawEscape, /referrer-policy: no-referrer/i)
+})
+
+test('webview escape page over HTTP/2 uses :authority and strict security headers', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-kmn35-h2-'))
+  const keyPath = path.join(dir, 'leaf.key.pem')
+  const certPath = path.join(dir, 'leaf.cert.pem')
+  const hostedSecret = crypto.randomBytes(32).toString('hex')
+  const routeId = 'kmn35h2route'
+  const fqdn = `d-${routeId}.example.test`
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+    '-keyout', keyPath, '-out', certPath, '-days', '2', '-nodes',
+    '-subj', `/CN=${fqdn}`, '-addext', `subjectAltName=DNS:${fqdn}`,
+  ], { stdio: 'ignore' })
+  const keyPem = fs.readFileSync(keyPath, 'utf8')
+  const certPem = fs.readFileSync(certPath, 'utf8')
+  const gw = startGateway(0, sharedUpstream.address().port, {
+    LAN_GATE_HOSTED_SECRET: hostedSecret,
+    LAN_GATE_HOSTED_PORT: '0',
+  })
+  t.after(async () => {
+    await stopAll(null, gw.child)
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const port = await gw.ready
+  let hostedPort = null
+  for (let i = 0; i < 30 && !hostedPort; i++) {
+    const status = JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+    if (status.hosted && status.hosted.port) hostedPort = status.hosted.port
+    else await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  assert.ok(hostedPort, 'hosted loopback listener is bound')
+  const certRes = await request(port, {
+    method: 'POST', path: '/lan-gate/hosted/reload-cert',
+    body: { keyPem, certPem, routeId, fqdn },
+  })
+  assert.equal(certRes.status, 200)
+  const ticket = JSON.parse((await request(port, {
+    method: 'POST', path: '/lan-gate/hosted/preapproved-ticket', body: { name: 'h2 phone' },
+  })).body).ticket
+  assert.ok(ticket)
+  const sig = crypto.createHmac('sha256', hostedSecret).update(`${routeId}|1|198.51.100.3`).digest('hex')
+  const sock = net.connect(hostedPort, '127.0.0.1')
+  await new Promise((resolve) => sock.once('connect', resolve))
+  sock.write(`ZRH1 ${routeId} 1 198.51.100.3 ${sig}\n`)
+  const tlsSock = tls.connect({ socket: sock, servername: fqdn, ca: certPem, ALPNProtocols: ['h2'] })
+  await new Promise((resolve, reject) => {
+    tlsSock.once('secureConnect', resolve)
+    tlsSock.once('error', reject)
+  })
+  const client = http2.connect(`https://${fqdn}`, { createConnection: () => tlsSock })
+  try {
+    const res = await new Promise((resolve, reject) => {
+      const req = client.request({
+        ':method': 'GET',
+        ':path': `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket)}`,
+        ':authority': fqdn,
+        'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 MicroMessenger/8.0.50',
+        accept: 'text/html,application/json',
+        'x-forwarded-host': 'attacker.example',
+        'x-forwarded-proto': 'http',
+      })
+      let status = 0
+      let headers = {}
+      const chunks = []
+      req.on('response', (h) => { status = h[':status']; headers = h })
+      req.on('data', (chunk) => chunks.push(chunk))
+      req.on('end', () => resolve({ status, headers, body: Buffer.concat(chunks).toString('utf8') }))
+      req.on('error', reject)
+      req.end()
+    })
+    assert.equal(res.status, 200)
+    assert.match(res.body, new RegExp('value="https://' + fqdn.replace(/\./g, '\\.') + '/lan-gate/hosted/redeem\\?ticket='))
+    assert.ok(!res.body.includes('attacker.example'), 'untrusted X-Forwarded-Host must not reach the HTTP/2 escape page')
+    assert.match(String(res.headers['content-security-policy'] || ''), /default-src 'none'/)
+    assert.match(String(res.headers['content-security-policy'] || ''), /script-src 'unsafe-inline'/)
+    assert.equal(res.headers['referrer-policy'], 'no-referrer')
+    assert.match(String(res.headers['cache-control'] || ''), /no-store/)
+  } finally {
+    client.close()
+  }
+  const safari = await request(port, {
+    path: `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket)}`,
+    headers: {
+      ...REMOTE_HEADERS,
+      'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1',
+      accept: 'text/html',
+    },
+  })
+  assert.equal(safari.status, 303, 'the ticket survives the HTTP/2 WebView escape page')
 })
 
 test('pwa/inject.js classifies push failures and enables the foreground reminder fallback', async () => {
@@ -1835,6 +2030,7 @@ test('pwa/inject.js classifies push failures and enables the foreground reminder
   const body = makeNode('body')
   const head = makeNode('head')
   const docListeners = {}
+  const systemNotifications = []
   const doc = {
     title: 'DSH',
     visibilityState: 'visible',
@@ -1855,7 +2051,10 @@ test('pwa/inject.js classifies push failures and enables the foreground reminder
     Response,
     URL,
     PushManager: function PushManager() {},
-    Notification: { permission: 'denied' },
+    Notification: Object.assign(
+      function FakeNotification() { systemNotifications.push(Array.from(arguments)) },
+      { permission: 'denied' },
+    ),
     localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
     sessionStorage: { getItem: () => null, setItem: () => {} },
     navigator: {
@@ -1888,10 +2087,12 @@ test('pwa/inject.js classifies push failures and enables the foreground reminder
     Object,
     JSON,
     Promise,
+    fetch: (...args) => win.fetch(...args),
     setTimeout: () => 1,
     clearTimeout: () => {},
     setInterval: () => 1,
     clearInterval: () => {},
+    atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
     console,
   }
   vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
@@ -1920,7 +2121,37 @@ test('pwa/inject.js classifies push failures and enables the foreground reminder
   assert.match(doc.title, /^● /, 'foreground fallback sets a title cue')
   const reminder = body.children.find((c) => c.id === 'dsh-pwa-foreground-reminder')
   assert.ok(reminder, 'foreground fallback renders an in-app reminder')
-  assert.match(reminder.textContent, /会话 A/)
+  assert.match(reminder.textContent, /智能体已完成当前任务/)
+  assert.ok(!reminder.textContent.includes('会话 A'), 'foreground fallback never leaks the session title')
+  assert.equal(systemNotifications.length, 0, 'foreground fallback never sends a system Notification')
+
+  doc.visibilityState = 'hidden'
+  doc.title = 'DSH'
+  if (reminder.parentNode) reminder.remove()
+  pwa.remindForeground('hidden')
+  assert.equal(doc.title, 'DSH', 'hidden page gets no title cue')
+  assert.equal(body.children.some((c) => c.id === 'dsh-pwa-foreground-reminder'), false, 'hidden page gets no in-app reminder')
+  doc.visibilityState = 'visible'
+
+  win.Notification.permission = 'granted'
+  const fakeSub = { toJSON: () => ({ endpoint: 'https://push.example.test/1', keys: { p256dh: 'k', auth: 'a' } }) }
+  const fakeReg = { pushManager: { subscribe: async () => fakeSub, getSubscription: async () => fakeSub } }
+  win.navigator.serviceWorker.ready = Promise.resolve(fakeReg)
+  win.fetch = async () => new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+  pwa.pushFailure = { reason: 'channel-unreachable', at: 1 }
+  pwa.pushFallback = { active: true, reason: 'channel-unreachable' }
+  await pwa.resyncPush()
+  assert.equal(pwa.pushFailure, null, 'resync success clears pushFailure')
+  assert.equal(pwa.pushFallback, null, 'resync success clears pushFallback')
+  assert.equal(body.children.some((c) => c.id === 'dsh-pwa-notif-hint'), false, 'resync success removes the stale failure card')
+
+  pwa.pushFailure = { reason: 'channel-unreachable', at: 2 }
+  pwa.pushFallback = { active: true, reason: 'channel-unreachable' }
+  pwa.vapid = 'AQIDBA'
+  await pwa.subscribe()
+  assert.equal(pwa.pushFailure, null, 'subscribe success clears pushFailure')
+  assert.equal(pwa.pushFallback, null, 'subscribe success clears pushFallback')
+
   pwa.pushFallback = { active: false }
   doc.title = 'DSH'
   pwa.remindForeground('ignored')

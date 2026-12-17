@@ -34,6 +34,7 @@ import {
 import type { CachedSessionRow, CatalogPhase } from './session-list-cache.ts'
 import {
   detectPwaInstallPlatform,
+  isPwaInstallGuideEligible,
   isPwaGatewayContext,
   isStandaloneDisplayMode,
   readPwaInstallSnooze,
@@ -374,7 +375,9 @@ export function MobileHome({
     if (typeof window === 'undefined') return
     const win = window as DshPwaRuntime
     const refreshStandalone = (): void => {
-      setStandalonePwa(isStandaloneDisplayMode(win, typeof document !== 'undefined' ? document : undefined))
+      const nextStandalone = isStandaloneDisplayMode(win, typeof document !== 'undefined' ? document : undefined)
+      setStandalonePwa(nextStandalone)
+      if (nextStandalone) setInstallGuideOpen(false)
     }
     const onPromptReady = (): void => {
       setHasDeferredInstallPrompt(Boolean(win.__DSH_PWA__?.deferredInstallPrompt))
@@ -382,6 +385,7 @@ export function MobileHome({
     const onInstalled = (): void => {
       setHasDeferredInstallPrompt(false)
       setStandalonePwa(true)
+      setInstallGuideOpen(false)
     }
     const mq = typeof window.matchMedia === 'function' ? window.matchMedia('(display-mode: standalone)') : null
     mq?.addEventListener?.('change', refreshStandalone)
@@ -414,6 +418,9 @@ export function MobileHome({
     if (connectionState === 'connected') setRevalidationUnreachable(false)
   }, [connectionState])
   useEffect(() => {
+    if (standalonePwa) setInstallGuideOpen(false)
+  }, [standalonePwa])
+  useEffect(() => {
     const prev = runningIdsRef.current
     const next = new Set<string>()
     for (const id of sessions.ids) {
@@ -422,7 +429,7 @@ export function MobileHome({
       if (row.running) next.add(id)
       else if (prev.has(id)) {
         const pwa = typeof window !== 'undefined' ? (window as DshPwaRuntime).__DSH_PWA__ : undefined
-        pwa?.remindForeground?.(row.displayTitle)
+        pwa?.remindForeground?.()
       }
     }
     runningIdsRef.current = next
@@ -784,7 +791,15 @@ export function MobileHome({
     typeof window !== 'undefined' ? (window as DshPwaRuntime) : undefined,
     typeof document !== 'undefined' ? document : undefined,
   )
-  const autoShowPwaInstallGuide = sheet === null && shouldShowPwaInstallGuide({
+  const installGuideEligible = isPwaInstallGuideEligible({
+    phone,
+    desktopShell: false,
+    lanDevice: lanDeviceAttr,
+    standalone: standalonePwa,
+    pwaContext,
+    view,
+  })
+  const showPwaInstallGuide = sheet === null && shouldShowPwaInstallGuide({
     phone,
     desktopShell: false,
     lanDevice: lanDeviceAttr,
@@ -793,8 +808,8 @@ export function MobileHome({
     view,
     snoozedUntil: installSnoozedUntil,
     now: Date.now(),
+    manualOpen: installGuideOpen,
   })
-  const showPwaInstallGuide = autoShowPwaInstallGuide || installGuideOpen
   const installPlatform = showPwaInstallGuide
     ? detectPwaInstallPlatform(
         typeof navigator !== 'undefined' ? navigator.userAgent : '',
@@ -852,7 +867,10 @@ export function MobileHome({
       const choice = promptEvent.userChoice ? await promptEvent.userChoice : undefined
       if (pwa) pwa.deferredInstallPrompt = null
       setHasDeferredInstallPrompt(false)
-      if (choice?.outcome === 'accepted') setStandalonePwa(true)
+      if (choice?.outcome === 'accepted') {
+        setInstallGuideOpen(false)
+        setStandalonePwa(true)
+      }
       else dismissPwaInstall()
     } catch (err) {
       void err
@@ -1081,7 +1099,7 @@ export function MobileHome({
             {sheet === 'menu' && (
               <>
                 <div data-mobile-nav="home-sheet-title">{t('homeMenuTitle')}</div>
-                {!standalonePwa && pwaContext && (
+                {installGuideEligible && (
                   <button
                     type="button"
                     role="menuitem"

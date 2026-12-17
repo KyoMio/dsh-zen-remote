@@ -705,6 +705,17 @@
     return reason
   }
 
+  function clearPushFailure() {
+    window.__DSH_PWA__.pushFailure = null
+    window.__DSH_PWA__.pushFallback = null
+    try {
+      if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+        var hint = document.getElementById('dsh-pwa-notif-hint')
+        if (hint && typeof hint.remove === 'function') hint.remove()
+      }
+    } catch (e) {}
+  }
+
   var foregroundReminderEl = null
   var foregroundReminderTimer = 0
   var foregroundBaseTitle = null
@@ -719,12 +730,9 @@
   }
 
   function showForegroundReminder(text) {
+    var visible = typeof document === 'undefined' || typeof document.visibilityState !== 'string' || document.visibilityState === 'visible'
+    if (!visible) return
     var bodyText = text || T.pushReminderBody
-    try {
-      if (typeof window.Notification === 'function' && window.Notification.permission === 'granted') {
-        try { new window.Notification(T.cardTitle, { body: bodyText }) } catch (e) {}
-      }
-    } catch (e) {}
     try {
       if (typeof document !== 'undefined' && typeof document.title === 'string' && foregroundBaseTitle === null) {
         foregroundBaseTitle = document.title
@@ -756,10 +764,11 @@
   window.__DSH_PWA__.classifyPushFailure = classifyPushFailure
   window.__DSH_PWA__.pushFailure = window.__DSH_PWA__.pushFailure || null
   window.__DSH_PWA__.pushFallback = window.__DSH_PWA__.pushFallback || null
-  window.__DSH_PWA__.remindForeground = function (text) {
+  window.__DSH_PWA__.clearPushFailure = clearPushFailure
+  window.__DSH_PWA__.remindForeground = function () {
     var fallback = window.__DSH_PWA__.pushFallback
     if (!fallback || fallback.active !== true) return
-    showForegroundReminder(typeof text === 'string' && text !== '' ? (T.pushReminderBody + ': ' + text) : T.pushReminderBody)
+    showForegroundReminder(T.pushReminderBody)
   }
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', function () {
@@ -848,7 +857,10 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ subscription: sub.toJSON() })
     }).then(function (res) {
-      if (!res || res.ok) return res
+      if (!res || res.ok) {
+        clearPushFailure()
+        return res
+      }
       return res.json().catch(function () { return null }).then(function (data) {
         var reason = data && typeof data.reason === 'string' ? data.reason : ''
         if (/vapid/i.test(reason)) throw pushError('vapid-invalid', reason)
@@ -869,8 +881,8 @@
   }
 
   function resyncPush() {
-    if (!pushSupported || window.Notification.permission !== 'granted') return
-    navigator.serviceWorker.ready.then(function (reg) {
+    if (!pushSupported || window.Notification.permission !== 'granted') return Promise.resolve()
+    return navigator.serviceWorker.ready.then(function (reg) {
       return reg.pushManager.getSubscription().then(function (sub) {
         if (sub) return postSubscription(sub)
         return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidKeyBytes() }).then(postSubscription)
@@ -888,6 +900,7 @@
       }
     })
   }
+  window.__DSH_PWA__.resyncPush = resyncPush
 
   function card(title, bodyHtml, buttonsHtml) {
     var el = document.createElement('div')
