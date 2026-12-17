@@ -17,6 +17,7 @@ export interface EdgePingSample {
     scoreMs: number;
     egressTag: string | null;
     relayId: string | null;
+    identityVerified: boolean;
 }
 export interface EdgeProbeRejection {
     identityRejected: true;
