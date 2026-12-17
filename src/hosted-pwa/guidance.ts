@@ -48,18 +48,25 @@ export function parseHostedPwaGuidance(raw: unknown): HostedPwaGuidance | null {
 export function normalizeStunServerList(raw: unknown): string[] {
   if (!Array.isArray(raw)) return []
   const out: string[] = []
+  const add = (value: unknown): void => {
+    if (out.length >= MAX_STUN_SERVERS) return
+    const parsed = parseIceUrl(value)
+    if (parsed === null || (parsed.scheme !== 'stun' && parsed.scheme !== 'stuns')) return
+    const trimmed = (value as string).trim()
+    if (!out.includes(trimmed)) out.push(trimmed)
+  }
   for (const item of raw) {
+    if (out.length >= MAX_STUN_SERVERS) break
     if (typeof item === 'string') {
-      const s = item.trim()
-      if (s !== '') out.push(s)
+      add(item)
     } else if (item !== null && typeof item === 'object' && 'urls' in item) {
       const urls = (item as { urls?: unknown }).urls
       if (typeof urls === 'string') {
-        const s = urls.trim()
-        if (s !== '') out.push(s)
+        add(urls)
       } else if (Array.isArray(urls)) {
         for (const u of urls) {
-          if (typeof u === 'string' && u.trim() !== '') out.push(u.trim())
+          if (out.length >= MAX_STUN_SERVERS) break
+          add(u)
         }
       }
     }
@@ -73,6 +80,7 @@ const ICE_CONTROL_RE = /[\u0000-\u001f\u007f]/
 const HOST_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/
 export const MAX_ICE_SERVERS = 16
 export const MAX_ICE_URLS_PER_SERVER = 8
+export const MAX_STUN_SERVERS = 16
 
 function isIPv4Literal(host: string): boolean {
   const parts = host.split('.')

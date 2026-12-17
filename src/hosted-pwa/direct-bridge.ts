@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import http from 'node:http'
 import type net from 'node:net'
 import { networkInterfaces } from 'node:os'
-import { normalizeIceServerList, parseIceUrl, type HostedIceServer } from './guidance.js'
+import { normalizeIceServerList, normalizeStunServerList, parseIceUrl, type HostedIceServer } from './guidance.js'
 
 interface NdcDataChannel {
   getLabel(): string
@@ -131,9 +131,8 @@ export function resolveHostedIceServers(
 ): (string | NdcIceServerObject)[] {
   const desktopIce = normalizeIceServerList(desktopIceRaw)
   if (desktopIce.length > 0) return toNdcIceServers(desktopIce)
-  if (Array.isArray(desktopStunRaw)) {
-    const desktopStun = desktopStunRaw.filter((item): item is string => typeof item === 'string' && item.trim() !== '')
-    if (desktopStun.length > 0) return desktopStun
+  if (Array.isArray(desktopStunRaw) && desktopStunRaw.length > 0) {
+    return normalizeStunServerList(desktopStunRaw)
   }
   return sanitizeLegacyClientStunServers(clientStunRaw)
 }

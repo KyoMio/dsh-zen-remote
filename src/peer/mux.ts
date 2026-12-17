@@ -428,6 +428,11 @@ export class PeerMux {
     }
   }
 
+  /** Forget rolling-window ARQ samples belonging to one transport line. */
+  forgetRelayArqTelemetry(line: string): void {
+    for (const session of this.sessions.values()) session.arq.forgetTelemetry(line)
+  }
+
   close(): void {
     if (this.closed) return
     this.closed = true

@@ -106,6 +106,8 @@ export declare class PeerMux {
      * traffic, so callers never report an empty sample as healthy.
      */
     collectRelayArqTelemetry(line?: string): ArqTelemetry | null;
+    /** Forget rolling-window ARQ samples belonging to one transport line. */
+    forgetRelayArqTelemetry(line: string): void;
     close(): void;
     /**
      * 打洞窗口过期（或直连路径事后失效）：把 WS 中转路径备好——还没有中转

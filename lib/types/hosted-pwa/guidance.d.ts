@@ -27,6 +27,7 @@ export declare function parseHostedPwaGuidance(raw: unknown): HostedPwaGuidance 
 export declare function normalizeStunServerList(raw: unknown): string[];
 export declare const MAX_ICE_SERVERS = 16;
 export declare const MAX_ICE_URLS_PER_SERVER = 8;
+export declare const MAX_STUN_SERVERS = 16;
 export declare function parseIceUrl(raw: unknown): ParsedIceUrl | null;
 export declare function normalizeIceServerList(raw: unknown): HostedIceServer[];
 //# sourceMappingURL=guidance.d.ts.map

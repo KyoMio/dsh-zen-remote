@@ -1,3 +1,4 @@
+import type { ArqTelemetry } from './arq.js';
 type EdgeObservation = {
     origin: string;
     generation: number;
@@ -17,7 +18,10 @@ export interface EdgePingSample {
     egressTag: string | null;
     relayId: string | null;
 }
-export type EdgeProbeInput = number | Partial<EdgePingSample>;
+export interface EdgeProbeRejection {
+    identityRejected: true;
+}
+export type EdgeProbeInput = number | Partial<EdgePingSample> | EdgeProbeRejection;
 export type RelayEdgeProbe = {
     relayId: string;
     name?: string;
@@ -29,10 +33,12 @@ export type RelayEdgeProbe = {
     vantageMismatch?: boolean;
     stickyPenaltyMs?: number;
     ejected?: boolean;
+    identityRejected?: boolean;
 };
 export interface EdgeDataPlaneSample {
     relayId?: string;
     generation?: number;
+    lineKey?: string;
     lossRate?: number;
     sentFrames?: number;
     lostFrames?: number;
@@ -49,6 +55,32 @@ export interface ProbeContext {
     signal: AbortSignal;
     deadlineAt: number;
 }
+export interface EdgeProbeResult {
+    sample: EdgePingSample | null;
+    identityRejected: boolean;
+}
+export declare function relayLineKey(relayId: string, generation: number): string;
+export interface RelayLineReporterHost {
+    readonly relayId: string | null;
+    readonly generation: number | undefined;
+    activeSendLines(relayId: string): RelaySendLine[];
+    routeLine(nodeId: string): RelaySendLine | null;
+    resetDataPlaneWindow(relayId: string): void;
+    reportDataPlaneSample(sample: EdgeDataPlaneSample): void;
+}
+/**
+ * Keeps ARQ telemetry bookkeeping keyed by the actual send route line
+ * (relayId + route generation). Only lines matching the current receive edge
+ * are queried; route/local generation changes clear stale windows and reset
+ * the edge-relay sustained-loss timer.
+ */
+export declare class RelayLineReporter {
+    #private;
+    constructor(host: RelayLineReporterHost, collect: (lineKey: string) => ArqTelemetry | null, forget: (lineKey: string) => void);
+    routeChanged(nodeId: string): void;
+    report(): void;
+    reset(): void;
+}
 /**
  * Measure edge RTT directly over node:http/https (bypassing HTTP_PROXY/HTTPS_PROXY).
  * Runs two sequential pings on a dedicated keep-alive socket and returns the second
@@ -61,6 +93,14 @@ export declare function probeEdgePing(origin: string): Promise<number | null>;
  * edge headers observed on the responses. A slow-but-healthy edge stops the
  * burst early instead of counting budget exhaustion as loss.
  */
+export declare function probeEdgeSampleResult(origin: string, options?: {
+    samples?: number;
+    perSampleTimeoutMs?: number;
+    budgetMs?: number;
+    expectedRelayId?: string;
+    signal?: AbortSignal;
+    deadlineAt?: number;
+}): Promise<EdgeProbeResult>;
 export declare function probeEdgeSample(origin: string, options?: {
     samples?: number;
     perSampleTimeoutMs?: number;
@@ -116,6 +156,12 @@ export declare class PeerEdgeRelay {
     handle(message: Record<string, unknown>): boolean;
     removePeer(nodeId: string): void;
     refresh(): void;
+    /** Reset the sustained-loss window for a relay edge (generation/route change). */
+    resetDataPlaneWindow(relayId: string): void;
+    /** Current valid send-route line for one peer node, if any. */
+    routeLine(nodeId: string): RelaySendLine | null;
+    /** Active send-route lines whose relay matches the given edge. */
+    activeSendLines(relayId: string): RelaySendLine[];
     sendHostedFrame(bytes: Uint8Array): boolean;
     trySendLine(bytes: Uint8Array): RelaySendLine | null;
     trySend(bytes: Uint8Array): boolean;
