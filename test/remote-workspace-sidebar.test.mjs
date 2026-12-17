@@ -2279,3 +2279,112 @@ test('M30: empty tree staged mount with a local row reused as remote workspace i
   assert.equal(statusStore.subscribeCount, 1)
   assert.equal(statusStore.listenerCount(), 1)
 })
+
+test('M29/M30: same-batch row key reuse moves remote ownership from tree A to tree B', async (t) => {
+  const env = setupEnvironment(t)
+
+  const treeA = env.doc.createElement('div')
+  treeA.setAttribute('role', 'tree')
+  env.doc.body.appendChild(treeA)
+  const sectionA = env.doc.createElement('div')
+  treeA.appendChild(sectionA)
+  const rowA = appendTextRow(sectionA, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:zr~a1b2c3d4~ws-1',
+  }, 'MacStudio · 项目A（离线）')
+
+  const treeB = env.doc.createElement('div')
+  treeB.setAttribute('role', 'tree')
+  env.doc.body.appendChild(treeB)
+  const sectionB = env.doc.createElement('div')
+  treeB.appendChild(sectionB)
+  const rowB = appendTextRow(sectionB, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:local-1',
+  }, 'Local · Workspace')
+
+  const wsList = makeList(() => ({
+    items: [
+      { workspaceId: 'local-1', title: 'Local · Workspace', sessionIds: [] },
+      { workspaceId: 'zr~a1b2c3d4~ws-1', title: 'MacStudio · 项目A（离线）', sessionIds: [] },
+      { workspaceId: 'zr~b2c3d4e5~ws-2', title: 'Studio2 · Project B', sessionIds: [] },
+    ],
+  }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView())
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    ...desktopOptions(),
+  })
+  await flush()
+
+  // Tree A owns the remote row and its decorations; tree B is a pure local tree.
+  assert.equal(textSpanOf(rowA).textContent, '项目A')
+  assert.equal(rowA.getAttribute(WS_ROW_ATTR), '1')
+  assert.equal(textSpanOf(rowB).textContent, 'Local · Workspace')
+  assert.equal(rowB.hasAttribute(WS_ROW_ATTR), false)
+  assert.equal(rowB.querySelectorAll(`[${WS_DECOR_ATTR}]`).length, 0)
+  assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 1)
+  assert.equal(statusStore.subscribeCount, 1)
+  assert.equal(statusStore.listenerCount(), 1)
+
+  // One React commit reuses both rows: tree A's row becomes local, tree B's row becomes remote.
+  rowA.setAttribute('data-row-key', 'workspace:local-reused')
+  textSpanOf(rowA).firstChild.nodeValue = 'Local · Reused'
+  rowB.setAttribute('data-row-key', 'workspace:zr~b2c3d4e5~ws-2')
+  textSpanOf(rowB).firstChild.nodeValue = 'Studio2 · Project B'
+  await flush()
+
+  // Tree A's residue is completely cleared and the reused local row is not clobbered.
+  assert.equal(textSpanOf(rowA).textContent, 'Local · Reused')
+  assert.equal(rowA.querySelectorAll(`[${WS_DECOR_ATTR}]`).length, 0)
+  assert.equal(rowA.querySelectorAll(`[${WS_META_ATTR}]`).length, 0)
+  assert.equal(rowA.hasAttribute(WS_ROW_ATTR), false)
+  assert.equal(rowA.hasAttribute(WS_STATE_ATTR), false)
+  assert.equal(textSpanOf(rowA).getAttribute(WS_TITLE_ATTR), null)
+
+  // Tree B takes over with the full decoration set.
+  assert.equal(textSpanOf(rowB).textContent, 'Project B')
+  assert.equal(textSpanOf(rowB).getAttribute(WS_TITLE_ATTR), '1')
+  assert.equal(rowB.getAttribute(WS_ROW_ATTR), '1')
+  assert.equal(rowB.getAttribute(WS_STATE_ATTR), 'online')
+  const meta = rowB.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'meta')
+  assert.notEqual(meta, undefined)
+  const host = meta.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'host')
+  const status = meta.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'status')
+  assert.equal(host.textContent, 'Studio2')
+  assert.equal(host.textContent.includes('DSH'), false)
+  assert.equal(status.getAttribute(WS_STATE_ATTR), 'online')
+  assert.ok(meta.children.indexOf(host) < meta.children.indexOf(status))
+
+  const headers = env.doc.querySelectorAll(`[${HEADER_ATTR}]`)
+  assert.equal(headers.length, 1)
+  assert.equal(headers[0].parentElement, treeB)
+  assert.equal(headers[0].nextElementSibling, sectionB)
+  assert.match(headers[0].textContent, /1 \/ 1 在线/)
+  assert.equal(env.doc.head.querySelectorAll('[data-plugin="dsh-zen-remote-workspace-sidebar"]').length, 1)
+
+  // The status subscription stayed live across the handoff and drives later updates.
+  assert.equal(statusStore.subscribeCount, 1)
+  assert.equal(statusStore.listenerCount(), 1)
+  const offlineView = makeView()
+  offlineView.servers.b2c3d4e5 = { state: 'offline', versionMismatch: false, serverName: 'Studio2', bridgedPlugins: [] }
+  statusStore.setView(offlineView)
+  await flush()
+  assert.equal(rowB.getAttribute(WS_STATE_ATTR), 'offline')
+  assert.match(env.doc.querySelectorAll(`[${HEADER_ATTR}]`)[0].textContent, /0 \/ 1 在线/)
+
+  // The observer follows tree B: a host re-render of its title is cleaned again.
+  textSpanOf(rowB).firstChild.nodeValue = 'Studio2 · Project B'
+  await flush()
+  assert.equal(textSpanOf(rowB).textContent, 'Project B')
+  assert.equal(textSpanOf(rowA).textContent, 'Local · Reused')
+})
