@@ -284,6 +284,8 @@ test('gateway: only content-addressed /assets/ gets immutable caching', async ()
     const isStatic = /\.(?:js|css|woff2)$/.test(u)
     const headers = { 'content-type': isStatic ? 'text/javascript; charset=utf-8' : 'text/html; charset=utf-8' }
     if (u === '/assets/vendor-DcuzkuQH.js') headers['cache-control'] = 'no-cache'
+    if (u === '/assets/secret-DcuzkuQH.js') headers['cache-control'] = 'no-store'
+    if (u === '/assets/priv-DcuzkuQH.js') headers['cache-control'] = 'private, max-age=60'
     if (u === '/assets/app.css') headers['cache-control'] = 'no-cache'
     res.writeHead(200, headers)
     res.end(isStatic ? 'console.log(1)' : '<!doctype html><html><head></head><body>ok</body></html>')
@@ -294,7 +296,11 @@ test('gateway: only content-addressed /assets/ gets immutable caching', async ()
     assert.strictEqual(res.headers['cache-control'], 'public, max-age=31536000, immutable', p + ' is content-addressed')
   }
   const upstreamOwn = await request(SHARED_PORT, { path: '/assets/vendor-DcuzkuQH.js' })
-  assert.strictEqual(upstreamOwn.headers['cache-control'], 'no-cache', 'an upstream directive on a hashed path wins')
+  assert.strictEqual(upstreamOwn.headers['cache-control'], 'public, max-age=31536000, immutable', 'no-cache on a content-addressed asset is overridden')
+  const noStore = await request(SHARED_PORT, { path: '/assets/secret-DcuzkuQH.js' })
+  assert.strictEqual(noStore.headers['cache-control'], 'no-store', 'no-store on a hashed path stays authoritative')
+  const privateRes = await request(SHARED_PORT, { path: '/assets/priv-DcuzkuQH.js' })
+  assert.strictEqual(privateRes.headers['cache-control'], 'private, max-age=60', 'private on a hashed path stays authoritative')
   for (const p of ['/assets/vendor-bootstrap.css', '/assets/app-BOOTSTRAP.js']) {
     const res = await request(SHARED_PORT, { path: p })
     assert.strictEqual(res.status, 200, p)
@@ -307,6 +313,198 @@ test('gateway: only content-addressed /assets/ gets immutable caching', async ()
   assert.strictEqual(plain.headers['cache-control'], 'no-cache', 'an upstream directive is not overridden')
   const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html' } })
   assert.strictEqual(page.headers['cache-control'], 'no-store', 'HTML stays uncached')
+})
+
+test('gateway: boot manifest combo batches assemble per-plugin parts with exact UTF-8 lengths', async () => {
+  const manifest = {
+    rev: 'graph-1',
+    entries: [
+      { id: 'pkg-a', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111' },
+      { id: 'pkg-b', url: 'plugins/??pkg-b/client.js&rev=bbbb2222', rev: 'bbbb2222' },
+      { id: 'pkg-c', url: 'plugins/??pkg-c/client.js&rev=cccc3333', rev: 'cccc3333' }
+    ],
+    batches: [
+      { phase: 'application', url: 'plugins/??pkg-a/client.js,pkg-b/client.js,pkg-c/client.js&rev=d0d0e0e0', rev: 'd0d0e0e0', entries: ['pkg-a', 'pkg-b', 'pkg-c'] }
+    ]
+  }
+  const html = '<!doctype html><html><head><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(manifest) + '</script></head><body><div id="root"></div></body></html>'
+  const parts = {
+    'pkg-a': '/*A*/',
+    'pkg-b': '/*B-中*/',
+    'pkg-c': '/*C*/'
+  }
+  const partPaths = []
+  sharedHandler = (req, res) => {
+    const u = String(req.url || '')
+    if (u === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(html)
+      return
+    }
+    const single = /^\/plugins\/\?\?(pkg-[abc])\/client\.js&rev=[a-f0-9]+$/.exec(u)
+    if (single) {
+      partPaths.push(u)
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end(parts[single[1]])
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+    res.end('/*batch-fallback*/')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'parts-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie }
+  const page = await request(SHARED_PORT, { path: '/', headers: { ...headers, accept: 'text/html' } })
+  assert.strictEqual(page.status, 200)
+
+  const comboPath = '/plugins/??pkg-a/client.js,pkg-b/client.js,pkg-c/client.js&rev=d0d0e0e0'
+  const first = await request(SHARED_PORT, { path: comboPath, headers })
+  assert.strictEqual(first.status, 200)
+  assert.strictEqual(first.body, parts['pkg-a'] + '\n;\n' + parts['pkg-b'] + '\n;\n' + parts['pkg-c'])
+  assert.strictEqual(first.headers['x-dsh-part-meta'], JSON.stringify([
+    { id: 'pkg-a', rev: 'aaaa1111' },
+    { id: 'pkg-b', rev: 'bbbb2222' },
+    { id: 'pkg-c', rev: 'cccc3333' }
+  ]))
+  assert.strictEqual(first.headers['x-dsh-part-lengths'], [
+    Buffer.byteLength(parts['pkg-a']),
+    Buffer.byteLength(parts['pkg-b']),
+    Buffer.byteLength(parts['pkg-c'])
+  ].join(','))
+  assert.strictEqual(partPaths.length, 3, 'missing parts fetched once each over loopback')
+  const fetched = sharedSeen.filter((r) => r.path.startsWith('/plugins/??pkg-'))
+  assert.ok(fetched.every((r) => r.headers['accept-encoding'] === 'identity'), 'part fetch asks for identity encoding')
+  assert.ok(fetched.every((r) => !String(r.headers.cookie || '').includes('lg_device=')), 'gateway device cookie is not sent upstream')
+
+  const second = await request(SHARED_PORT, { path: comboPath, headers })
+  assert.strictEqual(second.body, first.body)
+  assert.strictEqual(partPaths.length, 3, 'cached parts are reused without hitting upstream again')
+
+  const unknown = await request(SHARED_PORT, {
+    path: '/plugins/??unknown/client.js&rev=deadbeef',
+    headers: { ...headers, 'x-dsh-want-parts': '1' }
+  })
+  assert.strictEqual(unknown.status, 200)
+  assert.strictEqual(unknown.body, '/*batch-fallback*/', 'unknown combo falls back to the standard proxy')
+  assert.strictEqual(unknown.headers['x-dsh-part-meta'], undefined)
+})
+
+test('gateway: plugin-delta is authenticated, allowlisted against the boot manifest and returns one gzipped payload', async () => {
+  const manifest = {
+    rev: 'graph-2',
+    entries: [
+      { id: 'pkg-a', url: 'plugins/??pkg-a/client.js&rev=aaaa9999', rev: 'aaaa9999' },
+      { id: 'pkg-b', url: 'plugins/??pkg-b/client.js&rev=bbbb8888', rev: 'bbbb8888' }
+    ],
+    batches: [
+      { phase: 'application', url: 'plugins/??pkg-a/client.js,pkg-b/client.js&rev=e0e0f0f0', rev: 'e0e0f0f0', entries: ['pkg-a', 'pkg-b'] }
+    ]
+  }
+  const html = '<!doctype html><html><head><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(manifest) + '</script></head><body><div id="root"></div></body></html>'
+  const parts = { 'pkg-a': '/*delta-A*/', 'pkg-b': '/*delta-B*/' }
+  sharedHandler = (req, res) => {
+    const u = String(req.url || '')
+    if (u === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(html)
+      return
+    }
+    const single = /^\/plugins\/\?\?(pkg-[ab])\/client\.js&rev=[a-f0-9]+$/.exec(u)
+    if (single) {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end(parts[single[1]])
+      return
+    }
+    res.writeHead(404, { 'content-type': 'text/plain' })
+    res.end('missing')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'delta-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie }
+  await request(SHARED_PORT, { path: '/', headers: { ...headers, accept: 'text/html' } })
+
+  const delta = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers,
+    body: [{ id: 'pkg-a', rev: 'aaaa9999' }, { id: 'pkg-b', rev: 'bbbb8888' }]
+  })
+  assert.strictEqual(delta.status, 200)
+  assert.strictEqual(delta.headers['content-encoding'], 'gzip', 'delta is always one gzipped response')
+  assert.strictEqual(zlib.gunzipSync(delta.raw).toString('utf8'), parts['pkg-a'] + '\n;\n' + parts['pkg-b'])
+  assert.strictEqual(delta.headers['x-dsh-part-meta'], JSON.stringify([
+    { id: 'pkg-a', rev: 'aaaa9999' },
+    { id: 'pkg-b', rev: 'bbbb8888' }
+  ]))
+  assert.strictEqual(delta.headers['x-dsh-part-lengths'], [
+    Buffer.byteLength(parts['pkg-a']),
+    Buffer.byteLength(parts['pkg-b'])
+  ].join(','))
+
+  const notAllowed = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers,
+    body: [{ id: 'pkg-a', rev: 'ffff9999' }]
+  })
+  assert.strictEqual(notAllowed.status, 403, 'rev must match the current boot manifest')
+  const unknownId = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers,
+    body: [{ id: 'pkg-z', rev: 'aaaa9999' }]
+  })
+  assert.strictEqual(unknownId.status, 403)
+  const malformed = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers,
+    body: { id: 'pkg-a', rev: 'aaaa9999' }
+  })
+  assert.strictEqual(malformed.status, 400)
+  const unpaired = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers: REMOTE_HEADERS,
+    body: [{ id: 'pkg-a', rev: 'aaaa9999' }]
+  })
+  assert.strictEqual(unpaired.status, 401, 'unpaired remote cannot use plugin-delta')
+  const getOnly = await request(SHARED_PORT, { path: '/lan-gate/plugin-delta', headers })
+  assert.strictEqual(getOnly.status, 405)
+})
+
+test('gateway: revalidate GET / carries a weak ETag, answers 304 on match, and never precedes 401/403', async () => {
+  const html = '<!doctype html><html><head><link rel="stylesheet" href="/assets/index-abc12345.css"><script>globalThis["__DSH_BOOT__"] = {"rev":"etag-1","entries":[{"id":"pkg-a","url":"plugins/??pkg-a/client.js&rev=aaaa1111","rev":"aaaa1111"}],"batches":[]}</script></head><body><div id="root"></div></body></html>'
+  let upstreamStatus = 200
+  sharedHandler = (_req, res) => {
+    if (upstreamStatus !== 200) {
+      res.writeHead(upstreamStatus, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end('rejected')
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(html)
+  }
+  const paired = await pairDevice(SHARED_PORT, 'etag-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const first = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(first.status, 200)
+  assert.match(first.headers.etag, /^W\/"[A-Za-z0-9_-]+"$/, 'weak ETag derived from the launch signature')
+  assert.strictEqual(first.headers['cache-control'], 'no-store')
+
+  const notModified = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(notModified.status, 304)
+  assert.strictEqual(notModified.body, '')
+  assert.strictEqual(notModified.headers['cache-control'], 'no-store')
+  assert.strictEqual(notModified.headers.etag, first.headers.etag)
+
+  const mismatch = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': 'W/"other"' } })
+  assert.strictEqual(mismatch.status, 200)
+
+  upstreamStatus = 401
+  const unauth = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(unauth.status, 401, 'upstream 401 is checked before If-None-Match can return 304')
+  upstreamStatus = 403
+  const forbidden = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(forbidden.status, 403, 'upstream 403 is checked before If-None-Match can return 304')
 })
 
 function extractBootShellScript(html) {
@@ -1297,4 +1495,187 @@ test('gateway + inject.js: one shell handles failed boot, blank root recovery an
     'dsh-mobile-nav.workspace-title'
   ])
   assert.deepStrictEqual(replacedUrls, ['/'])
+})
+
+test('gateway + inject.js: active session shows an update banner and reloads once on idle Home; idle Home reloads immediately', async () => {
+  const injectFor = async (lang) => {
+    const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': lang === 'zh' ? 'zh-CN' : 'en' } })
+    return page.body.match(/<script>(window\.__DSH_PWA__=[\s\S]*?)<\/script>/)[1]
+  }
+  const buildFixture = async (lang, homeVisible) => {
+    const injectSrc = await injectFor(lang)
+    const makeEl = (tag) => {
+      const el = {
+        tagName: String(tag || 'DIV').toUpperCase(),
+        id: '',
+        textContent: '',
+        innerHTML: '',
+        style: { cssText: '' },
+        children: [],
+        parentNode: null,
+        attributes: {},
+        listeners: {},
+        get childElementCount() { return this.children.length },
+        get firstElementChild() { return this.children[0] || null },
+        appendChild(child) { child.parentNode = this; this.children.push(child); return child },
+        remove() {
+          if (!this.parentNode) return
+          this.parentNode.children = this.parentNode.children.filter((c) => c !== this)
+          this.parentNode = null
+        },
+        setAttribute(k, v) { this.attributes[k] = String(v) },
+        getAttribute(k) { return this.attributes[k] ?? null },
+        hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) },
+        addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) },
+        querySelector(sel) {
+          const m = /^\[data-mobile-nav="([^"]+)"\]$/.exec(sel)
+          if (m) return this._findByAttr('data-mobile-nav', m[1])
+          if (sel === '[data-dsh-boot]') return this.children.find((c) => c.hasAttribute('data-dsh-boot')) || null
+          if (sel === '[data-act="retry"]') return this._findByAttr('data-act', 'retry')
+          return null
+        },
+        _findByAttr(k, v) {
+          for (const c of this.children) {
+            if (c.getAttribute(k) === v) return c
+            const nested = c._findByAttr && c._findByAttr(k, v)
+            if (nested) return nested
+          }
+          return null
+        }
+      }
+      return el
+    }
+    const findById = (node, id) => {
+      if (node.id === id) return node
+      for (const c of node.children) {
+        const hit = findById(c, id)
+        if (hit) return hit
+      }
+      return null
+    }
+    const body = makeEl('body')
+    const head = makeEl('head')
+    const root = makeEl('div'); root.id = 'root'
+    const home = makeEl('div')
+    home.setAttribute('data-mobile-nav', 'home')
+    home.setAttribute('aria-hidden', homeVisible ? 'false' : 'true')
+    home.setAttribute('aria-busy', 'false')
+    home.appendChild(makeEl('button')).setAttribute('data-mobile-nav', 'home-row')
+    root.appendChild(home)
+    body.appendChild(root)
+    const observers = []
+    function FakeMutationObserver(cb) {
+      this.cb = cb
+      this.disconnected = false
+      this.observe = () => { this.disconnected = false }
+      this.disconnect = () => { this.disconnected = true }
+      observers.push(this)
+    }
+    const timers = []
+    const intervals = []
+    const swListeners = {}
+    const docListeners = {}
+    const navigations = []
+    const sessionStore = new Map()
+    const win = {
+      location: { origin: 'https://d.example', pathname: '/', search: '', replace: (u) => navigations.push(u) },
+      matchMedia: (query) => ({ matches: query.includes('max-width: 767px') }),
+      fetch: async () => new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+      Response,
+      URL,
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      sessionStorage: {
+        getItem: (k) => (sessionStore.has(k) ? sessionStore.get(k) : null),
+        setItem: (k, v) => { sessionStore.set(k, String(v)) }
+      },
+      Notification: { permission: 'default' },
+      navigator: {
+        language: lang === 'zh' ? 'zh-CN' : 'en-US',
+        serviceWorker: {
+          addEventListener: (t, fn) => { (swListeners[t] ||= []).push(fn) },
+          register: async () => ({}),
+          ready: Promise.resolve({})
+        }
+      },
+      document: {
+        readyState: 'loading',
+        documentElement: { getAttribute: () => null },
+        head,
+        body,
+        activeElement: body,
+        createElement: (tag) => makeEl(tag),
+        addEventListener: (t, fn) => { (docListeners[t] ||= []).push(fn) },
+        getElementById: (id) => findById(body, id),
+        querySelector: (sel) => body.querySelector(sel)
+      },
+      addEventListener: () => {},
+      dispatchEvent: () => true
+    }
+    const sandbox = {
+      window: win,
+      location: win.location,
+      document: win.document,
+      navigator: win.navigator,
+      localStorage: win.localStorage,
+      sessionStorage: win.sessionStorage,
+      MutationObserver: FakeMutationObserver,
+      CustomEvent: globalThis.CustomEvent,
+      Response,
+      URL,
+      Date,
+      Math,
+      Object,
+      JSON,
+      Promise,
+      setTimeout: (fn, ms) => { const entry = { fn, ms, cleared: false }; timers.push(entry); return timers.length },
+      clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true },
+      setInterval: (fn, ms) => { const entry = { fn, ms, cleared: false }; intervals.push(entry); return intervals.length },
+      clearInterval: (id) => { if (intervals[id - 1]) intervals[id - 1].cleared = true },
+      console
+    }
+    vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+    win.document.readyState = 'interactive'
+    for (const fn of docListeners.readystatechange || []) fn()
+    const emitSw = (type) => { for (const fn of swListeners.message || []) fn({ data: { type } }) }
+    const notify = () => { for (const obs of observers) { if (!obs.disconnected) obs.cb() } }
+    const tick = () => { for (const iv of intervals) { if (!iv.cleared) iv.fn() } }
+    return { body, home, head, win, navigations, emitSw, notify, tick, findById, observers }
+  }
+
+  // Chinese active session: banner appears, no reload until Home becomes idle.
+  const zh = await buildFixture('zh', false)
+  zh.emitSw('dsh-pwa-shell-updated')
+  const banner = zh.findById(zh.body, 'dsh-zen-update-banner')
+  assert.ok(banner, 'active-session update shows #dsh-zen-update-banner')
+  const style = zh.findById(zh.head, 'dsh-zen-update-banner-style')
+  assert.ok(style, 'banner injects its stylesheet')
+  assert.match(style.textContent, /@media \(min-width:1024px\)\{#dsh-zen-update-banner\{display:none!important\}\}/, 'banner hidden at desktop width')
+  assert.match(style.textContent, /env\(safe-area-inset-top\)/, 'banner respects the top safe area')
+  assert.match(style.textContent, /prefers-color-scheme:dark/, 'banner carries a dark theme')
+  assert.ok(banner.children.some((c) => c.textContent === '发现新版本'), 'zh title')
+  assert.ok(banner.children.some((c) => c.textContent === '刷新'), 'zh refresh action')
+  assert.deepStrictEqual(zh.navigations, [], 'no reload while the user is not idle on Home')
+  zh.home.setAttribute('aria-hidden', 'false')
+  zh.notify()
+  assert.deepStrictEqual(zh.navigations, ['/?__dsh_pwa_retry=1'], 'returning to idle Home reloads once')
+  assert.equal(zh.findById(zh.body, 'dsh-zen-update-banner'), null, 'banner clears before reload')
+  zh.emitSw('dsh-pwa-shell-updated')
+  assert.strictEqual(zh.navigations.length, 1, 'dsh_shell_reload_at debounces a repeat update')
+
+  // English active session: refresh button reloads immediately.
+  const enActive = await buildFixture('en', false)
+  enActive.emitSw('dsh-pwa-entry-changed')
+  const enBanner = enActive.findById(enActive.body, 'dsh-zen-update-banner')
+  assert.ok(enBanner)
+  assert.ok(enBanner.children.some((c) => c.textContent === 'Update available'), 'en title')
+  const refreshButton = enBanner.children.find((c) => c.tagName === 'BUTTON')
+  assert.strictEqual(refreshButton.textContent, 'Refresh', 'en refresh action')
+  refreshButton.listeners.click[0]()
+  assert.deepStrictEqual(enActive.navigations, ['/?__dsh_pwa_retry=1'])
+
+  // Idle Home already: reload immediately without a banner.
+  const enIdle = await buildFixture('en', true)
+  enIdle.emitSw('dsh-pwa-shell-updated')
+  assert.equal(enIdle.findById(enIdle.body, 'dsh-zen-update-banner'), null, 'idle Home reloads without a banner')
+  assert.deepStrictEqual(enIdle.navigations, ['/?__dsh_pwa_retry=1'])
 })

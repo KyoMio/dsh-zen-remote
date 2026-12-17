@@ -35,7 +35,9 @@
       edgeOutage: '暂时无法连接，请稍后重试',
       paused: '托管接入已暂停，请检查电脑端状态',
       authLost: '配对已失效，请重新配对',
-      pair: '重新配对'
+      pair: '重新配对',
+      updateAvailable: '发现新版本',
+      refresh: '刷新'
     },
     en: {
       unsupported: 'This browser does not support push notifications',
@@ -56,7 +58,9 @@
       edgeOutage: 'Unable to connect. Please try again later.',
       paused: 'Hosted access is paused. Check your computer.',
       authLost: 'Your pairing has expired. Pair this device again.',
-      pair: 'Pair again'
+      pair: 'Pair again',
+      updateAvailable: 'Update available',
+      refresh: 'Refresh'
     }
   }[LANG]
 
@@ -336,20 +340,139 @@
     else showBoot(waitPhase, waitPhase === 'starting' ? bootShell.initial : T[waitPhase])
   }
 
-  function handleShellUpdatedReload(entryChanged) {
-    if (!isNonDesktop || isDesktopWidth() || authLost || retryStarted || isRetryNavigation()) return
-    if (isRealUiMounted()) {
-      if (!entryChanged || userInteracted || !document.querySelector('[data-mobile-nav="home"][aria-hidden="false"]')) return
+  var pendingShellUpdate = false
+  var updateBanner = null
+  var pendingShellWatcher = null
+  var UPDATE_BANNER_CSS =
+    '#dsh-zen-update-banner{position:fixed;top:max(8px,env(safe-area-inset-top));left:max(8px,env(safe-area-inset-left));right:max(8px,env(safe-area-inset-right));z-index:2147483008;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 10px 8px 14px;border-radius:12px;border:1px solid rgba(15,17,21,.12);background:rgba(255,255,255,.96);color:#111318;font:13px/1.4 -apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.14);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}' +
+    '#dsh-zen-update-banner button{appearance:none;border:0;border-radius:999px;padding:6px 14px;min-height:32px;background:#3D5CFF;color:#fff;font:inherit;font-weight:600;cursor:pointer;touch-action:manipulation}' +
+    '@media (prefers-color-scheme:dark){#dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}#dsh-zen-update-banner button{background:#8299ff;color:#151517}}' +
+    'html[data-ds-theme-source="light"] #dsh-zen-update-banner{background:rgba(255,255,255,.96);color:#111318;border-color:rgba(15,17,21,.12)}html[data-ds-theme-source="light"] #dsh-zen-update-banner button{background:#3D5CFF;color:#fff}' +
+    'html[data-ds-theme-source="dark"] #dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}html[data-ds-theme-source="dark"] #dsh-zen-update-banner button{background:#8299ff;color:#151517}' +
+    '@media (min-width:1024px){#dsh-zen-update-banner{display:none!important}}'
+
+  function isIdleOnHome() {
+    if (!isRealUiMounted()) return false
+    var home = typeof document.querySelector === 'function' ? document.querySelector('[data-mobile-nav="home"]') : null
+    if (!home || home.getAttribute('aria-hidden') === 'true') return false
+    if (home.getAttribute('aria-busy') === 'true') return false
+    if (typeof home.querySelector === 'function' && home.querySelector('[data-mobile-nav="home-loading"]')) return false
+    var active = document.activeElement
+    if (active && active !== document.body) {
+      var tag = String(active.tagName || '').toUpperCase()
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || active.isContentEditable) return false
     }
+    return true
+  }
+
+  function reloadOnce() {
     try {
       if (typeof sessionStorage !== 'undefined' && typeof sessionStorage.getItem === 'function') {
         var prevAt = Number(sessionStorage.getItem('dsh_shell_reload_at') || 0)
-        if (prevAt > 0 && Date.now() - prevAt < 15000) return
+        if (prevAt > 0 && Date.now() - prevAt < 15000) return false
         sessionStorage.setItem('dsh_shell_reload_at', String(Date.now()))
       }
     } catch (e) {}
     retryStarted = true
     retryFromNetwork()
+    return true
+  }
+
+  function hideUpdateBanner() {
+    if (updateBanner && updateBanner.parentNode) updateBanner.remove()
+    updateBanner = null
+  }
+
+  function showUpdateBanner() {
+    if (!isNonDesktop || isDesktopWidth() || authLost) return
+    if (updateBanner && updateBanner.parentNode) return
+    var existing = typeof document.getElementById === 'function' ? document.getElementById('dsh-zen-update-banner') : null
+    if (existing) {
+      updateBanner = existing
+      return
+    }
+    if (!document.body || typeof document.createElement !== 'function') return
+    if (typeof document.getElementById === 'function' && !document.getElementById('dsh-zen-update-banner-style')) {
+      var style = document.createElement('style')
+      style.id = 'dsh-zen-update-banner-style'
+      style.textContent = UPDATE_BANNER_CSS
+      if (document.head && typeof document.head.appendChild === 'function') document.head.appendChild(style)
+    }
+    var el = document.createElement('div')
+    el.id = 'dsh-zen-update-banner'
+    el.setAttribute('role', 'status')
+    el.setAttribute('aria-live', 'polite')
+    var label = document.createElement('span')
+    label.textContent = T.updateAvailable
+    var button = document.createElement('button')
+    button.type = 'button'
+    button.setAttribute('data-act', 'refresh')
+    button.textContent = T.refresh
+    if (typeof button.addEventListener === 'function') {
+      button.addEventListener('click', function () {
+        pendingShellUpdate = false
+        hideUpdateBanner()
+        reloadOnce()
+      })
+    }
+    el.appendChild(label)
+    el.appendChild(button)
+    document.body.appendChild(el)
+    updateBanner = el
+  }
+
+  function maybeReloadPendingShell() {
+    if (!pendingShellUpdate || authLost || retryStarted || isRetryNavigation()) return
+    if (isDesktopWidth() || !isIdleOnHome()) return
+    pendingShellUpdate = false
+    hideUpdateBanner()
+    reloadOnce()
+  }
+
+  function startPendingShellWatcher() {
+    if (pendingShellWatcher) return
+    pendingShellWatcher = true
+    if (typeof MutationObserver === 'function') {
+      try {
+        var observer = new MutationObserver(maybeReloadPendingShell)
+        var root = document.getElementById('root')
+        if (root) observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-hidden', 'aria-busy', 'data-mobile-nav'] })
+      } catch (e) {}
+    }
+    if (typeof setInterval === 'function') {
+      var timer = setInterval(function () {
+        if (!pendingShellUpdate) {
+          clearInterval(timer)
+          pendingShellWatcher = false
+          return
+        }
+        maybeReloadPendingShell()
+      }, 1000)
+    }
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('visibilitychange', maybeReloadPendingShell)
+      window.addEventListener('popstate', maybeReloadPendingShell)
+    }
+  }
+
+  function handleShellUpdatedReload(entryChanged) {
+    if (!isNonDesktop || isDesktopWidth() || authLost || retryStarted || isRetryNavigation()) return
+    if (!isRealUiMounted()) {
+      // A freshly streamed launch already carries the verified tail; a stale
+      // pre-mount tab still recovers with the guarded reload.
+      if (window.__DSH_PWA__ && window.__DSH_PWA__.shellChecked) return
+      reloadOnce()
+      return
+    }
+    if (isIdleOnHome()) {
+      pendingShellUpdate = false
+      hideUpdateBanner()
+      reloadOnce()
+      return
+    }
+    pendingShellUpdate = true
+    showUpdateBanner()
+    startPendingShellWatcher()
   }
 
   function installBootConnectionGuard() {

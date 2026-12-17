@@ -3,6 +3,7 @@
 const SHELL_CACHE = 'dsh-mobile-pwa-shell-v7'
 const RUNTIME_CACHE = 'dsh-mobile-pwa-runtime-v4'
 const META_CACHE = 'dsh-mobile-pwa-meta-v1'
+const PLUGIN_CACHE = 'dsh-mobile-pwa-plugins-v1'
 // v3 pages can start a second session list from inline code before validation.
 const NAV_CACHE = 'dsh-mobile-pwa-nav-v4'
 const META_KEY = '/__dsh_pwa_meta.json'
@@ -50,6 +51,24 @@ function isImmutableUrl(url) {
   return isContentAddressedAsset(url.pathname) ||
     (IMMUTABLE_PLUGIN_RE.test(url.pathname) && IMMUTABLE_REV_RE.test(url.search))
 }
+function isPluginComboUrl(url) {
+  return url.pathname === '/plugins/' && url.search.indexOf('??') === 0 && IMMUTABLE_REV_RE.test(url.search)
+}
+function retryModeOf(req) {
+  try {
+    if (!req || !req.referrer || !String(req.referrer).startsWith(self.location.origin + '/?')) return ''
+    return new URL(req.referrer).searchParams.get('__dsh_pwa_retry') || ''
+  } catch (e) { return '' }
+}
+function shouldReloadImmutableRequest(req, url) {
+  const mode = retryModeOf(req)
+  if (mode === '') return false
+  const bootstrap = url.pathname === '/plugins/' && url.search.indexOf('??@deepseek-ai/dsh-client-modules/client.js&') === 0
+  const indexEntry = /^\/assets\/index-[\w-]+\.js$/.test(url.pathname)
+  if (bootstrap) return mode === '1' || mode === '2'
+  if (indexEntry) return mode === '2'
+  return false
+}
 // cacheFirst only stores what the URL claims to be. A 200 HTML/SPA-fallback or
 // error page served at an asset URL (deploy race, login wall, revoked device)
 // must never become a permanent "asset" in CacheStorage.
@@ -67,6 +86,326 @@ function immutablePayloadOk(url, res) {
   // that type.
   if (/\.(?:woff2?|ttf|otf|eot)$/.test(url.pathname)) return ct.indexOf('font/') === 0 || ct.indexOf('application/octet-stream') === 0
   return ct.indexOf('image/') === 0 || ct.indexOf('application/octet-stream') === 0
+}
+
+// ---- per-plugin boot cache --------------------------------------------------
+// DSH ships its boot graph as `globalThis["__DSH_BOOT__"] = {...}` in the
+// index HTML. Each plugin entry has an (id, rev) identity; the combo batch URL
+// only carries a combined revision. Splitting batches into per-entry cache
+// records lets a restarted host reuse unchanged plugin bytes even when its
+// batch order or combined revision changed.
+function normalizeManifestRoute(raw) {
+  try {
+    const parsed = new URL(String(raw || ''), self.location.origin + '/')
+    return parsed.pathname + parsed.search
+  } catch (e) { return '' }
+}
+function extractBootManifest(html) {
+  try {
+    const text = String(html || '')
+    const marker = /globalThis\[\s*["']__DSH_BOOT__["']\s*\]\s*=\s*/.exec(text)
+    if (!marker) return null
+    const start = marker.index + marker[0].length
+    const end = text.indexOf('</script>', start)
+    if (end < 0) return null
+    const raw = text.slice(start, end).trim()
+    if (!raw || raw.charAt(0) !== '{') return null
+    const graph = JSON.parse(raw)
+    if (!graph || typeof graph !== 'object' || !Array.isArray(graph.entries) || !Array.isArray(graph.batches)) return null
+    const entries = new Map()
+    for (const row of graph.entries) {
+      if (!row || typeof row.id !== 'string' || typeof row.rev !== 'string') continue
+      entries.set(row.id, { id: row.id, rev: row.rev, url: typeof row.url === 'string' ? row.url : '' })
+    }
+    if (entries.size === 0) return null
+    const batches = new Map()
+    for (const batch of graph.batches) {
+      if (!batch || typeof batch.url !== 'string' || !Array.isArray(batch.entries)) continue
+      const key = normalizeManifestRoute(batch.url)
+      if (!key || key.indexOf('/plugins/') !== 0) continue
+      const ids = []
+      let valid = true
+      for (const id of batch.entries) {
+        if (typeof id !== 'string' || !entries.has(id)) { valid = false; break }
+        ids.push(id)
+      }
+      if (!valid || ids.length === 0) continue
+      batches.set(key, ids)
+    }
+    const singles = new Map()
+    entries.forEach((entry) => {
+      const rawUrl = entry.url || ('plugins/??' + entry.id + '/client.js&rev=' + entry.rev)
+      const key = normalizeManifestRoute(rawUrl)
+      if (key) singles.set(key, [entry.id])
+    })
+    return { rev: typeof graph.rev === 'string' ? graph.rev : '', entries, batches, singles }
+  } catch (e) { return null }
+}
+let activeBoot = null
+function rememberActiveBoot(html) {
+  const boot = extractBootManifest(html)
+  if (boot) activeBoot = boot
+  return boot
+}
+async function getActiveBoot() {
+  if (activeBoot) return activeBoot
+  try {
+    const cache = await caches.open(NAV_CACHE)
+    const cached = await cache.match(APP_SHELL_KEY)
+    if (cached && typeof cached.text === 'function') {
+      const boot = extractBootManifest(await cached.text())
+      if (boot) { activeBoot = boot; return boot }
+    }
+  } catch (e) {}
+  return null
+}
+function resolveBootEntriesForCombo(boot, url) {
+  if (!boot) return null
+  const key = url.pathname + url.search
+  const ids = boot.batches.get(key) || boot.singles.get(key) || null
+  if (!ids) return null
+  const entries = []
+  for (const id of ids) {
+    const row = boot.entries.get(id)
+    if (!row) return null
+    entries.push({ id: row.id, rev: row.rev })
+  }
+  return entries
+}
+function pluginCacheUrl(id, rev) {
+  return self.location.origin + '/plugins/??' + id + '/client.js&rev=' + rev
+}
+function isJsPayload(res) {
+  const ct = responseContentType(res).toLowerCase()
+  return ct.indexOf('javascript') !== -1 || ct.indexOf('ecmascript') !== -1
+}
+function parsePartMeta(header) {
+  if (typeof header !== 'string' || header === '') return null
+  try {
+    const meta = JSON.parse(header)
+    if (!Array.isArray(meta) || meta.length === 0) return null
+    const out = []
+    for (const item of meta) {
+      if (!item || typeof item.id !== 'string' || typeof item.rev !== 'string') return null
+      if (item.id === '' || item.rev === '') return null
+      out.push({ id: item.id, rev: item.rev })
+    }
+    return out
+  } catch (e) { return null }
+}
+function parsePartLengths(header) {
+  if (typeof header !== 'string' || header === '') return null
+  const pieces = header.split(',')
+  const out = []
+  for (const piece of pieces) {
+    const trimmed = piece.trim()
+    if (!/^\d+$/.test(trimmed)) return null
+    out.push(Number(trimmed))
+  }
+  return out.length ? out : null
+}
+function splitPartsBuffer(buffer, lengths) {
+  if (!lengths || !lengths.length) return null
+  const bytes = new Uint8Array(buffer)
+  const sepLen = 3
+  let expected = sepLen * (lengths.length - 1)
+  for (const len of lengths) expected += len
+  if (bytes.length !== expected) return null
+  const parts = []
+  let offset = 0
+  for (let i = 0; i < lengths.length; i += 1) {
+    parts.push(bytes.slice(offset, offset + lengths[i]))
+    offset += lengths[i]
+    if (i < lengths.length - 1) {
+      if (bytes[offset] !== 10 || bytes[offset + 1] !== 59 || bytes[offset + 2] !== 10) return null
+      offset += sepLen
+    }
+  }
+  return parts
+}
+async function storePluginParts(meta, parts, epoch) {
+  if (epoch !== pairingEpoch) return
+  if (!meta || !parts || meta.length !== parts.length) return
+  let cache
+  try { cache = await caches.open(PLUGIN_CACHE) } catch (e) { return }
+  for (let i = 0; i < meta.length; i += 1) {
+    if (epoch !== pairingEpoch) return
+    try {
+      await cache.put(pluginCacheUrl(meta[i].id, meta[i].rev), new Response(parts[i], {
+        headers: { 'Content-Type': 'text/javascript; charset=utf-8' }
+      }))
+    } catch (e) {}
+  }
+}
+async function splitComboResponseIntoParts(res, epoch) {
+  const meta = parsePartMeta(responseHeader(res, 'x-dsh-part-meta'))
+  const lengths = parsePartLengths(responseHeader(res, 'x-dsh-part-lengths'))
+  if (!meta || !lengths || meta.length !== lengths.length) return null
+  if (typeof res.arrayBuffer !== 'function') return null
+  const buf = await res.arrayBuffer()
+  const parts = splitPartsBuffer(buf, lengths)
+  if (!parts) return null
+  await storePluginParts(meta, parts, epoch)
+  return { meta, parts }
+}
+function responseHeader(res, name) {
+  try { return res && res.headers && typeof res.headers.get === 'function' ? res.headers.get(name) : null } catch (e) { return null }
+}
+function concatPluginParts(parts) {
+  const sep = new Uint8Array([10, 59, 10])
+  let total = parts.length > 1 ? sep.length * (parts.length - 1) : 0
+  for (const part of parts) total += part.length
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (let i = 0; i < parts.length; i += 1) {
+    out.set(parts[i], offset)
+    offset += parts[i].length
+    if (i < parts.length - 1) {
+      out.set(sep, offset)
+      offset += sep.length
+    }
+  }
+  return out
+}
+function assembleComboResponse(parts) {
+  return new Response(concatPluginParts(parts), {
+    status: 200,
+    headers: { 'Content-Type': 'text/javascript; charset=utf-8' }
+  })
+}
+async function readPluginParts(cache, entries) {
+  const parts = new Array(entries.length)
+  const misses = []
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]
+    let hit = null
+    try { hit = await cache.match(pluginCacheUrl(entry.id, entry.rev)) } catch (e) {}
+    if (hit && hit.ok && isJsPayload(hit) && typeof hit.arrayBuffer === 'function') {
+      try {
+        parts[i] = new Uint8Array(await hit.arrayBuffer())
+        continue
+      } catch (e) {}
+    }
+    misses.push({ index: i, entry })
+  }
+  return { parts, misses }
+}
+async function fetchMissingDirect(misses, event, epoch) {
+  const fetched = new Map()
+  for (const miss of misses) {
+    try {
+      const url = pluginCacheUrl(miss.entry.id, miss.entry.rev)
+      const request = typeof Request === 'function' ? new Request(url, { credentials: 'same-origin' }) : url
+      const res = await fetch(request)
+      if (!res || !res.ok || !isJsPayload(res) || typeof res.arrayBuffer !== 'function') continue
+      const part = new Uint8Array(await res.arrayBuffer())
+      fetched.set(miss.entry.id + '\u0000' + miss.entry.rev, part)
+      if (event && typeof event.waitUntil === 'function') {
+        event.waitUntil(storePluginParts([miss.entry], [part], epoch))
+      }
+    } catch (e) {}
+  }
+  return fetched.size === misses.length ? fetched : null
+}
+async function fetchMissingDelta(misses, event, epoch) {
+  try {
+    const url = self.location.origin + '/lan-gate/plugin-delta'
+    const body = JSON.stringify(misses.map((miss) => ({ id: miss.entry.id, rev: miss.entry.rev })))
+    const init = {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body
+    }
+    const request = typeof Request === 'function' ? new Request(url, init) : { url, method: 'POST', headers: init.headers, body }
+    const res = await fetch(request)
+    if (!res || !res.ok || typeof res.arrayBuffer !== 'function') return null
+    const meta = parsePartMeta(responseHeader(res, 'x-dsh-part-meta'))
+    const lengths = parsePartLengths(responseHeader(res, 'x-dsh-part-lengths'))
+    if (!meta || !lengths || meta.length !== lengths.length || meta.length !== misses.length) return null
+    const parts = splitPartsBuffer(await res.arrayBuffer(), lengths)
+    if (!parts) return null
+    const map = new Map()
+    for (let i = 0; i < meta.length; i += 1) {
+      map.set(meta[i].id + '\u0000' + meta[i].rev, parts[i])
+    }
+    for (const miss of misses) {
+      if (!map.has(miss.entry.id + '\u0000' + miss.entry.rev)) return null
+    }
+    if (event && typeof event.waitUntil === 'function') {
+      event.waitUntil(storePluginParts(meta, parts, epoch))
+    }
+    return map
+  } catch (e) { return null }
+}
+async function fetchComboWithParts(req, url, event, epoch, retry) {
+  const init = {
+    method: 'GET',
+    credentials: 'same-origin',
+    headers: { 'X-DSH-Want-Parts': '1' }
+  }
+  if (retry) init.cache = 'reload'
+  const request = typeof Request === 'function' ? new Request(url.href, init) : url.href
+  let res
+  try { res = await fetch(request) } catch (e) { throw e }
+  if (res && res.ok && !isEndlessResponse(res) && immutablePayloadOk(url, res)) {
+    const metaHeader = responseHeader(res, 'x-dsh-part-meta')
+    const lengthsHeader = responseHeader(res, 'x-dsh-part-lengths')
+    if (metaHeader && lengthsHeader) {
+      const clone = typeof res.clone === 'function' ? res.clone() : res
+      const split = splitComboResponseIntoParts(clone, epoch).catch(() => null)
+      if (event && typeof event.waitUntil === 'function') event.waitUntil(split)
+    } else {
+      try {
+        const cache = await caches.open(RUNTIME_CACHE)
+        cache.put(url.href, typeof res.clone === 'function' ? res.clone() : res).catch(() => {})
+      } catch (e) {}
+    }
+  }
+  return res
+}
+async function handlePluginComboRequest(req, url, event) {
+  const retry = shouldReloadImmutableRequest(req, url)
+  const boot = await getActiveBoot()
+  const entries = boot ? resolveBootEntriesForCombo(boot, url) : null
+  if (!entries) {
+    const epoch = pairingEpoch
+    return cacheFirst(req, RUNTIME_CACHE, (res) => immutablePayloadOk(url, res), retry, (res) => {
+      const metaHeader = responseHeader(res, 'x-dsh-part-meta')
+      const lengthsHeader = responseHeader(res, 'x-dsh-part-lengths')
+      if (metaHeader && lengthsHeader && typeof res.clone === 'function') {
+        const split = splitComboResponseIntoParts(res.clone(), epoch).catch(() => null)
+        if (event && typeof event.waitUntil === 'function') event.waitUntil(split)
+      }
+    })
+  }
+  const epoch = pairingEpoch
+  const cache = await caches.open(PLUGIN_CACHE)
+  const hits = await readPluginParts(cache, entries)
+  if (hits.misses.length === 0) return assembleComboResponse(hits.parts)
+  try {
+    const runtime = await caches.open(RUNTIME_CACHE)
+    const whole = await runtime.match(url.href)
+    if (whole && whole.ok && immutablePayloadOk(url, whole)) return whole
+  } catch (e) {}
+  const misses = hits.misses
+  const canPartial = entries.length <= 40 && misses.length * 100 <= entries.length * 40
+  if (canPartial) {
+    const fetched = misses.length <= 2
+      ? await fetchMissingDirect(misses, event, epoch)
+      : await fetchMissingDelta(misses, event, epoch)
+    if (fetched) {
+      const parts = hits.parts.slice()
+      for (const miss of misses) {
+        const key = miss.entry.id + '\u0000' + miss.entry.rev
+        const part = fetched.get(key)
+        if (!part) return fetchComboWithParts(req, url, event, epoch, retry)
+        parts[miss.index] = part
+      }
+      return assembleComboResponse(parts)
+    }
+  }
+  return fetchComboWithParts(req, url, event, epoch, retry)
 }
 
 const T = (String((typeof navigator !== 'undefined' && navigator.language) || '').toLowerCase().indexOf('zh') === 0 ? {
@@ -110,7 +449,7 @@ self.addEventListener('activate', (event) => {
     caches.keys().then((keys) =>
       Promise.all(
         keys
-          .filter((k) => k !== SHELL_CACHE && k !== RUNTIME_CACHE && k !== META_CACHE && k !== NAV_CACHE)
+          .filter((k) => k !== SHELL_CACHE && k !== RUNTIME_CACHE && k !== META_CACHE && k !== NAV_CACHE && k !== PLUGIN_CACHE)
           .map((k) => caches.delete(k))
       )
     ).then(() => self.clients.claim())
@@ -162,14 +501,16 @@ self.addEventListener('fetch', (event) => {
     return
   }
 
+  if (req.method === 'GET' && isPluginComboUrl(url)) {
+    event.respondWith(handlePluginComboRequest(req, url, event))
+    return
+  }
+
   if (req.method === 'GET' && isImmutableUrl(url)) {
     // A network retry of the HTML alone can replay the same broken bootstrap
     // from CacheStorage or the browser's immutable HTTP cache.
     // Leave already validated chunks alone on a congested tunnel.
-    const retry = req.referrer && req.referrer.startsWith(self.location.origin + '/?') &&
-      new URL(req.referrer).searchParams.get('__dsh_pwa_retry') === '1' &&
-      (url.pathname === '/plugins/' && url.search.startsWith('??@deepseek-ai/dsh-client-modules/client.js&') ||
-        /^\/assets\/index-[\w-]+\.js$/.test(url.pathname))
+    const retry = shouldReloadImmutableRequest(req, url)
     event.respondWith(cacheFirst(req, RUNTIME_CACHE, (res) => immutablePayloadOk(url, res), retry))
     return
   }
@@ -217,7 +558,7 @@ async function staleWhileRevalidate(req, cacheName, event, accept) {
   return net
 }
 
-async function cacheFirst(req, cacheName, accept, reload) {
+async function cacheFirst(req, cacheName, accept, reload, onResponse) {
   const cache = await caches.open(cacheName)
   if (!reload) {
     const cached = await cache.match(req)
@@ -234,6 +575,9 @@ async function cacheFirst(req, cacheName, accept, reload) {
     res = await fetch(request)
   }
   if (res && res.ok && !isEndlessResponse(res) && (!accept || accept(res))) {
+    if (onResponse) {
+      try { onResponse(res) } catch (e) {}
+    }
     cache.put(req, res.clone()).catch(() => {})
   }
   return res
@@ -476,16 +820,38 @@ async function prewarmImmutableUrls(urls, epoch) {
   } catch (e) {}
 }
 
-function describeAppShell(text) {
+function stylesheetSignature(html) {
+  const hrefs = []
+  const re = /<link\b[^>]*>/gi
+  let m
+  while ((m = re.exec(String(html || '')))) {
+    const tag = m[0]
+    if (!/\brel\s*=\s*["']?stylesheet\b/i.test(tag) && !/\bas\s*=\s*["']?style\b/i.test(tag)) continue
+    const href = /\bhref\s*=\s*["']([^"']+)["']/i.exec(tag)
+    if (href) hrefs.push(href[1].replace(/&amp;/g, '&'))
+  }
+  return hrefs.join('|')
+}
+
+function describeAppShell(text, etag) {
   const html = sanitizeShellHtml(text)
   const urls = extractImmutableUrlsFromHtml(html)
-  return { html, urls, signature: urls.join('|') }
+  return {
+    html,
+    urls,
+    signature: urls.join('|'),
+    etag: etag || '',
+    boot: extractBootManifest(html),
+    styles: stylesheetSignature(html),
+    parts: splitLaunchHtml(text)
+  }
 }
 
 // A navigation and a warm-up write exactly the same sanitized document.
 // A write failure cannot undo a successful version check.
 async function cacheAppShell(shell, notify, epoch) {
   if (epoch !== pairingEpoch) return
+  if (shell && shell.boot) activeBoot = shell.boot
   let changed = false
   try {
     const cache = await caches.open(NAV_CACHE)
@@ -495,12 +861,14 @@ async function cacheAppShell(shell, notify, epoch) {
       changed = Boolean(signature && signature !== shell.signature)
     }
     if (epoch !== pairingEpoch) return
+    const shellHeaders = {
+      'Content-Type': 'text/html; charset=utf-8',
+      'X-DSH-SW-Shell': '1',
+      'X-DSH-SW-Assets': shell.signature
+    }
+    if (shell.etag) shellHeaders['ETag'] = shell.etag
     await cache.put(APP_SHELL_KEY, new Response(shell.html, {
-      headers: {
-        'Content-Type': 'text/html; charset=utf-8',
-        'X-DSH-SW-Shell': '1',
-        'X-DSH-SW-Assets': shell.signature
-      }
+      headers: shellHeaders
     }))
   } catch (e) { /* CacheStorage can be full or disabled. */ }
   if (epoch !== pairingEpoch) return
@@ -512,7 +880,10 @@ async function storeAppShellIfValid(res) {
   const epoch = pairingEpoch
   try {
     const text = await res.text()
-    if (isSpaShellHtml(res, text)) await cacheAppShell(describeAppShell(text), false, epoch)
+    if (isSpaShellHtml(res, text)) {
+      const etag = res && res.headers && typeof res.headers.get === 'function' ? res.headers.get('etag') : null
+      await cacheAppShell(describeAppShell(text, etag), false, epoch)
+    }
   } catch (e) {}
 }
 
@@ -533,7 +904,7 @@ async function notifyAuthLost() {
   // Drop the cache handles themselves. An already issued put can still
   // finish on the old handle, but the next device will not see its result.
   pairingEpoch++
-  await Promise.allSettled([caches.delete(NAV_CACHE), caches.delete(RUNTIME_CACHE)])
+  await Promise.allSettled([caches.delete(NAV_CACHE), caches.delete(RUNTIME_CACHE), caches.delete(PLUGIN_CACHE)])
   await broadcastToClients({ type: 'dsh-pwa-auth-lost' })
 }
 
@@ -542,13 +913,19 @@ let unreachable = false
 
 async function revalidateAppShell(handoff) {
   const rootUrl = self.location.origin + '/'
+  const cachedShell = await caches.open(NAV_CACHE).then((cache) => cache.match(APP_SHELL_KEY)).catch(() => null)
+  const cachedEtag = cachedShell && cachedShell.headers && typeof cachedShell.headers.get === 'function'
+    ? cachedShell.headers.get('etag')
+    : null
   const rootReq = typeof Request === 'function'
     ? new Request(rootUrl, { credentials: 'same-origin', cache: 'no-store', headers: { accept: 'text/html' } })
     : { url: rootUrl, method: 'GET', mode: 'navigate', headers: { accept: 'text/html' } }
   if (rootReq.headers && typeof rootReq.headers.set === 'function') {
     rootReq.headers.set('x-dsh-sw-revalidate', '1')
+    if (cachedEtag) rootReq.headers.set('if-none-match', cachedEtag)
   } else if (rootReq.headers) {
     rootReq.headers['x-dsh-sw-revalidate'] = '1'
+    if (cachedEtag) rootReq.headers['if-none-match'] = cachedEtag
   }
   try {
     let res = await fetch(rootReq)
@@ -571,9 +948,16 @@ async function revalidateAppShell(handoff) {
       await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'unreachable', reason })
       return null
     }
+    if (res.status === 304) {
+      if (!cachedEtag) return null
+      return { unchanged: true, etag: cachedEtag, urls: [], signature: '', styles: '', parts: null }
+    }
     if (!res.ok || !isHtmlResponse(res) || typeof res.text !== 'function') return null
     const text = await res.text()
-    if (isSpaShellHtml(res, text)) return describeAppShell(text)
+    if (isSpaShellHtml(res, text)) {
+      const etag = res.headers && typeof res.headers.get === 'function' ? res.headers.get('etag') : null
+      return describeAppShell(text, etag)
+    }
     if (text.indexOf('data-dsh-tap-through') === -1) await notifyAuthLost()
     return null
   } catch (e) {
@@ -596,6 +980,13 @@ function refreshAppShell(event, handoff) {
   const checked = shared || activeRevalidation
   const background = checked.then(async (current) => {
     if (!current) return
+    if (current.unchanged) {
+      if (!shared && unreachable) {
+        unreachable = false
+        await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'reachable' })
+      }
+      return
+    }
     // A warm tab can miss the broadcast while its inline script is still parsing.
     const entry = event.data && event.data.entry
     if (entry && event.source && !current.urls.includes(entry) &&
@@ -619,10 +1010,17 @@ function splitLaunchHtml(html) {
   const end = html.lastIndexOf('</body>')
   if (end < 0 || !html.includes('id="dsh-zen-boot"')) return null
   const body = html.slice(0, end)
-  const entry = /<script\b(?=[^>]*\stype\s*=\s*["']module["'])[^>]*\ssrc\s*=\s*["'](?:\.\/|\/)?assets\/index-[\w-]+\.js["'][^>]*>\s*<\/script>/i.exec(body)
+  let shellBody = body
+  let bootScript = ''
+  const bootMatch = /<script\b[^>]*>\s*globalThis\[\s*["']__DSH_BOOT__["']\s*\]\s*=[\s\S]*?<\/script>/i.exec(shellBody)
+  if (bootMatch) {
+    bootScript = bootMatch[0]
+    shellBody = shellBody.replace(bootMatch[0], '')
+  }
+  const entry = /<script\b(?=[^>]*\stype\s*=\s*["']module["'])[^>]*\ssrc\s*=\s*["'](?:\.\/|\/)?assets\/index-[\w-]+\.js["'][^>]*>\s*<\/script>/i.exec(shellBody)
   if (!entry) return null
-  const bootstrap = /<script\b[^>]*\ssrc\s*=\s*["'](?:\.\/|\/)?plugins\/\?\?@deepseek-ai\/dsh-client-modules\/client\.js&(?:amp;)?rev=[a-f0-9]+["'][^>]*>\s*<\/script>/i.exec(body)
-  const shell = (bootstrap ? body.replace(bootstrap[0], '') : body).replace(entry[0], '')
+  const bootstrap = /<script\b[^>]*\ssrc\s*=\s*["'](?:\.\/|\/)?plugins\/\?\?@deepseek-ai\/dsh-client-modules\/client\.js&(?:amp;)?rev=[a-f0-9]+["'][^>]*>\s*<\/script>/i.exec(shellBody)
+  const shell = (bootstrap ? shellBody.replace(bootstrap[0], '') : shellBody).replace(entry[0], '')
   if (/<script\b[^>]*\ssrc\s*=/i.test(shell)) return null
   // WebKit's preload scanner fetches retired batches as soon as it sees
   // the link, even when the corresponding script has not been released.
@@ -632,14 +1030,15 @@ function splitLaunchHtml(html) {
     hints.push(tag)
     return ''
   })
-  return { splash, scripts: hints.join('') + (bootstrap ? bootstrap[0] : '') + entry[0], suffix: html.slice(end) }
+  return { splash, scripts: bootScript + hints.join('') + (bootstrap ? bootstrap[0] : '') + entry[0], suffix: html.slice(end) }
 }
 
 async function serveCachedLaunch(cached, handoff, event) {
   const checked = refreshAppShell(event, handoff)
   const html = await cached.text()
+  rememberActiveBoot(html)
   const parts = splitLaunchHtml(html)
-  const signature = extractImmutableUrlsFromHtml(html).join('|')
+  const cachedStyles = stylesheetSignature(sanitizeShellHtml(html))
   const retry = '<script>location.replace("/?__dsh_pwa_retry=1")</script>'
   // Streaming changes only when the splash paints. Both paths use the same
   // launch decision, including on a timeout while the HMR socket is live.
@@ -648,10 +1047,21 @@ async function serveCachedLaunch(cached, handoff, event) {
     const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve(null), 8000) })
     const current = await Promise.race([checked, timeout]).finally(() => clearTimeout(timer))
     if (current === null) return retry + (parts ? parts.suffix : '')
-    if (!parts) return current ? current.html : html
-    if (current && current.signature !== signature) return retry + parts.suffix
-    const verified = current ? '<script>if(window.__DSH_PWA__)window.__DSH_PWA__.shellChecked=true</script>' : ''
-    return verified + parts.scripts + parts.suffix
+    if (!current) return parts ? parts.scripts + parts.suffix : html
+    if (!parts) {
+      if (current.unchanged) return html
+      return current && current.html ? current.html : html
+    }
+    const verified = '<script>if(window.__DSH_PWA__)window.__DSH_PWA__.shellChecked=true</script>'
+    if (current.unchanged) return verified + parts.scripts + parts.suffix
+    if (current.boot) activeBoot = current.boot
+    else if (current.html) rememberActiveBoot(current.html)
+    // Unchanged stylesheets keep the first-frame CSS valid, so the fresh boot
+    // manifest and script tail can replace the cached ones in the same stream.
+    if (current.styles !== cachedStyles) return retry + parts.suffix
+    const freshParts = current.parts || splitLaunchHtml(current.html)
+    if (!freshParts) return retry + parts.suffix
+    return verified + freshParts.scripts + parts.suffix
   }
   if (!parts || typeof ReadableStream !== 'function' || typeof TextEncoder !== 'function') {
     return new Response((parts ? parts.splash : '') + await finish(), { headers: cached.headers })

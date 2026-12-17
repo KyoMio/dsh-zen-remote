@@ -261,6 +261,8 @@ test('sw: a rejected icon handoff cannot launch the cached app, and HTML cannot 
   }
 
   await dispatch({ method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const pluginStore = await caches.open('dsh-mobile-pwa-plugins-v1')
+  await pluginStore.put(ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111', new Response('/*part*/', { headers: { 'Content-Type': 'text/javascript' } }))
   const handoffRes = await dispatch({ method: 'GET', url: ORIGIN + '/lan-gate/pwa-handoff?t=tokabc', mode: 'navigate' })
   const body = await handoffRes.text()
   assert.match(body, /id="dsh-zen-boot"/)
@@ -268,6 +270,8 @@ test('sw: a rejected icon handoff cannot launch the cached app, and HTML cannot 
   assert.match(body, /__dsh_pwa_retry=1/)
   assert.ok(fetchCalls.includes(ORIGIN + '/lan-gate/pwa-handoff?t=tokabc'), 'background handoff request still reaches gateway')
   assert.ok(deletedCaches.includes('dsh-mobile-pwa-runtime-v4'), 'auth loss drops RUNTIME_CACHE')
+  assert.ok(deletedCaches.includes('dsh-mobile-pwa-plugins-v1'), 'auth loss drops PLUGIN_CACHE')
+  assert.equal(cacheStores.has('dsh-mobile-pwa-plugins-v1'), false, 'PLUGIN_CACHE entries are removed on revocation')
 
   await dispatch({ method: 'GET', url: ORIGIN + '/pwa/app.css', mode: 'cors' })
   await dispatch({ method: 'GET', url: ORIGIN + '/pwa/app.css', mode: 'cors' })
