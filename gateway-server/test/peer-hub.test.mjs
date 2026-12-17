@@ -4141,12 +4141,12 @@ describe('T8：gateway-relay-backpressure-perf（控制帧免限速、背压、�
       await gwUntrusted.close();
     }
 
-    // 2b) With trustedProxies: valid IPv4/IPv6 X-Real-IP isolated; malformed/comma-list/XFF/CF fallback to socketIp
+    // 2b) With CIDR trustedProxies: valid IPv4/IPv6 X-Real-IP isolated; malformed/comma-list/XFF/CF fallback to socketIp
     const gwTrusted = await startGateway({
       preAuthTimeoutMs: 5_000,
       maxPreAuthSockets: 10,
       maxPreAuthPerIp: 1,
-      trustedProxies: ['127.0.0.1'],
+      trustedProxies: ['127.0.0.0/8'],
     });
     try {
       const openWithHeaders = (headers) => new Promise((resolve, reject) => {
@@ -4188,6 +4188,28 @@ describe('T8：gateway-relay-backpressure-perf（控制帧免限速、背压、�
       await Promise.all([wsClosed(c1), wsClosed(c2), wsClosed(cFallback)]);
     } finally {
       await gwTrusted.close();
+    }
+
+    // 2c) With cloudflare keyword expansion + loopback: proxy trust still applies
+    const gwCloudflare = await startGateway({
+      preAuthTimeoutMs: 5_000,
+      maxPreAuthSockets: 10,
+      maxPreAuthPerIp: 1,
+      trustedProxies: ['cloudflare', '127.0.0.1'],
+    });
+    try {
+      const client = await new Promise((resolve, reject) => {
+        const ws = new WebSocket(gwCloudflare.base.replace(/^http/, 'ws') + '/peer/v1/ws', {
+          headers: { 'x-real-ip': '198.51.100.44' },
+        });
+        ws.once('open', () => resolve(ws));
+        ws.once('error', reject);
+      });
+      assert.equal(gwCloudflare.hub.preAuthCountByIp.get('198.51.100.44'), 1);
+      client.close();
+      await wsClosed(client);
+    } finally {
+      await gwCloudflare.close();
     }
   });
 });
