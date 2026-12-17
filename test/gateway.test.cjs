@@ -1679,3 +1679,250 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
   assert.equal(enIdle.findById(enIdle.body, 'dsh-zen-update-banner'), null, 'idle Home reloads without a banner')
   assert.deepStrictEqual(enIdle.navigations, ['/?__dsh_pwa_retry=1'])
 })
+
+test('in-app WebView pre-intercept leaves one-time hosted ticket/grant and handoff credentials unconsumed', async (t) => {
+  let verifyCalls = 0
+  const verifier = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      verifyCalls += 1
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, sameAccount: false }))
+    })
+  })
+  await new Promise((resolve, reject) => {
+    verifier.on('error', reject)
+    verifier.listen(0, '127.0.0.1', resolve)
+  })
+  const gw = startGateway(0, sharedUpstream.address().port, {
+    LAN_GATE_HOSTED_SECRET: 'test-hosted-secret',
+    LAN_GATE_HOSTED_MODE: 'gateway-tls',
+    LAN_GATE_HOSTED_ROUTE_ID: 'route-kmn35',
+    LAN_GATE_HOSTED_FQDN: 'd-kmn35.example.test',
+    LAN_GATE_HOSTED_GRANT_VERIFY_URL: 'http://127.0.0.1:' + verifier.address().port + '/verify',
+  })
+  t.after(async () => {
+    await stopAll({ close: (cb) => verifier.close(cb) }, gw.child)
+  })
+  const port = await gw.ready
+
+  const wechatUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50'
+  const qqUa = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Mobile Safari/537.36 MQQBrowser/14.5 QQ/9.0'
+  const feishuUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Lark/7.0'
+  const safariUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1'
+
+  const ticket = JSON.parse((await request(port, {
+    method: 'POST', path: '/lan-gate/hosted/preapproved-ticket', body: { name: 'WebView phone' },
+  })).body).ticket
+  assert.ok(ticket)
+
+  for (const [ua, lang, expected] of [
+    [wechatUa, 'zh-CN,zh;q=0.9', '请改用系统浏览器打开'],
+    [qqUa, 'en-US,en;q=0.9', 'Open in your system browser'],
+    [feishuUa, 'zh-CN,zh;q=0.9', '请改用系统浏览器打开'],
+  ]) {
+    const r = await request(port, {
+      path: `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket)}`,
+      headers: { ...REMOTE_HEADERS, 'user-agent': ua, accept: 'text/html', 'accept-language': lang },
+    })
+    assert.equal(r.status, 200, `WebView ${ua} gets the escape page`)
+    assert.match(String(r.headers['cache-control'] || ''), /no-store/)
+    assert.match(r.body, new RegExp(expected))
+    assert.match(r.body, /复制链接|Copy link/)
+    assert.equal(r.headers['set-cookie'], undefined, 'WebView escape page must not issue a device cookie')
+  }
+  const safariTicket = await request(port, {
+    path: `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket)}`,
+    headers: { ...REMOTE_HEADERS, 'user-agent': safariUa, accept: 'text/html' },
+  })
+  assert.equal(safariTicket.status, 303, 'the untouched ticket still redeems in Safari')
+  assert.equal(safariTicket.headers.location, '/')
+  assert.match(String(safariTicket.headers['set-cookie']?.[0] || ''), /^lg_device=/)
+
+  const ticket2 = JSON.parse((await request(port, {
+    method: 'POST', path: '/lan-gate/hosted/preapproved-ticket', body: { name: 'API phone' },
+  })).body).ticket
+  const apiRes = await request(port, {
+    path: `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket2)}`,
+    headers: { ...REMOTE_HEADERS, 'user-agent': wechatUa, accept: 'application/json' },
+  })
+  assert.equal(apiRes.status, 200, 'explicit JSON API calls bypass the HTML pre-intercept')
+  assert.equal(JSON.parse(apiRes.body).ok, true)
+
+  for (const ua of [wechatUa, qqUa, feishuUa]) {
+    const r = await request(port, {
+      path: '/lan-gate/hosted/redeem?grant=g-kmn35',
+      headers: { ...REMOTE_HEADERS, 'user-agent': ua, accept: 'text/html' },
+    })
+    assert.equal(r.status, 200)
+    assert.match(r.body, /复制链接|Copy link/)
+  }
+  assert.equal(verifyCalls, 0, 'WebView must not call verifyHostedGrantCallback')
+  const safariGrant = await request(port, {
+    path: '/lan-gate/hosted/redeem?grant=g-kmn35',
+    headers: { ...REMOTE_HEADERS, 'user-agent': safariUa, accept: 'text/html' },
+  })
+  assert.equal(safariGrant.status, 200)
+  assert.equal(verifyCalls, 1, 'Safari consumes the untouched grant')
+  assert.match(safariGrant.body, /Waiting for desktop approval|等待桌面端确认/)
+
+  const { cookie } = await pairDevice(port, 'HandoffPhone')
+  const htmlRes = await request(port, {
+    path: '/',
+    headers: { ...REMOTE_HEADERS, cookie, accept: 'text/html', 'user-agent': safariUa },
+  })
+  assert.equal(htmlRes.status, 200)
+  const handoffMatch = /\/pwa\/manifest\.json\?handoff=([^"&]+)/.exec(htmlRes.body)
+  assert.ok(handoffMatch, 'authenticated page embeds a handoff token')
+  const handoff = decodeURIComponent(handoffMatch[1])
+  for (const ua of [wechatUa, qqUa, feishuUa]) {
+    const r = await request(port, {
+      path: `/lan-gate/pwa-handoff?t=${encodeURIComponent(handoff)}`,
+      headers: { ...REMOTE_HEADERS, 'user-agent': ua, accept: 'text/html' },
+    })
+    assert.equal(r.status, 200)
+    assert.match(r.body, /复制链接|Copy link/)
+    assert.equal(r.headers['set-cookie'], undefined, 'WebView handoff escape must not consume the token')
+  }
+  const safariHandoff = await request(port, {
+    path: `/lan-gate/pwa-handoff?t=${encodeURIComponent(handoff)}`,
+    headers: { ...REMOTE_HEADERS, 'user-agent': safariUa, accept: 'text/html' },
+  })
+  assert.equal(safariHandoff.status, 303, 'the untouched handoff token still works in Safari')
+  assert.equal(safariHandoff.headers.location, '/')
+  assert.match(String(safariHandoff.headers['set-cookie']?.[0] || ''), /^lg_device=/)
+
+  const pairLandingWebView = await request(port, {
+    path: '/?code=ABCD2345',
+    headers: { ...REMOTE_HEADERS, 'user-agent': wechatUa, accept: 'text/html', 'accept-language': 'zh-CN,zh;q=0.9' },
+  })
+  assert.equal(pairLandingWebView.status, 200, 'pairing link landing in WebView gets the escape page')
+  assert.match(pairLandingWebView.body, /请改用系统浏览器打开/)
+  const pairLandingSafari = await request(port, {
+    path: '/?code=ABCD2345',
+    headers: { ...REMOTE_HEADERS, 'user-agent': safariUa, accept: 'text/html' },
+  })
+  assert.equal(pairLandingSafari.status, 401, 'system browser still gets the normal pairing page')
+})
+
+test('pwa/inject.js classifies push failures and enables the foreground reminder fallback', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const makeNode = (tag) => {
+    const node = {
+      tagName: String(tag || '').toUpperCase(),
+      children: [],
+      parentNode: null,
+      style: {},
+      innerHTML: '',
+      textContent: '',
+      id: '',
+      attributes: {},
+      listeners: {},
+      setAttribute(k, v) { this.attributes[k] = String(v) },
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) },
+      appendChild(child) { child.parentNode = this; this.children.push(child); return child },
+      remove() {
+        if (this.parentNode) {
+          const idx = this.parentNode.children.indexOf(this)
+          if (idx >= 0) this.parentNode.children.splice(idx, 1)
+          this.parentNode = null
+        }
+      },
+      querySelector() { return null },
+    }
+    return node
+  }
+  const body = makeNode('body')
+  const head = makeNode('head')
+  const docListeners = {}
+  const doc = {
+    title: 'DSH',
+    visibilityState: 'visible',
+    readyState: 'loading',
+    documentElement: { getAttribute: () => null },
+    head,
+    body,
+    activeElement: body,
+    createElement: (tag) => makeNode(tag),
+    addEventListener: (t, fn) => { (docListeners[t] ||= []).push(fn) },
+    getElementById: (id) => body.children.find((c) => c.id === id) || null,
+    querySelector: () => null,
+  }
+  const win = {
+    location: { origin: 'https://d.example', pathname: '/', search: '', href: 'https://d.example/' },
+    matchMedia: () => ({ matches: false }),
+    fetch: async () => new Response('{}', { status: 200 }),
+    Response,
+    URL,
+    PushManager: function PushManager() {},
+    Notification: { permission: 'denied' },
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    sessionStorage: { getItem: () => null, setItem: () => {} },
+    navigator: {
+      language: 'zh-CN',
+      userAgent: 'Mozilla/5.0 (Linux; Android 14)',
+      onLine: true,
+      serviceWorker: {
+        addEventListener: () => {},
+        register: async () => ({}),
+        ready: Promise.resolve({}),
+      },
+    },
+    document: doc,
+    addEventListener: () => {},
+    dispatchEvent: () => true,
+    __DSH_PWA__: { lang: 'zh' },
+  }
+  const sandbox = {
+    window: win,
+    location: win.location,
+    document: doc,
+    navigator: win.navigator,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+    CustomEvent: globalThis.CustomEvent,
+    Response,
+    URL,
+    Date,
+    Math,
+    Object,
+    JSON,
+    Promise,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    console,
+  }
+  vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+  const pwa = win.__DSH_PWA__
+  const classify = pwa.classifyPushFailure
+  assert.equal(typeof classify, 'function')
+  assert.equal(classify(new Error('x'), { isIOS: true, isStandalone: false }), 'unsupported')
+  assert.equal(classify(Object.assign(new Error('denied'), { name: 'NotAllowedError' }), { permission: 'denied' }), 'permission-denied')
+  assert.equal(classify(Object.assign(new Error('bad key'), { name: 'InvalidAccessError' }), { vapidMissing: true }), 'vapid-invalid')
+  assert.equal(classify(Object.assign(new Error('Failed to fetch'), { name: 'AbortError' }), { onLine: true }), 'channel-unreachable')
+  assert.equal(classify(new Error('network down'), { onLine: false }), 'channel-unreachable')
+
+  await pwa.subscribe().then(
+    () => assert.fail('denied permission must reject'),
+    (err) => assert.equal(err.pushReason, 'permission-denied'),
+  )
+  assert.equal(pwa.pushFailure.reason, 'permission-denied')
+  assert.equal(pwa.pushFallback.active, true)
+  pwa.askPush(true)
+  const card = body.children.find((c) => c.id === 'dsh-pwa-notif-hint')
+  assert.ok(card, 'push failure card renders')
+  assert.match(card.innerHTML, /通知权限已被拒绝/)
+  assert.match(card.innerHTML, /Safari \/ Chrome/)
+
+  pwa.remindForeground('会话 A')
+  assert.match(doc.title, /^● /, 'foreground fallback sets a title cue')
+  const reminder = body.children.find((c) => c.id === 'dsh-pwa-foreground-reminder')
+  assert.ok(reminder, 'foreground fallback renders an in-app reminder')
+  assert.match(reminder.textContent, /会话 A/)
+  pwa.pushFallback = { active: false }
+  doc.title = 'DSH'
+  pwa.remindForeground('ignored')
+  assert.equal(doc.title, 'DSH', 'no title cue when push is healthy')
+})

@@ -1,5 +1,7 @@
 export declare const PWA_INSTALL_SNOOZE_MS: number;
-export type PwaInstallPlatform = 'native-prompt' | 'ios-safari' | 'ios-other' | 'other-mobile';
+export type PwaInstallPlatform = 'native-prompt' | 'in-app-webview' | 'ios-safari' | 'ios-alt-browser' | 'android-firefox' | 'android-cn-vendor' | 'other-mobile';
+/** True when the User-Agent belongs to an in-app WebView (WeChat, QQ, Feishu, ...). */
+export declare function isInAppWebViewUserAgent(ua: string): boolean;
 export interface StandaloneCheckWindow {
     matchMedia?: (query: string) => {
         matches?: boolean;
@@ -33,6 +35,8 @@ export declare function isStandaloneDisplayMode(win?: StandaloneCheckWindow, doc
 export declare function isPwaGatewayContext(win?: StandaloneCheckWindow, doc?: PwaContextDocument): boolean;
 /** Classify mobile browser install flow from User-Agent and captured beforeinstallprompt state. */
 export declare function detectPwaInstallPlatform(ua: string, hasDeferredPrompt: boolean): PwaInstallPlatform;
+/** Branches that recommend switching to Safari / Chrome and therefore offer one-click copy. */
+export declare function shouldOfferCopyLink(platform: PwaInstallPlatform): boolean;
 /** Decide whether the first-screen mobile PWA install prompt should render. */
 export declare function shouldShowPwaInstallGuide(input: PwaInstallVisibilityInput): boolean;
 /** Read persisted snooze deadline (epoch ms), returning null when absent or invalid. */

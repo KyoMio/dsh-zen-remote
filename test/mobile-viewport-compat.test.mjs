@@ -4,6 +4,7 @@ import { installPhoneChrome, isEditableFocusTarget, isViewportSunkBelowStatusBar
 import { composerLift, estimatedLift, keyboardLift as lift, safetyPad } from '../src/client/effects/keyboard-avoid.ts'
 import { KEYBOARD_DEFAULTS, parseClientConfig } from '../src/client/client-config.ts'
 import { COMPOSER_CSS } from '../src/client/styles/composer.css.ts'
+import { HOME_CSS } from '../src/client/styles/home.css.ts'
 import { createSnapshotStore, defineStore, workspaceTitleOf } from '../src/client/compat/store.ts'
 import { mainSessionIdOf } from '../src/client/compat/types.ts'
 import { isDesktopShell } from '../src/client/compat/desktop.ts'
@@ -262,4 +263,14 @@ test('T017: mainSessionIdOf and isDesktopShell', () => {
   assert.equal(isDesktopShell({ dshDesktop: { protocolVersion: 1 } }), true)
   assert.equal(isDesktopShell({}), false)
   assert.equal(isDesktopShell({ dshDesktop: {} }), true)
+})
+
+test('KMN-35 non-standalone mobile viewport uses dynamic height and clips horizontal overflow', () => {
+  const phoneStart = HOME_CSS.indexOf('@media (max-width: 767px)')
+  assert.ok(phoneStart > 0)
+  const phoneBlock = HOME_CSS.slice(phoneStart)
+  assert.match(phoneBlock, /html:not\(\[data-lan-device="desktop"\]\)[\s\S]*?height:\s*100dvh;/)
+  assert.match(phoneBlock, /html:not\(\[data-lan-device="desktop"\]\)[\s\S]*?overflow-x:\s*hidden;/)
+  assert.match(COMPOSER_CSS, /--dsh-composer-text-max-height:\s*clamp\(112px,\s*28dvh,\s*156px\)\s*!important;/)
+  assert.match(COMPOSER_CSS, /padding-bottom:\s*clamp\(12px,\s*var\(--mnav-sab\),\s*20px\)\s*!important;/)
 })

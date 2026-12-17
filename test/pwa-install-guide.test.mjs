@@ -7,12 +7,15 @@ import vm from 'node:vm'
 import {
   PWA_INSTALL_SNOOZE_MS,
   detectPwaInstallPlatform,
+  isInAppWebViewUserAgent,
   isPwaGatewayContext,
   isStandaloneDisplayMode,
   readPwaInstallSnooze,
+  shouldOfferCopyLink,
   shouldShowPwaInstallGuide,
   writePwaInstallSnooze,
 } from '../src/client/pwa-install-guide.ts'
+import { en, zh } from '../src/client/locales.ts'
 
 const require = createRequire(import.meta.url)
 const { startGateway, request, stopAll, pairDevice, REMOTE_HEADERS } = require('./util.cjs')
@@ -40,17 +43,49 @@ test('shouldShowPwaInstallGuide: strictly gated to phone non-standalone gateway 
   assert.equal(shouldShowPwaInstallGuide({ ...base, snoozedUntil: 1_000_000 }), true)
 })
 
-test('detectPwaInstallPlatform: distinguishes native prompt, iOS Safari, iOS non-Safari, and other browsers', () => {
+test('detectPwaInstallPlatform: seven mobile buckets, in-app WebView wins over deferred prompt', () => {
   const androidChromeUa = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36'
   const iosSafariUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1'
   const iosChromeUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1'
   const iosWeChatUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50'
+  const androidFirefoxUa = 'Mozilla/5.0 (Android 14; Mobile; rv:132.0) Gecko/132.0 Firefox/132.0'
+  const androidHuaweiUa = 'Mozilla/5.0 (Linux; Android 14; HarmonyOS) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Mobile Safari/537.36 HuaweiBrowser/14.0'
+  const androidMiuiUa = 'Mozilla/5.0 (Linux; U; Android 14; zh-cn; 23127PN0CC) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/112.0.0.0 Mobile Safari/537.36 XiaoMi/MiuiBrowser/17.0'
+  const androidQqBrowserUa = 'Mozilla/5.0 (Linux; U; Android 14; zh-cn) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/109.0.0.0 Mobile Safari/537.36 MQQBrowser/14.5'
+  const androidQqInAppUa = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Mobile Safari/537.36 MQQBrowser/14.5 QQ/9.0.0.0'
 
   assert.equal(detectPwaInstallPlatform(androidChromeUa, true), 'native-prompt')
-  assert.equal(detectPwaInstallPlatform(iosSafariUa, false), 'ios-safari')
-  assert.equal(detectPwaInstallPlatform(iosChromeUa, false), 'ios-other')
-  assert.equal(detectPwaInstallPlatform(iosWeChatUa, false), 'ios-other')
   assert.equal(detectPwaInstallPlatform(androidChromeUa, false), 'other-mobile')
+  assert.equal(detectPwaInstallPlatform(iosSafariUa, false), 'ios-safari')
+  assert.equal(detectPwaInstallPlatform(iosChromeUa, false), 'ios-alt-browser')
+  assert.equal(detectPwaInstallPlatform(iosWeChatUa, false), 'in-app-webview')
+  assert.equal(detectPwaInstallPlatform(iosWeChatUa, true), 'in-app-webview', 'in-app WebView wins over a deferred prompt')
+  assert.equal(detectPwaInstallPlatform(androidFirefoxUa, false), 'android-firefox')
+  assert.equal(detectPwaInstallPlatform(androidHuaweiUa, false), 'android-cn-vendor')
+  assert.equal(detectPwaInstallPlatform(androidMiuiUa, false), 'android-cn-vendor')
+  assert.equal(detectPwaInstallPlatform(androidQqBrowserUa, false), 'android-cn-vendor')
+  assert.equal(detectPwaInstallPlatform(androidQqInAppUa, false), 'in-app-webview')
+
+  for (const ua of [
+    'Mozilla/5.0 (Linux; Android 14) Mobile MicroMessenger/8.0',
+    'Mozilla/5.0 (Linux; Android 14) QQ/9.0 MQQBrowser/14.5',
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) Lark/7.0',
+    'Mozilla/5.0 (Linux; Android 14) Feishu/7.0',
+    'Mozilla/5.0 (Linux; Android 14) DingTalk/7.0',
+    'Mozilla/5.0 (Linux; Android 14) xhslink/1.0 Xiaohongshu',
+    'Mozilla/5.0 (Linux; Android 14) BytedanceWebview/1.0 aweme/30.0',
+    'Mozilla/5.0 (Linux; Android 14) Weibo/14.0',
+  ]) {
+    assert.equal(isInAppWebViewUserAgent(ua), true, ua)
+    assert.equal(detectPwaInstallPlatform(ua, false), 'in-app-webview', ua)
+  }
+
+  for (const platform of ['in-app-webview', 'ios-alt-browser', 'android-cn-vendor', 'other-mobile']) {
+    assert.equal(shouldOfferCopyLink(platform), true, platform)
+  }
+  for (const platform of ['native-prompt', 'ios-safari', 'android-firefox']) {
+    assert.equal(shouldOfferCopyLink(platform), false, platform)
+  }
 })
 
 test('isStandaloneDisplayMode & isPwaGatewayContext & snooze storage helpers handle sandbox gaps cleanly', () => {
@@ -77,6 +112,25 @@ test('isStandaloneDisplayMode & isPwaGatewayContext & snooze storage helpers han
   assert.equal(readPwaInstallSnooze(storage), until)
   map.set('dsh-pwa-install-snooze', 'not-a-number')
   assert.equal(readPwaInstallSnooze(storage), null)
+})
+
+test('zh and en locale key sets stay symmetric and carry the install guide / push fallback copy', () => {
+  assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort())
+  for (const key of [
+    'pwaInstallEntry',
+    'pwaInstallContinue',
+    'pwaInstallContinueHint',
+    'pwaInstallCopyLink',
+    'pwaInstallCopied',
+    'pwaInstallWebviewHint',
+    'pwaInstallIosAltStep1',
+    'pwaInstallFirefoxStep1',
+    'pwaInstallCnVendorHint',
+    'homeMenuTitle',
+  ]) {
+    assert.ok(typeof zh[key] === 'string' && zh[key].length > 0, `zh missing ${key}`)
+    assert.ok(typeof en[key] === 'string' && en[key].length > 0, `en missing ${key}`)
+  }
 })
 
 test('gateway pairing page & mobile boot shell include first-load note in zh and en', async (t) => {

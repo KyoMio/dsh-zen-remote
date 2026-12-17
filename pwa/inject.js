@@ -21,6 +21,13 @@
       unsupportedPush: '当前浏览器不支持 Web Push 通知',
       denied: '通知权限已被拒绝，请到浏览器/系统的站点设置里重新允许',
       failed: '开启失败：',
+      pushUnavailableTitle: '推送暂不可用',
+      pushReasonUnsupported: '当前浏览器不支持 Web Push，或尚未把页面添加到主屏幕。',
+      pushReasonChannelUnreachable: '无法连接推送通道（常见于无 Google 服务的安卓设备或网络受限环境）。',
+      pushReasonPermissionDenied: '通知权限已被拒绝，请到浏览器或系统的站点设置里重新允许。',
+      pushReasonVapidInvalid: '服务器推送密钥配置无效（VAPID 公钥或联系地址不合法），请联系管理员检查网关配置。',
+      pushBrowserGuidance: '建议改用系统浏览器（Safari / Chrome）打开并添加到主屏幕后再开启推送；推送不可用期间，应用内前台提醒会继续工作。',
+      pushReminderBody: '智能体已完成当前任务',
       cardTitle: '🔔 任务完成提醒',
       cardBody: '开启后，智能体干完活会推送通知到这台设备，即使你切到别的 App。通知不含对话内容。',
       iosBody: '在 iPhone 上，推送通知只对「添加到主屏幕」后的应用生效。请先用 Safari 的分享菜单添加到主屏幕，再从主屏图标打开本页。',
@@ -44,6 +51,13 @@
       unsupportedPush: 'This browser does not support Web Push notifications',
       denied: 'Notification permission was denied. Please allow it again in the browser or system site settings.',
       failed: 'Enable failed: ',
+      pushUnavailableTitle: 'Push unavailable',
+      pushReasonUnsupported: 'This browser does not support Web Push, or the page has not been added to the Home Screen yet.',
+      pushReasonChannelUnreachable: 'Cannot reach the push channel (common on Android devices without Google services or on restricted networks).',
+      pushReasonPermissionDenied: 'Notification permission was denied. Please allow it again in the browser or system site settings.',
+      pushReasonVapidInvalid: 'The server push key configuration is invalid (VAPID public key or contact subject). Ask the administrator to check the gateway configuration.',
+      pushBrowserGuidance: 'Open this page in your system browser (Safari / Chrome), add it to the Home Screen, and enable push again. In-app foreground reminders keep working while push is unavailable.',
+      pushReminderBody: 'Your agent finished the current task',
       cardTitle: '🔔 Task Completion Reminder',
       cardBody: 'When enabled, the agent will push a notification to this device when it finishes work, even if you switch to another app. Notifications do not include conversation content.',
       iosBody: 'On iPhone, push notifications only work for apps added to the Home Screen. First use Safari’s Share menu to add this page to the Home Screen, then open it from the Home Screen icon.',
@@ -618,10 +632,161 @@
     }
   }
 
+  // Deliberately NOT gated on device kind: a device left at the default
+  // "auto" carries no data-lan-device attribute, and desktop browsers do
+  // Web Push too. Gating this on isPhone silently disabled push for every
+  // device that was never explicitly marked as a phone.
+  var pushSupported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window
+  var SNOOZE_KEY = 'dsh-pwa-notif-snooze'
+  var SNOOZE_MS = 7 * 24 * 3600 * 1000
+  // iOS grants Web Push only to home-screen installs, never to a Safari tab.
+  var isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent)
+  var isStandalone = window.navigator.standalone === true ||
+    (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
+
+  function pushError(reason, message) {
+    var err = new Error(message || reason)
+    err.pushReason = reason
+    return err
+  }
+
+  function pushContext() {
+    var permission = ''
+    try {
+      permission = window.Notification && window.Notification.permission ? String(window.Notification.permission) : ''
+    } catch (e) {}
+    return {
+      isIOS: isIOS,
+      isStandalone: isStandalone,
+      permission: permission,
+      onLine: navigator.onLine !== false,
+      vapidMissing: !(window.__DSH_PWA__ && window.__DSH_PWA__.vapid)
+    }
+  }
+
+  function classifyPushFailure(err, ctx) {
+    var c = ctx || pushContext()
+    var hint = String((err && (err.pushReason || err.reason)) || '')
+    if (hint === 'unsupported' || hint === 'permission-denied' ||
+        hint === 'channel-unreachable' || hint === 'vapid-invalid') return hint
+    var name = String((err && err.name) || '')
+    var msg = String((err && err.message) || err || '')
+    var text = name + ' ' + msg
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return 'unsupported'
+    if (c.isIOS && !c.isStandalone) return 'unsupported'
+    if (c.permission === 'denied' || /notallowed|permission|denied/i.test(text)) return 'permission-denied'
+    if (c.onLine === false || name === 'AbortError' || name === 'NetworkError' || name === 'TimeoutError' ||
+        /network|timeout|abort|failed to fetch|load failed|offline|unreachable/i.test(text)) return 'channel-unreachable'
+    if (c.vapidMissing === true || /vapid|applicationserverkey|invalidaccesserror|badjwttoken|invalid.*(?:key|subject)/i.test(text)) return 'vapid-invalid'
+    return 'channel-unreachable'
+  }
+
+  function pushReasonText(reason) {
+    if (reason === 'unsupported') return T.pushReasonUnsupported
+    if (reason === 'permission-denied') return T.pushReasonPermissionDenied
+    if (reason === 'vapid-invalid') return T.pushReasonVapidInvalid
+    return T.pushReasonChannelUnreachable
+  }
+
+  function markPushFailure(reason) {
+    window.__DSH_PWA__.pushFailure = { reason: reason, at: Date.now() }
+    window.__DSH_PWA__.pushFallback = { active: true, reason: reason }
+    return reason
+  }
+
+  var foregroundReminderEl = null
+  var foregroundReminderTimer = 0
+  var foregroundBaseTitle = null
+
+  function clearForegroundTitle() {
+    try {
+      if (foregroundBaseTitle !== null && typeof document !== 'undefined' && typeof document.title === 'string') {
+        document.title = foregroundBaseTitle
+      }
+    } catch (e) {}
+    foregroundBaseTitle = null
+  }
+
+  function showForegroundReminder(text) {
+    var bodyText = text || T.pushReminderBody
+    try {
+      if (typeof window.Notification === 'function' && window.Notification.permission === 'granted') {
+        try { new window.Notification(T.cardTitle, { body: bodyText }) } catch (e) {}
+      }
+    } catch (e) {}
+    try {
+      if (typeof document !== 'undefined' && typeof document.title === 'string' && foregroundBaseTitle === null) {
+        foregroundBaseTitle = document.title
+        document.title = '● ' + (document.title || 'DSH')
+      }
+    } catch (e) {}
+    try {
+      if (typeof document !== 'undefined' && document.body && typeof document.createElement === 'function') {
+        if (foregroundReminderEl && foregroundReminderEl.parentNode) foregroundReminderEl.remove()
+        var el = document.createElement('div')
+        el.id = 'dsh-pwa-foreground-reminder'
+        el.setAttribute('role', 'status')
+        el.setAttribute('aria-live', 'polite')
+        el.style.cssText = 'position:fixed;left:max(12px,env(safe-area-inset-left));right:max(12px,env(safe-area-inset-right));bottom:max(96px,calc(env(safe-area-inset-bottom) + 96px));z-index:2147483004;max-width:420px;margin:0 auto;background:rgba(22,26,34,.96);border:1px solid #2a2f3a;border-radius:14px;padding:12px 14px;color:#e6e8ec;font:13px/1.5 system-ui;box-shadow:0 10px 30px rgba(0,0,0,.5)'
+        el.textContent = bodyText
+        document.body.appendChild(el)
+        foregroundReminderEl = el
+        if (foregroundReminderTimer) clearTimeout(foregroundReminderTimer)
+        foregroundReminderTimer = setTimeout(function () {
+          foregroundReminderTimer = 0
+          if (foregroundReminderEl && foregroundReminderEl.parentNode) foregroundReminderEl.remove()
+          foregroundReminderEl = null
+          clearForegroundTitle()
+        }, 8000)
+      }
+    } catch (e) {}
+  }
+
+  window.__DSH_PWA__.classifyPushFailure = classifyPushFailure
+  window.__DSH_PWA__.pushFailure = window.__DSH_PWA__.pushFailure || null
+  window.__DSH_PWA__.pushFallback = window.__DSH_PWA__.pushFallback || null
+  window.__DSH_PWA__.remindForeground = function (text) {
+    var fallback = window.__DSH_PWA__.pushFallback
+    if (!fallback || fallback.active !== true) return
+    showForegroundReminder(typeof text === 'string' && text !== '' ? (T.pushReminderBody + ': ' + text) : T.pushReminderBody)
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible') clearForegroundTitle()
+    })
+  }
+
+  function showPushFailureCard(reason, manual) {
+    markPushFailure(reason)
+    var body = '<div>' + pushReasonText(reason) + '</div>' +
+      '<div style="margin-top:6px">' + T.pushBrowserGuidance + '</div>'
+    try {
+      if (typeof document !== 'undefined' && document.body && typeof document.createElement === 'function') {
+        var old = document.getElementById('dsh-pwa-notif-hint')
+        if (old && typeof old.remove === 'function') old.remove()
+        var el = card(T.pushUnavailableTitle, body, BTN_CLOSE)
+        var close = el.querySelector('[data-act="off"]')
+        if (close && typeof close.addEventListener === 'function') {
+          close.addEventListener('click', function () { if (el.parentNode) el.remove() })
+        }
+        return
+      }
+    } catch (e) {}
+    if (manual) alert(T.pushUnavailableTitle + ': ' + pushReasonText(reason) + ' ' + T.pushBrowserGuidance)
+  }
+
   window.__DSH_PWA__.subscribe = function subscribe() {
-    if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
-      alert(T.unsupported)
-      return Promise.reject(new Error('push unsupported'))
+    if (!pushSupported) {
+      markPushFailure('unsupported')
+      return Promise.reject(pushError('unsupported', T.unsupported))
+    }
+    if (isIOS && !isStandalone) {
+      markPushFailure('unsupported')
+      return Promise.reject(pushError('unsupported', T.pushReasonUnsupported))
+    }
+    if (window.Notification.permission === 'denied') {
+      markPushFailure('permission-denied')
+      return Promise.reject(pushError('permission-denied', T.denied))
     }
     // Ask for permission inside the click gesture: Safari only honours
     // requestPermission() while user activation is still live, and this
@@ -638,55 +803,56 @@
     // real iPhone PWA 2026-10-21; it worked after a restart, i.e. a race).
     // navigator.serviceWorker.ready is the only reliable gate.
     return perm.then(function (state) {
-      if (state !== 'granted') throw new Error(T.denied)
+      if (state !== 'granted') throw pushError('permission-denied', T.denied)
       return navigator.serviceWorker.ready
     }).then(function (reg) {
       window.__DSH_PWA__.reg = reg
       return doSubscribe(reg)
+    }).catch(function (err) {
+      var reason = classifyPushFailure(err, pushContext())
+      markPushFailure(reason)
+      throw pushError(reason, (err && err.message) || reason)
     })
   }
 
   function vapidKeyBytes() {
-    var s = String(window.__DSH_PWA__.vapid || '')
-    if (!s) return undefined
+    var s = String((window.__DSH_PWA__ && window.__DSH_PWA__.vapid) || '')
+    if (!s) throw pushError('vapid-invalid', T.pushReasonVapidInvalid)
     s = s.replace(/-/g, '+').replace(/_/g, '/')
     while (s.length % 4) s += '='
-    var raw = atob(s)
-    var a = new Uint8Array(raw.length)
-    for (var i = 0; i < raw.length; i++) a[i] = raw.charCodeAt(i)
-    return a
+    try {
+      var raw = atob(s)
+      var a = new Uint8Array(raw.length)
+      for (var i = 0; i < raw.length; i++) a[i] = raw.charCodeAt(i)
+      return a
+    } catch (e) {
+      throw pushError('vapid-invalid', T.pushReasonVapidInvalid)
+    }
   }
-
-  function doSubscribe(reg) {
-    return reg.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: vapidKeyBytes()
-    }).then(function (sub) {
-      return fetch('/pwa/push/subscribe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ subscription: sub.toJSON() })
-      })
-    })
-  }
-
-  // Deliberately NOT gated on device kind: a device left at the default
-  // "auto" carries no data-lan-device attribute, and desktop browsers do
-  // Web Push too. Gating this on isPhone silently disabled push for every
-  // device that was never explicitly marked as a phone.
-  var pushSupported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window
-  var SNOOZE_KEY = 'dsh-pwa-notif-snooze'
-  var SNOOZE_MS = 7 * 24 * 3600 * 1000
-  // iOS grants Web Push only to home-screen installs, never to a Safari tab.
-  var isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent)
-  var isStandalone = window.navigator.standalone === true ||
-    (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
 
   function postSubscription(sub) {
     return fetch('/pwa/push/subscribe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ subscription: sub.toJSON() })
+    }).then(function (res) {
+      if (!res || res.ok) return res
+      return res.json().catch(function () { return null }).then(function (data) {
+        var reason = data && typeof data.reason === 'string' ? data.reason : ''
+        if (/vapid/i.test(reason)) throw pushError('vapid-invalid', reason)
+        throw pushError('channel-unreachable', reason || ('push subscribe status ' + (res && res.status)))
+      })
+    })
+  }
+
+  function doSubscribe(reg) {
+    var key
+    try { key = vapidKeyBytes() } catch (err) { return Promise.reject(err) }
+    return reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: key
+    }).then(function (sub) {
+      return postSubscription(sub)
     })
   }
 
@@ -697,7 +863,18 @@
         if (sub) return postSubscription(sub)
         return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidKeyBytes() }).then(postSubscription)
       })
-    }).catch(function (err) { console.warn('[dsh-pwa] push resync failed:', err) })
+    }).catch(function (err) {
+      var reason = classifyPushFailure(err, pushContext())
+      markPushFailure(reason)
+      console.warn('[dsh-pwa] push resync failed (' + reason + '):', err)
+      var shownKey = 'dsh-pwa-push-fail-shown'
+      var shown = false
+      try { shown = sessionStorage.getItem(shownKey) === '1' } catch (e) {}
+      if (!shown) {
+        try { sessionStorage.setItem(shownKey, '1') } catch (e) {}
+        showPushFailureCard(reason, false)
+      }
+    })
   }
 
   function card(title, bodyHtml, buttonsHtml) {
@@ -722,17 +899,24 @@
   window.__DSH_PWA__.askPush = function askPush(manual) {
     var old = document.getElementById('dsh-pwa-notif-hint')
     if (old) old.remove()
-    if (!pushSupported) {
+    if (!pushSupported || (isIOS && !isStandalone)) {
       if (isIOS && !isStandalone) {
-        card(T.cardTitle, T.iosBody, BTN_CLOSE)
-          .querySelector('[data-act="off"]').addEventListener('click', function () { document.getElementById('dsh-pwa-notif-hint').remove() })
+        markPushFailure('unsupported')
+        card(T.cardTitle, T.iosBody + '<div style="margin-top:6px">' + T.pushBrowserGuidance + '</div>', BTN_CLOSE)
+          .querySelector('[data-act="off"]').addEventListener('click', function () {
+            var el = document.getElementById('dsh-pwa-notif-hint')
+            if (el) el.remove()
+          })
       } else if (manual) {
-        alert(T.unsupportedPush)
+        showPushFailureCard('unsupported', true)
+      } else {
+        markPushFailure('unsupported')
       }
       return
     }
     if (window.Notification.permission === 'denied') {
-      if (manual) alert(T.denied)
+      if (manual) showPushFailureCard('permission-denied', true)
+      else markPushFailure('permission-denied')
       return
     }
     if (window.Notification.permission === 'granted') { resyncPush(); return }
@@ -742,14 +926,23 @@
       el.remove()
       // Must run inside the click gesture: Safari rejects subscribe() otherwise.
       window.__DSH_PWA__.subscribe().catch(function (err) {
-        console.warn('[dsh-pwa] subscribe failed:', err)
-        alert(T.failed + (err && err.message ? err.message : err))
+        var reason = (err && err.pushReason) || classifyPushFailure(err, pushContext())
+        console.warn('[dsh-pwa] subscribe failed (' + reason + '):', err)
+        showPushFailureCard(reason, true)
       })
     })
     el.querySelector('[data-act="off"]').addEventListener('click', function () {
       try { localStorage.setItem(SNOOZE_KEY, String(Date.now())) } catch (e) {}
       el.remove()
     })
+  }
+
+  if (!window.__DSH_PWA__.pushFallback) {
+    if (!pushSupported || (isIOS && !isStandalone)) {
+      window.__DSH_PWA__.pushFallback = { active: true, reason: 'unsupported' }
+    } else if (window.Notification.permission === 'denied') {
+      window.__DSH_PWA__.pushFallback = { active: true, reason: 'permission-denied' }
+    }
   }
 
   var isPhoneViewport = Boolean(window.matchMedia && window.matchMedia('(max-width: 767px)').matches)

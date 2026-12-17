@@ -37,6 +37,7 @@ import {
   isPwaGatewayContext,
   isStandaloneDisplayMode,
   readPwaInstallSnooze,
+  shouldOfferCopyLink,
   shouldShowPwaInstallGuide,
   writePwaInstallSnooze,
 } from './pwa-install-guide.ts'
@@ -51,6 +52,9 @@ interface DshPwaRuntime extends StandaloneCheckWindow {
   __DSH_PWA__?: {
     deferredInstallPrompt?: DeferredInstallPromptEvent | null
     revalidationStatus?: { status?: string; reason?: string } | null
+    remindForeground?: (text?: string) => void
+    pushFallback?: { active?: boolean; reason?: string } | null
+    pushFailure?: { reason?: string } | null
   }
 }
 
@@ -347,7 +351,9 @@ export function MobileHome({
     typeof window !== 'undefined'
     && (window as DshPwaRuntime).__DSH_PWA__?.revalidationStatus?.status === 'unreachable',
   )
-  const [sheet, setSheet] = useState<'filter' | 'chips' | 'new-session' | null>(null)
+  const [sheet, setSheet] = useState<'filter' | 'chips' | 'new-session' | 'menu' | null>(null)
+  const [installGuideOpen, setInstallGuideOpen] = useState(false)
+  const [linkCopied, setLinkCopied] = useState(false)
   const [hideInactiveRemote, setHideInactiveRemote] = useState(true)
   const [standalonePwa, setStandalonePwa] = useState(() =>
     isStandaloneDisplayMode(
@@ -363,6 +369,7 @@ export function MobileHome({
   const [installSnoozedUntil, setInstallSnoozedUntil] = useState(() =>
     readPwaInstallSnooze(typeof localStorage !== 'undefined' ? localStorage : null),
   )
+  const runningIdsRef = useRef<Set<string>>(new Set())
   useEffect(() => {
     if (typeof window === 'undefined') return
     const win = window as DshPwaRuntime
@@ -406,6 +413,20 @@ export function MobileHome({
   useEffect(() => {
     if (connectionState === 'connected') setRevalidationUnreachable(false)
   }, [connectionState])
+  useEffect(() => {
+    const prev = runningIdsRef.current
+    const next = new Set<string>()
+    for (const id of sessions.ids) {
+      const row = sessions.byId[id]
+      if (row === undefined) continue
+      if (row.running) next.add(id)
+      else if (prev.has(id)) {
+        const pwa = typeof window !== 'undefined' ? (window as DshPwaRuntime).__DSH_PWA__ : undefined
+        pwa?.remindForeground?.(row.displayTitle)
+      }
+    }
+    runningIdsRef.current = next
+  }, [sessions.ids, sessions.byId])
 
   useEffect(() => {
     let cancelled = false
@@ -763,7 +784,7 @@ export function MobileHome({
     typeof window !== 'undefined' ? (window as DshPwaRuntime) : undefined,
     typeof document !== 'undefined' ? document : undefined,
   )
-  const showPwaInstallGuide = sheet === null && shouldShowPwaInstallGuide({
+  const autoShowPwaInstallGuide = sheet === null && shouldShowPwaInstallGuide({
     phone,
     desktopShell: false,
     lanDevice: lanDeviceAttr,
@@ -773,14 +794,50 @@ export function MobileHome({
     snoozedUntil: installSnoozedUntil,
     now: Date.now(),
   })
+  const showPwaInstallGuide = autoShowPwaInstallGuide || installGuideOpen
   const installPlatform = showPwaInstallGuide
     ? detectPwaInstallPlatform(
         typeof navigator !== 'undefined' ? navigator.userAgent : '',
         hasDeferredInstallPrompt,
       )
     : 'other-mobile'
+  const offerCopyLink = showPwaInstallGuide && shouldOfferCopyLink(installPlatform)
+  const currentUrl = typeof window !== 'undefined' ? window.location.href : ''
   const dismissPwaInstall = (): void => {
+    setInstallGuideOpen(false)
     setInstallSnoozedUntil(writePwaInstallSnooze(Date.now(), typeof localStorage !== 'undefined' ? localStorage : null))
+  }
+  const copyCurrentLink = async (): Promise<void> => {
+    const url = currentUrl
+    if (!url) return
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url)
+        setLinkCopied(true)
+        setTimeout(() => setLinkCopied(false), 2000)
+        return
+      }
+    } catch (err) {
+      void err
+    }
+    try {
+      const input = document.createElement('textarea')
+      input.value = url
+      input.setAttribute('readonly', '')
+      input.style.position = 'fixed'
+      input.style.opacity = '0'
+      document.body.appendChild(input)
+      input.select()
+      input.setSelectionRange(0, url.length)
+      const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false
+      input.remove()
+      if (ok) {
+        setLinkCopied(true)
+        setTimeout(() => setLinkCopied(false), 2000)
+      }
+    } catch (err) {
+      void err
+    }
   }
   const triggerNativeInstall = async (): Promise<void> => {
     if (typeof window === 'undefined') return
@@ -872,7 +929,8 @@ export function MobileHome({
           data-mobile-nav="home-settings"
           aria-label={t('settings')}
           title={t('settings')}
-          onClick={openSettings}
+          aria-haspopup="menu"
+          onClick={() => setSheet('menu')}
         >
           <IconSettingsOutlineRegular size={18} />
         </button>
@@ -1020,6 +1078,36 @@ export function MobileHome({
               </>
             )}
             {sheet === 'chips' && <MobileHomeChipsSheetBody t={t} />}
+            {sheet === 'menu' && (
+              <>
+                <div data-mobile-nav="home-sheet-title">{t('homeMenuTitle')}</div>
+                {!standalonePwa && pwaContext && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-mobile-nav="home-sheet-item"
+                    onClick={() => {
+                      setSheet(null)
+                      setLinkCopied(false)
+                      setInstallGuideOpen(true)
+                    }}
+                  >
+                    {t('pwaInstallEntry')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-mobile-nav="home-sheet-item"
+                  onClick={() => {
+                    setSheet(null)
+                    openSettings()
+                  }}
+                >
+                  {t('settings')}
+                </button>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -1060,6 +1148,25 @@ export function MobileHome({
               </button>
             </div>
             <p data-mobile-nav="pwa-install-desc">{t('pwaInstallDesc')}</p>
+            {installPlatform === 'in-app-webview' && (
+              <>
+                <div data-mobile-nav="pwa-install-box">{t('pwaInstallWebviewHint')}</div>
+                <ol data-mobile-nav="pwa-install-steps">
+                  <li>
+                    <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">1</span>
+                    <span>{t('pwaInstallWebviewStep1')}</span>
+                  </li>
+                  <li>
+                    <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">2</span>
+                    <span>{t('pwaInstallWebviewStep2')}</span>
+                  </li>
+                  <li>
+                    <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">3</span>
+                    <span>{t('pwaInstallWebviewStep3')}</span>
+                  </li>
+                </ol>
+              </>
+            )}
             {installPlatform === 'ios-safari' && (
               <ol data-mobile-nav="pwa-install-steps">
                 <li>
@@ -1078,8 +1185,47 @@ export function MobileHome({
                 </li>
               </ol>
             )}
-            {installPlatform === 'ios-other' && (
-              <div data-mobile-nav="pwa-install-box">{t('pwaInstallIosSafariHint')}</div>
+            {installPlatform === 'ios-alt-browser' && (
+              <>
+                <div data-mobile-nav="pwa-install-box">{t('pwaInstallIosSafariHint')}</div>
+                <ol data-mobile-nav="pwa-install-steps">
+                  <li>
+                    <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">1</span>
+                    <span>{t('pwaInstallIosAltStep1')}</span>
+                  </li>
+                  <li>
+                    <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">2</span>
+                    <span>{t('pwaInstallIosAltStep2')}</span>
+                  </li>
+                </ol>
+              </>
+            )}
+            {installPlatform === 'android-firefox' && (
+              <ol data-mobile-nav="pwa-install-steps">
+                <li>
+                  <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">1</span>
+                  <span>{t('pwaInstallFirefoxStep1')}</span>
+                </li>
+                <li>
+                  <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">2</span>
+                  <span>{t('pwaInstallFirefoxStep2')}</span>
+                </li>
+              </ol>
+            )}
+            {installPlatform === 'android-cn-vendor' && (
+              <>
+                <div data-mobile-nav="pwa-install-box">{t('pwaInstallCnVendorHint')}</div>
+                <ol data-mobile-nav="pwa-install-steps">
+                  <li>
+                    <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">1</span>
+                    <span>{t('pwaInstallCnVendorStep1')}</span>
+                  </li>
+                  <li>
+                    <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">2</span>
+                    <span>{t('pwaInstallCnVendorStep2')}</span>
+                  </li>
+                </ol>
+              </>
             )}
             {installPlatform === 'other-mobile' && (
               <ol data-mobile-nav="pwa-install-steps">
@@ -1093,6 +1239,26 @@ export function MobileHome({
                 </li>
               </ol>
             )}
+            {offerCopyLink && (
+              <div data-mobile-nav="pwa-install-switch">
+                <input
+                  data-mobile-nav="pwa-install-url"
+                  readOnly
+                  value={currentUrl}
+                  aria-label={t('pwaInstallBrowserLabel')}
+                  onFocus={(event) => event.currentTarget.select()}
+                />
+                <button
+                  type="button"
+                  data-mobile-nav="pwa-install-copy"
+                  onClick={() => void copyCurrentLink()}
+                >
+                  {linkCopied ? t('pwaInstallCopied') : t('pwaInstallCopyLink')}
+                </button>
+                <p data-mobile-nav="pwa-install-copy-hint">{t('pwaInstallCopyHint')}</p>
+              </div>
+            )}
+            <div data-mobile-nav="pwa-install-note">{t('pwaInstallContinueHint')}</div>
             <div data-mobile-nav="pwa-install-note">{t('pwaInstallFirstLoad')}</div>
             <div data-mobile-nav="pwa-install-actions">
               {installPlatform === 'native-prompt' && (
@@ -1109,7 +1275,7 @@ export function MobileHome({
                 data-mobile-nav="pwa-install-secondary"
                 onClick={dismissPwaInstall}
               >
-                {t('pwaInstallNotNow')}
+                {t('pwaInstallContinue')}
               </button>
             </div>
           </div>

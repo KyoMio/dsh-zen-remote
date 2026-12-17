@@ -41,6 +41,19 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     overflow: hidden !important;
     overscroll-behavior: none !important;
   }
+  /* Non-standalone mobile browsers shrink and grow the visible viewport with
+     the address bar. Pin the document and app frame to the dynamic viewport
+     so the composer and list bottom track the visible edge, and clip stray
+     horizontal overflow at the root on 360px-wide phones. */
+  html:not([data-lan-device="desktop"]),
+  html:not([data-lan-device="desktop"]) body,
+  html:not([data-lan-device="desktop"]) #root,
+  html:not([data-lan-device="desktop"]) [data-mobile-nav="frame"] {
+    height: 100%;
+    height: 100dvh;
+    max-width: 100%;
+    overflow-x: hidden;
+  }
 
   /* The message flow is the one scroller that regularly hits its end under a
      finger. Root-level \`none\` already absorbs the chain, but declaring it
@@ -239,8 +252,10 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    min-width: 0;
     min-height: 44px;
     max-width: 100%;
+    overflow: hidden;
     padding: 0 6px 0 0;
     border: none;
     background: transparent;
@@ -273,6 +288,8 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   [data-mobile-nav="home-list"] {
     flex: 1 1 auto;
     min-height: 0;
+    max-width: 100%;
+    box-sizing: border-box;
     margin: 0;
     display: flex;
     flex-direction: column;
@@ -358,6 +375,7 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     display: flex;
     align-items: center;
     gap: 12px;
+    box-sizing: border-box;
     width: 100%;
     min-height: 60px;
     padding: 14px 16px;
@@ -466,6 +484,7 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     line-height: 18px;
   }
   [data-mobile-nav="home-empty"] {
+    box-sizing: border-box;
     margin: 12px 16px;
     padding: 48px 24px;
     border-radius: 22px;
@@ -565,6 +584,7 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   [data-mobile-nav="home-sheet-item"] {
     display: flex;
     align-items: center;
+    box-sizing: border-box;
     width: 100%;
     min-height: 48px;
     padding: 0 12px;
@@ -765,6 +785,46 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     border-color: rgba(110, 139, 255, .28);
     background: rgba(110, 139, 255, .12);
   }
+  [data-mobile-nav="pwa-install-switch"] {
+    margin: 0 0 12px;
+  }
+  [data-mobile-nav="pwa-install-url"] {
+    display: block;
+    box-sizing: border-box;
+    width: 100%;
+    margin: 0 0 8px;
+    padding: 9px 11px;
+    border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .14));
+    border-radius: 10px;
+    background: transparent;
+    color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .62));
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 11.5px;
+    line-height: 1.4;
+    text-overflow: ellipsis;
+  }
+  [data-mobile-nav="pwa-install-copy"] {
+    display: block;
+    width: 100%;
+    min-height: 44px;
+    padding: 0 16px;
+    border: none;
+    border-radius: 12px;
+    background: var(--dsw-alias-button-primary-fill, #1a1a1a);
+    color: var(--dsw-alias-label-primary-inverted, #ffffff);
+    font-family: inherit;
+    font-size: 14.5px;
+    font-weight: 600;
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+  [data-mobile-nav="pwa-install-copy-hint"] {
+    margin: 6px 0 0;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .55));
+  }
   [data-mobile-nav="pwa-install-actions"] {
     display: flex;
     gap: 10px;
@@ -893,6 +953,28 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     cursor: pointer;
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
+  }
+  /* Non-standalone browser safety: approval cards and the composer must stay
+     inside the 360px phone column without overlapping the home list. */
+  [data-question-key] {
+    box-sizing: border-box;
+    max-width: 100%;
+    min-width: 0;
+  }
+  [data-question-key] button {
+    max-width: 100%;
+    white-space: normal;
+  }
+  [data-slot="conversation.composer.bar"] > [class$="_root"],
+  [data-slot="conversation.input.dock"] {
+    box-sizing: border-box;
+    max-width: 100%;
+    min-width: 0;
+  }
+  [data-mobile-nav="home-top"] {
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
   }
   @keyframes dsh-conn-pulse {
     0%, 100% { opacity: 1; }
