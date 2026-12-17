@@ -3218,6 +3218,104 @@ test('gateway: a commented-out first preload never becomes the pwaBoot injection
   assert.strictEqual(typeof win.__DSH_PWA__.vapidSubjectStatus, 'string')
 })
 
+test('gateway: a commented-out </head> never captures pwaBoot or hides the real head close', async () => {
+  const graph = {
+    rev: 'm01-comment-head',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<!-- </head> -->' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<link rel=preload as=script href=/assets/lazy-Abc12345.js>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-comment-head-phone')
+  const page = await request(SHARED_PORT, {
+    path: '/',
+    headers: { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'accept-language': 'zh-CN' }
+  })
+  assert.strictEqual(page.status, 200)
+  assert.ok(page.body.includes('<!-- </head> -->'), 'the commented closing head tag stays intact')
+  const commentEnd = page.body.indexOf('<!-- </head> -->') + '<!-- </head> -->'.length
+  const bootAt = page.body.indexOf('window.__DSH_PWA__')
+  assert.ok(bootAt > commentEnd, 'pwaBoot is injected after the commented closing head tag')
+  assert.ok(bootAt < page.body.lastIndexOf('</head>'), 'pwaBoot sits inside the real <head>')
+  const active = page.body.replace(/<!--[\s\S]*?-->/g, '')
+  const scriptMatch = active.match(/<script>(window\.__DSH_PWA__=[\s\S]*?)<\/script>/)
+  assert.ok(scriptMatch, 'pwaBoot script tag is active markup outside HTML comments')
+  assert.ok(active.indexOf('window.__DSH_PWA__') < active.indexOf('lazy-Abc12345'), 'active pwaBoot precedes the first real preload')
+  const doc = {
+    readyState: 'loading',
+    documentElement: { getAttribute: () => null },
+    head: { appendChild() {} },
+    body: {},
+    createElement: () => ({}),
+    addEventListener() {}
+  }
+  const win = {
+    location: { origin: 'https://d.example', pathname: '/', search: '', reload() {}, replace() {} },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {} },
+    Notification: { permission: 'default' },
+    navigator: { language: 'zh-CN', userAgent: '' },
+    addEventListener() {},
+    dispatchEvent: () => true
+  }
+  const sandbox = {
+    window: win,
+    document: doc,
+    navigator: win.navigator,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+    CustomEvent: globalThis.CustomEvent,
+    Date,
+    Math,
+    Object,
+    JSON,
+    Promise,
+    URL,
+    Response,
+    console
+  }
+  vm.runInNewContext(scriptMatch[1], sandbox, { filename: 'pwa-boot.js' })
+  assert.strictEqual(win.__DSH_PWA__.lang, 'zh')
+  assert.strictEqual(typeof win.__DSH_PWA__.vapidSubjectStatus, 'string')
+})
+
+test('gateway: SVG title markup never hides a following preload from the launch ETag', async () => {
+  const graph = {
+    rev: 'm01-svg-title',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let preload = '/assets/lazy-Abc12345.js'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '<svg xmlns="http://www.w3.org/2000/svg"><title/></svg>' +
+      '<svg xmlns="http://www.w3.org/2000/svg"><title>Icon</svg>' +
+      '<link rel=preload as=script href=' + preload + '>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-svg-title-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const first = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(first.status, 200)
+  assert.match(first.headers.etag, /^W\/"/, 'SVG title shell keeps its launch ETag')
+  preload = '/assets/lazy-Zyx98765.js'
+  const second = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(second.status, 200, 'changing the preload after SVG title markup invalidates the ETag')
+  assert.notStrictEqual(second.headers.etag, first.headers.etag)
+  const unchanged = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': second.headers.etag } })
+  assert.strictEqual(unchanged.status, 304, 'unchanged SVG title shell still answers 304')
+})
+
 test('gateway: style text containing < does not hide a following preload from ETag', async () => {
   const graph = {
     rev: 'm01-style-preload',

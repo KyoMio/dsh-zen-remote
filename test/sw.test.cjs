@@ -2207,6 +2207,33 @@ test('sw: ordinary GET HTML at .html/.htm URLs never enters RUNTIME_CACHE or rep
   await assert.rejects(dispatchFetch(sw, { method: 'GET', url: indexUrl, mode: 'cors' }), /offline/, '/index.htm HTML is not replayed offline')
 })
 
+test('sw: non-HTML MIME at .html/.htm URLs never enters RUNTIME_CACHE and stale entries are deleted', async () => {
+  let online = true
+  const sw = loadSw(async (req) => {
+    if (!online) throw new Error('offline')
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/api/report.html') return new Response('plain report', { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8' } })
+    if (u === ORIGIN + '/index.htm') return new Response('{"secret":1}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
+  })
+  const reportUrl = ORIGIN + '/api/report.html'
+  const indexUrl = ORIGIN + '/index.htm'
+  const report = await dispatchFetch(sw, { method: 'GET', url: reportUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(await report.text(), 'plain report', 'the network text/plain response reaches the caller')
+  const index = await dispatchFetch(sw, { method: 'GET', url: indexUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(await index.text(), '{"secret":1}', 'the network JSON response reaches the caller')
+  const runtime = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  assert.equal(await runtime.match(reportUrl), undefined, 'text/plain at .html is never cached')
+  assert.equal(await runtime.match(indexUrl), undefined, 'application/json at .htm is never cached')
+  await runtime.put(reportUrl, new Response('plain report', { headers: { 'Content-Type': 'text/plain; charset=utf-8' } }))
+  await runtime.put(indexUrl, new Response('{"secret":1}', { headers: { 'Content-Type': 'application/json' } }))
+  online = false
+  await assert.rejects(dispatchFetch(sw, { method: 'GET', url: reportUrl, mode: 'cors' }), /offline/, '.html text/plain entry is not replayed offline')
+  await assert.rejects(dispatchFetch(sw, { method: 'GET', url: indexUrl, mode: 'cors' }), /offline/, '.htm JSON entry is not replayed offline')
+  assert.equal(await runtime.match(reportUrl), undefined, 'stale .html entry is deleted on read rejection')
+  assert.equal(await runtime.match(indexUrl), undefined, 'stale .htm entry is deleted on read rejection')
+})
+
 test('sw: .css under /plugins/ requires text/css on cache writes and reads', async () => {
   const cssUrl = ORIGIN + '/plugins/theme.css?rev=abcd1234'
   let offline = false
@@ -2311,6 +2338,88 @@ test('sw: style text containing < does not hide the following preload from launc
   assert.ok(tail.includes('/assets/lazy-1234abcd.js'), 'the verified tail carries the preload href')
   assert.ok(tail.includes('index-HashOne1.js'), 'entry script remains in the tail')
   await opening.waitUntilDone()
+})
+
+test('sw: SVG title markup never hides the following preload from the first-frame splash', async () => {
+  const manifest = {
+    rev: 'g-svg-title',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const preloadHref = '/assets/lazy-Abc12345.js'
+  const html = [
+    '<!doctype html><html><head><base href="/">',
+    '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(manifest) + '</script>',
+    '<script type="module" src="./assets/index-HashOne1.js"></script>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><title/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><title>Icon</svg>',
+    '<link rel="preload" as="script" href="' + preloadHref + '">',
+    '</head><body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>'
+  ].join('')
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      if (rootCalls === 1) return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"svg-title"' } })
+      if (req && req.headers && typeof req.headers.get === 'function' && req.headers.get('if-none-match') === 'W/"svg-title"') {
+        return new Response(null, { status: 304, headers: { ETag: 'W/"svg-title"' } })
+      }
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"svg-title"' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const reader = (await opening).body.getReader()
+  const splash = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(splash.includes('id="dsh-zen-boot"'))
+  assert.ok(splash.includes('<svg xmlns="http://www.w3.org/2000/svg"><title/></svg>'), 'SVG title markup stays in the splash')
+  assert.ok(!splash.includes(preloadHref), 'preload after SVG title markup does not leak into the splash')
+  assert.doesNotMatch(splash, /<link\b[^>]*\brel=["']?preload/i, 'no script preload link remains in the splash')
+  const tail = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(tail.includes('href="' + preloadHref + '"'), 'the preload moves into the verified tail')
+  assert.ok(tail.includes('index-HashOne1.js'), 'entry script remains in the tail')
+  assert.doesNotMatch(tail, /__dsh_pwa_retry=1/, 'the launch streams instead of retrying')
+  await opening.waitUntilDone()
+})
+
+test('sw: a commented-out script in the shell never forces cached launches back to retry', async () => {
+  const manifest = {
+    rev: 'g-comment-script',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const comment = '<!-- <script>alert(1)</script> -->'
+  const html = manifestHtml(manifest, comment)
+  let online = true
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      if (!online) throw new Error('offline')
+      if (rootCalls > 1 && req && req.headers && typeof req.headers.get === 'function' && req.headers.get('if-none-match') === 'W/"comment-script"') {
+        return new Response(null, { status: 304, headers: { ETag: 'W/"comment-script"' } })
+      }
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"comment-script"' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const verified = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const verifiedText = await verified.text()
+  assert.ok(verifiedText.includes('id="dsh-zen-boot"'))
+  assert.ok(verifiedText.includes(comment), 'the commented-out script stays in the splash markup')
+  assert.ok(verifiedText.includes('index-HashOne1.js'), 'the 304 launch delivers the verified entry script')
+  assert.doesNotMatch(verifiedText, /__dsh_pwa_retry=1/, 'a commented-out script does not force the launch back to retry')
+  online = false
+  const offline = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const offlineText = await offline.text()
+  assert.ok(offlineText.includes('id="dsh-zen-boot"'))
+  assert.ok(offlineText.includes(comment), 'offline launch keeps the commented-out script markup')
+  assert.ok(offlineText.includes('index-HashOne1.js'), 'offline launch keeps the cached script tail')
+  assert.doesNotMatch(offlineText, /__dsh_pwa_retry=1/, 'offline launch does not fall back to retry')
 })
 
 test('sw: a media attribute containing > before an unquoted stylesheet href participates in shell style identity', async () => {
