@@ -1265,7 +1265,7 @@ export class PeerEdgeRelay {
         }
       })
       ws.on('message', (data, binary) => {
-        if (epoch !== this.#epoch || cancellation.cancelled || this.#identityRejectedRelays.has(ep.relayId)) {
+        if (epoch !== this.#epoch || (!ready && cancellation.cancelled) || this.#identityRejectedRelays.has(ep.relayId)) {
           finish(null)
           return
         }
@@ -1321,6 +1321,7 @@ export class PeerEdgeRelay {
     const epoch = this.#epoch
     const cancellation = new DialCancellation()
     this.#dialScopes.add(cancellation)
+    let established = false
     const pending = this.#dialSend(endpoint, epoch, cancellation).then((opened) => {
       if (opened === null) {
         if (this.#epoch !== epoch) return null
@@ -1335,10 +1336,11 @@ export class PeerEdgeRelay {
       this.#lastSendAt.set(relayId, Date.now())
       this.opts.onSenderFrameLimit?.(this.maxFrameBytes)
       for (const r of this.#routes.values()) if (r.relayId === relayId) this.opts.routeChanged(r.nodeId)
+      established = true
       return opened.ws
     }).finally(() => {
       this.#dialScopes.delete(cancellation)
-      cancellation.cancel()
+      if (!established) cancellation.cancel()
       if (this.#dialing.get(relayId) === pending) this.#dialing.delete(relayId)
     })
     this.#dialing.set(relayId, pending)

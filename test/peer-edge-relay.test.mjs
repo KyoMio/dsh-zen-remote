@@ -231,7 +231,7 @@ function startMockRelayEdgeServer(t, options = {}) {
     const connectionIndex = connections
     socket.on('close', () => sockets.delete(socket))
     socket.on('end', () => { if (!socket.destroyed) socket.end() })
-    options.onConnection?.(socket)
+    options.onConnection?.(socket, connectionIndex)
     if (options.blackhole === true) return
     const respond = () => {
       if (socket.destroyed) return
@@ -771,6 +771,7 @@ async function loadRealRelayAuthority(t) {
 
 function parseClientWsTextFrames(buf) {
   const frames = []
+  let binaryFrames = 0
   let pos = 0
   while (pos + 2 <= buf.length) {
     const b0 = buf[pos]
@@ -802,9 +803,10 @@ function parseClientWsTextFrames(buf) {
       data = out
     }
     if (opcode === 0x1) frames.push(data.toString('utf8'))
+    else if (opcode === 0x2) binaryFrames += 1
     pos = off + len
   }
-  return { frames, rest: buf.subarray(pos) }
+  return { frames, binaryFrames, rest: buf.subarray(pos) }
 }
 
 function startAuthorityEdgeServer(t, options) {
@@ -2007,6 +2009,93 @@ test('M15: send dial discards a late relay ticket once the relay is identity-rej
   assert.equal(authFrames, 0, 'late ticket after identity rejection must not send auth')
   assert.equal(tickets.length, 1)
   assert.equal(relay.trySend(fakeData), false)
+})
+
+test('M15: relay-miss on an established sender pauses the route, refreshes and stops old-route sends', async (t) => {
+  const identity = testIdentity()
+  let sendSocket = null
+  let sendBuffer = Buffer.alloc(0)
+  const sendTextFrames = []
+  let sendBinaryFrames = 0
+  const origin = await startMockRelayEdgeServer(t, {
+    generation: 1,
+    purposeForConnection: (index) => (index === 1 ? 'receive' : 'send'),
+    onConnection(socket, index) {
+      if (index !== 2) return
+      sendSocket = socket
+      socket.on('data', (chunk) => {
+        sendBuffer = Buffer.concat([sendBuffer, chunk])
+        const parsed = parseClientWsTextFrames(sendBuffer)
+        sendBuffer = parsed.rest
+        sendTextFrames.push(...parsed.frames)
+        sendBinaryFrames += parsed.binaryFrames
+      })
+    },
+  })
+  const refreshControls = []
+  const routeEvents = []
+  const relay = new PeerEdgeRelay({
+    identity,
+    happyEyeballsDelayMs: 10,
+    probeImpl: async () => 10,
+    control(message) {
+      if (message.type === 'relay-ticket') {
+        relay.handle({ type: 'relay-ticket', requestId: message.requestId, ticket: `ticket-${message.relayId}` })
+      } else if (message.type === 'relay-catalog') {
+        refreshControls.push(message)
+      }
+    },
+    receive() {},
+    routeChanged: (nodeId) => { routeEvents.push(nodeId) },
+    receiveRouteChanged() {},
+  })
+  t.after(() => relay.reset())
+  const catalog = {
+    type: 'relay-catalog',
+    relays: [{ relayId: 'edge-a', origin }],
+    residences: [{ relayId: 'edge-a', nodeId: '01234567', generation: 1, expiresAt: Date.now() + 600_000 }],
+  }
+  const fakeData = Buffer.concat([
+    encodeFrameHeader({
+      magic: PEER_FRAME_MAGIC,
+      version: PEER_FRAME_VERSION,
+      frameType: PeerFrameType.DATA,
+      srcNodeId: identity.nodeId,
+      dstNodeId: '01234567',
+      streamId: 1,
+      seq: 1n,
+      ack: 0,
+    }),
+    Buffer.alloc(16),
+  ])
+  relay.handle(catalog)
+  for (let i = 0; i < 120 && relay.relayId !== 'edge-a'; i += 1) await sleep(10)
+  assert.equal(relay.relayId, 'edge-a')
+  let line = null
+  for (let i = 0; i < 120 && line === null; i += 1) {
+    line = relay.trySendLine(fakeData)
+    if (line === null) await sleep(10)
+  }
+  assert.deepEqual(line, { relayId: 'edge-a', generation: 1 })
+  for (let i = 0; i < 120 && sendBinaryFrames < 1; i += 1) await sleep(5)
+  assert.ok(sendSocket !== null, 'sender WebSocket must be established')
+  assert.ok(sendTextFrames.some((text) => {
+    try { return JSON.parse(text).type === 'auth' } catch { return false }
+  }), 'sender handshake sent auth')
+  assert.equal(sendBinaryFrames, 1, 'first frame relayed over the sender socket')
+
+  const routeEventsBefore = routeEvents.length
+  const refreshesBefore = refreshControls.length
+  sendSocket.write(encodeWsText(JSON.stringify({ type: 'relay-miss', nodeId: '01234567' })))
+  for (let i = 0; i < 100 && routeEvents.length === routeEventsBefore; i += 1) await sleep(5)
+  assert.equal(routeEvents.length, routeEventsBefore + 1, 'relay-miss must call routeChanged for the paused peer')
+  assert.equal(routeEvents.at(-1), '01234567')
+  assert.equal(refreshControls.length, refreshesBefore + 1, 'relay-miss must call refresh()')
+
+  assert.equal(relay.trySendLine(fakeData), null, 'relay-miss must immediately pause the route')
+  assert.equal(relay.trySend(fakeData), false)
+  await sleep(50)
+  assert.equal(sendBinaryFrames, 1, 'no frame may be sent on the paused old route')
 })
 
 test('KMN-41: PeerMux.collectRelayArqTelemetry is public and the engine never peeks at private sessions', async () => {
