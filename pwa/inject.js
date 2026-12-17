@@ -139,7 +139,7 @@
         var active = (readyReg && readyReg.active) || navigator.serviceWorker.controller
         if (active && typeof active.postMessage === 'function') {
           var entry = typeof document.querySelector === 'function' && document.querySelector('script[type="module"][src]')
-          active.postMessage({ type: 'dsh-warm-shell', entry: entry && entry.src })
+          active.postMessage({ type: 'dsh-warm-shell', entry: entry && entry.src, bootSig: currentBootSig() })
         }
       }).catch(function (err) {
         console.warn('[dsh-pwa] SW registration failed:', err)
@@ -250,18 +250,73 @@
 
   var BOOT_ID = ['dsh', 'zen', 'boot'].join('-')
   var retrySearch = '?__dsh_pwa_retry=1'
+  var entryRetrySearch = '?__dsh_pwa_retry=2'
   var retryStarted = false
   var userInteracted = false
   var entryFailed = false
 
   function isRetryNavigation() {
-    return window.location && /(?:^\?|&)__dsh_pwa_retry=1(?:&|$)/.test(window.location.search)
+    return window.location && /(?:^\?|&)__dsh_pwa_retry=(?:1|2)(?:&|$)/.test(window.location.search)
   }
 
-  function retryFromNetwork() {
+  function retryFromNetwork(search) {
     if (window.location && typeof window.location.replace === 'function') {
-      window.location.replace('/' + retrySearch)
+      window.location.replace('/' + (search || retrySearch))
     }
+  }
+
+  function currentBootSig() {
+    try {
+      var graph = window.__DSH_BOOT__
+      if (!graph || typeof graph !== 'object' || !Array.isArray(graph.entries) || !Array.isArray(graph.batches)) return ''
+      var entries = []
+      for (var i = 0; i < graph.entries.length; i++) {
+        var row = graph.entries[i]
+        entries.push([String(row && row.id || ''), String(row && row.rev || ''), String(row && row.url || '')])
+      }
+      var batches = []
+      for (var j = 0; j < graph.batches.length; j++) {
+        var batch = graph.batches[j]
+        var ids = []
+        if (batch && Array.isArray(batch.entries)) {
+          for (var k = 0; k < batch.entries.length; k++) ids.push(String(batch.entries[k]))
+        }
+        batches.push([String(batch && batch.phase || ''), String(batch && batch.url || ''), String(batch && batch.rev || ''), ids])
+      }
+      var release = graph.release && typeof graph.release === 'object'
+        ? [String(graph.release.version || ''), String(graph.release.commit || '')]
+        : null
+      return JSON.stringify({
+        rev: typeof graph.rev === 'string' ? graph.rev : '',
+        release: release,
+        entries: entries,
+        batches: batches
+      })
+    } catch (e) { return '' }
+  }
+
+  var shellRecheckAt = 0
+  function requestShellRecheck() {
+    if (authLost || !('serviceWorker' in navigator)) return
+    var now = Date.now()
+    if (shellRecheckAt > 0 && now - shellRecheckAt < 2000) return
+    shellRecheckAt = now
+    var entryEl = typeof document.querySelector === 'function' ? document.querySelector('script[type="module"][src]') : null
+    var payload = {
+      type: 'dsh-warm-shell',
+      entry: entryEl && entryEl.src ? String(entryEl.src) : '',
+      bootSig: currentBootSig()
+    }
+    function send(active) {
+      if (active && typeof active.postMessage === 'function') active.postMessage(payload)
+    }
+    try {
+      var active = (window.__DSH_PWA__ && window.__DSH_PWA__.reg && window.__DSH_PWA__.reg.active) || navigator.serviceWorker.controller
+      if (active) { send(active); return }
+      if (navigator.serviceWorker.ready && typeof navigator.serviceWorker.ready.then === 'function') {
+        navigator.serviceWorker.ready.then(function (reg) { send(reg && reg.active) }).catch(function () {})
+      }
+    } catch (e) {}
   }
 
   // Retain the gateway's element when detached. A later blank page or a
@@ -346,7 +401,7 @@
       if (!retryStarted && !isRetryNavigation()) {
         retryStarted = true
         reportPwaDiag('boot-failed', entryFailed ? 'entry' : 'plugins')
-        retryFromNetwork()
+        retryFromNetwork(entryFailed ? entryRetrySearch : retrySearch)
       }
       return
     }
@@ -426,9 +481,10 @@
     button.textContent = T.refresh
     if (typeof button.addEventListener === 'function') {
       button.addEventListener('click', function () {
-        pendingShellUpdate = false
-        hideUpdateBanner()
-        reloadOnce()
+        if (reloadOnce()) {
+          pendingShellUpdate = false
+          hideUpdateBanner()
+        }
       })
     }
     el.appendChild(label)
@@ -440,9 +496,10 @@
   function maybeReloadPendingShell() {
     if (!pendingShellUpdate || authLost || retryStarted || isRetryNavigation()) return
     if (isDesktopWidth() || !isIdleOnHome()) return
-    pendingShellUpdate = false
-    hideUpdateBanner()
-    reloadOnce()
+    if (reloadOnce()) {
+      pendingShellUpdate = false
+      hideUpdateBanner()
+    }
   }
 
   function startPendingShellWatcher() {
@@ -481,10 +538,11 @@
       return
     }
     if (isIdleOnHome()) {
-      pendingShellUpdate = false
-      hideUpdateBanner()
-      reloadOnce()
-      return
+      if (reloadOnce()) {
+        pendingShellUpdate = false
+        hideUpdateBanner()
+        return
+      }
     }
     pendingShellUpdate = true
     showUpdateBanner()
@@ -522,7 +580,19 @@
       else if (bootShell && bootShell.el.parentNode) showBoot('issue', connectionIssue() || T.bootFailed)
     }
     window.addEventListener('offline', syncConnection)
-    window.addEventListener('online', syncConnection)
+    window.addEventListener('online', function () {
+      syncConnection()
+      requestShellRecheck()
+    })
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible') requestShellRecheck()
+      })
+    }
+    window.addEventListener('dsh-pwa:connection-state', function (ev) {
+      var phase = ev && ev.detail && ev.detail.phase
+      if (phase === 'direct' || phase === 'road-b' || phase === 'connected' || phase === 'ready') requestShellRecheck()
+    })
     window.addEventListener('dsh-pwa:revalidation-status', function (ev) {
       var detail = ev && ev.detail
       if (!detail) return
@@ -530,6 +600,7 @@
       else if (detail.status === 'unreachable') unreachableReason = detail.reason || ''
       else return
       syncConnection()
+      if (detail.status === 'reachable') requestShellRecheck()
     })
     if (typeof MutationObserver === 'function') {
       guardObserver = new MutationObserver(syncBootGuardState)
