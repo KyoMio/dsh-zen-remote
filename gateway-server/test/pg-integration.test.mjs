@@ -29,7 +29,8 @@ import { performance } from 'node:perf_hooks';
 import { PgStore } from '../dist/store/pg-store.js';
 import { DEFAULT_ADVANCED_TUNING } from '../dist/store/advanced-tuning.js';
 import { StoreError, SETTINGS_KEYS } from '../dist/store/types.js';
-import { encryptSecret, hashPassword } from '../dist/master-key.js';
+import { encryptSecret, hashPassword, loadOrCreateMasterKey } from '../dist/master-key.js';
+import { hashOtpCode } from '../dist/http/auth.js';
 import { resolveGatewayConfig } from '../dist/config.js';
 import { startGateway } from '../dist/main.js';
 import { exerciseRelayLedger } from './helpers/relay-ledger.mjs';
@@ -845,6 +846,68 @@ function runTestChild(mode, schema, deadlineMs) {
         Array.isArray(nets.json.data) && nets.json.data.some((n) => n.name === 'pc07-pg-net'),
         `pc07-pg-net 必须在重开后保留：${JSON.stringify(nets.json.data)}`,
       );
+    } finally {
+      await gw.close();
+    }
+  });
+
+  test('Bearer 优先于 Cookie、无效 Bearer 不回退、管理员 reset_password 吊销全部会话且不发 Cookie', { timeout: 30_000 }, async () => {
+    const gw = await startGateway(resolveForTest(gatewayEnv(ENV_C)));
+    try {
+      const adminCookie = await loginAdmin(gw);
+      const admin = await gw.store.findUserByEmail('pc07-admin@local');
+      assert.ok(admin);
+      const other = await gw.store.createUser({
+        email: 'pc07-other@local',
+        passwordHash: await hashPassword('Other-Pass-2026!'),
+        role: 'user',
+      });
+      const otherToken = (await gw.store.createSession(other.id, 86_400_000)).token;
+
+      const mixedMe = await fetch(gw.base + '/api/v1/auth/me', {
+        headers: { cookie: adminCookie, authorization: `Bearer ${otherToken}` },
+      });
+      assert.equal(mixedMe.status, 200);
+      const mixedJson = await mixedMe.json();
+      assert.equal(mixedJson.data.authenticated, true);
+      assert.equal(mixedJson.data.user.id, other.id);
+
+      const invalidBearer = await fetch(gw.base + '/api/v1/networks', {
+        headers: { cookie: adminCookie, authorization: `Bearer ${'0'.repeat(64)}` },
+      });
+      assert.equal(invalidBearer.status, 401);
+      assert.equal((await invalidBearer.json()).error.code, 'UNAUTHENTICATED');
+
+      const adminBearer = (await gw.store.createSession(admin.id, 86_400_000)).token;
+      const secondAdminCookie = `zr_gw_session=${(await gw.store.createSession(admin.id, 86_400_000)).token}`;
+      const masterKey = loadOrCreateMasterKey(dataDir);
+      const code = '123456';
+      await gw.store.issueEmailOtp({
+        email: 'pc07-admin@local',
+        purpose: 'reset_password',
+        codeHash: hashOtpCode(masterKey, 'reset_password', 'pc07-admin@local', code),
+        ttlMs: 600_000,
+        cooldownMs: 60_000,
+      });
+      const resetRes = await fetch(gw.base + '/api/v1/auth/reset-password', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: gw.base },
+        body: JSON.stringify({ email: 'pc07-admin@local', otpCode: code, newPassword: 'Copper!River-742' }),
+      });
+      assert.equal(resetRes.status, 200);
+      assert.equal(resetRes.headers.getSetCookie().length, 0);
+      for (const cookie of [adminCookie, secondAdminCookie]) {
+        const me = await fetch(gw.base + '/api/v1/auth/me', { headers: { cookie } });
+        assert.equal((await me.json()).data.authenticated, false);
+      }
+      const bearerMe = await fetch(gw.base + '/api/v1/auth/me', { headers: { authorization: `Bearer ${adminBearer}` } });
+      assert.equal((await bearerMe.json()).data.authenticated, false);
+      const oldLogin = await fetch(gw.base + '/api/v1/auth/login', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: gw.base },
+        body: JSON.stringify({ email: 'pc07-admin@local', password: 'pc07-admin-pass' }),
+      });
+      assert.equal(oldLogin.status, 401);
     } finally {
       await gw.close();
     }

@@ -3,7 +3,17 @@
 import http from 'node:http';
 import { IncomingMessage, ServerResponse } from 'node:http';
 
-import { buildAuthRoutes, isCrossSiteWrite, matchRoute, NOOP_RUNTIME_STATS, requestClientIp, sendError, storeErrorToApiError } from './http/auth.js';
+import {
+  bindRequestTrustedProxies,
+  buildAuthRoutes,
+  isCrossSiteWrite,
+  matchRoute,
+  NOOP_RUNTIME_STATS,
+  parseTrustedProxyCidrs,
+  requestClientIp,
+  sendError,
+  storeErrorToApiError,
+} from './http/auth.js';
 import type {
   ApiServerConfig,
   GatewayHooks,
@@ -12,6 +22,7 @@ import type {
   RouteContext,
   RouteDef,
   TopologyProvider,
+  TrustedProxyEntries,
 } from './http/auth.js';
 import { buildAccountRoutes } from './http/routes-account.js';
 import { buildNetworkRoutes } from './http/routes-networks.js';
@@ -96,6 +107,8 @@ export interface GatewayApiServerOptions {
   tls?: GatewayTlsBridge;
   /** T5 容器内热更新控制器（/admin/runtime 与 /admin/update* 使用） */
   update?: GatewayUpdateBridge;
+  /** Per-instance trusted proxy entries (raw or parsed); bound to each request so instances stay isolated */
+  trustedProxies?: TrustedProxyEntries;
   ownerPermits?: OwnerPermits;
   relayAuthority?: RelayAuthority;
   onRelayNat?: (record: NatObservation) => void;
@@ -108,6 +121,8 @@ export interface GatewayApiServerOptions {
     getFallbackPublicPort?: () => number | null;
   };
 }
+
+export type ApiServerOptions = GatewayApiServerOptions;
 
 /**
  * 该不该由静态层接手：GET/HEAD 且第一个路径段不是 `api` / `peer`。
@@ -151,13 +166,12 @@ async function dispatch(req: IncomingMessage, res: ServerResponse, deps: Dispatc
     .map(safeDecodeSegment);
 
   // 同源写保护顶在最前：跨站写请求在读路由、读体之前直接 403。
-  // GC-6a 豁免：Admin Bearer API Key 通道（Authorization: Bearer 且路径以
-  // /api/v1/admin/ 开头）跳过同源检查——浏览器跨站请求带不上自定义 Authorization
-  // 头（CORS 预检必拦），且 requireAdmin 对 Bearer 绝不回退 Cookie，因此该通道
-  // 天然免疫 CSRF；其余写路由哪怕带 Authorization 仍按原样走同源校验。
-  const isBearerAdminApi =
-    /^Bearer\s+/i.test(readAuthorizationHeader(req)) && url.pathname.startsWith('/api/v1/admin/');
-  if (!isBearerAdminApi && isCrossSiteWrite(req)) {
+  // 豁免：带 Authorization: Bearer 的 /api/v1/ 写请求跳过同源检查——浏览器跨站
+  // 请求带不上自定义 Authorization 头（CORS 预检必拦），且 /api/v1/ 全部路由的
+  // Bearer 通道都绝不回退 Cookie，因此该通道天然免疫 CSRF。
+  const isBearerApi =
+    /^Bearer(?:\s|$)/i.test(readAuthorizationHeader(req).trim()) && url.pathname.startsWith('/api/v1/');
+  if (!isBearerApi && isCrossSiteWrite(req)) {
     sendError(res, 403, 'FORBIDDEN_ORIGIN', 'cross-site write requests are rejected');
     return;
   }
@@ -281,6 +295,7 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
     },
   };
   const staticHost: StaticHost | null = options.staticRoot !== undefined ? createStaticHost(options.staticRoot) : null;
+  const trustedProxies = parseTrustedProxyCidrs(options.trustedProxies);
   const runDispatch = (req: IncomingMessage, res: ServerResponse): void => {
     dispatch(req, res, deps).catch(() => {
       sendError(res, 500, 'INTERNAL', 'internal server error');
@@ -332,6 +347,7 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
     return false;
   };
   return (req, res) => {
+    bindRequestTrustedProxies(req, trustedProxies);
     const hostname = hasPwaTunnel ? extractHostnameFromHeader(req.headers['host']) : null;
     if (!hasPwaTunnel || hostname === null || isLoopbackHostname(hostname)) {
       runConsoleOrDispatch(req, res);

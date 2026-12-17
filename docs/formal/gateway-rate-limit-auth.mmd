@@ -1,5 +1,5 @@
 ---
-title: "开源 gateway-server 限流与鉴权会话状态机 (ZR-7 R2)"
+title: "开源 gateway-server 限流与鉴权会话状态机 (ZR-7 R3)"
 ---
 stateDiagram-v2
   direction LR
@@ -18,47 +18,58 @@ stateDiagram-v2
       s0 --> s1: 未信对端建连(忽略伪造头)
       s0 --> s2: 信任代理建连(采纳 X-Real-IP)
       s1 --> s0: 释放 WS 槽位
-      s1 --> s3: 信任代理建连(采纳 X-Real-IP) or 未信对端建连(忽略伪造头)
-      s1 --> s4: 未信对端超限 -> 1013 or 信任代理超限 -> 1013
+      s1 --> s3: 信任代理建连(采纳 X-Real-IP)
+      s1 --> s4: 未信对端超限 -> 1013
       s2 --> s0: 释放 WS 槽位
       s2 --> s3: 未信对端建连(忽略伪造头) or 信任代理建连(采纳 X-Real-IP)
       s2 --> s4: 信任代理超限 -> 1013
+      s3 --> s2: 释放 WS 槽位
       s3 --> s1: 释放 WS 槽位
       s3 --> s4: 未信对端超限 -> 1013 or 信任代理超限 -> 1013
       s4 --> s0: 释放 WS 槽位
       s4 --> s3: 信任代理建连(采纳 X-Real-IP) or 未信对端建连(忽略伪造头)
+      s4 --> s2: 释放 WS 槽位
       s4 --> s1: 释放 WS 槽位
     }
     --
     state "HTTP_Bearer与Cookie鉴权" as r1 {
       s5: HTTP 鉴权待命
-      s6: Admin Bearer API Key 放行
-      s7: Admin Cookie 放行 (采信未信 X-Forwarded-Proto: Gap 3a)
-      s8: User 路由忽略 Bearer 且限流折叠至 socketIp (Finding 1 + Gap 3b)
-      s9: Admin 无效 Bearer 拒 401
+      s6: Auth/logout 仅处理 Bearer (不清理不匹配 Cookie)
+      s7: Auth/me 无效/空 Bearer 匿名 200 (不回退 Cookie)
+      s8: Admin Bearer API Key 放行
+      s9: User Bearer 放行 (可信反代缺 XFP/转发头 -> 不采信)
+      s10: User Bearer 会话放行 (可信反代真实 IP/HTTPS)
+      s11: Admin 无效/空 Bearer 拒 401
+      s12: User 无效/空 Bearer 拒 401 (不回退 Cookie)
+      s13: Auth/logout 无 Bearer 清理 Cookie
       [*] --> s5
-      s5 --> s6: Admin 有效 Bearer
-      s5 --> s7: Admin Cookie 鉴权(带未信 XFP)
-      s5 --> s8: User 代理限流+Bearer+Cookie
-      s5 --> s9: Admin 无效 Bearer 拒 401
+      s5 --> s6: Auth/logout 空 Bearer 保留 Cookie or Auth/logout Bearer 不匹配保留 Cookie [when Admin_OTP_签发门控 is OTP 请求待命]
+      s5 --> s7: Auth/me 无效/空 Bearer 匿名 200 [when Admin_OTP_签发门控 is OTP 请求待命]
+      s5 --> s8: Admin 有效 Bearer [when Admin_OTP_签发门控 is OTP 请求待命]
+      s5 --> s9: User 有效 Bearer (可信反代缺 XFP/转发头 -> 不采信) [when Admin_OTP_签发门控 is OTP 请求待命]
+      s5 --> s10: User 有效 Bearer (可信反代真实 IP/HTTPS) [when Admin_OTP_签发门控 is OTP 请求待命]
+      s5 --> s11: Admin 无效 Bearer 拒 401 [when Admin_OTP_签发门控 is OTP 请求待命]
+      s5 --> s12: User 无效 Bearer 拒 401 (不回退 Cookie) or User 空 Bearer 拒 401 (不回退 Cookie) [when Admin_OTP_签发门控 is OTP 请求待命]
+      s5 --> s13: Auth/logout 无 Bearer 清理 Cookie [when Admin_OTP_签发门控 is OTP 请求待命]
       s6 --> s5: HTTP 请求完成
       s7 --> s5: HTTP 请求完成
       s8 --> s5: HTTP 请求完成
       s9 --> s5: HTTP 请求完成
+      s10 --> s5: HTTP 请求完成
+      s11 --> s5: HTTP 请求完成
+      s12 --> s5: HTTP 请求完成
+      s13 --> s5: HTTP 请求完成
     }
     --
     state "Admin_OTP_签发门控" as r2 {
-      s10: OTP 请求待命
-      s11: Admin 重置 OTP 仅发信无会话 (Finding 2)
-      s12: Admin 注册 OTP 被拒
-      s13: User 注册 OTP 签发会话
-      [*] --> s10
-      s10 --> s11: Admin 请求重置密码 OTP
-      s10 --> s12: Admin 请求注册 OTP
-      s10 --> s13: User 注册 OTP
-      s11 --> s10: OTP 请求完成
-      s12 --> s10: OTP 请求完成
-      s13 --> s10: OTP 请求完成
+      s14: OTP 请求待命
+      s15: Admin 重置 OTP 发信#12289;吊销全部会话且无会话 Cookie
+      s16: Admin 注册 OTP 拒发 (不发信/不吊销/无会话)
+      [*] --> s14
+      s14 --> s15: Admin 请求重置密码 OTP (发信/吊销全部会话/无会话) [when HTTP_Bearer与Cookie鉴权 is HTTP 鉴权待命]
+      s14 --> s16: Admin 请求注册 OTP 被拒发 (不发信/不吊销/无会话) [when HTTP_Bearer与Cookie鉴权 is HTTP 鉴权待命]
+      s15 --> s14: OTP 请求完成
+      s16 --> s14: OTP 请求完成
     }
   }
   class s4 orange

@@ -53,6 +53,7 @@ async function startServer(opts = {}) {
     runtime: opts.runtime,
     topology: opts.topology,
     update: opts.update,
+    ...(opts.trustedProxies !== undefined ? { trustedProxies: opts.trustedProxies } : {}),
     hooks: {
       onMemberChanged: (event) => hooks.memberChanged.push(event),
       onNetworkDeleted: (networkId) => hooks.networkDeleted.push(networkId),
@@ -318,14 +319,32 @@ describe('REST API /api/v1（主服务器）', () => {
       assert.equal(me.json.data.requireEmailVerification, false);
     });
 
-    test('X-Forwarded-Proto: https → Cookie 附加 Secure', async () => {
-      const res = await api(handle.base, 'POST', '/api/v1/auth/login', {
+    test('未信任对端伪造 X-Forwarded-Proto: https 不附加 Secure；受信任 CIDR 代理才附加', async () => {
+      const untrusted = await api(handle.base, 'POST', '/api/v1/auth/login', {
         body: { email: TENANT_EMAIL, password: TENANT_PASSWORD },
         headers: { 'x-forwarded-proto': 'https' },
       });
-      const raw = res.setCookies.find((c) => c.startsWith('zr_gw_session='));
-      assert.ok(raw.includes('Secure'));
-      assert.ok(raw.includes('HttpOnly'));
+      const untrustedRaw = untrusted.setCookies.find((c) => c.startsWith('zr_gw_session='));
+      assert.ok(!untrustedRaw.includes('; Secure'));
+      assert.ok(untrustedRaw.includes('HttpOnly'));
+
+      const trustedHandle = await startServer({ trustedProxies: ['127.0.0.0/8'] });
+      try {
+        await trustedHandle.store.createUser({
+          email: TENANT_EMAIL,
+          passwordHash: TENANT_HASH,
+          role: 'user',
+        });
+        const trusted = await api(trustedHandle.base, 'POST', '/api/v1/auth/login', {
+          body: { email: TENANT_EMAIL, password: TENANT_PASSWORD },
+          headers: { 'x-forwarded-proto': 'https' },
+        });
+        const raw = trusted.setCookies.find((c) => c.startsWith('zr_gw_session='));
+        assert.ok(raw.includes('Secure'));
+        assert.ok(raw.includes('HttpOnly'));
+      } finally {
+        await stopServer(trustedHandle);
+      }
     });
 
     test('login 密码错误 → 401 INVALID_CREDENTIALS，不发 Cookie', async () => {
@@ -1375,23 +1394,39 @@ describe('publicUrl 协议与缺省端口映射（HTTP 公网直连与无端口�
     }
   });
 
-  test('缺省 publicUrl 但带 X-Forwarded-Proto: https 时 gatewayUrl 返回 https://origin', async () => {
+  test('缺省 publicUrl 时未信任 X-Forwarded-Proto 被忽略，受信任 CIDR 代理才返回 https://origin', async () => {
     const h = await startServer();
+    const trustedH = await startServer({ trustedProxies: ['127.0.0.0/8'] });
     try {
       const { cookie } = await seedSession(h.store, { email: ADMIN_EMAIL, role: 'admin' });
-      const res = await api(h.base, 'POST', '/api/v1/networks', {
+      const untrusted = await api(h.base, 'POST', '/api/v1/networks', {
         cookie,
+        headers: { 'x-forwarded-proto': 'https' },
+        body: { name: 'xfp-untrusted', inviteMaxUses: 10 },
+      });
+      assert.equal(untrusted.status, 200);
+      const host = new URL(h.base).host;
+      assert.equal(untrusted.json.data.gatewayUrl, `http://${host}`);
+      assert.equal(
+        untrusted.json.data.joinUri,
+        `zr-net://${host}/${untrusted.json.data.id}#${untrusted.json.data.joinKey}`,
+      );
+
+      const { cookie: trustedCookie } = await seedSession(trustedH.store, { email: ADMIN_EMAIL, role: 'admin' });
+      const trusted = await api(trustedH.base, 'POST', '/api/v1/networks', {
+        cookie: trustedCookie,
         headers: { 'x-forwarded-proto': 'https' },
         body: { name: 'xfp-https', inviteMaxUses: 10 },
       });
-      assert.equal(res.status, 200);
-      const host = new URL(h.base).host;
-      assert.equal(res.json.data.gatewayUrl, `https://${host}`);
+      assert.equal(trusted.status, 200);
+      const trustedHost = new URL(trustedH.base).host;
+      assert.equal(trusted.json.data.gatewayUrl, `https://${trustedHost}`);
       assert.equal(
-        res.json.data.joinUri,
-        `zr-net://${host}/${res.json.data.id}?tls=1#${res.json.data.joinKey}`,
+        trusted.json.data.joinUri,
+        `zr-net://${trustedHost}/${trusted.json.data.id}?tls=1#${trusted.json.data.joinKey}`,
       );
     } finally {
+      await stopServer(trustedH);
       await stopServer(h);
     }
   });
