@@ -13,7 +13,7 @@ const crypto = require('node:crypto')
 const os = require('node:os')
 const fs = require('node:fs')
 const path = require('node:path')
-const { startMockTarget, startMockAuthTarget, startGateway, startGatewayAt, request, stopAll, pairDevice, REMOTE_HEADERS } = require('./util.cjs')
+const { startMockTarget, startMockAuthTarget, startGateway, startGatewayAt, request, stopAll, pairDevice, lanGateChildEnvFromRow, REMOTE_HEADERS } = require('./util.cjs')
 
 const VIEWPORT_RE = /<meta[^>]*name=["']?viewport["']?[^>]*>/gi
 const DSH_VIEWPORT = '<meta name="viewport" content="width=device-width, initial-scale=1" />'
@@ -2445,8 +2445,10 @@ test('pwa/inject.js classifies push failures and enables the foreground reminder
   assert.ok(card, 'push failure card renders')
   assert.match(card.innerHTML, /通知权限已被拒绝/)
   assert.match(card.innerHTML, /Safari \/ Chrome/)
+  assert.equal(card.attributes['aria-labelledby'], 'dsh-pwa-notif-title', 'the dialog is named by its title')
   assert.match(card.innerHTML, /class="dsh-pwa-notif-head"/)
   assert.match(card.innerHTML, /class="dsh-pwa-notif-badge"/)
+  assert.match(card.innerHTML, /class="dsh-pwa-notif-title" id="dsh-pwa-notif-title"/)
   assert.match(card.innerHTML, /<svg[^>]*viewBox="0 0 24 24"[^>]*stroke="currentColor"/)
   assert.equal(card.innerHTML.includes('🔔'), false, 'notification card must not use a bell emoji')
   const notifStyle = head.children.find((c) => c.id === 'dsh-pwa-notif-style')
@@ -2662,6 +2664,90 @@ test('KMN-39: explicit built-in default VAPID subject blocks OAuth, while non-ex
   }
 })
 
+test('KMN-39: the main-entry spread config keeps its VAPID source through the real child', async () => {
+  const target = await startMockTarget(0)
+  const builtInEnv = await lanGateChildEnvFromRow({})
+  assert.equal(builtInEnv.LAN_GATE_VAPID_SUBJECT, 'mailto:support@zen-remote.com')
+  assert.equal(builtInEnv.LAN_GATE_VAPID_SUBJECT_EXPLICIT, '0')
+
+  const explicitEnv = await lanGateChildEnvFromRow({ vapidSubject: 'mailto:support@zen-remote.com' })
+  assert.equal(explicitEnv.LAN_GATE_VAPID_SUBJECT, 'mailto:support@zen-remote.com')
+  assert.equal(explicitEnv.LAN_GATE_VAPID_SUBJECT_EXPLICIT, '1')
+
+  const builtInGw = startGateway(0, target.address().port, {
+    LAN_GATE_VAPID_SUBJECT: builtInEnv.LAN_GATE_VAPID_SUBJECT,
+    LAN_GATE_VAPID_SUBJECT_EXPLICIT: builtInEnv.LAN_GATE_VAPID_SUBJECT_EXPLICIT,
+  })
+  const explicitGw = startGateway(0, target.address().port, {
+    LAN_GATE_VAPID_SUBJECT: explicitEnv.LAN_GATE_VAPID_SUBJECT,
+    LAN_GATE_VAPID_SUBJECT_EXPLICIT: explicitEnv.LAN_GATE_VAPID_SUBJECT_EXPLICIT,
+  })
+  try {
+    const builtInPort = await builtInGw.ready
+    const explicitPort = await explicitGw.ready
+    const statusOf = async (port) => JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+
+    let builtIn = await statusOf(builtInPort)
+    assert.equal(builtIn.vapidSubjectStatus, 'configured')
+    assert.equal(builtIn.vapidSubject, 'mailto:support@zen-remote.com')
+    const oauth = await request(builtInPort, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(JSON.parse(oauth.body).changed, true, 'the non-explicit default accepts an OAuth override')
+    assert.equal(JSON.parse(oauth.body).vapidSubjectStatus, 'oauth-auto')
+    const cleared = await request(builtInPort, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { clearOAuth: true },
+    })
+    assert.equal(JSON.parse(cleared.body).vapidSubjectStatus, 'configured')
+    const hosted = await request(builtInPort, {
+      method: 'POST',
+      path: '/lan-gate/hosted/reload-cert',
+      body: {
+        mode: 'gateway-tls',
+        routeId: 'kmn39-main-entry',
+        fqdn: 'push.example.test',
+        vapidSubject: 'mailto:hosted@example.test',
+      },
+    })
+    assert.equal(hosted.status, 200)
+    builtIn = await statusOf(builtInPort)
+    assert.equal(builtIn.vapidSubjectStatus, 'hosted-fallback', 'the non-explicit default accepts a hosted fallback')
+    assert.equal(builtIn.vapidSubject, 'mailto:hosted@example.test')
+
+    let explicit = await statusOf(explicitPort)
+    assert.equal(explicit.vapidSubjectStatus, 'configured')
+    assert.equal(explicit.vapidSubject, 'mailto:support@zen-remote.com')
+    const blocked = await request(explicitPort, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(JSON.parse(blocked.body).changed, false, 'the explicit default blocks the OAuth override')
+    assert.equal(JSON.parse(blocked.body).vapidSubjectStatus, 'configured')
+    const hostedBlocked = await request(explicitPort, {
+      method: 'POST',
+      path: '/lan-gate/hosted/reload-cert',
+      body: {
+        mode: 'gateway-tls',
+        routeId: 'kmn39-explicit',
+        fqdn: 'push.example.test',
+        vapidSubject: 'mailto:hosted@example.test',
+      },
+    })
+    assert.equal(hostedBlocked.status, 200)
+    explicit = await statusOf(explicitPort)
+    assert.equal(explicit.vapidSubjectStatus, 'configured', 'the explicit default blocks the hosted fallback too')
+    assert.equal(explicit.vapidSubject, 'mailto:support@zen-remote.com')
+  } finally {
+    await stopAll(null, builtInGw.child)
+    await stopAll(target, explicitGw.child)
+  }
+})
+
 test('KMN-41/M16/M17: hosted iceServers stay out of pwaBoot and are served via authenticated /pwa/direct/ice', async () => {
   const target = await startMockTarget(0)
   const gw = startGateway(0, target.address().port, { LAN_GATE_HOSTED_ENABLED: '1' })
@@ -2858,6 +2944,9 @@ test('KMN-39: pwa/inject.js shows a missing-vapidSubject hint pointing at Zen Re
   assert.match(card.innerHTML, /推送联系人/)
   assert.match(card.innerHTML, /Zen Remote/)
   assert.match(card.innerHTML, /mailto:you@example\.com/)
+  assert.match(card.innerHTML, /当前已自动回退使用内置默认联系人/)
+  assert.match(card.innerHTML, /mailto:support@zen-remote\.com/)
+  assert.equal(card.innerHTML.includes('Apple'), false, 'the hint describes the fallback instead of claiming Apple rejects everything')
 
   win.__DSH_PWA__.vapidSubjectStatus = 'configured'
   win.Notification.permission = 'default'
@@ -3118,6 +3207,12 @@ test('KMN-25: invalid configured LAN_GATE_VAPID_SUBJECT does not crash gateway s
     const status = JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
     assert.equal(status.vapidSubjectStatus, 'missing')
     assert.equal(status.vapidSubject, 'mailto:support@zen-remote.com', 'missing status uses the safe default for web-push')
+    assert.match(
+      gw.logs(),
+      /using the built-in default "mailto:support@zen-remote\.com" so iOS push keeps working/,
+      'the startup warning describes the automatic fallback',
+    )
+    assert.equal(gw.logs().includes('Apple will reject'), false, 'the warning must not claim iOS push is broken while the fallback is active')
   } finally {
     await stopAll(target, gw.child)
   }

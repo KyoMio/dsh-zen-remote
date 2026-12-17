@@ -129,7 +129,7 @@ export declare const zh: {
     readonly 'settings.vapidStatusHostedFallback': "正在使用托管网关提供的推送联系邮箱";
     readonly 'settings.vapidStatusHostedFallbackDetail': "当前生效：{subject}。可在下方手动覆盖。";
     readonly 'settings.vapidStatusMissingTitle': "推送联系人设置无效";
-    readonly 'settings.vapidStatusMissing': "当前填写的「推送联系人」不是 Apple 可接受的真实地址（如 localhost 或格式错误）。请在下方修正为真实邮箱（例如 mailto:you@example.com），或留空恢复默认 mailto:support@zen-remote.com。";
+    readonly 'settings.vapidStatusMissing': "当前填写的「推送联系人」格式无效（如 localhost 或格式错误）。当前已自动回退使用内置默认联系人（mailto:support@zen-remote.com）以保持 iOS 推送可用；请在下方修正为真实邮箱（例如 mailto:you@example.com），或留空恢复默认。";
     readonly 'settings.vapidStatusMissingAction': "修改推送联系人";
     readonly 'settings.fieldPushEnabled': "启用会话通知";
     readonly 'settings.fieldPushEnabledHint': "总开关：关闭后停止所有自动推送，且不注册 push_notify 工具与系统提示词。";

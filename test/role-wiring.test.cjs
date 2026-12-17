@@ -197,6 +197,28 @@ test('sub-plugins receive the resolved config: a row port wins, an illegal one f
   assert.equal(badRow.calls[0].config.port, 3088, 'an illegal row value is skipped, not surfaced')
 })
 
+test('KMN-39: gateway config reports the live VAPID value and source, not the spread snapshot', async () => {
+  const index = await import(INDEX_URL)
+  const { ctx, calls } = makeCtx()
+  const row = {}
+  index.apply(ctx, row)
+  const gatewayConfig = calls[0].config
+  assert.equal(typeof gatewayConfig.getVapidSubjectExplicit, 'function')
+  assert.equal(gatewayConfig.getVapidSubjectExplicit(), false)
+  assert.equal(gatewayConfig.vapidSubject, 'mailto:support@zen-remote.com')
+
+  row.vapidSubject = 'mailto:owner@example.com'
+  assert.equal(gatewayConfig.getVapidSubjectExplicit(), true)
+  assert.equal(gatewayConfig.vapidSubject, 'mailto:owner@example.com', 'the value is read live, not frozen at apply()')
+
+  row.vapidSubject = 'mailto:support@zen-remote.com'
+  assert.equal(gatewayConfig.getVapidSubjectExplicit(), true, 'an explicit same-as-default value stays explicit')
+
+  delete row.vapidSubject
+  assert.equal(gatewayConfig.getVapidSubjectExplicit(), false, 'clearing the row restores the default source')
+  assert.equal(gatewayConfig.vapidSubject, 'mailto:support@zen-remote.com')
+})
+
 test("role 'client' mounts all three routes through a real inject and never calls plugin()", async () => {
   const index = await import(INDEX_URL)
   const share = await import(SHARE_URL)
@@ -1487,6 +1509,19 @@ test('T17b: a volatile-update dispatch touching only live-read fields never relo
   row.port = 4001
   update.listener()
   assert.equal(restarts.length, 1, 'the same watcher still catches the restart-field move')
+})
+
+test('KMN-39: a VAPID source flip with an unchanged value reloads the row', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const index = await import(INDEX_URL)
+  const restarts = []
+  const { ctx } = makeCtx()
+  ctx.fiber = { restart: () => { restarts.push(1); return Promise.resolve() } }
+  const row = { vapidSubject: 'mailto:support@zen-remote.com' }
+  index.apply(ctx, row)
+  delete row.vapidSubject
+  t.mock.timers.tick(2300)
+  assert.equal(restarts.length, 1, 'the source flag moved even though the value did not')
 })
 
 test('resolveRole normalizes to host or client', async () => {

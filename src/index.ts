@@ -791,7 +791,12 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   const logInfo = pluginLog.info
   // T3 routes per-request noise through this channel.
   const logDebug = pluginLog.debug
-  const effective = resolveConfig(config, readFileConfig(), process.env)
+  /** Resolve the current effective config per read. Every Config field is
+   * volatile (T17), so a snapshot taken at apply() time goes stale as soon
+   * as a settings save lands; the gateway wiring and the restart watcher
+   * both need the live sources, not only the live values. */
+  const getConfig = (): ReturnType<typeof resolveConfig> => resolveConfig(config, readFileConfig(), process.env)
+  const effective = getConfig()
   // Lifecycle: the row came up. Role and both versions are the first things
   // an issue report needs.
   ring.push('info', 'row apply: role=%s plugin=%s dsh=%s', effective.values.role, pluginVersion, resolveDshVersion())
@@ -1225,6 +1230,19 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     const deferStart = isPeerRole && !officialAtBoot && !hasExplicitLocalIngress(effective.values)
     const hostedActive = officialAtBoot
     const gatewayConfig: Record<string, unknown> = { ...effective.values, relaySecret }
+    // KMN-39: lan-gate.mjs re-resolves this object as its ROW layer, so the
+    // spread alone would freeze vapidSubject at apply() time and report its
+    // source as 'row' even when the value is the built-in default. Keep the
+    // value live and expose the real source through a non-enumerable getter;
+    // the child turns the latter into LAN_GATE_VAPID_SUBJECT_EXPLICIT.
+    Object.defineProperty(gatewayConfig, 'vapidSubject', {
+      get: () => getConfig().values.vapidSubject,
+      enumerable: true,
+    })
+    Object.defineProperty(gatewayConfig, 'getVapidSubjectExplicit', {
+      value: () => getConfig().sources.vapidSubject !== 'default',
+      enumerable: false,
+    })
     Object.defineProperty(gatewayConfig, 'hostedSecret', { value: hostedSecret, enumerable: false })
     Object.defineProperty(gatewayConfig, 'deferStart', { value: deferStart, enumerable: false })
     Object.defineProperty(gatewayConfig, 'hostedActive', { value: hostedActive, enumerable: false })
@@ -1450,7 +1468,6 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // subprocess service is read the lazy way — off the reflection layer,
     // which answers undefined on compositions without it — so the wizard
     // options simply degrade to their 501 placeholders there.
-    const getConfig = (): ReturnType<typeof resolveConfig> => resolveConfig(config, readFileConfig(), process.env)
     const subprocessService = reflectNow()?.get('subprocess') as SubprocessServiceLike | undefined
     const caddyManager = subprocessService === undefined
       ? undefined
@@ -3332,7 +3349,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   }
   ctx.effect(() => {
     const watcher = startRestartWatcher({
-      getValues: () => resolveConfig(config, readFileConfig(), process.env).values,
+      getValues: () => getConfig().values,
+      // KMN-39: switching between an explicit subject and the built-in
+      // default can keep the value identical (both are the default email),
+      // so the source flag is the only restart-visible change.
+      getExtra: () => ({ vapidSubjectExplicit: getConfig().sources.vapidSubject !== 'default' }),
       onChange: reload,
     })
     // Registration failure degrades to a warning, like the session feeds

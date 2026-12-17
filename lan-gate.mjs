@@ -59,7 +59,16 @@ export function apply(ctx, config) {
       if (values[key] !== undefined) env[envName] = String(values[key])
       else delete env[envName]
     }
-    env.LAN_GATE_VAPID_SUBJECT_EXPLICIT = resolved.sources.vapidSubject !== 'default' ? '1' : '0'
+    // The main entry hands over resolved values, so re-resolving that object
+    // always reports source 'row'; it exposes the real source as a
+    // non-enumerable getter instead. Standalone rows (and tests) that pass
+    // the raw row still resolve their own sources.
+    const explicitVapidSubject = typeof config?.getVapidSubjectExplicit === 'function'
+      ? Boolean(config.getVapidSubjectExplicit())
+      : typeof config?.vapidSubjectExplicit === 'boolean'
+        ? config.vapidSubjectExplicit
+        : resolved.sources.vapidSubject !== 'default'
+    env.LAN_GATE_VAPID_SUBJECT_EXPLICIT = explicitVapidSubject ? '1' : '0'
     const relaySecret = config && typeof config === 'object' ? config.relaySecret : undefined
     if (typeof relaySecret === 'string' && relaySecret !== '') env.LAN_GATE_RELAY_SECRET = relaySecret
     else delete env.LAN_GATE_RELAY_SECRET

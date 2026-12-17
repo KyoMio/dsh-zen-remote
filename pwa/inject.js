@@ -26,7 +26,7 @@
       pushReasonChannelUnreachable: '无法连接推送通道（常见于无 Google 服务的安卓设备或网络受限环境）。',
       pushReasonPermissionDenied: '通知权限已被拒绝，请到浏览器或系统的站点设置里重新允许。',
       pushReasonVapidInvalid: '服务器推送配置无效（VAPID 公钥或联系地址不合法）。请打开 DSH 设置 → Zen Remote → 推送，把「推送联系人」设为真实邮箱（mailto:you@example.com）。',
-      pushReasonVapidMissing: '服务器推送联系人配置无效（如 localhost 或格式错误），iOS 远程通知会被 Apple 拒绝。请打开 DSH 设置 → Zen Remote → 推送，把「推送联系人」修正为真实邮箱（mailto:you@example.com），或留空恢复默认（mailto:support@zen-remote.com）。',
+      pushReasonVapidMissing: '服务器推送联系人配置无效（如 localhost 或格式错误），当前已自动回退使用内置默认联系人（mailto:support@zen-remote.com）以保持 iOS 推送可用。请打开 DSH 设置 → Zen Remote → 推送，把「推送联系人」修正为真实邮箱（mailto:you@example.com），或留空恢复默认。',
       pushBrowserGuidance: '建议改用系统浏览器（Safari / Chrome）打开并添加到主屏幕后再开启推送；推送不可用期间，应用内前台提醒会继续工作。',
       pushReminderBody: '智能体已完成当前任务',
       cardTitle: '任务完成提醒',
@@ -57,7 +57,7 @@
       pushReasonChannelUnreachable: 'Cannot reach the push channel (common on Android devices without Google services or on restricted networks).',
       pushReasonPermissionDenied: 'Notification permission was denied. Please allow it again in the browser or system site settings.',
       pushReasonVapidInvalid: 'The server push configuration is invalid (VAPID public key or contact subject). Open DSH Settings → Zen Remote → Push and set "Push contact" to a real email (mailto:you@example.com).',
-      pushReasonVapidMissing: 'The server push contact is invalid (for example localhost or a malformed address), so Apple rejects iOS remote notifications. Open DSH Settings → Zen Remote → Push and fix "Push contact" to a real email (mailto:you@example.com), or clear it to restore the default (mailto:support@zen-remote.com).',
+      pushReasonVapidMissing: 'The server push contact is invalid (for example localhost or a malformed address). The built-in default contact (mailto:support@zen-remote.com) is used automatically so iOS push keeps working. Open DSH Settings → Zen Remote → Push and fix "Push contact" to a real email (mailto:you@example.com), or clear it to restore the default.',
       pushBrowserGuidance: 'Open this page in your system browser (Safari / Chrome), add it to the Home Screen, and enable push again. In-app foreground reminders keep working while push is unavailable.',
       pushReminderBody: 'Your agent finished the current task',
       cardTitle: 'Task Completion Reminder',
@@ -1027,10 +1027,11 @@
     var el = document.createElement('div')
     el.id = 'dsh-pwa-notif-hint'
     el.setAttribute('role', 'dialog')
+    el.setAttribute('aria-labelledby', 'dsh-pwa-notif-title')
     el.innerHTML =
       '<div class="dsh-pwa-notif-head">' +
         '<span class="dsh-pwa-notif-badge" aria-hidden="true">' + NOTIF_BELL_SVG + '</span>' +
-        '<div class="dsh-pwa-notif-title">' + title + '</div>' +
+        '<div class="dsh-pwa-notif-title" id="dsh-pwa-notif-title">' + title + '</div>' +
       '</div>' +
       '<div class="dsh-pwa-notif-body">' + bodyHtml + '</div>' +
       '<div class="dsh-pwa-notif-actions">' + buttonsHtml + '</div>'

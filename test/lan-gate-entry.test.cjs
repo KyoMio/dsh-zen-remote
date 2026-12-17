@@ -5,6 +5,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { mainEntryGatewayConfig } = require('./util.cjs')
 
 const TEMP_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-lan-gate-entry-'))
 process.env.DSH_HOME = TEMP_HOME
@@ -159,6 +160,63 @@ test('lan-gate: passes the built-in VAPID default as non-explicit and user confi
   const fromEnv = await spawnWith({ env: { LAN_GATE_VAPID_SUBJECT: 'mailto:env@example.com' }, webServerPort: 3999 })
   assert.equal(fromEnv.opts.env.LAN_GATE_VAPID_SUBJECT, 'mailto:env@example.com')
   assert.equal(fromEnv.opts.env.LAN_GATE_VAPID_SUBJECT_EXPLICIT, '1')
+})
+
+test('KMN-39: a main-entry spread config keeps the real VAPID source in the child env', async () => {
+  const builtIn = await mainEntryGatewayConfig({})
+  const builtInSpawn = await spawnWith({ config: builtIn, webServerPort: 3999 })
+  assert.equal(builtInSpawn.opts.env.LAN_GATE_VAPID_SUBJECT, 'mailto:support@zen-remote.com')
+  assert.equal(
+    builtInSpawn.opts.env.LAN_GATE_VAPID_SUBJECT_EXPLICIT,
+    '0',
+    'the spread snapshot must not turn the built-in default into an explicit row value',
+  )
+
+  const explicit = await mainEntryGatewayConfig({ vapidSubject: 'mailto:support@zen-remote.com' })
+  const explicitSpawn = await spawnWith({ config: explicit, webServerPort: 3999 })
+  assert.equal(explicitSpawn.opts.env.LAN_GATE_VAPID_SUBJECT, 'mailto:support@zen-remote.com')
+  assert.equal(
+    explicitSpawn.opts.env.LAN_GATE_VAPID_SUBJECT_EXPLICIT,
+    '1',
+    'an explicit row value identical to the default stays explicit',
+  )
+})
+
+test('KMN-39: deferStart reads the live VAPID value and source when the child finally starts', async () => {
+  const row = {}
+  const gatewayConfig = await mainEntryGatewayConfig(row)
+  const spawned = []
+  let control
+  const ctx = {
+    webServer: { port: 3999 },
+    get() { return undefined },
+    connection: { authenticatedUrl: (url) => `${url}?token=t` },
+    effect(fn) { fn(); return () => {} },
+    subprocess: {
+      resolveExecutable: async () => process.execPath,
+      spawn(opts) {
+        spawned.push(opts)
+        return { done: Promise.resolve({ exitCode: 0, signal: null }), terminate() {} }
+      },
+    },
+  }
+  Object.defineProperty(gatewayConfig, 'deferStart', { value: true, enumerable: false })
+  Object.defineProperty(gatewayConfig, 'onGatewayControl', {
+    value: (ctrl) => { control = ctrl },
+    enumerable: false,
+  })
+  const entry = await loadEntry()
+  entry.apply(ctx, gatewayConfig)
+  await FLUSH()
+  assert.equal(spawned.length, 0, 'deferStart must not spawn before the control call')
+
+  row.vapidSubject = 'mailto:late@example.com'
+  control.ensureStarted()
+  await FLUSH()
+  await FLUSH()
+  assert.equal(spawned.length, 1)
+  assert.equal(spawned[0].env.LAN_GATE_VAPID_SUBJECT, 'mailto:late@example.com', 'the delayed child sees the current value')
+  assert.equal(spawned[0].env.LAN_GATE_VAPID_SUBJECT_EXPLICIT, '1', 'and the current source')
 })
 
 test('lan-gate: Windows .cmd/.bat wrapper from resolveExecutable falls back to real binary with ELECTRON_RUN_AS_NODE=1', async () => {

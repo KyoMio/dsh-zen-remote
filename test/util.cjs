@@ -8,6 +8,7 @@ const os = require('node:os')
 const fs = require('node:fs')
 const path = require('node:path')
 const { spawn } = require('node:child_process')
+const { pathToFileURL } = require('node:url')
 
 const GATEWAY = path.join(__dirname, '..', 'lib', 'lan-gate-server.cjs')
 
@@ -289,6 +290,65 @@ function rawUpgrade(port, urlPath, headers) {
   })
 }
 
+/**
+ * KMN-39: reproduce the main entry's gateway config shape — the resolved
+ * values spread into a plain object (so lan-gate.mjs sees an own
+ * `vapidSubject` and would call its source 'row'), plus the non-enumerable
+ * live value/source getters src/index.ts installs. Returns the same object
+ * apply() hands to the gateway sub-plugin, so tests can drive the real
+ * lan-gate.mjs entry with it.
+ */
+async function mainEntryGatewayConfig(row) {
+  const { resolveConfig } = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'config.js')).href)
+  const effective = resolveConfig(row, {}, {})
+  const config = { ...effective.values }
+  Object.defineProperty(config, 'vapidSubject', {
+    get: () => resolveConfig(row, {}, {}).values.vapidSubject,
+    enumerable: true,
+  })
+  Object.defineProperty(config, 'getVapidSubjectExplicit', {
+    value: () => resolveConfig(row, {}, {}).sources.vapidSubject !== 'default',
+    enumerable: false,
+  })
+  return config
+}
+
+/** Build the child env lan-gate.mjs would spawn with for a main-entry-shaped
+ * gateway config, without starting a real process. */
+async function lanGateChildEnvFromRow(row) {
+  const config = await mainEntryGatewayConfig(row)
+  const entry = await import(pathToFileURL(path.join(__dirname, '..', 'lan-gate.mjs')).href)
+  const savedVapid = process.env.LAN_GATE_VAPID_SUBJECT
+  const savedExplicit = process.env.LAN_GATE_VAPID_SUBJECT_EXPLICIT
+  delete process.env.LAN_GATE_VAPID_SUBJECT
+  delete process.env.LAN_GATE_VAPID_SUBJECT_EXPLICIT
+  try {
+    let childEnv
+    const ctx = {
+      webServer: { port: 3999 },
+      get: () => undefined,
+      connection: { authenticatedUrl: (url) => `${url}?token=t` },
+      effect(fn) { fn(); return () => {} },
+      subprocess: {
+        resolveExecutable: async () => process.execPath,
+        spawn(opts) {
+          childEnv = opts.env
+          return { done: Promise.resolve({ exitCode: 0, signal: null }), terminate() {} }
+        },
+      },
+    }
+    entry.apply(ctx, config)
+    await new Promise((resolve) => setImmediate(resolve))
+    if (childEnv === undefined) throw new Error('lan-gate.mjs did not spawn the gateway child')
+    return childEnv
+  } finally {
+    if (savedVapid === undefined) delete process.env.LAN_GATE_VAPID_SUBJECT
+    else process.env.LAN_GATE_VAPID_SUBJECT = savedVapid
+    if (savedExplicit === undefined) delete process.env.LAN_GATE_VAPID_SUBJECT_EXPLICIT
+    else process.env.LAN_GATE_VAPID_SUBJECT_EXPLICIT = savedExplicit
+  }
+}
+
 // Awaits child exit + server close so the next test can rebind the same ports.
 function stopAll(target, child, opts) {
   return new Promise((resolve) => {
@@ -309,4 +369,4 @@ function stopAll(target, child, opts) {
   })
 }
 
-module.exports = { GATEWAY, REMOTE_HEADERS, startMockTarget, startMockAuthTarget, startGateway, startGatewayAt, startResetServer, request, cookieFrom, pairDevice, pairDesktop, startRecordingTarget, rawUpgrade, stopAll, freePort }
+module.exports = { GATEWAY, REMOTE_HEADERS, startMockTarget, startMockAuthTarget, startGateway, startGatewayAt, startResetServer, request, cookieFrom, pairDevice, pairDesktop, startRecordingTarget, rawUpgrade, mainEntryGatewayConfig, lanGateChildEnvFromRow, stopAll, freePort }
