@@ -1,9 +1,9 @@
 import type { ClientContext, MobileSessionRow } from '../compat/types.ts'
+import { isDesktopShell as detectDesktopShell } from '../compat/desktop.ts'
 import { CLIENT_CONFIG_CHANGED_EVENT } from '../client-config.ts'
 import { probeClientConfigRole } from '../remote-share-register.ts'
 import {
   getRemoteStatusStore,
-  resolveServerStatusView,
   type RemoteStatusStore,
 } from '../../client-data/remote-status.ts'
 import {
@@ -13,6 +13,7 @@ import {
   normalizeSidebarLang,
   parseRemoteWorkspaceTitle,
   resolveRemoteWorkspaceDisplay,
+  resolveWorkspaceServerStatus,
   summarizeRemoteWorkspaceStates,
   type RemoteWorkspaceState,
   type SidebarLang,
@@ -20,10 +21,13 @@ import {
 import { REMOTE_HIDDEN_WORKSPACE_ATTR } from '../../client-data/remote-workspace-visibility.ts'
 import { REMOTE_WORKSPACE_SIDEBAR_CSS } from '../styles/remote-workspace-sidebar.css.ts'
 
-const WORKSPACE_ROW_SELECTOR = '[role="tree"] [role="treeitem"][data-row-key^="workspace:zr~"]'
-const SESSION_ROW_SELECTOR = '[role="tree"] [role="treeitem"][data-row-key^="session:zr~"]'
+const TREE_SELECTOR = '[role="tree"]'
+const WORKSPACE_ROW_SELECTOR = '[role="treeitem"][data-row-key^="workspace:zr~"]'
+const SESSION_ROW_SELECTOR = '[role="treeitem"][data-row-key^="session:zr~"]'
+const WORKSPACE_KEY_PREFIX = 'workspace:zr~'
+const SESSION_KEY_PREFIX = 'session:zr~'
 const ROW_KEY_PREFIX = 'workspace:'
-const SESSION_KEY_PREFIX = 'session:'
+const SESSION_ID_KEY_PREFIX = 'session:'
 
 export const WS_ROW_ATTR = 'data-zr-ws-row'
 export const WS_STATE_ATTR = 'data-zr-ws-state'
@@ -37,7 +41,7 @@ export const HIDDEN_WORKSPACE_ATTR = REMOTE_HIDDEN_WORKSPACE_ATTR
 
 const STYLE_PLUGIN_ATTR = 'data-plugin'
 const STYLE_PLUGIN_VALUE = 'dsh-zen-remote-workspace-sidebar'
-const PHONE_QUERY = '(max-width: 767px)'
+const DESKTOP_QUERY = '(min-width: 1024px)'
 
 interface WorkspaceEntryLike {
   readonly workspaceId: string
@@ -71,34 +75,53 @@ interface SessionsServiceLike {
   }
 }
 
+export interface RemoteWorkspaceSidebarSyncStats {
+  readonly workspaceRows: number
+  readonly sessionRows: number
+  readonly titleRestores: number
+  readonly shortCircuited: boolean
+}
+
 export interface RemoteWorkspaceSidebarOptions {
   probeRole?: () => Promise<'host' | 'client' | 'peer' | undefined>
   statusStore?: Pick<RemoteStatusStore, 'getSnapshot' | 'subscribe'>
   now?: () => number
   lang?: () => SidebarLang
-  isPhoneViewport?: () => boolean
+  isDesktopShell?: () => boolean
+  isDesktopViewport?: () => boolean
   subscribeViewport?: (listener: () => void) => () => void
   intervalMs?: number
+  onSync?: (stats: RemoteWorkspaceSidebarSyncStats) => void
 }
 
 interface TitleRestore {
-  raw: string
-  clean: string
+  readonly rowKey: string
+  readonly raw: string
+  readonly clean: string
 }
 
-function defaultIsPhoneViewport(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
-  try {
-    return window.matchMedia(PHONE_QUERY).matches
-  } catch {
-    return false
+interface ActiveDecorRows {
+  readonly workspace: ReadonlySet<Element>
+  readonly session: ReadonlySet<Element>
+  readonly titleHosts: ReadonlySet<Element>
+}
+
+function defaultIsDesktopViewport(): boolean {
+  if (typeof window === 'undefined') return false
+  if (typeof window.matchMedia === 'function') {
+    try {
+      return window.matchMedia(DESKTOP_QUERY).matches
+    } catch {
+      return false
+    }
   }
+  return typeof window.innerWidth === 'number' && window.innerWidth >= 1024
 }
 
 function defaultSubscribeViewport(listener: () => void): () => void {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return () => {}
   try {
-    const query = window.matchMedia(PHONE_QUERY)
+    const query = window.matchMedia(DESKTOP_QUERY)
     if (typeof query.addEventListener === 'function') {
       query.addEventListener('change', listener)
       return () => { query.removeEventListener('change', listener) }
@@ -132,6 +155,57 @@ function directChildWithAttr(parent: Element, attr: string, value: string): Elem
     if (child.getAttribute(attr) === value) return child
   }
   return null
+}
+
+function owningRow(node: Node): Element | null {
+  let el: Element | null = node.nodeType === 1 ? node as Element : node.parentElement
+  while (el !== null) {
+    if (el.getAttribute('role') === 'treeitem') return el
+    el = el.parentElement
+  }
+  return null
+}
+
+function hasDecorMarker(el: Element): boolean {
+  return el.hasAttribute(WS_DECOR_ATTR) || el.hasAttribute(SESS_DECOR_ATTR) || el.hasAttribute(HEADER_ATTR)
+}
+
+function isInsideDecor(node: Node): boolean {
+  let el: Element | null = node.nodeType === 1 ? node as Element : node.parentElement
+  while (el !== null) {
+    if (hasDecorMarker(el)) return true
+    el = el.parentElement
+  }
+  return false
+}
+
+function rowKeyOf(el: Element | null): string {
+  return el?.getAttribute('data-row-key') ?? ''
+}
+
+function isRemoteWorkspaceKey(key: string): boolean {
+  return key.startsWith(WORKSPACE_KEY_PREFIX)
+}
+
+function isRemoteSessionKey(key: string): boolean {
+  return key.startsWith(SESSION_KEY_PREFIX)
+}
+
+function isRemoteRowElement(el: Element): boolean {
+  if (el.getAttribute('role') !== 'treeitem') return false
+  const key = el.getAttribute('data-row-key') ?? ''
+  return isRemoteWorkspaceKey(key) || isRemoteSessionKey(key)
+}
+
+function elementContainsRemoteRow(el: Element): boolean {
+  if (isRemoteRowElement(el)) return true
+  if (el.querySelectorAll(WORKSPACE_ROW_SELECTOR).length > 0) return true
+  return el.querySelectorAll(SESSION_ROW_SELECTOR).length > 0
+}
+
+function elementContainsTree(el: Element): boolean {
+  if (el.getAttribute('role') === 'tree') return true
+  return el.querySelectorAll(TREE_SELECTOR).length > 0
 }
 
 function collectTextNodes(root: Element): Text[] {
@@ -214,8 +288,11 @@ function groupSectionOf(row: Element): Element | null {
  *
  * Must be registered before the `isDesktopShell()` gate: client/peer nodes
  * run inside Electron as well as browsers. Strictly inactive on `'host'`,
- * on phone viewports, and whenever no remote rows exist (no stylesheet, no
- * status subscription, no DOM writes).
+ * on browser viewports below the desktop breakpoint (phones and the
+ * 768-1023px tablet drawer), and whenever no remote rows exist (no
+ * stylesheet, no status subscription, no DOM writes). The Electron desktop
+ * shell is active at every window width, matching its desktop-gate
+ * semantics.
  */
 export function installRemoteWorkspaceSidebar(
   ctx: ClientContext,
@@ -224,7 +301,8 @@ export function installRemoteWorkspaceSidebar(
   const probeRole = options.probeRole ?? probeClientConfigRole
   const readNow = options.now ?? Date.now
   const readLang = options.lang ?? detectLang
-  const isPhoneViewport = options.isPhoneViewport ?? defaultIsPhoneViewport
+  const readDesktopShell = options.isDesktopShell ?? detectDesktopShell
+  const readDesktopViewport = options.isDesktopViewport ?? defaultIsDesktopViewport
   const subscribeViewport = options.subscribeViewport ?? defaultSubscribeViewport
   const intervalMs = options.intervalMs ?? 60_000
   let injectedStatusStore = options.statusStore
@@ -235,15 +313,28 @@ export function installRemoteWorkspaceSidebar(
     if (typeof document === 'undefined') return () => {}
     let disposed = false
     let role: 'host' | 'client' | 'peer' | undefined
+    let active = false
     let observer: MutationObserver | undefined
+    let observedMode: 'mount' | 'tree' | undefined
+    let observedTree: Element | undefined
+    let observedParent: Element | null | undefined
+    let observedMount: Element | undefined
+    let treeEl: Element | undefined
     let styleTag: HTMLStyleElement | undefined
     let headerEl: Element | undefined
     let statusUnsub: (() => void) | undefined
     let offViewport: (() => void) | undefined
     let timer: ReturnType<typeof setInterval> | undefined
     let syncing = false
-    let active = false
+    let scheduledSync = false
+    let pendingForceScan = false
+    let hasRemoteRows = false
+    let hasDecorations = false
     const titleRestores = new Map<Text, TitleRestore>()
+
+    const reportSync = (stats: RemoteWorkspaceSidebarSyncStats): void => {
+      options.onSync?.(stats)
+    }
 
     const ensureStyle = (): void => {
       if (styleTag !== undefined) return
@@ -264,7 +355,7 @@ export function installRemoteWorkspaceSidebar(
       if (needed) {
         if (statusUnsub === undefined) {
           statusUnsub = statusStore().subscribe(() => {
-            if (!disposed) syncDom()
+            if (!disposed) scheduleSync(false)
           })
         }
       } else if (statusUnsub !== undefined) {
@@ -277,7 +368,7 @@ export function installRemoteWorkspaceSidebar(
       if (needed) {
         if (timer === undefined) {
           timer = setInterval(() => {
-            if (!disposed) syncDom()
+            if (!disposed) scheduleSync(false)
           }, intervalMs)
         }
       } else if (timer !== undefined) {
@@ -286,27 +377,65 @@ export function installRemoteWorkspaceSidebar(
       }
     }
 
-    const cleanupDecorations = (): void => {
-      if (typeof document === 'undefined') {
-        titleRestores.clear()
-        return
+    const restoreTitles = (allowedRows?: ReadonlySet<Element>): void => {
+      for (const [node, record] of Array.from(titleRestores)) {
+        if (node.isConnected) {
+          const row = owningRow(node)
+          const key = row?.getAttribute('data-row-key') ?? null
+          const current = (node.nodeValue ?? '').trim()
+          if (
+            row !== null &&
+            key === record.rowKey &&
+            current === record.clean &&
+            (allowedRows === undefined || allowedRows.has(row))
+          ) {
+            node.nodeValue = record.raw
+          }
+        }
+        titleRestores.delete(node)
       }
-      for (const el of Array.from(document.querySelectorAll(`[${WS_DECOR_ATTR}]`))) el.remove()
-      for (const el of Array.from(document.querySelectorAll(`[${SESS_DECOR_ATTR}]`))) el.remove()
-      for (const el of Array.from(document.querySelectorAll(`[${HEADER_ATTR}]`))) el.remove()
+    }
+
+    const sweepStale = (tree: Element, activeRows: ActiveDecorRows): void => {
+      for (const el of Array.from(tree.querySelectorAll(`[${WS_DECOR_ATTR}]`))) {
+        const row = owningRow(el)
+        if (row === null || !activeRows.workspace.has(row)) el.remove()
+      }
+      for (const el of Array.from(tree.querySelectorAll(`[${SESS_DECOR_ATTR}]`))) {
+        const row = owningRow(el)
+        if (row === null || !activeRows.session.has(row)) el.remove()
+      }
+      for (const el of Array.from(tree.querySelectorAll(`[${WS_ROW_ATTR}]`))) {
+        if (!activeRows.workspace.has(el)) {
+          el.removeAttribute(WS_ROW_ATTR)
+          el.removeAttribute(WS_STATE_ATTR)
+        }
+      }
+      for (const el of Array.from(tree.querySelectorAll(`[role="treeitem"][${WS_STATE_ATTR}]`))) {
+        if (!activeRows.workspace.has(el)) el.removeAttribute(WS_STATE_ATTR)
+      }
+      for (const el of Array.from(tree.querySelectorAll(`[${WS_TITLE_ATTR}]`))) {
+        if (!activeRows.titleHosts.has(el)) el.removeAttribute(WS_TITLE_ATTR)
+      }
+    }
+
+    const cleanupDecorations = (tree: Element | undefined, keepRows?: ActiveDecorRows): void => {
+      if (tree !== undefined && tree.isConnected) {
+        sweepStale(tree, keepRows ?? { workspace: new Set(), session: new Set(), titleHosts: new Set() })
+      }
       headerEl?.remove()
       headerEl = undefined
-      for (const el of Array.from(document.querySelectorAll(`[${WS_ROW_ATTR}]`))) {
-        el.removeAttribute(WS_ROW_ATTR)
-        el.removeAttribute(WS_STATE_ATTR)
-      }
-      for (const el of Array.from(document.querySelectorAll(`[${WS_TITLE_ATTR}]`))) {
-        el.removeAttribute(WS_TITLE_ATTR)
-      }
-      for (const [node, record] of titleRestores) {
-        if ((node.nodeValue ?? '').trim() === record.clean) node.nodeValue = record.raw
-      }
+      restoreTitles(keepRows?.workspace)
+    }
+
+    const cleanupDetachedState = (): void => {
+      ensureStatusSubscription(false)
+      ensureTimer(false)
       titleRestores.clear()
+      headerEl = undefined
+      removeStyle()
+      hasRemoteRows = false
+      hasDecorations = false
     }
 
     const ensureMeta = (
@@ -412,20 +541,272 @@ export function installRemoteWorkspaceSidebar(
       if (span.parentElement !== row) row.appendChild(span)
     }
 
-    const syncDom = (): void => {
+    const findMountPoint = (): Element | null => {
+      if (typeof document === 'undefined') return null
+      const byId = typeof document.getElementById === 'function' ? document.getElementById('root') : null
+      if (byId !== null) return byId
+      if (typeof document.querySelector === 'function') {
+        const root = document.querySelector('#root')
+        if (root !== null) return root
+      }
+      return document.body ?? null
+    }
+
+    const resolveTree = (): Element | null => {
+      if (typeof document === 'undefined') return null
+      const trees = Array.from(document.querySelectorAll(TREE_SELECTOR))
+      if (trees.length === 0) return null
+      if (trees.length === 1) return trees[0] ?? null
+      for (const tree of trees) {
+        if (tree.querySelectorAll(WORKSPACE_ROW_SELECTOR).length > 0) return tree
+      }
+      const sidebar = typeof document.querySelector === 'function'
+        ? document.querySelector('[data-slot="sidebar"]')
+        : null
+      if (sidebar !== null) {
+        for (const tree of trees) {
+          if (sidebar.contains(tree)) return tree
+        }
+      }
+      return null
+    }
+
+    const syncObserverTarget = (): void => {
+      if (observer === undefined) return
+      if (treeEl !== undefined && treeEl.isConnected) {
+        const parent = treeEl.parentElement
+        if (observedMode === 'tree' && observedTree === treeEl && observedParent === parent) return
+        observer.disconnect()
+        observedMode = 'tree'
+        observedTree = treeEl
+        observedParent = parent
+        observedMount = undefined
+        observer.observe(treeEl, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+          attributes: true,
+          attributeFilter: ['data-row-key', HIDDEN_WORKSPACE_ATTR],
+          attributeOldValue: true,
+        })
+        if (parent !== null) observer.observe(parent, { childList: true })
+        return
+      }
+      if (observedMode === 'mount' && observedMount !== undefined && observedMount.isConnected) return
+      const mount = findMountPoint()
+      if (mount === null) return
+      observer.disconnect()
+      observedMode = 'mount'
+      observedTree = undefined
+      observedParent = undefined
+      observedMount = mount
+      observer.observe(mount, { childList: true, subtree: true })
+    }
+
+    const scheduleSync = (forceScan: boolean): void => {
+      if (disposed) return
+      if (forceScan) pendingForceScan = true
+      if (scheduledSync) return
+      scheduledSync = true
+      const run = (): void => {
+        scheduledSync = false
+        if (disposed || !active) {
+          pendingForceScan = false
+          return
+        }
+        const force = pendingForceScan
+        pendingForceScan = false
+        syncDom(force)
+      }
+      if (typeof queueMicrotask === 'function') queueMicrotask(run)
+      else void Promise.resolve().then(run)
+    }
+
+    const findTreeInAddedNodes = (records: readonly MutationRecord[]): Element | null => {
+      for (const record of records) {
+        if (record.type !== 'childList') continue
+        for (const node of Array.from(record.addedNodes)) {
+          if (node.nodeType !== 1) continue
+          const el = node as Element
+          if (elementContainsTree(el)) return el
+        }
+      }
+      return null
+    }
+
+    const recordsAreRelevant = (records: readonly MutationRecord[]): boolean => {
+      for (const record of records) {
+        if (record.type === 'attributes') {
+          if (record.target.nodeType !== 1) continue
+          const target = record.target as Element
+          if (record.attributeName === 'data-row-key') {
+            const oldKey = record.oldValue ?? ''
+            const newKey = target.getAttribute('data-row-key') ?? ''
+            if (
+              isRemoteWorkspaceKey(oldKey) ||
+              isRemoteSessionKey(oldKey) ||
+              isRemoteWorkspaceKey(newKey) ||
+              isRemoteSessionKey(newKey)
+            ) {
+              return true
+            }
+            if (
+              target.hasAttribute(WS_ROW_ATTR) ||
+              target.hasAttribute(WS_STATE_ATTR) ||
+              target.hasAttribute(WS_TITLE_ATTR)
+            ) {
+              return true
+            }
+          } else if (record.attributeName === HIDDEN_WORKSPACE_ATTR) {
+            const key = target.getAttribute('data-row-key') ?? ''
+            if (isRemoteWorkspaceKey(key) || target.hasAttribute(WS_ROW_ATTR)) return true
+          }
+          continue
+        }
+        if (record.type === 'characterData') {
+          if (record.target.nodeType !== 3) continue
+          const target = record.target as Text
+          const saved = titleRestores.get(target)
+          if (saved !== undefined && (target.nodeValue ?? '').trim() === saved.clean) continue
+          if (isInsideDecor(target)) continue
+          const row = owningRow(target)
+          if (row !== null && isRemoteWorkspaceKey(rowKeyOf(row))) return true
+          continue
+        }
+        if (record.type === 'childList') {
+          if (record.target.nodeType === 1 && isInsideDecor(record.target)) continue
+          let sawNonDecorNode = false
+          const nodes = [
+            ...Array.from(record.addedNodes),
+            ...Array.from(record.removedNodes),
+          ]
+          for (const node of nodes) {
+            if (node.nodeType === 1) {
+              const el = node as Element
+              if (isInsideDecor(el)) continue
+              if (hasDecorMarker(el)) continue
+              sawNonDecorNode = true
+              if (elementContainsTree(el)) return true
+              if (elementContainsRemoteRow(el)) return true
+              const row = owningRow(el)
+              if (row !== null && isRemoteWorkspaceKey(rowKeyOf(row))) return true
+              continue
+            }
+            if (node.nodeType === 3) {
+              if (isInsideDecor(node)) continue
+              sawNonDecorNode = true
+              const row = owningRow(node)
+              if (row !== null && isRemoteWorkspaceKey(rowKeyOf(row))) return true
+            }
+          }
+          if (sawNonDecorNode && record.target.nodeType === 1) {
+            const targetRow = owningRow(record.target)
+            if (targetRow !== null && isRemoteWorkspaceKey(rowKeyOf(targetRow))) return true
+          }
+        }
+      }
+      return false
+    }
+
+    const handleMutations = (records: readonly MutationRecord[]): void => {
+      if (disposed || !active) return
+      if (treeEl !== undefined && (!treeEl.isConnected || treeEl.parentElement !== observedParent)) {
+        if (!treeEl.isConnected) {
+          treeEl = undefined
+          cleanupDetachedState()
+        }
+        syncObserverTarget()
+        scheduleSync(true)
+        return
+      }
+      if (treeEl === undefined) {
+        const found = findTreeInAddedNodes(records)
+        if (found === null) {
+          let hasRemoteRowAddition = false
+          for (const record of records) {
+            if (record.type !== 'childList') continue
+            for (const node of Array.from(record.addedNodes)) {
+              if (node.nodeType !== 1) continue
+              if (elementContainsRemoteRow(node as Element)) {
+                hasRemoteRowAddition = true
+                break
+              }
+            }
+            if (hasRemoteRowAddition) break
+          }
+          if (!hasRemoteRowAddition) return
+          const resolvedFromRow = resolveTree()
+          if (resolvedFromRow === null) return
+          treeEl = resolvedFromRow
+          syncObserverTarget()
+          scheduleSync(true)
+          return
+        }
+        const resolved = resolveTree() ?? found
+        treeEl = resolved
+        syncObserverTarget()
+        scheduleSync(true)
+        return
+      }
+      if (!recordsAreRelevant(records)) return
+      scheduleSync(true)
+    }
+
+    const syncDom = (forceScan: boolean): void => {
       if (disposed || syncing || typeof document === 'undefined') return
       if (!active) return
+      if (!forceScan && !hasRemoteRows && !hasDecorations) {
+        reportSync({
+          workspaceRows: 0,
+          sessionRows: 0,
+          titleRestores: titleRestores.size,
+          shortCircuited: true,
+        })
+        return
+      }
+      if (treeEl !== undefined && !treeEl.isConnected) {
+        treeEl = undefined
+        cleanupDetachedState()
+        syncObserverTarget()
+      }
+      if (treeEl === undefined) {
+        const found = resolveTree()
+        if (found !== null) {
+          treeEl = found
+          syncObserverTarget()
+          forceScan = true
+        }
+      }
+      if (treeEl === undefined) {
+        if (hasDecorations || titleRestores.size > 0) cleanupDetachedState()
+        reportSync({
+          workspaceRows: 0,
+          sessionRows: 0,
+          titleRestores: titleRestores.size,
+          shortCircuited: true,
+        })
+        return
+      }
       syncing = true
       try {
         const now = readNow()
         const lang = readLang()
-        const workspaceRows = Array.from(document.querySelectorAll(WORKSPACE_ROW_SELECTOR))
-        const sessionRows = Array.from(document.querySelectorAll(SESSION_ROW_SELECTOR))
+        const tree = treeEl
+        const workspaceRows = Array.from(tree.querySelectorAll(WORKSPACE_ROW_SELECTOR))
+        const sessionRows = Array.from(tree.querySelectorAll(SESSION_ROW_SELECTOR))
         if (workspaceRows.length === 0) {
           ensureStatusSubscription(false)
           ensureTimer(false)
-          cleanupDecorations()
+          cleanupDecorations(tree)
           removeStyle()
+          hasRemoteRows = false
+          hasDecorations = false
+          reportSync({
+            workspaceRows: 0,
+            sessionRows: sessionRows.length,
+            titleRestores: titleRestores.size,
+            shortCircuited: false,
+          })
           return
         }
         ensureStyle()
@@ -445,10 +826,21 @@ export function installRemoteWorkspaceSidebar(
         const statusSnapshot = statusStore().getSnapshot()
         const statusView = statusSnapshot.view
 
-        for (const node of Array.from(titleRestores.keys())) {
-          if (node.parentElement === null) titleRestores.delete(node)
+        const activeWorkspaceRows = new Set<Element>(workspaceRows)
+        for (const [node, record] of Array.from(titleRestores)) {
+          if (!node.isConnected) {
+            titleRestores.delete(node)
+            continue
+          }
+          const row = owningRow(node)
+          const key = row?.getAttribute('data-row-key') ?? null
+          const current = (node.nodeValue ?? '').trim()
+          if (row === null || !activeWorkspaceRows.has(row) || key !== record.rowKey || current !== record.clean) {
+            titleRestores.delete(node)
+          }
         }
 
+        const titleHosts = new Set<Element>()
         const visibleStates: RemoteWorkspaceState[] = []
         let firstVisibleRow: Element | undefined
         for (const row of workspaceRows) {
@@ -456,7 +848,7 @@ export function installRemoteWorkspaceSidebar(
           if (key === null) continue
           const workspaceId = key.slice(ROW_KEY_PREFIX.length)
           const snapshotTitle = workspaceTitles.get(workspaceId)
-          const knownServerName = resolveServerStatusView(statusView, workspaceId)?.serverName
+          const knownServerName = resolveWorkspaceServerStatus(statusView, workspaceId).status?.serverName
           let rawTitle = snapshotTitle
           let textNode: Text | null = null
 
@@ -488,10 +880,17 @@ export function installRemoteWorkspaceSidebar(
 
           if (textNode !== null && display.workspaceName !== '') {
             const titleHost = textNode.parentElement
-            if (titleHost !== null) setAttributeIfChanged(titleHost, WS_TITLE_ATTR, '1')
+            if (titleHost !== null) {
+              titleHosts.add(titleHost)
+              setAttributeIfChanged(titleHost, WS_TITLE_ATTR, '1')
+            }
             const current = (textNode.nodeValue ?? '').trim()
             if (current !== display.workspaceName) {
-              titleRestores.set(textNode, { raw: current, clean: display.workspaceName })
+              titleRestores.set(textNode, {
+                rowKey: key,
+                raw: current,
+                clean: display.workspaceName,
+              })
               textNode.nodeValue = replaceTrimmedText(textNode.nodeValue ?? '', display.workspaceName)
             }
           }
@@ -518,52 +917,71 @@ export function installRemoteWorkspaceSidebar(
           headerEl = undefined
         }
 
+        const activeSessionRows = new Set<Element>(sessionRows)
         for (const row of sessionRows) {
           const key = row.getAttribute('data-row-key')
           if (key === null) continue
-          const sessionId = key.slice(SESSION_KEY_PREFIX.length)
+          const sessionId = key.slice(SESSION_ID_KEY_PREFIX.length)
           const updatedAt = sessionsSnapshot?.byId[sessionId]?.updatedAt
           ensureSessionTime(row, formatRelativeTime(updatedAt, now, lang))
         }
+
+        sweepStale(tree, {
+          workspace: activeWorkspaceRows,
+          session: activeSessionRows,
+          titleHosts,
+        })
+        hasRemoteRows = true
+        hasDecorations = true
+        reportSync({
+          workspaceRows: workspaceRows.length,
+          sessionRows: sessionRows.length,
+          titleRestores: titleRestores.size,
+          shortCircuited: false,
+        })
       } finally {
         syncing = false
       }
     }
 
     const ensureObserver = (): void => {
-      if (observer !== undefined || typeof MutationObserver === 'undefined') return
-      if (document.body === null) return
-      observer = new MutationObserver(() => {
-        syncDom()
-      })
-      observer.observe(document.body, {
-        childList: true,
-        subtree: true,
-        characterData: true,
-        attributes: true,
-        attributeFilter: ['data-row-key', HIDDEN_WORKSPACE_ATTR],
-      })
+      if (typeof MutationObserver === 'undefined') return
+      if (observer === undefined) {
+        observer = new MutationObserver((records) => {
+          handleMutations(records)
+        })
+      }
+      syncObserverTarget()
     }
 
     const applyState = (): void => {
       if (disposed) return
-      const nextActive = (role === 'client' || role === 'peer') && !isPhoneViewport()
+      const nextActive = (role === 'client' || role === 'peer') && (readDesktopShell() || readDesktopViewport())
       if (nextActive) {
         if (!active) {
           active = true
           ensureObserver()
+          syncDom(true)
         }
-        syncDom()
         return
       }
       if (active) {
         active = false
+        pendingForceScan = false
         ensureStatusSubscription(false)
         ensureTimer(false)
         observer?.disconnect()
         observer = undefined
-        cleanupDecorations()
+        observedMode = undefined
+        observedTree = undefined
+        observedParent = undefined
+        observedMount = undefined
+        const tree = treeEl
+        treeEl = undefined
+        cleanupDecorations(tree)
         removeStyle()
+        hasRemoteRows = false
+        hasDecorations = false
       }
     }
 
@@ -595,11 +1013,11 @@ export function installRemoteWorkspaceSidebar(
     const offs: Array<() => void> = []
     const workspacesService = ctx.get('workspaces') as WorkspaceServiceLike | undefined
     if (workspacesService?.list !== undefined) {
-      offs.push(workspacesService.list.subscribe(syncDom))
+      offs.push(workspacesService.list.subscribe(() => { scheduleSync(false) }))
     }
     const sessionsService = ctx.get('sessions') as SessionsServiceLike | undefined
     if (sessionsService?.list !== undefined) {
-      offs.push(sessionsService.list.subscribe(syncDom))
+      offs.push(sessionsService.list.subscribe(() => { scheduleSync(false) }))
     }
 
     loadRole()
@@ -607,6 +1025,7 @@ export function installRemoteWorkspaceSidebar(
     return () => {
       disposed = true
       active = false
+      pendingForceScan = false
       if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
         window.removeEventListener(CLIENT_CONFIG_CHANGED_EVENT, onConfigChanged)
       }
@@ -617,8 +1036,16 @@ export function installRemoteWorkspaceSidebar(
       ensureTimer(false)
       observer?.disconnect()
       observer = undefined
-      cleanupDecorations()
+      observedMode = undefined
+      observedTree = undefined
+      observedParent = undefined
+      observedMount = undefined
+      const tree = treeEl
+      treeEl = undefined
+      cleanupDecorations(tree)
       removeStyle()
+      hasRemoteRows = false
+      hasDecorations = false
     }
   }, 'dsh-zen-remote: remote workspace sidebar')
 }

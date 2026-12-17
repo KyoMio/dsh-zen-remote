@@ -225,9 +225,11 @@ export function apply(ctx: ClientContext): void {
   // 不受影响，仍可见全部工作区。
   installRemoteWorkspaceVisibility(ctx)
   // KMN-38 桌面侧栏远程工作区增强（方案 A）：不改宿主原生树结构，只在
-  // client / peer 角色且非手机视口下给远程工作区行加主机胶囊与右侧在线
-  // 状态指示、分组计数头与会话相对时间；host 角色与无远程行时零写入。
-  // 同样必须在桌面门之前挂载，桌面壳内的子客户端 / 节点端同样生效。
+  // client / peer 角色且满足桌面范围（Electron 桌面壳任意宽度，或浏览器
+  // 桌面断点 >= 1024px）下给远程工作区行加主机胶囊与右侧在线状态指示、
+  // 分组计数头与会话相对时间；host 角色、手机与 768-1023px 平板抽屉、
+  // 以及无远程行时零写入。同样必须在桌面门之前挂载，桌面壳内的子客户端
+  // / 节点端同样生效。
   installRemoteWorkspaceSidebar(ctx)
   if (!viaGateway) mountLegacyGatewayUpgradePrompt(ctx)
 

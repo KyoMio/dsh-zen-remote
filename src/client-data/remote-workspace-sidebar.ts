@@ -1,11 +1,11 @@
 import { fromVirtual } from '../virtual-id.ts'
-import { resolveServerStatusView, type RemoteStatusView } from './remote-status.ts'
+import type { RemoteServerStatusView, RemoteStatusView } from './remote-status.ts'
 
 export type SidebarLang = 'zh' | 'en'
 
 export type RemoteWorkspaceAnnotation = 'none' | 'offline' | 'revoked' | 'unpaired' | 'mismatch'
 
-export type RemoteWorkspaceState = 'online' | 'offline' | 'revoked' | 'unpaired' | 'mismatch'
+export type RemoteWorkspaceState = 'online' | 'offline' | 'revoked' | 'unpaired' | 'mismatch' | 'unknown'
 
 export interface ParsedRemoteWorkspaceTitle {
   readonly hostName: string
@@ -39,6 +39,11 @@ export interface RemoteWorkspaceDisplay {
   readonly statusLabel: string
   readonly statusTooltip: string
   readonly showStatusLabel: boolean
+}
+
+export interface RemoteServerStatusLookup {
+  readonly status: RemoteServerStatusView | undefined
+  readonly strictMissing: boolean
 }
 
 const ANNOTATION_SUFFIXES: readonly {
@@ -105,6 +110,7 @@ export function parseRemoteWorkspaceTitle(rawTitle: string, knownServerName?: st
 export function resolveRemoteWorkspaceState(
   annotation: RemoteWorkspaceAnnotation,
   serverStatus: { readonly state: 'online' | 'offline' | 'revoked' | 'unpaired'; readonly versionMismatch?: boolean } | undefined,
+  strictMissing = false,
 ): RemoteWorkspaceState {
   if (serverStatus !== undefined) {
     if (serverStatus.state === 'revoked') return 'revoked'
@@ -112,7 +118,33 @@ export function resolveRemoteWorkspaceState(
     if (serverStatus.state === 'online') return serverStatus.versionMismatch === true ? 'mismatch' : 'online'
     return 'offline'
   }
-  return annotation === 'none' ? 'online' : annotation
+  if (annotation !== 'none') return annotation
+  return strictMissing ? 'unknown' : 'online'
+}
+
+/**
+ * Resolve ONE virtual workspace's server status without letting a multi-server
+ * payload fall back to the global mirror (which describes the first pool
+ * entry). When `view.servers` carries entries, a missing serverId is a strict
+ * miss: the row falls back to its own title annotation or `unknown`. Only a
+ * legacy payload without a populated `servers` dict may use the top-level
+ * view.
+ */
+export function resolveWorkspaceServerStatus(
+  view: RemoteStatusView | undefined,
+  workspaceId: string,
+): RemoteServerStatusLookup {
+  if (view === undefined) return { status: undefined, strictMissing: false }
+  const servers = view.servers
+  const hasServersDict = servers !== undefined && servers !== null && Object.keys(servers).length > 0
+  if (hasServersDict) {
+    const parts = fromVirtual(workspaceId)
+    if (parts === undefined) return { status: undefined, strictMissing: true }
+    const entry = servers[parts.serverId]
+    if (entry !== undefined) return { status: entry, strictMissing: false }
+    return { status: undefined, strictMissing: true }
+  }
+  return { status: view, strictMissing: false }
 }
 
 export function isRemoteWorkspaceOnline(state: RemoteWorkspaceState): boolean {
@@ -147,6 +179,7 @@ export function describeRemoteWorkspaceState(state: RemoteWorkspaceState, lang: 
     revoked: { zh: '令牌已吊销', en: 'Token revoked' },
     unpaired: { zh: '已解除配对', en: 'Unpaired' },
     mismatch: { zh: '版本有差异', en: 'Version mismatch' },
+    unknown: { zh: '未知', en: 'Unknown' },
   }
   const text = labels[state][lang]
   return {
@@ -164,12 +197,13 @@ export function resolveRemoteWorkspaceDisplay(params: {
   readonly lang: SidebarLang
 }): RemoteWorkspaceDisplay {
   const parts = fromVirtual(params.workspaceId)
-  const serverStatus = resolveServerStatusView(params.statusView, params.workspaceId)
+  const lookup = resolveWorkspaceServerStatus(params.statusView, params.workspaceId)
+  const serverStatus = lookup.status
   const parsed = parseRemoteWorkspaceTitle(params.rawTitle, serverStatus?.serverName)
   const hostName = parsed.hostName !== ''
     ? parsed.hostName
     : (serverStatus?.serverName?.trim() || parts?.serverId || '')
-  const state = resolveRemoteWorkspaceState(parsed.annotation, serverStatus)
+  const state = resolveRemoteWorkspaceState(parsed.annotation, serverStatus, lookup.strictMissing)
   const description = describeRemoteWorkspaceState(state, params.lang)
   return {
     serverId: parts?.serverId,
