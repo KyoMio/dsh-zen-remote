@@ -2114,3 +2114,168 @@ test('M30: simultaneous remote-row and sidebar-container removal with an unrelat
   assert.equal(treeObserver.targetNodes.includes(root), true)
   assert.equal(treeObserver.targetNodes.includes(fileTree), false)
 })
+
+test('M29: a pure local workspace tree before the remote sidebar tree does not capture the effect', async (t) => {
+  const env = setupEnvironment(t)
+
+  const localTree = env.doc.createElement('div')
+  localTree.setAttribute('role', 'tree')
+  env.doc.body.appendChild(localTree)
+  const localSection = env.doc.createElement('div')
+  localTree.appendChild(localSection)
+  const localRow = appendTextRow(localSection, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:local-1',
+  }, 'Local · Workspace')
+
+  const remoteTree = env.doc.createElement('div')
+  remoteTree.setAttribute('role', 'tree')
+  env.doc.body.appendChild(remoteTree)
+  const remoteSection = env.doc.createElement('div')
+  remoteTree.appendChild(remoteSection)
+  const remoteRow = appendTextRow(remoteSection, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:zr~a1b2c3d4~ws-1',
+  }, 'MacStudio · 项目A（离线）')
+
+  const wsList = makeList(() => ({
+    items: [
+      { workspaceId: 'local-1', title: 'Local · Workspace', sessionIds: [] },
+      { workspaceId: 'zr~a1b2c3d4~ws-1', title: 'MacStudio · 项目A（离线）', sessionIds: [] },
+    ],
+  }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView())
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    ...desktopOptions(),
+  })
+  await flush()
+
+  // The local workspace tree stays untouched while the second tree is selected.
+  assert.equal(textSpanOf(localRow).textContent, 'Local · Workspace')
+  assert.equal(localRow.hasAttribute(WS_ROW_ATTR), false)
+  assert.equal(localRow.querySelectorAll(`[${WS_DECOR_ATTR}]`).length, 0)
+
+  assert.equal(textSpanOf(remoteRow).textContent, '项目A')
+  assert.equal(remoteRow.getAttribute(WS_ROW_ATTR), '1')
+  assert.equal(remoteRow.getAttribute(WS_STATE_ATTR), 'offline')
+  const meta = remoteRow.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'meta')
+  assert.notEqual(meta, undefined)
+  const host = meta.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'host')
+  const status = meta.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'status')
+  assert.equal(host.textContent, 'MacStudio')
+  assert.equal(status.getAttribute(WS_STATE_ATTR), 'offline')
+  const header = env.doc.querySelectorAll(`[${HEADER_ATTR}]`)[0]
+  assert.match(header.textContent, /0 \/ 1 在线/)
+  assert.equal(env.doc.head.querySelectorAll('[data-plugin="dsh-zen-remote-workspace-sidebar"]').length, 1)
+  assert.equal(statusStore.subscribeCount, 1)
+  assert.equal(statusStore.listenerCount(), 1)
+
+  // The status subscription tracks the selected remote tree.
+  const onlineView = makeView()
+  onlineView.servers.a1b2c3d4 = { state: 'online', versionMismatch: false, serverName: 'MacStudio', bridgedPlugins: [] }
+  statusStore.setView(onlineView)
+  await flush()
+  assert.equal(remoteRow.getAttribute(WS_STATE_ATTR), 'online')
+  assert.match(env.doc.querySelectorAll(`[${HEADER_ATTR}]`)[0].textContent, /1 \/ 1 在线/)
+  assert.equal(textSpanOf(localRow).textContent, 'Local · Workspace')
+
+  // After the remote tree leaves, the local fallback stays quiet until a
+  // remote sidebar tree mounts again later in document order.
+  env.doc.body.removeChild(remoteTree)
+  await flush()
+  assert.equal(remoteRow.isConnected, false)
+  assert.equal(remoteRow.hasAttribute(WS_ROW_ATTR), false)
+  assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 0)
+  assert.equal(statusStore.listenerCount(), 0)
+  assert.equal(textSpanOf(localRow).textContent, 'Local · Workspace')
+
+  env.doc.body.appendChild(remoteTree)
+  await flush()
+  assert.equal(textSpanOf(remoteRow).textContent, '项目A')
+  assert.equal(remoteRow.getAttribute(WS_ROW_ATTR), '1')
+  assert.equal(remoteRow.getAttribute(WS_STATE_ATTR), 'online')
+  assert.match(env.doc.querySelectorAll(`[${HEADER_ATTR}]`)[0].textContent, /1 \/ 1 在线/)
+  assert.equal(statusStore.subscribeCount, 2)
+  assert.equal(statusStore.listenerCount(), 1)
+  assert.equal(textSpanOf(localRow).textContent, 'Local · Workspace')
+})
+
+test('M30: empty tree staged mount with a local row reused as remote workspace is adopted and decorated', async (t) => {
+  const env = setupEnvironment(t)
+  const root = env.doc.createElement('div')
+  root.setAttribute('id', 'root')
+  env.doc.body.appendChild(root)
+  const tree = env.doc.createElement('div')
+  tree.setAttribute('role', 'tree')
+  root.appendChild(tree)
+
+  const wsList = makeList(() => ({
+    items: [
+      { workspaceId: 'zr~a1b2c3d4~ws-1', title: 'MacStudio · 项目A（离线）', sessionIds: [] },
+    ],
+  }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView())
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    ...desktopOptions(),
+  })
+  await flush()
+
+  // Empty tree mounted first: nothing to decorate yet.
+  assert.equal(env.doc.head.querySelectorAll('[data-plugin="dsh-zen-remote-workspace-sidebar"]').length, 0)
+  assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 0)
+  assert.equal(statusStore.subscribeCount, 0)
+
+  // A local workspace row is inserted into the empty tree.
+  const section = env.doc.createElement('div')
+  tree.appendChild(section)
+  const row = appendTextRow(section, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:local-1',
+  }, 'Local · Workspace')
+  await flush()
+  assert.equal(textSpanOf(row).textContent, 'Local · Workspace')
+  assert.equal(row.hasAttribute(WS_ROW_ATTR), false)
+  assert.equal(env.doc.querySelectorAll(`[${WS_DECOR_ATTR}]`).length, 0)
+  assert.equal(statusStore.subscribeCount, 0)
+
+  // React reuses the row and rewrites its key to a remote workspace entry.
+  row.setAttribute('data-row-key', 'workspace:zr~a1b2c3d4~ws-1')
+  textSpanOf(row).firstChild.nodeValue = 'MacStudio · 项目A（离线）'
+  await flush()
+
+  assert.equal(textSpanOf(row).textContent, '项目A')
+  assert.equal(row.getAttribute(WS_ROW_ATTR), '1')
+  assert.equal(row.getAttribute(WS_STATE_ATTR), 'offline')
+  const meta = row.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'meta')
+  assert.notEqual(meta, undefined)
+  const host = meta.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'host')
+  const status = meta.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'status')
+  assert.equal(host.textContent, 'MacStudio')
+  assert.equal(status.getAttribute(WS_STATE_ATTR), 'offline')
+  const headers = env.doc.querySelectorAll(`[${HEADER_ATTR}]`)
+  assert.equal(headers.length, 1)
+  assert.match(headers[0].textContent, /0 \/ 1 在线/)
+  assert.equal(env.doc.head.querySelectorAll('[data-plugin="dsh-zen-remote-workspace-sidebar"]').length, 1)
+  assert.equal(statusStore.subscribeCount, 1)
+  assert.equal(statusStore.listenerCount(), 1)
+})
