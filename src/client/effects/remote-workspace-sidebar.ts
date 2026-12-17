@@ -23,6 +23,7 @@ import { REMOTE_WORKSPACE_SIDEBAR_CSS } from '../styles/remote-workspace-sidebar
 
 const TREE_SELECTOR = '[role="tree"]'
 const WORKSPACE_ROW_SELECTOR = '[role="treeitem"][data-row-key^="workspace:zr~"]'
+const ANY_WORKSPACE_ROW_SELECTOR = '[role="treeitem"][data-row-key^="workspace:"]'
 const SESSION_ROW_SELECTOR = '[role="treeitem"][data-row-key^="session:zr~"]'
 const WORKSPACE_KEY_PREFIX = 'workspace:zr~'
 const SESSION_KEY_PREFIX = 'session:zr~'
@@ -209,6 +210,12 @@ function elementHasResidue(el: Element): boolean {
     for (const child of Array.from(cur.children)) stack.push(child)
   }
   return false
+}
+
+function isWorkspaceSidebarTree(el: Element): boolean {
+  if (el.getAttribute('role') !== 'tree') return false
+  if (el.querySelectorAll(ANY_WORKSPACE_ROW_SELECTOR).length > 0) return true
+  return elementHasResidue(el)
 }
 
 function isInsideDecor(node: Node): boolean {
@@ -648,18 +655,8 @@ export function installRemoteWorkspaceSidebar(
     const resolveTree = (): Element | null => {
       if (typeof document === 'undefined') return null
       const trees = Array.from(document.querySelectorAll(TREE_SELECTOR))
-      if (trees.length === 0) return null
-      if (trees.length === 1) return trees[0] ?? null
       for (const tree of trees) {
-        if (tree.querySelectorAll(WORKSPACE_ROW_SELECTOR).length > 0) return tree
-      }
-      const sidebar = typeof document.querySelector === 'function'
-        ? document.querySelector('[data-slot="sidebar"]')
-        : null
-      if (sidebar !== null) {
-        for (const tree of trees) {
-          if (sidebar.contains(tree)) return tree
-        }
+        if (isWorkspaceSidebarTree(tree)) return tree
       }
       return null
     }
@@ -792,7 +789,10 @@ export function installRemoteWorkspaceSidebar(
         for (const node of Array.from(record.addedNodes)) {
           if (node.nodeType !== 1) continue
           const el = node as Element
-          if (elementContainsTree(el)) return el
+          if (isWorkspaceSidebarTree(el)) return el
+          for (const tree of Array.from(el.querySelectorAll(TREE_SELECTOR))) {
+            if (isWorkspaceSidebarTree(tree)) return tree
+          }
         }
       }
       return null
@@ -950,12 +950,14 @@ export function installRemoteWorkspaceSidebar(
 
     const handleMutations = (records: readonly MutationRecord[]): void => {
       if (disposed || !active) return
+      // Removed subtrees must be cleaned even when the sidebar tree itself
+      // disconnected in the same batch; recovery below may bail early.
+      cleanRemovedFromRecords(records)
       const recovered = recoverObserverTargets()
       if (recovered.changed) {
         scheduleSync(true)
         return
       }
-      cleanRemovedFromRecords(records)
       if (treeEl === undefined) {
         const found = findTreeInAddedNodes(records)
         if (found === null) {

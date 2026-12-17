@@ -10,8 +10,9 @@
  *   (`{ state, versionMismatch, serverName, closed }`) into a tolerant view;
  *   since MS-6 the body's `servers` dict (per handshake serverId) parses
  *   alongside, and `resolveServerStatusView(view, sessionId)` picks the
- *   session's OWN server entry — falling back to the top-level mirror (the
- *   FIRST pool entry) whenever the dict cannot answer;
+ *   session's OWN server entry — strict on a parsed multi-server payload
+ *   (`hasServersMap`), falling back to the top-level mirror (the FIRST pool
+ *   entry) only for legacy bodies without a `servers` map;
  * - `describeRemoteStatus(view)` maps one view to the icon's three states —
  *   online (lit) / offline (grey; `revoked` / `unpaired` count as offline —
  *   the link is not serving either way) / mismatch (yellow, only ever while
@@ -157,24 +158,27 @@ export function shouldStampBridgeAttribute(bridgedPlugins: unknown, plugin: stri
  * Which server's facts ONE session reads (MS-6): given the session id on
  * screen, its virtual form names the owning serverId, and THAT server's
  * entry answers — per-server isolation for the icon, the banner and the
- * bridge stamp. Everything else falls back to the TOP-LEVEL view, the
- * pre-MS-6 answer: a session id that is not virtual (a local session), a
- * serverId the dict never answered (its entry never handshook), a legacy
- * body without a dict, or no session id at all. Tolerant the same way as
- * the parse: hand-rolled views without `servers` never throw here.
+ * bridge stamp. A parsed multi-server payload (`hasServersMap: true`, even
+ * an explicit `servers: {}`) is strict: a missing serverId answers
+ * `undefined`, never the top-level mirror of the FIRST pool entry. Only a
+ * legacy body without a `servers` object (`hasServersMap: false`) or no
+ * session id at all falls back to the top-level view. Tolerant the same way
+ * as the parse: hand-rolled views without `servers` never throw here; a
+ * populated `servers` map they carry is treated as strict.
  */
 export function resolveServerStatusView(
   view: RemoteStatusView | undefined | null,
   sessionId?: string,
 ): RemoteServerStatusView | undefined {
   if (view === undefined || view === null) return undefined
-  if (sessionId !== undefined) {
-    const parts = fromVirtual(sessionId)
-    if (parts !== undefined) {
-      const server = view.servers?.[parts.serverId]
-      if (server !== undefined) return server
-    }
-  }
+  if (sessionId === undefined || sessionId === '') return view
+  const parts = fromVirtual(sessionId)
+  const servers = view.servers ?? {}
+  const hasServersMap = view.hasServersMap === true ||
+    (view.hasServersMap === undefined && Object.keys(servers).length > 0)
+  // A virtual session id maps to its owning serverId; a bare id is looked up
+  // verbatim as a serverId.
+  if (hasServersMap) return servers[parts?.serverId ?? sessionId]
   return view
 }
 
