@@ -3118,6 +3118,70 @@ test('gateway: unquoted preload rev invalidates ETag and strict body suffix reje
   assert.match(safe.headers.etag, /^W\/"/, 'comments and whitespace after </body> stay eligible')
 })
 
+test('gateway: ETag tracks quoted > in media attributes before unquoted stylesheet and preload hrefs', async () => {
+  const graph = {
+    rev: 'm01-media-etag',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let css = '/assets/app-1234abcd.css'
+  let preload = '/assets/lazy-Abc12345.js'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<link rel=stylesheet media="(width > 600px)" href=' + css + '>' +
+      '<link rel=preload as=script media=\'(width > 600px)\' href=' + preload + '>' +
+      '<script type=module data-note="a > b" src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-media-etag-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const first = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(first.status, 200)
+  assert.match(first.headers.etag, /^W\/"/, 'quoted > media shell gets a launch ETag')
+  css = '/assets/app-9876abcd.css'
+  const second = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(second.status, 200, 'changing CSS rev after a quoted > media attr invalidates the ETag')
+  assert.notStrictEqual(second.headers.etag, first.headers.etag)
+  preload = '/assets/lazy-Zyx98765.js'
+  const third = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': second.headers.etag } })
+  assert.strictEqual(third.status, 200, 'changing preload URL after a single-quoted > media attr invalidates the ETag')
+  assert.notStrictEqual(third.headers.etag, second.headers.etag)
+  const unchanged = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': third.headers.etag } })
+  assert.strictEqual(unchanged.status, 304, 'unchanged quoted > media shell still answers 304')
+})
+
+test('gateway: duplicate </body> smuggling an event handler is denied ETag and 304', async () => {
+  const graph = {
+    rev: 'm02-dup-body',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let tail = '</body></html>'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, {
+      'content-type': 'text/html; charset=utf-8',
+      etag: 'W/"upstream-dup"',
+      'last-modified': 'Wed, 01 Jan 2025 00:00:00 GMT'
+    })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="dsh-zen-boot"></div><div id="root"></div>' + tail)
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm02-dup-body-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const normal = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(normal.status, 200)
+  assert.match(normal.headers.etag, /^W\//, 'normal shell gets a launch ETag')
+  tail = '</body><img src=x onerror="EVIL_BODY_HANDLER()"></body></html>'
+  const evil = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': normal.headers.etag } })
+  assert.strictEqual(evil.status, 200, 'duplicate </body> shell is never answered 304')
+  assert.strictEqual(evil.headers.etag, undefined, 'duplicate </body> shell carries no ETag')
+  assert.strictEqual(evil.headers['last-modified'], undefined, 'duplicate </body> shell drops upstream Last-Modified')
+})
+
 test('gateway: malformed SPA boot graph clears the manifest and want-parts never falls back to the proxy', async () => {
   const graph = {
     rev: 'm06-clear',
