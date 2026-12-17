@@ -2718,3 +2718,237 @@ test('M29/M30: detaching a decorated tree restores tracked titles even without t
   assert.equal(textSpanOf(remoteRow).textContent, 'MacStudio · 项目A（离线）')
   assert.equal(tree.querySelectorAll(`[${WS_DECOR_ATTR}]`).length, 0)
 })
+
+test('M29/M30: a detached title span keeps its raw title and loses its marker with takeRecords', async (t) => {
+  const env = setupEnvironment(t)
+
+  const sidebar = env.doc.createElement('div')
+  env.doc.body.appendChild(sidebar)
+  const tree = env.doc.createElement('div')
+  tree.setAttribute('role', 'tree')
+  sidebar.appendChild(tree)
+  const section = env.doc.createElement('div')
+  tree.appendChild(section)
+  const remoteRow = appendTextRow(section, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:zr~a1b2c3d4~ws-1',
+  }, 'MacStudio · 项目A（离线）')
+
+  const wsList = makeList(() => ({
+    items: [
+      { workspaceId: 'zr~a1b2c3d4~ws-1', title: 'MacStudio · 项目A（离线）', sessionIds: [] },
+    ],
+  }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView())
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    ...desktopOptions(),
+  })
+  await flush()
+
+  const span = textSpanOf(remoteRow)
+  assert.equal(span.textContent, '项目A')
+  assert.equal(span.getAttribute(WS_TITLE_ATTR), '1')
+  const observer = env.activeObservers()[0]
+  assert.equal(typeof observer.takeRecords, 'function')
+
+  wsList.fire()
+  span.remove()
+  section.removeChild(remoteRow)
+  sidebar.remove()
+  assert.ok(observer.queue.length >= 3, 'span, row and sidebar removal records are pending')
+  await flush()
+
+  assert.equal(span.isConnected, false)
+  assert.equal(span.textContent, 'MacStudio · 项目A（离线）')
+  assert.equal(span.getAttribute(WS_TITLE_ATTR), null)
+
+  remoteRow.appendChild(span)
+  section.appendChild(remoteRow)
+  sidebar.appendChild(tree)
+  env.doc.body.appendChild(sidebar)
+  for (const stop of cleanups) stop()
+  assert.equal(span.textContent, 'MacStudio · 项目A（离线）')
+  assert.equal(span.getAttribute(WS_TITLE_ATTR), null)
+})
+
+test('M29/M30: a detached title span keeps its raw title and loses its marker without takeRecords', async (t) => {
+  const env = setupEnvironment(t)
+
+  const sidebar = env.doc.createElement('div')
+  env.doc.body.appendChild(sidebar)
+  const tree = env.doc.createElement('div')
+  tree.setAttribute('role', 'tree')
+  sidebar.appendChild(tree)
+  const section = env.doc.createElement('div')
+  tree.appendChild(section)
+  const remoteRow = appendTextRow(section, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:zr~a1b2c3d4~ws-1',
+  }, 'MacStudio · 项目A（离线）')
+
+  const wsList = makeList(() => ({
+    items: [
+      { workspaceId: 'zr~a1b2c3d4~ws-1', title: 'MacStudio · 项目A（离线）', sessionIds: [] },
+    ],
+  }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView())
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    ...desktopOptions(),
+  })
+  await flush()
+
+  const span = textSpanOf(remoteRow)
+  assert.equal(span.textContent, '项目A')
+  assert.equal(span.getAttribute(WS_TITLE_ATTR), '1')
+  const observer = env.activeObservers()[0]
+  observer.takeRecords = undefined
+
+  wsList.fire()
+  span.remove()
+  section.removeChild(remoteRow)
+  sidebar.remove()
+  await flush()
+
+  assert.equal(span.isConnected, false)
+  assert.equal(span.textContent, 'MacStudio · 项目A（离线）')
+  assert.equal(span.getAttribute(WS_TITLE_ATTR), null)
+
+  remoteRow.appendChild(span)
+  section.appendChild(remoteRow)
+  sidebar.appendChild(tree)
+  env.doc.body.appendChild(sidebar)
+  for (const stop of cleanups) stop()
+  assert.equal(span.textContent, 'MacStudio · 项目A（离线）')
+  assert.equal(span.getAttribute(WS_TITLE_ATTR), null)
+})
+
+test('M29/M30: detached cleanup preserves host-modified title text and strips its marker', async (t) => {
+  const env = setupEnvironment(t)
+
+  const sidebar = env.doc.createElement('div')
+  env.doc.body.appendChild(sidebar)
+  const tree = env.doc.createElement('div')
+  tree.setAttribute('role', 'tree')
+  sidebar.appendChild(tree)
+  const section = env.doc.createElement('div')
+  tree.appendChild(section)
+  const remoteRow = appendTextRow(section, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:zr~a1b2c3d4~ws-1',
+  }, 'MacStudio · 项目A（离线）')
+
+  const wsList = makeList(() => ({
+    items: [
+      { workspaceId: 'zr~a1b2c3d4~ws-1', title: 'MacStudio · 项目A（离线）', sessionIds: [] },
+    ],
+  }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView())
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    ...desktopOptions(),
+  })
+  await flush()
+
+  const span = textSpanOf(remoteRow)
+  assert.equal(span.textContent, '项目A')
+  assert.equal(span.getAttribute(WS_TITLE_ATTR), '1')
+
+  wsList.fire()
+  span.firstChild.nodeValue = '宿主自定义标题'
+  span.remove()
+  section.removeChild(remoteRow)
+  sidebar.remove()
+  await flush()
+
+  assert.equal(span.isConnected, false)
+  assert.equal(span.textContent, '宿主自定义标题')
+  assert.equal(span.getAttribute(WS_TITLE_ATTR), null)
+})
+
+test('M29/M30: removing one title span without takeRecords restores it while another remote row stays mounted', async (t) => {
+  const env = setupEnvironment(t)
+  const tree = env.doc.createElement('div')
+  tree.setAttribute('role', 'tree')
+  env.doc.body.appendChild(tree)
+  const section = env.doc.createElement('div')
+  tree.appendChild(section)
+  const rowA = appendTextRow(section, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:zr~a1b2c3d4~ws-1',
+  }, 'MacStudio · 项目A（离线）')
+  const rowB = appendTextRow(section, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:zr~b2c3d4e5~ws-2',
+  }, 'Studio2 · Project B')
+
+  const wsList = makeList(() => ({
+    items: [
+      { workspaceId: 'zr~a1b2c3d4~ws-1', title: 'MacStudio · 项目A（离线）', sessionIds: [] },
+      { workspaceId: 'zr~b2c3d4e5~ws-2', title: 'Studio2 · Project B', sessionIds: [] },
+    ],
+  }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView())
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    ...desktopOptions(),
+  })
+  await flush()
+
+  const spanA = textSpanOf(rowA)
+  const spanB = textSpanOf(rowB)
+  assert.equal(spanA.textContent, '项目A')
+  assert.equal(spanA.getAttribute(WS_TITLE_ATTR), '1')
+  assert.equal(spanB.textContent, 'Project B')
+  assert.equal(spanB.getAttribute(WS_TITLE_ATTR), '1')
+  const observer = env.activeObservers()[0]
+  observer.takeRecords = undefined
+
+  wsList.fire()
+  spanA.remove()
+  await flush()
+
+  assert.equal(spanA.isConnected, false)
+  assert.equal(spanA.textContent, 'MacStudio · 项目A（离线）')
+  assert.equal(spanA.getAttribute(WS_TITLE_ATTR), null)
+  assert.equal(rowB.isConnected, true)
+  assert.equal(spanB.textContent, 'Project B')
+  assert.equal(spanB.getAttribute(WS_TITLE_ATTR), '1')
+})

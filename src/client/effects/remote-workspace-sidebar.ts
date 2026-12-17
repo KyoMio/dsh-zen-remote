@@ -452,12 +452,14 @@ export function installRemoteWorkspaceSidebar(
 
     const restoreTitleRecord = (node: Text, record: TitleRestore, requireConnected: boolean): void => {
       if (requireConnected && !node.isConnected) return
-      const row = owningRow(node)
-      const key = row?.getAttribute('data-row-key') ?? null
       const current = (node.nodeValue ?? '').trim()
-      if (row !== null && key === record.rowKey && current === record.clean) {
-        node.nodeValue = record.raw
+      if (current !== record.clean) return
+      const row = owningRow(node)
+      if (row !== null) {
+        if (row.getAttribute('data-row-key') === record.rowKey) node.nodeValue = record.raw
+        return
       }
+      if (!requireConnected) node.nodeValue = record.raw
     }
 
     const restoreTitles = (allowedRows?: ReadonlySet<Element>): void => {
@@ -571,9 +573,9 @@ export function installRemoteWorkspaceSidebar(
       }
       for (const [node, record] of Array.from(titleRestores)) {
         if (!titleRestores.has(node) || node.isConnected) continue
-        const row = owningRow(node)
-        if (row !== null) {
-          cleanRemovedSubtree(row)
+        const root = owningRow(node) ?? node.parentElement
+        if (root !== null) {
+          cleanRemovedSubtree(root)
           continue
         }
         restoreTitleRecord(node, record, false)
@@ -1254,8 +1256,15 @@ export function installRemoteWorkspaceSidebar(
 
           const activeWorkspaceRows = new Set<Element>(workspaceRows)
           for (const [node, record] of Array.from(titleRestores)) {
+            if (!titleRestores.has(node)) continue
             if (!node.isConnected) {
-              titleRestores.delete(node)
+              const root = owningRow(node) ?? node.parentElement
+              if (root !== null) {
+                cleanRemovedSubtree(root)
+              } else {
+                restoreTitleRecord(node, record, false)
+                titleRestores.delete(node)
+              }
               continue
             }
             const row = owningRow(node)
