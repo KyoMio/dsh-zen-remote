@@ -118,7 +118,7 @@ function isCacheEntryEligible(url, res) {
   const pathname = String(url.pathname || '')
   const media = mediaTypeOf(responseContentType(res))
   if (media === '') return false
-  if (pathname === OFFLINE_PATH || /\.html?$/i.test(pathname)) return media === 'text/html'
+  if (pathname === OFFLINE_PATH) return media === 'text/html'
   if (/\.css$/i.test(pathname)) return isCssMimeType(media)
   if (/\.(?:m?js)$/i.test(pathname)) return isJsMimeType(media)
   if (pathname === '/pwa/manifest.json') return media === 'application/manifest+json' || media === 'application/json'
@@ -191,22 +191,38 @@ function findHtmlTagEnd(text, from) {
   }
   return -1
 }
+function skipHtmlComment(text, from) {
+  const p = from + 4
+  // HTML5 abruptly closed empty comments: `<!-->` and `<!--->`.
+  if (text.charAt(p) === '>') return p + 1
+  if (text.charAt(p) === '-' && text.charAt(p + 1) === '>') return p + 2
+  const close = text.indexOf('-->', p)
+  const bang = text.indexOf('--!>', p)
+  if (close < 0 && bang < 0) return text.length
+  if (bang >= 0 && (close < 0 || bang < close)) return bang + 4
+  return close + 3
+}
+const RAW_TEXT_TAGS = new Set(['script', 'style', 'title', 'textarea'])
 function eachHtmlTag(html, fn) {
   const text = String(html || '')
+  const len = text.length
   let i = 0
-  while (i < text.length) {
+  while (i < len) {
     const lt = text.indexOf('<', i)
     if (lt < 0) break
+    if (text.slice(lt, lt + 4) === '<!--') { i = skipHtmlComment(text, lt); continue }
     if (!/[A-Za-z]/.test(text.charAt(lt + 1))) { i = lt + 1; continue }
     let nameEnd = lt + 1
-    while (nameEnd < text.length && !/[\s/><]/.test(text.charAt(nameEnd))) nameEnd += 1
+    while (nameEnd < len && !/[\s/><]/.test(text.charAt(nameEnd))) nameEnd += 1
     const tagName = text.slice(lt + 1, nameEnd).toLowerCase()
     const openEnd = findHtmlTagEnd(text, nameEnd)
     if (openEnd < 0) break
     const attrs = text.slice(nameEnd, openEnd)
     const tag = { name: tagName, attrs, start: lt, end: openEnd + 1, closeStart: -1, closeEnd: -1 }
-    if (tagName === 'script') {
-      const closeRe = /<\/script\s*>/gi
+    const isRawText = RAW_TEXT_TAGS.has(tagName) &&
+      (nameEnd === len || /[\s/>]/.test(text.charAt(nameEnd)))
+    if (isRawText) {
+      const closeRe = new RegExp('</' + tagName + '\\s*>', 'gi')
       closeRe.lastIndex = openEnd + 1
       const close = closeRe.exec(text)
       if (close) {
@@ -215,7 +231,7 @@ function eachHtmlTag(html, fn) {
       }
     }
     fn(tagName, attrs, tag)
-    i = tag.closeEnd > 0 ? tag.closeEnd : openEnd + 1
+    i = tag.closeEnd > 0 ? tag.closeEnd : (isRawText ? len : openEnd + 1)
   }
 }
 function applyHtmlEdits(source, edits) {
@@ -339,18 +355,17 @@ function extractBootManifest(html) {
 let activeBoot = null
 let activeBootInvalidated = false
 let activeBootInvalidatedEpoch = -1
-let bootMutationSeq = 0
+let bootInvalidationSeq = 0
 function invalidateActiveBoot() {
   activeBoot = null
   activeBootInvalidated = true
   activeBootInvalidatedEpoch = pairingEpoch
-  bootMutationSeq += 1
+  bootInvalidationSeq += 1
 }
 function rememberValidBoot(boot) {
   activeBoot = boot
   activeBootInvalidated = false
   activeBootInvalidatedEpoch = -1
-  bootMutationSeq += 1
 }
 function rememberActiveBoot(html, fresh) {
   const boot = extractBootManifest(html)
@@ -368,20 +383,30 @@ async function getActiveBoot(expectedEpoch) {
     activeBootInvalidated = false
     activeBootInvalidatedEpoch = -1
   }
-  const seq = bootMutationSeq
+  const invalidations = bootInvalidationSeq
   const epoch = pairingEpoch
-  const stale = () => seq !== bootMutationSeq || epoch !== pairingEpoch || activeBootInvalidated
+  const aborted = () => invalidations !== bootInvalidationSeq || epoch !== pairingEpoch || activeBootInvalidated ||
+    (expectedEpoch !== undefined && expectedEpoch !== epoch)
+  const resume = () => {
+    if (aborted()) return { boot: null }
+    if (activeBoot) return { boot: activeBoot }
+    return null
+  }
   try {
     const cache = await caches.open(NAV_CACHE)
-    if (stale() || (expectedEpoch !== undefined && expectedEpoch !== epoch)) return null
+    let hit = resume()
+    if (hit) return hit.boot
     const cached = await cache.match(APP_SHELL_KEY)
-    if (stale() || (expectedEpoch !== undefined && expectedEpoch !== epoch)) return null
+    hit = resume()
+    if (hit) return hit.boot
     if (cached && typeof cached.text === 'function') {
       const text = await cached.text()
-      if (stale() || (expectedEpoch !== undefined && expectedEpoch !== epoch)) return null
+      hit = resume()
+      if (hit) return hit.boot
       const boot = extractBootManifest(text)
       if (boot) {
-        if (stale() || (expectedEpoch !== undefined && expectedEpoch !== epoch)) return null
+        hit = resume()
+        if (hit) return hit.boot
         rememberValidBoot(boot)
         return boot
       }
@@ -1578,7 +1603,7 @@ async function notifyAuthLost() {
   activeBoot = null
   activeBootInvalidated = false
   activeBootInvalidatedEpoch = -1
-  bootMutationSeq += 1
+  bootInvalidationSeq += 1
   await Promise.allSettled([caches.delete(NAV_CACHE), caches.delete(RUNTIME_CACHE), caches.delete(PLUGIN_CACHE), caches.delete(SHELL_CACHE)])
   await broadcastToClients({ type: 'dsh-pwa-auth-lost' })
 }
@@ -1764,11 +1789,10 @@ function uniqueLaunchBodyCloseIndex(html) {
   return index
 }
 function isValidLaunchSuffix(suffix) {
-  const cleaned = String(suffix || '')
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/\s+/g, '')
-    .toLowerCase()
-  return cleaned === '</body></html>' || cleaned === '</body>'
+  const rest = String(suffix || '')
+  const m = /^<\/body\s*>/i.exec(rest)
+  if (!m) return false
+  return /^\s*(?:<\/html\s*>\s*)?$/i.test(rest.slice(m[0].length))
 }
 function splitLaunchHtml(html) {
   const text = String(html || '')

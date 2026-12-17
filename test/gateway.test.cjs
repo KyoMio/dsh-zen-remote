@@ -3112,10 +3112,10 @@ test('gateway: unquoted preload rev invalidates ETag and strict body suffix reje
   assert.strictEqual(evil.status, 200, 'malformed suffix is never eligible for 304')
   assert.strictEqual(evil.headers.etag, undefined, 'malformed suffix never carries an ETag')
 
-  tail = '</body>  <!-- safe -->\n</html>'
+  tail = '</body>  \n</html>'
   const safe = await request(SHARED_PORT, { path: '/', headers })
   assert.strictEqual(safe.status, 200)
-  assert.match(safe.headers.etag, /^W\/"/, 'comments and whitespace after </body> stay eligible')
+  assert.match(safe.headers.etag, /^W\/"/, 'whitespace and </html> after </body> stay eligible')
 })
 
 test('gateway: ETag tracks quoted > in media attributes before unquoted stylesheet and preload hrefs', async () => {
@@ -3152,6 +3152,101 @@ test('gateway: ETag tracks quoted > in media attributes before unquoted styleshe
   assert.strictEqual(unchanged.status, 304, 'unchanged quoted > media shell still answers 304')
 })
 
+test('gateway: a commented-out first preload never becomes the pwaBoot injection point', async () => {
+  const graph = {
+    rev: 'm01-comment-preload',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<!-- <link rel=preload as=script href=/assets/lazy-Abc12345.js> -->' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-comment-preload-phone')
+  const page = await request(SHARED_PORT, {
+    path: '/',
+    headers: { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'accept-language': 'zh-CN' }
+  })
+  assert.strictEqual(page.status, 200)
+  const comment = '<!-- <link rel=preload as=script href=/assets/lazy-Abc12345.js> -->'
+  const commentStart = page.body.indexOf(comment)
+  assert.ok(commentStart >= 0, 'commented-out preload stays in the document')
+  const commentEnd = commentStart + comment.length
+  const bootAt = page.body.indexOf('window.__DSH_PWA__')
+  assert.ok(bootAt > commentEnd, 'pwaBoot is injected after the comment, never inside it')
+  const scriptMatch = page.body.match(/<script>(window\.__DSH_PWA__=[\s\S]*?)<\/script>/)
+  assert.ok(scriptMatch, 'pwaBoot script tag is intact outside the comment')
+  const doc = {
+    readyState: 'loading',
+    documentElement: { getAttribute: () => null },
+    head: { appendChild() {} },
+    body: {},
+    createElement: () => ({}),
+    addEventListener() {}
+  }
+  const win = {
+    location: { origin: 'https://d.example', pathname: '/', search: '', reload() {}, replace() {} },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {} },
+    Notification: { permission: 'default' },
+    navigator: { language: 'zh-CN', userAgent: '' },
+    addEventListener() {},
+    dispatchEvent: () => true
+  }
+  const sandbox = {
+    window: win,
+    document: doc,
+    navigator: win.navigator,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+    CustomEvent: globalThis.CustomEvent,
+    Date,
+    Math,
+    Object,
+    JSON,
+    Promise,
+    URL,
+    Response,
+    console
+  }
+  vm.runInNewContext(scriptMatch[1], sandbox, { filename: 'pwa-boot.js' })
+  assert.strictEqual(win.__DSH_PWA__.lang, 'zh')
+  assert.strictEqual(typeof win.__DSH_PWA__.vapidSubjectStatus, 'string')
+})
+
+test('gateway: style text containing < does not hide a following preload from ETag', async () => {
+  const graph = {
+    rev: 'm01-style-preload',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let preload = '/assets/lazy-1234abcd.js'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<style>.a::before{content:"<Go back"}</style>' +
+      '<link rel=preload as=script media="(width > 600px)" href=' + preload + '>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-style-preload-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const first = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(first.status, 200)
+  assert.match(first.headers.etag, /^W\/"/, 'style+preload shell gets a launch ETag')
+  preload = '/assets/lazy-Zyx98765.js'
+  const second = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(second.status, 200, 'changing the preload href after style text invalidates the ETag')
+  assert.notStrictEqual(second.headers.etag, first.headers.etag)
+  const unchanged = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': second.headers.etag } })
+  assert.strictEqual(unchanged.status, 304, 'unchanged style+preload shell still answers 304')
+})
+
 test('gateway: duplicate </body> smuggling an event handler is denied ETag and 304', async () => {
   const graph = {
     rev: 'm02-dup-body',
@@ -3180,6 +3275,36 @@ test('gateway: duplicate </body> smuggling an event handler is denied ETag and 3
   assert.strictEqual(evil.status, 200, 'duplicate </body> shell is never answered 304')
   assert.strictEqual(evil.headers.etag, undefined, 'duplicate </body> shell carries no ETag')
   assert.strictEqual(evil.headers['last-modified'], undefined, 'duplicate </body> shell drops upstream Last-Modified')
+})
+
+test('gateway: HTML5 abruptly closed comment after </body> is denied ETag', async () => {
+  const graph = {
+    rev: 'm02-abrupt-comment',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let tail = '</body></html>'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, {
+      'content-type': 'text/html; charset=utf-8',
+      etag: 'W/"upstream-abrupt-comment"',
+      'last-modified': 'Wed, 01 Jan 2025 00:00:00 GMT'
+    })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div>' + tail)
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm02-abrupt-comment-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const normal = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(normal.status, 200)
+  assert.match(normal.headers.etag, /^W\//, 'normal shell gets a launch ETag')
+  tail = '</body><!--><span>tail text</span><!-- --></html>'
+  const evil = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': normal.headers.etag } })
+  assert.strictEqual(evil.status, 200, 'abruptly closed comment tail is never answered 304')
+  assert.strictEqual(evil.headers.etag, undefined, 'abruptly closed comment tail carries no ETag')
+  assert.strictEqual(evil.headers['last-modified'], undefined, 'abruptly closed comment tail drops upstream Last-Modified')
 })
 
 test('gateway: malformed SPA boot graph clears the manifest and want-parts never falls back to the proxy', async () => {

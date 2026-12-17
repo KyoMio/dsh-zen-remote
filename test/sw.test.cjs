@@ -2184,6 +2184,29 @@ test('sw: generic GET cache read rejects ineligible old entries and treats them 
   assert.equal(await runtime.match(ORIGIN + '/api/private-report'), undefined, 'private generic GET cache entry is deleted')
 })
 
+test('sw: ordinary GET HTML at .html/.htm URLs never enters RUNTIME_CACHE or replays offline', async () => {
+  let online = true
+  const sw = loadSw(async (req) => {
+    if (!online) throw new Error('offline')
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/api/report.html') return new Response('<html>login</html>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u === ORIGIN + '/index.htm') return new Response('<html>login</html>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
+  })
+  const reportUrl = ORIGIN + '/api/report.html'
+  const indexUrl = ORIGIN + '/index.htm'
+  const report = await dispatchFetch(sw, { method: 'GET', url: reportUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(await report.text(), '<html>login</html>', 'the network report still reaches the caller')
+  const index = await dispatchFetch(sw, { method: 'GET', url: indexUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(await index.text(), '<html>login</html>', 'the network htm page still reaches the caller')
+  const runtime = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  assert.equal(await runtime.match(reportUrl), undefined, '/api/report.html HTML is never cached')
+  assert.equal(await runtime.match(indexUrl), undefined, '/index.htm HTML is never cached')
+  online = false
+  await assert.rejects(dispatchFetch(sw, { method: 'GET', url: reportUrl, mode: 'cors' }), /offline/, '/api/report.html HTML is not replayed offline')
+  await assert.rejects(dispatchFetch(sw, { method: 'GET', url: indexUrl, mode: 'cors' }), /offline/, '/index.htm HTML is not replayed offline')
+})
+
 test('sw: .css under /plugins/ requires text/css on cache writes and reads', async () => {
   const cssUrl = ORIGIN + '/plugins/theme.css?rev=abcd1234'
   let offline = false
@@ -2254,6 +2277,42 @@ test('sw: a media attribute containing > before an unquoted preload href is stri
   await opening.waitUntilDone()
 })
 
+test('sw: style text containing < does not hide the following preload from launch splitting', async () => {
+  const manifest = {
+    rev: 'g-style-preload',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const style = '<style>.a::before{content:"<Go back"}</style>'
+  const preload = '<link rel=preload as=script media="(width > 600px)" href=/assets/lazy-1234abcd.js>'
+  const html = manifestHtml(manifest, style + preload)
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      if (rootCalls === 1) return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"style-preload"' } })
+      if (req && req.headers && typeof req.headers.get === 'function' && req.headers.get('if-none-match') === 'W/"style-preload"') {
+        return new Response(null, { status: 304, headers: { ETag: 'W/"style-preload"' } })
+      }
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"style-preload"' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const reader = (await opening).body.getReader()
+  const splash = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(splash.includes('content:"<Go back"'), 'first-frame style text stays in the splash')
+  assert.ok(!splash.includes('lazy-1234abcd'), 'preload after style text does not leak into the splash')
+  assert.doesNotMatch(splash, /<link\b[^>]*\brel=["']?preload/i, 'no script preload link remains in the splash')
+  const tail = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(tail.includes('media="(width > 600px)"'), 'the hidden preload moves into the verified tail')
+  assert.ok(tail.includes('/assets/lazy-1234abcd.js'), 'the verified tail carries the preload href')
+  assert.ok(tail.includes('index-HashOne1.js'), 'entry script remains in the tail')
+  await opening.waitUntilDone()
+})
+
 test('sw: a media attribute containing > before an unquoted stylesheet href participates in shell style identity', async () => {
   const pageFor = (cssHref, entry) => [
     '<!doctype html><html><head><base href="/">',
@@ -2300,6 +2359,30 @@ test('sw: duplicate </body> smuggling an event-handler tag is rejected by splitL
   assert.match(text, /__dsh_pwa_retry=1/, 'ambiguous duplicate </body> shell falls back to a retry redirect')
   assert.doesNotMatch(text, /EVIL_BODY_HANDLER|onerror/, 'smuggled event-handler markup is never streamed back')
   assert.strictEqual((text.match(/<\/body>/gi) || []).length, 0, 'cached launch tail carries no ambiguous body close')
+})
+
+test('sw: HTML5 abruptly closed comment after </body> is rejected by splitLaunchHtml', async () => {
+  const manifest = {
+    rev: 'g-abrupt-comment',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const evil = manifestHtml(manifest).replace('</body></html>', '</body><!--><span>tail text</span><!-- --></html>')
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      if (rootCalls === 1) return new Response(evil, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"abrupt-comment"' } })
+      return new Response(null, { status: 304, headers: { ETag: 'W/"abrupt-comment"' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const launch = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const text = await launch.text()
+  assert.match(text, /__dsh_pwa_retry=1/, 'abrupt-comment suffix falls back to a retry redirect')
+  assert.doesNotMatch(text, /tail text/, 'markup after the abruptly closed comment is never streamed back')
 })
 
 test('sw: prewarm delta 409 followed by a 503 delta after recheck never falls back to the whole combo', async () => {
@@ -2426,6 +2509,51 @@ test('sw: a hung old NAV_CACHE read cannot restore the boot manifest after a new
   assert.strictEqual(res.status, 200)
   assert.strictEqual(await res.text(), '/*fresh-network*/', 'stale boot manifest read is discarded and the combo refetched')
   assert.strictEqual(comboNetworkCalls, 1, 'the old cached manifest never resolves the combo after invalidation')
+})
+
+test('sw: concurrent plugin batches share one valid boot read without dropping either offline', async () => {
+  const entries = [
+    { id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' },
+    { id: 'pkg-b', rev: 'bbbb2222', url: 'plugins/??pkg-b/client.js&rev=bbbb2222' }
+  ]
+  const manifest = {
+    rev: 'g-concurrent-boot',
+    entries,
+    batches: entries.map((entry) => ({ phase: 'application', url: entry.url, rev: entry.rev, entries: [entry.id] }))
+  }
+  const parts = { 'pkg-a': '/*A*/', 'pkg-b': '/*B*/' }
+  const comboA = ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111'
+  const comboB = ORIGIN + '/plugins/??pkg-b/client.js&rev=bbbb2222'
+  let navReads = 0
+  let releaseNav
+  const navGate = new Promise((resolve) => { releaseNav = resolve })
+  const sw = loadSw(async () => { throw new Error('offline') }, {
+    matchHook: async (name, key) => {
+      if (name === 'dsh-mobile-pwa-nav-v5' && key === '/__dsh_app_shell__') {
+        navReads += 1
+        if (navReads === 2) releaseNav()
+        await navGate
+      }
+      return undefined
+    }
+  })
+  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v5')
+  await nav.put('/__dsh_app_shell__', new Response(manifestHtml(manifest), {
+    headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"concurrent-boot"' }
+  }))
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  await pluginCache.put(comboA, new Response(parts['pkg-a'], { headers: { 'Content-Type': 'text/javascript' } }))
+  await pluginCache.put(comboB, new Response(parts['pkg-b'], { headers: { 'Content-Type': 'text/javascript' } }))
+
+  const first = dispatchFetch(sw, { method: 'GET', url: comboA, mode: 'cors' })
+  const second = dispatchFetch(sw, { method: 'GET', url: comboB, mode: 'cors' })
+  const [resA, resB] = await Promise.all([first.waitUntilDone(), second.waitUntilDone()])
+  assert.strictEqual(resA.status, 200)
+  assert.strictEqual(resB.status, 200)
+  assert.strictEqual(await resA.text(), parts['pkg-a'])
+  assert.strictEqual(await resB.text(), parts['pkg-b'])
+  assert.strictEqual(navReads, 2, 'both concurrent plugin batches read the cached shell')
+  assert.deepStrictEqual(sw.fetchCalls, [], 'both batches resolve from PLUGIN_CACHE with zero network requests')
 })
 
 test('sw: an HTML response at an icon URL is neither precached nor served from SHELL_CACHE', async () => {
