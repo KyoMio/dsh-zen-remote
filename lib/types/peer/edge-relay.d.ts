@@ -4,6 +4,10 @@ type EdgeObservation = {
     stun: unknown;
     maxFrameBytes: number;
 };
+export interface RelaySendLine {
+    relayId: string;
+    generation: number;
+}
 export interface EdgePingSample {
     rttMs: number;
     p50Ms: number;
@@ -28,6 +32,7 @@ export type RelayEdgeProbe = {
 };
 export interface EdgeDataPlaneSample {
     relayId?: string;
+    generation?: number;
     lossRate?: number;
     sentFrames?: number;
     lostFrames?: number;
@@ -38,6 +43,11 @@ export interface EdgeTransportStall {
     relayId?: string;
     idleMs?: number;
     reason?: string;
+}
+export interface ProbeContext {
+    relayId: string;
+    signal: AbortSignal;
+    deadlineAt: number;
 }
 /**
  * Measure edge RTT directly over node:http/https (bypassing HTTP_PROXY/HTTPS_PROXY).
@@ -55,6 +65,9 @@ export declare function probeEdgeSample(origin: string, options?: {
     samples?: number;
     perSampleTimeoutMs?: number;
     budgetMs?: number;
+    expectedRelayId?: string;
+    signal?: AbortSignal;
+    deadlineAt?: number;
 }): Promise<EdgePingSample | null>;
 export declare class PeerEdgeRelay {
     #private;
@@ -71,9 +84,10 @@ export declare class PeerEdgeRelay {
         routeChanged: (nodeId: string) => void;
         receiveRouteChanged: (edge: EdgeObservation | null) => void;
         onSenderFrameLimit?: (maxFrameBytes: number) => void;
-        probeImpl?: (origin: string) => Promise<EdgeProbeInput | null>;
+        probeImpl?: (origin: string, context?: ProbeContext) => Promise<EdgeProbeInput | null>;
         vantagePenaltyMs?: number;
         happyEyeballsDelayMs?: number;
+        probeRoundDeadlineMs?: number;
     });
     get relayId(): string | null;
     get preferredRelayId(): string | null;
@@ -103,6 +117,7 @@ export declare class PeerEdgeRelay {
     removePeer(nodeId: string): void;
     refresh(): void;
     sendHostedFrame(bytes: Uint8Array): boolean;
+    trySendLine(bytes: Uint8Array): RelaySendLine | null;
     trySend(bytes: Uint8Array): boolean;
     reset(): void;
 }

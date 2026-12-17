@@ -70,7 +70,7 @@ export interface ArqClock {
  * Read at every (re)transmit — replace the property to hot-swap paths;
  * unconfirmed fragments then retransmit over the new path untouched.
  */
-export type ArqFrameSender = (frameType: number, streamId: number, payload: Uint8Array, ack: number) => void;
+export type ArqFrameSender = (frameType: number, streamId: number, payload: Uint8Array, ack: number) => string | null | void;
 export interface PeerArqOptions {
     sendFrame: ArqFrameSender;
     onStreamData?: (streamId: number, chunk: Uint8Array, final: boolean) => boolean | void;
@@ -190,8 +190,8 @@ export declare class PeerArqSession {
     waitWritable(streamId: number, bytes?: number): Promise<void>;
     bufferedSendBytes(): number;
     bufferedReceiveBytes(): number;
-    /** Rolling-window data-plane loss telemetry; no wire protocol involvement. */
-    telemetry(): ArqTelemetry;
+    /** Rolling-window data-plane loss telemetry; optional line filter. */
+    telemetry(line?: string): ArqTelemetry;
     private pruneTelemetry;
     private noteRetransmit;
     private hasCapacity;

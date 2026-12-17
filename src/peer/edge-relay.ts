@@ -13,6 +13,45 @@ type Dialed = { ws: WsClient; generation: number; stun: unknown; maxFrameBytes: 
 type EdgeObservation = { origin: string; generation: number; stun: unknown; maxFrameBytes: number }
 type ReceiveLink = Dialed & Endpoint & { openedAt: number }
 
+export interface RelaySendLine {
+  relayId: string
+  generation: number
+}
+
+class DialCancellation {
+  cancelled = false
+  readonly #callbacks = new Set<() => void>()
+
+  onCancel(fn: () => void): () => void {
+    if (this.cancelled) {
+      fn()
+      return () => {}
+    }
+    this.#callbacks.add(fn)
+    return () => { this.#callbacks.delete(fn) }
+  }
+
+  cancel(): void {
+    if (this.cancelled) return
+    this.cancelled = true
+    for (const fn of [...this.#callbacks]) fn()
+    this.#callbacks.clear()
+  }
+}
+
+interface OpenedChallenge {
+  ep: Endpoint
+  ws: WsClient
+  challengeHex: string
+}
+
+interface ReceiveAttempt {
+  challenge: Promise<OpenedChallenge | null>
+  abandon: () => void
+  sendAuth: (ticket: string, challengeHex: string) => boolean
+  ready: (timeoutMs: number) => Promise<Dialed | null>
+}
+
 export interface EdgePingSample {
   rttMs: number
   p50Ms: number
@@ -40,6 +79,7 @@ export type RelayEdgeProbe = {
 
 export interface EdgeDataPlaneSample {
   relayId?: string
+  generation?: number
   lossRate?: number
   sentFrames?: number
   lostFrames?: number
@@ -59,6 +99,7 @@ interface RelayHealth {
   penaltyUpdatedAt: number
   ejectedUntil: number
   lossHighSince: number | null
+  lastSampleAt: number | null
   stallTimes: number[]
 }
 
@@ -66,6 +107,12 @@ interface PingResponse {
   rttMs: number
   relayId: string | null
   egressTag: string | null
+}
+
+export interface ProbeContext {
+  relayId: string
+  signal: AbortSignal
+  deadlineAt: number
 }
 
 interface Measured extends Endpoint {
@@ -94,23 +141,44 @@ const EJECT_BASE_MS = 30_000
 const EJECT_MAX_MS = 5 * 60_000
 const LOSS_THRESHOLD = 0.08
 const LOSS_SUSTAIN_MS = 10_000
+const LOSS_SAMPLE_GAP_MS = 5_000
 const MIN_LOSS_SAMPLE_FRAMES = 8
 const STALL_WINDOW_MS = 60_000
 const STALL_STRIKES = 2
 const HAPPY_EYEBALLS_DELAY_MS = 250
+const PROBE_ROUND_DEADLINE_MS = 3_500
+const DIAL_CHALLENGE_TIMEOUT_MS = 3_000
+const DIAL_READY_TIMEOUT_MS = 4_500
+const DIAL_SEND_TIMEOUT_MS = 4_500
 const IDLE_SEND_GRACE_MS = 50_000
 const RELAY_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/
 const EGRESS_TAG_PATTERN = /^[0-9a-f]{12}$/
 
-async function requestPing(parsed: URL, agent: http.Agent | https.Agent, timeoutMs: number): Promise<PingResponse | null> {
+async function requestPing(
+  parsed: URL,
+  agent: http.Agent | https.Agent,
+  timeoutMs: number,
+  options: { signal?: AbortSignal; deadlineAt?: number } = {},
+): Promise<PingResponse | null> {
+  if (options.signal?.aborted === true) return null
+  const deadlineAt = options.deadlineAt ?? Date.now() + timeoutMs
+  const waitMs = Math.min(timeoutMs, deadlineAt - Date.now())
+  if (waitMs <= 0) return null
   const isHttps = parsed.protocol === 'https:'
   const port = parsed.port !== '' ? Number(parsed.port) : isHttps ? 443 : 80
   const start = performance.now()
   return await new Promise<PingResponse | null>((resolve) => {
     let settled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const onAbort = (): void => {
+      try { req.destroy() } catch {}
+      done(null)
+    }
     const done = (value: PingResponse | null): void => {
       if (settled) return
       settled = true
+      if (timer !== null) clearTimeout(timer)
+      options.signal?.removeEventListener('abort', onAbort)
       resolve(value)
     }
     const req = (isHttps ? https : http).request({
@@ -141,6 +209,12 @@ async function requestPing(parsed: URL, agent: http.Agent | https.Agent, timeout
       done(null)
     })
     req.on('error', () => done(null))
+    timer = setTimeout(() => {
+      try { req.destroy() } catch {}
+      done(null)
+    }, Math.max(1, Math.ceil(waitMs)))
+    timer.unref()
+    options.signal?.addEventListener('abort', onAbort, { once: true })
     req.end()
   })
 }
@@ -191,7 +265,12 @@ export async function probeEdgeSample(origin: string, options: {
   samples?: number
   perSampleTimeoutMs?: number
   budgetMs?: number
+  expectedRelayId?: string
+  signal?: AbortSignal
+  deadlineAt?: number
 } = {}): Promise<EdgePingSample | null> {
+  const isAborted = (): boolean => options.signal?.aborted === true
+  if (isAborted()) return null
   let parsed: URL
   try {
     parsed = new URL(origin)
@@ -203,33 +282,49 @@ export async function probeEdgeSample(origin: string, options: {
   const sampleCount = Math.min(8, Math.max(1, Math.floor(options.samples ?? BURST_SAMPLES)))
   const perSampleTimeoutMs = options.perSampleTimeoutMs ?? PING_TIMEOUT_MS
   const budgetMs = options.budgetMs ?? BURST_BUDGET_MS
+  const deadlineAt = options.deadlineAt ?? Date.now() + budgetMs
   const agent = isHttps
     ? new https.Agent({ keepAlive: true, maxSockets: 2 })
     : new http.Agent({ keepAlive: true, maxSockets: 2 })
   try {
     const startedAt = performance.now()
-    const warmup = await requestPing(parsed, agent, perSampleTimeoutMs)
+    const warmup = await requestPing(parsed, agent, perSampleTimeoutMs, { signal: options.signal, deadlineAt })
     if (warmup === null) return null
+    let observedRelayId = warmup.relayId
+    let observedEgressTag = warmup.egressTag
+    if (options.expectedRelayId !== undefined && warmup.relayId !== null && warmup.relayId !== options.expectedRelayId) {
+      return null
+    }
     const rtts: number[] = []
     let failures = 0
     let attempted = 0
-    let relayId = warmup.relayId
-    let egressTag = warmup.egressTag
     let lastRtt = warmup.rttMs
     for (let i = 0; i < sampleCount; i += 1) {
+      if (isAborted()) return null
       const remaining = budgetMs - (performance.now() - startedAt)
-      if (remaining <= 0) break
+      const deadlineRemaining = deadlineAt - Date.now()
+      if (remaining <= 0 || deadlineRemaining <= 0) break
       if (rtts.length > 0 && remaining < Math.max(50, lastRtt * 1.5)) break
       attempted += 1
-      const response = await requestPing(parsed, agent, Math.max(1, Math.min(perSampleTimeoutMs, Math.ceil(remaining))))
+      const response = await requestPing(
+        parsed,
+        agent,
+        Math.max(1, Math.min(perSampleTimeoutMs, Math.ceil(Math.min(remaining, deadlineRemaining)))),
+        { signal: options.signal, deadlineAt },
+      )
       if (response === null) {
+        if (isAborted()) return null
         failures += 1
         continue
       }
+      if (response.relayId !== observedRelayId || response.egressTag !== observedEgressTag) {
+        return null
+      }
+      if (options.expectedRelayId !== undefined && response.relayId !== null && response.relayId !== options.expectedRelayId) {
+        return null
+      }
       rtts.push(response.rttMs)
       lastRtt = response.rttMs
-      relayId = response.relayId ?? relayId
-      egressTag = response.egressTag ?? egressTag
     }
     if (rtts.length === 0) return null
     const sorted = [...rtts].sort((a, b) => a - b)
@@ -242,8 +337,8 @@ export async function probeEdgeSample(origin: string, options: {
       rttvarMs,
       lossRate,
       scoreMs: p50Ms + 2 * rttvarMs + lossRate * LOSS_PENALTY_MS,
-      egressTag,
-      relayId,
+      egressTag: observedEgressTag,
+      relayId: observedRelayId,
     }
   } finally {
     agent.destroy()
@@ -326,9 +421,12 @@ export class PeerEdgeRelay {
   readonly #edgeMaxFrameBytes = new Map<string, number>()
   readonly #health = new Map<string, RelayHealth>()
   readonly #observationTags = new Map<string, string | null>()
+  readonly #dialScopes = new Set<DialCancellation>()
   #localEgressTag: string | null = null
   readonly #vantagePenaltyMs: number
   readonly #happyEyeballsDelayMs: number
+  readonly #probeRoundDeadlineMs: number
+  #probeAbort: AbortController | null = null
 
   constructor(private readonly opts: {
     identity: { nodeId: string; publicKeyHex: string; privateKeyHex: string }
@@ -338,12 +436,14 @@ export class PeerEdgeRelay {
     routeChanged: (nodeId: string) => void
     receiveRouteChanged: (edge: EdgeObservation | null) => void
     onSenderFrameLimit?: (maxFrameBytes: number) => void
-    probeImpl?: (origin: string) => Promise<EdgeProbeInput | null>
+    probeImpl?: (origin: string, context?: ProbeContext) => Promise<EdgeProbeInput | null>
     vantagePenaltyMs?: number
     happyEyeballsDelayMs?: number
+    probeRoundDeadlineMs?: number
   }) {
     this.#vantagePenaltyMs = finiteNonNegative(opts.vantagePenaltyMs) ?? DEFAULT_VANTAGE_PENALTY_MS
     this.#happyEyeballsDelayMs = finiteNonNegative(opts.happyEyeballsDelayMs) ?? HAPPY_EYEBALLS_DELAY_MS
+    this.#probeRoundDeadlineMs = finiteNonNegative(opts.probeRoundDeadlineMs) ?? PROBE_ROUND_DEADLINE_MS
   }
 
   get relayId(): string | null { return this.#receiver?.relayId ?? null }
@@ -399,16 +499,31 @@ export class PeerEdgeRelay {
   reportDataPlaneSample(sample: EdgeDataPlaneSample): void {
     const relayId = sample.relayId ?? this.#receiver?.relayId ?? null
     if (relayId === null || this.#receiver?.relayId !== relayId) return
+    const now = Date.now()
+    const health = this.#healthFor(relayId, now)
+    if (health.lastSampleAt !== null && now - health.lastSampleAt > LOSS_SAMPLE_GAP_MS) {
+      health.lossHighSince = null
+    }
+    health.lastSampleAt = now
+    if (sample.generation !== undefined && this.#receiver?.generation !== undefined &&
+        sample.generation !== this.#receiver.generation) {
+      health.lossHighSince = null
+      return
+    }
     const sentFrames = finiteNonNegative(sample.sentFrames)
-    if (sentFrames !== null && sentFrames < MIN_LOSS_SAMPLE_FRAMES) return
+    if (sentFrames !== null && sentFrames < MIN_LOSS_SAMPLE_FRAMES) {
+      health.lossHighSince = null
+      return
+    }
     const lostFrames = finiteNonNegative(sample.lostFrames)
     const reported = finiteNonNegative(sample.lossRate)
     const lossRate = reported ?? (lostFrames !== null && sentFrames !== null && sentFrames > 0
       ? Math.min(1, lostFrames / sentFrames)
       : null)
-    if (lossRate === null) return
-    const now = Date.now()
-    const health = this.#healthFor(relayId, now)
+    if (lossRate === null) {
+      health.lossHighSince = null
+      return
+    }
     if (lossRate >= LOSS_THRESHOLD) {
       if (health.lossHighSince === null) health.lossHighSince = now
       if (now - health.lossHighSince >= LOSS_SUSTAIN_MS) this.#recordStrike(relayId, now)
@@ -519,6 +634,7 @@ export class PeerEdgeRelay {
         penaltyUpdatedAt: now,
         ejectedUntil: 0,
         lossHighSince: null,
+        lastSampleAt: null,
         stallTimes: [],
       }
       this.#health.set(relayId, health)
@@ -539,6 +655,11 @@ export class PeerEdgeRelay {
   #isEjected(relayId: string, now: number): boolean {
     const health = this.#health.get(relayId)
     return health !== undefined && health.ejectedUntil > now
+  }
+
+  #resetLossWindow(relayId: string): void {
+    const health = this.#health.get(relayId)
+    if (health !== undefined) health.lossHighSince = null
   }
 
   #recordStrike(relayId: string, now: number): void {
@@ -612,14 +733,15 @@ export class PeerEdgeRelay {
     if (this.#timer !== null && this.#probePeriod === period) return
     if (this.#timer !== null) clearTimeout(this.#timer)
     this.#probePeriod = period
-    this.#timer = setTimeout(() => {
+    const onProbeTimer = (): void => {
       this.#timer = null
       if (this.#receiver === null && Date.now() >= this.#recoveryUntil) {
         this.#offlineProbeStep = Math.min(this.#offlineProbeStep + 1, OFFLINE_BACKOFF_MS.length - 1)
       }
       this.refresh()
       this.#scheduleProbe()
-    }, period)
+    }
+    this.#timer = setTimeout(onProbeTimer, period)
     this.#timer.unref()
   }
 
@@ -634,82 +756,281 @@ export class PeerEdgeRelay {
     }
   }
 
-  trySend(bytes: Uint8Array): boolean {
-    if (!this.#receivedCatalog) return false
+  trySendLine(bytes: Uint8Array): RelaySendLine | null {
+    if (!this.#receivedCatalog) return null
     const hdr = decodeFrameHeader(bytes)
-    if (hdr === null) return false
+    if (hdr === null) return null
     const route = this.#routes.get(hdr.dstNodeId)
-    if (route === undefined || route.expiresAt <= Date.now()) return false
+    if (route === undefined || route.expiresAt <= Date.now()) return null
     const blocked = this.#blocked.get(hdr.dstNodeId)
-    if (blocked?.generation === route.generation && blocked.until > Date.now()) return false
+    if (blocked?.generation === route.generation && blocked.until > Date.now()) return null
     const sender = this.#senders.get(route.relayId)
     if (sender?.state !== 'open') {
       void this.#sender(route.relayId)
-      return false
+      return null
     }
     try {
       sender.send(bytes, hdr.frameType !== PeerFrameType.DATA)
       this.#lastSendAt.set(route.relayId, Date.now())
-      return true
-    } catch { return false }
+      return { relayId: route.relayId, generation: route.generation }
+    } catch { return null }
   }
 
-  #ticket(relayId: string, purpose: 'receive' | 'send'): Promise<string | null> {
+  trySend(bytes: Uint8Array): boolean {
+    return this.trySendLine(bytes) !== null
+  }
+
+  #ticket(
+    relayId: string,
+    purpose: 'receive' | 'send',
+    epoch = this.#epoch,
+    cancellation?: DialCancellation,
+  ): Promise<string | null> {
+    if (epoch !== this.#epoch || cancellation?.cancelled === true) return Promise.resolve(null)
     const requestId = randomBytes(12).toString('hex')
     return new Promise((resolve) => {
-      const done = (value: string | null) => { clearTimeout(timer); this.#tickets.delete(requestId); resolve(value) }
+      let settled = false
+      let removeCancel = (): void => {}
+      const done = (value: string | null): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        removeCancel()
+        this.#tickets.delete(requestId)
+        resolve(value)
+      }
       const timer = setTimeout(() => done(null), 1800)
       timer.unref()
       this.#tickets.set(requestId, done)
+      removeCancel = cancellation?.onCancel(() => done(null)) ?? (() => {})
+      if (settled || epoch !== this.#epoch || cancellation?.cancelled === true) {
+        done(null)
+        return
+      }
       this.opts.control({ type: 'relay-ticket', requestId, relayId, purpose })
     })
   }
 
-  async #dial(ep: Endpoint, role: 'receive' | 'send'): Promise<Dialed | null> {
-    const epoch = this.#epoch
-    const ticket = await this.#ticket(ep.relayId, role)
-    if (ticket === null || epoch !== this.#epoch) return null
+  #openReceiveAttempt(ep: Endpoint, epoch: number, cancellation: DialCancellation): ReceiveAttempt | null {
+    if (epoch !== this.#epoch || cancellation.cancelled) return null
     const url = new URL('/edge/v1/ws', ep.origin)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
     let ws: WsClient
-    try { ws = new WsClient(url.href, {}, { handshakeTimeoutMs: 3000, pingIntervalMs: 1000, pongTimeoutMs: 1600, maxPendingBytes: 16 * 1024 * 1024 }) }
-    catch { return null }
-    return await new Promise((resolve) => {
-      const timer = setTimeout(() => finish(null), 4500)
-      timer.unref()
-      let ready = false
-      const finish = (value: Dialed | null) => {
-        clearTimeout(timer)
-        if (value === null) ws.close()
-        resolve(value)
+    try {
+      ws = new WsClient(url.href, {}, { handshakeTimeoutMs: 3000, pingIntervalMs: 1000, pongTimeoutMs: 1600, maxPendingBytes: 16 * 1024 * 1024 })
+    } catch {
+      return null
+    }
+    let challengeSettled = false
+    let challengeResolve: (value: OpenedChallenge | null) => void = () => {}
+    const challenge = new Promise<OpenedChallenge | null>((resolve) => { challengeResolve = resolve })
+    let readySettled = false
+    let readyResolve: (value: Dialed | null) => void = () => {}
+    const ready = new Promise<Dialed | null>((resolve) => { readyResolve = resolve })
+    let readyState = false
+    let authSent = false
+    let abandoned = false
+    let challengeTimer: ReturnType<typeof setTimeout> | null = null
+    let readyTimer: ReturnType<typeof setTimeout> | null = null
+    let removeCancel = (): void => {}
+    const clearChallengeTimer = (): void => {
+      if (challengeTimer !== null) {
+        clearTimeout(challengeTimer)
+        challengeTimer = null
       }
-      ws.on('error', () => {})
-      ws.on('stall', (idleMs: number) => {
-        if (ws === this.#receiver?.ws) this.reportTransportStall({ relayId: ep.relayId, idleMs })
-      })
-      ws.once('close', (code) => {
-        if (!ready) finish(null)
-        if (epoch === this.#epoch && this.#receiver?.ws === ws) {
-          const now = Date.now()
-          if (this.#receiver.relayId === this.#preferredRelayId) {
-            // A successful handshake followed by an immediate drop is not
-            // recovery. Give active hosted downloads a stable fallback.
-            if (now - this.#receiver.openedAt < RECOVERY_WINDOW_MS) {
-              this.#preferredDrops = Math.min(this.#preferredDrops + 1, 4)
-              this.#preferredRetryAt = now + Math.min(IDLE_PROBE_MS, RECOVERY_WINDOW_MS * 2 ** this.#preferredDrops)
-            } else {
-              this.#preferredDrops = 0
-              this.#preferredRetryAt = 0
-            }
+    }
+    const settleChallenge = (value: OpenedChallenge | null): void => {
+      if (challengeSettled) return
+      challengeSettled = true
+      clearChallengeTimer()
+      challengeResolve(value)
+    }
+    const settleReady = (value: Dialed | null): void => {
+      if (readyTimer !== null) {
+        clearTimeout(readyTimer)
+        readyTimer = null
+      }
+      if (readySettled) return
+      readySettled = true
+      if (value !== null) removeCancel()
+      readyResolve(value)
+    }
+    const abandon = (): void => {
+      if (abandoned) return
+      abandoned = true
+      removeCancel()
+      clearChallengeTimer()
+      if (readyTimer !== null) {
+        clearTimeout(readyTimer)
+        readyTimer = null
+      }
+      settleChallenge(null)
+      settleReady(null)
+      try { ws.abandon() } catch {}
+    }
+    removeCancel = cancellation.onCancel(abandon)
+    challengeTimer = setTimeout(() => {
+      challengeTimer = null
+      settleChallenge(null)
+      abandon()
+    }, DIAL_CHALLENGE_TIMEOUT_MS)
+    challengeTimer.unref()
+    ws.on('error', () => {})
+    ws.on('stall', (idleMs: number) => {
+      if (ws === this.#receiver?.ws) this.reportTransportStall({ relayId: ep.relayId, idleMs })
+    })
+    ws.once('close', () => {
+      if (!readyState) {
+        settleChallenge(null)
+        settleReady(null)
+      }
+      if (epoch === this.#epoch && this.#receiver?.ws === ws) {
+        const now = Date.now()
+        if (this.#receiver.relayId === this.#preferredRelayId) {
+          // A successful handshake followed by an immediate drop is not
+          // recovery. Give active hosted downloads a stable fallback.
+          if (now - this.#receiver.openedAt < RECOVERY_WINDOW_MS) {
+            this.#preferredDrops = Math.min(this.#preferredDrops + 1, 4)
+            this.#preferredRetryAt = now + Math.min(IDLE_PROBE_MS, RECOVERY_WINDOW_MS * 2 ** this.#preferredDrops)
+          } else {
+            this.#preferredDrops = 0
+            this.#preferredRetryAt = 0
           }
-          this.#receiver = null
-          this.#currentMissStreak = 0
-          this.#recoveryUntil = now + RECOVERY_WINDOW_MS
+        }
+        this.#receiver = null
+        this.#resetLossWindow(ep.relayId)
+        this.#currentMissStreak = 0
+        this.#recoveryUntil = now + RECOVERY_WINDOW_MS
+        this.#scheduleProbe()
+        this.opts.receiveRouteChanged(null)
+        this.refresh()
+        this.#measure()
+      }
+    })
+    ws.on('message', (data, binary) => {
+      if (epoch !== this.#epoch) {
+        abandon()
+        return
+      }
+      if (abandoned) return
+      if (binary) {
+        if (readyState) {
+          if (isHostedFrameBuffer(data)) this.opts.onHostedFrame?.(data)
+          else this.opts.receive(data)
+        }
+        return
+      }
+      try {
+        const msg = JSON.parse(data.toString('utf8')) as Record<string, unknown>
+        if (!authSent && msg['type'] === 'challenge' && typeof msg['challengeHex'] === 'string' && /^[a-f0-9]{64}$/.test(msg['challengeHex'])) {
+          if (!challengeSettled) settleChallenge({ ep, ws, challengeHex: msg['challengeHex'] })
+        } else if (!readyState && authSent && msg['type'] === 'ready' && msg['purpose'] === 'receive' && typeof msg['generation'] === 'number') {
+          readyState = true
+          const rawMax = msg['maxFrameBytes']
+          const maxFrameBytes = typeof rawMax === 'number' && Number.isInteger(rawMax) && rawMax >= 1200 ? rawMax : 1200
+          this.#edgeMaxFrameBytes.set(ep.relayId, maxFrameBytes)
+          settleReady({ ws, generation: msg['generation'], stun: msg['stun'], maxFrameBytes })
+        } else if (readyState && msg['type'] === 'drain' && ws === this.#receiver?.ws) {
+          this.#catalog.delete(ep.relayId)
+          this.#recoveryUntil = Date.now() + RECOVERY_WINDOW_MS
           this.#scheduleProbe()
-          this.opts.receiveRouteChanged(null)
           this.refresh()
           this.#measure()
+        } else if (readyState && msg['type'] === 'relay-miss' && typeof msg['nodeId'] === 'string') {
+          const route = this.#routes.get(msg['nodeId'])
+          if (route?.relayId === ep.relayId) this.#miss(route)
         }
+      } catch {}
+    })
+    return {
+      challenge,
+      abandon,
+      sendAuth: (ticket, challengeHex) => {
+        if (abandoned || epoch !== this.#epoch || cancellation.cancelled || readyState || authSent) return false
+        try {
+          const { publicKeyHex, privateKeyHex } = this.opts.identity
+          ws.send(JSON.stringify({ type: 'auth', ticket, proof: signRelayEdgeProof(publicKeyHex, privateKeyHex, challengeHex, ticket) }))
+          authSent = true
+          return true
+        } catch {
+          abandon()
+          return false
+        }
+      },
+      ready: (timeoutMs) => {
+        if (abandoned || epoch !== this.#epoch || cancellation.cancelled) {
+          abandon()
+          return Promise.resolve(null)
+        }
+        if (!readySettled && readyTimer === null) {
+          readyTimer = setTimeout(() => {
+            readyTimer = null
+            abandon()
+          }, timeoutMs)
+          readyTimer.unref()
+        }
+        return ready
+      },
+    }
+  }
+
+  async #commitReceiveAttempt(
+    attempt: ReceiveAttempt,
+    opened: OpenedChallenge,
+    epoch: number,
+    cancellation: DialCancellation,
+  ): Promise<Dialed | null> {
+    if (epoch !== this.#epoch || cancellation.cancelled) {
+      attempt.abandon()
+      return null
+    }
+    const ticket = await this.#ticket(opened.ep.relayId, 'receive', epoch, cancellation)
+    if (ticket === null || epoch !== this.#epoch || cancellation.cancelled) {
+      attempt.abandon()
+      return null
+    }
+    if (!attempt.sendAuth(ticket, opened.challengeHex)) return null
+    const dialed = await attempt.ready(DIAL_READY_TIMEOUT_MS)
+    if (dialed === null || epoch !== this.#epoch || cancellation.cancelled) {
+      attempt.abandon()
+      return null
+    }
+    return dialed
+  }
+
+  async #dialSend(ep: Endpoint, epoch: number, cancellation: DialCancellation): Promise<Dialed | null> {
+    if (epoch !== this.#epoch || cancellation.cancelled) return null
+    const ticket = await this.#ticket(ep.relayId, 'send', epoch, cancellation)
+    if (ticket === null || epoch !== this.#epoch || cancellation.cancelled) return null
+    const url = new URL('/edge/v1/ws', ep.origin)
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+    let ws: WsClient
+    try {
+      ws = new WsClient(url.href, {}, { handshakeTimeoutMs: 3000, pingIntervalMs: 1000, pongTimeoutMs: 1600, maxPendingBytes: 16 * 1024 * 1024 })
+    } catch {
+      return null
+    }
+    return await new Promise<Dialed | null>((resolve) => {
+      let settled = false
+      let ready = false
+      let authSent = false
+      let removeCancel = (): void => {}
+      const timer = setTimeout(() => finish(null), DIAL_SEND_TIMEOUT_MS)
+      timer.unref()
+      const finish = (value: Dialed | null): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        removeCancel()
+        if (value === null) {
+          try { ws.abandon() } catch {}
+        }
+        resolve(value)
+      }
+      removeCancel = cancellation.onCancel(() => finish(null))
+      ws.on('error', () => {})
+      ws.once('close', (code) => {
+        if (!ready) finish(null)
         if (this.#senders.get(ep.relayId) === ws) {
           this.#senders.delete(ep.relayId)
           const lastSend = this.#lastSendAt.get(ep.relayId) ?? 0
@@ -720,31 +1041,31 @@ export class PeerEdgeRelay {
         }
       })
       ws.on('message', (data, binary) => {
-        if (epoch !== this.#epoch) { ws.close(); return }
-        if (binary) {
-          if (role === 'receive') {
-            if (isHostedFrameBuffer(data)) this.opts.onHostedFrame?.(data)
-            else this.opts.receive(data)
-          }
+        if (epoch !== this.#epoch) {
+          finish(null)
           return
         }
+        if (binary) return
         try {
           const msg = JSON.parse(data.toString('utf8')) as Record<string, unknown>
-          if (!ready && msg['type'] === 'challenge' && typeof msg['challengeHex'] === 'string' && /^[a-f0-9]{64}$/.test(msg['challengeHex'])) {
-            const { publicKeyHex, privateKeyHex } = this.opts.identity
-            ws.send(JSON.stringify({ type: 'auth', ticket, proof: signRelayEdgeProof(publicKeyHex, privateKeyHex, msg['challengeHex'], ticket) }))
-          } else if (!ready && msg['type'] === 'ready' && msg['purpose'] === role && typeof msg['generation'] === 'number') {
+          if (!authSent && msg['type'] === 'challenge' && typeof msg['challengeHex'] === 'string' && /^[a-f0-9]{64}$/.test(msg['challengeHex'])) {
+            if (epoch !== this.#epoch || cancellation.cancelled) {
+              finish(null)
+              return
+            }
+            try {
+              const { publicKeyHex, privateKeyHex } = this.opts.identity
+              ws.send(JSON.stringify({ type: 'auth', ticket, proof: signRelayEdgeProof(publicKeyHex, privateKeyHex, msg['challengeHex'], ticket) }))
+              authSent = true
+            } catch {
+              finish(null)
+            }
+          } else if (!ready && authSent && msg['type'] === 'ready' && msg['purpose'] === 'send' && typeof msg['generation'] === 'number') {
             ready = true
             const rawMax = msg['maxFrameBytes']
             const maxFrameBytes = typeof rawMax === 'number' && Number.isInteger(rawMax) && rawMax >= 1200 ? rawMax : 1200
             this.#edgeMaxFrameBytes.set(ep.relayId, maxFrameBytes)
             finish({ ws, generation: msg['generation'], stun: msg['stun'], maxFrameBytes })
-          } else if (ready && msg['type'] === 'drain' && ws === this.#receiver?.ws) {
-            this.#catalog.delete(ep.relayId)
-            this.#recoveryUntil = Date.now() + RECOVERY_WINDOW_MS
-            this.#scheduleProbe()
-            this.refresh()
-            this.#measure()
           } else if (ready && msg['type'] === 'relay-miss' && typeof msg['nodeId'] === 'string') {
             const route = this.#routes.get(msg['nodeId'])
             if (route?.relayId === ep.relayId) this.#miss(route)
@@ -773,8 +1094,11 @@ export class PeerEdgeRelay {
     const endpoint = this.#catalog.get(relayId)
     if (endpoint === undefined) return Promise.resolve(null)
     const epoch = this.#epoch
-    const pending = this.#dial(endpoint, 'send').then((opened) => {
+    const cancellation = new DialCancellation()
+    this.#dialScopes.add(cancellation)
+    const pending = this.#dialSend(endpoint, epoch, cancellation).then((opened) => {
       if (opened === null) {
+        if (this.#epoch !== epoch) return null
         const failures = (this.#senderBackoff.get(relayId)?.failures ?? 0) + 1
         const delay = Math.min(SENDER_FAIL_MAX_MS, SENDER_FAIL_BASE_MS * 2 ** (failures - 1))
         this.#senderBackoff.set(relayId, { failures, retryAt: Date.now() + delay })
@@ -787,34 +1111,45 @@ export class PeerEdgeRelay {
       this.opts.onSenderFrameLimit?.(this.maxFrameBytes)
       for (const r of this.#routes.values()) if (r.relayId === relayId) this.opts.routeChanged(r.nodeId)
       return opened.ws
-    }).finally(() => { if (this.#dialing.get(relayId) === pending) this.#dialing.delete(relayId) })
+    }).finally(() => {
+      this.#dialScopes.delete(cancellation)
+      cancellation.cancel()
+      if (this.#dialing.get(relayId) === pending) this.#dialing.delete(relayId)
+    })
     this.#dialing.set(relayId, pending)
     return pending
   }
 
-  #dialCandidates(candidates: Endpoint[], epoch: number): Promise<{ selected: Endpoint; dialed: Dialed } | null> {
-    if (candidates.length === 0) return Promise.resolve(null)
-    if (candidates.length === 1) {
-      const only = candidates[0]!
-      return this.#dial(only, 'receive').then((dialed) => (dialed === null ? null : { selected: only, dialed }))
-    }
-    const delay = this.#happyEyeballsDelayMs
+  #raceChallenge(
+    candidates: Endpoint[],
+    epoch: number,
+    cancellation: DialCancellation,
+  ): Promise<{ ep: Endpoint; attempt: ReceiveAttempt; opened: OpenedChallenge } | null> {
     return new Promise((resolve) => {
       let settled = false
-      let active = 0
       let nextIndex = 0
+      let active = 0
       let timer: ReturnType<typeof setTimeout> | null = null
+      const attempts = new Map<ReceiveAttempt, Endpoint>()
+      let removeCancel = (): void => {}
       const clearTimer = (): void => {
         if (timer !== null) {
           clearTimeout(timer)
           timer = null
         }
       }
-      const finish = (value: { selected: Endpoint; dialed: Dialed } | null): void => {
+      const finish = (value: { ep: Endpoint; attempt: ReceiveAttempt; opened: OpenedChallenge } | null): void => {
         if (settled) return
         settled = true
         clearTimer()
+        removeCancel()
         resolve(value)
+      }
+      const abandonOthers = (winner: ReceiveAttempt | null): void => {
+        for (const attempt of [...attempts.keys()]) {
+          if (attempt !== winner) attempt.abandon()
+        }
+        attempts.clear()
       }
       const armStagger = (): void => {
         clearTimer()
@@ -823,23 +1158,39 @@ export class PeerEdgeRelay {
           timer = null
           if (settled) return
           if (active > 0 && nextIndex < candidates.length) launch()
-        }, delay)
+        }, this.#happyEyeballsDelayMs)
         timer.unref()
       }
       const launch = (): void => {
-        if (settled || nextIndex >= candidates.length) return
-        const candidate = candidates[nextIndex++]!
+        if (settled || nextIndex >= candidates.length || epoch !== this.#epoch || cancellation.cancelled) return
+        const ep = candidates[nextIndex++]!
+        const attempt = this.#openReceiveAttempt(ep, epoch, cancellation)
+        if (attempt === null) {
+          if (nextIndex < candidates.length) launch()
+          else finish(null)
+          return
+        }
+        attempts.set(attempt, ep)
         active += 1
-        void this.#dial(candidate, 'receive').then((dialed) => {
+        void attempt.challenge.then((opened) => {
           active -= 1
           if (settled) {
-            if (dialed !== null) dialed.ws.close()
+            attempt.abandon()
             return
           }
-          if (dialed !== null) {
-            finish({ selected: candidate, dialed })
+          if (epoch !== this.#epoch || cancellation.cancelled) {
+            attempt.abandon()
+            abandonOthers(null)
+            finish(null)
             return
           }
+          if (opened !== null) {
+            attempts.delete(attempt)
+            abandonOthers(attempt)
+            finish({ ep, attempt, opened })
+            return
+          }
+          attempts.delete(attempt)
           if (active === 0) {
             if (nextIndex < candidates.length) {
               launch()
@@ -851,10 +1202,42 @@ export class PeerEdgeRelay {
             armStagger()
           }
         })
+        armStagger()
       }
+      removeCancel = cancellation.onCancel(() => {
+        abandonOthers(null)
+        finish(null)
+      })
       launch()
-      armStagger()
     })
+  }
+
+  async #dialCandidates(candidates: Endpoint[], epoch: number): Promise<{ selected: Endpoint; dialed: Dialed } | null> {
+    if (candidates.length === 0) return null
+    const cancellation = new DialCancellation()
+    this.#dialScopes.add(cancellation)
+    try {
+      let remaining = [...candidates]
+      while (remaining.length > 0) {
+        if (epoch !== this.#epoch || cancellation.cancelled) return null
+        const winner = await this.#raceChallenge(remaining, epoch, cancellation)
+        if (winner === null) return null
+        remaining = remaining.filter((ep) => ep.relayId !== winner.ep.relayId)
+        if (epoch !== this.#epoch || cancellation.cancelled) return null
+        const dialed = await this.#commitReceiveAttempt(winner.attempt, winner.opened, epoch, cancellation)
+        if (dialed !== null) {
+          if (epoch !== this.#epoch) {
+            try { dialed.ws.close() } catch {}
+            return null
+          }
+          return { selected: winner.ep, dialed }
+        }
+      }
+      return null
+    } finally {
+      this.#dialScopes.delete(cancellation)
+      cancellation.cancel()
+    }
   }
 
   #measure(): void {
@@ -865,12 +1248,46 @@ export class PeerEdgeRelay {
       return
     }
     const epoch = this.#epoch
-    const probeFn = this.opts.probeImpl ?? probeEdgeSample
+    const roundDeadlineAt = Date.now() + this.#probeRoundDeadlineMs
+    const abort = new AbortController()
+    this.#probeAbort = abort
+    const probeFn = this.opts.probeImpl ?? ((origin: string, context?: ProbeContext) =>
+      probeEdgeSample(origin, {
+        ...(context?.relayId === undefined ? {} : { expectedRelayId: context.relayId }),
+        ...(context?.signal === undefined ? {} : { signal: context.signal }),
+        ...(context?.deadlineAt === undefined ? {} : { deadlineAt: context.deadlineAt }),
+      }))
     const pending = (async () => {
       const endpoints = [...this.#catalog.values()]
+      const probeOne = (ep: Endpoint): Promise<EdgeProbeInput | null> => {
+        if (abort.signal.aborted || Date.now() >= roundDeadlineAt) return Promise.resolve(null)
+        return new Promise((resolve) => {
+          let settled = false
+          let timer: ReturnType<typeof setTimeout> | null = null
+          let onAbort = (): void => {}
+          const finish = (value: EdgeProbeInput | null): void => {
+            if (settled) return
+            settled = true
+            if (timer !== null) clearTimeout(timer)
+            abort.signal.removeEventListener('abort', onAbort)
+            resolve(value)
+          }
+          onAbort = () => finish(null)
+          timer = setTimeout(() => finish(null), Math.max(0, roundDeadlineAt - Date.now()))
+          timer.unref()
+          abort.signal.addEventListener('abort', onAbort, { once: true })
+          try {
+            Promise.resolve(probeFn(ep.origin, { relayId: ep.relayId, signal: abort.signal, deadlineAt: roundDeadlineAt }))
+              .then((value) => finish(value), () => finish(null))
+          } catch {
+            finish(null)
+          }
+        })
+      }
       const samples = await Promise.all(endpoints.map(async (ep) => {
-        const raw = await probeFn(ep.origin).catch(() => null)
+        const raw = await probeOne(ep)
         const sample = normalizeProbe(raw)
+        if (sample !== null && sample.relayId !== null && sample.relayId !== ep.relayId) return null
         return sample === null ? null : { ...ep, sample }
       }))
       if (this.#epoch !== epoch) return
@@ -976,6 +1393,14 @@ export class PeerEdgeRelay {
           candidates = pool
         }
       }
+      const liveHealthy = old !== null && old.ws.state === 'open' && !this.#isEjected(old.relayId, now) ? old.relayId : null
+      if (liveHealthy !== null) {
+        candidates = candidates.filter((candidate) => candidate.relayId !== liveHealthy)
+        if (candidates.length === 0) {
+          this.#candidate = null
+          return
+        }
+      }
       const outcome = await this.#dialCandidates(candidates, epoch)
       if (outcome === null) {
         this.#candidate = null
@@ -984,6 +1409,7 @@ export class PeerEdgeRelay {
       const { selected, dialed: next } = outcome
       if (this.#epoch !== epoch || next.ws.state !== 'open') { next.ws.close(); return }
       this.#receiver = { ...next, relayId: selected.relayId, origin: selected.origin, openedAt: Date.now() }
+      this.#resetLossWindow(selected.relayId)
       this.#offlineProbeStep = 0
       this.#currentMissStreak = 0
       this.opts.receiveRouteChanged({
@@ -999,6 +1425,8 @@ export class PeerEdgeRelay {
         this.#retiring.set(old.ws, timer)
       }
     })().finally(() => {
+      if (this.#probeAbort === abort) this.#probeAbort = null
+      abort.abort()
       if (this.#probe !== pending) return
       this.#probe = null
       if (this.#rescanAfterProbe) {
@@ -1013,7 +1441,12 @@ export class PeerEdgeRelay {
 
   reset(): void {
     this.#epoch++
+    this.#probeAbort?.abort()
+    this.#probeAbort = null
+    for (const scope of [...this.#dialScopes]) scope.cancel()
+    this.#dialScopes.clear()
     for (const waiter of this.#tickets.values()) waiter(null)
+    this.#tickets.clear()
     for (const socket of this.#senders.values()) socket.close()
     for (const [socket, timer] of this.#retiring) { clearTimeout(timer); socket.close() }
     this.#receiver?.ws.close()

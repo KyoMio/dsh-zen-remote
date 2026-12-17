@@ -1860,7 +1860,6 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
                       ...(typeof body.offerType === 'string' ? { offerType: body.offerType } : {}),
                       ...(Array.isArray(body.candidates) ? { candidates: body.candidates as HostedDirectSignalRequest['candidates'] } : {}),
                       ...(Array.isArray(body.stunServers) ? { stunServers: body.stunServers as string[] } : {}),
-                      ...(Array.isArray(body.iceServers) ? { iceServers: body.iceServers as HostedDirectSignalRequest['iceServers'] } : {}),
                       ...(typeof body.sessionId === 'string' ? { sessionId: body.sessionId } : {}),
                       ...(typeof body.authCookie === 'string' && body.authCookie !== '' ? { authCookie: body.authCookie } : {}),
                     }

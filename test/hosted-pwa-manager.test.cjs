@@ -373,6 +373,11 @@ test('HostedPwaManager validates multi-edge iceServers, forwards them in reload-
   assert.equal(parseIceUrl('ws://evil.example.test'), null)
   assert.equal(parseIceUrl('turn:relay.example.test:3478?transport=sctp'), null)
   assert.equal(parseIceUrl('turn:relay.example.test:0'), null)
+  assert.equal(parseIceUrl('stun:[:::]:3478'), null)
+  assert.equal(parseIceUrl('stun:host..com:3478'), null)
+  assert.equal(parseIceUrl('stun:host:03478'), null)
+  assert.equal(parseIceUrl('stun:host:65536'), null)
+  assert.equal(parseIceUrl(`stun:${'a'.repeat(64)}.example.test:3478`), null)
   assert.equal(parseIceUrl('turn:relay.example.test:3478')?.port, 3478)
   assert.equal(parseIceUrl('turns:relay.example.test')?.port, 5349)
   assert.deepEqual(parseIceUrl('turns:[2001:db8::1]:5349?transport=tcp'), {
@@ -383,8 +388,12 @@ test('HostedPwaManager validates multi-edge iceServers, forwards them in reload-
       { urls: 'stuns:relay.example.test' },
       { urls: 'turn:relay.example.test:3478' },
       { urls: 'http://relay.example.test:3478', username: 'u', credential: 'p' },
+      { urls: 'stun:stun.example.test:3478', username: 'leak', credential: 'leak' },
+      { urls: 'stun:[:::]:3478' },
+      { urls: 'stun:host..com:3478' },
+      { urls: Array.from({ length: 9 }, (_, i) => `stun:s${i}.example.test:3478`) },
     ]),
-    [{ urls: 'stuns:relay.example.test' }],
+    [{ urls: 'stuns:relay.example.test' }, { urls: 'stun:stun.example.test:3478' }],
   )
 
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-ice-'))
@@ -411,7 +420,9 @@ test('HostedPwaManager validates multi-edge iceServers, forwards them in reload-
               { urls: ['stun:edge.example.test:19393', 'turn:relay.example.test:3478?transport=udp'], username: 'u2', credential: 'p2' },
               { urls: 'http://evil.example.test:3478', username: 'bad', credential: 'bad' },
               { urls: 'turn:relay.example.test:3478', username: 'missing-credential' },
-              { urls: 'stun:stun.example.test:3478', username: '', credential: '' },
+              { urls: 'stun:stun.example.test:3478', username: 'leak', credential: 'leak' },
+              { urls: 'stun:[:::]:3478' },
+              { urls: 'stun:host..com:3478' },
             ],
           } : {}),
         },

@@ -1945,34 +1945,57 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname are defined onl
 
 // ---------------------------------------------------------------------------
 // ⑮ KMN-39/41 seams: hot VAPID subject IPC keeps the local/via walls, hosted
-//    iceServers flow through reload-cert into pwaBoot, the direct signal
-//    forwards iceServers, and the peer engine uses the public telemetry API.
+//    ICE config never enters pwaBoot and is served only by /pwa/direct/ice,
+//    the direct bridge ignores client ICE, and the peer engine uses the
+//    public line-scoped telemetry API.
 // ---------------------------------------------------------------------------
-test('⑮ KMN-39/41 VAPID hot IPC, hosted iceServers plumbing, and public mux telemetry wiring', () => {
+test('⑮ KMN-39/41 VAPID hot IPC, hosted ICE isolation, and public mux telemetry wiring', () => {
   const gatewaySrc = read('lib', 'lan-gate-server.cjs')
   for (const needle of [
     'function vapidSubjectStatus()',
     "if (pathname === '/lan-gate/vapid-subject')",
     "p === '/lan-gate/vapid-subject'",
     "req.headers['x-zen-remote-via'] !== undefined",
-    'hostedObj.iceServers = HOSTED_ICE_SERVERS',
+    'hostedObj.hasIceServers = true',
     'HOSTED_ICE_SERVERS = sanitizeHostedIceServers(body.iceServers)',
     'HOSTED_ICE_SERVERS = []',
     'window.__DSH_PWA__.vapidSubjectStatus=',
+    'function directIceHandler',
+    "'Cache-Control': 'no-store, private'",
+    "if (pathname === '/pwa/direct/ice')",
+    "if (key !== 'iceServers') sanitized[key] = body[key]",
+    'function validHostedIceHost',
+    'if (hasTurn && username !== undefined) entry.username = username',
   ]) {
     assert.ok(gatewaySrc.includes(needle), `lib/lan-gate-server.cjs missing ${needle}`)
   }
+  assert.ok(!gatewaySrc.includes('hostedObj.iceServers = HOSTED_ICE_SERVERS'), 'pwaBoot must never embed TURN credentials')
   const indexSrc = read('src', 'index.ts')
   for (const needle of [
     'getIceServers: () => activeHostedManager()?.assignment?.iceServers ?? []',
-    'Array.isArray(body.iceServers) ? { iceServers: body.iceServers',
     'getVapidSubjectStatus: () => classifyVapidSubject({',
     'source: \'oauth-auto\'',
   ]) {
     assert.ok(indexSrc.includes(needle), `src/index.ts missing ${needle}`)
   }
+  assert.ok(!indexSrc.includes('body.iceServers'), 'index must not forward client iceServers into the direct signal')
+  const bridgeSrc = read('src', 'hosted-pwa', 'direct-bridge.ts')
+  assert.ok(bridgeSrc.includes('export function resolveHostedIceServers('), 'bridge must expose desktop-authoritative ICE resolution')
+  assert.ok(!bridgeSrc.includes('input.iceServers'), 'bridge must ignore client iceServers')
+  assert.ok(bridgeSrc.includes('sanitizeLegacyClientStunServers'), 'legacy client STUN fallback must be STUN-only validated')
+  const clientSrc = read('pwa', 'direct-client.js')
+  for (const needle of [
+    "NativeFetch('/pwa/direct/ice'",
+    "fallbackToRoadB('pc-init-error', true)",
+    'function sanitizeIceServers',
+    'function parseIceUrl',
+  ]) {
+    assert.ok(clientSrc.includes(needle), `pwa/direct-client.js missing ${needle}`)
+  }
+  assert.ok(!clientSrc.includes('pwa.hosted.iceServers'), 'direct-client must not read TURN credentials from boot HTML')
+  assert.ok(!clientSrc.includes('signalBody.iceServers'), 'direct-client must not send iceServers in the signal body')
   const engineSrc = read('src', 'peer', 'engine.ts')
-  assert.ok(engineSrc.includes('mux.collectRelayArqTelemetry()'), 'engine must call the public telemetry method')
+  assert.ok(engineSrc.includes('mux.collectRelayArqTelemetry(relayLineKey(relayId, generation))'), 'engine must call the public line-scoped telemetry method')
   assert.ok(!/mux as unknown as[^\n]*sessions/.test(engineSrc), 'engine must not peek at PeerMux private sessions')
   const injectSrc = read('pwa', 'inject.js')
   assert.ok(injectSrc.includes("vapidSubjectStatus === 'missing'"), 'inject.js must read the injected vapidSubjectStatus')

@@ -43,7 +43,7 @@ export type PeerPath = 'none' | 'udp' | 'ws';
 export interface PeerMuxOptions {
     networkId: string;
     identity: PeerIdentityKeyPair;
-    sendGatewayBinary: ((bytes: Uint8Array) => void) | null;
+    sendGatewayBinary: ((bytes: Uint8Array) => string | null | void) | null;
     relayHandler: () => ((req: IncomingMessage, res: ServerResponse) => Promise<void>) | undefined;
     relaySecret: () => string;
     clock?: MuxClock;
@@ -105,7 +105,7 @@ export declare class PeerMux {
      * the gateway WS relay path. Returns null until a relay session has sampled
      * traffic, so callers never report an empty sample as healthy.
      */
-    collectRelayArqTelemetry(): ArqTelemetry | null;
+    collectRelayArqTelemetry(line?: string): ArqTelemetry | null;
     close(): void;
     /**
      * 打洞窗口过期（或直连路径事后失效）：把 WS 中转路径备好——还没有中转
