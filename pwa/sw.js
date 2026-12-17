@@ -5,11 +5,15 @@ const RUNTIME_CACHE = 'dsh-mobile-pwa-runtime-v4'
 const META_CACHE = 'dsh-mobile-pwa-meta-v1'
 const PLUGIN_CACHE = 'dsh-mobile-pwa-plugins-v1'
 // v3 pages can start a second session list from inline code before validation.
-const NAV_CACHE = 'dsh-mobile-pwa-nav-v4'
+const NAV_CACHE = 'dsh-mobile-pwa-nav-v5'
 const META_KEY = '/__dsh_pwa_meta.json'
 const APP_SHELL_KEY = '/__dsh_app_shell__'
 const OFFLINE_PATH = '/pwa/offline.html'
 const OFFLINE_TEMPLATE = ''
+let pairingEpoch = 0
+function staleAuthResponse() {
+  return new Response('', { status: 401, headers: { 'Cache-Control': 'no-store' } })
+}
 
 const SHELL_PATHS = new Set([
   '/pwa/manifest.json',
@@ -63,11 +67,17 @@ function retryModeOf(req) {
 function shouldReloadImmutableRequest(req, url) {
   const mode = retryModeOf(req)
   if (mode === '') return false
-  const bootstrap = url.pathname === '/plugins/' && url.search.indexOf('??@deepseek-ai/dsh-client-modules/client.js&') === 0
+  const isPluginCombo = url.pathname === '/plugins/' && url.search.indexOf('??') === 0
   const indexEntry = /^\/assets\/index-[\w-]+\.js$/.test(url.pathname)
-  if (bootstrap) return mode === '1' || mode === '2'
+  if (isPluginCombo) return mode === '1'
   if (indexEntry) return mode === '2'
   return false
+}
+function reloadRequest(req) {
+  if (typeof Request !== 'function') return req
+  try { return new Request(req, { cache: 'reload' }) } catch (e) {}
+  const url = typeof req === 'string' ? req : (req && req.url ? req.url : '')
+  try { return new Request(url, { cache: 'reload' }) } catch (e) { return req }
 }
 // cacheFirst only stores what the URL claims to be. A 200 HTML/SPA-fallback or
 // error page served at an asset URL (deploy race, login wall, revoked device)
@@ -100,6 +110,39 @@ function normalizeManifestRoute(raw) {
     return parsed.pathname + parsed.search
   } catch (e) { return '' }
 }
+function isSafePluginId(id) {
+  if (typeof id !== 'string' || id.length < 1 || id.length > 200) return false
+  if (!/^[A-Za-z0-9@][A-Za-z0-9@._\/-]*$/.test(id)) return false
+  return id.indexOf('..') === -1 && id.indexOf('//') === -1 && id.charAt(id.length - 1) !== '/'
+}
+function isHexRev(rev) {
+  return typeof rev === 'string' && /^[0-9a-f]{8,}$/i.test(rev)
+}
+function bootSignatureOf(graph) {
+  try {
+    if (!graph || typeof graph !== 'object' || !Array.isArray(graph.entries) || !Array.isArray(graph.batches)) return ''
+    const entries = graph.entries.map((row) => [
+      String(row && row.id || ''),
+      String(row && row.rev || ''),
+      String(row && row.url || '')
+    ])
+    const batches = graph.batches.map((row) => [
+      String(row && row.phase || ''),
+      String(row && row.url || ''),
+      String(row && row.rev || ''),
+      Array.isArray(row && row.entries) ? row.entries.map((id) => String(id)) : []
+    ])
+    const release = graph.release && typeof graph.release === 'object'
+      ? [String(graph.release.version || ''), String(graph.release.commit || '')]
+      : null
+    return JSON.stringify({
+      rev: typeof graph.rev === 'string' ? graph.rev : '',
+      release: release,
+      entries: entries,
+      batches: batches
+    })
+  } catch (e) { return '' }
+}
 function extractBootManifest(html) {
   try {
     const text = String(html || '')
@@ -115,30 +158,34 @@ function extractBootManifest(html) {
     const entries = new Map()
     for (const row of graph.entries) {
       if (!row || typeof row.id !== 'string' || typeof row.rev !== 'string') continue
+      if (!isSafePluginId(row.id) || !isHexRev(row.rev)) continue
       entries.set(row.id, { id: row.id, rev: row.rev, url: typeof row.url === 'string' ? row.url : '' })
     }
     if (entries.size === 0) return null
     const batches = new Map()
     for (const batch of graph.batches) {
-      if (!batch || typeof batch.url !== 'string' || !Array.isArray(batch.entries)) continue
-      const key = normalizeManifestRoute(batch.url)
-      if (!key || key.indexOf('/plugins/') !== 0) continue
+      if (!batch || typeof batch.url !== 'string' || typeof batch.rev !== 'string' || !Array.isArray(batch.entries)) continue
+      if (!isHexRev(batch.rev)) continue
       const ids = []
       let valid = true
       for (const id of batch.entries) {
         if (typeof id !== 'string' || !entries.has(id)) { valid = false; break }
-        ids.push(id)
+        if (ids.indexOf(id) === -1) ids.push(id)
       }
       if (!valid || ids.length === 0) continue
+      const key = normalizeManifestRoute('/plugins/??' + ids.map((id) => id + '/client.js').join(',') + '&rev=' + batch.rev)
+      if (!key || key.indexOf('/plugins/') !== 0) continue
+      if (key !== normalizeManifestRoute(batch.url)) continue
       batches.set(key, ids)
     }
     const singles = new Map()
     entries.forEach((entry) => {
-      const rawUrl = entry.url || ('plugins/??' + entry.id + '/client.js&rev=' + entry.rev)
-      const key = normalizeManifestRoute(rawUrl)
-      if (key) singles.set(key, [entry.id])
+      const key = normalizeManifestRoute('/plugins/??' + entry.id + '/client.js&rev=' + entry.rev)
+      if (!key) return
+      if (entry.url && normalizeManifestRoute(entry.url) !== key) return
+      singles.set(key, [entry.id])
     })
-    return { rev: typeof graph.rev === 'string' ? graph.rev : '', entries, batches, singles }
+    return { rev: typeof graph.rev === 'string' ? graph.rev : '', entries, batches, singles, signature: bootSignatureOf(graph) }
   } catch (e) { return null }
 }
 let activeBoot = null
@@ -147,13 +194,17 @@ function rememberActiveBoot(html) {
   if (boot) activeBoot = boot
   return boot
 }
-async function getActiveBoot() {
+async function getActiveBoot(epoch) {
   if (activeBoot) return activeBoot
   try {
     const cache = await caches.open(NAV_CACHE)
+    if (epoch !== undefined && epoch !== pairingEpoch) return null
     const cached = await cache.match(APP_SHELL_KEY)
+    if (epoch !== undefined && epoch !== pairingEpoch) return null
     if (cached && typeof cached.text === 'function') {
-      const boot = extractBootManifest(await cached.text())
+      const text = await cached.text()
+      if (epoch !== undefined && epoch !== pairingEpoch) return null
+      const boot = extractBootManifest(text)
       if (boot) { activeBoot = boot; return boot }
     }
   } catch (e) {}
@@ -165,12 +216,16 @@ function resolveBootEntriesForCombo(boot, url) {
   const ids = boot.batches.get(key) || boot.singles.get(key) || null
   if (!ids) return null
   const entries = []
+  const seen = new Set()
   for (const id of ids) {
     const row = boot.entries.get(id)
     if (!row) return null
+    const k = row.id + '\u0000' + row.rev
+    if (seen.has(k)) continue
+    seen.add(k)
     entries.push({ id: row.id, rev: row.rev })
   }
-  return entries
+  return entries.length ? entries : null
 }
 function pluginCacheUrl(id, rev) {
   return self.location.origin + '/plugins/??' + id + '/client.js&rev=' + rev
@@ -187,7 +242,7 @@ function parsePartMeta(header) {
     const out = []
     for (const item of meta) {
       if (!item || typeof item.id !== 'string' || typeof item.rev !== 'string') return null
-      if (item.id === '' || item.rev === '') return null
+      if (!isSafePluginId(item.id) || !isHexRev(item.rev)) return null
       out.push({ id: item.id, rev: item.rev })
     }
     return out
@@ -226,8 +281,12 @@ function splitPartsBuffer(buffer, lengths) {
 async function storePluginParts(meta, parts, epoch) {
   if (epoch !== pairingEpoch) return
   if (!meta || !parts || meta.length !== parts.length) return
+  for (let i = 0; i < meta.length; i += 1) {
+    if (!isSafePluginId(meta[i].id) || !isHexRev(meta[i].rev)) return
+  }
   let cache
   try { cache = await caches.open(PLUGIN_CACHE) } catch (e) { return }
+  if (epoch !== pairingEpoch) return
   for (let i = 0; i < meta.length; i += 1) {
     if (epoch !== pairingEpoch) return
     try {
@@ -235,17 +294,32 @@ async function storePluginParts(meta, parts, epoch) {
         headers: { 'Content-Type': 'text/javascript; charset=utf-8' }
       }))
     } catch (e) {}
+    if (epoch !== pairingEpoch) return
   }
 }
-async function splitComboResponseIntoParts(res, epoch) {
+function partsMetaMatches(meta, expectedEntries) {
+  if (!expectedEntries) return true
+  if (!meta || meta.length !== expectedEntries.length) return false
+  for (let i = 0; i < expectedEntries.length; i += 1) {
+    if (!meta[i] || meta[i].id !== expectedEntries[i].id || meta[i].rev !== expectedEntries[i].rev) return false
+  }
+  return true
+}
+async function splitComboResponseIntoParts(res, epoch, expectedEntries) {
+  if (epoch !== pairingEpoch) return null
+  if (!isJsPayload(res)) return null
   const meta = parsePartMeta(responseHeader(res, 'x-dsh-part-meta'))
   const lengths = parsePartLengths(responseHeader(res, 'x-dsh-part-lengths'))
   if (!meta || !lengths || meta.length !== lengths.length) return null
+  if (!partsMetaMatches(meta, expectedEntries)) return null
   if (typeof res.arrayBuffer !== 'function') return null
   const buf = await res.arrayBuffer()
+  if (epoch !== pairingEpoch) return null
   const parts = splitPartsBuffer(buf, lengths)
   if (!parts) return null
+  if (epoch !== pairingEpoch) return null
   await storePluginParts(meta, parts, epoch)
+  if (epoch !== pairingEpoch) return null
   return { meta, parts }
 }
 function responseHeader(res, name) {
@@ -273,16 +347,20 @@ function assembleComboResponse(parts) {
     headers: { 'Content-Type': 'text/javascript; charset=utf-8' }
   })
 }
-async function readPluginParts(cache, entries) {
+async function readPluginParts(cache, entries, epoch) {
   const parts = new Array(entries.length)
   const misses = []
   for (let i = 0; i < entries.length; i += 1) {
+    if (epoch !== pairingEpoch) return { stale: true }
     const entry = entries[i]
     let hit = null
     try { hit = await cache.match(pluginCacheUrl(entry.id, entry.rev)) } catch (e) {}
+    if (epoch !== pairingEpoch) return { stale: true }
     if (hit && hit.ok && isJsPayload(hit) && typeof hit.arrayBuffer === 'function') {
       try {
-        parts[i] = new Uint8Array(await hit.arrayBuffer())
+        const buf = await hit.arrayBuffer()
+        if (epoch !== pairingEpoch) return { stale: true }
+        parts[i] = new Uint8Array(buf)
         continue
       } catch (e) {}
     }
@@ -293,22 +371,43 @@ async function readPluginParts(cache, entries) {
 async function fetchMissingDirect(misses, event, epoch) {
   const fetched = new Map()
   for (const miss of misses) {
+    if (epoch !== pairingEpoch) return { stale: true }
     try {
       const url = pluginCacheUrl(miss.entry.id, miss.entry.rev)
       const request = typeof Request === 'function' ? new Request(url, { credentials: 'same-origin' }) : url
       const res = await fetch(request)
+      if (epoch !== pairingEpoch) return { stale: true }
+      if (res && (res.status === 401 || res.status === 403)) {
+        await notifyAuthLost()
+        return { stale: true }
+      }
       if (!res || !res.ok || !isJsPayload(res) || typeof res.arrayBuffer !== 'function') continue
-      const part = new Uint8Array(await res.arrayBuffer())
+      const buf = await res.arrayBuffer()
+      if (epoch !== pairingEpoch) return { stale: true }
+      const part = new Uint8Array(buf)
+      const metaHeader = responseHeader(res, 'x-dsh-part-meta')
+      const lengthsHeader = responseHeader(res, 'x-dsh-part-lengths')
+      if (metaHeader || lengthsHeader) {
+        const meta = parsePartMeta(metaHeader)
+        const lengths = parsePartLengths(lengthsHeader)
+        if (!meta || !lengths || meta.length !== 1 || lengths.length !== 1 ||
+            !partsMetaMatches(meta, [miss.entry]) || lengths[0] !== part.length) {
+          return { mismatch: true }
+        }
+      }
       fetched.set(miss.entry.id + '\u0000' + miss.entry.rev, part)
       if (event && typeof event.waitUntil === 'function') {
         event.waitUntil(storePluginParts([miss.entry], [part], epoch))
       }
-    } catch (e) {}
+    } catch (e) {
+      if (epoch !== pairingEpoch) return { stale: true }
+    }
   }
-  return fetched.size === misses.length ? fetched : null
+  return fetched.size === misses.length ? { map: fetched } : null
 }
 async function fetchMissingDelta(misses, event, epoch) {
   try {
+    if (epoch !== pairingEpoch) return { stale: true }
     const url = self.location.origin + '/lan-gate/plugin-delta'
     const body = JSON.stringify(misses.map((miss) => ({ id: miss.entry.id, rev: miss.entry.rev })))
     const init = {
@@ -319,12 +418,20 @@ async function fetchMissingDelta(misses, event, epoch) {
     }
     const request = typeof Request === 'function' ? new Request(url, init) : { url, method: 'POST', headers: init.headers, body }
     const res = await fetch(request)
-    if (!res || !res.ok || typeof res.arrayBuffer !== 'function') return null
+    if (epoch !== pairingEpoch) return { stale: true }
+    if (res && (res.status === 401 || res.status === 403)) {
+      await notifyAuthLost()
+      return { stale: true }
+    }
+    if (!res || !res.ok || !isJsPayload(res) || typeof res.arrayBuffer !== 'function') return null
     const meta = parsePartMeta(responseHeader(res, 'x-dsh-part-meta'))
     const lengths = parsePartLengths(responseHeader(res, 'x-dsh-part-lengths'))
-    if (!meta || !lengths || meta.length !== lengths.length || meta.length !== misses.length) return null
-    const parts = splitPartsBuffer(await res.arrayBuffer(), lengths)
-    if (!parts) return null
+    if (!meta || !lengths || meta.length !== lengths.length || meta.length !== misses.length) return { mismatch: true }
+    if (!partsMetaMatches(meta, misses.map((miss) => miss.entry))) return { mismatch: true }
+    const buf = await res.arrayBuffer()
+    if (epoch !== pairingEpoch) return { stale: true }
+    const parts = splitPartsBuffer(buf, lengths)
+    if (!parts) return { mismatch: true }
     const map = new Map()
     for (let i = 0; i < meta.length; i += 1) {
       map.set(meta[i].id + '\u0000' + meta[i].rev, parts[i])
@@ -335,10 +442,26 @@ async function fetchMissingDelta(misses, event, epoch) {
     if (event && typeof event.waitUntil === 'function') {
       event.waitUntil(storePluginParts(meta, parts, epoch))
     }
-    return map
-  } catch (e) { return null }
+    return { map }
+  } catch (e) { return epoch !== pairingEpoch ? { stale: true } : null }
 }
-async function fetchComboWithParts(req, url, event, epoch, retry) {
+async function triggerShellRecheck(event, epoch) {
+  if (epoch !== pairingEpoch) return
+  try {
+    const current = await revalidateAppShell(null, null)
+    if (epoch !== pairingEpoch || !current) return
+    if (current.unchanged) return
+    await cacheAppShell(current, true, epoch)
+    const payload = { type: 'dsh-pwa-entry-changed' }
+    if (event && event.source && typeof event.source.postMessage === 'function') event.source.postMessage(payload)
+    else await broadcastToClients(payload)
+  } catch (e) {}
+}
+function mismatchResponse() {
+  return new Response('', { status: 409, headers: { 'Content-Type': 'text/plain; charset=utf-8' } })
+}
+async function fetchComboWithParts(req, url, event, epoch, retry, expectedEntries) {
+  if (epoch !== pairingEpoch) return staleAuthResponse()
   const init = {
     method: 'GET',
     credentials: 'same-origin',
@@ -347,45 +470,154 @@ async function fetchComboWithParts(req, url, event, epoch, retry) {
   if (retry) init.cache = 'reload'
   const request = typeof Request === 'function' ? new Request(url.href, init) : url.href
   let res
-  try { res = await fetch(request) } catch (e) { throw e }
-  if (res && res.ok && !isEndlessResponse(res) && immutablePayloadOk(url, res)) {
+  try { res = await fetch(request) } catch (e) {
+    if (epoch !== pairingEpoch) return staleAuthResponse()
+    throw e
+  }
+  if (epoch !== pairingEpoch) return staleAuthResponse()
+  if (res && (res.status === 401 || res.status === 403)) {
+    await notifyAuthLost()
+    return staleAuthResponse()
+  }
+  if (res && res.status === 409) {
+    if (event && typeof event.waitUntil === 'function') event.waitUntil(triggerShellRecheck(event, epoch))
+    return res
+  }
+  if (res && res.ok && !isEndlessResponse(res) && immutablePayloadOk(url, res) && isJsPayload(res)) {
     const metaHeader = responseHeader(res, 'x-dsh-part-meta')
     const lengthsHeader = responseHeader(res, 'x-dsh-part-lengths')
-    if (metaHeader && lengthsHeader) {
-      const clone = typeof res.clone === 'function' ? res.clone() : res
-      const split = splitComboResponseIntoParts(clone, epoch).catch(() => null)
-      if (event && typeof event.waitUntil === 'function') event.waitUntil(split)
-    } else {
+    if (metaHeader || lengthsHeader) {
+      const meta = parsePartMeta(metaHeader)
+      const lengths = parsePartLengths(lengthsHeader)
+      if (!meta || !lengths || meta.length !== lengths.length || !partsMetaMatches(meta, expectedEntries) || typeof res.arrayBuffer !== 'function') {
+        if (event && typeof event.waitUntil === 'function') event.waitUntil(triggerShellRecheck(event, epoch))
+        return mismatchResponse()
+      }
+      const buf = await res.arrayBuffer()
+      if (epoch !== pairingEpoch) return staleAuthResponse()
+      const parts = splitPartsBuffer(buf, lengths)
+      if (!parts) {
+        if (event && typeof event.waitUntil === 'function') event.waitUntil(triggerShellRecheck(event, epoch))
+        return mismatchResponse()
+      }
+      if (event && typeof event.waitUntil === 'function') event.waitUntil(storePluginParts(meta, parts, epoch))
+      else await storePluginParts(meta, parts, epoch)
+      if (epoch !== pairingEpoch) return staleAuthResponse()
+      const freshBytes = concatPluginParts(parts)
       try {
-        const cache = await caches.open(RUNTIME_CACHE)
-        cache.put(url.href, typeof res.clone === 'function' ? res.clone() : res).catch(() => {})
+        const runtime = await caches.open(RUNTIME_CACHE)
+        if (epoch !== pairingEpoch) return staleAuthResponse()
+        await runtime.put(req, new Response(freshBytes, {
+          headers: { 'Content-Type': 'text/javascript; charset=utf-8' }
+        }))
       } catch (e) {}
+      if (epoch !== pairingEpoch) return staleAuthResponse()
+      return new Response(freshBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'text/javascript; charset=utf-8' }
+      })
     }
+    try {
+      const cache = await caches.open(RUNTIME_CACHE)
+      if (epoch !== pairingEpoch) return staleAuthResponse()
+      if (typeof res.clone === 'function') cache.put(url.href, res.clone()).catch(() => {})
+    } catch (e) {}
   }
+  if (epoch !== pairingEpoch) return staleAuthResponse()
+  return res
+}
+async function handleUnknownCombo(req, url, event, epoch, retry) {
+  if (epoch !== pairingEpoch) return staleAuthResponse()
+  if (!retry) {
+    try {
+      const cache = await caches.open(RUNTIME_CACHE)
+      if (epoch !== pairingEpoch) return staleAuthResponse()
+      const cached = await cache.match(req)
+      if (epoch !== pairingEpoch) return staleAuthResponse()
+      if (cached && cached.ok && immutablePayloadOk(url, cached)) return cached
+    } catch (e) {}
+  }
+  let res
+  try {
+    const request = retry ? reloadRequest(req) : req
+    res = await fetch(request)
+  } catch (err) {
+    if (epoch !== pairingEpoch) return staleAuthResponse()
+    if (req.destination !== 'script') throw err
+    const request = retry ? reloadRequest(req) : req
+    res = await fetch(request)
+  }
+  if (epoch !== pairingEpoch) return staleAuthResponse()
+  if (res && (res.status === 401 || res.status === 403)) {
+    await notifyAuthLost()
+    return staleAuthResponse()
+  }
+  if (res && res.status === 409) {
+    if (event && typeof event.waitUntil === 'function') event.waitUntil(triggerShellRecheck(event, epoch))
+    return res
+  }
+  if (res && res.ok && !isEndlessResponse(res) && immutablePayloadOk(url, res) && isJsPayload(res)) {
+    const metaHeader = responseHeader(res, 'x-dsh-part-meta')
+    const lengthsHeader = responseHeader(res, 'x-dsh-part-lengths')
+    if (metaHeader || lengthsHeader) {
+      const meta = parsePartMeta(metaHeader)
+      const lengths = parsePartLengths(lengthsHeader)
+      if (!meta || !lengths || meta.length !== lengths.length || typeof res.arrayBuffer !== 'function') {
+        if (event && typeof event.waitUntil === 'function') event.waitUntil(triggerShellRecheck(event, epoch))
+        return mismatchResponse()
+      }
+      const buf = await res.arrayBuffer()
+      if (epoch !== pairingEpoch) return staleAuthResponse()
+      const parts = splitPartsBuffer(buf, lengths)
+      if (!parts) {
+        if (event && typeof event.waitUntil === 'function') event.waitUntil(triggerShellRecheck(event, epoch))
+        return mismatchResponse()
+      }
+      if (event && typeof event.waitUntil === 'function') event.waitUntil(storePluginParts(meta, parts, epoch))
+      else await storePluginParts(meta, parts, epoch)
+      if (epoch !== pairingEpoch) return staleAuthResponse()
+      const freshBytes = concatPluginParts(parts)
+      try {
+        const runtime = await caches.open(RUNTIME_CACHE)
+        if (epoch !== pairingEpoch) return staleAuthResponse()
+        await runtime.put(req, new Response(freshBytes, {
+          headers: { 'Content-Type': 'text/javascript; charset=utf-8' }
+        }))
+      } catch (e) {}
+      if (epoch !== pairingEpoch) return staleAuthResponse()
+      return new Response(freshBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'text/javascript; charset=utf-8' }
+      })
+    }
+    try {
+      const cache = await caches.open(RUNTIME_CACHE)
+      if (epoch !== pairingEpoch) return staleAuthResponse()
+      if (typeof res.clone === 'function') cache.put(req, res.clone()).catch(() => {})
+    } catch (e) {}
+  }
+  if (epoch !== pairingEpoch) return staleAuthResponse()
   return res
 }
 async function handlePluginComboRequest(req, url, event) {
-  const retry = shouldReloadImmutableRequest(req, url)
-  const boot = await getActiveBoot()
-  const entries = boot ? resolveBootEntriesForCombo(boot, url) : null
-  if (!entries) {
-    const epoch = pairingEpoch
-    return cacheFirst(req, RUNTIME_CACHE, (res) => immutablePayloadOk(url, res), retry, (res) => {
-      const metaHeader = responseHeader(res, 'x-dsh-part-meta')
-      const lengthsHeader = responseHeader(res, 'x-dsh-part-lengths')
-      if (metaHeader && lengthsHeader && typeof res.clone === 'function') {
-        const split = splitComboResponseIntoParts(res.clone(), epoch).catch(() => null)
-        if (event && typeof event.waitUntil === 'function') event.waitUntil(split)
-      }
-    })
-  }
   const epoch = pairingEpoch
+  if (epoch !== pairingEpoch) return staleAuthResponse()
+  const retry = shouldReloadImmutableRequest(req, url)
+  const boot = await getActiveBoot(epoch)
+  if (epoch !== pairingEpoch) return staleAuthResponse()
+  const entries = boot ? resolveBootEntriesForCombo(boot, url) : null
+  if (!entries) return handleUnknownCombo(req, url, event, epoch, retry)
+  if (retry) return fetchComboWithParts(req, url, event, epoch, true, entries)
   const cache = await caches.open(PLUGIN_CACHE)
-  const hits = await readPluginParts(cache, entries)
+  if (epoch !== pairingEpoch) return staleAuthResponse()
+  const hits = await readPluginParts(cache, entries, epoch)
+  if (epoch !== pairingEpoch || hits.stale) return staleAuthResponse()
   if (hits.misses.length === 0) return assembleComboResponse(hits.parts)
   try {
     const runtime = await caches.open(RUNTIME_CACHE)
+    if (epoch !== pairingEpoch) return staleAuthResponse()
     const whole = await runtime.match(url.href)
+    if (epoch !== pairingEpoch) return staleAuthResponse()
     if (whole && whole.ok && immutablePayloadOk(url, whole)) return whole
   } catch (e) {}
   const misses = hits.misses
@@ -394,20 +626,26 @@ async function handlePluginComboRequest(req, url, event) {
     const fetched = misses.length <= 2
       ? await fetchMissingDirect(misses, event, epoch)
       : await fetchMissingDelta(misses, event, epoch)
-    if (fetched) {
+    if (epoch !== pairingEpoch) return staleAuthResponse()
+    if (fetched && fetched.stale) return staleAuthResponse()
+    if (fetched && fetched.mismatch) {
+      if (event && typeof event.waitUntil === 'function') event.waitUntil(triggerShellRecheck(event, epoch))
+      return mismatchResponse()
+    }
+    if (fetched && fetched.map) {
       const parts = hits.parts.slice()
       for (const miss of misses) {
         const key = miss.entry.id + '\u0000' + miss.entry.rev
-        const part = fetched.get(key)
-        if (!part) return fetchComboWithParts(req, url, event, epoch, retry)
+        const part = fetched.map.get(key)
+        if (!part) return fetchComboWithParts(req, url, event, epoch, retry, entries)
         parts[miss.index] = part
       }
+      if (epoch !== pairingEpoch) return staleAuthResponse()
       return assembleComboResponse(parts)
     }
   }
-  return fetchComboWithParts(req, url, event, epoch, retry)
+  return fetchComboWithParts(req, url, event, epoch, retry, entries)
 }
-
 const T = (String((typeof navigator !== 'undefined' && navigator.language) || '').toLowerCase().indexOf('zh') === 0 ? {
   offlineTitle: '离线',
   offlineBody: '无法连接到 DSH 服务器，正在重试…<br>请确认你的网关与服务仍在运行。',
@@ -449,7 +687,10 @@ self.addEventListener('activate', (event) => {
     caches.keys().then((keys) =>
       Promise.all(
         keys
-          .filter((k) => k !== SHELL_CACHE && k !== RUNTIME_CACHE && k !== META_CACHE && k !== NAV_CACHE && k !== PLUGIN_CACHE)
+          .filter((k) => {
+            if (k.indexOf('dsh-mobile-pwa-nav-') === 0 && k !== NAV_CACHE) return true
+            return k !== SHELL_CACHE && k !== RUNTIME_CACHE && k !== META_CACHE && k !== NAV_CACHE && k !== PLUGIN_CACHE
+          })
           .map((k) => caches.delete(k))
       )
     ).then(() => self.clients.claim())
@@ -535,64 +776,96 @@ function isEndlessResponse(res) {
 
 function swrPayloadOk(url, res) {
   const ct = responseContentType(res).toLowerCase()
-  if (ct === '') return true
+  if (ct === '') return false
   if (ct.indexOf('text/html') !== -1) return false
   if (/\.css$/.test(url.pathname)) return ct.indexOf('text/css') === 0
   if (/\.(?:m?js)$/.test(url.pathname)) return ct.indexOf('javascript') !== -1 || ct.indexOf('ecmascript') !== -1
-  return true
+  return false
 }
 
 async function staleWhileRevalidate(req, cacheName, event, accept) {
+  const epoch = pairingEpoch
   const cache = await caches.open(cacheName)
+  if (epoch !== pairingEpoch) return staleAuthResponse()
   const cached = await cache.match(req)
+  if (epoch !== pairingEpoch) return staleAuthResponse()
   const net = fetch(req).then((res) => {
+    if (epoch !== pairingEpoch) return staleAuthResponse()
+    if (res && (res.status === 401 || res.status === 403)) {
+      notifyAuthLost()
+      return staleAuthResponse()
+    }
     if (res && res.ok && !isEndlessResponse(res) && (!accept || accept(res))) {
+      if (epoch !== pairingEpoch) return staleAuthResponse()
       cache.put(req, typeof res.clone === 'function' ? res.clone() : res).catch(() => {})
     }
     return res
-  }).catch(() => cached)
-  if (cached) {
+  }).catch(() => (epoch !== pairingEpoch ? staleAuthResponse() : cached))
+  if (cached && cached.ok && (!accept || accept(cached))) {
+    if (epoch !== pairingEpoch) return staleAuthResponse()
     if (event && typeof event.waitUntil === 'function') event.waitUntil(net)
     return cached
   }
   return net
 }
 
-async function cacheFirst(req, cacheName, accept, reload, onResponse) {
+async function cacheFirst(req, cacheName, accept, reload) {
+  const epoch = pairingEpoch
   const cache = await caches.open(cacheName)
+  if (epoch !== pairingEpoch) return staleAuthResponse()
   if (!reload) {
     const cached = await cache.match(req)
+    if (epoch !== pairingEpoch) return staleAuthResponse()
     if (cached && cached.ok && (!accept || accept(cached))) return cached
   }
-  const request = reload ? new Request(req, { cache: 'reload' }) : req
+  const request = reload ? reloadRequest(req) : req
   let res
   try {
     res = await fetch(request)
   } catch (err) {
+    if (epoch !== pairingEpoch) return staleAuthResponse()
     // A dropped TLS connection during an immutable script fetch can stop
     // the loader before the page has a chance to display a retry button.
     if (!accept || req.destination !== 'script') throw err
     res = await fetch(request)
   }
-  if (res && res.ok && !isEndlessResponse(res) && (!accept || accept(res))) {
-    if (onResponse) {
-      try { onResponse(res) } catch (e) {}
+  if (epoch !== pairingEpoch) return staleAuthResponse()
+  if (res && (res.status === 401 || res.status === 403)) {
+    const url = String(req.url || '')
+    if (url.indexOf('/plugins/') !== -1 || url.indexOf('/assets/') !== -1) {
+      await notifyAuthLost()
+      return staleAuthResponse()
     }
+  }
+  if (res && res.ok && !isEndlessResponse(res) && (!accept || accept(res))) {
+    if (epoch !== pairingEpoch) return staleAuthResponse()
     cache.put(req, res.clone()).catch(() => {})
   }
+  if (epoch !== pairingEpoch) return staleAuthResponse()
   return res
 }
 
 async function networkFirst(req, cacheName) {
+  const epoch = pairingEpoch
   const cache = await caches.open(cacheName)
+  if (epoch !== pairingEpoch) return staleAuthResponse()
   try {
     const res = await fetch(req)
+    if (epoch !== pairingEpoch) return staleAuthResponse()
+    if (res && (res.status === 401 || res.status === 403) && String(req.url || '').indexOf('/plugins/') !== -1) {
+      await notifyAuthLost()
+      return staleAuthResponse()
+    }
     if (res && res.ok && req.method === 'GET' && !isEndlessResponse(res)) {
+      if (epoch !== pairingEpoch) return staleAuthResponse()
       cache.put(req, res.clone()).catch(() => {})
     }
+    if (epoch !== pairingEpoch) return staleAuthResponse()
     return res
   } catch (err) {
+    if (epoch !== pairingEpoch) return staleAuthResponse()
     const cached = await cache.match(req)
+    if (epoch !== pairingEpoch) return staleAuthResponse()
     if (cached) return cached
     throw err
   }
@@ -791,7 +1064,59 @@ function extractImmutableUrlsFromHtml(html) {
   return urls
 }
 
-let pairingEpoch = 0
+async function prewarmComboUrl(url, epoch) {
+  const boot = await getActiveBoot(epoch)
+  if (epoch !== pairingEpoch) return true
+  const entries = boot ? resolveBootEntriesForCombo(boot, url) : null
+  if (!entries) return false
+  const cache = await caches.open(PLUGIN_CACHE)
+  if (epoch !== pairingEpoch) return true
+  const hits = await readPluginParts(cache, entries, epoch)
+  if (epoch !== pairingEpoch || hits.stale) return true
+  if (hits.misses.length === 0) return true
+  const misses = hits.misses
+  const canPartial = entries.length <= 40 && misses.length * 100 <= entries.length * 40
+  if (canPartial) {
+    const fetched = misses.length <= 2
+      ? await fetchMissingDirect(misses, null, epoch)
+      : await fetchMissingDelta(misses, null, epoch)
+    if (epoch !== pairingEpoch) return true
+    if (fetched && fetched.map) return true
+  }
+  let res
+  try {
+    const request = typeof Request === 'function'
+      ? new Request(url.href, { method: 'GET', credentials: 'same-origin', headers: { 'X-DSH-Want-Parts': '1' } })
+      : url.href
+    res = await fetch(request)
+  } catch (e) { return true }
+  if (epoch !== pairingEpoch) return true
+  if (res && (res.status === 401 || res.status === 403)) {
+    await notifyAuthLost()
+    return true
+  }
+  if (res && res.ok && !isEndlessResponse(res) && immutablePayloadOk(url, res) && isJsPayload(res)) {
+    const metaHeader = responseHeader(res, 'x-dsh-part-meta')
+    const lengthsHeader = responseHeader(res, 'x-dsh-part-lengths')
+    if (metaHeader || lengthsHeader) {
+      const meta = parsePartMeta(metaHeader)
+      const lengths = parsePartLengths(lengthsHeader)
+      if (meta && lengths && meta.length === lengths.length && partsMetaMatches(meta, entries) && typeof res.arrayBuffer === 'function') {
+        const buf = await res.arrayBuffer()
+        if (epoch !== pairingEpoch) return true
+        const parts = splitPartsBuffer(buf, lengths)
+        if (parts) await storePluginParts(meta, parts, epoch)
+      }
+    } else {
+      try {
+        const rc = await caches.open(RUNTIME_CACHE)
+        if (epoch !== pairingEpoch) return true
+        if (typeof res.clone === 'function') await rc.put(url.href, res.clone())
+      } catch (e) {}
+    }
+  }
+  return true
+}
 
 async function prewarmImmutableUrls(urls, epoch) {
   try {
@@ -806,13 +1131,21 @@ async function prewarmImmutableUrls(urls, epoch) {
       const targetUrl = all[i]
       try {
         const p = new URL(targetUrl)
+        if (isPluginComboUrl(p)) {
+          const handled = await prewarmComboUrl(p, epoch)
+          if (epoch !== pairingEpoch) return
+          if (handled) continue
+        }
         const c = await caches.open(PWA_SWR_PATHS.has(p.pathname) ? SHELL_CACHE : RUNTIME_CACHE)
+        if (epoch !== pairingEpoch) return
         const hit = await c.match(targetUrl)
         if (epoch !== pairingEpoch) return
         if (hit) continue
         const res = await fetch(typeof Request === 'function' ? new Request(targetUrl, { credentials: 'same-origin' }) : { url: targetUrl, method: 'GET' })
-        const ok = PWA_SWR_PATHS.has(p.pathname) || immutablePayloadOk(p, res)
+        if (epoch !== pairingEpoch) return
+        const ok = PWA_SWR_PATHS.has(p.pathname) ? swrPayloadOk(p, res) : immutablePayloadOk(p, res)
         if (res && res.ok && !isEndlessResponse(res) && ok) {
+          if (epoch !== pairingEpoch) return
           await c.put(targetUrl, typeof res.clone === 'function' ? res.clone() : res)
         }
       } catch (e) {}
@@ -836,12 +1169,14 @@ function stylesheetSignature(html) {
 function describeAppShell(text, etag) {
   const html = sanitizeShellHtml(text)
   const urls = extractImmutableUrlsFromHtml(html)
+  const boot = extractBootManifest(html)
   return {
     html,
     urls,
     signature: urls.join('|'),
     etag: etag || '',
-    boot: extractBootManifest(html),
+    boot: boot,
+    bootSig: boot ? boot.signature : '',
     styles: stylesheetSignature(html),
     parts: splitLaunchHtml(text)
   }
@@ -855,8 +1190,10 @@ async function cacheAppShell(shell, notify, epoch) {
   let changed = false
   try {
     const cache = await caches.open(NAV_CACHE)
+    if (epoch !== pairingEpoch) return
     if (notify) {
       const previous = await cache.match(APP_SHELL_KEY)
+      if (epoch !== pairingEpoch) return
       const signature = previous && previous.headers.get('X-DSH-SW-Assets')
       changed = Boolean(signature && signature !== shell.signature)
     }
@@ -870,9 +1207,11 @@ async function cacheAppShell(shell, notify, epoch) {
     await cache.put(APP_SHELL_KEY, new Response(shell.html, {
       headers: shellHeaders
     }))
+    if (epoch !== pairingEpoch) return
   } catch (e) { /* CacheStorage can be full or disabled. */ }
   if (epoch !== pairingEpoch) return
   if (changed) await broadcastToClients({ type: 'dsh-pwa-shell-updated' })
+  if (epoch !== pairingEpoch) return
   await prewarmImmutableUrls(shell.urls, epoch)
 }
 
@@ -880,6 +1219,7 @@ async function storeAppShellIfValid(res) {
   const epoch = pairingEpoch
   try {
     const text = await res.text()
+    if (epoch !== pairingEpoch) return
     if (isSpaShellHtml(res, text)) {
       const etag = res && res.headers && typeof res.headers.get === 'function' ? res.headers.get('etag') : null
       await cacheAppShell(describeAppShell(text, etag), false, epoch)
@@ -904,19 +1244,32 @@ async function notifyAuthLost() {
   // Drop the cache handles themselves. An already issued put can still
   // finish on the old handle, but the next device will not see its result.
   pairingEpoch++
-  await Promise.allSettled([caches.delete(NAV_CACHE), caches.delete(RUNTIME_CACHE), caches.delete(PLUGIN_CACHE)])
+  activeBoot = null
+  await Promise.allSettled([caches.delete(NAV_CACHE), caches.delete(RUNTIME_CACHE), caches.delete(PLUGIN_CACHE), caches.delete(SHELL_CACHE)])
   await broadcastToClients({ type: 'dsh-pwa-auth-lost' })
 }
 
 let activeRevalidation = null
 let unreachable = false
 
-async function revalidateAppShell(handoff) {
+async function loadCachedLaunchContext(epoch) {
+  try {
+    const cache = await caches.open(NAV_CACHE)
+    if (epoch !== pairingEpoch) return null
+    const cached = await cache.match(APP_SHELL_KEY)
+    if (epoch !== pairingEpoch) return null
+    if (!cached) return { etag: null, urls: [], bootSig: '' }
+    const etag = cached.headers && typeof cached.headers.get === 'function' ? cached.headers.get('etag') : null
+    const text = await cached.text()
+    if (epoch !== pairingEpoch) return null
+    const info = describeAppShell(text, etag)
+    return { etag: etag || null, urls: info.urls, bootSig: info.bootSig }
+  } catch (e) { return { etag: null, urls: [], bootSig: '' } }
+}
+
+async function revalidateAppShell(handoff, cachedEtag) {
+  const epoch = pairingEpoch
   const rootUrl = self.location.origin + '/'
-  const cachedShell = await caches.open(NAV_CACHE).then((cache) => cache.match(APP_SHELL_KEY)).catch(() => null)
-  const cachedEtag = cachedShell && cachedShell.headers && typeof cachedShell.headers.get === 'function'
-    ? cachedShell.headers.get('etag')
-    : null
   const rootReq = typeof Request === 'function'
     ? new Request(rootUrl, { credentials: 'same-origin', cache: 'no-store', headers: { accept: 'text/html' } })
     : { url: rootUrl, method: 'GET', mode: 'navigate', headers: { accept: 'text/html' } }
@@ -929,14 +1282,17 @@ async function revalidateAppShell(handoff) {
   }
   try {
     let res = await fetch(rootReq)
+    if (epoch !== pairingEpoch) return null
     // The installed start_url keeps its one-use ticket. A paired phone
     // needs only the root check. Redeem only for a missing device cookie.
     if (handoff && res && res.status === 401) {
       try {
         await fetch(handoff)
+        if (epoch !== pairingEpoch) return null
         res = await fetch(rootReq)
       } catch (e) { /* The original 401 remains authoritative. */ }
     }
+    if (epoch !== pairingEpoch) return null
     if (!res) return null
     if (res.status === 401 || res.status === 403) {
       await notifyAuthLost()
@@ -944,16 +1300,18 @@ async function revalidateAppShell(handoff) {
     }
     if (res.status >= 500 && res.status <= 599) {
       const reason = await detectHostedOfflineReason()
+      if (epoch !== pairingEpoch) return null
       unreachable = true
       await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'unreachable', reason })
       return null
     }
     if (res.status === 304) {
       if (!cachedEtag) return null
-      return { unchanged: true, etag: cachedEtag, urls: [], signature: '', styles: '', parts: null }
+      return { unchanged: true, etag: cachedEtag }
     }
     if (!res.ok || !isHtmlResponse(res) || typeof res.text !== 'function') return null
     const text = await res.text()
+    if (epoch !== pairingEpoch) return null
     if (isSpaShellHtml(res, text)) {
       const etag = res.headers && typeof res.headers.get === 'function' ? res.headers.get('etag') : null
       return describeAppShell(text, etag)
@@ -961,42 +1319,82 @@ async function revalidateAppShell(handoff) {
     if (text.indexOf('data-dsh-tap-through') === -1) await notifyAuthLost()
     return null
   } catch (e) {
+    if (epoch !== pairingEpoch) return null
     const reason = await detectHostedOfflineReason()
+    if (epoch !== pairingEpoch) return null
     unreachable = true
     await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'unreachable', reason })
   }
 }
 
+function notifyEntryMismatch(event, current) {
+  if (!event || !event.data || !current) return
+  const data = event.data
+  const urls = Array.isArray(current.urls) ? current.urls : []
+  let mismatch = false
+  if (data.entry) {
+    const hasIndex = urls.some((u) => /\/assets\/index-[\w-]+\.js$/.test(String(u)))
+    if (hasIndex && urls.indexOf(data.entry) === -1) mismatch = true
+  }
+  if (data.bootSig && data.bootSig !== String(current.bootSig || '')) mismatch = true
+  if (!mismatch) return
+  const payload = { type: 'dsh-pwa-entry-changed' }
+  if (event.source && typeof event.source.postMessage === 'function') event.source.postMessage(payload)
+  else broadcastToClients(payload)
+}
+
 // Share only the live version check. The event keeps background work alive
 // but a blocked cache or speculative fetch must not consume the launch deadline.
-function refreshAppShell(event, handoff) {
+function refreshAppShell(event, handoff, launchContext) {
   const epoch = pairingEpoch
-  const shared = activeRevalidation
-  if (!shared) {
-    activeRevalidation = revalidateAppShell(handoff).catch(() => null).finally(() => {
-      activeRevalidation = null
-    })
-  }
-  const checked = shared || activeRevalidation
+  const contextPromise = launchContext
+    ? Promise.resolve({
+        etag: launchContext.etag || null,
+        urls: Array.isArray(launchContext.urls) ? launchContext.urls : [],
+        bootSig: launchContext.bootSig || ''
+      })
+    : loadCachedLaunchContext(epoch)
+  let created = false
+  const rawChecked = contextPromise.then((ctx) => {
+    if (epoch !== pairingEpoch) return { current: null, ctx: ctx }
+    const etag = ctx && ctx.etag ? ctx.etag : null
+    let shared = activeRevalidation
+    if (shared && (shared.etag !== etag || shared.epoch !== epoch)) shared = null
+    if (!shared) {
+      const promise = revalidateAppShell(handoff, etag).catch(() => null).finally(() => {
+        if (activeRevalidation && activeRevalidation.promise === promise) activeRevalidation = null
+      })
+      activeRevalidation = { etag: etag, epoch: epoch, promise: promise }
+      shared = activeRevalidation
+      created = true
+    }
+    return shared.promise.then((current) => ({ current: current, ctx: ctx }))
+  })
+  const checked = rawChecked.then(({ current, ctx }) => {
+    if (!current) return current
+    if (epoch !== pairingEpoch) return null
+    if (current.unchanged) {
+      if (!ctx || !ctx.etag || current.etag !== ctx.etag) return null
+      return Object.assign({}, current, { urls: ctx.urls, bootSig: ctx.bootSig })
+    }
+    return current
+  })
   const background = checked.then(async (current) => {
     if (!current) return
+    if (epoch !== pairingEpoch) return
+    notifyEntryMismatch(event, current)
     if (current.unchanged) {
-      if (!shared && unreachable) {
+      if (created && unreachable) {
         unreachable = false
         await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'reachable' })
       }
       return
     }
-    // A warm tab can miss the broadcast while its inline script is still parsing.
-    const entry = event.data && event.data.entry
-    if (entry && event.source && !current.urls.includes(entry) &&
-        current.urls.some((url) => url.startsWith(self.location.origin + '/assets/index-') && url.endsWith('.js'))) {
-      event.source.postMessage({ type: 'dsh-pwa-entry-changed' })
-    }
-    if (shared) return
+    if (!created) return
     if (unreachable) {
       unreachable = false
       await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'reachable' })
+      if (epoch !== pairingEpoch) return
     }
     await cacheAppShell(current, true, epoch)
   })
@@ -1004,48 +1402,59 @@ function refreshAppShell(event, handoff) {
   return checked
 }
 
-// A host restart may change only the layout batch. Until the complete graph
-// matches, the only safe part to stream is the shell without external scripts.
+// Hold every executable script (UUID polyfill, pwaBoot/INJECT_JS, boot graph,
+// preloads, bootstrap, entry, boot shell) until the live version check passes.
+// The first streamed chunk is a script-free static splash.
 function splitLaunchHtml(html) {
   const end = html.lastIndexOf('</body>')
   if (end < 0 || !html.includes('id="dsh-zen-boot"')) return null
   const body = html.slice(0, end)
-  let shellBody = body
-  let bootScript = ''
-  const bootMatch = /<script\b[^>]*>\s*globalThis\[\s*["']__DSH_BOOT__["']\s*\]\s*=[\s\S]*?<\/script>/i.exec(shellBody)
-  if (bootMatch) {
-    bootScript = bootMatch[0]
-    shellBody = shellBody.replace(bootMatch[0], '')
+  const scripts = []
+  let shell = body.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, (tag) => {
+    scripts.push(tag)
+    return ''
+  })
+  if (/<script\b/i.test(shell)) return null
+  const entryRe = /<script\b(?=[^>]*\stype\s*=\s*["']module["'])[^>]*\ssrc\s*=\s*["'](?:\.\/|\/)?assets\/index-[\w-]+\.js["'][^>]*>\s*<\/script>/i
+  let hasEntry = false
+  for (const tag of scripts) {
+    if (entryRe.test(tag)) { hasEntry = true; continue }
+    const srcMatch = /<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']/i.exec(tag)
+    if (!srcMatch) continue
+    const src = srcMatch[1].replace(/&amp;/g, '&')
+    const isBootstrap = /^(?:\.\/|\/)?plugins\/\?\?@deepseek-ai\/dsh-client-modules\/client\.js&rev=[A-Za-z0-9._-]{1,128}$/i.test(src)
+    if (!isBootstrap) return null
   }
-  const entry = /<script\b(?=[^>]*\stype\s*=\s*["']module["'])[^>]*\ssrc\s*=\s*["'](?:\.\/|\/)?assets\/index-[\w-]+\.js["'][^>]*>\s*<\/script>/i.exec(shellBody)
-  if (!entry) return null
-  const bootstrap = /<script\b[^>]*\ssrc\s*=\s*["'](?:\.\/|\/)?plugins\/\?\?@deepseek-ai\/dsh-client-modules\/client\.js&(?:amp;)?rev=[a-f0-9]+["'][^>]*>\s*<\/script>/i.exec(shellBody)
-  const shell = (bootstrap ? shellBody.replace(bootstrap[0], '') : shellBody).replace(entry[0], '')
-  if (/<script\b[^>]*\ssrc\s*=/i.test(shell)) return null
-  // WebKit's preload scanner fetches retired batches as soon as it sees
-  // the link, even when the corresponding script has not been released.
+  if (!hasEntry) return null
   const hints = []
   const splash = shell.replace(/<link\b[^>]*>/gi, (tag) => {
     if (!/\srel\s*=\s*["']?modulepreload\b/i.test(tag) && !/\sas\s*=\s*["']?script\b/i.test(tag)) return tag
     hints.push(tag)
     return ''
   })
-  return { splash, scripts: bootScript + hints.join('') + (bootstrap ? bootstrap[0] : '') + entry[0], suffix: html.slice(end) }
+  if (/<script\b/i.test(splash)) return null
+  return { splash, scripts: hints.join('') + scripts.join(''), suffix: html.slice(end) }
 }
 
 async function serveCachedLaunch(cached, handoff, event) {
-  const checked = refreshAppShell(event, handoff)
-  const html = await cached.text()
-  rememberActiveBoot(html)
-  const parts = splitLaunchHtml(html)
-  const cachedStyles = stylesheetSignature(sanitizeShellHtml(html))
+  const epoch = pairingEpoch
   const retry = '<script>location.replace("/?__dsh_pwa_retry=1")</script>'
+  const cachedEtag = cached && cached.headers && typeof cached.headers.get === 'function' ? cached.headers.get('etag') : null
+  let html
+  try { html = await cached.text() } catch (e) { return staleAuthResponse() }
+  if (epoch !== pairingEpoch) return new Response(retry, { headers: cached.headers })
+  const cachedInfo = describeAppShell(html, cachedEtag)
+  rememberActiveBoot(html)
+  const parts = cachedInfo.parts
+  const cachedStyles = cachedInfo.styles
+  const checked = refreshAppShell(event, handoff, { etag: cachedEtag, urls: cachedInfo.urls, bootSig: cachedInfo.bootSig })
   // Streaming changes only when the splash paints. Both paths use the same
   // launch decision, including on a timeout while the HMR socket is live.
   async function finish() {
     let timer
     const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve(null), 8000) })
     const current = await Promise.race([checked, timeout]).finally(() => clearTimeout(timer))
+    if (epoch !== pairingEpoch) return retry + (parts ? parts.suffix : '')
     if (current === null) return retry + (parts ? parts.suffix : '')
     if (!current) return parts ? parts.scripts + parts.suffix : html
     if (!parts) {
@@ -1053,7 +1462,10 @@ async function serveCachedLaunch(cached, handoff, event) {
       return current && current.html ? current.html : html
     }
     const verified = '<script>if(window.__DSH_PWA__)window.__DSH_PWA__.shellChecked=true</script>'
-    if (current.unchanged) return verified + parts.scripts + parts.suffix
+    if (current.unchanged) {
+      if (!cachedEtag || current.etag !== cachedEtag) return retry + parts.suffix
+      return verified + parts.scripts + parts.suffix
+    }
     if (current.boot) activeBoot = current.boot
     else if (current.html) rememberActiveBoot(current.html)
     // Unchanged stylesheets keep the first-frame CSS valid, so the fresh boot
@@ -1064,7 +1476,9 @@ async function serveCachedLaunch(cached, handoff, event) {
     return verified + freshParts.scripts + parts.suffix
   }
   if (!parts || typeof ReadableStream !== 'function' || typeof TextEncoder !== 'function') {
-    return new Response((parts ? parts.splash : '') + await finish(), { headers: cached.headers })
+    const tail = await finish()
+    if (epoch !== pairingEpoch) return new Response(retry, { headers: cached.headers })
+    return new Response((parts ? parts.splash : '') + tail, { headers: cached.headers })
   }
   const encoder = new TextEncoder()
   const stream = new ReadableStream({
@@ -1078,11 +1492,13 @@ async function serveCachedLaunch(cached, handoff, event) {
   })
   return new Response(stream, { headers: cached.headers })
 }
-
 async function handleAppShellNavigation(req, url, event) {
+  const epoch = pairingEpoch
   try {
     const cache = await caches.open(NAV_CACHE)
+    if (epoch !== pairingEpoch) return staleAuthResponse()
     const cached = await cache.match(APP_SHELL_KEY)
+    if (epoch !== pairingEpoch) return staleAuthResponse()
     if (cached) {
       const hasHandoffToken = url.pathname === '/lan-gate/pwa-handoff' && url.searchParams && url.searchParams.has('t')
       return await serveCachedLaunch(cached, hasHandoffToken ? req : null, event)
@@ -1092,6 +1508,7 @@ async function handleAppShellNavigation(req, url, event) {
     return networkFirstNavigation(req)
   }
   const res = await networkFirstNavigation(req)
+  if (epoch !== pairingEpoch) return staleAuthResponse()
   if (res && res.ok && isHtmlResponse(res) && typeof res.clone === 'function') {
     const p = storeAppShellIfValid(res.clone())
     if (event && typeof event.waitUntil === 'function') event.waitUntil(p)
@@ -1100,15 +1517,21 @@ async function handleAppShellNavigation(req, url, event) {
 }
 
 async function networkFirstNavigation(req) {
+  const epoch = pairingEpoch
   try {
     const res = await fetch(req)
+    if (epoch !== pairingEpoch) return staleAuthResponse()
     if (res && res.status >= 502 && res.status <= 504) {
       const meta = await readHostedMeta()
+      if (epoch !== pairingEpoch) return staleAuthResponse()
       if (meta) return await buildOfflineFallbackResponse(meta)
     }
     return res
   } catch (err) {
-    return await buildOfflineFallbackResponse()
+    if (epoch !== pairingEpoch) return staleAuthResponse()
+    const res = await buildOfflineFallbackResponse()
+    if (epoch !== pairingEpoch) return staleAuthResponse()
+    return res
   }
 }
 

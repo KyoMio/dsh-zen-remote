@@ -296,7 +296,7 @@ test('gateway: only content-addressed /assets/ gets immutable caching', async ()
     assert.strictEqual(res.headers['cache-control'], 'public, max-age=31536000, immutable', p + ' is content-addressed')
   }
   const upstreamOwn = await request(SHARED_PORT, { path: '/assets/vendor-DcuzkuQH.js' })
-  assert.strictEqual(upstreamOwn.headers['cache-control'], 'public, max-age=31536000, immutable', 'no-cache on a content-addressed asset is overridden')
+  assert.strictEqual(upstreamOwn.headers['cache-control'], 'no-cache', 'an upstream directive on a hashed path wins')
   const noStore = await request(SHARED_PORT, { path: '/assets/secret-DcuzkuQH.js' })
   assert.strictEqual(noStore.headers['cache-control'], 'no-store', 'no-store on a hashed path stays authoritative')
   const privateRes = await request(SHARED_PORT, { path: '/assets/priv-DcuzkuQH.js' })
@@ -383,9 +383,12 @@ test('gateway: boot manifest combo batches assemble per-plugin parts with exact 
     path: '/plugins/??unknown/client.js&rev=deadbeef',
     headers: { ...headers, 'x-dsh-want-parts': '1' }
   })
-  assert.strictEqual(unknown.status, 200)
-  assert.strictEqual(unknown.body, '/*batch-fallback*/', 'unknown combo falls back to the standard proxy')
+  assert.strictEqual(unknown.status, 409, 'want-parts on an unregistered combo is rejected')
   assert.strictEqual(unknown.headers['x-dsh-part-meta'], undefined)
+  const fallback = await request(SHARED_PORT, { path: '/plugins/??unknown/client.js&rev=deadbeef', headers })
+  assert.strictEqual(fallback.status, 200)
+  assert.strictEqual(fallback.body, '/*batch-fallback*/', 'legacy combo falls back to the standard proxy')
+  assert.strictEqual(fallback.headers['x-dsh-part-meta'], undefined)
 })
 
 test('gateway: plugin-delta is authenticated, allowlisted against the boot manifest and returns one gzipped payload', async () => {
@@ -472,7 +475,25 @@ test('gateway: plugin-delta is authenticated, allowlisted against the boot manif
 })
 
 test('gateway: revalidate GET / carries a weak ETag, answers 304 on match, and never precedes 401/403', async () => {
-  const html = '<!doctype html><html><head><link rel="stylesheet" href="/assets/index-abc12345.css"><script>globalThis["__DSH_BOOT__"] = {"rev":"etag-1","entries":[{"id":"pkg-a","url":"plugins/??pkg-a/client.js&rev=aaaa1111","rev":"aaaa1111"}],"batches":[]}</script></head><body><div id="root"></div></body></html>'
+  const graph1 = {
+    rev: 'etag-1',
+    entries: [
+      { id: 'pkg-a', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111' },
+      { id: 'pkg-b', url: 'plugins/??pkg-b/client.js&rev=bbbb2222', rev: 'bbbb2222' }
+    ],
+    batches: [
+      { phase: 'application', url: 'plugins/??pkg-a/client.js,pkg-b/client.js&rev=e0e0f0f0', rev: 'e0e0f0f0', entries: ['pkg-a', 'pkg-b'] }
+    ]
+  }
+  const graph2 = {
+    rev: 'etag-2',
+    entries: graph1.entries,
+    batches: [
+      { phase: 'application', url: 'plugins/??pkg-b/client.js,pkg-a/client.js&rev=f0f0a0a0', rev: 'f0f0a0a0', entries: ['pkg-b', 'pkg-a'] }
+    ]
+  }
+  const pageFor = (graph) => '<!doctype html><html><head><link rel="stylesheet" href="/assets/index-abc12345.css"><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script><script type="module" src="/assets/index-HashOne1.js"></script></head><body><div id="root"></div></body></html>'
+  let currentHtml = pageFor(graph1)
   let upstreamStatus = 200
   sharedHandler = (_req, res) => {
     if (upstreamStatus !== 200) {
@@ -481,7 +502,7 @@ test('gateway: revalidate GET / carries a weak ETag, answers 304 on match, and n
       return
     }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-    res.end(html)
+    res.end(currentHtml)
   }
   const paired = await pairDevice(SHARED_PORT, 'etag-phone')
   const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
@@ -499,6 +520,22 @@ test('gateway: revalidate GET / carries a weak ETag, answers 304 on match, and n
   const mismatch = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': 'W/"other"' } })
   assert.strictEqual(mismatch.status, 200)
 
+  const english = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'accept-language': 'en' } })
+  assert.strictEqual(english.status, 200)
+  assert.notStrictEqual(english.headers.etag, first.headers.etag, 'pwaBoot config digest participates in the ETag')
+
+  currentHtml = pageFor(graph2)
+  const graphChanged = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(graphChanged.status, 200, 'a changed boot graph must not match the old ETag')
+  assert.notStrictEqual(graphChanged.headers.etag, first.headers.etag, 'ordered __DSH_BOOT__ graph participates in the ETag')
+  assert.ok(graphChanged.body.includes('f0f0a0a0'), 'the new graph is delivered')
+
+  currentHtml = '<!doctype html><html><head><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph2) + '</script></head><body><div id="root"></div></body></html>'
+  const unknown = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': graphChanged.headers.etag } })
+  assert.strictEqual(unknown.status, 200, 'unknown shell structure is never eligible for 304')
+  assert.strictEqual(unknown.headers.etag, undefined, 'unknown shell structure carries no ETag')
+
+  currentHtml = pageFor(graph1)
   upstreamStatus = 401
   const unauth = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
   assert.strictEqual(unauth.status, 401, 'upstream 401 is checked before If-None-Match can return 304')
@@ -1575,8 +1612,11 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
     const intervals = []
     const swListeners = {}
     const docListeners = {}
+    const winListeners = {}
+    const posted = []
     const navigations = []
     const sessionStore = new Map()
+    const scriptEl = { src: 'https://d.example/assets/index-HashOne1.js' }
     const win = {
       location: { origin: 'https://d.example', pathname: '/', search: '', replace: (u) => navigations.push(u) },
       matchMedia: (query) => ({ matches: query.includes('max-width: 767px') }),
@@ -1593,12 +1633,14 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
         language: lang === 'zh' ? 'zh-CN' : 'en-US',
         serviceWorker: {
           addEventListener: (t, fn) => { (swListeners[t] ||= []).push(fn) },
+          controller: { postMessage: (m) => posted.push(m) },
           register: async () => ({}),
           ready: Promise.resolve({})
         }
       },
       document: {
         readyState: 'loading',
+        visibilityState: 'visible',
         documentElement: { getAttribute: () => null },
         head,
         body,
@@ -1606,9 +1648,12 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
         createElement: (tag) => makeEl(tag),
         addEventListener: (t, fn) => { (docListeners[t] ||= []).push(fn) },
         getElementById: (id) => findById(body, id),
-        querySelector: (sel) => body.querySelector(sel)
+        querySelector: (sel) => {
+          if (sel === 'script[type="module"][src]') return scriptEl
+          return body.querySelector(sel)
+        }
       },
-      addEventListener: () => {},
+      addEventListener: (t, fn) => { (winListeners[t] ||= []).push(fn) },
       dispatchEvent: () => true
     }
     const sandbox = {
@@ -1639,7 +1684,7 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
     const emitSw = (type) => { for (const fn of swListeners.message || []) fn({ data: { type } }) }
     const notify = () => { for (const obs of observers) { if (!obs.disconnected) obs.cb() } }
     const tick = () => { for (const iv of intervals) { if (!iv.cleared) iv.fn() } }
-    return { body, home, head, win, navigations, emitSw, notify, tick, findById, observers }
+    return { body, home, head, win, navigations, emitSw, notify, tick, findById, observers, posted, winListeners, docListeners, scriptEl }
   }
 
   // Chinese active session: banner appears, no reload until Home becomes idle.
@@ -1678,6 +1723,265 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
   enIdle.emitSw('dsh-pwa-shell-updated')
   assert.equal(enIdle.findById(enIdle.body, 'dsh-zen-update-banner'), null, 'idle Home reloads without a banner')
   assert.deepStrictEqual(enIdle.navigations, ['/?__dsh_pwa_retry=1'])
+
+  // Foreground/online recovery asks the SW to recheck with the running entry and boot signature.
+  const recheck = await buildFixture('zh', true)
+  await new Promise((resolve) => setImmediate(resolve))
+  recheck.posted.length = 0
+  recheck.win.__DSH_BOOT__ = {
+    rev: 'g1',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  for (const fn of recheck.docListeners.visibilitychange || []) fn()
+  assert.strictEqual(recheck.posted.length, 1, 'visibilitychange visible triggers one shell recheck')
+  assert.strictEqual(recheck.posted[0].type, 'dsh-warm-shell')
+  assert.strictEqual(recheck.posted[0].entry, recheck.scriptEl.src)
+  assert.ok(recheck.posted[0].bootSig.includes('aaaa1111'), 'recheck carries the running boot signature')
+  for (const fn of recheck.winListeners.online || []) fn()
+  assert.strictEqual(recheck.posted.length, 1, 'reconnect rechecks are debounced')
+
+  // Throttled reload keeps pendingShellUpdate and the banner until a reload actually starts.
+  const throttled = await buildFixture('zh', false)
+  throttled.win.sessionStorage.setItem('dsh_shell_reload_at', String(Date.now()))
+  throttled.emitSw('dsh-pwa-shell-updated')
+  assert.ok(throttled.findById(throttled.body, 'dsh-zen-update-banner'))
+  throttled.home.setAttribute('aria-hidden', 'false')
+  throttled.notify()
+  assert.deepStrictEqual(throttled.navigations, [], 'reload is refused inside the throttle window')
+  assert.ok(throttled.findById(throttled.body, 'dsh-zen-update-banner'), 'banner stays while throttled')
+  throttled.win.sessionStorage.setItem('dsh_shell_reload_at', '0')
+  throttled.notify()
+  assert.deepStrictEqual(throttled.navigations, ['/?__dsh_pwa_retry=1'], 'pending update survives the throttle window')
+  assert.equal(throttled.findById(throttled.body, 'dsh-zen-update-banner'), null)
+})
+
+test('gateway: plugin-delta rejects cross-chunk oversized bodies, dedupes entries and enforces aggregate limits', async () => {
+  const manifest = {
+    rev: 'm05-graph',
+    entries: [
+      { id: 'dup-a', url: 'plugins/??dup-a/client.js&rev=1111aaaa', rev: '1111aaaa' },
+      { id: 'dup-b', url: 'plugins/??dup-b/client.js&rev=2222bbbb', rev: '2222bbbb' }
+    ],
+    batches: [
+      { phase: 'application', url: 'plugins/??dup-a/client.js,dup-b/client.js&rev=aaaa0001', rev: 'aaaa0001', entries: ['dup-a', 'dup-b'] }
+    ]
+  }
+  const parts = { 'dup-a': '/*dup-a*/', 'dup-b': '/*dup-b*/' }
+  sharedHandler = (req, res) => {
+    const u = String(req.url || '')
+    if (u === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><html><head><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(manifest) + '</script></head><body><div id="root"></div></body></html>')
+      return
+    }
+    const single = /^\/plugins\/\?\?(dup-[ab])\/client\.js&rev=[0-9a-f]+$/i.exec(u)
+    if (single) {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end(parts[single[1]])
+      return
+    }
+    res.writeHead(404, { 'content-type': 'text/plain' })
+    res.end('missing')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm05-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie }
+  await request(SHARED_PORT, { path: '/', headers: { ...headers, accept: 'text/html' } })
+
+  const oversizedBody = JSON.stringify([{ id: 'dup-a', rev: '1111aaaa' }]) + ' '.repeat(8300)
+  const oversized = await new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1', port: SHARED_PORT, method: 'POST', path: '/lan-gate/plugin-delta',
+      headers: { ...headers, 'content-type': 'application/json' }
+    }, (res) => {
+      let body = ''
+      res.on('data', (c) => { body += c })
+      res.on('end', () => resolve({ status: res.statusCode, body }))
+    })
+    req.on('error', reject)
+    req.write(oversizedBody.slice(0, 8000))
+    setTimeout(() => {
+      req.write(oversizedBody.slice(8000))
+      req.end()
+    }, 5)
+  })
+  assert.strictEqual(oversized.status, 413, 'a chunk pushing cumulative size past the cap answers 413')
+  assert.match(oversized.body, /payload-too-large/)
+
+  const dup = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers,
+    body: [
+      { id: 'dup-a', rev: '1111aaaa' },
+      { id: 'dup-a', rev: '1111aaaa' },
+      { id: 'dup-b', rev: '2222bbbb' }
+    ]
+  })
+  assert.strictEqual(dup.status, 200)
+  const dupMeta = JSON.parse(dup.headers['x-dsh-part-meta'])
+  assert.deepStrictEqual(dupMeta, [{ id: 'dup-a', rev: '1111aaaa' }, { id: 'dup-b', rev: '2222bbbb' }])
+  assert.strictEqual(dup.headers['x-dsh-part-lengths'].split(',').length, 2)
+  assert.strictEqual(zlib.gunzipSync(dup.raw).toString('utf8'), parts['dup-a'] + '\n;\n' + parts['dup-b'])
+
+  // Aggregate response cap: four 7 MiB parts exceed the 24 MiB ceiling.
+  const bigManifest = {
+    rev: 'm05-big',
+    entries: Array.from({ length: 4 }, (_, i) => ({ id: 'big-' + i, url: 'plugins/??big-' + i + '/client.js&rev=' + String(i + 1).repeat(8), rev: String(i + 1).repeat(8) })),
+    batches: [{
+      phase: 'application',
+      url: 'plugins/??' + [0, 1, 2, 3].map((i) => 'big-' + i + '/client.js').join(',') + '&rev=bbbb0002',
+      rev: 'bbbb0002',
+      entries: [0, 1, 2, 3].map((i) => 'big-' + i)
+    }]
+  }
+  const bigPart = '/*' + 'x'.repeat(7 * 1024 * 1024) + '*/'
+  sharedHandler = (req, res) => {
+    const u = String(req.url || '')
+    if (u === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><html><head><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(bigManifest) + '</script></head><body><div id="root"></div></body></html>')
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+    res.end(bigPart)
+  }
+  await request(SHARED_PORT, { path: '/', headers: { ...headers, accept: 'text/html' } })
+  const tooBig = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers,
+    body: [0, 1, 2, 3].map((i) => ({ id: 'big-' + i, rev: String(i + 1).repeat(8) }))
+  })
+  assert.strictEqual(tooBig.status, 413, 'aggregate bytes over the cap answer 413')
+  assert.strictEqual(tooBig.headers['x-dsh-part-meta'], undefined)
+})
+
+test('gateway: stale batch URLs and single revs are rejected, and non-JS MIME never enters script caches', async () => {
+  const manifest = {
+    rev: 'm06-graph',
+    entries: [
+      { id: 'mime-a', url: 'plugins/??mime-a/client.js&rev=abcde123', rev: 'abcde123' },
+      { id: 'mime-b', url: 'plugins/??mime-b/client.js&rev=abcde456', rev: 'abcde456' }
+    ],
+    batches: [
+      { phase: 'application', url: 'plugins/??mime-a/client.js,mime-b/client.js&rev=abcdef01', rev: 'abcdef01', entries: ['mime-a', 'mime-b'] }
+    ]
+  }
+  let mime = 'application/json'
+  let comboBody = '/*whole-combo*/'
+  sharedHandler = (req, res) => {
+    const u = String(req.url || '')
+    if (u === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><html><head><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(manifest) + '</script></head><body><div id="root"></div></body></html>')
+      return
+    }
+    if (u.startsWith('/plugins/??mime-a/client.js&rev=abcde123') || u.startsWith('/plugins/??mime-b/client.js&rev=abcde456')) {
+      const headers = mime === '' ? {} : { 'content-type': mime }
+      res.writeHead(200, headers)
+      res.end(mime === 'text/html' ? '<!doctype html><html><body>login</body></html>' : '{"not":"javascript"}')
+      return
+    }
+    if (u.startsWith('/plugins/??')) {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end(comboBody)
+      return
+    }
+    res.writeHead(404)
+    res.end('missing')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm06-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie }
+  await request(SHARED_PORT, { path: '/', headers: { ...headers, accept: 'text/html' } })
+
+  const staleBatch = await request(SHARED_PORT, {
+    path: '/plugins/??mime-b/client.js,mime-a/client.js&rev=abcdef01',
+    headers: { ...headers, 'x-dsh-want-parts': '1' }
+  })
+  assert.strictEqual(staleBatch.status, 409, 'reordered batch URL is not the authoritative batch')
+  const staleRev = await request(SHARED_PORT, {
+    path: '/plugins/??mime-a/client.js&rev=ffffffff',
+    headers: { ...headers, 'x-dsh-want-parts': '1' }
+  })
+  assert.strictEqual(staleRev.status, 409, 'stale single rev is rejected')
+
+  for (const bad of ['application/json', 'text/plain', 'text/html', '']) {
+    mime = bad
+    const delta = await request(SHARED_PORT, {
+      method: 'POST',
+      path: '/lan-gate/plugin-delta',
+      headers,
+      body: [{ id: 'mime-a', rev: 'abcde123' }]
+    })
+    assert.strictEqual(delta.status, 502, 'non-JS MIME (' + (bad || 'empty') + ') is rejected before delta assembly')
+    assert.strictEqual(delta.headers['x-dsh-part-meta'], undefined)
+    const combo = await request(SHARED_PORT, {
+      path: '/plugins/??mime-a/client.js,mime-b/client.js&rev=abcdef01',
+      headers: { ...headers, 'x-dsh-want-parts': '1' }
+    })
+    assert.strictEqual(combo.status, 200)
+    assert.strictEqual(combo.headers['x-dsh-part-meta'], undefined, 'non-JS part response is never framed as parts')
+    assert.strictEqual(combo.body, comboBody)
+  }
+})
+
+test('gateway: revoking a device aborts an in-flight plugin-delta upstream load', async () => {
+  const manifest = {
+    rev: 'm04-graph',
+    entries: [{ id: 'hang-a', url: 'plugins/??hang-a/client.js&rev=abcdef12', rev: 'abcdef12' }],
+    batches: [{ phase: 'application', url: 'plugins/??hang-a/client.js&rev=abcdef12', rev: 'abcdef12', entries: ['hang-a'] }]
+  }
+  let partStartedResolve
+  const partStarted = new Promise((resolve) => { partStartedResolve = resolve })
+  let upstreamClosedResolve
+  const upstreamClosed = new Promise((resolve) => { upstreamClosedResolve = resolve })
+  const upstream = http.createServer((req, res) => {
+    if (req.url === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><html><head><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(manifest) + '</script></head><body><div id="root"></div></body></html>')
+      return
+    }
+    if (String(req.url).startsWith('/plugins/??')) {
+      partStartedResolve()
+      req.on('aborted', () => upstreamClosedResolve())
+      res.on('close', () => upstreamClosedResolve())
+      return
+    }
+    res.writeHead(404)
+    res.end('missing')
+  })
+  await new Promise((resolve, reject) => {
+    upstream.on('error', reject)
+    upstream.listen(0, '127.0.0.1', resolve)
+  })
+  const gw = startGateway(0, upstream.address().port)
+  const port = await gw.ready
+  try {
+    const paired = await pairDevice(port, 'm04-phone')
+    const headers = { ...REMOTE_HEADERS, cookie: paired.cookie }
+    await request(port, { path: '/', headers: { ...headers, accept: 'text/html' } })
+    let clientSettledResolve
+    const clientSettled = new Promise((resolve) => { clientSettledResolve = resolve })
+    const req = http.request({
+      host: '127.0.0.1', port, method: 'POST', path: '/lan-gate/plugin-delta',
+      headers: { ...headers, 'content-type': 'application/json' }
+    }, (res) => {
+      let body = ''
+      res.on('data', (c) => { body += c })
+      res.on('end', () => clientSettledResolve({ status: res.statusCode, body }))
+    })
+    req.on('error', (err) => clientSettledResolve({ error: err }))
+    req.end(JSON.stringify([{ id: 'hang-a', rev: 'abcdef12' }]))
+    await partStarted
+    await request(port, { method: 'POST', path: '/lan-gate/action', body: { action: 'revoke', id: paired.id } })
+    await Promise.race([upstreamClosed, new Promise((_, reject) => setTimeout(() => reject(new Error('upstream not aborted')), 2000))])
+    const settled = await Promise.race([clientSettled, new Promise((resolve) => setTimeout(() => resolve({ timeout: true }), 2000))])
+    assert.ok(settled.error || settled.timeout || settled.status !== 200 || !String(settled.body || '').includes('hang-a'), 'revoked request never returns plugin script')
+  } finally {
+    try { upstream.closeAllConnections?.() } catch (e) {}
+    await stopAll({ close: (cb) => upstream.close(cb) }, gw.child)
+  }
 })
 
 test('in-app WebView pre-intercept leaves one-time hosted ticket/grant and handoff credentials unconsumed', async (t) => {
