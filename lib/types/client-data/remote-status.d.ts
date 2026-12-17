@@ -63,6 +63,10 @@ export interface RemoteStatusView {
      * without the field parses to the empty dict — the parts then fall back to
      * the top-level mirror. */
     servers: Readonly<Record<string, RemoteServerStatusView>>;
+    /** Whether the GET body carried a plain `servers` object, even an empty
+     * one. Multi-server payloads must never fall back to the top-level mirror
+     * for a serverId the dict did not answer. */
+    hasServersMap: boolean;
     /** Whether this view comes from a peer-mode node (PG-8/PG-9). */
     peerMode?: boolean;
     /** When this view was parsed off a GET body. */

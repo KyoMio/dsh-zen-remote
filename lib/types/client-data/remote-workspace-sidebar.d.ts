@@ -48,10 +48,10 @@ export declare function resolveRemoteWorkspaceState(annotation: RemoteWorkspaceA
 /**
  * Resolve ONE virtual workspace's server status without letting a multi-server
  * payload fall back to the global mirror (which describes the first pool
- * entry). When `view.servers` carries entries, a missing serverId is a strict
- * miss: the row falls back to its own title annotation or `unknown`. Only a
- * legacy payload without a populated `servers` dict may use the top-level
- * view.
+ * entry). A parsed payload whose body carried a plain `servers` object
+ * (`hasServersMap: true`, even an explicit `{}`) is strict: a missing
+ * serverId falls back to the row's own title annotation or `unknown`. Only a
+ * legacy payload without a `servers` object may use the top-level view.
  */
 export declare function resolveWorkspaceServerStatus(view: RemoteStatusView | undefined, workspaceId: string): RemoteServerStatusLookup;
 export declare function isRemoteWorkspaceOnline(state: RemoteWorkspaceState): boolean;
