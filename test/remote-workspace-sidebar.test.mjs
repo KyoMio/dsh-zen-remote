@@ -123,7 +123,7 @@ test('resolveRemoteWorkspaceState and display combine live status with title ann
   assert.equal(offline.workspaceName, '项目A')
   assert.equal(offline.state, 'offline')
   assert.equal(offline.statusLabel, '离线')
-  assert.equal(offline.showStatusLabel, true)
+  assert.equal(offline.showStatusLabel, false)
   assert.equal(offline.hostName.includes('DSH'), false)
 
   const mismatch = resolveRemoteWorkspaceDisplay({
@@ -136,7 +136,7 @@ test('resolveRemoteWorkspaceState and display combine live status with title ann
   assert.equal(mismatch.workspaceName, 'Project B')
   assert.equal(mismatch.state, 'mismatch')
   assert.equal(mismatch.statusLabel, 'Version mismatch')
-  assert.equal(mismatch.showStatusLabel, true)
+  assert.equal(mismatch.showStatusLabel, false)
   assert.equal(mismatch.hostName.includes('DSH'), false)
 
   assert.equal(resolveRemoteWorkspaceState('none', { state: 'online', versionMismatch: false }), 'online')
@@ -159,7 +159,8 @@ test('resolveRemoteWorkspaceState and display combine live status with title ann
     showLabel: false,
   })
   assert.equal(describeRemoteWorkspaceState('offline', 'en').label, 'Offline')
-  assert.equal(describeRemoteWorkspaceState('revoked', 'en').showLabel, true)
+  assert.equal(describeRemoteWorkspaceState('revoked', 'en').showLabel, false)
+  assert.equal(describeRemoteWorkspaceState('unknown', 'zh').showLabel, false)
   assert.equal(describeRemoteWorkspaceState('unknown', 'zh').label, '未知')
   assert.equal(describeRemoteWorkspaceState('unknown', 'en').label, 'Unknown')
 })
@@ -189,7 +190,7 @@ test('M28: multi-server status lookup is strict per serverId; only legacy payloa
   assert.equal(display.workspaceName, 'Workspace B')
   assert.equal(display.state, 'unknown')
   assert.equal(display.statusLabel, '未知')
-  assert.equal(display.showStatusLabel, true)
+  assert.equal(display.showStatusLabel, false)
 
   const annotatedOffline = resolveRemoteWorkspaceDisplay({
     workspaceId: 'zr~b2c3d4e5~ws-b',
@@ -295,7 +296,7 @@ test('formatRelativeTime renders compact zh/en timestamps', () => {
   assert.equal(normalizeSidebarLang(undefined), 'zh')
 })
 
-test('REMOTE_WORKSPACE_SIDEBAR_CSS covers host pill, right-side status, header, time and dark theme', () => {
+test('REMOTE_WORKSPACE_SIDEBAR_CSS covers host pill, right-side pulse status dots, header, time and dark theme', () => {
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-decor="meta"\][\s\S]*?flex-direction:\s*row/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-decor="host"\]/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-decor="status"\]/)
@@ -304,6 +305,20 @@ test('REMOTE_WORKSPACE_SIDEBAR_CSS covers host pill, right-side status, header, 
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-sess-decor="time"\][\s\S]*?margin-left:\s*auto/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /html\[data-ds-theme-source="dark"\]/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /prefers-color-scheme:\s*dark/)
+  // Four states are distinguished by dot color and pulse motion, never a text label.
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /@keyframes zr-ws-pulse-online/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /@keyframes zr-ws-pulse-unknown/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /zr-ws-pulse-online 2\.4s ease-out infinite/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /zr-ws-pulse-unknown 2\.2s ease-in-out infinite/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /prefers-reduced-motion:\s*reduce[\s\S]*?animation:\s*none/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /#16a34a/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /#22c55e/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /#d97706/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /#fbbf24/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /#dc2626/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /#f87171/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-meta="1"\],\s*\[data-zr-ws-status="1"\][\s\S]*?overflow:\s*visible/)
+  assert.equal(REMOTE_WORKSPACE_SIDEBAR_CSS.includes('status-label'), false)
   // No child-combinator depth guessing or nested :has().
   assert.equal(REMOTE_WORKSPACE_SIDEBAR_CSS.includes('>'), false)
   assert.equal(REMOTE_WORKSPACE_SIDEBAR_CSS.includes(':has('), false)
@@ -909,12 +924,14 @@ test('desktop client role decorates remote workspace rows, header and session ti
   assert.equal(offlineHost.textContent.includes('DSH'), false)
   assert.equal(offlineHost.children.length, 0, 'status indicator is not nested inside the host pill')
   assert.ok(offlineMeta.children.indexOf(offlineHost) < offlineMeta.children.indexOf(offlineStatus), 'status is to the right of the host pill')
+  assert.equal(offlineStatus.getAttribute('role'), 'img')
   assert.equal(offlineStatus.getAttribute(WS_STATE_ATTR), 'offline')
   assert.equal(offlineStatus.getAttribute('title'), '离线')
   assert.equal(offlineStatus.getAttribute('aria-label'), '离线')
-  const offlineLabel = offlineStatus.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'status-label')
-  assert.equal(offlineLabel.textContent, '离线')
-  const offlineDot = offlineStatus.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'dot')
+  assert.equal(offlineStatus.textContent, '', 'offline state shows no visible text label')
+  assert.equal(offlineStatus.children.length, 1)
+  const offlineDot = offlineStatus.children[0]
+  assert.equal(offlineDot.getAttribute(WS_DECOR_ATTR), 'dot')
   assert.equal(offlineDot.getAttribute('aria-hidden'), 'true')
   assert.equal(fixture.offlineRow.getAttribute(WS_ROW_ATTR), '1')
   assert.equal(fixture.offlineRow.getAttribute(WS_STATE_ATTR), 'offline')
@@ -926,7 +943,11 @@ test('desktop client role decorates remote workspace rows, header and session ti
   const onlineStatus = onlineMeta.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'status')
   assert.equal(onlineHost.textContent, 'Studio2')
   assert.equal(onlineStatus.getAttribute(WS_STATE_ATTR), 'online')
-  assert.equal(onlineStatus.children.some((el) => el.getAttribute(WS_DECOR_ATTR) === 'status-label'), false)
+  assert.equal(onlineStatus.getAttribute('title'), '在线')
+  assert.equal(onlineStatus.getAttribute('aria-label'), '在线')
+  assert.equal(onlineStatus.textContent, '')
+  assert.equal(onlineStatus.children.length, 1)
+  assert.equal(onlineStatus.children[0].getAttribute(WS_DECOR_ATTR), 'dot')
   assert.equal(fixture.onlineRow.getAttribute(WS_STATE_ATTR), 'online')
 
   // Hidden remote row is decorated but excluded from the visible header count.
@@ -956,7 +977,7 @@ test('desktop client role decorates remote workspace rows, header and session ti
   assert.equal(styles.length, 1)
   assert.equal(styles[0].textContent, REMOTE_WORKSPACE_SIDEBAR_CSS)
 
-  // Live status update flips state, removes the offline label and updates header count.
+  // Live status update flips state, keeps the dot-only indicator and updates header count.
   const nextView = makeView()
   nextView.servers.a1b2c3d4 = { state: 'online', versionMismatch: false, serverName: 'MacStudio', bridgedPlugins: [] }
   statusStore.setView(nextView)
@@ -965,7 +986,10 @@ test('desktop client role decorates remote workspace rows, header and session ti
   const updatedStatus = fixture.offlineRow.querySelectorAll(`[${WS_DECOR_ATTR}="status"]`)[0]
   assert.equal(updatedStatus.getAttribute(WS_STATE_ATTR), 'online')
   assert.equal(updatedStatus.getAttribute('title'), '在线')
-  assert.equal(updatedStatus.children.some((el) => el.getAttribute(WS_DECOR_ATTR) === 'status-label'), false)
+  assert.equal(updatedStatus.getAttribute('aria-label'), '在线')
+  assert.equal(updatedStatus.textContent, '')
+  assert.equal(updatedStatus.children.length, 1)
+  assert.equal(updatedStatus.children[0].getAttribute(WS_DECOR_ATTR), 'dot')
   assert.match(header.textContent, /2 \/ 2 在线/)
 
   // Live session snapshot update refreshes the relative timestamp.
@@ -980,6 +1004,92 @@ test('desktop client role decorates remote workspace rows, header and session ti
   assert.equal(fixture.onlineSessionRow.querySelectorAll(`[${SESS_TIME_ATTR}]`)[0].textContent, '3 天前')
 
   for (const stop of cleanups) stop()
+})
+
+test('remote workspace status indicators render only a dot for online, offline, unknown and revoked', async (t) => {
+  const env = setupEnvironment(t)
+  const tree = env.doc.createElement('div')
+  tree.setAttribute('role', 'tree')
+  env.doc.body.appendChild(tree)
+  const section = env.doc.createElement('div')
+  tree.appendChild(section)
+  const entries = [
+    { state: 'online', host: 'MacStudio', tooltip: '在线', key: 'zr~a1b2c3d4~ws-online', title: 'MacStudio · 项目A' },
+    { state: 'offline', host: 'RemoteB', tooltip: '离线', key: 'zr~c3d4e5f6~ws-offline', title: 'RemoteB · 项目B（离线）' },
+    { state: 'unknown', host: 'RemoteD', tooltip: '未知', key: 'zr~b2c3d4e5~ws-unknown', title: 'RemoteD · 项目C' },
+    { state: 'revoked', host: 'RemoteC', tooltip: '令牌已吊销', key: 'zr~d4e5f6a7~ws-revoked', title: 'RemoteC · 项目D（已撤销）' },
+  ].map((entry) => ({
+    ...entry,
+    row: appendTextRow(section, 'div', {
+      role: 'treeitem',
+      'data-row-key': `workspace:${entry.key}`,
+    }, entry.title),
+  }))
+  const wsList = makeList(() => ({
+    items: entries.map((entry) => ({ workspaceId: entry.key, title: entry.title, sessionIds: [] })),
+  }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore({
+    state: 'online',
+    versionMismatch: false,
+    serverName: 'MacStudio',
+    closed: {},
+    bridgedPlugins: [],
+    servers: {
+      a1b2c3d4: { state: 'online', versionMismatch: false, serverName: 'MacStudio', bridgedPlugins: [] },
+      c3d4e5f6: { state: 'offline', versionMismatch: false, serverName: 'RemoteB', bridgedPlugins: [] },
+      d4e5f6a7: { state: 'revoked', versionMismatch: false, serverName: 'RemoteC', bridgedPlugins: [] },
+    },
+    asOf: 0,
+  })
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    ...desktopOptions(),
+  })
+  await flush()
+
+  let onlineStatus = null
+  for (const entry of entries) {
+    assert.equal(entry.row.getAttribute(WS_ROW_ATTR), '1')
+    assert.equal(entry.row.getAttribute(WS_STATE_ATTR), entry.state)
+    const meta = entry.row.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'meta')
+    assert.notEqual(meta, undefined)
+    assert.equal(meta.getAttribute(WS_META_ATTR), '1')
+    const host = meta.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'host')
+    const status = meta.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'status')
+    assert.ok(meta.children.indexOf(host) < meta.children.indexOf(status), `${entry.state} status stays right of the host pill`)
+    assert.equal(host.textContent, entry.host)
+    assert.equal(host.textContent.includes('DSH'), false)
+    assert.equal(status.getAttribute('data-zr-ws-status'), '1')
+    assert.equal(status.getAttribute('role'), 'img')
+    assert.equal(status.getAttribute(WS_STATE_ATTR), entry.state)
+    assert.equal(status.getAttribute('title'), entry.tooltip)
+    assert.equal(status.getAttribute('aria-label'), entry.tooltip)
+    assert.equal(status.textContent, '', `${entry.state} renders no visible text label`)
+    assert.equal(status.children.length, 1, `${entry.state} renders only the dot`)
+    assert.equal(status.children[0].getAttribute(WS_DECOR_ATTR), 'dot')
+    assert.equal(status.children[0].getAttribute('aria-hidden'), 'true')
+    if (entry.state === 'online') onlineStatus = status
+  }
+
+  // A legacy text-label node is removed on the next sync; only the dot remains.
+  const legacyLabel = env.doc.createElement('span')
+  legacyLabel.setAttribute(WS_DECOR_ATTR, 'status-label')
+  legacyLabel.textContent = '在线'
+  onlineStatus.appendChild(legacyLabel)
+  wsList.fire()
+  await flush()
+  assert.equal(onlineStatus.children.length, 1)
+  assert.equal(onlineStatus.children[0].getAttribute(WS_DECOR_ATTR), 'dot')
+  assert.equal(onlineStatus.textContent, '')
 })
 
 test('React re-renders do not break titles or duplicate decorations', async (t) => {
@@ -2951,4 +3061,122 @@ test('M29/M30: removing one title span without takeRecords restores it while ano
   assert.equal(rowB.isConnected, true)
   assert.equal(spanB.textContent, 'Project B')
   assert.equal(spanB.getAttribute(WS_TITLE_ATTR), '1')
+})
+
+test('M29/M30 F09: host-rewritten title keeps its text and loses its marker without takeRecords', async (t) => {
+  const env = setupEnvironment(t)
+
+  const sidebar = env.doc.createElement('div')
+  env.doc.body.appendChild(sidebar)
+  const tree = env.doc.createElement('div')
+  tree.setAttribute('role', 'tree')
+  sidebar.appendChild(tree)
+  const section = env.doc.createElement('div')
+  tree.appendChild(section)
+  const remoteRow = appendTextRow(section, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:zr~a1b2c3d4~ws-1',
+  }, 'MacStudio · 项目A（离线）')
+
+  const wsList = makeList(() => ({
+    items: [
+      { workspaceId: 'zr~a1b2c3d4~ws-1', title: 'MacStudio · 项目A（离线）', sessionIds: [] },
+    ],
+  }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView())
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    ...desktopOptions(),
+  })
+  await flush()
+
+  const span = textSpanOf(remoteRow)
+  assert.equal(span.textContent, '项目A')
+  assert.equal(span.getAttribute(WS_TITLE_ATTR), '1')
+  const observer = env.activeObservers()[0]
+  observer.takeRecords = undefined
+
+  wsList.fire()
+  span.textContent = '宿主自定义标题'
+  span.remove()
+  section.removeChild(remoteRow)
+  sidebar.remove()
+  await flush()
+
+  assert.equal(span.isConnected, false)
+  assert.equal(span.textContent, '宿主自定义标题')
+  assert.equal(span.getAttribute(WS_TITLE_ATTR), null)
+
+  remoteRow.appendChild(span)
+  section.appendChild(remoteRow)
+  sidebar.appendChild(tree)
+  env.doc.body.appendChild(sidebar)
+  for (const stop of cleanups) stop()
+  assert.equal(span.textContent, '宿主自定义标题')
+  assert.equal(span.getAttribute(WS_TITLE_ATTR), null)
+})
+
+test('M29/M30 F09: a clean title host with no titleRestores entry still loses its marker without takeRecords', async (t) => {
+  const env = setupEnvironment(t)
+
+  const sidebar = env.doc.createElement('div')
+  env.doc.body.appendChild(sidebar)
+  const tree = env.doc.createElement('div')
+  tree.setAttribute('role', 'tree')
+  sidebar.appendChild(tree)
+  const section = env.doc.createElement('div')
+  tree.appendChild(section)
+  const remoteRow = appendTextRow(section, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:zr~a1b2c3d4~ws-1',
+  }, '项目A')
+
+  const stats = []
+  const wsList = makeList(() => ({
+    items: [
+      { workspaceId: 'zr~a1b2c3d4~ws-1', title: 'MacStudio · 项目A（离线）', sessionIds: [] },
+    ],
+  }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView())
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    onSync: (syncStats) => stats.push(syncStats),
+    ...desktopOptions(),
+  })
+  await flush()
+
+  const span = textSpanOf(remoteRow)
+  assert.equal(span.textContent, '项目A')
+  assert.equal(span.getAttribute(WS_TITLE_ATTR), '1')
+  assert.equal(stats.length > 0, true)
+  assert.equal(stats[stats.length - 1].titleRestores, 0)
+  const observer = env.activeObservers()[0]
+  observer.takeRecords = undefined
+
+  wsList.fire()
+  span.remove()
+  section.removeChild(remoteRow)
+  sidebar.remove()
+  await flush()
+
+  assert.equal(span.isConnected, false)
+  assert.equal(span.getAttribute(WS_TITLE_ATTR), null)
 })

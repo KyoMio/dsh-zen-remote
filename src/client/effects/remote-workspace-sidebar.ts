@@ -404,6 +404,7 @@ export function installRemoteWorkspaceSidebar(
     let hasRemoteRows = false
     let hasDecorations = false
     const titleRestores = new Map<Text, TitleRestore>()
+    const markedTitleHosts = new Set<Element>()
 
     const reportSync = (stats: RemoteWorkspaceSidebarSyncStats): void => {
       options.onSync?.(stats)
@@ -478,6 +479,19 @@ export function installRemoteWorkspaceSidebar(
       for (const attr of RESIDUE_ATTRS) el.removeAttribute(attr)
     }
 
+    const clearTitleHostMarker = (host: Element): void => {
+      if (host.getAttribute(WS_TITLE_ATTR) !== null) host.removeAttribute(WS_TITLE_ATTR)
+      markedTitleHosts.delete(host)
+    }
+
+    const pruneTitleHosts = (activeHosts?: ReadonlySet<Element>, root?: Element): void => {
+      for (const host of Array.from(markedTitleHosts)) {
+        if (root !== undefined && host !== root && !root.contains(host)) continue
+        if (activeHosts !== undefined && activeHosts.has(host) && host.isConnected) continue
+        clearTitleHostMarker(host)
+      }
+    }
+
     const cleanRemovedSubtree = (root: Element): void => {
       for (const [node, record] of Array.from(titleRestores)) {
         if (root.contains(node)) {
@@ -485,6 +499,7 @@ export function installRemoteWorkspaceSidebar(
           titleRestores.delete(node)
         }
       }
+      pruneTitleHosts(undefined, root)
       for (const el of Array.from(root.querySelectorAll(`[${WS_DECOR_ATTR}]`))) el.remove()
       for (const el of Array.from(root.querySelectorAll(`[${SESS_DECOR_ATTR}]`))) el.remove()
       for (const el of Array.from(root.querySelectorAll(`[${HEADER_ATTR}]`))) el.remove()
@@ -533,7 +548,7 @@ export function installRemoteWorkspaceSidebar(
         if (!activeRows.workspace.has(el)) el.removeAttribute(WS_STATE_ATTR)
       }
       for (const el of Array.from(tree.querySelectorAll(`[${WS_TITLE_ATTR}]`))) {
-        if (!activeRows.titleHosts.has(el)) el.removeAttribute(WS_TITLE_ATTR)
+        if (!activeRows.titleHosts.has(el)) clearTitleHostMarker(el)
       }
       for (const el of Array.from(tree.querySelectorAll(`[${REMOTE_ROW_LEGACY_ATTR}]`))) {
         if (!activeRows.workspace.has(el)) el.removeAttribute(REMOTE_ROW_LEGACY_ATTR)
@@ -559,6 +574,7 @@ export function installRemoteWorkspaceSidebar(
       if (tree !== undefined && tree.isConnected) {
         sweepStale(tree, keepRows ?? { workspace: new Set(), session: new Set(), titleHosts: new Set() })
       }
+      pruneTitleHosts(keepRows?.titleHosts)
       headerEl?.remove()
       headerEl = undefined
       restoreTitles(keepRows?.workspace)
@@ -581,6 +597,7 @@ export function installRemoteWorkspaceSidebar(
         restoreTitleRecord(node, record, false)
         titleRestores.delete(node)
       }
+      pruneTitleHosts()
       ensureStatusSubscription(false)
       ensureTimer(false)
       titleRestores.clear()
@@ -636,19 +653,8 @@ export function installRemoteWorkspaceSidebar(
         dot.setAttribute('aria-hidden', 'true')
         status.insertBefore(dot, status.firstChild ?? null)
       }
-
-      let label = directChildWithAttr(status, WS_DECOR_ATTR, 'status-label')
-      if (description.showLabel) {
-        if (label === null) {
-          label = document.createElement('span')
-          label.setAttribute(WS_DECOR_ATTR, 'status-label')
-          label.setAttribute('aria-hidden', 'true')
-          status.appendChild(label)
-        }
-        if (label.textContent !== description.label) label.textContent = description.label
-      } else if (label !== null) {
-        label.remove()
-      }
+      const label = directChildWithAttr(status, WS_DECOR_ATTR, 'status-label')
+      if (label !== null) label.remove()
 
       if (meta.parentElement !== row) row.appendChild(meta)
     }
@@ -1317,6 +1323,7 @@ export function installRemoteWorkspaceSidebar(
               const titleHost = textNode.parentElement
               if (titleHost !== null) {
                 titleHosts.add(titleHost)
+                markedTitleHosts.add(titleHost)
                 setAttributeIfChanged(titleHost, WS_TITLE_ATTR, '1')
               }
               const current = (textNode.nodeValue ?? '').trim()
@@ -1366,6 +1373,7 @@ export function installRemoteWorkspaceSidebar(
             session: activeSessionRows,
             titleHosts,
           })
+          pruneTitleHosts(titleHosts)
           hasRemoteRows = true
           hasDecorations = true
           reportSync({

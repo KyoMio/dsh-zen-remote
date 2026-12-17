@@ -190,7 +190,7 @@ export function describeRemoteWorkspaceState(state: RemoteWorkspaceState, lang: 
     state,
     label: text,
     tooltip: text,
-    showLabel: state !== 'online',
+    showLabel: false,
   }
 }
 
