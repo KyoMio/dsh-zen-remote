@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { mkdtemp, mkdir, readFile, readdir, rm, symlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { UPLOAD_DIR, handleUpload, safeUploadName, sameOriginPost } from '../lib/index.js'
+import { UPLOAD_DIR, compactUploadName, handleUpload, safeUploadName, sameOriginPost } from '../lib/index.js'
 import {
   UPLOAD_DIR as CLIENT_UPLOAD_DIR,
   UPLOAD_ROUTE,
@@ -15,7 +16,10 @@ import {
   leafOf,
   mentionsIn,
   middleEllipsis,
+  originalNameFor,
   parseUploadResponse,
+  releaseThumbnailsExcept,
+  rememberOriginalName,
   uploadErrorSummary,
   uploadUrl,
   writeMention,
@@ -102,6 +106,147 @@ test('attach-upload client pure helpers: URLs, draft mentions, writeMention, chi
   assert.ok(long.includes('…'))
 })
 
+test('draftWithoutMention respects right boundaries: prefix-related and extensionless duplicate mentions', () => {
+  const base = `${CLIENT_UPLOAD_DIR}/file-b9a9`
+  const dup1 = `${base}-1`
+  const dup2 = `${base}-2`
+
+  // Removing the shorter token must never eat the prefix of a longer mention.
+  assert.equal(draftWithoutMention(`@${dup1} `, base), `@${dup1} `)
+  assert.equal(draftWithoutMention(`@${dup1}`, base), `@${dup1}`)
+  assert.equal(draftWithoutMention(`read @${dup2} please`, base), `read @${dup2} please`)
+
+  // Both directions in one draft remove only the requested token and its single space.
+  const mixed = `keep @${base} and @${dup1} end`
+  assert.equal(draftWithoutMention(mixed, base), `keep and @${dup1} end`)
+  assert.equal(draftWithoutMention(mixed, dup1), `keep @${base} and end`)
+  assert.equal(draftWithoutMention(`@${base} @${dup1} `, dup1), `@${base} `)
+  assert.equal(draftWithoutMention(`@${base} @${dup1} `, base), `@${dup1} `)
+
+  // Newlines and tabs still bound a mention without swallowing the whitespace.
+  assert.equal(draftWithoutMention(`line @${base}\nnext`, base), 'line \nnext')
+  assert.equal(draftWithoutMention(`@${base}\tnext`, base), '\tnext')
+})
+
+test('attach-upload original-name cache: display fallback, pruning, selective mention removal', () => {
+  const first = `${CLIENT_UPLOAD_DIR}/quarter-faa8.pdf`
+  const second = `${CLIENT_UPLOAD_DIR}/report-b3c1.pdf`
+  assert.equal(originalNameFor(first), undefined)
+  assert.equal(originalNameFor(second), undefined)
+
+  rememberOriginalName(first, 'quarterly-revenue-breakdown-2026.pdf')
+  rememberOriginalName(second, '报告-第二版.docx')
+  assert.equal(originalNameFor(first), 'quarterly-revenue-breakdown-2026.pdf')
+  assert.equal(originalNameFor(second), '报告-第二版.docx')
+
+  // Draft text stays the single source of truth: only @.dsh-uploads/<leaf> tokens.
+  let draft = draftWithMention(draftWithMention('please review', first), second)
+  assert.equal(draft, `please review @${first} @${second} `)
+  assert.deepEqual(mentionsIn(draft), [first, second])
+
+  // Removing one chip drops only its own token and leaves the other intact.
+  draft = draftWithoutMention(draft, first)
+  assert.equal(draft, `please review @${second} `)
+  assert.deepEqual(mentionsIn(draft), [second])
+  assert.ok(!draft.includes(first))
+  assert.ok(draft.includes(`@${second}`))
+
+  // The cache is pruned with the same live-mention list as the thumbnails.
+  releaseThumbnailsExcept(mentionsIn(draft))
+  assert.equal(originalNameFor(first), undefined)
+  assert.equal(originalNameFor(second), '报告-第二版.docx')
+
+  // Empty browser names never overwrite a remembered label.
+  rememberOriginalName(second, '')
+  assert.equal(originalNameFor(second), '报告-第二版.docx')
+  releaseThumbnailsExcept([])
+  assert.equal(originalNameFor(second), undefined)
+})
+
+test('MobileAttachChips renders original filenames in title, remove label and file chip text without DOM edits', (t) => {
+  const savedDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  t.after(() => {
+    if (savedDocument === undefined) delete globalThis.document
+    else Object.defineProperty(globalThis, 'document', savedDocument)
+  })
+  const bundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const patched = bundle.replace(
+    '__modules["client/index.js"](__localRequire, module, module.exports);',
+    'return { chips: __localRequire("./client/MobileAttachChips.js"), upload: __localRequire("./client/attach-upload.js") };',
+  )
+  const jsxNodes = []
+  const stubs = {
+    react: { useEffect: (fn) => { fn() } },
+    'react/jsx-runtime': {
+      jsx: (type, props) => { const node = { type, props }; jsxNodes.push(node); return node },
+      jsxs: (type, props) => { const node = { type, props }; jsxNodes.push(node); return node },
+      Fragment: Symbol('Fragment'),
+    },
+    '@deepseek-ai/dsh-client-ui-primitives': {
+      IconCloseFillRegular: () => null,
+      IconPaperclipOutlineRegular: () => null,
+    },
+  }
+  let loaded
+  new Function('window', patched)({
+    __ModuleLoader__: {
+      load(reg) {
+        loaded = reg.factory((id) => stubs[id] ?? {})
+      },
+    },
+  })
+  assert.ok(loaded?.chips?.MobileAttachChips, 'MobileAttachChips module must load from lib/client.js')
+
+  const first = `${CLIENT_UPLOAD_DIR}/quarter-faa8.pdf`
+  const second = `${CLIENT_UPLOAD_DIR}/report-b3c1.pdf`
+  loaded.upload.rememberOriginalName(first, 'quarterly-revenue-breakdown-2026.pdf')
+  loaded.upload.rememberOriginalName(second, '报告-第二版.docx')
+  const draft = `look @${first} @${second} `
+  let written
+  const tree = loaded.chips.MobileAttachChips({
+    t: (key, params) => `${key}:${params?.name ?? ''}`,
+    useInput: (selector) => selector({ draft }),
+    inputActions: { setDraft: (text) => { written = text } },
+  })
+
+  const chips = jsxNodes.filter((node) => node.props?.['data-mobile-nav'] === 'attach-chip')
+  assert.equal(chips.length, 2)
+  assert.deepEqual(
+    chips.map((chip) => chip.props.title),
+    ['quarterly-revenue-breakdown-2026.pdf', '报告-第二版.docx'],
+  )
+  assert.deepEqual(
+    chips.map((chip) => chip.props['data-kind']),
+    ['file', 'file'],
+  )
+
+  const removeButtons = jsxNodes.filter((node) => node.type === 'button' && node.props?.['data-mobile-nav'] === 'attach-chip-remove')
+  assert.equal(removeButtons.length, 2)
+  assert.deepEqual(
+    removeButtons.map((button) => button.props['aria-label']),
+    [
+      'attachRemove:quarterly-revenue-breakdown-2026.pdf',
+      'attachRemove:报告-第二版.docx',
+    ],
+  )
+
+  const fileLabels = jsxNodes.filter((node) => node.props?.['data-mobile-nav'] === 'attach-chip-name')
+  assert.deepEqual(
+    fileLabels.map((label) => label.props.children),
+    [
+      middleEllipsis('quarterly-revenue-breakdown-2026.pdf'),
+      middleEllipsis('报告-第二版.docx'),
+    ],
+  )
+
+  // The × drops only its own @.dsh-uploads/<leaf> token through the draft writer.
+  removeButtons[0].props.onClick()
+  assert.equal(written, `look @${second} `)
+  assert.deepEqual(mentionsIn(written), [second])
+  assert.ok(!written.includes(first))
+  assert.equal(globalThis.document, undefined)
+})
+
 test('upload endpoint pure helpers: safeUploadName and sameOriginPost', () => {
   assert.equal(safeUploadName('../../etc/passwd'), 'passwd')
   assert.equal(safeUploadName('..\\..\\windows\\system32\\evil.dll'), 'evil.dll')
@@ -122,6 +267,169 @@ test('upload endpoint pure helpers: safeUploadName and sameOriginPost', () => {
   assert.equal(sameOriginPost({ headers: { origin: 'https://evil.example', host: '127.0.0.1:3080' } }), false)
   assert.equal(sameOriginPost({ headers: { 'sec-fetch-site': 'cross-site' } }), false)
   assert.equal(sameOriginPost({ headers: { 'sec-fetch-site': 'same-origin' } }), true)
+})
+
+test('compactUploadName preserves short leaves and compacts long ASCII/CJK leaves deterministically', () => {
+  const shortNames = ['notes.txt', '照片_(1).png', 'a'.repeat(12), '1234567890.abcd']
+  for (const name of shortNames) {
+    assert.ok(Buffer.byteLength(name) <= 16, `${name} should be within the short-name budget`)
+    assert.equal(compactUploadName(name), name)
+  }
+  const exactly16 = `${'a'.repeat(12)}.txt`
+  assert.equal(Buffer.byteLength(exactly16), 16)
+  assert.equal(compactUploadName(exactly16), exactly16)
+
+  const longAscii = safeUploadName('quarterly-revenue-breakdown-2026.pdf')
+  const compactAscii = compactUploadName(longAscii)
+  assert.ok(Buffer.byteLength(compactAscii) <= 16)
+  assert.match(compactAscii, /^[A-Za-z0-9._-]+-[0-9a-f]{4}\.pdf$/)
+  assert.ok(compactAscii.startsWith('quarter'))
+  assert.equal(compactUploadName(longAscii), compactAscii, 'compaction is deterministic')
+  assert.equal(compactUploadName(compactAscii), compactAscii, 'already-compacted names are stable')
+
+  const seventeen = `${'a'.repeat(13)}.txt`
+  assert.equal(Buffer.byteLength(seventeen), 17)
+  const compact17 = compactUploadName(seventeen)
+  assert.ok(Buffer.byteLength(compact17) <= 16)
+  assert.match(compact17, /^[A-Za-z0-9._-]+-[0-9a-f]{4}\.txt$/)
+
+  const longCjk = safeUploadName(`${'照片'.repeat(10)}.png`)
+  assert.ok(Buffer.byteLength(longCjk) > 16)
+  const compactCjk = compactUploadName(longCjk)
+  assert.ok(Buffer.byteLength(compactCjk) <= 16)
+  assert.match(compactCjk, /^file-[0-9a-f]{4}\.png$/)
+  assert.ok(/^[\x20-\x7e]+$/u.test(compactCjk), 'compacted leaf is ASCII-only')
+  assert.ok(!compactCjk.startsWith('.'))
+
+  const compactCjkNoExt = compactUploadName(safeUploadName('照片'.repeat(10)))
+  assert.ok(Buffer.byteLength(compactCjkNoExt) <= 16)
+  assert.match(compactCjkNoExt, /^file-[0-9a-f]{4}$/)
+
+  const longCjkExt = safeUploadName('季度财务工作报告.表格')
+  assert.ok(Buffer.byteLength(longCjkExt) > 16)
+  const compactCjkExt = compactUploadName(longCjkExt)
+  assert.equal(compactCjkExt, 'file-c4d9.表格')
+  assert.equal(Buffer.byteLength(compactCjkExt), 16)
+  assert.ok(compactCjkExt.endsWith('.表格'))
+  assert.ok(compactCjkExt.startsWith('file-'))
+
+  const asciiStemCjkExt = compactUploadName(safeUploadName('quarterly-report-2026.表格'))
+  assert.ok(Buffer.byteLength(asciiStemCjkExt) <= 16)
+  assert.match(asciiStemCjkExt, /^[A-Za-z0-9_-]+-[0-9a-f]{4}\.表格$/u)
+
+  const alpha = compactUploadName(safeUploadName('report-alpha-2026-final.pdf'))
+  const bravo = compactUploadName(safeUploadName('report-bravo-2026-final.pdf'))
+  assert.notEqual(alpha, bravo, 'distinct long names hash to distinct leaves')
+  const digestOf = (compact) => /-([0-9a-f]{4})(?:\.[^.]+)?$/.exec(compact)?.[1]
+  assert.notEqual(digestOf(alpha), digestOf(bravo))
+
+  const reservedLong = compactUploadName(safeUploadName(`CON.${'x'.repeat(30)}.txt`))
+  assert.ok(!/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu.test(reservedLong))
+  assert.ok(!reservedLong.startsWith('.'))
+
+  const hugeExtension = compactUploadName(safeUploadName(`x.${'y'.repeat(20)}`))
+  assert.ok(Buffer.byteLength(hugeExtension) <= 16)
+  assert.ok(hugeExtension.startsWith('x-'))
+})
+
+test('upload endpoint compacts long leaf names while preserving extensions and openUnique suffixes', async (t) => {
+  const MAX_BYTES = 4096
+  const workspace = await mkdtemp(join(tmpdir(), 'mnav-compact-'))
+  t.after(() => rm(workspace, { recursive: true, force: true }))
+  const ctx = {
+    sessions: { get: (id) => (id === 'session-live' ? { header: { cwd: workspace } } : undefined) },
+    logger: { warn: () => {} },
+  }
+  const server = createServer((req, res) => {
+    void handleUpload(ctx, MAX_BYTES, req, res)
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const base = `http://127.0.0.1:${server.address().port}`
+  async function post(name, body) {
+    const query = new URLSearchParams({ session: 'session-live', name })
+    const response = await fetch(`${base}/_dsh/mobile-nav/upload?${query}`, {
+      method: 'POST',
+      headers: { origin: base, 'content-type': 'application/octet-stream' },
+      body,
+    })
+    return { status: response.status, body: await response.json() }
+  }
+
+  const short = await post('notes.txt', 'short')
+  assert.equal(short.status, 201)
+  assert.equal(short.body.filename, 'notes.txt')
+  assert.equal(short.body.relPath, `${UPLOAD_DIR}/notes.txt`)
+
+  const shortCjk = await post('照片_(1).png', 'short-cjk')
+  assert.equal(shortCjk.status, 201)
+  assert.equal(shortCjk.body.filename, '照片_(1).png')
+
+  const longName = 'quarterly-revenue-breakdown-2026.pdf'
+  const expected = compactUploadName(safeUploadName(longName))
+  assert.equal(expected, 'quarter-faa8.pdf')
+  const first = await post(longName, 'first-long')
+  assert.equal(first.status, 201)
+  assert.equal(first.body.filename, expected)
+  assert.equal(first.body.relPath, `${UPLOAD_DIR}/${expected}`)
+  assert.ok(Buffer.byteLength(first.body.filename) <= 16)
+  assert.match(first.body.filename, /^[A-Za-z0-9._-]+-[0-9a-f]{4}\.pdf$/)
+  assert.equal(await readFile(join(workspace, UPLOAD_DIR, expected), 'utf8'), 'first-long')
+
+  const duplicate = await post(longName, 'second-long')
+  assert.equal(duplicate.status, 201)
+  assert.equal(duplicate.body.filename, 'quart-faa8-1.pdf')
+  assert.equal(duplicate.body.relPath, `${UPLOAD_DIR}/quart-faa8-1.pdf`)
+  assert.equal(await readFile(join(workspace, UPLOAD_DIR, 'quart-faa8-1.pdf'), 'utf8'), 'second-long')
+
+  const duplicateAgain = await post(longName, 'third-long')
+  assert.equal(duplicateAgain.status, 201)
+  assert.equal(duplicateAgain.body.filename, 'quart-faa8-2.pdf')
+  assert.equal(await readFile(join(workspace, UPLOAD_DIR, 'quart-faa8-2.pdf'), 'utf8'), 'third-long')
+  for (const result of [first, duplicate, duplicateAgain]) {
+    assert.ok(
+      Buffer.byteLength(result.body.filename) <= 16,
+      `duplicate compacted leaf ${result.body.filename} must stay <= 16 bytes`,
+    )
+  }
+
+  const otherName = 'report-bravo-2026-final.pdf'
+  const otherExpected = compactUploadName(safeUploadName(otherName))
+  assert.notEqual(otherExpected, expected)
+  const other = await post(otherName, 'other-long')
+  assert.equal(other.status, 201)
+  assert.equal(other.body.filename, otherExpected)
+
+  const longCjk = await post(`${'照片'.repeat(10)}.png`, 'long-cjk')
+  assert.equal(longCjk.status, 201)
+  assert.ok(Buffer.byteLength(longCjk.body.filename) <= 16)
+  assert.match(longCjk.body.filename, /^file-[0-9a-f]{4}\.png$/)
+  assert.equal(await readFile(join(workspace, UPLOAD_DIR, longCjk.body.filename), 'utf8'), 'long-cjk')
+
+  const longCjkExtName = '季度财务工作报告.表格'
+  const cjkExtFirst = await post(longCjkExtName, 'cjk-ext-1')
+  assert.equal(cjkExtFirst.status, 201)
+  assert.equal(cjkExtFirst.body.filename, 'file-c4d9.表格')
+  assert.equal(Buffer.byteLength(cjkExtFirst.body.filename), 16)
+  assert.equal(await readFile(join(workspace, UPLOAD_DIR, 'file-c4d9.表格'), 'utf8'), 'cjk-ext-1')
+  const cjkExtDup = await post(longCjkExtName, 'cjk-ext-2')
+  assert.equal(cjkExtDup.status, 201)
+  assert.equal(cjkExtDup.body.filename, 'fi-c4d9-1.表格')
+  assert.ok(Buffer.byteLength(cjkExtDup.body.filename) <= 16)
+  assert.ok(cjkExtDup.body.filename.endsWith('.表格'))
+
+  assert.deepEqual((await readdir(join(workspace, UPLOAD_DIR))).sort(), [
+    '.gitignore',
+    expected,
+    'quart-faa8-1.pdf',
+    'quart-faa8-2.pdf',
+    otherExpected,
+    'notes.txt',
+    '照片_(1).png',
+    longCjk.body.filename,
+    'file-c4d9.表格',
+    'fi-c4d9-1.表格',
+  ].sort())
 })
 
 test('upload endpoint integration: disk writes, caps, symlinks, and admission wall', async (t) => {

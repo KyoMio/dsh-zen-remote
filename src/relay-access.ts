@@ -118,6 +118,8 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'agentTeams/setEnabled': { fields: ['agentId'] },
   'userQuestions/answer': { fields: ['agentId'] },
   'userQuestions/attachWait': { fields: ['agentId'], stream: true },
+  'userQuestions/holdTimeout': { fields: ['agentId'] },
+  'userQuestions/watchTimeout': { fields: ['agentId'], stream: true },
   'actionCards/act': { fields: ['agentId'] },
   'pluginRecommendations/describe': { fields: ['agentId'] },
   'toolResults/watch': { fields: ['request.sessionId'], stream: true },

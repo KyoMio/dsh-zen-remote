@@ -196,8 +196,11 @@ export function writeMention(actions: DraftWriter, base: string, relPath: string
  * @returns the next draft; whitespace-only collapses to empty.
  */
 export function draftWithoutMention(draft: string, relPath: string): string {
-  const token = `@${relPath}`
-  const next = draft.split(`${token} `).join('').split(token).join('')
+  const token = `@${relPath}`.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  // Right boundary only: a shorter mention must never truncate a longer one
+  // (`file-b9a9` vs `file-b9a9-1`). Consume one trailing space when present so
+  // existing draft spacing stays tidy.
+  const next = draft.replace(new RegExp(`${token}(?=$|\\s) ?`, 'g'), '')
   return next.trim() === '' ? '' : next
 }
 
@@ -230,6 +233,16 @@ export function middleEllipsis(text: string, max = 18): string {
 const thumbnails = new Map<string, string>()
 
 /**
+ * Original browser filenames by attachment path.
+ *
+ * The draft mentions carry the host's compacted leaf (`@.dsh-uploads/quarterl-a1b2.pdf`),
+ * so the chip row would otherwise show the short stored name. Keep the
+ * browser's own label beside the previews and drop it in
+ * {@link releaseThumbnailsExcept} when the mention leaves the draft.
+ */
+const originalNames = new Map<string, string>()
+
+/**
  * Register a preview for an uploaded image.
  * @param relPath - workspace-relative path the file landed on.
  * @param blob - the browser-owned file.
@@ -247,8 +260,24 @@ export function thumbnailFor(relPath: string): string | undefined {
 }
 
 /**
- * Revoke and forget every preview whose attachment is no longer in the draft.
- * Called whenever the chip row re-renders, so a removed chip frees its blob.
+ * Remember the browser's filename for one uploaded attachment.
+ * @param relPath - workspace-relative path the file landed on.
+ * @param name - the original `File.name`.
+ */
+export function rememberOriginalName(relPath: string, name: string): void {
+  if (name === '') return
+  originalNames.set(relPath, name)
+}
+
+/** The original browser filename for one attachment, or undefined when none is cached. */
+export function originalNameFor(relPath: string): string | undefined {
+  return originalNames.get(relPath)
+}
+
+/**
+ * Revoke and forget every preview and original filename whose attachment is no
+ * longer in the draft. Called whenever the chip row re-renders, so a removed
+ * chip frees its blob and its label.
  * @param keep - the attachments still mentioned.
  */
 export function releaseThumbnailsExcept(keep: readonly string[]): void {
@@ -257,5 +286,8 @@ export function releaseThumbnailsExcept(keep: readonly string[]): void {
     if (live.has(relPath)) continue
     URL.revokeObjectURL(url)
     thumbnails.delete(relPath)
+  }
+  for (const relPath of originalNames.keys()) {
+    if (!live.has(relPath)) originalNames.delete(relPath)
   }
 }

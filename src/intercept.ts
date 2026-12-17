@@ -186,6 +186,8 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'agentTeams/setEnabled': ['agentId'],
   'userQuestions/answer': ['agentId'],
   'userQuestions/attachWait': ['agentId'],
+  'userQuestions/holdTimeout': ['agentId'],
+  'userQuestions/watchTimeout': ['agentId'],
   'actionCards/act': ['agentId'],
   'pluginRecommendations/describe': ['agentId'],
   'toolResults/watch': ['request.sessionId'],
@@ -402,6 +404,7 @@ export const REMOTE_READ_METHODS: ReadonlySet<string> = new Set([
   // refused remote-offline like every other mutation.
   'goals/get',
   'userQuestions/attachWait',
+  'userQuestions/watchTimeout',
   'pluginRecommendations/describe',
   'toolResults/watch',
   'commands/list',

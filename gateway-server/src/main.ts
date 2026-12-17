@@ -35,7 +35,7 @@ import {
   type UpdateManagerOptions,
 } from './update/update-manager.js';
 import { readPackageVersion, resolveAppRootPackagePath } from './update/version.js';
-import { requestClientIp } from './http/auth.js';
+import { bindRequestTrustedProxies, parseTrustedProxyCidrs, requestClientIp } from './http/auth.js';
 import { PwaGrantStore } from './pwa-tunnel/grants.js';
 import { WildcardProbeRegistry } from './pwa-tunnel/probe.js';
 import {
@@ -137,6 +137,7 @@ async function openStore(config: GatewayConfig): Promise<GatewayStore> {
  * 测试可以开多个实例、逐个 close()。
  */
 export async function startGateway(config: GatewayConfig, options: StartGatewayOptions = {}): Promise<GatewayInstance> {
+  const instanceTrustedProxies = parseTrustedProxyCidrs(config.trustedProxies);
   const masterKey = loadOrCreateMasterKey(config.dataDir);
   const store = await openStore(config);
   const certDir = config.certDir ?? path.join(config.dataDir, 'certs');
@@ -239,6 +240,7 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
           },
         },
         onUnhandledUpgrade: (req, socket, head) => {
+          bindRequestTrustedProxies(req, instanceTrustedProxies);
           void resolveIncomingPwaTarget({
             req,
             store,
@@ -311,6 +313,7 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
             : 'file',
         publicUrlFromEnv: config.publicUrl,
       },
+      trustedProxies: config.trustedProxies,
       runtime: hub,
       hooks: {
         ...hub.hooks,

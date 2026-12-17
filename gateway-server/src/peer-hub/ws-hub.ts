@@ -52,7 +52,9 @@ import type {
   TopologyLink,
   TopologyMemberRow,
   TopologyPwaTunnelSummary,
+  ParsedCidr,
 } from '../http/auth.js';
+import { ipInCidr, parseTrustedProxyCidrs } from '../http/auth.js';
 import { isHostedFrameBuffer } from '../pwa-tunnel/protocol.js';
 import type { MemberPwaTopologyFields } from '../pwa-tunnel/routes.js';
 import { decryptSecret } from '../master-key.js';
@@ -342,10 +344,10 @@ function normalizeIp(raw: unknown): string | null {
 
 function resolvePreAuthClientIp(
   req: IncomingMessage,
-  trustedProxies: ReadonlySet<string>,
+  trustedProxies: readonly ParsedCidr[],
 ): string | null {
   const socketIp = normalizeIp(req.socket.remoteAddress);
-  if (socketIp === null || !trustedProxies.has(socketIp)) {
+  if (socketIp === null || !trustedProxies.some((cidr) => ipInCidr(socketIp, cidr))) {
     return socketIp;
   }
   const realIpRaw = req.headers['x-real-ip'];
@@ -375,7 +377,7 @@ export class PeerWsHub {
   private readonly hasPreAuthTimeoutOverride: boolean;
   private readonly hasMaxPreAuthSocketsOverride: boolean;
   private readonly hasMaxPreAuthPerIpOverride: boolean;
-  private readonly trustedProxies: ReadonlySet<string>;
+  private readonly trustedProxies: readonly ParsedCidr[];
   private readonly now: () => number;
   private nextConnSeq = 0;
   /** 真实 UDP STUN 端口供给器；null 表示组合根未接入（welcome 不带 stun 字段） */
@@ -508,11 +510,7 @@ export class PeerWsHub {
     this.preAuthTimeoutMs = preAuthTimeoutMs;
     this.maxPreAuthSockets = maxPreAuthSockets;
     this.maxPreAuthPerIp = maxPreAuthPerIp;
-    this.trustedProxies = new Set(
-      (options.trustedProxies ?? [])
-        .map((ip) => normalizeIp(ip))
-        .filter((ip): ip is string => ip !== null),
-    );
+    this.trustedProxies = parseTrustedProxyCidrs(options.trustedProxies);
     this.now = options.now ?? Date.now;
     this.stunPorts = options.stunPorts ?? null;
     if (typeof options.gatewayVersion === 'function') {

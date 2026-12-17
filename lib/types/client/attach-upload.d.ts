@@ -121,8 +121,17 @@ export declare function rememberThumbnail(relPath: string, blob: Blob): void;
 /** The preview URL for one attachment, or undefined when there is none. */
 export declare function thumbnailFor(relPath: string): string | undefined;
 /**
- * Revoke and forget every preview whose attachment is no longer in the draft.
- * Called whenever the chip row re-renders, so a removed chip frees its blob.
+ * Remember the browser's filename for one uploaded attachment.
+ * @param relPath - workspace-relative path the file landed on.
+ * @param name - the original `File.name`.
+ */
+export declare function rememberOriginalName(relPath: string, name: string): void;
+/** The original browser filename for one attachment, or undefined when none is cached. */
+export declare function originalNameFor(relPath: string): string | undefined;
+/**
+ * Revoke and forget every preview and original filename whose attachment is no
+ * longer in the draft. Called whenever the chip row re-renders, so a removed
+ * chip frees its blob and its label.
  * @param keep - the attachments still mentioned.
  */
 export declare function releaseThumbnailsExcept(keep: readonly string[]): void;
