@@ -218,6 +218,19 @@ function isWorkspaceSidebarTree(el: Element): boolean {
   return elementHasResidue(el)
 }
 
+function isRemoteWorkspaceTree(el: Element): boolean {
+  if (el.getAttribute('role') !== 'tree') return false
+  if (el.querySelectorAll(WORKSPACE_ROW_SELECTOR).length > 0) return true
+  return elementHasResidue(el)
+}
+
+function elementContainsWorkspaceRow(el: Element): boolean {
+  if (el.getAttribute('role') === 'treeitem') {
+    if ((el.getAttribute('data-row-key') ?? '').startsWith(ROW_KEY_PREFIX)) return true
+  }
+  return el.querySelectorAll(ANY_WORKSPACE_ROW_SELECTOR).length > 0
+}
+
 function isInsideDecor(node: Node): boolean {
   let el: Element | null = node.nodeType === 1 ? node as Element : node.parentElement
   while (el !== null) {
@@ -363,6 +376,9 @@ export function installRemoteWorkspaceSidebar(
     let role: 'host' | 'client' | 'peer' | undefined
     let active = false
     let observer: MutationObserver | undefined
+    let discoveryObserver: MutationObserver | undefined
+    let discoveryMount: Element | undefined
+    let discoveryAncestors: Element[] = []
     let observedMode: 'mount' | 'tree' | undefined
     let observedTree: Element | undefined
     let observedAncestors: Element[] = []
@@ -655,10 +671,12 @@ export function installRemoteWorkspaceSidebar(
     const resolveTree = (): Element | null => {
       if (typeof document === 'undefined') return null
       const trees = Array.from(document.querySelectorAll(TREE_SELECTOR))
+      let fallback: Element | null = null
       for (const tree of trees) {
-        if (isWorkspaceSidebarTree(tree)) return tree
+        if (isRemoteWorkspaceTree(tree)) return tree
+        if (fallback === null && isWorkspaceSidebarTree(tree)) fallback = tree
       }
-      return null
+      return fallback
     }
 
     const treeAncestors = (tree: Element): Element[] => {
@@ -695,7 +713,10 @@ export function installRemoteWorkspaceSidebar(
       if (observer === undefined) return
       if (treeEl !== undefined && treeEl.isConnected) {
         const ancestors = treeAncestors(treeEl)
-        if (observedMode === 'tree' && observedTree === treeEl && sameElements(observedAncestors, ancestors)) return
+        if (observedMode === 'tree' && observedTree === treeEl && sameElements(observedAncestors, ancestors)) {
+          syncDiscoveryObserver()
+          return
+        }
         observer.disconnect()
         observedMode = 'tree'
         observedTree = treeEl
@@ -710,10 +731,14 @@ export function installRemoteWorkspaceSidebar(
           attributeOldValue: true,
         })
         for (const ancestor of ancestors) observer.observe(ancestor, { childList: true })
+        syncDiscoveryObserver()
         return
       }
       if (observedMode === 'mount' && observedMount !== undefined && observedMount.isConnected) {
-        if (sameElements(observedAncestors, mountAncestors(observedMount))) return
+        if (sameElements(observedAncestors, mountAncestors(observedMount))) {
+          syncDiscoveryObserver()
+          return
+        }
       }
       const mount = findMountPoint()
       if (mount === null) return
@@ -725,6 +750,7 @@ export function installRemoteWorkspaceSidebar(
       observedAncestors = ancestors
       observer.observe(mount, { childList: true, subtree: true })
       for (const ancestor of ancestors) observer.observe(ancestor, { childList: true })
+      syncDiscoveryObserver()
     }
 
     const observerTargetsValid = (): boolean => {
@@ -781,6 +807,85 @@ export function installRemoteWorkspaceSidebar(
       }
       if (typeof queueMicrotask === 'function') queueMicrotask(run)
       else void Promise.resolve().then(run)
+    }
+
+    const discoveryRecordsNeedSync = (records: readonly MutationRecord[]): boolean => {
+      for (const record of records) {
+        if (record.type === 'attributes') {
+          if (record.target.nodeType !== 1) continue
+          const target = record.target as Element
+          if (record.attributeName !== 'data-row-key') continue
+          const oldKey = record.oldValue ?? ''
+          const newKey = target.getAttribute('data-row-key') ?? ''
+          if (
+            isRemoteWorkspaceKey(oldKey) ||
+            isRemoteSessionKey(oldKey) ||
+            isRemoteWorkspaceKey(newKey) ||
+            isRemoteSessionKey(newKey)
+          ) {
+            return true
+          }
+          continue
+        }
+        if (record.type !== 'childList') continue
+        for (const node of Array.from(record.addedNodes)) {
+          if (node.nodeType !== 1) continue
+          const el = node as Element
+          if (elementContainsRemoteRow(el) || elementHasResidue(el)) return true
+        }
+      }
+      return false
+    }
+
+    const handleDiscoveryMutations = (records: readonly MutationRecord[]): void => {
+      if (disposed || !active) return
+      if (!discoveryRecordsNeedSync(records)) return
+      scheduleSync(true)
+    }
+
+    const syncDiscoveryObserver = (): void => {
+      if (typeof MutationObserver === 'undefined') return
+      const needsDiscovery = observer !== undefined &&
+        active &&
+        (treeEl === undefined || !treeEl.isConnected || !isRemoteWorkspaceTree(treeEl))
+      if (!needsDiscovery) {
+        discoveryObserver?.disconnect()
+        discoveryMount = undefined
+        discoveryAncestors = []
+        return
+      }
+      const mount = findMountPoint()
+      if (mount === null) {
+        discoveryObserver?.disconnect()
+        discoveryMount = undefined
+        discoveryAncestors = []
+        return
+      }
+      const ancestors = mountAncestors(mount)
+      if (
+        discoveryObserver !== undefined &&
+        discoveryMount === mount &&
+        sameElements(discoveryAncestors, ancestors)
+      ) {
+        return
+      }
+      if (discoveryObserver === undefined) {
+        discoveryObserver = new MutationObserver((records) => {
+          handleDiscoveryMutations(records)
+        })
+      } else {
+        discoveryObserver.disconnect()
+      }
+      discoveryMount = mount
+      discoveryAncestors = ancestors
+      discoveryObserver.observe(mount, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['data-row-key'],
+        attributeOldValue: true,
+      })
+      for (const ancestor of ancestors) discoveryObserver.observe(ancestor, { childList: true })
     }
 
     const findTreeInAddedNodes = (records: readonly MutationRecord[]): Element | null => {
@@ -961,19 +1066,19 @@ export function installRemoteWorkspaceSidebar(
       if (treeEl === undefined) {
         const found = findTreeInAddedNodes(records)
         if (found === null) {
-          let hasRemoteRowAddition = false
+          let hasWorkspaceRowAddition = false
           for (const record of records) {
             if (record.type !== 'childList') continue
             for (const node of Array.from(record.addedNodes)) {
               if (node.nodeType !== 1) continue
-              if (elementContainsRemoteRow(node as Element)) {
-                hasRemoteRowAddition = true
+              if (elementContainsWorkspaceRow(node as Element)) {
+                hasWorkspaceRowAddition = true
                 break
               }
             }
-            if (hasRemoteRowAddition) break
+            if (hasWorkspaceRowAddition) break
           }
-          if (!hasRemoteRowAddition && !recordsHaveAddedResidue(records)) return
+          if (!hasWorkspaceRowAddition && !recordsHaveAddedResidue(records)) return
           const resolvedFromRow = resolveTree()
           if (resolvedFromRow === null) return
           treeEl = resolvedFromRow
@@ -989,6 +1094,17 @@ export function installRemoteWorkspaceSidebar(
       }
       if (!recordsAreRelevant(records)) return
       scheduleSync(true)
+    }
+
+    const adoptPreferredTree = (): boolean => {
+      if (treeEl === undefined || !treeEl.isConnected) return false
+      if (isRemoteWorkspaceTree(treeEl)) return false
+      const preferred = resolveTree()
+      if (preferred === null || preferred === treeEl) return false
+      if (!isRemoteWorkspaceTree(preferred)) return false
+      treeEl = preferred
+      syncObserverTarget()
+      return true
     }
 
     const syncDom = (forceScan: boolean): void => {
@@ -1015,6 +1131,7 @@ export function installRemoteWorkspaceSidebar(
           }
         }
       }
+      if (treeEl !== undefined && forceScan && adoptPreferredTree()) forceScan = true
       if (treeEl === undefined) {
         if (hasDecorations || titleRestores.size > 0) cleanupDetachedState()
         reportSync({
@@ -1039,6 +1156,7 @@ export function installRemoteWorkspaceSidebar(
           removeStyle()
           hasRemoteRows = false
           hasDecorations = false
+          syncDiscoveryObserver()
           reportSync({
             workspaceRows: 0,
             sessionRows: sessionRows.length,
@@ -1177,6 +1295,7 @@ export function installRemoteWorkspaceSidebar(
           titleRestores: titleRestores.size,
           shortCircuited: false,
         })
+        syncDiscoveryObserver()
       } finally {
         syncing = false
       }
@@ -1210,6 +1329,10 @@ export function installRemoteWorkspaceSidebar(
         ensureTimer(false)
         observer?.disconnect()
         observer = undefined
+        discoveryObserver?.disconnect()
+        discoveryObserver = undefined
+        discoveryMount = undefined
+        discoveryAncestors = []
         observedMode = undefined
         observedTree = undefined
         observedAncestors = []
@@ -1274,6 +1397,10 @@ export function installRemoteWorkspaceSidebar(
       ensureTimer(false)
       observer?.disconnect()
       observer = undefined
+      discoveryObserver?.disconnect()
+      discoveryObserver = undefined
+      discoveryMount = undefined
+      discoveryAncestors = []
       observedMode = undefined
       observedTree = undefined
       observedAncestors = []
