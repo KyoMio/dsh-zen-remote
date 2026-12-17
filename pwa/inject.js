@@ -860,15 +860,14 @@
         el.id = 'dsh-pwa-foreground-reminder'
         el.setAttribute('role', 'status')
         el.setAttribute('aria-live', 'polite')
-        var badgeEl = document.createElement('span')
-        badgeEl.className = 'dsh-pwa-notif-badge'
-        badgeEl.setAttribute('aria-hidden', 'true')
-        badgeEl.innerHTML = NOTIF_BELL_SVG
-        var textEl = document.createElement('span')
-        textEl.className = 'dsh-pwa-notif-reminder-text'
-        textEl.textContent = bodyText
-        el.appendChild(badgeEl)
-        el.appendChild(textEl)
+        var escapedBody = String(bodyText)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+        el.innerHTML =
+          '<span class="dsh-pwa-notif-badge" aria-hidden="true">' + NOTIF_BELL_SVG + '</span>' +
+          '<span class="dsh-pwa-notif-reminder-text">' + escapedBody + '</span>'
         document.body.appendChild(el)
         foregroundReminderEl = el
         if (foregroundReminderTimer) clearTimeout(foregroundReminderTimer)
