@@ -1710,6 +1710,129 @@ test('M15: identity-rejected preferredRelayId is never ticketed or dialed and re
   assert.deepEqual(onlyTickets, ['pinned'])
 })
 
+test('M15: identity-rejected edge on a send route requests no send ticket and does not block fallback', async (t) => {
+  let connections = 0
+  const origin = await startMockRelayEdgeServer(t, {
+    generation: 1,
+    onConnection: () => { connections += 1 },
+    purposeForConnection: (index) => (index === 1 ? 'receive' : 'send'),
+  })
+  let rejected = true
+  const tickets = []
+  const relay = new PeerEdgeRelay({
+    identity: testIdentity(),
+    probeImpl: async () => ({
+      rttMs: 10, p50Ms: 10, rttvarMs: 0, lossRate: 0, scoreMs: 10,
+      egressTag: 'aaaaaaaaaaaa', relayId: rejected ? 'wrong-edge' : 'edge-a',
+    }),
+    control(message) {
+      if (message.type !== 'relay-ticket') return
+      tickets.push(message)
+      relay.handle({ type: 'relay-ticket', requestId: message.requestId, ticket: `ticket-${message.relayId}` })
+    },
+    receive() {},
+    routeChanged() {},
+    receiveRouteChanged() {},
+  })
+  t.after(() => relay.reset())
+  const catalog = {
+    type: 'relay-catalog',
+    relays: [{ relayId: 'edge-a', origin }],
+    residences: [{ relayId: 'edge-a', nodeId: '01234567', generation: 1, expiresAt: Date.now() + 60_000 }],
+  }
+  relay.handle(catalog)
+  for (let i = 0; i < 100 && relay.probes[0]?.identityRejected !== true; i += 1) await sleep(5)
+  assert.equal(relay.probes[0]?.identityRejected, true)
+  assert.equal(tickets.length, 0)
+
+  const fakeData = Buffer.concat([
+    encodeFrameHeader({
+      magic: PEER_FRAME_MAGIC,
+      version: PEER_FRAME_VERSION,
+      frameType: PeerFrameType.DATA,
+      srcNodeId: 'abcdef01',
+      dstNodeId: '01234567',
+      streamId: 1,
+      seq: 1n,
+      ack: 0,
+    }),
+    Buffer.alloc(16),
+  ])
+  assert.equal(relay.trySend(fakeData), false)
+  assert.equal(relay.trySendLine(fakeData), null)
+  await sleep(40)
+  assert.equal(tickets.filter(({ purpose }) => purpose === 'send').length, 0, 'identity-rejected send route must not request send tickets')
+  assert.equal(tickets.length, 0)
+  assert.equal(connections, 0, 'identity-rejected edge must not be dialed for send')
+  assert.equal(relay.relayId, null)
+
+  rejected = false
+  relay.handle(catalog)
+  for (let i = 0; i < 120 && relay.relayId !== 'edge-a'; i += 1) await sleep(10)
+  assert.equal(relay.relayId, 'edge-a')
+  for (let i = 0; i < 120 && !relay.trySend(fakeData); i += 1) await sleep(10)
+  assert.equal(tickets.filter(({ purpose }) => purpose === 'send').length, 1, 'matching identity restores send ticketing')
+  await sleep(20)
+  assert.equal(connections, 2, 'one receive connection and one send connection after identity recovery')
+})
+
+test('M15: identity-rejected preferredRelayId stays isolated through a failed probe round and recovers on matching identity', async (t) => {
+  const pinnedOrigin = await startMockRelayEdgeServer(t, { generation: 1 })
+  let mode = 'mismatch'
+  let probeCalls = 0
+  const tickets = []
+  const relay = new PeerEdgeRelay({
+    identity: testIdentity(),
+    happyEyeballsDelayMs: 20,
+    probeImpl: async () => {
+      probeCalls += 1
+      if (mode === 'mismatch') {
+        return { rttMs: 10, p50Ms: 10, rttvarMs: 0, lossRate: 0, scoreMs: 10, egressTag: 'aaaaaaaaaaaa', relayId: 'other-edge' }
+      }
+      if (mode === 'timeout') return null
+      return { rttMs: 10, p50Ms: 10, rttvarMs: 0, lossRate: 0, scoreMs: 10, egressTag: 'aaaaaaaaaaaa', relayId: 'pinned' }
+    },
+    control(message) {
+      if (message.type !== 'relay-ticket') return
+      tickets.push(message)
+      relay.handle({ type: 'relay-ticket', requestId: message.requestId, ticket: `ticket-${message.relayId}` })
+    },
+    receive() {},
+    routeChanged() {},
+    receiveRouteChanged() {},
+  })
+  t.after(() => relay.reset())
+  relay.setPreferredRelay('pinned')
+  const catalog = {
+    type: 'relay-catalog',
+    relays: [{ relayId: 'pinned', origin: pinnedOrigin }],
+    residences: [],
+  }
+  relay.handle(catalog)
+  for (let i = 0; i < 100 && (probeCalls < 1 || relay.probes[0]?.identityRejected !== true); i += 1) await sleep(5)
+  assert.equal(relay.probes[0]?.identityRejected, true)
+  assert.equal(tickets.length, 0)
+
+  mode = 'timeout'
+  relay.handle(catalog)
+  for (let i = 0; i < 100 && probeCalls < 2; i += 1) await sleep(5)
+  await sleep(40)
+  assert.equal(probeCalls, 2)
+  assert.equal(relay.probes[0]?.identityRejected, true, 'failed probe round must not clear the persisted identity rejection')
+  assert.equal(tickets.length, 0, 'identity-rejected preferred relay must stay unticketed while probes fail')
+  assert.equal(relay.relayId, null)
+
+  mode = 'match'
+  relay.handle(catalog)
+  for (let i = 0; i < 120 && relay.relayId !== 'pinned'; i += 1) await sleep(10)
+  assert.equal(relay.relayId, 'pinned')
+  assert.equal(relay.probes[0]?.identityRejected, undefined)
+  assert.deepEqual(
+    tickets.map(({ relayId, purpose }) => ({ relayId, purpose })),
+    [{ relayId: 'pinned', purpose: 'receive' }],
+  )
+})
+
 test('KMN-41: PeerMux.collectRelayArqTelemetry is public and the engine never peeks at private sessions', async () => {
   const { PeerMux } = await import('../lib/peer/mux.js')
   const { generatePeerIdentity } = await import('../lib/peer/crypto.js')
