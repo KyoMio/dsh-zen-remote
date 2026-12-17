@@ -534,10 +534,8 @@
       // A freshly streamed launch already carries the verified tail; a stale
       // pre-mount tab still recovers with the guarded reload.
       if (window.__DSH_PWA__ && window.__DSH_PWA__.shellChecked) return
-      reloadOnce()
-      return
-    }
-    if (isIdleOnHome()) {
+      if (reloadOnce()) return
+    } else if (isIdleOnHome()) {
       if (reloadOnce()) {
         pendingShellUpdate = false
         hideUpdateBanner()
