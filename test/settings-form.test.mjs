@@ -1354,29 +1354,45 @@ test('Unit 1B: actionable bridge refusal guidance maps all unbridged reasons cle
 
 test('KMN-39: isRoutableVapidSubject matches the host validator and rejects placeholder/non-routable subjects', async () => {
   const host = await import(new URL('../lib/config.js', import.meta.url).href)
-  const cases = [
+  const rejects = [
     '',
     '   ',
     'mailto:',
     'mailto:admin@localhost',
+    'mailto:service.example',
+    'mailto:j.doe@intranet',
     'mailto:user@example.local',
-    'mailto:user@example.com',
+    'mailto:user@host.invalid',
+    'mailto:user@host.example',
+    'mailto:a@b',
+    'mailto:a@@b.com',
+    'mailto:.a@b.com',
+    'mailto:a..b@c.com',
     'mailto:user@example.com ',
     'mailto:user@example.com\n',
+    'https://test.invalid:badport',
+    'https://127.0.0.1',
+    'https://[::1]',
+    'https://localhost',
+    'https://foo.local',
+    'https://user:pass@example.com',
     'http://example.com',
-    'https://example.com',
-    'https://example.com/push-contact',
-    'mailto:foo@bar.baz',
   ]
-  for (const value of cases) {
+  const accepts = [
+    'mailto:localhost-alert@example.com',
+    'mailto:user@example.com',
+    'mailto:a@b.c',
+    'mailto:foo@bar.baz',
+    'mailto:admin@example.net',
+    'https://example.com/push',
+    'https://example.test',
+    'https://example.com',
+  ]
+  for (const value of [...rejects, ...accepts]) {
     assert.equal(isRoutableVapidSubject(value), host.isRoutableVapidSubject(value), `client/host parity for ${JSON.stringify(value)}`)
   }
-  assert.equal(isRoutableVapidSubject(''), false)
-  assert.equal(isRoutableVapidSubject('mailto:admin@localhost'), false)
-  assert.equal(isRoutableVapidSubject('mailto:user@example.local'), false)
-  assert.equal(isRoutableVapidSubject('http://example.com'), false)
-  assert.equal(isRoutableVapidSubject('mailto:user@example.com'), true)
-  assert.equal(isRoutableVapidSubject('https://example.com/push'), true)
+  for (const value of rejects) assert.equal(isRoutableVapidSubject(value), false, `reject ${JSON.stringify(value)}`)
+  for (const value of accepts) assert.equal(isRoutableVapidSubject(value), true, `accept ${value}`)
 
   assert.equal(host.vapidSubjectFromEmail(' user@example.com '), 'mailto:user@example.com')
   assert.equal(host.vapidSubjectFromEmail('not-an-email'), undefined)

@@ -134,9 +134,12 @@ export declare const DEFAULTS: ZenRemoteConfig;
 export type VapidSubjectStatus = 'configured' | 'oauth-auto' | 'hosted-fallback' | 'missing';
 /**
  * RFC 8292 contact check shared with the gateway child
- * (`lib/lan-gate-server.cjs`): a `mailto:` or `https://` subject with a
- * routable host, rejecting empty strings, whitespace/control characters and
- * the placeholder / non-routable shapes Apple rejects with 403 BadJwtToken.
+ * (`lib/lan-gate-server.cjs`): a `mailto:` local@host address or an `https:`
+ * URL whose host is a routable multi-label public domain. Rejects empty or
+ * whitespace/control values, single-label hosts, `localhost` / `*.localhost`,
+ * `*.local`, `*.invalid`, `*.example`, IP literals and malformed URLs.
+ * `localhost` is judged on the host segment only, so
+ * `mailto:localhost-alert@example.com` stays valid.
  */
 export declare function isRoutableVapidSubject(value: unknown): boolean;
 /**

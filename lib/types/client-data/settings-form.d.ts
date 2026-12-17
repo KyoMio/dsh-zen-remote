@@ -55,8 +55,9 @@ export interface GatewayStatus {
 export type VapidSubjectStatus = 'configured' | 'oauth-auto' | 'hosted-fallback' | 'missing';
 /** Client-side mirror of the host/gateway RFC 8292 contact check
  * (`src/config.ts`, `lib/lan-gate-server.cjs`): a routable `mailto:` or
- * `https://` subject, rejecting empty/whitespace values, `localhost` and
- * `*.local`. */
+ * `https://` subject, rejecting empty/whitespace values, single-label hosts,
+ * `localhost`/`*.localhost`, `*.local`, `*.invalid`, `*.example`, IP literals
+ * and malformed URLs. `localhost` is judged on the host segment only. */
 export declare function isRoutableVapidSubject(value: unknown): boolean;
 export interface AdminStatusBody {
     ok?: boolean;

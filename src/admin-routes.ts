@@ -347,6 +347,7 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
     ;(gateway as { lastWebClaim?: unknown }).lastWebClaim = null
     // The local boot history can contain request paths from other devices.
     delete (gateway as { pwaDiag?: unknown }).pwaDiag
+    delete (gateway as { vapidSubject?: unknown }).vapidSubject
     const hostedObj = (gateway as { hosted?: unknown }).hosted
     if (hostedObj !== null && typeof hostedObj === 'object') {
       ;(hostedObj as { pendingApprovals?: unknown }).pendingApprovals = []
@@ -364,10 +365,17 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
   const gatewayVapidStatus = gateway !== null && typeof gateway === 'object'
     ? (gateway as { vapidSubjectStatus?: unknown }).vapidSubjectStatus
     : undefined
-  const vapidSubjectStatus: VapidSubjectStatus = vapid?.status
-    ?? (isVapidSubjectStatus(gatewayVapidStatus) ? gatewayVapidStatus : fallbackVapid.status)
-  const vapidSubject = vapid?.vapidSubject
-    ?? (typeof gatewayVapid === 'string' && gatewayVapid !== '' ? gatewayVapid : fallbackVapid.vapidSubject)
+  const gatewayVapidSubject = typeof gatewayVapid === 'string' && gatewayVapid !== '' ? gatewayVapid : undefined
+  const childVapidStatus: VapidSubjectStatus | undefined = isVapidSubjectStatus(gatewayVapidStatus)
+    ? gatewayVapidStatus
+    : undefined
+  const childAuthoritative = gatewayReachable && childVapidStatus !== undefined
+  const vapidSubjectStatus: VapidSubjectStatus = childAuthoritative && childVapidStatus !== undefined
+    ? childVapidStatus
+    : vapid?.status ?? childVapidStatus ?? fallbackVapid.status
+  const vapidSubject = childAuthoritative && childVapidStatus !== undefined
+    ? (gatewayVapidSubject ?? fallbackVapid.vapidSubject)
+    : (vapid?.vapidSubject ?? gatewayVapidSubject ?? fallbackVapid.vapidSubject)
   responseJson(res, 200, {
     ok: true,
     gateway,
@@ -376,7 +384,7 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
     config,
     viaGateway,
     vapidSubjectStatus,
-    vapidSubject,
+    ...(viaGateway ? {} : { vapidSubject }),
     ...(!viaGateway ? { ingressMode: rawConfig.values.ingressMode } : {}),
     ...(peer !== undefined ? { peerOverview: peerOverview(peer) } : {}),
     ...(typeof dshVersion === 'string' && dshVersion !== '' ? { dshVersion } : {}),

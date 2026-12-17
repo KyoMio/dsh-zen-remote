@@ -40,6 +40,7 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 import { readFileConfig, resolveConfig, unwrapVolatile, servesRole, connectsRole, classifyVapidSubject, isRoutableVapidSubject, vapidSubjectFromEmail } from './config.js'
+import type { VapidSubjectStatus } from './config.js'
 import { createActivityTracker, createParentIndex, seedParentIndexFromSnapshots, startSweeper, type PersistedSessionSnapshot } from './activity.js'
 import { ADMIN_ROUTE_PREFIX, admitRejectionCode, createAdminHandler } from './admin-routes.js'
 import type { AdminHandlerOptions, SessionQueryLike } from './admin-routes.js'
@@ -1018,8 +1019,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   let servingHostedDirectRevoke: ((deviceId?: string) => void) | undefined
   let servingHostedVapidSubject: (() => string | undefined) | undefined
   let oauthVapidSubject: string | undefined
-  let oauthVapidApplied: string | undefined
+  let confirmedOAuthVapid: string | undefined
+  let gatewayInstanceGen = 0
+  let gatewayBindingKey: string | undefined
   let syncServingVapidSubject: (() => Promise<void>) | undefined
+  let disposeVapidSync: (() => void) | undefined
   let servingWebServerPort: number | undefined
   let servingShareCount: (() => number) | undefined
   let servingGatewayDevices: (() => Promise<readonly TelemetryGatewayDevice[] | undefined>) | undefined
@@ -1186,17 +1190,24 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     const gatewayEvent = (event: 'spawn' | 'exit' | 'crash-loop', detail: Record<string, unknown>): void => {
       try {
         if (event === 'spawn') {
+          const reportedGen = typeof detail.generation === 'number' && Number.isInteger(detail.generation) && detail.generation > 0
+            ? detail.generation
+            : gatewayInstanceGen + 1
+          gatewayInstanceGen = reportedGen
+          liveGatewayPort = undefined
+          gatewayBindingKey = undefined
+          confirmedOAuthVapid = undefined
           ring.push('info', 'gateway spawned (port=%s)', String(detail.port ?? '?'))
-          oauthVapidApplied = undefined
-          void syncServingVapidSubject?.()
         }
         else if (event === 'crash-loop') {
           liveGatewayPort = undefined
-          oauthVapidApplied = undefined
+          gatewayBindingKey = undefined
+          confirmedOAuthVapid = undefined
           ring.push('warn', 'gateway crash loop circuit open (crashes=%s)', String(detail.crashes ?? '?'))
         } else {
           liveGatewayPort = undefined
-          oauthVapidApplied = undefined
+          gatewayBindingKey = undefined
+          confirmedOAuthVapid = undefined
           ring.push('warn', 'gateway exited (code=%s signal=%s error=%s)', String(detail.code ?? '—'), String(detail.signal ?? '—'), String(detail.error ?? '—'))
         }
       } catch { /* the ring must never break the wiring */ }
@@ -1223,11 +1234,16 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       enumerable: false,
     })
     Object.defineProperty(gatewayConfig, 'onGatewayPort', {
-      value: (p: unknown) => {
-        if (typeof p === 'number' && Number.isInteger(p) && p >= 1 && p <= 65535) {
-          liveGatewayPort = p
-          void syncServingVapidSubject?.()
+      value: (p: unknown, gen?: unknown) => {
+        if (typeof p !== 'number' || !Number.isInteger(p) || p < 1 || p > 65535) return
+        if (typeof gen === 'number' && Number.isInteger(gen) && gen !== gatewayInstanceGen) return
+        liveGatewayPort = p
+        const key = `${gatewayInstanceGen}:${p}`
+        if (gatewayBindingKey !== key) {
+          gatewayBindingKey = key
+          confirmedOAuthVapid = undefined
         }
+        void syncServingVapidSubject?.()
       },
       enumerable: false,
     })
@@ -1495,65 +1511,198 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       save: () => {},
       clear: () => {},
     })
-    let oauthProfileCache: { token: string; email: string | undefined; attemptedAt: number } | undefined
-    let oauthProfileInFlight = false
-    syncServingVapidSubject = async (): Promise<void> => {
+    const oauthRecordKey = (record: { gateway: string; token: string }): string => `${record.gateway}|${record.token}`
+    const isVapidStatusValue = (value: unknown): value is VapidSubjectStatus =>
+      value === 'configured' || value === 'oauth-auto' || value === 'hosted-fallback' || value === 'missing'
+    let servingVapidAlive = true
+    let oauthProfileCache: {
+      key: string
+      gateway: string
+      token: string
+      email: string | undefined
+      attemptedAt: number
+    } | undefined
+    let oauthProfileInFlight: { key: string; requestId: number } | undefined
+    let oauthProfileRequestSeq = 0
+    disposeVapidSync = () => {
+      servingVapidAlive = false
+      oauthProfileRequestSeq += 1
+      oauthProfileInFlight = undefined
+      oauthVapidClient.reset()
+    }
+    const confirmedGatewayBinding = (): { key: string; port: number } | undefined => {
+      if (gatewayBindingKey === undefined) return undefined
+      const sep = gatewayBindingKey.indexOf(':')
+      if (sep <= 0) return undefined
+      const gen = Number(gatewayBindingKey.slice(0, sep))
+      const port = Number(gatewayBindingKey.slice(sep + 1))
+      if (!Number.isInteger(gen) || !Number.isInteger(port) || gen !== gatewayInstanceGen || port < 1 || port > 65535) return undefined
+      return { key: gatewayBindingKey, port }
+    }
+    const postVapidSubject = async (
+      binding: { key: string; port: number },
+      payload: Record<string, unknown>,
+    ): Promise<{ ok: boolean; vapidSubjectStatus?: VapidSubjectStatus; vapidSubject?: string }> => {
       try {
-        const configured = resolveConfig(config, readFileConfig(), process.env).values.vapidSubject
-        if (isRoutableVapidSubject(configured)) {
-          oauthVapidSubject = undefined
-          return
-        }
-        const record = readPairingOAuth(oauthVapidStateFile)
-        const nowMs = Date.now()
-        if (record === undefined || record.expiresAt <= nowMs) {
+        const response = await fetch(`http://127.0.0.1:${binding.port}/lan-gate/vapid-subject`, {
+          method: 'POST',
+          redirect: 'manual',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(relaySecret !== '' ? { 'X-Lan-Gate-Relay-Secret': relaySecret } : {}),
+          },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(3000),
+        })
+        if (response.status < 200 || response.status >= 300) return { ok: false }
+        const body = await response.json().catch(() => null) as Record<string, unknown> | null
+        if (body === null || typeof body !== 'object' || body.ok !== true) return { ok: false }
+        const status = body.vapidSubjectStatus
+        const subject = body.vapidSubject
+        if (!isVapidStatusValue(status) || typeof subject !== 'string') return { ok: false }
+        return { ok: true, vapidSubjectStatus: status, vapidSubject: subject }
+      } catch {
+        return { ok: false }
+      }
+    }
+    syncServingVapidSubject = async (): Promise<void> => {
+      if (!servingVapidAlive) return
+      try {
+        const configuredAtStart = resolveConfig(config, readFileConfig(), process.env).values.vapidSubject
+        const configRoutableAtStart = isRoutableVapidSubject(configuredAtStart)
+        let desired: string | undefined
+        let desiredKey: string | undefined
+        if (!configRoutableAtStart) {
+          const record = readPairingOAuth(oauthVapidStateFile)
+          const nowMs = Date.now()
+          if (record !== undefined && record.expiresAt > nowMs) {
+            const key = oauthRecordKey(record)
+            desiredKey = key
+            if (oauthProfileCache !== undefined && oauthProfileCache.key !== key) {
+              oauthProfileCache = undefined
+              oauthVapidSubject = undefined
+            }
+            if (oauthProfileInFlight !== undefined && oauthProfileInFlight.key !== key) {
+              oauthVapidClient.reset()
+              oauthProfileInFlight = undefined
+            }
+            if (oauthProfileCache !== undefined && oauthProfileCache.key === key && oauthProfileCache.email !== undefined) {
+              desired = vapidSubjectFromEmail(oauthProfileCache.email)
+            } else if (oauthProfileCache !== undefined && oauthProfileCache.key === key && nowMs - oauthProfileCache.attemptedAt < 60_000) {
+              desired = undefined
+            } else if (oauthProfileInFlight !== undefined && oauthProfileInFlight.key === key) {
+              return
+            } else {
+              oauthVapidClient.reset()
+              const requestId = ++oauthProfileRequestSeq
+              oauthProfileInFlight = { key, requestId }
+              try {
+                const profile = await oauthVapidClient.profile()
+                if (
+                  servingVapidAlive
+                  && oauthProfileRequestSeq === requestId
+                  && oauthProfileInFlight?.requestId === requestId
+                ) {
+                  const currentRecord = readPairingOAuth(oauthVapidStateFile)
+                  const currentConfigured = resolveConfig(config, readFileConfig(), process.env).values.vapidSubject
+                  if (
+                    currentRecord !== undefined
+                    && currentRecord.expiresAt > Date.now()
+                    && oauthRecordKey(currentRecord) === key
+                    && !isRoutableVapidSubject(currentConfigured)
+                  ) {
+                    const rawEmail = typeof profile.email === 'string' ? profile.email.trim() : ''
+                    const valid = vapidSubjectFromEmail(rawEmail) !== undefined
+                    oauthProfileCache = { key, gateway: record.gateway, token: record.token, email: valid ? rawEmail : undefined, attemptedAt: Date.now() }
+                  }
+                }
+              } catch {
+                if (
+                  servingVapidAlive
+                  && oauthProfileRequestSeq === requestId
+                  && oauthProfileInFlight?.requestId === requestId
+                ) {
+                  const currentRecord = readPairingOAuth(oauthVapidStateFile)
+                  const currentConfigured = resolveConfig(config, readFileConfig(), process.env).values.vapidSubject
+                  if (
+                    currentRecord !== undefined
+                    && currentRecord.expiresAt > Date.now()
+                    && oauthRecordKey(currentRecord) === key
+                    && !isRoutableVapidSubject(currentConfigured)
+                  ) {
+                    oauthProfileCache = { key, gateway: record.gateway, token: record.token, email: undefined, attemptedAt: Date.now() }
+                  }
+                }
+              } finally {
+                if (oauthProfileInFlight?.requestId === requestId) oauthProfileInFlight = undefined
+              }
+              if (oauthProfileCache !== undefined && oauthProfileCache.key === key) {
+                desired = oauthProfileCache.email === undefined ? undefined : vapidSubjectFromEmail(oauthProfileCache.email)
+              }
+            }
+          } else {
+            oauthProfileCache = undefined
+            if (oauthProfileInFlight !== undefined) {
+              oauthVapidClient.reset()
+              oauthProfileRequestSeq += 1
+              oauthProfileInFlight = undefined
+            }
+          }
+        } else {
           oauthProfileCache = undefined
-          const hadOAuth = oauthVapidSubject !== undefined
-          oauthVapidSubject = undefined
-          if (hadOAuth && oauthVapidApplied !== undefined) {
-            oauthVapidApplied = undefined
-            try {
-              await fetch(`${liveGatewayBase()}/lan-gate/vapid-subject`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ clearOAuth: true }),
-                signal: AbortSignal.timeout(3000),
-              })
-            } catch { /* gateway down: nothing to clear */ }
-          }
-          return
+          desired = undefined
         }
-        if (oauthProfileCache !== undefined && oauthProfileCache.token !== record.token) oauthProfileCache = undefined
-        if (oauthProfileCache === undefined || oauthProfileCache.email === undefined) {
-          if (oauthProfileInFlight) return
-          if (oauthProfileCache !== undefined && oauthProfileCache.token === record.token && nowMs - oauthProfileCache.attemptedAt < 60_000) return
-          oauthProfileInFlight = true
-          try {
-            const profile = await oauthVapidClient.profile()
-            const rawEmail = typeof profile.email === 'string' ? profile.email.trim() : ''
-            const valid = vapidSubjectFromEmail(rawEmail) !== undefined
-            oauthProfileCache = { token: record.token, email: valid ? rawEmail : undefined, attemptedAt: nowMs }
-          } catch {
-            oauthProfileCache = { token: record.token, email: undefined, attemptedAt: nowMs }
-          } finally {
-            oauthProfileInFlight = false
-          }
-        }
-        const subject = oauthProfileCache?.email === undefined ? undefined : vapidSubjectFromEmail(oauthProfileCache.email)
-        oauthVapidSubject = subject
-        if (subject === undefined || oauthVapidApplied === subject) return
-        try {
-          const response = await fetch(`${liveGatewayBase()}/lan-gate/vapid-subject`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ vapidSubject: subject, source: 'oauth-auto' }),
-            signal: AbortSignal.timeout(3000),
-          })
-          if (response.ok) {
-            oauthVapidApplied = subject
+
+        if (!servingVapidAlive) return
+        const configuredNow = resolveConfig(config, readFileConfig(), process.env).values.vapidSubject
+        const configRoutableNow = isRoutableVapidSubject(configuredNow)
+        if (configRoutableNow) desired = undefined
+        const currentRecordNow = readPairingOAuth(oauthVapidStateFile)
+        const currentKeyNow = currentRecordNow !== undefined && currentRecordNow.expiresAt > Date.now()
+          ? oauthRecordKey(currentRecordNow)
+          : undefined
+        // The account or config moved while this run was awaiting the profile;
+        // discard the stale result and let the next trigger recompute.
+        const expectedKey = configRoutableNow ? currentKeyNow : desiredKey
+        if (expectedKey !== currentKeyNow) return
+        if (oauthProfileInFlight !== undefined) return
+        oauthVapidSubject = desired
+
+        const binding = confirmedGatewayBinding()
+        if (binding === undefined) return
+
+        if (desired !== undefined) {
+          if (confirmedOAuthVapid === desired) return
+          const result = await postVapidSubject(binding, { vapidSubject: desired, source: 'oauth-auto' })
+          if (!servingVapidAlive) return
+          if (gatewayBindingKey !== binding.key) return
+          if (confirmedOAuthVapid === desired) return
+          const latestConfigured = resolveConfig(config, readFileConfig(), process.env).values.vapidSubject
+          const latestRecord = readPairingOAuth(oauthVapidStateFile)
+          const latestKey = latestRecord !== undefined && latestRecord.expiresAt > Date.now()
+            ? oauthRecordKey(latestRecord)
+            : undefined
+          if (
+            result.ok
+            && result.vapidSubjectStatus === 'oauth-auto'
+            && result.vapidSubject === desired
+            && !isRoutableVapidSubject(latestConfigured)
+            && latestKey === desiredKey
+            && oauthVapidSubject === desired
+          ) {
+            confirmedOAuthVapid = desired
             ring.push('info', 'vapid subject auto-filled from the official account email')
           }
-        } catch { /* gateway not listening yet: the spawn hook and poll retry */ }
+          return
+        }
+
+        if (confirmedOAuthVapid === undefined) return
+        const result = await postVapidSubject(binding, { clearOAuth: true })
+        if (!servingVapidAlive) return
+        if (gatewayBindingKey !== binding.key) return
+        if (result.ok && result.vapidSubjectStatus !== 'oauth-auto') {
+          confirmedOAuthVapid = undefined
+        }
       } catch { /* the optional auto-fill must never break the row */ }
     }
     const buildRuntime = async () => {
@@ -3182,7 +3331,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       telemetryClient.stop()
       watcherCheckNow = undefined
       if (vapidTimer !== undefined) clearInterval(vapidTimer)
-      if (syncServingVapidSubject === syncVapid) syncServingVapidSubject = undefined
+      if (syncServingVapidSubject === syncVapid) {
+        syncServingVapidSubject = undefined
+        disposeVapidSync?.()
+        disposeVapidSync = undefined
+      }
       // Release THIS row's hold (a concurrent reload's new acquire keeps
       // the socket alive — that is the coordinator's grace window). The
       // managed ingress children die with the row here too: on compositions

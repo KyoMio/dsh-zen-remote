@@ -194,7 +194,7 @@ export function apply(ctx, config) {
       starting = false
       running = true
       const spawnedAt = Date.now()
-      try { config?.gatewayEvent?.('spawn', { port: values.port }) } catch (e) {}
+      try { config?.gatewayEvent?.('spawn', { port: values.port, generation: myGen }) } catch (e) {}
       const spawnedHandle = handle
       handle.done.then((outcome) => {
         const unexpected = !disposed && running && handle === spawnedHandle && myGen === generation
@@ -236,7 +236,7 @@ export function apply(ctx, config) {
                 const m = read.text.match(/\[lan-gate\] listening on \S+:(\d+)/)
                 if (m) {
                   const boundPort = Number(m[1])
-                  try { config?.onGatewayPort?.(boundPort) } catch (e) {}
+                  try { config?.onGatewayPort?.(boundPort, myGen) } catch (e) {}
                 }
               }
             }

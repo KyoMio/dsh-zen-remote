@@ -44,6 +44,11 @@ export declare class PairingOAuthClient {
         state: Flow['state'] | 'idle';
         expiresAt: number | null;
     };
+    /** Drop the in-memory flow without revoking or clearing the stored token.
+     * A caller that observes a changed stored record calls this so the next
+     * request reloads the current gateway/token instead of reusing a ready
+     * flow bound to the previous account. */
+    reset(): void;
     networks(): Promise<PairingNetwork[]>;
     profile(): Promise<{
         email: string;

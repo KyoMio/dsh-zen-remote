@@ -2201,3 +2201,239 @@ test('KMN-39: pwa/inject.js shows a missing-vapidSubject hint pointing at Zen Re
   assert.match(card.innerHTML, /Zen Remote/)
   assert.match(card.innerHTML, /mailto:you@example\.com/)
 })
+
+test('KMN-25: /lan-gate/vapid-subject enforces the shared strict VAPID subject contract vectors', async () => {
+  const target = await startMockTarget(0)
+  const gw = startGateway(0, target.address().port, {})
+  const port = await gw.ready
+  try {
+    const statusOf = async () => JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+    const rejects = [
+      '',
+      '   ',
+      'mailto:',
+      'mailto:admin@localhost',
+      'mailto:service.example',
+      'mailto:j.doe@intranet',
+      'mailto:user@example.local',
+      'mailto:user@host.invalid',
+      'mailto:user@host.example',
+      'mailto:a@b',
+      'mailto:a@@b.com',
+      'mailto:.a@b.com',
+      'mailto:a..b@c.com',
+      'mailto:user@example.com ',
+      'mailto:user@example.com\n',
+      'https://test.invalid:badport',
+      'https://127.0.0.1',
+      'https://[::1]',
+      'https://localhost',
+      'https://foo.local',
+      'https://user:pass@example.com',
+      'http://example.com',
+    ]
+    for (const subject of rejects) {
+      const res = await request(port, {
+        method: 'POST',
+        path: '/lan-gate/vapid-subject',
+        body: { vapidSubject: subject, source: 'oauth-auto' },
+      })
+      assert.equal(res.status, 200, `reject status for ${JSON.stringify(subject)}`)
+      assert.equal(JSON.parse(res.body).changed, false, `reject vector ${JSON.stringify(subject)}`)
+    }
+    assert.equal((await statusOf()).vapidSubjectStatus, 'missing')
+
+    const accepts = [
+      'mailto:localhost-alert@example.com',
+      'mailto:user@example.com',
+      'mailto:a@b.c',
+      'mailto:foo@bar.baz',
+      'mailto:admin@example.net',
+      'https://example.com/push',
+      'https://example.test',
+      'https://example.com',
+    ]
+    for (const subject of accepts) {
+      const res = await request(port, {
+        method: 'POST',
+        path: '/lan-gate/vapid-subject',
+        body: { vapidSubject: subject, source: 'oauth-auto' },
+      })
+      assert.equal(res.status, 200, `accept status for ${subject}`)
+      assert.equal(JSON.parse(res.body).changed, true, `accept vector ${subject}`)
+      const status = await statusOf()
+      assert.equal(status.vapidSubjectStatus, 'oauth-auto')
+      assert.equal(status.vapidSubject, subject)
+    }
+  } finally {
+    await stopAll(target, gw.child)
+  }
+})
+
+test('KMN-25: setVapidDetails failure keeps the previous VAPID slots and status atomically', async () => {
+  const preloadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-vapid-preload-'))
+  const preloadPath = path.join(preloadDir, 'preload.cjs')
+  fs.writeFileSync(preloadPath, [
+    "const Module = require('node:module')",
+    'const origLoad = Module._load',
+    'let placeholderCalls = 0',
+    'Module._load = function (request, parent, isMain) {',
+    '  const mod = origLoad.apply(this, arguments)',
+    "  if (request === 'web-push' && mod && typeof mod.setVapidDetails === 'function' && !mod.__zrWrapped) {",
+    '    const origSet = mod.setVapidDetails.bind(mod)',
+    '    mod.setVapidDetails = function (subject, pub, priv) {',
+    "      if (typeof subject === 'string' && subject.includes('boom-')) throw new Error('forced boom failure')",
+    "      if (subject === 'mailto:admin@localhost') {",
+    '        placeholderCalls += 1',
+    "        if (placeholderCalls > 1) throw new Error('forced placeholder failure')",
+    '      }',
+    '      return origSet(subject, pub, priv)',
+    '    }',
+    '    mod.__zrWrapped = true',
+    '  }',
+    '  return mod',
+    '}',
+  ].join('\n'))
+  const target = await startMockTarget(0)
+  const gw = startGateway(0, target.address().port, { NODE_OPTIONS: `--require ${preloadPath}` })
+  const port = await gw.ready
+  try {
+    const statusOf = async () => JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+    assert.equal((await statusOf()).vapidSubjectStatus, 'missing')
+    const ok = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:ok@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(ok.status, 200)
+    assert.equal((await statusOf()).vapidSubject, 'mailto:ok@example.test')
+
+    const boom = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:boom-user@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(boom.status, 500)
+    assert.equal(JSON.parse(boom.body).ok, false)
+    let status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'oauth-auto')
+    assert.equal(status.vapidSubject, 'mailto:ok@example.test', 'failed apply keeps the previous subject')
+
+    const clearFail = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { clearOAuth: true },
+    })
+    assert.equal(clearFail.status, 500)
+    status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'oauth-auto')
+    assert.equal(status.vapidSubject, 'mailto:ok@example.test', 'failed clear keeps the previous subject')
+
+    const recovered = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:recovered@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(recovered.status, 200)
+    assert.equal((await statusOf()).vapidSubject, 'mailto:recovered@example.test')
+  } finally {
+    await stopAll(target, gw.child)
+    fs.rmSync(preloadDir, { recursive: true, force: true })
+  }
+})
+
+test('KMN-23: /lan-gate/vapid-subject validates X-Lan-Gate-Relay-Secret when RELAY_SECRET is set', async () => {
+  const target = await startMockTarget(0)
+  const secret = 's'.repeat(64)
+  const gw = startGateway(0, target.address().port, { LAN_GATE_RELAY_SECRET: secret })
+  const port = await gw.ready
+  try {
+    const payload = { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' }
+    const missing = await request(port, { method: 'POST', path: '/lan-gate/vapid-subject', body: payload })
+    assert.equal(missing.status, 403)
+    const wrong = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      headers: { 'x-lan-gate-relay-secret': 'x'.repeat(64) },
+      body: payload,
+    })
+    assert.equal(wrong.status, 403)
+    const short = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      headers: { 'x-lan-gate-relay-secret': 'short' },
+      body: payload,
+    })
+    assert.equal(short.status, 403)
+    const ok = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      headers: { 'x-lan-gate-relay-secret': secret },
+      body: payload,
+    })
+    assert.equal(ok.status, 200)
+    assert.equal(JSON.parse(ok.body).vapidSubjectStatus, 'oauth-auto')
+  } finally {
+    await stopAll(target, gw.child)
+  }
+})
+
+test('KMN-26: reload-cert clears stale hosted VAPID fallback on missing subject, route change, and clear', async () => {
+  const target = await startMockTarget(0)
+  const gw = startGateway(0, target.address().port, {})
+  const port = await gw.ready
+  try {
+    const statusOf = async () => JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+    const reload = (body) => request(port, { method: 'POST', path: '/lan-gate/hosted/reload-cert', body })
+    assert.equal((await statusOf()).vapidSubjectStatus, 'missing')
+
+    await reload({ mode: 'gateway-tls', routeId: 'r1', fqdn: 'a.example.test', vapidSubject: 'mailto:hosted-one@example.test' })
+    let status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'hosted-fallback')
+    assert.equal(status.vapidSubject, 'mailto:hosted-one@example.test')
+
+    await reload({ mode: 'gateway-tls', routeId: 'r1', fqdn: 'a.example.test' })
+    status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'missing')
+    assert.equal(status.vapidSubject, 'mailto:admin@localhost')
+
+    await reload({ mode: 'gateway-tls', routeId: 'r1', fqdn: 'a.example.test', vapidSubject: 'mailto:hosted-two@example.test' })
+    assert.equal((await statusOf()).vapidSubjectStatus, 'hosted-fallback')
+    await reload({ mode: 'gateway-tls', routeId: 'r1', fqdn: 'a.example.test', vapidSubject: '' })
+    assert.equal((await statusOf()).vapidSubjectStatus, 'missing')
+
+    await reload({ mode: 'gateway-tls', routeId: 'r1', fqdn: 'a.example.test', vapidSubject: 'mailto:hosted-three@example.test' })
+    assert.equal((await statusOf()).vapidSubjectStatus, 'hosted-fallback')
+    await reload({ mode: 'gateway-tls', routeId: 'r2', fqdn: 'b.example.test' })
+    assert.equal((await statusOf()).vapidSubjectStatus, 'missing')
+
+    await reload({ mode: 'gateway-tls', routeId: 'r2', fqdn: 'b.example.test', vapidSubject: 'mailto:hosted-four@example.test' })
+    assert.equal((await statusOf()).vapidSubjectStatus, 'hosted-fallback')
+    await reload({ clear: true })
+    status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'missing')
+    assert.equal(status.vapidSubject, 'mailto:admin@localhost')
+
+    const oauth = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(oauth.status, 200)
+    await reload({ mode: 'gateway-tls', routeId: 'r3', fqdn: 'c.example.test', vapidSubject: 'mailto:hosted-five@example.test' })
+    assert.equal((await statusOf()).vapidSubjectStatus, 'oauth-auto')
+    await reload({ mode: 'gateway-tls', routeId: 'r3', fqdn: 'c.example.test' })
+    assert.equal((await statusOf()).vapidSubjectStatus, 'oauth-auto')
+    const cleared = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { clearOAuth: true },
+    })
+    assert.equal(cleared.status, 200)
+    status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'missing', 'clearing OAuth must not resurrect a cleared hosted fallback')
+    assert.equal(status.vapidSubject, 'mailto:admin@localhost')
+  } finally {
+    await stopAll(target, gw.child)
+  }
+})

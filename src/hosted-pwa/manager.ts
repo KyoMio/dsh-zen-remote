@@ -254,7 +254,7 @@ export class HostedPwaManager {
           statusUrl: assignment.statusUrl ?? '',
           stunServers,
           iceServers,
-          ...(assignment.vapidSubject ? { vapidSubject: assignment.vapidSubject } : {}),
+          vapidSubject: typeof assignment.vapidSubject === 'string' ? assignment.vapidSubject : '',
         })
         this.#loadedNetworkId = ctx.networkId
         await this.#peerRequest(
@@ -364,7 +364,7 @@ export class HostedPwaManager {
           statusUrl: assignment.statusUrl ?? '',
           stunServers,
           iceServers,
-          ...(assignment.vapidSubject ? { vapidSubject: assignment.vapidSubject } : {}),
+          vapidSubject: typeof assignment.vapidSubject === 'string' ? assignment.vapidSubject : '',
         })
         this.#loadedNetworkId = ctx.networkId
         await this.#peerRequest(
@@ -466,7 +466,7 @@ export class HostedPwaManager {
     statusUrl: string
     stunServers: string[]
     iceServers: HostedIceServer[]
-    vapidSubject?: string
+    vapidSubject: string
   }): Promise<void> {
     let gwPort = this.opts.getLocalGatewayPort()
     if (gwPort === null) {

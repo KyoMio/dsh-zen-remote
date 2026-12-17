@@ -441,6 +441,7 @@ test('HostedPwaManager validates multi-edge iceServers, forwards them in reload-
   ])
   assert.equal(reloadCalls.length, 1)
   assert.equal(reloadCalls[0].mode, 'gateway-tls')
+  assert.equal(reloadCalls[0].vapidSubject, '', 'absent assignment vapidSubject is forwarded explicitly as empty')
   assert.deepEqual(reloadCalls[0].stunServers, ['stun:edge.example.test:19393'])
   assert.deepEqual(reloadCalls[0].iceServers, first.iceServers)
 
@@ -448,5 +449,6 @@ test('HostedPwaManager validates multi-edge iceServers, forwards them in reload-
   const second = await manager.syncOnce()
   assert.equal('iceServers' in second, false)
   assert.deepEqual(reloadCalls[1].iceServers, [])
+  assert.equal(reloadCalls[1].vapidSubject, '', 'empty assignment vapidSubject clears any stale hosted fallback')
   assert.deepEqual(reloadCalls[1].stunServers, ['stun:edge.example.test:19393'])
 })

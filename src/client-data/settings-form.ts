@@ -62,16 +62,54 @@ export interface GatewayStatus {
 
 export type VapidSubjectStatus = 'configured' | 'oauth-auto' | 'hosted-fallback' | 'missing'
 
+const VAPID_DOMAIN_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/
+const VAPID_MAILTO_LOCAL = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+$/
+const VAPID_NON_ROUTABLE_TLDS = new Set(['localhost', 'local', 'invalid', 'example'])
+
+function isRoutableVapidHost(value: string): boolean {
+  if (value.length === 0 || value.length > 253) return false
+  const host = value.toLowerCase()
+  if (host === 'localhost' || host.endsWith('.localhost')) return false
+  const labels = host.split('.')
+  if (labels.length < 2) return false
+  for (const label of labels) {
+    if (!VAPID_DOMAIN_LABEL.test(label)) return false
+  }
+  const tld = labels[labels.length - 1] as string
+  if (/^\d+$/.test(tld)) return false
+  return !VAPID_NON_ROUTABLE_TLDS.has(tld)
+}
+
 /** Client-side mirror of the host/gateway RFC 8292 contact check
  * (`src/config.ts`, `lib/lan-gate-server.cjs`): a routable `mailto:` or
- * `https://` subject, rejecting empty/whitespace values, `localhost` and
- * `*.local`. */
+ * `https://` subject, rejecting empty/whitespace values, single-label hosts,
+ * `localhost`/`*.localhost`, `*.local`, `*.invalid`, `*.example`, IP literals
+ * and malformed URLs. `localhost` is judged on the host segment only. */
 export function isRoutableVapidSubject(value: unknown): boolean {
   if (typeof value !== 'string' || value === '') return false
   if (/[\s\u0000-\u001f\u007f]/.test(value)) return false
-  return /^(mailto:|https:\/\/)/.test(value)
-    && !/localhost|\.local(\b|$)/.test(value)
-    && /\./.test(value.replace(/^mailto:/, ''))
+  if (value.startsWith('mailto:')) {
+    const address = value.slice('mailto:'.length)
+    const at = address.indexOf('@')
+    if (at <= 0 || at !== address.lastIndexOf('@') || at === address.length - 1) return false
+    const local = address.slice(0, at)
+    const host = address.slice(at + 1)
+    if (!VAPID_MAILTO_LOCAL.test(local)) return false
+    if (local.startsWith('.') || local.endsWith('.') || local.includes('..')) return false
+    return isRoutableVapidHost(host)
+  }
+  if (value.startsWith('https://')) {
+    let parsed: URL
+    try {
+      parsed = new URL(value)
+    } catch {
+      return false
+    }
+    if (parsed.protocol !== 'https:') return false
+    if (parsed.username !== '' || parsed.password !== '') return false
+    return isRoutableVapidHost(parsed.hostname)
+  }
+  return false
 }
 
 function vapidSubjectStatusOf(value: unknown): VapidSubjectStatus | undefined {
