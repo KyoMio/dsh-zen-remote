@@ -20,7 +20,7 @@ import { readFileSync } from 'node:fs'
 import { lstat, mkdir, open, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { homedir, networkInterfaces } from 'node:os'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -186,6 +186,9 @@ export { DEFAULT_MAX_UPLOAD_BYTES }
 
 /** Longest filename, in bytes, that survives sanitization (ext4/APFS leaf limit is 255). */
 const MAX_NAME_BYTES = 180
+
+/** Longest leaf name, in UTF-8 bytes, that the phone composer keeps un-compacted. */
+const COMPACT_NAME_BYTES = 16
 
 /** Distinct leaf names tried before a collision is given up on. */
 const MAX_COLLISION_TRIES = 100
@@ -382,6 +385,39 @@ export function safeUploadName(raw: string): string {
   return `${stem}${extension}`
 }
 
+/**
+ * Compact a sanitized leaf filename into a short, predictable ASCII leaf.
+ *
+ * Names at or under 16 UTF-8 bytes pass through untouched so the common case
+ * (`notes.txt`, `照片_(1).png`) keeps the browser's own label. Longer names
+ * collapse to `prefix-hash4.ext`: a short ASCII stem prefix, a 4-hex sha256
+ * digest of the full safe name (two different long names cannot share a leaf),
+ * and the original extension when it fits cleanly. `openUnique` still appends
+ * `-1`, `-2`, ... when the same long name is uploaded twice.
+ * @param safeName - output of {@link safeUploadName}.
+ * @returns the leaf name to write, at most 16 UTF-8 bytes before collision suffixes.
+ */
+export function compactUploadName(safeName: string): string {
+  if (Buffer.byteLength(safeName) <= COMPACT_NAME_BYTES) return safeName
+  const digest = createHash('sha256').update(safeName).digest('hex').slice(0, 4)
+  const rawExtension = extname(safeName)
+  const extensionFits = rawExtension !== ''
+    && rawExtension.startsWith('.')
+    && Buffer.byteLength(rawExtension) <= COMPACT_NAME_BYTES - 5 - 1
+  const extension = extensionFits ? rawExtension : ''
+  const stem = rawExtension === '' ? safeName : safeName.slice(0, safeName.length - rawExtension.length)
+  const budget = COMPACT_NAME_BYTES - 5 - Buffer.byteLength(extension)
+  let prefix = ''
+  for (const ch of stem) {
+    if (!/[A-Za-z0-9_-]/.test(ch)) continue
+    prefix += ch
+    if (prefix.length >= budget) break
+  }
+  prefix = prefix.slice(0, budget)
+  if (prefix === '') prefix = budget >= 4 ? 'file' : 'f'
+  return `${prefix}-${digest}${extension}`
+}
+
 function singleQuery(url: URL, key: string): string {
   const values = url.searchParams.getAll(key)
   const value = values[0]
@@ -461,11 +497,20 @@ async function sessionUploadRoot(ctx: Context, sessionId: string): Promise<Uploa
  * `wx` makes the claim atomic, so two concurrent uploads of the same name
  * cannot both win the same path.
  */
-async function openUnique(directory: string, filename: string): Promise<{ handle: FileHandle; path: string }> {
+async function openUnique(
+  directory: string,
+  filename: string,
+  maxLeafBytes?: number,
+): Promise<{ handle: FileHandle; path: string }> {
   const extension = extname(filename)
   const stem = filename.slice(0, filename.length - extension.length) || 'upload'
   for (let n = 0; n < MAX_COLLISION_TRIES; n += 1) {
-    const path = join(directory, n === 0 ? `${stem}${extension}` : `${stem}-${n}${extension}`)
+    const candidate = n === 0
+      ? `${stem}${extension}`
+      : maxLeafBytes === undefined
+        ? `${stem}-${n}${extension}`
+        : duplicateCompactedName(stem, extension, n, maxLeafBytes)
+    const path = join(directory, candidate)
     ensurePathInside(directory, path)
     try {
       return { handle: await open(path, 'wx', 0o600), path }
@@ -477,11 +522,42 @@ async function openUnique(directory: string, filename: string): Promise<{ handle
 }
 
 /**
+ * Add the `-n` duplicate suffix to a compacted leaf while staying inside the
+ * compact byte budget: trim trailing characters from the ASCII prefix before
+ * `-hash4`, keeping `-hash4`, `-n`, and the extension intact. When even a
+ * one-character prefix cannot coexist with hash, suffix, and extension, drop
+ * the extension rather than exceed the budget.
+ */
+function duplicateCompactedName(stem: string, extension: string, n: number, maxLeafBytes: number): string {
+  const match = /^(.*)-([0-9a-f]{4})$/u.exec(stem)
+  const prefix = match?.[1]
+  const hash = match?.[2]
+  if (prefix === undefined || hash === undefined) return `${stem}-${n}${extension}`
+  const suffix = `-${n}`
+  const fixed = `-${hash}${suffix}${extension}`
+  const budget = maxLeafBytes - Buffer.byteLength(fixed)
+  if (budget >= 1) {
+    let trimmed = prefix
+    while (trimmed.length > 1 && Buffer.byteLength(trimmed) > budget) trimmed = trimmed.slice(0, -1)
+    if (Buffer.byteLength(trimmed) <= budget) return `${trimmed}${fixed}`
+  }
+  const noExtensionFixed = `-${hash}${suffix}`
+  const noExtensionBudget = maxLeafBytes - Buffer.byteLength(noExtensionFixed)
+  let trimmed = prefix
+  while (trimmed.length > 1 && Buffer.byteLength(trimmed) > noExtensionBudget) trimmed = trimmed.slice(0, -1)
+  if (trimmed !== '' && Buffer.byteLength(trimmed) <= noExtensionBudget) return `${trimmed}${noExtensionFixed}`
+  const fallback = /[A-Za-z0-9_-]/.test(prefix[0] ?? '') ? (prefix[0] as string) : 'f'
+  return `${fallback}${noExtensionFixed}`
+}
+
+/**
  * Stream the request body onto disk under a running byte cap.
  * @param req - the request whose body is the file.
  * @param directory - canonical upload directory.
  * @param filename - sanitized leaf name.
  * @param maxBytes - hard cap; exceeding it aborts and unlinks.
+ * @param maxLeafBytes - compacted leaf budget; when set, duplicate suffixes
+ *   trim the prefix instead of growing past it.
  * @returns the absolute path written and its byte count.
  */
 async function writeUpload(
@@ -489,6 +565,7 @@ async function writeUpload(
   directory: string,
   filename: string,
   maxBytes: number,
+  maxLeafBytes?: number,
 ): Promise<{ path: string; bytes: number }> {
   const declared = req.headers['content-length']
   const expected = declared === undefined ? undefined : Number(declared)
@@ -501,7 +578,7 @@ async function writeUpload(
     throw new UploadError(413, 'too-large', `upload exceeds the ${maxBytes}-byte limit`)
   }
 
-  const { handle, path } = await openUnique(directory, filename)
+  const { handle, path } = await openUnique(directory, filename, maxLeafBytes)
   let received = 0
   try {
     for await (const chunk of req) {
@@ -575,9 +652,11 @@ export async function handleUpload(
   try {
     const url = new URL(req.url ?? UPLOAD_ROUTE, 'http://dsh.internal')
     const sessionId = singleQuery(url, 'session')
-    const filename = safeUploadName(singleQuery(url, 'name'))
+    const safeName = safeUploadName(singleQuery(url, 'name'))
+    const filename = compactUploadName(safeName)
+    const maxLeafBytes = Buffer.byteLength(safeName) > COMPACT_NAME_BYTES ? COMPACT_NAME_BYTES : undefined
     const root = await sessionUploadRoot(ctx, sessionId)
-    const written = await writeUpload(req, root.writeRoot, filename, maxBytes)
+    const written = await writeUpload(req, root.writeRoot, filename, maxBytes, maxLeafBytes)
     const leaf = basename(written.path)
     responseJson(res, 201, {
       ok: true,

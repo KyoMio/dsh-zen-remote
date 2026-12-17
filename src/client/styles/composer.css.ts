@@ -563,17 +563,24 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     pointer-events: none !important;
     opacity: .6 !important;
   }
-  /* --- 5. input box: two lines minimum, five lines maximum ---
+  /* --- 5. input box: two lines minimum, viewport-scaled maximum ---
      The official autosizer drives the box off the hidden mirror's height, so
      a min-height on the mirror IS the min-height of the field; the scroll cap
-     rides the official custom property. 52px = 2 x 24px line box + 4px pad,
-     124px = 5 lines. The hero card keeps its own one-line collapse (misc.css
-     pins _scroll/_grow while the placeholder shows). */
+     rides the official custom property. 52px = 2 x 24px line box + 4px pad;
+     the editing host keeps a 44px touch floor of its own. The max height
+     scales with the dynamic viewport (112px..156px, 28dvh target) so a phone
+     keyboard leaves room for the message list. The hero card keeps its own
+     one-line collapse (misc.css pins _scroll/_grow while the placeholder
+     shows). */
   [data-slot="conversation.composer.bar"] [class$="_card"] [class$="_mirror"] {
     min-height: 52px !important;
   }
+  /* !important because our stylesheet loads earlier (index 8) than the host's
+     ConversationRoot.module.css (index 112); both its hashed composerSeat
+     class and [class$="_composerSeat"] have specificity (0,1,0), so without
+     it the host's 336px declaration wins the cascade. */
   [class$="_composerSeat"] {
-    --dsh-composer-text-max-height: 124px;
+    --dsh-composer-text-max-height: clamp(112px, 28dvh, 156px) !important;
   }
   /* Pull the text in from the card's left border. Upstream insets the editing
      host by 16px while the control row below it starts 8px in (row padding,
@@ -585,6 +592,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      than a hashed class. */
   [data-slot="conversation.composer.bar"] [data-composer-input] {
     padding-left: 12px !important;
+    min-height: 44px !important;
   }
 
   /* --- 6. no divider above OR below the message list ---
@@ -700,19 +708,20 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
 
   /* --- 7b. attachment chips (S7.1) ---
      Our own dock entry opts OUT of the 26px pill cage above: an image chip is
-     a 48px tile. The row sits tight under the card's top edge, so the chips
+     a 36px tile. The row sits tight under the card's top edge, so the chips
      read as part of the composer rather than as a floating strip.
 
-     It also takes the LAST line of its own (line policy in 7c): a 48px tile
-     beside the to-do chip on one nowrap line squeezed that chip down to an
+     It also takes the LAST line of its own (line policy in 7c): a tile beside
+     the to-do chip on one nowrap line squeezed that chip down to an
      unreadable stub, with a long file name pushing the rest off-screen
-     (reported 2026-08-22). Its own chips wrap rather than overflow, so
-     several attachments stack instead of scrolling out of reach. */
+     (reported 2026-08-22). The chips stay on ONE line and scroll sideways
+     instead of stacking, so the composer never grows taller as attachments
+     pile up. */
   [data-slot="conversation.input.dock"] > [data-mobile-nav="attach-chips"],
   [data-slot="conversation.input.dock"] > [data-slot-item] > [data-mobile-nav="attach-chips"] {
     display: flex !important;
     flex: 1 0 100% !important;
-    flex-wrap: wrap !important;
+    flex-wrap: nowrap !important;
     order: 4 !important;
     align-items: center !important;
     gap: 6px !important;
@@ -720,8 +729,14 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     min-height: 0 !important;
     max-height: none !important;
     border-radius: 0 !important;
-    overflow: visible !important;
+    overflow-x: auto !important;
+    overflow-y: hidden !important;
+    scrollbar-width: none !important;
+    -webkit-overflow-scrolling: touch;
     margin-bottom: -2px;
+  }
+  [data-mobile-nav="attach-chips"]::-webkit-scrollbar {
+    display: none !important;
   }
 
   /* --- 7b2. the T34 remote-status banner opts OUT of the cage ---
@@ -819,7 +834,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     align-items: center;
     gap: 6px;
     flex: 0 0 auto;
-    max-width: 62vw;
+    max-width: 44vw;
     background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, .12));
     color: var(--dsw-alias-label-primary, inherit);
   }
@@ -833,10 +848,10 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   /* An image chip is the thumbnail: no name line, the filename lives in the
      title attribute (and in the draft text right below). */
   [data-mobile-nav="attach-chip"][data-kind="image"] {
-    width: 48px;
-    height: 48px;
+    width: 36px;
+    height: 36px;
     padding: 0;
-    border-radius: 10px;
+    border-radius: 8px;
     overflow: hidden;
   }
   [data-mobile-nav="attach-chip-art"] {
@@ -870,6 +885,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     min-width: 0;
     overflow: hidden;
     white-space: nowrap;
+    text-overflow: ellipsis;
   }
   [data-mobile-nav="attach-chip-remove"] {
     display: grid;
@@ -889,8 +905,10 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      ground to stay legible against an arbitrary photo. */
   [data-kind="image"] > [data-mobile-nav="attach-chip-remove"] {
     position: absolute;
-    top: 2px;
-    right: 2px;
+    top: 1px;
+    right: 1px;
+    width: 16px;
+    height: 16px;
     background: rgba(0, 0, 0, .55);
     color: #fff;
   }
