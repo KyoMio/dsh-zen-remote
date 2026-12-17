@@ -10,14 +10,22 @@ export declare const SESS_DECOR_ATTR = "data-zr-sess-decor";
 export declare const SESS_TIME_ATTR = "data-zr-sess-time";
 export declare const HEADER_ATTR = "data-zr-remote-ws-header";
 export declare const HIDDEN_WORKSPACE_ATTR = "data-zr-hidden-ws";
+export interface RemoteWorkspaceSidebarSyncStats {
+    readonly workspaceRows: number;
+    readonly sessionRows: number;
+    readonly titleRestores: number;
+    readonly shortCircuited: boolean;
+}
 export interface RemoteWorkspaceSidebarOptions {
     probeRole?: () => Promise<'host' | 'client' | 'peer' | undefined>;
     statusStore?: Pick<RemoteStatusStore, 'getSnapshot' | 'subscribe'>;
     now?: () => number;
     lang?: () => SidebarLang;
-    isPhoneViewport?: () => boolean;
+    isDesktopShell?: () => boolean;
+    isDesktopViewport?: () => boolean;
     subscribeViewport?: (listener: () => void) => () => void;
     intervalMs?: number;
+    onSync?: (stats: RemoteWorkspaceSidebarSyncStats) => void;
 }
 /**
  * Desktop sidebar enhancements for remote workspaces (KMN-38 option A):
@@ -28,8 +36,11 @@ export interface RemoteWorkspaceSidebarOptions {
  *
  * Must be registered before the `isDesktopShell()` gate: client/peer nodes
  * run inside Electron as well as browsers. Strictly inactive on `'host'`,
- * on phone viewports, and whenever no remote rows exist (no stylesheet, no
- * status subscription, no DOM writes).
+ * on browser viewports below the desktop breakpoint (phones and the
+ * 768-1023px tablet drawer), and whenever no remote rows exist (no
+ * stylesheet, no status subscription, no DOM writes). The Electron desktop
+ * shell is active at every window width, matching its desktop-gate
+ * semantics.
  */
 export declare function installRemoteWorkspaceSidebar(ctx: ClientContext, options?: RemoteWorkspaceSidebarOptions): void;
 //# sourceMappingURL=remote-workspace-sidebar.d.ts.map

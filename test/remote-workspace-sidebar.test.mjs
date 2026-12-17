@@ -9,6 +9,7 @@ import {
   parseRemoteWorkspaceTitle,
   resolveRemoteWorkspaceDisplay,
   resolveRemoteWorkspaceState,
+  resolveWorkspaceServerStatus,
   summarizeRemoteWorkspaceStates,
 } from '../src/client-data/remote-workspace-sidebar.ts'
 import {
@@ -25,6 +26,8 @@ import {
 } from '../src/client/effects/remote-workspace-sidebar.ts'
 import { REMOTE_WORKSPACE_SIDEBAR_CSS } from '../src/client/styles/remote-workspace-sidebar.css.ts'
 import { CLIENT_CONFIG_CHANGED_EVENT } from '../src/client/client-config.ts'
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -144,6 +147,9 @@ test('resolveRemoteWorkspaceState and display combine live status with title ann
   assert.equal(resolveRemoteWorkspaceState('none', undefined), 'online')
   assert.equal(resolveRemoteWorkspaceState('offline', undefined), 'offline')
   assert.equal(resolveRemoteWorkspaceState('revoked', undefined), 'revoked')
+  // Strict miss in a multi-server payload: never assume online.
+  assert.equal(resolveRemoteWorkspaceState('none', undefined, true), 'unknown')
+  assert.equal(resolveRemoteWorkspaceState('offline', undefined, true), 'offline')
 
   assert.deepEqual(describeRemoteWorkspaceState('online', 'zh'), {
     state: 'online',
@@ -153,18 +159,70 @@ test('resolveRemoteWorkspaceState and display combine live status with title ann
   })
   assert.equal(describeRemoteWorkspaceState('offline', 'en').label, 'Offline')
   assert.equal(describeRemoteWorkspaceState('revoked', 'en').showLabel, true)
+  assert.equal(describeRemoteWorkspaceState('unknown', 'zh').label, '未知')
+  assert.equal(describeRemoteWorkspaceState('unknown', 'en').label, 'Unknown')
+})
+
+test('M28: multi-server status lookup is strict per serverId; only legacy payloads fall back globally', () => {
+  const view = {
+    state: 'online',
+    versionMismatch: false,
+    serverName: 'ServerA',
+    closed: {},
+    bridgedPlugins: [],
+    servers: {
+      a1b2c3d4: { state: 'online', versionMismatch: false, serverName: 'ServerA', bridgedPlugins: [] },
+    },
+    asOf: 0,
+  }
+  const missing = resolveWorkspaceServerStatus(view, 'zr~b2c3d4e5~ws-b')
+  assert.equal(missing.status, undefined)
+  assert.equal(missing.strictMissing, true)
+  const display = resolveRemoteWorkspaceDisplay({
+    workspaceId: 'zr~b2c3d4e5~ws-b',
+    rawTitle: 'ServerB · Workspace B',
+    statusView: view,
+    lang: 'zh',
+  })
+  assert.equal(display.hostName, 'ServerB')
+  assert.equal(display.workspaceName, 'Workspace B')
+  assert.equal(display.state, 'unknown')
+  assert.equal(display.statusLabel, '未知')
+  assert.equal(display.showStatusLabel, true)
+
+  const annotatedOffline = resolveRemoteWorkspaceDisplay({
+    workspaceId: 'zr~b2c3d4e5~ws-b',
+    rawTitle: 'ServerB · Workspace B（离线）',
+    statusView: view,
+    lang: 'zh',
+  })
+  assert.equal(annotatedOffline.state, 'offline')
+
+  // Legacy payload without a populated servers dict keeps the global fallback.
+  const legacyView = { ...view, servers: {} }
+  const legacyLookup = resolveWorkspaceServerStatus(legacyView, 'zr~b2c3d4e5~ws-b')
+  assert.equal(legacyLookup.status, legacyView)
+  assert.equal(legacyLookup.strictMissing, false)
+  const legacyDisplay = resolveRemoteWorkspaceDisplay({
+    workspaceId: 'zr~b2c3d4e5~ws-b',
+    rawTitle: 'ServerB · Workspace B',
+    statusView: legacyView,
+    lang: 'zh',
+  })
+  assert.equal(legacyDisplay.state, 'online')
+  assert.equal(legacyDisplay.hostName, 'ServerB')
 })
 
 test('remote workspace header counts online/total in zh and en', () => {
-  const summary = summarizeRemoteWorkspaceStates(['online', 'offline', 'mismatch'])
-  assert.deepEqual(summary, { online: 2, total: 3 })
+  const summary = summarizeRemoteWorkspaceStates(['online', 'offline', 'mismatch', 'unknown'])
+  assert.deepEqual(summary, { online: 2, total: 4 })
   assert.deepEqual(formatRemoteWorkspaceHeader(summary, 'zh'), {
     title: '远程工作区',
-    count: '2 / 3 在线',
+    count: '2 / 4 在线',
   })
   assert.deepEqual(formatRemoteWorkspaceHeader(summary, 'en'), {
     title: 'Remote workspaces',
-    count: '2 / 3 online',
+    count: '2 / 4 online',
   })
 })
 
@@ -202,16 +260,40 @@ test('REMOTE_WORKSPACE_SIDEBAR_CSS covers host pill, right-side status, header, 
 })
 
 // ---------------------------------------------------------------------------
-// Fake DOM (Node has no DOM; the effect is exercised against a structural
-// stand-in that mirrors the real tree: role=tree > section > treeitem rows).
+// Fake DOM with realistic MutationObserver delivery (records queued per
+// mutation and flushed once per microtask, like the browser).
 // ---------------------------------------------------------------------------
 
 class FakeText {
   constructor(value, ownerDocument) {
     this.nodeType = 3
-    this.nodeValue = String(value)
     this.ownerDocument = ownerDocument
+    this._nodeValue = String(value)
     this.parentNode = null
+  }
+  get nodeValue() {
+    return this._nodeValue
+  }
+  set nodeValue(value) {
+    const next = String(value)
+    if (this._nodeValue === next) return
+    this._nodeValue = next
+    this.ownerDocument._recordMutation({
+      type: 'characterData',
+      target: this,
+      addedNodes: [],
+      removedNodes: [],
+      attributeName: null,
+      oldValue: null,
+    })
+  }
+  get isConnected() {
+    let node = this
+    while (node !== null) {
+      if (node === this.ownerDocument.documentElement) return true
+      node = node.parentNode
+    }
+    return false
   }
   get parentElement() {
     return this.parentNode !== null && this.parentNode.nodeType === 1 ? this.parentNode : null
@@ -220,7 +302,7 @@ class FakeText {
     return this.nodeValue
   }
   set textContent(value) {
-    this.nodeValue = String(value)
+    this.nodeValue = value
   }
   remove() {
     if (this.parentNode !== null) this.parentNode.removeChild(this)
@@ -271,6 +353,14 @@ class FakeElement {
     this.childNodes = []
     this.parentNode = null
   }
+  get isConnected() {
+    let node = this
+    while (node !== null) {
+      if (node === this.ownerDocument.documentElement) return true
+      node = node.parentNode
+    }
+    return false
+  }
   get parentElement() {
     return this.parentNode !== null && this.parentNode.nodeType === 1 ? this.parentNode : null
   }
@@ -290,13 +380,23 @@ class FakeElement {
     return this.childNodes.map((node) => node.textContent).join('')
   }
   set textContent(value) {
-    for (const child of this.childNodes) child.parentNode = null
-    this.childNodes = []
+    for (const child of [...this.childNodes]) this.removeChild(child)
     const text = String(value)
     if (text !== '') this.appendChild(new FakeText(text, this.ownerDocument))
   }
   setAttribute(name, value) {
-    this.attributes.set(name, String(value))
+    const next = String(value)
+    const oldValue = this.attributes.has(name) ? this.attributes.get(name) : null
+    if (oldValue === next) return
+    this.attributes.set(name, next)
+    this.ownerDocument._recordMutation({
+      type: 'attributes',
+      target: this,
+      addedNodes: [],
+      removedNodes: [],
+      attributeName: name,
+      oldValue,
+    })
   }
   getAttribute(name) {
     return this.attributes.has(name) ? this.attributes.get(name) : null
@@ -305,7 +405,17 @@ class FakeElement {
     return this.attributes.has(name)
   }
   removeAttribute(name) {
+    if (!this.attributes.has(name)) return
+    const oldValue = this.attributes.get(name)
     this.attributes.delete(name)
+    this.ownerDocument._recordMutation({
+      type: 'attributes',
+      target: this,
+      addedNodes: [],
+      removedNodes: [],
+      attributeName: name,
+      oldValue,
+    })
   }
   appendChild(child) {
     return this.insertBefore(child, null)
@@ -318,6 +428,14 @@ class FakeElement {
     if (index < 0) throw new Error('reference node is not a child')
     child.parentNode = this
     this.childNodes.splice(index, 0, child)
+    this.ownerDocument._recordMutation({
+      type: 'childList',
+      target: this,
+      addedNodes: [child],
+      removedNodes: [],
+      attributeName: null,
+      oldValue: null,
+    })
     return child
   }
   removeChild(child) {
@@ -325,12 +443,29 @@ class FakeElement {
     if (index < 0) return child
     this.childNodes.splice(index, 1)
     child.parentNode = null
+    this.ownerDocument._recordMutation({
+      type: 'childList',
+      target: this,
+      addedNodes: [],
+      removedNodes: [child],
+      attributeName: null,
+      oldValue: null,
+    })
     return child
   }
   remove() {
     if (this.parentNode !== null) this.parentNode.removeChild(this)
   }
+  contains(node) {
+    let cur = node
+    while (cur !== null) {
+      if (cur === this) return true
+      cur = cur.parentNode
+    }
+    return false
+  }
   querySelectorAll(selector) {
+    this.ownerDocument.stats.elementQueries += 1
     const out = []
     const walk = (node) => {
       for (const child of node.children) {
@@ -340,6 +475,9 @@ class FakeElement {
     }
     walk(this)
     return out
+  }
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] ?? null
   }
   closest(selector) {
     let cur = this
@@ -353,6 +491,8 @@ class FakeElement {
 
 class FakeDocument {
   constructor() {
+    this.stats = { documentQueries: 0, elementQueries: 0 }
+    this.observers = []
     this.documentElement = new FakeElement('html', this)
     this.head = new FakeElement('head', this)
     this.body = new FakeElement('body', this)
@@ -365,8 +505,31 @@ class FakeDocument {
   createTextNode(value) {
     return new FakeText(value, this)
   }
+  getElementById(id) {
+    let found = null
+    const walk = (node) => {
+      for (const child of node.children) {
+        if (found !== null) return
+        if (child.getAttribute('id') === id) {
+          found = child
+          return
+        }
+        walk(child)
+      }
+    }
+    walk(this.documentElement)
+    return found
+  }
   querySelectorAll(selector) {
+    this.stats.documentQueries += 1
     return this.documentElement.querySelectorAll(selector)
+  }
+  querySelector(selector) {
+    if (selector === '#root') return this.getElementById('root')
+    return this.querySelectorAll(selector)[0] ?? null
+  }
+  _recordMutation(record) {
+    for (const observer of this.observers) observer._enqueueIfMatches(record)
   }
 }
 
@@ -388,18 +551,78 @@ function setupEnvironment(t) {
     },
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
   }
-  const observers = []
   class FakeMutationObserver {
     constructor(callback) {
       this.callback = callback
-      this.observed = false
-      observers.push(this)
+      this.targets = []
+      this.queue = []
+      this.scheduled = false
+      this.callbackCount = 0
+      this.recordsDelivered = 0
+      doc.observers.push(this)
     }
-    observe() {
-      this.observed = true
+    get observed() {
+      return this.targets.length > 0
+    }
+    get targetNodes() {
+      return this.targets.map((entry) => entry.target)
+    }
+    get options() {
+      return this.targets.map((entry) => entry.options)
+    }
+    observe(target, options = {}) {
+      const existing = this.targets.find((entry) => entry.target === target)
+      if (existing !== undefined) existing.options = options
+      else this.targets.push({ target, options })
     }
     disconnect() {
-      this.observed = false
+      this.targets = []
+      this.queue = []
+    }
+    _containsOrEqual(target, node) {
+      let cur = node
+      while (cur !== null && cur !== undefined) {
+        if (cur === target) return true
+        cur = cur.parentNode
+      }
+      return false
+    }
+    _matches(record) {
+      for (const { target, options } of this.targets) {
+        if (!this._containsOrEqual(target, record.target)) continue
+        if (record.type === 'childList') {
+          if (options.childList !== true) continue
+          if (record.target !== target && options.subtree !== true) continue
+          return true
+        }
+        if (record.type === 'attributes') {
+          if (options.attributes !== true) continue
+          if (record.target !== target && options.subtree !== true) continue
+          if (Array.isArray(options.attributeFilter) && !options.attributeFilter.includes(record.attributeName)) continue
+          return true
+        }
+        if (record.type === 'characterData') {
+          if (options.characterData !== true) continue
+          if (record.target !== target && options.subtree !== true) continue
+          return true
+        }
+      }
+      return false
+    }
+    _enqueueIfMatches(record) {
+      if (!this._matches(record)) return
+      this.queue.push(record)
+      if (this.scheduled) return
+      this.scheduled = true
+      queueMicrotask(() => {
+        this.scheduled = false
+        if (this.queue.length === 0) return
+        const records = this.queue
+        this.queue = []
+        this.callbackCount += 1
+        this.recordsDelivered += records.length
+        this.callback(records, this)
+      })
     }
   }
   globalThis.document = doc
@@ -413,12 +636,7 @@ function setupEnvironment(t) {
   return {
     doc,
     winListeners,
-    observers,
-    fireMutations() {
-      for (const observer of observers) {
-        if (observer.observed) observer.callback([], observer)
-      }
-    },
+    activeObservers: () => doc.observers.filter((observer) => observer.observed),
   }
 }
 
@@ -571,6 +789,15 @@ function textSpanOf(row) {
   return row.children[0]
 }
 
+function desktopOptions(overrides = {}) {
+  return {
+    isDesktopShell: () => false,
+    isDesktopViewport: () => true,
+    subscribeViewport: () => () => {},
+    ...overrides,
+  }
+}
+
 test('desktop client role decorates remote workspace rows, header and session timestamps', async (t) => {
   const env = setupEnvironment(t)
   const fixture = makeSidebarFixture(env.doc)
@@ -605,10 +832,9 @@ test('desktop client role decorates remote workspace rows, header and session ti
     statusStore,
     now: () => now,
     lang: () => 'zh',
-    isPhoneViewport: () => false,
-    subscribeViewport: () => () => {},
+    ...desktopOptions(),
   })
-  await new Promise((resolve) => setTimeout(resolve, 0))
+  await flush()
 
   // Native local row is untouched.
   assert.equal(textSpanOf(fixture.localRow).textContent, 'Local · Workspace')
@@ -679,6 +905,7 @@ test('desktop client role decorates remote workspace rows, header and session ti
   const nextView = makeView()
   nextView.servers.a1b2c3d4 = { state: 'online', versionMismatch: false, serverName: 'MacStudio', bridgedPlugins: [] }
   statusStore.setView(nextView)
+  await flush()
   assert.equal(fixture.offlineRow.getAttribute(WS_STATE_ATTR), 'online')
   const updatedStatus = fixture.offlineRow.querySelectorAll(`[${WS_DECOR_ATTR}="status"]`)[0]
   assert.equal(updatedStatus.getAttribute(WS_STATE_ATTR), 'online')
@@ -694,6 +921,7 @@ test('desktop client role decorates remote workspace rows, header and session ti
     },
   }
   sessList.fire()
+  await flush()
   assert.equal(fixture.onlineSessionRow.querySelectorAll(`[${SESS_TIME_ATTR}]`)[0].textContent, '3 天前')
 
   for (const stop of cleanups) stop()
@@ -720,10 +948,9 @@ test('React re-renders do not break titles or duplicate decorations', async (t) 
     statusStore,
     now: () => 1_700_000_000_000,
     lang: () => 'zh',
-    isPhoneViewport: () => false,
-    subscribeViewport: () => () => {},
+    ...desktopOptions(),
   })
-  await new Promise((resolve) => setTimeout(resolve, 0))
+  await flush()
 
   const titleSpan = textSpanOf(fixture.offlineRow)
   const titleText = titleSpan.firstChild
@@ -731,7 +958,7 @@ test('React re-renders do not break titles or duplicate decorations', async (t) 
 
   // React re-renders the same title prop (sets raw text back): observer cleans it again.
   titleText.nodeValue = 'MacStudio · 项目A（离线）'
-  env.fireMutations()
+  await flush()
   assert.equal(titleText.nodeValue, '项目A')
   assert.equal(fixture.offlineRow.querySelectorAll(`[${WS_DECOR_ATTR}="meta"]`).length, 1)
   assert.equal(fixture.offlineRow.querySelectorAll(`[${WS_DECOR_ATTR}="host"]`).length, 1)
@@ -742,21 +969,25 @@ test('React re-renders do not break titles or duplicate decorations', async (t) 
   nextSpan.appendChild(new FakeText('MacStudio · 项目A（离线）', env.doc))
   fixture.offlineRow.insertBefore(nextSpan, titleSpan)
   fixture.offlineRow.removeChild(titleSpan)
-  env.fireMutations()
+  await flush()
   assert.equal(nextSpan.textContent, '项目A')
   assert.equal(fixture.offlineRow.querySelectorAll(`[${WS_DECOR_ATTR}="meta"]`).length, 1)
 
-  // React drops our appended meta child: observer re-adds it without touching the title.
+  // React re-creates the row content: decor re-applies once, no duplicates.
   const meta = fixture.offlineRow.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'meta')
+  fixture.offlineRow.removeChild(nextSpan)
   fixture.offlineRow.removeChild(meta)
-  env.fireMutations()
+  const freshSpan = env.doc.createElement('span')
+  freshSpan.appendChild(new FakeText('MacStudio · 项目A（离线）', env.doc))
+  fixture.offlineRow.insertBefore(freshSpan, null)
+  await flush()
+  assert.equal(freshSpan.textContent, '项目A')
   assert.equal(fixture.offlineRow.querySelectorAll(`[${WS_DECOR_ATTR}="meta"]`).length, 1)
-  assert.equal(nextSpan.textContent, '项目A')
 
   for (const stop of cleanups) stop()
 })
 
-test('host role, phone viewport and missing remote rows stay strict no-ops; unmount cleans everything', async (t) => {
+test('M27: desktop shell is active at any width; browser below 1024px (tablet drawer/phone) stays untouched', async (t) => {
   const env = setupEnvironment(t)
   const fixture = makeSidebarFixture(env.doc)
   const wsList = makeList(() => ({
@@ -774,7 +1005,8 @@ test('host role, phone viewport and missing remote rows stay strict no-ops; unmo
   }))
   const statusStore = makeStatusStore(makeView())
   let role = 'host'
-  let phone = false
+  let desktopShell = false
+  let desktopViewport = false
   let viewportListener = null
   const { ctx, cleanups } = makeCtx({
     workspaces: { list: wsList },
@@ -786,41 +1018,49 @@ test('host role, phone viewport and missing remote rows stay strict no-ops; unmo
     statusStore,
     now: () => 1_700_000_000_000,
     lang: () => 'zh',
-    isPhoneViewport: () => phone,
+    isDesktopShell: () => desktopShell,
+    isDesktopViewport: () => desktopViewport,
     subscribeViewport: (listener) => {
       viewportListener = listener
       return () => { viewportListener = null }
     },
   })
-  await new Promise((resolve) => setTimeout(resolve, 0))
+  await flush()
 
   // Host role: no DOM writes, no style, no status subscription, no observer.
   assert.equal(env.doc.head.querySelectorAll('[data-plugin="dsh-zen-remote-workspace-sidebar"]').length, 0)
   assert.equal(env.doc.querySelectorAll(`[${WS_DECOR_ATTR}]`).length, 0)
   assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 0)
   assert.equal(statusStore.subscribeCount, 0)
-  assert.equal(env.observers.filter((observer) => observer.observed).length, 0)
+  assert.equal(env.activeObservers().length, 0)
   assert.equal(textSpanOf(fixture.offlineRow).textContent, 'MacStudio · 项目A（离线）')
 
-  // Config change to client role activates; phone viewport keeps it off.
+  // Client role on a 768-1023px tablet drawer (below 1024, not desktop shell): stays off.
   role = 'client'
-  phone = true
+  desktopViewport = false
   env.winListeners.get(CLIENT_CONFIG_CHANGED_EVENT)?.()
-  await new Promise((resolve) => setTimeout(resolve, 0))
+  await flush()
   assert.equal(env.doc.querySelectorAll(`[${WS_DECOR_ATTR}]`).length, 0)
+  assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 0)
   assert.equal(statusStore.subscribeCount, 0)
+  assert.equal(textSpanOf(fixture.offlineRow).textContent, 'MacStudio · 项目A（离线）')
 
-  // Non-phone viewport activates.
-  phone = false
+  // Browser reaches the >=1024px desktop breakpoint: active.
+  desktopViewport = true
   viewportListener?.()
   assert.equal(textSpanOf(fixture.offlineRow).textContent, '项目A')
   assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 1)
   assert.equal(statusStore.subscribeCount, 1)
   assert.equal(statusStore.listenerCount(), 1)
-  assert.equal(env.doc.head.querySelectorAll('[data-plugin="dsh-zen-remote-workspace-sidebar"]').length, 1)
+  const meta = fixture.offlineRow.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'meta')
+  const host = meta.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'host')
+  const status = meta.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'status')
+  assert.equal(host.textContent, 'MacStudio')
+  assert.equal(host.textContent.includes('DSH'), false)
+  assert.ok(meta.children.indexOf(host) < meta.children.indexOf(status))
 
-  // Switching back to phone cleans up and restores titles.
-  phone = true
+  // Shrinking into the tablet drawer range (e.g. 800px) deactivates and restores.
+  desktopViewport = false
   viewportListener?.()
   assert.equal(textSpanOf(fixture.offlineRow).textContent, 'MacStudio · 项目A（离线）')
   assert.equal(env.doc.querySelectorAll(`[${WS_DECOR_ATTR}]`).length, 0)
@@ -830,11 +1070,15 @@ test('host role, phone viewport and missing remote rows stay strict no-ops; unmo
   assert.equal(env.doc.querySelectorAll(`[${WS_ROW_ATTR}]`).length, 0)
   assert.equal(env.doc.querySelectorAll(`[${WS_TITLE_ATTR}]`).length, 0)
 
-  // Re-activate, then unmount: everything is removed and restored.
-  phone = false
+  // Electron desktop shell at a narrow window (<768px): active regardless of media query.
+  desktopShell = true
+  desktopViewport = false
   viewportListener?.()
   assert.equal(textSpanOf(fixture.offlineRow).textContent, '项目A')
+  assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 1)
   assert.equal(fixture.offlineSessionRow.querySelectorAll(`[${SESS_DECOR_ATTR}]`).length, 1)
+
+  // Unmount restores everything.
   for (const stop of cleanups) stop()
   assert.equal(textSpanOf(fixture.offlineRow).textContent, 'MacStudio · 项目A（离线）')
   assert.equal(env.doc.querySelectorAll(`[${WS_DECOR_ATTR}]`).length, 0)
@@ -844,7 +1088,224 @@ test('host role, phone viewport and missing remote rows stay strict no-ops; unmo
   assert.equal(env.doc.querySelectorAll(`[${WS_TITLE_ATTR}]`).length, 0)
   assert.equal(env.doc.head.querySelectorAll('[data-plugin="dsh-zen-remote-workspace-sidebar"]').length, 0)
   assert.equal(statusStore.listenerCount(), 0)
-  assert.equal(env.observers.every((observer) => !observer.observed), true)
+  assert.equal(env.activeObservers().length, 0)
+})
+
+test('M27: default desktop shell marker activates narrow Electron windows without a media query', async (t) => {
+  const env = setupEnvironment(t)
+  const fixture = makeSidebarFixture(env.doc)
+  const wsList = makeList(() => ({
+    items: [{ workspaceId: 'zr~a1b2c3d4~ws-1', title: 'MacStudio · 项目A', sessionIds: [] }],
+  }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView())
+  globalThis.dshDesktop = {}
+  t.after(() => { delete globalThis.dshDesktop })
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    isDesktopViewport: () => false,
+    subscribeViewport: () => () => {},
+  })
+  await flush()
+  assert.equal(textSpanOf(fixture.offlineRow).textContent, '项目A')
+  assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 1)
+  for (const stop of cleanups) stop()
+})
+
+test('M28: multi-server status payload missing a server entry marks it unknown instead of inheriting server A', async (t) => {
+  const env = setupEnvironment(t)
+  const tree = env.doc.createElement('div')
+  tree.setAttribute('role', 'tree')
+  env.doc.body.appendChild(tree)
+  const sectionA = env.doc.createElement('div')
+  tree.appendChild(sectionA)
+  const rowA = appendTextRow(sectionA, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:zr~a1b2c3d4~ws-a',
+  }, 'ServerA · Workspace A')
+  const sectionB = env.doc.createElement('div')
+  tree.appendChild(sectionB)
+  const rowB = appendTextRow(sectionB, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:zr~b2c3d4e5~ws-b',
+  }, 'ServerB · Workspace B')
+  const rowBOffline = appendTextRow(sectionB, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:zr~b2c3d4e5~ws-b-offline',
+  }, 'ServerB · Workspace B2（离线）')
+
+  const wsList = makeList(() => ({
+    items: [
+      { workspaceId: 'zr~a1b2c3d4~ws-a', title: 'ServerA · Workspace A', sessionIds: [] },
+      { workspaceId: 'zr~b2c3d4e5~ws-b', title: 'ServerB · Workspace B', sessionIds: [] },
+      { workspaceId: 'zr~b2c3d4e5~ws-b-offline', title: 'ServerB · Workspace B2（离线）', sessionIds: [] },
+    ],
+  }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const view = {
+    state: 'online',
+    versionMismatch: false,
+    serverName: 'ServerA',
+    closed: {},
+    bridgedPlugins: [],
+    servers: {
+      a1b2c3d4: { state: 'online', versionMismatch: false, serverName: 'ServerA', bridgedPlugins: [] },
+    },
+    asOf: 0,
+  }
+  const statusStore = makeStatusStore(view)
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    ...desktopOptions(),
+  })
+  await flush()
+
+  assert.equal(rowA.getAttribute(WS_STATE_ATTR), 'online')
+  assert.equal(rowB.getAttribute(WS_STATE_ATTR), 'unknown')
+  assert.equal(rowBOffline.getAttribute(WS_STATE_ATTR), 'offline')
+  const rowBHost = rowB.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'meta')
+    .children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'host')
+  assert.equal(rowBHost.textContent, 'ServerB')
+  assert.equal(rowBHost.textContent.includes('DSH'), false)
+  const rowBStatus = rowB.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'meta')
+    .children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'status')
+  assert.equal(rowBStatus.getAttribute('title'), '未知')
+  // Only server A counts as online; unknown and offline do not pollute the header.
+  const header = env.doc.querySelectorAll(`[${HEADER_ATTR}]`)[0]
+  assert.match(header.textContent, /1 \/ 3 在线/)
+
+  // A later payload that adds server B flips B online and updates the count.
+  statusStore.setView({
+    ...view,
+    servers: {
+      ...view.servers,
+      b2c3d4e5: { state: 'online', versionMismatch: false, serverName: 'ServerB', bridgedPlugins: [] },
+    },
+  })
+  await flush()
+  assert.equal(rowB.getAttribute(WS_STATE_ATTR), 'online')
+  // The live server-B entry is online, so its annotated-offline row also flips online.
+  assert.match(header.textContent, /3 \/ 3 在线/)
+})
+
+test('M29: removing one whole remote subtree releases its title-restore reference while another remote row stays', async (t) => {
+  const env = setupEnvironment(t)
+  const fixture = makeSidebarFixture(env.doc)
+  const stats = []
+  const wsList = makeList(() => ({
+    items: [
+      { workspaceId: 'zr~a1b2c3d4~ws-1', title: 'MacStudio · 项目A（离线）', sessionIds: [] },
+      { workspaceId: 'zr~b2c3d4e5~ws-2', title: 'Studio2 · Project B', sessionIds: [] },
+      { workspaceId: 'zr~b2c3d4e5~ws-hidden', title: 'Studio2 · Hidden', sessionIds: [] },
+    ],
+  }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView())
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    onSync: (entry) => stats.push(entry),
+    ...desktopOptions(),
+  })
+  await flush()
+
+  const removedTitleText = textSpanOf(fixture.offlineRow).firstChild
+  assert.equal(stats[stats.length - 1].titleRestores, 3)
+  assert.equal(removedTitleText.isConnected, true)
+
+  // React unmounts the whole first remote group while the second remote row stays.
+  fixture.tree.removeChild(fixture.remoteSection1)
+  await flush()
+  assert.equal(removedTitleText.isConnected, false)
+  assert.equal(stats[stats.length - 1].titleRestores, 2, 'detached text node must be pruned from the restore map')
+  assert.equal(stats[stats.length - 1].workspaceRows, 2)
+  // The remaining remote row is still decorated and clean.
+  assert.equal(textSpanOf(fixture.onlineRow).textContent, 'Project B')
+  assert.equal(fixture.onlineRow.querySelectorAll(`[${WS_DECOR_ATTR}="meta"]`).length, 1)
+})
+
+test('M29: a remote row reused as a local row drops its pill/state/timestamp residue and is not clobbered', async (t) => {
+  const env = setupEnvironment(t)
+  const fixture = makeSidebarFixture(env.doc)
+  const stats = []
+  const wsList = makeList(() => ({
+    items: [
+      { workspaceId: 'zr~a1b2c3d4~ws-1', title: 'MacStudio · 项目A（离线）', sessionIds: [] },
+      { workspaceId: 'zr~b2c3d4e5~ws-2', title: 'Studio2 · Project B', sessionIds: [] },
+      { workspaceId: 'zr~b2c3d4e5~ws-hidden', title: 'Studio2 · Hidden', sessionIds: [] },
+    ],
+  }))
+  const sessList = makeList(() => ({
+    byId: {
+      'zr~a1b2c3d4~sess-1': { updatedAt: 1_700_000_000_000 - 12 * 60_000 },
+      'zr~b2c3d4e5~sess-2': { updatedAt: 1_700_000_000_000 - 12 * 60_000 },
+    },
+  }))
+  const statusStore = makeStatusStore(makeView())
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    onSync: (entry) => stats.push(entry),
+    ...desktopOptions(),
+  })
+  await flush()
+
+  assert.equal(stats[stats.length - 1].titleRestores, 3)
+  assert.equal(fixture.offlineRow.querySelectorAll(`[${WS_DECOR_ATTR}]`).length > 0, true)
+  assert.equal(fixture.offlineSessionRow.querySelectorAll(`[${SESS_DECOR_ATTR}]`).length, 1)
+
+  // React reuses the first remote row and its session row for local entries
+  // while the second remote row keeps the effect active.
+  fixture.offlineRow.setAttribute('data-row-key', 'workspace:local-reused')
+  textSpanOf(fixture.offlineRow).firstChild.nodeValue = 'Local reused workspace'
+  fixture.offlineSessionRow.setAttribute('data-row-key', 'session:local-reused')
+  textSpanOf(fixture.offlineSessionRow).firstChild.nodeValue = 'Local reused session'
+  await flush()
+
+  assert.equal(textSpanOf(fixture.offlineRow).textContent, 'Local reused workspace')
+  assert.equal(fixture.offlineRow.querySelectorAll(`[${WS_DECOR_ATTR}]`).length, 0)
+  assert.equal(fixture.offlineRow.hasAttribute(WS_ROW_ATTR), false)
+  assert.equal(fixture.offlineRow.hasAttribute(WS_STATE_ATTR), false)
+  assert.equal(textSpanOf(fixture.offlineRow).getAttribute(WS_TITLE_ATTR), null)
+  assert.equal(fixture.offlineSessionRow.querySelectorAll(`[${SESS_DECOR_ATTR}]`).length, 0)
+  assert.equal(stats[stats.length - 1].titleRestores, 2)
+
+  // The still-remote row keeps its decorations and the header count shrinks.
+  assert.equal(textSpanOf(fixture.onlineRow).textContent, 'Project B')
+  assert.equal(fixture.onlineRow.querySelectorAll(`[${WS_DECOR_ATTR}]`).length > 0, true)
+  assert.equal(fixture.onlineSessionRow.querySelectorAll(`[${SESS_DECOR_ATTR}]`).length, 1)
+  const header = env.doc.querySelectorAll(`[${HEADER_ATTR}]`)[0]
+  assert.match(header.textContent, /1 \/ 1 在线/)
 })
 
 test('no remote rows is a strict no-op and decorations appear when remote rows arrive', async (t) => {
@@ -876,10 +1337,9 @@ test('no remote rows is a strict no-op and decorations appear when remote rows a
     statusStore,
     now: () => 1_700_000_000_000,
     lang: () => 'zh',
-    isPhoneViewport: () => false,
-    subscribeViewport: () => () => {},
+    ...desktopOptions(),
   })
-  await new Promise((resolve) => setTimeout(resolve, 0))
+  await flush()
 
   assert.equal(env.doc.head.querySelectorAll('[data-plugin="dsh-zen-remote-workspace-sidebar"]').length, 0)
   assert.equal(env.doc.querySelectorAll(`[${WS_DECOR_ATTR}]`).length, 0)
@@ -895,7 +1355,7 @@ test('no remote rows is a strict no-op and decorations appear when remote rows a
     role: 'treeitem',
     'data-row-key': 'workspace:zr~b2c3d4e5~ws-2',
   }, 'Studio2 · Project B')
-  env.fireMutations()
+  await flush()
   assert.equal(textSpanOf(remoteRow).textContent, 'Project B')
   assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 1)
   assert.equal(env.doc.head.querySelectorAll('[data-plugin="dsh-zen-remote-workspace-sidebar"]').length, 1)
@@ -903,12 +1363,228 @@ test('no remote rows is a strict no-op and decorations appear when remote rows a
 
   // Removing the remote row cleans the header and stops the status subscription.
   tree.removeChild(remoteSection)
-  env.fireMutations()
+  await flush()
   assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 0)
   assert.equal(env.doc.head.querySelectorAll('[data-plugin="dsh-zen-remote-workspace-sidebar"]').length, 0)
   assert.equal(statusStore.listenerCount(), 0)
 
   for (const stop of cleanups) stop()
+})
+
+test('M30: observer mounts on a minimal mount point then narrows to the sidebar tree; streaming text outside it is inert', async (t) => {
+  const env = setupEnvironment(t)
+  const root = env.doc.createElement('div')
+  root.setAttribute('id', 'root')
+  env.doc.body.appendChild(root)
+  const chat = env.doc.createElement('div')
+  chat.setAttribute('data-chat-flow', '1')
+  root.appendChild(chat)
+  const chatText = new FakeText('streaming...', env.doc)
+  chat.appendChild(chatText)
+
+  const wsList = makeList(() => ({
+    items: [{ workspaceId: 'zr~b2c3d4e5~ws-2', title: 'Studio2 · Project B', sessionIds: [] }],
+  }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView())
+  const stats = []
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    onSync: (entry) => stats.push(entry),
+    ...desktopOptions(),
+  })
+  await flush()
+
+  // Sidebar tree is not mounted yet: observer watches the minimal #root mount point only (childList).
+  const mountObserver = env.activeObservers()[0]
+  assert.equal(mountObserver.targetNodes.includes(root), true)
+  assert.equal(mountObserver.targetNodes.includes(env.doc.body), false)
+  assert.equal(mountObserver.options.some((opts) => opts.characterData === true || opts.attributes === true), false)
+  const docQueriesBefore = env.doc.stats.documentQueries
+
+  // Store updates before the tree mounts short-circuit without global queries.
+  wsList.fire()
+  sessList.fire()
+  await flush()
+  assert.equal(stats[stats.length - 1].shortCircuited, true)
+  assert.equal(env.doc.stats.documentQueries, docQueriesBefore)
+
+  const syncsBefore = stats.length
+  const callbacksBefore = mountObserver.callbackCount
+
+  // Streaming text and local UI mutations under #root do not trigger syncs or global queries.
+  for (let i = 0; i < 5; i += 1) chatText.nodeValue = `streaming ${i}`
+  const chatLine = env.doc.createElement('div')
+  chat.appendChild(chatLine)
+  await flush()
+  assert.equal(stats.length, syncsBefore)
+  assert.equal(env.doc.stats.documentQueries, docQueriesBefore)
+  assert.equal(mountObserver.callbackCount > callbacksBefore, true, 'mount observer sees mutations but filters them without syncing')
+
+  // The sidebar tree mounts: observer switches to the tree (and its parent for removal).
+  const tree = env.doc.createElement('div')
+  tree.setAttribute('role', 'tree')
+  root.appendChild(tree)
+  const section = env.doc.createElement('div')
+  tree.appendChild(section)
+  const remoteRow = appendTextRow(section, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:zr~b2c3d4e5~ws-2',
+  }, 'Studio2 · Project B')
+  await flush()
+  assert.equal(textSpanOf(remoteRow).textContent, 'Project B')
+  const treeObserver = env.activeObservers()[0]
+  assert.equal(treeObserver.targetNodes.includes(tree), true)
+  assert.equal(treeObserver.targetNodes.includes(env.doc.body), false)
+  assert.equal(treeObserver.targetNodes.includes(root), true, 'parent is observed for direct child removal only')
+  const parentOptions = treeObserver.options.find((opts) => opts.childList === true && opts.subtree !== true)
+  assert.deepEqual(parentOptions, { childList: true })
+  const treeOptions = treeObserver.options.find((opts) => opts.subtree === true)
+  assert.equal(treeOptions.childList, true)
+  assert.equal(treeOptions.characterData, true)
+  assert.equal(treeOptions.attributes, true)
+  assert.deepEqual(treeOptions.attributeFilter, ['data-row-key', HIDDEN_WORKSPACE_ATTR])
+
+  // Streaming in the chat column no longer even reaches the observer.
+  const syncsAfterMount = stats.length
+  const callbacksAfterMount = treeObserver.callbackCount
+  const docQueriesAfterMount = env.doc.stats.documentQueries
+  for (let i = 0; i < 5; i += 1) chatText.nodeValue = `after mount ${i}`
+  const chatLine2 = env.doc.createElement('div')
+  chat.appendChild(chatLine2)
+  await flush()
+  assert.equal(treeObserver.callbackCount, callbacksAfterMount)
+  assert.equal(stats.length, syncsAfterMount)
+  assert.equal(env.doc.stats.documentQueries, docQueriesAfterMount)
+})
+
+test('M30: burst mutations coalesce into one sync and self-triggered writes do not echo', async (t) => {
+  const env = setupEnvironment(t)
+  const fixture = makeSidebarFixture(env.doc)
+  const stats = []
+  const wsList = makeList(() => ({
+    items: [
+      { workspaceId: 'zr~a1b2c3d4~ws-1', title: 'MacStudio · 项目A（离线）', sessionIds: [] },
+      { workspaceId: 'zr~b2c3d4e5~ws-2', title: 'Studio2 · Project B', sessionIds: [] },
+      { workspaceId: 'zr~b2c3d4e5~ws-hidden', title: 'Studio2 · Hidden', sessionIds: [] },
+    ],
+  }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView())
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    onSync: (entry) => stats.push(entry),
+    ...desktopOptions(),
+  })
+  await flush()
+
+  const observer = env.activeObservers()[0]
+  const titleText = textSpanOf(fixture.offlineRow).firstChild
+  assert.equal(titleText.nodeValue, '项目A')
+
+  // Self-trigger convergence: the initial sync's own writes were delivered to the
+  // observer, yet caused no follow-up sync and no extra queries.
+  const syncsAfterInit = stats.length
+  const callbacksAfterInit = observer.callbackCount
+  const queriesAfterInit = env.doc.stats.documentQueries + env.doc.stats.elementQueries
+  assert.equal(syncsAfterInit, 1, 'initial sync only; self writes must not echo into another sync')
+  assert.equal(observer.recordsDelivered > 0, true, 'observer delivered our own write records')
+  await flush()
+  assert.equal(observer.callbackCount, callbacksAfterInit)
+  assert.equal(stats.length, syncsAfterInit)
+  assert.equal(env.doc.stats.documentQueries + env.doc.stats.elementQueries, queriesAfterInit)
+
+  // Burst: multiple raw title re-renders plus a store notification in the same task
+  // coalesce into exactly one sync.
+  const syncsBeforeBurst = stats.length
+  const queriesBeforeBurst = env.doc.stats.documentQueries + env.doc.stats.elementQueries
+  titleText.nodeValue = 'MacStudio · 项目A（离线）'
+  titleText.nodeValue = 'MacStudio · 项目A'
+  titleText.nodeValue = 'MacStudio · 项目A（离线）'
+  wsList.fire()
+  await flush()
+  assert.equal(stats.length - syncsBeforeBurst, 1, 'burst mutations and store update coalesce into one sync')
+  assert.equal(titleText.nodeValue, '项目A')
+  assert.ok(env.doc.stats.documentQueries + env.doc.stats.elementQueries > queriesBeforeBurst)
+
+  // After that sync, self writes again settle without an echo.
+  const syncsAfterBurst = stats.length
+  const queriesAfterBurst = env.doc.stats.documentQueries + env.doc.stats.elementQueries
+  await flush()
+  assert.equal(stats.length, syncsAfterBurst)
+  assert.equal(env.doc.stats.documentQueries + env.doc.stats.elementQueries, queriesAfterBurst)
+})
+
+test('M30: with no remote workspaces and no residue, store updates short-circuit with zero extra queries', async (t) => {
+  const env = setupEnvironment(t)
+  const tree = env.doc.createElement('div')
+  tree.setAttribute('role', 'tree')
+  env.doc.body.appendChild(tree)
+  const localSection = env.doc.createElement('div')
+  tree.appendChild(localSection)
+  const localRow = appendTextRow(localSection, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:local-1',
+  }, 'Local · Workspace')
+  const localText = textSpanOf(localRow).firstChild
+
+  const wsList = makeList(() => ({ items: [{ workspaceId: 'local-1', title: 'Local · Workspace', sessionIds: [] }] }))
+  const sessList = makeList(() => ({ byId: { 'local-1': { updatedAt: 1_700_000_000_000 } } }))
+  const statusStore = makeStatusStore(makeView())
+  const stats = []
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    onSync: (entry) => stats.push(entry),
+    ...desktopOptions(),
+  })
+  await flush()
+
+  const syncsBefore = stats.length
+  const docQueriesBefore = env.doc.stats.documentQueries
+  const elementQueriesBefore = env.doc.stats.elementQueries
+
+  // Store updates coalesce into one short-circuit sync; local-row churn schedules nothing.
+  wsList.fire()
+  sessList.fire()
+  localText.nodeValue = 'Local changed'
+  localRow.setAttribute('aria-expanded', 'true')
+  await flush()
+  assert.equal(stats.length, syncsBefore + 1, 'one coalesced short-circuit sync for the store updates')
+  assert.equal(stats[stats.length - 1].shortCircuited, true)
+  assert.equal(env.doc.stats.documentQueries, docQueriesBefore)
+  assert.equal(env.doc.stats.elementQueries, elementQueriesBefore)
+
+  // Another store notification short-circuits before querying anything.
+  wsList.fire()
+  await flush()
+  assert.equal(stats.length, syncsBefore + 2)
+  assert.equal(stats[stats.length - 1].shortCircuited, true)
+  assert.equal(env.doc.stats.documentQueries, docQueriesBefore)
+  assert.equal(env.doc.stats.elementQueries, elementQueriesBefore)
 })
 
 test('relative timestamps refresh on the periodic timer and stop on unmount', async (t) => {
@@ -945,11 +1621,10 @@ test('relative timestamps refresh on the periodic timer and stop on unmount', as
     statusStore,
     now: () => now,
     lang: () => 'zh',
-    isPhoneViewport: () => false,
-    subscribeViewport: () => () => {},
     intervalMs: 5,
+    ...desktopOptions(),
   })
-  await new Promise((resolve) => setTimeout(resolve, 0))
+  await flush()
   assert.equal(textSpanOf(workspaceRow).textContent, 'Project')
   assert.equal(sessionRow.querySelectorAll(`[${SESS_TIME_ATTR}]`)[0].textContent, '刚刚')
 
@@ -983,10 +1658,9 @@ test('header disappears when no visible remote workspace remains and returns whe
     statusStore,
     now: () => 1_700_000_000_000,
     lang: () => 'en',
-    isPhoneViewport: () => false,
-    subscribeViewport: () => () => {},
+    ...desktopOptions(),
   })
-  await new Promise((resolve) => setTimeout(resolve, 0))
+  await flush()
   assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 1)
   assert.match(env.doc.querySelectorAll(`[${HEADER_ATTR}]`)[0].textContent, /Remote workspaces/)
   assert.match(env.doc.querySelectorAll(`[${HEADER_ATTR}]`)[0].textContent, /1 \/ 2 online/)
@@ -994,12 +1668,12 @@ test('header disappears when no visible remote workspace remains and returns whe
   // Visibility effect stamps the two visible rows hidden: header is removed.
   fixture.offlineRow.setAttribute(HIDDEN_WORKSPACE_ATTR, '1')
   fixture.onlineRow.setAttribute(HIDDEN_WORKSPACE_ATTR, '1')
-  env.fireMutations()
+  await flush()
   assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 0)
 
   // One visible row returns: header reappears directly above that group.
   fixture.onlineRow.removeAttribute(HIDDEN_WORKSPACE_ATTR)
-  env.fireMutations()
+  await flush()
   const headers = env.doc.querySelectorAll(`[${HEADER_ATTR}]`)
   assert.equal(headers.length, 1)
   assert.equal(headers[0].nextElementSibling, fixture.remoteSection2)

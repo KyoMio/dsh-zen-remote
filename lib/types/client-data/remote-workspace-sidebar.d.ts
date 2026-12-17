@@ -1,7 +1,7 @@
-import { type RemoteStatusView } from './remote-status.ts';
+import type { RemoteServerStatusView, RemoteStatusView } from './remote-status.ts';
 export type SidebarLang = 'zh' | 'en';
 export type RemoteWorkspaceAnnotation = 'none' | 'offline' | 'revoked' | 'unpaired' | 'mismatch';
-export type RemoteWorkspaceState = 'online' | 'offline' | 'revoked' | 'unpaired' | 'mismatch';
+export type RemoteWorkspaceState = 'online' | 'offline' | 'revoked' | 'unpaired' | 'mismatch' | 'unknown';
 export interface ParsedRemoteWorkspaceTitle {
     readonly hostName: string;
     readonly workspaceName: string;
@@ -31,6 +31,10 @@ export interface RemoteWorkspaceDisplay {
     readonly statusTooltip: string;
     readonly showStatusLabel: boolean;
 }
+export interface RemoteServerStatusLookup {
+    readonly status: RemoteServerStatusView | undefined;
+    readonly strictMissing: boolean;
+}
 /**
  * Split the virtual workspace title produced by `merge-streams.ts`
  * (`"${serverName} · ${workspaceName}${annotationSuffix}"`) into its host
@@ -40,7 +44,16 @@ export declare function parseRemoteWorkspaceTitle(rawTitle: string, knownServerN
 export declare function resolveRemoteWorkspaceState(annotation: RemoteWorkspaceAnnotation, serverStatus: {
     readonly state: 'online' | 'offline' | 'revoked' | 'unpaired';
     readonly versionMismatch?: boolean;
-} | undefined): RemoteWorkspaceState;
+} | undefined, strictMissing?: boolean): RemoteWorkspaceState;
+/**
+ * Resolve ONE virtual workspace's server status without letting a multi-server
+ * payload fall back to the global mirror (which describes the first pool
+ * entry). When `view.servers` carries entries, a missing serverId is a strict
+ * miss: the row falls back to its own title annotation or `unknown`. Only a
+ * legacy payload without a populated `servers` dict may use the top-level
+ * view.
+ */
+export declare function resolveWorkspaceServerStatus(view: RemoteStatusView | undefined, workspaceId: string): RemoteServerStatusLookup;
 export declare function isRemoteWorkspaceOnline(state: RemoteWorkspaceState): boolean;
 export declare function summarizeRemoteWorkspaceStates(states: readonly RemoteWorkspaceState[]): RemoteWorkspaceHeaderSummary;
 export declare function formatRemoteWorkspaceHeader(summary: RemoteWorkspaceHeaderSummary, lang: SidebarLang): RemoteWorkspaceHeaderCopy;

@@ -61,6 +61,9 @@ export const REMOTE_WORKSPACE_SIDEBAR_CSS = `/* ---------- remote workspace row 
 [data-zr-ws-decor="status"][data-zr-ws-state="offline"] [data-zr-ws-decor="dot"] {
   background: var(--dsw-alias-label-tertiary, #9ca3af);
 }
+[data-zr-ws-decor="status"][data-zr-ws-state="unknown"] [data-zr-ws-decor="dot"] {
+  background: var(--dsw-alias-label-tertiary, #9ca3af);
+}
 [data-zr-ws-decor="status"][data-zr-ws-state="revoked"] [data-zr-ws-decor="dot"],
 [data-zr-ws-decor="status"][data-zr-ws-state="unpaired"] [data-zr-ws-decor="dot"] {
   background: var(--dsw-alias-state-error-primary, #dc2626);
@@ -76,6 +79,9 @@ export const REMOTE_WORKSPACE_SIDEBAR_CSS = `/* ---------- remote workspace row 
 }
 [data-zr-ws-decor="status"][data-zr-ws-state="mismatch"] [data-zr-ws-decor="status-label"] {
   color: var(--dsw-alias-state-warn-primary, #d97706);
+}
+[data-zr-ws-decor="status"][data-zr-ws-state="unknown"] [data-zr-ws-decor="status-label"] {
+  color: var(--dsw-alias-label-tertiary, #6b7280);
 }
 
 /* ---------- remote workspace row state dimming ---------- */
