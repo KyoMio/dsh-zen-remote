@@ -218,10 +218,19 @@ function isWorkspaceSidebarTree(el: Element): boolean {
   return elementHasResidue(el)
 }
 
-function isRemoteWorkspaceTree(el: Element): boolean {
+function treeHasRemoteWorkspaceRows(el: Element): boolean {
   if (el.getAttribute('role') !== 'tree') return false
-  if (el.querySelectorAll(WORKSPACE_ROW_SELECTOR).length > 0) return true
+  return el.querySelectorAll(WORKSPACE_ROW_SELECTOR).length > 0
+}
+
+function treeHasResidue(el: Element): boolean {
+  if (el.getAttribute('role') !== 'tree') return false
   return elementHasResidue(el)
+}
+
+function treeHasWorkspaceRows(el: Element): boolean {
+  if (el.getAttribute('role') !== 'tree') return false
+  return el.querySelectorAll(ANY_WORKSPACE_ROW_SELECTOR).length > 0
 }
 
 function elementContainsWorkspaceRow(el: Element): boolean {
@@ -671,12 +680,14 @@ export function installRemoteWorkspaceSidebar(
     const resolveTree = (): Element | null => {
       if (typeof document === 'undefined') return null
       const trees = Array.from(document.querySelectorAll(TREE_SELECTOR))
-      let fallback: Element | null = null
+      let residueFallback: Element | null = null
+      let workspaceFallback: Element | null = null
       for (const tree of trees) {
-        if (isRemoteWorkspaceTree(tree)) return tree
-        if (fallback === null && isWorkspaceSidebarTree(tree)) fallback = tree
+        if (treeHasRemoteWorkspaceRows(tree)) return tree
+        if (residueFallback === null && treeHasResidue(tree)) residueFallback = tree
+        if (workspaceFallback === null && treeHasWorkspaceRows(tree)) workspaceFallback = tree
       }
-      return fallback
+      return residueFallback ?? workspaceFallback
     }
 
     const treeAncestors = (tree: Element): Element[] => {
@@ -847,7 +858,7 @@ export function installRemoteWorkspaceSidebar(
       if (typeof MutationObserver === 'undefined') return
       const needsDiscovery = observer !== undefined &&
         active &&
-        (treeEl === undefined || !treeEl.isConnected || !isRemoteWorkspaceTree(treeEl))
+        (treeEl === undefined || !treeEl.isConnected || !treeHasRemoteWorkspaceRows(treeEl))
       if (!needsDiscovery) {
         discoveryObserver?.disconnect()
         discoveryMount = undefined
@@ -1098,10 +1109,11 @@ export function installRemoteWorkspaceSidebar(
 
     const adoptPreferredTree = (): boolean => {
       if (treeEl === undefined || !treeEl.isConnected) return false
-      if (isRemoteWorkspaceTree(treeEl)) return false
+      if (treeHasRemoteWorkspaceRows(treeEl)) return false
       const preferred = resolveTree()
       if (preferred === null || preferred === treeEl) return false
-      if (!isRemoteWorkspaceTree(preferred)) return false
+      if (!treeHasRemoteWorkspaceRows(preferred)) return false
+      cleanupDecorations(treeEl)
       treeEl = preferred
       syncObserverTarget()
       return true
@@ -1127,11 +1139,10 @@ export function installRemoteWorkspaceSidebar(
           if (found !== null) {
             treeEl = found
             syncObserverTarget()
-            forceScan = true
           }
         }
       }
-      if (treeEl !== undefined && forceScan && adoptPreferredTree()) forceScan = true
+      if (treeEl !== undefined) adoptPreferredTree()
       if (treeEl === undefined) {
         if (hasDecorations || titleRestores.size > 0) cleanupDetachedState()
         reportSync({
@@ -1144,158 +1155,163 @@ export function installRemoteWorkspaceSidebar(
       }
       syncing = true
       try {
-        const now = readNow()
-        const lang = readLang()
-        const tree = treeEl
-        const workspaceRows = Array.from(tree.querySelectorAll(WORKSPACE_ROW_SELECTOR))
-        const sessionRows = Array.from(tree.querySelectorAll(SESSION_ROW_SELECTOR))
-        if (workspaceRows.length === 0) {
-          ensureStatusSubscription(false)
-          ensureTimer(false)
-          cleanupDecorations(tree)
-          removeStyle()
-          hasRemoteRows = false
-          hasDecorations = false
-          syncDiscoveryObserver()
+        for (let pass = 0; pass < 2; pass += 1) {
+          const tree = treeEl
+          if (tree === undefined) return
+          const now = readNow()
+          const lang = readLang()
+          const workspaceRows = Array.from(tree.querySelectorAll(WORKSPACE_ROW_SELECTOR))
+          const sessionRows = Array.from(tree.querySelectorAll(SESSION_ROW_SELECTOR))
+          if (workspaceRows.length === 0) {
+            cleanupDecorations(tree)
+            hasRemoteRows = false
+            hasDecorations = false
+            if (adoptPreferredTree()) continue
+            ensureStatusSubscription(false)
+            ensureTimer(false)
+            removeStyle()
+            syncDiscoveryObserver()
+            reportSync({
+              workspaceRows: 0,
+              sessionRows: sessionRows.length,
+              titleRestores: titleRestores.size,
+              shortCircuited: false,
+            })
+            return
+          }
+          ensureStyle()
+          ensureStatusSubscription(true)
+          ensureTimer(sessionRows.length > 0)
+
+          const workspacesService = ctx.get('workspaces') as WorkspaceServiceLike | undefined
+          const workspaceTitles = new Map<string, string>()
+          const workspaceSnapshot = workspacesService?.list?.getSnapshot()
+          for (const item of workspaceSnapshot?.items ?? []) {
+            if (typeof item.workspaceId === 'string' && typeof item.title === 'string') {
+              workspaceTitles.set(item.workspaceId, item.title)
+            }
+          }
+          const sessionsService = ctx.get('sessions') as SessionsServiceLike | undefined
+          const sessionsSnapshot = sessionsService?.list?.getSnapshot()
+          const statusSnapshot = statusStore().getSnapshot()
+          const statusView = statusSnapshot.view
+
+          const activeWorkspaceRows = new Set<Element>(workspaceRows)
+          for (const [node, record] of Array.from(titleRestores)) {
+            if (!node.isConnected) {
+              titleRestores.delete(node)
+              continue
+            }
+            const row = owningRow(node)
+            const key = row?.getAttribute('data-row-key') ?? null
+            const current = (node.nodeValue ?? '').trim()
+            if (row === null || !activeWorkspaceRows.has(row) || key !== record.rowKey || current !== record.clean) {
+              titleRestores.delete(node)
+            }
+          }
+
+          const titleHosts = new Set<Element>()
+          const visibleStates: RemoteWorkspaceState[] = []
+          let firstVisibleRow: Element | undefined
+          for (const row of workspaceRows) {
+            const key = row.getAttribute('data-row-key')
+            if (key === null) continue
+            const workspaceId = key.slice(ROW_KEY_PREFIX.length)
+            const snapshotTitle = workspaceTitles.get(workspaceId)
+            const knownServerName = resolveWorkspaceServerStatus(statusView, workspaceId).status?.serverName
+            let rawTitle = snapshotTitle
+            let textNode: Text | null = null
+
+            if (snapshotTitle !== undefined) {
+              const preview = parseRemoteWorkspaceTitle(snapshotTitle, knownServerName)
+              textNode = findTitleTextNode(row, snapshotTitle, preview.workspaceName, preview.hostName)
+              if (textNode !== null) {
+                const trimmed = (textNode.nodeValue ?? '').trim()
+                if (trimmed !== snapshotTitle.trim() && trimmed !== preview.workspaceName.trim()) {
+                  rawTitle = trimmed
+                }
+              }
+            }
+            if (textNode === null) {
+              const fallback = findFallbackTitleTextNode(row)
+              if (fallback !== null) {
+                const trimmed = (fallback.nodeValue ?? '').trim()
+                rawTitle = trimmed
+                textNode = fallback
+              }
+            }
+
+            const display = resolveRemoteWorkspaceDisplay({
+              workspaceId,
+              rawTitle: rawTitle ?? '',
+              statusView,
+              lang,
+            })
+
+            if (textNode !== null && display.workspaceName !== '') {
+              const titleHost = textNode.parentElement
+              if (titleHost !== null) {
+                titleHosts.add(titleHost)
+                setAttributeIfChanged(titleHost, WS_TITLE_ATTR, '1')
+              }
+              const current = (textNode.nodeValue ?? '').trim()
+              if (current !== display.workspaceName) {
+                titleRestores.set(textNode, {
+                  rowKey: key,
+                  raw: current,
+                  clean: display.workspaceName,
+                })
+                textNode.nodeValue = replaceTrimmedText(textNode.nodeValue ?? '', display.workspaceName)
+              }
+            }
+
+            setAttributeIfChanged(row, WS_ROW_ATTR, '1')
+            setAttributeIfChanged(row, WS_STATE_ATTR, display.state)
+            ensureMeta(row, display.hostName || display.serverId || '', display.state, lang)
+
+            if (row.getAttribute(HIDDEN_WORKSPACE_ATTR) !== '1') {
+              visibleStates.push(display.state)
+              if (firstVisibleRow === undefined) firstVisibleRow = row
+            }
+          }
+
+          if (firstVisibleRow !== undefined) {
+            const anchor = groupSectionOf(firstVisibleRow) ?? firstVisibleRow
+            const parent = anchor.parentElement
+            if (parent !== null) {
+              const summary = summarizeRemoteWorkspaceStates(visibleStates)
+              ensureHeader(parent, anchor, formatRemoteWorkspaceHeader(summary, lang))
+            }
+          } else {
+            headerEl?.remove()
+            headerEl = undefined
+          }
+
+          const activeSessionRows = new Set<Element>(sessionRows)
+          for (const row of sessionRows) {
+            const key = row.getAttribute('data-row-key')
+            if (key === null) continue
+            const sessionId = key.slice(SESSION_ID_KEY_PREFIX.length)
+            const updatedAt = sessionsSnapshot?.byId[sessionId]?.updatedAt
+            ensureSessionTime(row, formatRelativeTime(updatedAt, now, lang))
+          }
+
+          sweepStale(tree, {
+            workspace: activeWorkspaceRows,
+            session: activeSessionRows,
+            titleHosts,
+          })
+          hasRemoteRows = true
+          hasDecorations = true
           reportSync({
-            workspaceRows: 0,
+            workspaceRows: workspaceRows.length,
             sessionRows: sessionRows.length,
             titleRestores: titleRestores.size,
             shortCircuited: false,
           })
+          syncDiscoveryObserver()
           return
         }
-        ensureStyle()
-        ensureStatusSubscription(true)
-        ensureTimer(sessionRows.length > 0)
-
-        const workspacesService = ctx.get('workspaces') as WorkspaceServiceLike | undefined
-        const workspaceTitles = new Map<string, string>()
-        const workspaceSnapshot = workspacesService?.list?.getSnapshot()
-        for (const item of workspaceSnapshot?.items ?? []) {
-          if (typeof item.workspaceId === 'string' && typeof item.title === 'string') {
-            workspaceTitles.set(item.workspaceId, item.title)
-          }
-        }
-        const sessionsService = ctx.get('sessions') as SessionsServiceLike | undefined
-        const sessionsSnapshot = sessionsService?.list?.getSnapshot()
-        const statusSnapshot = statusStore().getSnapshot()
-        const statusView = statusSnapshot.view
-
-        const activeWorkspaceRows = new Set<Element>(workspaceRows)
-        for (const [node, record] of Array.from(titleRestores)) {
-          if (!node.isConnected) {
-            titleRestores.delete(node)
-            continue
-          }
-          const row = owningRow(node)
-          const key = row?.getAttribute('data-row-key') ?? null
-          const current = (node.nodeValue ?? '').trim()
-          if (row === null || !activeWorkspaceRows.has(row) || key !== record.rowKey || current !== record.clean) {
-            titleRestores.delete(node)
-          }
-        }
-
-        const titleHosts = new Set<Element>()
-        const visibleStates: RemoteWorkspaceState[] = []
-        let firstVisibleRow: Element | undefined
-        for (const row of workspaceRows) {
-          const key = row.getAttribute('data-row-key')
-          if (key === null) continue
-          const workspaceId = key.slice(ROW_KEY_PREFIX.length)
-          const snapshotTitle = workspaceTitles.get(workspaceId)
-          const knownServerName = resolveWorkspaceServerStatus(statusView, workspaceId).status?.serverName
-          let rawTitle = snapshotTitle
-          let textNode: Text | null = null
-
-          if (snapshotTitle !== undefined) {
-            const preview = parseRemoteWorkspaceTitle(snapshotTitle, knownServerName)
-            textNode = findTitleTextNode(row, snapshotTitle, preview.workspaceName, preview.hostName)
-            if (textNode !== null) {
-              const trimmed = (textNode.nodeValue ?? '').trim()
-              if (trimmed !== snapshotTitle.trim() && trimmed !== preview.workspaceName.trim()) {
-                rawTitle = trimmed
-              }
-            }
-          }
-          if (textNode === null) {
-            const fallback = findFallbackTitleTextNode(row)
-            if (fallback !== null) {
-              const trimmed = (fallback.nodeValue ?? '').trim()
-              rawTitle = trimmed
-              textNode = fallback
-            }
-          }
-
-          const display = resolveRemoteWorkspaceDisplay({
-            workspaceId,
-            rawTitle: rawTitle ?? '',
-            statusView,
-            lang,
-          })
-
-          if (textNode !== null && display.workspaceName !== '') {
-            const titleHost = textNode.parentElement
-            if (titleHost !== null) {
-              titleHosts.add(titleHost)
-              setAttributeIfChanged(titleHost, WS_TITLE_ATTR, '1')
-            }
-            const current = (textNode.nodeValue ?? '').trim()
-            if (current !== display.workspaceName) {
-              titleRestores.set(textNode, {
-                rowKey: key,
-                raw: current,
-                clean: display.workspaceName,
-              })
-              textNode.nodeValue = replaceTrimmedText(textNode.nodeValue ?? '', display.workspaceName)
-            }
-          }
-
-          setAttributeIfChanged(row, WS_ROW_ATTR, '1')
-          setAttributeIfChanged(row, WS_STATE_ATTR, display.state)
-          ensureMeta(row, display.hostName || display.serverId || '', display.state, lang)
-
-          if (row.getAttribute(HIDDEN_WORKSPACE_ATTR) !== '1') {
-            visibleStates.push(display.state)
-            if (firstVisibleRow === undefined) firstVisibleRow = row
-          }
-        }
-
-        if (firstVisibleRow !== undefined) {
-          const anchor = groupSectionOf(firstVisibleRow) ?? firstVisibleRow
-          const parent = anchor.parentElement
-          if (parent !== null) {
-            const summary = summarizeRemoteWorkspaceStates(visibleStates)
-            ensureHeader(parent, anchor, formatRemoteWorkspaceHeader(summary, lang))
-          }
-        } else {
-          headerEl?.remove()
-          headerEl = undefined
-        }
-
-        const activeSessionRows = new Set<Element>(sessionRows)
-        for (const row of sessionRows) {
-          const key = row.getAttribute('data-row-key')
-          if (key === null) continue
-          const sessionId = key.slice(SESSION_ID_KEY_PREFIX.length)
-          const updatedAt = sessionsSnapshot?.byId[sessionId]?.updatedAt
-          ensureSessionTime(row, formatRelativeTime(updatedAt, now, lang))
-        }
-
-        sweepStale(tree, {
-          workspace: activeWorkspaceRows,
-          session: activeSessionRows,
-          titleHosts,
-        })
-        hasRemoteRows = true
-        hasDecorations = true
-        reportSync({
-          workspaceRows: workspaceRows.length,
-          sessionRows: sessionRows.length,
-          titleRestores: titleRestores.size,
-          shortCircuited: false,
-        })
-        syncDiscoveryObserver()
       } finally {
         syncing = false
       }
