@@ -37,7 +37,7 @@ import {
   signGatewayLeave,
 } from './crypto.js'
 import type { PeerIdentityKeyPair } from './crypto.js'
-import { probeStunNatType } from './punch.js'
+import { egressTagForEndpoint, probeStunNatType } from './punch.js'
 import type { PeerNatType, PunchFrameSender } from './punch.js'
 import { PeerPunchManager } from './punch.js'
 import type { DirectReadyInfo, PunchPeerInfo } from './punch.js'
@@ -67,6 +67,7 @@ import type { RelayPool, RelayPoolEntryView } from '../relay-pool.js'
 import { WsClient } from './ws-client.js'
 import { PeerEdgeRelay } from './edge-relay.js'
 import type { RelayEdgeProbe } from './edge-relay.js'
+import type { ArqTelemetry } from './arq.js'
 import { parseHostedPwaGuidance, type HostedPwaGuidance } from '../hosted-pwa/guidance.js'
 import { isHostedFrameBuffer } from '../hosted-pwa/protocol.js'
 
@@ -256,6 +257,39 @@ const DIRECT_PROMOTE_STREAK = 2
 const PEER_RELAY_HOLD_MS = 30_000
 const PEER_RELAY_HOLD_MAX_MS = 300_000
 const DIRECT_STABLE_RESET_MS = 120_000
+const EDGE_HEALTH_INTERVAL_MS = 1_500
+
+interface RelayArqTelemetrySource {
+  path?: string
+  closed?: boolean
+  arq?: { telemetry?: () => ArqTelemetry }
+}
+
+function collectRelayArqTelemetry(mux: PeerMux): ArqTelemetry | null {
+  const sessions = (mux as unknown as { sessions?: Map<string, RelayArqTelemetrySource> }).sessions
+  if (!(sessions instanceof Map)) return null
+  let sentFrames = 0
+  let lostFrames = 0
+  let retransmits = 0
+  let windowMs = 0
+  for (const session of sessions.values()) {
+    if (session.closed === true || session.path !== 'ws') continue
+    const sample = session.arq?.telemetry?.()
+    if (sample === undefined) continue
+    sentFrames += sample.sentFrames
+    lostFrames += sample.lostFrames
+    retransmits += sample.retransmits
+    windowMs = Math.max(windowMs, sample.windowMs)
+  }
+  if (sentFrames === 0 && windowMs === 0) return null
+  return {
+    sentFrames,
+    lostFrames,
+    lossRate: sentFrames > 0 ? lostFrames / sentFrames : 0,
+    retransmits,
+    windowMs,
+  }
+}
 
 const canonicalEndpoints = (lan: string[], reflexive: string | null): string => {
   const set = new Set<string>()
@@ -484,6 +518,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let punchSocket: DgramSocket | undefined
   let mux: PeerMux | null = null
   let pathReportTimer: unknown = null
+  let edgeHealthTimer: unknown = null
   let hasReceivedWelcome = false
   let gatewayVersionFromGateway: string | null = null
   let recommendedPluginVersionFromGateway: string | null = null
@@ -1149,6 +1184,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
           runStunProbeOnce(message['stun'])
         }
         armPathReport()
+        armEdgeHealth()
         schedulePathReport()
         options.onHostedGuidance?.(parseHostedPwaGuidance(message['hostedPwa']))
       } else {
@@ -1469,6 +1505,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       .then((result) => {
         if (stopped || epoch !== connEpoch || edgeRelay.generation !== generation) return
         if (result.natType !== 'unknown' || natType === null) natType = result.natType
+        edgeRelay.setLocalEgressTag(egressTagForEndpoint(result.reflexiveEndpoint))
         log(`peer engine: STUN probe → ${result.natType} (${result.reflexiveEndpoint ?? 'no reflexive answer'})`)
       })
       .catch(() => {
@@ -1543,6 +1580,28 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         pathReportTimer = clock.setTimeout(tick, pathReportMs)
       }
     }, pathReportMs)
+  }
+
+  const reportRelayDataPlaneHealth = (): void => {
+    if (!edgeRelayEnabled || edgeRelay.relayId === null || mux === null) return
+    const telemetry = collectRelayArqTelemetry(mux)
+    if (telemetry === null || telemetry.sentFrames === 0) return
+    edgeRelay.reportDataPlaneSample(telemetry)
+  }
+
+  const armEdgeHealth = (): void => {
+    if (edgeHealthTimer !== null || stopped) return
+    const schedule = (): void => {
+      const timer = clock.setTimeout(function tick() {
+        edgeHealthTimer = null
+        if (stopped || gatewayState !== 'authorized') return
+        reportRelayDataPlaneHealth()
+        schedule()
+      }, EDGE_HEALTH_INTERVAL_MS)
+      ;(timer as { unref?: () => void } | undefined)?.unref?.()
+      edgeHealthTimer = timer
+    }
+    schedule()
   }
 
   const applyArqProfile = (member: MemberRec, mode: 'lan' | 'p2p' | 'relay', force = false): void => {
@@ -1948,6 +2007,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     if (pathReportTimer !== null) {
       clock.clearTimeout(pathReportTimer)
       pathReportTimer = null
+    }
+    if (edgeHealthTimer !== null) {
+      clock.clearTimeout(edgeHealthTimer)
+      edgeHealthTimer = null
     }
     if (pathReportArmed.timer !== null) {
       clock.clearTimeout(pathReportArmed.timer)
@@ -2359,6 +2422,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       if (pathReportTimer !== null) {
         clock.clearTimeout(pathReportTimer)
         pathReportTimer = null
+      }
+      if (edgeHealthTimer !== null) {
+        clock.clearTimeout(edgeHealthTimer)
+        edgeHealthTimer = null
       }
       if (pathReportArmed.timer !== null) {
         clock.clearTimeout(pathReportArmed.timer)

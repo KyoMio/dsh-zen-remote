@@ -96,6 +96,14 @@ export interface PeerArqOptions {
     sackCoalesceMs?: number;
     pacing?: boolean;
     reliableTransport?: boolean;
+    telemetryWindowMs?: number;
+}
+export interface ArqTelemetry {
+    sentFrames: number;
+    lostFrames: number;
+    lossRate: number;
+    retransmits: number;
+    windowMs: number;
 }
 export declare class PeerArqSession {
     sendFrame: ArqFrameSender;
@@ -132,6 +140,8 @@ export declare class PeerArqSession {
     private lastLossRtoOnly;
     private pacing;
     private reliableTransport;
+    private readonly telemetryWindowMs;
+    private readonly txTelemetry;
     private readonly onStreamClosed;
     private readonly onAdmissionClosed;
     private readonly onStallSuspected;
@@ -180,6 +190,10 @@ export declare class PeerArqSession {
     waitWritable(streamId: number, bytes?: number): Promise<void>;
     bufferedSendBytes(): number;
     bufferedReceiveBytes(): number;
+    /** Rolling-window data-plane loss telemetry; no wire protocol involvement. */
+    telemetry(): ArqTelemetry;
+    private pruneTelemetry;
+    private noteRetransmit;
     private hasCapacity;
     private wakeWritable;
     resume(streamId: number): void;

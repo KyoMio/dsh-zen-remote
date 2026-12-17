@@ -41,6 +41,14 @@ import type { Socket as DgramSocket } from 'node:dgram';
 import type { PeerIdentityKeyPair, PeerSessionCiphers } from './crypto.js';
 import type { PeerFrameHeader } from './wire.js';
 export declare const STUN_PROBE_DOMAIN = "zr-stun-probe-v1";
+/**
+ * Stateless egress fingerprint: IPv4 /24 or IPv6 /48 prefix under the same
+ * fixed domain separator the edge ping header uses. Raw addresses never
+ * leave this function; only the 12-char tag is compared.
+ */
+export declare function egressTagForIp(raw: string | null | undefined): string | null;
+/** STUN's reflexive endpoint is `ip:port` (IPv6 included), so strip the port first. */
+export declare function egressTagForEndpoint(endpoint: string | null | undefined): string | null;
 export interface LanInterfaceInfo {
     address: string;
     family: string | number;
