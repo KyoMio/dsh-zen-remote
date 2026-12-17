@@ -3080,6 +3080,44 @@ test('gateway: ETag covers unquoted attributes and preloads; unknown shells drop
   assert.strictEqual(unknown.headers['last-modified'], undefined, 'unknown shell never forwards upstream Last-Modified')
 })
 
+test('gateway: unquoted preload rev invalidates ETag and strict body suffix rejects > attribute bypass', async () => {
+  const graph = {
+    rev: 'm01-rev',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let rev = '11112222'
+  let tail = '</body></html>'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<link rel=preload as=script href=/plugins/??pkg-a/client.js&rev=' + rev + '>' +
+      '<link rel=stylesheet href=/assets/style-Abc12345.css?rev=' + rev + '>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div>' + tail)
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-rev-suffix-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const first = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(first.status, 200)
+  assert.match(first.headers.etag, /^W\/"/, 'unquoted preload rev shell gets a launch ETag')
+  rev = '33334444'
+  const second = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(second.status, 200, 'changing only an unquoted preload rev invalidates the ETag')
+  assert.notStrictEqual(second.headers.etag, first.headers.etag)
+
+  tail = '</body><img alt="A > B" onerror="x"></html>'
+  const evil = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': second.headers.etag } })
+  assert.strictEqual(evil.status, 200, 'malformed suffix is never eligible for 304')
+  assert.strictEqual(evil.headers.etag, undefined, 'malformed suffix never carries an ETag')
+
+  tail = '</body>  <!-- safe -->\n</html>'
+  const safe = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(safe.status, 200)
+  assert.match(safe.headers.etag, /^W\/"/, 'comments and whitespace after </body> stay eligible')
+})
+
 test('gateway: malformed SPA boot graph clears the manifest and want-parts never falls back to the proxy', async () => {
   const graph = {
     rev: 'm06-clear',
