@@ -518,14 +518,24 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
   }
 
-  const sendGatewayBinary = (bytes: Uint8Array): void => {
-    if (edgeRelayEnabled && edgeRelay.trySend(bytes)) return
-    if (ws === null || ws.state !== 'open') return
+  const relayLineKey = (relayId: string, generation: number): string => `${relayId}#${generation}`
+
+  const sendGatewayBinary = (bytes: Uint8Array): string | null => {
+    if (edgeRelayEnabled) {
+      const line = edgeRelay.trySendLine(bytes)
+      if (line !== null) {
+        const generation = edgeRelay.generation
+        return generation === undefined ? null : relayLineKey(line.relayId, generation)
+      }
+    }
+    if (ws === null || ws.state !== 'open') return null
     try {
       ws.send(bytes, bytes[3] !== PeerFrameType.DATA)
+      return null
     } catch (err) {
-      if (err instanceof Error && 'code' in err && err.code === 'ERR_PEER_BACKPRESSURE') return
+      if (err instanceof Error && 'code' in err && err.code === 'ERR_PEER_BACKPRESSURE') return null
       log(`peer engine: gateway ws send failed: ${err instanceof Error ? err.message : String(err)}`)
+      return null
     }
   }
 
@@ -1550,10 +1560,14 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   }
 
   const reportRelayDataPlaneHealth = (): void => {
-    if (!edgeRelayEnabled || edgeRelay.relayId === null || mux === null) return
-    const telemetry = mux.collectRelayArqTelemetry()
-    if (telemetry === null || telemetry.sentFrames === 0) return
-    edgeRelay.reportDataPlaneSample(telemetry)
+    if (!edgeRelayEnabled || mux === null) return
+    const relayId = edgeRelay.relayId
+    const generation = edgeRelay.generation
+    if (relayId === null || generation === undefined) return
+    const telemetry = mux.collectRelayArqTelemetry(relayLineKey(relayId, generation))
+    edgeRelay.reportDataPlaneSample(telemetry === null
+      ? { relayId, generation, sentFrames: 0, lostFrames: 0, lossRate: 0, retransmits: 0, windowMs: 0 }
+      : { ...telemetry, relayId, generation })
   }
 
   const armEdgeHealth = (): void => {

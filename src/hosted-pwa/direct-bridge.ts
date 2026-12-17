@@ -48,7 +48,6 @@ export interface HostedDirectSignalRequest {
   offerType?: string
   candidates?: Array<{ candidate: string; sdpMid?: string | null }>
   stunServers?: string[]
-  iceServers?: HostedIceServer[]
   sessionId?: string
   iceRestart?: boolean
   authCookie?: string
@@ -103,6 +102,40 @@ export function toNdcIceServers(servers: HostedIceServer[]): (string | NdcIceSer
     }
   }
   return out
+}
+
+const MAX_LEGACY_CLIENT_STUN_SERVERS = 8
+
+function sanitizeLegacyClientStunServers(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  for (const item of raw) {
+    if (out.length >= MAX_LEGACY_CLIENT_STUN_SERVERS) break
+    const parsed = parseIceUrl(item)
+    if (parsed === null || (parsed.scheme !== 'stun' && parsed.scheme !== 'stuns')) continue
+    const value = (item as string).trim()
+    if (!out.includes(value)) out.push(value)
+  }
+  return out
+}
+
+/**
+ * Desktop ICE/STUN configuration is authoritative. Client-supplied ICE is
+ * never read; legacy client stunServers only apply when desktop has neither
+ * ICE nor STUN configured, and are restricted to STUN-only URLs.
+ */
+export function resolveHostedIceServers(
+  desktopIceRaw: unknown,
+  desktopStunRaw: unknown,
+  clientStunRaw?: unknown,
+): (string | NdcIceServerObject)[] {
+  const desktopIce = normalizeIceServerList(desktopIceRaw)
+  if (desktopIce.length > 0) return toNdcIceServers(desktopIce)
+  if (Array.isArray(desktopStunRaw)) {
+    const desktopStun = desktopStunRaw.filter((item): item is string => typeof item === 'string' && item.trim() !== '')
+    if (desktopStun.length > 0) return desktopStun
+  }
+  return sanitizeLegacyClientStunServers(clientStunRaw)
 }
 
 export const MAX_CHUNK_BYTES = 16 * 1024
@@ -355,16 +388,11 @@ export class HostedDirectBridge {
     }
 
     const sessionId = randomBytes(12).toString('hex')
-    const inputIce = normalizeIceServerList(input.iceServers)
-    const configuredIce = inputIce.length > 0 ? inputIce : normalizeIceServerList(this.opts.getIceServers?.())
-    const clientStun = input.stunServers !== undefined && input.stunServers.length > 0 ? input.stunServers : null
-    const iceServers = inputIce.length > 0
-      ? toNdcIceServers(inputIce)
-      : clientStun !== null
-        ? clientStun
-        : configuredIce.length > 0
-          ? toNdcIceServers(configuredIce)
-          : (this.opts.getStunServers?.() ?? [])
+    const iceServers = resolveHostedIceServers(
+      this.opts.getIceServers?.(),
+      this.opts.getStunServers?.(),
+      input.stunServers,
+    )
 
     const pc = new ndc.PeerConnection(`zr-direct-${sessionId.slice(0, 8)}`, { iceServers })
     const session: DirectSession = {

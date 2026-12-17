@@ -15,7 +15,6 @@ export interface HostedDirectSignalRequest {
         sdpMid?: string | null;
     }>;
     stunServers?: string[];
-    iceServers?: HostedIceServer[];
     sessionId?: string;
     iceRestart?: boolean;
     authCookie?: string;
@@ -45,6 +44,12 @@ export interface HostedDirectBridgeOptions {
  * never re-encoded into the URL and TLS/TCP/UDP relay type is explicit.
  */
 export declare function toNdcIceServers(servers: HostedIceServer[]): (string | NdcIceServerObject)[];
+/**
+ * Desktop ICE/STUN configuration is authoritative. Client-supplied ICE is
+ * never read; legacy client stunServers only apply when desktop has neither
+ * ICE nor STUN configured, and are restricted to STUN-only URLs.
+ */
+export declare function resolveHostedIceServers(desktopIceRaw: unknown, desktopStunRaw: unknown, clientStunRaw?: unknown): (string | NdcIceServerObject)[];
 export declare const MAX_CHUNK_BYTES: number;
 export declare const MAX_DC_MESSAGE_BYTES: number;
 export declare function sanitizeDirectPath(rawUrl: unknown): string | null;
