@@ -2270,7 +2270,7 @@ test('KMN-39: /lan-gate/vapid-subject hot IPC enforces precedence, validation, a
   }
 })
 
-test('KMN-41: hosted reload-cert validates iceServers and pwaBoot exposes them with vapidSubjectStatus', async () => {
+test('KMN-41/M16/M17: hosted iceServers stay out of pwaBoot and are served via authenticated /pwa/direct/ice', async () => {
   const target = await startMockTarget(0)
   const gw = startGateway(0, target.address().port, { LAN_GATE_HOSTED_ENABLED: '1' })
   const port = await gw.ready
@@ -2280,12 +2280,22 @@ test('KMN-41: hosted reload-cert validates iceServers and pwaBoot exposes them w
       assert.equal(page.status, 200)
       const match = /window\.__DSH_PWA__=(\{[\s\S]*?\});window\.__DSH_PWA__\.vapidSubjectStatus="([a-z-]+)";/.exec(page.body)
       assert.ok(match, 'pwaBoot shape present')
-      return { boot: vm.runInNewContext(`(${match[1]})`, {}), status: match[2] }
+      return { boot: vm.runInNewContext(`(${match[1]})`, {}), status: match[2], body: page.body }
     }
     let boot = await bootOf()
     assert.equal(boot.status, 'missing')
     assert.equal(boot.boot.hosted?.iceServers, undefined)
+    assert.equal(boot.boot.hosted?.hasIceServers, undefined)
 
+    const invalidEntries = [
+      { urls: 'stun:[:::]:3478' },
+      { urls: 'stun:host..com:3478' },
+      { urls: 'stun:host:99999' },
+      { urls: 'stun:host:0' },
+      { urls: 'http://evil.example.test:3478', username: 'bad', credential: 'bad' },
+      { urls: 'turn:relay.example.test:3478', username: 'missing-credential' },
+    ]
+    const caps = Array.from({ length: 20 }, (_, i) => ({ urls: `stun:cap${i}.example.test:3478` }))
     const reload = await request(port, {
       method: 'POST',
       path: '/lan-gate/hosted/reload-cert',
@@ -2298,20 +2308,39 @@ test('KMN-41: hosted reload-cert validates iceServers and pwaBoot exposes them w
         iceServers: [
           { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u1', credential: 'p1' },
           { urls: ['stun:edge.example.test:19393', 'turn:relay.example.test:3478?transport=udp'], username: 'u2', credential: 'p2' },
-          { urls: 'http://evil.example.test:3478', username: 'bad', credential: 'bad' },
-          { urls: 'turn:relay.example.test:3478', username: 'missing-credential' },
-          { urls: 'stun:stun.example.test:3478' },
+          { urls: 'stun:stun.example.test:3478', username: 'leak-u', credential: 'leak-p' },
+          ...invalidEntries,
+          ...caps,
         ],
       },
     })
     assert.equal(reload.status, 200)
     boot = await bootOf()
-    assert.deepEqual(boot.boot.hosted.iceServers, [
+    assert.equal(boot.boot.hosted.iceServers, undefined)
+    assert.equal(boot.boot.hosted.hasIceServers, true)
+    assert.deepEqual(boot.boot.hosted.stunServers, ['stun:edge.example.test:19393'])
+    assert.ok(!boot.body.includes('iceServers'), 'pwaBoot must not embed ICE credentials or server lists')
+    for (const secret of ['turns:relay.example.test', 'leak-u', 'leak-p', 'relay.example.test:3478']) {
+      assert.ok(!boot.body.includes(secret), `pwaBoot HTML must not contain ${secret}`)
+    }
+
+    const iceRes = await request(port, { path: '/pwa/direct/ice' })
+    assert.equal(iceRes.status, 200)
+    assert.equal(iceRes.headers['cache-control'], 'no-store, private')
+    const iceJson = JSON.parse(iceRes.body)
+    assert.equal(iceJson.ok, true)
+    assert.deepEqual(iceJson.stunServers, ['stun:edge.example.test:19393'])
+    assert.equal(iceJson.iceServers.length, 16)
+    assert.deepEqual(iceJson.iceServers.slice(0, 3), [
       { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u1', credential: 'p1' },
       { urls: ['stun:edge.example.test:19393', 'turn:relay.example.test:3478?transport=udp'], username: 'u2', credential: 'p2' },
       { urls: 'stun:stun.example.test:3478' },
     ])
-    assert.deepEqual(boot.boot.hosted.stunServers, ['stun:edge.example.test:19393'])
+    const serializedIce = JSON.stringify(iceJson.iceServers)
+    for (const bad of ['http://', '[:::', 'host..com', 'missing-credential', 'leak-u', 'leak-p']) {
+      assert.ok(!serializedIce.includes(bad), `sanitized ICE list must not contain ${bad}`)
+    }
+    assert.equal(iceJson.iceServers.some((entry) => entry.urls === 'stun:stun.example.test:3478' && ('username' in entry || 'credential' in entry)), false)
 
     const clearedIce = await request(port, {
       method: 'POST',
@@ -2326,14 +2355,20 @@ test('KMN-41: hosted reload-cert validates iceServers and pwaBoot exposes them w
     })
     assert.equal(clearedIce.status, 200)
     boot = await bootOf()
-    assert.equal('iceServers' in boot.boot.hosted, false)
+    assert.equal('hasIceServers' in boot.boot.hosted, false)
     assert.deepEqual(boot.boot.hosted.stunServers, ['stun:edge.example.test:19393'])
+    const clearedIceRes = JSON.parse((await request(port, { path: '/pwa/direct/ice' })).body)
+    assert.deepEqual(clearedIceRes.iceServers, [])
+    assert.deepEqual(clearedIceRes.stunServers, ['stun:edge.example.test:19393'])
 
     const reset = await request(port, { method: 'POST', path: '/lan-gate/hosted/reload-cert', body: { clear: true } })
     assert.equal(reset.status, 200)
     boot = await bootOf()
-    assert.equal('iceServers' in (boot.boot.hosted ?? {}), false)
+    assert.equal('hasIceServers' in (boot.boot.hosted ?? {}), false)
     assert.equal('stunServers' in (boot.boot.hosted ?? {}), false)
+    const resetIceRes = JSON.parse((await request(port, { path: '/pwa/direct/ice' })).body)
+    assert.deepEqual(resetIceRes.iceServers, [])
+    assert.deepEqual(resetIceRes.stunServers, [])
   } finally {
     await stopAll(target, gw.child)
   }

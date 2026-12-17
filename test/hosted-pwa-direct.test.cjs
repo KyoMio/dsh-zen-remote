@@ -382,7 +382,20 @@ test('/pwa/direct/signal over lan-gate-server enforces web role auth and passes 
       if (p.hosted && p.hosted.port) { hostedPort = p.hosted.port; break }
       await new Promise((r) => setTimeout(r, 40))
     }
-    await request(gw.port, { method: 'POST', path: '/lan-gate/hosted/reload-cert', body: { keyPem: certInfo.keyPem, certPem: certInfo.certPem, routeId } })
+    await request(gw.port, {
+      method: 'POST',
+      path: '/lan-gate/hosted/reload-cert',
+      body: {
+        keyPem: certInfo.keyPem,
+        certPem: certInfo.certPem,
+        routeId,
+        stunServers: ['stun:edge.example.test:19393'],
+        iceServers: [
+          { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u1', credential: 'p1' },
+          { urls: 'stun:stun.example.test:3478', username: 'leak-user', credential: 'leak-pass' },
+        ],
+      },
+    })
     const ticket = JSON.parse((await request(gw.port, { method: 'POST', path: '/lan-gate/hosted/preapproved-ticket' })).body).ticket
 
     const sig = crypto.createHmac('sha256', hostedSecret).update(`${routeId}|1|198.51.100.3`).digest('hex')
@@ -410,17 +423,44 @@ test('/pwa/direct/signal over lan-gate-server enforces web role auth and passes 
       // Unpaired must get 401.
       const unp = await h2Req({ ':method': 'POST', ':path': '/pwa/direct/signal', 'content-type': 'application/json' }, JSON.stringify({ offerSdp: 'x' }))
       assert.equal(unp.status, 401)
+      const unpIce = await h2Req({ ':method': 'GET', ':path': '/pwa/direct/ice' })
+      assert.equal(unpIce.status, 401)
 
       const red = await h2Req({ ':method': 'GET', ':path': `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket)}` })
       const cookie = String(red.headers['set-cookie'][0]).split(';')[0]
 
-      const sigRes = await h2Req({ ':method': 'POST', ':path': '/pwa/direct/signal', cookie: `${cookie}; dsh-auth-x=v2-tok; theme=dark`, 'content-type': 'application/json' }, JSON.stringify({ offerSdp: 'v=0' }))
+      const iceRes = await h2Req({ ':method': 'GET', ':path': '/pwa/direct/ice', cookie })
+      assert.equal(iceRes.status, 200)
+      assert.match(String(iceRes.headers['cache-control'] || ''), /no-store/)
+      assert.match(String(iceRes.headers['cache-control'] || ''), /private/)
+      assert.deepEqual(JSON.parse(iceRes.body), {
+        ok: true,
+        iceServers: [
+          { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u1', credential: 'p1' },
+          { urls: 'stun:stun.example.test:3478' },
+        ],
+        stunServers: ['stun:edge.example.test:19393'],
+      })
+
+      const sigRes = await h2Req({
+        ':method': 'POST',
+        ':path': '/pwa/direct/signal',
+        cookie: `${cookie}; dsh-auth-x=v2-tok; theme=dark`,
+        'content-type': 'application/json',
+      }, JSON.stringify({
+        offerSdp: 'v=0',
+        iceServers: [{ urls: 'turns:evil.example.test:5349?transport=tcp', username: 'evil', credential: 'secret' }],
+        stunServers: ['stun:legacy.example.test:3478'],
+      }))
       assert.equal(sigRes.status, 200)
       assert.equal(upstreamHits.length, 1)
       assert.equal(upstreamHits[0].url, '/_dsh/zen-remote/hosted/direct-signal')
       assert.equal(upstreamHits[0].headers['x-zen-remote-hosted-secret'], hostedSecret)
       assert.equal(upstreamHits[0].headers['x-zen-remote-via'], 'gateway')
       assert.equal(upstreamHits[0].body.authCookie, 'dsh-auth-x=v2-tok; theme=dark')
+      assert.equal('iceServers' in upstreamHits[0].body, false, 'client iceServers must never be forwarded upstream')
+      assert.ok(!JSON.stringify(upstreamHits[0].body).includes('evil'), 'client TURN credentials must not reach upstream')
+      assert.deepEqual(upstreamHits[0].body.stunServers, ['stun:legacy.example.test:3478'])
     } finally {
       c.close()
     }
@@ -486,6 +526,9 @@ test('direct-client.js: upgrades fetch/WS to DataChannel, falls back on 1.5s hea
     RTCPeerConnection: FakePeerConnection,
     WebSocket: function FakeNativeWs(url) { this.url = url; this.native = true },
     fetch: async (url) => {
+      if (String(url).includes('/pwa/direct/ice')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, iceServers: [], stunServers: ['stun:s.test:19393'] }) }
+      }
       if (String(url).includes('/pwa/direct/signal')) {
         signalCalls += 1
         return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's' + signalCalls, answerSdp: 'v=0', answerType: 'answer', candidates: [] }) }
@@ -736,6 +779,9 @@ test('HostedDirectBridge + direct-client.js: chunking 1.4MB WS frames, RFC 6455 
       RTCPeerConnection: RealPcAdapter,
       WebSocket: function FakeNativeWs(url) { this.url = url; this.native = true },
       fetch: async (url) => {
+        if (String(url).includes('/pwa/direct/ice')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, iceServers: [], stunServers: [] }) }
+        }
         if (String(url).includes('/pwa/direct/signal')) {
           return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's-real', answerSdp: 'v=0', answerType: 'answer', candidates: [] }) }
         }
@@ -873,6 +919,9 @@ test('direct-client.js: emits connection state, tolerates transient ICE disconne
     dispatchEvent: (ev) => { events.push({ type: ev.type, detail: ev.detail }); return true },
     fetch: async (input, init) => {
       const url = typeof input === 'string' ? input : input.url
+      if (String(url).includes('/pwa/direct/ice')) {
+        return new Response(JSON.stringify({ ok: true, iceServers: [], stunServers: ['stun:s.test:19393'] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
       if (String(url).includes('/pwa/direct/signal')) {
         if (++signals === 1) return oldSignal
         return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's1', answerSdp: 'v=0', answerType: 'answer', candidates: [] }) }
@@ -1132,6 +1181,9 @@ test('direct-client.js: falls back to road-b and schedules ICE restart when Data
     dispatchEvent: (ev) => { events.push({ type: ev.type, detail: ev.detail }); return true },
     fetch: async (input) => {
       const url = typeof input === 'string' ? input : input.url
+      if (String(url).includes('/pwa/direct/ice')) {
+        return new Response(JSON.stringify({ ok: true, iceServers: [], stunServers: ['stun:s.test:19393'] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
       if (String(url).includes('/pwa/direct/signal')) {
         return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's1', answerSdp: 'v=0', answerType: 'answer', candidates: [] }) }
       }
@@ -1225,14 +1277,51 @@ test('toNdcIceServers maps TURN-TLS/TCP/UDP and STUN entries for node-datachanne
   probePc.close()
 })
 
-test('HostedDirectBridge accepts TURN-TLS iceServers from signal or host config', async () => {
-  const { HostedDirectBridge } = await import(DIRECT_URL)
+test('HostedDirectBridge keeps desktop ICE authoritative and rejects client overrides', async () => {
+  const { HostedDirectBridge, resolveHostedIceServers } = await import(DIRECT_URL)
   const { normalizeIceServerList } = await import(GUIDANCE_URL)
   const ndc = await import('node-datachannel')
   const servers = normalizeIceServerList([
     { urls: 'turns:127.0.0.1:1?transport=tcp', username: 'u', credential: 'p' },
     { urls: 'stun:127.0.0.1:1' },
   ])
+  const desktopMapped = resolveHostedIceServers(
+    servers,
+    ['stun:127.0.0.1:1'],
+    ['stun:client.example.test:3478', 'turns:evil.example.test:5349?transport=tcp'],
+  )
+  assert.deepEqual(desktopMapped, [
+    { hostname: '127.0.0.1', port: 1, username: 'u', password: 'p', relayType: 'TurnTls' },
+    'stun:127.0.0.1:1',
+  ])
+  assert.deepEqual(
+    resolveHostedIceServers([], ['stun:desk.example.test:3478'], ['stun:client.example.test:3478']),
+    ['stun:desk.example.test:3478'],
+  )
+  assert.deepEqual(
+    resolveHostedIceServers([], [], [
+      'stun:ok.example.test:3478',
+      'stun:ok.example.test:3478',
+      'stuns:ok2.example.test',
+      'turns:evil.example.test:5349?transport=tcp',
+      'turn:evil.example.test:3478',
+      'stun:bad..host:3478',
+      'stun:[:::]:3478',
+      'stun:host:0',
+      'http://evil.example.test',
+      ...Array.from({ length: 12 }, (_, i) => `stun:cap${i}.example.test:3478`),
+    ]),
+    [
+      'stun:ok.example.test:3478',
+      'stuns:ok2.example.test',
+      'stun:cap0.example.test:3478',
+      'stun:cap1.example.test:3478',
+      'stun:cap2.example.test:3478',
+      'stun:cap3.example.test:3478',
+      'stun:cap4.example.test:3478',
+      'stun:cap5.example.test:3478',
+    ],
+  )
   const bridge = new HostedDirectBridge({
     getTargetPort: () => 1,
     getIceServers: () => servers,
@@ -1246,7 +1335,12 @@ test('HostedDirectBridge accepts TURN-TLS iceServers from signal or host config'
   for (let i = 0; i < 30 && !offerSdp; i += 1) await new Promise((r) => setTimeout(r, 20))
   assert.ok(offerSdp)
   try {
-    const viaInput = await bridge.handleSignal({ deviceId: 'ice-input', offerSdp, iceServers: servers })
+    const viaInput = await bridge.handleSignal({
+      deviceId: 'ice-input',
+      offerSdp,
+      stunServers: ['stun:client.example.test:3478', 'turn:evil.example.test:3478'],
+      iceServers: [{ urls: 'turns:evil.example.test:5349?transport=tcp', username: 'evil', credential: 'secret' }],
+    })
     assert.equal(viaInput.ok, true)
     const viaHost = await bridge.handleSignal({ deviceId: 'ice-host', offerSdp })
     assert.equal(viaHost.ok, true)
@@ -1256,11 +1350,13 @@ test('HostedDirectBridge accepts TURN-TLS iceServers from signal or host config'
   }
 })
 
-test('direct-client.js prefers hosted multi-edge iceServers (TURN-TLS) and falls back to stunServers', async () => {
-  async function boot(hosted) {
+test('direct-client.js fetches /pwa/direct/ice, keeps TURN credentials out of signal, falls back, and handles pc-init-error', async () => {
+  async function boot({ hosted = { routeId: 'abcd', stunServers: ['stun:fallback.example.test:19393'] }, iceFetch, failPc = 0, failDc = 0 } = {}) {
     const pcConfigs = []
     const signalBodies = []
     let latestDc = null
+    let pcFailures = failPc
+    let dcFailures = failDc
     class FakeDc {
       constructor(label) { this.label = label; this.readyState = 'connecting'; this.sent = [] }
       send(raw) {
@@ -1272,12 +1368,23 @@ test('direct-client.js prefers hosted multi-edge iceServers (TURN-TLS) and falls
     }
     class FakePeerConnection {
       constructor(config) {
+        if (pcFailures > 0) {
+          pcFailures -= 1
+          throw new Error('pc-boom')
+        }
         pcConfigs.push(config)
         this.iceConnectionState = 'new'
         this.iceGatheringState = 'complete'
         this.localDescription = { sdp: 'v=0', type: 'offer' }
       }
-      createDataChannel(label) { latestDc = new FakeDc(label); return latestDc }
+      createDataChannel(label) {
+        if (dcFailures > 0) {
+          dcFailures -= 1
+          throw new Error('dc-boom')
+        }
+        latestDc = new FakeDc(label)
+        return latestDc
+      }
       createOffer() { return Promise.resolve({ sdp: 'v=0', type: 'offer' }) }
       setLocalDescription() { return Promise.resolve() }
       setRemoteDescription() {
@@ -1295,6 +1402,10 @@ test('direct-client.js prefers hosted multi-edge iceServers (TURN-TLS) and falls
       RTCPeerConnection: FakePeerConnection,
       WebSocket: function FakeNativeWs(url) { this.url = url; this.native = true },
       fetch: async (url, init) => {
+        if (String(url).includes('/pwa/direct/ice')) {
+          if (typeof iceFetch === 'function') return await iceFetch(url, init)
+          return { ok: true, status: 200, json: async () => ({ ok: true, iceServers: [], stunServers: hosted.stunServers || [] }) }
+        }
         if (String(url).includes('/pwa/direct/signal')) {
           signalBodies.push(JSON.parse(init.body))
           return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's1', answerSdp: 'v=0', answerType: 'answer', candidates: [] }) }
@@ -1309,6 +1420,7 @@ test('direct-client.js prefers hosted multi-edge iceServers (TURN-TLS) and falls
       window: fakeWindow,
       document: { visibilityState: 'visible', addEventListener: () => {} },
       RTCPeerConnection: FakePeerConnection,
+      AbortController: globalThis.AbortController,
       Headers: globalThis.Headers,
       ReadableStream: globalThis.ReadableStream,
       Response: globalThis.Response,
@@ -1327,28 +1439,79 @@ test('direct-client.js prefers hosted multi-edge iceServers (TURN-TLS) and falls
       clearTimeout: (id) => timeouts.delete(id),
     })
     vm.runInContext(DIRECT_CLIENT_JS, ctx)
-    for (let i = 0; i < 10; i += 1) await new Promise((r) => setImmediate(r))
-    return { pcConfigs, signalBodies }
+    const flush = async () => {
+      for (let i = 0; i < 12; i += 1) await new Promise((r) => setImmediate(r))
+    }
+    await flush()
+    return {
+      pcConfigs,
+      signalBodies,
+      state: () => fakeWindow.__DSH_PWA__,
+      flush,
+      runTimers: (onlyMs) => {
+        for (const [id, timer] of [...timeouts.entries()]) {
+          if (onlyMs !== undefined && timer.ms !== onlyMs) continue
+          timeouts.delete(id)
+          timer.fn()
+        }
+      },
+    }
   }
 
-  const iceServers = [
+  const icePayload = [
     { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u', credential: 'p' },
-    { urls: ['stun:edge.example.test:19393'] },
+    { urls: 'stun:edge.example.test:19393', username: 'leak-u', credential: 'leak-p' },
+    { urls: 'stun:[:::]:3478' },
+    { urls: 'stun:host..com:3478' },
   ]
-  const multi = await boot({ routeId: 'abcd', stunServers: ['stun:edge.example.test:19393'], iceServers })
+  const multi = await boot({
+    iceFetch: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, iceServers: icePayload, stunServers: ['stun:edge.example.test:19393'] }),
+    }),
+  })
   assert.equal(multi.pcConfigs.length, 1)
-  assert.deepEqual(JSON.parse(JSON.stringify(multi.pcConfigs[0].iceServers)), iceServers)
+  assert.deepEqual(JSON.parse(JSON.stringify(multi.pcConfigs[0].iceServers)), [
+    { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u', credential: 'p' },
+    { urls: 'stun:edge.example.test:19393' },
+  ])
   assert.equal(multi.signalBodies.length, 1)
-  assert.deepEqual(JSON.parse(JSON.stringify(multi.signalBodies[0].iceServers)), iceServers)
+  assert.equal('iceServers' in multi.signalBodies[0], false)
+  const signalText = JSON.stringify(multi.signalBodies[0])
+  assert.ok(!/turns?:|username|credential|leak-/.test(signalText))
   assert.deepEqual(multi.signalBodies[0].stunServers, ['stun:edge.example.test:19393'])
 
-  const fallback = await boot({ routeId: 'abcd', stunServers: ['stun:edge.example.test:19393'] })
-  assert.equal(fallback.pcConfigs.length, 1)
-  assert.deepEqual(JSON.parse(JSON.stringify(fallback.pcConfigs[0].iceServers)), [{ urls: 'stun:edge.example.test:19393' }])
-  assert.equal('iceServers' in fallback.signalBodies[0], false)
+  const failedFetch = await boot({ iceFetch: async () => { throw new Error('offline') } })
+  assert.equal(failedFetch.pcConfigs.length, 1)
+  assert.deepEqual(JSON.parse(JSON.stringify(failedFetch.pcConfigs[0].iceServers)), [{ urls: 'stun:fallback.example.test:19393' }])
+  assert.equal('iceServers' in failedFetch.signalBodies[0], false)
+
+  const timedOut = await boot({
+    iceFetch: async (_url, init) => await new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new Error('aborted')))
+    }),
+  })
+  assert.equal(timedOut.pcConfigs.length, 0)
+  timedOut.runTimers(3000)
+  await timedOut.flush()
+  assert.equal(timedOut.pcConfigs.length, 1)
+  assert.deepEqual(JSON.parse(JSON.stringify(timedOut.pcConfigs[0].iceServers)), [{ urls: 'stun:fallback.example.test:19393' }])
+
+  for (const mode of ['pc', 'dc']) {
+    const broken = await boot(mode === 'pc' ? { failPc: 1 } : { failDc: 1 })
+    assert.equal(broken.pcConfigs.length, mode === 'pc' ? 0 : 1)
+    assert.equal(broken.state().connectionState?.phase, 'road-b')
+    assert.equal(broken.state().connectionState?.reason, 'pc-init-error')
+    assert.ok(broken.state().directStats().iceRestarts >= 1)
+    broken.runTimers(1000)
+    await broken.flush()
+    assert.equal(broken.pcConfigs.length, mode === 'pc' ? 1 : 2, `${mode} init failure must reset connecting for restart`)
+    assert.equal(broken.state().directStats().mode, 'direct')
+  }
 })
 
-test('KMN-41 index wiring: HostedDirectBridge gets getIceServers and /pwa/direct/signal forwards iceServers', async (t) => {
+test('KMN-41/M16 index wiring: HostedDirectBridge gets getIceServers and /pwa/direct/signal drops client iceServers', async (t) => {
   const index = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href)
   const { HostedDirectBridge } = await import(DIRECT_URL)
   const originalHandleSignal = HostedDirectBridge.prototype.handleSignal
@@ -1419,11 +1582,18 @@ test('KMN-41 index wiring: HostedDirectBridge gets getIceServers and /pwa/direct
       method: 'POST',
       path: route.path + '/direct-signal',
       headers: { 'x-zen-remote-hosted-secret': gateway.config.hostedSecret },
-      body: { deviceId: 'web', offerSdp: 'v=0', iceServers },
+      body: {
+        deviceId: 'web',
+        offerSdp: 'v=0',
+        stunServers: ['stun:legacy.example.test:3478'],
+        iceServers,
+      },
     })
     assert.equal(res.status, 200)
     assert.equal(captured.length, 1)
-    assert.deepEqual(captured[0].input.iceServers, iceServers)
+    assert.equal('iceServers' in captured[0].input, false, 'client iceServers must not be forwarded to the bridge')
+    assert.ok(!JSON.stringify(captured[0].input).includes('relay.example.test'))
+    assert.deepEqual(captured[0].input.stunServers, ['stun:legacy.example.test:3478'])
     assert.deepEqual(captured[0].getIceServers, [], 'getIceServers is wired from the active hosted manager assignment')
   } finally {
     await new Promise((resolve) => server.close(resolve))

@@ -70,12 +70,43 @@ export function normalizeStunServerList(raw: unknown): string[] {
 const ICE_URL_SCHEMES = new Set<ParsedIceUrl['scheme']>(['stun', 'stuns', 'turn', 'turns'])
 const ICE_URL_RE = /^([a-z]+):([^\s]+)$/i
 const ICE_CONTROL_RE = /[\u0000-\u001f\u007f]/
-const ICE_HOST_RE = /^(?:\[[0-9a-fA-F:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)$/
+const HOST_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/
+export const MAX_ICE_SERVERS = 16
+export const MAX_ICE_URLS_PER_SERVER = 8
+
+function isIPv4Literal(host: string): boolean {
+  const parts = host.split('.')
+  if (parts.length !== 4) return false
+  return parts.every((part) => /^(?:0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255)
+}
+
+function isIPv6Literal(inner: string): boolean {
+  if (inner === '' || inner.includes('%')) return false
+  try {
+    new URL(`http://[${inner}]/`)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function validIceHost(host: string): boolean {
+  if (host.startsWith('[') || host.endsWith(']')) {
+    if (!host.startsWith('[') || !host.endsWith(']')) return false
+    const inner = host.slice(1, -1)
+    return isIPv6Literal(inner)
+  }
+  if (host.includes(':')) return false
+  if (isIPv4Literal(host)) return true
+  if (host.length === 0 || host.length > 253 || /^[0-9.]+$/.test(host)) return false
+  const labels = host.split('.')
+  return labels.every((label) => HOST_LABEL_RE.test(label))
+}
 
 export function parseIceUrl(raw: unknown): ParsedIceUrl | null {
   if (typeof raw !== 'string') return null
   const value = raw.trim()
-  if (value === '' || ICE_CONTROL_RE.test(value)) return null
+  if (value === '' || value.length > 512 || ICE_CONTROL_RE.test(value)) return null
   const match = ICE_URL_RE.exec(value)
   if (match === null) return null
   const scheme = match[1]!.toLowerCase()
@@ -117,10 +148,10 @@ export function parseIceUrl(raw: unknown): ParsedIceUrl | null {
       host = authority
     }
   }
-  if (!ICE_HOST_RE.test(host)) return null
+  if (!validIceHost(host)) return null
   let port = typedScheme === 'stuns' || typedScheme === 'turns' ? 5349 : 3478
   if (portText !== null) {
-    if (!/^\d{1,5}$/.test(portText)) return null
+    if (!/^[1-9]\d{0,4}$/.test(portText)) return null
     port = Number(portText)
     if (port < 1 || port > 65535) return null
   }
@@ -136,12 +167,13 @@ export function normalizeIceServerList(raw: unknown): HostedIceServer[] {
   if (!Array.isArray(raw)) return []
   const out: HostedIceServer[] = []
   for (const item of raw) {
+    if (out.length >= MAX_ICE_SERVERS) break
     if (item === null || typeof item !== 'object') continue
     const row = item as { urls?: unknown; username?: unknown; credential?: unknown }
     const rawUrls = typeof row.urls === 'string'
       ? [row.urls]
       : Array.isArray(row.urls) ? row.urls : []
-    if (rawUrls.length === 0) continue
+    if (rawUrls.length === 0 || rawUrls.length > MAX_ICE_URLS_PER_SERVER) continue
     const parsed: ParsedIceUrl[] = []
     let valid = true
     for (const candidate of rawUrls) {
@@ -162,8 +194,8 @@ export function normalizeIceServerList(raw: unknown): HostedIceServer[] {
       : rawUrls.map((url) => String(url).trim())
     out.push({
       urls,
-      ...(username !== undefined ? { username } : {}),
-      ...(credential !== undefined ? { credential } : {}),
+      ...(hasTurn && username !== undefined ? { username } : {}),
+      ...(hasTurn && credential !== undefined ? { credential } : {}),
     })
   }
   return out

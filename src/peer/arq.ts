@@ -88,7 +88,7 @@ const realClock: ArqClock = {
  * Read at every (re)transmit — replace the property to hot-swap paths;
  * unconfirmed fragments then retransmit over the new path untouched.
  */
-export type ArqFrameSender = (frameType: number, streamId: number, payload: Uint8Array, ack: number) => void
+export type ArqFrameSender = (frameType: number, streamId: number, payload: Uint8Array, ack: number) => string | null | void
 
 export interface PeerArqOptions {
   sendFrame: ArqFrameSender
@@ -130,6 +130,7 @@ interface ArqTelemetryEntry {
   at: number
   lost: boolean
   retransmits: number
+  line: string | null
 }
 
 interface TxWaiter {
@@ -769,17 +770,19 @@ export class PeerArqSession {
   bufferedSendBytes(): number { return this.sendBytes }
   bufferedReceiveBytes(): number { return this.receiveBytes }
 
-  /** Rolling-window data-plane loss telemetry; no wire protocol involvement. */
-  telemetry(): ArqTelemetry {
+  /** Rolling-window data-plane loss telemetry; optional line filter. */
+  telemetry(line?: string): ArqTelemetry {
     const now = this.clock.now()
     this.pruneTelemetry(now)
     let lostFrames = 0
     let retransmits = 0
+    let sentFrames = 0
     for (const entry of this.txTelemetry) {
+      if (line !== undefined && entry.line !== line) continue
+      sentFrames += 1
       if (entry.lost) lostFrames += 1
       retransmits += entry.retransmits
     }
-    const sentFrames = this.txTelemetry.length
     return {
       sentFrames,
       lostFrames,
@@ -910,10 +913,12 @@ export class PeerArqSession {
     send()
   }
 
-  private trySendFrame(frameType: number, streamId: number, payload: Uint8Array, ack: number): void {
+  private trySendFrame(frameType: number, streamId: number, payload: Uint8Array, ack: number): string | null {
     try {
-      this.sendFrame(frameType, streamId, payload, ack)
+      const line = this.sendFrame(frameType, streamId, payload, ack)
+      return typeof line === 'string' ? line : null
     } catch {
+      return null
     }
   }
 
@@ -1095,7 +1100,7 @@ export class PeerArqSession {
         txCount: 1,
         retransmitted: false,
         deadline: now + rto,
-        telemetry: { at: now, lost: false, retransmits: 0 },
+        telemetry: { at: now, lost: false, retransmits: 0, line: null },
       }
       this.txTelemetry.push(frag.telemetry)
       this.pruneTelemetry(now)
@@ -1111,7 +1116,7 @@ export class PeerArqSession {
         tx.lastProgressAt = now
         this.armProgress(streamId, tx)
       }
-      this.trySendFrame(PeerFrameType.DATA, streamId, frag.payload, this.currentAck(streamId))
+      frag.telemetry.line = this.trySendFrame(PeerFrameType.DATA, streamId, frag.payload, this.currentAck(streamId))
       if (shouldPace) {
         tx.nextPaceAt += 1 / framesPerMs
       }
