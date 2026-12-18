@@ -752,6 +752,11 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     line-height: 16px;
     user-select: none;
   }
+  [data-mobile-nav="home-sheet-section"][data-zr-ws-first="1"] {
+    margin-top: 2px;
+    padding-top: 2px;
+    border-top: none;
+  }
   [data-mobile-nav="home-sheet-section-title"] {
     font-weight: 600;
     letter-spacing: 0.02em;

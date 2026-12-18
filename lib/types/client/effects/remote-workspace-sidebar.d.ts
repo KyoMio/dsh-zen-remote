@@ -1,6 +1,6 @@
 import type { ClientContext } from '../compat/types.ts';
 import { type RemoteStatusStore } from '../../client-data/remote-status.ts';
-import { type SidebarLang } from '../../client-data/remote-workspace-sidebar.ts';
+import { type SidebarLang, type StorageLike } from '../../client-data/remote-workspace-sidebar.ts';
 export declare const WS_ROW_ATTR = "data-zr-ws-row";
 export declare const WS_STATE_ATTR = "data-zr-ws-state";
 export declare const WS_TITLE_ATTR = "data-zr-ws-title";
@@ -10,6 +10,10 @@ export declare const WS_META_ATTR = "data-zr-ws-meta";
 export declare const SESS_DECOR_ATTR = "data-zr-sess-decor";
 export declare const SESS_TIME_ATTR = "data-zr-sess-time";
 export declare const HEADER_ATTR = "data-zr-remote-ws-header";
+export declare const LOCAL_HEADER_ATTR = "data-zr-local-ws-header";
+export declare const HEADER_TOGGLE_ATTR = "data-zr-ws-header-toggle";
+export declare const WS_COLLAPSED_ATTR = "data-zr-ws-collapsed";
+export declare const HEADER_FIRST_ATTR = "data-zr-ws-header-first";
 export declare const HIDDEN_WORKSPACE_ATTR = "data-zr-hidden-ws";
 export interface RemoteWorkspaceSidebarSyncStats {
     readonly workspaceRows: number;
@@ -20,6 +24,7 @@ export interface RemoteWorkspaceSidebarSyncStats {
 export interface RemoteWorkspaceSidebarOptions {
     probeRole?: () => Promise<'host' | 'client' | 'peer' | undefined>;
     statusStore?: Pick<RemoteStatusStore, 'getSnapshot' | 'subscribe'>;
+    storage?: StorageLike;
     now?: () => number;
     lang?: () => SidebarLang;
     isDesktopShell?: () => boolean;

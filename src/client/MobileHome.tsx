@@ -176,53 +176,79 @@ function RemoteWorkspaceMeta({ display }: { display: RemoteWorkspaceDisplay }) {
 
 /**
  * Workspace rows shared by the workspace-switcher drawer and the new-session
- * workspace drawer: local rows first, then the remote section header (only
- * when remote rows exist) and remote rows with clean name + host pill +
- * status dot.
+ * workspace drawer: remote section first (only when remote rows exist) with
+ * clean name + host pill + status dot, followed by a non-collapsible local
+ * section divider (only when both remote and local rows exist) and local rows.
  */
 function MobileWorkspaceSheetRows({
   groups,
   selected,
+  firstSection = false,
   onSelect,
 }: {
   groups: MobileWorkspaceGroups<WorkspaceId>
   selected?: WorkspaceId | 'all'
+  firstSection?: boolean
   onSelect: (row: MobileWorkspaceRow<WorkspaceId>) => void
 }) {
+  const remoteButtons = groups.remote.map((row) => (
+    <button
+      key={row.workspaceId}
+      type="button"
+      role="menuitem"
+      data-mobile-nav="home-sheet-item"
+      data-zr-ws-state={row.display.state}
+      data-selected={selected === row.workspaceId ? '' : undefined}
+      onClick={() => onSelect(row)}
+    >
+      <span data-mobile-nav="ws-item-name">{row.display.workspaceName}</span>
+      <RemoteWorkspaceMeta display={row.display} />
+    </button>
+  ))
+  const localButtons = groups.local.map((row) => (
+    <button
+      key={row.workspaceId}
+      type="button"
+      role="menuitem"
+      data-mobile-nav="home-sheet-item"
+      data-selected={selected === row.workspaceId ? '' : undefined}
+      onClick={() => onSelect(row)}
+    >
+      {row.title}
+    </button>
+  ))
   return (
     <>
-      {groups.local.map((row) => (
-        <button
-          key={row.workspaceId}
-          type="button"
-          role="menuitem"
-          data-mobile-nav="home-sheet-item"
-          data-selected={selected === row.workspaceId ? '' : undefined}
-          onClick={() => onSelect(row)}
-        >
-          {row.title}
-        </button>
-      ))}
-      {groups.remoteHeader !== undefined && (
-        <div data-mobile-nav="home-sheet-section" role="presentation">
-          <span data-mobile-nav="home-sheet-section-title">{groups.remoteHeader.title}</span>
-          <span data-mobile-nav="home-sheet-section-count">{groups.remoteHeader.count}</span>
+      {groups.remoteHeader !== undefined ? (
+        <div role="group" aria-labelledby="zr-mws-section-remote">
+          <div
+            data-mobile-nav="home-sheet-section"
+            data-zr-ws-section="remote"
+            data-zr-ws-first={firstSection ? '1' : undefined}
+            role="presentation"
+          >
+            <span id="zr-mws-section-remote" data-mobile-nav="home-sheet-section-title">
+              {groups.remoteHeader.title}
+            </span>
+            <span data-mobile-nav="home-sheet-section-count">{groups.remoteHeader.count}</span>
+          </div>
+          {remoteButtons}
         </div>
-      )}
-      {groups.remote.map((row) => (
-        <button
-          key={row.workspaceId}
-          type="button"
-          role="menuitem"
-          data-mobile-nav="home-sheet-item"
-          data-zr-ws-state={row.display.state}
-          data-selected={selected === row.workspaceId ? '' : undefined}
-          onClick={() => onSelect(row)}
-        >
-          <span data-mobile-nav="ws-item-name">{row.display.workspaceName}</span>
-          <RemoteWorkspaceMeta display={row.display} />
-        </button>
-      ))}
+      ) : remoteButtons}
+      {groups.localHeader !== undefined ? (
+        <div role="group" aria-labelledby="zr-mws-section-local">
+          <div
+            data-mobile-nav="home-sheet-section"
+            data-zr-ws-section="local"
+            role="presentation"
+          >
+            <span id="zr-mws-section-local" data-mobile-nav="home-sheet-section-title">
+              {groups.localHeader.title}
+            </span>
+          </div>
+          {localButtons}
+        </div>
+      ) : localButtons}
     </>
   )
 }
@@ -1281,6 +1307,7 @@ export function MobileHome({
                 {newSessionGroups !== undefined && (
                   <MobileWorkspaceSheetRows
                     groups={newSessionGroups}
+                    firstSection
                     onSelect={(row) => {
                       writeSavedWorkspaceTitle(row.title)
                       actions.filter(row.workspaceId)

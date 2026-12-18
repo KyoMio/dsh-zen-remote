@@ -1,5 +1,5 @@
 import type { RemoteStatusView } from '../client-data/remote-status.ts';
-import { type RemoteWorkspaceDisplay, type RemoteWorkspaceHeaderCopy, type SidebarLang } from '../client-data/remote-workspace-sidebar.ts';
+import { type LocalWorkspaceHeaderCopy, type RemoteWorkspaceDisplay, type RemoteWorkspaceHeaderCopy, type SidebarLang } from '../client-data/remote-workspace-sidebar.ts';
 export interface MobileWorkspaceListEntry<W extends string = string> {
     readonly workspaceId: W;
     readonly title: string;
@@ -20,6 +20,7 @@ export interface MobileWorkspaceGroups<W extends string = string> {
     readonly local: readonly MobileLocalWorkspaceRow<W>[];
     readonly remote: readonly MobileRemoteWorkspaceRow<W>[];
     readonly remoteHeader: RemoteWorkspaceHeaderCopy | undefined;
+    readonly localHeader: LocalWorkspaceHeaderCopy | undefined;
 }
 export interface MobileTopBarWorkspace {
     readonly kind: 'all' | 'local' | 'remote';
@@ -28,9 +29,10 @@ export interface MobileTopBarWorkspace {
     readonly remote: RemoteWorkspaceDisplay | undefined;
 }
 /**
- * Split a workspace list into local rows (kept verbatim, in order) and remote
- * rows (clean name + host pill + status state + online count header). The
- * header is `undefined` whenever there is no remote workspace in the list.
+ * Split a workspace list into remote rows (clean name + host pill + status
+ * state + online count header) and local rows (kept verbatim, in order).
+ * `remoteHeader` is `undefined` whenever there is no remote workspace, and
+ * `localHeader` is emitted only when both remote and local rows exist.
  */
 export declare function buildMobileWorkspaceGroups<W extends string>(params: {
     readonly items: readonly MobileWorkspaceListEntry<W>[];

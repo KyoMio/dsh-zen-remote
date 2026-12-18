@@ -373,7 +373,7 @@ function workspaceBaseline(workspaceId, title, sessionIds) {
   return { type: 'baseline', value: { items: [{ workspaceId, title, sessionIds }], archivedSessionIds: [], pinnedSessionIds: [] } }
 }
 
-test('MS-3 workspace merge: the order frame is [...local, ...A, ...B] in PAIRING order, whatever the connect order', async () => {
+test('MS-3 workspace merge: the order frame is [...A, ...B, ...local] in PAIRING order, whatever the connect order', async () => {
   const { relayA, relayB } = bothRelays()
   const pool = bothPool(relayA, relayB)
   const { gateway, localGate } = createMergeGateway()
@@ -410,7 +410,7 @@ test('MS-3 workspace merge: the order frame is [...local, ...A, ...B] in PAIRING
   assert.equal(framesB[0].type, 'upsert')
   assert.equal(framesB[0].workspace.workspaceId, VB('w-b'))
   assert.equal(framesB[0].workspace.title, 'MacBook-2 · 工作区B', 'the pool display name titles the group')
-  assert.deepEqual(framesB[1].workspaceIds, ['ws-local', VB('w-b')])
+  assert.deepEqual(framesB[1].workspaceIds, [VB('w-b'), 'ws-local'])
 
   legA.gate.push(workspaceBaseline('w-a', '工作区A', ['sa1']))
   const framesA = await readSome(iterator, 4)
@@ -419,7 +419,7 @@ test('MS-3 workspace merge: the order frame is [...local, ...A, ...B] in PAIRING
   assert.equal(framesA[0].workspace.title, 'MacBook-1 · 工作区A')
   assert.deepEqual(
     framesA[1].workspaceIds,
-    ['ws-local', VA('w-a'), VB('w-b')],
+    [VA('w-a'), VB('w-b'), 'ws-local'],
     'A joined AFTER B but still sorts first — pairing order, not connect order',
   )
   assert.deepEqual(slotEntryIds.sort(), [SID_A, SID_B], 'one inventory slot per server, keyed by serverId')
@@ -452,8 +452,8 @@ test('MS-3 workspace merge: a local baseline after cached remote baselines compo
   assert.equal(baseline.type, 'baseline')
   assert.deepEqual(
     baseline.value.items.map((item) => item.workspaceId),
-    ['ws-local', VA('w-a'), VB('w-b')],
-    'one baseline; all workspaces on connected servers (including empty ones) are shown in pairing order',
+    [VA('w-a'), VB('w-b'), 'ws-local'],
+    'one baseline; all workspaces on connected servers (including empty ones) are shown in pairing order ahead of local',
   )
   const upserts = await readSome(iterator, 2)
   assert.deepEqual(
@@ -490,7 +490,7 @@ test('MS-3 workspace merge: removing server A takes only A\'s group down and lea
   handle.notePoolEvent()
   const [removeA, orderAfter, archivedAfter, pinnedAfter] = await readSome(iterator, 4)
   assert.deepEqual(removeA, { type: 'remove', workspaceId: VA('w-a') }, 'only A\'s workspace was removed')
-  assert.deepEqual(orderAfter.workspaceIds, ['ws-local', VB('w-b')], 'the merged order was re-emitted without A')
+  assert.deepEqual(orderAfter.workspaceIds, [VB('w-b'), 'ws-local'], 'the merged order was re-emitted without A')
   assert.deepEqual(archivedAfter.archivedSessionIds, [])
   assert.deepEqual(pinnedAfter.pinnedSessionIds, [])
   assert.equal(legB.aborted, false, 'B\'s pump was never aborted')

@@ -2705,7 +2705,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
           ...frame,
           value: {
             ...value,
-            items: [...items, ...composed.workspaces],
+            items: [...composed.workspaces, ...items],
             archivedSessionIds: composed.archived.archivedSessionIds,
             pinnedSessionIds: composed.pinned.pinnedSessionIds,
           },

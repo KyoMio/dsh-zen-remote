@@ -77,7 +77,7 @@ test('workspace/follow merges the two legs: local first, remote upserts + merged
   assert.deepEqual(mergedRemote, [
     { type: 'upsert', workspace: { ...REMOTE_BASELINE.value.items[0], workspaceId: toVirtual(SERVER_ID, 'w-1'), title: `主服务器 · 远端一`, sessionIds: [toVirtual(SERVER_ID, 'session-a'), toVirtual(SERVER_ID, 'session-b')] } },
     { type: 'upsert', workspace: { ...REMOTE_BASELINE.value.items[1], workspaceId: toVirtual(SERVER_ID, 'w-2'), title: `主服务器 · 远端二`, sessionIds: [toVirtual(SERVER_ID, 'session-c')] } },
-    { type: 'order', workspaceIds: ['ws-local', toVirtual(SERVER_ID, 'w-1'), toVirtual(SERVER_ID, 'w-2')] },
+    { type: 'order', workspaceIds: [toVirtual(SERVER_ID, 'w-1'), toVirtual(SERVER_ID, 'w-2'), 'ws-local'] },
     { type: 'archived', archivedSessionIds: [toVirtual(SERVER_ID, 'session-b')] },
     { type: 'pinned', pinnedSessionIds: [] },
   ])
@@ -93,7 +93,7 @@ test('workspace/follow merges the two legs: local first, remote upserts + merged
   assert.deepEqual(afterDeath.map((frame) => frame.type), ['upsert', 'upsert', 'order'])
   assert.equal(afterDeath[0].workspace.title, '主服务器 · 远端一（离线）')
   assert.equal(afterDeath[1].workspace.title, '主服务器 · 远端二（离线）')
-  assert.deepEqual(afterDeath[2], { type: 'order', workspaceIds: ['ws-local', toVirtual(SERVER_ID, 'w-1'), toVirtual(SERVER_ID, 'w-2')] },
+  assert.deepEqual(afterDeath[2], { type: 'order', workspaceIds: [toVirtual(SERVER_ID, 'w-1'), toVirtual(SERVER_ID, 'w-2'), 'ws-local'] },
     'the shown remote state survives the death — the local order still merges it')
 
   // relay back online → the annotation clears IMMEDIATELY (T34-fix: the
@@ -361,7 +361,7 @@ test('unpair / revocation keeps the shown group (serverId persists server-side);
   ;(await readSome(iterator, 1)).forEach(ui.apply)
   relay.streams[0].gate.push(REMOTE_BASELINE)
   ;(await readSome(iterator, 5)).forEach(ui.apply)
-  assert.equal(ui.ids(), `ws-local,${v1},${v2}`)
+  assert.equal(ui.ids(), `${v1},${v2},ws-local`)
 
   // the pairing dies (T23b2-fix3): NOT a remove any more. The server keeps
   // its serverId, so a re-pair reuses the prefix — and ClientWorkspaceModel's
@@ -372,17 +372,17 @@ test('unpair / revocation keeps the shown group (serverId persists server-side);
   await flushAsync()
   assert.equal(relay.streams.length, 1, 'no reopen while revoked')
   assert.ok(relay.streams[0].aborted, 'the in-flight remote leg was cut')
-  assert.equal(ui.ids(), `ws-local,${v1},${v2}`, 'the revocation removed nothing from the UI model')
+  assert.equal(ui.ids(), `${v1},${v2},ws-local`, 'the revocation removed nothing from the UI model')
 
-  // local frames keep flowing while revoked, still merged with the kept tail,
+  // local frames keep flowing while revoked, still merged with remote ids first,
   // and the annotation upserts precede them (T34)
   localGate.push({ type: 'order', workspaceIds: ['ws-local'] })
   const kept = await readSome(iterator, 3)
   kept.forEach(ui.apply)
   assert.deepEqual(kept.map((frame) => frame.type), ['upsert', 'upsert', 'order'])
   assert.equal(kept[0].workspace.title, '主服务器 · 远端一（令牌已吊销）')
-  assert.deepEqual(kept[2], { type: 'order', workspaceIds: ['ws-local', v1, v2] })
-  assert.equal(ui.model.items[1].title, '主服务器 · 远端一（令牌已吊销）')
+  assert.deepEqual(kept[2], { type: 'order', workspaceIds: [v1, v2, 'ws-local'] })
+  assert.equal(ui.model.items[0].title, '主服务器 · 远端一（令牌已吊销）')
 
   // re-paired to the SAME server id: the annotation clears with its own
   // plain-title upserts first (T34-fix), then the leg reopens and the new
@@ -392,7 +392,7 @@ test('unpair / revocation keeps the shown group (serverId persists server-side);
   relay.transition('online')
   const unannotated = await readSome(iterator, 2)
   unannotated.forEach(ui.apply)
-  assert.equal(ui.model.items[1].title, '主服务器 · 远端一', 'the re-pair restored the plain titles')
+  assert.equal(ui.model.items[0].title, '主服务器 · 远端一', 'the re-pair restored the plain titles')
   await waitForStream(relay, 2)
   const repairedBaseline = {
     type: 'baseline',
@@ -406,8 +406,8 @@ test('unpair / revocation keeps the shown group (serverId persists server-side);
   const remerged = await readSome(iterator, 5)
   remerged.forEach(ui.apply)
   assert.deepEqual(remerged.map((frame) => frame.type), ['upsert', 'upsert', 'order', 'archived', 'pinned'])
-  assert.equal(ui.ids(), `ws-local,${v1},${v2}`, 'the remote groups survived the revoke → re-pair round trip')
-  assert.equal(ui.model.items[1].title, '主服务器 · 重配后', 'the content came from the NEW baseline')
+  assert.equal(ui.ids(), `${v1},${v2},ws-local`, 'the remote groups survived the revoke → re-pair round trip')
+  assert.equal(ui.model.items[0].title, '主服务器 · 重配后', 'the content came from the NEW baseline')
   controller.abort()
   localGate.finish()
   handle.uninstall()
@@ -437,7 +437,7 @@ test('a revocation that never re-pairs emits NO remove: the merged stream stays 
   const only = await readSome(iterator, 3)
   only.forEach(ui.apply)
   assert.deepEqual(only.map((frame) => frame.type), ['upsert', 'upsert', 'order'], 'only title upserts (no remove) preceded the local order')
-  assert.equal(ui.ids(), `ws-local,${v1},${v2}`, 'the REAL model still holds the remote groups — the blacklist was never triggered')
+  assert.equal(ui.ids(), `${v1},${v2},ws-local`, 'the REAL model still holds the remote groups — the blacklist was never triggered')
   assert.equal(relay.streams.length, 1, 'nothing reopens while revoked')
   controller.abort()
   localGate.finish()
@@ -548,7 +548,7 @@ test('a re-handshake with a DIFFERENT server removes the old groups and reopens 
   const next = await readSome(iterator, 5)
   assert.equal(next[0].workspace.workspaceId, toVirtual('ffffffff', 'w-1'))
   assert.equal(next[0].workspace.title, '新服务器 · 远端一')
-  assert.deepEqual(next[2], { type: 'order', workspaceIds: ['ws-local', toVirtual('ffffffff', 'w-1'), toVirtual('ffffffff', 'w-2')] })
+  assert.deepEqual(next[2], { type: 'order', workspaceIds: [toVirtual('ffffffff', 'w-1'), toVirtual('ffffffff', 'w-2'), 'ws-local'] })
   controller.abort()
   localGate.finish()
   handle.uninstall()

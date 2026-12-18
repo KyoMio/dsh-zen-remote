@@ -132,7 +132,7 @@ export interface WorkspaceMerger {
  * The workspace/follow merger. Remote state is a Map keyed by the ORIGINAL
  * workspace id whose INSERTION ORDER tracks the remote order (baseline sets
  * it, upsert appends new keys, order frames reorder it) — that sequence is
- * what gets appended to every local baseline/order that passes through.
+ * what gets prepended to every local baseline/order that passes through.
  */
 export function createWorkspaceMerger(options: WorkspaceMergerOptions): WorkspaceMerger {
   const onDiagnostic = options.onDiagnostic
@@ -334,7 +334,7 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
     return out
   }
   const upsertFrames = (): unknown[] => virtualWorkspaces().map((workspace) => ({ type: 'upsert', workspace }))
-  const mergedOrderFrame = (): unknown => ({ type: 'order', workspaceIds: [...localOrder, ...remoteIds()] })
+  const mergedOrderFrame = (): unknown => ({ type: 'order', workspaceIds: [...remoteIds(), ...localOrder] })
   /** The merged archived set: local, then remote-archived, then the T58
    * hidden closed-remote sessions, deduplicated in that order. Closed
    * sessions that are NOT hidden keep their group slot as tombstones
@@ -439,7 +439,7 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
             ...frame,
             value: {
               ...value,
-              items: [...items, ...shownWorkspaces],
+              items: [...shownWorkspaces, ...items],
               archivedSessionIds: mergedArchivedIds(),
               pinnedSessionIds: [...localPinned, ...remotePinnedVirtual()],
             },
@@ -1297,7 +1297,7 @@ export function composeMergedWorkspaceFrames(
   pinned: { type: 'pinned'; pinnedSessionIds: string[] }
   workspaces: Record<string, unknown>[]
 } {
-  const orderIds = [...local.orderIds]
+  const remoteOrderIds: string[] = []
   const archived: string[] = []
   const seenArchived = new Set<string>()
   const addArchived = (ids: readonly string[]): void => {
@@ -1311,13 +1311,13 @@ export function composeMergedWorkspaceFrames(
   const pinnedIds = [...local.pinnedIds]
   const workspaces: Record<string, unknown>[] = []
   for (const remote of remotes) {
-    orderIds.push(...remote.orderIds)
+    remoteOrderIds.push(...remote.orderIds)
     addArchived(remote.archivedIds)
     pinnedIds.push(...remote.pinnedIds)
     workspaces.push(...remote.workspaces)
   }
   return {
-    order: { type: 'order', workspaceIds: orderIds },
+    order: { type: 'order', workspaceIds: [...remoteOrderIds, ...local.orderIds] },
     archived: { type: 'archived', archivedSessionIds: archived },
     pinned: { type: 'pinned', pinnedSessionIds: pinnedIds },
     workspaces,

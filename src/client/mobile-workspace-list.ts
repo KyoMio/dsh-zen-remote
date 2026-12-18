@@ -12,9 +12,11 @@
 import { isVirtual } from '../virtual-id.ts'
 import type { RemoteStatusView } from '../client-data/remote-status.ts'
 import {
+  formatLocalWorkspaceHeader,
   formatRemoteWorkspaceHeader,
   resolveRemoteWorkspaceDisplay,
   summarizeRemoteWorkspaceStates,
+  type LocalWorkspaceHeaderCopy,
   type RemoteWorkspaceDisplay,
   type RemoteWorkspaceHeaderCopy,
   type SidebarLang,
@@ -46,6 +48,7 @@ export interface MobileWorkspaceGroups<W extends string = string> {
   readonly local: readonly MobileLocalWorkspaceRow<W>[]
   readonly remote: readonly MobileRemoteWorkspaceRow<W>[]
   readonly remoteHeader: RemoteWorkspaceHeaderCopy | undefined
+  readonly localHeader: LocalWorkspaceHeaderCopy | undefined
 }
 
 export interface MobileTopBarWorkspace {
@@ -56,9 +59,10 @@ export interface MobileTopBarWorkspace {
 }
 
 /**
- * Split a workspace list into local rows (kept verbatim, in order) and remote
- * rows (clean name + host pill + status state + online count header). The
- * header is `undefined` whenever there is no remote workspace in the list.
+ * Split a workspace list into remote rows (clean name + host pill + status
+ * state + online count header) and local rows (kept verbatim, in order).
+ * `remoteHeader` is `undefined` whenever there is no remote workspace, and
+ * `localHeader` is emitted only when both remote and local rows exist.
  */
 export function buildMobileWorkspaceGroups<W extends string>(params: {
   readonly items: readonly MobileWorkspaceListEntry<W>[]
@@ -90,7 +94,10 @@ export function buildMobileWorkspaceGroups<W extends string>(params: {
         summarizeRemoteWorkspaceStates(remote.map((row) => row.display.state)),
         params.lang,
       )
-  return { local, remote, remoteHeader }
+  const localHeader = remote.length > 0 && local.length > 0
+    ? formatLocalWorkspaceHeader(params.lang)
+    : undefined
+  return { local, remote, remoteHeader, localHeader }
 }
 
 /**

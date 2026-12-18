@@ -8,15 +8,19 @@ import {
 } from '../../client-data/remote-status.ts'
 import {
   describeRemoteWorkspaceState,
+  formatLocalWorkspaceHeader,
   formatRelativeTime,
   formatRemoteWorkspaceHeader,
   normalizeSidebarLang,
   parseRemoteWorkspaceTitle,
+  readRemoteSectionCollapsed,
   resolveRemoteWorkspaceDisplay,
   resolveWorkspaceServerStatus,
   summarizeRemoteWorkspaceStates,
+  writeRemoteSectionCollapsed,
   type RemoteWorkspaceState,
   type SidebarLang,
+  type StorageLike,
 } from '../../client-data/remote-workspace-sidebar.ts'
 import { REMOTE_HIDDEN_WORKSPACE_ATTR } from '../../client-data/remote-workspace-visibility.ts'
 import { REMOTE_WORKSPACE_SIDEBAR_CSS } from '../styles/remote-workspace-sidebar.css.ts'
@@ -39,12 +43,17 @@ export const WS_META_ATTR = 'data-zr-ws-meta'
 export const SESS_DECOR_ATTR = 'data-zr-sess-decor'
 export const SESS_TIME_ATTR = 'data-zr-sess-time'
 export const HEADER_ATTR = 'data-zr-remote-ws-header'
+export const LOCAL_HEADER_ATTR = 'data-zr-local-ws-header'
+export const HEADER_TOGGLE_ATTR = 'data-zr-ws-header-toggle'
+export const WS_COLLAPSED_ATTR = 'data-zr-ws-collapsed'
+export const HEADER_FIRST_ATTR = 'data-zr-ws-header-first'
 export const HIDDEN_WORKSPACE_ATTR = REMOTE_HIDDEN_WORKSPACE_ATTR
 
 const REMOTE_ROW_LEGACY_ATTR = 'data-zr-remote-row'
 const WS_HOST_ATTR = 'data-zr-ws-host'
 const WS_STATUS_ATTR = 'data-zr-ws-status'
 const HEADER_TITLE_ATTR = 'data-zr-ws-header-title'
+const HEADER_META_ATTR = 'data-zr-ws-header-meta'
 const HEADER_COUNT_ATTR = 'data-zr-ws-header-count'
 const RESIDUE_ATTRS: readonly string[] = [
   WS_DECOR_ATTR,
@@ -58,8 +67,13 @@ const RESIDUE_ATTRS: readonly string[] = [
   SESS_DECOR_ATTR,
   SESS_TIME_ATTR,
   HEADER_ATTR,
+  LOCAL_HEADER_ATTR,
+  HEADER_TOGGLE_ATTR,
+  HEADER_FIRST_ATTR,
   HEADER_TITLE_ATTR,
+  HEADER_META_ATTR,
   HEADER_COUNT_ATTR,
+  WS_COLLAPSED_ATTR,
   REMOTE_ROW_LEGACY_ATTR,
 ]
 
@@ -109,6 +123,7 @@ export interface RemoteWorkspaceSidebarSyncStats {
 export interface RemoteWorkspaceSidebarOptions {
   probeRole?: () => Promise<'host' | 'client' | 'peer' | undefined>
   statusStore?: Pick<RemoteStatusStore, 'getSnapshot' | 'subscribe'>
+  storage?: StorageLike
   now?: () => number
   lang?: () => SidebarLang
   isDesktopShell?: () => boolean
@@ -129,6 +144,36 @@ interface ActiveDecorRows {
   readonly session: ReadonlySet<Element>
   readonly titleHosts: ReadonlySet<Element>
   readonly titleSlots: ReadonlySet<Element>
+  readonly collapsedSections: ReadonlySet<Element>
+}
+
+interface HeaderMotionState {
+  el: Element | undefined
+  anchorRow: Element | undefined
+  anim: Animation | undefined
+  syncedSourceAnim: Animation | undefined
+  syncedSourceCleanup: (() => void) | undefined
+  ignoredSourceAnim: Animation | undefined
+}
+
+function createHeaderMotion(): HeaderMotionState {
+  return {
+    el: undefined,
+    anchorRow: undefined,
+    anim: undefined,
+    syncedSourceAnim: undefined,
+    syncedSourceCleanup: undefined,
+    ignoredSourceAnim: undefined,
+  }
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg'
+
+function createSvgElement(tag: string): Element {
+  if (typeof document.createElementNS === 'function') {
+    return document.createElementNS(SVG_NS, tag) as unknown as Element
+  }
+  return document.createElement(tag)
 }
 
 function defaultIsDesktopViewport(): boolean {
@@ -228,7 +273,14 @@ function owningRow(node: Node): Element | null {
 }
 
 function hasDecorMarker(el: Element): boolean {
-  return el.hasAttribute(WS_DECOR_ATTR) || el.hasAttribute(SESS_DECOR_ATTR) || el.hasAttribute(HEADER_ATTR)
+  return (
+    el.hasAttribute(WS_DECOR_ATTR) ||
+    el.hasAttribute(SESS_DECOR_ATTR) ||
+    el.hasAttribute(HEADER_ATTR) ||
+    el.hasAttribute(LOCAL_HEADER_ATTR) ||
+    el.hasAttribute(HEADER_TOGGLE_ATTR) ||
+    el.hasAttribute(HEADER_META_ATTR)
+  )
 }
 
 function hasAnyResidueMarker(el: Element): boolean {
@@ -296,6 +348,14 @@ function isRemoteWorkspaceKey(key: string): boolean {
   return key.startsWith(WORKSPACE_KEY_PREFIX)
 }
 
+function isLocalWorkspaceKey(key: string): boolean {
+  return key.startsWith(ROW_KEY_PREFIX) && key !== ROW_KEY_PREFIX && !key.startsWith(WORKSPACE_KEY_PREFIX)
+}
+
+function isNonRemoteWorkspaceKey(key: string): boolean {
+  return key.startsWith(ROW_KEY_PREFIX) && !key.startsWith(WORKSPACE_KEY_PREFIX)
+}
+
 function isRemoteSessionKey(key: string): boolean {
   return key.startsWith(SESSION_KEY_PREFIX)
 }
@@ -304,6 +364,42 @@ function isRemoteRowElement(el: Element): boolean {
   if (el.getAttribute('role') !== 'treeitem') return false
   const key = el.getAttribute('data-row-key') ?? ''
   return isRemoteWorkspaceKey(key) || isRemoteSessionKey(key)
+}
+
+function isLocalWorkspaceRowElement(el: Element): boolean {
+  if (el.getAttribute('role') !== 'treeitem') return false
+  return isLocalWorkspaceKey(el.getAttribute('data-row-key') ?? '')
+}
+
+function elementContainsLocalWorkspaceRow(el: Element): boolean {
+  if (isLocalWorkspaceRowElement(el)) return true
+  for (const row of Array.from(el.querySelectorAll(ANY_WORKSPACE_ROW_SELECTOR))) {
+    if (isLocalWorkspaceKey(rowKeyOf(row))) return true
+  }
+  return false
+}
+
+function sectionContainsNonRemoteWorkspaceRow(section: Element): boolean {
+  if (section.getAttribute('role') === 'treeitem' && isNonRemoteWorkspaceKey(rowKeyOf(section))) {
+    return true
+  }
+  for (const row of Array.from(section.querySelectorAll(ANY_WORKSPACE_ROW_SELECTOR))) {
+    if (isNonRemoteWorkspaceKey(rowKeyOf(row))) return true
+  }
+  return false
+}
+
+function hasPrecedingNonSelfSibling(
+  parent: Element,
+  anchor: Element,
+  selfEls: readonly (Element | undefined)[],
+): boolean {
+  for (const child of Array.from(parent.children)) {
+    if (child === anchor) return false
+    if (selfEls.includes(child)) continue
+    return true
+  }
+  return false
 }
 
 function elementContainsRemoteRow(el: Element): boolean {
@@ -471,6 +567,14 @@ export function installRemoteWorkspaceSidebar(
   const readDesktopViewport = options.isDesktopViewport ?? defaultIsDesktopViewport
   const subscribeViewport = options.subscribeViewport ?? defaultSubscribeViewport
   const intervalMs = options.intervalMs ?? 60_000
+  const resolveStorage = (): StorageLike | undefined => {
+    if ('storage' in options) return options.storage
+    try {
+      return typeof globalThis !== 'undefined' ? globalThis.localStorage : undefined
+    } catch {
+      return undefined
+    }
+  }
   let injectedStatusStore = options.statusStore
   const statusStore = (): Pick<RemoteStatusStore, 'getSnapshot' | 'subscribe'> =>
     (injectedStatusStore ??= getRemoteStatusStore())
@@ -490,12 +594,9 @@ export function installRemoteWorkspaceSidebar(
     let observedMount: Element | undefined
     let treeEl: Element | undefined
     let styleTag: HTMLStyleElement | undefined
-    let headerEl: Element | undefined
-    let headerAnchorRow: Element | undefined
-    let headerAnim: Animation | undefined
-    let syncedHeaderSourceAnim: Animation | undefined
-    let syncedHeaderSourceCleanup: (() => void) | undefined
-    let ignoredHeaderSourceAnim: Animation | undefined
+    const headerMotion = createHeaderMotion()
+    const localHeaderMotion = createHeaderMotion()
+    let remoteCollapsed = readRemoteSectionCollapsed(resolveStorage())
     let statusUnsub: (() => void) | undefined
     let offViewport: (() => void) | undefined
     let timer: ReturnType<typeof setInterval> | undefined
@@ -507,6 +608,13 @@ export function installRemoteWorkspaceSidebar(
     const titleRestores = new Map<Text, TitleRestore>()
     const markedTitleHosts = new Set<Element>()
     const markedTitleSlots = new Set<Element>()
+
+    const isSelfHeader = (el: Element): boolean =>
+      el === headerMotion.el || el === localHeaderMotion.el
+
+    const isInsideSelfHeader = (el: Element): boolean =>
+      (headerMotion.el !== undefined && headerMotion.el.contains(el)) ||
+      (localHeaderMotion.el !== undefined && localHeaderMotion.el.contains(el))
 
     const reportSync = (stats: RemoteWorkspaceSidebarSyncStats): void => {
       options.onSync?.(stats)
@@ -577,13 +685,13 @@ export function installRemoteWorkspaceSidebar(
       }
     }
 
-    const cancelHeaderAnimation = (): void => {
-      syncedHeaderSourceCleanup?.()
-      syncedHeaderSourceCleanup = undefined
-      syncedHeaderSourceAnim = undefined
-      if (headerAnim === undefined) return
-      const animation = headerAnim
-      headerAnim = undefined
+    const cancelHeaderMotion = (state: HeaderMotionState): void => {
+      state.syncedSourceCleanup?.()
+      state.syncedSourceCleanup = undefined
+      state.syncedSourceAnim = undefined
+      if (state.anim === undefined) return
+      const animation = state.anim
+      state.anim = undefined
       animation.onfinish = null
       try {
         animation.cancel()
@@ -592,38 +700,43 @@ export function installRemoteWorkspaceSidebar(
       }
     }
 
-    const syncHeaderAnimation = (anchorRow: Element): void => {
-      if (
-        headerEl === undefined ||
-        !headerEl.isConnected ||
-        typeof headerEl.animate !== 'function'
-      ) {
-        cancelHeaderAnimation()
+    const resetHeaderMotion = (state: HeaderMotionState, removeEl: boolean): void => {
+      state.ignoredSourceAnim = undefined
+      cancelHeaderMotion(state)
+      state.anchorRow = undefined
+      if (removeEl) state.el?.remove()
+      state.el = undefined
+    }
+
+    const syncHeaderMotion = (state: HeaderMotionState, anchorRow: Element): void => {
+      const el = state.el
+      if (el === undefined || !el.isConnected || typeof el.animate !== 'function') {
+        cancelHeaderMotion(state)
         return
       }
       const glide = findRowGlideAnimation(anchorRow)
       if (glide === undefined) {
-        ignoredHeaderSourceAnim = undefined
-        cancelHeaderAnimation()
+        state.ignoredSourceAnim = undefined
+        cancelHeaderMotion(state)
         return
       }
-      if (glide.source === ignoredHeaderSourceAnim) {
-        cancelHeaderAnimation()
+      if (glide.source === state.ignoredSourceAnim) {
+        cancelHeaderMotion(state)
         return
       }
-      ignoredHeaderSourceAnim = undefined
-      if (glide.source === syncedHeaderSourceAnim) return
-      cancelHeaderAnimation()
+      state.ignoredSourceAnim = undefined
+      if (glide.source === state.syncedSourceAnim) return
+      cancelHeaderMotion(state)
       let animation: Animation
       try {
-        animation = headerEl.animate(glide.keyframes, glide.options)
+        animation = el.animate(glide.keyframes, glide.options)
       } catch {
         return
       }
       if (animation === null || animation === undefined) return
       const sourceAnim = glide.source
-      headerAnim = animation
-      syncedHeaderSourceAnim = sourceAnim
+      state.anim = animation
+      state.syncedSourceAnim = sourceAnim
       if (sourceAnim.startTime !== null && sourceAnim.startTime !== undefined) {
         try {
           animation.startTime = sourceAnim.startTime
@@ -638,15 +751,15 @@ export function installRemoteWorkspaceSidebar(
         }
       }
       animation.onfinish = () => {
-        if (headerAnim === animation) cancelHeaderAnimation()
+        if (state.anim === animation) cancelHeaderMotion(state)
       }
       if (typeof sourceAnim.addEventListener === 'function') {
         const onSourceDone = (): void => {
-          if (syncedHeaderSourceAnim === sourceAnim) cancelHeaderAnimation()
+          if (state.syncedSourceAnim === sourceAnim) cancelHeaderMotion(state)
         }
         sourceAnim.addEventListener('cancel', onSourceDone)
         sourceAnim.addEventListener('finish', onSourceDone)
-        syncedHeaderSourceCleanup = () => {
+        state.syncedSourceCleanup = () => {
           if (typeof sourceAnim.removeEventListener === 'function') {
             sourceAnim.removeEventListener('cancel', onSourceDone)
             sourceAnim.removeEventListener('finish', onSourceDone)
@@ -697,7 +810,9 @@ export function installRemoteWorkspaceSidebar(
       for (const el of Array.from(root.querySelectorAll(`[${WS_DECOR_ATTR}]`))) el.remove()
       for (const el of Array.from(root.querySelectorAll(`[${SESS_DECOR_ATTR}]`))) el.remove()
       for (const el of Array.from(root.querySelectorAll(`[${HEADER_ATTR}]`))) el.remove()
-      for (const attr of [WS_META_ATTR, SESS_TIME_ATTR, WS_HOST_ATTR, WS_STATUS_ATTR, HEADER_TITLE_ATTR, HEADER_COUNT_ATTR]) {
+      for (const el of Array.from(root.querySelectorAll(`[${LOCAL_HEADER_ATTR}]`))) el.remove()
+      for (const el of Array.from(root.querySelectorAll(`[${HEADER_TOGGLE_ATTR}]`))) el.remove()
+      for (const attr of [WS_META_ATTR, SESS_TIME_ATTR, WS_HOST_ATTR, WS_STATUS_ATTR, HEADER_TITLE_ATTR, HEADER_META_ATTR, HEADER_COUNT_ATTR]) {
         for (const el of Array.from(root.querySelectorAll(`[${attr}]`))) el.remove()
       }
       stripMarkerAttrs(root)
@@ -727,13 +842,30 @@ export function installRemoteWorkspaceSidebar(
       removeInactive(`[${WS_HOST_ATTR}]`, inActiveWorkspace)
       removeInactive(`[${WS_STATUS_ATTR}]`, inActiveWorkspace)
       for (const el of Array.from(tree.querySelectorAll(`[${HEADER_ATTR}]`))) {
-        if (el !== headerEl) el.remove()
+        if (el !== headerMotion.el) el.remove()
+      }
+      for (const el of Array.from(tree.querySelectorAll(`[${LOCAL_HEADER_ATTR}]`))) {
+        if (el !== localHeaderMotion.el) el.remove()
+      }
+      for (const el of Array.from(tree.querySelectorAll(`[${HEADER_TOGGLE_ATTR}]`))) {
+        if (headerMotion.el === undefined || !headerMotion.el.contains(el)) el.remove()
+      }
+      for (const el of Array.from(tree.querySelectorAll(`[${HEADER_META_ATTR}]`))) {
+        if (headerMotion.el === undefined || !headerMotion.el.contains(el)) el.remove()
       }
       for (const el of Array.from(tree.querySelectorAll(`[${HEADER_TITLE_ATTR}]`))) {
-        if (headerEl === undefined || !headerEl.contains(el)) el.remove()
+        const inRemote = headerMotion.el !== undefined && headerMotion.el.contains(el)
+        const inLocal = localHeaderMotion.el !== undefined && localHeaderMotion.el.contains(el)
+        if (!inRemote && !inLocal) el.remove()
       }
       for (const el of Array.from(tree.querySelectorAll(`[${HEADER_COUNT_ATTR}]`))) {
-        if (headerEl === undefined || !headerEl.contains(el)) el.remove()
+        if (headerMotion.el === undefined || !headerMotion.el.contains(el)) el.remove()
+      }
+      for (const el of Array.from(tree.querySelectorAll(`[${HEADER_FIRST_ATTR}]`))) {
+        if (el !== headerMotion.el && el !== localHeaderMotion.el) el.removeAttribute(HEADER_FIRST_ATTR)
+      }
+      for (const el of Array.from(tree.querySelectorAll(`[${WS_COLLAPSED_ATTR}]`))) {
+        if (!activeRows.collapsedSections.has(el)) el.removeAttribute(WS_COLLAPSED_ATTR)
       }
       for (const el of Array.from(tree.querySelectorAll(`[${WS_ROW_ATTR}]`))) {
         if (!activeRows.workspace.has(el)) stripMarkerAttrs(el)
@@ -769,15 +901,18 @@ export function installRemoteWorkspaceSidebar(
         }
       }
       if (tree !== undefined && tree.isConnected) {
-        sweepStale(tree, keepRows ?? { workspace: new Set(), session: new Set(), titleHosts: new Set(), titleSlots: new Set() })
+        sweepStale(tree, keepRows ?? {
+          workspace: new Set(),
+          session: new Set(),
+          titleHosts: new Set(),
+          titleSlots: new Set(),
+          collapsedSections: new Set(),
+        })
       }
       pruneTitleHosts(keepRows?.titleHosts)
       pruneTitleSlots(keepRows?.titleSlots)
-      ignoredHeaderSourceAnim = undefined
-      cancelHeaderAnimation()
-      headerAnchorRow = undefined
-      headerEl?.remove()
-      headerEl = undefined
+      resetHeaderMotion(headerMotion, true)
+      resetHeaderMotion(localHeaderMotion, true)
       restoreTitles(keepRows?.workspace)
     }
 
@@ -802,11 +937,9 @@ export function installRemoteWorkspaceSidebar(
       pruneTitleSlots()
       ensureStatusSubscription(false)
       ensureTimer(false)
-      ignoredHeaderSourceAnim = undefined
-      cancelHeaderAnimation()
-      headerAnchorRow = undefined
+      resetHeaderMotion(headerMotion, false)
+      resetHeaderMotion(localHeaderMotion, false)
       titleRestores.clear()
-      headerEl = undefined
       removeStyle()
       hasRemoteRows = false
       hasDecorations = false
@@ -875,24 +1008,90 @@ export function installRemoteWorkspaceSidebar(
       anchor: Element,
       copy: { readonly title: string; readonly count: string },
     ): void => {
-      if (headerEl === undefined) {
-        headerEl = document.createElement('div')
-        headerEl.setAttribute(HEADER_ATTR, '1')
-        headerEl.setAttribute('role', 'presentation')
+      if (headerMotion.el === undefined) {
+        const el = document.createElement('div')
+        el.setAttribute(HEADER_ATTR, '1')
+        el.setAttribute('role', 'presentation')
+
+        const toggle = document.createElement('button')
+        toggle.setAttribute('type', 'button')
+        toggle.setAttribute(HEADER_TOGGLE_ATTR, '1')
+        toggle.setAttribute('aria-expanded', remoteCollapsed ? 'false' : 'true')
+
         const title = document.createElement('span')
-        title.setAttribute('data-zr-ws-header-title', '1')
+        title.setAttribute(HEADER_TITLE_ATTR, '1')
+
+        const meta = document.createElement('span')
+        meta.setAttribute(HEADER_META_ATTR, '1')
+
         const count = document.createElement('span')
-        count.setAttribute('data-zr-ws-header-count', '1')
-        headerEl.appendChild(title)
-        headerEl.appendChild(count)
+        count.setAttribute(HEADER_COUNT_ATTR, '1')
+
+        const chevron = createSvgElement('svg')
+        chevron.setAttribute('width', '12')
+        chevron.setAttribute('height', '12')
+        chevron.setAttribute('viewBox', '0 0 12 12')
+        chevron.setAttribute('fill', 'none')
+        chevron.setAttribute('stroke', 'currentColor')
+        chevron.setAttribute('stroke-width', '1.5')
+        chevron.setAttribute('stroke-linecap', 'round')
+        chevron.setAttribute('stroke-linejoin', 'round')
+        chevron.setAttribute('aria-hidden', 'true')
+        const path = createSvgElement('path')
+        path.setAttribute('d', 'M3 4.5L6 7.5L9 4.5')
+        chevron.appendChild(path)
+
+        meta.appendChild(count)
+        meta.appendChild(chevron)
+        toggle.appendChild(title)
+        toggle.appendChild(meta)
+        toggle.addEventListener('click', () => {
+          if (disposed || !active) return
+          remoteCollapsed = !remoteCollapsed
+          writeRemoteSectionCollapsed(resolveStorage(), remoteCollapsed)
+          syncDom(true)
+        })
+        el.appendChild(toggle)
+        headerMotion.el = el
       }
-      const title = directChildWithAttr(headerEl, 'data-zr-ws-header-title', '1')
-      const count = directChildWithAttr(headerEl, 'data-zr-ws-header-count', '1')
+      const el = headerMotion.el
+      const toggle = el.querySelector(`[${HEADER_TOGGLE_ATTR}="1"]`)
+      const title = el.querySelector(`[${HEADER_TITLE_ATTR}="1"]`)
+      const count = el.querySelector(`[${HEADER_COUNT_ATTR}="1"]`)
+      if (toggle !== null) setAttributeIfChanged(toggle, 'aria-expanded', remoteCollapsed ? 'false' : 'true')
       if (title !== null && title.textContent !== copy.title) title.textContent = copy.title
       if (count !== null && count.textContent !== copy.count) count.textContent = copy.count
-      if (headerEl.parentElement !== parent || headerEl.nextElementSibling !== anchor) {
-        parent.insertBefore(headerEl, anchor)
+      if (el.parentElement !== parent || el.nextElementSibling !== anchor) {
+        parent.insertBefore(el, anchor)
       }
+    }
+
+    const ensureLocalHeader = (
+      parent: Element,
+      anchor: Element,
+      copy: { readonly title: string },
+    ): void => {
+      if (localHeaderMotion.el === undefined) {
+        const el = document.createElement('div')
+        el.setAttribute(LOCAL_HEADER_ATTR, '1')
+        el.setAttribute('role', 'presentation')
+        const title = document.createElement('span')
+        title.setAttribute(HEADER_TITLE_ATTR, '1')
+        el.appendChild(title)
+        localHeaderMotion.el = el
+      }
+      const el = localHeaderMotion.el
+      const title = el.querySelector(`[${HEADER_TITLE_ATTR}="1"]`)
+      if (title !== null && title.textContent !== copy.title) title.textContent = copy.title
+      if (el.parentElement !== parent || el.nextElementSibling !== anchor) {
+        parent.insertBefore(el, anchor)
+      }
+    }
+
+    const setHeaderFirst = (el: Element | undefined, isFirst: boolean): void => {
+      if (el === undefined) return
+      if (isFirst) setAttributeIfChanged(el, HEADER_FIRST_ATTR, '1')
+      else if (el.hasAttribute(HEADER_FIRST_ATTR)) el.removeAttribute(HEADER_FIRST_ATTR)
     }
 
     const ensureSessionTime = (row: Element, text: string | undefined): void => {
@@ -972,7 +1171,7 @@ export function installRemoteWorkspaceSidebar(
         for (const node of Array.from(record.removedNodes)) {
           if (node.nodeType === 1) {
             const el = node as Element
-            if (el === headerEl) continue
+            if (isSelfHeader(el)) continue
             cleanRemovedSubtree(el)
           } else if (node.nodeType === 3) {
             const text = node as Text
@@ -1185,7 +1384,7 @@ export function installRemoteWorkspaceSidebar(
     }
 
     const isSelfAddedDecor = (el: Element): boolean => {
-      if (el === headerEl) return true
+      if (isSelfHeader(el) || isInsideSelfHeader(el)) return true
       if (!hasAnyResidueMarker(el)) return false
       const row = owningRow(el)
       if (row === null) return false
@@ -1201,11 +1400,12 @@ export function installRemoteWorkspaceSidebar(
       }
       if (node.nodeType !== 1) return false
       const el = node as Element
-      if (el === headerEl) return false
+      if (isSelfHeader(el)) return false
       if (isSelfAddedDecor(el)) return false
       if (isRemoteRowElement(el)) return true
       if (elementContainsTree(el)) return true
       if (elementContainsRemoteRow(el)) return true
+      if (hasRemoteRows && elementContainsLocalWorkspaceRow(el)) return true
       if (elementHasResidue(el)) return true
       const row = owningRow(el)
       return row !== null && isRemoteWorkspaceKey(rowKeyOf(row))
@@ -1214,9 +1414,10 @@ export function installRemoteWorkspaceSidebar(
     const removedNodeNeedsSync = (node: Node): boolean => {
       if (node.nodeType !== 1) return false
       const el = node as Element
-      if (el === headerEl) return false
+      if (isSelfHeader(el)) return false
       if (elementContainsTree(el)) return true
       if (elementContainsRemoteRow(el)) return true
+      if (hasRemoteRows && elementContainsLocalWorkspaceRow(el)) return true
       return false
     }
 
@@ -1232,7 +1433,7 @@ export function installRemoteWorkspaceSidebar(
       }
       if (node.nodeType !== 1) return
       const el = node as Element
-      if (el === headerEl && el.isConnected) return
+      if (isSelfHeader(el) && el.isConnected) return
       if (el.isConnected) {
         const row = owningRow(el)
         if (row !== null && (isRemoteWorkspaceKey(rowKeyOf(row)) || isRemoteSessionKey(rowKeyOf(row)))) {
@@ -1282,6 +1483,12 @@ export function installRemoteWorkspaceSidebar(
               return true
             }
             if (
+              hasRemoteRows &&
+              (isLocalWorkspaceKey(oldKey) || isLocalWorkspaceKey(newKey))
+            ) {
+              return true
+            }
+            if (
               target.hasAttribute(WS_ROW_ATTR) ||
               target.hasAttribute(WS_STATE_ATTR) ||
               target.hasAttribute(WS_TITLE_ATTR)
@@ -1311,7 +1518,7 @@ export function installRemoteWorkspaceSidebar(
             if (addedNodeNeedsSync(node)) return true
             if (node.nodeType === 1) {
               const el = node as Element
-              if (el !== headerEl && !isInsideDecor(el) && !hasDecorMarker(el)) sawNonDecorNode = true
+              if (!isSelfHeader(el) && !isInsideDecor(el) && !hasDecorMarker(el)) sawNonDecorNode = true
             } else if (node.nodeType === 3 && !isInsideDecor(node)) {
               sawNonDecorNode = true
             }
@@ -1320,7 +1527,7 @@ export function installRemoteWorkspaceSidebar(
             if (removedNodeNeedsSync(node)) return true
             if (node.nodeType === 1) {
               const el = node as Element
-              if (el !== headerEl && !isInsideDecor(el) && !hasDecorMarker(el)) sawNonDecorNode = true
+              if (!isSelfHeader(el) && !isInsideDecor(el) && !hasDecorMarker(el)) sawNonDecorNode = true
             } else if (node.nodeType === 3 && !isInsideDecor(node)) {
               sawNonDecorNode = true
             }
@@ -1341,7 +1548,7 @@ export function installRemoteWorkspaceSidebar(
         for (const node of Array.from(record.addedNodes)) {
           if (node.nodeType === 1) {
             const el = node as Element
-            if (el !== headerEl && !isInsideDecor(el) && !hasDecorMarker(el)) return true
+            if (!isSelfHeader(el) && !isInsideDecor(el) && !hasDecorMarker(el)) return true
           } else if (node.nodeType === 3 && !isInsideDecor(node)) {
             return true
           }
@@ -1349,7 +1556,7 @@ export function installRemoteWorkspaceSidebar(
         for (const node of Array.from(record.removedNodes)) {
           if (node.nodeType === 1) {
             const el = node as Element
-            if (el !== headerEl && !isInsideDecor(el) && !hasDecorMarker(el)) return true
+            if (!isSelfHeader(el) && !isInsideDecor(el) && !hasDecorMarker(el)) return true
           } else if (node.nodeType === 3 && !isInsideDecor(node)) {
             return true
           }
@@ -1398,15 +1605,18 @@ export function installRemoteWorkspaceSidebar(
         return
       }
       if (!recordsAreRelevant(records)) {
-        if (
-          recordsHaveNonDecorChildListChange(records) &&
-          headerEl !== undefined &&
-          headerEl.isConnected &&
-          headerAnchorRow !== undefined &&
-          headerAnchorRow.isConnected &&
-          headerEl.nextElementSibling === (groupSectionOf(headerAnchorRow) ?? headerAnchorRow)
-        ) {
-          syncHeaderAnimation(headerAnchorRow)
+        if (recordsHaveNonDecorChildListChange(records)) {
+          for (const motion of [headerMotion, localHeaderMotion]) {
+            if (
+              motion.el !== undefined &&
+              motion.el.isConnected &&
+              motion.anchorRow !== undefined &&
+              motion.anchorRow.isConnected &&
+              motion.el.nextElementSibling === (groupSectionOf(motion.anchorRow) ?? motion.anchorRow)
+            ) {
+              syncHeaderMotion(motion, motion.anchorRow)
+            }
+          }
         }
         return
       }
@@ -1602,28 +1812,78 @@ export function installRemoteWorkspaceSidebar(
             }
           }
 
+          const collapsedSections = new Set<Element>()
           if (firstVisibleRow !== undefined) {
             const anchor = groupSectionOf(firstVisibleRow) ?? firstVisibleRow
             const parent = anchor.parentElement
-            const prevAnchorRow = headerAnchorRow
-            const prevHeaderNext = headerEl?.nextElementSibling
+            const prevAnchorRow = headerMotion.anchorRow
+            const prevHeaderNext = headerMotion.el?.nextElementSibling
             if (parent !== null) {
               const summary = summarizeRemoteWorkspaceStates(visibleStates)
               ensureHeader(parent, anchor, formatRemoteWorkspaceHeader(summary, lang))
             }
             if (parent !== null && firstVisibleRow === prevAnchorRow && prevHeaderNext === anchor) {
-              syncHeaderAnimation(firstVisibleRow)
+              syncHeaderMotion(headerMotion, firstVisibleRow)
             } else {
-              ignoredHeaderSourceAnim = findRowGlideAnimation(firstVisibleRow)?.source
-              cancelHeaderAnimation()
+              headerMotion.ignoredSourceAnim = findRowGlideAnimation(firstVisibleRow)?.source
+              cancelHeaderMotion(headerMotion)
             }
-            headerAnchorRow = firstVisibleRow
+            headerMotion.anchorRow = firstVisibleRow
+
+            if (remoteCollapsed) {
+              for (const row of workspaceRows) {
+                const section = groupSectionOf(row) ?? row
+                if (sectionContainsNonRemoteWorkspaceRow(section)) continue
+                collapsedSections.add(section)
+                setAttributeIfChanged(section, WS_COLLAPSED_ATTR, '1')
+              }
+            }
           } else {
-            ignoredHeaderSourceAnim = undefined
-            cancelHeaderAnimation()
-            headerAnchorRow = undefined
-            headerEl?.remove()
-            headerEl = undefined
+            resetHeaderMotion(headerMotion, true)
+          }
+
+          let firstLocalRow: Element | undefined
+          if (firstVisibleRow !== undefined) {
+            for (const row of Array.from(tree.querySelectorAll(ANY_WORKSPACE_ROW_SELECTOR))) {
+              if (isLocalWorkspaceKey(rowKeyOf(row))) {
+                firstLocalRow = row
+                break
+              }
+            }
+          }
+          if (firstVisibleRow !== undefined && firstLocalRow !== undefined) {
+            const localAnchor = groupSectionOf(firstLocalRow) ?? firstLocalRow
+            const localParent = localAnchor.parentElement
+            const prevLocalAnchorRow = localHeaderMotion.anchorRow
+            const prevLocalHeaderNext = localHeaderMotion.el?.nextElementSibling
+            if (localParent !== null) {
+              ensureLocalHeader(localParent, localAnchor, formatLocalWorkspaceHeader(lang))
+            }
+            if (localParent !== null && firstLocalRow === prevLocalAnchorRow && prevLocalHeaderNext === localAnchor) {
+              syncHeaderMotion(localHeaderMotion, firstLocalRow)
+            } else {
+              localHeaderMotion.ignoredSourceAnim = findRowGlideAnimation(firstLocalRow)?.source
+              cancelHeaderMotion(localHeaderMotion)
+            }
+            localHeaderMotion.anchorRow = firstLocalRow
+          } else {
+            resetHeaderMotion(localHeaderMotion, true)
+          }
+
+          const selfHeaders: readonly (Element | undefined)[] = [headerMotion.el, localHeaderMotion.el]
+          if (firstVisibleRow !== undefined && headerMotion.el !== undefined) {
+            const anchor = groupSectionOf(firstVisibleRow) ?? firstVisibleRow
+            setHeaderFirst(
+              headerMotion.el,
+              anchor.parentElement !== null && !hasPrecedingNonSelfSibling(anchor.parentElement, anchor, selfHeaders),
+            )
+          }
+          if (firstLocalRow !== undefined && localHeaderMotion.el !== undefined) {
+            const localAnchor = groupSectionOf(firstLocalRow) ?? firstLocalRow
+            setHeaderFirst(
+              localHeaderMotion.el,
+              localAnchor.parentElement !== null && !hasPrecedingNonSelfSibling(localAnchor.parentElement, localAnchor, selfHeaders),
+            )
           }
 
           const activeSessionRows = new Set<Element>(sessionRows)
@@ -1640,6 +1900,7 @@ export function installRemoteWorkspaceSidebar(
             session: activeSessionRows,
             titleHosts,
             titleSlots,
+            collapsedSections,
           })
           pruneTitleHosts(titleHosts)
           pruneTitleSlots(titleSlots)
@@ -1698,9 +1959,8 @@ export function installRemoteWorkspaceSidebar(
         observedMount = undefined
         const tree = treeEl
         treeEl = undefined
-        ignoredHeaderSourceAnim = undefined
-        cancelHeaderAnimation()
-        headerAnchorRow = undefined
+        resetHeaderMotion(headerMotion, false)
+        resetHeaderMotion(localHeaderMotion, false)
         cleanupDecorations(tree)
         removeStyle()
         hasRemoteRows = false
@@ -1770,9 +2030,8 @@ export function installRemoteWorkspaceSidebar(
       observedMount = undefined
       const tree = treeEl
       treeEl = undefined
-      ignoredHeaderSourceAnim = undefined
-      cancelHeaderAnimation()
-      headerAnchorRow = undefined
+      resetHeaderMotion(headerMotion, false)
+      resetHeaderMotion(localHeaderMotion, false)
       cleanupDecorations(tree)
       removeStyle()
       hasRemoteRows = false

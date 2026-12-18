@@ -73,7 +73,7 @@ export interface WorkspaceMerger {
  * The workspace/follow merger. Remote state is a Map keyed by the ORIGINAL
  * workspace id whose INSERTION ORDER tracks the remote order (baseline sets
  * it, upsert appends new keys, order frames reorder it) — that sequence is
- * what gets appended to every local baseline/order that passes through.
+ * what gets prepended to every local baseline/order that passes through.
  */
 export declare function createWorkspaceMerger(options: WorkspaceMergerOptions): WorkspaceMerger;
 export interface ControlMergerOptions {

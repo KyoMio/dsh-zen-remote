@@ -484,7 +484,7 @@ test('T34: the relay going offline annotates the shown group titles （离线）
   // local frames keep merging under the annotation while offline
   localGate.push({ type: 'order', workspaceIds: ['ws-local'] })
   assert.deepEqual(await readSome(iterator, 1), [
-    { type: 'order', workspaceIds: ['ws-local', toVirtual(H_SERVER_ID, 'w-1'), toVirtual(H_SERVER_ID, 'w-2')] },
+    { type: 'order', workspaceIds: [toVirtual(H_SERVER_ID, 'w-1'), toVirtual(H_SERVER_ID, 'w-2'), 'ws-local'] },
   ])
 
   // back online: the annotation clears with its own plain-title upserts
@@ -902,7 +902,7 @@ test('T34-fix: an offline flap with the stream STILL ALIVE restores the titles o
   // and the stream keeps flowing merged under the plain titles
   localGate.push({ type: 'order', workspaceIds: ['ws-local'] })
   assert.deepEqual(await readSome(iterator, 1), [
-    { type: 'order', workspaceIds: ['ws-local', toVirtual(H_SERVER_ID, 'w-1'), toVirtual(H_SERVER_ID, 'w-2')] },
+    { type: 'order', workspaceIds: [toVirtual(H_SERVER_ID, 'w-1'), toVirtual(H_SERVER_ID, 'w-2'), 'ws-local'] },
   ])
   controller.abort()
   localGate.finish()

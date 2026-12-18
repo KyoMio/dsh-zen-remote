@@ -30,6 +30,18 @@ export interface RemoteWorkspaceHeaderCopy {
   readonly count: string
 }
 
+export interface LocalWorkspaceHeaderCopy {
+  readonly title: string
+}
+
+export interface StorageLike {
+  getItem(key: string): string | null
+  setItem(key: string, value: string): void
+  removeItem?(key: string): void
+}
+
+export const REMOTE_WS_SECTION_COLLAPSED_KEY = 'zr.remoteWorkspaceSectionCollapsed.v1'
+
 export interface RemoteWorkspaceDisplay {
   readonly serverId: string | undefined
   readonly hostName: string
@@ -173,6 +185,36 @@ export function formatRemoteWorkspaceHeader(summary: RemoteWorkspaceHeaderSummar
   return {
     title: '远程工作区',
     count: `${summary.online} / ${summary.total} 在线`,
+  }
+}
+
+export function formatLocalWorkspaceHeader(lang: SidebarLang): LocalWorkspaceHeaderCopy {
+  return {
+    title: lang === 'en' ? 'Local workspaces' : '本地工作区',
+  }
+}
+
+export function readRemoteSectionCollapsed(storage: StorageLike | undefined): boolean {
+  if (storage === undefined) return false
+  try {
+    return storage.getItem(REMOTE_WS_SECTION_COLLAPSED_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+export function writeRemoteSectionCollapsed(storage: StorageLike | undefined, collapsed: boolean): void {
+  if (storage === undefined) return
+  try {
+    if (collapsed) {
+      storage.setItem(REMOTE_WS_SECTION_COLLAPSED_KEY, '1')
+    } else if (typeof storage.removeItem === 'function') {
+      storage.removeItem(REMOTE_WS_SECTION_COLLAPSED_KEY)
+    } else {
+      storage.setItem(REMOTE_WS_SECTION_COLLAPSED_KEY, '0')
+    }
+  } catch {
+    // Ignore storage quota or access errors.
   }
 }
 

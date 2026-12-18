@@ -21,6 +21,15 @@ export interface RemoteWorkspaceHeaderCopy {
     readonly title: string;
     readonly count: string;
 }
+export interface LocalWorkspaceHeaderCopy {
+    readonly title: string;
+}
+export interface StorageLike {
+    getItem(key: string): string | null;
+    setItem(key: string, value: string): void;
+    removeItem?(key: string): void;
+}
+export declare const REMOTE_WS_SECTION_COLLAPSED_KEY = "zr.remoteWorkspaceSectionCollapsed.v1";
 export interface RemoteWorkspaceDisplay {
     readonly serverId: string | undefined;
     readonly hostName: string;
@@ -57,6 +66,9 @@ export declare function resolveWorkspaceServerStatus(view: RemoteStatusView | un
 export declare function isRemoteWorkspaceOnline(state: RemoteWorkspaceState): boolean;
 export declare function summarizeRemoteWorkspaceStates(states: readonly RemoteWorkspaceState[]): RemoteWorkspaceHeaderSummary;
 export declare function formatRemoteWorkspaceHeader(summary: RemoteWorkspaceHeaderSummary, lang: SidebarLang): RemoteWorkspaceHeaderCopy;
+export declare function formatLocalWorkspaceHeader(lang: SidebarLang): LocalWorkspaceHeaderCopy;
+export declare function readRemoteSectionCollapsed(storage: StorageLike | undefined): boolean;
+export declare function writeRemoteSectionCollapsed(storage: StorageLike | undefined, collapsed: boolean): void;
 export declare function describeRemoteWorkspaceState(state: RemoteWorkspaceState, lang: SidebarLang): RemoteWorkspaceStateDescription;
 export declare function resolveRemoteWorkspaceDisplay(params: {
     readonly workspaceId: string;

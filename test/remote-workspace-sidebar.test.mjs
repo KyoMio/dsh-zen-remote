@@ -2,21 +2,29 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
 import {
+  REMOTE_WS_SECTION_COLLAPSED_KEY,
   describeRemoteWorkspaceState,
+  formatLocalWorkspaceHeader,
   formatRelativeTime,
   formatRemoteWorkspaceHeader,
   normalizeSidebarLang,
   parseRemoteWorkspaceTitle,
+  readRemoteSectionCollapsed,
   resolveRemoteWorkspaceDisplay,
   resolveRemoteWorkspaceState,
   resolveWorkspaceServerStatus,
   summarizeRemoteWorkspaceStates,
+  writeRemoteSectionCollapsed,
 } from '../src/client-data/remote-workspace-sidebar.ts'
 import {
   HEADER_ATTR,
+  HEADER_FIRST_ATTR,
+  HEADER_TOGGLE_ATTR,
   HIDDEN_WORKSPACE_ATTR,
+  LOCAL_HEADER_ATTR,
   SESS_DECOR_ATTR,
   SESS_TIME_ATTR,
+  WS_COLLAPSED_ATTR,
   WS_DECOR_ATTR,
   WS_META_ATTR,
   WS_ROW_ATTR,
@@ -312,6 +320,16 @@ test('REMOTE_WORKSPACE_SIDEBAR_CSS covers host pill, right-side pulse status dot
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-decor="status"\]/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-decor="dot"\]/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /data-zr-remote-ws-header/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /data-zr-local-ws-header/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /data-zr-ws-header-toggle/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[role="tree"\]\s+\[data-zr-ws-collapsed="1"\]\s*\{[^}]*display:\s*none !important/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-remote-ws-header="1"\]\[data-zr-ws-header-first="1"\][\s\S]*?border-top:\s*none/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-local-ws-header="1"\]\[data-zr-ws-header-first="1"\][\s\S]*?border-top:\s*none/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-header-toggle="1"\]\[aria-expanded="false"\] svg\s*\{[^}]*rotate\(-90deg\)/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /prefers-reduced-motion:\s*reduce[\s\S]*?\[data-zr-ws-header-meta="1"\] svg[\s\S]*?transition:\s*none/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /html\[data-ds-theme-source="dark"\] \[data-zr-local-ws-header="1"\]/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /html\[data-ds-theme-source="system"\] \[data-zr-local-ws-header="1"\]/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /html\[data-ds-theme-source="dark"\] \[data-zr-ws-header-toggle="1"\]:focus-visible/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-sess-decor="time"\][\s\S]*?margin-left:\s*auto/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /html\[data-ds-theme-source="dark"\]/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /prefers-color-scheme:\s*dark/)
@@ -479,6 +497,20 @@ class FakeElement {
     this.childNodes = []
     this.parentNode = null
     this.animations = []
+    this.listeners = new Map()
+  }
+  addEventListener(type, listener) {
+    const set = this.listeners.get(type) ?? new Set()
+    set.add(listener)
+    this.listeners.set(type, set)
+  }
+  removeEventListener(type, listener) {
+    this.listeners.get(type)?.delete(listener)
+  }
+  click() {
+    for (const listener of [...(this.listeners.get('click') ?? [])]) {
+      listener({ type: 'click', target: this, currentTarget: this })
+    }
   }
   get isConnected() {
     let node = this
@@ -645,6 +677,9 @@ class FakeDocument {
     this.documentElement.appendChild(this.body)
   }
   createElement(tag) {
+    return new FakeElement(tag, this)
+  }
+  createElementNS(_ns, tag) {
     return new FakeElement(tag, this)
   }
   createTextNode(value) {
@@ -3784,4 +3819,325 @@ test('fallback meta placement still stays before trailing native action buttons 
   const meta = row.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'meta')
   assert.notEqual(meta, undefined)
   assert.deepEqual(row.children, [collapseBtn, labelWrap, meta, actions])
+})
+
+// ---------------------------------------------------------------------------
+// Collapse toggle, persistence, local divider & first-header rules
+// ---------------------------------------------------------------------------
+
+function makeFakeStorage(initial = {}) {
+  const map = new Map(Object.entries(initial))
+  return {
+    map,
+    getItem: (key) => (map.has(key) ? map.get(key) : null),
+    setItem: (key, value) => { map.set(key, String(value)) },
+    removeItem: (key) => { map.delete(key) },
+  }
+}
+
+test('formatLocalWorkspaceHeader and collapsed-section storage helpers handle normal and hostile storage', () => {
+  assert.deepEqual(formatLocalWorkspaceHeader('zh'), { title: '本地工作区' })
+  assert.deepEqual(formatLocalWorkspaceHeader('en'), { title: 'Local workspaces' })
+  assert.equal('count' in formatLocalWorkspaceHeader('zh'), false)
+
+  const store = makeFakeStorage()
+  assert.equal(readRemoteSectionCollapsed(undefined), false)
+  assert.equal(readRemoteSectionCollapsed(store), false)
+  writeRemoteSectionCollapsed(store, true)
+  assert.equal(store.map.get(REMOTE_WS_SECTION_COLLAPSED_KEY), '1')
+  assert.equal(readRemoteSectionCollapsed(store), true)
+  writeRemoteSectionCollapsed(store, false)
+  assert.equal(store.map.has(REMOTE_WS_SECTION_COLLAPSED_KEY), false)
+  assert.equal(readRemoteSectionCollapsed(store), false)
+
+  // Corrupt values default to expanded.
+  store.map.set(REMOTE_WS_SECTION_COLLAPSED_KEY, 'yes')
+  assert.equal(readRemoteSectionCollapsed(store), false)
+
+  // Storage without removeItem falls back to '0'.
+  const minimal = new Map([[REMOTE_WS_SECTION_COLLAPSED_KEY, '1']])
+  const noRemoveStorage = {
+    getItem: (key) => minimal.get(key) ?? null,
+    setItem: (key, value) => { minimal.set(key, value) },
+  }
+  writeRemoteSectionCollapsed(noRemoveStorage, false)
+  assert.equal(minimal.get(REMOTE_WS_SECTION_COLLAPSED_KEY), '0')
+  assert.equal(readRemoteSectionCollapsed(noRemoveStorage), false)
+
+  // Throwing storage never propagates.
+  const hostile = {
+    getItem() { throw new Error('blocked') },
+    setItem() { throw new Error('quota') },
+    removeItem() { throw new Error('blocked') },
+  }
+  assert.equal(readRemoteSectionCollapsed(hostile), false)
+  assert.doesNotThrow(() => writeRemoteSectionCollapsed(hostile, true))
+  assert.doesNotThrow(() => writeRemoteSectionCollapsed(hostile, false))
+})
+
+function makeRemoteFirstSidebarFixture(doc) {
+  const tree = doc.createElement('div')
+  tree.setAttribute('role', 'tree')
+  doc.body.appendChild(tree)
+
+  const remoteSection1 = doc.createElement('div')
+  tree.appendChild(remoteSection1)
+  const offlineRow = appendTextRow(remoteSection1, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:zr~a1b2c3d4~ws-1',
+  }, 'MacStudio · 项目A（离线）')
+
+  const remoteSection2 = doc.createElement('div')
+  tree.appendChild(remoteSection2)
+  const onlineRow = appendTextRow(remoteSection2, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:zr~b2c3d4e5~ws-2',
+  }, 'Studio2 · Project B')
+
+  const hiddenSection = doc.createElement('div')
+  tree.appendChild(hiddenSection)
+  const hiddenRow = appendTextRow(hiddenSection, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:zr~b2c3d4e5~ws-hidden',
+    [HIDDEN_WORKSPACE_ATTR]: '1',
+  }, 'Studio2 · Hidden')
+
+  const localSection = doc.createElement('div')
+  tree.appendChild(localSection)
+  const localRow = appendTextRow(localSection, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:local-1',
+  }, 'Local · Workspace')
+
+  const ungroupedSection = doc.createElement('div')
+  tree.appendChild(ungroupedSection)
+  const ungroupedRow = appendTextRow(ungroupedSection, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:',
+  }, '未分组')
+
+  return {
+    tree,
+    remoteSection1,
+    offlineRow,
+    remoteSection2,
+    onlineRow,
+    hiddenSection,
+    hiddenRow,
+    localSection,
+    localRow,
+    ungroupedSection,
+    ungroupedRow,
+  }
+}
+
+test('desktop remote header collapses/expands remote sections, persists state, stays orthogonal to hidden rows and never collapses local/ungrouped', async (t) => {
+  const env = setupEnvironment(t)
+  const fixture = makeRemoteFirstSidebarFixture(env.doc)
+  const storage = makeFakeStorage()
+  const wsList = makeList(() => ({ items: [] }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView())
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    storage,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    ...desktopOptions(),
+  })
+  await flush()
+
+  const header = env.doc.querySelectorAll(`[${HEADER_ATTR}]`)[0]
+  const toggle = header.querySelector(`[${HEADER_TOGGLE_ATTR}="1"]`)
+  const localHeader = env.doc.querySelectorAll(`[${LOCAL_HEADER_ATTR}]`)[0]
+  assert.notEqual(header, undefined)
+  assert.notEqual(toggle, null)
+  assert.equal(toggle.tagName, 'BUTTON')
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(header.getAttribute(HEADER_FIRST_ATTR), '1')
+  assert.equal(header.nextElementSibling, fixture.remoteSection1)
+  assert.match(header.textContent, /远程工作区/)
+  assert.match(header.textContent, /1 \/ 2 在线/)
+  const svg = toggle.querySelector('[aria-hidden="true"]')
+  assert.notEqual(svg, null)
+  assert.equal(svg.tagName, 'SVG')
+
+  // Local header sits above the first real local row, non-interactive and count-free.
+  assert.notEqual(localHeader, undefined)
+  assert.equal(localHeader.getAttribute('role'), 'presentation')
+  assert.equal(localHeader.getAttribute(HEADER_FIRST_ATTR), null)
+  assert.equal(localHeader.nextElementSibling, fixture.localSection)
+  assert.equal(localHeader.textContent, '本地工作区')
+  assert.equal(localHeader.querySelectorAll('[data-zr-ws-header-count]').length, 0)
+  assert.equal(localHeader.querySelectorAll(`[${HEADER_TOGGLE_ATTR}]`).length, 0)
+
+  // Collapse via toggle button.
+  toggle.click()
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false')
+  assert.equal(storage.map.get(REMOTE_WS_SECTION_COLLAPSED_KEY), '1')
+  assert.equal(fixture.remoteSection1.getAttribute(WS_COLLAPSED_ATTR), '1')
+  assert.equal(fixture.remoteSection2.getAttribute(WS_COLLAPSED_ATTR), '1')
+  assert.equal(fixture.hiddenSection.getAttribute(WS_COLLAPSED_ATTR), '1')
+  assert.equal(fixture.localSection.getAttribute(WS_COLLAPSED_ATTR), null)
+  assert.equal(fixture.ungroupedSection.getAttribute(WS_COLLAPSED_ATTR), null)
+  assert.equal(fixture.hiddenRow.getAttribute(HIDDEN_WORKSPACE_ATTR), '1', 'collapse never clears hidden marker')
+  // Header stays mounted with count so user can expand back.
+  assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 1)
+  assert.match(header.textContent, /1 \/ 2 在线/)
+  assert.equal(env.doc.querySelectorAll(`[${LOCAL_HEADER_ATTR}]`).length, 1)
+
+  // Re-mount reads persisted collapsed state.
+  for (const stop of cleanups) stop()
+  cleanups.length = 0
+  assert.equal(fixture.remoteSection1.getAttribute(WS_COLLAPSED_ATTR), null, 'teardown clears collapse marker')
+  assert.equal(env.doc.querySelectorAll(`[${LOCAL_HEADER_ATTR}]`).length, 0, 'teardown removes local header')
+  assert.equal(env.doc.querySelectorAll(`[${HEADER_FIRST_ATTR}]`).length, 0, 'teardown clears first-header marker')
+  assert.equal(fixture.hiddenRow.getAttribute(HIDDEN_WORKSPACE_ATTR), '1', 'teardown keeps hidden marker untouched')
+
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    storage,
+    now: () => 1_700_000_000_000,
+    lang: () => 'en',
+    ...desktopOptions(),
+  })
+  await flush()
+
+  const remountedHeader = env.doc.querySelectorAll(`[${HEADER_ATTR}]`)[0]
+  const remountedToggle = remountedHeader.querySelector(`[${HEADER_TOGGLE_ATTR}="1"]`)
+  const remountedLocal = env.doc.querySelectorAll(`[${LOCAL_HEADER_ATTR}]`)[0]
+  assert.equal(remountedToggle.getAttribute('aria-expanded'), 'false')
+  assert.match(remountedHeader.textContent, /Remote workspaces/)
+  assert.match(remountedHeader.textContent, /1 \/ 2 online/)
+  assert.equal(remountedLocal.textContent, 'Local workspaces')
+  assert.equal(fixture.remoteSection1.getAttribute(WS_COLLAPSED_ATTR), '1')
+  assert.equal(fixture.localSection.getAttribute(WS_COLLAPSED_ATTR), null)
+
+  // Expand back: collapsed attrs clear while hidden row keeps data-zr-hidden-ws="1".
+  remountedToggle.click()
+  assert.equal(remountedToggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(storage.map.has(REMOTE_WS_SECTION_COLLAPSED_KEY), false)
+  assert.equal(fixture.remoteSection1.getAttribute(WS_COLLAPSED_ATTR), null)
+  assert.equal(fixture.remoteSection2.getAttribute(WS_COLLAPSED_ATTR), null)
+  assert.equal(fixture.hiddenSection.getAttribute(WS_COLLAPSED_ATTR), null)
+  assert.equal(fixture.hiddenRow.getAttribute(HIDDEN_WORKSPACE_ATTR), '1')
+})
+
+test('desktop local header ignores ungrouped workspace: bucket, tracks dynamic local row add/remove, and clears on row reuse', async (t) => {
+  const env = setupEnvironment(t)
+  const tree = env.doc.createElement('div')
+  tree.setAttribute('role', 'tree')
+  env.doc.body.appendChild(tree)
+
+  const remoteSection = env.doc.createElement('div')
+  tree.appendChild(remoteSection)
+  const remoteRow = appendTextRow(remoteSection, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:zr~a1b2c3d4~ws-1',
+  }, 'MacStudio · 项目A')
+
+  const ungroupedSection = env.doc.createElement('div')
+  tree.appendChild(ungroupedSection)
+  appendTextRow(ungroupedSection, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:',
+  }, '未分组')
+
+  const storage = makeFakeStorage({ [REMOTE_WS_SECTION_COLLAPSED_KEY]: '1' })
+  const wsList = makeList(() => ({ items: [] }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView())
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    storage,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    ...desktopOptions(),
+  })
+  await flush()
+
+  // Only ungrouped `workspace:` exists besides remote: no local header.
+  assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 1)
+  assert.equal(env.doc.querySelectorAll(`[${LOCAL_HEADER_ATTR}]`).length, 0)
+  assert.equal(remoteSection.getAttribute(WS_COLLAPSED_ATTR), '1')
+  assert.equal(ungroupedSection.getAttribute(WS_COLLAPSED_ATTR), null)
+
+  // Dynamically adding a real local workspace mounts the local divider.
+  const localSection = env.doc.createElement('div')
+  tree.appendChild(localSection)
+  appendTextRow(localSection, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:local-1',
+  }, 'Local · Workspace')
+  await flush()
+  const localHeader = env.doc.querySelectorAll(`[${LOCAL_HEADER_ATTR}]`)[0]
+  assert.notEqual(localHeader, undefined)
+  assert.equal(localHeader.nextElementSibling, localSection)
+  assert.equal(localHeader.getAttribute(HEADER_FIRST_ATTR), null)
+
+  // Removing the real local workspace removes the local divider again.
+  localSection.remove()
+  await flush()
+  assert.equal(env.doc.querySelectorAll(`[${LOCAL_HEADER_ATTR}]`).length, 0)
+
+  // Reusing the remote row as a local row clears all new markers and removes headers.
+  remoteRow.setAttribute('data-row-key', 'workspace:local-reused')
+  await flush()
+  assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 0)
+  assert.equal(env.doc.querySelectorAll(`[${LOCAL_HEADER_ATTR}]`).length, 0)
+  assert.equal(env.doc.querySelectorAll(`[${HEADER_TOGGLE_ATTR}]`).length, 0)
+  assert.equal(env.doc.querySelectorAll(`[${HEADER_FIRST_ATTR}]`).length, 0)
+  assert.equal(env.doc.querySelectorAll(`[${WS_COLLAPSED_ATTR}]`).length, 0)
+})
+
+test('desktop local header drops when all remote rows are hidden and moves HEADER_FIRST_ATTR when local sits first', async (t) => {
+  const env = setupEnvironment(t)
+  const fixture = makeSidebarFixture(env.doc)
+  const wsList = makeList(() => ({ items: [] }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView())
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    storage: makeFakeStorage({ [REMOTE_WS_SECTION_COLLAPSED_KEY]: '1' }),
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    ...desktopOptions(),
+  })
+  await flush()
+
+  // In the legacy fixture localSection sits first: local header gets FIRST, remote keeps border.
+  const localHeader = env.doc.querySelectorAll(`[${LOCAL_HEADER_ATTR}]`)[0]
+  const remoteHeader = env.doc.querySelectorAll(`[${HEADER_ATTR}]`)[0]
+  assert.equal(localHeader.getAttribute(HEADER_FIRST_ATTR), '1')
+  assert.equal(remoteHeader.getAttribute(HEADER_FIRST_ATTR), null)
+
+  // Hiding every remote row removes both headers and clears WS_COLLAPSED_ATTR so nothing is stranded.
+  fixture.offlineRow.setAttribute(HIDDEN_WORKSPACE_ATTR, '1')
+  fixture.onlineRow.setAttribute(HIDDEN_WORKSPACE_ATTR, '1')
+  await flush()
+  assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 0)
+  assert.equal(env.doc.querySelectorAll(`[${LOCAL_HEADER_ATTR}]`).length, 0)
+  assert.equal(env.doc.querySelectorAll(`[${WS_COLLAPSED_ATTR}]`).length, 0)
 })

@@ -75,14 +75,16 @@ test('buildMobileWorkspaceGroups splits mixed local/remote lists and localizes t
   assert.equal(zhGroups.remote[1].display.hostName, 'Studio2')
   assert.equal(zhGroups.remote[1].display.state, 'offline')
   assert.deepEqual(zhGroups.remoteHeader, { title: '远程工作区', count: '1 / 2 在线' })
+  assert.deepEqual(zhGroups.localHeader, { title: '本地工作区' })
 
   const enGroups = buildMobileWorkspaceGroups({ items, statusView: view, lang: 'en' })
   assert.deepEqual(enGroups.remoteHeader, { title: 'Remote workspaces', count: '1 / 2 online' })
+  assert.deepEqual(enGroups.localHeader, { title: 'Local workspaces' })
   assert.equal(enGroups.remote[0].display.statusTooltip, 'Online')
   assert.equal(enGroups.remote[1].display.statusTooltip, 'Offline')
 })
 
-test('buildMobileWorkspaceGroups omits the remote header for local-only and empty lists', () => {
+test('buildMobileWorkspaceGroups omits section headers when only one kind or none exist', () => {
   const localOnly = buildMobileWorkspaceGroups({
     items: [{ workspaceId: 'local-1', title: '本地项目' }],
     statusView: undefined,
@@ -91,11 +93,23 @@ test('buildMobileWorkspaceGroups omits the remote header for local-only and empt
   assert.equal(localOnly.local.length, 1)
   assert.deepEqual(localOnly.remote, [])
   assert.equal(localOnly.remoteHeader, undefined)
+  assert.equal(localOnly.localHeader, undefined)
+
+  const remoteOnly = buildMobileWorkspaceGroups({
+    items: [{ workspaceId: `zr~${SERVER_IDS.online}~ws-1`, title: 'mac-mini · 远程项目' }],
+    statusView: statusView(),
+    lang: 'zh',
+  })
+  assert.deepEqual(remoteOnly.local, [])
+  assert.equal(remoteOnly.remote.length, 1)
+  assert.deepEqual(remoteOnly.remoteHeader, { title: '远程工作区', count: '1 / 1 在线' })
+  assert.equal(remoteOnly.localHeader, undefined)
 
   const empty = buildMobileWorkspaceGroups({ items: [], statusView: undefined, lang: 'en' })
   assert.deepEqual(empty.local, [])
   assert.deepEqual(empty.remote, [])
   assert.equal(empty.remoteHeader, undefined)
+  assert.equal(empty.localHeader, undefined)
 })
 
 test('all six remote workspace states resolve their own dot state, tooltip and count', () => {
@@ -367,6 +381,13 @@ test('HOME_CSS keeps all remote-workspace styles inside the phone breakpoint wit
   assert.match(section, /display:\s*flex;/)
   assert.match(section, /justify-content:\s*space-between;/)
   assert.match(section, /border-top:\s*0\.5px solid var\(--dsw-alias-border-l2/)
+  const firstSection = ruleBody(
+    phone,
+    '[data-mobile-nav="home-sheet-section"][data-zr-ws-first="1"]',
+    'phone sheet first section header',
+  )
+  assert.match(firstSection, /border-top:\s*none;/)
+  assert.equal(beforePhone.includes('data-zr-ws-first'), false)
   const dim = ruleBody(
     phone,
     '[data-mobile-nav="home-sheet-item"][data-zr-ws-state="offline"],\n  [data-mobile-nav="home-sheet-item"][data-zr-ws-state="revoked"],\n  [data-mobile-nav="home-sheet-item"][data-zr-ws-state="unpaired"]',
@@ -816,12 +837,27 @@ test('MobileHome mixed: subscribes to remote status, renders shared rows, header
     const sheetTree = harness.render()
     assert.equal(textOf(findOne(sheetTree, byMobileNav('home-sheet-title'))), '选择工作区开始')
     const items = findAll(sheetTree, byMobileNav('home-sheet-item'))
-    assert.deepEqual(items.map((el) => textOf(el)), ['本地项目', '零星杂活mac-mini'])
-    const section = findOne(sheetTree, byMobileNav('home-sheet-section'))
-    assert.equal(textOf(findOne(section, byMobileNav('home-sheet-section-title'))), '远程工作区')
-    assert.equal(textOf(findOne(section, byMobileNav('home-sheet-section-count'))), '0 / 1 在线')
+    assert.deepEqual(items.map((el) => textOf(el)), ['零星杂活mac-mini', '本地项目'])
+    const groups = findAll(sheetTree, (node) => node.props?.role === 'group')
+    assert.equal(groups.length, 2)
+    assert.equal(groups[0].props['aria-labelledby'], 'zr-mws-section-remote')
+    assert.equal(groups[1].props['aria-labelledby'], 'zr-mws-section-local')
+    const sections = findAll(sheetTree, byMobileNav('home-sheet-section'))
+    assert.equal(sections.length, 2)
+    assert.equal(sections[0].props['data-zr-ws-section'], 'remote')
+    assert.equal(sections[0].props['data-zr-ws-first'], '1')
+    assert.equal(findOne(sections[0], byMobileNav('home-sheet-section-title')).props.id, 'zr-mws-section-remote')
+    assert.equal(textOf(findOne(sections[0], byMobileNav('home-sheet-section-title'))), '远程工作区')
+    assert.equal(textOf(findOne(sections[0], byMobileNav('home-sheet-section-count'))), '0 / 1 在线')
+    assert.equal(findAll(sections[0], (node) => node.type === 'button').length, 0)
+    assert.equal(sections[1].props['data-zr-ws-section'], 'local')
+    assert.equal(sections[1].props['data-zr-ws-first'], undefined)
+    assert.equal(findOne(sections[1], byMobileNav('home-sheet-section-title')).props.id, 'zr-mws-section-local')
+    assert.equal(textOf(findOne(sections[1], byMobileNav('home-sheet-section-title'))), '本地工作区')
+    assert.equal(findAll(sections[1], byMobileNav('home-sheet-section-count')).length, 0)
+    assert.equal(findAll(sections[1], (node) => node.type === 'button').length, 0)
 
-    const remoteRow = items[1]
+    const remoteRow = items[0]
     assert.equal(remoteRow.props['data-zr-ws-state'], 'offline')
     const name = findOne(remoteRow, byMobileNav('ws-item-name'))
     assert.equal(textOf(name), '零星杂活')
@@ -875,16 +911,71 @@ test('MobileHome filter drawer: remote row keeps capsule/dot, selected state and
     wsSwitch.props.onClick()
     const sheetTree = harness.render()
     const items = findAll(sheetTree, byMobileNav('home-sheet-item'))
-    assert.deepEqual(items.map((el) => textOf(el)), ['全部', '本地项目', '未知工作区mac-mini'])
-    assert.equal(items[2].props['data-selected'], '', 'selected remote row keeps its highlight marker')
-    assert.equal(items[2].props['data-zr-ws-state'], 'unknown')
-    const section = findOne(sheetTree, byMobileNav('home-sheet-section'))
-    assert.equal(textOf(findOne(section, byMobileNav('home-sheet-section-count'))), '0 / 1 在线')
+    assert.deepEqual(items.map((el) => textOf(el)), ['全部', '未知工作区mac-mini', '本地项目'])
+    assert.equal(items[1].props['data-selected'], '', 'selected remote row keeps its highlight marker')
+    assert.equal(items[1].props['data-zr-ws-state'], 'unknown')
+    const sections = findAll(sheetTree, byMobileNav('home-sheet-section'))
+    assert.equal(sections.length, 2)
+    assert.equal(sections[0].props['data-zr-ws-section'], 'remote')
+    assert.equal(sections[0].props['data-zr-ws-first'], undefined, 'filter drawer keeps the top divider below 全部')
+    assert.equal(textOf(findOne(sections[0], byMobileNav('home-sheet-section-count'))), '0 / 1 在线')
+    assert.equal(sections[1].props['data-zr-ws-section'], 'local')
+    assert.equal(textOf(findOne(sections[1], byMobileNav('home-sheet-section-title'))), '本地工作区')
+    assert.equal(findAll(sections[1], byMobileNav('home-sheet-section-count')).length, 0)
 
     // Selecting the remote row persists the raw merged title for cold-start parsing.
-    items[2].props.onClick()
+    items[1].props.onClick()
     assert.deepEqual(harness.actions.filters, [remoteId])
     assert.equal(harness.data.get(WORKSPACE_TITLE_STORAGE_KEY), 'mac-mini · 未知工作区')
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MobileHome remote-only: omits the local divider in both drawers', () => {
+  const remoteId1 = `zr~${SERVER_IDS.online}~ws-only-1`
+  const remoteId2 = `zr~${SERVER_IDS.offline}~ws-only-2`
+  const harness = renderHarness({
+    selected: 'all',
+    workspaces: [
+      WS_ITEM(remoteId1, 'mac-mini · 远程一', ['remote-s1']),
+      WS_ITEM(remoteId2, 'mac-mini · 远程二（离线）', ['remote-s2']),
+    ],
+    sessions: {
+      ids: ['remote-s1', 'remote-s2'],
+      byId: {
+        'remote-s1': SESSION_ROW('remote-s1', '远程会话一'),
+        'remote-s2': SESSION_ROW('remote-s2', '远程会话二'),
+      },
+      phase: 'ready',
+    },
+  })
+  try {
+    const tree = harness.render()
+    findOne(tree, byMobileNav('ws-switch')).props.onClick()
+    const filterSheet = harness.render()
+    const filterSections = findAll(filterSheet, byMobileNav('home-sheet-section'))
+    assert.equal(filterSections.length, 1)
+    assert.equal(filterSections[0].props['data-zr-ws-section'], 'remote')
+    assert.equal(filterSections[0].props['data-zr-ws-first'], undefined)
+    assert.deepEqual(
+      findAll(filterSheet, byMobileNav('home-sheet-item')).map((el) => textOf(el)),
+      ['全部', '远程一mac-mini', '远程二mac-mini'],
+    )
+
+    findOne(filterSheet, byMobileNav('home-sheet-mask')).props.onClick()
+    const closed = harness.render()
+    findOne(closed, byMobileNav('home-fab')).props.onClick()
+    const newSessionSheet = harness.render()
+    const newSections = findAll(newSessionSheet, byMobileNav('home-sheet-section'))
+    assert.equal(newSections.length, 1)
+    assert.equal(newSections[0].props['data-zr-ws-section'], 'remote')
+    assert.equal(newSections[0].props['data-zr-ws-first'], '1')
+    assert.equal(findAll(newSessionSheet, (node) => node.props?.role === 'group').length, 1)
+    assert.deepEqual(
+      findAll(newSessionSheet, byMobileNav('home-sheet-item')).map((el) => textOf(el)),
+      ['远程一mac-mini', '远程二mac-mini'],
+    )
   } finally {
     harness.cleanup()
   }
