@@ -283,13 +283,14 @@ export async function runOfficialPairingFlow(
   }
 
   const cancelPairing = async (): Promise<void> => {
-    await ctx.ipc.request('POST', CLIENT_PEER_PAIRING_ROUTE, { action: 'cancel' }, 2000).catch(() => {})
+    await ctx.ipc.request('POST', CLIENT_PEER_PAIRING_ROUTE, { action: 'cancel', onlyIfPending: true }, 2000).catch(() => {})
   }
   const abortedOutcome = (): OfficialPairingOutcome => ({ ok: false, code: 'aborted', exitCode: 130 })
+  const isAborted = (): boolean => ctx.abortSignal?.aborted === true
 
   let handshakePending = false
   try {
-    if (ctx.abortSignal?.aborted) return abortedOutcome()
+    if (isAborted()) return abortedOutcome()
     let account = ''
     let networks: OfficialNetwork[] = []
     let needAuth = true
@@ -297,17 +298,26 @@ export async function runOfficialPairingFlow(
     if (options.forceFreshAuth !== true) {
       try {
         const statusRes = await callPairing('status')
+        if (isAborted() || statusRes.errorCode === 'aborted') return abortedOutcome()
         if (statusRes.ok && stringOf(statusRes.body, 'state') === 'ready') {
           const netsRes = await callPairing('networks')
+          if (isAborted() || netsRes.errorCode === 'aborted') return abortedOutcome()
           if (netsRes.ok) {
             networks = parseNetworks(netsRes.body?.networks)
             const profRes = await callPairing('profile').catch(() => null)
+            if (isAborted() || profRes?.errorCode === 'aborted') return abortedOutcome()
             account = profRes?.ok === true ? stringOf(profRes.body, 'email') : ''
             human.write(`${theme.green('✓')} ${t('peer.oauth.resumed')}\n`)
             needAuth = false
           }
         }
-      } catch {
+      } catch (error) {
+        const errorCode = error !== null && typeof error === 'object' && 'code' in error
+          ? (error as { code?: unknown }).code
+          : undefined
+        const abortedError = errorCode === 'aborted' ||
+          (error instanceof Error && error.message.includes('IPC request aborted:'))
+        if (isAborted() || abortedError) return abortedOutcome()
         // Ignore resume probe failure and proceed with fresh auth.
       }
     }
@@ -535,7 +545,7 @@ export async function runOfficialPairingFlow(
 
       if (ctx.abortSignal?.aborted) return abortedOutcome()
       const relaysRes = await callPairing('relays', { networkId: chosen.id }).catch(() => null)
-      if (ctx.abortSignal?.aborted) return abortedOutcome()
+      if (isAborted() || relaysRes?.errorCode === 'aborted') return abortedOutcome()
       const relays = relaysRes?.ok === true ? parseRelays(relaysRes.body?.relays) : []
       const relayFlag = args.options.relay?.trim()
       let preferredRelayId: string | null = null

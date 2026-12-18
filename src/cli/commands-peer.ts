@@ -182,11 +182,11 @@ function peerJoinResultBody(status: ServerRow, ready: boolean): Record<string, u
 
 type PeerJoinFailureReason = PeerJoinBlockReason | 'timeout' | 'aborted' | 'status-unavailable'
 
-function peerJoinFailureBody(status: ServerRow | null, reason: PeerJoinFailureReason): Record<string, unknown> {
+function peerJoinFailureBody(status: ServerRow | null, reason: PeerJoinFailureReason, submitted = true): Record<string, unknown> {
   const sync = status === null ? null : plainOf(status.sync)
   return {
     ok: false,
-    submitted: true,
+    submitted,
     ready: false,
     reason,
     ...(status === null ? {} : {
@@ -354,6 +354,13 @@ export async function runPeerJoinCommand(
   const emitJson = (body: Record<string, unknown>): void => {
     if (args.options.json) out.write(`${JSON.stringify(body, null, 2)}\n`)
   }
+  let joinSubmitted = false
+  let status: ServerRow | null = null
+  const reportAborted = (): number => {
+    human.write(`${t('peer.join.aborted')}\n`)
+    emitJson(peerJoinFailureBody(status, 'aborted', joinSubmitted))
+    return 130
+  }
   try {
     let role: 'host' | 'client' | 'peer' = 'host'
     try {
@@ -520,7 +527,7 @@ export async function runPeerJoinCommand(
         if (targetBlockedFromProvided) return 1
         useOfficialOAuth = false
       } else if (oauthResult !== 'ok') {
-        return oauthResult
+        return oauthResult === 130 ? reportAborted() : oauthResult
       }
     }
 
@@ -536,7 +543,7 @@ export async function runPeerJoinCommand(
         useOfficialOAuth = true
         const oauthResult = await executeOfficialOAuth()
         if (oauthResult === 'switch-self-hosted') return 1
-        if (oauthResult !== 'ok') return oauthResult
+        if (oauthResult !== 'ok') return oauthResult === 130 ? reportAborted() : oauthResult
       } else {
         if (!(await commitPeerRole())) return 1
         if (args.options.name !== undefined && !(await writeDisplayName(ctx, args.options.name))) return 1
@@ -576,18 +583,14 @@ export async function runPeerJoinCommand(
       }
     }
 
-    if (ctx.abortSignal?.aborted) {
-      human.write(`${t('peer.join.aborted')}\n`)
-      emitJson(peerJoinFailureBody(null, 'aborted'))
-      return 130
-    }
+    if (ctx.abortSignal?.aborted) return reportAborted()
     human.write(`${t('peer.join.claiming')}\n`)
     const networkIdOption = args.options.network?.trim()
     let joined = oauthNetworkId !== null ? await ipc.request('POST', CLIENT_PEER_PAIRING_ROUTE, {
       action: 'join',
       networkId: oauthNetworkId,
       ...(oauthPreferredRelayId === undefined ? {} : { preferredRelayId: oauthPreferredRelayId }),
-    }) : await ipc.request(
+    }, undefined, ctx.abortSignal) : await ipc.request(
       'POST',
       CLIENT_PEER_JOIN_ROUTE,
       parsedJoin?.kind === 'invite'
@@ -598,8 +601,12 @@ export async function runPeerJoinCommand(
             password: gatewayPassword,
             ...(networkIdOption !== undefined && networkIdOption !== '' ? { networkId: networkIdOption } : {}),
           },
+      undefined,
+      ctx.abortSignal,
     )
     let joinedBody = plainOf(joined.body)
+    if (joined.status >= 200 && joined.status < 300 && joinedBody?.ok === true) joinSubmitted = true
+    if (ctx.abortSignal?.aborted) return reportAborted()
     if (
       parsedJoin?.kind === 'gateway'
       && joined.status === 409
@@ -617,14 +624,18 @@ export async function runPeerJoinCommand(
           candidates.map((c) => `${String(c.name)} (${String(c.id)})`),
           0,
         )
+        if (ctx.abortSignal?.aborted) return reportAborted()
         const chosen = candidates[pickedIndex]
         if (chosen === undefined) return 1
         joined = await ipc.request('POST', CLIENT_PEER_JOIN_ROUTE, {
           ...(selectionToken !== '' ? { selectionToken } : { gatewayUrl: gatewayAddress, email: gatewayEmail, password: gatewayPassword }),
           networkId: String(chosen.id),
-        })
+        }, undefined, ctx.abortSignal)
         joinedBody = plainOf(joined.body)
+        if (joined.status >= 200 && joined.status < 300 && joinedBody?.ok === true) joinSubmitted = true
+        if (ctx.abortSignal?.aborted) return reportAborted()
       } else {
+        if (ctx.abortSignal?.aborted) return reportAborted()
         const summary = candidates.map((c) => `${String(c.name)} (${String(c.id)})`).join(', ')
         human.write(`${t('peer.join.selectNetworkRequired', { networks: summary })}\n`)
         return 1
@@ -656,7 +667,6 @@ export async function runPeerJoinCommand(
     const deadlineTimer = setTimeout(() => cutter.abort(), remainingMs())
     const onOuterAbort = (): void => cutter.abort()
     ctx.abortSignal?.addEventListener('abort', onOuterAbort, { once: true })
-    let status: ServerRow | null = null
     const statusUnavailable = (): number => {
       human.write(`${t('peer.status.fetchFailed', { error: t('status.notRunning') })}\n`)
       emitJson(peerJoinFailureBody(null, 'status-unavailable'))
@@ -666,11 +676,6 @@ export async function runPeerJoinCommand(
       human.write(`${t(PEER_JOIN_BLOCK_COPY[reason])}\n`)
       emitJson(peerJoinFailureBody(status, reason))
       return 1
-    }
-    const reportAborted = (): number => {
-      human.write(`${t('peer.join.aborted')}\n`)
-      emitJson(peerJoinFailureBody(status, 'aborted'))
-      return 130
     }
     const reportTimeout = (): number => {
       if (status === null) return statusUnavailable()
@@ -718,6 +723,7 @@ export async function runPeerJoinCommand(
       ctx.abortSignal?.removeEventListener('abort', onOuterAbort)
     }
   } catch (error) {
+    if (ctx.abortSignal?.aborted) return reportAborted()
     if (error instanceof MissingRequiredOptionError) {
       out.write(`${t('err.missingOption', { option: error.optionName })}\n`)
       return 1
