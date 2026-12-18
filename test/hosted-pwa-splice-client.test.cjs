@@ -284,7 +284,17 @@ test('HostedSpliceClient: relay path uses the signed 7-segment preface and rejec
   }))
   assert.equal(parsed?.meta?.ingressRelayId, 'tw-1')
   assert.equal(parsed?.meta?.homeRelayId, 'sj-1')
-  for (const bad of ['', '-tw', 'tw_1', '../x', 'a'.repeat(33), 'tw-1 ', 'TW 1']) {
+  for (const len of [1, 32, 33, 48]) {
+    const id = 'r'.repeat(len - 1) + '1'
+    const valid = proto.parseOpenPayload(proto.encodeOpenPayload({
+      ...base,
+      ingressRelayId: id,
+      homeRelayId: id
+    }))
+    assert.equal(valid?.meta?.ingressRelayId, id, `relay id length ${len} must be valid`)
+    assert.equal(valid?.meta?.homeRelayId, id, `home relay id length ${len} must be valid`)
+  }
+  for (const bad of ['', '-tw', 'tw_1', '../x', 'a'.repeat(49), 'TW', 'ABC123', 'Tw-1', 'tw-1 ', 'TW 1']) {
     assert.equal(
       proto.parseOpenPayload(proto.encodeOpenPayload({ ...base, ingressRelayId: bad })),
       null,

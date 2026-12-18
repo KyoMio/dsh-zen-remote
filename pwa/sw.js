@@ -5,7 +5,7 @@ const RUNTIME_CACHE = 'dsh-mobile-pwa-runtime-v4'
 const META_CACHE = 'dsh-mobile-pwa-meta-v1'
 const PLUGIN_CACHE = 'dsh-mobile-pwa-plugins-v1'
 // v3 pages can start a second session list from inline code before validation.
-const NAV_CACHE = 'dsh-mobile-pwa-nav-v5'
+const NAV_CACHE = 'dsh-mobile-pwa-nav-v6'
 const META_KEY = '/__dsh_pwa_meta.json'
 const APP_SHELL_KEY = '/__dsh_app_shell__'
 const OFFLINE_PATH = '/pwa/offline.html'
@@ -14,10 +14,19 @@ const LAUNCH_RACE_MS = 800
 const WARM_READY_FALLBACK_MS = 10000
 const PREWARM_MAX_URLS = 128
 const PLUGIN_PARTIAL_MAX_ENTRIES = 256
+const LEGACY_WHOLE_BATCH_MAX_ENTRIES = 160
+const PLUGIN_DELTA_MAX_ENTRIES = 160
+const PLUGIN_DELTA_MAX_BYTES = 8000
 const MAX_PART_ENTRIES = 256
 const MAX_PART_BYTES = 16 * 1024 * 1024
 const MAX_PARTS_TOTAL_BYTES = 48 * 1024 * 1024
+const MAX_SHARED_RESPONSE_BYTES = 32 * 1024 * 1024
+const MAX_UNCACHEABLE_RESPONSE_BYTES = 1024 * 1024
 let pairingEpoch = 0
+let launchDocSeq = 0
+let latestCommittedDocSeq = 0
+let navCacheWriteTail = Promise.resolve()
+let warmCycle = 0
 function staleAuthResponse() {
   return new Response('', { status: 401, headers: { 'Cache-Control': 'no-store' } })
 }
@@ -769,29 +778,68 @@ function fetchMissingDeltaShared(misses, epoch) {
     }
   })
 }
-async function fetchMissingDelta(misses, event, epoch) {
-  const result = await fetchMissingDeltaShared(misses, epoch)
-  if (epoch !== pairingEpoch || result.kind === 'stale') return { stale: true }
-  if (result.kind === 'mismatch') return { mismatch: true }
-  if (result.kind !== 'ok') return null
-  if (result.storePromise) {
-    if (event && typeof event.waitUntil === 'function') {
-      event.waitUntil(result.storePromise)
+function relDeltaByteLength(value) {
+  try {
+    if (typeof TextEncoder === 'function') return new TextEncoder().encode(String(value)).length
+  } catch (e) {}
+  return String(value).length
+}
+function chunkDeltaMisses(misses) {
+  const chunks = []
+  let current = []
+  for (const miss of misses) {
+    const next = current.concat([miss])
+    const body = JSON.stringify(next.map((item) => ({ id: item.entry.id, rev: item.entry.rev })))
+    if (current.length > 0 && (next.length > PLUGIN_DELTA_MAX_ENTRIES || relDeltaByteLength(body) > PLUGIN_DELTA_MAX_BYTES)) {
+      chunks.push(current)
+      current = [miss]
     } else {
-      try { await result.storePromise } catch (e) {}
-      if (epoch !== pairingEpoch) return { stale: true }
+      current = next
     }
   }
-  return { map: result.map }
+  if (current.length > 0) chunks.push(current)
+  return chunks
+}
+async function fetchMissingDelta(misses, event, epoch) {
+  const chunks = chunkDeltaMisses(misses)
+  const merged = new Map()
+  const stores = []
+  for (const chunk of chunks) {
+    if (epoch !== pairingEpoch) return { stale: true }
+    const result = await fetchMissingDeltaShared(chunk, epoch)
+    if (epoch !== pairingEpoch || result.kind === 'stale') return { stale: true }
+    if (result.kind === 'mismatch') return { mismatch: true }
+    if (result.kind !== 'ok') return null
+    for (const pair of result.map.entries()) merged.set(pair[0], pair[1])
+    if (result.storePromise) {
+      if (event && typeof event.waitUntil === 'function') event.waitUntil(result.storePromise)
+      else stores.push(result.storePromise)
+    }
+  }
+  if (stores.length > 0) {
+    try { await Promise.all(stores) } catch (e) {}
+    if (epoch !== pairingEpoch) return { stale: true }
+  }
+  for (const miss of misses) {
+    if (!merged.has(miss.entry.id + '\u0000' + miss.entry.rev)) return null
+  }
+  return { map: merged }
+}
+function canUsePartialPluginFetch(entries, misses) {
+  if (entries.length > PLUGIN_PARTIAL_MAX_ENTRIES) return false
+  if (entries.length > LEGACY_WHOLE_BATCH_MAX_ENTRIES) return true
+  return misses.length * 100 <= entries.length * 40
 }
 async function triggerShellRecheck(event, epoch, conflictedBatchUrls) {
   if (epoch !== pairingEpoch) return
   try {
-    const current = await revalidateAppShell(null, null)
+    const docSeq = ++launchDocSeq
+    const current = await revalidateAppShell(null, null, { value: 'checking' })
     if (epoch !== pairingEpoch || !current) return
     if (current.status !== 'fresh' || !current.shell) return
-    await cacheAppShell(current.shell, true, epoch, false, conflictedBatchUrls, current.serverTiming || '')
-    const payload = { type: 'dsh-pwa-entry-changed' }
+    await cacheAppShell(current.shell, true, epoch, false, conflictedBatchUrls, current.serverTiming || '', docSeq, warmCycle)
+    if (epoch !== pairingEpoch) return
+    const payload = Object.assign({ type: 'dsh-pwa-entry-changed' }, shellVersionFields(current.shell))
     if (event && event.source && typeof event.source.postMessage === 'function') event.source.postMessage(payload)
     else await broadcastToClients(payload)
   } catch (e) {}
@@ -799,17 +847,86 @@ async function triggerShellRecheck(event, epoch, conflictedBatchUrls) {
 function mismatchResponse() {
   return new Response('', { status: 409, headers: { 'Content-Type': 'text/plain; charset=utf-8' } })
 }
-async function readResponseBytes(res) {
-  if (res && typeof res.arrayBuffer === 'function') {
-    try {
-      const buf = await res.arrayBuffer()
-      return new Uint8Array(buf)
-    } catch (e) {}
+const SHARED_RESPONSE_HEADER_SKIP = new Set([
+  'set-cookie', 'set-cookie2', 'connection', 'keep-alive', 'proxy-authenticate',
+  'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade',
+  'content-encoding', 'content-length', 'content-type'
+])
+function collectSafeResponseHeaders(res) {
+  const out = {}
+  const headers = res && res.headers
+  if (!headers) return out
+  const record = (key, value) => {
+    const name = String(key || '')
+    if (!name || SHARED_RESPONSE_HEADER_SKIP.has(name.toLowerCase())) return
+    if (value === undefined || value === null) return
+    if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') return
+    out[name] = String(value)
   }
-  return new Uint8Array(0)
+  try {
+    if (typeof headers.forEach === 'function') {
+      headers.forEach((value, key) => record(key, value))
+    } else if (typeof headers.entries === 'function') {
+      for (const pair of headers.entries()) record(pair[0], pair[1])
+    } else if (typeof headers === 'object') {
+      for (const key of Object.keys(headers)) {
+        const value = headers[key]
+        if (Array.isArray(value)) {
+          for (const item of value) record(key, item)
+        } else {
+          record(key, value)
+        }
+      }
+    }
+  } catch (e) {}
+  return out
+}
+async function readResponseBytes(res, maxBytes) {
+  if (!res) throw new Error('missing-response')
+  if (isEndlessResponse(res)) {
+    try { if (res.body && typeof res.body.cancel === 'function') await res.body.cancel() } catch (e) {}
+    throw new Error('endless-response')
+  }
+  const limit = typeof maxBytes === 'number' && maxBytes > 0 ? maxBytes : MAX_SHARED_RESPONSE_BYTES
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader()
+    const chunks = []
+    let total = 0
+    try {
+      while (true) {
+        const step = await reader.read()
+        if (!step || step.done) break
+        const value = step.value
+        if (!value || typeof value.byteLength !== 'number' || value.byteLength === 0) continue
+        total += value.byteLength
+        if (total > limit) {
+          try { await reader.cancel() } catch (e) {}
+          throw new Error('response-too-large')
+        }
+        chunks.push(value instanceof Uint8Array ? value : new Uint8Array(value))
+      }
+    } catch (e) {
+      try { await reader.cancel() } catch (e2) {}
+      throw e
+    }
+    const out = new Uint8Array(total)
+    let offset = 0
+    for (const chunk of chunks) {
+      out.set(chunk, offset)
+      offset += chunk.length
+    }
+    return out
+  }
+  if (typeof res.arrayBuffer === 'function') {
+    const buf = await res.arrayBuffer()
+    if (!buf || typeof buf.byteLength !== 'number') throw new Error('unreadable-response')
+    if (buf.byteLength > limit) throw new Error('response-too-large')
+    return new Uint8Array(buf)
+  }
+  throw new Error('unreadable-response')
 }
 function responseFromShared(result) {
-  const headers = {}
+  const headers = Object.assign({}, result.headers || {})
   if (result.contentType) headers['Content-Type'] = result.contentType
   return new Response(result.bytes && result.bytes.length > 0 ? result.bytes : null, {
     status: result.status || 200,
@@ -839,10 +956,18 @@ function fetchWholeComboShared(url, epoch, expectedEntries) {
       return { kind: 'stale' }
     }
     const contentType = responseContentType(res)
+    const safeHeaders = collectSafeResponseHeaders(res)
+    const cacheable = responseIsCacheable(res)
+    const readLimit = cacheable ? MAX_SHARED_RESPONSE_BYTES : MAX_UNCACHEABLE_RESPONSE_BYTES
     if (res && res.status === 409) {
-      const bytes = await readResponseBytes(res)
+      let bytes
+      try {
+        bytes = await readResponseBytes(res, readLimit)
+      } catch (error) {
+        return epoch !== pairingEpoch ? { kind: 'stale' } : { kind: 'network-error', error }
+      }
       if (epoch !== pairingEpoch) return { kind: 'stale' }
-      return { kind: 'conflict', status: 409, contentType, bytes }
+      return { kind: 'conflict', status: 409, contentType, headers: safeHeaders, bytes }
     }
     if (res && res.ok && !isEndlessResponse(res) && immutablePayloadOk(url, res) && isJsPayload(res)) {
       const metaHeader = responseHeader(res, 'x-dsh-part-meta')
@@ -850,32 +975,44 @@ function fetchWholeComboShared(url, epoch, expectedEntries) {
       if (metaHeader || lengthsHeader) {
         const meta = parsePartMeta(metaHeader)
         const lengths = parsePartLengths(lengthsHeader)
-        if (!meta || !lengths || meta.length !== lengths.length || !partsMetaMatches(meta, expectedEntries) || typeof res.arrayBuffer !== 'function') {
+        if (!meta || !lengths || meta.length !== lengths.length || !partsMetaMatches(meta, expectedEntries)) {
           return { kind: 'mismatch' }
         }
-        let buf
-        try { buf = await res.arrayBuffer() } catch (e) { return { kind: 'mismatch' } }
+        let bytes
+        try {
+          bytes = await readResponseBytes(res, MAX_PARTS_TOTAL_BYTES + 65536)
+        } catch (error) {
+          return epoch !== pairingEpoch ? { kind: 'stale' } : { kind: 'network-error', error }
+        }
         if (epoch !== pairingEpoch) return { kind: 'stale' }
-        const parts = splitPartsBuffer(buf, lengths)
+        const parts = splitPartsBuffer(bytes, lengths)
         if (!parts) return { kind: 'mismatch' }
         let storePromise = null
-        if (responseIsCacheable(res)) storePromise = storePluginParts(meta, parts, epoch)
+        if (cacheable) storePromise = storePluginParts(meta, parts, epoch)
         return {
           kind: 'ok-parts',
           freshBytes: concatPluginParts(parts),
           storePromise
         }
       }
-      if (isCacheEntryEligible(url, res)) {
-        try {
-          const cache = await caches.open(RUNTIME_CACHE)
-          if (epoch === pairingEpoch && typeof res.clone === 'function') cache.put(url.href, res.clone()).catch(() => {})
-        } catch (e) {}
-      }
     }
-    const bytes = await readResponseBytes(res)
+    let bytes
+    try {
+      bytes = await readResponseBytes(res, readLimit)
+    } catch (error) {
+      return epoch !== pairingEpoch ? { kind: 'stale' } : { kind: 'network-error', error }
+    }
     if (epoch !== pairingEpoch) return { kind: 'stale' }
-    return { kind: 'passthrough', status: (res && res.status) || 502, contentType, bytes }
+    const result = { kind: 'passthrough', status: (res && res.status) || 502, contentType, headers: safeHeaders, bytes }
+    if (res && res.ok && cacheable && isCacheEntryEligible(url, res) && !hasPartFramingHeaders(res)) {
+      try {
+        const cache = await caches.open(RUNTIME_CACHE)
+        if (epoch === pairingEpoch) {
+          cache.put(url.href, responseFromShared(result)).catch(() => {})
+        }
+      } catch (e) {}
+    }
+    return result
   })
 }
 async function fetchComboWithParts(req, url, event, epoch, retry, expectedEntries) {
@@ -987,7 +1124,7 @@ async function handlePluginComboRequest(req, url, event) {
     }
   } catch (e) {}
   const misses = hits.misses
-  const canPartial = entries.length <= PLUGIN_PARTIAL_MAX_ENTRIES && misses.length * 100 <= entries.length * 40
+  const canPartial = canUsePartialPluginFetch(entries, misses)
   if (canPartial) {
     const fetched = misses.length <= 2
       ? await fetchMissingDirect(misses, event, epoch)
@@ -1008,6 +1145,26 @@ async function handlePluginComboRequest(req, url, event) {
       }
       if (epoch !== pairingEpoch) return staleAuthResponse()
       return assembleComboResponse(parts)
+    }
+    if (entries.length > LEGACY_WHOLE_BATCH_MAX_ENTRIES && misses.length > 2) {
+      const direct = await fetchMissingDirect(misses, event, epoch)
+      if (epoch !== pairingEpoch) return staleAuthResponse()
+      if (direct && direct.stale) return staleAuthResponse()
+      if (direct && direct.mismatch) {
+        if (event && typeof event.waitUntil === 'function') event.waitUntil(triggerShellRecheck(event, epoch, new Set([url.href])))
+        return mismatchResponse()
+      }
+      if (direct && direct.map) {
+        const parts = hits.parts.slice()
+        for (const miss of misses) {
+          const key = miss.entry.id + '\u0000' + miss.entry.rev
+          const part = direct.map.get(key)
+          if (!part) return fetchComboWithParts(req, url, event, epoch, retry, entries)
+          parts[miss.index] = part
+        }
+        if (epoch !== pairingEpoch) return staleAuthResponse()
+        return assembleComboResponse(parts)
+      }
     }
   }
   return fetchComboWithParts(req, url, event, epoch, retry, entries)
@@ -1111,14 +1268,15 @@ async function purgeDirectIceCacheEntries() {
 }
 
 let warmReadyEpoch = -1
+let warmReadyCycle = -1
 let warmReadyWaiters = []
 let observedAssetUrls = new Set()
 let observedAssetEpoch = -1
 
-function settleWarmWaiters(epoch, ok) {
+function settleWarmWaiters(matchFn, ok) {
   const remaining = []
   for (const waiter of warmReadyWaiters) {
-    if (waiter.epoch !== epoch) {
+    if (!matchFn(waiter)) {
       remaining.push(waiter)
       continue
     }
@@ -1129,27 +1287,38 @@ function settleWarmWaiters(epoch, ok) {
 }
 function signalWarmReady() {
   warmReadyEpoch = pairingEpoch
-  settleWarmWaiters(pairingEpoch, true)
+  warmReadyCycle = warmCycle
+  settleWarmWaiters((waiter) => waiter.epoch === pairingEpoch && waiter.cycle === warmCycle, true)
 }
 function cancelWarmWaiters() {
-  const epochs = new Set(warmReadyWaiters.map((waiter) => waiter.epoch))
-  for (const epoch of epochs) settleWarmWaiters(epoch, false)
+  settleWarmWaiters(() => true, false)
   warmReadyEpoch = -1
+  warmReadyCycle = -1
 }
-function waitForWarmReady(epoch) {
-  if (epoch !== pairingEpoch) return Promise.resolve(false)
-  if (warmReadyEpoch === epoch) return Promise.resolve(true)
+function beginLaunchCycle() {
+  warmCycle += 1
+  warmReadyCycle = -1
+  settleWarmWaiters(() => true, false)
+  observedAssetUrls = new Set()
+  observedAssetEpoch = -1
+  return warmCycle
+}
+function waitForWarmReady(epoch, cycle) {
+  const targetCycle = typeof cycle === 'number' ? cycle : warmCycle
+  if (epoch !== pairingEpoch || targetCycle !== warmCycle) return Promise.resolve(false)
+  if (warmReadyEpoch === epoch && warmReadyCycle === targetCycle) return Promise.resolve(true)
   return new Promise((resolve) => {
-    const waiter = { epoch, resolve, timer: null }
+    const waiter = { epoch, cycle: targetCycle, resolve, timer: null }
     waiter.timer = setTimeout(() => {
-      if (epoch !== pairingEpoch) {
+      if (epoch !== pairingEpoch || targetCycle !== warmCycle) {
         const idx = warmReadyWaiters.indexOf(waiter)
         if (idx !== -1) warmReadyWaiters.splice(idx, 1)
         resolve(false)
         return
       }
       warmReadyEpoch = epoch
-      settleWarmWaiters(epoch, true)
+      warmReadyCycle = targetCycle
+      settleWarmWaiters((other) => other.epoch === epoch && other.cycle === targetCycle, true)
     }, WARM_READY_FALLBACK_MS)
     warmReadyWaiters.push(waiter)
   })
@@ -1628,7 +1797,7 @@ async function prewarmComboUrl(url, epoch, allowRecheck, conflictedBatchUrls) {
   if (epoch !== pairingEpoch || hits.stale) return true
   if (hits.misses.length === 0) return true
   const misses = hits.misses
-  const canPartial = entries.length <= PLUGIN_PARTIAL_MAX_ENTRIES && misses.length * 100 <= entries.length * 40
+  const canPartial = canUsePartialPluginFetch(entries, misses)
   if (canPartial) {
     const fetched = misses.length <= 2
       ? await fetchMissingDirect(misses, null, epoch)
@@ -1641,6 +1810,17 @@ async function prewarmComboUrl(url, epoch, allowRecheck, conflictedBatchUrls) {
       return true
     }
     if (fetched && fetched.map) return true
+    if (misses.length > 2) {
+      const direct = await fetchMissingDirect(misses, null, epoch)
+      if (epoch !== pairingEpoch) return true
+      if (direct && direct.stale) return true
+      if (direct && direct.mismatch) {
+        conflicts.add(url.href)
+        if (allowRecheck !== false) await triggerShellRecheck(null, epoch, conflicts)
+        return true
+      }
+      if (direct && direct.map) return true
+    }
     return true
   }
   const result = await fetchWholeComboShared(url, epoch, entries)
@@ -1661,11 +1841,12 @@ async function prewarmComboUrl(url, epoch, allowRecheck, conflictedBatchUrls) {
   return true
 }
 
-async function prewarmImmutableUrls(urls, epoch, allowRecheck, conflictedBatchUrls) {
+async function prewarmImmutableUrls(urls, epoch, allowRecheck, conflictedBatchUrls, cycle, docSeq) {
   const conflicts = conflictedBatchUrls || new Set()
   try {
-    const ready = await waitForWarmReady(epoch)
+    const ready = await waitForWarmReady(epoch, typeof cycle === 'number' ? cycle : warmCycle)
     if (!ready || epoch !== pairingEpoch) return
+    if (typeof docSeq === 'number' && !launchDocOrderOk(epoch, docSeq)) return
     const seen = new Set()
     const assetUrls = []
     const swrUrls = []
@@ -1690,6 +1871,7 @@ async function prewarmImmutableUrls(urls, epoch, allowRecheck, conflictedBatchUr
     const all = assetUrls.concat(swrUrls, otherUrls, comboUrls).slice(0, PREWARM_MAX_URLS)
     for (let i = 0; i < all.length; i += 1) {
       if (epoch !== pairingEpoch) return
+      if (typeof docSeq === 'number' && !launchDocOrderOk(epoch, docSeq)) return
       const targetUrl = all[i]
       try {
         const p = new URL(targetUrl)
@@ -1754,44 +1936,93 @@ function describeAppShell(text, etag) {
   }
 }
 
-// A navigation and a warm-up write exactly the same sanitized document.
-// A write failure cannot undo a successful version check.
-async function cacheAppShell(shell, notify, epoch, allowRecheck, conflictedBatchUrls, serverTiming) {
-  if (epoch !== pairingEpoch) return
+function serializeNavCacheWrite(task) {
+  const run = navCacheWriteTail.then(task, task)
+  navCacheWriteTail = run.catch(() => {})
+  return run
+}
+function launchDocOrderOk(epoch, docSeq) {
+  if (epoch !== pairingEpoch) return false
+  return typeof docSeq !== 'number' || docSeq >= latestCommittedDocSeq
+}
+function applyShellActiveBoot(shell, epoch, docSeq) {
+  if (!launchDocOrderOk(epoch, docSeq)) return false
   if (shell && shell.boot) rememberValidBoot(shell.boot)
   else if (shell && shell.html && String(shell.html).indexOf('id="root"') !== -1) invalidateActiveBoot()
-  let changed = false
-  try {
-    const cache = await caches.open(NAV_CACHE)
-    if (epoch !== pairingEpoch) return
-    if (notify) {
-      const previous = await cache.match(APP_SHELL_KEY)
-      if (epoch !== pairingEpoch) return
-      const signature = previous && previous.headers.get('X-DSH-SW-Assets')
-      changed = Boolean(signature && signature !== shell.signature)
-    }
-    if (epoch !== pairingEpoch) return
-    const shellHeaders = {
-      'Content-Type': 'text/html; charset=utf-8',
-      'X-DSH-SW-Shell': '1',
-      'X-DSH-SW-Assets': shell.signature
-    }
-    if (shell.etag) shellHeaders['ETag'] = shell.etag
-    const timing = serverTiming || shell.serverTiming || ''
-    if (timing) shellHeaders['Server-Timing'] = timing
-    await cache.put(APP_SHELL_KEY, new Response(shell.html, {
-      headers: shellHeaders
-    }))
-    if (epoch !== pairingEpoch) return
-  } catch (e) { /* CacheStorage can be full or disabled. */ }
-  if (epoch !== pairingEpoch) return
-  if (changed) await broadcastToClients({ type: 'dsh-pwa-shell-updated' })
-  if (epoch !== pairingEpoch) return
-  await prewarmImmutableUrls(shell.urls, epoch, allowRecheck, conflictedBatchUrls)
+  return true
+}
+function entryUrlFromUrls(urls) {
+  if (!Array.isArray(urls)) return ''
+  for (const raw of urls) {
+    let parsed
+    try { parsed = new URL(String(raw), self.location.origin) } catch (e) { continue }
+    if (/\/assets\/index-[\w-]+\.js$/.test(parsed.pathname)) return parsed.href
+  }
+  return ''
+}
+function shellVersionFields(shell) {
+  return {
+    bootSig: shell && shell.boot ? String(shell.boot.signature || '') : String(shell && shell.bootSig || ''),
+    entry: entryUrlFromUrls(shell && shell.urls),
+    etag: shell && shell.etag ? String(shell.etag) : ''
+  }
+}
+function shellUpdatedMessage(shell) {
+  return Object.assign({ type: 'dsh-pwa-shell-updated' }, shellVersionFields(shell))
 }
 
-async function storeAppShellIfValid(res) {
+// A navigation and a warm-up write exactly the same sanitized document.
+// Writes are serialized and older document generations cannot overwrite newer ones.
+async function cacheAppShell(shell, notify, epoch, allowRecheck, conflictedBatchUrls, serverTiming, docSeq, warmCycleId) {
+  const seq = typeof docSeq === 'number' ? docSeq : ++launchDocSeq
+  const cycle = typeof warmCycleId === 'number' ? warmCycleId : warmCycle
+  let committed = null
+  try {
+    committed = await serializeNavCacheWrite(async () => {
+      if (!launchDocOrderOk(epoch, seq)) return null
+      applyShellActiveBoot(shell, epoch, seq)
+      let changed = false
+      let wrote = false
+      try {
+        const cache = await caches.open(NAV_CACHE)
+        if (!launchDocOrderOk(epoch, seq)) return null
+        if (notify) {
+          const previous = await cache.match(APP_SHELL_KEY)
+          if (!launchDocOrderOk(epoch, seq)) return null
+          const signature = previous && previous.headers && typeof previous.headers.get === 'function'
+            ? previous.headers.get('X-DSH-SW-Assets')
+            : null
+          changed = Boolean(signature && signature !== shell.signature)
+        }
+        if (!launchDocOrderOk(epoch, seq)) return null
+        const shellHeaders = {
+          'Content-Type': 'text/html; charset=utf-8',
+          'X-DSH-SW-Shell': '1',
+          'X-DSH-SW-Assets': shell.signature
+        }
+        if (shell.etag) shellHeaders['ETag'] = shell.etag
+        const timing = serverTiming || shell.serverTiming || ''
+        if (timing) shellHeaders['Server-Timing'] = timing
+        await cache.put(APP_SHELL_KEY, new Response(shell.html, {
+          headers: shellHeaders
+        }))
+        wrote = true
+      } catch (e) { /* CacheStorage can be full or disabled. */ }
+      if (!launchDocOrderOk(epoch, seq)) return null
+      latestCommittedDocSeq = seq
+      if (changed && wrote) await broadcastToClients(shellUpdatedMessage(shell))
+      return { changed: changed && wrote }
+    })
+  } catch (e) {}
+  if (!committed || !launchDocOrderOk(epoch, seq)) return false
+  await prewarmImmutableUrls(shell.urls, epoch, allowRecheck, conflictedBatchUrls, cycle, seq)
+  return true
+}
+
+async function storeAppShellIfValid(res, docSeq, warmCycleId) {
   const epoch = pairingEpoch
+  const seq = typeof docSeq === 'number' ? docSeq : ++launchDocSeq
+  const cycle = typeof warmCycleId === 'number' ? warmCycleId : warmCycle
   try {
     const text = await res.text()
     if (epoch !== pairingEpoch) return
@@ -1800,7 +2031,7 @@ async function storeAppShellIfValid(res) {
       const timing = responseHeader(res, 'server-timing') || ''
       const shell = describeAppShell(text, etag)
       shell.serverTiming = timing
-      await cacheAppShell(shell, false, epoch, undefined, undefined, timing)
+      await cacheAppShell(shell, false, epoch, undefined, undefined, timing, seq, cycle)
     }
   } catch (e) {}
 }
@@ -1824,6 +2055,7 @@ async function notifyAuthLost() {
   pairingEpoch++
   cancelWarmWaiters()
   warmReadyEpoch = -1
+  warmReadyCycle = -1
   observedAssetUrls = new Set()
   observedAssetEpoch = -1
   clearInFlightFetches()
@@ -1838,6 +2070,20 @@ async function notifyAuthLost() {
 let activeRevalidation = null
 let unreachable = false
 
+function setLaunchState(state, value) {
+  if (!state || state.value === value) return
+  state.value = value
+  if (Array.isArray(state.observers)) {
+    for (const target of state.observers.slice()) setLaunchState(target, value)
+  }
+}
+function linkLaunchState(target, source) {
+  if (!target || !source || target === source) return
+  if (!Array.isArray(source.observers)) source.observers = []
+  if (source.observers.indexOf(target) === -1) source.observers.push(target)
+  if (source.value && target.value !== source.value) setLaunchState(target, source.value)
+}
+
 function parseServerTimingMeta(raw) {
   const out = { path: '', edge: '', home: '', cache: '' }
   const re = /zr-(edge|home|path|cache)\s*;\s*desc="([^"]*)"/gi
@@ -1846,7 +2092,7 @@ function parseServerTimingMeta(raw) {
     const key = m[1].toLowerCase()
     const value = m[2]
     if (key === 'edge' || key === 'home') {
-      if (/^[a-z0-9][a-z0-9-]{0,31}$/i.test(value)) out[key] = value
+      if (/^[a-z0-9][a-z0-9-]{0,47}$/.test(value)) out[key] = value
     } else if (key === 'path') {
       if (value === 'hosted' || value === 'lan') out.path = value
     } else if (key === 'cache') {
@@ -1887,12 +2133,28 @@ function applyLaunchContextToHtml(html, info) {
   if (!m) return source
   let tag = m[0]
   const attrsText = tag.slice(1, -1)
+  const hasTiming = Boolean(info && info.serverTiming)
   const parsed = parseServerTimingMeta(info && info.serverTiming)
-  const path = parsed.path || readHtmlAttr(attrsText, 'data-zr-path') || 'lan'
-  const edge = parsed.edge || readHtmlAttr(attrsText, 'data-zr-edge') || ''
-  const home = parsed.home || readHtmlAttr(attrsText, 'data-zr-home') || ''
+  let path = readHtmlAttr(attrsText, 'data-zr-path') || 'lan'
+  let edge = readHtmlAttr(attrsText, 'data-zr-edge') || ''
+  let home = readHtmlAttr(attrsText, 'data-zr-home') || ''
+  if (hasTiming) {
+    edge = parsed.edge || ''
+    home = parsed.home || ''
+    path = parsed.path || (edge || home ? 'hosted' : 'lan')
+  }
+  if (path !== 'hosted' && path !== 'lan') path = 'lan'
+  if (edge && !/^[a-z0-9][a-z0-9-]{0,47}$/.test(edge)) edge = ''
+  if (home && !/^[a-z0-9][a-z0-9-]{0,47}$/.test(home)) home = ''
+  if (path === 'lan') {
+    edge = ''
+    home = ''
+  }
   const cache = info && info.cache === 'cached' ? 'cached' : 'live'
   const timing = info && info.serverTiming ? String(info.serverTiming) : readHtmlAttr(attrsText, 'data-zr-timing')
+  const etag = info && Object.prototype.hasOwnProperty.call(info, 'etag')
+    ? String(info.etag || '')
+    : readHtmlAttr(attrsText, 'data-zr-etag')
   tag = setAttrOnOpeningTag(tag, 'data-zr-path', path)
   tag = setAttrOnOpeningTag(tag, 'data-zr-cache', cache)
   if (edge) tag = setAttrOnOpeningTag(tag, 'data-zr-edge', edge)
@@ -1901,6 +2163,8 @@ function applyLaunchContextToHtml(html, info) {
   else tag = removeAttrOnOpeningTag(tag, 'data-zr-home')
   if (timing) tag = setAttrOnOpeningTag(tag, 'data-zr-timing', timing)
   else tag = removeAttrOnOpeningTag(tag, 'data-zr-timing')
+  if (etag) tag = setAttrOnOpeningTag(tag, 'data-zr-etag', etag)
+  else tag = removeAttrOnOpeningTag(tag, 'data-zr-etag')
   return source.slice(0, m.index) + tag + source.slice(m.index + m[0].length)
 }
 function shellResponseHeaders(meta, info) {
@@ -1915,15 +2179,19 @@ function shellResponseHeaders(meta, info) {
   if (meta && meta.assets !== undefined && meta.assets !== null) headers['X-DSH-SW-Assets'] = meta.assets
   return headers
 }
-function launchMetaMessage(serverTiming, cache) {
+function launchMetaMessage(serverTiming, cache, etag) {
+  const hasTiming = Boolean(serverTiming)
   const parsed = parseServerTimingMeta(serverTiming)
+  let path = parsed.path
+  if (!path && hasTiming) path = parsed.edge || parsed.home ? 'hosted' : 'lan'
   return {
     type: 'dsh-pwa-launch-meta',
     cache: cache === 'cached' ? 'cached' : 'live',
     serverTiming: String(serverTiming || ''),
-    path: parsed.path,
+    path: path,
     edge: parsed.edge,
-    home: parsed.home
+    home: parsed.home,
+    etag: String(etag || '')
   }
 }
 
@@ -1943,8 +2211,9 @@ async function loadCachedLaunchContext(epoch) {
   } catch (e) { return { etag: null, urls: [], bootSig: '', serverTiming: '' } }
 }
 
-async function revalidateAppShell(handoff, cachedEtag) {
+async function revalidateAppShell(handoff, cachedEtag, state) {
   const epoch = pairingEpoch
+  if (state) setLaunchState(state, 'checking')
   const rootUrl = self.location.origin + '/'
   const rootReq = typeof Request === 'function'
     ? new Request(rootUrl, { credentials: 'same-origin', cache: 'no-store', headers: { accept: 'text/html' } })
@@ -1962,6 +2231,7 @@ async function revalidateAppShell(handoff, cachedEtag) {
     // The installed start_url keeps its one-use ticket. A paired phone
     // needs only the root check. Redeem only for a missing device cookie.
     if (handoff && res && res.status === 401) {
+      if (state) setLaunchState(state, 'auth-recovering')
       try {
         await fetch(handoff)
         if (epoch !== pairingEpoch) return null
@@ -1971,6 +2241,7 @@ async function revalidateAppShell(handoff, cachedEtag) {
     if (epoch !== pairingEpoch) return null
     if (!res) return { status: 'invalid' }
     if (res.status === 401 || res.status === 403) {
+      if (state) setLaunchState(state, 'revoked')
       await notifyAuthLost()
       return { status: 'revoked' }
     }
@@ -1998,6 +2269,7 @@ async function revalidateAppShell(handoff, cachedEtag) {
       return { status: 'fresh', shell, serverTiming }
     }
     if (text.indexOf('data-dsh-tap-through') === -1) {
+      if (state) setLaunchState(state, 'revoked')
       await notifyAuthLost()
       return { status: 'revoked' }
     }
@@ -2023,31 +2295,46 @@ function notifyEntryMismatch(event, current) {
   }
   if (data.bootSig && data.bootSig !== String(current.bootSig || '')) mismatch = true
   if (!mismatch) return
-  const payload = { type: 'dsh-pwa-entry-changed' }
+  const payload = {
+    type: 'dsh-pwa-entry-changed',
+    bootSig: String(current.bootSig || ''),
+    entry: entryUrlFromUrls(urls),
+    etag: String(current.etag || '')
+  }
   if (event.source && typeof event.source.postMessage === 'function') event.source.postMessage(payload)
   else broadcastToClients(payload)
 }
 
-async function refreshCachedLaunchMeta(epoch, current) {
+async function refreshCachedLaunchMeta(epoch, current, docSeq) {
+  const seq = typeof docSeq === 'number' ? docSeq : ++launchDocSeq
   try {
-    const cache = await caches.open(NAV_CACHE)
-    if (epoch !== pairingEpoch) return
-    const cached = await cache.match(APP_SHELL_KEY)
-    if (epoch !== pairingEpoch || !cached) return
-    const oldTiming = responseHeader(cached, 'server-timing') || ''
-    if (oldTiming === current.serverTiming) return
-    const text = await cached.text()
-    if (epoch !== pairingEpoch) return
-    const updated = applyLaunchContextToHtml(text, { cache: 'cached', serverTiming: current.serverTiming })
-    const headers = { 'Content-Type': 'text/html; charset=utf-8', 'X-DSH-SW-Shell': '1' }
-    const assets = responseHeader(cached, 'x-dsh-sw-assets')
-    if (assets !== null && assets !== undefined) headers['X-DSH-SW-Assets'] = assets
-    const etag = responseHeader(cached, 'etag')
-    if (etag) headers['ETag'] = etag
-    if (current.serverTiming) headers['Server-Timing'] = current.serverTiming
-    await cache.put(APP_SHELL_KEY, new Response(updated, { headers }))
-    if (epoch !== pairingEpoch) return
-    await broadcastToClients(launchMetaMessage(current.serverTiming, 'cached'))
+    await serializeNavCacheWrite(async () => {
+      if (!launchDocOrderOk(epoch, seq)) return
+      const cache = await caches.open(NAV_CACHE)
+      if (!launchDocOrderOk(epoch, seq)) return
+      const cached = await cache.match(APP_SHELL_KEY)
+      if (epoch !== pairingEpoch || !cached || seq < latestCommittedDocSeq) return
+      const cachedEtag = responseHeader(cached, 'etag')
+      if (!current.etag || !cachedEtag || !weakEtagEquals(cachedEtag, current.etag)) return
+      const oldTiming = responseHeader(cached, 'server-timing') || ''
+      if (oldTiming === current.serverTiming) return
+      const text = await cached.text()
+      if (epoch !== pairingEpoch || seq < latestCommittedDocSeq) return
+      const updated = applyLaunchContextToHtml(text, {
+        cache: 'cached',
+        serverTiming: current.serverTiming,
+        etag: current.etag
+      })
+      const headers = { 'Content-Type': 'text/html; charset=utf-8', 'X-DSH-SW-Shell': '1' }
+      const assets = responseHeader(cached, 'x-dsh-sw-assets')
+      if (assets !== null && assets !== undefined) headers['X-DSH-SW-Assets'] = assets
+      headers['ETag'] = current.etag
+      if (current.serverTiming) headers['Server-Timing'] = current.serverTiming
+      await cache.put(APP_SHELL_KEY, new Response(updated, { headers }))
+      if (epoch !== pairingEpoch || seq < latestCommittedDocSeq) return
+      latestCommittedDocSeq = Math.max(latestCommittedDocSeq, seq)
+      await broadcastToClients(launchMetaMessage(current.serverTiming, 'cached', current.etag))
+    })
   } catch (e) {}
 }
 
@@ -2055,6 +2342,9 @@ async function refreshCachedLaunchMeta(epoch, current) {
 // but a blocked cache or speculative fetch must not consume the launch deadline.
 function refreshAppShell(event, handoff, launchContext) {
   const epoch = pairingEpoch
+  const docSeq = launchContext && typeof launchContext.docSeq === 'number' ? launchContext.docSeq : ++launchDocSeq
+  const cycle = launchContext && typeof launchContext.warmCycle === 'number' ? launchContext.warmCycle : warmCycle
+  const launchState = launchContext && launchContext.state ? launchContext.state : { value: 'checking' }
   const contextPromise = launchContext
     ? Promise.resolve({
         etag: launchContext.etag || null,
@@ -2070,53 +2360,57 @@ function refreshAppShell(event, handoff, launchContext) {
     let shared = activeRevalidation
     if (shared && (shared.etag !== etag || shared.epoch !== epoch)) shared = null
     if (!shared) {
-      const promise = revalidateAppShell(handoff, etag).catch(() => null).finally(() => {
+      const promise = revalidateAppShell(handoff, etag, launchState).catch(() => null).finally(() => {
         if (activeRevalidation && activeRevalidation.promise === promise) activeRevalidation = null
       })
-      activeRevalidation = { etag: etag, epoch: epoch, promise: promise }
+      activeRevalidation = { etag: etag, epoch: epoch, promise: promise, state: launchState }
       shared = activeRevalidation
       created = true
+    } else {
+      linkLaunchState(launchState, shared.state)
     }
     return shared.promise.then((current) => ({ current: current, ctx: ctx }))
   })
   const checked = rawChecked.then(({ current, ctx }) => {
     if (!current) return current
     if (epoch !== pairingEpoch) return null
+    let result = current
     if (current.status === 'unchanged') {
-      if (!ctx || !ctx.etag || current.etag !== ctx.etag) return { status: 'invalid' }
-      return Object.assign({}, current, {
+      if (!ctx || !ctx.etag || current.etag !== ctx.etag) result = { status: 'invalid' }
+      else result = Object.assign({}, current, {
         urls: ctx.urls,
         bootSig: ctx.bootSig,
         serverTiming: current.serverTiming || ctx.serverTiming || ''
       })
     }
-    return current
+    return Object.assign({}, result, { docSeq, warmCycle: cycle })
   })
   const background = checked.then(async (current) => {
     if (!current) return
     if (epoch !== pairingEpoch) return
     if (current.status === 'unchanged') {
-      notifyEntryMismatch(event, { urls: current.urls, bootSig: current.bootSig })
+      notifyEntryMismatch(event, { urls: current.urls, bootSig: current.bootSig, etag: current.etag })
       if (created && unreachable) {
         unreachable = false
         await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'reachable' })
         if (epoch !== pairingEpoch) return
       }
-      if (created && current.serverTiming) await refreshCachedLaunchMeta(epoch, current)
+      if (created && current.serverTiming) await refreshCachedLaunchMeta(epoch, current, docSeq)
       if (epoch !== pairingEpoch) return
-      if (observedAssetsForEpoch(epoch).length > 0) await prewarmImmutableUrls([], epoch)
+      if (!launchDocOrderOk(epoch, docSeq)) return
+      await prewarmImmutableUrls(current.urls || [], epoch, undefined, undefined, cycle, docSeq)
       return
     }
     if (current.status !== 'fresh' || !current.shell) return
     const shell = current.shell
-    notifyEntryMismatch(event, { urls: shell.urls, bootSig: shell.bootSig })
+    notifyEntryMismatch(event, { urls: shell.urls, bootSig: shell.bootSig, etag: shell.etag })
     if (!created) return
     if (unreachable) {
       unreachable = false
       await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'reachable' })
       if (epoch !== pairingEpoch) return
     }
-    await cacheAppShell(shell, true, epoch, undefined, undefined, current.serverTiming || shell.serverTiming || '')
+    await cacheAppShell(shell, true, epoch, undefined, undefined, current.serverTiming || shell.serverTiming || '', docSeq, cycle)
   })
   if (event && typeof event.waitUntil === 'function') event.waitUntil(background)
   return checked
@@ -2232,8 +2526,10 @@ function raceLaunchCheck(promise, ms) {
   })
 }
 
-async function serveCachedLaunch(cached, handoff, event) {
+async function serveCachedLaunch(cached, handoff, event, docSeq, warmCycleId) {
   const epoch = pairingEpoch
+  const seq = typeof docSeq === 'number' ? docSeq : ++launchDocSeq
+  const cycle = typeof warmCycleId === 'number' ? warmCycleId : warmCycle
   const retry = '<script>location.replace("/?__dsh_pwa_retry=1")</script>'
   const verified = '<script>if(window.__DSH_PWA__)window.__DSH_PWA__.shellChecked=true</script>'
   const cachedEtag = responseHeader(cached, 'etag')
@@ -2246,26 +2542,49 @@ async function serveCachedLaunch(cached, handoff, event) {
   try { html = await cached.text() } catch (e) { return staleAuthResponse() }
   if (epoch !== pairingEpoch) return new Response(retry, { headers: retryHeaders })
   const cachedInfo = describeAppShell(html, cachedEtag)
-  rememberActiveBoot(html, false)
+  if (seq >= latestCommittedDocSeq) rememberActiveBoot(html, false)
   const parts = cachedInfo.parts
   const hasValidStructure = Boolean(parts)
   const retryBody = () => new Response(parts ? parts.splash + retry + parts.suffix : retry, { headers: retryHeaders })
+  const launchState = { value: 'checking' }
   const checked = refreshAppShell(event, handoff, {
     etag: cachedEtag,
     urls: cachedInfo.urls,
     bootSig: cachedInfo.bootSig,
-    serverTiming: cachedTiming
+    serverTiming: cachedTiming,
+    docSeq: seq,
+    warmCycle: cycle,
+    state: launchState
   })
   const race = await raceLaunchCheck(checked, LAUNCH_RACE_MS)
   if (epoch !== pairingEpoch) return retryBody()
-  const current = race.timedOut ? null : race.value
+  let current = race.timedOut ? null : race.value
+  let authRecoveringSeen = false
+  if (race.timedOut) {
+    if (launchState.value === 'auth-recovering') {
+      authRecoveringSeen = true
+      current = await checked
+      if (epoch !== pairingEpoch) return retryBody()
+    } else if (launchState.value === 'revoked') {
+      return retryBody()
+    }
+  }
+  if (!current && launchState.value === 'auth-recovering') {
+    authRecoveringSeen = true
+    current = await checked
+    if (epoch !== pairingEpoch) return retryBody()
+  }
+  if (!current && launchState.value === 'revoked') return retryBody()
   if (current && current.status === 'revoked') return retryBody()
   if (current && current.status === 'invalid') return retryBody()
   if (current && current.status === 'fresh' && current.shell) {
     const timing = current.serverTiming || current.shell.serverTiming || ''
-    if (current.shell.boot) rememberValidBoot(current.shell.boot)
-    else if (current.shell.html && String(current.shell.html).indexOf('id="root"') !== -1) invalidateActiveBoot()
-    const freshHtml = applyLaunchContextToHtml(current.shell.html, { cache: 'live', serverTiming: timing })
+    applyShellActiveBoot(current.shell, epoch, seq)
+    const freshHtml = applyLaunchContextToHtml(current.shell.html, {
+      cache: 'live',
+      serverTiming: timing,
+      etag: current.shell.etag || ''
+    })
     const body = insertShellCheckedMarker(freshHtml, verified)
     return new Response(body, {
       status: 200,
@@ -2275,20 +2594,31 @@ async function serveCachedLaunch(cached, handoff, event) {
   if (current && current.status === 'unchanged') {
     if (!cachedEtag || current.etag !== cachedEtag || !hasValidStructure) return retryBody()
     const timing = current.serverTiming || cachedTiming
-    const cachedHtml = applyLaunchContextToHtml(cachedInfo.html, { cache: 'cached', serverTiming: timing })
+    const cachedHtml = applyLaunchContextToHtml(cachedInfo.html, {
+      cache: 'cached',
+      serverTiming: timing,
+      etag: current.etag || cachedEtag || ''
+    })
     const body = insertShellCheckedMarker(cachedHtml, verified)
     return new Response(body, {
       headers: shellResponseHeaders({ etag: cachedEtag, assets: cachedAssets }, { cache: 'cached', serverTiming: timing })
     })
   }
+  if (authRecoveringSeen) return retryBody()
   if (!hasValidStructure) return retryBody()
-  const fallbackHtml = applyLaunchContextToHtml(cachedInfo.html, { cache: 'cached', serverTiming: cachedTiming })
+  const fallbackHtml = applyLaunchContextToHtml(cachedInfo.html, {
+    cache: 'cached',
+    serverTiming: cachedTiming,
+    etag: cachedEtag || ''
+  })
   return new Response(fallbackHtml, {
     headers: shellResponseHeaders({ etag: cachedEtag, assets: cachedAssets }, { cache: 'cached', serverTiming: cachedTiming })
   })
 }
 async function handleAppShellNavigation(req, url, event) {
   const epoch = pairingEpoch
+  const cycle = beginLaunchCycle()
+  const docSeq = ++launchDocSeq
   const retryNavigation = Boolean(url.searchParams && url.searchParams.has('__dsh_pwa_retry'))
   if (!retryNavigation) {
     try {
@@ -2298,17 +2628,25 @@ async function handleAppShellNavigation(req, url, event) {
       if (epoch !== pairingEpoch) return staleAuthResponse()
       if (cached) {
         const hasHandoffToken = url.pathname === '/lan-gate/pwa-handoff' && url.searchParams && url.searchParams.has('t')
-        return await serveCachedLaunch(cached, hasHandoffToken ? req : null, event)
+        return await serveCachedLaunch(cached, hasHandoffToken ? req : null, event, docSeq, cycle)
       }
     } catch (e) {}
   }
   if (url.pathname === '/lan-gate/pwa-handoff') {
-    return networkFirstNavigation(req)
+    const handoffRes = await networkFirstNavigation(req)
+    if (retryNavigation && handoffRes && (handoffRes.status === 401 || handoffRes.status === 403)) {
+      await notifyAuthLost()
+    }
+    return handoffRes
   }
   const res = await networkFirstNavigation(req)
+  if (retryNavigation && res && (res.status === 401 || res.status === 403)) {
+    await notifyAuthLost()
+    return res
+  }
   if (epoch !== pairingEpoch) return staleAuthResponse()
   if (res && res.ok && isHtmlResponse(res) && typeof res.clone === 'function') {
-    const p = storeAppShellIfValid(res.clone())
+    const p = storeAppShellIfValid(res.clone(), docSeq, cycle)
     if (event && typeof event.waitUntil === 'function') event.waitUntil(p)
     else p.catch(() => {})
   }

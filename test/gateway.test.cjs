@@ -1479,7 +1479,7 @@ test('gateway + inject.js: one shell handles failed boot, blank root recovery an
   for (const obs of observers) { if (!obs.disconnected) obs.cb() }
   assert.strictEqual(findById(body, 'dsh-zen-boot'), null)
 
-  assert.ok(timers.find((t) => t.ms === 20000).cleared, 'a completed boot cancels the slow message')
+  assert.ok(timers.find((t) => t.ms === 12000).cleared, 'a completed boot cancels the slow message')
   // A transient empty root should never cover a recovered workspace.
   realChild.remove()
   notify()
@@ -1823,7 +1823,7 @@ test('gateway: plugin-delta rejects cross-chunk oversized bodies, dedupes entrie
   const headers = { ...REMOTE_HEADERS, cookie: paired.cookie }
   await request(SHARED_PORT, { path: '/', headers: { ...headers, accept: 'text/html' } })
 
-  const oversizedBody = JSON.stringify([{ id: 'dup-a', rev: '1111aaaa' }]) + ' '.repeat(8300)
+  const oversizedBody = JSON.stringify([{ id: 'dup-a', rev: '1111aaaa' }]) + ' '.repeat(34000)
   const oversized = await new Promise((resolve, reject) => {
     const req = http.request({
       host: '127.0.0.1', port: SHARED_PORT, method: 'POST', path: '/lan-gate/plugin-delta',
@@ -4226,6 +4226,7 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
   boot.appendChild(msg); boot.appendChild(retry); boot.appendChild(debug)
   const root = makeEl('div'); root.id = 'root'
   body.appendChild(boot); body.appendChild(root)
+  const scriptEl = { src: 'https://d.example/assets/index-HashOne1.js' }
   const document = {
     readyState: 'loading',
     documentElement: { getAttribute: () => null },
@@ -4238,7 +4239,7 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
     querySelector: (sel) => {
       if (sel === '[data-mobile-nav="home"]') return body._findByAttr('data-mobile-nav', 'home')
       if (sel === '[data-act="retry"]') return body._findByAttr('data-act', 'retry')
-      if (sel === 'script[type="module"][src]') return null
+      if (sel === 'script[type="module"][src]') return scriptEl
       return null
     }
   }
@@ -4304,7 +4305,7 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
   assert.strictEqual(boot.getAttribute('data-state'), 'starting')
   assert.strictEqual(retry.hidden, true)
   // Advance to the slow phase with a healthy background check.
-  const slowTimer = timers.findLast((t) => !t.cleared && t.ms === 20000)
+  const slowTimer = timers.findLast((t) => !t.cleared && t.ms === 12000)
   assert.ok(slowTimer)
   slowTimer.cleared = true
   slowTimer.fn()
@@ -4326,9 +4327,23 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
   assert.strictEqual(retry.disabled, false)
   assert.strictEqual(retry.textContent, '重试')
   assert.match(msg.textContent, /仍无法连接/)
+  // A synchronous navigation throw restores the complete retry button state.
+  const replaceOk = win.location.replace
+  win.location.replace = () => { throw new Error('sync-navigation-failure') }
+  retry.listeners.click[0]()
+  assert.strictEqual(navigations.length, 1, 'a synchronous throw cannot navigate twice')
+  assert.strictEqual(retry.disabled, false)
+  assert.strictEqual(retry.textContent, '重试')
+  assert.notStrictEqual(boot.getAttribute('data-state'), 'retrying')
+  win.location.replace = replaceOk
   // Debug line follows SW launch-meta messages.
   swEmit({ type: 'dsh-pwa-launch-meta', cache: 'cached', serverTiming: 'zr-edge;desc="tw-9", zr-home;desc="sj-8", zr-path;desc="hosted"' })
   assert.strictEqual(debug.textContent, 'tw-9 → sj-8 · 缓存命中')
+  swEmit({ type: 'dsh-pwa-launch-meta', cache: 'live', serverTiming: 'zr-path;desc="lan"' })
+  assert.strictEqual(debug.textContent, 'LAN · 实时获取', 'LAN timing replaces the whole route metadata')
+  assert.strictEqual(boot.getAttribute('data-zr-edge'), null, 'stale hosted edge id is cleared')
+  assert.strictEqual(boot.getAttribute('data-zr-home'), null, 'stale hosted home id is cleared')
+  assert.strictEqual(boot.getAttribute('data-zr-path'), 'lan')
   // Mount real UI then simulate a short blank during a session switch.
   const home = makeEl('div')
   home.setAttribute('data-mobile-nav', 'home')
@@ -4368,11 +4383,49 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
   confirm2.cleared = true
   confirm2.fn()
   assert.strictEqual(findById(body, 'dsh-zen-boot'), boot, 'a persistent blank restores the shell')
+  // Mount real UI and deliver a same-version shell-updated broadcast: no extra reload.
+  const home2 = makeEl('div')
+  home2.setAttribute('data-mobile-nav', 'home')
+  home2.setAttribute('aria-hidden', 'false')
+  home2.setAttribute('aria-busy', 'false')
+  const row2 = makeEl('button')
+  row2.setAttribute('data-mobile-nav', 'home-row')
+  home2.appendChild(row2)
+  root.appendChild(home2)
+  for (const obs of observers) { if (!obs.disconnected) obs.cb() }
+  assert.strictEqual(findById(body, 'dsh-zen-boot'), null)
+  win.__DSH_BOOT__ = {
+    rev: 'g-new',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: '' }],
+    batches: []
+  }
+  boot.setAttribute('data-zr-etag', 'W/"v-new"')
+  navigations.length = 0
+  const matchingSig = JSON.stringify({
+    rev: 'g-new',
+    release: null,
+    entries: [['pkg-a', 'aaaa1111', '']],
+    batches: []
+  })
+  swEmit({
+    type: 'dsh-pwa-shell-updated',
+    bootSig: matchingSig,
+    entry: 'https://d.example/assets/index-HashOne1.js',
+    etag: 'W/"v-new"'
+  })
+  assert.strictEqual(navigations.length, 0, 'the page running the target version skips the same-version reload even after mount')
+  swEmit({
+    type: 'dsh-pwa-shell-updated',
+    bootSig: 'older-version',
+    entry: 'https://d.example/assets/index-OldHash1.js',
+    etag: 'W/"old"'
+  })
+  assert.deepStrictEqual(navigations, ['/?__dsh_pwa_retry=1'], 'an older tab is still refreshed by the broadcast')
 })
 
 test('gateway + inject.js: warm-shell waits for the same-origin WebSocket to open (10s fallback)', async () => {
   const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
-  for (const mode of ['ws', 'fallback']) {
+  for (const mode of ['ws', 'fallback', 'auth-lost']) {
     const posted = []
     const docListeners = {}
     const swListeners = {}
@@ -4486,6 +4539,18 @@ test('gateway + inject.js: warm-shell waits for the same-origin WebSocket to ope
     assert.ok(ws instanceof FakeWebSocket)
     assert.ok(!posted.some((m) => m.type === 'dsh-warm-shell'), mode + ': warm-shell stays queued before WS open')
     assert.ok(!posted.some((m) => m.type === 'dsh-pwa-shell-ready'), mode + ': ready signal stays queued before WS open')
+    if (mode === 'auth-lost') {
+      const fallback = timers.find((t) => !t.cleared && t.ms === 10000)
+      assert.ok(fallback, 'a 10s fallback timer is armed before revocation')
+      for (const fn of swListeners.message || []) fn({ data: { type: 'dsh-pwa-auth-lost' } })
+      assert.strictEqual(fallback.cleared, true, 'auth loss cancels the 10s warm fallback timer')
+      ws.readyState = 1
+      for (const fn of ws.openListeners) fn()
+      fallback.fn()
+      assert.ok(!posted.some((m) => m.type === 'dsh-pwa-shell-ready'), 'a late WS open cannot send ready after auth loss')
+      assert.ok(!posted.some((m) => m.type === 'dsh-warm-shell'), 'a late 10s callback cannot send warm-shell after auth loss')
+      continue
+    }
     if (mode === 'ws') {
       ws.readyState = 1
       for (const fn of ws.openListeners) fn()
@@ -4499,4 +4564,68 @@ test('gateway + inject.js: warm-shell waits for the same-origin WebSocket to ope
     assert.ok(warm, mode + ': warm-shell is sent once ready')
     assert.ok(Array.isArray(warm.assets))
   }
+})
+
+test('gateway: 256-entry plugin batches and long-id delta bodies are accepted while 257 is rejected', async () => {
+  const entries = Array.from({ length: 256 }, (_, i) => {
+    const id = 'pkg-' + String(i).padStart(3, '0') + '-' + 'x'.repeat(12)
+    const rev = (i + 1).toString(16).padStart(8, '0')
+    return { id, rev, url: 'plugins/??' + id + '/client.js&rev=' + rev }
+  })
+  const manifestFor = (list) => ({
+    rev: 'g-256',
+    entries: list,
+    batches: [{
+      phase: 'application',
+      url: 'plugins/??' + list.map((e) => e.id + '/client.js').join(',') + '&rev=feed0001',
+      rev: 'feed0001',
+      entries: list.map((e) => e.id)
+    }]
+  })
+  let currentList = entries
+  sharedHandler = (req, res) => {
+    const u = String(req.url || '')
+    if (u === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><html><head><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(manifestFor(currentList)) + '</script></head><body><div id="root"></div></body></html>')
+      return
+    }
+    const single = /^\/plugins\/\?\?(.+)\/client\.js&rev=[0-9a-f]+$/i.exec(u)
+    if (single) {
+      let id = single[1]
+      try { id = decodeURIComponent(id) } catch {}
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end('/*' + id + '*/')
+      return
+    }
+    res.writeHead(404, { 'content-type': 'text/plain' })
+    res.end('missing')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm256-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie }
+  await request(SHARED_PORT, { path: '/', headers: { ...headers, accept: 'text/html' } })
+  const delta = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers,
+    body: entries.map((e) => ({ id: e.id, rev: e.rev }))
+  })
+  assert.strictEqual(delta.status, 200)
+  const payload = zlib.gunzipSync(delta.raw).toString('utf8')
+  assert.ok(payload.startsWith('/*' + entries[0].id + '*/'))
+  assert.ok(payload.includes('/*' + entries[255].id + '*/'))
+  assert.strictEqual(JSON.parse(delta.headers['x-dsh-part-meta']).length, 256)
+  assert.strictEqual(delta.headers['x-dsh-part-lengths'].split(',').length, 256)
+
+  const entries257 = entries.concat([{ id: 'pkg-256-extra', rev: '99999999', url: 'plugins/??pkg-256-extra/client.js&rev=99999999' }])
+  currentList = entries257
+  await request(SHARED_PORT, { path: '/', headers: { ...headers, accept: 'text/html' } })
+  const tooMany = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers,
+    body: entries257.map((e) => ({ id: e.id, rev: e.rev }))
+  })
+  assert.strictEqual(tooMany.status, 413)
+  assert.match(tooMany.body, /payload-too-large/)
 })

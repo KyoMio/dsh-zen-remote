@@ -6,7 +6,7 @@ export const HOSTED_DEFAULT_WINDOW_BYTES = 512 * 1024
 export const HOSTED_MAX_WINDOW_BYTES = 1024 * 1024
 export const HOSTED_CREDIT_THRESHOLD_RATIO = 0.5
 export const HOSTED_MAX_CONNS_PER_DEVICE = 32
-export const HOSTED_RELAY_ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/i
+export const HOSTED_RELAY_ID_RE = /^[a-z0-9][a-z0-9-]{0,47}$/
 
 export const HostedFrameType = {
   OPEN: 0x01,

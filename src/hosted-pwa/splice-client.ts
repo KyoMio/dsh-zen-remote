@@ -9,6 +9,7 @@ import {
   HostedFrameType,
   decodeHostedFrame,
   encodeHostedFrame,
+  isHostedRelayId,
   parseOpenPayload,
 } from './protocol.js'
 
@@ -212,9 +213,9 @@ export class HostedSpliceClient {
       clearConnectTimer()
       if (stream.closed) { socket.destroy(); return }
       const prefaceTag = meta.transport === 'plain-http' ? 'ZRH1P' : 'ZRH1'
-      const ingressToken = meta.ingressRelayId || '-'
-      const homeToken = meta.homeRelayId || '-'
-      const hasRelayPath = Boolean(meta.ingressRelayId || meta.homeRelayId)
+      const ingressToken = meta.ingressRelayId && isHostedRelayId(meta.ingressRelayId) ? meta.ingressRelayId : '-'
+      const homeToken = meta.homeRelayId && isHostedRelayId(meta.homeRelayId) ? meta.homeRelayId : '-'
+      const hasRelayPath = ingressToken !== '-' || homeToken !== '-'
       const signed = hasRelayPath
         ? `${meta.routeId}|${meta.generation}|${meta.clientIp}|${ingressToken}|${homeToken}`
         : `${meta.routeId}|${meta.generation}|${meta.clientIp}`
