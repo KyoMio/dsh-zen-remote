@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process'
 import { CLIENT_PEER_PAIRING_ROUTE } from '../client-routes.js'
 import { OFFICIAL_PAIRING_ORIGIN } from '../official-pairing-origin.js'
+import { probeEdgeSampleResult, validateEdgeProbeOrigin } from '../peer/edge-relay.js'
+import type { EdgeProbePingImpl } from '../peer/edge-relay.js'
 import type { CliExecutionContext } from './context.js'
 import type { CliTranslator } from './i18n.js'
 import { plainOf } from './commands-status.js'
@@ -45,7 +47,6 @@ export type OfficialPairingOutcome =
     }
 
 const DEFAULT_OAUTH_POLL_INTERVAL_MS = 1000
-const RELAY_PROBE_TIMEOUT_MS = 1500
 const RELAY_ID_RE = /^[a-z0-9][a-z0-9-]{0,47}$/u
 
 function stringOf(row: ServerRow | null | undefined, field: string): string {
@@ -117,37 +118,53 @@ export function openBrowserUrlDefault(
   })
 }
 
+function relayFetchPing(fetchImpl: typeof fetch, origin: string): EdgeProbePingImpl {
+  return async (url, options) => {
+    if (url.origin !== origin) return null
+    const timeout = AbortSignal.timeout(options.timeoutMs)
+    const signal = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout])
+    try {
+      const started = performance.now()
+      const response = await fetchImpl(new URL('/edge/v1/ping', url), {
+        credentials: 'omit',
+        redirect: 'error',
+        referrerPolicy: 'no-referrer',
+        cache: 'no-store',
+        signal,
+      })
+      if (!response.ok) {
+        try { await response.body?.cancel() } catch {}
+        return null
+      }
+      const rttMs = Math.max(0, performance.now() - started)
+      const relayId = response.headers.get('x-zr-relay-id')
+      const egressTag = response.headers.get('x-zr-egress-tag')
+      try { await response.arrayBuffer() } catch {}
+      return { rttMs, relayId, egressTag }
+    } catch {
+      return null
+    }
+  }
+}
+
 export async function probeRelayEdges(
   relays: readonly OfficialRelayDescriptor[],
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl?: typeof fetch,
   signal?: AbortSignal,
 ): Promise<RelayProbeSample[]> {
   return await Promise.all(
     relays.map(async ({ relayId, origin, name }): Promise<RelayProbeSample> => {
       const trimmedName = typeof name === 'string' && name.trim() !== '' ? name.trim() : undefined
-      try {
-        const url = new URL(origin)
-        if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.origin !== origin) {
-          return { relayId, ...(trimmedName === undefined ? {} : { name: trimmedName }), rttMs: null }
-        }
-        const timeout = AbortSignal.timeout(RELAY_PROBE_TIMEOUT_MS)
-        const probeSignal = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
-        const started = performance.now()
-        const response = await fetchImpl(new URL('/edge/v1/ping', url), {
-          credentials: 'omit',
-          redirect: 'error',
-          referrerPolicy: 'no-referrer',
-          cache: 'no-store',
-          signal: probeSignal,
-        })
-        return {
-          relayId,
-          ...(trimmedName === undefined ? {} : { name: trimmedName }),
-          rttMs: response.ok ? Math.round(performance.now() - started) : null,
-        }
-      } catch {
-        return { relayId, ...(trimmedName === undefined ? {} : { name: trimmedName }), rttMs: null }
-      }
+      const base = { relayId, ...(trimmedName === undefined ? {} : { name: trimmedName }) }
+      const parsed = validateEdgeProbeOrigin(origin, { requirePublic: true })
+      if (parsed === null) return { ...base, rttMs: null }
+      const result = await probeEdgeSampleResult(parsed.origin, {
+        expectedRelayId: relayId,
+        publicOnly: true,
+        ...(signal === undefined ? {} : { signal }),
+        ...(fetchImpl === undefined ? {} : { pingImpl: relayFetchPing(fetchImpl, parsed.origin) }),
+      })
+      return { ...base, rttMs: result.sample === null ? null : Math.round(result.sample.p50Ms) }
     }),
   )
 }
@@ -239,7 +256,7 @@ export async function runOfficialPairingFlow(
   const theme = ctx.theme ?? createCliTheme(human, ctx.env)
   const env = ctx.env ?? process.env
   const platform = ctx.platform ?? process.platform
-  const fetchImpl = ctx.fetchImpl ?? fetch
+  const fetchImpl = ctx.fetchImpl
   const openBrowser = ctx.openBrowser ?? ((url: string) => openBrowserUrlDefault(url, platform))
   const hostLabel = officialHostOf() || 'official'
 

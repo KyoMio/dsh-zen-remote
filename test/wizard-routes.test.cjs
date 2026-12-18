@@ -64,6 +64,7 @@ function wizardOptions(overrides = {}) {
     ...(overrides.tokenStore !== undefined ? { tokenStore: overrides.tokenStore } : {}),
     ...(overrides.caddy !== undefined ? { caddy: overrides.caddy } : {}),
     ...(overrides.tunnel !== undefined ? { tunnel: overrides.tunnel } : {}),
+    ...(overrides.probeRelays !== undefined ? { probeRelays: overrides.probeRelays } : {}),
   }
 }
 
@@ -204,6 +205,124 @@ test('POST placeholders answer 501 only after same-origin passes; cross-site is 
   })
   assert.equal(cross.status, 403)
   assert.equal(JSON.parse(cross.body).error.code, 'origin-rejected')
+})
+
+test('relay-probe route: via wall, same-origin, strict whitelist validation, and Node probe response', async () => {
+  const calls = []
+  const outcomes = [{
+    relayId: 'hk-1',
+    name: 'Hong Kong',
+    rttMs: 42,
+    p50Ms: 42,
+    rttvarMs: 2,
+    lossRate: 0,
+    scoreMs: 46,
+    egressTag: '0123456789ab',
+    identityVerified: true,
+  }]
+  const { server, port } = await serve(wizard.createWizardHandler(wizardOptions({
+    probeRelays: async (targets, options) => {
+      calls.push({ targets, hasSignal: options.signal instanceof AbortSignal })
+      return outcomes
+    },
+  })))
+  try {
+    const route = wizard.WIZARD_RELAY_PROBE_ROUTE
+    assert.equal(route, `${wizard.WIZARD_ROUTE_PREFIX}/relay-probe`)
+
+    const via = await request(port, {
+      method: 'POST',
+      path: route,
+      headers: { 'x-zen-remote-via': 'gateway', origin: 'https://evil.example', 'sec-fetch-site': 'cross-site' },
+      body: { relays: [] },
+    })
+    assert.equal(via.status, 403)
+    assert.equal(JSON.parse(via.body).error.code, 'via-gateway')
+
+    const cross = await request(port, {
+      method: 'POST',
+      path: route,
+      headers: { origin: 'http://evil.example' },
+      body: { relays: [] },
+    })
+    assert.equal(cross.status, 403)
+    assert.equal(JSON.parse(cross.body).error.code, 'origin-rejected')
+
+    const get = await request(port, { method: 'GET', path: route })
+    assert.equal(get.status, 405)
+    assert.equal(get.headers.allow, 'POST')
+    assert.equal(calls.length, 0, 'wall/method rejections must not touch the probe backend')
+
+    for (const raw of ['not-json', '[]', 'null']) {
+      const bad = await request(port, { method: 'POST', path: route, headers: sameOrigin(port), body: raw })
+      assert.equal(bad.status, 400, `raw body ${raw}`)
+      assert.equal(JSON.parse(bad.body).error.code, 'bad-request')
+    }
+
+    const badRelayLists = [
+      'x',
+      [{ relayId: 'hk-1', origin: 'http://127.0.0.1:18080' }],
+      [{ relayId: 'hk-1', origin: 'http://edge.example.com' }],
+      [{ relayId: 'hk-1', origin: 'https://127.0.0.1:18080' }],
+      [{ relayId: 'hk-1', origin: 'https://10.0.0.1' }],
+      [{ relayId: 'hk-1', origin: 'https://172.16.0.5' }],
+      [{ relayId: 'hk-1', origin: 'https://192.168.1.10' }],
+      [{ relayId: 'hk-1', origin: 'https://169.254.169.254' }],
+      [{ relayId: 'hk-1', origin: 'https://[::1]' }],
+      [{ relayId: 'hk-1', origin: 'https://localhost' }],
+      [{ relayId: 'hk-1', origin: 'https://edge.internal' }],
+      [{ relayId: 'hk-1', origin: 'https://edge.example.com/path' }],
+      [{ relayId: 'hk-1', origin: 'https://edge.example.com?x=1' }],
+      [{ relayId: 'hk-1', origin: 'https://user:pass@edge.example.com' }],
+      [{ relayId: 'hk-1', origin: 'https://edge.example.com:443' }],
+      [{ relayId: 'BAD ID', origin: 'https://edge.example.com' }],
+      [{ relayId: 'hk-1', origin: 'https://edge.example.com' }, { relayId: 'hk-1', origin: 'https://sg.example.com' }],
+      Array.from({ length: 33 }, (_, index) => ({ relayId: `edge-${index}`, origin: `https://edge${index}.example.com` })),
+    ]
+    for (const relays of badRelayLists) {
+      const bad = await request(port, {
+        method: 'POST',
+        path: route,
+        headers: sameOrigin(port),
+        body: { relays },
+      })
+      assert.equal(bad.status, 400, `expected bad-relays for ${JSON.stringify(relays).slice(0, 80)}`)
+      assert.equal(JSON.parse(bad.body).error.code, 'bad-relays')
+    }
+    assert.equal(calls.length, 0, 'invalid relay origins/ids must never reach the probe backend')
+
+    const empty = await request(port, {
+      method: 'POST',
+      path: route,
+      headers: sameOrigin(port),
+      body: { relays: [] },
+    })
+    assert.equal(empty.status, 200)
+    assert.deepEqual(JSON.parse(empty.body), { ok: true, probes: [] })
+    assert.equal(calls.length, 0)
+
+    const ok = await request(port, {
+      method: 'POST',
+      path: route,
+      headers: sameOrigin(port),
+      body: {
+        relays: [
+          { relayId: 'hk-1', origin: 'https://hk.example.com', name: '  Hong Kong  ' },
+          { relayId: 'sg-1', origin: 'https://sg.example.com', name: 'x'.repeat(100) },
+        ],
+      },
+    })
+    assert.equal(ok.status, 200)
+    assert.deepEqual(JSON.parse(ok.body), { ok: true, probes: outcomes })
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0].targets, [
+      { relayId: 'hk-1', origin: 'https://hk.example.com', name: 'Hong Kong' },
+      { relayId: 'sg-1', origin: 'https://sg.example.com' },
+    ])
+    assert.equal(calls[0].hasSignal, true)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
 })
 
 test('verify routes: POST starts, GET polls, the walls hold, unwired is 501', async () => {

@@ -9,6 +9,8 @@ import type { CaddyStartResult } from './caddy-process.js'
 import type { TunnelCheckResult, TunnelSetupResult } from './tunnel-orchestrator.js'
 import { projectWizardStatus, type WizardRuntimeInput } from './status.js'
 import type { VerificationCheckResult, VerificationStartResult } from './verify.js'
+import { parseWizardRelayProbeTargets, probeWizardRelayTargets } from './relay-probe.js'
+import type { WizardRelayProbeOutcome, WizardRelayProbeTarget } from './relay-probe.js'
 
 /** Prefix all wizard routes live under (one webServer prefix registration;
  * the host web server matches longest-prefix-first, so these win over the
@@ -32,6 +34,11 @@ export const WIZARD_CF_TOKEN_ROUTE = `${WIZARD_ROUTE_PREFIX}/cf-token`
 
 /** POST `{token}`: store the cloudflared connector token (GW-13a). */
 export const WIZARD_TUNNEL_TOKEN_ROUTE = `${WIZARD_ROUTE_PREFIX}/tunnel-token`
+
+/** POST `{relays}`: Node-direct B2 latency probe for the peer wizard edge
+ * selector. Only canonical public HTTPS origins are accepted; no browser or
+ * system proxy sits in front of the measurements. */
+export const WIZARD_RELAY_PROBE_ROUTE = `${WIZARD_ROUTE_PREFIX}/relay-probe`
 
 /** POST: start the managed Caddy from the saved row config; POST (stop)
  * terminates it; GET answers its three-state (GW-13a). */
@@ -114,6 +121,13 @@ export interface WizardHandlerOptions {
     start: (input: { publicUrl: unknown; probeOnly?: boolean; allowUnprobed?: boolean }) => Promise<VerificationStartResult>
     check: (options?: { code?: string }) => Promise<VerificationCheckResult>
   }
+  /** The Node-direct edge probe (B2), injected for tests. Defaults to the
+   * shared probeEdgeSampleResult over strictly validated public HTTPS
+   * origins. */
+  probeRelays?: (
+    targets: readonly WizardRelayProbeTarget[],
+    options: { signal: AbortSignal },
+  ) => Promise<WizardRelayProbeOutcome[]>
 }
 
 export type WizardHandler = (req: IncomingMessage, res: ServerResponse) => Promise<void>
@@ -297,6 +311,55 @@ export function createWizardHandler(options: WizardHandlerOptions): WizardHandle
         }
         store.writeTunnelToken(token)
         responseJson(res, 200, { ok: true, configured: true })
+        return
+      }
+      if (route === WIZARD_RELAY_PROBE_ROUTE) {
+        if (method !== 'POST') {
+          res.setHeader('Allow', 'POST')
+          responseJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: 'Use POST' } })
+          return
+        }
+        if (!sameOriginPost(req)) {
+          responseJson(res, 403, {
+            ok: false,
+            error: { code: 'origin-rejected', message: 'The request must originate from this DSH Web application' },
+          })
+          return
+        }
+        const body = await readJsonObject(req)
+        if (body === null) {
+          responseJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'request body must be a JSON object' } })
+          return
+        }
+        const targets = parseWizardRelayProbeTargets(body.relays)
+        if (targets === null) {
+          const isEn = options.getConfig().values.lang === 'en'
+          responseJson(res, 400, {
+            ok: false,
+            error: {
+              code: 'bad-relays',
+              message: isEn
+                ? 'relays must list canonical public HTTPS origins with valid relay ids'
+                : 'relays 必须列出规范的公网 HTTPS 边缘地址与合法 relayId',
+            },
+          })
+          return
+        }
+        if (targets.length === 0) {
+          responseJson(res, 200, { ok: true, probes: [] })
+          return
+        }
+        const abort = new AbortController()
+        const onClose = (): void => { if (!res.writableEnded) abort.abort() }
+        res.once('close', onClose)
+        try {
+          const probes = options.probeRelays === undefined
+            ? await probeWizardRelayTargets(targets, { signal: abort.signal })
+            : await options.probeRelays(targets, { signal: abort.signal })
+          if (!abort.signal.aborted) responseJson(res, 200, { ok: true, probes })
+        } finally {
+          res.removeListener('close', onClose)
+        }
         return
       }
       if (route.startsWith(`${WIZARD_ROUTE_PREFIX}/caddy/`)) {

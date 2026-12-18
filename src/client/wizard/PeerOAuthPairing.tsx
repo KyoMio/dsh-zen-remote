@@ -10,12 +10,14 @@ import {
   type HostedPwaPresentation,
   type PeerStatusView,
 } from '../../client-data/settings-form.ts'
+import { WIZARD_RELAY_PROBE_ROUTE } from '../../client-data/wizard.ts'
 import type { NS } from '../locales.ts'
 import { PeerSuccess, RelayProbeChips, type HostedSuccessTicket } from './PeerSuccess.tsx'
 
 declare const __zrOfficialPairingOrigin: string
 export const OFFICIAL_GATEWAY = typeof __zrOfficialPairingOrigin === 'string' ? __zrOfficialPairingOrigin : ''
 type Network = { id: string; name: string; admissionMode: 'key' | 'manual' | 'both'; frozen?: boolean | undefined }
+type RelayDescriptor = { relayId: string; origin: string; name?: string | undefined }
 type RelayProbe = { relayId: string; name?: string | undefined; rttMs: number | null }
 export type PeerOAuthStage = 'input' | 'authorize' | 'select' | 'joining' | 'online'
 
@@ -40,6 +42,71 @@ async function pairing<T>(action: string, input: Record<string, unknown> = {}, s
   const data = await res.json()
   if (!res.ok || data?.ok !== true) throw new Error(data?.error?.code ?? 'network')
   return data as T
+}
+
+async function probeRelaysOnHost(relays: readonly RelayDescriptor[], signal: AbortSignal): Promise<RelayProbe[] | null> {
+  try {
+    const res = await fetch(WIZARD_RELAY_PROBE_ROUTE, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      credentials: 'same-origin',
+      cache: 'no-store',
+      body: JSON.stringify({ relays }),
+      signal,
+    })
+    if (!res.ok) return null
+    const data = await res.json() as { ok?: unknown; probes?: unknown } | null
+    if (data?.ok !== true || !Array.isArray(data.probes)) return null
+    const byId = new Map<string, number | null>()
+    for (const item of data.probes) {
+      if (item === null || typeof item !== 'object') continue
+      const row = item as { relayId?: unknown; rttMs?: unknown; p50Ms?: unknown }
+      if (typeof row.relayId !== 'string') continue
+      const raw = typeof row.rttMs === 'number' && Number.isFinite(row.rttMs) && row.rttMs >= 0
+        ? row.rttMs
+        : (typeof row.p50Ms === 'number' && Number.isFinite(row.p50Ms) && row.p50Ms >= 0 ? row.p50Ms : null)
+      byId.set(row.relayId, raw === null ? null : Math.round(raw))
+    }
+    if (byId.size === 0 && relays.length > 0) return null
+    return relays.map(({ relayId, name }): RelayProbe => {
+      const trimmedName = typeof name === 'string' && name.trim() !== '' ? name.trim() : undefined
+      return { relayId, ...(trimmedName ? { name: trimmedName } : {}), rttMs: byId.get(relayId) ?? null }
+    })
+  } catch {
+    return null
+  }
+}
+
+async function fetchEdgePingOnce(url: URL, origin: string, timeoutMs: number, signal: AbortSignal): Promise<boolean> {
+  if (url.origin !== origin) return false
+  try {
+    const response = await fetch(new URL('/edge/v1/ping', url), {
+      credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
+      cache: 'no-store', signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+    })
+    try { await response.body?.cancel() } catch {}
+    return response.ok
+  } catch {
+    return false
+  }
+}
+
+async function probeRelaysInBrowser(relays: readonly RelayDescriptor[], signal: AbortSignal): Promise<RelayProbe[]> {
+  return await Promise.all(relays.map(async ({ relayId, origin, name }): Promise<RelayProbe> => {
+    const trimmedName = typeof name === 'string' && name.trim() !== '' ? name.trim() : undefined
+    const base = { relayId, ...(trimmedName ? { name: trimmedName } : {}) }
+    try {
+      const url = new URL(origin)
+      if (!/^https?:$/.test(url.protocol) || url.origin !== origin) return { ...base, rttMs: null }
+      const warm = await fetchEdgePingOnce(url, origin, 4000, signal)
+      if (!warm) return { ...base, rttMs: null }
+      const started = performance.now()
+      const steady = await fetchEdgePingOnce(url, origin, 2000, signal)
+      return { ...base, rttMs: steady ? Math.round(performance.now() - started) : null }
+    } catch {
+      return { ...base, rttMs: null }
+    }
+  }))
 }
 
 function hostFromOrigin(origin: string): string {
@@ -208,7 +275,7 @@ export function PeerOAuthPairing({
       return
     }
     const abort = new AbortController()
-    void pairing<{ relays: { relayId: string; origin: string; name?: string }[] }>('relays', { networkId: selected }, abort.signal)
+    void pairing<{ relays: RelayDescriptor[] }>('relays', { networkId: selected }, abort.signal)
       .then(async ({ relays }) => {
         if (abort.signal.aborted) return
         const relayKey = relays.map((entry) => `${entry.relayId}=${entry.origin}=${entry.name ?? ''}`).sort().join('|')
@@ -218,19 +285,14 @@ export function PeerOAuthPairing({
           return
         }
         setPreview(null)
-        const samples = await Promise.all(relays.map(async ({ relayId, origin, name: relayName }): Promise<RelayProbe> => {
-          const trimmedName = typeof relayName === 'string' && relayName.trim() !== '' ? relayName.trim() : undefined
-          try {
-            const url = new URL(origin)
-            if (!/^https?:$/.test(url.protocol) || url.origin !== origin) return { relayId, ...(trimmedName ? { name: trimmedName } : {}), rttMs: null }
-            const start = performance.now()
-            const response = await fetch(new URL('/edge/v1/ping', url), {
-              credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
-              cache: 'no-store', signal: AbortSignal.any([abort.signal, AbortSignal.timeout(1500)]),
-            })
-            return { relayId, ...(trimmedName ? { name: trimmedName } : {}), rttMs: response.ok ? Math.round(performance.now() - start) : null }
-          } catch { return { relayId, ...(trimmedName ? { name: trimmedName } : {}), rttMs: null } }
+        const descriptors: RelayDescriptor[] = relays.map(({ relayId, origin, name }) => ({
+          relayId,
+          origin,
+          ...(typeof name === 'string' && name.trim() !== '' ? { name: name.trim() } : {}),
         }))
+        const hostProbes = await probeRelaysOnHost(descriptors, abort.signal)
+        if (abort.signal.aborted) return
+        const samples = hostProbes ?? await probeRelaysInBrowser(descriptors, abort.signal)
         if (!abort.signal.aborted) {
           probeCache.current = { key: relayKey, retest, probes: samples }
           setPreview(samples)
