@@ -23,9 +23,16 @@
   var restartTimer = null
   var iceConnectTimer = null
   var iceDisconnectTimer = null
+  var hiddenReleaseTimer = null
+  var resumeProbeTimer = null
+  var hiddenAt = 0
   var restartAttempt = 0
   var connecting = false
   var connectToken = 0
+  var HEARTBEAT_INTERVAL_MS = 500
+  var HEARTBEAT_TIMEOUT_MS = 4500
+  var HIDDEN_RELEASE_MS = 5000
+  var RESUME_PROBE_TIMEOUT_MS = 2500
 
   var stats = {
     state: 'idle',
@@ -77,9 +84,11 @@
     return btoa(s)
   }
 
-  function fallbackToRoadB(reason, shouldRestart) {
+  function fallbackToRoadB(reason, shouldRestart, immediateRestart) {
     connectToken += 1
     clearIceTimers()
+    if (resumeProbeTimer) { clearTimeout(resumeProbeTimer); resumeProbeTimer = null }
+    if (hiddenReleaseTimer) { clearTimeout(hiddenReleaseTimer); hiddenReleaseTimer = null }
     connecting = false
     if (mode === 'direct') stats.fallbacks += 1
     mode = 'road-b'
@@ -104,12 +113,12 @@
     try { if (channel) channel.close() } catch (e) {}
     try { if (peer) peer.close() } catch (e) {}
     emitConnectionState('road-b', reason)
-    if (shouldRestart) scheduleIceRestart()
+    if (shouldRestart) scheduleIceRestart(immediateRestart === true)
   }
 
-  function scheduleIceRestart() {
+  function scheduleIceRestart(immediate) {
     if (restartTimer || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return
-    var delay = Math.min(30000, 1000 * Math.pow(2, Math.min(4, restartAttempt)))
+    var delay = immediate === true ? 0 : Math.min(30000, 1000 * Math.pow(2, Math.min(4, restartAttempt)))
     restartAttempt += 1
     stats.iceRestarts += 1
     restartTimer = setTimeout(function () {
@@ -118,12 +127,41 @@
     }, delay)
   }
 
+  function armIceDisconnectTimer(peer) {
+    if (iceDisconnectTimer) return
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    if (resumeProbeTimer) return
+    iceDisconnectTimer = setTimeout(function () {
+      iceDisconnectTimer = null
+      if (pc !== peer) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      if (resumeProbeTimer) return
+      if (peer.iceConnectionState === 'disconnected') {
+        fallbackToRoadB('ice-disconnected', true)
+      }
+    }, 2000)
+  }
+
+  function reconcileIceAfterResume() {
+    if (mode !== 'direct' || !pc) return
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    if (resumeProbeTimer) return
+    var state = pc.iceConnectionState
+    if (state === 'connected' || state === 'completed') {
+      if (iceDisconnectTimer) { clearTimeout(iceDisconnectTimer); iceDisconnectTimer = null }
+      return
+    }
+    if (state === 'disconnected') armIceDisconnectTimer(pc)
+  }
+
   function startWatchdog() {
     if (pingTimer) clearInterval(pingTimer)
     lastPongAt = Date.now()
     pingTimer = setInterval(function () {
       if (!dc || dc.readyState !== 'open') return
-      if (Date.now() - lastPongAt > 1500) {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      if (resumeProbeTimer) return
+      if (Date.now() - lastPongAt > HEARTBEAT_TIMEOUT_MS) {
         fallbackToRoadB('heartbeat-timeout', true)
         return
       }
@@ -132,18 +170,26 @@
       } catch (e) {
         fallbackToRoadB('ping-send-failed', true)
       }
-    }, 500)
+    }, HEARTBEAT_INTERVAL_MS)
   }
 
   function onDcMessage(ev) {
     var msg
     try { msg = JSON.parse(ev.data) } catch (e) { return }
+    var settledResumeProbe = false
+    if (resumeProbeTimer) {
+      clearTimeout(resumeProbeTimer)
+      resumeProbeTimer = null
+      settledResumeProbe = true
+    }
     lastPongAt = Date.now()
     var t = msg.t
     if (t === 'pong') {
+      if (settledResumeProbe) reconcileIceAfterResume()
       if (typeof msg.ts === 'number') stats.rttMs = Math.max(0, Date.now() - msg.ts)
       return
     }
+    if (settledResumeProbe) reconcileIceAfterResume()
     var id = msg.id
     if (t === 'res') {
       var h = pendingHttp.get(id)
@@ -436,14 +482,9 @@
         return
       }
       if (st === 'disconnected' && mode === 'direct' && dc && dc.readyState === 'open') {
-        if (!iceDisconnectTimer) {
-          iceDisconnectTimer = setTimeout(function () {
-            iceDisconnectTimer = null
-            if (pc === peer && peer.iceConnectionState === 'disconnected') {
-              fallbackToRoadB('ice-disconnected', true)
-            }
-          }, 2000)
-        }
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+        if (resumeProbeTimer) return
+        armIceDisconnectTimer(peer)
       }
     }
 
@@ -727,13 +768,58 @@
   window.WebSocket.CLOSING = WS_CLOSING
   window.WebSocket.CLOSED = WS_CLOSED
 
+  function probeDirectOnResume() {
+    if (mode !== 'direct' || !dc || dc.readyState !== 'open') return false
+    if (resumeProbeTimer) { clearTimeout(resumeProbeTimer); resumeProbeTimer = null }
+    if (iceDisconnectTimer) { clearTimeout(iceDisconnectTimer); iceDisconnectTimer = null }
+    var channel = dc
+    lastPongAt = Date.now()
+    resumeProbeTimer = setTimeout(function () {
+      resumeProbeTimer = null
+      if (mode !== 'direct' || dc !== channel) return
+      fallbackToRoadB('visibility-liveness-timeout', true, true)
+    }, RESUME_PROBE_TIMEOUT_MS)
+    try {
+      channel.send(JSON.stringify({ t: 'ping', ts: Date.now() }))
+    } catch (e) {
+      fallbackToRoadB('visibility-ping-failed', true, true)
+      return true
+    }
+    return true
+  }
+
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', function () {
       if (document.visibilityState === 'hidden') {
+        hiddenAt = Date.now()
         if (restartTimer) { clearTimeout(restartTimer); restartTimer = null }
+        if (resumeProbeTimer) { clearTimeout(resumeProbeTimer); resumeProbeTimer = null }
+        if (iceDisconnectTimer) { clearTimeout(iceDisconnectTimer); iceDisconnectTimer = null }
+        if (hiddenReleaseTimer) { clearTimeout(hiddenReleaseTimer); hiddenReleaseTimer = null }
+        if (mode === 'direct' && dc && dc.readyState === 'open') {
+          var channel = dc
+          hiddenReleaseTimer = setTimeout(function () {
+            hiddenReleaseTimer = null
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden' && dc === channel) {
+              fallbackToRoadB('visibility-hidden', false)
+            }
+          }, HIDDEN_RELEASE_MS)
+          return
+        }
         fallbackToRoadB('visibility-hidden', false)
       } else {
-        fallbackToRoadB('visibility-resume', true)
+        var hiddenDuration = hiddenAt > 0 ? Date.now() - hiddenAt : 0
+        hiddenAt = 0
+        if (hiddenReleaseTimer) { clearTimeout(hiddenReleaseTimer); hiddenReleaseTimer = null }
+        if (mode === 'direct' && dc && dc.readyState === 'open' && hiddenDuration < HIDDEN_RELEASE_MS) {
+          if (pc && (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed')) {
+            fallbackToRoadB('ice-' + pc.iceConnectionState, true, true)
+            return
+          }
+          probeDirectOnResume()
+          return
+        }
+        fallbackToRoadB('visibility-resume', true, true)
       }
     })
   }

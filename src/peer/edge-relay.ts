@@ -1,6 +1,9 @@
 import { randomBytes } from 'node:crypto'
+import { lookup as dnsLookup } from 'node:dns'
 import http from 'node:http'
 import https from 'node:https'
+import { isIP } from 'node:net'
+import type { LookupFunction } from 'node:net'
 import { isHostedFrameBuffer } from '../hosted-pwa/protocol.js'
 import type { ArqTelemetry } from './arq.js'
 import { signRelayEdgeProof } from './crypto.js'
@@ -122,6 +125,32 @@ export interface ProbeContext {
   relayId: string
   signal: AbortSignal
   deadlineAt: number
+}
+
+export interface EdgeProbePingOptions {
+  timeoutMs: number
+  signal?: AbortSignal
+  deadlineAt: number
+}
+
+export interface EdgeProbePingReply {
+  rttMs: number
+  relayId: string | null
+  egressTag: string | null
+}
+
+export type EdgeProbePingImpl = (origin: URL, options: EdgeProbePingOptions) => Promise<EdgeProbePingReply | null>
+
+export interface EdgeProbeOptions {
+  samples?: number
+  warmupTimeoutMs?: number
+  perSampleTimeoutMs?: number
+  budgetMs?: number
+  expectedRelayId?: string
+  publicOnly?: boolean
+  pingImpl?: EdgeProbePingImpl
+  signal?: AbortSignal
+  deadlineAt?: number
 }
 
 export interface EdgeProbeResult {
@@ -275,9 +304,10 @@ const SENDER_FAIL_BASE_MS = 2_000
 const SENDER_FAIL_MAX_MS = 30_000
 const RECOVERY_WINDOW_MS = 30_000
 const OVERLAP_MS = 10_000
-const PING_TIMEOUT_MS = 1_500
-const BURST_SAMPLES = 4
-const BURST_BUDGET_MS = 3_000
+const WARMUP_TIMEOUT_MS = 4_000
+const PING_TIMEOUT_MS = 1_800
+const BURST_SAMPLES = 3
+const BURST_BUDGET_MS = WARMUP_TIMEOUT_MS + BURST_SAMPLES * PING_TIMEOUT_MS + 1_000
 const LOSS_PENALTY_MS = 1_000
 const DEFAULT_VANTAGE_PENALTY_MS = 120
 const STICKY_PENALTY_BASE_MS = 250
@@ -292,24 +322,225 @@ const MIN_LOSS_SAMPLE_FRAMES = 8
 const STALL_WINDOW_MS = 60_000
 const STALL_STRIKES = 2
 const HAPPY_EYEBALLS_DELAY_MS = 250
-const PROBE_ROUND_DEADLINE_MS = 3_500
+const PROBE_ROUND_DEADLINE_MS = BURST_BUDGET_MS
 const DIAL_CHALLENGE_TIMEOUT_MS = 3_000
 const DIAL_READY_TIMEOUT_MS = 4_500
 const DIAL_SEND_TIMEOUT_MS = 4_500
 const IDLE_SEND_GRACE_MS = 50_000
 const RELAY_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/
 const EGRESS_TAG_PATTERN = /^[0-9a-f]{12}$/
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]', 'localhost'])
+const PRIVATE_HOST_SUFFIXES = ['localhost', 'local', 'internal', 'home.arpa', 'lan', 'arpa']
+
+function stripHostBrackets(hostname: string): string {
+  return hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname
+}
+
+function parseIpv4Bytes(hostname: string): number[] | null {
+  const parts = hostname.split('.')
+  if (parts.length !== 4) return null
+  const bytes: number[] = []
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null
+    const value = Number(part)
+    if (value > 255) return null
+    bytes.push(value)
+  }
+  return bytes
+}
+
+function isPublicIpv4(hostname: string): boolean {
+  const bytes = parseIpv4Bytes(hostname)
+  if (bytes === null) return false
+  const [a, b, c] = bytes as [number, number, number, number]
+  if (a === 0 || a === 10 || a === 127) return false
+  if (a === 100 && b >= 64 && b <= 127) return false
+  if (a === 169 && b === 254) return false
+  if (a === 172 && b >= 16 && b <= 31) return false
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return false
+  if (a === 192 && b === 168) return false
+  if (a === 198 && (b === 18 || b === 19)) return false
+  if (a === 198 && b === 51 && c === 100) return false
+  if (a === 203 && b === 0 && c === 113) return false
+  if (a >= 224) return false
+  return true
+}
+
+function ipv6Groups(host: string): number[] | null {
+  const bare = stripHostBrackets(host)
+  if (bare.includes('%')) return null
+  const halves = bare.split('::')
+  if (halves.length > 2) return null
+  const parseGroups = (text: string): number[] | null => {
+    if (text === '') return []
+    const out: number[] = []
+    for (const raw of text.split(':')) {
+      if (raw.includes('.')) {
+        const bytes = parseIpv4Bytes(raw)
+        if (bytes === null) return null
+        out.push(bytes[0]! * 256 + bytes[1]!, bytes[2]! * 256 + bytes[3]!)
+        continue
+      }
+      if (!/^[0-9a-fA-F]{1,4}$/.test(raw)) return null
+      out.push(parseInt(raw, 16))
+    }
+    return out
+  }
+  const head = parseGroups(halves[0] ?? '')
+  const tail = halves.length === 2 ? parseGroups(halves[1] ?? '') : []
+  if (head === null || tail === null) return null
+  const missing = 8 - head.length - tail.length
+  if (missing < 0 || (halves.length === 1 && missing !== 0)) return null
+  return [...head, ...new Array<number>(missing).fill(0), ...tail]
+}
+
+function isPublicIpv6(host: string): boolean {
+  const groups = ipv6Groups(host)
+  if (groups === null) return false
+  const first = groups[0]!
+  const second = groups[1]!
+  if ((first & 0xe000) !== 0x2000) return false
+  if (first === 0x2001 && second === 0x0db8) return false
+  return true
+}
+
+function isPublicAddress(address: string): boolean {
+  const bare = stripHostBrackets(address)
+  const family = isIP(bare)
+  if (family === 4) return isPublicIpv4(bare)
+  if (family === 6) return isPublicIpv6(bare)
+  return false
+}
+
+function isPublicHostname(hostname: string): boolean {
+  if (hostname === '') return false
+  const lower = hostname.toLowerCase()
+  const bare = stripHostBrackets(lower)
+  const family = isIP(bare)
+  if (family === 4) return isPublicIpv4(bare)
+  if (family === 6) return isPublicIpv6(bare)
+  if (lower.startsWith('[') || lower.endsWith(']')) return false
+  if (lower.length > 253) return false
+  const host = lower.endsWith('.') ? lower.slice(0, -1) : lower
+  if (host === '' || !host.includes('.')) return false
+  for (const suffix of PRIVATE_HOST_SUFFIXES) {
+    if (host === suffix || host.endsWith(`.${suffix}`)) return false
+  }
+  if (/^[0-9.]+$/.test(host)) return false
+  return host.split('.').every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
+}
+
+/**
+ * Validate one edge origin before probing. Only canonical origins are
+ * accepted: `https:` with no credentials/path/query/hash, or loopback `http:`
+ * for local edges and tests. `requirePublic` additionally refuses loopback,
+ * private, link-local, metadata and single-label/local hostnames; the server
+ * routes that accept browser-supplied relay lists use it together with the
+ * public-address-only DNS lookup below so DNS rebinding cannot reach private
+ * networks.
+ */
+export function validateEdgeProbeOrigin(origin: string, options: { requirePublic?: boolean } = {}): URL | null {
+  if (typeof origin !== 'string' || origin.length === 0 || origin.length > 512) return null
+  if (/[\u0000-\u0020\u007f]/.test(origin)) return null
+  let parsed: URL
+  try {
+    parsed = new URL(origin)
+  } catch {
+    return null
+  }
+  if (parsed.origin !== origin) return null
+  if (parsed.username !== '' || parsed.password !== '') return null
+  if (parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') return null
+  if (parsed.protocol === 'https:') {
+    if (options.requirePublic === true && !isPublicHostname(parsed.hostname)) return null
+    return parsed
+  }
+  if (parsed.protocol === 'http:') {
+    if (options.requirePublic === true) return null
+    if (!LOOPBACK_HOSTS.has(parsed.hostname)) return null
+    return parsed
+  }
+  return null
+}
+
+const publicOnlyLookup: LookupFunction = (hostname, options, callback) => {
+  dnsLookup(hostname, { ...options, all: true }, (error, addresses) => {
+    if (error !== null) {
+      callback(error, [])
+      return
+    }
+    const list = Array.isArray(addresses) ? addresses : [addresses]
+    if (list.length === 0 || list.some((entry) => !isPublicAddress(entry.address))) {
+      const blocked = new Error('edge-probe-blocked-address') as NodeJS.ErrnoException
+      blocked.code = 'EBLOCKED'
+      callback(blocked, [])
+      return
+    }
+    if (options.all === true) {
+      callback(null, list)
+      return
+    }
+    const first = list[0]!
+    callback(null, first.address, first.family)
+  })
+}
+
+function sanitizePingReply(value: EdgeProbePingReply | null | undefined): PingResponse | null {
+  if (value === null || value === undefined) return null
+  const rttMs = finiteNonNegative(value.rttMs)
+  if (rttMs === null) return null
+  const relayId = typeof value.relayId === 'string' && RELAY_ID_PATTERN.test(value.relayId) ? value.relayId : null
+  const egressTag = typeof value.egressTag === 'string' && EGRESS_TAG_PATTERN.test(value.egressTag) ? value.egressTag : null
+  return { rttMs, relayId, egressTag }
+}
+
+interface RequestPingOptions {
+  signal?: AbortSignal
+  deadlineAt?: number
+  publicOnly?: boolean
+  pingImpl?: EdgeProbePingImpl
+}
 
 async function requestPing(
   parsed: URL,
   agent: http.Agent | https.Agent,
   timeoutMs: number,
-  options: { signal?: AbortSignal; deadlineAt?: number } = {},
+  options: RequestPingOptions = {},
 ): Promise<PingResponse | null> {
   if (options.signal?.aborted === true) return null
   const deadlineAt = options.deadlineAt ?? Date.now() + timeoutMs
   const waitMs = Math.min(timeoutMs, deadlineAt - Date.now())
   if (waitMs <= 0) return null
+  if (options.pingImpl !== undefined) {
+    return await new Promise<PingResponse | null>((resolve) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const onAbort = (): void => finish(null)
+      const finish = (value: PingResponse | null): void => {
+        if (settled) return
+        settled = true
+        if (timer !== null) clearTimeout(timer)
+        options.signal?.removeEventListener('abort', onAbort)
+        resolve(value)
+      }
+      timer = setTimeout(() => finish(null), Math.max(1, Math.ceil(waitMs)))
+      timer.unref()
+      options.signal?.addEventListener('abort', onAbort, { once: true })
+      const pingOptions: EdgeProbePingOptions = {
+        timeoutMs: Math.max(1, Math.ceil(waitMs)),
+        deadlineAt,
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      }
+      let pending: Promise<EdgeProbePingReply | null>
+      try {
+        pending = options.pingImpl!(parsed, pingOptions)
+      } catch {
+        finish(null)
+        return
+      }
+      Promise.resolve(pending).then((reply) => finish(sanitizePingReply(reply)), () => finish(null))
+    })
+  }
   const isHttps = parsed.protocol === 'https:'
   const port = parsed.port !== '' ? Number(parsed.port) : isHttps ? 443 : 80
   const start = performance.now()
@@ -335,20 +566,22 @@ async function requestPing(
       agent,
       timeout: timeoutMs,
       ...(isHttps ? { rejectUnauthorized: true } : {}),
+      ...(options.publicOnly === true && isIP(stripHostBrackets(parsed.hostname)) === 0 ? { lookup: publicOnlyLookup } : {}),
     }, (res) => {
-      res.resume()
       const status = res.statusCode ?? 0
-      if (status === 204 || (status >= 200 && status < 300)) {
-        const relayId = res.headers['x-zr-relay-id']
-        const egressTag = res.headers['x-zr-egress-tag']
-        done({
-          rttMs: Math.max(0, performance.now() - start),
+      const rttMs = Math.max(0, performance.now() - start)
+      const relayId = res.headers['x-zr-relay-id']
+      const egressTag = res.headers['x-zr-egress-tag']
+      const reply = status === 204 || (status >= 200 && status < 300)
+        ? {
+          rttMs,
           relayId: typeof relayId === 'string' && RELAY_ID_PATTERN.test(relayId) ? relayId : null,
           egressTag: typeof egressTag === 'string' && EGRESS_TAG_PATTERN.test(egressTag) ? egressTag : null,
-        })
-      } else {
-        done(null)
-      }
+        }
+        : null
+      res.on('end', () => done(reply))
+      res.on('error', () => done(null))
+      res.resume()
     })
     req.on('timeout', () => {
       req.destroy()
@@ -376,23 +609,19 @@ function median(sorted: number[]): number {
 
 /**
  * Measure edge RTT directly over node:http/https (bypassing HTTP_PROXY/HTTPS_PROXY).
- * Runs two sequential pings on a dedicated keep-alive socket and returns the second
- * sample when available so cold-start TCP/TLS handshake latency does not skew selection.
+ * Runs a cold warm-up with its own budget (DNS + TCP + TLS handshake) whose
+ * latency is discarded, then returns the first steady keep-alive sample when
+ * available.
  */
 export async function probeEdgePing(origin: string): Promise<number | null> {
-  let parsed: URL
-  try {
-    parsed = new URL(origin)
-  } catch {
-    return null
-  }
+  const parsed = validateEdgeProbeOrigin(origin)
+  if (parsed === null) return null
   const isHttps = parsed.protocol === 'https:'
-  if (!isHttps && parsed.protocol !== 'http:') return null
   const agent = isHttps
-    ? new https.Agent({ keepAlive: true, maxSockets: 2 })
-    : new http.Agent({ keepAlive: true, maxSockets: 2 })
+    ? new https.Agent({ keepAlive: true, maxSockets: 1 })
+    : new http.Agent({ keepAlive: true, maxSockets: 1 })
   try {
-    const first = await requestPing(parsed, agent, PING_TIMEOUT_MS)
+    const first = await requestPing(parsed, agent, WARMUP_TIMEOUT_MS)
     if (first === null) return null
     const second = await requestPing(parsed, agent, PING_TIMEOUT_MS)
     return second?.rttMs ?? first.rttMs
@@ -402,41 +631,40 @@ export async function probeEdgePing(origin: string): Promise<number | null> {
 }
 
 /**
- * Warm up the keep-alive connection, then take a small burst of timed pings.
- * Returns the composite score `p50 + 2 * rttvar + lossRate * 1000` plus the
- * edge headers observed on the responses. A slow-but-healthy edge stops the
- * burst early instead of counting budget exhaustion as loss.
+ * B2 probe: a cold-connection warm-up phase with its own budget (DNS + TCP +
+ * TLS handshake, first-packet cold latency discarded) followed by a steady
+ * keep-alive phase sampling the requested number of hot RTTs (default 3) on
+ * the same HTTP/1.1 connection. Returns the composite score
+ * `p50 + 2 * rttvar + lossRate * 1000` plus the edge headers observed on the
+ * responses. A slow-but-healthy edge stops the burst early instead of
+ * counting budget exhaustion as loss.
  */
-export async function probeEdgeSampleResult(origin: string, options: {
-  samples?: number
-  perSampleTimeoutMs?: number
-  budgetMs?: number
-  expectedRelayId?: string
-  signal?: AbortSignal
-  deadlineAt?: number
-} = {}): Promise<EdgeProbeResult> {
+export async function probeEdgeSampleResult(origin: string, options: EdgeProbeOptions = {}): Promise<EdgeProbeResult> {
   const rejected: EdgeProbeResult = { sample: null, identityRejected: true }
   const failed: EdgeProbeResult = { sample: null, identityRejected: false }
   const isAborted = (): boolean => options.signal?.aborted === true
   if (isAborted()) return failed
-  let parsed: URL
-  try {
-    parsed = new URL(origin)
-  } catch {
-    return failed
-  }
+  const parsed = validateEdgeProbeOrigin(origin, options.publicOnly === true ? { requirePublic: true } : {})
+  if (parsed === null) return failed
   const isHttps = parsed.protocol === 'https:'
-  if (!isHttps && parsed.protocol !== 'http:') return failed
   const sampleCount = Math.min(8, Math.max(1, Math.floor(options.samples ?? BURST_SAMPLES)))
+  const warmupTimeoutMs = options.warmupTimeoutMs ?? WARMUP_TIMEOUT_MS
   const perSampleTimeoutMs = options.perSampleTimeoutMs ?? PING_TIMEOUT_MS
-  const budgetMs = options.budgetMs ?? BURST_BUDGET_MS
-  const deadlineAt = options.deadlineAt ?? Date.now() + budgetMs
+  const budgetMs = options.budgetMs ?? (warmupTimeoutMs + sampleCount * perSampleTimeoutMs + 1_000)
+  const budgetDeadlineAt = Date.now() + budgetMs
+  const deadlineAt = options.deadlineAt === undefined ? budgetDeadlineAt : Math.min(options.deadlineAt, budgetDeadlineAt)
   const agent = isHttps
-    ? new https.Agent({ keepAlive: true, maxSockets: 2 })
-    : new http.Agent({ keepAlive: true, maxSockets: 2 })
+    ? new https.Agent({ keepAlive: true, maxSockets: 1 })
+    : new http.Agent({ keepAlive: true, maxSockets: 1 })
   try {
     const startedAt = performance.now()
-    const warmup = await requestPing(parsed, agent, perSampleTimeoutMs, { signal: options.signal, deadlineAt })
+    const commonOptions: RequestPingOptions = {
+      signal: options.signal,
+      deadlineAt,
+      ...(options.publicOnly === true ? { publicOnly: true } : {}),
+      ...(options.pingImpl === undefined ? {} : { pingImpl: options.pingImpl }),
+    }
+    const warmup = await requestPing(parsed, agent, warmupTimeoutMs, commonOptions)
     if (warmup === null) return failed
     let observedRelayId = warmup.relayId
     let observedEgressTag = warmup.egressTag
@@ -458,7 +686,7 @@ export async function probeEdgeSampleResult(origin: string, options: {
         parsed,
         agent,
         Math.max(1, Math.min(perSampleTimeoutMs, Math.ceil(Math.min(remaining, deadlineRemaining)))),
-        { signal: options.signal, deadlineAt },
+        commonOptions,
       )
       if (response === null) {
         if (isAborted()) return failed
@@ -499,14 +727,7 @@ export async function probeEdgeSampleResult(origin: string, options: {
   }
 }
 
-export async function probeEdgeSample(origin: string, options: {
-  samples?: number
-  perSampleTimeoutMs?: number
-  budgetMs?: number
-  expectedRelayId?: string
-  signal?: AbortSignal
-  deadlineAt?: number
-} = {}): Promise<EdgePingSample | null> {
+export async function probeEdgeSample(origin: string, options: EdgeProbeOptions = {}): Promise<EdgePingSample | null> {
   return (await probeEdgeSampleResult(origin, options)).sample
 }
 
@@ -554,13 +775,8 @@ function normalizeProbe(value: EdgeProbeInput | null | undefined, expectedRelayI
 
 function endpoint(value: unknown): Endpoint | null {
   const row = value as Partial<Endpoint> | null
-  if (typeof row?.origin !== 'string' || typeof row.relayId !== 'string' ||
-      !RELAY_ID_PATTERN.test(row.relayId)) return null
-  try {
-    const url = new URL(row.origin)
-    const loopback = ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)
-    if (url.origin !== row.origin || (url.protocol !== 'https:' && !(loopback && url.protocol === 'http:'))) return null
-  } catch { return null }
+  if (typeof row?.relayId !== 'string' || !RELAY_ID_PATTERN.test(row.relayId)) return null
+  if (typeof row.origin !== 'string' || validateEdgeProbeOrigin(row.origin) === null) return null
   const name = typeof row.name === 'string' ? row.name.trim().slice(0, 64) : ''
   return name !== '' ? { relayId: row.relayId, origin: row.origin, name } : { relayId: row.relayId, origin: row.origin }
 }

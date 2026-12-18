@@ -75,12 +75,12 @@
 
 DSH 的网页外壳是一个空的 `<div id="root">`，冷启动需等 HTML、壳资源及应用/插件 JS 下载执行完毕才渲染界面。本插件从三层压缩冷启动等待与白屏空档：
 
-- **统一启动页** `#dsh-zen-boot` 随首帧 HTML 内联。常规启动保留“首次加载需耐心等待，后续加载将会更快”。等待 8 秒后显示准备提示，20 秒后提供重试按钮。确认离线时立即提示原因。宿主的 `[data-dsh-boot]` 占位节点不会关闭启动页，真实界面挂载后才移除。脚本失效时 CSS 在 30 秒后淡出。桌面设备不注入，宽度达到 1024px 时隐藏。
+- **统一启动页** `#dsh-zen-boot` 随首帧 HTML 内联。常规启动保留“首次加载需耐心等待，后续加载将会更快”，底栏轻量展示当前网关路径与缓存状态并在正式 UI 挂载后自动移除。等待 8 秒后显示准备提示，12 秒后进入慢加载态并提供可点击重试按钮（内联兜底与正常接管统一为 12 秒，移除无条件 30 秒 CSS 淡出白屏）。确认离线时立即提示原因。宿主的 `[data-dsh-boot]` 占位节点不会关闭启动页，真实界面挂载后才移除。桌面设备不注入，宽度达到 1024px 时隐藏。
 - **手机桌面图标启动** 已配对的设备直接校验首页，缺少设备凭据时才重新交接。加载期间只显示统一启动页。正式首页可以使用已缓存的真实会话，同时后台更新目录。没有可显示的缓存时，等会话和工作区就绪后再显示正式列表或空状态。进入应用后，短暂断线不会重新遮住页面，断线持续 3 秒才在顶部提示。
 - **网关 Gzip 压缩与客户端瘦身**：网关对 HTML 与 `/pwa/*.{js,css,html,svg,json}` 文本资源在客户端支持 `Accept-Encoding: gzip` 且体积 ≥1024 字节时自动压缩输出并带 `Vary: Accept-Encoding`；构建期同步剥离 `lib/client.js` 中的 TS 与 CSS 注释（保留声明文件 `lib/types/` 注释）。
 - **`t=0` 会话目录预取与 SWR 本地秒开（`pwa/inject.js` + `session-list-cache.ts`）**：非桌面设备在解析 `<head>` 时立即并发预取全量 `POST /api/session/list` 与插件 JS 包同跑，DSH 启动后首笔未过滤列表请求直接命中内存预取结果（同步重写 `rpcId`）；同时手机端 `localStorage` 按最近 80 条缓存会话目录，冷启动主屏挂载即绘出会话列表并在远端同步后无感替换（收到 `dsh-pwa-auth-lost` 时一并清理本地目录缓存）。
-- **Service Worker 0-RTT 壳缓存与预热（`NAV_CACHE` + `SHELL_CACHE` + `RUNTIME_CACHE`）**：首访落地 `/` 后，网关侧写入的引导脚本触发 `{ type: 'dsh-warm-shell' }` 异步缓存剥离 `?handoff=` 且将 `<base href="./">` 归一化为 `<base href="/">` 的 app shell（`NAV_CACHE`），并后台预热 `<head>` 声明的不可变 `/assets/*`、`/plugins/??*rev=*` 批次与 `/pwa/{app.css,touch-gestures.js,direct-client.js}`（`SHELL_CACHE` `v7` 同步预缓存 `/pwa/icons/{badge,icon,icon-maskable}.svg` 等全量 PWA 图标）；二次从桌面图标冷启动 `/lan-gate/pwa-handoff` 或 `/` 时由 Service Worker 零网络等待直接返回缓存壳，同时在后台携带 `Accept: text/html` 静默校验 `/`（遇 `401/403` 或认证页立即清空 `NAV_CACHE` 并广播 `dsh-pwa-auth-lost` 退回配对墙）。
-- 缓存命中后先显示网关注入的启动画面。Service Worker 在同一次导航中核对入口脚本和全部插件批次，再依次放行引导脚本与应用入口。版本变化或 8 秒内未得到结果时，自动从网络加载一次匹配的页面，保留原图标和配对。断网时仍可使用缓存。这样可以避免重启后旧插件先挂载、连接后宿主热更新卸载根布局导致的黑屏。
+- **Service Worker 壳缓存与预热（`NAV_CACHE` `v6` + `SHELL_CACHE` + `RUNTIME_CACHE` + `PLUGIN_CACHE`）**：首访落地 `/` 后，网关侧写入的引导脚本在 WebSocket 就绪后（含 10 秒兜底）触发带 `launchId` 隔离的 `{ type: 'dsh-warm-shell' }`，异步缓存剥离 `?handoff=` 且将 `<base href="./">` 归一化为 `<base href="/">` 的 app shell（`dsh-mobile-pwa-nav-v6`，激活时自动淘汰含旧 30 秒淡出规则的 `v5` 缓存），并后台预热 `<head>` 声明的不可变 `/assets/*`、`/plugins/??*rev=*` 批次与 `/pwa/{app.css,touch-gestures.js,direct-client.js}`（`SHELL_CACHE` `v7` 同步预缓存全量 PWA 图标）。
+- **800ms 短竞态 + 非阻塞 SWR 启动**：二次从桌面图标冷启动 `/lan-gate/pwa-handoff` 或 `/` 时，Service Worker 并发携带 `Accept: text/html` 校验 `/` 并与 800ms 短竞态窗口竞速——800ms 内拿到新文档或匹配 `304` 立即交付并按单调代次更新缓存；普通慢网超过 800ms 则直接交付完整缓存壳非阻塞启动，后台静默校验并在版本变更时通知刷新（同版页面去重不二次自刷）。若首次根检查已返回 `401/403` 进入 `handoff` 鉴权恢复或最终撤权，**严格禁止**释放旧可执行脚本；最终撤权立即清空四类缓存并广播 `dsh-pwa-auth-lost` 退回配对墙，同时取消页面侧预热兜底。重试导航（`?__dsh_pwa_retry=1`）已与绕过 `PLUGIN_CACHE`/`RUNTIME_CACHE` 解耦，且收到 `401/403` 同样触发撤权清理。
 
 ## 🚀 快速开始
 

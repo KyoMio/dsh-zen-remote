@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url'
 import ts from 'typescript'
 import { PeerArqSession } from '../lib/peer/arq.js'
 import { generatePeerIdentity } from '../lib/peer/crypto.js'
-import { PeerEdgeRelay, RelayLineReporter, probeEdgePing, probeEdgeSample, probeEdgeSampleResult, relayLineKey } from '../lib/peer/edge-relay.js'
+import { PeerEdgeRelay, RelayLineReporter, probeEdgePing, probeEdgeSample, probeEdgeSampleResult, relayLineKey, validateEdgeProbeOrigin } from '../lib/peer/edge-relay.js'
 import { PeerMux } from '../lib/peer/mux.js'
 import { egressTagForEndpoint, egressTagForIp } from '../lib/peer/punch.js'
 import { encodeFrameHeader, PEER_FRAME_MAGIC, PEER_FRAME_VERSION, PeerFrameType } from '../lib/peer/wire.js'
@@ -482,6 +482,155 @@ test('probeEdgeSample bursts keep-alive samples, scores jitter and loss, and rea
   assert.equal(lossHits, 5)
   assert.equal(lossySample.lossRate, 0.25)
   assert.equal(lossySample.scoreMs, lossySample.p50Ms + 2 * lossySample.rttvarMs + 250)
+})
+
+test('B2 probe separates the cold warm-up budget from steady keep-alive RTT sampling on one connection', async (t) => {
+  let hits = 0
+  let connections = 0
+  const server = http.createServer((req, res) => {
+    if (req.url !== '/edge/v1/ping') { res.writeHead(404).end(); return }
+    hits += 1
+    const delay = hits === 1 ? 220 : 5
+    setTimeout(() => {
+      res.writeHead(204, {
+        'x-zr-relay-id': 'edge-b2',
+        'x-zr-egress-tag': 'abcdef012345',
+      }).end()
+    }, delay)
+  })
+  server.on('connection', () => { connections += 1 })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const origin = `http://127.0.0.1:${server.address().port}`
+
+  // Warm-up budget (500ms) exceeds the per-sample timeout (150ms); a cold
+  // handshake/first response slower than a steady sample must still succeed.
+  const sample = await probeEdgeSample(origin, {
+    expectedRelayId: 'edge-b2',
+    warmupTimeoutMs: 500,
+    perSampleTimeoutMs: 150,
+  })
+  assert.ok(sample)
+  assert.equal(hits, 4, 'one warm-up + three steady samples')
+  assert.equal(connections, 1, 'every probe reuses the same keep-alive connection')
+  assert.equal(sample.relayId, 'edge-b2')
+  assert.equal(sample.egressTag, 'abcdef012345')
+  assert.equal(sample.identityVerified, true)
+  assert.equal(sample.lossRate, 0)
+  assert.ok(sample.p50Ms < 120, `cold warm-up latency must not leak into p50Ms (got ${sample.p50Ms})`)
+  assert.equal(sample.rttMs, Math.round(sample.p50Ms))
+  assert.equal(sample.scoreMs, sample.p50Ms + 2 * sample.rttvarMs)
+
+  // The warm-up has its own timeout: a server slower than the warm-up budget
+  // fails fast instead of waiting for the steady sample timeouts.
+  const hanging = http.createServer(() => { /* never answers */ })
+  await new Promise((resolve) => hanging.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => {
+    hanging.closeAllConnections?.()
+    hanging.close(resolve)
+  }))
+  const started = performance.now()
+  const failed = await probeEdgeSampleResult(`http://127.0.0.1:${hanging.address().port}`, {
+    warmupTimeoutMs: 80,
+    perSampleTimeoutMs: 1000,
+  })
+  assert.equal(failed.sample, null)
+  assert.equal(failed.identityRejected, false)
+  assert.ok(performance.now() - started < 600, 'warm-up timeout must end the probe promptly')
+})
+
+test('B2 probe blocks non-canonical, plain-http public and private/metadata origins', async (t) => {
+  let hits = 0
+  const server = http.createServer((_req, res) => {
+    hits += 1
+    res.writeHead(204).end()
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+  const port = server.address().port
+
+  const rejectedOrigins = [
+    `http://127.0.0.1:${port}`,
+    `https://127.0.0.1:${port}`,
+    'https://10.0.0.1',
+    'https://172.16.0.5',
+    'https://192.168.1.10',
+    'https://169.254.169.254',
+    'https://[::1]',
+    'https://localhost',
+    'https://edge.internal',
+    'https://relay',
+    'http://edge.example.com',
+    'https://user:pass@edge.example.com',
+    'https://edge.example.com/path',
+    'https://edge.example.com?x=1',
+    'https://edge.example.com#frag',
+    'https://edge.example.com:443',
+  ]
+  for (const origin of rejectedOrigins) {
+    const result = await probeEdgeSampleResult(origin, { publicOnly: true, warmupTimeoutMs: 100, perSampleTimeoutMs: 100 })
+    assert.equal(result.sample, null, `expected public-only probe to reject ${origin}`)
+    assert.equal(result.identityRejected, false)
+  }
+  assert.equal(hits, 0, 'rejected origins must never open a socket to the local server')
+
+  // The default edge probe still permits canonical loopback http for local edges/tests
+  // but rejects public plain http before any network attempt.
+  assert.ok(await probeEdgeSample(`http://127.0.0.1:${port}`, { samples: 1 }))
+  assert.equal(hits, 2)
+  assert.equal(await probeEdgeSample('http://edge.example.com', { samples: 1 }), null)
+
+  // Valid public origins are accepted by the validator (not probed here).
+  assert.equal(validateEdgeProbeOrigin('https://edge.example.com', { requirePublic: true })?.origin, 'https://edge.example.com')
+  assert.equal(validateEdgeProbeOrigin('https://edge.example.com:8443', { requirePublic: true })?.origin, 'https://edge.example.com:8443')
+  assert.equal(validateEdgeProbeOrigin(`http://127.0.0.1:${port}`)?.origin, `http://127.0.0.1:${port}`)
+})
+
+test('MF-14: budgetMs caps warm-up and steady sampling even when deadlineAt is later', async (t) => {
+  const hanging = http.createServer(() => { /* never answers */ })
+  await new Promise((resolve) => hanging.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => {
+    hanging.closeAllConnections?.()
+    hanging.close(resolve)
+  }))
+  const hangingOrigin = `http://127.0.0.1:${hanging.address().port}`
+
+  const startedWarmup = performance.now()
+  const warmupBound = await probeEdgeSampleResult(hangingOrigin, {
+    warmupTimeoutMs: 2_000,
+    perSampleTimeoutMs: 2_000,
+    budgetMs: 100,
+    deadlineAt: Date.now() + 5_000,
+  })
+  const warmupElapsed = performance.now() - startedWarmup
+  assert.equal(warmupBound.sample, null)
+  assert.ok(warmupElapsed < 600, `warm-up must stop at the 100ms budget, not the 5s deadline (took ${Math.round(warmupElapsed)}ms)`)
+
+  let hits = 0
+  const hangingSteady = http.createServer((req, res) => {
+    hits += 1
+    if (hits === 1) {
+      res.writeHead(204).end()
+      return
+    }
+    // steady samples hang forever
+  })
+  await new Promise((resolve) => hangingSteady.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => {
+    hangingSteady.closeAllConnections?.()
+    hangingSteady.close(resolve)
+  }))
+  const startedSteady = performance.now()
+  const steadyBound = await probeEdgeSampleResult(`http://127.0.0.1:${hangingSteady.address().port}`, {
+    warmupTimeoutMs: 500,
+    perSampleTimeoutMs: 1_000,
+    budgetMs: 180,
+    deadlineAt: Date.now() + 5_000,
+  })
+  const steadyElapsed = performance.now() - startedSteady
+  assert.equal(steadyBound.sample, null)
+  assert.ok(hits >= 2, 'warm-up succeeded and at least one steady sample was attempted')
+  assert.ok(steadyElapsed < 600, `steady sampling must stop at the 180ms budget, not the 5s deadline (took ${Math.round(steadyElapsed)}ms)`)
 })
 
 test('PeerArqSession telemetry reports rolling-window loss rate and retransmits', () => {

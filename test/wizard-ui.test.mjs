@@ -21,6 +21,7 @@ import {
   WIZARD_CADDY_START_ROUTE,
   WIZARD_CADDY_STATUS_ROUTE,
   WIZARD_CADDY_STOP_ROUTE,
+  WIZARD_RELAY_PROBE_ROUTE,
   WIZARD_TUNNEL_CHECK_ROUTE,
   WIZARD_TUNNEL_SETUP_ROUTE,
   WIZARD_TUNNEL_STATUS_ROUTE,
@@ -48,6 +49,7 @@ import {
   WIZARD_CADDY_START_ROUTE as HOST_CADDY_START_ROUTE,
   WIZARD_CADDY_STOP_ROUTE as HOST_CADDY_STOP_ROUTE,
   WIZARD_CADDY_STATUS_ROUTE as HOST_CADDY_STATUS_ROUTE,
+  WIZARD_RELAY_PROBE_ROUTE as HOST_RELAY_PROBE_ROUTE,
   WIZARD_TUNNEL_TOKEN_ROUTE as HOST_TUNNEL_TOKEN_ROUTE,
   WIZARD_TUNNEL_CHECK_ROUTE as HOST_TUNNEL_CHECK_ROUTE,
   WIZARD_TUNNEL_SETUP_ROUTE as HOST_TUNNEL_SETUP_ROUTE,
@@ -565,6 +567,7 @@ test('formSeedOf, upstreamPortOf, deriveWizardLights, failure copies, route cons
   assert.equal(caddyFailureCopy('something-new').key, 'wizard.caddy.failSpawn')
 
   assert.equal(WIZARD_CF_TOKEN_ROUTE, HOST_CF_TOKEN_ROUTE)
+  assert.equal(WIZARD_RELAY_PROBE_ROUTE, HOST_RELAY_PROBE_ROUTE)
   assert.equal(WIZARD_CADDY_START_ROUTE, HOST_CADDY_START_ROUTE)
   assert.equal(WIZARD_CADDY_STOP_ROUTE, HOST_CADDY_STOP_ROUTE)
   assert.equal(WIZARD_CADDY_STATUS_ROUTE, HOST_CADDY_STATUS_ROUTE)
@@ -3347,6 +3350,367 @@ test('PeerOAuthPairing auto-expands manual create form on empty network list wit
   const nameInput = h.collectNodes(forms[0], (n) => n.type === 'input' && n.props?.id === 'zr-pairing-network-name')[0]
   assert.equal(nameInput.props.value, zh['wizard.peer.pairing.defaultNetworkName'])
   assert.ok(h.textOf(forms[0]).includes(zh['wizard.peer.pairing.firstNetworkTitle']))
+})
+
+function oauthPairingHarness(t, fetchMock) {
+  return createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: fetchMock,
+    render: (mod) => mod.PeerOAuthPairing({
+      active: true,
+      selectedRole: true,
+      resumeToSelect: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+    }),
+  })
+}
+
+function oauthPairingFetchMock({
+  hostProbe,
+  networks = [{ id: '0123456789abcdef', name: 'Main', admissionMode: 'both' }],
+  relaysForNetwork = [
+    { relayId: 'hk-1', origin: 'https://hk.example.com', name: 'Hong Kong' },
+    { relayId: 'sg-1', origin: 'https://sg.example.com', name: 'Singapore' },
+  ],
+}) {
+  const calls = { hostProbe: [], ping: [] }
+  const fetchMock = async (url, init) => {
+    const target = String(url)
+    if (target.endsWith(WIZARD_RELAY_PROBE_ROUTE)) {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      const entry = { init, body }
+      calls.hostProbe.push(entry)
+      return await hostProbe(init, body)
+    }
+    if (target.endsWith('/edge/v1/ping')) {
+      calls.ping.push({ target, init })
+      return new Response(null, { status: 204 })
+    }
+    if (target.endsWith('/pairing')) {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'ready', expiresAt: Date.now() + 60_000 }), { status: 200 })
+      if (body.action === 'networks') return new Response(JSON.stringify({ ok: true, networks }), { status: 200 })
+      if (body.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'user@example.com' }), { status: 200 })
+      if (body.action === 'relays') {
+        const relays = typeof relaysForNetwork === 'function' ? relaysForNetwork(body.networkId) : relaysForNetwork
+        return new Response(JSON.stringify({ ok: true, relays }), { status: 200 })
+      }
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  return { fetchMock, calls }
+}
+
+function relayProbeChips(h) {
+  return h.collectNodes(h.getTree(), (node) => Array.isArray(node.props?.values) && 'recommended' in node.props && 'onSelect' in node.props)[0]
+}
+
+test('PeerOAuthPairing probes edges through the host Node route and shows measuring then recommended results', async (t) => {
+  const hostProbeBodies = []
+  const edgePingCalls = []
+  let releaseHostProbe
+  const hostProbeGate = new Promise((resolve) => { releaseHostProbe = resolve })
+  const fetchMock = async (url, init) => {
+    const target = String(url)
+    if (target.endsWith(WIZARD_RELAY_PROBE_ROUTE)) {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      hostProbeBodies.push({ body, init })
+      await hostProbeGate
+      return new Response(JSON.stringify({
+        ok: true,
+        probes: [
+          { relayId: 'hk-1', name: 'Hong Kong', rttMs: 45, p50Ms: 45, rttvarMs: 1, lossRate: 0, scoreMs: 47, egressTag: '0123456789ab', identityVerified: true },
+          { relayId: 'sg-1', name: 'Singapore', rttMs: 12, p50Ms: 12, rttvarMs: 0, lossRate: 0, scoreMs: 12, egressTag: '0123456789ab', identityVerified: true },
+        ],
+      }), { status: 200 })
+    }
+    if (target.endsWith('/edge/v1/ping')) {
+      edgePingCalls.push({ target, init })
+      return new Response(null, { status: 204 })
+    }
+    if (target.endsWith('/pairing')) {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'ready', expiresAt: Date.now() + 60_000 }), { status: 200 })
+      if (body.action === 'networks') {
+        return new Response(JSON.stringify({ ok: true, networks: [{ id: '0123456789abcdef', name: 'Main', admissionMode: 'both' }] }), { status: 200 })
+      }
+      if (body.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'user@example.com' }), { status: 200 })
+      if (body.action === 'relays') {
+        return new Response(JSON.stringify({
+          ok: true,
+          relays: [
+            { relayId: 'hk-1', origin: 'https://hk.example.com', name: 'Hong Kong' },
+            { relayId: 'sg-1', origin: 'https://sg.example.com', name: 'Singapore' },
+          ],
+        }), { status: 200 })
+      }
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: fetchMock,
+    render: (mod) => mod.PeerOAuthPairing({
+      active: true,
+      selectedRole: true,
+      resumeToSelect: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+    }),
+  })
+  await h.settle()
+  assert.equal(hostProbeBodies.length, 1, 'host probe route is called once')
+  assert.equal(hostProbeBodies[0].init.method, 'POST')
+  assert.equal(hostProbeBodies[0].init.credentials, 'same-origin')
+  assert.equal(hostProbeBodies[0].init.cache, 'no-store')
+  assert.equal(hostProbeBodies[0].init.redirect, 'error')
+  assert.deepEqual(hostProbeBodies[0].body, {
+    relays: [
+      { relayId: 'hk-1', origin: 'https://hk.example.com', name: 'Hong Kong' },
+      { relayId: 'sg-1', origin: 'https://sg.example.com', name: 'Singapore' },
+    ],
+  })
+  assert.equal(edgePingCalls.length, 0, 'renderer must not probe /edge/v1/ping when the host route answers')
+  assert.ok(h.textOf(h.getTree()).includes(zh['wizard.peer.pairing.measuring']), 'measuring status is visible while the host probe is pending')
+
+  releaseHostProbe()
+  await h.settle()
+  const text = h.textOf(h.getTree())
+  assert.ok(text.includes(`${zh['wizard.peer.pairing.recommended']}: Singapore · 12 ms`), text)
+  assert.ok(text.includes(zh['wizard.peer.pairing.latencyNote']))
+  const chips = h.collectNodes(h.getTree(), (node) => Array.isArray(node.props?.values) && 'recommended' in node.props && 'onSelect' in node.props)[0]
+  assert.ok(chips, 'relay probe chips receive the host probe results')
+  assert.deepEqual(chips.props.values, [
+    { relayId: 'hk-1', name: 'Hong Kong', rttMs: 45 },
+    { relayId: 'sg-1', name: 'Singapore', rttMs: 12 },
+  ])
+  assert.equal(chips.props.recommended, 'sg-1')
+})
+
+test('PeerOAuthPairing falls back to guarded browser /edge/v1/ping probes only when the host route is unavailable', async (t) => {
+  const hostProbeCalls = []
+  const pingCalls = []
+  const fetchMock = async (url, init) => {
+    const target = String(url)
+    if (target.endsWith(WIZARD_RELAY_PROBE_ROUTE)) {
+      hostProbeCalls.push(init)
+      return new Response(JSON.stringify({ ok: false, error: { code: 'not-implemented' } }), { status: 501 })
+    }
+    if (target.endsWith('/edge/v1/ping')) {
+      pingCalls.push({ target, init })
+      return new Response(null, { status: 204 })
+    }
+    if (target.endsWith('/pairing')) {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'ready', expiresAt: Date.now() + 60_000 }), { status: 200 })
+      if (body.action === 'networks') {
+        return new Response(JSON.stringify({ ok: true, networks: [{ id: '0123456789abcdef', name: 'Main', admissionMode: 'both' }] }), { status: 200 })
+      }
+      if (body.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'user@example.com' }), { status: 200 })
+      if (body.action === 'relays') {
+        return new Response(JSON.stringify({
+          ok: true,
+          relays: [
+            { relayId: 'hk-1', origin: 'https://hk.example.com', name: 'Hong Kong' },
+            { relayId: 'sg-1', origin: 'https://sg.example.com', name: 'Singapore' },
+          ],
+        }), { status: 200 })
+      }
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: fetchMock,
+    render: (mod) => mod.PeerOAuthPairing({
+      active: true,
+      selectedRole: true,
+      resumeToSelect: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+    }),
+  })
+  await h.settle()
+  assert.equal(hostProbeCalls.length, 1)
+  assert.equal(pingCalls.length, 4, 'warm-up + steady sample for each relay via the browser fallback')
+  for (const call of pingCalls) {
+    assert.match(call.target, /\/edge\/v1\/ping$/)
+    assert.equal(call.init.credentials, 'omit')
+    assert.equal(call.init.redirect, 'error')
+    assert.equal(call.init.referrerPolicy, 'no-referrer')
+    assert.equal(call.init.cache, 'no-store')
+  }
+  const text = h.textOf(h.getTree())
+  assert.ok(text.includes(zh['wizard.peer.pairing.recommended']), text)
+  assert.match(text, /\d+ ms/)
+  const chips = h.collectNodes(h.getTree(), (node) => Array.isArray(node.props?.values) && 'recommended' in node.props && 'onSelect' in node.props)[0]
+  assert.ok(chips, 'relay probe chips receive the browser fallback results')
+  assert.equal(chips.props.values.length, 2)
+  assert.deepEqual(chips.props.values.map((row) => row.name), ['Hong Kong', 'Singapore'])
+  assert.ok(chips.props.values.every((row) => typeof row.rttMs === 'number' && row.rttMs >= 0))
+})
+
+test('MF-09: legacy 404 host route also falls back to guarded browser probes', async (t) => {
+  const { fetchMock, calls } = oauthPairingFetchMock({
+    hostProbe: async () => new Response(JSON.stringify({ ok: false, error: { code: 'not-found' } }), { status: 404 }),
+  })
+  const h = oauthPairingHarness(t, fetchMock)
+  await h.settle()
+  assert.equal(calls.hostProbe.length, 1)
+  assert.equal(calls.hostProbe[0].init.redirect, 'error')
+  assert.equal(calls.ping.length, 4, 'warm-up + steady sample for each relay via browser fallback')
+  for (const call of calls.ping) {
+    assert.match(call.target, /\/edge\/v1\/ping$/)
+    assert.equal(call.init.credentials, 'omit')
+    assert.equal(call.init.redirect, 'error')
+    assert.equal(call.init.referrerPolicy, 'no-referrer')
+    assert.equal(call.init.cache, 'no-store')
+  }
+  const chips = relayProbeChips(h)
+  assert.ok(chips)
+  assert.ok(chips.props.values.every((row) => typeof row.rttMs === 'number' && row.rttMs >= 0))
+})
+
+test('MF-09: host probe 400/403/500/invalid-body/network failures render unreachable without browser fallback', async (t) => {
+  const cases = [
+    ['400', async () => new Response(JSON.stringify({ ok: false, error: { code: 'bad-relays' } }), { status: 400 })],
+    ['403', async () => new Response(JSON.stringify({ ok: false, error: { code: 'origin-rejected' } }), { status: 403 })],
+    ['500', async () => new Response(JSON.stringify({ ok: false, error: { code: 'internal' } }), { status: 500 })],
+    ['invalid-ok-false', async () => new Response(JSON.stringify({ ok: false }), { status: 200 })],
+    ['invalid-probes-shape', async () => new Response(JSON.stringify({ ok: true, probes: 'nope' }), { status: 200 })],
+    ['invalid-json', async () => new Response('not-json', { status: 200 })],
+    ['empty-probes', async () => new Response(JSON.stringify({ ok: true, probes: [] }), { status: 200 })],
+    ['unknown-relay-probes', async () => new Response(JSON.stringify({ ok: true, probes: [{ relayId: 'other', rttMs: 5 }] }), { status: 200 })],
+    ['network-error', async () => { throw new TypeError('network down') }],
+  ]
+  for (const [label, hostProbe] of cases) {
+    const { fetchMock, calls } = oauthPairingFetchMock({ hostProbe })
+    const h = oauthPairingHarness(t, fetchMock)
+    await h.settle()
+    assert.equal(calls.hostProbe.length, 1, `${label}: host route attempted once`)
+    assert.equal(calls.hostProbe[0].init.redirect, 'error', `${label}: host POST refuses redirects`)
+    assert.equal(calls.ping.length, 0, `${label}: must not silently fall back to browser probing`)
+    const text = h.textOf(h.getTree())
+    assert.equal(text.includes(zh['wizard.peer.pairing.recommended']), false, `${label}: no recommendation on failure`)
+    assert.equal(text.includes(zh['wizard.peer.pairing.measuring']), false, `${label}: leaves the measuring state`)
+    const chips = relayProbeChips(h)
+    assert.ok(chips, `${label}: chips render the explicit unreachable state`)
+    assert.deepEqual(chips.props.values.map((row) => row.rttMs), [null, null], `${label}: every edge is unreachable`)
+    assert.equal(chips.props.recommended, undefined, `${label}: no recommended edge`)
+    h.dispose()
+  }
+})
+
+test('MF-09: host probe timeout renders unreachable with no browser fallback', async (t) => {
+  const savedSetTimeout = globalThis.setTimeout
+  let timeoutFn = null
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms === 15_000) {
+      timeoutFn = fn
+      return 1
+    }
+    return savedSetTimeout(fn, ms, ...args)
+  }
+  t.after(() => { globalThis.setTimeout = savedSetTimeout })
+  let hostAborted = false
+  const { fetchMock, calls } = oauthPairingFetchMock({
+    hostProbe: async (init) => await new Promise((_resolve, reject) => {
+      const signal = init?.signal
+      const fail = () => { hostAborted = true; reject(new Error('aborted')) }
+      if (signal?.aborted) { fail(); return }
+      signal?.addEventListener('abort', fail, { once: true })
+    }),
+  })
+  const h = oauthPairingHarness(t, fetchMock)
+  await h.settle()
+  assert.equal(calls.hostProbe.length, 1)
+  assert.equal(calls.hostProbe[0].init.redirect, 'error')
+  assert.ok(timeoutFn, 'host probe arms its independent ~15s timeout')
+  assert.ok(h.textOf(h.getTree()).includes(zh['wizard.peer.pairing.measuring']))
+  timeoutFn()
+  await h.settle()
+  assert.equal(hostAborted, true)
+  assert.equal(calls.ping.length, 0)
+  const text = h.textOf(h.getTree())
+  assert.equal(text.includes(zh['wizard.peer.pairing.measuring']), false)
+  assert.equal(text.includes(zh['wizard.peer.pairing.recommended']), false)
+  const chips = relayProbeChips(h)
+  assert.deepEqual(chips.props.values.map((row) => row.rttMs), [null, null])
+  h.dispose()
+})
+
+test('MF-09: unmounting the pairing view cancels the in-flight host probe without failure UI', async (t) => {
+  let hostSignal = null
+  const { fetchMock, calls } = oauthPairingFetchMock({
+    hostProbe: async (init) => await new Promise((_resolve, reject) => {
+      hostSignal = init?.signal
+      init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+    }),
+  })
+  const h = oauthPairingHarness(t, fetchMock)
+  await h.settle()
+  assert.equal(calls.hostProbe.length, 1)
+  assert.ok(hostSignal)
+  assert.equal(hostSignal.aborted, false)
+  h.dispose()
+  assert.equal(hostSignal.aborted, true, 'disposing the view aborts the in-flight host probe')
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  assert.equal(calls.ping.length, 0, 'unmount cancellation must not fall back to browser probes')
+  assert.equal(h.textOf(h.getTree()).includes(zh['wizard.peer.pairing.recommended']), false)
+})
+
+test('MF-09: switching networks aborts the previous host probe and renders only the new network result', async (t) => {
+  const networks = [
+    { id: '0123456789abcdef', name: 'Main A', admissionMode: 'both' },
+    { id: 'fedcba9876543210', name: 'Main B', admissionMode: 'both' },
+  ]
+  const relaysByNetwork = {
+    '0123456789abcdef': [{ relayId: 'hk-1', origin: 'https://hk.example.com', name: 'Hong Kong' }],
+    'fedcba9876543210': [{ relayId: 'sg-1', origin: 'https://sg.example.com', name: 'Singapore' }],
+  }
+  const hostSignals = []
+  const { fetchMock, calls } = oauthPairingFetchMock({
+    networks,
+    relaysForNetwork: (id) => relaysByNetwork[id] ?? [],
+    hostProbe: async (init, body) => {
+      hostSignals.push(init?.signal)
+      if (body.relays.some((row) => row.relayId === 'hk-1')) {
+        return await new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+        })
+      }
+      return new Response(JSON.stringify({
+        ok: true,
+        probes: [{ relayId: 'sg-1', name: 'Singapore', rttMs: 33 }],
+      }), { status: 200 })
+    },
+  })
+  const h = oauthPairingHarness(t, fetchMock)
+  await h.settle()
+  assert.equal(calls.hostProbe.length, 1)
+  assert.equal(hostSignals[0].aborted, false)
+  const cards = h.collectNodes(h.getTree(), (node) => node.props?.className === 'zr-wizard-networkCard')
+  assert.equal(cards.length, 2)
+  cards[1].props.onClick()
+  await h.settle()
+  assert.equal(hostSignals[0].aborted, true, 'switching network aborts the previous host probe')
+  assert.equal(calls.hostProbe.length, 2)
+  assert.deepEqual(calls.hostProbe[1].body, {
+    relays: [{ relayId: 'sg-1', origin: 'https://sg.example.com', name: 'Singapore' }],
+  })
+  const chips = relayProbeChips(h)
+  assert.deepEqual(chips.props.values, [{ relayId: 'sg-1', name: 'Singapore', rttMs: 33 }])
+  assert.equal(chips.props.recommended, 'sg-1')
+  assert.equal(calls.ping.length, 0)
 })
 
 test('PeerSuccess collapses diagnostics inside details, renders issuing progress, and auto-mints QR once when ready', async (t) => {

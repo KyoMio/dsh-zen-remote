@@ -1638,7 +1638,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             if (result.ok) options.telemetry?.notifyStateChanged()
             responseJson(res, result.ok ? 200 : 400, result)
           } else if (body.action === 'cancel') {
-            await pairing.cancel()
+            await pairing.cancel({ onlyIfPending: body.onlyIfPending === true })
             responseJson(res, 200, { ok: true })
           } else throw new PairingError('invalid-action')
           return

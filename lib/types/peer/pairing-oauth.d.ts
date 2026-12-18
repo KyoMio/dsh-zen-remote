@@ -60,7 +60,9 @@ export declare class PairingOAuthClient {
         gateway: URL;
         permit: string;
     }>;
-    cancel(): Promise<void>;
+    cancel(options?: {
+        onlyIfPending?: boolean;
+    }): Promise<void>;
 }
 export {};
 //# sourceMappingURL=pairing-oauth.d.ts.map

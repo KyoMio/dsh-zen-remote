@@ -30,6 +30,7 @@ const CLIENT_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'comma
 const PEER_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'commands-peer.js')).href
 const HOST_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'commands-host.js')).href
 const SETUP_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'command-setup.js')).href
+const PEER_OAUTH_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'peer-oauth.js')).href
 
 const INVITE = 'zr-net://gw.example.com/abcdef1234567890#join-key'
 
@@ -71,6 +72,12 @@ function cleanup(home) {
 function captureStdout() {
   const lines = []
   return { lines, write: (text) => lines.push(text), text: () => lines.join('') }
+}
+
+function sendJsonResponse(res, status, body) {
+  const bytes = Buffer.from(JSON.stringify(body))
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': String(bytes.length) })
+  res.end(bytes)
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -2808,6 +2815,477 @@ test('peer join OAuth 参数互斥与冲突校验', async () => {
       const ctx = makeCtx(mods, { argv, ipc, lang: 'zh' })
       assert.equal(await mods.runPeerJoinCommand(ctx), 1, `should reject ${argv.join(' ')}`)
       assert.match(ctx.stdout.text(), /仅用于官方接入/u)
+    }
+  } finally {
+    if (handle !== undefined) await handle.close()
+    cleanup(home)
+  }
+})
+
+test('CLI probeRelayEdges runs shared B2 warm-up/steady probing and rejects unsafe relay origins', async () => {
+  const mods = await loadModules(PEER_OAUTH_URL)
+  const calls = []
+  const fetchImpl = async (url, init) => {
+    calls.push({ url: String(url), init })
+    const current = calls.length
+    await sleep(current === 1 ? 120 : 5)
+    return new Response(null, {
+      status: 204,
+      headers: { 'x-zr-relay-id': 'hk-1', 'x-zr-egress-tag': '0123456789ab' },
+    })
+  }
+  const probes = await mods.probeRelayEdges(
+    [{ relayId: 'hk-1', origin: 'https://hk.example.com', name: 'Hong Kong' }],
+    fetchImpl,
+  )
+  assert.equal(probes.length, 1)
+  assert.equal(probes[0].relayId, 'hk-1')
+  assert.equal(probes[0].name, 'Hong Kong')
+  assert.equal(calls.length, 4, 'one cold warm-up + three steady keep-alive samples')
+  assert.ok(probes[0].rttMs !== null && probes[0].rttMs < 100, `cold warm-up latency must not leak: ${probes[0].rttMs}`)
+  for (const call of calls) {
+    assert.match(call.url, /^https:\/\/hk\.example\.com\/edge\/v1\/ping$/)
+    assert.equal(call.init.credentials, 'omit')
+    assert.equal(call.init.redirect, 'error')
+    assert.equal(call.init.referrerPolicy, 'no-referrer')
+    assert.equal(call.init.cache, 'no-store')
+  }
+
+  const mismatch = await mods.probeRelayEdges(
+    [{ relayId: 'hk-1', origin: 'https://hk.example.com' }],
+    async () => new Response(null, { status: 204, headers: { 'x-zr-relay-id': 'other-edge' } }),
+  )
+  assert.deepEqual(mismatch, [{ relayId: 'hk-1', rttMs: null }])
+
+  let unsafeCalls = 0
+  const unsafe = [
+    { relayId: 'a', origin: 'http://127.0.0.1:18080' },
+    { relayId: 'b', origin: 'http://edge.example.com' },
+    { relayId: 'c', origin: 'https://127.0.0.1:18080' },
+    { relayId: 'd', origin: 'https://169.254.169.254' },
+    { relayId: 'e', origin: 'https://10.0.0.1' },
+    { relayId: 'f', origin: 'https://localhost' },
+    { relayId: 'g', origin: 'https://edge.example.com/path' },
+    { relayId: 'h', origin: 'https://user:pass@edge.example.com' },
+  ]
+  const blocked = await mods.probeRelayEdges(unsafe, async () => {
+    unsafeCalls += 1
+    return new Response(null, { status: 204 })
+  })
+  assert.equal(unsafeCalls, 0, 'unsafe relay origins must be rejected before any probe request')
+  assert.deepEqual(blocked, unsafe.map((row) => ({ relayId: row.relayId, rttMs: null })))
+})
+
+test('MF-08: cancellation during relay probing or after relay selection exits 130 without join or OAuth revocation', { timeout: 10000 }, async () => {
+  const mods = await loadModules(ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL, STATUS_URL, PEER_URL)
+  const t = mods.createTranslator('zh')
+
+  const runScenario = async (mode) => {
+    const home = makeHome(`oauth-abort-${mode}`)
+    let handle
+    try {
+      const controller = new AbortController()
+      const pairingActions = []
+      const clientRoutes = {
+        [ROUTES.peerStatus]: { body: peerStatusBody('authorized') },
+        [ROUTES.peerPairing]: (res, seen) => {
+          const action = seen.body?.action
+          pairingActions.push(seen.body)
+          let body = { ok: true }
+          if (action === 'status') body = { ok: true, state: 'ready', expiresAt: Date.now() + 60_000 }
+          else if (action === 'networks') body = { ok: true, networks: [{ id: 'net1111222233334', name: '家庭工作网', admissionMode: 'both' }] }
+          else if (action === 'profile') body = { ok: true, email: 'alice@example.com' }
+          else if (action === 'relays') {
+            body = {
+              ok: true,
+              relays: [
+                { relayId: 'hk-1', origin: 'https://hk.example.com', name: 'Hong Kong' },
+                { relayId: 'sg-1', origin: 'https://sg.example.com', name: 'Singapore' },
+              ],
+            }
+          } else if (action === 'join') {
+            body = { ok: true }
+          }
+          const bytes = Buffer.from(JSON.stringify(body))
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': String(bytes.length) })
+          res.end(bytes)
+        },
+      }
+      const { handle: h } = await startIpcServer(home, { role: 'peer', client: clientRoutes })
+      handle = h
+      const basePrompter = fakePrompter({ selects: mode === 'during-probe' ? [0, 0, 0] : [0, 0, 2] })
+      const prompter = {
+        ...basePrompter,
+        async selectOne(question, choices, defaultIndex) {
+          const value = await basePrompter.selectOne(question, choices, defaultIndex)
+          if (mode === 'after-select' && question === t('peer.oauth.relayQuestion')) controller.abort()
+          return value
+        },
+      }
+      const out = captureStdout()
+      const ctx = makeCtx(mods, {
+        argv: ['peer', 'join'],
+        ipc: mods.createCliIpcClient(handle.socketPath),
+        interactive: true,
+        prompter,
+        stdout: out,
+        pollIntervalMs: 10,
+        abortSignal: controller.signal,
+      })
+      ctx.fetchImpl = async (url, init) => {
+        const target = String(url)
+        if (!target.endsWith('/edge/v1/ping')) throw new Error(`unexpected fetch: ${target}`)
+        if (mode === 'during-probe') {
+          controller.abort()
+          return await new Promise((_resolve, reject) => {
+            if (init?.signal?.aborted) {
+              reject(new Error('aborted'))
+              return
+            }
+            init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+          })
+        }
+        const relayId = target.includes('hk.example.com') ? 'hk-1' : 'sg-1'
+        return new Response(null, {
+          status: 204,
+          headers: { 'x-zr-relay-id': relayId, 'x-zr-egress-tag': '0123456789ab' },
+        })
+      }
+
+      const code = await mods.runPeerJoinCommand(ctx)
+      assert.equal(code, 130, `${mode}: cancellation exits with 130`)
+      assert.equal(out.text().includes(t('peer.join.claiming')), false, `${mode}: must not submit join`)
+      assert.equal(pairingActions.some((entry) => entry.action === 'join'), false, `${mode}: no join action sent`)
+      assert.equal(pairingActions.some((entry) => entry.action === 'cancel'), false, `${mode}: authorized OAuth session must not be revoked`)
+      const relayPrompts = prompter.calls.filter((call) => call.kind === 'select' && call.question === t('peer.oauth.relayQuestion'))
+      if (mode === 'during-probe') {
+        assert.equal(relayPrompts.length, 0, 'abort during probing must not open the relay selector')
+        assert.equal(prompter.calls.filter((call) => call.kind === 'select').length, 2)
+      } else {
+        assert.equal(relayPrompts.length, 1, 'selector opened after successful probing')
+      }
+    } finally {
+      if (handle !== undefined) await handle.close()
+      cleanup(home)
+    }
+  }
+
+  await runScenario('during-probe')
+  await runScenario('after-select')
+})
+
+test('MF-08: join cancellation with 503 or transport error exits 130 with submitted:false', { timeout: 10000 }, async () => {
+  const mods = await loadModules(ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL, STATUS_URL, PEER_URL)
+  for (const mode of ['503', 'throw']) {
+    const home = makeHome(`join-abort-${mode}`)
+    let handle
+    try {
+      const { handle: h } = await startIpcServer(home, { role: 'peer', client: {} })
+      handle = h
+      const realIpc = mods.createCliIpcClient(handle.socketPath)
+      const controller = new AbortController()
+      const seenSignals = []
+      const ipc = {
+        ...realIpc,
+        request: async (method, path, body, timeoutMs, signal) => {
+          if (path === ROUTES.peerJoin) {
+            seenSignals.push(signal)
+            controller.abort()
+            if (mode === 'throw') throw new Error('IPC request aborted: POST join')
+            return { status: 503, body: { ok: false, error: { code: 'unavailable' } }, headers: {} }
+          }
+          return await realIpc.request(method, path, body, timeoutMs, signal)
+        },
+      }
+      const out = captureStdout()
+      const ctx = makeCtx(mods, {
+        argv: ['peer', 'join', INVITE, '--json'],
+        ipc,
+        stdout: out,
+        abortSignal: controller.signal,
+      })
+      const code = await mods.runPeerJoinCommand(ctx)
+      assert.equal(code, 130, `${mode}: cancellation wins over failure/error`)
+      assert.equal(seenSignals.length, 1)
+      assert.equal(seenSignals[0], controller.signal, `${mode}: join request receives the abort signal`)
+      const parsed = JSON.parse(out.text())
+      assert.equal(parsed.ok, false)
+      assert.equal(parsed.reason, 'aborted')
+      assert.equal(parsed.ready, false)
+      assert.equal(parsed.submitted, false, `${mode}: cancelled before acceptance must not report submitted:true`)
+    } finally {
+      if (handle !== undefined) await handle.close()
+      cleanup(home)
+    }
+  }
+})
+
+test('MF-08: 409 interactive selection passes abortSignal to the second join and cancel returns 130 submitted:false', { timeout: 10000 }, async () => {
+  const mods = await loadModules(ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL, STATUS_URL, PEER_URL)
+  const home = makeHome('join-abort-409')
+  let handle
+  try {
+    let serverJoinCalls = 0
+    const { handle: h, canned } = await startIpcServer(home, {
+      role: 'peer',
+      client: {
+        [ROUTES.peerJoin]: (res, seen) => {
+          serverJoinCalls += 1
+          if (!seen.body?.networkId) {
+            sendJsonResponse(res, 409, {
+              ok: false,
+              error: { code: 'select-network' },
+              selectionToken: 'tok-select-123',
+              networks: [
+                { id: '1111222233334444', name: '默认网络' },
+                { id: 'aaaabbbbccccdddd', name: '研发网络' },
+              ],
+            })
+            return
+          }
+          sendJsonResponse(res, 200, { ok: true })
+        },
+      },
+    })
+    handle = h
+    const realIpc = mods.createCliIpcClient(handle.socketPath)
+    const controller = new AbortController()
+    const signals = []
+    const ipc = {
+      ...realIpc,
+      request: async (method, path, body, timeoutMs, signal) => {
+        if (path === ROUTES.peerJoin) {
+          signals.push(signal)
+          if (signals.length === 2) {
+            controller.abort()
+            return { status: 503, body: { ok: false, error: { code: 'unavailable' } }, headers: {} }
+          }
+        }
+        return await realIpc.request(method, path, body, timeoutMs, signal)
+      },
+    }
+    const prompter = fakePrompter({ inputs: ['alice@example.com'], secrets: ['Secret!123'], selects: [1] })
+    const out = captureStdout()
+    const ctx = makeCtx(mods, {
+      argv: ['peer', 'join', 'http://192.168.1.88:19393', '--json'],
+      ipc,
+      interactive: true,
+      prompter,
+      stdout: out,
+      pollIntervalMs: 15,
+      abortSignal: controller.signal,
+    })
+    const code = await mods.runPeerJoinCommand(ctx)
+    assert.equal(code, 130)
+    assert.equal(signals.length, 2, 'both join requests ran with the abort signal')
+    assert.equal(signals[0], controller.signal)
+    assert.equal(signals[1], controller.signal)
+    assert.equal(serverJoinCalls, 1, 'the second join was intercepted after the 409 selection')
+    assert.equal(prompter.calls.filter((call) => call.kind === 'select').length, 1)
+    assert.equal(canned.requests.filter((entry) => entry.path === ROUTES.peerJoin).length, 1)
+    const parsed = JSON.parse(out.text())
+    assert.equal(parsed.ok, false)
+    assert.equal(parsed.reason, 'aborted')
+    assert.equal(parsed.submitted, false)
+    assert.equal(parsed.ready, false)
+  } finally {
+    if (handle !== undefined) await handle.close()
+    cleanup(home)
+  }
+})
+
+test('MF-08: pre-submit --json cancellation during 409 selection reports submitted:false and sends no second join', { timeout: 10000 }, async () => {
+  const mods = await loadModules(ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL, STATUS_URL, PEER_URL)
+  const home = makeHome('join-abort-json-submitted')
+  let handle
+  try {
+    const controller = new AbortController()
+    const joinCalls = []
+    const { handle: h } = await startIpcServer(home, {
+      role: 'peer',
+      client: {
+        [ROUTES.peerJoin]: (res, seen) => {
+          joinCalls.push(seen.body)
+          if (!seen.body?.networkId) {
+            sendJsonResponse(res, 409, {
+              ok: false,
+              error: { code: 'select-network' },
+              selectionToken: 'tok-select-123',
+              networks: [
+                { id: '1111222233334444', name: '默认网络' },
+                { id: 'aaaabbbbccccdddd', name: '研发网络' },
+              ],
+            })
+            return
+          }
+          sendJsonResponse(res, 200, { ok: true })
+        },
+      },
+    })
+    handle = h
+    const basePrompter = fakePrompter({ inputs: ['alice@example.com'], secrets: ['Secret!123'], selects: [1] })
+    const prompter = {
+      ...basePrompter,
+      async selectOne(question, choices, defaultIndex) {
+        const value = await basePrompter.selectOne(question, choices, defaultIndex)
+        controller.abort()
+        return value
+      },
+    }
+    const out = captureStdout()
+    const ctx = makeCtx(mods, {
+      argv: ['peer', 'join', 'http://192.168.1.88:19393', '--json'],
+      ipc: mods.createCliIpcClient(handle.socketPath),
+      interactive: true,
+      prompter,
+      stdout: out,
+      pollIntervalMs: 15,
+      abortSignal: controller.signal,
+    })
+    const code = await mods.runPeerJoinCommand(ctx)
+    assert.equal(code, 130)
+    const parsed = JSON.parse(out.text())
+    assert.equal(parsed.ok, false)
+    assert.equal(parsed.reason, 'aborted')
+    assert.equal(parsed.submitted, false, 'cancelled before join submission must not report submitted:true')
+    assert.equal(parsed.ready, false)
+    assert.equal(joinCalls.length, 1, 'cancellation during 409 selection must not send the second join')
+  } finally {
+    if (handle !== undefined) await handle.close()
+    cleanup(home)
+  }
+})
+
+test('MF-08: cancelling networks fetch while resuming authorized OAuth exits 130 without fresh auth', { timeout: 10000 }, async () => {
+  const mods = await loadModules(ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL, STATUS_URL, PEER_URL)
+  for (const mode of ['abort-throw', 'aborted-response']) {
+    const home = makeHome(`oauth-resume-abort-${mode}`)
+    let handle
+    try {
+      const controller = new AbortController()
+      const actions = []
+      const { handle: h } = await startIpcServer(home, {
+        role: 'peer',
+        client: {
+          [ROUTES.peerStatus]: { body: peerStatusBody('authorized') },
+          [ROUTES.peerPairing]: (res, seen) => {
+            const action = seen.body?.action
+            actions.push(action)
+            if (action === 'status') {
+              sendJsonResponse(res, 200, { ok: true, state: 'ready', expiresAt: Date.now() + 60_000 })
+            } else if (action === 'networks') {
+              if (mode === 'abort-throw') {
+                controller.abort()
+                res.destroy()
+                return
+              }
+              sendJsonResponse(res, 200, { ok: false, error: { code: 'aborted' } })
+            } else if (action === 'profile') {
+              sendJsonResponse(res, 200, { ok: true, email: 'alice@example.com' })
+            } else if (action === 'start') {
+              sendJsonResponse(res, 200, { ok: true, authorizationUrl: 'https://gw.example.com/auth', userCode: 'ABCD-EFGH', expiresAt: Date.now() + 60_000 })
+            } else {
+              sendJsonResponse(res, 200, { ok: true })
+            }
+          },
+        },
+      })
+      handle = h
+      const out = captureStdout()
+      const ctx = makeCtx(mods, {
+        argv: ['peer', 'join', '--oauth', '--json'],
+        ipc: mods.createCliIpcClient(handle.socketPath),
+        stdout: out,
+        abortSignal: controller.signal,
+        pollIntervalMs: 10,
+      })
+      const code = await mods.runPeerJoinCommand(ctx)
+      assert.equal(code, 130, `${mode}: resume cancellation exits 130`)
+      assert.equal(actions.includes('start'), false, `${mode}: must not slide into a fresh OAuth start`)
+      assert.equal(actions.includes('join'), false)
+      assert.equal(actions.includes('cancel'), false, `${mode}: resumed ready state has no pending handshake to cancel`)
+      const parsed = JSON.parse(out.text())
+      assert.equal(parsed.ok, false)
+      assert.equal(parsed.reason, 'aborted')
+      assert.equal(parsed.submitted, false, `${mode}: cancelled before join must report submitted:false`)
+    } finally {
+      if (handle !== undefined) await handle.close()
+      cleanup(home)
+    }
+  }
+})
+
+test('MF-08: aborting a pending OAuth handshake sends atomic onlyIfPending cancel', { timeout: 10000 }, async () => {
+  const mods = await loadModules(ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL, STATUS_URL, PEER_URL)
+  const home = makeHome('oauth-atomic-cancel')
+  let handle
+  try {
+    const controller = new AbortController()
+    const pairingActions = []
+    const cancelBodies = []
+    let started = false
+    let revoked = false
+    const { handle: h } = await startIpcServer(home, {
+      role: 'peer',
+      client: {
+        [ROUTES.peerStatus]: { body: peerStatusBody('idle', { configured: false }) },
+        [ROUTES.peerPairing]: (res, seen) => {
+          const action = seen.body?.action
+          pairingActions.push(action)
+          if (action === 'status') {
+            sendJsonResponse(res, 200, started
+              ? { ok: true, state: 'pending', expiresAt: Date.now() + 60_000 }
+              : { ok: true, state: 'idle', expiresAt: null })
+          } else if (action === 'start') {
+            started = true
+            sendJsonResponse(res, 200, {
+              ok: true,
+              authorizationUrl: 'https://gw.example.com/pairing-authorization#req',
+              userCode: 'ABCD-EFGH',
+              expiresAt: Date.now() + 60_000,
+            })
+          } else if (action === 'cancel') {
+            cancelBodies.push(seen.body)
+            // Simulate the host finishing authorization in the poll gap: an
+            // atomic pending-only cancel must not revoke the ready session.
+            started = false
+            if (seen.body?.onlyIfPending !== true) revoked = true
+            sendJsonResponse(res, 200, { ok: true })
+          } else {
+            sendJsonResponse(res, 200, { ok: true })
+          }
+        },
+      },
+    })
+    handle = h
+    const out = captureStdout()
+    const stderr = captureStdout()
+    const ctx = makeCtx(mods, {
+      argv: ['peer', 'join', '--oauth-device', '--json'],
+      ipc: mods.createCliIpcClient(handle.socketPath),
+      stdout: out,
+      stderr,
+      pollIntervalMs: 10,
+      abortSignal: controller.signal,
+    })
+    ctx.openBrowser = async () => true
+    const abortTimer = setTimeout(() => controller.abort(), 40)
+    try {
+      const code = await mods.runPeerJoinCommand(ctx)
+      assert.equal(code, 130)
+      assert.equal(cancelBodies.length, 1)
+      assert.equal(cancelBodies[0].action, 'cancel')
+      assert.equal(cancelBodies[0].onlyIfPending, true, 'abort cleanup must use atomic pending-only cancel')
+      assert.equal('abortSignal' in cancelBodies[0], false)
+      assert.equal(revoked, false, 'completed authorization must not be revoked')
+      assert.equal(pairingActions.includes('start'), true)
+      assert.equal(pairingActions.includes('join'), false)
+      const parsed = JSON.parse(out.text())
+      assert.equal(parsed.ok, false)
+      assert.equal(parsed.reason, 'aborted')
+      assert.equal(parsed.submitted, false)
+    } finally {
+      clearTimeout(abortTimer)
     }
   } finally {
     if (handle !== undefined) await handle.close()

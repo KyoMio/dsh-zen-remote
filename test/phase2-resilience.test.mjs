@@ -258,6 +258,9 @@ test('sw: a rejected icon handoff cannot launch the cached app, and HTML cannot 
       respondWith: (p) => { settled = Promise.resolve(p) },
       waitUntil: (p) => { pending.push(Promise.resolve(p)) },
     })
+    if (typeof listeners.message === 'function') {
+      listeners.message({ data: { type: 'dsh-pwa-shell-ready' }, waitUntil: () => {} })
+    }
     const res = await settled
     await Promise.all(pending)
     return res
@@ -363,6 +366,9 @@ test('sw: auth loss races reject in-flight plugin fetches/reads/401s without del
       respondWith: (p) => { settled = Promise.resolve(p) },
       waitUntil: (p) => { pending.push(Promise.resolve(p)) },
     })
+    if (typeof harness.listeners.message === 'function') {
+      harness.listeners.message({ data: { type: 'dsh-pwa-shell-ready' }, waitUntil: () => {} })
+    }
     return {
       response: settled,
       waitUntilDone: async () => {
@@ -477,7 +483,7 @@ test('sw: auth loss races reject in-flight plugin fetches/reads/401s without del
     assert.strictEqual(pluginFetches, 1, 'plugin 401 never falls back to a second whole-batch fetch')
     assert.strictEqual(harness.putCalls.length, putsBefore, 'plugin 401 writes no cache entries')
     assert.ok(harness.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'plugin 401 broadcasts auth-lost')
-    assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-nav-v5'))
+    assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-nav-v6'))
     assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-runtime-v4'))
     assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-plugins-v1'))
     assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-shell-v7'))

@@ -6,6 +6,7 @@ export const HOSTED_DEFAULT_WINDOW_BYTES = 512 * 1024
 export const HOSTED_MAX_WINDOW_BYTES = 1024 * 1024
 export const HOSTED_CREDIT_THRESHOLD_RATIO = 0.5
 export const HOSTED_MAX_CONNS_PER_DEVICE = 32
+export const HOSTED_RELAY_ID_RE = /^[a-z0-9][a-z0-9-]{0,47}$/
 
 export const HostedFrameType = {
   OPEN: 0x01,
@@ -44,6 +45,12 @@ export interface HostedOpenMeta {
   sni: string
   clientIp: string
   transport?: HostedTransportMode
+  ingressRelayId?: string
+  homeRelayId?: string
+}
+
+export function isHostedRelayId(value: unknown): value is string {
+  return typeof value === 'string' && HOSTED_RELAY_ID_RE.test(value)
 }
 
 export function fnv1a32(input: string): number {
@@ -163,7 +170,9 @@ export function parseOpenPayload(payload: Buffer): { meta: HostedOpenMeta; initi
     typeof obj.clientIp !== 'string' ||
     obj.clientIp.length === 0 ||
     obj.clientIp.length > 64 ||
-    (obj.transport !== undefined && obj.transport !== 'tls' && obj.transport !== 'plain-http')
+    (obj.transport !== undefined && obj.transport !== 'tls' && obj.transport !== 'plain-http') ||
+    (obj.ingressRelayId !== undefined && !isHostedRelayId(obj.ingressRelayId)) ||
+    (obj.homeRelayId !== undefined && !isHostedRelayId(obj.homeRelayId))
   ) {
     return null
   }

@@ -56,6 +56,28 @@ export interface ProbeContext {
     signal: AbortSignal;
     deadlineAt: number;
 }
+export interface EdgeProbePingOptions {
+    timeoutMs: number;
+    signal?: AbortSignal;
+    deadlineAt: number;
+}
+export interface EdgeProbePingReply {
+    rttMs: number;
+    relayId: string | null;
+    egressTag: string | null;
+}
+export type EdgeProbePingImpl = (origin: URL, options: EdgeProbePingOptions) => Promise<EdgeProbePingReply | null>;
+export interface EdgeProbeOptions {
+    samples?: number;
+    warmupTimeoutMs?: number;
+    perSampleTimeoutMs?: number;
+    budgetMs?: number;
+    expectedRelayId?: string;
+    publicOnly?: boolean;
+    pingImpl?: EdgeProbePingImpl;
+    signal?: AbortSignal;
+    deadlineAt?: number;
+}
 export interface EdgeProbeResult {
     sample: EdgePingSample | null;
     identityRejected: boolean;
@@ -83,33 +105,35 @@ export declare class RelayLineReporter {
     reset(): void;
 }
 /**
+ * Validate one edge origin before probing. Only canonical origins are
+ * accepted: `https:` with no credentials/path/query/hash, or loopback `http:`
+ * for local edges and tests. `requirePublic` additionally refuses loopback,
+ * private, link-local, metadata and single-label/local hostnames; the server
+ * routes that accept browser-supplied relay lists use it together with the
+ * public-address-only DNS lookup below so DNS rebinding cannot reach private
+ * networks.
+ */
+export declare function validateEdgeProbeOrigin(origin: string, options?: {
+    requirePublic?: boolean;
+}): URL | null;
+/**
  * Measure edge RTT directly over node:http/https (bypassing HTTP_PROXY/HTTPS_PROXY).
- * Runs two sequential pings on a dedicated keep-alive socket and returns the second
- * sample when available so cold-start TCP/TLS handshake latency does not skew selection.
+ * Runs a cold warm-up with its own budget (DNS + TCP + TLS handshake) whose
+ * latency is discarded, then returns the first steady keep-alive sample when
+ * available.
  */
 export declare function probeEdgePing(origin: string): Promise<number | null>;
 /**
- * Warm up the keep-alive connection, then take a small burst of timed pings.
- * Returns the composite score `p50 + 2 * rttvar + lossRate * 1000` plus the
- * edge headers observed on the responses. A slow-but-healthy edge stops the
- * burst early instead of counting budget exhaustion as loss.
+ * B2 probe: a cold-connection warm-up phase with its own budget (DNS + TCP +
+ * TLS handshake, first-packet cold latency discarded) followed by a steady
+ * keep-alive phase sampling the requested number of hot RTTs (default 3) on
+ * the same HTTP/1.1 connection. Returns the composite score
+ * `p50 + 2 * rttvar + lossRate * 1000` plus the edge headers observed on the
+ * responses. A slow-but-healthy edge stops the burst early instead of
+ * counting budget exhaustion as loss.
  */
-export declare function probeEdgeSampleResult(origin: string, options?: {
-    samples?: number;
-    perSampleTimeoutMs?: number;
-    budgetMs?: number;
-    expectedRelayId?: string;
-    signal?: AbortSignal;
-    deadlineAt?: number;
-}): Promise<EdgeProbeResult>;
-export declare function probeEdgeSample(origin: string, options?: {
-    samples?: number;
-    perSampleTimeoutMs?: number;
-    budgetMs?: number;
-    expectedRelayId?: string;
-    signal?: AbortSignal;
-    deadlineAt?: number;
-}): Promise<EdgePingSample | null>;
+export declare function probeEdgeSampleResult(origin: string, options?: EdgeProbeOptions): Promise<EdgeProbeResult>;
+export declare function probeEdgeSample(origin: string, options?: EdgeProbeOptions): Promise<EdgePingSample | null>;
 export declare class PeerEdgeRelay {
     #private;
     private readonly opts;

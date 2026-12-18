@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process'
 import { CLIENT_PEER_PAIRING_ROUTE } from '../client-routes.js'
 import { OFFICIAL_PAIRING_ORIGIN } from '../official-pairing-origin.js'
+import { probeEdgeSampleResult, validateEdgeProbeOrigin } from '../peer/edge-relay.js'
+import type { EdgeProbePingImpl } from '../peer/edge-relay.js'
 import type { CliExecutionContext } from './context.js'
 import type { CliTranslator } from './i18n.js'
 import { plainOf } from './commands-status.js'
@@ -45,7 +47,6 @@ export type OfficialPairingOutcome =
     }
 
 const DEFAULT_OAUTH_POLL_INTERVAL_MS = 1000
-const RELAY_PROBE_TIMEOUT_MS = 1500
 const RELAY_ID_RE = /^[a-z0-9][a-z0-9-]{0,47}$/u
 
 function stringOf(row: ServerRow | null | undefined, field: string): string {
@@ -117,37 +118,53 @@ export function openBrowserUrlDefault(
   })
 }
 
+function relayFetchPing(fetchImpl: typeof fetch, origin: string): EdgeProbePingImpl {
+  return async (url, options) => {
+    if (url.origin !== origin) return null
+    const timeout = AbortSignal.timeout(options.timeoutMs)
+    const signal = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout])
+    try {
+      const started = performance.now()
+      const response = await fetchImpl(new URL('/edge/v1/ping', url), {
+        credentials: 'omit',
+        redirect: 'error',
+        referrerPolicy: 'no-referrer',
+        cache: 'no-store',
+        signal,
+      })
+      if (!response.ok) {
+        try { await response.body?.cancel() } catch {}
+        return null
+      }
+      const rttMs = Math.max(0, performance.now() - started)
+      const relayId = response.headers.get('x-zr-relay-id')
+      const egressTag = response.headers.get('x-zr-egress-tag')
+      try { await response.arrayBuffer() } catch {}
+      return { rttMs, relayId, egressTag }
+    } catch {
+      return null
+    }
+  }
+}
+
 export async function probeRelayEdges(
   relays: readonly OfficialRelayDescriptor[],
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl?: typeof fetch,
   signal?: AbortSignal,
 ): Promise<RelayProbeSample[]> {
   return await Promise.all(
     relays.map(async ({ relayId, origin, name }): Promise<RelayProbeSample> => {
       const trimmedName = typeof name === 'string' && name.trim() !== '' ? name.trim() : undefined
-      try {
-        const url = new URL(origin)
-        if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.origin !== origin) {
-          return { relayId, ...(trimmedName === undefined ? {} : { name: trimmedName }), rttMs: null }
-        }
-        const timeout = AbortSignal.timeout(RELAY_PROBE_TIMEOUT_MS)
-        const probeSignal = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
-        const started = performance.now()
-        const response = await fetchImpl(new URL('/edge/v1/ping', url), {
-          credentials: 'omit',
-          redirect: 'error',
-          referrerPolicy: 'no-referrer',
-          cache: 'no-store',
-          signal: probeSignal,
-        })
-        return {
-          relayId,
-          ...(trimmedName === undefined ? {} : { name: trimmedName }),
-          rttMs: response.ok ? Math.round(performance.now() - started) : null,
-        }
-      } catch {
-        return { relayId, ...(trimmedName === undefined ? {} : { name: trimmedName }), rttMs: null }
-      }
+      const base = { relayId, ...(trimmedName === undefined ? {} : { name: trimmedName }) }
+      const parsed = validateEdgeProbeOrigin(origin, { requirePublic: true })
+      if (parsed === null) return { ...base, rttMs: null }
+      const result = await probeEdgeSampleResult(parsed.origin, {
+        expectedRelayId: relayId,
+        publicOnly: true,
+        ...(signal === undefined ? {} : { signal }),
+        ...(fetchImpl === undefined ? {} : { pingImpl: relayFetchPing(fetchImpl, parsed.origin) }),
+      })
+      return { ...base, rttMs: result.sample === null ? null : Math.round(result.sample.p50Ms) }
     }),
   )
 }
@@ -239,7 +256,7 @@ export async function runOfficialPairingFlow(
   const theme = ctx.theme ?? createCliTheme(human, ctx.env)
   const env = ctx.env ?? process.env
   const platform = ctx.platform ?? process.platform
-  const fetchImpl = ctx.fetchImpl ?? fetch
+  const fetchImpl = ctx.fetchImpl
   const openBrowser = ctx.openBrowser ?? ((url: string) => openBrowserUrlDefault(url, platform))
   const hostLabel = officialHostOf() || 'official'
 
@@ -266,11 +283,14 @@ export async function runOfficialPairingFlow(
   }
 
   const cancelPairing = async (): Promise<void> => {
-    await ctx.ipc.request('POST', CLIENT_PEER_PAIRING_ROUTE, { action: 'cancel' }, 2000).catch(() => {})
+    await ctx.ipc.request('POST', CLIENT_PEER_PAIRING_ROUTE, { action: 'cancel', onlyIfPending: true }, 2000).catch(() => {})
   }
+  const abortedOutcome = (): OfficialPairingOutcome => ({ ok: false, code: 'aborted', exitCode: 130 })
+  const isAborted = (): boolean => ctx.abortSignal?.aborted === true
 
   let handshakePending = false
   try {
+    if (isAborted()) return abortedOutcome()
     let account = ''
     let networks: OfficialNetwork[] = []
     let needAuth = true
@@ -278,17 +298,26 @@ export async function runOfficialPairingFlow(
     if (options.forceFreshAuth !== true) {
       try {
         const statusRes = await callPairing('status')
+        if (isAborted() || statusRes.errorCode === 'aborted') return abortedOutcome()
         if (statusRes.ok && stringOf(statusRes.body, 'state') === 'ready') {
           const netsRes = await callPairing('networks')
+          if (isAborted() || netsRes.errorCode === 'aborted') return abortedOutcome()
           if (netsRes.ok) {
             networks = parseNetworks(netsRes.body?.networks)
             const profRes = await callPairing('profile').catch(() => null)
+            if (isAborted() || profRes?.errorCode === 'aborted') return abortedOutcome()
             account = profRes?.ok === true ? stringOf(profRes.body, 'email') : ''
             human.write(`${theme.green('✓')} ${t('peer.oauth.resumed')}\n`)
             needAuth = false
           }
         }
-      } catch {
+      } catch (error) {
+        const errorCode = error !== null && typeof error === 'object' && 'code' in error
+          ? (error as { code?: unknown }).code
+          : undefined
+        const abortedError = errorCode === 'aborted' ||
+          (error instanceof Error && error.message.includes('IPC request aborted:'))
+        if (isAborted() || abortedError) return abortedOutcome()
         // Ignore resume probe failure and proceed with fresh auth.
       }
     }
@@ -358,53 +387,55 @@ export async function runOfficialPairingFlow(
           }
         }
 
-        const spinner = createSpinner(
+        const pollMs = ctx.pollIntervalMs ?? DEFAULT_OAUTH_POLL_INTERVAL_MS
+        const authOutcome = await runWithCliSpinner(
           human,
           theme,
           authMode === 'browser' ? t('peer.oauth.browserWaiting') : t('peer.oauth.deviceWaiting'),
-        )
-        const pollMs = ctx.pollIntervalMs ?? DEFAULT_OAUTH_POLL_INTERVAL_MS
-        let authReady = false
-        while (Date.now() < deadline) {
-          if (ctx.abortSignal?.aborted) {
-            spinner.stop(true)
-            await cancelPairing()
-            handshakePending = false
-            return { ok: false, code: 'aborted', exitCode: 130 }
-          }
-          const st = await callPairing('status')
-          const state = stringOf(st.body, 'state')
-          if (state === 'ready') {
-            handshakePending = false
-            spinner.succeed(t('peer.oauth.authSuccess'))
-            const netsRes = await callPairing('networks')
-            if (!netsRes.ok) {
-              const msg = formatPairingError(t, netsRes.errorCode || 'failed')
-              human.write(`${theme.red(`✗ ${msg}`)}\n`)
-              return { ok: false, code: netsRes.errorCode || 'failed', exitCode: 1 }
+          async (spinner): Promise<OfficialPairingOutcome | { ok: true }> => {
+            while (Date.now() < deadline) {
+              if (ctx.abortSignal?.aborted) {
+                if (handshakePending) {
+                  await cancelPairing()
+                  handshakePending = false
+                }
+                return abortedOutcome()
+              }
+              const st = await callPairing('status')
+              const state = stringOf(st.body, 'state')
+              if (state === 'ready') {
+                handshakePending = false
+                spinner.succeed(t('peer.oauth.authSuccess'))
+                const netsRes = await callPairing('networks')
+                if (!netsRes.ok) {
+                  const msg = formatPairingError(t, netsRes.errorCode || 'failed')
+                  human.write(`${theme.red(`✗ ${msg}`)}\n`)
+                  return { ok: false, code: netsRes.errorCode || 'failed', exitCode: 1 }
+                }
+                networks = parseNetworks(netsRes.body?.networks)
+                const profRes = await callPairing('profile').catch(() => null)
+                account = profRes?.ok === true ? stringOf(profRes.body, 'email') : ''
+                return { ok: true }
+              }
+              if (state !== 'pending') {
+                handshakePending = false
+                const code = state || st.errorCode || 'failed'
+                const msg = formatPairingError(t, code)
+                spinner.fail(msg)
+                return { ok: false, code, exitCode: 1 }
+              }
+              await sleepBounded(Math.min(pollMs, Math.max(1, deadline - Date.now())), ctx.abortSignal)
             }
-            networks = parseNetworks(netsRes.body?.networks)
-            const profRes = await callPairing('profile').catch(() => null)
-            account = profRes?.ok === true ? stringOf(profRes.body, 'email') : ''
-            authReady = true
-            break
-          }
-          if (state !== 'pending') {
-            handshakePending = false
-            const code = state || st.errorCode || 'failed'
-            const msg = formatPairingError(t, code)
-            spinner.fail(msg)
-            return { ok: false, code, exitCode: 1 }
-          }
-          await sleepBounded(Math.min(pollMs, Math.max(1, deadline - Date.now())), ctx.abortSignal)
-        }
-        if (!authReady) {
-          spinner.fail(t('peer.oauth.expired'))
-          if (handshakePending) {
-            await cancelPairing()
-            handshakePending = false
-          }
-          return { ok: false, code: 'expired', exitCode: 1 }
+            spinner.fail(t('peer.oauth.expired'))
+            if (handshakePending) {
+              await cancelPairing()
+              handshakePending = false
+            }
+            return { ok: false, code: 'expired', exitCode: 1 }
+          },
+        )
+        if (!authOutcome.ok) {
+          return authOutcome
         }
       }
 
@@ -512,7 +543,9 @@ export async function runOfficialPairingFlow(
         return { ok: false, code: 'failed', exitCode: 1 }
       }
 
+      if (ctx.abortSignal?.aborted) return abortedOutcome()
       const relaysRes = await callPairing('relays', { networkId: chosen.id }).catch(() => null)
+      if (isAborted() || relaysRes?.errorCode === 'aborted') return abortedOutcome()
       const relays = relaysRes?.ok === true ? parseRelays(relaysRes.body?.relays) : []
       const relayFlag = args.options.relay?.trim()
       let preferredRelayId: string | null = null
@@ -528,9 +561,14 @@ export async function runOfficialPairingFlow(
         }
       } else if (relays.length > 0 && ctx.interactive && ctx.prompter !== undefined) {
         while (true) {
-          const spinner = createSpinner(human, theme, t('peer.oauth.probingRelays'))
-          const probes = await probeRelayEdges(relays, fetchImpl, ctx.abortSignal)
-          spinner.stop(true)
+          if (ctx.abortSignal?.aborted) return abortedOutcome()
+          const probes = await runWithCliSpinner(
+            human,
+            theme,
+            t('peer.oauth.probingRelays'),
+            () => probeRelayEdges(relays, fetchImpl, ctx.abortSignal),
+          )
+          if (ctx.abortSignal?.aborted) return abortedOutcome()
 
           const best = probes.reduce<RelayProbeSample | undefined>((cur, item) => (
             item.rttMs !== null && (cur?.rttMs == null || item.rttMs < cur.rttMs) ? item : cur
@@ -554,12 +592,17 @@ export async function runOfficialPairingFlow(
             t('peer.oauth.relayRetest'),
           ]
           const pickedRelay = await ctx.prompter.selectOne(t('peer.oauth.relayQuestion'), relayChoices, 0)
-          if (pickedRelay === relayChoices.length - 1) continue
+          if (ctx.abortSignal?.aborted) return abortedOutcome()
+          if (pickedRelay === relayChoices.length - 1) {
+            if (ctx.abortSignal?.aborted) return abortedOutcome()
+            continue
+          }
           preferredRelayId = pickedRelay === 0 ? null : (probes[pickedRelay - 1]?.relayId ?? null)
           break
         }
       }
 
+      if (ctx.abortSignal?.aborted) return abortedOutcome()
       return {
         ok: true,
         networkId: chosen.id,
@@ -581,6 +624,20 @@ export async function runOfficialPairingFlow(
     if (handshakePending) {
       await cancelPairing()
     }
+  }
+}
+
+async function runWithCliSpinner<T>(
+  human: { isTTY?: boolean; write(text: string): void },
+  theme: CliTheme,
+  initialText: string,
+  task: (spinner: ReturnType<typeof createSpinner>) => Promise<T>,
+): Promise<T> {
+  const spinner = createSpinner(human, theme, initialText)
+  try {
+    return await task(spinner)
+  } finally {
+    spinner.stop(true)
   }
 }
 
