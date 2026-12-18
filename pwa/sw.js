@@ -927,7 +927,7 @@ function resolveLaunchTargetId(launchId, clientId) {
     const state = findLaunchStateByClient(clientId)
     return state ? state.launchId : ('unknown:' + clientId)
   }
-  return currentLaunchId
+  return createAnonymousLaunchState()
 }
 async function triggerShellRecheck(event, epoch, conflictedBatchUrls, launchContext) {
   if (epoch !== pairingEpoch) return
@@ -943,8 +943,11 @@ async function triggerShellRecheck(event, epoch, conflictedBatchUrls, launchCont
     const committed = await cacheAppShell(current.shell, true, epoch, false, conflictedBatchUrls, current.serverTiming || '', docSeq, targetLaunchId)
     if (!committed || epoch !== pairingEpoch || !launchDocOrderOk(epoch, docSeq)) return
     const payload = Object.assign({ type: 'dsh-pwa-entry-changed' }, shellVersionFields(current.shell))
-    if (event && event.source && typeof event.source.postMessage === 'function') event.source.postMessage(payload)
-    else await broadcastToClients(payload)
+    if (event && event.source && typeof event.source.postMessage === 'function') {
+      if (epoch === pairingEpoch && launchDocOrderOk(epoch, docSeq)) event.source.postMessage(payload)
+    } else {
+      await broadcastToClients(payload, () => epoch === pairingEpoch && launchDocOrderOk(epoch, docSeq))
+    }
   } catch (e) {}
 }
 function mismatchResponse() {
@@ -1444,6 +1447,20 @@ function createImplicitLaunchState(clientId, ready) {
   launchStates.set(launchId, state)
   if (!launchStateForId(currentLaunchId)) currentLaunchId = launchId
   return state
+}
+function createAnonymousLaunchState() {
+  const launchId = nextLaunchId()
+  const state = {
+    launchId,
+    epoch: pairingEpoch,
+    clientId: '',
+    ready: false,
+    observedAssets: new Set(),
+    waiters: []
+  }
+  launchStates.set(launchId, state)
+  pruneLaunchStates()
+  return launchId
 }
 function findLaunchStateByClient(clientId) {
   if (!clientId) return null
@@ -2286,7 +2303,7 @@ async function cacheAppShell(shell, notify, epoch, allowRecheck, conflictedBatch
       if (!launchDocOrderOk(epoch, seq)) return null
       if (!wrote) return null
       latestCommittedDocSeq = seq
-      if (changed && wrote) await broadcastToClients(shellUpdatedMessage(shell))
+      if (changed && wrote) await broadcastToClients(shellUpdatedMessage(shell), () => launchDocOrderOk(epoch, seq))
       return { changed: changed && wrote }
     })
   } catch (e) {}
@@ -2313,10 +2330,13 @@ async function storeAppShellIfValid(res, docSeq, launchId) {
   } catch (e) {}
 }
 
-async function broadcastToClients(payload) {
+async function broadcastToClients(payload, guard) {
+  const allowed = () => typeof guard !== 'function' || Boolean(guard())
   try {
+    if (!allowed()) return
     if (self.clients && typeof self.clients.matchAll === 'function') {
       const list = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
+      if (!allowed()) return
       for (const client of list) {
         if (client && typeof client.postMessage === 'function') {
           client.postMessage(payload)
@@ -2502,23 +2522,18 @@ function shellResponseHeaders(meta, info) {
   if (meta && meta.bootSig !== undefined && meta.bootSig !== null) headers['X-DSH-SW-Boot'] = meta.bootSig
   return headers
 }
-function launchMetaMessage(serverTiming, cache, etag, version) {
+function launchMetaMessage(serverTiming, cache) {
   const hasTiming = Boolean(serverTiming)
   const parsed = parseServerTimingMeta(serverTiming)
   let path = parsed.path
   if (!path && hasTiming) path = parsed.edge || parsed.home ? 'hosted' : 'lan'
-  const v = version && typeof version === 'object' ? version : {}
   return {
     type: 'dsh-pwa-launch-meta',
     cache: cache === 'cached' ? 'cached' : 'live',
     serverTiming: String(serverTiming || ''),
     path: path,
     edge: parsed.edge,
-    home: parsed.home,
-    etag: String(etag || ''),
-    assets: String(v.assets || ''),
-    bootSig: String(v.bootSig || ''),
-    entry: String(v.entry || '')
+    home: parsed.home
   }
 }
 
@@ -2625,7 +2640,7 @@ async function revalidateAppShell(handoff, cachedEtag, state) {
       const reason = await detectHostedOfflineReason()
       if (epoch !== pairingEpoch) return { status: 'stale' }
       unreachable = true
-      await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'unreachable', reason })
+      await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'unreachable', reason }, () => epoch === pairingEpoch)
       return { status: 'unreachable', reason }
     }
     if (res.status === 304) {
@@ -2655,13 +2670,14 @@ async function revalidateAppShell(handoff, cachedEtag, state) {
     const reason = await detectHostedOfflineReason()
     if (epoch !== pairingEpoch) return null
     unreachable = true
-    await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'unreachable', reason })
+    await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'unreachable', reason }, () => epoch === pairingEpoch)
     return { status: 'unreachable', reason }
   }
 }
 
-function notifyEntryMismatch(event, current) {
+function notifyEntryMismatch(event, current, guard) {
   if (!event || !event.data || !current) return
+  if (typeof guard === 'function' && !guard()) return
   const data = event.data
   const urls = Array.isArray(current.urls) ? current.urls : []
   let mismatch = false
@@ -2678,8 +2694,11 @@ function notifyEntryMismatch(event, current) {
     entry: entryUrlFromUrls(urls),
     etag: String(current.etag || '')
   }
-  if (event.source && typeof event.source.postMessage === 'function') event.source.postMessage(payload)
-  else broadcastToClients(payload)
+  if (event.source && typeof event.source.postMessage === 'function') {
+    if (typeof guard !== 'function' || guard()) event.source.postMessage(payload)
+  } else {
+    broadcastToClients(payload, guard)
+  }
 }
 
 async function refreshCachedLaunchMeta(epoch, current, docSeq) {
@@ -2720,11 +2739,7 @@ async function refreshCachedLaunchMeta(epoch, current, docSeq) {
       }
       if (epoch !== pairingEpoch || !launchDocOrderOk(epoch, seq)) return
       if (changed) {
-        await broadcastToClients(launchMetaMessage(timing, 'cached', current.etag, {
-          assets: cachedAssets,
-          bootSig: cachedBootSig,
-          entry: entryUrlFromUrls(cachedShell.urls)
-        }))
+        await broadcastToClients(launchMetaMessage(timing, 'cached'), () => epoch === pairingEpoch && launchDocOrderOk(epoch, seq))
       }
     })
   } catch (e) {}
@@ -2796,10 +2811,10 @@ function refreshAppShell(event, handoff, launchContext) {
         bootSig: current.bootSig,
         etag: current.etag,
         assets: current.assets
-      })
+      }, () => epoch === pairingEpoch && launchDocOrderOk(epoch, docSeq))
       if (created && unreachable) {
         unreachable = false
-        await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'reachable' })
+        await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'reachable' }, () => epoch === pairingEpoch && launchDocOrderOk(epoch, docSeq))
         if (epoch !== pairingEpoch) return
       }
       await refreshCachedLaunchMeta(epoch, current, docSeq)
@@ -2817,7 +2832,7 @@ function refreshAppShell(event, handoff, launchContext) {
     }
     if (unreachable) {
       unreachable = false
-      await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'reachable' })
+      await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'reachable' }, () => epoch === pairingEpoch && launchDocOrderOk(epoch, docSeq))
       if (epoch !== pairingEpoch) return
     }
     const committed = await cacheAppShell(shell, true, epoch, undefined, undefined, current.serverTiming || shell.serverTiming || '', docSeq, launchId)
@@ -2827,7 +2842,7 @@ function refreshAppShell(event, handoff, launchContext) {
       bootSig: shell.bootSig,
       etag: shell.etag,
       assets: resourceSignatureOfShell(shell)
-    })
+    }, () => epoch === pairingEpoch && launchDocOrderOk(epoch, docSeq))
   })
   if (event && typeof event.waitUntil === 'function') event.waitUntil(background)
   return checked

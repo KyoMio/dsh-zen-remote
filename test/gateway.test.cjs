@@ -1840,6 +1840,36 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
   })
   assert.deepStrictEqual(etagOnly.navigations, ['/?__dsh_pwa_retry=1'],
     'missing running-page ETag is a mismatch even when bootSig, entry and assets match')
+
+  // A cross-page 304 launch-meta must not overwrite the running page's A-version identity.
+  const crossPage = await buildFixture('zh', true)
+  crossPage.win.__DSH_PWA__.launchMeta = {
+    assets: 'https://d.example/assets/style-Abc12345.css',
+    bootSig: 'A-boot-sig',
+    etag: 'W/"A-etag"'
+  }
+  crossPage.emitSw('dsh-pwa-launch-meta', {
+    cache: 'cached',
+    serverTiming: '',
+    path: '',
+    edge: '',
+    home: '',
+    assets: 'https://d.example/assets/style-Zzz98765.css',
+    bootSig: 'B-boot-sig',
+    etag: 'W/"B-etag"'
+  })
+  assert.deepStrictEqual(crossPage.navigations, [], 'launch-meta alone never reloads the page')
+  assert.strictEqual(crossPage.win.__DSH_PWA__.launchMeta.assets, 'https://d.example/assets/style-Abc12345.css')
+  assert.strictEqual(crossPage.win.__DSH_PWA__.launchMeta.bootSig, 'A-boot-sig')
+  assert.strictEqual(crossPage.win.__DSH_PWA__.launchMeta.etag, 'W/"A-etag"')
+  crossPage.emitSw('dsh-pwa-shell-updated', {
+    assets: 'https://d.example/assets/style-Zzz98765.css',
+    bootSig: 'B-boot-sig',
+    entry: crossPage.scriptEl.src,
+    etag: 'W/"B-etag"'
+  })
+  assert.deepStrictEqual(crossPage.navigations, ['/?__dsh_pwa_retry=1'],
+    'a later B-version shell-updated still refreshes the A-version page')
 })
 
 test('gateway: plugin-delta rejects cross-chunk oversized bodies, dedupes entries and enforces aggregate limits', async () => {

@@ -295,8 +295,16 @@
           return
         }
         if (ev.data.type === 'dsh-pwa-launch-meta') {
-          window.__DSH_PWA__.launchMeta = ev.data
-          applyLaunchMetaToBootShell(ev.data)
+          var priorMeta = window.__DSH_PWA__.launchMeta || {}
+          var nextMeta = Object.assign({}, ev.data)
+          var identityKeys = ['assets', 'bootSig', 'etag']
+          for (var ik = 0; ik < identityKeys.length; ik += 1) {
+            var identityKey = identityKeys[ik]
+            if (Object.prototype.hasOwnProperty.call(priorMeta, identityKey)) nextMeta[identityKey] = priorMeta[identityKey]
+            else delete nextMeta[identityKey]
+          }
+          window.__DSH_PWA__.launchMeta = nextMeta
+          applyLaunchMetaToBootShell(nextMeta)
           return
         }
         if (ev.data.type === 'dsh-pwa-shell-updated' || ev.data.type === 'dsh-pwa-entry-changed') {
@@ -587,9 +595,6 @@
       setOrRemoveBootAttr(bootShell.el, 'data-zr-path', path)
       setOrRemoveBootAttr(bootShell.el, 'data-zr-edge', edge)
       setOrRemoveBootAttr(bootShell.el, 'data-zr-home', home)
-      if (meta.etag !== undefined) setOrRemoveBootAttr(bootShell.el, 'data-zr-etag', meta.etag)
-      if (meta.assets !== undefined) setOrRemoveBootAttr(bootShell.el, 'data-zr-assets', meta.assets)
-      if (meta.bootSig !== undefined) setOrRemoveBootAttr(bootShell.el, 'data-zr-boot-sig', meta.bootSig)
     }
     updateBootDebug()
     try {
