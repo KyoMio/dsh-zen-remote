@@ -253,6 +253,9 @@ test('sw: a rejected icon handoff cannot launch the cached app, and HTML cannot 
   const dispatch = async (req) => {
     let settled
     const pending = []
+    if (typeof listeners.message === 'function') {
+      listeners.message({ data: { type: 'dsh-pwa-shell-ready' }, waitUntil: () => {} })
+    }
     listeners.fetch({
       request: req,
       respondWith: (p) => { settled = Promise.resolve(p) },
@@ -356,6 +359,9 @@ test('sw: auth loss races reject in-flight plugin fetches/reads/401s without del
     }
   }
   function dispatch(harness, req) {
+    if (typeof harness.listeners.message === 'function') {
+      harness.listeners.message({ data: { type: 'dsh-pwa-shell-ready' }, waitUntil: () => {} })
+    }
     let settled
     const pending = []
     harness.listeners.fetch({

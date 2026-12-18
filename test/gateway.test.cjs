@@ -250,7 +250,11 @@ test('gateway: first-paint shell is self-contained on phones and absent on expli
   assert.ok(html.includes('id="dsh-zen-boot"'), 'shell markup is inlined in the body')
   assert.ok(html.includes('@media (min-width:1024px){#dsh-zen-boot{display:none!important}}'),
     'desktop width hides the placeholder in CSS')
-  assert.ok(html.includes('animation:dsh-zen-boot-expire 30s'), 'CSS-only auto-hide fallback exists')
+  assert.ok(!html.includes('dsh-zen-boot-expire'), 'no unconditional CSS fade that exposes a white empty root')
+  assert.ok(html.includes('#dsh-zen-boot .zb-debug{'), 'boot shell reserves a restrained debug line')
+  assert.ok(html.includes('id="dsh-zen-boot-debug"'), 'debug line lives at the bottom of the shell')
+  assert.ok(html.includes('data-zr-path="lan"'), 'boot shell carries the initial path context')
+  assert.ok(html.includes('LAN · 实时获取') || html.includes('LAN · Live'), 'debug line starts with the transport path and live state')
   assert.ok(html.includes('html[data-ds-theme-source="dark"] #dsh-zen-boot'), 'shell fills follow the host\'s resolved theme')
   assert.ok(html.includes('html[data-ds-theme-source="light"] #dsh-zen-boot'), 'including an explicitly pinned light theme')
   const bodyOpen = html.search(/<body[^>]*>/i)
@@ -263,7 +267,6 @@ test('gateway: first-paint shell is self-contained on phones and absent on expli
   assert.match(shell, /<button[^>]*data-act="retry"[^>]*hidden/, 'the single retry action starts hidden')
   assert.match(shell, /\.zb-bar\{[^}]*animation:[^}]*infinite/, 'the progress bar loops')
   assert.match(shell, /prefers-reduced-motion:\s*reduce[^}]*\.zb-bar\{[^}]*animation:none/, 'the bar respects reduced motion')
-  assert.match(shell, /dsh-zen-boot-expire\{[^@]*visibility:hidden/, 'CSS hides an unmanaged shell')
   assert.doesNotMatch(shell, /scaleX|PerformanceObserver|aria-valuenow/, 'no simulated progress')
   assert.ok(!/https?:\/\//.test(shell), 'placeholder references no external URL')
   assert.ok(!/url\(/.test(html.slice(html.indexOf('<style data-dsh-zen-boot>'), shellAt)),
@@ -1487,9 +1490,15 @@ test('gateway + inject.js: one shell handles failed boot, blank root recovery an
   realChild.remove()
   for (const obs of observers) { if (!obs.disconnected && obs.targets.includes(root)) obs.cb() }
   assert.strictEqual(findById(body, 'dsh-zen-boot'), null, 'guard waits for 1500ms debounce before appearing')
-  const blankTimer = timers.find((t) => !t.cleared && t.ms === 1500)
+  const blankTimer = timers.findLast((t) => !t.cleared && t.ms === 1500)
   assert.ok(blankTimer, 'post-mount empty #root arms 1500ms blank watchdog timer')
+  blankTimer.cleared = true
   blankTimer.fn()
+  assert.strictEqual(findById(body, 'dsh-zen-boot'), null, 'a single blank tick is not enough to cover the page')
+  const blankConfirm = timers.findLast((t) => !t.cleared && t.ms === 1500)
+  assert.ok(blankConfirm, 'a persistent blank root arms the confirmation tick')
+  blankConfirm.cleared = true
+  blankConfirm.fn()
   const guardAfterBlank = findById(body, 'dsh-zen-boot')
   assert.strictEqual(guardAfterBlank, boot, 'a persistent blank root restores the original shell')
   assert.strictEqual(guardAfterBlank.querySelector('[data-act="retry"]'), retry)
@@ -1517,7 +1526,12 @@ test('gateway + inject.js: one shell handles failed boot, blank root recovery an
   notify()
   const collapsedTimer = timers.findLast((t) => !t.cleared && t.ms === 1500)
   assert.ok(collapsedTimer, 'collapsed empty post-mount UI arms 1500ms blank watchdog timer')
+  collapsedTimer.cleared = true
   collapsedTimer.fn()
+  const collapsedConfirm = timers.findLast((t) => !t.cleared && t.ms === 1500)
+  assert.ok(collapsedConfirm, 'collapsed empty post-mount UI arms the confirmation tick')
+  collapsedConfirm.cleared = true
+  collapsedConfirm.fn()
   assert.ok(findById(body, 'dsh-zen-boot'), 'collapsed empty post-mount UI displays #dsh-zen-boot')
 
   // A fixed workspace can paint text with a collapsed parent.
@@ -4049,5 +4063,440 @@ test('gateway: hashed JS/CSS requires strict MIME (parameter spoof rejected) bef
   for (const good of ['/assets/index-Good1234.js', '/assets/index-Good5678.css']) {
     const res = await request(SHARED_PORT, { path: good })
     assert.strictEqual(res.headers['cache-control'], 'public, max-age=31536000, immutable', good)
+  }
+})
+
+test('gateway: inline boot shell FSM turns slow at 12s, unlocks retry after 6s, and updates the debug context', async () => {
+  const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': 'zh-CN' } })
+  const script = extractBootShellScript(page.body)
+  function makeEl(tag) {
+    return {
+      tagName: tag,
+      id: '',
+      textContent: '',
+      hidden: false,
+      disabled: false,
+      children: [],
+      parentNode: null,
+      attributes: {},
+      listeners: {},
+      appendChild(child) { child.parentNode = this; this.children.push(child); return child },
+      removeChild(child) { this.children = this.children.filter((c) => c !== child); child.parentNode = null },
+      setAttribute(k, v) { this.attributes[k] = String(v) },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null },
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) },
+      querySelector(sel) {
+        if (sel === '[data-act=retry]') return this.children.find((c) => c.getAttribute('data-act') === 'retry') || null
+        return null
+      }
+    }
+  }
+  const boot = makeEl('div')
+  boot.id = 'dsh-zen-boot'
+  boot.setAttribute('data-state', 'starting')
+  boot.setAttribute('data-zr-path', 'hosted')
+  boot.setAttribute('data-zr-edge', 'tw-1')
+  boot.setAttribute('data-zr-home', 'sj-1')
+  boot.setAttribute('data-zr-cache', 'live')
+  const msg = makeEl('div'); msg.id = 'dsh-zen-boot-msg'; msg.textContent = '正在启动…'
+  const btn = makeEl('button'); btn.setAttribute('data-act', 'retry'); btn.hidden = true; btn.textContent = '重试'
+  const debug = makeEl('div'); debug.id = 'dsh-zen-boot-debug'
+  boot.appendChild(msg); boot.appendChild(btn); boot.appendChild(debug)
+  const root = { childElementCount: 0 }
+  const timers = []
+  const navigations = []
+  const swListeners = []
+  let nextTimer = 1
+  const document = {
+    readyState: 'loading',
+    getElementById: (id) => id === 'dsh-zen-boot' ? boot : id === 'dsh-zen-boot-msg' ? msg : id === 'dsh-zen-boot-debug' ? debug : id === 'root' ? root : null,
+    addEventListener: () => {}
+  }
+  const navigator = { serviceWorker: { addEventListener: (t, fn) => { if (t === 'message') swListeners.push(fn) } } }
+  const sandbox = {
+    window: {},
+    document,
+    navigator,
+    location: { pathname: '/', search: '', replace: (u) => navigations.push(u) },
+    history: { replaceState() {} },
+    setTimeout: (fn, ms) => { const id = nextTimer++; timers.push({ id, fn, ms, cleared: false }); return id },
+    clearTimeout: (id) => { const t = timers.find((x) => x.id === id); if (t) t.cleared = true },
+    MutationObserver: function (cb) { this.cb = cb; this.observe = () => {}; this.disconnect = () => {} }
+  }
+  vm.runInNewContext(script, sandbox, { filename: 'boot-shell.js' })
+  assert.strictEqual(debug.textContent, 'tw-1 → sj-1 · 实时获取', 'the inline shell shows the initial relay path and live state')
+  const slowTimer = timers.find((t) => !t.cleared && t.ms === 12000)
+  assert.ok(slowTimer, 'a 12s slow threshold replaces the old 30s fade-out')
+  slowTimer.fn()
+  assert.strictEqual(boot.getAttribute('data-state'), 'slow')
+  assert.match(msg.textContent, /加载时间较长/)
+  assert.strictEqual(btn.hidden, false)
+  assert.strictEqual(btn.disabled, false)
+  for (const fn of btn.listeners.click || []) fn()
+  assert.deepStrictEqual(navigations, ['/?__dsh_pwa_retry=1'])
+  assert.strictEqual(btn.disabled, true)
+  assert.strictEqual(btn.textContent, '正在重试…')
+  btn.listeners.click.forEach((fn) => fn())
+  assert.strictEqual(navigations.length, 1, 'disabled retry prevents re-entry while navigation hangs')
+  const resetTimer = timers.find((t) => !t.cleared && t.ms === 6000)
+  assert.ok(resetTimer, 'a 6s timeout unlocks a dead retry')
+  resetTimer.fn()
+  assert.strictEqual(btn.disabled, false)
+  assert.strictEqual(btn.textContent, '重试')
+  assert.match(msg.textContent, /仍无法连接/)
+  for (const fn of swListeners) fn({ data: { type: 'dsh-pwa-launch-meta', cache: 'cached', serverTiming: 'zr-edge;desc="tw-9", zr-home;desc="sj-8", zr-path;desc="hosted"' } })
+  assert.strictEqual(debug.textContent, 'tw-9 → sj-8 · 缓存命中')
+  assert.strictEqual(boot.getAttribute('data-zr-cache'), 'cached')
+})
+
+test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard waits for stability, retry feedback unlocks, debug updates', () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const docListeners = {}
+  const winListeners = {}
+  const swListeners = {}
+  const timers = []
+  const intervals = []
+  const navigations = []
+  const observers = []
+  function makeEl(tag) {
+    const el = {
+      tagName: String(tag || 'DIV').toUpperCase(),
+      id: '',
+      textContent: '',
+      innerText: '',
+      innerHTML: '',
+      className: '',
+      hidden: false,
+      disabled: false,
+      style: { cssText: '' },
+      children: [],
+      parentNode: null,
+      attributes: {},
+      listeners: {},
+      get childElementCount() { return this.children.length },
+      get firstElementChild() { return this.children[0] || null },
+      appendChild(child) { child.parentNode = this; this.children.push(child); return child },
+      removeChild(child) { this.children = this.children.filter((c) => c !== child); child.parentNode = null },
+      remove() {
+        if (!this.parentNode) return
+        this.parentNode.removeChild(this)
+      },
+      setAttribute(k, v) { this.attributes[k] = String(v) },
+      removeAttribute(k) { delete this.attributes[k] },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null },
+      hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) },
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) },
+      querySelector(sel) {
+        if (sel === '[data-act="retry"]') return this._findByAttr('data-act', 'retry')
+        if (sel === '[data-dsh-boot]') return this.children.find((c) => c.hasAttribute('data-dsh-boot')) || null
+        const m = /^\[data-mobile-nav="([^"]+)"\]$/.exec(sel)
+        if (m) return this._findByAttr('data-mobile-nav', m[1])
+        return null
+      },
+      _findByAttr(k, v) {
+        for (const c of this.children) {
+          if (c.getAttribute(k) === v) return c
+          const nested = c._findByAttr && c._findByAttr(k, v)
+          if (nested) return nested
+        }
+        return null
+      }
+    }
+    return el
+  }
+  const findById = (node, id) => {
+    if (node.id === id) return node
+    for (const c of node.children) {
+      const hit = findById(c, id)
+      if (hit) return hit
+    }
+    return null
+  }
+  const body = makeEl('body')
+  const boot = makeEl('div')
+  boot.id = 'dsh-zen-boot'
+  boot.setAttribute('data-state', 'starting')
+  boot.setAttribute('data-zr-path', 'hosted')
+  boot.setAttribute('data-zr-edge', 'tw-1')
+  boot.setAttribute('data-zr-home', 'sj-1')
+  boot.setAttribute('data-zr-cache', 'live')
+  const msg = makeEl('div'); msg.id = 'dsh-zen-boot-msg'; msg.textContent = 'Starting…'
+  const retry = makeEl('button'); retry.setAttribute('data-act', 'retry'); retry.hidden = true; retry.disabled = false; retry.textContent = '重试'
+  const debug = makeEl('div'); debug.id = 'dsh-zen-boot-debug'
+  boot.appendChild(msg); boot.appendChild(retry); boot.appendChild(debug)
+  const root = makeEl('div'); root.id = 'root'
+  body.appendChild(boot); body.appendChild(root)
+  const document = {
+    readyState: 'loading',
+    documentElement: { getAttribute: () => null },
+    head: makeEl('head'),
+    body,
+    visibilityState: 'visible',
+    createElement: (tag) => makeEl(tag),
+    addEventListener: (t, fn) => { (docListeners[t] ||= []).push(fn) },
+    getElementById: (id) => findById(body, id),
+    querySelector: (sel) => {
+      if (sel === '[data-mobile-nav="home"]') return body._findByAttr('data-mobile-nav', 'home')
+      if (sel === '[data-act="retry"]') return body._findByAttr('data-act', 'retry')
+      if (sel === 'script[type="module"][src]') return null
+      return null
+    }
+  }
+  function FakeMutationObserver(cb) {
+    this.cb = cb
+    this.disconnected = false
+    this.observe = () => { this.disconnected = false }
+    this.disconnect = () => { this.disconnected = true }
+    observers.push(this)
+  }
+  const storage = new Map()
+  const win = {
+    location: { origin: 'https://d.example', pathname: '/', search: '', replace: (u) => navigations.push(u) },
+    matchMedia: (query) => ({ matches: query.includes('767px') && !query.includes('min-width') }),
+    fetch: async () => Response.json({ type: 'server-response', result: { ok: true, value: { items: [] } } }),
+    Response,
+    URL,
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    sessionStorage: { getItem: (k) => storage.has(k) ? storage.get(k) : null, setItem: (k, v) => storage.set(k, String(v)) },
+    Notification: { permission: 'default' },
+    navigator: {
+      language: 'zh-CN',
+      serviceWorker: {
+        addEventListener: (t, fn) => { (swListeners[t] ||= []).push(fn) },
+        register: async () => ({}),
+        ready: Promise.resolve({})
+      }
+    },
+    document,
+    addEventListener: (t, fn) => { (winListeners[t] ||= []).push(fn) },
+    dispatchEvent: (ev) => { for (const fn of winListeners[ev.type] || []) fn(ev); return true },
+    __DSH_PWA__: { lang: 'zh' }
+  }
+  const sandbox = {
+    window: win,
+    location: win.location,
+    document,
+    navigator: win.navigator,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+    MutationObserver: FakeMutationObserver,
+    CustomEvent: globalThis.CustomEvent,
+    Response,
+    URL,
+    Date,
+    Math,
+    Object,
+    JSON,
+    Promise,
+    setTimeout: (fn, ms) => { const entry = { fn, ms, cleared: false }; timers.push(entry); return timers.length },
+    clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true },
+    setInterval: (fn, ms) => { const entry = { fn, ms, cleared: false }; intervals.push(entry); return intervals.length },
+    clearInterval: (id) => { if (intervals[id - 1]) intervals[id - 1].cleared = true },
+    console
+  }
+  vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+  document.readyState = 'interactive'
+  for (const fn of docListeners.readystatechange || []) fn()
+  assert.strictEqual(debug.textContent, 'tw-1 → sj-1 · 实时获取')
+  const swEmit = (data) => { for (const fn of swListeners.message || []) fn({ data }) }
+  swEmit({ type: 'dsh-pwa-revalidation-status', status: 'unreachable', reason: 'desktop_offline' })
+  assert.strictEqual(msg.textContent, 'Starting…', 'background sw-unreachable never overwrites a normally loading boot page')
+  assert.strictEqual(boot.getAttribute('data-state'), 'starting')
+  assert.strictEqual(retry.hidden, true)
+  // Advance to the slow phase with a healthy background check.
+  const slowTimer = timers.findLast((t) => !t.cleared && t.ms === 20000)
+  assert.ok(slowTimer)
+  slowTimer.cleared = true
+  slowTimer.fn()
+  swEmit({ type: 'dsh-pwa-revalidation-status', status: 'reachable' })
+  assert.match(msg.textContent, /加载时间较长|This is taking longer/)
+  assert.strictEqual(retry.hidden, false)
+  assert.strictEqual(retry.disabled, false)
+  // Manual retry shows a busy state and unlocks after 6s.
+  retry.listeners.click[0]()
+  assert.deepStrictEqual(navigations, ['/?__dsh_pwa_retry=1'])
+  assert.strictEqual(retry.disabled, true)
+  assert.strictEqual(retry.textContent, '正在重试…')
+  retry.listeners.click[0]()
+  assert.strictEqual(navigations.length, 1, 'retry re-entry is blocked while navigation hangs')
+  const retryTimer = timers.findLast((t) => !t.cleared && t.ms === 6000)
+  assert.ok(retryTimer)
+  retryTimer.cleared = true
+  retryTimer.fn()
+  assert.strictEqual(retry.disabled, false)
+  assert.strictEqual(retry.textContent, '重试')
+  assert.match(msg.textContent, /仍无法连接/)
+  // Debug line follows SW launch-meta messages.
+  swEmit({ type: 'dsh-pwa-launch-meta', cache: 'cached', serverTiming: 'zr-edge;desc="tw-9", zr-home;desc="sj-8", zr-path;desc="hosted"' })
+  assert.strictEqual(debug.textContent, 'tw-9 → sj-8 · 缓存命中')
+  // Mount real UI then simulate a short blank during a session switch.
+  const home = makeEl('div')
+  home.setAttribute('data-mobile-nav', 'home')
+  home.setAttribute('aria-hidden', 'false')
+  home.setAttribute('aria-busy', 'false')
+  const row = makeEl('button')
+  row.setAttribute('data-mobile-nav', 'home-row')
+  home.appendChild(row)
+  root.appendChild(home)
+  for (const obs of observers) { if (!obs.disconnected) obs.cb() }
+  assert.strictEqual(findById(body, 'dsh-zen-boot'), null, 'real UI dismisses the shell')
+  home.remove()
+  for (const obs of observers) { if (!obs.disconnected) obs.cb() }
+  const blankTimer = timers.findLast((t) => !t.cleared && t.ms === 1500)
+  assert.ok(blankTimer)
+  blankTimer.cleared = true
+  blankTimer.fn()
+  assert.strictEqual(findById(body, 'dsh-zen-boot'), null, 'one blank tick does not cover the screen')
+  root.appendChild(home)
+  for (const obs of observers) { if (!obs.disconnected) obs.cb() }
+  const pendingConfirm = timers.findLast((t) => !t.cleared && t.ms === 1500)
+  if (pendingConfirm) {
+    pendingConfirm.cleared = true
+    pendingConfirm.fn()
+  }
+  assert.strictEqual(findById(body, 'dsh-zen-boot'), null, 'a short session-switch blank never flashes a full-screen error')
+  // Persistent blank still recovers the shell after both stability ticks.
+  home.remove()
+  root.innerText = ''
+  for (const obs of observers) { if (!obs.disconnected) obs.cb() }
+  const blank2 = timers.findLast((t) => !t.cleared && t.ms === 1500)
+  assert.ok(blank2)
+  blank2.cleared = true
+  blank2.fn()
+  const confirm2 = timers.findLast((t) => !t.cleared && t.ms === 1500)
+  assert.ok(confirm2)
+  confirm2.cleared = true
+  confirm2.fn()
+  assert.strictEqual(findById(body, 'dsh-zen-boot'), boot, 'a persistent blank restores the shell')
+})
+
+test('gateway + inject.js: warm-shell waits for the same-origin WebSocket to open (10s fallback)', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  for (const mode of ['ws', 'fallback']) {
+    const posted = []
+    const docListeners = {}
+    const swListeners = {}
+    const timers = []
+    const sockets = []
+    class FakeWebSocket {
+      constructor(url) {
+        this.url = String(url)
+        this.readyState = 0
+        this.openListeners = []
+        sockets.push(this)
+      }
+      addEventListener(type, fn) {
+        if (type === 'open') this.openListeners.push(fn)
+      }
+    }
+    FakeWebSocket.CONNECTING = 0
+    FakeWebSocket.OPEN = 1
+    FakeWebSocket.CLOSING = 2
+    FakeWebSocket.CLOSED = 3
+    const makeEl = (tag) => {
+      const el = {
+        tagName: String(tag || 'DIV').toUpperCase(),
+        id: '',
+        textContent: '',
+        hidden: false,
+        style: { cssText: '' },
+        children: [],
+        parentNode: null,
+        attributes: {},
+        listeners: {},
+        get childElementCount() { return this.children.length },
+        get firstElementChild() { return this.children[0] || null },
+        appendChild(child) { child.parentNode = this; this.children.push(child); return child },
+        remove() { if (this.parentNode) this.parentNode.removeChild(this) },
+        removeChild(child) { this.children = this.children.filter((c) => c !== child); child.parentNode = null },
+        setAttribute(k, v) { this.attributes[k] = String(v) },
+        getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null },
+        hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) },
+        addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) },
+        querySelector() { return null }
+      }
+      return el
+    }
+    const body = makeEl('body')
+    const root = makeEl('div'); root.id = 'root'
+    body.appendChild(root)
+    const document = {
+      readyState: 'loading',
+      documentElement: { getAttribute: () => null },
+      head: makeEl('head'),
+      body,
+      visibilityState: 'visible',
+      createElement: (tag) => makeEl(tag),
+      addEventListener: (t, fn) => { (docListeners[t] ||= []).push(fn) },
+      getElementById: (id) => id === 'root' ? root : null,
+      querySelector: (sel) => sel === 'script[type="module"][src]' ? { src: 'https://d.example/assets/index-HashOne1.js' } : null
+    }
+    const controller = { postMessage: (m) => posted.push(m) }
+    const win = {
+      location: { origin: 'https://d.example', pathname: '/', search: '', replace() {} },
+      matchMedia: () => ({ matches: false }),
+      WebSocket: FakeWebSocket,
+      fetch: async () => Response.json({ type: 'server-response', result: { ok: true, value: { items: [] } } }),
+      Response,
+      URL,
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      sessionStorage: { getItem: () => null, setItem: () => {} },
+      Notification: { permission: 'default' },
+      navigator: {
+        language: 'en-US',
+        serviceWorker: {
+          addEventListener: (t, fn) => { (swListeners[t] ||= []).push(fn) },
+          controller,
+          register: async () => ({ active: controller }),
+          ready: Promise.resolve({ active: controller })
+        }
+      },
+      document,
+      addEventListener: () => {},
+      dispatchEvent: () => true,
+      __DSH_PWA__: { lang: 'en' }
+    }
+    const sandbox = {
+      window: win,
+      location: win.location,
+      document,
+      navigator: win.navigator,
+      localStorage: win.localStorage,
+      sessionStorage: win.sessionStorage,
+      CustomEvent: globalThis.CustomEvent,
+      Response,
+      URL,
+      Date,
+      Math,
+      Object,
+      JSON,
+      Promise,
+      setTimeout: (fn, ms) => { timers.push({ fn, ms, cleared: false }); return timers.length },
+      clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true },
+      setInterval: () => 0,
+      clearInterval: () => {},
+      console
+    }
+    vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+    document.readyState = 'interactive'
+    for (const fn of docListeners.readystatechange || []) fn()
+    win.WebSocket = win.WebSocket
+    const ws = new win.WebSocket('wss://d.example/api/ws')
+    for (let i = 0; i < 6; i += 1) await Promise.resolve()
+    assert.ok(ws instanceof FakeWebSocket)
+    assert.ok(!posted.some((m) => m.type === 'dsh-warm-shell'), mode + ': warm-shell stays queued before WS open')
+    assert.ok(!posted.some((m) => m.type === 'dsh-pwa-shell-ready'), mode + ': ready signal stays queued before WS open')
+    if (mode === 'ws') {
+      ws.readyState = 1
+      for (const fn of ws.openListeners) fn()
+    } else {
+      const fallback = timers.find((t) => !t.cleared && t.ms === 10000)
+      assert.ok(fallback, 'a 10s fallback timer is armed')
+      fallback.fn()
+    }
+    assert.ok(posted.some((m) => m.type === 'dsh-pwa-shell-ready'), mode + ': ready is sent once the trigger fires')
+    const warm = posted.find((m) => m.type === 'dsh-warm-shell')
+    assert.ok(warm, mode + ': warm-shell is sent once ready')
+    assert.ok(Array.isArray(warm.assets))
   }
 })

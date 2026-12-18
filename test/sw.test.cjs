@@ -84,14 +84,23 @@ function loadSw(fetchImpl, opts) {
     addEventListener: (type, fn) => { listeners[type] = fn }
   }
   const context = vm.createContext({ self, caches, fetch: fetchFn, URL, Set, Response, Request, console,
-    ReadableStream: o.noStreams ? undefined : ReadableStream, TextEncoder, setTimeout: o.setTimeout || setTimeout, clearTimeout })
+    ReadableStream: o.noStreams ? undefined : ReadableStream, TextEncoder, setTimeout: o.setTimeout || setTimeout, clearTimeout: o.clearTimeout || clearTimeout })
   vm.runInContext(SW_SOURCE, context, { filename: 'sw.js' })
-  return { listeners, caches, fetchCalls, putCalls, clientMessages, cacheStores }
+  const rawMessage = listeners.message
+  const signalWarmReady = () => {
+    if (typeof rawMessage === 'function') rawMessage({ data: { type: 'dsh-pwa-shell-ready' }, waitUntil: () => {} })
+  }
+  listeners.message = (event) => {
+    if (o.autoWarmReady !== false && event && event.data && event.data.type === 'dsh-warm-shell') signalWarmReady()
+    return rawMessage(event)
+  }
+  return { listeners, caches, fetchCalls, putCalls, clientMessages, cacheStores, autoWarmReady: o.autoWarmReady !== false, signalWarmReady }
 }
 
 // Drives the captured 'fetch' listener the way the real dispatcher would:
 // event.respondWith(promise) synchronously stashes the promise to await.
 function dispatchFetch(sw, req) {
+  if (sw.autoWarmReady !== false && typeof sw.signalWarmReady === 'function') sw.signalWarmReady()
   let respondedWith
   const waitPromises = []
   sw.listeners.fetch({
@@ -173,7 +182,7 @@ test('sw: losing one icon during an upgrade still retires pre-check and preview 
   assert.equal(await shell.match('/pwa/icons/icon.svg'), undefined)
 })
 
-test('sw: bootstrap recovery replaces stale plugin bytes and does not replay cached HTML as JS', async () => {
+test('sw: bootstrap recovery replaces stale plugin bytes and normal retry reuses valid cached scripts', async () => {
   const req = { method: 'GET', url: ORIGIN + '/plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=abc12345', mode: 'no-cors' }
   const sw = loadSw(async (r) => typed(r.cache === 'reload' ? 'reloaded' : 'fresh', 'text/javascript'))
   const runtime = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
@@ -182,8 +191,9 @@ test('sw: bootstrap recovery replaces stale plugin bytes and does not replay cac
   await runtime.put(req, typed('old script', 'text/javascript'))
   assert.equal((await dispatchFetch(sw, req)).marker, 'old script')
   const retry = new Request(req.url, { referrer: ORIGIN + '/?__dsh_pwa_retry=1' })
-  assert.equal((await dispatchFetch(sw, retry)).marker, 'reloaded')
-  assert.equal((await dispatchFetch(sw, req)).marker, 'reloaded')
+  assert.equal((await dispatchFetch(sw, retry)).marker, 'old script', 'normal retry reuses a validated plugin cache entry')
+  await runtime.put(req, typed('old error page', 'text/html'))
+  assert.equal((await dispatchFetch(sw, req)).marker, 'fresh', 'a cached HTML page at a script URL is evicted and refetched')
 })
 
 test('sw: retry keeps valid plugin chunks and retries a missing script once on connection loss', async () => {
@@ -610,7 +620,7 @@ test('sw: revalidateAppShell broadcasts unreachable status and shell asset updat
   }
 })
 
-test('sw: paint the cached shell immediately but never start a retired layout against the new host', async () => {
+test('sw: proto2 cached launch serves complete cached HTML after the 800ms race while the background update still notifies', async () => {
   const entry = '<script type="module" crossorigin src="./assets/index-HashOne1.js"></script>'
   const bootstrap = '<script src="plugins/??@deepseek-ai/dsh-client-modules/client.js&amp;rev=aabbccdd"></script>'
   const extra = Array.from({ length: 24 }, (_, i) => '<link href="/assets/part-' + (11223344 + i) + '.css">').join('')
@@ -623,48 +633,74 @@ test('sw: paint the cached shell immediately but never start a retired layout ag
   const response = (rev) => new Response(html(rev), { headers: { 'Content-Type': 'text/html' } })
   const pending = Promise.withResolvers()
   let nextRoot = () => response('11223344')
+  const timers = []
+  const sw = loadSw(async (req) => {
+    if (req.url === ORIGIN + '/') return nextRoot()
+    return new Response('ok', { headers: { 'Content-Type': 'text/javascript' } })
+  }, { setTimeout: (fn) => { timers.push(fn); return timers.length } })
+  await dispatchFetch(sw, request).waitUntilDone()
+  nextRoot = () => pending.promise
+  const opening = dispatchFetch(sw, { ...request, url: ORIGIN + '/lan-gate/pwa-handoff?t=expired' })
+  await new Promise((resolve) => setImmediate(resolve))
+  const raceTimer = timers.shift()
+  assert.strictEqual(typeof raceTimer, 'function', 'the launch race arms its short deadline')
+  raceTimer()
+  const openingRes = await opening
+  const fallback = await openingRes.text()
+  assert.ok(fallback.includes('id="dsh-zen-boot"'))
+  assert.ok(fallback.includes(layout('11223344')) && fallback.includes(entry) && fallback.includes(bootstrap),
+    'a timeout delivers the complete cached document with every script in place')
+  assert.doesNotMatch(fallback, /__dsh_pwa_retry=1/, 'a timeout never forces a retry navigation')
+  assert.doesNotMatch(fallback, /location\.replace/)
+  assert.strictEqual(openingRes.headers.get('X-DSH-SW-Cache'), 'cached')
+  pending.resolve(response('55667788'))
+  await opening.waitUntilDone()
+  assert.ok(sw.clientMessages.some((m) => m.type === 'dsh-pwa-shell-updated'),
+    'a background rev change still notifies the running page')
+  nextRoot = () => response('55667788')
+  const second = await dispatchFetch(sw, request).waitUntilDone()
+  const current = await second.text()
+  assert.ok(current.includes(layout('55667788')) && current.includes(chunk) && current.includes(entry))
+  assert.ok(current.includes(bootstrap) && current.indexOf(bootstrap) < current.indexOf(entry))
+  assert.ok(current.includes('shellChecked=true'), 'the client need not check the same shell again')
+  assert.ok(!current.includes('__dsh_pwa_retry=1'))
+})
+
+test('sw: proto2 cached launch delivers a fresh 200 document inside the race and refreshes NAV_CACHE', async () => {
+  const entry = '<script type="module" crossorigin src="./assets/index-HashOne1.js"></script>'
+  const bootstrap = '<script src="plugins/??@deepseek-ai/dsh-client-modules/client.js&amp;rev=aabbccdd"></script>'
+  const layout = (rev) => '<link rel="preload" as="script" href="plugins/??layout/client.js&amp;rev=' + rev + '">'
+  const html = (rev, entryName) => '<html><head>' + bootstrap + layout(rev) +
+    '<script type="module" src="./assets/' + entryName + '"></script>' +
+    '</head><body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>'
+  const request = { method: 'GET', mode: 'navigate', url: ORIGIN + '/' }
+  const response = (rev, entryName) => new Response(html(rev, entryName), {
+    headers: { 'Content-Type': 'text/html', 'Server-Timing': 'zr-edge;desc="tw-1", zr-path;desc="hosted"' }
+  })
+  let nextRoot = () => response('11223344', 'index-HashOne1.js')
   const options = {}
   const sw = loadSw(async (req) => {
     if (req.url === ORIGIN + '/') return nextRoot()
     return new Response('ok', { headers: { 'Content-Type': 'text/javascript' } })
   }, options)
   await dispatchFetch(sw, request).waitUntilDone()
-  nextRoot = () => pending.promise
-  const opening = dispatchFetch(sw, { ...request, url: ORIGIN + '/lan-gate/pwa-handoff?t=expired' })
-  const reader = (await opening).body.getReader()
-  const shell = new TextDecoder().decode((await reader.read()).value)
-  pending.resolve(response('55667788'))
-  assert.ok(shell.includes('id="dsh-zen-boot"'))
-  assert.ok(shell.includes(style), 'styles remain available for the first frame')
-  assert.doesNotMatch(shell, /layout\/client\.js|chunk-HashOne1\.js/, 'the preload scanner must not fetch unverified scripts')
-  assert.ok(!shell.includes(bootstrap), 'a retired parser-blocking bootstrap cannot delay the splash or the switch')
-  assert.ok(!shell.includes(entry), 'the app must not connect while the previous plugin graph is still unverified')
-  const decision = new TextDecoder().decode((await reader.read()).value)
-  assert.doesNotMatch(decision, /location\.replace/, 'unchanged stylesheets stream the fresh script tail instead of reloading')
-  assert.ok(decision.includes(layout('55667788')), 'fresh preloads arrive in the same stream')
-  assert.ok(decision.includes(chunk))
-  assert.ok(decision.includes(bootstrap) && decision.includes(entry), 'fresh bootstrap and entry tail arrive after verification')
-  assert.ok(decision.includes('shellChecked=true'))
-  await opening.waitUntilDone()
-  nextRoot = () => response('55667788')
-  const second = await dispatchFetch(sw, request).waitUntilDone()
-  const current = await second.text()
-  assert.ok(current.includes(layout('55667788')) && current.includes(chunk) && current.includes(entry))
-  assert.ok(current.indexOf(layout('55667788')) < current.indexOf(bootstrap), 'the current layout can preload before bootstrap runs')
-  assert.ok(current.includes(bootstrap) && current.indexOf(bootstrap) < current.indexOf(entry))
-  assert.ok(current.includes('shellChecked=true'), 'the client need not check the same shell again')
-  assert.ok(!current.includes('location.replace'))
-  options.failNavWrite = true
-  nextRoot = () => response('abcdef12')
-  const quota = await dispatchFetch(sw, request).waitUntilDone()
-  const quotaText = await quota.text()
-  assert.match(quotaText, /rev=abcdef12/, 'a quota error cannot override the new version proof')
-  assert.doesNotMatch(quotaText, /location\.replace/)
-  nextRoot = () => { throw new Error('offline') }
-  const offline = await dispatchFetch(sw, request).waitUntilDone()
-  const offlineText = await offline.text()
-  assert.ok(offlineText.includes(entry), 'connection loss retains the cached application')
-  assert.ok(!offlineText.includes('shellChecked=true'), 'an offline fallback can still request a warm refresh')
+  nextRoot = () => response('55667788', 'index-HashTwo2.js')
+  const fresh = await dispatchFetch(sw, request).waitUntilDone()
+  const text = await fresh.text()
+  assert.match(text, /rev=55667788/, 'a fresh document within the race wins')
+  assert.match(text, /index-HashTwo2\.js/)
+  assert.doesNotMatch(text, /11223344|index-HashOne1/)
+  assert.doesNotMatch(text, /__dsh_pwa_retry=1/)
+  assert.strictEqual(fresh.headers.get('X-DSH-SW-Cache'), 'live')
+  assert.match(fresh.headers.get('Server-Timing') || '', /zr-edge;desc="tw-1"/)
+  assert.match(text, /data-zr-edge="tw-1"/)
+  assert.match(text, /data-zr-cache="live"/)
+  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v5')
+  const cached = await nav.match('/__dsh_app_shell__')
+  assert.ok(cached)
+  const cachedText = await cached.text()
+  assert.match(cachedText, /rev=55667788/)
+  assert.match(cached.headers.get('Server-Timing') || '', /zr-edge;desc="tw-1"/)
 })
 
 test('sw: the first icon launch checks both boot modules even without streaming or with different script markup', async () => {
@@ -748,7 +784,7 @@ test('sw: verified navigation completes while CacheStorage is still writing the 
   assert.equal(sw.cacheStores.has('dsh-mobile-pwa-runtime-v4'), false, 'a retired launch cannot restart prewarming')
 })
 
-test('sw: a slow host is not proof that the cached plugin graph can run', async () => {
+test('sw: a slow host still delivers the complete cached launch after the short race and keeps checking in background', async () => {
   const entry = '<script type="module" src="/assets/index-HashOne1.js"></script>'
   const html = '<html><head>' + entry + '</head><body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>'
   const sw = loadSw(() => new Promise(() => {}), { setTimeout: (fn) => { queueMicrotask(fn); return 1 } })
@@ -756,8 +792,9 @@ test('sw: a slow host is not proof that the cached plugin graph can run', async 
   await nav.put('/__dsh_app_shell__', new Response(html))
   const res = await dispatchFetch(sw, { method: 'GET', mode: 'navigate', url: ORIGIN + '/' })
   const text = await res.text()
-  assert.match(text, /location\.replace/)
-  assert.ok(!text.includes(entry))
+  assert.ok(text.includes(entry), 'the full cached document with executable scripts is delivered on timeout')
+  assert.doesNotMatch(text, /__dsh_pwa_retry=1/, 'timeout never reloads or redirects the launch')
+  assert.doesNotMatch(text, /shellChecked=true/, 'an unverified launch still allows a later warm check')
 })
 
 test('sw: manual retry bypasses a stale shell and warm-up detects an already replaced entry module', async () => {
@@ -1195,22 +1232,20 @@ test('sw: 304 binds to the launched cached document even if CacheStorage is repl
     headers: { 'Content-Type': 'text/html; charset=utf-8', 'X-DSH-SW-Shell': '1', 'X-DSH-SW-Assets': '', ETag: 'W/"EA"' }
   }))
   const launch = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
-  const reader = (await launch).body.getReader()
-  const splash = new TextDecoder().decode((await reader.read()).value)
-  assert.ok(splash.includes('id="dsh-zen-boot"'))
-  assert.doesNotMatch(splash, /<script/i, 'splash carries zero script tags')
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.strictEqual(seen[0]['if-none-match'], 'W/"EA"', 'revalidation uses the launched document ETag, not the replaced cache')
   await navCache.put('/__dsh_app_shell__', new Response(manifestHtml(graphB), {
     headers: { 'Content-Type': 'text/html; charset=utf-8', 'X-DSH-SW-Shell': '1', 'X-DSH-SW-Assets': '', ETag: 'W/"EB"' }
   }))
   resolveRoot(new Response(null, { status: 304, headers: { ETag: 'W/"EA"' } }))
-  const tail = new TextDecoder().decode((await reader.read()).value)
-  assert.strictEqual(seen[0]['if-none-match'], 'W/"EA"', 'revalidation uses the launched document ETag, not the replaced cache')
-  assert.ok(tail.includes('aaaa0001'), '304 releases the launched document tail')
-  assert.ok(!tail.includes('bbbb0002'), 'a concurrently replaced cache cannot leak into the 304 response')
+  const body = await (await launch).text()
+  assert.ok(body.includes('aaaa0001'), '304 releases the launched cached document')
+  assert.ok(!body.includes('bbbb0002'), 'a concurrently replaced cache cannot leak into the 304 response')
+  assert.ok(body.includes('shellChecked=true'))
   await launch.waitUntilDone()
 })
 
-test('sw: cached launch strips every inline script; 401 delivers only retry and 200 delivers fresh pwaBoot + boot graph', async () => {
+test('sw: 401 cached launch strips every script, while a fresh 200 delivers the new pwaBoot and boot graph', async () => {
   const graph1 = {
     rev: 'g1',
     entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
@@ -1262,22 +1297,21 @@ test('sw: cached launch strips every inline script; 401 delivers only retry and 
   assert.ok(!deniedText.includes('old-config') && !deniedText.includes('UUID_POLYFILL_MARKER') && !deniedText.includes('BOOT_SHELL_MARKER'), '401 splash has no cached script/config')
   assert.strictEqual((deniedText.match(/<script/gi) || []).length, 1, '401 carries only the retry redirect script')
 
-  // Fresh 200: first streamed chunk is script-free; the tail carries only the new config/graph.
+  // Fresh 200: the whole new document replaces the cached launch.
   mode = 'warm'
   await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
   mode = 'pending'
   const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
-  const reader = (await opening).body.getReader()
-  const splash = new TextDecoder().decode((await reader.read()).value)
-  assert.ok(splash.includes('id="dsh-zen-boot"'))
-  assert.doesNotMatch(splash, /<script/i, 'first chunk is a zero-script splash')
-  assert.ok(!splash.includes('old-config') && !splash.includes('window.__DSH_PWA__'))
+  await new Promise((resolve) => setImmediate(resolve))
   mode = '200'
   resolveRoot(new Response(page('new-config', graph2), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"new"' } }))
-  const tail = new TextDecoder().decode((await reader.read()).value)
-  assert.ok(tail.includes('new-config') && tail.includes('2.0.0'), 'fresh pwaBoot and g2 boot graph stream in the tail')
-  assert.ok(!tail.includes('old-config'), 'old cached config is never mixed with the fresh graph')
-  assert.ok(!tail.includes('g1'), 'old cached boot graph is replaced')
+  const freshText = await (await opening).text()
+  assert.ok(freshText.includes('id="dsh-zen-boot"'))
+  assert.ok(freshText.includes('new-config') && freshText.includes('2.0.0'), 'fresh pwaBoot and g2 boot graph replace the cached launch')
+  assert.ok(freshText.includes('window.__DSH_PWA__'), 'the fresh document carries its own bootstrap')
+  assert.ok(!freshText.includes('old-config'), 'old cached config is never mixed with the fresh graph')
+  assert.ok(!freshText.includes('"rev":"g1"'), 'old cached boot graph is replaced')
+  assert.ok(freshText.includes('shellChecked=true'))
   await opening.waitUntilDone()
 })
 
@@ -1361,7 +1395,7 @@ test('sw: non-JS MIME is rejected by plugin caches and PWA_SWR prewarm', async (
   assert.equal(await shellCache.match(ORIGIN + '/pwa/touch-gestures.js'), undefined)
 })
 
-test('sw: retry=1 forces a network refetch of the bootstrap batch even when parts and whole-batch caches exist', async () => {
+test('sw: retry=1 reuses plugin and runtime caches, while retry=2 evicts only the failing index entry', async () => {
   const entries = [{ id: '@deepseek-ai/dsh-client-modules', rev: 'abcd1234', url: 'plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=abcd1234' }]
   const manifest = {
     rev: 'g-retry',
@@ -1377,13 +1411,27 @@ test('sw: retry=1 forces a network refetch of the bootstrap batch even when part
     '</body></html>'
   ].join('')
   const comboUrl = ORIGIN + '/plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=abcd1234'
+  const indexUrl = ORIGIN + '/assets/index-HashOne1.js'
+  const chunkUrl = ORIGIN + '/assets/chunk-HashOne1.js'
   let comboFetch = null
+  const rootHeaders = []
   const sw = loadSw(async (req) => {
     const u = typeof req === 'string' ? req : req.url
-    if (u === ORIGIN + '/') return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u === ORIGIN + '/' || u === ORIGIN + '/?__dsh_pwa_retry=1' || u === ORIGIN + '/?__dsh_pwa_retry=2') {
+      const headers = {}
+      if (req && req.headers && typeof req.headers.forEach === 'function') req.headers.forEach((v, k) => { headers[k.toLowerCase()] = v })
+      rootHeaders.push(headers)
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"retry-nav"' } })
+    }
     if (u === comboUrl) {
       comboFetch = req
       return partsResponse(entries, ['/*fresh-bootstrap*/'])
+    }
+    if (u === indexUrl) {
+      return new Response('/*fresh-index*/', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    }
+    if (u === chunkUrl) {
+      return new Response('/*fresh-chunk*/', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
     }
     return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
   })
@@ -1392,14 +1440,27 @@ test('sw: retry=1 forces a network refetch of the bootstrap batch even when part
   await pluginCache.put(ORIGIN + '/plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=abcd1234', new Response('/*stale-part*/', { headers: { 'Content-Type': 'text/javascript' } }))
   const runtime = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
   await runtime.put(comboUrl, new Response('/*stale-whole*/', { headers: { 'Content-Type': 'text/javascript' } }))
+  await runtime.put(indexUrl, new Response('/*cached-index*/', { headers: { 'Content-Type': 'text/javascript' } }))
+  await runtime.put(chunkUrl, new Response('/*cached-chunk*/', { headers: { 'Content-Type': 'text/javascript' } }))
   sw.fetchCalls.length = 0
+  comboFetch = null
   const retryReq = new Request(comboUrl, { referrer: ORIGIN + '/?__dsh_pwa_retry=1' })
   const res = await dispatchFetch(sw, retryReq).waitUntilDone()
-  assert.strictEqual(await res.text(), '/*fresh-bootstrap*/', 'retry=1 bypasses both stale caches')
-  assert.ok(comboFetch, 'retry=1 hits the network before cached parts/whole batch')
-  assert.strictEqual(comboFetch.cache, 'reload')
-  const cachedPart = await pluginCache.match(ORIGIN + '/plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=abcd1234')
-  assert.strictEqual(await cachedPart.text(), '/*fresh-bootstrap*/', 'refetched part updates PLUGIN_CACHE')
+  assert.strictEqual(await res.text(), '/*stale-part*/', 'retry=1 reuses PLUGIN_CACHE instead of redownloading the plugin batch')
+  assert.strictEqual(comboFetch, null, 'retry=1 never forces a plugin batch reload')
+  const indexRetry1 = new Request(indexUrl, { referrer: ORIGIN + '/?__dsh_pwa_retry=1' })
+  const cachedIndex = await dispatchFetch(sw, indexRetry1).waitUntilDone()
+  assert.strictEqual(await cachedIndex.text(), '/*cached-index*/', 'retry=1 reuses the validated runtime asset')
+  const indexRetry2 = new Request(indexUrl, { referrer: ORIGIN + '/?__dsh_pwa_retry=2' })
+  const reloadedIndex = await dispatchFetch(sw, indexRetry2).waitUntilDone()
+  assert.strictEqual(await reloadedIndex.text(), '/*fresh-index*/', 'retry=2 evicts and refetches the failed entry')
+  const cachedChunk = await runtime.match(chunkUrl)
+  assert.strictEqual(await cachedChunk.text(), '/*cached-chunk*/', 'retry=2 leaves unrelated cached chunks untouched')
+  const navRetry = await dispatchFetch(sw, { method: 'GET', mode: 'navigate', url: ORIGIN + '/?__dsh_pwa_retry=1' }).waitUntilDone()
+  assert.strictEqual(navRetry.status, 200)
+  assert.ok(rootHeaders.length >= 2, 'a normal retry still checks the network for HTML')
+  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v5')
+  assert.ok(await nav.match('/__dsh_app_shell__'), 'a successful retry navigation writes the shell back to NAV_CACHE')
 })
 
 test('sw: 304 revalidation reports a running page whose entry or boot signature changed', async () => {
@@ -1864,9 +1925,9 @@ test('sw: unquoted stylesheet href participates in shell style identity and prev
   page = pageFor('bbbb2222', 'index-HashTwo2.js')
   const launch = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
   const text = await launch.text()
-  assert.match(text, /__dsh_pwa_retry=1/, 'unquoted stylesheet version change forces a reload')
-  assert.doesNotMatch(text, /index-HashTwo2\.js/, 'fresh entry script is never streamed over the old cached stylesheet')
-  assert.ok(text.includes('rev=aaaa1111') && !text.includes('rev=bbbb2222'), 'the cached splash keeps the old stylesheet until the retry reload')
+  assert.doesNotMatch(text, /__dsh_pwa_retry=1/, 'a fresh document is used directly, without a retry reload')
+  assert.ok(text.includes('index-HashTwo2.js') && text.includes('rev=bbbb2222'), 'the fresh document carries its new stylesheet and scripts together')
+  assert.doesNotMatch(text, /index-HashOne1\.js|rev=aaaa1111/, 'old cached CSS and scripts are never mixed into the fresh document')
 })
 
 test('sw: unquoted, single-quoted and quoted preload hrefs are all extracted and prewarmed', async () => {
@@ -2264,7 +2325,7 @@ test('sw: .css under /plugins/ requires text/css on cache writes and reads', asy
   assert.strictEqual(await cached.text(), 'console.log("not css")', 'text/css is accepted and served offline')
 })
 
-test('sw: a media attribute containing > before an unquoted preload href is stripped into the verified tail', async () => {
+test('sw: a media attribute containing > before an unquoted preload href keeps the cached shell launchable', async () => {
   const manifest = {
     rev: 'g-media-preload',
     entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
@@ -2291,17 +2352,13 @@ test('sw: a media attribute containing > before an unquoted preload href is stri
     return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
   })
   await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
-  const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
-  const reader = (await opening).body.getReader()
-  const splash = new TextDecoder().decode((await reader.read()).value)
-  assert.ok(splash.includes('id="dsh-zen-boot"'))
-  assert.ok(!splash.includes('lazy-Abc12345'), 'preload with quoted > in media does not leak into the splash')
-  assert.doesNotMatch(splash, /<link\b[^>]*\brel=["']?preload/i, 'no script preload link remains in the splash')
-  const tail = new TextDecoder().decode((await reader.read()).value)
-  assert.ok(tail.includes('media="(width > 600px)"'), 'the preload tag keeps its media attribute in the tail')
-  assert.ok(tail.includes('/assets/lazy-Abc12345.js'), 'the preload tag moves into the verified script tail')
-  assert.ok(tail.includes('index-HashOne1.js'), 'entry script remains in the tail')
-  await opening.waitUntilDone()
+  const opening = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const text = await opening.text()
+  assert.ok(text.includes('id="dsh-zen-boot"'))
+  assert.ok(text.includes('media="(width > 600px)"'), 'the preload tag keeps its media attribute')
+  assert.ok(text.includes('/assets/lazy-Abc12345.js'), 'the preload href stays in the verified shell')
+  assert.ok(text.includes('index-HashOne1.js'), 'entry script remains in the shell')
+  assert.doesNotMatch(text, /__dsh_pwa_retry=1/, 'a valid cached shell is served directly')
 })
 
 test('sw: style text containing < does not hide the following preload from launch splitting', async () => {
@@ -2327,20 +2384,16 @@ test('sw: style text containing < does not hide the following preload from launc
     return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
   })
   await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
-  const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
-  const reader = (await opening).body.getReader()
-  const splash = new TextDecoder().decode((await reader.read()).value)
-  assert.ok(splash.includes('content:"<Go back"'), 'first-frame style text stays in the splash')
-  assert.ok(!splash.includes('lazy-1234abcd'), 'preload after style text does not leak into the splash')
-  assert.doesNotMatch(splash, /<link\b[^>]*\brel=["']?preload/i, 'no script preload link remains in the splash')
-  const tail = new TextDecoder().decode((await reader.read()).value)
-  assert.ok(tail.includes('media="(width > 600px)"'), 'the hidden preload moves into the verified tail')
-  assert.ok(tail.includes('/assets/lazy-1234abcd.js'), 'the verified tail carries the preload href')
-  assert.ok(tail.includes('index-HashOne1.js'), 'entry script remains in the tail')
-  await opening.waitUntilDone()
+  const opening = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const text = await opening.text()
+  assert.ok(text.includes('content:"<Go back"'), 'style text stays intact in the shell')
+  assert.ok(text.includes('media="(width > 600px)"'))
+  assert.ok(text.includes('/assets/lazy-1234abcd.js'), 'the preload after style text stays extractable')
+  assert.ok(text.includes('index-HashOne1.js'), 'entry script remains in the shell')
+  assert.doesNotMatch(text, /__dsh_pwa_retry=1/, 'a valid cached shell is served directly')
 })
 
-test('sw: SVG title markup never hides the following preload from the first-frame splash', async () => {
+test('sw: SVG title markup never hides the following preload from the launch', async () => {
   const manifest = {
     rev: 'g-svg-title',
     entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
@@ -2370,18 +2423,13 @@ test('sw: SVG title markup never hides the following preload from the first-fram
     return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
   })
   await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
-  const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
-  const reader = (await opening).body.getReader()
-  const splash = new TextDecoder().decode((await reader.read()).value)
-  assert.ok(splash.includes('id="dsh-zen-boot"'))
-  assert.ok(splash.includes('<svg xmlns="http://www.w3.org/2000/svg"><title/></svg>'), 'SVG title markup stays in the splash')
-  assert.ok(!splash.includes(preloadHref), 'preload after SVG title markup does not leak into the splash')
-  assert.doesNotMatch(splash, /<link\b[^>]*\brel=["']?preload/i, 'no script preload link remains in the splash')
-  const tail = new TextDecoder().decode((await reader.read()).value)
-  assert.ok(tail.includes('href="' + preloadHref + '"'), 'the preload moves into the verified tail')
-  assert.ok(tail.includes('index-HashOne1.js'), 'entry script remains in the tail')
-  assert.doesNotMatch(tail, /__dsh_pwa_retry=1/, 'the launch streams instead of retrying')
-  await opening.waitUntilDone()
+  const opening = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const text = await opening.text()
+  assert.ok(text.includes('id="dsh-zen-boot"'))
+  assert.ok(text.includes('<svg xmlns="http://www.w3.org/2000/svg"><title/></svg>'), 'SVG title markup stays in the shell')
+  assert.ok(text.includes('href="' + preloadHref + '"'), 'the preload after SVG title markup stays in the shell')
+  assert.ok(text.includes('index-HashOne1.js'), 'entry script remains in the shell')
+  assert.doesNotMatch(text, /__dsh_pwa_retry=1/, 'a valid cached shell is served directly')
 })
 
 test('sw: unquoted attribute value ending in slash never turns <style> into a self-closing tag', async () => {
@@ -2407,18 +2455,14 @@ test('sw: unquoted attribute value ending in slash never turns <style> into a se
     return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
   })
   await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
-  const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
-  const reader = (await opening).body.getReader()
-  const splash = new TextDecoder().decode((await reader.read()).value)
-  assert.ok(splash.includes('data-base=/>'), 'the <style> tag with an unquoted trailing slash stays in the first frame')
-  assert.ok(splash.includes('content:"<Go back"'), 'first-frame style text stays in the splash')
-  assert.ok(!splash.includes('lazy-1234abcd'), 'preload after <style data-base=/> does not leak into the splash')
-  assert.doesNotMatch(splash, /<link\b[^>]*\brel=["']?preload/i, 'no script preload link remains in the splash')
-  const tail = new TextDecoder().decode((await reader.read()).value)
-  assert.ok(tail.includes('media="(width > 600px)"'), 'the hidden preload moves into the verified tail')
-  assert.ok(tail.includes('/assets/lazy-1234abcd.js'), 'the verified tail carries the preload href')
-  assert.ok(tail.includes('index-HashOne1.js'), 'entry script remains in the tail')
-  await opening.waitUntilDone()
+  const opening = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const text = await opening.text()
+  assert.ok(text.includes('data-base=/>'), 'the <style> tag with an unquoted trailing slash stays in the shell')
+  assert.ok(text.includes('content:"<Go back"'), 'style text stays intact')
+  assert.ok(text.includes('media="(width > 600px)"'))
+  assert.ok(text.includes('/assets/lazy-1234abcd.js'), 'the preload after the style stays extractable')
+  assert.ok(text.includes('index-HashOne1.js'), 'entry script remains in the shell')
+  assert.doesNotMatch(text, /__dsh_pwa_retry=1/, 'a valid cached shell is served directly')
 })
 
 test('sw: unquoted slash attribute keeps <svg data-x=/> open so <title> does not swallow the preload', async () => {
@@ -2444,18 +2488,15 @@ test('sw: unquoted slash attribute keeps <svg data-x=/> open so <title> does not
     return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
   })
   await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
-  const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
-  const reader = (await opening).body.getReader()
-  const splash = new TextDecoder().decode((await reader.read()).value)
-  assert.ok(splash.includes('<svg data-x=/><title>Icon'), 'the open SVG root stays in the splash')
-  assert.ok(!splash.includes(preloadHref), 'preload inside SVG <title> does not leak into the splash')
-  const tail = new TextDecoder().decode((await reader.read()).value)
-  assert.ok(tail.includes(preloadHref), 'the preload moves into the verified tail')
-  assert.ok(tail.includes('index-HashOne1.js'), 'entry script remains in the tail')
-  await opening.waitUntilDone()
+  const opening = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const text = await opening.text()
+  assert.ok(text.includes('<svg data-x=/><title>Icon'), 'the open SVG root stays intact')
+  assert.ok(text.includes(preloadHref), 'the preload inside SVG <title> stays intact')
+  assert.ok(text.includes('index-HashOne1.js'), 'entry script remains in the shell')
+  assert.doesNotMatch(text, /__dsh_pwa_retry=1/, 'a valid cached shell is served directly')
 })
 
-test('sw: <svg/> self-closes so a following HTML <title> stays raw text and keeps link text in the splash', async () => {
+test('sw: <svg/> self-closes so a following HTML <title> stays raw text', async () => {
   const manifest = {
     rev: 'g-svg-self-close',
     entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
@@ -2480,20 +2521,16 @@ test('sw: <svg/> self-closes so a following HTML <title> stays raw text and keep
     return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
   })
   await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
-  const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
-  const reader = (await opening).body.getReader()
-  const splash = new TextDecoder().decode((await reader.read()).value)
-  assert.ok(splash.includes(titleText), 'HTML <title> raw text stays intact in the splash')
-  assert.ok(splash.includes(titleHref), 'link text inside HTML <title> is not treated as a preload')
-  assert.ok(!splash.includes(preloadHref), 'the real preload does not leak into the splash')
-  const tail = new TextDecoder().decode((await reader.read()).value)
-  assert.ok(tail.includes(preloadHref), 'the real preload moves into the verified tail')
-  assert.ok(!tail.includes(titleHref), 'link text inside HTML <title> never enters the verified tail')
-  assert.ok(tail.includes('index-HashOne1.js'), 'entry script remains in the tail')
-  await opening.waitUntilDone()
+  const opening = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const text = await opening.text()
+  assert.ok(text.includes(titleText), 'HTML <title> raw text stays intact')
+  assert.ok(text.includes(titleHref), 'link text inside HTML <title> stays in the document')
+  assert.ok(text.includes(preloadHref), 'the real preload stays in the shell')
+  assert.ok(text.includes('index-HashOne1.js'), 'entry script remains in the shell')
+  assert.doesNotMatch(text, /__dsh_pwa_retry=1/, 'a valid cached shell is served directly')
 })
 
-test('sw: empty unquoted attribute before a quoted > media link terminates and moves the preload to the verified tail', { timeout: 10000 }, async () => {
+test('sw: empty unquoted attribute before a quoted > media link keeps the shell launchable', { timeout: 10000 }, async () => {
   const manifest = {
     rev: 'g-media-empty-value',
     entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
@@ -2517,20 +2554,16 @@ test('sw: empty unquoted attribute before a quoted > media link terminates and m
     return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
   })
   await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
-  const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
-  const reader = (await opening).body.getReader()
-  const splash = new TextDecoder().decode((await reader.read()).value)
-  assert.ok(splash.includes('<link data-x= media="(width > 600px)">'), 'the empty-attribute tag stays in the first frame')
-  assert.ok(!splash.includes(preloadHref), 'the following preload does not leak into the splash')
-  assert.doesNotMatch(splash, /<link\b[^>]*\brel=["']?preload/i, 'no script preload link remains in the splash')
-  const tail = new TextDecoder().decode((await reader.read()).value)
-  assert.ok(tail.includes(preloadHref), 'the preload moves into the verified tail')
-  assert.ok(tail.includes('media="(width > 600px)"'), 'the preload keeps its media attribute in the tail')
-  assert.ok(tail.includes('index-HashOne1.js'), 'entry script remains in the tail')
-  await opening.waitUntilDone()
+  const opening = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const text = await opening.text()
+  assert.ok(text.includes('<link data-x= media="(width > 600px)">'), 'the empty-attribute tag stays intact')
+  assert.ok(text.includes(preloadHref), 'the following preload stays in the shell')
+  assert.ok(text.includes('media="(width > 600px)"'), 'the preload keeps its media attribute')
+  assert.ok(text.includes('index-HashOne1.js'), 'entry script remains in the shell')
+  assert.doesNotMatch(text, /__dsh_pwa_retry=1/, 'a valid cached shell is served directly')
 })
 
-test('sw: NBSP in an unquoted SVG attribute keeps SVG <title> modulepreload out of the splash and follows URL changes', { timeout: 10000 }, async () => {
+test('sw: NBSP in an unquoted SVG attribute keeps SVG <title> modulepreload and follows URL changes', { timeout: 10000 }, async () => {
   const manifest = {
     rev: 'g-svg-nbsp',
     entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
@@ -2552,30 +2585,22 @@ test('sw: NBSP in an unquoted SVG attribute keeps SVG <title> modulepreload out 
     return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
   })
   await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
-  const firstOpening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
-  const reader1 = (await firstOpening).body.getReader()
-  const splash = new TextDecoder().decode((await reader1.read()).value)
-  const tail = new TextDecoder().decode((await reader1.read()).value)
-  await firstOpening.waitUntilDone()
-  assert.ok(splash.includes('<svg data-x=foo\u00a0/><title>'), 'the open SVG root stays in the splash')
-  assert.ok(!splash.includes('/assets/a.js'), 'modulepreload inside SVG <title> does not leak into the splash')
-  assert.ok(tail.includes('/assets/a.js'), 'modulepreload inside SVG <title> moves into the verified tail')
-  assert.doesNotMatch(tail, /__dsh_pwa_retry=1/, 'the launch streams instead of retrying')
+  const firstOpening = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const firstText = await firstOpening.text()
+  assert.ok(firstText.includes('<svg data-x=foo\u00a0/><title>'), 'the open SVG root stays intact')
+  assert.ok(firstText.includes('/assets/a.js'), 'modulepreload inside SVG <title> stays in the shell')
+  assert.doesNotMatch(firstText, /__dsh_pwa_retry=1/, 'a valid cached shell is served directly')
 
   preloadHref = '/assets/b.js'
   etag = 'W/"svg-nbsp-v2"'
-  const secondOpening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
-  const reader2 = (await secondOpening).body.getReader()
-  const changedSplash = new TextDecoder().decode((await reader2.read()).value)
-  const changedTail = new TextDecoder().decode((await reader2.read()).value)
-  await secondOpening.waitUntilDone()
+  const secondOpening = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const changedText = await secondOpening.text()
   assert.strictEqual(seenIfNoneMatch[seenIfNoneMatch.length - 1], 'W/"svg-nbsp-v1"', 'the version check sends the cached shell ETag')
-  assert.ok(!changedSplash.includes('/assets/a.js'), 'the stale preload never returns to the splash')
-  assert.ok(changedTail.includes('/assets/b.js'), 'the changed modulepreload URL is delivered after revalidation')
-  assert.ok(!changedTail.includes('/assets/a.js'), 'the stale modulepreload URL is replaced in the tail')
+  assert.ok(!changedText.includes('/assets/a.js'), 'the stale preload never returns')
+  assert.ok(changedText.includes('/assets/b.js'), 'the changed modulepreload URL is delivered after revalidation')
 })
 
-test('sw: HTML5 self-closing attribute boundaries decide whether SVG <title> preloads enter the verified tail', { timeout: 10000 }, async () => {
+test('sw: HTML5 self-closing attribute boundaries keep SVG <title> preloads launchable', { timeout: 10000 }, async () => {
   const cases = [
     { tag: '<svg / id="a"/>', selfClosing: true },
     { tag: '<svg data-x="1" / >', selfClosing: false },
@@ -2611,21 +2636,13 @@ test('sw: HTML5 self-closing attribute boundaries decide whether SVG <title> pre
       return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
     })
     await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
-    const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
-    const reader = (await opening).body.getReader()
-    const splash = new TextDecoder().decode((await reader.read()).value)
-    const tail = new TextDecoder().decode((await reader.read()).value)
-    await opening.waitUntilDone()
-    if (c.selfClosing) {
-      assert.ok(splash.includes(innerHref), c.tag + ' leaves HTML <title> link text in the splash')
-      assert.ok(!tail.includes(innerHref), c.tag + ' never moves HTML <title> text into the tail')
-      assert.ok(!splash.includes(realHref), c.tag + ' keeps the following preload out of the splash')
-      assert.ok(tail.includes(realHref), c.tag + ' moves the following preload into the tail')
-    } else {
-      assert.ok(splash.includes(c.tag), c.tag + ' stays in the splash')
-      assert.ok(!splash.includes(innerHref), c.tag + ' strips the SVG <title> preload from the splash')
-      assert.ok(tail.includes(innerHref), c.tag + ' moves the SVG <title> preload into the tail')
-    }
+    const opening = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+    const text = await opening.text()
+    assert.ok(text.includes(c.tag), c.tag + ' stays in the shell')
+    assert.ok(text.includes(innerHref), c.tag + ' keeps the SVG <title> preload URL')
+    assert.ok(text.includes(realHref), c.tag + ' keeps the following preload URL')
+    assert.ok(text.includes('index-HashOne1.js'), c.tag + ' keeps the entry script')
+    assert.doesNotMatch(text, /__dsh_pwa_retry=1/, c.tag + ' uses the cached shell directly')
   }
 })
 
@@ -2684,8 +2701,9 @@ test('sw: a media attribute containing > before an unquoted stylesheet href part
   page = pageFor('/assets/style-Zzz98765.css?rev=bbbb2222', 'index-HashTwo2.js')
   const launch = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
   const text = await launch.text()
-  assert.match(text, /__dsh_pwa_retry=1/, 'a hidden stylesheet href change forces a reload')
-  assert.doesNotMatch(text, /index-HashTwo2\.js/, 'fresh scripts are never streamed over the old cached stylesheet')
+  assert.doesNotMatch(text, /__dsh_pwa_retry=1/, 'a changed hidden stylesheet uses the fresh document directly')
+  assert.ok(text.includes('index-HashTwo2.js') && text.includes('style-Zzz98765.css?rev=bbbb2222'))
+  assert.doesNotMatch(text, /index-HashOne1\.js|style-Abc12345\.css/, 'fresh scripts are never mixed with the old cached stylesheet')
 })
 
 test('sw: duplicate </body> smuggling an event-handler tag is rejected by splitLaunchHtml', async () => {
@@ -2976,4 +2994,384 @@ test('sw: private entries in SHELL_CACHE are treated as misses, removed, and ref
   const freshManifest = await shell.match(manifestUrl)
   assert.ok(freshCss && freshManifest, 'refetched shell assets are cached')
   assert.strictEqual((freshCss.headers.get('cache-control') || ''), '', 'private Cache-Control does not survive the refetch')
+})
+
+test('sw: proto2 cached launch falls back to complete cached HTML on 5xx without a retry jump', async () => {
+  const entry = '<script type="module" src="/assets/index-HashOne1.js"></script>'
+  const html = '<!doctype html><html><head>' + entry +
+    '</head><body><div id="dsh-zen-boot" data-zr-path="lan" data-zr-cache="live"></div><div id="root"></div></body></html>'
+  let mode = 'ok'
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      if (mode === '503') return new Response('down', { status: 503, headers: { 'Content-Type': 'text/plain' } })
+      return new Response(html, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"fallback"', 'Server-Timing': 'zr-path;desc="lan"' }
+      })
+    }
+    return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  mode = '503'
+  const res = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const text = await res.text()
+  assert.ok(text.includes(entry), '5xx serves the complete cached document with its scripts')
+  assert.doesNotMatch(text, /__dsh_pwa_retry=1/, '5xx never injects a retry redirect')
+  assert.doesNotMatch(text, /shellChecked=true/, 'an unverified fallback still lets the page recheck later')
+  assert.strictEqual(res.headers.get('X-DSH-SW-Cache'), 'cached')
+  assert.match(res.headers.get('Server-Timing') || '', /zr-path;desc="lan".*zr-cache;desc="cached"/)
+  assert.match(text, /data-zr-cache="cached"/)
+  assert.ok(sw.clientMessages.some((m) => m.type === 'dsh-pwa-revalidation-status' && m.status === 'unreachable'))
+  assert.ok(!sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'))
+})
+
+test('sw: cached launch propagates Server-Timing relay path and cache state into the boot debug context', async () => {
+  const html = '<!doctype html><html><head><script type="module" src="/assets/index-HashOne1.js"></script></head>' +
+    '<body><div id="dsh-zen-boot" data-zr-path="lan" data-zr-cache="live"></div><div id="root"></div></body></html>'
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      if (rootCalls === 1) {
+        return new Response(html, {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            ETag: 'W/"dbg"',
+            'Server-Timing': 'zr-edge;desc="tw-1", zr-home;desc="sj-1", zr-path;desc="hosted"'
+          }
+        })
+      }
+      if (req && req.headers && typeof req.headers.get === 'function' && req.headers.get('if-none-match') === 'W/"dbg"') {
+        return new Response(null, {
+          status: 304,
+          headers: {
+            ETag: 'W/"dbg"',
+            'Server-Timing': 'zr-edge;desc="tw-9", zr-home;desc="sj-8", zr-path;desc="hosted"'
+          }
+        })
+      }
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    }
+    return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const launch = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const text = await launch.text()
+  const bootTag = (text.match(/<div id="dsh-zen-boot"[^>]*>/) || [''])[0]
+  assert.match(bootTag, /data-zr-path="hosted"/)
+  assert.match(bootTag, /data-zr-edge="tw-9"/)
+  assert.match(bootTag, /data-zr-home="sj-8"/)
+  assert.match(bootTag, /data-zr-cache="cached"/)
+  assert.match(bootTag, /data-zr-timing="[^"]*tw-9/)
+  assert.strictEqual(launch.headers.get('X-DSH-SW-Cache'), 'cached')
+  assert.match(launch.headers.get('Server-Timing') || '', /zr-edge;desc="tw-9", zr-home;desc="sj-8", zr-path;desc="hosted", zr-cache;desc="cached"/)
+  assert.ok(sw.clientMessages.some((m) => m.type === 'dsh-pwa-launch-meta' && String(m.serverTiming || '').includes('tw-9')),
+    'background metadata refresh notifies the running page')
+})
+
+test('sw: batches above 40 entries split incrementally and reject oversized part framing bounds', async () => {
+  const ids = Array.from({ length: 60 }, (_, i) => 'pkg-' + String(i).padStart(2, '0'))
+  const entries = ids.map((id, i) => ({
+    id,
+    rev: (i + 1).toString(16).padStart(8, '0'),
+    url: 'plugins/??' + id + '/client.js&rev=' + (i + 1).toString(16).padStart(8, '0')
+  }))
+  const comboPath = '/plugins/??' + entries.map((e) => e.id + '/client.js').join(',') + '&rev=abcd0001'
+  const comboUrl = ORIGIN + comboPath
+  const manifest = {
+    rev: 'g-big',
+    entries,
+    batches: [{ phase: 'application', url: comboPath, rev: 'abcd0001', entries: ids }]
+  }
+  const html = manifestHtml(manifest)
+  const parts = Object.fromEntries(ids.map((id) => [id, '/*' + id + '*/']))
+  let deltaBody = null
+  let wholeCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u === ORIGIN + '/lan-gate/plugin-delta') {
+      assert.strictEqual(req.method, 'POST')
+      deltaBody = JSON.parse(await req.text())
+      return partsResponse(deltaBody, deltaBody.map((e) => parts[e.id]))
+    }
+    if (u === comboUrl) {
+      wholeCalls += 1
+      return partsResponse(entries, entries.map((e) => parts[e.id]))
+    }
+    if (u.includes('/plugins/')) throw new Error('unexpected plugin fetch: ' + u)
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  for (const entry of entries.slice(0, 55)) {
+    await pluginCache.put(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev,
+      new Response(parts[entry.id], { headers: { 'Content-Type': 'text/javascript' } }))
+  }
+  sw.fetchCalls.length = 0
+  const res = await dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(await res.text(), ids.map((id) => parts[id]).join('\n;\n'))
+  assert.deepStrictEqual(deltaBody, entries.slice(55).map((e) => ({ id: e.id, rev: e.rev })))
+  assert.strictEqual(wholeCalls, 0, 'a 60-entry batch uses the incremental delta endpoint instead of the whole batch')
+  assert.deepStrictEqual(sw.fetchCalls, [ORIGIN + '/lan-gate/plugin-delta'])
+
+  for (const [label, meta, lengths] of [
+    ['over-256 entries', JSON.stringify(Array.from({ length: 257 }, (_, i) => ({ id: 'pkg-' + i, rev: 'aaaa1111' }))), Array(257).fill('0').join(',')],
+    ['oversized length', JSON.stringify([{ id: 'pkg-a', rev: 'aaaa1111' }]), '99999999999999999999'],
+    ['too many lengths', JSON.stringify([{ id: 'pkg-a', rev: 'aaaa1111' }]), Array(300).fill('0').join(',')]
+  ]) {
+    const oneEntry = [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }]
+    const oneManifest = {
+      rev: 'g-bound',
+      entries: oneEntry,
+      batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+    }
+    const boundSw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') return new Response(manifestHtml(oneManifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      if (u === ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111') {
+        return new Response('/*x*/', {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/javascript; charset=utf-8',
+            'X-DSH-Part-Meta': meta,
+            'X-DSH-Part-Lengths': lengths
+          }
+        })
+      }
+      return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+    })
+    await dispatchFetch(boundSw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+    const bad = await dispatchFetch(boundSw, { method: 'GET', url: ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111', mode: 'cors' }).waitUntilDone()
+    assert.strictEqual(bad.status, 409, label + ' is rejected with a manifest conflict')
+    const cache = await boundSw.caches.open('dsh-mobile-pwa-plugins-v1')
+    assert.equal(await cache.match(ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111'), undefined, label + ' is never cached')
+  }
+})
+
+test('sw: concurrent page combo load and background prewarm share one in-flight plugin delta request', async () => {
+  const ids = Array.from({ length: 10 }, (_, i) => 'pkg-' + i)
+  const entries = ids.map((id, i) => ({
+    id,
+    rev: (i + 1).toString(16).padStart(8, '0'),
+    url: 'plugins/??' + id + '/client.js&rev=' + (i + 1).toString(16).padStart(8, '0')
+  }))
+  const comboPath = '/plugins/??' + ids.map((id) => id + '/client.js').join(',') + '&rev=cafe0001'
+  const comboUrl = ORIGIN + comboPath
+  const manifest = {
+    rev: 'g-dedupe',
+    entries,
+    batches: [{ phase: 'application', url: comboPath, rev: 'cafe0001', entries: ids }]
+  }
+  const html = manifestHtml(manifest, '<link rel="preload" as="script" href="' + comboPath + '">')
+  const parts = Object.fromEntries(ids.map((id) => [id, '/*' + id + '*/']))
+  let deltaCalls = 0
+  let releaseDelta = null
+  let deltaStartedResolve = null
+  const deltaStarted = new Promise((resolve) => { deltaStartedResolve = resolve })
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u === ORIGIN + '/lan-gate/plugin-delta') {
+      deltaCalls += 1
+      const requested = JSON.parse(await req.text())
+      if (deltaStartedResolve) { deltaStartedResolve(); deltaStartedResolve = null }
+      await new Promise((resolve) => { releaseDelta = resolve })
+      return partsResponse(requested, requested.map((e) => parts[e.id]))
+    }
+    if (u.includes('/plugins/')) throw new Error('unexpected plugin fetch: ' + u)
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  }, { autoWarmReady: false })
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  for (const entry of entries.slice(0, 7)) {
+    await pluginCache.put(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev,
+      new Response(parts[entry.id], { headers: { 'Content-Type': 'text/javascript' } }))
+  }
+  const nav = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const navRes = await nav
+  assert.strictEqual(navRes.status, 200)
+  for (let i = 0; i < 6; i += 1) await new Promise((resolve) => setImmediate(resolve))
+  const pageLoad = dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' })
+  await deltaStarted
+  sw.signalWarmReady()
+  for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve))
+  assert.strictEqual(deltaCalls, 1, 'the prewarm shares the page load in-flight delta fetch')
+  releaseDelta()
+  const pageRes = await pageLoad.waitUntilDone()
+  await nav.waitUntilDone()
+  assert.strictEqual(await pageRes.text(), ids.map((id) => parts[id]).join('\n;\n'))
+  assert.strictEqual(deltaCalls, 1)
+})
+
+test('sw: cacheAppShell prewarm waits for the page ready signal or the 10s fallback before fetching', async () => {
+  const html = manifestHtml({
+    rev: 'g-wait',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  })
+  const assetUrl = ORIGIN + '/assets/index-HashOne1.js'
+
+  const timers = []
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  }, {
+    autoWarmReady: false,
+    setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length },
+    clearTimeout: () => {}
+  })
+  const nav = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  await nav
+  for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve))
+  assert.ok(!sw.fetchCalls.includes(assetUrl), 'no speculative asset fetch before the page is ready')
+  const waitTimer = timers.find((t) => t.ms === 10000)
+  assert.ok(waitTimer, 'a 10s safety fallback prevents an abnormal page from never prewarming')
+  sw.signalWarmReady()
+  await nav.waitUntilDone()
+  assert.ok(sw.fetchCalls.includes(assetUrl), 'the ready signal releases the prewarm')
+
+  const timers2 = []
+  const sw2 = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  }, {
+    autoWarmReady: false,
+    setTimeout: (fn, ms) => { timers2.push({ fn, ms }); return timers2.length },
+    clearTimeout: () => {}
+  })
+  const nav2 = dispatchFetch(sw2, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  await nav2
+  for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve))
+  assert.ok(!sw2.fetchCalls.includes(assetUrl), 'still gated without a page signal')
+  const fallback2 = timers2.find((t) => t.ms === 10000)
+  assert.ok(fallback2)
+  fallback2.fn()
+  await nav2.waitUntilDone()
+  assert.ok(sw2.fetchCalls.includes(assetUrl), 'the 10s fallback releases the prewarm for an abnormal page')
+})
+
+test('sw: cold-open warm-shell prewarms every HTML chunk and observed React/Vite chunk into RUNTIME_CACHE', async () => {
+  const chunkPaths = Array.from({ length: 30 }, (_, i) => '/assets/chunk-' + i + 'AbCd1234.js')
+  const observed = ORIGIN + '/assets/observed-React1A1.js'
+  const html = [
+    '<!doctype html><html><head><base href="/">',
+    chunkPaths.map((p) => '<link rel="modulepreload" href="' + p + '">').join(''),
+    '<script type="module" src="/assets/index-HashOne1.js"></script>',
+    '</head><body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>'
+  ].join('')
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      if (req && req.headers && typeof req.headers.get === 'function' && req.headers.get('if-none-match') === 'W/"obs"') {
+        return new Response(null, { status: 304, headers: { ETag: 'W/"obs"' } })
+      }
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"obs"' } })
+    }
+    if (u.startsWith(ORIGIN + '/assets/')) {
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    }
+    return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
+  }, { autoWarmReady: false })
+  const nav = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  await nav
+  await new Promise((resolve) => setImmediate(resolve))
+  let warmDone
+  sw.listeners.message({
+    data: { type: 'dsh-warm-shell', assets: [observed, 'https://evil.example/x.js', '/api/private'] },
+    waitUntil: (p) => { warmDone = p }
+  })
+  sw.signalWarmReady()
+  await Promise.all([nav.waitUntilDone(), warmDone])
+  const runtime = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  for (const p of chunkPaths) {
+    assert.ok(await runtime.match(ORIGIN + p), 'chunk precached: ' + p)
+  }
+  assert.ok(await runtime.match(ORIGIN + '/assets/index-HashOne1.js'), 'entry chunk precached')
+  assert.ok(await runtime.match(observed), 'observed cold-open runtime chunk precached')
+  assert.ok(!sw.fetchCalls.includes('https://evil.example/x.js'), 'cross-origin observed URLs are ignored')
+  assert.ok(!sw.fetchCalls.some((u) => u.includes('/api/private')), 'non-asset observed URLs are ignored')
+})
+
+test('offline.html: retry click shows bilingual busy/disabled state and unlocks after 6s', () => {
+  const scriptMatch = OFFLINE_PAGE.match(/<script>([\s\S]*?)<\/script>/)
+  assert.ok(scriptMatch)
+  for (const [lang, busy, idle, stillPattern] of [
+    ['zh-CN', '正在重连…', '重试', /仍无法连接/],
+    ['en-US', 'Reconnecting…', 'Retry', /Still unreachable/]
+  ]) {
+    const nodes = {
+      h1: {},
+      p: {},
+      button: { disabled: false, textContent: '', setAttribute() {} },
+      '[data-shadow-card]': {},
+      '[data-shadow-device]': {},
+      '[data-shadow-seen]': {},
+      '[data-shadow-check-wrap]': {},
+      '[data-shadow-check-title]': {},
+      '[data-shadow-tip="0"]': {},
+      '[data-shadow-tip="1"]': {},
+      '[data-shadow-poll]': {}
+    }
+    let reloads = 0
+    let nextId = 1
+    const winTimers = []
+    const autoTimers = []
+    const store = {}
+    const ctx = vm.createContext({
+      navigator: { language: lang },
+      location: { search: '', reload: () => { reloads += 1 } },
+      window: {
+        __DSH_OFFLINE_REASON__: 'edge_outage',
+        setTimeout: (fn, ms) => {
+          const id = nextId++
+          winTimers.push({ id, fn, ms, cleared: false })
+          return id
+        },
+        clearTimeout: (id) => {
+          const timer = winTimers.find((t) => t.id === id)
+          if (timer) timer.cleared = true
+        }
+      },
+      document: {
+        documentElement: {},
+        title: '',
+        hidden: false,
+        querySelector: (sel) => nodes[sel] || null,
+        addEventListener() {}
+      },
+      URLSearchParams,
+      URL,
+      Date,
+      sessionStorage: {
+        getItem: (k) => Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null,
+        setItem: (k, v) => { store[k] = String(v) },
+        removeItem: (k) => { delete store[k] }
+      },
+      setTimeout: (fn, ms) => { autoTimers.push({ fn, ms }); return autoTimers.length },
+      clearTimeout: () => {},
+      console
+    })
+    vm.runInContext(scriptMatch[1], ctx)
+    assert.strictEqual(nodes.button.textContent, idle)
+    assert.strictEqual(nodes.button.disabled, false)
+    nodes.button.onclick()
+    assert.strictEqual(reloads, 1)
+    assert.strictEqual(nodes.button.disabled, true, 'retry shows a disabled busy state while loading')
+    assert.strictEqual(nodes.button.textContent, busy)
+    const resetTimer = winTimers.find((t) => !t.cleared && t.ms === 6000)
+    assert.ok(resetTimer, 'a 6s timeout resets a dead retry')
+    nodes.button.onclick()
+    assert.strictEqual(reloads, 1, 're-entry is blocked while the retry is busy')
+    resetTimer.fn()
+    assert.strictEqual(nodes.button.disabled, false, 'a hung navigation unlocks retry after 6s')
+    assert.strictEqual(nodes.button.textContent, idle)
+    assert.strictEqual(nodes['[data-shadow-poll]'].hidden, false)
+    assert.match(nodes['[data-shadow-poll]'].textContent, stillPattern)
+    assert.ok(autoTimers.length >= 2, 'automatic reconnect resumes after the reset')
+  }
 })

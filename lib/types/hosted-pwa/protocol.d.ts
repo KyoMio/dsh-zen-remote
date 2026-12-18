@@ -6,6 +6,7 @@ export declare const HOSTED_DEFAULT_WINDOW_BYTES: number;
 export declare const HOSTED_MAX_WINDOW_BYTES: number;
 export declare const HOSTED_CREDIT_THRESHOLD_RATIO = 0.5;
 export declare const HOSTED_MAX_CONNS_PER_DEVICE = 32;
+export declare const HOSTED_RELAY_ID_RE: RegExp;
 export declare const HostedFrameType: {
     readonly OPEN: 1;
     readonly OPEN_OK: 2;
@@ -38,7 +39,10 @@ export interface HostedOpenMeta {
     sni: string;
     clientIp: string;
     transport?: HostedTransportMode;
+    ingressRelayId?: string;
+    homeRelayId?: string;
 }
+export declare function isHostedRelayId(value: unknown): value is string;
 export declare function fnv1a32(input: string): number;
 export declare function isHostedFrameBuffer(buf: Uint8Array): boolean;
 export declare function decodeHostedHeader(buf: Buffer): HostedFrameHeader | null;
