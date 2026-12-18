@@ -484,7 +484,7 @@ test('/pwa/direct/signal over lan-gate-server enforces web role auth and passes 
   }
 })
 
-test('direct-client.js: upgrades fetch/WS to DataChannel, falls back on 1.5s heartbeat loss and visibilitychange, and schedules iceRestart', async () => {
+test('direct-client.js: upgrades fetch/WS to DataChannel, tolerates weak-network heartbeat jitter and short background, and releases/reconnects on long background', async () => {
   let fakeNow = 1000
   let intervalId = 0
   const intervals = new Map()
@@ -576,6 +576,12 @@ test('direct-client.js: upgrades fetch/WS to DataChannel, falls back on 1.5s hea
   })
   vm.runInContext(DIRECT_CLIENT_JS, ctx)
   for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r))
+  const flush = async () => { for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r)) }
+  const fireIntervals = () => { for (const it of [...intervals.values()]) it.fn() }
+  const fireAllTimeouts = () => {
+    for (const [id, timer] of [...timeouts.entries()]) { timeouts.delete(id); timer.fn() }
+  }
+  const timeoutByMs = (ms) => [...timeouts.entries()].find(([, timer]) => timer.ms === ms)
 
   assert.equal(pcCount, 1)
   assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
@@ -587,29 +593,117 @@ test('direct-client.js: upgrades fetch/WS to DataChannel, falls back on 1.5s hea
   assert.equal(roadBCalls, 0)
   assert.equal(fakeWindow.__DSH_PWA__.directStats().directRequests, 1)
 
-  // Heartbeat loss past 1500ms triggers instant Road B fallback + iceRestart timer.
+  // A 1.6s heartbeat silence is weak-network jitter, not a dead channel.
   suppressPong = true
   fakeNow += 1600
-  for (const it of [...intervals.values()]) it.fn()
+  fireIntervals()
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().fallbacks, 0)
+  // Sustained silence past the 4.5s watchdog window triggers Road B + ICE restart.
+  fakeNow += 3000
+  fireIntervals()
   assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'road-b')
   assert.equal(fakeWindow.__DSH_PWA__.directStats().fallbacks, 1)
   assert.ok(fakeWindow.__DSH_PWA__.directStats().iceRestarts >= 1)
+  const restartEntry = timeoutByMs(1000)
+  assert.ok(restartEntry, 'heartbeat fallback schedules a 1s ICE restart')
 
   const rFallback = await fakeWindow.fetch('/api/sessions')
   const jFallback = await rFallback.json()
   assert.equal(jFallback.roadB, true)
   assert.equal(roadBCalls, 1)
 
-  // Fire scheduled iceRestart -> recovers to direct, then visibilitychange falls back immediately.
+  // Fire scheduled iceRestart -> recovers to direct.
   suppressPong = false
-  for (const to of [...timeouts.values()]) { timeouts.clear(); to.fn() }
-  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r))
+  fireAllTimeouts()
+  await flush()
   assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+  assert.equal(pcCount, 2)
 
+  // Short background (< 5s): healthy DataChannel and WS bridge stay alive, no fallback,
+  // and the resume liveness ping settles the probe without tearing the channel down.
+  const pcBeforeShort = pcCount
+  const fallbacksBeforeShort = fakeWindow.__DSH_PWA__.directStats().fallbacks
+  ctx.document.visibilityState = 'hidden'
+  docListeners.get('visibilitychange')()
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+  assert.ok(timeoutByMs(5000), 'long-background release timer is armed while hidden')
+  fakeNow += 1200
+  ctx.document.visibilityState = 'visible'
+  docListeners.get('visibilitychange')()
+  await flush()
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+  assert.equal(pcCount, pcBeforeShort, 'short background must not build a new PeerConnection')
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().fallbacks, fallbacksBeforeShort)
+  assert.equal(timeoutByMs(2500), undefined, 'healthy resume pong settles the liveness probe')
+  const rKept = await fakeWindow.fetch('/api/sessions')
+  assert.equal((await rKept.json()).direct, true, 'fetch bridge remains on direct after a brief background')
+
+  // Long background (>= 5s): the healthy direct channel is safely released while hidden
+  // (no background reconnect), then foregrounding schedules an immediate ICE restart.
+  ctx.document.visibilityState = 'hidden'
+  docListeners.get('visibilitychange')()
+  const releaseEntry = timeoutByMs(5000)
+  assert.ok(releaseEntry, 'hidden release timer armed for the healthy direct channel')
+  const restartsBeforeRelease = fakeWindow.__DSH_PWA__.directStats().iceRestarts
+  timeouts.delete(releaseEntry[0])
+  releaseEntry[1].fn()
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'road-b')
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().fallbacks, fallbacksBeforeShort + 1)
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().iceRestarts, restartsBeforeRelease, 'no ICE restart is scheduled while hidden')
+  assert.equal(timeoutByMs(0), undefined)
+  ctx.document.visibilityState = 'visible'
+  docListeners.get('visibilitychange')()
+  const resumeRestart = timeoutByMs(0)
+  assert.ok(resumeRestart, 'foregrounding after long background triggers a fast ICE restart')
+  assert.ok(fakeWindow.__DSH_PWA__.directStats().iceRestarts > restartsBeforeRelease)
+  timeouts.delete(resumeRestart[0])
+  resumeRestart[1].fn()
+  await flush()
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+  assert.equal(pcCount, pcBeforeShort + 1)
+
+  // Watchdog timers are paused while hidden; a long hidden interval whose release timer
+  // was throttled still releases and reconnects fast when the page returns.
+  suppressPong = true
+  ctx.document.visibilityState = 'hidden'
+  docListeners.get('visibilitychange')()
+  fakeNow += 6000
+  fireIntervals()
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct', 'watchdog must not kill a channel while the page is hidden')
   ctx.document.visibilityState = 'visible'
   docListeners.get('visibilitychange')()
   assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'road-b')
-  assert.ok(fakeWindow.__DSH_PWA__.directStats().fallbacks >= 2)
+  const throttledRestart = timeoutByMs(0)
+  assert.ok(throttledRestart, 'resume after a throttled long background reconnects immediately')
+  suppressPong = false
+  fireAllTimeouts()
+  await flush()
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+  assert.equal(pcCount, pcBeforeShort + 2)
+
+  // Short background whose resume liveness probe fails triggers a fast ICE restart.
+  suppressPong = true
+  ctx.document.visibilityState = 'hidden'
+  docListeners.get('visibilitychange')()
+  ctx.document.visibilityState = 'visible'
+  docListeners.get('visibilitychange')()
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+  const livenessEntry = timeoutByMs(2500)
+  assert.ok(livenessEntry, 'resume probe arms its liveness timeout')
+  fakeNow += 2500
+  timeouts.delete(livenessEntry[0])
+  livenessEntry[1].fn()
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'road-b')
+  assert.equal(fakeWindow.__DSH_PWA__.connectionState?.reason, 'visibility-liveness-timeout')
+  const fastRestart = timeoutByMs(0)
+  assert.ok(fastRestart, 'liveness timeout schedules an immediate ICE restart')
+  suppressPong = false
+  timeouts.delete(fastRestart[0])
+  fastRestart[1].fn()
+  await flush()
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+
   assert.equal(Date.now, origDateNow)
 })
 
@@ -827,11 +921,11 @@ test('HostedDirectBridge + direct-client.js: chunking 1.4MB WS frames, RFC 6455 
     assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
     assert.equal(fakeWindow.WebSocket.OPEN, 1)
 
-    // Watchdog refresh check: advance time past 1500ms while chunks arrive (without pong).
+    // Watchdog refresh check: advance past the 4.5s heartbeat window while chunks arrive (without pong).
     dcAdapter.onmessage?.({ data: JSON.stringify({ t: 'wsFrameChunk', id: 'no-such-ws', seq: 0, total: 1, binary: false, dataB64: '' }) })
-    fakeNow += 900
+    fakeNow += 2400
     dcAdapter.onmessage?.({ data: JSON.stringify({ t: 'resChunk', id: 'no-such-req', dataB64: '' }) })
-    fakeNow += 900
+    fakeNow += 2400
     for (const it of [...intervals.values()]) it.fn()
     assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct', 'incoming DataChannel frames should keep watchdog alive')
 

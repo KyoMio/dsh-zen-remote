@@ -30,6 +30,7 @@ const CLIENT_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'comma
 const PEER_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'commands-peer.js')).href
 const HOST_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'commands-host.js')).href
 const SETUP_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'command-setup.js')).href
+const PEER_OAUTH_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'peer-oauth.js')).href
 
 const INVITE = 'zr-net://gw.example.com/abcdef1234567890#join-key'
 
@@ -2813,6 +2814,60 @@ test('peer join OAuth 参数互斥与冲突校验', async () => {
     if (handle !== undefined) await handle.close()
     cleanup(home)
   }
+})
+
+test('CLI probeRelayEdges runs shared B2 warm-up/steady probing and rejects unsafe relay origins', async () => {
+  const mods = await loadModules(PEER_OAUTH_URL)
+  const calls = []
+  const fetchImpl = async (url, init) => {
+    calls.push({ url: String(url), init })
+    const current = calls.length
+    await sleep(current === 1 ? 120 : 5)
+    return new Response(null, {
+      status: 204,
+      headers: { 'x-zr-relay-id': 'hk-1', 'x-zr-egress-tag': '0123456789ab' },
+    })
+  }
+  const probes = await mods.probeRelayEdges(
+    [{ relayId: 'hk-1', origin: 'https://hk.example.com', name: 'Hong Kong' }],
+    fetchImpl,
+  )
+  assert.equal(probes.length, 1)
+  assert.equal(probes[0].relayId, 'hk-1')
+  assert.equal(probes[0].name, 'Hong Kong')
+  assert.equal(calls.length, 4, 'one cold warm-up + three steady keep-alive samples')
+  assert.ok(probes[0].rttMs !== null && probes[0].rttMs < 100, `cold warm-up latency must not leak: ${probes[0].rttMs}`)
+  for (const call of calls) {
+    assert.match(call.url, /^https:\/\/hk\.example\.com\/edge\/v1\/ping$/)
+    assert.equal(call.init.credentials, 'omit')
+    assert.equal(call.init.redirect, 'error')
+    assert.equal(call.init.referrerPolicy, 'no-referrer')
+    assert.equal(call.init.cache, 'no-store')
+  }
+
+  const mismatch = await mods.probeRelayEdges(
+    [{ relayId: 'hk-1', origin: 'https://hk.example.com' }],
+    async () => new Response(null, { status: 204, headers: { 'x-zr-relay-id': 'other-edge' } }),
+  )
+  assert.deepEqual(mismatch, [{ relayId: 'hk-1', rttMs: null }])
+
+  let unsafeCalls = 0
+  const unsafe = [
+    { relayId: 'a', origin: 'http://127.0.0.1:18080' },
+    { relayId: 'b', origin: 'http://edge.example.com' },
+    { relayId: 'c', origin: 'https://127.0.0.1:18080' },
+    { relayId: 'd', origin: 'https://169.254.169.254' },
+    { relayId: 'e', origin: 'https://10.0.0.1' },
+    { relayId: 'f', origin: 'https://localhost' },
+    { relayId: 'g', origin: 'https://edge.example.com/path' },
+    { relayId: 'h', origin: 'https://user:pass@edge.example.com' },
+  ]
+  const blocked = await mods.probeRelayEdges(unsafe, async () => {
+    unsafeCalls += 1
+    return new Response(null, { status: 204 })
+  })
+  assert.equal(unsafeCalls, 0, 'unsafe relay origins must be rejected before any probe request')
+  assert.deepEqual(blocked, unsafe.map((row) => ({ relayId: row.relayId, rttMs: null })))
 })
 
 test('setup --role peer 官方浏览器 OAuth 全流程：打开浏览器 + 轮询 + 测速重测 + 指定边缘节点 + 保留 OAuth 会话', { timeout: 30000 }, async () => {

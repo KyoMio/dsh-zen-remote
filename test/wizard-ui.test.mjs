@@ -21,6 +21,7 @@ import {
   WIZARD_CADDY_START_ROUTE,
   WIZARD_CADDY_STATUS_ROUTE,
   WIZARD_CADDY_STOP_ROUTE,
+  WIZARD_RELAY_PROBE_ROUTE,
   WIZARD_TUNNEL_CHECK_ROUTE,
   WIZARD_TUNNEL_SETUP_ROUTE,
   WIZARD_TUNNEL_STATUS_ROUTE,
@@ -48,6 +49,7 @@ import {
   WIZARD_CADDY_START_ROUTE as HOST_CADDY_START_ROUTE,
   WIZARD_CADDY_STOP_ROUTE as HOST_CADDY_STOP_ROUTE,
   WIZARD_CADDY_STATUS_ROUTE as HOST_CADDY_STATUS_ROUTE,
+  WIZARD_RELAY_PROBE_ROUTE as HOST_RELAY_PROBE_ROUTE,
   WIZARD_TUNNEL_TOKEN_ROUTE as HOST_TUNNEL_TOKEN_ROUTE,
   WIZARD_TUNNEL_CHECK_ROUTE as HOST_TUNNEL_CHECK_ROUTE,
   WIZARD_TUNNEL_SETUP_ROUTE as HOST_TUNNEL_SETUP_ROUTE,
@@ -565,6 +567,7 @@ test('formSeedOf, upstreamPortOf, deriveWizardLights, failure copies, route cons
   assert.equal(caddyFailureCopy('something-new').key, 'wizard.caddy.failSpawn')
 
   assert.equal(WIZARD_CF_TOKEN_ROUTE, HOST_CF_TOKEN_ROUTE)
+  assert.equal(WIZARD_RELAY_PROBE_ROUTE, HOST_RELAY_PROBE_ROUTE)
   assert.equal(WIZARD_CADDY_START_ROUTE, HOST_CADDY_START_ROUTE)
   assert.equal(WIZARD_CADDY_STOP_ROUTE, HOST_CADDY_STOP_ROUTE)
   assert.equal(WIZARD_CADDY_STATUS_ROUTE, HOST_CADDY_STATUS_ROUTE)
@@ -3347,6 +3350,156 @@ test('PeerOAuthPairing auto-expands manual create form on empty network list wit
   const nameInput = h.collectNodes(forms[0], (n) => n.type === 'input' && n.props?.id === 'zr-pairing-network-name')[0]
   assert.equal(nameInput.props.value, zh['wizard.peer.pairing.defaultNetworkName'])
   assert.ok(h.textOf(forms[0]).includes(zh['wizard.peer.pairing.firstNetworkTitle']))
+})
+
+test('PeerOAuthPairing probes edges through the host Node route and shows measuring then recommended results', async (t) => {
+  const hostProbeBodies = []
+  const edgePingCalls = []
+  let releaseHostProbe
+  const hostProbeGate = new Promise((resolve) => { releaseHostProbe = resolve })
+  const fetchMock = async (url, init) => {
+    const target = String(url)
+    if (target.endsWith(WIZARD_RELAY_PROBE_ROUTE)) {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      hostProbeBodies.push({ body, init })
+      await hostProbeGate
+      return new Response(JSON.stringify({
+        ok: true,
+        probes: [
+          { relayId: 'hk-1', name: 'Hong Kong', rttMs: 45, p50Ms: 45, rttvarMs: 1, lossRate: 0, scoreMs: 47, egressTag: '0123456789ab', identityVerified: true },
+          { relayId: 'sg-1', name: 'Singapore', rttMs: 12, p50Ms: 12, rttvarMs: 0, lossRate: 0, scoreMs: 12, egressTag: '0123456789ab', identityVerified: true },
+        ],
+      }), { status: 200 })
+    }
+    if (target.endsWith('/edge/v1/ping')) {
+      edgePingCalls.push({ target, init })
+      return new Response(null, { status: 204 })
+    }
+    if (target.endsWith('/pairing')) {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'ready', expiresAt: Date.now() + 60_000 }), { status: 200 })
+      if (body.action === 'networks') {
+        return new Response(JSON.stringify({ ok: true, networks: [{ id: '0123456789abcdef', name: 'Main', admissionMode: 'both' }] }), { status: 200 })
+      }
+      if (body.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'user@example.com' }), { status: 200 })
+      if (body.action === 'relays') {
+        return new Response(JSON.stringify({
+          ok: true,
+          relays: [
+            { relayId: 'hk-1', origin: 'https://hk.example.com', name: 'Hong Kong' },
+            { relayId: 'sg-1', origin: 'https://sg.example.com', name: 'Singapore' },
+          ],
+        }), { status: 200 })
+      }
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: fetchMock,
+    render: (mod) => mod.PeerOAuthPairing({
+      active: true,
+      selectedRole: true,
+      resumeToSelect: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+    }),
+  })
+  await h.settle()
+  assert.equal(hostProbeBodies.length, 1, 'host probe route is called once')
+  assert.equal(hostProbeBodies[0].init.method, 'POST')
+  assert.equal(hostProbeBodies[0].init.credentials, 'same-origin')
+  assert.equal(hostProbeBodies[0].init.cache, 'no-store')
+  assert.deepEqual(hostProbeBodies[0].body, {
+    relays: [
+      { relayId: 'hk-1', origin: 'https://hk.example.com', name: 'Hong Kong' },
+      { relayId: 'sg-1', origin: 'https://sg.example.com', name: 'Singapore' },
+    ],
+  })
+  assert.equal(edgePingCalls.length, 0, 'renderer must not probe /edge/v1/ping when the host route answers')
+  assert.ok(h.textOf(h.getTree()).includes(zh['wizard.peer.pairing.measuring']), 'measuring status is visible while the host probe is pending')
+
+  releaseHostProbe()
+  await h.settle()
+  const text = h.textOf(h.getTree())
+  assert.ok(text.includes(`${zh['wizard.peer.pairing.recommended']}: Singapore · 12 ms`), text)
+  assert.ok(text.includes(zh['wizard.peer.pairing.latencyNote']))
+  const chips = h.collectNodes(h.getTree(), (node) => Array.isArray(node.props?.values) && 'recommended' in node.props && 'onSelect' in node.props)[0]
+  assert.ok(chips, 'relay probe chips receive the host probe results')
+  assert.deepEqual(chips.props.values, [
+    { relayId: 'hk-1', name: 'Hong Kong', rttMs: 45 },
+    { relayId: 'sg-1', name: 'Singapore', rttMs: 12 },
+  ])
+  assert.equal(chips.props.recommended, 'sg-1')
+})
+
+test('PeerOAuthPairing falls back to guarded browser /edge/v1/ping probes only when the host route is unavailable', async (t) => {
+  const hostProbeCalls = []
+  const pingCalls = []
+  const fetchMock = async (url, init) => {
+    const target = String(url)
+    if (target.endsWith(WIZARD_RELAY_PROBE_ROUTE)) {
+      hostProbeCalls.push(init)
+      return new Response(JSON.stringify({ ok: false, error: { code: 'not-implemented' } }), { status: 501 })
+    }
+    if (target.endsWith('/edge/v1/ping')) {
+      pingCalls.push({ target, init })
+      return new Response(null, { status: 204 })
+    }
+    if (target.endsWith('/pairing')) {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'ready', expiresAt: Date.now() + 60_000 }), { status: 200 })
+      if (body.action === 'networks') {
+        return new Response(JSON.stringify({ ok: true, networks: [{ id: '0123456789abcdef', name: 'Main', admissionMode: 'both' }] }), { status: 200 })
+      }
+      if (body.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'user@example.com' }), { status: 200 })
+      if (body.action === 'relays') {
+        return new Response(JSON.stringify({
+          ok: true,
+          relays: [
+            { relayId: 'hk-1', origin: 'https://hk.example.com', name: 'Hong Kong' },
+            { relayId: 'sg-1', origin: 'https://sg.example.com', name: 'Singapore' },
+          ],
+        }), { status: 200 })
+      }
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: fetchMock,
+    render: (mod) => mod.PeerOAuthPairing({
+      active: true,
+      selectedRole: true,
+      resumeToSelect: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+    }),
+  })
+  await h.settle()
+  assert.equal(hostProbeCalls.length, 1)
+  assert.equal(pingCalls.length, 4, 'warm-up + steady sample for each relay via the browser fallback')
+  for (const call of pingCalls) {
+    assert.match(call.target, /\/edge\/v1\/ping$/)
+    assert.equal(call.init.credentials, 'omit')
+    assert.equal(call.init.redirect, 'error')
+    assert.equal(call.init.referrerPolicy, 'no-referrer')
+    assert.equal(call.init.cache, 'no-store')
+  }
+  const text = h.textOf(h.getTree())
+  assert.ok(text.includes(zh['wizard.peer.pairing.recommended']), text)
+  assert.match(text, /\d+ ms/)
+  const chips = h.collectNodes(h.getTree(), (node) => Array.isArray(node.props?.values) && 'recommended' in node.props && 'onSelect' in node.props)[0]
+  assert.ok(chips, 'relay probe chips receive the browser fallback results')
+  assert.equal(chips.props.values.length, 2)
+  assert.deepEqual(chips.props.values.map((row) => row.name), ['Hong Kong', 'Singapore'])
+  assert.ok(chips.props.values.every((row) => typeof row.rttMs === 'number' && row.rttMs >= 0))
 })
 
 test('PeerSuccess collapses diagnostics inside details, renders issuing progress, and auto-mints QR once when ready', async (t) => {

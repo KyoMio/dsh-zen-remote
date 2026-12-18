@@ -5,6 +5,7 @@ import type { CaddyStartResult } from './caddy-process.js';
 import type { TunnelCheckResult, TunnelSetupResult } from './tunnel-orchestrator.js';
 import { type WizardRuntimeInput } from './status.js';
 import type { VerificationCheckResult, VerificationStartResult } from './verify.js';
+import type { WizardRelayProbeOutcome, WizardRelayProbeTarget } from './relay-probe.js';
 /** Prefix all wizard routes live under (one webServer prefix registration;
  * the host web server matches longest-prefix-first, so these win over the
  * plain admin prefix registration). */
@@ -22,6 +23,10 @@ export declare const WIZARD_VERIFY_ROUTE = "/_dsh/zen-remote/admin/wizard/verify
 export declare const WIZARD_CF_TOKEN_ROUTE = "/_dsh/zen-remote/admin/wizard/cf-token";
 /** POST `{token}`: store the cloudflared connector token (GW-13a). */
 export declare const WIZARD_TUNNEL_TOKEN_ROUTE = "/_dsh/zen-remote/admin/wizard/tunnel-token";
+/** POST `{relays}`: Node-direct B2 latency probe for the peer wizard edge
+ * selector. Only canonical public HTTPS origins are accepted; no browser or
+ * system proxy sits in front of the measurements. */
+export declare const WIZARD_RELAY_PROBE_ROUTE = "/_dsh/zen-remote/admin/wizard/relay-probe";
 /** POST: start the managed Caddy from the saved row config; POST (stop)
  * terminates it; GET answers its three-state (GW-13a). */
 export declare const WIZARD_CADDY_START_ROUTE = "/_dsh/zen-remote/admin/wizard/caddy/start";
@@ -114,6 +119,12 @@ export interface WizardHandlerOptions {
             code?: string;
         }) => Promise<VerificationCheckResult>;
     };
+    /** The Node-direct edge probe (B2), injected for tests. Defaults to the
+     * shared probeEdgeSampleResult over strictly validated public HTTPS
+     * origins. */
+    probeRelays?: (targets: readonly WizardRelayProbeTarget[], options: {
+        signal: AbortSignal;
+    }) => Promise<WizardRelayProbeOutcome[]>;
 }
 export type WizardHandler = (req: IncomingMessage, res: ServerResponse) => Promise<void>;
 /**
