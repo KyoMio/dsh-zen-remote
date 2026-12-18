@@ -586,6 +586,53 @@ test('B2 probe blocks non-canonical, plain-http public and private/metadata orig
   assert.equal(validateEdgeProbeOrigin(`http://127.0.0.1:${port}`)?.origin, `http://127.0.0.1:${port}`)
 })
 
+test('MF-14: budgetMs caps warm-up and steady sampling even when deadlineAt is later', async (t) => {
+  const hanging = http.createServer(() => { /* never answers */ })
+  await new Promise((resolve) => hanging.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => {
+    hanging.closeAllConnections?.()
+    hanging.close(resolve)
+  }))
+  const hangingOrigin = `http://127.0.0.1:${hanging.address().port}`
+
+  const startedWarmup = performance.now()
+  const warmupBound = await probeEdgeSampleResult(hangingOrigin, {
+    warmupTimeoutMs: 2_000,
+    perSampleTimeoutMs: 2_000,
+    budgetMs: 100,
+    deadlineAt: Date.now() + 5_000,
+  })
+  const warmupElapsed = performance.now() - startedWarmup
+  assert.equal(warmupBound.sample, null)
+  assert.ok(warmupElapsed < 600, `warm-up must stop at the 100ms budget, not the 5s deadline (took ${Math.round(warmupElapsed)}ms)`)
+
+  let hits = 0
+  const hangingSteady = http.createServer((req, res) => {
+    hits += 1
+    if (hits === 1) {
+      res.writeHead(204).end()
+      return
+    }
+    // steady samples hang forever
+  })
+  await new Promise((resolve) => hangingSteady.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve) => {
+    hangingSteady.closeAllConnections?.()
+    hangingSteady.close(resolve)
+  }))
+  const startedSteady = performance.now()
+  const steadyBound = await probeEdgeSampleResult(`http://127.0.0.1:${hangingSteady.address().port}`, {
+    warmupTimeoutMs: 500,
+    perSampleTimeoutMs: 1_000,
+    budgetMs: 180,
+    deadlineAt: Date.now() + 5_000,
+  })
+  const steadyElapsed = performance.now() - startedSteady
+  assert.equal(steadyBound.sample, null)
+  assert.ok(hits >= 2, 'warm-up succeeded and at least one steady sample was attempted')
+  assert.ok(steadyElapsed < 600, `steady sampling must stop at the 180ms budget, not the 5s deadline (took ${Math.round(steadyElapsed)}ms)`)
+})
+
 test('PeerArqSession telemetry reports rolling-window loss rate and retransmits', () => {
   let now = 0
   let nextTimer = 0

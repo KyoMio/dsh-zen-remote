@@ -505,6 +505,7 @@ export async function runPeerJoinCommand(
         ...(initialNetworkId === undefined ? {} : { initialNetworkId }),
       })
       if (outcome.ok) {
+        if (ctx.abortSignal?.aborted) return 130
         oauthNetworkId = outcome.networkId
         oauthPreferredRelayId = outcome.preferredRelayId
         return 'ok'
@@ -575,6 +576,11 @@ export async function runPeerJoinCommand(
       }
     }
 
+    if (ctx.abortSignal?.aborted) {
+      human.write(`${t('peer.join.aborted')}\n`)
+      emitJson(peerJoinFailureBody(null, 'aborted'))
+      return 130
+    }
     human.write(`${t('peer.join.claiming')}\n`)
     const networkIdOption = args.options.network?.trim()
     let joined = oauthNetworkId !== null ? await ipc.request('POST', CLIENT_PEER_PAIRING_ROUTE, {

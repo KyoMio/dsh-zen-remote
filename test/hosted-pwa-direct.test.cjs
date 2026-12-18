@@ -494,6 +494,7 @@ test('direct-client.js: upgrades fetch/WS to DataChannel, tolerates weak-network
   let signalCalls = 0
   let pcCount = 0
   let latestDc = null
+  let latestPc = null
   let suppressPong = false
 
   class FakeDc {
@@ -514,6 +515,7 @@ test('direct-client.js: upgrades fetch/WS to DataChannel, tolerates weak-network
   class FakePeerConnection {
     constructor() {
       pcCount += 1
+      latestPc = this
       this.iceConnectionState = 'new'
       this.iceGatheringState = 'complete'
       this.localDescription = { sdp: 'v=0', type: 'offer' }
@@ -702,6 +704,34 @@ test('direct-client.js: upgrades fetch/WS to DataChannel, tolerates weak-network
   timeouts.delete(fastRestart[0])
   fastRestart[1].fn()
   await flush()
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+
+  // MF-15: a 2-5s hidden interval with transient ICE disconnected must not be
+  // killed by the foreground 2s ICE disconnect timer; foregrounding probes
+  // liveness and re-arms the ICE watchdog only after the page is visible.
+  const directPc = latestPc
+  const fallbacksBeforeHiddenIce = fakeWindow.__DSH_PWA__.directStats().fallbacks
+  suppressPong = false
+  ctx.document.visibilityState = 'hidden'
+  docListeners.get('visibilitychange')()
+  fakeNow += 2200
+  directPc.iceConnectionState = 'disconnected'
+  directPc.oniceconnectionstatechange?.()
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct', 'hidden ICE disconnect must not tear down direct mode')
+  assert.equal(timeoutByMs(2000), undefined, 'ICE disconnect timer is deferred while the page is hidden')
+  fakeNow += 1800 // total hidden 4s, still inside the 5s short-background grace
+  fireIntervals()
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+  ctx.document.visibilityState = 'visible'
+  docListeners.get('visibilitychange')()
+  await flush()
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct', 'foreground liveness ping keeps the channel while ICE recovers')
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().fallbacks, fallbacksBeforeHiddenIce)
+  const pausedIceTimer = timeoutByMs(2000)
+  assert.ok(pausedIceTimer, 'ICE disconnect watchdog re-arms on foreground while ICE is still disconnected')
+  directPc.iceConnectionState = 'connected'
+  directPc.oniceconnectionstatechange?.()
+  assert.equal(timeoutByMs(2000), undefined, 'ICE recovery cancels the re-armed disconnect timer')
   assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
 
   assert.equal(Date.now, origDateNow)

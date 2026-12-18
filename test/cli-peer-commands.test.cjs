@@ -2870,6 +2870,104 @@ test('CLI probeRelayEdges runs shared B2 warm-up/steady probing and rejects unsa
   assert.deepEqual(blocked, unsafe.map((row) => ({ relayId: row.relayId, rttMs: null })))
 })
 
+test('MF-08: cancellation during relay probing or after relay selection exits 130 without join or OAuth revocation', { timeout: 10000 }, async () => {
+  const mods = await loadModules(ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL, STATUS_URL, PEER_URL)
+  const t = mods.createTranslator('zh')
+
+  const runScenario = async (mode) => {
+    const home = makeHome(`oauth-abort-${mode}`)
+    let handle
+    try {
+      const controller = new AbortController()
+      const pairingActions = []
+      const clientRoutes = {
+        [ROUTES.peerStatus]: { body: peerStatusBody('authorized') },
+        [ROUTES.peerPairing]: (res, seen) => {
+          const action = seen.body?.action
+          pairingActions.push(seen.body)
+          let body = { ok: true }
+          if (action === 'status') body = { ok: true, state: 'ready', expiresAt: Date.now() + 60_000 }
+          else if (action === 'networks') body = { ok: true, networks: [{ id: 'net1111222233334', name: '家庭工作网', admissionMode: 'both' }] }
+          else if (action === 'profile') body = { ok: true, email: 'alice@example.com' }
+          else if (action === 'relays') {
+            body = {
+              ok: true,
+              relays: [
+                { relayId: 'hk-1', origin: 'https://hk.example.com', name: 'Hong Kong' },
+                { relayId: 'sg-1', origin: 'https://sg.example.com', name: 'Singapore' },
+              ],
+            }
+          } else if (action === 'join') {
+            body = { ok: true }
+          }
+          const bytes = Buffer.from(JSON.stringify(body))
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': String(bytes.length) })
+          res.end(bytes)
+        },
+      }
+      const { handle: h } = await startIpcServer(home, { role: 'peer', client: clientRoutes })
+      handle = h
+      const basePrompter = fakePrompter({ selects: mode === 'during-probe' ? [0, 0, 0] : [0, 0, 2] })
+      const prompter = {
+        ...basePrompter,
+        async selectOne(question, choices, defaultIndex) {
+          const value = await basePrompter.selectOne(question, choices, defaultIndex)
+          if (mode === 'after-select' && question === t('peer.oauth.relayQuestion')) controller.abort()
+          return value
+        },
+      }
+      const out = captureStdout()
+      const ctx = makeCtx(mods, {
+        argv: ['peer', 'join'],
+        ipc: mods.createCliIpcClient(handle.socketPath),
+        interactive: true,
+        prompter,
+        stdout: out,
+        pollIntervalMs: 10,
+        abortSignal: controller.signal,
+      })
+      ctx.fetchImpl = async (url, init) => {
+        const target = String(url)
+        if (!target.endsWith('/edge/v1/ping')) throw new Error(`unexpected fetch: ${target}`)
+        if (mode === 'during-probe') {
+          controller.abort()
+          return await new Promise((_resolve, reject) => {
+            if (init?.signal?.aborted) {
+              reject(new Error('aborted'))
+              return
+            }
+            init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+          })
+        }
+        const relayId = target.includes('hk.example.com') ? 'hk-1' : 'sg-1'
+        return new Response(null, {
+          status: 204,
+          headers: { 'x-zr-relay-id': relayId, 'x-zr-egress-tag': '0123456789ab' },
+        })
+      }
+
+      const code = await mods.runPeerJoinCommand(ctx)
+      assert.equal(code, 130, `${mode}: cancellation exits with 130`)
+      assert.equal(out.text().includes(t('peer.join.claiming')), false, `${mode}: must not submit join`)
+      assert.equal(pairingActions.some((entry) => entry.action === 'join'), false, `${mode}: no join action sent`)
+      assert.equal(pairingActions.some((entry) => entry.action === 'cancel'), false, `${mode}: authorized OAuth session must not be revoked`)
+      const relayPrompts = prompter.calls.filter((call) => call.kind === 'select' && call.question === t('peer.oauth.relayQuestion'))
+      if (mode === 'during-probe') {
+        assert.equal(relayPrompts.length, 0, 'abort during probing must not open the relay selector')
+        assert.equal(prompter.calls.filter((call) => call.kind === 'select').length, 2)
+      } else {
+        assert.equal(relayPrompts.length, 1, 'selector opened after successful probing')
+      }
+    } finally {
+      if (handle !== undefined) await handle.close()
+      cleanup(home)
+    }
+  }
+
+  await runScenario('during-probe')
+  await runScenario('after-select')
+})
+
 test('setup --role peer 官方浏览器 OAuth 全流程：打开浏览器 + 轮询 + 测速重测 + 指定边缘节点 + 保留 OAuth 会话', { timeout: 30000 }, async () => {
   const mods = await loadModules(MAIN_URL, ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL, SETUP_URL)
   const home = makeHome('oauth-browser-flow')
