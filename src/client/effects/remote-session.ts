@@ -26,9 +26,11 @@ export function syncRemoteExportMenuItems(doc: Document = document): void {
       const isExport = typeof button.querySelector === 'function'
         && button.querySelector(REMOTE_EXPORT_ICON_SELECTOR) !== null
       const wrapper = button.parentElement
-      const hasSeparator = wrapper !== null && wrapper !== undefined
+      const prevEl = wrapper?.previousElementSibling ?? button.previousElementSibling ?? null
+      const hasSeparator = (wrapper !== null && wrapper !== undefined
         && typeof wrapper.querySelector === 'function'
-        && wrapper.querySelector('[role="separator"]') !== null
+        && wrapper.querySelector('[role="separator"]') !== null)
+        || prevEl?.getAttribute?.('role') === 'separator'
       if (isExport && !hasSeparator) {
         if (button.getAttribute(REMOTE_EXPORT_ITEM_ATTR) !== '') button.setAttribute(REMOTE_EXPORT_ITEM_ATTR, '')
       } else if (button.hasAttribute(REMOTE_EXPORT_ITEM_ATTR)) {

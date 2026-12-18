@@ -136,6 +136,9 @@ function ActivityPill(
       aria-label={label}
       title={label}
       aria-expanded={expanded ?? undefined}
+      onPointerDown={(event) => {
+        if (expanded === true) event.nativeEvent.stopPropagation()
+      }}
       onClick={onActivate}
     >
       <Icon />

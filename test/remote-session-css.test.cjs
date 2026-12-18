@@ -112,10 +112,13 @@ test('T51: the export menu-item rule is gated on the session attribute and locke
 test('0.3.0 export menu: the observer marks only export rows (copy/download), keeping feedback and other menus', async () => {
   const { syncRemoteExportMenuItems, REMOTE_EXPORT_ITEM_ATTR, REMOTE_EXPORT_ICON_SELECTOR } =
     await import('../src/client/effects/remote-session.ts')
-  const makeButton = ({ iconMatch = false, separator = false, marked = false }) => {
+  const makeButton = ({ iconMatch = false, separator = false, siblingSeparator = false, marked = false }) => {
     const attrs = new Map()
     if (marked) attrs.set(REMOTE_EXPORT_ITEM_ATTR, '')
-    const wrapper = { querySelector: (sel) => (sel === '[role="separator"]' && separator ? {} : null) }
+    const wrapper = {
+      querySelector: (sel) => (sel === '[role="separator"]' && separator ? {} : null),
+      previousElementSibling: siblingSeparator ? { getAttribute: (name) => (name === 'role' ? 'separator' : null) } : null,
+    }
     const button = {
       attrs,
       parentElement: wrapper,
@@ -130,15 +133,17 @@ test('0.3.0 export menu: the observer marks only export rows (copy/download), ke
   const copy = makeButton({ iconMatch: true })
   const download = makeButton({ iconMatch: true })
   const feedback = makeButton({ iconMatch: true, separator: true })
+  const feedbackSibling = makeButton({ iconMatch: true, siblingSeparator: true })
   const stale = makeButton({ iconMatch: false, marked: true })
-  const headerMenu = { querySelectorAll: (sel) => (sel === 'button[role="menuitem"]' ? [copy, download, feedback, stale] : []) }
+  const headerMenu = { querySelectorAll: (sel) => (sel === 'button[role="menuitem"]' ? [copy, download, feedback, feedbackSibling, stale] : []) }
   const otherItem = makeButton({ iconMatch: false })
   const otherMenu = { querySelectorAll: (sel) => (sel === 'button[role="menuitem"]' ? [otherItem] : []) }
   const doc = { querySelectorAll: (sel) => (sel === '[data-context-menu]' ? [headerMenu, otherMenu] : []) }
   syncRemoteExportMenuItems(doc)
   assert.equal(copy.hasAttribute(REMOTE_EXPORT_ITEM_ATTR), true, 'copy Markdown row is marked')
   assert.equal(download.hasAttribute(REMOTE_EXPORT_ITEM_ATTR), true, 'download row is marked')
-  assert.equal(feedback.hasAttribute(REMOTE_EXPORT_ITEM_ATTR), false, 'feedback row (separatorBefore) stays visible')
+  assert.equal(feedback.hasAttribute(REMOTE_EXPORT_ITEM_ATTR), false, 'feedback row (nested separator) stays visible')
+  assert.equal(feedbackSibling.hasAttribute(REMOTE_EXPORT_ITEM_ATTR), false, 'feedback row (0.3.0 sibling separator) stays visible')
   assert.equal(stale.hasAttribute(REMOTE_EXPORT_ITEM_ATTR), false, 'non-export row is not marked and stale marks are cleared')
   assert.equal(otherItem.hasAttribute(REMOTE_EXPORT_ITEM_ATTR), false, 'workspace/local menu rows are untouched')
 })

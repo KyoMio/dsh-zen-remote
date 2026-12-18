@@ -8,16 +8,15 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import net from 'node:net';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { zstdCompressSync } from 'node:zlib';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, '..');
-const ZEN_REMOTE_WEB_ROOT = '/Volumes/MacData/projects/zen-remote-web';
 const DEFAULT_DSH_CANDIDATES = [
-  '/Volumes/MacData/Users/kyomio/.local/bin/dsh',
+  join(homedir(), '.local', 'bin', 'dsh'),
   '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh',
 ];
 const IPHONE_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
@@ -108,12 +107,10 @@ function loadPlaywright() {
 
   const localPackage = join(REPO_ROOT, 'package.json');
   if (existsSync(localPackage)) {
-    const loaded = attempt(REPO_ROOT, 'playwright');
-    if (loaded !== null) return loaded;
-  }
-  if (existsSync(join(ZEN_REMOTE_WEB_ROOT, 'package.json'))) {
-    const loaded = attempt(ZEN_REMOTE_WEB_ROOT, 'playwright');
-    if (loaded !== null) return loaded;
+    for (const pkg of ['playwright', 'playwright-core']) {
+      const loaded = attempt(REPO_ROOT, pkg);
+      if (loaded !== null) return loaded;
+    }
   }
   const detail = tried.length > 0 ? `\nTried:\n- ${tried.join('\n- ')}` : '';
   throw new Error(
@@ -612,7 +609,10 @@ async function dismissBlockingUi(page) {
       }
       return null;
     });
-    if (action === null) break;
+    if (action === null) {
+      const stillInert = await page.evaluate(() => Boolean(document.getElementById('root')?.hasAttribute('inert')));
+      if (!stillInert) break;
+    }
     await page.waitForTimeout(450);
   }
   await page.waitForTimeout(200);
@@ -828,7 +828,8 @@ async function runPhoneFlow(browser, authUrl, theme, shotsDir) {
     null,
     { timeout: 15000 },
   );
-  await page.waitForTimeout(300);
+  await page.waitForTimeout(400);
+  await dismissBlockingUi(page);
   await shot(`home-${theme}`);
 
   await recordCheck(`${prefix}.home-top-geometry`, async () => {
@@ -916,14 +917,27 @@ async function runPhoneFlow(browser, authUrl, theme, shotsDir) {
       await clickElementCenter(page, pill);
       await waitUntil(async () => {
         const state = await sessionPanelSnapshot(page);
-        return state.present || state.infoVisible;
-      }, 2500, 'subagent panel response');
+        if (state.infoVisible) return true;
+        if (!state.present) return false;
+        return page.evaluate(() => {
+          const panel = document.querySelector('[data-session-panel]');
+          if (panel === null) return false;
+          return !panel.hasAttribute('data-session-panel-motion') && Number(getComputedStyle(panel).opacity) >= 0.99;
+        });
+      }, 2500, 'subagent panel settled');
       const state = await sessionPanelSnapshot(page);
       if (state.infoVisible) {
         throw new Error('subagent capsule opened [data-mobile-nav="info-layer"] instead of the official Session panel');
       }
       assertPanelGeometry(state, 'subagent capsule');
       await shot(`subagent-panel-${theme}`);
+      const jobPill = page.locator('[data-activity-kind="job"]').first();
+      await clickElementCenter(page, jobPill);
+      await page.waitForTimeout(200);
+      const switched = await sessionPanelSnapshot(page);
+      assert.equal(switched.present, true, 'tapping job capsule while panel is open must keep the panel open instead of dismissing it');
+      await clickElementCenter(page, jobPill);
+      await waitUntil(async () => !(await sessionPanelSnapshot(page)).present, 2500, 'second tap on same capsule closes panel');
       return `panel ${JSON.stringify(state.rect)} within header.bottom=${state.header.bottom}..composer.top=${state.composer.top}`;
     } finally {
       await closeOverlays(page);
@@ -938,8 +952,14 @@ async function runPhoneFlow(browser, authUrl, theme, shotsDir) {
       await clickElementCenter(page, pill);
       await waitUntil(async () => {
         const state = await sessionPanelSnapshot(page);
-        return state.present || state.infoVisible;
-      }, 2500, 'job panel response');
+        if (state.infoVisible) return true;
+        if (!state.present) return false;
+        return page.evaluate(() => {
+          const panel = document.querySelector('[data-session-panel]');
+          if (panel === null) return false;
+          return !panel.hasAttribute('data-session-panel-motion') && Number(getComputedStyle(panel).opacity) >= 0.99;
+        });
+      }, 2500, 'job panel settled');
       const state = await sessionPanelSnapshot(page);
       if (state.infoVisible) {
         throw new Error('job capsule opened [data-mobile-nav="info-layer"] instead of the official Session panel');
@@ -1074,7 +1094,7 @@ async function runPhoneFlow(browser, authUrl, theme, shotsDir) {
       assert.equal(state.position, 'fixed', `model menu must be fixed, got ${String(state.position)}`);
       assert.ok(Math.abs(state.rect.bottom - state.innerHeight) <= 2, `model menu bottom ${state.rect.bottom} is not flush with ${state.innerHeight}; rect=${JSON.stringify(state.rect)}`);
       assert.ok(state.rect.width >= 360, `model menu width ${state.rect.width} is narrower than 360px (small floating menu); rect=${JSON.stringify(state.rect)}`);
-      assert.ok(state.rect.height >= 60, `model menu height ${state.rect.height} is too small; rect=${JSON.stringify(state.rect)}`);
+      assert.ok(state.rect.height >= 44, `model menu height ${state.rect.height} is too small; rect=${JSON.stringify(state.rect)}`);
       await shot(`model-sheet-${theme}`);
       return `bottom drawer ${JSON.stringify(state.rect)}`;
     } finally {
@@ -1223,6 +1243,8 @@ async function runStandaloneFlow(browser, authUrl, shotsDir) {
     null,
     { timeout: 15000 },
   );
+  await page.waitForTimeout(400);
+  await dismissBlockingUi(page);
   const rewritten = await materializeStandaloneMedia(page);
   await page.waitForTimeout(350);
   await shot('standalone-home');

@@ -1067,10 +1067,12 @@ export function evaluateClientHostContracts(surface, repoRoot = DEFAULT_REPO_ROO
     || (contextPkg.classSuffixes ?? []).includes('_moreButton');
   if (contextMenu.usesPortal === true && !hasLegacyMoreButton) {
     const remoteCss = source('styles/remote-session.css.ts');
+    const remoteEffect = source('effects/remote-session.ts');
     const coversNewContextMenu = remoteCss.includes('data-context-menu-trigger')
       || remoteCss.includes('_toolbar')
-      || /data-document-portal[\s\S]{0,400}\[role\s*=\s*["']menu["']\]/.test(remoteCss)
-      || /\[data-context-menu[^\]]*\][\s\S]{0,300}\[role\s*=\s*["']menu["']\]/.test(remoteCss);
+      || /data-document-portal[\s\S]{0,400}\[role\s*=\s*["']menu(?:item)?["']\]/.test(remoteCss)
+      || (/\[data-context-menu[^\]]*\][\s\S]{0,300}\[role\s*=\s*["']menu(?:item)?["']\]/.test(remoteCss)
+        && remoteEffect.includes('[data-context-menu]'));
     if (!coversNewContextMenu) {
       fail(
         'REMOTE-EXPORT',
