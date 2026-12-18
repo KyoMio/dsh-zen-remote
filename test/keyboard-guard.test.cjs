@@ -38,14 +38,14 @@ test('T72 css: the MODEL_MENU body form accepts role=menu AND role=group, narrow
   )
 })
 
-test('T72 css: the jump-to-latest :has() gate spells the same two-role shape', () => {
+test('T72 css: the jump-to-latest :has() gate targets toBottomSlot and spares turnSpacer', () => {
   assert.ok(
-    css.includes('body:has(> [id$="-menu"][class$="_menu"]:is([role="menu"], [role="group"])) [data-chat-flow] + div'),
-    'the gate hides the jump button for the second pane too',
+    css.includes('body:has(> [id$="-menu"][class$="_menu"]:is([role="menu"], [role="group"])) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"])'),
+    'the gate hides the jump button for the second pane without hiding data-chat-turn-spacer',
   )
   assert.ok(
-    css.includes('body:has([data-document-portal] [data-model-menu]) [data-chat-flow] + div'),
-    'the 0.3.0 document-portal model menu also hides the jump button',
+    css.includes('body:has([data-document-portal] [data-model-menu]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"])'),
+    'the 0.3.0 document-portal model menu hides _toBottomSlot without hiding data-chat-turn-spacer',
   )
 })
 

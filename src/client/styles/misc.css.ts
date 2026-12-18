@@ -53,10 +53,10 @@ export const MISC_CSS = `  /* ---------- hero spacing on mobile ---------- */
   html:has(link[rel="manifest"]) [data-slot="shell.overlay"] [data-plugin="@deepseek-ai/dsh-experimental-inspector"] button[class$="_launcher"] {
     display: none !important;
   }
-  [data-shell-overlay]:has([data-mobile-nav="home"]) ${AUTO_RESUME_PLUGIN_SELECTOR} {
+  [data-shell-overlay]:has([data-mobile-nav="home"][data-view="home"]) ${AUTO_RESUME_PLUGIN_SELECTOR} {
     display: none !important;
   }
-  [data-shell-overlay]:has([data-mobile-nav="home"]) ${AUTO_RESUME_LEGACY_SELECTOR} {
+  [data-shell-overlay]:has([data-mobile-nav="home"][data-view="home"]) ${AUTO_RESUME_LEGACY_SELECTOR} {
     display: none !important;
   }
   ${AUTO_RESUME_PLUGIN_SELECTOR} > section {

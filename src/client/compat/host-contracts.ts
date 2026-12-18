@@ -87,9 +87,42 @@ export const WELCOME_NOTICE_LABELS = [
   'Preview Notice',
 ] as const
 
-export const CHAT_RUNNING_SELECTOR =
-  ':scope > [role="status"], :scope > [data-chat-running], :scope > * > [role="status"]'
+export const CHAT_FLOW_SLOT_SELECTOR = '[data-slot="conversation.chat.flow"]'
+export const CHAT_RUNNING_SELECTOR = [
+  ':scope > [role="status"]',
+  ':scope > [data-chat-running]:not([data-holding])',
+  `:scope > ${CHAT_FLOW_SLOT_SELECTOR} > [role="status"]`,
+  `:scope > ${CHAT_FLOW_SLOT_SELECTOR} > [data-chat-running]:not([data-holding])`,
+].join(', ')
 export const SETTINGS_AREA_SELECTOR = '[class$="_settingsArea"]'
+export const SETTINGS_MODAL_SELECTOR = '[data-shortcut-modal="settings"]'
+export const SETTINGS_MENU_ICON_SELECTOR = 'svg[data-icon^="dsw-icon-settings"], use[href^="#dsw-icon-settings"]'
+export const SETTINGS_MENU_LABELS = [
+  '设置',
+  'Settings',
+  '設定',
+  'Configuración',
+  'Paramètres',
+  'Einstellungen',
+  'Настройки',
+  'Configurações',
+] as const
+
+export function findSettingsMenuItem(menu: ParentNode): HTMLButtonElement | null {
+  const items = [...menu.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]')]
+  const byIcon = items.find(
+    (el) => typeof el.querySelector === 'function' && el.querySelector(SETTINGS_MENU_ICON_SELECTOR) !== null,
+  )
+  if (byIcon !== undefined) return byIcon
+  return items.find((el) => {
+    const text = (el.textContent ?? '').trim().toLowerCase()
+    return SETTINGS_MENU_LABELS.some((label) => {
+      const target = label.toLowerCase()
+      return text === target || text.startsWith(`${target} `) || text.startsWith(`${target}\t`) || text.startsWith(`${target}\n`)
+    })
+  }) ?? null
+}
+
 export const VIEW_TABLIST_SELECTOR = `${CONVERSATION_HEADER} :is([data-conversation-tabs], [role="tablist"])`
 export const AUTO_RESUME_PLUGIN = '@deepseek-ai/dsh-session-auto-resume'
 export const AUTO_RESUME_PLUGIN_SELECTOR = `[data-plugin="${AUTO_RESUME_PLUGIN}"]`

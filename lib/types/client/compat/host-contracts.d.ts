@@ -40,8 +40,13 @@ export declare const SUBAGENT_POPOVER_SELECTORS: readonly ["body > [class$=\"_me
 /** CSS-safe portal floor selector that never touches model menus or generic menu roles. */
 export declare const SUBAGENT_POPOVER_PORTAL_SELECTOR = "body > [data-document-portal] [data-subagent-panel][class$=\"_menu\"]:not([data-model-menu]):not([role=\"menu\"]):not([role=\"listbox\"])";
 export declare const WELCOME_NOTICE_LABELS: readonly ["内测声明", "Internal Testing Notice", "预览版说明", "Preview Notice"];
-export declare const CHAT_RUNNING_SELECTOR = ":scope > [role=\"status\"], :scope > [data-chat-running], :scope > * > [role=\"status\"]";
+export declare const CHAT_FLOW_SLOT_SELECTOR = "[data-slot=\"conversation.chat.flow\"]";
+export declare const CHAT_RUNNING_SELECTOR: string;
 export declare const SETTINGS_AREA_SELECTOR = "[class$=\"_settingsArea\"]";
+export declare const SETTINGS_MODAL_SELECTOR = "[data-shortcut-modal=\"settings\"]";
+export declare const SETTINGS_MENU_ICON_SELECTOR = "svg[data-icon^=\"dsw-icon-settings\"], use[href^=\"#dsw-icon-settings\"]";
+export declare const SETTINGS_MENU_LABELS: readonly ["设置", "Settings", "設定", "Configuración", "Paramètres", "Einstellungen", "Настройки", "Configurações"];
+export declare function findSettingsMenuItem(menu: ParentNode): HTMLButtonElement | null;
 export declare const VIEW_TABLIST_SELECTOR = "[data-slot=\"conversation.header\"] header :is([data-conversation-tabs], [role=\"tablist\"])";
 export declare const AUTO_RESUME_PLUGIN = "@deepseek-ai/dsh-session-auto-resume";
 export declare const AUTO_RESUME_PLUGIN_SELECTOR = "[data-plugin=\"@deepseek-ai/dsh-session-auto-resume\"]";

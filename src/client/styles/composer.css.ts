@@ -566,18 +566,18 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      the message column, and the button's wrapper is its only sibling
      (ChatView only ever renders the column and, conditionally, this one
      slot), so the adjacent-sibling combinator pins it precisely. */
-  body:has(${PERM} [role="menu"]) [data-chat-flow] + div,
-  body:has(${MODEL} > [class$="_menu"]) [data-chat-flow] + div,
-  body:has(> [id$="-menu"][class$="_menu"]:is([role="menu"], [role="group"])) [data-chat-flow] + div,
+  body:has(${PERM} [role="menu"]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"]),
+  body:has(${MODEL} > [class$="_menu"]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"]),
+  body:has(> [id$="-menu"][class$="_menu"]:is([role="menu"], [role="group"])) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"]),
   /* DSH 0.3.0-rc.3 document portal wrapper for the model menu. */
-  body:has([data-document-portal] [data-model-menu]) [data-chat-flow] + div,
+  body:has([data-document-portal] [data-model-menu]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"]),
   /* T70: the portaled permission menu (marked by effects/permission-sheet.ts). */
-  body:has(> div[role="menu"][data-zen-sheet="perm"]) [data-chat-flow] + div,
+  body:has(> div[role="menu"][data-zen-sheet="perm"]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"]),
   /* UX-3: the portaled hero workspace menu, same treatment. */
-  body:has(> div[role="menu"][data-zen-sheet="workspace"]) [data-chat-flow] + div,
+  body:has(> div[role="menu"][data-zen-sheet="workspace"]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"]),
   /* T-issue30: an inline menu a parked chip opened (escaped to a fixed
      sheet by 4a). */
-  body:has([data-zen-sheet-extras] [role="menu"]) [data-chat-flow] + div {
+  body:has([data-zen-sheet-extras] [role="menu"]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"]) {
     display: none !important;
   }
   /* --- 4c. UX-3: the workspace switch lock ---

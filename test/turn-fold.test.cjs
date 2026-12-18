@@ -54,7 +54,7 @@ test('TURN_FOLD_CSS invariant: BORN_FOLDED covers every PROCESS_KINDS, phone + o
 
   assert.match(TURN_FOLD_CSS, /@media \(max-width: 767px\) \{[\s\S]*\[data-mnav-fold\]:not\(\[data-mnav-fold-open\]\) \{\s*display: none !important;/)
   assert.match(TURN_FOLD_CSS, /html\[data-mnav-desktop-fold\] \[data-mnav-fold\]:not\(\[data-mnav-fold-open\]\) \{\s*display: none !important;/)
-  assert.match(TURN_FOLD_CSS, /html\[data-mnav-desktop-fold\] \[data-phase\] \[data-chat-flow\] > \[data-mobile-nav="turn-fold"\] \{/)
+  assert.match(TURN_FOLD_CSS, /html\[data-mnav-desktop-fold\] \[data-phase\] \[data-chat-flow\] > \[data-mobile-nav="turn-fold"\][,\s\S]*?\{/)
 
   assert.ok(PROCESS_KINDS.length > 0)
   for (const kind of PROCESS_KINDS) {
@@ -66,8 +66,8 @@ test('TURN_FOLD_CSS invariant: BORN_FOLDED covers every PROCESS_KINDS, phone + o
   assert.ok(TURN_FOLD_CSS.includes(`[data-chat-flow-kind="assistant-step"]:not([${OPEN}]) ${THINK}:not([${OPEN}])`))
 
   assert.equal(BLANK, 'data-mnav-blank')
-  assert.match(TURN_FOLD_CSS, /@media \(max-width: 767px\) \{[\s\S]*\[data-phase\] \[data-chat-flow\] > \[data-mnav-blank\] \{\s*display: none !important;/)
-  assert.match(TURN_FOLD_CSS, /html\[data-mnav-desktop-fold\] \[data-phase\] \[data-chat-flow\] > \[data-mnav-blank\] \{\s*display: none !important;/)
+  assert.match(TURN_FOLD_CSS, /@media \(max-width: 767px\) \{[\s\S]*\[data-phase\] \[data-chat-flow\] > \[data-mnav-blank\][,\s\S]*?\{\s*display: none !important;/)
+  assert.match(TURN_FOLD_CSS, /html\[data-mnav-desktop-fold\] \[data-phase\] \[data-chat-flow\] > \[data-mnav-blank\][,\s\S]*?\{\s*display: none !important;/)
   assert.equal(/^\[data-mnav-blank\]/m.test(TURN_FOLD_CSS), false)
 
   const emitted = TURN_FOLD_CSS.replace(/\/\*[\s\S]*?\*\//g, '')
@@ -120,19 +120,39 @@ test('synchronous MutationObserver markWholeRows, root ACTIVE_ATTR lifecycle, an
   assert.match(mark[0], /else row\.removeAttribute\(FOLD\)/)
   assert.match(mark[0], /record\.addedNodes/)
   assert.match(mark[0], /querySelectorAll\(STEP_SELECTOR\)/)
-  assert.match(mark[0], /parent === null \|\| !parent\.matches\(FLOW\)/)
+  assert.match(mark[0], /if \(!isFlowRowParent\(parent\)\) continue/)
 
   assert.match(effectSrc, /for \(const stale of flow\.querySelectorAll\(`\[\$\{FOLD\}\], \[\$\{OPEN\}\]`\)\)/)
   assert.match(effectSrc, /for \(const item of document\.querySelectorAll\(`\[\$\{FOLD\}\], \[\$\{OPEN\}\]`\)\)/)
 })
 
-test('running detection covers legacy status, 0.3.0 data-chat-running, and nested role=status', async () => {
+test('running detection covers legacy status, 0.3.0 chat.flow slot, data-chat-running without data-holding', async () => {
   const { CHAT_RUNNING_SELECTOR } = await import('../src/client/compat/host-contracts.ts')
   assert.ok(CHAT_RUNNING_SELECTOR.includes(':scope > [role="status"]'))
-  assert.ok(CHAT_RUNNING_SELECTOR.includes(':scope > [data-chat-running]'))
-  assert.ok(CHAT_RUNNING_SELECTOR.includes(':scope > * > [role="status"]'))
+  assert.ok(CHAT_RUNNING_SELECTOR.includes(':scope > [data-chat-running]:not([data-holding])'))
+  assert.ok(CHAT_RUNNING_SELECTOR.includes(':scope > [data-slot="conversation.chat.flow"] > [data-chat-running]:not([data-holding])'))
   assert.match(effectSrc, /flow\.querySelector\(CHAT_RUNNING_SELECTOR\)/)
   assert.doesNotMatch(effectSrc, /flow\.querySelector\(':scope > \[role="status"\]'\)/)
+
+  const { flowRowsContainer, isFlowRowParent } = await loadEffect()
+  const slot = {
+    getAttribute: (name) => (name === 'data-slot' ? 'conversation.chat.flow' : null),
+    matches: (sel) => sel === '[data-slot="conversation.chat.flow"]',
+    parentElement: null,
+  }
+  const flow = {
+    children: [slot],
+    matches: (sel) => sel === '[data-phase] [data-chat-flow]',
+  }
+  slot.parentElement = flow
+  assert.equal(flowRowsContainer(flow), slot)
+  assert.equal(isFlowRowParent(slot), true)
+  assert.equal(isFlowRowParent(flow), true)
+  assert.equal(isFlowRowParent({ matches: () => false, parentElement: null }), false)
+
+  const { TURN_FOLD_CSS } = await loadCss()
+  assert.ok(TURN_FOLD_CSS.includes('[data-phase] [data-chat-flow] [data-slot="conversation.chat.flow"] > [data-chat-flow-kind="tool-call"]'))
+  assert.ok(TURN_FOLD_CSS.includes('[data-phase] [data-chat-flow] [data-slot="conversation.chat.flow"] > [data-mobile-nav="turn-fold"]'))
 })
 
 test('blank-step detection, foldsWholeRow, hasContentOutside, and foldSuppressionTransition', async () => {

@@ -11,7 +11,12 @@ import {
 import type { StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
 import { agentPresetOf, mainSessionIdOf } from './compat/types.ts'
 import type { ConnectionStateLike, MobileSessionRow, SessionId, UseConnectionState, UsePendingInteractions, WorkspaceId } from './compat/types.ts'
-import { SETTINGS_AREA_SELECTOR, reportContractDegraded } from './compat/host-contracts.ts'
+import {
+  SETTINGS_AREA_SELECTOR,
+  SETTINGS_MODAL_SELECTOR,
+  findSettingsMenuItem,
+  reportContractDegraded,
+} from './compat/host-contracts.ts'
 import { NS } from './locales.ts'
 import { GO_HOME_EVENT, readSavedWorkspaceTitle, writeSavedWorkspaceTitle } from './nav-store.ts'
 import { hasLayer, popLayer, pushLayer } from './history-nav.ts'
@@ -713,29 +718,30 @@ export function MobileHome({
   // menu fallback; both paths keep the label-free, structure-free
   // "dispatch a click on the official control" approach.
   const openSettings = (): void => {
+    const verifyModalOpened = (detail: string): void => {
+      if (document.querySelector(SETTINGS_MODAL_SELECTOR) !== null) return
+      if (typeof MutationObserver !== 'function' || document.body === null) return
+      let settled = false
+      const done = (ok: boolean): void => {
+        if (settled) return
+        settled = true
+        observer.disconnect()
+        if (!ok) reportContractDegraded('HOME-SETTINGS', detail)
+      }
+      const observer = new MutationObserver(() => {
+        if (document.querySelector(SETTINGS_MODAL_SELECTOR) !== null) done(true)
+      })
+      observer.observe(document.body, { childList: true, subtree: true })
+      setTimeout(() => done(document.querySelector(SETTINGS_MODAL_SELECTOR) !== null), 1000)
+    }
+
     const area = document.querySelector<HTMLElement>(SETTINGS_AREA_SELECTOR)
     const direct = area?.querySelector<HTMLButtonElement>('button[aria-haspopup="dialog"]')
     if (direct) {
       direct.click()
+      verifyModalOpened('settings-modal-did-not-open')
       return
     }
-    // DSH 0.2.1-rc.2: the sidebar footer's settings area now holds only the
-    // ACCOUNT launcher (aria-haspopup="menu", data-signed-out), and 设置 /
-    // Settings is an item inside its menu — the dialog trigger this used to
-    // forward to no longer exists there, so the bare
-    // querySelector()?.click() silently no-oped (real-phone report
-    // 2026-10-21: "手机端右上角设置点了没反应"). Open the menu, then click the
-    // settings item.
-    //
-    // Two constraints from review: (1) menus are body portals and a sibling
-    // menu (session actions, model picker) may already be mounted, so the
-    // item must come from the menu THIS click opened — snapshot the existing
-    // ones and pick the newly mounted menu; (2) the item is located without
-    // depending on its label, because the account menu's copy is localized:
-    // 设置 / Settings is the FIRST menuitem in both the signed-in and the
-    // signed-out variant (AccountMenu items: settings, contact, signin/out),
-    // so the first item is the locale-independent anchor, with the label as
-    // a refinement if that order ever changes.
     const launcher = area?.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"], button')
     if (!launcher) {
       reportContractDegraded('HOME-SETTINGS', 'missing-settings-launcher')
@@ -743,31 +749,41 @@ export function MobileHome({
     }
     const before = new Set<Element>(document.querySelectorAll('[role="menu"]'))
     launcher.click()
-    const pick = (): boolean => {
+    const pick = (): 'clicked' | 'missing' | 'pending' => {
       const menu = [...document.querySelectorAll<HTMLElement>('[role="menu"]')].find((el) => !before.has(el))
-      if (!menu) return false
-      const items = [...menu.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]')]
-      const item = items.find((el) => /设置|Settings/i.test(el.textContent || '')) ?? items[0]
-      if (!item) return false
-      item.click()
-      return true
+      if (!menu) return 'pending'
+      const item = findSettingsMenuItem(menu)
+      if (item !== null) {
+        item.click()
+        verifyModalOpened('settings-modal-did-not-open')
+        return 'clicked'
+      }
+      if (menu.querySelector('button[role="menuitem"]') !== null) {
+        if (launcher.getAttribute('aria-expanded') === 'true') launcher.click()
+        return 'missing'
+      }
+      return 'pending'
     }
-    // React commits the menu in the click's own task; observe for the mount
-    // (a deferred sibling launcher cannot leave a stale poll behind) and give
-    // up instead of leaking the observer if it never appears.
-    if (pick()) return
+    const immediate = pick()
+    if (immediate === 'clicked') return
+    if (immediate === 'missing') {
+      reportContractDegraded('HOME-SETTINGS', 'missing-settings-menu-item')
+      return
+    }
     let settled = false
-    const finish = (ok: boolean): void => {
+    const finish = (outcome: 'clicked' | 'missing' | 'timeout'): void => {
       if (settled) return
       settled = true
       observer.disconnect()
-      if (!ok) reportContractDegraded('HOME-SETTINGS', 'missing-settings-menu-item')
+      if (outcome === 'missing') reportContractDegraded('HOME-SETTINGS', 'missing-settings-menu-item')
+      else if (outcome === 'timeout') reportContractDegraded('HOME-SETTINGS', 'missing-settings-menu')
     }
     const observer = new MutationObserver(() => {
-      if (pick()) finish(true)
+      const state = pick()
+      if (state !== 'pending') finish(state)
     })
     observer.observe(document.body, { childList: true, subtree: true })
-    setTimeout(() => finish(false), 1000)
+    setTimeout(() => finish('timeout'), 1000)
   }
 
   const connectionBanner = resolveMobileConnectionBanner({

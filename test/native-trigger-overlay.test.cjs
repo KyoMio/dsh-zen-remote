@@ -785,9 +785,29 @@ test('0.3.0 Session Panel bridge opens the panel, waits via MutationObserver, ex
     quietBridge.openSessionPanelSection('subagents')
     assert.equal(quiet.runTimer(800), true, 'timeout fires when the panel never mounts')
     assert.equal(quiet.observers[0].disconnected, true, 'timed-out wait observer disconnects')
+    assert.equal(quietBridge.lastSectionId, null, 'timed-out wait resets lastSectionId')
+    assert.match(quiet.doc.documentElement.getAttribute('data-zen-contract-degraded') ?? '', /SP-TOGGLE/)
   } finally {
     quietBridge.dispose()
     quiet.cleanup()
+  }
+
+  const race = bootSessionPanelBridge()
+  const raceBridge = createSessionPanelBridge(race.doc)
+  try {
+    raceBridge.openSessionPanelSection('subagents')
+    const firstObserver = race.observers[0]
+    const sections = race.mountPanel({ collapsed: [], ids: ['background-jobs'] })
+    raceBridge.openSessionPanelSection('background-jobs')
+    assert.equal(firstObserver.disconnected, true, 'switching pills cancels the previous wait observer')
+    assert.equal(sections['background-jobs'].sec.getAttribute('data-zen-section-focus'), '1')
+    const lateSub = makeEl('section', { 'data-session-panel-section': 'subagents' }, sections.aside)
+    race.notify()
+    assert.equal(lateSub.hasAttribute('data-zen-section-focus'), false, 'late subagent section must not steal focus')
+    assert.equal(sections['background-jobs'].sec.getAttribute('data-zen-section-focus'), '1')
+  } finally {
+    raceBridge.dispose()
+    race.cleanup()
   }
 })
 

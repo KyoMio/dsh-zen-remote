@@ -78,7 +78,34 @@ test('P1 host-contract consumers are wired to the shared declarations', () => {
   assert.ok(onboarding.includes('[data-plugin-panel]'))
   const home = read('src', 'client', 'MobileHome.tsx')
   assert.ok(home.includes('reportContractDegraded'))
-  assert.equal((home.match(/reportContractDegraded\('HOME-SETTINGS'/g) ?? []).length, 2)
+  assert.ok(home.includes('findSettingsMenuItem'))
+  assert.ok(home.includes('SETTINGS_MODAL_SELECTOR'))
+  assert.ok(!home.includes('?? items[0]'), 'openSettings must never blindly click items[0]')
+  assert.ok((home.match(/reportContractDegraded\('HOME-SETTINGS'/g) ?? []).length >= 3)
   const turnFold = read('src', 'client', 'effects', 'turn-fold.ts')
   assert.ok(turnFold.includes('CHAT_RUNNING_SELECTOR'))
+  const misc = read('src', 'client', 'styles', 'misc.css.ts')
+  assert.ok(misc.includes('[data-mobile-nav="home"][data-view="home"]'))
+})
+
+test('findSettingsMenuItem matches icon or locale label and rejects unrelated items', async () => {
+  const { findSettingsMenuItem } = await import('../src/client/compat/host-contracts.ts')
+  const makeItem = (text, hasIcon = false) => ({
+    textContent: text,
+    querySelector: (sel) => (hasIcon && sel.includes('dsw-icon-settings') ? {} : null),
+  })
+  const iconMenu = {
+    querySelectorAll: () => [makeItem('Feedback'), makeItem('Custom Label', true)],
+  }
+  assert.equal(findSettingsMenuItem(iconMenu)?.textContent, 'Custom Label')
+
+  const localizedMenu = {
+    querySelectorAll: () => [makeItem('Feedback'), makeItem('Einstellungen ⌘,')],
+  }
+  assert.equal(findSettingsMenuItem(localizedMenu)?.textContent, 'Einstellungen ⌘,')
+
+  const missingMenu = {
+    querySelectorAll: () => [makeItem('Feedback'), makeItem('Sign in')],
+  }
+  assert.equal(findSettingsMenuItem(missingMenu), null)
 })

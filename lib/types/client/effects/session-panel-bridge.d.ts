@@ -11,6 +11,7 @@ export type { SessionPanelSectionId };
 export declare class SessionPanelBridge {
     private readonly doc;
     private lastSection;
+    private requestSeq;
     private waitObserver;
     private waitTimer;
     private focusTimer;
@@ -26,7 +27,6 @@ export declare class SessionPanelBridge {
     openSessionPanelSection(sectionId: SessionPanelSectionId): boolean;
     dispose(): void;
     private waitForSection;
-    private findReadySection;
     private focusSection;
     private clearFocus;
     private cancelWait;

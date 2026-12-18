@@ -49,5 +49,7 @@ export declare function foldsWholeRow(row: ContentNode, thinks: readonly unknown
  */
 export declare function isBlankStep(row: ContentNode): boolean;
 export declare const BLANK = "data-mnav-blank";
+export declare function flowRowsContainer(flow: Element): Element;
+export declare function isFlowRowParent(parent: Element | null): boolean;
 export declare function installTurnFold(ctx: ClientContext): void;
 //# sourceMappingURL=turn-fold.d.ts.map

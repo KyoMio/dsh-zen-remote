@@ -3,6 +3,7 @@ import {
   SESSION_PANEL_SECTION_COLLAPSE,
   SESSION_PANEL_SECTION_FOCUS_ATTR,
   SESSION_PANEL_TOGGLE,
+  reportContractDegraded,
   sessionPanelSectionSelector,
   type SessionPanelSectionId,
 } from '../compat/host-contracts.ts'
@@ -22,6 +23,7 @@ type TimerHandle = ReturnType<typeof setTimeout>
 export class SessionPanelBridge {
   private readonly doc: Document
   private lastSection: SessionPanelSectionId | null = null
+  private requestSeq = 0
   private waitObserver: MutationObserver | null = null
   private waitTimer: TimerHandle | null = null
   private focusTimer: TimerHandle | null = null
@@ -44,11 +46,19 @@ export class SessionPanelBridge {
   openSessionPanelSection(sectionId: SessionPanelSectionId): boolean {
     const toggle = this.doc.querySelector<HTMLButtonElement>(SESSION_PANEL_TOGGLE)
     if (toggle === null) {
+      this.requestSeq += 1
+      this.cancelWait()
       this.lastSection = null
       return false
     }
     this.clearFocus()
-    if (toggle.getAttribute('aria-disabled') === 'true') return true
+    if (toggle.getAttribute('aria-disabled') === 'true' || toggle.disabled === true) {
+      this.requestSeq += 1
+      this.cancelWait()
+      return true
+    }
+    const req = ++this.requestSeq
+    this.cancelWait()
     const panelOpen = toggle.getAttribute('aria-expanded') === 'true'
       && this.doc.querySelector(SESSION_PANEL_ASIDE) !== null
     if (panelOpen) {
@@ -58,55 +68,96 @@ export class SessionPanelBridge {
         return true
       }
       this.lastSection = sectionId
-      this.focusSection(sectionId)
+      this.waitForSection(sectionId, req, toggle, true)
       return true
     }
     this.lastSection = sectionId
     toggle.click()
-    this.waitForSection(sectionId)
+    const sawOpen = toggle.getAttribute('aria-expanded') === 'true'
+      || this.doc.querySelector(SESSION_PANEL_ASIDE) !== null
+    this.waitForSection(sectionId, req, toggle, sawOpen)
     return true
   }
 
   dispose(): void {
+    this.requestSeq += 1
     this.cancelWait()
     this.lastSection = null
     this.clearFocus()
   }
 
-  private waitForSection(sectionId: SessionPanelSectionId): void {
+  private waitForSection(
+    sectionId: SessionPanelSectionId,
+    req: number,
+    toggle: HTMLButtonElement,
+    initiallyOpen: boolean,
+  ): void {
     this.cancelWait()
-    if (this.findReadySection(sectionId) !== null) {
-      this.focusSection(sectionId)
-      return
-    }
-    const ObserverCtor = typeof MutationObserver === 'function' ? MutationObserver : undefined
-    if (ObserverCtor === undefined) return
-    const observer = new ObserverCtor(() => {
-      if (this.findReadySection(sectionId) !== null) {
+    let sawExpanded = initiallyOpen
+
+    const check = (): 'done' | 'pending' => {
+      if (req !== this.requestSeq) return 'done'
+      if (toggle.isConnected === false) {
         this.cancelWait()
-        this.focusSection(sectionId)
+        this.lastSection = null
+        return 'done'
       }
-    })
-    this.waitObserver = observer
-    const target = this.doc.body ?? this.doc.documentElement
-    if (target !== null && target !== undefined) observer.observe(target, { childList: true, subtree: true })
+      const expanded = toggle.getAttribute('aria-expanded') === 'true'
+      const aside = this.doc.querySelector(SESSION_PANEL_ASIDE)
+      if (expanded || aside !== null) sawExpanded = true
+      if (sawExpanded && !expanded && aside === null) {
+        this.cancelWait()
+        this.lastSection = null
+        return 'done'
+      }
+      if (aside !== null) {
+        const section = this.doc.querySelector(sessionPanelSectionSelector(sectionId))
+        if (section !== null) {
+          this.cancelWait()
+          this.focusSection(section, sectionId)
+          return 'done'
+        }
+      }
+      return 'pending'
+    }
+
+    if (check() === 'done') return
+
+    const ObserverCtor = typeof MutationObserver === 'function' ? MutationObserver : undefined
+    if (ObserverCtor !== undefined) {
+      const observer = new ObserverCtor(() => {
+        check()
+      })
+      this.waitObserver = observer
+      const target = this.doc.body ?? this.doc.documentElement
+      if (target !== null && target !== undefined) {
+        observer.observe(target, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-expanded'] })
+      }
+    }
+
     this.waitTimer = setTimeout(() => {
       this.waitTimer = null
+      if (check() === 'done') return
       this.cancelWait()
+      this.lastSection = null
+      if (toggle.getAttribute('aria-disabled') === 'true' || toggle.disabled === true) return
+      const aside = this.doc.querySelector(SESSION_PANEL_ASIDE)
+      reportContractDegraded(
+        'SP-TOGGLE',
+        aside === null ? 'missing-session-panel-aside' : `missing-session-panel-section:${sectionId}`,
+      )
     }, SESSION_PANEL_WAIT_MS)
   }
 
-  private findReadySection(sectionId: SessionPanelSectionId): Element | null {
-    if (this.doc.querySelector(SESSION_PANEL_ASIDE) === null) return null
-    return this.doc.querySelector(sessionPanelSectionSelector(sectionId))
-  }
-
-  private focusSection(sectionId: SessionPanelSectionId): void {
+  private focusSection(section: Element, sectionId: SessionPanelSectionId): void {
     this.clearFocus()
-    const section = this.doc.querySelector(sessionPanelSectionSelector(sectionId))
-    if (section === null) return
     if (section.hasAttribute('data-section-collapsed')) {
-      section.querySelector<HTMLElement>(SESSION_PANEL_SECTION_COLLAPSE)?.click()
+      const collapseButton = section.querySelector<HTMLElement>(SESSION_PANEL_SECTION_COLLAPSE)
+      if (collapseButton !== null) {
+        collapseButton.click()
+      } else {
+        reportContractDegraded('SP-TOGGLE', `missing-session-panel-collapse:${sectionId}`)
+      }
     }
     const target = section as Partial<HTMLElement>
     if (typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'nearest' })

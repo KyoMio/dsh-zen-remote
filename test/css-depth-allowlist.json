@@ -50,8 +50,8 @@
         "[data-slot=\"conversation.input.dock\"] > [data-slot-item] > [data-queue-dock]",
         "[data-slot=\"conversation.input.dock\"] > [data-slot-item] > [data-testid=\"todo-panel\"]",
         "[data-slot=\"conversation.input.dock\"] > [data-slot-item] > [data-zen-remote=\"remote-banner\"]",
-        "body:has([data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > [class$=\"_tools\"] > [class$=\"_modes\"] [role=\"menu\"]) [data-chat-flow] + div",
-        "body:has([data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > :is([class$=\"_trailing\"], [class*=\"_trailing \"]) > [class$=\"_standardControls\"] > [data-slot=\"conversation.input.model\"] > *:not([data-mobile-nav]) > [class$=\"_menu\"]) [data-chat-flow] + div"
+        "body:has([data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > [class$=\"_tools\"] > [class$=\"_modes\"] [role=\"menu\"]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$=\"_toBottomSlot\"])",
+        "body:has([data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > :is([class$=\"_trailing\"], [class*=\"_trailing \"]) > [class$=\"_standardControls\"] > [data-slot=\"conversation.input.model\"] > *:not([data-mobile-nav]) > [class$=\"_menu\"]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$=\"_toBottomSlot\"])"
       ]
     },
     "client/styles/compat.css.js#COMPAT_CSS": {
