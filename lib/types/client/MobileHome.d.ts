@@ -23,6 +23,12 @@ export type MobileHomeProps = PropsRuntime<'shell.overlay'> & PropsStore<ReturnT
     reconnectHost?: () => void;
 };
 /**
+ * Peer cold start can deliver the local workspace baseline before the remote
+ * workspace upsert arrives. A pinned remote id missing from a loaded catalog
+ * waits this long before it is treated as deleted and reset to 'all'.
+ */
+export declare const REMOTE_WORKSPACE_ARRIVAL_GRACE_MS = 3000;
+/**
  * The site's own favicon, read at runtime from `document.head` (real-device
  * round 2 feedback: a home-screen logo, without shipping any trademarked
  * asset in this repo). A one-time lazy read is enough — the gateway/host

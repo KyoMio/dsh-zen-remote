@@ -308,8 +308,8 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     overflow: visible;
   }
   [data-mobile-nav="ws-remote-host"] {
-    display: inline-flex;
-    align-items: center;
+    display: inline-block;
+    vertical-align: middle;
     max-width: 112px;
     padding: 1px 6px;
     border-radius: 999px;

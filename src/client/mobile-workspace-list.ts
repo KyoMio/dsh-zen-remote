@@ -135,14 +135,16 @@ export function resolveMobileTopBarWorkspace(params: {
 }
 
 /**
- * The subscription gate: a local-only host with no pinned remote workspace
- * never touches the remote-status store, so it never opens a
- * `/_dsh/zen-remote/client/remote-status` request from the phone shell.
+ * The subscription gate: only a catalog that actually contains a `zr~`
+ * remote workspace opens the remote-status store. A cached virtual
+ * `selected` id alone is not enough: a peer that once selected a remote
+ * workspace and reopened as a pure host must not fire a remote-status
+ * request while the catalog is still loading. The cold-start top bar still
+ * renders its cached title through `resolveMobileTopBarWorkspace` and starts
+ * subscribing as soon as the remote row arrives in `items`.
  */
 export function shouldSubscribeRemoteWorkspaceStatus(
   items: readonly MobileWorkspaceListEntry<string>[],
-  selected: string | null,
 ): boolean {
-  if (selected !== null && selected !== 'all' && isVirtual(selected)) return true
   return items.some((item) => isVirtual(item.workspaceId))
 }

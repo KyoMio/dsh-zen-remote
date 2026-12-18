@@ -20,6 +20,7 @@ import {
 import { NS } from './locales.ts'
 import { GO_HOME_EVENT, readSavedWorkspaceTitle, writeSavedWorkspaceTitle } from './nav-store.ts'
 import { hasLayer, popLayer, pushLayer } from './history-nav.ts'
+import { isVirtual } from '../virtual-id.ts'
 
 const SESSION_LAYER = 'session'
 import type { createNavStore } from './nav-store.ts'
@@ -113,6 +114,13 @@ export type MobileHomeProps =
 
 const PHONE_QUERY = '(max-width: 767px)'
 
+/**
+ * Peer cold start can deliver the local workspace baseline before the remote
+ * workspace upsert arrives. A pinned remote id missing from a loaded catalog
+ * waits this long before it is treated as deleted and reset to 'all'.
+ */
+export const REMOTE_WORKSPACE_ARRIVAL_GRACE_MS = 3000
+
 const EMPTY_PENDING_MAP: ReadonlyMap<SessionId, unknown> = new Map()
 
 const EMPTY_PENDING_HOOK: UsePendingInteractions =
@@ -125,9 +133,9 @@ const NOOP_REMOTE_STATUS_SUBSCRIBE = (): (() => void) => () => {}
 const NOOP_REMOTE_STATUS_VIEW = (): RemoteStatusView | undefined => undefined
 
 /**
- * Subscribe to the shared remote-status store only while the phone home
- * actually needs remote workspace state: at least one `zr~` workspace in the
- * catalog or a pinned remote workspace id. A local-only host never calls
+ * Subscribe to the shared remote-status store only while the catalog
+ * actually contains a `zr~` workspace. A local-only host (including one
+ * whose cached selection still names a remote workspace) never calls
  * `getRemoteStatusStore()`, so it never opens a remote-status request.
  */
 function useRemoteWorkspaceStatusView(enabled: boolean): RemoteStatusView | undefined {
@@ -483,6 +491,7 @@ export function MobileHome({
   const [installSnoozedUntil, setInstallSnoozedUntil] = useState(() =>
     readPwaInstallSnooze(typeof localStorage !== 'undefined' ? localStorage : null),
   )
+  const [remoteGraceExpiredFor, setRemoteGraceExpiredFor] = useState<WorkspaceId | null>(null)
   const runningIdsRef = useRef<Set<string>>(new Set())
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -592,10 +601,26 @@ export function MobileHome({
   const selectedWorkspace = pinned === null || pinned === 'all'
     ? undefined
     : workspaces.items.find((item) => item.workspaceId === pinned)
-  const missingSavedWorkspace = pinned !== null && pinned !== 'all' && workspacesLoaded && selectedWorkspace === undefined
+  const pinnedIsRemote = pinned !== null && pinned !== 'all' && isVirtual(pinned)
+  const selectedWorkspaceMissing = pinned !== null && pinned !== 'all' && workspacesLoaded && selectedWorkspace === undefined
+  const missingSavedWorkspace = selectedWorkspaceMissing
+    && (!pinnedIsRemote || (pinned !== null && remoteGraceExpiredFor === pinned))
   const selected: WorkspaceId | 'all' = missingSavedWorkspace ? 'all' : (pinned ?? 'all')
-  const needsRemoteWorkspaceStatus = shouldSubscribeRemoteWorkspaceStatus(workspaces.items, selected)
+  const needsRemoteWorkspaceStatus = shouldSubscribeRemoteWorkspaceStatus(workspaces.items)
   const remoteStatusView = useRemoteWorkspaceStatusView(phone && needsRemoteWorkspaceStatus)
+
+  useEffect(() => {
+    if (!selectedWorkspaceMissing) {
+      if (remoteGraceExpiredFor !== null) setRemoteGraceExpiredFor(null)
+      return
+    }
+    if (pinned === null || pinned === 'all' || !isVirtual(pinned)) return
+    if (remoteGraceExpiredFor === pinned) return
+    const remoteId = pinned
+    const timer = setTimeout(() => setRemoteGraceExpiredFor(remoteId), REMOTE_WORKSPACE_ARRIVAL_GRACE_MS)
+    ;(timer as { unref?: () => void }).unref?.()
+    return () => clearTimeout(timer)
+  }, [selectedWorkspaceMissing, pinned, remoteGraceExpiredFor])
 
   useEffect(() => {
     if (selectedWorkspace !== undefined) {

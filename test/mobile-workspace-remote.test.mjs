@@ -222,20 +222,16 @@ test('resolveMobileTopBarWorkspace keeps all/local titles and parses cold-start 
   assert.equal(untitled.title, '全部')
 })
 
-test('shouldSubscribeRemoteWorkspaceStatus follows remote items or a pinned remote workspace', () => {
+test('shouldSubscribeRemoteWorkspaceStatus subscribes only when catalog items contain a remote workspace', () => {
   const remoteId = `zr~${SERVER_IDS.online}~ws-1`
   const localItems = [{ workspaceId: 'local-1', title: 'Local' }]
   const mixedItems = [...localItems, { workspaceId: remoteId, title: 'mac-mini · WS' }]
 
-  assert.equal(shouldSubscribeRemoteWorkspaceStatus([], 'all'), false)
-  assert.equal(shouldSubscribeRemoteWorkspaceStatus([], null), false)
-  assert.equal(shouldSubscribeRemoteWorkspaceStatus(localItems, 'all'), false)
-  assert.equal(shouldSubscribeRemoteWorkspaceStatus(localItems, 'local-1'), false)
-  assert.equal(shouldSubscribeRemoteWorkspaceStatus(localItems, remoteId), true)
-  assert.equal(shouldSubscribeRemoteWorkspaceStatus([], remoteId), true)
-  assert.equal(shouldSubscribeRemoteWorkspaceStatus(mixedItems, 'all'), true)
-  assert.equal(shouldSubscribeRemoteWorkspaceStatus(mixedItems, 'local-1'), true)
-  assert.equal(shouldSubscribeRemoteWorkspaceStatus([{ workspaceId: 'zr~bad~ws', title: 'bad' }], 'zr~bad~ws'), false)
+  assert.equal(shouldSubscribeRemoteWorkspaceStatus([]), false)
+  assert.equal(shouldSubscribeRemoteWorkspaceStatus(localItems), false)
+  assert.equal(shouldSubscribeRemoteWorkspaceStatus([{ workspaceId: remoteId, title: 'mac-mini · WS' }]), true)
+  assert.equal(shouldSubscribeRemoteWorkspaceStatus(mixedItems), true)
+  assert.equal(shouldSubscribeRemoteWorkspaceStatus([{ workspaceId: 'zr~bad~ws', title: 'bad' }]), false)
 })
 
 // ---------------------------------------------------------------------------
@@ -287,6 +283,9 @@ test('HOME_CSS keeps all remote-workspace styles inside the phone breakpoint wit
   assert.match(meta, /--zr-mws-error-dot:\s*var\(--dsw-alias-state-error-primary,\s*#dc2626\)/)
 
   const host = ruleBody(phone, '[data-mobile-nav="ws-remote-host"]', 'phone remote host pill')
+  assert.match(host, /display:\s*inline-block;/)
+  assert.match(host, /vertical-align:\s*middle;/)
+  assert.equal(/display:\s*inline-flex/.test(host), false)
   assert.match(host, /max-width:\s*112px;/)
   assert.match(host, /border-radius:\s*999px;/)
   assert.match(host, /overflow:\s*hidden;/)
@@ -466,8 +465,12 @@ function createHookRuntime() {
   const hooks = []
   const syncSlots = []
   let index = 0
+  let pendingEffects = []
   const react = {
-    useEffect() {},
+    useEffect(fn, deps) {
+      const i = index++
+      pendingEffects.push({ i, fn, deps })
+    },
     useLayoutEffect() {},
     useMemo(fn, deps) {
       const i = index++
@@ -510,11 +513,28 @@ function createHookRuntime() {
     react,
     render(component, props) {
       index = 0
-      return normalizeTree(component(props))
+      const tree = normalizeTree(component(props))
+      const effects = pendingEffects
+      pendingEffects = []
+      for (const { i, fn, deps } of effects) {
+        const prev = hooks[i]
+        if (prev !== undefined && sameDeps(prev.deps, deps)) continue
+        if (typeof prev?.cleanup === 'function') prev.cleanup()
+        const cleanup = fn()
+        hooks[i] = { deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined }
+      }
+      return tree
     },
     cleanup() {
       for (const slot of syncSlots) slot.unsubscribe?.()
       syncSlots.length = 0
+      for (const hook of hooks) {
+        if (typeof hook?.cleanup === 'function') {
+          hook.cleanup()
+          hook.cleanup = undefined
+        }
+      }
+      pendingEffects = []
     },
   }
 }
@@ -608,8 +628,9 @@ function renderHarness(input) {
   const { data, storage } = makeStorage(input.savedTitle === undefined ? {} : { [WORKSPACE_TITLE_STORAGE_KEY]: input.savedTitle })
   const fetched = []
   const fetchStub = (url, init) => {
+    if (url === '/_dsh/mobile-nav/client-config') return Promise.resolve({ ok: false })
     fetched.push({ url, init })
-    if (input.remoteStatusBody !== undefined) {
+    if (url === '/_dsh/zen-remote/client/remote-status' && input.remoteStatusBody !== undefined) {
       const body = input.remoteStatusBody
       return Promise.resolve({ ok: true, json: async () => body })
     }
@@ -618,19 +639,39 @@ function renderHarness(input) {
   const prevDocument = globalThis.document
   const prevLocalStorage = globalThis.localStorage
   const prevFetch = globalThis.fetch
+  const realSetTimeout = globalThis.setTimeout
+  const realClearTimeout = globalThis.clearTimeout
+  let timerClock = 0
+  let nextTimerId = 1
+  const fakeTimers = new Map()
+  globalThis.setTimeout = (fn, ms = 0, ...args) => {
+    if (typeof ms === 'number' && ms >= 1000) {
+      const id = nextTimerId++
+      fakeTimers.set(id, { due: timerClock + ms, fn, args })
+      return id
+    }
+    return realSetTimeout(fn, ms, ...args)
+  }
+  globalThis.clearTimeout = (id) => {
+    if (fakeTimers.delete(id)) return
+    return realClearTimeout(id)
+  }
   Object.defineProperty(globalThis, 'document', { value: documentStub, configurable: true, writable: true })
   Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true, writable: true })
   globalThis.fetch = fetchStub
 
   const runtime = createHookRuntime()
   const home = loadMobileHomeModule(runtime, makeJsxRuntime(), windowStub)
+  const storeState = { view: 'home', workspace: input.selected ?? 'all' }
   const actions = {
     filters: [],
-    filter(value) { this.filters.push(value) },
+    filter(value) {
+      this.filters.push(value)
+      storeState.workspace = value
+    },
     show() {},
   }
   const started = []
-  const storeState = { view: 'home', workspace: input.selected ?? 'all' }
   const sessionsSnapshot = { ids: [], byId: {}, phase: 'ready' }
   const workspacesSnapshot = {
     items: input.workspaces ?? [],
@@ -655,8 +696,25 @@ function renderHarness(input) {
     t: (key) => locale[key] ?? key,
   }
   const render = () => runtime.render(home.MobileHome, props)
+  const advanceTime = (ms) => {
+    const target = timerClock + ms
+    for (;;) {
+      let next = null
+      for (const [id, timer] of fakeTimers) {
+        if (timer.due <= target && (next === null || timer.due < next[1].due)) next = [id, timer]
+      }
+      if (next === null) break
+      fakeTimers.delete(next[0])
+      timerClock = next[1].due
+      next[1].fn(...next[1].args)
+    }
+    timerClock = target
+  }
   const cleanup = () => {
     runtime.cleanup()
+    fakeTimers.clear()
+    globalThis.setTimeout = realSetTimeout
+    globalThis.clearTimeout = realClearTimeout
     if (prevDocument === undefined) delete globalThis.document
     else Object.defineProperty(globalThis, 'document', { value: prevDocument, configurable: true, writable: true })
     if (prevLocalStorage === undefined) delete globalThis.localStorage
@@ -664,7 +722,7 @@ function renderHarness(input) {
     if (prevFetch === undefined) delete globalThis.fetch
     else globalThis.fetch = prevFetch
   }
-  return { render, cleanup, fetched, actions, data, started, windowStub }
+  return { render, cleanup, fetched, actions, data, started, windowStub, home, workspacesSnapshot, advanceTime }
 }
 
 const WS_ITEM = (workspaceId, title, sessionIds = []) => ({
@@ -771,7 +829,7 @@ test('MobileHome filter drawer: remote row keeps capsule/dot, selected state and
     harness.render()
     await new Promise((resolve) => setTimeout(resolve, 0))
     const tree = harness.render()
-    assert.equal(harness.fetched.length, 1, 'pinned remote workspace subscribes even before filtering')
+    assert.equal(harness.fetched.length, 1, 'catalog containing a remote workspace subscribes to status')
     const wsSwitch = findOne(tree, byMobileNav('ws-switch'))
     assert.equal(textOf(findOne(wsSwitch, byMobileNav('ws-switch-name'))), '未知工作区')
     const topMeta = findOne(wsSwitch, byMobileNav('ws-remote-meta'))
@@ -810,8 +868,7 @@ test('MobileHome cold start: cached raw remote title resolves to clean name + ho
   })
   try {
     const tree = harness.render()
-    assert.equal(harness.fetched.length, 1, 'pinned remote workspace subscribes while catalog is pending')
-    assert.equal(harness.fetched[0].url, '/_dsh/zen-remote/client/remote-status')
+    assert.equal(harness.fetched.length, 0, 'cached remote selection alone must not open a remote-status request')
     const wsSwitch = findOne(tree, byMobileNav('ws-switch'))
     const name = findOne(wsSwitch, byMobileNav('ws-switch-name'))
     assert.equal(textOf(name), '零星杂活')
@@ -823,6 +880,13 @@ test('MobileHome cold start: cached raw remote title resolves to clean name + ho
     const status = findOne(meta, byMobileNav('ws-remote-status'))
     assert.equal(status.props['aria-label'], 'Offline')
     assert.equal(textOf(status), '')
+    // Once the remote workspace arrives in the catalog the status subscription starts.
+    harness.workspacesSnapshot.items = [WS_ITEM(remoteId, 'mac-mini · 零星杂活（离线）')]
+    harness.workspacesSnapshot.phase = 'ready'
+    const arrived = harness.render()
+    assert.equal(harness.fetched.length, 1, 'remote workspace arrival opens the status subscription')
+    assert.equal(harness.fetched[0].url, '/_dsh/zen-remote/client/remote-status')
+    assert.equal(textOf(findOne(arrived, byMobileNav('ws-switch-name'))), '零星杂活')
     // All/local switcher keeps the original plain span + chevron shape.
     const allHarness = renderHarness({
       selected: 'all',
@@ -839,5 +903,83 @@ test('MobileHome cold start: cached raw remote title resolves to clean name + ho
     }
   } finally {
     harness.cleanup()
+  }
+})
+
+test('MobileHome remote arrival grace: waits across the local baseline gap, keeps selection on arrival, resets on expiry', () => {
+  const remoteId = `zr~${SERVER_IDS.offline}~ws-grace`
+  const local = WS_ITEM('local-1', '本地项目')
+  const remote = WS_ITEM(remoteId, 'mac-mini · 零星杂活（离线）')
+
+  const arriving = renderHarness({
+    selected: remoteId,
+    workspaces: [local],
+    workspacesPhase: 'ready',
+    savedTitle: 'mac-mini · 零星杂活（离线）',
+  })
+  try {
+    assert.equal(arriving.home.REMOTE_WORKSPACE_ARRIVAL_GRACE_MS, 3000)
+    let tree = arriving.render()
+    assert.equal(arriving.actions.filters.includes('all'), false, 'remote selection survives the baseline gap')
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch-name'))), '零星杂活')
+    assert.equal(arriving.fetched.length, 0, 'local-only catalog does not subscribe')
+
+    // Still inside the grace window: no fallback yet.
+    arriving.advanceTime(1000)
+    tree = arriving.render()
+    assert.equal(arriving.actions.filters.includes('all'), false)
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch-name'))), '零星杂活')
+
+    // The delayed remote upsert arrives before expiry: selection stays and the timer is cleared.
+    arriving.workspacesSnapshot.items = [local, remote]
+    tree = arriving.render()
+    assert.equal(arriving.actions.filters.includes('all'), false)
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch-name'))), '零星杂活')
+    assert.equal(arriving.fetched.length, 1, 'remote arrival enables the status subscription')
+    arriving.advanceTime(5000)
+    tree = arriving.render()
+    assert.equal(arriving.actions.filters.includes('all'), false, 'arrived workspace cancels the pending reset timer')
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch-name'))), '零星杂活')
+  } finally {
+    arriving.cleanup()
+  }
+
+  const expiring = renderHarness({
+    selected: remoteId,
+    workspaces: [local],
+    workspacesPhase: 'ready',
+    savedTitle: 'mac-mini · 零星杂活（离线）',
+  })
+  try {
+    let tree = expiring.render()
+    assert.equal(expiring.actions.filters.length, 0)
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch-name'))), '零星杂活')
+    expiring.advanceTime(2999)
+    tree = expiring.render()
+    assert.equal(expiring.actions.filters.length, 0, 'still waiting one millisecond before expiry')
+    expiring.advanceTime(1)
+    tree = expiring.render()
+    assert.deepEqual(expiring.actions.filters, ['all'], 'grace expiry resets the missing remote workspace to all')
+    tree = expiring.render()
+    assert.equal(findAll(tree, byMobileNav('ws-switch-name')).length, 0)
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch'))), '全部')
+    assert.equal(expiring.fetched.length, 0)
+  } finally {
+    expiring.cleanup()
+  }
+
+  // Local pinned workspaces keep the immediate fallback (no grace timer).
+  const localMissing = renderHarness({
+    selected: 'local-gone',
+    workspaces: [local],
+    workspacesPhase: 'ready',
+    savedTitle: '缓存本地标题',
+  })
+  try {
+    const tree = localMissing.render()
+    assert.deepEqual(localMissing.actions.filters, ['all'], 'missing local workspace resets immediately')
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch'))), '全部')
+  } finally {
+    localMissing.cleanup()
   }
 })
