@@ -282,3 +282,24 @@ test('offline page localizes its action and supports both automatic and manual r
     assert.equal(reloads, 1, 'automatic retry never races an existing manual reload')
   }
 })
+
+test('MobileHome: home-settings opens Settings directly without a drawer sheet and home-install is gated on installGuideEligible', () => {
+  const mobileHomeSrc = readFileSync(new URL('../src/client/MobileHome.tsx', import.meta.url), 'utf8')
+  const chipsCssSrc = readFileSync(new URL('../src/client/styles/chips.css.ts', import.meta.url), 'utf8')
+
+  assert.doesNotMatch(mobileHomeSrc, /setSheet\(['"]menu['"]\)/, 'home-settings must not open a bottom drawer menu')
+  assert.doesNotMatch(mobileHomeSrc, /sheet\s*===\s*['"]menu['"]/, 'legacy home-menu drawer branch must be removed')
+
+  const settingsBtnMatch = mobileHomeSrc.match(/<button\b[^>]*data-mobile-nav="home-settings"[^>]*>/)
+  assert.ok(settingsBtnMatch, 'home-settings button exists in MobileHome.tsx')
+  assert.match(settingsBtnMatch[0], /onClick=\{openSettings\}/, 'home-settings calls openSettings directly')
+  assert.doesNotMatch(settingsBtnMatch[0], /aria-haspopup="menu"/, 'home-settings is a direct settings button, not a menu trigger')
+
+  assert.match(
+    mobileHomeSrc,
+    /\{installGuideEligible && \([\s\S]*?data-mobile-nav="home-install"[\s\S]*?setInstallGuideOpen\(true\)/,
+    'standalone home-install button is rendered only when installGuideEligible is true',
+  )
+  assert.match(chipsCssSrc, /\[data-mobile-nav="home-install"\],\s*\[data-mobile-nav="home-settings"\]/)
+  assert.match(chipsCssSrc, /\[data-mobile-nav="home-install"\] \+ \[data-mobile-nav="home-settings"\]/)
+})

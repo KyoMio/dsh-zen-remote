@@ -52,6 +52,7 @@ function loadSw(fetchImpl, opts) {
           store.set(keyOf(reqOrKey), res)
         },
         delete: async (reqOrKey) => store.delete(keyOf(reqOrKey)),
+        keys: async () => Array.from(store.keys(), (u) => ({ url: u })),
         addAll: async (urls) => {
           if (o.failPrecache && urls.includes(o.failPrecache)) throw new TypeError('connection lost')
           for (const u of urls) store.set(u, u === '/pwa/offline.html' ? new Response(OFFLINE_PAGE) : { ok: true })
@@ -5248,4 +5249,199 @@ test('sw: delayed unreachable broadcasts are dropped after newer C commits and b
     const cached = await (await sw.caches.open('dsh-mobile-pwa-nav-v6')).match('/__dsh_app_shell__')
     assert.strictEqual(cached.headers.get('etag'), 'W/"r5-c"')
   }
+})
+
+test('sw: content-hash cache reuses unchanged plugins and package chunks across DSH restarts with zero re-downloads and constant cache size', async () => {
+  const hashA1 = 'aaaaaaaaaaaaaaaa'
+  const hashA2 = 'caaaaaaaaaaaaaaa'
+  const hashB = 'dddddddddddddddd'
+  const hashReact = 'bbbbbbbbbbbbbbbb'
+  const manifestFor = (rev, revA, revB, revR, batchRev) => ({
+    rev,
+    release: { version: '0.3.0', commit: 'abc1234' },
+    entries: [
+      { id: 'pkg-a', rev: revA, url: `plugins/??pkg-a/client.js&rev=${revA}` },
+      { id: 'pkg-b', rev: revB, url: `plugins/??pkg-b/client.js&rev=${revB}` },
+      { id: '@deepseek-ai/dsh-client-ui-react', rev: revR, url: `plugins/??@deepseek-ai/dsh-client-ui-react/client.js&rev=${revR}` }
+    ],
+    batches: [{
+      phase: 'application',
+      url: `plugins/??pkg-a/client.js,pkg-b/client.js,@deepseek-ai/dsh-client-ui-react/client.js&rev=${batchRev}`,
+      rev: batchRev,
+      entries: ['pkg-a', 'pkg-b', '@deepseek-ai/dsh-client-ui-react']
+    }]
+  })
+  const m1 = manifestFor('g-restart-1', '11111111', '12121212', '22222222', 'aaaa1111')
+  const m2 = manifestFor('g-restart-2', '33333333', '34343434', '44444444', 'bbbb2222')
+  const m3 = manifestFor('g-restart-3', '55555555', '56565656', '66666666', 'cccc3333')
+  const bodyA1 = '/*pkg-a-v1*/'
+  const bodyA2 = '/*pkg-a-v2*/'
+  const bodyB = '/*pkg-b-v1*/'
+  const bodyReact = '/*react-owner*/'
+  const bodyChunk = '/*react-chunk*/'
+
+  let gen = 1
+  const counts = { hashes: 0, combos: 0, singles: 0, chunks: 0 }
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    const parsed = new URL(u)
+    const active = gen === 1 ? m1 : gen === 2 ? m2 : m3
+    if (parsed.pathname === '/') {
+      const inm = req && req.headers && typeof req.headers.get === 'function' ? req.headers.get('if-none-match') : null
+      const etag = `W/"gen-${gen}"`
+      if (inm === etag) return new Response(null, { status: 304, headers: { ETag: etag } })
+      return new Response(manifestHtml(active), {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: etag }
+      })
+    }
+    if (parsed.pathname === '/lan-gate/plugin-hashes') {
+      counts.hashes += 1
+      return new Response(JSON.stringify({
+        ok: true,
+        rev: active.rev,
+        hashes: {
+          'pkg-a': gen === 3 ? hashA2 : hashA1,
+          'pkg-b': hashB,
+          '@deepseek-ai/dsh-client-ui-react': hashReact
+        }
+      }), { status: 200, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' } })
+    }
+    if (parsed.pathname === '/plugins/' && parsed.search.startsWith('??pkg-a/client.js,pkg-b/client.js,@deepseek-ai/dsh-client-ui-react/client.js')) {
+      counts.combos += 1
+      const a = gen === 3 ? bodyA2 : bodyA1
+      const joined = `${a}\n;\n${bodyB}\n;\n${bodyReact}`
+      return new Response(joined, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/javascript; charset=utf-8',
+          'X-DSH-Part-Meta': JSON.stringify([
+            { id: 'pkg-a', rev: active.entries[0].rev },
+            { id: 'pkg-b', rev: active.entries[1].rev },
+            { id: '@deepseek-ai/dsh-client-ui-react', rev: active.entries[2].rev }
+          ]),
+          'X-DSH-Part-Lengths': `${Buffer.byteLength(a)},${Buffer.byteLength(bodyB)},${Buffer.byteLength(bodyReact)}`,
+          'X-DSH-Part-Hashes': `${gen === 3 ? hashA2 : hashA1},${hashB},${hashReact}`
+        }
+      })
+    }
+    if (parsed.pathname === '/plugins/' && parsed.search.startsWith('??pkg-a/client.js&rev=')) {
+      counts.singles += 1
+      const a = gen === 3 ? bodyA2 : bodyA1
+      return new Response(a, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/javascript; charset=utf-8',
+          'X-DSH-Part-Meta': JSON.stringify([{ id: 'pkg-a', rev: active.entries[0].rev }]),
+          'X-DSH-Part-Lengths': String(Buffer.byteLength(a)),
+          'X-DSH-Part-Hashes': gen === 3 ? hashA2 : hashA1
+        }
+      })
+    }
+    if (parsed.pathname === '/plugins/@deepseek-ai/dsh-client-ui-react/client.react.js') {
+      counts.chunks += 1
+      return new Response(bodyChunk, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/javascript; charset=utf-8',
+          'Cache-Control': 'public, max-age=31536000, immutable',
+          'X-DSH-Chunk-Owner-Hash': hashReact
+        }
+      })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+
+  // Visit 1 (Gen 1): cold load populates content-hashed PLUGIN_CACHE, chunk RUNTIME_CACHE, and __dsh_boot_hashes__
+  await dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }, { clientId: 'c1' }).waitUntilDone()
+  const c1Combo = dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/' + m1.batches[0].url, mode: 'cors' }, { clientId: 'c1' })
+  assert.strictEqual(await (await c1Combo).text(), `${bodyA1}\n;\n${bodyB}\n;\n${bodyReact}`)
+  await c1Combo.waitUntilDone()
+  const c1Chunk = dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/plugins/@deepseek-ai/dsh-client-ui-react/client.react.js?rev=' + m1.entries[2].rev, mode: 'cors' }, { clientId: 'c1' })
+  assert.strictEqual(await (await c1Chunk).text(), bodyChunk)
+  await c1Chunk.waitUntilDone()
+  assert.strictEqual(counts.combos, 1)
+  assert.strictEqual(counts.chunks, 1)
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  const runtimeCache = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  assert.strictEqual((await pluginCache.keys()).length, 3, 'PLUGIN_CACHE holds 3 content-hashed plugins')
+  assert.ok(await navCache.match('/__dsh_boot_hashes__'), 'NAV_CACHE persists boot hashes for same-gen & offline reuse')
+
+  // Visit 2 (same Gen 1, 304): zero network fetches for hashes, plugins, or chunks
+  counts.hashes = counts.combos = counts.singles = counts.chunks = 0
+  await dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }, { clientId: 'c2' }).waitUntilDone()
+  const c2Combo = dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/' + m1.batches[0].url, mode: 'cors' }, { clientId: 'c2' })
+  assert.strictEqual(await (await c2Combo).text(), `${bodyA1}\n;\n${bodyB}\n;\n${bodyReact}`)
+  const c2Chunk = dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/plugins/@deepseek-ai/dsh-client-ui-react/client.react.js?rev=' + m1.entries[2].rev, mode: 'cors' }, { clientId: 'c2' })
+  assert.strictEqual(await (await c2Chunk).text(), bodyChunk)
+  assert.deepStrictEqual(counts, { hashes: 0, combos: 0, singles: 0, chunks: 0 }, 'same-gen warm reload triggers zero plugin/chunk/hash network requests')
+
+  // Visit 3 (Gen 2 DSH restart: ALL revs randomized, identical content): 1 hash fetch, 0 plugin/chunk downloads, constant cache counts
+  gen = 2
+  counts.hashes = counts.combos = counts.singles = counts.chunks = 0
+  await dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }, { clientId: 'c3' }).waitUntilDone()
+  const [c3Combo, c3Chunk] = [
+    dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/' + m2.batches[0].url, mode: 'cors' }, { clientId: 'c3' }),
+    dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/plugins/@deepseek-ai/dsh-client-ui-react/client.react.js?rev=' + m2.entries[2].rev, mode: 'cors' }, { clientId: 'c3' })
+  ]
+  assert.strictEqual(await (await c3Combo).text(), `${bodyA1}\n;\n${bodyB}\n;\n${bodyReact}`)
+  assert.strictEqual(await (await c3Chunk).text(), bodyChunk)
+  await Promise.all([c3Combo.waitUntilDone(), c3Chunk.waitUntilDone()])
+  assert.deepStrictEqual(counts, { hashes: 1, combos: 0, singles: 0, chunks: 0 }, 'DSH restart reuses all plugins and chunks via 1 coalesced hash fetch')
+  assert.strictEqual((await pluginCache.keys()).length, 3, 'PLUGIN_CACHE count stays constant across DSH restart')
+  assert.strictEqual((await runtimeCache.keys()).filter((k) => k.url.includes('/__dsh_chunk_hash__/')).length, 1, 'RUNTIME_CACHE chunk count stays constant')
+
+  // Visit 4 (Gen 3: only pkg-a changed — 1/3 <= 40% partial threshold): fetches only pkg-a single part, reuses pkg-b/react/chunk, prunes old pkg-a hash
+  gen = 3
+  counts.hashes = counts.combos = counts.singles = counts.chunks = 0
+  await dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }, { clientId: 'c4' }).waitUntilDone()
+  const c4Combo = dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/' + m3.batches[0].url, mode: 'cors' }, { clientId: 'c4' })
+  assert.strictEqual(await (await c4Combo).text(), `${bodyA2}\n;\n${bodyB}\n;\n${bodyReact}`)
+  await c4Combo.waitUntilDone()
+  const c4Chunk = dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/plugins/@deepseek-ai/dsh-client-ui-react/client.react.js?rev=' + m3.entries[2].rev, mode: 'cors' }, { clientId: 'c4' })
+  assert.strictEqual(await (await c4Chunk).text(), bodyChunk)
+  assert.deepStrictEqual(counts, { hashes: 1, combos: 0, singles: 1, chunks: 0 }, 'only the single changed plugin is fetched')
+  const finalPluginKeys = (await pluginCache.keys()).map((k) => k.url)
+  assert.strictEqual(finalPluginKeys.length, 3, 'old pkg-a hash entry is pruned on update')
+  assert.ok(finalPluginKeys.some((u) => u.includes('h=' + hashA2)) && !finalPluginKeys.some((u) => u.includes('h=' + hashA1)))
+
+  // 409 from /lan-gate/plugin-hashes triggers shell recheck without auth loss
+  const m4 = manifestFor('g-restart-4', '77777777', '78787878', '88888888', 'dddd4444')
+  let conflictRevalSeen = false
+  const swConflict = loadSw(async (req) => {
+    const parsed = new URL(typeof req === 'string' ? req : req.url)
+    if (parsed.pathname === '/') {
+      if (req && req.headers && typeof req.headers.get === 'function' && req.headers.get('x-dsh-sw-revalidate') === '1') {
+        conflictRevalSeen = true
+      }
+      return new Response(manifestHtml(m4), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"gen-4c"' } })
+    }
+    if (parsed.pathname === '/lan-gate/plugin-hashes') {
+      return new Response(JSON.stringify({ ok: false, reason: 'manifest-mismatch' }), { status: 409, headers: { 'Content-Type': 'application/json' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  const cPluginCache = await swConflict.caches.open('dsh-mobile-pwa-plugins-v1')
+  await cPluginCache.put(ORIGIN + '/__dsh_plugin_hash__/pkg-a?h=' + hashA1, new Response(bodyA1, { headers: { 'Content-Type': 'text/javascript; charset=utf-8' } }))
+  await dispatchFetchEvent(swConflict, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }, { clientId: 'c4c' }).waitUntilDone()
+  const conflictCombo = await dispatchFetchEvent(swConflict, { method: 'GET', url: ORIGIN + '/' + m4.batches[0].url, mode: 'cors' }, { clientId: 'c4c' }).waitUntilDone()
+  assert.strictEqual(conflictCombo.status, 409)
+  assert.strictEqual(conflictRevalSeen, true, '409 on /lan-gate/plugin-hashes triggers a shell recheck')
+  assert.strictEqual(swConflict.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), false, '409 on /lan-gate/plugin-hashes never causes auth loss')
+
+  // Explicit 401 auth loss on /lan-gate/plugin-hashes wipes caches and resets boot hash state
+  const swAuth = loadSw(async (req) => {
+    const parsed = new URL(typeof req === 'string' ? req : req.url)
+    if (parsed.pathname === '/') return new Response(manifestHtml(m4), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"gen-4"' } })
+    if (parsed.pathname === '/lan-gate/plugin-hashes') return new Response('revoked', { status: 401, headers: { 'X-DSH-Auth-Lost': '1' } })
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  const authPluginCache = await swAuth.caches.open('dsh-mobile-pwa-plugins-v1')
+  await authPluginCache.put(ORIGIN + '/__dsh_plugin_hash__/pkg-a?h=' + hashA1, new Response(bodyA1, { headers: { 'Content-Type': 'text/javascript; charset=utf-8' } }))
+  await dispatchFetchEvent(swAuth, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }, { clientId: 'c5' }).waitUntilDone()
+  const revokedCombo = await dispatchFetchEvent(swAuth, { method: 'GET', url: ORIGIN + '/' + m4.batches[0].url, mode: 'cors' }, { clientId: 'c5' }).waitUntilDone()
+  assert.strictEqual(revokedCombo.status, 401)
+  assert.ok(swAuth.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'explicit 401 on /lan-gate/plugin-hashes broadcasts auth-lost')
+  assert.strictEqual(swAuth.cacheStores.has('dsh-mobile-pwa-plugins-v1'), false, 'explicit 401 purges PLUGIN_CACHE')
 })

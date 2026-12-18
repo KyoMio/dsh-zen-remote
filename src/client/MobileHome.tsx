@@ -352,7 +352,7 @@ export function MobileHome({
     typeof window !== 'undefined'
     && (window as DshPwaRuntime).__DSH_PWA__?.revalidationStatus?.status === 'unreachable',
   )
-  const [sheet, setSheet] = useState<'filter' | 'chips' | 'new-session' | 'menu' | null>(null)
+  const [sheet, setSheet] = useState<'filter' | 'chips' | 'new-session' | null>(null)
   const [installGuideOpen, setInstallGuideOpen] = useState(false)
   const [linkCopied, setLinkCopied] = useState(false)
   const [hideInactiveRemote, setHideInactiveRemote] = useState(true)
@@ -942,13 +942,29 @@ export function MobileHome({
           <span>{title}</span>
           <IconChevronDownOutlineRegular size={14} />
         </button>
+        {installGuideEligible && (
+          <button
+            type="button"
+            data-mobile-nav="home-install"
+            aria-label={t('pwaInstallEntry')}
+            title={t('pwaInstallEntry')}
+            onClick={() => {
+              setLinkCopied(false)
+              setInstallGuideOpen(true)
+            }}
+          >
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M10 3v9m0 0-3-3m3 3 3-3" />
+              <path d="M4 13.5v1.5A1.5 1.5 0 0 0 5.5 16.5h9a1.5 1.5 0 0 0 1.5-1.5v-1.5" />
+            </svg>
+          </button>
+        )}
         <button
           type="button"
           data-mobile-nav="home-settings"
           aria-label={t('settings')}
           title={t('settings')}
-          aria-haspopup="menu"
-          onClick={() => setSheet('menu')}
+          onClick={openSettings}
         >
           <IconSettingsOutlineRegular size={18} />
         </button>
@@ -1096,36 +1112,6 @@ export function MobileHome({
               </>
             )}
             {sheet === 'chips' && <MobileHomeChipsSheetBody t={t} />}
-            {sheet === 'menu' && (
-              <>
-                <div data-mobile-nav="home-sheet-title">{t('homeMenuTitle')}</div>
-                {installGuideEligible && (
-                  <button
-                    type="button"
-                    role="menuitem"
-                    data-mobile-nav="home-sheet-item"
-                    onClick={() => {
-                      setSheet(null)
-                      setLinkCopied(false)
-                      setInstallGuideOpen(true)
-                    }}
-                  >
-                    {t('pwaInstallEntry')}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  role="menuitem"
-                  data-mobile-nav="home-sheet-item"
-                  onClick={() => {
-                    setSheet(null)
-                    openSettings()
-                  }}
-                >
-                  {t('settings')}
-                </button>
-              </>
-            )}
           </div>
         </div>
       )}

@@ -4741,6 +4741,7 @@ test('gateway: 256-entry plugin batches and long-id delta bodies are accepted wh
   assert.ok(payload.includes('/*' + entries[255].id + '*/'))
   assert.strictEqual(JSON.parse(delta.headers['x-dsh-part-meta']).length, 256)
   assert.strictEqual(delta.headers['x-dsh-part-lengths'].split(',').length, 256)
+  assert.strictEqual(delta.headers['x-dsh-part-hashes'], undefined, '256-entry batch omits X-DSH-Part-Hashes to stay well under Node 16 KiB header cap')
 
   const entries257 = entries.concat([{ id: 'pkg-256-extra', rev: '99999999', url: 'plugins/??pkg-256-extra/client.js&rev=99999999' }])
   currentList = entries257
@@ -4753,4 +4754,111 @@ test('gateway: 256-entry plugin batches and long-id delta bodies are accepted wh
   })
   assert.strictEqual(tooMany.status, 413)
   assert.match(tooMany.body, /payload-too-large/)
+})
+
+test('gateway: /lan-gate/plugin-hashes returns stable content hashes across restarts, enforces auth/role/rev, and tags chunk responses', async () => {
+  let gen = 1
+  const bootFor = (g) => {
+    const revA = g === 1 ? '1111aaaa' : '3333cccc'
+    const revB = g === 1 ? '2222bbbb' : '4444dddd'
+    const batchRev = g === 1 ? 'aaaa0001' : 'cccc0002'
+    return {
+      rev: g === 1 ? 'g-hash-1' : 'g-hash-2',
+      entries: [
+        { id: 'pkg-a', rev: revA, url: `plugins/??pkg-a/client.js&rev=${revA}` },
+        { id: 'pkg-b', rev: revB, url: `plugins/??pkg-b/client.js&rev=${revB}` }
+      ],
+      batches: [{
+        phase: 'application',
+        url: `plugins/??pkg-a/client.js,pkg-b/client.js&rev=${batchRev}`,
+        rev: batchRev,
+        entries: ['pkg-a', 'pkg-b']
+      }]
+    }
+  }
+  sharedHandler = (req, res) => {
+    const u = String(req.url || '')
+    if (u === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><html><head><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(bootFor(gen)) + '</script></head><body><div id="root"></div></body></html>')
+      return
+    }
+    if (u.startsWith('/plugins/??pkg-a/client.js&rev=')) {
+      const rev = u.slice(u.indexOf('&rev=') + 5)
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end(`export const a = 1;\n//# sourceMappingURL=??pkg-a/client.js.map&rev=${rev}\n`)
+      return
+    }
+    if (u.startsWith('/plugins/??pkg-b/client.js&rev=')) {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end(gen === 1 ? 'export const b = 1;' : 'export const b = 2;')
+      return
+    }
+    if (u.startsWith('/plugins/pkg-a/client.chunk.js?rev=')) {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'public, max-age=31536000, immutable' })
+      res.end('export const chunk = 1;')
+      return
+    }
+    res.writeHead(404, { 'content-type': 'text/plain' })
+    res.end('missing')
+  }
+
+  const unauth = await request(SHARED_PORT, { path: '/lan-gate/plugin-hashes', headers: REMOTE_HEADERS })
+  assert.strictEqual(unauth.status, 401, 'unpaired remote client is rejected')
+
+  const paired = await pairDevice(SHARED_PORT, 'hash-phone')
+  const genDesk = await request(SHARED_PORT, { method: 'POST', path: '/lan-gate/pair', body: { role: 'desktop-client' } })
+  const claimDesk = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/lan-gate/pair/claim-desktop',
+    headers: REMOTE_HEADERS,
+    body: { code: JSON.parse(genDesk.body).code, name: 'hash-desktop' }
+  })
+  const desktopToken = JSON.parse(claimDesk.body).token
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie }
+  const desktopHeaders = { ...REMOTE_HEADERS, authorization: 'Bearer ' + desktopToken }
+
+  await request(SHARED_PORT, { path: '/', headers: { ...headers, accept: 'text/html' } })
+
+  const forbidden = await request(SHARED_PORT, { path: '/lan-gate/plugin-hashes?rev=g-hash-1', headers: desktopHeaders })
+  assert.strictEqual(forbidden.status, 403, 'desktop-client role cannot fetch plugin hashes')
+
+  const conflict = await request(SHARED_PORT, { path: '/lan-gate/plugin-hashes?rev=stale-rev', headers })
+  assert.strictEqual(conflict.status, 409, 'mismatched boot rev returns 409')
+
+  const h1Res = await request(SHARED_PORT, { path: '/lan-gate/plugin-hashes?rev=g-hash-1', headers })
+  assert.strictEqual(h1Res.status, 200)
+  assert.match(String(h1Res.headers['cache-control'] || ''), /no-store/)
+  const h1 = JSON.parse(h1Res.headers['content-encoding'] === 'gzip' ? zlib.gunzipSync(h1Res.raw).toString('utf8') : h1Res.body)
+  assert.strictEqual(h1.ok, true)
+  assert.strictEqual(h1.rev, 'g-hash-1')
+  assert.match(h1.hashes['pkg-a'], /^[0-9a-f]{16}$/)
+  assert.match(h1.hashes['pkg-b'], /^[0-9a-f]{16}$/)
+
+  const parts = await request(SHARED_PORT, {
+    path: '/plugins/??pkg-a/client.js,pkg-b/client.js&rev=aaaa0001',
+    headers: { ...headers, 'x-dsh-want-parts': '1' }
+  })
+  assert.strictEqual(parts.status, 200)
+  assert.strictEqual(parts.headers['x-dsh-part-hashes'], `${h1.hashes['pkg-a']},${h1.hashes['pkg-b']}`)
+
+  const chunk = await request(SHARED_PORT, {
+    path: '/plugins/pkg-a/client.chunk.js?rev=1111aaaa',
+    headers
+  })
+  assert.strictEqual(chunk.status, 200)
+  assert.strictEqual(chunk.headers['x-dsh-chunk-owner-hash'], h1.hashes['pkg-a'])
+
+  // Simulate DSH restart: all revs change; pkg-a body is identical aside from trailing sourceMappingURL rev, pkg-b changes
+  gen = 2
+  await request(SHARED_PORT, { path: '/', headers: { ...headers, accept: 'text/html' } })
+  const h2Res = await request(SHARED_PORT, { path: '/lan-gate/plugin-hashes?rev=g-hash-2', headers })
+  assert.strictEqual(h2Res.status, 200)
+  const h2 = JSON.parse(h2Res.headers['content-encoding'] === 'gzip' ? zlib.gunzipSync(h2Res.raw).toString('utf8') : h2Res.body)
+  assert.strictEqual(h2.hashes['pkg-a'], h1.hashes['pkg-a'], 'unchanged plugin keeps identical content hash across restart even with new sourceMappingURL rev')
+  assert.notStrictEqual(h2.hashes['pkg-b'], h1.hashes['pkg-b'], 'changed plugin gets a new content hash')
+
+  await request(SHARED_PORT, { method: 'POST', path: '/lan-gate/action', body: { action: 'revoke', id: paired.id } })
+  const revoked = await request(SHARED_PORT, { path: '/lan-gate/plugin-hashes?rev=g-hash-2', headers })
+  assert.strictEqual(revoked.status, 401, 'revoked device is rejected')
 })

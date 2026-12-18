@@ -8,6 +8,7 @@ const PLUGIN_CACHE = 'dsh-mobile-pwa-plugins-v1'
 const NAV_CACHE = 'dsh-mobile-pwa-nav-v6'
 const META_KEY = '/__dsh_pwa_meta.json'
 const APP_SHELL_KEY = '/__dsh_app_shell__'
+const BOOT_HASHES_KEY = '/__dsh_boot_hashes__'
 const OFFLINE_PATH = '/pwa/offline.html'
 const OFFLINE_TEMPLATE = ''
 const LAUNCH_RACE_MS = 800
@@ -146,6 +147,7 @@ function isCacheEntryEligible(url, res) {
   if (/\.gif$/i.test(pathname)) return media === 'image/gif'
   if (/\.avif$/i.test(pathname)) return media === 'image/avif'
   if (/\.(?:woff2?|ttf|otf|eot)$/i.test(pathname)) return media.indexOf('font/') === 0 || media === 'application/octet-stream'
+  if (pathname.indexOf('/__dsh_plugin_hash__/') === 0 || pathname.indexOf('/__dsh_chunk_hash__/') === 0) return isJsMimeType(media)
   if (pathname.indexOf('/plugins/') === 0) return isJsMimeType(media)
   return isJsMimeType(media) || isCssMimeType(media) ||
     media === 'application/json' || media === 'text/plain' || media === 'application/octet-stream' ||
@@ -395,7 +397,7 @@ function extractBootManifest(html) {
     for (const row of graph.entries) {
       if (!row || typeof row.id !== 'string' || typeof row.rev !== 'string') continue
       if (!isSafePluginId(row.id) || !isHexRev(row.rev)) continue
-      entries.set(row.id, { id: row.id, rev: row.rev, url: typeof row.url === 'string' ? row.url : '' })
+      entries.set(row.id, { id: row.id, rev: row.rev, url: typeof row.url === 'string' ? row.url : '', hash: '' })
     }
     if (entries.size === 0) return null
     const batches = new Map()
@@ -421,20 +423,118 @@ function extractBootManifest(html) {
       if (entry.url && normalizeManifestRoute(entry.url) !== key) return
       singles.set(key, [entry.id])
     })
-    return { rev: typeof graph.rev === 'string' ? graph.rev : '', entries, batches, singles, signature: bootSignatureOf(graph) }
+    const releaseKey = graph.release && typeof graph.release === 'object'
+      ? (String(graph.release.version || '') + (graph.release.commit ? '@' + String(graph.release.commit) : ''))
+      : ''
+    return {
+      rev: typeof graph.rev === 'string' ? graph.rev : '',
+      releaseKey,
+      hashesLoaded: false,
+      entries,
+      batches,
+      singles,
+      signature: bootSignatureOf(graph)
+    }
   } catch (e) { return null }
 }
 let activeBoot = null
 let activeBootInvalidated = false
 let activeBootInvalidatedEpoch = -1
 let bootInvalidationSeq = 0
+const recentBoots = []
+const knownBootHashes = new Map()
+const knownOwnerRevHashes = new Map()
+function recordKnownOwnerHash(id, rev, hash) {
+  if (!isSafePluginId(id) || !isHexRev(rev) || !isContentHash(hash)) return
+  const key = id + '\u0000' + rev
+  if (knownOwnerRevHashes.has(key)) knownOwnerRevHashes.delete(key)
+  knownOwnerRevHashes.set(key, hash.toLowerCase())
+  while (knownOwnerRevHashes.size > 256) {
+    const first = knownOwnerRevHashes.keys().next()
+    if (first.done) break
+    knownOwnerRevHashes.delete(first.value)
+  }
+}
+function recordKnownBootHashes(bootRev, hashes) {
+  if (!bootRev || !hashes || typeof hashes !== 'object') return
+  if (knownBootHashes.has(bootRev)) knownBootHashes.delete(bootRev)
+  knownBootHashes.set(bootRev, hashes)
+  while (knownBootHashes.size > 4) {
+    const first = knownBootHashes.keys().next()
+    if (first.done) break
+    knownBootHashes.delete(first.value)
+  }
+}
+function applyHashesToBoot(boot, hashes) {
+  if (!boot || !boot.entries || !hashes || typeof hashes !== 'object') return false
+  let missing = 0
+  boot.entries.forEach((row, id) => {
+    const h = hashes[id]
+    if (isContentHash(h)) {
+      row.hash = h.toLowerCase()
+      recordKnownOwnerHash(id, row.rev, row.hash)
+    } else if (!isContentHash(row.hash)) {
+      missing += 1
+    }
+  })
+  if (missing === 0 && boot.entries.size > 0) boot.hashesLoaded = true
+  return boot.hashesLoaded
+}
+async function persistBootHashes(boot, epoch) {
+  if (epoch !== pairingEpoch || !boot || !boot.rev || !boot.entries || boot.entries.size === 0) return
+  const hashes = {}
+  let count = 0
+  boot.entries.forEach((row, id) => {
+    if (isContentHash(row.hash)) {
+      hashes[id] = row.hash.toLowerCase()
+      recordKnownOwnerHash(id, row.rev, row.hash)
+      count += 1
+    }
+  })
+  if (count === 0) return
+  recordKnownBootHashes(boot.rev, hashes)
+  try {
+    const nav = await caches.open(NAV_CACHE)
+    if (epoch !== pairingEpoch) return
+    await nav.put(BOOT_HASHES_KEY, new Response(JSON.stringify({ rev: boot.rev, hashes }), {
+      headers: { 'Content-Type': 'application/json; charset=utf-8' }
+    }))
+  } catch (e) {}
+}
+async function loadCachedBootHashes(boot, epoch) {
+  if (epoch !== pairingEpoch || !boot || !boot.rev) return false
+  const mem = knownBootHashes.get(boot.rev)
+  if (mem && applyHashesToBoot(boot, mem)) return true
+  try {
+    const nav = await caches.open(NAV_CACHE)
+    if (epoch !== pairingEpoch) return false
+    const res = await nav.match(BOOT_HASHES_KEY)
+    if (epoch !== pairingEpoch || !res || !res.ok || typeof res.json !== 'function') return false
+    const body = await res.json()
+    if (epoch !== pairingEpoch || !body || body.rev !== boot.rev || !body.hashes || typeof body.hashes !== 'object') return false
+    recordKnownBootHashes(boot.rev, body.hashes)
+    return applyHashesToBoot(boot, body.hashes)
+  } catch (e) {}
+  return false
+}
 function invalidateActiveBoot() {
   activeBoot = null
+  recentBoots.length = 0
   activeBootInvalidated = true
   activeBootInvalidatedEpoch = pairingEpoch
   bootInvalidationSeq += 1
 }
 function rememberValidBoot(boot) {
+  if (activeBoot && boot && activeBoot.signature !== boot.signature) {
+    const idx = recentBoots.findIndex((b) => b.signature === activeBoot.signature)
+    if (idx >= 0) recentBoots.splice(idx, 1)
+    recentBoots.unshift(activeBoot)
+    if (recentBoots.length > 2) recentBoots.length = 2
+  }
+  if (boot && boot.rev) {
+    const mem = knownBootHashes.get(boot.rev)
+    if (mem) applyHashesToBoot(boot, mem)
+  }
   activeBoot = boot
   activeBootInvalidated = false
   activeBootInvalidatedEpoch = -1
@@ -499,12 +599,72 @@ function resolveBootEntriesForCombo(boot, url) {
     const k = row.id + '\u0000' + row.rev
     if (seen.has(k)) continue
     seen.add(k)
-    entries.push({ id: row.id, rev: row.rev })
+    entries.push({ id: row.id, rev: row.rev, hash: row.hash || '' })
   }
   return entries.length ? entries : null
 }
+function isContentHash(value) {
+  return typeof value === 'string' && /^[0-9a-f]{16,64}$/i.test(value)
+}
+function parsePartHashes(header, expectedLen) {
+  if (typeof header !== 'string' || header === '') return null
+  const pieces = header.split(',')
+  if (pieces.length === 0 || pieces.length > MAX_PART_ENTRIES) return null
+  if (typeof expectedLen === 'number' && pieces.length !== expectedLen) return null
+  const out = []
+  for (const piece of pieces) {
+    const trimmed = piece.trim()
+    if (!isContentHash(trimmed)) return null
+    out.push(trimmed.toLowerCase())
+  }
+  return out
+}
 function pluginCacheUrl(id, rev) {
   return self.location.origin + '/plugins/??' + id + '/client.js&rev=' + rev
+}
+function pluginHashCacheUrl(id, hash) {
+  return self.location.origin + '/__dsh_plugin_hash__/' + encodeURIComponent(id) + '?h=' + String(hash).toLowerCase()
+}
+const PLUGIN_CHUNK_PATH_RE = /^\/plugins\/(@[^/]+\/[^/]+|[^@/][^/]*)\/(client\.[A-Za-z0-9][A-Za-z0-9._-]*\.js)$/
+function parsePluginChunkUrl(url) {
+  if (!url || typeof url.pathname !== 'string') return null
+  const m = PLUGIN_CHUNK_PATH_RE.exec(url.pathname)
+  if (!m || !isSafePluginId(m[1])) return null
+  const revMatch = IMMUTABLE_REV_RE.exec(url.search || '')
+  if (!revMatch || !isHexRev(revMatch[1])) return null
+  return { ownerId: m[1], fileName: m[2], rev: revMatch[1] }
+}
+function pluginChunkHashCacheUrl(ownerId, fileName, ownerHash, releaseKey) {
+  return self.location.origin + '/__dsh_chunk_hash__/' + encodeURIComponent(ownerId) + '/' + encodeURIComponent(fileName) +
+    '?h=' + String(ownerHash).toLowerCase() +
+    (releaseKey ? '&r=' + encodeURIComponent(releaseKey) : '')
+}
+let hasWrittenPluginHash = false
+let hasWrittenChunkHash = false
+async function cacheHasPathPrefix(cache, prefix) {
+  if (!cache || typeof cache.keys !== 'function') return false
+  try {
+    const keys = await cache.keys()
+    for (const req of keys) {
+      const raw = typeof req === 'string' ? req : (req && req.url ? req.url : '')
+      try {
+        if (new URL(raw, self.location.origin).pathname.indexOf(prefix) === 0) return true
+      } catch (e) {}
+    }
+  } catch (e) {}
+  return false
+}
+async function hasCachedPluginHashes(cache) {
+  if (hasWrittenPluginHash) return true
+  const found = await cacheHasPathPrefix(cache, '/__dsh_plugin_hash__/')
+  if (found) hasWrittenPluginHash = true
+  return found
+}
+async function hasCachedChunkHashes(cache) {
+  if (hasWrittenChunkHash) return true
+  const found = await cacheHasPathPrefix(cache, '/__dsh_chunk_hash__/')
+  if (found) hasWrittenChunkHash = true
+  return found
 }
 function isJsPayload(res) {
   return isJsMimeType(responseContentType(res))
@@ -560,7 +720,7 @@ function splitPartsBuffer(buffer, lengths) {
   }
   return parts
 }
-async function storePluginParts(meta, parts, epoch) {
+async function storePluginParts(meta, parts, epoch, hashes) {
   if (epoch !== pairingEpoch) return
   if (!meta || !parts || meta.length !== parts.length) return
   for (let i = 0; i < meta.length; i += 1) {
@@ -569,14 +729,70 @@ async function storePluginParts(meta, parts, epoch) {
   let cache
   try { cache = await caches.open(PLUGIN_CACHE) } catch (e) { return }
   if (epoch !== pairingEpoch) return
+  const writtenHashes = new Map()
   for (let i = 0; i < meta.length; i += 1) {
     if (epoch !== pairingEpoch) return
+    const item = meta[i]
+    const rawHash = hashes && isContentHash(hashes[i]) ? hashes[i].toLowerCase() : (isContentHash(item.hash) ? item.hash.toLowerCase() : '')
+    const targetUrl = rawHash ? pluginHashCacheUrl(item.id, rawHash) : pluginCacheUrl(item.id, item.rev)
     try {
-      await cache.put(pluginCacheUrl(meta[i].id, meta[i].rev), new Response(parts[i], {
+      await cache.put(targetUrl, new Response(parts[i], {
         headers: { 'Content-Type': 'text/javascript; charset=utf-8' }
       }))
+      if (rawHash) {
+        hasWrittenPluginHash = true
+        writtenHashes.set(item.id, targetUrl)
+        recordKnownOwnerHash(item.id, item.rev, rawHash)
+        if (activeBoot && activeBoot.entries) {
+          const activeRow = activeBoot.entries.get(item.id)
+          if (activeRow && activeRow.rev === item.rev) activeRow.hash = rawHash
+        }
+      }
     } catch (e) {}
     if (epoch !== pairingEpoch) return
+  }
+  if (writtenHashes.size > 0 && typeof cache.keys === 'function' && epoch === pairingEpoch) {
+    try {
+      const existingKeys = await cache.keys()
+      if (epoch !== pairingEpoch) return
+      const encodedIds = new Map()
+      writtenHashes.forEach((keepUrl, id) => {
+        encodedIds.set('/__dsh_plugin_hash__/' + encodeURIComponent(id), keepUrl)
+      })
+      for (const req of existingKeys) {
+        if (epoch !== pairingEpoch) return
+        const raw = typeof req === 'string' ? req : (req && req.url ? req.url : '')
+        if (!raw) continue
+        let parsed
+        try { parsed = new URL(raw, self.location.origin) } catch (e) { continue }
+        const keepUrl = encodedIds.get(parsed.pathname)
+        if (keepUrl) {
+          if (parsed.href !== keepUrl) {
+            try { await cache.delete(req) } catch (e) {}
+          }
+          continue
+        }
+        if (parsed.pathname === '/plugins/' && parsed.search.indexOf('??') === 0) {
+          const suffixIdx = parsed.search.indexOf('/client.js&rev=')
+          if (suffixIdx > 2) {
+            const legacyId = parsed.search.slice(2, suffixIdx)
+            if (writtenHashes.has(legacyId)) {
+              try { await cache.delete(req) } catch (e) {}
+            }
+          }
+        }
+      }
+    } catch (e) {}
+  }
+  if (writtenHashes.size > 0 && activeBoot && activeBoot.rev && activeBoot.entries && activeBoot.entries.size > 0 && epoch === pairingEpoch) {
+    let complete = true
+    activeBoot.entries.forEach((row) => {
+      if (!isContentHash(row.hash)) complete = false
+    })
+    if (complete) {
+      activeBoot.hashesLoaded = true
+      await persistBootHashes(activeBoot, epoch)
+    }
   }
 }
 function partsMetaMatches(meta, expectedEntries) {
@@ -670,11 +886,21 @@ async function readPluginParts(cache, entries, epoch) {
     if (epoch !== pairingEpoch) return { stale: true }
     const entry = entries[i]
     let hit = null
-    const partUrl = pluginCacheUrl(entry.id, entry.rev)
-    try { hit = await cache.match(partUrl) } catch (e) {}
-    if (epoch !== pairingEpoch) return { stale: true }
+    let matchedUrl = ''
+    if (entry.hash && isContentHash(entry.hash)) {
+      const hashUrl = pluginHashCacheUrl(entry.id, entry.hash)
+      try { hit = await cache.match(hashUrl) } catch (e) {}
+      if (epoch !== pairingEpoch) return { stale: true }
+      if (hit) matchedUrl = hashUrl
+    }
+    if (!hit) {
+      const partUrl = pluginCacheUrl(entry.id, entry.rev)
+      try { hit = await cache.match(partUrl) } catch (e) {}
+      if (epoch !== pairingEpoch) return { stale: true }
+      if (hit) matchedUrl = partUrl
+    }
     if (hit) {
-      if (hit.ok && isCacheEntryEligible(requestUrlObject(partUrl), hit)) {
+      if (hit.ok && isCacheEntryEligible(requestUrlObject(matchedUrl), hit)) {
         try {
           const part = await readResponseBytes(hit, MAX_PART_BYTES)
           if (epoch !== pairingEpoch) return { stale: true }
@@ -684,7 +910,7 @@ async function readPluginParts(cache, entries, epoch) {
           continue
         } catch (e) {}
       }
-      try { await cache.delete(partUrl) } catch (e) {}
+      try { await cache.delete(matchedUrl) } catch (e) {}
       if (epoch !== pairingEpoch) return { stale: true }
     }
     misses.push({ index: i, entry })
@@ -694,6 +920,7 @@ async function readPluginParts(cache, entries, epoch) {
 const inFlightPartFetches = new Map()
 const inFlightDeltaFetches = new Map()
 const inFlightComboFetches = new Map()
+const inFlightHashFetches = new Map()
 function shareInFlight(map, key, epoch, factory) {
   const existing = map.get(key)
   if (existing && existing.epoch === epoch) return existing.promise
@@ -708,6 +935,55 @@ function clearInFlightFetches() {
   inFlightPartFetches.clear()
   inFlightDeltaFetches.clear()
   inFlightComboFetches.clear()
+  inFlightHashFetches.clear()
+}
+function fetchBootPluginHashesShared(boot, epoch) {
+  if (!boot) return Promise.resolve({ kind: 'unavailable' })
+  if (boot.hashesLoaded) return Promise.resolve({ kind: 'ok' })
+  const key = 'hashes:' + (boot.rev || boot.signature || '')
+  return shareInFlight(inFlightHashFetches, key, epoch, async () => {
+    if (epoch !== pairingEpoch) return { kind: 'stale' }
+    if (boot.hashesLoaded) return { kind: 'ok' }
+    const cachedLoaded = await loadCachedBootHashes(boot, epoch)
+    if (epoch !== pairingEpoch) return { kind: 'stale' }
+    if (cachedLoaded) return { kind: 'ok' }
+    const url = self.location.origin + '/lan-gate/plugin-hashes' +
+      (boot.rev ? '?rev=' + encodeURIComponent(boot.rev) : '')
+    let res
+    try {
+      const request = typeof Request === 'function'
+        ? new Request(url, { method: 'GET', credentials: 'same-origin', cache: 'no-store' })
+        : { url, method: 'GET' }
+      res = await fetch(request)
+    } catch (e) {
+      return epoch !== pairingEpoch ? { kind: 'stale' } : { kind: 'unavailable' }
+    }
+    if (epoch !== pairingEpoch) return { kind: 'stale' }
+    if (res && await isExplicitDeviceRevocation(res)) {
+      await notifyAuthLost()
+      return { kind: 'stale' }
+    }
+    if (res && res.status === 409) return { kind: 'conflict' }
+    if (!res || !res.ok || typeof res.json !== 'function') {
+      boot.hashesLoaded = true
+      return { kind: 'unavailable' }
+    }
+    let body
+    try { body = await res.json() } catch (e) {
+      boot.hashesLoaded = true
+      return { kind: 'unavailable' }
+    }
+    if (epoch !== pairingEpoch) return { kind: 'stale' }
+    if (!body || typeof body !== 'object' || !body.hashes || typeof body.hashes !== 'object') {
+      boot.hashesLoaded = true
+      return { kind: 'unavailable' }
+    }
+    applyHashesToBoot(boot, body.hashes)
+    boot.hashesLoaded = true
+    await persistBootHashes(boot, epoch)
+    if (epoch !== pairingEpoch) return { kind: 'stale' }
+    return { kind: 'ok' }
+  })
 }
 function fetchSinglePartShared(entry, epoch) {
   const key = 'part:' + entry.id + '\u0000' + entry.rev
@@ -730,6 +1006,7 @@ function fetchSinglePartShared(entry, epoch) {
     if (!res || !res.ok || !isJsPayload(res)) return { kind: 'unavailable' }
     const metaHeader = responseHeader(res, 'x-dsh-part-meta')
     const lengthsHeader = responseHeader(res, 'x-dsh-part-lengths')
+    const hashesHeader = responseHeader(res, 'x-dsh-part-hashes')
     let lengths = null
     if (metaHeader || lengthsHeader) {
       const meta = parsePartMeta(metaHeader)
@@ -739,6 +1016,7 @@ function fetchSinglePartShared(entry, epoch) {
         return { kind: 'mismatch' }
       }
     }
+    const hashes = parsePartHashes(hashesHeader, 1)
     let part
     try {
       part = await readResponseBytes(res, lengths ? lengths[0] : MAX_PART_BYTES)
@@ -748,7 +1026,7 @@ function fetchSinglePartShared(entry, epoch) {
     if (epoch !== pairingEpoch) return { kind: 'stale' }
     if (lengths && part.length !== lengths[0]) return { kind: 'mismatch' }
     let storePromise = null
-    if (responseIsCacheable(res)) storePromise = storePluginParts([entry], [part], epoch)
+    if (responseIsCacheable(res)) storePromise = storePluginParts([entry], [part], epoch, hashes)
     return { kind: 'ok', part, storePromise }
   })
 }
@@ -809,6 +1087,7 @@ function fetchMissingDeltaShared(misses, epoch) {
       if (!res || !res.ok || !isJsPayload(res)) return { kind: 'unavailable' }
       const meta = parsePartMeta(responseHeader(res, 'x-dsh-part-meta'))
       const lengths = parsePartLengths(responseHeader(res, 'x-dsh-part-lengths'))
+      const hashes = parsePartHashes(responseHeader(res, 'x-dsh-part-hashes'), entries.length)
       if (!meta || !lengths || meta.length !== lengths.length || meta.length !== entries.length) return { kind: 'mismatch' }
       if (!partsMetaMatches(meta, entries)) return { kind: 'mismatch' }
       const expectedBytes = partsBufferByteLength(lengths)
@@ -829,7 +1108,7 @@ function fetchMissingDeltaShared(misses, epoch) {
         if (!map.has(entry.id + '\u0000' + entry.rev)) return { kind: 'unavailable' }
       }
       let storePromise = null
-      if (responseIsCacheable(res)) storePromise = storePluginParts(meta, parts, epoch)
+      if (responseIsCacheable(res)) storePromise = storePluginParts(meta, parts, epoch, hashes)
       return { kind: 'ok', map, storePromise }
     } catch (e) {
       return epoch !== pairingEpoch ? { kind: 'stale' } : { kind: 'unavailable' }
@@ -1079,12 +1358,14 @@ function fetchWholeComboShared(url, epoch, expectedEntries) {
     if (res && res.ok && !isEndlessResponse(res) && immutablePayloadOk(url, res) && isJsPayload(res)) {
       const metaHeader = responseHeader(res, 'x-dsh-part-meta')
       const lengthsHeader = responseHeader(res, 'x-dsh-part-lengths')
+      const hashesHeader = responseHeader(res, 'x-dsh-part-hashes')
       if (metaHeader || lengthsHeader) {
         const meta = parsePartMeta(metaHeader)
         const lengths = parsePartLengths(lengthsHeader)
         if (!meta || !lengths || meta.length !== lengths.length || !partsMetaMatches(meta, expectedEntries)) {
           return { kind: 'mismatch' }
         }
+        const hashes = parsePartHashes(hashesHeader, meta.length)
         const expectedBytes = partsBufferByteLength(lengths)
         let bytes
         try {
@@ -1102,7 +1383,7 @@ function fetchWholeComboShared(url, epoch, expectedEntries) {
           return { kind: 'too-large' }
         }
         let storePromise = null
-        if (cacheable) storePromise = storePluginParts(meta, parts, epoch)
+        if (cacheable) storePromise = storePluginParts(meta, parts, epoch, hashes)
         return {
           kind: 'ok-parts',
           freshBytes,
@@ -1221,13 +1502,47 @@ async function handlePluginComboRequest(req, url, event) {
   const retry = shouldReloadImmutableRequest(req, url)
   const boot = await getActiveBoot(epoch)
   if (epoch !== pairingEpoch) return staleAuthResponse()
-  const entries = boot ? resolveBootEntriesForCombo(boot, url) : null
-  if (!entries) return handleUnknownCombo(req, url, event, epoch, retry)
+  let entries = boot ? resolveBootEntriesForCombo(boot, url) : null
+  if (!entries) {
+    if (!retry && recentBoots.length > 0) {
+      for (const prevBoot of recentBoots) {
+        const prevEntries = resolveBootEntriesForCombo(prevBoot, url)
+        if (!prevEntries) continue
+        if (!prevBoot.hashesLoaded) await loadCachedBootHashes(prevBoot, epoch)
+        if (epoch !== pairingEpoch) return staleAuthResponse()
+        const prevCache = await caches.open(PLUGIN_CACHE)
+        if (epoch !== pairingEpoch) return staleAuthResponse()
+        const resolvedPrev = resolveBootEntriesForCombo(prevBoot, url) || prevEntries
+        const prevHits = await readPluginParts(prevCache, resolvedPrev, epoch)
+        if (epoch !== pairingEpoch || prevHits.stale) return staleAuthResponse()
+        if (!prevHits.overflow && prevHits.misses.length === 0) return assembleComboResponse(prevHits.parts)
+      }
+    }
+    return handleUnknownCombo(req, url, event, epoch, retry)
+  }
   const cache = await caches.open(PLUGIN_CACHE)
   if (epoch !== pairingEpoch) return staleAuthResponse()
-  const hits = await readPluginParts(cache, entries, epoch)
+  let hits = await readPluginParts(cache, entries, epoch)
   if (epoch !== pairingEpoch || hits.stale) return staleAuthResponse()
   if (hits.overflow) return pluginBatchTooLargeResponse()
+  if (hits.misses.length > 0 && !boot.hashesLoaded && entries.some((e) => !e.hash)) {
+    const hasHashed = await hasCachedPluginHashes(cache)
+    if (epoch !== pairingEpoch) return staleAuthResponse()
+    if (hasHashed) {
+      const hashRes = await fetchBootPluginHashesShared(boot, epoch)
+      if (epoch !== pairingEpoch || hashRes.kind === 'stale') return staleAuthResponse()
+      if (hashRes.kind === 'conflict') {
+        if (event && typeof event.waitUntil === 'function') event.waitUntil(triggerShellRecheck(event, epoch, new Set([url.href])))
+        return mismatchResponse()
+      }
+      if (hashRes.kind === 'ok') {
+        entries = resolveBootEntriesForCombo(boot, url) || entries
+        hits = await readPluginParts(cache, entries, epoch)
+        if (epoch !== pairingEpoch || hits.stale) return staleAuthResponse()
+        if (hits.overflow) return pluginBatchTooLargeResponse()
+      }
+    }
+  }
   if (hits.misses.length === 0) return assembleComboResponse(hits.parts)
   try {
     const runtime = await caches.open(RUNTIME_CACHE)
@@ -1592,6 +1907,128 @@ self.addEventListener('message', (event) => {
   if (typeof event.waitUntil === 'function') event.waitUntil(save)
 })
 
+async function storePluginChunkHashed(cache, chunk, ownerHash, releaseKey, res, epoch) {
+  if (epoch !== pairingEpoch) return
+  const keepUrl = pluginChunkHashCacheUrl(chunk.ownerId, chunk.fileName, ownerHash, releaseKey)
+  try {
+    await cache.put(keepUrl, res)
+    hasWrittenChunkHash = true
+  } catch (e) { return }
+  if (epoch !== pairingEpoch || typeof cache.keys !== 'function') return
+  const targetPath = '/__dsh_chunk_hash__/' + encodeURIComponent(chunk.ownerId) + '/' + encodeURIComponent(chunk.fileName)
+  const legacyPath = '/plugins/' + chunk.ownerId + '/' + chunk.fileName
+  try {
+    const keys = await cache.keys()
+    if (epoch !== pairingEpoch) return
+    for (const req of keys) {
+      if (epoch !== pairingEpoch) return
+      const raw = typeof req === 'string' ? req : (req && req.url ? req.url : '')
+      if (!raw) continue
+      let parsed
+      try { parsed = new URL(raw, self.location.origin) } catch (e) { continue }
+      if (parsed.pathname === targetPath && parsed.href !== keepUrl) {
+        try { await cache.delete(req) } catch (e) {}
+      } else if (parsed.pathname === legacyPath) {
+        try { await cache.delete(req) } catch (e) {}
+      }
+    }
+  } catch (e) {}
+}
+async function handlePluginChunkRequest(req, url, event, chunk) {
+  const epoch = pairingEpoch
+  if (epoch !== pairingEpoch) return staleAuthResponse()
+  const reload = shouldReloadImmutableRequest(req, url)
+  const cache = await caches.open(RUNTIME_CACHE)
+  if (epoch !== pairingEpoch) return staleAuthResponse()
+  const eligible = (res) => Boolean(res && res.ok && !hasPartFramingHeaders(res) && responseIsCacheable(res) &&
+    isCacheEntryEligible(url, res) && immutablePayloadOk(url, res))
+  const boot = await getActiveBoot(epoch)
+  if (epoch !== pairingEpoch) return staleAuthResponse()
+  let owner = boot && boot.entries ? boot.entries.get(chunk.ownerId) : null
+  if (owner && owner.rev !== chunk.rev) owner = null
+  if (!reload) {
+    let resolvedHash = ''
+    let resolvedRelease = boot ? (boot.releaseKey || '') : ''
+    if (owner) {
+      if (!owner.hash && !boot.hashesLoaded) {
+        const hasHashed = await hasCachedChunkHashes(cache)
+        if (epoch !== pairingEpoch) return staleAuthResponse()
+        if (hasHashed) {
+          const hashRes = await fetchBootPluginHashesShared(boot, epoch)
+          if (epoch !== pairingEpoch || hashRes.kind === 'stale') return staleAuthResponse()
+        }
+      }
+      if (owner.hash && isContentHash(owner.hash)) resolvedHash = owner.hash
+    } else {
+      for (const prevBoot of recentBoots) {
+        const prevOwner = prevBoot && prevBoot.entries ? prevBoot.entries.get(chunk.ownerId) : null
+        if (prevOwner && prevOwner.rev === chunk.rev) {
+          if (!prevOwner.hash && !prevBoot.hashesLoaded) await loadCachedBootHashes(prevBoot, epoch)
+          if (epoch !== pairingEpoch) return staleAuthResponse()
+          if (prevOwner.hash && isContentHash(prevOwner.hash)) {
+            resolvedHash = prevOwner.hash
+            resolvedRelease = prevBoot.releaseKey || ''
+            break
+          }
+        }
+      }
+      if (!resolvedHash) {
+        const memOwnerHash = knownOwnerRevHashes.get(chunk.ownerId + '\u0000' + chunk.rev)
+        if (memOwnerHash && isContentHash(memOwnerHash)) resolvedHash = memOwnerHash
+      }
+    }
+    if (resolvedHash) {
+      const hashUrl = pluginChunkHashCacheUrl(chunk.ownerId, chunk.fileName, resolvedHash, resolvedRelease)
+      const cached = await cache.match(hashUrl)
+      if (epoch !== pairingEpoch) return staleAuthResponse()
+      if (eligible(cached)) return cached
+      if (cached) {
+        try { await cache.delete(hashUrl) } catch (e) {}
+        if (epoch !== pairingEpoch) return staleAuthResponse()
+      }
+    }
+  }
+  if (!reload) {
+    const legacy = await cache.match(req)
+    if (epoch !== pairingEpoch) return staleAuthResponse()
+    if (eligible(legacy)) return legacy
+    if (legacy) {
+      try { await cache.delete(req) } catch (e) {}
+      if (epoch !== pairingEpoch) return staleAuthResponse()
+    }
+  }
+  const request = reload ? reloadRequest(req) : req
+  let res
+  try {
+    res = await fetch(request)
+  } catch (err) {
+    if (epoch !== pairingEpoch) return staleAuthResponse()
+    if (req.destination !== 'script') throw err
+    res = await fetch(request)
+  }
+  if (epoch !== pairingEpoch) return staleAuthResponse()
+  if (res && await isExplicitDeviceRevocation(res)) {
+    await notifyAuthLost()
+    return staleAuthResponse()
+  }
+  if (res && res.ok && !isEndlessResponse(res) && eligible(res)) {
+    const headerHash = responseHeader(res, 'x-dsh-chunk-owner-hash')
+    const ownerHash = (owner && isContentHash(owner.hash) ? owner.hash : '') ||
+      (isContentHash(headerHash) ? headerHash.toLowerCase() : '')
+    if (ownerHash) {
+      if (owner && !owner.hash) owner.hash = ownerHash
+      recordKnownOwnerHash(chunk.ownerId, chunk.rev, ownerHash)
+      const store = storePluginChunkHashed(cache, chunk, ownerHash, boot ? (boot.releaseKey || '') : '', res.clone(), epoch)
+      if (event && typeof event.waitUntil === 'function') event.waitUntil(store)
+      else store.catch(() => {})
+    } else {
+      cache.put(req, res.clone()).catch(() => {})
+    }
+  }
+  if (epoch !== pairingEpoch) return staleAuthResponse()
+  return res
+}
+
 self.addEventListener('fetch', (event) => {
   const req = event.request
   const url = new URL(req.url)
@@ -1625,6 +2062,14 @@ self.addEventListener('fetch', (event) => {
   if (req.method === 'GET' && isPluginComboUrl(url)) {
     event.respondWith(handlePluginComboRequest(req, url, event))
     return
+  }
+
+  if (req.method === 'GET') {
+    const chunk = parsePluginChunkUrl(url)
+    if (chunk) {
+      event.respondWith(handlePluginChunkRequest(req, url, event, chunk))
+      return
+    }
   }
 
   if (req.method === 'GET' && isImmutableUrl(url)) {
@@ -2013,13 +2458,32 @@ async function prewarmComboUrl(url, epoch, allowRecheck, conflictedBatchUrls, la
   if (conflicts.has(url.href)) return true
   const boot = await getActiveBoot(epoch)
   if (epoch !== pairingEpoch) return true
-  const entries = boot ? resolveBootEntriesForCombo(boot, url) : null
+  let entries = boot ? resolveBootEntriesForCombo(boot, url) : null
   if (!entries) return false
   const cache = await caches.open(PLUGIN_CACHE)
   if (epoch !== pairingEpoch) return true
-  const hits = await readPluginParts(cache, entries, epoch)
+  let hits = await readPluginParts(cache, entries, epoch)
   if (epoch !== pairingEpoch || hits.stale) return true
   if (hits.overflow) return true
+  if (hits.misses.length > 0 && !boot.hashesLoaded && entries.some((e) => !e.hash)) {
+    const hasHashed = await hasCachedPluginHashes(cache)
+    if (epoch !== pairingEpoch) return true
+    if (hasHashed) {
+      const hashRes = await fetchBootPluginHashesShared(boot, epoch)
+      if (epoch !== pairingEpoch || hashRes.kind === 'stale') return true
+      if (hashRes.kind === 'conflict') {
+        conflicts.add(url.href)
+        if (allowRecheck !== false) await triggerShellRecheck(null, epoch, conflicts, launchContext)
+        return true
+      }
+      if (hashRes.kind === 'ok') {
+        entries = resolveBootEntriesForCombo(boot, url) || entries
+        hits = await readPluginParts(cache, entries, epoch)
+        if (epoch !== pairingEpoch || hits.stale) return true
+        if (hits.overflow) return true
+      }
+    }
+  }
   if (hits.misses.length === 0) return true
   const misses = hits.misses
   const budget = createPluginByteBudget(hits.bytes || 0)
@@ -2106,7 +2570,7 @@ async function prewarmImmutableUrls(urls, epoch, allowRecheck, conflictedBatchUr
     }
     for (const raw of observedAssetsForEpoch(epoch, targetLaunchId)) pushRaw(raw)
     for (const path of PWA_SWR_PATHS) pushRaw(self.location.origin + path)
-    const all = assetUrls.concat(swrUrls, otherUrls, comboUrls).slice(0, PREWARM_MAX_URLS)
+    const all = assetUrls.concat(swrUrls, comboUrls, otherUrls).slice(0, PREWARM_MAX_URLS)
     for (let i = 0; i < all.length; i += 1) {
       if (epoch !== pairingEpoch) return
       if (typeof docSeq === 'number' && !launchDocOrderOk(epoch, docSeq)) return
@@ -2121,12 +2585,24 @@ async function prewarmImmutableUrls(urls, epoch, allowRecheck, conflictedBatchUr
         const swrPath = PWA_SWR_PATHS.has(p.pathname)
         const c = await caches.open(swrPath ? SHELL_CACHE : RUNTIME_CACHE)
         if (epoch !== pairingEpoch) return
-        const hit = await c.match(targetUrl)
+        const chunk = !swrPath ? parsePluginChunkUrl(p) : null
+        const boot = chunk ? await getActiveBoot(epoch) : null
+        if (epoch !== pairingEpoch) return
+        let chunkOwner = chunk && boot && boot.entries ? boot.entries.get(chunk.ownerId) : null
+        if (chunkOwner && chunkOwner.rev !== chunk.rev) chunkOwner = null
+        if (chunk && chunkOwner && !chunkOwner.hash && !boot.hashesLoaded && await hasCachedChunkHashes(c)) {
+          await fetchBootPluginHashesShared(boot, epoch)
+          if (epoch !== pairingEpoch) return
+        }
+        const lookupUrl = (chunk && chunkOwner && isContentHash(chunkOwner.hash))
+          ? pluginChunkHashCacheUrl(chunk.ownerId, chunk.fileName, chunkOwner.hash, boot.releaseKey || '')
+          : targetUrl
+        const hit = await c.match(lookupUrl)
         if (epoch !== pairingEpoch) return
         if (hit) {
           const hitOk = hit.ok && isCacheEntryEligible(p, hit) && (swrPath ? swrPayloadOk(p, hit) : immutablePayloadOk(p, hit))
           if (hitOk) continue
-          try { await c.delete(targetUrl) } catch (e) {}
+          try { await c.delete(lookupUrl) } catch (e) {}
           if (epoch !== pairingEpoch) return
         }
         const res = await fetch(typeof Request === 'function' ? new Request(targetUrl, { credentials: 'same-origin' }) : { url: targetUrl, method: 'GET' })
@@ -2138,7 +2614,16 @@ async function prewarmImmutableUrls(urls, epoch, allowRecheck, conflictedBatchUr
         const ok = swrPath ? swrPayloadOk(p, res) : immutablePayloadOk(p, res)
         if (res && res.ok && !isEndlessResponse(res) && ok && isCacheEntryEligible(p, res)) {
           if (epoch !== pairingEpoch) return
-          await c.put(targetUrl, typeof res.clone === 'function' ? res.clone() : res)
+          const headerHash = chunk ? responseHeader(res, 'x-dsh-chunk-owner-hash') : null
+          const ownerHash = chunk
+            ? ((chunkOwner && isContentHash(chunkOwner.hash) ? chunkOwner.hash : '') ||
+              (isContentHash(headerHash) ? headerHash.toLowerCase() : ''))
+            : ''
+          if (chunk && ownerHash) {
+            await storePluginChunkHashed(c, chunk, ownerHash, boot ? (boot.releaseKey || '') : '', typeof res.clone === 'function' ? res.clone() : res, epoch)
+          } else {
+            await c.put(targetUrl, typeof res.clone === 'function' ? res.clone() : res)
+          }
         }
       } catch (e) {}
     }
@@ -2352,6 +2837,11 @@ async function notifyAuthLost() {
   pairingEpoch++
   cancelWarmWaiters()
   clearInFlightFetches()
+  hasWrittenPluginHash = false
+  hasWrittenChunkHash = false
+  knownBootHashes.clear()
+  knownOwnerRevHashes.clear()
+  recentBoots.length = 0
   activeBoot = null
   activeBootInvalidated = false
   activeBootInvalidatedEpoch = -1
