@@ -363,8 +363,9 @@ export class PairingOAuthClient {
     return { gateway: flow.gateway, permit: result.permit }
   }
 
-  async cancel(): Promise<void> {
+  async cancel(options: { onlyIfPending?: boolean } = {}): Promise<void> {
     const flow = this.#flow
+    if (options.onlyIfPending === true && (flow === undefined || flow.state !== 'pending')) return
     const stored = flow === undefined ? this.storage?.load() : undefined
     this.storage?.clear()
     if (flow === undefined) {
