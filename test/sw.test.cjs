@@ -5160,3 +5160,92 @@ test('sw: an unsourced conflict recheck uses an isolated anonymous context, not 
   assert.ok(!sw.fetchCalls.includes(ORIGIN + bUnique),
     'releasing the anonymous recheck still does not touch page B observed assets')
 })
+
+test('sw: delayed unreachable broadcasts are dropped after newer C commits and broadcasts reachable', async () => {
+  for (const failureMode of ['http-503', 'network-error']) {
+    const manifest = {
+      rev: 'g-r5-a',
+      entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+      batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+    }
+    const htmlA = manifestHtml(manifest)
+    const htmlC = manifestHtml(Object.assign({}, manifest, { rev: 'g-r5-c' }))
+    const comboUrl = ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111'
+    let phase = 'initial'
+    let defer = false
+    let deferStarted = false
+    let releaseDeferred
+    const deferred = new Promise((resolve) => { releaseDeferred = resolve })
+    let startedResolve
+    const started = new Promise((resolve) => { startedResolve = resolve })
+    const delivered = []
+    const sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') {
+        if (phase === 'initial') {
+          return new Response(htmlA, {
+            status: 200,
+            headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"r5-a"' }
+          })
+        }
+        if (phase === 'old') {
+          if (failureMode === 'http-503') {
+            return new Response('down', { status: 503, headers: { 'Content-Type': 'text/plain' } })
+          }
+          throw new Error('network down')
+        }
+        return new Response(htmlC, {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"r5-c"' }
+        })
+      }
+      if (u === comboUrl) return new Response('conflict', { status: 409, headers: { 'Content-Type': 'application/json' } })
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+    }, {
+      matchAllHook: async () => {
+        if (defer && !deferStarted) {
+          deferStarted = true
+          startedResolve()
+          await deferred
+        }
+        return [{ postMessage: (m) => delivered.push(m) }]
+      }
+    })
+    const launchA = dispatchFetchEvent(sw, {
+      method: 'GET',
+      url: ORIGIN + '/',
+      mode: 'navigate'
+    }, { clientId: 'client-r5-a' })
+    await launchA.waitUntilDone()
+    phase = 'old'
+    defer = true
+    delivered.length = 0
+    const combo = dispatchFetchEvent(sw, {
+      method: 'GET',
+      url: comboUrl,
+      mode: 'cors'
+    }, { clientId: 'client-r5-a' })
+    const comboRes = await combo
+    assert.strictEqual(comboRes.status, 409)
+    await comboRes.text()
+    await started
+    phase = 'new'
+    const launchC = dispatchFetchEvent(sw, {
+      method: 'GET',
+      url: ORIGIN + '/',
+      mode: 'navigate'
+    }, { clientId: 'client-r5-c' })
+    const launchCRes = await launchC
+    assert.strictEqual(launchCRes.status, 200)
+    await launchCRes.text()
+    await launchC.waitUntilDone()
+    assert.ok(delivered.some((m) => m.type === 'dsh-pwa-revalidation-status' && m.status === 'reachable'),
+      failureMode + ': newer C clears the outage and broadcasts reachable')
+    releaseDeferred()
+    await combo.waitUntilDone()
+    assert.ok(!delivered.some((m) => m.type === 'dsh-pwa-revalidation-status' && m.status === 'unreachable'),
+      failureMode + ': delayed old unreachable broadcast is dropped')
+    const cached = await (await sw.caches.open('dsh-mobile-pwa-nav-v6')).match('/__dsh_app_shell__')
+    assert.strictEqual(cached.headers.get('etag'), 'W/"r5-c"')
+  }
+})

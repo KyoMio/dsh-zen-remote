@@ -937,7 +937,7 @@ async function triggerShellRecheck(event, epoch, conflictedBatchUrls, launchCont
       : resolveLaunchBindingForEvent(event)
     const targetLaunchId = resolveLaunchTargetId(binding && binding.launchId, binding && binding.clientId)
     const docSeq = ++launchDocSeq
-    const current = await revalidateAppShell(null, null, { value: 'checking' })
+    const current = await revalidateAppShell(null, null, { value: 'checking' }, docSeq)
     if (epoch !== pairingEpoch || !current) return
     if (current.status !== 'fresh' || !current.shell) return
     const committed = await cacheAppShell(current.shell, true, epoch, false, conflictedBatchUrls, current.serverTiming || '', docSeq, targetLaunchId)
@@ -2602,7 +2602,7 @@ async function loadCachedLaunchContext(epoch) {
   } catch (e) { return { etag: null, urls: [], bootSig: '', serverTiming: '', styles: '', assets: '' } }
 }
 
-async function revalidateAppShell(handoff, cachedEtag, state) {
+async function revalidateAppShell(handoff, cachedEtag, state, docSeq) {
   const epoch = pairingEpoch
   if (state) setLaunchState(state, 'checking')
   const rootUrl = self.location.origin + '/'
@@ -2638,9 +2638,9 @@ async function revalidateAppShell(handoff, cachedEtag, state) {
     }
     if (res.status >= 500 && res.status <= 599) {
       const reason = await detectHostedOfflineReason()
-      if (epoch !== pairingEpoch) return { status: 'stale' }
+      if (epoch !== pairingEpoch || !launchDocOrderOk(epoch, docSeq)) return { status: 'stale' }
       unreachable = true
-      await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'unreachable', reason }, () => epoch === pairingEpoch)
+      await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'unreachable', reason }, () => epoch === pairingEpoch && launchDocOrderOk(epoch, docSeq))
       return { status: 'unreachable', reason }
     }
     if (res.status === 304) {
@@ -2668,9 +2668,9 @@ async function revalidateAppShell(handoff, cachedEtag, state) {
   } catch (e) {
     if (epoch !== pairingEpoch) return null
     const reason = await detectHostedOfflineReason()
-    if (epoch !== pairingEpoch) return null
+    if (epoch !== pairingEpoch || !launchDocOrderOk(epoch, docSeq)) return { status: 'stale' }
     unreachable = true
-    await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'unreachable', reason }, () => epoch === pairingEpoch)
+    await broadcastToClients({ type: 'dsh-pwa-revalidation-status', status: 'unreachable', reason }, () => epoch === pairingEpoch && launchDocOrderOk(epoch, docSeq))
     return { status: 'unreachable', reason }
   }
 }
@@ -2774,7 +2774,7 @@ function refreshAppShell(event, handoff, launchContext) {
     let shared = activeRevalidation
     if (shared && (shared.etag !== etag || shared.epoch !== epoch)) shared = null
     if (!shared) {
-      const promise = revalidateAppShell(handoff, etag, launchState).catch(() => null).finally(() => {
+      const promise = revalidateAppShell(handoff, etag, launchState, docSeq).catch(() => null).finally(() => {
         if (activeRevalidation && activeRevalidation.promise === promise) activeRevalidation = null
       })
       activeRevalidation = { etag: etag, epoch: epoch, promise: promise, state: launchState }
