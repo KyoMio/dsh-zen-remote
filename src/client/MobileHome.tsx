@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode, TouchEvent as ReactTouchEvent } from 'react'
 import type { PropsLocale, PropsRuntime, PropsStore } from '@deepseek-ai/dsh-client-ui-slots'
 import {
@@ -23,11 +23,20 @@ import { hasLayer, popLayer, pushLayer } from './history-nav.ts'
 
 const SESSION_LAYER = 'session'
 import type { createNavStore } from './nav-store.ts'
-import type { WorkspaceFilter } from './nav-store.ts'
 import type { MobileNavKey } from './locales.ts'
 import { dotState } from './session-dot.ts'
 import { decideNewSessionAction } from '../client-data/new-session.ts'
+import { getRemoteStatusStore } from '../client-data/remote-status.ts'
+import type { RemoteStatusView } from '../client-data/remote-status.ts'
 import { hiddenRemoteWorkspaceIds } from '../client-data/remote-workspace-visibility.ts'
+import { normalizeSidebarLang } from '../client-data/remote-workspace-sidebar.ts'
+import type { RemoteWorkspaceDisplay, SidebarLang } from '../client-data/remote-workspace-sidebar.ts'
+import {
+  buildMobileWorkspaceGroups,
+  resolveMobileTopBarWorkspace,
+  shouldSubscribeRemoteWorkspaceStatus,
+} from './mobile-workspace-list.ts'
+import type { MobileWorkspaceGroups, MobileWorkspaceRow } from './mobile-workspace-list.ts'
 import { CLIENT_CONFIG_CHANGED_EVENT, clientConfig } from './client-config.ts'
 import { MobileHomeChips, MobileHomeChipsSheetBody } from './MobileHomeChips.tsx'
 import {
@@ -111,6 +120,104 @@ const EMPTY_PENDING_HOOK: UsePendingInteractions =
 
 const EMPTY_CONNECTION_HOOK: UseConnectionState =
   <S,>(sel: (state: ConnectionStateLike | undefined) => S) => sel(undefined)
+
+const NOOP_REMOTE_STATUS_SUBSCRIBE = (): (() => void) => () => {}
+const NOOP_REMOTE_STATUS_VIEW = (): RemoteStatusView | undefined => undefined
+
+/**
+ * Subscribe to the shared remote-status store only while the phone home
+ * actually needs remote workspace state: at least one `zr~` workspace in the
+ * catalog or a pinned remote workspace id. A local-only host never calls
+ * `getRemoteStatusStore()`, so it never opens a remote-status request.
+ */
+function useRemoteWorkspaceStatusView(enabled: boolean): RemoteStatusView | undefined {
+  const store = useMemo(
+    () => (enabled ? getRemoteStatusStore() : undefined),
+    [enabled],
+  )
+  const subscribe = useMemo(
+    () => (store === undefined ? NOOP_REMOTE_STATUS_SUBSCRIBE : store.subscribe),
+    [store],
+  )
+  const getSnapshot = useMemo<() => RemoteStatusView | undefined>(
+    () => (store === undefined ? NOOP_REMOTE_STATUS_VIEW : () => store.getSnapshot().view),
+    [store],
+  )
+  return useSyncExternalStore(subscribe, getSnapshot)
+}
+
+/** Host capsule + pulsing status dot shared by both workspace drawers and the top bar. */
+function RemoteWorkspaceMeta({ display }: { display: RemoteWorkspaceDisplay }) {
+  return (
+    <span data-mobile-nav="ws-remote-meta" data-zr-ws-state={display.state}>
+      {display.hostName !== '' && (
+        <span data-mobile-nav="ws-remote-host" title={display.hostName}>{display.hostName}</span>
+      )}
+      <span
+        data-mobile-nav="ws-remote-status"
+        data-zr-ws-state={display.state}
+        role="img"
+        aria-label={display.statusTooltip}
+        title={display.statusTooltip}
+      >
+        <span data-mobile-nav="ws-remote-dot" aria-hidden="true" />
+      </span>
+    </span>
+  )
+}
+
+/**
+ * Workspace rows shared by the workspace-switcher drawer and the new-session
+ * workspace drawer: local rows first, then the remote section header (only
+ * when remote rows exist) and remote rows with clean name + host pill +
+ * status dot.
+ */
+function MobileWorkspaceSheetRows({
+  groups,
+  selected,
+  onSelect,
+}: {
+  groups: MobileWorkspaceGroups<WorkspaceId>
+  selected?: WorkspaceId | 'all'
+  onSelect: (row: MobileWorkspaceRow<WorkspaceId>) => void
+}) {
+  return (
+    <>
+      {groups.local.map((row) => (
+        <button
+          key={row.workspaceId}
+          type="button"
+          role="menuitem"
+          data-mobile-nav="home-sheet-item"
+          data-selected={selected === row.workspaceId ? '' : undefined}
+          onClick={() => onSelect(row)}
+        >
+          {row.title}
+        </button>
+      ))}
+      {groups.remoteHeader !== undefined && (
+        <div data-mobile-nav="home-sheet-section" role="presentation">
+          <span data-mobile-nav="home-sheet-section-title">{groups.remoteHeader.title}</span>
+          <span data-mobile-nav="home-sheet-section-count">{groups.remoteHeader.count}</span>
+        </div>
+      )}
+      {groups.remote.map((row) => (
+        <button
+          key={row.workspaceId}
+          type="button"
+          role="menuitem"
+          data-mobile-nav="home-sheet-item"
+          data-zr-ws-state={row.display.state}
+          data-selected={selected === row.workspaceId ? '' : undefined}
+          onClick={() => onSelect(row)}
+        >
+          <span data-mobile-nav="ws-item-name">{row.display.workspaceName}</span>
+          <RemoteWorkspaceMeta display={row.display} />
+        </button>
+      ))}
+    </>
+  )
+}
 
 /** Swipe geometry: reveal width of the archive action / settle threshold. */
 const SWIPE_REVEAL = 88
@@ -486,7 +593,9 @@ export function MobileHome({
     ? undefined
     : workspaces.items.find((item) => item.workspaceId === pinned)
   const missingSavedWorkspace = pinned !== null && pinned !== 'all' && workspacesLoaded && selectedWorkspace === undefined
-  const selected: WorkspaceFilter = missingSavedWorkspace ? 'all' : (pinned ?? 'all')
+  const selected: WorkspaceId | 'all' = missingSavedWorkspace ? 'all' : (pinned ?? 'all')
+  const needsRemoteWorkspaceStatus = shouldSubscribeRemoteWorkspaceStatus(workspaces.items, selected)
+  const remoteStatusView = useRemoteWorkspaceStatusView(phone && needsRemoteWorkspaceStatus)
 
   useEffect(() => {
     if (selectedWorkspace !== undefined) {
@@ -809,9 +918,21 @@ export function MobileHome({
   // Only the initial launch observes this flag. A cached catalog uses the
   // same interactive rows as a live one, including the workspace filter.
   const waitingForRows = !liveCatalogReady && !cacheExpired && !(useCached && displayRows.length > 0)
-  const title = selected === 'all'
-    ? t('allWorkspaces')
-    : (selectedWorkspace?.title ?? readSavedWorkspaceTitle() ?? t('allWorkspaces'))
+  const lang: SidebarLang = normalizeSidebarLang(t('allWorkspaces') === 'All' ? 'en' : 'zh')
+  const topBarWorkspace = resolveMobileTopBarWorkspace({
+    selected,
+    selectedWorkspace,
+    savedTitle: readSavedWorkspaceTitle(),
+    allTitle: t('allWorkspaces'),
+    statusView: remoteStatusView,
+    lang,
+  })
+  const filterGroups = sheet === 'filter'
+    ? buildMobileWorkspaceGroups({ items: filterWorkspaces, statusView: remoteStatusView, lang })
+    : undefined
+  const newSessionGroups = sheet === 'new-session'
+    ? buildMobileWorkspaceGroups({ items: workspaces.items, statusView: remoteStatusView, lang })
+    : undefined
 
   const lanDeviceAttr = typeof document !== 'undefined' ? document.documentElement?.dataset?.lanDevice : undefined
   const pwaContext = isPwaGatewayContext(
@@ -966,7 +1087,14 @@ export function MobileHome({
           aria-haspopup="menu"
           onClick={() => setSheet('filter')}
         >
-          <span>{title}</span>
+          {topBarWorkspace.remote !== undefined ? (
+            <>
+              <span data-mobile-nav="ws-switch-name">{topBarWorkspace.title}</span>
+              <RemoteWorkspaceMeta display={topBarWorkspace.remote} />
+            </>
+          ) : (
+            <span>{topBarWorkspace.title}</span>
+          )}
           <IconChevronDownOutlineRegular size={14} />
         </button>
         {installGuideEligible && (
@@ -1100,42 +1228,32 @@ export function MobileHome({
                 >
                   {t('allWorkspaces')}
                 </button>
-                {filterWorkspaces.map((item) => (
-                  <button
-                    key={item.workspaceId}
-                    type="button"
-                    role="menuitem"
-                    data-mobile-nav="home-sheet-item"
-                    data-selected={selected === item.workspaceId ? '' : undefined}
-                    onClick={() => {
-                      writeSavedWorkspaceTitle(item.title)
-                      actions.filter(item.workspaceId)
+                {filterGroups !== undefined && (
+                  <MobileWorkspaceSheetRows
+                    groups={filterGroups}
+                    selected={selected}
+                    onSelect={(row) => {
+                      writeSavedWorkspaceTitle(row.title)
+                      actions.filter(row.workspaceId)
                       setSheet(null)
                     }}
-                  >
-                    {item.title}
-                  </button>
-                ))}
+                  />
+                )}
               </>
             )}
             {sheet === 'new-session' && (
               <>
                 <div data-mobile-nav="home-sheet-title">{t('pickWorkspaceNew')}</div>
-                {workspaces.items.map((item) => (
-                  <button
-                    key={item.workspaceId}
-                    type="button"
-                    role="menuitem"
-                    data-mobile-nav="home-sheet-item"
-                    onClick={() => {
-                      writeSavedWorkspaceTitle(item.title)
-                      actions.filter(item.workspaceId)
-                      enter(() => startSession(item.workspaceId))
+                {newSessionGroups !== undefined && (
+                  <MobileWorkspaceSheetRows
+                    groups={newSessionGroups}
+                    onSelect={(row) => {
+                      writeSavedWorkspaceTitle(row.title)
+                      actions.filter(row.workspaceId)
+                      enter(() => startSession(row.workspaceId))
                     }}
-                  >
-                    {item.title}
-                  </button>
-                ))}
+                  />
+                )}
               </>
             )}
             {sheet === 'chips' && <MobileHomeChipsSheetBody t={t} />}
