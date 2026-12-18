@@ -57,7 +57,7 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 ### 界面时序与缓存
 
 - **要藏宿主刚渲染出来的东西，别用 `requestAnimationFrame`**：React 在该帧 rAF 阶段之后才提交 DOM，mutation 里排的 rAF 落在下一帧，中间帧已上屏（三次事故：2026-08-18 回复晚出、08-22 工具行先显后折、08-25 流式抖动）。选择器能表达的交给样式表（`turn-fold.css.ts` 的 `BORN_FOLDED`，读宿主自己的 `data-chat-flow-kind`/`data-variant`，第一帧即隐藏）；表达不了的放进 MutationObserver 回调同步做（微任务，先于渲染）；rAF 只留给容忍晚一帧的活（全量重扫、插 chip、改文案）。
-- **首帧壳只能内联注入**：网关 `injectBootShell` 将 `#dsh-zen-boot` 写进首帧 HTML，保留“首次加载需耐心等待，后续加载将会更快”。手机首页在真实列表或已确认的空状态可用时同步接管，深链可以直接进入会话。不能以 `#root` 有子节点或网络已连接为准。脚本未接管时保留 30 秒 CSS 淡出兜底。显式桌面设备不注入，≥1024px 隐藏。
+- **首帧壳只能内联注入**：网关 `injectBootShell` 将 `#dsh-zen-boot` 写进首帧 HTML，保留“首次加载需耐心等待，后续加载将会更快”。手机首页在真实列表或已确认的空状态可用时同步接管，深链可以直接进入会话。不能以 `#root` 有子节点或网络已连接为准。移除无条件 30 秒 CSS 淡出（避免慢网露出白屏），正常接管与内联兜底统一在 12 秒进入慢加载态并提供可点击重试按钮。显式桌面设备不注入，≥1024px 隐藏。
 - **长缓存只给内容寻址 URL**：网关只给 `/assets/` 下**哈希形状**（8+ 位且含数字或大小写混合，排除 `vendor-bootstrap.css` 这类普通词）且非 HTML 的响应补 `immutable`（上游已有缓存头让上游说话）；service worker 只对同一判定与 `?rev=<hex>` 插件批次缓存优先；响应类型必须与 URL 声明一致，HTML/错误页不进资源缓存。给无哈希 URL 做长缓存就是重演 v2「新 DOM + 旧 CSS」事故。
 - **CSS 分工**：排版规则在 `src/client/styles/`；`pwa/app.css` 只留壳级（iOS 防缩放、安全区滚动补偿、代码块横滚）。两边抢同一元素是历史事故根源，加规则前先确认归属。
 
@@ -83,7 +83,7 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 | WebRTC DataChannel 单点入队发包、无 `sendMessage` 返回值重发、128 KiB 线长硬上限、`lastPongAt` 先刷新与 `DirectAwareWebSocket` 常量 | `test/architecture-guardrails.test.cjs` ⑨ + `test/hosted-pwa-direct.test.cjs`（`pnpm test`） |
 | SWR 会话目录权威 `phase === 'ready'` 门控（`isLiveCatalogReady`）与 `dsh-pwa-auth-lost` 全量清理导出的持久缓存键 | `test/architecture-guardrails.test.cjs` ⑩ + `test/dsh-023-alpha3-compat.test.mjs`（`pnpm test`） |
 | 全量 `pwa/icons/*` 预缓存、0-RTT `NAV_CACHE` `<base href="/">` / `accept: 'text/html'` 与 `#dsh-zen-boot` 跳过 `[data-dsh-boot]` 及层级顺序 | `test/architecture-guardrails.test.cjs` ⑪ + `test/sw.test.cjs` + `test/gateway.test.cjs`（`pnpm test`） |
-| 重启后原图标首次打开，缓存启动页先显示，入口与全部插件批次核对后再执行。流式与非流式响应共用判断，未知页面结构使用已核对的新文档，撤权不执行旧脚本 | `test/sw.test.cjs`、`test/phase2-resilience.test.mjs`（`pnpm test`） |
+| 重启后原图标首次打开，缓存启动页先显示，800ms 短竞态优先交付核验后新文档，普通慢网超时回退完整缓存壳非阻塞启动；未知页面结构使用已核对的新文档，鉴权恢复中与撤权禁止释放旧脚本 | `test/sw.test.cjs`、`test/phase2-resilience.test.mjs`（`pnpm test`） |
 | 缓存页的脚本预加载与脚本一起核对版本。保留首帧样式，切换版本时不请求旧插件 | `test/sw.test.cjs` 检查首段 HTML、换版响应和版本一致时的预加载顺序（`pnpm test`） |
 | 版本确认后立即交付页面，缓存写入和资源预热只在后台执行。撤权后旧写入不能恢复启动页或重启预热 | `test/sw.test.cjs` 阻塞写入并模拟撤权、`test/phase2-resilience.test.mjs`（`pnpm test`） |
 | 启动脚本可预取会话，列表展示只归 `MobileHome`。不展示简版列表或灰色骨架，正式首页出现后继续观察 20 秒并复测滚动 | `test/architecture-guardrails.test.cjs` ⑪（`pnpm test`）检查重复订阅、读取目录和占位行，`test/helpers/pwa-startup.mjs` 在真实页面检查可操作性和稳定性（手动联调） |
