@@ -2162,6 +2162,65 @@ test('header does not mirror the next remote row when the first visible row is r
   for (const stop of cleanups) stop()
 })
 
+test('header ignores a newly promoted anchor row glide until a fresh glide starts after the old one finishes', async (t) => {
+  const env = setupEnvironment(t)
+  const fixture = makeAnimationSidebarFixture(env.doc, { remoteCount: 2 })
+  const { cleanups, header, sessList } = await installAnimationSidebar(t, env, fixture)
+  const firstSection = fixture.remoteSections[0]
+  const secondSection = fixture.remoteSections[1]
+  const secondRow = fixture.remoteRows[1]
+  assert.equal(header.nextElementSibling, firstSection)
+
+  // Removing the first remote row promotes the second row as the new anchor.
+  // AnimatedRows starts its 200ms FLIP glide on that row.
+  fixture.tree.removeChild(firstSection)
+  const leftoverSource = secondRow.animate(
+    [
+      { transform: 'translate(0px, -40px)', opacity: 0.5 },
+      { transform: 'translate(0px, 0px)', opacity: 1 },
+    ],
+    { duration: 200, easing: 'ease-out' },
+  )
+  await flush()
+
+  assert.equal(header.nextElementSibling, secondSection)
+  assert.equal(header.parentElement, fixture.tree)
+  assert.equal(headerAnimationCalls(env, header).length, 0, 'anchor change must not mirror the promoted row glide')
+  assert.equal(leftoverSource.cancelled, false)
+
+  // A session catalog update mid-flight re-runs syncDom with the same anchor
+  // while the leftover glide is still running: the header must keep ignoring it.
+  sessList.fire()
+  await flush()
+  assert.equal(headerAnimationCalls(env, header).length, 0)
+  assert.equal(leftoverSource.cancelled, false)
+
+  // Once the leftover glide finishes, a new local expand animation on the
+  // anchor row is mirrored normally.
+  leftoverSource.finish()
+  addLocalSessionRow(fixture, 'fresh')
+  const freshSource = secondRow.animate(
+    [
+      { transform: 'translate(0px, 24px)', opacity: 0.5 },
+      { transform: 'translate(0px, 0px)', opacity: 1 },
+    ],
+    { duration: 200, easing: 'ease-out' },
+  )
+  await flush()
+
+  const calls = headerAnimationCalls(env, header)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].keyframes, [
+    { transform: 'translate(0px, 24px)' },
+    { transform: 'translate(0px, 0px)' },
+  ])
+  assert.deepEqual(calls[0].options, { duration: 200, easing: 'ease-out' })
+  assert.equal(freshSource.listenerCount(), 2)
+  assert.equal(leftoverSource.listenerCount(), 0)
+
+  for (const stop of cleanups) stop()
+})
+
 test('header ignores opacity-only and transform-less row animations', async (t) => {
   const env = setupEnvironment(t)
   const fixture = makeAnimationSidebarFixture(env.doc, { remoteCount: 1 })

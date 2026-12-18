@@ -495,6 +495,7 @@ export function installRemoteWorkspaceSidebar(
     let headerAnim: Animation | undefined
     let syncedHeaderSourceAnim: Animation | undefined
     let syncedHeaderSourceCleanup: (() => void) | undefined
+    let ignoredHeaderSourceAnim: Animation | undefined
     let statusUnsub: (() => void) | undefined
     let offViewport: (() => void) | undefined
     let timer: ReturnType<typeof setInterval> | undefined
@@ -602,9 +603,15 @@ export function installRemoteWorkspaceSidebar(
       }
       const glide = findRowGlideAnimation(anchorRow)
       if (glide === undefined) {
+        ignoredHeaderSourceAnim = undefined
         cancelHeaderAnimation()
         return
       }
+      if (glide.source === ignoredHeaderSourceAnim) {
+        cancelHeaderAnimation()
+        return
+      }
+      ignoredHeaderSourceAnim = undefined
       if (glide.source === syncedHeaderSourceAnim) return
       cancelHeaderAnimation()
       let animation: Animation
@@ -766,6 +773,7 @@ export function installRemoteWorkspaceSidebar(
       }
       pruneTitleHosts(keepRows?.titleHosts)
       pruneTitleSlots(keepRows?.titleSlots)
+      ignoredHeaderSourceAnim = undefined
       cancelHeaderAnimation()
       headerAnchorRow = undefined
       headerEl?.remove()
@@ -794,6 +802,7 @@ export function installRemoteWorkspaceSidebar(
       pruneTitleSlots()
       ensureStatusSubscription(false)
       ensureTimer(false)
+      ignoredHeaderSourceAnim = undefined
       cancelHeaderAnimation()
       headerAnchorRow = undefined
       titleRestores.clear()
@@ -1605,10 +1614,12 @@ export function installRemoteWorkspaceSidebar(
             if (parent !== null && firstVisibleRow === prevAnchorRow && prevHeaderNext === anchor) {
               syncHeaderAnimation(firstVisibleRow)
             } else {
+              ignoredHeaderSourceAnim = findRowGlideAnimation(firstVisibleRow)?.source
               cancelHeaderAnimation()
             }
             headerAnchorRow = firstVisibleRow
           } else {
+            ignoredHeaderSourceAnim = undefined
             cancelHeaderAnimation()
             headerAnchorRow = undefined
             headerEl?.remove()
@@ -1687,6 +1698,7 @@ export function installRemoteWorkspaceSidebar(
         observedMount = undefined
         const tree = treeEl
         treeEl = undefined
+        ignoredHeaderSourceAnim = undefined
         cancelHeaderAnimation()
         headerAnchorRow = undefined
         cleanupDecorations(tree)
@@ -1758,6 +1770,7 @@ export function installRemoteWorkspaceSidebar(
       observedMount = undefined
       const tree = treeEl
       treeEl = undefined
+      ignoredHeaderSourceAnim = undefined
       cancelHeaderAnimation()
       headerAnchorRow = undefined
       cleanupDecorations(tree)

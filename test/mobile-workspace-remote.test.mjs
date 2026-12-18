@@ -10,6 +10,7 @@ import {
 } from '../src/client/mobile-workspace-list.ts'
 import { HOME_CSS } from '../src/client/styles/home.css.ts'
 import { en, zh } from '../src/client/locales.ts'
+import { SESSION_LIST_CACHE_KEY } from '../src/client/session-list-cache.ts'
 
 const ROOT = join(import.meta.dirname, '..')
 const WORKSPACE_TITLE_STORAGE_KEY = 'dsh-mobile-nav.workspace-title'
@@ -625,7 +626,10 @@ function makeStorage(initial = {}) {
 
 function renderHarness(input) {
   const { windowStub, documentStub } = makeBrowserGlobals({ phone: input.phone ?? true })
-  const { data, storage } = makeStorage(input.savedTitle === undefined ? {} : { [WORKSPACE_TITLE_STORAGE_KEY]: input.savedTitle })
+  const initialStorage = {}
+  if (input.savedTitle !== undefined) initialStorage[WORKSPACE_TITLE_STORAGE_KEY] = input.savedTitle
+  if (input.cachedSessions !== undefined) initialStorage[SESSION_LIST_CACHE_KEY] = JSON.stringify(input.cachedSessions)
+  const { data, storage } = makeStorage(initialStorage)
   const fetched = []
   const fetchStub = (url, init) => {
     if (url === '/_dsh/mobile-nav/client-config') return Promise.resolve({ ok: false })
@@ -639,6 +643,8 @@ function renderHarness(input) {
   const prevDocument = globalThis.document
   const prevLocalStorage = globalThis.localStorage
   const prevFetch = globalThis.fetch
+  const prevHistory = globalThis.history
+  const prevLocation = globalThis.location
   const realSetTimeout = globalThis.setTimeout
   const realClearTimeout = globalThis.clearTimeout
   let timerClock = 0
@@ -659,6 +665,16 @@ function renderHarness(input) {
   Object.defineProperty(globalThis, 'document', { value: documentStub, configurable: true, writable: true })
   Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true, writable: true })
   globalThis.fetch = fetchStub
+  Object.defineProperty(globalThis, 'location', { value: { href: 'https://example.test/' }, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'history', {
+    value: {
+      pushed: [],
+      pushState(state, _title, url) { this.pushed.push({ state, url }) },
+      back() {},
+    },
+    configurable: true,
+    writable: true,
+  })
 
   const runtime = createHookRuntime()
   const home = loadMobileHomeModule(runtime, makeJsxRuntime(), windowStub)
@@ -672,7 +688,7 @@ function renderHarness(input) {
     show() {},
   }
   const started = []
-  const sessionsSnapshot = { ids: [], byId: {}, phase: 'ready' }
+  const sessionsSnapshot = input.sessions ?? { ids: [], byId: {}, phase: 'ready' }
   const workspacesSnapshot = {
     items: input.workspaces ?? [],
     archivedSessionIds: [],
@@ -721,8 +737,12 @@ function renderHarness(input) {
     else Object.defineProperty(globalThis, 'localStorage', { value: prevLocalStorage, configurable: true, writable: true })
     if (prevFetch === undefined) delete globalThis.fetch
     else globalThis.fetch = prevFetch
+    if (prevHistory === undefined) delete globalThis.history
+    else Object.defineProperty(globalThis, 'history', { value: prevHistory, configurable: true, writable: true })
+    if (prevLocation === undefined) delete globalThis.location
+    else Object.defineProperty(globalThis, 'location', { value: prevLocation, configurable: true, writable: true })
   }
-  return { render, cleanup, fetched, actions, data, started, windowStub, home, workspacesSnapshot, advanceTime }
+  return { render, cleanup, fetched, actions, data, started, windowStub, home, workspacesSnapshot, sessionsSnapshot, advanceTime }
 }
 
 const WS_ITEM = (workspaceId, title, sessionIds = []) => ({
@@ -734,7 +754,20 @@ const WS_ITEM = (workspaceId, title, sessionIds = []) => ({
   updatedAt: '',
 })
 
+const SESSION_ROW = (id, displayTitle, updatedAt = 1000) => ({
+  id,
+  title: displayTitle,
+  displayTitle,
+  running: false,
+  blank: false,
+  updatedAt,
+})
+
 const byMobileNav = (nav) => (node) => node.props?.['data-mobile-nav'] === nav
+const homeRowTitles = (tree) => findAll(
+  tree,
+  (node) => typeof node.type === 'function' && node.type.name === 'SwipeRow',
+).map((swipe) => textOf(findOne(swipe.props.children(() => {}), byMobileNav('home-row-title'))))
 
 test('MobileHome local-only: no remote-status request, no remote section header, plain switcher', () => {
   const harness = renderHarness({
@@ -981,5 +1014,184 @@ test('MobileHome remote arrival grace: waits across the local baseline gap, keep
     assert.equal(textOf(findOne(tree, byMobileNav('ws-switch'))), '全部')
   } finally {
     localMissing.cleanup()
+  }
+})
+
+test('MobileHome remote arrival grace: hides local rows, waits busy without empty state, and gates the FAB', () => {
+  const remoteId = `zr~${SERVER_IDS.offline}~ws-grace-ui`
+  const local = WS_ITEM('local-1', '本地项目', ['local-s1'])
+  const harness = renderHarness({
+    selected: remoteId,
+    workspaces: [local],
+    workspacesPhase: 'ready',
+    savedTitle: 'mac-mini · 零星杂活（离线）',
+    sessions: {
+      ids: ['local-s1'],
+      byId: { 'local-s1': SESSION_ROW('local-s1', '本地会话') },
+      phase: 'ready',
+    },
+  })
+  try {
+    let tree = harness.render()
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch-name'))), '零星杂活')
+    assert.deepEqual(homeRowTitles(tree), [], 'local sessions must not show under a pinned remote workspace title')
+    assert.equal(findOne(tree, byMobileNav('home')).props['aria-busy'], true)
+    assert.equal(findAll(tree, byMobileNav('home-empty')).length, 0, 'grace wait must not flash the empty state')
+
+    findOne(tree, byMobileNav('home-fab')).props.onClick()
+    assert.equal(harness.started.length, 0, 'FAB must not silently start a session in the local workspace during grace')
+    tree = harness.render()
+    assert.equal(textOf(findOne(tree, byMobileNav('home-sheet-title'))), '选择工作区开始')
+    assert.deepEqual(
+      findAll(tree, byMobileNav('home-sheet-item')).map((item) => textOf(item)),
+      ['本地项目'],
+    )
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MobileHome remote arrival grace: shows only cached sessions matching the pinned remote workspace and preserves the cache', () => {
+  const remoteId = `zr~${SERVER_IDS.offline}~ws-grace-cache`
+  const local = WS_ITEM('local-1', '本地项目', ['local-s1'])
+  const cachedSessions = [
+    { id: 'cached-remote', displayTitle: '远程缓存会话', updatedAt: 5000, workspaceIds: [remoteId] },
+    { id: 'cached-local', displayTitle: '本地缓存会话', updatedAt: 6000, workspaceIds: ['local-1'] },
+  ]
+  const harness = renderHarness({
+    selected: remoteId,
+    workspaces: [local],
+    workspacesPhase: 'ready',
+    savedTitle: 'mac-mini · 零星杂活（离线）',
+    cachedSessions,
+    sessions: {
+      ids: ['local-s1'],
+      byId: { 'local-s1': SESSION_ROW('local-s1', '本地会话') },
+      phase: 'ready',
+    },
+  })
+  try {
+    const tree = harness.render()
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch-name'))), '零星杂活')
+    assert.deepEqual(homeRowTitles(tree), ['远程缓存会话'])
+    assert.equal(findOne(tree, byMobileNav('home')).props['aria-busy'], false)
+    assert.deepEqual(
+      JSON.parse(harness.data.get(SESSION_LIST_CACHE_KEY)).map((row) => row.id),
+      ['cached-remote', 'cached-local'],
+      'waiting for the remote workspace must not overwrite the cached catalog with local-only rows',
+    )
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MobileHome remote arrival: rows and FAB switch to the arrived remote workspace', () => {
+  const remoteId = `zr~${SERVER_IDS.offline}~ws-arrived`
+  const local = WS_ITEM('local-1', '本地项目', ['local-s1'])
+  const remote = WS_ITEM(remoteId, 'mac-mini · 零星杂活（离线）', ['remote-s1'])
+  const harness = renderHarness({
+    selected: remoteId,
+    workspaces: [local],
+    workspacesPhase: 'ready',
+    savedTitle: 'mac-mini · 零星杂活（离线）',
+    sessions: {
+      ids: ['remote-s1', 'local-s1'],
+      byId: {
+        'local-s1': SESSION_ROW('local-s1', '本地会话', 2000),
+        'remote-s1': SESSION_ROW('remote-s1', '远程会话', 3000),
+      },
+      phase: 'ready',
+    },
+  })
+  try {
+    let tree = harness.render()
+    assert.deepEqual(homeRowTitles(tree), [])
+
+    harness.workspacesSnapshot.items = [local, remote]
+    tree = harness.render()
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch-name'))), '零星杂活')
+    assert.deepEqual(homeRowTitles(tree), ['远程会话'])
+    assert.equal(findOne(tree, byMobileNav('home')).props['aria-busy'], false)
+
+    findOne(tree, byMobileNav('home-fab')).props.onClick()
+    assert.deepEqual(harness.started, [remoteId], 'FAB starts a session in the arrived remote workspace')
+    tree = harness.render()
+    assert.equal(findAll(tree, byMobileNav('home-sheet-title')).length, 0)
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MobileHome remote arrival grace expiry falls back to all and shows local rows', () => {
+  const remoteId = `zr~${SERVER_IDS.offline}~ws-expired`
+  const local = WS_ITEM('local-1', '本地项目', ['local-s1'])
+  const harness = renderHarness({
+    selected: remoteId,
+    workspaces: [local],
+    workspacesPhase: 'ready',
+    savedTitle: 'mac-mini · 零星杂活（离线）',
+    sessions: {
+      ids: ['local-s1'],
+      byId: { 'local-s1': SESSION_ROW('local-s1', '本地会话') },
+      phase: 'ready',
+    },
+  })
+  try {
+    let tree = harness.render()
+    assert.deepEqual(homeRowTitles(tree), [])
+    harness.advanceTime(2999)
+    tree = harness.render()
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch-name'))), '零星杂活')
+    assert.deepEqual(homeRowTitles(tree), [])
+
+    harness.advanceTime(1)
+    harness.render()
+    tree = harness.render()
+    assert.deepEqual(harness.actions.filters, ['all'])
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch'))), '全部')
+    assert.equal(findAll(tree, byMobileNav('ws-switch-name')).length, 0)
+    assert.deepEqual(homeRowTitles(tree), ['本地会话'])
+    assert.equal(findOne(tree, byMobileNav('home')).props['aria-busy'], false)
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MobileHome desktop browser (phone=false) never resets workspace selection or overwrites the cached title', () => {
+  const remoteId = `zr~${SERVER_IDS.offline}~ws-desktop`
+  const local = WS_ITEM('local-1', '本地项目', ['local-s1'])
+
+  const missingRemote = renderHarness({
+    phone: false,
+    selected: remoteId,
+    workspaces: [local],
+    workspacesPhase: 'ready',
+    savedTitle: 'mac-mini · 零星杂活（离线）',
+  })
+  try {
+    assert.equal(missingRemote.render(), null)
+    missingRemote.advanceTime(3000)
+    assert.equal(missingRemote.render(), null)
+    assert.equal(missingRemote.actions.filters.length, 0, 'desktop browser must not reset the phone workspace selection')
+    assert.equal(missingRemote.data.get(WORKSPACE_TITLE_STORAGE_KEY), 'mac-mini · 零星杂活（离线）')
+  } finally {
+    missingRemote.cleanup()
+  }
+
+  const existingWorkspace = renderHarness({
+    phone: false,
+    selected: 'local-1',
+    workspaces: [local],
+    workspacesPhase: 'ready',
+    savedTitle: '手机端缓存标题',
+  })
+  try {
+    assert.equal(existingWorkspace.render(), null)
+    existingWorkspace.advanceTime(3000)
+    assert.equal(existingWorkspace.render(), null)
+    assert.equal(existingWorkspace.actions.filters.length, 0)
+    assert.equal(existingWorkspace.data.get(WORKSPACE_TITLE_STORAGE_KEY), '手机端缓存标题', 'desktop browser must not overwrite the cached title')
+  } finally {
+    existingWorkspace.cleanup()
   }
 })

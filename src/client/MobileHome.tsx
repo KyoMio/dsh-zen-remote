@@ -605,11 +605,13 @@ export function MobileHome({
   const selectedWorkspaceMissing = pinned !== null && pinned !== 'all' && workspacesLoaded && selectedWorkspace === undefined
   const missingSavedWorkspace = selectedWorkspaceMissing
     && (!pinnedIsRemote || (pinned !== null && remoteGraceExpiredFor === pinned))
+  const awaitingRemoteWorkspace = pinnedIsRemote && selectedWorkspaceMissing && !missingSavedWorkspace
   const selected: WorkspaceId | 'all' = missingSavedWorkspace ? 'all' : (pinned ?? 'all')
   const needsRemoteWorkspaceStatus = shouldSubscribeRemoteWorkspaceStatus(workspaces.items)
   const remoteStatusView = useRemoteWorkspaceStatusView(phone && needsRemoteWorkspaceStatus)
 
   useEffect(() => {
+    if (!phone) return
     if (!selectedWorkspaceMissing) {
       if (remoteGraceExpiredFor !== null) setRemoteGraceExpiredFor(null)
       return
@@ -620,15 +622,16 @@ export function MobileHome({
     const timer = setTimeout(() => setRemoteGraceExpiredFor(remoteId), REMOTE_WORKSPACE_ARRIVAL_GRACE_MS)
     ;(timer as { unref?: () => void }).unref?.()
     return () => clearTimeout(timer)
-  }, [selectedWorkspaceMissing, pinned, remoteGraceExpiredFor])
+  }, [phone, selectedWorkspaceMissing, pinned, remoteGraceExpiredFor])
 
   useEffect(() => {
+    if (!phone) return
     if (selectedWorkspace !== undefined) {
       writeSavedWorkspaceTitle(selectedWorkspace.title)
     } else if (missingSavedWorkspace) {
       actions.filter('all')
     }
-  }, [selectedWorkspace, missingSavedWorkspace, actions])
+  }, [phone, selectedWorkspace, missingSavedWorkspace, actions])
 
   const hiddenFilterWorkspaceIds = useMemo(() => {
     if (!hideInactiveRemote) return new Set<string>()
@@ -676,10 +679,10 @@ export function MobileHome({
   }, [sessions.ids, sessions.byId, current, workspaces.archivedSessionIds])
 
   const rows = useMemo(() => {
-    if (selectedWorkspace === undefined) return allVisibleRows
+    if (selectedWorkspace === undefined) return selected === 'all' ? allVisibleRows : []
     const scope = new Set(selectedWorkspace.sessionIds)
     return allVisibleRows.filter((row) => scope.has(row.id))
-  }, [allVisibleRows, selectedWorkspace])
+  }, [allVisibleRows, selected, selectedWorkspace])
 
   const cachedAll = useMemo(() => readCachedSessionRows(), [])
   const [cacheExpired, setCacheExpired] = useState(false)
@@ -701,7 +704,7 @@ export function MobileHome({
 
   const lastCacheDigestRef = useRef<string>('')
   useEffect(() => {
-    if (!liveCatalogReady) return
+    if (!liveCatalogReady || awaitingRemoteWorkspace) return
     const wsBySession = new Map<SessionId, string[]>()
     for (const ws of workspaces.items) {
       for (const sid of ws.sessionIds) {
@@ -730,10 +733,11 @@ export function MobileHome({
     if (digest === lastCacheDigestRef.current) return
     lastCacheDigestRef.current = digest
     writeCachedSessionRows(snapshot)
-  }, [liveCatalogReady, workspaces.items, allVisibleRows, pending, t])
+  }, [liveCatalogReady, awaitingRemoteWorkspace, workspaces.items, allVisibleRows, pending, t])
 
+  const showCachedRows = useCached || (awaitingRemoteWorkspace && cachedAll.length > 0)
   const displayRows = useMemo(() => {
-    if (useCached) {
+    if (showCachedRows) {
       return filterCachedSessionRows(cachedAll, selected).map((c) => {
         const out: {
           id: SessionId
@@ -769,7 +773,7 @@ export function MobileHome({
       if (status !== undefined) out.status = status
       return out
     })
-  }, [useCached, cachedAll, selected, rows, pending, t])
+  }, [showCachedRows, cachedAll, selected, rows, pending, t])
 
   // The session header's back button (session scope) cannot hold this
   // store directly — a handle mounts under exactly one scope, and this one
@@ -942,7 +946,8 @@ export function MobileHome({
 
   // Only the initial launch observes this flag. A cached catalog uses the
   // same interactive rows as a live one, including the workspace filter.
-  const waitingForRows = !liveCatalogReady && !cacheExpired && !(useCached && displayRows.length > 0)
+  const waitingForRows = (!liveCatalogReady && !cacheExpired && !(useCached && displayRows.length > 0))
+    || (awaitingRemoteWorkspace && displayRows.length === 0)
   const lang: SidebarLang = normalizeSidebarLang(t('allWorkspaces') === 'All' ? 'en' : 'zh')
   const topBarWorkspace = resolveMobileTopBarWorkspace({
     selected,
@@ -1216,6 +1221,10 @@ export function MobileHome({
         aria-label={t('newSession')}
         title={t('newSession')}
         onClick={() => {
+          if (awaitingRemoteWorkspace) {
+            setSheet('new-session')
+            return
+          }
           const action = decideNewSessionAction(
             selectedWorkspace?.workspaceId,
             workspaces.items.map((item) => item.workspaceId),
