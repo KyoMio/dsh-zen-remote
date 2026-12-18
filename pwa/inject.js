@@ -371,6 +371,7 @@
     return txt.indexOf('Failed to load') !== -1 || txt.indexOf('web boot:') !== -1
   }
   var bootShell = null
+  var launchMetaPathCleared = false
   var waitPhase = 'starting'
   var bootGuardStopped = false
   var authLost = false
@@ -518,7 +519,8 @@
     var rawEdge = el.getAttribute('data-zr-edge') || ''
     var rawHome = el.getAttribute('data-zr-home') || ''
     var cache = el.getAttribute('data-zr-cache') || ''
-    var timingRaw = el.getAttribute('data-zr-timing') || navigationServerTiming()
+    var timingRaw = el.getAttribute('data-zr-timing') || ''
+    if (!timingRaw && !launchMetaPathCleared) timingRaw = navigationServerTiming()
     var timing = parseBootTiming(timingRaw)
     var timingHasPath = Boolean(timingRaw && (timing.path || timing.edge || timing.home))
     var path = 'lan'
@@ -528,6 +530,10 @@
       edge = timing.edge || ''
       home = timing.home || ''
       path = timing.path || (edge || home ? 'hosted' : 'lan')
+    } else if (launchMetaPathCleared) {
+      path = 'lan'
+      edge = ''
+      home = ''
     } else {
       path = rawPath || 'lan'
       edge = validRelayId(rawEdge) ? rawEdge : ''
@@ -536,7 +542,7 @@
     }
     if (timing.cache) cache = timing.cache
     if (path === 'lan') edge = home = ''
-    if (typeof el.setAttribute === 'function' && (timingHasPath || rawPath || rawEdge || rawHome)) {
+    if (typeof el.setAttribute === 'function' && !launchMetaPathCleared && (timingHasPath || rawPath || rawEdge || rawHome)) {
       setOrRemoveBootAttr(el, 'data-zr-path', path)
       setOrRemoveBootAttr(el, 'data-zr-edge', edge)
       setOrRemoveBootAttr(el, 'data-zr-home', home)
@@ -555,6 +561,7 @@
       var hasTimingPath = Boolean(parsed && (parsed.path || parsed.edge || parsed.home))
       var hasPathField = meta.path === 'hosted' || meta.path === 'lan'
       var clearPath = !serverTiming && !hasPathField && !validRelayId(meta.edge) && !validRelayId(meta.home)
+      launchMetaPathCleared = clearPath
       var path
       var edge
       var home
@@ -581,6 +588,8 @@
       setOrRemoveBootAttr(bootShell.el, 'data-zr-edge', edge)
       setOrRemoveBootAttr(bootShell.el, 'data-zr-home', home)
       if (meta.etag !== undefined) setOrRemoveBootAttr(bootShell.el, 'data-zr-etag', meta.etag)
+      if (meta.assets !== undefined) setOrRemoveBootAttr(bootShell.el, 'data-zr-assets', meta.assets)
+      if (meta.bootSig !== undefined) setOrRemoveBootAttr(bootShell.el, 'data-zr-boot-sig', meta.bootSig)
     }
     updateBootDebug()
     try {
@@ -733,30 +742,55 @@
     } catch (e) {}
     return ''
   }
+  function runningShellAssets() {
+    try {
+      if (bootShell && bootShell.el && typeof bootShell.el.getAttribute === 'function') {
+        var attr = bootShell.el.getAttribute('data-zr-assets') ||
+          bootShell.el.getAttribute('data-zr-asset-signature') ||
+          bootShell.el.getAttribute('data-zr-signature')
+        if (attr) return String(attr)
+      }
+      var meta = window.__DSH_PWA__ && window.__DSH_PWA__.launchMeta
+      if (meta && meta.assets) return String(meta.assets)
+    } catch (e) {}
+    return ''
+  }
+  function runningBootSig() {
+    try {
+      if (bootShell && bootShell.el && typeof bootShell.el.getAttribute === 'function') {
+        var attr = bootShell.el.getAttribute('data-zr-boot-sig') ||
+          bootShell.el.getAttribute('data-zr-boot') ||
+          bootShell.el.getAttribute('data-zr-boot-signature')
+        if (attr) return String(attr)
+      }
+      var meta = window.__DSH_PWA__ && window.__DSH_PWA__.launchMeta
+      if (meta && meta.bootSig) return String(meta.bootSig)
+    } catch (e) {}
+    return ''
+  }
   function isSameRunningShellVersion(detail) {
     if (!detail || typeof detail !== 'object') return false
     var compared = 0
+    if (typeof detail.assets === 'string' && detail.assets !== '') {
+      var ownAssets = runningShellAssets()
+      if (!ownAssets || ownAssets !== detail.assets) return false
+      compared += 1
+    }
     if (typeof detail.bootSig === 'string' && detail.bootSig !== '') {
-      var ownBoot = currentBootSig()
-      if (ownBoot) {
-        if (ownBoot !== detail.bootSig) return false
-        compared += 1
-      }
+      var ownBoot = currentBootSig() || runningBootSig()
+      if (!ownBoot || ownBoot !== detail.bootSig) return false
+      compared += 1
     }
     if (typeof detail.entry === 'string' && detail.entry !== '') {
       var ownEntry = normalizeVersionEntry(runningEntrySrc())
       var targetEntry = normalizeVersionEntry(detail.entry)
-      if (ownEntry) {
-        if (!targetEntry || ownEntry !== targetEntry) return false
-        compared += 1
-      }
+      if (!ownEntry || !targetEntry || ownEntry !== targetEntry) return false
+      compared += 1
     }
     if (typeof detail.etag === 'string' && detail.etag !== '') {
       var ownEtag = runningShellEtag()
-      if (ownEtag) {
-        if (ownEtag !== detail.etag) return false
-        compared += 1
-      }
+      if (!ownEtag || ownEtag !== detail.etag) return false
+      compared += 1
     }
     return compared > 0
   }
@@ -783,6 +817,13 @@
 
   // Retain the gateway's element when detached. A later blank page or a
   // lost pairing reuses its status, action and theme without a second layer.
+  function clearOfflineRetryBackoff() {
+    try {
+      if (typeof sessionStorage !== 'undefined' && typeof sessionStorage.removeItem === 'function') {
+        sessionStorage.removeItem('dsh_offline_retry')
+      }
+    } catch (e) {}
+  }
   function startBootShell(el) {
     if (!el || !isNonDesktop || isDesktopWidth() || bootShell) return false
     var msg = document.getElementById(BOOT_ID + '-msg')
@@ -790,6 +831,7 @@
     if (!msg || !action) return false
     bootShell = { el: el, msg: msg, action: action, initial: msg.textContent, debug: document.getElementById(BOOT_ID + '-debug') }
     action.addEventListener('click', function () {
+      clearOfflineRetryBackoff()
       if (authLost) location.replace('/')
       else retryFromNetwork()
     })
@@ -901,11 +943,7 @@
   function onUiMounted() {
     stopBootGuard()
     clearPostMountBlankTimers()
-    try {
-      if (typeof sessionStorage !== 'undefined' && typeof sessionStorage.removeItem === 'function') {
-        sessionStorage.removeItem('dsh_offline_retry')
-      }
-    } catch (e) {}
+    clearOfflineRetryBackoff()
     if (!wsObserved || wsReady) markShellWarmReady('ui')
     if (bootShell) bootShell.el.remove()
     reportPwaDiag('ui-mounted', '')

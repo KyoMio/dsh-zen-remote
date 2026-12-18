@@ -1702,7 +1702,10 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
     vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
     win.document.readyState = 'interactive'
     for (const fn of docListeners.readystatechange || []) fn()
-    const emitSw = (type) => { for (const fn of swListeners.message || []) fn({ data: { type } }) }
+    const emitSw = (type, detail) => {
+      const data = Object.assign({ type }, detail || {})
+      for (const fn of swListeners.message || []) fn({ data })
+    }
     const notify = () => { for (const obs of observers) { if (!obs.disconnected) obs.cb() } }
     const tick = () => { for (const iv of intervals) { if (!iv.cleared) iv.fn() } }
     return { body, home, head, win, navigations, emitSw, notify, tick, findById, observers, posted, winListeners, docListeners, scriptEl }
@@ -1789,6 +1792,54 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
   preMount.home.setAttribute('aria-hidden', 'false')
   preMount.notify()
   assert.deepStrictEqual(preMount.navigations, ['/?__dsh_pwa_retry=1'], 'pending pre-mount update reloads after the throttle window')
+
+  // Style URL changed without an ETag: the receiver compares the assets signature strictly.
+  const styleOnly = await buildFixture('zh', true)
+  const styleBoot = {
+    rev: 'g-style-version',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  styleOnly.win.__DSH_BOOT__ = styleBoot
+  styleOnly.win.__DSH_PWA__.launchMeta = { assets: 'https://d.example/assets/style-Abc12345.css' }
+  const styleBootSig = JSON.stringify({
+    rev: 'g-style-version',
+    release: null,
+    entries: [['pkg-a', 'aaaa1111', 'plugins/??pkg-a/client.js&rev=aaaa1111']],
+    batches: [['application', 'plugins/??pkg-a/client.js&rev=aaaa1111', 'aaaa1111', ['pkg-a']]]
+  })
+  styleOnly.emitSw('dsh-pwa-shell-updated', {
+    assets: 'https://d.example/assets/style-Zzz98765.css',
+    bootSig: styleBootSig,
+    entry: styleOnly.scriptEl.src,
+    etag: ''
+  })
+  assert.deepStrictEqual(styleOnly.navigations, ['/?__dsh_pwa_retry=1'],
+    'a style URL change with no ETag reloads instead of matching same version')
+
+  // ETag changed while the running page has no ETag: missing own ETag must be a mismatch.
+  const etagOnly = await buildFixture('zh', true)
+  const etagBoot = {
+    rev: 'g-etag-version',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  etagOnly.win.__DSH_BOOT__ = etagBoot
+  etagOnly.win.__DSH_PWA__.launchMeta = { assets: 'https://d.example/assets/style-Abc12345.css' }
+  const etagBootSig = JSON.stringify({
+    rev: 'g-etag-version',
+    release: null,
+    entries: [['pkg-a', 'aaaa1111', 'plugins/??pkg-a/client.js&rev=aaaa1111']],
+    batches: [['application', 'plugins/??pkg-a/client.js&rev=aaaa1111', 'aaaa1111', ['pkg-a']]]
+  })
+  etagOnly.emitSw('dsh-pwa-shell-updated', {
+    assets: 'https://d.example/assets/style-Abc12345.css',
+    bootSig: etagBootSig,
+    entry: etagOnly.scriptEl.src,
+    etag: 'W/"new-etag"'
+  })
+  assert.deepStrictEqual(etagOnly.navigations, ['/?__dsh_pwa_retry=1'],
+    'missing running-page ETag is a mismatch even when bootSig, entry and assets match')
 })
 
 test('gateway: plugin-delta rejects cross-chunk oversized bodies, dedupes entries and enforces aggregate limits', async () => {
@@ -4252,6 +4303,7 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
   }
   const storage = new Map()
   const removedSessionKeys = []
+  let navTiming = []
   const win = {
     location: { origin: 'https://d.example', pathname: '/', search: '', replace: (u) => navigations.push(u) },
     matchMedia: (query) => ({ matches: query.includes('767px') && !query.includes('min-width') }),
@@ -4294,6 +4346,9 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
     Object,
     JSON,
     Promise,
+    performance: {
+      getEntriesByType: (type) => type === 'navigation' ? [{ serverTiming: navTiming }] : []
+    },
     setTimeout: (fn, ms) => { const entry = { fn, ms, cleared: false }; timers.push(entry); return timers.length },
     clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true },
     setInterval: (fn, ms) => { const entry = { fn, ms, cleared: false }; intervals.push(entry); return intervals.length },
@@ -4319,8 +4374,10 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
   assert.strictEqual(retry.hidden, false)
   assert.strictEqual(retry.disabled, false)
   // Manual retry shows a busy state and unlocks after 6s.
+  storage.set('dsh_offline_retry', '3')
   retry.listeners.click[0]()
   assert.deepStrictEqual(navigations, ['/?__dsh_pwa_retry=1'])
+  assert.strictEqual(storage.has('dsh_offline_retry'), false, 'manual boot-shell retry clears persisted offline backoff')
   assert.strictEqual(retry.disabled, true)
   assert.strictEqual(retry.textContent, '正在重试…')
   retry.listeners.click[0]()
@@ -4349,11 +4406,17 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
   assert.strictEqual(boot.getAttribute('data-zr-edge'), null, 'stale hosted edge id is cleared')
   assert.strictEqual(boot.getAttribute('data-zr-home'), null, 'stale hosted home id is cleared')
   assert.strictEqual(boot.getAttribute('data-zr-path'), 'lan')
+  navTiming = [
+    { name: 'zr-edge', description: 'old-edge' },
+    { name: 'zr-home', description: 'old-home' },
+    { name: 'zr-path', description: 'hosted' }
+  ]
   swEmit({ type: 'dsh-pwa-launch-meta', cache: 'cached', serverTiming: '', path: '', edge: '', home: '', etag: 'W/"x"' })
   assert.strictEqual(boot.getAttribute('data-zr-edge'), null)
   assert.strictEqual(boot.getAttribute('data-zr-home'), null)
   assert.strictEqual(boot.getAttribute('data-zr-path'), null, 'a timing-less 304 launch-meta clears data-zr-path')
   assert.strictEqual(boot.getAttribute('data-zr-timing'), null, 'a timing-less 304 launch-meta clears data-zr-timing')
+  assert.strictEqual(debug.textContent, 'LAN · 缓存命中', 'authoritative timing clear never re-reads old navigation timing')
   // Mount real UI then simulate a short blank during a session switch.
   const home = makeEl('div')
   home.setAttribute('data-mobile-nav', 'home')

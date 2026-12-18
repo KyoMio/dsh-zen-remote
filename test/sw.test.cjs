@@ -121,6 +121,22 @@ function dispatchFetch(sw, req) {
     }
   })
 }
+function dispatchFetchEvent(sw, req, extra) {
+  let respondedWith
+  const waitPromises = []
+  sw.listeners.fetch(Object.assign({
+    request: req,
+    respondWith: (p) => { respondedWith = Promise.resolve(p) },
+    waitUntil: (p) => { waitPromises.push(Promise.resolve(p)) }
+  }, extra || {}))
+  return Object.assign(Promise.resolve(respondedWith), {
+    waitUntilDone: async () => {
+      const r = await respondedWith
+      await Promise.all(waitPromises)
+      return r
+    }
+  })
+}
 
 // A cached marker plus the Content-Type the real response would carry;
 // cacheFirst refuses to store anything that is not the payload its URL claims.
@@ -4542,4 +4558,392 @@ test('offline.html: hosted auto-redirect failures inherit persistent 5/10/20/30s
   const inheritedPending = inherited.autoTimers.filter((t) => !t.cleared)
   assert.strictEqual(inheritedPending.length, 1)
   assert.ok(inheritedPending[0].ms >= 8000 && inheritedPending[0].ms <= 12000, 'a reloaded offline page inherits the persisted backoff step')
+})
+
+test('sw: first-visit ready/warm messages without launchId recover the real clientId and populate NAV_CACHE', async () => {
+  const manifest = {
+    rev: 'g-first-visit',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const html = manifestHtml(manifest)
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      return new Response(html, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"first-visit"' }
+      })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  }, { autoWarmReady: false })
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-shell-ready', assets: [] },
+    source: { id: 'client-first' },
+    waitUntil: () => {}
+  })
+  assert.strictEqual(rootCalls, 0)
+  sw.listeners.message({
+    data: { type: 'dsh-warm-shell', entry: ORIGIN + '/assets/index-HashOne1.js', bootSig: '' },
+    source: { id: 'client-other' },
+    waitUntil: () => {}
+  })
+  for (let i = 0; i < 6; i += 1) await new Promise((resolve) => setImmediate(resolve))
+  assert.strictEqual(rootCalls, 0, 'a different clientId cannot bind to the first-visit ready state')
+  let warmDone
+  sw.listeners.message({
+    data: { type: 'dsh-warm-shell', entry: ORIGIN + '/assets/index-HashOne1.js', bootSig: '' },
+    source: { id: 'client-first' },
+    waitUntil: (p) => { warmDone = p }
+  })
+  await warmDone
+  assert.ok(rootCalls >= 1, 'the matching clientId recovers the implicit launch state and revalidates the root')
+  const cached = await (await sw.caches.open('dsh-mobile-pwa-nav-v6')).match('/__dsh_app_shell__')
+  assert.ok(cached, 'first-visit warm-shell writes the verified shell to NAV_CACHE')
+  assert.strictEqual(cached.headers.get('etag'), 'W/"first-visit"')
+})
+
+test('sw: launchIds carry a per-worker random prefix and never collide across a SW restart', async () => {
+  const manifest = {
+    rev: 'g-restart',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const html = manifestHtml(manifest)
+  const makeWorker = () => loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"restart"' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  }, { autoWarmReady: false })
+  const swOne = makeWorker()
+  const one = await dispatchFetch(swOne, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const oneId = ((await one.text()).match(/<meta name="dsh-pwa-launch-id" content="([^"]+)"/) || [])[1]
+  const swTwo = makeWorker()
+  const two = await dispatchFetch(swTwo, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const twoId = ((await two.text()).match(/<meta name="dsh-pwa-launch-id" content="([^"]+)"/) || [])[1]
+  assert.ok(oneId && twoId)
+  assert.notStrictEqual(oneId, twoId, 'a restarted SW instance never reuses a previous launchId')
+  assert.ok(oneId.indexOf('-') > 0 && twoId.indexOf('-') > 0, 'launchId includes the per-instance prefix')
+  assert.ok(oneId.split('-').slice(0, -1).join('-') !== twoId.split('-').slice(0, -1).join('-'))
+})
+
+test('sw: page A conflict recheck waits for A ready and is not released by newer page B ready', async () => {
+  const entry = { id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }
+  const manifest = {
+    rev: 'g-conflict-bind',
+    entries: [entry],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const html = manifestHtml(manifest)
+  const comboUrl = ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111'
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      const inm = req && req.headers && typeof req.headers.get === 'function' ? req.headers.get('if-none-match') : null
+      if (inm === 'W/"conf-a"') return new Response(null, { status: 304, headers: { ETag: 'W/"conf-a"' } })
+      return new Response(html, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"conf-b-' + rootCalls + '"' }
+      })
+    }
+    if (u === comboUrl) return new Response('conflict', { status: 409, headers: { 'Content-Type': 'application/json' } })
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  }, { autoWarmReady: false })
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  await navCache.put('/__dsh_app_shell__', new Response(html, {
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'X-DSH-SW-Shell': '1',
+      'X-DSH-SW-Assets': '',
+      ETag: 'W/"conf-a"'
+    }
+  }))
+  const launchA = dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }, { clientId: 'client-a' })
+  const textA = await (await launchA).text()
+  const idA = (textA.match(/<meta name="dsh-pwa-launch-id" content="([^"]+)"/) || [])[1]
+  const launchB = dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }, { clientId: 'client-b' })
+  const textB = await (await launchB).text()
+  const idB = (textB.match(/<meta name="dsh-pwa-launch-id" content="([^"]+)"/) || [])[1]
+  assert.ok(idA && idB && idA !== idB)
+  for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve))
+  const combo = dispatchFetchEvent(sw, { method: 'GET', url: comboUrl, mode: 'cors' }, { clientId: 'client-a' })
+  const comboRes = await combo
+  assert.strictEqual(comboRes.status, 409)
+  await comboRes.text()
+  for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve))
+  assert.ok(rootCalls >= 3, 'the conflict recheck fetched a fresh shell')
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-shell-ready', assets: [] },
+    source: { id: 'client-b' },
+    waitUntil: () => {}
+  })
+  for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve))
+  assert.ok(!sw.clientMessages.some((m) => m.type === 'dsh-pwa-entry-changed'),
+    'page B ready must not release page A conflict recheck')
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-shell-ready', assets: [] },
+    source: { id: 'client-a' },
+    waitUntil: () => {}
+  })
+  await combo.waitUntilDone()
+  assert.ok(sw.clientMessages.some((m) => m.type === 'dsh-pwa-entry-changed'),
+    'page A ready releases page A conflict recheck')
+  await launchA.waitUntilDone()
+  await launchB.waitUntilDone()
+})
+
+test('sw: a conflict recheck superseded by a forced retry while prewarming keeps C and suppresses B entry-changed', async () => {
+  const manifestA = {
+    rev: 'g-retry-a',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const manifestB = Object.assign({}, manifestA, { rev: 'g-retry-b' })
+  const manifestC = Object.assign({}, manifestA, { rev: 'g-retry-c' })
+  const htmlA = manifestHtml(manifestA)
+  const htmlB = manifestHtml(manifestB)
+  const htmlC = manifestHtml(manifestC)
+  const comboUrl = ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111'
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/?__dsh_pwa_retry=1') {
+      return new Response(htmlC, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"retry-c"' }
+      })
+    }
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      const inm = req && req.headers && typeof req.headers.get === 'function' ? req.headers.get('if-none-match') : null
+      if (inm === 'W/"retry-a"') return new Response(null, { status: 304, headers: { ETag: 'W/"retry-a"' } })
+      return new Response(htmlB, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"retry-b"' }
+      })
+    }
+    if (u === comboUrl) return new Response('conflict', { status: 409, headers: { 'Content-Type': 'application/json' } })
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  }, { autoWarmReady: false })
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  await navCache.put('/__dsh_app_shell__', new Response(htmlA, {
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'X-DSH-SW-Shell': '1',
+      'X-DSH-SW-Assets': '',
+      ETag: 'W/"retry-a"'
+    }
+  }))
+  const launchA = dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }, { clientId: 'client-a' })
+  const textA = await (await launchA).text()
+  const idA = (textA.match(/<meta name="dsh-pwa-launch-id" content="([^"]+)"/) || [])[1]
+  for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve))
+  const combo = dispatchFetchEvent(sw, { method: 'GET', url: comboUrl, mode: 'cors' }, { clientId: 'client-a' })
+  const comboRes = await combo
+  assert.strictEqual(comboRes.status, 409)
+  await comboRes.text()
+  for (let i = 0; i < 20; i += 1) {
+    const cachedB = await navCache.match('/__dsh_app_shell__')
+    if (cachedB && cachedB.headers.get('etag') === 'W/"retry-b"') break
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  const committedB = await navCache.match('/__dsh_app_shell__')
+  assert.strictEqual(committedB.headers.get('etag'), 'W/"retry-b"', 'conflict recheck B committed while prewarm waits for A')
+  const retry = dispatchFetchEvent(sw, {
+    method: 'GET',
+    url: ORIGIN + '/?__dsh_pwa_retry=1',
+    mode: 'navigate'
+  }, { clientId: 'client-c' })
+  const retryRes = await retry
+  const retryText = await retryRes.text()
+  const idC = (retryText.match(/<meta name="dsh-pwa-launch-id" content="([^"]+)"/) || [])[1]
+  assert.ok(idC)
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-shell-ready', assets: [] },
+    source: { id: 'client-c' },
+    waitUntil: () => {}
+  })
+  await retry.waitUntilDone()
+  const committedC = await navCache.match('/__dsh_app_shell__')
+  assert.strictEqual(committedC.headers.get('etag'), 'W/"retry-c"', 'forced retry C overwrote B')
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-shell-ready', assets: [] },
+    source: { id: 'client-a' },
+    waitUntil: () => {}
+  })
+  await combo.waitUntilDone()
+  const finalCached = await navCache.match('/__dsh_app_shell__')
+  assert.strictEqual(finalCached.headers.get('etag'), 'W/"retry-c"', 'releasing stale B prewarm keeps C in NAV_CACHE')
+  assert.ok((await finalCached.text()).includes('g-retry-c'))
+  assert.ok(!sw.clientMessages.some((m) => m.type === 'dsh-pwa-entry-changed'),
+    'superseded B never broadcasts entry-changed')
+})
+
+test('sw: plugin batch byte budget is shared across cached hits, delta chunks and direct fallback, and concat guards allocation', async () => {
+  function fakeCachedPart(buffer) {
+    const headers = {
+      get: (name) => String(name).toLowerCase() === 'content-type' ? 'text/javascript; charset=utf-8' : null
+    }
+    return { ok: true, status: 200, headers, body: null, async arrayBuffer() { return buffer } }
+  }
+  const huge = new ArrayBuffer(16 * 1024 * 1024)
+  const entries4 = Array.from({ length: 4 }, (_, i) => ({
+    id: 'pkg-' + i,
+    rev: (i + 1).toString(16).padStart(8, '0'),
+    url: 'plugins/??pkg-' + i + '/client.js&rev=' + (i + 1).toString(16).padStart(8, '0')
+  }))
+  const batch4Path = '/plugins/??' + entries4.map((e) => e.id + '/client.js').join(',') + '&rev=abc00001'
+  const batch4Url = ORIGIN + batch4Path
+  const manifest4 = {
+    rev: 'g-budget-direct',
+    entries: entries4,
+    batches: [{ phase: 'application', url: batch4Path, rev: 'abc00001', entries: entries4.map((e) => e.id) }]
+  }
+  const swDirect = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      return new Response(manifestHtml(manifest4), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    }
+    return new Response('/*tiny*/', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  await dispatchFetch(swDirect, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const pluginCache = await swDirect.caches.open('dsh-mobile-pwa-plugins-v1')
+  for (const entry of entries4.slice(0, 3)) {
+    await pluginCache.put(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev, fakeCachedPart(huge))
+  }
+  const directRes = await dispatchFetch(swDirect, { method: 'GET', url: batch4Url, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(directRes.status, 502, 'cached hits at the 48 MiB budget reject a direct missing part')
+  await directRes.text()
+
+  // Three cached 16 MiB parts have no misses; the final concat guard still rejects 48 MiB + separators.
+  const entries3 = entries4.slice(0, 3)
+  const batch3Path = '/plugins/??' + entries3.map((e) => e.id + '/client.js').join(',') + '&rev=abc00002'
+  const manifest3 = {
+    rev: 'g-budget-concat',
+    entries: entries3,
+    batches: [{ phase: 'application', url: batch3Path, rev: 'abc00002', entries: entries3.map((e) => e.id) }]
+  }
+  const swConcat = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      return new Response(manifestHtml(manifest3), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  await dispatchFetch(swConcat, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const concatCache = await swConcat.caches.open('dsh-mobile-pwa-plugins-v1')
+  for (const entry of entries3) {
+    await concatCache.put(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev, fakeCachedPart(huge))
+  }
+  const concatRes = await dispatchFetch(swConcat, { method: 'GET', url: ORIGIN + batch3Path, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(concatRes.status, 502, 'concat guard rejects a final buffer over the 48 MiB limit before allocation')
+  await concatRes.text()
+
+  // Five cached 9 MiB parts + a successful delta chunk share the same batch budget (45 + 2 + 2 MiB > 48 MiB).
+  const medium = new ArrayBuffer(9 * 1024 * 1024)
+  const entries8 = Array.from({ length: 8 }, (_, i) => ({
+    id: 'batch-' + i,
+    rev: (i + 1).toString(16).padStart(8, '0'),
+    url: 'plugins/??batch-' + i + '/client.js&rev=' + (i + 1).toString(16).padStart(8, '0')
+  }))
+  const batch8Path = '/plugins/??' + entries8.map((e) => e.id + '/client.js').join(',') + '&rev=abc00003'
+  const batch8Url = ORIGIN + batch8Path
+  const manifest8 = {
+    rev: 'g-budget-delta',
+    entries: entries8,
+    batches: [{ phase: 'application', url: batch8Path, rev: 'abc00003', entries: entries8.map((e) => e.id) }]
+  }
+  const missing3 = entries8.slice(5)
+  const partLen = 2 * 1024 * 1024
+  const deltaBody = new Uint8Array(partLen * 3 + 6)
+  deltaBody[partLen] = 10
+  deltaBody[partLen + 1] = 59
+  deltaBody[partLen + 2] = 10
+  deltaBody[partLen * 2 + 3] = 10
+  deltaBody[partLen * 2 + 4] = 59
+  deltaBody[partLen * 2 + 5] = 10
+  let deltaCalls = 0
+  let comboGets = 0
+  const swDelta = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      return new Response(manifestHtml(manifest8), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    }
+    if (u === ORIGIN + '/lan-gate/plugin-delta') {
+      deltaCalls += 1
+      return new Response(deltaBody, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/javascript; charset=utf-8',
+          'X-DSH-Part-Meta': JSON.stringify(missing3.map((e) => ({ id: e.id, rev: e.rev }))),
+          'X-DSH-Part-Lengths': [partLen, partLen, partLen].join(',')
+        }
+      })
+    }
+    if (u === batch8Url) {
+      comboGets += 1
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  await dispatchFetch(swDelta, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const deltaCache = await swDelta.caches.open('dsh-mobile-pwa-plugins-v1')
+  for (const entry of entries8.slice(0, 5)) {
+    await deltaCache.put(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev, fakeCachedPart(medium))
+  }
+  const deltaRes = await dispatchFetch(swDelta, { method: 'GET', url: batch8Url, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(deltaRes.status, 502, 'cached hits plus a successful delta chunk over budget fail')
+  await deltaRes.text()
+  assert.strictEqual(deltaCalls, 1)
+  assert.strictEqual(comboGets, 0, 'no oversized whole-combo fallback is issued')
+})
+
+test('sw: network and cached deliveries inject full launch version identity and style-only changes broadcast without ETag', async () => {
+  const manifest = {
+    rev: 'g-style-identity',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let styleUrl = '/assets/style-Abc12345.css'
+  const page = () => manifestHtml(manifest, '<link rel="stylesheet" href="' + styleUrl + '">')
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      return new Response(page(), {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8' }
+      })
+    }
+    if (u.endsWith('.css')) {
+      return new Response('body{}', { status: 200, headers: { 'Content-Type': 'text/css; charset=utf-8' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  const first = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const firstHtml = await first.text()
+  assert.match(firstHtml, /<div id="dsh-zen-boot"[^>]*data-zr-assets="[^"]*style-Abc12345\.css/)
+  assert.match(firstHtml, /<div id="dsh-zen-boot"[^>]*data-zr-boot-sig="[^"]*g-style-identity/)
+  assert.doesNotMatch(firstHtml, /data-zr-etag=/)
+  assert.ok(String(first.headers.get('x-dsh-sw-assets') || '').includes('style-Abc12345.css'))
+  sw.clientMessages.length = 0
+  styleUrl = '/assets/style-Zzz98765.css'
+  let warmDone
+  sw.listeners.message({ data: { type: 'dsh-warm-shell' }, waitUntil: (p) => { warmDone = p } })
+  await warmDone
+  const updated = sw.clientMessages.find((m) => m.type === 'dsh-pwa-shell-updated')
+  assert.ok(updated, 'a style URL change without ETag broadcasts shell-updated')
+  assert.strictEqual(updated.etag, '')
+  assert.ok(String(updated.assets).includes('style-Zzz98765.css'))
+  assert.ok(String(updated.entry).includes('index-HashOne1.js'))
+  const second = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const secondHtml = await second.text()
+  assert.match(secondHtml, /<div id="dsh-zen-boot"[^>]*data-zr-assets="[^"]*style-Zzz98765\.css/)
+  assert.match(secondHtml, /<div id="dsh-zen-boot"[^>]*data-zr-boot-sig="[^"]*g-style-identity/)
+  assert.doesNotMatch(secondHtml, /data-zr-etag=/)
 })
