@@ -43,7 +43,7 @@ export function safetyPad(userAgent: string, padPx: number = SAFETY_PAD_PX): num
 /** A viewport that lost at least this much against its no-keyboard baseline
  * has a keyboard up. Comfortably above the ~56px a collapsing URL bar moves,
  * comfortably below any real keyboard. */
-const KEYBOARD_MIN_SHRINK_PX = 100
+export const KEYBOARD_MIN_SHRINK_PX = 100
 
 const COMPOSER = '[data-slot="conversation.composer.bar"]'
 

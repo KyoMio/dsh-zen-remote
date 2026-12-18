@@ -431,6 +431,17 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     border-radius: 12px !important;
     font-size: 15px !important;
   }
+  ${MODEL_MENU}[data-zen-model-search="1"],
+  ${MODEL_MENU_PORTAL}[data-zen-model-search="1"] {
+    top: var(--mnav-model-top, max(12px, var(--mnav-sat, 0px))) !important;
+    bottom: auto !important;
+    height: var(--mnav-model-h, calc(100dvh - max(12px, var(--mnav-sat, 0px)))) !important;
+    max-height: var(--mnav-model-h, calc(100dvh - max(12px, var(--mnav-sat, 0px)))) !important;
+  }
+  ${MODEL_MENU} [role="menuitemradio"][data-highlighted]:not(:focus-visible):not(:active),
+  ${MODEL_MENU_PORTAL} [role="menuitemradio"][data-highlighted]:not(:focus-visible):not(:active) {
+    background: transparent !important;
+  }
   /* --- 4a. third-party composer entries live in the dock's chip strip ---
      effects/model-sheet-extras.ts collects the composer's secondary controls
      (input.right, input.left, and anything a third party parks directly into

@@ -5,6 +5,10 @@ import { type KeyboardTuning } from '../client-config.ts';
  * defect, not a feature that could be detected.
  * @param padPx - the row's clearance; defaults to the shipped 15px. */
 export declare function safetyPad(userAgent: string, padPx?: number): number;
+/** A viewport that lost at least this much against its no-keyboard baseline
+ * has a keyboard up. Comfortably above the ~56px a collapsing URL bar moves,
+ * comfortably below any real keyboard. */
+export declare const KEYBOARD_MIN_SHRINK_PX = 100;
 /**
  * Fallback lift for a keyboard the browser cannot see (issue #1 确诊根因:
  * 微信输入法在该设备上不向系统 insets 上报键盘高度, Chrome 键盘高度恒 0).

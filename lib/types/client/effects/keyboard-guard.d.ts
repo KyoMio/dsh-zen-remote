@@ -1,4 +1,16 @@
 import type { ClientContext } from '../compat/types.ts';
+export declare const MODEL_SEARCH_ACTIVE_ATTR = "data-zen-model-search";
+export declare const MODEL_TOP_VAR = "--mnav-model-top";
+export declare const MODEL_HEIGHT_VAR = "--mnav-model-h";
+export declare function computeModelSheetGeometry(input: {
+    innerHeight: number;
+    vvHeight: number;
+    vvOffsetTop: number;
+    safeTopPx: number;
+}): {
+    topPx: number;
+    heightPx: number;
+};
 /**
  * S9 — keep the phone keyboard down until the user asks for it.
  *
