@@ -60,11 +60,16 @@ export async function probeWizardRelayTargets(
       relayId: target.relayId,
       ...(target.name === undefined ? {} : { name: target.name }),
     }
-    const result = await probeEdgeSampleResult(target.origin, {
-      expectedRelayId: target.relayId,
-      publicOnly: true,
-      ...(options.signal === undefined ? {} : { signal: options.signal }),
-    })
+    let result: Awaited<ReturnType<typeof probeEdgeSampleResult>>
+    try {
+      result = await probeEdgeSampleResult(target.origin, {
+        expectedRelayId: target.relayId,
+        publicOnly: true,
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+      })
+    } catch {
+      return { ...base, rttMs: null }
+    }
     const sample = result.sample
     if (sample === null) return { ...base, rttMs: null }
     const p50Ms = Math.round(sample.p50Ms)

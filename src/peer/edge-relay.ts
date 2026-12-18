@@ -651,7 +651,8 @@ export async function probeEdgeSampleResult(origin: string, options: EdgeProbeOp
   const warmupTimeoutMs = options.warmupTimeoutMs ?? WARMUP_TIMEOUT_MS
   const perSampleTimeoutMs = options.perSampleTimeoutMs ?? PING_TIMEOUT_MS
   const budgetMs = options.budgetMs ?? (warmupTimeoutMs + sampleCount * perSampleTimeoutMs + 1_000)
-  const deadlineAt = options.deadlineAt ?? Date.now() + budgetMs
+  const budgetDeadlineAt = Date.now() + budgetMs
+  const deadlineAt = options.deadlineAt === undefined ? budgetDeadlineAt : Math.min(options.deadlineAt, budgetDeadlineAt)
   const agent = isHttps
     ? new https.Agent({ keepAlive: true, maxSockets: 1 })
     : new http.Agent({ keepAlive: true, maxSockets: 1 })

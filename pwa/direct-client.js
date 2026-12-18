@@ -127,6 +127,33 @@
     }, delay)
   }
 
+  function armIceDisconnectTimer(peer) {
+    if (iceDisconnectTimer) return
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    if (resumeProbeTimer) return
+    iceDisconnectTimer = setTimeout(function () {
+      iceDisconnectTimer = null
+      if (pc !== peer) return
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      if (resumeProbeTimer) return
+      if (peer.iceConnectionState === 'disconnected') {
+        fallbackToRoadB('ice-disconnected', true)
+      }
+    }, 2000)
+  }
+
+  function reconcileIceAfterResume() {
+    if (mode !== 'direct' || !pc) return
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    if (resumeProbeTimer) return
+    var state = pc.iceConnectionState
+    if (state === 'connected' || state === 'completed') {
+      if (iceDisconnectTimer) { clearTimeout(iceDisconnectTimer); iceDisconnectTimer = null }
+      return
+    }
+    if (state === 'disconnected') armIceDisconnectTimer(pc)
+  }
+
   function startWatchdog() {
     if (pingTimer) clearInterval(pingTimer)
     lastPongAt = Date.now()
@@ -149,13 +176,20 @@
   function onDcMessage(ev) {
     var msg
     try { msg = JSON.parse(ev.data) } catch (e) { return }
-    if (resumeProbeTimer) { clearTimeout(resumeProbeTimer); resumeProbeTimer = null }
+    var settledResumeProbe = false
+    if (resumeProbeTimer) {
+      clearTimeout(resumeProbeTimer)
+      resumeProbeTimer = null
+      settledResumeProbe = true
+    }
     lastPongAt = Date.now()
     var t = msg.t
     if (t === 'pong') {
+      if (settledResumeProbe) reconcileIceAfterResume()
       if (typeof msg.ts === 'number') stats.rttMs = Math.max(0, Date.now() - msg.ts)
       return
     }
+    if (settledResumeProbe) reconcileIceAfterResume()
     var id = msg.id
     if (t === 'res') {
       var h = pendingHttp.get(id)
@@ -448,14 +482,9 @@
         return
       }
       if (st === 'disconnected' && mode === 'direct' && dc && dc.readyState === 'open') {
-        if (!iceDisconnectTimer) {
-          iceDisconnectTimer = setTimeout(function () {
-            iceDisconnectTimer = null
-            if (pc === peer && peer.iceConnectionState === 'disconnected') {
-              fallbackToRoadB('ice-disconnected', true)
-            }
-          }, 2000)
-        }
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+        if (resumeProbeTimer) return
+        armIceDisconnectTimer(peer)
       }
     }
 
@@ -742,6 +771,7 @@
   function probeDirectOnResume() {
     if (mode !== 'direct' || !dc || dc.readyState !== 'open') return false
     if (resumeProbeTimer) { clearTimeout(resumeProbeTimer); resumeProbeTimer = null }
+    if (iceDisconnectTimer) { clearTimeout(iceDisconnectTimer); iceDisconnectTimer = null }
     var channel = dc
     lastPongAt = Date.now()
     resumeProbeTimer = setTimeout(function () {
@@ -764,6 +794,7 @@
         hiddenAt = Date.now()
         if (restartTimer) { clearTimeout(restartTimer); restartTimer = null }
         if (resumeProbeTimer) { clearTimeout(resumeProbeTimer); resumeProbeTimer = null }
+        if (iceDisconnectTimer) { clearTimeout(iceDisconnectTimer); iceDisconnectTimer = null }
         if (hiddenReleaseTimer) { clearTimeout(hiddenReleaseTimer); hiddenReleaseTimer = null }
         if (mode === 'direct' && dc && dc.readyState === 'open') {
           var channel = dc
@@ -781,6 +812,10 @@
         hiddenAt = 0
         if (hiddenReleaseTimer) { clearTimeout(hiddenReleaseTimer); hiddenReleaseTimer = null }
         if (mode === 'direct' && dc && dc.readyState === 'open' && hiddenDuration < HIDDEN_RELEASE_MS) {
+          if (pc && (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed')) {
+            fallbackToRoadB('ice-' + pc.iceConnectionState, true, true)
+            return
+          }
           probeDirectOnResume()
           return
         }

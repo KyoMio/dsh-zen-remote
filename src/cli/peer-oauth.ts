@@ -285,9 +285,11 @@ export async function runOfficialPairingFlow(
   const cancelPairing = async (): Promise<void> => {
     await ctx.ipc.request('POST', CLIENT_PEER_PAIRING_ROUTE, { action: 'cancel' }, 2000).catch(() => {})
   }
+  const abortedOutcome = (): OfficialPairingOutcome => ({ ok: false, code: 'aborted', exitCode: 130 })
 
   let handshakePending = false
   try {
+    if (ctx.abortSignal?.aborted) return abortedOutcome()
     let account = ''
     let networks: OfficialNetwork[] = []
     let needAuth = true
@@ -375,53 +377,55 @@ export async function runOfficialPairingFlow(
           }
         }
 
-        const spinner = createSpinner(
+        const pollMs = ctx.pollIntervalMs ?? DEFAULT_OAUTH_POLL_INTERVAL_MS
+        const authOutcome = await runWithCliSpinner(
           human,
           theme,
           authMode === 'browser' ? t('peer.oauth.browserWaiting') : t('peer.oauth.deviceWaiting'),
-        )
-        const pollMs = ctx.pollIntervalMs ?? DEFAULT_OAUTH_POLL_INTERVAL_MS
-        let authReady = false
-        while (Date.now() < deadline) {
-          if (ctx.abortSignal?.aborted) {
-            spinner.stop(true)
-            await cancelPairing()
-            handshakePending = false
-            return { ok: false, code: 'aborted', exitCode: 130 }
-          }
-          const st = await callPairing('status')
-          const state = stringOf(st.body, 'state')
-          if (state === 'ready') {
-            handshakePending = false
-            spinner.succeed(t('peer.oauth.authSuccess'))
-            const netsRes = await callPairing('networks')
-            if (!netsRes.ok) {
-              const msg = formatPairingError(t, netsRes.errorCode || 'failed')
-              human.write(`${theme.red(`✗ ${msg}`)}\n`)
-              return { ok: false, code: netsRes.errorCode || 'failed', exitCode: 1 }
+          async (spinner): Promise<OfficialPairingOutcome | { ok: true }> => {
+            while (Date.now() < deadline) {
+              if (ctx.abortSignal?.aborted) {
+                if (handshakePending) {
+                  await cancelPairing()
+                  handshakePending = false
+                }
+                return abortedOutcome()
+              }
+              const st = await callPairing('status')
+              const state = stringOf(st.body, 'state')
+              if (state === 'ready') {
+                handshakePending = false
+                spinner.succeed(t('peer.oauth.authSuccess'))
+                const netsRes = await callPairing('networks')
+                if (!netsRes.ok) {
+                  const msg = formatPairingError(t, netsRes.errorCode || 'failed')
+                  human.write(`${theme.red(`✗ ${msg}`)}\n`)
+                  return { ok: false, code: netsRes.errorCode || 'failed', exitCode: 1 }
+                }
+                networks = parseNetworks(netsRes.body?.networks)
+                const profRes = await callPairing('profile').catch(() => null)
+                account = profRes?.ok === true ? stringOf(profRes.body, 'email') : ''
+                return { ok: true }
+              }
+              if (state !== 'pending') {
+                handshakePending = false
+                const code = state || st.errorCode || 'failed'
+                const msg = formatPairingError(t, code)
+                spinner.fail(msg)
+                return { ok: false, code, exitCode: 1 }
+              }
+              await sleepBounded(Math.min(pollMs, Math.max(1, deadline - Date.now())), ctx.abortSignal)
             }
-            networks = parseNetworks(netsRes.body?.networks)
-            const profRes = await callPairing('profile').catch(() => null)
-            account = profRes?.ok === true ? stringOf(profRes.body, 'email') : ''
-            authReady = true
-            break
-          }
-          if (state !== 'pending') {
-            handshakePending = false
-            const code = state || st.errorCode || 'failed'
-            const msg = formatPairingError(t, code)
-            spinner.fail(msg)
-            return { ok: false, code, exitCode: 1 }
-          }
-          await sleepBounded(Math.min(pollMs, Math.max(1, deadline - Date.now())), ctx.abortSignal)
-        }
-        if (!authReady) {
-          spinner.fail(t('peer.oauth.expired'))
-          if (handshakePending) {
-            await cancelPairing()
-            handshakePending = false
-          }
-          return { ok: false, code: 'expired', exitCode: 1 }
+            spinner.fail(t('peer.oauth.expired'))
+            if (handshakePending) {
+              await cancelPairing()
+              handshakePending = false
+            }
+            return { ok: false, code: 'expired', exitCode: 1 }
+          },
+        )
+        if (!authOutcome.ok) {
+          return authOutcome
         }
       }
 
@@ -529,7 +533,9 @@ export async function runOfficialPairingFlow(
         return { ok: false, code: 'failed', exitCode: 1 }
       }
 
+      if (ctx.abortSignal?.aborted) return abortedOutcome()
       const relaysRes = await callPairing('relays', { networkId: chosen.id }).catch(() => null)
+      if (ctx.abortSignal?.aborted) return abortedOutcome()
       const relays = relaysRes?.ok === true ? parseRelays(relaysRes.body?.relays) : []
       const relayFlag = args.options.relay?.trim()
       let preferredRelayId: string | null = null
@@ -545,9 +551,14 @@ export async function runOfficialPairingFlow(
         }
       } else if (relays.length > 0 && ctx.interactive && ctx.prompter !== undefined) {
         while (true) {
-          const spinner = createSpinner(human, theme, t('peer.oauth.probingRelays'))
-          const probes = await probeRelayEdges(relays, fetchImpl, ctx.abortSignal)
-          spinner.stop(true)
+          if (ctx.abortSignal?.aborted) return abortedOutcome()
+          const probes = await runWithCliSpinner(
+            human,
+            theme,
+            t('peer.oauth.probingRelays'),
+            () => probeRelayEdges(relays, fetchImpl, ctx.abortSignal),
+          )
+          if (ctx.abortSignal?.aborted) return abortedOutcome()
 
           const best = probes.reduce<RelayProbeSample | undefined>((cur, item) => (
             item.rttMs !== null && (cur?.rttMs == null || item.rttMs < cur.rttMs) ? item : cur
@@ -571,12 +582,17 @@ export async function runOfficialPairingFlow(
             t('peer.oauth.relayRetest'),
           ]
           const pickedRelay = await ctx.prompter.selectOne(t('peer.oauth.relayQuestion'), relayChoices, 0)
-          if (pickedRelay === relayChoices.length - 1) continue
+          if (ctx.abortSignal?.aborted) return abortedOutcome()
+          if (pickedRelay === relayChoices.length - 1) {
+            if (ctx.abortSignal?.aborted) return abortedOutcome()
+            continue
+          }
           preferredRelayId = pickedRelay === 0 ? null : (probes[pickedRelay - 1]?.relayId ?? null)
           break
         }
       }
 
+      if (ctx.abortSignal?.aborted) return abortedOutcome()
       return {
         ok: true,
         networkId: chosen.id,
@@ -598,6 +614,20 @@ export async function runOfficialPairingFlow(
     if (handshakePending) {
       await cancelPairing()
     }
+  }
+}
+
+async function runWithCliSpinner<T>(
+  human: { isTTY?: boolean; write(text: string): void },
+  theme: CliTheme,
+  initialText: string,
+  task: (spinner: ReturnType<typeof createSpinner>) => Promise<T>,
+): Promise<T> {
+  const spinner = createSpinner(human, theme, initialText)
+  try {
+    return await task(spinner)
+  } finally {
+    spinner.stop(true)
   }
 }
 

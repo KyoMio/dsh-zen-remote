@@ -19,7 +19,14 @@ export const OFFICIAL_GATEWAY = typeof __zrOfficialPairingOrigin === 'string' ? 
 type Network = { id: string; name: string; admissionMode: 'key' | 'manual' | 'both'; frozen?: boolean | undefined }
 type RelayDescriptor = { relayId: string; origin: string; name?: string | undefined }
 type RelayProbe = { relayId: string; name?: string | undefined; rttMs: number | null }
+type HostProbeOutcome =
+  | { kind: 'ok'; probes: RelayProbe[] }
+  | { kind: 'unsupported' }
+  | { kind: 'failed' }
+  | { kind: 'cancelled' }
 export type PeerOAuthStage = 'input' | 'authorize' | 'select' | 'joining' | 'online'
+
+const HOST_PROBE_TIMEOUT_MS = 15_000
 
 export type PeerOAuthFooterState = {
   stage: PeerOAuthStage
@@ -44,19 +51,34 @@ async function pairing<T>(action: string, input: Record<string, unknown> = {}, s
   return data as T
 }
 
-async function probeRelaysOnHost(relays: readonly RelayDescriptor[], signal: AbortSignal): Promise<RelayProbe[] | null> {
+async function probeRelaysOnHost(relays: readonly RelayDescriptor[], signal: AbortSignal): Promise<HostProbeOutcome> {
+  if (signal.aborted) return { kind: 'cancelled' }
+  const controller = new AbortController()
+  const onAbort = (): void => { controller.abort() }
+  signal.addEventListener('abort', onAbort, { once: true })
+  const timeout = setTimeout(() => { controller.abort() }, HOST_PROBE_TIMEOUT_MS)
   try {
     const res = await fetch(WIZARD_RELAY_PROBE_ROUTE, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       credentials: 'same-origin',
       cache: 'no-store',
+      redirect: 'error',
       body: JSON.stringify({ relays }),
-      signal,
+      signal: controller.signal,
     })
-    if (!res.ok) return null
+    if (controller.signal.aborted) return signal.aborted ? { kind: 'cancelled' } : { kind: 'failed' }
+    if (res.status === 404 || res.status === 501) {
+      try { await res.body?.cancel() } catch {}
+      return { kind: 'unsupported' }
+    }
+    if (!res.ok) {
+      try { await res.body?.cancel() } catch {}
+      return { kind: 'failed' }
+    }
     const data = await res.json() as { ok?: unknown; probes?: unknown } | null
-    if (data?.ok !== true || !Array.isArray(data.probes)) return null
+    if (controller.signal.aborted) return signal.aborted ? { kind: 'cancelled' } : { kind: 'failed' }
+    if (data?.ok !== true || !Array.isArray(data.probes)) return { kind: 'failed' }
     const byId = new Map<string, number | null>()
     for (const item of data.probes) {
       if (item === null || typeof item !== 'object') continue
@@ -67,13 +89,17 @@ async function probeRelaysOnHost(relays: readonly RelayDescriptor[], signal: Abo
         : (typeof row.p50Ms === 'number' && Number.isFinite(row.p50Ms) && row.p50Ms >= 0 ? row.p50Ms : null)
       byId.set(row.relayId, raw === null ? null : Math.round(raw))
     }
-    if (byId.size === 0 && relays.length > 0) return null
-    return relays.map(({ relayId, name }): RelayProbe => {
+    if (byId.size === 0 && relays.length > 0) return { kind: 'failed' }
+    const probes = relays.map(({ relayId, name }): RelayProbe => {
       const trimmedName = typeof name === 'string' && name.trim() !== '' ? name.trim() : undefined
       return { relayId, ...(trimmedName ? { name: trimmedName } : {}), rttMs: byId.get(relayId) ?? null }
     })
+    return { kind: 'ok', probes }
   } catch {
-    return null
+    return signal.aborted ? { kind: 'cancelled' } : { kind: 'failed' }
+  } finally {
+    clearTimeout(timeout)
+    signal.removeEventListener('abort', onAbort)
   }
 }
 
@@ -290,13 +316,23 @@ export function PeerOAuthPairing({
           origin,
           ...(typeof name === 'string' && name.trim() !== '' ? { name: name.trim() } : {}),
         }))
-        const hostProbes = await probeRelaysOnHost(descriptors, abort.signal)
-        if (abort.signal.aborted) return
-        const samples = hostProbes ?? await probeRelaysInBrowser(descriptors, abort.signal)
-        if (!abort.signal.aborted) {
-          probeCache.current = { key: relayKey, retest, probes: samples }
-          setPreview(samples)
+        const hostOutcome = await probeRelaysOnHost(descriptors, abort.signal)
+        if (abort.signal.aborted || hostOutcome.kind === 'cancelled') return
+        let samples: RelayProbe[]
+        if (hostOutcome.kind === 'ok') {
+          samples = hostOutcome.probes
+        } else if (hostOutcome.kind === 'unsupported') {
+          samples = await probeRelaysInBrowser(descriptors, abort.signal)
+        } else {
+          samples = descriptors.map(({ relayId, name }): RelayProbe => ({
+            relayId,
+            ...(name === undefined ? {} : { name }),
+            rttMs: null,
+          }))
         }
+        if (abort.signal.aborted) return
+        probeCache.current = { key: relayKey, retest, probes: samples }
+        setPreview(samples)
       }).catch(() => { if (!abort.signal.aborted) setPreview([]) })
     return () => abort.abort()
   }, [active, stage, selected, retest])
