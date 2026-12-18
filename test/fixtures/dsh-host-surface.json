@@ -3815,6 +3815,19 @@
       "usesDocumentPortal": false,
       "usesDirectBodyPortal": false,
       "dataAttrValues": {}
+    },
+    "dsh-session-log-export": {
+      "version": "0.3.0-rc.3",
+      "slotsRegistered": [
+        "shell.overlay"
+      ],
+      "slotsRendered": [],
+      "dataAttrs": [],
+      "ariaAttrs": [],
+      "classSuffixes": [],
+      "usesDocumentPortal": false,
+      "usesDirectBodyPortal": false,
+      "dataAttrValues": {}
     }
   },
   "signals": {
@@ -3887,7 +3900,15 @@
         "_row",
         "_toolbar"
       ],
-      "usesPortal": true
+      "usesPortal": true,
+      "rendersDataContextMenu": true,
+      "rendersRoleSeparator": true
+    },
+    "sessionLogExport": {
+      "hasCopyAction": true,
+      "hasDownloadAction": true,
+      "hasFeedbackAction": true,
+      "feedbackSeparatorBefore": true
     },
     "renderer": {
       "slotItemValueMode": "empty"

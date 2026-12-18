@@ -31,6 +31,10 @@ const results = [];
 const cleanupTasks = [];
 let cleanupPromise = null;
 
+function redactSecrets(text) {
+  return String(text).replace(/([?&]?token=)[^&\s'"`]+/g, '$1<redacted>');
+}
+
 function parseCliArgs(argv) {
   let shotsDir = null;
   for (let i = 0; i < argv.length; i += 1) {
@@ -509,6 +513,7 @@ async function launchIsolatedDsh(tmpDir, ports) {
     },
   );
   const state = { ...profile, webPort, gatewayPort, child, stdout: '', stderr: '', stopped: false };
+  registerCleanup(() => stopIsolatedDsh(state));
   child.stdout.on('data', (chunk) => {
     if (state.stdout.length < 512 * 1024) state.stdout += chunk.toString('utf8');
   });
@@ -518,7 +523,7 @@ async function launchIsolatedDsh(tmpDir, ports) {
   try {
     const authUrl = await waitUntil(() => {
       if (child.exitCode !== null) {
-        throw new Error(`DSH exited during boot (code ${child.exitCode}):\n${state.stderr || state.stdout}`);
+        throw new Error(`DSH exited during boot (code ${child.exitCode}):\n${redactSecrets(state.stderr || state.stdout)}`);
       }
       const match = /dsh web: (http:\/\/127\.0\.0\.1:\d+\/\?token=[^\s]+)/.exec(state.stdout);
       return match === null ? null : match[1];
@@ -527,7 +532,8 @@ async function launchIsolatedDsh(tmpDir, ports) {
     return { state, authUrl };
   } catch (error) {
     await stopIsolatedDsh(state);
-    throw new Error(`${error instanceof Error ? error.message : String(error)}\nDSH stderr:\n${state.stderr}\nDSH stdout:\n${state.stdout}`);
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`${redactSecrets(message)}\nDSH stderr:\n${redactSecrets(state.stderr)}\nDSH stdout:\n${redactSecrets(state.stdout)}`);
   }
 }
 
@@ -543,7 +549,7 @@ async function runCleanup() {
       try {
         await task();
       } catch (error) {
-        console.error(`cleanup warning: ${error instanceof Error ? error.message : String(error)}`);
+        console.error(`cleanup warning: ${redactSecrets(error instanceof Error ? error.message : String(error))}`);
       }
     }
   })();
@@ -552,12 +558,13 @@ async function runCleanup() {
 
 async function recordCheck(name, fn) {
   try {
-    const detail = await fn();
-    results.push({ status: 'PASS', name, detail: typeof detail === 'string' ? detail : '' });
+    const rawDetail = await fn();
+    const detail = typeof rawDetail === 'string' ? redactSecrets(rawDetail) : '';
+    results.push({ status: 'PASS', name, detail });
     console.log(`PASS ${name}${detail ? ` — ${detail}` : ''}`);
     return true;
   } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
+    const detail = redactSecrets(error instanceof Error ? error.message : String(error));
     results.push({ status: 'FAIL', name, detail });
     console.log(`FAIL ${name} — ${detail}`);
     return false;
@@ -766,6 +773,8 @@ async function sessionPanelSnapshot(page) {
       ariaLabelledby: section.getAttribute('aria-labelledby'),
       visible: visible(section),
       text: section.innerText ?? '',
+      focused: section.getAttribute('data-zen-section-focus') === '1',
+      collapsed: section.hasAttribute('data-section-collapsed'),
     }));
     const infoVisible = [...document.querySelectorAll('[data-mobile-nav="info-layer"]')].some(visible);
     return {
@@ -803,6 +812,16 @@ function assertPanelGeometry(state, label) {
   assert.ok(jobs !== undefined && jobs.visible, `${label}: background-jobs section missing or hidden`);
   assert.ok((subagents.ariaLabelledby ?? '').length > 0, `${label}: subagents section lacks aria-labelledby`);
   assert.ok((jobs.ariaLabelledby ?? '').length > 0, `${label}: background-jobs section lacks aria-labelledby`);
+}
+
+function assertFocusedPanelSection(state, focusedId, unfocusedId, label) {
+  const focused = state.sections.find((section) => section.id === focusedId);
+  const unfocused = state.sections.find((section) => section.id === unfocusedId);
+  assert.ok(focused !== undefined, `${label}: ${focusedId} section missing`);
+  assert.equal(focused.focused, true, `${label}: ${focusedId} section must carry data-zen-section-focus="1"`);
+  assert.equal(focused.collapsed, false, `${label}: ${focusedId} section must be expanded`);
+  assert.ok(unfocused !== undefined, `${label}: ${unfocusedId} section missing`);
+  assert.equal(unfocused.focused, false, `${label}: ${unfocusedId} section must not be focused`);
 }
 
 async function runPhoneFlow(browser, authUrl, theme, shotsDir) {
@@ -930,12 +949,14 @@ async function runPhoneFlow(browser, authUrl, theme, shotsDir) {
         throw new Error('subagent capsule opened [data-mobile-nav="info-layer"] instead of the official Session panel');
       }
       assertPanelGeometry(state, 'subagent capsule');
+      assertFocusedPanelSection(state, 'subagents', 'background-jobs', 'subagent capsule');
       await shot(`subagent-panel-${theme}`);
       const jobPill = page.locator('[data-activity-kind="job"]').first();
       await clickElementCenter(page, jobPill);
       await page.waitForTimeout(200);
       const switched = await sessionPanelSnapshot(page);
       assert.equal(switched.present, true, 'tapping job capsule while panel is open must keep the panel open instead of dismissing it');
+      assertFocusedPanelSection(switched, 'background-jobs', 'subagents', 'job capsule while panel is open');
       await clickElementCenter(page, jobPill);
       await waitUntil(async () => !(await sessionPanelSnapshot(page)).present, 2500, 'second tap on same capsule closes panel');
       return `panel ${JSON.stringify(state.rect)} within header.bottom=${state.header.bottom}..composer.top=${state.composer.top}`;
@@ -965,6 +986,7 @@ async function runPhoneFlow(browser, authUrl, theme, shotsDir) {
         throw new Error('job capsule opened [data-mobile-nav="info-layer"] instead of the official Session panel');
       }
       assertPanelGeometry(state, 'job capsule');
+      assertFocusedPanelSection(state, 'background-jobs', 'subagents', 'job capsule');
       const jobSection = state.sections.find((section) => section.id === 'background-jobs');
       assert.ok(jobSection !== undefined, 'background-jobs section missing');
       assert.ok(jobSection.rect !== null && jobSection.rect.height > 0, 'background-jobs section has zero height');
@@ -1401,7 +1423,7 @@ function printSummary() {
   console.log('\nL2 PWA UI guardrails summary');
   console.log(`${'STATUS'.padEnd(6)}  ${'CHECK'.padEnd(nameWidth)}  DETAIL`);
   for (const result of results) {
-    const detail = result.detail.replace(/\s+/g, ' ').slice(0, 220);
+    const detail = redactSecrets(result.detail).replace(/\s+/g, ' ').slice(0, 220);
     console.log(`${result.status.padEnd(6)}  ${result.name.padEnd(nameWidth)}  ${detail}`);
   }
   const passed = results.filter((result) => result.status === 'PASS').length;
@@ -1423,8 +1445,7 @@ async function main() {
   try {
     const boot = await launchIsolatedDsh(tmpDir, ports);
     dshState = boot.state;
-    registerCleanup(() => stopIsolatedDsh(dshState));
-    console.log(`isolated DSH: url=${boot.authUrl.replace(/token=[^&]+/, 'token=<redacted>')} ports=${ports.join(',')} tmp=${tmpDir}`);
+    console.log(`isolated DSH: url=${redactSecrets(boot.authUrl)} ports=${ports.join(',')} tmp=${tmpDir}`);
 
     browser = await playwright.chromium.launch({ headless: true });
     registerCleanup(() => browser.close());
@@ -1435,11 +1456,12 @@ async function main() {
     await runStandaloneFlow(browser, boot.authUrl, shotsDir);
     await runDesktopFlow(browser, boot.authUrl, shotsDir);
   } catch (error) {
-    results.push({ status: 'FAIL', name: 'harness.fatal', detail: error instanceof Error ? error.stack ?? error.message : String(error) });
-    console.error(`FATAL: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
+    const fatal = redactSecrets(error instanceof Error ? error.stack ?? error.message : String(error));
+    results.push({ status: 'FAIL', name: 'harness.fatal', detail: fatal });
+    console.error(`FATAL: ${fatal}`);
     if (dshState !== null) {
-      console.error(`DSH stdout tail:\n${dshState.stdout.slice(-2000)}`);
-      console.error(`DSH stderr tail:\n${dshState.stderr.slice(-2000)}`);
+      console.error(`DSH stdout tail:\n${redactSecrets(dshState.stdout).slice(-2000)}`);
+      console.error(`DSH stderr tail:\n${redactSecrets(dshState.stderr).slice(-2000)}`);
     }
   } finally {
     if (browser !== null) await browser.close().catch(() => {});
@@ -1464,7 +1486,7 @@ process.on('SIGINT', () => { void onSignal('SIGINT'); });
 process.on('SIGTERM', () => { void onSignal('SIGTERM'); });
 
 main().catch(async (error) => {
-  console.error(error);
+  console.error(redactSecrets(error instanceof Error ? error.stack ?? error.message : String(error)));
   await runCleanup();
   process.exit(1);
 });

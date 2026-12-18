@@ -24,7 +24,7 @@ test('T70/UX-3 css: portaled perm & workspace sheets, 44pt rows, :has gates, swi
   assert.ok(sheet.includes(`${WS_RULE},\n  ${MODEL_MENU} {\n    position: fixed !important;`))
   assert.ok(sheet.includes(`${PORTAL_RULE},`) && sheet.indexOf(PORTAL_RULE) < sheet.indexOf(WS_RULE))
   assert.ok(sheet.includes(`${PORTAL_RULE} [role="menuitem"],`))
-  assert.ok(sheet.includes('body:has(> div[role="menu"][data-zen-sheet="perm"]) [data-chat-flow] + div'))
+  assert.ok(sheet.includes('body:has(> div[role="menu"][data-zen-sheet="perm"]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"])'))
 
   assert.ok(sheet.includes(`${PERM} [role="menu"],`))
   assert.ok(sheet.includes(`${PERM} [role="menu"] [role="menuitem"],`))
@@ -46,7 +46,7 @@ test('T70/UX-3 css: portaled perm & workspace sheets, 44pt rows, :has gates, swi
   }
 
   assert.ok(sheet.includes(`${WS_RULE} [role="menuitem"],`))
-  assert.ok(sheet.includes('body:has(> div[role="menu"][data-zen-sheet="workspace"]) [data-chat-flow] + div'))
+  assert.ok(sheet.includes('body:has(> div[role="menu"][data-zen-sheet="workspace"]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"])'))
 
   const lockAt = sheet.indexOf('html[data-zen-ws-switching] [data-slot="conversation.composer.bar"] {')
   assert.notEqual(lockAt, -1)

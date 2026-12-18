@@ -44,6 +44,7 @@ export const HOST_PACKAGES = [
   'dsh-client-ui-exec-host',
   'dsh-client-ui-schedule',
   'dsh-session-auto-resume',
+  'dsh-session-log-export',
 ];
 
 export const CORE_SLOTS = [
@@ -487,6 +488,7 @@ function buildSignals(scanned) {
   const layoutPkg = scanned.get('dsh-client-ui-layout');
   const pluginManagerPkg = scanned.get('dsh-client-ui-plugin-manager');
   const primitivesPkg = scanned.get('dsh-client-ui-primitives');
+  const logExportPkg = scanned.get('dsh-session-log-export');
 
   const sessionPanelToggleFile = sessionPanelPkg === undefined
     ? null
@@ -560,6 +562,32 @@ function buildSignals(scanned) {
     || /<Menu\b[\s\S]{0,800}?\bportal\b/.test(contextViewFile?.text ?? contextSource)
     || /portal\s*:\s*(?:!0|true)/.test(contextPkg?.combinedText ?? '')
     || /createPortal\s*\([\s\S]{0,300}?document\.body/.test(contextSource);
+  const primitivesMenuFile = primitivesPkg === undefined
+    ? null
+    : findSourceFile(primitivesPkg, (rel) => rel.endsWith('/Menu.tsx'));
+  const primitivesMenuRowFile = primitivesPkg === undefined
+    ? null
+    : findSourceFile(primitivesPkg, (rel) => rel.endsWith('/MenuRow.tsx'));
+  const contextViewText = contextViewFile?.text ?? '';
+  const rendersDataContextMenu = primitivesMenuFile !== null
+    && /\bdata-context-menu\s*=/.test(primitivesMenuFile.text)
+    && /<Menu\b[^>]*\bcontextual\b/.test(contextViewText);
+  const rendersRoleSeparator = primitivesMenuRowFile !== null
+    && /\brole\s*=\s*["']separator["']/.test(primitivesMenuRowFile.text)
+    && /\bseparatorBefore\b/.test(contextViewText)
+    && /\btype\s*:\s*["']separator["']/.test(contextViewText);
+
+  const logExportFile = logExportPkg === undefined
+    ? null
+    : findSourceFile(logExportPkg, (rel) => rel.endsWith('/client/index.ts'));
+  const logExportSource = logExportFile?.text ?? '';
+  const hasLogExportAction = (actionId) => new RegExp(
+    `\\{[^{}]*\\bid\\s*:\\s*['"]${actionId}['"][\\s\\S]{0,300}?\\brun\\s*:`,
+  ).test(logExportSource);
+  const hasCopyAction = hasLogExportAction('copy');
+  const hasDownloadAction = hasLogExportAction('download');
+  const hasFeedbackAction = hasLogExportAction('feedback');
+  const feedbackSeparatorBefore = /\{[^{}]*\bid\s*:\s*['"]feedback['"][\s\S]{0,400}?\bseparatorBefore\s*:\s*true\b/.test(logExportSource);
 
   let slotItemValueMode = 'empty';
   if (rendererPkg !== undefined) {
@@ -659,6 +687,14 @@ function buildSignals(scanned) {
       triggerAttr: contextTriggerAttr,
       buttonClassSuffixes: contextButtonSuffixes,
       usesPortal: contextUsesPortal,
+      rendersDataContextMenu,
+      rendersRoleSeparator,
+    },
+    sessionLogExport: {
+      hasCopyAction,
+      hasDownloadAction,
+      hasFeedbackAction,
+      feedbackSeparatorBefore,
     },
     renderer: {
       slotItemValueMode,
@@ -795,10 +831,16 @@ function crossCheckSnapshot(snapshot, nodeModulesDir) {
   const checks = [];
   const fail = (id, detail) => checks.push({ id, ok: false, detail });
   const pass = (id, detail) => checks.push({ id, ok: true, detail });
+  const localScans = new Map();
+  const scanLocal = (packageName) => {
+    if (!localScans.has(packageName)) {
+      localScans.set(packageName, scanPackageDir(join(localRoot, packageName), packageName));
+    }
+    return localScans.get(packageName);
+  };
 
-  const layoutDir = join(localRoot, 'dsh-client-ui-layout');
   if (installed.has('dsh-client-ui-layout')) {
-    const localLayout = scanPackageDir(layoutDir, 'dsh-client-ui-layout');
+    const localLayout = scanLocal('dsh-client-ui-layout');
     const localZ = extractOverlayZIndex(localLayout);
     const snapshotZ = snapshot.signals?.appFrame?.overlayLayerZIndex;
     if (localZ !== snapshotZ) fail('layout-overlay-z-index', `snapshot=${String(snapshotZ)} installed=${String(localZ)}`);
@@ -819,7 +861,7 @@ function crossCheckSnapshot(snapshot, nodeModulesDir) {
   }
 
   if (installed.has('dsh-client-ui-sidebar')) {
-    const localSidebar = scanPackageDir(join(localRoot, 'dsh-client-ui-sidebar'), 'dsh-client-ui-sidebar');
+    const localSidebar = scanLocal('dsh-client-ui-sidebar');
     const snapshotPkg = snapshot.packages?.['dsh-client-ui-sidebar'];
     const hasLocalSettings = localSidebar.classSuffixes.includes('_settingsArea');
     const hasSnapshotSettings = snapshotPkg?.classSuffixes?.includes('_settingsArea') === true;
@@ -831,7 +873,7 @@ function crossCheckSnapshot(snapshot, nodeModulesDir) {
   }
 
   if (installed.has('dsh-client-ui-conversation')) {
-    const localConversation = scanPackageDir(join(localRoot, 'dsh-client-ui-conversation'), 'dsh-client-ui-conversation');
+    const localConversation = scanLocal('dsh-client-ui-conversation');
     const snapshotPkg = snapshot.packages?.['dsh-client-ui-conversation'];
     const hasLocalInput = localConversation.dataAttrs.includes('data-composer-input');
     const hasSnapshotInput = snapshotPkg?.dataAttrs?.includes('data-composer-input') === true;
@@ -842,8 +884,27 @@ function crossCheckSnapshot(snapshot, nodeModulesDir) {
     }
   }
 
+  for (const packageName of ['dsh-client-ui-layout', 'dsh-client-ui-sidebar', 'dsh-client-ui-conversation']) {
+    if (!installed.has(packageName)) continue;
+    const localPkg = scanLocal(packageName);
+    const snapshotPkg = snapshot.packages?.[packageName];
+    const snapshotCore = CORE_SLOTS.filter((slot) => snapshotPkg?.slotsRendered?.includes(slot) === true);
+    const installedCore = CORE_SLOTS.filter((slot) => localPkg.slotsRendered.includes(slot));
+    const missingFromSnapshot = installedCore.filter((slot) => !snapshotCore.includes(slot));
+    const missingFromInstalled = snapshotCore.filter((slot) => !installedCore.includes(slot));
+    const id = `${packageName.replace(/^dsh-client-ui-/, '')}-core-slots`;
+    if (missingFromSnapshot.length > 0 || missingFromInstalled.length > 0) {
+      fail(
+        id,
+        `snapshot misses rendered core slots: ${missingFromSnapshot.join(', ') || 'none'}; installed misses rendered core slots: ${missingFromInstalled.join(', ') || 'none'}`,
+      );
+    } else {
+      pass(id, `${installedCore.length} rendered core slots match`);
+    }
+  }
+
   if (installed.has('dsh-client-ui-renderer')) {
-    const localRenderer = scanPackageDir(join(localRoot, 'dsh-client-ui-renderer'), 'dsh-client-ui-renderer');
+    const localRenderer = scanLocal('dsh-client-ui-renderer');
     const localValues = [];
     for (const match of localRenderer.combinedText.matchAll(/["'`]data-slot-item["'`]\s*:\s*([`'"])([\s\S]*?)\1/g)) {
       localValues.push(match[2]);
@@ -877,12 +938,24 @@ export function extractDshHostSurface(options = {}) {
   const repoRoot = options.repoRoot ?? DEFAULT_REPO_ROOT;
   const snapshotPath = options.snapshotPath ?? join(repoRoot, SNAPSHOT_RELATIVE_PATH);
   const nodeModulesDir = options.nodeModulesDir ?? join(repoRoot, 'node_modules');
+  const requireAppAsar = options.requireAppAsar === true;
   const appAsarPath = Object.hasOwn(options, 'appAsarPath')
     ? options.appAsarPath
     : resolveLocalDshAppAsar();
   if (typeof appAsarPath === 'string' && appAsarPath !== '') {
-    const surface = extractViaElectron(appAsarPath);
-    if (surface !== null) return surface;
+    if (!existsSync(appAsarPath)) {
+      if (requireAppAsar) {
+        throw new Error(`failed to extract DSH host surface: app.asar not found at ${appAsarPath}`);
+      }
+    } else {
+      const surface = extractViaElectron(appAsarPath);
+      if (surface !== null) return surface;
+      if (requireAppAsar) {
+        throw new Error(`failed to extract DSH host surface from ${appAsarPath}: Electron binary unavailable`);
+      }
+    }
+  } else if (requireAppAsar) {
+    throw new Error('failed to extract DSH host surface: requireAppAsar is set but no app.asar path is available');
   }
   const snapshot = readSnapshot(snapshotPath);
   const crossCheck = crossCheckSnapshot(snapshot, nodeModulesDir);
@@ -893,17 +966,510 @@ export function extractDshHostSurface(options = {}) {
   };
 }
 
-function readRepoSource(repoRoot, relPath) {
-  return stripComments(readTextSafe(join(repoRoot, 'src', 'client', relPath)) ?? '');
+function readClientSourceRaw(repoRoot, relPath) {
+  return readTextSafe(join(repoRoot, 'src', 'client', relPath)) ?? '';
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function compatModuleKeyOf(specifier) {
+  if (/(?:^|\/)host-contracts\.ts$/.test(specifier)) return 'host-contracts';
+  if (/(?:^|\/)conversation-header\.ts$/.test(specifier)) return 'conversation-header';
+  if (/(?:^|\/)composer-input\.ts$/.test(specifier)) return 'composer-input';
+  return null;
+}
+
+function parseImportClause(clause, specifier, bindings) {
+  const trimmed = clause.trim();
+  if (trimmed.startsWith('type ')) return;
+  const moduleKey = compatModuleKeyOf(specifier);
+  if (moduleKey === null) return;
+  const brace = /\{([\s\S]*)\}/.exec(trimmed);
+  if (brace === null) return;
+  for (const rawPart of brace[1].split(',')) {
+    let part = rawPart.trim();
+    if (part === '' || /^type\s/.test(part)) continue;
+    part = part.replace(/^type\s+/, '');
+    const asMatch = /^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/.exec(part);
+    const importedName = asMatch === null ? part : asMatch[1];
+    const alias = asMatch === null ? part : asMatch[2];
+    if (/^[A-Za-z_$][\w$]*$/.test(importedName) && /^[A-Za-z_$][\w$]*$/.test(alias)) {
+      bindings.set(alias, { moduleKey, importedName });
+    }
+  }
+}
+
+function removeImportStatements(text, bindings) {
+  let out = '';
+  let last = 0;
+  const importPattern = /(^|\n)[ \t]*import\s+([\s\S]*?)\s+from\s+(['"])([^'"]+)\3[ \t]*;?/g;
+  for (const match of text.matchAll(importPattern)) {
+    out += text.slice(last, match.index + match[1].length);
+    parseImportClause(match[2], match[4], bindings);
+    last = match.index + match[0].length;
+  }
+  out += text.slice(last);
+  out = out.replace(/(^|\n)[ \t]*import\s+(['"])([^'"]+)\2[ \t]*;?/g, '$1');
+  return out;
+}
+
+function findTopLevelEquals(text, start) {
+  const stack = [{ kind: 'code', parens: 0, brackets: 0, braces: 0 }];
+  let i = start;
+  while (i < text.length) {
+    const top = stack[stack.length - 1];
+    const ch = text[i];
+    if (top.kind === 'string') {
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === top.quote) stack.pop();
+      i += 1;
+      continue;
+    }
+    if (top.kind === 'template') {
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '`') {
+        stack.pop();
+        i += 1;
+        continue;
+      }
+      if (ch === '$' && text[i + 1] === '{') {
+        stack.push({ kind: 'code', parens: 0, brackets: 0, braces: 0 });
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      stack.push({ kind: 'string', quote: ch });
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      stack.push({ kind: 'template' });
+      i += 1;
+      continue;
+    }
+    if (ch === '(') top.parens += 1;
+    else if (ch === ')') top.parens = Math.max(0, top.parens - 1);
+    else if (ch === '[') top.brackets += 1;
+    else if (ch === ']') top.brackets = Math.max(0, top.brackets - 1);
+    else if (ch === '{') top.braces += 1;
+    else if (ch === '}') {
+      if (top.braces === 0 && stack.length > 1 && stack[stack.length - 2].kind === 'template') {
+        stack.pop();
+        i += 1;
+        continue;
+      }
+      if (top.braces > 0) top.braces -= 1;
+    }
+    const atTop = stack.length === 1 && top.parens === 0 && top.brackets === 0 && top.braces === 0;
+    if (atTop && ch === '=' && text[i + 1] !== '>' && text[i + 1] !== '=') return i;
+    i += 1;
+  }
+  return -1;
+}
+
+function scanDeclarationEnd(text, start) {
+  const stack = [{ kind: 'code', parens: 0, brackets: 0, braces: 0 }];
+  let i = start;
+  while (i < text.length) {
+    const top = stack[stack.length - 1];
+    const ch = text[i];
+    if (top.kind === 'string') {
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === top.quote) stack.pop();
+      i += 1;
+      continue;
+    }
+    if (top.kind === 'template') {
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '`') {
+        stack.pop();
+        i += 1;
+        continue;
+      }
+      if (ch === '$' && text[i + 1] === '{') {
+        stack.push({ kind: 'code', parens: 0, brackets: 0, braces: 0 });
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      stack.push({ kind: 'string', quote: ch });
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      stack.push({ kind: 'template' });
+      i += 1;
+      continue;
+    }
+    if (ch === '(') top.parens += 1;
+    else if (ch === ')') top.parens = Math.max(0, top.parens - 1);
+    else if (ch === '[') top.brackets += 1;
+    else if (ch === ']') top.brackets = Math.max(0, top.brackets - 1);
+    else if (ch === '{') top.braces += 1;
+    else if (ch === '}') {
+      if (top.braces === 0 && stack.length > 1 && stack[stack.length - 2].kind === 'template') {
+        stack.pop();
+        i += 1;
+        continue;
+      }
+      if (top.braces > 0) top.braces -= 1;
+    }
+    const atTop = stack.length === 1 && top.parens === 0 && top.brackets === 0 && top.braces === 0;
+    if (atTop) {
+      if (ch === ';') return i;
+      if (ch === '\n') {
+        let j = i + 1;
+        while (j < text.length && /\s/.test(text[j])) j += 1;
+        const rest = text.slice(j);
+        if (rest === '' || /^(?:export|const|function|type|interface|class|import|declare)\b/.test(rest)) return i;
+      }
+    }
+    i += 1;
+  }
+  return text.length;
+}
+
+function decodeEscapedChar(ch) {
+  if (ch === 'n') return '\n';
+  if (ch === 'r') return '\r';
+  if (ch === 't') return '\t';
+  return ch;
+}
+
+function evaluateCompatExpression(source, env) {
+  let i = 0;
+  const len = source.length;
+  const fail = () => {
+    throw new Error('unsupported-compat-expression');
+  };
+  const skipWs = () => {
+    while (i < len && /\s/.test(source[i])) i += 1;
+  };
+  const stringify = (value) => {
+    if (typeof value === 'string') return value;
+    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+    if (Array.isArray(value)) return value.map((item) => stringify(item)).join(',');
+    return fail();
+  };
+  let parseExpression;
+  const parseString = (quote) => {
+    i += 1;
+    let out = '';
+    while (i < len) {
+      const ch = source[i];
+      if (ch === '\\') {
+        if (i + 1 < len) out += decodeEscapedChar(source[i + 1]);
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        i += 1;
+        return out;
+      }
+      out += ch;
+      i += 1;
+    }
+    return fail();
+  };
+  const parseTemplate = () => {
+    i += 1;
+    let out = '';
+    while (i < len) {
+      const ch = source[i];
+      if (ch === '\\') {
+        if (i + 1 < len) out += decodeEscapedChar(source[i + 1]);
+        i += 2;
+        continue;
+      }
+      if (ch === '`') {
+        i += 1;
+        return out;
+      }
+      if (ch === '$' && source[i + 1] === '{') {
+        const openBrace = i + 1;
+        const closeBrace = findMatchingBrace(source, openBrace);
+        if (closeBrace < 0) return fail();
+        const inner = source.slice(openBrace + 1, closeBrace);
+        try {
+          i = openBrace + 1;
+          skipWs();
+          const value = parseExpression();
+          skipWs();
+          if (i !== closeBrace) fail();
+          out += stringify(value);
+        } catch {
+          out += `\${${inner}}`;
+        }
+        i = closeBrace + 1;
+        continue;
+      }
+      out += ch;
+      i += 1;
+    }
+    return fail();
+  };
+  const parseArray = () => {
+    i += 1;
+    const values = [];
+    skipWs();
+    while (i < len && source[i] !== ']') {
+      values.push(parseExpression());
+      skipWs();
+      if (source[i] === ',') {
+        i += 1;
+        skipWs();
+        continue;
+      }
+      break;
+    }
+    if (source[i] !== ']') fail();
+    i += 1;
+    return values;
+  };
+  let parsePrimary;
+  const parsePostfix = () => {
+    let value = parsePrimary();
+    while (true) {
+      skipWs();
+      if (source.startsWith('.join', i) && !/[A-Za-z0-9_$]/.test(source[i + 5] ?? '')) {
+        i += 5;
+        skipWs();
+        if (source[i] !== '(') fail();
+        i += 1;
+        skipWs();
+        let separator = ',';
+        if (source[i] !== ')') {
+          separator = stringify(parseExpression());
+          skipWs();
+        }
+        if (source[i] !== ')') fail();
+        i += 1;
+        if (!Array.isArray(value)) fail();
+        value = value.map((item) => stringify(item)).join(separator);
+        continue;
+      }
+      break;
+    }
+    return value;
+  };
+  const parseAdditive = () => {
+    let left = parsePostfix();
+    while (true) {
+      skipWs();
+      if (source[i] === '+' && source[i + 1] !== '+' && source[i + 1] !== '=') {
+        i += 1;
+        const right = parsePostfix();
+        left = stringify(left) + stringify(right);
+        continue;
+      }
+      break;
+    }
+    return left;
+  };
+  parseExpression = () => parseAdditive();
+  parsePrimary = () => {
+    skipWs();
+    const ch = source[i];
+    if (ch === '"' || ch === "'") return parseString(ch);
+    if (ch === '`') return parseTemplate();
+    if (ch === '[') return parseArray();
+    if (ch === '(') {
+      i += 1;
+      const value = parseExpression();
+      skipWs();
+      if (source[i] !== ')') fail();
+      i += 1;
+      return value;
+    }
+    if (ch === '-' || ch === '.' || (ch >= '0' && ch <= '9')) {
+      const match = /^-?(?:\d+\.?\d*|\.\d+)/.exec(source.slice(i));
+      if (match === null) fail();
+      i += match[0].length;
+      return Number(match[0]);
+    }
+    const identMatch = /^[A-Za-z_$][\w$]*/.exec(source.slice(i));
+    if (identMatch !== null) {
+      const name = identMatch[0];
+      if (name === 'true') {
+        i += 4;
+        return true;
+      }
+      if (name === 'false') {
+        i += 5;
+        return false;
+      }
+      i += name.length;
+      if (!env.has(name)) fail();
+      return env.get(name);
+    }
+    return fail();
+  };
+  try {
+    skipWs();
+    const value = parseExpression();
+    skipWs();
+    const asMatch = /^as\s+const\b/.exec(source.slice(i));
+    if (asMatch !== null) {
+      i += asMatch[0].length;
+      skipWs();
+    }
+    if (i !== len) return undefined;
+    return value;
+  } catch {
+    return undefined;
+  }
+}
+
+function formatCompatValue(value) {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    return `[${value.map((entry) => `'${String(entry).replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`).join(', ')}]`;
+  }
+  return null;
+}
+
+function expandCompatTemplate(value, env) {
+  if (Array.isArray(value)) return value.map((entry) => expandCompatTemplate(entry, env));
+  if (typeof value !== 'string') return value;
+  let out = value;
+  for (let pass = 0; pass < 10; pass += 1) {
+    const next = out.replace(/\$\{([A-Za-z_$][\w$]*)\}/g, (whole, name) => {
+      if (!env.has(name)) return whole;
+      const replacement = env.get(name);
+      if (typeof replacement === 'string') return replacement;
+      if (Array.isArray(replacement)) return replacement.map(String).join(',');
+      return whole;
+    });
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+function expandCompatEnvironment(env, exports) {
+  for (let pass = 0; pass < 10; pass += 1) {
+    let changed = false;
+    for (const [name, value] of env.entries()) {
+      const next = expandCompatTemplate(value, env);
+      if (JSON.stringify(next) !== JSON.stringify(value)) {
+        env.set(name, next);
+        changed = true;
+      }
+    }
+    for (const [name, value] of exports.entries()) {
+      const next = expandCompatTemplate(value, env);
+      if (JSON.stringify(next) !== JSON.stringify(value)) {
+        exports.set(name, next);
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+}
+
+function parseCompatModule(repoRoot, moduleKey, compatExports) {
+  const clean = stripComments(readClientSourceRaw(repoRoot, `compat/${moduleKey}.ts`));
+  if (clean.trim() === '') return new Map();
+  const bindings = new Map();
+  const body = removeImportStatements(clean, bindings);
+  const env = new Map();
+  for (const [alias, target] of bindings) {
+    const targetExports = compatExports.get(target.moduleKey);
+    if (targetExports !== undefined && targetExports.has(target.importedName)) {
+      env.set(alias, targetExports.get(target.importedName));
+    }
+  }
+  const exports = new Map();
+  for (const match of body.matchAll(/\bexport\s+const\s+([A-Za-z_$][\w$]*)/g)) {
+    const name = match[1];
+    const nameEnd = match.index + match[0].length;
+    const eqIndex = findTopLevelEquals(body, nameEnd);
+    if (eqIndex < 0) continue;
+    const endIndex = scanDeclarationEnd(body, eqIndex + 1);
+    const expression = body.slice(eqIndex + 1, endIndex).trim();
+    const value = evaluateCompatExpression(expression, env);
+    if (value === undefined) continue;
+    env.set(name, value);
+    exports.set(name, value);
+  }
+  expandCompatEnvironment(env, exports);
+  for (const match of body.matchAll(/\bexport\s+function\s+([A-Za-z_$][\w$]*)/g)) {
+    const name = match[1];
+    const openBrace = body.indexOf('{', match.index + match[0].length);
+    if (openBrace < 0) continue;
+    const closeBrace = findMatchingBrace(body, openBrace);
+    if (closeBrace < 0) continue;
+    const functionBody = body.slice(openBrace + 1, closeBrace);
+    const returnMatch = /\breturn\s+([\s\S]*)$/.exec(functionBody);
+    if (returnMatch === null) continue;
+    let expression = returnMatch[1].trim();
+    if (expression.endsWith(';')) expression = expression.slice(0, -1).trim();
+    const value = evaluateCompatExpression(expression, env);
+    if (value === undefined) continue;
+    env.set(name, value);
+    exports.set(name, value);
+  }
+  for (const match of body.matchAll(/\bexport\s*\{([^}]*)\}/g)) {
+    for (const rawPart of match[1].split(',')) {
+      let part = rawPart.trim();
+      if (part === '' || /^type\s/.test(part)) continue;
+      part = part.replace(/^type\s+/, '');
+      const asMatch = /^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/.exec(part);
+      const localName = asMatch === null ? part : asMatch[1];
+      const exportedName = asMatch === null ? part : asMatch[2];
+      if (env.has(localName)) exports.set(exportedName, env.get(localName));
+    }
+  }
+  expandCompatEnvironment(env, exports);
+  return exports;
+}
+
+function loadCompatExports(repoRoot) {
+  const exportsByModule = new Map();
+  for (const moduleKey of ['conversation-header', 'composer-input', 'host-contracts']) {
+    exportsByModule.set(moduleKey, parseCompatModule(repoRoot, moduleKey, exportsByModule));
+  }
+  return exportsByModule;
 }
 
 function createSourceReader(repoRoot) {
-  const contractsRaw = readRepoSource(repoRoot, 'compat/host-contracts.ts');
-  const contracts = contractsRaw.length > 0 ? contractsRaw : null;
+  const compatExports = loadCompatExports(repoRoot);
   return (relPath) => {
-    const own = readRepoSource(repoRoot, relPath);
-    if (contracts === null) return own;
-    return own.includes('host-contracts') ? `${contracts}\n${own}` : own;
+    const clean = stripComments(readClientSourceRaw(repoRoot, relPath));
+    const bindings = new Map();
+    let body = removeImportStatements(clean, bindings);
+    for (const [alias, target] of bindings) {
+      const targetExports = compatExports.get(target.moduleKey);
+      if (targetExports === undefined || !targetExports.has(target.importedName)) continue;
+      const formatted = formatCompatValue(targetExports.get(target.importedName));
+      if (formatted === null) continue;
+      const interpolationPattern = new RegExp(`\\$\\{\\s*${escapeRegExp(alias)}\\s*\\}`, 'g');
+      body = body.replace(interpolationPattern, () => formatted);
+      const aliasTest = new RegExp(`\\b${escapeRegExp(alias)}\\b`);
+      if (!aliasTest.test(body)) continue;
+      body = body.replace(new RegExp(aliasTest.source, 'g'), () => formatted);
+    }
+    return body;
   };
 }
 
@@ -985,12 +1551,33 @@ export function evaluateClientHostContracts(surface, repoRoot = DEFAULT_REPO_ROO
     );
   } else if (jobsHeader.hasLegacyHeaderAction === false) {
     const headerSource = source('MobileSessionHeader.tsx');
-    if (!hasPositiveAttr(headerSource, 'data-session-panel-toggle')) {
+    const bridgeSource = source('effects/session-panel-bridge.ts');
+    const headerCallsBridge = /(^|[^.\w$])openSessionPanelSection\s*\(/.test(headerSource)
+      && /\.openSessionPanelSection\s*\(/.test(headerSource);
+    if (!headerCallsBridge) {
       fail(
         'SP-TOGGLE',
         '@deepseek-ai/dsh-client-ui-session-panel',
-        'host migrated subagent/jobs triggers into the session panel but src/client/MobileSessionHeader.tsx does not positively bridge [data-session-panel-toggle]',
+        'host migrated subagent/jobs triggers into the session panel but src/client/MobileSessionHeader.tsx does not call openSessionPanelSection()',
       );
+      fail(
+        'HDR-ACTIVITY-BRIDGE',
+        '@deepseek-ai/dsh-client-ui-session-panel',
+        'host migrated subagent/jobs triggers into the session panel but src/client/MobileSessionHeader.tsx does not call openSessionPanelSection()',
+      );
+    }
+    const bridgeTokens = [
+      '[data-session-panel-toggle]',
+      '[data-session-panel]',
+      'data-session-panel-section',
+      'data-section-collapse',
+      'reportContractDegraded(',
+    ];
+    const missingBridgeTokens = bridgeTokens.filter((token) => !bridgeSource.includes(token));
+    if (missingBridgeTokens.length > 0) {
+      const detail = `src/client/effects/session-panel-bridge.ts lacks ${missingBridgeTokens.join(', ')}`;
+      fail('SP-TOGGLE', '@deepseek-ai/dsh-client-ui-session-panel', detail);
+      fail('HDR-ACTIVITY-BRIDGE', '@deepseek-ai/dsh-client-ui-session-panel', detail);
     }
     const overlaySource = source('effects/native-trigger-overlay.ts');
     if (!hasPositiveAttr(overlaySource, 'data-session-panel-toggle')) {
@@ -1005,19 +1592,24 @@ export function evaluateClientHostContracts(surface, repoRoot = DEFAULT_REPO_ROO
   // 2. CMP-MODEL-MENU
   if (modelMenu.usesDocumentPortal === true) {
     const composer = source('styles/composer.css.ts');
-    if (!/data-document-portal|data-model-menu/.test(composer)) {
+    const composerCoversPortal = composer.includes('[data-document-portal]')
+      && composer.includes('[data-model-menu]')
+      && (composer.includes('[data-chat-turn-spacer]') || composer.includes('_toBottomSlot'));
+    if (!composerCoversPortal) {
       fail(
         'CMP-MODEL-MENU',
         '@deepseek-ai/dsh-client-ui-model-selection',
-        'host model menu uses useDocumentPortal but src/client/styles/composer.css.ts relies only on direct body > [id$="-menu"] selectors',
+        'host model menu uses useDocumentPortal but src/client/styles/composer.css.ts must cover [data-document-portal] + [data-model-menu] while excluding [data-chat-turn-spacer] or covering _toBottomSlot',
       );
     }
     const keyboard = source('effects/keyboard-guard.ts');
-    if (!/data-document-portal|data-model-menu/.test(keyboard)) {
+    const keyboardCoversPortal = keyboard.includes('[data-document-portal]')
+      && keyboard.includes('[data-model-menu]');
+    if (!keyboardCoversPortal) {
       fail(
         'CMP-MODEL-MENU',
         '@deepseek-ai/dsh-client-ui-model-selection',
-        'host model menu uses useDocumentPortal but src/client/effects/keyboard-guard.ts finds it only through body > [id$="-menu"]',
+        'host model menu uses useDocumentPortal but src/client/effects/keyboard-guard.ts must cover [data-document-portal] + [data-model-menu]',
       );
     }
   }
@@ -1025,11 +1617,13 @@ export function evaluateClientHostContracts(surface, repoRoot = DEFAULT_REPO_ROO
   // 3. HDR-POPOVER
   if (subagentPopover.usesDocumentPortal === true) {
     const header = source('styles/header.css.ts');
-    if (!/data-document-portal|data-subagent-panel/.test(header)) {
+    const coversPopoverPortal = header.includes('[data-document-portal]')
+      && header.includes('[data-subagent-panel]');
+    if (!coversPopoverPortal) {
       fail(
         'HDR-POPOVER',
         '@deepseek-ai/dsh-client-ui-subagent',
-        'host subagent popover uses useDocumentPortal but src/client/styles/header.css.ts has no [data-document-portal] / [data-subagent-panel] rule',
+        'host subagent popover uses useDocumentPortal but src/client/styles/header.css.ts must use [data-document-portal] + [data-subagent-panel]',
       );
     }
   }
@@ -1062,12 +1656,47 @@ export function evaluateClientHostContracts(surface, repoRoot = DEFAULT_REPO_ROO
   }
 
   // 5. REMOTE-EXPORT
+  const remoteCss = source('styles/remote-session.css.ts');
+  const remoteEffect = source('effects/remote-session.ts');
+  const exportSignals = signals.sessionLogExport ?? {};
+  const contextMenuRendersData = contextMenu.rendersDataContextMenu === true;
+  const contextMenuRendersSeparator = contextMenu.rendersRoleSeparator === true;
+  if (!contextMenuRendersData || !contextMenuRendersSeparator) {
+    fail(
+      'REMOTE-EXPORT',
+      '@deepseek-ai/dsh-client-ui-context-menu',
+      `host context menu must render [data-context-menu]=${String(contextMenuRendersData)} and role="separator" rows=${String(contextMenuRendersSeparator)}`,
+    );
+  }
+  const exportMenuComplete = exportSignals.hasCopyAction === true
+    && exportSignals.hasDownloadAction === true
+    && exportSignals.feedbackSeparatorBefore === true;
+  if (!exportMenuComplete) {
+    fail(
+      'REMOTE-EXPORT',
+      '@deepseek-ai/dsh-session-log-export',
+      `host session-log-export menu missing actions: copy=${String(exportSignals.hasCopyAction)} download=${String(exportSignals.hasDownloadAction)} feedbackSeparatorBefore=${String(exportSignals.feedbackSeparatorBefore)}`,
+    );
+  }
+  const remoteCssWired = remoteCss.includes('[data-context-menu]')
+    && remoteCss.includes('data-zen-remote-export-item')
+    && /role\s*=\s*["']menuitem["']/.test(remoteCss);
+  const remoteEffectWired = remoteEffect.includes('[data-context-menu]')
+    && remoteEffect.includes('data-zen-remote-export-item')
+    && remoteEffect.includes('contextMenu.icon')
+    && remoteEffect.includes('dsh-session-log-export')
+    && /role\s*=\s*["']separator["']/.test(remoteEffect);
+  if (!remoteCssWired || !remoteEffectWired) {
+    fail(
+      'REMOTE-EXPORT',
+      '@deepseek-ai/dsh-client-ui-context-menu',
+      `client remote export wiring incomplete: remote-session.css=${String(remoteCssWired)} remote-session.ts=${String(remoteEffectWired)}`,
+    );
+  }
   const contextButtonSuffixes = contextMenu.buttonClassSuffixes ?? contextPkg.classSuffixes ?? [];
   const hasLegacyMoreButton = contextButtonSuffixes.includes('_moreButton')
     || (contextPkg.classSuffixes ?? []).includes('_moreButton');
   if (contextMenu.usesPortal === true && !hasLegacyMoreButton) {
-    const remoteCss = source('styles/remote-session.css.ts');
-    const remoteEffect = source('effects/remote-session.ts');
     const coversNewContextMenu = remoteCss.includes('data-context-menu-trigger')
       || remoteCss.includes('_toolbar')
       || /data-document-portal[\s\S]{0,400}\[role\s*=\s*["']menu(?:item)?["']\]/.test(remoteCss)
@@ -1098,11 +1727,13 @@ export function evaluateClientHostContracts(surface, repoRoot = DEFAULT_REPO_ROO
   // 7. CHAT-TURNFOLD-RUNNING
   if (runningStatus.rootHasRoleStatus === false && runningStatus.rootHasDataChatRunning === true) {
     const turnFold = source('effects/turn-fold.ts');
-    if (!turnFold.includes('data-chat-running')) {
+    const missingTurnFoldTokens = ['data-chat-running', 'data-holding', 'conversation.chat.flow']
+      .filter((token) => !turnFold.includes(token));
+    if (missingTurnFoldTokens.length > 0) {
       fail(
         'CHAT-TURNFOLD-RUNNING',
         '@deepseek-ai/dsh-client-ui-chat',
-        'host running status root carries [data-chat-running] (not role=status) but src/client/effects/turn-fold.ts still checks only :scope > [role="status"]',
+        `host running status root carries [data-chat-running] (not role=status) but src/client/effects/turn-fold.ts lacks ${missingTurnFoldTokens.join(', ')}`,
       );
     }
   }
@@ -1110,11 +1741,12 @@ export function evaluateClientHostContracts(surface, repoRoot = DEFAULT_REPO_ROO
   // 8. AUTO-RESUME-CARD
   if (renderer.slotItemValueMode === 'empty') {
     const misc = source('styles/misc.css.ts');
-    if (!hasAutoResumePluginCoverage(misc)) {
+    const homeScopedAutoResume = /\[data-mobile-nav\s*=\s*["']home["']\]\s*\[data-view\s*=\s*["']home["']\][^\n{]*auto-resume/.test(misc);
+    if (!hasAutoResumePluginCoverage(misc) || !homeScopedAutoResume) {
       fail(
         'AUTO-RESUME-CARD',
         '@deepseek-ai/dsh-client-ui-renderer',
-        'host list slot items have empty [data-slot-item] values (plugin marker lives on [data-plugin]) but src/client/styles/misc.css.ts still targets only [data-slot-item="session-auto-resume.card"]',
+        'host list slot items have empty [data-slot-item] values (plugin marker lives on [data-plugin]) but src/client/styles/misc.css.ts must cover the auto-resume plugin selector scoped to [data-mobile-nav="home"][data-view="home"]',
       );
     }
   }
@@ -1151,6 +1783,24 @@ export function evaluateClientHostContracts(surface, repoRoot = DEFAULT_REPO_ROO
       'host settings-general no longer renders [data-shortcut-modal="settings"]',
     );
   }
+  const mobileHomeSource = source('MobileHome.tsx');
+  const mobileHomeMissing = [];
+  if (!mobileHomeSource.includes('[data-shortcut-modal="settings"]')) {
+    mobileHomeMissing.push('[data-shortcut-modal="settings"]');
+  }
+  if (/\?\?\s*items\s*\[\s*0\s*\]/.test(mobileHomeSource)) {
+    mobileHomeMissing.push('bare ?? items[0]');
+  }
+  if (!mobileHomeSource.includes("reportContractDegraded('HOME-SETTINGS'")) {
+    mobileHomeMissing.push("reportContractDegraded('HOME-SETTINGS'");
+  }
+  if (mobileHomeMissing.length > 0) {
+    fail(
+      'HOME-SETTINGS',
+      '@deepseek-ai/dsh-client-ui-settings-general',
+      `src/client/MobileHome.tsx settings wiring incomplete: ${mobileHomeMissing.join(', ')}`,
+    );
+  }
 
   // 11. HOME-ZINDEX
   const homeCss = source('styles/home.css.ts');
@@ -1185,17 +1835,16 @@ export function evaluateClientHostContracts(surface, repoRoot = DEFAULT_REPO_ROO
   }
 
   // 13. CORE-SLOTS
-  const hostSlots = new Set();
+  const hostRenderedSlots = new Set();
   for (const pkg of Object.values(packages)) {
-    if (Array.isArray(pkg.slotsRegistered)) for (const slot of pkg.slotsRegistered) hostSlots.add(slot);
-    if (Array.isArray(pkg.slotsRendered)) for (const slot of pkg.slotsRendered) hostSlots.add(slot);
+    if (Array.isArray(pkg.slotsRendered)) for (const slot of pkg.slotsRendered) hostRenderedSlots.add(slot);
   }
   for (const slot of CORE_SLOTS) {
-    if (!hostSlots.has(slot)) {
+    if (!hostRenderedSlots.has(slot)) {
       fail(
         'CORE-SLOTS',
         '@deepseek-ai/dsh-client-ui-renderer',
-        `core slot "${slot}" is absent from every host package's slotsRegistered/slotsRendered`,
+        `core slot "${slot}" is absent from every host package's slotsRendered`,
       );
     }
   }
@@ -1254,11 +1903,22 @@ function main(argv) {
       return 1;
     }
     const snapshotPath = join(DEFAULT_REPO_ROOT, SNAPSHOT_RELATIVE_PATH);
-    const surface = extractDshHostSurface({ appAsarPath, repoRoot: DEFAULT_REPO_ROOT });
-    mkdirSync(dirname(snapshotPath), { recursive: true });
-    writeFileSync(snapshotPath, `${JSON.stringify(surface, null, 2)}\n`, 'utf8');
-    console.log(`wrote ${SNAPSHOT_RELATIVE_PATH} (source=${surface.source}, dshVersion=${surface.dshVersion}, packages=${Object.keys(surface.packages).length})`);
-    return 0;
+    try {
+      const surface = extractDshHostSurface({ appAsarPath, repoRoot: DEFAULT_REPO_ROOT, requireAppAsar: true });
+      if (surface.source !== 'app.asar') {
+        throw new Error(`--update-snapshot refuses non-app.asar surface: source=${String(surface.source)}`);
+      }
+      if (surface.crossCheck !== undefined) {
+        throw new Error('--update-snapshot refuses a surface carrying snapshot crossCheck metadata');
+      }
+      mkdirSync(dirname(snapshotPath), { recursive: true });
+      writeFileSync(snapshotPath, `${JSON.stringify(surface, null, 2)}\n`, 'utf8');
+      console.log(`wrote ${SNAPSHOT_RELATIVE_PATH} (source=${surface.source}, dshVersion=${surface.dshVersion}, packages=${Object.keys(surface.packages).length})`);
+      return 0;
+    } catch (error) {
+      console.error(`extract-dsh-host-surface: ${error instanceof Error ? error.message : String(error)}`);
+      return 1;
+    }
   }
 
   if (argv.includes('--check')) {

@@ -364,13 +364,13 @@ test('alpha.4 cleanup: dead textarea rules removed; RecoveryCard, SessionPanelTo
 
   const recoveryHide = ruleBody(
     mobile1023Prefix,
-    `[data-shell-overlay]:has([data-mobile-nav="home"]) ${AUTO_RESUME_PLUGIN_SELECTOR}`,
+    `[data-shell-overlay]:has([data-mobile-nav="home"][data-view="home"]) ${AUTO_RESUME_PLUGIN_SELECTOR}`,
     'MISC_CSS <=1023px RecoveryCard home hide (0.3.0 plugin wrapper)',
   )
   assert.match(recoveryHide, /display:\s*none\s*!important;/)
   const recoveryLegacyHide = ruleBody(
     mobile1023Prefix,
-    `[data-shell-overlay]:has([data-mobile-nav="home"]) ${AUTO_RESUME_LEGACY_SELECTOR}`,
+    `[data-shell-overlay]:has([data-mobile-nav="home"][data-view="home"]) ${AUTO_RESUME_LEGACY_SELECTOR}`,
     'MISC_CSS <=1023px RecoveryCard home hide (legacy slot-item)',
   )
   assert.match(recoveryLegacyHide, /display:\s*none\s*!important;/)
