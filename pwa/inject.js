@@ -118,6 +118,7 @@
     return Promise.resolve(null)
   }
   function postToActiveSw(payload) {
+    if (authLost) return Promise.resolve(false)
     var worker = null
     try {
       var pwa = window.__DSH_PWA__
@@ -176,6 +177,10 @@
     return out
   }
   function markShellWarmReady() {
+    if (authLost) {
+      cancelShellWarmReady()
+      return
+    }
     if (shellWarmReady) return
     shellWarmReady = true
     if (shellWarmFallbackTimer !== null) {
@@ -190,6 +195,7 @@
     }
   }
   function whenShellWarmReady(fn) {
+    if (authLost) return
     if (shellWarmReady) {
       try { fn(collectObservedAssets()) } catch (e) {}
       return
@@ -197,11 +203,19 @@
     shellWarmWaiters.push(fn)
   }
   function armShellWarmFallback() {
-    if (shellWarmReady || shellWarmFallbackTimer !== null || typeof setTimeout !== 'function') return
+    if (authLost || shellWarmReady || shellWarmFallbackTimer !== null || typeof setTimeout !== 'function') return
     shellWarmFallbackTimer = setTimeout(function () {
       shellWarmFallbackTimer = null
+      if (authLost) return
       markShellWarmReady()
     }, 10000)
+  }
+  function cancelShellWarmReady() {
+    if (shellWarmFallbackTimer !== null && typeof clearTimeout === 'function') {
+      clearTimeout(shellWarmFallbackTimer)
+      shellWarmFallbackTimer = null
+    }
+    shellWarmWaiters = []
   }
   window.__DSH_PWA__.markShellWarmReady = markShellWarmReady
 
@@ -218,6 +232,7 @@
           if (sameOrigin && (target.protocol === 'ws:' || target.protocol === 'wss:')) {
             wsObserved = true
             var onOpen = function () {
+              if (authLost) return
               wsReady = true
               markShellWarmReady('ws')
             }
@@ -252,6 +267,7 @@
         if (ev.data.type === 'dsh-pwa-auth-lost') {
           reportPwaDiag('sw-auth-lost', '')
           authLost = true
+          cancelShellWarmReady()
           stopBootGuard()
           showBoot('issue', T.authLost)
           try {
@@ -280,7 +296,7 @@
         }
         if (ev.data.type === 'dsh-pwa-shell-updated' || ev.data.type === 'dsh-pwa-entry-changed') {
           reportPwaDiag('sw-shell-updated', '')
-          handleShellUpdatedReload(ev.data.type === 'dsh-pwa-entry-changed')
+          handleShellUpdatedReload(ev.data.type === 'dsh-pwa-entry-changed', ev.data)
         }
       })
       navigator.serviceWorker.register('/pwa/sw.js', { scope: '/' }).then(function (reg) {
@@ -454,7 +470,7 @@
       var key = m[1].toLowerCase()
       var value = m[2]
       if (key === 'edge' || key === 'home') {
-        if (/^[a-z0-9][a-z0-9-]{0,31}$/i.test(value)) out[key] = value
+        if (/^[a-z0-9][a-z0-9-]{0,47}$/.test(value)) out[key] = value
       } else if (key === 'path') {
         if (value === 'hosted' || value === 'lan') out.path = value
       } else if (key === 'cache') {
@@ -462,6 +478,9 @@
       }
     }
     return out
+  }
+  function validRelayId(value) {
+    return typeof value === 'string' && /^[a-z0-9][a-z0-9-]{0,47}$/.test(value)
   }
 
   function navigationServerTiming() {
@@ -488,11 +507,24 @@
     var edge = el.getAttribute('data-zr-edge') || ''
     var home = el.getAttribute('data-zr-home') || ''
     var cache = el.getAttribute('data-zr-cache') || ''
-    var timing = parseBootTiming(el.getAttribute('data-zr-timing') || navigationServerTiming())
-    if (timing.path) path = timing.path
-    if (timing.edge) edge = timing.edge
-    if (timing.home) home = timing.home
-    if (timing.cache) cache = timing.cache
+    var timingRaw = el.getAttribute('data-zr-timing') || navigationServerTiming()
+    var timing = parseBootTiming(timingRaw)
+    if (timingRaw) {
+      edge = timing.edge || ''
+      home = timing.home || ''
+      path = timing.path || (edge || home ? 'hosted' : 'lan')
+      if (timing.cache) cache = timing.cache
+    } else {
+      if (path !== 'hosted' && path !== 'lan') path = 'lan'
+      if (!validRelayId(edge)) edge = ''
+      if (!validRelayId(home)) home = ''
+      if (path === 'lan') edge = home = ''
+    }
+    if (typeof el.setAttribute === 'function') {
+      setOrRemoveBootAttr(el, 'data-zr-path', path)
+      setOrRemoveBootAttr(el, 'data-zr-edge', edge)
+      setOrRemoveBootAttr(el, 'data-zr-home', home)
+    }
     var route = edge && home ? (edge + ' → ' + home) : (edge || home || (path === 'hosted' ? T.hosted : 'LAN'))
     var text = route + ' · ' + (cache === 'cached' ? T.cached : T.live)
     var dbg = bootShell.debug || (typeof document.getElementById === 'function' ? document.getElementById(BOOT_ID + '-debug') : null)
@@ -502,11 +534,29 @@
   function applyLaunchMetaToBootShell(meta) {
     if (!meta) return
     if (bootShell && bootShell.el) {
+      var parsed = meta.serverTiming ? parseBootTiming(meta.serverTiming) : null
+      var path
+      var edge
+      var home
+      if (parsed) {
+        edge = parsed.edge || ''
+        home = parsed.home || ''
+        path = parsed.path || (edge || home ? 'hosted' : 'lan')
+      } else {
+        edge = validRelayId(meta.edge) ? meta.edge : ''
+        home = validRelayId(meta.home) ? meta.home : ''
+        path = meta.path === 'hosted' || meta.path === 'lan' ? meta.path : (edge || home ? 'hosted' : 'lan')
+      }
+      if (path === 'lan') {
+        edge = ''
+        home = ''
+      }
       if (meta.cache) setOrRemoveBootAttr(bootShell.el, 'data-zr-cache', meta.cache)
-      if (meta.serverTiming) setOrRemoveBootAttr(bootShell.el, 'data-zr-timing', meta.serverTiming)
-      if (meta.path) setOrRemoveBootAttr(bootShell.el, 'data-zr-path', meta.path)
-      if (meta.edge !== undefined) setOrRemoveBootAttr(bootShell.el, 'data-zr-edge', meta.edge)
-      if (meta.home !== undefined) setOrRemoveBootAttr(bootShell.el, 'data-zr-home', meta.home)
+      setOrRemoveBootAttr(bootShell.el, 'data-zr-timing', meta.serverTiming || '')
+      setOrRemoveBootAttr(bootShell.el, 'data-zr-path', path)
+      setOrRemoveBootAttr(bootShell.el, 'data-zr-edge', edge)
+      setOrRemoveBootAttr(bootShell.el, 'data-zr-home', home)
+      if (meta.etag !== undefined) setOrRemoveBootAttr(bootShell.el, 'data-zr-etag', meta.etag)
     }
     updateBootDebug()
     try {
@@ -522,7 +572,10 @@
       clearTimeout(retryResetTimer)
       retryResetTimer = null
     }
-    if (bootShell && bootShell.action) bootShell.action.disabled = false
+    if (bootShell && bootShell.action) {
+      bootShell.action.disabled = false
+      if (!authLost) bootShell.action.textContent = T.retry
+    }
   }
 
   function isRetryNavigation() {
@@ -537,6 +590,9 @@
         if (!isRetryNavigation()) return
         clearRetryState()
       }
+      var previousState = typeof bootShell.el.getAttribute === 'function'
+        ? bootShell.el.getAttribute('data-state')
+        : null
       retryPending = true
       if (retryResetTimer !== null) clearTimeout(retryResetTimer)
       bootShell.action.hidden = false
@@ -561,7 +617,23 @@
         bootShell.action.disabled = false
       }
     }
-    try { window.location.replace(target) } catch (e) { clearRetryState() }
+    try {
+      window.location.replace(target)
+    } catch (e) {
+      retryPending = false
+      if (retryResetTimer !== null) {
+        clearTimeout(retryResetTimer)
+        retryResetTimer = null
+      }
+      if (bootShell && bootShell.action) {
+        bootShell.action.disabled = false
+        bootShell.action.textContent = authLost ? T.pair : T.retry
+      }
+      if (bootShell && typeof bootShell.el.setAttribute === 'function') {
+        bootShell.el.setAttribute('data-state', previousState && previousState !== 'retrying' ? previousState : 'issue')
+      }
+      updateBootDebug()
+    }
   }
 
   function currentBootSig() {
@@ -592,6 +664,59 @@
         batches: batches
       })
     } catch (e) { return '' }
+  }
+
+  function runningEntrySrc() {
+    try {
+      var el = typeof document.querySelector === 'function' ? document.querySelector('script[type="module"][src]') : null
+      return el && el.src ? String(el.src) : ''
+    } catch (e) { return '' }
+  }
+  function normalizeVersionEntry(raw) {
+    if (!raw) return ''
+    try {
+      var parsed = new URL(String(raw), window.location.origin)
+      if (parsed.origin === window.location.origin) return parsed.pathname + parsed.search
+      return parsed.href
+    } catch (e) { return String(raw) }
+  }
+  function runningShellEtag() {
+    try {
+      if (bootShell && bootShell.el && typeof bootShell.el.getAttribute === 'function') {
+        var attr = bootShell.el.getAttribute('data-zr-etag')
+        if (attr) return String(attr)
+      }
+      var meta = window.__DSH_PWA__ && window.__DSH_PWA__.launchMeta
+      if (meta && meta.etag) return String(meta.etag)
+    } catch (e) {}
+    return ''
+  }
+  function isSameRunningShellVersion(detail) {
+    if (!detail || typeof detail !== 'object') return false
+    var compared = 0
+    if (typeof detail.bootSig === 'string' && detail.bootSig !== '') {
+      var ownBoot = currentBootSig()
+      if (ownBoot) {
+        if (ownBoot !== detail.bootSig) return false
+        compared += 1
+      }
+    }
+    if (typeof detail.entry === 'string' && detail.entry !== '') {
+      var ownEntry = normalizeVersionEntry(runningEntrySrc())
+      var targetEntry = normalizeVersionEntry(detail.entry)
+      if (ownEntry) {
+        if (!targetEntry || ownEntry !== targetEntry) return false
+        compared += 1
+      }
+    }
+    if (typeof detail.etag === 'string' && detail.etag !== '') {
+      var ownEtag = runningShellEtag()
+      if (ownEtag) {
+        if (ownEtag !== detail.etag) return false
+        compared += 1
+      }
+    }
+    return compared > 0
   }
 
   var shellRecheckAt = 0
@@ -631,7 +756,7 @@
     slowTimer = setTimeout(function () {
       waitPhase = 'slow'
       syncBootGuardState()
-    }, 20000)
+    }, 12000)
     if (window.__DSH_PWA__.launchMeta) applyLaunchMetaToBootShell(window.__DSH_PWA__.launchMeta)
     updateBootDebug()
     if (navigator.onLine === false) showBoot('issue', T.offline)
@@ -926,8 +1051,9 @@
     }
   }
 
-  function handleShellUpdatedReload(entryChanged) {
+  function handleShellUpdatedReload(entryChanged, detail) {
     if (!isNonDesktop || isDesktopWidth() || authLost || retryStarted || isRetryNavigation()) return
+    if (isSameRunningShellVersion(detail)) return
     if (!isRealUiMounted()) {
       // A verified cached launch keeps its own startup path; a stale pre-mount
       // tab still recovers with the guarded reload.
