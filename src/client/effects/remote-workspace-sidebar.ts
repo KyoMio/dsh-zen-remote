@@ -388,6 +388,63 @@ function groupSectionOf(row: Element): Element | null {
   return null
 }
 
+interface RowGlideAnimation {
+  readonly source: Animation
+  readonly keyframes: Keyframe[]
+  readonly options: KeyframeAnimationOptions
+}
+
+function hasGlideTransform(frame: Keyframe): boolean {
+  const transform = frame.transform
+  return typeof transform === 'string' && transform.trim() !== '' && transform.trim() !== 'none'
+}
+
+function findRowGlideAnimation(row: Element): RowGlideAnimation | undefined {
+  if (typeof row.getAnimations !== 'function') return undefined
+  let animations: Animation[]
+  try {
+    animations = row.getAnimations()
+  } catch {
+    return undefined
+  }
+  for (const animation of animations) {
+    const playState: string = animation.playState
+    if (playState !== 'running' && playState !== 'pending') continue
+    const effect = animation.effect as KeyframeEffect | null
+    if (effect === null || typeof effect.getKeyframes !== 'function') continue
+    let frames: ComputedKeyframe[]
+    try {
+      frames = effect.getKeyframes()
+    } catch {
+      continue
+    }
+    if (!Array.isArray(frames) || frames.length === 0) continue
+    if (!frames.some((frame) => hasGlideTransform(frame))) continue
+    const keyframes: Keyframe[] = []
+    for (const frame of frames) {
+      const transform = frame.transform
+      if (typeof transform !== 'string' || transform.trim() === '') continue
+      const keyframe: Keyframe = { transform }
+      if (typeof frame.offset === 'number') keyframe.offset = frame.offset
+      if (typeof frame.easing === 'string') keyframe.easing = frame.easing
+      keyframes.push(keyframe)
+    }
+    if (keyframes.length === 0) continue
+    const options: KeyframeAnimationOptions = {}
+    try {
+      const timing = effect.getTiming()
+      if (typeof timing.duration === 'number' || typeof timing.duration === 'string') {
+        options.duration = timing.duration
+      }
+      if (typeof timing.easing === 'string') options.easing = timing.easing
+    } catch {
+      // Keep WAAPI defaults when timing is unavailable.
+    }
+    return { source: animation, keyframes, options }
+  }
+  return undefined
+}
+
 /**
  * Desktop sidebar enhancements for remote workspaces (KMN-38 option A):
  * decorates native `workspace:zr~` tree rows with a clean workspace name,
@@ -434,6 +491,10 @@ export function installRemoteWorkspaceSidebar(
     let treeEl: Element | undefined
     let styleTag: HTMLStyleElement | undefined
     let headerEl: Element | undefined
+    let headerAnchorRow: Element | undefined
+    let headerAnim: Animation | undefined
+    let syncedHeaderSourceAnim: Animation | undefined
+    let syncedHeaderSourceCleanup: (() => void) | undefined
     let statusUnsub: (() => void) | undefined
     let offViewport: (() => void) | undefined
     let timer: ReturnType<typeof setInterval> | undefined
@@ -512,6 +573,78 @@ export function installRemoteWorkspaceSidebar(
           }
         }
         titleRestores.delete(node)
+      }
+    }
+
+    const cancelHeaderAnimation = (): void => {
+      syncedHeaderSourceCleanup?.()
+      syncedHeaderSourceCleanup = undefined
+      syncedHeaderSourceAnim = undefined
+      if (headerAnim === undefined) return
+      const animation = headerAnim
+      headerAnim = undefined
+      animation.onfinish = null
+      try {
+        animation.cancel()
+      } catch {
+        // Detached host animations may reject cancellation.
+      }
+    }
+
+    const syncHeaderAnimation = (anchorRow: Element): void => {
+      if (
+        headerEl === undefined ||
+        !headerEl.isConnected ||
+        typeof headerEl.animate !== 'function'
+      ) {
+        cancelHeaderAnimation()
+        return
+      }
+      const glide = findRowGlideAnimation(anchorRow)
+      if (glide === undefined) {
+        cancelHeaderAnimation()
+        return
+      }
+      if (glide.source === syncedHeaderSourceAnim) return
+      cancelHeaderAnimation()
+      let animation: Animation
+      try {
+        animation = headerEl.animate(glide.keyframes, glide.options)
+      } catch {
+        return
+      }
+      if (animation === null || animation === undefined) return
+      const sourceAnim = glide.source
+      headerAnim = animation
+      syncedHeaderSourceAnim = sourceAnim
+      if (sourceAnim.startTime !== null && sourceAnim.startTime !== undefined) {
+        try {
+          animation.startTime = sourceAnim.startTime
+        } catch {
+          // Matching the source timeline is best-effort.
+        }
+      } else if (typeof sourceAnim.currentTime === 'number' && sourceAnim.currentTime > 0) {
+        try {
+          animation.currentTime = sourceAnim.currentTime
+        } catch {
+          // Matching the source timeline is best-effort.
+        }
+      }
+      animation.onfinish = () => {
+        if (headerAnim === animation) cancelHeaderAnimation()
+      }
+      if (typeof sourceAnim.addEventListener === 'function') {
+        const onSourceDone = (): void => {
+          if (syncedHeaderSourceAnim === sourceAnim) cancelHeaderAnimation()
+        }
+        sourceAnim.addEventListener('cancel', onSourceDone)
+        sourceAnim.addEventListener('finish', onSourceDone)
+        syncedHeaderSourceCleanup = () => {
+          if (typeof sourceAnim.removeEventListener === 'function') {
+            sourceAnim.removeEventListener('cancel', onSourceDone)
+            sourceAnim.removeEventListener('finish', onSourceDone)
+          }
+        }
       }
     }
 
@@ -633,6 +766,8 @@ export function installRemoteWorkspaceSidebar(
       }
       pruneTitleHosts(keepRows?.titleHosts)
       pruneTitleSlots(keepRows?.titleSlots)
+      cancelHeaderAnimation()
+      headerAnchorRow = undefined
       headerEl?.remove()
       headerEl = undefined
       restoreTitles(keepRows?.workspace)
@@ -659,6 +794,8 @@ export function installRemoteWorkspaceSidebar(
       pruneTitleSlots()
       ensureStatusSubscription(false)
       ensureTimer(false)
+      cancelHeaderAnimation()
+      headerAnchorRow = undefined
       titleRestores.clear()
       headerEl = undefined
       removeStyle()
@@ -1188,6 +1325,30 @@ export function installRemoteWorkspaceSidebar(
       return false
     }
 
+    const recordsHaveNonDecorChildListChange = (records: readonly MutationRecord[]): boolean => {
+      for (const record of records) {
+        if (record.type !== 'childList') continue
+        if (record.target.nodeType === 1 && isInsideDecor(record.target)) continue
+        for (const node of Array.from(record.addedNodes)) {
+          if (node.nodeType === 1) {
+            const el = node as Element
+            if (el !== headerEl && !isInsideDecor(el) && !hasDecorMarker(el)) return true
+          } else if (node.nodeType === 3 && !isInsideDecor(node)) {
+            return true
+          }
+        }
+        for (const node of Array.from(record.removedNodes)) {
+          if (node.nodeType === 1) {
+            const el = node as Element
+            if (el !== headerEl && !isInsideDecor(el) && !hasDecorMarker(el)) return true
+          } else if (node.nodeType === 3 && !isInsideDecor(node)) {
+            return true
+          }
+        }
+      }
+      return false
+    }
+
     const handleMutations = (records: readonly MutationRecord[]): void => {
       if (disposed || !active) return
       // Removed subtrees must be cleaned even when the sidebar tree itself
@@ -1227,7 +1388,19 @@ export function installRemoteWorkspaceSidebar(
         scheduleSync(true)
         return
       }
-      if (!recordsAreRelevant(records)) return
+      if (!recordsAreRelevant(records)) {
+        if (
+          recordsHaveNonDecorChildListChange(records) &&
+          headerEl !== undefined &&
+          headerEl.isConnected &&
+          headerAnchorRow !== undefined &&
+          headerAnchorRow.isConnected &&
+          headerEl.nextElementSibling === (groupSectionOf(headerAnchorRow) ?? headerAnchorRow)
+        ) {
+          syncHeaderAnimation(headerAnchorRow)
+        }
+        return
+      }
       scheduleSync(true)
     }
 
@@ -1423,11 +1596,21 @@ export function installRemoteWorkspaceSidebar(
           if (firstVisibleRow !== undefined) {
             const anchor = groupSectionOf(firstVisibleRow) ?? firstVisibleRow
             const parent = anchor.parentElement
+            const prevAnchorRow = headerAnchorRow
+            const prevHeaderNext = headerEl?.nextElementSibling
             if (parent !== null) {
               const summary = summarizeRemoteWorkspaceStates(visibleStates)
               ensureHeader(parent, anchor, formatRemoteWorkspaceHeader(summary, lang))
             }
+            if (parent !== null && firstVisibleRow === prevAnchorRow && prevHeaderNext === anchor) {
+              syncHeaderAnimation(firstVisibleRow)
+            } else {
+              cancelHeaderAnimation()
+            }
+            headerAnchorRow = firstVisibleRow
           } else {
+            cancelHeaderAnimation()
+            headerAnchorRow = undefined
             headerEl?.remove()
             headerEl = undefined
           }
@@ -1504,6 +1687,8 @@ export function installRemoteWorkspaceSidebar(
         observedMount = undefined
         const tree = treeEl
         treeEl = undefined
+        cancelHeaderAnimation()
+        headerAnchorRow = undefined
         cleanupDecorations(tree)
         removeStyle()
         hasRemoteRows = false
@@ -1573,6 +1758,8 @@ export function installRemoteWorkspaceSidebar(
       observedMount = undefined
       const tree = treeEl
       treeEl = undefined
+      cancelHeaderAnimation()
+      headerAnchorRow = undefined
       cleanupDecorations(tree)
       removeStyle()
       hasRemoteRows = false

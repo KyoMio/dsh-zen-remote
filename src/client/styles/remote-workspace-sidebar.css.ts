@@ -34,8 +34,8 @@ export const REMOTE_WORKSPACE_SIDEBAR_CSS = `/* ---------- remote workspace row 
   overflow: visible;
 }
 [data-zr-ws-decor="host"] {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
+  vertical-align: middle;
   max-width: 96px;
   padding: 1px 6px;
   border-radius: 999px;

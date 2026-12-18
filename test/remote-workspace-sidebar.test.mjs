@@ -301,6 +301,14 @@ test('REMOTE_WORKSPACE_SIDEBAR_CSS covers host pill, right-side pulse status dot
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-row="1"\]\s+\[data-zr-ws-title-slot="1"\][\s\S]*?flex:\s*0 1 auto/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-decor="meta"\][\s\S]*?flex-direction:\s*row[\s\S]*?margin-right:\s*auto/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-decor="host"\]/)
+  const hostRule = REMOTE_WORKSPACE_SIDEBAR_CSS.match(/\[data-zr-ws-decor="host"\]\s*\{[^}]*\}/)?.[0] ?? ''
+  assert.match(hostRule, /display:\s*inline-block/)
+  assert.match(hostRule, /vertical-align:\s*middle/)
+  assert.match(hostRule, /max-width:\s*96px/)
+  assert.match(hostRule, /overflow:\s*hidden/)
+  assert.match(hostRule, /text-overflow:\s*ellipsis/)
+  assert.match(hostRule, /white-space:\s*nowrap/)
+  assert.doesNotMatch(hostRule, /display:\s*inline-flex/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-decor="status"\]/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-decor="dot"\]/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /data-zr-remote-ws-header/)
@@ -411,6 +419,57 @@ function matchesSelector(el, selector) {
   return true
 }
 
+class FakeAnimation {
+  constructor(target, keyframes, options) {
+    this.target = target
+    this.keyframes = keyframes
+    this.options = options ?? {}
+    this.playState = 'running'
+    this.startTime = 0
+    this.currentTime = 0
+    this.onfinish = null
+    this.cancelled = false
+    this.finished = false
+    this.listeners = new Map()
+    this.effect = {
+      getKeyframes: () => this.keyframes,
+      getTiming: () => ({
+        duration: this.options.duration,
+        easing: this.options.easing,
+      }),
+    }
+  }
+  addEventListener(type, listener) {
+    const listeners = this.listeners.get(type) ?? new Set()
+    listeners.add(listener)
+    this.listeners.set(type, listeners)
+  }
+  removeEventListener(type, listener) {
+    this.listeners.get(type)?.delete(listener)
+  }
+  listenerCount() {
+    let count = 0
+    for (const listeners of this.listeners.values()) count += listeners.size
+    return count
+  }
+  _dispatch(type) {
+    for (const listener of [...(this.listeners.get(type) ?? [])]) listener({ type, target: this })
+  }
+  cancel() {
+    if (this.cancelled || this.playState === 'idle') return
+    this.playState = 'idle'
+    this.cancelled = true
+    this._dispatch('cancel')
+  }
+  finish() {
+    if (this.finished) return
+    this.playState = 'finished'
+    this.finished = true
+    this._dispatch('finish')
+    if (typeof this.onfinish === 'function') this.onfinish({ type: 'finish', target: this })
+  }
+}
+
 class FakeElement {
   constructor(tagName, ownerDocument) {
     this.nodeType = 1
@@ -419,6 +478,7 @@ class FakeElement {
     this.attributes = new Map()
     this.childNodes = []
     this.parentNode = null
+    this.animations = []
   }
   get isConnected() {
     let node = this
@@ -554,11 +614,29 @@ class FakeElement {
     }
     return null
   }
+  animate(keyframes, options = {}) {
+    const animation = new FakeAnimation(this, keyframes, options)
+    this.animations.push(animation)
+    this.ownerDocument.animationCalls.push({ target: this, keyframes, options, animation })
+    return animation
+  }
+  getAnimations() {
+    const out = []
+    const collect = (node) => {
+      for (const animation of node.animations) {
+        if (animation.playState !== 'idle') out.push(animation)
+      }
+      for (const child of node.children) collect(child)
+    }
+    collect(this)
+    return out
+  }
 }
 
 class FakeDocument {
   constructor() {
     this.stats = { documentQueries: 0, elementQueries: 0 }
+    this.animationCalls = []
     this.observers = []
     this.documentElement = new FakeElement('html', this)
     this.head = new FakeElement('head', this)
@@ -868,6 +946,76 @@ function desktopOptions(overrides = {}) {
     subscribeViewport: () => () => {},
     ...overrides,
   }
+}
+
+function makeAnimationSidebarFixture(doc, { remoteCount = 1 } = {}) {
+  const tree = doc.createElement('div')
+  tree.setAttribute('role', 'tree')
+  doc.body.appendChild(tree)
+  const localSection = doc.createElement('div')
+  tree.appendChild(localSection)
+  const localRow = appendTextRow(localSection, 'div', {
+    role: 'treeitem',
+    'data-row-key': 'workspace:local-1',
+  }, 'Local · Workspace')
+  const serverIds = ['a1b2c3d4', 'b2c3d4e5']
+  const snapshotTitles = ['MacStudio · 项目A（离线）', 'Studio2 · Project B']
+  const remoteSections = []
+  const remoteRows = []
+  for (let i = 0; i < remoteCount; i += 1) {
+    const section = doc.createElement('div')
+    tree.appendChild(section)
+    const row = appendTextRow(section, 'div', {
+      role: 'treeitem',
+      'data-row-key': `workspace:zr~${serverIds[i]}~ws-${i + 1}`,
+    }, snapshotTitles[i])
+    remoteSections.push(section)
+    remoteRows.push(row)
+  }
+  return { tree, localSection, localRow, remoteSections, remoteRows, snapshotTitles }
+}
+
+async function installAnimationSidebar(t, env, fixture, overrides = {}) {
+  const wsList = makeList(() => ({
+    items: fixture.remoteRows.map((row, index) => ({
+      workspaceId: row.getAttribute('data-row-key').slice('workspace:'.length),
+      title: fixture.snapshotTitles[index],
+      sessionIds: [],
+    })),
+  }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView())
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    ...desktopOptions(overrides),
+  })
+  await flush()
+  return {
+    wsList,
+    sessList,
+    statusStore,
+    cleanups,
+    header: env.doc.querySelectorAll(`[${HEADER_ATTR}]`)[0],
+  }
+}
+
+function addLocalSessionRow(fixture, label) {
+  appendTextRow(fixture.localSection, 'div', {
+    role: 'treeitem',
+    'data-row-key': `session:local-${label}`,
+  }, `Local session ${label}`)
+}
+
+function headerAnimationCalls(env, header) {
+  return env.doc.animationCalls.filter((call) => call.target === header)
 }
 
 test('desktop client role decorates remote workspace rows, header and session timestamps', async (t) => {
@@ -1850,6 +1998,278 @@ test('header disappears when no visible remote workspace remains and returns whe
   assert.equal(headers.length, 1)
   assert.equal(headers[0].nextElementSibling, fixture.remoteSection2)
   assert.match(headers[0].textContent, /1 \/ 1 online/)
+})
+
+test('header mirrors the anchor row FLIP transform animation on local childList changes', async (t) => {
+  const env = setupEnvironment(t)
+  const fixture = makeAnimationSidebarFixture(env.doc, { remoteCount: 1 })
+  const { cleanups, header } = await installAnimationSidebar(t, env, fixture)
+  const anchorRow = fixture.remoteRows[0]
+  const section = fixture.remoteSections[0]
+  assert.equal(header.nextElementSibling, section)
+
+  addLocalSessionRow(fixture, '1')
+  const source = anchorRow.animate(
+    [
+      { transform: 'translate(0px, 48px)', opacity: 0.5, offset: 0, easing: 'ease-in' },
+      { transform: 'translate(0px, 0px)', opacity: 1, offset: 1 },
+    ],
+    { duration: 200, easing: 'ease-out' },
+  )
+  source.startTime = 1234
+  await Promise.resolve()
+  assert.equal(headerAnimationCalls(env, header).length, 1)
+  await flush()
+
+  const calls = headerAnimationCalls(env, header)
+  assert.equal(calls.length, 1)
+  assert.deepEqual(calls[0].keyframes, [
+    { transform: 'translate(0px, 48px)', offset: 0, easing: 'ease-in' },
+    { transform: 'translate(0px, 0px)', offset: 1 },
+  ])
+  assert.equal(calls[0].keyframes.some((frame) => 'opacity' in frame), false)
+  assert.deepEqual(calls[0].options, { duration: 200, easing: 'ease-out' })
+  const headerAnim = calls[0].animation
+  assert.equal(headerAnim.startTime, 1234)
+  assert.equal(header.nextElementSibling, section)
+  assert.equal(header.parentElement, fixture.tree)
+
+  // Further local changes with the same source animation keep the existing header animation.
+  addLocalSessionRow(fixture, '2')
+  await flush()
+  assert.equal(headerAnimationCalls(env, header).length, 1)
+  assert.equal(headerAnim.cancelled, false)
+
+  for (const stop of cleanups) stop()
+})
+
+test('header animation swaps with a new source and cancels when the source is canceled or gone', async (t) => {
+  const env = setupEnvironment(t)
+  const fixture = makeAnimationSidebarFixture(env.doc, { remoteCount: 1 })
+  const { cleanups, header } = await installAnimationSidebar(t, env, fixture)
+  const anchorRow = fixture.remoteRows[0]
+
+  addLocalSessionRow(fixture, '1')
+  const source1 = anchorRow.animate(
+    [
+      { transform: 'translate(0px, 20px)', opacity: 0.5 },
+      { transform: 'translate(0px, 0px)', opacity: 1 },
+    ],
+    { duration: 200, easing: 'ease-out' },
+  )
+  await flush()
+  const calls1 = headerAnimationCalls(env, header)
+  assert.equal(calls1.length, 1)
+  const headerAnim1 = calls1[0].animation
+  assert.equal(source1.listenerCount(), 2)
+
+  // Rapid second toggle: source1 finished and a fresh source drives the header animation.
+  source1.playState = 'finished'
+  const source2 = anchorRow.animate(
+    [
+      { transform: 'translate(0px, -30px)', opacity: 0.6 },
+      { transform: 'translate(0px, 0px)', opacity: 1 },
+    ],
+    { duration: 160, easing: 'linear' },
+  )
+  addLocalSessionRow(fixture, '2')
+  await flush()
+  const calls2 = headerAnimationCalls(env, header)
+  assert.equal(headerAnim1.cancelled, true)
+  assert.equal(calls2.length, 2)
+  const headerAnim2 = calls2[1].animation
+  assert.deepEqual(calls2[1].keyframes, [
+    { transform: 'translate(0px, -30px)' },
+    { transform: 'translate(0px, 0px)' },
+  ])
+  assert.deepEqual(calls2[1].options, { duration: 160, easing: 'linear' })
+  assert.equal(source1.listenerCount(), 0)
+  assert.equal(headerAnim2.cancelled, false)
+
+  // Source canceled by the host: the mirrored header animation cancels too and removes listeners.
+  source2.cancel()
+  assert.equal(headerAnim2.cancelled, true)
+  assert.equal(source2.listenerCount(), 0)
+
+  // Source disappears without a cancel event: the next local mutation cancels the stale header animation.
+  const source3 = anchorRow.animate(
+    [
+      { transform: 'translate(0px, 12px)', opacity: 0.5 },
+      { transform: 'translate(0px, 0px)', opacity: 1 },
+    ],
+    { duration: 200, easing: 'ease-out' },
+  )
+  addLocalSessionRow(fixture, '3')
+  await flush()
+  const calls3 = headerAnimationCalls(env, header)
+  assert.equal(calls3.length, 3)
+  const headerAnim3 = calls3[2].animation
+  assert.equal(headerAnim3.cancelled, false)
+  const source3Index = anchorRow.animations.indexOf(source3)
+  assert.ok(source3Index >= 0)
+  anchorRow.animations.splice(source3Index, 1)
+  addLocalSessionRow(fixture, '4')
+  await flush()
+  assert.equal(headerAnim3.cancelled, true)
+  assert.equal(headerAnimationCalls(env, header).length, 3)
+
+  for (const stop of cleanups) stop()
+})
+
+test('header does not mirror the next remote row when the first visible row is removed', async (t) => {
+  const env = setupEnvironment(t)
+  const fixture = makeAnimationSidebarFixture(env.doc, { remoteCount: 2 })
+  const { cleanups, header } = await installAnimationSidebar(t, env, fixture)
+  const firstSection = fixture.remoteSections[0]
+  const secondSection = fixture.remoteSections[1]
+  const firstRow = fixture.remoteRows[0]
+  const secondRow = fixture.remoteRows[1]
+  assert.equal(header.nextElementSibling, firstSection)
+
+  addLocalSessionRow(fixture, '1')
+  const firstSource = firstRow.animate(
+    [
+      { transform: 'translate(0px, 24px)', opacity: 0.5 },
+      { transform: 'translate(0px, 0px)', opacity: 1 },
+    ],
+    { duration: 200, easing: 'ease-out' },
+  )
+  await flush()
+  const calls = headerAnimationCalls(env, header)
+  assert.equal(calls.length, 1)
+  const firstHeaderAnim = calls[0].animation
+  assert.equal(firstHeaderAnim.cancelled, false)
+  assert.equal(firstSource.listenerCount(), 2)
+
+  fixture.tree.removeChild(firstSection)
+  const secondSource = secondRow.animate(
+    [
+      { transform: 'translate(0px, -40px)', opacity: 0.5 },
+      { transform: 'translate(0px, 0px)', opacity: 1 },
+    ],
+    { duration: 200, easing: 'ease-out' },
+  )
+  await flush()
+
+  assert.equal(header.nextElementSibling, secondSection)
+  assert.equal(header.parentElement, fixture.tree)
+  assert.match(header.textContent, /1 \/ 1 在线/)
+  assert.equal(firstHeaderAnim.cancelled, true)
+  assert.equal(firstSource.listenerCount(), 0)
+  assert.equal(headerAnimationCalls(env, header).length, 1)
+  assert.equal(secondSource.cancelled, false)
+
+  for (const stop of cleanups) stop()
+})
+
+test('header ignores opacity-only and transform-less row animations', async (t) => {
+  const env = setupEnvironment(t)
+  const fixture = makeAnimationSidebarFixture(env.doc, { remoteCount: 1 })
+  const { cleanups, header } = await installAnimationSidebar(t, env, fixture)
+  const anchorRow = fixture.remoteRows[0]
+
+  addLocalSessionRow(fixture, '1')
+  anchorRow.animate(
+    [
+      { opacity: 0, offset: 0 },
+      { opacity: 1, offset: 1 },
+    ],
+    { duration: 200, easing: 'ease-out' },
+  )
+  anchorRow.animate(
+    [
+      { transform: 'none' },
+      { transform: '' },
+    ],
+    { duration: 200, easing: 'ease-out' },
+  )
+  await flush()
+
+  assert.equal(headerAnimationCalls(env, header).length, 0)
+  for (const stop of cleanups) stop()
+})
+
+test('cleanup paths cancel a running header animation', async (t) => {
+  const env = setupEnvironment(t)
+  const fixture = makeAnimationSidebarFixture(env.doc, { remoteCount: 1 })
+  let viewportActive = true
+  let viewportListener = null
+  const { cleanups, header } = await installAnimationSidebar(t, env, fixture, {
+    isDesktopViewport: () => viewportActive,
+    subscribeViewport: (listener) => {
+      viewportListener = listener
+      return () => { viewportListener = null }
+    },
+  })
+  const anchorRow = fixture.remoteRows[0]
+
+  // Hiding the last visible remote row removes the header and cancels the animation.
+  addLocalSessionRow(fixture, '1')
+  const source1 = anchorRow.animate(
+    [
+      { transform: 'translate(0px, 24px)', opacity: 0.5 },
+      { transform: 'translate(0px, 0px)', opacity: 1 },
+    ],
+    { duration: 200, easing: 'ease-out' },
+  )
+  await flush()
+  const calls1 = headerAnimationCalls(env, header)
+  assert.equal(calls1.length, 1)
+  const anim1 = calls1[0].animation
+  anchorRow.setAttribute(HIDDEN_WORKSPACE_ATTR, '1')
+  await flush()
+  assert.equal(anim1.cancelled, true)
+  assert.equal(source1.listenerCount(), 0)
+  assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 0)
+  source1.cancel()
+
+  // Reveal it again, then deactivate the desktop viewport: cleanup cancels the animation.
+  anchorRow.removeAttribute(HIDDEN_WORKSPACE_ATTR)
+  await flush()
+  const header2 = env.doc.querySelectorAll(`[${HEADER_ATTR}]`)[0]
+  assert.notEqual(header2, undefined)
+  addLocalSessionRow(fixture, '2')
+  const source2 = anchorRow.animate(
+    [
+      { transform: 'translate(0px, 18px)', opacity: 0.5 },
+      { transform: 'translate(0px, 0px)', opacity: 1 },
+    ],
+    { duration: 200, easing: 'ease-out' },
+  )
+  await flush()
+  const calls2 = headerAnimationCalls(env, header2)
+  assert.equal(calls2.length, 1)
+  const anim2 = calls2[0].animation
+  assert.equal(anim2.cancelled, false)
+  viewportActive = false
+  viewportListener()
+  assert.equal(anim2.cancelled, true)
+  assert.equal(source2.listenerCount(), 0)
+  assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 0)
+  source2.cancel()
+
+  // Reactivate, start another mirrored animation, then dispose the effect: cleanup cancels it.
+  viewportActive = true
+  viewportListener()
+  const header3 = env.doc.querySelectorAll(`[${HEADER_ATTR}]`)[0]
+  assert.notEqual(header3, undefined)
+  addLocalSessionRow(fixture, '3')
+  const source3 = anchorRow.animate(
+    [
+      { transform: 'translate(0px, 14px)', opacity: 0.5 },
+      { transform: 'translate(0px, 0px)', opacity: 1 },
+    ],
+    { duration: 200, easing: 'ease-out' },
+  )
+  await flush()
+  const calls3 = headerAnimationCalls(env, header3)
+  assert.equal(calls3.length, 1)
+  const anim3 = calls3[0].animation
+  assert.equal(anim3.cancelled, false)
+  for (const stop of cleanups) stop()
+  assert.equal(anim3.cancelled, true)
+  assert.equal(source3.listenerCount(), 0)
+  assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 0)
 })
 
 test('M29: last remote row removed, reused off-tree as local, and reinserted leaves no residue', async (t) => {
