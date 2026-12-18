@@ -55,7 +55,67 @@ export interface GatewayStatus {
   devices?: AdminDevice[]
   pairing?: AdminPairing | null
   pushSubscriptions?: number
+  vapidSubject?: string
+  vapidSubjectStatus?: VapidSubjectStatus
   hosted?: GatewayHostedStatus | null
+}
+
+export type VapidSubjectStatus = 'configured' | 'oauth-auto' | 'hosted-fallback' | 'missing'
+
+const VAPID_DOMAIN_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/
+const VAPID_MAILTO_LOCAL = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+$/
+const VAPID_NON_ROUTABLE_TLDS = new Set(['localhost', 'local', 'invalid', 'example'])
+
+function isRoutableVapidHost(value: string): boolean {
+  if (value.length === 0 || value.length > 253) return false
+  const host = value.toLowerCase()
+  if (host === 'localhost' || host.endsWith('.localhost')) return false
+  const labels = host.split('.')
+  if (labels.length < 2) return false
+  for (const label of labels) {
+    if (!VAPID_DOMAIN_LABEL.test(label)) return false
+  }
+  const tld = labels[labels.length - 1] as string
+  if (/^\d+$/.test(tld)) return false
+  return !VAPID_NON_ROUTABLE_TLDS.has(tld)
+}
+
+/** Client-side mirror of the host/gateway RFC 8292 contact check
+ * (`src/config.ts`, `lib/lan-gate-server.cjs`): a routable `mailto:` or
+ * `https://` subject, rejecting empty/whitespace values, single-label hosts,
+ * `localhost`/`*.localhost`, `*.local`, `*.invalid`, `*.example`, IP literals
+ * and malformed URLs. `localhost` is judged on the host segment only. */
+export function isRoutableVapidSubject(value: unknown): boolean {
+  if (typeof value !== 'string' || value === '') return false
+  if (/[\s\u0000-\u001f\u007f]/.test(value)) return false
+  if (value.startsWith('mailto:')) {
+    const address = value.slice('mailto:'.length)
+    const at = address.indexOf('@')
+    if (at <= 0 || at !== address.lastIndexOf('@') || at === address.length - 1) return false
+    const local = address.slice(0, at)
+    const host = address.slice(at + 1)
+    if (!VAPID_MAILTO_LOCAL.test(local)) return false
+    if (local.startsWith('.') || local.endsWith('.') || local.includes('..')) return false
+    return isRoutableVapidHost(host)
+  }
+  if (value.startsWith('https://')) {
+    let parsed: URL
+    try {
+      parsed = new URL(value)
+    } catch {
+      return false
+    }
+    if (parsed.protocol !== 'https:') return false
+    if (parsed.username !== '' || parsed.password !== '') return false
+    return isRoutableVapidHost(parsed.hostname)
+  }
+  return false
+}
+
+function vapidSubjectStatusOf(value: unknown): VapidSubjectStatus | undefined {
+  return value === 'configured' || value === 'oauth-auto' || value === 'hosted-fallback' || value === 'missing'
+    ? value
+    : undefined
 }
 
 export interface AdminStatusBody {
@@ -67,6 +127,8 @@ export interface AdminStatusBody {
     values?: Record<string, unknown>
     sources?: Record<string, string>
   }
+  vapidSubjectStatus?: VapidSubjectStatus
+  vapidSubject?: string
   ingressMode?: unknown
   viaGateway?: boolean
   peerOverview?: {
@@ -395,7 +457,18 @@ export interface PeerStatusView {
   relayRoute?: string
   preferredRelayId?: string | null
   natType?: string
-  relayEdgeProbes?: Array<{ relayId: string; name?: string; rttMs: number | null }>
+  relayEdgeProbes?: Array<{
+    relayId: string
+    name?: string
+    rttMs: number | null
+    p50Ms?: number
+    rttvarMs?: number
+    lossRate?: number
+    scoreMs?: number
+    vantageMismatch?: boolean
+    stickyPenaltyMs?: number
+    ejected?: boolean
+  }>
   maxPeers: number | undefined
   /** PC-11a: this machine's EFFECTIVE remote-mount cap, verbatim from the
    * body when it carried a safe integer in the config's own 1..64 band
@@ -620,9 +693,28 @@ export function derivePeerStatusView(body: unknown): PeerStatusView {
     const relayId = asStringSet(probe.relayId)
     const name = asStringSet(probe.name)
     const rttMs = probe.rttMs
-    return relayId !== '' && (rttMs === null || (typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs >= 0))
-      ? [{ relayId, ...(name !== '' ? { name } : {}), rttMs }]
-      : []
+    if (relayId === '' || !(rttMs === null || (typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs >= 0))) return []
+    const nonNeg = (input: unknown): number | undefined =>
+      typeof input === 'number' && Number.isFinite(input) && input >= 0 ? input : undefined
+    const p50Ms = nonNeg(probe.p50Ms)
+    const rttvarMs = nonNeg(probe.rttvarMs)
+    const lossRate = typeof probe.lossRate === 'number' && Number.isFinite(probe.lossRate) && probe.lossRate >= 0 && probe.lossRate <= 1
+      ? probe.lossRate
+      : undefined
+    const scoreMs = nonNeg(probe.scoreMs)
+    const stickyPenaltyMs = nonNeg(probe.stickyPenaltyMs)
+    return [{
+      relayId,
+      ...(name !== '' ? { name } : {}),
+      rttMs,
+      ...(p50Ms !== undefined ? { p50Ms } : {}),
+      ...(rttvarMs !== undefined ? { rttvarMs } : {}),
+      ...(lossRate !== undefined ? { lossRate } : {}),
+      ...(scoreMs !== undefined ? { scoreMs } : {}),
+      ...(probe.vantageMismatch === true ? { vantageMismatch: true } : {}),
+      ...(stickyPenaltyMs !== undefined ? { stickyPenaltyMs } : {}),
+      ...(probe.ejected === true ? { ejected: true } : {}),
+    }]
   }) : undefined
   const pauseReason = safe.pauseReason === 'member' || safe.pauseReason === 'quota' ? safe.pauseReason : undefined
   const relayQuotaExhausted = safe.relayQuotaExhausted === true
@@ -1098,6 +1190,8 @@ export interface SettingsView {
   gatewayTarget: string | undefined
   gatewayStatus: number | null
   gatewayAbnormal: boolean
+  vapidSubjectStatus: VapidSubjectStatus
+  vapidSubject: string
   fields: Record<SettingsFieldName, SettingsFieldView>
   devices: SettingsDeviceView[]
   pairing: SettingsPairingView | null
@@ -1176,6 +1270,15 @@ export function deriveSettingsView(status: AdminStatusBody, options: DeriveSetti
   const gatewayStatus = typeof status.gatewayStatus === 'number' && Number.isFinite(status.gatewayStatus)
     ? status.gatewayStatus
     : null
+  const configuredVapidSubject = typeof values.vapidSubject === 'string' ? values.vapidSubject : ''
+  const vapidSubjectStatus: VapidSubjectStatus = vapidSubjectStatusOf(status.vapidSubjectStatus)
+    ?? vapidSubjectStatusOf(gateway?.vapidSubjectStatus)
+    ?? (isRoutableVapidSubject(configuredVapidSubject) ? 'configured' : 'missing')
+  const vapidSubject = typeof status.vapidSubject === 'string' && status.vapidSubject !== ''
+    ? status.vapidSubject
+    : typeof gateway?.vapidSubject === 'string' && gateway.vapidSubject !== ''
+      ? gateway.vapidSubject
+      : configuredVapidSubject
   return {
     available: status.ok === true,
     role: values.role === 'client' ? 'client' : values.role === 'peer' ? 'peer' : 'host',
@@ -1185,6 +1288,8 @@ export function deriveSettingsView(status: AdminStatusBody, options: DeriveSetti
     gatewayTarget: typeof gateway?.target === 'string' ? gateway.target : undefined,
     gatewayStatus,
     gatewayAbnormal: gatewayStatus !== null && !(gatewayStatus >= 200 && gatewayStatus < 300),
+    vapidSubjectStatus,
+    vapidSubject,
     fields,
     devices,
     pairing,

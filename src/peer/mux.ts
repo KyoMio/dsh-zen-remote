@@ -40,6 +40,7 @@ import type { IncomingMessage } from 'node:http'
 import { Readable, Writable } from 'node:stream'
 
 import { ARQ_CHUNK_MAX_BYTES, ARQ_WS_CHUNK_MAX_BYTES, PeerArqSession, STREAM_HEADER_BYTES } from './arq.js'
+import type { ArqTelemetry } from './arq.js'
 import {
   buildPeerHandshakeEnvelope,
   derivePeerSessionCiphers,
@@ -156,7 +157,7 @@ interface MuxSession {
 export interface PeerMuxOptions {
   networkId: string
   identity: PeerIdentityKeyPair
-  sendGatewayBinary: ((bytes: Uint8Array) => void) | null
+  sendGatewayBinary: ((bytes: Uint8Array) => string | null | void) | null
   relayHandler: () => ((req: IncomingMessage, res: ServerResponse) => Promise<void>) | undefined
   relaySecret: () => string
   clock?: MuxClock
@@ -396,6 +397,40 @@ export class PeerMux {
 
   sessionIds(): string[] {
     return [...this.sessions.keys()]
+  }
+
+  /**
+   * Aggregate rolling-window data-plane telemetry over the sessions riding
+   * the gateway WS relay path. Returns null until a relay session has sampled
+   * traffic, so callers never report an empty sample as healthy.
+   */
+  collectRelayArqTelemetry(line?: string): ArqTelemetry | null {
+    let sentFrames = 0
+    let lostFrames = 0
+    let retransmits = 0
+    let windowMs = 0
+    for (const session of this.sessions.values()) {
+      if (session.closed || session.path !== 'ws') continue
+      const sample = session.arq.telemetry(line)
+      windowMs = Math.max(windowMs, sample.windowMs)
+      if (sample.sentFrames === 0) continue
+      sentFrames += sample.sentFrames
+      lostFrames += sample.lostFrames
+      retransmits += sample.retransmits
+    }
+    if (sentFrames === 0) return null
+    return {
+      sentFrames,
+      lostFrames,
+      lossRate: sentFrames > 0 ? lostFrames / sentFrames : 0,
+      retransmits,
+      windowMs,
+    }
+  }
+
+  /** Forget rolling-window ARQ samples belonging to one transport line. */
+  forgetRelayArqTelemetry(line: string): void {
+    for (const session of this.sessions.values()) session.arq.forgetTelemetry(line)
   }
 
   close(): void {
@@ -693,21 +728,19 @@ export class PeerMux {
     streamId: number,
     payload: Uint8Array,
     ack: number,
-  ): void {
+  ): string | null {
     if (session.closed || this.closed) throw new Error('mux session closed')
     if (session.path === 'udp' && session.punchSender !== null) {
       if (payload.byteLength <= PEER_MAX_PLAINTEXT_BYTES) {
         session.punchSender(frameType, streamId, payload, ack)
-        return
+        return null
       }
       if (session.ciphers !== null) {
-        this.sendEncryptedWsFrame(session, frameType, streamId, payload, ack)
-        return
+        return this.sendEncryptedWsFrame(session, frameType, streamId, payload, ack)
       }
     }
     if (session.ciphers !== null) {
-      this.sendEncryptedWsFrame(session, frameType, streamId, payload, ack)
-      return
+      return this.sendEncryptedWsFrame(session, frameType, streamId, payload, ack)
     }
     if (session.relayRequested && session.path !== 'udp' && session.helloTimer === null) {
       const now = this.clock.now()
@@ -725,7 +758,7 @@ export class PeerMux {
     streamId: number,
     payload: Uint8Array,
     ack: number,
-  ): void {
+  ): string | null {
     if (session.ciphers === null) throw new Error(`no ws ciphers for peer ${session.nodeId}`)
     const seq = session.seq
     session.seq = seq + 1n
@@ -744,7 +777,8 @@ export class PeerMux {
       session.ciphers,
       maxFrameBytes,
     )
-    this.options.sendGatewayBinary?.(frame)
+    const line = this.options.sendGatewayBinary?.(frame)
+    return typeof line === 'string' ? line : null
   }
 
   private syncSessionChunkSize(session: MuxSession): void {

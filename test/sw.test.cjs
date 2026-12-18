@@ -36,6 +36,10 @@ function loadSw(fetchImpl, opts) {
       const store = cacheStores.get(name)
       return {
         match: async (reqOrKey) => {
+          if (o.matchHook) {
+            const hooked = await o.matchHook(name, keyOf(reqOrKey), store)
+            if (hooked !== undefined) return hooked
+          }
           // Cache.match gives each navigation its own readable response body.
           const value = store.get(keyOf(reqOrKey))
           return value instanceof Response ? value.clone() : value
@@ -63,7 +67,9 @@ function loadSw(fetchImpl, opts) {
   // need the same so sw.js's `res.clone()` (done before caching, so the
   // cached copy and the returned copy don't share one read body) doesn't throw.
   const fetchFn = async (req) => {
-    fetchCalls.push(typeof req === 'string' ? req : req.url)
+    const requestUrl = typeof req === 'string' ? req : req.url
+    fetchCalls.push(requestUrl)
+    if (o.failPrecache && requestUrl.endsWith(o.failPrecache)) throw new TypeError('connection lost')
     const res = await fetchImpl(req)
     if (res && typeof res.clone !== 'function') res.clone = () => res
     return res
@@ -114,7 +120,15 @@ function typed(marker, contentType) {
 
 test('sw: true static shell (icons/manifest) is cache-first — cached copy served without a second network hit', async () => {
   let networkCalls = 0
-  const sw = loadSw(async () => { networkCalls++; return { ok: true, marker: 'shell-v1' } })
+  const sw = loadSw(async (req) => {
+    networkCalls++
+    const u = typeof req === 'string' ? req : req.url
+    if (u.endsWith('.png')) return typed('shell-v1', 'image/png')
+    if (u.endsWith('.svg')) return typed('shell-v1', 'image/svg+xml')
+    if (u.endsWith('/pwa/manifest.json')) return typed('shell-v1', 'application/manifest+json')
+    if (u.endsWith('/pwa/offline.html')) return typed('shell-v1', 'text/html; charset=utf-8')
+    return typed('shell-v1', 'text/javascript; charset=utf-8')
+  })
   const req = { method: 'GET', url: ORIGIN + '/pwa/icons/icon-192.png', mode: 'no-cors' }
 
   const res1 = await dispatchFetch(sw, req)
@@ -137,7 +151,14 @@ test('sw: true static shell (icons/manifest) is cache-first — cached copy serv
 })
 
 test('sw: losing one icon during an upgrade still retires pre-check and preview HTML', async () => {
-  const sw = loadSw(async () => typed('fresh', 'text/javascript'), { failPrecache: '/pwa/icons/icon.svg' })
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u.endsWith('/pwa/offline.html')) return new Response(OFFLINE_PAGE, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u.endsWith('/pwa/manifest.json')) return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/manifest+json' } })
+    if (u.endsWith('.svg')) return new Response('<svg/>', { status: 200, headers: { 'Content-Type': 'image/svg+xml' } })
+    if (u.endsWith('.png')) return new Response('png', { status: 200, headers: { 'Content-Type': 'image/png' } })
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  }, { failPrecache: '/pwa/icons/icon.svg' })
   const retired = ['dsh-mobile-pwa-nav-v2', 'dsh-mobile-pwa-nav-v3']
   for (const old of retired) await (await sw.caches.open(old)).put('/__dsh_app_shell__', new Response('stale launch'))
   for (const step of ['install', 'activate']) {
@@ -338,7 +359,7 @@ test('sw: DSH bundle asset falls back to the cache only when the network is actu
   let networkCalls = 0
   const sw = loadSw(async () => {
     networkCalls++
-    if (networkCalls === 1) return { ok: true, marker: 'bundle-v1' }
+    if (networkCalls === 1) return typed('bundle-v1', 'text/javascript; charset=utf-8')
     throw new Error('offline')
   })
   const req = { method: 'GET', url: ORIGIN + '/assets/app.js', mode: 'cors' }
@@ -351,13 +372,20 @@ test('sw: DSH bundle asset falls back to the cache only when the network is actu
 
 test('sw: warm navigation serves the precached offline page and recovers at the same URL', async () => {
   let online = true
-  const sw = loadSw(async () => {
+  const sw = loadSw(async (req) => {
     if (!online) throw new Error('offline')
-    return new Response('<h1>Session page</h1>')
+    const u = typeof req === 'string' ? req : req.url
+    if (u.endsWith('/pwa/offline.html')) return new Response(OFFLINE_PAGE, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u.endsWith('/pwa/manifest.json')) return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/manifest+json' } })
+    if (u.endsWith('.svg')) return new Response('<svg/>', { status: 200, headers: { 'Content-Type': 'image/svg+xml' } })
+    if (u.endsWith('.png')) return new Response('png', { status: 200, headers: { 'Content-Type': 'image/png' } })
+    return new Response('<h1>Session page</h1>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
   })
   let installed
   sw.listeners.install({ waitUntil: (p) => { installed = p } })
   await installed
+  sw.fetchCalls.length = 0
+  sw.putCalls.length = 0
   const req = { method: 'GET', url: ORIGIN + '/sessions/one', mode: 'navigate' }
   assert.strictEqual(await (await dispatchFetch(sw, req)).text(), '<h1>Session page</h1>')
   assert.deepStrictEqual(sw.putCalls, [], 'live navigation HTML must not be cached')
@@ -439,6 +467,12 @@ test('sw: bypasses dynamic install-handoff manifest, passes through cold pwa-han
       if (u.endsWith('?t=new')) authOk = true
       return { status: 303, headers: { get: () => null }, marker: 'handoff-redirect' }
     }
+    if (u.endsWith('/pwa/app.css')) {
+      return new Response('body{}', { status: 200, headers: { 'Content-Type': 'text/css; charset=utf-8' } })
+    }
+    if (u.includes('/pwa/touch-gestures.js') || u.includes('/pwa/direct-client.js')) {
+      return new Response('//js', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    }
     if (u.includes('/plugins/') || u.includes('/assets/')) {
       return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
     }
@@ -461,10 +495,10 @@ test('sw: bypasses dynamic install-handoff manifest, passes through cold pwa-han
   assert.strictEqual(coldHandoff.marker, 'handoff-redirect')
   assert.strictEqual(sw.putCalls.length, 0)
 
-  // First / fetch populates sanitized NAV_CACHE and prewarms immutable JS/plugin URLs
+  // First / fetch populates sanitized NAV_CACHE and prewarms immutable JS assets
   const warmRoot = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
   assert.strictEqual(warmRoot.status, 200)
-  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v4')
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v5')
   const cachedShell = await navCache.match('/__dsh_app_shell__')
   assert.ok(cachedShell, 'NAV_CACHE stores sanitized SPA shell')
   const cachedHtml = await cachedShell.text()
@@ -473,7 +507,7 @@ test('sw: bypasses dynamic install-handoff manifest, passes through cold pwa-han
   assert.ok(cachedHtml.includes('href="/pwa/manifest.json"'), 'handoff token stripped from cached manifest link')
   assert.ok(!cachedHtml.includes('secret7day'), 'handoff secret not retained in cached HTML')
   const runtimeCache = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
-  assert.ok(await runtimeCache.match(ORIGIN + '/plugins/??a/client.js&rev=deadbeef01'), 'prewarmed plugin combo batch')
+  assert.equal(await runtimeCache.match(ORIGIN + '/plugins/??a/client.js&rev=deadbeef01'), undefined, 'unknown plugin combo is not prewarmed through the generic cache')
   assert.ok(await runtimeCache.match(ORIGIN + '/assets/index-Abc12345.js'), 'prewarmed hashed app bundle')
 
   // Launch #2 on pwa-handoff serves cached shell immediately (before slow/background revalidation)
@@ -502,7 +536,7 @@ test('sw: bypasses dynamic install-handoff manifest, passes through cold pwa-han
   let warmDone
   sw.listeners.message({ data: { type: 'dsh-warm-shell' }, waitUntil: (p) => { warmDone = p } })
   await warmDone
-  assert.strictEqual(await (await sw.caches.open('dsh-mobile-pwa-nav-v4')).match('/__dsh_app_shell__'), undefined, 'NAV_CACHE purged on 401')
+  assert.strictEqual(await (await sw.caches.open('dsh-mobile-pwa-nav-v5')).match('/__dsh_app_shell__'), undefined, 'NAV_CACHE purged on 401')
   assert.deepStrictEqual(JSON.parse(JSON.stringify(sw.clientMessages)), [{ type: 'dsh-pwa-auth-lost' }], 'auth-lost message broadcast')
 })
 
@@ -606,9 +640,11 @@ test('sw: paint the cached shell immediately but never start a retired layout ag
   assert.ok(!shell.includes(bootstrap), 'a retired parser-blocking bootstrap cannot delay the splash or the switch')
   assert.ok(!shell.includes(entry), 'the app must not connect while the previous plugin graph is still unverified')
   const decision = new TextDecoder().decode((await reader.read()).value)
-  assert.match(decision, /location\.replace/)
-  assert.doesNotMatch(decision, /layout\/client\.js|chunk-HashOne1\.js/)
-  assert.ok(!decision.includes(entry))
+  assert.doesNotMatch(decision, /location\.replace/, 'unchanged stylesheets stream the fresh script tail instead of reloading')
+  assert.ok(decision.includes(layout('55667788')), 'fresh preloads arrive in the same stream')
+  assert.ok(decision.includes(chunk))
+  assert.ok(decision.includes(bootstrap) && decision.includes(entry), 'fresh bootstrap and entry tail arrive after verification')
+  assert.ok(decision.includes('shellChecked=true'))
   await opening.waitUntilDone()
   nextRoot = () => response('55667788')
   const second = await dispatchFetch(sw, request).waitUntilDone()
@@ -621,7 +657,9 @@ test('sw: paint the cached shell immediately but never start a retired layout ag
   options.failNavWrite = true
   nextRoot = () => response('abcdef12')
   const quota = await dispatchFetch(sw, request).waitUntilDone()
-  assert.match(await quota.text(), /location\.replace/, 'a quota error cannot override the new version proof')
+  const quotaText = await quota.text()
+  assert.match(quotaText, /rev=abcdef12/, 'a quota error cannot override the new version proof')
+  assert.doesNotMatch(quotaText, /location\.replace/)
   nextRoot = () => { throw new Error('offline') }
   const offline = await dispatchFetch(sw, request).waitUntilDone()
   const offlineText = await offline.text()
@@ -646,8 +684,9 @@ test('sw: the first icon launch checks both boot modules even without streaming 
     await dispatchFetch(sw, root).waitUntilDone()
     current = 'def67890'
     const first = await (await dispatchFetch(sw, icon).waitUntilDone()).text()
-    assert.doesNotMatch(first, /<script\b[^>]*\bsrc\s*=/, scenario + ': never boot the previous graph on the first connection')
-    assert.match(first, /__dsh_pwa_retry=1/, scenario + ': the same launch can recover without reopening')
+    assert.doesNotMatch(first, /abc12345/, scenario + ': never boot the previous graph on the first connection')
+    assert.match(first, /def67890/, scenario + ': the verified fresh tail streams in the same launch')
+    assert.doesNotMatch(first, /__dsh_pwa_retry=1/)
     const next = await (await dispatchFetch(sw, icon).waitUntilDone()).text()
     assert.match(next, /def67890/)
     assert.match(next, /index-DhwETCdw\.js/)
@@ -704,7 +743,7 @@ test('sw: verified navigation completes while CacheStorage is still writing the 
     writable.resolve()
     await launch.waitUntilDone()
   }
-  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v4')
+  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v5')
   assert.equal(await nav.match('/__dsh_app_shell__'), undefined, 'finishing a previous write cannot undo revocation')
   assert.equal(sw.cacheStores.has('dsh-mobile-pwa-runtime-v4'), false, 'a retired launch cannot restart prewarming')
 })
@@ -713,7 +752,7 @@ test('sw: a slow host is not proof that the cached plugin graph can run', async 
   const entry = '<script type="module" src="/assets/index-HashOne1.js"></script>'
   const html = '<html><head>' + entry + '</head><body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>'
   const sw = loadSw(() => new Promise(() => {}), { setTimeout: (fn) => { queueMicrotask(fn); return 1 } })
-  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v4')
+  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v5')
   await nav.put('/__dsh_app_shell__', new Response(html))
   const res = await dispatchFetch(sw, { method: 'GET', mode: 'navigate', url: ORIGIN + '/' })
   const text = await res.text()
@@ -825,7 +864,7 @@ test('sw: revalidateAppShell sends x-dsh-sw-revalidate header and does not fire 
   })
 
   await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
-  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v4')
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v5')
   assert.ok(await navCache.match('/__dsh_app_shell__'))
 
   mode = 'tap-through'
@@ -843,7 +882,7 @@ test('sw: revalidateAppShell sends x-dsh-sw-revalidate header and does not fire 
   let unauthDone
   sw.listeners.message({ data: { type: 'dsh-warm-shell' }, waitUntil: (p) => { unauthDone = p } })
   await unauthDone
-  assert.strictEqual(await (await sw.caches.open('dsh-mobile-pwa-nav-v4')).match('/__dsh_app_shell__'), undefined, 'real 401 still purges NAV_CACHE')
+  assert.strictEqual(await (await sw.caches.open('dsh-mobile-pwa-nav-v5')).match('/__dsh_app_shell__'), undefined, 'real 401 still purges NAV_CACHE')
   assert.strictEqual(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), true, 'real 401 still broadcasts dsh-pwa-auth-lost')
 })
 
@@ -862,6 +901,10 @@ test('sw: hosted 503 navigation injects __DSH_OFFLINE_META__ while preserving un
         }
       }), { status: 200, headers: { 'Content-Type': 'application/json' } })
     }
+    if (u.endsWith('/pwa/offline.html')) return new Response(OFFLINE_PAGE, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u.endsWith('/pwa/manifest.json')) return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/manifest+json' } })
+    if (u.endsWith('.svg')) return new Response('<svg/>', { status: 200, headers: { 'Content-Type': 'image/svg+xml' } })
+    if (u.endsWith('.png')) return new Response('png', { status: 200, headers: { 'Content-Type': 'image/png' } })
     return new Response('unavailable', { status: 503, headers: { 'Content-Type': 'text/plain' } })
   })
   let installed
@@ -877,4 +920,2060 @@ test('sw: hosted 503 navigation injects __DSH_OFFLINE_META__ while preserving un
   assert.match(html, /window\.__DSH_OFFLINE_META__=\{/)
   assert.match(html, /"deviceName":"Studio-Mac"/)
   assert.match(html, /"statusUrl":"https:\/\/status\.example\/hosted-status\?routeId=r1"/)
+})
+
+function manifestHtml(manifest, extraHead) {
+  return [
+    '<!doctype html><html><head><base href="/">',
+    '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(manifest) + '</script>',
+    extraHead || '',
+    '</head><body><div id="dsh-zen-boot"></div><div id="root"></div>',
+    '<script type="module" src="./assets/index-HashOne1.js"></script>',
+    '</body></html>'
+  ].join('')
+}
+
+function partsResponse(entries, parts) {
+  const sep = '\n;\n'
+  const body = parts.join(sep)
+  return new Response(body, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/javascript; charset=utf-8',
+      'X-DSH-Part-Meta': JSON.stringify(entries.map((e) => ({ id: e.id, rev: e.rev }))),
+      'X-DSH-Part-Lengths': parts.map((p) => Buffer.byteLength(p)).join(',')
+    }
+  })
+}
+
+test('sw: revalidateAppShell sends If-None-Match from the cached shell ETag and accepts 304 as verified', async () => {
+  const html = manifestHtml({
+    rev: 'etag-graph',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  })
+  const seen = []
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u.includes('/assets/') || u.includes('/pwa/')) {
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    }
+    const headers = {}
+    if (req && req.headers && typeof req.headers.forEach === 'function') req.headers.forEach((v, k) => { headers[k.toLowerCase()] = v })
+    seen.push({ url: u, headers })
+    rootCalls += 1
+    if (rootCalls === 1) {
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"etag-one"' } })
+    }
+    return new Response(null, { status: 304, headers: { ETag: 'W/"etag-one"' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const launch = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const text = await launch.text()
+  const reval = seen[seen.length - 1]
+  assert.strictEqual(reval.headers['if-none-match'], 'W/"etag-one"', 'revalidation carries the cached ETag')
+  assert.strictEqual(reval.headers['x-dsh-sw-revalidate'], '1')
+  assert.ok(text.includes('index-HashOne1.js'), '304 releases the verified cached tail')
+  assert.ok(text.includes('shellChecked=true'))
+  assert.doesNotMatch(text, /location\.replace/)
+  assert.strictEqual(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), false)
+})
+
+test('sw: shuffled restart reuses per-plugin cache with zero plugin network bytes and no location.replace', async () => {
+  const entries = [
+    { id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' },
+    { id: 'pkg-b', rev: 'bbbb2222', url: 'plugins/??pkg-b/client.js&rev=bbbb2222' },
+    { id: 'pkg-c', rev: 'cccc3333', url: 'plugins/??pkg-c/client.js&rev=cccc3333' }
+  ]
+  const manifestV1 = {
+    rev: 'g1',
+    entries,
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js,pkg-b/client.js,pkg-c/client.js&rev=d0d0e0e0', rev: 'd0d0e0e0', entries: ['pkg-a', 'pkg-b', 'pkg-c'] }]
+  }
+  const manifestV2 = {
+    rev: 'g2',
+    entries,
+    batches: [{ phase: 'application', url: 'plugins/??pkg-c/client.js,pkg-a/client.js,pkg-b/client.js&rev=e0e0f0f0', rev: 'e0e0f0f0', entries: ['pkg-c', 'pkg-a', 'pkg-b'] }]
+  }
+  const parts = { 'pkg-a': '/*A*/', 'pkg-b': '/*B*/', 'pkg-c': '/*C*/' }
+  let currentHtml = manifestHtml(manifestV1)
+  const comboV1 = ORIGIN + '/plugins/??pkg-a/client.js,pkg-b/client.js,pkg-c/client.js&rev=d0d0e0e0'
+  const comboV2 = ORIGIN + '/plugins/??pkg-c/client.js,pkg-a/client.js,pkg-b/client.js&rev=e0e0f0f0'
+  let comboRequests = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') return new Response(currentHtml, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u === comboV1) {
+      comboRequests += 1
+      assert.strictEqual(req.headers.get('x-dsh-want-parts'), '1', 'miss batch asks the gateway for parts')
+      return partsResponse(entries, [parts['pkg-a'], parts['pkg-b'], parts['pkg-c']])
+    }
+    if (u === comboV2) throw new Error('shuffled restart must not refetch the plugin batch')
+    if (u.includes('/plugins/')) throw new Error('unexpected plugin fetch: ' + u)
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const firstBatch = await dispatchFetch(sw, { method: 'GET', url: comboV1, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(await firstBatch.text(), parts['pkg-a'] + '\n;\n' + parts['pkg-b'] + '\n;\n' + parts['pkg-c'])
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  for (const entry of entries) {
+    assert.ok(await pluginCache.match(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev), entry.id + ' split into PLUGIN_CACHE')
+  }
+
+  currentHtml = manifestHtml(manifestV2, '<link rel="preload" as="script" href="plugins/??pkg-c/client.js,pkg-a/client.js,pkg-b/client.js&rev=e0e0f0f0">')
+  const launchCallsBefore = sw.fetchCalls.length
+  const launch = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const launchText = await launch.text()
+  assert.doesNotMatch(launchText, /location\.replace/, 'shuffled restart streams fresh tail instead of reloading')
+  assert.ok(launchText.includes('e0e0f0f0'), 'fresh boot manifest streams into the cached shell')
+  assert.ok(!launchText.includes('d0d0e0e0'), 'retired boot manifest is held back')
+  assert.ok(sw.fetchCalls.slice(launchCallsBefore).every((u) => !u.includes('/plugins/')), 'preloaded shuffled batch reuses PLUGIN_CACHE with zero network bytes')
+
+  const callsBefore = sw.fetchCalls.length
+  const secondBatch = await dispatchFetch(sw, { method: 'GET', url: comboV2, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(await secondBatch.text(), parts['pkg-c'] + '\n;\n' + parts['pkg-a'] + '\n;\n' + parts['pkg-b'])
+  assert.strictEqual(sw.fetchCalls.length, callsBefore, 'all entries hit PLUGIN_CACHE with zero network bytes')
+  assert.strictEqual(comboRequests, 1)
+})
+
+test('sw: a single missing plugin in a small batch is fetched directly and assembled locally', async () => {
+  const ids = ['pkg-a', 'pkg-b', 'pkg-c', 'pkg-d', 'pkg-e']
+  const entries = ids.map((id, i) => ({ id, rev: String(i + 1).repeat(8), url: 'plugins/??' + id + '/client.js&rev=' + String(i + 1).repeat(8) }))
+  const manifest = {
+    rev: 'g-direct',
+    entries,
+    batches: [{ phase: 'application', url: 'plugins/??' + ids.map((id) => id + '/client.js').join(',') + '&rev=f0f0f0f0', rev: 'f0f0f0f0', entries: ids }]
+  }
+  const parts = Object.fromEntries(ids.map((id) => [id, '/*' + id + '*/']))
+  const comboUrl = ORIGIN + '/plugins/??' + ids.map((id) => id + '/client.js').join(',') + '&rev=f0f0f0f0'
+  let comboRequested = false
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u === comboUrl) { comboRequested = true; throw new Error('should fetch only the missing entry') }
+    const single = /^\/plugins\/\?\?(pkg-[a-e])\/client\.js&rev=[0-9]+$/.exec(new URL(u).pathname + new URL(u).search)
+    if (single) {
+      return new Response(parts[single[1]], { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  for (const entry of entries.slice(0, 4)) {
+    await pluginCache.put(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev, new Response(parts[entry.id], { headers: { 'Content-Type': 'text/javascript' } }))
+  }
+  sw.fetchCalls.length = 0
+  const res = await dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(await res.text(), ids.map((id) => parts[id]).join('\n;\n'))
+  assert.strictEqual(comboRequested, false)
+  assert.deepStrictEqual(sw.fetchCalls, [ORIGIN + '/plugins/??pkg-e/client.js&rev=' + entries[4].rev])
+  assert.ok(await pluginCache.match(ORIGIN + '/plugins/??pkg-e/client.js&rev=' + entries[4].rev), 'missing entry cached')
+})
+
+test('sw: more than two missing plugins in a small batch use the gzipped plugin-delta endpoint', async () => {
+  const ids = Array.from({ length: 10 }, (_, i) => 'pkg-' + i)
+  const entries = ids.map((id, i) => ({ id, rev: String(i + 1).repeat(8), url: 'plugins/??' + id + '/client.js&rev=' + String(i + 1).repeat(8) }))
+  const manifest = {
+    rev: 'g-delta',
+    entries,
+    batches: [{ phase: 'application', url: 'plugins/??' + ids.map((id) => id + '/client.js').join(',') + '&rev=a0a0b0b0', rev: 'a0a0b0b0', entries: ids }]
+  }
+  const parts = Object.fromEntries(ids.map((id) => [id, '/*' + id + '*/']))
+  const comboUrl = ORIGIN + '/plugins/??' + ids.map((id) => id + '/client.js').join(',') + '&rev=a0a0b0b0'
+  let deltaBody = null
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u === ORIGIN + '/lan-gate/plugin-delta') {
+      assert.strictEqual(req.method, 'POST')
+      deltaBody = JSON.parse(await req.text())
+      const requested = deltaBody
+      return partsResponse(requested, requested.map((e) => parts[e.id]))
+    }
+    if (u.includes('/plugins/')) throw new Error('delta path must not fetch plugins directly: ' + u)
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  for (const entry of entries.slice(0, 7)) {
+    await pluginCache.put(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev, new Response(parts[entry.id], { headers: { 'Content-Type': 'text/javascript' } }))
+  }
+  sw.fetchCalls.length = 0
+  const res = await dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(await res.text(), ids.map((id) => parts[id]).join('\n;\n'))
+  assert.deepStrictEqual(deltaBody, entries.slice(7).map((e) => ({ id: e.id, rev: e.rev })))
+  assert.deepStrictEqual(sw.fetchCalls, [ORIGIN + '/lan-gate/plugin-delta'])
+  for (const entry of entries.slice(7)) {
+    assert.ok(await pluginCache.match(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev), entry.id + ' cached from delta')
+  }
+})
+
+test('sw: normal retry reuses /assets/index-*.js while script-error retry bypasses the cache', async () => {
+  const sw = loadSw(async (req) => typed(req && req.cache === 'reload' ? 'reloaded' : 'fresh', 'text/javascript'))
+  const runtime = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  const url = ORIGIN + '/assets/index-Abc12345.js'
+  await runtime.put(url, typed('cached-index', 'text/javascript'))
+  const normalRetry = new Request(url, { referrer: ORIGIN + '/?__dsh_pwa_retry=1' })
+  const normal = await dispatchFetch(sw, normalRetry)
+  assert.strictEqual(normal.marker, 'cached-index', 'normal retry does not force reload on the content-addressed entry')
+  assert.strictEqual(sw.fetchCalls.length, 0)
+  const scriptRetry = new Request(url, { referrer: ORIGIN + '/?__dsh_pwa_retry=2' })
+  const reloaded = await dispatchFetch(sw, scriptRetry)
+  assert.strictEqual(reloaded.marker, 'reloaded', 'script-error retry bypasses the cached entry')
+  assert.strictEqual(sw.fetchCalls.length, 1)
+})
+
+test('sw: a changed boot graph answers 200 with the fresh tail while 304 stays bound to the launched cached document', async () => {
+  const graph1 = {
+    rev: 'g1',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const graph2 = {
+    rev: 'g2',
+    entries: [
+      { id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' },
+      { id: 'pkg-b', rev: 'bbbb2222', url: 'plugins/??pkg-b/client.js&rev=bbbb2222' }
+    ],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-b/client.js,pkg-a/client.js&rev=e0e0f0f0', rev: 'e0e0f0f0', entries: ['pkg-b', 'pkg-a'] }]
+  }
+  const seen = []
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u.includes('/assets/') || u.includes('/pwa/')) {
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    }
+    const headers = {}
+    if (req && req.headers && typeof req.headers.forEach === 'function') req.headers.forEach((v, k) => { headers[k.toLowerCase()] = v })
+    seen.push({ u, headers })
+    rootCalls += 1
+    if (rootCalls === 1) return new Response(manifestHtml(graph1), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"e1"' } })
+    if (rootCalls === 2) return new Response(manifestHtml(graph2), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"e2"' } })
+    return new Response(null, { status: 304, headers: { ETag: 'W/"e2"' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const changed = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const changedText = await changed.text()
+  assert.strictEqual(seen[1].headers['if-none-match'], 'W/"e1"', 'revalidation sends the launched cached ETag')
+  assert.ok(changedText.includes('e0e0f0f0') && changedText.includes('"rev":"g2"'), 'graph change delivers the fresh tail')
+  assert.ok(!changedText.includes('location.replace'))
+  const same = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const sameText = await same.text()
+  assert.strictEqual(seen[2].headers['if-none-match'], 'W/"e2"')
+  assert.ok(sameText.includes('e0e0f0f0'))
+  assert.doesNotMatch(sameText, /location\.replace/)
+})
+
+test('sw: 304 binds to the launched cached document even if CacheStorage is replaced mid-flight', async () => {
+  const graphA = {
+    rev: 'gA',
+    entries: [{ id: 'pkg-a', rev: 'aaaa0001', url: 'plugins/??pkg-a/client.js&rev=aaaa0001' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa0001', rev: 'aaaa0001', entries: ['pkg-a'] }]
+  }
+  const graphB = {
+    rev: 'gB',
+    entries: [{ id: 'pkg-b', rev: 'bbbb0002', url: 'plugins/??pkg-b/client.js&rev=bbbb0002' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-b/client.js&rev=bbbb0002', rev: 'bbbb0002', entries: ['pkg-b'] }]
+  }
+  let resolveRoot
+  const rootPending = new Promise((resolve) => { resolveRoot = resolve })
+  const seen = []
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u.includes('/assets/') || u.includes('/pwa/')) {
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    }
+    const headers = {}
+    if (req && req.headers && typeof req.headers.forEach === 'function') req.headers.forEach((v, k) => { headers[k.toLowerCase()] = v })
+    seen.push(headers)
+    return rootPending
+  })
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v5')
+  await navCache.put('/__dsh_app_shell__', new Response(manifestHtml(graphA), {
+    headers: { 'Content-Type': 'text/html; charset=utf-8', 'X-DSH-SW-Shell': '1', 'X-DSH-SW-Assets': '', ETag: 'W/"EA"' }
+  }))
+  const launch = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const reader = (await launch).body.getReader()
+  const splash = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(splash.includes('id="dsh-zen-boot"'))
+  assert.doesNotMatch(splash, /<script/i, 'splash carries zero script tags')
+  await navCache.put('/__dsh_app_shell__', new Response(manifestHtml(graphB), {
+    headers: { 'Content-Type': 'text/html; charset=utf-8', 'X-DSH-SW-Shell': '1', 'X-DSH-SW-Assets': '', ETag: 'W/"EB"' }
+  }))
+  resolveRoot(new Response(null, { status: 304, headers: { ETag: 'W/"EA"' } }))
+  const tail = new TextDecoder().decode((await reader.read()).value)
+  assert.strictEqual(seen[0]['if-none-match'], 'W/"EA"', 'revalidation uses the launched document ETag, not the replaced cache')
+  assert.ok(tail.includes('aaaa0001'), '304 releases the launched document tail')
+  assert.ok(!tail.includes('bbbb0002'), 'a concurrently replaced cache cannot leak into the 304 response')
+  await launch.waitUntilDone()
+})
+
+test('sw: cached launch strips every inline script; 401 delivers only retry and 200 delivers fresh pwaBoot + boot graph', async () => {
+  const graph1 = {
+    rev: 'g1',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const graph2 = {
+    rev: 'g2',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }],
+    release: { version: '2.0.0' }
+  }
+  const page = (pwa, graph) => [
+    '<!doctype html><html><head><base href="/">',
+    '<script>UUID_POLYFILL_MARKER</script>',
+    '<script>window.__DSH_PWA__=' + pwa + ';/*' + pwa + '_INJECT*/</script>',
+    '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>',
+    '<link rel="preload" as="script" href="plugins/??pkg-a/client.js&rev=aaaa1111">',
+    '<script src="plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=abcd1234"></script>',
+    '</head><body><div id="dsh-zen-boot"></div><div id="root"></div>',
+    '<script type="module" src="./assets/index-HashOne1.js"></script>',
+    '<script>BOOT_SHELL_MARKER</script>',
+    '</body></html>'
+  ].join('')
+  let mode = '401'
+  let rootCalls = 0
+  let resolveRoot
+  const rootPending = new Promise((resolve) => { resolveRoot = resolve })
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u.includes('/assets/') || u.includes('/pwa/')) {
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    }
+    if (u.includes('/plugins/')) {
+      return new Response('/*plugin*/', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    }
+    rootCalls += 1
+    if (rootCalls === 1) return new Response(page('old-config', graph1), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"old"' } })
+    if (mode === 'warm') return new Response(page('old-config', graph1), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"old"' } })
+    if (mode === 'pending') return rootPending
+    if (mode === '401') return new Response('unauthorized', { status: 401, headers: { 'Content-Type': 'text/plain' } })
+    return new Response(page('new-config', graph2), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"new"' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const denied = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const deniedText = await denied.text()
+  assert.ok(deniedText.includes('id="dsh-zen-boot"'))
+  assert.match(deniedText, /__dsh_pwa_retry=1/)
+  assert.ok(!deniedText.includes('window.__DSH_PWA__'), '401 never executes cached pwaBoot')
+  assert.ok(!deniedText.includes('old-config') && !deniedText.includes('UUID_POLYFILL_MARKER') && !deniedText.includes('BOOT_SHELL_MARKER'), '401 splash has no cached script/config')
+  assert.strictEqual((deniedText.match(/<script/gi) || []).length, 1, '401 carries only the retry redirect script')
+
+  // Fresh 200: first streamed chunk is script-free; the tail carries only the new config/graph.
+  mode = 'warm'
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  mode = 'pending'
+  const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const reader = (await opening).body.getReader()
+  const splash = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(splash.includes('id="dsh-zen-boot"'))
+  assert.doesNotMatch(splash, /<script/i, 'first chunk is a zero-script splash')
+  assert.ok(!splash.includes('old-config') && !splash.includes('window.__DSH_PWA__'))
+  mode = '200'
+  resolveRoot(new Response(page('new-config', graph2), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"new"' } }))
+  const tail = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(tail.includes('new-config') && tail.includes('2.0.0'), 'fresh pwaBoot and g2 boot graph stream in the tail')
+  assert.ok(!tail.includes('old-config'), 'old cached config is never mixed with the fresh graph')
+  assert.ok(!tail.includes('g1'), 'old cached boot graph is replaced')
+  await opening.waitUntilDone()
+})
+
+test('sw: mismatched part metadata triggers a shell recheck and never delivers the wrong script', async () => {
+  const entries = [
+    { id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' },
+    { id: 'pkg-b', rev: 'bbbb2222', url: 'plugins/??pkg-b/client.js&rev=bbbb2222' }
+  ]
+  const manifest = {
+    rev: 'g-mismatch',
+    entries,
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js,pkg-b/client.js&rev=d0d0e0e0', rev: 'd0d0e0e0', entries: ['pkg-a', 'pkg-b'] }]
+  }
+  const comboUrl = ORIGIN + '/plugins/??pkg-a/client.js,pkg-b/client.js&rev=d0d0e0e0'
+  const seenRoots = []
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      const headers = {}
+      if (req && req.headers && typeof req.headers.forEach === 'function') req.headers.forEach((v, k) => { headers[k.toLowerCase()] = v })
+      seenRoots.push(headers)
+      rootCalls += 1
+      return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"m1"' } })
+    }
+    if (u === comboUrl) {
+      assert.strictEqual(req.headers.get('x-dsh-want-parts'), '1')
+      return new Response('/*WRONG-A*/\n;\n/*WRONG-B*/', {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/javascript; charset=utf-8',
+          'X-DSH-Part-Meta': JSON.stringify([{ id: 'pkg-b', rev: 'bbbb2222' }, { id: 'pkg-a', rev: 'aaaa1111' }]),
+          'X-DSH-Part-Lengths': [Buffer.byteLength('/*WRONG-A*/'), Buffer.byteLength('/*WRONG-B*/')].join(',')
+        }
+      })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const res = await dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(res.status, 409, 'mismatched meta is rejected before delivery')
+  assert.ok(!(await res.text()).includes('WRONG'), 'no wrong script bytes are delivered')
+  assert.ok(seenRoots.some((h) => h['x-dsh-sw-revalidate'] === '1'), 'mismatch triggers a shell recheck')
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  assert.equal(await pluginCache.match(ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111'), undefined, 'mismatched parts are not cached')
+})
+
+test('sw: non-JS MIME is rejected by plugin caches and PWA_SWR prewarm', async () => {
+  const entries = [{ id: 'mime-a', rev: 'abcdef12', url: 'plugins/??mime-a/client.js&rev=abcdef12' }]
+  const manifest = {
+    rev: 'g-mime',
+    entries,
+    batches: [{ phase: 'application', url: 'plugins/??mime-a/client.js&rev=abcdef12', rev: 'abcdef12', entries: ['mime-a'] }]
+  }
+  const comboUrl = ORIGIN + '/plugins/??mime-a/client.js&rev=abcdef12'
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u === comboUrl) {
+      return new Response('{"not":"javascript"}', {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-DSH-Part-Meta': JSON.stringify(entries),
+          'X-DSH-Part-Lengths': String(Buffer.byteLength('{"not":"javascript"}'))
+        }
+      })
+    }
+    if (u.endsWith('/pwa/app.css') || u.endsWith('/pwa/touch-gestures.js') || u.endsWith('/pwa/direct-client.js')) {
+      return new Response('<html>login</html>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const res = await dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' }).waitUntilDone()
+  assert.match(res.headers.get('content-type') || '', /application\/json/, 'non-JS response is passed through untouched')
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  assert.equal(await pluginCache.match(ORIGIN + '/plugins/??mime-a/client.js&rev=abcdef12'), undefined, 'non-JS bytes never enter PLUGIN_CACHE')
+  const shellCache = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+  assert.equal(await shellCache.match(ORIGIN + '/pwa/app.css'), undefined, 'HTML login page never enters SWR shell cache')
+  assert.equal(await shellCache.match(ORIGIN + '/pwa/touch-gestures.js'), undefined)
+})
+
+test('sw: retry=1 forces a network refetch of the bootstrap batch even when parts and whole-batch caches exist', async () => {
+  const entries = [{ id: '@deepseek-ai/dsh-client-modules', rev: 'abcd1234', url: 'plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=abcd1234' }]
+  const manifest = {
+    rev: 'g-retry',
+    entries,
+    batches: [{ phase: 'bootstrap', url: 'plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=abcd1234', rev: 'abcd1234', entries: ['@deepseek-ai/dsh-client-modules'] }]
+  }
+  const html = [
+    '<!doctype html><html><head><base href="/">',
+    '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(manifest) + '</script>',
+    '<script src="plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=abcd1234"></script>',
+    '</head><body><div id="dsh-zen-boot"></div><div id="root"></div>',
+    '<script type="module" src="./assets/index-HashOne1.js"></script>',
+    '</body></html>'
+  ].join('')
+  const comboUrl = ORIGIN + '/plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=abcd1234'
+  let comboFetch = null
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u === comboUrl) {
+      comboFetch = req
+      return partsResponse(entries, ['/*fresh-bootstrap*/'])
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  await pluginCache.put(ORIGIN + '/plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=abcd1234', new Response('/*stale-part*/', { headers: { 'Content-Type': 'text/javascript' } }))
+  const runtime = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  await runtime.put(comboUrl, new Response('/*stale-whole*/', { headers: { 'Content-Type': 'text/javascript' } }))
+  sw.fetchCalls.length = 0
+  const retryReq = new Request(comboUrl, { referrer: ORIGIN + '/?__dsh_pwa_retry=1' })
+  const res = await dispatchFetch(sw, retryReq).waitUntilDone()
+  assert.strictEqual(await res.text(), '/*fresh-bootstrap*/', 'retry=1 bypasses both stale caches')
+  assert.ok(comboFetch, 'retry=1 hits the network before cached parts/whole batch')
+  assert.strictEqual(comboFetch.cache, 'reload')
+  const cachedPart = await pluginCache.match(ORIGIN + '/plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=abcd1234')
+  assert.strictEqual(await cachedPart.text(), '/*fresh-bootstrap*/', 'refetched part updates PLUGIN_CACHE')
+})
+
+test('sw: 304 revalidation reports a running page whose entry or boot signature changed', async () => {
+  const manifest = {
+    rev: 'g304',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const html = manifestHtml(manifest)
+  const seen = []
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u.includes('/assets/') || u.includes('/pwa/')) {
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    }
+    const headers = {}
+    if (req && req.headers && typeof req.headers.forEach === 'function') req.headers.forEach((v, k) => { headers[k.toLowerCase()] = v })
+    seen.push(headers)
+    rootCalls += 1
+    if (rootCalls === 1) return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"e304"' } })
+    return new Response(null, { status: 304, headers: { ETag: 'W/"e304"' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const messages = []
+  let done
+  sw.listeners.message({
+    data: { type: 'dsh-warm-shell', entry: ORIGIN + '/assets/index-OldEntry1.js' },
+    source: { postMessage: (m) => messages.push(m) },
+    waitUntil: (p) => { done = p }
+  })
+  await done
+  assert.strictEqual(seen[seen.length - 1]['if-none-match'], 'W/"e304"')
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(messages)), [{ type: 'dsh-pwa-entry-changed' }], '304 still compares the running entry against the authoritative shell')
+  messages.length = 0
+  let done2
+  sw.listeners.message({
+    data: { type: 'dsh-warm-shell', entry: ORIGIN + '/assets/index-HashOne1.js', bootSig: 'different-boot-sig' },
+    source: { postMessage: (m) => messages.push(m) },
+    waitUntil: (p) => { done2 = p }
+  })
+  await done2
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(messages)), [{ type: 'dsh-pwa-entry-changed' }], '304 still compares the running boot signature')
+})
+
+test('sw: inject.js entry script failure navigates with __dsh_pwa_retry=2 once', async () => {
+  const vm = require('node:vm')
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const winListeners = {}
+  const docListeners = {}
+  const navigations = []
+  const makeEl = (tag) => ({
+    tagName: String(tag || 'DIV').toUpperCase(),
+    id: '',
+    textContent: '',
+    style: { cssText: '' },
+    children: [],
+    parentNode: null,
+    attributes: {},
+    appendChild(child) { child.parentNode = this; this.children.push(child); return child },
+    remove() {},
+    setAttribute(k, v) { this.attributes[k] = String(v) },
+    getAttribute(k) { return this.attributes[k] ?? null },
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) },
+    addEventListener() {},
+    querySelector() { return null }
+  })
+  const body = makeEl('body')
+  const root = makeEl('div'); root.id = 'root'
+  body.appendChild(root)
+  const scriptEl = { tagName: 'SCRIPT', type: 'module', src: 'https://d.example/assets/index-HashOne1.js' }
+  const doc = {
+    readyState: 'loading',
+    documentElement: { getAttribute: () => null },
+    head: makeEl('head'),
+    body,
+    createElement: (tag) => makeEl(tag),
+    addEventListener: (t, fn) => { (docListeners[t] ||= []).push(fn) },
+    getElementById: (id) => (id === 'root' ? root : null),
+    querySelector: (sel) => (sel === 'script[type="module"][src]' ? scriptEl : null)
+  }
+  const win = {
+    location: { origin: 'https://d.example', pathname: '/', search: '', replace: (u) => navigations.push(u) },
+    matchMedia: () => ({ matches: false }),
+    fetch: async () => new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    Response,
+    URL,
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    sessionStorage: { getItem: () => null, setItem: () => {} },
+    Notification: { permission: 'default' },
+    navigator: {
+      language: 'zh-CN',
+      serviceWorker: { addEventListener: () => {}, register: async () => ({}), ready: Promise.resolve({}) }
+    },
+    document: doc,
+    addEventListener: (t, fn) => { (winListeners[t] ||= []).push(fn) },
+    dispatchEvent: () => true
+  }
+  const sandbox = {
+    window: win,
+    location: win.location,
+    document: doc,
+    navigator: win.navigator,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+    MutationObserver: function (cb) { this.cb = cb; this.observe = () => {}; this.disconnect = () => {} },
+    Response,
+    URL,
+    Date,
+    Math,
+    Object,
+    JSON,
+    Promise,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    console
+  }
+  vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+  doc.readyState = 'interactive'
+  for (const fn of docListeners.readystatechange || []) fn()
+  for (const fn of winListeners.error || []) fn({ target: scriptEl })
+  assert.deepStrictEqual(navigations, ['/?__dsh_pwa_retry=2'], 'entry script failure requests retry=2')
+  for (const fn of winListeners.error || []) fn({ target: scriptEl })
+  assert.strictEqual(navigations.length, 1, 'one-shot retry guard prevents loops')
+})
+
+test('sw: /pwa/direct/ice and Cache-Control no-store/private responses never enter CacheStorage', async () => {
+  let online = true
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (!online) throw new Error('offline')
+    if (u.endsWith('/pwa/direct/ice')) {
+      return new Response(JSON.stringify({ urls: ['turn:secret'] }), {
+        status: 200, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store, private' }
+      })
+    }
+    if (u.endsWith('/api/no-store')) return new Response('{"secret":1}', { status: 200, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } })
+    if (u.endsWith('/api/private')) return new Response('{"p":1}', { status: 200, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'private, max-age=60' } })
+    return new Response('ok', { status: 200, headers: { 'Content-Type': 'application/json' } })
+  })
+  let intercepted = false
+  sw.listeners.fetch({
+    request: { method: 'GET', url: ORIGIN + '/pwa/direct/ice', mode: 'cors' },
+    respondWith: () => { intercepted = true },
+    waitUntil: () => {}
+  })
+  assert.strictEqual(intercepted, false, '/pwa/direct/ice bypasses SW caching entirely')
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/api/no-store', mode: 'cors' }).waitUntilDone()
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/api/private', mode: 'cors' }).waitUntilDone()
+  const runtime = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  assert.equal(await runtime.match(ORIGIN + '/api/no-store'), undefined)
+  assert.equal(await runtime.match(ORIGIN + '/api/private'), undefined)
+  online = false
+  await assert.rejects(dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/api/no-store', mode: 'cors' }), 'no-store response cannot be read back offline')
+  online = true
+  await runtime.put(ORIGIN + '/pwa/direct/ice', new Response('{"turn":"old"}', { headers: { 'Content-Type': 'application/json' } }))
+  let done
+  sw.listeners.activate({ waitUntil: (p) => { done = p } })
+  await done
+  assert.equal(await runtime.match(ORIGIN + '/pwa/direct/ice'), undefined, 'activate purges legacy /pwa/direct/ice cache entries')
+})
+
+test('sw: plugin manifest conflict 409 triggers recheck without auth loss', async () => {
+  const entries = [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }]
+  const manifest = {
+    rev: 'g409',
+    entries,
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const comboUrl = ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111'
+  const seenRoots = []
+  let pluginCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      const headers = {}
+      if (req && req.headers && typeof req.headers.forEach === 'function') req.headers.forEach((v, k) => { headers[k.toLowerCase()] = v })
+      seenRoots.push(headers)
+      return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"g409"' } })
+    }
+    if (u === comboUrl || u.includes('/plugins/')) {
+      pluginCalls += 1
+      return new Response(JSON.stringify({ ok: false, reason: 'not-in-manifest' }), { status: 409, headers: { 'Content-Type': 'application/json' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const res = await dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(res.status, 409)
+  assert.strictEqual(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), false, 'manifest conflict never triggers auth loss')
+  assert.ok(seenRoots.some((h) => h['x-dsh-sw-revalidate'] === '1'), '409 triggers a shell recheck')
+  assert.strictEqual(pluginCalls, 1, '409 never falls back to another whole-batch request')
+  assert.ok(sw.cacheStores.has('dsh-mobile-pwa-nav-v5'), 'caches stay intact on manifest conflict')
+})
+
+test('sw: unmanaged prewarm 401 triggers auth-loss cleanup', async () => {
+  const manifest = {
+    rev: 'g-pre401',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const html = manifestHtml(manifest, '<link rel="preload" as="script" href="/assets/lazy-Abc12345.js">')
+  let unknownCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u === ORIGIN + '/assets/lazy-Abc12345.js') {
+      unknownCalls += 1
+      return new Response('unauthorized', { status: 401, headers: { 'Content-Type': 'text/plain' } })
+    }
+    if (u.includes('/assets/') || u.includes('/pwa/')) {
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+    }
+    return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  assert.strictEqual(unknownCalls, 1)
+  assert.ok(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'prewarm 401 broadcasts auth-lost')
+  assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-nav-v5'), false, 'prewarm 401 clears NAV_CACHE')
+})
+
+test('sw: 304 with a mismatched response ETag is not treated as verified', async () => {
+  const manifest = {
+    rev: 'g-etag304',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const html = manifestHtml(manifest)
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u.includes('/assets/') || u.includes('/pwa/')) return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+    rootCalls += 1
+    if (rootCalls === 1) return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"good"' } })
+    return new Response(null, { status: 304, headers: { ETag: 'W/"other"' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const launch = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const text = await launch.text()
+  assert.match(text, /__dsh_pwa_retry=1/, 'mismatched 304 ETag is treated as unverified')
+  assert.ok(!text.includes('index-HashOne1.js'), 'unverified 304 never releases cached scripts')
+
+  let rootCalls2 = 0
+  const sw2 = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u.includes('/assets/') || u.includes('/pwa/')) return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+    rootCalls2 += 1
+    if (rootCalls2 === 1) return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"weak-eq"' } })
+    return new Response(null, { status: 304, headers: { ETag: '"weak-eq"' } })
+  })
+  await dispatchFetch(sw2, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const launch2 = await dispatchFetch(sw2, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const text2 = await launch2.text()
+  assert.ok(text2.includes('index-HashOne1.js'), 'weak-equivalent 304 ETag is accepted')
+  assert.doesNotMatch(text2, /location\.replace/)
+})
+
+test('sw: splitLaunchHtml rejects scripts after </body> and shellChecked runs after pwaBoot', async () => {
+  const manifest = {
+    rev: 'g-suffix',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const suffixHtml = manifestHtml(manifest).replace('</body></html>', '</body><script>EVIL_SUFFIX()</script></html>')
+  let rootCalls = 0
+  const swSuffix = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u.includes('/assets/') || u.includes('/pwa/')) return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+    rootCalls += 1
+    if (rootCalls === 1) return new Response(suffixHtml, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"suffix"' } })
+    return new Response(null, { status: 304, headers: { ETag: 'W/"suffix"' } })
+  })
+  await dispatchFetch(swSuffix, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const suffixRes = await dispatchFetch(swSuffix, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const suffixText = await suffixRes.text()
+  assert.doesNotMatch(suffixText, /EVIL_SUFFIX/, 'script after </body> is never streamed back')
+  assert.match(suffixText, /__dsh_pwa_retry=1/, 'suffix-script shell falls back to a retry redirect')
+
+  const html = manifestHtml(manifest, '<script>window.__DSH_PWA__={vapid:"x",lang:"zh"};</script>')
+  let calls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u.includes('/assets/') || u.includes('/pwa/')) return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+    calls += 1
+    if (calls === 1) return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"marker"' } })
+    return new Response(null, { status: 304, headers: { ETag: 'W/"marker"' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const launch = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const text = await launch.text()
+  assert.ok(text.indexOf('window.__DSH_PWA__') < text.indexOf('shellChecked=true'), 'marker follows pwaBoot')
+  const inline = [...text.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)]
+    .filter((m) => !/\bsrc\s*=/.test(m[0]))
+    .map((m) => m[1])
+  const sandbox = { window: {}, console }
+  sandbox.globalThis = sandbox
+  vm.runInNewContext(inline.join('\n'), sandbox)
+  assert.strictEqual(sandbox.window.__DSH_PWA__.shellChecked, true, 'shellChecked is actually set after pwaBoot initializes __DSH_PWA__')
+})
+
+test('sw: unknown combo with part framing is rejected and never cached under another identity', async () => {
+  const manifest = {
+    rev: 'g-unknown',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const unknownUrl = ORIGIN + '/plugins/??pkg-x/client.js&rev=deadbeef'
+  const seenRoots = []
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      const headers = {}
+      if (req && req.headers && typeof req.headers.forEach === 'function') req.headers.forEach((v, k) => { headers[k.toLowerCase()] = v })
+      seenRoots.push(headers)
+      return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"u1"' } })
+    }
+    if (u === unknownUrl) {
+      return new Response('/*Y-SCRIPT*/', {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/javascript; charset=utf-8',
+          'X-DSH-Part-Meta': JSON.stringify([{ id: 'pkg-y', rev: 'bbbb2222' }]),
+          'X-DSH-Part-Lengths': String(Buffer.byteLength('/*Y-SCRIPT*/'))
+        }
+      })
+    }
+    if (u.includes('/plugins/')) throw new Error('unexpected plugin fetch: ' + u)
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const res = await dispatchFetch(sw, { method: 'GET', url: unknownUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(res.status, 409)
+  assert.ok(!(await res.text()).includes('Y-SCRIPT'), 'foreign part bytes are never delivered')
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  assert.equal(await pluginCache.match(ORIGIN + '/plugins/??pkg-y/client.js&rev=bbbb2222'), undefined, 'foreign part identity is never stored')
+  const runtime = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  assert.equal(await runtime.match(unknownUrl), undefined, 'part-framed unknown response is not cached')
+  assert.ok(seenRoots.some((h) => h['x-dsh-sw-revalidate'] === '1'), 'unknown part framing triggers a shell recheck')
+})
+
+test('sw: generic GET rejects wrong MIME for asset paths and strict MIME rejects parameter spoofs', async () => {
+  let offline = false
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (offline) throw new Error('offline')
+    if (u === ORIGIN + '/assets/app.js') return new Response('<!doctype html>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u === ORIGIN + '/assets/spoof.js') return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'application/json; x=text/javascript' } })
+    if (u === ORIGIN + '/assets/app2.js') return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/assets/app.js', mode: 'cors' })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/assets/spoof.js', mode: 'cors' })
+  offline = true
+  await assert.rejects(dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/assets/app.js', mode: 'cors' }), 'HTML at an asset path is never cached or replayed')
+  await assert.rejects(dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/assets/spoof.js', mode: 'cors' }), 'parameter-spoofed MIME is never cached')
+  offline = false
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/assets/app2.js', mode: 'cors' })
+  offline = true
+  const cached = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/assets/app2.js', mode: 'cors' })
+  assert.strictEqual(await cached.text(), 'console.log(1)', 'valid JS asset still falls back offline')
+})
+
+test('sw: prewarm stores a missing part without an event and page load then needs zero network', async () => {
+  const entries = [
+    { id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' },
+    { id: 'pkg-b', rev: 'bbbb2222', url: 'plugins/??pkg-b/client.js&rev=bbbb2222' },
+    { id: 'pkg-c', rev: 'cccc3333', url: 'plugins/??pkg-c/client.js&rev=cccc3333' }
+  ]
+  const manifest = {
+    rev: 'g-prewarm',
+    entries,
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js,pkg-b/client.js,pkg-c/client.js&rev=d0d0e0e0', rev: 'd0d0e0e0', entries: ['pkg-a', 'pkg-b', 'pkg-c'] }]
+  }
+  const parts = { 'pkg-a': '/*A*/', 'pkg-b': '/*B*/', 'pkg-c': '/*C*/' }
+  const comboUrl = ORIGIN + '/plugins/??pkg-a/client.js,pkg-b/client.js,pkg-c/client.js&rev=d0d0e0e0'
+  const html = manifestHtml(manifest, '<link rel="preload" as="script" href="plugins/??pkg-a/client.js,pkg-b/client.js,pkg-c/client.js&rev=d0d0e0e0">')
+  let singleCalls = 0
+  let comboFetch = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u === comboUrl) {
+      comboFetch += 1
+      return partsResponse(entries, [parts['pkg-a'], parts['pkg-b'], parts['pkg-c']])
+    }
+    if (u === ORIGIN + '/plugins/??pkg-c/client.js&rev=cccc3333') {
+      singleCalls += 1
+      return new Response(parts['pkg-c'], { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    }
+    if (u.includes('/plugins/')) throw new Error('unexpected plugin fetch: ' + u)
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  await pluginCache.put(ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111', new Response(parts['pkg-a'], { headers: { 'Content-Type': 'text/javascript' } }))
+  await pluginCache.put(ORIGIN + '/plugins/??pkg-b/client.js&rev=bbbb2222', new Response(parts['pkg-b'], { headers: { 'Content-Type': 'text/javascript' } }))
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  assert.strictEqual(singleCalls, 1, 'prewarm fetches only the missing part')
+  assert.strictEqual(comboFetch, 0, 'prewarm never downloads the whole batch when partial missing is allowed')
+  assert.ok(await pluginCache.match(ORIGIN + '/plugins/??pkg-c/client.js&rev=cccc3333'), 'prewarm awaited storing the missing part')
+  sw.fetchCalls.length = 0
+  const res = await dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(await res.text(), [parts['pkg-a'], parts['pkg-b'], parts['pkg-c']].join('\n;\n'))
+  assert.deepStrictEqual(sw.fetchCalls, [], 'page load hits PLUGIN_CACHE with zero network requests')
+})
+
+test('sw: ordinary GET business 403/401 passes through without auth loss or cache cleanup', async () => {
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/api/settings') {
+      return new Response('{"error":"hosted-forbidden"}', { status: 403, headers: { 'Content-Type': 'application/json' } })
+    }
+    if (u === ORIGIN + '/_dsh/zen-remote/telemetry/preview') {
+      return new Response('{"ok":false,"reason":"via-gateway"}', { status: 403, headers: { 'Content-Type': 'application/json' } })
+    }
+    if (u === ORIGIN + '/api/unauthorized') {
+      return new Response('{"ok":false,"reason":"unpaired"}', { status: 401, headers: { 'Content-Type': 'application/json' } })
+    }
+    return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
+  })
+  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v5')
+  await nav.put('/__dsh_app_shell__', new Response('shell-cache'))
+  const runtime = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  await runtime.put(ORIGIN + '/api/keep', new Response('keep'))
+  const plugin = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  await plugin.put(ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111', new Response('part'))
+  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+  await shell.put('/pwa/manifest.json', new Response('manifest'))
+
+  const api403 = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/api/settings', mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(api403.status, 403)
+  assert.strictEqual(await api403.text(), '{"error":"hosted-forbidden"}')
+  const dsh403 = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/_dsh/zen-remote/telemetry/preview', mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(dsh403.status, 403)
+  assert.strictEqual(await dsh403.text(), '{"ok":false,"reason":"via-gateway"}')
+  const api401 = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/api/unauthorized', mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(api401.status, 401)
+  assert.strictEqual(await api401.text(), '{"ok":false,"reason":"unpaired"}')
+
+  assert.strictEqual(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), false, 'business 403/401 never broadcasts auth-lost')
+  assert.ok(await nav.match('/__dsh_app_shell__'), 'NAV_CACHE stays intact')
+  assert.ok(await runtime.match(ORIGIN + '/api/keep'), 'RUNTIME_CACHE stays intact')
+  assert.ok(await plugin.match(ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111'), 'PLUGIN_CACHE stays intact')
+  assert.ok(await shell.match('/pwa/manifest.json'), 'SHELL_CACHE stays intact')
+})
+
+test('sw: unquoted stylesheet href participates in shell style identity and prevents mixing old CSS with new scripts', async () => {
+  const pageFor = (cssRev, entry) => [
+    '<!doctype html><html><head><base href="/">',
+    '<link rel=stylesheet href=/assets/style-Abc12345.css?rev=' + cssRev + '>',
+    '<script type="module" src="./assets/' + entry + '"></script>',
+    '</head><body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>'
+  ].join('')
+  let page = pageFor('aaaa1111', 'index-HashOne1.js')
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') return new Response(page, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"style-v1"' } })
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  page = pageFor('bbbb2222', 'index-HashTwo2.js')
+  const launch = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const text = await launch.text()
+  assert.match(text, /__dsh_pwa_retry=1/, 'unquoted stylesheet version change forces a reload')
+  assert.doesNotMatch(text, /index-HashTwo2\.js/, 'fresh entry script is never streamed over the old cached stylesheet')
+  assert.ok(text.includes('rev=aaaa1111') && !text.includes('rev=bbbb2222'), 'the cached splash keeps the old stylesheet until the retry reload')
+})
+
+test('sw: unquoted, single-quoted and quoted preload hrefs are all extracted and prewarmed', async () => {
+  const entries = [
+    { id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' },
+    { id: 'pkg-b', rev: 'bbbb2222', url: 'plugins/??pkg-b/client.js&rev=bbbb2222' },
+    { id: 'pkg-c', rev: 'cccc3333', url: 'plugins/??pkg-c/client.js&rev=cccc3333' }
+  ]
+  const manifest = {
+    rev: 'g-quotes',
+    entries,
+    batches: entries.map((entry) => ({ phase: 'application', url: entry.url, rev: entry.rev, entries: [entry.id] }))
+  }
+  const html = [
+    '<!doctype html><html><head><base href="/">',
+    '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(manifest) + '</script>',
+    '<link rel=preload as=script href=plugins/??pkg-a/client.js&rev=aaaa1111>',
+    "<link rel='preload' as='script' href='plugins/??pkg-b/client.js&rev=bbbb2222'>",
+    '<link rel="preload" as="script" href="plugins/??pkg-c/client.js&rev=cccc3333">',
+    '</head><body><div id="dsh-zen-boot"></div><div id="root"></div>',
+    '<script type=module src=./assets/index-HashOne1.js></script>',
+    '</body></html>'
+  ].join('')
+  const parts = { 'pkg-a': '/*A*/', 'pkg-b': '/*B*/', 'pkg-c': '/*C*/' }
+  const comboUrls = entries.map((e) => ORIGIN + '/plugins/??' + e.id + '/client.js&rev=' + e.rev)
+  const fetchedCombos = []
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    const idx = comboUrls.indexOf(u)
+    if (idx !== -1) {
+      fetchedCombos.push(u)
+      return partsResponse([entries[idx]], [parts[entries[idx].id]])
+    }
+    if (u.includes('/plugins/')) throw new Error('unexpected plugin fetch: ' + u)
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  assert.deepStrictEqual(fetchedCombos.slice().sort(), comboUrls.slice().sort(), 'all three quote styles are prewarmed')
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  for (const entry of entries) {
+    const hit = await pluginCache.match(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev)
+    assert.ok(hit, entry.id + ' part cached')
+    assert.strictEqual(await hit.text(), parts[entry.id])
+  }
+})
+
+test('sw: launch suffix strict whitelist rejects an attribute value containing > and onerror', async () => {
+  const manifest = {
+    rev: 'g-suffix2',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const evil = manifestHtml(manifest).replace('</body></html>', '</body><img alt="A > B" onerror="x"></html>')
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u.includes('/assets/') || u.includes('/pwa/')) return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+    rootCalls += 1
+    if (rootCalls === 1) return new Response(evil, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"evil"' } })
+    return new Response(null, { status: 304, headers: { ETag: 'W/"evil"' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const launch = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const text = await launch.text()
+  assert.doesNotMatch(text, /onerror/, 'suffix with an attribute value containing > is never streamed back')
+  assert.match(text, /__dsh_pwa_retry=1/, 'malformed suffix falls back to a retry redirect')
+})
+
+test('sw: prewarm delta 409 stops the batch and revalidates instead of requesting the whole combo', async () => {
+  const ids = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
+  const entries = ids.map((id, i) => ({
+    id: 'pkg-' + id,
+    rev: (i + 1).toString(16).padStart(8, '0'),
+    url: 'plugins/??pkg-' + id + '/client.js&rev=' + (i + 1).toString(16).padStart(8, '0')
+  }))
+  const comboPath = '/plugins/??' + entries.map((e) => e.id + '/client.js').join(',') + '&rev=d0d0e0e0'
+  const comboUrl = ORIGIN + comboPath
+  const manifest = {
+    rev: 'g-prewarm409',
+    entries,
+    batches: [{ phase: 'application', url: comboPath, rev: 'd0d0e0e0', entries: entries.map((e) => e.id) }]
+  }
+  const html = manifestHtml(manifest, '<link rel="preload" as="script" href="' + comboPath + '">')
+  const seenRoots = []
+  let deltaCalls = 0
+  let wholeComboCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      const headers = {}
+      if (req && req.headers && typeof req.headers.forEach === 'function') req.headers.forEach((v, k) => { headers[k.toLowerCase()] = v })
+      seenRoots.push(headers)
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"p409"' } })
+    }
+    if (u === ORIGIN + '/lan-gate/plugin-delta') {
+      deltaCalls += 1
+      return new Response(JSON.stringify({ ok: false, reason: 'not-in-manifest' }), { status: 409, headers: { 'Content-Type': 'application/json' } })
+    }
+    if (u === comboUrl) {
+      wholeComboCalls += 1
+      return partsResponse(entries, entries.map((e) => '/*' + e.id + '*/'))
+    }
+    if (u.includes('/plugins/')) throw new Error('unexpected plugin fetch: ' + u)
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  for (const entry of entries.slice(0, 5)) {
+    await pluginCache.put(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev, new Response('/*' + entry.id + '*/', { headers: { 'Content-Type': 'text/javascript' } }))
+  }
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  assert.strictEqual(deltaCalls, 1, 'prewarm used the plugin delta endpoint once and skipped the conflicted batch after recheck')
+  assert.strictEqual(wholeComboCalls, 0, 'delta 409 never falls back to the whole combo batch')
+  assert.ok(seenRoots.some((h) => h['x-dsh-sw-revalidate'] === '1'), 'delta 409 triggers a shell revalidation')
+})
+
+test('sw: prewarm whole-batch 409 triggers shell revalidation and writes no cache entry', async () => {
+  const entry = { id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }
+  const comboPath = '/plugins/??pkg-a/client.js&rev=aaaa1111'
+  const manifest = {
+    rev: 'g-prewarm409-whole',
+    entries: [entry],
+    batches: [{ phase: 'application', url: comboPath, rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const html = manifestHtml(manifest, '<link rel="preload" as="script" href="' + comboPath + '">')
+  const seenRoots = []
+  let wholeCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      const headers = {}
+      if (req && req.headers && typeof req.headers.forEach === 'function') req.headers.forEach((v, k) => { headers[k.toLowerCase()] = v })
+      seenRoots.push(headers)
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"p409w"' } })
+    }
+    if (u === ORIGIN + comboPath) {
+      wholeCalls += 1
+      return new Response(JSON.stringify({ ok: false, reason: 'manifest-mismatch' }), { status: 409, headers: { 'Content-Type': 'application/json' } })
+    }
+    if (u.includes('/plugins/')) throw new Error('unexpected plugin fetch: ' + u)
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  assert.strictEqual(wholeCalls, 1, 'same-manifest whole-batch 409 is prewarmed only once')
+  assert.ok(seenRoots.some((h) => h['x-dsh-sw-revalidate'] === '1'), 'whole-batch 409 triggers a shell revalidation')
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  const runtime = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  assert.equal(await pluginCache.match(ORIGIN + comboPath), undefined, '409 never writes PLUGIN_CACHE parts')
+  assert.equal(await runtime.match(ORIGIN + comboPath), undefined, '409 never writes RUNTIME_CACHE')
+})
+
+test('sw: prewarm skips unknown combos and generic writes reject part-framed responses', async () => {
+  const manifest = {
+    rev: 'g-unknown-prewarm',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const unknownUrl = ORIGIN + '/plugins/??pkg-x/client.js&rev=deadbeef'
+  const framedAsset = ORIGIN + '/assets/lazy-Abc12345.js'
+  const framedApi = ORIGIN + '/api/framed'
+  const html = manifestHtml(manifest, '<link rel="preload" as="script" href="' + unknownUrl.slice(ORIGIN.length) + '"><link rel="preload" as="script" href="/assets/lazy-Abc12345.js">')
+  const framedResponse = (body, meta) => new Response(body, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/javascript; charset=utf-8',
+      'X-DSH-Part-Meta': JSON.stringify(meta),
+      'X-DSH-Part-Lengths': String(Buffer.byteLength(body))
+    }
+  })
+  let unknownCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"u1"' } })
+    if (u === unknownUrl) {
+      unknownCalls += 1
+      return framedResponse('/*Y-SCRIPT*/', [{ id: 'pkg-y', rev: 'bbbb2222' }])
+    }
+    if (u === framedAsset) return framedResponse('/*FRAMED-ASSET*/', [{ id: 'pkg-z', rev: 'cccc3333' }])
+    if (u === framedApi) return framedResponse('/*FRAMED-API*/', [{ id: 'pkg-a', rev: 'aaaa1111' }])
+    if (u.includes('/plugins/')) throw new Error('unexpected plugin fetch: ' + u)
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  assert.strictEqual(unknownCalls, 0, 'prewarm skips unknown plugin combos entirely')
+  const runtime = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  assert.equal(await runtime.match(framedAsset), undefined, 'framed asset is never stored by generic prewarm')
+  const res = await dispatchFetch(sw, { method: 'GET', url: unknownUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(res.status, 409)
+  assert.ok(!(await res.text()).includes('Y-SCRIPT'), 'framed unknown combo bytes are never delivered')
+  assert.equal(await runtime.match(unknownUrl), undefined, 'unknown combo is never cached under its own URL')
+  await dispatchFetch(sw, { method: 'GET', url: framedApi, mode: 'cors' }).waitUntilDone()
+  assert.equal(await runtime.match(framedApi), undefined, 'generic GET write rejects part-framed responses')
+})
+
+test('sw: invalid new boot graph with failed NAV cache write never re-reads the old cached manifest', async () => {
+  const oldManifest = {
+    rev: 'g-valid-old',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const newManifest = {
+    rev: 'g-valid-new',
+    entries: [{ id: 'pkg-b', rev: 'bbbb2222', url: 'plugins/??pkg-b/client.js&rev=bbbb2222' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-b/client.js&rev=bbbb2222', rev: 'bbbb2222', entries: ['pkg-b'] }]
+  }
+  const htmlOld = manifestHtml(oldManifest)
+  const htmlRecovered = manifestHtml(newManifest)
+  const htmlInvalid = '<!doctype html><html><head><base href="/"><script>globalThis["__DSH_BOOT__"] = {"broken":</script></head><body><div id="dsh-zen-boot"></div><div id="root"></div><script type="module" src="./assets/index-HashOne1.js"></script></body></html>'
+  const oldCombo = ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111'
+  const newCombo = ORIGIN + '/plugins/??pkg-b/client.js&rev=bbbb2222'
+  let rootMode = 'old'
+  let newComboCalls = 0
+  const options = {}
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      const body = rootMode === 'old' ? htmlOld : rootMode === 'recovered' ? htmlRecovered : htmlInvalid
+      return new Response(body, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"boot-' + rootMode + '"' } })
+    }
+    if (u === oldCombo) return new Response('fresh-network', { status: 500, headers: { 'Content-Type': 'text/plain' } })
+    if (u === newCombo) {
+      newComboCalls += 1
+      return new Response('network-pkg-b', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+    }
+    if (u.includes('/plugins/')) throw new Error('unexpected plugin fetch: ' + u)
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  }, options)
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  await pluginCache.put(oldCombo, new Response('/*old-part*/', { headers: { 'Content-Type': 'text/javascript' } }))
+  await pluginCache.put(newCombo, new Response('/*new-part*/', { headers: { 'Content-Type': 'text/javascript' } }))
+  rootMode = 'invalid'
+  options.failNavWrite = true
+  let warmDone
+  sw.listeners.message({ data: { type: 'dsh-warm-shell' }, waitUntil: (p) => { warmDone = p } })
+  await warmDone
+  const oldRes = await dispatchFetch(sw, { method: 'GET', url: oldCombo, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(oldRes.status, 500, 'old cached manifest must not resolve the combo after boot parse failure')
+  assert.strictEqual(await oldRes.text(), 'fresh-network')
+
+  rootMode = 'recovered'
+  options.failNavWrite = false
+  let recoverDone
+  sw.listeners.message({ data: { type: 'dsh-warm-shell' }, waitUntil: (p) => { recoverDone = p } })
+  await recoverDone
+  const newRes = await dispatchFetch(sw, { method: 'GET', url: newCombo, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(await newRes.text(), '/*new-part*/', 'a valid new boot graph resets the invalidation')
+  assert.strictEqual(newComboCalls, 0, 'valid recovered manifest serves cached part without network')
+})
+
+test('sw: PLUGIN_CACHE part read rejects no-store entry and treats it as miss', async () => {
+  const manifest = {
+    rev: 'g-part-nostore',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const comboUrl = ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111'
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u === comboUrl) return new Response('network-failed', { status: 503, headers: { 'Content-Type': 'text/plain' } })
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  await pluginCache.put(comboUrl, new Response('/*old-no-store*/', { headers: { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store' } }))
+  const res = await dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(res.status, 503)
+  assert.strictEqual(await res.text(), 'network-failed')
+  assert.equal(await pluginCache.match(comboUrl), undefined, 'no-store part is deleted after read rejection')
+})
+
+test('sw: known combo whole-batch read rejects private entry and treats it as miss', async () => {
+  const manifest = {
+    rev: 'g-whole-private',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const comboUrl = ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111'
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u === comboUrl) return new Response('network-failed', { status: 503, headers: { 'Content-Type': 'text/plain' } })
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const runtime = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  await runtime.put(comboUrl, new Response('/*old-private*/', { headers: { 'Content-Type': 'text/javascript', 'Cache-Control': 'private, max-age=60' } }))
+  const res = await dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(res.status, 503)
+  assert.strictEqual(await res.text(), 'network-failed')
+  assert.equal(await runtime.match(comboUrl), undefined, 'private whole-batch entry is deleted after read rejection')
+})
+
+test('sw: SWR network-failure fallback rejects and removes an ineligible cached response', async () => {
+  const sw = loadSw(async () => { throw new Error('offline') })
+  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+  const cssUrl = ORIGIN + '/pwa/app.css'
+  await shell.put(cssUrl, new Response('<html>login</html>', { headers: { 'Content-Type': 'text/html; charset=utf-8' } }))
+  await assert.rejects(dispatchFetch(sw, { method: 'GET', url: cssUrl, mode: 'cors' }), /offline/)
+  assert.equal(await shell.match(cssUrl), undefined, 'ineligible SWR fallback entry is deleted')
+  await shell.put(cssUrl, new Response('body{}', { headers: { 'Content-Type': 'text/css; charset=utf-8' } }))
+  const cached = await dispatchFetch(sw, { method: 'GET', url: cssUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(await cached.text(), 'body{}', 'eligible CSS still falls back offline')
+})
+
+test('sw: generic GET cache read rejects ineligible old entries and treats them as miss', async () => {
+  const sw = loadSw(async () => { throw new Error('offline') })
+  const runtime = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  await runtime.put(ORIGIN + '/api/html-report', new Response('<html>bad</html>', { headers: { 'Content-Type': 'text/html; charset=utf-8' } }))
+  await runtime.put(ORIGIN + '/api/private-report', new Response('{"secret":1}', { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'private' } }))
+  await assert.rejects(dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/api/html-report', mode: 'cors' }), /offline/)
+  await assert.rejects(dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/api/private-report', mode: 'cors' }), /offline/)
+  assert.equal(await runtime.match(ORIGIN + '/api/html-report'), undefined, 'HTML generic GET cache entry is deleted')
+  assert.equal(await runtime.match(ORIGIN + '/api/private-report'), undefined, 'private generic GET cache entry is deleted')
+})
+
+test('sw: ordinary GET HTML at .html/.htm URLs never enters RUNTIME_CACHE or replays offline', async () => {
+  let online = true
+  const sw = loadSw(async (req) => {
+    if (!online) throw new Error('offline')
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/api/report.html') return new Response('<html>login</html>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u === ORIGIN + '/index.htm') return new Response('<html>login</html>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
+  })
+  const reportUrl = ORIGIN + '/api/report.html'
+  const indexUrl = ORIGIN + '/index.htm'
+  const report = await dispatchFetch(sw, { method: 'GET', url: reportUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(await report.text(), '<html>login</html>', 'the network report still reaches the caller')
+  const index = await dispatchFetch(sw, { method: 'GET', url: indexUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(await index.text(), '<html>login</html>', 'the network htm page still reaches the caller')
+  const runtime = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  assert.equal(await runtime.match(reportUrl), undefined, '/api/report.html HTML is never cached')
+  assert.equal(await runtime.match(indexUrl), undefined, '/index.htm HTML is never cached')
+  online = false
+  await assert.rejects(dispatchFetch(sw, { method: 'GET', url: reportUrl, mode: 'cors' }), /offline/, '/api/report.html HTML is not replayed offline')
+  await assert.rejects(dispatchFetch(sw, { method: 'GET', url: indexUrl, mode: 'cors' }), /offline/, '/index.htm HTML is not replayed offline')
+})
+
+test('sw: non-HTML MIME at .html/.htm URLs never enters RUNTIME_CACHE and stale entries are deleted', async () => {
+  let online = true
+  const sw = loadSw(async (req) => {
+    if (!online) throw new Error('offline')
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/api/report.html') return new Response('plain report', { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8' } })
+    if (u === ORIGIN + '/index.htm') return new Response('{"secret":1}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
+  })
+  const reportUrl = ORIGIN + '/api/report.html'
+  const indexUrl = ORIGIN + '/index.htm'
+  const report = await dispatchFetch(sw, { method: 'GET', url: reportUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(await report.text(), 'plain report', 'the network text/plain response reaches the caller')
+  const index = await dispatchFetch(sw, { method: 'GET', url: indexUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(await index.text(), '{"secret":1}', 'the network JSON response reaches the caller')
+  const runtime = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  assert.equal(await runtime.match(reportUrl), undefined, 'text/plain at .html is never cached')
+  assert.equal(await runtime.match(indexUrl), undefined, 'application/json at .htm is never cached')
+  await runtime.put(reportUrl, new Response('plain report', { headers: { 'Content-Type': 'text/plain; charset=utf-8' } }))
+  await runtime.put(indexUrl, new Response('{"secret":1}', { headers: { 'Content-Type': 'application/json' } }))
+  online = false
+  await assert.rejects(dispatchFetch(sw, { method: 'GET', url: reportUrl, mode: 'cors' }), /offline/, '.html text/plain entry is not replayed offline')
+  await assert.rejects(dispatchFetch(sw, { method: 'GET', url: indexUrl, mode: 'cors' }), /offline/, '.htm JSON entry is not replayed offline')
+  assert.equal(await runtime.match(reportUrl), undefined, 'stale .html entry is deleted on read rejection')
+  assert.equal(await runtime.match(indexUrl), undefined, 'stale .htm entry is deleted on read rejection')
+})
+
+test('sw: .css under /plugins/ requires text/css on cache writes and reads', async () => {
+  const cssUrl = ORIGIN + '/plugins/theme.css?rev=abcd1234'
+  let offline = false
+  let mode = 'js'
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (offline) throw new Error('offline')
+    if (u === cssUrl) {
+      return new Response('console.log("not css")', {
+        status: 200,
+        headers: { 'Content-Type': mode === 'css' ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8' }
+      })
+    }
+    return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: cssUrl, mode: 'cors' }).waitUntilDone()
+  const runtime = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  assert.equal(await runtime.match(cssUrl), undefined, 'JS MIME at a .css URL is not cached')
+  await runtime.put(cssUrl, new Response('/*legacy-js*/', { headers: { 'Content-Type': 'text/javascript' } }))
+  offline = true
+  await assert.rejects(dispatchFetch(sw, { method: 'GET', url: cssUrl, mode: 'cors' }), /offline/)
+  assert.equal(await runtime.match(cssUrl), undefined, 'ineligible .css cache entry is deleted')
+  offline = false
+  mode = 'css'
+  await dispatchFetch(sw, { method: 'GET', url: cssUrl, mode: 'cors' }).waitUntilDone()
+  offline = true
+  const cached = await dispatchFetch(sw, { method: 'GET', url: cssUrl, mode: 'cors' })
+  assert.strictEqual(await cached.text(), 'console.log("not css")', 'text/css is accepted and served offline')
+})
+
+test('sw: a media attribute containing > before an unquoted preload href is stripped into the verified tail', async () => {
+  const manifest = {
+    rev: 'g-media-preload',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const preload = '<link rel="preload" as="script" media="(width > 600px)" href=/assets/lazy-Abc12345.js>'
+  const html = manifestHtml(manifest, preload).replace(
+    '<script type="module" src="./assets/index-HashOne1.js">',
+    '<script type="module" data-note="a > b" src="./assets/index-HashOne1.js">'
+  )
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      if (rootCalls === 1) {
+        return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"media-preload"' } })
+      }
+      if (req && req.headers && typeof req.headers.get === 'function' && req.headers.get('if-none-match') === 'W/"media-preload"') {
+        return new Response(null, { status: 304, headers: { ETag: 'W/"media-preload"' } })
+      }
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"media-preload"' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const reader = (await opening).body.getReader()
+  const splash = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(splash.includes('id="dsh-zen-boot"'))
+  assert.ok(!splash.includes('lazy-Abc12345'), 'preload with quoted > in media does not leak into the splash')
+  assert.doesNotMatch(splash, /<link\b[^>]*\brel=["']?preload/i, 'no script preload link remains in the splash')
+  const tail = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(tail.includes('media="(width > 600px)"'), 'the preload tag keeps its media attribute in the tail')
+  assert.ok(tail.includes('/assets/lazy-Abc12345.js'), 'the preload tag moves into the verified script tail')
+  assert.ok(tail.includes('index-HashOne1.js'), 'entry script remains in the tail')
+  await opening.waitUntilDone()
+})
+
+test('sw: style text containing < does not hide the following preload from launch splitting', async () => {
+  const manifest = {
+    rev: 'g-style-preload',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const style = '<style>.a::before{content:"<Go back"}</style>'
+  const preload = '<link rel=preload as=script media="(width > 600px)" href=/assets/lazy-1234abcd.js>'
+  const html = manifestHtml(manifest, style + preload)
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      if (rootCalls === 1) return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"style-preload"' } })
+      if (req && req.headers && typeof req.headers.get === 'function' && req.headers.get('if-none-match') === 'W/"style-preload"') {
+        return new Response(null, { status: 304, headers: { ETag: 'W/"style-preload"' } })
+      }
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"style-preload"' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const reader = (await opening).body.getReader()
+  const splash = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(splash.includes('content:"<Go back"'), 'first-frame style text stays in the splash')
+  assert.ok(!splash.includes('lazy-1234abcd'), 'preload after style text does not leak into the splash')
+  assert.doesNotMatch(splash, /<link\b[^>]*\brel=["']?preload/i, 'no script preload link remains in the splash')
+  const tail = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(tail.includes('media="(width > 600px)"'), 'the hidden preload moves into the verified tail')
+  assert.ok(tail.includes('/assets/lazy-1234abcd.js'), 'the verified tail carries the preload href')
+  assert.ok(tail.includes('index-HashOne1.js'), 'entry script remains in the tail')
+  await opening.waitUntilDone()
+})
+
+test('sw: SVG title markup never hides the following preload from the first-frame splash', async () => {
+  const manifest = {
+    rev: 'g-svg-title',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const preloadHref = '/assets/lazy-Abc12345.js'
+  const html = [
+    '<!doctype html><html><head><base href="/">',
+    '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(manifest) + '</script>',
+    '<script type="module" src="./assets/index-HashOne1.js"></script>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><title/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><title>Icon</svg>',
+    '<link rel="preload" as="script" href="' + preloadHref + '">',
+    '</head><body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>'
+  ].join('')
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      if (rootCalls === 1) return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"svg-title"' } })
+      if (req && req.headers && typeof req.headers.get === 'function' && req.headers.get('if-none-match') === 'W/"svg-title"') {
+        return new Response(null, { status: 304, headers: { ETag: 'W/"svg-title"' } })
+      }
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"svg-title"' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const reader = (await opening).body.getReader()
+  const splash = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(splash.includes('id="dsh-zen-boot"'))
+  assert.ok(splash.includes('<svg xmlns="http://www.w3.org/2000/svg"><title/></svg>'), 'SVG title markup stays in the splash')
+  assert.ok(!splash.includes(preloadHref), 'preload after SVG title markup does not leak into the splash')
+  assert.doesNotMatch(splash, /<link\b[^>]*\brel=["']?preload/i, 'no script preload link remains in the splash')
+  const tail = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(tail.includes('href="' + preloadHref + '"'), 'the preload moves into the verified tail')
+  assert.ok(tail.includes('index-HashOne1.js'), 'entry script remains in the tail')
+  assert.doesNotMatch(tail, /__dsh_pwa_retry=1/, 'the launch streams instead of retrying')
+  await opening.waitUntilDone()
+})
+
+test('sw: unquoted attribute value ending in slash never turns <style> into a self-closing tag', async () => {
+  const manifest = {
+    rev: 'g-style-data-base',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const style = '<style data-base=/>.a::before{content:"<Go back"}</style>'
+  const preload = '<link rel=preload as=script media="(width > 600px)" href=/assets/lazy-1234abcd.js>'
+  const html = manifestHtml(manifest, style + preload)
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      if (rootCalls === 1) return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"style-data-base"' } })
+      if (req && req.headers && typeof req.headers.get === 'function' && req.headers.get('if-none-match') === 'W/"style-data-base"') {
+        return new Response(null, { status: 304, headers: { ETag: 'W/"style-data-base"' } })
+      }
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"style-data-base"' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const reader = (await opening).body.getReader()
+  const splash = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(splash.includes('data-base=/>'), 'the <style> tag with an unquoted trailing slash stays in the first frame')
+  assert.ok(splash.includes('content:"<Go back"'), 'first-frame style text stays in the splash')
+  assert.ok(!splash.includes('lazy-1234abcd'), 'preload after <style data-base=/> does not leak into the splash')
+  assert.doesNotMatch(splash, /<link\b[^>]*\brel=["']?preload/i, 'no script preload link remains in the splash')
+  const tail = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(tail.includes('media="(width > 600px)"'), 'the hidden preload moves into the verified tail')
+  assert.ok(tail.includes('/assets/lazy-1234abcd.js'), 'the verified tail carries the preload href')
+  assert.ok(tail.includes('index-HashOne1.js'), 'entry script remains in the tail')
+  await opening.waitUntilDone()
+})
+
+test('sw: unquoted slash attribute keeps <svg data-x=/> open so <title> does not swallow the preload', async () => {
+  const manifest = {
+    rev: 'g-svg-data-x',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const preloadHref = '/assets/lazy-Abc12345.js'
+  const html = manifestHtml(manifest,
+    '<svg data-x=/><title>Icon<link rel=preload as=script media="(width > 600px)" href=' + preloadHref + '></title></svg>')
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      if (rootCalls === 1) return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"svg-data-x"' } })
+      if (req && req.headers && typeof req.headers.get === 'function' && req.headers.get('if-none-match') === 'W/"svg-data-x"') {
+        return new Response(null, { status: 304, headers: { ETag: 'W/"svg-data-x"' } })
+      }
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"svg-data-x"' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const reader = (await opening).body.getReader()
+  const splash = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(splash.includes('<svg data-x=/><title>Icon'), 'the open SVG root stays in the splash')
+  assert.ok(!splash.includes(preloadHref), 'preload inside SVG <title> does not leak into the splash')
+  const tail = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(tail.includes(preloadHref), 'the preload moves into the verified tail')
+  assert.ok(tail.includes('index-HashOne1.js'), 'entry script remains in the tail')
+  await opening.waitUntilDone()
+})
+
+test('sw: <svg/> self-closes so a following HTML <title> stays raw text and keeps link text in the splash', async () => {
+  const manifest = {
+    rev: 'g-svg-self-close',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const titleHref = '/assets/title-Abc12345.js'
+  const preloadHref = '/assets/lazy-1234abcd.js'
+  const titleText = '<svg/><title>Icon<link rel=preload as=script media="(width > 600px)" href=' + titleHref + '></title>'
+  const realPreload = '<link rel=preload as=script media="(width > 600px)" href=' + preloadHref + '>'
+  const html = manifestHtml(manifest, titleText + realPreload)
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      if (rootCalls === 1) return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"svg-self-close"' } })
+      if (req && req.headers && typeof req.headers.get === 'function' && req.headers.get('if-none-match') === 'W/"svg-self-close"') {
+        return new Response(null, { status: 304, headers: { ETag: 'W/"svg-self-close"' } })
+      }
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"svg-self-close"' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const reader = (await opening).body.getReader()
+  const splash = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(splash.includes(titleText), 'HTML <title> raw text stays intact in the splash')
+  assert.ok(splash.includes(titleHref), 'link text inside HTML <title> is not treated as a preload')
+  assert.ok(!splash.includes(preloadHref), 'the real preload does not leak into the splash')
+  const tail = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(tail.includes(preloadHref), 'the real preload moves into the verified tail')
+  assert.ok(!tail.includes(titleHref), 'link text inside HTML <title> never enters the verified tail')
+  assert.ok(tail.includes('index-HashOne1.js'), 'entry script remains in the tail')
+  await opening.waitUntilDone()
+})
+
+test('sw: empty unquoted attribute before a quoted > media link terminates and moves the preload to the verified tail', { timeout: 10000 }, async () => {
+  const manifest = {
+    rev: 'g-media-empty-value',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const preloadHref = '/assets/lazy-Abc12345.js'
+  const html = manifestHtml(manifest,
+    '<link data-x= media="(width > 600px)">' +
+    '<link rel=preload as=script media="(width > 600px)" href=' + preloadHref + '>')
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      if (rootCalls === 1) return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"media-empty"' } })
+      if (req && req.headers && typeof req.headers.get === 'function' && req.headers.get('if-none-match') === 'W/"media-empty"') {
+        return new Response(null, { status: 304, headers: { ETag: 'W/"media-empty"' } })
+      }
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"media-empty"' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const reader = (await opening).body.getReader()
+  const splash = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(splash.includes('<link data-x= media="(width > 600px)">'), 'the empty-attribute tag stays in the first frame')
+  assert.ok(!splash.includes(preloadHref), 'the following preload does not leak into the splash')
+  assert.doesNotMatch(splash, /<link\b[^>]*\brel=["']?preload/i, 'no script preload link remains in the splash')
+  const tail = new TextDecoder().decode((await reader.read()).value)
+  assert.ok(tail.includes(preloadHref), 'the preload moves into the verified tail')
+  assert.ok(tail.includes('media="(width > 600px)"'), 'the preload keeps its media attribute in the tail')
+  assert.ok(tail.includes('index-HashOne1.js'), 'entry script remains in the tail')
+  await opening.waitUntilDone()
+})
+
+test('sw: NBSP in an unquoted SVG attribute keeps SVG <title> modulepreload out of the splash and follows URL changes', { timeout: 10000 }, async () => {
+  const manifest = {
+    rev: 'g-svg-nbsp',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let preloadHref = '/assets/a.js'
+  let etag = 'W/"svg-nbsp-v1"'
+  const htmlFor = (href) => manifestHtml(manifest,
+    '<svg data-x=foo\u00a0/><title><link rel="modulepreload" href="' + href + '"></title></svg>')
+  const seenIfNoneMatch = []
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      const inm = req && req.headers && typeof req.headers.get === 'function' ? req.headers.get('if-none-match') : null
+      if (inm) seenIfNoneMatch.push(inm)
+      if (inm === etag) return new Response(null, { status: 304, headers: { ETag: etag } })
+      return new Response(htmlFor(preloadHref), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: etag } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const firstOpening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const reader1 = (await firstOpening).body.getReader()
+  const splash = new TextDecoder().decode((await reader1.read()).value)
+  const tail = new TextDecoder().decode((await reader1.read()).value)
+  await firstOpening.waitUntilDone()
+  assert.ok(splash.includes('<svg data-x=foo\u00a0/><title>'), 'the open SVG root stays in the splash')
+  assert.ok(!splash.includes('/assets/a.js'), 'modulepreload inside SVG <title> does not leak into the splash')
+  assert.ok(tail.includes('/assets/a.js'), 'modulepreload inside SVG <title> moves into the verified tail')
+  assert.doesNotMatch(tail, /__dsh_pwa_retry=1/, 'the launch streams instead of retrying')
+
+  preloadHref = '/assets/b.js'
+  etag = 'W/"svg-nbsp-v2"'
+  const secondOpening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const reader2 = (await secondOpening).body.getReader()
+  const changedSplash = new TextDecoder().decode((await reader2.read()).value)
+  const changedTail = new TextDecoder().decode((await reader2.read()).value)
+  await secondOpening.waitUntilDone()
+  assert.strictEqual(seenIfNoneMatch[seenIfNoneMatch.length - 1], 'W/"svg-nbsp-v1"', 'the version check sends the cached shell ETag')
+  assert.ok(!changedSplash.includes('/assets/a.js'), 'the stale preload never returns to the splash')
+  assert.ok(changedTail.includes('/assets/b.js'), 'the changed modulepreload URL is delivered after revalidation')
+  assert.ok(!changedTail.includes('/assets/a.js'), 'the stale modulepreload URL is replaced in the tail')
+})
+
+test('sw: HTML5 self-closing attribute boundaries decide whether SVG <title> preloads enter the verified tail', { timeout: 10000 }, async () => {
+  const cases = [
+    { tag: '<svg / id="a"/>', selfClosing: true },
+    { tag: '<svg data-x="1" / >', selfClosing: false },
+    { tag: '<svg data-x=foo/>', selfClosing: false },
+    { tag: '<svg data-x=foo />', selfClosing: true }
+  ]
+  for (let idx = 0; idx < cases.length; idx++) {
+    const c = cases[idx]
+    const manifest = {
+      rev: 'g-selfclose-' + idx,
+      entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+      batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+    }
+    const innerHref = '/assets/inner-Abc12345.js'
+    const realHref = '/assets/lazy-1234abcd.js'
+    const title = '<title>Icon<link rel=preload as=script media="(width > 600px)" href=' + innerHref + '>' +
+      (c.selfClosing ? '</title>' : '</title></svg>')
+    const html = manifestHtml(manifest,
+      c.tag + title +
+      '<link rel=preload as=script media="(width > 600px)" href=' + realHref + '>')
+    const etag = 'W/"selfclose-' + idx + '"'
+    let rootCalls = 0
+    const sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') {
+        rootCalls += 1
+        if (rootCalls === 1) return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: etag } })
+        if (req && req.headers && typeof req.headers.get === 'function' && req.headers.get('if-none-match') === etag) {
+          return new Response(null, { status: 304, headers: { ETag: etag } })
+        }
+        return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: etag } })
+      }
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    })
+    await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+    const opening = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+    const reader = (await opening).body.getReader()
+    const splash = new TextDecoder().decode((await reader.read()).value)
+    const tail = new TextDecoder().decode((await reader.read()).value)
+    await opening.waitUntilDone()
+    if (c.selfClosing) {
+      assert.ok(splash.includes(innerHref), c.tag + ' leaves HTML <title> link text in the splash')
+      assert.ok(!tail.includes(innerHref), c.tag + ' never moves HTML <title> text into the tail')
+      assert.ok(!splash.includes(realHref), c.tag + ' keeps the following preload out of the splash')
+      assert.ok(tail.includes(realHref), c.tag + ' moves the following preload into the tail')
+    } else {
+      assert.ok(splash.includes(c.tag), c.tag + ' stays in the splash')
+      assert.ok(!splash.includes(innerHref), c.tag + ' strips the SVG <title> preload from the splash')
+      assert.ok(tail.includes(innerHref), c.tag + ' moves the SVG <title> preload into the tail')
+    }
+  }
+})
+
+test('sw: a commented-out script in the shell never forces cached launches back to retry', async () => {
+  const manifest = {
+    rev: 'g-comment-script',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const comment = '<!-- <script>alert(1)</script> -->'
+  const html = manifestHtml(manifest, comment)
+  let online = true
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      if (!online) throw new Error('offline')
+      if (rootCalls > 1 && req && req.headers && typeof req.headers.get === 'function' && req.headers.get('if-none-match') === 'W/"comment-script"') {
+        return new Response(null, { status: 304, headers: { ETag: 'W/"comment-script"' } })
+      }
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"comment-script"' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const verified = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const verifiedText = await verified.text()
+  assert.ok(verifiedText.includes('id="dsh-zen-boot"'))
+  assert.ok(verifiedText.includes(comment), 'the commented-out script stays in the splash markup')
+  assert.ok(verifiedText.includes('index-HashOne1.js'), 'the 304 launch delivers the verified entry script')
+  assert.doesNotMatch(verifiedText, /__dsh_pwa_retry=1/, 'a commented-out script does not force the launch back to retry')
+  online = false
+  const offline = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const offlineText = await offline.text()
+  assert.ok(offlineText.includes('id="dsh-zen-boot"'))
+  assert.ok(offlineText.includes(comment), 'offline launch keeps the commented-out script markup')
+  assert.ok(offlineText.includes('index-HashOne1.js'), 'offline launch keeps the cached script tail')
+  assert.doesNotMatch(offlineText, /__dsh_pwa_retry=1/, 'offline launch does not fall back to retry')
+})
+
+test('sw: a media attribute containing > before an unquoted stylesheet href participates in shell style identity', async () => {
+  const pageFor = (cssHref, entry) => [
+    '<!doctype html><html><head><base href="/">',
+    '<link rel=stylesheet media="(width > 600px)" href=' + cssHref + '>',
+    '<script type="module" src="./assets/' + entry + '"></script>',
+    '</head><body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>'
+  ].join('')
+  let page = pageFor('/assets/style-Abc12345.css?rev=aaaa1111', 'index-HashOne1.js')
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') return new Response(page, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"media-style"' } })
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  page = pageFor('/assets/style-Zzz98765.css?rev=bbbb2222', 'index-HashTwo2.js')
+  const launch = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const text = await launch.text()
+  assert.match(text, /__dsh_pwa_retry=1/, 'a hidden stylesheet href change forces a reload')
+  assert.doesNotMatch(text, /index-HashTwo2\.js/, 'fresh scripts are never streamed over the old cached stylesheet')
+})
+
+test('sw: duplicate </body> smuggling an event-handler tag is rejected by splitLaunchHtml', async () => {
+  const manifest = {
+    rev: 'g-dup-body',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const evil = manifestHtml(manifest).replace('</body></html>', '</body><img src=x onerror="EVIL_BODY_HANDLER()"></body></html>')
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      if (rootCalls === 1) {
+        return new Response(evil, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"dup-body"' } })
+      }
+      return new Response(null, { status: 304, headers: { ETag: 'W/"dup-body"' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const launch = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const text = await launch.text()
+  assert.match(text, /__dsh_pwa_retry=1/, 'ambiguous duplicate </body> shell falls back to a retry redirect')
+  assert.doesNotMatch(text, /EVIL_BODY_HANDLER|onerror/, 'smuggled event-handler markup is never streamed back')
+  assert.strictEqual((text.match(/<\/body>/gi) || []).length, 0, 'cached launch tail carries no ambiguous body close')
+})
+
+test('sw: HTML5 abruptly closed comment after </body> is rejected by splitLaunchHtml', async () => {
+  const manifest = {
+    rev: 'g-abrupt-comment',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const evil = manifestHtml(manifest).replace('</body></html>', '</body><!--><span>tail text</span><!-- --></html>')
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      if (rootCalls === 1) return new Response(evil, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"abrupt-comment"' } })
+      return new Response(null, { status: 304, headers: { ETag: 'W/"abrupt-comment"' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const launch = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const text = await launch.text()
+  assert.match(text, /__dsh_pwa_retry=1/, 'abrupt-comment suffix falls back to a retry redirect')
+  assert.doesNotMatch(text, /tail text/, 'markup after the abruptly closed comment is never streamed back')
+})
+
+test('sw: prewarm delta 409 followed by a 503 delta after recheck never falls back to the whole combo', async () => {
+  const ids = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
+  const entries = ids.map((id, i) => ({
+    id: 'pkg-' + id,
+    rev: (i + 1).toString(16).padStart(8, '0'),
+    url: 'plugins/??pkg-' + id + '/client.js&rev=' + (i + 1).toString(16).padStart(8, '0')
+  }))
+  const entryPath = entries.map((e) => e.id + '/client.js').join(',')
+  const comboPathA = '/plugins/??' + entryPath + '&rev=aaaa0001'
+  const comboPathB = '/plugins/??' + entryPath + '&rev=bbbb0002'
+  const groupIds = entries.map((e) => e.id)
+  const manifestA = {
+    rev: 'g-delta-409a',
+    entries,
+    batches: [{ phase: 'application', url: comboPathA, rev: 'aaaa0001', entries: groupIds }]
+  }
+  const manifestB = {
+    rev: 'g-delta-409b',
+    entries,
+    batches: [{ phase: 'application', url: comboPathB, rev: 'bbbb0002', entries: groupIds }]
+  }
+  const htmlA = manifestHtml(manifestA, '<link rel="preload" as="script" href="' + comboPathA + '">')
+  const htmlB = manifestHtml(manifestB, '<link rel="preload" as="script" href="' + comboPathB + '">')
+  let rootCalls = 0
+  let deltaCalls = 0
+  let wholeCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      const html = rootCalls === 1 ? htmlA : htmlB
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"delta-' + rootCalls + '"' } })
+    }
+    if (u === ORIGIN + '/lan-gate/plugin-delta') {
+      deltaCalls += 1
+      if (deltaCalls === 1) {
+        return new Response(JSON.stringify({ ok: false, reason: 'manifest-mismatch' }), { status: 409, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response('unavailable', { status: 503, headers: { 'Content-Type': 'text/plain' } })
+    }
+    if (u === ORIGIN + comboPathA || u === ORIGIN + comboPathB) {
+      wholeCalls += 1
+      return partsResponse(entries, entries.map((e) => '/*' + e.id + '*/'))
+    }
+    if (u.includes('/plugins/')) throw new Error('unexpected plugin fetch: ' + u)
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  for (const entry of entries.slice(0, 5)) {
+    await pluginCache.put(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev, new Response('/*' + entry.id + '*/', { headers: { 'Content-Type': 'text/javascript' } }))
+  }
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  assert.ok(rootCalls >= 2, 'delta 409 triggers a shell revalidation')
+  assert.ok(deltaCalls >= 2, 'recheck prewarms the new manifest batch through the delta endpoint')
+  assert.strictEqual(wholeCalls, 0, 'a 503 delta never falls back to requesting the whole combo batch')
+  for (const entry of entries.slice(5)) {
+    assert.equal(
+      await pluginCache.match(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev),
+      undefined,
+      entry.id + ' is not cached from a whole-batch fallback'
+    )
+  }
+})
+
+test('sw: a hung old NAV_CACHE read cannot restore the boot manifest after a new invalid shell invalidates it', async () => {
+  const oldManifest = {
+    rev: 'g-hung-old',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const oldHtml = manifestHtml(oldManifest)
+  const invalidHtml = '<!doctype html><html><head><base href="/"><script>globalThis["__DSH_BOOT__"] = {"broken":</script></head><body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>'
+  const oldCombo = ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111'
+  let rootMode = 'invalid'
+  let releaseRead
+  const readGate = new Promise((resolve) => { releaseRead = resolve })
+  let heldResolve
+  const readHeld = new Promise((resolve) => { heldResolve = resolve })
+  let armHold = true
+  let comboNetworkCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      if (rootMode === 'invalid') {
+        return new Response(invalidHtml, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"hung-invalid"' } })
+      }
+      return new Response(oldHtml, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"hung-old"' } })
+    }
+    if (u === oldCombo) {
+      comboNetworkCalls += 1
+      return new Response('/*fresh-network*/', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    }
+    if (u.endsWith('/pwa/app.css')) return new Response('body{}', { status: 200, headers: { 'Content-Type': 'text/css; charset=utf-8' } })
+    if (u.includes('/pwa/') || u.includes('/assets/')) return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
+  }, {
+    matchHook: async (name, key, store) => {
+      if (armHold && name === 'dsh-mobile-pwa-nav-v5' && key === '/__dsh_app_shell__') {
+        armHold = false
+        const snapshot = store.get(key)
+        const old = snapshot instanceof Response ? snapshot.clone() : snapshot
+        heldResolve()
+        await readGate
+        return old
+      }
+      return undefined
+    }
+  })
+  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v5')
+  await nav.put('/__dsh_app_shell__', new Response(oldHtml, { headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"hung-old"' } }))
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  await pluginCache.put(oldCombo, new Response('/*old-cached*/', { headers: { 'Content-Type': 'text/javascript' } }))
+
+  const pendingCombo = dispatchFetch(sw, { method: 'GET', url: oldCombo, mode: 'cors' })
+  await readHeld
+  rootMode = 'invalid'
+  let warmDone
+  sw.listeners.message({ data: { type: 'dsh-warm-shell' }, waitUntil: (p) => { warmDone = p } })
+  await warmDone
+  releaseRead()
+  const res = await pendingCombo.waitUntilDone()
+  assert.strictEqual(res.status, 200)
+  assert.strictEqual(await res.text(), '/*fresh-network*/', 'stale boot manifest read is discarded and the combo refetched')
+  assert.strictEqual(comboNetworkCalls, 1, 'the old cached manifest never resolves the combo after invalidation')
+})
+
+test('sw: concurrent plugin batches share one valid boot read without dropping either offline', async () => {
+  const entries = [
+    { id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' },
+    { id: 'pkg-b', rev: 'bbbb2222', url: 'plugins/??pkg-b/client.js&rev=bbbb2222' }
+  ]
+  const manifest = {
+    rev: 'g-concurrent-boot',
+    entries,
+    batches: entries.map((entry) => ({ phase: 'application', url: entry.url, rev: entry.rev, entries: [entry.id] }))
+  }
+  const parts = { 'pkg-a': '/*A*/', 'pkg-b': '/*B*/' }
+  const comboA = ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111'
+  const comboB = ORIGIN + '/plugins/??pkg-b/client.js&rev=bbbb2222'
+  let navReads = 0
+  let releaseNav
+  const navGate = new Promise((resolve) => { releaseNav = resolve })
+  const sw = loadSw(async () => { throw new Error('offline') }, {
+    matchHook: async (name, key) => {
+      if (name === 'dsh-mobile-pwa-nav-v5' && key === '/__dsh_app_shell__') {
+        navReads += 1
+        if (navReads === 2) releaseNav()
+        await navGate
+      }
+      return undefined
+    }
+  })
+  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v5')
+  await nav.put('/__dsh_app_shell__', new Response(manifestHtml(manifest), {
+    headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"concurrent-boot"' }
+  }))
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  await pluginCache.put(comboA, new Response(parts['pkg-a'], { headers: { 'Content-Type': 'text/javascript' } }))
+  await pluginCache.put(comboB, new Response(parts['pkg-b'], { headers: { 'Content-Type': 'text/javascript' } }))
+
+  const first = dispatchFetch(sw, { method: 'GET', url: comboA, mode: 'cors' })
+  const second = dispatchFetch(sw, { method: 'GET', url: comboB, mode: 'cors' })
+  const [resA, resB] = await Promise.all([first.waitUntilDone(), second.waitUntilDone()])
+  assert.strictEqual(resA.status, 200)
+  assert.strictEqual(resB.status, 200)
+  assert.strictEqual(await resA.text(), parts['pkg-a'])
+  assert.strictEqual(await resB.text(), parts['pkg-b'])
+  assert.strictEqual(navReads, 2, 'both concurrent plugin batches read the cached shell')
+  assert.deepStrictEqual(sw.fetchCalls, [], 'both batches resolve from PLUGIN_CACHE with zero network requests')
+})
+
+test('sw: an HTML response at an icon URL is neither precached nor served from SHELL_CACHE', async () => {
+  let online = true
+  let iconMime = 'text/html; charset=utf-8'
+  let iconBody = '<html>login</html>'
+  const sw = loadSw(async (req) => {
+    if (!online) throw new Error('offline')
+    const u = typeof req === 'string' ? req : req.url
+    if (u.endsWith('/pwa/icons/icon-192.png')) return new Response(iconBody, { status: 200, headers: { 'Content-Type': iconMime } })
+    if (u.endsWith('/pwa/icons/icon-maskable-512.png')) return new Response('<html>login</html>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u.endsWith('/pwa/icons/icon.svg')) return new Response('<svg/>', { status: 200, headers: { 'Content-Type': 'image/svg+xml' } })
+    if (u.endsWith('.png')) return new Response('png', { status: 200, headers: { 'Content-Type': 'image/png' } })
+    if (u.endsWith('/pwa/manifest.json')) return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/manifest+json' } })
+    if (u.endsWith('/pwa/offline.html')) return new Response(OFFLINE_PAGE, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  let installed
+  sw.listeners.install({ waitUntil: (p) => { installed = p } })
+  await installed
+  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+  assert.equal(await shell.match('/pwa/icons/icon-192.png'), undefined, 'HTML at an icon URL is rejected by install precache')
+  assert.ok(await shell.match('/pwa/icons/icon.svg'), 'valid SVG icon is still precached')
+  const req = { method: 'GET', url: ORIGIN + '/pwa/icons/icon-192.png', mode: 'no-cors' }
+  const first = await dispatchFetch(sw, req)
+  assert.match(await first.text(), /login/, 'the network response still reaches the caller')
+  assert.equal(await shell.match(req.url), undefined, 'HTML at an icon URL is not stored by cacheFirst')
+  online = false
+  await assert.rejects(dispatchFetch(sw, req), /offline/, 'the rejected icon response is never served from cache')
+  online = true
+  iconMime = 'image/png'
+  iconBody = 'png-bytes'
+  const good = await dispatchFetch(sw, req)
+  assert.strictEqual(await good.text(), 'png-bytes')
+  const cachedIcon = await shell.match(req.url)
+  assert.ok(cachedIcon, 'a valid image/png icon is cached')
+  online = false
+  const offlineIcon = await dispatchFetch(sw, req)
+  assert.strictEqual(await offlineIcon.text(), 'png-bytes', 'a valid cached icon is still served offline')
+})
+
+test('sw: private entries in SHELL_CACHE are treated as misses, removed, and refetched', async () => {
+  let online = false
+  const sw = loadSw(async (req) => {
+    if (!online) throw new Error('offline')
+    const u = typeof req === 'string' ? req : req.url
+    if (u.endsWith('/pwa/app.css')) return new Response('body{color:red}', { status: 200, headers: { 'Content-Type': 'text/css; charset=utf-8' } })
+    if (u.endsWith('/pwa/manifest.json')) return new Response('{"name":"fresh"}', { status: 200, headers: { 'Content-Type': 'application/manifest+json' } })
+    return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
+  })
+  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+  const cssUrl = ORIGIN + '/pwa/app.css'
+  const manifestUrl = ORIGIN + '/pwa/manifest.json'
+  await shell.put(cssUrl, new Response('body{color:old}', { headers: { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'private, max-age=60' } }))
+  await shell.put(manifestUrl, new Response('{"name":"old"}', { headers: { 'Content-Type': 'application/manifest+json', 'Cache-Control': 'private' } }))
+  await assert.rejects(dispatchFetch(sw, { method: 'GET', url: cssUrl, mode: 'cors' }), /offline/)
+  assert.equal(await shell.match(cssUrl), undefined, 'private SWR entry is deleted when treated as a miss')
+  await assert.rejects(dispatchFetch(sw, { method: 'GET', url: manifestUrl, mode: 'cors' }), /offline/)
+  assert.equal(await shell.match(manifestUrl), undefined, 'private cacheFirst entry is deleted when treated as a miss')
+  online = true
+  const css = await dispatchFetch(sw, { method: 'GET', url: cssUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(await css.text(), 'body{color:red}', 'CSS is refetched after the stale private entry is dropped')
+  const manifest = await dispatchFetch(sw, { method: 'GET', url: manifestUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(await manifest.text(), '{"name":"fresh"}', 'manifest is refetched after the stale private entry is dropped')
+  const freshCss = await shell.match(cssUrl)
+  const freshManifest = await shell.match(manifestUrl)
+  assert.ok(freshCss && freshManifest, 'refetched shell assets are cached')
+  assert.strictEqual((freshCss.headers.get('cache-control') || ''), '', 'private Cache-Control does not survive the refetch')
 })

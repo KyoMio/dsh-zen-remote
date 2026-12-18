@@ -1942,3 +1942,118 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname are defined onl
     '共享判定函数只能在共享模块里定义：\n  ' + offenders.join('\n  '),
   )
 })
+
+// ---------------------------------------------------------------------------
+// ⑮ KMN-39/41 seams: hot VAPID subject IPC keeps the local/via walls, hosted
+//    ICE config never enters pwaBoot and is served only by /pwa/direct/ice,
+//    the direct bridge ignores client ICE, and the peer engine uses the
+//    public line-scoped telemetry API.
+// ---------------------------------------------------------------------------
+test('⑮ KMN-39/41 VAPID hot IPC, hosted ICE isolation, and public mux telemetry wiring', () => {
+  const gatewaySrc = read('lib', 'lan-gate-server.cjs')
+  for (const needle of [
+    'function vapidSubjectStatus()',
+    "if (pathname === '/lan-gate/vapid-subject')",
+    "p === '/lan-gate/vapid-subject'",
+    "req.headers['x-zen-remote-via'] !== undefined",
+    'hostedObj.hasIceServers = true',
+    'HOSTED_ICE_SERVERS = sanitizeHostedIceServers(body.iceServers)',
+    'HOSTED_ICE_SERVERS = []',
+    'window.__DSH_PWA__.vapidSubjectStatus=',
+    'function directIceHandler',
+    "'Cache-Control': 'no-store, private'",
+    "if (pathname === '/pwa/direct/ice')",
+    "if (key !== 'iceServers') sanitized[key] = body[key]",
+    'function validHostedIceHost',
+    'if (hasTurn && username !== undefined) entry.username = username',
+    'function sanitizeHostedStunServers',
+    'HOSTED_STUN_SERVERS = sanitizeHostedStunServers(body.stunServers)',
+    "const DEFAULT_VAPID_SUBJECT = 'mailto:support@zen-remote.com'",
+    'LAN_GATE_VAPID_SUBJECT_EXPLICIT',
+    'EXPLICIT_USER_VAPID',
+  ]) {
+    assert.ok(gatewaySrc.includes(needle), `lib/lan-gate-server.cjs missing ${needle}`)
+  }
+  assert.ok(!gatewaySrc.includes('hostedObj.iceServers = HOSTED_ICE_SERVERS'), 'pwaBoot must never embed TURN credentials')
+  const indexSrc = read('src', 'index.ts')
+  for (const needle of [
+    'getIceServers: () => activeHostedManager()?.assignment?.iceServers ?? []',
+    'getVapidSubjectStatus: () => classifyVapidSubject({',
+    'source: \'oauth-auto\'',
+    'configuredSource: resolved.sources.vapidSubject',
+    'vapidConfigBlocksOAuth',
+  ]) {
+    assert.ok(indexSrc.includes(needle), `src/index.ts missing ${needle}`)
+  }
+  assert.ok(!indexSrc.includes('body.iceServers'), 'index must not forward client iceServers into the direct signal')
+  const bridgeSrc = read('src', 'hosted-pwa', 'direct-bridge.ts')
+  assert.ok(bridgeSrc.includes('export function resolveHostedIceServers('), 'bridge must expose desktop-authoritative ICE resolution')
+  assert.ok(!bridgeSrc.includes('input.iceServers'), 'bridge must ignore client iceServers')
+  assert.ok(bridgeSrc.includes('sanitizeLegacyClientStunServers'), 'legacy client STUN fallback must be STUN-only validated')
+  assert.ok(bridgeSrc.includes('normalizeStunServerList(desktopStunRaw)'), 'desktop STUN fallback must reuse strict STUN parsing')
+  const clientSrc = read('pwa', 'direct-client.js')
+  for (const needle of [
+    "NativeFetch('/pwa/direct/ice'",
+    "fallbackToRoadB('pc-init-error', true)",
+    'function sanitizeIceServers',
+    'function parseIceUrl',
+  ]) {
+    assert.ok(clientSrc.includes(needle), `pwa/direct-client.js missing ${needle}`)
+  }
+  assert.ok(!clientSrc.includes('pwa.hosted.iceServers'), 'direct-client must not read TURN credentials from boot HTML')
+  assert.ok(!clientSrc.includes('signalBody.iceServers'), 'direct-client must not send iceServers in the signal body')
+  const engineSrc = read('src', 'peer', 'engine.ts')
+  assert.ok(engineSrc.includes('new RelayLineReporter('), 'engine must use the line-scoped telemetry reporter')
+  assert.ok(engineSrc.includes('relayLineKey(line.relayId, line.generation)'), 'send accounting key must bind the actual route generation')
+  assert.ok(engineSrc.includes('mux?.collectRelayArqTelemetry(lineKey)'), 'engine must call the public line-scoped telemetry method')
+  assert.ok(engineSrc.includes('mux?.forgetRelayArqTelemetry(lineKey)'), 'engine must clear stale generation windows')
+  assert.ok(!/mux as unknown as[^\n]*sessions/.test(engineSrc), 'engine must not peek at PeerMux private sessions')
+  const injectSrc = read('pwa', 'inject.js')
+  assert.ok(injectSrc.includes("vapidSubjectStatus === 'missing'"), 'inject.js must read the injected vapidSubjectStatus')
+  assert.ok(injectSrc.includes('pushReasonVapidMissing'), 'inject.js must carry the missing-subject hint copy')
+})
+
+test('⑯ KMN-39/35 built-in VAPID default wiring and PWA reminder/WebView/iOS copy invariants', () => {
+  const configSrc = read('src', 'config.ts')
+  assert.ok(configSrc.includes("export const DEFAULT_VAPID_SUBJECT = 'mailto:support@zen-remote.com'"))
+  assert.ok(configSrc.includes('configuredSource?: ConfigSource'))
+  const adminSrc = read('src', 'admin-routes.ts')
+  assert.ok(adminSrc.includes('configuredSource: config.sources.vapidSubject'))
+  const lanGateSrc = read('lan-gate.mjs')
+  assert.ok(lanGateSrc.includes('LAN_GATE_VAPID_SUBJECT_EXPLICIT'))
+  assert.ok(lanGateSrc.includes('getVapidSubjectExplicit'))
+  assert.ok(lanGateSrc.includes("resolved.sources.vapidSubject !== 'default'"))
+  assert.ok(lanGateSrc.includes("env.LAN_GATE_VAPID_SUBJECT_EXPLICIT = explicitVapidSubject ? '1' : '0'"))
+  const indexSrc = read('src', 'index.ts')
+  assert.ok(indexSrc.includes('getVapidSubjectExplicit'))
+  assert.ok(indexSrc.includes("vapidSubjectExplicit: getConfig().sources.vapidSubject !== 'default'"))
+  const localesSrc = read('src', 'client', 'locales.ts')
+  assert.ok(localesSrc.includes('已自动回退使用内置默认联系人'))
+  assert.ok(localesSrc.includes('built-in default contact'))
+  assert.equal(localesSrc.includes('Apple 可接受'), false, 'the missing-subject copy must describe the fallback, not claim Apple rejects it')
+
+  const gatewaySrc = read('lib', 'lan-gate-server.cjs')
+  assert.ok(gatewaySrc.includes("webviewEscCopyHint: '如果无法自动复制，请长按上方链接手动复制：'"))
+  assert.ok(gatewaySrc.includes("webviewEscCopyHint: 'If copying fails, long-press the link above to copy it manually:'"))
+  assert.equal(gatewaySrc.includes('长按下方链接手动复制'), false, 'WebView hint must point at the link above it')
+  assert.equal(gatewaySrc.includes('long-press the link below to copy it manually'), false)
+
+  const injectSrc = read('pwa', 'inject.js')
+  for (const needle of [
+    "cardTitle: '任务完成提醒'",
+    "cardTitle: 'Task Completion Reminder'",
+    'NOTIF_BELL_SVG',
+    "style.id = 'dsh-pwa-notif-style'",
+    '#dsh-pwa-notif-hint,#dsh-pwa-foreground-reminder{',
+    'html[data-ds-theme-source="light"] #dsh-pwa-notif-hint',
+    'html[data-ds-theme-source="dark"] #dsh-pwa-notif-hint',
+    '@media (prefers-color-scheme:dark){#dsh-pwa-notif-hint,#dsh-pwa-foreground-reminder{',
+    'dsh-pwa-notif-primary',
+    'dsh-pwa-notif-secondary',
+    'dsh-pwa-notif-badge',
+  ]) {
+    assert.ok(injectSrc.includes(needle), `pwa/inject.js missing ${needle}`)
+  }
+  assert.equal(injectSrc.includes('🔔'), false, 'pwa/inject.js must not use a bell emoji')
+  assert.equal(injectSrc.includes('background:rgba(22,26,34,.96)'), false, 'notification card must not hardcode a dark background')
+})

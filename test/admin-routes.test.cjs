@@ -1482,3 +1482,941 @@ test('detectRemoteEnvironmentsSupported checks version floor and host typert.loc
     )
   }
 })
+
+test('KMN-39: admin/status exposes vapidSubjectStatus and the effective vapidSubject', async () => {
+  const { server, port } = await startAdminServer({
+    ...makeOptions(gwPort),
+    getVapidSubjectStatus: () => ({ status: 'oauth-auto', vapidSubject: 'mailto:oauth@example.com' }),
+  })
+  try {
+    const local = JSON.parse((await request(port, { method: 'GET', path: admin.ADMIN_STATUS_ROUTE })).body)
+    assert.equal(local.vapidSubjectStatus, 'oauth-auto')
+    assert.equal(local.vapidSubject, 'mailto:oauth@example.com')
+    const via = JSON.parse((await request(port, {
+      method: 'GET',
+      path: admin.ADMIN_STATUS_ROUTE,
+      headers: { 'x-zen-remote-via': 'gateway' },
+    })).body)
+    assert.equal(via.vapidSubjectStatus, 'oauth-auto')
+    assert.equal(Object.hasOwn(via, 'vapidSubject'), false, 'remote status must not expose the effective contact email')
+  } finally {
+    await closeServer(server)
+  }
+
+  const configured = await startAdminServer({
+    ...makeOptions(gwPort),
+    getConfig: () => ({
+      values: { role: 'host', port: gwPort, lang: 'en', vapidSubject: 'mailto:owner@example.com' },
+      sources: { role: 'default', port: 'default', lang: 'row', vapidSubject: 'row' },
+    }),
+  })
+  try {
+    const body = JSON.parse((await request(configured.port, { method: 'GET', path: admin.ADMIN_STATUS_ROUTE })).body)
+    assert.equal(body.vapidSubjectStatus, 'configured')
+    assert.equal(body.vapidSubject, 'mailto:owner@example.com')
+  } finally {
+    await closeServer(configured.server)
+  }
+
+  const builtIn = await startAdminServer({
+    ...makeOptions(gwPort),
+    getConfig: () => ({
+      values: { role: 'host', port: gwPort, lang: 'en', vapidSubject: 'mailto:support@zen-remote.com' },
+      sources: { role: 'default', port: 'default', lang: 'row', vapidSubject: 'default' },
+    }),
+  })
+  try {
+    const body = JSON.parse((await request(builtIn.port, { method: 'GET', path: admin.ADMIN_STATUS_ROUTE })).body)
+    assert.equal(body.vapidSubjectStatus, 'configured')
+    assert.equal(body.vapidSubject, 'mailto:support@zen-remote.com')
+  } finally {
+    await closeServer(builtIn.server)
+  }
+
+  const missing = await startAdminServer({
+    ...makeOptions(gwPort),
+    getConfig: () => ({
+      values: { role: 'host', port: gwPort, lang: 'en', vapidSubject: 'mailto:admin@localhost' },
+      sources: { role: 'default', port: 'default', lang: 'row', vapidSubject: 'row' },
+    }),
+  })
+  try {
+    const body = JSON.parse((await request(missing.port, { method: 'GET', path: admin.ADMIN_STATUS_ROUTE })).body)
+    assert.equal(body.vapidSubjectStatus, 'missing')
+    assert.equal(body.vapidSubject, 'mailto:support@zen-remote.com')
+  } finally {
+    await closeServer(missing.server)
+  }
+})
+
+test('KMN-39 M23: admin/status uses the reachable gateway child state over the host optimistic fallback', async () => {
+  const childGateway = http.createServer((req, res) => {
+    if (String(req.url).split('?')[0] === '/lan-gate/status') {
+      sendJson(res, 200, {
+        state: 'running',
+        devices: [],
+        vapidSubject: 'mailto:admin@localhost',
+        vapidSubjectStatus: 'missing',
+      })
+      return
+    }
+    sendJson(res, 404, { ok: false })
+  })
+  await new Promise((resolve) => childGateway.listen(0, '127.0.0.1', resolve))
+  const childPort = childGateway.address().port
+  const { server, port } = await startAdminServer({
+    ...makeOptions(childPort),
+    getVapidSubjectStatus: () => ({ status: 'oauth-auto', vapidSubject: 'mailto:oauth@example.com' }),
+  })
+  try {
+    const body = JSON.parse((await request(port, { method: 'GET', path: admin.ADMIN_STATUS_ROUTE })).body)
+    assert.equal(body.gatewayReachable, true)
+    assert.equal(body.vapidSubjectStatus, 'missing', 'child missing must win over the optimistic host classification')
+    assert.equal(body.vapidSubject, 'mailto:admin@localhost')
+  } finally {
+    await closeServer(server)
+    childGateway.closeAllConnections?.()
+    await new Promise((resolve) => childGateway.close(() => resolve()))
+  }
+
+  const unreachable = await startAdminServer({
+    ...makeOptions(gwPort),
+    gatewayBase: 'http://127.0.0.1:1',
+    timeoutMs: 200,
+    getVapidSubjectStatus: () => ({ status: 'oauth-auto', vapidSubject: 'mailto:oauth@example.com' }),
+  })
+  try {
+    const body = JSON.parse((await request(unreachable.port, { method: 'GET', path: admin.ADMIN_STATUS_ROUTE })).body)
+    assert.equal(body.gatewayReachable, false)
+    assert.equal(body.vapidSubjectStatus, 'oauth-auto', 'without a gateway answer the host fallback still classifies the config')
+    assert.equal(body.vapidSubject, 'mailto:oauth@example.com')
+  } finally {
+    await closeServer(unreachable.server)
+  }
+})
+
+test('KMN-39 M24: via-gateway admin/status strips the OAuth contact email while keeping the status enum', async () => {
+  const childGateway = http.createServer((req, res) => {
+    if (String(req.url).split('?')[0] === '/lan-gate/status') {
+      sendJson(res, 200, {
+        state: 'running',
+        devices: [],
+        vapidSubject: 'mailto:oauth@example.com',
+        vapidSubjectStatus: 'oauth-auto',
+      })
+      return
+    }
+    sendJson(res, 404, { ok: false })
+  })
+  await new Promise((resolve) => childGateway.listen(0, '127.0.0.1', resolve))
+  const childPort = childGateway.address().port
+  const { server, port } = await startAdminServer({
+    ...makeOptions(childPort),
+    getConfig: () => ({
+      values: { role: 'host', port: childPort, lang: 'en', vapidSubject: 'mailto:manual@example.com' },
+      sources: { role: 'default', port: 'default', lang: 'row', vapidSubject: 'row' },
+    }),
+    getVapidSubjectStatus: () => ({ status: 'oauth-auto', vapidSubject: 'mailto:oauth@example.com' }),
+  })
+  try {
+    const local = await request(port, { method: 'GET', path: admin.ADMIN_STATUS_ROUTE })
+    const localBody = JSON.parse(local.body)
+    assert.equal(localBody.vapidSubjectStatus, 'oauth-auto')
+    assert.equal(localBody.vapidSubject, 'mailto:oauth@example.com')
+    assert.equal(localBody.gateway.vapidSubject, 'mailto:oauth@example.com')
+    assert.equal(localBody.config.values.vapidSubject, 'mailto:manual@example.com', 'local desktop settings still read the configured subject')
+    assert.equal(localBody.config.sources.vapidSubject, 'row')
+
+    const remote = await request(port, {
+      method: 'GET',
+      path: admin.ADMIN_STATUS_ROUTE,
+      headers: { 'x-zen-remote-via': 'gateway' },
+    })
+    const remoteBody = JSON.parse(remote.body)
+    assert.equal(remoteBody.vapidSubjectStatus, 'oauth-auto')
+    assert.equal(Object.hasOwn(remoteBody, 'vapidSubject'), false, 'remote status must omit the top-level contact email')
+    assert.equal(Object.hasOwn(remoteBody.gateway, 'vapidSubject'), false, 'remote status must omit the gateway contact email')
+    assert.equal(Object.hasOwn(remoteBody.config.values, 'vapidSubject'), false, 'remote status must omit config.values.vapidSubject')
+    assert.equal(Object.hasOwn(remoteBody.config.sources, 'vapidSubject'), false, 'remote status must omit config.sources.vapidSubject')
+    assert.equal(remote.body.includes('oauth@example.com'), false, 'remote status body must not leak the OAuth email')
+    assert.equal(remote.body.includes('manual@example.com'), false, 'remote status body must not leak a manually configured contact email')
+  } finally {
+    await closeServer(server)
+    childGateway.closeAllConnections?.()
+    await new Promise((resolve) => childGateway.close(() => resolve()))
+  }
+})
+
+test('KMN-39: index auto-fills the OAuth account email via hot IPC, never overwrites a configured subject, and never reloads the row', async (t) => {
+  const index = await import(INDEX_URL)
+  const previousHome = process.env.DSH_HOME
+  const previousVapidEnv = process.env.LAN_GATE_VAPID_SUBJECT
+  const previousTelemetryEnv = process.env.ZR_TELEMETRY
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-kmn39-oauth-'))
+  delete process.env.LAN_GATE_VAPID_SUBJECT
+  process.env.ZR_TELEMETRY = '0'
+  process.env.DSH_HOME = home
+
+  const gatewayRequests = []
+  let gatewayOAuthSlot = ''
+  let gatewayVapidSubject = 'mailto:admin@localhost'
+  let gatewayVapidStatus = 'missing'
+  const mockGateway = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (chunk) => chunks.push(chunk))
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      const url = String(req.url).split('?')[0]
+      gatewayRequests.push({ method: req.method, url, headers: req.headers, body: raw })
+      if (url === '/api/v1/oauth/profile') {
+        const auth = String(req.headers.authorization || '')
+        const email = auth === `Bearer ${'B'.repeat(43)}` ? 'oauth-user-b@example.com' : 'oauth-user@example.com'
+        sendJson(res, 200, { ok: true, data: { email } })
+        return
+      }
+      if (url === '/lan-gate/vapid-subject') {
+        const payload = JSON.parse(raw || '{}')
+        if (payload.clearOAuth === true) {
+          const had = gatewayOAuthSlot !== ''
+          gatewayOAuthSlot = ''
+          gatewayVapidStatus = 'missing'
+          gatewayVapidSubject = 'mailto:admin@localhost'
+          sendJson(res, 200, { ok: true, changed: had, vapidSubject: gatewayVapidSubject, vapidSubjectStatus: gatewayVapidStatus })
+          return
+        }
+        if (typeof payload.vapidSubject === 'string') {
+          const changed = gatewayOAuthSlot !== payload.vapidSubject
+          gatewayOAuthSlot = payload.vapidSubject
+          gatewayVapidStatus = 'oauth-auto'
+          gatewayVapidSubject = payload.vapidSubject
+          sendJson(res, 200, { ok: true, changed, vapidSubject: gatewayVapidSubject, vapidSubjectStatus: gatewayVapidStatus })
+          return
+        }
+        sendJson(res, 400, { ok: false })
+        return
+      }
+      if (url === '/lan-gate/status') {
+        sendJson(res, 200, { state: 'running', devices: [], vapidSubject: gatewayVapidSubject, vapidSubjectStatus: gatewayVapidStatus })
+        return
+      }
+      sendJson(res, 404, { ok: false })
+    })
+  })
+  await new Promise((resolve) => mockGateway.listen(0, '127.0.0.1', resolve))
+  const mockPort = mockGateway.address().port
+  t.after(async () => {
+    mockGateway.closeAllConnections?.()
+    await new Promise((resolve) => mockGateway.close(() => resolve()))
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    if (previousVapidEnv === undefined) delete process.env.LAN_GATE_VAPID_SUBJECT
+    else process.env.LAN_GATE_VAPID_SUBJECT = previousVapidEnv
+    if (previousTelemetryEnv === undefined) delete process.env.ZR_TELEMETRY
+    else process.env.ZR_TELEMETRY = previousTelemetryEnv
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+
+  fs.writeFileSync(path.join(home, 'zen-remote-state.json'), JSON.stringify({
+    version: 1,
+    pairingOAuth: {
+      gateway: `http://127.0.0.1:${mockPort}`,
+      token: 'A'.repeat(43),
+      expiresAt: Date.now() + 3_600_000,
+    },
+  }))
+
+  function makeIndexCtx(services) {
+    const record = { plugins: [], listeners: [], effects: [], provides: [], routes: [] }
+    const scoped = (deps, cb) => {
+      if (!deps.every((dep) => services[dep] !== undefined)) return
+      cb({
+        get: (name) => services[name],
+        reflect: { get: (name) => services[name] },
+        inject: scoped,
+        effect: (fn) => {
+          const stop = fn()
+          if (typeof stop === 'function') record.effects.push(stop)
+          return stop
+        },
+        webServer: services.webServer,
+        connection: services.connection,
+      })
+    }
+    const ctx = {
+      plugin(module, config) { record.plugins.push({ module, config }) },
+      provide(name, value) { record.provides.push({ name, value }); return () => {} },
+      on(event, listener) { record.listeners.push({ event, listener }); return () => {} },
+      inject(deps, cb) { scoped(deps, cb) },
+      effect(fn) {
+        const stop = fn()
+        if (typeof stop === 'function') record.effects.push(stop)
+      },
+      get: (name) => services[name],
+      reflect: { get: (name) => services[name] },
+      logger: { warn() {}, info() {}, debug() {} },
+    }
+    return { ctx, record }
+  }
+
+  async function waitFor(predicate, timeoutMs = 2500) {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (predicate()) return true
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    return predicate()
+  }
+
+  const routes = []
+  const services = {
+    webServer: { register: (route) => { routes.push(route); return () => {} } },
+    connection: { admit: () => ({ peer: {} }) },
+  }
+  const first = makeIndexCtx(services)
+  let restarts = 0
+  first.ctx.fiber = { restart: () => { restarts += 1; return Promise.resolve() } }
+  const row = { role: 'host', port: mockPort, vapidSubject: 'mailto:admin@localhost' }
+  index.apply(first.ctx, row)
+  const gatewayPlugin = first.record.plugins.find((p) => p.module?.name === 'dsh-zen-remote-gateway')
+  assert.ok(gatewayPlugin, 'gateway plugin recorded')
+  const gatewayConfig = gatewayPlugin.config
+
+  assert.equal(await waitFor(() => gatewayRequests.some((r) => r.url === '/api/v1/oauth/profile')), true, 'profile is fetched before port confirmation')
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  assert.equal(gatewayRequests.some((r) => r.url === '/lan-gate/vapid-subject'), false, 'M23: no sensitive email before the listening port is confirmed')
+  gatewayConfig.gatewayEvent('spawn', { port: mockPort, generation: 1 })
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  assert.equal(gatewayRequests.some((r) => r.url === '/lan-gate/vapid-subject'), false, 'M23: the spawn event alone never sends to the configured port')
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitFor(() => gatewayRequests.some((r) => r.url === '/lan-gate/vapid-subject')), true, 'the OAuth email reaches the confirmed gateway port')
+  const hot = gatewayRequests.find((r) => r.url === '/lan-gate/vapid-subject')
+  assert.deepEqual(JSON.parse(hot.body), { vapidSubject: 'mailto:oauth-user@example.com', source: 'oauth-auto' })
+  assert.equal(hot.headers.origin, undefined, 'the hot IPC call carries no browser Origin')
+  assert.match(String(hot.headers['x-lan-gate-relay-secret'] || ''), /^[0-9a-f]{64}$/, 'hot IPC carries the per-apply relay secret')
+  assert.equal(gatewayRequests.filter((r) => r.url === '/api/v1/oauth/profile').length, 1, 'profile is fetched once per token')
+  assert.equal(row.vapidSubject, 'mailto:admin@localhost', 'the watched row field is never mutated')
+  assert.equal(restarts, 0)
+
+  const adminRoute = routes.find((r) => String(r.path).startsWith('/_dsh/zen-remote/admin'))
+  assert.ok(adminRoute, 'admin route mounted')
+  const adminServer = http.createServer((req, res) => { void adminRoute.handler(req, res) })
+  await new Promise((resolve) => adminServer.listen(0, '127.0.0.1', resolve))
+  try {
+    const status = JSON.parse((await request(adminServer.address().port, { method: 'GET', path: admin.ADMIN_STATUS_ROUTE })).body)
+    assert.equal(status.vapidSubjectStatus, 'oauth-auto')
+    assert.equal(status.vapidSubject, 'mailto:oauth-user@example.com')
+  } finally {
+    await closeServer(adminServer)
+  }
+
+  // M22: switching from account A to account B must send B's token and apply B's email.
+  gatewayRequests.length = 0
+  fs.writeFileSync(path.join(home, 'zen-remote-state.json'), JSON.stringify({
+    version: 1,
+    pairingOAuth: {
+      gateway: `http://127.0.0.1:${mockPort}`,
+      token: 'B'.repeat(43),
+      expiresAt: Date.now() + 3_600_000,
+    },
+  }))
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitFor(() => gatewayRequests.some((r) => r.url === '/lan-gate/vapid-subject')), true, 'account switch reaches the hot IPC')
+  const hotB = gatewayRequests.find((r) => r.url === '/lan-gate/vapid-subject')
+  assert.deepEqual(JSON.parse(hotB.body), { vapidSubject: 'mailto:oauth-user-b@example.com', source: 'oauth-auto' })
+  const profileB = gatewayRequests.find((r) => r.url === '/api/v1/oauth/profile')
+  assert.equal(profileB.headers.authorization, `Bearer ${'B'.repeat(43)}`, 'profile request must carry the new account token')
+  assert.equal(gatewayVapidSubject, 'mailto:oauth-user-b@example.com')
+  assert.equal(gatewayRequests.filter((r) => r.url === '/api/v1/oauth/profile').length, 1)
+
+  // M23: a new gateway generation resets confirmation and re-pushes; a stale generation is ignored.
+  gatewayConfig.gatewayEvent('spawn', { port: mockPort, generation: 2 })
+  gatewayRequests.length = 0
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  assert.equal(gatewayRequests.some((r) => r.url === '/lan-gate/vapid-subject'), false, 'a stale generation port callback is ignored')
+  gatewayConfig.onGatewayPort(mockPort, 2)
+  assert.equal(await waitFor(() => gatewayRequests.some((r) => r.url === '/lan-gate/vapid-subject')), true, 'a new gateway generation re-applies the OAuth subject')
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  gatewayConfig.gatewayEvent('exit', { code: 0, signal: null, generation: 1 })
+  gatewayRequests.length = 0
+  gatewayConfig.onGatewayPort(mockPort, 2)
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  assert.equal(gatewayRequests.some((r) => r.url === '/lan-gate/vapid-subject'), false, 'a stale old-generation exit must not clear the new confirmed binding')
+
+  const update = first.record.listeners.find((l) => l.event === 'loader/volatile-update')
+  update.listener([['vapidSubject']])
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.equal(restarts, 0, 'the auto-fill never moves the restart fingerprint')
+  for (const stop of first.record.effects) stop()
+
+  gatewayRequests.length = 0
+  const second = makeIndexCtx(services)
+  second.ctx.fiber = { restart: () => { restarts += 1; return Promise.resolve() } }
+  index.apply(second.ctx, { role: 'host', port: mockPort, vapidSubject: 'mailto:owner@example.com' })
+  const secondGw = second.record.plugins.find((p) => p.module?.name === 'dsh-zen-remote-gateway').config
+  secondGw.gatewayEvent('spawn', { port: mockPort, generation: 1 })
+  secondGw.onGatewayPort(mockPort, 1)
+  await new Promise((resolve) => setTimeout(resolve, 250))
+  assert.equal(gatewayRequests.some((r) => r.url === '/lan-gate/vapid-subject'), false, 'a configured routable subject is never overwritten')
+  assert.equal(gatewayRequests.some((r) => r.url === '/api/v1/oauth/profile'), false, 'no profile lookup when config already wins')
+  assert.equal(restarts, 0)
+  for (const stop of second.record.effects) stop()
+
+  fs.rmSync(path.join(home, 'zen-remote-state.json'), { force: true })
+  gatewayRequests.length = 0
+  const third = makeIndexCtx(services)
+  third.ctx.fiber = { restart: () => { restarts += 1; return Promise.resolve() } }
+  index.apply(third.ctx, { role: 'host', port: mockPort })
+  const thirdGw = third.record.plugins.find((p) => p.module?.name === 'dsh-zen-remote-gateway').config
+  thirdGw.gatewayEvent('spawn', { port: mockPort, generation: 1 })
+  thirdGw.onGatewayPort(mockPort, 1)
+  await new Promise((resolve) => setTimeout(resolve, 250))
+  assert.equal(gatewayRequests.some((r) => r.url === '/lan-gate/vapid-subject'), false, 'no OAuth session never fabricates a subject')
+  assert.equal(restarts, 0)
+  for (const stop of third.record.effects) stop()
+})
+
+function createIndexTestCtx(services) {
+  const record = { plugins: [], listeners: [], effects: [], provides: [], routes: [] }
+  const scoped = (deps, cb) => {
+    if (!deps.every((dep) => services[dep] !== undefined)) return
+    cb({
+      get: (name) => services[name],
+      reflect: { get: (name) => services[name] },
+      inject: scoped,
+      effect: (fn) => {
+        const stop = fn()
+        if (typeof stop === 'function') record.effects.push(stop)
+        return stop
+      },
+      webServer: services.webServer,
+      connection: services.connection,
+    })
+  }
+  const ctx = {
+    plugin(module, config) { record.plugins.push({ module, config }) },
+    provide(name, value) { record.provides.push({ name, value }); return () => {} },
+    on(event, listener) { record.listeners.push({ event, listener }); return () => {} },
+    inject(deps, cb) { scoped(deps, cb) },
+    effect(fn) {
+      const stop = fn()
+      if (typeof stop === 'function') record.effects.push(stop)
+    },
+    get: (name) => services[name],
+    reflect: { get: (name) => services[name] },
+    logger: { warn() {}, info() {}, debug() {} },
+  }
+  return { ctx, record }
+}
+
+async function waitUntil(predicate, timeoutMs = 2500) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return true
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  return predicate()
+}
+
+function writeOAuthRecord(home, port, token) {
+  fs.writeFileSync(path.join(home, 'zen-remote-state.json'), JSON.stringify({
+    version: 1,
+    pairingOAuth: { gateway: `http://127.0.0.1:${port}`, token, expiresAt: Date.now() + 3_600_000 },
+  }))
+}
+
+function gatewayConfigOf(record) {
+  const plugin = record.plugins.find((p) => p.module?.name === 'dsh-zen-remote-gateway')
+  assert.ok(plugin, 'gateway plugin recorded')
+  return plugin.config
+}
+
+test('KMN-39 M22: stale profile responses are discarded after manual config or plugin disposal', async (t) => {
+  const index = await import(INDEX_URL)
+  const previousHome = process.env.DSH_HOME
+  const previousVapidEnv = process.env.LAN_GATE_VAPID_SUBJECT
+  const previousTelemetryEnv = process.env.ZR_TELEMETRY
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-kmn39-m22-'))
+  delete process.env.LAN_GATE_VAPID_SUBJECT
+  process.env.ZR_TELEMETRY = '0'
+  process.env.DSH_HOME = home
+  const pendingProfiles = []
+  const hotRequests = []
+  const mockGateway = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      const url = String(req.url).split('?')[0]
+      if (url === '/api/v1/oauth/profile') {
+        pendingProfiles.push(res)
+        return
+      }
+      if (url === '/lan-gate/vapid-subject') {
+        hotRequests.push(JSON.parse(raw || '{}'))
+        sendJson(res, 200, { ok: true, changed: true, vapidSubject: 'mailto:oauth-user@example.com', vapidSubjectStatus: 'oauth-auto' })
+        return
+      }
+      sendJson(res, 404, { ok: false })
+    })
+  })
+  await new Promise((resolve) => mockGateway.listen(0, '127.0.0.1', resolve))
+  const mockPort = mockGateway.address().port
+  const first = createIndexTestCtx({
+    webServer: { register: () => () => {} },
+    connection: { admit: () => ({ peer: {} }) },
+  })
+  t.after(async () => {
+    for (const stop of first.record.effects) stop()
+    mockGateway.closeAllConnections?.()
+    await new Promise((resolve) => mockGateway.close(() => resolve()))
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    if (previousVapidEnv === undefined) delete process.env.LAN_GATE_VAPID_SUBJECT
+    else process.env.LAN_GATE_VAPID_SUBJECT = previousVapidEnv
+    if (previousTelemetryEnv === undefined) delete process.env.ZR_TELEMETRY
+    else process.env.ZR_TELEMETRY = previousTelemetryEnv
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+  writeOAuthRecord(home, mockPort, 'A'.repeat(43))
+  const row = { role: 'host', port: mockPort, vapidSubject: 'mailto:admin@localhost' }
+  index.apply(first.ctx, row)
+  const gatewayConfig = gatewayConfigOf(first.record)
+  gatewayConfig.gatewayEvent('spawn', { port: mockPort, generation: 1 })
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitUntil(() => pendingProfiles.length === 1), true, 'first profile request in flight')
+
+  row.vapidSubject = 'mailto:owner@example.com'
+  sendJson(pendingProfiles.shift(), 200, { ok: true, data: { email: 'oauth-user@example.com' } })
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  assert.equal(hotRequests.length, 0, 'stale profile response after manual config must not apply')
+
+  row.vapidSubject = 'mailto:admin@localhost'
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitUntil(() => pendingProfiles.length === 1), true, 'second profile request in flight')
+  for (const stop of first.record.effects) stop()
+  sendJson(pendingProfiles.shift(), 200, { ok: true, data: { email: 'oauth-user@example.com' } })
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  assert.equal(hotRequests.length, 0, 'profile response after plugin disposal must be discarded')
+})
+
+test('KMN-39 M23: hot IPC does not follow redirects or trust invalid response bodies', async (t) => {
+  const index = await import(INDEX_URL)
+  const previousHome = process.env.DSH_HOME
+  const previousVapidEnv = process.env.LAN_GATE_VAPID_SUBJECT
+  const previousTelemetryEnv = process.env.ZR_TELEMETRY
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-kmn39-m23-'))
+  delete process.env.LAN_GATE_VAPID_SUBJECT
+  process.env.ZR_TELEMETRY = '0'
+  process.env.DSH_HOME = home
+  let mode = 'redirect'
+  let hotCount = 0
+  let targetHits = 0
+  let gatewayVapidStatus = 'missing'
+  let gatewayVapidSubject = 'mailto:admin@localhost'
+  const redirectTarget = http.createServer((_req, res) => {
+    targetHits += 1
+    sendJson(res, 200, { ok: true, changed: true, vapidSubject: 'mailto:leaked@example.com', vapidSubjectStatus: 'oauth-auto' })
+  })
+  await new Promise((resolve) => redirectTarget.listen(0, '127.0.0.1', resolve))
+  const redirectPort = redirectTarget.address().port
+  const mockGateway = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const url = String(req.url).split('?')[0]
+      if (url === '/api/v1/oauth/profile') {
+        sendJson(res, 200, { ok: true, data: { email: 'oauth-user@example.com' } })
+        return
+      }
+      if (url === '/lan-gate/vapid-subject') {
+        hotCount += 1
+        if (mode === 'redirect') {
+          res.writeHead(302, { Location: `http://127.0.0.1:${redirectPort}/steal` })
+          res.end()
+          return
+        }
+        if (mode === 'invalid') {
+          sendJson(res, 200, { ok: true, changed: true })
+          return
+        }
+        gatewayVapidStatus = 'oauth-auto'
+        gatewayVapidSubject = 'mailto:oauth-user@example.com'
+        sendJson(res, 200, { ok: true, changed: true, vapidSubject: gatewayVapidSubject, vapidSubjectStatus: gatewayVapidStatus })
+        return
+      }
+      if (url === '/lan-gate/status') {
+        sendJson(res, 200, { state: 'running', devices: [], vapidSubject: gatewayVapidSubject, vapidSubjectStatus: gatewayVapidStatus })
+        return
+      }
+      sendJson(res, 404, { ok: false })
+    })
+  })
+  await new Promise((resolve) => mockGateway.listen(0, '127.0.0.1', resolve))
+  const mockPort = mockGateway.address().port
+  const first = createIndexTestCtx({
+    webServer: { register: () => () => {} },
+    connection: { admit: () => ({ peer: {} }) },
+  })
+  t.after(async () => {
+    for (const stop of first.record.effects) stop()
+    mockGateway.closeAllConnections?.()
+    await new Promise((resolve) => mockGateway.close(() => resolve()))
+    redirectTarget.closeAllConnections?.()
+    await new Promise((resolve) => redirectTarget.close(() => resolve()))
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    if (previousVapidEnv === undefined) delete process.env.LAN_GATE_VAPID_SUBJECT
+    else process.env.LAN_GATE_VAPID_SUBJECT = previousVapidEnv
+    if (previousTelemetryEnv === undefined) delete process.env.ZR_TELEMETRY
+    else process.env.ZR_TELEMETRY = previousTelemetryEnv
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+  writeOAuthRecord(home, mockPort, 'A'.repeat(43))
+  index.apply(first.ctx, { role: 'host', port: mockPort })
+  const gatewayConfig = gatewayConfigOf(first.record)
+  gatewayConfig.gatewayEvent('spawn', { port: mockPort, generation: 1 })
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitUntil(() => hotCount >= 1), true)
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  assert.equal(targetHits, 0, 'redirect response must never be followed')
+  assert.equal(gatewayVapidStatus, 'missing')
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitUntil(() => hotCount >= 2), true, 'unconfirmed redirect response is retried')
+
+  mode = 'invalid'
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitUntil(() => hotCount >= 3), true)
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitUntil(() => hotCount >= 4), true, 'invalid response body is never confirmed')
+
+  mode = 'ok'
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitUntil(() => hotCount >= 5), true)
+  assert.equal(await waitUntil(() => gatewayVapidStatus === 'oauth-auto'), true)
+})
+
+test('KMN-39 M26: clearOAuth retries until confirmed and clears old contacts on logout, invalid email, and manual config', async (t) => {
+  const index = await import(INDEX_URL)
+  const previousHome = process.env.DSH_HOME
+  const previousVapidEnv = process.env.LAN_GATE_VAPID_SUBJECT
+  const previousTelemetryEnv = process.env.ZR_TELEMETRY
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-kmn39-m26-'))
+  delete process.env.LAN_GATE_VAPID_SUBJECT
+  process.env.ZR_TELEMETRY = '0'
+  process.env.DSH_HOME = home
+  let gatewayOAuthSlot = ''
+  let gatewayVapidSubject = 'mailto:admin@localhost'
+  let gatewayVapidStatus = 'missing'
+  let failClear = 0
+  const applyRequests = []
+  const clearRequests = []
+  const profilesByToken = new Map([
+    ['A'.repeat(43), 'user-a@example.com'],
+    ['C'.repeat(43), 'user@localhost'],
+  ])
+  const mockGateway = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      const url = String(req.url).split('?')[0]
+      if (url === '/api/v1/oauth/profile') {
+        const token = String(req.headers.authorization || '').replace(/^Bearer /, '')
+        const email = profilesByToken.get(token)
+        if (email === undefined) sendJson(res, 401, { ok: false, error: { code: 'invalid_token' } })
+        else sendJson(res, 200, { ok: true, data: { email } })
+        return
+      }
+      if (url === '/lan-gate/vapid-subject') {
+        const payload = JSON.parse(raw || '{}')
+        if (payload.clearOAuth === true) {
+          clearRequests.push(payload)
+          if (failClear > 0) {
+            failClear -= 1
+            sendJson(res, 500, { ok: false, changed: false, reason: 'vapid-apply-failed', vapidSubject: gatewayVapidSubject, vapidSubjectStatus: gatewayVapidStatus })
+            return
+          }
+          const had = gatewayOAuthSlot !== ''
+          gatewayOAuthSlot = ''
+          gatewayVapidStatus = 'missing'
+          gatewayVapidSubject = 'mailto:admin@localhost'
+          sendJson(res, 200, { ok: true, changed: had, vapidSubject: gatewayVapidSubject, vapidSubjectStatus: gatewayVapidStatus })
+          return
+        }
+        applyRequests.push(payload)
+        gatewayOAuthSlot = payload.vapidSubject
+        gatewayVapidStatus = 'oauth-auto'
+        gatewayVapidSubject = payload.vapidSubject
+        sendJson(res, 200, { ok: true, changed: true, vapidSubject: gatewayVapidSubject, vapidSubjectStatus: gatewayVapidStatus })
+        return
+      }
+      if (url === '/lan-gate/status') {
+        sendJson(res, 200, { state: 'running', devices: [], vapidSubject: gatewayVapidSubject, vapidSubjectStatus: gatewayVapidStatus })
+        return
+      }
+      sendJson(res, 404, { ok: false })
+    })
+  })
+  await new Promise((resolve) => mockGateway.listen(0, '127.0.0.1', resolve))
+  const mockPort = mockGateway.address().port
+  const first = createIndexTestCtx({
+    webServer: { register: () => () => {} },
+    connection: { admit: () => ({ peer: {} }) },
+  })
+  t.after(async () => {
+    for (const stop of first.record.effects) stop()
+    mockGateway.closeAllConnections?.()
+    await new Promise((resolve) => mockGateway.close(() => resolve()))
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    if (previousVapidEnv === undefined) delete process.env.LAN_GATE_VAPID_SUBJECT
+    else process.env.LAN_GATE_VAPID_SUBJECT = previousVapidEnv
+    if (previousTelemetryEnv === undefined) delete process.env.ZR_TELEMETRY
+    else process.env.ZR_TELEMETRY = previousTelemetryEnv
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+  writeOAuthRecord(home, mockPort, 'A'.repeat(43))
+  const row = { role: 'host', port: mockPort, vapidSubject: 'mailto:admin@localhost' }
+  index.apply(first.ctx, row)
+  const gatewayConfig = gatewayConfigOf(first.record)
+  gatewayConfig.gatewayEvent('spawn', { port: mockPort, generation: 1 })
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitUntil(() => applyRequests.length >= 1), true)
+  assert.equal(gatewayVapidStatus, 'oauth-auto')
+  assert.equal(gatewayVapidSubject, 'mailto:user-a@example.com')
+
+  failClear = 1
+  fs.rmSync(path.join(home, 'zen-remote-state.json'), { force: true })
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitUntil(() => clearRequests.length === 1), true, 'logout triggers clearOAuth')
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  assert.equal(gatewayVapidStatus, 'oauth-auto', 'failed clear keeps the gateway slot and host confirmation for retry')
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitUntil(() => clearRequests.length === 2), true, 'clearOAuth retries after failure')
+  assert.equal(await waitUntil(() => gatewayVapidStatus === 'missing'), true)
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  assert.equal(clearRequests.length, 2, 'confirmed clear stops further clear requests')
+
+  writeOAuthRecord(home, mockPort, 'A'.repeat(43))
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitUntil(() => applyRequests.length >= 2), true)
+  assert.equal(await waitUntil(() => gatewayVapidStatus === 'oauth-auto'), true)
+  writeOAuthRecord(home, mockPort, 'C'.repeat(43))
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitUntil(() => clearRequests.length === 3), true, 'new account without a valid email clears the old OAuth slot')
+  assert.equal(await waitUntil(() => gatewayVapidStatus === 'missing'), true)
+
+  writeOAuthRecord(home, mockPort, 'A'.repeat(43))
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitUntil(() => applyRequests.length >= 3), true)
+  assert.equal(await waitUntil(() => gatewayVapidStatus === 'oauth-auto'), true)
+  row.vapidSubject = 'mailto:owner@example.com'
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitUntil(() => clearRequests.length === 4), true, 'manual routable config clears the old OAuth slot')
+  assert.equal(await waitUntil(() => gatewayVapidStatus === 'missing'), true)
+  assert.equal(applyRequests.some((payload) => payload.vapidSubject === 'mailto:owner@example.com'), false)
+})
+
+test('KMN-39 M26: logout during an in-flight OAuth write still converges with clearOAuth', async (t) => {
+  const index = await import(INDEX_URL)
+  const previousHome = process.env.DSH_HOME
+  const previousVapidEnv = process.env.LAN_GATE_VAPID_SUBJECT
+  const previousTelemetryEnv = process.env.ZR_TELEMETRY
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-kmn39-m26-inflight-'))
+  delete process.env.LAN_GATE_VAPID_SUBJECT
+  process.env.ZR_TELEMETRY = '0'
+  process.env.DSH_HOME = home
+  let gatewayOAuthSlot = ''
+  let gatewayVapidSubject = 'mailto:admin@localhost'
+  let gatewayVapidStatus = 'missing'
+  const applyRequests = []
+  const clearRequests = []
+  const heldResponses = []
+  const mockGateway = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      const url = String(req.url).split('?')[0]
+      if (url === '/api/v1/oauth/profile') {
+        sendJson(res, 200, { ok: true, data: { email: 'user-a@example.com' } })
+        return
+      }
+      if (url === '/lan-gate/vapid-subject') {
+        const payload = JSON.parse(raw || '{}')
+        if (payload.clearOAuth === true) {
+          clearRequests.push(payload)
+          gatewayOAuthSlot = ''
+          gatewayVapidStatus = 'missing'
+          gatewayVapidSubject = 'mailto:admin@localhost'
+          sendJson(res, 200, { ok: true, changed: true, vapidSubject: gatewayVapidSubject, vapidSubjectStatus: gatewayVapidStatus })
+          return
+        }
+        applyRequests.push(payload)
+        gatewayOAuthSlot = payload.vapidSubject
+        gatewayVapidStatus = 'oauth-auto'
+        gatewayVapidSubject = payload.vapidSubject
+        heldResponses.push({
+          res,
+          body: { ok: true, changed: true, vapidSubject: gatewayVapidSubject, vapidSubjectStatus: gatewayVapidStatus },
+        })
+        return
+      }
+      if (url === '/lan-gate/status') {
+        sendJson(res, 200, { state: 'running', devices: [], vapidSubject: gatewayVapidSubject, vapidSubjectStatus: gatewayVapidStatus })
+        return
+      }
+      sendJson(res, 404, { ok: false })
+    })
+  })
+  await new Promise((resolve) => mockGateway.listen(0, '127.0.0.1', resolve))
+  const mockPort = mockGateway.address().port
+  const first = createIndexTestCtx({
+    webServer: { register: () => () => {} },
+    connection: { admit: () => ({ peer: {} }) },
+  })
+  t.after(async () => {
+    for (const stop of first.record.effects) stop()
+    for (const held of heldResponses.splice(0)) {
+      try { sendJson(held.res, 200, held.body) } catch {}
+    }
+    mockGateway.closeAllConnections?.()
+    await new Promise((resolve) => mockGateway.close(() => resolve()))
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    if (previousVapidEnv === undefined) delete process.env.LAN_GATE_VAPID_SUBJECT
+    else process.env.LAN_GATE_VAPID_SUBJECT = previousVapidEnv
+    if (previousTelemetryEnv === undefined) delete process.env.ZR_TELEMETRY
+    else process.env.ZR_TELEMETRY = previousTelemetryEnv
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+  writeOAuthRecord(home, mockPort, 'A'.repeat(43))
+  index.apply(first.ctx, { role: 'host', port: mockPort })
+  const gatewayConfig = gatewayConfigOf(first.record)
+  gatewayConfig.gatewayEvent('spawn', { port: mockPort, generation: 1 })
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitUntil(() => heldResponses.length === 1), true, 'OAuth write is in flight and already applied by the gateway')
+  assert.equal(gatewayVapidStatus, 'oauth-auto')
+
+  // Log out before the HTTP confirmation returns, then release the old response.
+  fs.rmSync(path.join(home, 'zen-remote-state.json'), { force: true })
+  const held = heldResponses.shift()
+  sendJson(held.res, 200, held.body)
+  assert.equal(await waitUntil(() => clearRequests.length >= 1), true, 'in-flight logout must still send clearOAuth')
+  assert.equal(await waitUntil(() => gatewayVapidStatus === 'missing'), true)
+  assert.equal(applyRequests.length, 1)
+  assert.equal(clearRequests.length, 1)
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  assert.equal(clearRequests.length, 1, 'converged clear stops further writes')
+})
+
+test('KMN-39 M26: a failed clearOAuth stops the serial retry chain until the next explicit sync', async (t) => {
+  const index = await import(INDEX_URL)
+  const previousHome = process.env.DSH_HOME
+  const previousVapidEnv = process.env.LAN_GATE_VAPID_SUBJECT
+  const previousTelemetryEnv = process.env.ZR_TELEMETRY
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-kmn39-m26-retry-'))
+  delete process.env.LAN_GATE_VAPID_SUBJECT
+  process.env.ZR_TELEMETRY = '0'
+  process.env.DSH_HOME = home
+  let gatewayOAuthSlot = ''
+  let gatewayVapidSubject = 'mailto:admin@localhost'
+  let gatewayVapidStatus = 'missing'
+  let failClear = false
+  const applyRequests = []
+  const clearRequests = []
+  const mockGateway = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      const url = String(req.url).split('?')[0]
+      if (url === '/api/v1/oauth/profile') {
+        const token = String(req.headers.authorization || '').replace(/^Bearer /, '')
+        if (token === 'A'.repeat(43)) {
+          sendJson(res, 200, { ok: true, data: { email: 'user-a@example.com' } })
+        } else {
+          sendJson(res, 503, { ok: false, error: { code: 'upstream_unavailable' } })
+        }
+        return
+      }
+      if (url === '/lan-gate/vapid-subject') {
+        const payload = JSON.parse(raw || '{}')
+        if (payload.clearOAuth === true) {
+          clearRequests.push(payload)
+          if (failClear) {
+            sendJson(res, 500, { ok: false, changed: false, reason: 'vapid-apply-failed', vapidSubject: gatewayVapidSubject, vapidSubjectStatus: gatewayVapidStatus })
+            return
+          }
+          const had = gatewayOAuthSlot !== ''
+          gatewayOAuthSlot = ''
+          gatewayVapidStatus = 'missing'
+          gatewayVapidSubject = 'mailto:admin@localhost'
+          sendJson(res, 200, { ok: true, changed: had, vapidSubject: gatewayVapidSubject, vapidSubjectStatus: gatewayVapidStatus })
+          return
+        }
+        applyRequests.push(payload)
+        gatewayOAuthSlot = payload.vapidSubject
+        gatewayVapidStatus = 'oauth-auto'
+        gatewayVapidSubject = payload.vapidSubject
+        sendJson(res, 200, { ok: true, changed: true, vapidSubject: gatewayVapidSubject, vapidSubjectStatus: gatewayVapidStatus })
+        return
+      }
+      if (url === '/lan-gate/status') {
+        sendJson(res, 200, { state: 'running', devices: [], vapidSubject: gatewayVapidSubject, vapidSubjectStatus: gatewayVapidStatus })
+        return
+      }
+      sendJson(res, 404, { ok: false })
+    })
+  })
+  await new Promise((resolve) => mockGateway.listen(0, '127.0.0.1', resolve))
+  const mockPort = mockGateway.address().port
+  const first = createIndexTestCtx({
+    webServer: { register: () => () => {} },
+    connection: { admit: () => ({ peer: {} }) },
+  })
+  t.after(async () => {
+    for (const stop of first.record.effects) stop()
+    mockGateway.closeAllConnections?.()
+    await new Promise((resolve) => mockGateway.close(() => resolve()))
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    if (previousVapidEnv === undefined) delete process.env.LAN_GATE_VAPID_SUBJECT
+    else process.env.LAN_GATE_VAPID_SUBJECT = previousVapidEnv
+    if (previousTelemetryEnv === undefined) delete process.env.ZR_TELEMETRY
+    else process.env.ZR_TELEMETRY = previousTelemetryEnv
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+  writeOAuthRecord(home, mockPort, 'A'.repeat(43))
+  index.apply(first.ctx, { role: 'host', port: mockPort, vapidSubject: 'mailto:admin@localhost' })
+  const gatewayConfig = gatewayConfigOf(first.record)
+  gatewayConfig.gatewayEvent('spawn', { port: mockPort, generation: 1 })
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitUntil(() => applyRequests.length === 1), true, 'the old account email is confirmed on the gateway')
+  assert.equal(gatewayVapidStatus, 'oauth-auto')
+  assert.equal(gatewayVapidSubject, 'mailto:user-a@example.com')
+
+  failClear = true
+  writeOAuthRecord(home, mockPort, 'B'.repeat(43))
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitUntil(() => clearRequests.length === 1), true, 'account switch with a failed profile clears the old contact')
+  await new Promise((resolve) => setTimeout(resolve, 250))
+  assert.equal(clearRequests.length, 1, 'a failed clearOAuth must not spin the serial retry loop')
+  assert.equal(applyRequests.length, 1, 'a failed profile lookup must not write a fabricated subject')
+  assert.equal(gatewayVapidStatus, 'oauth-auto', 'the failed clear leaves the old slot in place')
+  assert.equal(gatewayVapidSubject, 'mailto:user-a@example.com')
+
+  failClear = false
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  assert.equal(await waitUntil(() => clearRequests.length === 2), true, 'the next explicit sync retries the still-dirty clear')
+  assert.equal(await waitUntil(() => gatewayVapidStatus === 'missing'), true)
+  assert.equal(gatewayVapidSubject, 'mailto:admin@localhost')
+  gatewayConfig.onGatewayPort(mockPort, 1)
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  assert.equal(clearRequests.length, 2, 'a confirmed clear ends further clearOAuth requests')
+})

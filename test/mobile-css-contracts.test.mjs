@@ -715,3 +715,47 @@ test('KMN-17 dsh-better-sidebar mobile settings & popups polish keeps desktop (>
   const narrowGridBody = ruleBody(narrowBlock, '[data-shortcut-modal="settings"] [class$="_section"] [class$="_grid"]', 'KMN-17 grid 380px')
   assert.match(narrowGridBody, /grid-template-columns:\s*minmax\(0,\s*1fr\);/)
 })
+
+test('KMN-35 non-standalone mobile viewport, 360px overflow guards, and install guide copy styles', () => {
+  const phoneStart = HOME_CSS.indexOf('@media (max-width: 767px)')
+  assert.ok(phoneStart > 0)
+  const phoneBlock = HOME_CSS.slice(phoneStart)
+
+  const rootRule = ruleBody(
+    phoneBlock,
+    'html:not([data-lan-device="desktop"]),\n  html:not([data-lan-device="desktop"]) body,\n  html:not([data-lan-device="desktop"]) #root,\n  html:not([data-lan-device="desktop"]) [data-mobile-nav="frame"]',
+    'HOME_CSS non-standalone root viewport',
+  )
+  assert.match(rootRule, /height:\s*100%;/)
+  assert.match(rootRule, /height:\s*100dvh;/)
+  assert.match(rootRule, /max-width:\s*100%;/)
+  assert.match(rootRule, /overflow-x:\s*hidden;/)
+
+  const questionRule = ruleBody(phoneBlock, '[data-question-key]', 'HOME_CSS approval question card')
+  assert.match(questionRule, /box-sizing:\s*border-box;/)
+  assert.match(questionRule, /max-width:\s*100%;/)
+  assert.match(questionRule, /min-width:\s*0;/)
+  const questionButton = ruleBody(phoneBlock, '[data-question-key] button', 'HOME_CSS approval buttons')
+  assert.match(questionButton, /max-width:\s*100%;/)
+  assert.match(questionButton, /white-space:\s*normal;/)
+
+  const composerGuard = ruleBody(
+    phoneBlock,
+    '[data-slot="conversation.composer.bar"] > [class$="_root"],\n  [data-slot="conversation.input.dock"]',
+    'HOME_CSS composer 360px guard',
+  )
+  assert.match(composerGuard, /box-sizing:\s*border-box;/)
+  assert.match(composerGuard, /max-width:\s*100%;/)
+  assert.match(composerGuard, /min-width:\s*0;/)
+
+  const listRule = ruleBody(phoneBlock, '[data-mobile-nav="home-list"]', 'HOME_CSS home-list 360px guard')
+  assert.match(listRule, /max-width:\s*100%;/)
+  assert.match(listRule, /box-sizing:\s*border-box;/)
+
+  const copyBtn = ruleBody(phoneBlock, '[data-mobile-nav="pwa-install-copy"]', 'HOME_CSS install copy button')
+  assert.match(copyBtn, /width:\s*100%;/)
+  assert.match(copyBtn, /min-height:\s*44px;/)
+  const urlInput = ruleBody(phoneBlock, '[data-mobile-nav="pwa-install-url"]', 'HOME_CSS install copy URL')
+  assert.match(urlInput, /box-sizing:\s*border-box;/)
+  assert.match(urlInput, /width:\s*100%;/)
+})

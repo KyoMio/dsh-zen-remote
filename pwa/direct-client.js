@@ -25,6 +25,7 @@
   var iceDisconnectTimer = null
   var restartAttempt = 0
   var connecting = false
+  var connectToken = 0
 
   var stats = {
     state: 'idle',
@@ -77,6 +78,7 @@
   }
 
   function fallbackToRoadB(reason, shouldRestart) {
+    connectToken += 1
     clearIceTimers()
     connecting = false
     if (mode === 'direct') stats.fallbacks += 1
@@ -230,15 +232,183 @@
     }
   }
 
+  var MAX_ICE_SERVERS = 16
+  var MAX_ICE_URLS_PER_SERVER = 8
+  var ICE_URL_RE = /^(stun|stuns|turn|turns):([^\s]+)$/i
+  var ICE_HOST_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/
+
+  function validIceHost(host) {
+    if (host.charAt(0) === '[' || host.charAt(host.length - 1) === ']') {
+      if (host.charAt(0) !== '[' || host.charAt(host.length - 1) !== ']') return false
+      var inner = host.slice(1, -1)
+      if (inner.indexOf('%') >= 0) return false
+      try { new URL('http://[' + inner + ']/'); return true } catch (e) { return false }
+    }
+    if (host.indexOf(':') >= 0) return false
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+      return host.split('.').every(function (part) { return Number(part) >= 0 && Number(part) <= 255 && String(Number(part)) === part })
+    }
+    if (host.length === 0 || host.length > 253 || /^[0-9.]+$/.test(host)) return false
+    return host.split('.').every(function (label) { return ICE_HOST_LABEL_RE.test(label) })
+  }
+
+  function parseIceUrl(raw) {
+    if (typeof raw !== 'string') return null
+    var value = raw.trim()
+    if (value === '' || value.length > 512 || /[\u0000-\u001f\u007f]/.test(value)) return null
+    var match = ICE_URL_RE.exec(value)
+    if (!match) return null
+    var scheme = match[1].toLowerCase()
+    var rest = match[2]
+    var queryAt = rest.indexOf('?')
+    var authority = queryAt >= 0 ? rest.slice(0, queryAt) : rest
+    var query = queryAt >= 0 ? rest.slice(queryAt + 1) : ''
+    if (authority.indexOf('/') >= 0 || authority.indexOf('#') >= 0 || authority.indexOf('@') >= 0) return null
+    if (query !== '') {
+      if (scheme === 'stun' || scheme === 'stuns') return null
+      if (!/^transport=(udp|tcp)$/.test(query)) return null
+    }
+    var host
+    var portText = null
+    if (authority.charAt(0) === '[') {
+      var close = authority.indexOf(']')
+      if (close < 0) return null
+      host = authority.slice(0, close + 1)
+      var after = authority.slice(close + 1)
+      if (after !== '') {
+        if (after.charAt(0) !== ':') return null
+        portText = after.slice(1)
+      }
+    } else {
+      var colon = authority.indexOf(':')
+      if (colon >= 0) {
+        if (authority.lastIndexOf(':') !== colon) return null
+        host = authority.slice(0, colon)
+        portText = authority.slice(colon + 1)
+      } else {
+        host = authority
+      }
+    }
+    if (!validIceHost(host)) return null
+    var port = (scheme === 'stuns' || scheme === 'turns') ? 5349 : 3478
+    if (portText !== null) {
+      if (!/^[1-9]\d{0,4}$/.test(portText)) return null
+      port = Number(portText)
+      if (port < 1 || port > 65535) return null
+    }
+    return { scheme: scheme, host: host, port: port }
+  }
+
+  function sanitizeIceServers(raw) {
+    if (!Array.isArray(raw)) return []
+    var out = []
+    for (var i = 0; i < raw.length && out.length < MAX_ICE_SERVERS; i++) {
+      var item = raw[i]
+      if (!item || typeof item !== 'object') continue
+      var rawUrls = typeof item.urls === 'string' ? [item.urls] : (Array.isArray(item.urls) ? item.urls : [])
+      if (rawUrls.length === 0 || rawUrls.length > MAX_ICE_URLS_PER_SERVER) continue
+      var urls = []
+      var valid = true
+      var hasTurn = false
+      for (var j = 0; j < rawUrls.length; j++) {
+        var parsed = parseIceUrl(rawUrls[j])
+        if (!parsed) { valid = false; break }
+        if (parsed.scheme === 'turn' || parsed.scheme === 'turns') hasTurn = true
+        urls.push(String(rawUrls[j]).trim())
+      }
+      if (!valid) continue
+      var username = typeof item.username === 'string' && item.username !== '' ? item.username : undefined
+      var credential = typeof item.credential === 'string' && item.credential !== '' ? item.credential : undefined
+      if (hasTurn && (username === undefined || credential === undefined)) continue
+      var entry = { urls: typeof item.urls === 'string' ? urls[0] : urls }
+      if (hasTurn && username !== undefined) entry.username = username
+      if (hasTurn && credential !== undefined) entry.credential = credential
+      out.push(entry)
+    }
+    return out
+  }
+
+  function sanitizeStunList(raw) {
+    if (!Array.isArray(raw)) return []
+    var out = []
+    for (var i = 0; i < raw.length && out.length < 8; i++) {
+      var parsed = parseIceUrl(raw[i])
+      if (!parsed || (parsed.scheme !== 'stun' && parsed.scheme !== 'stuns')) continue
+      var value = String(raw[i]).trim()
+      if (out.indexOf(value) < 0) out.push(value)
+    }
+    return out
+  }
+
+  function stunListToIceServers(stuns) {
+    return stuns.map(function (url) { return { urls: url } })
+  }
+
+  function loadIceConfig(callback) {
+    var fallbackStuns = sanitizeStunList(pwa.hosted.stunServers)
+    var settled = false
+    var timer = null
+    var finish = function (iceServers, stuns) {
+      if (settled) return
+      settled = true
+      if (timer) { clearTimeout(timer); timer = null }
+      callback(iceServers, stuns)
+    }
+    var fallback = function () {
+      finish(stunListToIceServers(fallbackStuns), fallbackStuns)
+    }
+    if (typeof NativeFetch !== 'function') { fallback(); return }
+    var ctrl = typeof AbortController === 'function' ? new AbortController() : null
+    timer = setTimeout(function () {
+      if (ctrl) { try { ctrl.abort() } catch (e) {} }
+      fallback()
+    }, 3000)
+    var init = { method: 'GET', headers: { 'Accept': 'application/json' } }
+    if (ctrl) init.signal = ctrl.signal
+    var request
+    try { request = NativeFetch('/pwa/direct/ice', init) } catch (e) {
+      fallback()
+      return
+    }
+    Promise.resolve(request).then(function (res) {
+      if (!res || !res.ok) throw new Error('ice-status')
+      return res.json()
+    }).then(function (data) {
+      if (!data || data.ok === false) { fallback(); return }
+      var ice = sanitizeIceServers(data.iceServers)
+      var stuns = sanitizeStunList(data.stunServers)
+      if (stuns.length === 0) stuns = fallbackStuns
+      if (ice.length === 0) ice = stunListToIceServers(stuns)
+      finish(ice, stuns)
+    }).catch(function () {
+      fallback()
+    })
+  }
+
   function connectDirect() {
     if (connecting) return
     connecting = true
+    var token = ++connectToken
     clearIceTimers()
     emitConnectionState(restartAttempt > 0 ? 'reconnecting' : 'connecting', restartAttempt > 0 ? 'ice-restart' : 'boot')
-    var stuns = Array.isArray(pwa.hosted.stunServers) ? pwa.hosted.stunServers : []
-    var iceServers = stuns.map(function (u) { return { urls: u } })
-    var peer = new RTCPeerConnection({ iceServers: iceServers })
-    var channel = peer.createDataChannel('dsh-direct')
+    loadIceConfig(function (iceServers, stuns) {
+      if (!connecting || token !== connectToken) return
+      startDirectPeer(iceServers, stuns)
+    })
+  }
+
+  function startDirectPeer(iceServers, stuns) {
+    var peer = null
+    var channel = null
+    try {
+      peer = new RTCPeerConnection({ iceServers: iceServers })
+      channel = peer.createDataChannel('dsh-direct')
+    } catch (e) {
+      try { if (peer) peer.close() } catch (e2) {}
+      connecting = false
+      fallbackToRoadB('pc-init-error', true)
+      return
+    }
     pc = peer
     dc = channel
 
@@ -282,7 +452,17 @@
       if (ev.candidate) localCands.push({ candidate: ev.candidate.candidate, sdpMid: ev.candidate.sdpMid })
     }
 
-    peer.createOffer().then(function (offer) {
+    var offerPromise
+    try {
+      offerPromise = peer.createOffer()
+    } catch (e) {
+      if (pc === peer) {
+        connecting = false
+        fallbackToRoadB('pc-init-error', true)
+      }
+      return
+    }
+    Promise.resolve(offerPromise).then(function (offer) {
       if (pc !== peer) return
       return peer.setLocalDescription(offer).then(function () {
         if (peer.iceGatheringState === 'complete') return
@@ -296,16 +476,17 @@
         if (pc !== peer) return
         var signalCtrl = typeof AbortController === 'function' ? new AbortController() : null
         var signalTimer = signalCtrl ? setTimeout(function () { try { signalCtrl.abort() } catch (e) {} }, 8000) : null
+        var signalBody = {
+          offerSdp: peer.localDescription ? peer.localDescription.sdp : offer.sdp,
+          offerType: 'offer',
+          candidates: localCands,
+          stunServers: stuns,
+          sessionId: sessionId
+        }
         return NativeFetch('/pwa/direct/signal', Object.assign({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            offerSdp: peer.localDescription ? peer.localDescription.sdp : offer.sdp,
-            offerType: 'offer',
-            candidates: localCands,
-            stunServers: stuns,
-            sessionId: sessionId
-          })
+          body: JSON.stringify(signalBody)
         }, signalCtrl ? { signal: signalCtrl.signal } : {})).finally(function () {
           if (signalTimer) clearTimeout(signalTimer)
         })

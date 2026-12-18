@@ -279,6 +279,19 @@ export class PairingOAuthClient {
     return { state: this.#flow?.state ?? 'idle', expiresAt: this.#flow?.deadline ?? null }
   }
 
+  /** Drop the in-memory flow without revoking or clearing the stored token.
+   * A caller that observes a changed stored record calls this so the next
+   * request reloads the current gateway/token instead of reusing a ready
+   * flow bound to the previous account. */
+  reset(): void {
+    const flow = this.#flow
+    this.#flow = undefined
+    if (flow !== undefined) {
+      this.#clearTimer(flow)
+      flow.abort.abort()
+    }
+  }
+
   async #authenticated(path: string, method: string, body?: object): Promise<unknown> {
     this.#syncFromStorage()
     const flow = this.#flow

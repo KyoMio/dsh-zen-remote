@@ -27,10 +27,16 @@ export type { RestartField } from './restart-fields.js';
  * the values of every other field. Takes a loose record (the resolved values
  * type satisfies it structurally) because tests feed partial objects; a
  * missing field and an undefined one are the same "not set".
+ *
+ * `extra` carries facts outside that value table which still require a
+ * reload — KMN-39: the same subject string sourced from the row versus the
+ * built-in default flips the gateway child's explicit flag, so the boolean
+ * must move the fingerprint even though `vapidSubject` does not. Extra keys
+ * join the same sorted key order; a name collision replaces the field.
  */
 export declare function restartKey(values: {
     [K in keyof ZenRemoteConfig]?: unknown;
-}): string;
+}, extra?: Record<string, unknown>): string;
 /** Duck-typed timer halves, exactly like src/activity.ts's sweeper: Node's
  * setInterval/clearInterval at runtime, fakes in tests. */
 type StartInterval = (callback: () => void, ms: number) => unknown;
@@ -41,6 +47,11 @@ export interface RestartWatcherOptions {
      * the next trigger — the watcher must survive a transient resolution
      * failure. */
     getValues: () => ZenRemoteConfig;
+    /** Extra fingerprint facts read alongside `getValues` on every trigger.
+     * Use this for a derived/source flag whose behavior change leaves every
+     * watched value identical (KMN-39: `vapidSubjectExplicit`). A throw is
+     * swallowed with a throwing `getValues` and retried on the next trigger. */
+    getExtra?: () => Record<string, unknown>;
     /** Called at most once, when the fingerprint diverges from the baseline.
      * After the call the watcher is done: it clears its own timer, so a slow
      * or failing reload can never trigger a second one (the reload itself

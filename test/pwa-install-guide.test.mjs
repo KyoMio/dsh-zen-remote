@@ -7,12 +7,16 @@ import vm from 'node:vm'
 import {
   PWA_INSTALL_SNOOZE_MS,
   detectPwaInstallPlatform,
+  isInAppWebViewUserAgent,
+  isPwaInstallGuideEligible,
   isPwaGatewayContext,
   isStandaloneDisplayMode,
   readPwaInstallSnooze,
+  shouldOfferCopyLink,
   shouldShowPwaInstallGuide,
   writePwaInstallSnooze,
 } from '../src/client/pwa-install-guide.ts'
+import { en, zh } from '../src/client/locales.ts'
 
 const require = createRequire(import.meta.url)
 const { startGateway, request, stopAll, pairDevice, REMOTE_HEADERS } = require('./util.cjs')
@@ -40,17 +44,89 @@ test('shouldShowPwaInstallGuide: strictly gated to phone non-standalone gateway 
   assert.equal(shouldShowPwaInstallGuide({ ...base, snoozedUntil: 1_000_000 }), true)
 })
 
-test('detectPwaInstallPlatform: distinguishes native prompt, iOS Safari, iOS non-Safari, and other browsers', () => {
+test('manual re-open bypasses snooze only; install success / standalone immediately closes the guide', () => {
+  const base = {
+    phone: true,
+    desktopShell: false,
+    lanDevice: 'phone',
+    standalone: false,
+    pwaContext: true,
+    view: 'home',
+    snoozedUntil: 2_000_000,
+    now: 1_000_000,
+  }
+  assert.equal(isPwaInstallGuideEligible(base), true)
+  assert.equal(shouldShowPwaInstallGuide(base), false, 'snoozed auto prompt stays hidden')
+  assert.equal(shouldShowPwaInstallGuide({ ...base, manualOpen: true }), true, 'manual open bypasses snooze')
+  assert.equal(
+    shouldShowPwaInstallGuide({ ...base, manualOpen: true, standalone: true }),
+    false,
+    'manual open must never bypass the non-standalone precondition',
+  )
+  for (const ineligible of [
+    { phone: false },
+    { desktopShell: true },
+    { lanDevice: 'desktop' },
+    { pwaContext: false },
+    { view: 'session' },
+  ]) {
+    assert.equal(
+      shouldShowPwaInstallGuide({ ...base, ...ineligible, manualOpen: true }),
+      false,
+      `manual open must not bypass ${JSON.stringify(ineligible)}`,
+    )
+  }
+  // Manual open -> install accepted / standalone: guide closes and stays closed.
+  const opened = { ...base, manualOpen: true }
+  assert.equal(shouldShowPwaInstallGuide(opened), true)
+  const afterInstall = { ...opened, standalone: true, manualOpen: false }
+  assert.equal(shouldShowPwaInstallGuide(afterInstall), false)
+  assert.equal(shouldShowPwaInstallGuide({ ...afterInstall, snoozedUntil: null }), false)
+})
+
+test('detectPwaInstallPlatform: seven mobile buckets, in-app WebView wins over deferred prompt', () => {
   const androidChromeUa = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36'
   const iosSafariUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1'
   const iosChromeUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1'
   const iosWeChatUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50'
+  const androidFirefoxUa = 'Mozilla/5.0 (Android 14; Mobile; rv:132.0) Gecko/132.0 Firefox/132.0'
+  const androidHuaweiUa = 'Mozilla/5.0 (Linux; Android 14; HarmonyOS) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Mobile Safari/537.36 HuaweiBrowser/14.0'
+  const androidMiuiUa = 'Mozilla/5.0 (Linux; U; Android 14; zh-cn; 23127PN0CC) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/112.0.0.0 Mobile Safari/537.36 XiaoMi/MiuiBrowser/17.0'
+  const androidQqBrowserUa = 'Mozilla/5.0 (Linux; U; Android 14; zh-cn) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/109.0.0.0 Mobile Safari/537.36 MQQBrowser/14.5'
+  const androidQqInAppUa = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Mobile Safari/537.36 MQQBrowser/14.5 QQ/9.0.0.0'
 
   assert.equal(detectPwaInstallPlatform(androidChromeUa, true), 'native-prompt')
-  assert.equal(detectPwaInstallPlatform(iosSafariUa, false), 'ios-safari')
-  assert.equal(detectPwaInstallPlatform(iosChromeUa, false), 'ios-other')
-  assert.equal(detectPwaInstallPlatform(iosWeChatUa, false), 'ios-other')
   assert.equal(detectPwaInstallPlatform(androidChromeUa, false), 'other-mobile')
+  assert.equal(detectPwaInstallPlatform(iosSafariUa, false), 'ios-safari')
+  assert.equal(detectPwaInstallPlatform(iosChromeUa, false), 'ios-alt-browser')
+  assert.equal(detectPwaInstallPlatform(iosWeChatUa, false), 'in-app-webview')
+  assert.equal(detectPwaInstallPlatform(iosWeChatUa, true), 'in-app-webview', 'in-app WebView wins over a deferred prompt')
+  assert.equal(detectPwaInstallPlatform(androidFirefoxUa, false), 'android-firefox')
+  assert.equal(detectPwaInstallPlatform(androidHuaweiUa, false), 'android-cn-vendor')
+  assert.equal(detectPwaInstallPlatform(androidMiuiUa, false), 'android-cn-vendor')
+  assert.equal(detectPwaInstallPlatform(androidQqBrowserUa, false), 'android-cn-vendor')
+  assert.equal(detectPwaInstallPlatform(androidQqInAppUa, false), 'in-app-webview')
+
+  for (const ua of [
+    'Mozilla/5.0 (Linux; Android 14) Mobile MicroMessenger/8.0',
+    'Mozilla/5.0 (Linux; Android 14) QQ/9.0 MQQBrowser/14.5',
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) Lark/7.0',
+    'Mozilla/5.0 (Linux; Android 14) Feishu/7.0',
+    'Mozilla/5.0 (Linux; Android 14) DingTalk/7.0',
+    'Mozilla/5.0 (Linux; Android 14) xhslink/1.0 Xiaohongshu',
+    'Mozilla/5.0 (Linux; Android 14) BytedanceWebview/1.0 aweme/30.0',
+    'Mozilla/5.0 (Linux; Android 14) Weibo/14.0',
+  ]) {
+    assert.equal(isInAppWebViewUserAgent(ua), true, ua)
+    assert.equal(detectPwaInstallPlatform(ua, false), 'in-app-webview', ua)
+  }
+
+  for (const platform of ['in-app-webview', 'ios-alt-browser', 'android-cn-vendor', 'other-mobile']) {
+    assert.equal(shouldOfferCopyLink(platform), true, platform)
+  }
+  for (const platform of ['native-prompt', 'ios-safari', 'android-firefox']) {
+    assert.equal(shouldOfferCopyLink(platform), false, platform)
+  }
 })
 
 test('isStandaloneDisplayMode & isPwaGatewayContext & snooze storage helpers handle sandbox gaps cleanly', () => {
@@ -77,6 +153,43 @@ test('isStandaloneDisplayMode & isPwaGatewayContext & snooze storage helpers han
   assert.equal(readPwaInstallSnooze(storage), until)
   map.set('dsh-pwa-install-snooze', 'not-a-number')
   assert.equal(readPwaInstallSnooze(storage), null)
+})
+
+test('zh and en locale key sets stay symmetric and carry the install guide / push fallback copy', () => {
+  assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort())
+  for (const key of [
+    'pwaInstallEntry',
+    'pwaInstallContinue',
+    'pwaInstallContinueHint',
+    'pwaInstallCopyLink',
+    'pwaInstallCopied',
+    'pwaInstallWebviewHint',
+    'pwaInstallIosAltStep1',
+    'pwaInstallFirefoxStep1',
+    'pwaInstallCnVendorHint',
+    'homeMenuTitle',
+  ]) {
+    assert.ok(typeof zh[key] === 'string' && zh[key].length > 0, `zh missing ${key}`)
+    assert.ok(typeof en[key] === 'string' && en[key].length > 0, `en missing ${key}`)
+  }
+})
+
+test('KMN-35: iOS non-Safari install guidance is no longer Safari-only and inject copy is softened', () => {
+  assert.equal(
+    zh.pwaInstallIosSafariHint,
+    '在 iOS 的 Chrome / Edge 等浏览器中，也可直接点地址栏「分享 → 添加到主屏幕」保存为桌面应用；如当前浏览器找不到该入口或遇到推送异常，可复制链接改用 Safari 添加。',
+  )
+  assert.equal(
+    en.pwaInstallIosSafariHint,
+    'On iOS 16.4+, Chrome and Edge also let you tap Share → "Add to Home Screen" directly. If that option is missing or push notifications misbehave, copy this link and add it from Safari instead.',
+  )
+  assert.equal(zh.pwaInstallIosAltStep1, '点按当前浏览器地址栏的「分享」按钮（或复制链接改用 Safari 打开）')
+  assert.equal(en.pwaInstallIosAltStep1, 'Tap the Share button in your current browser’s address bar (or copy the link and open it in Safari)')
+  assert.equal(zh.pwaInstallIosAltStep2, '向上滑动并选「添加到主屏幕」，再点右上角「添加」')
+  assert.equal(en.pwaInstallIosAltStep2, 'Scroll down, tap "Add to Home Screen", then tap "Add"')
+  const injectSrc = readFileSync(new URL('../pwa/inject.js', import.meta.url), 'utf8')
+  assert.ok(injectSrc.includes("iosBody: '在 iPhone 上，推送通知只对「添加到主屏幕」后的应用生效。请先通过浏览器分享菜单添加到主屏幕（推荐使用 Safari），再从主屏图标打开本页。'"))
+  assert.ok(injectSrc.includes("iosBody: 'On iPhone, push notifications only work for apps added to the Home Screen. First add this page to your Home Screen from your browser’s Share menu (Safari recommended), then open it from the Home Screen icon.'"))
 })
 
 test('gateway pairing page & mobile boot shell include first-load note in zh and en', async (t) => {

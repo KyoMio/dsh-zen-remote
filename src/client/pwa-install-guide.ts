@@ -2,7 +2,23 @@ const PWA_INSTALL_SNOOZE_KEY = 'dsh-pwa-install-snooze'
 
 export const PWA_INSTALL_SNOOZE_MS = 7 * 24 * 60 * 60 * 1000
 
-export type PwaInstallPlatform = 'native-prompt' | 'ios-safari' | 'ios-other' | 'other-mobile'
+export type PwaInstallPlatform =
+  | 'native-prompt'
+  | 'in-app-webview'
+  | 'ios-safari'
+  | 'ios-alt-browser'
+  | 'android-firefox'
+  | 'android-cn-vendor'
+  | 'other-mobile'
+
+const IN_APP_WEBVIEW_RE = /MicroMessenger|QQ\/|Qzone|Lark|Feishu|DingTalk|Xiaohongshu|XiaoHongShu|xhslink|discover\/|xhs|BytedanceWebview|aweme|Douyin|Weibo/i
+const IOS_ALT_BROWSER_RE = /CriOS|EdgiOS|FxiOS|OPiOS/i
+const ANDROID_CN_VENDOR_RE = /HuaweiBrowser|MiuiBrowser|XiaoMi|HeyTapBrowser|OPPO|VivoBrowser|Quark|UCBrowser|baidubrowser|MQQBrowser/i
+
+/** True when the User-Agent belongs to an in-app WebView (WeChat, QQ, Feishu, ...). */
+export function isInAppWebViewUserAgent(ua: string): boolean {
+  return IN_APP_WEBVIEW_RE.test(ua)
+}
 
 export interface StandaloneCheckWindow {
   matchMedia?: (query: string) => { matches?: boolean }
@@ -15,15 +31,19 @@ export interface PwaContextDocument {
   querySelector?: (selector: string) => unknown
 }
 
-export interface PwaInstallVisibilityInput {
+export interface PwaInstallEligibilityInput {
   phone: boolean
   desktopShell: boolean
   lanDevice?: string | undefined
   standalone: boolean
   pwaContext: boolean
   view: 'home' | 'session'
+}
+
+export interface PwaInstallVisibilityInput extends PwaInstallEligibilityInput {
   snoozedUntil: number | null
   now: number
+  manualOpen?: boolean
 }
 
 /** Detect whether the page is already running in an installed PWA / standalone window. */
@@ -61,22 +81,44 @@ export function detectPwaInstallPlatform(
   ua: string,
   hasDeferredPrompt: boolean,
 ): PwaInstallPlatform {
+  // In-app WebViews never install cleanly and can burn one-time pairing links;
+  // they always come first, even when a deferred prompt was captured.
+  if (isInAppWebViewUserAgent(ua)) return 'in-app-webview'
   if (hasDeferredPrompt) return 'native-prompt'
   if (/iPhone|iPad|iPod/i.test(ua)) {
-    const isSafari = /Safari/i.test(ua) && !/CriOS|FxiOS|EdgiOS|OPiOS|MicroMessenger|QQ\//i.test(ua)
-    return isSafari ? 'ios-safari' : 'ios-other'
+    if (IOS_ALT_BROWSER_RE.test(ua)) return 'ios-alt-browser'
+    return /Safari/i.test(ua) ? 'ios-safari' : 'other-mobile'
+  }
+  if (/Android/i.test(ua)) {
+    if (/Firefox\//i.test(ua)) return 'android-firefox'
+    if (ANDROID_CN_VENDOR_RE.test(ua)) return 'android-cn-vendor'
   }
   return 'other-mobile'
 }
 
-/** Decide whether the first-screen mobile PWA install prompt should render. */
-export function shouldShowPwaInstallGuide(input: PwaInstallVisibilityInput): boolean {
+/** Branches that recommend switching to Safari / Chrome and therefore offer one-click copy. */
+export function shouldOfferCopyLink(platform: PwaInstallPlatform): boolean {
+  return platform === 'in-app-webview'
+    || platform === 'ios-alt-browser'
+    || platform === 'android-cn-vendor'
+    || platform === 'other-mobile'
+}
+
+/** Common gate for both the first-screen prompt and the manual re-open entry. */
+export function isPwaInstallGuideEligible(input: PwaInstallEligibilityInput): boolean {
   if (!input.phone) return false
   if (input.desktopShell) return false
   if (input.lanDevice === 'desktop') return false
   if (!input.pwaContext) return false
   if (input.standalone) return false
   if (input.view !== 'home') return false
+  return true
+}
+
+/** Decide whether the mobile PWA install guide should render. Manual re-open bypasses snooze only. */
+export function shouldShowPwaInstallGuide(input: PwaInstallVisibilityInput): boolean {
+  if (!isPwaInstallGuideEligible(input)) return false
+  if (input.manualOpen === true) return true
   if (input.snoozedUntil !== null && input.now < input.snoozedUntil) return false
   return true
 }

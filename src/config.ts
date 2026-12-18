@@ -36,6 +36,10 @@ import z from '@deepseek-ai/schemastery'
 /** Where a resolved field value came from, in resolution order. */
 export type ConfigSource = 'env' | 'row' | 'file' | 'default'
 
+/** Built-in VAPID contact used when the user configures none. A routable
+ * address so iOS remote push works out of the box (KMN-39). */
+export const DEFAULT_VAPID_SUBJECT = 'mailto:support@zen-remote.com'
+
 /** Longest legal `serverName`, in characters. */
 const SERVER_NAME_MAX = 40
 
@@ -150,7 +154,7 @@ export const DEFAULTS: ZenRemoteConfig = {
   targetPort: undefined,
   rateLimit: 120,
   trustedProxies: '',
-  vapidSubject: 'mailto:admin@localhost',
+  vapidSubject: DEFAULT_VAPID_SUBJECT,
   lang: 'auto',
   pushEvents: 'agent/turn-stopping',
   pushDebounceMs: 15000,
@@ -174,6 +178,97 @@ export const DEFAULTS: ZenRemoteConfig = {
   hostedAutoApproveSameAccount: true,
   allowRemoteEnvironments: false,
   telemetryEnabled: true,
+}
+
+/** Where the effective VAPID subject comes from, in precedence order. */
+export type VapidSubjectStatus = 'configured' | 'oauth-auto' | 'hosted-fallback' | 'missing'
+
+const VAPID_DOMAIN_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/
+const VAPID_MAILTO_LOCAL = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+$/
+const VAPID_NON_ROUTABLE_TLDS = new Set(['localhost', 'local', 'invalid', 'example'])
+
+function isRoutableVapidHost(value: string): boolean {
+  if (value.length === 0 || value.length > 253) return false
+  const host = value.toLowerCase()
+  if (host === 'localhost' || host.endsWith('.localhost')) return false
+  const labels = host.split('.')
+  if (labels.length < 2) return false
+  for (const label of labels) {
+    if (!VAPID_DOMAIN_LABEL.test(label)) return false
+  }
+  const tld = labels[labels.length - 1] as string
+  if (/^\d+$/.test(tld)) return false
+  return !VAPID_NON_ROUTABLE_TLDS.has(tld)
+}
+
+/**
+ * RFC 8292 contact check shared with the gateway child
+ * (`lib/lan-gate-server.cjs`): a `mailto:` local@host address or an `https:`
+ * URL whose host is a routable multi-label public domain. Rejects empty or
+ * whitespace/control values, single-label hosts, `localhost` / `*.localhost`,
+ * `*.local`, `*.invalid`, `*.example`, IP literals and malformed URLs.
+ * `localhost` is judged on the host segment only, so
+ * `mailto:localhost-alert@example.com` stays valid.
+ */
+export function isRoutableVapidSubject(value: unknown): boolean {
+  if (typeof value !== 'string' || value === '') return false
+  if (/[\s\u0000-\u001f\u007f]/.test(value)) return false
+  if (value.startsWith('mailto:')) {
+    const address = value.slice('mailto:'.length)
+    const at = address.indexOf('@')
+    if (at <= 0 || at !== address.lastIndexOf('@') || at === address.length - 1) return false
+    const local = address.slice(0, at)
+    const host = address.slice(at + 1)
+    if (!VAPID_MAILTO_LOCAL.test(local)) return false
+    if (local.startsWith('.') || local.endsWith('.') || local.includes('..')) return false
+    return isRoutableVapidHost(host)
+  }
+  if (value.startsWith('https://')) {
+    let parsed: URL
+    try {
+      parsed = new URL(value)
+    } catch {
+      return false
+    }
+    if (parsed.protocol !== 'https:') return false
+    if (parsed.username !== '' || parsed.password !== '') return false
+    return isRoutableVapidHost(parsed.hostname)
+  }
+  return false
+}
+
+/**
+ * Classify the effective VAPID subject by precedence: explicit user config
+ * (env / row / file) wins when routable, then the official OAuth account
+ * email auto-fill, then the hosted gateway fallback. An explicit but invalid
+ * value is `missing` (never passed to web-push: the effective subject falls
+ * back to {@link DEFAULT_VAPID_SUBJECT}), while an unconfigured host resolves
+ * to the built-in routable default as `configured` so iOS push works without
+ * any setup.
+ */
+export function classifyVapidSubject(input: {
+  configured: unknown
+  configuredSource?: ConfigSource
+  oauthAuto?: unknown
+  hostedFallback?: unknown
+}): { status: VapidSubjectStatus; vapidSubject: string } {
+  const configured = typeof input.configured === 'string' ? input.configured : ''
+  const explicit = input.configuredSource === undefined
+    ? configured !== '' && configured !== DEFAULT_VAPID_SUBJECT
+    : input.configuredSource !== 'default'
+  if (explicit && isRoutableVapidSubject(configured)) {
+    return { status: 'configured', vapidSubject: configured }
+  }
+  if (typeof input.oauthAuto === 'string' && isRoutableVapidSubject(input.oauthAuto)) {
+    return { status: 'oauth-auto', vapidSubject: input.oauthAuto }
+  }
+  if (typeof input.hostedFallback === 'string' && isRoutableVapidSubject(input.hostedFallback)) {
+    return { status: 'hosted-fallback', vapidSubject: input.hostedFallback }
+  }
+  if (explicit && configured !== '') {
+    return { status: 'missing', vapidSubject: DEFAULT_VAPID_SUBJECT }
+  }
+  return { status: 'configured', vapidSubject: DEFAULT_VAPID_SUBJECT }
 }
 
 // --- per-field validators -------------------------------------------------
@@ -253,6 +348,16 @@ function serverNameOf(value: unknown): string | undefined {
  * domain, no whitespace) — enough to keep a typo out of the ACME account,
  * not a full RFC 5322 parser. */
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+
+/** Build the `mailto:` VAPID subject for an OAuth account email, or undefined
+ * when the address cannot serve as a routable RFC 8292 contact. */
+export function vapidSubjectFromEmail(email: unknown): string | undefined {
+  if (typeof email !== 'string') return undefined
+  const trimmed = email.trim()
+  if (!EMAIL_PATTERN.test(trimmed)) return undefined
+  const subject = `mailto:${trimmed}`
+  return isRoutableVapidSubject(subject) ? subject : undefined
+}
 
 function acmeEmail(value: unknown): string | undefined {
   return typeof value === 'string' && EMAIL_PATTERN.test(value) ? value : undefined

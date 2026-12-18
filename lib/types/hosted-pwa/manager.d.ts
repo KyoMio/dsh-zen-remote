@@ -1,6 +1,6 @@
 import { isOfficialGatewayHost } from '../peer/crypto.js';
 export { isOfficialGatewayHost };
-import { type HostedPwaGuidance, type HostedPwaTunnelMode } from './guidance.js';
+import { type HostedIceServer, type HostedPwaGuidance, type HostedPwaTunnelMode } from './guidance.js';
 export interface HostedAssignment {
     enabled: boolean;
     mode?: HostedPwaTunnelMode;
@@ -21,6 +21,7 @@ export interface HostedAssignment {
     statusUrl?: string;
     vapidSubject?: string;
     stunServers?: string[];
+    iceServers?: HostedIceServer[];
 }
 export interface HostedCertOrder {
     orderId: string;

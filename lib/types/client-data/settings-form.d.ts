@@ -48,8 +48,17 @@ export interface GatewayStatus {
     devices?: AdminDevice[];
     pairing?: AdminPairing | null;
     pushSubscriptions?: number;
+    vapidSubject?: string;
+    vapidSubjectStatus?: VapidSubjectStatus;
     hosted?: GatewayHostedStatus | null;
 }
+export type VapidSubjectStatus = 'configured' | 'oauth-auto' | 'hosted-fallback' | 'missing';
+/** Client-side mirror of the host/gateway RFC 8292 contact check
+ * (`src/config.ts`, `lib/lan-gate-server.cjs`): a routable `mailto:` or
+ * `https://` subject, rejecting empty/whitespace values, single-label hosts,
+ * `localhost`/`*.localhost`, `*.local`, `*.invalid`, `*.example`, IP literals
+ * and malformed URLs. `localhost` is judged on the host segment only. */
+export declare function isRoutableVapidSubject(value: unknown): boolean;
 export interface AdminStatusBody {
     ok?: boolean;
     gateway?: GatewayStatus | null;
@@ -59,6 +68,8 @@ export interface AdminStatusBody {
         values?: Record<string, unknown>;
         sources?: Record<string, string>;
     };
+    vapidSubjectStatus?: VapidSubjectStatus;
+    vapidSubject?: string;
     ingressMode?: unknown;
     viaGateway?: boolean;
     peerOverview?: {
@@ -253,6 +264,13 @@ export interface PeerStatusView {
         relayId: string;
         name?: string;
         rttMs: number | null;
+        p50Ms?: number;
+        rttvarMs?: number;
+        lossRate?: number;
+        scoreMs?: number;
+        vantageMismatch?: boolean;
+        stickyPenaltyMs?: number;
+        ejected?: boolean;
     }>;
     maxPeers: number | undefined;
     /** PC-11a: this machine's EFFECTIVE remote-mount cap, verbatim from the
@@ -541,6 +559,8 @@ export interface SettingsView {
     gatewayTarget: string | undefined;
     gatewayStatus: number | null;
     gatewayAbnormal: boolean;
+    vapidSubjectStatus: VapidSubjectStatus;
+    vapidSubject: string;
     fields: Record<SettingsFieldName, SettingsFieldView>;
     devices: SettingsDeviceView[];
     pairing: SettingsPairingView | null;

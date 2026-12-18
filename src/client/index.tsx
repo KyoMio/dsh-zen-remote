@@ -47,6 +47,7 @@ import { BETTER_SIDEBAR_CLUES_RULE } from './adapter-rules/better-sidebar-clues.
 import { installRemoteSessionGuard } from './effects/remote-session.ts'
 import { installModelGroupSide } from './effects/model-group-side.ts'
 import { installRemoteWorkspaceVisibility } from './effects/remote-workspace-visibility.ts'
+import { installRemoteWorkspaceSidebar } from './effects/remote-workspace-sidebar.ts'
 import { mountLegacyGatewayUpgradePrompt } from './effects/legacy-gateway-prompt.ts'
 import { DeliverableDownload, DocumentDownload } from './RemoteFileDownload.tsx'
 import { createSaveRemoteFile } from './remote-file-save.ts'
@@ -223,6 +224,13 @@ export function apply(ctx: ClientContext): void {
   // 内的子客户端 / 节点端同样生效；新建会话选工作区菜单（role="menu"）
   // 不受影响，仍可见全部工作区。
   installRemoteWorkspaceVisibility(ctx)
+  // KMN-38 桌面侧栏远程工作区增强（方案 A）：不改宿主原生树结构，只在
+  // client / peer 角色且满足桌面范围（Electron 桌面壳任意宽度，或浏览器
+  // 桌面断点 >= 1024px）下给远程工作区行加主机胶囊与右侧在线状态指示、
+  // 分组计数头与会话相对时间；host 角色、手机与 768-1023px 平板抽屉、
+  // 以及无远程行时零写入。同样必须在桌面门之前挂载，桌面壳内的子客户端
+  // / 节点端同样生效。
+  installRemoteWorkspaceSidebar(ctx)
   if (!viaGateway) mountLegacyGatewayUpgradePrompt(ctx)
 
   // 2.2.6 远程会话产物下载：子客户端最常见的诉求是「把服务端工作区里刚产出的

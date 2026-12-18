@@ -261,8 +261,8 @@ test('MS-6: parseRemoteStatusBody, resolveServerStatusView, describeRemoteStatus
 
   assert.equal(resolveServerStatusView(view, 'zr~aaaa1111~s1'), view.servers.aaaa1111)
   assert.equal(resolveServerStatusView(view, 'zr~bbbb2222~s2'), view.servers.bbbb2222)
-  assert.equal(resolveServerStatusView(view, 'zr~cccc3333~x'), view)
-  assert.equal(resolveServerStatusView(view, 'session-local'), view)
+  assert.equal(resolveServerStatusView(view, 'zr~cccc3333~x'), undefined)
+  assert.equal(resolveServerStatusView(view, 'session-local'), undefined)
   assert.equal(resolveServerStatusView(view, undefined), view)
   assert.equal(resolveServerStatusView(view), view)
   assert.equal(resolveServerStatusView(undefined, 'zr~aaaa1111~s1'), undefined)
@@ -273,7 +273,7 @@ test('MS-6: parseRemoteStatusBody, resolveServerStatusView, describeRemoteStatus
   assert.deepEqual(describeRemoteStatus(view, tKey, 'zr~aaaa1111~s1'), { state: 'online', hoverText: '#remoteStatusOnline' })
   assert.deepEqual(describeRemoteStatus(view, tKey, 'zr~bbbb2222~s2'), { state: 'offline', hoverText: '#remoteStatusOffline' })
   assert.deepEqual(describeRemoteStatus(view, tKey), { state: 'online', hoverText: '#remoteStatusOnline' })
-  assert.deepEqual(describeRemoteStatus(view, tKey, 'zr~cccc3333~x'), { state: 'online', hoverText: '#remoteStatusOnline' })
+  assert.deepEqual(describeRemoteStatus(view, tKey, 'zr~cccc3333~x'), { state: 'offline', hoverText: '#remoteStatusOffline' })
   assert.deepEqual(describeRemoteStatus(undefined, tKey, 'zr~aaaa1111~s1'), { state: 'offline', hoverText: '#remoteStatusOffline' })
 
   const mismatched = parseRemoteStatusBody({
@@ -328,13 +328,70 @@ test('PB-14 & MS-6: bridgedPlugins parsing, shouldStampBridgeAttribute, and shou
   assert.equal(shouldStampBridgeForSession(msView, 'zr~aaaa1111~s1', 'dsh-better-sidebar'), true)
   assert.equal(shouldStampBridgeForSession(msView, 'zr~bbbb2222~s2', 'dsh-better-sidebar'), false)
   assert.equal(shouldStampBridgeForSession(msView, 'zr~aaaa1111~s1', 'other-panel'), false)
-  assert.equal(shouldStampBridgeForSession(msView, 'zr~cccc3333~x', 'dsh-better-sidebar'), true)
+  assert.equal(shouldStampBridgeForSession(msView, 'zr~cccc3333~x', 'dsh-better-sidebar'), false)
   assert.equal(shouldStampBridgeForSession(msView, undefined, 'dsh-better-sidebar'), true)
-  assert.equal(shouldStampBridgeForSession(msView, 'session-local', 'dsh-better-sidebar'), true)
+  assert.equal(shouldStampBridgeForSession(msView, 'session-local', 'dsh-better-sidebar'), false)
   assert.equal(shouldStampBridgeForSession(undefined, 'zr~aaaa1111~s1', 'dsh-better-sidebar'), false)
 
   const legacy = parseRemoteStatusBody({ state: 'online', bridgedPlugins: ['dsh-better-sidebar'] }, 1)
   assert.equal(shouldStampBridgeForSession(legacy, 'zr~aaaa1111~s1', 'dsh-better-sidebar'), true)
+})
+
+test('M28: explicit empty servers map never falls back for a virtual session status or bridge stamp', async () => {
+  const {
+    parseRemoteStatusBody,
+    resolveServerStatusView,
+    describeRemoteStatus,
+    shouldStampBridgeForSession,
+  } = await importStore()
+  const view = parseRemoteStatusBody({
+    state: 'online',
+    versionMismatch: false,
+    serverName: 'ServerA',
+    closed: {},
+    bridgedPlugins: ['dsh-better-sidebar'],
+    servers: {},
+  }, 1_700_000_000_000)
+  assert.equal(view.hasServersMap, true)
+  assert.equal(view.state, 'online')
+  assert.deepEqual(view.bridgedPlugins, ['dsh-better-sidebar'])
+
+  const virtualB = 'zr~bbbb2222~srv-b'
+  assert.equal(resolveServerStatusView(view, virtualB), undefined)
+  assert.equal(resolveServerStatusView(view, 'srv-b'), undefined)
+  assert.deepEqual(describeRemoteStatus(view, tKey, virtualB), { state: 'offline', hoverText: '#remoteStatusOffline' })
+  assert.equal(shouldStampBridgeForSession(view, virtualB, 'dsh-better-sidebar'), false)
+  assert.equal(resolveServerStatusView(view, 'session-local'), undefined)
+  assert.equal(shouldStampBridgeForSession(view, 'session-local', 'dsh-better-sidebar'), false)
+
+  // A populated map also stays strict for a server it does not contain.
+  const populated = parseRemoteStatusBody({
+    state: 'online',
+    versionMismatch: false,
+    serverName: 'ServerA',
+    closed: {},
+    bridgedPlugins: ['dsh-better-sidebar'],
+    servers: {
+      bbbb2222: { state: 'online', versionMismatch: false, serverName: 'ServerB', bridgedPlugins: [] },
+    },
+  }, 1_700_000_000_000)
+  assert.equal(resolveServerStatusView(populated, 'zr~cccc3333~srv-c'), undefined)
+  assert.deepEqual(describeRemoteStatus(populated, tKey, 'zr~cccc3333~srv-c'), {
+    state: 'offline',
+    hoverText: '#remoteStatusOffline',
+  })
+  assert.equal(shouldStampBridgeForSession(populated, 'zr~cccc3333~srv-c', 'dsh-better-sidebar'), false)
+  assert.equal(shouldStampBridgeForSession(populated, virtualB, 'dsh-better-sidebar'), false)
+
+  // Only a legacy body without a servers map keeps the top-level fallback.
+  const legacy = parseRemoteStatusBody({
+    state: 'online',
+    closed: {},
+    bridgedPlugins: ['dsh-better-sidebar'],
+  }, 1_700_000_000_000)
+  assert.equal(legacy.hasServersMap, false)
+  assert.equal(resolveServerStatusView(legacy, virtualB), legacy)
+  assert.equal(shouldStampBridgeForSession(legacy, virtualB, 'dsh-better-sidebar'), true)
 })
 
 test('MS-6: switching remote A to remote B re-judges the bridge stamp without a new poll', async (t) => {

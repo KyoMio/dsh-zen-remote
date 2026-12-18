@@ -21,9 +21,17 @@
       unsupportedPush: '当前浏览器不支持 Web Push 通知',
       denied: '通知权限已被拒绝，请到浏览器/系统的站点设置里重新允许',
       failed: '开启失败：',
-      cardTitle: '🔔 任务完成提醒',
+      pushUnavailableTitle: '推送暂不可用',
+      pushReasonUnsupported: '当前浏览器不支持 Web Push，或尚未把页面添加到主屏幕。',
+      pushReasonChannelUnreachable: '无法连接推送通道（常见于无 Google 服务的安卓设备或网络受限环境）。',
+      pushReasonPermissionDenied: '通知权限已被拒绝，请到浏览器或系统的站点设置里重新允许。',
+      pushReasonVapidInvalid: '服务器推送配置无效（VAPID 公钥或联系地址不合法）。请打开 DSH 设置 → Zen Remote → 推送，把「推送联系人」设为真实邮箱（mailto:you@example.com）。',
+      pushReasonVapidMissing: '服务器推送联系人配置无效（如 localhost 或格式错误），当前已自动回退使用内置默认联系人（mailto:support@zen-remote.com）以保持 iOS 推送可用。请打开 DSH 设置 → Zen Remote → 推送，把「推送联系人」修正为真实邮箱（mailto:you@example.com），或留空恢复默认。',
+      pushBrowserGuidance: '建议改用系统浏览器（Safari / Chrome）打开并添加到主屏幕后再开启推送；推送不可用期间，应用内前台提醒会继续工作。',
+      pushReminderBody: '智能体已完成当前任务',
+      cardTitle: '任务完成提醒',
       cardBody: '开启后，智能体干完活会推送通知到这台设备，即使你切到别的 App。通知不含对话内容。',
-      iosBody: '在 iPhone 上，推送通知只对「添加到主屏幕」后的应用生效。请先用 Safari 的分享菜单添加到主屏幕，再从主屏图标打开本页。',
+      iosBody: '在 iPhone 上，推送通知只对「添加到主屏幕」后的应用生效。请先通过浏览器分享菜单添加到主屏幕（推荐使用 Safari），再从主屏图标打开本页。',
       on: '开启',
       off: '暂不',
       close: '知道了',
@@ -35,16 +43,26 @@
       edgeOutage: '暂时无法连接，请稍后重试',
       paused: '托管接入已暂停，请检查电脑端状态',
       authLost: '配对已失效，请重新配对',
-      pair: '重新配对'
+      pair: '重新配对',
+      updateAvailable: '发现新版本',
+      refresh: '刷新'
     },
     en: {
       unsupported: 'This browser does not support push notifications',
       unsupportedPush: 'This browser does not support Web Push notifications',
       denied: 'Notification permission was denied. Please allow it again in the browser or system site settings.',
       failed: 'Enable failed: ',
-      cardTitle: '🔔 Task Completion Reminder',
+      pushUnavailableTitle: 'Push unavailable',
+      pushReasonUnsupported: 'This browser does not support Web Push, or the page has not been added to the Home Screen yet.',
+      pushReasonChannelUnreachable: 'Cannot reach the push channel (common on Android devices without Google services or on restricted networks).',
+      pushReasonPermissionDenied: 'Notification permission was denied. Please allow it again in the browser or system site settings.',
+      pushReasonVapidInvalid: 'The server push configuration is invalid (VAPID public key or contact subject). Open DSH Settings → Zen Remote → Push and set "Push contact" to a real email (mailto:you@example.com).',
+      pushReasonVapidMissing: 'The server push contact is invalid (for example localhost or a malformed address). The built-in default contact (mailto:support@zen-remote.com) is used automatically so iOS push keeps working. Open DSH Settings → Zen Remote → Push and fix "Push contact" to a real email (mailto:you@example.com), or clear it to restore the default.',
+      pushBrowserGuidance: 'Open this page in your system browser (Safari / Chrome), add it to the Home Screen, and enable push again. In-app foreground reminders keep working while push is unavailable.',
+      pushReminderBody: 'Your agent finished the current task',
+      cardTitle: 'Task Completion Reminder',
       cardBody: 'When enabled, the agent will push a notification to this device when it finishes work, even if you switch to another app. Notifications do not include conversation content.',
-      iosBody: 'On iPhone, push notifications only work for apps added to the Home Screen. First use Safari’s Share menu to add this page to the Home Screen, then open it from the Home Screen icon.',
+      iosBody: 'On iPhone, push notifications only work for apps added to the Home Screen. First add this page to your Home Screen from your browser’s Share menu (Safari recommended), then open it from the Home Screen icon.',
       on: 'Enable',
       off: 'Not now',
       close: 'Got it',
@@ -56,7 +74,9 @@
       edgeOutage: 'Unable to connect. Please try again later.',
       paused: 'Hosted access is paused. Check your computer.',
       authLost: 'Your pairing has expired. Pair this device again.',
-      pair: 'Pair again'
+      pair: 'Pair again',
+      updateAvailable: 'Update available',
+      refresh: 'Refresh'
     }
   }[LANG]
 
@@ -119,7 +139,7 @@
         var active = (readyReg && readyReg.active) || navigator.serviceWorker.controller
         if (active && typeof active.postMessage === 'function') {
           var entry = typeof document.querySelector === 'function' && document.querySelector('script[type="module"][src]')
-          active.postMessage({ type: 'dsh-warm-shell', entry: entry && entry.src })
+          active.postMessage({ type: 'dsh-warm-shell', entry: entry && entry.src, bootSig: currentBootSig() })
         }
       }).catch(function (err) {
         console.warn('[dsh-pwa] SW registration failed:', err)
@@ -230,18 +250,73 @@
 
   var BOOT_ID = ['dsh', 'zen', 'boot'].join('-')
   var retrySearch = '?__dsh_pwa_retry=1'
+  var entryRetrySearch = '?__dsh_pwa_retry=2'
   var retryStarted = false
   var userInteracted = false
   var entryFailed = false
 
   function isRetryNavigation() {
-    return window.location && /(?:^\?|&)__dsh_pwa_retry=1(?:&|$)/.test(window.location.search)
+    return window.location && /(?:^\?|&)__dsh_pwa_retry=(?:1|2)(?:&|$)/.test(window.location.search)
   }
 
-  function retryFromNetwork() {
+  function retryFromNetwork(search) {
     if (window.location && typeof window.location.replace === 'function') {
-      window.location.replace('/' + retrySearch)
+      window.location.replace('/' + (search || retrySearch))
     }
+  }
+
+  function currentBootSig() {
+    try {
+      var graph = window.__DSH_BOOT__
+      if (!graph || typeof graph !== 'object' || !Array.isArray(graph.entries) || !Array.isArray(graph.batches)) return ''
+      var entries = []
+      for (var i = 0; i < graph.entries.length; i++) {
+        var row = graph.entries[i]
+        entries.push([String(row && row.id || ''), String(row && row.rev || ''), String(row && row.url || '')])
+      }
+      var batches = []
+      for (var j = 0; j < graph.batches.length; j++) {
+        var batch = graph.batches[j]
+        var ids = []
+        if (batch && Array.isArray(batch.entries)) {
+          for (var k = 0; k < batch.entries.length; k++) ids.push(String(batch.entries[k]))
+        }
+        batches.push([String(batch && batch.phase || ''), String(batch && batch.url || ''), String(batch && batch.rev || ''), ids])
+      }
+      var release = graph.release && typeof graph.release === 'object'
+        ? [String(graph.release.version || ''), String(graph.release.commit || '')]
+        : null
+      return JSON.stringify({
+        rev: typeof graph.rev === 'string' ? graph.rev : '',
+        release: release,
+        entries: entries,
+        batches: batches
+      })
+    } catch (e) { return '' }
+  }
+
+  var shellRecheckAt = 0
+  function requestShellRecheck() {
+    if (authLost || !('serviceWorker' in navigator)) return
+    var now = Date.now()
+    if (shellRecheckAt > 0 && now - shellRecheckAt < 2000) return
+    shellRecheckAt = now
+    var entryEl = typeof document.querySelector === 'function' ? document.querySelector('script[type="module"][src]') : null
+    var payload = {
+      type: 'dsh-warm-shell',
+      entry: entryEl && entryEl.src ? String(entryEl.src) : '',
+      bootSig: currentBootSig()
+    }
+    function send(active) {
+      if (active && typeof active.postMessage === 'function') active.postMessage(payload)
+    }
+    try {
+      var active = (window.__DSH_PWA__ && window.__DSH_PWA__.reg && window.__DSH_PWA__.reg.active) || navigator.serviceWorker.controller
+      if (active) { send(active); return }
+      if (navigator.serviceWorker.ready && typeof navigator.serviceWorker.ready.then === 'function') {
+        navigator.serviceWorker.ready.then(function (reg) { send(reg && reg.active) }).catch(function () {})
+      }
+    } catch (e) {}
   }
 
   // Retain the gateway's element when detached. A later blank page or a
@@ -326,7 +401,7 @@
       if (!retryStarted && !isRetryNavigation()) {
         retryStarted = true
         reportPwaDiag('boot-failed', entryFailed ? 'entry' : 'plugins')
-        retryFromNetwork()
+        retryFromNetwork(entryFailed ? entryRetrySearch : retrySearch)
       }
       return
     }
@@ -336,20 +411,184 @@
     else showBoot(waitPhase, waitPhase === 'starting' ? bootShell.initial : T[waitPhase])
   }
 
-  function handleShellUpdatedReload(entryChanged) {
-    if (!isNonDesktop || isDesktopWidth() || authLost || retryStarted || isRetryNavigation()) return
-    if (isRealUiMounted()) {
-      if (!entryChanged || userInteracted || !document.querySelector('[data-mobile-nav="home"][aria-hidden="false"]')) return
+  var pendingShellUpdate = false
+  var updateBanner = null
+  var pendingShellWatcher = null
+  var UPDATE_BANNER_CSS =
+    '#dsh-zen-update-banner{position:fixed;top:max(8px,env(safe-area-inset-top));left:max(8px,env(safe-area-inset-left));right:max(8px,env(safe-area-inset-right));z-index:2147483008;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 10px 8px 14px;border-radius:12px;border:1px solid rgba(15,17,21,.12);background:rgba(255,255,255,.96);color:#111318;font:13px/1.4 -apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.14);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}' +
+    '#dsh-zen-update-banner button{appearance:none;border:0;border-radius:999px;padding:6px 14px;min-height:32px;background:#3D5CFF;color:#fff;font:inherit;font-weight:600;cursor:pointer;touch-action:manipulation}' +
+    '@media (prefers-color-scheme:dark){#dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}#dsh-zen-update-banner button{background:#8299ff;color:#151517}}' +
+    'html[data-ds-theme-source="light"] #dsh-zen-update-banner{background:rgba(255,255,255,.96);color:#111318;border-color:rgba(15,17,21,.12)}html[data-ds-theme-source="light"] #dsh-zen-update-banner button{background:#3D5CFF;color:#fff}' +
+    'html[data-ds-theme-source="dark"] #dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}html[data-ds-theme-source="dark"] #dsh-zen-update-banner button{background:#8299ff;color:#151517}' +
+    '@media (min-width:1024px){#dsh-zen-update-banner{display:none!important}}'
+  var NOTIF_BELL_SVG =
+    '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/>' +
+    '<path d="M13.73 21a2 2 0 0 1-3.46 0"/>' +
+    '</svg>'
+  var NOTIF_THEME_LIGHT =
+    '--n-bg:rgba(255,255,255,.97);--n-border:rgba(15,17,21,.10);--n-fg:#111318;--n-sub:#5c6470;' +
+    '--n-shadow:0 12px 32px rgba(15,17,21,.12);--n-badge-bg:rgba(61,92,255,.10);--n-badge-fg:#3D5CFF;' +
+    '--n-primary-bg:#111318;--n-primary-fg:#fff;--n-secondary-bg:rgba(15,17,21,.06);--n-secondary-fg:#111318'
+  var NOTIF_THEME_DARK =
+    '--n-bg:rgba(28,31,38,.96);--n-border:rgba(255,255,255,.12);--n-fg:#f4f5f7;--n-sub:#a3aab8;' +
+    '--n-shadow:0 12px 34px rgba(0,0,0,.48);--n-badge-bg:rgba(130,153,255,.16);--n-badge-fg:#8299ff;' +
+    '--n-primary-bg:#f4f5f7;--n-primary-fg:#111318;--n-secondary-bg:rgba(255,255,255,.09);--n-secondary-fg:#f4f5f7'
+  var NOTIF_HINT_CSS =
+    '#dsh-pwa-notif-hint,#dsh-pwa-foreground-reminder{' + NOTIF_THEME_LIGHT + '}' +
+    '#dsh-pwa-notif-hint{position:fixed;left:max(12px,env(safe-area-inset-left));right:max(12px,env(safe-area-inset-right));bottom:max(96px,calc(env(safe-area-inset-bottom) + 96px));z-index:2147483005;max-width:420px;margin:0 auto;box-sizing:border-box;padding:16px;border:1px solid var(--n-border);border-radius:16px;background:var(--n-bg);color:var(--n-fg);font:13px/1.55 -apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;box-shadow:var(--n-shadow);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}' +
+    '#dsh-pwa-notif-hint .dsh-pwa-notif-head{display:flex;align-items:center;gap:10px;margin-bottom:8px}' +
+    '#dsh-pwa-notif-hint .dsh-pwa-notif-badge{flex:none;width:32px;height:32px;border-radius:10px;display:grid;place-items:center;background:var(--n-badge-bg);color:var(--n-badge-fg)}' +
+    '#dsh-pwa-notif-hint .dsh-pwa-notif-badge svg{width:17px;height:17px;display:block}' +
+    '#dsh-pwa-notif-hint .dsh-pwa-notif-title{flex:1 1 auto;min-width:0;color:var(--n-fg);font-size:15px;font-weight:650;line-height:1.35}' +
+    '#dsh-pwa-notif-hint .dsh-pwa-notif-body{color:var(--n-sub);font-size:13px;line-height:1.55}' +
+    '#dsh-pwa-notif-hint .dsh-pwa-notif-actions{display:flex;gap:10px;margin-top:14px}' +
+    '#dsh-pwa-notif-hint button.dsh-pwa-notif-btn{appearance:none;-webkit-appearance:none;flex:1 1 0;min-height:40px;padding:0 14px;border:0;border-radius:11px;font:inherit;font-size:13.5px;font-weight:600;line-height:1.2;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent}' +
+    '#dsh-pwa-notif-hint button.dsh-pwa-notif-primary{background:var(--n-primary-bg);color:var(--n-primary-fg)}' +
+    '#dsh-pwa-notif-hint button.dsh-pwa-notif-secondary{background:var(--n-secondary-bg);color:var(--n-secondary-fg);font-weight:500}' +
+    '#dsh-pwa-notif-hint button.dsh-pwa-notif-btn:active{opacity:.82}' +
+    '#dsh-pwa-foreground-reminder{position:fixed;left:max(12px,env(safe-area-inset-left));right:max(12px,env(safe-area-inset-right));bottom:max(96px,calc(env(safe-area-inset-bottom) + 96px));z-index:2147483004;max-width:420px;margin:0 auto;box-sizing:border-box;display:flex;align-items:center;gap:10px;padding:12px 14px;border:1px solid var(--n-border);border-radius:14px;background:var(--n-bg);color:var(--n-fg);font:13px/1.5 -apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;box-shadow:var(--n-shadow);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}' +
+    '#dsh-pwa-foreground-reminder .dsh-pwa-notif-badge{flex:none;width:28px;height:28px;border-radius:9px;display:grid;place-items:center;background:var(--n-badge-bg);color:var(--n-badge-fg)}' +
+    '#dsh-pwa-foreground-reminder .dsh-pwa-notif-badge svg{width:15px;height:15px;display:block}' +
+    '#dsh-pwa-foreground-reminder .dsh-pwa-notif-reminder-text{flex:1 1 auto;min-width:0;color:var(--n-fg)}' +
+    '@media (prefers-color-scheme:dark){#dsh-pwa-notif-hint,#dsh-pwa-foreground-reminder{' + NOTIF_THEME_DARK + '}}' +
+    'html[data-ds-theme-source="light"] #dsh-pwa-notif-hint,html[data-ds-theme-source="light"] #dsh-pwa-foreground-reminder{' + NOTIF_THEME_LIGHT + '}' +
+    'html[data-ds-theme-source="dark"] #dsh-pwa-notif-hint,html[data-ds-theme-source="dark"] #dsh-pwa-foreground-reminder{' + NOTIF_THEME_DARK + '}'
+  function ensureNotifStyle() {
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') return
+    if (typeof document.getElementById === 'function' && document.getElementById('dsh-pwa-notif-style')) return
+    var style = document.createElement('style')
+    style.id = 'dsh-pwa-notif-style'
+    style.textContent = NOTIF_HINT_CSS
+    var parent = document.head || document.body
+    if (parent && typeof parent.appendChild === 'function') {
+      parent.appendChild(style)
     }
+  }
+
+  function isIdleOnHome() {
+    if (!isRealUiMounted()) return false
+    var home = typeof document.querySelector === 'function' ? document.querySelector('[data-mobile-nav="home"]') : null
+    if (!home || home.getAttribute('aria-hidden') === 'true') return false
+    if (home.getAttribute('aria-busy') === 'true') return false
+    if (typeof home.querySelector === 'function' && home.querySelector('[data-mobile-nav="home-loading"]')) return false
+    var active = document.activeElement
+    if (active && active !== document.body) {
+      var tag = String(active.tagName || '').toUpperCase()
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || active.isContentEditable) return false
+    }
+    return true
+  }
+
+  function reloadOnce() {
     try {
       if (typeof sessionStorage !== 'undefined' && typeof sessionStorage.getItem === 'function') {
         var prevAt = Number(sessionStorage.getItem('dsh_shell_reload_at') || 0)
-        if (prevAt > 0 && Date.now() - prevAt < 15000) return
+        if (prevAt > 0 && Date.now() - prevAt < 15000) return false
         sessionStorage.setItem('dsh_shell_reload_at', String(Date.now()))
       }
     } catch (e) {}
     retryStarted = true
     retryFromNetwork()
+    return true
+  }
+
+  function hideUpdateBanner() {
+    if (updateBanner && updateBanner.parentNode) updateBanner.remove()
+    updateBanner = null
+  }
+
+  function showUpdateBanner() {
+    if (!isNonDesktop || isDesktopWidth() || authLost) return
+    if (updateBanner && updateBanner.parentNode) return
+    var existing = typeof document.getElementById === 'function' ? document.getElementById('dsh-zen-update-banner') : null
+    if (existing) {
+      updateBanner = existing
+      return
+    }
+    if (!document.body || typeof document.createElement !== 'function') return
+    if (typeof document.getElementById === 'function' && !document.getElementById('dsh-zen-update-banner-style')) {
+      var style = document.createElement('style')
+      style.id = 'dsh-zen-update-banner-style'
+      style.textContent = UPDATE_BANNER_CSS
+      if (document.head && typeof document.head.appendChild === 'function') document.head.appendChild(style)
+    }
+    var el = document.createElement('div')
+    el.id = 'dsh-zen-update-banner'
+    el.setAttribute('role', 'status')
+    el.setAttribute('aria-live', 'polite')
+    var label = document.createElement('span')
+    label.textContent = T.updateAvailable
+    var button = document.createElement('button')
+    button.type = 'button'
+    button.setAttribute('data-act', 'refresh')
+    button.textContent = T.refresh
+    if (typeof button.addEventListener === 'function') {
+      button.addEventListener('click', function () {
+        if (reloadOnce()) {
+          pendingShellUpdate = false
+          hideUpdateBanner()
+        }
+      })
+    }
+    el.appendChild(label)
+    el.appendChild(button)
+    document.body.appendChild(el)
+    updateBanner = el
+  }
+
+  function maybeReloadPendingShell() {
+    if (!pendingShellUpdate || authLost || retryStarted || isRetryNavigation()) return
+    if (isDesktopWidth() || !isIdleOnHome()) return
+    if (reloadOnce()) {
+      pendingShellUpdate = false
+      hideUpdateBanner()
+    }
+  }
+
+  function startPendingShellWatcher() {
+    if (pendingShellWatcher) return
+    pendingShellWatcher = true
+    if (typeof MutationObserver === 'function') {
+      try {
+        var observer = new MutationObserver(maybeReloadPendingShell)
+        var root = document.getElementById('root')
+        if (root) observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-hidden', 'aria-busy', 'data-mobile-nav'] })
+      } catch (e) {}
+    }
+    if (typeof setInterval === 'function') {
+      var timer = setInterval(function () {
+        if (!pendingShellUpdate) {
+          clearInterval(timer)
+          pendingShellWatcher = false
+          return
+        }
+        maybeReloadPendingShell()
+      }, 1000)
+    }
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('visibilitychange', maybeReloadPendingShell)
+      window.addEventListener('popstate', maybeReloadPendingShell)
+    }
+  }
+
+  function handleShellUpdatedReload(entryChanged) {
+    if (!isNonDesktop || isDesktopWidth() || authLost || retryStarted || isRetryNavigation()) return
+    if (!isRealUiMounted()) {
+      // A freshly streamed launch already carries the verified tail; a stale
+      // pre-mount tab still recovers with the guarded reload.
+      if (window.__DSH_PWA__ && window.__DSH_PWA__.shellChecked) return
+      if (reloadOnce()) return
+    } else if (isIdleOnHome()) {
+      if (reloadOnce()) {
+        pendingShellUpdate = false
+        hideUpdateBanner()
+        return
+      }
+    }
+    pendingShellUpdate = true
+    showUpdateBanner()
+    startPendingShellWatcher()
   }
 
   function installBootConnectionGuard() {
@@ -383,7 +622,19 @@
       else if (bootShell && bootShell.el.parentNode) showBoot('issue', connectionIssue() || T.bootFailed)
     }
     window.addEventListener('offline', syncConnection)
-    window.addEventListener('online', syncConnection)
+    window.addEventListener('online', function () {
+      syncConnection()
+      requestShellRecheck()
+    })
+    if (typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible') requestShellRecheck()
+      })
+    }
+    window.addEventListener('dsh-pwa:connection-state', function (ev) {
+      var phase = ev && ev.detail && ev.detail.phase
+      if (phase === 'direct' || phase === 'road-b' || phase === 'connected' || phase === 'ready') requestShellRecheck()
+    })
     window.addEventListener('dsh-pwa:revalidation-status', function (ev) {
       var detail = ev && ev.detail
       if (!detail) return
@@ -391,6 +642,7 @@
       else if (detail.status === 'unreachable') unreachableReason = detail.reason || ''
       else return
       syncConnection()
+      if (detail.status === 'reachable') requestShellRecheck()
     })
     if (typeof MutationObserver === 'function') {
       guardObserver = new MutationObserver(syncBootGuardState)
@@ -495,10 +747,187 @@
     }
   }
 
+  // Deliberately NOT gated on device kind: a device left at the default
+  // "auto" carries no data-lan-device attribute, and desktop browsers do
+  // Web Push too. Gating this on isPhone silently disabled push for every
+  // device that was never explicitly marked as a phone.
+  var pushSupported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window
+  var SNOOZE_KEY = 'dsh-pwa-notif-snooze'
+  var SNOOZE_MS = 7 * 24 * 3600 * 1000
+  // iOS grants Web Push only to home-screen installs, never to a Safari tab.
+  var isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent)
+  var isStandalone = window.navigator.standalone === true ||
+    (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
+
+  function pushError(reason, message) {
+    var err = new Error(message || reason)
+    err.pushReason = reason
+    return err
+  }
+
+  function pushContext() {
+    var permission = ''
+    try {
+      permission = window.Notification && window.Notification.permission ? String(window.Notification.permission) : ''
+    } catch (e) {}
+    return {
+      isIOS: isIOS,
+      isStandalone: isStandalone,
+      permission: permission,
+      onLine: navigator.onLine !== false,
+      vapidMissing: !(window.__DSH_PWA__ && window.__DSH_PWA__.vapid)
+    }
+  }
+
+  function classifyPushFailure(err, ctx) {
+    var c = ctx || pushContext()
+    var hint = String((err && (err.pushReason || err.reason)) || '')
+    if (hint === 'unsupported' || hint === 'permission-denied' ||
+        hint === 'channel-unreachable' || hint === 'vapid-invalid') return hint
+    var name = String((err && err.name) || '')
+    var msg = String((err && err.message) || err || '')
+    var text = name + ' ' + msg
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) return 'unsupported'
+    if (c.isIOS && !c.isStandalone) return 'unsupported'
+    if (c.permission === 'denied' || /notallowed|permission|denied/i.test(text)) return 'permission-denied'
+    if (c.onLine === false || name === 'AbortError' || name === 'NetworkError' || name === 'TimeoutError' ||
+        /network|timeout|abort|failed to fetch|load failed|offline|unreachable/i.test(text)) return 'channel-unreachable'
+    if (c.vapidMissing === true || /vapid|applicationserverkey|invalidaccesserror|badjwttoken|invalid.*(?:key|subject)/i.test(text)) return 'vapid-invalid'
+    return 'channel-unreachable'
+  }
+
+  function pushReasonText(reason) {
+    if (reason === 'unsupported') return T.pushReasonUnsupported
+    if (reason === 'permission-denied') return T.pushReasonPermissionDenied
+    if (reason === 'vapid-invalid') {
+      return (window.__DSH_PWA__ && window.__DSH_PWA__.vapidSubjectStatus === 'missing')
+        ? T.pushReasonVapidMissing
+        : T.pushReasonVapidInvalid
+    }
+    return T.pushReasonChannelUnreachable
+  }
+
+  function vapidMissingHintHtml() {
+    if (!window.__DSH_PWA__ || window.__DSH_PWA__.vapidSubjectStatus !== 'missing') return ''
+    return '<div style="margin-top:6px">' + T.pushReasonVapidMissing + '</div>'
+  }
+
+  function markPushFailure(reason) {
+    window.__DSH_PWA__.pushFailure = { reason: reason, at: Date.now() }
+    window.__DSH_PWA__.pushFallback = { active: true, reason: reason }
+    return reason
+  }
+
+  function clearPushFailure() {
+    window.__DSH_PWA__.pushFailure = null
+    window.__DSH_PWA__.pushFallback = null
+    try {
+      if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+        var hint = document.getElementById('dsh-pwa-notif-hint')
+        if (hint && typeof hint.remove === 'function') hint.remove()
+      }
+    } catch (e) {}
+  }
+
+  var foregroundReminderEl = null
+  var foregroundReminderTimer = 0
+  var foregroundBaseTitle = null
+
+  function clearForegroundTitle() {
+    try {
+      if (foregroundBaseTitle !== null && typeof document !== 'undefined' && typeof document.title === 'string') {
+        document.title = foregroundBaseTitle
+      }
+    } catch (e) {}
+    foregroundBaseTitle = null
+  }
+
+  function showForegroundReminder(text) {
+    var visible = typeof document === 'undefined' || typeof document.visibilityState !== 'string' || document.visibilityState === 'visible'
+    if (!visible) return
+    var bodyText = text || T.pushReminderBody
+    try {
+      if (typeof document !== 'undefined' && typeof document.title === 'string' && foregroundBaseTitle === null) {
+        foregroundBaseTitle = document.title
+        document.title = '● ' + (document.title || 'DSH')
+      }
+    } catch (e) {}
+    try {
+      if (typeof document !== 'undefined' && document.body && typeof document.createElement === 'function') {
+        if (foregroundReminderEl && foregroundReminderEl.parentNode) foregroundReminderEl.remove()
+        ensureNotifStyle()
+        var el = document.createElement('div')
+        el.id = 'dsh-pwa-foreground-reminder'
+        el.setAttribute('role', 'status')
+        el.setAttribute('aria-live', 'polite')
+        var escapedBody = String(bodyText)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+        el.innerHTML =
+          '<span class="dsh-pwa-notif-badge" aria-hidden="true">' + NOTIF_BELL_SVG + '</span>' +
+          '<span class="dsh-pwa-notif-reminder-text">' + escapedBody + '</span>'
+        document.body.appendChild(el)
+        foregroundReminderEl = el
+        if (foregroundReminderTimer) clearTimeout(foregroundReminderTimer)
+        foregroundReminderTimer = setTimeout(function () {
+          foregroundReminderTimer = 0
+          if (foregroundReminderEl && foregroundReminderEl.parentNode) foregroundReminderEl.remove()
+          foregroundReminderEl = null
+          clearForegroundTitle()
+        }, 8000)
+      }
+    } catch (e) {}
+  }
+
+  window.__DSH_PWA__.classifyPushFailure = classifyPushFailure
+  window.__DSH_PWA__.pushFailure = window.__DSH_PWA__.pushFailure || null
+  window.__DSH_PWA__.pushFallback = window.__DSH_PWA__.pushFallback || null
+  window.__DSH_PWA__.clearPushFailure = clearPushFailure
+  window.__DSH_PWA__.remindForeground = function () {
+    var fallback = window.__DSH_PWA__.pushFallback
+    if (!fallback || fallback.active !== true) return
+    showForegroundReminder(T.pushReminderBody)
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible') clearForegroundTitle()
+    })
+  }
+
+  function showPushFailureCard(reason, manual) {
+    markPushFailure(reason)
+    var body = '<div>' + pushReasonText(reason) + '</div>' +
+      '<div style="margin-top:6px">' + T.pushBrowserGuidance + '</div>' +
+      (reason === 'vapid-invalid' ? '' : vapidMissingHintHtml())
+    try {
+      if (typeof document !== 'undefined' && document.body && typeof document.createElement === 'function') {
+        var old = document.getElementById('dsh-pwa-notif-hint')
+        if (old && typeof old.remove === 'function') old.remove()
+        var el = card(T.pushUnavailableTitle, body, BTN_CLOSE)
+        var close = el.querySelector('[data-act="off"]')
+        if (close && typeof close.addEventListener === 'function') {
+          close.addEventListener('click', function () { if (el.parentNode) el.remove() })
+        }
+        return
+      }
+    } catch (e) {}
+    if (manual) alert(T.pushUnavailableTitle + ': ' + pushReasonText(reason) + ' ' + T.pushBrowserGuidance)
+  }
+
   window.__DSH_PWA__.subscribe = function subscribe() {
-    if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
-      alert(T.unsupported)
-      return Promise.reject(new Error('push unsupported'))
+    if (!pushSupported) {
+      markPushFailure('unsupported')
+      return Promise.reject(pushError('unsupported', T.unsupported))
+    }
+    if (isIOS && !isStandalone) {
+      markPushFailure('unsupported')
+      return Promise.reject(pushError('unsupported', T.pushReasonUnsupported))
+    }
+    if (window.Notification.permission === 'denied') {
+      markPushFailure('permission-denied')
+      return Promise.reject(pushError('permission-denied', T.denied))
     }
     // Ask for permission inside the click gesture: Safari only honours
     // requestPermission() while user activation is still live, and this
@@ -515,118 +944,155 @@
     // real iPhone PWA 2026-10-21; it worked after a restart, i.e. a race).
     // navigator.serviceWorker.ready is the only reliable gate.
     return perm.then(function (state) {
-      if (state !== 'granted') throw new Error(T.denied)
+      if (state !== 'granted') throw pushError('permission-denied', T.denied)
       return navigator.serviceWorker.ready
     }).then(function (reg) {
       window.__DSH_PWA__.reg = reg
       return doSubscribe(reg)
+    }).catch(function (err) {
+      var reason = classifyPushFailure(err, pushContext())
+      markPushFailure(reason)
+      throw pushError(reason, (err && err.message) || reason)
     })
   }
 
   function vapidKeyBytes() {
-    var s = String(window.__DSH_PWA__.vapid || '')
-    if (!s) return undefined
+    var s = String((window.__DSH_PWA__ && window.__DSH_PWA__.vapid) || '')
+    if (!s) throw pushError('vapid-invalid', T.pushReasonVapidInvalid)
     s = s.replace(/-/g, '+').replace(/_/g, '/')
     while (s.length % 4) s += '='
-    var raw = atob(s)
-    var a = new Uint8Array(raw.length)
-    for (var i = 0; i < raw.length; i++) a[i] = raw.charCodeAt(i)
-    return a
+    try {
+      var raw = atob(s)
+      var a = new Uint8Array(raw.length)
+      for (var i = 0; i < raw.length; i++) a[i] = raw.charCodeAt(i)
+      return a
+    } catch (e) {
+      throw pushError('vapid-invalid', T.pushReasonVapidInvalid)
+    }
   }
-
-  function doSubscribe(reg) {
-    return reg.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: vapidKeyBytes()
-    }).then(function (sub) {
-      return fetch('/pwa/push/subscribe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ subscription: sub.toJSON() })
-      })
-    })
-  }
-
-  // Deliberately NOT gated on device kind: a device left at the default
-  // "auto" carries no data-lan-device attribute, and desktop browsers do
-  // Web Push too. Gating this on isPhone silently disabled push for every
-  // device that was never explicitly marked as a phone.
-  var pushSupported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window
-  var SNOOZE_KEY = 'dsh-pwa-notif-snooze'
-  var SNOOZE_MS = 7 * 24 * 3600 * 1000
-  // iOS grants Web Push only to home-screen installs, never to a Safari tab.
-  var isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent)
-  var isStandalone = window.navigator.standalone === true ||
-    (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
 
   function postSubscription(sub) {
     return fetch('/pwa/push/subscribe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ subscription: sub.toJSON() })
+    }).then(function (res) {
+      if (!res || res.ok) {
+        clearPushFailure()
+        return res
+      }
+      return res.json().catch(function () { return null }).then(function (data) {
+        var reason = data && typeof data.reason === 'string' ? data.reason : ''
+        if (/vapid/i.test(reason)) throw pushError('vapid-invalid', reason)
+        throw pushError('channel-unreachable', reason || ('push subscribe status ' + (res && res.status)))
+      })
+    })
+  }
+
+  function doSubscribe(reg) {
+    var key
+    try { key = vapidKeyBytes() } catch (err) { return Promise.reject(err) }
+    return reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: key
+    }).then(function (sub) {
+      return postSubscription(sub)
     })
   }
 
   function resyncPush() {
-    if (!pushSupported || window.Notification.permission !== 'granted') return
-    navigator.serviceWorker.ready.then(function (reg) {
+    if (!pushSupported || window.Notification.permission !== 'granted') return Promise.resolve()
+    return navigator.serviceWorker.ready.then(function (reg) {
       return reg.pushManager.getSubscription().then(function (sub) {
         if (sub) return postSubscription(sub)
         return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidKeyBytes() }).then(postSubscription)
       })
-    }).catch(function (err) { console.warn('[dsh-pwa] push resync failed:', err) })
+    }).catch(function (err) {
+      var reason = classifyPushFailure(err, pushContext())
+      markPushFailure(reason)
+      console.warn('[dsh-pwa] push resync failed (' + reason + '):', err)
+      var shownKey = 'dsh-pwa-push-fail-shown'
+      var shown = false
+      try { shown = sessionStorage.getItem(shownKey) === '1' } catch (e) {}
+      if (!shown) {
+        try { sessionStorage.setItem(shownKey, '1') } catch (e) {}
+        showPushFailureCard(reason, false)
+      }
+    })
   }
+  window.__DSH_PWA__.resyncPush = resyncPush
 
   function card(title, bodyHtml, buttonsHtml) {
+    ensureNotifStyle()
     var el = document.createElement('div')
     el.id = 'dsh-pwa-notif-hint'
-    el.style.cssText =
-      'position:fixed;left:max(12px,env(safe-area-inset-left));right:max(12px,env(safe-area-inset-right));' +
-      'bottom:max(96px,calc(env(safe-area-inset-bottom) + 96px));z-index:2147483005;max-width:420px;margin:0 auto;' +
-      'background:rgba(22,26,34,.96);border:1px solid #2a2f3a;border-radius:14px;' +
-      'padding:14px 16px;color:#e6e8ec;font:13px/1.6 system-ui;' +
-      '-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);box-shadow:0 10px 30px rgba(0,0,0,.5)'
-    el.innerHTML = '<div style="font-weight:600;margin-bottom:4px">' + title + '</div>' +
-      '<div style="color:#9aa3b2;margin-bottom:10px">' + bodyHtml + '</div>' +
-      '<div style="display:flex;gap:8px">' + buttonsHtml + '</div>'
+    el.setAttribute('role', 'dialog')
+    el.setAttribute('aria-labelledby', 'dsh-pwa-notif-title')
+    el.innerHTML =
+      '<div class="dsh-pwa-notif-head">' +
+        '<span class="dsh-pwa-notif-badge" aria-hidden="true">' + NOTIF_BELL_SVG + '</span>' +
+        '<div class="dsh-pwa-notif-title" id="dsh-pwa-notif-title">' + title + '</div>' +
+      '</div>' +
+      '<div class="dsh-pwa-notif-body">' + bodyHtml + '</div>' +
+      '<div class="dsh-pwa-notif-actions">' + buttonsHtml + '</div>'
     document.body.appendChild(el)
     return el
   }
-  var BTN_ON = '<button data-act="on" style="flex:1;background:#4c8dff;color:#fff;border:0;border-radius:9px;padding:9px 0;font-weight:600">' + T.on + '</button>'
-  var BTN_OFF = '<button data-act="off" style="flex:1;background:#2a2f3a;color:#9aa3b2;border:0;border-radius:9px;padding:9px 0">' + T.off + '</button>'
-  var BTN_CLOSE = '<button data-act="off" style="flex:1;background:#2a2f3a;color:#9aa3b2;border:0;border-radius:9px;padding:9px 0">' + T.close + '</button>'
+  var BTN_ON = '<button type="button" class="dsh-pwa-notif-btn dsh-pwa-notif-primary" data-act="on">' + T.on + '</button>'
+  var BTN_OFF = '<button type="button" class="dsh-pwa-notif-btn dsh-pwa-notif-secondary" data-act="off">' + T.off + '</button>'
+  var BTN_CLOSE = '<button type="button" class="dsh-pwa-notif-btn dsh-pwa-notif-secondary" data-act="off">' + T.close + '</button>'
 
   window.__DSH_PWA__.askPush = function askPush(manual) {
     var old = document.getElementById('dsh-pwa-notif-hint')
     if (old) old.remove()
-    if (!pushSupported) {
+    if (manual && window.__DSH_PWA__.vapidSubjectStatus === 'missing') {
+      showPushFailureCard('vapid-invalid', true)
+      return
+    }
+    if (!pushSupported || (isIOS && !isStandalone)) {
       if (isIOS && !isStandalone) {
-        card(T.cardTitle, T.iosBody, BTN_CLOSE)
-          .querySelector('[data-act="off"]').addEventListener('click', function () { document.getElementById('dsh-pwa-notif-hint').remove() })
+        markPushFailure('unsupported')
+        card(T.cardTitle, T.iosBody + '<div style="margin-top:6px">' + T.pushBrowserGuidance + '</div>' + vapidMissingHintHtml(), BTN_CLOSE)
+          .querySelector('[data-act="off"]').addEventListener('click', function () {
+            var el = document.getElementById('dsh-pwa-notif-hint')
+            if (el) el.remove()
+          })
       } else if (manual) {
-        alert(T.unsupportedPush)
+        showPushFailureCard('unsupported', true)
+      } else {
+        markPushFailure('unsupported')
       }
       return
     }
     if (window.Notification.permission === 'denied') {
-      if (manual) alert(T.denied)
+      if (manual) showPushFailureCard('permission-denied', true)
+      else markPushFailure('permission-denied')
       return
     }
     if (window.Notification.permission === 'granted') { resyncPush(); return }
 
-    var el = card(T.cardTitle, T.cardBody, BTN_ON + BTN_OFF)
+    var el = card(T.cardTitle, T.cardBody + vapidMissingHintHtml(), BTN_ON + BTN_OFF)
     el.querySelector('[data-act="on"]').addEventListener('click', function () {
       el.remove()
       // Must run inside the click gesture: Safari rejects subscribe() otherwise.
       window.__DSH_PWA__.subscribe().catch(function (err) {
-        console.warn('[dsh-pwa] subscribe failed:', err)
-        alert(T.failed + (err && err.message ? err.message : err))
+        var reason = (err && err.pushReason) || classifyPushFailure(err, pushContext())
+        console.warn('[dsh-pwa] subscribe failed (' + reason + '):', err)
+        showPushFailureCard(reason, true)
       })
     })
     el.querySelector('[data-act="off"]').addEventListener('click', function () {
       try { localStorage.setItem(SNOOZE_KEY, String(Date.now())) } catch (e) {}
       el.remove()
     })
+  }
+
+  if (!window.__DSH_PWA__.pushFallback) {
+    if (!pushSupported || (isIOS && !isStandalone)) {
+      window.__DSH_PWA__.pushFallback = { active: true, reason: 'unsupported' }
+    } else if (window.Notification.permission === 'denied') {
+      window.__DSH_PWA__.pushFallback = { active: true, reason: 'permission-denied' }
+    }
   }
 
   var isPhoneViewport = Boolean(window.matchMedia && window.matchMedia('(max-width: 767px)').matches)

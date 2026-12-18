@@ -16,6 +16,7 @@ const vm = require('node:vm')
 const { freePort, request, startGateway } = require('./util.cjs')
 
 const DIRECT_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'direct-bridge.js')).href
+const GUIDANCE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'guidance.js')).href
 const DIRECT_CLIENT_JS = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'direct-client.js'), 'utf8')
 
 function makeTestCert(dir, cn) {
@@ -354,6 +355,10 @@ test('/pwa/direct/signal over lan-gate-server enforces web role auth and passes 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-sig-'))
   const certInfo = makeTestCert(dir, fqdn)
   const upstreamHits = []
+  const expectedStunServers = [
+    'stun:edge.example.test:19393',
+    ...Array.from({ length: 15 }, (_, i) => `stun:cap${i}.example.test:3478`),
+  ]
 
   const upstream = http.createServer((req, res) => {
     let raw = ''
@@ -381,7 +386,27 @@ test('/pwa/direct/signal over lan-gate-server enforces web role auth and passes 
       if (p.hosted && p.hosted.port) { hostedPort = p.hosted.port; break }
       await new Promise((r) => setTimeout(r, 40))
     }
-    await request(gw.port, { method: 'POST', path: '/lan-gate/hosted/reload-cert', body: { keyPem: certInfo.keyPem, certPem: certInfo.certPem, routeId } })
+    await request(gw.port, {
+      method: 'POST',
+      path: '/lan-gate/hosted/reload-cert',
+      body: {
+        keyPem: certInfo.keyPem,
+        certPem: certInfo.certPem,
+        routeId,
+        stunServers: [
+          'stun:edge.example.test:19393',
+          'stun:[:::]:3478',
+          'stun:host..com:3478',
+          'turns:evil.example.test:5349?transport=tcp',
+          'http://evil.example.test:3478',
+          ...Array.from({ length: 20 }, (_, i) => `stun:cap${i}.example.test:3478`),
+        ],
+        iceServers: [
+          { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u1', credential: 'p1' },
+          { urls: 'stun:stun.example.test:3478', username: 'leak-user', credential: 'leak-pass' },
+        ],
+      },
+    })
     const ticket = JSON.parse((await request(gw.port, { method: 'POST', path: '/lan-gate/hosted/preapproved-ticket' })).body).ticket
 
     const sig = crypto.createHmac('sha256', hostedSecret).update(`${routeId}|1|198.51.100.3`).digest('hex')
@@ -409,17 +434,44 @@ test('/pwa/direct/signal over lan-gate-server enforces web role auth and passes 
       // Unpaired must get 401.
       const unp = await h2Req({ ':method': 'POST', ':path': '/pwa/direct/signal', 'content-type': 'application/json' }, JSON.stringify({ offerSdp: 'x' }))
       assert.equal(unp.status, 401)
+      const unpIce = await h2Req({ ':method': 'GET', ':path': '/pwa/direct/ice' })
+      assert.equal(unpIce.status, 401)
 
       const red = await h2Req({ ':method': 'GET', ':path': `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket)}` })
       const cookie = String(red.headers['set-cookie'][0]).split(';')[0]
 
-      const sigRes = await h2Req({ ':method': 'POST', ':path': '/pwa/direct/signal', cookie: `${cookie}; dsh-auth-x=v2-tok; theme=dark`, 'content-type': 'application/json' }, JSON.stringify({ offerSdp: 'v=0' }))
+      const iceRes = await h2Req({ ':method': 'GET', ':path': '/pwa/direct/ice', cookie })
+      assert.equal(iceRes.status, 200)
+      assert.match(String(iceRes.headers['cache-control'] || ''), /no-store/)
+      assert.match(String(iceRes.headers['cache-control'] || ''), /private/)
+      assert.deepEqual(JSON.parse(iceRes.body), {
+        ok: true,
+        iceServers: [
+          { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u1', credential: 'p1' },
+          { urls: 'stun:stun.example.test:3478' },
+        ],
+        stunServers: expectedStunServers,
+      })
+
+      const sigRes = await h2Req({
+        ':method': 'POST',
+        ':path': '/pwa/direct/signal',
+        cookie: `${cookie}; dsh-auth-x=v2-tok; theme=dark`,
+        'content-type': 'application/json',
+      }, JSON.stringify({
+        offerSdp: 'v=0',
+        iceServers: [{ urls: 'turns:evil.example.test:5349?transport=tcp', username: 'evil', credential: 'secret' }],
+        stunServers: ['stun:legacy.example.test:3478'],
+      }))
       assert.equal(sigRes.status, 200)
       assert.equal(upstreamHits.length, 1)
       assert.equal(upstreamHits[0].url, '/_dsh/zen-remote/hosted/direct-signal')
       assert.equal(upstreamHits[0].headers['x-zen-remote-hosted-secret'], hostedSecret)
       assert.equal(upstreamHits[0].headers['x-zen-remote-via'], 'gateway')
       assert.equal(upstreamHits[0].body.authCookie, 'dsh-auth-x=v2-tok; theme=dark')
+      assert.equal('iceServers' in upstreamHits[0].body, false, 'client iceServers must never be forwarded upstream')
+      assert.ok(!JSON.stringify(upstreamHits[0].body).includes('evil'), 'client TURN credentials must not reach upstream')
+      assert.deepEqual(upstreamHits[0].body.stunServers, ['stun:legacy.example.test:3478'])
     } finally {
       c.close()
     }
@@ -485,6 +537,9 @@ test('direct-client.js: upgrades fetch/WS to DataChannel, falls back on 1.5s hea
     RTCPeerConnection: FakePeerConnection,
     WebSocket: function FakeNativeWs(url) { this.url = url; this.native = true },
     fetch: async (url) => {
+      if (String(url).includes('/pwa/direct/ice')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, iceServers: [], stunServers: ['stun:s.test:19393'] }) }
+      }
       if (String(url).includes('/pwa/direct/signal')) {
         signalCalls += 1
         return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's' + signalCalls, answerSdp: 'v=0', answerType: 'answer', candidates: [] }) }
@@ -735,6 +790,9 @@ test('HostedDirectBridge + direct-client.js: chunking 1.4MB WS frames, RFC 6455 
       RTCPeerConnection: RealPcAdapter,
       WebSocket: function FakeNativeWs(url) { this.url = url; this.native = true },
       fetch: async (url) => {
+        if (String(url).includes('/pwa/direct/ice')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, iceServers: [], stunServers: [] }) }
+        }
         if (String(url).includes('/pwa/direct/signal')) {
           return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's-real', answerSdp: 'v=0', answerType: 'answer', candidates: [] }) }
         }
@@ -872,6 +930,9 @@ test('direct-client.js: emits connection state, tolerates transient ICE disconne
     dispatchEvent: (ev) => { events.push({ type: ev.type, detail: ev.detail }); return true },
     fetch: async (input, init) => {
       const url = typeof input === 'string' ? input : input.url
+      if (String(url).includes('/pwa/direct/ice')) {
+        return new Response(JSON.stringify({ ok: true, iceServers: [], stunServers: ['stun:s.test:19393'] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
       if (String(url).includes('/pwa/direct/signal')) {
         if (++signals === 1) return oldSignal
         return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's1', answerSdp: 'v=0', answerType: 'answer', candidates: [] }) }
@@ -1131,6 +1192,9 @@ test('direct-client.js: falls back to road-b and schedules ICE restart when Data
     dispatchEvent: (ev) => { events.push({ type: ev.type, detail: ev.detail }); return true },
     fetch: async (input) => {
       const url = typeof input === 'string' ? input : input.url
+      if (String(url).includes('/pwa/direct/ice')) {
+        return new Response(JSON.stringify({ ok: true, iceServers: [], stunServers: ['stun:s.test:19393'] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      }
       if (String(url).includes('/pwa/direct/signal')) {
         return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's1', answerSdp: 'v=0', answerType: 'answer', candidates: [] }) }
       }
@@ -1201,4 +1265,364 @@ test('direct-client.js: falls back to road-b and schedules ICE restart when Data
   assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'road-b')
   assert.ok(fakeWindow.__DSH_PWA__.directStats().iceRestarts > restartsBefore)
   assert.ok(events.some((e) => e.type === 'dsh-pwa:connection-state' && e.detail.phase === 'road-b' && e.detail.reason === 'direct-auth-rejected'))
+})
+
+test('toNdcIceServers maps TURN-TLS/TCP/UDP and STUN entries for node-datachannel', async () => {
+  const { toNdcIceServers } = await import(DIRECT_URL)
+  const { normalizeIceServerList } = await import(GUIDANCE_URL)
+  const ndc = await import('node-datachannel')
+  const normalized = normalizeIceServerList([
+    { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u1', credential: 'p1' },
+    { urls: ['stun:stun.example.test:3478', 'turn:relay.example.test:3478?transport=udp'], username: 'u2', credential: 'p2' },
+    { urls: 'turn:relay.example.test:3478?transport=tcp', username: 'u3', credential: 'p3' },
+    { urls: 'http://evil.example.test:3478', username: 'bad', credential: 'bad' },
+  ])
+  const mapped = toNdcIceServers(normalized)
+  assert.deepEqual(mapped, [
+    { hostname: 'relay.example.test', port: 5349, username: 'u1', password: 'p1', relayType: 'TurnTls' },
+    'stun:stun.example.test:3478',
+    { hostname: 'relay.example.test', port: 3478, username: 'u2', password: 'p2', relayType: 'TurnUdp' },
+    { hostname: 'relay.example.test', port: 3478, username: 'u3', password: 'p3', relayType: 'TurnTcp' },
+  ])
+  const probePc = new ndc.PeerConnection('zr-ice-map', { iceServers: mapped })
+  probePc.close()
+})
+
+test('HostedDirectBridge keeps desktop ICE authoritative and rejects client overrides', async () => {
+  const { HostedDirectBridge, resolveHostedIceServers } = await import(DIRECT_URL)
+  const { normalizeIceServerList } = await import(GUIDANCE_URL)
+  const ndc = await import('node-datachannel')
+  const servers = normalizeIceServerList([
+    { urls: 'turns:127.0.0.1:1?transport=tcp', username: 'u', credential: 'p' },
+    { urls: 'stun:127.0.0.1:1' },
+  ])
+  const desktopMapped = resolveHostedIceServers(
+    servers,
+    ['stun:127.0.0.1:1'],
+    ['stun:client.example.test:3478', 'turns:evil.example.test:5349?transport=tcp'],
+  )
+  assert.deepEqual(desktopMapped, [
+    { hostname: '127.0.0.1', port: 1, username: 'u', password: 'p', relayType: 'TurnTls' },
+    'stun:127.0.0.1:1',
+  ])
+  assert.deepEqual(
+    resolveHostedIceServers([], ['stun:desk.example.test:3478'], ['stun:client.example.test:3478']),
+    ['stun:desk.example.test:3478'],
+  )
+  assert.deepEqual(
+    resolveHostedIceServers([], [
+      'stun:[:::]:3478',
+      'stun:host..com:3478',
+      'turns:evil.example.test:5349?transport=tcp',
+      'http://evil.example.test:3478',
+      'stun:desk.example.test:3478',
+      ...Array.from({ length: 20 }, (_, i) => `stun:d${i}.example.test:3478`),
+    ], ['stun:client.example.test:3478']),
+    ['stun:desk.example.test:3478', ...Array.from({ length: 15 }, (_, i) => `stun:d${i}.example.test:3478`)],
+  )
+  assert.deepEqual(
+    resolveHostedIceServers([], ['stun:[:::]:3478', 'turns:evil.example.test:5349?transport=tcp'], ['stun:client.example.test:3478']),
+    [],
+    'desktop STUN config that sanitizes to empty must not fall back to client input',
+  )
+  assert.deepEqual(
+    resolveHostedIceServers([], [], [
+      'stun:ok.example.test:3478',
+      'stun:ok.example.test:3478',
+      'stuns:ok2.example.test',
+      'turns:evil.example.test:5349?transport=tcp',
+      'turn:evil.example.test:3478',
+      'stun:bad..host:3478',
+      'stun:[:::]:3478',
+      'stun:host:0',
+      'http://evil.example.test',
+      ...Array.from({ length: 12 }, (_, i) => `stun:cap${i}.example.test:3478`),
+    ]),
+    [
+      'stun:ok.example.test:3478',
+      'stuns:ok2.example.test',
+      'stun:cap0.example.test:3478',
+      'stun:cap1.example.test:3478',
+      'stun:cap2.example.test:3478',
+      'stun:cap3.example.test:3478',
+      'stun:cap4.example.test:3478',
+      'stun:cap5.example.test:3478',
+    ],
+  )
+  const bridge = new HostedDirectBridge({
+    getTargetPort: () => 1,
+    getIceServers: () => servers,
+    getStunServers: () => ['stun:127.0.0.1:1'],
+    gatherTimeoutMs: 150,
+  })
+  const clientPc = new ndc.PeerConnection('mobile-ice-test', { iceServers: [] })
+  let offerSdp = null
+  clientPc.onLocalDescription((sdp) => { offerSdp = sdp })
+  clientPc.createDataChannel('dsh-direct')
+  for (let i = 0; i < 30 && !offerSdp; i += 1) await new Promise((r) => setTimeout(r, 20))
+  assert.ok(offerSdp)
+  try {
+    const viaInput = await bridge.handleSignal({
+      deviceId: 'ice-input',
+      offerSdp,
+      stunServers: ['stun:client.example.test:3478', 'turn:evil.example.test:3478'],
+      iceServers: [{ urls: 'turns:evil.example.test:5349?transport=tcp', username: 'evil', credential: 'secret' }],
+    })
+    assert.equal(viaInput.ok, true)
+    const viaHost = await bridge.handleSignal({ deviceId: 'ice-host', offerSdp })
+    assert.equal(viaHost.ok, true)
+  } finally {
+    clientPc.close()
+    bridge.close()
+  }
+})
+
+test('direct-client.js fetches /pwa/direct/ice, keeps TURN credentials out of signal, falls back, and handles pc-init-error', async () => {
+  async function boot({ hosted = { routeId: 'abcd', stunServers: ['stun:fallback.example.test:19393'] }, iceFetch, failPc = 0, failDc = 0 } = {}) {
+    const pcConfigs = []
+    const signalBodies = []
+    let latestDc = null
+    let pcFailures = failPc
+    let dcFailures = failDc
+    class FakeDc {
+      constructor(label) { this.label = label; this.readyState = 'connecting'; this.sent = [] }
+      send(raw) {
+        this.sent.push(raw)
+        const msg = JSON.parse(raw)
+        if (msg.t === 'ping') this.onmessage?.({ data: JSON.stringify({ t: 'pong', ts: msg.ts }) })
+      }
+      close() { this.readyState = 'closed' }
+    }
+    class FakePeerConnection {
+      constructor(config) {
+        if (pcFailures > 0) {
+          pcFailures -= 1
+          throw new Error('pc-boom')
+        }
+        pcConfigs.push(config)
+        this.iceConnectionState = 'new'
+        this.iceGatheringState = 'complete'
+        this.localDescription = { sdp: 'v=0', type: 'offer' }
+      }
+      createDataChannel(label) {
+        if (dcFailures > 0) {
+          dcFailures -= 1
+          throw new Error('dc-boom')
+        }
+        latestDc = new FakeDc(label)
+        return latestDc
+      }
+      createOffer() { return Promise.resolve({ sdp: 'v=0', type: 'offer' }) }
+      setLocalDescription() { return Promise.resolve() }
+      setRemoteDescription() {
+        this.iceConnectionState = 'connected'
+        latestDc.readyState = 'open'
+        latestDc.onopen?.()
+        return Promise.resolve()
+      }
+      addIceCandidate() { return Promise.resolve() }
+      close() { this.iceConnectionState = 'closed' }
+    }
+    const fakeWindow = {
+      location: { origin: 'https://pwa.test', host: 'pwa.test', protocol: 'https:' },
+      __DSH_PWA__: { hosted },
+      RTCPeerConnection: FakePeerConnection,
+      WebSocket: function FakeNativeWs(url) { this.url = url; this.native = true },
+      fetch: async (url, init) => {
+        if (String(url).includes('/pwa/direct/ice')) {
+          if (typeof iceFetch === 'function') return await iceFetch(url, init)
+          return { ok: true, status: 200, json: async () => ({ ok: true, iceServers: [], stunServers: hosted.stunServers || [] }) }
+        }
+        if (String(url).includes('/pwa/direct/signal')) {
+          signalBodies.push(JSON.parse(init.body))
+          return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's1', answerSdp: 'v=0', answerType: 'answer', candidates: [] }) }
+        }
+        return { ok: true, status: 200, json: async () => ({}) }
+      },
+    }
+    let timerId = 0
+    const intervals = new Map()
+    const timeouts = new Map()
+    const ctx = vm.createContext({
+      window: fakeWindow,
+      document: { visibilityState: 'visible', addEventListener: () => {} },
+      RTCPeerConnection: FakePeerConnection,
+      AbortController: globalThis.AbortController,
+      Headers: globalThis.Headers,
+      ReadableStream: globalThis.ReadableStream,
+      Response: globalThis.Response,
+      URL,
+      TextEncoder,
+      TextDecoder,
+      Uint8Array,
+      ArrayBuffer,
+      Map,
+      Date,
+      atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+      btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+      setInterval: (fn, ms) => { const id = ++timerId; intervals.set(id, { fn, ms }); return id },
+      clearInterval: (id) => intervals.delete(id),
+      setTimeout: (fn, ms) => { const id = ++timerId; timeouts.set(id, { fn, ms }); return id },
+      clearTimeout: (id) => timeouts.delete(id),
+    })
+    vm.runInContext(DIRECT_CLIENT_JS, ctx)
+    const flush = async () => {
+      for (let i = 0; i < 12; i += 1) await new Promise((r) => setImmediate(r))
+    }
+    await flush()
+    return {
+      pcConfigs,
+      signalBodies,
+      state: () => fakeWindow.__DSH_PWA__,
+      flush,
+      runTimers: (onlyMs) => {
+        for (const [id, timer] of [...timeouts.entries()]) {
+          if (onlyMs !== undefined && timer.ms !== onlyMs) continue
+          timeouts.delete(id)
+          timer.fn()
+        }
+      },
+    }
+  }
+
+  const icePayload = [
+    { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u', credential: 'p' },
+    { urls: 'stun:edge.example.test:19393', username: 'leak-u', credential: 'leak-p' },
+    { urls: 'stun:[:::]:3478' },
+    { urls: 'stun:host..com:3478' },
+  ]
+  const multi = await boot({
+    iceFetch: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, iceServers: icePayload, stunServers: ['stun:edge.example.test:19393'] }),
+    }),
+  })
+  assert.equal(multi.pcConfigs.length, 1)
+  assert.deepEqual(JSON.parse(JSON.stringify(multi.pcConfigs[0].iceServers)), [
+    { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u', credential: 'p' },
+    { urls: 'stun:edge.example.test:19393' },
+  ])
+  assert.equal(multi.signalBodies.length, 1)
+  assert.equal('iceServers' in multi.signalBodies[0], false)
+  const signalText = JSON.stringify(multi.signalBodies[0])
+  assert.ok(!/turns?:|username|credential|leak-/.test(signalText))
+  assert.deepEqual(multi.signalBodies[0].stunServers, ['stun:edge.example.test:19393'])
+
+  const failedFetch = await boot({ iceFetch: async () => { throw new Error('offline') } })
+  assert.equal(failedFetch.pcConfigs.length, 1)
+  assert.deepEqual(JSON.parse(JSON.stringify(failedFetch.pcConfigs[0].iceServers)), [{ urls: 'stun:fallback.example.test:19393' }])
+  assert.equal('iceServers' in failedFetch.signalBodies[0], false)
+
+  const timedOut = await boot({
+    iceFetch: async (_url, init) => await new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new Error('aborted')))
+    }),
+  })
+  assert.equal(timedOut.pcConfigs.length, 0)
+  timedOut.runTimers(3000)
+  await timedOut.flush()
+  assert.equal(timedOut.pcConfigs.length, 1)
+  assert.deepEqual(JSON.parse(JSON.stringify(timedOut.pcConfigs[0].iceServers)), [{ urls: 'stun:fallback.example.test:19393' }])
+
+  for (const mode of ['pc', 'dc']) {
+    const broken = await boot(mode === 'pc' ? { failPc: 1 } : { failDc: 1 })
+    assert.equal(broken.pcConfigs.length, mode === 'pc' ? 0 : 1)
+    assert.equal(broken.state().connectionState?.phase, 'road-b')
+    assert.equal(broken.state().connectionState?.reason, 'pc-init-error')
+    assert.ok(broken.state().directStats().iceRestarts >= 1)
+    broken.runTimers(1000)
+    await broken.flush()
+    assert.equal(broken.pcConfigs.length, mode === 'pc' ? 1 : 2, `${mode} init failure must reset connecting for restart`)
+    assert.equal(broken.state().directStats().mode, 'direct')
+  }
+})
+
+test('KMN-41/M16 index wiring: HostedDirectBridge gets getIceServers and /pwa/direct/signal drops client iceServers', async (t) => {
+  const index = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href)
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  const originalHandleSignal = HostedDirectBridge.prototype.handleSignal
+  const captured = []
+  HostedDirectBridge.prototype.handleSignal = async function (input) {
+    captured.push({
+      input,
+      getIceServers: typeof this.opts?.getIceServers === 'function' ? this.opts.getIceServers() : null,
+    })
+    return { ok: true, sessionId: 'sess-ice-wiring', answerSdp: 'v=0', answerType: 'answer', candidates: [] }
+  }
+  const previousHome = process.env.DSH_HOME
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-direct-wiring-'))
+  process.env.DSH_HOME = home
+  const routes = []
+  const effects = []
+  const plugins = []
+  const services = {
+    logger: { warn() {}, info() {}, debug() {} },
+    webServer: { register: (route) => { routes.push(route); return () => {} } },
+    connection: { admit: () => ({ peer: {} }) },
+  }
+  const scoped = (deps, cb) => {
+    if (!deps.every((dep) => services[dep] !== undefined)) return
+    cb({
+      get: (name) => services[name],
+      reflect: { get: (name) => services[name] },
+      inject: scoped,
+      effect: (fn) => {
+        const stop = fn()
+        if (typeof stop === 'function') effects.push(stop)
+        return stop
+      },
+      webServer: services.webServer,
+      connection: services.connection,
+    })
+  }
+  const ctx = {
+    plugin: (module, config) => { plugins.push({ module, config }) },
+    provide: () => () => {},
+    on: () => () => {},
+    inject: (deps, cb) => scoped(deps, cb),
+    effect: (fn) => {
+      const stop = fn()
+      if (typeof stop === 'function') effects.push(stop)
+    },
+    get: (name) => services[name],
+    reflect: { get: (name) => services[name] },
+    logger: { warn() {}, info() {}, debug() {} },
+  }
+  t.after(async () => {
+    HostedDirectBridge.prototype.handleSignal = originalHandleSignal
+    for (const stop of effects) stop()
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+  index.apply(ctx, { role: 'peer' })
+  const route = routes.find((r) => r.path === '/_dsh/zen-remote/hosted')
+  assert.ok(route, 'peer hosted control route mounted')
+  const gateway = plugins.find((p) => p.module.name === 'dsh-zen-remote-gateway')
+  assert.ok(gateway, 'gateway plugin recorded')
+  const server = http.createServer((req, res) => { void route.handler(req, res) })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const iceServers = [{ urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u', credential: 'p' }]
+    const res = await request(server.address().port, {
+      method: 'POST',
+      path: route.path + '/direct-signal',
+      headers: { 'x-zen-remote-hosted-secret': gateway.config.hostedSecret },
+      body: {
+        deviceId: 'web',
+        offerSdp: 'v=0',
+        stunServers: ['stun:legacy.example.test:3478'],
+        iceServers,
+      },
+    })
+    assert.equal(res.status, 200)
+    assert.equal(captured.length, 1)
+    assert.equal('iceServers' in captured[0].input, false, 'client iceServers must not be forwarded to the bridge')
+    assert.ok(!JSON.stringify(captured[0].input).includes('relay.example.test'))
+    assert.deepEqual(captured[0].input.stunServers, ['stun:legacy.example.test:3478'])
+    assert.deepEqual(captured[0].getIceServers, [], 'getIceServers is wired from the active hosted manager assignment')
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+  }
 })

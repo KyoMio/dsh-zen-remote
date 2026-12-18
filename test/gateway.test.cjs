@@ -2,15 +2,18 @@
 'use strict'
 const { test, before, after, beforeEach } = require('node:test')
 const assert = require('node:assert')
+const { execFileSync } = require('node:child_process')
 const net = require('node:net')
 const http = require('node:http')
+const http2 = require('node:http2')
+const tls = require('node:tls')
 const zlib = require('node:zlib')
 const vm = require('node:vm')
 const crypto = require('node:crypto')
 const os = require('node:os')
 const fs = require('node:fs')
 const path = require('node:path')
-const { startMockTarget, startMockAuthTarget, startGateway, startGatewayAt, request, stopAll, pairDevice, REMOTE_HEADERS } = require('./util.cjs')
+const { startMockTarget, startMockAuthTarget, startGateway, startGatewayAt, request, stopAll, pairDevice, lanGateChildEnvFromRow, REMOTE_HEADERS } = require('./util.cjs')
 
 const VIEWPORT_RE = /<meta[^>]*name=["']?viewport["']?[^>]*>/gi
 const DSH_VIEWPORT = '<meta name="viewport" content="width=device-width, initial-scale=1" />'
@@ -282,8 +285,14 @@ test('gateway: only content-addressed /assets/ gets immutable caching', async ()
       return
     }
     const isStatic = /\.(?:js|css|woff2)$/.test(u)
-    const headers = { 'content-type': isStatic ? 'text/javascript; charset=utf-8' : 'text/html; charset=utf-8' }
+    let contentType = 'text/html; charset=utf-8'
+    if (/\.(?:m?js)$/.test(u)) contentType = 'text/javascript; charset=utf-8'
+    else if (/\.css$/.test(u)) contentType = 'text/css; charset=utf-8'
+    else if (/\.woff2$/.test(u)) contentType = 'font/woff2'
+    const headers = { 'content-type': contentType }
     if (u === '/assets/vendor-DcuzkuQH.js') headers['cache-control'] = 'no-cache'
+    if (u === '/assets/secret-DcuzkuQH.js') headers['cache-control'] = 'no-store'
+    if (u === '/assets/priv-DcuzkuQH.js') headers['cache-control'] = 'private, max-age=60'
     if (u === '/assets/app.css') headers['cache-control'] = 'no-cache'
     res.writeHead(200, headers)
     res.end(isStatic ? 'console.log(1)' : '<!doctype html><html><head></head><body>ok</body></html>')
@@ -295,6 +304,10 @@ test('gateway: only content-addressed /assets/ gets immutable caching', async ()
   }
   const upstreamOwn = await request(SHARED_PORT, { path: '/assets/vendor-DcuzkuQH.js' })
   assert.strictEqual(upstreamOwn.headers['cache-control'], 'no-cache', 'an upstream directive on a hashed path wins')
+  const noStore = await request(SHARED_PORT, { path: '/assets/secret-DcuzkuQH.js' })
+  assert.strictEqual(noStore.headers['cache-control'], 'no-store', 'no-store on a hashed path stays authoritative')
+  const privateRes = await request(SHARED_PORT, { path: '/assets/priv-DcuzkuQH.js' })
+  assert.strictEqual(privateRes.headers['cache-control'], 'private, max-age=60', 'private on a hashed path stays authoritative')
   for (const p of ['/assets/vendor-bootstrap.css', '/assets/app-BOOTSTRAP.js']) {
     const res = await request(SHARED_PORT, { path: p })
     assert.strictEqual(res.status, 200, p)
@@ -307,6 +320,235 @@ test('gateway: only content-addressed /assets/ gets immutable caching', async ()
   assert.strictEqual(plain.headers['cache-control'], 'no-cache', 'an upstream directive is not overridden')
   const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html' } })
   assert.strictEqual(page.headers['cache-control'], 'no-store', 'HTML stays uncached')
+})
+
+test('gateway: boot manifest combo batches assemble per-plugin parts with exact UTF-8 lengths', async () => {
+  const manifest = {
+    rev: 'graph-1',
+    entries: [
+      { id: 'pkg-a', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111' },
+      { id: 'pkg-b', url: 'plugins/??pkg-b/client.js&rev=bbbb2222', rev: 'bbbb2222' },
+      { id: 'pkg-c', url: 'plugins/??pkg-c/client.js&rev=cccc3333', rev: 'cccc3333' }
+    ],
+    batches: [
+      { phase: 'application', url: 'plugins/??pkg-a/client.js,pkg-b/client.js,pkg-c/client.js&rev=d0d0e0e0', rev: 'd0d0e0e0', entries: ['pkg-a', 'pkg-b', 'pkg-c'] }
+    ]
+  }
+  const html = '<!doctype html><html><head><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(manifest) + '</script></head><body><div id="root"></div></body></html>'
+  const parts = {
+    'pkg-a': '/*A*/',
+    'pkg-b': '/*B-中*/',
+    'pkg-c': '/*C*/'
+  }
+  const partPaths = []
+  sharedHandler = (req, res) => {
+    const u = String(req.url || '')
+    if (u === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(html)
+      return
+    }
+    const single = /^\/plugins\/\?\?(pkg-[abc])\/client\.js&rev=[a-f0-9]+$/.exec(u)
+    if (single) {
+      partPaths.push(u)
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end(parts[single[1]])
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+    res.end('/*batch-fallback*/')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'parts-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie }
+  const page = await request(SHARED_PORT, { path: '/', headers: { ...headers, accept: 'text/html' } })
+  assert.strictEqual(page.status, 200)
+
+  const comboPath = '/plugins/??pkg-a/client.js,pkg-b/client.js,pkg-c/client.js&rev=d0d0e0e0'
+  const first = await request(SHARED_PORT, { path: comboPath, headers })
+  assert.strictEqual(first.status, 200)
+  assert.strictEqual(first.body, parts['pkg-a'] + '\n;\n' + parts['pkg-b'] + '\n;\n' + parts['pkg-c'])
+  assert.strictEqual(first.headers['x-dsh-part-meta'], JSON.stringify([
+    { id: 'pkg-a', rev: 'aaaa1111' },
+    { id: 'pkg-b', rev: 'bbbb2222' },
+    { id: 'pkg-c', rev: 'cccc3333' }
+  ]))
+  assert.strictEqual(first.headers['x-dsh-part-lengths'], [
+    Buffer.byteLength(parts['pkg-a']),
+    Buffer.byteLength(parts['pkg-b']),
+    Buffer.byteLength(parts['pkg-c'])
+  ].join(','))
+  assert.strictEqual(partPaths.length, 3, 'missing parts fetched once each over loopback')
+  const fetched = sharedSeen.filter((r) => r.path.startsWith('/plugins/??pkg-'))
+  assert.ok(fetched.every((r) => r.headers['accept-encoding'] === 'identity'), 'part fetch asks for identity encoding')
+  assert.ok(fetched.every((r) => !String(r.headers.cookie || '').includes('lg_device=')), 'gateway device cookie is not sent upstream')
+
+  const second = await request(SHARED_PORT, { path: comboPath, headers })
+  assert.strictEqual(second.body, first.body)
+  assert.strictEqual(partPaths.length, 3, 'cached parts are reused without hitting upstream again')
+
+  const unknown = await request(SHARED_PORT, {
+    path: '/plugins/??unknown/client.js&rev=deadbeef',
+    headers: { ...headers, 'x-dsh-want-parts': '1' }
+  })
+  assert.strictEqual(unknown.status, 409, 'want-parts on an unregistered combo is rejected')
+  assert.strictEqual(unknown.headers['x-dsh-part-meta'], undefined)
+  const fallback = await request(SHARED_PORT, { path: '/plugins/??unknown/client.js&rev=deadbeef', headers })
+  assert.strictEqual(fallback.status, 200)
+  assert.strictEqual(fallback.body, '/*batch-fallback*/', 'legacy combo falls back to the standard proxy')
+  assert.strictEqual(fallback.headers['x-dsh-part-meta'], undefined)
+})
+
+test('gateway: plugin-delta is authenticated, allowlisted against the boot manifest and returns one gzipped payload', async () => {
+  const manifest = {
+    rev: 'graph-2',
+    entries: [
+      { id: 'pkg-a', url: 'plugins/??pkg-a/client.js&rev=aaaa9999', rev: 'aaaa9999' },
+      { id: 'pkg-b', url: 'plugins/??pkg-b/client.js&rev=bbbb8888', rev: 'bbbb8888' }
+    ],
+    batches: [
+      { phase: 'application', url: 'plugins/??pkg-a/client.js,pkg-b/client.js&rev=e0e0f0f0', rev: 'e0e0f0f0', entries: ['pkg-a', 'pkg-b'] }
+    ]
+  }
+  const html = '<!doctype html><html><head><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(manifest) + '</script></head><body><div id="root"></div></body></html>'
+  const parts = { 'pkg-a': '/*delta-A*/', 'pkg-b': '/*delta-B*/' }
+  sharedHandler = (req, res) => {
+    const u = String(req.url || '')
+    if (u === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(html)
+      return
+    }
+    const single = /^\/plugins\/\?\?(pkg-[ab])\/client\.js&rev=[a-f0-9]+$/.exec(u)
+    if (single) {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end(parts[single[1]])
+      return
+    }
+    res.writeHead(404, { 'content-type': 'text/plain' })
+    res.end('missing')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'delta-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie }
+  await request(SHARED_PORT, { path: '/', headers: { ...headers, accept: 'text/html' } })
+
+  const delta = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers,
+    body: [{ id: 'pkg-a', rev: 'aaaa9999' }, { id: 'pkg-b', rev: 'bbbb8888' }]
+  })
+  assert.strictEqual(delta.status, 200)
+  assert.strictEqual(delta.headers['content-encoding'], 'gzip', 'delta is always one gzipped response')
+  assert.strictEqual(zlib.gunzipSync(delta.raw).toString('utf8'), parts['pkg-a'] + '\n;\n' + parts['pkg-b'])
+  assert.strictEqual(delta.headers['x-dsh-part-meta'], JSON.stringify([
+    { id: 'pkg-a', rev: 'aaaa9999' },
+    { id: 'pkg-b', rev: 'bbbb8888' }
+  ]))
+  assert.strictEqual(delta.headers['x-dsh-part-lengths'], [
+    Buffer.byteLength(parts['pkg-a']),
+    Buffer.byteLength(parts['pkg-b'])
+  ].join(','))
+
+  const notAllowed = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers,
+    body: [{ id: 'pkg-a', rev: 'ffff9999' }]
+  })
+  assert.strictEqual(notAllowed.status, 409, 'rev mismatch is a manifest conflict, never 403 auth loss')
+  const unknownId = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers,
+    body: [{ id: 'pkg-z', rev: 'aaaa9999' }]
+  })
+  assert.strictEqual(unknownId.status, 409)
+  const malformed = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers,
+    body: { id: 'pkg-a', rev: 'aaaa9999' }
+  })
+  assert.strictEqual(malformed.status, 400)
+  const unpaired = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers: REMOTE_HEADERS,
+    body: [{ id: 'pkg-a', rev: 'aaaa9999' }]
+  })
+  assert.strictEqual(unpaired.status, 401, 'unpaired remote cannot use plugin-delta')
+  const getOnly = await request(SHARED_PORT, { path: '/lan-gate/plugin-delta', headers })
+  assert.strictEqual(getOnly.status, 405)
+})
+
+test('gateway: revalidate GET / carries a weak ETag, answers 304 on match, and never precedes 401/403', async () => {
+  const graph1 = {
+    rev: 'etag-1',
+    entries: [
+      { id: 'pkg-a', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111' },
+      { id: 'pkg-b', url: 'plugins/??pkg-b/client.js&rev=bbbb2222', rev: 'bbbb2222' }
+    ],
+    batches: [
+      { phase: 'application', url: 'plugins/??pkg-a/client.js,pkg-b/client.js&rev=e0e0f0f0', rev: 'e0e0f0f0', entries: ['pkg-a', 'pkg-b'] }
+    ]
+  }
+  const graph2 = {
+    rev: 'etag-2',
+    entries: graph1.entries,
+    batches: [
+      { phase: 'application', url: 'plugins/??pkg-b/client.js,pkg-a/client.js&rev=f0f0a0a0', rev: 'f0f0a0a0', entries: ['pkg-b', 'pkg-a'] }
+    ]
+  }
+  const pageFor = (graph) => '<!doctype html><html><head><link rel="stylesheet" href="/assets/index-abc12345.css"><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script><script type="module" src="/assets/index-HashOne1.js"></script></head><body><div id="root"></div></body></html>'
+  let currentHtml = pageFor(graph1)
+  let upstreamStatus = 200
+  sharedHandler = (_req, res) => {
+    if (upstreamStatus !== 200) {
+      res.writeHead(upstreamStatus, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end('rejected')
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(currentHtml)
+  }
+  const paired = await pairDevice(SHARED_PORT, 'etag-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const first = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(first.status, 200)
+  assert.match(first.headers.etag, /^W\/"[A-Za-z0-9_-]+"$/, 'weak ETag derived from the launch signature')
+  assert.strictEqual(first.headers['cache-control'], 'no-store')
+
+  const notModified = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(notModified.status, 304)
+  assert.strictEqual(notModified.body, '')
+  assert.strictEqual(notModified.headers['cache-control'], 'no-store')
+  assert.strictEqual(notModified.headers.etag, first.headers.etag)
+
+  const mismatch = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': 'W/"other"' } })
+  assert.strictEqual(mismatch.status, 200)
+
+  const english = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'accept-language': 'en' } })
+  assert.strictEqual(english.status, 200)
+  assert.notStrictEqual(english.headers.etag, first.headers.etag, 'pwaBoot config digest participates in the ETag')
+
+  currentHtml = pageFor(graph2)
+  const graphChanged = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(graphChanged.status, 200, 'a changed boot graph must not match the old ETag')
+  assert.notStrictEqual(graphChanged.headers.etag, first.headers.etag, 'ordered __DSH_BOOT__ graph participates in the ETag')
+  assert.ok(graphChanged.body.includes('f0f0a0a0'), 'the new graph is delivered')
+
+  currentHtml = '<!doctype html><html><head><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph2) + '</script></head><body><div id="root"></div></body></html>'
+  const unknown = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': graphChanged.headers.etag } })
+  assert.strictEqual(unknown.status, 200, 'unknown shell structure is never eligible for 304')
+  assert.strictEqual(unknown.headers.etag, undefined, 'unknown shell structure carries no ETag')
+
+  currentHtml = pageFor(graph1)
+  upstreamStatus = 401
+  const unauth = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(unauth.status, 401, 'upstream 401 is checked before If-None-Match can return 304')
+  upstreamStatus = 403
+  const forbidden = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(forbidden.status, 403, 'upstream 403 is checked before If-None-Match can return 304')
 })
 
 function extractBootShellScript(html) {
@@ -1297,4 +1539,2515 @@ test('gateway + inject.js: one shell handles failed boot, blank root recovery an
     'dsh-mobile-nav.workspace-title'
   ])
   assert.deepStrictEqual(replacedUrls, ['/'])
+})
+
+test('gateway + inject.js: active session shows an update banner and reloads once on idle Home; idle Home reloads immediately', async () => {
+  const injectFor = async (lang) => {
+    const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': lang === 'zh' ? 'zh-CN' : 'en' } })
+    return page.body.match(/<script>(window\.__DSH_PWA__=[\s\S]*?)<\/script>/)[1]
+  }
+  const buildFixture = async (lang, homeVisible) => {
+    const injectSrc = await injectFor(lang)
+    const makeEl = (tag) => {
+      const el = {
+        tagName: String(tag || 'DIV').toUpperCase(),
+        id: '',
+        textContent: '',
+        innerHTML: '',
+        style: { cssText: '' },
+        children: [],
+        parentNode: null,
+        attributes: {},
+        listeners: {},
+        get childElementCount() { return this.children.length },
+        get firstElementChild() { return this.children[0] || null },
+        appendChild(child) { child.parentNode = this; this.children.push(child); return child },
+        remove() {
+          if (!this.parentNode) return
+          this.parentNode.children = this.parentNode.children.filter((c) => c !== this)
+          this.parentNode = null
+        },
+        setAttribute(k, v) { this.attributes[k] = String(v) },
+        getAttribute(k) { return this.attributes[k] ?? null },
+        hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) },
+        addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) },
+        querySelector(sel) {
+          const m = /^\[data-mobile-nav="([^"]+)"\]$/.exec(sel)
+          if (m) return this._findByAttr('data-mobile-nav', m[1])
+          if (sel === '[data-dsh-boot]') return this.children.find((c) => c.hasAttribute('data-dsh-boot')) || null
+          if (sel === '[data-act="retry"]') return this._findByAttr('data-act', 'retry')
+          return null
+        },
+        _findByAttr(k, v) {
+          for (const c of this.children) {
+            if (c.getAttribute(k) === v) return c
+            const nested = c._findByAttr && c._findByAttr(k, v)
+            if (nested) return nested
+          }
+          return null
+        }
+      }
+      return el
+    }
+    const findById = (node, id) => {
+      if (node.id === id) return node
+      for (const c of node.children) {
+        const hit = findById(c, id)
+        if (hit) return hit
+      }
+      return null
+    }
+    const body = makeEl('body')
+    const head = makeEl('head')
+    const root = makeEl('div'); root.id = 'root'
+    const home = makeEl('div')
+    home.setAttribute('data-mobile-nav', 'home')
+    home.setAttribute('aria-hidden', homeVisible ? 'false' : 'true')
+    home.setAttribute('aria-busy', 'false')
+    home.appendChild(makeEl('button')).setAttribute('data-mobile-nav', 'home-row')
+    root.appendChild(home)
+    body.appendChild(root)
+    const observers = []
+    function FakeMutationObserver(cb) {
+      this.cb = cb
+      this.disconnected = false
+      this.observe = () => { this.disconnected = false }
+      this.disconnect = () => { this.disconnected = true }
+      observers.push(this)
+    }
+    const timers = []
+    const intervals = []
+    const swListeners = {}
+    const docListeners = {}
+    const winListeners = {}
+    const posted = []
+    const navigations = []
+    const sessionStore = new Map()
+    const scriptEl = { src: 'https://d.example/assets/index-HashOne1.js' }
+    const win = {
+      location: { origin: 'https://d.example', pathname: '/', search: '', replace: (u) => navigations.push(u) },
+      matchMedia: (query) => ({ matches: query.includes('max-width: 767px') }),
+      fetch: async () => new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+      Response,
+      URL,
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      sessionStorage: {
+        getItem: (k) => (sessionStore.has(k) ? sessionStore.get(k) : null),
+        setItem: (k, v) => { sessionStore.set(k, String(v)) }
+      },
+      Notification: { permission: 'default' },
+      navigator: {
+        language: lang === 'zh' ? 'zh-CN' : 'en-US',
+        serviceWorker: {
+          addEventListener: (t, fn) => { (swListeners[t] ||= []).push(fn) },
+          controller: { postMessage: (m) => posted.push(m) },
+          register: async () => ({}),
+          ready: Promise.resolve({})
+        }
+      },
+      document: {
+        readyState: 'loading',
+        visibilityState: 'visible',
+        documentElement: { getAttribute: () => null },
+        head,
+        body,
+        activeElement: body,
+        createElement: (tag) => makeEl(tag),
+        addEventListener: (t, fn) => { (docListeners[t] ||= []).push(fn) },
+        getElementById: (id) => findById(body, id),
+        querySelector: (sel) => {
+          if (sel === 'script[type="module"][src]') return scriptEl
+          return body.querySelector(sel)
+        }
+      },
+      addEventListener: (t, fn) => { (winListeners[t] ||= []).push(fn) },
+      dispatchEvent: () => true
+    }
+    const sandbox = {
+      window: win,
+      location: win.location,
+      document: win.document,
+      navigator: win.navigator,
+      localStorage: win.localStorage,
+      sessionStorage: win.sessionStorage,
+      MutationObserver: FakeMutationObserver,
+      CustomEvent: globalThis.CustomEvent,
+      Response,
+      URL,
+      Date,
+      Math,
+      Object,
+      JSON,
+      Promise,
+      setTimeout: (fn, ms) => { const entry = { fn, ms, cleared: false }; timers.push(entry); return timers.length },
+      clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true },
+      setInterval: (fn, ms) => { const entry = { fn, ms, cleared: false }; intervals.push(entry); return intervals.length },
+      clearInterval: (id) => { if (intervals[id - 1]) intervals[id - 1].cleared = true },
+      console
+    }
+    vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+    win.document.readyState = 'interactive'
+    for (const fn of docListeners.readystatechange || []) fn()
+    const emitSw = (type) => { for (const fn of swListeners.message || []) fn({ data: { type } }) }
+    const notify = () => { for (const obs of observers) { if (!obs.disconnected) obs.cb() } }
+    const tick = () => { for (const iv of intervals) { if (!iv.cleared) iv.fn() } }
+    return { body, home, head, win, navigations, emitSw, notify, tick, findById, observers, posted, winListeners, docListeners, scriptEl }
+  }
+
+  // Chinese active session: banner appears, no reload until Home becomes idle.
+  const zh = await buildFixture('zh', false)
+  zh.emitSw('dsh-pwa-shell-updated')
+  const banner = zh.findById(zh.body, 'dsh-zen-update-banner')
+  assert.ok(banner, 'active-session update shows #dsh-zen-update-banner')
+  const style = zh.findById(zh.head, 'dsh-zen-update-banner-style')
+  assert.ok(style, 'banner injects its stylesheet')
+  assert.match(style.textContent, /@media \(min-width:1024px\)\{#dsh-zen-update-banner\{display:none!important\}\}/, 'banner hidden at desktop width')
+  assert.match(style.textContent, /env\(safe-area-inset-top\)/, 'banner respects the top safe area')
+  assert.match(style.textContent, /prefers-color-scheme:dark/, 'banner carries a dark theme')
+  assert.ok(banner.children.some((c) => c.textContent === '发现新版本'), 'zh title')
+  assert.ok(banner.children.some((c) => c.textContent === '刷新'), 'zh refresh action')
+  assert.deepStrictEqual(zh.navigations, [], 'no reload while the user is not idle on Home')
+  zh.home.setAttribute('aria-hidden', 'false')
+  zh.notify()
+  assert.deepStrictEqual(zh.navigations, ['/?__dsh_pwa_retry=1'], 'returning to idle Home reloads once')
+  assert.equal(zh.findById(zh.body, 'dsh-zen-update-banner'), null, 'banner clears before reload')
+  zh.emitSw('dsh-pwa-shell-updated')
+  assert.strictEqual(zh.navigations.length, 1, 'dsh_shell_reload_at debounces a repeat update')
+
+  // English active session: refresh button reloads immediately.
+  const enActive = await buildFixture('en', false)
+  enActive.emitSw('dsh-pwa-entry-changed')
+  const enBanner = enActive.findById(enActive.body, 'dsh-zen-update-banner')
+  assert.ok(enBanner)
+  assert.ok(enBanner.children.some((c) => c.textContent === 'Update available'), 'en title')
+  const refreshButton = enBanner.children.find((c) => c.tagName === 'BUTTON')
+  assert.strictEqual(refreshButton.textContent, 'Refresh', 'en refresh action')
+  refreshButton.listeners.click[0]()
+  assert.deepStrictEqual(enActive.navigations, ['/?__dsh_pwa_retry=1'])
+
+  // Idle Home already: reload immediately without a banner.
+  const enIdle = await buildFixture('en', true)
+  enIdle.emitSw('dsh-pwa-shell-updated')
+  assert.equal(enIdle.findById(enIdle.body, 'dsh-zen-update-banner'), null, 'idle Home reloads without a banner')
+  assert.deepStrictEqual(enIdle.navigations, ['/?__dsh_pwa_retry=1'])
+
+  // Foreground/online recovery asks the SW to recheck with the running entry and boot signature.
+  const recheck = await buildFixture('zh', true)
+  await new Promise((resolve) => setImmediate(resolve))
+  recheck.posted.length = 0
+  recheck.win.__DSH_BOOT__ = {
+    rev: 'g1',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  for (const fn of recheck.docListeners.visibilitychange || []) fn()
+  assert.strictEqual(recheck.posted.length, 1, 'visibilitychange visible triggers one shell recheck')
+  assert.strictEqual(recheck.posted[0].type, 'dsh-warm-shell')
+  assert.strictEqual(recheck.posted[0].entry, recheck.scriptEl.src)
+  assert.ok(recheck.posted[0].bootSig.includes('aaaa1111'), 'recheck carries the running boot signature')
+  for (const fn of recheck.winListeners.online || []) fn()
+  assert.strictEqual(recheck.posted.length, 1, 'reconnect rechecks are debounced')
+
+  // Throttled reload keeps pendingShellUpdate and the banner until a reload actually starts.
+  const throttled = await buildFixture('zh', false)
+  throttled.win.sessionStorage.setItem('dsh_shell_reload_at', String(Date.now()))
+  throttled.emitSw('dsh-pwa-shell-updated')
+  assert.ok(throttled.findById(throttled.body, 'dsh-zen-update-banner'))
+  throttled.home.setAttribute('aria-hidden', 'false')
+  throttled.notify()
+  assert.deepStrictEqual(throttled.navigations, [], 'reload is refused inside the throttle window')
+  assert.ok(throttled.findById(throttled.body, 'dsh-zen-update-banner'), 'banner stays while throttled')
+  throttled.win.sessionStorage.setItem('dsh_shell_reload_at', '0')
+  throttled.notify()
+  assert.deepStrictEqual(throttled.navigations, ['/?__dsh_pwa_retry=1'], 'pending update survives the throttle window')
+  assert.equal(throttled.findById(throttled.body, 'dsh-zen-update-banner'), null)
+
+  // Pre-mount update throttled by dsh_shell_reload_at still keeps pending state and banner.
+  const preMount = await buildFixture('zh', false)
+  const preRoot = preMount.home.parentNode
+  preMount.win.sessionStorage.setItem('dsh_shell_reload_at', String(Date.now()))
+  preMount.home.remove()
+  preMount.emitSw('dsh-pwa-shell-updated')
+  assert.deepStrictEqual(preMount.navigations, [], 'pre-mount reload is throttled')
+  assert.ok(preMount.findById(preMount.body, 'dsh-zen-update-banner'), 'throttled pre-mount update still shows the banner')
+  preMount.win.sessionStorage.setItem('dsh_shell_reload_at', '0')
+  preRoot.appendChild(preMount.home)
+  preMount.home.setAttribute('aria-hidden', 'false')
+  preMount.notify()
+  assert.deepStrictEqual(preMount.navigations, ['/?__dsh_pwa_retry=1'], 'pending pre-mount update reloads after the throttle window')
+})
+
+test('gateway: plugin-delta rejects cross-chunk oversized bodies, dedupes entries and enforces aggregate limits', async () => {
+  const manifest = {
+    rev: 'm05-graph',
+    entries: [
+      { id: 'dup-a', url: 'plugins/??dup-a/client.js&rev=1111aaaa', rev: '1111aaaa' },
+      { id: 'dup-b', url: 'plugins/??dup-b/client.js&rev=2222bbbb', rev: '2222bbbb' }
+    ],
+    batches: [
+      { phase: 'application', url: 'plugins/??dup-a/client.js,dup-b/client.js&rev=aaaa0001', rev: 'aaaa0001', entries: ['dup-a', 'dup-b'] }
+    ]
+  }
+  const parts = { 'dup-a': '/*dup-a*/', 'dup-b': '/*dup-b*/' }
+  sharedHandler = (req, res) => {
+    const u = String(req.url || '')
+    if (u === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><html><head><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(manifest) + '</script></head><body><div id="root"></div></body></html>')
+      return
+    }
+    const single = /^\/plugins\/\?\?(dup-[ab])\/client\.js&rev=[0-9a-f]+$/i.exec(u)
+    if (single) {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end(parts[single[1]])
+      return
+    }
+    res.writeHead(404, { 'content-type': 'text/plain' })
+    res.end('missing')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm05-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie }
+  await request(SHARED_PORT, { path: '/', headers: { ...headers, accept: 'text/html' } })
+
+  const oversizedBody = JSON.stringify([{ id: 'dup-a', rev: '1111aaaa' }]) + ' '.repeat(8300)
+  const oversized = await new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1', port: SHARED_PORT, method: 'POST', path: '/lan-gate/plugin-delta',
+      headers: { ...headers, 'content-type': 'application/json' }
+    }, (res) => {
+      let body = ''
+      res.on('data', (c) => { body += c })
+      res.on('end', () => resolve({ status: res.statusCode, body }))
+    })
+    req.on('error', reject)
+    req.write(oversizedBody.slice(0, 8000))
+    setTimeout(() => {
+      req.write(oversizedBody.slice(8000))
+      req.end()
+    }, 5)
+  })
+  assert.strictEqual(oversized.status, 413, 'a chunk pushing cumulative size past the cap answers 413')
+  assert.match(oversized.body, /payload-too-large/)
+
+  const dup = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers,
+    body: [
+      { id: 'dup-a', rev: '1111aaaa' },
+      { id: 'dup-a', rev: '1111aaaa' },
+      { id: 'dup-b', rev: '2222bbbb' }
+    ]
+  })
+  assert.strictEqual(dup.status, 200)
+  const dupMeta = JSON.parse(dup.headers['x-dsh-part-meta'])
+  assert.deepStrictEqual(dupMeta, [{ id: 'dup-a', rev: '1111aaaa' }, { id: 'dup-b', rev: '2222bbbb' }])
+  assert.strictEqual(dup.headers['x-dsh-part-lengths'].split(',').length, 2)
+  assert.strictEqual(zlib.gunzipSync(dup.raw).toString('utf8'), parts['dup-a'] + '\n;\n' + parts['dup-b'])
+
+  // Aggregate response cap: four 7 MiB parts exceed the 24 MiB ceiling.
+  const bigManifest = {
+    rev: 'm05-big',
+    entries: Array.from({ length: 4 }, (_, i) => ({ id: 'big-' + i, url: 'plugins/??big-' + i + '/client.js&rev=' + String(i + 1).repeat(8), rev: String(i + 1).repeat(8) })),
+    batches: [{
+      phase: 'application',
+      url: 'plugins/??' + [0, 1, 2, 3].map((i) => 'big-' + i + '/client.js').join(',') + '&rev=bbbb0002',
+      rev: 'bbbb0002',
+      entries: [0, 1, 2, 3].map((i) => 'big-' + i)
+    }]
+  }
+  const bigPart = '/*' + 'x'.repeat(7 * 1024 * 1024) + '*/'
+  sharedHandler = (req, res) => {
+    const u = String(req.url || '')
+    if (u === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><html><head><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(bigManifest) + '</script></head><body><div id="root"></div></body></html>')
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+    res.end(bigPart)
+  }
+  await request(SHARED_PORT, { path: '/', headers: { ...headers, accept: 'text/html' } })
+  const tooBig = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers,
+    body: [0, 1, 2, 3].map((i) => ({ id: 'big-' + i, rev: String(i + 1).repeat(8) }))
+  })
+  assert.strictEqual(tooBig.status, 413, 'aggregate bytes over the cap answer 413')
+  assert.strictEqual(tooBig.headers['x-dsh-part-meta'], undefined)
+})
+
+test('gateway: stale batch URLs and single revs are rejected, and non-JS MIME never enters script caches', async () => {
+  const manifest = {
+    rev: 'm06-graph',
+    entries: [
+      { id: 'mime-a', url: 'plugins/??mime-a/client.js&rev=abcde123', rev: 'abcde123' },
+      { id: 'mime-b', url: 'plugins/??mime-b/client.js&rev=abcde456', rev: 'abcde456' }
+    ],
+    batches: [
+      { phase: 'application', url: 'plugins/??mime-a/client.js,mime-b/client.js&rev=abcdef01', rev: 'abcdef01', entries: ['mime-a', 'mime-b'] }
+    ]
+  }
+  let mime = 'application/json'
+  let comboBody = '/*whole-combo*/'
+  sharedHandler = (req, res) => {
+    const u = String(req.url || '')
+    if (u === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><html><head><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(manifest) + '</script></head><body><div id="root"></div></body></html>')
+      return
+    }
+    if (u.startsWith('/plugins/??mime-a/client.js&rev=abcde123') || u.startsWith('/plugins/??mime-b/client.js&rev=abcde456')) {
+      const headers = mime === '' ? {} : { 'content-type': mime }
+      res.writeHead(200, headers)
+      res.end(mime === 'text/html' ? '<!doctype html><html><body>login</body></html>' : '{"not":"javascript"}')
+      return
+    }
+    if (u.startsWith('/plugins/??')) {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end(comboBody)
+      return
+    }
+    res.writeHead(404)
+    res.end('missing')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm06-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie }
+  await request(SHARED_PORT, { path: '/', headers: { ...headers, accept: 'text/html' } })
+
+  const staleBatch = await request(SHARED_PORT, {
+    path: '/plugins/??mime-b/client.js,mime-a/client.js&rev=abcdef01',
+    headers: { ...headers, 'x-dsh-want-parts': '1' }
+  })
+  assert.strictEqual(staleBatch.status, 409, 'reordered batch URL is not the authoritative batch')
+  const staleRev = await request(SHARED_PORT, {
+    path: '/plugins/??mime-a/client.js&rev=ffffffff',
+    headers: { ...headers, 'x-dsh-want-parts': '1' }
+  })
+  assert.strictEqual(staleRev.status, 409, 'stale single rev is rejected')
+
+  for (const bad of ['application/json', 'text/plain', 'text/html', '']) {
+    mime = bad
+    const delta = await request(SHARED_PORT, {
+      method: 'POST',
+      path: '/lan-gate/plugin-delta',
+      headers,
+      body: [{ id: 'mime-a', rev: 'abcde123' }]
+    })
+    assert.strictEqual(delta.status, 502, 'non-JS MIME (' + (bad || 'empty') + ') is rejected before delta assembly')
+    assert.strictEqual(delta.headers['x-dsh-part-meta'], undefined)
+    const combo = await request(SHARED_PORT, {
+      path: '/plugins/??mime-a/client.js,mime-b/client.js&rev=abcdef01',
+      headers: { ...headers, 'x-dsh-want-parts': '1' }
+    })
+    assert.strictEqual(combo.status, 200)
+    assert.strictEqual(combo.headers['x-dsh-part-meta'], undefined, 'non-JS part response is never framed as parts')
+    assert.strictEqual(combo.body, comboBody)
+  }
+})
+
+test('gateway: revoking a device aborts an in-flight plugin-delta upstream load', async () => {
+  const manifest = {
+    rev: 'm04-graph',
+    entries: [{ id: 'hang-a', url: 'plugins/??hang-a/client.js&rev=abcdef12', rev: 'abcdef12' }],
+    batches: [{ phase: 'application', url: 'plugins/??hang-a/client.js&rev=abcdef12', rev: 'abcdef12', entries: ['hang-a'] }]
+  }
+  let partStartedResolve
+  const partStarted = new Promise((resolve) => { partStartedResolve = resolve })
+  let upstreamClosedResolve
+  const upstreamClosed = new Promise((resolve) => { upstreamClosedResolve = resolve })
+  const upstream = http.createServer((req, res) => {
+    if (req.url === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end('<!doctype html><html><head><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(manifest) + '</script></head><body><div id="root"></div></body></html>')
+      return
+    }
+    if (String(req.url).startsWith('/plugins/??')) {
+      partStartedResolve()
+      req.on('aborted', () => upstreamClosedResolve())
+      res.on('close', () => upstreamClosedResolve())
+      return
+    }
+    res.writeHead(404)
+    res.end('missing')
+  })
+  await new Promise((resolve, reject) => {
+    upstream.on('error', reject)
+    upstream.listen(0, '127.0.0.1', resolve)
+  })
+  const gw = startGateway(0, upstream.address().port)
+  const port = await gw.ready
+  try {
+    const paired = await pairDevice(port, 'm04-phone')
+    const headers = { ...REMOTE_HEADERS, cookie: paired.cookie }
+    await request(port, { path: '/', headers: { ...headers, accept: 'text/html' } })
+    let clientSettledResolve
+    const clientSettled = new Promise((resolve) => { clientSettledResolve = resolve })
+    const req = http.request({
+      host: '127.0.0.1', port, method: 'POST', path: '/lan-gate/plugin-delta',
+      headers: { ...headers, 'content-type': 'application/json' }
+    }, (res) => {
+      let body = ''
+      res.on('data', (c) => { body += c })
+      res.on('end', () => clientSettledResolve({ status: res.statusCode, body }))
+    })
+    req.on('error', (err) => clientSettledResolve({ error: err }))
+    req.end(JSON.stringify([{ id: 'hang-a', rev: 'abcdef12' }]))
+    await partStarted
+    await request(port, { method: 'POST', path: '/lan-gate/action', body: { action: 'revoke', id: paired.id } })
+    await Promise.race([upstreamClosed, new Promise((_, reject) => setTimeout(() => reject(new Error('upstream not aborted')), 2000))])
+    const settled = await Promise.race([clientSettled, new Promise((resolve) => setTimeout(() => resolve({ timeout: true }), 2000))])
+    assert.ok(settled.error || settled.timeout || settled.status !== 200 || !String(settled.body || '').includes('hang-a'), 'revoked request never returns plugin script')
+  } finally {
+    try { upstream.closeAllConnections?.() } catch (e) {}
+    await stopAll({ close: (cb) => upstream.close(cb) }, gw.child)
+  }
+})
+
+test('in-app WebView pre-intercept leaves one-time hosted ticket/grant and handoff credentials unconsumed', async (t) => {
+  let verifyCalls = 0
+  const verifier = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      verifyCalls += 1
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, sameAccount: false }))
+    })
+  })
+  await new Promise((resolve, reject) => {
+    verifier.on('error', reject)
+    verifier.listen(0, '127.0.0.1', resolve)
+  })
+  const gw = startGateway(0, sharedUpstream.address().port, {
+    LAN_GATE_HOSTED_SECRET: 'test-hosted-secret',
+    LAN_GATE_HOSTED_MODE: 'gateway-tls',
+    LAN_GATE_HOSTED_ROUTE_ID: 'route-kmn35',
+    LAN_GATE_HOSTED_FQDN: 'd-kmn35.example.test',
+    LAN_GATE_HOSTED_GRANT_VERIFY_URL: 'http://127.0.0.1:' + verifier.address().port + '/verify',
+  })
+  t.after(async () => {
+    await stopAll({ close: (cb) => verifier.close(cb) }, gw.child)
+  })
+  const port = await gw.ready
+
+  const wechatUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50'
+  const qqUa = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Mobile Safari/537.36 MQQBrowser/14.5 QQ/9.0'
+  const feishuUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Lark/7.0'
+  const safariUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1'
+
+  const ticket = JSON.parse((await request(port, {
+    method: 'POST', path: '/lan-gate/hosted/preapproved-ticket', body: { name: 'WebView phone' },
+  })).body).ticket
+  assert.ok(ticket)
+
+  for (const [ua, lang, expected] of [
+    [wechatUa, 'zh-CN,zh;q=0.9', '请改用系统浏览器打开'],
+    [qqUa, 'en-US,en;q=0.9', 'Open in your system browser'],
+    [feishuUa, 'zh-CN,zh;q=0.9', '请改用系统浏览器打开'],
+  ]) {
+    const r = await request(port, {
+      path: `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket)}`,
+      headers: { ...REMOTE_HEADERS, 'user-agent': ua, accept: 'text/html', 'accept-language': lang },
+    })
+    assert.equal(r.status, 200, `WebView ${ua} gets the escape page`)
+    assert.match(String(r.headers['cache-control'] || ''), /no-store/)
+    assert.match(String(r.headers['content-security-policy'] || ''), /default-src 'none'/)
+    assert.match(String(r.headers['content-security-policy'] || ''), /script-src 'unsafe-inline'/)
+    assert.equal(r.headers['referrer-policy'], 'no-referrer')
+    assert.match(r.body, new RegExp(expected))
+    assert.match(r.body, /复制链接|Copy link/)
+    if (lang.startsWith('zh')) {
+      assert.ok(r.body.includes('如果无法自动复制，请长按上方链接手动复制：'), 'zh copy hint points at the link above it')
+      assert.equal(r.body.includes('长按下方链接手动复制'), false)
+    } else {
+      assert.ok(r.body.includes('If copying fails, long-press the link above to copy it manually:'), 'en copy hint points at the link above it')
+      assert.equal(r.body.includes('long-press the link below to copy it manually'), false)
+    }
+    assert.equal(r.headers['set-cookie'], undefined, 'WebView escape page must not issue a device cookie')
+  }
+  const mixedAccept = await request(port, {
+    path: `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket)}`,
+    headers: { ...REMOTE_HEADERS, 'user-agent': wechatUa, accept: 'text/html,application/json' },
+  })
+  assert.equal(mixedAccept.status, 200, 'mixed Accept text/html,application/json still gets the escape page')
+  assert.match(mixedAccept.body, /请改用系统浏览器打开/)
+  const navigateJsonFirst = await request(port, {
+    path: `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket)}`,
+    headers: { ...REMOTE_HEADERS, 'user-agent': wechatUa, accept: 'application/json,text/html', 'sec-fetch-mode': 'navigate' },
+  })
+  assert.equal(navigateJsonFirst.status, 200, 'sec-fetch-mode: navigate overrides a JSON-first mixed Accept')
+  const safariTicket = await request(port, {
+    path: `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket)}`,
+    headers: { ...REMOTE_HEADERS, 'user-agent': safariUa, accept: 'text/html' },
+  })
+  assert.equal(safariTicket.status, 303, 'the untouched ticket still redeems in Safari')
+  assert.equal(safariTicket.headers.location, '/')
+  assert.match(String(safariTicket.headers['set-cookie']?.[0] || ''), /^lg_device=/)
+
+  const ticket2 = JSON.parse((await request(port, {
+    method: 'POST', path: '/lan-gate/hosted/preapproved-ticket', body: { name: 'API phone' },
+  })).body).ticket
+  const apiRes = await request(port, {
+    path: `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket2)}`,
+    headers: { ...REMOTE_HEADERS, 'user-agent': wechatUa, accept: 'application/json' },
+  })
+  assert.equal(apiRes.status, 200, 'explicit JSON API calls bypass the HTML pre-intercept')
+  assert.equal(JSON.parse(apiRes.body).ok, true)
+
+  const ticketHead = JSON.parse((await request(port, {
+    method: 'POST', path: '/lan-gate/hosted/preapproved-ticket', body: { name: 'HEAD phone' },
+  })).body).ticket
+  const headRedeem = await request(port, {
+    method: 'HEAD',
+    path: `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticketHead)}`,
+    headers: { ...REMOTE_HEADERS, 'user-agent': safariUa, accept: 'text/html' },
+  })
+  assert.equal(headRedeem.status, 405, 'HEAD cannot redeem a one-time hosted ticket')
+  assert.equal(headRedeem.headers['set-cookie'], undefined)
+  const safariAfterHead = await request(port, {
+    path: `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticketHead)}`,
+    headers: { ...REMOTE_HEADERS, 'user-agent': safariUa, accept: 'text/html' },
+  })
+  assert.equal(safariAfterHead.status, 303, 'the ticket survives a HEAD request')
+
+  for (const ua of [wechatUa, qqUa, feishuUa]) {
+    const r = await request(port, {
+      path: '/lan-gate/hosted/redeem?grant=g-kmn35',
+      headers: { ...REMOTE_HEADERS, 'user-agent': ua, accept: 'text/html' },
+    })
+    assert.equal(r.status, 200)
+    assert.match(r.body, /复制链接|Copy link/)
+  }
+  assert.equal(verifyCalls, 0, 'WebView must not call verifyHostedGrantCallback')
+  const safariGrant = await request(port, {
+    path: '/lan-gate/hosted/redeem?grant=g-kmn35',
+    headers: { ...REMOTE_HEADERS, 'user-agent': safariUa, accept: 'text/html' },
+  })
+  assert.equal(safariGrant.status, 200)
+  assert.equal(verifyCalls, 1, 'Safari consumes the untouched grant')
+  assert.match(safariGrant.body, /Waiting for desktop approval|等待桌面端确认/)
+
+  const { cookie } = await pairDevice(port, 'HandoffPhone')
+  const htmlRes = await request(port, {
+    path: '/',
+    headers: { ...REMOTE_HEADERS, cookie, accept: 'text/html', 'user-agent': safariUa },
+  })
+  assert.equal(htmlRes.status, 200)
+  const handoffMatch = /\/pwa\/manifest\.json\?handoff=([^"&]+)/.exec(htmlRes.body)
+  assert.ok(handoffMatch, 'authenticated page embeds a handoff token')
+  const handoff = decodeURIComponent(handoffMatch[1])
+  for (const ua of [wechatUa, qqUa, feishuUa]) {
+    const r = await request(port, {
+      path: `/lan-gate/pwa-handoff?t=${encodeURIComponent(handoff)}`,
+      headers: { ...REMOTE_HEADERS, 'user-agent': ua, accept: 'text/html' },
+    })
+    assert.equal(r.status, 200)
+    assert.match(r.body, /复制链接|Copy link/)
+    assert.equal(r.headers['set-cookie'], undefined, 'WebView handoff escape must not consume the token')
+  }
+  const headHandoff = await request(port, {
+    method: 'HEAD',
+    path: `/lan-gate/pwa-handoff?t=${encodeURIComponent(handoff)}`,
+    headers: { ...REMOTE_HEADERS, 'user-agent': safariUa, accept: 'text/html' },
+  })
+  assert.equal(headHandoff.status, 405, 'HEAD cannot redeem the install handoff token')
+  assert.equal(headHandoff.headers['set-cookie'], undefined)
+  const safariHandoff = await request(port, {
+    path: `/lan-gate/pwa-handoff?t=${encodeURIComponent(handoff)}`,
+    headers: { ...REMOTE_HEADERS, 'user-agent': safariUa, accept: 'text/html' },
+  })
+  assert.equal(safariHandoff.status, 303, 'the untouched handoff token still works in Safari')
+  assert.equal(safariHandoff.headers.location, '/')
+  assert.match(String(safariHandoff.headers['set-cookie']?.[0] || ''), /^lg_device=/)
+
+  for (const landingPath of ['/?code=ABCD2345', '/', '/pair', '/?handoff=ignored']) {
+    const pairLandingWebView = await request(port, {
+      path: landingPath,
+      headers: { ...REMOTE_HEADERS, 'user-agent': wechatUa, accept: 'text/html', 'accept-language': 'zh-CN,zh;q=0.9' },
+    })
+    assert.equal(pairLandingWebView.status, 200, `pairing landing ${landingPath} in WebView gets the escape page`)
+    assert.match(pairLandingWebView.body, /请改用系统浏览器打开/)
+  }
+  const mixedLandingWebView = await request(port, {
+    path: '/',
+    headers: { ...REMOTE_HEADERS, 'user-agent': wechatUa, accept: 'text/html,application/json' },
+  })
+  assert.equal(mixedLandingWebView.status, 200, 'mixed Accept cannot bypass the WebView landing intercept')
+  assert.match(mixedLandingWebView.body, /请改用系统浏览器打开/)
+  const pairLandingSafari = await request(port, {
+    path: '/?code=ABCD2345',
+    headers: { ...REMOTE_HEADERS, 'user-agent': safariUa, accept: 'text/html' },
+  })
+  assert.equal(pairLandingSafari.status, 401, 'system browser still gets the normal pairing page')
+
+  // M18: POST /lan-gate/pair/claim inside an in-app WebView is refused without consuming the code.
+  const gen = await request(port, { method: 'POST', path: '/lan-gate/pair' })
+  const pairCode = JSON.parse(gen.body).code
+  assert.ok(pairCode)
+  const blockedClaim = await request(port, {
+    method: 'POST', path: '/lan-gate/pair/claim',
+    headers: { ...REMOTE_HEADERS, 'user-agent': wechatUa },
+    body: { code: pairCode, name: 'WebView' },
+  })
+  assert.equal(blockedClaim.status, 403)
+  assert.equal(JSON.parse(blockedClaim.body).reason, 'webview-blocked')
+  assert.equal(blockedClaim.headers['set-cookie'], undefined)
+  const safariClaim = await request(port, {
+    method: 'POST', path: '/lan-gate/pair/claim',
+    headers: { ...REMOTE_HEADERS, 'user-agent': safariUa },
+    body: { code: pairCode, name: 'Safari' },
+  })
+  assert.equal(safariClaim.status, 200, 'the one-time pairing code survives the WebView rejection')
+  assert.equal(JSON.parse(safariClaim.body).ok, true)
+
+  // M19: untrusted forwarded host/proto are ignored; the validated Host is used.
+  let hostedPort = null
+  for (let i = 0; i < 30 && !hostedPort; i++) {
+    const status = JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+    if (status.hosted && status.hosted.port) hostedPort = status.hosted.port
+    else await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  assert.ok(hostedPort, 'hosted loopback listener is bound')
+  const untrustedTicket = JSON.parse((await request(port, {
+    method: 'POST', path: '/lan-gate/hosted/preapproved-ticket', body: { name: 'untrusted host' },
+  })).body).ticket
+  const hostedSig = crypto.createHmac('sha256', 'test-hosted-secret')
+    .update('route-kmn35|1|198.51.100.3').digest('hex')
+  const rawEscape = await new Promise((resolve, reject) => {
+    const sock = net.connect(hostedPort, '127.0.0.1', () => {
+      sock.write(
+        'ZRH1P route-kmn35 1 198.51.100.3 ' + hostedSig + '\n' +
+        'GET /lan-gate/hosted/redeem?ticket=' + encodeURIComponent(untrustedTicket) + ' HTTP/1.1\r\n' +
+        'Host: d-kmn35.example.test\r\n' +
+        'X-Forwarded-Host: attacker.example\r\n' +
+        'X-Forwarded-Proto: http\r\n' +
+        'User-Agent: ' + wechatUa + '\r\n' +
+        'Accept: text/html\r\n' +
+        'Connection: close\r\n\r\n',
+      )
+    })
+    let out = ''
+    sock.on('data', (chunk) => { out += chunk.toString('utf8') })
+    sock.on('end', () => resolve(out))
+    sock.on('error', reject)
+  })
+  assert.match(rawEscape, /^HTTP\/1\.1 200 /)
+  assert.ok(!rawEscape.includes('attacker.example'), 'untrusted X-Forwarded-Host must not reach the escape page')
+  assert.match(rawEscape, /value="https:\/\/d-kmn35\.example\.test\/lan-gate\/hosted\/redeem\?ticket=/)
+  assert.match(rawEscape, /content-security-policy:/i)
+  assert.match(rawEscape, /referrer-policy: no-referrer/i)
+})
+
+test('webview escape page over HTTP/2 uses :authority and strict security headers', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-kmn35-h2-'))
+  const keyPath = path.join(dir, 'leaf.key.pem')
+  const certPath = path.join(dir, 'leaf.cert.pem')
+  const hostedSecret = crypto.randomBytes(32).toString('hex')
+  const routeId = 'kmn35h2route'
+  const fqdn = `d-${routeId}.example.test`
+  execFileSync('openssl', [
+    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+    '-keyout', keyPath, '-out', certPath, '-days', '2', '-nodes',
+    '-subj', `/CN=${fqdn}`, '-addext', `subjectAltName=DNS:${fqdn}`,
+  ], { stdio: 'ignore' })
+  const keyPem = fs.readFileSync(keyPath, 'utf8')
+  const certPem = fs.readFileSync(certPath, 'utf8')
+  const gw = startGateway(0, sharedUpstream.address().port, {
+    LAN_GATE_HOSTED_SECRET: hostedSecret,
+    LAN_GATE_HOSTED_PORT: '0',
+  })
+  t.after(async () => {
+    await stopAll(null, gw.child)
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const port = await gw.ready
+  let hostedPort = null
+  for (let i = 0; i < 30 && !hostedPort; i++) {
+    const status = JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+    if (status.hosted && status.hosted.port) hostedPort = status.hosted.port
+    else await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  assert.ok(hostedPort, 'hosted loopback listener is bound')
+  const certRes = await request(port, {
+    method: 'POST', path: '/lan-gate/hosted/reload-cert',
+    body: { keyPem, certPem, routeId, fqdn },
+  })
+  assert.equal(certRes.status, 200)
+  const ticket = JSON.parse((await request(port, {
+    method: 'POST', path: '/lan-gate/hosted/preapproved-ticket', body: { name: 'h2 phone' },
+  })).body).ticket
+  assert.ok(ticket)
+  const sig = crypto.createHmac('sha256', hostedSecret).update(`${routeId}|1|198.51.100.3`).digest('hex')
+  const sock = net.connect(hostedPort, '127.0.0.1')
+  await new Promise((resolve) => sock.once('connect', resolve))
+  sock.write(`ZRH1 ${routeId} 1 198.51.100.3 ${sig}\n`)
+  const tlsSock = tls.connect({ socket: sock, servername: fqdn, ca: certPem, ALPNProtocols: ['h2'] })
+  await new Promise((resolve, reject) => {
+    tlsSock.once('secureConnect', resolve)
+    tlsSock.once('error', reject)
+  })
+  const client = http2.connect(`https://${fqdn}`, { createConnection: () => tlsSock })
+  try {
+    const res = await new Promise((resolve, reject) => {
+      const req = client.request({
+        ':method': 'GET',
+        ':path': `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket)}`,
+        ':authority': fqdn,
+        'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 MicroMessenger/8.0.50',
+        accept: 'text/html,application/json',
+        'x-forwarded-host': 'attacker.example',
+        'x-forwarded-proto': 'http',
+      })
+      let status = 0
+      let headers = {}
+      const chunks = []
+      req.on('response', (h) => { status = h[':status']; headers = h })
+      req.on('data', (chunk) => chunks.push(chunk))
+      req.on('end', () => resolve({ status, headers, body: Buffer.concat(chunks).toString('utf8') }))
+      req.on('error', reject)
+      req.end()
+    })
+    assert.equal(res.status, 200)
+    assert.match(res.body, new RegExp('value="https://' + fqdn.replace(/\./g, '\\.') + '/lan-gate/hosted/redeem\\?ticket='))
+    assert.ok(!res.body.includes('attacker.example'), 'untrusted X-Forwarded-Host must not reach the HTTP/2 escape page')
+    assert.match(String(res.headers['content-security-policy'] || ''), /default-src 'none'/)
+    assert.match(String(res.headers['content-security-policy'] || ''), /script-src 'unsafe-inline'/)
+    assert.equal(res.headers['referrer-policy'], 'no-referrer')
+    assert.match(String(res.headers['cache-control'] || ''), /no-store/)
+  } finally {
+    client.close()
+  }
+  const safari = await request(port, {
+    path: `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket)}`,
+    headers: {
+      ...REMOTE_HEADERS,
+      'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1',
+      accept: 'text/html',
+    },
+  })
+  assert.equal(safari.status, 303, 'the ticket survives the HTTP/2 WebView escape page')
+})
+
+test('pwa/inject.js classifies push failures and enables the foreground reminder fallback', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const makeNode = (tag) => {
+    const node = {
+      tagName: String(tag || '').toUpperCase(),
+      children: [],
+      parentNode: null,
+      style: {},
+      innerHTML: '',
+      textContent: '',
+      id: '',
+      attributes: {},
+      listeners: {},
+      setAttribute(k, v) { this.attributes[k] = String(v) },
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) },
+      appendChild(child) { child.parentNode = this; this.children.push(child); return child },
+      remove() {
+        if (this.parentNode) {
+          const idx = this.parentNode.children.indexOf(this)
+          if (idx >= 0) this.parentNode.children.splice(idx, 1)
+          this.parentNode = null
+        }
+      },
+      querySelector() { return null },
+    }
+    return node
+  }
+  const body = makeNode('body')
+  const head = makeNode('head')
+  const docListeners = {}
+  const systemNotifications = []
+  const doc = {
+    title: 'DSH',
+    visibilityState: 'visible',
+    readyState: 'loading',
+    documentElement: { getAttribute: () => null },
+    head,
+    body,
+    activeElement: body,
+    createElement: (tag) => makeNode(tag),
+    addEventListener: (t, fn) => { (docListeners[t] ||= []).push(fn) },
+    getElementById: (id) => body.children.find((c) => c.id === id) || null,
+    querySelector: () => null,
+  }
+  const win = {
+    location: { origin: 'https://d.example', pathname: '/', search: '', href: 'https://d.example/' },
+    matchMedia: () => ({ matches: false }),
+    fetch: async () => new Response('{}', { status: 200 }),
+    Response,
+    URL,
+    PushManager: function PushManager() {},
+    Notification: Object.assign(
+      function FakeNotification() { systemNotifications.push(Array.from(arguments)) },
+      { permission: 'denied' },
+    ),
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    sessionStorage: { getItem: () => null, setItem: () => {} },
+    navigator: {
+      language: 'zh-CN',
+      userAgent: 'Mozilla/5.0 (Linux; Android 14)',
+      onLine: true,
+      serviceWorker: {
+        addEventListener: () => {},
+        register: async () => ({}),
+        ready: Promise.resolve({}),
+      },
+    },
+    document: doc,
+    addEventListener: () => {},
+    dispatchEvent: () => true,
+    __DSH_PWA__: { lang: 'zh' },
+  }
+  const sandbox = {
+    window: win,
+    location: win.location,
+    document: doc,
+    navigator: win.navigator,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+    CustomEvent: globalThis.CustomEvent,
+    Response,
+    URL,
+    Date,
+    Math,
+    Object,
+    JSON,
+    Promise,
+    fetch: (...args) => win.fetch(...args),
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
+    console,
+  }
+  vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+  const pwa = win.__DSH_PWA__
+  const classify = pwa.classifyPushFailure
+  assert.equal(typeof classify, 'function')
+  assert.equal(classify(new Error('x'), { isIOS: true, isStandalone: false }), 'unsupported')
+  assert.equal(classify(Object.assign(new Error('denied'), { name: 'NotAllowedError' }), { permission: 'denied' }), 'permission-denied')
+  assert.equal(classify(Object.assign(new Error('bad key'), { name: 'InvalidAccessError' }), { vapidMissing: true }), 'vapid-invalid')
+  assert.equal(classify(Object.assign(new Error('Failed to fetch'), { name: 'AbortError' }), { onLine: true }), 'channel-unreachable')
+  assert.equal(classify(new Error('network down'), { onLine: false }), 'channel-unreachable')
+
+  await pwa.subscribe().then(
+    () => assert.fail('denied permission must reject'),
+    (err) => assert.equal(err.pushReason, 'permission-denied'),
+  )
+  assert.equal(pwa.pushFailure.reason, 'permission-denied')
+  assert.equal(pwa.pushFallback.active, true)
+  pwa.askPush(true)
+  const card = body.children.find((c) => c.id === 'dsh-pwa-notif-hint')
+  assert.ok(card, 'push failure card renders')
+  assert.match(card.innerHTML, /通知权限已被拒绝/)
+  assert.match(card.innerHTML, /Safari \/ Chrome/)
+  assert.equal(card.attributes['aria-labelledby'], 'dsh-pwa-notif-title', 'the dialog is named by its title')
+  assert.match(card.innerHTML, /class="dsh-pwa-notif-head"/)
+  assert.match(card.innerHTML, /class="dsh-pwa-notif-badge"/)
+  assert.match(card.innerHTML, /class="dsh-pwa-notif-title" id="dsh-pwa-notif-title"/)
+  assert.match(card.innerHTML, /<svg[^>]*viewBox="0 0 24 24"[^>]*stroke="currentColor"/)
+  assert.equal(card.innerHTML.includes('🔔'), false, 'notification card must not use a bell emoji')
+  const notifStyle = head.children.find((c) => c.id === 'dsh-pwa-notif-style')
+  assert.ok(notifStyle, 'notification card injects its adaptive style')
+  assert.match(notifStyle.textContent, /@media \(prefers-color-scheme:dark\)/)
+  assert.match(notifStyle.textContent, /html\[data-ds-theme-source="light"\] #dsh-pwa-notif-hint/)
+  assert.match(notifStyle.textContent, /html\[data-ds-theme-source="dark"\] #dsh-pwa-notif-hint/)
+  assert.match(notifStyle.textContent, /--n-bg:rgba\(255,255,255,\.97\)/)
+  assert.match(notifStyle.textContent, /--n-bg:rgba\(28,31,38,\.96\)/)
+
+  pwa.remindForeground('会话 A')
+  assert.match(doc.title, /^● /, 'foreground fallback sets a title cue')
+  const reminder = body.children.find((c) => c.id === 'dsh-pwa-foreground-reminder')
+  assert.ok(reminder, 'foreground fallback renders an in-app reminder')
+  assert.match(reminder.innerHTML, /智能体已完成当前任务/)
+  assert.match(reminder.innerHTML, /<svg[^>]*viewBox="0 0 24 24"/)
+  assert.equal(reminder.innerHTML.includes('🔔'), false, 'foreground reminder must not use a bell emoji')
+  assert.ok(!reminder.innerHTML.includes('会话 A'), 'foreground fallback never leaks the session title')
+  assert.equal(systemNotifications.length, 0, 'foreground fallback never sends a system Notification')
+
+  doc.visibilityState = 'hidden'
+  doc.title = 'DSH'
+  if (reminder.parentNode) reminder.remove()
+  pwa.remindForeground('hidden')
+  assert.equal(doc.title, 'DSH', 'hidden page gets no title cue')
+  assert.equal(body.children.some((c) => c.id === 'dsh-pwa-foreground-reminder'), false, 'hidden page gets no in-app reminder')
+  doc.visibilityState = 'visible'
+
+  win.Notification.permission = 'granted'
+  const fakeSub = { toJSON: () => ({ endpoint: 'https://push.example.test/1', keys: { p256dh: 'k', auth: 'a' } }) }
+  const fakeReg = { pushManager: { subscribe: async () => fakeSub, getSubscription: async () => fakeSub } }
+  win.navigator.serviceWorker.ready = Promise.resolve(fakeReg)
+  win.fetch = async () => new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+  pwa.pushFailure = { reason: 'channel-unreachable', at: 1 }
+  pwa.pushFallback = { active: true, reason: 'channel-unreachable' }
+  await pwa.resyncPush()
+  assert.equal(pwa.pushFailure, null, 'resync success clears pushFailure')
+  assert.equal(pwa.pushFallback, null, 'resync success clears pushFallback')
+  assert.equal(body.children.some((c) => c.id === 'dsh-pwa-notif-hint'), false, 'resync success removes the stale failure card')
+
+  pwa.pushFailure = { reason: 'channel-unreachable', at: 2 }
+  pwa.pushFallback = { active: true, reason: 'channel-unreachable' }
+  pwa.vapid = 'AQIDBA'
+  await pwa.subscribe()
+  assert.equal(pwa.pushFailure, null, 'subscribe success clears pushFailure')
+  assert.equal(pwa.pushFallback, null, 'subscribe success clears pushFallback')
+
+  pwa.pushFallback = { active: false }
+  doc.title = 'DSH'
+  pwa.remindForeground('ignored')
+  assert.equal(doc.title, 'DSH', 'no title cue when push is healthy')
+})
+
+test('KMN-39: /lan-gate/vapid-subject hot IPC enforces precedence, validation, and local-only walls', async () => {
+  const target = await startMockTarget(0)
+  const gw = startGateway(0, target.address().port, {})
+  const port = await gw.ready
+  try {
+    const statusOf = async () => JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+    let status = await statusOf()
+    assert.equal(status.vapidSubject, 'mailto:support@zen-remote.com')
+    assert.equal(status.vapidSubjectStatus, 'configured')
+
+    const withOrigin = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      headers: { origin: `http://127.0.0.1:${port}` },
+      body: { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(withOrigin.status, 403)
+    const plain = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      headers: { 'content-type': 'text/plain' },
+      body: JSON.stringify({ vapidSubject: 'mailto:oauth@example.test' }),
+    })
+    assert.equal(plain.status, 415)
+    const via = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      headers: { 'x-zen-remote-via': 'gateway' },
+      body: { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(via.status, 403)
+    const remote = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      headers: REMOTE_HEADERS,
+      body: { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(remote.status, 403)
+    const get = await request(port, { method: 'GET', path: '/lan-gate/vapid-subject' })
+    assert.equal(get.status, 405)
+    assert.equal((await statusOf()).vapidSubjectStatus, 'configured', 'rejected calls never mutate the subject')
+
+    const invalid = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:admin@localhost', source: 'oauth-auto' },
+    })
+    assert.equal(invalid.status, 200)
+    assert.equal(JSON.parse(invalid.body).changed, false)
+    assert.equal((await statusOf()).vapidSubjectStatus, 'configured')
+
+    const oauth = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(oauth.status, 200)
+    assert.equal(JSON.parse(oauth.body).vapidSubjectStatus, 'oauth-auto')
+    status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'oauth-auto')
+    assert.equal(status.vapidSubject, 'mailto:oauth@example.test')
+
+    const hostedReload = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/hosted/reload-cert',
+      body: {
+        mode: 'gateway-tls',
+        routeId: 'route-1',
+        fqdn: 'push.example.test',
+        vapidSubject: 'mailto:hosted@example.test',
+      },
+    })
+    assert.equal(hostedReload.status, 200)
+    status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'oauth-auto', 'OAuth auto-fill outranks the hosted fallback')
+    assert.equal(status.vapidSubject, 'mailto:oauth@example.test')
+
+    const cleared = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { clearOAuth: true },
+    })
+    assert.equal(cleared.status, 200)
+    status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'hosted-fallback')
+    assert.equal(status.vapidSubject, 'mailto:hosted@example.test')
+  } finally {
+    await stopAll(null, gw.child)
+  }
+
+  const configuredGw = startGateway(0, target.address().port, { LAN_GATE_VAPID_SUBJECT: 'mailto:owner@example.test' })
+  const configuredPort = await configuredGw.ready
+  try {
+    const status = JSON.parse((await request(configuredPort, { path: '/lan-gate/status' })).body)
+    assert.equal(status.vapidSubjectStatus, 'configured')
+    assert.equal(status.vapidSubject, 'mailto:owner@example.test')
+    const overwrite = await request(configuredPort, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(overwrite.status, 200)
+    assert.equal(JSON.parse(overwrite.body).changed, false)
+    const after = JSON.parse((await request(configuredPort, { path: '/lan-gate/status' })).body)
+    assert.equal(after.vapidSubjectStatus, 'configured')
+    assert.equal(after.vapidSubject, 'mailto:owner@example.test')
+  } finally {
+    await stopAll(null, configuredGw.child)
+    await stopAll(target, null)
+  }
+})
+
+test('KMN-39: explicit built-in default VAPID subject blocks OAuth, while non-explicit default allows hot override', async () => {
+  const target = await startMockTarget(0)
+  const explicitDefault = startGateway(0, target.address().port, {
+    LAN_GATE_VAPID_SUBJECT: 'mailto:support@zen-remote.com',
+    LAN_GATE_VAPID_SUBJECT_EXPLICIT: '1',
+  })
+  const defaultGw = startGateway(0, target.address().port, {})
+  const explicitPort = await explicitDefault.ready
+  const defaultPort = await defaultGw.ready
+  try {
+    const initial = JSON.parse((await request(explicitPort, { path: '/lan-gate/status' })).body)
+    assert.equal(initial.vapidSubjectStatus, 'configured')
+    assert.equal(initial.vapidSubject, 'mailto:support@zen-remote.com')
+    const blocked = await request(explicitPort, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(blocked.status, 200)
+    assert.equal(JSON.parse(blocked.body).changed, false)
+    const afterBlocked = JSON.parse((await request(explicitPort, { path: '/lan-gate/status' })).body)
+    assert.equal(afterBlocked.vapidSubjectStatus, 'configured')
+    assert.equal(afterBlocked.vapidSubject, 'mailto:support@zen-remote.com')
+
+    const builtIn = JSON.parse((await request(defaultPort, { path: '/lan-gate/status' })).body)
+    assert.equal(builtIn.vapidSubjectStatus, 'configured')
+    assert.equal(builtIn.vapidSubject, 'mailto:support@zen-remote.com')
+    const oauth = await request(defaultPort, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(oauth.status, 200)
+    assert.equal(JSON.parse(oauth.body).changed, true)
+    assert.equal(JSON.parse(oauth.body).vapidSubjectStatus, 'oauth-auto')
+    const cleared = await request(defaultPort, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { clearOAuth: true },
+    })
+    assert.equal(cleared.status, 200)
+    const afterClear = JSON.parse((await request(defaultPort, { path: '/lan-gate/status' })).body)
+    assert.equal(afterClear.vapidSubjectStatus, 'configured', 'clearing OAuth falls back to the built-in default')
+    assert.equal(afterClear.vapidSubject, 'mailto:support@zen-remote.com')
+  } finally {
+    await stopAll(target, explicitDefault.child)
+    await stopAll(null, defaultGw.child)
+  }
+})
+
+test('KMN-39: the main-entry spread config keeps its VAPID source through the real child', async () => {
+  const target = await startMockTarget(0)
+  const builtInEnv = await lanGateChildEnvFromRow({})
+  assert.equal(builtInEnv.LAN_GATE_VAPID_SUBJECT, 'mailto:support@zen-remote.com')
+  assert.equal(builtInEnv.LAN_GATE_VAPID_SUBJECT_EXPLICIT, '0')
+
+  const explicitEnv = await lanGateChildEnvFromRow({ vapidSubject: 'mailto:support@zen-remote.com' })
+  assert.equal(explicitEnv.LAN_GATE_VAPID_SUBJECT, 'mailto:support@zen-remote.com')
+  assert.equal(explicitEnv.LAN_GATE_VAPID_SUBJECT_EXPLICIT, '1')
+
+  const builtInGw = startGateway(0, target.address().port, {
+    LAN_GATE_VAPID_SUBJECT: builtInEnv.LAN_GATE_VAPID_SUBJECT,
+    LAN_GATE_VAPID_SUBJECT_EXPLICIT: builtInEnv.LAN_GATE_VAPID_SUBJECT_EXPLICIT,
+  })
+  const explicitGw = startGateway(0, target.address().port, {
+    LAN_GATE_VAPID_SUBJECT: explicitEnv.LAN_GATE_VAPID_SUBJECT,
+    LAN_GATE_VAPID_SUBJECT_EXPLICIT: explicitEnv.LAN_GATE_VAPID_SUBJECT_EXPLICIT,
+  })
+  try {
+    const builtInPort = await builtInGw.ready
+    const explicitPort = await explicitGw.ready
+    const statusOf = async (port) => JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+
+    let builtIn = await statusOf(builtInPort)
+    assert.equal(builtIn.vapidSubjectStatus, 'configured')
+    assert.equal(builtIn.vapidSubject, 'mailto:support@zen-remote.com')
+    const oauth = await request(builtInPort, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(JSON.parse(oauth.body).changed, true, 'the non-explicit default accepts an OAuth override')
+    assert.equal(JSON.parse(oauth.body).vapidSubjectStatus, 'oauth-auto')
+    const cleared = await request(builtInPort, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { clearOAuth: true },
+    })
+    assert.equal(JSON.parse(cleared.body).vapidSubjectStatus, 'configured')
+    const hosted = await request(builtInPort, {
+      method: 'POST',
+      path: '/lan-gate/hosted/reload-cert',
+      body: {
+        mode: 'gateway-tls',
+        routeId: 'kmn39-main-entry',
+        fqdn: 'push.example.test',
+        vapidSubject: 'mailto:hosted@example.test',
+      },
+    })
+    assert.equal(hosted.status, 200)
+    builtIn = await statusOf(builtInPort)
+    assert.equal(builtIn.vapidSubjectStatus, 'hosted-fallback', 'the non-explicit default accepts a hosted fallback')
+    assert.equal(builtIn.vapidSubject, 'mailto:hosted@example.test')
+
+    let explicit = await statusOf(explicitPort)
+    assert.equal(explicit.vapidSubjectStatus, 'configured')
+    assert.equal(explicit.vapidSubject, 'mailto:support@zen-remote.com')
+    const blocked = await request(explicitPort, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(JSON.parse(blocked.body).changed, false, 'the explicit default blocks the OAuth override')
+    assert.equal(JSON.parse(blocked.body).vapidSubjectStatus, 'configured')
+    const hostedBlocked = await request(explicitPort, {
+      method: 'POST',
+      path: '/lan-gate/hosted/reload-cert',
+      body: {
+        mode: 'gateway-tls',
+        routeId: 'kmn39-explicit',
+        fqdn: 'push.example.test',
+        vapidSubject: 'mailto:hosted@example.test',
+      },
+    })
+    assert.equal(hostedBlocked.status, 200)
+    explicit = await statusOf(explicitPort)
+    assert.equal(explicit.vapidSubjectStatus, 'configured', 'the explicit default blocks the hosted fallback too')
+    assert.equal(explicit.vapidSubject, 'mailto:support@zen-remote.com')
+  } finally {
+    await stopAll(null, builtInGw.child)
+    await stopAll(target, explicitGw.child)
+  }
+})
+
+test('KMN-41/M16/M17: hosted iceServers stay out of pwaBoot and are served via authenticated /pwa/direct/ice', async () => {
+  const target = await startMockTarget(0)
+  const gw = startGateway(0, target.address().port, { LAN_GATE_HOSTED_ENABLED: '1' })
+  const port = await gw.ready
+  try {
+    const bootOf = async () => {
+      const page = await request(port, { path: '/', headers: { accept: 'text/html' } })
+      assert.equal(page.status, 200)
+      const match = /window\.__DSH_PWA__=(\{[\s\S]*?\});window\.__DSH_PWA__\.vapidSubjectStatus="([a-z-]+)";/.exec(page.body)
+      assert.ok(match, 'pwaBoot shape present')
+      return { boot: vm.runInNewContext(`(${match[1]})`, {}), status: match[2], body: page.body }
+    }
+    let boot = await bootOf()
+    assert.equal(boot.status, 'configured')
+    assert.equal(boot.boot.hosted?.iceServers, undefined)
+    assert.equal(boot.boot.hosted?.hasIceServers, undefined)
+
+    const invalidEntries = [
+      { urls: 'stun:[:::]:3478' },
+      { urls: 'stun:host..com:3478' },
+      { urls: 'stun:host:99999' },
+      { urls: 'stun:host:0' },
+      { urls: 'http://evil.example.test:3478', username: 'bad', credential: 'bad' },
+      { urls: 'turn:relay.example.test:3478', username: 'missing-credential' },
+    ]
+    const caps = Array.from({ length: 20 }, (_, i) => ({ urls: `stun:cap${i}.example.test:3478` }))
+    const reload = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/hosted/reload-cert',
+      body: {
+        mode: 'gateway-tls',
+        routeId: 'ice-route',
+        fqdn: 'ice.example.test',
+        statusUrl: 'https://ice.example.test/status',
+        stunServers: ['stun:edge.example.test:19393'],
+        iceServers: [
+          { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u1', credential: 'p1' },
+          { urls: ['stun:edge.example.test:19393', 'turn:relay.example.test:3478?transport=udp'], username: 'u2', credential: 'p2' },
+          { urls: 'stun:stun.example.test:3478', username: 'leak-u', credential: 'leak-p' },
+          ...invalidEntries,
+          ...caps,
+        ],
+      },
+    })
+    assert.equal(reload.status, 200)
+    boot = await bootOf()
+    assert.equal(boot.boot.hosted.iceServers, undefined)
+    assert.equal(boot.boot.hosted.hasIceServers, true)
+    assert.deepEqual(boot.boot.hosted.stunServers, ['stun:edge.example.test:19393'])
+    assert.ok(!boot.body.includes('iceServers'), 'pwaBoot must not embed ICE credentials or server lists')
+    for (const secret of ['turns:relay.example.test', 'leak-u', 'leak-p', 'relay.example.test:3478']) {
+      assert.ok(!boot.body.includes(secret), `pwaBoot HTML must not contain ${secret}`)
+    }
+
+    const iceRes = await request(port, { path: '/pwa/direct/ice' })
+    assert.equal(iceRes.status, 200)
+    assert.equal(iceRes.headers['cache-control'], 'no-store, private')
+    const iceJson = JSON.parse(iceRes.body)
+    assert.equal(iceJson.ok, true)
+    assert.deepEqual(iceJson.stunServers, ['stun:edge.example.test:19393'])
+    assert.equal(iceJson.iceServers.length, 16)
+    assert.deepEqual(iceJson.iceServers.slice(0, 3), [
+      { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u1', credential: 'p1' },
+      { urls: ['stun:edge.example.test:19393', 'turn:relay.example.test:3478?transport=udp'], username: 'u2', credential: 'p2' },
+      { urls: 'stun:stun.example.test:3478' },
+    ])
+    const serializedIce = JSON.stringify(iceJson.iceServers)
+    for (const bad of ['http://', '[:::', 'host..com', 'missing-credential', 'leak-u', 'leak-p']) {
+      assert.ok(!serializedIce.includes(bad), `sanitized ICE list must not contain ${bad}`)
+    }
+    assert.equal(iceJson.iceServers.some((entry) => entry.urls === 'stun:stun.example.test:3478' && ('username' in entry || 'credential' in entry)), false)
+
+    const clearedIce = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/hosted/reload-cert',
+      body: {
+        mode: 'gateway-tls',
+        routeId: 'ice-route',
+        fqdn: 'ice.example.test',
+        stunServers: ['stun:edge.example.test:19393'],
+        iceServers: [],
+      },
+    })
+    assert.equal(clearedIce.status, 200)
+    boot = await bootOf()
+    assert.equal('hasIceServers' in boot.boot.hosted, false)
+    assert.deepEqual(boot.boot.hosted.stunServers, ['stun:edge.example.test:19393'])
+    const clearedIceRes = JSON.parse((await request(port, { path: '/pwa/direct/ice' })).body)
+    assert.deepEqual(clearedIceRes.iceServers, [])
+    assert.deepEqual(clearedIceRes.stunServers, ['stun:edge.example.test:19393'])
+
+    const reset = await request(port, { method: 'POST', path: '/lan-gate/hosted/reload-cert', body: { clear: true } })
+    assert.equal(reset.status, 200)
+    boot = await bootOf()
+    assert.equal('hasIceServers' in (boot.boot.hosted ?? {}), false)
+    assert.equal('stunServers' in (boot.boot.hosted ?? {}), false)
+    const resetIceRes = JSON.parse((await request(port, { path: '/pwa/direct/ice' })).body)
+    assert.deepEqual(resetIceRes.iceServers, [])
+    assert.deepEqual(resetIceRes.stunServers, [])
+  } finally {
+    await stopAll(target, gw.child)
+  }
+})
+
+test('KMN-39: pwa/inject.js shows a missing-vapidSubject hint pointing at Zen Remote Push Settings', () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const makeNode = (tag) => ({
+    tagName: String(tag || '').toUpperCase(),
+    children: [],
+    parentNode: null,
+    style: {},
+    innerHTML: '',
+    textContent: '',
+    id: '',
+    attributes: {},
+    listeners: {},
+    setAttribute(k, v) { this.attributes[k] = String(v) },
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) },
+    appendChild(child) { child.parentNode = this; this.children.push(child); return child },
+    remove() {
+      if (this.parentNode) {
+        const idx = this.parentNode.children.indexOf(this)
+        if (idx >= 0) this.parentNode.children.splice(idx, 1)
+        this.parentNode = null
+      }
+    },
+    querySelector() { return { addEventListener() {}, remove() {} } },
+  })
+  const body = makeNode('body')
+  const head = makeNode('head')
+  const doc = {
+    title: 'DSH',
+    visibilityState: 'visible',
+    readyState: 'loading',
+    documentElement: { getAttribute: () => null },
+    head,
+    body,
+    activeElement: body,
+    createElement: (tag) => makeNode(tag),
+    addEventListener: () => {},
+    getElementById: (id) => body.children.find((c) => c.id === id) || null,
+    querySelector: () => null,
+  }
+  const win = {
+    location: { origin: 'https://d.example', pathname: '/', search: '', href: 'https://d.example/' },
+    matchMedia: () => ({ matches: false }),
+    fetch: async () => new Response('{}', { status: 200 }),
+    Response,
+    URL,
+    PushManager: function PushManager() {},
+    Notification: { permission: 'denied' },
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    sessionStorage: { getItem: () => null, setItem: () => {} },
+    navigator: {
+      language: 'zh-CN',
+      userAgent: 'Mozilla/5.0 (Linux; Android 14)',
+      onLine: true,
+      serviceWorker: {
+        addEventListener: () => {},
+        register: async () => ({}),
+        ready: Promise.resolve({}),
+      },
+    },
+    document: doc,
+    addEventListener: () => {},
+    dispatchEvent: () => true,
+    __DSH_PWA__: { lang: 'zh', vapidSubjectStatus: 'missing' },
+  }
+  const sandbox = {
+    window: win,
+    location: win.location,
+    document: doc,
+    navigator: win.navigator,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+    CustomEvent: globalThis.CustomEvent,
+    Response,
+    URL,
+    Date,
+    Math,
+    Object,
+    JSON,
+    Promise,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    console,
+  }
+  vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+  win.__DSH_PWA__.askPush(true)
+  const card = body.children.find((c) => c.id === 'dsh-pwa-notif-hint')
+  assert.ok(card, 'opening notification status while missing shows a card')
+  assert.match(card.innerHTML, /推送联系人/)
+  assert.match(card.innerHTML, /Zen Remote/)
+  assert.match(card.innerHTML, /mailto:you@example\.com/)
+  assert.match(card.innerHTML, /当前已自动回退使用内置默认联系人/)
+  assert.match(card.innerHTML, /mailto:support@zen-remote\.com/)
+  assert.equal(card.innerHTML.includes('Apple'), false, 'the hint describes the fallback instead of claiming Apple rejects everything')
+
+  win.__DSH_PWA__.vapidSubjectStatus = 'configured'
+  win.Notification.permission = 'default'
+  win.__DSH_PWA__.askPush(true)
+  const consent = body.children.find((c) => c.id === 'dsh-pwa-notif-hint')
+  assert.ok(consent, 'normal notification opt-in card renders')
+  assert.match(consent.innerHTML, /任务完成提醒/)
+  assert.equal(consent.innerHTML.includes('🔔'), false, 'card title dropped the bell emoji in favor of SVG')
+  assert.match(consent.innerHTML, /class="dsh-pwa-notif-badge"/)
+  assert.match(consent.innerHTML, /<svg[^>]*viewBox="0 0 24 24"/)
+  assert.match(consent.innerHTML, /dsh-pwa-notif-primary/)
+  assert.match(consent.innerHTML, /dsh-pwa-notif-secondary/)
+  assert.ok(head.children.some((c) => c.id === 'dsh-pwa-notif-style'), 'adaptive style element injected')
+})
+
+test('KMN-25: /lan-gate/vapid-subject enforces the shared strict VAPID subject contract vectors', async () => {
+  const target = await startMockTarget(0)
+  const gw = startGateway(0, target.address().port, {})
+  const port = await gw.ready
+  try {
+    const statusOf = async () => JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+    const rejects = [
+      '',
+      '   ',
+      'mailto:',
+      'mailto:admin@localhost',
+      'mailto:service.example',
+      'mailto:j.doe@intranet',
+      'mailto:user@example.local',
+      'mailto:user@host.invalid',
+      'mailto:user@host.example',
+      'mailto:a@b',
+      'mailto:a@@b.com',
+      'mailto:.a@b.com',
+      'mailto:a..b@c.com',
+      'mailto:user@example.com ',
+      'mailto:user@example.com\n',
+      'https://test.invalid:badport',
+      'https://127.0.0.1',
+      'https://[::1]',
+      'https://localhost',
+      'https://foo.local',
+      'https://user:pass@example.com',
+      'http://example.com',
+    ]
+    for (const subject of rejects) {
+      const res = await request(port, {
+        method: 'POST',
+        path: '/lan-gate/vapid-subject',
+        body: { vapidSubject: subject, source: 'oauth-auto' },
+      })
+      assert.equal(res.status, 200, `reject status for ${JSON.stringify(subject)}`)
+      assert.equal(JSON.parse(res.body).changed, false, `reject vector ${JSON.stringify(subject)}`)
+    }
+    assert.equal((await statusOf()).vapidSubjectStatus, 'configured')
+
+    const accepts = [
+      'mailto:localhost-alert@example.com',
+      'mailto:user@example.com',
+      'mailto:a@b.c',
+      'mailto:foo@bar.baz',
+      'mailto:admin@example.net',
+      'mailto:support@zen-remote.com',
+      'https://example.com/push',
+      'https://example.test',
+      'https://example.com',
+    ]
+    for (const subject of accepts) {
+      const res = await request(port, {
+        method: 'POST',
+        path: '/lan-gate/vapid-subject',
+        body: { vapidSubject: subject, source: 'oauth-auto' },
+      })
+      assert.equal(res.status, 200, `accept status for ${subject}`)
+      assert.equal(JSON.parse(res.body).changed, true, `accept vector ${subject}`)
+      const status = await statusOf()
+      assert.equal(status.vapidSubjectStatus, 'oauth-auto')
+      assert.equal(status.vapidSubject, subject)
+    }
+  } finally {
+    await stopAll(target, gw.child)
+  }
+})
+
+test('KMN-25: setVapidDetails failure keeps the previous VAPID slots and status atomically', async () => {
+  const preloadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-vapid-preload-'))
+  const preloadPath = path.join(preloadDir, 'preload.cjs')
+  fs.writeFileSync(preloadPath, [
+    "const Module = require('node:module')",
+    'const origLoad = Module._load',
+    'let placeholderCalls = 0',
+    'Module._load = function (request, parent, isMain) {',
+    '  const mod = origLoad.apply(this, arguments)',
+    "  if (request === 'web-push' && mod && typeof mod.setVapidDetails === 'function' && !mod.__zrWrapped) {",
+    '    const origSet = mod.setVapidDetails.bind(mod)',
+    '    mod.setVapidDetails = function (subject, pub, priv) {',
+    "      if (typeof subject === 'string' && subject.includes('boom-')) throw new Error('forced boom failure')",
+    "      if (subject === 'mailto:support@zen-remote.com') {",
+    '        placeholderCalls += 1',
+    "        if (placeholderCalls > 1) throw new Error('forced placeholder failure')",
+    '      }',
+    '      return origSet(subject, pub, priv)',
+    '    }',
+    '    mod.__zrWrapped = true',
+    '  }',
+    '  return mod',
+    '}',
+  ].join('\n'))
+  const target = await startMockTarget(0)
+  const gw = startGateway(0, target.address().port, { NODE_OPTIONS: `--require ${preloadPath}` })
+  const port = await gw.ready
+  try {
+    const statusOf = async () => JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+    assert.equal((await statusOf()).vapidSubjectStatus, 'configured')
+    const ok = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:ok@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(ok.status, 200)
+    assert.equal((await statusOf()).vapidSubject, 'mailto:ok@example.test')
+
+    const boom = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:boom-user@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(boom.status, 500)
+    assert.equal(JSON.parse(boom.body).ok, false)
+    let status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'oauth-auto')
+    assert.equal(status.vapidSubject, 'mailto:ok@example.test', 'failed apply keeps the previous subject')
+
+    const clearFail = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { clearOAuth: true },
+    })
+    assert.equal(clearFail.status, 500)
+    status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'oauth-auto')
+    assert.equal(status.vapidSubject, 'mailto:ok@example.test', 'failed clear keeps the previous subject')
+
+    const recovered = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:recovered@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(recovered.status, 200)
+    assert.equal((await statusOf()).vapidSubject, 'mailto:recovered@example.test')
+  } finally {
+    await stopAll(target, gw.child)
+    fs.rmSync(preloadDir, { recursive: true, force: true })
+  }
+})
+
+test('KMN-23: /lan-gate/vapid-subject validates X-Lan-Gate-Relay-Secret when RELAY_SECRET is set', async () => {
+  const target = await startMockTarget(0)
+  const secret = 's'.repeat(64)
+  const gw = startGateway(0, target.address().port, { LAN_GATE_RELAY_SECRET: secret })
+  const port = await gw.ready
+  try {
+    const payload = { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' }
+    const missing = await request(port, { method: 'POST', path: '/lan-gate/vapid-subject', body: payload })
+    assert.equal(missing.status, 403)
+    const wrong = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      headers: { 'x-lan-gate-relay-secret': 'x'.repeat(64) },
+      body: payload,
+    })
+    assert.equal(wrong.status, 403)
+    const short = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      headers: { 'x-lan-gate-relay-secret': 'short' },
+      body: payload,
+    })
+    assert.equal(short.status, 403)
+    const ok = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      headers: { 'x-lan-gate-relay-secret': secret },
+      body: payload,
+    })
+    assert.equal(ok.status, 200)
+    assert.equal(JSON.parse(ok.body).vapidSubjectStatus, 'oauth-auto')
+  } finally {
+    await stopAll(target, gw.child)
+  }
+})
+
+test('KMN-26: reload-cert clears stale hosted VAPID fallback on missing subject, route change, and clear', async () => {
+  const target = await startMockTarget(0)
+  const gw = startGateway(0, target.address().port, {})
+  const port = await gw.ready
+  try {
+    const statusOf = async () => JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+    const reload = (body) => request(port, { method: 'POST', path: '/lan-gate/hosted/reload-cert', body })
+    assert.equal((await statusOf()).vapidSubjectStatus, 'configured')
+
+    await reload({ mode: 'gateway-tls', routeId: 'r1', fqdn: 'a.example.test', vapidSubject: 'mailto:hosted-one@example.test' })
+    let status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'hosted-fallback')
+    assert.equal(status.vapidSubject, 'mailto:hosted-one@example.test')
+
+    await reload({ mode: 'gateway-tls', routeId: 'r1', fqdn: 'a.example.test' })
+    status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'configured')
+    assert.equal(status.vapidSubject, 'mailto:support@zen-remote.com')
+
+    await reload({ mode: 'gateway-tls', routeId: 'r1', fqdn: 'a.example.test', vapidSubject: 'mailto:hosted-two@example.test' })
+    assert.equal((await statusOf()).vapidSubjectStatus, 'hosted-fallback')
+    await reload({ mode: 'gateway-tls', routeId: 'r1', fqdn: 'a.example.test', vapidSubject: '' })
+    assert.equal((await statusOf()).vapidSubjectStatus, 'configured')
+
+    await reload({ mode: 'gateway-tls', routeId: 'r1', fqdn: 'a.example.test', vapidSubject: 'mailto:hosted-three@example.test' })
+    assert.equal((await statusOf()).vapidSubjectStatus, 'hosted-fallback')
+    await reload({ mode: 'gateway-tls', routeId: 'r2', fqdn: 'b.example.test' })
+    assert.equal((await statusOf()).vapidSubjectStatus, 'configured')
+
+    await reload({ mode: 'gateway-tls', routeId: 'r2', fqdn: 'b.example.test', vapidSubject: 'mailto:hosted-four@example.test' })
+    assert.equal((await statusOf()).vapidSubjectStatus, 'hosted-fallback')
+    await reload({ clear: true })
+    status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'configured')
+    assert.equal(status.vapidSubject, 'mailto:support@zen-remote.com')
+
+    const oauth = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { vapidSubject: 'mailto:oauth@example.test', source: 'oauth-auto' },
+    })
+    assert.equal(oauth.status, 200)
+    await reload({ mode: 'gateway-tls', routeId: 'r3', fqdn: 'c.example.test', vapidSubject: 'mailto:hosted-five@example.test' })
+    assert.equal((await statusOf()).vapidSubjectStatus, 'oauth-auto')
+    await reload({ mode: 'gateway-tls', routeId: 'r3', fqdn: 'c.example.test' })
+    assert.equal((await statusOf()).vapidSubjectStatus, 'oauth-auto')
+    const cleared = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/vapid-subject',
+      body: { clearOAuth: true },
+    })
+    assert.equal(cleared.status, 200)
+    status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'configured', 'clearing OAuth must not resurrect a cleared hosted fallback')
+    assert.equal(status.vapidSubject, 'mailto:support@zen-remote.com')
+  } finally {
+    await stopAll(target, gw.child)
+  }
+})
+
+test('KMN-25: invalid configured LAN_GATE_VAPID_SUBJECT does not crash gateway startup', async () => {
+  const target = await startMockTarget(0)
+  const gw = startGateway(0, target.address().port, { LAN_GATE_VAPID_SUBJECT: 'https://test.invalid:badport' })
+  const port = await gw.ready
+  try {
+    const status = JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+    assert.equal(status.vapidSubjectStatus, 'missing')
+    assert.equal(status.vapidSubject, 'mailto:support@zen-remote.com', 'missing status uses the safe default for web-push')
+    assert.match(
+      gw.logs(),
+      /using the built-in default "mailto:support@zen-remote\.com" so iOS push keeps working/,
+      'the startup warning describes the automatic fallback',
+    )
+    assert.equal(gw.logs().includes('Apple will reject'), false, 'the warning must not claim iOS push is broken while the fallback is active')
+  } finally {
+    await stopAll(target, gw.child)
+  }
+})
+
+test('gateway: ETag covers unquoted attributes and preloads; unknown shells drop upstream validators', async () => {
+  const graph = {
+    rev: 'm01-unquoted',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let preload = '/assets/lazy-Abc12345.js'
+  let mode = 'valid'
+  sharedHandler = (_req, res) => {
+    if (mode === 'unknown') {
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        etag: 'W/"upstream-fake"',
+        'last-modified': 'Wed, 01 Jan 2025 00:00:00 GMT'
+      })
+      res.end('<!doctype html><html><head><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script></head><body><div id="root"></div></body></html>')
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<link rel=preload as=script href=' + preload + '>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-unquoted-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const first = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(first.status, 200)
+  assert.match(first.headers.etag, /^W\/"/, 'unquoted entry/preload shell gets a launch ETag')
+  preload = '/assets/lazy-Xyz98765.js'
+  const second = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(second.status, 200, 'a changed unquoted preload invalidates the ETag')
+  assert.notStrictEqual(second.headers.etag, first.headers.etag)
+  mode = 'unknown'
+  const unknown = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': second.headers.etag } })
+  assert.strictEqual(unknown.status, 200)
+  assert.strictEqual(unknown.headers.etag, undefined, 'unknown shell never forwards upstream ETag')
+  assert.strictEqual(unknown.headers['last-modified'], undefined, 'unknown shell never forwards upstream Last-Modified')
+})
+
+test('gateway: unquoted preload rev invalidates ETag and strict body suffix rejects > attribute bypass', async () => {
+  const graph = {
+    rev: 'm01-rev',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let rev = '11112222'
+  let tail = '</body></html>'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<link rel=preload as=script href=/plugins/??pkg-a/client.js&rev=' + rev + '>' +
+      '<link rel=stylesheet href=/assets/style-Abc12345.css?rev=' + rev + '>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div>' + tail)
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-rev-suffix-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const first = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(first.status, 200)
+  assert.match(first.headers.etag, /^W\/"/, 'unquoted preload rev shell gets a launch ETag')
+  rev = '33334444'
+  const second = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(second.status, 200, 'changing only an unquoted preload rev invalidates the ETag')
+  assert.notStrictEqual(second.headers.etag, first.headers.etag)
+
+  tail = '</body><img alt="A > B" onerror="x"></html>'
+  const evil = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': second.headers.etag } })
+  assert.strictEqual(evil.status, 200, 'malformed suffix is never eligible for 304')
+  assert.strictEqual(evil.headers.etag, undefined, 'malformed suffix never carries an ETag')
+
+  tail = '</body>  \n</html>'
+  const safe = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(safe.status, 200)
+  assert.match(safe.headers.etag, /^W\/"/, 'whitespace and </html> after </body> stay eligible')
+})
+
+test('gateway: ETag tracks quoted > in media attributes before unquoted stylesheet and preload hrefs', async () => {
+  const graph = {
+    rev: 'm01-media-etag',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let css = '/assets/app-1234abcd.css'
+  let preload = '/assets/lazy-Abc12345.js'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<link rel=stylesheet media="(width > 600px)" href=' + css + '>' +
+      '<link rel=preload as=script media=\'(width > 600px)\' href=' + preload + '>' +
+      '<script type=module data-note="a > b" src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-media-etag-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const first = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(first.status, 200)
+  assert.match(first.headers.etag, /^W\/"/, 'quoted > media shell gets a launch ETag')
+  css = '/assets/app-9876abcd.css'
+  const second = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(second.status, 200, 'changing CSS rev after a quoted > media attr invalidates the ETag')
+  assert.notStrictEqual(second.headers.etag, first.headers.etag)
+  preload = '/assets/lazy-Zyx98765.js'
+  const third = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': second.headers.etag } })
+  assert.strictEqual(third.status, 200, 'changing preload URL after a single-quoted > media attr invalidates the ETag')
+  assert.notStrictEqual(third.headers.etag, second.headers.etag)
+  const unchanged = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': third.headers.etag } })
+  assert.strictEqual(unchanged.status, 304, 'unchanged quoted > media shell still answers 304')
+})
+
+test('gateway: a commented-out first preload never becomes the pwaBoot injection point', async () => {
+  const graph = {
+    rev: 'm01-comment-preload',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<!-- <link rel=preload as=script href=/assets/lazy-Abc12345.js> -->' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-comment-preload-phone')
+  const page = await request(SHARED_PORT, {
+    path: '/',
+    headers: { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'accept-language': 'zh-CN' }
+  })
+  assert.strictEqual(page.status, 200)
+  const comment = '<!-- <link rel=preload as=script href=/assets/lazy-Abc12345.js> -->'
+  const commentStart = page.body.indexOf(comment)
+  assert.ok(commentStart >= 0, 'commented-out preload stays in the document')
+  const commentEnd = commentStart + comment.length
+  const bootAt = page.body.indexOf('window.__DSH_PWA__')
+  assert.ok(bootAt > commentEnd, 'pwaBoot is injected after the comment, never inside it')
+  const scriptMatch = page.body.match(/<script>(window\.__DSH_PWA__=[\s\S]*?)<\/script>/)
+  assert.ok(scriptMatch, 'pwaBoot script tag is intact outside the comment')
+  const doc = {
+    readyState: 'loading',
+    documentElement: { getAttribute: () => null },
+    head: { appendChild() {} },
+    body: {},
+    createElement: () => ({}),
+    addEventListener() {}
+  }
+  const win = {
+    location: { origin: 'https://d.example', pathname: '/', search: '', reload() {}, replace() {} },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {} },
+    Notification: { permission: 'default' },
+    navigator: { language: 'zh-CN', userAgent: '' },
+    addEventListener() {},
+    dispatchEvent: () => true
+  }
+  const sandbox = {
+    window: win,
+    document: doc,
+    navigator: win.navigator,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+    CustomEvent: globalThis.CustomEvent,
+    Date,
+    Math,
+    Object,
+    JSON,
+    Promise,
+    URL,
+    Response,
+    console
+  }
+  vm.runInNewContext(scriptMatch[1], sandbox, { filename: 'pwa-boot.js' })
+  assert.strictEqual(win.__DSH_PWA__.lang, 'zh')
+  assert.strictEqual(typeof win.__DSH_PWA__.vapidSubjectStatus, 'string')
+})
+
+test('gateway: a commented-out </head> never captures pwaBoot or hides the real head close', async () => {
+  const graph = {
+    rev: 'm01-comment-head',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<!-- </head> -->' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<link rel=preload as=script href=/assets/lazy-Abc12345.js>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-comment-head-phone')
+  const page = await request(SHARED_PORT, {
+    path: '/',
+    headers: { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'accept-language': 'zh-CN' }
+  })
+  assert.strictEqual(page.status, 200)
+  assert.ok(page.body.includes('<!-- </head> -->'), 'the commented closing head tag stays intact')
+  const commentEnd = page.body.indexOf('<!-- </head> -->') + '<!-- </head> -->'.length
+  const bootAt = page.body.indexOf('window.__DSH_PWA__')
+  assert.ok(bootAt > commentEnd, 'pwaBoot is injected after the commented closing head tag')
+  assert.ok(bootAt < page.body.lastIndexOf('</head>'), 'pwaBoot sits inside the real <head>')
+  const active = page.body.replace(/<!--[\s\S]*?-->/g, '')
+  const scriptMatch = active.match(/<script>(window\.__DSH_PWA__=[\s\S]*?)<\/script>/)
+  assert.ok(scriptMatch, 'pwaBoot script tag is active markup outside HTML comments')
+  assert.ok(active.indexOf('window.__DSH_PWA__') < active.indexOf('lazy-Abc12345'), 'active pwaBoot precedes the first real preload')
+  const doc = {
+    readyState: 'loading',
+    documentElement: { getAttribute: () => null },
+    head: { appendChild() {} },
+    body: {},
+    createElement: () => ({}),
+    addEventListener() {}
+  }
+  const win = {
+    location: { origin: 'https://d.example', pathname: '/', search: '', reload() {}, replace() {} },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {} },
+    Notification: { permission: 'default' },
+    navigator: { language: 'zh-CN', userAgent: '' },
+    addEventListener() {},
+    dispatchEvent: () => true
+  }
+  const sandbox = {
+    window: win,
+    document: doc,
+    navigator: win.navigator,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+    CustomEvent: globalThis.CustomEvent,
+    Date,
+    Math,
+    Object,
+    JSON,
+    Promise,
+    URL,
+    Response,
+    console
+  }
+  vm.runInNewContext(scriptMatch[1], sandbox, { filename: 'pwa-boot.js' })
+  assert.strictEqual(win.__DSH_PWA__.lang, 'zh')
+  assert.strictEqual(typeof win.__DSH_PWA__.vapidSubjectStatus, 'string')
+})
+
+test('gateway: SVG title markup never hides a following preload from the launch ETag', async () => {
+  const graph = {
+    rev: 'm01-svg-title',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let preload = '/assets/lazy-Abc12345.js'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '<svg xmlns="http://www.w3.org/2000/svg"><title/></svg>' +
+      '<svg xmlns="http://www.w3.org/2000/svg"><title>Icon</svg>' +
+      '<link rel=preload as=script href=' + preload + '>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-svg-title-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const first = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(first.status, 200)
+  assert.match(first.headers.etag, /^W\/"/, 'SVG title shell keeps its launch ETag')
+  preload = '/assets/lazy-Zyx98765.js'
+  const second = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(second.status, 200, 'changing the preload after SVG title markup invalidates the ETag')
+  assert.notStrictEqual(second.headers.etag, first.headers.etag)
+  const unchanged = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': second.headers.etag } })
+  assert.strictEqual(unchanged.status, 304, 'unchanged SVG title shell still answers 304')
+})
+
+test('gateway: style text containing < does not hide a following preload from ETag', async () => {
+  const graph = {
+    rev: 'm01-style-preload',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let preload = '/assets/lazy-1234abcd.js'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<style>.a::before{content:"<Go back"}</style>' +
+      '<link rel=preload as=script media="(width > 600px)" href=' + preload + '>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-style-preload-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const first = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(first.status, 200)
+  assert.match(first.headers.etag, /^W\/"/, 'style+preload shell gets a launch ETag')
+  preload = '/assets/lazy-Zyx98765.js'
+  const second = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(second.status, 200, 'changing the preload href after style text invalidates the ETag')
+  assert.notStrictEqual(second.headers.etag, first.headers.etag)
+  const unchanged = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': second.headers.etag } })
+  assert.strictEqual(unchanged.status, 304, 'unchanged style+preload shell still answers 304')
+})
+
+test('gateway: unquoted attribute value ending in slash never turns <style> into a self-closing tag', async () => {
+  const graph = {
+    rev: 'm01-style-data-base',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let preload = '/assets/lazy-1234abcd.js'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<style data-base=/>.a::before{content:"<Go back"}</style>' +
+      '<link rel=preload as=script media="(width > 600px)" href=' + preload + '>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-style-data-base-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const first = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(first.status, 200)
+  assert.match(first.headers.etag, /^W\/"/, 'style with unquoted slash attribute keeps its launch ETag')
+  preload = '/assets/lazy-Zyx98765.js'
+  const second = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(second.status, 200, 'changing the preload after <style data-base=/> invalidates the ETag')
+  assert.notStrictEqual(second.headers.etag, first.headers.etag)
+  const unchanged = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': second.headers.etag } })
+  assert.strictEqual(unchanged.status, 304, 'unchanged <style data-base=/> shell still answers 304')
+})
+
+test('gateway: unquoted slash attribute keeps <svg data-x=/> open so <title> does not swallow the preload', async () => {
+  const graph = {
+    rev: 'm01-svg-data-x',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let preload = '/assets/lazy-Abc12345.js'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<svg data-x=/><title>Icon' +
+      '<link rel=preload as=script media="(width > 600px)" href=' + preload + '>' +
+      '</title></svg>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-svg-data-x-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const first = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(first.status, 200)
+  assert.match(first.headers.etag, /^W\/"/, 'svg with unquoted slash attribute keeps its launch ETag')
+  preload = '/assets/lazy-Zyx98765.js'
+  const second = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(second.status, 200, 'changing the preload inside SVG <title> invalidates the ETag')
+  assert.notStrictEqual(second.headers.etag, first.headers.etag)
+})
+
+test('gateway: <svg/> self-closes so a following HTML <title> stays raw text and ignores link text', async () => {
+  const graph = {
+    rev: 'm01-svg-self-close',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let titleLink = '/assets/title-Abc12345.js'
+  let preload = '/assets/lazy-1234abcd.js'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<svg/><title>Icon<link rel=preload as=script media="(width > 600px)" href=' + titleLink + '></title>' +
+      '<link rel=preload as=script media="(width > 600px)" href=' + preload + '>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-svg-self-close-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const first = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(first.status, 200)
+  assert.match(first.headers.etag, /^W\/"/, 'self-closing SVG shell keeps its launch ETag')
+  titleLink = '/assets/title-Zyx98765.js'
+  const titleChanged = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(titleChanged.status, 304, 'link text inside HTML <title> never enters the launch ETag')
+  preload = '/assets/lazy-Zyx98765.js'
+  const second = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(second.status, 200, 'changing the preload after HTML <title> invalidates the ETag')
+  assert.notStrictEqual(second.headers.etag, first.headers.etag)
+})
+
+test('gateway: empty unquoted attribute before a quoted > media link terminates and signs the preload', { timeout: 10000 }, async () => {
+  const graph = {
+    rev: 'm01-media-empty-value',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let preload = '/assets/lazy-Abc12345.js'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<link data-x= media="(width > 600px)">' +
+      '<link rel=preload as=script media="(width > 600px)" href=' + preload + '>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-media-empty-value-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const first = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(first.status, 200)
+  assert.ok(first.body.includes(preload), 'the preload after the empty attribute tag is preserved')
+  assert.match(first.headers.etag, /^W\/"/, 'empty attribute before quoted > media keeps a launch ETag')
+  preload = '/assets/lazy-Zyx98765.js'
+  const second = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(second.status, 200, 'changing the preload after <link data-x= media="..."> invalidates the ETag')
+  assert.notStrictEqual(second.headers.etag, first.headers.etag)
+  const unchanged = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': second.headers.etag } })
+  assert.strictEqual(unchanged.status, 304, 'unchanged shell answers 304 promptly')
+})
+
+test('gateway: NBSP in an unquoted SVG attribute keeps SVG <title> modulepreload in the launch ETag', async () => {
+  const graph = {
+    rev: 'm01-svg-nbsp',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let preload = '/assets/a.js'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<svg data-x=foo\u00a0/><title><link rel="modulepreload" href="' + preload + '"></title></svg>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm01-svg-nbsp-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const first = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(first.status, 200)
+  assert.ok(first.body.includes('href="' + preload + '"'), 'modulepreload inside SVG <title> stays in the response')
+  assert.match(first.headers.etag, /^W\/"/, 'NBSP SVG shell keeps a launch ETag')
+  preload = '/assets/b.js'
+  const second = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+  assert.strictEqual(second.status, 200, 'changing the SVG <title> modulepreload after a NBSP value invalidates the ETag')
+  assert.notStrictEqual(second.headers.etag, first.headers.etag)
+  const unchanged = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': second.headers.etag } })
+  assert.strictEqual(unchanged.status, 304, 'unchanged NBSP SVG shell answers 304')
+})
+
+test('gateway: HTML5 self-closing attribute boundaries decide whether an SVG <title> preload signs the launch ETag', async () => {
+  const cases = [
+    { name: '<svg / id="a"/>', tag: '<svg / id="a"/>', selfClosing: true },
+    { name: '<svg data-x="1" / >', tag: '<svg data-x="1" / >', selfClosing: false },
+    { name: '<svg data-x=foo/>', tag: '<svg data-x=foo/>', selfClosing: false },
+    { name: '<svg data-x=foo />', tag: '<svg data-x=foo />', selfClosing: true }
+  ]
+  const paired = await pairDevice(SHARED_PORT, 'm01-self-closing-boundaries-phone')
+  const baseHeaders = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  for (let idx = 0; idx < cases.length; idx++) {
+    const c = cases[idx]
+    const graph = {
+      rev: 'm01-selfclose-' + idx,
+      entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+      batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+    }
+    let inner = '/assets/inner-Abc12345.js'
+    let real = '/assets/lazy-1234abcd.js'
+    sharedHandler = (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      const title = '<title>Icon<link rel=preload as=script media="(width > 600px)" href=' + inner + '>' +
+        (c.selfClosing ? '</title>' : '</title></svg>')
+      res.end('<!doctype html><html><head><base href="/">' +
+        '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+        c.tag + title +
+        '<link rel=preload as=script media="(width > 600px)" href=' + real + '>' +
+        '<script type=module src=/assets/index-HashOne1.js></script>' +
+        '</head><body><div id="root"></div></body></html>')
+    }
+    const first = await request(SHARED_PORT, { path: '/', headers: baseHeaders })
+    assert.strictEqual(first.status, 200, c.name)
+    assert.match(first.headers.etag, /^W\//, c.name + ' gets a launch ETag')
+    inner = '/assets/inner-Zyx98765.js'
+    const changed = await request(SHARED_PORT, { path: '/', headers: { ...baseHeaders, 'if-none-match': first.headers.etag } })
+    if (c.selfClosing) {
+      assert.strictEqual(changed.status, 304, c.name + ' closes <svg> so link text inside HTML <title> never signs the ETag')
+    } else {
+      assert.strictEqual(changed.status, 200, c.name + ' keeps <svg> open so the SVG <title> preload signs the ETag')
+      assert.notStrictEqual(changed.headers.etag, first.headers.etag, c.name + ' changes the ETag when the SVG <title> preload changes')
+    }
+    real = '/assets/lazy-Zyx98765.js'
+    const realChanged = await request(SHARED_PORT, { path: '/', headers: { ...baseHeaders, 'if-none-match': changed.headers.etag } })
+    assert.strictEqual(realChanged.status, 200, c.name + ' still signs the following preload')
+    assert.notStrictEqual(realChanged.headers.etag, changed.headers.etag, c.name + ' changes the ETag when the following preload changes')
+  }
+})
+
+test('gateway: duplicate </body> smuggling an event handler is denied ETag and 304', async () => {
+  const graph = {
+    rev: 'm02-dup-body',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let tail = '</body></html>'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, {
+      'content-type': 'text/html; charset=utf-8',
+      etag: 'W/"upstream-dup"',
+      'last-modified': 'Wed, 01 Jan 2025 00:00:00 GMT'
+    })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="dsh-zen-boot"></div><div id="root"></div>' + tail)
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm02-dup-body-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const normal = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(normal.status, 200)
+  assert.match(normal.headers.etag, /^W\//, 'normal shell gets a launch ETag')
+  tail = '</body><img src=x onerror="EVIL_BODY_HANDLER()"></body></html>'
+  const evil = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': normal.headers.etag } })
+  assert.strictEqual(evil.status, 200, 'duplicate </body> shell is never answered 304')
+  assert.strictEqual(evil.headers.etag, undefined, 'duplicate </body> shell carries no ETag')
+  assert.strictEqual(evil.headers['last-modified'], undefined, 'duplicate </body> shell drops upstream Last-Modified')
+})
+
+test('gateway: HTML5 abruptly closed comment after </body> is denied ETag', async () => {
+  const graph = {
+    rev: 'm02-abrupt-comment',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let tail = '</body></html>'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, {
+      'content-type': 'text/html; charset=utf-8',
+      etag: 'W/"upstream-abrupt-comment"',
+      'last-modified': 'Wed, 01 Jan 2025 00:00:00 GMT'
+    })
+    res.end('<!doctype html><html><head><base href="/">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<script type=module src=/assets/index-HashOne1.js></script>' +
+      '</head><body><div id="root"></div>' + tail)
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm02-abrupt-comment-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+  const normal = await request(SHARED_PORT, { path: '/', headers })
+  assert.strictEqual(normal.status, 200)
+  assert.match(normal.headers.etag, /^W\//, 'normal shell gets a launch ETag')
+  tail = '</body><!--><span>tail text</span><!-- --></html>'
+  const evil = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': normal.headers.etag } })
+  assert.strictEqual(evil.status, 200, 'abruptly closed comment tail is never answered 304')
+  assert.strictEqual(evil.headers.etag, undefined, 'abruptly closed comment tail carries no ETag')
+  assert.strictEqual(evil.headers['last-modified'], undefined, 'abruptly closed comment tail drops upstream Last-Modified')
+})
+
+test('gateway: malformed SPA boot graph clears the manifest and want-parts never falls back to the proxy', async () => {
+  const graph = {
+    rev: 'm06-clear',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let page = '<!doctype html><html><head><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script></head><body><div id="root"></div></body></html>'
+  let comboProxyCalls = 0
+  sharedHandler = (req, res) => {
+    if (req.url === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(page)
+      return
+    }
+    comboProxyCalls += 1
+    res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+    res.end('/*proxy*/')
+  }
+  const paired = await pairDevice(SHARED_PORT, 'm06-clear-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie }
+  await request(SHARED_PORT, { path: '/', headers: { ...headers, accept: 'text/html' } })
+  page = '<!doctype html><html><head></head><body><div id="root"></div></body></html>'
+  await request(SHARED_PORT, { path: '/', headers: { ...headers, accept: 'text/html' } })
+  const delta = await request(SHARED_PORT, {
+    method: 'POST', path: '/lan-gate/plugin-delta', headers,
+    body: [{ id: 'pkg-a', rev: 'aaaa1111' }]
+  })
+  assert.strictEqual(delta.status, 409, 'missing new boot manifest must not keep the old allowlist')
+  assert.match(delta.body, /manifest-unavailable/)
+  const combo = await request(SHARED_PORT, {
+    path: '/plugins/??pkg-a/client.js&rev=aaaa1111',
+    headers: { ...headers, 'x-dsh-want-parts': '1' }
+  })
+  assert.strictEqual(combo.status, 409, 'want-parts with no authoritative manifest is rejected')
+  assert.match(combo.body, /manifest-mismatch/)
+  assert.strictEqual(comboProxyCalls, 0, 'want-parts mismatch never falls back to the standard proxy')
+})
+
+test('gateway: keep-alive device requests do not leak socket close listeners', async () => {
+  const target = await startMockTarget(0)
+  const gw = startGateway(0, target.address().port)
+  const port = await gw.ready
+  try {
+    const paired = await pairDevice(port, 'm04-keepalive-phone')
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 })
+    const once = () => new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1', port, path: '/', method: 'GET', agent,
+        headers: { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html' }
+      }, (res) => {
+        res.resume()
+        res.on('end', () => resolve(res.statusCode))
+      })
+      req.on('error', reject)
+      req.end()
+    })
+    for (let i = 0; i < 25; i += 1) {
+      assert.strictEqual(await once(), 200)
+    }
+    agent.destroy()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.doesNotMatch(gw.logs(), /MaxListenersExceededWarning|possible EventEmitter memory leak/i, 'socket close listener must be removed on unregister')
+  } finally {
+    await stopAll(target, gw.child)
+  }
+})
+
+test('KMN-26: reload-cert VAPID clear/update failure returns 500 and rolls back hosted state', async () => {
+  const preloadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-vapid-reload-preload-'))
+  const preloadPath = path.join(preloadDir, 'preload.cjs')
+  fs.writeFileSync(preloadPath, [
+    "const Module = require('node:module')",
+    'const origLoad = Module._load',
+    'let placeholderCalls = 0',
+    'Module._load = function (request, parent, isMain) {',
+    '  const mod = origLoad.apply(this, arguments)',
+    "  if (request === 'web-push' && mod && typeof mod.setVapidDetails === 'function' && !mod.__zrWrapped) {",
+    '    const origSet = mod.setVapidDetails.bind(mod)',
+    '    mod.setVapidDetails = function (subject, pub, priv) {',
+    "      if (typeof subject === 'string' && subject.includes('boom-')) throw new Error('forced boom failure')",
+    "      if (subject === 'mailto:support@zen-remote.com') {",
+    '        placeholderCalls += 1',
+    "        if (placeholderCalls > 1) throw new Error('forced placeholder failure')",
+    '      }',
+    '      return origSet(subject, pub, priv)',
+    '    }',
+    '    mod.__zrWrapped = true',
+    '  }',
+    '  return mod',
+    '}',
+  ].join('\n'))
+  const target = await startMockTarget(0)
+  const gw = startGateway(0, target.address().port, { NODE_OPTIONS: `--require ${preloadPath}` })
+  const port = await gw.ready
+  try {
+    const statusOf = async () => JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+    const reload = (body) => request(port, { method: 'POST', path: '/lan-gate/hosted/reload-cert', body })
+    const applied = await reload({ mode: 'gateway-tls', routeId: 'r1', fqdn: 'a.example.test', vapidSubject: 'mailto:ok-hosted@example.test' })
+    assert.equal(applied.status, 200)
+    let status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'hosted-fallback')
+    assert.equal(status.vapidSubject, 'mailto:ok-hosted@example.test')
+
+    const boom = await reload({ mode: 'gateway-tls', routeId: 'r1', fqdn: 'a.example.test', vapidSubject: 'mailto:boom-hosted@example.test' })
+    assert.equal(boom.status, 500)
+    assert.equal(JSON.parse(boom.body).ok, false)
+    status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'hosted-fallback')
+    assert.equal(status.vapidSubject, 'mailto:ok-hosted@example.test', 'failed hosted update keeps the previous subject')
+
+    const clearFail = await reload({ clear: true })
+    assert.equal(clearFail.status, 500)
+    assert.equal(JSON.parse(clearFail.body).ok, false)
+    status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'hosted-fallback', 'failed clear keeps the hosted fallback')
+    assert.equal(status.vapidSubject, 'mailto:ok-hosted@example.test')
+    assert.equal(status.hosted.routeId, 'r1', 'failed clear must not mutate hosted route state')
+    assert.equal(status.hosted.fqdn, 'a.example.test')
+
+    const emptyFail = await reload({ mode: 'gateway-tls', routeId: 'r1', fqdn: 'a.example.test' })
+    assert.equal(emptyFail.status, 500)
+    status = await statusOf()
+    assert.equal(status.vapidSubjectStatus, 'hosted-fallback')
+    assert.equal(status.vapidSubject, 'mailto:ok-hosted@example.test')
+  } finally {
+    await stopAll(target, gw.child)
+    fs.rmSync(preloadDir, { recursive: true, force: true })
+  }
+})
+
+test('gateway: streaming plugin budget aborts early and oversized parts answer 413 for GET and POST', async () => {
+  const entries = Array.from({ length: 8 }, (_, i) => ({
+    id: 'stream-' + i,
+    rev: String(i + 1).repeat(8),
+    url: 'plugins/??stream-' + i + '/client.js&rev=' + String(i + 1).repeat(8)
+  }))
+  const manifest = {
+    rev: 'm05-stream',
+    entries,
+    batches: [{
+      phase: 'application',
+      url: 'plugins/??' + entries.map((e) => e.id + '/client.js').join(',') + '&rev=c0c0d0d0',
+      rev: 'c0c0d0d0',
+      entries: entries.map((e) => e.id)
+    }]
+  }
+  const hugeManifest = {
+    rev: 'm05-huge',
+    entries: [{ id: 'huge-a', rev: 'deadbeef', url: 'plugins/??huge-a/client.js&rev=deadbeef' }],
+    batches: [{ phase: 'application', url: 'plugins/??huge-a/client.js&rev=deadbeef', rev: 'deadbeef', entries: ['huge-a'] }]
+  }
+  const pageFor = (graph) => '<!doctype html><html><head><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script></head><body><div id="root"></div></body></html>'
+  let currentPage = pageFor(manifest)
+  let bytesWritten = 0
+  let abortedStreams = 0
+  let hugeAbortedStreams = 0
+  let comboProxyCalls = 0
+  const upstream = http.createServer((req, res) => {
+    const u = String(req.url || '')
+    if (u === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(currentPage)
+      return
+    }
+    if (/^\/plugins\/\?\?stream-\d+\/client\.js&rev=[0-9]+$/.test(u)) {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      const total = 6 * 1024 * 1024
+      const chunk = Buffer.alloc(64 * 1024, 120)
+      let sent = 0
+      let closed = false
+      res.on('close', () => {
+        closed = true
+        if (!res.writableEnded) abortedStreams += 1
+      })
+      const pump = () => {
+        if (closed) return
+        if (sent >= total) { res.end(); return }
+        res.write(chunk)
+        sent += chunk.length
+        bytesWritten += chunk.length
+        setTimeout(pump, 8)
+      }
+      pump()
+      return
+    }
+    if (u === '/plugins/??huge-a/client.js&rev=deadbeef') {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      const total = 16 * 1024 * 1024
+      const chunk = Buffer.alloc(128 * 1024, 121)
+      let sent = 0
+      let closed = false
+      res.on('close', () => {
+        closed = true
+        if (!res.writableEnded) hugeAbortedStreams += 1
+      })
+      const pump = () => {
+        if (closed) return
+        if (sent >= total) { res.end(); return }
+        res.write(chunk)
+        sent += chunk.length
+        bytesWritten += chunk.length
+        setTimeout(pump, 8)
+      }
+      pump()
+      return
+    }
+    comboProxyCalls += 1
+    res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+    res.end('/*proxy*/')
+  })
+  await new Promise((resolve, reject) => {
+    upstream.on('error', reject)
+    upstream.listen(0, '127.0.0.1', resolve)
+  })
+  const gw = startGateway(0, upstream.address().port)
+  const port = await gw.ready
+  try {
+    const paired = await pairDevice(port, 'm05-stream-phone')
+    const headers = { ...REMOTE_HEADERS, cookie: paired.cookie }
+    await request(port, { path: '/', headers: { ...headers, accept: 'text/html' } })
+    const comboUrl = '/plugins/??' + entries.map((e) => e.id + '/client.js').join(',') + '&rev=c0c0d0d0'
+    const getRes = await request(port, { path: comboUrl, headers: { ...headers, 'x-dsh-want-parts': '1' } })
+    assert.strictEqual(getRes.status, 413, 'GET aggregate overflow answers 413 instead of falling back')
+    assert.strictEqual(comboProxyCalls, 0, 'GET overflow never falls back to a whole-batch proxy fetch')
+    assert.ok(abortedStreams > 0, 'streaming budget aborts at least one concurrent download early (wrote ' + bytesWritten + ' bytes)')
+    const postRes = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/plugin-delta',
+      headers,
+      body: entries.map((e) => ({ id: e.id, rev: e.rev }))
+    })
+    assert.strictEqual(postRes.status, 413, 'POST aggregate overflow answers 413 instead of 502')
+
+    currentPage = pageFor(hugeManifest)
+    await request(port, { path: '/', headers: { ...headers, accept: 'text/html' } })
+    const hugeUrl = '/plugins/??huge-a/client.js&rev=deadbeef'
+    const hugeGet = await request(port, { path: hugeUrl, headers: { ...headers, 'x-dsh-want-parts': '1' } })
+    assert.strictEqual(hugeGet.status, 413, 'single part over 8 MiB answers 413 on GET')
+    assert.strictEqual(comboProxyCalls, 0, 'single oversized part never falls back to a whole-batch proxy fetch')
+    assert.ok(hugeAbortedStreams > 0, 'single part over 8 MiB aborts the upstream stream early')
+    const hugePost = await request(port, {
+      method: 'POST',
+      path: '/lan-gate/plugin-delta',
+      headers,
+      body: [{ id: 'huge-a', rev: 'deadbeef' }]
+    })
+    assert.strictEqual(hugePost.status, 413, 'single part over 8 MiB answers 413 on POST')
+  } finally {
+    try { upstream.closeAllConnections?.() } catch (e) {}
+    await stopAll({ close: (cb) => upstream.close(cb) }, gw.child)
+  }
+})
+test('gateway: hashed JS/CSS requires strict MIME (parameter spoof rejected) before immutable caching', async () => {
+  const types = {
+    '/assets/index-ParamSp1.js': 'application/json; x=text/javascript',
+    '/assets/index-ParamSp2.css': 'text/plain; x=text/css',
+    '/assets/index-Good1234.js': 'text/javascript; charset=utf-8',
+    '/assets/index-Good5678.css': 'text/css; charset=utf-8'
+  }
+  sharedHandler = (req, res) => {
+    const u = String(req.url || '')
+    res.writeHead(200, { 'content-type': types[u] || 'text/html; charset=utf-8' })
+    res.end('console.log(1)')
+  }
+  for (const bad of ['/assets/index-ParamSp1.js', '/assets/index-ParamSp2.css']) {
+    const res = await request(SHARED_PORT, { path: bad })
+    assert.strictEqual(res.headers['cache-control'], undefined, bad + ' must not receive immutable caching')
+  }
+  for (const good of ['/assets/index-Good1234.js', '/assets/index-Good5678.css']) {
+    const res = await request(SHARED_PORT, { path: good })
+    assert.strictEqual(res.headers['cache-control'], 'public, max-age=31536000, immutable', good)
+  }
 })
