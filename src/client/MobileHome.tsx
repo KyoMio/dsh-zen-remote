@@ -11,6 +11,7 @@ import {
 import type { StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
 import { agentPresetOf, mainSessionIdOf } from './compat/types.ts'
 import type { ConnectionStateLike, MobileSessionRow, SessionId, UseConnectionState, UsePendingInteractions, WorkspaceId } from './compat/types.ts'
+import { SETTINGS_AREA_SELECTOR, reportContractDegraded } from './compat/host-contracts.ts'
 import { NS } from './locales.ts'
 import { GO_HOME_EVENT, readSavedWorkspaceTitle, writeSavedWorkspaceTitle } from './nav-store.ts'
 import { hasLayer, popLayer, pushLayer } from './history-nav.ts'
@@ -712,7 +713,7 @@ export function MobileHome({
   // menu fallback; both paths keep the label-free, structure-free
   // "dispatch a click on the official control" approach.
   const openSettings = (): void => {
-    const area = document.querySelector<HTMLElement>('[class$="_settingsArea"]')
+    const area = document.querySelector<HTMLElement>(SETTINGS_AREA_SELECTOR)
     const direct = area?.querySelector<HTMLButtonElement>('button[aria-haspopup="dialog"]')
     if (direct) {
       direct.click()
@@ -736,7 +737,10 @@ export function MobileHome({
     // so the first item is the locale-independent anchor, with the label as
     // a refinement if that order ever changes.
     const launcher = area?.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"], button')
-    if (!launcher) return
+    if (!launcher) {
+      reportContractDegraded('HOME-SETTINGS', 'missing-settings-launcher')
+      return
+    }
     const before = new Set<Element>(document.querySelectorAll('[role="menu"]'))
     launcher.click()
     const pick = (): boolean => {
@@ -752,11 +756,18 @@ export function MobileHome({
     // (a deferred sibling launcher cannot leave a stale poll behind) and give
     // up instead of leaking the observer if it never appears.
     if (pick()) return
+    let settled = false
+    const finish = (ok: boolean): void => {
+      if (settled) return
+      settled = true
+      observer.disconnect()
+      if (!ok) reportContractDegraded('HOME-SETTINGS', 'missing-settings-menu-item')
+    }
     const observer = new MutationObserver(() => {
-      if (pick()) observer.disconnect()
+      if (pick()) finish(true)
     })
     observer.observe(document.body, { childList: true, subtree: true })
-    setTimeout(() => observer.disconnect(), 1000)
+    setTimeout(() => finish(false), 1000)
   }
 
   const connectionBanner = resolveMobileConnectionBanner({

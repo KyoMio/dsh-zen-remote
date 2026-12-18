@@ -1,12 +1,14 @@
 import type { ClientContext } from '../compat/types.ts'
+import { WELCOME_NOTICE_LABELS } from '../compat/host-contracts.ts'
 
 /** Per-browser opt-out flag; localStorage because remote (non-loopback)
     connections never persist the acknowledgement host-side. */
 const OPTOUT_KEY = 'dsh-zen-remote:welcome-notice-optout'
 
 /** Localized aria-labels of the DSH first-run notice dialog
-    (@deepseek-ai/dsh-client-ui-settings-models WELCOME_NOTICE_COPY). */
-const NOTICE_LABELS = ['内测声明', 'Internal Testing Notice']
+    (@deepseek-ai/dsh-client-ui-settings-models WELCOME_NOTICE_COPY),
+    including both legacy and 0.3.0 copy. */
+const NOTICE_LABELS = WELCOME_NOTICE_LABELS
 
 /**
  * "内测声明" first-run notice, opt-out half (ALL widths — same user-directed
@@ -40,8 +42,9 @@ export function installWelcomeNoticeOptOut(ctx: ClientContext): void {
       const optOut = document.createElement('button')
       optOut.type = 'button'
       optOut.className = 'zen-welcome-optout'
-      optOut.textContent =
-        dialog.getAttribute('aria-label') === '内测声明' ? '不再弹出' : "Don't show again"
+      const label = dialog.getAttribute('aria-label') ?? ''
+      const chinese = label === '内测声明' || label === '预览版说明'
+      optOut.textContent = chinese ? '不再弹出' : "Don't show again"
       optOut.addEventListener('click', () => {
         localStorage.setItem(OPTOUT_KEY, '1')
         continueBtn.click()

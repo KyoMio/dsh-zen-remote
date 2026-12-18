@@ -1,5 +1,14 @@
-import { CONVERSATION_HEADER as HEADER } from './compat/conversation-header.ts'
-import { useEffect, useState } from 'react'
+import {
+  LEGACY_JOBS_TRIGGER,
+  LEGACY_SUBAGENT_TRIGGER,
+  SESSION_PANEL_TOGGLE,
+  VIEW_TABLIST_SELECTOR,
+  findLegacyTrigger,
+  reportContractDegraded,
+  type SessionPanelSectionId,
+} from './compat/host-contracts.ts'
+import { createSessionPanelBridge, type SessionPanelBridge } from './effects/session-panel-bridge.ts'
+import { useEffect, useRef, useState } from 'react'
 import type { ReactElement } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { IconChevronLeftOutlineRegular, IconInfoOutlineRegular, IconPanelLeftOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
@@ -46,44 +55,74 @@ function IconTaskGlyph({ size = 14 }: { size?: number }) {
 type ActivityState = 'running' | 'done' | 'warning'
 
 /**
- * The official triggers our pills stand in for. Both are hidden and parked as
- * invisible anchors at the right end of the view-switch band
- * (styles/header.css.ts) so their popovers still mount and position from
- * there; the pill is the visible control and forwards the tap.
+ * The official controls our pills stand in for.
  *
- * Told apart by `aria-haspopup`: the subagent entry declares `tree` (its menu
- * is a session tree), the jobs entry declares none.
+ * DSH 0.3.0-rc.3 ships the Session Panel: its header utilities toggle opens
+ * the official aside panel carrying the `subagents` and `background-jobs`
+ * sections, so a pill opens that panel and focusses its own section. On
+ * 0.2.x hosts (no `[data-session-panel-toggle]`) the legacy per-entry
+ * triggers stay invisible anchors overlaid by effects/native-trigger-overlay.ts.
  *
- * Scoped to the HEADER, not to a slot (2026-08-21). DSH 0.1.1 moved the
- * subagent entry out of `conversation.session.header.actions` into a new
- * `conversation.session.header.lineage` slot inside the breadcrumb; every
- * slot-scoped lookup here silently stopped matching and the pill fell back to
- * opening the info card. The header is the stable boundary — which slot
- * inside it owns the entry is the suite's business, and it has changed once.
- *
- * Also deliberately NOT keyed on the root's class. In 0.1.1 that attribute is
- * `"ZKlsPq_root "` — with a TRAILING SPACE — so `[class$="_root"]` does not
- * match it at all (`[class$=]` tests the whole attribute string). The
- * trigger's own class has no such tail, so anchor on the trigger and reach
- * the root through `:has()` instead of naming it.
+ * Legacy selectors are scoped to the HEADER and exclude the utilities slot,
+ * `[data-context-menu-trigger]`, and team actions so other `_trigger` buttons
+ * (liveshare etc.) can never be mistaken for the subagent/job controls.
  */
-/* UX-2 (2026-11-04): narrowed by the action-button class tail. The bare
-   `button[aria-haspopup="tree"]` matched the breadcrumb's parent-session
-   switcher first (`…_switcherTrigger` — also a tree popup), so both the
-   overlay and this fallback check resolved to the wrong button. The suffix
-   matcher is case-sensitive and `_switcherTrigger` does not end in
-   `_trigger`. Must stay in lockstep with effects/native-trigger-overlay.ts. */
-const SUBAGENT_TRIGGER = `${HEADER} button[class$="_trigger"][aria-haspopup="tree"], ${HEADER} button[class$="_trigger"][aria-haspopup="dialog"]`
-const JOBS_TRIGGER = `${HEADER} button[class$="_trigger"]:not([aria-haspopup]):not([data-session-panel-toggle]):not([data-schedule-reminder-entry])`
+const SECTION_OF_KIND: Readonly<Record<'subagent' | 'job', SessionPanelSectionId>> = {
+  subagent: 'subagents',
+  job: 'background-jobs',
+}
+
+function useSessionPanelExpanded(): boolean | null {
+  const [expanded, setExpanded] = useState<boolean | null>(() => {
+    if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return null
+    const toggle = document.querySelector(SESSION_PANEL_TOGGLE)
+    return toggle === null ? null : toggle.getAttribute('aria-expanded') === 'true'
+  })
+  useEffect(() => {
+    let toggle: Element | null = null
+    let attributeObserver: MutationObserver | null = null
+    const read = (): void => {
+      setExpanded(toggle === null ? null : toggle.getAttribute('aria-expanded') === 'true')
+    }
+    const bind = (): void => {
+      const next = document.querySelector(SESSION_PANEL_TOGGLE)
+      if (next === toggle) {
+        read()
+        return
+      }
+      attributeObserver?.disconnect()
+      attributeObserver = null
+      toggle = next
+      if (toggle !== null && typeof MutationObserver === 'function') {
+        attributeObserver = new MutationObserver(read)
+        attributeObserver.observe(toggle, { attributes: true, attributeFilter: ['aria-expanded'] })
+      }
+      read()
+    }
+    bind()
+    if (typeof MutationObserver !== 'function' || document.body === undefined || document.body === null) {
+      return () => {
+        attributeObserver?.disconnect()
+      }
+    }
+    const bodyObserver = new MutationObserver(bind)
+    bodyObserver.observe(document.body, { childList: true, subtree: true })
+    return () => {
+      bodyObserver.disconnect()
+      attributeObserver?.disconnect()
+    }
+  }, [])
+  return expanded
+}
 
 function ActivityPill(
-  { kind, count, state, label, trigger, onFallback, Icon }: {
+  { kind, count, state, label, expanded, onActivate, Icon }: {
     kind: string
     count: number
     state: ActivityState
     label: string
-    trigger: string
-    onFallback: () => void
+    expanded: boolean | null
+    onActivate: () => void
     Icon: (props: { size?: number }) => ReactElement
   },
 ) {
@@ -96,13 +135,8 @@ function ActivityPill(
       data-activity-state={state}
       aria-label={label}
       title={label}
-      /* Reached only when the official trigger is absent — when it exists,
-         effects/native-trigger-overlay.ts lays it transparently over this
-         pill and the tap never gets here. Scripting the official click is
-         not an option: 0.1.1 ignores synthetic events (see that file). */
-      onClick={() => {
-        if (document.querySelector(trigger) === null) onFallback()
-      }}
+      aria-expanded={expanded ?? undefined}
+      onClick={onActivate}
     >
       <Icon />
       <span data-mobile-nav="activity-count">{count}</span>
@@ -133,7 +167,7 @@ export interface ViewTabInfo {
 }
 
 export function readViewTabs(): ViewTabInfo[] {
-  const list = document.querySelector(`${HEADER} [role="tablist"]`)
+  const list = document.querySelector(VIEW_TABLIST_SELECTOR)
   if (list === null) return []
   return [...list.querySelectorAll<HTMLButtonElement>('[role="tab"]')].map((el) => ({
     label: el.textContent ?? '',
@@ -198,6 +232,28 @@ export function MobileHeaderActions({
   const jobState: ActivityState = jobRunning ? 'running' : jobBad ? 'warning' : 'done'
   const hasActivity = subagents.length > 0 || jobs.length > 0
   const openInfoCard = (): void => { window.dispatchEvent(new CustomEvent(SESSION_INFO_EVENT)) }
+  const panelExpanded = useSessionPanelExpanded()
+  const bridgeRef = useRef<SessionPanelBridge | null>(null)
+  const bridgeOf = (): SessionPanelBridge => {
+    if (bridgeRef.current === null) bridgeRef.current = createSessionPanelBridge()
+    return bridgeRef.current
+  }
+  useEffect(() => () => {
+    bridgeRef.current?.dispose()
+    bridgeRef.current = null
+  }, [])
+  const openSessionPanelSection = (sectionId: SessionPanelSectionId): boolean =>
+    bridgeOf().openSessionPanelSection(sectionId)
+  const activatePill = (kind: 'subagent' | 'job'): void => {
+    if (openSessionPanelSection(SECTION_OF_KIND[kind])) return
+    const legacy = kind === 'subagent' ? LEGACY_SUBAGENT_TRIGGER : LEGACY_JOBS_TRIGGER
+    if (findLegacyTrigger(legacy) !== null) return
+    reportContractDegraded(
+      kind === 'subagent' ? 'HDR-SUBAGENT-TRIGGER' : 'HDR-JOBS-TRIGGER',
+      'missing-host-trigger',
+    )
+    openInfoCard()
+  }
 
   return (
     <>
@@ -232,8 +288,8 @@ export function MobileHeaderActions({
             count={subagents.length}
             state={subagentState}
             label={t('infoSubagents', { count: subagents.length })}
-            trigger={SUBAGENT_TRIGGER}
-            onFallback={openInfoCard}
+            expanded={panelExpanded}
+            onActivate={() => activatePill('subagent')}
             Icon={IconSubagentGlyph}
           />
           <ActivityPill
@@ -241,8 +297,8 @@ export function MobileHeaderActions({
             count={jobs.length}
             state={jobState}
             label={t('infoJobs', { count: jobs.length })}
-            trigger={JOBS_TRIGGER}
-            onFallback={openInfoCard}
+            expanded={panelExpanded}
+            onActivate={() => activatePill('job')}
             Icon={IconTaskGlyph}
           />
         </div>

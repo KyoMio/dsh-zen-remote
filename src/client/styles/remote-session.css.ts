@@ -333,6 +333,14 @@ option[value^="zr~"] {
 html[data-zr-remote-session="1"] [data-slot="conversation.session.header.utilities"] [class$="_moreButton"] ~ [role="menu"] > [role="presentation"] > :first-child {
   display: none !important;
 }
+/* DSH 0.3.0-rc.3: the session header ⋯ is a context-menu trigger whose
+   portal renders the export actions as role=menuitem buttons. The observer in
+   effects/remote-session.ts marks only the export rows (never feedback, never
+   workspace or local-session menus), and this rule hides those rows while
+   the session is remote. */
+html[data-zr-remote-session="1"] [data-context-menu] button[role="menuitem"][data-zen-remote-export-item] {
+  display: none !important;
+}
 
 /* ---------- remote session: the "save to this machine" action (2.2.6) ----------
    One class, owned by this plugin (no host module class, no hash): the

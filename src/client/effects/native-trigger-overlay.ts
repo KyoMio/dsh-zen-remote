@@ -1,4 +1,10 @@
 import { CONVERSATION_HEADER as HEADER } from '../compat/conversation-header.ts'
+import {
+  LEGACY_JOBS_TRIGGER,
+  LEGACY_SUBAGENT_TRIGGER,
+  SESSION_PANEL_TOGGLE,
+  isLegacyTriggerExcluded,
+} from '../compat/host-contracts.ts'
 /**
  * Lay each official header trigger transparently over the activity pill that
  * stands in for it, so a real finger tap lands on the official element.
@@ -29,11 +35,11 @@ const PHONE = '(max-width: 767px)'
 const PAIRS: ReadonlyArray<{ pill: string, trigger: string }> = [
   {
     pill: '[data-activity-kind="subagent"]',
-    trigger: `${HEADER} button[class$="_trigger"][aria-haspopup="tree"], ${HEADER} button[class$="_trigger"][aria-haspopup="dialog"]`,
+    trigger: LEGACY_SUBAGENT_TRIGGER,
   },
   {
     pill: '[data-activity-kind="job"]',
-    trigger: `${HEADER} button[class$="_trigger"]:not([aria-haspopup]):not([data-session-panel-toggle]):not([data-schedule-reminder-entry])`,
+    trigger: LEGACY_JOBS_TRIGGER,
   },
 ]
 
@@ -47,8 +53,10 @@ const HEADER_PAIRS = PAIRS.map(({ pill, trigger }) => ({
 }))
 
 function isExcludedTrigger(el: HTMLElement): boolean {
-  return el.closest('[data-team-action]') !== null || el.closest('[data-slot="conversation.session.header.utilities"]') !== null
+  return isLegacyTriggerExcluded(el)
 }
+
+const SESSION_PANEL_TOGGLE_LOCAL = SESSION_PANEL_TOGGLE.slice(HEADER.length).trim()
 
 const TAKEN = 'data-zen-overlay'
 const OVERLAID = 'data-zen-overlaid'
@@ -112,6 +120,10 @@ export function installNativeTriggerOverlay(ctx: ClientContext): void {
       if (phone.matches) {
         const headers = document.querySelectorAll<HTMLElement>(HEADER)
         for (const header of headers) {
+          // 0.3.0+: the real Session Panel toggle owns the pill tap through
+          // MobileSessionHeader's onClick; legacy triggers must stand down and
+          // any previous overlay on them is released by the sweep below.
+          if (header.querySelector(SESSION_PANEL_TOGGLE_LOCAL) !== null) continue
           for (const { pill, triggerSel } of HEADER_PAIRS) {
             const p = header.querySelector<HTMLElement>(pill)
               ?? (headers.length === 1 ? document.querySelector<HTMLElement>(pill) : null)

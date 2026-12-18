@@ -126,6 +126,15 @@ test('synchronous MutationObserver markWholeRows, root ACTIVE_ATTR lifecycle, an
   assert.match(effectSrc, /for \(const item of document\.querySelectorAll\(`\[\$\{FOLD\}\], \[\$\{OPEN\}\]`\)\)/)
 })
 
+test('running detection covers legacy status, 0.3.0 data-chat-running, and nested role=status', async () => {
+  const { CHAT_RUNNING_SELECTOR } = await import('../src/client/compat/host-contracts.ts')
+  assert.ok(CHAT_RUNNING_SELECTOR.includes(':scope > [role="status"]'))
+  assert.ok(CHAT_RUNNING_SELECTOR.includes(':scope > [data-chat-running]'))
+  assert.ok(CHAT_RUNNING_SELECTOR.includes(':scope > * > [role="status"]'))
+  assert.match(effectSrc, /flow\.querySelector\(CHAT_RUNNING_SELECTOR\)/)
+  assert.doesNotMatch(effectSrc, /flow\.querySelector\(':scope > \[role="status"\]'\)/)
+})
+
 test('blank-step detection, foldsWholeRow, hasContentOutside, and foldSuppressionTransition', async () => {
   const text = (value) => ({ nodeType: 3, textContent: value, childNodes: [] })
   const el = (tagName, attrs, ...children) => ({

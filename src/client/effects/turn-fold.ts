@@ -1,4 +1,5 @@
 import type { ClientContext } from '../compat/types.ts'
+import { CHAT_RUNNING_SELECTOR } from '../compat/host-contracts.ts'
 import { clientConfig } from '../client-config.ts'
 import { NS } from '../locales.ts'
 
@@ -210,7 +211,7 @@ export function installTurnFold(ctx: ClientContext): void {
         suppressed = false
         document.documentElement.setAttribute(ACTIVE_ATTR, '')
       }
-      const running = flow.querySelector(':scope > [role="status"]') !== null
+      const running = flow.querySelector(CHAT_RUNNING_SELECTOR) !== null
       const groups = groupsOf(flow)
       const live = new Set<string>()
       const liveItems = new Set<Element>()

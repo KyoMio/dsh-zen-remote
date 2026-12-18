@@ -1,11 +1,12 @@
 import type { ClientContext } from '../compat/types.ts'
 import { findComposerField } from '../compat/composer-input.ts'
+import { MODEL_MENU_SELECTORS } from '../compat/host-contracts.ts'
 
 const PHONE_QUERY = '(max-width: 767px)'
 
 const COMPOSER = '[data-slot="conversation.composer.bar"]'
 
-const MODEL_MENU_ROOT = 'body > [id$="-menu"]'
+const MODEL_MENU_ROOT = `:is(${MODEL_MENU_SELECTORS.join(', ')})`
 const MODEL_SEARCH = `${MODEL_MENU_ROOT} [role="searchbox"]`
 const SELECTED_OPTION = '[role="menuitemradio"][aria-checked="true"]:not([disabled])'
 const ANY_OPTION = '[role="menuitemradio"]:not([disabled])'

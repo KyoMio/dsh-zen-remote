@@ -13,6 +13,11 @@ import { LAYOUT_CSS } from '../src/client/styles/layout.css.ts'
 import { MISC_CSS } from '../src/client/styles/misc.css.ts'
 import { MOBILE_CSS } from '../src/client/styles/index.ts'
 import { en, zh } from '../src/client/locales.ts'
+import {
+  AUTO_RESUME_CARD_SELECTOR,
+  AUTO_RESUME_LEGACY_SELECTOR,
+  AUTO_RESUME_PLUGIN_SELECTOR,
+} from '../src/client/compat/host-contracts.ts'
 
 const ruleBody = (css, selector, label) => {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -359,19 +364,40 @@ test('alpha.4 cleanup: dead textarea rules removed; RecoveryCard, SessionPanelTo
 
   const recoveryHide = ruleBody(
     mobile1023Prefix,
-    '[data-shell-overlay]:has([data-mobile-nav="home"]) [data-slot-item="session-auto-resume.card"]',
-    'MISC_CSS <=1023px RecoveryCard home hide',
+    `[data-shell-overlay]:has([data-mobile-nav="home"]) ${AUTO_RESUME_PLUGIN_SELECTOR}`,
+    'MISC_CSS <=1023px RecoveryCard home hide (0.3.0 plugin wrapper)',
   )
   assert.match(recoveryHide, /display:\s*none\s*!important;/)
+  const recoveryLegacyHide = ruleBody(
+    mobile1023Prefix,
+    `[data-shell-overlay]:has([data-mobile-nav="home"]) ${AUTO_RESUME_LEGACY_SELECTOR}`,
+    'MISC_CSS <=1023px RecoveryCard home hide (legacy slot-item)',
+  )
+  assert.match(recoveryLegacyHide, /display:\s*none\s*!important;/)
+  assert.ok(AUTO_RESUME_CARD_SELECTOR.includes('[data-plugin="@deepseek-ai/dsh-session-auto-resume"]'))
+  assert.ok(AUTO_RESUME_CARD_SELECTOR.includes('[data-slot-item="session-auto-resume.card"]'))
 
   const recoveryCard = ruleBody(
     mobile1023Prefix,
-    '[data-slot-item="session-auto-resume.card"] > section',
-    'MISC_CSS <=1023px RecoveryCard geometry',
+    `${AUTO_RESUME_PLUGIN_SELECTOR} > section`,
+    'MISC_CSS <=1023px RecoveryCard geometry (0.3.0 plugin wrapper)',
   )
   assert.match(recoveryCard, /z-index:\s*25\s*!important;/)
   assert.match(recoveryCard, /var\(--mnav-sat,\s*0px\)/)
   assert.match(recoveryCard, /var\(--mnav-sab,\s*0px\)/)
+  const recoveryLegacyCard = ruleBody(
+    mobile1023Prefix,
+    `${AUTO_RESUME_LEGACY_SELECTOR} > section`,
+    'MISC_CSS <=1023px RecoveryCard geometry (legacy slot-item)',
+  )
+  assert.match(recoveryLegacyCard, /z-index:\s*25\s*!important;/)
+  assert.match(CONTENT_CSS, /\[data-actions-reveal="hover"\] \[class\$="_timeEnd"\]/)
+  assert.match(CONTENT_CSS, /\[data-actions-reveal="hover"\] \[class\$="_timeStart"\]/)
+  assert.match(CONTENT_CSS, /\[data-actions-reveal="hover"\] \[class\$="_actions"\]/)
+  assert.match(
+    HEADER_CSS.slice(HEADER_CSS.indexOf('@media (max-width: 767px)')),
+    /\[data-session-panel\] \[data-session-panel-section\]\[data-zen-section-focus="1"\]/,
+  )
 
   // Phone hides SessionPanelToggle completely (right sidebar remains entry point).
   const headerPhoneStart = HEADER_CSS.indexOf('@media (max-width: 767px)')

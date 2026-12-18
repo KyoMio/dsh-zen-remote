@@ -102,6 +102,45 @@ test('T51: the export menu-item rule is gated on the session attribute and locke
     ),
     'every use of the utilities-slot anchor chain sits behind the session gate',
   )
+  assert.match(
+    sheet,
+    /html\[data-zr-remote-session="1"\] \[data-context-menu\] button\[role="menuitem"\]\[data-zen-remote-export-item\] \{\s*display: none !important;/,
+    'the 0.3.0 context-menu portal export rows are hidden behind the session gate',
+  )
+})
+
+test('0.3.0 export menu: the observer marks only export rows (copy/download), keeping feedback and other menus', async () => {
+  const { syncRemoteExportMenuItems, REMOTE_EXPORT_ITEM_ATTR, REMOTE_EXPORT_ICON_SELECTOR } =
+    await import('../src/client/effects/remote-session.ts')
+  const makeButton = ({ iconMatch = false, separator = false, marked = false }) => {
+    const attrs = new Map()
+    if (marked) attrs.set(REMOTE_EXPORT_ITEM_ATTR, '')
+    const wrapper = { querySelector: (sel) => (sel === '[role="separator"]' && separator ? {} : null) }
+    const button = {
+      attrs,
+      parentElement: wrapper,
+      querySelector: (sel) => (sel === REMOTE_EXPORT_ICON_SELECTOR && iconMatch ? {} : null),
+      getAttribute: (name) => (attrs.has(name) ? attrs.get(name) : null),
+      setAttribute: (name, value) => attrs.set(name, String(value)),
+      hasAttribute: (name) => attrs.has(name),
+      removeAttribute: (name) => attrs.delete(name),
+    }
+    return button
+  }
+  const copy = makeButton({ iconMatch: true })
+  const download = makeButton({ iconMatch: true })
+  const feedback = makeButton({ iconMatch: true, separator: true })
+  const stale = makeButton({ iconMatch: false, marked: true })
+  const headerMenu = { querySelectorAll: (sel) => (sel === 'button[role="menuitem"]' ? [copy, download, feedback, stale] : []) }
+  const otherItem = makeButton({ iconMatch: false })
+  const otherMenu = { querySelectorAll: (sel) => (sel === 'button[role="menuitem"]' ? [otherItem] : []) }
+  const doc = { querySelectorAll: (sel) => (sel === '[data-context-menu]' ? [headerMenu, otherMenu] : []) }
+  syncRemoteExportMenuItems(doc)
+  assert.equal(copy.hasAttribute(REMOTE_EXPORT_ITEM_ATTR), true, 'copy Markdown row is marked')
+  assert.equal(download.hasAttribute(REMOTE_EXPORT_ITEM_ATTR), true, 'download row is marked')
+  assert.equal(feedback.hasAttribute(REMOTE_EXPORT_ITEM_ATTR), false, 'feedback row (separatorBefore) stays visible')
+  assert.equal(stale.hasAttribute(REMOTE_EXPORT_ITEM_ATTR), false, 'non-export row is not marked and stale marks are cleared')
+  assert.equal(otherItem.hasAttribute(REMOTE_EXPORT_ITEM_ATTR), false, 'workspace/local menu rows are untouched')
 })
 
 /** Every T53 target the hiding applies to while better-sidebar is NOT

@@ -31,6 +31,11 @@ test('T72 css: the MODEL_MENU body form accepts role=menu AND role=group, narrow
     cssFile.includes('body > [id$="-menu"][class$="_menu"]:is([role="menu"], [role="group"])'),
     'both roles, narrowed by the build-suffix class (rc.1 xevZdG_menu, rc.2 cl2Rlq_menu)',
   )
+  assert.ok(cssFile.includes('MODEL_MENU_PORTAL_SELECTOR'), 'the 0.3.0 document-portal branch is wired in')
+  assert.ok(
+    css.includes('[data-document-portal]') && css.includes('[data-model-menu]'),
+    'the 0.3.0 document-portal model menu is covered by the phone sheet rules',
+  )
 })
 
 test('T72 css: the jump-to-latest :has() gate spells the same two-role shape', () => {
@@ -38,6 +43,22 @@ test('T72 css: the jump-to-latest :has() gate spells the same two-role shape', (
     css.includes('body:has(> [id$="-menu"][class$="_menu"]:is([role="menu"], [role="group"])) [data-chat-flow] + div'),
     'the gate hides the jump button for the second pane too',
   )
+  assert.ok(
+    css.includes('body:has([data-document-portal] [data-model-menu]) [data-chat-flow] + div'),
+    'the 0.3.0 document-portal model menu also hides the jump button',
+  )
+})
+
+test('T72 css: 0.3.0 document-portal model menu gets the full-width bottom sheet and 48px rows', async () => {
+  const { COMPOSER_CSS } = await import('../src/client/styles/composer.css.ts')
+  const portalSheet = /body > \[data-document-portal\] \[data-model-menu\]\[id\$="-menu"\]\s*\{([\s\S]*?)\n  \}/.exec(COMPOSER_CSS)
+  assert.ok(portalSheet, 'the 0.3.0 portal model menu sheet rule is missing')
+  assert.match(portalSheet[1], /position:\s*fixed !important;/)
+  assert.match(portalSheet[1], /bottom:\s*0 !important;/)
+  assert.match(portalSheet[1], /width:\s*100% !important;/)
+  const portalRows = COMPOSER_CSS.slice(COMPOSER_CSS.indexOf('body > [data-document-portal] [data-model-menu][id$="-menu"] [role="menuitem"]'))
+  assert.ok(portalRows.length > 0, 'portal menu rows must cover menuitem')
+  assert.match(portalRows.slice(0, 400), /min-height:\s*48px !important;/)
 })
 
 test('T72 css: the two-role rule sits inside the phone media block', () => {
@@ -60,17 +81,21 @@ async function bootGuard({ phone }) {
       tagName,
       focused: 0,
       blurred: 0,
+      closestSelectors: [],
       parent: null,
       querySelector: () => null,
       focus() { el.focused += 1 },
       blur() { el.blurred += 1 },
       getAttribute(name) { return name === 'role' ? role : null },
       closest(selectors) {
+        el.closestSelectors.push(selectors)
         if (selectors.includes('conversation.composer.bar') || selectors.includes('data-composer-input')) {
           return kind === 'composer-field' ? el : null
         }
-        if (selectors === 'body > [id$="-menu"]') return kind === 'search' ? el.parent : null
-        if (selectors === 'body > [id$="-menu"] [role="searchbox"]') return kind === 'search' ? el : null
+        if (selectors.includes('[role="searchbox"]')) return kind === 'search' ? el : null
+        if (selectors.includes('body > [id$="-menu"]') || selectors.includes('[data-document-portal]') || selectors.includes('[data-model-menu]')) {
+          return kind === 'search' ? el.parent : null
+        }
         return null
       },
     }
@@ -155,6 +180,20 @@ test('T72 guard: a programmatic focus on the search box is retracted INTO the me
     sim.focusIn(search)
     assert.equal(sim.selected().focused, 1, 'focus moved to the selected menuitemradio')
     assert.equal(search.blurred, 0, 'never blurred — the rc.2 root onBlur would close the menu')
+  } finally { sim.cleanup() }
+})
+
+test('T72 guard: 0.3.0 document-portal model menu search focus is retracted too', async () => {
+  const sim = await bootGuard({ phone: true })
+  try {
+    const search = sim.makeSearchField()
+    sim.focusIn(search)
+    assert.equal(sim.selected().focused, 1, 'focus moved to the selected menuitemradio inside the portal menu')
+    assert.equal(search.blurred, 0)
+    assert.ok(
+      search.closestSelectors.some((selector) => selector.includes('[data-model-menu]') && selector.includes('[data-document-portal]')),
+      'the guard resolves the 0.3.0 portal menu root',
+    )
   } finally { sim.cleanup() }
 })
 

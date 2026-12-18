@@ -1,4 +1,8 @@
 import { CONVERSATION_HEADER } from '../compat/conversation-header.ts'
+import {
+  AUTO_RESUME_LEGACY_SELECTOR,
+  AUTO_RESUME_PLUGIN_SELECTOR,
+} from '../compat/host-contracts.ts'
 
 // misc — split from the former mobile stylesheet (2026-08-16), order preserved.
 // Do not reorder: styles/index.ts concatenates in this exact order.
@@ -49,10 +53,23 @@ export const MISC_CSS = `  /* ---------- hero spacing on mobile ---------- */
   html:has(link[rel="manifest"]) [data-slot="shell.overlay"] [data-plugin="@deepseek-ai/dsh-experimental-inspector"] button[class$="_launcher"] {
     display: none !important;
   }
-  [data-shell-overlay]:has([data-mobile-nav="home"]) [data-slot-item="session-auto-resume.card"] {
+  [data-shell-overlay]:has([data-mobile-nav="home"]) ${AUTO_RESUME_PLUGIN_SELECTOR} {
     display: none !important;
   }
-  [data-slot-item="session-auto-resume.card"] > section {
+  [data-shell-overlay]:has([data-mobile-nav="home"]) ${AUTO_RESUME_LEGACY_SELECTOR} {
+    display: none !important;
+  }
+  ${AUTO_RESUME_PLUGIN_SELECTOR} > section {
+    top: calc(var(--mnav-sat, 0px) + var(--dsh-frame-chrome-top, 0px) + 64px) !important;
+    right: 12px !important;
+    left: 12px !important;
+    width: auto !important;
+    max-width: 340px !important;
+    margin-left: auto !important;
+    max-height: calc(100% - var(--mnav-sat, 0px) - var(--mnav-sab, 0px) - var(--dsh-frame-chrome-top, 0px) - 80px) !important;
+    z-index: 25 !important;
+  }
+  ${AUTO_RESUME_LEGACY_SELECTOR} > section {
     top: calc(var(--mnav-sat, 0px) + var(--dsh-frame-chrome-top, 0px) + 64px) !important;
     right: 12px !important;
     left: 12px !important;
