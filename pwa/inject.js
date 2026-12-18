@@ -101,6 +101,7 @@
   var shellWarmFallbackTimer = null
   var wsObserved = false
   var wsReady = false
+  var warmSignalGeneration = 0
 
   function activeSwWorker() {
     try {
@@ -119,6 +120,7 @@
   }
   function postToActiveSw(payload) {
     if (authLost) return Promise.resolve(false)
+    var generation = warmSignalGeneration
     var worker = null
     try {
       var pwa = window.__DSH_PWA__
@@ -136,9 +138,11 @@
       } catch (e) {}
     }
     return activeSwWorker().then(function (readyWorker) {
+      if (authLost || generation !== warmSignalGeneration) return false
       if (readyWorker && typeof readyWorker.postMessage === 'function') {
         try { readyWorker.postMessage(payload) } catch (e) {}
       }
+      return true
     })
   }
   function collectObservedAssets() {
@@ -188,7 +192,7 @@
       shellWarmFallbackTimer = null
     }
     var assets = collectObservedAssets()
-    postToActiveSw({ type: 'dsh-pwa-shell-ready', assets: assets })
+    postToActiveSw({ type: 'dsh-pwa-shell-ready', assets: assets, launchId: currentLaunchId() })
     var waiters = shellWarmWaiters.splice(0)
     for (var i = 0; i < waiters.length; i += 1) {
       try { waiters[i](assets) } catch (e) {}
@@ -267,6 +271,7 @@
         if (ev.data.type === 'dsh-pwa-auth-lost') {
           reportPwaDiag('sw-auth-lost', '')
           authLost = true
+          warmSignalGeneration += 1
           cancelShellWarmReady()
           stopBootGuard()
           showBoot('issue', T.authLost)
@@ -311,8 +316,14 @@
       }).then(function (readyReg) {
         if (window.__DSH_PWA__.shellChecked || !document.getElementById('root')) return
         var entry = typeof document.querySelector === 'function' && document.querySelector('script[type="module"][src]')
-        var payload = { type: 'dsh-warm-shell', entry: entry && entry.src, bootSig: currentBootSig() }
+        var payload = {
+          type: 'dsh-warm-shell',
+          entry: entry && entry.src,
+          bootSig: currentBootSig(),
+          launchId: currentLaunchId()
+        }
         whenShellWarmReady(function (assets) {
+          if (!payload.launchId) payload.launchId = currentLaunchId()
           payload.assets = assets || collectObservedAssets()
           postToActiveSw(payload)
         })
@@ -503,24 +514,29 @@
   function updateBootDebug() {
     if (!bootShell || !bootShell.el || typeof bootShell.el.getAttribute !== 'function') return
     var el = bootShell.el
-    var path = el.getAttribute('data-zr-path') || 'lan'
-    var edge = el.getAttribute('data-zr-edge') || ''
-    var home = el.getAttribute('data-zr-home') || ''
+    var rawPath = el.getAttribute('data-zr-path') || ''
+    var rawEdge = el.getAttribute('data-zr-edge') || ''
+    var rawHome = el.getAttribute('data-zr-home') || ''
     var cache = el.getAttribute('data-zr-cache') || ''
     var timingRaw = el.getAttribute('data-zr-timing') || navigationServerTiming()
     var timing = parseBootTiming(timingRaw)
-    if (timingRaw) {
+    var timingHasPath = Boolean(timingRaw && (timing.path || timing.edge || timing.home))
+    var path = 'lan'
+    var edge = ''
+    var home = ''
+    if (timingHasPath) {
       edge = timing.edge || ''
       home = timing.home || ''
       path = timing.path || (edge || home ? 'hosted' : 'lan')
-      if (timing.cache) cache = timing.cache
     } else {
+      path = rawPath || 'lan'
+      edge = validRelayId(rawEdge) ? rawEdge : ''
+      home = validRelayId(rawHome) ? rawHome : ''
       if (path !== 'hosted' && path !== 'lan') path = 'lan'
-      if (!validRelayId(edge)) edge = ''
-      if (!validRelayId(home)) home = ''
-      if (path === 'lan') edge = home = ''
     }
-    if (typeof el.setAttribute === 'function') {
+    if (timing.cache) cache = timing.cache
+    if (path === 'lan') edge = home = ''
+    if (typeof el.setAttribute === 'function' && (timingHasPath || rawPath || rawEdge || rawHome)) {
       setOrRemoveBootAttr(el, 'data-zr-path', path)
       setOrRemoveBootAttr(el, 'data-zr-edge', edge)
       setOrRemoveBootAttr(el, 'data-zr-home', home)
@@ -534,25 +550,33 @@
   function applyLaunchMetaToBootShell(meta) {
     if (!meta) return
     if (bootShell && bootShell.el) {
-      var parsed = meta.serverTiming ? parseBootTiming(meta.serverTiming) : null
+      var serverTiming = meta.serverTiming ? String(meta.serverTiming) : ''
+      var parsed = serverTiming ? parseBootTiming(serverTiming) : null
+      var hasTimingPath = Boolean(parsed && (parsed.path || parsed.edge || parsed.home))
+      var hasPathField = meta.path === 'hosted' || meta.path === 'lan'
+      var clearPath = !serverTiming && !hasPathField && !validRelayId(meta.edge) && !validRelayId(meta.home)
       var path
       var edge
       var home
-      if (parsed) {
+      if (hasTimingPath) {
         edge = parsed.edge || ''
         home = parsed.home || ''
         path = parsed.path || (edge || home ? 'hosted' : 'lan')
-      } else {
+      } else if (!clearPath) {
         edge = validRelayId(meta.edge) ? meta.edge : ''
         home = validRelayId(meta.home) ? meta.home : ''
         path = meta.path === 'hosted' || meta.path === 'lan' ? meta.path : (edge || home ? 'hosted' : 'lan')
+      } else {
+        path = ''
+        edge = ''
+        home = ''
       }
       if (path === 'lan') {
         edge = ''
         home = ''
       }
       if (meta.cache) setOrRemoveBootAttr(bootShell.el, 'data-zr-cache', meta.cache)
-      setOrRemoveBootAttr(bootShell.el, 'data-zr-timing', meta.serverTiming || '')
+      setOrRemoveBootAttr(bootShell.el, 'data-zr-timing', clearPath ? '' : serverTiming)
       setOrRemoveBootAttr(bootShell.el, 'data-zr-path', path)
       setOrRemoveBootAttr(bootShell.el, 'data-zr-edge', edge)
       setOrRemoveBootAttr(bootShell.el, 'data-zr-home', home)
@@ -672,6 +696,24 @@
       return el && el.src ? String(el.src) : ''
     } catch (e) { return '' }
   }
+  function currentLaunchId() {
+    try {
+      if (bootShell && bootShell.el && typeof bootShell.el.getAttribute === 'function') {
+        var attr = bootShell.el.getAttribute('data-zr-launch-id')
+        if (attr) return String(attr)
+      }
+      if (typeof document.querySelector === 'function') {
+        var meta = document.querySelector('meta[name="dsh-pwa-launch-id"]')
+        if (meta) {
+          var value = typeof meta.getAttribute === 'function' ? meta.getAttribute('content') : (meta.content || '')
+          if (value) return String(value)
+        }
+      }
+      var pwa = window.__DSH_PWA__
+      if (pwa && pwa.launchId) return String(pwa.launchId)
+    } catch (e) {}
+    return ''
+  }
   function normalizeVersionEntry(raw) {
     if (!raw) return ''
     try {
@@ -729,9 +771,11 @@
     var payload = {
       type: 'dsh-warm-shell',
       entry: entryEl && entryEl.src ? String(entryEl.src) : '',
-      bootSig: currentBootSig()
+      bootSig: currentBootSig(),
+      launchId: currentLaunchId()
     }
     whenShellWarmReady(function (assets) {
+      if (!payload.launchId) payload.launchId = currentLaunchId()
       payload.assets = assets || collectObservedAssets()
       postToActiveSw(payload)
     })
@@ -857,6 +901,11 @@
   function onUiMounted() {
     stopBootGuard()
     clearPostMountBlankTimers()
+    try {
+      if (typeof sessionStorage !== 'undefined' && typeof sessionStorage.removeItem === 'function') {
+        sessionStorage.removeItem('dsh_offline_retry')
+      }
+    } catch (e) {}
     if (!wsObserved || wsReady) markShellWarmReady('ui')
     if (bootShell) bootShell.el.remove()
     reportPwaDiag('ui-mounted', '')

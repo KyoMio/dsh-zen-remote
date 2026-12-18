@@ -4251,6 +4251,7 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
     observers.push(this)
   }
   const storage = new Map()
+  const removedSessionKeys = []
   const win = {
     location: { origin: 'https://d.example', pathname: '/', search: '', replace: (u) => navigations.push(u) },
     matchMedia: (query) => ({ matches: query.includes('767px') && !query.includes('min-width') }),
@@ -4258,7 +4259,11 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
     Response,
     URL,
     localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
-    sessionStorage: { getItem: (k) => storage.has(k) ? storage.get(k) : null, setItem: (k, v) => storage.set(k, String(v)) },
+    sessionStorage: {
+      getItem: (k) => storage.has(k) ? storage.get(k) : null,
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => { removedSessionKeys.push(k); storage.delete(k) }
+    },
     Notification: { permission: 'default' },
     navigator: {
       language: 'zh-CN',
@@ -4344,6 +4349,11 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
   assert.strictEqual(boot.getAttribute('data-zr-edge'), null, 'stale hosted edge id is cleared')
   assert.strictEqual(boot.getAttribute('data-zr-home'), null, 'stale hosted home id is cleared')
   assert.strictEqual(boot.getAttribute('data-zr-path'), 'lan')
+  swEmit({ type: 'dsh-pwa-launch-meta', cache: 'cached', serverTiming: '', path: '', edge: '', home: '', etag: 'W/"x"' })
+  assert.strictEqual(boot.getAttribute('data-zr-edge'), null)
+  assert.strictEqual(boot.getAttribute('data-zr-home'), null)
+  assert.strictEqual(boot.getAttribute('data-zr-path'), null, 'a timing-less 304 launch-meta clears data-zr-path')
+  assert.strictEqual(boot.getAttribute('data-zr-timing'), null, 'a timing-less 304 launch-meta clears data-zr-timing')
   // Mount real UI then simulate a short blank during a session switch.
   const home = makeEl('div')
   home.setAttribute('data-mobile-nav', 'home')
@@ -4355,6 +4365,7 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
   root.appendChild(home)
   for (const obs of observers) { if (!obs.disconnected) obs.cb() }
   assert.strictEqual(findById(body, 'dsh-zen-boot'), null, 'real UI dismisses the shell')
+  assert.ok(removedSessionKeys.includes('dsh_offline_retry'), 'formal UI mount clears the offline retry backoff counter')
   home.remove()
   for (const obs of observers) { if (!obs.disconnected) obs.cb() }
   const blankTimer = timers.findLast((t) => !t.cleared && t.ms === 1500)
@@ -4425,7 +4436,7 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
 
 test('gateway + inject.js: warm-shell waits for the same-origin WebSocket to open (10s fallback)', async () => {
   const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
-  for (const mode of ['ws', 'fallback', 'auth-lost']) {
+  for (const mode of ['ws', 'fallback', 'auth-lost', 'async-auth-lost']) {
     const posted = []
     const docListeners = {}
     const swListeners = {}
@@ -4482,9 +4493,18 @@ test('gateway + inject.js: warm-shell waits for the same-origin WebSocket to ope
       createElement: (tag) => makeEl(tag),
       addEventListener: (t, fn) => { (docListeners[t] ||= []).push(fn) },
       getElementById: (id) => id === 'root' ? root : null,
-      querySelector: (sel) => sel === 'script[type="module"][src]' ? { src: 'https://d.example/assets/index-HashOne1.js' } : null
+      querySelector: (sel) => {
+        if (sel === 'script[type="module"][src]') return { src: 'https://d.example/assets/index-HashOne1.js' }
+        if (sel === 'meta[name="dsh-pwa-launch-id"]') {
+          return { getAttribute: (name) => name === 'content' ? 'L-test' : null }
+        }
+        return null
+      }
     }
-    const controller = { postMessage: (m) => posted.push(m) }
+    const isAsyncAuthLost = mode === 'async-auth-lost'
+    const controller = isAsyncAuthLost ? null : { postMessage: (m) => posted.push(m) }
+    let resolveReady = null
+    const readyDeferred = isAsyncAuthLost ? new Promise((resolve) => { resolveReady = resolve }) : null
     const win = {
       location: { origin: 'https://d.example', pathname: '/', search: '', replace() {} },
       matchMedia: () => ({ matches: false }),
@@ -4501,7 +4521,7 @@ test('gateway + inject.js: warm-shell waits for the same-origin WebSocket to ope
           addEventListener: (t, fn) => { (swListeners[t] ||= []).push(fn) },
           controller,
           register: async () => ({ active: controller }),
-          ready: Promise.resolve({ active: controller })
+          ready: isAsyncAuthLost ? readyDeferred : Promise.resolve({ active: controller })
         }
       },
       document,
@@ -4551,6 +4571,16 @@ test('gateway + inject.js: warm-shell waits for the same-origin WebSocket to ope
       assert.ok(!posted.some((m) => m.type === 'dsh-warm-shell'), 'a late 10s callback cannot send warm-shell after auth loss')
       continue
     }
+    if (mode === 'async-auth-lost') {
+      ws.readyState = 1
+      for (const fn of ws.openListeners) fn()
+      for (const fn of swListeners.message || []) fn({ data: { type: 'dsh-pwa-auth-lost' } })
+      resolveReady({ active: { postMessage: (m) => posted.push(m) } })
+      for (let i = 0; i < 8; i += 1) await Promise.resolve()
+      assert.ok(!posted.some((m) => m.type === 'dsh-pwa-shell-ready'), 'a pending navigator.serviceWorker.ready cannot post ready after auth loss')
+      assert.ok(!posted.some((m) => m.type === 'dsh-warm-shell'), 'a pending ready cannot queue warm-shell after auth loss')
+      continue
+    }
     if (mode === 'ws') {
       ws.readyState = 1
       for (const fn of ws.openListeners) fn()
@@ -4560,9 +4590,11 @@ test('gateway + inject.js: warm-shell waits for the same-origin WebSocket to ope
       fallback.fn()
     }
     assert.ok(posted.some((m) => m.type === 'dsh-pwa-shell-ready'), mode + ': ready is sent once the trigger fires')
+    assert.ok(posted.find((m) => m.type === 'dsh-pwa-shell-ready').launchId === 'L-test', mode + ': ready carries the launchId')
     const warm = posted.find((m) => m.type === 'dsh-warm-shell')
     assert.ok(warm, mode + ': warm-shell is sent once ready')
     assert.ok(Array.isArray(warm.assets))
+    assert.strictEqual(warm.launchId, 'L-test', mode + ': warm-shell carries the launchId')
   }
 })
 
