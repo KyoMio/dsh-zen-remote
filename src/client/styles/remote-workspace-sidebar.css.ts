@@ -5,15 +5,20 @@
 // this plugin's own `data-zr-*` markers; nothing guesses host DOM depth.
 // Colors use DSH theme tokens with light/dark fallbacks.
 
-export const REMOTE_WORKSPACE_SIDEBAR_CSS = `/* ---------- remote workspace row meta: host pill + status indicator on its right ---------- */
+export const REMOTE_WORKSPACE_SIDEBAR_CSS = `/* ---------- remote workspace row title slot + inline host pill & status indicator ---------- */
+[data-zr-ws-row="1"] [data-zr-ws-title-slot="1"] {
+  flex: 0 1 auto;
+  min-width: 0;
+}
 [data-zr-ws-decor="meta"] {
   display: inline-flex;
   flex-direction: row;
   align-items: center;
   gap: 4px;
-  margin-left: auto;
+  margin-left: 0;
+  margin-right: auto;
   flex: 0 0 auto;
-  padding-left: 6px;
+  padding-left: 0;
   min-width: 0;
   overflow: visible;
   pointer-events: none;

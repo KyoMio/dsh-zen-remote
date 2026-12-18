@@ -4,6 +4,7 @@ import { type SidebarLang } from '../../client-data/remote-workspace-sidebar.ts'
 export declare const WS_ROW_ATTR = "data-zr-ws-row";
 export declare const WS_STATE_ATTR = "data-zr-ws-state";
 export declare const WS_TITLE_ATTR = "data-zr-ws-title";
+export declare const WS_TITLE_SLOT_ATTR = "data-zr-ws-title-slot";
 export declare const WS_DECOR_ATTR = "data-zr-ws-decor";
 export declare const WS_META_ATTR = "data-zr-ws-meta";
 export declare const SESS_DECOR_ATTR = "data-zr-sess-decor";

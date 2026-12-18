@@ -33,6 +33,7 @@ const SESSION_ID_KEY_PREFIX = 'session:'
 export const WS_ROW_ATTR = 'data-zr-ws-row'
 export const WS_STATE_ATTR = 'data-zr-ws-state'
 export const WS_TITLE_ATTR = 'data-zr-ws-title'
+export const WS_TITLE_SLOT_ATTR = 'data-zr-ws-title-slot'
 export const WS_DECOR_ATTR = 'data-zr-ws-decor'
 export const WS_META_ATTR = 'data-zr-ws-meta'
 export const SESS_DECOR_ATTR = 'data-zr-sess-decor'
@@ -51,6 +52,7 @@ const RESIDUE_ATTRS: readonly string[] = [
   WS_ROW_ATTR,
   WS_STATE_ATTR,
   WS_TITLE_ATTR,
+  WS_TITLE_SLOT_ATTR,
   WS_HOST_ATTR,
   WS_STATUS_ATTR,
   SESS_DECOR_ATTR,
@@ -126,6 +128,7 @@ interface ActiveDecorRows {
   readonly workspace: ReadonlySet<Element>
   readonly session: ReadonlySet<Element>
   readonly titleHosts: ReadonlySet<Element>
+  readonly titleSlots: ReadonlySet<Element>
 }
 
 function defaultIsDesktopViewport(): boolean {
@@ -177,6 +180,42 @@ function directChildWithAttr(parent: Element, attr: string, value: string): Elem
     if (child.getAttribute(attr) === value) return child
   }
   return null
+}
+
+function directChildContaining(row: Element, descendant: Element | null): Element | null {
+  let cur = descendant
+  while (cur !== null && cur !== row) {
+    if (cur.parentElement === row) return cur
+    cur = cur.parentElement
+  }
+  return null
+}
+
+function elementContainsActionTrigger(el: Element): boolean {
+  const stack: Element[] = [el]
+  while (stack.length > 0) {
+    const cur = stack.pop()
+    if (cur === undefined) continue
+    if (cur.tagName.toUpperCase() === 'BUTTON' || cur.hasAttribute('data-context-menu-trigger')) {
+      return true
+    }
+    for (const child of Array.from(cur.children)) stack.push(child)
+  }
+  return false
+}
+
+function findRowActionsChild(row: Element): Element | null {
+  const children = Array.from(row.children).filter((child) => !hasDecorMarker(child))
+  let firstTrailingAction: Element | null = null
+  for (let i = children.length - 1; i >= 0; i -= 1) {
+    const child = children[i]
+    if (child !== undefined && elementContainsActionTrigger(child)) {
+      firstTrailingAction = child
+    } else {
+      break
+    }
+  }
+  return firstTrailingAction
 }
 
 function owningRow(node: Node): Element | null {
@@ -405,6 +444,7 @@ export function installRemoteWorkspaceSidebar(
     let hasDecorations = false
     const titleRestores = new Map<Text, TitleRestore>()
     const markedTitleHosts = new Set<Element>()
+    const markedTitleSlots = new Set<Element>()
 
     const reportSync = (stats: RemoteWorkspaceSidebarSyncStats): void => {
       options.onSync?.(stats)
@@ -492,6 +532,19 @@ export function installRemoteWorkspaceSidebar(
       }
     }
 
+    const clearTitleSlotMarker = (slot: Element): void => {
+      if (slot.getAttribute(WS_TITLE_SLOT_ATTR) !== null) slot.removeAttribute(WS_TITLE_SLOT_ATTR)
+      markedTitleSlots.delete(slot)
+    }
+
+    const pruneTitleSlots = (activeSlots?: ReadonlySet<Element>, root?: Element): void => {
+      for (const slot of Array.from(markedTitleSlots)) {
+        if (root !== undefined && slot !== root && !root.contains(slot)) continue
+        if (activeSlots !== undefined && activeSlots.has(slot) && slot.isConnected) continue
+        clearTitleSlotMarker(slot)
+      }
+    }
+
     const cleanRemovedSubtree = (root: Element): void => {
       for (const [node, record] of Array.from(titleRestores)) {
         if (root.contains(node)) {
@@ -500,6 +553,7 @@ export function installRemoteWorkspaceSidebar(
         }
       }
       pruneTitleHosts(undefined, root)
+      pruneTitleSlots(undefined, root)
       for (const el of Array.from(root.querySelectorAll(`[${WS_DECOR_ATTR}]`))) el.remove()
       for (const el of Array.from(root.querySelectorAll(`[${SESS_DECOR_ATTR}]`))) el.remove()
       for (const el of Array.from(root.querySelectorAll(`[${HEADER_ATTR}]`))) el.remove()
@@ -550,6 +604,9 @@ export function installRemoteWorkspaceSidebar(
       for (const el of Array.from(tree.querySelectorAll(`[${WS_TITLE_ATTR}]`))) {
         if (!activeRows.titleHosts.has(el)) clearTitleHostMarker(el)
       }
+      for (const el of Array.from(tree.querySelectorAll(`[${WS_TITLE_SLOT_ATTR}]`))) {
+        if (!activeRows.titleSlots.has(el)) clearTitleSlotMarker(el)
+      }
       for (const el of Array.from(tree.querySelectorAll(`[${REMOTE_ROW_LEGACY_ATTR}]`))) {
         if (!activeRows.workspace.has(el)) el.removeAttribute(REMOTE_ROW_LEGACY_ATTR)
       }
@@ -572,9 +629,10 @@ export function installRemoteWorkspaceSidebar(
         }
       }
       if (tree !== undefined && tree.isConnected) {
-        sweepStale(tree, keepRows ?? { workspace: new Set(), session: new Set(), titleHosts: new Set() })
+        sweepStale(tree, keepRows ?? { workspace: new Set(), session: new Set(), titleHosts: new Set(), titleSlots: new Set() })
       }
       pruneTitleHosts(keepRows?.titleHosts)
+      pruneTitleSlots(keepRows?.titleSlots)
       headerEl?.remove()
       headerEl = undefined
       restoreTitles(keepRows?.workspace)
@@ -598,6 +656,7 @@ export function installRemoteWorkspaceSidebar(
         titleRestores.delete(node)
       }
       pruneTitleHosts()
+      pruneTitleSlots()
       ensureStatusSubscription(false)
       ensureTimer(false)
       titleRestores.clear()
@@ -612,6 +671,7 @@ export function installRemoteWorkspaceSidebar(
       hostName: string,
       state: RemoteWorkspaceState,
       lang: SidebarLang,
+      titleSlot: Element | null,
     ): void => {
       let meta = directChildWithAttr(row, WS_DECOR_ATTR, 'meta')
       if (meta === null) {
@@ -656,7 +716,12 @@ export function installRemoteWorkspaceSidebar(
       const label = directChildWithAttr(status, WS_DECOR_ATTR, 'status-label')
       if (label !== null) label.remove()
 
-      if (meta.parentElement !== row) row.appendChild(meta)
+      const anchor = titleSlot !== null && titleSlot.parentElement === row
+        ? titleSlot.nextElementSibling
+        : findRowActionsChild(row)
+      if (anchor !== meta && (meta.parentElement !== row || meta.nextElementSibling !== anchor)) {
+        row.insertBefore(meta, anchor)
+      }
     }
 
     const ensureHeader = (
@@ -1282,6 +1347,7 @@ export function installRemoteWorkspaceSidebar(
           }
 
           const titleHosts = new Set<Element>()
+          const titleSlots = new Set<Element>()
           const visibleStates: RemoteWorkspaceState[] = []
           let firstVisibleRow: Element | undefined
           for (const row of workspaceRows) {
@@ -1319,12 +1385,19 @@ export function installRemoteWorkspaceSidebar(
               lang,
             })
 
+            let titleSlot: Element | null = null
             if (textNode !== null && display.workspaceName !== '') {
               const titleHost = textNode.parentElement
               if (titleHost !== null) {
                 titleHosts.add(titleHost)
                 markedTitleHosts.add(titleHost)
                 setAttributeIfChanged(titleHost, WS_TITLE_ATTR, '1')
+                titleSlot = directChildContaining(row, titleHost)
+                if (titleSlot !== null) {
+                  titleSlots.add(titleSlot)
+                  markedTitleSlots.add(titleSlot)
+                  setAttributeIfChanged(titleSlot, WS_TITLE_SLOT_ATTR, '1')
+                }
               }
               const current = (textNode.nodeValue ?? '').trim()
               if (current !== display.workspaceName) {
@@ -1339,7 +1412,7 @@ export function installRemoteWorkspaceSidebar(
 
             setAttributeIfChanged(row, WS_ROW_ATTR, '1')
             setAttributeIfChanged(row, WS_STATE_ATTR, display.state)
-            ensureMeta(row, display.hostName || display.serverId || '', display.state, lang)
+            ensureMeta(row, display.hostName || display.serverId || '', display.state, lang, titleSlot)
 
             if (row.getAttribute(HIDDEN_WORKSPACE_ATTR) !== '1') {
               visibleStates.push(display.state)
@@ -1372,8 +1445,10 @@ export function installRemoteWorkspaceSidebar(
             workspace: activeWorkspaceRows,
             session: activeSessionRows,
             titleHosts,
+            titleSlots,
           })
           pruneTitleHosts(titleHosts)
+          pruneTitleSlots(titleSlots)
           hasRemoteRows = true
           hasDecorations = true
           reportSync({

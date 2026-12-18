@@ -22,6 +22,7 @@ import {
   WS_ROW_ATTR,
   WS_STATE_ATTR,
   WS_TITLE_ATTR,
+  WS_TITLE_SLOT_ATTR,
   installRemoteWorkspaceSidebar,
 } from '../src/client/effects/remote-workspace-sidebar.ts'
 import { parseRemoteStatusBody } from '../src/client-data/remote-status.ts'
@@ -297,7 +298,8 @@ test('formatRelativeTime renders compact zh/en timestamps', () => {
 })
 
 test('REMOTE_WORKSPACE_SIDEBAR_CSS covers host pill, right-side pulse status dots, header, time and dark theme', () => {
-  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-decor="meta"\][\s\S]*?flex-direction:\s*row/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-row="1"\]\s+\[data-zr-ws-title-slot="1"\][\s\S]*?flex:\s*0 1 auto/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-decor="meta"\][\s\S]*?flex-direction:\s*row[\s\S]*?margin-right:\s*auto/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-decor="host"\]/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-decor="status"\]/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-decor="dot"\]/)
@@ -3179,4 +3181,128 @@ test('M29/M30 F09: a clean title host with no titleRestores entry still loses it
 
   assert.equal(span.isConnected, false)
   assert.equal(span.getAttribute(WS_TITLE_ATTR), null)
+})
+
+test('meta pill + status dot mount directly after the title slot and keep native row actions on the far right', async (t) => {
+  const env = setupEnvironment(t)
+
+  const tree = env.doc.createElement('div')
+  tree.setAttribute('role', 'tree')
+  env.doc.body.appendChild(tree)
+  const section = env.doc.createElement('div')
+  tree.appendChild(section)
+
+  const row = env.doc.createElement('div')
+  row.setAttribute('role', 'treeitem')
+  row.setAttribute('data-row-key', 'workspace:zr~a1b2c3d4~ws-1')
+  const folder = env.doc.createElement('span')
+  const chevron = env.doc.createElement('span')
+  const titleSlot = env.doc.createElement('span')
+  const titleSpan = env.doc.createElement('span')
+  titleSpan.appendChild(new FakeText('mac-mini · 零星杂活', env.doc))
+  titleSlot.appendChild(titleSpan)
+  const actions = env.doc.createElement('span')
+  const menuBtn = env.doc.createElement('button')
+  menuBtn.setAttribute('data-context-menu-trigger', '')
+  const newChatBtn = env.doc.createElement('button')
+  actions.appendChild(menuBtn)
+  actions.appendChild(newChatBtn)
+  row.appendChild(folder)
+  row.appendChild(chevron)
+  row.appendChild(titleSlot)
+  row.appendChild(actions)
+  section.appendChild(row)
+
+  const wsList = makeList(() => ({
+    items: [{ workspaceId: 'zr~a1b2c3d4~ws-1', title: 'mac-mini · 零星杂活', sessionIds: [] }],
+  }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView({
+    servers: {
+      a1b2c3d4: { state: 'online', versionMismatch: false, serverName: 'mac-mini', bridgedPlugins: [] },
+    },
+  }))
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    ...desktopOptions(),
+  })
+  await flush()
+
+  const meta = row.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'meta')
+  assert.notEqual(meta, undefined)
+  assert.equal(titleSpan.textContent, '零星杂活')
+  assert.equal(titleSpan.getAttribute(WS_TITLE_ATTR), '1')
+  assert.equal(titleSlot.getAttribute(WS_TITLE_SLOT_ATTR), '1')
+  assert.deepEqual(row.children, [folder, chevron, titleSlot, meta, actions])
+
+  // If host re-renders or moves meta after actions, next sync restores it right after titleSlot.
+  row.appendChild(meta)
+  wsList.fire()
+  await flush()
+  assert.deepEqual(row.children, [folder, chevron, titleSlot, meta, actions])
+
+  // Cleanup strips title-slot marker cleanly alongside title marker and meta node.
+  for (const stop of cleanups) stop()
+  cleanups.length = 0
+  assert.equal(titleSlot.getAttribute(WS_TITLE_SLOT_ATTR), null)
+  assert.equal(titleSpan.getAttribute(WS_TITLE_ATTR), null)
+  assert.deepEqual(row.children, [folder, chevron, titleSlot, actions])
+})
+
+test('fallback meta placement still stays before trailing native action buttons when title node is missing', async (t) => {
+  const env = setupEnvironment(t)
+
+  const tree = env.doc.createElement('div')
+  tree.setAttribute('role', 'tree')
+  env.doc.body.appendChild(tree)
+  const section = env.doc.createElement('div')
+  tree.appendChild(section)
+
+  const row = env.doc.createElement('div')
+  row.setAttribute('role', 'treeitem')
+  row.setAttribute('data-row-key', 'workspace:zr~a1b2c3d4~ws-2')
+  const collapseBtn = env.doc.createElement('button')
+  const labelWrap = env.doc.createElement('span')
+  const actions = env.doc.createElement('span')
+  const newChatBtn = env.doc.createElement('button')
+  actions.appendChild(newChatBtn)
+  row.appendChild(collapseBtn)
+  row.appendChild(labelWrap)
+  row.appendChild(actions)
+  section.appendChild(row)
+
+  const wsList = makeList(() => ({ items: [] }))
+  const sessList = makeList(() => ({ byId: {} }))
+  const statusStore = makeStatusStore(makeView({
+    servers: {
+      a1b2c3d4: { state: 'online', versionMismatch: false, serverName: 'mac-mini', bridgedPlugins: [] },
+    },
+  }))
+  const { ctx, cleanups } = makeCtx({
+    workspaces: { list: wsList },
+    sessions: { list: sessList },
+  })
+  t.after(() => { for (const stop of cleanups) stop() })
+
+  installRemoteWorkspaceSidebar(ctx, {
+    probeRole: async () => 'client',
+    statusStore,
+    now: () => 1_700_000_000_000,
+    lang: () => 'zh',
+    ...desktopOptions(),
+  })
+  await flush()
+
+  const meta = row.children.find((el) => el.getAttribute(WS_DECOR_ATTR) === 'meta')
+  assert.notEqual(meta, undefined)
+  assert.deepEqual(row.children, [collapseBtn, labelWrap, meta, actions])
 })
