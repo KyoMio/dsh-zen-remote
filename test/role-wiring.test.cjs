@@ -635,8 +635,9 @@ test('T22c + T17: the host role subscribes session/event and starts sweeper + re
   // stop function Cordis calls on disposal — captured here as the effect's
   // return value. makeCtx's no-op inject never fires, so the effects on this
   // ctx are, in apply() order: the PB-1 bridge registry disposal (which runs
-  // BEFORE the role branch), the sweeper (T22c) and the T17 restart watcher.
-  assert.equal(host.effects.length, 3, 'the host role starts the bridge registry disposal, the idle sweeper and the restart watcher')
+  // BEFORE the role branch), the sweeper (T22c), the shared OAuth background
+  // renewal lifecycle, and the T17 restart watcher.
+  assert.equal(host.effects.length, 4, 'the host role starts the bridge registry disposal, the idle sweeper, the OAuth background renewal and the restart watcher')
   for (const stop of host.effects) assert.equal(typeof stop, 'function', 'each effect returned a stop function')
   for (const stop of host.effects) stop() // calling each right away must be safe (stops the real timers)
 
@@ -650,14 +651,15 @@ test('T22c + T17: the host role subscribes session/event and starts sweeper + re
     'the client role never subscribes the session feeds but watches volatile updates twice (restart watcher + relay credentials)',
   )
   assert.equal(typeof client.listeners[0].listener, 'function')
-  // The client role has five effects: the PB-1 bridge registry disposal
+  // The client role has six effects: the PB-1 bridge registry disposal
   // (before the role branch), the relay POOL's disposal (MS-5, which stops
   // every client and clears the module slot), the device-name watcher's
-  // unsubscribe (the T43/T59 credentials watcher's successor), the restart
-  // watcher (T17), and — since BU-1 — the fetch-route FALLBACK timer's
+  // unsubscribe (the T43/T59 credentials watcher's successor), the shared
+  // OAuth background renewal lifecycle, the restart watcher (T17), and —
+  // since BU-1 — the fetch-route FALLBACK timer's
   // cleanup (stops the bounded probe when the row unloads). Never the
   // sweeper, which stays host-only.
-  assert.equal(client.effects.length, 5, 'the client role starts the bridge disposal, the pool disposal, the device-name watcher, the restart watcher and the fetch-route fallback timer cleanup')
+  assert.equal(client.effects.length, 6, 'the client role starts the bridge disposal, the pool disposal, the device-name watcher, the OAuth background renewal, the restart watcher and the fetch-route fallback timer cleanup')
   for (const stop of client.effects) assert.equal(typeof stop, 'function', 'each effect returned a stop function')
   assert.equal(index.getRelayClient(), undefined, 'the single relay client is gone from the pool wiring (MS-5)')
   assert.notEqual(index.getRelayPool(), undefined, 'the client role installs its relay pool in the module slot')
@@ -671,7 +673,7 @@ test('T22c + T17: the host role subscribes session/event and starts sweeper + re
   // second volatile-update watcher on top of the host's three.
   const peer = makeCtx()
   index.apply(peer.ctx, { role: 'peer' })
-  assert.equal(peer.effects.length, 6, 'the peer role: bridge disposal, sweeper, pool disposal (engine rides it), device-name watcher, restart watcher, fetch-route fallback cleanup')
+  assert.equal(peer.effects.length, 7, 'the peer role: bridge disposal, sweeper, pool disposal (engine rides it), device-name watcher, OAuth background renewal, restart watcher, fetch-route fallback cleanup')
   for (const stop of peer.effects) assert.equal(typeof stop, 'function', 'each effect returned a stop function')
   assert.notEqual(index.getRelayPool(), undefined, 'the peer role keeps a relay pool for the virtual mounts')
   assert.notEqual(index.getPeerEngine(), undefined, 'the peer role installs its peer engine in the module slot')
@@ -1271,9 +1273,10 @@ test('PB-1: BOTH roles provide a zenRemote service whose bridge() registers, val
 
     // The identity-guarded disposal effect clears the module slot for THIS
     // row (and only this row — a reload replaces the slot before this runs).
-    // The client role's fifth effect (BU-1) is the fetch-route fallback
-    // timer's cleanup; effects[0] is still the bridge registry disposal.
-    assert.equal(effects.length, role === 'host' ? 3 : 5)
+    // The client role's extra effects include the OAuth background renewal
+    // lifecycle and the fetch-route fallback timer cleanup; effects[0] is
+    // still the bridge registry disposal.
+    assert.equal(effects.length, role === 'host' ? 4 : 6)
     effects[0]()
     assert.equal(index.getBridgeRegistry(), undefined, `the ${role} row disposal cleared the module slot`)
   }

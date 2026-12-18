@@ -46,9 +46,68 @@ async function pairing<T>(action: string, input: Record<string, unknown> = {}, s
   const res = await fetch(CLIENT_PEER_PAIRING_ROUTE, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action, ...input }), signal: signal ?? null,
   })
-  const data = await res.json()
-  if (!res.ok || data?.ok !== true) throw new Error(data?.error?.code ?? 'network')
+  let data: { ok?: unknown; error?: { code?: unknown } } | null = null
+  try { data = await res.json() as { ok?: unknown; error?: { code?: unknown } } | null } catch { data = null }
+  if (!res.ok || data?.ok !== true) {
+    const rawCode = typeof data?.error?.code === 'string' && data.error.code !== '' ? data.error.code : ''
+    const code = rawCode !== ''
+      ? rawCode
+      : (res.status === 429 ? 'rate_limited' : res.status >= 500 ? 'gateway-unavailable' : 'network')
+    const error = new Error(code) as Error & { status?: number }
+    error.status = res.status
+    throw error
+  }
   return data as T
+}
+
+const TRANSIENT_PAIRING_CODES = new Set([
+  'gateway-unavailable',
+  'temporarily_unavailable',
+  'rate_limited',
+  'network',
+  'timeout',
+  'transient',
+])
+
+function pairingErrorCode(error: unknown): string {
+  if (typeof error === 'string') return error
+  if (error instanceof Error) return error.message
+  if (error !== null && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string') {
+    return (error as { code: string }).code
+  }
+  return ''
+}
+
+function isTransientPairingError(error: unknown): boolean {
+  if (error instanceof TypeError) return true
+  const code = pairingErrorCode(error)
+  if (TRANSIENT_PAIRING_CODES.has(code)) return true
+  if (error !== null && typeof error === 'object') {
+    const status = (error as { status?: unknown }).status
+    if (typeof status === 'number' && (status === 429 || status >= 500)) return true
+  }
+  return /failed to fetch|fetch failed|networkerror|network error|load failed|timed out|timeout/i.test(code)
+}
+
+function isNotPeerRouteError(error: unknown): boolean {
+  const code = pairingErrorCode(error)
+  return code === 'not-found' || code === 'peer-unavailable'
+}
+
+const DETERMINISTIC_START_REJECTIONS = new Set([
+  'oauth-unavailable',
+  'invalid-mode',
+  'invalid-gateway',
+  'invalid-device-response',
+  'invalid-authorization-response',
+  'invalid-request',
+  'invalid-action',
+  'access_denied',
+  'expired_token',
+])
+
+function isDeterministicStartRejection(error: unknown): boolean {
+  return DETERMINISTIC_START_REJECTIONS.has(pairingErrorCode(error))
 }
 
 async function probeRelaysOnHost(relays: readonly RelayDescriptor[], signal: AbortSignal): Promise<HostProbeOutcome> {
@@ -192,7 +251,8 @@ export function PeerOAuthPairing({
   disabled?: boolean | undefined
 }) {
   const [stage, setStage] = useState<PeerOAuthStage>('input')
-  const [resuming, setResuming] = useState(() => active && resumeToSelect)
+  const [resuming, setResuming] = useState(() => active && selectedRole)
+  const [hydrateAttempt, setHydrateAttempt] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [authorizationUrl, setAuthorizationUrl] = useState('')
@@ -213,6 +273,11 @@ export function PeerOAuthPairing({
   const [retestLiveBusy, setRetestLiveBusy] = useState(false)
   const [live, setLive] = useState<PeerStatusView>()
   const started = useRef(false)
+  const handshakeNeedsCleanupRef = useRef(false)
+  const hydratedRef = useRef(false)
+  const signedOutRef = useRef(false)
+  const onStateChangeRef = useRef(onStateChange)
+  onStateChangeRef.current = onStateChange
   const stageRef = useRef<PeerOAuthStage>(stage)
   stageRef.current = stage
   const initialNetworkIdRef = useRef(initialNetworkId)
@@ -224,6 +289,7 @@ export function PeerOAuthPairing({
 
   const officialHost = hostFromOrigin(OFFICIAL_GATEWAY)
 
+  const transientError = error !== '' && isTransientPairingError(error)
   const errorText = error === 'expired' || error === 'expired_token'
     ? (t('wizard.peer.pairing.timeout'))
     : error === 'denied'
@@ -234,38 +300,65 @@ export function PeerOAuthPairing({
           ? (t('wizard.peer.pairing.entitlementRequired'))
           : error === 'QUOTA_EXCEEDED'
             ? (t('wizard.peer.pairing.quotaExceeded'))
+            : transientError
+              ? (t('wizard.peer.pairing.transient'))
             : (t('wizard.peer.pairing.failed'))
 
+  const retryHydration = (): void => {
+    if (busy) return
+    hydratedRef.current = false
+    setError('')
+    setHydrateAttempt((value) => value + 1)
+  }
+
   useEffect(() => {
-    if (!active) return
+    if (!active || !selectedRole) return
     return () => {
       flow.current?.abort()
       // Only cancel/revoke on unmount if an interactive authorization handshake
       // was still in progress; once ready/authorized, preserve the OAuth session
       // so reopening "Change network / rejoin" jumps straight to Step 2.
-      if (started.current && stageRef.current === 'authorize') {
-        started.current = false
-        void pairing('cancel').catch(() => {})
+      if (handshakeNeedsCleanupRef.current || stageRef.current === 'authorize') {
+        void pairing('cancel', { onlyIfPending: true }).catch(() => {})
       }
+      handshakeNeedsCleanupRef.current = false
+      started.current = false
+      hydratedRef.current = false
+      const hadStage = stageRef.current
+      stageRef.current = 'input'
+      if (hadStage !== 'input') setStage('input')
+      setResuming(false)
+      onStateChangeRef.current?.({ stage: 'input', busy: false, canJoin: false, selectedName: '' })
     }
-  }, [active])
+  }, [active, selectedRole])
 
   useEffect(() => {
-    if (!active || !resumeToSelect) {
-      setResuming(false)
-      return
-    }
+    if (!active || !selectedRole) return
+    if (hydratedRef.current || signedOutRef.current) return
     if (stageRef.current !== 'input') return
     const abort = new AbortController()
     setResuming(true)
     void (async () => {
       try {
         const { state } = await pairing<{ state: string }>('status', {}, abort.signal)
-        if (abort.signal.aborted || state !== 'ready') return
+        if (abort.signal.aborted || signedOutRef.current) return
+        if (state === 'pending' && authorizationUrl.trim() !== '') {
+          hydratedRef.current = true
+          started.current = true
+          handshakeNeedsCleanupRef.current = true
+          setError('')
+          setStage('authorize')
+          return
+        }
+        if (state !== 'ready') {
+          hydratedRef.current = true
+          setError('')
+          return
+        }
         const result = await pairing<{ networks: Network[] }>('networks', {}, abort.signal)
-        if (abort.signal.aborted) return
+        if (abort.signal.aborted || signedOutRef.current) return
         const profile = await pairing<{ email: string }>('profile', {}, abort.signal).catch(() => null)
-        if (abort.signal.aborted) return
+        if (abort.signal.aborted || signedOutRef.current) return
         setAccount(profile?.email ?? '')
         setNetworks(result.networks)
         const currentNetworkId = initialNetworkIdRef.current
@@ -282,21 +375,39 @@ export function PeerOAuthPairing({
         }
         setError('')
         started.current = true
+        handshakeNeedsCleanupRef.current = false
         setStage('select')
-      } catch {
+        hydratedRef.current = true
+      } catch (error) {
+        if (abort.signal.aborted || signedOutRef.current) return
+        if (isNotPeerRouteError(error)) {
+          hydratedRef.current = true
+          setError('')
+          setStage('input')
+          return
+        }
+        setError(isTransientPairingError(error) ? 'transient' : (pairingErrorCode(error) || 'failed'))
+        setStage('input')
       } finally {
-        if (!abort.signal.aborted) setResuming(false)
+        if (!abort.signal.aborted && !signedOutRef.current) setResuming(false)
       }
     })()
-    return () => abort.abort()
-  }, [active, resumeToSelect])
+    return () => {
+      abort.abort()
+      setResuming(false)
+    }
+  }, [active, selectedRole, resumeToSelect, hydrateAttempt])
 
   useEffect(() => {
-    if (active) onStep(stage === 'online' ? 2 : stage === 'select' || stage === 'joining' ? 1 : 0)
-  }, [active, onStep, stage])
+    if (active && selectedRole) onStep(stage === 'online' ? 2 : stage === 'select' || stage === 'joining' ? 1 : 0)
+  }, [active, selectedRole, onStep, stage])
 
   useEffect(() => {
-    if (!active || stage !== 'select' || selected === '') {
+    if (stage === 'select' || stage === 'online') handshakeNeedsCleanupRef.current = false
+  }, [stage])
+
+  useEffect(() => {
+    if (!active || !selectedRole || stage !== 'select' || selected === '') {
       setPreview(null)
       return
     }
@@ -335,10 +446,10 @@ export function PeerOAuthPairing({
         setPreview(samples)
       }).catch(() => { if (!abort.signal.aborted) setPreview([]) })
     return () => abort.abort()
-  }, [active, stage, selected, retest])
+  }, [active, selectedRole, stage, selected, retest])
 
   useEffect(() => {
-    if (!active || (stage !== 'authorize' && stage !== 'joining' && stage !== 'online')) return
+    if (!active || !selectedRole || (stage !== 'authorize' && stage !== 'joining' && stage !== 'online')) return
     const abort = new AbortController()
     let interval: ReturnType<typeof setTimeout> | undefined
     const deadline = Date.now() + 10 * 60_000
@@ -400,14 +511,14 @@ export function PeerOAuthPairing({
           interval = setTimeout(() => void poll(), 1000)
           return
         }
-        setError(err instanceof Error ? err.message : 'network')
+        setError(isTransientPairingError(err) ? 'transient' : (err instanceof Error ? err.message : 'network'))
         if (stage === 'online') onNetworkContextChange?.(null)
         setStage(stage === 'joining' || stage === 'online' ? 'select' : 'input')
       }
     }
     void poll()
     return () => { abort.abort(); if (interval !== undefined) clearTimeout(interval) }
-  }, [active, stage, selected])
+  }, [active, selectedRole, stage, selected])
 
   const run = useCallback(async (effect: () => Promise<void>) => {
     setBusy(true)
@@ -418,18 +529,74 @@ export function PeerOAuthPairing({
   }, [])
 
   const start = (mode: 'browser' | 'device') => {
+    signedOutRef.current = false
     onSelectRole?.()
     const browser = mode === 'browser' ? window.open('about:blank', '_blank') : null
     if (browser !== null) browser.opener = null
     void run(async () => {
       const abort = new AbortController()
       flow.current = abort
-      const close = () => browser?.close()
+      const close = () => { browser?.close() }
+      const detachClose = () => { abort.signal.removeEventListener('abort', close) }
       abort.signal.addEventListener('abort', close, { once: true })
       try {
         await prepare()
         if (abort.signal.aborted) return
+        // MF-13: after switching the row into Peer, probe the persisted OAuth
+        // session before starting a fresh handshake. A ready session resumes
+        // straight into network selection instead of being overwritten.
+        try {
+          const probe = await pairing<{ state: string }>('status', {}, abort.signal)
+          if (abort.signal.aborted) return
+          if (probe.state === 'ready') {
+            const result = await pairing<{ networks: Network[] }>('networks', {}, abort.signal)
+            if (abort.signal.aborted) return
+            const profile = await pairing<{ email: string }>('profile', {}, abort.signal).catch(() => null)
+            if (abort.signal.aborted) return
+            detachClose()
+            close()
+            setAccount(profile?.email ?? '')
+            setNetworks(result.networks)
+            const currentNetworkId = initialNetworkIdRef.current
+            const preselected = currentNetworkId !== undefined && result.networks.some((network) => network.id === currentNetworkId)
+              ? currentNetworkId
+              : (result.networks[0]?.id ?? '')
+            setSelected(preselected)
+            setPreferredRelayId(initialPreferredRelayIdRef.current ?? null)
+            if (result.networks.length === 0) {
+              setCreating(true)
+              setName((current) => current.trim() === '' ? t('wizard.peer.pairing.defaultNetworkName') : current)
+            } else {
+              setCreating(false)
+            }
+            setError('')
+            started.current = true
+            handshakeNeedsCleanupRef.current = false
+            hydratedRef.current = true
+            setStage('select')
+            return
+          }
+        } catch (probeError) {
+          if (abort.signal.aborted) return
+          detachClose()
+          close()
+          if (isNotPeerRouteError(probeError)) {
+            setError('')
+          } else if (isTransientPairingError(probeError)) {
+            setError('transient')
+          } else {
+            setError(pairingErrorCode(probeError) || 'failed')
+          }
+          setStage('input')
+          setResuming(false)
+          hydratedRef.current = false
+          return
+        }
         started.current = true
+        handshakeNeedsCleanupRef.current = true
+        setAuthorizationUrl('')
+        setUserCode('')
+        setCopiedCode(false)
         const result = await pairing<{ authorizationUrl: string; userCode?: string }>('start', { mode }, abort.signal)
         if (abort.signal.aborted) return
         if (browser !== null && !browser.closed) browser.location.replace(result.authorizationUrl)
@@ -437,9 +604,13 @@ export function PeerOAuthPairing({
         setUserCode(result.userCode ?? '')
         setCopiedCode(false)
         setStage('authorize')
-        abort.signal.removeEventListener('abort', close)
+        detachClose()
       } catch (err) {
+        started.current = false
+        if (!abort.signal.aborted && isDeterministicStartRejection(err)) handshakeNeedsCleanupRef.current = false
+        detachClose()
         close()
+        if (abort.signal.aborted) return
         throw err
       }
     })
@@ -452,6 +623,12 @@ export function PeerOAuthPairing({
       })
     }
     await pairing('cancel')
+    signedOutRef.current = true
+    hydratedRef.current = true
+    handshakeNeedsCleanupRef.current = false
+    setAuthorizationUrl('')
+    setUserCode('')
+    setCopiedCode(false)
     started.current = false
     setCreating(false)
     setRenaming('')
@@ -545,6 +722,17 @@ export function PeerOAuthPairing({
           <div className="zr-wizard-row" role="status">
             <span className="zr-wizard-spinner" aria-hidden="true" />
             <span>{t('wizard.peer.pairing.starting')}</span>
+          </div>
+        ) : transientError ? (
+          <div className="zr-wizard-formStack">
+            <button
+              type="button"
+              className="zr-wizard-btn zr-wizard-btnPrimary"
+              disabled={busy}
+              onClick={retryHydration}
+            >
+              {t('wizard.peer.pairing.retry')}
+            </button>
           </div>
         ) : (
         <>

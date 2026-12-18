@@ -34,7 +34,7 @@ import type { RelayClient, RelayHttpResult } from './relay-client.js'
 import { MAX_PAIRED_SERVERS } from './relay-pool.js'
 import type { RelayPool, RelayPoolEntryView } from './relay-pool.js'
 import { resolveDshVersion } from './relay-server.js'
-import { readPairingOAuth, writePairingOAuth } from './state-store.js'
+import { clearPairingOAuthIfMatches, readPairingOAuth, writePairingOAuth } from './state-store.js'
 import type { TelemetryClient } from './telemetry/client.js'
 import {
   HEX_16_RE,
@@ -194,6 +194,10 @@ export interface ClientHandlerOptions {
   getPeerNetworkOrigin?: () => string | undefined
   officialPairingOrigin?: string | undefined
   pairingStateFile?: string | undefined
+  /** Shared renewable pairing-credential manager. When supplied, every
+   * client handler (web + CLI IPC + VAPID sync) coordinates refreshes through
+   * this one instance instead of constructing a private client. */
+  pairingClient?: PairingOAuthClient | undefined
   getHostedDiagnostics?: () => Record<string, unknown> | undefined
   telemetry?: TelemetryClient | undefined
 }
@@ -792,8 +796,11 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
     load: () => readPairingOAuth(options.pairingStateFile!),
     save: (record: Parameters<typeof writePairingOAuth>[1]) => writePairingOAuth(options.pairingStateFile!, record),
     clear: () => writePairingOAuth(options.pairingStateFile!, undefined),
+    clearIfMatches: (expected: Parameters<typeof clearPairingOAuthIfMatches>[1]) => {
+      clearPairingOAuthIfMatches(options.pairingStateFile!, expected)
+    },
   }
-  const pairing = new PairingOAuthClient((url, init) => fetchImpl(String(url), init), pairingStorage)
+  const pairing = options.pairingClient ?? new PairingOAuthClient((url, init) => fetchImpl(String(url), init), pairingStorage)
   const resolveLang = (): 'zh' | 'en' => {
     const value = typeof options.lang === 'function' ? options.lang() : options.lang
     return value === 'en' ? 'en' : 'zh'
@@ -1604,7 +1611,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
               gateway: OFFICIAL_PAIRING_ORIGIN, deviceName: engine.pairingIdentity().deviceName, mode: body.mode,
             }) })
           } else if (body.action === 'status') {
-            responseJson(res, 200, { ok: true, ...pairing.status() })
+            responseJson(res, 200, { ok: true, ...await pairing.ensureReady() })
           } else if (body.action === 'networks') {
             responseJson(res, 200, { ok: true, networks: await pairing.networks() })
           } else if (body.action === 'profile') {

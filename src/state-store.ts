@@ -112,6 +112,17 @@ export interface PairingOAuthRecord {
   gateway: string
   token: string
   expiresAt: number
+  /** Long-lived OAuth refresh token (43-char base64url OPAQUE). Older
+   * gateways never issue one; its absence degrades cleanly to the historic
+   * single-token persistence mode. */
+  refreshToken?: string
+  /** Absolute epoch ms at which the refresh token idles out at the gateway. */
+  refreshExpiresAt?: number
+  /** Gateway grant/family id (16-64 hex), stable across token rotations. */
+  grantId?: string
+  /** Local write generation: every rotation that persists new credentials
+   * increments it so storage sync and stale writers can spot a newer write. */
+  generation?: number
 }
 
 export interface ZenRemoteStateFile {
@@ -236,6 +247,7 @@ function normalizePinnedPeers(value: unknown): Record<string, PinnedPeerKey> | u
 }
 
 const PAIRING_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/
+const PAIRING_GRANT_ID_PATTERN = /^[0-9a-fA-F]{16,64}$/
 
 function normalizePairingOAuth(value: unknown): PairingOAuthRecord | undefined {
   if (!isPlainObject(value)) return undefined
@@ -249,7 +261,20 @@ function normalizePairingOAuth(value: unknown): PairingOAuthRecord | undefined {
   } catch {
     return undefined
   }
-  return { gateway, token, expiresAt }
+  const record: PairingOAuthRecord = { gateway, token, expiresAt }
+  if (typeof value.refreshToken === 'string' && PAIRING_TOKEN_PATTERN.test(value.refreshToken)) {
+    record.refreshToken = value.refreshToken
+  }
+  if (isFiniteNumber(value.refreshExpiresAt) && value.refreshExpiresAt >= 0) {
+    record.refreshExpiresAt = value.refreshExpiresAt
+  }
+  if (typeof value.grantId === 'string' && PAIRING_GRANT_ID_PATTERN.test(value.grantId)) {
+    record.grantId = value.grantId
+  }
+  if (typeof value.generation === 'number' && Number.isInteger(value.generation) && value.generation >= 0) {
+    record.generation = value.generation
+  }
+  return record
 }
 
 function clampTelemetryCounter(value: unknown): number {
@@ -832,6 +857,34 @@ export function readPairingOAuth(filePath: string): PairingOAuthRecord | undefin
 
 export function writePairingOAuth(filePath: string, record: PairingOAuthRecord | undefined): void {
   writeStateFile(filePath, (current) => ({ ...current, version: 1, pairingOAuth: record }))
+}
+
+function samePairingOAuthSnapshot(
+  actual: PairingOAuthRecord | undefined,
+  expected: PairingOAuthRecord,
+): boolean {
+  if (actual === undefined) return false
+  return actual.gateway === expected.gateway
+    && actual.token === expected.token
+    && actual.expiresAt === expected.expiresAt
+    && actual.refreshToken === expected.refreshToken
+    && actual.refreshExpiresAt === expected.refreshExpiresAt
+    && actual.grantId === expected.grantId
+    && (actual.generation ?? 0) === (expected.generation ?? 0)
+}
+
+/** Atomically clear `pairingOAuth` only when the record still matches the
+ * complete expected snapshot. The comparison runs inside writeStateFile's
+ * single read/modify/atomic-replace door so a stale expiry timer can never
+ * delete a newer external record with different expiry/grant fields. */
+export function clearPairingOAuthIfMatches(filePath: string, expected: PairingOAuthRecord): boolean {
+  let matched = false
+  writeStateFile(filePath, (current) => {
+    if (!samePairingOAuthSnapshot(current.pairingOAuth, expected)) return current
+    matched = true
+    return { ...current, version: 1, pairingOAuth: undefined }
+  })
+  return matched
 }
 
 export function readTelemetryState(filePath: string): {

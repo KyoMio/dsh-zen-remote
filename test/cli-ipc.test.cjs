@@ -553,7 +553,7 @@ test('接线端到端：连续两次 index.apply 切换 host -> client，socket 
   process.env.DSH_HOME = home
   try {
     index.apply(ctx, { role: 'host' })
-    assert.equal(effects.length, 3, 'host 仍是三个顶层 effect（IPC 没有新增）')
+    assert.equal(effects.length, 4, 'host 是四个顶层 effect（桥、sweeper、OAuth 后台续签、IPC/重启 watcher）')
     const sockPath = path.join(home, 'zen-remote-cli.sock')
     await waitFor(() => fs.existsSync(sockPath), 3000, 'bound after the first apply')
     const ping1 = await sockRequest(sockPath, 'GET', ipc.CLI_PING_ROUTE)
@@ -561,8 +561,8 @@ test('接线端到端：连续两次 index.apply 切换 host -> client，socket 
 
     // 行 2（client）：cordis 真实顺序是新行 apply 先跑、旧行 disposer 后跑。
     index.apply(ctx, { role: 'client' })
-    assert.equal(effects.length, 8, 'client 加五个（桥、池、设备名、重启 watcher、fallback 定时器）')
-    const oldRowDisposer = effects[2]
+    assert.equal(effects.length, 10, 'client 加六个（桥、池、设备名、fallback 定时器、OAuth 后台续签、重启 watcher）')
+    const oldRowDisposer = effects[3]
     assert.equal(typeof oldRowDisposer, 'function')
     oldRowDisposer()
     await sleep(ipc.CLI_CLOSE_GRACE_MS + 50)
@@ -572,7 +572,7 @@ test('接线端到端：连续两次 index.apply 切换 host -> client，socket 
     assert.equal(body2.role, 'client', 'ping immediately reflects the new role')
     assert.equal(body2.serves, false)
     assert.equal(body2.connects, true)
-    for (const disposer of effects.slice(3)) disposer()
+    for (const disposer of [effects[0], effects[1], effects[2], ...effects.slice(4)]) disposer()
   } finally {
     cleanup(home)
     if (savedHome === undefined) delete process.env.DSH_HOME

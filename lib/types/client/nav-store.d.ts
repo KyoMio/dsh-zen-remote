@@ -30,7 +30,7 @@ export declare function readSavedWorkspace(): WorkspaceFilter;
 export declare function writeSavedWorkspace(workspace: WorkspaceFilter): void;
 export declare function readSavedWorkspaceTitle(): string | undefined;
 export declare function writeSavedWorkspaceTitle(title: string | undefined): void;
-export declare function createNavStore(): import("@deepseek-ai/dsh-client-ui-slots/client").StoreHandle<{
+export declare function createNavStore(): import("@deepseek-ai/dsh-client-store").StoreHandle<{
     view: MobileView;
     workspace: WorkspaceFilter;
 }, {

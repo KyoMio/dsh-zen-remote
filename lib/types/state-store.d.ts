@@ -85,6 +85,17 @@ export interface PairingOAuthRecord {
     gateway: string;
     token: string;
     expiresAt: number;
+    /** Long-lived OAuth refresh token (43-char base64url OPAQUE). Older
+     * gateways never issue one; its absence degrades cleanly to the historic
+     * single-token persistence mode. */
+    refreshToken?: string;
+    /** Absolute epoch ms at which the refresh token idles out at the gateway. */
+    refreshExpiresAt?: number;
+    /** Gateway grant/family id (16-64 hex), stable across token rotations. */
+    grantId?: string;
+    /** Local write generation: every rotation that persists new credentials
+     * increments it so storage sync and stale writers can spot a newer write. */
+    generation?: number;
 }
 export interface ZenRemoteStateFile {
     version: 1;
@@ -275,6 +286,11 @@ export type VerifyOrPinPeerKeyResult = {
 };
 export declare function readPairingOAuth(filePath: string): PairingOAuthRecord | undefined;
 export declare function writePairingOAuth(filePath: string, record: PairingOAuthRecord | undefined): void;
+/** Atomically clear `pairingOAuth` only when the record still matches the
+ * complete expected snapshot. The comparison runs inside writeStateFile's
+ * single read/modify/atomic-replace door so a stale expiry timer can never
+ * delete a newer external record with different expiry/grant fields. */
+export declare function clearPairingOAuthIfMatches(filePath: string, expected: PairingOAuthRecord): boolean;
 export declare function readTelemetryState(filePath: string): {
     telemetrySalt?: string;
     telemetryPrompted: boolean;

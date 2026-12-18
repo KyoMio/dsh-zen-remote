@@ -610,6 +610,8 @@ export declare const zh: {
     readonly 'wizard.peer.pairing.denied': "授权或入网请求已被拒绝。";
     readonly 'wizard.peer.pairing.unavailable': "此网关不支持浏览器授权。请使用自建网关或邀请链接加入。";
     readonly 'wizard.peer.pairing.failed': "操作未完成，请检查网关地址与连接后重试。";
+    readonly 'wizard.peer.pairing.transient': "网络暂时不可用，已保留当前登录状态，请重试。";
+    readonly 'wizard.peer.pairing.retry': "重试";
     readonly 'wizard.peer.pairing.unreachable': "不可达";
     readonly 'wizard.peer.pairing.title': "使用 OAuth 接入";
     readonly 'wizard.peer.pairing.officialBadge': "{host} 官方接入";

@@ -53,12 +53,13 @@ import { startRestartWatcher } from './restart-watcher.js'
 import { handleShareExport, SHARE_EXPORT_ROUTE } from './share-export.js'
 import { createShareStore } from './share-store.js'
 import { createRelayPool } from './relay-pool.js'
-import { ensurePeerIdentity, readPairingOAuth, readPeerNetwork } from './state-store.js'
+import { clearPairingOAuthIfMatches, ensurePeerIdentity, readPairingOAuth, readPeerNetwork, writePairingOAuth } from './state-store.js'
 import { OFFICIAL_PAIRING_ORIGIN } from './official-pairing-origin.js'
 import type { RelayPool } from './relay-pool.js'
 import { createPeerEngine } from './peer/engine.js'
 import type { PeerEngine } from './peer/engine.js'
 import { PairingOAuthClient } from './peer/pairing-oauth.js'
+import type { PairingOAuthStorage } from './peer/pairing-oauth.js'
 import { HostedDirectBridge, type HostedDirectSignalRequest, type HostedDirectSignalResponse } from './hosted-pwa/direct-bridge.js'
 import { HostedPwaManager, isOfficialGatewayOrigin } from './hosted-pwa/manager.js'
 import type { HostedPwaGuidance } from './hosted-pwa/guidance.js'
@@ -256,6 +257,42 @@ let bridgeRegistry: BridgeRegistry | undefined
 /** The live bridge registry, if a plugin row is currently applied. */
 export function getBridgeRegistry(): BridgeRegistry | undefined {
   return bridgeRegistry
+}
+
+interface SharedPairingClientEntry {
+  client: PairingOAuthClient
+  refs: number
+}
+const sharedPairingClients = new Map<string, SharedPairingClientEntry>()
+
+/** MF-03: overlapping apply() rows (hot reload) share ONE credential manager
+ * per normalized state file; the client is disposed only when the last row
+ * generation releases it. */
+function acquireSharedPairingClient(
+  stateFile: string,
+  storage: PairingOAuthStorage,
+): { client: PairingOAuthClient; release: () => void } {
+  let entry = sharedPairingClients.get(stateFile)
+  if (entry === undefined) {
+    entry = { client: new PairingOAuthClient((url, init) => fetch(url, init), storage), refs: 0 }
+    sharedPairingClients.set(stateFile, entry)
+  }
+  entry.refs += 1
+  const owned = entry
+  let released = false
+  return {
+    client: owned.client,
+    release: () => {
+      if (released) return
+      released = true
+      const current = sharedPairingClients.get(stateFile)
+      if (current !== owned) return
+      owned.refs -= 1
+      if (owned.refs > 0) return
+      sharedPairingClients.delete(stateFile)
+      owned.client.dispose()
+    },
+  }
 }
 
 /** Host half config. Every field below arrives through the loader as a
@@ -1008,6 +1045,18 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
    * historic owner of the stop — never fires). */
   const cliManagedChildren: Array<{ stop(): void }> = []
   const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+  // One shared renewable OAuth credential manager for this row generation:
+  // the serving half's VAPID auto-fill, the web client routes and the CLI IPC
+  // delegate all coordinate through the same single-flight refresh lock and
+  // the same atomic state-file writer.
+  const sharedPairingStateFile = resolve(home, 'zen-remote-state.json')
+  const sharedPairingLease = acquireSharedPairingClient(sharedPairingStateFile, {
+    load: () => readPairingOAuth(sharedPairingStateFile),
+    save: (record) => { writePairingOAuth(sharedPairingStateFile, record) },
+    clear: () => { writePairingOAuth(sharedPairingStateFile, undefined) },
+    clearIfMatches: (expected) => { clearPairingOAuthIfMatches(sharedPairingStateFile, expected) },
+  })
+  const sharedPairingClient = sharedPairingLease.client
   // PG-8: the peer role runs BOTH halves, so the connects branch needs two
   // facts the serves branch owns — the relay secret (the marking header the
   // mux stamps onto every inbound virtual request) and the live relay
@@ -1025,6 +1074,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   let servingHostedVapidSubject: (() => string | undefined) | undefined
   let oauthVapidSubject: string | undefined
   let confirmedOAuthVapid: string | undefined
+  let possibleAppliedOAuthVapidKeys = new Set<string>()
   let oauthVapidMaybeDirty = false
   let oauthVapidWritePending = false
   let gatewayInstanceGen = 0
@@ -1532,13 +1582,10 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // route. Nothing writes back to the row or config file, so the restart
     // watcher's fingerprint stays put and the gateway (plus any live hosted
     // TLS stream) is never restarted.
-    const oauthVapidStateFile = join(home, 'zen-remote-state.json')
-    const oauthVapidClient = new PairingOAuthClient((url, init) => fetch(url, init), {
-      load: () => readPairingOAuth(oauthVapidStateFile),
-      save: () => {},
-      clear: () => {},
-    })
-    const oauthRecordKey = (record: { gateway: string; token: string }): string => `${record.gateway}|${record.token}`
+    const oauthVapidStateFile = sharedPairingStateFile
+    const oauthVapidClient = sharedPairingClient
+    const oauthRecordKey = (record: { gateway: string; token: string; grantId?: string }): string =>
+      `${record.gateway}|${record.grantId ?? record.token}`
     const vapidConfigBlocksOAuth = (): boolean => {
       const resolved = resolveConfig(config, readFileConfig(), process.env)
       return resolved.sources.vapidSubject !== 'default' && isRoutableVapidSubject(resolved.values.vapidSubject)
@@ -1571,7 +1618,6 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       oauthProfileInFlight = undefined
       oauthVapidSyncQueued = false
       oauthVapidWritePending = false
-      oauthVapidClient.reset()
     }
     const confirmedGatewayBinding = (): { key: string; port: number } | undefined => {
       if (gatewayBindingKey === undefined) return undefined
@@ -1615,9 +1661,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         let desired: string | undefined
         let desiredKey: string | undefined
         if (!configBlocksOAuthAtStart) {
+          const readiness = await oauthVapidClient.ensureReady({ respectBackoff: true })
+          if (!servingVapidAlive) return true
           const record = readPairingOAuth(oauthVapidStateFile)
           const nowMs = Date.now()
-          if (record !== undefined && record.expiresAt > nowMs) {
+          if (readiness.state === 'ready' && record !== undefined && record.expiresAt > nowMs) {
             const key = oauthRecordKey(record)
             desiredKey = key
             if (oauthProfileCache !== undefined && oauthProfileCache.key !== key) {
@@ -1625,7 +1673,6 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
               oauthVapidSubject = undefined
             }
             if (oauthProfileInFlight !== undefined && oauthProfileInFlight.key !== key) {
-              oauthVapidClient.reset()
               oauthProfileInFlight = undefined
             }
             if (oauthProfileCache !== undefined && oauthProfileCache.key === key && oauthProfileCache.email !== undefined) {
@@ -1635,11 +1682,10 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             } else if (oauthProfileInFlight !== undefined && oauthProfileInFlight.key === key) {
               return true
             } else {
-              oauthVapidClient.reset()
               const requestId = ++oauthProfileRequestSeq
               oauthProfileInFlight = { key, requestId }
               try {
-                const profile = await oauthVapidClient.profile()
+                const profile = await oauthVapidClient.profile({ respectBackoff: true })
                 if (
                   servingVapidAlive
                   && oauthProfileRequestSeq === requestId
@@ -1680,10 +1726,31 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
                 desired = oauthProfileCache.email === undefined ? undefined : vapidSubjectFromEmail(oauthProfileCache.email)
               }
             }
+          } else if (readiness.state === 'ready' && record !== undefined) {
+            const currentKey = oauthRecordKey(record)
+            if (possibleAppliedOAuthVapidKeys.size === 1 && possibleAppliedOAuthVapidKeys.has(currentKey)) {
+              // Access token expired for the same applied identity while the
+              // refresh path is in backoff: keep the last applied VAPID
+              // subject, never hammer /token or /profile on the 5s poll.
+              if (oauthProfileInFlight !== undefined) {
+                oauthProfileRequestSeq += 1
+                oauthProfileInFlight = undefined
+              }
+              return true
+            }
+            // The persisted account switched (A -> B), or an older identity
+            // may still be applied while B is in refresh backoff: clear any
+            // possibly applied VAPID contact immediately, without bypassing
+            // B's backoff or fetching /profile.
+            oauthProfileCache = undefined
+            oauthVapidSubject = undefined
+            if (oauthProfileInFlight !== undefined) {
+              oauthProfileRequestSeq += 1
+              oauthProfileInFlight = undefined
+            }
           } else {
             oauthProfileCache = undefined
             if (oauthProfileInFlight !== undefined) {
-              oauthVapidClient.reset()
               oauthProfileRequestSeq += 1
               oauthProfileInFlight = undefined
             }
@@ -1697,7 +1764,10 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         const configBlocksOAuthNow = vapidConfigBlocksOAuth()
         if (configBlocksOAuthNow) desired = undefined
         const currentRecordNow = readPairingOAuth(oauthVapidStateFile)
-        const currentKeyNow = currentRecordNow !== undefined && currentRecordNow.expiresAt > Date.now()
+        const currentStatusNow = oauthVapidClient.status()
+        const currentKeyNow = currentStatusNow.state === 'ready'
+          && currentRecordNow !== undefined
+          && currentRecordNow.expiresAt > Date.now()
           ? oauthRecordKey(currentRecordNow)
           : undefined
         // The account or config moved while this run was awaiting the profile;
@@ -1711,9 +1781,18 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         if (binding === undefined) return true
 
         if (desired !== undefined) {
-          if (confirmedOAuthVapid === desired && !oauthVapidMaybeDirty) return true
+          if (desiredKey === undefined) return false
+          if (
+            confirmedOAuthVapid === desired
+            && !oauthVapidMaybeDirty
+            && possibleAppliedOAuthVapidKeys.size === 1
+            && possibleAppliedOAuthVapidKeys.has(desiredKey)
+          ) {
+            return true
+          }
           oauthVapidMaybeDirty = true
           oauthVapidWritePending = true
+          possibleAppliedOAuthVapidKeys.add(desiredKey)
           let result: Awaited<ReturnType<typeof postVapidSubject>>
           try {
             result = await postVapidSubject(binding, { vapidSubject: desired, source: 'oauth-auto' })
@@ -1737,12 +1816,13 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           }
           if (oauthVapidSubject !== desired) return false
           confirmedOAuthVapid = desired
+          possibleAppliedOAuthVapidKeys = new Set([desiredKey])
           oauthVapidMaybeDirty = false
           ring.push('info', 'vapid subject auto-filled from the official account email')
           return true
         }
 
-        if (confirmedOAuthVapid === undefined && !oauthVapidMaybeDirty) return true
+        if (confirmedOAuthVapid === undefined && possibleAppliedOAuthVapidKeys.size === 0 && !oauthVapidMaybeDirty) return true
         oauthVapidMaybeDirty = true
         oauthVapidWritePending = true
         let clearResult: Awaited<ReturnType<typeof postVapidSubject>>
@@ -1755,9 +1835,13 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         if (gatewayBindingKey !== binding.key) return true
         if (!clearResult.ok || clearResult.vapidSubjectStatus === 'oauth-auto') return false
         confirmedOAuthVapid = undefined
+        possibleAppliedOAuthVapidKeys.clear()
         oauthVapidMaybeDirty = false
         const afterClearRecord = readPairingOAuth(oauthVapidStateFile)
-        const afterClearKey = afterClearRecord !== undefined && afterClearRecord.expiresAt > Date.now()
+        const afterClearStatus = oauthVapidClient.status()
+        const afterClearKey = afterClearStatus.state === 'ready'
+          && afterClearRecord !== undefined
+          && afterClearRecord.expiresAt > Date.now()
           ? oauthRecordKey(afterClearRecord)
           : undefined
         if (vapidConfigBlocksOAuth() !== configBlocksOAuthNow || afterClearKey !== currentKeyNow) {
@@ -3271,6 +3355,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       getPeerNetwork: () => readPeerNetwork(clientStateFile),
       getPeerNetworkOrigin: () => readPeerNetwork(clientStateFile)?.gatewayHttpOrigin,
       pairingStateFile: clientStateFile,
+      pairingClient: sharedPairingClient,
       getPluginBridgeStatusForServer: pluginBridgeStatusFor,
       getIntercept: interceptDiagnostics,
       getFetchRouteIntercept: fetchRouteDiagnostics,
@@ -3347,6 +3432,12 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       logWarn('dsh-zen-remote: plugin row reload failed: %s', message(error))
     }
   }
+  ctx.effect(() => {
+    sharedPairingClient.startBackgroundRenewal()
+    return () => {
+      sharedPairingLease.release()
+    }
+  }, 'dsh-zen-remote: oauth background renewal')
   ctx.effect(() => {
     const watcher = startRestartWatcher({
       getValues: () => getConfig().values,
