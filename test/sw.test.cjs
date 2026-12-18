@@ -3688,6 +3688,9 @@ test('sw: 160/161/256-entry cold batches and incremental failure fallback recove
         if (mode === 'delta-fail') {
           return new Response('unavailable', { status: 503, headers: { 'Content-Type': 'text/plain' } })
         }
+        if (mode === 'delta-partial-fail' && deltaCalls === 2) {
+          return new Response('unavailable', { status: 503, headers: { 'Content-Type': 'text/plain' } })
+        }
         return partsResponse(requested, requested.map((e) => parts[e.id]))
       }
       if (u.startsWith(ORIGIN + '/plugins/??')) {
@@ -3740,6 +3743,11 @@ test('sw: 160/161/256-entry cold batches and incremental failure fallback recove
   assert.strictEqual(fallback256.comboGets, 0)
   assert.strictEqual(fallback256.deltaCalls, 1)
   assert.strictEqual(fallback256.singleCalls, 56, 'the failed delta falls back to direct parts for the remaining misses')
+  const partial256 = await runScenario(256, 'delta-partial-fail')
+  assert.strictEqual(partial256.comboGets, 0, 'the fallback never sends an oversized whole-combo request')
+  assert.strictEqual(partial256.deltaCalls, 2)
+  assert.strictEqual(partial256.singleCalls, 96, 'only the failed 96-entry chunk is fetched directly')
+  assert.ok(partial256.deltaSizes.every((s) => s.count <= 160 && s.bytes <= 8192))
 })
 
 test('sw: a cold-start 304 cached launch waits for WS ready before prewarming, with a 10s fallback', async () => {
@@ -3941,4 +3949,597 @@ test('offline.html: consecutive auto retries keep backoff and synchronous naviga
   assert.match(thrown.nodes['[data-shadow-poll]'].textContent, /仍无法连接/)
   assert.ok(thrown.winTimers.every((t) => t.cleared), 'the pending retry timeout is cleared on synchronous throw')
   assert.ok(thrown.autoTimers.some((t) => !t.cleared), 'automatic reconnect reschedules after the throw')
+})
+
+test('sw: a late stale retry or handoff 401 cannot clear caches created after re-pairing', async () => {
+  for (const path of ['/?__dsh_pwa_retry=1', '/lan-gate/pwa-handoff?t=old&__dsh_pwa_retry=1']) {
+    let resolvePending = null
+    const pendingFetch = new Promise((resolve) => { resolvePending = resolve })
+    const sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u.startsWith(ORIGIN + '/?') || u.startsWith(ORIGIN + '/lan-gate/pwa-handoff')) return pendingFetch
+      if (u === ORIGIN + '/') {
+        return new Response('unauthorized', { status: 401, headers: { 'Content-Type': 'text/plain' } })
+      }
+      return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
+    })
+    const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+    await navCache.put('/__dsh_app_shell__', new Response(
+      '<!doctype html><html><head></head><body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>',
+      { headers: { 'Content-Type': 'text/html; charset=utf-8', 'X-DSH-SW-Shell': '1', 'X-DSH-SW-Assets': '', ETag: 'W/"old-pair"' } }
+    ))
+    const oldNav = dispatchFetch(sw, { method: 'GET', url: ORIGIN + path, mode: 'navigate' })
+    await new Promise((resolve) => setImmediate(resolve))
+    let warmDone
+    sw.listeners.message({ data: { type: 'dsh-warm-shell' }, waitUntil: (p) => { warmDone = p } })
+    await warmDone
+    assert.ok(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'revalidation 401 performs auth loss')
+    const authLostCount = sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length
+    const newCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+    await newCache.put('/__dsh_app_shell__', new Response('new-pair-shell', {
+      headers: { 'Content-Type': 'text/html; charset=utf-8', 'X-DSH-SW-Shell': '1', 'X-DSH-SW-Assets': '' }
+    }))
+    resolvePending(new Response('late-server-401', { status: 401, headers: { 'Content-Type': 'text/plain' } }))
+    const lateRes = await oldNav
+    assert.strictEqual(lateRes.status, 401)
+    assert.strictEqual(await lateRes.text(), '', 'the orphaned navigation gets the internal stale response')
+    assert.strictEqual(
+      sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length,
+      authLostCount,
+      'late stale 401 does not broadcast a second auth-lost for ' + path
+    )
+    const kept = await (await sw.caches.open('dsh-mobile-pwa-nav-v6')).match('/__dsh_app_shell__')
+    assert.ok(kept, 'the new pairing NAV_CACHE stays for ' + path)
+    assert.strictEqual(await kept.text(), 'new-pair-shell')
+  }
+})
+
+test('sw: a handoff 303 followed by a fast 503 during auth recovery never releases cached scripts', async () => {
+  const oldPage = '<!doctype html><html><head><script type="module" src="/assets/index-OldScript1.js"></script></head>' +
+    '<body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>'
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      if (rootCalls === 1) return new Response('unauthorized', { status: 401, headers: { 'Content-Type': 'text/plain' } })
+      return new Response('down', { status: 503, headers: { 'Content-Type': 'text/plain' } })
+    }
+    if (u.startsWith(ORIGIN + '/lan-gate/pwa-handoff')) return new Response(null, { status: 303 })
+    return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  await navCache.put('/__dsh_app_shell__', new Response(oldPage, {
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'X-DSH-SW-Shell': '1',
+      'X-DSH-SW-Assets': '',
+      ETag: 'W/"auth-fast-fail"'
+    }
+  }))
+  const res = await dispatchFetch(sw, {
+    method: 'GET',
+    url: ORIGIN + '/lan-gate/pwa-handoff?t=tok',
+    mode: 'navigate'
+  }).waitUntilDone()
+  const body = await res.text()
+  assert.ok(!body.includes('index-OldScript1.js'), 'a fast 503 after handoff recovery never releases old scripts')
+  assert.strictEqual((body.match(/<script/gi) || []).length, 1, 'only the retry redirect script remains')
+  assert.match(body, /__dsh_pwa_retry=1/)
+  assert.ok(sw.clientMessages.some((m) => m.type === 'dsh-pwa-revalidation-status' && m.status === 'unreachable'))
+  assert.ok(!sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'))
+  assert.ok(rootCalls >= 2, 'handoff recovery rechecked the root')
+})
+
+test('sw: a changing or timing-less 304 advances the launch generation so older writes cannot overwrite NAV_CACHE', async () => {
+  const cachedShell = '<!doctype html><html><head><script type="module" src="/assets/index-HashOne1.js"></script></head>' +
+    '<body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>'
+  const retryShell = '<!doctype html><html><head><script type="module" src="/assets/index-OldRetry1.js"></script></head>' +
+    '<body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>'
+  let resolveRetry = null
+  let retryStartedResolve = null
+  const retryStarted = new Promise((resolve) => { retryStartedResolve = resolve })
+  const retryPending = new Promise((resolve) => { resolveRetry = resolve })
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/?__dsh_pwa_retry=1') {
+      retryStartedResolve()
+      return retryPending
+    }
+    if (u === ORIGIN + '/') {
+      const inm = req && req.headers && typeof req.headers.get === 'function' ? req.headers.get('if-none-match') : null
+      if (inm === 'W/"seq304"') return new Response(null, { status: 304, headers: { ETag: 'W/"seq304"' } })
+      return new Response(cachedShell, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"seq304"' }
+      })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  await navCache.put('/__dsh_app_shell__', new Response(cachedShell, {
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'X-DSH-SW-Shell': '1',
+      'X-DSH-SW-Assets': '',
+      ETag: 'W/"seq304"'
+    }
+  }))
+  const oldRetry = dispatchFetch(sw, {
+    method: 'GET',
+    url: ORIGIN + '/?__dsh_pwa_retry=1',
+    mode: 'navigate'
+  })
+  await retryStarted
+  const launch = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  assert.strictEqual(launch.status, 200)
+  await launch.text()
+  resolveRetry(new Response(retryShell, {
+    status: 200,
+    headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"old-retry"' }
+  }))
+  const retryRes = await oldRetry.waitUntilDone()
+  assert.strictEqual(retryRes.status, 200)
+  await retryRes.text()
+  const kept = await navCache.match('/__dsh_app_shell__')
+  assert.ok(kept)
+  assert.strictEqual(kept.headers.get('etag'), 'W/"seq304"', 'the timing-less 304 advanced the committed generation')
+  assert.ok((await kept.text()).includes('index-HashOne1.js'), 'the older retry launch cannot overwrite the newer 304 shell')
+})
+
+test('sw: a failed conflict-recheck commit suppresses entry-changed and shell-updated broadcasts', async () => {
+  const entry = { id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }
+  const manifest = {
+    rev: 'g-conflict-fail',
+    entries: [entry],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const comboUrl = ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111'
+  let rootCalls = 0
+  const options = {}
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      return new Response(manifestHtml(manifest), {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"conflict-' + rootCalls + '"' }
+      })
+    }
+    if (u === comboUrl) {
+      return new Response('{"ok":false,"reason":"manifest-mismatch"}', {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  }, options)
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  sw.clientMessages.length = 0
+  options.failNavWrite = true
+  const res = await dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(res.status, 409)
+  assert.ok(rootCalls >= 2, 'the 409 conflict triggered a shell recheck')
+  assert.ok(!sw.clientMessages.some((m) => m.type === 'dsh-pwa-entry-changed'), 'a failed commit must not emit entry-changed')
+  assert.ok(!sw.clientMessages.some((m) => m.type === 'dsh-pwa-shell-updated'), 'a failed commit must not emit shell-updated')
+})
+
+test('sw: ok-parts keeps safe headers and stream caps abort oversized responses early', async () => {
+  const entry = { id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }
+  const manifest = {
+    rev: 'g-headers',
+    entries: [entry],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const comboUrl = ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111'
+  const partBody = '/*part-a*/'
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    }
+    if (u === comboUrl) {
+      return new Response(partBody, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/javascript; charset=utf-8',
+          'Cache-Control': 'public, max-age=31536000, immutable',
+          'X-Content-Type-Options': 'nosniff',
+          'X-DSH-Part-Meta': JSON.stringify([{ id: entry.id, rev: entry.rev }]),
+          'X-DSH-Part-Lengths': String(Buffer.byteLength(partBody))
+        }
+      })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const headersRes = await dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(headersRes.status, 200)
+  assert.strictEqual(await headersRes.text(), partBody)
+  assert.strictEqual(headersRes.headers.get('cache-control'), 'public, max-age=31536000, immutable')
+  assert.strictEqual(headersRes.headers.get('x-content-type-options'), 'nosniff')
+  assert.strictEqual(headersRes.headers.get('x-dsh-part-meta'), null)
+  assert.strictEqual(headersRes.headers.get('x-dsh-part-lengths'), null)
+
+  // Single-part stream cap: declared length is 4 bytes, stream emits 16 bytes and must be cancelled early.
+  const entries = Array.from({ length: 5 }, (_, i) => ({
+    id: 'pkg-' + i,
+    rev: (i + 1).toString(16).padStart(8, '0'),
+    url: 'plugins/??pkg-' + i + '/client.js&rev=' + (i + 1).toString(16).padStart(8, '0')
+  }))
+  const batchPath = '/plugins/??' + entries.map((e) => e.id + '/client.js').join(',') + '&rev=ca000001'
+  const batchUrl = ORIGIN + batchPath
+  const multiManifest = {
+    rev: 'g-cap',
+    entries,
+    batches: [{ phase: 'application', url: batchPath, rev: 'ca000001', entries: entries.map((e) => e.id) }]
+  }
+  let singleCanceled = false
+  const swSingle = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      return new Response(manifestHtml(multiManifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    }
+    if (u === batchUrl) {
+      return new Response('unavailable', { status: 500, headers: { 'Content-Type': 'text/plain' } })
+    }
+    if (u.includes('pkg-4/client.js')) {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('12345678'))
+          controller.enqueue(new TextEncoder().encode('abcdefgh'))
+        },
+        cancel() { singleCanceled = true }
+      })
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/javascript; charset=utf-8',
+          'X-DSH-Part-Meta': JSON.stringify([{ id: entries[4].id, rev: entries[4].rev }]),
+          'X-DSH-Part-Lengths': '4'
+        }
+      })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  await dispatchFetch(swSingle, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const pluginCache = await swSingle.caches.open('dsh-mobile-pwa-plugins-v1')
+  for (const entry of entries.slice(0, 4)) {
+    await pluginCache.put(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev,
+      new Response('/*' + entry.id + '*/', { headers: { 'Content-Type': 'text/javascript' } }))
+  }
+  const capped = await dispatchFetch(swSingle, { method: 'GET', url: batchUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(capped.status, 500, 'the oversized single part is rejected and not served as an empty 200')
+  await capped.text()
+  assert.strictEqual(singleCanceled, true, 'single-part streaming cap cancels the response before reading it all')
+
+  // Delta stream cap: declared lengths total 9 bytes, stream emits 64 bytes and must be cancelled early.
+  const deltaEntries = Array.from({ length: 8 }, (_, i) => ({
+    id: 'dpkg-' + i,
+    rev: (i + 1).toString(16).padStart(8, '0'),
+    url: 'plugins/??dpkg-' + i + '/client.js&rev=' + (i + 1).toString(16).padStart(8, '0')
+  }))
+  const missingDeltaEntries = deltaEntries.slice(5)
+  const deltaBatchPath = '/plugins/??' + deltaEntries.map((e) => e.id + '/client.js').join(',') + '&rev=ca000002'
+  const deltaUrl = ORIGIN + deltaBatchPath
+  const deltaManifest = {
+    rev: 'g-delta-cap',
+    entries: deltaEntries,
+    batches: [{ phase: 'application', url: deltaBatchPath, rev: 'ca000002', entries: deltaEntries.map((e) => e.id) }]
+  }
+  let deltaCanceled = false
+  let deltaSingleCalls = 0
+  const swDelta = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      return new Response(manifestHtml(deltaManifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    }
+    if (u === ORIGIN + '/lan-gate/plugin-delta') {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new Uint8Array(64).fill(65))
+          controller.enqueue(new Uint8Array(64).fill(66))
+        },
+        cancel() { deltaCanceled = true }
+      })
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/javascript; charset=utf-8',
+          'X-DSH-Part-Meta': JSON.stringify(missingDeltaEntries.map((e) => ({ id: e.id, rev: e.rev }))),
+          'X-DSH-Part-Lengths': '1,1,1'
+        }
+      })
+    }
+    if (u.startsWith(ORIGIN + '/plugins/??')) {
+      deltaSingleCalls += 1
+      const rest = u.slice(ORIGIN.length + '/plugins/??'.length)
+      const id = rest.split('/client.js')[0]
+      return new Response('/*' + id + '*/', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  await dispatchFetch(swDelta, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const deltaCache = await swDelta.caches.open('dsh-mobile-pwa-plugins-v1')
+  for (const entry of deltaEntries.slice(0, 5)) {
+    await deltaCache.put(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev,
+      new Response('/*' + entry.id + '*/', { headers: { 'Content-Type': 'text/javascript' } }))
+  }
+  const deltaRes = await dispatchFetch(swDelta, { method: 'GET', url: deltaUrl, mode: 'cors' }).waitUntilDone()
+  assert.strictEqual(deltaRes.status, 200, 'a capped delta falls back to direct parts and still recovers')
+  assert.strictEqual(await deltaRes.text(), deltaEntries.map((e) => '/*' + e.id + '*/').join('\n;\n'))
+  assert.strictEqual(deltaCanceled, true, 'delta streaming cap cancels the oversized stream early')
+  assert.strictEqual(deltaSingleCalls, 3, 'only the three missing entries are fetched directly')
+})
+
+test('sw: full launch version identity (URLs + bootSig + etag) drives shell-updated on validation and retry writes', async () => {
+  const makeManifest = (rev) => ({
+    rev,
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  })
+  const htmlFor = (rev) => manifestHtml(makeManifest(rev))
+  let current = { html: htmlFor('g1'), etag: 'W/"E1"' }
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/' || u === ORIGIN + '/?__dsh_pwa_retry=1') {
+      return new Response(current.html, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: current.etag }
+      })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  sw.clientMessages.length = 0
+  current = { html: htmlFor('g2'), etag: 'W/"E1"' }
+  let warmDone
+  sw.listeners.message({ data: { type: 'dsh-warm-shell' }, waitUntil: (p) => { warmDone = p } })
+  await warmDone
+  const bootOnly = sw.clientMessages.find((m) => m.type === 'dsh-pwa-shell-updated')
+  assert.ok(bootOnly, 'a bootSig-only change with identical asset URLs still broadcasts shell-updated')
+  assert.ok(String(bootOnly.bootSig).includes('g2'))
+  assert.strictEqual(bootOnly.entry, ORIGIN + '/assets/index-HashOne1.js')
+  sw.clientMessages.length = 0
+  current = { html: htmlFor('g2'), etag: 'W/"E2"' }
+  let warmDone2
+  sw.listeners.message({ data: { type: 'dsh-warm-shell' }, waitUntil: (p) => { warmDone2 = p } })
+  await warmDone2
+  const etagOnly = sw.clientMessages.find((m) => m.type === 'dsh-pwa-shell-updated')
+  assert.ok(etagOnly, 'an ETag-only change with identical URLs and bootSig still broadcasts shell-updated')
+  assert.strictEqual(etagOnly.etag, 'W/"E2"')
+  sw.clientMessages.length = 0
+  current = { html: htmlFor('g3'), etag: 'W/"E3"' }
+  const retry = await dispatchFetch(sw, {
+    method: 'GET',
+    url: ORIGIN + '/?__dsh_pwa_retry=1',
+    mode: 'navigate'
+  }).waitUntilDone()
+  assert.strictEqual(retry.status, 200)
+  await retry.text()
+  const retryMsg = sw.clientMessages.find((m) => m.type === 'dsh-pwa-shell-updated')
+  assert.ok(retryMsg, 'a forced retry write also broadcasts shell-updated when the version changes')
+  assert.ok(String(retryMsg.bootSig).includes('g3'))
+  assert.strictEqual(retryMsg.etag, 'W/"E3"')
+})
+
+test('sw: launchId isolates ready and observed assets between launches, and shared validation still registers new-cycle prewarm', async () => {
+  const page = (asset) => '<!doctype html><html><head><base href="/"><script type="module" src="' + asset + '"></script></head>' +
+    '<body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>'
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      if (rootCalls === 1) {
+        return new Response(page('/assets/index-HashA111.js'), {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"A"' }
+        })
+      }
+      return new Response(page('/assets/index-HashB222.js'), {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"B"' }
+      })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  }, { autoWarmReady: false })
+  const navA = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const htmlA = await (await navA).text()
+  const launchA = (htmlA.match(/<meta name="dsh-pwa-launch-id" content="([^"]+)"/) || [])[1]
+  assert.ok(launchA, 'launch HTML carries a launchId meta tag')
+  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  for (let i = 0; i < 20 && !(await nav.match('/__dsh_app_shell__')); i += 1) {
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  const navB = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const htmlB = await (await navB).text()
+  const launchB = (htmlB.match(/<meta name="dsh-pwa-launch-id" content="([^"]+)"/) || [])[1]
+  assert.ok(launchB && launchB !== launchA, 'each launch gets a distinct launchId')
+  for (let i = 0; i < 6; i += 1) await new Promise((resolve) => setImmediate(resolve))
+  sw.fetchCalls.length = 0
+  sw.listeners.message({ data: { type: 'dsh-pwa-shell-ready', launchId: launchA, assets: [] }, waitUntil: () => {} })
+  for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve))
+  assert.ok(!sw.fetchCalls.includes(ORIGIN + '/assets/index-HashB222.js'), 'old launch ready never releases the new launch prewarm')
+  sw.listeners.message({ data: { type: 'dsh-pwa-shell-ready', launchId: launchB, assets: [] }, waitUntil: () => {} })
+  for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve))
+  assert.ok(sw.fetchCalls.includes(ORIGIN + '/assets/index-HashB222.js'), 'the new launch prewarm waits for its own launchId ready')
+  await navA.waitUntilDone()
+  await navB.waitUntilDone()
+
+  const sharedHtml = page('/assets/index-Shared11.js')
+  let sharedRootCalls = 0
+  let resolveShared = null
+  const sharedPending = new Promise((resolve) => { resolveShared = resolve })
+  const sharedSw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      sharedRootCalls += 1
+      return sharedPending
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  }, { autoWarmReady: false })
+  const sharedCache = await sharedSw.caches.open('dsh-mobile-pwa-nav-v6')
+  await sharedCache.put('/__dsh_app_shell__', new Response(sharedHtml, {
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'X-DSH-SW-Shell': '1',
+      'X-DSH-SW-Assets': '',
+      ETag: 'W/"shared"'
+    }
+  }))
+  const sharedA = dispatchFetch(sharedSw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  await new Promise((resolve) => setImmediate(resolve))
+  const sharedB = dispatchFetch(sharedSw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.strictEqual(sharedRootCalls, 1, 'both cached launches share one in-flight root validation')
+  resolveShared(new Response(sharedHtml, {
+    status: 200,
+    headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"shared-2"' }
+  }))
+  const [resA, resB] = await Promise.all([sharedA, sharedB])
+  const launchIdA = ((await resA.text()).match(/<meta name="dsh-pwa-launch-id" content="([^"]+)"/) || [])[1]
+  const launchIdB = ((await resB.text()).match(/<meta name="dsh-pwa-launch-id" content="([^"]+)"/) || [])[1]
+  assert.ok(launchIdA && launchIdB && launchIdA !== launchIdB)
+  for (let i = 0; i < 6; i += 1) await new Promise((resolve) => setImmediate(resolve))
+  sharedSw.fetchCalls.length = 0
+  sharedSw.listeners.message({ data: { type: 'dsh-pwa-shell-ready', launchId: launchIdB, assets: [] }, waitUntil: () => {} })
+  for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve))
+  assert.ok(sharedSw.fetchCalls.includes(ORIGIN + '/assets/index-Shared11.js'), 'the shared-validation new cycle still registers its own gated prewarm')
+  sharedSw.listeners.message({ data: { type: 'dsh-pwa-shell-ready', launchId: launchIdA, assets: [] }, waitUntil: () => {} })
+  await sharedA.waitUntilDone()
+  await sharedB.waitUntilDone()
+})
+
+test('sw: a 304 without Server-Timing clears old relay path metadata in delivery, cache and launch-meta', async () => {
+  const oldHtml = '<!doctype html><html><head><script type="module" src="/assets/index-HashOne1.js"></script></head>' +
+    '<body><div id="dsh-zen-boot" data-zr-path="hosted" data-zr-edge="tw-1" data-zr-home="sj-1" data-zr-cache="live" data-zr-timing="zr-edge;desc=&quot;tw-1&quot;, zr-path;desc=&quot;hosted&quot;"></div>' +
+    '<div id="root"></div></body></html>'
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      if (rootCalls === 1) {
+        return new Response(oldHtml, {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            ETag: 'W/"notiming"',
+            'Server-Timing': 'zr-edge;desc="tw-1", zr-path;desc="hosted"'
+          }
+        })
+      }
+      const inm = req && req.headers && typeof req.headers.get === 'function' ? req.headers.get('if-none-match') : null
+      if (inm === 'W/"notiming"') return new Response(null, { status: 304, headers: { ETag: 'W/"notiming"' } })
+      return new Response(oldHtml, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    }
+    return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const launch = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const text = await launch.text()
+  const bootTag = (text.match(/<div id="dsh-zen-boot"[^>]*>/) || [''])[0]
+  assert.doesNotMatch(bootTag, /data-zr-path|data-zr-edge|data-zr-home|data-zr-timing/, 'delivery clears every old path field')
+  assert.match(bootTag, /data-zr-cache="cached"/)
+  const cached = await (await sw.caches.open('dsh-mobile-pwa-nav-v6')).match('/__dsh_app_shell__')
+  assert.ok(cached)
+  const cachedTag = ((await cached.text()).match(/<div id="dsh-zen-boot"[^>]*>/) || [''])[0]
+  assert.doesNotMatch(cachedTag, /data-zr-path|data-zr-edge|data-zr-home|data-zr-timing/, 'persistent cached HTML clears every old path field')
+  assert.strictEqual(cached.headers.get('server-timing'), null, 'the cached response drops the old Server-Timing header')
+  const meta = sw.clientMessages.find((m) => m.type === 'dsh-pwa-launch-meta')
+  assert.ok(meta)
+  assert.strictEqual(meta.serverTiming, '')
+  assert.strictEqual(meta.path, '')
+  assert.strictEqual(meta.edge, '')
+  assert.strictEqual(meta.home, '')
+})
+
+test('offline.html: hosted auto-redirect failures inherit persistent 5/10/20/30s backoff and manual retry clears it', async () => {
+  const scriptMatch = OFFLINE_PAGE.match(/<script>([\s\S]*?)<\/script>/)
+  assert.ok(scriptMatch)
+  function buildPage(store) {
+    const nodes = {
+      h1: {}, p: {},
+      button: { disabled: false, textContent: '', setAttribute() {} },
+      '[data-shadow-card]': {}, '[data-shadow-device]': {}, '[data-shadow-seen]': {},
+      '[data-shadow-check-wrap]': {}, '[data-shadow-check-title]': {},
+      '[data-shadow-tip="0"]': {}, '[data-shadow-tip="1"]': {}, '[data-shadow-poll]': {}
+    }
+    let nextId = 1
+    const autoTimers = []
+    const winTimers = []
+    const ctx = vm.createContext({
+      navigator: { language: 'zh-CN' },
+      location: { search: '', reload: () => { throw new Error('blocked') } },
+      window: {
+        __DSH_OFFLINE_REASON__: 'desktop_offline',
+        __DSH_OFFLINE_META__: { statusUrl: 'https://status.example.test/status?routeId=x' },
+        setTimeout: (fn, ms) => {
+          const id = nextId++
+          winTimers.push({ id, fn, ms, cleared: false })
+          return id
+        },
+        clearTimeout: (id) => {
+          const timer = winTimers.find((t) => t.id === id)
+          if (timer) timer.cleared = true
+        }
+      },
+      document: {
+        documentElement: { lang: '' },
+        title: '',
+        hidden: false,
+        querySelector: (sel) => nodes[sel] || null,
+        addEventListener() {}
+      },
+      URLSearchParams, URL, Date,
+      fetch: async () => new Response(JSON.stringify({ ok: true, data: { state: 'ready' } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      }),
+      sessionStorage: {
+        getItem: (k) => Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null,
+        setItem: (k, v) => { store[k] = String(v) },
+        removeItem: (k) => { delete store[k] }
+      },
+      setTimeout: (fn, ms) => {
+        const id = autoTimers.length + 1
+        autoTimers.push({ id, fn, ms, cleared: false })
+        return id
+      },
+      clearTimeout: (id) => {
+        const timer = autoTimers.find((t) => t.id === id)
+        if (timer) timer.cleared = true
+      },
+      console
+    })
+    vm.runInContext(scriptMatch[1], ctx)
+    return { nodes, autoTimers, winTimers }
+  }
+  const store = {}
+  const page = buildPage(store)
+  const delays = []
+  for (let i = 0; i < 4; i += 1) {
+    const pending = page.autoTimers.filter((t) => !t.cleared)
+    assert.strictEqual(pending.length, 1, 'one hosted status poll timer stays pending')
+    delays.push(pending[0].ms)
+    pending[0].cleared = true
+    pending[0].fn()
+    for (let j = 0; j < 12; j += 1) await new Promise((resolve) => setImmediate(resolve))
+  }
+  const ranges = [[4000, 6000], [8000, 12000], [16000, 24000], [24000, 36000]]
+  delays.forEach((ms, i) => {
+    assert.ok(ms >= ranges[i][0] && ms <= ranges[i][1], `failed hosted redirect ${i + 1} backs off (got ${ms}ms)`)
+  })
+  assert.strictEqual(store.dsh_offline_retry, '3', 'consecutive failures hit the 30s cap without resetting')
+  assert.strictEqual(page.nodes.button.disabled, false, 'sync reload errors restore the button')
+  const pendingBeforeManual = page.autoTimers.filter((t) => !t.cleared)
+  for (const t of pendingBeforeManual) t.cleared = true
+  page.nodes.button.onclick()
+  assert.ok(!Object.prototype.hasOwnProperty.call(store, 'dsh_offline_retry'), 'explicit manual retry clears the persistent backoff')
+  const inheritedStore = { dsh_offline_retry: '1' }
+  const inherited = buildPage(inheritedStore)
+  const inheritedPending = inherited.autoTimers.filter((t) => !t.cleared)
+  assert.strictEqual(inheritedPending.length, 1)
+  assert.ok(inheritedPending[0].ms >= 8000 && inheritedPending[0].ms <= 12000, 'a reloaded offline page inherits the persisted backoff step')
 })

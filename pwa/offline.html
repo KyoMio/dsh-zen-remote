@@ -337,13 +337,29 @@
       }
       if (desc) desc.textContent = SHADOW_COPY.retryStill
     }
+    function readOfflineBackoff() {
+      try {
+        return Math.min(3, Math.max(0, Number(sessionStorage.getItem('dsh_offline_retry') || 0) | 0))
+      } catch (e) { return 0 }
+    }
+    function writeOfflineBackoff(value) {
+      try {
+        sessionStorage.setItem('dsh_offline_retry', String(Math.min(3, Math.max(0, Number(value) | 0))))
+      } catch (e) {}
+    }
+    function clearOfflineBackoff() {
+      try { sessionStorage.removeItem('dsh_offline_retry') } catch (e) {}
+    }
+    function advanceOfflineBackoff() {
+      var next = Math.min(3, Math.max(0, pollAttempt) + 1)
+      pollAttempt = next
+      writeOfflineBackoff(next)
+      return next
+    }
     function scheduleAutoReconnect() {
       clearAutoRetryTimer()
-      var attempt = 0
-      try {
-        attempt = Math.min(3, Math.max(0, Number(sessionStorage.getItem('dsh_offline_retry') || 0) | 0))
-        sessionStorage.setItem('dsh_offline_retry', String(Math.min(3, attempt + 1)))
-      } catch (e) {}
+      var attempt = readOfflineBackoff()
+      writeOfflineBackoff(Math.min(3, attempt + 1))
       var delay = jitteredDelay(attempt)
       if (typeof setTimeout === 'function') {
         autoRetryTimer = setTimeout(function () {
@@ -402,7 +418,6 @@
         resetRetryButton()
         showRetryStillUnreachable()
         if (statusEndpoint && typeof fetch === 'function') {
-          pollAttempt = Math.min(3, pollAttempt + 1)
           scheduleNextPoll()
         } else {
           scheduleAutoReconnect()
@@ -417,7 +432,6 @@
         resetRetryButton()
         showRetryStillUnreachable()
         if (statusEndpoint && typeof fetch === 'function') {
-          pollAttempt = Math.min(3, pollAttempt + 1)
           scheduleNextPoll()
         } else {
           scheduleAutoReconnect()
@@ -425,7 +439,12 @@
       }
     }
     function manualReconnect() {
-      try { sessionStorage.removeItem('dsh_offline_retry') } catch (e) {}
+      clearOfflineBackoff()
+      pollAttempt = 0
+      reconnect()
+    }
+    function autoReconnect() {
+      advanceOfflineBackoff()
       reconnect()
     }
     if (retry) retry.onclick = manualReconnect
@@ -524,7 +543,7 @@
               pendingReloadOnVisible = true
               return
             }
-            reconnect()
+            autoReconnect()
             return
           }
           if (document.hidden === true) return
@@ -558,6 +577,7 @@
           renderReasonAndShadow(true)
           setPollStatus('done', shadowState.checkedAt)
           pollAttempt = Math.min(3, pollAttempt + 1)
+          writeOfflineBackoff(pollAttempt)
           scheduleNextPoll()
         })
         .catch(function () {
@@ -573,6 +593,7 @@
             renderReasonAndShadow(true)
             setPollStatus('error')
             pollAttempt = Math.min(3, pollAttempt + 1)
+            writeOfflineBackoff(pollAttempt)
             scheduleNextPoll()
           }
           if (consecutiveStatusErrors >= 3) {
@@ -585,7 +606,7 @@
                   pendingReloadOnVisible = true
                   return
                 }
-                reconnect()
+                autoReconnect()
                 return
               }
               finalizeError()
@@ -597,6 +618,7 @@
     }
 
     if (statusEndpoint && typeof fetch === 'function') {
+      pollAttempt = readOfflineBackoff()
       setPollStatus('init', shadowState.checkedAt)
       if (typeof document.addEventListener === 'function') {
         document.addEventListener('visibilitychange', function () {
@@ -605,9 +627,9 @@
             clearPollTimer()
             abortInFlightPoll()
           } else if (pendingReloadOnVisible) {
-            reconnect()
+            autoReconnect()
           } else {
-            pollAttempt = 0
+            pollAttempt = readOfflineBackoff()
             if (!pollInFlight) pollOnce()
           }
         })
