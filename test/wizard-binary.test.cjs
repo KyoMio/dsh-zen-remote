@@ -159,62 +159,82 @@ test('manual install links exist for both tools', async () => {
 test('binaryPath answers the path only for an existing executable file', async () => {
   const installPath = binary.binaryInstallPath(home, 'caddy', { os: 'linux', arch: 'amd64' })
   assert.equal(binaryIo.binaryPath(home, 'caddy', { os: 'linux', arch: 'amd64' }), undefined, 'nothing installed yet')
-  fs.mkdirSync(path.dirname(installPath), { recursive: true })
-  fs.writeFileSync(installPath, '#!/bin/sh\n')
-  fs.chmodSync(installPath, 0o644)
-  assert.equal(binaryIo.binaryPath(home, 'caddy', { os: 'linux', arch: 'amd64' }), undefined, 'non-executable does not count')
-  fs.chmodSync(installPath, 0o755)
-  assert.equal(binaryIo.binaryPath(home, 'caddy', { os: 'linux', arch: 'amd64' }), installPath)
-  fs.rmSync(installPath)
+  try {
+    fs.mkdirSync(path.dirname(installPath), { recursive: true })
+    fs.writeFileSync(installPath, '#!/bin/sh\n')
+    if (process.platform !== 'win32') {
+      fs.chmodSync(installPath, 0o644)
+      assert.equal(binaryIo.binaryPath(home, 'caddy', { os: 'linux', arch: 'amd64' }), undefined, 'non-executable does not count')
+      fs.chmodSync(installPath, 0o755)
+    }
+    assert.equal(binaryIo.binaryPath(home, 'caddy', { os: 'linux', arch: 'amd64' }), installPath)
+  } finally {
+    fs.rmSync(installPath, { force: true })
+  }
 })
 
 test('ensureBinary short-circuits on an installed executable without any network call', async () => {
   const installPath = binary.binaryInstallPath(home, 'cloudflared', { os: 'linux', arch: 'amd64' })
-  fs.mkdirSync(path.dirname(installPath), { recursive: true })
-  fs.writeFileSync(installPath, 'binary-bytes')
-  fs.chmodSync(installPath, 0o755)
-  const result = await binaryIo.ensureBinary(home, 'cloudflared', {
-    platform: { os: 'linux', arch: 'amd64' },
-    fetchImpl: () => { throw new Error('the cache must answer before any fetch') },
-  })
-  assert.deepEqual(result, { path: installPath, downloaded: false })
-  fs.rmSync(installPath)
+  try {
+    fs.mkdirSync(path.dirname(installPath), { recursive: true })
+    fs.writeFileSync(installPath, 'binary-bytes')
+    if (process.platform !== 'win32') fs.chmodSync(installPath, 0o755)
+    const result = await binaryIo.ensureBinary(home, 'cloudflared', {
+      platform: { os: 'linux', arch: 'amd64' },
+      fetchImpl: () => { throw new Error('the cache must answer before any fetch') },
+    })
+    assert.deepEqual(result, { path: installPath, downloaded: false })
+  } finally {
+    fs.rmSync(installPath, { force: true })
+  }
 })
 
 test('downloadBinary installs a bare binary with 0755 atomically (self-checked ELF magic)', async () => {
   const payload = elfPayload('#!/bin/sh\necho fake-cloudflared\n')
   server.bodies['/cloudflared-linux-amd64'] = payload
   const progress = []
-  const installPath = await binaryIo.downloadBinary(home, 'cloudflared', mockUrl('cloudflared-linux-amd64'), {
-    platform: { os: 'linux', arch: 'amd64' },
-    onProgress: (received, total) => progress.push([received, total]),
-  })
-  assert.equal(installPath, binary.binaryInstallPath(home, 'cloudflared', { os: 'linux', arch: 'amd64' }))
-  assert.deepEqual(fs.readFileSync(installPath), payload)
-  assert.equal(fs.statSync(installPath).mode & 0o777, 0o755, 'the image is installed executable')
-  assert.ok(!fs.existsSync(`${installPath}.part`), 'no .part leftover')
-  assert.ok(progress.length > 0 && progress.at(-1)[0] === payload.length, 'progress reports the full byte count')
-  assert.equal(progress.at(-1)[1], payload.length, 'the declared total rides along')
-  const ensured = await binaryIo.ensureBinary(home, 'cloudflared', {
-    platform: { os: 'linux', arch: 'amd64' },
-    fetchImpl: () => { throw new Error('already installed') },
-  })
-  assert.deepEqual(ensured, { path: installPath, downloaded: false })
-  fs.rmSync(installPath)
+  let installPath
+  try {
+    installPath = await binaryIo.downloadBinary(home, 'cloudflared', mockUrl('cloudflared-linux-amd64'), {
+      platform: { os: 'linux', arch: 'amd64' },
+      onProgress: (received, total) => progress.push([received, total]),
+    })
+    assert.equal(installPath, binary.binaryInstallPath(home, 'cloudflared', { os: 'linux', arch: 'amd64' }))
+    assert.deepEqual(fs.readFileSync(installPath), payload)
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(installPath).mode & 0o777, 0o755, 'the image is installed executable')
+    }
+    assert.ok(!fs.existsSync(`${installPath}.part`), 'no .part leftover')
+    assert.ok(progress.length > 0 && progress.at(-1)[0] === payload.length, 'progress reports the full byte count')
+    assert.equal(progress.at(-1)[1], payload.length, 'the declared total rides along')
+    const ensured = await binaryIo.ensureBinary(home, 'cloudflared', {
+      platform: { os: 'linux', arch: 'amd64' },
+      fetchImpl: () => { throw new Error('already installed') },
+    })
+    assert.deepEqual(ensured, { path: installPath, downloaded: false })
+  } finally {
+    if (installPath) fs.rmSync(installPath, { force: true })
+  }
 })
 
 test('downloadBinary unpacks a .tgz archive (the darwin cloudflared shape) and self-checks the Mach-O magic', async () => {
   const payload = machoPayload('fake-cloudflared-mach-o-body')
   server.bodies['/cloudflared-darwin-arm64.tgz'] = zlib.gzipSync(tarOf('cloudflared', payload))
-  const installPath = await binaryIo.downloadBinary(home, 'cloudflared', mockUrl('cloudflared-darwin-arm64.tgz'), {
-    platform: { os: 'darwin', arch: 'arm64' },
-    archive: 'tgz',
-  })
-  assert.equal(installPath, binary.binaryInstallPath(home, 'cloudflared', { os: 'darwin', arch: 'arm64' }))
-  assert.deepEqual(fs.readFileSync(installPath), payload, 'the archive entry landed as the installed image')
-  assert.equal(fs.statSync(installPath).mode & 0o777, 0o755)
-  assert.ok(!fs.existsSync(`${installPath}.download.tgz`), 'the archive sibling is cleaned up')
-  fs.rmSync(installPath)
+  let installPath
+  try {
+    installPath = await binaryIo.downloadBinary(home, 'cloudflared', mockUrl('cloudflared-darwin-arm64.tgz'), {
+      platform: { os: 'darwin', arch: 'arm64' },
+      archive: 'tgz',
+    })
+    assert.equal(installPath, binary.binaryInstallPath(home, 'cloudflared', { os: 'darwin', arch: 'arm64' }))
+    assert.deepEqual(fs.readFileSync(installPath), payload, 'the archive entry landed as the installed image')
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(installPath).mode & 0o777, 0o755)
+    }
+    assert.ok(!fs.existsSync(`${installPath}.download.tgz`), 'the archive sibling is cleaned up')
+  } finally {
+    if (installPath) fs.rmSync(installPath, { force: true })
+  }
 })
 
 test('GW-fix-1/H1: the Caddy bare-binary chain — download, self-check, install, cache hit', async () => {
@@ -222,29 +242,35 @@ test('GW-fix-1/H1: the Caddy bare-binary chain — download, self-check, install
   // Mach-O binary (`Content-Type: application/octet-stream`).
   const payload = elfPayload('fake-caddy-elf-body')
   server.bodies['/api/download'] = payload
-  const ensured = await binaryIo.ensureBinary(home, 'caddy', {
-    platform: { os: 'linux', arch: 'amd64' },
-    fetchImpl: async (url) => {
-      // Point the official URL at the mock server without touching network:
-      // the fetch impl resolves the real URL, the server serves the bytes.
-      const body = server.bodies[new URL(url).pathname]
-      return new Response(body, { status: 200, headers: { 'Content-Length': String(body.length) } })
-    },
-  })
-  assert.equal(ensured.downloaded, true)
-  const installPath = ensured.path
-  assert.equal(installPath, binary.binaryInstallPath(home, 'caddy', { os: 'linux', arch: 'amd64' }))
-  assert.equal(installPath, path.join(home, 'zen-remote-ingress', 'bin', 'caddy'))
-  assert.deepEqual(fs.readFileSync(installPath), payload, 'the caddy image landed byte-for-byte')
-  assert.equal(fs.statSync(installPath).mode & 0o777, 0o755)
-  assert.ok(!fs.existsSync(`${installPath}.download.tgz`), 'no archive leftover')
-  assert.ok(!fs.existsSync(`${installPath}.part`), 'no .part leftover')
-  const again = await binaryIo.ensureBinary(home, 'caddy', {
-    platform: { os: 'linux', arch: 'amd64' },
-    fetchImpl: () => { throw new Error('cache must answer') },
-  })
-  assert.deepEqual(again, { path: installPath, downloaded: false })
-  fs.rmSync(installPath)
+  let installPath
+  try {
+    const ensured = await binaryIo.ensureBinary(home, 'caddy', {
+      platform: { os: 'linux', arch: 'amd64' },
+      fetchImpl: async (url) => {
+        // Point the official URL at the mock server without touching network:
+        // the fetch impl resolves the real URL, the server serves the bytes.
+        const body = server.bodies[new URL(url).pathname]
+        return new Response(body, { status: 200, headers: { 'Content-Length': String(body.length) } })
+      },
+    })
+    assert.equal(ensured.downloaded, true)
+    installPath = ensured.path
+    assert.equal(installPath, binary.binaryInstallPath(home, 'caddy', { os: 'linux', arch: 'amd64' }))
+    assert.equal(installPath, path.join(home, 'zen-remote-ingress', 'bin', 'caddy'))
+    assert.deepEqual(fs.readFileSync(installPath), payload, 'the caddy image landed byte-for-byte')
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(installPath).mode & 0o777, 0o755)
+    }
+    assert.ok(!fs.existsSync(`${installPath}.download.tgz`), 'no archive leftover')
+    assert.ok(!fs.existsSync(`${installPath}.part`), 'no .part leftover')
+    const again = await binaryIo.ensureBinary(home, 'caddy', {
+      platform: { os: 'linux', arch: 'amd64' },
+      fetchImpl: () => { throw new Error('cache must answer') },
+    })
+    assert.deepEqual(again, { path: installPath, downloaded: false })
+  } finally {
+    if (installPath) fs.rmSync(installPath, { force: true })
+  }
 })
 
 test('GW-fix-1/H1: a zip archive is refused before any network traffic', async () => {

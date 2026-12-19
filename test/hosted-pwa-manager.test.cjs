@@ -88,7 +88,9 @@ test('HostedPwaManager + CSR: builds valid ECDSA PKCS#10 CSR, authenticates via 
 
   // Verify CSR generator independently with OpenSSL.
   const mat = ensureHostedKeyMaterial(home)
-  assert.equal(fs.statSync(mat.keyPath).mode & 0o777, 0o600)
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(mat.keyPath).mode & 0o777, 0o600)
+  }
   const csrPem = buildEcdsaCsrPem(mat.keyPem, fqdn)
   const csrFile = path.join(certTemp, 'test.csr.pem')
   fs.writeFileSync(csrFile, csrPem)

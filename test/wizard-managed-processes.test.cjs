@@ -256,7 +256,9 @@ test('cloudflared start: token file 0600 via atomic rename, secret by --token-fi
   assert.equal(manager.isRunning(), true)
 
   assert.equal(fs.readFileSync(tokenFile, 'utf8'), secret)
-  assert.equal(fs.statSync(tokenFile).mode & 0o777, 0o600)
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(tokenFile).mode & 0o777, 0o600)
+  }
   assert.ok(!fs.existsSync(`${tokenFile}.part`))
 
   assert.equal(subprocess.spawns.length, 1)

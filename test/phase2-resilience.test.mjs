@@ -495,7 +495,9 @@ test('debug-report, state-store, and invite :443 normalization preserve security
   try {
     const file = path.join(dir, 'state.json')
     writeStateFile(file, () => ({ version: 1, serverId: 'abcd1234' }))
-    assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+    }
     assert.deepEqual(fs.readdirSync(dir), ['state.json'])
 
     const report = assembleDebugReport({

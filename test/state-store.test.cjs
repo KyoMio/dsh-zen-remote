@@ -90,7 +90,9 @@ test('writeStateFile lands 0600 with no .tmp leftover and independent updates ne
 
   // First write: serverId only (what loadServerId produces on a fresh home).
   writeStateFile(file, () => ({ version: 1, serverId: 'abcd1234' }))
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'the state file is 0600 — it holds pairing tokens')
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'the state file is 0600 — it holds pairing tokens')
+  }
   assert.equal(
     fs.readdirSync(path.dirname(file)).filter((name) => name.endsWith('.tmp')).length,
     0,
@@ -175,7 +177,9 @@ test('ensureStateMigrated moves serverId and sessions in and deletes the legacy 
   assert.deepEqual(state.sessions, { good: { sharedAt: 10, lastActivityAt: 20 } }, 'legal rows moved in, the bad row was dropped')
   assert.equal(fs.existsSync(path.join(dir, 'zen-remote-server.json')), false, 'legacy server file deleted after a successful write')
   assert.equal(fs.existsSync(path.join(dir, 'zen-remote-shares.json')), false, 'legacy shares file deleted after a successful write')
-  assert.equal(fs.statSync(stateFile).mode & 0o777, 0o600)
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(stateFile).mode & 0o777, 0o600)
+  }
 
   ensureStateMigrated(dir)
   assert.deepEqual(readStateFile(stateFile), state)
@@ -438,7 +442,9 @@ test('ensurePeerIdentity: a fresh machine gets a 0600 identity and serverId = no
   assert.equal(peerCrypto.verifySelfCertifyingNodeId(first.nodeId, first.publicKeyHex), true, 'the id is the hash of the key')
   assert.equal(first.serverId, first.nodeId, 'a machine with no serverId adopts the nodeId as its serverId')
 
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'the identity lives in the 0600 state file')
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'the identity lives in the 0600 state file')
+  }
   const state = readStateFile(file)
   assert.deepEqual(
     { nodeId: state.peerIdentity.nodeId, publicKeyHex: state.peerIdentity.publicKeyHex, privateKeyHex: state.peerIdentity.privateKeyHex },
@@ -710,7 +716,7 @@ function keyHash(hex) {
   return createHash('sha256').update(hex).digest('hex')
 }
 
-test('writeStateFile: a failed tmp chmod aborts the rename, keeps the original, cleans the tmp (PC-13)', (t) => {
+test('writeStateFile: a failed tmp chmod aborts the rename, keeps the original, cleans the tmp (PC-13)', { skip: process.platform === 'win32' }, (t) => {
   const file = tempStateFile(t)
   const { writeStateFile } = mod
   writeStateFile(file, () => ({ version: 1, serverId: 'abcd1234', sessions: { s1: { sharedAt: 1, lastActivityAt: 2 } } }))

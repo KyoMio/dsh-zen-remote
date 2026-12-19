@@ -2965,10 +2965,19 @@ test('Slice 1: onEncryptedFrame triggers fast-probe when cap <= 0 after cooldown
   const peerOf = () => engine.status().peers.find((p) => p.nodeId === identityB.nodeId)
   await waitFor(() => logs.some((l) => l.includes('direct ready')), 'ready')
 
+  const waitTick = async (predicate, ms = 200) => {
+    const deadline = Date.now() + ms
+    while (Date.now() < deadline) {
+      if (predicate()) return true
+      await sleep(5)
+    }
+    return Boolean(predicate())
+  }
+
   // Advance keepalives with real PONGs flowing so it promotes to lan
   for (let i = 0; i < 4 && peerOf()?.path !== 'lan'; i++) {
     clock.advance(KEEPALIVE_MS)
-    await sleep(15)
+    await waitTick(() => peerOf()?.path === 'lan')
   }
   assert.equal(peerOf()?.path, 'lan', 'promoted to lan initially')
 
@@ -2976,7 +2985,7 @@ test('Slice 1: onEncryptedFrame triggers fast-probe when cap <= 0 after cooldown
   gateB.dropPongs = true
   for (let i = 0; i < 3 && peerOf()?.path === 'lan'; i++) {
     clock.advance(KEEPALIVE_MS)
-    await sleep(15)
+    await waitTick(() => peerOf()?.path !== 'lan')
   }
   assert.equal(peerOf()?.path, 'relay', 'demoted to relay via missed pings')
   gateB.dropPongs = false

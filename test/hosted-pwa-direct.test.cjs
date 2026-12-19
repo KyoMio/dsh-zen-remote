@@ -129,7 +129,12 @@ test('HostedDirectBridge: real node-datachannel P2P HTTP (>600KB), WS frames, an
     })
     assert.equal(signalRes.ok, true)
     assert.ok(signalRes.answerSdp)
-    assert.ok(Array.isArray(signalRes.candidates) && signalRes.candidates.length > 0)
+    assert.ok(Array.isArray(signalRes.candidates))
+    const hasSdpCandidate = /^a=candidate:/m.test(signalRes.answerSdp)
+    assert.ok(
+      signalRes.candidates.length > 0 || hasSdpCandidate,
+      `expected ICE candidates (candidates=${signalRes.candidates.length}, hasSdpCandidate=${hasSdpCandidate}, clientCands=${clientCands.length}, desktopHostIps=${JSON.stringify(signalRes.desktopHostIps)})`,
+    )
 
     clientPc.setRemoteDescription(signalRes.answerSdp, signalRes.answerType || 'answer')
     for (const c of signalRes.candidates) clientPc.addRemoteCandidate(c.candidate, c.mid || '0')
