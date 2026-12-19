@@ -26,6 +26,12 @@ export declare const DEFAULT_MAX_RECORDS_PER_SESSION = 600;
 export declare const DEFAULT_OFFLINE_TTL_MS: number;
 export declare const DEFAULT_HANDOFF_TTL_MS = 2000;
 export type CacheTier = 'visited' | 'prewarmed';
+export type EvictPolicy = 'any' | 'prewarmed-only' | 'none';
+export type PutSnapshotOutcome = 'stored' | 'invalid' | 'oversized' | 'quota-server' | 'quota-global';
+export interface PutSnapshotOptions {
+    evictPolicy?: EvictPolicy;
+    onOutcome?: (outcome: Exclude<PutSnapshotOutcome, 'invalid'>) => void;
+}
 export interface CacheClock {
     now(): number;
     setTimeout(fn: () => void, ms: number): unknown;
@@ -122,6 +128,7 @@ export interface SessionHistoryCacheOptions {
 }
 export interface SessionHistoryCache {
     putSnapshot(serverId: string, address: SessionAddressInput, rawSnapshot: unknown, tier: CacheTier): boolean;
+    putSnapshotWithOutcome(serverId: string, address: SessionAddressInput, rawSnapshot: unknown, tier: CacheTier, options?: PutSnapshotOptions): PutSnapshotOutcome;
     getSnapshot(serverId: string, address: SessionAddressInput, options?: {
         promoteToVisited?: boolean;
     }): CachedSnapshotEntry | undefined;
@@ -130,9 +137,9 @@ export interface SessionHistoryCache {
         stale: boolean;
         tier: CacheTier;
     } | undefined;
-    appendRecord(serverId: string, address: SessionAddressInput, event: unknown): boolean;
-    applyDelta(serverId: string, address: SessionAddressInput, delta: SnapshotDeltaInput): CachedSnapshotFrame | undefined;
-    updateProjections(serverId: string, address: SessionAddressInput, projections: unknown): boolean;
+    appendRecord(serverId: string, address: SessionAddressInput, event: unknown, options?: PutSnapshotOptions): boolean;
+    applyDelta(serverId: string, address: SessionAddressInput, delta: SnapshotDeltaInput, options?: PutSnapshotOptions): CachedSnapshotFrame | undefined;
+    updateProjections(serverId: string, address: SessionAddressInput, projections: unknown, options?: PutSnapshotOptions): boolean;
     markStale(serverId: string, address: SessionAddressInput): void;
     getPage(serverId: string, address: SessionAddressInput, params: PageCacheKeyParams): unknown | undefined;
     putPage(serverId: string, address: SessionAddressInput, params: PageCacheKeyParams, value: unknown): boolean;
@@ -144,6 +151,9 @@ export interface SessionHistoryCache {
     parkHandoff(serverId: string, address: SessionAddressInput, payload: HandoffPayload): void;
     takeHandoff(serverId: string, address: SessionAddressInput): HandoffPayload | undefined;
     stats(): SessionHistoryCacheStats;
+    reclaimSeq(): number;
+    serverReclaimSeq(serverId: string): number;
+    subscribeReclaim(listener: (serverId?: string) => void): () => void;
 }
 /**
  * Normalize a string sessionId or DSH address object (`session` / `subagent`)

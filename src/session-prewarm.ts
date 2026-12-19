@@ -16,7 +16,7 @@
 
 import { RelayError } from './relay-client.js'
 import type { RelayClient } from './relay-client.js'
-import type { CacheClock, SessionHistoryCache } from './session-history-cache.js'
+import type { CacheClock, PutSnapshotOutcome, SessionHistoryCache } from './session-history-cache.js'
 import { isPlainObject as isRecord } from './plain-object.js'
 
 export const DEFAULT_PREWARM_TOP_N = 16
@@ -100,6 +100,8 @@ interface ServerPrewarmState {
   paused: boolean
   unsupportedClient: RelayClient | undefined
   oversizedCursorBySession: Map<string, number>
+  serverBudgetPausedAtReclaimSeq: number | undefined
+  budgetPausedRefreshSessions: Map<string, { scope: 'server' | 'global'; seq: number }>
   failedSessions: Set<string>
 }
 
@@ -130,6 +132,7 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
   const clock = deps.clock ?? defaultClock
 
   const servers = new Map<string, ServerPrewarmState>()
+  let globalBudgetPausedAtReclaimSeq: number | undefined
   let disposed = false
 
   function getOrCreateState(serverId: string): ServerPrewarmState {
@@ -148,12 +151,77 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
         paused: false,
         unsupportedClient: undefined,
         oversizedCursorBySession: new Map(),
+        serverBudgetPausedAtReclaimSeq: undefined,
+        budgetPausedRefreshSessions: new Map(),
         failedSessions: new Set(),
       }
       servers.set(serverId, state)
     }
     return state
   }
+
+  function hasUnpausedServerPause(serverId: string, state: ServerPrewarmState): boolean {
+    const srvSeq = cache.serverReclaimSeq(serverId)
+    if (state.serverBudgetPausedAtReclaimSeq !== undefined && srvSeq !== state.serverBudgetPausedAtReclaimSeq) {
+      return true
+    }
+    for (const paused of state.budgetPausedRefreshSessions.values()) {
+      if (paused.scope === 'server' && paused.seq !== srvSeq) return true
+    }
+    return false
+  }
+
+  function recordQuotaPause(
+    serverId: string,
+    state: ServerPrewarmState,
+    outcome: 'quota-server' | 'quota-global',
+    sessionId: string,
+    isRefresh: boolean,
+  ): void {
+    if (outcome === 'quota-global') {
+      const seq = cache.reclaimSeq()
+      globalBudgetPausedAtReclaimSeq = seq
+      if (isRefresh) state.budgetPausedRefreshSessions.set(sessionId, { scope: 'global', seq })
+    } else {
+      const seq = cache.serverReclaimSeq(serverId)
+      state.serverBudgetPausedAtReclaimSeq = seq
+      if (isRefresh) state.budgetPausedRefreshSessions.set(sessionId, { scope: 'server', seq })
+    }
+  }
+
+  function purgeCandidate(serverId: string, state: ServerPrewarmState, sessionId: string): void {
+    cache.deleteSessionFamily(serverId, sessionId)
+    state.candidates.delete(sessionId)
+    state.oversizedCursorBySession.delete(sessionId)
+    state.budgetPausedRefreshSessions.delete(sessionId)
+    state.failedSessions.delete(sessionId)
+    if (state.inFlight?.sessionId === sessionId) {
+      state.inFlight.abort.abort()
+    }
+  }
+
+  const offReclaim = cache.subscribeReclaim((reclaimedServerId) => {
+    if (disposed) return
+    if (globalBudgetPausedAtReclaimSeq !== undefined && cache.reclaimSeq() !== globalBudgetPausedAtReclaimSeq) {
+      globalBudgetPausedAtReclaimSeq = undefined
+      for (const sid of servers.keys()) {
+        scheduleServer(sid)
+      }
+      return
+    }
+    if (reclaimedServerId !== undefined) {
+      const st = servers.get(reclaimedServerId)
+      if (st !== undefined && hasUnpausedServerPause(reclaimedServerId, st)) {
+        scheduleServer(reclaimedServerId)
+      }
+      return
+    }
+    for (const [sid, st] of servers) {
+      if (hasUnpausedServerPause(sid, st)) {
+        scheduleServer(sid)
+      }
+    }
+  })
 
   function clearTimer(handle: unknown): void {
     if (handle !== undefined) clock.clearTimeout(handle)
@@ -203,28 +271,45 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
     serverId: string,
     state: ServerPrewarmState,
   ): { kind: 'cold' | 'refresh'; candidate: CandidateEntry; knownCursor?: number } | undefined {
+    const globalSeq = cache.reclaimSeq()
+    const srvSeq = cache.serverReclaimSeq(serverId)
+    if (globalBudgetPausedAtReclaimSeq !== undefined && globalSeq !== globalBudgetPausedAtReclaimSeq) {
+      globalBudgetPausedAtReclaimSeq = undefined
+    }
+    if (state.serverBudgetPausedAtReclaimSeq !== undefined && srvSeq !== state.serverBudgetPausedAtReclaimSeq) {
+      state.serverBudgetPausedAtReclaimSeq = undefined
+    }
+
     const sorted = [...state.candidates.values()].sort((a, b) => {
       if (a.hasListMeta !== b.hasListMeta) return a.hasListMeta ? -1 : 1
       return b.updatedAtMs - a.updatedAtMs
     })
     const topCandidates = sorted.slice(0, topN)
 
-    for (const c of topCandidates) {
-      if (isSessionActivelyFollowed?.(serverId, c.sessionId)) continue
-      if (state.failedSessions.has(c.sessionId)) continue
-      const cached = cache.peekSnapshotMeta(serverId, c.sessionId)
-      if (cached !== undefined) continue
-      const oversizedCursor = state.oversizedCursorBySession.get(c.sessionId)
-      if (oversizedCursor !== undefined && (c.observedSeq === undefined || c.observedSeq <= oversizedCursor)) {
-        continue
+    if (globalBudgetPausedAtReclaimSeq === undefined && state.serverBudgetPausedAtReclaimSeq === undefined) {
+      for (const c of topCandidates) {
+        if (isSessionActivelyFollowed?.(serverId, c.sessionId)) continue
+        if (state.failedSessions.has(c.sessionId)) continue
+        const cached = cache.peekSnapshotMeta(serverId, c.sessionId)
+        if (cached !== undefined) continue
+        const oversizedCursor = state.oversizedCursorBySession.get(c.sessionId)
+        if (oversizedCursor !== undefined && (c.observedSeq === undefined || c.observedSeq <= oversizedCursor)) {
+          continue
+        }
+        return { kind: 'cold', candidate: c }
       }
-      return { kind: 'cold', candidate: c }
     }
 
     for (const c of topCandidates) {
       if (isSessionActivelyFollowed?.(serverId, c.sessionId)) continue
       if (state.failedSessions.has(c.sessionId)) continue
       if (c.running) continue
+      const pausedRefresh = state.budgetPausedRefreshSessions.get(c.sessionId)
+      if (pausedRefresh !== undefined) {
+        const curSeq = pausedRefresh.scope === 'global' ? globalSeq : srvSeq
+        if (pausedRefresh.seq === curSeq) continue
+        state.budgetPausedRefreshSessions.delete(c.sessionId)
+      }
       const cached = cache.peekSnapshotMeta(serverId, c.sessionId)
       if (cached === undefined) continue
       const needsRefresh =
@@ -294,11 +379,23 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
       )
       if (disposed || servers.get(serverId) !== state || abort.signal.aborted) return
 
+      const failSession = (err: unknown): void => {
+        state.failedSessions.add(sessionId)
+        onError?.(serverId, sessionId, err)
+      }
+
       if (!res.ok) {
         if (res.reason === 'unsupported') {
           state.unsupportedClient = target.client
+        } else {
+          failSession(new Error(`unexpected session-snapshot failure: ${String((res as { reason?: unknown }).reason)}`))
         }
         return
+      }
+
+      let writeOutcome: Exclude<PutSnapshotOutcome, 'invalid'> | undefined
+      const onOutcome = (outcome: Exclude<PutSnapshotOutcome, 'invalid'>): void => {
+        writeOutcome = outcome
       }
 
       if (res.mode === 'full') {
@@ -306,39 +403,91 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
           isRecord(res.snapshot) && typeof res.snapshot.cursor === 'number'
             ? res.snapshot.cursor
             : (candidate.observedSeq ?? 0)
-        const admitted = cache.putSnapshot(serverId, sessionId, res.snapshot, 'prewarmed')
-        if (!admitted) {
-          state.oversizedCursorBySession.set(sessionId, Math.max(snapCursor, candidate.observedSeq ?? 0))
-        } else {
+        const outcome = cache.putSnapshotWithOutcome(serverId, sessionId, res.snapshot, 'prewarmed', {
+          evictPolicy: 'none',
+        })
+        if (outcome === 'stored') {
+          state.budgetPausedRefreshSessions.delete(sessionId)
           candidate.lastSyncedSeq = Math.max(snapCursor, candidate.observedSeq ?? -1)
+          candidate.dirty = false
+        } else if (outcome === 'oversized') {
+          state.oversizedCursorBySession.set(sessionId, Math.max(snapCursor, candidate.observedSeq ?? -1))
+          candidate.dirty = false
+        } else if (outcome === 'quota-server' || outcome === 'quota-global') {
+          recordQuotaPause(serverId, state, outcome, sessionId, task.kind === 'refresh')
+        } else {
+          failSession(new Error('invalid session-snapshot payload'))
+          candidate.dirty = false
         }
-        candidate.dirty = false
       } else if (res.mode === 'unchanged') {
-        if (res.projections !== undefined) {
-          cache.updateProjections(serverId, sessionId, res.projections)
+        if (task.knownCursor === undefined) {
+          failSession(new Error('unchanged session-snapshot without knownCursor'))
+          candidate.dirty = false
+          return
         }
+        const updated =
+          res.projections !== undefined
+            ? cache.updateProjections(serverId, sessionId, res.projections, { evictPolicy: 'none', onOutcome })
+            : true
         const cachedNow = cache.peekSnapshotMeta(serverId, sessionId)
-        candidate.lastSyncedSeq = Math.max(candidate.observedSeq ?? -1, cachedNow?.cursor ?? -1)
+        if (cachedNow === undefined) {
+          if (writeOutcome === 'oversized') {
+            state.oversizedCursorBySession.set(sessionId, Math.max(res.cursor, candidate.observedSeq ?? -1))
+          } else {
+            failSession(new Error('unchanged session-snapshot resolved with no cached snapshot'))
+          }
+          candidate.dirty = false
+          return
+        }
+        if (!updated) {
+          if (writeOutcome === 'quota-global' || writeOutcome === 'quota-server') {
+            recordQuotaPause(serverId, state, writeOutcome, sessionId, true)
+          } else {
+            failSession(new Error('unchanged session-snapshot projection update failed'))
+          }
+          return
+        }
+        if (cachedNow.stale) {
+          return
+        }
+        state.budgetPausedRefreshSessions.delete(sessionId)
+        candidate.lastSyncedSeq = Math.max(candidate.observedSeq ?? -1, cachedNow.cursor)
         candidate.dirty = false
       } else if (res.mode === 'delta') {
-        const merged = cache.applyDelta(serverId, sessionId, {
-          baseCursor: res.baseCursor,
-          cursor: res.cursor,
-          records: res.records,
-          hasMore: res.hasMore,
-          projections: res.projections,
-          assistantStream: res.assistantStream,
-        })
+        const merged = cache.applyDelta(
+          serverId,
+          sessionId,
+          {
+            baseCursor: res.baseCursor,
+            cursor: res.cursor,
+            records: res.records,
+            hasMore: res.hasMore,
+            projections: res.projections,
+            assistantStream: res.assistantStream,
+          },
+          { evictPolicy: 'none', onOutcome },
+        )
         if (merged === undefined) {
-          if (cache.peekSnapshotMeta(serverId, sessionId) === undefined) {
-            state.oversizedCursorBySession.set(sessionId, Math.max(res.cursor, candidate.observedSeq ?? 0))
+          const cachedNow = cache.peekSnapshotMeta(serverId, sessionId)
+          if (writeOutcome === 'oversized') {
+            state.oversizedCursorBySession.set(sessionId, Math.max(res.cursor, candidate.observedSeq ?? -1))
+            candidate.dirty = false
+          } else if (writeOutcome === 'quota-global' || writeOutcome === 'quota-server') {
+            recordQuotaPause(serverId, state, writeOutcome, sessionId, true)
+          } else if (cachedNow === undefined) {
+            failSession(new Error('delta session-snapshot failed with no cached snapshot'))
+          } else if (task.knownCursor === undefined) {
+            failSession(new Error('delta session-snapshot failed repeatedly after stale fallback'))
           } else {
             cache.markStale(serverId, sessionId)
           }
         } else {
+          state.budgetPausedRefreshSessions.delete(sessionId)
           candidate.lastSyncedSeq = Math.max(res.cursor, candidate.observedSeq ?? -1)
           candidate.dirty = false
         }
+      } else {
+        failSession(new Error(`unexpected session-snapshot mode: ${String((res as { mode?: unknown }).mode)}`))
       }
     } catch (error) {
       if (abort.signal.aborted || (error instanceof RelayError && error.code === 'aborted')) {
@@ -346,8 +495,7 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
         return
       }
       if (error instanceof RelayError && (error.code === 'not-shared' || error.code === 'unshared')) {
-        cache.deleteSessionFamily(serverId, sessionId)
-        state.candidates.delete(sessionId)
+        purgeCandidate(serverId, state, sessionId)
         return
       }
       if (error instanceof RelayError && error.code === 'too-many-snapshots') {
@@ -395,13 +543,7 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
     }
     for (const oldId of state.knownWorkspaceUnion) {
       if (!nextUnion.has(oldId)) {
-        cache.deleteSessionFamily(serverId, oldId)
-        state.candidates.delete(oldId)
-        state.oversizedCursorBySession.delete(oldId)
-        state.failedSessions.delete(oldId)
-        if (state.inFlight?.sessionId === oldId) {
-          state.inFlight.abort.abort()
-        }
+        purgeCandidate(serverId, state, oldId)
       }
     }
     for (const id of nextUnion) {
@@ -594,6 +736,8 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
     const state = getOrCreateState(serverId)
     state.paused = false
     state.unsupportedClient = undefined
+    state.serverBudgetPausedAtReclaimSeq = undefined
+    state.budgetPausedRefreshSessions.clear()
     state.failedSessions.clear()
     scheduleServer(serverId)
   }
@@ -619,6 +763,8 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
 
   function dispose(): void {
     disposed = true
+    offReclaim()
+    globalBudgetPausedAtReclaimSeq = undefined
     for (const state of servers.values()) {
       clearServerTimers(state)
       state.inFlight?.abort.abort()
