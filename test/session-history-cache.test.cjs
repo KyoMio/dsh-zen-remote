@@ -697,3 +697,382 @@ test('empty session cursor -1 advances to 0, invalid snapshots are rejected, and
   assert.equal(cache.getSnapshot('srv-1', 'grow-1'), undefined, 'stale same-session entry must be removed on oversized refresh')
   assert.ok(cache.getSnapshot('srv-1', 'warm-keep'), 'unrelated warm session must survive')
 })
+
+async function driveMicrotasks(steps = 100) {
+  for (let i = 0; i < steps; i += 1) await Promise.resolve()
+}
+
+test('prewarm stops at single-server maxBytesPerServer quota and resumes after space is freed', async () => {
+  const clock = fakeClock()
+  const snapFor = (id) => makeSnapshot(1, [makeRecord(1, 'message', { text: 'x'.repeat(500) })], { id })
+  const oneSize = estimateValueBytes(snapFor('s-1'))
+  const maxBytesPerServer = Math.floor(oneSize * 2.5)
+  const cache = createSessionHistoryCache({
+    clock,
+    maxBytesPerServer,
+    maxTotalBytes: oneSize * 10,
+    maxSnapshotBytes: oneSize * 2,
+  })
+  const calls = []
+
+  const client = {
+    state: 'online',
+    async fetchSessionSnapshot(req) {
+      if (calls.length >= 20) return { ok: false, reason: 'unsupported' }
+      calls.push(req.address.sessionId)
+      await Promise.resolve()
+      return { ok: true, mode: 'full', snapshot: snapFor(req.address.sessionId) }
+    },
+  }
+
+  const scheduler = createSessionPrewarmScheduler({
+    cache,
+    getOnlineTargets: () => [{ serverId: 'srv-1', client }],
+    isForegroundBusy: () => false,
+    clock,
+    topN: 4,
+  })
+
+  try {
+    scheduler.noteWorkspaceFrame('srv-1', {
+      type: 'baseline',
+      value: { items: [{ workspaceId: 'w-1', sessionIds: ['s-1', 's-2', 's-3', 's-4'] }] },
+    })
+    scheduler.noteSessionList('srv-1', {
+      items: [
+        { sessionId: 's-1', updatedAt: 4000 },
+        { sessionId: 's-2', updatedAt: 3000 },
+        { sessionId: 's-3', updatedAt: 2000 },
+        { sessionId: 's-4', updatedAt: 1000 },
+      ],
+    })
+    await driveMicrotasks(100)
+
+    assert.ok(calls.length <= 3, `expected <= 3 calls on initial fill, got ${calls.length}: ${calls.join(',')}`)
+    assert.ok(cache.peekSnapshotMeta('srv-1', 's-1'), 's-1 must stay cached')
+    assert.ok(cache.peekSnapshotMeta('srv-1', 's-2'), 's-2 must stay cached')
+    assert.equal(cache.peekSnapshotMeta('srv-1', 's-3'), undefined, 's-3 must not be cached')
+    assert.equal(cache.peekSnapshotMeta('srv-1', 's-4'), undefined, 's-4 must not be cached')
+
+    scheduler.noteWorkspaceFrame('srv-1', {
+      type: 'upsert',
+      workspace: { workspaceId: 'w-1', sessionIds: ['s-2', 's-3', 's-4'] },
+    })
+    await driveMicrotasks(100)
+
+    assert.equal(cache.peekSnapshotMeta('srv-1', 's-1'), undefined)
+    assert.ok(cache.peekSnapshotMeta('srv-1', 's-2'), 's-2 must stay cached after reclaiming s-1')
+    assert.ok(cache.peekSnapshotMeta('srv-1', 's-3'), 's-3 must be prewarmed after reclaiming s-1')
+    assert.equal(cache.peekSnapshotMeta('srv-1', 's-4'), undefined, 's-4 must remain uncached under quota')
+  } finally {
+    scheduler.dispose()
+  }
+})
+
+test('prewarm avoids cross-server ping-pong under shared maxTotalBytes quota', async () => {
+  const clock = fakeClock()
+  const snapFor = (id) => makeSnapshot(1, [makeRecord(1, 'message', { text: 'x'.repeat(500) })], { id })
+  const oneSize = estimateValueBytes(snapFor('a1'))
+  const maxTotalBytes = Math.floor(oneSize * 2.5)
+  const cache = createSessionHistoryCache({
+    clock,
+    maxBytesPerServer: oneSize * 3,
+    maxTotalBytes,
+    maxSnapshotBytes: oneSize * 2,
+  })
+  const calls = []
+
+  const makeClient = (serverId) => ({
+    state: 'online',
+    async fetchSessionSnapshot(req) {
+      if (calls.length >= 20) return { ok: false, reason: 'unsupported' }
+      calls.push(`${serverId}:${req.address.sessionId}`)
+      await Promise.resolve()
+      return { ok: true, mode: 'full', snapshot: snapFor(req.address.sessionId) }
+    },
+  })
+
+  const client1 = makeClient('srv-1')
+  const client2 = makeClient('srv-2')
+  const scheduler = createSessionPrewarmScheduler({
+    cache,
+    getOnlineTargets: () => [
+      { serverId: 'srv-1', client: client1 },
+      { serverId: 'srv-2', client: client2 },
+    ],
+    isForegroundBusy: () => false,
+    clock,
+    topN: 2,
+  })
+
+  try {
+    scheduler.noteSessionList('srv-1', {
+      items: [
+        { sessionId: 'a1', updatedAt: 2000 },
+        { sessionId: 'a2', updatedAt: 1000 },
+      ],
+    })
+    scheduler.noteSessionList('srv-2', {
+      items: [
+        { sessionId: 'b1', updatedAt: 2000 },
+        { sessionId: 'b2', updatedAt: 1000 },
+      ],
+    })
+    await driveMicrotasks(100)
+
+    assert.ok(calls.length <= 4, `expected <= 4 calls without ping-pong, got ${calls.length}: ${calls.join(',')}`)
+    assert.ok(cache.stats().totalBytes <= maxTotalBytes)
+  } finally {
+    scheduler.dispose()
+  }
+})
+
+test('prewarmed putSnapshot refuses to evict visited snapshots under per-server quota', () => {
+  const snapFor = (id) => makeSnapshot(1, [makeRecord(1, 'message', { text: 'x'.repeat(500) })], { id })
+  const oneSize = estimateValueBytes(snapFor('v-1'))
+  const cache = createSessionHistoryCache({
+    maxBytesPerServer: Math.floor(oneSize * 2.5),
+    maxTotalBytes: oneSize * 10,
+    maxSnapshotBytes: oneSize * 2,
+  })
+
+  assert.equal(cache.putSnapshot('srv-1', 'v-1', snapFor('v-1'), 'visited'), true)
+  assert.equal(cache.putSnapshot('srv-1', 'v-2', snapFor('v-2'), 'visited'), true)
+  assert.equal(cache.putSnapshot('srv-1', 'p-1', snapFor('p-1'), 'prewarmed'), false)
+  assert.ok(cache.getSnapshot('srv-1', 'v-1'), 'v-1 must remain cached')
+  assert.ok(cache.getSnapshot('srv-1', 'v-2'), 'v-2 must remain cached')
+  assert.equal(cache.getSnapshot('srv-1', 'p-1'), undefined, 'p-1 must not be cached')
+})
+
+test('prewarmed putSnapshot refuses to evict visited snapshots or pages under global quota', () => {
+  const snapFor = (id) => makeSnapshot(1, [makeRecord(1, 'message', { text: 'x'.repeat(500) })], { id })
+  const oneSize = estimateValueBytes(snapFor('v-1'))
+  const pageChars = Math.max(100, Math.floor((oneSize - 146) / 2))
+  const page = { items: ['p'.repeat(pageChars)] }
+  const cache = createSessionHistoryCache({
+    maxTotalBytes: Math.floor(oneSize * 2.5),
+    maxBytesPerServer: oneSize * 3,
+    maxSnapshotBytes: oneSize * 2,
+    maxPageBytes: oneSize * 2,
+    maxSinglePageBytes: oneSize * 2,
+  })
+
+  assert.equal(cache.putSnapshot('srv-1', 'v-1', snapFor('v-1'), 'visited'), true)
+  assert.equal(cache.putPage('srv-1', 'pg-1', { beforeSeq: 10 }, page), true)
+  assert.equal(cache.putSnapshot('srv-2', 'p-1', snapFor('p-1'), 'prewarmed'), false)
+  assert.ok(cache.getSnapshot('srv-1', 'v-1'), 'visited snapshot must remain cached')
+  assert.deepEqual(cache.getPage('srv-1', 'pg-1', { beforeSeq: 10 }), page, 'page must remain cached')
+  assert.equal(cache.getSnapshot('srv-2', 'p-1'), undefined, 'p-1 must not be cached')
+})
+
+test('prewarm refresh growth under quota does not evict neighbor or thrash', async () => {
+  const clock = fakeClock()
+  const snapFor = (id, cursor = 1, textLen = 500) =>
+    makeSnapshot(cursor, [makeRecord(cursor, 'message', { text: 'x'.repeat(textLen) })], { id })
+  const oneSize = estimateValueBytes(snapFor('s-1'))
+  const grownTextLen = 500 + Math.floor(oneSize * 0.35)
+  const grownSnap = snapFor('s-1', 2, grownTextLen)
+  const cache = createSessionHistoryCache({
+    clock,
+    maxSnapshotBytes: oneSize * 2,
+    maxBytesPerServer: Math.floor(oneSize * 2.5),
+    maxTotalBytes: oneSize * 10,
+  })
+  const calls = []
+  let refreshed = false
+
+  const client = {
+    state: 'online',
+    async fetchSessionSnapshot(req) {
+      if (calls.length >= 20) return { ok: false, reason: 'unsupported' }
+      calls.push({ sessionId: req.address.sessionId, knownCursor: req.knownCursor })
+      await Promise.resolve()
+      if (req.address.sessionId === 's-1' && refreshed) {
+        return { ok: true, mode: 'full', snapshot: grownSnap }
+      }
+      return { ok: true, mode: 'full', snapshot: snapFor(req.address.sessionId) }
+    },
+  }
+
+  const scheduler = createSessionPrewarmScheduler({
+    cache,
+    getOnlineTargets: () => [{ serverId: 'srv-1', client }],
+    isForegroundBusy: () => false,
+    clock,
+  })
+
+  try {
+    scheduler.noteSessionList('srv-1', {
+      items: [
+        { sessionId: 's-1', updatedAt: 2000 },
+        { sessionId: 's-2', updatedAt: 1000 },
+      ],
+    })
+    await driveMicrotasks(60)
+    assert.ok(cache.peekSnapshotMeta('srv-1', 's-1'))
+    assert.ok(cache.peekSnapshotMeta('srv-1', 's-2'))
+
+    refreshed = true
+    scheduler.noteControlFrame('srv-1', { type: 'projection', sessionId: 's-1', seq: 2 })
+    await driveMicrotasks(100)
+
+    assert.ok(calls.length <= 4, `expected <= 4 calls without thrashing, got ${calls.length}`)
+    assert.ok(cache.peekSnapshotMeta('srv-1', 's-2'), 's-2 must remain cached')
+    assert.ok(cache.peekSnapshotMeta('srv-1', 's-1'), 's-1 must remain cached')
+    assert.equal(calls.filter((c) => c.sessionId === 's-2').length, 1, 's-2 must not be re-fetched')
+  } finally {
+    scheduler.dispose()
+  }
+})
+
+test('prewarm runNext stops and reports error on unknown !res.ok reason', async () => {
+  const clock = fakeClock()
+  const cache = createSessionHistoryCache({ clock })
+  const calls = []
+  const errors = []
+
+  const client = {
+    state: 'online',
+    async fetchSessionSnapshot(req) {
+      if (calls.length >= 20) return { ok: false, reason: 'unsupported' }
+      calls.push(req)
+      await Promise.resolve()
+      return { ok: false, reason: 'temporary' }
+    },
+  }
+
+  const scheduler = createSessionPrewarmScheduler({
+    cache,
+    getOnlineTargets: () => [{ serverId: 'srv-1', client }],
+    isForegroundBusy: () => false,
+    clock,
+    onError: (serverId, sessionId, error) => errors.push({ serverId, sessionId, error }),
+  })
+
+  try {
+    scheduler.noteSessionList('srv-1', { items: [{ sessionId: 's-1', updatedAt: 1000 }] })
+    await driveMicrotasks(100)
+
+    assert.equal(calls.length, 1)
+    assert.equal(errors.length, 1)
+  } finally {
+    scheduler.dispose()
+  }
+})
+
+test('prewarm runNext stops and reports error when unchanged resolves after local entry removal', async () => {
+  const clock = fakeClock()
+  const cache = createSessionHistoryCache({ clock })
+  cache.putSnapshot('srv-1', 's-1', makeSnapshot(1, [makeRecord(1)], { id: 's-1' }), 'prewarmed')
+  const calls = []
+  const errors = []
+
+  const client = {
+    state: 'online',
+    async fetchSessionSnapshot(req) {
+      if (calls.length >= 20) return { ok: false, reason: 'unsupported' }
+      calls.push(req)
+      await Promise.resolve()
+      cache.deleteSessionFamily('srv-1', 's-1')
+      return { ok: true, mode: 'unchanged', cursor: 1 }
+    },
+  }
+
+  const scheduler = createSessionPrewarmScheduler({
+    cache,
+    getOnlineTargets: () => [{ serverId: 'srv-1', client }],
+    isForegroundBusy: () => false,
+    clock,
+    onError: (serverId, sessionId, error) => errors.push({ serverId, sessionId, error }),
+  })
+
+  try {
+    scheduler.noteSessionList('srv-1', { items: [{ sessionId: 's-1', updatedAt: 1000 }] })
+    scheduler.noteControlFrame('srv-1', { type: 'projection', sessionId: 's-1', seq: 2 })
+    await driveMicrotasks(100)
+
+    assert.equal(calls.length, 1)
+    assert.equal(errors.length, 1)
+  } finally {
+    scheduler.dispose()
+  }
+})
+
+test('prewarm runNext stops and reports error when delta keeps failing with seq gap without knownCursor', async () => {
+  const clock = fakeClock()
+  const cache = createSessionHistoryCache({ clock })
+  cache.putSnapshot('srv-1', 's-1', makeSnapshot(1, [makeRecord(1)], { id: 's-1' }), 'prewarmed')
+  const calls = []
+  const errors = []
+
+  const client = {
+    state: 'online',
+    async fetchSessionSnapshot(req) {
+      if (calls.length >= 20) return { ok: false, reason: 'unsupported' }
+      calls.push(req)
+      await Promise.resolve()
+      return {
+        ok: true,
+        mode: 'delta',
+        baseCursor: 1,
+        cursor: 5,
+        records: [makeRecord(4), makeRecord(5)],
+        hasMore: false,
+      }
+    },
+  }
+
+  const scheduler = createSessionPrewarmScheduler({
+    cache,
+    getOnlineTargets: () => [{ serverId: 'srv-1', client }],
+    isForegroundBusy: () => false,
+    clock,
+    onError: (serverId, sessionId, error) => errors.push({ serverId, sessionId, error }),
+  })
+
+  try {
+    scheduler.noteSessionList('srv-1', { items: [{ sessionId: 's-1', updatedAt: 1000 }] })
+    scheduler.noteControlFrame('srv-1', { type: 'projection', sessionId: 's-1', seq: 5 })
+    await driveMicrotasks(100)
+
+    assert.ok(calls.length >= 1 && calls.length <= 2, `expected 1-2 calls, got ${calls.length}`)
+    assert.equal(errors.length, 1)
+  } finally {
+    scheduler.dispose()
+  }
+})
+
+test('prewarm runNext stops and reports error on unknown response mode', async () => {
+  const clock = fakeClock()
+  const cache = createSessionHistoryCache({ clock })
+  const calls = []
+  const errors = []
+
+  const client = {
+    state: 'online',
+    async fetchSessionSnapshot(req) {
+      if (calls.length >= 20) return { ok: false, reason: 'unsupported' }
+      calls.push(req)
+      await Promise.resolve()
+      return { ok: true, mode: 'mystery' }
+    },
+  }
+
+  const scheduler = createSessionPrewarmScheduler({
+    cache,
+    getOnlineTargets: () => [{ serverId: 'srv-1', client }],
+    isForegroundBusy: () => false,
+    clock,
+    onError: (serverId, sessionId, error) => errors.push({ serverId, sessionId, error }),
+  })
+
+  try {
+    scheduler.noteSessionList('srv-1', { items: [{ sessionId: 's-1', updatedAt: 1000 }] })
+    await driveMicrotasks(100)
+
+    assert.equal(calls.length, 1)
+    assert.equal(errors.length, 1)
+  } finally {
+    scheduler.dispose()
+  }
+})
