@@ -27,7 +27,11 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
 
@@ -44,10 +48,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build and verify committed lib artifacts
-        run: |
-          pnpm build
-          git diff --exit-code -- lib
+      - name: Build committed lib artifacts
+        run: pnpm build
+
+      - name: Verify committed lib artifacts
+        run: git diff --exit-code -- lib
 
       - name: Typecheck
         run: pnpm verify
