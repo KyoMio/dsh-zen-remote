@@ -330,7 +330,7 @@ test('REMOTE_WORKSPACE_SIDEBAR_CSS covers host pill, right-side pulse status dot
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /html\[data-ds-theme-source="dark"\] \[data-zr-local-ws-header="1"\]/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /html\[data-ds-theme-source="system"\] \[data-zr-local-ws-header="1"\]/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /html\[data-ds-theme-source="dark"\] \[data-zr-ws-header-toggle="1"\]:focus-visible/)
-  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-sess-decor="time"\][\s\S]*?margin-left:\s*auto/)
+  assert.doesNotMatch(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-sess-decor="time"\]/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /html\[data-ds-theme-source="dark"\]/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /prefers-color-scheme:\s*dark/)
   // Four states are distinguished by dot color and pulse motion, never a text label.
@@ -1148,13 +1148,9 @@ test('desktop client role decorates remote workspace rows, header and session ti
   assert.match(header.textContent, /远程工作区/)
   assert.match(header.textContent, /1 \/ 2 在线/)
 
-  // Remote session rows get relative timestamps; local rows do not.
-  const sessionOneTime = fixture.offlineSessionRow.querySelectorAll(`[${SESS_TIME_ATTR}]`)
-  assert.equal(sessionOneTime.length, 1)
-  assert.equal(sessionOneTime[0].getAttribute(SESS_DECOR_ATTR), 'time')
-  assert.equal(sessionOneTime[0].textContent, '刚刚')
-  const sessionTwoTime = fixture.onlineSessionRow.querySelectorAll(`[${SESS_TIME_ATTR}]`)
-  assert.equal(sessionTwoTime[0].textContent, '12 分钟前')
+  // Remote session rows do not inject duplicate relative timestamps; DSH renders native timestamps.
+  assert.equal(fixture.offlineSessionRow.querySelectorAll(`[${SESS_TIME_ATTR}]`).length, 0)
+  assert.equal(fixture.onlineSessionRow.querySelectorAll(`[${SESS_TIME_ATTR}]`).length, 0)
   assert.equal(fixture.localSessionRow.querySelectorAll(`[${SESS_DECOR_ATTR}]`).length, 0)
 
   // Stylesheet is present while remote rows exist.
@@ -1177,7 +1173,7 @@ test('desktop client role decorates remote workspace rows, header and session ti
   assert.equal(updatedStatus.children[0].getAttribute(WS_DECOR_ATTR), 'dot')
   assert.match(header.textContent, /2 \/ 2 在线/)
 
-  // Live session snapshot update refreshes the relative timestamp.
+  // Live session snapshot update keeps session rows free of injected timestamps.
   sessSnap = {
     byId: {
       ...sessSnap.byId,
@@ -1186,7 +1182,7 @@ test('desktop client role decorates remote workspace rows, header and session ti
   }
   sessList.fire()
   await flush()
-  assert.equal(fixture.onlineSessionRow.querySelectorAll(`[${SESS_TIME_ATTR}]`)[0].textContent, '3 天前')
+  assert.equal(fixture.onlineSessionRow.querySelectorAll(`[${SESS_TIME_ATTR}]`).length, 0)
 
   for (const stop of cleanups) stop()
 })
@@ -1426,7 +1422,7 @@ test('M27: desktop shell is active at any width; browser below 1024px (tablet dr
   viewportListener?.()
   assert.equal(textSpanOf(fixture.offlineRow).textContent, '项目A')
   assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 1)
-  assert.equal(fixture.offlineSessionRow.querySelectorAll(`[${SESS_DECOR_ATTR}]`).length, 1)
+  assert.equal(fixture.offlineSessionRow.querySelectorAll(`[${SESS_DECOR_ATTR}]`).length, 0)
 
   // Unmount restores everything.
   for (const stop of cleanups) stop()
@@ -1632,7 +1628,7 @@ test('M29: a remote row reused as a local row drops its pill/state/timestamp res
 
   assert.equal(stats[stats.length - 1].titleRestores, 3)
   assert.equal(fixture.offlineRow.querySelectorAll(`[${WS_DECOR_ATTR}]`).length > 0, true)
-  assert.equal(fixture.offlineSessionRow.querySelectorAll(`[${SESS_DECOR_ATTR}]`).length, 1)
+  assert.equal(fixture.offlineSessionRow.querySelectorAll(`[${SESS_DECOR_ATTR}]`).length, 0)
 
   // React reuses the first remote row and its session row for local entries
   // while the second remote row keeps the effect active.
@@ -1653,7 +1649,7 @@ test('M29: a remote row reused as a local row drops its pill/state/timestamp res
   // The still-remote row keeps its decorations and the header count shrinks.
   assert.equal(textSpanOf(fixture.onlineRow).textContent, 'Project B')
   assert.equal(fixture.onlineRow.querySelectorAll(`[${WS_DECOR_ATTR}]`).length > 0, true)
-  assert.equal(fixture.onlineSessionRow.querySelectorAll(`[${SESS_DECOR_ATTR}]`).length, 1)
+  assert.equal(fixture.onlineSessionRow.querySelectorAll(`[${SESS_DECOR_ATTR}]`).length, 0)
   const header = env.doc.querySelectorAll(`[${HEADER_ATTR}]`)[0]
   assert.match(header.textContent, /1 \/ 1 在线/)
 })
@@ -1942,7 +1938,7 @@ test('M30: with no remote workspaces and no residue, store updates short-circuit
   assert.equal(env.doc.stats.elementQueries, elementQueriesBefore)
 })
 
-test('relative timestamps refresh on the periodic timer and stop on unmount', async (t) => {
+test('session rows never gain injected timestamps across periodic ticks or unmount', async (t) => {
   const env = setupEnvironment(t)
   const tree = env.doc.createElement('div')
   tree.setAttribute('role', 'tree')
@@ -1981,11 +1977,11 @@ test('relative timestamps refresh on the periodic timer and stop on unmount', as
   })
   await flush()
   assert.equal(textSpanOf(workspaceRow).textContent, 'Project')
-  assert.equal(sessionRow.querySelectorAll(`[${SESS_TIME_ATTR}]`)[0].textContent, '刚刚')
+  assert.equal(sessionRow.querySelectorAll(`[${SESS_TIME_ATTR}]`).length, 0)
 
   now += 12 * 60_000
   await new Promise((resolve) => setTimeout(resolve, 30))
-  assert.equal(sessionRow.querySelectorAll(`[${SESS_TIME_ATTR}]`)[0].textContent, '12 分钟前')
+  assert.equal(sessionRow.querySelectorAll(`[${SESS_TIME_ATTR}]`).length, 0)
 
   for (const stop of cleanups) stop()
   assert.equal(sessionRow.querySelectorAll(`[${SESS_DECOR_ATTR}]`).length, 0)
@@ -2405,7 +2401,7 @@ test('M29: last remote row removed, reused off-tree as local, and reinserted lea
   assert.equal(textSpanOf(workspaceRow).textContent, '项目A')
   assert.equal(workspaceRow.querySelectorAll(`[${WS_DECOR_ATTR}]`).length > 0, true)
   assert.equal(workspaceRow.getAttribute(WS_ROW_ATTR), '1')
-  assert.equal(sessionRow.querySelectorAll(`[${SESS_DECOR_ATTR}]`).length, 1)
+  assert.equal(sessionRow.querySelectorAll(`[${SESS_DECOR_ATTR}]`).length, 0)
   assert.equal(env.doc.querySelectorAll(`[${HEADER_ATTR}]`).length, 1)
   assert.equal(env.doc.head.querySelectorAll('[data-plugin="dsh-zen-remote-workspace-sidebar"]').length, 1)
 
@@ -3081,7 +3077,7 @@ test('M29/M30: switching trees drains pending removal records before disconnecti
   assert.equal(rowA.getAttribute(WS_ROW_ATTR), '1')
   assert.equal(rowA.getAttribute(WS_STATE_ATTR), 'offline')
   assert.equal(rowA.querySelectorAll(`[${WS_DECOR_ATTR}]`).length > 0, true)
-  assert.equal(sessionA.querySelectorAll(`[${SESS_DECOR_ATTR}]`).length, 1)
+  assert.equal(sessionA.querySelectorAll(`[${SESS_DECOR_ATTR}]`).length, 0)
   assert.equal(textSpanOf(rowB).textContent, 'Local · Workspace')
   assert.equal(rowB.hasAttribute(WS_ROW_ATTR), false)
   const observer = env.activeObservers()[0]

@@ -207,20 +207,6 @@ export const REMOTE_WORKSPACE_SIDEBAR_CSS = `/* ---------- remote workspace row 
   }
 }
 
-/* ---------- remote session row relative timestamp ---------- */
-[data-zr-sess-decor="time"] {
-  margin-left: auto;
-  flex: 0 0 auto;
-  padding-left: 6px;
-  font-size: 10px;
-  line-height: 16px;
-  color: var(--dsw-alias-label-tertiary, #9ca3af);
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-  pointer-events: none;
-  opacity: 0.85;
-}
-
 /* ---------- dark theme fallbacks ---------- */
 html[data-ds-theme-source="dark"] [data-zr-ws-decor="host"],
 body[data-ds-dark-theme] [data-zr-ws-decor="host"] {
@@ -256,10 +242,6 @@ html[data-ds-theme-source="dark"] [data-zr-ws-header-toggle="1"]:focus-visible,
 body[data-ds-dark-theme] [data-zr-ws-header-toggle="1"]:focus-visible {
   outline-color: var(--dsw-alias-border-l3, rgba(255, 255, 255, 0.32));
 }
-html[data-ds-theme-source="dark"] [data-zr-sess-decor="time"],
-body[data-ds-dark-theme] [data-zr-sess-decor="time"] {
-  color: var(--dsw-alias-label-tertiary, #6b7280);
-}
 @media (prefers-color-scheme: dark) {
   html[data-ds-theme-source="system"] [data-zr-ws-decor="host"] {
     color: var(--dsw-alias-label-secondary, #d1d5db);
@@ -284,9 +266,6 @@ body[data-ds-dark-theme] [data-zr-sess-decor="time"] {
   }
   html[data-ds-theme-source="system"] [data-zr-ws-header-toggle="1"]:focus-visible {
     outline-color: var(--dsw-alias-border-l3, rgba(255, 255, 255, 0.32));
-  }
-  html[data-ds-theme-source="system"] [data-zr-sess-decor="time"] {
-    color: var(--dsw-alias-label-tertiary, #6b7280);
   }
 }
 `

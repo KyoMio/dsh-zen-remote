@@ -9,7 +9,6 @@ import {
 import {
   describeRemoteWorkspaceState,
   formatLocalWorkspaceHeader,
-  formatRelativeTime,
   formatRemoteWorkspaceHeader,
   normalizeSidebarLang,
   parseRemoteWorkspaceTitle,
@@ -32,7 +31,6 @@ const SESSION_ROW_SELECTOR = '[role="treeitem"][data-row-key^="session:zr~"]'
 const WORKSPACE_KEY_PREFIX = 'workspace:zr~'
 const SESSION_KEY_PREFIX = 'session:zr~'
 const ROW_KEY_PREFIX = 'workspace:'
-const SESSION_ID_KEY_PREFIX = 'session:'
 
 export const WS_ROW_ATTR = 'data-zr-ws-row'
 export const WS_STATE_ATTR = 'data-zr-ws-state'
@@ -561,12 +559,10 @@ export function installRemoteWorkspaceSidebar(
   options: RemoteWorkspaceSidebarOptions = {},
 ): void {
   const probeRole = options.probeRole ?? probeClientConfigRole
-  const readNow = options.now ?? Date.now
   const readLang = options.lang ?? detectLang
   const readDesktopShell = options.isDesktopShell ?? detectDesktopShell
   const readDesktopViewport = options.isDesktopViewport ?? defaultIsDesktopViewport
   const subscribeViewport = options.subscribeViewport ?? defaultSubscribeViewport
-  const intervalMs = options.intervalMs ?? 60_000
   const resolveStorage = (): StorageLike | undefined => {
     if ('storage' in options) return options.storage
     try {
@@ -599,7 +595,6 @@ export function installRemoteWorkspaceSidebar(
     let remoteCollapsed = readRemoteSectionCollapsed(resolveStorage())
     let statusUnsub: (() => void) | undefined
     let offViewport: (() => void) | undefined
-    let timer: ReturnType<typeof setInterval> | undefined
     let syncing = false
     let scheduledSync = false
     let pendingForceScan = false
@@ -645,19 +640,6 @@ export function installRemoteWorkspaceSidebar(
       } else if (statusUnsub !== undefined) {
         statusUnsub()
         statusUnsub = undefined
-      }
-    }
-
-    const ensureTimer = (needed: boolean): void => {
-      if (needed) {
-        if (timer === undefined) {
-          timer = setInterval(() => {
-            if (!disposed) scheduleSync(false)
-          }, intervalMs)
-        }
-      } else if (timer !== undefined) {
-        clearInterval(timer)
-        timer = undefined
       }
     }
 
@@ -936,7 +918,6 @@ export function installRemoteWorkspaceSidebar(
       pruneTitleHosts()
       pruneTitleSlots()
       ensureStatusSubscription(false)
-      ensureTimer(false)
       resetHeaderMotion(headerMotion, false)
       resetHeaderMotion(localHeaderMotion, false)
       titleRestores.clear()
@@ -1092,21 +1073,6 @@ export function installRemoteWorkspaceSidebar(
       if (el === undefined) return
       if (isFirst) setAttributeIfChanged(el, HEADER_FIRST_ATTR, '1')
       else if (el.hasAttribute(HEADER_FIRST_ATTR)) el.removeAttribute(HEADER_FIRST_ATTR)
-    }
-
-    const ensureSessionTime = (row: Element, text: string | undefined): void => {
-      let span = directChildWithAttr(row, SESS_DECOR_ATTR, 'time')
-      if (text === undefined) {
-        if (span !== null) span.remove()
-        return
-      }
-      if (span === null) {
-        span = document.createElement('span')
-        span.setAttribute(SESS_DECOR_ATTR, 'time')
-        span.setAttribute(SESS_TIME_ATTR, '1')
-      }
-      if (span.textContent !== text) span.textContent = text
-      if (span.parentElement !== row) row.appendChild(span)
     }
 
     const findMountPoint = (): Element | null => {
@@ -1679,7 +1645,6 @@ export function installRemoteWorkspaceSidebar(
         for (let pass = 0; pass < 2; pass += 1) {
           const tree = treeEl
           if (tree === undefined) return
-          const now = readNow()
           const lang = readLang()
           const workspaceRows = Array.from(tree.querySelectorAll(WORKSPACE_ROW_SELECTOR))
           const sessionRows = Array.from(tree.querySelectorAll(SESSION_ROW_SELECTOR))
@@ -1689,7 +1654,6 @@ export function installRemoteWorkspaceSidebar(
             hasDecorations = false
             if (adoptPreferredTree()) continue
             ensureStatusSubscription(false)
-            ensureTimer(false)
             removeStyle()
             syncDiscoveryObserver()
             reportSync({
@@ -1702,7 +1666,6 @@ export function installRemoteWorkspaceSidebar(
           }
           ensureStyle()
           ensureStatusSubscription(true)
-          ensureTimer(sessionRows.length > 0)
 
           const workspacesService = ctx.get('workspaces') as WorkspaceServiceLike | undefined
           const workspaceTitles = new Map<string, string>()
@@ -1712,8 +1675,6 @@ export function installRemoteWorkspaceSidebar(
               workspaceTitles.set(item.workspaceId, item.title)
             }
           }
-          const sessionsService = ctx.get('sessions') as SessionsServiceLike | undefined
-          const sessionsSnapshot = sessionsService?.list?.getSnapshot()
           const statusSnapshot = statusStore().getSnapshot()
           const statusView = statusSnapshot.view
 
@@ -1886,14 +1847,7 @@ export function installRemoteWorkspaceSidebar(
             )
           }
 
-          const activeSessionRows = new Set<Element>(sessionRows)
-          for (const row of sessionRows) {
-            const key = row.getAttribute('data-row-key')
-            if (key === null) continue
-            const sessionId = key.slice(SESSION_ID_KEY_PREFIX.length)
-            const updatedAt = sessionsSnapshot?.byId[sessionId]?.updatedAt
-            ensureSessionTime(row, formatRelativeTime(updatedAt, now, lang))
-          }
+          const activeSessionRows = new Set<Element>()
 
           sweepStale(tree, {
             workspace: activeWorkspaceRows,
@@ -1945,7 +1899,6 @@ export function installRemoteWorkspaceSidebar(
         active = false
         pendingForceScan = false
         ensureStatusSubscription(false)
-        ensureTimer(false)
         drainObserverRecords()
         observer?.disconnect()
         observer = undefined
@@ -2016,7 +1969,6 @@ export function installRemoteWorkspaceSidebar(
       offViewport = undefined
       for (const off of offs) off()
       ensureStatusSubscription(false)
-      ensureTimer(false)
       drainObserverRecords()
       observer?.disconnect()
       observer = undefined

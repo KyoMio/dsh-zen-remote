@@ -17,7 +17,7 @@
 <a href="https://dsh-plugin.org/plugins/kyomio/dsh-zen-remote"><img src="https://dsh-plugin.org/badges/listed.svg" alt="Listed on dsh-plugin.org"></a>
 <a href="https://www.opensourcealternatives.to"><img src="https://www.opensourcealternatives.to/badge-osa.svg" alt="As seen on Open Source Alternatives" height="20"></a>
 <br>
-<img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2.1%20%E2%80%93%200.3.0--rc.1-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.2.1 – 0.3.0-rc.1">
+<img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2.1%20%E2%80%93%200.3.0--rc.4-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.2.1 – 0.3.0-rc.4">
 <img src="https://img.shields.io/node/v/dsh-zen-remote?style=flat-square&color=339933&logo=nodedotjs&logoColor=white" alt="Node">
 <img src="https://img.shields.io/badge/E2EE-X25519%20%2B%20AES--GCM-0D9488?style=flat-square" alt="E2EE X25519 + AES-GCM">
 <img src="https://img.shields.io/badge/P2P%20Mesh-UDP%20%2B%20Relay-5B4CF0?style=flat-square" alt="P2P Mesh UDP + Relay">
@@ -47,10 +47,18 @@
 | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/gateway-console-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/images/gateway-console.png"><img src="docs/images/gateway-console.png" alt="自建网关控制台展示 Studio-Mesh 网络、准入审批与双端直连/中转拓扑"></picture> | ![管理网络设备弹窗](docs/images/peer-devices-modal.png) |
 
 <details>
-<summary>展开查看节点组网与向导操作演示（动图）</summary>
+<summary>展开查看官方网关接入与自建网关接入操作演示（动图）</summary>
+
+**官方网关接入（OAuth 登录 + 多边缘择优 + 远程工作区置顶）**
 
 <p align="center">
-  <img src="docs/images/peer-mesh-demo.gif" alt="节点组网与向导流程演示" width="880">
+  <img src="docs/images/peer-mesh-official-demo.gif" alt="官方网关三步接入与远程工作区演示" width="880">
+</p>
+
+**自建网关接入（控制台生成 `zr-net://` + 展开高级选项 + 远程工作区置顶）**
+
+<p align="center">
+  <img src="docs/images/peer-mesh-demo.gif" alt="自建网关接入与节点组网演示" width="880">
 </p>
 
 </details>
@@ -191,8 +199,8 @@ cd ~/.dsh/profiles/desktop && pnpm install
 
 #### 1. 方式一：使用官方网关服务（免自建服务器）
 
-- **一键 OAuth 登录入网**：在 DSH 向导或命令行（`--oauth-browser`）中可浏览器一键授权，SSH/无头机器支持设备码 + 终端二维码（`--oauth-device`），重启后自动记住登录态与所选节点。
-- **多边缘节点择优接入**：自动探测各边缘中继延迟并选择最优节点，也支持随时手动切换。
+- **一键 OAuth 登录入网**：在 DSH 向导或命令行（`--oauth-browser`）中可浏览器一键授权，SSH/无头机器支持设备码 + 终端二维码（`--oauth-device`），重启后自动记住登录态与所选节点，并支持后台自动续期刷新凭据（短暂断网或限流时保留登录状态）。
+- **多边缘节点择优接入**：优先由 DSH 本机进程直连各边缘节点测速（绕开浏览器与系统代理）并选择最优节点，在边缘节点支持时结合出口指纹避开 VPN/代理出口偏差，也支持随时手动切换。
 - **免公网 IP 手机扫码即开 PWA**：在 DSH 或网关控制台生成一次性「手机扫码直登」二维码或预授权链接，手机扫码即可访问；优先建立点对点直连，直连受限或 DSH 自身监听 HTTPS 时走加密中转，支持在「**高级选项**」开关同账号免确认（`hostedAutoApproveSameAccount`，默认开启）。iOS 添加到主屏幕后，7 天内打开登录即可自动承接并长期保持登录状态；该模式下不再暴露单机 Host 端口与配对设置。
 - **端到端加密**：与自建网关同样使用 X25519 + AES-256-GCM 密封，主站和边缘节点均不持有会话密钥。
 
@@ -227,14 +235,22 @@ docker run -d --name zr-gateway \
    - **自建网关：粘贴邀请链接（`zr-net://…`）**：粘贴在网关控制台生成的邀请链接（明文网关链接会带 `?tls=0`；人工审批模式下 `#入网口令` 可省略；老式 `zr-nets://` / `zr-net+insecure://` 链接仍兼容解析）。也可展开「**高级：分项填写**」分别填写网关地址、16 位网络 ID 与可选口令。
    - **自建网关：账号登录**：填写网关地址并登录你的网关账号（密码仅在内存中用于拉取名下网络列表，绝不落盘），选择目标网络并加入。
    - **审批放行**：若网络开启了人工审批，向导显示「等待网络管理员批准」，管理员在控制台批准后自动上线。
-2. **第 3 步——三灯连通与自动互挂**：三盏状态灯（**本机身份已就绪**、**网络准入状态**、**设备发现与会话同步**）全绿后，网内在线电脑已开启远程的会话会自动出现在侧边栏（格式为「**设备名 · 工作区名**」），你本机开启远程的会话也会同步出现在对端。
+2. **第 3 步——三灯连通与自动互挂**：三盏状态灯（**本机身份已就绪**、**网络准入状态**、**设备发现与会话同步**）全绿后，网内在线电脑已开启远程的会话会自动置顶挂载到「**远程工作区**」分组下（干净工作区名 + 主机名胶囊 + 状态呼吸圆点），你本机开启远程的会话也会同步出现在对端。
 3. **日常节点控制与手机 PWA 接入**：
    - 总览卡实时显示**网络与设备互通**状态（`本机已挂载 X / M 台远端设备`、局域网直连 vs 经网关中转数量），同屏提供经所连网关接入的「**手机 / 浏览器接入（PWA）**」卡片（未在自建网关配好泛域名时同步显示教程直达引导）与「**高级选项**」弹窗（收拢**插件桥**与各类权限开关）。`peer` 模式下不再混排单机 Host 本地网关 / 配对码表单。
    - 点「**管理网络设备**」可查看每台设备的实时连接路径（**局域网直连** / **直连** / **经网关中转** / **离线** / **身份异常**）与延迟（`ms`），逐台切换「**挂载会话**」/「**忽略**」、触发**立即重探**，或在对端重装触发本地 TOFU `mismatch` 阻断时核对并点「**信任新身份**」。
 
-| 第 1 步：选择节点端角色 | 第 2 步：粘贴 `zr-net://` 邀请链接 | 第 3 步：已接入与多节点择优 |
+**官方网关接入（推荐，三步）**
+
+| 第 1 步：选择官方远程服务并 OAuth 登录 | 第 2 步：选择网络与低延迟边缘节点 | 第 3 步：三灯全绿并自动择优 |
 | --- | --- | --- |
-| ![配置向导第 1 步：选择节点端角色](docs/images/wizard-step1-role-path.png) | ![配置向导第 2 步：粘贴 zr-net:// 邀请链接](docs/images/wizard-step2-peer-join.png) | ![配置向导第 3 步：已成功接入网络与多边缘节点择优](docs/images/wizard-step3-verify-pair.png) |
+| ![官方接入第 1 步：选择官方远程服务并发起 OAuth 登录](docs/images/wizard-official-step1.png) | ![官方接入第 2 步：选择网络与边缘节点](docs/images/wizard-official-step2.png) | ![官方接入第 3 步：已成功接入网络与多边缘节点择优](docs/images/wizard-step3-verify-pair.png) |
+
+**自建网关接入（`zr-net://`，三步）**
+
+| 第 1 步：在自建控制台创建网络并复制链接 | 第 2 步：展开「高级与自建选项」切到节点端 | 第 3 步：粘贴 `zr-net://` 邀请链接并加入 |
+| --- | --- | --- |
+| ![自建接入第 1 步：网关控制台生成 zr-net:// 邀请链接](docs/images/gateway-console.png) | ![自建接入第 2 步：展开高级与自建选项并选择节点端](docs/images/wizard-step1-role-path.png) | ![自建接入第 3 步：粘贴 zr-net:// 邀请链接并加入网络](docs/images/wizard-step2-peer-join.png) |
 
 ```sh
 # 无头服务器终端一步入网（官方 OAuth 或自建邀请链接）
@@ -276,7 +292,7 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 在另一台只消费远端会话、无需对外服务的电脑上选择「**作为桌面客户端（从机）**」（或运行 `dsh-zen-remote client pair <hostUrl> --code <8位码>`）：
 
 - 默认支持同时配对连接**最多 8 台主服务端**（可通过 `maxServers` `1..64` 或环境变量 `LAN_GATE_MAX_SERVERS` 调整）。
-- 各主服务端工作区严格按**配对添加顺序**合并在本地工作区之后；同名服务端自动编号「名称-1」「名称-2」。
+- 各主服务端工作区排在本地工作区**之前**（远程之间仍按**配对添加顺序**），顶部归入可折叠的「**远程工作区**」分组头（显示在线数量），每行展示主机名胶囊与状态呼吸圆点（不显示「离线」文字）；同时存在本地工作区时下方显示「**本地工作区**」分隔标题，同名服务端自动编号「名称-1」「名称-2」。
 - 模型目录、标题栏状态图标、只读横幅、插件桥与文件上传按各会话所属 `serverId` 严格隔离。
 
 ---
@@ -362,9 +378,9 @@ DSH `0.3.0-rc.1` 移除了实验性消息回溯。只有仍提供 `rewind` 服�
 
 `peer`（经所连网关）与 `host`（单机直连）两种角色各自提供完整的移动端 Web 界面与锁屏推送能力，互不混用配置：
 
-- **移动端 PWA 界面与单次缓存秒开**：会话列表主屏 + 独立会话页两级页面栈（左缘右滑返回、安卓返回手势接管、内联统一启动页、壳体/图标/内容哈希资源离线缓存与会话目录 SWR 预载）。再次打开时可先显示缓存的真实会话，同时在后台同步最新状态。支持自动发现主屏全局面板 chips、记住上次工作区筛选、底部重排 composer 与附件上传、会话信息卡（六格统计含 `tok/s`、导出日志、重命名、Fork、归档、一键导出 PNG 分享长图、远程访问开关）。在手机浏览器直接访问网关首页时，头一屏会自动弹出「添加到主屏幕（PWA）」引导卡片（已安装为 PWA 独立应用打开或桌面端不弹出）。
+- **移动端 PWA 界面与单次缓存秒开**：会话列表主屏 + 独立会话页两级页面栈（左缘右滑返回、安卓返回手势接管、内联统一启动页、800ms 短竞态非阻塞 SWR 启动与 12 秒慢加载重试态、跨 DSH 重启按内容哈希复用插件/分片缓存与活跃会话「发现新版本 / 刷新」提示条）。支持自动发现主屏全局面板 chips、顶栏齿轮直达设置与独立安装指南按钮、远程工作区胶囊与呼吸状态圆点、底部重排 composer（模型搜索弹层自动钉在软键盘上方）与附件上传、会话信息卡（六格统计含 `tok/s`、导出日志、重命名、Fork、归档、一键导出 PNG 分享长图、远程访问开关）。在手机浏览器访问网关首页时提供 7 类场景「添加到主屏幕」引导（在微信/QQ/飞书/钉钉/小红书/抖音/微博等应用内浏览器中展示防吞码提示页而不消耗一次性链接，支持一键复制与「继续在浏览器中使用」）。
 - **免公网 IP 手机扫码直登（`peer` 模式，官方网关 / 自建泛域名网关通用）**：在 DSH 或自建网关控制台「设备详情 → 手机快速访问」生成一次性扫码登录二维码或 `?grant=` 预授权链接，手机无需公网 IP、每机端口映射或每机自配反代即可打开；建连后优先尝试 WebRTC 点对点直连，直连受限或 DSH 自身监听 HTTPS 时走网关加密隧道，iOS 添加到主屏幕后 7 天内打开登录即可自动承接并长期保持登录状态，并支持关闭「允许同账号免确认直登」改为桌面端手动审批。若需完全不搭任何外部网关、只对单台主力机开启手机访问，可切为独立的 `host` 模式。
-- **锁屏推送通知** *（载荷全程 `aes128gcm` 端到端加密；可通过 `pushEnabled` 一键总开关停用，在设置页按单台已配对设备独立暂停或恢复通知，或开启 `pushSessionName` 在正文首行显示 `来源会话：<会话名>`）*：
+- **锁屏推送通知** *（载荷全程 `aes128gcm` 端到端加密；`vapidSubject` 默认为 `mailto:support@zen-remote.com` 并自动关联 OAuth 邮箱，iOS 锁屏推送开箱可用；设置页提供状态徽标，不可用时保留前台应用内提醒；可通过 `pushEnabled` 一键总开关停用，按单台已配对设备独立暂停或恢复通知，或开启 `pushSessionName` 在正文首行显示 `来源会话：<会话名>`）*：
   1. **系统自动触发（`pushEnabled` 开启时恒开，不受最小间隔压制）**：
      - **工具等待授权**：超过 `DSH_PUSH_APPROVAL_GRACE_MS`（默认 5 秒，留给自动审批插件先处理）仍未决时推送「DSH 等你授权」。
      - **模型提问等待回答（`ask_user_question`）**：推送「DSH 等你回答」。
