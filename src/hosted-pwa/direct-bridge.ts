@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import http from 'node:http'
 import type net from 'node:net'
 import { networkInterfaces } from 'node:os'
+import { normalizeIceServerList, normalizeStunServerList, parseIceUrl, type HostedIceServer } from './guidance.js'
 
 interface NdcDataChannel {
   getLabel(): string
@@ -28,8 +29,16 @@ interface NdcPeerConnection {
   close(): void
 }
 
+interface NdcIceServerObject {
+  hostname: string
+  port: number
+  username?: string
+  password?: string
+  relayType?: 'TurnUdp' | 'TurnTcp' | 'TurnTls'
+}
+
 interface NdcModule {
-  PeerConnection: new (peerName: string, config: { iceServers: string[]; portRangeBegin?: number; portRangeEnd?: number }) => NdcPeerConnection
+  PeerConnection: new (peerName: string, config: { iceServers: (string | NdcIceServerObject)[]; portRangeBegin?: number; portRangeEnd?: number }) => NdcPeerConnection
   cleanup?: () => void
 }
 
@@ -57,8 +66,75 @@ export interface HostedDirectSignalResponse {
 export interface HostedDirectBridgeOptions {
   getTargetPort: () => number | null
   getStunServers?: () => string[]
+  getIceServers?: () => HostedIceServer[]
   gatherTimeoutMs?: number
   onLog?: (msg: string) => void
+}
+
+function formatIceHost(host: string): string {
+  return host.includes(':') ? `[${host}]` : host
+}
+
+/**
+ * Convert WebRTC-shaped iceServers into node-datachannel's config shape:
+ * STUN stays a URL string, TURN becomes a native object so credentials are
+ * never re-encoded into the URL and TLS/TCP/UDP relay type is explicit.
+ */
+export function toNdcIceServers(servers: HostedIceServer[]): (string | NdcIceServerObject)[] {
+  const out: (string | NdcIceServerObject)[] = []
+  for (const server of servers) {
+    const urls = Array.isArray(server.urls) ? server.urls : [server.urls]
+    for (const raw of urls) {
+      const parsed = parseIceUrl(raw)
+      if (parsed === null) continue
+      if (parsed.scheme === 'stun' || parsed.scheme === 'stuns') {
+        out.push(`${parsed.scheme}:${formatIceHost(parsed.host)}:${parsed.port}`)
+        continue
+      }
+      const relayType = parsed.scheme === 'turns' ? 'TurnTls' : parsed.transport === 'tcp' ? 'TurnTcp' : 'TurnUdp'
+      out.push({
+        hostname: parsed.host,
+        port: parsed.port,
+        username: server.username ?? '',
+        password: server.credential ?? '',
+        relayType,
+      })
+    }
+  }
+  return out
+}
+
+const MAX_LEGACY_CLIENT_STUN_SERVERS = 8
+
+function sanitizeLegacyClientStunServers(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  for (const item of raw) {
+    if (out.length >= MAX_LEGACY_CLIENT_STUN_SERVERS) break
+    const parsed = parseIceUrl(item)
+    if (parsed === null || (parsed.scheme !== 'stun' && parsed.scheme !== 'stuns')) continue
+    const value = (item as string).trim()
+    if (!out.includes(value)) out.push(value)
+  }
+  return out
+}
+
+/**
+ * Desktop ICE/STUN configuration is authoritative. Client-supplied ICE is
+ * never read; legacy client stunServers only apply when desktop has neither
+ * ICE nor STUN configured, and are restricted to STUN-only URLs.
+ */
+export function resolveHostedIceServers(
+  desktopIceRaw: unknown,
+  desktopStunRaw: unknown,
+  clientStunRaw?: unknown,
+): (string | NdcIceServerObject)[] {
+  const desktopIce = normalizeIceServerList(desktopIceRaw)
+  if (desktopIce.length > 0) return toNdcIceServers(desktopIce)
+  if (Array.isArray(desktopStunRaw) && desktopStunRaw.length > 0) {
+    return normalizeStunServerList(desktopStunRaw)
+  }
+  return sanitizeLegacyClientStunServers(clientStunRaw)
 }
 
 export const MAX_CHUNK_BYTES = 16 * 1024
@@ -130,13 +206,19 @@ export function isHostedForbiddenPath(rawUrl: string, options?: { isUpgrade?: bo
   return false
 }
 
+const EXCLUDED_VIRTUAL_INTERFACE_RE = /^(?:docker\d*|br-|veth|cni\d*|flannel|virbr\d*|cali|awdl\d*|llw\d*|anpi\d*|vEthernet|WSL|Loopback)/iu
+
+export function isExcludedVirtualInterface(name: string): boolean {
+  return EXCLUDED_VIRTUAL_INTERFACE_RE.test(name)
+}
+
 export function listDesktopDirectHostIps(): string[] {
   const out: string[] = []
   try {
     const ifaces = networkInterfaces()
     for (const [name, entries] of Object.entries(ifaces)) {
       if (!Array.isArray(entries)) continue
-      if (/^(?:docker\d*|br-|veth|cni\d*|flannel|virbr\d*|cali)/i.test(name)) continue
+      if (isExcludedVirtualInterface(name)) continue
       for (const entry of entries) {
         if (!entry || entry.internal) continue
         if (entry.family === 'IPv4') {
@@ -311,9 +393,11 @@ export class HostedDirectBridge {
     }
 
     const sessionId = randomBytes(12).toString('hex')
-    const iceServers = (input.stunServers && input.stunServers.length > 0)
-      ? input.stunServers
-      : (this.opts.getStunServers?.() ?? [])
+    const iceServers = resolveHostedIceServers(
+      this.opts.getIceServers?.(),
+      this.opts.getStunServers?.(),
+      input.stunServers,
+    )
 
     const pc = new ndc.PeerConnection(`zr-direct-${sessionId.slice(0, 8)}`, { iceServers })
     const session: DirectSession = {
@@ -341,11 +425,26 @@ export class HostedDirectBridge {
 
     const gatherPromise = new Promise<void>((resolve) => {
       let settled = false
+      let completeDrainTimer: ReturnType<typeof setTimeout> | null = null
       const done = () => {
         if (settled) return
         settled = true
         clearTimeout(timer)
+        if (completeDrainTimer !== null) clearTimeout(completeDrainTimer)
         resolve()
+      }
+      const finishWhenReady = () => {
+        if (answerSdp === null || !gathered) return
+        if (localCandidates.length > 0) {
+          done()
+          return
+        }
+        // On Windows, node-datachannel can deliver gathering 'complete' on its
+        // own callback before queued onLocalCandidate callbacks drain.
+        if (completeDrainTimer === null) {
+          completeDrainTimer = setTimeout(done, 150)
+          if (typeof completeDrainTimer.unref === 'function') completeDrainTimer.unref()
+        }
       }
       const timer = setTimeout(done, this.opts.gatherTimeoutMs ?? 500)
       if (typeof timer.unref === 'function') timer.unref()
@@ -354,19 +453,20 @@ export class HostedDirectBridge {
         try {
           answerSdp = sdp
           answerType = type || 'answer'
-          if (gathered) done()
+          finishWhenReady()
         } catch { /* ignore */ }
       })
       pc.onLocalCandidate((candidate, mid) => {
         try {
           localCandidates.push({ candidate, mid })
+          if (completeDrainTimer !== null) finishWhenReady()
         } catch { /* ignore */ }
       })
       pc.onGatheringStateChange((state) => {
         try {
           if (state === 'complete') {
             gathered = true
-            if (answerSdp !== null) done()
+            finishWhenReady()
           }
         } catch { /* ignore */ }
       })

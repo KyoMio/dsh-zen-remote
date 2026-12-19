@@ -35,14 +35,22 @@ export declare const CLI_SOCKET_BASENAME = "zen-remote-cli";
  * reload window: cordis runs the OLD row's disposer AFTER the new apply, so
  * refcount 0 is momentary during every reload). Exported for tests. */
 export declare const CLI_CLOSE_GRACE_MS = 250;
+export declare const UNIX_SOCKET_MAX_BYTES: {
+    readonly darwin: 103;
+    readonly other: 107;
+};
+export declare function isWindowsPipePath(socketPath: string): boolean;
+export interface CandidateSocketPathsOptions {
+    tmpdir?: string;
+    uid?: number;
+}
 /**
  * The bind candidates, in backoff order: `<dshHome>/zen-remote-cli.sock`,
- * then `-2.sock` … `-8.sock` (two DSH instances on one machine — a web
- * profile and a headless one — each get their own channel). Windows has no
- * filesystem sockets: named pipes under the package's pipe name
- * `dsh-zen-remote-cli` with the same numbering.
+ * then `-2.sock` … `-8.sock` (falling back to a short per-user temp dir when
+ * the POSIX socket path would exceed `sun_path` limits). Windows scopes named
+ * pipes by normalized `dshHome` hash so separate homes never collide.
  */
-export declare function candidateSocketPaths(dshHome: string, platform?: NodeJS.Platform): string[];
+export declare function candidateSocketPaths(dshHome: string, platform?: NodeJS.Platform, options?: CandidateSocketPathsOptions): string[];
 export interface CliIpcDelegate {
     /** The CURRENT effective role, re-read per request (a volatile row field). */
     role(): 'host' | 'client' | 'peer';

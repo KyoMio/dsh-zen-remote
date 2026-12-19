@@ -201,7 +201,7 @@ function isDesktopViewportNow(): boolean {
 const PLUGIN_DETAIL_OPEN_SELECTOR = '[data-plugin-detail="dsh-zen-remote"], [data-zen-remote="wizard"]'
 const PLUGIN_CARD_SELECTOR =
   '[data-plugin-package="dsh-zen-remote"], [data-plugin-id="dsh-zen-remote"], [data-package="dsh-zen-remote"]'
-const PLUGIN_LIST_SCOPE_SELECTOR = '[data-panel="plugins"], [data-plugins-list], main, [role="main"]'
+const PLUGIN_LIST_SCOPE_SELECTOR = '[data-panel="plugins"], [data-plugins-list], [data-plugin-panel], main, [role="main"]'
 const PLUGIN_TRIGGER_SELECTOR = 'button:not([role="switch"]), a, [role="button"]:not([role="switch"])'
 const PLUGIN_FALLBACK_TRIGGER_SELECTOR = 'button:not([role="switch"]), [role="button"]:not([role="switch"])'
 const CONTENT_ANCESTOR_SELECTOR = '[data-chat-flow-kind], [data-message-id], article, pre, code'

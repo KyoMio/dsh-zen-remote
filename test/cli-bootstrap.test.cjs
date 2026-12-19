@@ -13,6 +13,7 @@ const { test } = require('node:test')
 const assert = require('node:assert')
 const fs = require('node:fs')
 const http = require('node:http')
+const os = require('node:os')
 const path = require('node:path')
 const { PassThrough } = require('node:stream')
 const { pathToFileURL } = require('node:url')
@@ -30,7 +31,7 @@ const WRITER_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'confi
 const IS_WIN = process.platform === 'win32'
 
 function makeHome(tag) {
-  return fs.mkdtempSync(path.join('/tmp', `dshzr2-${tag}-`))
+  return fs.mkdtempSync(path.join(IS_WIN ? os.tmpdir() : '/tmp', `dshzr2-${tag}-`))
 }
 
 function cleanup(home) {
@@ -529,7 +530,7 @@ test('非交互铁律：非 TTY / --yes 下缺必填参数立即抛 MissingRequi
   assert.equal(asked, 'XYZ', 'interactive + missing prompts once')
 })
 
-test('默认 readline prompter：inputText 默认值与 confirm 在管道流上可用', { skip: IS_WIN }, async () => {
+test('默认 readline prompter：inputText 默认值与 confirm 在管道流上可用', async () => {
   const bootstrap = await import(BOOTSTRAP_URL)
   const input = new PassThrough()
   const output = new PassThrough()
@@ -551,7 +552,7 @@ test('默认 readline prompter：inputText 默认值与 confirm 在管道流上�
   }
 })
 
-test('discoverCliSockets: 存活 socket 进 live；版本不匹配进 versionMismatch；EACCES 进 permissionDenied', { skip: IS_WIN }, async () => {
+test('discoverCliSockets: 存活 socket 进 live；版本不匹配进 versionMismatch；POSIX EACCES 进 permissionDenied', async () => {
   const ipcClient = await import(IPC_CLIENT_URL)
   const ipc = await import(IPC_SERVER_URL)
   const home = makeHome('discover')
@@ -573,21 +574,23 @@ test('discoverCliSockets: 存活 socket 进 live；版本不匹配进 versionMis
     assert.equal(found.versionMismatch.length, 0)
     assert.equal(found.permissionDenied.length, 0)
 
-    fake = await startFakePingServer(path.join(fakeHome, 'zen-remote-cli.sock'), {
+    const fakePath = ipc.candidateSocketPaths(fakeHome)[0]
+    fake = await startFakePingServer(fakePath, {
       ok: true, cliProtocolVersion: 999, pluginVersion: '9.9.9', pid: 1, role: 'host', serves: true, connects: false, serverName: 'fake',
     })
     const mismatched = await ipcClient.discoverCliSockets({ dshHome: fakeHome })
     assert.equal(mismatched.live.length, 0)
     assert.equal(mismatched.versionMismatch.length, 1)
-    assert.equal(mismatched.versionMismatch[0].socketPath, path.join(fakeHome, 'zen-remote-cli.sock'))
+    assert.equal(mismatched.versionMismatch[0].socketPath, fakePath)
     assert.equal(mismatched.versionMismatch[0].cliProtocolVersion, 999)
 
-    // EACCES：socket 文件 chmod 000 后连接被拒。
-    eacces = await startIpcServer(eaccesHome)
-    fs.chmodSync(eacces.socketPath, 0o000)
-    const denied = await ipcClient.discoverCliSockets({ dshHome: eaccesHome })
-    assert.equal(denied.live.length, 0, 'a 000 socket is not live for us')
-    assert.deepEqual(denied.permissionDenied, [eacces.socketPath])
+    if (!IS_WIN) {
+      eacces = await startIpcServer(eaccesHome)
+      fs.chmodSync(eacces.socketPath, 0o000)
+      const denied = await ipcClient.discoverCliSockets({ dshHome: eaccesHome })
+      assert.equal(denied.live.length, 0, 'a 000 socket is not live for us')
+      assert.deepEqual(denied.permissionDenied, [eacces.socketPath])
+    }
   } finally {
     if (eacces !== undefined) {
       try { fs.chmodSync(eacces.socketPath, 0o600) } catch {}
@@ -599,13 +602,14 @@ test('discoverCliSockets: 存活 socket 进 live；版本不匹配进 versionMis
   }
 })
 
-test('discoverCliSockets: explicitSocket 只探测指定路径', { skip: IS_WIN }, async () => {
+test('discoverCliSockets: explicitSocket 只探测指定路径', async () => {
   const ipcClient = await import(IPC_CLIENT_URL)
   const home = makeHome('discover-explicit')
   let server
   try {
     server = await startIpcServer(home)
-    const none = await ipcClient.discoverCliSockets({ dshHome: home, explicitSocket: path.join(home, 'nope.sock') })
+    const absentPath = IS_WIN ? `\\\\.\\pipe\\dsh-zr-nonexistent-${process.pid}-${Date.now()}` : path.join(home, 'nope.sock')
+    const none = await ipcClient.discoverCliSockets({ dshHome: home, explicitSocket: absentPath })
     assert.equal(none.live.length, 0)
     const exact = await ipcClient.discoverCliSockets({ dshHome: home, explicitSocket: server.socketPath })
     assert.equal(exact.live.length, 1)
@@ -616,7 +620,7 @@ test('discoverCliSockets: explicitSocket 只探测指定路径', { skip: IS_WIN 
   }
 })
 
-test('ipc-client: createCliIpcClient 的 ping/getStatus/writeConfig 走真实 socket', { skip: IS_WIN }, async () => {
+test('ipc-client: createCliIpcClient 的 ping/getStatus/writeConfig 走真实 socket', async () => {
   const ipcClient = await import(IPC_CLIENT_URL)
   const ipc = await import(IPC_SERVER_URL)
   const { createClientHandler } = await import(CLIENT_ROUTES_URL)
@@ -663,8 +667,8 @@ test('ipc-client: createCliIpcClient 的 ping/getStatus/writeConfig 走真实 so
     assert.equal(missing.status, 404)
     assert.equal(missing.body.ok, false, 'error codes ride the parsed body')
 
-    // 传输层错误（socket 不存在）向上抛，错误码随异常走。
-    const dead = ipcClient.createCliIpcClient(path.join(home, 'nope.sock'))
+    const deadPath = IS_WIN ? `\\\\.\\pipe\\dsh-zr-nonexistent-client-${process.pid}-${Date.now()}` : path.join(home, 'nope.sock')
+    const dead = ipcClient.createCliIpcClient(deadPath)
     await assert.rejects(
       dead.request('GET', ipc.CLI_PING_ROUTE),
       (error) => error instanceof Error && typeof error.code === 'string',
@@ -676,7 +680,7 @@ test('ipc-client: createCliIpcClient 的 ping/getStatus/writeConfig 走真实 so
   }
 })
 
-test('ensureDshRunning: 已有 socket 直接连通；多实例时优先选目标角色', { skip: IS_WIN }, async () => {
+test('ensureDshRunning: 已有 socket 直接连通；多实例时优先选目标角色', async () => {
   const bootstrap = await import(BOOTSTRAP_URL)
   const home = makeHome('launch-live')
   let hostServer
@@ -731,8 +735,41 @@ test('ensureDshRunning: socket EACCES 报跨用户错误并提示 sudo -E，不�
   }
 })
 
-test('ensureDshRunning: Linux 检测 systemctl --user 单元并拉起，随后轮询连通', { skip: IS_WIN }, async () => {
+test('ensureDshRunning: Windows permissionDenied 报 Windows 用户/权限提示，不含 sudo -E', async () => {
   const bootstrap = await import(BOOTSTRAP_URL)
+  const { createTranslator } = await import(I18N_URL)
+  const home = makeHome('launch-win-denied')
+  try {
+    const recorder = execProbeRecorder()
+    const out = captureStdout()
+    const t = createTranslator('en')
+    const result = await bootstrap.ensureDshRunning({
+      dshHome: home,
+      platform: 'win32',
+      waitSeconds: 1,
+      execProbe: recorder.probe,
+      discover: async () => ({
+        live: [],
+        versionMismatch: [],
+        permissionDenied: ['\\\\.\\pipe\\dsh-zen-remote-cli-0123456789ab'],
+      }),
+      stdout: out,
+      t,
+    })
+    assert.equal(result.started, false)
+    assert.equal(result.outcome, 'permission-denied')
+    assert.equal(result.message, t('err.crossUserSocketWin'))
+    assert.doesNotMatch(out.text(), /sudo -E/u)
+    assert.match(out.text(), /Windows user/u)
+    assert.equal(recorder.calls.length, 0)
+  } finally {
+    cleanup(home)
+  }
+})
+
+test('ensureDshRunning: Linux 检测 systemctl --user 单元并拉起，随后轮询连通', async () => {
+  const bootstrap = await import(BOOTSTRAP_URL)
+  const ipcClient = await import(IPC_CLIENT_URL)
   const home = makeHome('launch-linux')
   let server
   try {
@@ -741,7 +778,6 @@ test('ensureDshRunning: Linux 检测 systemctl --user 单元并拉起，随后�
       'systemctl --user list-unit-files dsh*': () => ({ code: 0, stdout: 'dsh-web.service enabled enabled\n' }),
       'systemctl --user start dsh-web.service': () => ({ code: 0, stdout: '' }),
     }, {
-      // start 命令发出后稍等片刻才真的有 socket 可连——轮询路径必须走到。
       'systemctl --user start dsh-web.service': async () => {
         await sleep(60)
         server = await startIpcServer(home, { role: 'host', profileName: 'web' })
@@ -750,7 +786,13 @@ test('ensureDshRunning: Linux 检测 systemctl --user 单元并拉起，随后�
     })
     const out = captureStdout()
     const result = await bootstrap.ensureDshRunning({
-      dshHome: home, platform: 'linux', preferredProfile: 'web', waitSeconds: 5, execProbe: recorder.probe, stdout: out,
+      dshHome: home,
+      platform: 'linux',
+      preferredProfile: 'web',
+      waitSeconds: 5,
+      execProbe: recorder.probe,
+      discover: (opts) => ipcClient.discoverCliSockets({ ...opts, platform: process.platform }),
+      stdout: out,
     })
     assert.equal(result.started, true, `the poll found the unit-started server (${out.text()})`)
     assert.equal(started, true)
@@ -765,8 +807,9 @@ test('ensureDshRunning: Linux 检测 systemctl --user 单元并拉起，随后�
   }
 })
 
-test('ensureDshRunning: macOS launchctl kickstart 拉起；无服务时 open -a 拉起 App', { skip: IS_WIN }, async () => {
+test('ensureDshRunning: macOS launchctl kickstart 拉起；无服务时 open -a 拉起 App', async () => {
   const bootstrap = await import(BOOTSTRAP_URL)
+  const ipcClient = await import(IPC_CLIENT_URL)
 
   const home1 = makeHome('launch-mac-ks')
   let server1
@@ -781,7 +824,14 @@ test('ensureDshRunning: macOS launchctl kickstart 拉起；无服务时 open -a 
       },
     })
     const result1 = await bootstrap.ensureDshRunning({
-      dshHome: home1, platform: 'darwin', uid: 501, preferredProfile: 'web', waitSeconds: 5, execProbe: recorder1.probe, stdout: captureStdout(),
+      dshHome: home1,
+      platform: 'darwin',
+      uid: 501,
+      preferredProfile: 'web',
+      waitSeconds: 5,
+      execProbe: recorder1.probe,
+      discover: (opts) => ipcClient.discoverCliSockets({ ...opts, platform: process.platform }),
+      stdout: captureStdout(),
     })
     assert.equal(result1.started, true, 'kickstart path connects')
     assert.deepEqual(recorder1.calls, [
@@ -808,8 +858,15 @@ test('ensureDshRunning: macOS launchctl kickstart 拉起；无服务时 open -a 
       },
     })
     const result2 = await bootstrap.ensureDshRunning({
-      dshHome: home2, platform: 'darwin', uid: 501, preferredProfile: 'web', waitSeconds: 5,
-      execProbe: recorder2.probe, macosAppPath: fakeApp, stdout: captureStdout(),
+      dshHome: home2,
+      platform: 'darwin',
+      uid: 501,
+      preferredProfile: 'web',
+      waitSeconds: 5,
+      execProbe: recorder2.probe,
+      discover: (opts) => ipcClient.discoverCliSockets({ ...opts, platform: process.platform }),
+      macosAppPath: fakeApp,
+      stdout: captureStdout(),
     })
     assert.equal(result2.started, true, 'open -a path connects')
     assert.deepEqual(recorder2.calls, [
@@ -843,20 +900,26 @@ test('ensureDshRunning: Windows 不自行拉起，打印手动指引（含 dsh w
   }
 })
 
-test('ensureDshRunning: Linux 无任何守护单元 → 手动指引；触发后等不到 socket → timeout', { skip: IS_WIN }, async () => {
+test('ensureDshRunning: Linux 无任何守护单元 → 手动指引；触发后等不到 socket → timeout', async () => {
   const bootstrap = await import(BOOTSTRAP_URL)
+  const ipcClient = await import(IPC_CLIENT_URL)
   const home = makeHome('launch-none')
   const emptyUnitDir = path.join(makeHome('launch-units'), 'empty')
   fs.mkdirSync(emptyUnitDir, { recursive: true })
   try {
-    // 无用户单元（127）、无系统单元目录内容 → no-daemon + 手动指引。
     const recorder = execProbeRecorder({
       'systemctl --user list-unit-files dsh*': () => ({ code: 1, stdout: '' }),
     })
     const out = captureStdout()
     const result = await bootstrap.ensureDshRunning({
-      dshHome: home, platform: 'linux', preferredProfile: 'work', waitSeconds: 1,
-      execProbe: recorder.probe, systemUnitDir: emptyUnitDir, stdout: out,
+      dshHome: home,
+      platform: 'linux',
+      preferredProfile: 'work',
+      waitSeconds: 1,
+      execProbe: recorder.probe,
+      discover: (opts) => ipcClient.discoverCliSockets({ ...opts, platform: process.platform }),
+      systemUnitDir: emptyUnitDir,
+      stdout: out,
     })
     assert.equal(result.started, false)
     assert.equal(result.outcome, 'no-daemon')
@@ -864,14 +927,19 @@ test('ensureDshRunning: Linux 无任何守护单元 → 手动指引；触发后
     assert.match(out.text(), /dsh --profile work web/u)
     assert.match(out.text(), /systemd/u)
 
-    // 触发了拉起但 socket 一直不出现 → timeout。
     const recorder2 = execProbeRecorder({
       'systemctl --user list-unit-files dsh*': () => ({ code: 0, stdout: 'dsh-web.service enabled enabled\n' }),
       'systemctl --user start dsh-web.service': () => ({ code: 0, stdout: '' }),
     })
     const result2 = await bootstrap.ensureDshRunning({
-      dshHome: home, platform: 'linux', preferredProfile: 'web', waitSeconds: 0.3,
-      execProbe: recorder2.probe, systemUnitDir: emptyUnitDir, stdout: captureStdout(),
+      dshHome: home,
+      platform: 'linux',
+      preferredProfile: 'web',
+      waitSeconds: 0.3,
+      execProbe: recorder2.probe,
+      discover: (opts) => ipcClient.discoverCliSockets({ ...opts, platform: process.platform }),
+      systemUnitDir: emptyUnitDir,
+      stdout: captureStdout(),
     })
     assert.equal(result2.started, false)
     assert.equal(result2.outcome, 'timeout')

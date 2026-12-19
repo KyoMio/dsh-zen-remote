@@ -17,6 +17,7 @@ const { test } = require('node:test')
 const assert = require('node:assert')
 const { execFile } = require('node:child_process')
 const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 
@@ -30,7 +31,7 @@ const ROOT = path.join(__dirname, '..')
 const BIN_PATH = path.join(ROOT, 'bin', 'zen-remote.mjs')
 
 function makeHome(tag) {
-  return fs.mkdtempSync(path.join('/tmp', `dshzr5-${tag}-`))
+  return fs.mkdtempSync(path.join(process.platform === 'win32' ? os.tmpdir() : '/tmp', `dshzr5-${tag}-`))
 }
 
 function cleanup(home) {
@@ -308,7 +309,8 @@ test('main: 未知命令与非交互缺必填参数——结构化双语错误�
   }
 })
 
-test('setup 全新机器：多选安装 web → open -a 拉起 DSH → 选 host → 选 lan → 三灯全亮 + 二维码 + 摘要', { timeout: 30000 }, async () => {
+// Exercises the macOS launchctl/open -a launch branch against a Unix domain socket IPC server.
+test('setup 全新机器：多选安装 web → open -a 拉起 DSH → 选 host → 选 lan → 三灯全亮 + 二维码 + 摘要', { timeout: 30000, skip: process.platform === 'win32' }, async () => {
   const mods = await loadModules()
   const home = makeHome('fresh-full')
   mkdirIn(home, 'profiles', 'work') // 一个没装插件的候选 profile；web 目录不存在也要保底
@@ -855,8 +857,10 @@ function execNode(args, env, timeoutMs = 20000) {
 
 test('bin: 真实子进程 node bin/zen-remote.mjs status --json 连真实临时 IPC socket 返回 0', { timeout: 30000 }, async () => {
   assert.equal(fs.existsSync(BIN_PATH), true, 'bin/zen-remote.mjs exists')
-  const mode = fs.statSync(BIN_PATH).mode & 0o777
-  assert.ok((mode & 0o111) !== 0, `the bin entry is executable (mode ${mode.toString(8)})`)
+  if (process.platform !== 'win32') {
+    const mode = fs.statSync(BIN_PATH).mode & 0o777
+    assert.ok((mode & 0o111) !== 0, `the bin entry is executable (mode ${mode.toString(8)})`)
+  }
 
   const mods = await loadModules()
   const home = makeHome('bin-status')

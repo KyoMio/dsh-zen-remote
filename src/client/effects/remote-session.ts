@@ -8,6 +8,38 @@ import { installRemoteWebSocketGuard } from '../remote-fetch.ts'
 import { en, zh } from '../locales.ts'
 import { REMOTE_SERVER_ATTRIBUTE } from '../../client-data/model-group-side.ts'
 
+export const REMOTE_EXPORT_ITEM_ATTR = 'data-zen-remote-export-item'
+export const REMOTE_EXPORT_ICON_SELECTOR =
+  '[data-slot="contextMenu.icon"][data-plugin="@deepseek-ai/dsh-session-log-export"]'
+
+/**
+ * DSH 0.3.0-rc.3 moves the header export actions into the shared
+ * context-menu portal (`[data-context-menu]`), where the two export rows
+ * (copy Markdown + download log) carry the session-log-export icon slot and
+ * no separatorBefore. The feedback row from the same package starts a new
+ * group and must stay usable. Tag only the export rows so the CSS hides
+ * them in remote sessions without touching workspace/local menus.
+ */
+export function syncRemoteExportMenuItems(doc: Document = document): void {
+  for (const menu of doc.querySelectorAll<HTMLElement>('[data-context-menu]')) {
+    for (const button of menu.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]')) {
+      const isExport = typeof button.querySelector === 'function'
+        && button.querySelector(REMOTE_EXPORT_ICON_SELECTOR) !== null
+      const wrapper = button.parentElement
+      const prevEl = wrapper?.previousElementSibling ?? button.previousElementSibling ?? null
+      const hasSeparator = (wrapper !== null && wrapper !== undefined
+        && typeof wrapper.querySelector === 'function'
+        && wrapper.querySelector('[role="separator"]') !== null)
+        || prevEl?.getAttribute?.('role') === 'separator'
+      if (isExport && !hasSeparator) {
+        if (button.getAttribute(REMOTE_EXPORT_ITEM_ATTR) !== '') button.setAttribute(REMOTE_EXPORT_ITEM_ATTR, '')
+      } else if (button.hasAttribute(REMOTE_EXPORT_ITEM_ATTR)) {
+        button.removeAttribute(REMOTE_EXPORT_ITEM_ATTR)
+      }
+    }
+  }
+}
+
 /**
  * The remote-session marker (T41b): the CURRENT main-view session id, read
  * the way the official uiSession `publishMain` reads it (RT
@@ -139,6 +171,20 @@ export function installRemoteSessionGuard(ctx: ClientContext): void {
       clear()
     }
   }, 'dsh-zen-remote: bridge stamp')
+
+  ctx.effect(() => {
+    if (typeof document === 'undefined' || document.body === null || typeof MutationObserver !== 'function') {
+      return () => {}
+    }
+    const sync = (): void => { syncRemoteExportMenuItems(document) }
+    sync()
+    const observer = new MutationObserver(sync)
+    observer.observe(document.body, { childList: true, subtree: true })
+    return () => {
+      observer.disconnect()
+      for (const el of document.querySelectorAll(`[${REMOTE_EXPORT_ITEM_ATTR}]`)) el.removeAttribute(REMOTE_EXPORT_ITEM_ATTR)
+    }
+  }, 'dsh-zen-remote: remote export menu items')
 
   ctx.effect(() => {
     if (typeof window === 'undefined' || typeof window.WebSocket !== 'function') {

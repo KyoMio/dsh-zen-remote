@@ -10,14 +10,23 @@ import {
   type HostedPwaPresentation,
   type PeerStatusView,
 } from '../../client-data/settings-form.ts'
+import { WIZARD_RELAY_PROBE_ROUTE } from '../../client-data/wizard.ts'
 import type { NS } from '../locales.ts'
 import { PeerSuccess, RelayProbeChips, type HostedSuccessTicket } from './PeerSuccess.tsx'
 
 declare const __zrOfficialPairingOrigin: string
 export const OFFICIAL_GATEWAY = typeof __zrOfficialPairingOrigin === 'string' ? __zrOfficialPairingOrigin : ''
 type Network = { id: string; name: string; admissionMode: 'key' | 'manual' | 'both'; frozen?: boolean | undefined }
+type RelayDescriptor = { relayId: string; origin: string; name?: string | undefined }
 type RelayProbe = { relayId: string; name?: string | undefined; rttMs: number | null }
+type HostProbeOutcome =
+  | { kind: 'ok'; probes: RelayProbe[] }
+  | { kind: 'unsupported' }
+  | { kind: 'failed' }
+  | { kind: 'cancelled' }
 export type PeerOAuthStage = 'input' | 'authorize' | 'select' | 'joining' | 'online'
+
+const HOST_PROBE_TIMEOUT_MS = 15_000
 
 export type PeerOAuthFooterState = {
   stage: PeerOAuthStage
@@ -37,9 +46,152 @@ async function pairing<T>(action: string, input: Record<string, unknown> = {}, s
   const res = await fetch(CLIENT_PEER_PAIRING_ROUTE, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action, ...input }), signal: signal ?? null,
   })
-  const data = await res.json()
-  if (!res.ok || data?.ok !== true) throw new Error(data?.error?.code ?? 'network')
+  let data: { ok?: unknown; error?: { code?: unknown } } | null = null
+  try { data = await res.json() as { ok?: unknown; error?: { code?: unknown } } | null } catch { data = null }
+  if (!res.ok || data?.ok !== true) {
+    const rawCode = typeof data?.error?.code === 'string' && data.error.code !== '' ? data.error.code : ''
+    const code = rawCode !== ''
+      ? rawCode
+      : (res.status === 429 ? 'rate_limited' : res.status >= 500 ? 'gateway-unavailable' : 'network')
+    const error = new Error(code) as Error & { status?: number }
+    error.status = res.status
+    throw error
+  }
   return data as T
+}
+
+const TRANSIENT_PAIRING_CODES = new Set([
+  'gateway-unavailable',
+  'temporarily_unavailable',
+  'rate_limited',
+  'network',
+  'timeout',
+  'transient',
+])
+
+function pairingErrorCode(error: unknown): string {
+  if (typeof error === 'string') return error
+  if (error instanceof Error) return error.message
+  if (error !== null && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string') {
+    return (error as { code: string }).code
+  }
+  return ''
+}
+
+function isTransientPairingError(error: unknown): boolean {
+  if (error instanceof TypeError) return true
+  const code = pairingErrorCode(error)
+  if (TRANSIENT_PAIRING_CODES.has(code)) return true
+  if (error !== null && typeof error === 'object') {
+    const status = (error as { status?: unknown }).status
+    if (typeof status === 'number' && (status === 429 || status >= 500)) return true
+  }
+  return /failed to fetch|fetch failed|networkerror|network error|load failed|timed out|timeout/i.test(code)
+}
+
+function isNotPeerRouteError(error: unknown): boolean {
+  const code = pairingErrorCode(error)
+  return code === 'not-found' || code === 'peer-unavailable'
+}
+
+const DETERMINISTIC_START_REJECTIONS = new Set([
+  'oauth-unavailable',
+  'invalid-mode',
+  'invalid-gateway',
+  'invalid-device-response',
+  'invalid-authorization-response',
+  'invalid-request',
+  'invalid-action',
+  'access_denied',
+  'expired_token',
+])
+
+function isDeterministicStartRejection(error: unknown): boolean {
+  return DETERMINISTIC_START_REJECTIONS.has(pairingErrorCode(error))
+}
+
+async function probeRelaysOnHost(relays: readonly RelayDescriptor[], signal: AbortSignal): Promise<HostProbeOutcome> {
+  if (signal.aborted) return { kind: 'cancelled' }
+  const controller = new AbortController()
+  const onAbort = (): void => { controller.abort() }
+  signal.addEventListener('abort', onAbort, { once: true })
+  const timeout = setTimeout(() => { controller.abort() }, HOST_PROBE_TIMEOUT_MS)
+  try {
+    const res = await fetch(WIZARD_RELAY_PROBE_ROUTE, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      credentials: 'same-origin',
+      cache: 'no-store',
+      redirect: 'error',
+      body: JSON.stringify({ relays }),
+      signal: controller.signal,
+    })
+    if (controller.signal.aborted) return signal.aborted ? { kind: 'cancelled' } : { kind: 'failed' }
+    if (res.status === 404 || res.status === 501) {
+      try { await res.body?.cancel() } catch {}
+      return { kind: 'unsupported' }
+    }
+    if (!res.ok) {
+      try { await res.body?.cancel() } catch {}
+      return { kind: 'failed' }
+    }
+    const data = await res.json() as { ok?: unknown; probes?: unknown } | null
+    if (controller.signal.aborted) return signal.aborted ? { kind: 'cancelled' } : { kind: 'failed' }
+    if (data?.ok !== true || !Array.isArray(data.probes)) return { kind: 'failed' }
+    const byId = new Map<string, number | null>()
+    for (const item of data.probes) {
+      if (item === null || typeof item !== 'object') continue
+      const row = item as { relayId?: unknown; rttMs?: unknown; p50Ms?: unknown }
+      if (typeof row.relayId !== 'string') continue
+      const raw = typeof row.rttMs === 'number' && Number.isFinite(row.rttMs) && row.rttMs >= 0
+        ? row.rttMs
+        : (typeof row.p50Ms === 'number' && Number.isFinite(row.p50Ms) && row.p50Ms >= 0 ? row.p50Ms : null)
+      byId.set(row.relayId, raw === null ? null : Math.round(raw))
+    }
+    if (byId.size === 0 && relays.length > 0) return { kind: 'failed' }
+    const probes = relays.map(({ relayId, name }): RelayProbe => {
+      const trimmedName = typeof name === 'string' && name.trim() !== '' ? name.trim() : undefined
+      return { relayId, ...(trimmedName ? { name: trimmedName } : {}), rttMs: byId.get(relayId) ?? null }
+    })
+    return { kind: 'ok', probes }
+  } catch {
+    return signal.aborted ? { kind: 'cancelled' } : { kind: 'failed' }
+  } finally {
+    clearTimeout(timeout)
+    signal.removeEventListener('abort', onAbort)
+  }
+}
+
+async function fetchEdgePingOnce(url: URL, origin: string, timeoutMs: number, signal: AbortSignal): Promise<boolean> {
+  if (url.origin !== origin) return false
+  try {
+    const response = await fetch(new URL('/edge/v1/ping', url), {
+      credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
+      cache: 'no-store', signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+    })
+    try { await response.body?.cancel() } catch {}
+    return response.ok
+  } catch {
+    return false
+  }
+}
+
+async function probeRelaysInBrowser(relays: readonly RelayDescriptor[], signal: AbortSignal): Promise<RelayProbe[]> {
+  return await Promise.all(relays.map(async ({ relayId, origin, name }): Promise<RelayProbe> => {
+    const trimmedName = typeof name === 'string' && name.trim() !== '' ? name.trim() : undefined
+    const base = { relayId, ...(trimmedName ? { name: trimmedName } : {}) }
+    try {
+      const url = new URL(origin)
+      if (!/^https?:$/.test(url.protocol) || url.origin !== origin) return { ...base, rttMs: null }
+      const warm = await fetchEdgePingOnce(url, origin, 4000, signal)
+      if (!warm) return { ...base, rttMs: null }
+      const started = performance.now()
+      const steady = await fetchEdgePingOnce(url, origin, 2000, signal)
+      return { ...base, rttMs: steady ? Math.round(performance.now() - started) : null }
+    } catch {
+      return { ...base, rttMs: null }
+    }
+  }))
 }
 
 function hostFromOrigin(origin: string): string {
@@ -99,7 +251,8 @@ export function PeerOAuthPairing({
   disabled?: boolean | undefined
 }) {
   const [stage, setStage] = useState<PeerOAuthStage>('input')
-  const [resuming, setResuming] = useState(() => active && resumeToSelect)
+  const [resuming, setResuming] = useState(() => active && selectedRole)
+  const [hydrateAttempt, setHydrateAttempt] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [authorizationUrl, setAuthorizationUrl] = useState('')
@@ -120,6 +273,11 @@ export function PeerOAuthPairing({
   const [retestLiveBusy, setRetestLiveBusy] = useState(false)
   const [live, setLive] = useState<PeerStatusView>()
   const started = useRef(false)
+  const handshakeNeedsCleanupRef = useRef(false)
+  const hydratedRef = useRef(false)
+  const signedOutRef = useRef(false)
+  const onStateChangeRef = useRef(onStateChange)
+  onStateChangeRef.current = onStateChange
   const stageRef = useRef<PeerOAuthStage>(stage)
   stageRef.current = stage
   const initialNetworkIdRef = useRef(initialNetworkId)
@@ -131,6 +289,7 @@ export function PeerOAuthPairing({
 
   const officialHost = hostFromOrigin(OFFICIAL_GATEWAY)
 
+  const transientError = error !== '' && isTransientPairingError(error)
   const errorText = error === 'expired' || error === 'expired_token'
     ? (t('wizard.peer.pairing.timeout'))
     : error === 'denied'
@@ -141,38 +300,65 @@ export function PeerOAuthPairing({
           ? (t('wizard.peer.pairing.entitlementRequired'))
           : error === 'QUOTA_EXCEEDED'
             ? (t('wizard.peer.pairing.quotaExceeded'))
+            : transientError
+              ? (t('wizard.peer.pairing.transient'))
             : (t('wizard.peer.pairing.failed'))
 
+  const retryHydration = (): void => {
+    if (busy) return
+    hydratedRef.current = false
+    setError('')
+    setHydrateAttempt((value) => value + 1)
+  }
+
   useEffect(() => {
-    if (!active) return
+    if (!active || !selectedRole) return
     return () => {
       flow.current?.abort()
       // Only cancel/revoke on unmount if an interactive authorization handshake
       // was still in progress; once ready/authorized, preserve the OAuth session
       // so reopening "Change network / rejoin" jumps straight to Step 2.
-      if (started.current && stageRef.current === 'authorize') {
-        started.current = false
-        void pairing('cancel').catch(() => {})
+      if (handshakeNeedsCleanupRef.current || stageRef.current === 'authorize') {
+        void pairing('cancel', { onlyIfPending: true }).catch(() => {})
       }
+      handshakeNeedsCleanupRef.current = false
+      started.current = false
+      hydratedRef.current = false
+      const hadStage = stageRef.current
+      stageRef.current = 'input'
+      if (hadStage !== 'input') setStage('input')
+      setResuming(false)
+      onStateChangeRef.current?.({ stage: 'input', busy: false, canJoin: false, selectedName: '' })
     }
-  }, [active])
+  }, [active, selectedRole])
 
   useEffect(() => {
-    if (!active || !resumeToSelect) {
-      setResuming(false)
-      return
-    }
+    if (!active || !selectedRole) return
+    if (hydratedRef.current || signedOutRef.current) return
     if (stageRef.current !== 'input') return
     const abort = new AbortController()
     setResuming(true)
     void (async () => {
       try {
         const { state } = await pairing<{ state: string }>('status', {}, abort.signal)
-        if (abort.signal.aborted || state !== 'ready') return
+        if (abort.signal.aborted || signedOutRef.current) return
+        if (state === 'pending' && authorizationUrl.trim() !== '') {
+          hydratedRef.current = true
+          started.current = true
+          handshakeNeedsCleanupRef.current = true
+          setError('')
+          setStage('authorize')
+          return
+        }
+        if (state !== 'ready') {
+          hydratedRef.current = true
+          setError('')
+          return
+        }
         const result = await pairing<{ networks: Network[] }>('networks', {}, abort.signal)
-        if (abort.signal.aborted) return
+        if (abort.signal.aborted || signedOutRef.current) return
         const profile = await pairing<{ email: string }>('profile', {}, abort.signal).catch(() => null)
-        if (abort.signal.aborted) return
+        if (abort.signal.aborted || signedOutRef.current) return
         setAccount(profile?.email ?? '')
         setNetworks(result.networks)
         const currentNetworkId = initialNetworkIdRef.current
@@ -189,26 +375,44 @@ export function PeerOAuthPairing({
         }
         setError('')
         started.current = true
+        handshakeNeedsCleanupRef.current = false
         setStage('select')
-      } catch {
+        hydratedRef.current = true
+      } catch (error) {
+        if (abort.signal.aborted || signedOutRef.current) return
+        if (isNotPeerRouteError(error)) {
+          hydratedRef.current = true
+          setError('')
+          setStage('input')
+          return
+        }
+        setError(isTransientPairingError(error) ? 'transient' : (pairingErrorCode(error) || 'failed'))
+        setStage('input')
       } finally {
-        if (!abort.signal.aborted) setResuming(false)
+        if (!abort.signal.aborted && !signedOutRef.current) setResuming(false)
       }
     })()
-    return () => abort.abort()
-  }, [active, resumeToSelect])
+    return () => {
+      abort.abort()
+      setResuming(false)
+    }
+  }, [active, selectedRole, resumeToSelect, hydrateAttempt])
 
   useEffect(() => {
-    if (active) onStep(stage === 'online' ? 2 : stage === 'select' || stage === 'joining' ? 1 : 0)
-  }, [active, onStep, stage])
+    if (active && selectedRole) onStep(stage === 'online' ? 2 : stage === 'select' || stage === 'joining' ? 1 : 0)
+  }, [active, selectedRole, onStep, stage])
 
   useEffect(() => {
-    if (!active || stage !== 'select' || selected === '') {
+    if (stage === 'select' || stage === 'online') handshakeNeedsCleanupRef.current = false
+  }, [stage])
+
+  useEffect(() => {
+    if (!active || !selectedRole || stage !== 'select' || selected === '') {
       setPreview(null)
       return
     }
     const abort = new AbortController()
-    void pairing<{ relays: { relayId: string; origin: string; name?: string }[] }>('relays', { networkId: selected }, abort.signal)
+    void pairing<{ relays: RelayDescriptor[] }>('relays', { networkId: selected }, abort.signal)
       .then(async ({ relays }) => {
         if (abort.signal.aborted) return
         const relayKey = relays.map((entry) => `${entry.relayId}=${entry.origin}=${entry.name ?? ''}`).sort().join('|')
@@ -218,29 +422,34 @@ export function PeerOAuthPairing({
           return
         }
         setPreview(null)
-        const samples = await Promise.all(relays.map(async ({ relayId, origin, name: relayName }): Promise<RelayProbe> => {
-          const trimmedName = typeof relayName === 'string' && relayName.trim() !== '' ? relayName.trim() : undefined
-          try {
-            const url = new URL(origin)
-            if (!/^https?:$/.test(url.protocol) || url.origin !== origin) return { relayId, ...(trimmedName ? { name: trimmedName } : {}), rttMs: null }
-            const start = performance.now()
-            const response = await fetch(new URL('/edge/v1/ping', url), {
-              credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer',
-              cache: 'no-store', signal: AbortSignal.any([abort.signal, AbortSignal.timeout(1500)]),
-            })
-            return { relayId, ...(trimmedName ? { name: trimmedName } : {}), rttMs: response.ok ? Math.round(performance.now() - start) : null }
-          } catch { return { relayId, ...(trimmedName ? { name: trimmedName } : {}), rttMs: null } }
+        const descriptors: RelayDescriptor[] = relays.map(({ relayId, origin, name }) => ({
+          relayId,
+          origin,
+          ...(typeof name === 'string' && name.trim() !== '' ? { name: name.trim() } : {}),
         }))
-        if (!abort.signal.aborted) {
-          probeCache.current = { key: relayKey, retest, probes: samples }
-          setPreview(samples)
+        const hostOutcome = await probeRelaysOnHost(descriptors, abort.signal)
+        if (abort.signal.aborted || hostOutcome.kind === 'cancelled') return
+        let samples: RelayProbe[]
+        if (hostOutcome.kind === 'ok') {
+          samples = hostOutcome.probes
+        } else if (hostOutcome.kind === 'unsupported') {
+          samples = await probeRelaysInBrowser(descriptors, abort.signal)
+        } else {
+          samples = descriptors.map(({ relayId, name }): RelayProbe => ({
+            relayId,
+            ...(name === undefined ? {} : { name }),
+            rttMs: null,
+          }))
         }
+        if (abort.signal.aborted) return
+        probeCache.current = { key: relayKey, retest, probes: samples }
+        setPreview(samples)
       }).catch(() => { if (!abort.signal.aborted) setPreview([]) })
     return () => abort.abort()
-  }, [active, stage, selected, retest])
+  }, [active, selectedRole, stage, selected, retest])
 
   useEffect(() => {
-    if (!active || (stage !== 'authorize' && stage !== 'joining' && stage !== 'online')) return
+    if (!active || !selectedRole || (stage !== 'authorize' && stage !== 'joining' && stage !== 'online')) return
     const abort = new AbortController()
     let interval: ReturnType<typeof setTimeout> | undefined
     const deadline = Date.now() + 10 * 60_000
@@ -302,14 +511,14 @@ export function PeerOAuthPairing({
           interval = setTimeout(() => void poll(), 1000)
           return
         }
-        setError(err instanceof Error ? err.message : 'network')
+        setError(isTransientPairingError(err) ? 'transient' : (err instanceof Error ? err.message : 'network'))
         if (stage === 'online') onNetworkContextChange?.(null)
         setStage(stage === 'joining' || stage === 'online' ? 'select' : 'input')
       }
     }
     void poll()
     return () => { abort.abort(); if (interval !== undefined) clearTimeout(interval) }
-  }, [active, stage, selected])
+  }, [active, selectedRole, stage, selected])
 
   const run = useCallback(async (effect: () => Promise<void>) => {
     setBusy(true)
@@ -320,18 +529,74 @@ export function PeerOAuthPairing({
   }, [])
 
   const start = (mode: 'browser' | 'device') => {
+    signedOutRef.current = false
     onSelectRole?.()
     const browser = mode === 'browser' ? window.open('about:blank', '_blank') : null
     if (browser !== null) browser.opener = null
     void run(async () => {
       const abort = new AbortController()
       flow.current = abort
-      const close = () => browser?.close()
+      const close = () => { browser?.close() }
+      const detachClose = () => { abort.signal.removeEventListener('abort', close) }
       abort.signal.addEventListener('abort', close, { once: true })
       try {
         await prepare()
         if (abort.signal.aborted) return
+        // MF-13: after switching the row into Peer, probe the persisted OAuth
+        // session before starting a fresh handshake. A ready session resumes
+        // straight into network selection instead of being overwritten.
+        try {
+          const probe = await pairing<{ state: string }>('status', {}, abort.signal)
+          if (abort.signal.aborted) return
+          if (probe.state === 'ready') {
+            const result = await pairing<{ networks: Network[] }>('networks', {}, abort.signal)
+            if (abort.signal.aborted) return
+            const profile = await pairing<{ email: string }>('profile', {}, abort.signal).catch(() => null)
+            if (abort.signal.aborted) return
+            detachClose()
+            close()
+            setAccount(profile?.email ?? '')
+            setNetworks(result.networks)
+            const currentNetworkId = initialNetworkIdRef.current
+            const preselected = currentNetworkId !== undefined && result.networks.some((network) => network.id === currentNetworkId)
+              ? currentNetworkId
+              : (result.networks[0]?.id ?? '')
+            setSelected(preselected)
+            setPreferredRelayId(initialPreferredRelayIdRef.current ?? null)
+            if (result.networks.length === 0) {
+              setCreating(true)
+              setName((current) => current.trim() === '' ? t('wizard.peer.pairing.defaultNetworkName') : current)
+            } else {
+              setCreating(false)
+            }
+            setError('')
+            started.current = true
+            handshakeNeedsCleanupRef.current = false
+            hydratedRef.current = true
+            setStage('select')
+            return
+          }
+        } catch (probeError) {
+          if (abort.signal.aborted) return
+          detachClose()
+          close()
+          if (isNotPeerRouteError(probeError)) {
+            setError('')
+          } else if (isTransientPairingError(probeError)) {
+            setError('transient')
+          } else {
+            setError(pairingErrorCode(probeError) || 'failed')
+          }
+          setStage('input')
+          setResuming(false)
+          hydratedRef.current = false
+          return
+        }
         started.current = true
+        handshakeNeedsCleanupRef.current = true
+        setAuthorizationUrl('')
+        setUserCode('')
+        setCopiedCode(false)
         const result = await pairing<{ authorizationUrl: string; userCode?: string }>('start', { mode }, abort.signal)
         if (abort.signal.aborted) return
         if (browser !== null && !browser.closed) browser.location.replace(result.authorizationUrl)
@@ -339,9 +604,13 @@ export function PeerOAuthPairing({
         setUserCode(result.userCode ?? '')
         setCopiedCode(false)
         setStage('authorize')
-        abort.signal.removeEventListener('abort', close)
+        detachClose()
       } catch (err) {
+        started.current = false
+        if (!abort.signal.aborted && isDeterministicStartRejection(err)) handshakeNeedsCleanupRef.current = false
+        detachClose()
         close()
+        if (abort.signal.aborted) return
         throw err
       }
     })
@@ -354,6 +623,12 @@ export function PeerOAuthPairing({
       })
     }
     await pairing('cancel')
+    signedOutRef.current = true
+    hydratedRef.current = true
+    handshakeNeedsCleanupRef.current = false
+    setAuthorizationUrl('')
+    setUserCode('')
+    setCopiedCode(false)
     started.current = false
     setCreating(false)
     setRenaming('')
@@ -447,6 +722,17 @@ export function PeerOAuthPairing({
           <div className="zr-wizard-row" role="status">
             <span className="zr-wizard-spinner" aria-hidden="true" />
             <span>{t('wizard.peer.pairing.starting')}</span>
+          </div>
+        ) : transientError ? (
+          <div className="zr-wizard-formStack">
+            <button
+              type="button"
+              className="zr-wizard-btn zr-wizard-btnPrimary"
+              disabled={busy}
+              onClick={retryHydration}
+            >
+              {t('wizard.peer.pairing.retry')}
+            </button>
           </div>
         ) : (
         <>

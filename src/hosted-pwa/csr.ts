@@ -1,6 +1,7 @@
 import { createPublicKey, generateKeyPairSync, sign } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { atomicWriteFileSync } from '../fs-atomic.js'
 
 function encodeDerLength(len: number): Buffer {
   if (len < 0x80) return Buffer.from([len])
@@ -79,11 +80,7 @@ export function buildEcdsaCsrPem(privateKeyPem: string, fqdn: string): string {
 }
 
 export function writeFileAtomic0600(filePath: string, content: string): void {
-  mkdirSync(dirname(filePath), { recursive: true })
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`
-  writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 })
-  try { chmodSync(tmp, 0o600) } catch { /* ignore on fs without unix mode */ }
-  renameSync(tmp, filePath)
+  atomicWriteFileSync(filePath, content, { mode: 0o600 })
 }
 
 export interface HostedCertKeyMaterial {

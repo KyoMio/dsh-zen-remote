@@ -110,7 +110,11 @@ function makeEl(tag, attrs = {}, parent = null) {
     parentElement: parent,
     children: [],
     style: makeStyle(),
+    clicked: 0,
+    scrollCalls: [],
     getBoundingClientRect: () => ({ ...PILL_RECT, right: 0, bottom: 0 }),
+    click() { el.clicked += 1; el.onClick?.() },
+    scrollIntoView(options) { el.scrollCalls.push(options) },
     setAttribute(name, value) { el.attrs[name] = value ?? '' },
     getAttribute(name) { return name in el.attrs ? el.attrs[name] : null },
     hasAttribute(name) { return name in el.attrs },
@@ -186,7 +190,7 @@ function buildTree({
   const jobPill = makeEl('button', { 'data-activity-kind': 'job' }, pillbox)
   return {
     body, phase, header, titleRow, crumbs, switcher, catalogRoot, catalogTrigger, actionsSlot,
-    teamAction, scheduleEntry, jobRoot, jobTrigger, sessionPanelToggle, subPill, jobPill,
+    utilitiesSlot, teamAction, scheduleEntry, jobRoot, jobTrigger, sessionPanelToggle, subPill, jobPill,
   }
 }
 
@@ -253,13 +257,24 @@ const { HEADER_CSS } = require('../src/client/styles/header.css.ts')
 const { LAYOUT_CSS } = require('../src/client/styles/layout.css.ts')
 const phone = HEADER_CSS.slice(HEADER_CSS.indexOf('@media (max-width: 767px)'))
 
-test('both the overlay and the fallback check use lockstep tree/dialog and non-panel/non-schedule selectors', () => {
-  const subSelector = '`${HEADER} button[class$="_trigger"][aria-haspopup="tree"], ${HEADER} button[class$="_trigger"][aria-haspopup="dialog"]`'
-  const jobSelector = '`${HEADER} button[class$="_trigger"]:not([aria-haspopup]):not([data-session-panel-toggle]):not([data-schedule-reminder-entry])`'
-  assert.ok(OVERLAY_SRC.includes(subSelector), 'overlay PAIRS must accept both tree and dialog catalog triggers')
-  assert.ok(HEADER_TSX.includes(subSelector), 'the pill fallback check must use the same subagent selector')
-  assert.ok(OVERLAY_SRC.includes(jobSelector), 'overlay PAIRS must exclude panel-toggle and schedule-reminder triggers from jobs')
-  assert.ok(HEADER_TSX.includes(jobSelector), 'the pill fallback check must use the same jobs selector')
+test('overlay and pill fallback share the tightened host-contract selectors', async () => {
+  const contracts = await import('../src/client/compat/host-contracts.ts')
+  assert.match(contracts.LEGACY_SUBAGENT_TRIGGER, /aria-haspopup="tree"/)
+  assert.match(contracts.LEGACY_SUBAGENT_TRIGGER, /aria-haspopup="dialog"/)
+  assert.match(contracts.LEGACY_SUBAGENT_TRIGGER, /:not\(\[data-context-menu-trigger\]\)/)
+  assert.match(contracts.LEGACY_JOBS_TRIGGER, /:not\(\[data-session-panel-toggle\]\)/)
+  assert.match(contracts.LEGACY_JOBS_TRIGGER, /:not\(\[data-schedule-reminder-entry\]\)/)
+  assert.match(contracts.LEGACY_JOBS_TRIGGER, /:not\(\[data-context-menu-trigger\]\)/)
+  assert.ok(contracts.LEGACY_TRIGGER_EXCLUDED_ANCESTOR.includes('conversation.session.header.utilities'))
+  assert.ok(OVERLAY_SRC.includes('LEGACY_SUBAGENT_TRIGGER'), 'overlay uses the subagent contract selector')
+  assert.ok(OVERLAY_SRC.includes('LEGACY_JOBS_TRIGGER'), 'overlay uses the jobs contract selector')
+  assert.ok(OVERLAY_SRC.includes('isLegacyTriggerExcluded'), 'overlay shares the excluded-trigger helper')
+  assert.ok(OVERLAY_SRC.includes('SESSION_PANEL_TOGGLE'), 'overlay checks the Session Panel toggle')
+  assert.ok(HEADER_TSX.includes('findLegacyTrigger'), 'pill fallback uses the shared trigger lookup')
+  assert.ok(HEADER_TSX.includes('SESSION_PANEL_TOGGLE'), 'pill bridge uses the Session Panel toggle contract')
+  assert.ok(HEADER_TSX.includes('HDR-SUBAGENT-TRIGGER') && HEADER_TSX.includes('HDR-JOBS-TRIGGER'))
+  assert.ok(HEADER_TSX.includes('reportContractDegraded'), 'missing both triggers reports degradation before fallback')
+  assert.ok(HEADER_TSX.includes('openSessionPanelSection'))
 })
 
 test('header CSS keeps unpinned subagent/job triggers hidden and only un-hides [data-team-action]', () => {
@@ -529,6 +544,14 @@ test('body-portalled header menus get a safe-area + max-width floor', () => {
   assert.match(rule[1], /width:\s*calc\(100vw - 24px\)\s*!important/)
   assert.match(rule[1], /max-width:\s*calc\(100vw - 24px\)\s*!important/, 'narrow phones must not clip the panel')
   assert.match(rule[1], /max-height:\s*calc\(100dvh - var\(--mnav-sat\) - var\(--mnav-sab\) - 94px\)\s*!important/, 'the panel must stay inside top and bottom safe areas')
+
+  const portalRule = /\bbody > \[data-document-portal\] \[data-subagent-panel\]\[class\$="_menu"\]:not\(\[data-model-menu\]\):not\(\[role="menu"\]\):not\(\[role="listbox"\]\)\s*\{([^}]*)\}/.exec(phone)
+  assert.ok(portalRule, 'the 0.3.0 document-portal subagent popover floor rule is missing')
+  assert.match(portalRule[1], /position:\s*fixed\s*!important/)
+  assert.match(portalRule[1], /width:\s*calc\(100vw - 24px\)\s*!important/)
+  assert.match(portalRule[0], /:not\(\[data-model-menu\]\)/)
+  assert.match(portalRule[0], /:not\(\[role="menu"\]\)/)
+  assert.match(portalRule[0], /:not\(\[role="listbox"\]\)/)
 })
 
 test('back button orders before agent-team trigger and agent-team label stays hidden on phone', () => {
@@ -580,4 +603,293 @@ test('activity dot pulses when running, warns on failure, rests green, and respe
   assert.match(HEADER_CSS, /\[data-activity-state="warning"\][\s\S]*?--dsw-alias-state-warn-primary/)
   assert.match(HEADER_CSS, /\[data-mobile-nav="activity-dot"\]\s*\{[^}]*--dsw-alias-state-success-primary/)
   assert.match(HEADER_CSS, /prefers-reduced-motion: reduce\)\s*\{\s*\[data-activity-state="running"\][^}]*\{\s*animation: none/)
+})
+
+test('0.3.0 Session Panel toggle makes the legacy overlay stand down and releases any stale overlay', async () => {
+  const present = await bootOverlay({ phone: true, includeSessionPanelToggle: true })
+  try {
+    present.raf()
+    assert.equal(present.catalogTrigger.hasAttribute(TAKEN), false, 'legacy subagent trigger stays untouched when the panel toggle exists')
+    assert.equal(present.jobTrigger.hasAttribute(TAKEN), false, 'legacy jobs trigger stays untouched when the panel toggle exists')
+    assert.equal(present.subPill.hasAttribute(OVERLAID), false)
+    assert.equal(present.jobPill.hasAttribute(OVERLAID), false)
+  } finally { present.cleanup() }
+
+  const late = await bootOverlay({ phone: true })
+  try {
+    late.raf()
+    assert.ok(late.catalogTrigger.hasAttribute(TAKEN), 'legacy host still receives the old overlay')
+    assert.ok(late.subPill.hasAttribute(OVERLAID))
+    const lateToggle = makeEl('button', { 'data-session-panel-toggle': '' }, late.utilitiesSlot)
+    late.mutate()
+    assertUnpinned(late.catalogTrigger, 'catalogTrigger after toggle mounts')
+    assertUnpinned(late.catalogRoot, 'catalogRoot after toggle mounts')
+    assertUnpinned(late.jobTrigger, 'jobTrigger after toggle mounts')
+    assertUnpinned(late.jobRoot, 'jobRoot after toggle mounts')
+    assert.equal(lateToggle.hasAttribute(TAKEN), false)
+    assert.equal(late.subPill.hasAttribute(OVERLAID), false)
+    assert.equal(late.jobPill.hasAttribute(OVERLAID), false)
+  } finally { late.cleanup() }
+})
+
+test('legacy trigger helper excludes utilities-slot and context-menu triggers', async () => {
+  const { findLegacyTrigger } = await import('../src/client/compat/host-contracts.ts')
+  const body = makeEl('body')
+  const phase = makeEl('div', { 'data-phase': 'active' }, body)
+  const slot = makeEl('div', { 'data-slot': 'conversation.header' }, phase)
+  const header = makeEl('header', {}, slot)
+  const utilities = makeEl('div', { 'data-slot': 'conversation.session.header.utilities' }, header)
+  makeEl('button', { class: 'Live_trigger' }, utilities)
+  const actions = makeEl('div', { 'data-slot': 'conversation.session.header.actions' }, header)
+  makeEl('button', { class: 'Ctx_trigger', 'data-context-menu-trigger': '' }, actions)
+  const real = makeEl('button', { class: 'Jobs_trigger' }, actions)
+  const { LEGACY_JOBS_TRIGGER } = await import('../src/client/compat/host-contracts.ts')
+  assert.equal(findLegacyTrigger(LEGACY_JOBS_TRIGGER, body), real)
+})
+
+function bootSessionPanelBridge() {
+  const saved = {
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+    MutationObserver: globalThis.MutationObserver,
+    document: globalThis.document,
+  }
+  const timers = []
+  let nextTimer = 1
+  globalThis.setTimeout = (cb, ms) => {
+    const id = nextTimer++
+    timers.push({ id, cb, ms, cleared: false })
+    return id
+  }
+  globalThis.clearTimeout = (id) => {
+    const timer = timers.find((entry) => entry.id === id)
+    if (timer) timer.cleared = true
+  }
+  const observers = []
+  globalThis.MutationObserver = class {
+    constructor(cb) { this.cb = cb; this.observed = false; this.disconnected = false; observers.push(this) }
+    observe() { this.observed = true }
+    disconnect() { this.disconnected = true; this.observed = false }
+  }
+  const body = makeEl('body')
+  const phase = makeEl('div', { 'data-phase': 'active' }, body)
+  const slot = makeEl('div', { 'data-slot': 'conversation.header' }, phase)
+  const header = makeEl('header', {}, slot)
+  const utilities = makeEl('div', { 'data-slot': 'conversation.session.header.utilities' }, header)
+  const toggle = makeEl('button', { 'data-session-panel-toggle': '', 'aria-expanded': 'false' }, utilities)
+  let panel = null
+  let sections = {}
+  const calls = { toggle: 0 }
+  const removePanel = () => {
+    if (panel === null) return
+    body.children = body.children.filter((child) => child !== panel)
+    panel.parent = null
+    panel.parentElement = null
+    panel = null
+    sections = {}
+  }
+  toggle.onClick = () => {
+    calls.toggle += 1
+    const next = toggle.getAttribute('aria-expanded') !== 'true'
+    toggle.setAttribute('aria-expanded', String(next))
+    if (!next) removePanel()
+  }
+  const mountPanel = ({ collapsed = ['subagents', 'background-jobs'] } = {}) => {
+    panel = makeEl('aside', { 'data-session-panel': 'overlay' }, body)
+    sections = {}
+    for (const id of ['subagents', 'background-jobs']) {
+      const attrs = { 'data-session-panel-section': id }
+      if (collapsed.includes(id)) attrs['data-section-collapsed'] = ''
+      const sec = makeEl('section', attrs, panel)
+      const collapse = makeEl('button', { 'data-section-collapse': '' }, sec)
+      collapse.onClick = () => sec.removeAttribute('data-section-collapsed')
+      sections[id] = { sec, collapse }
+    }
+    return sections
+  }
+  const walk = function* (n) { for (const child of n.children) { yield child; yield* walk(child) } }
+  const doc = {
+    body,
+    documentElement: body,
+    querySelector(selector) {
+      for (const node of walk(body)) if (matches(selector, node)) return node
+      return null
+    },
+    querySelectorAll(selector) {
+      return [...walk(body)].filter((node) => matches(selector, node))
+    },
+  }
+  globalThis.document = doc
+  const notify = () => {
+    for (const observer of observers) {
+      if (observer.observed && !observer.disconnected) observer.cb([])
+    }
+  }
+  const runTimer = (ms) => {
+    const timer = timers.find((entry) => !entry.cleared && entry.ms === ms)
+    if (!timer) return false
+    timer.cleared = true
+    timer.cb()
+    return true
+  }
+  return {
+    doc,
+    toggle,
+    calls,
+    observers,
+    timers,
+    mountPanel,
+    notify,
+    runTimer,
+    sections: () => sections,
+    cleanup() {
+      globalThis.setTimeout = saved.setTimeout
+      globalThis.clearTimeout = saved.clearTimeout
+      globalThis.MutationObserver = saved.MutationObserver
+      if (saved.document === undefined) delete globalThis.document
+      else globalThis.document = saved.document
+    },
+  }
+}
+
+test('0.3.0 Session Panel bridge opens the panel, waits via MutationObserver, expands the collapsed section, scrolls and highlights, then clears on timer', async () => {
+  const sim = bootSessionPanelBridge()
+  const { createSessionPanelBridge } = await import('../src/client/effects/session-panel-bridge.ts')
+  const bridge = createSessionPanelBridge(sim.doc)
+  try {
+    assert.equal(bridge.openSessionPanelSection('subagents'), true)
+    assert.equal(sim.calls.toggle, 1, 'the host toggle is clicked')
+    assert.equal(sim.toggle.getAttribute('aria-expanded'), 'true')
+    assert.equal(sim.observers.length, 1, 'waits for the panel to mount via MutationObserver')
+    assert.ok(sim.timers.some((entry) => entry.ms === 800 && !entry.cleared), 'wait observer has an 800ms timeout')
+    const sections = sim.mountPanel()
+    sim.notify()
+    const sub = sections.subagents
+    assert.equal(sub.sec.hasAttribute('data-section-collapsed'), false, 'collapsed subagents section is expanded')
+    assert.equal(sub.collapse.clicked, 1)
+    assert.deepEqual(sub.sec.scrollCalls, [{ block: 'nearest' }])
+    assert.equal(sub.sec.getAttribute('data-zen-section-focus'), '1')
+    assert.equal(sim.observers[0].disconnected, true, 'wait observer disconnects once the section is ready')
+    const waitTimeout = sim.timers.find((entry) => entry.ms === 800)
+    assert.equal(waitTimeout.cleared, true, 'the 800ms timeout is cancelled after success')
+    assert.equal(sim.runTimer(900), true)
+    assert.equal(sub.sec.hasAttribute('data-zen-section-focus'), false, 'focus cue clears after 900ms')
+  } finally {
+    bridge.dispose()
+    sim.cleanup()
+  }
+
+  const quiet = bootSessionPanelBridge()
+  const quietBridge = createSessionPanelBridge(quiet.doc)
+  try {
+    quietBridge.openSessionPanelSection('subagents')
+    assert.equal(quiet.runTimer(800), true, 'timeout fires when the panel never mounts')
+    assert.equal(quiet.observers[0].disconnected, true, 'timed-out wait observer disconnects')
+    assert.equal(quietBridge.lastSectionId, null, 'timed-out wait resets lastSectionId')
+    assert.match(quiet.doc.documentElement.getAttribute('data-zen-contract-degraded') ?? '', /SP-TOGGLE/)
+  } finally {
+    quietBridge.dispose()
+    quiet.cleanup()
+  }
+
+  const race = bootSessionPanelBridge()
+  const raceBridge = createSessionPanelBridge(race.doc)
+  try {
+    raceBridge.openSessionPanelSection('subagents')
+    const firstObserver = race.observers[0]
+    const sections = race.mountPanel({ collapsed: [], ids: ['background-jobs'] })
+    raceBridge.openSessionPanelSection('background-jobs')
+    assert.equal(firstObserver.disconnected, true, 'switching pills cancels the previous wait observer')
+    assert.equal(sections['background-jobs'].sec.getAttribute('data-zen-section-focus'), '1')
+    const lateSub = makeEl('section', { 'data-session-panel-section': 'subagents' }, sections.aside)
+    race.notify()
+    assert.equal(lateSub.hasAttribute('data-zen-section-focus'), false, 'late subagent section must not steal focus')
+    assert.equal(sections['background-jobs'].sec.getAttribute('data-zen-section-focus'), '1')
+  } finally {
+    raceBridge.dispose()
+    race.cleanup()
+  }
+})
+
+test('0.3.0 Session Panel bridge: same pill closes, other pill switches section, dispose cleans pending state', async () => {
+  const sim = bootSessionPanelBridge()
+  const { createSessionPanelBridge } = await import('../src/client/effects/session-panel-bridge.ts')
+  const bridge = createSessionPanelBridge(sim.doc)
+  try {
+    bridge.openSessionPanelSection('subagents')
+    const sections = sim.mountPanel({ collapsed: [] })
+    sim.notify()
+    assert.equal(sections.subagents.sec.getAttribute('data-zen-section-focus'), '1')
+
+    bridge.openSessionPanelSection('background-jobs')
+    assert.equal(sim.calls.toggle, 1, 'switching sections keeps the panel open (no second toggle click)')
+    assert.equal(sections.subagents.sec.hasAttribute('data-zen-section-focus'), false, 'previous section cue cleared')
+    assert.equal(sections['background-jobs'].sec.getAttribute('data-zen-section-focus'), '1')
+    assert.deepEqual(sections['background-jobs'].sec.scrollCalls, [{ block: 'nearest' }])
+    assert.equal(bridge.lastSectionId, 'background-jobs')
+
+    bridge.openSessionPanelSection('background-jobs')
+    assert.equal(sim.calls.toggle, 2, 'tapping the same pill closes the open panel')
+    assert.equal(bridge.lastSectionId, null)
+    assert.equal(sections['background-jobs'].sec.hasAttribute('data-zen-section-focus'), false, 'closing clears the cue')
+    assert.equal(sim.toggle.getAttribute('aria-expanded'), 'false')
+  } finally {
+    bridge.dispose()
+    sim.cleanup()
+  }
+
+  const disposal = bootSessionPanelBridge()
+  const disposalBridge = createSessionPanelBridge(disposal.doc)
+  try {
+    disposalBridge.openSessionPanelSection('subagents')
+    disposalBridge.dispose()
+    assert.equal(disposal.observers[0].disconnected, true)
+    assert.equal(disposal.timers.find((entry) => entry.ms === 800)?.cleared, true)
+  } finally {
+    disposal.cleanup()
+  }
+})
+
+test('contract degradation signal deduplicates seams, caps the log, and dispatches the event', async () => {
+  const saved = {
+    document: globalThis.document,
+    window: globalThis.window,
+    CustomEvent: globalThis.CustomEvent,
+  }
+  const attrs = new Map()
+  const events = []
+  const doc = {
+    documentElement: {
+      getAttribute: (name) => (attrs.has(name) ? attrs.get(name) : null),
+      setAttribute: (name, value) => { attrs.set(name, String(value)) },
+    },
+  }
+  const win = {
+    dispatchEvent(event) { events.push(event); return true },
+  }
+  globalThis.document = doc
+  globalThis.window = win
+  try {
+    const { CONTRACT_DEGRADED_ATTR, reportContractDegraded } = await import('../src/client/compat/host-contracts.ts')
+    reportContractDegraded('SEAM-A', 'one')
+    reportContractDegraded('SEAM-A', 'again')
+    reportContractDegraded('SEAM-B')
+    assert.equal(attrs.get(CONTRACT_DEGRADED_ATTR), 'SEAM-A,SEAM-B')
+    assert.equal(win.__DSH_ZEN_CONTRACT_DEGRADED__.length, 3)
+    assert.equal(win.__DSH_ZEN_CONTRACT_DEGRADED__[0].detail, 'one')
+    assert.equal(win.__DSH_ZEN_CONTRACT_DEGRADED__[2].seamId, 'SEAM-B')
+    assert.equal(typeof win.__DSH_ZEN_CONTRACT_DEGRADED__[0].at, 'number')
+    assert.equal(events.length, 3)
+    assert.equal(events[0].type, 'dsh-zen:contract-degraded')
+    assert.equal(events[0].detail.seamId, 'SEAM-A')
+    for (let i = 0; i < 60; i += 1) reportContractDegraded(`BULK-${i}`)
+    assert.equal(win.__DSH_ZEN_CONTRACT_DEGRADED__.length, 50, 'log is capped at 50 entries')
+  } finally {
+    if (saved.document === undefined) delete globalThis.document
+    else globalThis.document = saved.document
+    if (saved.window === undefined) delete globalThis.window
+    else globalThis.window = saved.window
+    if (saved.CustomEvent === undefined) delete globalThis.CustomEvent
+    else globalThis.CustomEvent = saved.CustomEvent
+  }
 })

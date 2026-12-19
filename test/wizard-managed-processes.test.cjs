@@ -256,7 +256,9 @@ test('cloudflared start: token file 0600 via atomic rename, secret by --token-fi
   assert.equal(manager.isRunning(), true)
 
   assert.equal(fs.readFileSync(tokenFile, 'utf8'), secret)
-  assert.equal(fs.statSync(tokenFile).mode & 0o777, 0o600)
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(tokenFile).mode & 0o777, 0o600)
+  }
   assert.ok(!fs.existsSync(`${tokenFile}.part`))
 
   assert.equal(subprocess.spawns.length, 1)
@@ -272,7 +274,11 @@ test('cloudflared start: token file 0600 via atomic rename, secret by --token-fi
   subprocess.handles.length = 0
   assert.equal((await manager.start({ tunnelToken: secret })).ok, true)
   const envKeys = Object.keys(subprocess.spawns[0].env)
-  const WHITELIST = new Set(['PATH', 'HOME', 'TMPDIR', 'LANG', 'TZ'])
+  const WHITELIST = new Set([
+    'PATH', 'HOME', 'TMPDIR', 'LANG', 'TZ',
+    'SystemRoot', 'SYSTEMROOT', 'windir', 'WINDIR',
+    'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA', 'TEMP', 'TMP',
+  ])
   for (const key of envKeys) assert.ok(WHITELIST.has(key), `env key ${key} must be whitelisted`)
   assert.ok(!JSON.stringify(subprocess.spawns[0].env).includes('f'.repeat(64)))
 })

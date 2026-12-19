@@ -85,6 +85,21 @@ test('restartKey is independent of key order and of extra unknown fields', async
   assert.equal(restartKey({ port: 1, role: 'host', extra: 'x' }), restartKey({ role: 'host', port: 1 }), 'unknown fields ignored')
 })
 
+test('restartKey folds extra fingerprint facts into the same sorted key order', async () => {
+  const { restartKey } = await load()
+  const values = { vapidSubject: 'mailto:support@zen-remote.com' }
+  assert.notEqual(
+    restartKey(values, { vapidSubjectExplicit: false }),
+    restartKey(values, { vapidSubjectExplicit: true }),
+    'a source-only change must move the fingerprint',
+  )
+  assert.equal(
+    restartKey(values, { b: 2, a: 1 }),
+    restartKey(values, { a: 1, b: 2 }),
+    'extra keys are key-order independent too',
+  )
+})
+
 test('the watcher polls at the configured interval and fires only on a restart-field change', async () => {
   const { startRestartWatcher } = await load()
   const clock = fakeTimers()
@@ -294,6 +309,35 @@ test('checkNow swallows a throwing getValues like the poll does', async () => {
   values.port = 4000
   checkNow()
   assert.equal(fires, 1, 'recovers on the next successful comparison')
+
+  stop()
+})
+
+test('KMN-39: a getExtra-only change fires the watcher exactly once', async () => {
+  const { startRestartWatcher } = await load()
+  const clock = fakeTimers()
+  const values = { vapidSubject: 'mailto:support@zen-remote.com' }
+  let explicit = false
+  let fires = 0
+  const { stop } = startRestartWatcher({
+    getValues: () => values,
+    getExtra: () => ({ vapidSubjectExplicit: explicit }),
+    onChange: () => { fires += 1 },
+    intervalMs: 2000,
+    setIntervalImpl: clock.setIntervalImpl,
+    clearIntervalImpl: clock.clearIntervalImpl,
+  })
+
+  clock.tick()
+  assert.equal(fires, 0, 'the same subject with the same source never fires')
+
+  explicit = true
+  clock.tick()
+  assert.equal(fires, 1, 'the source flip alone fires once even though the value did not move')
+
+  explicit = false
+  clock.tick()
+  assert.equal(fires, 1, 'the watcher is disarmed after firing')
 
   stop()
 })

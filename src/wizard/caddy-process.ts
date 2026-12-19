@@ -25,7 +25,8 @@
  * `fetch` is injectable for the ensureBinary step.
  */
 
-import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { renameWithRetrySync } from '../fs-atomic.js'
 import { ensureBinary, BinaryDownloadError, type DownloadProgress } from './binary-io.js'
 import { caddyDataDir, caddyfilePath, ingressDir, type BinaryPlatform } from './binary.js'
 import { generateCaddyfile, type CaddyfileInput } from './caddy.js'
@@ -163,7 +164,7 @@ export function createCaddyManager(options: CaddyManagerOptions): CaddyManager {
           rmSync(partPath, { force: true })
           return { ok: false, error: 'validate-failed' }
         }
-        renameSync(partPath, finalPath)
+        renameWithRetrySync(partPath, finalPath)
       } catch (error) {
         rmSync(partPath, { force: true })
         return { ok: false, error: 'spawn-failed', detail: String((error as Error)?.message ?? error) }

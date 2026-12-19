@@ -31,11 +31,25 @@ export type { RestartField } from './restart-fields.js'
  * the values of every other field. Takes a loose record (the resolved values
  * type satisfies it structurally) because tests feed partial objects; a
  * missing field and an undefined one are the same "not set".
+ *
+ * `extra` carries facts outside that value table which still require a
+ * reload — KMN-39: the same subject string sourced from the row versus the
+ * built-in default flips the gateway child's explicit flag, so the boolean
+ * must move the fingerprint even though `vapidSubject` does not. Extra keys
+ * join the same sorted key order; a name collision replaces the field.
  */
-export function restartKey(values: { [K in keyof ZenRemoteConfig]?: unknown }): string {
+export function restartKey(
+  values: { [K in keyof ZenRemoteConfig]?: unknown },
+  extra?: Record<string, unknown>,
+): string {
   const picked: Record<string, unknown> = {}
-  for (const field of [...RESTART_FIELDS].sort()) picked[field] = values[field]
-  return JSON.stringify(picked)
+  for (const field of RESTART_FIELDS) picked[field] = values[field]
+  if (extra !== undefined) {
+    for (const [key, value] of Object.entries(extra)) picked[key] = value
+  }
+  const sorted: Record<string, unknown> = {}
+  for (const key of Object.keys(picked).sort()) sorted[key] = picked[key]
+  return JSON.stringify(sorted)
 }
 
 /** Duck-typed timer halves, exactly like src/activity.ts's sweeper: Node's
@@ -49,6 +63,11 @@ export interface RestartWatcherOptions {
    * the next trigger — the watcher must survive a transient resolution
    * failure. */
   getValues: () => ZenRemoteConfig
+  /** Extra fingerprint facts read alongside `getValues` on every trigger.
+   * Use this for a derived/source flag whose behavior change leaves every
+   * watched value identical (KMN-39: `vapidSubjectExplicit`). A throw is
+   * swallowed with a throwing `getValues` and retried on the next trigger. */
+  getExtra?: () => Record<string, unknown>
   /** Called at most once, when the fingerprint diverges from the baseline.
    * After the call the watcher is done: it clears its own timer, so a slow
    * or failing reload can never trigger a second one (the reload itself
@@ -81,16 +100,17 @@ export interface RestartWatcher {
  * alone never keeps the DSH process alive.
  */
 export function startRestartWatcher(options: RestartWatcherOptions): RestartWatcher {
-  const { getValues, onChange, intervalMs = 2_000 } = options
+  const { getValues, getExtra, onChange, intervalMs = 2_000 } = options
   const setIntervalImpl: StartInterval = options.setIntervalImpl ?? ((callback, ms) => setInterval(callback, ms))
   const clearIntervalImpl: ClearInterval =
     options.clearIntervalImpl ?? ((handle) => clearInterval(handle as ReturnType<typeof setInterval>))
+  const fingerprint = (): string => restartKey(getValues(), getExtra === undefined ? undefined : getExtra())
   // A failing BASELINE read must not kill the watcher (apply() would fail to
   // load the row): undefined means "not primed yet" — the first successful
   // trigger primes it without firing.
   let lastKey: string | undefined
   try {
-    lastKey = restartKey(getValues())
+    lastKey = fingerprint()
   } catch {
     lastKey = undefined
   }
@@ -107,7 +127,7 @@ export function startRestartWatcher(options: RestartWatcherOptions): RestartWatc
     if (stopped) return
     let key: string
     try {
-      key = restartKey(getValues())
+      key = fingerprint()
     } catch {
       return
     }

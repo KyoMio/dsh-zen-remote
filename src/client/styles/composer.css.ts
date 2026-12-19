@@ -1,3 +1,5 @@
+import { MODEL_MENU_PORTAL_SELECTOR } from '../compat/host-contracts.ts'
+
 //
 
 /** The composer input card's bottom control row (the only `_row` that is a direct card child — the ContextMeter panel also has `_row` descendants). */
@@ -45,6 +47,8 @@ const PERM = `${ROW} > [class$="_tools"] > [class$="_modes"]`
  * cannot start at body — which spells the body form out.
  */
 const MODEL_MENU = `:is(${MODEL} > [class$="_menu"], body > [id$="-menu"][class$="_menu"]:is([role="menu"], [role="group"]))`
+/** DSH 0.3.0-rc.3 document portal wrapper carrying [data-model-menu]; kept as its own branch so the deep legacy :is() allowlist stays stable. */
+const MODEL_MENU_PORTAL = MODEL_MENU_PORTAL_SELECTOR
 
 export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- */
 
@@ -382,6 +386,24 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     z-index: 60 !important;
     box-shadow: 0 -8px 32px rgba(0, 0, 0, .18) !important;
   }
+  ${MODEL_MENU_PORTAL} {
+    position: fixed !important;
+    left: 0 !important;
+    right: 0 !important;
+    bottom: 0 !important;
+    top: auto !important;
+    transform: none !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    max-height: min(70dvh, 520px) !important;
+    box-sizing: border-box !important;
+    border-radius: 16px 16px 0 0 !important;
+    border-bottom: none !important;
+    padding: 8px 8px calc(8px + var(--mnav-sab)) !important;
+    z-index: 60 !important;
+    box-shadow: 0 -8px 32px rgba(0, 0, 0, .18) !important;
+  }
   /* 44pt+ rows in both sheets (Menu items, model options, and the model
      sheet's two root cells that drill into the model / effort panes).
      The model panes are matched by ROLE too: on DSH 0.2.0 the selected
@@ -400,6 +422,25 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     min-height: 48px !important;
     border-radius: 12px !important;
     font-size: 15px !important;
+  }
+  ${MODEL_MENU_PORTAL} [role="menuitem"],
+  ${MODEL_MENU_PORTAL} [role="menuitemradio"],
+  ${MODEL_MENU_PORTAL} [class$="_option"],
+  ${MODEL_MENU_PORTAL} [class$="_cell"] {
+    min-height: 48px !important;
+    border-radius: 12px !important;
+    font-size: 15px !important;
+  }
+  ${MODEL_MENU}[data-zen-model-search="1"],
+  ${MODEL_MENU_PORTAL}[data-zen-model-search="1"] {
+    top: var(--mnav-model-top, max(12px, var(--mnav-sat, 0px))) !important;
+    bottom: auto !important;
+    height: var(--mnav-model-h, calc(100dvh - max(12px, var(--mnav-sat, 0px)))) !important;
+    max-height: var(--mnav-model-h, calc(100dvh - max(12px, var(--mnav-sat, 0px)))) !important;
+  }
+  ${MODEL_MENU} [role="menuitemradio"][data-highlighted]:not(:focus-visible):not(:active),
+  ${MODEL_MENU_PORTAL} [role="menuitemradio"][data-highlighted]:not(:focus-visible):not(:active) {
+    background: transparent !important;
   }
   /* --- 4a. third-party composer entries live in the dock's chip strip ---
      effects/model-sheet-extras.ts collects the composer's secondary controls
@@ -536,16 +577,18 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      the message column, and the button's wrapper is its only sibling
      (ChatView only ever renders the column and, conditionally, this one
      slot), so the adjacent-sibling combinator pins it precisely. */
-  body:has(${PERM} [role="menu"]) [data-chat-flow] + div,
-  body:has(${MODEL} > [class$="_menu"]) [data-chat-flow] + div,
-  body:has(> [id$="-menu"][class$="_menu"]:is([role="menu"], [role="group"])) [data-chat-flow] + div,
+  body:has(${PERM} [role="menu"]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"]),
+  body:has(${MODEL} > [class$="_menu"]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"]),
+  body:has(> [id$="-menu"][class$="_menu"]:is([role="menu"], [role="group"])) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"]),
+  /* DSH 0.3.0-rc.3 document portal wrapper for the model menu. */
+  body:has([data-document-portal] [data-model-menu]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"]),
   /* T70: the portaled permission menu (marked by effects/permission-sheet.ts). */
-  body:has(> div[role="menu"][data-zen-sheet="perm"]) [data-chat-flow] + div,
+  body:has(> div[role="menu"][data-zen-sheet="perm"]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"]),
   /* UX-3: the portaled hero workspace menu, same treatment. */
-  body:has(> div[role="menu"][data-zen-sheet="workspace"]) [data-chat-flow] + div,
+  body:has(> div[role="menu"][data-zen-sheet="workspace"]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"]),
   /* T-issue30: an inline menu a parked chip opened (escaped to a fixed
      sheet by 4a). */
-  body:has([data-zen-sheet-extras] [role="menu"]) [data-chat-flow] + div {
+  body:has([data-zen-sheet-extras] [role="menu"]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"]) {
     display: none !important;
   }
   /* --- 4c. UX-3: the workspace switch lock ---

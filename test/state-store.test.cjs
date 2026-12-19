@@ -90,7 +90,9 @@ test('writeStateFile lands 0600 with no .tmp leftover and independent updates ne
 
   // First write: serverId only (what loadServerId produces on a fresh home).
   writeStateFile(file, () => ({ version: 1, serverId: 'abcd1234' }))
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'the state file is 0600 — it holds pairing tokens')
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'the state file is 0600 — it holds pairing tokens')
+  }
   assert.equal(
     fs.readdirSync(path.dirname(file)).filter((name) => name.endsWith('.tmp')).length,
     0,
@@ -175,7 +177,9 @@ test('ensureStateMigrated moves serverId and sessions in and deletes the legacy 
   assert.deepEqual(state.sessions, { good: { sharedAt: 10, lastActivityAt: 20 } }, 'legal rows moved in, the bad row was dropped')
   assert.equal(fs.existsSync(path.join(dir, 'zen-remote-server.json')), false, 'legacy server file deleted after a successful write')
   assert.equal(fs.existsSync(path.join(dir, 'zen-remote-shares.json')), false, 'legacy shares file deleted after a successful write')
-  assert.equal(fs.statSync(stateFile).mode & 0o777, 0o600)
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(stateFile).mode & 0o777, 0o600)
+  }
 
   ensureStateMigrated(dir)
   assert.deepEqual(readStateFile(stateFile), state)
@@ -438,7 +442,9 @@ test('ensurePeerIdentity: a fresh machine gets a 0600 identity and serverId = no
   assert.equal(peerCrypto.verifySelfCertifyingNodeId(first.nodeId, first.publicKeyHex), true, 'the id is the hash of the key')
   assert.equal(first.serverId, first.nodeId, 'a machine with no serverId adopts the nodeId as its serverId')
 
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'the identity lives in the 0600 state file')
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'the identity lives in the 0600 state file')
+  }
   const state = readStateFile(file)
   assert.deepEqual(
     { nodeId: state.peerIdentity.nodeId, publicKeyHex: state.peerIdentity.publicKeyHex, privateKeyHex: state.peerIdentity.privateKeyHex },
@@ -710,7 +716,7 @@ function keyHash(hex) {
   return createHash('sha256').update(hex).digest('hex')
 }
 
-test('writeStateFile: a failed tmp chmod aborts the rename, keeps the original, cleans the tmp (PC-13)', (t) => {
+test('writeStateFile: a failed tmp chmod aborts the rename, keeps the original, cleans the tmp (PC-13)', { skip: process.platform === 'win32' }, (t) => {
   const file = tempStateFile(t)
   const { writeStateFile } = mod
   writeStateFile(file, () => ({ version: 1, serverId: 'abcd1234', sessions: { s1: { sharedAt: 1, lastActivityAt: 2 } } }))
@@ -881,4 +887,93 @@ test('readPairingOAuth / writePairingOAuth round-trips valid tokens, drops malfo
   assert.deepEqual(readPairingOAuth(file), record)
   writePairingOAuth(file, undefined)
   assert.equal(readPairingOAuth(file), undefined)
+})
+
+test('readPairingOAuth v1 schema preserves optional refresh metadata and stays backward compatible with legacy records', (t) => {
+  const { readPairingOAuth, writePairingOAuth } = mod
+  const file = tempStateFile(t)
+  const legacy = {
+    gateway: 'https://gateway.example.net',
+    token: 'l'.repeat(43),
+    expiresAt: Date.now() + 3_600_000,
+  }
+  writePairingOAuth(file, legacy)
+  assert.deepEqual(readPairingOAuth(file), legacy, 'old records without refresh metadata load unchanged')
+
+  const upgraded = {
+    gateway: 'https://gateway.example.net',
+    token: 'a'.repeat(43),
+    expiresAt: Date.now() + 30 * 60_000,
+    refreshToken: 'r'.repeat(43),
+    refreshExpiresAt: Date.now() + 30 * 86_400_000,
+    grantId: '0123456789abcdef',
+    generation: 4,
+  }
+  writePairingOAuth(file, upgraded)
+  assert.deepEqual(readPairingOAuth(file), upgraded)
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'refresh metadata still lands through the 0600 atomic writer')
+  }
+  assert.equal(fs.readdirSync(path.dirname(file)).filter((name) => name.includes('.tmp.')).length, 0)
+
+  // Malformed optional fields degrade to absent without discarding the valid
+  // access token block (a hand-edited or half-corrupt field cannot brick login).
+  const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+  raw.pairingOAuth = {
+    gateway: 'https://gateway.example.net',
+    token: 'a'.repeat(43),
+    expiresAt: Date.now() + 30 * 60_000,
+    refreshToken: 'too-short',
+    refreshExpiresAt: -1,
+    grantId: 'not-hex',
+    generation: 1.5,
+  }
+  fs.writeFileSync(file, JSON.stringify(raw))
+  assert.deepEqual(readPairingOAuth(file), {
+    gateway: 'https://gateway.example.net',
+    token: 'a'.repeat(43),
+    expiresAt: raw.pairingOAuth.expiresAt,
+  })
+
+  raw.pairingOAuth = {
+    ...upgraded,
+    refreshExpiresAt: Number.NaN,
+    grantId: 'g'.repeat(16),
+    generation: 0,
+  }
+  fs.writeFileSync(file, JSON.stringify(raw))
+  assert.deepEqual(readPairingOAuth(file), {
+    gateway: upgraded.gateway,
+    token: upgraded.token,
+    expiresAt: upgraded.expiresAt,
+    refreshToken: upgraded.refreshToken,
+    generation: 0,
+  })
+})
+
+test('clearPairingOAuthIfMatches clears only on the complete snapshot inside the atomic write door', (t) => {
+  const { clearPairingOAuthIfMatches, readPairingOAuth, readStateFile, writePairingOAuth, ensurePeerIdentity } = mod
+  const file = tempStateFile(t)
+  ensurePeerIdentity(file)
+  const record = {
+    gateway: 'https://gateway.example.net',
+    token: 'a'.repeat(43),
+    expiresAt: Date.now() + 3_600_000,
+    refreshToken: 'r'.repeat(43),
+    refreshExpiresAt: Date.now() + 30 * 86_400_000,
+    grantId: '0123456789abcdef',
+    generation: 3,
+  }
+  writePairingOAuth(file, record)
+  assert.equal(clearPairingOAuthIfMatches(file, { ...record, expiresAt: record.expiresAt + 1 }), false, 'expiresAt mismatch does not clear')
+  assert.equal(clearPairingOAuthIfMatches(file, { ...record, refreshExpiresAt: record.refreshExpiresAt + 1 }), false, 'refreshExpiresAt mismatch does not clear')
+  assert.equal(clearPairingOAuthIfMatches(file, { ...record, grantId: 'fedcba9876543210' }), false, 'grantId mismatch does not clear')
+  assert.equal(clearPairingOAuthIfMatches(file, { ...record, generation: 4 }), false, 'generation mismatch does not clear')
+  assert.deepEqual(readPairingOAuth(file), record)
+  assert.equal(clearPairingOAuthIfMatches(file, record), true)
+  assert.equal(readPairingOAuth(file), undefined)
+  assert.ok(readStateFile(file).peerIdentity, 'other state fields survive conditional clear')
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+  }
 })

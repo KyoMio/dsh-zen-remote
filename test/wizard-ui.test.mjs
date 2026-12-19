@@ -21,6 +21,7 @@ import {
   WIZARD_CADDY_START_ROUTE,
   WIZARD_CADDY_STATUS_ROUTE,
   WIZARD_CADDY_STOP_ROUTE,
+  WIZARD_RELAY_PROBE_ROUTE,
   WIZARD_TUNNEL_CHECK_ROUTE,
   WIZARD_TUNNEL_SETUP_ROUTE,
   WIZARD_TUNNEL_STATUS_ROUTE,
@@ -48,6 +49,7 @@ import {
   WIZARD_CADDY_START_ROUTE as HOST_CADDY_START_ROUTE,
   WIZARD_CADDY_STOP_ROUTE as HOST_CADDY_STOP_ROUTE,
   WIZARD_CADDY_STATUS_ROUTE as HOST_CADDY_STATUS_ROUTE,
+  WIZARD_RELAY_PROBE_ROUTE as HOST_RELAY_PROBE_ROUTE,
   WIZARD_TUNNEL_TOKEN_ROUTE as HOST_TUNNEL_TOKEN_ROUTE,
   WIZARD_TUNNEL_CHECK_ROUTE as HOST_TUNNEL_CHECK_ROUTE,
   WIZARD_TUNNEL_SETUP_ROUTE as HOST_TUNNEL_SETUP_ROUTE,
@@ -116,7 +118,7 @@ test('only an injected build shows the official pane, and inactive slide layers 
   assert.match(wizard, /setPeerLayerActive\(element, active\)/)
   assert.match(wizard, /setPeerLayerActive\(element, !showSelfHosted\)/)
   assert.match(wizard, /setPeerLayerActive\(element, showSelfHosted\)/)
-  assert.match(pairing, /flow\.current\?\.abort\(\)[\s\S]*void pairing\('cancel'\)[\s\S]*\}, \[active\]\)/)
+  assert.match(pairing, /flow\.current\?\.abort\(\)[\s\S]*void pairing\('cancel', \{ onlyIfPending: true \}\)[\s\S]*\}, \[active, selectedRole\]\)/)
   assert.match(WIZARD_CSS, /420ms cubic-bezier\(0\.22, 1, 0\.36, 1\)/)
   assert.match(WIZARD_CSS, /opacity 240ms ease, transform 300ms/)
 })
@@ -565,6 +567,7 @@ test('formSeedOf, upstreamPortOf, deriveWizardLights, failure copies, route cons
   assert.equal(caddyFailureCopy('something-new').key, 'wizard.caddy.failSpawn')
 
   assert.equal(WIZARD_CF_TOKEN_ROUTE, HOST_CF_TOKEN_ROUTE)
+  assert.equal(WIZARD_RELAY_PROBE_ROUTE, HOST_RELAY_PROBE_ROUTE)
   assert.equal(WIZARD_CADDY_START_ROUTE, HOST_CADDY_START_ROUTE)
   assert.equal(WIZARD_CADDY_STOP_ROUTE, HOST_CADDY_STOP_ROUTE)
   assert.equal(WIZARD_CADDY_STATUS_ROUTE, HOST_CADDY_STATUS_ROUTE)
@@ -1538,6 +1541,7 @@ function createComponentHarness(t, opts) {
     clearInterval: (id) => globalThis.clearInterval(id),
     setTimeout: (...args) => globalThis.setTimeout(...args),
     clearTimeout: (id) => globalThis.clearTimeout(id),
+    open: (...args) => (typeof opts.windowOpen === 'function' ? opts.windowOpen(...args) : null),
     dispatchEvent(event) {
       return globalThis.window?.dispatchEvent?.(event) ?? true
     },
@@ -3347,6 +3351,1424 @@ test('PeerOAuthPairing auto-expands manual create form on empty network list wit
   const nameInput = h.collectNodes(forms[0], (n) => n.type === 'input' && n.props?.id === 'zr-pairing-network-name')[0]
   assert.equal(nameInput.props.value, zh['wizard.peer.pairing.defaultNetworkName'])
   assert.ok(h.textOf(forms[0]).includes(zh['wizard.peer.pairing.firstNetworkTitle']))
+})
+
+function oauthPairingHarness(t, fetchMock) {
+  return createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: fetchMock,
+    render: (mod) => mod.PeerOAuthPairing({
+      active: true,
+      selectedRole: true,
+      resumeToSelect: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+    }),
+  })
+}
+
+test('PeerOAuthPairing hydrates a persisted session even when resumeToSelect is false and never start/cancels it', async (t) => {
+  const actions = []
+  const fetchMock = async (_url, init) => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {}
+    actions.push(body.action)
+    if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'ready', expiresAt: Date.now() + 60_000 }), { status: 200 })
+    if (body.action === 'networks') return new Response(JSON.stringify({ ok: true, networks: [{ id: '0123456789abcdef', name: 'Main', admissionMode: 'both' }] }), { status: 200 })
+    if (body.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'user@example.com' }), { status: 200 })
+    if (body.action === 'relays') return new Response(JSON.stringify({ ok: true, relays: [] }), { status: 200 })
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  let lastState
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: fetchMock,
+    render: (mod) => mod.PeerOAuthPairing({
+      active: true,
+      selectedRole: true,
+      resumeToSelect: false,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+      onStateChange: (state) => { lastState = state },
+    }),
+  })
+  await h.settle()
+  assert.equal(lastState?.stage, 'select', 'persisted OAuth session lands on network selection, not the login button')
+  assert.deepEqual(actions.slice(0, 3), ['status', 'networks', 'profile'], 'hydration checks status, renews silently if needed, then loads networks/profile')
+  assert.equal(actions.includes('start'), false)
+  assert.equal(actions.includes('cancel'), false, 'hydration never revokes an existing session')
+})
+
+test('PeerOAuthPairing explicit sign out cancels the family once and is not pulled back by hydration', async (t) => {
+  let statusCalls = 0
+  let cancelCalls = 0
+  const actions = []
+  const fetchMock = async (_url, init) => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {}
+    actions.push(body.action)
+    if (body.action === 'status') {
+      statusCalls += 1
+      return new Response(JSON.stringify({ ok: true, state: 'ready', expiresAt: Date.now() + 60_000 }), { status: 200 })
+    }
+    if (body.action === 'networks') return new Response(JSON.stringify({ ok: true, networks: [{ id: '0123456789abcdef', name: 'Main', admissionMode: 'both' }] }), { status: 200 })
+    if (body.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'user@example.com' }), { status: 200 })
+    if (body.action === 'relays') return new Response(JSON.stringify({ ok: true, relays: [] }), { status: 200 })
+    if (body.action === 'cancel') {
+      cancelCalls += 1
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  let lastState
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: fetchMock,
+    render: (mod) => mod.PeerOAuthPairing({
+      active: true,
+      selectedRole: true,
+      resumeToSelect: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+      onStateChange: (state) => { lastState = state },
+    }),
+  })
+  await h.settle()
+  assert.equal(lastState?.stage, 'select')
+  const signOut = h.collectNodes(h.getTree(), (node) => node.type === 'button' && h.textOf(node) === zh['wizard.peer.pairing.signOut'])[0]
+  assert.ok(signOut, 'select stage renders the explicit sign-out button')
+  signOut.props.onClick()
+  await h.settle()
+  assert.equal(lastState?.stage, 'input')
+  assert.equal(cancelCalls, 1)
+  assert.equal(actions.includes('start'), false)
+  const statusesAtSignOut = statusCalls
+  for (let i = 0; i < 3; i += 1) await h.settle()
+  assert.equal(lastState?.stage, 'input', 'signed-out view stays put')
+  assert.equal(statusCalls, statusesAtSignOut, 'hydration does not run again after an explicit sign out')
+  const signOutAfter = h.collectNodes(h.getTree(), (node) => node.type === 'button' && h.textOf(node) === zh['wizard.peer.pairing.signOut'])
+  assert.equal(signOutAfter.length, 0)
+})
+
+test('PeerOAuthPairing shows the login button after hydration when the persisted session is no longer ready', async (t) => {
+  const actions = []
+  let lastState
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: async (_url, init) => {
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {}
+      actions.push(body.action)
+      if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'expired', expiresAt: null }), { status: 200 })
+      return new Response(JSON.stringify({ ok: false, error: { code: 'not-authorized' } }), { status: 401 })
+    },
+    render: (mod) => mod.PeerOAuthPairing({
+      active: true,
+      selectedRole: true,
+      resumeToSelect: false,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+      onStateChange: (state) => { lastState = state },
+    }),
+  })
+  await h.settle()
+  assert.equal(lastState?.stage, 'input')
+  assert.deepEqual(actions, ['status'], 'expired session does not fetch networks/profile')
+  assert.equal(actions.includes('start'), false)
+  const buttons = h.collectNodes(h.getTree(), (node) => node.type === 'button')
+  assert.ok(buttons.length >= 2, 'login card is interactive after hydration')
+})
+
+test('GatewayWizard official OAuth entry paths all keep session hydration enabled', () => {
+  const wizard = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')
+  assert.match(wizard, /setPeerResumeToSelect\(options\?\.resumePeerSelect \?\? true\)/)
+  assert.equal(wizard.includes('resumePeerSelect: false'), false, 'onboarding, migration and rejoin entries never disable hydration')
+  assert.match(wizard, /resumeToSelect=\{peerResumeToSelect\}/)
+  assert.match(wizard, /active=\{!showSelfHosted && wizardRole === 'peer'\}/)
+})
+
+test('MF-10: PeerOAuthPairing unmount cleanup uses onlyIfPending cancel for an authorize handshake', async (t) => {
+  let active = true
+  let started = false
+  let lastState
+  const bodies = []
+  const fetchMock = async (_url, init) => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {}
+    bodies.push(body)
+    if (body.action === 'status') {
+      return new Response(JSON.stringify({
+        ok: true,
+        state: started ? 'pending' : 'idle',
+        expiresAt: started ? Date.now() + 60_000 : null,
+      }), { status: 200 })
+    }
+    if (body.action === 'start') {
+      started = true
+      return new Response(JSON.stringify({
+        ok: true,
+        authorizationUrl: 'https://gateway.example.net/pairing-authorization#req',
+        expiresAt: Date.now() + 60_000,
+      }), { status: 200 })
+    }
+    if (body.action === 'cancel') return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: fetchMock,
+    windowOpen: () => ({ closed: false, close() {}, location: { replace() {} }, opener: null }),
+    render: (mod) => mod.PeerOAuthPairing({
+      active,
+      selectedRole: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+      onStateChange: (state) => { lastState = state },
+    }),
+  })
+  await h.settle()
+  const login = h.collectNodes(h.getTree(), (node) => node.type === 'button' && String(node.props?.className).includes('zr-wizard-btnPrimary'))[0]
+  assert.ok(login, 'login button is present before starting authorization')
+  login.props.onClick()
+  await h.settle()
+  assert.ok(bodies.some((body) => body.action === 'start'))
+  assert.equal(lastState?.stage, 'authorize')
+  active = false
+  await h.settle()
+  const cancels = bodies.filter((body) => body.action === 'cancel')
+  assert.equal(cancels.length, 1)
+  assert.equal(cancels[0].onlyIfPending, true, 'unmount cleanup never revokes a completed authorization')
+})
+
+test('MF-11: hydration aborted while networks is loading reloads cleanly when the card returns', async (t) => {
+  let active = true
+  let networksCalls = 0
+  let lastState
+  const actions = []
+  const fetchMock = async (_url, init) => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {}
+    actions.push(body.action)
+    if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'ready', expiresAt: Date.now() + 60_000 }), { status: 200 })
+    if (body.action === 'networks') {
+      networksCalls += 1
+      if (networksCalls === 1) {
+        return await new Promise((_resolve, reject) => {
+          const signal = init?.signal
+          const onAbort = () => reject(new Error('aborted'))
+          if (signal?.aborted) { onAbort(); return }
+          signal?.addEventListener('abort', onAbort, { once: true })
+        })
+      }
+      return new Response(JSON.stringify({ ok: true, networks: [{ id: '0123456789abcdef', name: 'Main', admissionMode: 'both' }] }), { status: 200 })
+    }
+    if (body.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'user@example.com' }), { status: 200 })
+    if (body.action === 'relays') return new Response(JSON.stringify({ ok: true, relays: [] }), { status: 200 })
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: fetchMock,
+    render: (mod) => mod.PeerOAuthPairing({
+      active,
+      selectedRole: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+      onStateChange: (state) => { lastState = state },
+    }),
+  })
+  await h.settle()
+  assert.equal(networksCalls, 1, 'first hydration reached the networks request')
+  assert.equal(lastState?.stage, 'input')
+  assert.ok(h.textOf(h.getTree()).includes(zh['wizard.peer.pairing.starting']), 'hydration shows its loading state')
+  active = false
+  await h.settle()
+  active = true
+  await h.settle()
+  assert.equal(networksCalls, 2, 'returning to the card retries hydration instead of staying stuck')
+  assert.equal(lastState?.stage, 'select')
+  assert.ok(actions.filter((action) => action === 'status').length >= 2)
+})
+
+test('MF-12: hidden official card with selectedRole=false neither hydrates nor pushes onStep', async (t) => {
+  let selectedRole = false
+  let lastState
+  const actions = []
+  const steps = []
+  const fetchMock = async (_url, init) => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {}
+    actions.push(body.action)
+    if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'ready', expiresAt: Date.now() + 60_000 }), { status: 200 })
+    if (body.action === 'networks') return new Response(JSON.stringify({ ok: true, networks: [{ id: '0123456789abcdef', name: 'Main', admissionMode: 'both' }] }), { status: 200 })
+    if (body.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'user@example.com' }), { status: 200 })
+    if (body.action === 'relays') return new Response(JSON.stringify({ ok: true, relays: [] }), { status: 200 })
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: fetchMock,
+    render: (mod) => mod.PeerOAuthPairing({
+      active: true,
+      selectedRole,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => {},
+      onStep: (step) => { steps.push(step) },
+      onDone: () => {},
+      onStateChange: (state) => { lastState = state },
+    }),
+  })
+  await h.settle()
+  assert.deepEqual(actions, [], 'hidden card must not hydrate')
+  assert.deepEqual(steps, [], 'hidden card must not take over the shared wizard step')
+  selectedRole = true
+  await h.settle()
+  assert.ok(actions.includes('status'))
+  assert.equal(lastState?.stage, 'select')
+  assert.equal(steps.at(-1), 1, 'selecting the official peer path advances the wizard to step 1')
+})
+
+test('MF-13: start() probes persisted session after prepare() and resumes select without posting start', async (t) => {
+  let prepared = false
+  let lastState
+  let browserClosed = false
+  const actions = []
+  const fetchMock = async (_url, init) => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {}
+    actions.push(body.action)
+    if (body.action === 'status') {
+      return new Response(JSON.stringify({ ok: true, state: prepared ? 'ready' : 'idle', expiresAt: prepared ? Date.now() + 60_000 : null }), { status: 200 })
+    }
+    if (body.action === 'networks') {
+      return new Response(JSON.stringify({ ok: true, networks: [{ id: '0123456789abcdef', name: 'Main', admissionMode: 'both' }] }), { status: 200 })
+    }
+    if (body.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'user@example.com' }), { status: 200 })
+    if (body.action === 'relays') return new Response(JSON.stringify({ ok: true, relays: [] }), { status: 200 })
+    if (body.action === 'start') return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: fetchMock,
+    windowOpen: () => ({ closed: false, close() { browserClosed = true }, location: { replace() {} }, opener: null }),
+    render: (mod) => mod.PeerOAuthPairing({
+      active: true,
+      selectedRole: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => { prepared = true },
+      onStep: () => {},
+      onDone: () => {},
+      onStateChange: (state) => { lastState = state },
+    }),
+  })
+  await h.settle()
+  const login = h.collectNodes(h.getTree(), (node) => node.type === 'button' && String(node.props?.className).includes('zr-wizard-btnPrimary'))[0]
+  login.props.onClick()
+  await h.settle()
+  assert.equal(prepared, true)
+  assert.equal(actions.includes('start'), false, 'a persisted ready session must not be overwritten by start()')
+  assert.equal(lastState?.stage, 'select')
+  assert.equal(browserClosed, true, 'temporary blank browser tab closes when resuming select')
+})
+
+test('MF-13: transient networks failure during start() preflight shows retry UI instead of falling into a fresh login', async (t) => {
+  let prepared = false
+  let networksFail = true
+  let lastState
+  let browserClosed = false
+  const actions = []
+  const fetchMock = async (_url, init) => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {}
+    actions.push(body.action)
+    if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: prepared ? 'ready' : 'idle', expiresAt: prepared ? Date.now() + 60_000 : null }), { status: 200 })
+    if (body.action === 'networks') {
+      if (networksFail) return new Response(JSON.stringify({ ok: false, error: { code: 'gateway-unavailable' } }), { status: 503 })
+      return new Response(JSON.stringify({ ok: true, networks: [{ id: '0123456789abcdef', name: 'Main', admissionMode: 'both' }] }), { status: 200 })
+    }
+    if (body.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'user@example.com' }), { status: 200 })
+    if (body.action === 'relays') return new Response(JSON.stringify({ ok: true, relays: [] }), { status: 200 })
+    if (body.action === 'start') return new Response(JSON.stringify({ ok: true, authorizationUrl: 'https://gateway.example.net/auth', expiresAt: Date.now() + 60_000 }), { status: 200 })
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: fetchMock,
+    windowOpen: () => ({ closed: false, close() { browserClosed = true }, location: { replace() {} }, opener: null }),
+    render: (mod) => mod.PeerOAuthPairing({
+      active: true,
+      selectedRole: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => { prepared = true },
+      onStep: () => {},
+      onDone: () => {},
+      onStateChange: (state) => { lastState = state },
+    }),
+  })
+  await h.settle()
+  const login = h.collectNodes(h.getTree(), (node) => node.type === 'button' && String(node.props?.className).includes('zr-wizard-btnPrimary'))[0]
+  login.props.onClick()
+  await h.settle()
+  assert.equal(actions.includes('start'), false, 'transient resume failure must not start a fresh handshake')
+  assert.equal(browserClosed, true)
+  const treeText = h.textOf(h.getTree())
+  assert.ok(treeText.includes(zh['wizard.peer.pairing.transient']), 'transient error copy is shown')
+  const retry = h.collectNodes(h.getTree(), (node) => node.type === 'button' && h.textOf(node) === zh['wizard.peer.pairing.retry'])[0]
+  assert.ok(retry, 'retry button is rendered')
+  assert.equal(lastState?.stage, 'input')
+  networksFail = false
+  retry.props.onClick()
+  await h.settle()
+  assert.equal(lastState?.stage, 'select')
+})
+
+test('R2-01: auto hydration against real host 404 and client 503 handlers keeps the login entry and lets prepare switch to peer', async (t) => {
+  const routes = await import(new URL('../lib/client-routes.js', import.meta.url).href)
+  const realFetch = globalThis.fetch.bind(globalThis)
+  const peerEngine = { pairingIdentity: () => ({ publicKeyHex: 'a'.repeat(64), deviceName: 'dev' }) }
+  const peerFetch = async (url) => {
+    const pathname = new URL(String(url)).pathname
+    if (pathname === '/api/v1/oauth/browser') {
+      return new Response(JSON.stringify({
+        ok: true,
+        data: { request_id: 'r'.repeat(43), authorization_uri: `/pairing-authorization#${'r'.repeat(43)}` },
+      }), { status: 200 })
+    }
+    if (pathname === '/api/v1/oauth/cancel') return new Response(JSON.stringify({ ok: true, data: null }), { status: 200 })
+    throw new Error(`unexpected gateway fetch: ${pathname}`)
+  }
+  const hostHandler = routes.createClientHandler({
+    admit: () => ({ peer: {} }),
+    getRowConfig: () => ({ role: 'host' }),
+    remoteStatusOnly: true,
+    fetchImpl: peerFetch,
+  })
+  const clientHandler = routes.createClientHandler({
+    admit: () => ({ peer: {} }),
+    getRowConfig: () => ({ role: 'client' }),
+    getPeerEngine: () => undefined,
+    fetchImpl: peerFetch,
+  })
+  const peerHandler = routes.createClientHandler({
+    admit: () => ({ peer: {} }),
+    getRowConfig: () => ({ role: 'peer' }),
+    getPeerEngine: () => peerEngine,
+    fetchImpl: peerFetch,
+  })
+  let activeHandler = hostHandler
+  const server = http.createServer((req, res) => { void activeHandler(req, res) })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = server.address().port
+  t.after(async () => {
+    server.closeAllConnections?.()
+    await new Promise((resolve) => server.close(() => resolve()))
+  })
+  for (const kind of ['host', 'client']) {
+    activeHandler = kind === 'host' ? hostHandler : clientHandler
+    let prepareCalls = 0
+    const states = []
+    const fetchMock = async (url, init) => {
+      const target = String(url).startsWith('http') ? String(url) : `http://127.0.0.1:${port}${String(url)}`
+      return realFetch(target, init)
+    }
+    const h = createComponentHarness(t, {
+      entry: './client/wizard/PeerOAuthPairing.js',
+      fetch: fetchMock,
+      windowOpen: () => ({ closed: false, close() {}, location: { replace() {} }, opener: null }),
+      render: (mod) => mod.PeerOAuthPairing({
+        active: true,
+        selectedRole: true,
+        resumeToSelect: false,
+        t: (k) => zh[k] ?? k,
+        prepare: async () => { prepareCalls += 1; activeHandler = peerHandler },
+        onStep: () => {},
+        onDone: () => {},
+        onStateChange: (state) => { states.push(state) },
+      }),
+    })
+    await h.settle()
+    await t.waitFor(() => {
+      h.renderCycle()
+      const primary = h.collectNodes(h.getTree(), (node) => node.type === 'button' && String(node.props?.className).includes('zr-wizard-btnPrimary'))
+      assert.ok(primary.length > 0, `waiting for ${kind} login entry`)
+    }, { interval: 15 })
+    assert.equal(prepareCalls, 0)
+    assert.equal(states.at(-1)?.stage, 'input')
+    const treeText = h.textOf(h.getTree())
+    assert.equal(treeText.includes(zh['wizard.peer.pairing.transient']), false, `${kind}: not a transient blocker`)
+    assert.equal(
+      h.collectNodes(h.getTree(), (node) => node.type === 'button' && h.textOf(node) === zh['wizard.peer.pairing.retry']).length,
+      0,
+      `${kind}: retry-only blocker is not shown`,
+    )
+    const login = h.collectNodes(h.getTree(), (node) => node.type === 'button' && String(node.props?.className).includes('zr-wizard-btnPrimary'))[0]
+    assert.ok(login, `${kind}: normal login entry is available; tree=${treeText}; states=${JSON.stringify(states)}`)
+    login.props.onClick()
+    await t.waitFor(() => {
+      h.renderCycle()
+      assert.equal(states.at(-1)?.stage, 'authorize')
+    }, { interval: 15 })
+    assert.equal(prepareCalls, 1)
+    assert.equal(states.at(-1)?.stage, 'authorize', `${kind}: prepare switches to peer and the handshake starts`)
+    h.dispose()
+    await new Promise((resolve) => setTimeout(resolve, 40))
+  }
+})
+
+test('R2-07: deactivating while start() is still pending cancels the handshake with onlyIfPending', async (t) => {
+  let active = true
+  let prepareCalls = 0
+  let startAborted = false
+  const bodies = []
+  const states = []
+  const fetchMock = async (_url, init) => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {}
+    bodies.push(body)
+    if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'idle', expiresAt: null }), { status: 200 })
+    if (body.action === 'start') {
+      return await new Promise((_resolve, reject) => {
+        const signal = init?.signal
+        const onAbort = () => {
+          startAborted = true
+          reject(new DOMException('Aborted', 'AbortError'))
+        }
+        if (signal?.aborted) { onAbort(); return }
+        signal?.addEventListener('abort', onAbort, { once: true })
+      })
+    }
+    if (body.action === 'cancel') return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: fetchMock,
+    windowOpen: () => ({ closed: false, close() {}, location: { replace() {} }, opener: null }),
+    render: (mod) => mod.PeerOAuthPairing({
+      active,
+      selectedRole: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => { prepareCalls += 1 },
+      onStep: () => {},
+      onDone: () => {},
+      onStateChange: (state) => { states.push(state) },
+    }),
+  })
+  await h.settle()
+  const login = h.collectNodes(h.getTree(), (node) => node.type === 'button' && String(node.props?.className).includes('zr-wizard-btnPrimary'))[0]
+  login.props.onClick()
+  for (let i = 0; i < 6; i += 1) await h.settle()
+  assert.equal(prepareCalls, 1)
+  assert.ok(bodies.some((body) => body.action === 'start'), 'start request is pending')
+  assert.equal(states.at(-1)?.stage, 'input')
+  active = false
+  await h.settle()
+  assert.equal(startAborted, true, 'pending start request is aborted')
+  const cancels = bodies.filter((body) => body.action === 'cancel')
+  assert.equal(cancels.length, 1)
+  assert.equal(cancels[0].onlyIfPending, true)
+  assert.equal(states.at(-1)?.stage, 'input')
+})
+
+test('R2-08: deactivating resets PeerOAuthPairing stage to input and notifies the parent', async (t) => {
+  let active = true
+  const states = []
+  const fetchMock = async (_url, init) => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {}
+    if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'ready', expiresAt: Date.now() + 60_000 }), { status: 200 })
+    if (body.action === 'networks') return new Response(JSON.stringify({ ok: true, networks: [{ id: '0123456789abcdef', name: 'Main', admissionMode: 'both' }] }), { status: 200 })
+    if (body.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'user@example.com' }), { status: 200 })
+    if (body.action === 'relays') return new Response(JSON.stringify({ ok: true, relays: [] }), { status: 200 })
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: fetchMock,
+    render: (mod) => mod.PeerOAuthPairing({
+      active,
+      selectedRole: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+      onStateChange: (state) => { states.push(state) },
+    }),
+  })
+  await h.settle()
+  assert.equal(states.at(-1)?.stage, 'select')
+  active = false
+  await h.settle()
+  assert.equal(states.at(-1)?.stage, 'input')
+  assert.equal(states.at(-1)?.busy, false)
+  assert.equal(states.at(-1)?.canJoin, false)
+})
+
+test('R2-08: GatewayWizard close lock is gated by official Peer card activity', async (t) => {
+  const wizard = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')
+  assert.match(wizard, /const peerCloseLocked = peerBusy[\s\S]{0,100}wizardRole === 'peer' && !showSelfHosted/)
+  // Source-level guard followed by a rendered parent/child lock check.
+  const fetchMock = async (url) => {
+    const u = String(url)
+    if (u.endsWith('/admin/status')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        gateway: { state: 'running', port: 3088, devices: [] },
+        config: { values: { role: 'peer', ingressMode: 'off' } },
+      }), { status: 200 })
+    }
+    if (u.endsWith('/client/peer/status')) {
+      return new Response(JSON.stringify({
+        configured: true,
+        nodeId: 'aa11bb22',
+        gatewayState: 'authorized',
+        networkId: '0123456789abcdef',
+        gatewayOrigin: 'https://relay.example.com',
+        joinedOfficialViaInvite: true,
+        peers: [],
+      }), { status: 200 })
+    }
+    if (u.endsWith('/admin/wizard/status')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        mode: 'off',
+        domain: '',
+        httpsPort: 443,
+        publicUrl: '',
+        cfTokenConfigured: false,
+        tunnelTokenConfigured: false,
+        caddyRunning: false,
+        cloudflaredRunning: false,
+        gatewayActualPort: 3088,
+        lastHostProbe: null,
+        lastExternalVerification: null,
+        lastForwardedSource: null,
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+  }
+  const formStub = {
+    subscribe: () => () => {},
+    getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+    savedRoleIsClient: () => false,
+    savedRoleIsPeer: () => true,
+    rowRoleKnown: () => true,
+    rowValue: (field) => (field === 'role' ? 'peer' : undefined),
+  }
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: fetchMock,
+    render: (mod) => mod.GatewayWizard({
+      t: (k, p) => {
+        let s = en[k] ?? k
+        if (p) for (const [pk, pv] of Object.entries(p)) s = s.replace(`{${pk}}`, pv)
+        return s
+      },
+      config: formStub,
+      snapshot: () => ({ status: 'ready', value: { role: 'peer' }, base: {}, user: { role: 'peer' }, revision: 1, writable: true }),
+      roleSnapshot: { role: { effective: 'peer', fromEnv: false }, host: { effective: '127.0.0.1' }, port: { effective: 3088 }, deviceToken: { configured: false } },
+      saveRowFields: async () => true,
+      reconcileClientConfig: () => {},
+    }),
+  })
+  await h.settle()
+  const migBanner = h.collectNodes(h.getTree(), (node) => node.props?.['data-zen-remote'] === 'peer-invite-migration-banner')
+  assert.equal(migBanner.length, 1)
+  h.collectNodes(migBanner[0], (node) => node.type === 'button')[0].props.onClick()
+  await h.settle()
+  const oauthNode = h.collectNodes(h.getTree(), (node) => typeof node.type === 'function' && node.props?.prepare !== undefined && node.props?.onStateChange !== undefined)[0]
+  assert.ok(oauthNode, 'PeerOAuthPairing element is mounted in the wizard modal')
+  oauthNode.props.onStateChange({ stage: 'authorize', busy: false, canJoin: false, selectedName: '' })
+  await h.settle()
+  const closeBtn = () => h.collectNodes(h.getTree(), (node) => node.type === 'button' && node.props?.className === 'zr-wizard-cardCloseIcon')[0]
+  assert.equal(closeBtn().props.disabled, true, 'official peer card locks close while authorized')
+  const lanCard = h.collectNodes(h.getTree(), (node) => node.type === 'button' && node.props?.['data-goal'] === 'lan')[0]
+  assert.ok(lanCard)
+  lanCard.props.onClick()
+  await h.settle()
+  assert.equal(closeBtn().props.disabled, false, 'switching to LAN unlocks close even if stale OAuth stage remains')
+})
+
+test('R2-09: authorize polling transient 429/TypeError stays in the retryable transient view instead of the login button', async (t) => {
+  for (const mode of ['429', 'typeerror']) {
+    let started = false
+    let networksFail = true
+    const states = []
+    const fetchMock = async (_url, init) => {
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {}
+      if (body.action === 'status') {
+        return new Response(JSON.stringify({
+          ok: true,
+          state: started ? 'ready' : 'idle',
+          expiresAt: started ? Date.now() + 60_000 : null,
+        }), { status: 200 })
+      }
+      if (body.action === 'start') {
+        started = true
+        return new Response(JSON.stringify({
+          ok: true,
+          authorizationUrl: 'https://gateway.example.net/pairing-authorization#req',
+          expiresAt: Date.now() + 60_000,
+        }), { status: 200 })
+      }
+      if (body.action === 'networks') {
+        if (networksFail) {
+          if (mode === 'typeerror') throw new TypeError('Failed to fetch')
+          return new Response(JSON.stringify({ ok: false, error: { code: 'rate_limited' } }), { status: 429 })
+        }
+        return new Response(JSON.stringify({ ok: true, networks: [{ id: '0123456789abcdef', name: 'Main', admissionMode: 'both' }] }), { status: 200 })
+      }
+      if (body.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'user@example.com' }), { status: 200 })
+      if (body.action === 'relays') return new Response(JSON.stringify({ ok: true, relays: [] }), { status: 200 })
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+    const h = createComponentHarness(t, {
+      entry: './client/wizard/PeerOAuthPairing.js',
+      fetch: fetchMock,
+      windowOpen: () => ({ closed: false, close() {}, location: { replace() {} }, opener: null }),
+      render: (mod) => mod.PeerOAuthPairing({
+        active: true,
+        selectedRole: true,
+        t: (k) => zh[k] ?? k,
+        prepare: async () => {},
+        onStep: () => {},
+        onDone: () => {},
+        onStateChange: (state) => { states.push(state) },
+      }),
+    })
+    await h.settle()
+    const login = h.collectNodes(h.getTree(), (node) => node.type === 'button' && String(node.props?.className).includes('zr-wizard-btnPrimary'))[0]
+    login.props.onClick()
+    await h.settle()
+    assert.equal(states.at(-1)?.stage, 'input', `${mode}: transient polling failure returns to transient recovery view`)
+    assert.ok(h.textOf(h.getTree()).includes(zh['wizard.peer.pairing.transient']), `${mode}: transient copy shown`)
+    const retry = h.collectNodes(h.getTree(), (node) => node.type === 'button' && h.textOf(node) === zh['wizard.peer.pairing.retry'])[0]
+    assert.ok(retry, `${mode}: retry button shown`)
+    assert.equal(
+      h.collectNodes(h.getTree(), (node) => node.type === 'button' && h.textOf(node).includes('OAuth')).length,
+      0,
+      `${mode}: login action is not shown in transient recovery view`,
+    )
+    networksFail = false
+    retry.props.onClick()
+    await h.settle()
+    assert.equal(states.at(-1)?.stage, 'select')
+    h.dispose()
+  }
+})
+
+test('R3-03: a lost start response keeps handshake cleanup armed so deactivation sends onlyIfPending cancel', async (t) => {
+  let active = true
+  let prepareCalls = 0
+  const bodies = []
+  const cancelBodies = []
+  const states = []
+  const fetchMock = async (_url, init) => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {}
+    bodies.push(body)
+    if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'idle', expiresAt: null }), { status: 200 })
+    if (body.action === 'start') throw new TypeError('Failed to fetch')
+    if (body.action === 'cancel') {
+      cancelBodies.push(body)
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: fetchMock,
+    windowOpen: () => ({ closed: false, close() {}, location: { replace() {} }, opener: null }),
+    render: (mod) => mod.PeerOAuthPairing({
+      active,
+      selectedRole: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => { prepareCalls += 1 },
+      onStep: () => {},
+      onDone: () => {},
+      onStateChange: (state) => { states.push(state) },
+    }),
+  })
+  await h.settle()
+  const login = h.collectNodes(h.getTree(), (node) => node.type === 'button' && String(node.props?.className).includes('zr-wizard-btnPrimary'))[0]
+  login.props.onClick()
+  await t.waitFor(() => {
+    h.renderCycle()
+    const retry = h.collectNodes(h.getTree(), (node) => node.type === 'button' && h.textOf(node) === zh['wizard.peer.pairing.retry'])[0]
+    assert.ok(retry, 'waiting for the lost start response transient view')
+  }, { interval: 15 })
+  assert.equal(prepareCalls, 1)
+  assert.ok(bodies.some((body) => body.action === 'start'))
+  active = false
+  await h.settle()
+  assert.equal(cancelBodies.length, 1, 'lost start response still triggers cleanup')
+  assert.equal(cancelBodies[0].onlyIfPending, true)
+  assert.equal(states.at(-1)?.stage, 'input')
+})
+
+test('R3-03: unmounting after a start response resolves but before render commit still sends onlyIfPending cancel', async (t) => {
+  let active = true
+  let resolveStart
+  const bodies = []
+  const cancelBodies = []
+  const fetchMock = async (_url, init) => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {}
+    bodies.push(body)
+    if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'idle', expiresAt: null }), { status: 200 })
+    if (body.action === 'start') {
+      return await new Promise((resolve) => {
+        resolveStart = () => resolve(new Response(JSON.stringify({
+          ok: true,
+          authorizationUrl: 'https://gateway.example.net/pairing-authorization#req',
+          expiresAt: Date.now() + 60_000,
+        }), { status: 200 }))
+      })
+    }
+    if (body.action === 'cancel') {
+      cancelBodies.push(body)
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: fetchMock,
+    windowOpen: () => ({ closed: false, close() {}, location: { replace() {} }, opener: null }),
+    render: (mod) => mod.PeerOAuthPairing({
+      active,
+      selectedRole: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+      onStateChange: () => {},
+    }),
+  })
+  await h.settle()
+  const login = h.collectNodes(h.getTree(), (node) => node.type === 'button' && String(node.props?.className).includes('zr-wizard-btnPrimary'))[0]
+  login.props.onClick()
+  for (let i = 0; i < 4; i += 1) await h.settle()
+  assert.ok(bodies.some((body) => body.action === 'start'), 'start request is in flight')
+  assert.equal(typeof resolveStart, 'function')
+  resolveStart()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(bodies.filter((body) => body.action === 'cancel').length, 0)
+  // Unmount before the next render commits stage='authorize'.
+  h.dispose()
+  assert.equal(cancelBodies.length, 1, 'unmount in the pre-commit window still cleans up the handshake')
+  assert.equal(cancelBodies[0].onlyIfPending, true)
+  active = false
+})
+
+test('R3-04: transient failure during authorize pending retries back into authorize polling and preserves URL/userCode', async (t) => {
+  for (const mode of ['429', '503', 'typeerror']) {
+    let active = true
+    let started = false
+    let postStartStatusCalls = 0
+    let resumedPollRequests = 0
+    const bodies = []
+    const cancelBodies = []
+    const states = []
+    const authUrl = 'https://gateway.example.net/pairing-authorization#device-req'
+    const userCode = 'ABCD-EFGH'
+    const fetchMock = async (_url, init) => {
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {}
+      bodies.push(body)
+      if (body.action === 'status') {
+        if (!started) return new Response(JSON.stringify({ ok: true, state: 'idle', expiresAt: null }), { status: 200 })
+        postStartStatusCalls += 1
+        if (postStartStatusCalls === 1) {
+          if (mode === 'typeerror') throw new TypeError('Failed to fetch')
+          if (mode === '429') return new Response(JSON.stringify({ ok: false, error: { code: 'rate_limited' } }), { status: 429 })
+          return new Response(JSON.stringify({ ok: false, error: { code: 'gateway-unavailable' } }), { status: 503 })
+        }
+        if (postStartStatusCalls === 2) {
+          return new Response(JSON.stringify({ ok: true, state: 'pending', expiresAt: Date.now() + 600_000 }), { status: 200 })
+        }
+        resumedPollRequests += 1
+        return await new Promise((_resolve, reject) => {
+          const signal = init?.signal
+          const onAbort = () => reject(new DOMException('Aborted', 'AbortError'))
+          if (signal?.aborted) onAbort()
+          else signal?.addEventListener('abort', onAbort, { once: true })
+        })
+      }
+      if (body.action === 'start') {
+        started = true
+        return new Response(JSON.stringify({
+          ok: true,
+          authorizationUrl: authUrl,
+          userCode,
+          expiresAt: Date.now() + 600_000,
+        }), { status: 200 })
+      }
+      if (body.action === 'cancel') {
+        cancelBodies.push(body)
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+    const h = createComponentHarness(t, {
+      entry: './client/wizard/PeerOAuthPairing.js',
+      fetch: fetchMock,
+      windowOpen: () => ({ closed: false, close() {}, location: { replace() {} }, opener: null }),
+      render: (mod) => mod.PeerOAuthPairing({
+        active,
+        selectedRole: true,
+        t: (k) => zh[k] ?? k,
+        prepare: async () => {},
+        onStep: () => {},
+        onDone: () => {},
+        onStateChange: (state) => { states.push(state) },
+      }),
+    })
+    await h.settle()
+    const deviceBtn = h.collectNodes(h.getTree(), (node) => node.type === 'button' && h.textOf(node) === zh['wizard.peer.pairing.device'])[0]
+    assert.ok(deviceBtn, `${mode}: device login entry present`)
+    deviceBtn.props.onClick()
+    await t.waitFor(() => {
+      h.renderCycle()
+      const retry = h.collectNodes(h.getTree(), (node) => node.type === 'button' && h.textOf(node) === zh['wizard.peer.pairing.retry'])[0]
+      assert.ok(retry, `${mode}: transient retry view during pending authorize`)
+    }, { interval: 15 })
+    const retry = h.collectNodes(h.getTree(), (node) => node.type === 'button' && h.textOf(node) === zh['wizard.peer.pairing.retry'])[0]
+    retry.props.onClick()
+    await t.waitFor(() => {
+      h.renderCycle()
+      assert.equal(states.at(-1)?.stage, 'authorize', `${mode}: retry returns to authorize`)
+      const tree = h.getTree()
+      const link = h.collectNodes(tree, (node) => node.type === 'a' && node.props?.href === authUrl)[0]
+      assert.ok(link, `${mode}: original authorization URL is still shown`)
+      assert.ok(h.textOf(tree).includes(userCode), `${mode}: original device code is still shown`)
+      assert.ok(resumedPollRequests >= 1, `${mode}: authorize polling restarted`)
+    }, { interval: 15 })
+    assert.ok(bodies.some((body) => body.action === 'start' && body.mode === 'device'), `${mode}: device handshake was started`)
+    active = false
+    await h.settle()
+    assert.equal(cancelBodies.length, 1, `${mode}: deactivation from restored authorize cancels pending handshake`)
+    assert.equal(cancelBodies[0].onlyIfPending, true)
+    assert.equal(states.at(-1)?.stage, 'input')
+    h.dispose()
+  }
+})
+
+test('R4-02: cancel clears stale URL and device code so a lost start retry never restores the old code', async (t) => {
+  let active = true
+  let phase = 'idle'
+  let startCalls = 0
+  const bodies = []
+  const cancelBodies = []
+  const states = []
+  const oldUrl = 'https://gateway.example.net/pairing-authorization#old-device'
+  const oldCode = 'OLD1-CODE'
+  const fetchMock = async (_url, init) => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {}
+    bodies.push(body)
+    if (body.action === 'status') {
+      const state = phase === 'a' || phase === 'b-pending' ? 'pending' : 'idle'
+      return new Response(JSON.stringify({
+        ok: true,
+        state,
+        expiresAt: state === 'pending' ? Date.now() + 600_000 : null,
+      }), { status: 200 })
+    }
+    if (body.action === 'start') {
+      startCalls += 1
+      if (startCalls === 1) {
+        phase = 'a'
+        return new Response(JSON.stringify({
+          ok: true,
+          authorizationUrl: oldUrl,
+          userCode: oldCode,
+          expiresAt: Date.now() + 600_000,
+        }), { status: 200 })
+      }
+      phase = 'b-pending'
+      throw new TypeError('Failed to fetch')
+    }
+    if (body.action === 'cancel') {
+      cancelBodies.push(body)
+      phase = 'canceled'
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: fetchMock,
+    windowOpen: () => ({ closed: false, close() {}, location: { replace() {} }, opener: null }),
+    render: (mod) => mod.PeerOAuthPairing({
+      active,
+      selectedRole: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+      onStateChange: (state) => { states.push(state) },
+    }),
+  })
+  await h.settle()
+  const buttonByText = (text) => h.collectNodes(h.getTree(), (node) => node.type === 'button' && h.textOf(node) === text)[0]
+  const deviceA = buttonByText(zh['wizard.peer.pairing.device'])
+  assert.ok(deviceA, 'device login entry present')
+  deviceA.props.onClick()
+  await t.waitFor(() => {
+    h.renderCycle()
+    assert.ok(h.textOf(h.getTree()).includes(oldCode), 'device code A rendered')
+  }, { interval: 15 })
+  const cancelA = buttonByText(zh['wizard.peer.pairing.cancel'])
+  assert.ok(cancelA, 'cancel action present in authorize stage')
+  cancelA.props.onClick()
+  await t.waitFor(() => {
+    h.renderCycle()
+    assert.equal(states.at(-1)?.stage, 'input', 'cancel returns to input')
+  }, { interval: 15 })
+  assert.equal(cancelBodies.length, 1)
+  const deviceB = buttonByText(zh['wizard.peer.pairing.device'])
+  assert.ok(deviceB, 'device login entry present again')
+  deviceB.props.onClick()
+  await t.waitFor(() => {
+    h.renderCycle()
+    assert.ok(buttonByText(zh['wizard.peer.pairing.retry']), 'lost start response enters transient retry')
+  }, { interval: 15 })
+  assert.equal(bodies.filter((body) => body.action === 'start').length, 2)
+  const retry = buttonByText(zh['wizard.peer.pairing.retry'])
+  retry.props.onClick()
+  await h.settle()
+  h.renderCycle()
+  assert.equal(states.at(-1)?.stage, 'input', 'pending state without the current handshake URL never restores authorize')
+  const text = h.textOf(h.getTree())
+  assert.equal(text.includes(oldCode), false, 'old device code A is not shown')
+  assert.equal(
+    h.collectNodes(h.getTree(), (node) => node.type === 'a' && node.props?.href === oldUrl).length,
+    0,
+    'old authorization URL A is not shown',
+  )
+  assert.ok(text.includes(zh['wizard.peer.pairing.intro']), 'login entry remains available')
+  active = false
+  await h.settle()
+  h.dispose()
+})
+
+test('R5-02: failed cancel keeps the current authorize URL and device code visible', async (t) => {
+  let active = true
+  let started = false
+  const cancelBodies = []
+  const states = []
+  const authUrl = 'https://gateway.example.net/pairing-authorization#keep-device'
+  const userCode = 'KEEP-1234'
+  const fetchMock = async (_url, init) => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {}
+    if (body.action === 'status') {
+      return new Response(JSON.stringify({
+        ok: true,
+        state: started ? 'pending' : 'idle',
+        expiresAt: started ? Date.now() + 600_000 : null,
+      }), { status: 200 })
+    }
+    if (body.action === 'start') {
+      started = true
+      return new Response(JSON.stringify({
+        ok: true,
+        authorizationUrl: authUrl,
+        userCode,
+        expiresAt: Date.now() + 600_000,
+      }), { status: 200 })
+    }
+    if (body.action === 'cancel') {
+      cancelBodies.push(body)
+      return new Response(JSON.stringify({ ok: false, error: { code: 'storage-clear-failed' } }), { status: 500 })
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: fetchMock,
+    windowOpen: () => ({ closed: false, close() {}, location: { replace() {} }, opener: null }),
+    render: (mod) => mod.PeerOAuthPairing({
+      active,
+      selectedRole: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+      onStateChange: (state) => { states.push(state) },
+    }),
+  })
+  await h.settle()
+  const buttonByText = (text) => h.collectNodes(h.getTree(), (node) => node.type === 'button' && h.textOf(node) === text)[0]
+  const device = buttonByText(zh['wizard.peer.pairing.device'])
+  assert.ok(device, 'device login entry present')
+  device.props.onClick()
+  await t.waitFor(() => {
+    h.renderCycle()
+    assert.ok(h.textOf(h.getTree()).includes(userCode), 'device code rendered in authorize stage')
+  }, { interval: 15 })
+  const cancel = buttonByText(zh['wizard.peer.pairing.cancel'])
+  assert.ok(cancel, 'cancel action present in authorize stage')
+  cancel.props.onClick()
+  await t.waitFor(() => {
+    h.renderCycle()
+    assert.equal(cancelBodies.length, 1, 'cancel request was sent')
+    const tree = h.getTree()
+    assert.ok(h.collectNodes(tree, (node) => node.props?.role === 'alert').length > 0, 'cancel failure is shown')
+    assert.equal(states.at(-1)?.stage, 'authorize', 'failed cancel stays in authorize')
+    assert.ok(h.textOf(tree).includes(userCode), 'device code is retained after failed cancel')
+    assert.ok(
+      h.collectNodes(tree, (node) => node.type === 'a' && node.props?.href === authUrl).length > 0,
+      'authorization URL is retained after failed cancel',
+    )
+  }, { interval: 15 })
+  active = false
+  await h.settle()
+  h.dispose()
+})
+
+function oauthPairingFetchMock({
+  hostProbe,
+  networks = [{ id: '0123456789abcdef', name: 'Main', admissionMode: 'both' }],
+  relaysForNetwork = [
+    { relayId: 'hk-1', origin: 'https://hk.example.com', name: 'Hong Kong' },
+    { relayId: 'sg-1', origin: 'https://sg.example.com', name: 'Singapore' },
+  ],
+}) {
+  const calls = { hostProbe: [], ping: [] }
+  const fetchMock = async (url, init) => {
+    const target = String(url)
+    if (target.endsWith(WIZARD_RELAY_PROBE_ROUTE)) {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      const entry = { init, body }
+      calls.hostProbe.push(entry)
+      return await hostProbe(init, body)
+    }
+    if (target.endsWith('/edge/v1/ping')) {
+      calls.ping.push({ target, init })
+      return new Response(null, { status: 204 })
+    }
+    if (target.endsWith('/pairing')) {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'ready', expiresAt: Date.now() + 60_000 }), { status: 200 })
+      if (body.action === 'networks') return new Response(JSON.stringify({ ok: true, networks }), { status: 200 })
+      if (body.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'user@example.com' }), { status: 200 })
+      if (body.action === 'relays') {
+        const relays = typeof relaysForNetwork === 'function' ? relaysForNetwork(body.networkId) : relaysForNetwork
+        return new Response(JSON.stringify({ ok: true, relays }), { status: 200 })
+      }
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+  return { fetchMock, calls }
+}
+
+function relayProbeChips(h) {
+  return h.collectNodes(h.getTree(), (node) => Array.isArray(node.props?.values) && 'recommended' in node.props && 'onSelect' in node.props)[0]
+}
+
+test('PeerOAuthPairing probes edges through the host Node route and shows measuring then recommended results', async (t) => {
+  const hostProbeBodies = []
+  const edgePingCalls = []
+  let releaseHostProbe
+  const hostProbeGate = new Promise((resolve) => { releaseHostProbe = resolve })
+  const fetchMock = async (url, init) => {
+    const target = String(url)
+    if (target.endsWith(WIZARD_RELAY_PROBE_ROUTE)) {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      hostProbeBodies.push({ body, init })
+      await hostProbeGate
+      return new Response(JSON.stringify({
+        ok: true,
+        probes: [
+          { relayId: 'hk-1', name: 'Hong Kong', rttMs: 45, p50Ms: 45, rttvarMs: 1, lossRate: 0, scoreMs: 47, egressTag: '0123456789ab', identityVerified: true },
+          { relayId: 'sg-1', name: 'Singapore', rttMs: 12, p50Ms: 12, rttvarMs: 0, lossRate: 0, scoreMs: 12, egressTag: '0123456789ab', identityVerified: true },
+        ],
+      }), { status: 200 })
+    }
+    if (target.endsWith('/edge/v1/ping')) {
+      edgePingCalls.push({ target, init })
+      return new Response(null, { status: 204 })
+    }
+    if (target.endsWith('/pairing')) {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'ready', expiresAt: Date.now() + 60_000 }), { status: 200 })
+      if (body.action === 'networks') {
+        return new Response(JSON.stringify({ ok: true, networks: [{ id: '0123456789abcdef', name: 'Main', admissionMode: 'both' }] }), { status: 200 })
+      }
+      if (body.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'user@example.com' }), { status: 200 })
+      if (body.action === 'relays') {
+        return new Response(JSON.stringify({
+          ok: true,
+          relays: [
+            { relayId: 'hk-1', origin: 'https://hk.example.com', name: 'Hong Kong' },
+            { relayId: 'sg-1', origin: 'https://sg.example.com', name: 'Singapore' },
+          ],
+        }), { status: 200 })
+      }
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: fetchMock,
+    render: (mod) => mod.PeerOAuthPairing({
+      active: true,
+      selectedRole: true,
+      resumeToSelect: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+    }),
+  })
+  await h.settle()
+  assert.equal(hostProbeBodies.length, 1, 'host probe route is called once')
+  assert.equal(hostProbeBodies[0].init.method, 'POST')
+  assert.equal(hostProbeBodies[0].init.credentials, 'same-origin')
+  assert.equal(hostProbeBodies[0].init.cache, 'no-store')
+  assert.equal(hostProbeBodies[0].init.redirect, 'error')
+  assert.deepEqual(hostProbeBodies[0].body, {
+    relays: [
+      { relayId: 'hk-1', origin: 'https://hk.example.com', name: 'Hong Kong' },
+      { relayId: 'sg-1', origin: 'https://sg.example.com', name: 'Singapore' },
+    ],
+  })
+  assert.equal(edgePingCalls.length, 0, 'renderer must not probe /edge/v1/ping when the host route answers')
+  assert.ok(h.textOf(h.getTree()).includes(zh['wizard.peer.pairing.measuring']), 'measuring status is visible while the host probe is pending')
+
+  releaseHostProbe()
+  await h.settle()
+  const text = h.textOf(h.getTree())
+  assert.ok(text.includes(`${zh['wizard.peer.pairing.recommended']}: Singapore · 12 ms`), text)
+  assert.ok(text.includes(zh['wizard.peer.pairing.latencyNote']))
+  const chips = h.collectNodes(h.getTree(), (node) => Array.isArray(node.props?.values) && 'recommended' in node.props && 'onSelect' in node.props)[0]
+  assert.ok(chips, 'relay probe chips receive the host probe results')
+  assert.deepEqual(chips.props.values, [
+    { relayId: 'hk-1', name: 'Hong Kong', rttMs: 45 },
+    { relayId: 'sg-1', name: 'Singapore', rttMs: 12 },
+  ])
+  assert.equal(chips.props.recommended, 'sg-1')
+})
+
+test('PeerOAuthPairing falls back to guarded browser /edge/v1/ping probes only when the host route is unavailable', async (t) => {
+  const hostProbeCalls = []
+  const pingCalls = []
+  const fetchMock = async (url, init) => {
+    const target = String(url)
+    if (target.endsWith(WIZARD_RELAY_PROBE_ROUTE)) {
+      hostProbeCalls.push(init)
+      return new Response(JSON.stringify({ ok: false, error: { code: 'not-implemented' } }), { status: 501 })
+    }
+    if (target.endsWith('/edge/v1/ping')) {
+      pingCalls.push({ target, init })
+      return new Response(null, { status: 204 })
+    }
+    if (target.endsWith('/pairing')) {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'ready', expiresAt: Date.now() + 60_000 }), { status: 200 })
+      if (body.action === 'networks') {
+        return new Response(JSON.stringify({ ok: true, networks: [{ id: '0123456789abcdef', name: 'Main', admissionMode: 'both' }] }), { status: 200 })
+      }
+      if (body.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'user@example.com' }), { status: 200 })
+      if (body.action === 'relays') {
+        return new Response(JSON.stringify({
+          ok: true,
+          relays: [
+            { relayId: 'hk-1', origin: 'https://hk.example.com', name: 'Hong Kong' },
+            { relayId: 'sg-1', origin: 'https://sg.example.com', name: 'Singapore' },
+          ],
+        }), { status: 200 })
+      }
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }
+
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/PeerOAuthPairing.js',
+    fetch: fetchMock,
+    render: (mod) => mod.PeerOAuthPairing({
+      active: true,
+      selectedRole: true,
+      resumeToSelect: true,
+      t: (k) => zh[k] ?? k,
+      prepare: async () => {},
+      onStep: () => {},
+      onDone: () => {},
+    }),
+  })
+  await h.settle()
+  assert.equal(hostProbeCalls.length, 1)
+  assert.equal(pingCalls.length, 4, 'warm-up + steady sample for each relay via the browser fallback')
+  for (const call of pingCalls) {
+    assert.match(call.target, /\/edge\/v1\/ping$/)
+    assert.equal(call.init.credentials, 'omit')
+    assert.equal(call.init.redirect, 'error')
+    assert.equal(call.init.referrerPolicy, 'no-referrer')
+    assert.equal(call.init.cache, 'no-store')
+  }
+  const text = h.textOf(h.getTree())
+  assert.ok(text.includes(zh['wizard.peer.pairing.recommended']), text)
+  assert.match(text, /\d+ ms/)
+  const chips = h.collectNodes(h.getTree(), (node) => Array.isArray(node.props?.values) && 'recommended' in node.props && 'onSelect' in node.props)[0]
+  assert.ok(chips, 'relay probe chips receive the browser fallback results')
+  assert.equal(chips.props.values.length, 2)
+  assert.deepEqual(chips.props.values.map((row) => row.name), ['Hong Kong', 'Singapore'])
+  assert.ok(chips.props.values.every((row) => typeof row.rttMs === 'number' && row.rttMs >= 0))
+})
+
+test('MF-09: legacy 404 host route also falls back to guarded browser probes', async (t) => {
+  const { fetchMock, calls } = oauthPairingFetchMock({
+    hostProbe: async () => new Response(JSON.stringify({ ok: false, error: { code: 'not-found' } }), { status: 404 }),
+  })
+  const h = oauthPairingHarness(t, fetchMock)
+  await h.settle()
+  assert.equal(calls.hostProbe.length, 1)
+  assert.equal(calls.hostProbe[0].init.redirect, 'error')
+  assert.equal(calls.ping.length, 4, 'warm-up + steady sample for each relay via browser fallback')
+  for (const call of calls.ping) {
+    assert.match(call.target, /\/edge\/v1\/ping$/)
+    assert.equal(call.init.credentials, 'omit')
+    assert.equal(call.init.redirect, 'error')
+    assert.equal(call.init.referrerPolicy, 'no-referrer')
+    assert.equal(call.init.cache, 'no-store')
+  }
+  const chips = relayProbeChips(h)
+  assert.ok(chips)
+  assert.ok(chips.props.values.every((row) => typeof row.rttMs === 'number' && row.rttMs >= 0))
+})
+
+test('MF-09: host probe 400/403/500/invalid-body/network failures render unreachable without browser fallback', async (t) => {
+  const cases = [
+    ['400', async () => new Response(JSON.stringify({ ok: false, error: { code: 'bad-relays' } }), { status: 400 })],
+    ['403', async () => new Response(JSON.stringify({ ok: false, error: { code: 'origin-rejected' } }), { status: 403 })],
+    ['500', async () => new Response(JSON.stringify({ ok: false, error: { code: 'internal' } }), { status: 500 })],
+    ['invalid-ok-false', async () => new Response(JSON.stringify({ ok: false }), { status: 200 })],
+    ['invalid-probes-shape', async () => new Response(JSON.stringify({ ok: true, probes: 'nope' }), { status: 200 })],
+    ['invalid-json', async () => new Response('not-json', { status: 200 })],
+    ['empty-probes', async () => new Response(JSON.stringify({ ok: true, probes: [] }), { status: 200 })],
+    ['unknown-relay-probes', async () => new Response(JSON.stringify({ ok: true, probes: [{ relayId: 'other', rttMs: 5 }] }), { status: 200 })],
+    ['network-error', async () => { throw new TypeError('network down') }],
+  ]
+  for (const [label, hostProbe] of cases) {
+    const { fetchMock, calls } = oauthPairingFetchMock({ hostProbe })
+    const h = oauthPairingHarness(t, fetchMock)
+    await h.settle()
+    assert.equal(calls.hostProbe.length, 1, `${label}: host route attempted once`)
+    assert.equal(calls.hostProbe[0].init.redirect, 'error', `${label}: host POST refuses redirects`)
+    assert.equal(calls.ping.length, 0, `${label}: must not silently fall back to browser probing`)
+    const text = h.textOf(h.getTree())
+    assert.equal(text.includes(zh['wizard.peer.pairing.recommended']), false, `${label}: no recommendation on failure`)
+    assert.equal(text.includes(zh['wizard.peer.pairing.measuring']), false, `${label}: leaves the measuring state`)
+    const chips = relayProbeChips(h)
+    assert.ok(chips, `${label}: chips render the explicit unreachable state`)
+    assert.deepEqual(chips.props.values.map((row) => row.rttMs), [null, null], `${label}: every edge is unreachable`)
+    assert.equal(chips.props.recommended, undefined, `${label}: no recommended edge`)
+    h.dispose()
+  }
+})
+
+test('MF-09: host probe timeout renders unreachable with no browser fallback', async (t) => {
+  const savedSetTimeout = globalThis.setTimeout
+  let timeoutFn = null
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms === 15_000) {
+      timeoutFn = fn
+      return 1
+    }
+    return savedSetTimeout(fn, ms, ...args)
+  }
+  t.after(() => { globalThis.setTimeout = savedSetTimeout })
+  let hostAborted = false
+  const { fetchMock, calls } = oauthPairingFetchMock({
+    hostProbe: async (init) => await new Promise((_resolve, reject) => {
+      const signal = init?.signal
+      const fail = () => { hostAborted = true; reject(new Error('aborted')) }
+      if (signal?.aborted) { fail(); return }
+      signal?.addEventListener('abort', fail, { once: true })
+    }),
+  })
+  const h = oauthPairingHarness(t, fetchMock)
+  await h.settle()
+  assert.equal(calls.hostProbe.length, 1)
+  assert.equal(calls.hostProbe[0].init.redirect, 'error')
+  assert.ok(timeoutFn, 'host probe arms its independent ~15s timeout')
+  assert.ok(h.textOf(h.getTree()).includes(zh['wizard.peer.pairing.measuring']))
+  timeoutFn()
+  await h.settle()
+  assert.equal(hostAborted, true)
+  assert.equal(calls.ping.length, 0)
+  const text = h.textOf(h.getTree())
+  assert.equal(text.includes(zh['wizard.peer.pairing.measuring']), false)
+  assert.equal(text.includes(zh['wizard.peer.pairing.recommended']), false)
+  const chips = relayProbeChips(h)
+  assert.deepEqual(chips.props.values.map((row) => row.rttMs), [null, null])
+  h.dispose()
+})
+
+test('MF-09: unmounting the pairing view cancels the in-flight host probe without failure UI', async (t) => {
+  let hostSignal = null
+  const { fetchMock, calls } = oauthPairingFetchMock({
+    hostProbe: async (init) => await new Promise((_resolve, reject) => {
+      hostSignal = init?.signal
+      init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+    }),
+  })
+  const h = oauthPairingHarness(t, fetchMock)
+  await h.settle()
+  assert.equal(calls.hostProbe.length, 1)
+  assert.ok(hostSignal)
+  assert.equal(hostSignal.aborted, false)
+  h.dispose()
+  assert.equal(hostSignal.aborted, true, 'disposing the view aborts the in-flight host probe')
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  assert.equal(calls.ping.length, 0, 'unmount cancellation must not fall back to browser probes')
+  assert.equal(h.textOf(h.getTree()).includes(zh['wizard.peer.pairing.recommended']), false)
+})
+
+test('MF-09: switching networks aborts the previous host probe and renders only the new network result', async (t) => {
+  const networks = [
+    { id: '0123456789abcdef', name: 'Main A', admissionMode: 'both' },
+    { id: 'fedcba9876543210', name: 'Main B', admissionMode: 'both' },
+  ]
+  const relaysByNetwork = {
+    '0123456789abcdef': [{ relayId: 'hk-1', origin: 'https://hk.example.com', name: 'Hong Kong' }],
+    'fedcba9876543210': [{ relayId: 'sg-1', origin: 'https://sg.example.com', name: 'Singapore' }],
+  }
+  const hostSignals = []
+  const { fetchMock, calls } = oauthPairingFetchMock({
+    networks,
+    relaysForNetwork: (id) => relaysByNetwork[id] ?? [],
+    hostProbe: async (init, body) => {
+      hostSignals.push(init?.signal)
+      if (body.relays.some((row) => row.relayId === 'hk-1')) {
+        return await new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+        })
+      }
+      return new Response(JSON.stringify({
+        ok: true,
+        probes: [{ relayId: 'sg-1', name: 'Singapore', rttMs: 33 }],
+      }), { status: 200 })
+    },
+  })
+  const h = oauthPairingHarness(t, fetchMock)
+  await h.settle()
+  assert.equal(calls.hostProbe.length, 1)
+  assert.equal(hostSignals[0].aborted, false)
+  const cards = h.collectNodes(h.getTree(), (node) => node.props?.className === 'zr-wizard-networkCard')
+  assert.equal(cards.length, 2)
+  cards[1].props.onClick()
+  await h.settle()
+  assert.equal(hostSignals[0].aborted, true, 'switching network aborts the previous host probe')
+  assert.equal(calls.hostProbe.length, 2)
+  assert.deepEqual(calls.hostProbe[1].body, {
+    relays: [{ relayId: 'sg-1', origin: 'https://sg.example.com', name: 'Singapore' }],
+  })
+  const chips = relayProbeChips(h)
+  assert.deepEqual(chips.props.values, [{ relayId: 'sg-1', name: 'Singapore', rttMs: 33 }])
+  assert.equal(chips.props.recommended, 'sg-1')
+  assert.equal(calls.ping.length, 0)
 })
 
 test('PeerSuccess collapses diagnostics inside details, renders issuing progress, and auto-mints QR once when ready', async (t) => {

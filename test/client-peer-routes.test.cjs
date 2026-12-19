@@ -1415,6 +1415,128 @@ test('PairingOAuthClient persists long-lived tokens across restarts, survives >2
   assert.strictEqual(clientB.status().state, 'failed')
 })
 
+test('MF-08: PairingOAuthClient cancel({onlyIfPending:true}) is atomic across a pending to ready race', async (t) => {
+  const { PairingOAuthClient } = require('../lib/peer/pairing-oauth.js')
+  const revoked = []
+  const gatewayCancels = []
+  let tokenMode = 'ready'
+  const mockFetch = async (url, init = {}) => {
+    const pathname = new URL(String(url)).pathname
+    if (pathname === '/api/v1/oauth/device') {
+      return Response.json({
+        ok: true,
+        data: {
+          device_code: 'd'.repeat(43),
+          user_code: 'ABCD-EFGH',
+          verification_uri: '/pairing-authorization',
+          interval: 5,
+        },
+      })
+    }
+    if (pathname === '/api/v1/oauth/token') {
+      if (tokenMode === 'pending') {
+        return Response.json({ ok: false, error: { code: 'authorization_pending' } }, { status: 400 })
+      }
+      return Response.json({ ok: true, data: { access_token: 'a'.repeat(43), expires_in: 3600 } })
+    }
+    if (pathname === '/api/v1/oauth/cancel') {
+      gatewayCancels.push(String(init.body ?? ''))
+      return Response.json({ ok: true, data: null })
+    }
+    if (pathname === '/api/v1/oauth/revoke') {
+      revoked.push(init.headers?.authorization ?? '')
+      return Response.json({ ok: true, data: null })
+    }
+    throw new Error(`unexpected fetch: ${pathname}`)
+  }
+  let saved
+  const storage = {
+    load: () => saved,
+    save: (record) => { saved = record },
+    clear: () => { saved = undefined },
+  }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const client = new PairingOAuthClient(mockFetch, storage)
+  await client.start({ gateway: 'https://gateway.example.net', deviceName: 'test-device', mode: 'device' })
+  assert.equal(client.status().state, 'pending')
+  assert.equal(saved, undefined)
+  t.mock.timers.tick(5000)
+  for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(client.status().state, 'ready')
+  assert.equal(saved?.token, 'a'.repeat(43))
+
+  await client.cancel({ onlyIfPending: true })
+  assert.equal(client.status().state, 'ready', 'atomic pending cancel must ignore a ready flow')
+  assert.equal(saved?.token, 'a'.repeat(43), 'ready token stays persisted')
+  assert.equal(revoked.length, 0, 'atomic pending cancel must never revoke completed authorization')
+
+  await client.cancel()
+  assert.equal(client.status().state, 'canceled')
+  assert.equal(saved, undefined)
+  assert.deepEqual(revoked, [`Bearer ${'a'.repeat(43)}`])
+
+  tokenMode = 'pending'
+  const pendingClient = new PairingOAuthClient(mockFetch)
+  await pendingClient.start({ gateway: 'https://gateway.example.net', deviceName: 'test-device', mode: 'device' })
+  assert.equal(pendingClient.status().state, 'pending')
+  await pendingClient.cancel({ onlyIfPending: true })
+  assert.equal(pendingClient.status().state, 'canceled')
+  assert.equal(gatewayCancels.length, 1)
+  assert.ok(gatewayCancels[0].includes('d'.repeat(43)), 'pending cancel forwards the device_code')
+  assert.equal(revoked.length, 1, 'pending cancel does not hit /revoke')
+})
+
+test('MF-08: pairing cancel route forwards onlyIfPending and keeps explicit revoke unchanged', async (t) => {
+  const { writePairingOAuth, readPairingOAuth } = require('../lib/state-store.js')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-oauth-route-atomic-'))
+  const file = path.join(dir, 'zen-remote-state.json')
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const token = 'c'.repeat(43)
+  writePairingOAuth(file, { gateway: 'https://gateway.example.net', token, expiresAt: Date.now() + 3_600_000 })
+  const revoked = []
+  const fetchImpl = async (url, init = {}) => {
+    const pathname = new URL(String(url)).pathname
+    if (pathname === '/api/v1/oauth/revoke') {
+      revoked.push(init.headers?.authorization ?? '')
+      return Response.json({ ok: true, data: null })
+    }
+    throw new Error(`unexpected fetch: ${pathname}`)
+  }
+  const handler = routes.createClientHandler({
+    admit: () => ({ peer: {} }),
+    getRowConfig: () => makeRow(),
+    getPeerEngine: () => makePeerEngine().engine,
+    pairingStateFile: file,
+    fetchImpl,
+  })
+  const server = http.createServer((req, res) => { void handler(req, res) })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const port = server.address().port
+    const atomic = await request(port, {
+      method: 'POST',
+      path: routes.CLIENT_PEER_PAIRING_ROUTE,
+      headers: sameOrigin(port),
+      body: { action: 'cancel', onlyIfPending: true },
+    })
+    assert.equal(atomic.status, 200)
+    assert.equal(revoked.length, 0, 'onlyIfPending cancel leaves a ready session untouched')
+    assert.equal(readPairingOAuth(file)?.token, token)
+
+    const explicit = await request(port, {
+      method: 'POST',
+      path: routes.CLIENT_PEER_PAIRING_ROUTE,
+      headers: sameOrigin(port),
+      body: { action: 'cancel' },
+    })
+    assert.equal(explicit.status, 200)
+    assert.deepEqual(revoked, [`Bearer ${token}`])
+    assert.equal(readPairingOAuth(file), undefined)
+  } finally {
+    await closeServer(server)
+  }
+})
+
 test('CLIENT_PEER_STATUS_ROUTE forwards pauseReason and relayQuotaExhausted when present', async () => {
   const { engine } = makePeerEngine({
     status: {

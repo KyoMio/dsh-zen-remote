@@ -216,6 +216,19 @@ test('filterWorkspaceFrame: malformed id lists filter to empty (T22b-fix)', () =
     type: 'baseline',
     value: { items: [WORKSPACE('w1', ['S-a'])], archivedSessionIds: [], pinnedSessionIds: [] },
   })
+  assert.equal(filterWorkspaceFrame({ type: 'baseline', value: { items: null, archivedSessionIds: [], pinnedSessionIds: [] } }, yes), null)
+  assert.equal(filterWorkspaceFrame({ type: 'baseline', value: { items: 'bad', archivedSessionIds: [], pinnedSessionIds: [] } }, yes), null)
+  assert.deepEqual(
+    filterWorkspaceFrame(
+      { type: 'replace', value: { items: [WORKSPACE('w1', ['S-shared', 'S-secret'])], archivedSessionIds: ['S-secret'], pinnedSessionIds: ['S-shared'] } },
+      only(['S-shared']),
+    ),
+    {
+      type: 'replace',
+      value: { items: [WORKSPACE('w1', ['S-shared'])], archivedSessionIds: [], pinnedSessionIds: ['S-shared'] },
+    },
+  )
+  assert.equal(filterWorkspaceFrame({ type: 'replace', value: { items: null, archivedSessionIds: [], pinnedSessionIds: [] } }, yes), null)
 })
 
 test('filterJobListFrame: unknown frames are dropped, malformed jobs filter to empty (T22b-fix)', () => {

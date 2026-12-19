@@ -30,6 +30,9 @@
 import z from '@deepseek-ai/schemastery';
 /** Where a resolved field value came from, in resolution order. */
 export type ConfigSource = 'env' | 'row' | 'file' | 'default';
+/** Built-in VAPID contact used when the user configures none. A routable
+ * address so iOS remote push works out of the box (KMN-39). */
+export declare const DEFAULT_VAPID_SUBJECT = "mailto:support@zen-remote.com";
 /** The effective configuration one resolved value set, defaults included. */
 export interface ZenRemoteConfig {
     /** Which half of the plugin runs in this DSH process. `'host'` serves the
@@ -130,6 +133,36 @@ export interface ZenRemoteConfig {
 }
 /** Defaults, one per field — exactly what layer 4 hands back. */
 export declare const DEFAULTS: ZenRemoteConfig;
+/** Where the effective VAPID subject comes from, in precedence order. */
+export type VapidSubjectStatus = 'configured' | 'oauth-auto' | 'hosted-fallback' | 'missing';
+/**
+ * RFC 8292 contact check shared with the gateway child
+ * (`lib/lan-gate-server.cjs`): a `mailto:` local@host address or an `https:`
+ * URL whose host is a routable multi-label public domain. Rejects empty or
+ * whitespace/control values, single-label hosts, `localhost` / `*.localhost`,
+ * `*.local`, `*.invalid`, `*.example`, IP literals and malformed URLs.
+ * `localhost` is judged on the host segment only, so
+ * `mailto:localhost-alert@example.com` stays valid.
+ */
+export declare function isRoutableVapidSubject(value: unknown): boolean;
+/**
+ * Classify the effective VAPID subject by precedence: explicit user config
+ * (env / row / file) wins when routable, then the official OAuth account
+ * email auto-fill, then the hosted gateway fallback. An explicit but invalid
+ * value is `missing` (never passed to web-push: the effective subject falls
+ * back to {@link DEFAULT_VAPID_SUBJECT}), while an unconfigured host resolves
+ * to the built-in routable default as `configured` so iOS push works without
+ * any setup.
+ */
+export declare function classifyVapidSubject(input: {
+    configured: unknown;
+    configuredSource?: ConfigSource;
+    oauthAuto?: unknown;
+    hostedFallback?: unknown;
+}): {
+    status: VapidSubjectStatus;
+    vapidSubject: string;
+};
 /**
  * Peel the loader's volatile wrapper off a row value. Schemastery hands
  * `.volatile()` fields to apply() as cosmokit `{ get() }` reference objects,
@@ -141,6 +174,9 @@ export declare const DEFAULTS: ZenRemoteConfig;
  * settings at operation time use this too.
  */
 export declare function unwrapVolatile(value: unknown): unknown;
+/** Build the `mailto:` VAPID subject for an OAuth account email, or undefined
+ * when the address cannot serve as a routable RFC 8292 contact. */
+export declare function vapidSubjectFromEmail(email: unknown): string | undefined;
 export declare function hostOf(value: unknown): string | undefined;
 /**
  * The effective configuration: every field resolved through the four layers.

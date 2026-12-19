@@ -8,11 +8,12 @@ const { spawnSync } = require('node:child_process')
 const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
+const { pathToFileURL } = require('node:url')
 
 const guardPath = join(__dirname, '..', 'scripts', 'check-excuse-comments.mjs')
 
 async function loadScanner() {
-  return import(guardPath)
+  return import(pathToFileURL(guardPath).href)
 }
 
 test('借口注释：普通代码注释命中', async () => {

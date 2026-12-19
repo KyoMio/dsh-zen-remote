@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode, TouchEvent as ReactTouchEvent } from 'react'
 import type { PropsLocale, PropsRuntime, PropsStore } from '@deepseek-ai/dsh-client-ui-slots'
 import {
@@ -11,17 +11,33 @@ import {
 import type { StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
 import { agentPresetOf, mainSessionIdOf } from './compat/types.ts'
 import type { ConnectionStateLike, MobileSessionRow, SessionId, UseConnectionState, UsePendingInteractions, WorkspaceId } from './compat/types.ts'
+import {
+  SETTINGS_AREA_SELECTOR,
+  SETTINGS_MODAL_SELECTOR,
+  findSettingsMenuItem,
+  reportContractDegraded,
+} from './compat/host-contracts.ts'
 import { NS } from './locales.ts'
 import { GO_HOME_EVENT, readSavedWorkspaceTitle, writeSavedWorkspaceTitle } from './nav-store.ts'
 import { hasLayer, popLayer, pushLayer } from './history-nav.ts'
+import { isVirtual } from '../virtual-id.ts'
 
 const SESSION_LAYER = 'session'
 import type { createNavStore } from './nav-store.ts'
-import type { WorkspaceFilter } from './nav-store.ts'
 import type { MobileNavKey } from './locales.ts'
 import { dotState } from './session-dot.ts'
 import { decideNewSessionAction } from '../client-data/new-session.ts'
+import { getRemoteStatusStore } from '../client-data/remote-status.ts'
+import type { RemoteStatusView } from '../client-data/remote-status.ts'
 import { hiddenRemoteWorkspaceIds } from '../client-data/remote-workspace-visibility.ts'
+import { normalizeSidebarLang } from '../client-data/remote-workspace-sidebar.ts'
+import type { RemoteWorkspaceDisplay, SidebarLang } from '../client-data/remote-workspace-sidebar.ts'
+import {
+  buildMobileWorkspaceGroups,
+  resolveMobileTopBarWorkspace,
+  shouldSubscribeRemoteWorkspaceStatus,
+} from './mobile-workspace-list.ts'
+import type { MobileWorkspaceGroups, MobileWorkspaceRow } from './mobile-workspace-list.ts'
 import { CLIENT_CONFIG_CHANGED_EVENT, clientConfig } from './client-config.ts'
 import { MobileHomeChips, MobileHomeChipsSheetBody } from './MobileHomeChips.tsx'
 import {
@@ -34,9 +50,11 @@ import {
 import type { CachedSessionRow, CatalogPhase } from './session-list-cache.ts'
 import {
   detectPwaInstallPlatform,
+  isPwaInstallGuideEligible,
   isPwaGatewayContext,
   isStandaloneDisplayMode,
   readPwaInstallSnooze,
+  shouldOfferCopyLink,
   shouldShowPwaInstallGuide,
   writePwaInstallSnooze,
 } from './pwa-install-guide.ts'
@@ -51,6 +69,9 @@ interface DshPwaRuntime extends StandaloneCheckWindow {
   __DSH_PWA__?: {
     deferredInstallPrompt?: DeferredInstallPromptEvent | null
     revalidationStatus?: { status?: string; reason?: string } | null
+    remindForeground?: (text?: string) => void
+    pushFallback?: { active?: boolean; reason?: string } | null
+    pushFailure?: { reason?: string } | null
   }
 }
 
@@ -93,6 +114,13 @@ export type MobileHomeProps =
 
 const PHONE_QUERY = '(max-width: 767px)'
 
+/**
+ * Peer cold start can deliver the local workspace baseline before the remote
+ * workspace upsert arrives. A pinned remote id missing from a loaded catalog
+ * waits this long before it is treated as deleted and reset to 'all'.
+ */
+export const REMOTE_WORKSPACE_ARRIVAL_GRACE_MS = 3000
+
 const EMPTY_PENDING_MAP: ReadonlyMap<SessionId, unknown> = new Map()
 
 const EMPTY_PENDING_HOOK: UsePendingInteractions =
@@ -100,6 +128,130 @@ const EMPTY_PENDING_HOOK: UsePendingInteractions =
 
 const EMPTY_CONNECTION_HOOK: UseConnectionState =
   <S,>(sel: (state: ConnectionStateLike | undefined) => S) => sel(undefined)
+
+const NOOP_REMOTE_STATUS_SUBSCRIBE = (): (() => void) => () => {}
+const NOOP_REMOTE_STATUS_VIEW = (): RemoteStatusView | undefined => undefined
+
+/**
+ * Subscribe to the shared remote-status store only while the catalog
+ * actually contains a `zr~` workspace. A local-only host (including one
+ * whose cached selection still names a remote workspace) never calls
+ * `getRemoteStatusStore()`, so it never opens a remote-status request.
+ */
+function useRemoteWorkspaceStatusView(enabled: boolean): RemoteStatusView | undefined {
+  const store = useMemo(
+    () => (enabled ? getRemoteStatusStore() : undefined),
+    [enabled],
+  )
+  const subscribe = useMemo(
+    () => (store === undefined ? NOOP_REMOTE_STATUS_SUBSCRIBE : store.subscribe),
+    [store],
+  )
+  const getSnapshot = useMemo<() => RemoteStatusView | undefined>(
+    () => (store === undefined ? NOOP_REMOTE_STATUS_VIEW : () => store.getSnapshot().view),
+    [store],
+  )
+  return useSyncExternalStore(subscribe, getSnapshot)
+}
+
+/** Host capsule + pulsing status dot shared by both workspace drawers and the top bar. */
+function RemoteWorkspaceMeta({ display }: { display: RemoteWorkspaceDisplay }) {
+  return (
+    <span data-mobile-nav="ws-remote-meta" data-zr-ws-state={display.state}>
+      {display.hostName !== '' && (
+        <span data-mobile-nav="ws-remote-host" title={display.hostName}>{display.hostName}</span>
+      )}
+      <span
+        data-mobile-nav="ws-remote-status"
+        data-zr-ws-state={display.state}
+        role="img"
+        aria-label={display.statusTooltip}
+        title={display.statusTooltip}
+      >
+        <span data-mobile-nav="ws-remote-dot" aria-hidden="true" />
+      </span>
+    </span>
+  )
+}
+
+/**
+ * Workspace rows shared by the workspace-switcher drawer and the new-session
+ * workspace drawer: remote section first (only when remote rows exist) with
+ * clean name + host pill + status dot, followed by a non-collapsible local
+ * section divider (only when both remote and local rows exist) and local rows.
+ */
+function MobileWorkspaceSheetRows({
+  groups,
+  selected,
+  firstSection = false,
+  onSelect,
+}: {
+  groups: MobileWorkspaceGroups<WorkspaceId>
+  selected?: WorkspaceId | 'all'
+  firstSection?: boolean
+  onSelect: (row: MobileWorkspaceRow<WorkspaceId>) => void
+}) {
+  const remoteButtons = groups.remote.map((row) => (
+    <button
+      key={row.workspaceId}
+      type="button"
+      role="menuitem"
+      data-mobile-nav="home-sheet-item"
+      data-zr-ws-state={row.display.state}
+      data-selected={selected === row.workspaceId ? '' : undefined}
+      onClick={() => onSelect(row)}
+    >
+      <span data-mobile-nav="ws-item-name">{row.display.workspaceName}</span>
+      <RemoteWorkspaceMeta display={row.display} />
+    </button>
+  ))
+  const localButtons = groups.local.map((row) => (
+    <button
+      key={row.workspaceId}
+      type="button"
+      role="menuitem"
+      data-mobile-nav="home-sheet-item"
+      data-selected={selected === row.workspaceId ? '' : undefined}
+      onClick={() => onSelect(row)}
+    >
+      {row.title}
+    </button>
+  ))
+  return (
+    <>
+      {groups.remoteHeader !== undefined ? (
+        <div role="group" aria-labelledby="zr-mws-section-remote">
+          <div
+            data-mobile-nav="home-sheet-section"
+            data-zr-ws-section="remote"
+            data-zr-ws-first={firstSection ? '1' : undefined}
+            role="presentation"
+          >
+            <span id="zr-mws-section-remote" data-mobile-nav="home-sheet-section-title">
+              {groups.remoteHeader.title}
+            </span>
+            <span data-mobile-nav="home-sheet-section-count">{groups.remoteHeader.count}</span>
+          </div>
+          {remoteButtons}
+        </div>
+      ) : remoteButtons}
+      {groups.localHeader !== undefined ? (
+        <div role="group" aria-labelledby="zr-mws-section-local">
+          <div
+            data-mobile-nav="home-sheet-section"
+            data-zr-ws-section="local"
+            role="presentation"
+          >
+            <span id="zr-mws-section-local" data-mobile-nav="home-sheet-section-title">
+              {groups.localHeader.title}
+            </span>
+          </div>
+          {localButtons}
+        </div>
+      ) : localButtons}
+    </>
+  )
+}
 
 /** Swipe geometry: reveal width of the archive action / settle threshold. */
 const SWIPE_REVEAL = 88
@@ -348,6 +500,8 @@ export function MobileHome({
     && (window as DshPwaRuntime).__DSH_PWA__?.revalidationStatus?.status === 'unreachable',
   )
   const [sheet, setSheet] = useState<'filter' | 'chips' | 'new-session' | null>(null)
+  const [installGuideOpen, setInstallGuideOpen] = useState(false)
+  const [linkCopied, setLinkCopied] = useState(false)
   const [hideInactiveRemote, setHideInactiveRemote] = useState(true)
   const [standalonePwa, setStandalonePwa] = useState(() =>
     isStandaloneDisplayMode(
@@ -363,11 +517,15 @@ export function MobileHome({
   const [installSnoozedUntil, setInstallSnoozedUntil] = useState(() =>
     readPwaInstallSnooze(typeof localStorage !== 'undefined' ? localStorage : null),
   )
+  const [remoteGraceExpiredFor, setRemoteGraceExpiredFor] = useState<WorkspaceId | null>(null)
+  const runningIdsRef = useRef<Set<string>>(new Set())
   useEffect(() => {
     if (typeof window === 'undefined') return
     const win = window as DshPwaRuntime
     const refreshStandalone = (): void => {
-      setStandalonePwa(isStandaloneDisplayMode(win, typeof document !== 'undefined' ? document : undefined))
+      const nextStandalone = isStandaloneDisplayMode(win, typeof document !== 'undefined' ? document : undefined)
+      setStandalonePwa(nextStandalone)
+      if (nextStandalone) setInstallGuideOpen(false)
     }
     const onPromptReady = (): void => {
       setHasDeferredInstallPrompt(Boolean(win.__DSH_PWA__?.deferredInstallPrompt))
@@ -375,6 +533,7 @@ export function MobileHome({
     const onInstalled = (): void => {
       setHasDeferredInstallPrompt(false)
       setStandalonePwa(true)
+      setInstallGuideOpen(false)
     }
     const mq = typeof window.matchMedia === 'function' ? window.matchMedia('(display-mode: standalone)') : null
     mq?.addEventListener?.('change', refreshStandalone)
@@ -406,6 +565,23 @@ export function MobileHome({
   useEffect(() => {
     if (connectionState === 'connected') setRevalidationUnreachable(false)
   }, [connectionState])
+  useEffect(() => {
+    if (standalonePwa) setInstallGuideOpen(false)
+  }, [standalonePwa])
+  useEffect(() => {
+    const prev = runningIdsRef.current
+    const next = new Set<string>()
+    for (const id of sessions.ids) {
+      const row = sessions.byId[id]
+      if (row === undefined) continue
+      if (row.running) next.add(id)
+      else if (prev.has(id)) {
+        const pwa = typeof window !== 'undefined' ? (window as DshPwaRuntime).__DSH_PWA__ : undefined
+        pwa?.remindForeground?.()
+      }
+    }
+    runningIdsRef.current = next
+  }, [sessions.ids, sessions.byId])
 
   useEffect(() => {
     let cancelled = false
@@ -451,16 +627,37 @@ export function MobileHome({
   const selectedWorkspace = pinned === null || pinned === 'all'
     ? undefined
     : workspaces.items.find((item) => item.workspaceId === pinned)
-  const missingSavedWorkspace = pinned !== null && pinned !== 'all' && workspacesLoaded && selectedWorkspace === undefined
-  const selected: WorkspaceFilter = missingSavedWorkspace ? 'all' : (pinned ?? 'all')
+  const pinnedIsRemote = pinned !== null && pinned !== 'all' && isVirtual(pinned)
+  const selectedWorkspaceMissing = pinned !== null && pinned !== 'all' && workspacesLoaded && selectedWorkspace === undefined
+  const missingSavedWorkspace = selectedWorkspaceMissing
+    && (!pinnedIsRemote || (pinned !== null && remoteGraceExpiredFor === pinned))
+  const awaitingRemoteWorkspace = pinnedIsRemote && selectedWorkspaceMissing && !missingSavedWorkspace
+  const selected: WorkspaceId | 'all' = missingSavedWorkspace ? 'all' : (pinned ?? 'all')
+  const needsRemoteWorkspaceStatus = shouldSubscribeRemoteWorkspaceStatus(workspaces.items)
+  const remoteStatusView = useRemoteWorkspaceStatusView(phone && needsRemoteWorkspaceStatus)
 
   useEffect(() => {
+    if (!phone) return
+    if (!selectedWorkspaceMissing) {
+      if (remoteGraceExpiredFor !== null) setRemoteGraceExpiredFor(null)
+      return
+    }
+    if (pinned === null || pinned === 'all' || !isVirtual(pinned)) return
+    if (remoteGraceExpiredFor === pinned) return
+    const remoteId = pinned
+    const timer = setTimeout(() => setRemoteGraceExpiredFor(remoteId), REMOTE_WORKSPACE_ARRIVAL_GRACE_MS)
+    ;(timer as { unref?: () => void }).unref?.()
+    return () => clearTimeout(timer)
+  }, [phone, selectedWorkspaceMissing, pinned, remoteGraceExpiredFor])
+
+  useEffect(() => {
+    if (!phone) return
     if (selectedWorkspace !== undefined) {
       writeSavedWorkspaceTitle(selectedWorkspace.title)
     } else if (missingSavedWorkspace) {
       actions.filter('all')
     }
-  }, [selectedWorkspace, missingSavedWorkspace, actions])
+  }, [phone, selectedWorkspace, missingSavedWorkspace, actions])
 
   const hiddenFilterWorkspaceIds = useMemo(() => {
     if (!hideInactiveRemote) return new Set<string>()
@@ -508,10 +705,10 @@ export function MobileHome({
   }, [sessions.ids, sessions.byId, current, workspaces.archivedSessionIds])
 
   const rows = useMemo(() => {
-    if (selectedWorkspace === undefined) return allVisibleRows
+    if (selectedWorkspace === undefined) return selected === 'all' ? allVisibleRows : []
     const scope = new Set(selectedWorkspace.sessionIds)
     return allVisibleRows.filter((row) => scope.has(row.id))
-  }, [allVisibleRows, selectedWorkspace])
+  }, [allVisibleRows, selected, selectedWorkspace])
 
   const cachedAll = useMemo(() => readCachedSessionRows(), [])
   const [cacheExpired, setCacheExpired] = useState(false)
@@ -533,7 +730,7 @@ export function MobileHome({
 
   const lastCacheDigestRef = useRef<string>('')
   useEffect(() => {
-    if (!liveCatalogReady) return
+    if (!liveCatalogReady || awaitingRemoteWorkspace) return
     const wsBySession = new Map<SessionId, string[]>()
     for (const ws of workspaces.items) {
       for (const sid of ws.sessionIds) {
@@ -562,10 +759,11 @@ export function MobileHome({
     if (digest === lastCacheDigestRef.current) return
     lastCacheDigestRef.current = digest
     writeCachedSessionRows(snapshot)
-  }, [liveCatalogReady, workspaces.items, allVisibleRows, pending, t])
+  }, [liveCatalogReady, awaitingRemoteWorkspace, workspaces.items, allVisibleRows, pending, t])
 
+  const showCachedRows = useCached || (awaitingRemoteWorkspace && cachedAll.length > 0)
   const displayRows = useMemo(() => {
-    if (useCached) {
+    if (showCachedRows) {
       return filterCachedSessionRows(cachedAll, selected).map((c) => {
         const out: {
           id: SessionId
@@ -601,7 +799,7 @@ export function MobileHome({
       if (status !== undefined) out.status = status
       return out
     })
-  }, [useCached, cachedAll, selected, rows, pending, t])
+  }, [showCachedRows, cachedAll, selected, rows, pending, t])
 
   // The session header's back button (session scope) cannot hold this
   // store directly — a handle mounts under exactly one scope, and this one
@@ -684,51 +882,72 @@ export function MobileHome({
   // menu fallback; both paths keep the label-free, structure-free
   // "dispatch a click on the official control" approach.
   const openSettings = (): void => {
-    const area = document.querySelector<HTMLElement>('[class$="_settingsArea"]')
+    const verifyModalOpened = (detail: string): void => {
+      if (document.querySelector(SETTINGS_MODAL_SELECTOR) !== null) return
+      if (typeof MutationObserver !== 'function' || document.body === null) return
+      let settled = false
+      const done = (ok: boolean): void => {
+        if (settled) return
+        settled = true
+        observer.disconnect()
+        if (!ok) reportContractDegraded('HOME-SETTINGS', detail)
+      }
+      const observer = new MutationObserver(() => {
+        if (document.querySelector(SETTINGS_MODAL_SELECTOR) !== null) done(true)
+      })
+      observer.observe(document.body, { childList: true, subtree: true })
+      setTimeout(() => done(document.querySelector(SETTINGS_MODAL_SELECTOR) !== null), 1000)
+    }
+
+    const area = document.querySelector<HTMLElement>(SETTINGS_AREA_SELECTOR)
     const direct = area?.querySelector<HTMLButtonElement>('button[aria-haspopup="dialog"]')
     if (direct) {
       direct.click()
+      verifyModalOpened('settings-modal-did-not-open')
       return
     }
-    // DSH 0.2.1-rc.2: the sidebar footer's settings area now holds only the
-    // ACCOUNT launcher (aria-haspopup="menu", data-signed-out), and 设置 /
-    // Settings is an item inside its menu — the dialog trigger this used to
-    // forward to no longer exists there, so the bare
-    // querySelector()?.click() silently no-oped (real-phone report
-    // 2026-10-21: "手机端右上角设置点了没反应"). Open the menu, then click the
-    // settings item.
-    //
-    // Two constraints from review: (1) menus are body portals and a sibling
-    // menu (session actions, model picker) may already be mounted, so the
-    // item must come from the menu THIS click opened — snapshot the existing
-    // ones and pick the newly mounted menu; (2) the item is located without
-    // depending on its label, because the account menu's copy is localized:
-    // 设置 / Settings is the FIRST menuitem in both the signed-in and the
-    // signed-out variant (AccountMenu items: settings, contact, signin/out),
-    // so the first item is the locale-independent anchor, with the label as
-    // a refinement if that order ever changes.
     const launcher = area?.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"], button')
-    if (!launcher) return
+    if (!launcher) {
+      reportContractDegraded('HOME-SETTINGS', 'missing-settings-launcher')
+      return
+    }
     const before = new Set<Element>(document.querySelectorAll('[role="menu"]'))
     launcher.click()
-    const pick = (): boolean => {
+    const pick = (): 'clicked' | 'missing' | 'pending' => {
       const menu = [...document.querySelectorAll<HTMLElement>('[role="menu"]')].find((el) => !before.has(el))
-      if (!menu) return false
-      const items = [...menu.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]')]
-      const item = items.find((el) => /设置|Settings/i.test(el.textContent || '')) ?? items[0]
-      if (!item) return false
-      item.click()
-      return true
+      if (!menu) return 'pending'
+      const item = findSettingsMenuItem(menu)
+      if (item !== null) {
+        item.click()
+        verifyModalOpened('settings-modal-did-not-open')
+        return 'clicked'
+      }
+      if (menu.querySelector('button[role="menuitem"]') !== null) {
+        if (launcher.getAttribute('aria-expanded') === 'true') launcher.click()
+        return 'missing'
+      }
+      return 'pending'
     }
-    // React commits the menu in the click's own task; observe for the mount
-    // (a deferred sibling launcher cannot leave a stale poll behind) and give
-    // up instead of leaking the observer if it never appears.
-    if (pick()) return
+    const immediate = pick()
+    if (immediate === 'clicked') return
+    if (immediate === 'missing') {
+      reportContractDegraded('HOME-SETTINGS', 'missing-settings-menu-item')
+      return
+    }
+    let settled = false
+    const finish = (outcome: 'clicked' | 'missing' | 'timeout'): void => {
+      if (settled) return
+      settled = true
+      observer.disconnect()
+      if (outcome === 'missing') reportContractDegraded('HOME-SETTINGS', 'missing-settings-menu-item')
+      else if (outcome === 'timeout') reportContractDegraded('HOME-SETTINGS', 'missing-settings-menu')
+    }
     const observer = new MutationObserver(() => {
-      if (pick()) observer.disconnect()
+      const state = pick()
+      if (state !== 'pending') finish(state)
     })
     observer.observe(document.body, { childList: true, subtree: true })
-    setTimeout(() => observer.disconnect(), 1000)
+    setTimeout(() => finish('timeout'), 1000)
   }
 
   const connectionBanner = resolveMobileConnectionBanner({
@@ -753,16 +972,37 @@ export function MobileHome({
 
   // Only the initial launch observes this flag. A cached catalog uses the
   // same interactive rows as a live one, including the workspace filter.
-  const waitingForRows = !liveCatalogReady && !cacheExpired && !(useCached && displayRows.length > 0)
-  const title = selected === 'all'
-    ? t('allWorkspaces')
-    : (selectedWorkspace?.title ?? readSavedWorkspaceTitle() ?? t('allWorkspaces'))
+  const waitingForRows = (!liveCatalogReady && !cacheExpired && !(useCached && displayRows.length > 0))
+    || (awaitingRemoteWorkspace && displayRows.length === 0)
+  const lang: SidebarLang = normalizeSidebarLang(t('allWorkspaces') === 'All' ? 'en' : 'zh')
+  const topBarWorkspace = resolveMobileTopBarWorkspace({
+    selected,
+    selectedWorkspace,
+    savedTitle: readSavedWorkspaceTitle(),
+    allTitle: t('allWorkspaces'),
+    statusView: remoteStatusView,
+    lang,
+  })
+  const filterGroups = sheet === 'filter'
+    ? buildMobileWorkspaceGroups({ items: filterWorkspaces, statusView: remoteStatusView, lang })
+    : undefined
+  const newSessionGroups = sheet === 'new-session'
+    ? buildMobileWorkspaceGroups({ items: workspaces.items, statusView: remoteStatusView, lang })
+    : undefined
 
   const lanDeviceAttr = typeof document !== 'undefined' ? document.documentElement?.dataset?.lanDevice : undefined
   const pwaContext = isPwaGatewayContext(
     typeof window !== 'undefined' ? (window as DshPwaRuntime) : undefined,
     typeof document !== 'undefined' ? document : undefined,
   )
+  const installGuideEligible = isPwaInstallGuideEligible({
+    phone,
+    desktopShell: false,
+    lanDevice: lanDeviceAttr,
+    standalone: standalonePwa,
+    pwaContext,
+    view,
+  })
   const showPwaInstallGuide = sheet === null && shouldShowPwaInstallGuide({
     phone,
     desktopShell: false,
@@ -772,6 +1012,7 @@ export function MobileHome({
     view,
     snoozedUntil: installSnoozedUntil,
     now: Date.now(),
+    manualOpen: installGuideOpen,
   })
   const installPlatform = showPwaInstallGuide
     ? detectPwaInstallPlatform(
@@ -779,8 +1020,43 @@ export function MobileHome({
         hasDeferredInstallPrompt,
       )
     : 'other-mobile'
+  const offerCopyLink = showPwaInstallGuide && shouldOfferCopyLink(installPlatform)
+  const currentUrl = typeof window !== 'undefined' ? window.location.href : ''
   const dismissPwaInstall = (): void => {
+    setInstallGuideOpen(false)
     setInstallSnoozedUntil(writePwaInstallSnooze(Date.now(), typeof localStorage !== 'undefined' ? localStorage : null))
+  }
+  const copyCurrentLink = async (): Promise<void> => {
+    const url = currentUrl
+    if (!url) return
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url)
+        setLinkCopied(true)
+        setTimeout(() => setLinkCopied(false), 2000)
+        return
+      }
+    } catch (err) {
+      void err
+    }
+    try {
+      const input = document.createElement('textarea')
+      input.value = url
+      input.setAttribute('readonly', '')
+      input.style.position = 'fixed'
+      input.style.opacity = '0'
+      document.body.appendChild(input)
+      input.select()
+      input.setSelectionRange(0, url.length)
+      const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false
+      input.remove()
+      if (ok) {
+        setLinkCopied(true)
+        setTimeout(() => setLinkCopied(false), 2000)
+      }
+    } catch (err) {
+      void err
+    }
   }
   const triggerNativeInstall = async (): Promise<void> => {
     if (typeof window === 'undefined') return
@@ -795,7 +1071,10 @@ export function MobileHome({
       const choice = promptEvent.userChoice ? await promptEvent.userChoice : undefined
       if (pwa) pwa.deferredInstallPrompt = null
       setHasDeferredInstallPrompt(false)
-      if (choice?.outcome === 'accepted') setStandalonePwa(true)
+      if (choice?.outcome === 'accepted') {
+        setInstallGuideOpen(false)
+        setStandalonePwa(true)
+      }
       else dismissPwaInstall()
     } catch (err) {
       void err
@@ -864,9 +1143,33 @@ export function MobileHome({
           aria-haspopup="menu"
           onClick={() => setSheet('filter')}
         >
-          <span>{title}</span>
+          {topBarWorkspace.remote !== undefined ? (
+            <>
+              <span data-mobile-nav="ws-switch-name">{topBarWorkspace.title}</span>
+              <RemoteWorkspaceMeta display={topBarWorkspace.remote} />
+            </>
+          ) : (
+            <span>{topBarWorkspace.title}</span>
+          )}
           <IconChevronDownOutlineRegular size={14} />
         </button>
+        {installGuideEligible && (
+          <button
+            type="button"
+            data-mobile-nav="home-install"
+            aria-label={t('pwaInstallEntry')}
+            title={t('pwaInstallEntry')}
+            onClick={() => {
+              setLinkCopied(false)
+              setInstallGuideOpen(true)
+            }}
+          >
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M10 3v9m0 0-3-3m3 3 3-3" />
+              <path d="M4 13.5v1.5A1.5 1.5 0 0 0 5.5 16.5h9a1.5 1.5 0 0 0 1.5-1.5v-1.5" />
+            </svg>
+          </button>
+        )}
         <button
           type="button"
           data-mobile-nav="home-settings"
@@ -944,6 +1247,10 @@ export function MobileHome({
         aria-label={t('newSession')}
         title={t('newSession')}
         onClick={() => {
+          if (awaitingRemoteWorkspace) {
+            setSheet('new-session')
+            return
+          }
           const action = decideNewSessionAction(
             selectedWorkspace?.workspaceId,
             workspaces.items.map((item) => item.workspaceId),
@@ -981,42 +1288,33 @@ export function MobileHome({
                 >
                   {t('allWorkspaces')}
                 </button>
-                {filterWorkspaces.map((item) => (
-                  <button
-                    key={item.workspaceId}
-                    type="button"
-                    role="menuitem"
-                    data-mobile-nav="home-sheet-item"
-                    data-selected={selected === item.workspaceId ? '' : undefined}
-                    onClick={() => {
-                      writeSavedWorkspaceTitle(item.title)
-                      actions.filter(item.workspaceId)
+                {filterGroups !== undefined && (
+                  <MobileWorkspaceSheetRows
+                    groups={filterGroups}
+                    selected={selected}
+                    onSelect={(row) => {
+                      writeSavedWorkspaceTitle(row.title)
+                      actions.filter(row.workspaceId)
                       setSheet(null)
                     }}
-                  >
-                    {item.title}
-                  </button>
-                ))}
+                  />
+                )}
               </>
             )}
             {sheet === 'new-session' && (
               <>
                 <div data-mobile-nav="home-sheet-title">{t('pickWorkspaceNew')}</div>
-                {workspaces.items.map((item) => (
-                  <button
-                    key={item.workspaceId}
-                    type="button"
-                    role="menuitem"
-                    data-mobile-nav="home-sheet-item"
-                    onClick={() => {
-                      writeSavedWorkspaceTitle(item.title)
-                      actions.filter(item.workspaceId)
-                      enter(() => startSession(item.workspaceId))
+                {newSessionGroups !== undefined && (
+                  <MobileWorkspaceSheetRows
+                    groups={newSessionGroups}
+                    firstSection
+                    onSelect={(row) => {
+                      writeSavedWorkspaceTitle(row.title)
+                      actions.filter(row.workspaceId)
+                      enter(() => startSession(row.workspaceId))
                     }}
-                  >
-                    {item.title}
-                  </button>
-                ))}
+                  />
+                )}
               </>
             )}
             {sheet === 'chips' && <MobileHomeChipsSheetBody t={t} />}
@@ -1060,6 +1358,25 @@ export function MobileHome({
               </button>
             </div>
             <p data-mobile-nav="pwa-install-desc">{t('pwaInstallDesc')}</p>
+            {installPlatform === 'in-app-webview' && (
+              <>
+                <div data-mobile-nav="pwa-install-box">{t('pwaInstallWebviewHint')}</div>
+                <ol data-mobile-nav="pwa-install-steps">
+                  <li>
+                    <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">1</span>
+                    <span>{t('pwaInstallWebviewStep1')}</span>
+                  </li>
+                  <li>
+                    <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">2</span>
+                    <span>{t('pwaInstallWebviewStep2')}</span>
+                  </li>
+                  <li>
+                    <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">3</span>
+                    <span>{t('pwaInstallWebviewStep3')}</span>
+                  </li>
+                </ol>
+              </>
+            )}
             {installPlatform === 'ios-safari' && (
               <ol data-mobile-nav="pwa-install-steps">
                 <li>
@@ -1078,8 +1395,47 @@ export function MobileHome({
                 </li>
               </ol>
             )}
-            {installPlatform === 'ios-other' && (
-              <div data-mobile-nav="pwa-install-box">{t('pwaInstallIosSafariHint')}</div>
+            {installPlatform === 'ios-alt-browser' && (
+              <>
+                <div data-mobile-nav="pwa-install-box">{t('pwaInstallIosSafariHint')}</div>
+                <ol data-mobile-nav="pwa-install-steps">
+                  <li>
+                    <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">1</span>
+                    <span>{t('pwaInstallIosAltStep1')}</span>
+                  </li>
+                  <li>
+                    <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">2</span>
+                    <span>{t('pwaInstallIosAltStep2')}</span>
+                  </li>
+                </ol>
+              </>
+            )}
+            {installPlatform === 'android-firefox' && (
+              <ol data-mobile-nav="pwa-install-steps">
+                <li>
+                  <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">1</span>
+                  <span>{t('pwaInstallFirefoxStep1')}</span>
+                </li>
+                <li>
+                  <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">2</span>
+                  <span>{t('pwaInstallFirefoxStep2')}</span>
+                </li>
+              </ol>
+            )}
+            {installPlatform === 'android-cn-vendor' && (
+              <>
+                <div data-mobile-nav="pwa-install-box">{t('pwaInstallCnVendorHint')}</div>
+                <ol data-mobile-nav="pwa-install-steps">
+                  <li>
+                    <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">1</span>
+                    <span>{t('pwaInstallCnVendorStep1')}</span>
+                  </li>
+                  <li>
+                    <span data-mobile-nav="pwa-install-step-num" aria-hidden="true">2</span>
+                    <span>{t('pwaInstallCnVendorStep2')}</span>
+                  </li>
+                </ol>
+              </>
             )}
             {installPlatform === 'other-mobile' && (
               <ol data-mobile-nav="pwa-install-steps">
@@ -1093,6 +1449,26 @@ export function MobileHome({
                 </li>
               </ol>
             )}
+            {offerCopyLink && (
+              <div data-mobile-nav="pwa-install-switch">
+                <input
+                  data-mobile-nav="pwa-install-url"
+                  readOnly
+                  value={currentUrl}
+                  aria-label={t('pwaInstallBrowserLabel')}
+                  onFocus={(event) => event.currentTarget.select()}
+                />
+                <button
+                  type="button"
+                  data-mobile-nav="pwa-install-copy"
+                  onClick={() => void copyCurrentLink()}
+                >
+                  {linkCopied ? t('pwaInstallCopied') : t('pwaInstallCopyLink')}
+                </button>
+                <p data-mobile-nav="pwa-install-copy-hint">{t('pwaInstallCopyHint')}</p>
+              </div>
+            )}
+            <div data-mobile-nav="pwa-install-note">{t('pwaInstallContinueHint')}</div>
             <div data-mobile-nav="pwa-install-note">{t('pwaInstallFirstLoad')}</div>
             <div data-mobile-nav="pwa-install-actions">
               {installPlatform === 'native-prompt' && (
@@ -1109,7 +1485,7 @@ export function MobileHome({
                 data-mobile-nav="pwa-install-secondary"
                 onClick={dismissPwaInstall}
               >
-                {t('pwaInstallNotNow')}
+                {t('pwaInstallContinue')}
               </button>
             </div>
           </div>

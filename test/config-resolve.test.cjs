@@ -176,9 +176,65 @@ test('host and vapidSubject must be non-blank; pushEvents must not be empty', as
   const { resolveConfig } = await load()
   assert.equal(resolveConfig({ host: '' }, {}, {}).values.host, '127.0.0.1')
   assert.equal(resolveConfig({ host: '0.0.0.0' }, {}, {}).values.host, '0.0.0.0')
-  assert.equal(resolveConfig({ vapidSubject: '   ' }, {}, {}).values.vapidSubject, 'mailto:admin@localhost')
+  assert.equal(resolveConfig({ vapidSubject: '   ' }, {}, {}).values.vapidSubject, 'mailto:support@zen-remote.com')
   assert.equal(resolveConfig({ pushEvents: 'a/b,c/d' }, {}, {}).values.pushEvents, 'a/b,c/d')
   assert.equal(resolveConfig({ pushEvents: '' }, {}, {}).values.pushEvents, 'agent/turn-stopping')
+})
+
+test('KMN-39: built-in VAPID subject defaults to a routable support contact', async () => {
+  const { DEFAULT_VAPID_SUBJECT, resolveConfig, isRoutableVapidSubject } = await load()
+  assert.equal(DEFAULT_VAPID_SUBJECT, 'mailto:support@zen-remote.com')
+  assert.equal(isRoutableVapidSubject(DEFAULT_VAPID_SUBJECT), true)
+  const fallback = resolveConfig({}, {}, {})
+  assert.equal(fallback.values.vapidSubject, DEFAULT_VAPID_SUBJECT)
+  assert.equal(fallback.sources.vapidSubject, 'default')
+  const explicit = resolveConfig({ vapidSubject: 'mailto:owner@example.com' }, {}, {})
+  assert.equal(explicit.values.vapidSubject, 'mailto:owner@example.com')
+  assert.equal(explicit.sources.vapidSubject, 'row')
+})
+
+test('KMN-39: classifyVapidSubject separates explicit user config from the built-in default', async () => {
+  const { classifyVapidSubject, DEFAULT_VAPID_SUBJECT } = await load()
+  assert.deepEqual(classifyVapidSubject({
+    configured: 'mailto:owner@example.com',
+    configuredSource: 'row',
+    oauthAuto: 'mailto:oauth@example.com',
+    hostedFallback: 'mailto:hosted@example.com',
+  }), { status: 'configured', vapidSubject: 'mailto:owner@example.com' })
+  assert.deepEqual(classifyVapidSubject({
+    configured: DEFAULT_VAPID_SUBJECT,
+    configuredSource: 'env',
+    oauthAuto: 'mailto:oauth@example.com',
+  }), { status: 'configured', vapidSubject: DEFAULT_VAPID_SUBJECT }, 'explicitly setting the default value still beats OAuth')
+  assert.deepEqual(classifyVapidSubject({
+    configured: DEFAULT_VAPID_SUBJECT,
+    configuredSource: 'default',
+    oauthAuto: 'mailto:oauth@example.com',
+    hostedFallback: 'mailto:hosted@example.com',
+  }), { status: 'oauth-auto', vapidSubject: 'mailto:oauth@example.com' })
+  assert.deepEqual(classifyVapidSubject({
+    configured: DEFAULT_VAPID_SUBJECT,
+    configuredSource: 'default',
+    hostedFallback: 'mailto:hosted@example.com',
+  }), { status: 'hosted-fallback', vapidSubject: 'mailto:hosted@example.com' })
+  assert.deepEqual(classifyVapidSubject({
+    configured: DEFAULT_VAPID_SUBJECT,
+    configuredSource: 'default',
+  }), { status: 'configured', vapidSubject: DEFAULT_VAPID_SUBJECT })
+  assert.deepEqual(classifyVapidSubject({
+    configured: 'mailto:admin@localhost',
+    configuredSource: 'row',
+  }), { status: 'missing', vapidSubject: DEFAULT_VAPID_SUBJECT })
+  assert.deepEqual(classifyVapidSubject({
+    configured: 'mailto:admin@localhost',
+    configuredSource: 'row',
+    oauthAuto: 'mailto:oauth@example.com',
+  }), { status: 'oauth-auto', vapidSubject: 'mailto:oauth@example.com' })
+  assert.deepEqual(classifyVapidSubject({
+    configured: 'mailto:admin@localhost',
+    configuredSource: 'row',
+    hostedFallback: 'mailto:hosted@example.com',
+  }), { status: 'hosted-fallback', vapidSubject: 'mailto:hosted@example.com' })
 })
 
 test('boolean fields read true/false plus the historic 1/"1"/0/"0" from row and file', async () => {

@@ -9,6 +9,7 @@ import {
   HostedFrameType,
   decodeHostedFrame,
   encodeHostedFrame,
+  isHostedRelayId,
   parseOpenPayload,
 } from './protocol.js'
 
@@ -211,11 +212,18 @@ export class HostedSpliceClient {
     socket.once('connect', () => {
       clearConnectTimer()
       if (stream.closed) { socket.destroy(); return }
-      const sig = createHmac('sha256', secret)
-        .update(`${meta.routeId}|${meta.generation}|${meta.clientIp}`)
-        .digest('hex')
       const prefaceTag = meta.transport === 'plain-http' ? 'ZRH1P' : 'ZRH1'
-      socket.write(`${prefaceTag} ${meta.routeId} ${meta.generation} ${meta.clientIp} ${sig}\n`)
+      const ingressToken = meta.ingressRelayId && isHostedRelayId(meta.ingressRelayId) ? meta.ingressRelayId : '-'
+      const homeToken = meta.homeRelayId && isHostedRelayId(meta.homeRelayId) ? meta.homeRelayId : '-'
+      const hasRelayPath = ingressToken !== '-' || homeToken !== '-'
+      const signed = hasRelayPath
+        ? `${meta.routeId}|${meta.generation}|${meta.clientIp}|${ingressToken}|${homeToken}`
+        : `${meta.routeId}|${meta.generation}|${meta.clientIp}`
+      const sig = createHmac('sha256', secret).update(signed).digest('hex')
+      const preface = hasRelayPath
+        ? `${prefaceTag} ${meta.routeId} ${meta.generation} ${meta.clientIp} ${ingressToken} ${homeToken} ${sig}\n`
+        : `${prefaceTag} ${meta.routeId} ${meta.generation} ${meta.clientIp} ${sig}\n`
+      socket.write(preface)
       stream.connected = true
       if (!this.opts.sendFrame(encodeHostedFrame(HostedFrameType.OPEN_OK, connHash, stream.recvWindow))) {
         this.#cleanupStream(stream, false)

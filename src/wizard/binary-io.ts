@@ -43,11 +43,11 @@ import {
   openSync,
   readFileSync,
   readSync,
-  renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs'
+import { renameWithRetrySync } from '../fs-atomic.js'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web'
@@ -274,7 +274,7 @@ function installBytes(bytes: Uint8Array, installPath: string): void {
   try {
     writeFileSync(partPath, bytes, { mode: 0o644 })
     chmodExec(partPath)
-    renameSync(partPath, installPath)
+    renameWithRetrySync(partPath, installPath)
   } catch (error) {
     rmSync(partPath, { force: true })
     throw error
@@ -406,7 +406,7 @@ export async function downloadBinary(
     }
     if (platform.os !== 'windows') assertUnixImageMagic(tool, url, response.status, headBytes(partPath))
     chmodExec(partPath)
-    renameSync(partPath, installPath)
+    renameWithRetrySync(partPath, installPath)
   } catch (error) {
     rmSync(partPath, { force: true })
     if (error instanceof BinaryDownloadError) throw error

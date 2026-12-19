@@ -385,7 +385,7 @@ test('e2e T23b-2: the interceptor merges the global workspace stream — local g
     // titles carry the server name; and the UI never sees a second baseline.
     assert.deepEqual(remote[0].workspace, { ...SERVER_W1, workspaceId: V('w-1'), title: `${SERVER_NAME} · 服务端一`, sessionIds: [V('session-a')] })
     assert.deepEqual(remote[1].workspace, { ...SERVER_W2, workspaceId: V('w-2'), title: `${SERVER_NAME} · 服务端二`, sessionIds: [] })
-    assert.deepEqual(remote[2], { type: 'order', workspaceIds: ['ws-local', V('w-1'), V('w-2')] })
+    assert.deepEqual(remote[2], { type: 'order', workspaceIds: [V('w-1'), V('w-2'), 'ws-local'] })
     assert.ok(remote.every((frame) => frame.type !== 'baseline'))
 
     // Sharing a second session on the server synthesizes an upsert there; it
@@ -1526,7 +1526,7 @@ test('e2e MS-9: two main servers pair into one sub-client — the sidebar merges
         updatedAt: '2026-01-01T00:00:00.000Z',
       },
     })
-    assert.deepEqual(afterFirst[1], { type: 'order', workspaceIds: ['ws-local', V1('w-1')] })
+    assert.deepEqual(afterFirst[1], { type: 'order', workspaceIds: [V1('w-1'), 'ws-local'] })
     assert.equal(afterFirst[2].type, 'archived')
     assert.equal(afterFirst[3].type, 'pinned')
 
@@ -1553,7 +1553,7 @@ test('e2e MS-9: two main servers pair into one sub-client — the sidebar merges
     const afterSecond = await collectFrames(iterator, 4)
     assert.deepEqual(afterSecond[0].workspace.workspaceId, V2('w-2'))
     assert.deepEqual(afterSecond[0].workspace.title, `${MS9_NAME}-2 · 乙工作区`)
-    assert.deepEqual(afterSecond[1], { type: 'order', workspaceIds: ['ws-local', V1('w-1'), V2('w-2')] })
+    assert.deepEqual(afterSecond[1], { type: 'order', workspaceIds: [V1('w-1'), V2('w-2'), 'ws-local'] })
 
     const listEnvelope = await localGateway.rpcBridge('session/list', { args: {} }, undefined, undefined)
     assert.deepEqual(listEnvelope, {
@@ -1597,9 +1597,9 @@ test('e2e MS-9: two main servers pair into one sub-client — the sidebar merges
           updatedAt: '2026-01-02T00:00:00.000Z',
         },
       })
-      assert.deepEqual(gone[1], { type: 'order', workspaceIds: ['ws-local', V2('w-2')] })
+      assert.deepEqual(gone[1], { type: 'order', workspaceIds: [V2('w-2'), 'ws-local'] })
       assert.deepEqual(gone[4], { type: 'remove', workspaceId: V1('w-1') })
-      assert.deepEqual(gone[5], { type: 'order', workspaceIds: ['ws-local', V2('w-2')] })
+      assert.deepEqual(gone[5], { type: 'order', workspaceIds: [V2('w-2'), 'ws-local'] })
       assert.ok(gone.every((frame) => !JSON.stringify(frame).includes(V1('w-1')) || frame.type === 'remove'), 'the removed group never re-airs')
 
       assert.equal(pool.entries().length, 1)

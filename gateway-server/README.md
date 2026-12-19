@@ -31,7 +31,7 @@ docker compose up -d
 docker compose logs -f zr-gateway
 ```
 
-To pin a release instead of `latest`, change `image:` to `kyomio/zen-remote-gateway:0.1` or `kyomio/zen-remote-gateway:0.1.0`.
+To pin a release instead of `latest`, change `image:` to `kyomio/zen-remote-gateway:0.2` or `kyomio/zen-remote-gateway:0.2.7`.
 
 ### Option B: `docker run` / Local Image Build
 
@@ -173,7 +173,7 @@ Configure **1 wildcard certificate** (recommended: covering both `zr.example.com
 2. **Create a virtual network**: choose the seat limit and admission policy. Select **Generate invite link** when you need a `zr-net://…` link. Manual-only networks always provide a link without a passphrase.
 3. **Share the link with your machines**: in each computer's `dsh-zen-remote` setup wizard, pick **Peer Node** and paste the link (for manual approval networks, approve pending machines from the network page).
 
-For plugin-side setup and E2EE transport details, see **Scenario C** in [../README.md](../README.md) and [../docs/remote-access.en.md](../docs/remote-access.en.md).
+For plugin-side setup and E2EE transport details, see **Mode A: Peer Node Virtual Mesh (`peer`, Recommended)** in [../README.md](../README.md) and [../docs/remote-access.en.md](../docs/remote-access.en.md).
 
 ---
 

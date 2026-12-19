@@ -143,6 +143,18 @@ export const CONTENT_CSS = `/* ---------- chat markdown content (< 768px) ------
     opacity: 1 !important;
     transition: none !important;
   }
+  [data-actions-reveal="hover"] [class$="_timeEnd"],
+  [data-actions-reveal="hover"] [class$="_timeStart"] {
+    opacity: 1 !important;
+    transition: none !important;
+  }
+  /* DSH 0.3.0 gates the whole actions row of earlier turn tails behind
+     [data-actions-reveal="hover"] in hover-capable media; keep it visible on
+     the phone width just like the legacy time-hover gate. */
+  [data-actions-reveal="hover"] [class$="_actions"] {
+    opacity: 1 !important;
+    transition: none !important;
+  }
   /* overflow-wrap / word-break: normal undo the [data-chat-flow]
      overflow-wrap: anywhere inherited from the top of this block — that is
      the rule that let "18:06" break between digits once its box was

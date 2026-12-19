@@ -299,7 +299,9 @@ test('setupTunnel full chain, conflict adoption, failure reasons, and checkDomai
     assert.deepEqual(cfCalls, [['stop-caddy'], ['cf-start', 'fresh-connector-secret']])
     const tokenPath = path.join(home, 'zen-remote-ingress', 'tunnel-token')
     assert.equal(fs.readFileSync(tokenPath, 'utf8'), 'fresh-connector-secret')
-    assert.equal(fs.statSync(tokenPath).mode & 0o777, 0o600)
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(tokenPath).mode & 0o777, 0o600)
+    }
   }
 
   {

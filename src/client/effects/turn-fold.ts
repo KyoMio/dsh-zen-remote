@@ -1,4 +1,5 @@
 import type { ClientContext } from '../compat/types.ts'
+import { CHAT_FLOW_SLOT_SELECTOR, CHAT_RUNNING_SELECTOR } from '../compat/host-contracts.ts'
 import { clientConfig } from '../client-config.ts'
 import { NS } from '../locales.ts'
 
@@ -162,10 +163,25 @@ interface Group {
   steps: number
 }
 
+export function flowRowsContainer(flow: Element): Element {
+  for (const child of flow.children) {
+    if (child.getAttribute('data-slot') === 'conversation.chat.flow') return child
+  }
+  return flow
+}
+
+export function isFlowRowParent(parent: Element | null): boolean {
+  if (parent === null) return false
+  if (parent.matches(FLOW)) return true
+  return parent.matches(CHAT_FLOW_SLOT_SELECTOR)
+    && parent.parentElement !== null
+    && parent.parentElement.matches(FLOW)
+}
+
 function groupsOf(flow: Element): readonly Group[] {
   const groups: Group[] = []
   let current: Group | undefined
-  for (const row of flow.children) {
+  for (const row of flowRowsContainer(flow).children) {
     const kind = row.getAttribute('data-chat-flow-kind')
     if (kind === null) continue
     if (current === undefined || TURN_HEAD_KINDS.has(kind)) {
@@ -210,7 +226,7 @@ export function installTurnFold(ctx: ClientContext): void {
         suppressed = false
         document.documentElement.setAttribute(ACTIVE_ATTR, '')
       }
-      const running = flow.querySelector(':scope > [role="status"]') !== null
+      const running = flow.querySelector(CHAT_RUNNING_SELECTOR) !== null
       const groups = groupsOf(flow)
       const live = new Set<string>()
       const liveItems = new Set<Element>()
@@ -250,8 +266,11 @@ export function installTurnFold(ctx: ClientContext): void {
         stale.removeAttribute(FOLD)
         stale.removeAttribute(OPEN)
       }
+      const rowRoot = flowRowsContainer(flow)
       for (const stale of flow.querySelectorAll(`[${BLANK}]`)) {
-        if (stale.parentElement !== flow || !stale.matches(STEP_SELECTOR)) stale.removeAttribute(BLANK)
+        if ((stale.parentElement !== flow && stale.parentElement !== rowRoot) || !stale.matches(STEP_SELECTOR)) {
+          stale.removeAttribute(BLANK)
+        }
       }
     }
 
@@ -272,7 +291,7 @@ export function installTurnFold(ctx: ClientContext): void {
       }
       for (const row of rows) {
         const parent = row.parentElement
-        if (parent === null || !parent.matches(FLOW)) continue
+        if (!isFlowRowParent(parent)) continue
         if (row.closest(OFFICIAL_GROUP) !== null) continue
         if (row.closest(SIDECHAT) !== null) continue
         const thinks = [...row.querySelectorAll(THINK)]

@@ -31,7 +31,7 @@ docker compose up -d
 docker compose logs -f zr-gateway
 ```
 
-如需锁定版本而非 `latest`，可将 `image:` 改为 `kyomio/zen-remote-gateway:0.1` 或 `kyomio/zen-remote-gateway:0.1.0`。
+如需锁定版本而非 `latest`，可将 `image:` 改为 `kyomio/zen-remote-gateway:0.2` 或 `kyomio/zen-remote-gateway:0.2.7`。
 
 ### 方式二：`docker run` / 本地源码构建
 
@@ -181,7 +181,7 @@ node --experimental-sqlite dist/main.js
 2. **创建虚拟网络**：选好成员上限与准入方式（口令邀请 / 人工审批 / 两者组合）；创建后默认不自动生成邀请链接，需要邀请新设备时在网络概览里点击「生成邀请链接」按需生成一条 `zr-net://…` 邀请链接（纯人工审批网络始终提供无口令入网链接）。
 3. **把邀请链接发给成员**：每台电脑在 `dsh-zen-remote` 插件的配置向导里选「节点端」并粘贴这条链接即可入网；开启人工审批的网络，新设备会出现在控制台的待审批列表里，点批准后自动上线。
 
-插件侧的入网步骤与数据如何加密传输，见主仓库 [../README.zh-CN.md](../README.zh-CN.md) 的「场景 C」与 [../docs/remote-access.md](../docs/remote-access.md) 的「节点端（peer）与虚拟网络组网」。
+插件侧的入网步骤与数据如何加密传输，见主仓库 [../README.zh-CN.md](../README.zh-CN.md) 的「模式 A：节点端虚拟网络互通（`peer`，推荐主推）」与 [../docs/remote-access.md](../docs/remote-access.md) 的「节点端（peer）与虚拟网络组网」。
 
 ---
 

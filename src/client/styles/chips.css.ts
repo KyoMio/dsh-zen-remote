@@ -62,8 +62,10 @@ export const CHIPS_CSS = `/* ---------- chips row + settings entry (S5) --------
     display: none !important;
   }
 
-  /* Home-top settings gear: 44pt touch target, pushed to the row's end by
-     its own auto margin (home-top itself stays a plain flex row). */
+  /* Home-top action buttons: 44pt touch target, pushed to the row's end by
+     auto margin on the first right-side button (home-install only renders in
+     non-standalone mobile browsers; standalone PWA shows home-settings alone). */
+  [data-mobile-nav="home-install"],
   [data-mobile-nav="home-settings"] {
     flex: none;
     display: inline-flex;
@@ -80,6 +82,10 @@ export const CHIPS_CSS = `/* ---------- chips row + settings entry (S5) --------
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
   }
+  [data-mobile-nav="home-install"] + [data-mobile-nav="home-settings"] {
+    margin-left: 0;
+  }
+  [data-mobile-nav="home-install"]:active,
   [data-mobile-nav="home-settings"]:active {
     background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, .06));
     border-radius: 50%;

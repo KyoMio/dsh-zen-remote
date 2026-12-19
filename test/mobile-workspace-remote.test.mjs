@@ -1,0 +1,1288 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import test from 'node:test'
+
+import {
+  buildMobileWorkspaceGroups,
+  resolveMobileTopBarWorkspace,
+  shouldSubscribeRemoteWorkspaceStatus,
+} from '../src/client/mobile-workspace-list.ts'
+import { HOME_CSS } from '../src/client/styles/home.css.ts'
+import { en, zh } from '../src/client/locales.ts'
+import { SESSION_LIST_CACHE_KEY } from '../src/client/session-list-cache.ts'
+
+const ROOT = join(import.meta.dirname, '..')
+const WORKSPACE_TITLE_STORAGE_KEY = 'dsh-mobile-nav.workspace-title'
+
+const SERVER_IDS = {
+  online: 'a1b2c3d4',
+  offline: 'b2c3d4e5',
+  mismatch: 'c3d4e5f6',
+  revoked: 'd4e5f6a7',
+  unpaired: 'e5f6a7b8',
+  missing: 'f6a7b8c9',
+}
+
+function statusView() {
+  return {
+    state: 'online',
+    versionMismatch: false,
+    serverName: 'mac-mini',
+    closed: {},
+    bridgedPlugins: [],
+    servers: {
+      [SERVER_IDS.online]: { state: 'online', versionMismatch: false, serverName: 'mac-mini', bridgedPlugins: [] },
+      [SERVER_IDS.offline]: { state: 'offline', versionMismatch: false, serverName: 'mac-mini', bridgedPlugins: [] },
+      [SERVER_IDS.mismatch]: { state: 'online', versionMismatch: true, serverName: 'mac-mini', bridgedPlugins: [] },
+      [SERVER_IDS.revoked]: { state: 'revoked', versionMismatch: false, serverName: 'mac-mini', bridgedPlugins: [] },
+      [SERVER_IDS.unpaired]: { state: 'unpaired', versionMismatch: false, serverName: 'mac-mini', bridgedPlugins: [] },
+    },
+    hasServersMap: true,
+    asOf: 0,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pure list shaping helpers
+// ---------------------------------------------------------------------------
+
+test('buildMobileWorkspaceGroups splits mixed local/remote lists and localizes the header', () => {
+  const view = statusView()
+  const items = [
+    { workspaceId: 'local-1', title: '本地项目' },
+    { workspaceId: `zr~${SERVER_IDS.online}~ws-1`, title: 'mac-mini · 零星杂活' },
+    { workspaceId: 'local-2', title: '另一个本地' },
+    { workspaceId: `zr~${SERVER_IDS.offline}~ws-2`, title: 'Studio2 · Project A（离线）' },
+  ]
+
+  const zhGroups = buildMobileWorkspaceGroups({ items, statusView: view, lang: 'zh' })
+  assert.deepEqual(zhGroups.local.map((row) => [row.kind, row.workspaceId, row.title]), [
+    ['local', 'local-1', '本地项目'],
+    ['local', 'local-2', '另一个本地'],
+  ])
+  assert.deepEqual(zhGroups.remote.map((row) => row.workspaceId), [
+    `zr~${SERVER_IDS.online}~ws-1`,
+    `zr~${SERVER_IDS.offline}~ws-2`,
+  ])
+  assert.equal(zhGroups.remote[0].kind, 'remote')
+  assert.equal(zhGroups.remote[0].title, 'mac-mini · 零星杂活')
+  assert.equal(zhGroups.remote[0].display.workspaceName, '零星杂活')
+  assert.equal(zhGroups.remote[0].display.hostName, 'mac-mini')
+  assert.equal(zhGroups.remote[0].display.state, 'online')
+  assert.equal(zhGroups.remote[0].display.showStatusLabel, false)
+  assert.equal(zhGroups.remote[1].display.workspaceName, 'Project A')
+  assert.equal(zhGroups.remote[1].display.hostName, 'Studio2')
+  assert.equal(zhGroups.remote[1].display.state, 'offline')
+  assert.deepEqual(zhGroups.remoteHeader, { title: '远程工作区', count: '1 / 2 在线' })
+  assert.deepEqual(zhGroups.localHeader, { title: '本地工作区' })
+
+  const enGroups = buildMobileWorkspaceGroups({ items, statusView: view, lang: 'en' })
+  assert.deepEqual(enGroups.remoteHeader, { title: 'Remote workspaces', count: '1 / 2 online' })
+  assert.deepEqual(enGroups.localHeader, { title: 'Local workspaces' })
+  assert.equal(enGroups.remote[0].display.statusTooltip, 'Online')
+  assert.equal(enGroups.remote[1].display.statusTooltip, 'Offline')
+})
+
+test('buildMobileWorkspaceGroups omits section headers when only one kind or none exist', () => {
+  const localOnly = buildMobileWorkspaceGroups({
+    items: [{ workspaceId: 'local-1', title: '本地项目' }],
+    statusView: undefined,
+    lang: 'zh',
+  })
+  assert.equal(localOnly.local.length, 1)
+  assert.deepEqual(localOnly.remote, [])
+  assert.equal(localOnly.remoteHeader, undefined)
+  assert.equal(localOnly.localHeader, undefined)
+
+  const remoteOnly = buildMobileWorkspaceGroups({
+    items: [{ workspaceId: `zr~${SERVER_IDS.online}~ws-1`, title: 'mac-mini · 远程项目' }],
+    statusView: statusView(),
+    lang: 'zh',
+  })
+  assert.deepEqual(remoteOnly.local, [])
+  assert.equal(remoteOnly.remote.length, 1)
+  assert.deepEqual(remoteOnly.remoteHeader, { title: '远程工作区', count: '1 / 1 在线' })
+  assert.equal(remoteOnly.localHeader, undefined)
+
+  const empty = buildMobileWorkspaceGroups({ items: [], statusView: undefined, lang: 'en' })
+  assert.deepEqual(empty.local, [])
+  assert.deepEqual(empty.remote, [])
+  assert.equal(empty.remoteHeader, undefined)
+  assert.equal(empty.localHeader, undefined)
+})
+
+test('all six remote workspace states resolve their own dot state, tooltip and count', () => {
+  const view = statusView()
+  const items = [
+    { workspaceId: `zr~${SERVER_IDS.online}~ws-online`, title: 'mac-mini · Online WS' },
+    { workspaceId: `zr~${SERVER_IDS.offline}~ws-offline`, title: 'mac-mini · Offline WS（离线）' },
+    { workspaceId: `zr~${SERVER_IDS.mismatch}~ws-mismatch`, title: 'mac-mini · Mismatch WS' },
+    { workspaceId: `zr~${SERVER_IDS.revoked}~ws-revoked`, title: 'mac-mini · Revoked WS' },
+    { workspaceId: `zr~${SERVER_IDS.unpaired}~ws-unpaired`, title: 'mac-mini · Unpaired WS' },
+    { workspaceId: `zr~${SERVER_IDS.missing}~ws-unknown`, title: 'mac-mini · Unknown WS' },
+  ]
+
+  const zhGroups = buildMobileWorkspaceGroups({ items, statusView: view, lang: 'zh' })
+  assert.deepEqual(zhGroups.remote.map((row) => row.display.state), [
+    'online', 'offline', 'mismatch', 'revoked', 'unpaired', 'unknown',
+  ])
+  assert.deepEqual(zhGroups.remote.map((row) => row.display.statusTooltip), [
+    '在线', '离线', '版本有差异', '令牌已吊销', '已解除配对', '未知',
+  ])
+  assert.deepEqual(zhGroups.remoteHeader, { title: '远程工作区', count: '2 / 6 在线' })
+  for (const row of zhGroups.remote) {
+    assert.equal(row.display.showStatusLabel, false)
+    assert.equal(row.display.workspaceName.includes('（'), false)
+  }
+
+  const enGroups = buildMobileWorkspaceGroups({ items, statusView: view, lang: 'en' })
+  assert.deepEqual(enGroups.remote.map((row) => row.display.statusTooltip), [
+    'Online', 'Offline', 'Version mismatch', 'Token revoked', 'Unpaired', 'Unknown',
+  ])
+  assert.deepEqual(enGroups.remoteHeader, { title: 'Remote workspaces', count: '2 / 6 online' })
+})
+
+test('resolveMobileTopBarWorkspace keeps all/local titles and parses cold-start cached virtual titles', () => {
+  const remoteId = `zr~${SERVER_IDS.offline}~ws-1`
+  const all = resolveMobileTopBarWorkspace({
+    selected: 'all',
+    selectedWorkspace: undefined,
+    savedTitle: 'stale saved title',
+    allTitle: '全部',
+    statusView: undefined,
+    lang: 'zh',
+  })
+  assert.equal(all.kind, 'all')
+  assert.equal(all.title, '全部')
+  assert.equal(all.remote, undefined)
+
+  const local = resolveMobileTopBarWorkspace({
+    selected: 'local-1',
+    selectedWorkspace: { workspaceId: 'local-1', title: '本地项目' },
+    savedTitle: '旧标题',
+    allTitle: '全部',
+    statusView: undefined,
+    lang: 'zh',
+  })
+  assert.equal(local.kind, 'local')
+  assert.equal(local.title, '本地项目')
+  assert.equal(local.remote, undefined)
+
+  const localFallback = resolveMobileTopBarWorkspace({
+    selected: 'local-1',
+    selectedWorkspace: undefined,
+    savedTitle: '缓存的本地标题',
+    allTitle: '全部',
+    statusView: undefined,
+    lang: 'zh',
+  })
+  assert.equal(localFallback.kind, 'local')
+  assert.equal(localFallback.title, '缓存的本地标题')
+
+  const localDefault = resolveMobileTopBarWorkspace({
+    selected: 'local-1',
+    selectedWorkspace: undefined,
+    savedTitle: undefined,
+    allTitle: '全部',
+    statusView: undefined,
+    lang: 'zh',
+  })
+  assert.equal(localDefault.title, '全部')
+
+  // Cold start: pinned remote workspace, catalog row not arrived yet, cached
+  // raw title carries the merge annotation — the top bar shows the clean
+  // workspace name, host capsule and status dot without flashing the raw title.
+  const cold = resolveMobileTopBarWorkspace({
+    selected: remoteId,
+    selectedWorkspace: undefined,
+    savedTitle: 'mac-mini · 零星杂活（离线）',
+    allTitle: '全部',
+    statusView: undefined,
+    lang: 'zh',
+  })
+  assert.equal(cold.kind, 'remote')
+  assert.equal(cold.title, '零星杂活')
+  assert.equal(cold.title.includes('mac-mini'), false)
+  assert.equal(cold.title.includes('离线'), false)
+  assert.equal(cold.remote?.workspaceName, '零星杂活')
+  assert.equal(cold.remote?.hostName, 'mac-mini')
+  assert.equal(cold.remote?.state, 'offline')
+  assert.equal(cold.remote?.statusTooltip, '离线')
+
+  // Live status view + English language follow the UI language and override annotation.
+  const liveEn = resolveMobileTopBarWorkspace({
+    selected: remoteId,
+    selectedWorkspace: { workspaceId: remoteId, title: 'mac-mini · 零星杂活' },
+    savedTitle: '旧标题',
+    allTitle: 'All',
+    statusView: statusView(),
+    lang: 'en',
+  })
+  assert.equal(liveEn.kind, 'remote')
+  assert.equal(liveEn.title, '零星杂活')
+  assert.equal(liveEn.remote?.state, 'offline')
+  assert.equal(liveEn.remote?.statusTooltip, 'Offline')
+  assert.equal(liveEn.remote?.showStatusLabel, false)
+
+  const untitled = resolveMobileTopBarWorkspace({
+    selected: remoteId,
+    selectedWorkspace: undefined,
+    savedTitle: undefined,
+    allTitle: '全部',
+    statusView: undefined,
+    lang: 'zh',
+  })
+  assert.equal(untitled.kind, 'remote')
+  assert.equal(untitled.title, '全部')
+})
+
+test('shouldSubscribeRemoteWorkspaceStatus subscribes only when catalog items contain a remote workspace', () => {
+  const remoteId = `zr~${SERVER_IDS.online}~ws-1`
+  const localItems = [{ workspaceId: 'local-1', title: 'Local' }]
+  const mixedItems = [...localItems, { workspaceId: remoteId, title: 'mac-mini · WS' }]
+
+  assert.equal(shouldSubscribeRemoteWorkspaceStatus([]), false)
+  assert.equal(shouldSubscribeRemoteWorkspaceStatus(localItems), false)
+  assert.equal(shouldSubscribeRemoteWorkspaceStatus([{ workspaceId: remoteId, title: 'mac-mini · WS' }]), true)
+  assert.equal(shouldSubscribeRemoteWorkspaceStatus(mixedItems), true)
+  assert.equal(shouldSubscribeRemoteWorkspaceStatus([{ workspaceId: 'zr~bad~ws', title: 'bad' }]), false)
+})
+
+// ---------------------------------------------------------------------------
+// HOME_CSS phone contract
+// ---------------------------------------------------------------------------
+
+function ruleBody(css, selector, label) {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const match = new RegExp(`(?:^|\\n)\\s*${escaped}\\s*\\{([^}]*)\\}`).exec(css)
+  assert.ok(match, `${label}: rule \`${selector}\` is gone`)
+  return match[1].replace(/\/\*[\s\S]*?\*\//g, '')
+}
+
+test('HOME_CSS keeps all remote-workspace styles inside the phone breakpoint with desktop pulse and dark contracts', () => {
+  const phoneStart = HOME_CSS.indexOf('@media (max-width: 767px)')
+  assert.ok(phoneStart > 0)
+  const beforePhone = HOME_CSS.slice(0, phoneStart)
+  const phone = HOME_CSS.slice(phoneStart)
+  const markers = [
+    'ws-switch-name',
+    'ws-item-name',
+    'ws-remote-meta',
+    'ws-remote-host',
+    'ws-remote-status',
+    'ws-remote-dot',
+    'home-sheet-section',
+    'zr-mws-pulse-online',
+  ]
+  for (const marker of markers) {
+    assert.equal(beforePhone.includes(marker), false, `${marker} must not leak outside @media (max-width: 767px)`)
+    assert.equal(phone.includes(marker), true, `${marker} missing from phone block`)
+  }
+  assert.equal(phone.includes(':has('), true, 'phone block already has guarded :has rules; new rules must not nest any')
+  // The new phone section must not introduce nested :has() or multi-level > chains.
+  const added = phone.slice(phone.indexOf('Remote workspace switcher'), phone.indexOf('pulse-online') + 40)
+  assert.equal(added.includes(':has('), false)
+  assert.equal((added.match(/>/g) ?? []).length <= 2, true)
+
+  const meta = ruleBody(phone, '[data-mobile-nav="ws-remote-meta"]', 'phone remote meta')
+  assert.match(meta, /display:\s*inline-flex;/)
+  assert.match(meta, /align-items:\s*center;/)
+  assert.match(meta, /gap:\s*5px;/)
+  assert.match(meta, /margin-right:\s*auto;/)
+  assert.match(meta, /flex:\s*0 0 auto;/)
+  assert.match(meta, /overflow:\s*visible;/)
+  assert.match(meta, /--zr-mws-online-dot:\s*var\(--dsw-alias-state-success-primary,\s*#16a34a\)/)
+  assert.match(meta, /--zr-mws-offline-dot:\s*var\(--dsw-alias-label-tertiary,\s*#9ca3af\)/)
+  assert.match(meta, /--zr-mws-unknown-dot:\s*var\(--dsw-alias-state-warn-primary,\s*#d97706\)/)
+  assert.match(meta, /--zr-mws-error-dot:\s*var\(--dsw-alias-state-error-primary,\s*#dc2626\)/)
+
+  const host = ruleBody(phone, '[data-mobile-nav="ws-remote-host"]', 'phone remote host pill')
+  assert.match(host, /display:\s*inline-block;/)
+  assert.match(host, /vertical-align:\s*middle;/)
+  assert.equal(/display:\s*inline-flex/.test(host), false)
+  assert.match(host, /max-width:\s*112px;/)
+  assert.match(host, /border-radius:\s*999px;/)
+  assert.match(host, /overflow:\s*hidden;/)
+  assert.match(host, /text-overflow:\s*ellipsis;/)
+  assert.match(host, /white-space:\s*nowrap;/)
+  assert.match(host, /border:\s*0\.5px solid var\(--dsw-alias-border-l2/)
+
+  const switchName = ruleBody(phone, '[data-mobile-nav="ws-switch"] > [data-mobile-nav="ws-switch-name"]', 'phone switch name')
+  assert.match(switchName, /flex:\s*0 1 auto;/)
+  assert.match(switchName, /min-width:\s*0;/)
+  assert.match(switchName, /overflow:\s*hidden;/)
+  assert.match(switchName, /text-overflow:\s*ellipsis;/)
+  assert.match(switchName, /white-space:\s*nowrap;/)
+  const switchMeta = ruleBody(phone, '[data-mobile-nav="ws-switch"] > [data-mobile-nav="ws-remote-meta"]', 'phone switch meta')
+  assert.match(switchMeta, /overflow:\s*visible;/)
+  assert.match(phone, /\[data-mobile-nav="ws-switch"\] \[data-mobile-nav="ws-remote-host"\] \{\s*max-width:\s*88px;/)
+
+  const itemName = ruleBody(phone, '[data-mobile-nav="home-sheet-item"] [data-mobile-nav="ws-item-name"]', 'phone sheet item name')
+  assert.match(itemName, /flex:\s*0 1 auto;/)
+  assert.match(itemName, /min-width:\s*0;/)
+  assert.match(itemName, /overflow:\s*hidden;/)
+  assert.match(itemName, /text-overflow:\s*ellipsis;/)
+  assert.match(itemName, /white-space:\s*nowrap;/)
+
+  const status = ruleBody(phone, '[data-mobile-nav="ws-remote-status"]', 'phone remote status')
+  assert.match(status, /display:\s*inline-flex;/)
+  assert.match(status, /flex:\s*0 0 auto;/)
+  assert.match(status, /overflow:\s*visible;/)
+  assert.match(status, /padding:\s*2px;/)
+
+  const dot = ruleBody(phone, '[data-mobile-nav="ws-remote-dot"]', 'phone remote dot')
+  assert.match(dot, /width:\s*6px;/)
+  assert.match(dot, /height:\s*6px;/)
+  assert.match(dot, /border-radius:\s*50%;/)
+
+  const onlineDot = ruleBody(
+    phone,
+    '[data-mobile-nav="ws-remote-status"][data-zr-ws-state="online"] [data-mobile-nav="ws-remote-dot"]',
+    'phone online dot',
+  )
+  assert.match(onlineDot, /background:\s*var\(--zr-mws-online-dot\);/)
+  assert.match(onlineDot, /animation:\s*zr-mws-pulse-online 2\.4s ease-out infinite;/)
+  const unknownDot = ruleBody(
+    phone,
+    '[data-mobile-nav="ws-remote-status"][data-zr-ws-state="unknown"] [data-mobile-nav="ws-remote-dot"]',
+    'phone unknown dot',
+  )
+  assert.match(unknownDot, /background:\s*var\(--zr-mws-unknown-dot\);/)
+  assert.match(unknownDot, /animation:\s*zr-mws-pulse-unknown 2\.2s ease-in-out infinite;/)
+  const mismatchDot = ruleBody(
+    phone,
+    '[data-mobile-nav="ws-remote-status"][data-zr-ws-state="mismatch"] [data-mobile-nav="ws-remote-dot"]',
+    'phone mismatch dot',
+  )
+  assert.match(mismatchDot, /background:\s*var\(--zr-mws-unknown-dot\);/)
+  assert.equal(/animation:/.test(mismatchDot), false)
+  const offlineDot = ruleBody(
+    phone,
+    '[data-mobile-nav="ws-remote-status"][data-zr-ws-state="offline"] [data-mobile-nav="ws-remote-dot"]',
+    'phone offline dot',
+  )
+  assert.match(offlineDot, /background:\s*var\(--zr-mws-offline-dot\);/)
+  const errorDot = ruleBody(
+    phone,
+    '[data-mobile-nav="ws-remote-status"][data-zr-ws-state="revoked"] [data-mobile-nav="ws-remote-dot"],\n  [data-mobile-nav="ws-remote-status"][data-zr-ws-state="unpaired"] [data-mobile-nav="ws-remote-dot"]',
+    'phone revoked/unpaired dot',
+  )
+  assert.match(errorDot, /background:\s*var\(--zr-mws-error-dot\);/)
+
+  assert.match(phone, /@keyframes zr-mws-pulse-online[\s\S]*?box-shadow:\s*0 0 0 0 var\(--zr-mws-online-pulse\);[\s\S]*?box-shadow:\s*0 0 0 4px transparent;/)
+  assert.match(phone, /@keyframes zr-mws-pulse-unknown[\s\S]*?box-shadow:\s*0 0 0 3px var\(--zr-mws-unknown-pulse\);/)
+  assert.match(
+    phone,
+    /@media \(prefers-reduced-motion: reduce\) \{\s*\[data-mobile-nav="ws-remote-status"\]\[data-zr-ws-state="online"\] \[data-mobile-nav="ws-remote-dot"\],\s*\[data-mobile-nav="ws-remote-status"\]\[data-zr-ws-state="unknown"\] \[data-mobile-nav="ws-remote-dot"\] \{\s*animation: none;\s*\}/,
+  )
+
+  const section = ruleBody(phone, '[data-mobile-nav="home-sheet-section"]', 'phone sheet section header')
+  assert.match(section, /display:\s*flex;/)
+  assert.match(section, /justify-content:\s*space-between;/)
+  assert.match(section, /border-top:\s*0\.5px solid var\(--dsw-alias-border-l2/)
+  const firstSection = ruleBody(
+    phone,
+    '[data-mobile-nav="home-sheet-section"][data-zr-ws-first="1"]',
+    'phone sheet first section header',
+  )
+  assert.match(firstSection, /border-top:\s*none;/)
+  assert.equal(beforePhone.includes('data-zr-ws-first'), false)
+  const dim = ruleBody(
+    phone,
+    '[data-mobile-nav="home-sheet-item"][data-zr-ws-state="offline"],\n  [data-mobile-nav="home-sheet-item"][data-zr-ws-state="revoked"],\n  [data-mobile-nav="home-sheet-item"][data-zr-ws-state="unpaired"]',
+    'phone dimmed remote rows',
+  )
+  assert.match(dim, /opacity:\s*0\.72;/)
+  const dimSelected = ruleBody(
+    phone,
+    '[data-mobile-nav="home-sheet-item"][data-selected][data-zr-ws-state="offline"],\n  [data-mobile-nav="home-sheet-item"][data-selected][data-zr-ws-state="revoked"],\n  [data-mobile-nav="home-sheet-item"][data-selected][data-zr-ws-state="unpaired"]',
+    'phone selected dimmed remote rows',
+  )
+  assert.match(dimSelected, /opacity:\s*(0\.9|1);/)
+
+  // Dark theme: all three paths (legacy body marker, resolved html source, system).
+  assert.match(
+    phone,
+    /body\[data-ds-dark-theme\] \[data-mobile-nav="ws-remote-host"\],\s*html\[data-ds-theme-source="dark"\] \[data-mobile-nav="ws-remote-host"\] \{[^}]*#d1d5db[^}]*rgba\(255, 255, 255, 0\.08\)[^}]*rgba\(255, 255, 255, 0\.16\)/,
+  )
+  assert.match(
+    phone,
+    /body\[data-ds-dark-theme\] \[data-mobile-nav="ws-remote-meta"\],\s*html\[data-ds-theme-source="dark"\] \[data-mobile-nav="ws-remote-meta"\] \{[^}]*#22c55e[^}]*#fbbf24[^}]*#f87171/,
+  )
+  assert.match(
+    phone,
+    /body\[data-ds-dark-theme\] \[data-mobile-nav="home-sheet-section"\],\s*html\[data-ds-theme-source="dark"\] \[data-mobile-nav="home-sheet-section"\] \{[^}]*#9ca3af/,
+  )
+  assert.match(
+    phone,
+    /@media \(prefers-color-scheme: dark\) \{\s*html\[data-ds-theme-source="system"\] \[data-mobile-nav="ws-remote-host"\] \{[^}]*#d1d5db/,
+  )
+  assert.match(
+    phone,
+    /@media \(prefers-color-scheme: dark\) \{\s*html\[data-ds-theme-source="system"\] \[data-mobile-nav="ws-remote-host"\] \{[^}]*\}\s*html\[data-ds-theme-source="system"\] \[data-mobile-nav="ws-remote-meta"\] \{[^}]*#22c55e[^}]*#fbbf24[^}]*#f87171/,
+  )
+  assert.match(
+    phone,
+    /@media \(prefers-color-scheme: dark\) \{\s*html\[data-ds-theme-source="system"\] \[data-mobile-nav="home-sheet-section"\] \{[^}]*#9ca3af/,
+  )
+})
+
+// ---------------------------------------------------------------------------
+// MobileHome bundle behavior: rendering + on-demand status subscription
+// ---------------------------------------------------------------------------
+
+function isElement(node) {
+  return node !== null && typeof node === 'object' && 'type' in node && 'props' in node
+}
+
+function normalizeTree(node) {
+  const expand = new Set(['RemoteWorkspaceMeta', 'MobileWorkspaceSheetRows'])
+  if (Array.isArray(node)) return node.flatMap(normalizeTree)
+  if (!isElement(node)) return node
+  if (typeof node.type === 'function' && expand.has(node.type.name)) {
+    return normalizeTree(node.type(node.props))
+  }
+  const props = node.props ?? {}
+  if (Object.prototype.hasOwnProperty.call(props, 'children')) {
+    return { ...node, props: { ...props, children: normalizeTree(props.children) } }
+  }
+  return node
+}
+
+function findAll(node, predicate, out = []) {
+  if (Array.isArray(node)) {
+    for (const child of node) findAll(child, predicate, out)
+    return out
+  }
+  if (!isElement(node)) return out
+  if (predicate(node)) out.push(node)
+  if (node.props && 'children' in node.props) findAll(node.props.children, predicate, out)
+  return out
+}
+
+function findOne(root, predicate) {
+  const all = findAll(root, predicate)
+  assert.ok(all.length >= 1, 'expected rendered element not found')
+  return all[0]
+}
+
+function textOf(node) {
+  if (node === null || node === undefined || typeof node === 'boolean') return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(textOf).join('')
+  if (isElement(node)) return textOf(node.props?.children)
+  return ''
+}
+
+function sameDeps(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (!Object.is(a[i], b[i])) return false
+  }
+  return true
+}
+
+function createHookRuntime() {
+  const hooks = []
+  const syncSlots = []
+  let index = 0
+  let pendingEffects = []
+  const react = {
+    useEffect(fn, deps) {
+      const i = index++
+      pendingEffects.push({ i, fn, deps })
+    },
+    useLayoutEffect() {},
+    useMemo(fn, deps) {
+      const i = index++
+      const prev = hooks[i]
+      if (prev !== undefined && sameDeps(prev.deps, deps)) return prev.value
+      const value = fn()
+      hooks[i] = { deps, value }
+      return value
+    },
+    useRef(init) {
+      const i = index++
+      if (hooks[i] === undefined) hooks[i] = { current: init }
+      return hooks[i]
+    },
+    useState(init) {
+      const i = index++
+      if (hooks[i] === undefined) hooks[i] = { value: typeof init === 'function' ? init() : init }
+      const slot = hooks[i]
+      return [slot.value, (update) => {
+        slot.value = typeof update === 'function' ? update(slot.value) : update
+      }]
+    },
+    useSyncExternalStore(subscribe, getSnapshot) {
+      const i = index++
+      const value = getSnapshot()
+      let slot = hooks[i]
+      if (slot === undefined) {
+        slot = { subscribe, unsubscribe: subscribe(() => {}) }
+        hooks[i] = slot
+        syncSlots.push(slot)
+      } else if (slot.subscribe !== subscribe) {
+        slot.unsubscribe?.()
+        slot.subscribe = subscribe
+        slot.unsubscribe = subscribe(() => {})
+      }
+      return value
+    },
+  }
+  return {
+    react,
+    render(component, props) {
+      index = 0
+      const tree = normalizeTree(component(props))
+      const effects = pendingEffects
+      pendingEffects = []
+      for (const { i, fn, deps } of effects) {
+        const prev = hooks[i]
+        if (prev !== undefined && sameDeps(prev.deps, deps)) continue
+        if (typeof prev?.cleanup === 'function') prev.cleanup()
+        const cleanup = fn()
+        hooks[i] = { deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined }
+      }
+      return tree
+    },
+    cleanup() {
+      for (const slot of syncSlots) slot.unsubscribe?.()
+      syncSlots.length = 0
+      for (const hook of hooks) {
+        if (typeof hook?.cleanup === 'function') {
+          hook.cleanup()
+          hook.cleanup = undefined
+        }
+      }
+      pendingEffects = []
+    },
+  }
+}
+
+function loadMobileHomeModule(runtime, jsxRuntime, windowStub) {
+  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
+  const patched = bundle.replace(
+    '__modules["client/index.js"](__localRequire, module, module.exports);',
+    'return { home: __localRequire("./client/MobileHome.js") };',
+  )
+  const stubs = {
+    react: runtime.react,
+    'react/jsx-runtime': jsxRuntime,
+    '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
+  }
+  let home
+  new Function('window', patched)({
+    ...windowStub,
+    __ModuleLoader__: {
+      load(reg) {
+        home = reg.factory((id) => stubs[id] ?? {}).home
+      },
+    },
+  })
+  assert.equal(typeof home.MobileHome, 'function')
+  return home
+}
+
+function makeJsxRuntime() {
+  return {
+    jsx: (type, props) => ({ type, props }),
+    jsxs: (type, props) => ({ type, props }),
+    Fragment: Symbol('Fragment'),
+  }
+}
+
+function makeBrowserGlobals({ phone = true } = {}) {
+  const listeners = () => {
+    const map = new Map()
+    return {
+      addEventListener(type, fn) {
+        const set = map.get(type) ?? new Set()
+        set.add(fn)
+        map.set(type, set)
+      },
+      removeEventListener(type, fn) {
+        map.get(type)?.delete(fn)
+      },
+    }
+  }
+  const windowStub = {
+    ...listeners(),
+    location: { origin: 'https://example.test', href: 'https://example.test/' },
+    matchMedia(query) {
+      return {
+        matches: phone && query === '(max-width: 767px)',
+        addEventListener() {},
+        removeEventListener() {},
+      }
+    },
+    confirm: () => true,
+    alert: () => {},
+  }
+  const documentStub = {
+    ...listeners(),
+    referrer: '',
+    visibilityState: 'visible',
+    documentElement: { dataset: {} },
+    body: {},
+    head: { appendChild() {}, querySelector: () => null },
+    querySelector: () => null,
+    createElement: () => ({ style: {}, setAttribute() {}, remove() {} }),
+  }
+  return { windowStub, documentStub }
+}
+
+function makeStorage(initial = {}) {
+  const data = new Map(Object.entries(initial))
+  return {
+    data,
+    storage: {
+      getItem: (key) => (data.has(key) ? data.get(key) : null),
+      setItem: (key, value) => { data.set(key, String(value)) },
+      removeItem: (key) => { data.delete(key) },
+    },
+  }
+}
+
+function renderHarness(input) {
+  const { windowStub, documentStub } = makeBrowserGlobals({ phone: input.phone ?? true })
+  const initialStorage = {}
+  if (input.savedTitle !== undefined) initialStorage[WORKSPACE_TITLE_STORAGE_KEY] = input.savedTitle
+  if (input.cachedSessions !== undefined) initialStorage[SESSION_LIST_CACHE_KEY] = JSON.stringify(input.cachedSessions)
+  const { data, storage } = makeStorage(initialStorage)
+  const fetched = []
+  const fetchStub = (url, init) => {
+    if (url === '/_dsh/mobile-nav/client-config') return Promise.resolve({ ok: false })
+    fetched.push({ url, init })
+    if (url === '/_dsh/zen-remote/client/remote-status' && input.remoteStatusBody !== undefined) {
+      const body = input.remoteStatusBody
+      return Promise.resolve({ ok: true, json: async () => body })
+    }
+    return Promise.resolve({ ok: false })
+  }
+  const prevDocument = globalThis.document
+  const prevLocalStorage = globalThis.localStorage
+  const prevFetch = globalThis.fetch
+  const prevHistory = globalThis.history
+  const prevLocation = globalThis.location
+  const realSetTimeout = globalThis.setTimeout
+  const realClearTimeout = globalThis.clearTimeout
+  let timerClock = 0
+  let nextTimerId = 1
+  const fakeTimers = new Map()
+  globalThis.setTimeout = (fn, ms = 0, ...args) => {
+    if (typeof ms === 'number' && ms >= 1000) {
+      const id = nextTimerId++
+      fakeTimers.set(id, { due: timerClock + ms, fn, args })
+      return id
+    }
+    return realSetTimeout(fn, ms, ...args)
+  }
+  globalThis.clearTimeout = (id) => {
+    if (fakeTimers.delete(id)) return
+    return realClearTimeout(id)
+  }
+  Object.defineProperty(globalThis, 'document', { value: documentStub, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true, writable: true })
+  globalThis.fetch = fetchStub
+  Object.defineProperty(globalThis, 'location', { value: { href: 'https://example.test/' }, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'history', {
+    value: {
+      pushed: [],
+      pushState(state, _title, url) { this.pushed.push({ state, url }) },
+      back() {},
+    },
+    configurable: true,
+    writable: true,
+  })
+
+  const runtime = createHookRuntime()
+  const home = loadMobileHomeModule(runtime, makeJsxRuntime(), windowStub)
+  const storeState = { view: 'home', workspace: input.selected ?? 'all' }
+  const actions = {
+    filters: [],
+    filter(value) {
+      this.filters.push(value)
+      storeState.workspace = value
+    },
+    show() {},
+  }
+  const started = []
+  const sessionsSnapshot = input.sessions ?? { ids: [], byId: {}, phase: 'ready' }
+  const workspacesSnapshot = {
+    items: input.workspaces ?? [],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+    state: 'idle',
+    phase: input.workspacesPhase ?? 'ready',
+    error: null,
+  }
+  const locale = input.lang === 'en' ? en : zh
+  const props = {
+    useStore: (sel) => sel(storeState),
+    useSessions: (sel) => sel(sessionsSnapshot),
+    useWorkspaces: (sel) => sel(workspacesSnapshot),
+    useSessionPendingInteraction: (sel) => sel(new Map()),
+    useConnectionState: (sel) => sel('connected'),
+    actions,
+    openSession() {},
+    startSession(id) { started.push(id) },
+    downloadSessionLog() {},
+    archiveSession: async () => {},
+    t: (key) => locale[key] ?? key,
+  }
+  const render = () => runtime.render(home.MobileHome, props)
+  const advanceTime = (ms) => {
+    const target = timerClock + ms
+    for (;;) {
+      let next = null
+      for (const [id, timer] of fakeTimers) {
+        if (timer.due <= target && (next === null || timer.due < next[1].due)) next = [id, timer]
+      }
+      if (next === null) break
+      fakeTimers.delete(next[0])
+      timerClock = next[1].due
+      next[1].fn(...next[1].args)
+    }
+    timerClock = target
+  }
+  const cleanup = () => {
+    runtime.cleanup()
+    fakeTimers.clear()
+    globalThis.setTimeout = realSetTimeout
+    globalThis.clearTimeout = realClearTimeout
+    if (prevDocument === undefined) delete globalThis.document
+    else Object.defineProperty(globalThis, 'document', { value: prevDocument, configurable: true, writable: true })
+    if (prevLocalStorage === undefined) delete globalThis.localStorage
+    else Object.defineProperty(globalThis, 'localStorage', { value: prevLocalStorage, configurable: true, writable: true })
+    if (prevFetch === undefined) delete globalThis.fetch
+    else globalThis.fetch = prevFetch
+    if (prevHistory === undefined) delete globalThis.history
+    else Object.defineProperty(globalThis, 'history', { value: prevHistory, configurable: true, writable: true })
+    if (prevLocation === undefined) delete globalThis.location
+    else Object.defineProperty(globalThis, 'location', { value: prevLocation, configurable: true, writable: true })
+  }
+  return { render, cleanup, fetched, actions, data, started, windowStub, home, workspacesSnapshot, sessionsSnapshot, advanceTime }
+}
+
+const WS_ITEM = (workspaceId, title, sessionIds = []) => ({
+  workspaceId,
+  path: `/tmp/${workspaceId}`,
+  title,
+  sessionIds,
+  createdAt: '',
+  updatedAt: '',
+})
+
+const SESSION_ROW = (id, displayTitle, updatedAt = 1000) => ({
+  id,
+  title: displayTitle,
+  displayTitle,
+  running: false,
+  blank: false,
+  updatedAt,
+})
+
+const byMobileNav = (nav) => (node) => node.props?.['data-mobile-nav'] === nav
+const homeRowTitles = (tree) => findAll(
+  tree,
+  (node) => typeof node.type === 'function' && node.type.name === 'SwipeRow',
+).map((swipe) => textOf(findOne(swipe.props.children(() => {}), byMobileNav('home-row-title'))))
+
+test('MobileHome local-only: no remote-status request, no remote section header, plain switcher', () => {
+  const harness = renderHarness({
+    selected: 'all',
+    workspaces: [
+      WS_ITEM('local-1', '本地项目'),
+      WS_ITEM('local-2', '另一个本地'),
+    ],
+  })
+  try {
+    const tree = harness.render()
+    assert.equal(harness.fetched.length, 0, 'local-only host must not open remote-status request')
+    const wsSwitch = findOne(tree, byMobileNav('ws-switch'))
+    const switchText = textOf(wsSwitch)
+    assert.equal(switchText, '全部')
+    assert.equal(findAll(wsSwitch, byMobileNav('ws-remote-meta')).length, 0)
+
+    // Opening the switcher drawer: all row + local rows only, no remote header.
+    wsSwitch.props.onClick()
+    const sheetTree = harness.render()
+    const items = findAll(sheetTree, byMobileNav('home-sheet-item'))
+    assert.deepEqual(items.map((el) => textOf(el)), ['全部', '本地项目', '另一个本地'])
+    assert.equal(findAll(sheetTree, byMobileNav('home-sheet-section')).length, 0)
+    assert.equal(findAll(sheetTree, byMobileNav('ws-remote-meta')).length, 0)
+    assert.equal(harness.fetched.length, 0)
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MobileHome mixed: subscribes to remote status, renders shared rows, header, capsule and pulse dot', () => {
+  const remoteId = `zr~${SERVER_IDS.offline}~ws-1`
+  const local1 = WS_ITEM('local-1', '本地项目')
+  const remote = WS_ITEM(remoteId, 'mac-mini · 零星杂活（离线）')
+  const harness = renderHarness({
+    selected: 'all',
+    workspaces: [local1, remote],
+  })
+  try {
+    const tree = harness.render()
+    assert.equal(harness.fetched.length, 1, 'remote workspace item opens one status subscription refresh')
+    assert.equal(harness.fetched[0].url, '/_dsh/zen-remote/client/remote-status')
+
+    // Open new-session workspace drawer via the FAB (2 workspaces, none selected).
+    findOne(tree, byMobileNav('home-fab')).props.onClick()
+    const sheetTree = harness.render()
+    assert.equal(textOf(findOne(sheetTree, byMobileNav('home-sheet-title'))), '选择工作区开始')
+    const items = findAll(sheetTree, byMobileNav('home-sheet-item'))
+    assert.deepEqual(items.map((el) => textOf(el)), ['零星杂活mac-mini', '本地项目'])
+    const groups = findAll(sheetTree, (node) => node.props?.role === 'group')
+    assert.equal(groups.length, 2)
+    assert.equal(groups[0].props['aria-labelledby'], 'zr-mws-section-remote')
+    assert.equal(groups[1].props['aria-labelledby'], 'zr-mws-section-local')
+    const sections = findAll(sheetTree, byMobileNav('home-sheet-section'))
+    assert.equal(sections.length, 2)
+    assert.equal(sections[0].props['data-zr-ws-section'], 'remote')
+    assert.equal(sections[0].props['data-zr-ws-first'], '1')
+    assert.equal(findOne(sections[0], byMobileNav('home-sheet-section-title')).props.id, 'zr-mws-section-remote')
+    assert.equal(textOf(findOne(sections[0], byMobileNav('home-sheet-section-title'))), '远程工作区')
+    assert.equal(textOf(findOne(sections[0], byMobileNav('home-sheet-section-count'))), '0 / 1 在线')
+    assert.equal(findAll(sections[0], (node) => node.type === 'button').length, 0)
+    assert.equal(sections[1].props['data-zr-ws-section'], 'local')
+    assert.equal(sections[1].props['data-zr-ws-first'], undefined)
+    assert.equal(findOne(sections[1], byMobileNav('home-sheet-section-title')).props.id, 'zr-mws-section-local')
+    assert.equal(textOf(findOne(sections[1], byMobileNav('home-sheet-section-title'))), '本地工作区')
+    assert.equal(findAll(sections[1], byMobileNav('home-sheet-section-count')).length, 0)
+    assert.equal(findAll(sections[1], (node) => node.type === 'button').length, 0)
+
+    const remoteRow = items[0]
+    assert.equal(remoteRow.props['data-zr-ws-state'], 'offline')
+    const name = findOne(remoteRow, byMobileNav('ws-item-name'))
+    assert.equal(textOf(name), '零星杂活')
+    const meta = findOne(remoteRow, byMobileNav('ws-remote-meta'))
+    assert.equal(meta.props['data-zr-ws-state'], 'offline')
+    const host = findOne(meta, byMobileNav('ws-remote-host'))
+    assert.equal(textOf(host), 'mac-mini')
+    const status = findOne(meta, byMobileNav('ws-remote-status'))
+    assert.equal(status.props['data-zr-ws-state'], 'offline')
+    assert.equal(status.props.role, 'img')
+    assert.equal(status.props['aria-label'], '离线')
+    assert.equal(status.props.title, '离线')
+    assert.equal(textOf(status), '', 'status dot must not render a visible text label')
+    assert.equal(textOf(remoteRow).includes('离线'), false)
+    assert.equal(findOne(status, byMobileNav('ws-remote-dot')).props['aria-hidden'], 'true')
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MobileHome filter drawer: remote row keeps capsule/dot, selected state and raw-title persistence', async () => {
+  const remoteId = `zr~${SERVER_IDS.missing}~ws-2`
+  const harness = renderHarness({
+    selected: remoteId,
+    workspaces: [
+      WS_ITEM('local-1', '本地项目'),
+      WS_ITEM(remoteId, 'mac-mini · 未知工作区'),
+    ],
+    savedTitle: 'mac-mini · 未知工作区',
+    remoteStatusBody: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: 'mac-mini',
+      servers: {},
+    },
+  })
+  try {
+    harness.render()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const tree = harness.render()
+    assert.equal(harness.fetched.length, 1, 'catalog containing a remote workspace subscribes to status')
+    const wsSwitch = findOne(tree, byMobileNav('ws-switch'))
+    assert.equal(textOf(findOne(wsSwitch, byMobileNav('ws-switch-name'))), '未知工作区')
+    const topMeta = findOne(wsSwitch, byMobileNav('ws-remote-meta'))
+    assert.equal(topMeta.props['data-zr-ws-state'], 'unknown')
+    const topStatus = findOne(topMeta, byMobileNav('ws-remote-status'))
+    assert.equal(topStatus.props['data-zr-ws-state'], 'unknown')
+    assert.equal(topStatus.props['aria-label'], '未知')
+    assert.equal(textOf(topStatus), '')
+
+    wsSwitch.props.onClick()
+    const sheetTree = harness.render()
+    const items = findAll(sheetTree, byMobileNav('home-sheet-item'))
+    assert.deepEqual(items.map((el) => textOf(el)), ['全部', '未知工作区mac-mini', '本地项目'])
+    assert.equal(items[1].props['data-selected'], '', 'selected remote row keeps its highlight marker')
+    assert.equal(items[1].props['data-zr-ws-state'], 'unknown')
+    const sections = findAll(sheetTree, byMobileNav('home-sheet-section'))
+    assert.equal(sections.length, 2)
+    assert.equal(sections[0].props['data-zr-ws-section'], 'remote')
+    assert.equal(sections[0].props['data-zr-ws-first'], undefined, 'filter drawer keeps the top divider below 全部')
+    assert.equal(textOf(findOne(sections[0], byMobileNav('home-sheet-section-count'))), '0 / 1 在线')
+    assert.equal(sections[1].props['data-zr-ws-section'], 'local')
+    assert.equal(textOf(findOne(sections[1], byMobileNav('home-sheet-section-title'))), '本地工作区')
+    assert.equal(findAll(sections[1], byMobileNav('home-sheet-section-count')).length, 0)
+
+    // Selecting the remote row persists the raw merged title for cold-start parsing.
+    items[1].props.onClick()
+    assert.deepEqual(harness.actions.filters, [remoteId])
+    assert.equal(harness.data.get(WORKSPACE_TITLE_STORAGE_KEY), 'mac-mini · 未知工作区')
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MobileHome remote-only: omits the local divider in both drawers', () => {
+  const remoteId1 = `zr~${SERVER_IDS.online}~ws-only-1`
+  const remoteId2 = `zr~${SERVER_IDS.offline}~ws-only-2`
+  const harness = renderHarness({
+    selected: 'all',
+    workspaces: [
+      WS_ITEM(remoteId1, 'mac-mini · 远程一', ['remote-s1']),
+      WS_ITEM(remoteId2, 'mac-mini · 远程二（离线）', ['remote-s2']),
+    ],
+    sessions: {
+      ids: ['remote-s1', 'remote-s2'],
+      byId: {
+        'remote-s1': SESSION_ROW('remote-s1', '远程会话一'),
+        'remote-s2': SESSION_ROW('remote-s2', '远程会话二'),
+      },
+      phase: 'ready',
+    },
+  })
+  try {
+    const tree = harness.render()
+    findOne(tree, byMobileNav('ws-switch')).props.onClick()
+    const filterSheet = harness.render()
+    const filterSections = findAll(filterSheet, byMobileNav('home-sheet-section'))
+    assert.equal(filterSections.length, 1)
+    assert.equal(filterSections[0].props['data-zr-ws-section'], 'remote')
+    assert.equal(filterSections[0].props['data-zr-ws-first'], undefined)
+    assert.deepEqual(
+      findAll(filterSheet, byMobileNav('home-sheet-item')).map((el) => textOf(el)),
+      ['全部', '远程一mac-mini', '远程二mac-mini'],
+    )
+
+    findOne(filterSheet, byMobileNav('home-sheet-mask')).props.onClick()
+    const closed = harness.render()
+    findOne(closed, byMobileNav('home-fab')).props.onClick()
+    const newSessionSheet = harness.render()
+    const newSections = findAll(newSessionSheet, byMobileNav('home-sheet-section'))
+    assert.equal(newSections.length, 1)
+    assert.equal(newSections[0].props['data-zr-ws-section'], 'remote')
+    assert.equal(newSections[0].props['data-zr-ws-first'], '1')
+    assert.equal(findAll(newSessionSheet, (node) => node.props?.role === 'group').length, 1)
+    assert.deepEqual(
+      findAll(newSessionSheet, byMobileNav('home-sheet-item')).map((el) => textOf(el)),
+      ['远程一mac-mini', '远程二mac-mini'],
+    )
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MobileHome cold start: cached raw remote title resolves to clean name + host capsule without flashing', () => {
+  const remoteId = `zr~${SERVER_IDS.offline}~ws-1`
+  const harness = renderHarness({
+    selected: remoteId,
+    workspaces: [],
+    workspacesPhase: 'pending',
+    savedTitle: 'mac-mini · 零星杂活（离线）',
+    lang: 'en',
+  })
+  try {
+    const tree = harness.render()
+    assert.equal(harness.fetched.length, 0, 'cached remote selection alone must not open a remote-status request')
+    const wsSwitch = findOne(tree, byMobileNav('ws-switch'))
+    const name = findOne(wsSwitch, byMobileNav('ws-switch-name'))
+    assert.equal(textOf(name), '零星杂活')
+    assert.equal(textOf(wsSwitch).includes('mac-mini ·'), false)
+    assert.equal(textOf(wsSwitch).includes('（离线）'), false)
+    const meta = findOne(wsSwitch, byMobileNav('ws-remote-meta'))
+    assert.equal(meta.props['data-zr-ws-state'], 'offline')
+    assert.equal(textOf(findOne(meta, byMobileNav('ws-remote-host'))), 'mac-mini')
+    const status = findOne(meta, byMobileNav('ws-remote-status'))
+    assert.equal(status.props['aria-label'], 'Offline')
+    assert.equal(textOf(status), '')
+    // Once the remote workspace arrives in the catalog the status subscription starts.
+    harness.workspacesSnapshot.items = [WS_ITEM(remoteId, 'mac-mini · 零星杂活（离线）')]
+    harness.workspacesSnapshot.phase = 'ready'
+    const arrived = harness.render()
+    assert.equal(harness.fetched.length, 1, 'remote workspace arrival opens the status subscription')
+    assert.equal(harness.fetched[0].url, '/_dsh/zen-remote/client/remote-status')
+    assert.equal(textOf(findOne(arrived, byMobileNav('ws-switch-name'))), '零星杂活')
+    // All/local switcher keeps the original plain span + chevron shape.
+    const allHarness = renderHarness({
+      selected: 'all',
+      workspaces: [WS_ITEM('local-1', '本地项目')],
+    })
+    try {
+      const allTree = allHarness.render()
+      const allSwitch = findOne(allTree, byMobileNav('ws-switch'))
+      assert.equal(findAll(allSwitch, byMobileNav('ws-switch-name')).length, 0)
+      assert.equal(findAll(allSwitch, byMobileNav('ws-remote-meta')).length, 0)
+      assert.equal(allHarness.fetched.length, 0)
+    } finally {
+      allHarness.cleanup()
+    }
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MobileHome remote arrival grace: waits across the local baseline gap, keeps selection on arrival, resets on expiry', () => {
+  const remoteId = `zr~${SERVER_IDS.offline}~ws-grace`
+  const local = WS_ITEM('local-1', '本地项目')
+  const remote = WS_ITEM(remoteId, 'mac-mini · 零星杂活（离线）')
+
+  const arriving = renderHarness({
+    selected: remoteId,
+    workspaces: [local],
+    workspacesPhase: 'ready',
+    savedTitle: 'mac-mini · 零星杂活（离线）',
+  })
+  try {
+    assert.equal(arriving.home.REMOTE_WORKSPACE_ARRIVAL_GRACE_MS, 3000)
+    let tree = arriving.render()
+    assert.equal(arriving.actions.filters.includes('all'), false, 'remote selection survives the baseline gap')
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch-name'))), '零星杂活')
+    assert.equal(arriving.fetched.length, 0, 'local-only catalog does not subscribe')
+
+    // Still inside the grace window: no fallback yet.
+    arriving.advanceTime(1000)
+    tree = arriving.render()
+    assert.equal(arriving.actions.filters.includes('all'), false)
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch-name'))), '零星杂活')
+
+    // The delayed remote upsert arrives before expiry: selection stays and the timer is cleared.
+    arriving.workspacesSnapshot.items = [local, remote]
+    tree = arriving.render()
+    assert.equal(arriving.actions.filters.includes('all'), false)
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch-name'))), '零星杂活')
+    assert.equal(arriving.fetched.length, 1, 'remote arrival enables the status subscription')
+    arriving.advanceTime(5000)
+    tree = arriving.render()
+    assert.equal(arriving.actions.filters.includes('all'), false, 'arrived workspace cancels the pending reset timer')
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch-name'))), '零星杂活')
+  } finally {
+    arriving.cleanup()
+  }
+
+  const expiring = renderHarness({
+    selected: remoteId,
+    workspaces: [local],
+    workspacesPhase: 'ready',
+    savedTitle: 'mac-mini · 零星杂活（离线）',
+  })
+  try {
+    let tree = expiring.render()
+    assert.equal(expiring.actions.filters.length, 0)
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch-name'))), '零星杂活')
+    expiring.advanceTime(2999)
+    tree = expiring.render()
+    assert.equal(expiring.actions.filters.length, 0, 'still waiting one millisecond before expiry')
+    expiring.advanceTime(1)
+    tree = expiring.render()
+    assert.deepEqual(expiring.actions.filters, ['all'], 'grace expiry resets the missing remote workspace to all')
+    tree = expiring.render()
+    assert.equal(findAll(tree, byMobileNav('ws-switch-name')).length, 0)
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch'))), '全部')
+    assert.equal(expiring.fetched.length, 0)
+  } finally {
+    expiring.cleanup()
+  }
+
+  // Local pinned workspaces keep the immediate fallback (no grace timer).
+  const localMissing = renderHarness({
+    selected: 'local-gone',
+    workspaces: [local],
+    workspacesPhase: 'ready',
+    savedTitle: '缓存本地标题',
+  })
+  try {
+    const tree = localMissing.render()
+    assert.deepEqual(localMissing.actions.filters, ['all'], 'missing local workspace resets immediately')
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch'))), '全部')
+  } finally {
+    localMissing.cleanup()
+  }
+})
+
+test('MobileHome remote arrival grace: hides local rows, waits busy without empty state, and gates the FAB', () => {
+  const remoteId = `zr~${SERVER_IDS.offline}~ws-grace-ui`
+  const local = WS_ITEM('local-1', '本地项目', ['local-s1'])
+  const harness = renderHarness({
+    selected: remoteId,
+    workspaces: [local],
+    workspacesPhase: 'ready',
+    savedTitle: 'mac-mini · 零星杂活（离线）',
+    sessions: {
+      ids: ['local-s1'],
+      byId: { 'local-s1': SESSION_ROW('local-s1', '本地会话') },
+      phase: 'ready',
+    },
+  })
+  try {
+    let tree = harness.render()
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch-name'))), '零星杂活')
+    assert.deepEqual(homeRowTitles(tree), [], 'local sessions must not show under a pinned remote workspace title')
+    assert.equal(findOne(tree, byMobileNav('home')).props['aria-busy'], true)
+    assert.equal(findAll(tree, byMobileNav('home-empty')).length, 0, 'grace wait must not flash the empty state')
+
+    findOne(tree, byMobileNav('home-fab')).props.onClick()
+    assert.equal(harness.started.length, 0, 'FAB must not silently start a session in the local workspace during grace')
+    tree = harness.render()
+    assert.equal(textOf(findOne(tree, byMobileNav('home-sheet-title'))), '选择工作区开始')
+    assert.deepEqual(
+      findAll(tree, byMobileNav('home-sheet-item')).map((item) => textOf(item)),
+      ['本地项目'],
+    )
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MobileHome remote arrival grace: shows only cached sessions matching the pinned remote workspace and preserves the cache', () => {
+  const remoteId = `zr~${SERVER_IDS.offline}~ws-grace-cache`
+  const local = WS_ITEM('local-1', '本地项目', ['local-s1'])
+  const cachedSessions = [
+    { id: 'cached-remote', displayTitle: '远程缓存会话', updatedAt: 5000, workspaceIds: [remoteId] },
+    { id: 'cached-local', displayTitle: '本地缓存会话', updatedAt: 6000, workspaceIds: ['local-1'] },
+  ]
+  const harness = renderHarness({
+    selected: remoteId,
+    workspaces: [local],
+    workspacesPhase: 'ready',
+    savedTitle: 'mac-mini · 零星杂活（离线）',
+    cachedSessions,
+    sessions: {
+      ids: ['local-s1'],
+      byId: { 'local-s1': SESSION_ROW('local-s1', '本地会话') },
+      phase: 'ready',
+    },
+  })
+  try {
+    const tree = harness.render()
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch-name'))), '零星杂活')
+    assert.deepEqual(homeRowTitles(tree), ['远程缓存会话'])
+    assert.equal(findOne(tree, byMobileNav('home')).props['aria-busy'], false)
+    assert.deepEqual(
+      JSON.parse(harness.data.get(SESSION_LIST_CACHE_KEY)).map((row) => row.id),
+      ['cached-remote', 'cached-local'],
+      'waiting for the remote workspace must not overwrite the cached catalog with local-only rows',
+    )
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MobileHome remote arrival: rows and FAB switch to the arrived remote workspace', () => {
+  const remoteId = `zr~${SERVER_IDS.offline}~ws-arrived`
+  const local = WS_ITEM('local-1', '本地项目', ['local-s1'])
+  const remote = WS_ITEM(remoteId, 'mac-mini · 零星杂活（离线）', ['remote-s1'])
+  const harness = renderHarness({
+    selected: remoteId,
+    workspaces: [local],
+    workspacesPhase: 'ready',
+    savedTitle: 'mac-mini · 零星杂活（离线）',
+    sessions: {
+      ids: ['remote-s1', 'local-s1'],
+      byId: {
+        'local-s1': SESSION_ROW('local-s1', '本地会话', 2000),
+        'remote-s1': SESSION_ROW('remote-s1', '远程会话', 3000),
+      },
+      phase: 'ready',
+    },
+  })
+  try {
+    let tree = harness.render()
+    assert.deepEqual(homeRowTitles(tree), [])
+
+    harness.workspacesSnapshot.items = [local, remote]
+    tree = harness.render()
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch-name'))), '零星杂活')
+    assert.deepEqual(homeRowTitles(tree), ['远程会话'])
+    assert.equal(findOne(tree, byMobileNav('home')).props['aria-busy'], false)
+
+    findOne(tree, byMobileNav('home-fab')).props.onClick()
+    assert.deepEqual(harness.started, [remoteId], 'FAB starts a session in the arrived remote workspace')
+    tree = harness.render()
+    assert.equal(findAll(tree, byMobileNav('home-sheet-title')).length, 0)
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MobileHome remote arrival grace expiry falls back to all and shows local rows', () => {
+  const remoteId = `zr~${SERVER_IDS.offline}~ws-expired`
+  const local = WS_ITEM('local-1', '本地项目', ['local-s1'])
+  const harness = renderHarness({
+    selected: remoteId,
+    workspaces: [local],
+    workspacesPhase: 'ready',
+    savedTitle: 'mac-mini · 零星杂活（离线）',
+    sessions: {
+      ids: ['local-s1'],
+      byId: { 'local-s1': SESSION_ROW('local-s1', '本地会话') },
+      phase: 'ready',
+    },
+  })
+  try {
+    let tree = harness.render()
+    assert.deepEqual(homeRowTitles(tree), [])
+    harness.advanceTime(2999)
+    tree = harness.render()
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch-name'))), '零星杂活')
+    assert.deepEqual(homeRowTitles(tree), [])
+
+    harness.advanceTime(1)
+    harness.render()
+    tree = harness.render()
+    assert.deepEqual(harness.actions.filters, ['all'])
+    assert.equal(textOf(findOne(tree, byMobileNav('ws-switch'))), '全部')
+    assert.equal(findAll(tree, byMobileNav('ws-switch-name')).length, 0)
+    assert.deepEqual(homeRowTitles(tree), ['本地会话'])
+    assert.equal(findOne(tree, byMobileNav('home')).props['aria-busy'], false)
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MobileHome desktop browser (phone=false) never resets workspace selection or overwrites the cached title', () => {
+  const remoteId = `zr~${SERVER_IDS.offline}~ws-desktop`
+  const local = WS_ITEM('local-1', '本地项目', ['local-s1'])
+
+  const missingRemote = renderHarness({
+    phone: false,
+    selected: remoteId,
+    workspaces: [local],
+    workspacesPhase: 'ready',
+    savedTitle: 'mac-mini · 零星杂活（离线）',
+  })
+  try {
+    assert.equal(missingRemote.render(), null)
+    missingRemote.advanceTime(3000)
+    assert.equal(missingRemote.render(), null)
+    assert.equal(missingRemote.actions.filters.length, 0, 'desktop browser must not reset the phone workspace selection')
+    assert.equal(missingRemote.data.get(WORKSPACE_TITLE_STORAGE_KEY), 'mac-mini · 零星杂活（离线）')
+  } finally {
+    missingRemote.cleanup()
+  }
+
+  const existingWorkspace = renderHarness({
+    phone: false,
+    selected: 'local-1',
+    workspaces: [local],
+    workspacesPhase: 'ready',
+    savedTitle: '手机端缓存标题',
+  })
+  try {
+    assert.equal(existingWorkspace.render(), null)
+    existingWorkspace.advanceTime(3000)
+    assert.equal(existingWorkspace.render(), null)
+    assert.equal(existingWorkspace.actions.filters.length, 0)
+    assert.equal(existingWorkspace.data.get(WORKSPACE_TITLE_STORAGE_KEY), '手机端缓存标题', 'desktop browser must not overwrite the cached title')
+  } finally {
+    existingWorkspace.cleanup()
+  }
+})

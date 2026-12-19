@@ -39,7 +39,8 @@ declare module '@deepseek-ai/cordis' {
     'loader/volatile-update'(paths: string[][]): void
   }
 }
-import { readFileConfig, resolveConfig, unwrapVolatile, servesRole, connectsRole } from './config.js'
+import { readFileConfig, resolveConfig, unwrapVolatile, servesRole, connectsRole, classifyVapidSubject, isRoutableVapidSubject, vapidSubjectFromEmail } from './config.js'
+import type { VapidSubjectStatus } from './config.js'
 import { createActivityTracker, createParentIndex, seedParentIndexFromSnapshots, startSweeper, type PersistedSessionSnapshot } from './activity.js'
 import { ADMIN_ROUTE_PREFIX, admitRejectionCode, createAdminHandler } from './admin-routes.js'
 import type { AdminHandlerOptions, SessionQueryLike } from './admin-routes.js'
@@ -52,11 +53,13 @@ import { startRestartWatcher } from './restart-watcher.js'
 import { handleShareExport, SHARE_EXPORT_ROUTE } from './share-export.js'
 import { createShareStore } from './share-store.js'
 import { createRelayPool } from './relay-pool.js'
-import { ensurePeerIdentity, readPeerNetwork } from './state-store.js'
+import { clearPairingOAuthIfMatches, ensurePeerIdentity, readPairingOAuth, readPeerNetwork, writePairingOAuth } from './state-store.js'
 import { OFFICIAL_PAIRING_ORIGIN } from './official-pairing-origin.js'
 import type { RelayPool } from './relay-pool.js'
 import { createPeerEngine } from './peer/engine.js'
 import type { PeerEngine } from './peer/engine.js'
+import { PairingOAuthClient } from './peer/pairing-oauth.js'
+import type { PairingOAuthStorage } from './peer/pairing-oauth.js'
 import { HostedDirectBridge, type HostedDirectSignalRequest, type HostedDirectSignalResponse } from './hosted-pwa/direct-bridge.js'
 import { HostedPwaManager, isOfficialGatewayOrigin } from './hosted-pwa/manager.js'
 import type { HostedPwaGuidance } from './hosted-pwa/guidance.js'
@@ -124,7 +127,7 @@ export type { BridgeDeclaration, ZenRemoteService } from './plugin-bridge.js'
 // plugin row's public surface stays on the main entry. The same-origin gate
 // moved to src/http.ts next to the response envelope (T14) but its export
 // stays here for test/upload-endpoint.test.mjs.
-export { Config, resolveRole, servesRole, connectsRole } from './config.js'
+export { Config, resolveRole, servesRole, connectsRole, isRoutableVapidSubject, classifyVapidSubject, vapidSubjectFromEmail } from './config.js'
 export { sameOriginPost } from './http.js'
 
 // The two sub-plugin entries the host role loads. They ship as plain .mjs at
@@ -256,6 +259,42 @@ export function getBridgeRegistry(): BridgeRegistry | undefined {
   return bridgeRegistry
 }
 
+interface SharedPairingClientEntry {
+  client: PairingOAuthClient
+  refs: number
+}
+const sharedPairingClients = new Map<string, SharedPairingClientEntry>()
+
+/** MF-03: overlapping apply() rows (hot reload) share ONE credential manager
+ * per normalized state file; the client is disposed only when the last row
+ * generation releases it. */
+function acquireSharedPairingClient(
+  stateFile: string,
+  storage: PairingOAuthStorage,
+): { client: PairingOAuthClient; release: () => void } {
+  let entry = sharedPairingClients.get(stateFile)
+  if (entry === undefined) {
+    entry = { client: new PairingOAuthClient((url, init) => fetch(url, init), storage), refs: 0 }
+    sharedPairingClients.set(stateFile, entry)
+  }
+  entry.refs += 1
+  const owned = entry
+  let released = false
+  return {
+    client: owned.client,
+    release: () => {
+      if (released) return
+      released = true
+      const current = sharedPairingClients.get(stateFile)
+      if (current !== owned) return
+      owned.refs -= 1
+      if (owned.refs > 0) return
+      sharedPairingClients.delete(stateFile)
+      owned.client.dispose()
+    },
+  }
+}
+
 /** Host half config. Every field below arrives through the loader as a
  * volatile live reference — a `{ get() }` wrapper over the stored value, not
  * the value itself (src/config.ts explains why every field is volatile) — so
@@ -375,7 +414,7 @@ export function safeUploadName(raw: string): string {
     .replace(/^\.+/u, '')
     .trim()
     .replace(/[. ]+$/u, '')
-  if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu.test(cleaned)) cleaned = `_${cleaned}`
+  if (/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/iu.test(cleaned)) cleaned = `_${cleaned}`
   const candidate = cleaned === '' ? 'upload.bin' : cleaned
   if (Buffer.byteLength(candidate) <= MAX_NAME_BYTES) return candidate
   const extension = extname(candidate).slice(0, 20)
@@ -460,7 +499,7 @@ async function ensureSelfIgnoring(directory: string): Promise<void> {
   try {
     await writeFile(join(directory, '.gitignore'), '*\n!.gitignore\n', { flag: 'wx', mode: 0o644 })
   } catch (error) {
-    if (!isErrnoCode(error, 'EEXIST') && !isErrnoCode(error, 'EROFS') && !isErrnoCode(error, 'EACCES')) throw error
+    if (!isErrnoCode(error, 'EEXIST') && !isErrnoCode(error, 'EROFS') && !isErrnoCode(error, 'EACCES') && !isErrnoCode(error, 'EPERM')) throw error
   }
 }
 
@@ -789,7 +828,12 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   const logInfo = pluginLog.info
   // T3 routes per-request noise through this channel.
   const logDebug = pluginLog.debug
-  const effective = resolveConfig(config, readFileConfig(), process.env)
+  /** Resolve the current effective config per read. Every Config field is
+   * volatile (T17), so a snapshot taken at apply() time goes stale as soon
+   * as a settings save lands; the gateway wiring and the restart watcher
+   * both need the live sources, not only the live values. */
+  const getConfig = (): ReturnType<typeof resolveConfig> => resolveConfig(config, readFileConfig(), process.env)
+  const effective = getConfig()
   // Lifecycle: the row came up. Role and both versions are the first things
   // an issue report needs.
   ring.push('info', 'row apply: role=%s plugin=%s dsh=%s', effective.values.role, pluginVersion, resolveDshVersion())
@@ -1001,6 +1045,18 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
    * historic owner of the stop — never fires). */
   const cliManagedChildren: Array<{ stop(): void }> = []
   const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+  // One shared renewable OAuth credential manager for this row generation:
+  // the serving half's VAPID auto-fill, the web client routes and the CLI IPC
+  // delegate all coordinate through the same single-flight refresh lock and
+  // the same atomic state-file writer.
+  const sharedPairingStateFile = resolve(home, 'zen-remote-state.json')
+  const sharedPairingLease = acquireSharedPairingClient(sharedPairingStateFile, {
+    load: () => readPairingOAuth(sharedPairingStateFile),
+    save: (record) => { writePairingOAuth(sharedPairingStateFile, record) },
+    clear: () => { writePairingOAuth(sharedPairingStateFile, undefined) },
+    clearIfMatches: (expected) => { clearPairingOAuthIfMatches(sharedPairingStateFile, expected) },
+  })
+  const sharedPairingClient = sharedPairingLease.client
   // PG-8: the peer role runs BOTH halves, so the connects branch needs two
   // facts the serves branch owns — the relay secret (the marking header the
   // mux stamps onto every inbound virtual request) and the live relay
@@ -1016,6 +1072,15 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   let servingHostedDirectSignal: ((body: HostedDirectSignalRequest) => Promise<HostedDirectSignalResponse>) | undefined
   let servingHostedDirectRevoke: ((deviceId?: string) => void) | undefined
   let servingHostedVapidSubject: (() => string | undefined) | undefined
+  let oauthVapidSubject: string | undefined
+  let confirmedOAuthVapid: string | undefined
+  let possibleAppliedOAuthVapidKeys = new Set<string>()
+  let oauthVapidMaybeDirty = false
+  let oauthVapidWritePending = false
+  let gatewayInstanceGen = 0
+  let gatewayBindingKey: string | undefined
+  let syncServingVapidSubject: (() => Promise<void>) | undefined
+  let disposeVapidSync: (() => void) | undefined
   let servingWebServerPort: number | undefined
   let servingShareCount: (() => number) | undefined
   let servingGatewayDevices: (() => Promise<readonly TelemetryGatewayDevice[] | undefined>) | undefined
@@ -1181,13 +1246,31 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     }
     const gatewayEvent = (event: 'spawn' | 'exit' | 'crash-loop', detail: Record<string, unknown>): void => {
       try {
-        if (event === 'spawn') ring.push('info', 'gateway spawned (port=%s)', String(detail.port ?? '?'))
-        else if (event === 'crash-loop') {
+        const reportedGen = typeof detail.generation === 'number' && Number.isInteger(detail.generation) && detail.generation > 0
+          ? detail.generation
+          : undefined
+        if (event === 'spawn') {
+          if (reportedGen !== undefined && reportedGen <= gatewayInstanceGen) return
+          gatewayInstanceGen = reportedGen ?? gatewayInstanceGen + 1
           liveGatewayPort = undefined
-          ring.push('warn', 'gateway crash loop circuit open (crashes=%s)', String(detail.crashes ?? '?'))
-        } else {
+          gatewayBindingKey = undefined
+          confirmedOAuthVapid = undefined
+          oauthVapidMaybeDirty = false
+          oauthVapidWritePending = false
+          ring.push('info', 'gateway spawned (port=%s)', String(detail.port ?? '?'))
+        }
+        else {
+          if (reportedGen !== undefined && reportedGen !== gatewayInstanceGen) return
           liveGatewayPort = undefined
-          ring.push('warn', 'gateway exited (code=%s signal=%s error=%s)', String(detail.code ?? '—'), String(detail.signal ?? '—'), String(detail.error ?? '—'))
+          gatewayBindingKey = undefined
+          confirmedOAuthVapid = undefined
+          oauthVapidMaybeDirty = false
+          oauthVapidWritePending = false
+          if (event === 'crash-loop') {
+            ring.push('warn', 'gateway crash loop circuit open (crashes=%s)', String(detail.crashes ?? '?'))
+          } else {
+            ring.push('warn', 'gateway exited (code=%s signal=%s error=%s)', String(detail.code ?? '—'), String(detail.signal ?? '—'), String(detail.error ?? '—'))
+          }
         }
       } catch { /* the ring must never break the wiring */ }
     }
@@ -1197,6 +1280,19 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     const deferStart = isPeerRole && !officialAtBoot && !hasExplicitLocalIngress(effective.values)
     const hostedActive = officialAtBoot
     const gatewayConfig: Record<string, unknown> = { ...effective.values, relaySecret }
+    // KMN-39: lan-gate.mjs re-resolves this object as its ROW layer, so the
+    // spread alone would freeze vapidSubject at apply() time and report its
+    // source as 'row' even when the value is the built-in default. Keep the
+    // value live and expose the real source through a non-enumerable getter;
+    // the child turns the latter into LAN_GATE_VAPID_SUBJECT_EXPLICIT.
+    Object.defineProperty(gatewayConfig, 'vapidSubject', {
+      get: () => getConfig().values.vapidSubject,
+      enumerable: true,
+    })
+    Object.defineProperty(gatewayConfig, 'getVapidSubjectExplicit', {
+      value: () => getConfig().sources.vapidSubject !== 'default',
+      enumerable: false,
+    })
     Object.defineProperty(gatewayConfig, 'hostedSecret', { value: hostedSecret, enumerable: false })
     Object.defineProperty(gatewayConfig, 'deferStart', { value: deferStart, enumerable: false })
     Object.defineProperty(gatewayConfig, 'hostedActive', { value: hostedActive, enumerable: false })
@@ -1213,8 +1309,18 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       enumerable: false,
     })
     Object.defineProperty(gatewayConfig, 'onGatewayPort', {
-      value: (p: unknown) => {
-        if (typeof p === 'number' && Number.isInteger(p) && p >= 1 && p <= 65535) liveGatewayPort = p
+      value: (p: unknown, gen?: unknown) => {
+        if (typeof p !== 'number' || !Number.isInteger(p) || p < 1 || p > 65535) return
+        if (typeof gen === 'number' && Number.isInteger(gen) && gen !== gatewayInstanceGen) return
+        liveGatewayPort = p
+        const key = `${gatewayInstanceGen}:${p}`
+        if (gatewayBindingKey !== key) {
+          gatewayBindingKey = key
+          confirmedOAuthVapid = undefined
+          oauthVapidMaybeDirty = false
+          oauthVapidWritePending = false
+        }
+        void syncServingVapidSubject?.()
       },
       enumerable: false,
     })
@@ -1412,7 +1518,6 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // subprocess service is read the lazy way — off the reflection layer,
     // which answers undefined on compositions without it — so the wizard
     // options simply degrade to their 501 placeholders there.
-    const getConfig = (): ReturnType<typeof resolveConfig> => resolveConfig(config, readFileConfig(), process.env)
     const subprocessService = reflectNow()?.get('subprocess') as SubprocessServiceLike | undefined
     const caddyManager = subprocessService === undefined
       ? undefined
@@ -1471,6 +1576,307 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // detection + the ACTUAL port for snippets/QR), plus our processes'
     // liveness for the projection.
     const liveGatewayBase = (): string => `http://127.0.0.1:${resolveLiveGatewayPort(getConfig().values.port)}`
+    // KMN-39: when the user has no explicit routable vapidSubject, derive one
+    // from the active official OAuth account email (overriding the built-in
+    // default) and hand it to the running gateway through the local hot IPC
+    // route. Nothing writes back to the row or config file, so the restart
+    // watcher's fingerprint stays put and the gateway (plus any live hosted
+    // TLS stream) is never restarted.
+    const oauthVapidStateFile = sharedPairingStateFile
+    const oauthVapidClient = sharedPairingClient
+    const oauthRecordKey = (record: { gateway: string; token: string; grantId?: string }): string =>
+      `${record.gateway}|${record.grantId ?? record.token}`
+    const vapidConfigBlocksOAuth = (): boolean => {
+      const resolved = resolveConfig(config, readFileConfig(), process.env)
+      return resolved.sources.vapidSubject !== 'default' && isRoutableVapidSubject(resolved.values.vapidSubject)
+    }
+    const vapidStatusConfig = () => {
+      const resolved = resolveConfig(config, readFileConfig(), process.env)
+      return {
+        configured: resolved.values.vapidSubject,
+        configuredSource: resolved.sources.vapidSubject,
+      }
+    }
+    const isVapidStatusValue = (value: unknown): value is VapidSubjectStatus =>
+      value === 'configured' || value === 'oauth-auto' || value === 'hosted-fallback' || value === 'missing'
+    let servingVapidAlive = true
+    let oauthProfileCache: {
+      key: string
+      gateway: string
+      token: string
+      email: string | undefined
+      attemptedAt: number
+    } | undefined
+    let oauthProfileInFlight: { key: string; requestId: number } | undefined
+    let oauthProfileRequestSeq = 0
+    let oauthVapidSyncRunning = false
+    let oauthVapidSyncQueued = false
+    let oauthVapidSyncPromise: Promise<void> | undefined
+    disposeVapidSync = () => {
+      servingVapidAlive = false
+      oauthProfileRequestSeq += 1
+      oauthProfileInFlight = undefined
+      oauthVapidSyncQueued = false
+      oauthVapidWritePending = false
+    }
+    const confirmedGatewayBinding = (): { key: string; port: number } | undefined => {
+      if (gatewayBindingKey === undefined) return undefined
+      const sep = gatewayBindingKey.indexOf(':')
+      if (sep <= 0) return undefined
+      const gen = Number(gatewayBindingKey.slice(0, sep))
+      const port = Number(gatewayBindingKey.slice(sep + 1))
+      if (!Number.isInteger(gen) || !Number.isInteger(port) || gen !== gatewayInstanceGen || port < 1 || port > 65535) return undefined
+      return { key: gatewayBindingKey, port }
+    }
+    const postVapidSubject = async (
+      binding: { key: string; port: number },
+      payload: Record<string, unknown>,
+    ): Promise<{ ok: boolean; vapidSubjectStatus?: VapidSubjectStatus; vapidSubject?: string }> => {
+      try {
+        const response = await fetch(`http://127.0.0.1:${binding.port}/lan-gate/vapid-subject`, {
+          method: 'POST',
+          redirect: 'manual',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(relaySecret !== '' ? { 'X-Lan-Gate-Relay-Secret': relaySecret } : {}),
+          },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(3000),
+        })
+        if (response.status < 200 || response.status >= 300) return { ok: false }
+        const body = await response.json().catch(() => null) as Record<string, unknown> | null
+        if (body === null || typeof body !== 'object' || body.ok !== true) return { ok: false }
+        const status = body.vapidSubjectStatus
+        const subject = body.vapidSubject
+        if (!isVapidStatusValue(status) || typeof subject !== 'string') return { ok: false }
+        return { ok: true, vapidSubjectStatus: status, vapidSubject: subject }
+      } catch {
+        return { ok: false }
+      }
+    }
+    const runVapidSyncOnce = async (): Promise<boolean> => {
+      if (!servingVapidAlive) return true
+      try {
+        const configBlocksOAuthAtStart = vapidConfigBlocksOAuth()
+        let desired: string | undefined
+        let desiredKey: string | undefined
+        if (!configBlocksOAuthAtStart) {
+          const readiness = await oauthVapidClient.ensureReady({ respectBackoff: true })
+          if (!servingVapidAlive) return true
+          const record = readPairingOAuth(oauthVapidStateFile)
+          const nowMs = Date.now()
+          if (readiness.state === 'ready' && record !== undefined && record.expiresAt > nowMs) {
+            const key = oauthRecordKey(record)
+            desiredKey = key
+            if (oauthProfileCache !== undefined && oauthProfileCache.key !== key) {
+              oauthProfileCache = undefined
+              oauthVapidSubject = undefined
+            }
+            if (oauthProfileInFlight !== undefined && oauthProfileInFlight.key !== key) {
+              oauthProfileInFlight = undefined
+            }
+            if (oauthProfileCache !== undefined && oauthProfileCache.key === key && oauthProfileCache.email !== undefined) {
+              desired = vapidSubjectFromEmail(oauthProfileCache.email)
+            } else if (oauthProfileCache !== undefined && oauthProfileCache.key === key && nowMs - oauthProfileCache.attemptedAt < 60_000) {
+              desired = undefined
+            } else if (oauthProfileInFlight !== undefined && oauthProfileInFlight.key === key) {
+              return true
+            } else {
+              const requestId = ++oauthProfileRequestSeq
+              oauthProfileInFlight = { key, requestId }
+              try {
+                const profile = await oauthVapidClient.profile({ respectBackoff: true })
+                if (
+                  servingVapidAlive
+                  && oauthProfileRequestSeq === requestId
+                  && oauthProfileInFlight?.requestId === requestId
+                ) {
+                  const currentRecord = readPairingOAuth(oauthVapidStateFile)
+                  if (
+                    currentRecord !== undefined
+                    && currentRecord.expiresAt > Date.now()
+                    && oauthRecordKey(currentRecord) === key
+                    && !vapidConfigBlocksOAuth()
+                  ) {
+                    const rawEmail = typeof profile.email === 'string' ? profile.email.trim() : ''
+                    const valid = vapidSubjectFromEmail(rawEmail) !== undefined
+                    oauthProfileCache = { key, gateway: record.gateway, token: record.token, email: valid ? rawEmail : undefined, attemptedAt: Date.now() }
+                  }
+                }
+              } catch {
+                if (
+                  servingVapidAlive
+                  && oauthProfileRequestSeq === requestId
+                  && oauthProfileInFlight?.requestId === requestId
+                ) {
+                  const currentRecord = readPairingOAuth(oauthVapidStateFile)
+                  if (
+                    currentRecord !== undefined
+                    && currentRecord.expiresAt > Date.now()
+                    && oauthRecordKey(currentRecord) === key
+                    && !vapidConfigBlocksOAuth()
+                  ) {
+                    oauthProfileCache = { key, gateway: record.gateway, token: record.token, email: undefined, attemptedAt: Date.now() }
+                  }
+                }
+              } finally {
+                if (oauthProfileInFlight?.requestId === requestId) oauthProfileInFlight = undefined
+              }
+              if (oauthProfileCache !== undefined && oauthProfileCache.key === key) {
+                desired = oauthProfileCache.email === undefined ? undefined : vapidSubjectFromEmail(oauthProfileCache.email)
+              }
+            }
+          } else if (readiness.state === 'ready' && record !== undefined) {
+            const currentKey = oauthRecordKey(record)
+            if (possibleAppliedOAuthVapidKeys.size === 1 && possibleAppliedOAuthVapidKeys.has(currentKey)) {
+              // Access token expired for the same applied identity while the
+              // refresh path is in backoff: keep the last applied VAPID
+              // subject, never hammer /token or /profile on the 5s poll.
+              if (oauthProfileInFlight !== undefined) {
+                oauthProfileRequestSeq += 1
+                oauthProfileInFlight = undefined
+              }
+              return true
+            }
+            // The persisted account switched (A -> B), or an older identity
+            // may still be applied while B is in refresh backoff: clear any
+            // possibly applied VAPID contact immediately, without bypassing
+            // B's backoff or fetching /profile.
+            oauthProfileCache = undefined
+            oauthVapidSubject = undefined
+            if (oauthProfileInFlight !== undefined) {
+              oauthProfileRequestSeq += 1
+              oauthProfileInFlight = undefined
+            }
+          } else {
+            oauthProfileCache = undefined
+            if (oauthProfileInFlight !== undefined) {
+              oauthProfileRequestSeq += 1
+              oauthProfileInFlight = undefined
+            }
+          }
+        } else {
+          oauthProfileCache = undefined
+          desired = undefined
+        }
+
+        if (!servingVapidAlive) return true
+        const configBlocksOAuthNow = vapidConfigBlocksOAuth()
+        if (configBlocksOAuthNow) desired = undefined
+        const currentRecordNow = readPairingOAuth(oauthVapidStateFile)
+        const currentStatusNow = oauthVapidClient.status()
+        const currentKeyNow = currentStatusNow.state === 'ready'
+          && currentRecordNow !== undefined
+          && currentRecordNow.expiresAt > Date.now()
+          ? oauthRecordKey(currentRecordNow)
+          : undefined
+        // The account or config moved while this run was awaiting the profile;
+        // discard the stale result and let the next trigger recompute.
+        const expectedKey = configBlocksOAuthNow ? currentKeyNow : desiredKey
+        if (expectedKey !== currentKeyNow) return true
+        if (oauthProfileInFlight !== undefined) return true
+        oauthVapidSubject = desired
+
+        const binding = confirmedGatewayBinding()
+        if (binding === undefined) return true
+
+        if (desired !== undefined) {
+          if (desiredKey === undefined) return false
+          if (
+            confirmedOAuthVapid === desired
+            && !oauthVapidMaybeDirty
+            && possibleAppliedOAuthVapidKeys.size === 1
+            && possibleAppliedOAuthVapidKeys.has(desiredKey)
+          ) {
+            return true
+          }
+          oauthVapidMaybeDirty = true
+          oauthVapidWritePending = true
+          possibleAppliedOAuthVapidKeys.add(desiredKey)
+          let result: Awaited<ReturnType<typeof postVapidSubject>>
+          try {
+            result = await postVapidSubject(binding, { vapidSubject: desired, source: 'oauth-auto' })
+          } finally {
+            if (gatewayBindingKey === binding.key) oauthVapidWritePending = false
+          }
+          if (!servingVapidAlive) return true
+          if (gatewayBindingKey !== binding.key) return true
+          const latestRecord = readPairingOAuth(oauthVapidStateFile)
+          const latestKey = latestRecord !== undefined && latestRecord.expiresAt > Date.now()
+            ? oauthRecordKey(latestRecord)
+            : undefined
+          const stateChanged = vapidConfigBlocksOAuth() || latestKey !== desiredKey
+          const applied = result.ok
+            && result.vapidSubjectStatus === 'oauth-auto'
+            && result.vapidSubject === desired
+          if (!applied) return false
+          if (stateChanged) {
+            oauthVapidSyncQueued = true
+            return true
+          }
+          if (oauthVapidSubject !== desired) return false
+          confirmedOAuthVapid = desired
+          possibleAppliedOAuthVapidKeys = new Set([desiredKey])
+          oauthVapidMaybeDirty = false
+          ring.push('info', 'vapid subject auto-filled from the official account email')
+          return true
+        }
+
+        if (confirmedOAuthVapid === undefined && possibleAppliedOAuthVapidKeys.size === 0 && !oauthVapidMaybeDirty) return true
+        oauthVapidMaybeDirty = true
+        oauthVapidWritePending = true
+        let clearResult: Awaited<ReturnType<typeof postVapidSubject>>
+        try {
+          clearResult = await postVapidSubject(binding, { clearOAuth: true })
+        } finally {
+          if (gatewayBindingKey === binding.key) oauthVapidWritePending = false
+        }
+        if (!servingVapidAlive) return true
+        if (gatewayBindingKey !== binding.key) return true
+        if (!clearResult.ok || clearResult.vapidSubjectStatus === 'oauth-auto') return false
+        confirmedOAuthVapid = undefined
+        possibleAppliedOAuthVapidKeys.clear()
+        oauthVapidMaybeDirty = false
+        const afterClearRecord = readPairingOAuth(oauthVapidStateFile)
+        const afterClearStatus = oauthVapidClient.status()
+        const afterClearKey = afterClearStatus.state === 'ready'
+          && afterClearRecord !== undefined
+          && afterClearRecord.expiresAt > Date.now()
+          ? oauthRecordKey(afterClearRecord)
+          : undefined
+        if (vapidConfigBlocksOAuth() !== configBlocksOAuthNow || afterClearKey !== currentKeyNow) {
+          oauthVapidSyncQueued = true
+        }
+        return true
+      } catch {
+        // The optional auto-fill must never break the row, and an unexpected
+        // throw must not turn into an unthrottled retry chain either.
+        return false
+      }
+    }
+    syncServingVapidSubject = (): Promise<void> => {
+      if (oauthVapidSyncRunning) {
+        oauthVapidSyncQueued = true
+        return oauthVapidSyncPromise ?? Promise.resolve()
+      }
+      oauthVapidSyncRunning = true
+      const run = (async () => {
+        try {
+          do {
+            oauthVapidSyncQueued = false
+            if (!(await runVapidSyncOnce())) {
+              oauthVapidSyncQueued = false
+              break
+            }
+          } while (oauthVapidSyncQueued && servingVapidAlive)
+        } finally {
+          oauthVapidSyncRunning = false
+          oauthVapidSyncPromise = undefined
+        }
+      })()
+      oauthVapidSyncPromise = run
+      return run
+    }
     const buildRuntime = async () => {
       const lanAddresses = detectLanCandidates()
       const lanAddress = (lanAddresses.find((c) => c.kind === 'lan') ?? lanAddresses[0])?.ip
@@ -1690,6 +2096,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       getRemoteEnvironmentsSupported: () => detectRemoteEnvironmentsSupported(resolveDshVersion(), reflectNow),
       getHostedGuidance: () => currentHostedGuidance,
       getPeerStatus: () => servingPeerEngine?.status(),
+      getVapidSubjectStatus: () => classifyVapidSubject({
+        ...vapidStatusConfig(),
+        oauthAuto: oauthVapidSubject,
+        hostedFallback: servingHostedVapidSubject?.(),
+      }),
     })
     // The CLI IPC delegate's OWN handler instances (CLI-1): same options,
     // same managers, same verification session as the browser routes below
@@ -2378,6 +2789,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             hostedDirectBridge = new HostedDirectBridge({
               getTargetPort: () => servingWebServerPort ?? resolveConfig(config, readFileConfig(), process.env).values.targetPort ?? 3080,
               getStunServers: () => activeHostedManager()?.assignment?.stunServers ?? [],
+              getIceServers: () => activeHostedManager()?.assignment?.iceServers ?? [],
               onLog: (line) => {
                 ring.push('warn', 'hosted-direct: %s', line)
                 if (/fail|error|closed/iu.test(line)) {
@@ -2943,6 +3355,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       getPeerNetwork: () => readPeerNetwork(clientStateFile),
       getPeerNetworkOrigin: () => readPeerNetwork(clientStateFile)?.gatewayHttpOrigin,
       pairingStateFile: clientStateFile,
+      pairingClient: sharedPairingClient,
       getPluginBridgeStatusForServer: pluginBridgeStatusFor,
       getIntercept: interceptDiagnostics,
       getFetchRouteIntercept: fetchRouteDiagnostics,
@@ -3020,8 +3433,18 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     }
   }
   ctx.effect(() => {
+    sharedPairingClient.startBackgroundRenewal()
+    return () => {
+      sharedPairingLease.release()
+    }
+  }, 'dsh-zen-remote: oauth background renewal')
+  ctx.effect(() => {
     const watcher = startRestartWatcher({
-      getValues: () => resolveConfig(config, readFileConfig(), process.env).values,
+      getValues: () => getConfig().values,
+      // KMN-39: switching between an explicit subject and the built-in
+      // default can keep the value identical (both are the default email),
+      // so the source flag is the only restart-visible change.
+      getExtra: () => ({ vapidSubjectExplicit: getConfig().sources.vapidSubject !== 'default' }),
       onChange: reload,
     })
     // Registration failure degrades to a warning, like the session feeds
@@ -3042,6 +3465,19 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     }
     watcherCheckNow = () => watcher.checkNow()
     telemetryClient.start()
+    // KMN-39: keep the official-OAuth VAPID auto-fill converged with the
+    // gateway without adding a top-level effect (role-wiring pins the count).
+    // The 5s poll notices an OAuth session saved after pairing and retries a
+    // hot IPC that raced gateway startup; the spawn hook re-applies after a
+    // gateway restart. Nothing here touches a watched config field.
+    const syncVapid = servesRole(effective.values.role) ? syncServingVapidSubject : undefined
+    const vapidTimer = syncVapid === undefined
+      ? undefined
+      : setInterval(() => { void syncVapid() }, 5_000)
+    if (vapidTimer !== undefined && typeof (vapidTimer as { unref?: () => void }).unref === 'function') {
+      (vapidTimer as { unref: () => void }).unref()
+    }
+    if (syncVapid !== undefined) void syncVapid()
     // CLI-1: hot-swap THIS row generation's delegate into the module-level
     // IPC server (acquire is synchronous — apply() runs inside cordis; the
     // first bind completes in the background and the CLI client retries
@@ -3076,6 +3512,12 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     return () => {
       telemetryClient.stop()
       watcherCheckNow = undefined
+      if (vapidTimer !== undefined) clearInterval(vapidTimer)
+      if (syncServingVapidSubject === syncVapid) {
+        syncServingVapidSubject = undefined
+        disposeVapidSync?.()
+        disposeVapidSync = undefined
+      }
       // Release THIS row's hold (a concurrent reload's new acquire keeps
       // the socket alive — that is the coordinator's grace window). The
       // managed ingress children die with the row here too: on compositions

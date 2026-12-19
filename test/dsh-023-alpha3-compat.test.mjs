@@ -1041,7 +1041,7 @@ test('standalone startup keeps one splash, without a second workspace stream or 
     home.setAttribute('aria-busy', 'true')
     check()
     assert.equal(boot.parentNode, body, 'mounting the home frame alone does not expose an unfinished list')
-    advanceTo(20000)
+    advanceTo(12000)
     assert.equal(retry.hidden, false, 'a stalled catalog still offers a retry')
     const row = home.appendChild(makeEl(warm ? 'button' : 'li'))
     row.setAttribute('data-mobile-nav', warm ? 'home-row' : 'home-empty')
@@ -1086,9 +1086,9 @@ test('inject.js: one startup status and action follow elapsed time and explicit 
   win.navigator.onLine = true
   win.dispatchEvent(new CustomEvent('online'))
   assert.match(bootMsg.textContent, /Preparing/)
-  advanceTo(19999)
+  advanceTo(11999)
   assert.equal(retry.hidden, true)
-  advanceTo(20000)
+  advanceTo(12000)
   assert.match(bootMsg.textContent, /longer than usual/)
   assert.equal(retry.hidden, false)
   assert.deepEqual(navigations, [], 'a slow startup never retries by itself')
@@ -1134,6 +1134,5 @@ test('inject.js: one startup status and action follow elapsed time and explicit 
   revalidate('unreachable', 'edge_outage')
   assert.equal(body.children.length, 1, 'a connection event never covers mounted UI')
 })
-
 
 

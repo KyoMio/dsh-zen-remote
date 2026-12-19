@@ -65,6 +65,7 @@ import type {
   SettingsFieldView,
   SettingsPairingView,
   TelemetryPreviewBody,
+  VapidSubjectStatus,
   ZenRemoteSettingsForm,
 } from '../../client-data/settings-form.ts'
 import { NS } from '../locales.ts'
@@ -1166,6 +1167,33 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
 
   const reloadPending = form.restartPending
 
+  const vapidStatus: VapidSubjectStatus = data?.vapidSubjectStatus ?? 'missing'
+  const effectiveVapidSubject = data?.vapidSubject ?? ''
+  const showVapidStatus = data !== undefined
+  const vapidBadgeTone: 'live' | 'warn' | undefined =
+    vapidStatus === 'configured' || vapidStatus === 'oauth-auto'
+      ? 'live'
+      : vapidStatus === 'missing'
+        ? 'warn'
+        : undefined
+  const vapidBadgeKey:
+    | 'settings.vapidStatusBadgeConfigured'
+    | 'settings.vapidStatusBadgeOauthAuto'
+    | 'settings.vapidStatusBadgeHostedFallback'
+    | 'settings.vapidStatusBadgeMissing' =
+    vapidStatus === 'configured'
+      ? 'settings.vapidStatusBadgeConfigured'
+      : vapidStatus === 'oauth-auto'
+        ? 'settings.vapidStatusBadgeOauthAuto'
+        : vapidStatus === 'hosted-fallback'
+          ? 'settings.vapidStatusBadgeHostedFallback'
+          : 'settings.vapidStatusBadgeMissing'
+  const focusVapidSubject = (): void => {
+    if (typeof document === 'undefined') return
+    const el = document.getElementById('zr-settings-vapidSubject')
+    if (el !== null && typeof (el as HTMLElement).focus === 'function') (el as HTMLElement).focus()
+  }
+
   const shownPairing: SettingsPairingView | null = data?.pairing
     ?? (freshPairing !== null && freshPairing.expiresAt > now
       ? {
@@ -1448,20 +1476,75 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                 </>
               )}
 
-              <h3 className="zr-settings-card-title">{t('settings.pushTitle')}</h3>
-              {text(form.vapidSubject, 'vapidSubject', t('settings.fieldVapidSubject'), t('settings.fieldVapidSubjectHint'), '')}
-              {bool(form.pushEnabled, 'pushEnabled', t('settings.fieldPushEnabled'), t('settings.fieldPushEnabledHint'))}
-              {bool(form.pushSessionName, 'pushSessionName', t('settings.fieldPushSessionName'), t('settings.fieldPushSessionNameHint'), pushOff)}
-              {bool(form.pushSummary, 'pushSummary', t('settings.fieldPushSummary'), t('settings.fieldPushSummaryHint'), pushOff)}
-              {bool(form.pushTurnEnd, 'pushTurnEnd', t('settings.fieldPushTurnEnd'), t('settings.fieldPushTurnEndHint'), pushOff)}
-              {bool(form.pushTool, 'pushTool', t('settings.fieldPushTool'), t('settings.fieldPushToolHint'), pushOff)}
-              {text(form.pushDebounceMs, 'pushDebounceMs', t('settings.fieldPushDebounceMs'), t('settings.fieldPushDebounceMsHint'), t('settings.invalidNonNegativeInt'), true)}
-              {select(form.lang, 'lang', t('settings.fieldLang'), t('settings.fieldLangHint'), ['auto', 'zh', 'en'], (option) => (
-                option === 'auto' ? t('settings.langAuto') : option === 'zh' ? t('settings.langZh') : t('settings.langEn')
-              ))}
-              {select(form.logLevel, 'logLevel', t('settings.fieldLogLevel'), t('settings.fieldLogLevelHint'), ['info', 'debug', 'warn'], (option) => (
-                option === 'debug' ? t('settings.logLevelDebug') : option === 'warn' ? t('settings.logLevelWarn') : t('settings.logLevelInfo')
-              ))}
+              <div className="zr-settings-push-card" data-zen-remote="settings-push">
+                <div className="zr-settings-push-head">
+                  <div className="zr-settings-push-heading">
+                    <h3 className="zr-settings-card-title">{t('settings.pushTitle')}</h3>
+                    <p className="zr-settings-push-subtitle">{t('settings.pushSubtitle')}</p>
+                  </div>
+                  {showVapidStatus && (
+                    <span
+                      className="zr-settings-badge zr-settings-push-badge"
+                      data-live={vapidBadgeTone === 'live' ? 'true' : undefined}
+                      data-warn={vapidBadgeTone === 'warn' ? 'true' : undefined}
+                    >
+                      {t(vapidBadgeKey)}
+                    </span>
+                  )}
+                </div>
+                {showVapidStatus && vapidStatus === 'oauth-auto' && (
+                  <div className="zr-settings-push-status" data-tone="positive" role="status" data-zen-remote="settings-vapid-oauth-auto">
+                    <span className="zr-settings-push-status-title">{t('settings.vapidStatusOauthAuto')}</span>
+                    {effectiveVapidSubject !== '' && (
+                      <span className="zr-settings-push-status-detail">
+                        {t('settings.vapidStatusOauthAutoDetail', { subject: effectiveVapidSubject })}
+                      </span>
+                    )}
+                  </div>
+                )}
+                {showVapidStatus && vapidStatus === 'hosted-fallback' && (
+                  <div className="zr-settings-push-status" data-tone="neutral" role="status" data-zen-remote="settings-vapid-hosted-fallback">
+                    <span className="zr-settings-push-status-title">{t('settings.vapidStatusHostedFallback')}</span>
+                    {effectiveVapidSubject !== '' && (
+                      <span className="zr-settings-push-status-detail">
+                        {t('settings.vapidStatusHostedFallbackDetail', { subject: effectiveVapidSubject })}
+                      </span>
+                    )}
+                  </div>
+                )}
+                {showVapidStatus && vapidStatus === 'missing' && (
+                  <div className="zr-settings-push-status" data-tone="warn" role="alert" data-zen-remote="settings-vapid-missing">
+                    <span className="zr-settings-push-status-title">{t('settings.vapidStatusMissingTitle')}</span>
+                    <span className="zr-settings-push-status-detail">{t('settings.vapidStatusMissing')}</span>
+                    <button type="button" className="zr-settings-push-status-action" onClick={focusVapidSubject}>
+                      {t('settings.vapidStatusMissingAction')}
+                    </button>
+                  </div>
+                )}
+                {text(form.vapidSubject, 'vapidSubject', t('settings.fieldVapidSubject'), t('settings.fieldVapidSubjectHint'), '')}
+                {bool(form.pushEnabled, 'pushEnabled', t('settings.fieldPushEnabled'), t('settings.fieldPushEnabledHint'))}
+                {bool(form.pushSessionName, 'pushSessionName', t('settings.fieldPushSessionName'), t('settings.fieldPushSessionNameHint'), pushOff)}
+                {bool(form.pushSummary, 'pushSummary', t('settings.fieldPushSummary'), t('settings.fieldPushSummaryHint'), pushOff)}
+                {bool(form.pushTurnEnd, 'pushTurnEnd', t('settings.fieldPushTurnEnd'), t('settings.fieldPushTurnEndHint'), pushOff)}
+                {bool(form.pushTool, 'pushTool', t('settings.fieldPushTool'), t('settings.fieldPushToolHint'), pushOff)}
+                {text(form.pushDebounceMs, 'pushDebounceMs', t('settings.fieldPushDebounceMs'), t('settings.fieldPushDebounceMsHint'), t('settings.invalidNonNegativeInt'), true)}
+                {select(form.lang, 'lang', t('settings.fieldLang'), t('settings.fieldLangHint'), ['auto', 'zh', 'en'], (option) => (
+                  option === 'auto' ? t('settings.langAuto') : option === 'zh' ? t('settings.langZh') : t('settings.langEn')
+                ))}
+                {select(form.logLevel, 'logLevel', t('settings.fieldLogLevel'), t('settings.fieldLogLevelHint'), ['info', 'debug', 'warn'], (option) => (
+                  option === 'debug' ? t('settings.logLevelDebug') : option === 'warn' ? t('settings.logLevelWarn') : t('settings.logLevelInfo')
+                ))}
+                <div className="zr-settings-field zr-settings-push-test">
+                  <div className="zr-settings-head">
+                    <span className="zr-settings-head-title">{t('settings.pushTestLabel')}</span>
+                    <Button variant="outline" size="sm" disabled={!localOps || pushTest.state === 'busy'} onClick={() => { void runPushTest() }}>
+                      {pushTest.state === 'busy' ? t('settings.pushTestRunning') : t('settings.pushTestRun')}
+                    </Button>
+                  </div>
+                  {pushTest.state === 'ok' && <p className="zr-settings-hint">{t('settings.pushTestOk', { sent: pushTest.sent, failed: pushTest.failed })}</p>}
+                  {pushTest.state === 'fail' && <p className="zr-settings-hint" data-invalid="true">{t('settings.pushTestFail')}</p>}
+                </div>
+              </div>
 
               <h3 className="zr-settings-card-title">{t('settings.shareTitle')}</h3>
               {text(form.idleHours, 'idleHours', t('settings.fieldIdleHours'), t('settings.fieldIdleHoursHint'), t('settings.invalidHours'), true)}
@@ -2118,18 +2201,6 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
               }}>{t('settings.revokeAll')}</Button>
             </div>
           )}
-
-          <div className="zr-settings-field">
-            <div className="zr-settings-head">
-              <span className="zr-settings-head-title">{t('settings.pushTestLabel')}</span>
-              <span style={{ flex: 1 }} />
-              <Button variant="outline" size="sm" disabled={!localOps || pushTest.state === 'busy'} onClick={() => { void runPushTest() }}>
-                {pushTest.state === 'busy' ? t('settings.pushTestRunning') : t('settings.pushTestRun')}
-              </Button>
-            </div>
-            {pushTest.state === 'ok' && <p className="zr-settings-hint">{t('settings.pushTestOk', { sent: pushTest.sent, failed: pushTest.failed })}</p>}
-            {pushTest.state === 'fail' && <p className="zr-settings-hint" data-invalid="true">{t('settings.pushTestFail')}</p>}
-          </div>
 
           <SharesList shares={shares} t={t} />
         </div>

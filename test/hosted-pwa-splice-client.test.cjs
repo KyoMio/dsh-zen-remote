@@ -12,7 +12,7 @@ const path = require('node:path')
 const test = require('node:test')
 const tls = require('node:tls')
 const { pathToFileURL } = require('node:url')
-const { freePort, request, startGateway } = require('./util.cjs')
+const { freePort, pairDevice, request, startGateway } = require('./util.cjs')
 
 const PROTO_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'protocol.js')).href
 const SPLICE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'splice-client.js')).href
@@ -257,6 +257,270 @@ test('HostedSpliceClient: 0x5A48 sliding window, 1.2 MiB H2 payload with <=32 Ki
   } finally {
     try { gw.child.kill('SIGTERM') } catch {}
     await new Promise((r) => gw.child.exitCode !== null ? r() : gw.child.once('exit', r))
+    upstream.close()
+    fs.rmSync(tempDir, { recursive: true, force: true })
+    fs.rmSync(gw.home, { recursive: true, force: true })
+  }
+})
+
+test('HostedSpliceClient: relay path uses the signed 7-segment preface and rejects invalid relay ids', async () => {
+  const proto = await import(PROTO_URL)
+  const { HostedSpliceClient } = await import(SPLICE_URL)
+  const secret = crypto.randomBytes(32).toString('hex')
+  const routeId = '0123456789abcdef'
+  const connId = 'conn-12345678'
+  const base = {
+    v: 1,
+    routeId,
+    generation: 2,
+    connId,
+    sni: `d-${routeId}.example.test`,
+    clientIp: '198.51.100.27'
+  }
+  const parsed = proto.parseOpenPayload(proto.encodeOpenPayload({
+    ...base,
+    ingressRelayId: 'tw-1',
+    homeRelayId: 'sj-1'
+  }))
+  assert.equal(parsed?.meta?.ingressRelayId, 'tw-1')
+  assert.equal(parsed?.meta?.homeRelayId, 'sj-1')
+  for (const len of [1, 32, 33, 48]) {
+    const id = 'r'.repeat(len - 1) + '1'
+    const valid = proto.parseOpenPayload(proto.encodeOpenPayload({
+      ...base,
+      ingressRelayId: id,
+      homeRelayId: id
+    }))
+    assert.equal(valid?.meta?.ingressRelayId, id, `relay id length ${len} must be valid`)
+    assert.equal(valid?.meta?.homeRelayId, id, `home relay id length ${len} must be valid`)
+  }
+  for (const bad of ['', '-tw', 'tw_1', '../x', 'a'.repeat(49), 'TW', 'ABC123', 'Tw-1', 'tw-1 ', 'TW 1']) {
+    assert.equal(
+      proto.parseOpenPayload(proto.encodeOpenPayload({ ...base, ingressRelayId: bad })),
+      null,
+      `invalid ingress relay id must be rejected: ${JSON.stringify(bad)}`
+    )
+    assert.equal(
+      proto.parseOpenPayload(proto.encodeOpenPayload({ ...base, homeRelayId: bad })),
+      null,
+      `invalid home relay id must be rejected: ${JSON.stringify(bad)}`
+    )
+  }
+
+  async function capturePreface(meta) {
+    let resolveLine
+    const linePromise = new Promise((resolve) => { resolveLine = resolve })
+    const server = net.createServer((sock) => {
+      let buf = ''
+      sock.on('data', (chunk) => {
+        buf += chunk.toString('utf8')
+        const nl = buf.indexOf('\n')
+        if (nl >= 0) {
+          resolveLine(buf.slice(0, nl))
+          sock.destroy()
+        }
+      })
+      sock.on('error', () => {})
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const port = server.address().port
+    const splice = new HostedSpliceClient({
+      getHostedPort: () => port,
+      getHostedSecret: () => secret,
+      sendFrame: () => true
+    })
+    const connHash = proto.fnv1a32(connId)
+    splice.handleFrame(proto.encodeHostedFrame(
+      proto.HostedFrameType.OPEN,
+      connHash,
+      proto.HOSTED_DEFAULT_WINDOW_BYTES,
+      proto.encodeOpenPayload(meta)
+    ))
+    const timeout = new Promise((resolve) => setTimeout(() => resolve(''), 1500))
+    const line = await Promise.race([linePromise, timeout])
+    splice.reset()
+    await new Promise((resolve) => server.close(resolve))
+    return line
+  }
+
+  const both = await capturePreface({ ...base, ingressRelayId: 'tw-1', homeRelayId: 'sj-1' })
+  const bothSig = crypto.createHmac('sha256', secret)
+    .update(`${routeId}|2|198.51.100.27|tw-1|sj-1`).digest('hex')
+  assert.equal(both, `ZRH1 ${routeId} 2 198.51.100.27 tw-1 sj-1 ${bothSig}`)
+
+  const ingressOnly = await capturePreface({ ...base, ingressRelayId: 'tw-1' })
+  const ingressSig = crypto.createHmac('sha256', secret)
+    .update(`${routeId}|2|198.51.100.27|tw-1|-`).digest('hex')
+  assert.equal(ingressOnly, `ZRH1 ${routeId} 2 198.51.100.27 tw-1 - ${ingressSig}`)
+
+  const plain = await capturePreface({ ...base, transport: 'plain-http', homeRelayId: 'sj-1' })
+  const plainSig = crypto.createHmac('sha256', secret)
+    .update(`${routeId}|2|198.51.100.27|-|sj-1`).digest('hex')
+  assert.equal(plain, `ZRH1P ${routeId} 2 198.51.100.27 - sj-1 ${plainSig}`)
+
+  const legacy = await capturePreface({ ...base })
+  const legacySig = crypto.createHmac('sha256', secret)
+    .update(`${routeId}|2|198.51.100.27`).digest('hex')
+  assert.equal(legacy, `ZRH1 ${routeId} 2 198.51.100.27 ${legacySig}`)
+})
+
+test('hosted relay meta: 7-segment ZRH1 preface attaches relay path on H1/H2, keeps 5-segment compat, and emits Server-Timing + boot debug context', async () => {
+  const upstreamPort = await freePort()
+  const proxyPort = await freePort()
+  const hostedSecret = crypto.randomBytes(32).toString('hex')
+  const routeId = 'fedcba9876543210'
+  const fqdn = `d-${routeId}.example.test`
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-relay-path-'))
+  const certInfo = makeTestCert(tempDir, fqdn)
+  const page = '<!doctype html><html><head><base href="/"><script type="module" src="/assets/index-Abc12345.js"></script></head><body><div id="root"></div></body></html>'
+  const upstream = http.createServer((req, res) => {
+    if (req.url === '/assets/index-Abc12345.js') {
+      res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' })
+      res.end('console.log(1)')
+      return
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    res.end(page)
+  })
+  await new Promise((resolve) => upstream.listen(upstreamPort, '127.0.0.1', resolve))
+  const gw = startGateway(proxyPort, upstreamPort, {
+    LAN_GATE_HOSTED_SECRET: hostedSecret,
+    LAN_GATE_HOSTED_PORT: '0',
+    LAN_GATE_HOSTED_ROUTE_ID: routeId
+  })
+  function preface(tag, ingress, home, generation, ip, secret, signedOverride) {
+    const signed = signedOverride || `${routeId}|${generation}|${ip}|${ingress}|${home}`
+    const sig = crypto.createHmac('sha256', secret).update(signed).digest('hex')
+    return `${tag} ${routeId} ${generation} ${ip} ${ingress} ${home} ${sig}\n`
+  }
+  function preface5(tag, generation, ip) {
+    const sig = crypto.createHmac('sha256', hostedSecret).update(`${routeId}|${generation}|${ip}`).digest('hex')
+    return `${tag} ${routeId} ${generation} ${ip} ${sig}\n`
+  }
+  async function openTls(hostedPort, line, alpn) {
+    const raw = await new Promise((resolve, reject) => {
+      const sock = net.connect(hostedPort, '127.0.0.1', () => { sock.write(line); resolve(sock) })
+      sock.once('error', reject)
+    })
+    const tlsSock = tls.connect({ socket: raw, servername: fqdn, ca: certInfo.certPem, ALPNProtocols: [alpn] })
+    await new Promise((resolve, reject) => {
+      tlsSock.once('secureConnect', resolve)
+      tlsSock.once('error', reject)
+    })
+    return tlsSock
+  }
+  function waitClose(sock, timeoutMs = 2000) {
+    return new Promise((resolve) => {
+      let done = false
+      const finish = (closed) => { if (done) return; done = true; clearTimeout(timer); resolve(closed) }
+      const timer = setTimeout(() => finish(false), timeoutMs)
+      sock.once('close', () => finish(true))
+      sock.once('end', () => finish(true))
+      sock.once('error', () => finish(true))
+    })
+  }
+  function h1Request(hostedPort, line, cookie) {
+    return openTls(hostedPort, line, 'http/1.1').then((sock) => new Promise((resolve, reject) => {
+      const chunks = []
+      sock.on('data', (chunk) => chunks.push(chunk))
+      sock.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8')
+        const split = raw.indexOf('\r\n\r\n')
+        const head = raw.slice(0, split).split('\r\n')
+        const headers = {}
+        for (let i = 1; i < head.length; i++) {
+          const idx = head[i].indexOf(':')
+          if (idx > 0) headers[head[i].slice(0, idx).trim().toLowerCase()] = head[i].slice(idx + 1).trim()
+        }
+        resolve({ status: Number((head[0] || '').split(' ')[1] || 0), headers, body: raw.slice(split + 4) })
+      })
+      sock.on('error', reject)
+      sock.write(`GET / HTTP/1.1\r\nHost: ${fqdn}\r\nCookie: ${cookie}\r\nAccept: text/html\r\nAccept-Language: zh-CN\r\nConnection: close\r\n\r\n`)
+    }))
+  }
+  function h2Request(hostedPort, line, cookie, lang) {
+    return openTls(hostedPort, line, 'h2').then(async (tlsSock) => {
+      const client = http2.connect(`https://${fqdn}`, { createConnection: () => tlsSock })
+      try {
+        return await new Promise((resolve, reject) => {
+          const req = client.request({ ':method': 'GET', ':path': '/', cookie, accept: 'text/html', 'accept-language': lang })
+          let headers = {}
+          const chunks = []
+          req.on('response', (h) => { headers = h })
+          req.on('data', (c) => chunks.push(c))
+          req.on('end', () => resolve({ status: headers[':status'], headers, body: Buffer.concat(chunks).toString('utf8') }))
+          req.on('error', reject)
+          req.end()
+        })
+      } finally {
+        client.close()
+      }
+    })
+  }
+  try {
+    await gw.ready
+    let hostedPort = null
+    for (let i = 0; i < 20; i++) {
+      const s = await request(gw.port, { method: 'GET', path: '/lan-gate/status' })
+      const p = JSON.parse(s.body)
+      if (p.hosted && p.hosted.port) { hostedPort = p.hosted.port; break }
+      await new Promise((r) => setTimeout(r, 40))
+    }
+    assert.ok(hostedPort > 0)
+    const reload = await request(gw.port, {
+      method: 'POST',
+      path: '/lan-gate/hosted/reload-cert',
+      body: { keyPem: certInfo.keyPem, certPem: certInfo.certPem, routeId }
+    })
+    assert.equal(reload.status, 200)
+    const paired = await pairDevice(gw.port, 'RelayPhone')
+    const cookie = paired.cookie
+    const line7 = preface('ZRH1', 'tw-1', 'sj-1', 1, '198.51.100.44', hostedSecret)
+
+    const viaH1 = await h1Request(hostedPort, line7, cookie)
+    assert.equal(viaH1.status, 200)
+    assert.equal(viaH1.headers['server-timing'], 'zr-edge;desc="tw-1", zr-home;desc="sj-1", zr-path;desc="hosted"')
+    assert.match(viaH1.body, /data-zr-path="hosted"/)
+    assert.match(viaH1.body, /data-zr-edge="tw-1"/)
+    assert.match(viaH1.body, /data-zr-home="sj-1"/)
+    assert.doesNotMatch(viaH1.body, /id="dsh-zen-boot-debug"/)
+
+    const viaH2 = await h2Request(hostedPort, line7, cookie, 'en')
+    assert.equal(viaH2.status, 200)
+    assert.ok(String(viaH2.headers['server-timing']).includes('zr-edge;desc="tw-1", zr-home;desc="sj-1", zr-path;desc="hosted"'))
+    assert.match(viaH2.body, /data-zr-edge="tw-1"/)
+    assert.doesNotMatch(viaH2.body, /id="dsh-zen-boot-debug"/)
+
+    const legacyH2 = await h2Request(hostedPort, preface5('ZRH1', 1, '198.51.100.44'), cookie, 'en')
+    assert.equal(legacyH2.status, 200)
+    assert.equal(legacyH2.headers['server-timing'], 'zr-path;desc="hosted"')
+    const legacyBootTag = (legacyH2.body.match(/<div id="dsh-zen-boot"[^>]*>/) || [''])[0]
+    assert.match(legacyBootTag, /data-zr-path="hosted"/)
+    assert.doesNotMatch(legacyBootTag, /data-zr-edge|data-zr-home/)
+    assert.doesNotMatch(legacyH2.body, /id="dsh-zen-boot-debug"/)
+
+    const lan = await request(gw.port, { path: '/', headers: { accept: 'text/html', 'accept-language': 'en' } })
+    assert.equal(lan.status, 200)
+    assert.equal(lan.headers['server-timing'], 'zr-path;desc="lan"')
+    assert.match(lan.body, /data-zr-path="lan"/)
+    assert.doesNotMatch(lan.body, /id="dsh-zen-boot-debug"/)
+
+    const badRole = preface('ZRH1', 'tw_1', 'sj-1', 1, '198.51.100.44', hostedSecret, `${routeId}|1|198.51.100.44|tw_1|sj-1`)
+    const badRoleSock = await new Promise((resolve, reject) => {
+      const s = net.connect(hostedPort, '127.0.0.1', () => { s.write(badRole); resolve(s) })
+      s.once('error', reject)
+    })
+    assert.equal(await waitClose(badRoleSock), true, 'an invalid relay id prefix is rejected')
+    const badSig = preface('ZRH1', 'tw-1', 'sj-1', 1, '198.51.100.44', hostedSecret, `${routeId}|1|198.51.100.44|tw-1|other`)
+    const badSigSock = await new Promise((resolve, reject) => {
+      const s = net.connect(hostedPort, '127.0.0.1', () => { s.write(badSig); resolve(s) })
+      s.once('error', reject)
+    })
+    assert.equal(await waitClose(badSigSock), true, 'a signature over different relay ids is rejected')
+  } finally {
+    try { gw.child.kill('SIGTERM') } catch {}
+    await new Promise((r) => gw.child.exitCode !== null ? r() : gw.child.once('exit', r))
+    upstream.closeAllConnections?.()
     upstream.close()
     fs.rmSync(tempDir, { recursive: true, force: true })
     fs.rmSync(gw.home, { recursive: true, force: true })

@@ -228,7 +228,13 @@ export function redactText(text: string, context: { home?: string }): string {
   // Windows home path reads `~/doc.txt` like its Unix counterpart.
   const home = context.home
   if (typeof home === 'string' && home.length > 1) {
-    out = out.split(home).join('~').replaceAll('~\\', '~/')
+    if (/^[A-Za-z]:[\\/]|^\\\\/u.test(home)) {
+      const escaped = home.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+      out = out.replace(new RegExp(escaped, 'giu'), '~')
+    } else {
+      out = out.split(home).join('~')
+    }
+    out = out.replaceAll('~\\', '~/')
   }
   out = out.replace(TOKEN_RUN, () => TOKEN_PLACEHOLDER)
   out = out.replace(UNC_PATH, (_match: string, leaf: string) => `<路径:${leaf}>`)

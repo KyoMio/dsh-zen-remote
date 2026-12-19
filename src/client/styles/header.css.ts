@@ -1,4 +1,8 @@
 import { CONVERSATION_HEADER } from '../compat/conversation-header.ts'
+import {
+  SESSION_PANEL_ASIDE,
+  SUBAGENT_POPOVER_PORTAL_SELECTOR,
+} from '../compat/host-contracts.ts'
 
 // header — session-page header five-piece reflow (S2, 2026-08-17). Scoped
 // entirely to (max-width: 767px) and appended LAST (after home.css.ts) so
@@ -401,6 +405,21 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
     max-height: calc(100dvh - var(--mnav-sat) - var(--mnav-sab) - 94px) !important;
     margin: 0 !important;
   }
+  /* DSH 0.3.0 wraps body portals in [data-document-portal]; the subagent
+     tree popover carries [data-subagent-panel], so this floor covers it
+     without touching the model menu or generic role=menu surfaces. */
+  ${SUBAGENT_POPOVER_PORTAL_SELECTOR} {
+    position: fixed !important;
+    position-try-fallbacks: none !important;
+    top: calc(var(--mnav-sat) + 82px) !important;
+    bottom: auto !important;
+    left: 12px !important;
+    right: 12px !important;
+    width: calc(100vw - 24px) !important;
+    max-width: calc(100vw - 24px) !important;
+    max-height: calc(100dvh - var(--mnav-sat) - var(--mnav-sab) - 94px) !important;
+    margin: 0 !important;
+  }
   /* The agent-preset mode badge specifically survives the blanket hide
      above: layout.css.ts's shared <=1023px block targets it directly
      (header [class$="_label"]:has(> svg) { display: block !important }),
@@ -660,6 +679,19 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
   }
   [data-mobile-nav="header-viewrow-dots"] > i[data-active] {
     opacity: 1;
+  }
+  /* Pill bridge focus cue for the official Session Panel section a pill
+     opened. Brief, shallow, and removed by the bridge on the next tap/900ms. */
+  ${SESSION_PANEL_ASIDE} [data-session-panel-section][data-zen-section-focus="1"] {
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #4f6ef7) 9%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--dsw-alias-state-business-primary, #4f6ef7) 35%, transparent);
+    transition: background-color .18s ease, box-shadow .18s ease;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    ${SESSION_PANEL_ASIDE} [data-session-panel-section][data-zen-section-focus="1"] {
+      transition: none;
+    }
   }
 }
 `

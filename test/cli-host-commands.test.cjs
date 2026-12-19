@@ -15,6 +15,7 @@
 const { test } = require('node:test')
 const assert = require('node:assert')
 const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 
@@ -27,7 +28,7 @@ const STATUS_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'comma
 const HOST_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'commands-host.js')).href
 
 function makeHome(tag) {
-  return fs.mkdtempSync(path.join('/tmp', `dshzr4-${tag}-`))
+  return fs.mkdtempSync(path.join(process.platform === 'win32' ? os.tmpdir() : '/tmp', `dshzr4-${tag}-`))
 }
 
 function cleanup(home) {

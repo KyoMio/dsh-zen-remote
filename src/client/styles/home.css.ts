@@ -41,6 +41,19 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     overflow: hidden !important;
     overscroll-behavior: none !important;
   }
+  /* Non-standalone mobile browsers shrink and grow the visible viewport with
+     the address bar. Pin the document and app frame to the dynamic viewport
+     so the composer and list bottom track the visible edge, and clip stray
+     horizontal overflow at the root on 360px-wide phones. */
+  html:not([data-lan-device="desktop"]),
+  html:not([data-lan-device="desktop"]) body,
+  html:not([data-lan-device="desktop"]) #root,
+  html:not([data-lan-device="desktop"]) [data-mobile-nav="frame"] {
+    height: 100%;
+    height: 100dvh;
+    max-width: 100%;
+    overflow-x: hidden;
+  }
 
   /* The message flow is the one scroller that regularly hits its end under a
      finger. Root-level \`none\` already absorbs the chain, but declaring it
@@ -239,8 +252,10 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    min-width: 0;
     min-height: 44px;
     max-width: 100%;
+    overflow: hidden;
     padding: 0 6px 0 0;
     border: none;
     background: transparent;
@@ -265,6 +280,136 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   [data-mobile-nav="ws-switch"]:active {
     opacity: .6;
   }
+  /* Remote workspace switcher (KMN-38 option A, phone parity with the
+     desktop sidebar): clean workspace name, host pill and pulsing status dot
+     only for zr~ virtual workspaces; all/local titles keep the plain span. */
+  [data-mobile-nav="ws-switch"] > [data-mobile-nav="ws-switch-name"] {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  [data-mobile-nav="ws-remote-meta"] {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-right: auto;
+    flex: 0 0 auto;
+    overflow: visible;
+    --zr-mws-online-dot: var(--dsw-alias-state-success-primary, #16a34a);
+    --zr-mws-offline-dot: var(--dsw-alias-label-tertiary, #9ca3af);
+    --zr-mws-unknown-dot: var(--dsw-alias-state-warn-primary, #d97706);
+    --zr-mws-error-dot: var(--dsw-alias-state-error-primary, #dc2626);
+    --zr-mws-online-pulse: rgba(22, 163, 74, 0.45);
+    --zr-mws-unknown-pulse: rgba(217, 119, 6, 0.35);
+  }
+  [data-mobile-nav="ws-switch"] > [data-mobile-nav="ws-remote-meta"] {
+    overflow: visible;
+  }
+  [data-mobile-nav="ws-remote-host"] {
+    display: inline-block;
+    vertical-align: middle;
+    max-width: 112px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    line-height: 16px;
+    font-weight: 500;
+    color: var(--dsw-alias-label-secondary, #4b5563);
+    background: var(--dsw-alias-bg-module-platform, rgba(0, 0, 0, 0.06));
+    border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.12));
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  [data-mobile-nav="ws-switch"] [data-mobile-nav="ws-remote-host"] {
+    max-width: 88px;
+  }
+  [data-mobile-nav="ws-remote-status"] {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    padding: 2px;
+    overflow: visible;
+  }
+  [data-mobile-nav="ws-remote-dot"] {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    flex: 0 0 auto;
+    border-radius: 50%;
+    background: var(--zr-mws-offline-dot);
+  }
+  [data-mobile-nav="ws-remote-status"][data-zr-ws-state="online"] [data-mobile-nav="ws-remote-dot"] {
+    background: var(--zr-mws-online-dot);
+    animation: zr-mws-pulse-online 2.4s ease-out infinite;
+  }
+  [data-mobile-nav="ws-remote-status"][data-zr-ws-state="mismatch"] [data-mobile-nav="ws-remote-dot"] {
+    background: var(--zr-mws-unknown-dot);
+  }
+  [data-mobile-nav="ws-remote-status"][data-zr-ws-state="offline"] [data-mobile-nav="ws-remote-dot"] {
+    background: var(--zr-mws-offline-dot);
+  }
+  [data-mobile-nav="ws-remote-status"][data-zr-ws-state="unknown"] [data-mobile-nav="ws-remote-dot"] {
+    background: var(--zr-mws-unknown-dot);
+    animation: zr-mws-pulse-unknown 2.2s ease-in-out infinite;
+  }
+  [data-mobile-nav="ws-remote-status"][data-zr-ws-state="revoked"] [data-mobile-nav="ws-remote-dot"],
+  [data-mobile-nav="ws-remote-status"][data-zr-ws-state="unpaired"] [data-mobile-nav="ws-remote-dot"] {
+    background: var(--zr-mws-error-dot);
+  }
+  @keyframes zr-mws-pulse-online {
+    0% {
+      box-shadow: 0 0 0 0 var(--zr-mws-online-pulse);
+    }
+    100% {
+      box-shadow: 0 0 0 4px transparent;
+    }
+  }
+  @keyframes zr-mws-pulse-unknown {
+    0%, 100% {
+      box-shadow: 0 0 0 0 transparent;
+    }
+    50% {
+      box-shadow: 0 0 0 3px var(--zr-mws-unknown-pulse);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    [data-mobile-nav="ws-remote-status"][data-zr-ws-state="online"] [data-mobile-nav="ws-remote-dot"],
+    [data-mobile-nav="ws-remote-status"][data-zr-ws-state="unknown"] [data-mobile-nav="ws-remote-dot"] {
+      animation: none;
+    }
+  }
+  body[data-ds-dark-theme] [data-mobile-nav="ws-remote-host"],
+  html[data-ds-theme-source="dark"] [data-mobile-nav="ws-remote-host"] {
+    color: var(--dsw-alias-label-secondary, #d1d5db);
+    background: var(--dsw-alias-bg-module-platform, rgba(255, 255, 255, 0.08));
+    border-color: var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.16));
+  }
+  body[data-ds-dark-theme] [data-mobile-nav="ws-remote-meta"],
+  html[data-ds-theme-source="dark"] [data-mobile-nav="ws-remote-meta"] {
+    --zr-mws-online-dot: var(--dsw-alias-state-success-primary, #22c55e);
+    --zr-mws-unknown-dot: var(--dsw-alias-state-warn-primary, #fbbf24);
+    --zr-mws-error-dot: var(--dsw-alias-state-error-primary, #f87171);
+    --zr-mws-online-pulse: rgba(34, 197, 94, 0.4);
+    --zr-mws-unknown-pulse: rgba(251, 191, 36, 0.35);
+  }
+  @media (prefers-color-scheme: dark) {
+    html[data-ds-theme-source="system"] [data-mobile-nav="ws-remote-host"] {
+      color: var(--dsw-alias-label-secondary, #d1d5db);
+      background: var(--dsw-alias-bg-module-platform, rgba(255, 255, 255, 0.08));
+      border-color: var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.16));
+    }
+    html[data-ds-theme-source="system"] [data-mobile-nav="ws-remote-meta"] {
+      --zr-mws-online-dot: var(--dsw-alias-state-success-primary, #22c55e);
+      --zr-mws-unknown-dot: var(--dsw-alias-state-warn-primary, #fbbf24);
+      --zr-mws-error-dot: var(--dsw-alias-state-error-primary, #f87171);
+      --zr-mws-online-pulse: rgba(34, 197, 94, 0.4);
+      --zr-mws-unknown-pulse: rgba(251, 191, 36, 0.35);
+    }
+  }
 
   /* Session list: rounded cards, not bordered rows (real-device round 2
      follow-up, 2026-08-17 — reference: Claude Code mobile app's session
@@ -273,6 +418,8 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   [data-mobile-nav="home-list"] {
     flex: 1 1 auto;
     min-height: 0;
+    max-width: 100%;
+    box-sizing: border-box;
     margin: 0;
     display: flex;
     flex-direction: column;
@@ -358,6 +505,7 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     display: flex;
     align-items: center;
     gap: 12px;
+    box-sizing: border-box;
     width: 100%;
     min-height: 60px;
     padding: 14px 16px;
@@ -466,6 +614,7 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     line-height: 18px;
   }
   [data-mobile-nav="home-empty"] {
+    box-sizing: border-box;
     margin: 12px 16px;
     padding: 48px 24px;
     border-radius: 22px;
@@ -565,6 +714,7 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   [data-mobile-nav="home-sheet-item"] {
     display: flex;
     align-items: center;
+    box-sizing: border-box;
     width: 100%;
     min-height: 48px;
     padding: 0 12px;
@@ -585,6 +735,68 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   }
   [data-mobile-nav="home-sheet-item"]:active {
     background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, .06));
+  }
+  /* Remote workspace rows in both phone drawers: clean name followed by the
+     host pill and pulsing status dot, with offline-like rows lightly dimmed
+     (the selected row stays readable). */
+  [data-mobile-nav="home-sheet-section"] {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 8px 8px 4px;
+    padding: 6px 4px 2px;
+    border-top: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08));
+    color: var(--dsw-alias-label-tertiary, #6b7280);
+    font-size: 11px;
+    line-height: 16px;
+    user-select: none;
+  }
+  [data-mobile-nav="home-sheet-section"][data-zr-ws-first="1"] {
+    margin-top: 2px;
+    padding-top: 2px;
+    border-top: none;
+  }
+  [data-mobile-nav="home-sheet-section-title"] {
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+  }
+  [data-mobile-nav="home-sheet-section-count"] {
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    opacity: 0.9;
+  }
+  [data-mobile-nav="home-sheet-item"] [data-mobile-nav="ws-item-name"] {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  [data-mobile-nav="home-sheet-item"] [data-mobile-nav="ws-remote-meta"] {
+    margin-left: 6px;
+  }
+  [data-mobile-nav="home-sheet-item"][data-zr-ws-state="offline"],
+  [data-mobile-nav="home-sheet-item"][data-zr-ws-state="revoked"],
+  [data-mobile-nav="home-sheet-item"][data-zr-ws-state="unpaired"] {
+    opacity: 0.72;
+  }
+  [data-mobile-nav="home-sheet-item"][data-selected][data-zr-ws-state="offline"],
+  [data-mobile-nav="home-sheet-item"][data-selected][data-zr-ws-state="revoked"],
+  [data-mobile-nav="home-sheet-item"][data-selected][data-zr-ws-state="unpaired"] {
+    opacity: 0.9;
+  }
+  body[data-ds-dark-theme] [data-mobile-nav="home-sheet-section"],
+  html[data-ds-theme-source="dark"] [data-mobile-nav="home-sheet-section"] {
+    color: var(--dsw-alias-label-tertiary, #9ca3af);
+    border-top-color: var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12));
+  }
+  @media (prefers-color-scheme: dark) {
+    html[data-ds-theme-source="system"] [data-mobile-nav="home-sheet-section"] {
+      color: var(--dsw-alias-label-tertiary, #9ca3af);
+      border-top-color: var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12));
+    }
   }
 
   /* --- hero fallback back button ---
@@ -765,6 +977,46 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     border-color: rgba(110, 139, 255, .28);
     background: rgba(110, 139, 255, .12);
   }
+  [data-mobile-nav="pwa-install-switch"] {
+    margin: 0 0 12px;
+  }
+  [data-mobile-nav="pwa-install-url"] {
+    display: block;
+    box-sizing: border-box;
+    width: 100%;
+    margin: 0 0 8px;
+    padding: 9px 11px;
+    border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, .14));
+    border-radius: 10px;
+    background: transparent;
+    color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .62));
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 11.5px;
+    line-height: 1.4;
+    text-overflow: ellipsis;
+  }
+  [data-mobile-nav="pwa-install-copy"] {
+    display: block;
+    width: 100%;
+    min-height: 44px;
+    padding: 0 16px;
+    border: none;
+    border-radius: 12px;
+    background: var(--dsw-alias-button-primary-fill, #1a1a1a);
+    color: var(--dsw-alias-label-primary-inverted, #ffffff);
+    font-family: inherit;
+    font-size: 14.5px;
+    font-weight: 600;
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+  [data-mobile-nav="pwa-install-copy-hint"] {
+    margin: 6px 0 0;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .55));
+  }
   [data-mobile-nav="pwa-install-actions"] {
     display: flex;
     gap: 10px;
@@ -893,6 +1145,28 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     cursor: pointer;
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
+  }
+  /* Non-standalone browser safety: approval cards and the composer must stay
+     inside the 360px phone column without overlapping the home list. */
+  [data-question-key] {
+    box-sizing: border-box;
+    max-width: 100%;
+    min-width: 0;
+  }
+  [data-question-key] button {
+    max-width: 100%;
+    white-space: normal;
+  }
+  [data-slot="conversation.composer.bar"] > [class$="_root"],
+  [data-slot="conversation.input.dock"] {
+    box-sizing: border-box;
+    max-width: 100%;
+    min-width: 0;
+  }
+  [data-mobile-nav="home-top"] {
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
   }
   @keyframes dsh-conn-pulse {
     0%, 100% { opacity: 1; }

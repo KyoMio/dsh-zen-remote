@@ -5,6 +5,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { mainEntryGatewayConfig } = require('./util.cjs')
 
 const TEMP_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-lan-gate-entry-'))
 process.env.DSH_HOME = TEMP_HOME
@@ -15,7 +16,12 @@ const loadEntry = () => import('../lan-gate.mjs')
 
 async function spawnWith({ env = {}, config, webServerPort }) {
   const saved = { ...process.env }
-  for (const key of ['LAN_GATE_TARGET_PORT', 'LAN_GATE_UPSTREAM_TOKEN_URL']) delete process.env[key]
+  for (const key of [
+    'LAN_GATE_TARGET_PORT',
+    'LAN_GATE_UPSTREAM_TOKEN_URL',
+    'LAN_GATE_VAPID_SUBJECT',
+    'LAN_GATE_VAPID_SUBJECT_EXPLICIT',
+  ]) delete process.env[key]
   Object.assign(process.env, env)
   const spawned = []
   const ctx = {
@@ -140,6 +146,77 @@ test('lan-gate: the host process.env is never written', async () => {
 test('lan-gate: config variables reach the child env copy', async () => {
   const { opts } = await spawnWith({ config: { host: '0.0.0.0' }, webServerPort: 3999 })
   assert.equal(opts.env.LAN_GATE_HOST, '0.0.0.0')
+})
+
+test('lan-gate: passes the built-in VAPID default as non-explicit and user config as explicit', async () => {
+  const builtIn = await spawnWith({ webServerPort: 3999 })
+  assert.equal(builtIn.opts.env.LAN_GATE_VAPID_SUBJECT, 'mailto:support@zen-remote.com')
+  assert.equal(builtIn.opts.env.LAN_GATE_VAPID_SUBJECT_EXPLICIT, '0')
+
+  const fromRow = await spawnWith({ config: { vapidSubject: 'mailto:owner@example.com' }, webServerPort: 3999 })
+  assert.equal(fromRow.opts.env.LAN_GATE_VAPID_SUBJECT, 'mailto:owner@example.com')
+  assert.equal(fromRow.opts.env.LAN_GATE_VAPID_SUBJECT_EXPLICIT, '1')
+
+  const fromEnv = await spawnWith({ env: { LAN_GATE_VAPID_SUBJECT: 'mailto:env@example.com' }, webServerPort: 3999 })
+  assert.equal(fromEnv.opts.env.LAN_GATE_VAPID_SUBJECT, 'mailto:env@example.com')
+  assert.equal(fromEnv.opts.env.LAN_GATE_VAPID_SUBJECT_EXPLICIT, '1')
+})
+
+test('KMN-39: a main-entry spread config keeps the real VAPID source in the child env', async () => {
+  const builtIn = await mainEntryGatewayConfig({})
+  const builtInSpawn = await spawnWith({ config: builtIn, webServerPort: 3999 })
+  assert.equal(builtInSpawn.opts.env.LAN_GATE_VAPID_SUBJECT, 'mailto:support@zen-remote.com')
+  assert.equal(
+    builtInSpawn.opts.env.LAN_GATE_VAPID_SUBJECT_EXPLICIT,
+    '0',
+    'the spread snapshot must not turn the built-in default into an explicit row value',
+  )
+
+  const explicit = await mainEntryGatewayConfig({ vapidSubject: 'mailto:support@zen-remote.com' })
+  const explicitSpawn = await spawnWith({ config: explicit, webServerPort: 3999 })
+  assert.equal(explicitSpawn.opts.env.LAN_GATE_VAPID_SUBJECT, 'mailto:support@zen-remote.com')
+  assert.equal(
+    explicitSpawn.opts.env.LAN_GATE_VAPID_SUBJECT_EXPLICIT,
+    '1',
+    'an explicit row value identical to the default stays explicit',
+  )
+})
+
+test('KMN-39: deferStart reads the live VAPID value and source when the child finally starts', async () => {
+  const row = {}
+  const gatewayConfig = await mainEntryGatewayConfig(row)
+  const spawned = []
+  let control
+  const ctx = {
+    webServer: { port: 3999 },
+    get() { return undefined },
+    connection: { authenticatedUrl: (url) => `${url}?token=t` },
+    effect(fn) { fn(); return () => {} },
+    subprocess: {
+      resolveExecutable: async () => process.execPath,
+      spawn(opts) {
+        spawned.push(opts)
+        return { done: Promise.resolve({ exitCode: 0, signal: null }), terminate() {} }
+      },
+    },
+  }
+  Object.defineProperty(gatewayConfig, 'deferStart', { value: true, enumerable: false })
+  Object.defineProperty(gatewayConfig, 'onGatewayControl', {
+    value: (ctrl) => { control = ctrl },
+    enumerable: false,
+  })
+  const entry = await loadEntry()
+  entry.apply(ctx, gatewayConfig)
+  await FLUSH()
+  assert.equal(spawned.length, 0, 'deferStart must not spawn before the control call')
+
+  row.vapidSubject = 'mailto:late@example.com'
+  control.ensureStarted()
+  await FLUSH()
+  await FLUSH()
+  assert.equal(spawned.length, 1)
+  assert.equal(spawned[0].env.LAN_GATE_VAPID_SUBJECT, 'mailto:late@example.com', 'the delayed child sees the current value')
+  assert.equal(spawned[0].env.LAN_GATE_VAPID_SUBJECT_EXPLICIT, '1', 'and the current source')
 })
 
 test('lan-gate: Windows .cmd/.bat wrapper from resolveExecutable falls back to real binary with ELECTRON_RUN_AS_NODE=1', async () => {
@@ -351,4 +428,83 @@ test('D23-3: lan-gate awaits loader.await() when webserver/entry-url is register
     if (savedToken === undefined) delete process.env.LAN_GATE_UPSTREAM_TOKEN_URL
     else process.env.LAN_GATE_UPSTREAM_TOKEN_URL = savedToken
   }
+})
+
+test('M23: stale handle exit and delayed stdout drain never emit events for a superseded generation', async () => {
+  const entry = await loadEntry()
+  const timers = []
+  const events = []
+  const ports = []
+  const handles = []
+  let control
+  let resolveExecutable
+  const makeCollector = () => {
+    let pending = ''
+    return {
+      push(text) { pending = text },
+      readFrom(offset) {
+        if (offset > 0 || pending === '') return { text: '', nextOffset: offset }
+        const text = pending
+        pending = ''
+        return { text, nextOffset: offset + text.length }
+      },
+    }
+  }
+  const ctx = {
+    webServer: { port: 3999 },
+    connection: { authenticatedUrl: (url) => `${url}?token=t` },
+    get(name) {
+      return name === 'timer' ? { timeout(fn, ms) { timers.push({ fn, ms, generation: handles.length }) } } : undefined
+    },
+    effect(fn) { return fn() },
+    subprocess: {
+      resolveExecutable: () => new Promise((resolve) => { resolveExecutable = resolve }),
+      spawn() {
+        let resolveDone
+        const done = new Promise((resolve) => { resolveDone = resolve })
+        const handle = {
+          collected: { stdout: makeCollector(), stderr: makeCollector() },
+          terminate() {},
+          done,
+          resolveDone,
+        }
+        handles.push(handle)
+        return handle
+      },
+    },
+  }
+  entry.apply(ctx, {
+    onGatewayControl(ctrl) { control = ctrl },
+    gatewayEvent(event, detail) { events.push({ event, detail }) },
+    onGatewayPort(port, gen) { ports.push({ port, gen }) },
+  })
+  resolveExecutable(process.execPath)
+  await FLUSH()
+  await FLUSH()
+  assert.equal(handles.length, 1)
+  assert.deepEqual(events.map((e) => [e.event, e.detail.generation]), [['spawn', 1]])
+
+  control.ensureStarted({ hosted: true })
+  resolveExecutable(process.execPath)
+  await FLUSH()
+  await FLUSH()
+  assert.equal(handles.length, 2)
+  assert.deepEqual(events.map((e) => [e.event, e.detail.generation]), [['spawn', 1], ['exit', 1], ['spawn', 3]])
+
+  // A delayed exit from the old handle must not emit an event for generation 1 again.
+  handles[0].resolveDone({ exitCode: 0, signal: null })
+  await FLUSH()
+  await FLUSH()
+  assert.deepEqual(events.map((e) => [e.event, e.detail.generation]), [['spawn', 1], ['exit', 1], ['spawn', 3]])
+
+  // Old generation stdout drain must be ignored; the active handle still reports its port.
+  handles[0].collected.stdout.push('[lan-gate] listening on 127.0.0.1:4444\n')
+  const oldDrains = timers.filter((t) => t.generation === 1)
+  for (const t of oldDrains) t.fn()
+  assert.deepEqual(ports, [], 'stale stdout output must not report a port')
+
+  handles[1].collected.stdout.push('[lan-gate] listening on 127.0.0.1:5555\n')
+  const newDrains = timers.filter((t) => t.generation === 2)
+  for (const t of newDrains) t.fn()
+  assert.deepEqual(ports, [{ port: 5555, gen: 3 }])
 })

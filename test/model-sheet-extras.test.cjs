@@ -58,7 +58,7 @@ test('4a/4b CSS contracts: opt-in hide, 26px scroller strip, fixed menu z-index 
 
   const section4b = composer.slice(composer.indexOf('--- 4b.'), composer.indexOf('--- 5.'))
   assert.ok(section4b.length > 0)
-  assert.match(strip(section4b), /body:has\(\[data-zen-sheet-extras\] \[role="menu"\]\) \[data-chat-flow\] \+ div/)
+  assert.match(strip(section4b), /body:has\(\[data-zen-sheet-extras\] \[role="menu"\]\) :is\(\[data-chat-flow\] \+ div:not\(\[data-chat-turn-spacer\]\), \[class\$="_toBottomSlot"\]\)/)
 
   const gate = /\[data-slot="conversation\.input\.dock"\]:has\(([^)]*)\) \{\s*flex-wrap: wrap/.exec(composer)
   assert.ok(gate && !gate[1].includes('composer-chips'))

@@ -15,6 +15,7 @@ const { test } = require('node:test')
 const assert = require('node:assert')
 const fs = require('node:fs')
 const http = require('node:http')
+const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 
@@ -29,7 +30,7 @@ const CLIENT_ROUTES_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'clien
 const RELAY_POOL_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'relay-pool.js')).href
 
 function makeHome(tag) {
-  return fs.mkdtempSync(path.join('/tmp', `dshzr3-${tag}-`))
+  return fs.mkdtempSync(path.join(process.platform === 'win32' ? os.tmpdir() : '/tmp', `dshzr3-${tag}-`))
 }
 
 function cleanup(home) {

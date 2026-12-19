@@ -65,7 +65,7 @@ test('local baseline passes clean; a later remote baseline becomes upserts + mer
     type: 'upsert',
     workspace: { ...W2, workspaceId: V('w-2'), title: `${NAME} · 远端二`, sessionIds: [V('s3')] },
   })
-  assert.deepEqual(remoteOut[2], { type: 'order', workspaceIds: ['ws-local', V('w-1'), V('w-2')] })
+  assert.deepEqual(remoteOut[2], { type: 'order', workspaceIds: [V('w-1'), V('w-2'), 'ws-local'] })
   assert.deepEqual(remoteOut[3], { type: 'archived', archivedSessionIds: [V('s2')] })
   assert.deepEqual(remoteOut[4], { type: 'pinned', pinnedSessionIds: [V('s3')] })
   assert.ok(remoteOut.every((frame) => frame.type !== 'baseline'))
@@ -81,8 +81,8 @@ test('a remote baseline that arrives first is cached; the local baseline carries
   assert.equal(out.length, 3)
   const [baseline, upsert1, upsert2] = out
   assert.equal(baseline.type, 'baseline')
-  assert.deepEqual(baseline.value.items.map((w) => w.workspaceId), ['ws-local', V('w-1'), V('w-2')])
-  assert.deepEqual(baseline.value.items[1], { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, sessionIds: [V('s1'), V('s2')] })
+  assert.deepEqual(baseline.value.items.map((w) => w.workspaceId), [V('w-1'), V('w-2'), 'ws-local'])
+  assert.deepEqual(baseline.value.items[0], { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, sessionIds: [V('s1'), V('s2')] })
   assert.deepEqual(baseline.value.archivedSessionIds, [V('s2')])
   assert.deepEqual(baseline.value.pinnedSessionIds, [V('s3')])
   assert.deepEqual(upsert1, { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, sessionIds: [V('s1'), V('s2')] } })
@@ -90,15 +90,15 @@ test('a remote baseline that arrives first is cached; the local baseline carries
   assert.ok(out.every((frame) => frame.type !== 'baseline' || frame === baseline))
 })
 
-test('a local order increment still carries the remote ids at its tail; cached increments merge once the baseline lands', () => {
+test('a local order increment keeps remote ids ahead of local ids; cached increments merge once the baseline lands', () => {
   const m = merger()
   m.onRemote(REMOTE_BASELINE) // cached
   m.onLocal(LOCAL_BASELINE)
 
   const out = m.onLocal({ type: 'order', workspaceIds: ['ws-other', 'ws-local'] })
-  assert.deepEqual(out, [{ type: 'order', workspaceIds: ['ws-other', 'ws-local', V('w-1'), V('w-2')] }])
+  assert.deepEqual(out, [{ type: 'order', workspaceIds: [V('w-1'), V('w-2'), 'ws-other', 'ws-local'] }])
   const again = m.onRemote({ type: 'order', workspaceIds: ['w-2', 'w-1'] })
-  assert.deepEqual(again, [{ type: 'order', workspaceIds: ['ws-other', 'ws-local', V('w-2'), V('w-1')] }])
+  assert.deepEqual(again, [{ type: 'order', workspaceIds: [V('w-2'), V('w-1'), 'ws-other', 'ws-local'] }])
 
   const empty = merger()
   assert.deepEqual(empty.onLocal({ type: 'order', workspaceIds: ['a'] }), [{ type: 'order', workspaceIds: ['a'] }])
@@ -121,7 +121,7 @@ test('remote upsert of a NEW workspace: upsert + merged order', () => {
   const out = m.onRemote({ type: 'upsert', workspace: w3 })
   assert.equal(out.length, 2)
   assert.deepEqual(out[0], { type: 'upsert', workspace: { ...w3, workspaceId: V('w-3'), title: `${NAME} · 新组`, sessionIds: [V('s4')] } })
-  assert.deepEqual(out[1], { type: 'order', workspaceIds: ['ws-local', V('w-1'), V('w-2'), V('w-3')] })
+  assert.deepEqual(out[1], { type: 'order', workspaceIds: [V('w-1'), V('w-2'), V('w-3'), 'ws-local'] })
 })
 
 test('CP4-client-fix2: a session the server stopped serving keeps a TOMBSTONE in its last group — no archived frame', () => {
@@ -174,7 +174,7 @@ test('remote remove: virtual remove + merged order; the group\'s tombstones die 
   // No archived frame: CP4-client-fix2 removed the orphan hiding — a remove
   assert.deepEqual(out, [
     { type: 'remove', workspaceId: V('w-1') },
-    { type: 'order', workspaceIds: ['ws-local', V('w-2')] },
+    { type: 'order', workspaceIds: [V('w-2'), 'ws-local'] },
   ])
   const recreated = m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '新组', ['s9']) })
   assert.deepEqual(recreated[0].workspace.sessionIds, [V('s9')])
@@ -186,7 +186,7 @@ test('remote order / archived / pinned each emit the merged frame', () => {
   m.onLocal(LOCAL_BASELINE)
   m.onRemote(REMOTE_BASELINE)
   assert.deepEqual(m.onRemote({ type: 'order', workspaceIds: ['w-2', 'w-1'] }), [
-    { type: 'order', workspaceIds: ['ws-local', V('w-2'), V('w-1')] },
+    { type: 'order', workspaceIds: [V('w-2'), V('w-1'), 'ws-local'] },
   ])
   assert.deepEqual(m.onRemote({ type: 'archived', archivedSessionIds: ['s1', 's3'] }), [
     { type: 'archived', archivedSessionIds: [V('s1'), V('s3')] },
@@ -196,7 +196,7 @@ test('remote order / archived / pinned each emit the merged frame', () => {
   ])
   // a partial remote order keeps unmentioned workspaces at the tail
   assert.deepEqual(m.onRemote({ type: 'order', workspaceIds: ['w-2'] }), [
-    { type: 'order', workspaceIds: ['ws-local', V('w-2'), V('w-1')] },
+    { type: 'order', workspaceIds: [V('w-2'), V('w-1'), 'ws-local'] },
   ])
 })
 
@@ -215,12 +215,12 @@ test('remote increments before the local baseline stay cached and unknown types 
   // restated) instead of starting from a clean sheet.
   const local = m.onLocal(LOCAL_BASELINE)
   assert.equal(local.length, 2)
-  assert.deepEqual(local[0].value.items.map((w) => w.workspaceId), ['ws-local', V('w-1')])
+  assert.deepEqual(local[0].value.items.map((w) => w.workspaceId), [V('w-1'), 'ws-local'])
   assert.deepEqual(local[0].value.archivedSessionIds, [V('s1')])
   assert.deepEqual(local[0].value.pinnedSessionIds, [V('s1')])
   assert.deepEqual(local[1], { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, sessionIds: [V('s1'), V('s2')] } })
   const out = m.onLocal({ type: 'order', workspaceIds: ['ws-local'] })
-  assert.deepEqual(out, [{ type: 'order', workspaceIds: ['ws-local', V('w-1')] }])
+  assert.deepEqual(out, [{ type: 'order', workspaceIds: [V('w-1'), 'ws-local'] }])
 })
 
 test('onRemoteDown emits nothing and KEEPS the shown state: a reconnecting baseline diffs against it', () => {
@@ -232,7 +232,7 @@ test('onRemoteDown emits nothing and KEEPS the shown state: a reconnecting basel
   // would blacklist the virtual ids forever.
   assert.deepEqual(m.onRemoteDown(), [])
   assert.deepEqual(m.onLocal({ type: 'order', workspaceIds: ['ws-local'] }), [
-    { type: 'order', workspaceIds: ['ws-local', V('w-1'), V('w-2')] },
+    { type: 'order', workspaceIds: [V('w-1'), V('w-2'), 'ws-local'] },
   ])
 
   // Reconnect: the new baseline diffs against the shown set — same content,
@@ -254,7 +254,7 @@ test('a reconnecting baseline removes only workspaces the server dropped', () =>
   assert.deepEqual(out, [
     { type: 'upsert', workspace: { ...remoteWorkspace('w-2', '改名了', ['s3']), workspaceId: V('w-2'), title: `${NAME} · 改名了`, sessionIds: [V('s3')] } },
     { type: 'remove', workspaceId: V('w-1') },
-    { type: 'order', workspaceIds: ['ws-local', V('w-2')] },
+    { type: 'order', workspaceIds: [V('w-2'), 'ws-local'] },
     { type: 'archived', archivedSessionIds: [] },
     { type: 'pinned', pinnedSessionIds: [] },
   ])
@@ -268,7 +268,7 @@ test('onRemoteDown before the local baseline discards nothing and the cached sta
   assert.deepEqual(m.onRemoteDown(), [])
   const out = m.onLocal(LOCAL_BASELINE)
   assert.equal(out.length, 3, 'the cached remote state still lands with the baseline')
-  assert.deepEqual(out[0].value.items.map((w) => w.workspaceId), ['ws-local', V('w-1'), V('w-2')])
+  assert.deepEqual(out[0].value.items.map((w) => w.workspaceId), [V('w-1'), V('w-2'), 'ws-local'])
 })
 
 test('onServerRenamed re-upserts the shown groups under the new title — no removes, no order churn', () => {
@@ -320,7 +320,7 @@ test('workspace merger retarget keeps the observed local state and switches the 
   const out = m.onRemote({ type: 'baseline', value: { items: [W1], archivedSessionIds: [], pinnedSessionIds: [] } })
   assert.deepEqual(out[0].workspace.workspaceId, toVirtual('ffffffff', 'w-1'))
   assert.equal(out[0].workspace.title, '新服务器 · 远端一')
-  assert.deepEqual(out[1], { type: 'order', workspaceIds: ['ws-local', toVirtual('ffffffff', 'w-1')] })
+  assert.deepEqual(out[1], { type: 'order', workspaceIds: [toVirtual('ffffffff', 'w-1'), 'ws-local'] })
 })
 
 test('CP4-client-fix2: onRemoteGone clears the tombstones with the identity — the new server never sees them', () => {
@@ -680,7 +680,7 @@ const workspaceClient = (() => {
 function createUiModel() {
   const model = new workspaceClient.ClientWorkspaceModel({})
   const apply = (frame) => {
-    if (frame.type === 'baseline') model.replaceBaseline(frame.value)
+    if (frame.type === 'baseline' || frame.type === 'replace') model.replaceBaseline(frame.value)
     else if (frame.type === 'upsert') model.upsertView(frame.workspace)
     else if (frame.type === 'remove') model.removeView(frame.workspaceId)
     else if (frame.type === 'order') model.replaceOrder(frame.workspaceIds)
@@ -695,17 +695,17 @@ test('RT UI model: a disconnect keeps the remote groups and the reconnecting bas
   const ui = createUiModel()
   m.onLocal(LOCAL_BASELINE).forEach(ui.apply)
   m.onRemote(REMOTE_BASELINE).forEach(ui.apply)
-  assert.equal(ui.ids(), `ws-local,${V('w-1')},${V('w-2')}`)
+  assert.equal(ui.ids(), `${V('w-1')},${V('w-2')},ws-local`)
 
   // carrier loss — the OLD flow emitted removes here, which permanently
   // blacklisted the ids (upsert and baseline replacement drop blacklisted
   // ids in ClientWorkspaceModel)
   m.onRemoteDown().forEach(ui.apply)
-  assert.equal(ui.ids(), `ws-local,${V('w-1')},${V('w-2')}`, 'nothing left the UI')
+  assert.equal(ui.ids(), `${V('w-1')},${V('w-2')},ws-local`, 'nothing left the UI')
 
   m.onRemote(REMOTE_BASELINE).forEach(ui.apply)
-  assert.equal(ui.ids(), `ws-local,${V('w-1')},${V('w-2')}`)
-  assert.equal(ui.model.items[1].title, `${NAME} · 远端一`)
+  assert.equal(ui.ids(), `${V('w-1')},${V('w-2')},ws-local`)
+  assert.equal(ui.model.items[0].title, `${NAME} · 远端一`)
 })
 
 test('RT UI model: the server deleting a workspace removes only that one', () => {
@@ -716,7 +716,7 @@ test('RT UI model: the server deleting a workspace removes only that one', () =>
   m.onRemoteDown().forEach(ui.apply)
 
   m.onRemote({ type: 'baseline', value: { items: [W2], archivedSessionIds: [], pinnedSessionIds: [] } }).forEach(ui.apply)
-  assert.equal(ui.ids(), `ws-local,${V('w-2')}`, 'only w-1 left')
+  assert.equal(ui.ids(), `${V('w-2')},ws-local`, 'only w-1 left')
 })
 
 test('RT UI model: a server rename updates the titles without removing anything', () => {
@@ -727,8 +727,8 @@ test('RT UI model: a server rename updates the titles without removing anything'
 
   m.retarget({ serverId: SID, serverName: '新名字' })
   m.onServerRenamed().forEach(ui.apply)
-  assert.equal(ui.ids(), `ws-local,${V('w-1')},${V('w-2')}`, 'the groups never left')
-  assert.equal(ui.model.items[1].title, '新名字 · 远端一')
+  assert.equal(ui.ids(), `${V('w-1')},${V('w-2')},ws-local`, 'the groups never left')
+  assert.equal(ui.model.items[0].title, '新名字 · 远端一')
 })
 
 test('RT UI model: a serverId change swaps the whole group — old prefix gone, new prefix appears', () => {
@@ -742,7 +742,7 @@ test('RT UI model: a serverId change swaps the whole group — old prefix gone, 
 
   m.retarget({ serverId: 'ffffffff', serverName: '新服务器' })
   m.onRemote({ type: 'baseline', value: { items: [W1], archivedSessionIds: [], pinnedSessionIds: [] } }).forEach(ui.apply)
-  assert.equal(ui.ids(), `ws-local,${toVirtual('ffffffff', 'w-1')}`, 'the NEW prefix is not blacklisted')
+  assert.equal(ui.ids(), `${toVirtual('ffffffff', 'w-1')},ws-local`, 'the NEW prefix is not blacklisted')
 })
 
 test('RT UI model: a revocation clears every remote group', () => {
@@ -807,7 +807,7 @@ test('CP4-client-fix2 RT UI model: deleting the workspace takes its tombstones w
   m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s2']) }).forEach(ui.apply) // s1 tombstoned
 
   m.onRemote({ type: 'remove', workspaceId: 'w-1' }).forEach(ui.apply)
-  assert.equal(ui.ids(), `ws-local,${V('w-2')}`, 'the group left, tombstones with it')
+  assert.equal(ui.ids(), `${V('w-2')},ws-local`, 'the group left, tombstones with it')
   // A same-id group re-shared later carries no old tombstone (frame level —
   // the UI model itself would still blacklist the removed id, the documented
   // ClientWorkspaceModel limitation).
@@ -845,7 +845,7 @@ test('T34: setStatus offline + onStatusChanged re-upserts the shown groups with 
   // and the annotation rides every later frame until cleared (a local
   // baseline carrying the remote tail, for instance)
   const local = m.onLocal({ ...LOCAL_BASELINE })
-  assert.equal(local[0].value.items[1].title, `${NAME} · 远端一（离线）`)
+  assert.equal(local[0].value.items[0].title, `${NAME} · 远端一（离线）`)
 })
 
 test('T34: clearing the annotation and re-baselining restores the plain titles', () => {
@@ -915,7 +915,7 @@ test('T34: onStatusChanged is silent before the local baseline and with no remot
   m.onRemote(REMOTE_BASELINE)
   assert.deepEqual(m.onStatusChanged(), [], 'still nothing shown')
   m.onLocal(LOCAL_BASELINE)
-  assert.equal(m.onLocal({ ...LOCAL_BASELINE })[0].value.items[1].title, `${NAME} · 远端一（离线）`)
+  assert.equal(m.onLocal({ ...LOCAL_BASELINE })[0].value.items[0].title, `${NAME} · 远端一（离线）`)
   const fresh = merger()
   fresh.onLocal(LOCAL_BASELINE)
   fresh.setStatus('offline')
@@ -937,16 +937,16 @@ test('T34 RT UI model: offline keeps the groups under annotated titles; the reco
   const ui = createUiModel()
   m.onLocal(LOCAL_BASELINE).forEach(ui.apply)
   m.onRemote(REMOTE_BASELINE).forEach(ui.apply)
-  assert.equal(ui.ids(), `ws-local,${V('w-1')},${V('w-2')}`)
+  assert.equal(ui.ids(), `${V('w-1')},${V('w-2')},ws-local`)
 
   m.setStatus('offline')
   m.onStatusChanged().forEach(ui.apply)
-  assert.equal(ui.ids(), `ws-local,${V('w-1')},${V('w-2')}`, 'the annotation removed nothing')
-  assert.equal(ui.model.items[1].title, `${NAME} · 远端一（离线）`)
+  assert.equal(ui.ids(), `${V('w-1')},${V('w-2')},ws-local`, 'the annotation removed nothing')
+  assert.equal(ui.model.items[0].title, `${NAME} · 远端一（离线）`)
 
   m.setStatus('none')
   m.onRemote(REMOTE_BASELINE).forEach(ui.apply)
-  assert.equal(ui.model.items[1].title, `${NAME} · 远端一`)
+  assert.equal(ui.model.items[0].title, `${NAME} · 远端一`)
 })
 
 test('T34 RT UI model: a revoked relay keeps the group under the 吊销 annotation, re-pair restores it', () => {
@@ -958,12 +958,12 @@ test('T34 RT UI model: a revoked relay keeps the group under the 吊销 annotati
   m.setStatus('revoked')
   m.onRemoteDown().forEach(ui.apply)
   m.onStatusChanged().forEach(ui.apply)
-  assert.equal(ui.ids(), `ws-local,${V('w-1')},${V('w-2')}`, 'the revocation removed nothing (T23b2-fix3)')
-  assert.equal(ui.model.items[1].title, `${NAME} · 远端一（令牌已吊销）`)
+  assert.equal(ui.ids(), `${V('w-1')},${V('w-2')},ws-local`, 'the revocation removed nothing (T23b2-fix3)')
+  assert.equal(ui.model.items[0].title, `${NAME} · 远端一（令牌已吊销）`)
 
   m.setStatus('none')
   m.onRemote(REMOTE_BASELINE).forEach(ui.apply)
-  assert.equal(ui.model.items[1].title, `${NAME} · 远端一`)
+  assert.equal(ui.model.items[0].title, `${NAME} · 远端一`)
 })
 
 test('T52/T74 mergeModelCatalogs: server groups append after the local ones with virtual ids and marked, prefixed names; default and failures stay local', () => {
@@ -1096,15 +1096,15 @@ test('T56: connected empty workspaces are forwarded in baseline, order, and live
   assert.deepEqual(out, [
     { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, sessionIds: [V('s1'), V('s2')] } },
     { type: 'upsert', workspace: { ...EMPTY_WS, workspaceId: V('w-empty'), title: `${NAME} · 空组`, sessionIds: [] } },
-    { type: 'order', workspaceIds: ['ws-local', V('w-1'), V('w-empty')] },
+    { type: 'order', workspaceIds: [V('w-1'), V('w-empty'), 'ws-local'] },
     { type: 'archived', archivedSessionIds: [] },
     { type: 'pinned', pinnedSessionIds: [] },
   ])
   assert.deepEqual(m.onLocal({ type: 'order', workspaceIds: ['ws-local'] }), [
-    { type: 'order', workspaceIds: ['ws-local', V('w-1'), V('w-empty')] },
+    { type: 'order', workspaceIds: [V('w-1'), V('w-empty'), 'ws-local'] },
   ])
   const local = m.onLocal({ ...LOCAL_BASELINE })
-  assert.deepEqual(local[0].value.items.map((w) => w.workspaceId), ['ws-local', V('w-1'), V('w-empty')], 'the baseline items too')
+  assert.deepEqual(local[0].value.items.map((w) => w.workspaceId), [V('w-1'), V('w-empty'), 'ws-local'], 'the baseline items too')
 })
 
 test('T56: a cached baseline forwards empty workspaces when connected, while unpaired hides never-shown workspaces', () => {
@@ -1112,7 +1112,7 @@ test('T56: a cached baseline forwards empty workspaces when connected, while unp
   assert.deepEqual(m.onRemote(T56_BASELINE), [])
   const out = m.onLocal(LOCAL_BASELINE)
   assert.equal(out.length, 3, 'the merged baseline plus both workspaces restated')
-  assert.deepEqual(out[0].value.items.map((w) => w.workspaceId), ['ws-local', V('w-1'), V('w-empty')])
+  assert.deepEqual(out[0].value.items.map((w) => w.workspaceId), [V('w-1'), V('w-empty'), 'ws-local'])
   assert.deepEqual(out[1], { type: 'upsert', workspace: { ...W1, workspaceId: V('w-1'), title: `${NAME} · 远端一`, sessionIds: [V('s1'), V('s2')] } })
   assert.deepEqual(out[2], { type: 'upsert', workspace: { ...EMPTY_WS, workspaceId: V('w-empty'), title: `${NAME} · 空组`, sessionIds: [] } })
 
@@ -1140,7 +1140,7 @@ test('T56: workspaces withheld while unpaired are revealed with their order posi
   m.setStatus('none')
   assert.deepEqual(m.onStatusChanged(), [
     { type: 'upsert', workspace: { ...remoteWorkspace('w-empty', '改名了', []), workspaceId: V('w-empty'), title: `${NAME} · 改名了`, sessionIds: [] } },
-    { type: 'order', workspaceIds: ['ws-local', V('w-empty')] },
+    { type: 'order', workspaceIds: [V('w-empty'), 'ws-local'] },
   ])
   const again = m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-empty', '空组', ['s9']) })
   assert.deepEqual(again, [
@@ -1153,7 +1153,7 @@ test('T56: a shown workspace whose sessions all leave keeps showing — no remov
   const ui = createUiModel()
   m.onLocal(LOCAL_BASELINE).forEach(ui.apply)
   m.onRemote({ type: 'baseline', value: { items: [remoteWorkspace('w-1', '远端一', ['s1'])], archivedSessionIds: [], pinnedSessionIds: [] } }).forEach(ui.apply)
-  assert.equal(ui.ids(), `ws-local,${V('w-1')}`)
+  assert.equal(ui.ids(), `${V('w-1')},ws-local`)
 
   // s1 moves to another workspace (its tombstone home moves with it), so
   // w-1's forwarded sessionIds becomes TRULY empty — and still no remove:
@@ -1164,9 +1164,9 @@ test('T56: a shown workspace whose sessions all leave keeps showing — no remov
     { type: 'upsert', workspace: { ...remoteWorkspace('w-1', '远端一', []), workspaceId: V('w-1'), title: `${NAME} · 远端一`, sessionIds: [] } },
   ])
   out.forEach(ui.apply)
-  assert.equal(ui.ids(), `ws-local,${V('w-1')},${V('w-2')}`, 'the emptied group stays visible until the page reload')
+  assert.equal(ui.ids(), `${V('w-1')},${V('w-2')},ws-local`, 'the emptied group stays visible until the page reload')
   assert.deepEqual(m.onLocal({ type: 'order', workspaceIds: ['ws-local'] }), [
-    { type: 'order', workspaceIds: ['ws-local', V('w-1'), V('w-2')] },
+    { type: 'order', workspaceIds: [V('w-1'), V('w-2'), 'ws-local'] },
   ])
 })
 
@@ -1184,7 +1184,7 @@ test('T56: a reconnecting baseline removes only SHOWN workspaces — a never-sho
   assert.deepEqual(out, [
     { type: 'upsert', workspace: { ...W2, workspaceId: V('w-2'), title: `${NAME} · 远端二`, sessionIds: [V('s3')] } },
     { type: 'remove', workspaceId: V('w-1') },
-    { type: 'order', workspaceIds: ['ws-local', V('w-2')] },
+    { type: 'order', workspaceIds: [V('w-2'), 'ws-local'] },
     { type: 'archived', archivedSessionIds: [] },
     { type: 'pinned', pinnedSessionIds: [] },
   ])
@@ -1213,7 +1213,7 @@ test('T56: onRemoteGone removes only the shown workspaces; an all-hidden unpaire
   const reborn = m.onRemote({ type: 'baseline', value: { items: [remoteWorkspace('w-1', '远端一', [])], archivedSessionIds: [], pinnedSessionIds: [] } })
   assert.deepEqual(reborn, [
     { type: 'upsert', workspace: { ...remoteWorkspace('w-1', '远端一', []), workspaceId: 'zr~ffffffff~w-1', title: '新服务器 · 远端一', sessionIds: [] } },
-    { type: 'order', workspaceIds: ['ws-local', 'zr~ffffffff~w-1'] },
+    { type: 'order', workspaceIds: ['zr~ffffffff~w-1', 'ws-local'] },
     { type: 'archived', archivedSessionIds: [] },
     { type: 'pinned', pinnedSessionIds: [] },
   ])
@@ -1247,7 +1247,7 @@ test('T56: an explicit server remove of a never-shown workspace is silent — th
   // would have blacklisted the id in the model forever)
   m.setStatus('none')
   m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-empty', '空组', ['s9']) }).forEach(ui.apply)
-  assert.equal(ui.ids(), `ws-local,${V('w-empty')}`)
+  assert.equal(ui.ids(), `${V('w-empty')},ws-local`)
 })
 
 test('T56 RT UI model: an empty server workspace renders immediately when connected and keeps its slot on first live session', () => {
@@ -1255,11 +1255,11 @@ test('T56 RT UI model: an empty server workspace renders immediately when connec
   const ui = createUiModel()
   m.onLocal(LOCAL_BASELINE).forEach(ui.apply)
   m.onRemote(T56_BASELINE).forEach(ui.apply)
-  assert.equal(ui.ids(), `ws-local,${V('w-1')},${V('w-empty')}`, 'the empty group renders immediately on connected baseline')
+  assert.equal(ui.ids(), `${V('w-1')},${V('w-empty')},ws-local`, 'the empty group renders immediately on connected baseline')
   assert.deepEqual(ui.model.items.find((item) => item.workspaceId === V('w-empty')).sessionIds, [])
 
   m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-empty', '空组', ['s9']) }).forEach(ui.apply)
-  assert.equal(ui.ids(), `ws-local,${V('w-1')},${V('w-empty')}`, 'live session updates the workspace in place')
+  assert.equal(ui.ids(), `${V('w-1')},${V('w-empty')},ws-local`, 'live session updates the workspace in place')
   const group = ui.model.items.find((item) => item.workspaceId === V('w-empty'))
   assert.deepEqual(group.sessionIds, [V('s9')])
 })
@@ -1366,7 +1366,7 @@ test('T58/T65: a hidden session stays hidden when its workspace is deleted; onRe
   // hidden session must NOT resurface as a 「未分组」 stray
   assert.deepEqual(m.onRemote({ type: 'remove', workspaceId: 'w-1' }), [
     { type: 'remove', workspaceId: V('w-1') },
-    { type: 'order', workspaceIds: ['ws-local', V('w-2')] },
+    { type: 'order', workspaceIds: [V('w-2'), 'ws-local'] },
   ])
   assert.deepEqual(m.onRemote({ type: 'archived', archivedSessionIds: [] }), [
     { type: 'archived', archivedSessionIds: ['session-l1', V('s1')] },
@@ -1503,7 +1503,7 @@ test('T65: a group whose only session is hidden still forwards with its tombston
   }
   const flushed = m.onLocal(LOCAL_BASELINE)
   assert.deepEqual(flushed, [
-    { type: 'baseline', value: { items: [LOCAL_WS, expectedW1], archivedSessionIds: [V('s1')], pinnedSessionIds: [] } },
+    { type: 'baseline', value: { items: [expectedW1, LOCAL_WS], archivedSessionIds: [V('s1')], pinnedSessionIds: [] } },
     { type: 'upsert', workspace: expectedW1 },
   ])
   assert.equal(m.hasPendingHide, false)
@@ -1769,7 +1769,7 @@ test('MS-3 localWorkspaceLists(): reads the cumulative local lists one workspace
   assert.deepEqual(localWorkspaceLists('junk', empty), empty, 'malformed frames observe nothing')
 })
 
-test('MS-3 composeMergedWorkspaceFrames(): local first, then each server\'s contribution in the given order', () => {
+test('MS-3 composeMergedWorkspaceFrames(): remotes first in the given order, then local', () => {
   const local = { orderIds: ['ws-local'], archivedIds: ['l-arch'], pinnedIds: ['l-pin'] }
   const serverA = {
     orderIds: [toVirtual('aaa11111', 'w-a')],
@@ -1785,7 +1785,7 @@ test('MS-3 composeMergedWorkspaceFrames(): local first, then each server\'s cont
   }
 
   const composed = composeMergedWorkspaceFrames(local, [serverA, serverB])
-  assert.deepEqual(composed.order, { type: 'order', workspaceIds: ['ws-local', toVirtual('aaa11111', 'w-a'), toVirtual('bbb22222', 'w-b')] })
+  assert.deepEqual(composed.order, { type: 'order', workspaceIds: [toVirtual('aaa11111', 'w-a'), toVirtual('bbb22222', 'w-b'), 'ws-local'] })
   assert.deepEqual(
     composed.archived,
     { type: 'archived', archivedSessionIds: ['l-arch', toVirtual('aaa11111', 'sa'), toVirtual('aaa11111', 'shared'), toVirtual('bbb22222', 'shared')] },
@@ -1970,4 +1970,64 @@ test('D23-5 createSessionStatusMerger(): holds until local baseline, virtualizes
     },
   ])
   assert.deepEqual(m.removeServer('srv-1'), [], 'second removeServer is no-op')
+})
+
+test('workspace remove and omitted baseline bump only the removed workspace id so re-addition revives in UI model', () => {
+  const m = merger()
+  const ui = createUiModel()
+  m.onLocal(LOCAL_BASELINE).forEach(ui.apply)
+  m.onRemote(REMOTE_BASELINE).forEach(ui.apply)
+  assert.equal(ui.ids(), `${V('w-1')},${V('w-2')},ws-local`)
+
+  // Partial baseline omits w-1 while keeping w-2 intact.
+  m.onRemote({
+    type: 'baseline',
+    value: { items: [remoteWorkspace('w-2', '远端二', ['s3'])], archivedSessionIds: [], pinnedSessionIds: [] },
+  }).forEach(ui.apply)
+  assert.equal(ui.ids(), `${V('w-2')},ws-local`)
+
+  // When w-1 returns, it gets a fresh virtual id while w-2 stays unmoved.
+  m.onRemote({
+    type: 'baseline',
+    value: { items: [remoteWorkspace('w-1', '远端一', ['s1']), remoteWorkspace('w-2', '远端二', ['s3'])], archivedSessionIds: [], pinnedSessionIds: [] },
+  }).forEach(ui.apply)
+  assert.equal(ui.ids(), `${V('#1~w-1')},${V('w-2')},ws-local`)
+
+  // Explicit remove followed by upsert also revives under the next per-workspace epoch.
+  m.onRemote({ type: 'remove', workspaceId: 'w-1' }).forEach(ui.apply)
+  assert.equal(ui.ids(), `${V('w-2')},ws-local`)
+  m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一回来', ['s9']) }).forEach(ui.apply)
+  assert.equal(ui.ids(), `${V('w-2')},${V('#2~w-1')},ws-local`)
+})
+
+test('malformed remote baseline without value.items array is dropped instead of wiping shown workspaces', () => {
+  const diagnostics = []
+  const m = createWorkspaceMerger({ serverId: SID, serverName: NAME, onDiagnostic: (msg) => diagnostics.push(msg) })
+  const ui = createUiModel()
+  m.onLocal(LOCAL_BASELINE).forEach(ui.apply)
+  m.onRemote(REMOTE_BASELINE).forEach(ui.apply)
+
+  assert.deepEqual(m.onRemote({ type: 'baseline' }), [])
+  assert.deepEqual(m.onRemote({ type: 'baseline', value: { items: null, archivedSessionIds: [], pinnedSessionIds: [] } }), [])
+  assert.deepEqual(m.onRemote({ type: 'baseline', value: { items: 'bad' } }), [])
+  assert.equal(ui.ids(), `${V('w-1')},${V('w-2')},ws-local`)
+  assert.equal(diagnostics.length, 3)
+})
+
+test('local replace frame merges active remote workspaces, archived, and pinned ids', () => {
+  const m = merger()
+  const ui = createUiModel()
+  m.onLocal(LOCAL_BASELINE).forEach(ui.apply)
+  m.onRemote(REMOTE_BASELINE).forEach(ui.apply)
+  m.onLocal({
+    type: 'replace',
+    value: {
+      items: [{ workspaceId: 'ws-local', title: '本地', sessionIds: ['l1'] }],
+      archivedSessionIds: ['l-arch'],
+      pinnedSessionIds: ['l-pin'],
+    },
+  }).forEach(ui.apply)
+  assert.equal(ui.ids(), `${V('w-1')},${V('w-2')},ws-local`)
+  assert.deepEqual(ui.model.archivedSessionIds, ['l-arch', V('s2')])
+  assert.deepEqual(ui.model.pinnedSessionIds, ['l-pin', V('s3')])
 })

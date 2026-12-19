@@ -102,7 +102,9 @@ test('T9: gateway writes bound listening port to lan-gate-runtime.json and remov
     const meta = JSON.parse(fs.readFileSync(runtimeFile, 'utf8'))
     assert.strictEqual(meta.port, boundPort)
     assert.strictEqual(meta.pid, gw.child.pid)
-    assert.strictEqual(fs.statSync(runtimeFile).mode & 0o777, 0o600)
+    if (process.platform !== 'win32') {
+      assert.strictEqual(fs.statSync(runtimeFile).mode & 0o777, 0o600)
+    }
   } finally {
     await stopAll(null, gw.child)
   }

@@ -526,7 +526,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [peerSelectedNetId, setPeerSelectedNetId] = useState('')
   const [peerBusy, setPeerBusy] = useState(false)
   const [peerFail, setPeerFail] = useState<string | null>(null)
-  const peerCloseLocked = peerBusy || peerOAuthUi.busy || peerOAuthUi.stage === 'authorize' || peerOAuthUi.stage === 'joining'
+  const peerCloseLocked = peerBusy
+    || ((wizardRole === 'peer' && !showSelfHosted)
+      && (peerOAuthUi.busy || peerOAuthUi.stage === 'authorize' || peerOAuthUi.stage === 'joining'))
   const [peerNotice, setPeerNotice] = useState<'trustOk' | undefined>()
   const [peerBusyNode, setPeerBusyNode] = useState<string | null>(null)
   const [peerActionFailed, setPeerActionFailed] = useState(false)
@@ -2561,7 +2563,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const openWizardAt = (targetStep: WizardStep, options?: { role?: WizardRole; target?: 'web' | 'desktop-client'; keepPeerRole?: boolean; resumePeerSelect?: boolean }): void => {
     setFormError(null)
     setSelfHostedAdvancedOpen(false)
-    setPeerResumeToSelect(options?.resumePeerSelect === true)
+    setPeerResumeToSelect(options?.resumePeerSelect ?? true)
     const nextRole = targetStep === 'pick' ? (options?.role ?? 'peer') : (options?.role ?? wizardRole)
     if (targetStep === 'pick') setWizardRole(nextRole)
     else if (options?.role !== undefined) setWizardRole(options.role)
@@ -2582,7 +2584,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     if (focus === 'official_oauth') {
       setPeerSelfHosted(false)
       setPeerOAuthGeneration((generation) => generation + 1)
-      openWizardAt('pick', { role: 'peer', resumePeerSelect: false })
+      openWizardAt('pick', { role: 'peer', resumePeerSelect: true })
       setAdvancedDetailsOpen(false)
     } else {
       openWizardAt('pick', { role: 'peer' })
@@ -2765,7 +2767,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                     setPeerFail(null)
                     setPeerSelfHosted(false)
                     setPeerOAuthGeneration((generation) => generation + 1)
-                    openWizardAt('pick', { role: 'peer', resumePeerSelect: false })
+                    openWizardAt('pick', { role: 'peer', resumePeerSelect: true })
                   }}
                 >
                   {t('wizard.peer.inviteMigrationCta')}
@@ -3040,7 +3042,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       openWizardAt('pick', { role: 'peer', resumePeerSelect: true })
                     } else {
                       if (hasOfficialGateway) setPeerSelfHosted(true)
-                      openWizardAt('pick', { role: 'peer', resumePeerSelect: false })
+                      openWizardAt('pick', { role: 'peer', resumePeerSelect: true })
                     }
                   }}
                 >
@@ -3526,7 +3528,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         <div className="zr-wizard-peerFull" data-active={!showSelfHosted} ref={(element) => setPeerLayerActive(element, !showSelfHosted)}>
                           <PeerOAuthPairing
                             key={peerOAuthGeneration}
-                            active={!showSelfHosted}
+                            active={!showSelfHosted && wizardRole === 'peer'}
                             selectedRole={wizardRole === 'peer'}
                             resumeToSelect={peerResumeToSelect}
                             initialNetworkId={peerView?.networkId}

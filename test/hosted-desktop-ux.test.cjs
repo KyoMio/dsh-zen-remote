@@ -276,7 +276,9 @@ test('iOS PWA handoff: 7-day persistence across restart, single-use disk deletio
     assert.ok(htmlResRepeat.body.includes(manifestPath), 'fresh >24h handoff token should be reused')
 
     const disk1 = JSON.parse(fs.readFileSync(statePath, 'utf8'))
-    assert.equal(fs.statSync(statePath).mode & 0o777, 0o600)
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(statePath).mode & 0o777, 0o600)
+    }
     assert.ok(disk1.installHandoffs?.[tok1], 'handoff token persisted to 0600 lan-gate-state.json')
     const ttlMs = disk1.installHandoffs[tok1].expiresAt - Date.now()
     assert.ok(ttlMs > 6.9 * 24 * 3600_000 && ttlMs <= 7.05 * 24 * 3600_000, `expected 7d TTL, got ${ttlMs}`)

@@ -5,6 +5,7 @@ import type { FetchRouteInterceptDiagnostics } from './fetch-route-intercept.js'
 import type { CurrentSessionRead, InterceptDiagnostics } from './intercept.js';
 import type { PluginRouteInterceptDiagnostics } from './plugin-route-intercept.js';
 import type { PeerEngine } from './peer/engine.js';
+import { PairingOAuthClient } from './peer/pairing-oauth.js';
 import type { BridgeStatus } from './plugin-bridge.js';
 import type { RelayClient } from './relay-client.js';
 import type { RelayPool } from './relay-pool.js';
@@ -114,6 +115,10 @@ export interface ClientHandlerOptions {
     getPeerNetworkOrigin?: () => string | undefined;
     officialPairingOrigin?: string | undefined;
     pairingStateFile?: string | undefined;
+    /** Shared renewable pairing-credential manager. When supplied, every
+     * client handler (web + CLI IPC + VAPID sync) coordinates refreshes through
+     * this one instance instead of constructing a private client. */
+    pairingClient?: PairingOAuthClient | undefined;
     getHostedDiagnostics?: () => Record<string, unknown> | undefined;
     telemetry?: TelemetryClient | undefined;
 }

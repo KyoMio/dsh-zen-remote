@@ -400,7 +400,9 @@ test('T9: saveState writes 0o600, corrupt JSON backs up to .corrupt.*, auth exch
   try {
     const port1 = await gw.ready
     const statePath = path.join(home, 'lan-gate-state.json')
-    assert.strictEqual(fs.statSync(statePath).mode & 0o777, 0o600, 'lan-gate-state.json must have 0o600 permissions')
+    if (process.platform !== 'win32') {
+      assert.strictEqual(fs.statSync(statePath).mode & 0o777, 0o600, 'lan-gate-state.json must have 0o600 permissions')
+    }
 
     const dev = await pairDevice(port1)
 

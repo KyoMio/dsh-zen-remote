@@ -24,6 +24,7 @@ import {
   deriveClientStatusView,
   derivePeerStatusView,
   isRttCapDemotion,
+  isRoutableVapidSubject,
   deriveSettingsView,
   localOpsAllowed,
   normalizePairingCode,
@@ -1349,4 +1350,114 @@ test('Unit 1B: actionable bridge refusal guidance maps all unbridged reasons cle
     assert.ok(typeof zh[hintKey] === 'string' && zh[hintKey].length > 0, `missing zh copy for ${hintKey}`)
     assert.ok(typeof en[hintKey] === 'string' && en[hintKey].length > 0, `missing en copy for ${hintKey}`)
   }
+})
+
+test('KMN-39: isRoutableVapidSubject matches the host validator and rejects placeholder/non-routable subjects', async () => {
+  const host = await import(new URL('../lib/config.js', import.meta.url).href)
+  const rejects = [
+    '',
+    '   ',
+    'mailto:',
+    'mailto:admin@localhost',
+    'mailto:service.example',
+    'mailto:j.doe@intranet',
+    'mailto:user@example.local',
+    'mailto:user@host.invalid',
+    'mailto:user@host.example',
+    'mailto:a@b',
+    'mailto:a@@b.com',
+    'mailto:.a@b.com',
+    'mailto:a..b@c.com',
+    'mailto:user@example.com ',
+    'mailto:user@example.com\n',
+    'https://test.invalid:badport',
+    'https://127.0.0.1',
+    'https://[::1]',
+    'https://localhost',
+    'https://foo.local',
+    'https://user:pass@example.com',
+    'http://example.com',
+  ]
+  const accepts = [
+    'mailto:localhost-alert@example.com',
+    'mailto:user@example.com',
+    'mailto:a@b.c',
+    'mailto:foo@bar.baz',
+    'mailto:admin@example.net',
+    'mailto:support@zen-remote.com',
+    'https://example.com/push',
+    'https://example.test',
+    'https://example.com',
+  ]
+  for (const value of [...rejects, ...accepts]) {
+    assert.equal(isRoutableVapidSubject(value), host.isRoutableVapidSubject(value), `client/host parity for ${JSON.stringify(value)}`)
+  }
+  for (const value of rejects) assert.equal(isRoutableVapidSubject(value), false, `reject ${JSON.stringify(value)}`)
+  for (const value of accepts) assert.equal(isRoutableVapidSubject(value), true, `accept ${value}`)
+
+  assert.equal(host.vapidSubjectFromEmail(' user@example.com '), 'mailto:user@example.com')
+  assert.equal(host.vapidSubjectFromEmail('not-an-email'), undefined)
+  assert.equal(host.vapidSubjectFromEmail('user@localhost'), undefined)
+  assert.equal(host.vapidSubjectFromEmail('user@host.local'), undefined)
+  assert.equal(host.vapidSubjectFromEmail(undefined), undefined)
+
+  assert.deepEqual(host.classifyVapidSubject({ configured: 'mailto:owner@example.com', configuredSource: 'row', oauthAuto: 'mailto:oauth@example.com', hostedFallback: 'mailto:hosted@example.com' }), {
+    status: 'configured',
+    vapidSubject: 'mailto:owner@example.com',
+  })
+  assert.deepEqual(host.classifyVapidSubject({ configured: 'mailto:support@zen-remote.com', configuredSource: 'default', oauthAuto: 'mailto:oauth@example.com', hostedFallback: 'mailto:hosted@example.com' }), {
+    status: 'oauth-auto',
+    vapidSubject: 'mailto:oauth@example.com',
+  })
+  assert.deepEqual(host.classifyVapidSubject({ configured: 'mailto:admin@localhost', configuredSource: 'row', oauthAuto: 'mailto:oauth@example.com', hostedFallback: 'mailto:hosted@example.com' }), {
+    status: 'oauth-auto',
+    vapidSubject: 'mailto:oauth@example.com',
+  })
+  assert.deepEqual(host.classifyVapidSubject({ configured: '', oauthAuto: '', hostedFallback: 'mailto:hosted@example.com' }), {
+    status: 'hosted-fallback',
+    vapidSubject: 'mailto:hosted@example.com',
+  })
+  assert.deepEqual(host.classifyVapidSubject({ configured: 'mailto:admin@localhost', configuredSource: 'row' }), {
+    status: 'missing',
+    vapidSubject: 'mailto:support@zen-remote.com',
+  })
+  assert.deepEqual(host.classifyVapidSubject({ configured: 'mailto:support@zen-remote.com', configuredSource: 'default' }), {
+    status: 'configured',
+    vapidSubject: 'mailto:support@zen-remote.com',
+  })
+})
+
+test('KMN-39: deriveSettingsView exposes vapidSubjectStatus and the effective vapidSubject', () => {
+  const configured = deriveSettingsView(STATUS, { now: NOW })
+  assert.equal(configured.vapidSubjectStatus, 'configured')
+  assert.equal(configured.vapidSubject, 'mailto:admin@example.net')
+
+  const oauthAuto = deriveSettingsView({
+    ...STATUS,
+    vapidSubjectStatus: 'oauth-auto',
+    vapidSubject: 'mailto:oauth@example.com',
+  }, { now: NOW })
+  assert.equal(oauthAuto.vapidSubjectStatus, 'oauth-auto')
+  assert.equal(oauthAuto.vapidSubject, 'mailto:oauth@example.com')
+
+  const hostedFallback = deriveSettingsView({
+    ...STATUS,
+    vapidSubjectStatus: 'hosted-fallback',
+    vapidSubject: 'mailto:hosted@example.com',
+  }, { now: NOW })
+  assert.equal(hostedFallback.vapidSubjectStatus, 'hosted-fallback')
+  assert.equal(hostedFallback.vapidSubject, 'mailto:hosted@example.com')
+
+  const missing = deriveSettingsView({
+    ...STATUS,
+    vapidSubjectStatus: 'missing',
+    vapidSubject: 'mailto:support@zen-remote.com',
+    config: { values: { ...VALUES, vapidSubject: 'mailto:admin@localhost' }, sources: SOURCES },
+  }, { now: NOW })
+  assert.equal(missing.vapidSubjectStatus, 'missing')
+  assert.equal(missing.vapidSubject, 'mailto:support@zen-remote.com')
+
+  const absent = deriveSettingsView({ ok: true }, { now: NOW })
+  assert.equal(absent.vapidSubjectStatus, 'missing')
+  assert.equal(absent.vapidSubject, '')
 })

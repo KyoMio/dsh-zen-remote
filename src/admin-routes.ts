@@ -1,7 +1,8 @@
 import { withPeer } from './owner-peer.js'
 import { request as httpRequest } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import type { ConfigSource, ZenRemoteConfig } from './config.js'
+import { classifyVapidSubject } from './config.js'
+import type { ConfigSource, VapidSubjectStatus, ZenRemoteConfig } from './config.js'
 import { responseJson, sameOriginPost } from './http.js'
 import type { BridgeRegistry } from './plugin-bridge.js'
 import type { RelayGateway } from './relay-server.js'
@@ -127,6 +128,17 @@ function publicConfigSnapshot(snapshot: AdminConfigSnapshot): AdminPublicConfig 
   }
 }
 
+function redactVapidConfig(config: AdminPublicConfig): AdminPublicConfig {
+  const values = { ...config.values } as Record<string, unknown>
+  const sources = { ...config.sources } as Record<string, unknown>
+  delete values.vapidSubject
+  delete sources.vapidSubject
+  return {
+    values: values as AdminPublicConfig['values'],
+    sources: sources as AdminPublicConfig['sources'],
+  }
+}
+
 export interface AdminHandlerOptions {
   /** The connection service's admit, injected by apply(); tests fake it. */
   admit: (req: IncomingMessage) => AdminAdmission
@@ -159,6 +171,10 @@ export interface AdminHandlerOptions {
   /** Synchronized hosted / gateway-tls PWA diagnostic guidance for peer mode. */
   getHostedGuidance?: () => HostedPwaGuidance | null
   getPeerStatus?: () => PeerEngineStatus | undefined
+  /** Effective VAPID subject classification (KMN-39): explicit config, the
+   * official OAuth account email auto-fill, the hosted gateway fallback, or
+   * the unconfigured placeholder. */
+  getVapidSubjectStatus?: () => { status: VapidSubjectStatus; vapidSubject: string }
   pluginBridge?: {
     registry: BridgeRegistry
     getConsent: () => Record<string, boolean>
@@ -289,6 +305,13 @@ function testPushPayload(lang: ZenRemoteConfig['lang']): { title: string; body: 
   return { ...(lang === 'en' ? TEST_PUSH_COPY.en : TEST_PUSH_COPY.zh), tag: TEST_PUSH_TAG }
 }
 
+function isVapidSubjectStatus(value: unknown): value is VapidSubjectStatus {
+  return value === 'configured'
+    || value === 'oauth-auto'
+    || value === 'hosted-fallback'
+    || value === 'missing'
+}
+
 // The browser can see connection counts. Identities, network IDs, endpoints
 // and the roster stay on the local-only peer/status route.
 export function peerOverview({ gatewayState, peers, relayQuotaExhausted }: PeerEngineStatus) {
@@ -335,6 +358,7 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
     ;(gateway as { lastWebClaim?: unknown }).lastWebClaim = null
     // The local boot history can contain request paths from other devices.
     delete (gateway as { pwaDiag?: unknown }).pwaDiag
+    delete (gateway as { vapidSubject?: unknown }).vapidSubject
     const hostedObj = (gateway as { hosted?: unknown }).hosted
     if (hostedObj !== null && typeof hostedObj === 'object') {
       ;(hostedObj as { pendingApprovals?: unknown }).pendingApprovals = []
@@ -344,13 +368,38 @@ async function respondStatus(options: AdminHandlerOptions, req: IncomingMessage,
   const remoteEnvironmentsSupported = options.getRemoteEnvironmentsSupported?.()
   const hostedGuidance = options.getHostedGuidance?.() ?? null
   const peer = viaGateway && config.values.role === 'peer' ? options.getPeerStatus?.() : undefined
+  const vapid = options.getVapidSubjectStatus?.()
+  const fallbackVapid = classifyVapidSubject({
+    configured: config.values.vapidSubject,
+    configuredSource: config.sources.vapidSubject,
+  })
+  const gatewayVapid = gateway !== null && typeof gateway === 'object'
+    ? (gateway as { vapidSubject?: unknown }).vapidSubject
+    : undefined
+  const gatewayVapidStatus = gateway !== null && typeof gateway === 'object'
+    ? (gateway as { vapidSubjectStatus?: unknown }).vapidSubjectStatus
+    : undefined
+  const gatewayVapidSubject = typeof gatewayVapid === 'string' && gatewayVapid !== '' ? gatewayVapid : undefined
+  const childVapidStatus: VapidSubjectStatus | undefined = isVapidSubjectStatus(gatewayVapidStatus)
+    ? gatewayVapidStatus
+    : undefined
+  const childAuthoritative = gatewayReachable && childVapidStatus !== undefined
+  const vapidSubjectStatus: VapidSubjectStatus = childAuthoritative && childVapidStatus !== undefined
+    ? childVapidStatus
+    : vapid?.status ?? childVapidStatus ?? fallbackVapid.status
+  const vapidSubject = childAuthoritative && childVapidStatus !== undefined
+    ? (gatewayVapidSubject ?? fallbackVapid.vapidSubject)
+    : (vapid?.vapidSubject ?? gatewayVapidSubject ?? fallbackVapid.vapidSubject)
+  const responseConfig = viaGateway ? redactVapidConfig(config) : config
   responseJson(res, 200, {
     ok: true,
     gateway,
     gatewayReachable,
     gatewayStatus,
-    config,
+    config: responseConfig,
     viaGateway,
+    vapidSubjectStatus,
+    ...(viaGateway ? {} : { vapidSubject }),
     ...(!viaGateway ? { ingressMode: rawConfig.values.ingressMode } : {}),
     ...(peer !== undefined ? { peerOverview: peerOverview(peer) } : {}),
     ...(typeof dshVersion === 'string' && dshVersion !== '' ? { dshVersion } : {}),
