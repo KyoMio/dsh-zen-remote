@@ -414,7 +414,7 @@ export function safeUploadName(raw: string): string {
     .replace(/^\.+/u, '')
     .trim()
     .replace(/[. ]+$/u, '')
-  if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu.test(cleaned)) cleaned = `_${cleaned}`
+  if (/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/iu.test(cleaned)) cleaned = `_${cleaned}`
   const candidate = cleaned === '' ? 'upload.bin' : cleaned
   if (Buffer.byteLength(candidate) <= MAX_NAME_BYTES) return candidate
   const extension = extname(candidate).slice(0, 20)
@@ -499,7 +499,7 @@ async function ensureSelfIgnoring(directory: string): Promise<void> {
   try {
     await writeFile(join(directory, '.gitignore'), '*\n!.gitignore\n', { flag: 'wx', mode: 0o644 })
   } catch (error) {
-    if (!isErrnoCode(error, 'EEXIST') && !isErrnoCode(error, 'EROFS') && !isErrnoCode(error, 'EACCES')) throw error
+    if (!isErrnoCode(error, 'EEXIST') && !isErrnoCode(error, 'EROFS') && !isErrnoCode(error, 'EACCES') && !isErrnoCode(error, 'EPERM')) throw error
   }
 }
 

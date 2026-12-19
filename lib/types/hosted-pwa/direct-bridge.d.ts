@@ -56,6 +56,7 @@ export declare function sanitizeDirectPath(rawUrl: unknown): string | null;
 export declare function isHostedForbiddenPath(rawUrl: string, options?: {
     isUpgrade?: boolean;
 }): boolean;
+export declare function isExcludedVirtualInterface(name: string): boolean;
 export declare function listDesktopDirectHostIps(): string[];
 export declare class HostedDirectBridge {
     #private;

@@ -11,6 +11,9 @@ const FS_ATOMIC_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'fs-atomic
 const BOOTSTRAP_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'bootstrap.js')).href
 const CONFIG_WRITER_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'config-writer.js')).href
 const IPC_SERVER_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'ipc-server.js')).href
+const INDEX_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href
+const DEBUG_REDACT_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'debug-redact.js')).href
+const DIRECT_BRIDGE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'direct-bridge.js')).href
 const IS_WIN = process.platform === 'win32'
 
 function makeTmp(tag) {
@@ -259,4 +262,67 @@ test('ipc: isWindowsPipePath and static cross-platform guardrails', async () => 
 
   const writerSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'cli', 'config-writer.ts'), 'utf8')
   assert.match(writerSrc, /stripTrailingCr|endsWith\('\\r'\)/u)
+})
+
+test('index: safeUploadName escapes com0/lpt0/COM1 and ensureSelfIgnoring tolerates EPERM', async () => {
+  const { safeUploadName } = await import(INDEX_URL)
+  const cases = [
+    ['com0', '_com0'],
+    ['lpt0', '_lpt0'],
+    ['COM0.log', '_COM0.log'],
+    ['lpt0.txt', '_lpt0.txt'],
+    ['COM1.txt', '_COM1.txt'],
+    ['normal.txt', 'normal.txt'],
+  ]
+  for (const [input, expected] of cases) {
+    assert.equal(safeUploadName(input), expected, input)
+  }
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'index.ts'), 'utf8')
+  assert.match(src, /ensureSelfIgnoring[\s\S]{0,400}EPERM/u)
+})
+
+test('debug-redact: redactText folds Windows home case-insensitively and keeps POSIX case-sensitive', async () => {
+  const { redactText } = await import(DEBUG_REDACT_URL)
+  assert.equal(
+    redactText('reading c:\\users\\alice\\work\\a.txt', { home: 'C:\\Users\\Alice' }),
+    'reading ~/work\\a.txt',
+  )
+  assert.equal(
+    redactText('reading \\\\FILESERVER\\Home\\Alice\\note.md', { home: '\\\\fileserver\\home\\alice' }),
+    'reading ~/note.md',
+  )
+  assert.equal(
+    redactText('reading /Home/Alice/a.txt', { home: '/home/alice' }),
+    'reading <路径:a.txt>',
+  )
+  assert.equal(
+    redactText('reading /home/alice/a.txt', { home: '/home/alice' }),
+    'reading ~/a.txt',
+  )
+})
+
+test('direct-bridge: isExcludedVirtualInterface filters virtual NICs without excluding utun', async () => {
+  const { isExcludedVirtualInterface } = await import(DIRECT_BRIDGE_URL)
+  const excluded = [
+    'docker0',
+    'br-abc123',
+    'veth1234',
+    'cni0',
+    'flannel.1',
+    'virbr0',
+    'cali0123',
+    'awdl0',
+    'llw0',
+    'anpi0',
+    'vEthernet (Default Switch)',
+    'WSL',
+    'Loopback Pseudo-Interface 1',
+  ]
+  const allowed = ['utun0', 'utun4', 'en0', 'eth0', 'wlan0', 'Wi-Fi', 'Tailscale']
+  for (const name of excluded) {
+    assert.equal(isExcludedVirtualInterface(name), true, `expected excluded: ${name}`)
+  }
+  for (const name of allowed) {
+    assert.equal(isExcludedVirtualInterface(name), false, `expected allowed: ${name}`)
+  }
 })

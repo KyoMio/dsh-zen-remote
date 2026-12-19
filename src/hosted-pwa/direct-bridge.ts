@@ -206,13 +206,19 @@ export function isHostedForbiddenPath(rawUrl: string, options?: { isUpgrade?: bo
   return false
 }
 
+const EXCLUDED_VIRTUAL_INTERFACE_RE = /^(?:docker\d*|br-|veth|cni\d*|flannel|virbr\d*|cali|awdl\d*|llw\d*|anpi\d*|vEthernet|WSL|Loopback)/iu
+
+export function isExcludedVirtualInterface(name: string): boolean {
+  return EXCLUDED_VIRTUAL_INTERFACE_RE.test(name)
+}
+
 export function listDesktopDirectHostIps(): string[] {
   const out: string[] = []
   try {
     const ifaces = networkInterfaces()
     for (const [name, entries] of Object.entries(ifaces)) {
       if (!Array.isArray(entries)) continue
-      if (/^(?:docker\d*|br-|veth|cni\d*|flannel|virbr\d*|cali)/i.test(name)) continue
+      if (isExcludedVirtualInterface(name)) continue
       for (const entry of entries) {
         if (!entry || entry.internal) continue
         if (entry.family === 'IPv4') {
