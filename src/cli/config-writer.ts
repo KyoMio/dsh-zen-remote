@@ -1,5 +1,6 @@
-import { chmodSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { atomicWriteFileSync } from '../fs-atomic.js'
 import { resolveConfig } from '../config.js'
 import type { ConfigSource, ZenRemoteConfig } from '../config.js'
 
@@ -80,13 +81,11 @@ function readFileAt(dshHome: string): Record<string, unknown> {
 
 function writeJsonAtomic(dshHome: string, body: Record<string, unknown>): void {
   const file = join(dshHome, 'lan-gate.config.json')
-  try {
-    mkdirSync(dshHome, { recursive: true })
-  } catch {}
-  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`
-  writeFileSync(tmp, `${JSON.stringify(body, null, 2)}\n`, { mode: 0o600 })
-  chmodSync(tmp, 0o600)
-  renameSync(tmp, file)
+  atomicWriteFileSync(file, `${JSON.stringify(body, null, 2)}\n`, {
+    mode: 0o600,
+    strictChmod: true,
+    fallbackDirectWrite: false,
+  })
 }
 
 function patchFileCandidates(dshHome: string, profileName: string | undefined): string[] {
@@ -257,9 +256,7 @@ export function writeCliConfig(options: WriteCliConfigOptions): WriteCliConfigRe
         try {
           mode = statSync(file).mode & 0o777
         } catch {}
-        const tmp = `${file}.tmp-${process.pid}-${Date.now()}`
-        writeFileSync(tmp, after, { mode })
-        renameSync(tmp, file)
+        atomicWriteFileSync(file, after, { mode })
       } catch {}
     }
 

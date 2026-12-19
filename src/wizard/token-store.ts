@@ -11,8 +11,9 @@
  * into a response.
  */
 
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { readFileSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { atomicWriteFileSync } from '../fs-atomic.js'
 import { ingressDir } from './binary.js'
 
 export function cfTokenPath(dshHome: string): string {
@@ -24,22 +25,7 @@ export function cfTokenPath(dshHome: string): string {
  * EPERM/EACCES. */
 export function writeCfTokenFile(dshHome: string, token: string): string {
   const finalPath = cfTokenPath(dshHome)
-  const partPath = `${finalPath}.part`
-  try {
-    mkdirSync(ingressDir(dshHome), { recursive: true })
-    writeFileSync(partPath, token, { mode: 0o600 })
-    try { chmodSync(partPath, 0o600) } catch {}
-    try {
-      renameSync(partPath, finalPath)
-    } catch {
-      writeFileSync(finalPath, token, { mode: 0o600 })
-      try { chmodSync(finalPath, 0o600) } catch {}
-      rmSync(partPath, { force: true })
-    }
-  } catch (error) {
-    rmSync(partPath, { force: true })
-    throw error
-  }
+  atomicWriteFileSync(finalPath, token, { mode: 0o600, fallbackDirectWrite: true })
   return finalPath
 }
 

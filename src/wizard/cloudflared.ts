@@ -17,8 +17,9 @@
  * ctx.effect so the row's disposal kills cloudflared too.
  */
 
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { atomicWriteFileSync } from '../fs-atomic.js'
 import { ensureBinary, BinaryDownloadError, type DownloadProgress } from './binary-io.js'
 import { ingressDir, type BinaryPlatform } from './binary.js'
 import type { SubprocessServiceLike, SubprocessHandleLike } from './caddy-process.js'
@@ -44,22 +45,7 @@ export function tunnelTokenConfigured(dshHome: string): boolean {
  */
 export function writeTunnelTokenFile(dshHome: string, token: string): string {
   const finalPath = tunnelTokenPath(dshHome)
-  const partPath = `${finalPath}.part`
-  try {
-    mkdirSync(ingressDir(dshHome), { recursive: true })
-    writeFileSync(partPath, token, { mode: 0o600 })
-    try { chmodSync(partPath, 0o600) } catch {}
-    try {
-      renameSync(partPath, finalPath)
-    } catch {
-      writeFileSync(finalPath, token, { mode: 0o600 })
-      try { chmodSync(finalPath, 0o600) } catch {}
-      rmSync(partPath, { force: true })
-    }
-  } catch (error) {
-    rmSync(partPath, { force: true })
-    throw error
-  }
+  atomicWriteFileSync(finalPath, token, { mode: 0o600, fallbackDirectWrite: true })
   return finalPath
 }
 

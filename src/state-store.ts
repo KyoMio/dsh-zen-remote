@@ -1,7 +1,8 @@
 import { randomBytes } from 'node:crypto'
-import { chmodSync, closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs'
+import { chmodSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { normalizeServerUrl } from './client-pairing.js'
+import { atomicWriteFileSync } from './fs-atomic.js'
 import { generatePeerIdentity, verifySelfCertifyingNodeId } from './peer/crypto.js'
 import type { TelemetryDailyCounters } from './telemetry/schema.js'
 import { isPlainObject } from './plain-object.js'
@@ -472,27 +473,12 @@ export function writeStateFile(filePath: string, updater: (current: ZenRemoteSta
   if (typeof merged.telemetryTransitionFlushes === 'number' && Number.isInteger(merged.telemetryTransitionFlushes) && merged.telemetryTransitionFlushes >= 0) {
     out.telemetryTransitionFlushes = merged.telemetryTransitionFlushes
   }
-  mkdirSync(dirname(filePath), { recursive: true })
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}`
-  const fd = openSync(tmpPath, 'w', 0o600)
-  try {
-    writeSync(fd, JSON.stringify(out), undefined, 'utf8')
-    fsyncSync(fd)
-  } finally {
-    closeSync(fd)
-  }
-  // write mode only applies at creation; chmod is MANDATORY (PC-13) before
-  // atomic rename so no caller ever observes looser permissions or torn writes.
-  try {
-    chmodSync(tmpPath, 0o600)
-    renameSync(tmpPath, filePath)
-  } catch (error) {
-    try {
-      unlinkSync(tmpPath)
-    } catch {
-    }
-    throw error
-  }
+  atomicWriteFileSync(filePath, JSON.stringify(out), {
+    mode: 0o600,
+    fsync: true,
+    strictChmod: true,
+    fallbackDirectWrite: false,
+  })
 }
 
 /**
