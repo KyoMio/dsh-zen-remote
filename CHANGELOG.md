@@ -3,6 +3,24 @@
 This file tracks user-visible changes (Compatibility / Added / Improved / Fixed), mirrored into each GitHub Release body (English first, Chinese second, from this release onward). Older releases are archived in [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases).
 本文件记录用户可感知的变化，自本版本起采用英文在前、中文在后的双语格式；更早归档见 [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases)。
 
+## 3.1.5（2026-12-19）
+
+### English
+
+#### Fixed
+
+- Fixed continuous background session history downloads when recent sessions exceed the cache budget or multiple connected machines compete for cache space. Prewarm now keeps the newest sessions that fit without evicting recently opened sessions or paged history, and resumes automatically once space is freed.
+- Fixed background prewarm retrying repeatedly without delay after unexpected or inconsistent snapshot responses.
+
+---
+
+### 中文
+
+#### 修复
+
+- 修复近期会话总量超出缓存上限或多台已连接设备共用缓存时，后台预热持续重复下载会话历史的问题。现在会优先保留能装下的最新会话，不再挤掉已打开的会话与历史分页，并在空间释放后自动恢复。
+- 修复后台预热在收到异常或不一致的快照响应后零延迟反复重试的问题。
+
 ## 3.1.4（2026-12-18）
 
 ### English

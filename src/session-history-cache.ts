@@ -30,6 +30,13 @@ export const DEFAULT_OFFLINE_TTL_MS = 30 * 60 * 1000
 export const DEFAULT_HANDOFF_TTL_MS = 2_000
 
 export type CacheTier = 'visited' | 'prewarmed'
+export type EvictPolicy = 'any' | 'prewarmed-only' | 'none'
+export type PutSnapshotOutcome = 'stored' | 'invalid' | 'oversized' | 'quota-server' | 'quota-global'
+
+export interface PutSnapshotOptions {
+  evictPolicy?: EvictPolicy
+  onOutcome?: (outcome: Exclude<PutSnapshotOutcome, 'invalid'>) => void
+}
 
 export interface CacheClock {
   now(): number
@@ -143,6 +150,13 @@ export interface SessionHistoryCacheOptions {
 
 export interface SessionHistoryCache {
   putSnapshot(serverId: string, address: SessionAddressInput, rawSnapshot: unknown, tier: CacheTier): boolean
+  putSnapshotWithOutcome(
+    serverId: string,
+    address: SessionAddressInput,
+    rawSnapshot: unknown,
+    tier: CacheTier,
+    options?: PutSnapshotOptions,
+  ): PutSnapshotOutcome
   getSnapshot(
     serverId: string,
     address: SessionAddressInput,
@@ -152,9 +166,24 @@ export interface SessionHistoryCache {
     serverId: string,
     address: SessionAddressInput,
   ): { cursor: number; stale: boolean; tier: CacheTier } | undefined
-  appendRecord(serverId: string, address: SessionAddressInput, event: unknown): boolean
-  applyDelta(serverId: string, address: SessionAddressInput, delta: SnapshotDeltaInput): CachedSnapshotFrame | undefined
-  updateProjections(serverId: string, address: SessionAddressInput, projections: unknown): boolean
+  appendRecord(
+    serverId: string,
+    address: SessionAddressInput,
+    event: unknown,
+    options?: PutSnapshotOptions,
+  ): boolean
+  applyDelta(
+    serverId: string,
+    address: SessionAddressInput,
+    delta: SnapshotDeltaInput,
+    options?: PutSnapshotOptions,
+  ): CachedSnapshotFrame | undefined
+  updateProjections(
+    serverId: string,
+    address: SessionAddressInput,
+    projections: unknown,
+    options?: PutSnapshotOptions,
+  ): boolean
   markStale(serverId: string, address: SessionAddressInput): void
   getPage(serverId: string, address: SessionAddressInput, params: PageCacheKeyParams): unknown | undefined
   putPage(serverId: string, address: SessionAddressInput, params: PageCacheKeyParams, value: unknown): boolean
@@ -170,6 +199,9 @@ export interface SessionHistoryCache {
   parkHandoff(serverId: string, address: SessionAddressInput, payload: HandoffPayload): void
   takeHandoff(serverId: string, address: SessionAddressInput): HandoffPayload | undefined
   stats(): SessionHistoryCacheStats
+  reclaimSeq(): number
+  serverReclaimSeq(serverId: string): number
+  subscribeReclaim(listener: (serverId?: string) => void): () => void
 }
 
 /**
@@ -425,6 +457,80 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
   let pageBytesTotal = 0
   let prewarmedCount = 0
   let visitedCount = 0
+  let globalReclaimSeq = 0
+  let baseServerReclaimSeq = 0
+  let maxServerReclaimSeq = 0
+  const serverReclaimSeqs = new Map<string, number>()
+  const reclaimListeners = new Set<(serverId?: string) => void>()
+
+  function reclaimSeq(): number {
+    return globalReclaimSeq
+  }
+
+  function serverReclaimSeq(serverId: string): number {
+    return serverReclaimSeqs.get(serverId) ?? baseServerReclaimSeq
+  }
+
+  function bumpServerReclaim(serverId: string): void {
+    const next = (serverReclaimSeqs.get(serverId) ?? baseServerReclaimSeq) + 1
+    serverReclaimSeqs.set(serverId, next)
+    if (next > maxServerReclaimSeq) maxServerReclaimSeq = next
+  }
+
+  function notifyReclaim(serverId?: string): void {
+    for (const listener of [...reclaimListeners]) {
+      try {
+        listener(serverId)
+      } catch {
+      }
+    }
+  }
+
+  function bumpReclaim(opts: { serverId?: string; serverIds?: Iterable<string>; global: boolean }): void {
+    const ids = new Set<string>()
+    if (opts.serverId !== undefined) ids.add(opts.serverId)
+    if (opts.serverIds !== undefined) {
+      for (const id of opts.serverIds) ids.add(id)
+    }
+    if (!opts.global && ids.size === 0) return
+    if (opts.global) globalReclaimSeq += 1
+    for (const id of ids) bumpServerReclaim(id)
+    notifyReclaim(ids.size === 1 ? [...ids][0] : undefined)
+  }
+
+  function subscribeReclaim(listener: (serverId?: string) => void): () => void {
+    reclaimListeners.add(listener)
+    return () => {
+      reclaimListeners.delete(listener)
+    }
+  }
+
+  function maybeBumpNetShrink(
+    serverId: string,
+    prevSrvBytes: number,
+    prevSrvCount: number,
+    prevTotalBytes: number,
+    evictedServers?: ReadonlySet<string>,
+  ): void {
+    const shrunkServers = new Set<string>()
+    if (evictedServers !== undefined) {
+      for (const evictedId of evictedServers) {
+        if (evictedId !== serverId) shrunkServers.add(evictedId)
+      }
+    }
+    const nextSrvCount = serverSnapshotMaps.get(serverId)?.size ?? 0
+    if ((serverBytes.get(serverId) ?? 0) < prevSrvBytes || nextSrvCount < prevSrvCount) {
+      shrunkServers.add(serverId)
+    }
+    const totalShrank = snapshotBytesTotal + pageBytesTotal < prevTotalBytes
+    if (shrunkServers.size > 0 || totalShrank) {
+      bumpReclaim({ serverIds: shrunkServers, global: totalShrank })
+    }
+  }
+
+  function isOversizedSnapshot(byteLength: number): boolean {
+    return byteLength > maxSnapshotBytes || byteLength > maxBytesPerServer || byteLength > maxTotalBytes
+  }
 
   function touchSnapshotLru(entry: InternalSnapshotEntry): void {
     snapshots.delete(entry.key)
@@ -507,10 +613,15 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
     }
   }
 
-  function enforceGlobalQuota(protectedSnapshotKey?: string, protectedPageKey?: string): void {
+  function enforceGlobalQuota(
+    protectedSnapshotKey?: string,
+    protectedPageKey?: string,
+    evictedServers?: Set<string>,
+  ): void {
     while (snapshotBytesTotal + pageBytesTotal > maxTotalBytes) {
       const prewarmVictim = findEvictableSnapshot(snapshots, 'prewarmed', protectedSnapshotKey)
       if (prewarmVictim !== undefined) {
+        evictedServers?.add(prewarmVictim.serverId)
         removeSnapshot(prewarmVictim)
         continue
       }
@@ -521,11 +632,104 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
       }
       const visitedVictim = findEvictableSnapshot(snapshots, 'visited', protectedSnapshotKey)
       if (visitedVictim !== undefined) {
+        evictedServers?.add(visitedVictim.serverId)
         removeSnapshot(visitedVictim)
         continue
       }
       break
     }
+  }
+
+  function checkNoEvictQuota(
+    nextServerCount: number,
+    nextServerBytes: number,
+    nextTotalBytes: number,
+  ): 'ok' | 'quota-server' | 'quota-global' {
+    if (nextServerCount > maxSessionsPerServer || nextServerBytes > maxBytesPerServer) {
+      return 'quota-server'
+    }
+    if (nextTotalBytes > maxTotalBytes) {
+      return 'quota-global'
+    }
+    return 'ok'
+  }
+
+  function planPrewarmedOnlyEvictions(
+    serverId: string,
+    protectedKey: string,
+    nextServerCount: number,
+    nextServerBytes: number,
+    nextTotalBytes: number,
+  ): { ok: true; victims: InternalSnapshotEntry[] } | { ok: false; outcome: 'quota-server' | 'quota-global' } {
+    if (checkNoEvictQuota(nextServerCount, nextServerBytes, nextTotalBytes) === 'ok') {
+      return { ok: true, victims: [] }
+    }
+
+    const victims: InternalSnapshotEntry[] = []
+    const selected = new Set<string>()
+    let projSrvCount = nextServerCount
+    let projSrvBytes = nextServerBytes
+    let projTotalBytes = nextTotalBytes
+
+    const srvMap = serverSnapshotMaps.get(serverId)
+    if (srvMap !== undefined) {
+      for (const entry of srvMap.values()) {
+        if (projSrvCount <= maxSessionsPerServer && projSrvBytes <= maxBytesPerServer) break
+        if (entry.key === protectedKey || entry.tier !== 'prewarmed') continue
+        victims.push(entry)
+        selected.add(entry.key)
+        projSrvCount -= 1
+        projSrvBytes -= entry.byteLength
+        projTotalBytes -= entry.byteLength
+      }
+    }
+    if (projSrvCount > maxSessionsPerServer || projSrvBytes > maxBytesPerServer) {
+      return { ok: false, outcome: 'quota-server' }
+    }
+
+    if (projTotalBytes > maxTotalBytes) {
+      for (const entry of snapshots.values()) {
+        if (projTotalBytes <= maxTotalBytes) break
+        if (entry.key === protectedKey || entry.tier !== 'prewarmed' || selected.has(entry.key)) continue
+        victims.push(entry)
+        selected.add(entry.key)
+        projTotalBytes -= entry.byteLength
+      }
+    }
+    if (projTotalBytes > maxTotalBytes) {
+      return { ok: false, outcome: 'quota-global' }
+    }
+
+    return { ok: true, victims }
+  }
+
+  function enforcePolicyForWrite(
+    serverId: string,
+    key: string,
+    evictPolicy: EvictPolicy,
+    isNewEntry: boolean,
+    deltaBytes: number,
+    evictedServers?: Set<string>,
+  ): 'ok' | 'quota-server' | 'quota-global' {
+    if (evictPolicy === 'any') return 'ok'
+    const srvCount = serverSnapshotMaps.get(serverId)?.size ?? 0
+    const srvBytes = serverBytes.get(serverId) ?? 0
+    const totalBytes = snapshotBytesTotal + pageBytesTotal
+    const nextServerCount = isNewEntry ? srvCount + 1 : srvCount
+    const nextServerBytes = srvBytes + deltaBytes
+    const nextTotalBytes = totalBytes + deltaBytes
+    if (evictPolicy === 'none') {
+      return checkNoEvictQuota(nextServerCount, nextServerBytes, nextTotalBytes)
+    }
+    const plan = planPrewarmedOnlyEvictions(serverId, key, nextServerCount, nextServerBytes, nextTotalBytes)
+    if (!plan.ok) {
+      return plan.outcome
+    }
+    for (const victim of plan.victims) {
+      evictedServers?.add(victim.serverId)
+      removeSnapshot(victim)
+    }
+    return 'ok'
   }
 
   function adjustSnapshotBytes(entry: InternalSnapshotEntry, deltaBytes: number): void {
@@ -543,11 +747,13 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
    * retained records; falls back to the earliest `sourceEventSeqs`-safe cut if
    * the whole window belongs to a single turn, or `minDrop` as last resort.
    */
-  function trimEntryRecords(entry: InternalSnapshotEntry): void {
-    const records = entry.snapshot.records
+  function computeTrimCut(
+    records: unknown[],
+    limit: number,
+  ): { cut: number; truncatedUnsafe: boolean } | undefined {
     const len = records.length
-    if (len <= maxRecordsPerSession) return
-    const minDrop = len - maxRecordsPerSession
+    if (len <= limit) return undefined
+    const minDrop = len - limit
 
     const prefixMaxSeq = new Array<number>(len)
     let runningMax = -Infinity
@@ -583,18 +789,9 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
       }
     }
     if (chosenCut === -1) {
-      chosenCut = minDrop
-      entry.truncatedUnsafe = true
+      return { cut: minDrop, truncatedUnsafe: true }
     }
-
-    let removedBytes = 0
-    for (let i = 0; i < chosenCut; i += 1) {
-      removedBytes += entry.recordSizes[i] ?? 0
-    }
-    entry.snapshot.records = records.slice(chosenCut)
-    entry.recordSizes = entry.recordSizes.slice(chosenCut)
-    entry.snapshot.hasMore = true
-    adjustSnapshotBytes(entry, -removedBytes)
+    return { cut: chosenCut, truncatedUnsafe: false }
   }
 
   function snapshotView(entry: InternalSnapshotEntry): CachedSnapshotEntry {
@@ -615,17 +812,18 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
     }
   }
 
-  function putSnapshot(
+  function putSnapshotWithOutcome(
     serverId: string,
     address: SessionAddressInput,
     rawSnapshot: unknown,
     tier: CacheTier,
-  ): boolean {
+    options?: PutSnapshotOptions,
+  ): PutSnapshotOutcome {
     if (typeof serverId !== 'string' || serverId === '' || !isRecord(rawSnapshot) || !isValidSnapshotShape(rawSnapshot)) {
-      return false
+      return 'invalid'
     }
     const norm = normalizeSessionAddress(address)
-    if (norm === undefined) return false
+    if (norm === undefined) return 'invalid'
 
     const sanitized = sanitizeSnapshotFrame(rawSnapshot)
     const overheadBytes = snapshotOverheadBytes(sanitized)
@@ -640,14 +838,36 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
 
     const key = compositeKey(serverId, norm.addressKey)
     const existing = snapshots.get(key)
-    if (byteLength > maxSnapshotBytes || byteLength > maxBytesPerServer || byteLength > maxTotalBytes) {
-      if (existing !== undefined) removeSnapshot(existing)
-      return false
+    if (isOversizedSnapshot(byteLength)) {
+      if (existing !== undefined) {
+        removeSnapshot(existing)
+        bumpReclaim({ serverId, global: true })
+      }
+      options?.onOutcome?.('oversized')
+      return 'oversized'
     }
 
-    let effectiveTier: CacheTier = tier
+    const evictPolicy = options?.evictPolicy ?? (tier === 'visited' ? 'any' : 'prewarmed-only')
+    const prevSrvCount = serverSnapshotMaps.get(serverId)?.size ?? 0
+    const prevSrvBytes = serverBytes.get(serverId) ?? 0
+    const prevTotalBytes = snapshotBytesTotal + pageBytesTotal
+    const evictedServers = new Set<string>()
+    const deltaBytes = existing !== undefined ? byteLength - existing.byteLength : byteLength
+    const policyOutcome = enforcePolicyForWrite(
+      serverId,
+      key,
+      evictPolicy,
+      existing === undefined,
+      deltaBytes,
+      evictedServers,
+    )
+    if (policyOutcome !== 'ok') {
+      options?.onOutcome?.(policyOutcome)
+      return policyOutcome
+    }
+
+    const effectiveTier: CacheTier = existing?.tier === 'visited' ? 'visited' : tier
     if (existing !== undefined) {
-      if (existing.tier === 'visited') effectiveTier = 'visited'
       removeSnapshot(existing)
     }
 
@@ -679,9 +899,24 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
     if (effectiveTier === 'prewarmed') prewarmedCount += 1
     else visitedCount += 1
 
-    enforceServerSnapshotQuotas(serverId, key)
-    enforceGlobalQuota(key, undefined)
-    return true
+    if (evictPolicy === 'any') {
+      enforceServerSnapshotQuotas(serverId, key)
+      enforceGlobalQuota(key, undefined, evictedServers)
+    }
+    if (evictPolicy !== 'none' || existing !== undefined) {
+      maybeBumpNetShrink(serverId, prevSrvBytes, prevSrvCount, prevTotalBytes, evictedServers)
+    }
+    options?.onOutcome?.('stored')
+    return 'stored'
+  }
+
+  function putSnapshot(
+    serverId: string,
+    address: SessionAddressInput,
+    rawSnapshot: unknown,
+    tier: CacheTier,
+  ): boolean {
+    return putSnapshotWithOutcome(serverId, address, rawSnapshot, tier) === 'stored'
   }
 
   function getSnapshot(
@@ -713,7 +948,12 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
     return { cursor: entry.cursor, stale: entry.stale, tier: entry.tier }
   }
 
-  function appendRecord(serverId: string, address: SessionAddressInput, event: unknown): boolean {
+  function appendRecord(
+    serverId: string,
+    address: SessionAddressInput,
+    event: unknown,
+    options?: PutSnapshotOptions,
+  ): boolean {
     const norm = normalizeSessionAddress(address)
     if (norm === undefined) return false
     const entry = snapshots.get(compositeKey(serverId, norm.addressKey))
@@ -734,19 +974,59 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
     }
 
     const recSize = estimateValueBytes(normalized.wire)
-    entry.snapshot.records.push(normalized.wire)
-    entry.recordSizes.push(recSize)
-    entry.cursor = seq
-    entry.snapshot.cursor = seq
-    adjustSnapshotBytes(entry, recSize)
-    trimEntryRecords(entry)
+    let nextRecords = entry.snapshot.records.slice()
+    let nextRecordSizes = entry.recordSizes.slice()
+    nextRecords.push(normalized.wire)
+    nextRecordSizes.push(recSize)
+    let nextByteLength = entry.byteLength + recSize
+    let nextTruncatedUnsafe = entry.truncatedUnsafe
+    let nextHasMore = entry.snapshot.hasMore
 
-    if (entry.byteLength > maxSnapshotBytes || entry.byteLength > maxBytesPerServer || entry.byteLength > maxTotalBytes) {
+    const trimResult = computeTrimCut(nextRecords, maxRecordsPerSession)
+    if (trimResult !== undefined) {
+      if (trimResult.truncatedUnsafe) nextTruncatedUnsafe = true
+      let removedBytes = 0
+      for (let i = 0; i < trimResult.cut; i += 1) {
+        removedBytes += nextRecordSizes[i] ?? 0
+      }
+      nextRecords = nextRecords.slice(trimResult.cut)
+      nextRecordSizes = nextRecordSizes.slice(trimResult.cut)
+      nextHasMore = true
+      nextByteLength -= removedBytes
+    }
+
+    if (isOversizedSnapshot(nextByteLength)) {
       removeSnapshot(entry)
+      bumpReclaim({ serverId, global: true })
+      options?.onOutcome?.('oversized')
       return false
     }
-    enforceServerSnapshotQuotas(serverId, entry.key)
-    enforceGlobalQuota(entry.key, undefined)
+
+    const prevSrvCount = serverSnapshotMaps.get(serverId)?.size ?? 0
+    const prevSrvBytes = serverBytes.get(serverId) ?? 0
+    const prevTotalBytes = snapshotBytesTotal + pageBytesTotal
+    const evictedServers = new Set<string>()
+    const evictPolicy = options?.evictPolicy ?? (entry.tier === 'prewarmed' ? 'prewarmed-only' : 'any')
+    const deltaBytes = nextByteLength - entry.byteLength
+    const policyOutcome = enforcePolicyForWrite(serverId, entry.key, evictPolicy, false, deltaBytes, evictedServers)
+    if (policyOutcome !== 'ok') {
+      options?.onOutcome?.(policyOutcome)
+      return false
+    }
+
+    entry.snapshot.records = nextRecords
+    entry.recordSizes = nextRecordSizes
+    entry.cursor = seq
+    entry.snapshot.cursor = seq
+    entry.truncatedUnsafe = nextTruncatedUnsafe
+    entry.snapshot.hasMore = nextHasMore
+    adjustSnapshotBytes(entry, deltaBytes)
+    if (evictPolicy === 'any') {
+      enforceServerSnapshotQuotas(serverId, entry.key)
+      enforceGlobalQuota(entry.key, undefined, evictedServers)
+    }
+    maybeBumpNetShrink(serverId, prevSrvBytes, prevSrvCount, prevTotalBytes, evictedServers)
+    options?.onOutcome?.('stored')
     return true
   }
 
@@ -754,6 +1034,7 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
     serverId: string,
     address: SessionAddressInput,
     delta: SnapshotDeltaInput,
+    options?: PutSnapshotOptions,
   ): CachedSnapshotFrame | undefined {
     const norm = normalizeSessionAddress(address)
     if (norm === undefined) return undefined
@@ -764,6 +1045,11 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
       return undefined
     }
 
+    let nextCursor = entry.cursor
+    let nextRecords = entry.snapshot.records.slice()
+    let nextRecordSizes = entry.recordSizes.slice()
+    let recordsBytes = entry.byteLength - entry.overheadBytes
+
     for (const rec of delta.records) {
       const normalized = normalizeWireRecord(rec)
       const seq = normalized !== undefined ? seqOfRecord(normalized.wire) : undefined
@@ -771,64 +1057,133 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
         entry.stale = true
         return undefined
       }
-      if (seq <= entry.cursor) continue
-      if (seq > entry.cursor + 1) {
+      if (seq <= nextCursor) continue
+      if (seq > nextCursor + 1) {
         entry.stale = true
         return undefined
       }
       const recSize = estimateValueBytes(normalized.wire)
-      entry.snapshot.records.push(normalized.wire)
-      entry.recordSizes.push(recSize)
-      entry.cursor = seq
-      entry.snapshot.cursor = seq
-      adjustSnapshotBytes(entry, recSize)
+      nextRecords.push(normalized.wire)
+      nextRecordSizes.push(recSize)
+      recordsBytes += recSize
+      nextCursor = seq
     }
 
-    if (delta.cursor > entry.cursor) {
-      entry.cursor = delta.cursor
-      entry.snapshot.cursor = delta.cursor
+    if (delta.cursor > nextCursor) {
+      nextCursor = delta.cursor
     }
-    const firstSeqAfter = entry.snapshot.records.length > 0 ? seqOfRecord(entry.snapshot.records[0]) : undefined
-    if (firstSeqAfter === 0) entry.snapshot.hasMore = false
-    else if (delta.hasMore === true) entry.snapshot.hasMore = true
-    else if (delta.hasMore === false && !entry.snapshot.hasMore) entry.snapshot.hasMore = false
+    let nextHasMore = entry.snapshot.hasMore
+    const firstSeqAfter = nextRecords.length > 0 ? seqOfRecord(nextRecords[0]) : undefined
+    if (firstSeqAfter === 0) nextHasMore = false
+    else if (delta.hasMore === true) nextHasMore = true
+    else if (delta.hasMore === false && !nextHasMore) nextHasMore = false
 
-    if (delta.projections !== undefined) {
-      entry.snapshot.projections = delta.projections
+    const nextFrame: CachedSnapshotFrame = {
+      ...entry.snapshot,
+      cursor: nextCursor,
+      records: nextRecords,
+      hasMore: nextHasMore,
+      ...(delta.projections !== undefined ? { projections: delta.projections } : {}),
+      ...('assistantStream' in delta && delta.assistantStream !== undefined
+        ? { assistantStream: { revision: 0 } }
+        : {}),
     }
-    if ('assistantStream' in delta && delta.assistantStream !== undefined) {
-      entry.snapshot.assistantStream = { revision: 0 }
-    }
-    const nextOverhead = snapshotOverheadBytes(entry.snapshot)
-    adjustSnapshotBytes(entry, nextOverhead - entry.overheadBytes)
-    entry.overheadBytes = nextOverhead
 
-    trimEntryRecords(entry)
-    if (entry.byteLength > maxSnapshotBytes || entry.byteLength > maxBytesPerServer || entry.byteLength > maxTotalBytes) {
+    let nextTruncatedUnsafe = entry.truncatedUnsafe
+    const trimResult = computeTrimCut(nextRecords, maxRecordsPerSession)
+    if (trimResult !== undefined) {
+      if (trimResult.truncatedUnsafe) nextTruncatedUnsafe = true
+      for (let i = 0; i < trimResult.cut; i += 1) {
+        recordsBytes -= nextRecordSizes[i] ?? 0
+      }
+      nextRecords = nextRecords.slice(trimResult.cut)
+      nextRecordSizes = nextRecordSizes.slice(trimResult.cut)
+      nextFrame.records = nextRecords
+      nextFrame.hasMore = true
+    }
+
+    const nextOverhead = snapshotOverheadBytes(nextFrame)
+    const nextByteLength = nextOverhead + recordsBytes
+    if (isOversizedSnapshot(nextByteLength)) {
       removeSnapshot(entry)
+      bumpReclaim({ serverId, global: true })
+      options?.onOutcome?.('oversized')
       return undefined
     }
+
+    const prevSrvCount = serverSnapshotMaps.get(serverId)?.size ?? 0
+    const prevSrvBytes = serverBytes.get(serverId) ?? 0
+    const prevTotalBytes = snapshotBytesTotal + pageBytesTotal
+    const evictedServers = new Set<string>()
+    const evictPolicy = options?.evictPolicy ?? (entry.tier === 'prewarmed' ? 'prewarmed-only' : 'any')
+    const deltaBytes = nextByteLength - entry.byteLength
+    const policyOutcome = enforcePolicyForWrite(serverId, entry.key, evictPolicy, false, deltaBytes, evictedServers)
+    if (policyOutcome !== 'ok') {
+      options?.onOutcome?.(policyOutcome)
+      return undefined
+    }
+
+    entry.cursor = nextCursor
+    entry.truncatedUnsafe = nextTruncatedUnsafe
+    entry.overheadBytes = nextOverhead
+    entry.recordSizes = nextRecordSizes
+    entry.snapshot = nextFrame
+    adjustSnapshotBytes(entry, deltaBytes)
     touchSnapshotLru(entry)
-    enforceServerSnapshotQuotas(serverId, entry.key)
-    enforceGlobalQuota(entry.key, undefined)
+    if (evictPolicy === 'any') {
+      enforceServerSnapshotQuotas(serverId, entry.key)
+      enforceGlobalQuota(entry.key, undefined, evictedServers)
+    }
+    maybeBumpNetShrink(serverId, prevSrvBytes, prevSrvCount, prevTotalBytes, evictedServers)
+    options?.onOutcome?.('stored')
     return snapshotView(entry).snapshot
   }
 
-  function updateProjections(serverId: string, address: SessionAddressInput, projections: unknown): boolean {
+  function updateProjections(
+    serverId: string,
+    address: SessionAddressInput,
+    projections: unknown,
+    options?: PutSnapshotOptions,
+  ): boolean {
     const norm = normalizeSessionAddress(address)
     if (norm === undefined) return false
     const entry = snapshots.get(compositeKey(serverId, norm.addressKey))
     if (entry === undefined) return false
-    entry.snapshot.projections = projections
-    const nextOverhead = snapshotOverheadBytes(entry.snapshot)
-    adjustSnapshotBytes(entry, nextOverhead - entry.overheadBytes)
-    entry.overheadBytes = nextOverhead
-    if (entry.byteLength > maxSnapshotBytes || entry.byteLength > maxBytesPerServer || entry.byteLength > maxTotalBytes) {
+
+    const nextFrame: CachedSnapshotFrame = {
+      ...entry.snapshot,
+      projections,
+    }
+    const nextOverhead = snapshotOverheadBytes(nextFrame)
+    const deltaBytes = nextOverhead - entry.overheadBytes
+    const nextByteLength = entry.byteLength + deltaBytes
+    if (isOversizedSnapshot(nextByteLength)) {
       removeSnapshot(entry)
+      bumpReclaim({ serverId, global: true })
+      options?.onOutcome?.('oversized')
       return false
     }
-    enforceServerSnapshotQuotas(serverId, entry.key)
-    enforceGlobalQuota(entry.key, undefined)
+
+    const prevSrvCount = serverSnapshotMaps.get(serverId)?.size ?? 0
+    const prevSrvBytes = serverBytes.get(serverId) ?? 0
+    const prevTotalBytes = snapshotBytesTotal + pageBytesTotal
+    const evictedServers = new Set<string>()
+    const evictPolicy = options?.evictPolicy ?? (entry.tier === 'prewarmed' ? 'prewarmed-only' : 'any')
+    const policyOutcome = enforcePolicyForWrite(serverId, entry.key, evictPolicy, false, deltaBytes, evictedServers)
+    if (policyOutcome !== 'ok') {
+      options?.onOutcome?.(policyOutcome)
+      return false
+    }
+
+    entry.snapshot.projections = projections
+    adjustSnapshotBytes(entry, deltaBytes)
+    entry.overheadBytes = nextOverhead
+    if (evictPolicy === 'any') {
+      enforceServerSnapshotQuotas(serverId, entry.key)
+      enforceGlobalQuota(entry.key, undefined, evictedServers)
+    }
+    maybeBumpNetShrink(serverId, prevSrvBytes, prevSrvCount, prevTotalBytes, evictedServers)
+    options?.onOutcome?.('stored')
     return true
   }
 
@@ -863,6 +1218,7 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
       return false
     }
 
+    const prevTotalBytes = snapshotBytesTotal + pageBytesTotal
     const key = pageCompositeKey(serverId, norm.addressKey, params)
     const existing = pages.get(key)
     if (existing !== undefined) removePage(existing)
@@ -879,8 +1235,13 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
     pages.set(key, entry)
     pageBytesTotal += byteLength
 
+    const evictedServers = new Set<string>()
     enforcePageSubBudget(key)
-    enforceGlobalQuota(undefined, key)
+    enforceGlobalQuota(undefined, key, evictedServers)
+    const totalShrank = snapshotBytesTotal + pageBytesTotal < prevTotalBytes
+    if (evictedServers.size > 0 || totalShrank) {
+      bumpReclaim({ serverIds: evictedServers, global: totalShrank })
+    }
     return true
   }
 
@@ -977,34 +1338,52 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
       item.serverId === serverId &&
       (familyIds.has(item.sessionId) || (item.parentSessionId !== undefined && familyIds.has(item.parentSessionId)))
 
+    let removedSnapshot = false
+    let removedPage = false
     const srvMap = serverSnapshotMaps.get(serverId)
     if (srvMap !== undefined) {
       for (const entry of [...srvMap.values()]) {
-        if (matchesFamily(entry)) removeSnapshot(entry)
+        if (matchesFamily(entry)) {
+          removeSnapshot(entry)
+          removedSnapshot = true
+        }
       }
     }
     for (const page of [...pages.values()]) {
-      if (matchesFamily(page)) removePage(page)
+      if (matchesFamily(page)) {
+        removePage(page)
+        removedPage = true
+      }
     }
     for (const slot of [...handoffs.values()]) {
       if (matchesFamily(slot)) removeHandoffSlot(slot, true)
     }
+    if (removedSnapshot) bumpReclaim({ serverId, global: true })
+    else if (removedPage) bumpReclaim({ global: true })
   }
 
   function deleteServer(serverId: string): void {
     clearOfflineTimer(serverId)
+    let removedSnapshot = false
+    let removedPage = false
     const srvMap = serverSnapshotMaps.get(serverId)
     if (srvMap !== undefined) {
       for (const entry of [...srvMap.values()]) {
         removeSnapshot(entry)
+        removedSnapshot = true
       }
     }
     for (const page of [...pages.values()]) {
-      if (page.serverId === serverId) removePage(page)
+      if (page.serverId === serverId) {
+        removePage(page)
+        removedPage = true
+      }
     }
     for (const slot of [...handoffs.values()]) {
       if (slot.serverId === serverId) removeHandoffSlot(slot, true)
     }
+    if (removedSnapshot) bumpReclaim({ serverId, global: true })
+    else if (removedPage) bumpReclaim({ global: true })
   }
 
   function clearAll(): void {
@@ -1014,6 +1393,7 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
     for (const slot of [...handoffs.values()]) {
       removeHandoffSlot(slot, true)
     }
+    const removedAny = snapshots.size > 0 || pages.size > 0
     snapshots.clear()
     serverSnapshotMaps.clear()
     serverBytes.clear()
@@ -1022,6 +1402,13 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
     pageBytesTotal = 0
     prewarmedCount = 0
     visitedCount = 0
+    if (removedAny) {
+      maxServerReclaimSeq += 1
+      baseServerReclaimSeq = maxServerReclaimSeq
+      serverReclaimSeqs.clear()
+      globalReclaimSeq += 1
+      notifyReclaim(undefined)
+    }
   }
 
   function stats(): SessionHistoryCacheStats {
@@ -1040,6 +1427,7 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
 
   return {
     putSnapshot,
+    putSnapshotWithOutcome,
     getSnapshot,
     peekSnapshotMeta,
     appendRecord,
@@ -1056,5 +1444,8 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
     parkHandoff,
     takeHandoff,
     stats,
+    reclaimSeq,
+    serverReclaimSeq,
+    subscribeReclaim,
   }
 }
