@@ -5,7 +5,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import ts from 'typescript'
 import { PeerArqSession } from '../lib/peer/arq.js'
 import { generatePeerIdentity } from '../lib/peer/crypto.js'
@@ -898,7 +898,7 @@ test('Happy Eyeballs closes the losing websocket when a slow primary connects af
 })
 
 async function loadRealRelayAuthority(t) {
-  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..')
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-relay-authority-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module' }))

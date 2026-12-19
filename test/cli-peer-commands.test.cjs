@@ -3382,7 +3382,7 @@ test('setup --role peer 官方浏览器 OAuth 全流程：打开浏览器 + 轮�
         isTty: true,
         extra: {
           env: { DISPLAY: ':0' },
-          platform: 'darwin',
+          platform: process.platform,
           pollIntervalMs: 10,
           openBrowser: async (url) => { openedUrls.push(url); return true },
           fetchImpl: async (url) => {
