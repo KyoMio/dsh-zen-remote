@@ -1722,6 +1722,7 @@ test('T59 queueDeviceName: online push, same-name no-op, offline queued for the 
     const push = relay.seen.find((hit) => hit.url === DEVICE_NAME)
     assert.deepEqual(push.body, { name: '书房的新名字' })
     assert.equal(push.headers.authorization, 'Bearer tok-1')
+    await waitFor(() => client.handshakeInfo.deviceName === '书房的新名字')
     assert.equal(client.handshakeInfo.deviceName, '书房的新名字', 'the confirmed answer landed locally')
     const pushes = () => relay.seen.filter((hit) => hit.url === DEVICE_NAME).length
 

@@ -4097,6 +4097,10 @@ test('gateway: streaming plugin budget aborts early and oversized parts answer 4
     const getRes = await request(port, { path: comboUrl, headers: { ...headers, 'x-dsh-want-parts': '1' } })
     assert.strictEqual(getRes.status, 413, 'GET aggregate overflow answers 413 instead of falling back')
     assert.strictEqual(comboProxyCalls, 0, 'GET overflow never falls back to a whole-batch proxy fetch')
+    const waitAbort = async (check) => {
+      for (let i = 0; i < 40 && !check(); i++) await new Promise((r) => setTimeout(r, 25))
+    }
+    await waitAbort(() => abortedStreams > 0)
     assert.ok(abortedStreams > 0, 'streaming budget aborts at least one concurrent download early (wrote ' + bytesWritten + ' bytes)')
     const postRes = await request(port, {
       method: 'POST',
@@ -4112,6 +4116,7 @@ test('gateway: streaming plugin budget aborts early and oversized parts answer 4
     const hugeGet = await request(port, { path: hugeUrl, headers: { ...headers, 'x-dsh-want-parts': '1' } })
     assert.strictEqual(hugeGet.status, 413, 'single part over 8 MiB answers 413 on GET')
     assert.strictEqual(comboProxyCalls, 0, 'single oversized part never falls back to a whole-batch proxy fetch')
+    await waitAbort(() => hugeAbortedStreams > 0)
     assert.ok(hugeAbortedStreams > 0, 'single part over 8 MiB aborts the upstream stream early')
     const hugePost = await request(port, {
       method: 'POST',
