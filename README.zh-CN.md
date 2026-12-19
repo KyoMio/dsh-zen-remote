@@ -158,7 +158,7 @@ dsh-zen-remote telemetry <on|off|status|preview>               # 开关遥测、
 // ~/.dsh/profiles/desktop/package.json
 {
   "dependencies": {
-    "dsh-zen-remote": "^3.1.4"        // 本地开发换成 "link:/path/to/dsh-zen-remote"
+    "dsh-zen-remote": "^3.1.5"        // 本地开发换成 "link:/path/to/dsh-zen-remote"
   },
   "dsh": {
     "profile": {
