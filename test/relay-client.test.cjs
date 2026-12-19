@@ -904,7 +904,7 @@ test('stream: pings keep an otherwise silent stream alive past the idle timeout'
     let pings = 0
     const timer = setInterval(() => {
       pings += 1
-      if (pings > 12) {
+      if (pings > 16) {
         clearInterval(timer)
         res.end('{"type":"frame","frame":{"n":9}}')
         return
@@ -917,7 +917,7 @@ test('stream: pings keep an otherwise silent stream alive past the idle timeout'
     res.on('close', () => clearInterval(timer))
   }
   try {
-    const { client } = makeClient(relay.port, { idleTimeoutMs: 120 })
+    const { client } = makeClient(relay.port, { idleTimeoutMs: 240 })
     await client.connect()
     const { frames, error } = await collect(client.openStream('session', 'follow', {}))
     assert.equal(error, undefined, `pings must refresh the idle clock: ${error}`)

@@ -425,11 +425,26 @@ export class HostedDirectBridge {
 
     const gatherPromise = new Promise<void>((resolve) => {
       let settled = false
+      let completeDrainTimer: ReturnType<typeof setTimeout> | null = null
       const done = () => {
         if (settled) return
         settled = true
         clearTimeout(timer)
+        if (completeDrainTimer !== null) clearTimeout(completeDrainTimer)
         resolve()
+      }
+      const finishWhenReady = () => {
+        if (answerSdp === null || !gathered) return
+        if (localCandidates.length > 0) {
+          done()
+          return
+        }
+        // On Windows, node-datachannel can deliver gathering 'complete' on its
+        // own callback before queued onLocalCandidate callbacks drain.
+        if (completeDrainTimer === null) {
+          completeDrainTimer = setTimeout(done, 150)
+          if (typeof completeDrainTimer.unref === 'function') completeDrainTimer.unref()
+        }
       }
       const timer = setTimeout(done, this.opts.gatherTimeoutMs ?? 500)
       if (typeof timer.unref === 'function') timer.unref()
@@ -438,19 +453,20 @@ export class HostedDirectBridge {
         try {
           answerSdp = sdp
           answerType = type || 'answer'
-          if (gathered) done()
+          finishWhenReady()
         } catch { /* ignore */ }
       })
       pc.onLocalCandidate((candidate, mid) => {
         try {
           localCandidates.push({ candidate, mid })
+          if (completeDrainTimer !== null) finishWhenReady()
         } catch { /* ignore */ }
       })
       pc.onGatheringStateChange((state) => {
         try {
           if (state === 'complete') {
             gathered = true
-            if (answerSdp !== null) done()
+            finishWhenReady()
           }
         } catch { /* ignore */ }
       })

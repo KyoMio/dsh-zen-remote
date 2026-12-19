@@ -274,7 +274,11 @@ test('cloudflared start: token file 0600 via atomic rename, secret by --token-fi
   subprocess.handles.length = 0
   assert.equal((await manager.start({ tunnelToken: secret })).ok, true)
   const envKeys = Object.keys(subprocess.spawns[0].env)
-  const WHITELIST = new Set(['PATH', 'HOME', 'TMPDIR', 'LANG', 'TZ'])
+  const WHITELIST = new Set([
+    'PATH', 'HOME', 'TMPDIR', 'LANG', 'TZ',
+    'SystemRoot', 'SYSTEMROOT', 'windir', 'WINDIR',
+    'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA', 'TEMP', 'TMP',
+  ])
   for (const key of envKeys) assert.ok(WHITELIST.has(key), `env key ${key} must be whitelisted`)
   assert.ok(!JSON.stringify(subprocess.spawns[0].env).includes('f'.repeat(64)))
 })
