@@ -4,6 +4,7 @@ export interface MergerIdentity {
 }
 export type MergerAnnotation = 'none' | 'offline' | 'revoked' | 'unpaired' | 'mismatch';
 export type MergerLang = 'zh' | 'en';
+export declare function parseWorkspaceEpoch(id: string): number;
 export declare function virtualizeWorkspace(record: Record<string, unknown>, identity: MergerIdentity, annotation: MergerAnnotation, lang?: MergerLang, workspaceEpoch?: number): Record<string, unknown>;
 export interface WorkspaceMergerOptions extends MergerIdentity {
     /** Monotonic re-mount epoch (`0` on first mount, incremented each time the
@@ -11,6 +12,7 @@ export interface WorkspaceMergerOptions extends MergerIdentity {
      * workspaceIds bypass DSH `ClientWorkspaceModel`'s page-lifetime `removedIds`
      * blacklist without requiring a page reload. */
     workspaceEpoch?: number;
+    removedWorkspaceEpochs?: Map<string, number>;
     onDiagnostic?: (message: string) => void;
     now?: () => number;
     lang?: MergerLang | (() => MergerLang) | undefined;

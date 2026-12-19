@@ -1997,12 +1997,12 @@ test('workspace remove and omitted baseline bump only the removed workspace id s
   m.onRemote({ type: 'remove', workspaceId: 'w-1' }).forEach(ui.apply)
   assert.equal(ui.ids(), `${V('w-2')},ws-local`)
   m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一回来', ['s9']) }).forEach(ui.apply)
-  assert.equal(ui.ids(), `${V('#2~w-1')},${V('w-2')},ws-local`)
+  assert.equal(ui.ids(), `${V('w-2')},${V('#2~w-1')},ws-local`)
 })
 
 test('malformed remote baseline without value.items array is dropped instead of wiping shown workspaces', () => {
   const diagnostics = []
-  const m = merger({ onDiagnostic: (msg) => diagnostics.push(msg) })
+  const m = createWorkspaceMerger({ serverId: SID, serverName: NAME, onDiagnostic: (msg) => diagnostics.push(msg) })
   const ui = createUiModel()
   m.onLocal(LOCAL_BASELINE).forEach(ui.apply)
   m.onRemote(REMOTE_BASELINE).forEach(ui.apply)
@@ -2028,6 +2028,6 @@ test('local replace frame merges active remote workspaces, archived, and pinned 
     },
   }).forEach(ui.apply)
   assert.equal(ui.ids(), `${V('w-1')},${V('w-2')},ws-local`)
-  assert.deepEqual(ui.model.archivedSessionIds, ['l-arch'])
-  assert.deepEqual(ui.model.pinnedSessionIds, ['l-pin'])
+  assert.deepEqual(ui.model.archivedSessionIds, ['l-arch', V('s2')])
+  assert.deepEqual(ui.model.pinnedSessionIds, ['l-pin', V('s3')])
 })

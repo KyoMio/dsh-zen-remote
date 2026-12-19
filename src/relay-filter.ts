@@ -49,15 +49,15 @@ function accessibleWorkspace(workspace: unknown, isAccessible: Accessibility): u
 export function filterWorkspaceFrame(frame: unknown, isAccessible: Accessibility): Record<string, unknown> | null {
   if (!isPlainObject(frame)) return null
   switch (frame.type) {
-    case 'baseline': {
+    case 'baseline':
+    case 'replace': {
       const value = frame.value
-      if (!isPlainObject(value)) return null
-      const items = Array.isArray(value.items) ? value.items : []
+      if (!isPlainObject(value) || !Array.isArray(value.items)) return null
       return {
         ...frame,
         value: {
           ...value,
-          items: items.map((workspace) => accessibleWorkspace(workspace, isAccessible)),
+          items: value.items.map((workspace) => accessibleWorkspace(workspace, isAccessible)),
           archivedSessionIds: accessibleIds(value.archivedSessionIds, isAccessible),
           pinnedSessionIds: accessibleIds(value.pinnedSessionIds, isAccessible),
         },
