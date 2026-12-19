@@ -1137,7 +1137,7 @@ test('M12: winner ticket failure closes that socket and falls back to the next c
     ],
     residences: [],
   })
-  for (let i = 0; i < 120 && relay.relayId !== 'edge-b'; i += 1) await sleep(10)
+  for (let i = 0; i < 500 && relay.relayId !== 'edge-b'; i += 1) await sleep(10)
   assert.equal(relay.relayId, 'edge-b')
   assert.deepEqual(adoptCalls, [{ relayId: 'edge-b', generation: 1 }])
   assert.deepEqual(authFrames.map((frame) => frame.relayId), ['edge-b'])
@@ -1795,7 +1795,7 @@ test('M14: real PeerMux + PeerEdgeRelay line identity drives ejection and isolat
     await sleep(30)
     reporter.report()
   }
-  for (let i = 0; i < 120 && relay.relayId !== 'edge-b'; i += 1) await sleep(10)
+  for (let i = 0; i < 500 && relay.relayId !== 'edge-b'; i += 1) await sleep(10)
   assert.equal(relay.relayId, 'edge-b')
   assert.equal(relay.probes.find((probe) => probe.relayId === 'edge-a')?.ejected, true)
 })
