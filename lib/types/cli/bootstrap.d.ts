@@ -39,7 +39,12 @@ export interface CandidateProfile {
     installed: boolean;
 }
 export declare function scanCandidateProfiles(dshHome: string): CandidateProfile[];
-export declare function spawnDshPluginAdd(command: string, args: readonly string[]): Promise<number>;
+export declare function resolveCommandOnPath(command: string, env?: NodeJS.ProcessEnv, platform?: NodeJS.Platform): string | undefined;
+export interface SpawnDshPluginAddOptions {
+    platform?: NodeJS.Platform;
+    env?: NodeJS.ProcessEnv;
+}
+export declare function spawnDshPluginAdd(command: string, args: readonly string[], options?: SpawnDshPluginAddOptions): Promise<number>;
 export interface EnsurePluginInstalledOptions {
     dshHome: string;
     profileFlag?: readonly string[];

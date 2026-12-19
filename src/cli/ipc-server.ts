@@ -23,10 +23,12 @@
  * registrations per role, so the IPC lifecycle may not add one.
  */
 
+import { createHash } from 'node:crypto'
 import { createServer, get } from 'node:http'
 import type { IncomingMessage, RequestListener, Server, ServerResponse } from 'node:http'
-import { chmodSync, existsSync, unlinkSync } from 'node:fs'
-import { join } from 'node:path'
+import { chmodSync, existsSync, lstatSync, mkdirSync, unlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { posix, resolve as resolvePath, win32 } from 'node:path'
 import { connectsRole, servesRole } from '../config.js'
 import type { ZenRemoteConfig } from '../config.js'
 import { responseJson } from '../http.js'
@@ -67,23 +69,59 @@ function ensureExitHook(): void {
   })
 }
 
+export const UNIX_SOCKET_MAX_BYTES = { darwin: 103, other: 107 } as const
+
+export function isWindowsPipePath(socketPath: string): boolean {
+  return /^\\\\[.?]\\pipe\\/iu.test(socketPath)
+}
+
+export interface CandidateSocketPathsOptions {
+  tmpdir?: string
+  uid?: number
+}
+
 /**
  * The bind candidates, in backoff order: `<dshHome>/zen-remote-cli.sock`,
- * then `-2.sock` … `-8.sock` (two DSH instances on one machine — a web
- * profile and a headless one — each get their own channel). Windows has no
- * filesystem sockets: named pipes under the package's pipe name
- * `dsh-zen-remote-cli` with the same numbering.
+ * then `-2.sock` … `-8.sock` (falling back to a short per-user temp dir when
+ * the POSIX socket path would exceed `sun_path` limits). Windows scopes named
+ * pipes by normalized `dshHome` hash so separate homes never collide.
  */
-export function candidateSocketPaths(dshHome: string, platform: NodeJS.Platform = process.platform): string[] {
+export function candidateSocketPaths(
+  dshHome: string,
+  platform: NodeJS.Platform = process.platform,
+  options?: CandidateSocketPathsOptions,
+): string[] {
   const out: string[] = []
-  for (let n = 1; n <= 8; n += 1) {
-    if (platform === 'win32') {
-      out.push(n === 1 ? `\\\\.\\pipe\\dsh-${CLI_SOCKET_BASENAME}` : `\\\\.\\pipe\\dsh-${CLI_SOCKET_BASENAME}-${n}`)
-    } else {
-      out.push(join(dshHome, n === 1 ? `${CLI_SOCKET_BASENAME}.sock` : `${CLI_SOCKET_BASENAME}-${n}.sock`))
+  if (platform === 'win32') {
+    const normalized = win32.resolve(dshHome).replace(/[\\/]+$/u, '').toLowerCase()
+    const hash12 = createHash('sha256').update(normalized).digest('hex').slice(0, 12)
+    for (let n = 1; n <= 8; n += 1) {
+      out.push(n === 1 ? `\\\\.\\pipe\\dsh-${CLI_SOCKET_BASENAME}-${hash12}` : `\\\\.\\pipe\\dsh-${CLI_SOCKET_BASENAME}-${hash12}-${n}`)
     }
+    return out
   }
-  return out
+  for (let n = 1; n <= 8; n += 1) {
+    out.push(posix.join(dshHome, n === 1 ? `${CLI_SOCKET_BASENAME}.sock` : `${CLI_SOCKET_BASENAME}-${n}.sock`))
+  }
+  const maxBytes = platform === 'darwin' ? UNIX_SOCKET_MAX_BYTES.darwin : UNIX_SOCKET_MAX_BYTES.other
+  if (Buffer.byteLength(out[out.length - 1]!, 'utf8') <= maxBytes) {
+    return out
+  }
+  const uid = options?.uid ?? (typeof process.getuid === 'function' ? process.getuid() : 0)
+  const hash12 = createHash('sha256').update(posix.resolve(dshHome)).digest('hex').slice(0, 12)
+  const buildFallback = (baseTmp: string): string[] => {
+    const dir = posix.join(baseTmp, `zr-cli-${uid}`)
+    const list: string[] = []
+    for (let n = 1; n <= 8; n += 1) {
+      list.push(posix.join(dir, n === 1 ? `zr-${hash12}.sock` : `zr-${hash12}-${n}.sock`))
+    }
+    return list
+  }
+  const primaryFallback = buildFallback(options?.tmpdir ?? tmpdir())
+  if (Buffer.byteLength(primaryFallback[primaryFallback.length - 1]!, 'utf8') <= maxBytes) {
+    return primaryFallback
+  }
+  return buildFallback('/tmp')
 }
 
 export interface CliIpcDelegate {
@@ -178,6 +216,19 @@ function isErrnoCode(error: unknown, code: string): boolean {
   return error instanceof Error && 'code' in error && (error as { code?: unknown }).code === code
 }
 
+function ensureFallbackSocketDir(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const st = lstatSync(dir)
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`IPC fallback socket path is not a real directory: ${dir}`)
+  }
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
+  if (uid !== undefined && st.uid !== uid) {
+    throw new Error(`IPC fallback socket directory is not owned by current user: ${dir}`)
+  }
+  if ((st.mode & 0o077) !== 0) chmodSync(dir, 0o700)
+}
+
 /**
  * Bind one CLI IPC server: walk the candidate paths, probing occupied files
  * for a live owner (skip those), cleaning stale ones, and answering with the
@@ -194,13 +245,20 @@ export async function createCliIpcServer(options: CliIpcServerOptions): Promise<
     void handleCliRequest(req, res, () => delegate)
   }
 
+  const resolvedHome = isWin ? '' : resolvePath(options.dshHome)
   for (const candidate of candidateSocketPaths(options.dshHome, platform)) {
-    if (!isWin && existsSync(candidate)) {
-      if (await probeAlive(candidate)) continue
-      try {
-        unlinkSync(candidate)
-      } catch {
-        continue
+    if (!isWin) {
+      const candidateDir = resolvePath(posix.dirname(candidate))
+      if (candidateDir !== resolvedHome) {
+        ensureFallbackSocketDir(candidateDir)
+      }
+      if (existsSync(candidate)) {
+        if (await probeAlive(candidate)) continue
+        try {
+          unlinkSync(candidate)
+        } catch {
+          continue
+        }
       }
     }
     const server = createServer(routeListener)

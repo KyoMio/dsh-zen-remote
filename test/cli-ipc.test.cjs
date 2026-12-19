@@ -14,6 +14,7 @@ const { test } = require('node:test')
 const assert = require('node:assert')
 const fs = require('node:fs')
 const http = require('node:http')
+const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 
@@ -25,7 +26,7 @@ const RELAY_POOL_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'relay-po
 const IS_WIN = process.platform === 'win32'
 
 function makeHome(tag) {
-  return fs.mkdtempSync(path.join('/tmp', `dshzr-${tag}-`))
+  return fs.mkdtempSync(path.join(IS_WIN ? os.tmpdir() : '/tmp', `dshzr-${tag}-`))
 }
 
 function cleanup(home) {
@@ -108,68 +109,131 @@ function baseDelegate(overrides = {}) {
   }
 }
 
-test('candidateSocketPaths: unix 下从 zen-remote-cli.sock 退到 -8.sock；win32 是命名管道', async () => {
-  const { candidateSocketPaths, CLI_SOCKET_BASENAME } = await import(IPC_URL)
+async function waitForSocket(ipc, socketPath, timeoutMs, message) {
+  await waitFor(
+    IS_WIN
+      ? async () => (await sockRequestError(socketPath, 'GET', ipc.CLI_PING_ROUTE)).status === 200
+      : () => fs.existsSync(socketPath),
+    timeoutMs,
+    message,
+  )
+}
+
+async function waitForSocketGone(ipc, socketPath, timeoutMs, message) {
+  await waitFor(
+    IS_WIN
+      ? async () => (await sockRequestError(socketPath, 'GET', ipc.CLI_PING_ROUTE)).error !== null
+      : () => !fs.existsSync(socketPath),
+    timeoutMs,
+    message,
+  )
+}
+
+test('candidateSocketPaths: unix 下从 zen-remote-cli.sock 退到 -8.sock（长路径回退短目录）；win32 按规范化 home 哈希隔离命名管道', async () => {
+  const { candidateSocketPaths, CLI_SOCKET_BASENAME, UNIX_SOCKET_MAX_BYTES } = await import(IPC_URL)
   assert.equal(CLI_SOCKET_BASENAME, 'zen-remote-cli')
 
   const unix = candidateSocketPaths('/home/x/.dsh', 'linux')
   assert.equal(unix.length, 8)
-  assert.equal(unix[0], path.join('/home/x/.dsh', 'zen-remote-cli.sock'))
-  assert.equal(unix[1], path.join('/home/x/.dsh', 'zen-remote-cli-2.sock'))
-  assert.equal(unix[7], path.join('/home/x/.dsh', 'zen-remote-cli-8.sock'))
+  assert.equal(unix[0], path.posix.join('/home/x/.dsh', 'zen-remote-cli.sock'))
+  assert.equal(unix[1], path.posix.join('/home/x/.dsh', 'zen-remote-cli-2.sock'))
+  assert.equal(unix[7], path.posix.join('/home/x/.dsh', 'zen-remote-cli-8.sock'))
 
-  const win = candidateSocketPaths('C:\\home\\.dsh', 'win32')
-  assert.equal(win.length, 8)
-  assert.equal(win[0], '\\\\.\\pipe\\dsh-zen-remote-cli')
-  assert.equal(win[1], '\\\\.\\pipe\\dsh-zen-remote-cli-2')
-  assert.equal(win[7], '\\\\.\\pipe\\dsh-zen-remote-cli-8')
+  const winA = candidateSocketPaths('C:\\Users\\Alice\\.dsh', 'win32')
+  const winASlashCase = candidateSocketPaths('c:/users/alice/.dsh/', 'win32')
+  const winB = candidateSocketPaths('C:\\Users\\Bob\\.dsh', 'win32')
+  assert.equal(winA.length, 8)
+  assert.match(winA[0], /^\\\\\.\\pipe\\dsh-zen-remote-cli-[0-9a-f]{12}$/u)
+  assert.match(winA[1], /^\\\\\.\\pipe\\dsh-zen-remote-cli-[0-9a-f]{12}-2$/u)
+  assert.match(winA[7], /^\\\\\.\\pipe\\dsh-zen-remote-cli-[0-9a-f]{12}-8$/u)
+  assert.deepEqual(winA, winASlashCase, 'slash and case normalization map to the same pipe names')
+  assert.notEqual(winA[0], winB[0], 'distinct dshHome values get distinct named pipes')
+
+  const longHome = `/home/user/${'nested-dir/'.repeat(10)}.dsh`
+  const darwinLong = candidateSocketPaths(longHome, 'darwin', { tmpdir: '/tmp', uid: 501 })
+  assert.equal(darwinLong.length, 8)
+  assert.match(darwinLong[0], /^\/tmp\/zr-cli-501\/zr-[0-9a-f]{12}\.sock$/u)
+  assert.match(darwinLong[7], /^\/tmp\/zr-cli-501\/zr-[0-9a-f]{12}-8\.sock$/u)
+  assert.ok(Buffer.byteLength(darwinLong[7], 'utf8') <= UNIX_SOCKET_MAX_BYTES.darwin)
+
+  const hugeTmp = `/var/${'very-long-tmp-segment/'.repeat(6)}`
+  const linuxHugeTmp = candidateSocketPaths(longHome, 'linux', { tmpdir: hugeTmp, uid: 1000 })
+  assert.match(linuxHugeTmp[0], /^\/tmp\/zr-cli-1000\/zr-[0-9a-f]{12}\.sock$/u)
+  assert.ok(Buffer.byteLength(linuxHugeTmp[7], 'utf8') <= UNIX_SOCKET_MAX_BYTES.other)
 })
 
-test('IPC socket 绑定到 zen-remote-cli.sock（0600）；被占用时退到 -2.sock；死文件清理后原路径复用', { skip: IS_WIN }, async () => {
+test('IPC socket 长路径回退目录自动创建为 0700 并成功响应 ping', { skip: IS_WIN }, async () => {
+  const ipc = await import(IPC_URL)
+  const base = makeHome('long-sun')
+  const longHome = path.join(base, 'a'.repeat(30), 'b'.repeat(30), 'c'.repeat(30), 'd'.repeat(20))
+  fs.mkdirSync(longHome, { recursive: true })
+  const { delegate } = baseDelegate({ role: 'host', serverName: 'long-home' })
+  let server
+  try {
+    server = await ipc.createCliIpcServer({ dshHome: longHome, delegate })
+    const expected = ipc.candidateSocketPaths(longHome)[0]
+    assert.equal(server.socketPath, expected)
+    assert.notEqual(path.dirname(server.socketPath), path.resolve(longHome))
+    const dirStat = fs.lstatSync(path.dirname(server.socketPath))
+    assert.equal(dirStat.isSymbolicLink(), false)
+    assert.equal(dirStat.isDirectory(), true)
+    assert.equal(dirStat.mode & 0o777, 0o700)
+    const ping = await sockRequest(server.socketPath, 'GET', ipc.CLI_PING_ROUTE)
+    assert.equal(ping.status, 200)
+    assert.equal(JSON.parse(ping.body).serverName, 'long-home')
+  } finally {
+    if (server !== undefined) await server.close()
+    cleanup(base)
+  }
+})
+
+test('IPC socket 绑定到首个候选（POSIX 0600）；被占用时退到 -2；POSIX 死文件清理后原路径复用', async () => {
   const ipc = await import(IPC_URL)
   const home = makeHome('bind')
+  const candidates = ipc.candidateSocketPaths(home)
   const first = baseDelegate()
   const second = baseDelegate()
   let serverA
   let serverB
   try {
-    // 首个实例绑定首选路径，权限 0600。
     serverA = await ipc.createCliIpcServer({ dshHome: home, delegate: first.delegate })
-    const firstPath = path.join(home, 'zen-remote-cli.sock')
+    const firstPath = candidates[0]
     assert.equal(serverA.socketPath, firstPath)
-    assert.ok(fs.existsSync(firstPath), 'socket file exists')
-    assert.equal(fs.statSync(firstPath).isSocket(), true, 'it is a socket, not a regular file')
-    assert.equal(fs.statSync(firstPath).mode & 0o777, 0o600, 'socket file is 0600')
+    if (!IS_WIN) {
+      assert.ok(fs.existsSync(firstPath), 'socket file exists')
+      assert.equal(fs.statSync(firstPath).isSocket(), true, 'it is a socket, not a regular file')
+      assert.equal(fs.statSync(firstPath).mode & 0o777, 0o600, 'socket file is 0600')
+    }
     const pingA = await sockRequest(firstPath, 'GET', ipc.CLI_PING_ROUTE)
     assert.equal(pingA.status, 200)
     assert.equal(first.seen.length, 0, 'ping 走内置路由，不经 delegate 路由')
 
-    // 对端存活的占用 → 退避到 -2.sock，首个 server 不受影响。
     serverB = await ipc.createCliIpcServer({ dshHome: home, delegate: second.delegate })
-    assert.equal(serverB.socketPath, path.join(home, 'zen-remote-cli-2.sock'))
+    assert.equal(serverB.socketPath, candidates[1])
     const pingA2 = await sockRequest(firstPath, 'GET', ipc.CLI_PING_ROUTE)
     assert.equal(pingA2.status, 200, 'the first socket is untouched by the backoff')
     const pingB = await sockRequest(serverB.socketPath, 'GET', ipc.CLI_PING_ROUTE)
     assert.equal(pingB.status, 200)
 
-    // 死文件（普通文件占位）→ 探测失败 → 清理 → 原路径复用绑定。
-    const deadHome = makeHome('dead')
-    try {
-      const deadPath = path.join(deadHome, 'zen-remote-cli.sock')
-      fs.writeFileSync(deadPath, 'not a socket')
-      const third = baseDelegate()
-      const serverC = await ipc.createCliIpcServer({ dshHome: deadHome, delegate: third.delegate })
+    if (!IS_WIN) {
+      const deadHome = makeHome('dead')
       try {
-        assert.equal(serverC.socketPath, deadPath, 'the stale file was removed and the FIRST path reused')
-        assert.equal(fs.statSync(deadPath).isSocket(), true)
-        const pingC = await sockRequest(deadPath, 'GET', ipc.CLI_PING_ROUTE)
-        assert.equal(pingC.status, 200)
+        const deadPath = ipc.candidateSocketPaths(deadHome)[0]
+        fs.writeFileSync(deadPath, 'not a socket')
+        const third = baseDelegate()
+        const serverC = await ipc.createCliIpcServer({ dshHome: deadHome, delegate: third.delegate })
+        try {
+          assert.equal(serverC.socketPath, deadPath, 'the stale file was removed and the FIRST path reused')
+          assert.equal(fs.statSync(deadPath).isSocket(), true)
+          const pingC = await sockRequest(deadPath, 'GET', ipc.CLI_PING_ROUTE)
+          assert.equal(pingC.status, 200)
+        } finally {
+          await serverC.close()
+        }
+        assert.equal(fs.existsSync(deadPath), false, 'close removes the socket file')
       } finally {
-        await serverC.close()
+        cleanup(deadHome)
       }
-      assert.equal(fs.existsSync(deadPath), false, 'close removes the socket file')
-    } finally {
-      cleanup(deadHome)
     }
   } finally {
     if (serverA !== undefined) await serverA.close()
@@ -554,8 +618,8 @@ test('接线端到端：连续两次 index.apply 切换 host -> client，socket 
   try {
     index.apply(ctx, { role: 'host' })
     assert.equal(effects.length, 4, 'host 是四个顶层 effect（桥、sweeper、OAuth 后台续签、IPC/重启 watcher）')
-    const sockPath = path.join(home, 'zen-remote-cli.sock')
-    await waitFor(() => fs.existsSync(sockPath), 3000, 'bound after the first apply')
+    const sockPath = ipc.candidateSocketPaths(home)[0]
+    await waitForSocket(ipc, sockPath, 3000, 'bound after the first apply')
     const ping1 = await sockRequest(sockPath, 'GET', ipc.CLI_PING_ROUTE)
     assert.equal(JSON.parse(ping1.body).role, 'host')
 
@@ -587,8 +651,8 @@ test('热重载：两次 acquire 换 delegate，socket 路径不变不断连；�
   const clientSide = baseDelegate({ role: 'client', serverName: 'client-side' })
   try {
     const handle1 = ipc.acquireCliIpcServer(home, hostSide.delegate)
-    const sockPath = path.join(home, 'zen-remote-cli.sock')
-    await waitFor(() => fs.existsSync(sockPath), 3000, 'the socket file appears')
+    const sockPath = ipc.candidateSocketPaths(home)[0]
+    await waitForSocket(ipc, sockPath, 3000, 'the socket file appears')
     const ping1 = await sockRequest(sockPath, 'GET', ipc.CLI_PING_ROUTE)
     assert.equal(JSON.parse(ping1.body).role, 'host')
 
@@ -604,7 +668,7 @@ test('热重载：两次 acquire 换 delegate，socket 路径不变不断连；�
     assert.equal(body2.serverName, 'client-side')
 
     handle2.release()
-    await waitFor(() => !fs.existsSync(sockPath), ipc.CLI_CLOSE_GRACE_MS + 2000, 'the socket file is cleaned after the grace period')
+    await waitForSocketGone(ipc, sockPath, ipc.CLI_CLOSE_GRACE_MS + 2000, 'the socket file is cleaned after the grace period')
     const dead = await sockRequestError(sockPath, 'GET', ipc.CLI_PING_ROUTE)
     assert.notEqual(dead.error, null, 'ping after close fails (connection refused / ENOENT)')
   } finally {
@@ -624,8 +688,8 @@ test('热重载后 IPC 路由门禁立即跟随新 delegate 的角色', async ()
   const clientSide = baseDelegate({ role: 'client' })
   try {
     const handle1 = ipc.acquireCliIpcServer(home, hostSide.delegate)
-    const sockPath = path.join(home, 'zen-remote-cli.sock')
-    await waitFor(() => fs.existsSync(sockPath), 3000, 'bound')
+    const sockPath = ipc.candidateSocketPaths(home)[0]
+    await waitForSocket(ipc, sockPath, 3000, 'bound')
     const before = await sockRequest(sockPath, 'GET', '/_dsh/zen-remote/admin/status')
     assert.equal(before.status, 200)
     assert.equal(JSON.parse(before.body).via, 'admin')
