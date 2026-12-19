@@ -2352,3 +2352,97 @@ test('summarySync in pool mode: multiple nudges before $events ready preserve al
     assert.ok(seen.has(id), `expected api-session/added for ${id}`)
   }
 })
+
+test('hot-reloading installIntercept on the same gateway preserves workspace epochs across reloads', async (t) => {
+  const gateway = new FakeTypertGateway({ rpc: { 'session/list': { ok: true, value: { items: [], hasMore: false } } } })
+  const wsLocalGate1 = createGate(undefined)
+  const wsLocalGate2 = createGate(undefined)
+  let currentLocalGate = wsLocalGate1
+  gateway.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+    gateway.streamCalls.push({ endpoint, payload, uplink, peer, signal: legSignal, control })
+    return currentLocalGate.iterable
+  }
+  const relayA1 = createMultiRelay(SID_A)
+  const pool1 = createFakePool([makeEntry(SID_A, 'A', relayA1)])
+  const { handle: h1 } = installPool(gateway, pool1)
+
+  const ac1 = new AbortController()
+  const wsIter1 = (await gateway.wireTap('workspace/follow', { args: {} }, undefined, undefined, ac1.signal, { signal: ac1.signal }))[Symbol.asyncIterator]()
+  wsLocalGate1.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+  await readSome(wsIter1, 1)
+
+  relayA1.streams.find((leg) => leg.namespace === 'workspace').gate.push(workspaceBaseline('w-hot', 'HotWS', ['s-hot']))
+  const firstMount = await readSome(wsIter1, 4)
+  assert.equal(firstMount[0].workspace.workspaceId, VA('w-hot'))
+
+  pool1.remove(`entry-${SID_A}`)
+  h1.notePoolEvent({ removedServerId: SID_A })
+  const removed = await readSome(wsIter1, 4)
+  assert.deepEqual(removed[0], { type: 'remove', workspaceId: VA('w-hot') })
+  ac1.abort()
+  await wsIter1.return?.()
+  h1.uninstall()
+
+  currentLocalGate = wsLocalGate2
+  const relayA2 = createMultiRelay(SID_A)
+  relayA2.invokeValues['workspace/insertSessionBefore'] = {
+    workspace: { workspaceId: 'w-hot', path: '/hot', title: 'HotWS', sessionIds: ['s-hot'], createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' },
+  }
+  const pool2 = createFakePool([makeEntry(SID_A, 'A', relayA2)])
+  const { handle: h2 } = installPool(gateway, pool2)
+  t.after(() => h2.uninstall())
+  const ac2 = new AbortController()
+  const wsIter2 = (await gateway.wireTap('workspace/follow', { args: {} }, undefined, undefined, ac2.signal, { signal: ac2.signal }))[Symbol.asyncIterator]()
+  t.after(async () => {
+    ac2.abort()
+    await wsIter2.return?.()
+  })
+
+  wsLocalGate2.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+  const firstLocal2 = await readSome(wsIter2, 1)
+  assert.equal(firstLocal2[0].type, 'baseline')
+  const legWs2 = relayA2.streams.find((leg) => leg.namespace === 'workspace')
+  assert.ok(legWs2)
+  legWs2.gate.push(workspaceBaseline('w-hot', 'HotWS', ['s-hot']))
+  const remounted = await readSome(wsIter2, 4)
+  assert.equal(remounted[0].workspace.workspaceId, VA('#1~w-hot'), 'hot-reload must preserve bumped epoch on same gateway')
+
+  const insertRes = await gateway.rpcBridge(
+    'workspace/insertSessionBefore',
+    { args: { request: { workspaceId: VA('#1~w-hot'), sessionId: VA('s-hot') } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(insertRes.ok, true)
+  assert.equal(insertRes.value.workspace.workspaceId, VA('#1~w-hot'))
+})
+
+test('mergedGlobalStreamMulti merges remote workspaces into local replace frames', async (t) => {
+  const relayA = createMultiRelay(SID_A)
+  const pool = createFakePool([makeEntry(SID_A, 'A', relayA)])
+  const wsLocalGate = createGate(undefined)
+  const gateway = new FakeTypertGateway({ rpc: { 'session/list': { ok: true, value: { items: [], hasMore: false } } } })
+  gateway.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+    gateway.streamCalls.push({ endpoint, payload, uplink, peer, signal: legSignal, control })
+    return wsLocalGate.iterable
+  }
+  const { handle } = installPool(gateway, pool)
+  t.after(() => handle.uninstall())
+
+  const ac = new AbortController()
+  const wsIter = (await gateway.wireTap('workspace/follow', { args: {} }, undefined, undefined, ac.signal, { signal: ac.signal }))[Symbol.asyncIterator]()
+  t.after(async () => {
+    ac.abort()
+    await wsIter.return?.()
+  })
+
+  wsLocalGate.push({ type: 'baseline', value: { items: [{ workspaceId: 'ws-local', path: '/l', title: 'L', sessionIds: [], createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }], archivedSessionIds: [], pinnedSessionIds: [] } })
+  await readSome(wsIter, 1)
+  relayA.streams.find((leg) => leg.namespace === 'workspace').gate.push(workspaceBaseline('w-rep', 'RepWS', ['s-rep']))
+  await readSome(wsIter, 4)
+
+  wsLocalGate.push({ type: 'replace', value: { items: [{ workspaceId: 'ws-local', path: '/l', title: 'L', sessionIds: [], createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }], archivedSessionIds: [], pinnedSessionIds: [] } })
+  const [replaced] = await readSome(wsIter, 1)
+  assert.equal(replaced.type, 'replace')
+  assert.deepEqual(replaced.value.items.map((w) => w.workspaceId), [VA('w-rep'), 'ws-local'])
+})

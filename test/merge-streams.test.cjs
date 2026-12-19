@@ -680,7 +680,7 @@ const workspaceClient = (() => {
 function createUiModel() {
   const model = new workspaceClient.ClientWorkspaceModel({})
   const apply = (frame) => {
-    if (frame.type === 'baseline') model.replaceBaseline(frame.value)
+    if (frame.type === 'baseline' || frame.type === 'replace') model.replaceBaseline(frame.value)
     else if (frame.type === 'upsert') model.upsertView(frame.workspace)
     else if (frame.type === 'remove') model.removeView(frame.workspaceId)
     else if (frame.type === 'order') model.replaceOrder(frame.workspaceIds)
@@ -1970,4 +1970,64 @@ test('D23-5 createSessionStatusMerger(): holds until local baseline, virtualizes
     },
   ])
   assert.deepEqual(m.removeServer('srv-1'), [], 'second removeServer is no-op')
+})
+
+test('workspace remove and omitted baseline bump only the removed workspace id so re-addition revives in UI model', () => {
+  const m = merger()
+  const ui = createUiModel()
+  m.onLocal(LOCAL_BASELINE).forEach(ui.apply)
+  m.onRemote(REMOTE_BASELINE).forEach(ui.apply)
+  assert.equal(ui.ids(), `${V('w-1')},${V('w-2')},ws-local`)
+
+  // Partial baseline omits w-1 while keeping w-2 intact.
+  m.onRemote({
+    type: 'baseline',
+    value: { items: [remoteWorkspace('w-2', '远端二', ['s3'])], archivedSessionIds: [], pinnedSessionIds: [] },
+  }).forEach(ui.apply)
+  assert.equal(ui.ids(), `${V('w-2')},ws-local`)
+
+  // When w-1 returns, it gets a fresh virtual id while w-2 stays unmoved.
+  m.onRemote({
+    type: 'baseline',
+    value: { items: [remoteWorkspace('w-1', '远端一', ['s1']), remoteWorkspace('w-2', '远端二', ['s3'])], archivedSessionIds: [], pinnedSessionIds: [] },
+  }).forEach(ui.apply)
+  assert.equal(ui.ids(), `${V('#1~w-1')},${V('w-2')},ws-local`)
+
+  // Explicit remove followed by upsert also revives under the next per-workspace epoch.
+  m.onRemote({ type: 'remove', workspaceId: 'w-1' }).forEach(ui.apply)
+  assert.equal(ui.ids(), `${V('w-2')},ws-local`)
+  m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一回来', ['s9']) }).forEach(ui.apply)
+  assert.equal(ui.ids(), `${V('#2~w-1')},${V('w-2')},ws-local`)
+})
+
+test('malformed remote baseline without value.items array is dropped instead of wiping shown workspaces', () => {
+  const diagnostics = []
+  const m = merger({ onDiagnostic: (msg) => diagnostics.push(msg) })
+  const ui = createUiModel()
+  m.onLocal(LOCAL_BASELINE).forEach(ui.apply)
+  m.onRemote(REMOTE_BASELINE).forEach(ui.apply)
+
+  assert.deepEqual(m.onRemote({ type: 'baseline' }), [])
+  assert.deepEqual(m.onRemote({ type: 'baseline', value: { items: null, archivedSessionIds: [], pinnedSessionIds: [] } }), [])
+  assert.deepEqual(m.onRemote({ type: 'baseline', value: { items: 'bad' } }), [])
+  assert.equal(ui.ids(), `${V('w-1')},${V('w-2')},ws-local`)
+  assert.equal(diagnostics.length, 3)
+})
+
+test('local replace frame merges active remote workspaces, archived, and pinned ids', () => {
+  const m = merger()
+  const ui = createUiModel()
+  m.onLocal(LOCAL_BASELINE).forEach(ui.apply)
+  m.onRemote(REMOTE_BASELINE).forEach(ui.apply)
+  m.onLocal({
+    type: 'replace',
+    value: {
+      items: [{ workspaceId: 'ws-local', title: '本地', sessionIds: ['l1'] }],
+      archivedSessionIds: ['l-arch'],
+      pinnedSessionIds: ['l-pin'],
+    },
+  }).forEach(ui.apply)
+  assert.equal(ui.ids(), `${V('w-1')},${V('w-2')},ws-local`)
+  assert.deepEqual(ui.model.archivedSessionIds, ['l-arch'])
+  assert.deepEqual(ui.model.pinnedSessionIds, ['l-pin'])
 })
