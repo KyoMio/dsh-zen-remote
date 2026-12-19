@@ -8,8 +8,9 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { writeFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const ROOT = new URL('..', import.meta.url).pathname
+const ROOT = fileURLToPath(new URL('..', import.meta.url))
 const settingsTypes = join(ROOT, 'node_modules/@deepseek-ai/dsh-api-settings-controller/lib/types/types.d.ts')
 
 test('alpha 官方 ModelCatalog 与合并四件套形状同构（编译期 pin）', (t) => {
@@ -35,7 +36,7 @@ void pin
   let output = ''
   let failed = false
   try {
-    execFileSync(join(ROOT, 'node_modules/.bin/tsc'), ['--noEmit', '--strict', '--skipLibCheck', '--ignoreConfig', '--moduleResolution', 'bundler', '--module', 'esnext', '--target', 'es2022', probe], { cwd: ROOT, stdio: 'pipe' })
+    execFileSync(process.execPath, [join(ROOT, 'node_modules/typescript/bin/tsc'), '--noEmit', '--strict', '--skipLibCheck', '--ignoreConfig', '--moduleResolution', 'bundler', '--module', 'esnext', '--target', 'es2022', probe], { cwd: ROOT, stdio: 'pipe' })
   } catch (error) {
     failed = true
     output = String(error.stdout ?? '') + String(error.stderr ?? '')
