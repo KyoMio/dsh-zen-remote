@@ -20,7 +20,7 @@ This file tracks user-visible changes (Compatibility / Added / Improved / Fixed)
 
 #### Improved
 
-- **Faster, steadier mobile startup**: quicker reopens, reusable caches across restarts with a refresh banner for new versions, and a consistent 12-second retry prompt on slow networks.
+- **Faster, steadier mobile startup**: quicker reopens, reusable caches across restarts with a refresh banner for new versions, a consistent 12-second retry prompt on slow networks, and removed the bottom debug line from the loading screen.
 - **Simpler mobile header**: the gear button opens Settings directly, with a separate install guide button shown when needed.
 - **More reliable connections and probing**: prefers direct probing around browser proxies to avoid VPN misrouting, and gives mobile direct connections more tolerance when switching apps.
 - **Mobile model search keyboard support**: keeps the search sheet above the soft keyboard and restores it after pressing Enter or dismissing.
@@ -28,6 +28,9 @@ This file tracks user-visible changes (Compatibility / Added / Improved / Fixed)
 #### Fixed
 
 - Fixed exit status when cancelling CLI setup with `Ctrl+C`.
+- Fixed Windows and cross-platform compatibility issues across file saving, CLI setup, local connections, path handling, and network detection.
+- Fixed remote workspace sync issues that could keep workspaces hidden or out of date after refreshes and reloads.
+- Fixed direct mobile connection setup when network candidates arrive right after handshake completion.
 - Fixed mobile cold starts resetting a selected remote workspace back to All too early.
 - Fixed text escaping and accessibility labeling in mobile foreground reminder banners.
 
@@ -48,7 +51,7 @@ This file tracks user-visible changes (Compatibility / Added / Improved / Fixed)
 
 #### 优化
 
-- **手机启动更快更稳**：加快重开速度，重启电脑后继续复用未变动的缓存，有新版时提示刷新；慢网统一在 12 秒给出重试按钮。
+- **手机启动更快更稳**：加快重开速度，重启电脑后继续复用未变动的缓存，有新版时提示刷新，慢网统一在 12 秒给出重试按钮，并去掉加载页底部的调试信息行。
 - **手机首页顶栏精简**：齿轮按钮直接打开设置，需要时旁边单独显示安装指南按钮。
 - **连接与测速更稳**：优先绕开浏览器代理直连测速，避免 VPN 误选节点；放宽手机直连与切后台保活容忍度，减少误掉线。
 - **手机模型搜索适配键盘**：搜索框打开时自动避开软键盘，收起或回车后恢复原位。
@@ -56,6 +59,9 @@ This file tracks user-visible changes (Compatibility / Added / Improved / Fixed)
 #### 修复
 
 - 修复终端配置按 `Ctrl+C` 取消时的退出状态问题。
+- 修复 Windows 及跨平台在文件写入、命令行配置、本地通信、路径处理与虚拟网卡识别等方面的兼容性问题。
+- 修复远程工作区在刷新或重载后可能被误隐藏或同步异常的问题。
+- 修复手机直连在握手完成后漏处理后续候选地址的问题。
 - 修复手机端冷启动时远程工作区筛选过早重置回「全部」的问题。
 - 修复手机端前台提醒横幅的文本转义与无障碍标签问题。
 

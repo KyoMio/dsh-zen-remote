@@ -483,13 +483,13 @@ test('hosted relay meta: 7-segment ZRH1 preface attaches relay path on H1/H2, ke
     assert.match(viaH1.body, /data-zr-path="hosted"/)
     assert.match(viaH1.body, /data-zr-edge="tw-1"/)
     assert.match(viaH1.body, /data-zr-home="sj-1"/)
-    assert.match(viaH1.body, /id="dsh-zen-boot-debug"[^>]*>tw-1 → sj-1 · 实时获取</)
+    assert.doesNotMatch(viaH1.body, /id="dsh-zen-boot-debug"/)
 
     const viaH2 = await h2Request(hostedPort, line7, cookie, 'en')
     assert.equal(viaH2.status, 200)
     assert.ok(String(viaH2.headers['server-timing']).includes('zr-edge;desc="tw-1", zr-home;desc="sj-1", zr-path;desc="hosted"'))
     assert.match(viaH2.body, /data-zr-edge="tw-1"/)
-    assert.match(viaH2.body, /id="dsh-zen-boot-debug"[^>]*>tw-1 → sj-1 · Live</)
+    assert.doesNotMatch(viaH2.body, /id="dsh-zen-boot-debug"/)
 
     const legacyH2 = await h2Request(hostedPort, preface5('ZRH1', 1, '198.51.100.44'), cookie, 'en')
     assert.equal(legacyH2.status, 200)
@@ -497,13 +497,13 @@ test('hosted relay meta: 7-segment ZRH1 preface attaches relay path on H1/H2, ke
     const legacyBootTag = (legacyH2.body.match(/<div id="dsh-zen-boot"[^>]*>/) || [''])[0]
     assert.match(legacyBootTag, /data-zr-path="hosted"/)
     assert.doesNotMatch(legacyBootTag, /data-zr-edge|data-zr-home/)
-    assert.match(legacyH2.body, /id="dsh-zen-boot-debug"[^>]*>Hosted · Live</)
+    assert.doesNotMatch(legacyH2.body, /id="dsh-zen-boot-debug"/)
 
     const lan = await request(gw.port, { path: '/', headers: { accept: 'text/html', 'accept-language': 'en' } })
     assert.equal(lan.status, 200)
     assert.equal(lan.headers['server-timing'], 'zr-path;desc="lan"')
     assert.match(lan.body, /data-zr-path="lan"/)
-    assert.match(lan.body, /id="dsh-zen-boot-debug"[^>]*>LAN · Live</)
+    assert.doesNotMatch(lan.body, /id="dsh-zen-boot-debug"/)
 
     const badRole = preface('ZRH1', 'tw_1', 'sj-1', 1, '198.51.100.44', hostedSecret, `${routeId}|1|198.51.100.44|tw_1|sj-1`)
     const badRoleSock = await new Promise((resolve, reject) => {

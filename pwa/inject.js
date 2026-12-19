@@ -48,10 +48,7 @@
       refresh: '刷新',
       retry: '重试',
       retrying: '正在重试…',
-      stillUnreachable: '仍无法连接，请检查网络后重试',
-      cached: '缓存命中',
-      live: '实时获取',
-      hosted: '托管'
+      stillUnreachable: '仍无法连接，请检查网络后重试'
     },
     en: {
       unsupported: 'This browser does not support push notifications',
@@ -85,10 +82,7 @@
       refresh: 'Refresh',
       retry: 'Retry',
       retrying: 'Retrying…',
-      stillUnreachable: 'Still unable to connect. Check your network and try again.',
-      cached: 'Cached',
-      live: 'Live',
-      hosted: 'Hosted'
+      stillUnreachable: 'Still unable to connect. Check your network and try again.'
     }
   }[LANG]
 
@@ -520,13 +514,12 @@
     } catch (e) { return '' }
   }
 
-  function updateBootDebug() {
+  function syncBootPathAttrs() {
     if (!bootShell || !bootShell.el || typeof bootShell.el.getAttribute !== 'function') return
     var el = bootShell.el
     var rawPath = el.getAttribute('data-zr-path') || ''
     var rawEdge = el.getAttribute('data-zr-edge') || ''
     var rawHome = el.getAttribute('data-zr-home') || ''
-    var cache = el.getAttribute('data-zr-cache') || ''
     var timingRaw = el.getAttribute('data-zr-timing') || ''
     if (!timingRaw && !launchMetaPathCleared) timingRaw = navigationServerTiming()
     var timing = parseBootTiming(timingRaw)
@@ -548,17 +541,12 @@
       home = validRelayId(rawHome) ? rawHome : ''
       if (path !== 'hosted' && path !== 'lan') path = 'lan'
     }
-    if (timing.cache) cache = timing.cache
     if (path === 'lan') edge = home = ''
     if (typeof el.setAttribute === 'function' && !launchMetaPathCleared && (timingHasPath || rawPath || rawEdge || rawHome)) {
       setOrRemoveBootAttr(el, 'data-zr-path', path)
       setOrRemoveBootAttr(el, 'data-zr-edge', edge)
       setOrRemoveBootAttr(el, 'data-zr-home', home)
     }
-    var route = edge && home ? (edge + ' → ' + home) : (edge || home || (path === 'hosted' ? T.hosted : 'LAN'))
-    var text = route + ' · ' + (cache === 'cached' ? T.cached : T.live)
-    var dbg = bootShell.debug || (typeof document.getElementById === 'function' ? document.getElementById(BOOT_ID + '-debug') : null)
-    if (dbg && typeof dbg.textContent === 'string' && dbg.textContent !== text) dbg.textContent = text
   }
 
   function applyLaunchMetaToBootShell(meta) {
@@ -596,7 +584,7 @@
       setOrRemoveBootAttr(bootShell.el, 'data-zr-edge', edge)
       setOrRemoveBootAttr(bootShell.el, 'data-zr-home', home)
     }
-    updateBootDebug()
+    syncBootPathAttrs()
     try {
       if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
         window.dispatchEvent(new CustomEvent('dsh-pwa:launch-meta', { detail: meta }))
@@ -637,7 +625,7 @@
       bootShell.action.disabled = true
       bootShell.action.textContent = T.retrying
       if (typeof bootShell.el.setAttribute === 'function') bootShell.el.setAttribute('data-state', 'retrying')
-      updateBootDebug()
+      syncBootPathAttrs()
       if (typeof setTimeout === 'function') {
         retryResetTimer = setTimeout(function () {
           retryResetTimer = null
@@ -670,7 +658,7 @@
       if (bootShell && typeof bootShell.el.setAttribute === 'function') {
         bootShell.el.setAttribute('data-state', previousState && previousState !== 'retrying' ? previousState : 'issue')
       }
-      updateBootDebug()
+      syncBootPathAttrs()
     }
   }
 
@@ -834,7 +822,7 @@
     var msg = document.getElementById(BOOT_ID + '-msg')
     var action = el.querySelector('[data-act="retry"]')
     if (!msg || !action) return false
-    bootShell = { el: el, msg: msg, action: action, initial: msg.textContent, debug: document.getElementById(BOOT_ID + '-debug') }
+    bootShell = { el: el, msg: msg, action: action, initial: msg.textContent }
     action.addEventListener('click', function () {
       clearOfflineRetryBackoff()
       if (authLost) location.replace('/')
@@ -849,7 +837,7 @@
       syncBootGuardState()
     }, 12000)
     if (window.__DSH_PWA__.launchMeta) applyLaunchMetaToBootShell(window.__DSH_PWA__.launchMeta)
-    updateBootDebug()
+    syncBootPathAttrs()
     if (navigator.onLine === false) showBoot('issue', T.offline)
     return true
   }
@@ -870,7 +858,7 @@
     } else if (!retryPending && bootShell.action.disabled) {
       bootShell.action.disabled = false
     }
-    updateBootDebug()
+    syncBootPathAttrs()
     if (!el.parentNode) document.body.appendChild(el)
   }
 

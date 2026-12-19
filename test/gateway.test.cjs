@@ -251,10 +251,9 @@ test('gateway: first-paint shell is self-contained on phones and absent on expli
   assert.ok(html.includes('@media (min-width:1024px){#dsh-zen-boot{display:none!important}}'),
     'desktop width hides the placeholder in CSS')
   assert.ok(!html.includes('dsh-zen-boot-expire'), 'no unconditional CSS fade that exposes a white empty root')
-  assert.ok(html.includes('#dsh-zen-boot .zb-debug{'), 'boot shell reserves a restrained debug line')
-  assert.ok(html.includes('id="dsh-zen-boot-debug"'), 'debug line lives at the bottom of the shell')
+  assert.ok(!html.includes('#dsh-zen-boot .zb-debug{'), 'boot shell hides the former debug line CSS')
+  assert.ok(!html.includes('id="dsh-zen-boot-debug"'), 'boot shell omits the bottom debug line markup')
   assert.ok(html.includes('data-zr-path="lan"'), 'boot shell carries the initial path context')
-  assert.ok(html.includes('LAN · 实时获取') || html.includes('LAN · Live'), 'debug line starts with the transport path and live state')
   assert.ok(html.includes('html[data-ds-theme-source="dark"] #dsh-zen-boot'), 'shell fills follow the host\'s resolved theme')
   assert.ok(html.includes('html[data-ds-theme-source="light"] #dsh-zen-boot'), 'including an explicitly pinned light theme')
   const bodyOpen = html.search(/<body[^>]*>/i)
@@ -4186,8 +4185,7 @@ test('gateway: inline boot shell FSM turns slow at 12s, unlocks retry after 6s, 
   boot.setAttribute('data-zr-cache', 'live')
   const msg = makeEl('div'); msg.id = 'dsh-zen-boot-msg'; msg.textContent = '正在启动…'
   const btn = makeEl('button'); btn.setAttribute('data-act', 'retry'); btn.hidden = true; btn.textContent = '重试'
-  const debug = makeEl('div'); debug.id = 'dsh-zen-boot-debug'
-  boot.appendChild(msg); boot.appendChild(btn); boot.appendChild(debug)
+  boot.appendChild(msg); boot.appendChild(btn)
   const root = { childElementCount: 0 }
   const timers = []
   const navigations = []
@@ -4195,7 +4193,7 @@ test('gateway: inline boot shell FSM turns slow at 12s, unlocks retry after 6s, 
   let nextTimer = 1
   const document = {
     readyState: 'loading',
-    getElementById: (id) => id === 'dsh-zen-boot' ? boot : id === 'dsh-zen-boot-msg' ? msg : id === 'dsh-zen-boot-debug' ? debug : id === 'root' ? root : null,
+    getElementById: (id) => id === 'dsh-zen-boot' ? boot : id === 'dsh-zen-boot-msg' ? msg : id === 'root' ? root : null,
     addEventListener: () => {}
   }
   const navigator = { serviceWorker: { addEventListener: (t, fn) => { if (t === 'message') swListeners.push(fn) } } }
@@ -4210,7 +4208,7 @@ test('gateway: inline boot shell FSM turns slow at 12s, unlocks retry after 6s, 
     MutationObserver: function (cb) { this.cb = cb; this.observe = () => {}; this.disconnect = () => {} }
   }
   vm.runInNewContext(script, sandbox, { filename: 'boot-shell.js' })
-  assert.strictEqual(debug.textContent, 'tw-1 → sj-1 · 实时获取', 'the inline shell shows the initial relay path and live state')
+  assert.strictEqual(boot.getAttribute('data-zr-cache'), 'live')
   const slowTimer = timers.find((t) => !t.cleared && t.ms === 12000)
   assert.ok(slowTimer, 'a 12s slow threshold replaces the old 30s fade-out')
   slowTimer.fn()
@@ -4231,11 +4229,11 @@ test('gateway: inline boot shell FSM turns slow at 12s, unlocks retry after 6s, 
   assert.strictEqual(btn.textContent, '重试')
   assert.match(msg.textContent, /仍无法连接/)
   for (const fn of swListeners) fn({ data: { type: 'dsh-pwa-launch-meta', cache: 'cached', serverTiming: 'zr-edge;desc="tw-9", zr-home;desc="sj-8", zr-path;desc="hosted"' } })
-  assert.strictEqual(debug.textContent, 'tw-9 → sj-8 · 缓存命中')
   assert.strictEqual(boot.getAttribute('data-zr-cache'), 'cached')
+  assert.strictEqual(boot.getAttribute('data-zr-timing'), 'zr-edge;desc="tw-9", zr-home;desc="sj-8", zr-path;desc="hosted"')
 })
 
-test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard waits for stability, retry feedback unlocks, debug updates', () => {
+test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard waits for stability, retry feedback unlocks, launch-meta attrs stay in sync', () => {
   const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
   const docListeners = {}
   const winListeners = {}
@@ -4308,8 +4306,7 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
   boot.setAttribute('data-zr-cache', 'live')
   const msg = makeEl('div'); msg.id = 'dsh-zen-boot-msg'; msg.textContent = 'Starting…'
   const retry = makeEl('button'); retry.setAttribute('data-act', 'retry'); retry.hidden = true; retry.disabled = false; retry.textContent = '重试'
-  const debug = makeEl('div'); debug.id = 'dsh-zen-boot-debug'
-  boot.appendChild(msg); boot.appendChild(retry); boot.appendChild(debug)
+  boot.appendChild(msg); boot.appendChild(retry)
   const root = makeEl('div'); root.id = 'root'
   body.appendChild(boot); body.appendChild(root)
   const scriptEl = { src: 'https://d.example/assets/index-HashOne1.js' }
@@ -4393,7 +4390,9 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
   vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
   document.readyState = 'interactive'
   for (const fn of docListeners.readystatechange || []) fn()
-  assert.strictEqual(debug.textContent, 'tw-1 → sj-1 · 实时获取')
+  assert.strictEqual(boot.getAttribute('data-zr-edge'), 'tw-1')
+  assert.strictEqual(boot.getAttribute('data-zr-home'), 'sj-1')
+  assert.strictEqual(boot.getAttribute('data-zr-cache'), 'live')
   const swEmit = (data) => { for (const fn of swListeners.message || []) fn({ data }) }
   swEmit({ type: 'dsh-pwa-revalidation-status', status: 'unreachable', reason: 'desktop_offline' })
   assert.strictEqual(msg.textContent, 'Starting…', 'background sw-unreachable never overwrites a normally loading boot page')
@@ -4433,14 +4432,16 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
   assert.strictEqual(retry.textContent, '重试')
   assert.notStrictEqual(boot.getAttribute('data-state'), 'retrying')
   win.location.replace = replaceOk
-  // Debug line follows SW launch-meta messages.
+  // Boot path metadata still follows SW launch-meta messages without rendering a bottom debug line.
   swEmit({ type: 'dsh-pwa-launch-meta', cache: 'cached', serverTiming: 'zr-edge;desc="tw-9", zr-home;desc="sj-8", zr-path;desc="hosted"' })
-  assert.strictEqual(debug.textContent, 'tw-9 → sj-8 · 缓存命中')
+  assert.strictEqual(boot.getAttribute('data-zr-edge'), 'tw-9')
+  assert.strictEqual(boot.getAttribute('data-zr-home'), 'sj-8')
+  assert.strictEqual(boot.getAttribute('data-zr-cache'), 'cached')
   swEmit({ type: 'dsh-pwa-launch-meta', cache: 'live', serverTiming: 'zr-path;desc="lan"' })
-  assert.strictEqual(debug.textContent, 'LAN · 实时获取', 'LAN timing replaces the whole route metadata')
   assert.strictEqual(boot.getAttribute('data-zr-edge'), null, 'stale hosted edge id is cleared')
   assert.strictEqual(boot.getAttribute('data-zr-home'), null, 'stale hosted home id is cleared')
   assert.strictEqual(boot.getAttribute('data-zr-path'), 'lan')
+  assert.strictEqual(boot.getAttribute('data-zr-cache'), 'live')
   navTiming = [
     { name: 'zr-edge', description: 'old-edge' },
     { name: 'zr-home', description: 'old-home' },
@@ -4451,7 +4452,7 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
   assert.strictEqual(boot.getAttribute('data-zr-home'), null)
   assert.strictEqual(boot.getAttribute('data-zr-path'), null, 'a timing-less 304 launch-meta clears data-zr-path')
   assert.strictEqual(boot.getAttribute('data-zr-timing'), null, 'a timing-less 304 launch-meta clears data-zr-timing')
-  assert.strictEqual(debug.textContent, 'LAN · 缓存命中', 'authoritative timing clear never re-reads old navigation timing')
+  assert.strictEqual(boot.getAttribute('data-zr-cache'), 'cached')
   // Mount real UI then simulate a short blank during a session switch.
   const home = makeEl('div')
   home.setAttribute('data-mobile-nav', 'home')
