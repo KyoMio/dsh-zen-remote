@@ -15,13 +15,15 @@
 //      公开侧的通用逻辑用示例域名（example.com）测试。
 //   3. 死 ESLint 禁用注释——全扫描范围禁止 eslint-disable：本仓未安装 ESLint，任何这类注释都不生效。
 //   4. TS 抑制注释——禁止 @ts-ignore / @ts-nocheck；@ts-expect-error 必须同行写出理由。
-//   5. 评审过程噪音——仅生产代码文件（src/ pwa/ bin/ gateway-server/src/ 与手写 lib/lan-gate-server.cjs）：
+//   5. 评审过程噪音——仅生产代码文件（src/ pwa/ bin/ gateway-server/src/、根入口 lan-gate.mjs /
+//      dsh-push.mjs、.css.ts 与 *-css.ts 模板样式模块，以及手写 lib/lan-gate-server.cjs）：
 //      零容忍外部评审与内部过程自白词；工单编号前缀与评审轮次标注走只降不升的棘轮基线
 //      （scripts/comment-noise-baseline.json），新文件必须为 0，既有文件只减不增。
 // 不负责：类型检查（tsc 的事）、运行行为（test/ 的事）、注释语义是否值得保留（评审的事）。
 import { readdirSync, readFileSync, existsSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 
 const defaultRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -54,234 +56,128 @@ function* walk(dir) {
   }
 }
 
-// ── JSX 感知词法注释提取 ──
-// 本仓含大量 .tsx 与 css.ts 模板字面量，纯 JS 扫描会把 JSX 文案里的 // 与撇号
-// 误判为注释/字符串边界（两个方向都错）。此实现经嵌套 JSX 正反用例钉死：
-// 开口压栈、闭合弹层恢复父层、自闭合不开文本层。
-const REGEX_PRECEDING_WORD = new Set([
-  'return', 'throw', 'case', 'typeof', 'void', 'delete', 'await', 'yield', 'in', 'instanceof', 'else', 'do', 'new',
-]);
-const REGEX_PRECEDING_CHAR = new Set(['(', '[', '{', ',', ';', ':', '=', '!', '&', '|', '?', '+', '-', '*', '%', '^', '~', '<', '>']);
+// ── TypeScript 编译器同源注释提取 ──
+// 手写 JSX 状态机会把 TSX 泛型箭头 (<T,> / <T extends Foo>) 误判成 JSX 开口，
+// 压入文本区后吞掉后续数百行代码区注释。这里改用仓库已安装的 typescript 编译器
+// 解析 AST，再遍历节点收集真实 trivia 注释；JSX 文本、字符串、模板字面量等受保护
+// 区间会被过滤，避免把文案里的 // 或 /* 误认成注释。
+function scriptKindForPath(fileName, jsxFallback) {
+  if (fileName.endsWith('.tsx')) return ts.ScriptKind.TSX;
+  if (fileName.endsWith('.jsx')) return ts.ScriptKind.JSX;
+  if (fileName.endsWith('.ts') || fileName.endsWith('.mts') || fileName.endsWith('.cts')) return ts.ScriptKind.TS;
+  return jsxFallback ? ts.ScriptKind.TSX : ts.ScriptKind.JS;
+}
 
-function canPrecedingStartRegex(src, slashIdx) {
-  let j = slashIdx - 1;
-  while (j >= 0 && ' \t\n\r'.includes(src[j])) j -= 1;
-  if (j < 0) return true;
-  const ch = src[j];
-  if (ch === '<' && src[slashIdx + 1] && /[A-Za-z>]/.test(src[slashIdx + 1])) return false;
-  if (ch === '+' && src[j - 1] === '+') return false;
-  if (ch === '-' && src[j - 1] === '-') return false;
-  if (REGEX_PRECEDING_CHAR.has(ch)) return true;
-  if (/[A-Za-z0-9_$]/.test(ch)) {
-    let k = j;
-    while (k >= 0 && /[A-Za-z0-9_$]/.test(src[k])) k -= 1;
-    const word = src.slice(k + 1, j + 1);
-    return REGEX_PRECEDING_WORD.has(word);
+function parseSourceFile(fileName, src, jsxFallback = false) {
+  return ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, true, scriptKindForPath(fileName, jsxFallback));
+}
+
+function isCssTemplateModule(rel) {
+  return rel.endsWith('.css.ts') || rel.endsWith('-css.ts');
+}
+
+function templateChunkBounds(node, sf, src) {
+  const start = node.getStart(sf) + 1;
+  let end = node.end;
+  if (src[end - 1] === '`') end -= 1;
+  else if (src.slice(end - 2, end) === '${') end -= 2;
+  if (start > end) return null;
+  return [start, end];
+}
+
+function extractJsCommentsFromSourceFile(sf, src) {
+  const ranges = new Map();
+  const protectedRanges = [];
+  const addRanges = (list) => {
+    if (!list) return;
+    for (const range of list) ranges.set(range.pos, range);
+  };
+  const protect = (start, end) => {
+    if (start < end) protectedRanges.push([start, end]);
+  };
+  const visit = (node) => {
+    if (ts.isJsxText(node)) {
+      protect(node.getStart(sf), node.end);
+    } else if (ts.isStringLiteral(node)) {
+      protect(node.getStart(sf) + 1, node.end - 1);
+    } else if (
+      ts.isNoSubstitutionTemplateLiteral(node)
+      || ts.isTemplateHead(node)
+      || ts.isTemplateMiddle(node)
+      || ts.isTemplateTail(node)
+    ) {
+      const bounds = templateChunkBounds(node, sf, src);
+      if (bounds) protect(bounds[0], bounds[1]);
+    } else if (node.kind === ts.SyntaxKind.RegularExpressionLiteral) {
+      protect(node.getStart(sf) + 1, node.end - 1);
+    }
+    addRanges(ts.getLeadingCommentRanges(src, node.pos));
+    addRanges(ts.getTrailingCommentRanges(src, node.end));
+    for (const child of node.getChildren(sf)) visit(child);
+  };
+  visit(sf);
+  const isProtected = (pos) => protectedRanges.some(([start, end]) => pos >= start && pos < end);
+  const out = [];
+  for (const range of [...ranges.values()].sort((a, b) => a.pos - b.pos)) {
+    if (isProtected(range.pos)) continue;
+    const isBlock = range.kind === ts.SyntaxKind.MultiLineCommentTrivia;
+    const text = src.slice(range.pos + 2, isBlock ? range.end - 2 : range.end);
+    const startLine = sf.getLineAndCharacterOfPosition(range.pos).line + 1;
+    const endLine = sf.getLineAndCharacterOfPosition(Math.max(range.pos, range.end - 1)).line + 1;
+    out.push({ kind: isBlock ? 'block' : 'line', startLine, endLine, text });
   }
-  return false;
+  return out;
 }
 
 /**
- * 提取源码中的所有注释。JSX/TSX 感知：文本区里撇号/URL/`//`是文案，只有花括号内回到代码区。
+ * 提取源码中的所有 JS/TS 注释。使用 TypeScript 解析器保证 TSX 泛型、JSX 文本、
+ * 字符串、模板字面量与正则词法边界和编译器完全一致。
  * @param {string} src
  * @param {{ jsx?: boolean }} opts
  * @returns {Array<{ kind: 'line'|'block', startLine: number, endLine: number, text: string }>}
  */
 export function extractComments(src, { jsx = true } = {}) {
+  const fileName = jsx ? 'inline.tsx' : 'inline.ts';
+  return extractJsCommentsFromSourceFile(parseSourceFile(fileName, src, jsx), src);
+}
+
+function extractTemplateCssComments(sf, src) {
   const out = [];
-  const len = src.length;
-  let line = 1;
-  let i = 0;
-  // 词法模式栈：code（顶层或 JSX 花括号/模板 ${} 内）、template、jsxtext、jsxtag、jsxclosetag
-  const stack = ['code'];
-  let jsxDepth = 0;
-
-  const topMode = () => stack[stack.length - 1];
-
-  // 代码区里 `<` 是否开启 JSX：后随字母或 >，且前文处于表达式起始位置
-  const jsxOpenAhead = (idx) => {
-    const next = src[idx + 1];
-    if (next === undefined) return false;
-    if (!/[A-Za-z>]/.test(next)) return false;
-    let j = idx - 1;
-    while (j >= 0 && ' \t\n\r'.includes(src[j])) j -= 1;
-    if (j < 0) return true;
-    const prev = src[j];
-    if (prev === '>' && src[j - 1] === '=') return true; // 箭头 =>
-    if ('([{=:;,!&|?+-*%~<>'.includes(prev)) return true;
-    if (/[A-Za-z0-9_$]/.test(prev)) {
-      let k = j;
-      while (k >= 0 && /[A-Za-z0-9_$]/.test(src[k])) k -= 1;
-      const word = src.slice(k + 1, j + 1);
-      return ['return', 'throw', 'case', 'yield', 'await', 'else', 'do', 'typeof', 'void', 'delete'].includes(word);
+  const visit = (node) => {
+    if (ts.isNoSubstitutionTemplateLiteral(node) || ts.isTemplateExpression(node)) {
+      const chunks = ts.isNoSubstitutionTemplateLiteral(node)
+        ? [node]
+        : [node.head, ...node.templateSpans.map((span) => span.literal)];
+      for (const chunk of chunks) {
+        const bounds = templateChunkBounds(chunk, sf, src);
+        if (!bounds) continue;
+        const raw = src.slice(bounds[0], bounds[1]);
+        if (!raw) continue;
+        const baseLine = sf.getLineAndCharacterOfPosition(bounds[0]).line + 1;
+        for (const c of extractCssComments(raw)) {
+          out.push({
+            kind: c.kind,
+            startLine: baseLine + c.startLine - 1,
+            endLine: baseLine + c.endLine - 1,
+            text: c.text,
+          });
+        }
+      }
     }
-    return false;
+    for (const child of node.getChildren(sf)) visit(child);
   };
-
-  while (i < len) {
-    const mode = topMode();
-    const ch = src[i];
-
-    if (mode === 'template') {
-      if (ch === '\\') {
-        if (src[i + 1] === '\n') line += 1;
-        i += 2;
-        continue;
-      }
-      if (ch === '`') { stack.pop(); i += 1; continue; }
-      if (ch === '$' && src[i + 1] === '{') { stack.push('code'); i += 2; continue; }
-      if (ch === '\n') line += 1;
-      i += 1;
-      continue;
-    }
-
-    if (mode === 'jsxtag') {
-      if (ch === '"' || ch === "'") {
-        const q = ch;
-        i += 1;
-        while (i < len && src[i] !== q) {
-          if (src[i] === '\n') line += 1;
-          if (src[i] === '\\') i += 1;
-          i += 1;
-        }
-        i += 1;
-        continue;
-      }
-      if (ch === '{') { stack.push('code'); i += 1; continue; }
-      if (ch === '/' && src[i + 1] === '>') {
-        // 自闭合：不开文本层，回到父层
-        stack.pop();
-        i += 2;
-        continue;
-      }
-      if (ch === '>') {
-        // 开口结束 → 进文本层，层数 +1
-        stack.pop();
-        stack.push('jsxtext');
-        jsxDepth += 1;
-        i += 1;
-        continue;
-      }
-      if (ch === '\n') line += 1;
-      i += 1;
-      continue;
-    }
-
-    if (mode === 'jsxclosetag') {
-      // 闭合标签内部：等 '>'，弹出自己并连带弹出对应文本层，恢复父层状态。
-      if (ch === '>') {
-        stack.pop(); // 弹 jsxclosetag
-        if (topMode() === 'jsxtext') stack.pop(); // 弹自己那层文本
-        jsxDepth = Math.max(0, jsxDepth - 1);
-        i += 1;
-        continue;
-      }
-      if (ch === '\n') line += 1;
-      i += 1;
-      continue;
-    }
-
-    if (mode === 'jsxtext') {
-      if (ch === '{') { stack.push('code'); i += 1; continue; }
-      if (ch === '<') {
-        const nx = src[i + 1];
-        if (nx === '/') { stack.push('jsxclosetag'); i += 2; continue; }
-        if (nx && /[A-Za-z>]/.test(nx)) { stack.push('jsxtag'); i += 1; continue; }
-        i += 1;
-        continue;
-      }
-      if (ch === '\n') line += 1;
-      i += 1;
-      continue;
-    }
-
-    // mode === 'code'
-    if (ch === '\n') { line += 1; i += 1; continue; }
-
-    // 字符串
-    if (ch === '"' || ch === "'") {
-      const q = ch;
-      i += 1;
-      while (i < len) {
-        const c = src[i];
-        if (c === '\\') { i += 2; continue; }
-        if (c === q) { i += 1; break; }
-        if (c === '\n') { line += 1; break; } // 未闭合字符串：防吞全文
-        i += 1;
-      }
-      continue;
-    }
-
-    // 模板字符串
-    if (ch === '`') { stack.push('template'); i += 1; continue; }
-
-    // 代码块 / 对象字面量花括号压栈，避免内层 `}` 提前弹出 JSX `{...}` 或模板 `${...}` 的 code 层
-    if (ch === '{') {
-      stack.push('code');
-      i += 1;
-      continue;
-    }
-
-    // JSX 文本/属性或代码块的花括号闭合：弹出这层 code
-    if (ch === '}') {
-      if (stack.length > 1 && topMode() === 'code') stack.pop();
-      i += 1;
-      continue;
-    }
-
-    // JSX 起始（仅类 TSX 文件启用启发式）
-    if (jsx && ch === '<' && jsxOpenAhead(i)) {
-      stack.push('jsxtag');
-      i += 1;
-      continue;
-    }
-
-    if (ch === '/') {
-      const nx = src[i + 1];
-      if (nx === '/') {
-        const startLine = line;
-        let end = i + 2;
-        while (end < len && src[end] !== '\n') end += 1;
-        out.push({ kind: 'line', startLine, endLine: startLine, text: src.slice(i + 2, end) });
-        i = end;
-        continue;
-      }
-      if (nx === '*') {
-        const startLine = line;
-        let end = i + 2;
-        let curLine = line;
-        while (end < len) {
-          if (src[end] === '\n') curLine += 1;
-          if (src[end] === '*' && src[end + 1] === '/') break;
-          end += 1;
-        }
-        out.push({ kind: 'block', startLine, endLine: curLine, text: src.slice(i + 2, end) });
-        line = curLine;
-        i = Math.min(end + 2, len);
-        continue;
-      }
-      // 正则字面量：跳过，免得 // 出现在 /https?:\/\// 里被当注释
-      if (nx !== undefined && canPrecedingStartRegex(src, i)) {
-        i += 1;
-        let inClass = false;
-        while (i < len) {
-          const c = src[i];
-          if (c === '\\') { i += 2; continue; }
-          if (c === '[') inClass = true;
-          else if (c === ']') inClass = false;
-          else if (c === '/' && !inClass) break;
-          else if (c === '\n') break;
-          i += 1;
-        }
-        i += 1;
-        while (i < len && /[A-Za-z]/.test(src[i])) i += 1;
-        continue;
-      }
-    }
-
-    i += 1;
-  }
+  visit(sf);
   return out;
+}
+
+function extractFileComments(rel, src) {
+  if (rel.endsWith('.css')) return extractCssComments(src);
+  const jsx = rel.endsWith('.tsx') || rel.endsWith('.jsx');
+  const sf = parseSourceFile(rel, src, jsx);
+  const jsComments = extractJsCommentsFromSourceFile(sf, src);
+  if (!isCssTemplateModule(rel)) return jsComments;
+  const cssComments = extractTemplateCssComments(sf, src);
+  return [...jsComments, ...cssComments].sort((a, b) => a.startLine - b.startLine);
 }
 
 // ── 规则 ──
@@ -407,8 +303,11 @@ const TS_NOCHECK_RE = /@ts-nocheck\b/;
 const TS_EXPECT_ERROR_RE = /@ts-expect-error\b/;
 
 const PRODUCTION_NOISE_PREFIXES = ['src/', 'pwa/', 'bin/', 'gateway-server/src/'];
+const PRODUCTION_ROOT_ENTRIES = ['lan-gate.mjs', 'dsh-push.mjs'];
 function isProductionCodeFile(rel) {
-  return HAND_MAINTAINED_FILES.includes(rel) || PRODUCTION_NOISE_PREFIXES.some((prefix) => rel.startsWith(prefix));
+  return HAND_MAINTAINED_FILES.includes(rel)
+    || PRODUCTION_ROOT_ENTRIES.includes(rel)
+    || PRODUCTION_NOISE_PREFIXES.some((prefix) => rel.startsWith(prefix));
 }
 
 // 零容忍：外部评审与内部过程自白词，生产代码中一出现即红。
@@ -492,8 +391,7 @@ function commentBodyForReview(comment) {
  */
 export function countLegacyReviewNoise(rel, src) {
   if (!isProductionCodeFile(rel)) return 0;
-  const jsx = rel.endsWith('.tsx') || rel.endsWith('.jsx');
-  const comments = rel.endsWith('.css') ? extractCssComments(src) : extractComments(src, { jsx });
+  const comments = extractFileComments(rel, src);
   let count = 0;
   for (const c of comments) {
     const body = commentBodyForReview(c);
@@ -541,9 +439,8 @@ export function loadCommentNoiseBaseline(root) {
  */
 export function scanSource(rel, src, options = {}) {
   const baseline = options.baseline || {};
-  const jsx = rel.endsWith('.tsx') || rel.endsWith('.jsx');
   const violations = [];
-  const comments = rel.endsWith('.css') ? extractCssComments(src) : extractComments(src, { jsx });
+  const comments = extractFileComments(rel, src);
   const legacyNoise = [];
   for (const c of comments) {
     if (ESLINT_DISABLE_RE.test(c.text)) {

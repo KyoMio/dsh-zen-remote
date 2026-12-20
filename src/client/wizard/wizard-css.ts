@@ -622,7 +622,7 @@ export const WIZARD_CSS = `
     flex-basis: 100%;
   }
 }
-/* PG-9-fix: the peer page's lower PWA section — the same visual separation
+/* The peer page's lower PWA section — the same visual separation
    the footer uses, so the two halves read as distinct panels. */
 [data-zen-remote="wizard"] .zr-wizard-phoneSection {
   display: flex;

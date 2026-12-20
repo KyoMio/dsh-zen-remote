@@ -2,7 +2,8 @@
 // 注意：本文件按 EXCLUDED_FILES 豁免自身扫描——夹具内容必须含 hack/TODO 字样，属设计性豁免。
 // 用例覆盖：借口关键词两个方向、JSX 文本区误伤防护、花括号代码区命中、嵌套 JSX 与嵌套花括号、
 // 生产站点词红线、纯 JS/TS（非 JSX）文件形态、CLI 子进程端到端拦截、死 eslint-disable、
-// TS 抑制注释、生产评审过程噪音与只降不升棘轮基线。
+// TS 抑制注释、生产评审过程噪音与只降不升棘轮基线、TSX 泛型箭头后的注释、
+// 根入口生产文件与 .css.ts 模板字面量内 CSS 注释扫描。
 const { test } = require('node:test')
 const assert = require('node:assert')
 const { spawnSync } = require('node:child_process')
@@ -418,4 +419,101 @@ test('CLI 棘轮：未登记新文件/超基线净增红灯，只降不升且清
   result = run()
   assert.equal(result.status, 1, 'missing baseline path must fail')
   assert.match(result.stderr, /基线登记的路径不在扫描范围或文件不存在/)
+})
+
+test('TSX 泛型箭头不遮蔽后续注释：真实 MobileHome / GatewayWizard 形态精确命中', async () => {
+  const { scanSource } = await loadScanner()
+  const mobileHomeLike = [
+    'const EMPTY_PENDING_HOOK: UsePendingInteractions =',
+    '  <S,>(sel: (m: ReadonlyMap<SessionId, unknown>) => S) => sel(EMPTY_PENDING_MAP)',
+    'const EMPTY_CONNECTION_HOOK: UseConnectionState =',
+    '  <S,>(sel: (state: ConnectionStateLike | undefined) => S) => sel(undefined)',
+    'const NOOP_REMOTE_STATUS = (): (() => void) => () => {}',
+    '// Must-Fix #12',
+    '// @ts-ignore',
+    'export const after = 1',
+  ].join('\n')
+  const mhHits = scanSource('src/client/MobileHome.tsx', mobileHomeLike)
+  assert.ok(
+    mhHits.some((h) => h.rule === 'review-process-noise' && h.line === 6),
+    'MobileHome 泛型箭头后的 Must-Fix 注释必须命中',
+  )
+  assert.ok(
+    mhHits.some((h) => h.rule === 'ts-suppression' && h.line === 7),
+    'MobileHome 泛型箭头后的 @ts-ignore 必须命中',
+  )
+
+  const gatewayLike = [
+    'const readModalField = useCallback(<T,>(',
+    '  field: SettingsFieldName,',
+    '  isValid: (v: unknown) => v is T,',
+    '  fallback: T,',
+    '): { value: T; locked: boolean } => {',
+    '  // Must-Fix #12',
+    '  // @ts-ignore',
+    '  return { value: fallback, locked: false }',
+    '}, [])',
+    'const bounded = <T extends { id: string }>(x: T): T => x',
+    '// Must-Fix #12',
+    'const after = 1',
+  ].join('\n')
+  const gwHits = scanSource('src/client/wizard/GatewayWizard.tsx', gatewayLike)
+  assert.ok(gwHits.some((h) => h.rule === 'review-process-noise' && h.line === 6))
+  assert.ok(gwHits.some((h) => h.rule === 'ts-suppression' && h.line === 7))
+  assert.ok(gwHits.some((h) => h.rule === 'review-process-noise' && h.line === 11))
+})
+
+test('生产入口 lan-gate.mjs 与 dsh-push.mjs 纳入评审过程噪音门禁', async () => {
+  const { scanSource } = await loadScanner()
+  for (const rel of ['lan-gate.mjs', 'dsh-push.mjs']) {
+    const hits = scanSource(rel, '#!/usr/bin/env node\n// Must-Fix #12\n// KMN-40: legacy\n')
+    assert.ok(
+      hits.some((h) => h.rule === 'review-process-noise' && h.line === 2),
+      `${rel} should flag Must-Fix`,
+    )
+    assert.ok(
+      hits.some((h) => h.rule === 'review-process-noise' && h.line === 3),
+      `${rel} should flag KMN ticket`,
+    )
+    assert.equal(scanSource(rel, '// normal technical explanation\n').length, 0)
+  }
+})
+
+test('.css.ts / *-css.ts 模板字面量内 CSS 注释纳入全部规则且行号准确', async () => {
+  const { scanSource } = await loadScanner()
+  const homeSource = [
+    'export const HOME_CSS = `/* phone shell */',
+    '.a { color: red; }',
+    '/* Must-Fix #12 */',
+    '.b { background: url(http://example.com/TODO.png); }',
+    '/* TODO: tidy the template */',
+    '/* PC-01: legacy ticket */',
+    '`',
+  ].join('\n')
+  const homeHits = scanSource('src/client/styles/home.css.ts', homeSource)
+  assert.ok(homeHits.some((h) => h.rule === 'review-process-noise' && h.line === 3))
+  assert.ok(homeHits.some((h) => h.rule === 'excuse-comment' && h.line === 5))
+  assert.ok(homeHits.some((h) => h.rule === 'review-process-noise' && h.line === 6))
+  assert.equal(homeHits.some((h) => h.line === 4), false, 'url() 里的文字不是 CSS 注释')
+
+  const wizardSource = [
+    'export const WIZARD_CSS = `',
+    '.x { margin: 0; }',
+    '/* Codex R6: tighten spacing */',
+    '`',
+  ].join('\n')
+  const wizardHits = scanSource('src/client/wizard/wizard-css.ts', wizardSource)
+  assert.ok(wizardHits.some((h) => h.rule === 'review-process-noise' && h.line === 3))
+
+  const interpolated = [
+    'export const CSS = `',
+    '.a { color: red; }',
+    '${CONVERSATION_HEADER}',
+    '/* Must-Fix #12 */',
+    '`',
+  ].join('\n')
+  const interpNoise = scanSource('src/client/styles/home.css.ts', interpolated)
+    .filter((h) => h.rule === 'review-process-noise')
+  assert.equal(interpNoise.length, 1)
+  assert.equal(interpNoise[0].line, 4)
 })
