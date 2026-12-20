@@ -33,12 +33,12 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 
 真机事故攒出来的，改相关代码前逐条对照。
 
-> 架构与产物边界由 `test/architecture-guardrails.test.cjs` 与 `scripts/check-orphan-lib.mjs` 机器强制（挂入 `pnpm verify`/`pnpm test`）：lib 死产物、tsconfig 漏网、lan-gate-server 进程边界、宿主层数猜想选择器、via 拒止墙完整性、volatile config 快照、生产站点脱敏——报错即含修复方案，下列散文只留机器判不了的取舍与经验。
+> 架构与产物边界由 `test/architecture-guardrails.test.cjs` 与 `scripts/check-orphan-lib.mjs` 机器强制（挂入 `pnpm verify`/`pnpm test`）：lib 死产物、tsconfig 漏网、lan-gate-server 进程边界、宿主层数猜想选择器、via 拒止墙完整性、volatile config 快照、生产站点脱敏、测试健壮性、跨平台原子写盘、活跃文档断链与源码地图覆盖——报错即含修复方案，下列散文只留机器判不了的取舍与经验。
 
 ### 产物与构建
 
 - **`lib/` 是产物，不手改**：改 `src/` → `pnpm build` → 提交 `lib/`。死产物门禁由 `scripts/check-orphan-lib.mjs` 强制（报错自带 `git rm` 精确命令）。
-- **`gateway-server/` 不进发布包**：`package.json` 的 `files` 白名单刻意不含它，主仓 build/verify/test 也不碰它。严禁 `git add -f` 被 `.gitignore` 忽略的设计 / 原型 / 过程文档（`.impeccable/`、`prototype/`、`PRODUCT.md`、`DESIGN.md`、`docs/`）。
+- **`gateway-server/` 不进发布包**：`package.json` 的 `files` 白名单刻意不含它，主仓 build/verify/test 也不碰它。严禁 `git add -f` 被 `.gitignore` 忽略的设计 / 原型 / 过程文档（网关子包下的设计稿、原型目录与产品/设计文档，以及本地规划笔记）。
 
 ### 进程与安全边界
 
@@ -56,9 +56,9 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 
 ### 界面时序与缓存
 
-- **要藏宿主刚渲染出来的东西，别用 `requestAnimationFrame`**：React 在该帧 rAF 阶段之后才提交 DOM，mutation 里排的 rAF 落在下一帧，中间帧已上屏（三次事故：2026-08-18 回复晚出、08-22 工具行先显后折、08-25 流式抖动）。选择器能表达的交给样式表（`turn-fold.css.ts` 的 `BORN_FOLDED`，读宿主自己的 `data-chat-flow-kind`/`data-variant`，第一帧即隐藏）；表达不了的放进 MutationObserver 回调同步做（微任务，先于渲染）；rAF 只留给容忍晚一帧的活（全量重扫、插 chip、改文案）。
+- **要藏宿主刚渲染出来的东西，别用 `requestAnimationFrame`**：React 在该帧 rAF 阶段之后才提交 DOM，mutation 里排的 rAF 落在下一帧，中间帧已上屏（三次事故：2026-08-18 回复晚出、08-22 工具行先显后折、08-25 流式抖动）。选择器能表达的交给样式表（`src/client/styles/turn-fold.css.ts` 的 `BORN_FOLDED`，读宿主自己的 `data-chat-flow-kind`/`data-variant`，第一帧即隐藏）；表达不了的放进 MutationObserver 回调同步做（微任务，先于渲染）；rAF 只留给容忍晚一帧的活（全量重扫、插 chip、改文案）。
 - **首帧壳只能内联注入**：网关 `injectBootShell` 将 `#dsh-zen-boot` 写进首帧 HTML，保留“首次加载需耐心等待，后续加载将会更快”。手机首页在真实列表或已确认的空状态可用时同步接管，深链可以直接进入会话。不能以 `#root` 有子节点或网络已连接为准。移除无条件 30 秒 CSS 淡出（避免慢网露出白屏），正常接管与内联兜底统一在 12 秒进入慢加载态并提供可点击重试按钮。显式桌面设备不注入，≥1024px 隐藏。
-- **长缓存只给内容寻址 URL**：网关只给 `/assets/` 下**哈希形状**（8+ 位且含数字或大小写混合，排除 `vendor-bootstrap.css` 这类普通词）且非 HTML 的响应补 `immutable`（上游已有缓存头让上游说话）；service worker 只对同一判定与 `?rev=<hex>` 插件批次缓存优先；响应类型必须与 URL 声明一致，HTML/错误页不进资源缓存。给无哈希 URL 做长缓存就是重演 v2「新 DOM + 旧 CSS」事故。
+- **长缓存只给内容寻址 URL**：网关只给 `/assets/` 下**哈希形状**（8+ 位且含数字或大小写混合，排除 `vendor-bootstrap` 这类普通词）且非 HTML 的响应补 `immutable`（上游已有缓存头让上游说话）；service worker 只对同一判定与 `?rev=<hex>` 插件批次缓存优先；响应类型必须与 URL 声明一致，HTML/错误页不进资源缓存。给无哈希 URL 做长缓存就是重演 v2「新 DOM + 旧 CSS」事故。
 - **CSS 分工**：排版规则在 `src/client/styles/`；`pwa/app.css` 只留壳级（iOS 防缩放、安全区滚动补偿、代码块横滚）。两边抢同一元素是历史事故根源，加规则前先确认归属。
 
 ### 联调与验证
@@ -72,7 +72,8 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 | 规则 | 机器执行位置（触发方式） |
 | --- | --- |
 | `lib/` 与源码严格一一对应，无孤儿产物 | `scripts/check-orphan-lib.mjs`（`pnpm verify`） |
-| 禁止借口类注释与生产站点词汇 | `scripts/check-excuse-comments.mjs`（`pnpm verify`）+ `test/architecture-guardrails.test.cjs` ⑥（`pnpm test`） |
+| 禁止借口类注释、死 `eslint-disable`、`@ts-ignore`/`@ts-nocheck`/无理由 `@ts-expect-error` 与生产站点词汇（扫描覆盖 `.css`） | `scripts/check-excuse-comments.mjs`（`pnpm verify`）+ `test/architecture-guardrails.test.cjs` ⑥（`pnpm test`） |
+| 生产代码评审过程噪音零容忍，存量工单/轮次标注只降不升 | `scripts/check-excuse-comments.mjs` + `scripts/comment-noise-baseline.json`（`pnpm verify`） |
 | 非测试 `src/` 文件进入 `tsconfig` 编译闭包 | `test/architecture-guardrails.test.cjs` ①（`pnpm test`） |
 | 网关保持子进程边界，仅 `lan-gate.mjs` 引用 | `test/architecture-guardrails.test.cjs` ②（`pnpm test`） |
 | 禁止无豁免深层直系链与嵌套 `:has()` 猜层 | `test/architecture-guardrails.test.cjs` ③ + `test/css-depth-allowlist.json`（`pnpm test`） |
@@ -89,6 +90,12 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 | 启动脚本可预取会话，列表展示只归 `MobileHome`。不展示简版列表或灰色骨架，正式首页出现后继续观察 20 秒并复测滚动 | `test/architecture-guardrails.test.cjs` ⑪（`pnpm test`）检查重复订阅、读取目录和占位行，`test/helpers/pwa-startup.mjs` 在真实页面检查可操作性和稳定性（手动联调） |
 | CLI 官方 OAuth 取消隔离（不复用已中止 `abortSignal`、仅挂起握手清理）、Web/CLI `/edge/v1/ping` 探测安全齐平、`setup` 参数透传与预检前语言选择、命令层零裸 ANSI | `test/architecture-guardrails.test.cjs` ⑫ + `test/cli-peer-commands.test.cjs` + `test/cli-setup.test.cjs`（`pnpm test`） |
 | 手机 PWA 界面去术语、Peer/Host 通道 UI 隔离、内置证书泛域只读锁定、`DeviceDetail` 6 栏网格 + 独立 `PwaMobileCard` 与 `builtInPwaTunnel` 可选装配边界 | `test/architecture-guardrails.test.cjs` ⑬ + `gateway-server/test/pwa-tunnel.test.mjs`（`pnpm test`） |
+| `isPlainObject` / `isRecord` / `isLoopbackOrPrivateHostname` 共享单源（`src/plain-object.ts`、`gateway-server/src/plain-object.ts`、`gateway-server/src/http/hostname.ts`），各模块不得重复定义 | `test/architecture-guardrails.test.cjs` ⑭（`pnpm test`） |
+| VAPID 热 IPC 保留本机/via 墙、托管 ICE 配置不进 `pwaBoot` 且只经 `/pwa/direct/ice` 下发、透传线路遥测走公开 API | `test/architecture-guardrails.test.cjs` ⑮（`pnpm test`） |
+| 内置默认 VAPID 接线与 PWA 提醒/WebView/iOS 文案不变量 | `test/architecture-guardrails.test.cjs` ⑯（`pnpm test`） |
+| CI 测试健壮性：禁真实 `<100ms` 微期限、禁 `closeBudgetMs < 300`、POSIX 权限位断言须守卫 `win32`、CI 默认并发 ≤4 / 本地 ≤6 | `test/architecture-guardrails.test.cjs` ⑰ + `scripts/run-tests.mjs` + `docs/testing.md`（`pnpm test`） |
+| 跨平台原子写盘统一走 `src/fs-atomic.ts`，禁止在 `src/` 其他文件裸调 `renameSync` | `test/architecture-guardrails.test.cjs` ⑱（`pnpm test`） |
+| 活跃文档本地文件引用真实存在且未被 `.gitignore` 忽略，`docs/codebase-map.md` 覆盖全部非测试 `src/` 源码 | `test/architecture-guardrails.test.cjs` ⑲（`pnpm test`） |
 | 远程访问方法双表同步、插件适配器可插拔 | `test/intercept-core.test.cjs`、`test/adapters-pluggable.test.cjs`（`pnpm test`） |
 | 会话顶栏排版、标签和按钮查找共用 `src/client/compat/conversation-header.ts` 的 `CONVERSATION_HEADER`，提问卡片的 `header` 保留宿主样式 | `test/architecture-guardrails.test.cjs` ③、`test/native-trigger-overlay.test.cjs`（`pnpm test`） |
 | 消息顶部渐隐只由手机前台非空会话顶栏 `::after` 绘制，滚动区禁用遮罩，首页与 PWA 外壳不重复绘制 | `test/architecture-guardrails.test.cjs` ③ 扫描完整样式与 `pwa/app.css`，`test/mobile-css-contracts.test.mjs` 检查位置（`pnpm test`） |
@@ -103,4 +110,4 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 | `docs/interface.md` | 界面半边：断点策略、设置区块与远程部件、调试徽章、安全区体系、兼容插件清单（含更新日志） |
 | `docs/codebase-map.md` | 逐文件职责与非显然注记 |
 | `docs/testing.md` | 测试分层、防膨胀约定与时钟/子进程/网络测试铁律（`test/*.test.{cjs,mjs}`、`gateway-server/test/*.mjs`） |
-| `docs/release.md` | 双轨版本管理、`sync-doc-version.mjs`、`CURRENT_BASE_COMPAT_EPOCH`、发版流水线与历史踩坑 |
+| `docs/release.md` | 双轨版本管理、`scripts/sync-doc-version.mjs`、`CURRENT_BASE_COMPAT_EPOCH`、发版流水线与历史踩坑 |

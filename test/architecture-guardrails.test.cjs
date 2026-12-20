@@ -1,7 +1,7 @@
 'use strict'
 // architecture-guardrails.test.cjs — ZR-3 static & behavioral guardrails.
 const assert = require('node:assert/strict')
-const { execFileSync } = require('node:child_process')
+const { execFileSync, spawnSync } = require('node:child_process')
 const fs = require('node:fs')
 const http = require('node:http')
 const os = require('node:os')
@@ -2460,5 +2460,277 @@ test('⑱ cross-platform atomic writes go through src/fs-atomic.ts (no bare rena
     offenders,
     [],
     '发现绕过 src/fs-atomic.ts 的裸 renameSync：\n  ' + offenders.join('\n  '),
+  )
+})
+
+// ---------------------------------------------------------------------------
+// ⑲ 活跃文档断链与 docs/codebase-map.md 源码覆盖门禁。活跃文档是外部克隆的
+// 入口：引用不存在的本地文件或被 .gitignore 忽略的本地文件都会断链。扫描范围
+// 为 AGENTS.md、docs/testing.md、docs/release.md、docs/codebase-map.md；跳过
+// 围栏代码块、URL、锚点、占位符、lib/ 编译产物路径与根目录外路径。
+// ---------------------------------------------------------------------------
+const ACTIVE_DOCS = ['AGENTS.md', 'docs/testing.md', 'docs/release.md', 'docs/codebase-map.md']
+const DOC_FILE_EXTENSIONS = new Set([
+  'md', 'markdown', 'json', 'jsonc', 'yml', 'yaml',
+  'ts', 'tsx', 'mts', 'cts', 'mjs', 'cjs', 'js', 'jsx',
+  'css', 'html', 'svg', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'ico',
+  'txt', 'lock', 'toml', 'xml', 'tla', 'cfg', 'mmd', 'webmanifest',
+])
+const REQUIRED_CODEBASE_MAP_MODULES = [
+  'src/fs-atomic.ts',
+  'src/plain-object.ts',
+  'src/wizard/relay-probe.ts',
+  'src/telemetry/bridge-refusal.ts',
+  'src/client-data/desktop-onboarding.ts',
+  'src/client-data/remote-workspace-sidebar.ts',
+  'src/client/compat/conversation-header.ts',
+  'src/client/compat/host-contracts.ts',
+  'src/client/DesktopOnboardingPill.tsx',
+  'src/client/effects/remote-workspace-sidebar.ts',
+  'src/client/effects/session-panel-bridge.ts',
+  'src/client/mobile-workspace-list.ts',
+  'src/client/styles/remote-workspace-sidebar.css.ts',
+  'scripts/extract-dsh-host-surface.mjs',
+  'scripts/verify-pwa-ui.mjs',
+  'gateway-server/src/http/hostname.ts',
+  'gateway-server/src/plain-object.ts',
+]
+const FIXTURE_MISSING_DOC = ['docs', 'missing.md'].join('/')
+const FIXTURE_MISSING_FENCED_DOC = ['docs', 'missing-in-fence.md'].join('/')
+const FIXTURE_MISSING_SCRIPT = ['scripts', 'missing.mjs'].join('/')
+const FIXTURE_IGNORED_DOC = ['docs', 'SPEC.md'].join('/')
+const FIXTURE_NEW_SRC = ['src', 'example-new.ts'].join('/')
+const FIXTURE_DELETED_SRC = ['src', 'deleted.ts'].join('/')
+
+function stripFencedCodeBlocks(text) {
+  const lines = text.split('\n')
+  let inFence = false
+  let fenceMarker = ''
+  return lines.map((line) => {
+    const match = /^\s*(`{3,}|~{3,})/.exec(line)
+    if (match) {
+      const marker = match[1][0]
+      if (!inFence) {
+        inFence = true
+        fenceMarker = marker
+      } else if (marker === fenceMarker) {
+        inFence = false
+        fenceMarker = ''
+      }
+      return ''
+    }
+    return inFence ? '' : line
+  }).join('\n')
+}
+
+function isExternalDocTarget(raw) {
+  const target = raw.trim()
+  return target === ''
+    || target.startsWith('#')
+    || target.startsWith('/')
+    || target.startsWith('~')
+    || /^(?:https?:|mailto:|data:|ftp:|file:)/i.test(target)
+    || target.includes('://')
+}
+
+function extractBacktickPathCandidates(content) {
+  if (/[*<>{}]|\.\.\.|\$/.test(content)) return []
+  const out = []
+  for (let rawPiece of content.split(/\s+|→|\+|、/)) {
+    let piece = rawPiece.trim().replace(/^[("'`]+|[)"'`,.;:：]+$/g, '')
+    if (!piece) continue
+    const hashAt = piece.indexOf('#')
+    if (hashAt !== -1) piece = piece.slice(0, hashAt)
+    if (!piece || isExternalDocTarget(piece)) continue
+    if (piece.startsWith('lib/') || piece === 'lib') continue
+    if (piece.startsWith('.git/')) continue
+    if (/[()[\]"'=]/.test(piece)) continue
+    if (/^\.[A-Za-z0-9.]+$/.test(piece) && !fs.existsSync(path.join(root, piece))) continue
+    const ext = path.posix.extname(piece).slice(1).toLowerCase()
+    if (!ext || !DOC_FILE_EXTENSIONS.has(ext)) continue
+    out.push(piece)
+  }
+  return out
+}
+
+function resolveDocReference(docRel, raw) {
+  let ref = raw.trim()
+  if (ref.startsWith('<') && ref.endsWith('>')) ref = ref.slice(1, -1).trim()
+  if (isExternalDocTarget(ref)) return null
+  const hashAt = ref.indexOf('#')
+  if (hashAt !== -1) ref = ref.slice(0, hashAt)
+  if (!ref) return null
+  const docDir = path.posix.dirname(docRel.split(path.sep).join('/'))
+  const relative = ref.startsWith('./') || ref.startsWith('../')
+  const joined = relative ? path.posix.join(docDir, ref) : ref
+  const normalized = path.posix.normalize(joined).replace(/^\.\//, '')
+  if (!normalized || normalized === '.' || normalized.startsWith('..') || normalized.startsWith('/')) return null
+  return normalized
+}
+
+function parseDocLocalReferences(docRel, text) {
+  const stripped = stripFencedCodeBlocks(text)
+  const refs = []
+  stripped.split('\n').forEach((line, index) => {
+    const lineNo = index + 1
+    const linkRe = /!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g
+    let linkMatch
+    while ((linkMatch = linkRe.exec(line)) !== null) {
+      const rel = resolveDocReference(docRel, linkMatch[1])
+      if (rel) refs.push({ doc: docRel, line: lineNo, raw: linkMatch[1], rel })
+    }
+    const codeRe = /`([^`\n]+)`/g
+    let codeMatch
+    while ((codeMatch = codeRe.exec(line)) !== null) {
+      for (const raw of extractBacktickPathCandidates(codeMatch[1])) {
+        const rel = resolveDocReference(docRel, raw)
+        if (rel) refs.push({ doc: docRel, line: lineNo, raw, rel })
+      }
+    }
+  })
+  return refs
+}
+
+function gitIgnoredPaths(relPaths) {
+  const unique = [...new Set(relPaths)]
+  if (unique.length === 0) return new Set()
+  const result = spawnSync('git', ['check-ignore', '--no-index', '--stdin', '-z'], {
+    cwd: root,
+    input: `${unique.join('\0')}\0`,
+    encoding: 'utf8',
+  })
+  if (result.error) throw result.error
+  if (result.status !== 0 && result.status !== 1) {
+    throw new Error(`git check-ignore failed (${result.status}): ${result.stderr}`)
+  }
+  return new Set((result.stdout || '').split('\0').filter(Boolean))
+}
+
+function auditDocLocalReferences(docRel, text) {
+  const refs = parseDocLocalReferences(docRel, text)
+  const ignored = gitIgnoredPaths(refs.map((ref) => ref.rel))
+  const missing = []
+  const ignoredHits = []
+  for (const ref of refs) {
+    if (ignored.has(ref.rel)) ignoredHits.push(`${ref.doc}:${ref.line} -> ${ref.rel}`)
+    const full = path.join(root, ...ref.rel.split('/'))
+    let existsFile = false
+    try { existsFile = fs.statSync(full).isFile() } catch {}
+    if (!existsFile) missing.push(`${ref.doc}:${ref.line} -> ${ref.rel} (raw: ${ref.raw})`)
+  }
+  return { refs, missing, ignored: ignoredHits }
+}
+
+function codebaseMapDirPatterns(mapText) {
+  const stripped = stripFencedCodeBlocks(mapText)
+  const patterns = new Set()
+  const codeRe = /`([^`\n]+)`/g
+  let match
+  while ((match = codeRe.exec(stripped)) !== null) {
+    for (const raw of match[1].split(/\s+|→|\+|、/)) {
+      const token = raw.trim()
+      if (/^src\/[A-Za-z0-9_./-]+\/\*\*$/.test(token)) {
+        patterns.add(token.slice(0, -2))
+      } else if (/^src\/[A-Za-z0-9_./-]+\/$/.test(token)) {
+        patterns.add(token)
+      }
+    }
+  }
+  return [...patterns]
+}
+
+function findUnregisteredSrcFiles(mapText, fileList) {
+  const refs = parseDocLocalReferences('docs/codebase-map.md', mapText)
+  const registered = new Set(refs.filter((ref) => ref.rel.startsWith('src/')).map((ref) => ref.rel))
+  const dirPrefixes = codebaseMapDirPatterns(mapText)
+  return fileList
+    .filter((file) => !registered.has(file) && !dirPrefixes.some((prefix) => file.startsWith(prefix)))
+    .sort()
+}
+
+test('⑲ active docs reference existing non-ignored local files', () => {
+  const syntheticDoc = [
+    '### synthetic',
+    '不存在的文件：`' + FIXTURE_MISSING_DOC + '`、[link](../' + FIXTURE_MISSING_SCRIPT + ')、`missing-root.json`。',
+    '被忽略的文件：`' + FIXTURE_IGNORED_DOC + '`。',
+    '```sh',
+    'cat ' + FIXTURE_MISSING_FENCED_DOC,
+    '```',
+    '合法引用：`./testing.md`、`package.json`、`test/<file>`、`test/*.test.cjs`、`lib/index.js`、`src/client/**`、`https://example.com/a.md`。',
+  ].join('\n')
+  const synthetic = auditDocLocalReferences('docs/testing.md', syntheticDoc)
+  assert.ok(synthetic.missing.some((hit) => hit.includes(FIXTURE_MISSING_DOC)), 'missing-doc reference must be reported')
+  assert.ok(synthetic.missing.some((hit) => hit.includes(FIXTURE_MISSING_SCRIPT)), 'relative markdown link must be reported')
+  assert.ok(synthetic.missing.some((hit) => hit.includes('missing-root.json')), 'missing root file must be reported')
+  assert.ok(synthetic.ignored.some((hit) => hit.includes(FIXTURE_IGNORED_DOC)), 'ignored file reference must be reported')
+  assert.ok(!synthetic.missing.some((hit) => hit.includes(FIXTURE_MISSING_FENCED_DOC)), 'fenced code block references must be skipped')
+  assert.ok(!synthetic.missing.some((hit) => hit.includes('-> docs/testing.md')), 'valid ./testing.md must pass')
+  assert.ok(!synthetic.missing.some((hit) => hit.includes('-> package.json')), 'valid root package.json must pass')
+  assert.ok(!synthetic.missing.some((hit) => hit.includes('example.com')), 'URLs must be skipped')
+
+  const valid = auditDocLocalReferences('docs/testing.md', '合法引用：`./testing.md`、`package.json`、`test/<file>`。\n')
+  assert.deepEqual(valid.missing, [])
+  assert.deepEqual(valid.ignored, [])
+
+  const realMissing = []
+  const realIgnored = []
+  for (const doc of ACTIVE_DOCS) {
+    const result = auditDocLocalReferences(doc, read(doc))
+    realMissing.push(...result.missing)
+    realIgnored.push(...result.ignored)
+  }
+  assert.deepEqual(
+    realIgnored,
+    [],
+    '活跃文档引用了被 .gitignore 忽略的本地文件，外部克隆会断链：\n  ' + realIgnored.join('\n  '),
+  )
+  assert.deepEqual(
+    realMissing,
+    [],
+    '活跃文档引用了不存在的本地文件：\n  ' + realMissing.join('\n  '),
+  )
+})
+
+test('⑲ docs/codebase-map.md covers src files and has no dead paths', () => {
+  const mapText = read('docs/codebase-map.md')
+  const mapAudit = auditDocLocalReferences('docs/codebase-map.md', mapText)
+  assert.deepEqual(
+    mapAudit.ignored,
+    [],
+    'docs/codebase-map.md 引用了被 .gitignore 忽略的本地文件：\n  ' + mapAudit.ignored.join('\n  '),
+  )
+  assert.deepEqual(
+    mapAudit.missing,
+    [],
+    'docs/codebase-map.md 引用了不存在的本地路径：\n  ' + mapAudit.missing.join('\n  '),
+  )
+
+  const unregistered = findUnregisteredSrcFiles(mapText, srcFiles)
+  assert.deepEqual(
+    unregistered,
+    [],
+    'docs/codebase-map.md 漏登记以下非测试 src 源码文件：\n  ' + unregistered.join('\n  '),
+  )
+
+  const registered = new Set(mapAudit.refs.map((ref) => ref.rel))
+  const missingRequired = REQUIRED_CODEBASE_MAP_MODULES.filter((file) => !registered.has(file))
+  assert.deepEqual(
+    missingRequired,
+    [],
+    '以下新模块必须在 docs/codebase-map.md 显式登记：\n  ' + missingRequired.join('\n  '),
+  )
+
+  assert.deepEqual(
+    findUnregisteredSrcFiles('| `package.json` | x |\n', [FIXTURE_NEW_SRC]),
+    [FIXTURE_NEW_SRC],
+    '漏登记的顶层新模块必须被发现',
+  )
+  const deadMap = '| `' + FIXTURE_DELETED_SRC + '` | 已删除模块 |\n'
+  const deadAudit = auditDocLocalReferences('docs/codebase-map.md', deadMap)
+  assert.ok(deadAudit.missing.some((hit) => hit.includes(FIXTURE_DELETED_SRC)), '已删除路径必须被发现')
+  assert.deepEqual(
+    findUnregisteredSrcFiles('| `' + FIXTURE_NEW_SRC + '` | 新模块 |\n', [FIXTURE_NEW_SRC]),
+    [],
+    '已登记的模块必须放行',
   )
 })
