@@ -540,7 +540,7 @@ function findRowGlideAnimation(row: Element): RowGlideAnimation | undefined {
 }
 
 /**
- * Desktop sidebar enhancements for remote workspaces (KMN-38 option A):
+ * Desktop sidebar enhancements for remote workspaces:
  * decorates native `workspace:zr~` tree rows with a clean workspace name,
  * a host-only pill and an online/offline/revoked indicator to its right,
  * inserts a remote workspace section count header above the first visible

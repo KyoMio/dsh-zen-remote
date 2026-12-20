@@ -37,7 +37,7 @@ import z from '@deepseek-ai/schemastery'
 export type ConfigSource = 'env' | 'row' | 'file' | 'default'
 
 /** Built-in VAPID contact used when the user configures none. A routable
- * address so iOS remote push works out of the box (KMN-39). */
+ * address so iOS remote push works out of the box. */
 export const DEFAULT_VAPID_SUBJECT = 'mailto:support@zen-remote.com'
 
 /** Longest legal `serverName`, in characters. */
@@ -88,7 +88,7 @@ export interface ZenRemoteConfig {
    * waiting sessions never count. (0, 8760]. */
   idleHours: number
   /** How many relay servers one sub-client may keep paired at once
-   * (PG-2): integer [1, 64], default 8. Like idleHours this is a LIVE
+   * integer [1, 64], default 8. Like idleHours this is a LIVE
    * field — the relay pool and the client routes read it per request, so a
    * change applies without reloading the row; deliberately NOT in
    * RESTART_FIELDS. In peer mode a network-reported
@@ -364,7 +364,7 @@ function acmeEmail(value: unknown): string | undefined {
 }
 
 /**
- * `ingressDomain`: a BARE hostname and nothing else (GW-fix-1/M1) — letters,
+ * `ingressDomain`: a BARE hostname and nothing else — letters,
  * digits, dots and inner hyphens, labels of at most 63 characters, 253 in
  * total, no scheme, no path, no port, no whitespace, no braces or newlines
  * (the value flows verbatim into generated Caddyfile / DNS material, where
@@ -506,7 +506,7 @@ const FIELDS: { [K in keyof ZenRemoteConfig]: FieldResolver<ZenRemoteConfig[K]> 
   pushSessionName: { env: envBool('DSH_PUSH_SESSION_NAME', (raw) => raw === '1'), row: boolLike, file: boolLike },
   serverName: { row: serverNameOf, file: serverNameOf },
   idleHours: { row: inRange(0, 8760), file: inRange(0, 8760) },
-  // PG-2: LAN_GATE_MAX_SERVERS > row > file > default 8, integer [1, 64].
+  // LAN_GATE_MAX_SERVERS > row > file > default 8, integer [1, 64].
   // Like idleHours this is read live by the pool / client routes, so it is
   // deliberately NOT in RESTART_FIELDS.
   maxServers: { env: envNumber('LAN_GATE_MAX_SERVERS', intIn(1, 64)), row: intIn(1, 64), file: lenientFileNumber(intIn(1, 64)) },
@@ -752,7 +752,7 @@ export const Config = z.object({
   pushSessionName: z.any().volatile(),
   serverName: z.any().volatile(),
   idleHours: z.any().volatile(),
-  // The pairing cap (PG-2): live-read by the relay pool / client routes per
+  // The pairing cap: live-read by the relay pool / client routes per
   // request, so — like idleHours — deliberately NOT in RESTART_FIELDS.
   maxServers: z.any().volatile(),
   autoShareNewSessions: z.any().volatile(),

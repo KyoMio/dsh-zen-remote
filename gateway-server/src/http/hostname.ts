@@ -1,5 +1,5 @@
 /**
- * 内网/回环主机判定（GC-6a）：gateway-server 子包内唯一实现。
+ * 内网/回环主机判定：gateway-server 子包内唯一实现。
  * 原先 routes-networks.ts 与 routes-admin.ts 各有一份，注释要求「改动判定规则必须两处同步」；
  * 现在两处都从这里导入。
  *

@@ -542,7 +542,7 @@ export function PeerOAuthPairing({
       try {
         await prepare()
         if (abort.signal.aborted) return
-        // MF-13: after switching the row into Peer, probe the persisted OAuth
+        // After switching the row into Peer, probe the persisted OAuth
         // session before starting a fresh handshake. A ready session resumes
         // straight into network selection instead of being overwritten.
         try {

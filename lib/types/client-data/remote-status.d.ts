@@ -68,7 +68,7 @@ export interface RemoteStatusView {
      * one. Multi-server payloads must never fall back to the top-level mirror
      * for a serverId the dict did not answer. */
     hasServersMap: boolean;
-    /** Whether this view comes from a peer-mode node (PG-8/PG-9). */
+    /** Whether this view comes from a peer-mode node. */
     peerMode?: boolean;
     /** When this view was parsed off a GET body. */
     asOf: number;
@@ -144,7 +144,7 @@ export type RemoteBannerFormatter = (key: RemoteBannerTextKey) => string;
 /**
  * The composer banner copy for one virtual session (T34): the session's
  * closed reason — if the server closed this session — outranks the
- * link-level lines (offline, T41a-fix2's revoked / unpaired); a merely
+ * link-level lines (offline, revoked / unpaired); a merely
  * offline link reads the temporarily-readonly copy, and a revoked token or
  * an unpaired client reads the "not coming back on its own" copy — both
  * stand a banner AND disable the input (the component raises its composer

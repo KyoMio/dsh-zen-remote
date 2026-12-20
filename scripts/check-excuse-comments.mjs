@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 本文件负责：注释治理守卫——扫描仓内源码注释，禁止新增借口注释与站点词。
+// 本文件负责：注释治理守卫——扫描仓内源码注释，禁止新增借口注释、死注释与站点词。
 // 挂在 npm run verify 末尾：任何违规非零退出，报错必带精确修复指引。
 // 检查项：
 //   1. 借口注释——治理范围内（src/ gateway-server/ pwa/ test/ scripts/ bin/ 根 *.mjs 及手写 lib/lan-gate-server.cjs）
@@ -13,6 +13,11 @@
 //      不进源码注释。具体生产域名词表不进公开仓：扫描脚本自身不知道也不声明它，
 //      生产专有词表由内部发布验收在仓外以 ZR_SITE_TERMS（逗号分隔）注入校验。
 //      公开侧的通用逻辑用示例域名（example.com）测试。
+//   3. 死 ESLint 禁用注释——全扫描范围禁止 eslint-disable：本仓未安装 ESLint，任何这类注释都不生效。
+//   4. TS 抑制注释——禁止 @ts-ignore / @ts-nocheck；@ts-expect-error 必须同行写出理由。
+//   5. 评审过程噪音——仅生产代码文件（src/ pwa/ bin/ gateway-server/src/ 与手写 lib/lan-gate-server.cjs）：
+//      零容忍外部评审与内部过程自白词；工单编号前缀与评审轮次标注走只降不升的棘轮基线
+//      （scripts/comment-noise-baseline.json），新文件必须为 0，既有文件只减不增。
 // 不负责：类型检查（tsc 的事）、运行行为（test/ 的事）、注释语义是否值得保留（评审的事）。
 import { readdirSync, readFileSync, existsSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
@@ -395,16 +400,157 @@ const ACTIVE_SITE_PATTERN = compileSitePattern(
   (process.env.ZR_SITE_TERMS || '').split(',').map((t) => t.trim()).filter(Boolean),
 );
 
+// ── 死 ESLint 禁用 / TS 抑制 / 评审过程噪音 ──
+const ESLINT_DISABLE_RE = /eslint-disable/;
+const TS_IGNORE_RE = /@ts-ignore\b/;
+const TS_NOCHECK_RE = /@ts-nocheck\b/;
+const TS_EXPECT_ERROR_RE = /@ts-expect-error\b/;
+
+const PRODUCTION_NOISE_PREFIXES = ['src/', 'pwa/', 'bin/', 'gateway-server/src/'];
+function isProductionCodeFile(rel) {
+  return HAND_MAINTAINED_FILES.includes(rel) || PRODUCTION_NOISE_PREFIXES.some((prefix) => rel.startsWith(prefix));
+}
+
+// 零容忍：外部评审与内部过程自白词，生产代码中一出现即红。
+const ZERO_TOLERANCE_REVIEW_PATTERNS = [
+  /Codex\s+(?:R\d|Must-Fix|Round)/,
+  /\bCodex\b/,
+  /Astra\s+Round/,
+  /GT-PR\d+/,
+  /Must-Fix\s*#\d+/,
+  /\bMust-Fix\b/,
+  /Kyomio\s*(?:批注|裁决|定稿)/,
+  /总工/,
+  /御史/,
+  /判决稿/,
+  /任务单/,
+];
+
+// 存量工单编号前缀与评审轮次标注：新文件必须为 0，既有文件只许减少，由棘轮基线约束。
+const LEGACY_REVIEW_NOISE_PATTERNS = [
+  /\bKMN-\d+/,
+  /\bMF-\d+/,
+  /\bPC-\d+/,
+  /\bPG-\d+/,
+  /GC-fix/,
+  /\bGC-\d+[a-z]?\b/,
+  /\bZR-\d+/,
+  /\bRound\s+\d+\b/,
+  /\bR[1-9]\b/,
+  /\bM[0-3]x?\b/,
+  /\bfix\d+\b/,
+];
+
+const REVIEW_ZERO_TOLERANCE_MESSAGE =
+  '生产代码注释禁止出现外部评审或内部过程自白词。删掉过程叙述，只保留对后来读者的 Why / 契约说明。';
+const REVIEW_LEGACY_MESSAGE =
+  '生产代码注释禁止新增工单编号或评审轮次标注，请改写为直白的 Why / 契约说明。既有存量记在 scripts/comment-noise-baseline.json，只许减少不许净增。';
+
+function tsSuppressionViolations(rel, comment) {
+  const violations = [];
+  const lines = comment.text.split('\n');
+  lines.forEach((raw, idx) => {
+    const line = raw.replace(/^\s*\*+/, '').trimEnd();
+    const lineNo = comment.startLine + idx;
+    if (TS_IGNORE_RE.test(line)) {
+      violations.push({
+        file: rel, line: lineNo, rule: 'ts-suppression',
+        message: '禁止 @ts-ignore：它会掩盖真实类型错误。修复类型根因，边界输入用显式类型/校验收窄。',
+      });
+    }
+    if (TS_NOCHECK_RE.test(line)) {
+      violations.push({
+        file: rel, line: lineNo, rule: 'ts-suppression',
+        message: '禁止 @ts-nocheck：整文件关闭类型检查会让回归静默通过。修复类型根因或收窄到具体行并写明理由。',
+      });
+    }
+    const expect = TS_EXPECT_ERROR_RE.exec(line);
+    if (expect) {
+      const rest = line.slice(expect.index + expect[0].length).trim();
+      if (!rest) {
+        violations.push({
+          file: rel, line: lineNo, rule: 'ts-suppression',
+          message: '禁止无理由的裸 @ts-expect-error：必须同行写明预期错误原因，形如 `// @ts-expect-error <reason>`。',
+        });
+      }
+    }
+  });
+  return violations;
+}
+
+function commentBodyForReview(comment) {
+  return normalizeCommentBody(comment.text);
+}
+
+/**
+ * 统计一个生产代码文件里命中存量工单/轮次标注规则的注释条数。
+ * @param {string} rel
+ * @param {string} src
+ * @returns {number}
+ */
+export function countLegacyReviewNoise(rel, src) {
+  if (!isProductionCodeFile(rel)) return 0;
+  const jsx = rel.endsWith('.tsx') || rel.endsWith('.jsx');
+  const comments = rel.endsWith('.css') ? extractCssComments(src) : extractComments(src, { jsx });
+  let count = 0;
+  for (const c of comments) {
+    const body = commentBodyForReview(c);
+    if (ZERO_TOLERANCE_REVIEW_PATTERNS.some((re) => re.test(body))) continue;
+    if (LEGACY_REVIEW_NOISE_PATTERNS.some((re) => re.test(body))) count += 1;
+  }
+  return count;
+}
+
+const COMMENT_NOISE_BASELINE_FILE = 'scripts/comment-noise-baseline.json';
+
+/**
+ * 读取存量基线。返回 { [rel]: cap }；文件不存在时返回空对象。
+ * @param {string} root
+ * @returns {Record<string, number>}
+ */
+export function loadCommentNoiseBaseline(root) {
+  const full = join(root, COMMENT_NOISE_BASELINE_FILE);
+  if (!existsSync(full)) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(full, 'utf8'));
+  } catch (err) {
+    throw new Error(`无法解析 ${COMMENT_NOISE_BASELINE_FILE}：${err.message}`);
+  }
+  const files = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+    ? (parsed.files && typeof parsed.files === 'object' ? parsed.files : parsed)
+    : null;
+  if (!files) throw new Error(`${COMMENT_NOISE_BASELINE_FILE} 格式错误：需要 files 对象`);
+  const baseline = {};
+  for (const [rel, cap] of Object.entries(files)) {
+    if (!Number.isInteger(cap) || cap < 1) {
+      throw new Error(`${COMMENT_NOISE_BASELINE_FILE} 中 ${rel} 的上限必须为正整数；归 0 的文件应直接移出基线`);
+    }
+    baseline[rel] = cap;
+  }
+  return baseline;
+}
+
 /**
  * 扫描一个文件的注释违规。返回违规数组。
  * @param {string} rel 相对仓根路径（仅用于报告）
  * @param {string} src 文件内容
+ * @param {{ baseline?: Record<string, number> }} [options]
  */
-export function scanSource(rel, src) {
+export function scanSource(rel, src, options = {}) {
+  const baseline = options.baseline || {};
   const jsx = rel.endsWith('.tsx') || rel.endsWith('.jsx');
   const violations = [];
   const comments = rel.endsWith('.css') ? extractCssComments(src) : extractComments(src, { jsx });
+  const legacyNoise = [];
   for (const c of comments) {
+    if (ESLINT_DISABLE_RE.test(c.text)) {
+      violations.push({
+        file: rel, line: c.startLine, rule: 'dead-eslint-disable',
+        message: '本仓未安装 ESLint，eslint-disable 注释不起任何作用；直接删除该注释，类型问题用显式类型修复。',
+      });
+    }
+    violations.push(...tsSuppressionViolations(rel, c));
     if (isExcuse(c.text)) {
       violations.push({
         file: rel, line: c.startLine, rule: 'excuse-comment',
@@ -416,6 +562,28 @@ export function scanSource(rel, src) {
         file: rel, line: c.startLine, rule: 'production-site-term',
         message: '注释里禁止点名生产部署的具体站点域名。站点/部署事实属于运维侧文档，不进源码注释。',
       });
+    }
+    if (isProductionCodeFile(rel)) {
+      const body = commentBodyForReview(c);
+      if (ZERO_TOLERANCE_REVIEW_PATTERNS.some((re) => re.test(body))) {
+        violations.push({
+          file: rel, line: c.startLine, rule: 'review-process-noise',
+          message: REVIEW_ZERO_TOLERANCE_MESSAGE,
+        });
+      } else if (LEGACY_REVIEW_NOISE_PATTERNS.some((re) => re.test(body))) {
+        legacyNoise.push({ line: c.startLine, text: body });
+      }
+    }
+  }
+  if (legacyNoise.length) {
+    const cap = typeof baseline[rel] === 'number' ? baseline[rel] : 0;
+    if (legacyNoise.length > cap) {
+      for (const hit of legacyNoise.slice(cap)) {
+        violations.push({
+          file: rel, line: hit.line, rule: 'review-process-noise',
+          message: REVIEW_LEGACY_MESSAGE,
+        });
+      }
     }
   }
   return violations;
@@ -429,6 +597,13 @@ function parseRootArg(argv) {
 
 function main() {
   const root = parseRootArg(process.argv);
+  let baseline;
+  try {
+    baseline = loadCommentNoiseBaseline(root);
+  } catch (err) {
+    console.error(`✗ check-excuse-comments: ${err.message}`);
+    process.exit(1);
+  }
   const files = [];
   const seen = new Set();
   for (const full of walk(root)) {
@@ -447,10 +622,30 @@ function main() {
   files.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 
   const violations = [];
+  const scannedRels = new Set();
   for (const [rel, full] of files) {
     let src;
     try { src = readFileSync(full, 'utf8'); } catch { continue; }
-    violations.push(...scanSource(rel, src));
+    scannedRels.add(rel);
+    violations.push(...scanSource(rel, src, { baseline }));
+    if (isProductionCodeFile(rel) && Object.prototype.hasOwnProperty.call(baseline, rel)) {
+      const actual = countLegacyReviewNoise(rel, src);
+      const cap = baseline[rel];
+      if (actual < cap) {
+        violations.push({
+          file: rel, line: 1, rule: 'review-process-noise',
+          message: `存量基线高于当前实际（${actual} < ${cap}）：棘轮只降不升，请下调 scripts/comment-noise-baseline.json 中该文件的上限${actual === 0 ? '；已清理归 0 的文件直接移出基线' : ''}。`,
+        });
+      }
+    }
+  }
+  for (const rel of Object.keys(baseline)) {
+    if (!scannedRels.has(rel)) {
+      violations.push({
+        file: rel, line: 1, rule: 'review-process-noise',
+        message: '基线登记的路径不在扫描范围或文件不存在，请移出 scripts/comment-noise-baseline.json。',
+      });
+    }
   }
 
   if (violations.length) {

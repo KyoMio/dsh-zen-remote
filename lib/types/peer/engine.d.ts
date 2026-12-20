@@ -1,6 +1,6 @@
 /**
- * PeerEngine — 本机作为 peer 节点加入虚拟网络的完整生命周期（PG-8，
- * tasks/peer-gateway/PG-8.md）。四件东西在这里接线：
+ * PeerEngine — 本机作为 peer 节点加入虚拟网络的完整生命周期。
+ * 四件东西在这里接线：
  *
  * 1. **网关 WS 控制连接**：`src/peer/ws-client.ts` 的零依赖 RFC6455 客户端
  *    连 `/peer/v1/ws`，走 challenge → auth 挑战应答握手（口令邀请带
@@ -22,7 +22,7 @@
  *    打通/丢失各自热切换路径，ARQ 在途分片随新路径重传不断流。每 15s 和
  *    任意路径变化向网关发 `path-report` 控制帧（`/topology` 的数据源）：
  *    本机 TOFU 阻断的对端如实报 `blocked`，RTT 未知为 null、实测 0 原样
- *    保留，中继路径绝不沿用过期 UDP 延迟（PC-16a）。
+ *    保留，中继路径绝不沿用过期 UDP 延迟。
  */
 import type { Socket as DgramSocket } from 'node:dgram';
 import type { PeerIdentityKeyPair } from './crypto.js';

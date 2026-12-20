@@ -1,4 +1,4 @@
-// 控制台纯格式化函数（PG-6b）：速率、字节、延迟区间、相对时间、连接路径
+// 控制台纯格式化函数：速率、字节、延迟区间、相对时间、连接路径
 // 分类与成员状态展示。零 DOM 依赖：后端 tsc 编译进 dist/web/（测试可 import），
 // 浏览器半边经 tsconfig.web.json 类型检查——两边共享同一份实现。
 
@@ -43,8 +43,8 @@ export function validNetworkSettingsDraft(name: string, peers: string, rtt: stri
 }
 
 /**
- * 实时中转速率：'0 KB/s'、'12 KB/s'、'1.5 MB/s'（任务单要求等宽大字展示）。
- * 入参单位契约（PC-17）：KB/s = 1024 字节/秒——即拓扑 API 里 liveRelayKbps /
+ * 实时中转速率：'0 KB/s'、'12 KB/s'、'1.5 MB/s'（等宽大字展示）。
+ * 入参单位契约：KB/s = 1024 字节/秒——即拓扑 API 里 liveRelayKbps /
  * totalLiveRelayKbps / relayKbps 字段的数值（kilobytes，不是 kilobits），
  * 与 relayRateKbps 配置同单位；字段名的 kbps 后缀只是历史拼写，不乘 8。
  */
@@ -71,7 +71,7 @@ export function formatBytes(bytes: number): string {
  * 配额字节的展示串：null（不限）给固定双语「不限 / Unlimited」；整数字节按
  * KB / MB / GB / TB 升单位，与 formatBytes 的区别是小于 1 KB 也按 KB 口径
  * （配额语义下不出现 B 档，最小显示 '<1 KB'）。locale 形参是调用面契约
- * （GC-7c 组件按当前语言传入），但返回值刻意语言无关——单位与数字格式两种
+ * （组件按当前语言传入），但返回值刻意语言无关——单位与数字格式两种
  * 语言通用，不限额的双语文案也是同一串。
  */
 export function formatBytesQuota(bytes: number | null, locale: Locale): string {
@@ -292,7 +292,7 @@ export function filterJoinedMembers(members: readonly TopologyMemberRow[]): Topo
 }
 
 /**
- * 生效的单网设备上限（网络与用户组联动，GC-9/GC-10 核验）：
+ * 生效的单网设备上限（网络与用户组联动）：
  * 普通用户所属用户组的 maxPeersPerNetwork 下调时，后端立即按
  * Math.min(network.maxPeers, group.maxPeersPerNetwork) 准入；前端概览与
  * 切换器统一走同一公式，避免仍展示过期的 network.maxPeers（8）而误以为组上限未生效。

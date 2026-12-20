@@ -1,4 +1,4 @@
-// Desktop sidebar enhancements for remote workspaces (KMN-38 option A).
+// Desktop sidebar enhancements for remote workspaces.
 // Injected by `effects/remote-workspace-sidebar.ts` only while at least one
 // remote `workspace:zr~` row exists, so a host page (local sessions only)
 // carries no stylesheet and stays pixel-identical. Every selector anchors on

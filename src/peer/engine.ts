@@ -1,6 +1,6 @@
 /**
- * PeerEngine — 本机作为 peer 节点加入虚拟网络的完整生命周期（PG-8，
- * tasks/peer-gateway/PG-8.md）。四件东西在这里接线：
+ * PeerEngine — 本机作为 peer 节点加入虚拟网络的完整生命周期。
+ * 四件东西在这里接线：
  *
  * 1. **网关 WS 控制连接**：`src/peer/ws-client.ts` 的零依赖 RFC6455 客户端
  *    连 `/peer/v1/ws`，走 challenge → auth 挑战应答握手（口令邀请带
@@ -22,7 +22,7 @@
  *    打通/丢失各自热切换路径，ARQ 在途分片随新路径重传不断流。每 15s 和
  *    任意路径变化向网关发 `path-report` 控制帧（`/topology` 的数据源）：
  *    本机 TOFU 阻断的对端如实报 `blocked`，RTT 未知为 null、实测 0 原样
- *    保留，中继路径绝不沿用过期 UDP 延迟（PC-16a）。
+ *    保留，中继路径绝不沿用过期 UDP 延迟。
  */
 
 import { randomBytes } from 'node:crypto'
@@ -978,7 +978,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       if (wsHadOpen) wsClosedAfterOpen = true
       connEpoch += 1
       if (stopped) return
-      // PC-03：paused 不再豁免重连——暂停期间保持的是受限控制连接，断线后
+      // paused 不再豁免重连——暂停期间保持的是受限控制连接，断线后
       // 沿既有有界退避恢复控制通道（auth 时按网关最新授权决定挂起或放行）。
       // 旧网关 deny 出的 paused 由 wsReconnectable=false 兜底，不在此重连。
       if (wsReconnectable && gatewayState !== 'revoked' && gatewayState !== 'unconfigured') {
@@ -1484,7 +1484,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       networkId: networkId ?? net.networkId,
       identity,
       ...(generation === undefined ? {} : { generation }),
-      // 承重墙（PG-8）：从打洞层自己的 socket 发探测——网关记录并广播的
+      // 承重墙：从打洞层自己的 socket 发探测——网关记录并广播的
       // reflexiveEndpoint 必须是 peers 真能打到的那个端口。临时探测 socket
       // 一关，反射端口就成了黑洞，同机回环与真实 cone NAT 都打不通。
       ...(punchSocket !== undefined ? { socket: punchSocket } : {}),
@@ -1503,7 +1503,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   }
 
   /**
-   * 当前路径 RTT 的唯一选择口径（PC-16a fix1）：`status()` 与 path-report
+   * 当前路径 RTT 的唯一选择口径：`status()` 与 path-report
    * 共用同一份 RTT 事实——只在 UDP 直连（lan/p2p）路径读 punch 会话测量
    * （HELLO-ACK / PING→PONG，实测 0 合法保留，未测得 null）；中继/未定
    * （relay/none）、本机阻断（blocked）与非成员态（disabled）没有当前路径
@@ -1517,7 +1517,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   }
 
   /**
-   * path-report 行的生产口径（PC-16a）。每行是 `{ peerNodeId, path, rttMs }`：
+   * path-report 行的生产口径。每行是 `{ peerNodeId, path, rttMs }`：
    * - eligible 成员：路径 lan/p2p（UDP 直连）或 relay（'none' 归一为中转面可用）；
    *   RTT 按 currentPathRttMs 的口径取值。
    * - identity-mismatch 成员：path 'blocked'、RTT null——本机 TOFU 阻断是
@@ -1830,7 +1830,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     if (punch !== null) return punch
     const net = readPeerNetwork(stateFile)
     if (net === undefined) return null
-    // Socket 归一（PG-8）：打洞与 STUN 探测必须共用同一个已绑定的 UDP
+    // Socket 归一：打洞与 STUN 探测必须共用同一个已绑定的 UDP
     // socket——网关记录并广播的 reflexiveEndpoint 只有在探测帧真的出自
     // 打洞 socket 时才指向 peers 可达的端口。注入 socket（测试/防火墙包装）
     // 未绑定时这里代绑；没有注入时引擎自建一个并持有（stop 时关闭），

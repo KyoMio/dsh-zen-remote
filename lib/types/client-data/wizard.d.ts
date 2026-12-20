@@ -99,7 +99,7 @@ export type WizardVerifyStart = {
 };
 export type WizardRole = 'host' | 'client' | 'peer';
 /**
- * The row role a channel-config save writes (PG-9-fix): the phone-PWA
+ * The row role a channel-config save writes: the phone-PWA
  * flows (Caddy / Cloudflare Tunnel / reverse proxy / LAN) run under
  * `wizardRole: 'host'`, and a peer that opened them from its lower PWA
  * section must keep its row role — writing `'host'` there would kick the
@@ -138,7 +138,7 @@ export interface WizardFormSeed {
     path: WizardPath | undefined;
 }
 /**
- * The configure-form seed from one wizard status projection (GW-fix-3/M1):
+ * The configure-form seed from one wizard status projection:
  * the projection (wizard/status) is the ONLY surface that carries the
  * ingress fields — admin/status strips them by design, so the form must
  * seed from here. Empty values leave the form untouched.
@@ -147,7 +147,7 @@ export declare function formSeedOf(status: WizardStatusBody | undefined): Wizard
 /**
  * The reverse-proxy snippet's upstream port: the gateway's ACTUAL port as
  * the wizard runtime reports it, falling back to the configured default
- * 3088 when no status has landed yet (GW-fix-3/M2).
+ * 3088 when no status has landed yet.
  */
 export declare function upstreamPortOf(status: WizardStatusBody | undefined): number;
 export declare function stepAfterPick(): WizardStep;
@@ -229,13 +229,13 @@ export interface PeerOverviewSummary {
     relayCount: number;
     mismatchCount: number;
     offlineCount: number;
-    /** PC-11a: this machine's mounted remotes, verbatim from the body — NOT
+    /** This machine's mounted remotes, verbatim from the body — NOT
      * the discovered count and never derived from the rows here (unknown
      * stays unknown). */
     mountedCount: number | undefined;
     maxServers: number | undefined;
     maxPeers: number | undefined;
-    /** PC-11a tri-state: `true` at (or over) the local mount cap — an
+    /** Tri-state: `true` at (or over) the local mount cap — an
      * over-cap stock after a downscale stays `true` with the count shown
      * unclamped — and `undefined` while the cap or the count is unknown
      * (`false` would claim room that may not exist). */
@@ -246,7 +246,7 @@ export interface PeerOverviewSummary {
 export declare function derivePeerOverviewSummary(peers: readonly PeerDeviceView[], capacity?: PeerCapacityFacts, options?: {
     includeSelf?: boolean;
 }): PeerOverviewSummary;
-/** The third light's copy vocabulary (PC-14a) — exactly the locale keys the
+/** The third light's copy vocabulary — exactly the locale keys the
  * derived verdicts may render, kept as a literal union so the component's
  * typed `t` accepts it and a typo fails the build instead of rendering
  * #MISSING. Every key here exists in BOTH dictionaries. */

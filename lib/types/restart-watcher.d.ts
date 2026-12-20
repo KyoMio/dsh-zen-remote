@@ -29,7 +29,7 @@ export type { RestartField } from './restart-fields.js';
  * missing field and an undefined one are the same "not set".
  *
  * `extra` carries facts outside that value table which still require a
- * reload — KMN-39: the same subject string sourced from the row versus the
+ * reload — the same subject string sourced from the row versus the
  * built-in default flips the gateway child's explicit flag, so the boolean
  * must move the fingerprint even though `vapidSubject` does not. Extra keys
  * join the same sorted key order; a name collision replaces the field.
@@ -49,7 +49,7 @@ export interface RestartWatcherOptions {
     getValues: () => ZenRemoteConfig;
     /** Extra fingerprint facts read alongside `getValues` on every trigger.
      * Use this for a derived/source flag whose behavior change leaves every
-     * watched value identical (KMN-39: `vapidSubjectExplicit`). A throw is
+     * watched value identical (`vapidSubjectExplicit`). A throw is
      * swallowed with a throwing `getValues` and retried on the next trigger. */
     getExtra?: () => Record<string, unknown>;
     /** Called at most once, when the fingerprint diverges from the baseline.

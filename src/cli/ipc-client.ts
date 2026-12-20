@@ -87,7 +87,7 @@ interface IpcAnswer {
 }
 
 /** One http round trip over the socket. Rejects on transport errors; HTTP
- * error statuses are answers, not failures. `signal` (PC-14b-fix1) aborts
+ * error statuses are answers, not failures. `signal` aborts
  * the IN-FLIGHT request — the socket idle `timeout` alone is not a wall
  * clock: a slow drip of legal bytes keeps resetting it, and a hung request
  * must still be cut by the caller's Ctrl-C / deadline. Existing callers

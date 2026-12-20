@@ -19,7 +19,7 @@ export const MAX_PAIRED_SERVERS = 8
 const SERVER_ID_PATTERN = /^[0-9a-f]{8}$/
 
 /** A 32-byte key in 64 lowercase hex chars — the Ed25519 identity keys'
- * persisted shape (PG-2). */
+ * persisted shape. */
 const KEY_HEX_PATTERN = /^[0-9a-f]{64}$/
 const RELAY_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/
 const TELEMETRY_SALT_PATTERN = /^[0-9a-f]{16,128}$/
@@ -47,7 +47,7 @@ export interface PairedServerRecord {
   createdAt: number
 }
 
-/** This node's long-term peer-network identity (PG-2): a self-certifying
+/** This node's long-term peer-network identity: a self-certifying
  * Ed25519 key pair whose 8-hex `nodeId` is `sha256(publicKey)` truncated —
  * anyone who sees the pair can verify the binding with one hash. The
  * `privateKeyHex` seed is the most sensitive material in the whole state
@@ -59,7 +59,7 @@ export interface PeerIdentityRecord {
   createdAt: number
 }
 
-/** This node's peer-network membership (PG-2): where the gateway lives,
+/** This node's peer-network membership: where the gateway lives,
  * how to re-join, which nodes this machine disabled, and the peer cap the
  * gateway announced. Written by the join flow; absent until joined. */
 export interface PeerNetworkRecord {
@@ -100,7 +100,7 @@ export interface PeerRevokedNotice {
   revokedAt: number
 }
 
-/** One TOFU-anchored peer public key (PG-2): the first public key this
+/** One TOFU-anchored peer public key: the first public key this
  * machine ever saw for `nodeId`, pinned on first sight. A later key for the
  * same id is a `key-mismatch` — only an explicit user re-pin moves it. */
 export interface PinnedPeerKey {
@@ -131,7 +131,7 @@ export interface ZenRemoteStateFile {
   serverId?: string
   sessions?: Record<string, PersistedShareRow>
   servers?: PairedServerRecord[]
-  /** PG-2: the peer halves' three blocks — identity, network membership,
+  /** The peer halves' three blocks — identity, network membership,
    * TOFU anchors. `version` stays 1: readers of the older layout see a file
    * whose fields they ignore, and the write belt below preserves fields it
    * does not understand. */
@@ -299,7 +299,7 @@ function normalizeTelemetryDailyCounters(value: unknown): TelemetryDailyCounters
  * Read and parse the state file, propagating storage failures. A missing
  * file (ENOENT) is the normal first run and reads as empty; a DAMAGED file
  * quarantines exactly like {@link readStateFile}; but a file that EXISTS and
- * cannot be READ (stripped mode, foreign owner, ...) THROWS — PC-13: a read
+ * cannot be READ (stripped mode, foreign owner, ...) THROWS: a read
  * error read as "no state" makes writers mint identities and rename them
  * over data they never saw.
  */
@@ -322,7 +322,7 @@ function readStateFileStrict(filePath: string): ZenRemoteStateFile {
     if (isLegalServerId(parsed.serverId)) state.serverId = parsed.serverId
     // Row-level validity is each consumer's business (share-store validates
     // rows, listPairedServers validates records) — a legal container with a
-    // bad field just drops the field here. The PG-2 peer blocks are the
+    // bad field just drops the field here. The peer blocks are the
     // exception: they carry key material, so a bad one drops at read time.
     if (isPlainObject(parsed.sessions)) state.sessions = parsed.sessions as Record<string, PersistedShareRow>
     if (Array.isArray(parsed.servers)) state.servers = parsed.servers as PairedServerRecord[]
@@ -380,7 +380,7 @@ function readStateFileStrict(filePath: string): ZenRemoteStateFile {
  * except that storage failures degrade to an empty state too. Never throws —
  * a damaged or unreadable file degrades, never a dead plugin. Writers use the
  * strict variant instead: overwriting a file they could not read is how
- * state silently disappears (PC-13).
+ * state silently disappears.
  */
 export function readStateFile(filePath: string): ZenRemoteStateFile {
   try {
@@ -391,7 +391,7 @@ export function readStateFile(filePath: string): ZenRemoteStateFile {
 }
 
 /**
- * Repair an EXISTING state file's mode to 0600 in place (PC-13). The 0600 is
+ * Repair an EXISTING state file's mode to 0600 in place. The 0600 is
  * not optional — pairing tokens and the peer private seed live in this file —
  * but a file restored from a backup or copied by a sync tool can arrive
  * group/world-readable, and the identity-reuse path performs no write that
@@ -425,8 +425,8 @@ function repairStateFilePermissions(filePath: string): void {
  * did not name (the partial-updater shape caught in the MS-phase1 review). A
  * field the updater explicitly sets to `undefined` still goes away, so
  * removal stays expressible. The result is normalized to the known
- * top-level fields (identity, table, list, and PG-2's peer blocks) before it
- * reaches disk. The read is the STRICT one (PC-13): an existing file that
+ * top-level fields (identity, table, list, and the peer blocks) before it
+ * reaches disk. The read is the STRICT one: an existing file that
  * cannot be read makes the write throw, never rename a fresh state over
  * data the writer never saw. Throws on I/O failure; callers
  * decide what that means (share-store records it, loadServerId degrades, the
@@ -441,7 +441,7 @@ export function writeStateFile(filePath: string, updater: (current: ZenRemoteSta
   if (isLegalServerId(merged.serverId)) out.serverId = merged.serverId
   if (isPlainObject(merged.sessions)) out.sessions = merged.sessions
   if (Array.isArray(merged.servers)) out.servers = merged.servers
-  // The PG-2 peer blocks: write-time passthrough (the read path is the
+  // The peer blocks: write-time passthrough (the read path is the
   // validator), so the three-in-one belt covers them exactly like the rest.
   if (merged.peerIdentity !== undefined) out.peerIdentity = merged.peerIdentity
   if (merged.peerNetwork !== undefined) out.peerNetwork = merged.peerNetwork
@@ -597,7 +597,7 @@ export type UpsertPairingResult =
 /**
  * Add or re-pair one server. A NEW address appends (refused past the
  * effective cap — `input.maxServers` when it is a legal positive integer,
- * {@link MAX_PAIRED_SERVERS} otherwise; PG-2 lets the pool pass its live
+ * {@link MAX_PAIRED_SERVERS} otherwise; the pool passes its live
  * configured cap here); an EXISTING address updates in place — same
  * entry id, same position, same `createdAt`, fresh token and device fields —
  * which is why the cap never blocks a re-pair.
@@ -733,7 +733,7 @@ export interface PeerIdentityWithServerId {
 
 /**
  * This node's long-term peer identity, created on first use and reused
- * forever after (PG-2). A stored identity is reused only when it is still
+ * forever after. A stored identity is reused only when it is still
  * LEGAL — the self-certifying binding (`nodeId === sha256(publicKey)` head)
  * must verify, so a corrupted or hostile file regenerates instead of loading.
  *
@@ -746,7 +746,7 @@ export interface PeerIdentityWithServerId {
  * Writes are atomic and 0600 through {@link writeStateFile}; the belt keeps
  * the share table and the paired list intact.
  *
- * PC-13: the pure-reuse path below performs NO write, so a wide mode on an
+ * The pure-reuse path below performs NO write, so a wide mode on an
  * already-valid identity file would never be touched again — the mode is
  * checked and repaired to 0600 BEFORE reading, and a failed repair (or an
  * unreadable file, via the strict read) throws here. It must never be read
@@ -963,7 +963,7 @@ export function writeTelemetryProgress(
 }
 
 /**
- * The local TOFU anchor for one peer's public key (PG-2), the defense
+ * The local TOFU anchor for one peer's public key, the defense
  * against a COMPROMISED GATEWAY feeding this machine a substituted
  * identity: the peer network's self-certifying ids are only as good as the
  * first (nodeId, publicKey) pair this machine chose to believe.

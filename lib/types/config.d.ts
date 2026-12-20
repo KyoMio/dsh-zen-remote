@@ -31,7 +31,7 @@ import z from '@deepseek-ai/schemastery';
 /** Where a resolved field value came from, in resolution order. */
 export type ConfigSource = 'env' | 'row' | 'file' | 'default';
 /** Built-in VAPID contact used when the user configures none. A routable
- * address so iOS remote push works out of the box (KMN-39). */
+ * address so iOS remote push works out of the box. */
 export declare const DEFAULT_VAPID_SUBJECT = "mailto:support@zen-remote.com";
 /** The effective configuration one resolved value set, defaults included. */
 export interface ZenRemoteConfig {
@@ -78,7 +78,7 @@ export interface ZenRemoteConfig {
      * waiting sessions never count. (0, 8760]. */
     idleHours: number;
     /** How many relay servers one sub-client may keep paired at once
-     * (PG-2): integer [1, 64], default 8. Like idleHours this is a LIVE
+     * integer [1, 64], default 8. Like idleHours this is a LIVE
      * field — the relay pool and the client routes read it per request, so a
      * change applies without reloading the row; deliberately NOT in
      * RESTART_FIELDS. In peer mode a network-reported

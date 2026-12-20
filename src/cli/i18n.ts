@@ -329,7 +329,7 @@ const ZH: Readonly<Record<string, string>> = {
   'peer.oauth.relayInvalid': '无效的 --relay 参数：{value}',
   'peer.oauth.officialHostWarning': '检测到官方网关（{host}）：不支持通过邀请链接或账号密码直接加入，请改用官方账号授权（--oauth）。',
   'peer.oauth.officialHostSwitchConfirm': '是否立即切换到官方账号登录（OAuth）？',
-  // PC-14b：三盏灯只按真实观察到的事实点亮 —— 身份行只在 nodeId 在场时打 ✓，
+  // 三盏灯只按真实观察到的事实点亮 —— 身份行只在 nodeId 在场时打 ✓，
   // 网关行的 ✓ 只代表准入本身，成员行的 ✓ 只代表 authorized + sync ready。
   'peer.join.lightIdentity': '本机身份已生成 ✓',
   'peer.join.lightIdentityPending': '本机身份未就绪',
@@ -362,7 +362,7 @@ const ZH: Readonly<Record<string, string>> = {
   'peer.status.deviceLine': '  · {name} [{nodeId}]  {path}  {rtt}  {mounted}',
   'peer.status.rtt': '{rttMs}ms',
   'peer.status.fetchFailed': '读取节点端状态失败：{error}',
-  // PC-11c：容量口径与设置页统一（PC-11b）——主行是本机挂载 N/M（M 为本机
+  // 容量口径与设置页统一——主行是本机挂载 N/M（M 为本机
   // 有效上限），满额提示说明已有挂载保留，网络总上限（含本机）独立成行。
   'peer.status.mountCount': '本机已挂载 {count} / {max} 台远端设备',
   'peer.status.mountUnknown': '本机挂载容量未知',
@@ -802,7 +802,7 @@ const EN: Readonly<Record<string, string>> = {
   'peer.oauth.relayInvalid': 'Invalid --relay option: {value}',
   'peer.oauth.officialHostWarning': 'Official gateway ({host}) detected: invite links and password joins are blocked — sign in with official OAuth (--oauth) instead.',
   'peer.oauth.officialHostSwitchConfirm': 'Switch to official OAuth login now?',
-  // PC-14b: the three lights light up on observed facts only — the identity
+  // The three lights light up on observed facts only — the identity
   // line's ✓ needs a node id, the gateway ✓ speaks for the admission alone,
   // the member ✓ only for authorized + sync ready.
   'peer.join.lightIdentity': 'Local identity created ✓',
@@ -819,7 +819,7 @@ const EN: Readonly<Record<string, string>> = {
   'peer.join.aborted': 'The wait was interrupted: the join request stays submitted and this machine did not leave the network — check dsh-zen-remote peer status later.',
   'peer.join.submitted': 'The join request was submitted (--no-wait, readiness not awaited): check dsh-zen-remote peer status later.',
   'peer.join.failed': 'Joining failed: {reason}',
-  // PC-14b: the member-sync line's wording (it speaks the PC-14a sync facts;
+  // The member-sync line's wording (it speaks the body's own sync facts;
   // ready is the handshake license only — never a claim that any concrete
   // session data finished synchronizing).
   'peer.sync.ready': 'devices ready — syncing may start',
@@ -839,7 +839,7 @@ const EN: Readonly<Record<string, string>> = {
   'peer.status.deviceLine': '  · {name} [{nodeId}]  {path}  {rtt}  {mounted}',
   'peer.status.rtt': '{rttMs}ms',
   'peer.status.fetchFailed': 'Reading the peer status failed: {error}',
-  // PC-11c: the same capacity wording the settings page uses (PC-11b) — the
+  // The same capacity wording the settings page uses — the
   // main line counts THIS machine's mounts against the LOCAL effective cap,
   // the full note keeps the existing mounts, and the network-total cap
   // (self included) rides as its own line.

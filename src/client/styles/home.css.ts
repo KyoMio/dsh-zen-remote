@@ -280,7 +280,7 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   [data-mobile-nav="ws-switch"]:active {
     opacity: .6;
   }
-  /* Remote workspace switcher (KMN-38 option A, phone parity with the
+  /* Remote workspace switcher (phone parity with the
      desktop sidebar): clean workspace name, host pill and pulsing status dot
      only for zr~ virtual workspaces; all/local titles keep the plain span. */
   [data-mobile-nav="ws-switch"] > [data-mobile-nav="ws-switch-name"] {
