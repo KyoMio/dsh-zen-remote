@@ -148,13 +148,22 @@ function extractTemplateCssComments(sf, src) {
       const chunks = ts.isNoSubstitutionTemplateLiteral(node)
         ? [node]
         : [node.head, ...node.templateSpans.map((span) => span.literal)];
-      for (const chunk of chunks) {
-        const bounds = templateChunkBounds(chunk, sf, src);
-        if (!bounds) continue;
-        const raw = src.slice(bounds[0], bounds[1]);
-        if (!raw) continue;
-        const baseLine = sf.getLineAndCharacterOfPosition(bounds[0]).line + 1;
-        for (const c of extractCssComments(raw)) {
+      const boundsList = chunks
+        .map((chunk) => templateChunkBounds(chunk, sf, src))
+        .filter((bounds) => bounds !== null);
+      if (boundsList.length > 0) {
+        // 整段模板一次扫描：跨 ${...} 的 CSS 引号状态必须连续，不能让插值两侧各自从零开始。
+        // 插值区间替换成等长、保留换行符的 x 占位，既隔离 JS 代码又保持精确行号。
+        const baseOffset = boundsList[0][0];
+        let combined = '';
+        let cursor = baseOffset;
+        for (const [start, end] of boundsList) {
+          if (start > cursor) combined += src.slice(cursor, start).replace(/[^\n]/g, 'x');
+          combined += src.slice(start, Math.max(start, end));
+          cursor = Math.max(cursor, end);
+        }
+        const baseLine = sf.getLineAndCharacterOfPosition(baseOffset).line + 1;
+        for (const c of extractCssComments(combined)) {
           out.push({
             kind: c.kind,
             startLine: baseLine + c.startLine - 1,

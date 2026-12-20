@@ -7,7 +7,7 @@
 const { test } = require('node:test')
 const assert = require('node:assert')
 const { spawnSync } = require('node:child_process')
-const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = require('node:fs')
+const { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { pathToFileURL } = require('node:url')
@@ -516,4 +516,59 @@ test('.css.ts / *-css.ts 模板字面量内 CSS 注释纳入全部规则且行�
     .filter((h) => h.rule === 'review-process-noise')
   assert.equal(interpNoise.length, 1)
   assert.equal(interpNoise[0].line, 4)
+})
+
+test('MF-06：跨 ${...} 插值保持 CSS 引号状态，真实 compat.css.ts 第 1024 行注入必命中', async () => {
+  const { scanSource } = await loadScanner()
+  const quotedInterp = [
+    'export const CSS = `',
+    '[title^="${UPLOAD_DIR}/"] {}',
+    '/* Must-Fix #12 */',
+    '`',
+  ].join('\n')
+  for (const rel of ['src/client/styles/home.css.ts', 'src/client/wizard/wizard-css.ts']) {
+    const hits = scanSource(rel, quotedInterp)
+    assert.ok(
+      hits.some((h) => h.rule === 'review-process-noise' && h.line === 3),
+      `${rel} 应在跨引号插值后精确命中第 3 行`,
+    )
+  }
+
+  const multiLineInterp = [
+    'export const CSS = `',
+    '.x { content: "${UPLOAD_DIR +',
+    '  "/tail"}"; }',
+    '/* Must-Fix #12 */',
+    '`',
+  ].join('\n')
+  const multiHits = scanSource('src/client/styles/home.css.ts', multiLineInterp)
+    .filter((h) => h.rule === 'review-process-noise')
+  assert.equal(multiHits.length, 1)
+  assert.equal(multiHits[0].line, 4)
+
+  const compatPath = join(__dirname, '..', 'src', 'client', 'styles', 'compat.css.ts')
+  const compatLines = readFileSync(compatPath, 'utf8').split('\n')
+  assert.ok(compatLines[1023].includes('/*'), 'compat.css.ts 第 1024 行应是可注入的 CSS 注释')
+  const injected = [...compatLines]
+  injected[1023] = injected[1023].replace('/*', '/* Must-Fix #12 ')
+  const compatHits = scanSource(
+    'src/client/styles/compat.css.ts',
+    injected.join('\n'),
+    { baseline: { 'src/client/styles/compat.css.ts': 1 } },
+  )
+  assert.equal(compatHits.length, 1)
+  assert.equal(compatHits[0].rule, 'review-process-noise')
+  assert.equal(compatHits[0].line, 1024)
+
+  const urlInterp = [
+    'export const CSS = `',
+    '.a { background: url("https://example.com/${path}"); }',
+    '/* plain explanation: keeps the host readable */',
+    '`',
+  ].join('\n')
+  assert.equal(
+    scanSource('src/client/styles/home.css.ts', urlInterp).length,
+    0,
+    'url() 跨插值后的正常 CSS 注释不应误报',
+  )
 })
