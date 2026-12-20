@@ -14,11 +14,11 @@
    ```sh
    git tag gateway-v0.2.0 && git push origin gateway-v0.2.0
    ```
-   `.github/workflows/gateway-docker.yml` 会校验 tag 与 `gateway-server/package.json#version` 一致，构建多架构镜像（`:<ver>`、`:<major.minor>`、`:latest`）推 Docker Hub（配 `DOCKERHUB_USERNAME`/`TOKEN` secrets），随后调 `gateway-server/scripts/pack-release.mjs` 打包热更压缩包上传至同名 GitHub Release（由 GitHub 自动生成官方 `sha256` 摘要供容器热更新核验）。日常改动由 `.github/workflows/gateway-ci.yml` 独立守护，与主包流水线零跨包依赖。
+   `.github/workflows/gateway-docker.yml` 会校验 tag 与 `gateway-server/package.json#version` 一致，构建多架构镜像（`:<ver>`、`:<major.minor>`、`:latest`）推 Docker Hub（配 `DOCKERHUB_USERNAME`/`DOCKERHUB_TOKEN` secrets），随后调 `gateway-server/scripts/pack-release.mjs` 打包热更压缩包上传至同名 GitHub Release（由 GitHub 自动生成官方 `sha256` 摘要供容器热更新核验）。日常改动由 `.github/workflows/gateway-ci.yml` 独立守护；`package.json#files` 刻意排除 `gateway-server/` 且主仓 `pnpm build`/`pnpm verify` 不构建网关子包，但 `.github/workflows/gateway-ci.yml` 会先构建主仓 `lib/` 以供 `gateway-server/test/peer-client-e2e.test.mjs` 导入 `../../lib/`，主仓 `test/peer-edge-relay.test.mjs` 也会读取网关源码做协议一致性校验。
 
 2. **主插件发版（`v*`）**：全部由 tag 驱动，确认根 `package.json#gatewayVersion` 已随 `pnpm build` 同步入库后，先把 `CHANGELOG.md`「未发布」标题改成版本号 + 日期做成**独立的 `docs(changelog)` 提交**（`npm version` 要求完全干净树，「随 version commit 一起提交」的旧写法作废）：
    ```sh
-   npm version patch      # 跑 sync-doc-version.mjs 同步两份 README 徽章与 gatewayVersion + 建 commit 和 v* tag
+   npm version patch      # 跑 scripts/sync-doc-version.mjs 同步两份 README 依赖示例版本与 gatewayVersion + 建 commit 和 v* tag
    git push --follow-tags # 推 tag 才是真正触发器
    ```
 

@@ -38,7 +38,7 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 ### 产物与构建
 
 - **`lib/` 是产物，不手改**：改 `src/` → `pnpm build` → 提交 `lib/`。死产物门禁由 `scripts/check-orphan-lib.mjs` 强制（报错自带 `git rm` 精确命令）。
-- **`gateway-server/` 不进发布包**：`package.json` 的 `files` 白名单刻意不含它，主仓 build/verify/test 也不碰它。严禁 `git add -f` 被 `.gitignore` 忽略的设计 / 原型 / 过程文档（网关子包下的设计稿、原型目录与产品/设计文档，以及本地规划笔记）。
+- **`gateway-server/` 不进发布包**：`package.json` 的 `files` 白名单刻意不含它，主仓 `pnpm build`/`pnpm verify` 不构建网关子包；但 `.github/workflows/gateway-ci.yml` 会先构建主仓 `lib/` 以供 `gateway-server/test/peer-client-e2e.test.mjs` 导入 `../../lib/`，主仓 `test/peer-edge-relay.test.mjs` 也会读取网关源码做协议一致性校验。严禁 `git add -f` 被 `.gitignore` 忽略的设计 / 原型 / 过程文档（网关子包下的设计稿、原型目录与产品/设计文档，以及本地规划笔记）。
 
 ### 进程与安全边界
 

@@ -28,6 +28,9 @@
 | `src/relay-client.ts` | 子客户端中继客户端：握手、接口指纹比对、退避重连、吊销识别、`O(N)` `Uint8Array` 流式行切分（`64 MiB` 上限）、协商式 `gzip` 解压与 `64 MiB` 防炸弹、`/v1/session-snapshot` 与 `knownCursor` 流参数；全调用路径（含 `connect` / `postEventResult` / `unshare` / `http` / `pluginRequest` / `pluginTunnelOpen` / `pluginTunnelSend` / `streamLines` 上行等）统一叠加 `peerRecoveryMarginMs` 恢复裕量，仅 `probeHealth` 保持 `<= 8s` 封顶防阻塞连接池巡检 |
 | `src/relay-pool.ts` | 多服务端连接池（最多 8 台）：同 `serverId` 去重（保留最新配对）、重名显示名派生 `-1`/`-2`（`deriveDisplayServerNames`）、按 entryId/serverId 定位、单台/全部重连与改名广播 |
 | `src/peer/` | 节点端双路径组网引擎：`src/peer/wire.ts` 线协议（28B 明文路由头 + ≤1200B 密文帧）、`src/peer/crypto.ts` 自证明身份（`nodeId = sha256(pub)[0..8]`）、`zr-net://` 邀请链接与会话级 X25519+AES-256-GCM AEAD（兼容 OpenSSL 与 BoringSSL）、`src/peer/arq.ts` 滑动窗口可靠流（依托 `onRto` 的零额外定时器 `stallSuspectMs` 零 SACK 停滞检测，区分长流空闲与背压零推进 SACK，回调同步 `flushInflight()` 重入早退防泄漏）、`src/peer/punch.ts` 双 UDP STUN 打洞（60s 静默重探、`lan`/`p2p` 分类、2 槽 `pendingPings` 环区分跨周期清空与同周期 `preservePrevious` 保留、可选 `pingRetryDelayMs` ~3s 双 miss 降级且保持 15s `onDirectLost` 唯一拆会话判据、5s 冷却 `triggerFastProbe`）、`src/peer/mux.ts` 虚拟 HTTP 复用（首帧 UDP 后 `500ms` `WS_REORDER_GRACE_MS` 乱序排空、`setRelayPath(id, sendDemoteBeacon)` 显式 WS `PING(streamId=0)` 0ms 穿透降级信标、宽限期防重放 `HELLO` 不清 `ciphers` 与换钥序号重置、`relayHandlerWaitMs` 冷启动 50ms 轮询门控）、`src/peer/engine.ts` 网关信令（`/peer/v1/ws` 挑战应答、`promoteDirect` 0 字节 UDP `ACK(streamId=0)` 解锁帧与 `triggerFastProbe` 双边收敛、故障降级 vs 重锚信标区分、`punch-coordinate` 缺省保留 `pluginVersion`）与独立 TOFU 锚定 |
+| `src/peer/edge-relay.ts` | 中继边缘发现、探测与路径切换：边缘证据签名校验、直连/中转切换与 ARQ 遥测上报，供引擎与向导复用 |
+| `src/peer/invite.ts` | `zr-net://` 邀请链接解析与网络 ID 校验；内网/回环主机判定与 `gateway-server/src/http/hostname.ts` 由 `test/hostname-privacy-parity.test.mjs` 对齐 |
+| `src/peer/ws-client.ts` | 零依赖 RFC6455 WebSocket 客户端（基于 Node http/https upgrade，避开 Node 全局代理对局域网/自建中继的劫持） |
 | `src/peer/pairing-oauth.ts` → `lib/peer/pairing-oauth.js` | 官方配对 OAuth 凭证客户端（浏览器 PKCE + 设备码）：Single-Flight 单飞刷新锁、先原子落盘再切内存态、主动预续签 + 休眠跳变检测 + `401` 按需刷新重试、严格区分终态（`invalid_grant` 清盘）与瞬态（`5xx`/`429`/网络错保盘退避）、跨账号/外部写盘代次隔离与旧单 token 网关平滑降级；并发状态机由 `docs/formal/OAuthTokenRenewal.tla` 形式化检验 |
 | `src/intercept.ts` | 子客户端本机拦截：包装 `typertGateway`、远程调用走中继、虚拟 id 改写、面板判定（客户端字段表在这里），以及 `session/follow` SWR 0ms 秒开三路追平、`session/page` 缓存、前台忙碌追踪与自动预热调度接线 |
 | `src/intercept-shape.ts` | 被包装方法形态检测，不符即拒绝安装远程拦截（本地行为不受影响） |
@@ -36,6 +39,9 @@
 | `src/plugin-route-intercept.ts` | 子客户端改道（PB-4）：包装宿主 webServer 的 `match`，声明命中的虚拟 id 走 `relay.pluginRequest`；未桥接统一 503（`x-zen-remote: unbridged`），绝不落本机插件；拒绝日志按 `${kind}:${plugin}:${reason}` 5 分钟窗口节流（首条写 `log` 并附前窗抑制数、窗口内重复走 `debug`，`recordRefusal` 计数保持逐次精确累加防洗空 `logRing`） |
 | `src/plugin-adapter-core.ts` | 适配器框架核心（PB-11 / PB-27）：路由/定位器校验、三种定位（query/路径段/JSON 体）的「远程/本地/混合」判定与双向改写、`requiresSurface` 代次门（`string \| readonly string[]`、入表前严格校验 + 有 `surfaces` 时的 fail-closed 白名单闭包，不入路由表摘要）、`AdapterVerdict.headerTimeoutMs` 逐次响应头超时覆写、摘要与让位判定；纯逻辑，框架两半只 import 这里 |
 | `src/adapters/` | 适配器目录（`src/adapters/index.ts` 只导出 `ADAPTERS`，`src/adapters/types.ts` 放作者接口）——可插拔铁律见 AGENTS.md 硬约束 |
+| `src/adapters/dsh-better-sidebar/index.ts` | `dsh-better-sidebar` 适配器定义与版本白名单（0.25.0–0.35.1 等），将 `/sidebar/api` 与 `/sidebar/write` 转发到远程会话 |
+| `src/adapters/dsh-better-sidebar/methods.ts` | better-sidebar `/sidebar/api` 方法表（两版并集核对），未登记方法在远程会话一律拒绝 |
+| `src/adapters/dsh-better-sidebar/surface.ts` | better-sidebar 线面提取器：从已安装插件构建产物提取路由与方法集合并计算摘要，用于版本线面白名单 |
 | `src/client-data/plugin-bridge.ts` | 设置页纯函数（PB-5）：桥接状态 → 文案键、整机数据同意表切换；浏览器半边，不 import 主包 |
 | `src/fetch-route-intercept.ts` | 拦截第二半：包装宿主 `fetchRoutes` 的上传与导出——非图片附件经 `relay/v1/upload` 流式转服务端（超限本地拒、失败回宿主 200 失败信封）、虚拟 id 导出后台 403（形态检测、懒装重试、卸载守卫） |
 | `src/virtual-id.ts` | `zr~<serverId>~<id>` 虚拟 id 算术（纯函数零依赖；client-data 半边许可 import，先例 remote-drop / remote-status） |

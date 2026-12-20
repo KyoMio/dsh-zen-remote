@@ -2618,6 +2618,14 @@ function testHygieneScanInputs() {
   return files
 }
 
+const CLOCK_SCOPE_TEST_FILE = ['test', 'clock-scope.test.cjs'].join('/')
+const MOCK_DATE_TEST_FILE = ['test', 'mock-date.test.cjs'].join('/')
+const MOCK_DATE_DEFAULT_TEST_FILE = ['test', 'mock-date-default.test.cjs'].join('/')
+const MOCK_TIMEOUT_TEST_FILE = ['test', 'mock-timeout.test.cjs'].join('/')
+const MIXED_MODE_TEST_FILE = ['gateway-server', 'test', 'mixed.test.mjs'].join('/')
+const SKIP_MODE_TEST_FILE = ['gateway-server', 'test', 'skip.test.mjs'].join('/')
+const EARLY_RETURN_MODE_TEST_FILE = ['gateway-server', 'test', 'early-return.test.mjs'].join('/')
+
 test('⑰ test robustness: short real deadlines, narrow close budgets, and unguarded POSIX mode assertions', () => {
   const pastShortDeadline = [
     { file: 'test/oauth-renewal.test.cjs', text: "test('MF-07', () => {\n  writePairingOAuth(fileB, { expiresAt: Date.now() + 30 })\n})\n" },
@@ -2638,22 +2646,22 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
   )
   assert.deepEqual(
     scanShortRealDeadlines([
-      { file: 'test/clock-scope.test.cjs', text: "test('real clock holder', () => {\n  const now = Date.now()\n  assert.ok(now > 0)\n})\ntest('virtual clock sibling', () => {\n  const now = 5_000_000\n  write({ expiresAt: now + 30 })\n})\n" },
-      { file: 'test/mock-date.test.cjs', text: "test('date mocked', (t) => {\n  t.mock.timers.enable({ apis: ['Date'] })\n  write({ expiresAt: Date.now() + 30 })\n})\n" },
-      { file: 'test/mock-date-default.test.cjs', text: "test('default timers mocked', (t) => {\n  t.mock.timers.enable()\n  write({ expiresAt: Date.now() + 30 })\n})\n" },
+      { file: CLOCK_SCOPE_TEST_FILE, text: "test('real clock holder', () => {\n  const now = Date.now()\n  assert.ok(now > 0)\n})\ntest('virtual clock sibling', () => {\n  const now = 5_000_000\n  write({ expiresAt: now + 30 })\n})\n" },
+      { file: MOCK_DATE_TEST_FILE, text: "test('date mocked', (t) => {\n  t.mock.timers.enable({ apis: ['Date'] })\n  write({ expiresAt: Date.now() + 30 })\n})\n" },
+      { file: MOCK_DATE_DEFAULT_TEST_FILE, text: "test('default timers mocked', (t) => {\n  t.mock.timers.enable()\n  write({ expiresAt: Date.now() + 30 })\n})\n" },
     ]),
     [],
     'sibling-test clock bindings and Date-mocked timers must not be reported',
   )
   assert.equal(
     scanShortRealDeadlines([
-      { file: 'test/clock-scope.test.cjs', text: "test('virtual clock holder', () => {\n  const now = 5_000_000\n  assert.ok(now > 0)\n})\ntest('real clock sibling', () => {\n  const now = Date.now()\n  write({ expiresAt: now + 30 })\n})\n" },
+      { file: CLOCK_SCOPE_TEST_FILE, text: "test('virtual clock holder', () => {\n  const now = 5_000_000\n  assert.ok(now > 0)\n})\ntest('real clock sibling', () => {\n  const now = Date.now()\n  write({ expiresAt: now + 30 })\n})\n" },
     ]).length,
     1,
     'a real Date.now() binding in a sibling test must still be caught',
   )
   const onlyNonDateMocked = scanShortRealDeadlines([
-    { file: 'test/mock-timeout.test.cjs', text: "test('only setTimeout mocked', (t) => {\n  t.mock.timers.enable({ apis: ['setTimeout'] })\n  write({ expiresAt: Date.now() + 30 })\n})\n" },
+    { file: MOCK_TIMEOUT_TEST_FILE, text: "test('only setTimeout mocked', (t) => {\n  t.mock.timers.enable({ apis: ['setTimeout'] })\n  write({ expiresAt: Date.now() + 30 })\n})\n" },
   ])
   assert.equal(onlyNonDateMocked.length, 1, 'Date.now stays real when mock.timers only mocks setTimeout: ' + JSON.stringify(onlyNonDateMocked))
 
@@ -2700,14 +2708,14 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
     'both per-test and top-level win32 guards must pass',
   )
   const mixedModeFile = scanBarePosixModeAssertions([
-    { file: 'gateway-server/test/mixed.test.mjs', text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\nconst IS_WIN = process.platform === 'win32'\ntest('guarded', () => {\n  if (!IS_WIN) assert.equal(fs.statSync(guardedPath).mode & 0o777, 0o600)\n})\ntest('unguarded', () => {\n  assert.equal(fs.statSync(unGuardedPath).mode & 0o777, 0o600)\n})\n" },
+    { file: MIXED_MODE_TEST_FILE, text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\nconst IS_WIN = process.platform === 'win32'\ntest('guarded', () => {\n  if (!IS_WIN) assert.equal(fs.statSync(guardedPath).mode & 0o777, 0o600)\n})\ntest('unguarded', () => {\n  assert.equal(fs.statSync(unGuardedPath).mode & 0o777, 0o600)\n})\n" },
   ])
   assert.equal(mixedModeFile.length, 1, 'one guarded test must not exempt a sibling unguarded test: ' + JSON.stringify(mixedModeFile))
-  assert.ok(mixedModeFile[0].includes('mixed.test.mjs:8'), 'mode error must point at the unguarded sibling assertion: ' + mixedModeFile[0])
+  assert.ok(mixedModeFile[0].includes(MIXED_MODE_TEST_FILE + ':8'), 'mode error must point at the unguarded sibling assertion: ' + mixedModeFile[0])
   assert.deepEqual(
     scanBarePosixModeAssertions([
-      { file: 'gateway-server/test/skip.test.mjs', text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\nconst IS_WIN = process.platform === 'win32'\ntest('skip win', { skip: IS_WIN }, () => {\n  assert.equal(fs.statSync(file).mode & 0o777, 0o600)\n})\n" },
-      { file: 'gateway-server/test/early-return.test.mjs', text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\ntest('early return', () => {\n  if (process.platform === 'win32') return\n  assert.equal(fs.statSync(file).mode & 0o777, 0o600)\n})\n" },
+      { file: SKIP_MODE_TEST_FILE, text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\nconst IS_WIN = process.platform === 'win32'\ntest('skip win', { skip: IS_WIN }, () => {\n  assert.equal(fs.statSync(file).mode & 0o777, 0o600)\n})\n" },
+      { file: EARLY_RETURN_MODE_TEST_FILE, text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\ntest('early return', () => {\n  if (process.platform === 'win32') return\n  assert.equal(fs.statSync(file).mode & 0o777, 0o600)\n})\n" },
     ]),
     [],
     'skip option and early-return win32 guards must pass',
@@ -3010,17 +3018,33 @@ const REQUIRED_CODEBASE_MAP_MODULES = [
   'src/client/effects/session-panel-bridge.ts',
   'src/client/mobile-workspace-list.ts',
   'src/client/styles/remote-workspace-sidebar.css.ts',
+  'src/peer/edge-relay.ts',
+  'src/peer/invite.ts',
+  'src/peer/ws-client.ts',
+  'src/adapters/dsh-better-sidebar/index.ts',
+  'src/adapters/dsh-better-sidebar/methods.ts',
+  'src/adapters/dsh-better-sidebar/surface.ts',
   'scripts/extract-dsh-host-surface.mjs',
   'scripts/verify-pwa-ui.mjs',
   'gateway-server/src/http/hostname.ts',
   'gateway-server/src/plain-object.ts',
 ]
+const ALLOWED_GROUPED_SRC_PATTERNS = ['src/client/**', 'src/cli/**']
 const FIXTURE_MISSING_DOC = ['docs', 'missing.md'].join('/')
 const FIXTURE_MISSING_FENCED_DOC = ['docs', 'missing-in-fence.md'].join('/')
 const FIXTURE_MISSING_SCRIPT = ['scripts', 'missing.mjs'].join('/')
 const FIXTURE_IGNORED_DOC = ['docs', 'SPEC.md'].join('/')
 const FIXTURE_NEW_SRC = ['src', 'example-new.ts'].join('/')
 const FIXTURE_DELETED_SRC = ['src', 'deleted.ts'].join('/')
+const FIXTURE_DOC_AGENTS = ['docs', 'AGENTS.md'].join('/')
+const FIXTURE_PEER_MUX = ['src', 'peer', 'mux.ts'].join('/')
+const FIXTURE_PEER_A = ['src', 'peer', 'a.ts'].join('/')
+const FIXTURE_WIZARD_ABC = ['src', 'wizard', 'abc.ts'].join('/')
+const FIXTURE_CLIENT_MOBILE_HOME = ['src', 'client', 'MobileHome.tsx'].join('/')
+const FIXTURE_CLIENT_GROUP_PATTERN = ['src', 'client', '**'].join('/')
+const FIXTURE_PEER_DIR = ['src', 'peer', ''].join('/')
+const FIXTURE_CLIENT_GROUP_DIR = ['src', 'client', ''].join('/')
+const FIXTURE_CLI_GROUP_DIR = ['src', 'cli', ''].join('/')
 
 function stripFencedCodeBlocks(text) {
   const lines = text.split('\n')
@@ -3073,7 +3097,7 @@ function extractBacktickPathCandidates(content) {
   return out
 }
 
-function resolveDocReference(docRel, raw) {
+function resolveDocReference(docRel, raw, { alwaysRelative = false } = {}) {
   let ref = raw.trim()
   if (ref.startsWith('<') && ref.endsWith('>')) ref = ref.slice(1, -1).trim()
   if (isExternalDocTarget(ref)) return null
@@ -3081,7 +3105,7 @@ function resolveDocReference(docRel, raw) {
   if (hashAt !== -1) ref = ref.slice(0, hashAt)
   if (!ref) return null
   const docDir = path.posix.dirname(docRel.split(path.sep).join('/'))
-  const relative = ref.startsWith('./') || ref.startsWith('../')
+  const relative = alwaysRelative || ref.startsWith('./') || ref.startsWith('../')
   const joined = relative ? path.posix.join(docDir, ref) : ref
   const normalized = path.posix.normalize(joined).replace(/^\.\//, '')
   if (!normalized || normalized === '.' || normalized.startsWith('..') || normalized.startsWith('/')) return null
@@ -3096,7 +3120,7 @@ function parseDocLocalReferences(docRel, text) {
     const linkRe = /!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g
     let linkMatch
     while ((linkMatch = linkRe.exec(line)) !== null) {
-      const rel = resolveDocReference(docRel, linkMatch[1])
+      const rel = resolveDocReference(docRel, linkMatch[1], { alwaysRelative: true })
       if (rel) refs.push({ doc: docRel, line: lineNo, raw: linkMatch[1], rel })
     }
     const codeRe = /`([^`\n]+)`/g
@@ -3149,11 +3173,8 @@ function codebaseMapDirPatterns(mapText) {
   while ((match = codeRe.exec(stripped)) !== null) {
     for (const raw of match[1].split(/\s+|→|\+|、/)) {
       const token = raw.trim()
-      if (/^src\/[A-Za-z0-9_./-]+\/\*\*$/.test(token)) {
-        patterns.add(token.slice(0, -2))
-      } else if (/^src\/[A-Za-z0-9_./-]+\/$/.test(token)) {
-        patterns.add(token)
-      }
+      if (!ALLOWED_GROUPED_SRC_PATTERNS.includes(token)) continue
+      patterns.add(token.slice(0, -2))
     }
   }
   return [...patterns]
@@ -3191,6 +3212,14 @@ test('⑲ active docs reference existing non-ignored local files', () => {
   const valid = auditDocLocalReferences('docs/testing.md', '合法引用：`./testing.md`、`package.json`、`test/<file>`。\n')
   assert.deepEqual(valid.missing, [])
   assert.deepEqual(valid.ignored, [])
+
+  const linkOk = auditDocLocalReferences('docs/release.md', '相对链接：[测试](testing.md)\n')
+  assert.deepEqual(linkOk.missing, [], 'Markdown 链接必须相对文档目录解析：docs/release.md 的 testing.md 指向 docs/testing.md')
+  const linkBad = auditDocLocalReferences('docs/release.md', '错误相对链接：[错](AGENTS.md)\n')
+  assert.ok(
+    linkBad.missing.some((hit) => hit.includes('-> ' + FIXTURE_DOC_AGENTS)),
+    'Markdown 链接不得回退仓根，错误链接必须按文档目录解析并报错：' + JSON.stringify(linkBad.missing),
+  )
 
   const realMissing = []
   const realIgnored = []
@@ -3252,5 +3281,28 @@ test('⑲ docs/codebase-map.md covers src files and has no dead paths', () => {
     findUnregisteredSrcFiles('| `' + FIXTURE_NEW_SRC + '` | 新模块 |\n', [FIXTURE_NEW_SRC]),
     [],
     '已登记的模块必须放行',
+  )
+
+  assert.deepEqual(
+    codebaseMapDirPatterns(mapText).sort(),
+    [FIXTURE_CLIENT_GROUP_DIR, FIXTURE_CLI_GROUP_DIR].sort(),
+    '仅 src/client/** 与 src/cli/** 允许作为显式分组登记并授予递归覆盖',
+  )
+
+  const mapWithoutMux = mapText.replaceAll(FIXTURE_PEER_MUX, '')
+  assert.ok(mapWithoutMux.includes(FIXTURE_PEER_DIR), '测试前提：地图仍保留普通目录提及 ' + FIXTURE_PEER_DIR)
+  const afterMuxRemoval = findUnregisteredSrcFiles(mapWithoutMux, srcFiles)
+  assert.ok(
+    afterMuxRemoval.includes(FIXTURE_PEER_MUX),
+    '普通目录提及不得授予递归覆盖：删掉 ' + FIXTURE_PEER_MUX + ' 的显式登记必须报错',
+  )
+  const extraSrcFiles = findUnregisteredSrcFiles(mapText, [...srcFiles, FIXTURE_PEER_A, FIXTURE_WIZARD_ABC])
+  assert.ok(extraSrcFiles.includes(FIXTURE_PEER_A), '未登记的 ' + FIXTURE_PEER_A + ' 必须报错')
+  assert.ok(extraSrcFiles.includes(FIXTURE_WIZARD_ABC), '未登记的 ' + FIXTURE_WIZARD_ABC + ' 必须报错')
+  const mapWithoutClientGlob = mapText.replaceAll(FIXTURE_CLIENT_GROUP_PATTERN, '')
+  const afterClientGlobRemoval = findUnregisteredSrcFiles(mapWithoutClientGlob, srcFiles)
+  assert.ok(
+    afterClientGlobRemoval.includes(FIXTURE_CLIENT_MOBILE_HOME),
+    '删除 ' + FIXTURE_CLIENT_GROUP_PATTERN + ' 分组后，未逐一登记的 src/client 源码必须报错',
   )
 })
