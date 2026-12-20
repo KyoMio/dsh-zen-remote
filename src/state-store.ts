@@ -1,8 +1,8 @@
 import { randomBytes } from 'node:crypto'
-import { chmodSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs'
+import { chmodSync, readFileSync, statSync, unlinkSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { normalizeServerUrl } from './client-pairing.js'
-import { atomicWriteFileSync } from './fs-atomic.js'
+import { atomicWriteFileSync, renameWithRetrySync } from './fs-atomic.js'
 import { generatePeerIdentity, verifySelfCertifyingNodeId } from './peer/crypto.js'
 import type { TelemetryDailyCounters } from './telemetry/schema.js'
 import { isPlainObject } from './plain-object.js'
@@ -369,7 +369,7 @@ function readStateFileStrict(filePath: string): ZenRemoteStateFile {
     return { version: 1, serverId: parsed.serverId }
   }
   try {
-    renameSync(filePath, `${filePath}.corrupt-${Date.now()}`)
+    renameWithRetrySync(filePath, `${filePath}.corrupt-${Date.now()}`)
   } catch {
   }
   return { version: 1 }

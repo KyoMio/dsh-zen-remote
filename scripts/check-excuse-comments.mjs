@@ -413,14 +413,13 @@ function isProductionCodeFile(rel) {
 
 // 零容忍：外部评审与内部过程自白词，生产代码中一出现即红。
 const ZERO_TOLERANCE_REVIEW_PATTERNS = [
-  /Codex\s+(?:R\d|Must-Fix|Round)/,
-  /\bCodex\b/,
+  /Codex\s+(?:R\d|Must-Fix|Round|审查|评审)/i,
   /Astra\s+Round/,
   /GT-PR\d+/,
   /Must-Fix\s*#\d+/,
   /\bMust-Fix\b/,
   /Kyomio\s*(?:批注|裁决|定稿)/,
-  /总工/,
+  /总工(?!作|时|程)/,
   /御史/,
   /判决稿/,
   /任务单/,
@@ -466,8 +465,11 @@ function tsSuppressionViolations(rel, comment) {
     }
     const expect = TS_EXPECT_ERROR_RE.exec(line);
     if (expect) {
-      const rest = line.slice(expect.index + expect[0].length).trim();
-      if (!rest) {
+      // 只含空白、星号或标点的“理由”不算理由（如 `@ts-expect-error:` / `--` / `：`）。
+      const reason = line
+        .slice(expect.index + expect[0].length)
+        .replace(/[\s*\p{P}\p{S}]/gu, '');
+      if (!/[\p{L}\p{N}]/u.test(reason)) {
         violations.push({
           file: rel, line: lineNo, rule: 'ts-suppression',
           message: '禁止无理由的裸 @ts-expect-error：必须同行写明预期错误原因，形如 `// @ts-expect-error <reason>`。',

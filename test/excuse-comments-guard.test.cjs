@@ -309,6 +309,9 @@ test('TS 抑制注释：@ts-ignore / @ts-nocheck / 裸 @ts-expect-error 红，�
     '// @ts-ignore\n',
     '// @ts-nocheck\n',
     '// @ts-expect-error\n',
+    '// @ts-expect-error:\n',
+    '// @ts-expect-error --\n',
+    '// @ts-expect-error：\n',
     '/* @ts-expect-error */\n',
     '// @ts-expect-error\n// reason on the next line does not count\n',
   ]) {
@@ -324,10 +327,23 @@ test('TS 抑制注释：@ts-ignore / @ts-nocheck / 裸 @ts-expect-error 红，�
   assert.equal(scanSource(FIXTURE_SRC_FOO, 'const text = "@ts-ignore"\n').length, 0)
 })
 
+test('shebang 不遮蔽注释扫描：#!/usr/bin/env node 后的 // @ts-nocheck 仍红', async () => {
+  const { scanSource } = await loadScanner()
+  const hits = scanSource(FIXTURE_BIN_MJS, '#!/usr/bin/env node\n// @ts-nocheck\n')
+    .filter((h) => h.rule === 'ts-suppression')
+  assert.equal(hits.length, 1)
+  assert.equal(hits[0].line, 2)
+  assert.equal(
+    scanSource(FIXTURE_BIN_MJS, '#!/usr/bin/env node\n// @ts-expect-error runtime payload lacks the field\n').length,
+    0,
+  )
+})
+
 test('评审过程噪音：生产文件的 Codex / Must-Fix / KMN 轮次标注红，test 引用回归编号绿', async () => {
   const { scanSource } = await loadScanner()
   for (const [rel, src] of [
     [FIXTURE_SRC_FOO, '// Codex R6: fix the race\n'],
+    [FIXTURE_SRC_FOO, '// Codex 审查: tighten the boundary\n'],
     [FIXTURE_SRC_FOO, '// Must-Fix #12\n'],
     [FIXTURE_SRC_FOO, '/* KMN-40 R8 */\n'],
     [FIXTURE_SRC_FOO, '// Round 2 follow-up\n'],
@@ -350,6 +366,12 @@ test('评审过程噪音：生产文件的 Codex / Must-Fix / KMN 轮次标注�
     scanSource(FIXTURE_SRC_FOO, '// Max body is 1 MiB so the parser never buffers an unbounded payload.\n').length,
     0,
   )
+  // 正常技术说明里的「总工作区」「总工时」「总工程」与普通 Codex 代理名不误伤。
+  assert.equal(scanSource(FIXTURE_SRC_FOO, '// 总工作区数量来自目录接口\n').length, 0)
+  assert.equal(scanSource(FIXTURE_SRC_FOO, '// 总工时按天累计\n').length, 0)
+  assert.equal(scanSource(FIXTURE_SRC_FOO, '// 总工程目录只读挂载\n').length, 0)
+  assert.equal(scanSource(FIXTURE_SRC_FOO, '// 会话标题里的 Codex 是用户数据，不参与路由判断\n').length, 0)
+  assert.equal(scanSource(FIXTURE_SRC_FOO, '// upstream Codex CLI 兼容说明\n').length, 0)
 })
 
 test('CLI 棘轮：未登记新文件/超基线净增红灯，只降不升且清理归 0 移出基线', (t) => {

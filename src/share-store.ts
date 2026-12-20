@@ -1,8 +1,9 @@
-import { readFileSync, renameSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { basename } from 'node:path'
 import { isVirtual } from './virtual-id.js'
 import { ensureSharesMigrated, readStateFile, STATE_FILE_NAME, writeStateFile } from './state-store.js'
 import { isPlainObject } from './plain-object.js'
+import { renameWithRetrySync } from './fs-atomic.js'
 
 /** One row of the table, as `list()` reports it. */
 export interface ShareEntry {
@@ -152,7 +153,7 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
         }
       } else {
         try {
-          renameSync(file, `${file}.corrupt-${now()}`)
+          renameWithRetrySync(file, `${file}.corrupt-${now()}`)
         } catch {
         }
       }

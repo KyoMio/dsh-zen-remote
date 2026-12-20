@@ -2381,3 +2381,84 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
   const modeOffenders = scanBarePosixModeAssertions(inputs)
   assert.deepEqual(modeOffenders, [], '发现缺少 win32 平台守卫的 POSIX 权限位断言：\n  ' + modeOffenders.join('\n  '))
 })
+
+// ---------------------------------------------------------------------------
+// ⑱ 跨平台原子写盘统一走 src/fs-atomic.ts：Windows 上覆盖已有目标时
+// renameSync 可能因杀毒/索引占用抛出 EPERM/EACCES/EBUSY，必须经
+// renameWithRetrySync / atomicWriteFileSync 的重试语义收口。
+// 扫描 src/ 所有非测试源文件，fs-atomic.ts 是唯一允许直接调用 renameSync 的实现者。
+// ---------------------------------------------------------------------------
+const EXAMPLE_STORE_FILE = ['src', 'example-store.ts'].join('/')
+const EXAMPLE_STRINGS_FILE = ['src', 'example-strings.ts'].join('/')
+
+function scanBareRenameSyncViolations(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    if (file === 'src/fs-atomic.ts') continue
+    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    const visit = (node) => {
+      if (ts.isCallExpression(node)) {
+        const callee = node.expression
+        const isRenameSync = (ts.isIdentifier(callee) && callee.text === 'renameSync')
+          || (ts.isPropertyAccessExpression(callee) && callee.name.text === 'renameSync')
+        if (isRenameSync) {
+          offenders.push(
+            `${file}:${lineOf(sf, node)} 直接调用 renameSync：Windows 上覆盖已有目标会因占用抛出 EPERM/EACCES/EBUSY。`
+            + `请改用 src/fs-atomic.ts 的 renameWithRetrySync / atomicWriteFileSync 统一收口。`,
+          )
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+test('⑱ cross-platform atomic writes go through src/fs-atomic.ts (no bare renameSync in src)', () => {
+  const pastMistakes = [
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "import fs from 'node:fs'\nexport function save(tmp, dest) { fs.renameSync(tmp, dest) }\n",
+    },
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "import { renameSync } from 'node:fs'\nexport function save(tmp, dest) { renameSync(tmp, dest) }\n",
+    },
+  ]
+  const detected = scanBareRenameSyncViolations(pastMistakes)
+  assert.equal(detected.length, 2, `expected scanner to catch both bare renameSync forms, got: ${JSON.stringify(detected)}`)
+  for (const message of detected) {
+    assert.ok(message.includes(EXAMPLE_STORE_FILE), 'renameSync error must name the file: ' + message)
+    assert.ok(message.includes('src/fs-atomic.ts'), 'renameSync error must point at src/fs-atomic.ts: ' + message)
+    assert.ok(message.includes('renameWithRetrySync'), 'renameSync error must name renameWithRetrySync: ' + message)
+    assert.ok(message.includes('atomicWriteFileSync'), 'renameSync error must name atomicWriteFileSync: ' + message)
+  }
+
+  assert.deepEqual(
+    scanBareRenameSyncViolations([
+      {
+        file: 'src/fs-atomic.ts',
+        text: "import { renameSync } from 'node:fs'\nexport function renameWithRetrySync(a, b) { renameSync(a, b) }\n",
+      },
+      {
+        file: EXAMPLE_STORE_FILE,
+        text: "import { atomicWriteFileSync, renameWithRetrySync } from './fs-atomic.js'\natomicWriteFileSync('a', 'b')\nrenameWithRetrySync('c', 'd')\n",
+      },
+      {
+        file: EXAMPLE_STRINGS_FILE,
+        text: "// fs.renameSync(tmp, dest) is mentioned only in a comment\nconst sample = 'renameSync(tmp, dest)'\n",
+      },
+    ]),
+    [],
+    'fs-atomic implementation, fs-atomic callers, and string/comment mentions must pass',
+  )
+
+  const inputs = srcFiles.map((file) => ({ file, text: read(file) }))
+  const offenders = scanBareRenameSyncViolations(inputs)
+  assert.deepEqual(
+    offenders,
+    [],
+    '发现绕过 src/fs-atomic.ts 的裸 renameSync：\n  ' + offenders.join('\n  '),
+  )
+})
