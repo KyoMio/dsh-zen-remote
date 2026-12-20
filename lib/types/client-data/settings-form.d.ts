@@ -273,27 +273,27 @@ export interface PeerStatusView {
         ejected?: boolean;
     }>;
     maxPeers: number | undefined;
-    /** PC-11a: this machine's EFFECTIVE remote-mount cap, verbatim from the
-     * body when it carried a safe integer in the config's own 1..64 band
-     * (PC-11a-fix1). `undefined` on an older body — or a fractional/out-of-band
+    /** This machine's EFFECTIVE remote-mount cap, verbatim from the
+     * body when it carried a safe integer in the config's own 1..64 band.
+     * `undefined` on an older body — or a fractional/out-of-band
      * one — means UNKNOWN, never derived from `maxPeers - 1` (which would paper
      * over a local explicit cap the old answer simply did not carry) and never
      * the settings constant either. */
     maxServers: number | undefined;
-    /** PC-11a: this machine's actual mounted remotes — the body's count when it
+    /** This machine's actual mounted remotes — the body's count when it
      * carried a non-negative safe integer, otherwise the explicit `mounted`
-     * flags of the rows, and only when EVERY row carries one (PC-11a-fix1: a
+     * flags of the rows, and only when EVERY row carries one (a
      * list with missing/ambiguous flags stays unknown instead of reading its
      * unknowns as unmounted; an explicit empty list is a real zero). Never the
      * discovered-online rows and never the network's occupied seats. */
     mountedCount: number | undefined;
-    /** PC-11a: `mountedCount >= maxServers` once BOTH facts are known (an
+    /** `mountedCount >= maxServers` once BOTH facts are known (an
      * over-cap stock after a downscale reads `true`); `undefined` while the
      * cap is unknown — `false` would claim room that may not exist. */
     limitReached: boolean | undefined;
     peers: PeerStatusDeviceView[];
     directCapMs: number | undefined;
-    /** PC-14a: the sync-readiness block (the third light's data). `undefined`
+    /** The sync-readiness block (the third light's data). `undefined`
      * on an older body — never guessed from the peers rows. */
     sync: PeerSyncReadinessView | undefined;
     revokedNotice?: PeerRevokedNoticeView | undefined;

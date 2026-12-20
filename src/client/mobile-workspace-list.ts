@@ -1,5 +1,5 @@
 /**
- * Phone PWA workspace list shaping (KMN-38 option A parity with the desktop
+ * Phone PWA workspace list shaping (parity with the desktop
  * sidebar): split local and remote workspaces, resolve each remote row's
  * clean workspace name, host pill and live status state through the shared
  * `client-data/remote-workspace-sidebar.ts` helpers, resolve the top-bar

@@ -1,5 +1,5 @@
 /**
- * Peer-gateway UDP path establishment (PG-7, tasks/peer-gateway/PG-7.md).
+ * Peer-gateway UDP path establishment.
  * Three pieces, zero third-party deps (node:dgram / node:os / node:crypto
  * plus `./crypto.js` and `./wire.js` only):
  *
@@ -18,7 +18,7 @@
  *    signed HELLO bursts (one per 100ms, at most 10 rounds) at every
  *    candidate with a fresh X25519 key; an admitted peer's valid HELLO is
  *    answered immediately, and its signed ACK to our fresh nonce derives
- *    `PeerSessionCiphers` (PG-1 dual-simplex AEAD). The endpoint that
+ *    `PeerSessionCiphers` (dual-simplex AEAD). The endpoint that
  *    worked is classified `lan` (loopback, exact own-IP, or RFC1918
  *    subnet match — CGNAT/Tailscale always lands on `p2p`), with a
  *    measured RTT. If the
@@ -32,7 +32,7 @@
  *    decoupled from the PING tick — and re-enters the reprobe cycle.
  *
  * Wire shapes here are JSON control packets (`zr:1`, Ed25519-signed over
- * a domain-separated canonical line) plus PG-1 sealed frames once
+ * a domain-separated canonical line) plus sealed frames once
  * ciphers exist. All timing goes through an injectable clock so tests
  * drive the state machine deterministically while real sockets do the
  * I/O.
@@ -82,7 +82,7 @@ export interface StunProbeResult {
  * the primary answers → `unknown`; nothing answers → `unknown` with a
  * null endpoint.
  *
- * **Socket reuse (PG-8, load-bearing)**: pass `socket` to probe from an
+ * **Socket reuse (load-bearing)**: pass `socket` to probe from an
  * ALREADY-BOUND socket — the punch layer's own — instead of a throwaway.
  * The gateway records and re-publishes the REFLEXIVE ENDPOINT it saw, and
  * peers punch at that endpoint; only a probe from the punch socket itself
@@ -95,13 +95,13 @@ export interface StunProbeResult {
  * punch manager's own listeners are untouched, and its `handlePacket`
  * silently ignores non-frame `stun-reply` JSON anyway).
  *
- * Wire format (PG-8, aligned with gateway-server's udp-stun.ts): the
+ * Wire format (aligned with gateway-server's udp-stun.ts): the
  * probe is `{ type:'stun-probe', networkId, nodeId, publicKeyHex, nonce,
  * timestamp, signatureHex }` signed over
  * `zr-stun-probe-v1|<networkId>|<nodeId>|<nonce>|<timestamp>`; the reply
  * is parsed leniently — the gateway's
  * `{ type:'stun-reply', nonce, reflexiveIp, reflexivePort, serverPortRole }`
- * AND the pre-PG-8 node shape `{ kind:'zr-stun-reply', ip, port }` both
+ * AND the legacy node shape `{ kind:'zr-stun-reply', ip, port }` both
  * count, so a node updated ahead of its gateway (or behind it) keeps
  * classifying.
  */

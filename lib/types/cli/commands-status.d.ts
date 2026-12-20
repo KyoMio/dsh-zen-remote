@@ -27,7 +27,7 @@ export declare function plainOf(value: unknown): ServerRow | null;
 export declare function stateLabelOf(t: CliTranslator, value: unknown): string;
 export declare function compatLabelOf(t: CliTranslator, value: unknown): string;
 export declare function bridgeLabelOf(t: CliTranslator, value: unknown): string;
-/** The peer gateway admission label (PG-10): the seven engine states
+/** The peer gateway admission label: the seven engine states
  * translated, an unknown value rendered as-is. Shared with the `peer`
  * command family's own renderings. */
 export declare function gatewayStateLabel(t: CliTranslator, value: unknown): string;
@@ -57,7 +57,7 @@ export interface PeerCapacityFacts {
 export declare function peerCapacityOf(body: ServerRow | null): PeerCapacityFacts;
 export declare function peerCapacityLines(t: CliTranslator, body: ServerRow | null): string[];
 export declare function serverLineText(t: CliTranslator, row: ServerRow): string;
-/** The terminal peer section (PG-10): the node's virtual-network facts —
+/** The terminal peer section: the node's virtual-network facts —
  * node id, joined network + gateway, admission state, and one row per
  * network device. A missing engine answer renders nothing (the section title
  * alone) instead of failing the command. */

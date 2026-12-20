@@ -32,6 +32,7 @@ import { exerciseRelayLedger } from './helpers/relay-ledger.mjs';
 
 const HEX16 = /^[0-9a-f]{16}$/;
 const HEX8 = /^[0-9a-f]{8}$/;
+const IS_WIN = process.platform === 'win32';
 
 test('SQLite relay ledger shares an owner budget, settles once, and isolates UTC months', async (t) => {
   const directory = tmpDir('relay-ledger');
@@ -275,7 +276,7 @@ describe('master-key', () => {
       const k1 = loadOrCreateMasterKey(dir, {});
       assert.equal(k1.length, 32);
       const keyPath = path.join(dir, 'master.key');
-      assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600);
+      if (!IS_WIN) assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600);
       const k2 = loadOrCreateMasterKey(dir, {});
       assert.deepEqual(k1, k2);
       const viaEnv = loadOrCreateMasterKey(dir, { ZR_GATEWAY_SECRET: 'alpha' });

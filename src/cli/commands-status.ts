@@ -87,7 +87,7 @@ export function bridgeLabelOf(t: CliTranslator, value: unknown): string {
   return t('status.client.bridgeCount', { count: bridged })
 }
 
-/** The peer gateway admission label (PG-10): the seven engine states
+/** The peer gateway admission label: the seven engine states
  * translated, an unknown value rendered as-is. Shared with the `peer`
  * command family's own renderings. */
 export function gatewayStateLabel(t: CliTranslator, value: unknown): string {
@@ -117,10 +117,10 @@ export function peerPathLabelOf(t: CliTranslator, value: unknown): string {
 }
 
 // ===========================================================================
-// Peer mount-capacity facts (PC-11c) — one normalization and one line
+// Peer mount-capacity facts — one normalization and one line
 // renderer shared by `peer status` and the total `status` peer section, so
 // the two surfaces cannot disagree about the same body. The semantics mirror
-// the settings page's derive (PC-11a / PC-11b / PC-11a-fix1): `undefined`
+// the settings page's derive: `undefined`
 // means the body carried no usable fact — unknown renders as unknown, it is
 // never guessed from `maxPeers - 1` or the historic pairing constant.
 // ===========================================================================
@@ -307,7 +307,7 @@ function renderClientSection(t: CliTranslator, client: ServerRow): string[] {
   return lines
 }
 
-/** The terminal peer section (PG-10): the node's virtual-network facts —
+/** The terminal peer section: the node's virtual-network facts —
  * node id, joined network + gateway, admission state, and one row per
  * network device. A missing engine answer renders nothing (the section title
  * alone) instead of failing the command. */

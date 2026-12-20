@@ -48,7 +48,7 @@ export declare const CLIENT_TELEMETRY_STEP_ROUTE = "/_dsh/zen-remote/client/tele
 export declare const CLIENT_UNSHARE_ROUTE = "/_dsh/zen-remote/client/unshare";
 export declare const CLIENT_CURRENT_SESSION_ROUTE = "/_dsh/zen-remote/client/current-session";
 export declare const CLIENT_UNPAIR_ROUTE = "/_dsh/zen-remote/client/unpair";
-/** Prefix of the peer-role management routes (PG-9). All of them sit behind
+/** Prefix of the peer-role management routes. All of them sit behind
  * the same walls as the rest of the prefix, PLUS the via-marker wall before
  * dispatch: a request wearing the gateway's marker came from a remote
  * device, and NO remote device may read or write this machine's peer state.
@@ -96,10 +96,10 @@ export interface ClientHandlerOptions {
     getGatewaySummary?: () => Record<string, unknown> | Promise<Record<string, unknown>>;
     getProfileName?: () => string | undefined;
     getPluginVersion?: () => string;
-    /** PG-2: the live pairing cap (`resolveConfig`'s `maxServers`), read PER
+    /** The live pairing cap (`resolveConfig`'s `maxServers`), read PER
      * REQUEST — the field is volatile and deliberately not a restart field, so
      * a change reaches the next request without any reload. POOL-mode mounts
-     * do NOT read this for the cap (PG-2-fix): status and the claim pre-check
+     * do NOT read this for the cap: status and the claim pre-check
      * follow {@link effectiveMaxServers}, i.e. `pool.maxServers()` — the one
      * synthesis that folds the peer mode's network cap in, matching what
      * `pool.pair()` enforces. This getter answers only as the fallback for a

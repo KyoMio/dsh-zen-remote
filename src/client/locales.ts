@@ -717,7 +717,7 @@ export const zh = {
   'wizard.peer.gatewayPasswordPlaceholder': '输入网关登录密码',
   'wizard.peer.selectNetwork': '选择要加入的虚拟网络',
   'wizard.peer.selectNetworkHint': '该网关上有多个允许申请加入的虚拟网络，请选择目标网络后再提交',
-  // PC-15: the advanced split-fill — the assembled invite reuses the existing
+  // The advanced split-fill — the assembled invite reuses the existing
   // join flow; a keyless assembly lands in the same manual-approval flow as
   // an equivalent pasted invite.
   'wizard.peer.advancedSummary': '高级选项',
@@ -747,10 +747,10 @@ export const zh = {
   'wizard.peer.lightIdentity': '本机身份已就绪',
   'wizard.peer.lightAdmission': '网络准入状态',
   'wizard.peer.lightDiscovery': '设备发现与会话同步',
-  // PC-14a: the third light's per-verdict lines off the body's own sync
+  // The third light's per-verdict lines off the body's own sync
   // facts — 「可开始同步」 speaks of the completed handshakes, never of any
   // concrete session data having finished synchronizing; the unmounted word
-  // stays NEUTRAL (fix1: no capacity claim — 满额说明 rides the PC-11a
+  // stays NEUTRAL (no capacity claim — 满额说明 rides the mount-capacity
   // capacity fields elsewhere in the page).
   'wizard.peer.syncReady': '远端握手完成，可开始同步',
   'wizard.peer.syncWaitingPeers': '已入网，等待其他设备加入',
@@ -796,7 +796,7 @@ export const zh = {
   'wizard.overview.peerConnSummary': '直连 {direct} 台 · 经网关中转 {relay} 台',
   'wizard.overview.peerConnNone': '暂无在线设备',
   'wizard.overview.peerDevicesLabel': '网内设备',
-  // PC-11b: 挂载容量的统一口径——主行是本机已挂载 N / M 台远端设备（M 是本机
+  // 挂载容量的统一口径——主行是本机已挂载 N / M 台远端设备（M 是本机
   // 有效上限），网络总上限只作独立标注（含本机），发现数必须叫「已发现」，
   // 满额提示说明是本机挂载上限（已有挂载保留），容量未知就明说未知。
   'wizard.overview.peerMountCount': '本机已挂载 {count} / {max} 台远端设备',
@@ -1677,7 +1677,7 @@ export const en: Record<MobileNavKey, string> = {
   'wizard.peer.gatewayPasswordPlaceholder': 'Enter gateway password',
   'wizard.peer.selectNetwork': 'Select virtual network',
   'wizard.peer.selectNetworkHint': 'Multiple virtual networks on this gateway accept join requests — choose one and submit again',
-  // PC-15: the advanced split-fill — the assembled invite reuses the existing
+  // The advanced split-fill — the assembled invite reuses the existing
   // join flow; a keyless assembly lands in the same manual-approval flow as
   // an equivalent pasted invite.
   'wizard.peer.advancedSummary': 'Advanced options',
@@ -1707,9 +1707,9 @@ export const en: Record<MobileNavKey, string> = {
   'wizard.peer.lightIdentity': 'Local identity ready',
   'wizard.peer.lightAdmission': 'Network admission',
   'wizard.peer.lightDiscovery': 'Device discovery & session sync',
-  // PC-14a: the third light's per-verdict lines (zh/en symmetric) — "ready
+  // The third light's per-verdict lines (zh/en symmetric) — "ready
   // to sync" speaks of completed handshakes, never of session data having
-  // finished synchronizing; the unmounted word stays neutral (fix1).
+  // finished synchronizing; the unmounted word stays neutral.
   'wizard.peer.syncReady': 'Remote handshakes complete — ready to sync',
   'wizard.peer.syncWaitingPeers': 'Joined the network — waiting for other devices',
   'wizard.peer.syncIgnored': 'Joined the network (other devices ignored)',
@@ -1754,7 +1754,7 @@ export const en: Record<MobileNavKey, string> = {
   'wizard.overview.peerConnSummary': '{direct} direct · {relay} via gateway relay',
   'wizard.overview.peerConnNone': 'No devices online',
   'wizard.overview.peerDevicesLabel': 'Network devices',
-  // PC-11b: the unified mount-capacity wording — the main line counts THIS
+  // The unified mount-capacity wording — the main line counts THIS
   // machine's mounted remotes against the LOCAL effective cap, the raw
   // network cap rides as a separate annotation (self included), a kept
   // discovered count says "discovered", and the full note blames the local

@@ -1,16 +1,26 @@
 // 注释治理守卫的正反用例。
 // 注意：本文件按 EXCLUDED_FILES 豁免自身扫描——夹具内容必须含 hack/TODO 字样，属设计性豁免。
 // 用例覆盖：借口关键词两个方向、JSX 文本区误伤防护、花括号代码区命中、嵌套 JSX 与嵌套花括号、
-// 生产站点词红线、纯 JS/TS（非 JSX）文件形态、CLI 子进程端到端拦截。
+// 生产站点词红线、纯 JS/TS（非 JSX）文件形态、CLI 子进程端到端拦截、死 eslint-disable、
+// TS 抑制注释、生产评审过程噪音与只降不升棘轮基线、TSX 泛型箭头后的注释、
+// 根入口生产文件与 .css.ts 模板字面量内 CSS 注释扫描。
 const { test } = require('node:test')
 const assert = require('node:assert')
 const { spawnSync } = require('node:child_process')
-const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = require('node:fs')
+const { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { pathToFileURL } = require('node:url')
 
 const guardPath = join(__dirname, '..', 'scripts', 'check-excuse-comments.mjs')
+// 测试夹具路径在运行时拼出，避免静态仓库路径引用检查把样例当成真实文件引用。
+const FIXTURE_SRC_FOO = ['src', 'foo.ts'].join('/')
+const FIXTURE_PWA_APP_JS = ['pwa', 'app.js'].join('/')
+const FIXTURE_GATEWAY_TS = ['gateway-server/src', 'x.ts'].join('/')
+const FIXTURE_BIN_MJS = ['bin', 'x.mjs'].join('/')
+const FIXTURE_TEST_FOO = ['test', 'foo.test.cjs'].join('/')
+const FIXTURE_SRC_LEGACY = ['src', 'legacy.ts'].join('/')
+const FIXTURE_SRC_MISSING = ['src', 'missing.ts'].join('/')
 
 async function loadScanner() {
   return import(pathToFileURL(guardPath).href)
@@ -268,7 +278,11 @@ test('仓库没有 ESLint：源码里不应再出现不起作用的 eslint-disab
       if (entry.isDirectory()) {
         if (entry.name === 'node_modules' || entry.name === 'dist') continue
         walkDir(rel)
-      } else if (/\.(tsx?|mjs|cjs|js)$/.test(entry.name) && rel !== 'test/excuse-comments-guard.test.cjs') {
+      } else if (
+        /\.(tsx?|mjs|cjs|js)$/.test(entry.name)
+        && rel !== 'test/excuse-comments-guard.test.cjs'
+        && rel !== 'scripts/check-excuse-comments.mjs'
+      ) {
         fs.readFileSync(join(root, rel), 'utf8').split('\n').forEach((line, i) => {
           if (/eslint-disable/.test(line)) offenders.push(rel + ':' + (i + 1))
         })
@@ -277,4 +291,284 @@ test('仓库没有 ESLint：源码里不应再出现不起作用的 eslint-disab
   }
   for (const dir of ['src', 'gateway-server/src', 'pwa', 'test', 'scripts']) walkDir(dir)
   assert.deepEqual(offenders, [], '仓库没有配置 ESLint，eslint-disable 注释不起作用，请直接删掉：' + offenders.join(', '))
+})
+
+test('死 ESLint 禁用：eslint-disable 注释一律红，正常说明绿', async () => {
+  const { scanSource } = await loadScanner()
+  const hits = scanSource(FIXTURE_SRC_FOO, '// eslint-disable-next-line no-console\nexport const a = 1\n')
+  assert.equal(hits.length, 1)
+  assert.equal(hits[0].rule, 'dead-eslint-disable')
+  assert.equal(hits[0].line, 1)
+  assert.match(hits[0].message, /直接删除/)
+  assert.equal(scanSource(FIXTURE_SRC_FOO, '// Keep the parser bounded.\nexport const a = 1\n').length, 0)
+})
+
+test('TS 抑制注释：@ts-ignore / @ts-nocheck / 裸 @ts-expect-error 红，带同行理由绿', async () => {
+  const { scanSource } = await loadScanner()
+  for (const bad of [
+    '// @ts-ignore: ignore it\n',
+    '// @ts-ignore\n',
+    '// @ts-nocheck\n',
+    '// @ts-expect-error\n',
+    '// @ts-expect-error:\n',
+    '// @ts-expect-error --\n',
+    '// @ts-expect-error：\n',
+    '/* @ts-expect-error */\n',
+    '// @ts-expect-error\n// reason on the next line does not count\n',
+  ]) {
+    const hits = scanSource(FIXTURE_SRC_FOO, bad).filter((h) => h.rule === 'ts-suppression')
+    assert.equal(hits.length, 1, `should flag TS suppression: ${JSON.stringify(bad)}`)
+  }
+  for (const ok of [
+    '// @ts-expect-error runtime payload lacks the new field\n',
+    '// @ts-expect-error: legacy host shape\n',
+  ]) {
+    assert.equal(scanSource(FIXTURE_SRC_FOO, ok).length, 0, `reasoned suppression should pass: ${JSON.stringify(ok)}`)
+  }
+  assert.equal(scanSource(FIXTURE_SRC_FOO, 'const text = "@ts-ignore"\n').length, 0)
+})
+
+test('shebang 不遮蔽注释扫描：#!/usr/bin/env node 后的 // @ts-nocheck 仍红', async () => {
+  const { scanSource } = await loadScanner()
+  const hits = scanSource(FIXTURE_BIN_MJS, '#!/usr/bin/env node\n// @ts-nocheck\n')
+    .filter((h) => h.rule === 'ts-suppression')
+  assert.equal(hits.length, 1)
+  assert.equal(hits[0].line, 2)
+  assert.equal(
+    scanSource(FIXTURE_BIN_MJS, '#!/usr/bin/env node\n// @ts-expect-error runtime payload lacks the field\n').length,
+    0,
+  )
+})
+
+test('评审过程噪音：生产文件的 Codex / Must-Fix / KMN 轮次标注红，test 引用回归编号绿', async () => {
+  const { scanSource } = await loadScanner()
+  for (const [rel, src] of [
+    [FIXTURE_SRC_FOO, '// Codex R6: fix the race\n'],
+    [FIXTURE_SRC_FOO, '// Codex 审查: tighten the boundary\n'],
+    [FIXTURE_SRC_FOO, '// Must-Fix #12\n'],
+    [FIXTURE_SRC_FOO, '/* KMN-40 R8 */\n'],
+    [FIXTURE_SRC_FOO, '// Round 2 follow-up\n'],
+    [FIXTURE_SRC_FOO, '// fix3: retry budget\n'],
+    [FIXTURE_SRC_FOO, '// 任务单要求这样\n'],
+    [FIXTURE_PWA_APP_JS, '// GT-PR42: note\n'],
+    [FIXTURE_GATEWAY_TS, '// PC-01: legacy ticket\n'],
+    [FIXTURE_GATEWAY_TS, '// PG-12: later\n'],
+    [FIXTURE_BIN_MJS, '// MF-07: probe\n'],
+    ['lib/lan-gate-server.cjs', '// 总工 裁决\n'],
+  ]) {
+    const hits = scanSource(rel, src)
+    assert.ok(
+      hits.some((h) => h.rule === 'review-process-noise' && h.line === 1),
+      `${rel} should flag review-process-noise: ${src.trim()}`,
+    )
+  }
+  assert.equal(scanSource(FIXTURE_TEST_FOO, '// regression KMN-40 / PC-10 / Codex R6\n').length, 0)
+  assert.equal(
+    scanSource(FIXTURE_SRC_FOO, '// Max body is 1 MiB so the parser never buffers an unbounded payload.\n').length,
+    0,
+  )
+  // 正常技术说明里的「总工作区」「总工时」「总工程」与普通 Codex 代理名不误伤。
+  assert.equal(scanSource(FIXTURE_SRC_FOO, '// 总工作区数量来自目录接口\n').length, 0)
+  assert.equal(scanSource(FIXTURE_SRC_FOO, '// 总工时按天累计\n').length, 0)
+  assert.equal(scanSource(FIXTURE_SRC_FOO, '// 总工程目录只读挂载\n').length, 0)
+  assert.equal(scanSource(FIXTURE_SRC_FOO, '// 会话标题里的 Codex 是用户数据，不参与路由判断\n').length, 0)
+  assert.equal(scanSource(FIXTURE_SRC_FOO, '// upstream Codex CLI 兼容说明\n').length, 0)
+})
+
+test('CLI 棘轮：未登记新文件/超基线净增红灯，只降不升且清理归 0 移出基线', (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'zr-guard-baseline-'))
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }))
+  mkdirSync(join(tmpDir, 'src'), { recursive: true })
+  mkdirSync(join(tmpDir, 'scripts'), { recursive: true })
+  const baselinePath = join(tmpDir, 'scripts', 'comment-noise-baseline.json')
+  const writeBaseline = (files) => writeFileSync(baselinePath, JSON.stringify({ version: 1, files }, null, 2))
+  const run = () => spawnSync(process.execPath, [guardPath, '--root', tmpDir], { encoding: 'utf8' })
+
+  writeBaseline({ [FIXTURE_SRC_LEGACY]: 1 })
+  writeFileSync(join(tmpDir, 'src', 'legacy.ts'), '// PC-01: legacy note\nexport const a = 1\n')
+  writeFileSync(join(tmpDir, 'src', 'clean.ts'), '// Why: keeps the parser bounded.\nexport const b = 2\n')
+  let result = run()
+  assert.equal(result.status, 0, `baseline-matched legacy should pass: ${result.stderr}`)
+
+  // 未登记的新文件出现工单噪音 → 红灯
+  writeFileSync(join(tmpDir, 'src', 'clean.ts'), '// KMN-40: new ticket\nexport const b = 2\n')
+  result = run()
+  assert.equal(result.status, 1, 'unregistered production file must flag noise')
+  assert.match(result.stderr, /src\/clean\.ts:1 \[review-process-noise\]/)
+
+  // 既有文件超过基线存量 → 红灯
+  writeFileSync(join(tmpDir, 'src', 'clean.ts'), '// Why: keeps the parser bounded.\nexport const b = 2\n')
+  writeFileSync(join(tmpDir, 'src', 'legacy.ts'), '// PC-01: legacy note\n// PC-02: added one\nexport const a = 1\n')
+  result = run()
+  assert.equal(result.status, 1, 'exceeding baseline cap must fail')
+  assert.match(result.stderr, /src\/legacy\.ts:2 \[review-process-noise\]/)
+
+  // 存量下降但基线未同步下调 → 红灯（棘轮只降不升）
+  writeFileSync(join(tmpDir, 'src', 'legacy.ts'), '// Clean explanation of an invariant.\nexport const a = 1\n')
+  result = run()
+  assert.equal(result.status, 1, 'stale baseline must be retired')
+  assert.match(result.stderr, /存量基线高于当前实际/)
+
+  // 清理归 0 后移出基线 → 绿灯
+  writeBaseline({})
+  result = run()
+  assert.equal(result.status, 0, `cleaned file should pass after removing baseline entry: ${result.stderr}`)
+
+  // 基线登记不存在路径 → 红灯
+  writeBaseline({ [FIXTURE_SRC_MISSING]: 1 })
+  result = run()
+  assert.equal(result.status, 1, 'missing baseline path must fail')
+  assert.match(result.stderr, /基线登记的路径不在扫描范围或文件不存在/)
+})
+
+test('TSX 泛型箭头不遮蔽后续注释：真实 MobileHome / GatewayWizard 形态精确命中', async () => {
+  const { scanSource } = await loadScanner()
+  const mobileHomeLike = [
+    'const EMPTY_PENDING_HOOK: UsePendingInteractions =',
+    '  <S,>(sel: (m: ReadonlyMap<SessionId, unknown>) => S) => sel(EMPTY_PENDING_MAP)',
+    'const EMPTY_CONNECTION_HOOK: UseConnectionState =',
+    '  <S,>(sel: (state: ConnectionStateLike | undefined) => S) => sel(undefined)',
+    'const NOOP_REMOTE_STATUS = (): (() => void) => () => {}',
+    '// Must-Fix #12',
+    '// @ts-ignore',
+    'export const after = 1',
+  ].join('\n')
+  const mhHits = scanSource('src/client/MobileHome.tsx', mobileHomeLike)
+  assert.ok(
+    mhHits.some((h) => h.rule === 'review-process-noise' && h.line === 6),
+    'MobileHome 泛型箭头后的 Must-Fix 注释必须命中',
+  )
+  assert.ok(
+    mhHits.some((h) => h.rule === 'ts-suppression' && h.line === 7),
+    'MobileHome 泛型箭头后的 @ts-ignore 必须命中',
+  )
+
+  const gatewayLike = [
+    'const readModalField = useCallback(<T,>(',
+    '  field: SettingsFieldName,',
+    '  isValid: (v: unknown) => v is T,',
+    '  fallback: T,',
+    '): { value: T; locked: boolean } => {',
+    '  // Must-Fix #12',
+    '  // @ts-ignore',
+    '  return { value: fallback, locked: false }',
+    '}, [])',
+    'const bounded = <T extends { id: string }>(x: T): T => x',
+    '// Must-Fix #12',
+    'const after = 1',
+  ].join('\n')
+  const gwHits = scanSource('src/client/wizard/GatewayWizard.tsx', gatewayLike)
+  assert.ok(gwHits.some((h) => h.rule === 'review-process-noise' && h.line === 6))
+  assert.ok(gwHits.some((h) => h.rule === 'ts-suppression' && h.line === 7))
+  assert.ok(gwHits.some((h) => h.rule === 'review-process-noise' && h.line === 11))
+})
+
+test('生产入口 lan-gate.mjs 与 dsh-push.mjs 纳入评审过程噪音门禁', async () => {
+  const { scanSource } = await loadScanner()
+  for (const rel of ['lan-gate.mjs', 'dsh-push.mjs']) {
+    const hits = scanSource(rel, '#!/usr/bin/env node\n// Must-Fix #12\n// KMN-40: legacy\n')
+    assert.ok(
+      hits.some((h) => h.rule === 'review-process-noise' && h.line === 2),
+      `${rel} should flag Must-Fix`,
+    )
+    assert.ok(
+      hits.some((h) => h.rule === 'review-process-noise' && h.line === 3),
+      `${rel} should flag KMN ticket`,
+    )
+    assert.equal(scanSource(rel, '// normal technical explanation\n').length, 0)
+  }
+})
+
+test('.css.ts / *-css.ts 模板字面量内 CSS 注释纳入全部规则且行号准确', async () => {
+  const { scanSource } = await loadScanner()
+  const homeSource = [
+    'export const HOME_CSS = `/* phone shell */',
+    '.a { color: red; }',
+    '/* Must-Fix #12 */',
+    '.b { background: url(http://example.com/TODO.png); }',
+    '/* TODO: tidy the template */',
+    '/* PC-01: legacy ticket */',
+    '`',
+  ].join('\n')
+  const homeHits = scanSource('src/client/styles/home.css.ts', homeSource)
+  assert.ok(homeHits.some((h) => h.rule === 'review-process-noise' && h.line === 3))
+  assert.ok(homeHits.some((h) => h.rule === 'excuse-comment' && h.line === 5))
+  assert.ok(homeHits.some((h) => h.rule === 'review-process-noise' && h.line === 6))
+  assert.equal(homeHits.some((h) => h.line === 4), false, 'url() 里的文字不是 CSS 注释')
+
+  const wizardSource = [
+    'export const WIZARD_CSS = `',
+    '.x { margin: 0; }',
+    '/* Codex R6: tighten spacing */',
+    '`',
+  ].join('\n')
+  const wizardHits = scanSource('src/client/wizard/wizard-css.ts', wizardSource)
+  assert.ok(wizardHits.some((h) => h.rule === 'review-process-noise' && h.line === 3))
+
+  const interpolated = [
+    'export const CSS = `',
+    '.a { color: red; }',
+    '${CONVERSATION_HEADER}',
+    '/* Must-Fix #12 */',
+    '`',
+  ].join('\n')
+  const interpNoise = scanSource('src/client/styles/home.css.ts', interpolated)
+    .filter((h) => h.rule === 'review-process-noise')
+  assert.equal(interpNoise.length, 1)
+  assert.equal(interpNoise[0].line, 4)
+})
+
+test('MF-06：跨 ${...} 插值保持 CSS 引号状态，真实 compat.css.ts 第 1024 行注入必命中', async () => {
+  const { scanSource } = await loadScanner()
+  const quotedInterp = [
+    'export const CSS = `',
+    '[title^="${UPLOAD_DIR}/"] {}',
+    '/* Must-Fix #12 */',
+    '`',
+  ].join('\n')
+  for (const rel of ['src/client/styles/home.css.ts', 'src/client/wizard/wizard-css.ts']) {
+    const hits = scanSource(rel, quotedInterp)
+    assert.ok(
+      hits.some((h) => h.rule === 'review-process-noise' && h.line === 3),
+      `${rel} 应在跨引号插值后精确命中第 3 行`,
+    )
+  }
+
+  const multiLineInterp = [
+    'export const CSS = `',
+    '.x { content: "${UPLOAD_DIR +',
+    '  "/tail"}"; }',
+    '/* Must-Fix #12 */',
+    '`',
+  ].join('\n')
+  const multiHits = scanSource('src/client/styles/home.css.ts', multiLineInterp)
+    .filter((h) => h.rule === 'review-process-noise')
+  assert.equal(multiHits.length, 1)
+  assert.equal(multiHits[0].line, 4)
+
+  const compatPath = join(__dirname, '..', 'src', 'client', 'styles', 'compat.css.ts')
+  const compatLines = readFileSync(compatPath, 'utf8').split('\n')
+  assert.ok(compatLines[1023].includes('/*'), 'compat.css.ts 第 1024 行应是可注入的 CSS 注释')
+  const injected = [...compatLines]
+  injected[1023] = injected[1023].replace('/*', '/* Must-Fix #12 ')
+  const compatHits = scanSource(
+    'src/client/styles/compat.css.ts',
+    injected.join('\n'),
+    { baseline: { 'src/client/styles/compat.css.ts': 1 } },
+  )
+  assert.equal(compatHits.length, 1)
+  assert.equal(compatHits[0].rule, 'review-process-noise')
+  assert.equal(compatHits[0].line, 1024)
+
+  const urlInterp = [
+    'export const CSS = `',
+    '.a { background: url("https://example.com/${path}"); }',
+    '/* plain explanation: keeps the host readable */',
+    '`',
+  ].join('\n')
+  assert.equal(
+    scanSource('src/client/styles/home.css.ts', urlInterp).length,
+    0,
+    'url() 跨插值后的正常 CSS 注释不应误报',
+  )
 })

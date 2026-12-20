@@ -92,7 +92,7 @@ const gunzipAsync = promisify(gunzip)
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
 
 /**
- * The invoke round-trip budget (T31-fix): the configured request timeout
+ * The invoke round-trip budget: the configured request timeout
  * plus 2 s per MiB of request body, capped at fifteen minutes. The large
  * bodies are the prompt routes' INLINE images — `session/prompt` /
  * `subagents/prompt` content blocks carry base64 `image` data, one image up
@@ -116,7 +116,7 @@ const INVOKE_TIMEOUT_CAP_MS = 900_000
 const INFO_REFRESH_MS = 30_000
 
 /**
- * The budget one size-backed exchange gets (invoke since T31-fix, upload
+ * The budget one size-backed exchange gets (invoke, upload
  * since T51): whole MiB only (floored), so a small call keeps the plain
  * base budget. The upload's size is the DECLARED `Content-Length` of the
  * local request when it carried one; an unknown size (a chunked body has no
@@ -136,7 +136,7 @@ function invokeTimeoutMs(requestTimeoutMs: number, bodyJson: string, recoveryMar
 }
 
 /**
- * The budget one upload round-trip gets (PC-05): the size-backed budget
+ * The budget one upload round-trip gets: the size-backed budget
  * above, plus — for a peer-virtual client with a KNOWN length — ONE
  * path-recovery margin. The margin exists because a peer transport's direct
  * UDP path can die MID-UPLOAD: the engine's loss detection (15 s by
@@ -310,7 +310,7 @@ export interface CreateRelayClientOptions {
    * undefined and no comparison ever runs (the host role's client, tests). */
   computeOwnFingerprints?: () => Promise<Record<string, string>> | Record<string, string>
   /**
-   * PC-05 + 2.5.x: path-recovery margin added for peer-virtual mounts across
+   * Path-recovery margin added for peer-virtual mounts across
    * known-length uploads, invoke, openStream headers/first-frame, and
    * fetchSessionSnapshot so a 15s UDP loss + WS recovery window never trips
    * client-side request timeouts prematurely.
@@ -355,7 +355,7 @@ export interface RelayClient {
    * settings page's server-driven write echoing back, and pushing it would
    * set the two ends overwriting each other. */
   queueDeviceName(name: string): void
-  /** Whether a locally-pushed rename is queued or in flight (T59-fix). The
+  /** Whether a locally-pushed rename is queued or in flight. The
    * status route answers an EMPTY `deviceName` while this is true — an
    * in-flight answer could still carry the pre-push record, and the page
    * following it would bounce the fresh save back to the old name. */
@@ -428,7 +428,7 @@ export interface RelayClient {
    * the success envelope; every refusal or link death throws RelayError.
    * The round-trip budget scales with `bytes` (the local request's declared
    * `Content-Length`, when it had one) and a timeout there never moves the
-   * connection state — the invoke route's rules (T31-fix). */
+   * connection state — the invoke route's rules. */
   upload(options: RelayUploadOptions, signal?: AbortSignal): Promise<RelayHttpResult>
   /** One bridged-plugin round-trip (PB-4): the coordinates travel in the
    * x-zr-* headers (PB-3's protocol), no body. Resolves with the UNREAD
@@ -563,7 +563,7 @@ export type FetchSessionSnapshotResult =
   | { ok: false; reason: 'unsupported' }
 
 /**
- * The credential digest recorded beside a completed handshake (T23a-fix):
+ * The credential digest recorded beside a completed handshake:
  * sha256 over `url + "\n" + token`, first 16 hex chars. Enough to detect a
  * changed address or a re-pair, without keeping — or ever exposing — a
  * plaintext copy of either value.
@@ -574,7 +574,7 @@ export function relayCredentialsDigest(serverUrl: string, token: string): string
 
 /**
  * Whether the loader's `loader/volatile-update` announcement names the
- * device's own field (T59-fix): the announcement rides EVERY volatile
+ * device's own field: the announcement rides EVERY volatile
  * commit — an unrelated knob, or the settings page's own follow write — and
  * only a commit that actually moved `serverName` may queue a push. The
  * paths are the loader's changed-field lists (`[['serverName'], …]`).
@@ -860,7 +860,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     else if (next === 'unpaired' || next === 'revoked' || next === 'incompatible') cancelRetry()
     // A compat verdict describes the server the CURRENT credentials pointed
     // at. Unpairing (or a revocation — the same "this server is gone" wall)
-    // invalidates that answer, so the verdict goes with the link (T42-fix).
+    // invalidates that answer, so the verdict goes with the link.
     if (next === 'unpaired' || next === 'revoked') {
       compat = undefined
       previewCache.clear()
@@ -928,7 +928,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
   }
 
   /**
-   * The error-code vocabulary the diagnostics readout accepts (T43-fix):
+   * The error-code vocabulary the diagnostics readout accepts:
    * short, alphanumeric with / _ - separators. A server that answers a
    * "code" quoting URLs or anything stranger does not get to write it into
    * the client's state — it degrades to `unexpected`.
@@ -966,7 +966,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
    * first handshake), flushed once `online` lands. */
   let pendingDeviceName: string | undefined
 
-  // T59-fix: a push that is IN FLIGHT right now, plus a sequence counter
+  // A push that is IN FLIGHT right now, plus a sequence counter
   // bumped at every push start AND settle. An info-refresh answer that
   // overlapped a push (seq moved, or a push is still queued) carries the
   // PRE-push record and must not win — see {@link refreshInfo}.
@@ -974,7 +974,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
   let deviceNamePushSeq = 0
 
   /**
-   * Whether a locally-pushed rename is queued or in flight (T59-fix). The
+   * Whether a locally-pushed rename is queued or in flight. The
    * status route answers an EMPTY `deviceName` while this is true: an
    * in-flight status answer could still carry the pre-push record, and a
    * page that followed it would bounce the user's fresh save straight back
@@ -997,7 +997,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     }
     // A locally-pushed rename outranks the stream heartbeat until the server
     // confirms it — see {@link deviceNameAuthoritative}; a push IN FLIGHT is
-    // equally authoritative for the same reason (T59-fix): the heartbeat's
+    // equally authoritative for the same reason: the heartbeat's
     // name was stamped before our rename reached the table.
     if (deviceName !== undefined && deviceName !== next.deviceName && !deviceNameAuthoritative && !deviceNamePushBusy) {
       next.deviceName = deviceName
@@ -1026,7 +1026,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       pendingDeviceName = name
       return false
     }
-    // T59-fix: the busy window covers the whole round-trip (the status route
+    // The busy window covers the whole round-trip (the status route
     // answers an empty deviceName while it lasts), and the sequence counter
     // lets an overlapping info refresh know its answer is stale.
     const digestAtStart = credentialsDigest
@@ -1051,7 +1051,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     }
     deviceNamePushBusy = false
     deviceNamePushSeq += 1
-    // T59-fix2: TWO different endings hide behind the old combined guard.
+    // TWO different endings hide behind the old combined guard.
     // A stopped client has nothing to come back for, and an answer about
     // DIFFERENT credentials describes a table we no longer talk to — those
     // give up outright (a later row commit re-queues a fresh name). A
@@ -1136,7 +1136,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     if (stopped || state !== 'online' || connectInFlight !== undefined) return
     const creds = currentCredentials()
     if (creds === undefined) return
-    // T59-fix: remember the world at request time — the answer only counts
+    // Remember the world at request time — the answer only counts
     // if we are still the same online client (the credential digest catches
     // a re-pair to another server), and a name push that overlapped the
     // round-trip makes the answer's deviceName a PRE-push record.
@@ -1162,7 +1162,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     }
     if (stopped || state !== 'online' || credentialsDigest !== digestAtStart) return
     if (!isRecord(payload) || payload.ok !== true || payload.relayProtocol !== RELAY_PROTOCOL) return
-    // T59-fix: NAMES ONLY. serverId / dshVersion / fingerprints belong to the
+    // NAMES ONLY. serverId / dshVersion / fingerprints belong to the
     // real handshake (the compat verdict is computed there, on both maps
     // fresh); a quiet refresh never disturbs them. PB-2 is the one addition:
     // the plugin bridge table rides along, because a consent change on the
@@ -1211,7 +1211,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     infoTimer = clock.setTimeout(() => {
       infoTimer = undefined
       if (stopped || state !== 'online') return
-      // T59-fix2: a rename whose push FAILED while the link stayed up waits
+      // A rename whose push FAILED while the link stayed up waits
       // in the queue with no state transition coming to flush it — it
       // retries on this cadence, or it would hang forever: syncing (and
       // the empty `deviceName` the status route answers) would never clear,
@@ -1488,7 +1488,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
   }
 
   function connect(): Promise<RelayHandshake> {
-    // A connect already running IS the answer (T23a-fix2): a caller that
+    // A connect already running IS the answer: a caller that
     // raced one — the status route abandons its wait after 5s while the
     // attempt keeps going — joins the SAME promise instead of stacking a
     // second handshake on the wire. The slot clears the moment the attempt
@@ -1510,15 +1510,15 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         // incompatible). Every OTHER failure is an answer the contract says
         // must not move the state — but the entry into this attempt already
         // announced 'connecting', and a refusal would leave it stuck there
-        // forever, so the entry state is restored instead (T23a-fix). One
-        // correction (T23a-fix2): `unpaired` is reserved for "no credentials
+        // forever, so the entry state is restored instead. One
+        // correction: `unpaired` is reserved for "no credentials
         // configured" — this attempt HAD them, so a restored first attempt
         // lands on `offline`, the honest "configured but not reached".
         if (state === 'connecting') setState(previous === 'unpaired' ? 'offline' : previous)
         // Whatever the failure was, its code is the diagnostics answer — even
         // when the restore left the state untouched (e.g. an online verdict
         // surviving an unmapped handshake failure). Server-supplied codes go
-        // through the sanitizer first (T43-fix).
+        // through the sanitizer first.
         if (error instanceof RelayError) lastError = sanitizeCode(error.code)
         throw error
       }
@@ -1567,7 +1567,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         compat = compareFingerprints(handshakeInfo.fingerprints, own)
       }
       // Digest of exactly the credentials this handshake used — never the
-      // plaintext values (T23a-fix).
+      // plaintext values.
       lastHandshakeDigest = relayCredentialsDigest(creds.url, creds.token)
       snapshotUnsupported = false
       setState('online')
@@ -1661,7 +1661,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
    * The credentials source moved (a pairing write, an unpair, a hand edit
    * committed by the loader): drop any pending wait — the ladder belongs to
    * the OLD credentials — clear the stored compat verdict (it describes the
-   * server the OLD credentials pointed at, T23b2-fix3) and dial the new
+   * server the OLD credentials pointed at) and dial the new
    * values at once. Nothing configured lands `unpaired`, exactly like a
    * request would. A connect already running joined in with the old values
    * (its getters were read at its start); when it settles, ONE follow-up
@@ -1872,8 +1872,8 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
           controller.close()
         },
       })
-    // The budget scales with the DECLARED size (T31-fix's rule) and — on a
-    // peer-virtual client — carries the one path-recovery margin (PC-05); a
+    // The budget scales with the DECLARED size and — on a peer-virtual
+    // client — carries the one path-recovery margin; a
     // timeout deliberately does not move the connection state — a slow
     // upload is a slow call, not a dead link.
     const payload = await exchangeRequest(
@@ -1987,7 +1987,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         // aborts exactly when its own request-body gate tripped or the
         // browser hung up — both are this call's verdicts to answer, never
         // the link's. Same discipline as the invoke/upload timeouts
-        // (T31-fix/T51-fix): no offline, no failure recorded on the link.
+        // No offline, no failure recorded on the link.
         if (signal?.aborted) throw abortedError()
         if (timedOut) {
           noteFailure('request-timeout')
@@ -2419,7 +2419,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     }, headerTimeoutMs)
     if (typeof headerTimer.unref === 'function') headerTimer.unref()
     // Hoisted for the teardown below: even a fetchImpl that ignores the
-    // signal must have its response body released (T23a-fix).
+    // signal must have its response body released.
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
 
     try {
@@ -2455,7 +2455,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         // refusal is the same JSON the invoke route answers, mapped the
         // same way. The header clock keeps guarding this leg: a server that
         // answers 4xx headers but never sends the body must not hang the
-        // stream forever (T23a-fix2) — the abort lands here as offline.
+        // stream forever — the abort lands here as offline.
         let payload: unknown
         try {
           payload = await readPayload(response)

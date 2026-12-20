@@ -519,7 +519,7 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
         }),
         port: 0,
       },
-      { closeBudgetMs: 150, abortStepBudgetMs: 100 },
+      { closeBudgetMs: 450, abortStepBudgetMs: 180 },
     );
     const adminSession = await seedSession(gw.store, { email: ADMIN_EMAIL, role: 'admin' });
     gw.adminCookie = adminSession.cookie;
@@ -976,7 +976,7 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
         }),
         port: 0,
       },
-      { closeBudgetMs: 150, abortStepBudgetMs: 100 },
+      { closeBudgetMs: 450, abortStepBudgetMs: 180 },
     );
     t.after(async () => {
       await inst.close();

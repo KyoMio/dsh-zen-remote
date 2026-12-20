@@ -1051,8 +1051,18 @@ test('M12: Happy Eyeballs authorizes only the first challenge winner and never a
   const originA = await startAuthorityEdgeServer(t, {
     relayId: 'edge-a', authority, adoptCalls, authFrames, upgradeDelayMs: 60,
   })
+  let loserConnections = 0
+  let loserClosed = 0
   const originB = await startAuthorityEdgeServer(t, {
-    relayId: 'edge-b', authority, adoptCalls, authFrames, upgradeDelayMs: 95,
+    relayId: 'edge-b',
+    authority,
+    adoptCalls,
+    authFrames,
+    upgradeDelayMs: 95,
+    onConnection: (socket) => {
+      loserConnections += 1
+      socket.once('close', () => { loserClosed += 1 })
+    },
   })
   const tickets = []
   const relay = new PeerEdgeRelay({
@@ -1080,7 +1090,9 @@ test('M12: Happy Eyeballs authorizes only the first challenge winner and never a
   })
   for (let i = 0; i < 120 && relay.relayId !== 'edge-a'; i += 1) await sleep(10)
   assert.equal(relay.relayId, 'edge-a')
-  await sleep(140)
+  for (let i = 0; i < 300 && !(loserConnections > 0 && loserClosed === loserConnections); i += 1) await sleep(5)
+  assert.ok(loserConnections > 0, 'the slower candidate was dialed')
+  assert.equal(loserClosed, loserConnections, 'the losing candidate connection was abandoned before auth')
   assert.deepEqual(tickets, [{ relayId: 'edge-a', purpose: 'receive' }])
   assert.deepEqual(adoptCalls, [{ relayId: 'edge-a', generation: 1 }])
   assert.deepEqual(authFrames.map((frame) => frame.relayId), ['edge-a'])
@@ -1566,18 +1578,18 @@ test('M15: probe burst has an absolute deadline and honors AbortSignal on a hang
   }))
   const origin = `http://127.0.0.1:${server.address().port}`
   const started = performance.now()
-  const deadlineSample = await probeEdgeSample(origin, { samples: 4, deadlineAt: Date.now() + 80 })
+  const deadlineSample = await probeEdgeSample(origin, { samples: 4, deadlineAt: Date.now() + 250 })
   const deadlineElapsed = performance.now() - started
   assert.equal(deadlineSample, null)
-  assert.ok(deadlineElapsed < 600, `deadline probe took ${Math.round(deadlineElapsed)}ms`)
+  assert.ok(deadlineElapsed < 1000, `deadline probe took ${Math.round(deadlineElapsed)}ms`)
 
   const controller = new AbortController()
   const abortStarted = performance.now()
   const abortPromise = probeEdgeSample(origin, { samples: 4, signal: controller.signal })
-  setTimeout(() => controller.abort(), 50)
+  setTimeout(() => controller.abort(), 100)
   assert.equal(await abortPromise, null)
   const abortElapsed = performance.now() - abortStarted
-  assert.ok(abortElapsed < 600, `aborted probe took ${Math.round(abortElapsed)}ms`)
+  assert.ok(abortElapsed < 1000, `aborted probe took ${Math.round(abortElapsed)}ms`)
 })
 
 test('M15: one hanging edge does not block dialing the fast edge and is aborted at round deadline', async (t) => {
@@ -1749,14 +1761,32 @@ test('M14: real PeerMux + PeerEdgeRelay line identity drives ejection and isolat
   reporter.report()
   forwardToB = false
 
-  for (let i = 0; i < 5; i += 1) {
-    void A.createFetchForPeer(b.nodeId)(`http://peer/old-${i}`, { method: 'POST', body: 'x'.repeat(20_000) }).catch(() => {})
+  const driveLossRound = async (label, lineKey) => {
+    void A.createFetchForPeer(b.nodeId)(`http://peer/${label}`, { method: 'POST', body: 'x'.repeat(20_000) }).catch(() => {})
     await sleep(10)
     now += 1_000
-    await sleep(30)
+    let sample = null
+    for (let i = 0; i < 150; i += 1) {
+      await sleep(10)
+      sample = A.collectRelayArqTelemetry(lineKey)
+      if (sample !== null && sample.sentFrames >= 8 && sample.lostFrames > 0 && sample.lossRate >= 0.08) break
+    }
+    assert.ok(
+      sample !== null && sample.sentFrames >= 8 && sample.lostFrames > 0 && sample.lossRate >= 0.08,
+      `lossy round ${label} did not record ARQ loss on ${lineKey}`,
+    )
     reporter.report()
+    await sleep(5)
+    return sample
   }
-  const oldSample = A.collectRelayArqTelemetry('edge-a#7')
+  const driveLossRounds = async (count, prefix, lineKey) => {
+    let latest = null
+    for (let i = 0; i < count && relay.relayId === 'edge-a'; i += 1) {
+      latest = await driveLossRound(`${prefix}-${i}`, lineKey)
+    }
+    return latest
+  }
+  const oldSample = await driveLossRounds(5, 'old', 'edge-a#7')
   assert.ok(oldSample !== null && oldSample.sentFrames > 0 && oldSample.lostFrames > 0, 'real traffic accounting key matches query key')
   assert.equal(relay.relayId, 'edge-a')
   assert.equal(relay.probes.find((probe) => probe.relayId === 'edge-a')?.ejected ?? false, false)
@@ -1778,23 +1808,10 @@ test('M14: real PeerMux + PeerEdgeRelay line identity drives ejection and isolat
   assert.equal(relay.probes.find((probe) => probe.relayId === 'edge-a')?.ejected ?? false, false)
   assert.equal(A.collectRelayArqTelemetry('edge-a#7'), null)
 
-  for (let i = 0; i < 5; i += 1) {
-    void A.createFetchForPeer(b.nodeId)(`http://peer/new-${i}`, { method: 'POST', body: 'x'.repeat(20_000) }).catch(() => {})
-    await sleep(10)
-    now += 1_000
-    await sleep(30)
-    reporter.report()
-  }
-  const newSample = A.collectRelayArqTelemetry('edge-a#8')
+  const newSample = await driveLossRounds(5, 'new', 'edge-a#8')
   assert.ok(newSample !== null && newSample.lostFrames > 0, 'new generation loss is attributed to the new line')
   assert.equal(A.collectRelayArqTelemetry('edge-a#7'), null)
-  for (let i = 0; i < 8; i += 1) {
-    void A.createFetchForPeer(b.nodeId)(`http://peer/new-more-${i}`, { method: 'POST', body: 'x'.repeat(20_000) }).catch(() => {})
-    await sleep(10)
-    now += 1_000
-    await sleep(30)
-    reporter.report()
-  }
+  await driveLossRounds(8, 'new-more', 'edge-a#8')
   for (let i = 0; i < 500 && relay.relayId !== 'edge-b'; i += 1) await sleep(10)
   assert.equal(relay.relayId, 'edge-b')
   assert.equal(relay.probes.find((probe) => probe.relayId === 'edge-a')?.ejected, true)

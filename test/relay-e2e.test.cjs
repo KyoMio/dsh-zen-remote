@@ -184,33 +184,36 @@ test('e2e: unsharing mid-stream ends the stream with an unshared RelayError and 
 })
 
 test('e2e: server pings carry a silent stream past the idle timeout; a smaller idle clock does not', async () => {
-  const env = await boot({ shared: ['session-a'], heartbeatMs: 60 })
+  const patientEnv = await boot({ shared: ['session-a'], heartbeatMs: 60 })
   try {
-    const patient = env.tunedClient({ idleTimeoutMs: 110, requestTimeoutMs: 30 })
+    const patient = patientEnv.tunedClient({ idleTimeoutMs: 600, requestTimeoutMs: 300 })
     await patient.connect()
     const stream = patient.openStream('session', 'follow', FOLLOW_ARGS)
     const iterator = stream[Symbol.asyncIterator]()
     const pending = iterator.next()
-    await waitFor(() => env.streams.length === 1)
-    const gate = env.streams[0]
-    await sleep(160)
+    await waitFor(() => patientEnv.streams.length === 1)
+    const gate = patientEnv.streams[0]
+    await sleep(900)
     const verdict = await Promise.race([
       pending.then(() => 'ended', (error) => `errored:${error.code}`),
-      sleep(20).then(() => 'open'),
+      sleep(50).then(() => 'open'),
     ])
     assert.equal(verdict, 'open', 'the stream survived the silent window on pings alone')
     gate.finish()
     const done = await pending
     assert.equal(done.done, true)
     assert.equal(patient.state, 'online')
+  } finally { await patientEnv.stop() }
 
-    const impatient = env.tunedClient({ idleTimeoutMs: 20 })
+  const impatientEnv = await boot({ shared: ['session-a'], heartbeatMs: 2000 })
+  try {
+    const impatient = impatientEnv.tunedClient({ idleTimeoutMs: 150, requestTimeoutMs: 300 })
     await impatient.connect()
     const { error } = await collect(impatient.openStream('session', 'follow', FOLLOW_ARGS))
     assert.ok(error instanceof RelayError && error.code === 'offline', `expected offline, got: ${error}`)
     assert.equal(impatient.state, 'offline')
-    await waitFor(() => env.streams[1] && env.streams[1].aborted)
-  } finally { await env.stop() }
+    await waitFor(() => impatientEnv.streams[0] && impatientEnv.streams[0].aborted)
+  } finally { await impatientEnv.stop() }
 })
 
 test('e2e: an external abort ends the iteration normally and aborts the upstream subscription', async () => {

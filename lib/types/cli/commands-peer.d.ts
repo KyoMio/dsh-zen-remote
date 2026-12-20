@@ -5,7 +5,7 @@ export declare function switchToPeerRole(ctx: CliExecutionContext): Promise<bool
  * [--no-wait] [--json]` — the full join flow: the role gate (with the
  * `--yes` / interactive switch that keeps the gateway channel alive), the
  * invite link, the optional display name, the join POST, and the bounded
- * wait for REAL readiness (PC-14b): only authorized + sync.ready exits 0
+ * wait for REAL readiness: only authorized + sync.ready exits 0
  * with the three lights green; revoked / paused / mismatch / an identity
  * block fail immediately; the budget ends non-zero with the last actual
  * state; `--no-wait` claims `submitted` only (JSON names `submitted` and

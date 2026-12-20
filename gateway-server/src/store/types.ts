@@ -28,7 +28,7 @@ export function decodeMemberStatus(value: string): MemberStatus {
 }
 
 /**
- * 占席状态集合（PC-10 统一口径）：authorized / paused / mismatch 各占一席；
+ * 占席状态集合：authorized / paused / mismatch 各占一席；
  * pending（待审批）与 revoked（已吊销）不占席。两个 store 的容量计数 SQL 与
  * REST 设备表展示共用同一口径，禁止各处自写字面量漂移。
  */
@@ -54,8 +54,8 @@ export const DEFAULT_SETTINGS: SystemSettings = {
 };
 
 /**
- * 存储层完整设置（GC-2）：4 个基础键 + 7 个扩展键。扩展键只经
- * getExtendedSettings / updateExtendedSettings 读写，调用方（GC-6b 起的管理后端）
+ * 存储层完整设置：4 个基础键 + 7 个扩展键。扩展键只经
+ * getExtendedSettings / updateExtendedSettings 读写，调用方（管理后端）
  * 自行保证密文/哈希不进 HTTP 响应。
  */
 export interface ExtendedSystemSettings extends SystemSettings {
@@ -297,7 +297,7 @@ export interface AdminUserPatch {
   active?: boolean;
   /**
    * string = 显式组（不存在抛 group-not-found）；null = 绑定当前 is_default 组
-   * （GC-fix-batch1 R3：同一事务内解析，不硬编码 grp_default）；undefined = 保持原值。
+   * （同一事务内解析，不硬编码 grp_default）；undefined = 保持原值。
    */
   groupId?: string | null;
   groupExpiresAt?: string | null;
@@ -556,7 +556,7 @@ export interface JoinAttemptInput {
    */
   isReconnect?: boolean;
   /**
-   * 调用方压入的有效席位上限（GC-fix-batch1 R1）：非管理员属主的用户组
+   * 调用方压入的有效席位上限：非管理员属主的用户组
    * maxPeersPerNetwork 由 WS 层解析后传入，事务内与 network.max_peers 取小后
    * 作为容量判定上限；缺省 = 只按 network.max_peers（管理员豁免组上限）。
    */
@@ -622,7 +622,7 @@ export interface JoinDecisionInput {
 }
 
 /**
- * 入网状态决策（PG-3 任务单语义 + PG-3-fix F2/F3 + PC-10 统一席位口径 + manual/both 全矩阵校准 + PAS-1a 防复活）：
+ * 入网状态决策（统一席位口径、manual/both 全矩阵校准、防复活）：
  * - 已入网重连（isReconnect === true）且行缺失或为 revoked → 'removed'（阻断离线移除/拒批后携旧口令复活）；
  * - 已存在且非 revoked、公钥不同：
  *   - 未持有效邀请口令（!joinKeyMatched）→ 一律 'reject'（跨 key/both/manual 全模式，防止无口令换钥打成 mismatch）；
@@ -673,7 +673,7 @@ export interface TransitionOutcome {
   next: MemberStatus;
   /**
    * 迁移会新增席位占用（不占席 → 占席）时需要原子校验 authorized+paused+mismatch < maxPeers，
-   * 满额抛 limit-reached（PC-10 统一口径：mismatch 也占席，计数必须含它）：
+   * 满额抛 limit-reached（mismatch 也占席，计数必须含它）：
    * - approve：pending 不占席，升为 authorized 会新增占用，满额拒绝；
    * - repin / resume / 幂等 approve 是占席 → 占席，席位不变、不查容量——「pending → mismatch」
    *   借道占席的路径已在入网决策（decideJoinAttempt）满额拦截，store 层无需再挡 repin；
@@ -682,7 +682,7 @@ export interface TransitionOutcome {
   needsCapacityCheck?: boolean;
   /** repin：candidatePublicKeyHex 提升为 publicKeyHex 并清空候选 */
   promoteCandidate?: boolean;
-  /** repin（F2 加固）：迁移前要求候选公钥存在，缺失即 invalid-transition，绝不把 null 写进公钥 */
+  /** repin（加固）：迁移前要求候选公钥存在，缺失即 invalid-transition，绝不把 null 写进公钥 */
   requiresCandidate?: boolean;
 }
 
@@ -727,7 +727,7 @@ export interface CreateUserInput {
   passwordHash: string;
   role: UserRole;
   /**
-   * 缺省或 null 都落默认组（GC-fix-batch1 R3：事务内解析当前 is_default 组，可能与
+   * 缺省或 null 都落默认组（事务内解析当前 is_default 组，可能与
    * grp_default 不同）；显式给出字符串但组不存在抛 group-not-found。
    */
   groupId?: string | null;
@@ -772,7 +772,7 @@ export interface GatewayStore {
   listUsers(): Promise<UserRecord[]>;
   /**
    * 置为 inactive 的同时清理该用户全部登录会话。
-   * 停用唯一活跃管理员抛 last-admin（GC-2）。
+   * 停用唯一活跃管理员抛 last-admin。
    */
   setUserActive(userId: string, active: boolean): Promise<void>;
 
@@ -851,7 +851,7 @@ export interface GatewayStore {
   upsertMemberJoinAttempt(input: JoinAttemptInput): Promise<MemberRecord | null>;
   /**
    * 非法迁移抛 invalid-transition；满额抛 limit-reached；成员不存在抛 member-not-found。
-   * maxPeersCap（GC-fix-batch1 R1）可选压低 approve 容量判定的有效上限：与行内
+   * maxPeersCap 可选压低 approve 容量判定的有效上限：与行内
    * max_peers 取小后对照占席数（同事务原子判定，非管理员属主的组上限经此生效）。
    */
   transitionMemberStatus(networkId: string, nodeId: string, action: TransitionAction, maxPeersCap?: number): Promise<MemberRecord>;

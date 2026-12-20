@@ -64,7 +64,7 @@ export interface AdminHandlerOptions {
     /** Synchronized hosted / gateway-tls PWA diagnostic guidance for peer mode. */
     getHostedGuidance?: () => HostedPwaGuidance | null;
     getPeerStatus?: () => PeerEngineStatus | undefined;
-    /** Effective VAPID subject classification (KMN-39): explicit config, the
+    /** Effective VAPID subject classification: explicit config, the
      * official OAuth account email auto-fill, the hosted gateway fallback, or
      * the unconfigured placeholder. */
     getVapidSubjectStatus?: () => {

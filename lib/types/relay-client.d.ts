@@ -47,7 +47,7 @@
 import type { RelayCompatVerdict } from './fingerprint.js';
 import type { ServerPluginEntry } from './plugin-bridge.js';
 /**
- * The budget one upload round-trip gets (PC-05): the size-backed budget
+ * The budget one upload round-trip gets: the size-backed budget
  * above, plus — for a peer-virtual client with a KNOWN length — ONE
  * path-recovery margin. The margin exists because a peer transport's direct
  * UDP path can die MID-UPLOAD: the engine's loss detection (15 s by
@@ -166,7 +166,7 @@ export interface CreateRelayClientOptions {
      * undefined and no comparison ever runs (the host role's client, tests). */
     computeOwnFingerprints?: () => Promise<Record<string, string>> | Record<string, string>;
     /**
-     * PC-05 + 2.5.x: path-recovery margin added for peer-virtual mounts across
+     * Path-recovery margin added for peer-virtual mounts across
      * known-length uploads, invoke, openStream headers/first-frame, and
      * fetchSessionSnapshot so a 15s UDP loss + WS recovery window never trips
      * client-side request timeouts prematurely.
@@ -210,7 +210,7 @@ export interface RelayClient {
      * settings page's server-driven write echoing back, and pushing it would
      * set the two ends overwriting each other. */
     queueDeviceName(name: string): void;
-    /** Whether a locally-pushed rename is queued or in flight (T59-fix). The
+    /** Whether a locally-pushed rename is queued or in flight. The
      * status route answers an EMPTY `deviceName` while this is true — an
      * in-flight answer could still carry the pre-push record, and the page
      * following it would bounce the fresh save back to the old name. */
@@ -281,7 +281,7 @@ export interface RelayClient {
      * the success envelope; every refusal or link death throws RelayError.
      * The round-trip budget scales with `bytes` (the local request's declared
      * `Content-Length`, when it had one) and a timeout there never moves the
-     * connection state — the invoke route's rules (T31-fix). */
+     * connection state — the invoke route's rules. */
     upload(options: RelayUploadOptions, signal?: AbortSignal): Promise<RelayHttpResult>;
     /** One bridged-plugin round-trip (PB-4): the coordinates travel in the
      * x-zr-* headers (PB-3's protocol), no body. Resolves with the UNREAD
@@ -420,7 +420,7 @@ export type FetchSessionSnapshotResult = {
     reason: 'unsupported';
 };
 /**
- * The credential digest recorded beside a completed handshake (T23a-fix):
+ * The credential digest recorded beside a completed handshake:
  * sha256 over `url + "\n" + token`, first 16 hex chars. Enough to detect a
  * changed address or a re-pair, without keeping — or ever exposing — a
  * plaintext copy of either value.
@@ -428,7 +428,7 @@ export type FetchSessionSnapshotResult = {
 export declare function relayCredentialsDigest(serverUrl: string, token: string): string;
 /**
  * Whether the loader's `loader/volatile-update` announcement names the
- * device's own field (T59-fix): the announcement rides EVERY volatile
+ * device's own field: the announcement rides EVERY volatile
  * commit — an unrelated knob, or the settings page's own follow write — and
  * only a commit that actually moved `serverName` may queue a push. The
  * paths are the loader's changed-field lists (`[['serverName'], …]`).

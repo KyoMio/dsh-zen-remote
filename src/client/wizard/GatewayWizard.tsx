@@ -225,7 +225,7 @@ function PeerPaneSwitch({ official, label, shortLabel, caption, active, disabled
   </button>
 }
 
-/** One network device's dot + path copy + tone (PG-9): `pass` on the usable
+/** One network device's dot + path copy + tone: `pass` on the usable
  * paths, `fail` on a locally blocked identity, `pending` while offline. */
 function peerDeviceDot(path: PeerDeviceView['path']): 'pass' | 'pending' | 'fail' {
   if (path === 'lan' || path === 'p2p' || path === 'relay') return 'pass'
@@ -545,7 +545,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [idleHoursInvalid, setIdleHoursInvalid] = useState(false)
   const [pushDebounceDraft, setPushDebounceDraft] = useState('15000')
   const [pushDebounceInvalid, setPushDebounceInvalid] = useState(false)
-  // PG-9-fix: the role-keep flag. The phone-PWA flows run under
+  // The role-keep flag. The phone-PWA flows run under
   // wizardRole 'host' — when the user entered them from a PEER surface the
   // channel saves must write `role: 'peer'` (targetHostSaveRole), or the
   // machine leaves its virtual network. A deliberate pick of host on the
@@ -667,7 +667,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }, [])
 
-  // PG-9: the peer node's status poll — same shape as the client's, against
+  // The peer node's status poll — same shape as the client's, against
   // the peer status route. A non-peer row answers 503; the view then stays
   // undefined and the overview renders the not-joined copy.
   const peerTicketRef = useRef(0)
@@ -1050,9 +1050,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }
 
   // Poll the role's own status route: client status on a client, the peer
-  // node's network status on a peer (PG-9) — PLUS the host wizard + admin
+  // node's network status on a peer — PLUS the host wizard + admin
   // routes, because a peer's lower PWA section renders the gateway /
-  // ingress / device facts from exactly those (PG-9-fix); the host wizard +
+  // ingress / device facts from exactly those; the host wizard +
   // admin routes otherwise.
   useEffect(() => {
     if (effectiveClient) {
@@ -1128,7 +1128,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
   // Seed the entry step AND the configure forms from the FIRST ready
   // wizard status on a host deployment — and on a PEER deployment too
-  // (PG-9-fix): its lower PWA section reads the same ingress facts, while
+  // Its lower PWA section reads the same ingress facts, while
   // the wizard itself stays at pick (the network overview is resident).
   const seededRef = useRef(false)
   useEffect(() => {
@@ -1423,7 +1423,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     const needsLanHostBind = path === 'lan' && currentHostSetting !== '0.0.0.0' && currentHostSetting !== '::'
     try {
       try {
-        // PG-9-fix: a peer that came here for its phone channel keeps its
+        // A peer that came here for its phone channel keeps its
         // row role — only a deliberate host pick on the role cards writes
         // 'host' (targetHostSaveRole over the keep flag).
         const baseFields: Record<string, unknown> = {
@@ -2161,7 +2161,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         : { state: 'pass' as const, text: t('wizard.pwaConnected') }
     }
     if (effectivePeer) {
-      // PG-9: the header badge mirrors the network admission state — green
+      // The header badge mirrors the network admission state — green
       // once authorized, amber while joining or reconnecting, red on the
       // terminal verdicts.
       if (peerView === undefined) return { state: 'pending' as const, text: t('wizard.statusUnavailable') }
@@ -2207,12 +2207,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     return { state: 'pass' as const, text: wizardStatus.publicUrl || t('wizard.path.external') }
   })()
 
-  // PG-9 + PC-11b + PC-14a: the peer node's derived overview + lights, read
+  // The peer node's derived overview + lights, read
   // off the polled peer status view (the view rows are structurally the
   // wizard's PeerDeviceView). The mount-capacity facts are the body's OWN
-  // PC-11a fields — the display never divides the raw network cap by anything
+  // mount-capacity fields — the display never divides the raw network cap by anything
   // nor counts the discovered rows; before the first poll answers (or on an
-  // old body without the fields) every fact is unknown and says so. PC-14a:
+  // old body without the fields) every fact is unknown and says so.
   // the third light rides the body's OWN sync facts — a non-empty peers list
   // or a lan path never turns it green; an old body reads the explicit
   // unknown copy (peerView.sync undefined), and `ready` means the remote
@@ -2744,7 +2744,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
             </div>
           </>
         ) : effectivePeer ? (
-          /* --- the peer node's resident network overview (PG-9): the mesh
+          /* --- the peer node's resident network overview: the mesh
               half on top; the phone-PWA half keeps rendering BELOW through
               the shared `!clientRole` settings surfaces, and the wizard's
               own host tiles are simply not this machine's --- */
@@ -3071,7 +3071,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
               </div>
             </div>
 
-            {/* PG-9-fix: the peer page's LOWER section — phone / browser
+            {/* The peer page's LOWER section — phone / browser
                 (PWA) access. This machine still runs the gateway half, so
                 the QR pairing, the channel configuration and the device
                 management stay reachable; the flows run under wizardRole
@@ -4956,7 +4956,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
             </div>
 
             <div className="zr-wizard-modalBody">
-              {/* PC-11b + fix1: the modal states the SAME mount facts as the
+              {/* The modal states the SAME mount facts as the
                   tile — the local N / M line (a plain unknown word before the
                   first poll answers) and the raw network cap on its OWN line
                   whenever the body carried one, full or not. */}

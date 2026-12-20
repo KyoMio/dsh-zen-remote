@@ -1,7 +1,7 @@
 'use strict'
 // architecture-guardrails.test.cjs — ZR-3 static & behavioral guardrails.
 const assert = require('node:assert/strict')
-const { execFileSync } = require('node:child_process')
+const { execFileSync, spawnSync } = require('node:child_process')
 const fs = require('node:fs')
 const http = require('node:http')
 const os = require('node:os')
@@ -2056,4 +2056,1370 @@ test('⑯ KMN-39/35 built-in VAPID default wiring and PWA reminder/WebView/iOS c
   }
   assert.equal(injectSrc.includes('🔔'), false, 'pwa/inject.js must not use a bell emoji')
   assert.equal(injectSrc.includes('background:rgba(22,26,34,.96)'), false, 'notification card must not hardcode a dark background')
+})
+
+// ---------------------------------------------------------------------------
+// ⑰ CI 测试健壮性守卫：真实墙钟微期限、关停预算过窄、无平台守卫的 POSIX
+// 权限位断言，都是 CI runner 抖动下反复误伤的历史故障形态。扫描范围为
+// test/*.test.{cjs,mjs} 与 gateway-server/test/*.test.mjs，报错给出修复方式。
+// ---------------------------------------------------------------------------
+const WIN_PLATFORM_GUARD_RE = /process\.platform\s*(?:===|!==|==|!=)\s*(['"])win32\1/
+const SHORT_REAL_DEADLINE_GUARD_MARKER_RE = /\bguardrail-exempt\s*:/i
+const MICRO_DEADLINE_NAME_RE = /expire|deadline|ttl|cutoff|renew|timeout|until/i
+
+function unwrapParens(node) {
+  let cur = node
+  while (cur !== undefined && ts.isParenthesizedExpression(cur)) cur = cur.expression
+  return cur
+}
+
+function numericLiteralValue(node) {
+  const cur = unwrapParens(node)
+  if (cur === undefined || !ts.isNumericLiteral(cur)) return null
+  const value = Number(cur.text.replace(/_/g, ''))
+  return Number.isFinite(value) ? value : null
+}
+
+function isDateNowCall(node) {
+  const cur = unwrapParens(node)
+  if (cur === undefined || !ts.isCallExpression(cur) || cur.arguments.length !== 0) return false
+  const callee = cur.expression
+  return ts.isPropertyAccessExpression(callee)
+    && ts.isIdentifier(callee.expression)
+    && callee.expression.text === 'Date'
+    && callee.name.text === 'now'
+}
+
+function isTestLikeCallExpression(expr) {
+  if (ts.isIdentifier(expr)) return expr.text === 'test' || expr.text === 'it'
+  if (ts.isPropertyAccessExpression(expr)) return isTestLikeCallExpression(expr.expression)
+  return false
+}
+
+function enclosingTestCall(node) {
+  let cur = node.parent
+  while (cur !== undefined) {
+    if (ts.isCallExpression(cur) && isTestLikeCallExpression(cur.expression)) return cur
+    cur = cur.parent
+  }
+  return null
+}
+
+function isMicroDeadlineContext(node) {
+  let cur = node
+  while (
+    cur.parent !== undefined
+    && (ts.isParenthesizedExpression(cur.parent) || ts.isConditionalExpression(cur.parent))
+  ) cur = cur.parent
+  const parent = cur.parent
+  if (parent === undefined) return false
+  if (ts.isPropertyAssignment(parent) && parent.initializer === cur) {
+    const name = ts.isIdentifier(parent.name) ? parent.name.text
+      : ts.isStringLiteral(parent.name) ? parent.name.text
+        : ''
+    return MICRO_DEADLINE_NAME_RE.test(name)
+  }
+  if (
+    ts.isVariableDeclaration(parent)
+    && parent.initializer === cur
+    && ts.isIdentifier(parent.name)
+  ) return MICRO_DEADLINE_NAME_RE.test(parent.name.text)
+  return false
+}
+
+function parseTestHygieneSource(file, text) {
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+  return { file, text, lines: text.split('\n'), sf }
+}
+
+const directBindingCache = new WeakMap()
+
+function getPropertyNameText(name) {
+  if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) return name.text
+  return null
+}
+
+function scopeStatements(container) {
+  if (
+    ts.isSourceFile(container)
+    || ts.isBlock(container)
+    || ts.isModuleBlock(container)
+    || ts.isCaseClause(container)
+    || ts.isDefaultClause(container)
+  ) return container.statements
+  return null
+}
+
+function directScopeBindings(container) {
+  let bindings = directBindingCache.get(container)
+  if (bindings !== undefined) return bindings
+  bindings = new Map()
+  const statements = scopeStatements(container)
+  if (statements !== null) {
+    const addList = (list) => {
+      for (const decl of list.declarations) {
+        if (ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name)) {
+          bindings.set(decl.name.text, decl)
+        }
+      }
+    }
+    for (const stmt of statements) {
+      if (ts.isVariableStatement(stmt)) addList(stmt.declarationList)
+      else if (
+        (ts.isForStatement(stmt) || ts.isForOfStatement(stmt) || ts.isForInStatement(stmt))
+        && stmt.initializer !== undefined
+        && ts.isVariableDeclarationList(stmt.initializer)
+      ) addList(stmt.initializer)
+    }
+  }
+  directBindingCache.set(container, bindings)
+  return bindings
+}
+
+function findLexicalBinding(name, useNode) {
+  let cur = useNode
+  while (cur !== undefined) {
+    if (scopeStatements(cur) !== null) {
+      const decl = directScopeBindings(cur).get(name)
+      if (decl !== undefined) return decl
+    }
+    const params = functionParameterList(cur)
+    if (params !== null) {
+      for (const param of params) {
+        if (ts.isIdentifier(param.name) && param.name.text === name) return param
+      }
+    }
+    cur = cur.parent
+  }
+  return null
+}
+
+function functionParameterList(node) {
+  if (
+    ts.isArrowFunction(node)
+    || ts.isFunctionDeclaration(node)
+    || ts.isFunctionExpression(node)
+    || ts.isMethodDeclaration(node)
+    || ts.isConstructorDeclaration(node)
+  ) return node.parameters
+  return null
+}
+
+function resolveNumericConstant(node, useNode = node, seen = new Set()) {
+  const cur = unwrapParens(node)
+  if (cur === undefined) return null
+  const literal = numericLiteralValue(cur)
+  if (literal !== null) return literal
+  if (ts.isPrefixUnaryExpression(cur) && cur.operator === ts.SyntaxKind.MinusToken) {
+    const inner = resolveNumericConstant(cur.operand, useNode, seen)
+    return inner === null ? null : -inner
+  }
+  if (ts.isIdentifier(cur)) {
+    const decl = findLexicalBinding(cur.text, useNode)
+    if (!decl || decl.initializer === undefined || seen.has(decl)) return null
+    seen.add(decl)
+    const value = resolveNumericConstant(decl.initializer, decl, seen)
+    seen.delete(decl)
+    return value
+  }
+  return null
+}
+
+function isProcessPlatformAccess(node) {
+  const cur = unwrapParens(node)
+  return cur !== undefined
+    && ts.isPropertyAccessExpression(cur)
+    && ts.isIdentifier(cur.expression)
+    && cur.expression.text === 'process'
+    && ts.isIdentifier(cur.name)
+    && cur.name.text === 'platform'
+}
+
+function isWin32StringLiteral(node) {
+  const cur = unwrapParens(node)
+  return cur !== undefined && ts.isStringLiteral(cur) && cur.text === 'win32'
+}
+
+const NO_PLATFORM_FACTS = Object.freeze({ trueImpliesNonWin: false, trueOnWin: false })
+
+function platformConditionFacts(node, seen = new Set()) {
+  const cur = unwrapParens(node)
+  if (cur === undefined) return NO_PLATFORM_FACTS
+  if (ts.isPrefixUnaryExpression(cur) && cur.operator === ts.SyntaxKind.ExclamationToken) {
+    const inner = platformConditionFacts(cur.operand, seen)
+    return { trueImpliesNonWin: inner.trueOnWin, trueOnWin: inner.trueImpliesNonWin }
+  }
+  if (ts.isIdentifier(cur)) {
+    const decl = findLexicalBinding(cur.text, cur)
+    if (!decl || decl.initializer === undefined || seen.has(decl)) return NO_PLATFORM_FACTS
+    seen.add(decl)
+    const facts = platformConditionFacts(decl.initializer, seen)
+    seen.delete(decl)
+    return facts
+  }
+  if (ts.isBinaryExpression(cur)) {
+    const op = cur.operatorToken.kind
+    if (op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken) {
+      return (isProcessPlatformAccess(cur.left) && isWin32StringLiteral(cur.right))
+        || (isProcessPlatformAccess(cur.right) && isWin32StringLiteral(cur.left))
+        ? { trueImpliesNonWin: false, trueOnWin: true }
+        : NO_PLATFORM_FACTS
+    }
+    if (op === ts.SyntaxKind.ExclamationEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken) {
+      return (isProcessPlatformAccess(cur.left) && isWin32StringLiteral(cur.right))
+        || (isProcessPlatformAccess(cur.right) && isWin32StringLiteral(cur.left))
+        ? { trueImpliesNonWin: true, trueOnWin: false }
+        : NO_PLATFORM_FACTS
+    }
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+      const left = platformConditionFacts(cur.left, seen)
+      const right = platformConditionFacts(cur.right, seen)
+      return {
+        trueImpliesNonWin: left.trueImpliesNonWin || right.trueImpliesNonWin,
+        trueOnWin: left.trueOnWin && right.trueOnWin,
+      }
+    }
+    if (op === ts.SyntaxKind.BarBarToken) {
+      const left = platformConditionFacts(cur.left, seen)
+      const right = platformConditionFacts(cur.right, seen)
+      return {
+        trueImpliesNonWin: left.trueImpliesNonWin && right.trueImpliesNonWin,
+        trueOnWin: left.trueOnWin || right.trueOnWin,
+      }
+    }
+  }
+  return NO_PLATFORM_FACTS
+}
+
+function statementAlwaysExits(stmt) {
+  if (stmt === undefined) return false
+  if (
+    ts.isReturnStatement(stmt)
+    || ts.isThrowStatement(stmt)
+    || ts.isContinueStatement(stmt)
+    || ts.isBreakStatement(stmt)
+  ) return true
+  if (ts.isBlock(stmt)) return stmt.statements.some((inner) => statementAlwaysExits(inner))
+  if (ts.isExpressionStatement(stmt) && ts.isCallExpression(stmt.expression)) {
+    const callee = stmt.expression.expression
+    if (
+      ts.isPropertyAccessExpression(callee)
+      && ts.isIdentifier(callee.expression)
+      && callee.expression.text === 'process'
+      && (callee.name.text === 'exit' || callee.name.text === 'abort')
+    ) return true
+  }
+  return false
+}
+
+function nodeWithin(node, ancestor) {
+  let cur = node
+  while (cur !== undefined) {
+    if (cur === ancestor) return true
+    cur = cur.parent
+  }
+  return false
+}
+
+function hasControlFlowPlatformGuard(node) {
+  let parent = node.parent
+  while (parent !== undefined) {
+    if (ts.isIfStatement(parent)) {
+      const facts = platformConditionFacts(parent.expression)
+      if (facts.trueImpliesNonWin === true && nodeWithin(node, parent.thenStatement)) return true
+      if (facts.trueOnWin === true && parent.elseStatement !== undefined && nodeWithin(node, parent.elseStatement)) return true
+    } else if (ts.isConditionalExpression(parent)) {
+      const facts = platformConditionFacts(parent.condition)
+      if (facts.trueImpliesNonWin === true && nodeWithin(node, parent.whenTrue)) return true
+      if (facts.trueOnWin === true && nodeWithin(node, parent.whenFalse)) return true
+    }
+    parent = parent.parent
+  }
+  return false
+}
+
+function hasEarlyExitPlatformGuard(node) {
+  let child = node
+  let parent = node.parent
+  while (parent !== undefined) {
+    const statements = scopeStatements(parent)
+    if (statements !== null) {
+      const index = statements.indexOf(child)
+      for (let i = 0; i < index; i += 1) {
+        const prev = statements[i]
+        if (
+          ts.isIfStatement(prev)
+          && prev.elseStatement === undefined
+          && platformConditionFacts(prev.expression).trueOnWin === true
+          && statementAlwaysExits(prev.thenStatement)
+        ) return true
+      }
+    }
+    child = parent
+    parent = parent.parent
+  }
+  return false
+}
+
+function isSuiteCallExpression(expr) {
+  if (ts.isIdentifier(expr)) {
+    return expr.text === 'test' || expr.text === 'it' || expr.text === 'describe' || expr.text === 'suite'
+  }
+  if (ts.isPropertyAccessExpression(expr)) return isSuiteCallExpression(expr.expression)
+  return false
+}
+
+function callHasWinSkip(call) {
+  for (const arg of call.arguments) {
+    if (!ts.isObjectLiteralExpression(arg)) continue
+    for (const prop of arg.properties) {
+      if (ts.isPropertyAssignment(prop) && getPropertyNameText(prop.name) === 'skip') {
+        if (platformConditionFacts(prop.initializer).trueOnWin === true) return true
+      } else if (ts.isShorthandPropertyAssignment(prop) && prop.name.text === 'skip') {
+        if (platformConditionFacts(prop.name).trueOnWin === true) return true
+      }
+    }
+  }
+  return false
+}
+
+function hasWinSkipGuard(node) {
+  let cur = node.parent
+  while (cur !== undefined) {
+    if (ts.isCallExpression(cur) && isSuiteCallExpression(cur.expression) && callHasWinSkip(cur)) return true
+    cur = cur.parent
+  }
+  return false
+}
+
+function isTimersMethodCall(call, method) {
+  if (!ts.isCallExpression(call)) return false
+  const callee = call.expression
+  if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== method) return false
+  const owner = callee.expression
+  if (ts.isPropertyAccessExpression(owner)) return owner.name.text === 'timers'
+  return ts.isIdentifier(owner) && owner.text === 'timers'
+}
+
+function isTimersEnableCall(call) {
+  return isTimersMethodCall(call, 'enable')
+}
+
+function isTimersResetCall(call) {
+  return isTimersMethodCall(call, 'reset')
+}
+
+function timersEnableCallMocksDate(call) {
+  if (!isTimersEnableCall(call)) return false
+  if (call.arguments.length === 0) return true
+  const options = unwrapParens(call.arguments[0])
+  if (options === undefined) return true
+  if (!ts.isObjectLiteralExpression(options)) return false
+  let apisProp = null
+  for (const prop of options.properties) {
+    if (
+      (ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop))
+      && getPropertyNameText(prop.name) === 'apis'
+    ) {
+      apisProp = prop
+      break
+    }
+  }
+  if (apisProp === null) return true
+  let apisNode = ts.isPropertyAssignment(apisProp) ? apisProp.initializer : apisProp.name
+  apisNode = unwrapParens(apisNode)
+  if (apisNode !== undefined && ts.isIdentifier(apisNode)) {
+    const decl = findLexicalBinding(apisNode.text, apisNode)
+    if (decl && decl.initializer !== undefined) apisNode = unwrapParens(decl.initializer)
+  }
+  if (apisNode === undefined || !ts.isArrayLiteralExpression(apisNode)) return false
+  return apisNode.elements.some((el) => ts.isStringLiteral(el) && el.text === 'Date')
+}
+
+function testCallbackFor(testCall) {
+  for (const arg of testCall.arguments) {
+    const cur = unwrapParens(arg)
+    if (cur !== undefined && (ts.isArrowFunction(cur) || ts.isFunctionExpression(cur))) return cur
+  }
+  return null
+}
+
+function dateNowMockedAt(node, dateNowNode = node) {
+  const testCall = enclosingTestCall(node)
+  if (testCall === null) return false
+  const callback = testCallbackFor(testCall)
+  const sf = node.getSourceFile()
+  const dateNowPosition = dateNowNode.getStart(sf)
+  const events = []
+  const visit = (child) => {
+    if (child !== callback && functionParameterList(child) !== null) return
+    if (ts.isCallExpression(child)) {
+      if (isTimersEnableCall(child) || isTimersResetCall(child)) {
+        if (child.getEnd() <= dateNowPosition) events.push(child)
+      }
+    }
+    ts.forEachChild(child, visit)
+  }
+  if (callback !== null) {
+    if (callback.body !== undefined) visit(callback.body)
+  } else {
+    visit(testCall)
+  }
+  events.sort((a, b) => a.getStart(sf) - b.getStart(sf))
+  let mocked = false
+  for (const event of events) {
+    if (isTimersEnableCall(event)) mocked = timersEnableCallMocksDate(event)
+    else if (isTimersResetCall(event)) mocked = false
+  }
+  return mocked
+}
+
+function findDateNowSource(node, seen = new Set()) {
+  const cur = unwrapParens(node)
+  if (cur === undefined) return null
+  if (isDateNowCall(cur)) return cur
+  if (ts.isIdentifier(cur)) {
+    const decl = findLexicalBinding(cur.text, cur)
+    if (!decl || decl.initializer === undefined || seen.has(decl)) return null
+    seen.add(decl)
+    const result = findDateNowSource(decl.initializer, seen)
+    seen.delete(decl)
+    return result
+  }
+  return null
+}
+
+function scanShortRealDeadlines(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    const { sf, lines } = parseTestHygieneSource(file, text)
+    const reported = new Set()
+    const visit = (node) => {
+      if (
+        ts.isBinaryExpression(node)
+        && node.operatorToken.kind === ts.SyntaxKind.PlusToken
+      ) {
+        const offset = numericLiteralValue(node.right)
+        if (offset !== null && offset > 0 && offset < 100) {
+          const left = unwrapParens(node.left)
+          const dateNowSource = isDateNowCall(left)
+            ? left
+            : (ts.isIdentifier(left) && isMicroDeadlineContext(node) ? findDateNowSource(left) : null)
+          if (dateNowSource !== null) {
+            if (!dateNowMockedAt(node, dateNowSource)) {
+              const line = lineOf(sf, node)
+              const exempted = (lines[line - 1] ?? '').match(SHORT_REAL_DEADLINE_GUARD_MARKER_RE)
+                || (line >= 2 && SHORT_REAL_DEADLINE_GUARD_MARKER_RE.test(lines[line - 2] ?? ''))
+              if (!exempted && !reported.has(line)) {
+                reported.add(line)
+                offenders.push(
+                  `${file}:${line} 真实 Date.now() + ${offset}ms 是小于 100ms 的微期限：CI 事件循环暂停会让状态在构造后立即过期。`
+                  + `请改为注入可控时钟（new Client(..., { now: () => clock.now })）并用 t.mock.timers.tick 推进；`
+                  + `若必须真实计时，窗口至少 300ms 并改用有界 waitFor 轮询，或在该行/上一行加 guardrail-exempt: 说明。`,
+                )
+              }
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+function scanNarrowCloseBudgets(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    const { sf } = parseTestHygieneSource(file, text)
+    const visit = (node) => {
+      if (ts.isPropertyAssignment(node)) {
+        if (getPropertyNameText(node.name) === 'closeBudgetMs') {
+          const value = resolveNumericConstant(node.initializer, node.initializer)
+          if (value !== null && value < 300) reportNarrowCloseBudget(offenders, file, sf, node, value)
+        }
+      } else if (ts.isShorthandPropertyAssignment(node) && node.name.text === 'closeBudgetMs') {
+        const value = resolveNumericConstant(node.name, node.name)
+        if (value !== null && value < 300) reportNarrowCloseBudget(offenders, file, sf, node, value)
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+function reportNarrowCloseBudget(offenders, file, sf, node, value) {
+  offenders.push(
+    `${file}:${lineOf(sf, node)} closeBudgetMs: ${value} 小于 300ms：CI 负载下 UDP/WS/HTTP 前置关停步骤会先耗尽预算，`
+    + `跳过预期分支并抛出 gateway close budget exhausted。请设为 >=300（推荐 closeBudgetMs: 450, abortStepBudgetMs: 180），并同步调整 elapsed 上界断言。`,
+  )
+}
+
+function callLooksLikePosixModeAssertion(call, modeVars) {
+  let hasOctal = false
+  let hasModeRef = false
+  const visit = (node) => {
+    if (ts.isNumericLiteral(node) && /^0[oO][0-7]+$/.test(node.getText(call.getSourceFile()))) hasOctal = true
+    if (ts.isIdentifier(node)) {
+      const parent = node.parent
+      const isPropertyName = parent !== undefined
+        && (ts.isPropertyAssignment(parent) || ts.isPropertyDeclaration(parent) || ts.isPropertySignature(parent))
+        && parent.name === node
+      if (!isPropertyName && (node.text === 'mode' || modeVars.has(node.text))) hasModeRef = true
+    }
+    if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.name) && node.name.text === 'mode') {
+      hasModeRef = true
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(call)
+  return hasOctal && hasModeRef
+}
+
+function expressionReferencesModeOrOctal(node, modeVars) {
+  let hasOctal = false
+  let hasModeRef = false
+  const visit = (child) => {
+    if (ts.isNumericLiteral(child) && /^0[oO][0-7]+$/.test(child.getText(node.getSourceFile()))) hasOctal = true
+    if (ts.isIdentifier(child)) {
+      if (child.text === 'mode' || modeVars.has(child.text)) hasModeRef = true
+    }
+    if (ts.isPropertyAccessExpression(child) && ts.isIdentifier(child.name) && child.name.text === 'mode') {
+      hasModeRef = true
+    }
+    ts.forEachChild(child, visit)
+  }
+  visit(node)
+  return hasOctal && hasModeRef
+}
+
+function isAssertCallExpression(call) {
+  if (!ts.isCallExpression(call)) return false
+  const callee = call.expression
+  if (ts.isIdentifier(callee)) return callee.text === 'assert'
+  if (ts.isPropertyAccessExpression(callee)) {
+    let base = callee.expression
+    while (ts.isPropertyAccessExpression(base)) base = base.expression
+    return ts.isIdentifier(base) && base.text === 'assert'
+  }
+  return false
+}
+
+function scanBarePosixModeAssertions(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    const { sf } = parseTestHygieneSource(file, text)
+    const modeVars = new Set()
+    const collectModeVars = (node) => {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
+        const initText = node.initializer.getText(sf)
+        if (initText.includes('.mode') || /\b(?:statSync|lstatSync|fstatSync)\b/.test(initText)) {
+          modeVars.add(node.name.text)
+        }
+      }
+      ts.forEachChild(node, collectModeVars)
+    }
+    ts.forEachChild(sf, collectModeVars)
+
+    const guardedInTest = (node) => hasControlFlowPlatformGuard(node)
+      || hasEarlyExitPlatformGuard(node)
+      || hasWinSkipGuard(node)
+    const reported = new Set()
+    const report = (node, reason) => {
+      const line = lineOf(sf, node)
+      if (reported.has(line)) return
+      reported.add(line)
+      offenders.push(
+        `${file}:${line} ${reason}：裸 POSIX 文件权限位断言在 Windows 上不成立（stat.mode 不代表 POSIX 权限）。`
+        + `请用 if (process.platform !== 'win32') 包裹该断言/权限检查（或给该用例加 { skip: process.platform === 'win32' }）。`,
+      )
+    }
+    const visit = (node) => {
+      if (isAssertCallExpression(node) && callLooksLikePosixModeAssertion(node, modeVars)) {
+        if (!guardedInTest(node)) report(node, '无平台守卫的 0o600/0o777 权限位断言')
+      } else if (ts.isBinaryExpression(node)) {
+        const op = node.operatorToken.kind
+        if (
+          op === ts.SyntaxKind.AmpersandToken
+          || op === ts.SyntaxKind.EqualsEqualsEqualsToken
+          || op === ts.SyntaxKind.ExclamationEqualsEqualsToken
+          || op === ts.SyntaxKind.EqualsEqualsToken
+          || op === ts.SyntaxKind.ExclamationEqualsToken
+        ) {
+          const leftMode = ts.isPropertyAccessExpression(unwrapParens(node.left))
+            && unwrapParens(node.left).name?.text === 'mode'
+          const rightMode = ts.isPropertyAccessExpression(unwrapParens(node.right))
+            && unwrapParens(node.right).name?.text === 'mode'
+          if ((leftMode || rightMode) && expressionReferencesModeOrOctal(node, modeVars)) {
+            if (!guardedInTest(node)) report(node, '无平台守卫的 POSIX 权限位运算/比较')
+          }
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+function testHygieneScanInputs() {
+  const files = []
+  for (const dir of ['test', 'gateway-server/test']) {
+    for (const name of fs.readdirSync(path.join(root, dir)).sort()) {
+      if (!/\.test\.(cjs|mjs)$/.test(name)) continue
+      const file = `${dir}/${name}`
+      files.push({ file, text: read(file) })
+    }
+  }
+  return files
+}
+
+const CLOCK_SCOPE_TEST_FILE = ['test', 'clock-scope.test.cjs'].join('/')
+const MOCK_DATE_TEST_FILE = ['test', 'mock-date.test.cjs'].join('/')
+const MOCK_DATE_DEFAULT_TEST_FILE = ['test', 'mock-date-default.test.cjs'].join('/')
+const MOCK_TIMEOUT_TEST_FILE = ['test', 'mock-timeout.test.cjs'].join('/')
+const MIXED_MODE_TEST_FILE = ['gateway-server', 'test', 'mixed.test.mjs'].join('/')
+const SKIP_MODE_TEST_FILE = ['gateway-server', 'test', 'skip.test.mjs'].join('/')
+const EARLY_RETURN_MODE_TEST_FILE = ['gateway-server', 'test', 'early-return.test.mjs'].join('/')
+const POLARITY_MODE_TEST_FILE = ['gateway-server', 'test', 'polarity-mode.test.mjs'].join('/')
+const PARAM_BUDGET_TEST_FILE = ['test', 'param-budget.test.cjs'].join('/')
+const PARAM_CLOCK_TEST_FILE = ['test', 'param-clock.test.cjs'].join('/')
+const MOCK_ORDER_BEFORE_TEST_FILE = ['test', 'mock-order-before.test.cjs'].join('/')
+const MOCK_ORDER_RESET_TEST_FILE = ['test', 'mock-order-reset.test.cjs'].join('/')
+const MOCK_ORDER_OK_TEST_FILE = ['test', 'mock-order-ok.test.cjs'].join('/')
+
+test('⑰ test robustness: short real deadlines, narrow close budgets, and unguarded POSIX mode assertions', () => {
+  const pastShortDeadline = [
+    { file: 'test/oauth-renewal.test.cjs', text: "test('MF-07', () => {\n  writePairingOAuth(fileB, { expiresAt: Date.now() + 30 })\n})\n" },
+    { file: 'test/oauth-renewal.test.cjs', text: "test('MF-02', () => {\n  const now = Date.now()\n  writePairingOAuth(file, { expiresAt: now + 60 })\n})\n" },
+  ]
+  const detectedDeadlines = scanShortRealDeadlines(pastShortDeadline)
+  assert.equal(detectedDeadlines.length, 2, 'expected scanner to catch Date.now() + 30 and its real-clock alias: ' + JSON.stringify(detectedDeadlines))
+  assert.ok(detectedDeadlines[0].includes('test/oauth-renewal.test.cjs'), 'deadline error must name the file: ' + detectedDeadlines[0])
+  assert.ok(detectedDeadlines[0].includes('clock.now'), 'deadline error must name the clock injection fix: ' + detectedDeadlines[0])
+  assert.deepEqual(
+    scanShortRealDeadlines([
+      { file: 'test/oauth-renewal.test.cjs', text: "test('ok', () => {\n  const now = 5_000_000\n  write({ expiresAt: now + 30 })\n})\n" },
+      { file: 'test/oauth-renewal.test.cjs', text: "test('ok', () => {\n  const clock = { now: Date.now() }\n  write({ expiresAt: clock.now + 30 })\n})\n" },
+      { file: 'test/oauth-renewal.test.cjs', text: "test('ok', () => {\n  // guardrail-exempt: clock tripped by the test harness\n  write({ expiresAt: Date.now() + 30 })\n})\n" },
+    ]),
+    [],
+    'virtual clocks and explicit exemption comments must pass',
+  )
+  assert.deepEqual(
+    scanShortRealDeadlines([
+      { file: CLOCK_SCOPE_TEST_FILE, text: "test('real clock holder', () => {\n  const now = Date.now()\n  assert.ok(now > 0)\n})\ntest('virtual clock sibling', () => {\n  const now = 5_000_000\n  write({ expiresAt: now + 30 })\n})\n" },
+      { file: MOCK_DATE_TEST_FILE, text: "test('date mocked', (t) => {\n  t.mock.timers.enable({ apis: ['Date'] })\n  write({ expiresAt: Date.now() + 30 })\n})\n" },
+      { file: MOCK_DATE_DEFAULT_TEST_FILE, text: "test('default timers mocked', (t) => {\n  t.mock.timers.enable()\n  write({ expiresAt: Date.now() + 30 })\n})\n" },
+    ]),
+    [],
+    'sibling-test clock bindings and Date-mocked timers must not be reported',
+  )
+  assert.equal(
+    scanShortRealDeadlines([
+      { file: CLOCK_SCOPE_TEST_FILE, text: "test('virtual clock holder', () => {\n  const now = 5_000_000\n  assert.ok(now > 0)\n})\ntest('real clock sibling', () => {\n  const now = Date.now()\n  write({ expiresAt: now + 30 })\n})\n" },
+    ]).length,
+    1,
+    'a real Date.now() binding in a sibling test must still be caught',
+  )
+  const onlyNonDateMocked = scanShortRealDeadlines([
+    { file: MOCK_TIMEOUT_TEST_FILE, text: "test('only setTimeout mocked', (t) => {\n  t.mock.timers.enable({ apis: ['setTimeout'] })\n  write({ expiresAt: Date.now() + 30 })\n})\n" },
+  ])
+  assert.equal(onlyNonDateMocked.length, 1, 'Date.now stays real when mock.timers only mocks setTimeout: ' + JSON.stringify(onlyNonDateMocked))
+  assert.deepEqual(
+    scanShortRealDeadlines([
+      { file: PARAM_CLOCK_TEST_FILE, text: "function make(now = 5000) {\n  return { expiresAt: now + 30 }\n}\n" },
+      { file: PARAM_CLOCK_TEST_FILE, text: "function make(now) {\n  return { expiresAt: now + 30 }\n}\n" },
+    ]),
+    [],
+    'parameter clock bindings with literal or missing defaults must not crash or be reported as real clocks',
+  )
+  const mockOrderOffenders = scanShortRealDeadlines([
+    { file: MOCK_ORDER_BEFORE_TEST_FILE, text: "test('before mock', (t) => {\n  const expiresAt = Date.now() + 30\n  t.mock.timers.enable({ apis: ['Date'] })\n})\n" },
+    { file: MOCK_ORDER_RESET_TEST_FILE, text: "test('after reset', (t) => {\n  t.mock.timers.enable({ apis: ['Date'] })\n  t.mock.timers.reset()\n  const expiresAt = Date.now() + 30\n})\n" },
+  ])
+  assert.equal(mockOrderOffenders.length, 2, 'Date mock enabled after the expression or reset before it must be reported: ' + JSON.stringify(mockOrderOffenders))
+  assert.ok(mockOrderOffenders.some((line) => line.includes(MOCK_ORDER_BEFORE_TEST_FILE + ':2')))
+  assert.ok(mockOrderOffenders.some((line) => line.includes(MOCK_ORDER_RESET_TEST_FILE + ':4')))
+  assert.deepEqual(
+    scanShortRealDeadlines([
+      { file: MOCK_ORDER_OK_TEST_FILE, text: "test('after mock', (t) => {\n  t.mock.timers.enable({ apis: ['Date'] })\n  const expiresAt = Date.now() + 30\n})\n" },
+      { file: MOCK_ORDER_OK_TEST_FILE, text: "test('re-enabled mock', (t) => {\n  t.mock.timers.enable({ apis: ['Date'] })\n  t.mock.timers.reset()\n  t.mock.timers.enable({ apis: ['Date'] })\n  const expiresAt = Date.now() + 30\n})\n" },
+      { file: MOCK_ORDER_OK_TEST_FILE, text: "test('deferred reset', (t) => {\n  t.mock.timers.enable({ apis: ['Date'] })\n  t.after(() => t.mock.timers.reset())\n  const expiresAt = Date.now() + 30\n})\n" },
+    ]),
+    [],
+    'an active Date mock before the expression, re-enabled after reset, or reset only in t.after must pass',
+  )
+
+  const detectedBudgets = scanNarrowCloseBudgets([
+    { file: 'gateway-server/test/full-server.test.mjs', text: "test('close', async () => {\n  await startGateway(makeConfig(), { closeBudgetMs: 120, abortStepBudgetMs: 80 });\n});\n" },
+  ])
+  assert.equal(detectedBudgets.length, 1)
+  assert.ok(detectedBudgets[0].includes('gateway-server/test/full-server.test.mjs'), 'budget error must name the file: ' + detectedBudgets[0])
+  assert.ok(detectedBudgets[0].includes('450'), 'budget error must name the wider budget fix: ' + detectedBudgets[0])
+  assert.deepEqual(
+    scanNarrowCloseBudgets([
+      { file: 'gateway-server/test/full-server.test.mjs', text: "test('close', async () => {\n  await startGateway(makeConfig(), { closeBudgetMs: 450, abortStepBudgetMs: 180 });\n});\n" },
+    ]),
+    [],
+    'a 450ms close budget must pass',
+  )
+  const detectedConstantBudgets = scanNarrowCloseBudgets([
+    { file: 'gateway-server/test/full-server.test.mjs', text: "test('close', async () => {\n  const closeBudgetMs = 120;\n  await startGateway(makeConfig(), { closeBudgetMs });\n});\n" },
+    { file: 'gateway-server/test/full-server.test.mjs', text: "const CLOSE_BUDGET_MS = 120;\ntest('close', async () => {\n  await startGateway(makeConfig(), { closeBudgetMs: CLOSE_BUDGET_MS });\n});\n" },
+  ])
+  assert.equal(detectedConstantBudgets.length, 2, 'expected shorthand and identifier closeBudgetMs constants to be caught: ' + JSON.stringify(detectedConstantBudgets))
+  assert.ok(detectedConstantBudgets.every((line) => line.includes('gateway-server/test/full-server.test.mjs') && line.includes('120')))
+  assert.deepEqual(
+    scanNarrowCloseBudgets([
+      { file: 'gateway-server/test/full-server.test.mjs', text: "test('close', async () => {\n  const closeBudgetMs = 450;\n  await startGateway(makeConfig(), { closeBudgetMs });\n});\n" },
+      { file: 'gateway-server/test/full-server.test.mjs', text: "const CLOSE_BUDGET_MS = 450;\ntest('close', async () => {\n  await startGateway(makeConfig(), { closeBudgetMs: CLOSE_BUDGET_MS });\n});\n" },
+    ]),
+    [],
+    'wide close budget constants must pass',
+  )
+  assert.deepEqual(
+    scanNarrowCloseBudgets([
+      { file: PARAM_BUDGET_TEST_FILE, text: "function start(closeBudgetMs = 450) {\n  return { closeBudgetMs }\n}\n" },
+      { file: PARAM_BUDGET_TEST_FILE, text: "function start(closeBudgetMs) {\n  return { closeBudgetMs }\n}\n" },
+      { file: PARAM_BUDGET_TEST_FILE, text: "const closeBudgetMs = 120\nfunction start(closeBudgetMs = 450) {\n  return { closeBudgetMs }\n}\n" },
+    ]),
+    [],
+    'parameter budget bindings must not crash, and a 450 default shadows an outer 120',
+  )
+  const shadowedParamBudget = scanNarrowCloseBudgets([
+    { file: PARAM_BUDGET_TEST_FILE, text: "const closeBudgetMs = 450\nfunction start(closeBudgetMs = 120) {\n  return { closeBudgetMs }\n}\n" },
+  ])
+  assert.equal(shadowedParamBudget.length, 1, 'a parameter default 120 must shadow an outer 450 and be reported: ' + JSON.stringify(shadowedParamBudget))
+  assert.ok(shadowedParamBudget[0].includes(PARAM_BUDGET_TEST_FILE))
+
+  const detectedModes = scanBarePosixModeAssertions([
+    { file: 'gateway-server/test/store.test.mjs', text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\ntest('key mode', () => {\n  assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600)\n})\n" },
+  ])
+  assert.equal(detectedModes.length, 1)
+  assert.ok(detectedModes[0].includes('gateway-server/test/store.test.mjs'), 'mode error must name the file: ' + detectedModes[0])
+  assert.ok(detectedModes[0].includes("process.platform !== 'win32'"), 'mode error must name the win32 guard fix: ' + detectedModes[0])
+  assert.deepEqual(
+    scanBarePosixModeAssertions([
+      { file: 'gateway-server/test/store.test.mjs', text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\ntest('key mode', () => {\n  if (process.platform !== 'win32') {\n    assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600)\n  }\n})\n" },
+      { file: 'gateway-server/test/store.test.mjs', text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\nconst IS_WIN = process.platform === 'win32'\ntest('key mode', () => {\n  if (!IS_WIN) assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600)\n})\n" },
+    ]),
+    [],
+    'both per-test and top-level win32 guards must pass',
+  )
+  const mixedModeFile = scanBarePosixModeAssertions([
+    { file: MIXED_MODE_TEST_FILE, text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\nconst IS_WIN = process.platform === 'win32'\ntest('guarded', () => {\n  if (!IS_WIN) assert.equal(fs.statSync(guardedPath).mode & 0o777, 0o600)\n})\ntest('unguarded', () => {\n  assert.equal(fs.statSync(unGuardedPath).mode & 0o777, 0o600)\n})\n" },
+  ])
+  assert.equal(mixedModeFile.length, 1, 'one guarded test must not exempt a sibling unguarded test: ' + JSON.stringify(mixedModeFile))
+  assert.ok(mixedModeFile[0].includes(MIXED_MODE_TEST_FILE + ':8'), 'mode error must point at the unguarded sibling assertion: ' + mixedModeFile[0])
+  assert.deepEqual(
+    scanBarePosixModeAssertions([
+      { file: SKIP_MODE_TEST_FILE, text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\nconst IS_WIN = process.platform === 'win32'\ntest('skip win', { skip: IS_WIN }, () => {\n  assert.equal(fs.statSync(file).mode & 0o777, 0o600)\n})\n" },
+      { file: EARLY_RETURN_MODE_TEST_FILE, text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\ntest('early return', () => {\n  if (process.platform === 'win32') return\n  assert.equal(fs.statSync(file).mode & 0o777, 0o600)\n})\n" },
+    ]),
+    [],
+    'skip option and early-return win32 guards must pass',
+  )
+  const invalidPolarity = scanBarePosixModeAssertions([
+    { file: POLARITY_MODE_TEST_FILE, text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\nconst IS_WIN = process.platform === 'win32'\ntest('and early return', () => {\n  if (IS_WIN && !process.env.CI) return\n  assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600)\n})\n" },
+    { file: POLARITY_MODE_TEST_FILE, text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\nconst IS_WIN = process.platform === 'win32'\ntest('and skip', { skip: IS_WIN && !process.env.CI }, () => {\n  assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600)\n})\n" },
+    { file: POLARITY_MODE_TEST_FILE, text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\nconst IS_WIN = process.platform === 'win32'\ntest('or body', () => {\n  if (!IS_WIN || process.env.CI) {\n    assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600)\n  }\n})\n" },
+  ])
+  assert.equal(invalidPolarity.length, 3, 'compound platform guards must preserve polarity: ' + JSON.stringify(invalidPolarity))
+  assert.ok(invalidPolarity.every((line) => line.includes(POLARITY_MODE_TEST_FILE)))
+  assert.deepEqual(
+    scanBarePosixModeAssertions([
+      { file: POLARITY_MODE_TEST_FILE, text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\nconst IS_WIN = process.platform === 'win32'\ntest('or early return', () => {\n  if (IS_WIN || other) return\n  assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600)\n})\n" },
+      { file: POLARITY_MODE_TEST_FILE, text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\nconst IS_WIN = process.platform === 'win32'\ntest('and body', () => {\n  if (!IS_WIN && other) {\n    assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600)\n  }\n})\n" },
+    ]),
+    [],
+    'valid compound win32 guards must pass',
+  )
+
+  const inputs = testHygieneScanInputs()
+  const shortOffenders = scanShortRealDeadlines(inputs)
+  assert.deepEqual(shortOffenders, [], '发现小于 100ms 的真实墙钟微期限：\n  ' + shortOffenders.join('\n  '))
+  const budgetOffenders = scanNarrowCloseBudgets(inputs)
+  assert.deepEqual(budgetOffenders, [], '发现小于 300ms 的关停预算：\n  ' + budgetOffenders.join('\n  '))
+  const modeOffenders = scanBarePosixModeAssertions(inputs)
+  assert.deepEqual(modeOffenders, [], '发现缺少 win32 平台守卫的 POSIX 权限位断言：\n  ' + modeOffenders.join('\n  '))
+})
+
+// ---------------------------------------------------------------------------
+// ⑱ 跨平台原子写盘统一走 src/fs-atomic.ts：Windows 上覆盖已有目标时
+// renameSync 可能因杀毒/索引占用抛出 EPERM/EACCES/EBUSY，必须经
+// renameWithRetrySync / atomicWriteFileSync 的重试语义收口。
+// 扫描 src/ 所有非测试源文件，fs-atomic.ts 是唯一允许直接调用 renameSync 的实现者。
+// ---------------------------------------------------------------------------
+const EXAMPLE_STORE_FILE = ['src', 'example-store.ts'].join('/')
+const EXAMPLE_STRINGS_FILE = ['src', 'example-strings.ts'].join('/')
+const FS_MODULE_SPECIFIERS = new Set(['node:fs', 'fs'])
+
+function isFsModuleSpecifier(node) {
+  return ts.isStringLiteral(node) && FS_MODULE_SPECIFIERS.has(node.text)
+}
+
+function isFsRequireCall(node) {
+  const cur = unwrapParens(node)
+  return cur !== undefined
+    && ts.isCallExpression(cur)
+    && ts.isIdentifier(cur.expression)
+    && cur.expression.text === 'require'
+    && cur.arguments.length === 1
+    && isFsModuleSpecifier(cur.arguments[0])
+}
+
+function collectFsRenameBindings(sf) {
+  const fsBindings = new Set()
+  const renameAliases = new Set()
+
+  const visitImports = (node) => {
+    if (ts.isImportDeclaration(node) && isFsModuleSpecifier(node.moduleSpecifier)) {
+      const clause = node.importClause
+      if (clause !== undefined && !clause.isTypeOnly) {
+        if (clause.name !== undefined) fsBindings.add(clause.name.text)
+        const bindings = clause.namedBindings
+        if (bindings !== undefined) {
+          if (ts.isNamespaceImport(bindings)) {
+            fsBindings.add(bindings.name.text)
+          } else if (ts.isNamedImports(bindings)) {
+            for (const element of bindings.elements) {
+              if (element.isTypeOnly) continue
+              const imported = element.propertyName === undefined
+                ? element.name.text
+                : getPropertyNameText(element.propertyName)
+              if (imported === 'renameSync') renameAliases.add(element.name.text)
+            }
+          }
+        }
+      }
+    } else if (
+      ts.isImportEqualsDeclaration(node)
+      && !node.isTypeOnly
+      && ts.isExternalModuleReference(node.moduleReference)
+      && node.moduleReference.expression !== undefined
+      && isFsModuleSpecifier(node.moduleReference.expression)
+    ) {
+      fsBindings.add(node.name.text)
+    }
+    ts.forEachChild(node, visitImports)
+  }
+  ts.forEachChild(sf, visitImports)
+
+  const isFsModuleExpression = (expr) => {
+    const cur = unwrapParens(expr)
+    if (cur === undefined) return false
+    if (isFsRequireCall(cur)) return true
+    return ts.isIdentifier(cur) && fsBindings.has(cur.text)
+  }
+
+  const isFsRenameExpression = (expr) => {
+    const cur = unwrapParens(expr)
+    if (cur === undefined) return false
+    if (ts.isPropertyAccessExpression(cur) && cur.name.text === 'renameSync') {
+      return isFsModuleExpression(cur.expression)
+    }
+    if (
+      ts.isElementAccessExpression(cur)
+      && cur.argumentExpression !== undefined
+      && ts.isStringLiteral(cur.argumentExpression)
+      && cur.argumentExpression.text === 'renameSync'
+    ) {
+      return isFsModuleExpression(cur.expression)
+    }
+    return ts.isIdentifier(cur) && renameAliases.has(cur.text)
+  }
+
+  // 声明顺序任意且可有别名链，迭代到不动点。
+  let changed = true
+  while (changed) {
+    changed = false
+    const visitDecls = (node) => {
+      if (ts.isVariableDeclaration(node) && node.initializer !== undefined) {
+        const init = unwrapParens(node.initializer)
+        if (ts.isIdentifier(node.name)) {
+          const name = node.name.text
+          if (isFsModuleExpression(init) && !fsBindings.has(name)) {
+            fsBindings.add(name)
+            changed = true
+          }
+          if (isFsRenameExpression(init) && !renameAliases.has(name)) {
+            renameAliases.add(name)
+            changed = true
+          }
+        } else if (ts.isObjectBindingPattern(node.name) && isFsModuleExpression(init)) {
+          for (const element of node.name.elements) {
+            if (!ts.isBindingElement(element) || element.dotDotDotToken !== undefined) continue
+            if (!ts.isIdentifier(element.name)) continue
+            const imported = element.propertyName === undefined
+              ? element.name.text
+              : getPropertyNameText(element.propertyName)
+            if (imported === 'renameSync' && !renameAliases.has(element.name.text)) {
+              renameAliases.add(element.name.text)
+              changed = true
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, visitDecls)
+    }
+    ts.forEachChild(sf, visitDecls)
+  }
+
+  return { fsBindings, renameAliases }
+}
+
+function scanBareRenameSyncViolations(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    if (file === 'src/fs-atomic.ts') continue
+    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    const { renameAliases } = collectFsRenameBindings(sf)
+    const visit = (node) => {
+      if (ts.isCallExpression(node)) {
+        const callee = node.expression
+        const directRenameSync = (ts.isIdentifier(callee) && callee.text === 'renameSync')
+          || (ts.isPropertyAccessExpression(callee) && callee.name.text === 'renameSync')
+        const aliasedRenameSync = ts.isIdentifier(callee) && renameAliases.has(callee.text)
+        if (directRenameSync || aliasedRenameSync) {
+          const label = ts.isIdentifier(callee) && callee.text !== 'renameSync'
+            ? `经别名 ${callee.text} 调用`
+            : '直接调用'
+          offenders.push(
+            `${file}:${lineOf(sf, node)} ${label} renameSync：Windows 上覆盖已有目标会因占用抛出 EPERM/EACCES/EBUSY。`
+            + `请改用 src/fs-atomic.ts 的 renameWithRetrySync / atomicWriteFileSync 统一收口。`,
+          )
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+test('⑱ cross-platform atomic writes go through src/fs-atomic.ts (no bare renameSync in src)', () => {
+  const pastMistakes = [
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "import fs from 'node:fs'\nexport function save(tmp, dest) { fs.renameSync(tmp, dest) }\n",
+    },
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "import { renameSync } from 'node:fs'\nexport function save(tmp, dest) { renameSync(tmp, dest) }\n",
+    },
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "import { renameSync as moveFileSync } from 'node:fs'\nexport function save(tmp, dest) { moveFileSync(tmp, dest) }\n",
+    },
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "import { renameSync as moveFileSync } from 'fs'\nexport function save(tmp, dest) { moveFileSync(tmp, dest) }\n",
+    },
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "const { renameSync: move } = require('node:fs')\nexport function save(tmp, dest) { move(tmp, dest) }\n",
+    },
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "import fs from 'node:fs'\nconst { renameSync: move } = fs\nexport function save(tmp, dest) { move(tmp, dest) }\n",
+    },
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "import fs from 'node:fs'\nconst move = fs.renameSync\nexport function save(tmp, dest) { move(tmp, dest) }\n",
+    },
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "import * as fs from 'node:fs'\nconst move = fs.renameSync\nexport function save(tmp, dest) { move(tmp, dest) }\n",
+    },
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "const fs = require('node:fs')\nconst move = fs.renameSync\nexport function save(tmp, dest) { move(tmp, dest) }\n",
+    },
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "const move = require('fs').renameSync\nexport function save(tmp, dest) { move(tmp, dest) }\n",
+    },
+  ]
+  const detected = scanBareRenameSyncViolations(pastMistakes)
+  assert.equal(
+    detected.length,
+    pastMistakes.length,
+    `expected scanner to catch every direct and alias renameSync form, got: ${JSON.stringify(detected)}`,
+  )
+  for (const message of detected) {
+    assert.ok(message.includes(EXAMPLE_STORE_FILE), 'renameSync error must name the file: ' + message)
+    assert.ok(message.includes('src/fs-atomic.ts'), 'renameSync error must point at src/fs-atomic.ts: ' + message)
+    assert.ok(message.includes('renameWithRetrySync'), 'renameSync error must name renameWithRetrySync: ' + message)
+    assert.ok(message.includes('atomicWriteFileSync'), 'renameSync error must name atomicWriteFileSync: ' + message)
+  }
+  assert.ok(
+    detected.some((message) => message.includes('经别名 moveFileSync 调用')),
+    'alias error must name the alias: ' + JSON.stringify(detected),
+  )
+
+  assert.deepEqual(
+    scanBareRenameSyncViolations([
+      {
+        file: 'src/fs-atomic.ts',
+        text: "import { renameSync } from 'node:fs'\nexport function renameWithRetrySync(a, b) { renameSync(a, b) }\n",
+      },
+      {
+        file: EXAMPLE_STORE_FILE,
+        text: "import { atomicWriteFileSync, renameWithRetrySync } from './fs-atomic.js'\natomicWriteFileSync('a', 'b')\nrenameWithRetrySync('c', 'd')\n",
+      },
+      {
+        file: EXAMPLE_STRINGS_FILE,
+        text: "// fs.renameSync(tmp, dest) is mentioned only in a comment\nconst sample = 'renameSync(tmp, dest)'\n",
+      },
+      {
+        file: EXAMPLE_STORE_FILE,
+        text: "import { renameSync as moveFileSync } from './custom-fs.js'\nmoveFileSync('a', 'b')\n",
+      },
+      {
+        file: EXAMPLE_STORE_FILE,
+        text: "const { renameSync: move } = require('./custom-fs')\nmove('a', 'b')\n",
+      },
+      {
+        file: EXAMPLE_STORE_FILE,
+        text: "const custom = require('./custom-fs')\nconst move = custom.renameSync\nmove('a', 'b')\n",
+      },
+      {
+        file: EXAMPLE_STORE_FILE,
+        text: "function moveFileSync(a, b) {}\nmoveFileSync('a', 'b')\n",
+      },
+      {
+        file: EXAMPLE_STORE_FILE,
+        text: "const local = { renameSync(a, b) {} }\nconst { renameSync: move } = local\nmove('a', 'b')\n",
+      },
+    ]),
+    [],
+    'fs-atomic implementation/callers, non-fs modules, local helpers, and string/comment mentions must pass',
+  )
+
+  const inputs = srcFiles.map((file) => ({ file, text: read(file) }))
+  const offenders = scanBareRenameSyncViolations(inputs)
+  assert.deepEqual(
+    offenders,
+    [],
+    '发现绕过 src/fs-atomic.ts 的裸 renameSync：\n  ' + offenders.join('\n  '),
+  )
+})
+
+// ---------------------------------------------------------------------------
+// ⑲ 活跃文档断链与 docs/codebase-map.md 源码覆盖门禁。活跃文档是外部克隆的
+// 入口：引用不存在的本地文件或被 .gitignore 忽略的本地文件都会断链。扫描范围
+// 为 AGENTS.md、docs/testing.md、docs/release.md、docs/codebase-map.md；跳过
+// 围栏代码块、URL、锚点、占位符、lib/ 编译产物路径与根目录外路径。
+// ---------------------------------------------------------------------------
+const ACTIVE_DOCS = ['AGENTS.md', 'docs/testing.md', 'docs/release.md', 'docs/codebase-map.md']
+const DOC_FILE_EXTENSIONS = new Set([
+  'md', 'markdown', 'json', 'jsonc', 'yml', 'yaml',
+  'ts', 'tsx', 'mts', 'cts', 'mjs', 'cjs', 'js', 'jsx',
+  'css', 'html', 'svg', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'ico',
+  'txt', 'lock', 'toml', 'xml', 'tla', 'cfg', 'mmd', 'webmanifest',
+])
+const REQUIRED_CODEBASE_MAP_MODULES = [
+  'src/fs-atomic.ts',
+  'src/plain-object.ts',
+  'src/wizard/relay-probe.ts',
+  'src/telemetry/bridge-refusal.ts',
+  'src/client-data/desktop-onboarding.ts',
+  'src/client-data/remote-workspace-sidebar.ts',
+  'src/client/compat/conversation-header.ts',
+  'src/client/compat/host-contracts.ts',
+  'src/client/DesktopOnboardingPill.tsx',
+  'src/client/effects/remote-workspace-sidebar.ts',
+  'src/client/effects/session-panel-bridge.ts',
+  'src/client/mobile-workspace-list.ts',
+  'src/client/styles/remote-workspace-sidebar.css.ts',
+  'src/peer/edge-relay.ts',
+  'src/peer/invite.ts',
+  'src/peer/ws-client.ts',
+  'src/adapters/dsh-better-sidebar/index.ts',
+  'src/adapters/dsh-better-sidebar/methods.ts',
+  'src/adapters/dsh-better-sidebar/surface.ts',
+  'scripts/extract-dsh-host-surface.mjs',
+  'scripts/verify-pwa-ui.mjs',
+  'gateway-server/src/http/hostname.ts',
+  'gateway-server/src/plain-object.ts',
+]
+const ALLOWED_GROUPED_SRC_PATTERNS = ['src/client/**', 'src/cli/**']
+const FIXTURE_MISSING_DOC = ['docs', 'missing.md'].join('/')
+const FIXTURE_MISSING_FENCED_DOC = ['docs', 'missing-in-fence.md'].join('/')
+const FIXTURE_MISSING_SCRIPT = ['scripts', 'missing.mjs'].join('/')
+const FIXTURE_IGNORED_DOC = ['docs', 'SPEC.md'].join('/')
+const FIXTURE_NEW_SRC = ['src', 'example-new.ts'].join('/')
+const FIXTURE_DELETED_SRC = ['src', 'deleted.ts'].join('/')
+const FIXTURE_DOC_AGENTS = ['docs', 'AGENTS.md'].join('/')
+const FIXTURE_PEER_MUX = ['src', 'peer', 'mux.ts'].join('/')
+const FIXTURE_PEER_A = ['src', 'peer', 'a.ts'].join('/')
+const FIXTURE_WIZARD_ABC = ['src', 'wizard', 'abc.ts'].join('/')
+const FIXTURE_CLIENT_MOBILE_HOME = ['src', 'client', 'MobileHome.tsx'].join('/')
+const FIXTURE_CLIENT_GROUP_PATTERN = ['src', 'client', '**'].join('/')
+const FIXTURE_PEER_DIR = ['src', 'peer', ''].join('/')
+const FIXTURE_CLIENT_GROUP_DIR = ['src', 'client', ''].join('/')
+const FIXTURE_CLI_GROUP_DIR = ['src', 'cli', ''].join('/')
+
+function stripFencedCodeBlocks(text) {
+  const lines = text.split('\n')
+  let inFence = false
+  let fenceMarker = ''
+  return lines.map((line) => {
+    const match = /^\s*(`{3,}|~{3,})/.exec(line)
+    if (match) {
+      const marker = match[1][0]
+      if (!inFence) {
+        inFence = true
+        fenceMarker = marker
+      } else if (marker === fenceMarker) {
+        inFence = false
+        fenceMarker = ''
+      }
+      return ''
+    }
+    return inFence ? '' : line
+  }).join('\n')
+}
+
+function isExternalDocTarget(raw) {
+  const target = raw.trim()
+  return target === ''
+    || target.startsWith('#')
+    || target.startsWith('/')
+    || target.startsWith('~')
+    || /^(?:https?:|mailto:|data:|ftp:|file:)/i.test(target)
+    || target.includes('://')
+}
+
+function extractBacktickPathCandidates(content) {
+  if (/[*<>{}]|\.\.\.|\$/.test(content)) return []
+  const out = []
+  for (let rawPiece of content.split(/\s+|→|\+|、/)) {
+    let piece = rawPiece.trim().replace(/^[("'`]+|[)"'`,.;:：]+$/g, '')
+    if (!piece) continue
+    const hashAt = piece.indexOf('#')
+    if (hashAt !== -1) piece = piece.slice(0, hashAt)
+    if (!piece || isExternalDocTarget(piece)) continue
+    if (piece.startsWith('lib/') || piece === 'lib') continue
+    if (piece.startsWith('.git/')) continue
+    if (/[()[\]"'=]/.test(piece)) continue
+    if (/^\.[A-Za-z0-9.]+$/.test(piece) && !fs.existsSync(path.join(root, piece))) continue
+    const ext = path.posix.extname(piece).slice(1).toLowerCase()
+    if (!ext || !DOC_FILE_EXTENSIONS.has(ext)) continue
+    out.push(piece)
+  }
+  return out
+}
+
+function resolveDocReference(docRel, raw, { alwaysRelative = false } = {}) {
+  let ref = raw.trim()
+  if (ref.startsWith('<') && ref.endsWith('>')) ref = ref.slice(1, -1).trim()
+  if (isExternalDocTarget(ref)) return null
+  const hashAt = ref.indexOf('#')
+  if (hashAt !== -1) ref = ref.slice(0, hashAt)
+  if (!ref) return null
+  const docDir = path.posix.dirname(docRel.split(path.sep).join('/'))
+  const relative = alwaysRelative || ref.startsWith('./') || ref.startsWith('../')
+  const joined = relative ? path.posix.join(docDir, ref) : ref
+  const normalized = path.posix.normalize(joined).replace(/^\.\//, '')
+  if (!normalized || normalized === '.' || normalized.startsWith('..') || normalized.startsWith('/')) return null
+  return normalized
+}
+
+function parseDocLocalReferences(docRel, text) {
+  const stripped = stripFencedCodeBlocks(text)
+  const refs = []
+  stripped.split('\n').forEach((line, index) => {
+    const lineNo = index + 1
+    const linkRe = /!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g
+    let linkMatch
+    while ((linkMatch = linkRe.exec(line)) !== null) {
+      const rel = resolveDocReference(docRel, linkMatch[1], { alwaysRelative: true })
+      if (rel) refs.push({ doc: docRel, line: lineNo, raw: linkMatch[1], rel })
+    }
+    const codeRe = /`([^`\n]+)`/g
+    let codeMatch
+    while ((codeMatch = codeRe.exec(line)) !== null) {
+      for (const raw of extractBacktickPathCandidates(codeMatch[1])) {
+        const rel = resolveDocReference(docRel, raw)
+        if (rel) refs.push({ doc: docRel, line: lineNo, raw, rel })
+      }
+    }
+  })
+  return refs
+}
+
+function gitIgnoredPaths(relPaths) {
+  const unique = [...new Set(relPaths)]
+  if (unique.length === 0) return new Set()
+  const result = spawnSync('git', ['check-ignore', '--no-index', '--stdin', '-z'], {
+    cwd: root,
+    input: `${unique.join('\0')}\0`,
+    encoding: 'utf8',
+  })
+  if (result.error) throw result.error
+  if (result.status !== 0 && result.status !== 1) {
+    throw new Error(`git check-ignore failed (${result.status}): ${result.stderr}`)
+  }
+  return new Set((result.stdout || '').split('\0').filter(Boolean))
+}
+
+function auditDocLocalReferences(docRel, text) {
+  const refs = parseDocLocalReferences(docRel, text)
+  const ignored = gitIgnoredPaths(refs.map((ref) => ref.rel))
+  const missing = []
+  const ignoredHits = []
+  for (const ref of refs) {
+    if (ignored.has(ref.rel)) ignoredHits.push(`${ref.doc}:${ref.line} -> ${ref.rel}`)
+    const full = path.join(root, ...ref.rel.split('/'))
+    let existsFile = false
+    try { existsFile = fs.statSync(full).isFile() } catch {}
+    if (!existsFile) missing.push(`${ref.doc}:${ref.line} -> ${ref.rel} (raw: ${ref.raw})`)
+  }
+  return { refs, missing, ignored: ignoredHits }
+}
+
+function codebaseMapDirPatterns(mapText) {
+  const stripped = stripFencedCodeBlocks(mapText)
+  const patterns = new Set()
+  const codeRe = /`([^`\n]+)`/g
+  let match
+  while ((match = codeRe.exec(stripped)) !== null) {
+    for (const raw of match[1].split(/\s+|→|\+|、/)) {
+      const token = raw.trim()
+      if (!ALLOWED_GROUPED_SRC_PATTERNS.includes(token)) continue
+      patterns.add(token.slice(0, -2))
+    }
+  }
+  return [...patterns]
+}
+
+function findUnregisteredSrcFiles(mapText, fileList) {
+  const refs = parseDocLocalReferences('docs/codebase-map.md', mapText)
+  const registered = new Set(refs.filter((ref) => ref.rel.startsWith('src/')).map((ref) => ref.rel))
+  const dirPrefixes = codebaseMapDirPatterns(mapText)
+  return fileList
+    .filter((file) => !registered.has(file) && !dirPrefixes.some((prefix) => file.startsWith(prefix)))
+    .sort()
+}
+
+test('⑲ active docs reference existing non-ignored local files', () => {
+  const syntheticDoc = [
+    '### synthetic',
+    '不存在的文件：`' + FIXTURE_MISSING_DOC + '`、[link](../' + FIXTURE_MISSING_SCRIPT + ')、`missing-root.json`。',
+    '被忽略的文件：`' + FIXTURE_IGNORED_DOC + '`。',
+    '```sh',
+    'cat ' + FIXTURE_MISSING_FENCED_DOC,
+    '```',
+    '合法引用：`./testing.md`、`package.json`、`test/<file>`、`test/*.test.cjs`、`lib/index.js`、`src/client/**`、`https://example.com/a.md`。',
+  ].join('\n')
+  const synthetic = auditDocLocalReferences('docs/testing.md', syntheticDoc)
+  assert.ok(synthetic.missing.some((hit) => hit.includes(FIXTURE_MISSING_DOC)), 'missing-doc reference must be reported')
+  assert.ok(synthetic.missing.some((hit) => hit.includes(FIXTURE_MISSING_SCRIPT)), 'relative markdown link must be reported')
+  assert.ok(synthetic.missing.some((hit) => hit.includes('missing-root.json')), 'missing root file must be reported')
+  assert.ok(synthetic.ignored.some((hit) => hit.includes(FIXTURE_IGNORED_DOC)), 'ignored file reference must be reported')
+  assert.ok(!synthetic.missing.some((hit) => hit.includes(FIXTURE_MISSING_FENCED_DOC)), 'fenced code block references must be skipped')
+  assert.ok(!synthetic.missing.some((hit) => hit.includes('-> docs/testing.md')), 'valid ./testing.md must pass')
+  assert.ok(!synthetic.missing.some((hit) => hit.includes('-> package.json')), 'valid root package.json must pass')
+  assert.ok(!synthetic.missing.some((hit) => hit.includes('example.com')), 'URLs must be skipped')
+
+  const valid = auditDocLocalReferences('docs/testing.md', '合法引用：`./testing.md`、`package.json`、`test/<file>`。\n')
+  assert.deepEqual(valid.missing, [])
+  assert.deepEqual(valid.ignored, [])
+
+  const linkOk = auditDocLocalReferences('docs/release.md', '相对链接：[测试](testing.md)\n')
+  assert.deepEqual(linkOk.missing, [], 'Markdown 链接必须相对文档目录解析：docs/release.md 的 testing.md 指向 docs/testing.md')
+  const linkBad = auditDocLocalReferences('docs/release.md', '错误相对链接：[错](AGENTS.md)\n')
+  assert.ok(
+    linkBad.missing.some((hit) => hit.includes('-> ' + FIXTURE_DOC_AGENTS)),
+    'Markdown 链接不得回退仓根，错误链接必须按文档目录解析并报错：' + JSON.stringify(linkBad.missing),
+  )
+
+  const realMissing = []
+  const realIgnored = []
+  for (const doc of ACTIVE_DOCS) {
+    const result = auditDocLocalReferences(doc, read(doc))
+    realMissing.push(...result.missing)
+    realIgnored.push(...result.ignored)
+  }
+  assert.deepEqual(
+    realIgnored,
+    [],
+    '活跃文档引用了被 .gitignore 忽略的本地文件，外部克隆会断链：\n  ' + realIgnored.join('\n  '),
+  )
+  assert.deepEqual(
+    realMissing,
+    [],
+    '活跃文档引用了不存在的本地文件：\n  ' + realMissing.join('\n  '),
+  )
+})
+
+test('⑲ docs/codebase-map.md covers src files and has no dead paths', () => {
+  const mapText = read('docs/codebase-map.md')
+  const mapAudit = auditDocLocalReferences('docs/codebase-map.md', mapText)
+  assert.deepEqual(
+    mapAudit.ignored,
+    [],
+    'docs/codebase-map.md 引用了被 .gitignore 忽略的本地文件：\n  ' + mapAudit.ignored.join('\n  '),
+  )
+  assert.deepEqual(
+    mapAudit.missing,
+    [],
+    'docs/codebase-map.md 引用了不存在的本地路径：\n  ' + mapAudit.missing.join('\n  '),
+  )
+
+  const unregistered = findUnregisteredSrcFiles(mapText, srcFiles)
+  assert.deepEqual(
+    unregistered,
+    [],
+    'docs/codebase-map.md 漏登记以下非测试 src 源码文件：\n  ' + unregistered.join('\n  '),
+  )
+
+  const registered = new Set(mapAudit.refs.map((ref) => ref.rel))
+  const missingRequired = REQUIRED_CODEBASE_MAP_MODULES.filter((file) => !registered.has(file))
+  assert.deepEqual(
+    missingRequired,
+    [],
+    '以下新模块必须在 docs/codebase-map.md 显式登记：\n  ' + missingRequired.join('\n  '),
+  )
+
+  assert.deepEqual(
+    findUnregisteredSrcFiles('| `package.json` | x |\n', [FIXTURE_NEW_SRC]),
+    [FIXTURE_NEW_SRC],
+    '漏登记的顶层新模块必须被发现',
+  )
+  const deadMap = '| `' + FIXTURE_DELETED_SRC + '` | 已删除模块 |\n'
+  const deadAudit = auditDocLocalReferences('docs/codebase-map.md', deadMap)
+  assert.ok(deadAudit.missing.some((hit) => hit.includes(FIXTURE_DELETED_SRC)), '已删除路径必须被发现')
+  assert.deepEqual(
+    findUnregisteredSrcFiles('| `' + FIXTURE_NEW_SRC + '` | 新模块 |\n', [FIXTURE_NEW_SRC]),
+    [],
+    '已登记的模块必须放行',
+  )
+
+  assert.deepEqual(
+    codebaseMapDirPatterns(mapText).sort(),
+    [FIXTURE_CLIENT_GROUP_DIR, FIXTURE_CLI_GROUP_DIR].sort(),
+    '仅 src/client/** 与 src/cli/** 允许作为显式分组登记并授予递归覆盖',
+  )
+
+  const mapWithoutMux = mapText.replaceAll(FIXTURE_PEER_MUX, '')
+  assert.ok(mapWithoutMux.includes(FIXTURE_PEER_DIR), '测试前提：地图仍保留普通目录提及 ' + FIXTURE_PEER_DIR)
+  const afterMuxRemoval = findUnregisteredSrcFiles(mapWithoutMux, srcFiles)
+  assert.ok(
+    afterMuxRemoval.includes(FIXTURE_PEER_MUX),
+    '普通目录提及不得授予递归覆盖：删掉 ' + FIXTURE_PEER_MUX + ' 的显式登记必须报错',
+  )
+  const extraSrcFiles = findUnregisteredSrcFiles(mapText, [...srcFiles, FIXTURE_PEER_A, FIXTURE_WIZARD_ABC])
+  assert.ok(extraSrcFiles.includes(FIXTURE_PEER_A), '未登记的 ' + FIXTURE_PEER_A + ' 必须报错')
+  assert.ok(extraSrcFiles.includes(FIXTURE_WIZARD_ABC), '未登记的 ' + FIXTURE_WIZARD_ABC + ' 必须报错')
+  const mapWithoutClientGlob = mapText.replaceAll(FIXTURE_CLIENT_GROUP_PATTERN, '')
+  const afterClientGlobRemoval = findUnregisteredSrcFiles(mapWithoutClientGlob, srcFiles)
+  assert.ok(
+    afterClientGlobRemoval.includes(FIXTURE_CLIENT_MOBILE_HOME),
+    '删除 ' + FIXTURE_CLIENT_GROUP_PATTERN + ' 分组后，未逐一登记的 src/client 源码必须报错',
+  )
 })

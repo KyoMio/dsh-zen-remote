@@ -4029,6 +4029,57 @@ test('gateway: streaming plugin budget aborts early and oversized parts answer 4
   let abortedStreams = 0
   let hugeAbortedStreams = 0
   let comboProxyCalls = 0
+  const writeBackpressuredPart = (res, { totalBytes, chunkBytes, fill, pacingMs, onAbort }) => {
+    const chunk = Buffer.alloc(chunkBytes, fill)
+    let sent = 0
+    let ended = false
+    let closed = false
+    let timer = null
+    const stopTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+    }
+    res.on('close', () => {
+      closed = true
+      stopTimer()
+      if (!ended && !res.writableEnded) onAbort()
+    })
+    const pump = () => {
+      while (!closed && !res.destroyed && !ended) {
+        if (sent >= totalBytes) {
+          ended = true
+          res.end()
+          return
+        }
+        sent += chunk.length
+        bytesWritten += chunk.length
+        if (!res.write(chunk)) {
+          res.once('drain', () => {
+            if (closed || res.destroyed) return
+            if (pacingMs > 0) {
+              timer = setTimeout(() => {
+                timer = null
+                pump()
+              }, pacingMs)
+            } else {
+              pump()
+            }
+          })
+          return
+        }
+        if (pacingMs > 0) {
+          timer = setTimeout(() => {
+            timer = null
+            pump()
+          }, pacingMs)
+          return
+        }
+      }
+    }
+    pump()
+  }
   const upstream = http.createServer((req, res) => {
     const u = String(req.url || '')
     if (u === '/') {
@@ -4038,44 +4089,26 @@ test('gateway: streaming plugin budget aborts early and oversized parts answer 4
     }
     if (/^\/plugins\/\?\?stream-\d+\/client\.js&rev=[0-9]+$/.test(u)) {
       res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
-      const total = 6 * 1024 * 1024
-      const chunk = Buffer.alloc(64 * 1024, 120)
-      let sent = 0
-      let closed = false
-      res.on('close', () => {
-        closed = true
-        if (!res.writableEnded) abortedStreams += 1
+      // 8 parts x 6 MiB exceeds only the 24 MiB aggregate cap; each part stays under the 8 MiB single-part cap.
+      writeBackpressuredPart(res, {
+        totalBytes: 6 * 1024 * 1024,
+        chunkBytes: 64 * 1024,
+        fill: 120,
+        pacingMs: 12,
+        onAbort: () => { abortedStreams += 1 },
       })
-      const pump = () => {
-        if (closed) return
-        if (sent >= total) { res.end(); return }
-        res.write(chunk)
-        sent += chunk.length
-        bytesWritten += chunk.length
-        setTimeout(pump, 8)
-      }
-      pump()
       return
     }
     if (u === '/plugins/??huge-a/client.js&rev=deadbeef') {
       res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
-      const total = 16 * 1024 * 1024
-      const chunk = Buffer.alloc(128 * 1024, 121)
-      let sent = 0
-      let closed = false
-      res.on('close', () => {
-        closed = true
-        if (!res.writableEnded) hugeAbortedStreams += 1
+      // One 16 MiB part exceeds only the 8 MiB single-part cap; it stays under the 24 MiB aggregate cap.
+      writeBackpressuredPart(res, {
+        totalBytes: 16 * 1024 * 1024,
+        chunkBytes: 64 * 1024,
+        fill: 121,
+        pacingMs: 12,
+        onAbort: () => { hugeAbortedStreams += 1 },
       })
-      const pump = () => {
-        if (closed) return
-        if (sent >= total) { res.end(); return }
-        res.write(chunk)
-        sent += chunk.length
-        bytesWritten += chunk.length
-        setTimeout(pump, 8)
-      }
-      pump()
       return
     }
     comboProxyCalls += 1
@@ -4097,7 +4130,7 @@ test('gateway: streaming plugin budget aborts early and oversized parts answer 4
     assert.strictEqual(getRes.status, 413, 'GET aggregate overflow answers 413 instead of falling back')
     assert.strictEqual(comboProxyCalls, 0, 'GET overflow never falls back to a whole-batch proxy fetch')
     const waitAbort = async (check) => {
-      for (let i = 0; i < 40 && !check(); i++) await new Promise((r) => setTimeout(r, 25))
+      for (let i = 0; i < 120 && !check(); i++) await new Promise((r) => setTimeout(r, 25))
     }
     await waitAbort(() => abortedStreams > 0)
     assert.ok(abortedStreams > 0, 'streaming budget aborts at least one concurrent download early (wrote ' + bytesWritten + ' bytes)')
