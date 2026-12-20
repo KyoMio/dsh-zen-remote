@@ -2176,10 +2176,13 @@ test('fast 200ms follow-up RTT probe promotes under cap=300 without waiting 5s k
   await waitFor(() => mgrB.peerState(identityA.nodeId)?.state === 'direct', 'both punch managers direct')
   await sleep(30)
 
-  // Even if initiator's immediate PING hit the cipher-derivation race, two 220ms virtual ticks (<500ms << 5000ms keepalive) complete both RTT samples and promote to lan
-  clock.advance(220)
-  await sleep(30)
-  clock.advance(220)
+  // Step in 50ms virtual ticks (<500ms total << 5000ms keepalive) so an in-flight UDP
+  // PING/PONG never jumps past the 210ms (cap*0.7) promote threshold on slow runners.
+  for (let stepped = 0; stepped < 480; stepped += 50) {
+    if (engine.status().peers[0]?.path === 'lan') break
+    clock.advance(50)
+    await sleep(15)
+  }
   await waitFor(() => engine.status().peers[0]?.path === 'lan', 'promoted within <500ms virtual time via fast follow-up probe')
 
   // Peer stays on WS for 2500ms (> old 400ms, < new 6000ms cap-aware grace): must absorb WS traffic without bouncing back to relay
