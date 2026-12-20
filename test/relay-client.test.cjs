@@ -2876,8 +2876,8 @@ test('T3 openStream: firstFrameTimeoutMs aborts ping-only streams without renewa
       getServerUrl: () => 'http://127.0.0.1:1',
       getToken: () => 'tok',
       requestTimeoutMs: 250,
-      idleTimeoutMs: 800,
-      firstFrameTimeoutMs: 250,
+      idleTimeoutMs: 500,
+      firstFrameTimeoutMs: 180,
       infoRefreshMs: 0,
       fetchImpl: async (url, init) => {
         if (String(url).endsWith('/v1/handshake')) {
@@ -2887,17 +2887,17 @@ test('T3 openStream: firstFrameTimeoutMs aborts ping-only streams without renewa
           start(controller) {
             const t1 = setTimeout(() => {
               if (!init?.signal?.aborted) controller.enqueue(Buffer.from(JSON.stringify({ type: 'frame', frame: { n: 1 } }) + '\n'))
-            }, 20)
+            }, 30)
             const t2 = setTimeout(() => {
               if (!init?.signal?.aborted) controller.enqueue(Buffer.from(JSON.stringify({ type: 'ping' }) + '\n'))
-            }, 80)
+            }, 150)
             const t3 = setTimeout(() => {
               if (!init?.signal?.aborted) {
                 controller.enqueue(Buffer.from(JSON.stringify({ type: 'frame', frame: { n: 2 } }) + '\n'))
                 controller.enqueue(Buffer.from(JSON.stringify({ type: 'end' }) + '\n'))
                 controller.close()
               }
-            }, 180)
+            }, 300)
             init?.signal?.addEventListener('abort', () => {
               clearTimeout(t1); clearTimeout(t2); clearTimeout(t3)
               try { controller.error(new Error('aborted')) } catch {}

@@ -2132,23 +2132,310 @@ function parseTestHygieneSource(file, text) {
   return { file, text, lines: text.split('\n'), sf }
 }
 
+const directBindingCache = new WeakMap()
+
+function getPropertyNameText(name) {
+  if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) return name.text
+  return null
+}
+
+function scopeStatements(container) {
+  if (
+    ts.isSourceFile(container)
+    || ts.isBlock(container)
+    || ts.isModuleBlock(container)
+    || ts.isCaseClause(container)
+    || ts.isDefaultClause(container)
+  ) return container.statements
+  return null
+}
+
+function directScopeBindings(container) {
+  let bindings = directBindingCache.get(container)
+  if (bindings !== undefined) return bindings
+  bindings = new Map()
+  const statements = scopeStatements(container)
+  if (statements !== null) {
+    const addList = (list) => {
+      for (const decl of list.declarations) {
+        if (ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name)) {
+          bindings.set(decl.name.text, decl)
+        }
+      }
+    }
+    for (const stmt of statements) {
+      if (ts.isVariableStatement(stmt)) addList(stmt.declarationList)
+      else if (
+        (ts.isForStatement(stmt) || ts.isForOfStatement(stmt) || ts.isForInStatement(stmt))
+        && stmt.initializer !== undefined
+        && ts.isVariableDeclarationList(stmt.initializer)
+      ) addList(stmt.initializer)
+    }
+  }
+  directBindingCache.set(container, bindings)
+  return bindings
+}
+
+function findLexicalBinding(name, useNode) {
+  let cur = useNode
+  while (cur !== undefined) {
+    if (scopeStatements(cur) !== null) {
+      const decl = directScopeBindings(cur).get(name)
+      if (decl !== undefined) return decl
+    }
+    cur = cur.parent
+  }
+  return null
+}
+
+function resolveNumericConstant(node, useNode = node, seen = new Set()) {
+  const cur = unwrapParens(node)
+  if (cur === undefined) return null
+  const literal = numericLiteralValue(cur)
+  if (literal !== null) return literal
+  if (ts.isPrefixUnaryExpression(cur) && cur.operator === ts.SyntaxKind.MinusToken) {
+    const inner = resolveNumericConstant(cur.operand, useNode, seen)
+    return inner === null ? null : -inner
+  }
+  if (ts.isIdentifier(cur)) {
+    const decl = findLexicalBinding(cur.text, useNode)
+    if (decl === undefined || decl.initializer === undefined || seen.has(decl)) return null
+    seen.add(decl)
+    const value = resolveNumericConstant(decl.initializer, decl, seen)
+    seen.delete(decl)
+    return value
+  }
+  return null
+}
+
+function isProcessPlatformAccess(node) {
+  const cur = unwrapParens(node)
+  return cur !== undefined
+    && ts.isPropertyAccessExpression(cur)
+    && ts.isIdentifier(cur.expression)
+    && cur.expression.text === 'process'
+    && ts.isIdentifier(cur.name)
+    && cur.name.text === 'platform'
+}
+
+function isWin32StringLiteral(node) {
+  const cur = unwrapParens(node)
+  return cur !== undefined && ts.isStringLiteral(cur) && cur.text === 'win32'
+}
+
+function flipConditionKind(kind) {
+  if (kind === 'win') return 'not-win'
+  if (kind === 'not-win') return 'win'
+  return null
+}
+
+function platformConditionKind(node, seen = new Set()) {
+  const cur = unwrapParens(node)
+  if (cur === undefined) return null
+  if (ts.isPrefixUnaryExpression(cur) && cur.operator === ts.SyntaxKind.ExclamationToken) {
+    return flipConditionKind(platformConditionKind(cur.operand, seen))
+  }
+  if (ts.isIdentifier(cur)) {
+    const decl = findLexicalBinding(cur.text, cur)
+    if (decl === undefined || decl.initializer === undefined || seen.has(decl)) return null
+    seen.add(decl)
+    const kind = platformConditionKind(decl.initializer, seen)
+    seen.delete(decl)
+    return kind
+  }
+  if (ts.isBinaryExpression(cur)) {
+    const op = cur.operatorToken.kind
+    if (op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken) {
+      return (isProcessPlatformAccess(cur.left) && isWin32StringLiteral(cur.right))
+        || (isProcessPlatformAccess(cur.right) && isWin32StringLiteral(cur.left)) ? 'win' : null
+    }
+    if (op === ts.SyntaxKind.ExclamationEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken) {
+      return (isProcessPlatformAccess(cur.left) && isWin32StringLiteral(cur.right))
+        || (isProcessPlatformAccess(cur.right) && isWin32StringLiteral(cur.left)) ? 'not-win' : null
+    }
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken) {
+      const left = platformConditionKind(cur.left, seen)
+      const right = platformConditionKind(cur.right, seen)
+      if (left !== null && right !== null && left === right) return left
+      if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+        if (left === 'win' && right === 'not-win') return null
+        if (right === 'win' && left === 'not-win') return null
+        if (left === 'not-win' || right === 'not-win') return 'not-win'
+        if (left === 'win' || right === 'win') return 'win'
+      }
+      return null
+    }
+  }
+  return null
+}
+
+function statementAlwaysExits(stmt) {
+  if (stmt === undefined) return false
+  if (
+    ts.isReturnStatement(stmt)
+    || ts.isThrowStatement(stmt)
+    || ts.isContinueStatement(stmt)
+    || ts.isBreakStatement(stmt)
+  ) return true
+  if (ts.isBlock(stmt)) return stmt.statements.some((inner) => statementAlwaysExits(inner))
+  if (ts.isExpressionStatement(stmt) && ts.isCallExpression(stmt.expression)) {
+    const callee = stmt.expression.expression
+    if (
+      ts.isPropertyAccessExpression(callee)
+      && ts.isIdentifier(callee.expression)
+      && callee.expression.text === 'process'
+      && (callee.name.text === 'exit' || callee.name.text === 'abort')
+    ) return true
+  }
+  return false
+}
+
+function nodeWithin(node, ancestor) {
+  let cur = node
+  while (cur !== undefined) {
+    if (cur === ancestor) return true
+    cur = cur.parent
+  }
+  return false
+}
+
+function hasControlFlowPlatformGuard(node) {
+  let parent = node.parent
+  while (parent !== undefined) {
+    if (ts.isIfStatement(parent)) {
+      const kind = platformConditionKind(parent.expression)
+      if (kind === 'not-win' && nodeWithin(node, parent.thenStatement)) return true
+      if (kind === 'win' && parent.elseStatement !== undefined && nodeWithin(node, parent.elseStatement)) return true
+    } else if (ts.isConditionalExpression(parent)) {
+      const kind = platformConditionKind(parent.condition)
+      if (kind === 'not-win' && nodeWithin(node, parent.whenTrue)) return true
+      if (kind === 'win' && nodeWithin(node, parent.whenFalse)) return true
+    }
+    parent = parent.parent
+  }
+  return false
+}
+
+function hasEarlyExitPlatformGuard(node) {
+  let child = node
+  let parent = node.parent
+  while (parent !== undefined) {
+    const statements = scopeStatements(parent)
+    if (statements !== null) {
+      const index = statements.indexOf(child)
+      for (let i = 0; i < index; i += 1) {
+        const prev = statements[i]
+        if (
+          ts.isIfStatement(prev)
+          && prev.elseStatement === undefined
+          && platformConditionKind(prev.expression) === 'win'
+          && statementAlwaysExits(prev.thenStatement)
+        ) return true
+      }
+    }
+    child = parent
+    parent = parent.parent
+  }
+  return false
+}
+
+function isSuiteCallExpression(expr) {
+  if (ts.isIdentifier(expr)) {
+    return expr.text === 'test' || expr.text === 'it' || expr.text === 'describe' || expr.text === 'suite'
+  }
+  if (ts.isPropertyAccessExpression(expr)) return isSuiteCallExpression(expr.expression)
+  return false
+}
+
+function callHasWinSkip(call) {
+  for (const arg of call.arguments) {
+    if (!ts.isObjectLiteralExpression(arg)) continue
+    for (const prop of arg.properties) {
+      if (ts.isPropertyAssignment(prop) && getPropertyNameText(prop.name) === 'skip') {
+        if (platformConditionKind(prop.initializer) === 'win') return true
+      } else if (ts.isShorthandPropertyAssignment(prop) && prop.name.text === 'skip') {
+        if (platformConditionKind(prop.name) === 'win') return true
+      }
+    }
+  }
+  return false
+}
+
+function hasWinSkipGuard(node) {
+  let cur = node.parent
+  while (cur !== undefined) {
+    if (ts.isCallExpression(cur) && isSuiteCallExpression(cur.expression) && callHasWinSkip(cur)) return true
+    cur = cur.parent
+  }
+  return false
+}
+
+function timersEnableCallMocksDate(call) {
+  if (!ts.isCallExpression(call)) return false
+  const callee = call.expression
+  if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'enable') return false
+  const owner = callee.expression
+  if (!ts.isPropertyAccessExpression(owner) || owner.name.text !== 'timers') return false
+  if (call.arguments.length === 0) return true
+  const options = unwrapParens(call.arguments[0])
+  if (options === undefined) return true
+  if (!ts.isObjectLiteralExpression(options)) return false
+  let apisProp = null
+  for (const prop of options.properties) {
+    if (
+      (ts.isPropertyAssignment(prop) || ts.isShorthandPropertyAssignment(prop))
+      && getPropertyNameText(prop.name) === 'apis'
+    ) {
+      apisProp = prop
+      break
+    }
+  }
+  if (apisProp === null) return true
+  let apisNode = ts.isPropertyAssignment(apisProp) ? apisProp.initializer : apisProp.name
+  apisNode = unwrapParens(apisNode)
+  if (apisNode !== undefined && ts.isIdentifier(apisNode)) {
+    const decl = findLexicalBinding(apisNode.text, apisNode)
+    if (decl !== undefined && decl.initializer !== undefined) apisNode = unwrapParens(decl.initializer)
+  }
+  if (apisNode === undefined || !ts.isArrayLiteralExpression(apisNode)) return false
+  return apisNode.elements.some((el) => ts.isStringLiteral(el) && el.text === 'Date')
+}
+
+function testMocksDateNow(node) {
+  const testCall = enclosingTestCall(node)
+  if (testCall === null) return false
+  let mocked = false
+  const visit = (child) => {
+    if (mocked) return
+    if (ts.isCallExpression(child) && timersEnableCallMocksDate(child)) {
+      mocked = true
+      return
+    }
+    ts.forEachChild(child, visit)
+  }
+  ts.forEachChild(testCall, visit)
+  return mocked
+}
+
+function expressionIsRealDateNow(node, seen = new Set()) {
+  const cur = unwrapParens(node)
+  if (cur === undefined) return false
+  if (isDateNowCall(cur)) return true
+  if (ts.isIdentifier(cur)) {
+    const decl = findLexicalBinding(cur.text, cur)
+    if (decl === undefined || decl.initializer === undefined || seen.has(decl)) return false
+    seen.add(decl)
+    const result = expressionIsRealDateNow(decl.initializer, seen)
+    seen.delete(decl)
+    return result
+  }
+  return false
+}
+
 function scanShortRealDeadlines(files) {
   const offenders = []
   for (const { file, text } of files) {
     const { sf, lines } = parseTestHygieneSource(file, text)
-    const realClockAliases = new Set()
-    const collectAliases = (node) => {
-      if (
-        ts.isVariableDeclaration(node)
-        && ts.isIdentifier(node.name)
-        && node.initializer !== undefined
-        && isDateNowCall(node.initializer)
-      ) {
-        realClockAliases.add(node.name.text)
-      }
-      ts.forEachChild(node, collectAliases)
-    }
-    ts.forEachChild(sf, collectAliases)
     const reported = new Set()
     const visit = (node) => {
       if (
@@ -2158,20 +2445,21 @@ function scanShortRealDeadlines(files) {
         const offset = numericLiteralValue(node.right)
         if (offset !== null && offset > 0 && offset < 100) {
           const left = unwrapParens(node.left)
-          const directRealClock = isDateNowCall(left)
-          const usesRealClock = directRealClock
-            || (ts.isIdentifier(left) && realClockAliases.has(left.text) && isMicroDeadlineContext(node))
+          const usesRealClock = isDateNowCall(left)
+            || (ts.isIdentifier(left) && isMicroDeadlineContext(node) && expressionIsRealDateNow(left))
           if (usesRealClock) {
-            const line = lineOf(sf, node)
-            const exempted = (lines[line - 1] ?? '').match(SHORT_REAL_DEADLINE_GUARD_MARKER_RE)
-              || (line >= 2 && SHORT_REAL_DEADLINE_GUARD_MARKER_RE.test(lines[line - 2] ?? ''))
-            if (!exempted && !reported.has(line)) {
-              reported.add(line)
-              offenders.push(
-                `${file}:${line} 真实 Date.now() + ${offset}ms 是小于 100ms 的微期限：CI 事件循环暂停会让状态在构造后立即过期。`
-                + `请改为注入可控时钟（new Client(..., { now: () => clock.now })）并用 t.mock.timers.tick 推进；`
-                + `若必须真实计时，窗口至少 300ms 并改用有界 waitFor 轮询，或在该行/上一行加 guardrail-exempt: 说明。`,
-              )
+            if (!testMocksDateNow(node)) {
+              const line = lineOf(sf, node)
+              const exempted = (lines[line - 1] ?? '').match(SHORT_REAL_DEADLINE_GUARD_MARKER_RE)
+                || (line >= 2 && SHORT_REAL_DEADLINE_GUARD_MARKER_RE.test(lines[line - 2] ?? ''))
+              if (!exempted && !reported.has(line)) {
+                reported.add(line)
+                offenders.push(
+                  `${file}:${line} 真实 Date.now() + ${offset}ms 是小于 100ms 的微期限：CI 事件循环暂停会让状态在构造后立即过期。`
+                  + `请改为注入可控时钟（new Client(..., { now: () => clock.now })）并用 t.mock.timers.tick 推进；`
+                  + `若必须真实计时，窗口至少 300ms 并改用有界 waitFor 轮询，或在该行/上一行加 guardrail-exempt: 说明。`,
+                )
+              }
             }
           }
         }
@@ -2189,16 +2477,13 @@ function scanNarrowCloseBudgets(files) {
     const { sf } = parseTestHygieneSource(file, text)
     const visit = (node) => {
       if (ts.isPropertyAssignment(node)) {
-        const name = ts.isIdentifier(node.name) ? node.name.text : ts.isStringLiteral(node.name) ? node.name.text : null
-        if (name === 'closeBudgetMs') {
-          const value = numericLiteralValue(node.initializer)
-          if (value !== null && value < 300) {
-            offenders.push(
-              `${file}:${lineOf(sf, node)} closeBudgetMs: ${value} 小于 300ms：CI 负载下 UDP/WS/HTTP 前置关停步骤会先耗尽预算，`
-              + `跳过预期分支并抛出 gateway close budget exhausted。请设为 >=300（推荐 closeBudgetMs: 450, abortStepBudgetMs: 180），并同步调整 elapsed 上界断言。`,
-            )
-          }
+        if (getPropertyNameText(node.name) === 'closeBudgetMs') {
+          const value = resolveNumericConstant(node.initializer, node.initializer)
+          if (value !== null && value < 300) reportNarrowCloseBudget(offenders, file, sf, node, value)
         }
+      } else if (ts.isShorthandPropertyAssignment(node) && node.name.text === 'closeBudgetMs') {
+        const value = resolveNumericConstant(node.name, node.name)
+        if (value !== null && value < 300) reportNarrowCloseBudget(offenders, file, sf, node, value)
       }
       ts.forEachChild(node, visit)
     }
@@ -2207,13 +2492,24 @@ function scanNarrowCloseBudgets(files) {
   return offenders
 }
 
+function reportNarrowCloseBudget(offenders, file, sf, node, value) {
+  offenders.push(
+    `${file}:${lineOf(sf, node)} closeBudgetMs: ${value} 小于 300ms：CI 负载下 UDP/WS/HTTP 前置关停步骤会先耗尽预算，`
+    + `跳过预期分支并抛出 gateway close budget exhausted。请设为 >=300（推荐 closeBudgetMs: 450, abortStepBudgetMs: 180），并同步调整 elapsed 上界断言。`,
+  )
+}
+
 function callLooksLikePosixModeAssertion(call, modeVars) {
   let hasOctal = false
   let hasModeRef = false
   const visit = (node) => {
     if (ts.isNumericLiteral(node) && /^0[oO][0-7]+$/.test(node.getText(call.getSourceFile()))) hasOctal = true
     if (ts.isIdentifier(node)) {
-      if (node.text === 'mode' || modeVars.has(node.text)) hasModeRef = true
+      const parent = node.parent
+      const isPropertyName = parent !== undefined
+        && (ts.isPropertyAssignment(parent) || ts.isPropertyDeclaration(parent) || ts.isPropertySignature(parent))
+        && parent.name === node
+      if (!isPropertyName && (node.text === 'mode' || modeVars.has(node.text))) hasModeRef = true
     }
     if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.name) && node.name.text === 'mode') {
       hasModeRef = true
@@ -2257,7 +2553,6 @@ function scanBarePosixModeAssertions(files) {
   const offenders = []
   for (const { file, text } of files) {
     const { sf } = parseTestHygieneSource(file, text)
-    const topLevelGuarded = sf.statements.some((stmt) => WIN_PLATFORM_GUARD_RE.test(stmt.getText(sf)))
     const modeVars = new Set()
     const collectModeVars = (node) => {
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
@@ -2270,11 +2565,9 @@ function scanBarePosixModeAssertions(files) {
     }
     ts.forEachChild(sf, collectModeVars)
 
-    const guardedInTest = (node) => {
-      if (topLevelGuarded) return true
-      const testCall = enclosingTestCall(node)
-      return testCall !== null && WIN_PLATFORM_GUARD_RE.test(testCall.getText(sf))
-    }
+    const guardedInTest = (node) => hasControlFlowPlatformGuard(node)
+      || hasEarlyExitPlatformGuard(node)
+      || hasWinSkipGuard(node)
     const reported = new Set()
     const report = (node, reason) => {
       const line = lineOf(sf, node)
@@ -2343,6 +2636,26 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
     [],
     'virtual clocks and explicit exemption comments must pass',
   )
+  assert.deepEqual(
+    scanShortRealDeadlines([
+      { file: 'test/clock-scope.test.cjs', text: "test('real clock holder', () => {\n  const now = Date.now()\n  assert.ok(now > 0)\n})\ntest('virtual clock sibling', () => {\n  const now = 5_000_000\n  write({ expiresAt: now + 30 })\n})\n" },
+      { file: 'test/mock-date.test.cjs', text: "test('date mocked', (t) => {\n  t.mock.timers.enable({ apis: ['Date'] })\n  write({ expiresAt: Date.now() + 30 })\n})\n" },
+      { file: 'test/mock-date-default.test.cjs', text: "test('default timers mocked', (t) => {\n  t.mock.timers.enable()\n  write({ expiresAt: Date.now() + 30 })\n})\n" },
+    ]),
+    [],
+    'sibling-test clock bindings and Date-mocked timers must not be reported',
+  )
+  assert.equal(
+    scanShortRealDeadlines([
+      { file: 'test/clock-scope.test.cjs', text: "test('virtual clock holder', () => {\n  const now = 5_000_000\n  assert.ok(now > 0)\n})\ntest('real clock sibling', () => {\n  const now = Date.now()\n  write({ expiresAt: now + 30 })\n})\n" },
+    ]).length,
+    1,
+    'a real Date.now() binding in a sibling test must still be caught',
+  )
+  const onlyNonDateMocked = scanShortRealDeadlines([
+    { file: 'test/mock-timeout.test.cjs', text: "test('only setTimeout mocked', (t) => {\n  t.mock.timers.enable({ apis: ['setTimeout'] })\n  write({ expiresAt: Date.now() + 30 })\n})\n" },
+  ])
+  assert.equal(onlyNonDateMocked.length, 1, 'Date.now stays real when mock.timers only mocks setTimeout: ' + JSON.stringify(onlyNonDateMocked))
 
   const detectedBudgets = scanNarrowCloseBudgets([
     { file: 'gateway-server/test/full-server.test.mjs', text: "test('close', async () => {\n  await startGateway(makeConfig(), { closeBudgetMs: 120, abortStepBudgetMs: 80 });\n});\n" },
@@ -2356,6 +2669,20 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
     ]),
     [],
     'a 450ms close budget must pass',
+  )
+  const detectedConstantBudgets = scanNarrowCloseBudgets([
+    { file: 'gateway-server/test/full-server.test.mjs', text: "test('close', async () => {\n  const closeBudgetMs = 120;\n  await startGateway(makeConfig(), { closeBudgetMs });\n});\n" },
+    { file: 'gateway-server/test/full-server.test.mjs', text: "const CLOSE_BUDGET_MS = 120;\ntest('close', async () => {\n  await startGateway(makeConfig(), { closeBudgetMs: CLOSE_BUDGET_MS });\n});\n" },
+  ])
+  assert.equal(detectedConstantBudgets.length, 2, 'expected shorthand and identifier closeBudgetMs constants to be caught: ' + JSON.stringify(detectedConstantBudgets))
+  assert.ok(detectedConstantBudgets.every((line) => line.includes('gateway-server/test/full-server.test.mjs') && line.includes('120')))
+  assert.deepEqual(
+    scanNarrowCloseBudgets([
+      { file: 'gateway-server/test/full-server.test.mjs', text: "test('close', async () => {\n  const closeBudgetMs = 450;\n  await startGateway(makeConfig(), { closeBudgetMs });\n});\n" },
+      { file: 'gateway-server/test/full-server.test.mjs', text: "const CLOSE_BUDGET_MS = 450;\ntest('close', async () => {\n  await startGateway(makeConfig(), { closeBudgetMs: CLOSE_BUDGET_MS });\n});\n" },
+    ]),
+    [],
+    'wide close budget constants must pass',
   )
 
   const detectedModes = scanBarePosixModeAssertions([
@@ -2371,6 +2698,19 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
     ]),
     [],
     'both per-test and top-level win32 guards must pass',
+  )
+  const mixedModeFile = scanBarePosixModeAssertions([
+    { file: 'gateway-server/test/mixed.test.mjs', text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\nconst IS_WIN = process.platform === 'win32'\ntest('guarded', () => {\n  if (!IS_WIN) assert.equal(fs.statSync(guardedPath).mode & 0o777, 0o600)\n})\ntest('unguarded', () => {\n  assert.equal(fs.statSync(unGuardedPath).mode & 0o777, 0o600)\n})\n" },
+  ])
+  assert.equal(mixedModeFile.length, 1, 'one guarded test must not exempt a sibling unguarded test: ' + JSON.stringify(mixedModeFile))
+  assert.ok(mixedModeFile[0].includes('mixed.test.mjs:8'), 'mode error must point at the unguarded sibling assertion: ' + mixedModeFile[0])
+  assert.deepEqual(
+    scanBarePosixModeAssertions([
+      { file: 'gateway-server/test/skip.test.mjs', text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\nconst IS_WIN = process.platform === 'win32'\ntest('skip win', { skip: IS_WIN }, () => {\n  assert.equal(fs.statSync(file).mode & 0o777, 0o600)\n})\n" },
+      { file: 'gateway-server/test/early-return.test.mjs', text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\ntest('early return', () => {\n  if (process.platform === 'win32') return\n  assert.equal(fs.statSync(file).mode & 0o777, 0o600)\n})\n" },
+    ]),
+    [],
+    'skip option and early-return win32 guards must pass',
   )
 
   const inputs = testHygieneScanInputs()
