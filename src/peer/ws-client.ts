@@ -186,7 +186,7 @@ export class WsClient extends EventEmitter {
       socket.on('error', (err: Error) => this.fail(err))
       socket.on('close', () => this.onSocketClosed())
       this.state = 'open'
-      this.lastActivityAt = Date.now()
+      this.lastActivityAt = performance.now()
       if (head.length > 0) this.onData(head)
       if (this.state === 'open') {
         this.startKeepalive()
@@ -312,7 +312,7 @@ export class WsClient extends EventEmitter {
     if (opcode === 0xa) {
       this.touchActivity()
       if (this.pingSentAt !== null) {
-        const rttMs = Math.max(0, Date.now() - this.pingSentAt)
+        const rttMs = Math.max(0, performance.now() - this.pingSentAt)
         this.pingSentAt = null
         this.emit('pong', rttMs)
       }
@@ -372,7 +372,7 @@ export class WsClient extends EventEmitter {
 
   private tickKeepalive(): void {
     if (this.state !== 'open' || this.socket === null) return
-    const elapsed = Date.now() - this.lastActivityAt
+    const elapsed = performance.now() - this.lastActivityAt
     const deadlineMs = this.pingIntervalMs + this.pongTimeoutMs
     if (elapsed > deadlineMs) {
       this.emit('stall', elapsed)
@@ -381,7 +381,7 @@ export class WsClient extends EventEmitter {
     }
     try {
       this.socket.write(encodeClientFrame(0x9, Buffer.alloc(0)))
-      if (this.pingSentAt === null) this.pingSentAt = Date.now()
+      if (this.pingSentAt === null) this.pingSentAt = performance.now()
     } catch {
     }
     if (this.pongTimer === null && this.state === 'open') {
@@ -389,8 +389,9 @@ export class WsClient extends EventEmitter {
       this.pongTimer = setTimeout(() => {
         this.pongTimer = null
         if (this.state !== 'open') return
-        if (Date.now() - this.lastActivityAt > this.pingIntervalMs + this.pongTimeoutMs) {
-          this.emit('stall', Date.now() - this.lastActivityAt)
+        const idleMs = performance.now() - this.lastActivityAt
+        if (idleMs > this.pingIntervalMs + this.pongTimeoutMs) {
+          this.emit('stall', idleMs)
           this.fail(new Error('ws client: keepalive pong timeout'))
         }
       }, waitMs)
@@ -399,7 +400,7 @@ export class WsClient extends EventEmitter {
   }
 
   private touchActivity(): void {
-    this.lastActivityAt = Date.now()
+    this.lastActivityAt = performance.now()
     if (this.pongTimer !== null) {
       clearTimeout(this.pongTimer)
       this.pongTimer = null

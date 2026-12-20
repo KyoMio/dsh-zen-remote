@@ -22,6 +22,21 @@ function encodeWsText(text) {
   return Buffer.concat([header, payload])
 }
 
+function encodeWsPong(payload) {
+  const body = payload.length < 126 ? payload : payload.subarray(0, 125)
+  return Buffer.concat([Buffer.from([0x8a, body.length]), body])
+}
+
+function safeSocketWrite(socket, data) {
+  if (socket.destroyed || !socket.writable) return false
+  try {
+    socket.write(data)
+    return true
+  } catch {
+    return false
+  }
+}
+
 function testIdentity() {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519')
   const pubHex = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('hex')
@@ -127,14 +142,16 @@ test('single ping miss does not bypass hysteresis while receiver WS is open, and
       return
     }
     const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
-    socket.write(
+    sockets.add(socket)
+    socket.on('error', () => {})
+    socket.on('close', () => sockets.delete(socket))
+    safeSocketWrite(
+      socket,
       `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
     )
-    sockets.add(socket)
-    socket.on('close', () => sockets.delete(socket))
-    socket.write(encodeWsText(JSON.stringify({ type: 'challenge', challengeHex: 'ab'.repeat(32) })))
+    safeSocketWrite(socket, encodeWsText(JSON.stringify({ type: 'challenge', challengeHex: 'ab'.repeat(32) })))
     socket.once('data', () => {
-      socket.write(encodeWsText(JSON.stringify({ type: 'ready', purpose: 'receive', generation: 1, stun: { primaryPort: 19393, altPort: 19394 } })))
+      safeSocketWrite(socket, encodeWsText(JSON.stringify({ type: 'ready', purpose: 'receive', generation: 1, stun: { primaryPort: 19393, altPort: 19394 } })))
     })
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -229,6 +246,7 @@ function startMockRelayEdgeServer(t, options = {}) {
     sockets.add(socket)
     connections += 1
     const connectionIndex = connections
+    socket.on('error', () => {})
     socket.on('close', () => sockets.delete(socket))
     socket.on('end', () => { if (!socket.destroyed) socket.end() })
     options.onConnection?.(socket, connectionIndex)
@@ -236,18 +254,24 @@ function startMockRelayEdgeServer(t, options = {}) {
     const respond = () => {
       if (socket.destroyed) return
       const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
-      socket.write(
+      safeSocketWrite(
+        socket,
         `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
       )
-      socket.write(encodeWsText(JSON.stringify({ type: 'challenge', challengeHex: 'b'.repeat(64) })))
-      socket.on('data', () => {
-        if (socket.readySent) return
+      safeSocketWrite(socket, encodeWsText(JSON.stringify({ type: 'challenge', challengeHex: 'b'.repeat(64) })))
+      let buf = Buffer.alloc(0)
+      socket.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk])
+        const parsed = parseClientWsTextFrames(buf)
+        buf = parsed.rest
+        for (const ping of parsed.pings) safeSocketWrite(socket, encodeWsPong(ping))
+        if (parsed.frames.length === 0 || socket.readySent) return
         socket.readySent = true
         const purpose = options.purposeForConnection ? options.purposeForConnection(connectionIndex) : 'receive'
         const generation = purpose === 'send'
           ? 0
           : (typeof options.generation === 'function' ? options.generation(connectionIndex) : (options.generation ?? 1))
-        socket.write(encodeWsText(JSON.stringify({ type: 'ready', purpose, generation, stun: null })))
+        safeSocketWrite(socket, encodeWsText(JSON.stringify({ type: 'ready', purpose, generation, stun: null })))
       })
     }
     if (options.upgradeDelayMs) setTimeout(respond, options.upgradeDelayMs)
@@ -920,6 +944,7 @@ async function loadRealRelayAuthority(t) {
 
 function parseClientWsTextFrames(buf) {
   const frames = []
+  const pings = []
   let binaryFrames = 0
   let pos = 0
   while (pos + 2 <= buf.length) {
@@ -953,9 +978,10 @@ function parseClientWsTextFrames(buf) {
     }
     if (opcode === 0x1) frames.push(data.toString('utf8'))
     else if (opcode === 0x2) binaryFrames += 1
+    else if (opcode === 0x9) pings.push(data)
     pos = off + len
   }
-  return { frames, binaryFrames, rest: buf.subarray(pos) }
+  return { frames, pings, binaryFrames, rest: buf.subarray(pos) }
 }
 
 function startAuthorityEdgeServer(t, options) {
@@ -978,21 +1004,24 @@ function startAuthorityEdgeServer(t, options) {
       return
     }
     sockets.add(socket)
+    socket.on('error', () => {})
     socket.on('close', () => sockets.delete(socket))
     socket.on('end', () => { if (!socket.destroyed) socket.end() })
     options.onConnection?.(socket)
     const respond = () => {
       if (socket.destroyed) return
       const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
-      socket.write(
+      safeSocketWrite(
+        socket,
         `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
       )
-      socket.write(encodeWsText(JSON.stringify({ type: 'challenge', challengeHex: 'c'.repeat(64) })))
+      safeSocketWrite(socket, encodeWsText(JSON.stringify({ type: 'challenge', challengeHex: 'c'.repeat(64) })))
       let buf = Buffer.alloc(0)
       socket.on('data', (chunk) => {
         buf = Buffer.concat([buf, chunk])
         const parsed = parseClientWsTextFrames(buf)
         buf = parsed.rest
+        for (const ping of parsed.pings) safeSocketWrite(socket, encodeWsPong(ping))
         for (const text of parsed.frames) {
           let msg
           try { msg = JSON.parse(text) } catch { continue }
@@ -1004,7 +1033,7 @@ function startAuthorityEdgeServer(t, options) {
             socket.destroy()
             return
           }
-          socket.write(encodeWsText(JSON.stringify({
+          safeSocketWrite(socket, encodeWsText(JSON.stringify({
             type: 'ready',
             purpose: 'receive',
             generation: residence.generation,

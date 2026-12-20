@@ -2522,12 +2522,15 @@ test('T5: punch-coordinate preserves pluginVersion, re-anchor suppresses demote 
   assert.equal(env.engineA.status().peers[0]?.path, 'relay', 'A must remain on relay during 30s local cooldown')
   assert.equal(env.engineB.status().peers[0]?.path, 'relay', 'B must remain on relay during 30s peer cooldown')
 
-  // Advance past the remaining 30s hold (~25s + keepalive + fast probe): both recover to lan
-  await env.stepClock(25_000, 150)
-  await waitFor(
-    () => env.engineA.status().peers[0]?.path === 'lan' && env.engineB.status().peers[0]?.path === 'lan',
-    'both A and B recover to lan once 30s cooldown expires',
-  )
+  // Advance past the remaining 30s hold (~20s cooldown + keepalive + fast probe): both recover to lan
+  await env.stepClock(20_000, 100)
+  for (let stepped = 0; stepped < 15_000; stepped += 50) {
+    if (env.engineA.status().peers[0]?.path === 'lan' && env.engineB.status().peers[0]?.path === 'lan') break
+    env.clock.advance(50)
+    await sleep(10)
+  }
+  assert.equal(env.engineA.status().peers[0]?.path, 'lan', 'A recovers to lan once 30s cooldown expires')
+  assert.equal(env.engineB.status().peers[0]?.path, 'lan', 'B recovers to lan once 30s cooldown expires')
   assert.equal(env.engineA.status().peers[0].directDemoted, false)
   assert.equal(env.engineB.status().peers[0].directDemoted, false)
 })
