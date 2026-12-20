@@ -2730,20 +2730,140 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
 // ---------------------------------------------------------------------------
 const EXAMPLE_STORE_FILE = ['src', 'example-store.ts'].join('/')
 const EXAMPLE_STRINGS_FILE = ['src', 'example-strings.ts'].join('/')
+const FS_MODULE_SPECIFIERS = new Set(['node:fs', 'fs'])
+
+function isFsModuleSpecifier(node) {
+  return ts.isStringLiteral(node) && FS_MODULE_SPECIFIERS.has(node.text)
+}
+
+function isFsRequireCall(node) {
+  const cur = unwrapParens(node)
+  return cur !== undefined
+    && ts.isCallExpression(cur)
+    && ts.isIdentifier(cur.expression)
+    && cur.expression.text === 'require'
+    && cur.arguments.length === 1
+    && isFsModuleSpecifier(cur.arguments[0])
+}
+
+function collectFsRenameBindings(sf) {
+  const fsBindings = new Set()
+  const renameAliases = new Set()
+
+  const visitImports = (node) => {
+    if (ts.isImportDeclaration(node) && isFsModuleSpecifier(node.moduleSpecifier)) {
+      const clause = node.importClause
+      if (clause !== undefined && !clause.isTypeOnly) {
+        if (clause.name !== undefined) fsBindings.add(clause.name.text)
+        const bindings = clause.namedBindings
+        if (bindings !== undefined) {
+          if (ts.isNamespaceImport(bindings)) {
+            fsBindings.add(bindings.name.text)
+          } else if (ts.isNamedImports(bindings)) {
+            for (const element of bindings.elements) {
+              if (element.isTypeOnly) continue
+              const imported = element.propertyName === undefined
+                ? element.name.text
+                : getPropertyNameText(element.propertyName)
+              if (imported === 'renameSync') renameAliases.add(element.name.text)
+            }
+          }
+        }
+      }
+    } else if (
+      ts.isImportEqualsDeclaration(node)
+      && !node.isTypeOnly
+      && ts.isExternalModuleReference(node.moduleReference)
+      && node.moduleReference.expression !== undefined
+      && isFsModuleSpecifier(node.moduleReference.expression)
+    ) {
+      fsBindings.add(node.name.text)
+    }
+    ts.forEachChild(node, visitImports)
+  }
+  ts.forEachChild(sf, visitImports)
+
+  const isFsModuleExpression = (expr) => {
+    const cur = unwrapParens(expr)
+    if (cur === undefined) return false
+    if (isFsRequireCall(cur)) return true
+    return ts.isIdentifier(cur) && fsBindings.has(cur.text)
+  }
+
+  const isFsRenameExpression = (expr) => {
+    const cur = unwrapParens(expr)
+    if (cur === undefined) return false
+    if (ts.isPropertyAccessExpression(cur) && cur.name.text === 'renameSync') {
+      return isFsModuleExpression(cur.expression)
+    }
+    if (
+      ts.isElementAccessExpression(cur)
+      && cur.argumentExpression !== undefined
+      && ts.isStringLiteral(cur.argumentExpression)
+      && cur.argumentExpression.text === 'renameSync'
+    ) {
+      return isFsModuleExpression(cur.expression)
+    }
+    return ts.isIdentifier(cur) && renameAliases.has(cur.text)
+  }
+
+  // 声明顺序任意且可有别名链，迭代到不动点。
+  let changed = true
+  while (changed) {
+    changed = false
+    const visitDecls = (node) => {
+      if (ts.isVariableDeclaration(node) && node.initializer !== undefined) {
+        const init = unwrapParens(node.initializer)
+        if (ts.isIdentifier(node.name)) {
+          const name = node.name.text
+          if (isFsModuleExpression(init) && !fsBindings.has(name)) {
+            fsBindings.add(name)
+            changed = true
+          }
+          if (isFsRenameExpression(init) && !renameAliases.has(name)) {
+            renameAliases.add(name)
+            changed = true
+          }
+        } else if (ts.isObjectBindingPattern(node.name) && isFsModuleExpression(init)) {
+          for (const element of node.name.elements) {
+            if (!ts.isBindingElement(element) || element.dotDotDotToken !== undefined) continue
+            if (!ts.isIdentifier(element.name)) continue
+            const imported = element.propertyName === undefined
+              ? element.name.text
+              : getPropertyNameText(element.propertyName)
+            if (imported === 'renameSync' && !renameAliases.has(element.name.text)) {
+              renameAliases.add(element.name.text)
+              changed = true
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, visitDecls)
+    }
+    ts.forEachChild(sf, visitDecls)
+  }
+
+  return { fsBindings, renameAliases }
+}
 
 function scanBareRenameSyncViolations(files) {
   const offenders = []
   for (const { file, text } of files) {
     if (file === 'src/fs-atomic.ts') continue
     const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    const { renameAliases } = collectFsRenameBindings(sf)
     const visit = (node) => {
       if (ts.isCallExpression(node)) {
         const callee = node.expression
-        const isRenameSync = (ts.isIdentifier(callee) && callee.text === 'renameSync')
+        const directRenameSync = (ts.isIdentifier(callee) && callee.text === 'renameSync')
           || (ts.isPropertyAccessExpression(callee) && callee.name.text === 'renameSync')
-        if (isRenameSync) {
+        const aliasedRenameSync = ts.isIdentifier(callee) && renameAliases.has(callee.text)
+        if (directRenameSync || aliasedRenameSync) {
+          const label = ts.isIdentifier(callee) && callee.text !== 'renameSync'
+            ? `经别名 ${callee.text} 调用`
+            : '直接调用'
           offenders.push(
-            `${file}:${lineOf(sf, node)} 直接调用 renameSync：Windows 上覆盖已有目标会因占用抛出 EPERM/EACCES/EBUSY。`
+            `${file}:${lineOf(sf, node)} ${label} renameSync：Windows 上覆盖已有目标会因占用抛出 EPERM/EACCES/EBUSY。`
             + `请改用 src/fs-atomic.ts 的 renameWithRetrySync / atomicWriteFileSync 统一收口。`,
           )
         }
@@ -2765,15 +2885,55 @@ test('⑱ cross-platform atomic writes go through src/fs-atomic.ts (no bare rena
       file: EXAMPLE_STORE_FILE,
       text: "import { renameSync } from 'node:fs'\nexport function save(tmp, dest) { renameSync(tmp, dest) }\n",
     },
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "import { renameSync as moveFileSync } from 'node:fs'\nexport function save(tmp, dest) { moveFileSync(tmp, dest) }\n",
+    },
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "import { renameSync as moveFileSync } from 'fs'\nexport function save(tmp, dest) { moveFileSync(tmp, dest) }\n",
+    },
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "const { renameSync: move } = require('node:fs')\nexport function save(tmp, dest) { move(tmp, dest) }\n",
+    },
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "import fs from 'node:fs'\nconst { renameSync: move } = fs\nexport function save(tmp, dest) { move(tmp, dest) }\n",
+    },
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "import fs from 'node:fs'\nconst move = fs.renameSync\nexport function save(tmp, dest) { move(tmp, dest) }\n",
+    },
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "import * as fs from 'node:fs'\nconst move = fs.renameSync\nexport function save(tmp, dest) { move(tmp, dest) }\n",
+    },
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "const fs = require('node:fs')\nconst move = fs.renameSync\nexport function save(tmp, dest) { move(tmp, dest) }\n",
+    },
+    {
+      file: EXAMPLE_STORE_FILE,
+      text: "const move = require('fs').renameSync\nexport function save(tmp, dest) { move(tmp, dest) }\n",
+    },
   ]
   const detected = scanBareRenameSyncViolations(pastMistakes)
-  assert.equal(detected.length, 2, `expected scanner to catch both bare renameSync forms, got: ${JSON.stringify(detected)}`)
+  assert.equal(
+    detected.length,
+    pastMistakes.length,
+    `expected scanner to catch every direct and alias renameSync form, got: ${JSON.stringify(detected)}`,
+  )
   for (const message of detected) {
     assert.ok(message.includes(EXAMPLE_STORE_FILE), 'renameSync error must name the file: ' + message)
     assert.ok(message.includes('src/fs-atomic.ts'), 'renameSync error must point at src/fs-atomic.ts: ' + message)
     assert.ok(message.includes('renameWithRetrySync'), 'renameSync error must name renameWithRetrySync: ' + message)
     assert.ok(message.includes('atomicWriteFileSync'), 'renameSync error must name atomicWriteFileSync: ' + message)
   }
+  assert.ok(
+    detected.some((message) => message.includes('经别名 moveFileSync 调用')),
+    'alias error must name the alias: ' + JSON.stringify(detected),
+  )
 
   assert.deepEqual(
     scanBareRenameSyncViolations([
@@ -2789,9 +2949,29 @@ test('⑱ cross-platform atomic writes go through src/fs-atomic.ts (no bare rena
         file: EXAMPLE_STRINGS_FILE,
         text: "// fs.renameSync(tmp, dest) is mentioned only in a comment\nconst sample = 'renameSync(tmp, dest)'\n",
       },
+      {
+        file: EXAMPLE_STORE_FILE,
+        text: "import { renameSync as moveFileSync } from './custom-fs.js'\nmoveFileSync('a', 'b')\n",
+      },
+      {
+        file: EXAMPLE_STORE_FILE,
+        text: "const { renameSync: move } = require('./custom-fs')\nmove('a', 'b')\n",
+      },
+      {
+        file: EXAMPLE_STORE_FILE,
+        text: "const custom = require('./custom-fs')\nconst move = custom.renameSync\nmove('a', 'b')\n",
+      },
+      {
+        file: EXAMPLE_STORE_FILE,
+        text: "function moveFileSync(a, b) {}\nmoveFileSync('a', 'b')\n",
+      },
+      {
+        file: EXAMPLE_STORE_FILE,
+        text: "const local = { renameSync(a, b) {} }\nconst { renameSync: move } = local\nmove('a', 'b')\n",
+      },
     ]),
     [],
-    'fs-atomic implementation, fs-atomic callers, and string/comment mentions must pass',
+    'fs-atomic implementation/callers, non-fs modules, local helpers, and string/comment mentions must pass',
   )
 
   const inputs = srcFiles.map((file) => ({ file, text: read(file) }))
