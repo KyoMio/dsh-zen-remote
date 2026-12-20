@@ -875,29 +875,36 @@ test('MF-02: an old expiry timer never clears a newer record written externally'
   const gateway = await startMockGateway({ acceptInitialAccess: true })
   t.after(() => gateway.close())
   const file = makeTempState(t)
-  const now = Date.now()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const clock = { now: Date.now() }
   mods.writePairingOAuth(file, {
     gateway: gateway.origin,
     token: gateway.initialAccessToken,
-    expiresAt: now + 60,
+    expiresAt: clock.now + 300,
   })
-  const client = new mods.PairingOAuthClient(fetch, storageFor(mods, file))
-  t.after(() => client.dispose())
-  assert.equal(client.status().state, 'ready')
-  const newer = {
-    gateway: gateway.origin,
-    token: randomToken(),
-    expiresAt: now + 3_600_000,
-    refreshToken: randomToken(),
-    refreshExpiresAt: now + 30 * 24 * 60 * 60_000,
-    grantId: randomBytes(8).toString('hex'),
-    generation: 2,
+  const client = new mods.PairingOAuthClient(fetch, storageFor(mods, file), { now: () => clock.now })
+  try {
+    assert.equal(client.status().state, 'ready')
+    const newer = {
+      gateway: gateway.origin,
+      token: randomToken(),
+      expiresAt: clock.now + 3_600_000,
+      refreshToken: randomToken(),
+      refreshExpiresAt: clock.now + 30 * 24 * 60 * 60_000,
+      grantId: randomBytes(8).toString('hex'),
+      generation: 2,
+    }
+    mods.writePairingOAuth(file, newer)
+    clock.now += 400
+    t.mock.timers.tick(400)
+    for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(mods.readPairingOAuth(file), newer, 'stale timer must not clear the newer external record')
+    assert.equal(client.status().state, 'ready')
+    assert.equal(client.status().expiresAt, newer.expiresAt, 'memory rehydrates the newer record')
+  } finally {
+    client.dispose()
+    t.mock.timers.reset()
   }
-  mods.writePairingOAuth(file, newer)
-  await sleep(120)
-  assert.deepEqual(mods.readPairingOAuth(file), newer, 'stale timer must not clear the newer external record')
-  assert.equal(client.status().state, 'ready')
-  assert.equal(client.status().expiresAt, newer.expiresAt, 'memory rehydrates the newer record')
 })
 
 test('MF-04: dispose() during an in-flight ensureReady() prevents tail persistence, timers or background revival', async (t) => {
@@ -997,24 +1004,32 @@ test('MF-07: storage load/clear I/O failures degrade safely without uncaught exc
   assert.equal((await clientLoadFail.ensureReady()).state, 'idle')
 
   // Timer-driven expiry with a throwing clear must not become an uncaughtException.
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   const fileB = makeTempState(t)
+  const clock = { now: Date.now() }
   mods.writePairingOAuth(fileB, {
     gateway: gateway.origin,
     token: gateway.initialAccessToken,
-    expiresAt: Date.now() + 30,
+    expiresAt: clock.now + 300,
   })
   const failingTimerClear = {
     load: () => mods.readPairingOAuth(fileB),
     save: (record) => mods.writePairingOAuth(fileB, record),
     clear: () => { throw new Error('EBUSY: timer clear failed') },
   }
-  const clientTimer = new mods.PairingOAuthClient(fetch, failingTimerClear)
-  t.after(() => clientTimer.dispose())
-  assert.equal(clientTimer.status().state, 'ready')
-  await sleep(80)
-  assert.equal(clientTimer.status().state, 'expired')
-  await assert.rejects(() => clientTimer.cancel(), (error) => error?.code === 'storage-clear-failed')
-  assert.equal(clientTimer.status().state, 'canceled')
+  const clientTimer = new mods.PairingOAuthClient(fetch, failingTimerClear, { now: () => clock.now })
+  try {
+    assert.equal(clientTimer.status().state, 'ready')
+    clock.now += 300
+    t.mock.timers.tick(300)
+    for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(clientTimer.status().state, 'expired')
+    await assert.rejects(() => clientTimer.cancel(), (error) => error?.code === 'storage-clear-failed')
+    assert.equal(clientTimer.status().state, 'canceled')
+  } finally {
+    clientTimer.dispose()
+    t.mock.timers.reset()
+  }
 })
 
 test('MF-08: legacy single-token session sleeping past expiresAt reports expired after ensureReady/sync', async (t) => {
@@ -1388,42 +1403,51 @@ test('R2-05: expiry snapshot compares all fields so external expiry extensions s
   }
   const gateway = await startMockGateway({ acceptInitialAccess: true })
   t.after(() => gateway.close())
-  const now = Date.now()
-
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const clockSingle = { now: Date.now() }
   const fileSingle = makeTempState(t)
-  const oldSingle = { gateway: gateway.origin, token: gateway.initialAccessToken, expiresAt: now + 60 }
+  const oldSingle = { gateway: gateway.origin, token: gateway.initialAccessToken, expiresAt: clockSingle.now + 300 }
   mods.writePairingOAuth(fileSingle, oldSingle)
-  const clientSingle = new mods.PairingOAuthClient(fetch, storageFor(mods, fileSingle))
-  t.after(() => clientSingle.dispose())
-  assert.equal(clientSingle.status().state, 'ready')
-  const extendedSingle = { ...oldSingle, expiresAt: now + 3_600_000 }
-  mods.writePairingOAuth(fileSingle, extendedSingle)
-  await sleep(120)
-  assert.deepEqual(mods.readPairingOAuth(fileSingle), extendedSingle, 'extended expiresAt is not deleted by old timer')
-  assert.equal(clientSingle.status().state, 'ready')
-  assert.equal(clientSingle.status().expiresAt, extendedSingle.expiresAt)
+  const clientSingle = new mods.PairingOAuthClient(fetch, storageFor(mods, fileSingle), { now: () => clockSingle.now })
+  let clientRefresh
+  try {
+    assert.equal(clientSingle.status().state, 'ready')
+    const extendedSingle = { ...oldSingle, expiresAt: clockSingle.now + 3_600_000 }
+    mods.writePairingOAuth(fileSingle, extendedSingle)
+    clockSingle.now += 400
+    t.mock.timers.tick(400)
+    for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(mods.readPairingOAuth(fileSingle), extendedSingle, 'extended expiresAt is not deleted by old timer')
+    assert.equal(clientSingle.status().state, 'ready')
+    assert.equal(clientSingle.status().expiresAt, extendedSingle.expiresAt)
 
-  const fileRefresh = makeTempState(t)
-  const now2 = Date.now()
-  const oldRefresh = {
-    gateway: gateway.origin,
-    token: randomToken(),
-    expiresAt: now2 + 80,
-    refreshToken: randomToken(),
-    refreshExpiresAt: now2 + 80,
-    grantId: randomBytes(8).toString('hex'),
-    generation: 1,
+    const fileRefresh = makeTempState(t)
+    const clockRefresh = { now: Date.now() }
+    const oldRefresh = {
+      gateway: gateway.origin,
+      token: randomToken(),
+      expiresAt: clockRefresh.now + 300,
+      refreshToken: randomToken(),
+      refreshExpiresAt: clockRefresh.now + 300,
+      grantId: randomBytes(8).toString('hex'),
+      generation: 1,
+    }
+    mods.writePairingOAuth(fileRefresh, oldRefresh)
+    clientRefresh = new mods.PairingOAuthClient(fetch, storageFor(mods, fileRefresh), { now: () => clockRefresh.now })
+    assert.equal(clientRefresh.status().state, 'ready')
+    const extendedRefresh = { ...oldRefresh, expiresAt: clockRefresh.now + 3_600_000, refreshExpiresAt: clockRefresh.now + 3_600_000 }
+    mods.writePairingOAuth(fileRefresh, extendedRefresh)
+    clockRefresh.now += 400
+    t.mock.timers.tick(400)
+    for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(mods.readPairingOAuth(fileRefresh), extendedRefresh, 'extended refreshExpiresAt/expiresAt survives old timer')
+    assert.equal(clientRefresh.status().state, 'ready')
+    assert.equal(clientRefresh.status().expiresAt, extendedRefresh.expiresAt)
+  } finally {
+    clientSingle.dispose()
+    clientRefresh?.dispose()
+    t.mock.timers.reset()
   }
-  mods.writePairingOAuth(fileRefresh, oldRefresh)
-  const clientRefresh = new mods.PairingOAuthClient(fetch, storageFor(mods, fileRefresh))
-  t.after(() => clientRefresh.dispose())
-  assert.equal(clientRefresh.status().state, 'ready')
-  const extendedRefresh = { ...oldRefresh, expiresAt: now2 + 3_600_000, refreshExpiresAt: now2 + 3_600_000 }
-  mods.writePairingOAuth(fileRefresh, extendedRefresh)
-  await sleep(180)
-  assert.deepEqual(mods.readPairingOAuth(fileRefresh), extendedRefresh, 'extended refreshExpiresAt/expiresAt survives old timer')
-  assert.equal(clientRefresh.status().state, 'ready')
-  assert.equal(clientRefresh.status().expiresAt, extendedRefresh.expiresAt)
 })
 
 test('R3-01: read+clear failures in idle/pending/expired/canceled states hold canceled and never revive old credentials', async (t) => {

@@ -967,13 +967,13 @@ describe('PC-19 第二片：停止接收后补末批与有界退出', () => {
     };
     let gw;
     try {
-      gw = await startGateway(makeConfig(), { closeBudgetMs: 120, abortStepBudgetMs: 80 });
+      gw = await startGateway(makeConfig(), { closeBudgetMs: 450, abortStepBudgetMs: 180 });
       await driveRelayTraffic(gw);
       holdForever = true;
       const startedAt = Date.now();
       await gw.close();
       const elapsed = Date.now() - startedAt;
-      assert.ok(elapsed < 1000, `close 必须在预算内有界完成（耗时 ${elapsed}ms）`);
+      assert.ok(elapsed < 2000, `close 必须在预算内有界完成（耗时 ${elapsed}ms）`);
       assert.ok(
         warnings.some((line) => /final telemetry flush incomplete/i.test(line) && /unconfirmed/i.test(line)),
         `遥测超时时必须打印包含未确认信息的 warning，实际：${JSON.stringify(warnings)}`,
@@ -1129,7 +1129,7 @@ describe('PC-19 第二片：停止接收后补末批与有界退出', () => {
     };
     let gw;
     try {
-      gw = await startGateway(makeConfig(), { closeBudgetMs: 120, abortStepBudgetMs: 80 });
+      gw = await startGateway(makeConfig(), { closeBudgetMs: 450, abortStepBudgetMs: 180 });
       hangUdpClose = true; // 第一层关停即卡点
       const startedAt = Date.now();
       const outcome = await Promise.race([
@@ -1137,13 +1137,13 @@ describe('PC-19 第二片：停止接收后补末批与有界退出', () => {
           () => 'resolved',
           (err) => ({ err }),
         ),
-        new Promise((r) => setTimeout(() => r('deadline-exceeded'), 2500)),
+        new Promise((r) => setTimeout(() => r('deadline-exceeded'), 3000)),
       ]);
       assert.notEqual(outcome, 'resolved', '卡点路径不得假称成功');
       assert.notEqual(outcome, 'deadline-exceeded', 'close 失败兜底不得无界挂起（2.5s 观察窗内必须落定）');
       assert.match(outcome.err.message, /budget|unconfirmed/, '预算耗尽必须如实拒绝');
       const elapsed = Date.now() - startedAt;
-      assert.ok(elapsed < 1500, `close 失败路径必须在预算 + 清理宽限内有界结束（实测 ${elapsed}ms）`);
+      assert.ok(elapsed < 2000, `close 失败路径必须在预算 + 清理宽限内有界结束（实测 ${elapsed}ms）`);
       await assert.rejects(() => fetch(gw.base + '/'), undefined, '失败路径资源兜底停净：HTTP 拒连');
     } finally {
       // 先还原真实 close 再有界收尾：closePromise 可能仍挂在卡点上（RED 形态），

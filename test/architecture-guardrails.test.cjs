@@ -2057,3 +2057,327 @@ test('⑯ KMN-39/35 built-in VAPID default wiring and PWA reminder/WebView/iOS c
   assert.equal(injectSrc.includes('🔔'), false, 'pwa/inject.js must not use a bell emoji')
   assert.equal(injectSrc.includes('background:rgba(22,26,34,.96)'), false, 'notification card must not hardcode a dark background')
 })
+
+// ---------------------------------------------------------------------------
+// ⑰ CI 测试健壮性守卫：真实墙钟微期限、关停预算过窄、无平台守卫的 POSIX
+// 权限位断言，都是 CI runner 抖动下反复误伤的历史故障形态。扫描范围为
+// test/*.test.{cjs,mjs} 与 gateway-server/test/*.test.mjs，报错给出修复方式。
+// ---------------------------------------------------------------------------
+const WIN_PLATFORM_GUARD_RE = /process\.platform\s*(?:===|!==|==|!=)\s*(['"])win32\1/
+const SHORT_REAL_DEADLINE_GUARD_MARKER_RE = /\bguardrail-exempt\s*:/i
+const MICRO_DEADLINE_NAME_RE = /expire|deadline|ttl|cutoff|renew|timeout|until/i
+
+function unwrapParens(node) {
+  let cur = node
+  while (cur !== undefined && ts.isParenthesizedExpression(cur)) cur = cur.expression
+  return cur
+}
+
+function numericLiteralValue(node) {
+  const cur = unwrapParens(node)
+  if (cur === undefined || !ts.isNumericLiteral(cur)) return null
+  const value = Number(cur.text.replace(/_/g, ''))
+  return Number.isFinite(value) ? value : null
+}
+
+function isDateNowCall(node) {
+  const cur = unwrapParens(node)
+  if (cur === undefined || !ts.isCallExpression(cur) || cur.arguments.length !== 0) return false
+  const callee = cur.expression
+  return ts.isPropertyAccessExpression(callee)
+    && ts.isIdentifier(callee.expression)
+    && callee.expression.text === 'Date'
+    && callee.name.text === 'now'
+}
+
+function isTestLikeCallExpression(expr) {
+  if (ts.isIdentifier(expr)) return expr.text === 'test' || expr.text === 'it'
+  if (ts.isPropertyAccessExpression(expr)) return isTestLikeCallExpression(expr.expression)
+  return false
+}
+
+function enclosingTestCall(node) {
+  let cur = node.parent
+  while (cur !== undefined) {
+    if (ts.isCallExpression(cur) && isTestLikeCallExpression(cur.expression)) return cur
+    cur = cur.parent
+  }
+  return null
+}
+
+function isMicroDeadlineContext(node) {
+  let cur = node
+  while (
+    cur.parent !== undefined
+    && (ts.isParenthesizedExpression(cur.parent) || ts.isConditionalExpression(cur.parent))
+  ) cur = cur.parent
+  const parent = cur.parent
+  if (parent === undefined) return false
+  if (ts.isPropertyAssignment(parent) && parent.initializer === cur) {
+    const name = ts.isIdentifier(parent.name) ? parent.name.text
+      : ts.isStringLiteral(parent.name) ? parent.name.text
+        : ''
+    return MICRO_DEADLINE_NAME_RE.test(name)
+  }
+  if (
+    ts.isVariableDeclaration(parent)
+    && parent.initializer === cur
+    && ts.isIdentifier(parent.name)
+  ) return MICRO_DEADLINE_NAME_RE.test(parent.name.text)
+  return false
+}
+
+function parseTestHygieneSource(file, text) {
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+  return { file, text, lines: text.split('\n'), sf }
+}
+
+function scanShortRealDeadlines(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    const { sf, lines } = parseTestHygieneSource(file, text)
+    const realClockAliases = new Set()
+    const collectAliases = (node) => {
+      if (
+        ts.isVariableDeclaration(node)
+        && ts.isIdentifier(node.name)
+        && node.initializer !== undefined
+        && isDateNowCall(node.initializer)
+      ) {
+        realClockAliases.add(node.name.text)
+      }
+      ts.forEachChild(node, collectAliases)
+    }
+    ts.forEachChild(sf, collectAliases)
+    const reported = new Set()
+    const visit = (node) => {
+      if (
+        ts.isBinaryExpression(node)
+        && node.operatorToken.kind === ts.SyntaxKind.PlusToken
+      ) {
+        const offset = numericLiteralValue(node.right)
+        if (offset !== null && offset > 0 && offset < 100) {
+          const left = unwrapParens(node.left)
+          const directRealClock = isDateNowCall(left)
+          const usesRealClock = directRealClock
+            || (ts.isIdentifier(left) && realClockAliases.has(left.text) && isMicroDeadlineContext(node))
+          if (usesRealClock) {
+            const line = lineOf(sf, node)
+            const exempted = (lines[line - 1] ?? '').match(SHORT_REAL_DEADLINE_GUARD_MARKER_RE)
+              || (line >= 2 && SHORT_REAL_DEADLINE_GUARD_MARKER_RE.test(lines[line - 2] ?? ''))
+            if (!exempted && !reported.has(line)) {
+              reported.add(line)
+              offenders.push(
+                `${file}:${line} 真实 Date.now() + ${offset}ms 是小于 100ms 的微期限：CI 事件循环暂停会让状态在构造后立即过期。`
+                + `请改为注入可控时钟（new Client(..., { now: () => clock.now })）并用 t.mock.timers.tick 推进；`
+                + `若必须真实计时，窗口至少 300ms 并改用有界 waitFor 轮询，或在该行/上一行加 guardrail-exempt: 说明。`,
+              )
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+function scanNarrowCloseBudgets(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    const { sf } = parseTestHygieneSource(file, text)
+    const visit = (node) => {
+      if (ts.isPropertyAssignment(node)) {
+        const name = ts.isIdentifier(node.name) ? node.name.text : ts.isStringLiteral(node.name) ? node.name.text : null
+        if (name === 'closeBudgetMs') {
+          const value = numericLiteralValue(node.initializer)
+          if (value !== null && value < 300) {
+            offenders.push(
+              `${file}:${lineOf(sf, node)} closeBudgetMs: ${value} 小于 300ms：CI 负载下 UDP/WS/HTTP 前置关停步骤会先耗尽预算，`
+              + `跳过预期分支并抛出 gateway close budget exhausted。请设为 >=300（推荐 closeBudgetMs: 450, abortStepBudgetMs: 180），并同步调整 elapsed 上界断言。`,
+            )
+          }
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+function callLooksLikePosixModeAssertion(call, modeVars) {
+  let hasOctal = false
+  let hasModeRef = false
+  const visit = (node) => {
+    if (ts.isNumericLiteral(node) && /^0[oO][0-7]+$/.test(node.getText(call.getSourceFile()))) hasOctal = true
+    if (ts.isIdentifier(node)) {
+      if (node.text === 'mode' || modeVars.has(node.text)) hasModeRef = true
+    }
+    if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.name) && node.name.text === 'mode') {
+      hasModeRef = true
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(call)
+  return hasOctal && hasModeRef
+}
+
+function expressionReferencesModeOrOctal(node, modeVars) {
+  let hasOctal = false
+  let hasModeRef = false
+  const visit = (child) => {
+    if (ts.isNumericLiteral(child) && /^0[oO][0-7]+$/.test(child.getText(node.getSourceFile()))) hasOctal = true
+    if (ts.isIdentifier(child)) {
+      if (child.text === 'mode' || modeVars.has(child.text)) hasModeRef = true
+    }
+    if (ts.isPropertyAccessExpression(child) && ts.isIdentifier(child.name) && child.name.text === 'mode') {
+      hasModeRef = true
+    }
+    ts.forEachChild(child, visit)
+  }
+  visit(node)
+  return hasOctal && hasModeRef
+}
+
+function isAssertCallExpression(call) {
+  if (!ts.isCallExpression(call)) return false
+  const callee = call.expression
+  if (ts.isIdentifier(callee)) return callee.text === 'assert'
+  if (ts.isPropertyAccessExpression(callee)) {
+    let base = callee.expression
+    while (ts.isPropertyAccessExpression(base)) base = base.expression
+    return ts.isIdentifier(base) && base.text === 'assert'
+  }
+  return false
+}
+
+function scanBarePosixModeAssertions(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    const { sf } = parseTestHygieneSource(file, text)
+    const topLevelGuarded = sf.statements.some((stmt) => WIN_PLATFORM_GUARD_RE.test(stmt.getText(sf)))
+    const modeVars = new Set()
+    const collectModeVars = (node) => {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
+        const initText = node.initializer.getText(sf)
+        if (initText.includes('.mode') || /\b(?:statSync|lstatSync|fstatSync)\b/.test(initText)) {
+          modeVars.add(node.name.text)
+        }
+      }
+      ts.forEachChild(node, collectModeVars)
+    }
+    ts.forEachChild(sf, collectModeVars)
+
+    const guardedInTest = (node) => {
+      if (topLevelGuarded) return true
+      const testCall = enclosingTestCall(node)
+      return testCall !== null && WIN_PLATFORM_GUARD_RE.test(testCall.getText(sf))
+    }
+    const reported = new Set()
+    const report = (node, reason) => {
+      const line = lineOf(sf, node)
+      if (reported.has(line)) return
+      reported.add(line)
+      offenders.push(
+        `${file}:${line} ${reason}：裸 POSIX 文件权限位断言在 Windows 上不成立（stat.mode 不代表 POSIX 权限）。`
+        + `请用 if (process.platform !== 'win32') 包裹该断言/权限检查（或给该用例加 { skip: process.platform === 'win32' }）。`,
+      )
+    }
+    const visit = (node) => {
+      if (isAssertCallExpression(node) && callLooksLikePosixModeAssertion(node, modeVars)) {
+        if (!guardedInTest(node)) report(node, '无平台守卫的 0o600/0o777 权限位断言')
+      } else if (ts.isBinaryExpression(node)) {
+        const op = node.operatorToken.kind
+        if (
+          op === ts.SyntaxKind.AmpersandToken
+          || op === ts.SyntaxKind.EqualsEqualsEqualsToken
+          || op === ts.SyntaxKind.ExclamationEqualsEqualsToken
+          || op === ts.SyntaxKind.EqualsEqualsToken
+          || op === ts.SyntaxKind.ExclamationEqualsToken
+        ) {
+          const leftMode = ts.isPropertyAccessExpression(unwrapParens(node.left))
+            && unwrapParens(node.left).name?.text === 'mode'
+          const rightMode = ts.isPropertyAccessExpression(unwrapParens(node.right))
+            && unwrapParens(node.right).name?.text === 'mode'
+          if ((leftMode || rightMode) && expressionReferencesModeOrOctal(node, modeVars)) {
+            if (!guardedInTest(node)) report(node, '无平台守卫的 POSIX 权限位运算/比较')
+          }
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+function testHygieneScanInputs() {
+  const files = []
+  for (const dir of ['test', 'gateway-server/test']) {
+    for (const name of fs.readdirSync(path.join(root, dir)).sort()) {
+      if (!/\.test\.(cjs|mjs)$/.test(name)) continue
+      const file = `${dir}/${name}`
+      files.push({ file, text: read(file) })
+    }
+  }
+  return files
+}
+
+test('⑰ test robustness: short real deadlines, narrow close budgets, and unguarded POSIX mode assertions', () => {
+  const pastShortDeadline = [
+    { file: 'test/oauth-renewal.test.cjs', text: "test('MF-07', () => {\n  writePairingOAuth(fileB, { expiresAt: Date.now() + 30 })\n})\n" },
+    { file: 'test/oauth-renewal.test.cjs', text: "test('MF-02', () => {\n  const now = Date.now()\n  writePairingOAuth(file, { expiresAt: now + 60 })\n})\n" },
+  ]
+  const detectedDeadlines = scanShortRealDeadlines(pastShortDeadline)
+  assert.equal(detectedDeadlines.length, 2, 'expected scanner to catch Date.now() + 30 and its real-clock alias: ' + JSON.stringify(detectedDeadlines))
+  assert.ok(detectedDeadlines[0].includes('test/oauth-renewal.test.cjs'), 'deadline error must name the file: ' + detectedDeadlines[0])
+  assert.ok(detectedDeadlines[0].includes('clock.now'), 'deadline error must name the clock injection fix: ' + detectedDeadlines[0])
+  assert.deepEqual(
+    scanShortRealDeadlines([
+      { file: 'test/oauth-renewal.test.cjs', text: "test('ok', () => {\n  const now = 5_000_000\n  write({ expiresAt: now + 30 })\n})\n" },
+      { file: 'test/oauth-renewal.test.cjs', text: "test('ok', () => {\n  const clock = { now: Date.now() }\n  write({ expiresAt: clock.now + 30 })\n})\n" },
+      { file: 'test/oauth-renewal.test.cjs', text: "test('ok', () => {\n  // guardrail-exempt: clock tripped by the test harness\n  write({ expiresAt: Date.now() + 30 })\n})\n" },
+    ]),
+    [],
+    'virtual clocks and explicit exemption comments must pass',
+  )
+
+  const detectedBudgets = scanNarrowCloseBudgets([
+    { file: 'gateway-server/test/full-server.test.mjs', text: "test('close', async () => {\n  await startGateway(makeConfig(), { closeBudgetMs: 120, abortStepBudgetMs: 80 });\n});\n" },
+  ])
+  assert.equal(detectedBudgets.length, 1)
+  assert.ok(detectedBudgets[0].includes('gateway-server/test/full-server.test.mjs'), 'budget error must name the file: ' + detectedBudgets[0])
+  assert.ok(detectedBudgets[0].includes('450'), 'budget error must name the wider budget fix: ' + detectedBudgets[0])
+  assert.deepEqual(
+    scanNarrowCloseBudgets([
+      { file: 'gateway-server/test/full-server.test.mjs', text: "test('close', async () => {\n  await startGateway(makeConfig(), { closeBudgetMs: 450, abortStepBudgetMs: 180 });\n});\n" },
+    ]),
+    [],
+    'a 450ms close budget must pass',
+  )
+
+  const detectedModes = scanBarePosixModeAssertions([
+    { file: 'gateway-server/test/store.test.mjs', text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\ntest('key mode', () => {\n  assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600)\n})\n" },
+  ])
+  assert.equal(detectedModes.length, 1)
+  assert.ok(detectedModes[0].includes('gateway-server/test/store.test.mjs'), 'mode error must name the file: ' + detectedModes[0])
+  assert.ok(detectedModes[0].includes("process.platform !== 'win32'"), 'mode error must name the win32 guard fix: ' + detectedModes[0])
+  assert.deepEqual(
+    scanBarePosixModeAssertions([
+      { file: 'gateway-server/test/store.test.mjs', text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\ntest('key mode', () => {\n  if (process.platform !== 'win32') {\n    assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600)\n  }\n})\n" },
+      { file: 'gateway-server/test/store.test.mjs', text: "import fs from 'node:fs'\nimport assert from 'node:assert/strict'\nconst IS_WIN = process.platform === 'win32'\ntest('key mode', () => {\n  if (!IS_WIN) assert.equal(fs.statSync(keyPath).mode & 0o777, 0o600)\n})\n" },
+    ]),
+    [],
+    'both per-test and top-level win32 guards must pass',
+  )
+
+  const inputs = testHygieneScanInputs()
+  const shortOffenders = scanShortRealDeadlines(inputs)
+  assert.deepEqual(shortOffenders, [], '发现小于 100ms 的真实墙钟微期限：\n  ' + shortOffenders.join('\n  '))
+  const budgetOffenders = scanNarrowCloseBudgets(inputs)
+  assert.deepEqual(budgetOffenders, [], '发现小于 300ms 的关停预算：\n  ' + budgetOffenders.join('\n  '))
+  const modeOffenders = scanBarePosixModeAssertions(inputs)
+  assert.deepEqual(modeOffenders, [], '发现缺少 win32 平台守卫的 POSIX 权限位断言：\n  ' + modeOffenders.join('\n  '))
+})

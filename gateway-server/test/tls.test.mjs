@@ -22,6 +22,7 @@ import {
 import { getTestTlsPair, makeTmpDir, waitFor } from './helpers/fixtures.mjs';
 
 const TMP_ROOT = makeTmpDir('zr-tls-test-');
+const IS_WIN = process.platform === 'win32';
 after(() => {
   fs.rmSync(TMP_ROOT, { recursive: true, force: true });
 });
@@ -198,10 +199,12 @@ describe('TlsManager 校验、权限、路径越权与原子落盘（GT-1）', (
       assert.equal(view.certFile, 'fullchain.pem');
       assert.equal(view.keyFile, 'privkey.pem');
 
-      assert.equal(fs.statSync(path.join(certDir, 'fullchain.pem')).mode & 0o777, 0o644);
-      assert.equal(fs.statSync(path.join(certDir, 'privkey.pem')).mode & 0o777, 0o600);
+      if (!IS_WIN) {
+        assert.equal(fs.statSync(path.join(certDir, 'fullchain.pem')).mode & 0o777, 0o644);
+        assert.equal(fs.statSync(path.join(certDir, 'privkey.pem')).mode & 0o777, 0o600);
+      }
 
-      if (process.getuid?.() !== 0) {
+      if (!IS_WIN && process.getuid?.() !== 0) {
         const roDir = makeCertDir('ro-dir');
         fs.chmodSync(roDir, 0o555);
         const roMgr = new TlsManager({ certDir: roDir });

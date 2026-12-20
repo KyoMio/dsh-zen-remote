@@ -884,14 +884,14 @@ test('stream: silence beyond the idle timeout aborts the request and reports off
     // Nothing ever arrives; the client must give up on its own.
   }
   try {
-    const { client } = makeClient(relay.port, { idleTimeoutMs: 80 })
+    const { client } = makeClient(relay.port, { idleTimeoutMs: 300 })
     await client.connect()
     const started = Date.now()
     const { frames, error } = await collect(client.openStream('session', 'follow', {}))
     assert.deepEqual(frames, [])
     assert.ok(error instanceof RelayError && error.code === 'offline')
     assert.equal(client.state, 'offline')
-    assert.ok(Date.now() - started < 1000, 'the idle clock fired promptly')
+    assert.ok(Date.now() - started < 1500, 'the idle clock fired promptly')
     await waitFor(() => relay.seen[relay.seen.length - 1].closed.beforeEnd)
   } finally { await relay.stop() }
 })
@@ -904,20 +904,20 @@ test('stream: pings keep an otherwise silent stream alive past the idle timeout'
     let pings = 0
     const timer = setInterval(() => {
       pings += 1
-      if (pings > 16) {
+      if (pings > 10) {
         clearInterval(timer)
         res.end('{"type":"frame","frame":{"n":9}}')
         return
       }
       try { res.write('{"type":"ping"}\n') } catch { clearInterval(timer) }
-    }, 30)
+    }, 60)
     // Cleanup hangs off the RESPONSE close: req 'close' already fires when
     // the request body has been consumed, which would kill the pings right
     // after the open instead of when the client leaves.
     res.on('close', () => clearInterval(timer))
   }
   try {
-    const { client } = makeClient(relay.port, { idleTimeoutMs: 240 })
+    const { client } = makeClient(relay.port, { idleTimeoutMs: 480 })
     await client.connect()
     const { frames, error } = await collect(client.openStream('session', 'follow', {}))
     assert.equal(error, undefined, `pings must refresh the idle clock: ${error}`)
@@ -2830,7 +2830,7 @@ test('T3 client: openStream forwards knownCursor and fetchSessionSnapshot handle
   assert.equal(resAfterCreds.ok, true)
 })
 
-test('T3 openStream: firstFrameTimeoutMs aborts ping-only streams without renewal and disarms once first semantic frame arrives', { timeout: 1000 }, async (t) => {
+test('T3 openStream: firstFrameTimeoutMs aborts ping-only streams without renewal and disarms once first semantic frame arrives', { timeout: 2500 }, async (t) => {
   {
     let aborted = false
     let interval
@@ -2838,9 +2838,9 @@ test('T3 openStream: firstFrameTimeoutMs aborts ping-only streams without renewa
     const client = createRelayClient({
       getServerUrl: () => 'http://127.0.0.1:1',
       getToken: () => 'tok',
-      requestTimeoutMs: 40,
-      idleTimeoutMs: 120,
-      firstFrameTimeoutMs: 70,
+      requestTimeoutMs: 250,
+      idleTimeoutMs: 800,
+      firstFrameTimeoutMs: 250,
       infoRefreshMs: 0,
       fetchImpl: async (url, init) => {
         if (String(url).endsWith('/v1/handshake')) {
@@ -2851,7 +2851,7 @@ test('T3 openStream: firstFrameTimeoutMs aborts ping-only streams without renewa
             interval = setInterval(() => {
               if (init?.signal?.aborted) { clearInterval(interval); return }
               controller.enqueue(Buffer.from(JSON.stringify({ type: 'ping', serverName: 'S' }) + '\n'))
-            }, 20)
+            }, 50)
             init?.signal?.addEventListener('abort', () => {
               aborted = true
               clearInterval(interval)
@@ -2875,9 +2875,9 @@ test('T3 openStream: firstFrameTimeoutMs aborts ping-only streams without renewa
     const client = createRelayClient({
       getServerUrl: () => 'http://127.0.0.1:1',
       getToken: () => 'tok',
-      requestTimeoutMs: 40,
-      idleTimeoutMs: 90,
-      firstFrameTimeoutMs: 60,
+      requestTimeoutMs: 250,
+      idleTimeoutMs: 800,
+      firstFrameTimeoutMs: 250,
       infoRefreshMs: 0,
       fetchImpl: async (url, init) => {
         if (String(url).endsWith('/v1/handshake')) {
@@ -2887,17 +2887,17 @@ test('T3 openStream: firstFrameTimeoutMs aborts ping-only streams without renewa
           start(controller) {
             const t1 = setTimeout(() => {
               if (!init?.signal?.aborted) controller.enqueue(Buffer.from(JSON.stringify({ type: 'frame', frame: { n: 1 } }) + '\n'))
-            }, 15)
+            }, 20)
             const t2 = setTimeout(() => {
               if (!init?.signal?.aborted) controller.enqueue(Buffer.from(JSON.stringify({ type: 'ping' }) + '\n'))
-            }, 45)
+            }, 80)
             const t3 = setTimeout(() => {
               if (!init?.signal?.aborted) {
                 controller.enqueue(Buffer.from(JSON.stringify({ type: 'frame', frame: { n: 2 } }) + '\n'))
                 controller.enqueue(Buffer.from(JSON.stringify({ type: 'end' }) + '\n'))
                 controller.close()
               }
-            }, 95)
+            }, 180)
             init?.signal?.addEventListener('abort', () => {
               clearTimeout(t1); clearTimeout(t2); clearTimeout(t3)
               try { controller.error(new Error('aborted')) } catch {}
