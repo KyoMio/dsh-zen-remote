@@ -6,8 +6,8 @@
 </p>
 
 <p align="center">
-  <b>一个 DeepSeek Harness 插件、三种角色——以多机节点端互通互联为核心。</b><br>
-  将多台电脑连成零公网 IP 的端到端加密虚拟网络，由网关统一提供手机 PWA 扫码直登与锁屏推送；也支持不搭网关的独立主从点对点配对。
+  <b>一个 DeepSeek Harness 插件、三种角色——手机远程控制与多机端到端加密互联。</b><br>
+  手机远程控制通过 iOS / Android PWA 扫码即开，免装 App、免公网 IP，支持锁屏 Web Push 推送。多机端到端加密互联在统一桌面侧边栏挂载远程工作区，并通过 Plugin Bridge 跨机同步 dsh-better-sidebar 等插件面板。单机场景仍可用 host 模式独立配对，无需网关。
 </p>
 
 <p align="center">
@@ -15,7 +15,7 @@
 <a href="https://www.npmjs.com/package/dsh-zen-remote"><img src="https://img.shields.io/npm/dm/dsh-zen-remote?style=flat-square&color=0B7285&label=downloads" alt="npm downloads"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0B7285?style=flat-square" alt="MIT"></a>
 <a href="https://dsh-plugin.org/plugins/kyomio/dsh-zen-remote"><img src="https://dsh-plugin.org/badges/listed.svg" alt="Listed on dsh-plugin.org"></a>
-<a href="https://www.opensourcealternatives.to"><img src="https://www.opensourcealternatives.to/badge-osa.svg" alt="As seen on Open Source Alternatives" height="20"></a>
+<a href="https://www.opensourcealternatives.to/item/dsh-zen-remote"><img src="https://www.opensourcealternatives.to/badge-osa.svg" alt="As seen on Open Source Alternatives" height="20"></a>
 <br>
 <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2.1%20%E2%80%93%200.3.0--rc.4-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.2.1 – 0.3.0-rc.4">
 <img src="https://img.shields.io/node/v/dsh-zen-remote?style=flat-square&color=339933&logo=nodedotjs&logoColor=white" alt="Node">
@@ -26,7 +26,7 @@
 
 <p align="center"><a href="https://zen-remote.com/">官方网站</a> · <a href="https://zen-remote.com/docs/quickstart">在线文档与快速上手</a> · <a href="https://zen-remote.com/docs/self-hosted-quickstart">独立配对与自建教程</a> · <a href="README.md">English</a></p>
 
-**dsh-zen-remote 是什么？** 一个 DeepSeek Harness 开源插件：将多台电脑连成端到端加密的虚拟组网，工作设备无需公网 IP。你可以完全自建开源中继网关（`gateway-server/`），也可以使用官方提供的网关服务（[zen-remote.com](https://zen-remote.com/)），支持一键 OAuth 登录入网、多边缘节点择优接入与手机 PWA 扫码即开；PWA 经过离线缓存优化，单次缓存后即可做到秒开。同时提供锁屏推送与独立主从点对点配对。在 DSH「插件」页添加 `dsh-zen-remote` 安装，无头服务器可运行 `npx dsh-zen-remote setup`。MIT 开源。
+**dsh-zen-remote 是什么？** `dsh-zen-remote` 是一个开源的 DeepSeek Harness（DSH）插件，用于手机远程控制与多机端到端加密互联。手机远程控制免装 App，在 iOS Safari 或 Android Chrome 扫码即开 PWA，工作设备免公网 IP，并接收端到端加密的锁屏 Web Push 通知。多机端到端加密互联把多台电脑连成一张虚拟网络。统一的桌面侧边栏将远程工作区与本地工作区一并挂载，Plugin Bridge 跨机同步 `dsh-better-sidebar` 等插件面板。你可以自建开源中继网关（`gateway-server/`），也可以使用官方托管网关服务（[zen-remote.com](https://zen-remote.com/)），支持一键 OAuth 登录、多边缘节点择优接入与手机扫码即开 PWA。单机 `host` 与桌面客户端配对无需网关。在 DSH「插件」页添加 `dsh-zen-remote` 安装，无头服务器可运行 `npx dsh-zen-remote setup`。MIT 开源。
 
 <p align="center">
   <picture>

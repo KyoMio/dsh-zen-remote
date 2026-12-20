@@ -6,8 +6,8 @@
 </p>
 
 <p align="center">
-  <b>One DeepSeek Harness plugin, three roles — built for cross-machine peer mesh.</b><br>
-  Link computers into an end-to-end encrypted virtual mesh with zero public IPs and gateway-served phone PWA + lock-screen push, or pair single machines standalone without a gateway.
+  <b>One DeepSeek Harness plugin, three roles — mobile remote control &amp; multi-machine end-to-end encrypted mesh.</b><br>
+  Phone remote control opens an iOS/Android PWA from a QR code with no app install, no public IP, and lock-screen Web Push. Multi-machine interconnection mounts remote workspaces in one desktop sidebar and syncs plugin panels such as dsh-better-sidebar across machines through Plugin Bridge. Standalone host pairing still covers a single machine without a gateway.
 </p>
 
 <p align="center">
@@ -15,7 +15,7 @@
 <a href="https://www.npmjs.com/package/dsh-zen-remote"><img src="https://img.shields.io/npm/dm/dsh-zen-remote?style=flat-square&color=0B7285&label=downloads" alt="npm downloads"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-0B7285?style=flat-square" alt="MIT"></a>
 <a href="https://dsh-plugin.org/plugins/kyomio/dsh-zen-remote"><img src="https://dsh-plugin.org/badges/listed.svg" alt="Listed on dsh-plugin.org"></a>
-<a href="https://www.opensourcealternatives.to"><img src="https://www.opensourcealternatives.to/badge-osa.svg" alt="As seen on Open Source Alternatives" height="20"></a>
+<a href="https://www.opensourcealternatives.to/item/dsh-zen-remote"><img src="https://www.opensourcealternatives.to/badge-osa.svg" alt="As seen on Open Source Alternatives" height="20"></a>
 <br>
 <img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2.1%20%E2%80%93%200.3.0--rc.4-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.2.1 – 0.3.0-rc.4">
 <img src="https://img.shields.io/node/v/dsh-zen-remote?style=flat-square&color=339933&logo=nodedotjs&logoColor=white" alt="Node">
@@ -26,7 +26,7 @@
 
 <p align="center"><a href="https://zen-remote.com/en">Website</a> · <a href="https://zen-remote.com/en/docs/quickstart">Quickstart Docs</a> · <a href="https://zen-remote.com/en/docs/self-hosted-quickstart">Self-Hosted Guide</a> · <a href="README.zh-CN.md">中文文档</a></p>
 
-**What is dsh-zen-remote?** An open-source plugin for DeepSeek Harness that links your computers into an end-to-end encrypted virtual mesh with no public IPs on your machines. You can self-host the open-source relay gateway (`gateway-server/`), or use the official gateway service ([zen-remote.com](https://zen-remote.com/en)) for one-click OAuth sign-in, automatic multi-edge selection, and a scan-to-open phone PWA that opens near-instantly after its first cached load. It also supports lock-screen push notifications and standalone host/client pairing. Install via DSH Plugins (`dsh-zen-remote`) or `npx dsh-zen-remote setup`. MIT licensed.
+**What is dsh-zen-remote?** `dsh-zen-remote` is an open-source DeepSeek Harness (DSH) plugin for mobile remote control and multi-machine end-to-end encrypted interconnection. Phone remote control opens a scan-to-open PWA on iOS Safari or Android Chrome with no app install and no public IP, and delivers end-to-end encrypted lock-screen Web Push notifications. Multi-machine interconnection links computers into an end-to-end encrypted virtual mesh. One desktop sidebar mounts remote workspaces alongside local ones, and Plugin Bridge syncs plugin panels such as `dsh-better-sidebar` across machines. You can self-host the open-source relay gateway (`gateway-server/`) or use the official hosted gateway ([zen-remote.com](https://zen-remote.com/en)) for one-click OAuth sign-in, automatic multi-edge selection, and the hosted scan-to-open PWA. Standalone host and client pairing works without a gateway. Install via DSH Plugins (`dsh-zen-remote`) or `npx dsh-zen-remote setup`. MIT licensed.
 
 <p align="center">
   <picture>
