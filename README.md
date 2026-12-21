@@ -24,7 +24,7 @@
 <img src="https://img.shields.io/badge/PWA-Web%20Push-5A0FC8?style=flat-square&logo=pwa&logoColor=white" alt="PWA + Web Push">
 </p>
 
-<p align="center"><a href="https://zen-remote.com/en">Website</a> · <a href="https://zen-remote.com/en/docs/quickstart">Quickstart Docs</a> · <a href="https://zen-remote.com/en/docs/self-hosted-quickstart">Self-Hosted Guide</a> · <a href="README.zh-CN.md">中文文档</a></p>
+<p align="center"><a href="https://zen-remote.com/en">Website</a> · <a href="https://zen-remote.com/en/docs/quickstart">Quickstart Docs</a> · <a href="https://zen-remote.com/en/docs/self-hosted-quickstart">Self-Hosted Guide</a> · <a href="CONTRIBUTING.md">Contributing</a> · <a href="README.zh-CN.md">中文文档</a></p>
 
 **What is dsh-zen-remote?** `dsh-zen-remote` is an open-source DeepSeek Harness (DSH) plugin for mobile remote control and multi-machine end-to-end encrypted interconnection. Phone remote control opens a scan-to-open PWA on iOS Safari or Android Chrome with no app install and no public IP, and delivers end-to-end encrypted lock-screen Web Push notifications. Multi-machine interconnection links computers into an end-to-end encrypted virtual mesh. One desktop sidebar mounts remote workspaces alongside local ones, and Plugin Bridge syncs plugin panels such as `dsh-better-sidebar` across machines. You can self-host the open-source relay gateway (`gateway-server/`) or use the official hosted gateway ([zen-remote.com](https://zen-remote.com/en)) for one-click OAuth sign-in, automatic multi-edge selection, and the hosted scan-to-open PWA. Standalone host and client pairing works without a gateway. Install via DSH Plugins (`dsh-zen-remote`) or `npx dsh-zen-remote setup`. MIT licensed.
 
@@ -96,6 +96,7 @@
 5. [Mobile PWA &amp; Lock-Screen Push](#5-mobile-pwa--lock-screen-push)
 6. [Advanced Settings &amp; Field Reference](#6-advanced-settings--field-reference)
 7. [Security Model, Version Tolerance &amp; Known Notes](#7-security-model-version-tolerance--known-notes)
+8. [Development &amp; Contributing](#development--contributing)
 
 ---
 
@@ -182,8 +183,9 @@ Add the dependency to the profile's `package.json` (`~/.dsh/profiles/desktop` fo
 ```
 
 ```sh
+cd /path/to/dsh-zen-remote && pnpm install && pnpm build
 cd ~/.dsh/profiles/desktop && pnpm install
-# For a link: checkout, also run `npm install --omit=dev` inside the repository so the gateway subprocess resolves `web-push`.
+# For a link: checkout, `pnpm install && pnpm build` builds `lib/` and installs `web-push` for the gateway subprocess.
 ```
 
 #### Upgrading &amp; Uninstall
@@ -522,11 +524,25 @@ In depth: [Public Access &amp; Relay Protocol](docs/remote-access.en.md) · [Int
   </a>
 </p>
 
+## Development &amp; Contributing
+
+Want to build from source, run the test suite, or contribute a fix? Pull requests target **`main`** by default — see [`CONTRIBUTING.md`](CONTRIBUTING.md) for full branch, issue, and PR guidelines.
+
+```sh
+pnpm install   # install dependencies (Node >= 24 for full test suite)
+pnpm build     # build lib/ (gitignored; built automatically on npm pack/publish)
+pnpm verify    # typecheck + build-artifact & comment guardrails
+pnpm test      # full test suite + doc-version check
+```
+
+If you also touch `gateway-server/`, run `pnpm --dir gateway-server install && pnpm --dir gateway-server verify && pnpm --dir gateway-server build && pnpm --dir gateway-server test`. For engineering invariants and module layout, see [`AGENTS.md`](AGENTS.md) and [`docs/codebase-map.md`](docs/codebase-map.md).
+
 ## Documentation Index
 
 | Document | Scope |
 | --- | --- |
 | [Official Website &amp; Online Docs](https://zen-remote.com/en) | Visual walkthroughs, [5-step Quickstart](https://zen-remote.com/en/docs/quickstart), [Direct Pairing &amp; Self-Hosted Guide](https://zen-remote.com/en/docs/self-hosted-quickstart), and articles |
+| [Contributing Guide](CONTRIBUTING.md) | Local development setup, PR workflow (`main`), issue/PR rules, and verification checklist |
 | [Public Access &amp; Relay Protocol](docs/remote-access.en.md) | Reverse proxy snippets, device roles &amp; pairing, relay methods, peer virtual networking, security boundaries |
 | [Interface Design](docs/interface.md) | Responsive breakpoints, settings &amp; wizard components, mobile safe-area system, compatible plugins |
 | [Plugin Bridge Guide](docs/plugin-bridge.md) | Bridge declaration API, WebSocket byte/JSON-frame tunneling, fail-closed `503` contract |

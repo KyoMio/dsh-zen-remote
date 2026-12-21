@@ -27,6 +27,7 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 | 写测试或改测试夹具 | `docs/testing.md` |
 | 改版本号、热更新纪元或发版 | `docs/release.md` |
 | 部署网关子包 | `gateway-server/README.md` |
+| 开源贡献流程与 PR 规范 | `CONTRIBUTING.md` |
 | 做推广物料 | 项目级 skill `dsh-promo-video`（`.agents/skills/` 与 `.claude/skills/`，本地不入库） |
 
 ## 硬约束

@@ -3110,10 +3110,10 @@ test('⑱ cross-platform atomic writes go through src/fs-atomic.ts (no bare rena
 // ---------------------------------------------------------------------------
 // ⑲ 活跃文档断链与 docs/codebase-map.md 源码覆盖门禁。活跃文档是外部克隆的
 // 入口：引用不存在的本地文件或被 .gitignore 忽略的本地文件都会断链。扫描范围
-// 为 AGENTS.md、docs/testing.md、docs/release.md、docs/codebase-map.md；跳过
+// 为 AGENTS.md、CONTRIBUTING.md、docs/testing.md、docs/release.md、docs/codebase-map.md；跳过
 // 围栏代码块、URL、锚点、占位符、lib/ 编译产物路径与根目录外路径。
 // ---------------------------------------------------------------------------
-const ACTIVE_DOCS = ['AGENTS.md', 'docs/testing.md', 'docs/release.md', 'docs/codebase-map.md']
+const ACTIVE_DOCS = ['AGENTS.md', 'CONTRIBUTING.md', 'docs/testing.md', 'docs/release.md', 'docs/codebase-map.md']
 const DOC_FILE_EXTENSIONS = new Set([
   'md', 'markdown', 'json', 'jsonc', 'yml', 'yaml',
   'ts', 'tsx', 'mts', 'cts', 'mjs', 'cjs', 'js', 'jsx',

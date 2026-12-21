@@ -24,7 +24,7 @@
 <img src="https://img.shields.io/badge/PWA-Web%20Push-5A0FC8?style=flat-square&logo=pwa&logoColor=white" alt="PWA + Web Push">
 </p>
 
-<p align="center"><a href="https://zen-remote.com/">官方网站</a> · <a href="https://zen-remote.com/docs/quickstart">在线文档与快速上手</a> · <a href="https://zen-remote.com/docs/self-hosted-quickstart">独立配对与自建教程</a> · <a href="README.md">English</a></p>
+<p align="center"><a href="https://zen-remote.com/">官方网站</a> · <a href="https://zen-remote.com/docs/quickstart">在线文档与快速上手</a> · <a href="https://zen-remote.com/docs/self-hosted-quickstart">独立配对与自建教程</a> · <a href="CONTRIBUTING.md#中文贡献指南">参与贡献</a> · <a href="README.md">English</a></p>
 
 **dsh-zen-remote 是什么？** `dsh-zen-remote` 是一个开源的 DeepSeek Harness（DSH）插件，用于手机远程控制与多机端到端加密互联。手机远程控制免装 App，在 iOS Safari 或 Android Chrome 扫码即开 PWA，工作设备免公网 IP，并接收端到端加密的锁屏 Web Push 通知。多机端到端加密互联把多台电脑连成一张虚拟网络。统一的桌面侧边栏将远程工作区与本地工作区一并挂载，Plugin Bridge 跨机同步 `dsh-better-sidebar` 等插件面板。你可以自建开源中继网关（`gateway-server/`），也可以使用官方托管网关服务（[zen-remote.com](https://zen-remote.com/)），支持一键 OAuth 登录、多边缘节点择优接入与手机扫码即开 PWA。单机 `host` 与桌面客户端配对无需网关。在 DSH「插件」页添加 `dsh-zen-remote` 安装，无头服务器可运行 `npx dsh-zen-remote setup`。MIT 开源。
 
@@ -96,6 +96,7 @@
 5. [手机 PWA 与锁屏推送](#5-手机-pwa-与锁屏推送)
 6. [进阶配置与字段参考](#6-进阶配置与字段参考)
 7. [架构、安全模型与已知说明](#7-架构安全模型与已知说明)
+8. [开发与贡献](#开发与贡献)
 
 ---
 
@@ -182,8 +183,9 @@ dsh-zen-remote telemetry <on|off|status|preview>               # 开关遥测、
 ```
 
 ```sh
+cd /path/to/dsh-zen-remote && pnpm install && pnpm build
 cd ~/.dsh/profiles/desktop && pnpm install
-# 若使用 link: 本地仓库，还需在仓库目录内执行一次 npm install --omit=dev 安装网关子进程的 web-push 依赖
+# 若使用 link: 本地仓库，先在仓库内执行 pnpm install && pnpm build，以生成 lib/ 并为网关子进程安装 web-push 依赖
 ```
 
 #### 升级与卸载
@@ -522,11 +524,25 @@ DSH `0.3.0-rc.1` 移除了实验性消息回溯。只有仍提供 `rewind` 服�
   </a>
 </p>
 
+## 开发与贡献
+
+欢迎从源码构建、运行测试或提交修复。PR 默认提交到 **`main`** 分支，完整开发流程、Issue 与 PR 规范请见 [贡献指南（`CONTRIBUTING.md`）](CONTRIBUTING.md#中文贡献指南)。
+
+```sh
+pnpm install   # 安装依赖（运行完整测试集需 Node >= 24）
+pnpm build     # 编译 lib/（不入 Git，npm 发包时自动构建）
+pnpm verify    # 类型检查 + 产物与注释门禁
+pnpm test      # 全量单测 + 文档版本一致性检查
+```
+
+如改动了 `gateway-server/`，请一并执行 `pnpm --dir gateway-server install && pnpm --dir gateway-server verify && pnpm --dir gateway-server build && pnpm --dir gateway-server test`。项目工程约束与模块索引见 [`AGENTS.md`](AGENTS.md) 与 [`docs/codebase-map.md`](docs/codebase-map.md)。
+
 ## 深度文档索引
 
 | 文档 | 内容范围 |
 | --- | --- |
 | [官方网站与在线文档](https://zen-remote.com/) | 图文上手教程、[5 步快速开始](https://zen-remote.com/docs/quickstart)、[不使用官方网关教程](https://zen-remote.com/docs/self-hosted-quickstart)与实战文章 |
+| [贡献指南](CONTRIBUTING.md#中文贡献指南) | 本地开发环境、`main` 分支提 PR 约定、Issue / PR 规范与验证清单 |
 | [公网接入与中继协议](docs/remote-access.md) | 反向代理配置、设备角色与配对、中继方法表、节点虚拟组网、安全边界 |
 | [界面设计文档](docs/interface.md) | 响应式断点、设置与向导部件、移动端安全区体系、兼容插件清单 |
 | [插件桥开发文档](docs/plugin-bridge.md) | 协作声明接口、WebSocket 字节/JSON 帧隧道、Fail-Closed `503` 约定 |

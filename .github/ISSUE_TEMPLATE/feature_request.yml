@@ -1,0 +1,33 @@
+name: Feature Request / 功能建议
+description: Suggest an improvement, new capability, or plugin compatibility / 提出功能需求、体验改进或插件适配建议
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area / 涉及模块
+      options:
+        - Mobile PWA & Push / 手机端与推送
+        - Peer Mesh / 多机虚拟网络
+        - Host & Desktop Client / 单机与桌面客户端
+        - Plugin Bridge / 第三方插件适配
+        - Self-Hosted Gateway / 自建网关
+        - CLI / 命令行工具
+        - Docs / 文档
+        - Other / 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use case or problem / 使用场景或痛点
+      description: What are you trying to accomplish, and what gets in the way today? / 你想解决什么场景的问题？目前哪里不顺手？
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution / 期望方案（可选）
+      description: Share any ideas, UX expectations, or alternatives you have considered. / 如果有初步想法或参考方案，欢迎补充。
