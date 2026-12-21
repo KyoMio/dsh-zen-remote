@@ -1,10 +1,10 @@
-/* dsh-zen-remote · T22a gateway shared secret (lib/lan-gate-server.cjs)
+/* dsh-zen-remote · T22a gateway shared secret (lan-gate-server.cjs)
  *
  * The desktop-client relay depends on a secret only the gateway can write:
  * the host plugin mints it per apply, lan-gate.mjs hands it to this child
  * through LAN_GATE_RELAY_SECRET, and every device-authenticated forward
  * carries it as x-zen-remote-secret. These tests boot the REAL gateway child
- * (test/util.cjs spawns lib/lan-gate-server.cjs with the env var) behind the
+ * (test/util.cjs spawns lan-gate-server.cjs with the env var) behind the
  * recording mock upstream and pin the four contract points:
  *   - a device request reaches upstream WITH the correct secret;
  *   - a local direct request never carries it (or any marking header);

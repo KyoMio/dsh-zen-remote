@@ -1,0 +1,69 @@
+name: Bug Report / 问题反馈
+description: Report a bug or unexpected behavior / 反馈程序错误或异常行为
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For **security vulnerabilities**, please use [Private Vulnerability Reporting](https://github.com/KyoMio/dsh-zen-remote/security/advisories/new) instead of a public issue.
+        感谢反馈问题！如涉及**安全漏洞**，请勿公开提交，请走 [私密漏洞上报](https://github.com/KyoMio/dsh-zen-remote/security/advisories/new)。
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? / 问题描述
+      description: Describe the bug and what you expected to happen. / 描述实际现象与预期行为。
+      placeholder: e.g. DSH exits unexpectedly when switching VPN on Windows...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 复现步骤
+      description: Minimal steps to trigger the issue. / 尽量精简的复现步骤。
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: role
+    attributes:
+      label: Role or component / 角色或组件
+      options:
+        - peer (Peer Node / 节点端)
+        - host (Standalone Host / 单机主服务端)
+        - client (Desktop Client / 桌面客户端)
+        - Mobile PWA / Push (手机端或推送)
+        - gateway-server (Self-Hosted Gateway / 自建网关)
+        - CLI (dsh-zen-remote CLI)
+        - Other / 其他
+    validations:
+      required: true
+
+  - type: input
+    id: plugin_version
+    attributes:
+      label: dsh-zen-remote version / 插件版本
+      placeholder: e.g. 3.1.5 (and gateway-server version if applicable)
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment / 运行环境
+      description: OS, Node.js version, DSH version, and mobile browser if relevant. / 操作系统、DSH 版本、Node 版本（如涉及手机端可注明系统与浏览器）。
+      placeholder: e.g. Windows 11, DSH 0.3.0-rc.4, Node 24.x
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or diagnostic output / 日志或诊断信息
+      description: Optional. Paste relevant error logs or redacted output from `dsh-zen-remote status --debug`. Please remove tokens, passwords, or private domains first. / 可选，请先脱敏移除令牌、密码与私密域名。
+      render: text

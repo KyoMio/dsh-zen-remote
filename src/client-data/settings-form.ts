@@ -81,7 +81,7 @@ function isRoutableVapidHost(value: string): boolean {
 }
 
 /** Client-side mirror of the host/gateway RFC 8292 contact check
- * (`src/config.ts`, `lib/lan-gate-server.cjs`): a routable `mailto:` or
+ * (`src/config.ts`, `lan-gate-server.cjs`): a routable `mailto:` or
  * `https://` subject, rejecting empty/whitespace values, single-label hosts,
  * `localhost`/`*.localhost`, `*.local`, `*.invalid`, `*.example`, IP literals
  * and malformed URLs. `localhost` is judged on the host segment only. */
@@ -800,7 +800,7 @@ export interface ClaimRouteBody {
 }
 
 /** The gateway's 32-character unambiguous pairing-code alphabet (no 0/O/1/I/L)
- * and fixed 8-character length (`lib/lan-gate-server.cjs:330-335`). */
+ * and fixed 8-character length (`lan-gate-server.cjs:330-335`). */
 export const PAIRING_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
 export const PAIRING_CODE_LENGTH = 8
 

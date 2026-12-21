@@ -19,11 +19,14 @@ import {
   AUTO_RESUME_PLUGIN_SELECTOR,
 } from '../src/client/compat/host-contracts.ts'
 
+const stripCssComments = (css) => css.replace(/\/\*[\s\S]*?\*\//g, '')
+
 const ruleBody = (css, selector, label) => {
+  const clean = stripCssComments(css)
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const match = new RegExp(`(?:^|\\n)\\s*${escaped}\\s*\\{([^}]*)\\}`).exec(css)
+  const match = new RegExp(`(?:^|\\n)\\s*${escaped}\\s*\\{([^}]*)\\}`).exec(clean)
   assert.ok(match, `${label}: rule \`${selector}\` is gone`)
-  return match[1].replace(/\/\*[\s\S]*?\*\//g, '')
+  return match[1]
 }
 
 test('tablet safe-area: >=1024px standalone rule and ungated :root variables', () => {
@@ -182,19 +185,19 @@ test('info-sheet stacking promotion and UI-1 turn-tail clock + info-card stat ke
   const phone = /@media \(max-width: 767px\) \{/.exec(INFO_CSS)
   assert.ok(phone && promotion.index > phone.index)
 
-  const tailTime = ruleBody(CONTENT_CSS, '[data-chat-flow-kind="turn-tail"] [class$="_actions"] [class$="_timeEnd"]', 'CONTENT_CSS')
+  const tailTime = ruleBody(CONTENT_CSS, '[data-chat-flow-kind="turn-tail"] [class$="_actions"]:not([data-presented-file] *) [class$="_timeEnd"]', 'CONTENT_CSS')
   assert.ok(/white-space:\s*nowrap\s*!important/.test(tailTime))
   assert.ok(!/flex-basis:\s*100%/.test(tailTime))
   assert.ok(!/white-space:\s*normal/.test(tailTime))
   assert.ok(/flex:\s*none\s*!important/.test(tailTime))
 
-  const rowTime = ruleBody(LAYOUT_CSS, '[data-phase] [class$="_actions"] [class$="_timeEnd"]', 'LAYOUT_CSS')
+  const rowTime = ruleBody(LAYOUT_CSS, '[data-phase] [class$="_actions"]:not([data-presented-file] *) [class$="_timeEnd"]', 'LAYOUT_CSS')
   assert.ok(/flex:\s*none\s*!important/.test(rowTime))
   assert.ok(!/min-width:\s*0/.test(rowTime) && !/flex:\s*0 1 auto/.test(rowTime))
 
-  const endInfo = ruleBody(CONTENT_CSS, '[data-chat-flow-kind="turn-tail"] [class$="_actions"] [class$="_endInfo"]', 'CONTENT_CSS')
+  const endInfo = ruleBody(CONTENT_CSS, '[data-chat-flow-kind="turn-tail"] [class$="_actions"]:not([data-presented-file] *) [class$="_endInfo"]', 'CONTENT_CSS')
   assert.ok(/flex:\s*none/.test(endInfo))
-  const tailRows = [...CONTENT_CSS.matchAll(/\n\s*\[data-chat-flow-kind="turn-tail"\] \[class\$="_actions"\]\s*\{([^}]*)\}/g)]
+  const tailRows = [...CONTENT_CSS.matchAll(/\n\s*\[data-chat-flow-kind="turn-tail"\] \[class\$="_actions"\]:not\(\[data-presented-file\] \*\)\s*\{([^}]*)\}/g)]
   const tailRow = tailRows.map((m) => m[1]).find((body) => /flex-wrap/.test(body))
   assert.ok(tailRow)
   assert.ok(/height:\s*auto\s*!important/.test(tailRow) && /overflow:\s*visible\s*!important/.test(tailRow))
@@ -393,7 +396,7 @@ test('alpha.4 cleanup: dead textarea rules removed; RecoveryCard, SessionPanelTo
   assert.match(recoveryLegacyCard, /z-index:\s*25\s*!important;/)
   assert.match(CONTENT_CSS, /\[data-actions-reveal="hover"\] \[class\$="_timeEnd"\]/)
   assert.match(CONTENT_CSS, /\[data-actions-reveal="hover"\] \[class\$="_timeStart"\]/)
-  assert.match(CONTENT_CSS, /\[data-actions-reveal="hover"\] \[class\$="_actions"\]/)
+  assert.match(CONTENT_CSS, /\[data-actions-reveal="hover"\] \[class\$="_actions"\]:not\(\[data-presented-file\] \*\)/)
   assert.match(
     HEADER_CSS.slice(HEADER_CSS.indexOf('@media (max-width: 767px)')),
     /\[data-session-panel\] \[data-session-panel-section\]\[data-zen-section-focus="1"\]/,
@@ -784,4 +787,172 @@ test('KMN-35 non-standalone mobile viewport, 360px overflow guards, and install 
   const urlInput = ruleBody(phoneBlock, '[data-mobile-nav="pwa-install-url"]', 'HOME_CSS install copy URL')
   assert.match(urlInput, /box-sizing:\s*border-box;/)
   assert.match(urlInput, /width:\s*100%;/)
+})
+
+/** Collect every rule head from a flattened mobile stylesheet (comments removed). */
+function cssRuleHeads(css) {
+  const clean = stripCssComments(css)
+  const heads = []
+  let chunk = ''
+  for (const ch of clean) {
+    if (ch === '{') {
+      const head = chunk.trim()
+      if (head !== '' && !head.startsWith('@')) heads.push(head)
+      chunk = ''
+    } else if (ch === '}') {
+      chunk = ''
+    } else {
+      chunk += ch
+    }
+  }
+  return heads
+}
+
+/** Return every complete block whose head matches the given @media condition regex source, by brace depth. */
+function mediaBlocks(css, conditionSource) {
+  const clean = stripCssComments(css)
+  const blocks = []
+  const re = new RegExp(`@media\\s*\\(\\s*${conditionSource}\\s*\\)\\s*\\{`, 'g')
+  for (const match of clean.matchAll(re)) {
+    const open = match.index + match[0].length - 1
+    let depth = 0
+    let close = -1
+    for (let i = open; i < clean.length; i += 1) {
+      const ch = clean[i]
+      if (ch === '{') depth += 1
+      else if (ch === '}') {
+        depth -= 1
+        if (depth === 0) {
+          close = i
+          break
+        }
+      }
+    }
+    assert.ok(close > open, `unterminated @media (${conditionSource}) block`)
+    blocks.push({ start: open, end: close, body: clean.slice(open + 1, close) })
+  }
+  return blocks
+}
+
+function outsideMediaBlocks(css, blocks) {
+  const clean = stripCssComments(css)
+  let out = ''
+  let cursor = 0
+  for (const block of blocks) {
+    out += clean.slice(cursor, block.start)
+    cursor = block.end + 1
+  }
+  return out + clean.slice(cursor)
+}
+
+test('KMN-59 turn-tail and phase _actions/_root rules exclude presented file cards', () => {
+  const sheets = [
+    ['CONTENT_CSS', CONTENT_CSS],
+    ['LAYOUT_CSS', LAYOUT_CSS],
+    ['COMPAT_CSS', COMPAT_CSS],
+    ['MISC_CSS', MISC_CSS],
+    ['HOME_CSS', HOME_CSS],
+    ['HEADER_CSS', HEADER_CSS],
+    ['COMPOSER_CSS', COMPOSER_CSS],
+    ['INFO_CSS', INFO_CSS],
+  ]
+
+  // Every _actions selector in the turn-tail / data-phase chrome rules carries
+  // the presented-file lower bound, so the delivery card's own _actions slot
+  // never gets width:100%, flex-wrap or the message-row overflow clamp.
+  for (const [name, css] of [['CONTENT_CSS', CONTENT_CSS], ['LAYOUT_CSS', LAYOUT_CSS]]) {
+    for (const head of cssRuleHeads(css)) {
+      for (const selector of head.split(',').map((part) => part.trim()).filter(Boolean)) {
+        if (selector.includes('[class$="_actions"]')) {
+          assert.ok(
+            selector.includes(':not([data-presented-file] *)'),
+            `${name}: _actions selector can leak into [data-presented-file]: ${selector}`,
+          )
+        }
+        if (name === 'CONTENT_CSS' && selector.includes('[class$="_root"]')) {
+          assert.ok(
+            selector.includes('[data-chat-flow-kind="turn-tail"]') && selector.includes('[data-turn-tail]'),
+            `CONTENT_CSS: turn-tail _root selector must anchor on the tail owner marker: ${selector}`,
+          )
+        }
+      }
+    }
+  }
+
+  const tailWidth = ruleBody(
+    CONTENT_CSS,
+    '[data-chat-flow-kind="turn-tail"] [data-turn-tail][class$="_root"],\n  [data-chat-flow-kind="turn-tail"] [class$="_actions"]:not([data-presented-file] *)',
+    'CONTENT_CSS turn-tail width',
+  )
+  assert.match(tailWidth, /width:\s*100%;/)
+  const tailWrap = [...CONTENT_CSS.matchAll(
+    /\n\s*\[data-chat-flow-kind="turn-tail"\] \[class\$="_actions"\]:not\(\[data-presented-file\] \*\)\s*\{([^}]*)\}/g,
+  )].map((match) => match[1]).find((body) => /flex-wrap/.test(body))
+  assert.ok(tailWrap, 'CONTENT_CSS turn-tail actions rule is missing')
+  assert.match(tailWrap, /flex-wrap:\s*wrap;/)
+  assert.match(tailWrap, /overflow:\s*visible\s*!important;/)
+  const phaseActions = ruleBody(
+    LAYOUT_CSS,
+    '[data-phase] [class$="_actions"]:not([data-presented-file] *)',
+    'LAYOUT_CSS phase actions',
+  )
+  assert.match(phaseActions, /overflow:\s*hidden\s*!important;/)
+
+  // These rules stay inside their complete mobile media envelopes so
+  // >=1024px stays a pixel no-op, and no plugin stylesheet fights the host
+  // card internals. Parse the full block by brace depth: an `indexOf` check
+  // would also accept a rule that landed after the block closed.
+  const contentPhoneBlocks = mediaBlocks(CONTENT_CSS, 'max-width:\\s*767px')
+  assert.ok(contentPhoneBlocks.length > 0, 'CONTENT_CSS has no complete @media (max-width: 767px) block')
+  const turnTailSelector = '[data-chat-flow-kind="turn-tail"] [class$="_actions"]:not([data-presented-file] *)'
+  assert.ok(contentPhoneBlocks.some((block) => block.body.includes(turnTailSelector)),
+    'CONTENT_CSS turn-tail actions rules must live inside @media (max-width: 767px)')
+  assert.ok(!outsideMediaBlocks(CONTENT_CSS, contentPhoneBlocks).includes(turnTailSelector),
+    'CONTENT_CSS turn-tail actions rules leaked outside @media (max-width: 767px)')
+
+  const layoutTabletBlocks = mediaBlocks(MOBILE_CSS, 'max-width:\\s*1023px')
+  assert.ok(layoutTabletBlocks.length === 1, 'MOBILE_CSS must carry exactly one complete @media (max-width: 1023px) block')
+  const phaseActionsSelector = '[data-phase] [class$="_actions"]:not([data-presented-file] *)'
+  assert.ok(layoutTabletBlocks[0].body.includes(phaseActionsSelector),
+    'LAYOUT_CSS phase actions rules must live inside @media (max-width: 1023px)')
+  assert.ok(!outsideMediaBlocks(MOBILE_CSS, layoutTabletBlocks).includes(phaseActionsSelector),
+    'LAYOUT_CSS phase actions rules leaked outside @media (max-width: 1023px)')
+  for (const [name, css] of sheets) {
+    assert.doesNotMatch(
+      css,
+      /\[class\$="_details"\]|\[class\$="_fileName"\]/,
+      `${name} must not target the delivery card's _details / _fileName internals`,
+    )
+  }
+})
+
+test('mobile conversation root clips overflow and hides desktop width handles inside <=1023px', () => {
+  const layoutTabletBlocks = mediaBlocks(MOBILE_CSS, 'max-width:\\s*1023px')
+  assert.equal(layoutTabletBlocks.length, 1, 'MOBILE_CSS must carry exactly one complete @media (max-width: 1023px) block')
+  const body = layoutTabletBlocks[0].body
+  const outside = outsideMediaBlocks(MOBILE_CSS, layoutTabletBlocks)
+  const desktopBlocks = mediaBlocks(MOBILE_CSS, 'min-width:\\s*1024px')
+  assert.ok(desktopBlocks.length > 0, 'MOBILE_CSS must still carry its desktop media rules')
+
+  const handleRule = /\[data-side="sidebar"\],\s*\[data-side="details"\],\s*\[data-width-handle\]\s*\{([^}]*)\}/.exec(body)
+  assert.ok(handleRule, 'the mobile drag-handle rule must hide sidebar, details, and width handles')
+  assert.match(handleRule[1], /display:\s*none\s*!important;/)
+  assert.ok(!outside.includes('[data-width-handle]'), 'the width-handle hide rule must not leak outside @media (max-width: 1023px)')
+  for (const block of desktopBlocks) {
+    assert.ok(!block.body.includes('[data-width-handle]'), 'the width-handle hide rule must not leak into a desktop media block')
+  }
+
+  const activeRootRule = /\[class\$="_root"\]\[data-phase="active"\]\s*\{([^}]*)\}/.exec(body)
+  assert.ok(activeRootRule, 'the mobile active conversation root overflow rule is missing')
+  assert.match(activeRootRule[1], /overflow:\s*clip\s*!important;/)
+  assert.ok(
+    !outside.includes('[class$="_root"][data-phase="active"]'),
+    'the active conversation root overflow rule must not leak outside @media (max-width: 1023px)',
+  )
+  for (const block of desktopBlocks) {
+    assert.ok(
+      !block.body.includes('[class$="_root"][data-phase="active"]'),
+      'the active conversation root overflow rule must not leak into a desktop media block',
+    )
+  }
 })

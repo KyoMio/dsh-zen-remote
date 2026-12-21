@@ -336,7 +336,7 @@
   }
 
   // A paired device defaults to kind "auto" — the gateway never sets
-  // data-lan-device for it (see lib/lan-gate-server.cjs), only for an
+  // data-lan-device for it (see lan-gate-server.cjs), only for an
   // explicit "phone" or "desktop". Gating on the literal "phone" value meant
   // this never loaded on a real phone left at its default kind. Matching
   // app.css's own `:not([data-lan-device="desktop"])` gate here instead:

@@ -879,8 +879,7 @@ test('⑤ apply() must not snapshot-destructure volatile config (AST-level)', ()
 // ---------------------------------------------------------------------------
 // ⑥ 开源主仓脱敏守卫。敏感词表在下面的 SENSITIVE 里用拼接构造——本文件
 // 自己不含明文敏感词，因此也不需要路径豁免；按大小写不敏感扫描所有 git
-// 跟踪文件（含手工维护的 lib/lan-gate-server.cjs，仅跳过 tsc/esbuild
-// 再生产物）。
+// 跟踪文件（含根目录手写的 lan-gate-server.cjs，跳过 tsc/esbuild 再生产物）。
 // ---------------------------------------------------------------------------
 const OFFICIAL_ORIGIN_KW = 'console.' + 'zen-remote' + '.com'
 const OFFICIAL_ORIGIN_ALLOWLIST = new Set([
@@ -906,7 +905,7 @@ test('⑥ no production-site or ops-route vocabulary in the open-source repo', (
   const offenders = []
   const unreadable = []
   for (const f of tracked) {
-    if (f !== 'lib/lan-gate-server.cjs' && /^(lib|\.client-build)\//.test(f)) continue
+    if (/^(lib|\.client-build)\//.test(f)) continue
     let buf
     try {
       buf = fs.readFileSync(path.join(root, f))
@@ -982,7 +981,7 @@ function scanIosPwaMetaViolations(entries) {
       label: 'apple-mobile-web-app-status-bar-style / black-translucent',
       re: /(?:apple-mobile-web-app-status-bar-style|black-translucent)/i,
       allowChunk: (file, lineText, rawLine) =>
-        (file === 'lib/lan-gate-server.cjs' && /\bAPPLE_META_RE\b/.test(rawLine)) ||
+        (file === 'lan-gate-server.cjs' && /\bAPPLE_META_RE\b/.test(rawLine)) ||
         (file === 'src/client/debug.ts' && rawLine.includes("querySelector('meta[name=\"apple-mobile-web-app-status-bar-style\"]')")),
     },
     {
@@ -1011,7 +1010,7 @@ test('⑦ iOS standalone PWA meta invariants (no black-translucent or viewport-f
   // Negative proof: catch past regressions from commits 4227c027 and 3856dd05.
   const pastRegressions = [
     {
-      file: 'lib/lan-gate-server.cjs',
+      file: 'lan-gate-server.cjs',
       text: "const APPLE_META = '<meta name=\"apple-mobile-web-app-status-bar-style\" content=\"black-translucent\">'",
     },
     {
@@ -1019,7 +1018,7 @@ test('⑦ iOS standalone PWA meta invariants (no black-translucent or viewport-f
       text: "if (viewport !== null) viewport.content = 'width=device-width, initial-scale=1, viewport-fit=cover'",
     },
     {
-      file: 'lib/lan-gate-server.cjs',
+      file: 'lan-gate-server.cjs',
       text: "const VIEWPORT_META = '<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">'",
     },
     {
@@ -1031,7 +1030,7 @@ test('⑦ iOS standalone PWA meta invariants (no black-translucent or viewport-f
   assert.strictEqual(detected.length, 4, `expected scanner to catch all 4 past regressions, got: ${JSON.stringify(detected)}`)
 
   const runtimeFiles = [
-    'lib/lan-gate-server.cjs',
+    'lan-gate-server.cjs',
     ...walk(path.join(root, 'pwa'))
       .filter((f) => /\.(?:html|js)$/.test(f))
       .map((f) => `pwa/${f}`),
@@ -1465,7 +1464,7 @@ function scanPwaColdStartInvariants({ swText, lanGateText, injectText, iconFiles
 
   const bootScriptMatch = /function bootShellScript[\s\S]*?return '<script>[\s\S]*?\n\}/.exec(lanGateText)
   if (!bootScriptMatch || !bootScriptMatch[0].includes('data-dsh-boot')) {
-    offenders.push('lib/lan-gate-server.cjs bootShellScript 的 isUiReady 必须跳过 [data-dsh-boot] 过渡节点直到实界面挂载')
+    offenders.push('lan-gate-server.cjs bootShellScript 的 isUiReady 必须跳过 [data-dsh-boot] 过渡节点直到实界面挂载')
   }
 
   const bootCssMatch = /const BOOT_SHELL_CSS\s*=\s*\[([\s\S]*?)\]\.join/.exec(lanGateText)
@@ -1474,7 +1473,7 @@ function scanPwaColdStartInvariants({ swText, lanGateText, injectText, iconFiles
   const bootZ = bootZMatch ? Number(bootZMatch[1]) : NaN
   const hintZ = hintZMatch ? Number(hintZMatch[1]) : NaN
   if (!Number.isFinite(bootZ) || !Number.isFinite(hintZ) || bootZ <= hintZ) {
-    offenders.push(`lib/lan-gate-server.cjs #dsh-zen-boot z-index (${bootZ}) 必须严格高于 pwa/inject.js 通知卡 z-index (${hintZ})`)
+    offenders.push(`lan-gate-server.cjs #dsh-zen-boot z-index (${bootZ}) 必须严格高于 pwa/inject.js 通知卡 z-index (${hintZ})`)
   }
 
   return offenders
@@ -1519,7 +1518,7 @@ test('⑪ only the mobile home owns the launch list, with no placeholder rows', 
 
 test('⑪ PWA cold-start invariants (all pwa/icons precached, NAV_CACHE base/accept hygiene, boot splash gating)', () => {
   const realSw = read('pwa/sw.js')
-  const realLanGate = read('lib/lan-gate-server.cjs')
+  const realLanGate = read('lan-gate-server.cjs')
   const realInject = read('pwa/inject.js')
   const iconFiles = fs.readdirSync(path.join(root, 'pwa', 'icons')).filter((f) => !f.startsWith('.')).sort()
   assert.ok(iconFiles.includes('badge.svg') && iconFiles.includes('icon.svg'))
@@ -1950,7 +1949,7 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname are defined onl
 //    public line-scoped telemetry API.
 // ---------------------------------------------------------------------------
 test('⑮ KMN-39/41 VAPID hot IPC, hosted ICE isolation, and public mux telemetry wiring', () => {
-  const gatewaySrc = read('lib', 'lan-gate-server.cjs')
+  const gatewaySrc = read('lan-gate-server.cjs')
   for (const needle of [
     'function vapidSubjectStatus()',
     "if (pathname === '/lan-gate/vapid-subject')",
@@ -1972,7 +1971,7 @@ test('⑮ KMN-39/41 VAPID hot IPC, hosted ICE isolation, and public mux telemetr
     'LAN_GATE_VAPID_SUBJECT_EXPLICIT',
     'EXPLICIT_USER_VAPID',
   ]) {
-    assert.ok(gatewaySrc.includes(needle), `lib/lan-gate-server.cjs missing ${needle}`)
+    assert.ok(gatewaySrc.includes(needle), `lan-gate-server.cjs missing ${needle}`)
   }
   assert.ok(!gatewaySrc.includes('hostedObj.iceServers = HOSTED_ICE_SERVERS'), 'pwaBoot must never embed TURN credentials')
   const indexSrc = read('src', 'index.ts')
@@ -2032,7 +2031,7 @@ test('⑯ KMN-39/35 built-in VAPID default wiring and PWA reminder/WebView/iOS c
   assert.ok(localesSrc.includes('built-in default contact'))
   assert.equal(localesSrc.includes('Apple 可接受'), false, 'the missing-subject copy must describe the fallback, not claim Apple rejects it')
 
-  const gatewaySrc = read('lib', 'lan-gate-server.cjs')
+  const gatewaySrc = read('lan-gate-server.cjs')
   assert.ok(gatewaySrc.includes("webviewEscCopyHint: '如果无法自动复制，请长按上方链接手动复制：'"))
   assert.ok(gatewaySrc.includes("webviewEscCopyHint: 'If copying fails, long-press the link above to copy it manually:'"))
   assert.equal(gatewaySrc.includes('长按下方链接手动复制'), false, 'WebView hint must point at the link above it')
@@ -3111,10 +3110,10 @@ test('⑱ cross-platform atomic writes go through src/fs-atomic.ts (no bare rena
 // ---------------------------------------------------------------------------
 // ⑲ 活跃文档断链与 docs/codebase-map.md 源码覆盖门禁。活跃文档是外部克隆的
 // 入口：引用不存在的本地文件或被 .gitignore 忽略的本地文件都会断链。扫描范围
-// 为 AGENTS.md、docs/testing.md、docs/release.md、docs/codebase-map.md；跳过
+// 为 AGENTS.md、CONTRIBUTING.md、docs/testing.md、docs/release.md、docs/codebase-map.md；跳过
 // 围栏代码块、URL、锚点、占位符、lib/ 编译产物路径与根目录外路径。
 // ---------------------------------------------------------------------------
-const ACTIVE_DOCS = ['AGENTS.md', 'docs/testing.md', 'docs/release.md', 'docs/codebase-map.md']
+const ACTIVE_DOCS = ['AGENTS.md', 'CONTRIBUTING.md', 'docs/testing.md', 'docs/release.md', 'docs/codebase-map.md']
 const DOC_FILE_EXTENSIONS = new Set([
   'md', 'markdown', 'json', 'jsonc', 'yml', 'yaml',
   'ts', 'tsx', 'mts', 'cts', 'mjs', 'cjs', 'js', 'jsx',
@@ -3123,6 +3122,7 @@ const DOC_FILE_EXTENSIONS = new Set([
 ])
 const REQUIRED_CODEBASE_MAP_MODULES = [
   'src/fs-atomic.ts',
+  'src/network-interfaces.ts',
   'src/plain-object.ts',
   'src/wizard/relay-probe.ts',
   'src/telemetry/bridge-refusal.ts',
@@ -3421,5 +3421,955 @@ test('⑲ docs/codebase-map.md covers src files and has no dead paths', () => {
   assert.ok(
     afterClientGlobRemoval.includes(FIXTURE_CLIENT_MOBILE_HOME),
     '删除 ' + FIXTURE_CLIENT_GROUP_PATTERN + ' 分组后，未逐一登记的 src/client 源码必须报错',
+  )
+})
+
+// ---------------------------------------------------------------------------
+// ⑳ 网卡枚举统一走 src/network-interfaces.ts：Windows 上 os.networkInterfaces()
+// 会瞬态抛出 SystemError [ERR_SYSTEM_ERROR]，从 500ms 定时器或回调逃逸会
+// 终止整个 DSH Host 进程。扫描 src/ 拦截直接与别名调用，单源实现豁免。
+// ---------------------------------------------------------------------------
+const EXAMPLE_NETWORK_FILE = ['src', 'example-network.ts'].join('/')
+const OS_MODULE_SPECIFIERS = new Set(['node:os', 'os'])
+const BINDING_OTHER = 0
+const BINDING_OS = 1
+const BINDING_NETIF = 2
+
+function isOsModuleSpecifier(node) {
+  return ts.isStringLiteral(node) && OS_MODULE_SPECIFIERS.has(node.text)
+}
+
+function isOsRequireCall(node) {
+  const cur = unwrapParens(node)
+  return cur !== undefined
+    && ts.isCallExpression(cur)
+    && ts.isIdentifier(cur.expression)
+    && cur.expression.text === 'require'
+    && cur.arguments.length === 1
+    && isOsModuleSpecifier(cur.arguments[0])
+}
+
+function isOsImportCall(node) {
+  const cur = unwrapParens(node)
+  return cur !== undefined
+    && ts.isCallExpression(cur)
+    && cur.expression.kind === ts.SyntaxKind.ImportKeyword
+    && cur.arguments.length === 1
+    && isOsModuleSpecifier(cur.arguments[0])
+}
+
+function createNetworkScope(parent = null) {
+  return { parent, bindings: new Map(), owned: new Set() }
+}
+
+function getOrCreateNetworkScope(node, parentScope, ctx) {
+  let scope = ctx.scopes.get(node)
+  if (scope === undefined) {
+    scope = createNetworkScope(parentScope)
+    ctx.scopes.set(node, scope)
+  }
+  return scope
+}
+
+function lookupNetworkBinding(scope, name) {
+  for (let cur = scope; cur !== null; cur = cur.parent) {
+    if (cur.bindings.has(name)) return cur.bindings.get(name)
+  }
+  return BINDING_OTHER
+}
+
+function upgradeNetworkBinding(scope, name, bits, ctx) {
+  if (!scope.bindings.has(name)) {
+    scope.bindings.set(name, bits)
+    scope.owned.add(name)
+    if (bits !== BINDING_OTHER && ctx !== undefined && ctx !== null) ctx.changed = true
+    return bits !== BINDING_OTHER
+  }
+  const prev = scope.bindings.get(name) ?? BINDING_OTHER
+  const next = prev | bits
+  if (next !== prev) {
+    scope.bindings.set(name, next)
+    if (ctx !== undefined && ctx !== null) ctx.changed = true
+    return true
+  }
+  return false
+}
+
+function declareNetworkBinding(scope, name, bits, ctx) {
+  return upgradeNetworkBinding(scope, name, bits, ctx)
+}
+
+function predeclareNetworkBinding(scope, name) {
+  if (!scope.owned.has(name)) {
+    scope.bindings.set(name, BINDING_OTHER)
+    scope.owned.add(name)
+  }
+}
+
+function assignNetworkBinding(scope, name, bits, ctx) {
+  let target = scope
+  for (let cur = scope; cur !== null; cur = cur.parent) {
+    if (cur.owned.has(name)) {
+      target = cur
+      break
+    }
+  }
+  return upgradeNetworkBinding(target, name, bits, ctx)
+}
+
+function osModuleExportedBindingKind(imported) {
+  if (imported === 'networkInterfaces') return BINDING_NETIF
+  if (imported === 'default') return BINDING_OS
+  return BINDING_OTHER
+}
+
+function isOsModuleExpression(expr, scope) {
+  const cur = unwrapParens(expr)
+  if (cur === undefined) return false
+  if (isOsRequireCall(cur)) return true
+  if (ts.isAwaitExpression(cur)) return isOsImportCall(cur.expression)
+  return ts.isIdentifier(cur) && (lookupNetworkBinding(scope, cur.text) & BINDING_OS) !== 0
+}
+
+function isNetworkInterfacesExpression(expr, scope) {
+  const cur = unwrapParens(expr)
+  if (cur === undefined) return false
+  if (ts.isIdentifier(cur)) return (lookupNetworkBinding(scope, cur.text) & BINDING_NETIF) !== 0
+  if (ts.isPropertyAccessExpression(cur) && cur.name.text === 'networkInterfaces') {
+    return isOsModuleExpression(cur.expression, scope)
+  }
+  if (
+    ts.isElementAccessExpression(cur)
+    && cur.argumentExpression !== undefined
+    && ts.isStringLiteral(cur.argumentExpression)
+    && cur.argumentExpression.text === 'networkInterfaces'
+  ) {
+    return isOsModuleExpression(cur.expression, scope)
+  }
+  return false
+}
+
+function classifyNetworkExpression(expr, scope) {
+  let bits = BINDING_OTHER
+  if (isOsModuleExpression(expr, scope)) bits |= BINDING_OS
+  if (isNetworkInterfacesExpression(expr, scope)) bits |= BINDING_NETIF
+  return bits
+}
+
+function collectPatternIdentifiers(pattern, out) {
+  if (pattern === undefined || pattern === null) return
+  if (ts.isIdentifier(pattern)) {
+    out.push(pattern)
+    return
+  }
+  if (ts.isObjectBindingPattern(pattern) || ts.isArrayBindingPattern(pattern)) {
+    for (const element of pattern.elements) {
+      if (!ts.isBindingElement(element)) continue
+      collectPatternIdentifiers(element.name, out)
+    }
+  }
+}
+
+function bindPatternWithBits(pattern, sourceBits, scope, ctx) {
+  if (pattern === undefined || pattern === null) return
+  if (ts.isIdentifier(pattern)) {
+    declareNetworkBinding(scope, pattern.text, sourceBits, ctx)
+    return
+  }
+  if (ts.isObjectBindingPattern(pattern)) {
+    for (const element of pattern.elements) {
+      if (!ts.isBindingElement(element)) continue
+      let propBits = BINDING_OTHER
+      if (element.dotDotDotToken === undefined && (sourceBits & BINDING_OS) !== 0) {
+        const imported = element.propertyName !== undefined
+          ? getPropertyNameText(element.propertyName)
+          : (ts.isIdentifier(element.name) ? element.name.text : null)
+        propBits = osModuleExportedBindingKind(imported)
+      }
+      let elemBits = propBits
+      if (element.initializer !== undefined) {
+        processNode(element.initializer, scope, ctx)
+        elemBits |= classifyNetworkExpression(element.initializer, scope)
+      }
+      bindPatternWithBits(element.name, elemBits, scope, ctx)
+    }
+    return
+  }
+  if (ts.isArrayBindingPattern(pattern)) {
+    for (const element of pattern.elements) {
+      if (!ts.isBindingElement(element)) continue
+      let elemBits = BINDING_OTHER
+      if (element.initializer !== undefined) {
+        processNode(element.initializer, scope, ctx)
+        elemBits = classifyNetworkExpression(element.initializer, scope)
+      }
+      bindPatternWithBits(element.name, elemBits, scope, ctx)
+    }
+  }
+}
+
+function bindTopLevelOsImports(sourceFile, scope, ctx) {
+  for (const stmt of sourceFile.statements) {
+    if (ts.isImportDeclaration(stmt) && isOsModuleSpecifier(stmt.moduleSpecifier)) {
+      const clause = stmt.importClause
+      if (clause === undefined || clause.isTypeOnly) continue
+      if (clause.name !== undefined) declareNetworkBinding(scope, clause.name.text, BINDING_OS, ctx)
+      const bindings = clause.namedBindings
+      if (bindings !== undefined) {
+        if (ts.isNamespaceImport(bindings)) {
+          declareNetworkBinding(scope, bindings.name.text, BINDING_OS, ctx)
+        } else if (ts.isNamedImports(bindings)) {
+          for (const element of bindings.elements) {
+            if (element.isTypeOnly) continue
+            const imported = element.propertyName === undefined
+              ? element.name.text
+              : getPropertyNameText(element.propertyName)
+            declareNetworkBinding(scope, element.name.text, osModuleExportedBindingKind(imported), ctx)
+          }
+        }
+      }
+    } else if (
+      ts.isImportEqualsDeclaration(stmt)
+      && !stmt.isTypeOnly
+      && ts.isExternalModuleReference(stmt.moduleReference)
+      && stmt.moduleReference.expression !== undefined
+      && isOsModuleSpecifier(stmt.moduleReference.expression)
+    ) {
+      declareNetworkBinding(scope, stmt.name.text, BINDING_OS, ctx)
+    }
+  }
+}
+
+function isOsImportThenCallback(fn) {
+  let parent = fn.parent
+  while (parent !== undefined && ts.isParenthesizedExpression(parent)) parent = parent.parent
+  if (parent === undefined || !ts.isCallExpression(parent) || parent.arguments.length === 0) return false
+  let firstArg = parent.arguments[0]
+  while (firstArg !== undefined && ts.isParenthesizedExpression(firstArg)) firstArg = firstArg.expression
+  if (firstArg !== fn) return false
+  return ts.isPropertyAccessExpression(parent.expression)
+    && parent.expression.name.text === 'then'
+    && isOsImportCall(parent.expression.expression)
+}
+
+function processFunctionNode(node, parentScope, ctx) {
+  const scope = getOrCreateNetworkScope(node, parentScope, ctx)
+  if (ts.isFunctionExpression(node) && node.name !== undefined) {
+    declareNetworkBinding(scope, node.name.text, BINDING_OTHER, ctx)
+  }
+  const thenCallback = isOsImportThenCallback(node)
+  const params = node.parameters ?? []
+  for (let i = 0; i < params.length; i += 1) {
+    const param = params[i]
+    let initBits = BINDING_OTHER
+    if (param.initializer !== undefined) {
+      processNode(param.initializer, scope, ctx)
+      initBits = classifyNetworkExpression(param.initializer, scope)
+    }
+    const paramBits = (thenCallback && i === 0 ? BINDING_OS : BINDING_OTHER) | initBits
+    bindPatternWithBits(param.name, paramBits, scope, ctx)
+  }
+  if (node.body !== undefined) {
+    if (ts.isBlock(node.body)) processContainer(node.body, scope, ctx)
+    else processNode(node.body, scope, ctx)
+  }
+}
+
+function processClassNode(node, parentScope, ctx) {
+  const scope = getOrCreateNetworkScope(node, parentScope, ctx)
+  if (node.name !== undefined) declareNetworkBinding(scope, node.name.text, BINDING_OTHER, ctx)
+  if (node.heritageClauses !== undefined) {
+    for (const clause of node.heritageClauses) {
+      for (const type of clause.types) processNode(type.expression, scope, ctx)
+    }
+  }
+  const previousDeferred = ctx.deferred
+  const queue = []
+  ctx.deferred = queue
+  for (const member of node.members) {
+    if (
+      ts.isMethodDeclaration(member)
+      || ts.isConstructorDeclaration(member)
+      || ts.isGetAccessorDeclaration(member)
+      || ts.isSetAccessorDeclaration(member)
+    ) {
+      processNode(member, scope, ctx)
+    } else if (ts.isPropertyDeclaration(member)) {
+      if (member.initializer !== undefined) processNode(member.initializer, scope, ctx)
+    } else if (ts.isClassStaticBlockDeclaration(member)) {
+      processNode(member.body, scope, ctx)
+    }
+  }
+  for (let i = 0; i < queue.length; i += 1) {
+    processDeferredNode(queue[i].node, queue[i].scope, ctx)
+  }
+  ctx.deferred = previousDeferred
+}
+
+function processVariableDeclaration(node, scope, ctx) {
+  const initBits = node.initializer === undefined
+    ? BINDING_OTHER
+    : classifyNetworkExpression(node.initializer, scope)
+  bindPatternWithBits(node.name, initBits, scope, ctx)
+  if (node.initializer !== undefined) processNode(node.initializer, scope, ctx)
+}
+
+function assignTargetWithBits(target, sourceBits, scope, ctx) {
+  const cur = unwrapParens(target)
+  if (cur === undefined) return
+  if (ts.isIdentifier(cur)) {
+    assignNetworkBinding(scope, cur.text, sourceBits, ctx)
+    return
+  }
+  if (ts.isBinaryExpression(cur) && cur.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+    processNode(cur.right, scope, ctx)
+    const initBits = classifyNetworkExpression(cur.right, scope)
+    assignTargetWithBits(cur.left, sourceBits | initBits, scope, ctx)
+    return
+  }
+  if (ts.isObjectLiteralExpression(cur)) {
+    for (const prop of cur.properties) {
+      if (ts.isShorthandPropertyAssignment(prop)) {
+        const imported = getPropertyNameText(prop.name)
+        let elemBits = (sourceBits & BINDING_OS) !== 0
+          ? osModuleExportedBindingKind(imported)
+          : BINDING_OTHER
+        if (prop.objectAssignmentInitializer !== undefined) {
+          processNode(prop.objectAssignmentInitializer, scope, ctx)
+          elemBits |= classifyNetworkExpression(prop.objectAssignmentInitializer, scope)
+        }
+        assignNetworkBinding(scope, prop.name.text, elemBits, ctx)
+      } else if (ts.isPropertyAssignment(prop)) {
+        if (ts.isComputedPropertyName(prop.name)) processNode(prop.name.expression, scope, ctx)
+        const imported = getPropertyNameText(prop.name)
+        const propBits = (sourceBits & BINDING_OS) !== 0
+          ? osModuleExportedBindingKind(imported)
+          : BINDING_OTHER
+        assignTargetWithBits(prop.initializer, propBits, scope, ctx)
+      } else if (ts.isSpreadAssignment(prop)) {
+        assignTargetWithBits(prop.expression, BINDING_OTHER, scope, ctx)
+      }
+    }
+    return
+  }
+  if (ts.isArrayLiteralExpression(cur)) {
+    for (const elem of cur.elements) {
+      if (ts.isSpreadElement(elem)) {
+        assignTargetWithBits(elem.expression, BINDING_OTHER, scope, ctx)
+      } else if (!ts.isOmittedExpression(elem)) {
+        assignTargetWithBits(elem, BINDING_OTHER, scope, ctx)
+      }
+    }
+    return
+  }
+  processNode(cur, scope, ctx)
+}
+
+function processAssignmentExpression(node, scope, ctx) {
+  processNode(node.right, scope, ctx)
+  assignTargetWithBits(node.left, classifyNetworkExpression(node.right, scope), scope, ctx)
+}
+
+function reportNetworkInterfacesCall(node, scope, ctx) {
+  if (ctx.collecting !== true) return
+  const callee = unwrapParens(node.expression)
+  let label = null
+  if (callee !== undefined && ts.isIdentifier(callee)) {
+    if ((lookupNetworkBinding(scope, callee.text) & BINDING_NETIF) !== 0) {
+      label = callee.text === 'networkInterfaces' ? '直接调用' : `经别名 ${callee.text} 调用`
+    }
+  } else if (
+    callee !== undefined
+    && ((ts.isPropertyAccessExpression(callee)
+      && callee.name.text === 'networkInterfaces'
+      && isOsModuleExpression(callee.expression, scope))
+      || (ts.isElementAccessExpression(callee)
+        && callee.argumentExpression !== undefined
+        && ts.isStringLiteral(callee.argumentExpression)
+        && callee.argumentExpression.text === 'networkInterfaces'
+        && isOsModuleExpression(callee.expression, scope)))
+  ) {
+    label = '直接调用'
+  }
+  if (label === null) return
+  ctx.offenders.push(
+    `${ctx.file}:${lineOf(ctx.sf, node)} ${label} networkInterfaces：Windows 上 os.networkInterfaces() 会瞬态抛出 ERR_SYSTEM_ERROR，`
+    + `从定时器或回调逃逸会导致整个 DSH Host 进程退出。请改用 src/network-interfaces.ts 的 safeNetworkInterfaces() 统一收口。`,
+  )
+}
+
+function isFunctionLikeNode(node) {
+  return ts.isFunctionDeclaration(node)
+    || ts.isFunctionExpression(node)
+    || ts.isArrowFunction(node)
+    || ts.isMethodDeclaration(node)
+    || ts.isConstructorDeclaration(node)
+    || ts.isGetAccessorDeclaration(node)
+    || ts.isSetAccessorDeclaration(node)
+}
+
+function isClassLikeNode(node) {
+  return ts.isClassDeclaration(node) || ts.isClassExpression(node)
+}
+
+function processDeferredNode(node, scope, ctx) {
+  if (isFunctionLikeNode(node)) {
+    processFunctionNode(node, scope, ctx)
+  } else if (isClassLikeNode(node)) {
+    processClassNode(node, scope, ctx)
+  }
+}
+
+function processNode(node, scope, ctx) {
+  if (node === undefined || node === null) return
+  if (ts.isSourceFile(node) || ts.isBlock(node) || ts.isModuleBlock(node)) {
+    processContainer(node, scope, ctx)
+    return
+  }
+  if (ts.isCaseClause(node)) {
+    processNode(node.expression, scope, ctx)
+    processContainer(node, scope, ctx)
+    return
+  }
+  if (ts.isDefaultClause(node)) {
+    processContainer(node, scope, ctx)
+    return
+  }
+  if (isFunctionLikeNode(node) || isClassLikeNode(node)) {
+    if (ctx.deferred === undefined || ctx.deferred === null) processDeferredNode(node, scope, ctx)
+    else ctx.deferred.push({ node, scope })
+    return
+  }
+  if (ts.isImportDeclaration(node) || ts.isImportEqualsDeclaration(node)) return
+  if (ts.isVariableStatement(node)) {
+    for (const decl of node.declarationList.declarations) processVariableDeclaration(decl, scope, ctx)
+    return
+  }
+  if (ts.isVariableDeclarationList(node)) {
+    for (const decl of node.declarations) processVariableDeclaration(decl, scope, ctx)
+    return
+  }
+  if (ts.isVariableDeclaration(node)) {
+    processVariableDeclaration(node, scope, ctx)
+    return
+  }
+  if (ts.isBinaryExpression(node)) {
+    if (node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      processAssignmentExpression(node, scope, ctx)
+    } else {
+      processNode(node.left, scope, ctx)
+      processNode(node.right, scope, ctx)
+    }
+    return
+  }
+  if (ts.isCatchClause(node)) {
+    const catchScope = getOrCreateNetworkScope(node, scope, ctx)
+    if (node.variableDeclaration !== undefined) {
+      bindPatternWithBits(node.variableDeclaration.name, BINDING_OTHER, catchScope, ctx)
+    }
+    processNode(node.block, catchScope, ctx)
+    return
+  }
+  if (ts.isForStatement(node)) {
+    const loopScope = getOrCreateNetworkScope(node, scope, ctx)
+    if (node.initializer !== undefined) processNode(node.initializer, loopScope, ctx)
+    if (node.condition !== undefined) processNode(node.condition, loopScope, ctx)
+    if (node.incrementor !== undefined) processNode(node.incrementor, loopScope, ctx)
+    processNode(node.statement, loopScope, ctx)
+    return
+  }
+  if (ts.isForInStatement(node) || ts.isForOfStatement(node)) {
+    const loopScope = getOrCreateNetworkScope(node, scope, ctx)
+    processNode(node.expression, loopScope, ctx)
+    if (node.initializer !== undefined) {
+      if (ts.isVariableDeclarationList(node.initializer)) {
+        processNode(node.initializer, loopScope, ctx)
+      } else {
+        assignTargetWithBits(node.initializer, BINDING_OTHER, loopScope, ctx)
+      }
+    }
+    processNode(node.statement, loopScope, ctx)
+    return
+  }
+  if (ts.isCallExpression(node)) reportNetworkInterfacesCall(node, scope, ctx)
+  ts.forEachChild(node, (child) => processNode(child, scope, ctx))
+}
+
+function processContainer(container, parentScope, ctx) {
+  const scope = getOrCreateNetworkScope(container, parentScope, ctx)
+  if (ts.isSourceFile(container)) bindTopLevelOsImports(container, scope, ctx)
+  for (const stmt of container.statements) {
+    if (ts.isImportDeclaration(stmt) || ts.isImportEqualsDeclaration(stmt)) continue
+    if (isFunctionLikeNode(stmt) && stmt.name !== undefined) {
+      predeclareNetworkBinding(scope, stmt.name.text)
+    } else if (isClassLikeNode(stmt) && stmt.name !== undefined) {
+      predeclareNetworkBinding(scope, stmt.name.text)
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        const identifiers = []
+        collectPatternIdentifiers(decl.name, identifiers)
+        for (const identifier of identifiers) predeclareNetworkBinding(scope, identifier.text)
+      }
+    }
+  }
+  const previousDeferred = ctx.deferred
+  const queue = []
+  ctx.deferred = queue
+  for (const stmt of container.statements) {
+    if (ts.isImportDeclaration(stmt) || ts.isImportEqualsDeclaration(stmt)) continue
+    processNode(stmt, scope, ctx)
+  }
+  for (let i = 0; i < queue.length; i += 1) {
+    processDeferredNode(queue[i].node, queue[i].scope, ctx)
+  }
+  ctx.deferred = previousDeferred
+}
+
+function scanBareNetworkInterfacesViolations(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    if (file === 'src/network-interfaces.ts') continue
+    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    const rootScope = createNetworkScope(null)
+    const ctx = {
+      offenders,
+      file,
+      sf,
+      scopes: new WeakMap(),
+      deferred: [],
+      collecting: false,
+      changed: false,
+    }
+    ctx.scopes.set(sf, rootScope)
+    do {
+      ctx.changed = false
+      ctx.deferred = []
+      processNode(sf, rootScope, ctx)
+    } while (ctx.changed)
+    ctx.collecting = true
+    ctx.changed = false
+    ctx.deferred = []
+    processNode(sf, rootScope, ctx)
+  }
+  return offenders
+}
+
+test('⑳ network interface enumeration goes through src/network-interfaces.ts (no bare os.networkInterfaces in src)', () => {
+  const pastMistakes = [
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import { networkInterfaces } from 'node:os'\nexport function read() { return networkInterfaces() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import { networkInterfaces as ni } from 'os'\nexport function read() { return ni() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import os from 'node:os'\nexport function read() { return os.networkInterfaces() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import * as os from 'node:os'\nexport function read() { return os.networkInterfaces() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import os from 'node:os'\nconst { networkInterfaces: ni } = os\nexport function read() { return ni() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import os from 'os'\nconst readNet = os.networkInterfaces\nexport function read() { return readNet() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "const os = require('node:os')\nexport function read() { return os.networkInterfaces() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "const { networkInterfaces: ni } = require('os')\nexport function read() { return ni() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "const readNet = require('node:os').networkInterfaces\nexport function read() { return readNet() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "const readNet = require('os')['networkInterfaces']\nexport function read() { return readNet() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "export function read() { return require('os').networkInterfaces() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "const os = require('os')\nconst { networkInterfaces: ni } = os\nexport function read() { return ni() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import os = require('node:os')\nexport function read() { return os.networkInterfaces() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import { default as sys } from 'node:os'\nexport function read() { return sys.networkInterfaces() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "export async function read() { const sys = await import('node:os'); return sys.networkInterfaces() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "export async function read() { const { networkInterfaces: ni } = await import('os'); return ni() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "export async function read() { return (await import('os')).networkInterfaces() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import os from 'os'\nlet read\nread = os.networkInterfaces\nexport function readIt() { return read() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import os from 'node:os'\nlet sys\nsys = os\nexport function read() { return sys.networkInterfaces() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "export async function read() { const { default: sys } = await import('node:os'); return sys.networkInterfaces() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "export function read() { return import('node:os').then((os) => os.networkInterfaces()) }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "export function read() { return import('node:os').then(({ networkInterfaces: ni }) => ni()) }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import os from 'node:os'\nlet read: (() => object) | undefined\n;({ networkInterfaces: read } = os)\nexport function readIt() { return read?.() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import os from 'node:os'\nlet read: () => object = () => ({})\n;({ networkInterfaces: read } = os)\nexport function readIt() { return read() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "export async function read() { let sys: typeof import('node:os'); ({ default: sys } = await import('node:os')); return sys.networkInterfaces() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import os from 'node:os'\nexport const readIt = () => read()\nconst { networkInterfaces: read } = os\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import os from 'node:os'\nexport const readIt = () => read()\nlet read: () => object = () => ({})\n;({ networkInterfaces: read } = os)\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "export const readIt = async () => {\n  const { default: sys } = await import('node:os')\n  return sys.networkInterfaces()\n}\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import os from 'node:os'\nlet read: () => object = os.networkInterfaces\nexport function reset() { read = () => ({}) }\nexport function readIt() { return read() }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import os from 'node:os'\nlet read: () => object = () => ({})\nexport function readIt() { return read() }\nexport function init() { read = os.networkInterfaces }\n",
+    },
+  ]
+  const detected = scanBareNetworkInterfacesViolations(pastMistakes)
+  assert.equal(
+    detected.length,
+    pastMistakes.length,
+    `expected scanner to catch every direct and alias networkInterfaces form, got: ${JSON.stringify(detected)}`,
+  )
+  for (const message of detected) {
+    assert.ok(message.includes(EXAMPLE_NETWORK_FILE), 'networkInterfaces error must name the file: ' + message)
+    assert.ok(message.includes('ERR_SYSTEM_ERROR'), 'networkInterfaces error must name ERR_SYSTEM_ERROR: ' + message)
+    assert.ok(message.includes('src/network-interfaces.ts'), 'networkInterfaces error must point at src/network-interfaces.ts: ' + message)
+    assert.ok(message.includes('safeNetworkInterfaces'), 'networkInterfaces error must name safeNetworkInterfaces: ' + message)
+  }
+  assert.ok(
+    detected.some((message) => message.includes('经别名 ni 调用')),
+    'alias error must name the alias: ' + JSON.stringify(detected),
+  )
+  assert.ok(
+    detected.some((message) => message.includes('经别名 read 调用')),
+    'destructuring alias error must name the alias: ' + JSON.stringify(detected),
+  )
+  assert.ok(
+    detected.some((message) => message.includes(`${EXAMPLE_NETWORK_FILE}:2 `) && message.includes('经别名 read 调用')),
+    'delayed closure alias error must report line 2: ' + JSON.stringify(detected),
+  )
+  assert.ok(
+    detected.some((message) => message.includes(`${EXAMPLE_NETWORK_FILE}:3 `) && message.includes('经别名 read 调用')),
+    'order-independent alias error must report line 3: ' + JSON.stringify(detected),
+  )
+  const coexistOffenders = scanBareNetworkInterfacesViolations([
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import { networkInterfaces } from 'node:os'\nexport function shadowed(networkInterfaces: () => object) { return networkInterfaces() }\nexport function real() { return networkInterfaces() }\n",
+    },
+  ])
+  assert.equal(
+    coexistOffenders.length,
+    1,
+    `same-file shadowed and real calls must report only the real call, got: ${JSON.stringify(coexistOffenders)}`,
+  )
+  assert.ok(
+    coexistOffenders[0].includes(`${EXAMPLE_NETWORK_FILE}:3 `) && coexistOffenders[0].includes('直接调用'),
+    'coexisting fixture must report the real call on line 3: ' + coexistOffenders[0],
+  )
+  const delayedShadowOffenders = scanBareNetworkInterfacesViolations([
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import os from 'node:os'\nexport function local() {\n  const run = () => os.networkInterfaces()\n  const os = { networkInterfaces: () => ({}) }\n  return run()\n}\nexport function real() { return os.networkInterfaces() }\n",
+    },
+  ])
+  assert.equal(
+    delayedShadowOffenders.length,
+    1,
+    `delayed closure local shadow must report only the real call, got: ${JSON.stringify(delayedShadowOffenders)}`,
+  )
+  assert.ok(
+    delayedShadowOffenders[0].includes(`${EXAMPLE_NETWORK_FILE}:7 `) && delayedShadowOffenders[0].includes('直接调用'),
+    'delayed closure fixture must report line 7 only: ' + delayedShadowOffenders[0],
+  )
+  const paramDefaultOffenders = scanBareNetworkInterfacesViolations([
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import os from 'node:os'\nexport function local(os: { networkInterfaces(): object }) { return os.networkInterfaces() }\nexport function real({ nets = os.networkInterfaces() }: { nets?: object } = {}) { return nets }\n",
+    },
+  ])
+  assert.equal(
+    paramDefaultOffenders.length,
+    1,
+    `parameter destructuring default must report only real, got: ${JSON.stringify(paramDefaultOffenders)}`,
+  )
+  assert.ok(
+    paramDefaultOffenders[0].includes(`${EXAMPLE_NETWORK_FILE}:3 `) && paramDefaultOffenders[0].includes('直接调用'),
+    'parameter destructuring default fixture must report line 3 only: ' + paramDefaultOffenders[0],
+  )
+  const localDefaultOffenders = scanBareNetworkInterfacesViolations([
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import { networkInterfaces } from 'node:os'\nexport function real(opts: { nets?: object }) {\n  const { nets = networkInterfaces() } = opts\n  return nets\n}\n",
+    },
+  ])
+  assert.equal(localDefaultOffenders.length, 1, `local destructuring default must report one call, got: ${JSON.stringify(localDefaultOffenders)}`)
+  assert.ok(
+    localDefaultOffenders[0].includes(`${EXAMPLE_NETWORK_FILE}:3 `) && localDefaultOffenders[0].includes('直接调用'),
+    'local destructuring default fixture must report line 3: ' + localDefaultOffenders[0],
+  )
+  const sourceBitOffenders = scanBareNetworkInterfacesViolations([
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import os from 'node:os'\nlet source: typeof os | typeof os.networkInterfaces\nexport function useModule() { source = os }\nexport function init() { source = os.networkInterfaces }\nexport function read() { return typeof source === 'function' ? source() : {} }\n",
+    },
+    {
+      file: EXAMPLE_NETWORK_FILE,
+      text: "import os from 'node:os'\nlet source: typeof os | typeof os.networkInterfaces\nexport function init() { source = os.networkInterfaces }\nexport function useModule() { source = os }\nexport function read() { return typeof source === 'function' ? source() : {} }\n",
+    },
+  ])
+  assert.equal(
+    sourceBitOffenders.length,
+    2,
+    `both os and networkInterfaces bindings must be retained in either order, got: ${JSON.stringify(sourceBitOffenders)}`,
+  )
+  for (const message of sourceBitOffenders) {
+    assert.ok(
+      message.includes(`${EXAMPLE_NETWORK_FILE}:5 `) && message.includes('经别名 source 调用'),
+      'combined os/networkInterfaces binding must report line 5: ' + message,
+    )
+  }
+  const reverseAliasChain = [
+    "import os from 'node:os'",
+    ...Array.from({ length: 12 }, (_, index) => `let r${index}: () => object`),
+    'export function read() { return r0() }',
+    ...Array.from({ length: 11 }, (_, index) => `export function assign${index}() { r${index} = r${index + 1} }`),
+    'export function assign11() { r11 = os.networkInterfaces }',
+  ].join('\n') + '\n'
+  const reverseChainOffenders = scanBareNetworkInterfacesViolations([
+    { file: EXAMPLE_NETWORK_FILE, text: reverseAliasChain },
+  ])
+  assert.equal(
+    reverseChainOffenders.length,
+    1,
+    `12-layer reverse alias chain must converge and report once, got: ${JSON.stringify(reverseChainOffenders)}`,
+  )
+  assert.ok(
+    reverseChainOffenders[0].includes(`${EXAMPLE_NETWORK_FILE}:14 `) && reverseChainOffenders[0].includes('经别名 r0 调用'),
+    '12-layer reverse alias chain must report read() on line 14: ' + reverseChainOffenders[0],
+  )
+  const destructuringAliasCases = [
+    {
+      text: "import os from 'node:os'\nexport function read({ get = os.networkInterfaces }: { get?: () => object } = {}) { return get() }\n",
+      line: 2,
+      alias: 'get',
+    },
+    {
+      text: "import os from 'node:os'\nexport function read(opts: { get?: () => object }) {\n  const { get = os.networkInterfaces } = opts\n  return get()\n}\n",
+      line: 4,
+      alias: 'get',
+    },
+    {
+      text: "import os from 'node:os'\nexport function read(get: () => object = os.networkInterfaces) { return get() }\n",
+      line: 2,
+      alias: 'get',
+    },
+    {
+      text: "import os from 'node:os'\nexport function read({ networkInterfaces: get } = os) { return get() }\n",
+      line: 2,
+      alias: 'get',
+    },
+    {
+      text: "import os from 'node:os'\nexport function read(opts: { get?: () => object }) {\n  let get: () => object = () => ({})\n  ;({ get = os.networkInterfaces } = opts)\n  return get()\n}\n",
+      line: 5,
+      alias: 'get',
+    },
+    {
+      text: "import os from 'node:os'\nexport function read(opts: { get?: () => object }) {\n  let alias: () => object = () => ({})\n  ;({ get: alias = os.networkInterfaces } = opts)\n  return alias()\n}\n",
+      line: 5,
+      alias: 'alias',
+    },
+  ]
+  for (const item of destructuringAliasCases) {
+    const hits = scanBareNetworkInterfacesViolations([{ file: EXAMPLE_NETWORK_FILE, text: item.text }])
+    assert.equal(
+      hits.length,
+      1,
+      `destructuring default alias must report one call, got: ${JSON.stringify(hits)} for ${JSON.stringify(item.text)}`,
+    )
+    assert.ok(
+      hits[0].includes(`${EXAMPLE_NETWORK_FILE}:${item.line} `)
+        && hits[0].includes(`经别名 ${item.alias} 调用`),
+      `destructuring default alias must report line ${item.line} via ${item.alias}: ${hits[0]}`,
+    )
+  }
+  const nestedAssignmentCases = [
+    {
+      text: "import os from 'node:os'\nexport function read(opts: { net: { get?: () => object } }) {\n  let get: () => object = () => ({})\n  ;({ net: { get = os.networkInterfaces } } = opts)\n  return get()\n}\n",
+      line: 5,
+      label: '经别名 get 调用',
+    },
+    {
+      text: "import os from 'node:os'\nexport function read(opts: { net: { sys?: typeof os } }) {\n  let sys = {} as unknown as typeof os\n  ;({ net: { sys = os } } = opts)\n  return sys.networkInterfaces()\n}\n",
+      line: 5,
+      label: '直接调用',
+    },
+    {
+      text: "import os from 'node:os'\nexport function read(items: Array<{ get?: () => object }>) {\n  let get: () => object = () => ({})\n  ;([{ get = os.networkInterfaces }] = items)\n  return get()\n}\n",
+      line: 5,
+      label: '经别名 get 调用',
+    },
+    {
+      text: "import os from 'node:os'\nexport function read(items: Array<{ get?: () => object }>) {\n  let get: () => object = () => ({})\n  for ({ get = os.networkInterfaces } of items) {\n    get()\n  }\n}\n",
+      line: 5,
+      label: '经别名 get 调用',
+    },
+    {
+      text: "import os from 'node:os'\nexport function read(opts: { net: { nets?: object } }) {\n  let nets: object = {}\n  ;({ net: { nets = os.networkInterfaces() } } = opts)\n  return nets\n}\n",
+      line: 4,
+      label: '直接调用',
+    },
+  ]
+  for (const item of nestedAssignmentCases) {
+    const hits = scanBareNetworkInterfacesViolations([{ file: EXAMPLE_NETWORK_FILE, text: item.text }])
+    assert.equal(
+      hits.length,
+      1,
+      `nested assignment target fixture must report exactly one call, got: ${JSON.stringify(hits)} for ${JSON.stringify(item.text)}`,
+    )
+    assert.ok(
+      hits[0].includes(`${EXAMPLE_NETWORK_FILE}:${item.line} `) && hits[0].includes(item.label),
+      `nested assignment target fixture must report line ${item.line} with ${item.label}: ${hits[0]}`,
+    )
+  }
+
+  assert.deepEqual(
+    scanBareNetworkInterfacesViolations([
+      {
+        file: 'src/network-interfaces.ts',
+        text: "import { networkInterfaces } from 'node:os'\nexport function read() { return networkInterfaces() }\n",
+      },
+      {
+        file: EXAMPLE_NETWORK_FILE,
+        text: "import { safeNetworkInterfaces } from './network-interfaces.js'\nexport function read() { return safeNetworkInterfaces() }\n",
+      },
+      {
+        file: EXAMPLE_NETWORK_FILE,
+        text: "import { hostname as osHostname } from 'node:os'\nexport function read() { return osHostname() }\n",
+      },
+      {
+        file: EXAMPLE_NETWORK_FILE,
+        text: "import type { NetworkInterfaceInfo } from 'node:os'\nexport type Info = NetworkInterfaceInfo\n",
+      },
+      {
+        file: EXAMPLE_NETWORK_FILE,
+        text: "import { networkInterfaces as readCustom } from './custom-os.js'\nexport function read() { return readCustom() }\n",
+      },
+      {
+        file: EXAMPLE_NETWORK_FILE,
+        text: "const custom = require('./custom-os')\nconst read = custom.networkInterfaces\nexport function readIt() { return read() }\n",
+      },
+      {
+        file: EXAMPLE_NETWORK_FILE,
+        text: "const local = { networkInterfaces() { return {} } }\nexport function read() { return local.networkInterfaces() }\n",
+      },
+      {
+        file: EXAMPLE_NETWORK_FILE,
+        text: "// os.networkInterfaces() mentioned only in a comment\nconst sample = 'os.networkInterfaces()'\nexport { sample }\n",
+      },
+      {
+        file: EXAMPLE_NETWORK_FILE,
+        text: "import os from 'node:os'\nexport function read() { return os.hostname() }\n",
+      },
+      {
+        file: EXAMPLE_NETWORK_FILE,
+        text: "function read(networkInterfaces: () => object) { return networkInterfaces() }\nexport { read }\n",
+      },
+      {
+        file: EXAMPLE_NETWORK_FILE,
+        text: "function networkInterfaces() { return {} }\nexport function read() { return networkInterfaces() }\n",
+      },
+      {
+        file: EXAMPLE_NETWORK_FILE,
+        text: "import { networkInterfaces } from 'node:os'\nexport function read(networkInterfaces: () => object) { return networkInterfaces() }\n",
+      },
+      {
+        file: EXAMPLE_NETWORK_FILE,
+        text: "import { networkInterfaces } from 'node:os'\nexport function read() { function networkInterfaces() { return {} } return networkInterfaces() }\n",
+      },
+      {
+        file: EXAMPLE_NETWORK_FILE,
+        text: "import os from 'node:os'\nexport function read(os: { networkInterfaces(): object }) { return os.networkInterfaces() }\n",
+      },
+      {
+        file: EXAMPLE_NETWORK_FILE,
+        text: "import os from 'node:os'\nexport function read() { const os = { networkInterfaces: () => ({}) }; return os.networkInterfaces() }\n",
+      },
+      {
+        file: EXAMPLE_NETWORK_FILE,
+        text: "import os from 'node:os'\nexport function local() { const run = () => os.networkInterfaces(); const os = { networkInterfaces: () => ({}) }; return run() }\n",
+      },
+      {
+        file: EXAMPLE_NETWORK_FILE,
+        text: "import os from 'node:os'\nexport function local(os: { networkInterfaces(): object }, { nets = os.networkInterfaces() }: { nets?: object } = {}) { return nets }\n",
+      },
+      {
+        file: EXAMPLE_NETWORK_FILE,
+        text: "import os from 'node:os'\nexport function local(os: { networkInterfaces: () => object }, { get = os.networkInterfaces }: { get?: () => object } = {}) { return get() }\n",
+      },
+    ]),
+    [],
+    'network-interfaces implementation/callers, non-os modules, local helpers, and string/comment mentions must pass',
+  )
+
+  const inputs = srcFiles.map((file) => ({ file, text: read(file) }))
+  const offenders = scanBareNetworkInterfacesViolations(inputs)
+  assert.deepEqual(
+    offenders,
+    [],
+    '发现绕过 src/network-interfaces.ts 的裸 networkInterfaces 调用：\n  ' + offenders.join('\n  '),
   )
 })

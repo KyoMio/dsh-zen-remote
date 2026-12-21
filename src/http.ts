@@ -9,6 +9,115 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 
+/** Maximum JSON body read to recover a Typert correlation id from a guarded RPC. */
+const MAX_GUARD_RPC_BODY_BYTES = 64 * 1024
+
+type GuardedRpcOutcome =
+  | { readonly kind: 'value'; readonly value: unknown }
+  | { readonly kind: 'error'; readonly message: string }
+
+/** Host-side desktop operations a web browser must reach only on this machine. */
+const GUARDED_RPCS: Readonly<Record<string, GuardedRpcOutcome>> = {
+  '/api/desktopFiles/canOpen': { kind: 'value', value: false },
+  '/api/desktopFiles/applications': { kind: 'value', value: [] },
+  '/api/desktopFiles/open': {
+    kind: 'error',
+    message: 'Host desktop file actions are unavailable over remote access',
+  },
+  '/api/directoryPicker/pick': {
+    kind: 'error',
+    message: 'Native host directory picker is unavailable over remote access',
+  },
+  '/api/settings/openSettingsDocument': {
+    kind: 'error',
+    message: 'Opening host configuration files is unavailable over remote access',
+  },
+}
+
+function refuseViaGateway(res: ServerResponse, status = 403): void {
+  responseJson(res, status, { ok: false, error: { code: 'via-gateway' } })
+}
+
+function readBoundedUtf8(req: IncomingMessage, maxBytes: number): Promise<string | null> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = []
+    let size = 0
+    let overflow = false
+    let settled = false
+    const finish = (value: string | null): void => {
+      if (settled) return
+      settled = true
+      req.off('data', onData)
+      req.off('end', onEnd)
+      req.off('error', onAbort)
+      req.off('aborted', onAbort)
+      resolve(value)
+    }
+    const onData = (chunk: Buffer | string): void => {
+      if (overflow) return
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      size += buffer.byteLength
+      if (size > maxBytes) {
+        overflow = true
+        chunks.length = 0
+        return
+      }
+      chunks.push(buffer)
+    }
+    const onEnd = (): void => {
+      finish(overflow ? null : Buffer.concat(chunks, size).toString('utf8'))
+    }
+    const onAbort = (): void => {
+      finish(null)
+    }
+    if (req.readableEnded) {
+      finish('')
+      return
+    }
+    req.on('data', onData)
+    req.on('end', onEnd)
+    req.on('error', onAbort)
+    req.on('aborted', onAbort)
+  })
+}
+
+async function guardedRpcResponse(req: IncomingMessage, res: ServerResponse, outcome: GuardedRpcOutcome): Promise<void> {
+  if (req.method !== 'POST') {
+    refuseViaGateway(res)
+    return
+  }
+  const text = await readBoundedUtf8(req, MAX_GUARD_RPC_BODY_BYTES)
+  if (text === null) {
+    refuseViaGateway(res)
+    return
+  }
+  let rpcId: string | undefined
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      const candidate = (parsed as { rpcId?: unknown }).rpcId
+      if (typeof candidate === 'string' && candidate.length > 0) rpcId = candidate
+    }
+  } catch {
+    rpcId = undefined
+  }
+  if (rpcId === undefined) {
+    refuseViaGateway(res)
+    return
+  }
+  const result = outcome.kind === 'value'
+    ? { ok: true, value: outcome.value }
+    : {
+        ok: false,
+        error: {
+          code: 'via-gateway',
+          message: outcome.message,
+          details: {},
+        },
+      }
+  responseJson(res, 200, { type: 'server-response', rpcId, result })
+}
+
 /** The one JSON response envelope every host route speaks: no-store (admin
  * surfaces and pairing codes must never sit in a shared cache), nosniff, and
  * a default-src 'none' CSP since no route serves executable content. */
@@ -47,6 +156,44 @@ export async function guardRemoteConnection(req: IncomingMessage, res: ServerRes
     (path === '/' && req.method === 'POST' && url.searchParams.get('login') === 'qr')
   ) {
     responseJson(res, 403, { ok: false, error: { code: 'via-gateway' } })
+    return
+  }
+  // Desktop-side file opening, directory picking, application launching and
+  // host configuration opening all act on the machine running DSH. A browser
+  // reaching DSH through the gateway must never trigger any of them.
+  if (path === '/api/present.open' || path === '/api/changes.open') {
+    if (req.method === 'GET') {
+      responseJson(res, 200, [])
+      return
+    }
+    refuseViaGateway(res)
+    return
+  }
+  if (path === '/open-in-app/apps') {
+    if (req.method === 'GET') {
+      responseJson(res, 200, { apps: [] })
+      return
+    }
+    refuseViaGateway(res)
+    return
+  }
+  if (path === '/open-in-app/open') {
+    refuseViaGateway(res)
+    return
+  }
+  if (path === '/open-in-app/icon' || path.startsWith('/open-in-app/icon/')) {
+    refuseViaGateway(res, 404)
+    return
+  }
+  if (path === '/sidebar/api/open.external' && req.method === 'POST') {
+    refuseViaGateway(res)
+    return
+  }
+  const guardedRpc = Object.prototype.hasOwnProperty.call(GUARDED_RPCS, path)
+    ? GUARDED_RPCS[path]
+    : undefined
+  if (guardedRpc !== undefined) {
+    await guardedRpcResponse(req, res, guardedRpc)
     return
   }
   return next()

@@ -76,6 +76,40 @@ export function isPwaGatewayContext(
   return false
 }
 
+/** Detect the Zen Remote gateway specifically, excluding DSH's own manifest link. */
+export function isViaGatewayContext(
+  win?: StandaloneCheckWindow,
+  doc?: PwaContextDocument,
+): boolean {
+  try {
+    if (win && typeof win === 'object') {
+      const pwa = win.__DSH_PWA__
+      if (pwa !== null && typeof pwa === 'object') {
+        const viaGateway = (pwa as { viaGateway?: unknown }).viaGateway
+        if (typeof viaGateway === 'boolean') return viaGateway
+      }
+    }
+    if (win && typeof win === 'object' && Boolean(win.__DSH_PWA__)) return true
+    if (typeof doc?.querySelector === 'function') {
+      const manifest = doc.querySelector('link[rel="manifest"]')
+      if (Boolean(manifest)) {
+        const element = manifest as { getAttribute?: (name: string) => string | null; href?: unknown }
+        let href: string | undefined
+        if (typeof element.getAttribute === 'function') {
+          const attribute = element.getAttribute('href')
+          if (typeof attribute === 'string') href = attribute
+        }
+        if (href === undefined && typeof element.href === 'string') href = element.href
+        if (href === undefined) return true
+        return /(?:^|\/)pwa\/manifest\.json(?:$|[?#])/iu.test(href.trim())
+      }
+    }
+  } catch (err) {
+    void err
+  }
+  return false
+}
+
 /** Classify mobile browser install flow from User-Agent and captured beforeinstallprompt state. */
 export function detectPwaInstallPlatform(
   ua: string,

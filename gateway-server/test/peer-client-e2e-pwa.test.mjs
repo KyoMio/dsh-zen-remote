@@ -21,7 +21,7 @@ import { deriveHostedRouteId } from '../dist/pwa-tunnel/domain.js';
 import { ADMIN_EMAIL, ADMIN_PASSWORD, makeTmpDir, waitFor } from './helpers/fixtures.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const LAN_GATE_SCRIPT = path.resolve(HERE, '..', '..', 'lib', 'lan-gate-server.cjs');
+const LAN_GATE_SCRIPT = path.resolve(HERE, '..', '..', 'lan-gate-server.cjs');
 
 async function httpRequest(baseUrl, method, urlPath, { headers = {}, cookie, body, sendOrigin = true } = {}) {
   const target = new URL(urlPath, baseUrl);

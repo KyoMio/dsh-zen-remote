@@ -203,7 +203,7 @@ function isRoutableVapidHost(value: string): boolean {
 
 /**
  * RFC 8292 contact check shared with the gateway child
- * (`lib/lan-gate-server.cjs`): a `mailto:` local@host address or an `https:`
+ * (`lan-gate-server.cjs`): a `mailto:` local@host address or an `https:`
  * URL whose host is a routable multi-label public domain. Rejects empty or
  * whitespace/control values, single-label hosts, `localhost` / `*.localhost`,
  * `*.local`, `*.invalid`, `*.example`, IP literals and malformed URLs.

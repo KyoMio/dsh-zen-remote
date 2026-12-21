@@ -10,7 +10,7 @@ const path = require('node:path')
 const { spawn } = require('node:child_process')
 const { pathToFileURL } = require('node:url')
 
-const GATEWAY = path.join(__dirname, '..', 'lib', 'lan-gate-server.cjs')
+const GATEWAY = path.join(__dirname, '..', 'lan-gate-server.cjs')
 
 // Simulates the reverse proxy: loopback socket + forwarded headers = remote client.
 const REMOTE_HEADERS = { 'x-forwarded-for': '203.0.113.9', 'x-forwarded-proto': 'https' }

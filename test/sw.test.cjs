@@ -104,7 +104,7 @@ function loadSw(fetchImpl, opts) {
     if (o.autoWarmReady !== false) signalWarmReady()
     return result
   }
-  return { listeners, caches, fetchCalls, putCalls, clientMessages, cacheStores, autoWarmReady: o.autoWarmReady !== false, signalWarmReady }
+  return { listeners, caches, fetchCalls, putCalls, clientMessages, cacheStores, context, autoWarmReady: o.autoWarmReady !== false, signalWarmReady }
 }
 
 // Drives the captured 'fetch' listener the way the real dispatcher would:
@@ -1694,6 +1694,45 @@ test('sw: /pwa/direct/ice and Cache-Control no-store/private responses never ent
   sw.listeners.activate({ waitUntil: (p) => { done = p } })
   await done
   assert.equal(await runtime.match(ORIGIN + '/pwa/direct/ice'), undefined, 'activate purges legacy /pwa/direct/ice cache entries')
+})
+
+test('sw: file-download and file-ticket bypass the fetch handler and never become cache-eligible', async () => {
+  const sw = loadSw(async () => new Response('{}', {
+    status: 200,
+    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store, private' },
+  }))
+  const paths = [
+    '/_dsh/zen-remote/file-download?ticket=abc',
+    '/_dsh/zen-remote/file-download/',
+    '/_dsh/zen-remote/file-ticket',
+    '/_dsh/zen-remote/file-ticket/',
+  ]
+  for (const path of paths) {
+    let intercepted = false
+    sw.listeners.fetch({
+      request: { method: path.includes('ticket') && !path.includes('download') ? 'POST' : 'GET', url: ORIGIN + path, mode: 'cors' },
+      respondWith: () => { intercepted = true },
+      waitUntil: () => {},
+    })
+    assert.strictEqual(intercepted, false, `${path} bypasses SW caching entirely`)
+  }
+  const cacheable = new Response('bytes', { status: 200, headers: { 'Content-Type': 'application/octet-stream' } })
+  assert.strictEqual(typeof sw.context.isCacheEntryEligible, 'function', 'isCacheEntryEligible is reachable in the worker script scope')
+  for (const path of [
+    '/_dsh/zen-remote/file-download',
+    '/_dsh/zen-remote/file-download/',
+    '/_dsh/zen-remote/file-download/nested/file.bin',
+    '/_dsh/zen-remote/file-ticket',
+    '/_dsh/zen-remote/file-ticket/',
+    '/pwa/direct/ice',
+  ]) {
+    assert.strictEqual(
+      sw.context.isCacheEntryEligible(new URL(ORIGIN + path), cacheable),
+      false,
+      `${path} must never satisfy isCacheEntryEligible`,
+    )
+  }
+  assert.strictEqual(sw.fetchCalls.length, 0, 'bypassed requests never touch the worker fetch pipeline')
 })
 
 test('sw: plugin manifest conflict 409 triggers recheck without auth loss', async () => {

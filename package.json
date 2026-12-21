@@ -2,7 +2,7 @@
   "name": "dsh-zen-remote",
   "version": "3.1.5",
   "gatewayVersion": "0.2.7",
-  "description": "Remote access and end-to-end encrypted multi-machine mesh plugin for DeepSeek Harness (DSH): control and approve sessions from a mobile PWA with lock-screen Web Push without needing a public IP on your workstation, take over host workspaces across paired desktops, bridge plugin panels, or self-host the open-source gateway via Docker. 面向 DeepSeek Harness 的远程访问与多机加密互联插件：无需工作电脑具备公网 IP，通过手机 PWA 与锁屏 Web Push 实时审批任务，并在多台桌面端间共享工作区与插件面板，配套网关开源可自建。",
+  "description": "Remote access & E2EE mesh plugin for DeepSeek Harness (DSH): mobile PWA, lock-screen Web Push, remote workspaces & Plugin Bridge. 面向 DSH 的远程访问与多机加密互联插件。",
   "license": "MIT",
   "icon": "./assets/logo/dsh-zen-remote-symbol-app-icon.svg",
   "type": "module",
@@ -29,6 +29,7 @@
   "files": [
     "bin",
     "lan-gate.mjs",
+    "lan-gate-server.cjs",
     "dsh-push.mjs",
     "lib",
     "pwa",
@@ -51,7 +52,7 @@
     "!docs/formal"
   ],
   "scripts": {
-    "build": "node scripts/sync-doc-version.mjs && tsc -p tsconfig.json && tsc -p tsconfig.client.json && node scripts/build-client.mjs",
+    "build": "node scripts/clean-build.mjs && node scripts/sync-doc-version.mjs && tsc -p tsconfig.json && tsc -p tsconfig.client.json && node scripts/build-client.mjs",
     "verify": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json --noEmit && node scripts/check-orphan-lib.mjs && node scripts/check-excuse-comments.mjs",
     "test": "node scripts/run-tests.mjs && node scripts/sync-doc-version.mjs --check",
     "test:pwa-ui": "node scripts/verify-pwa-ui.mjs",

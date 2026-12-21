@@ -23,16 +23,15 @@
    ```
 
 - CHANGELOG 只记用户可感知的变化，保持精简、去术语；自本版本起采用**中英文双语（英文在前、中文在后，同一 `## <ver>` 或 `## <ver>（YYYY-MM-DD）` 段内用 `### English` 与 `### 中文` 分隔）**，确保 `.github/workflows/publish.yml` 同一条 `awk` 自动把双语正文写入 GitHub Release。未发布段落攒待发内容；其下附与上一 tag 的 compare 链接（不用 `--generate-notes`：无法与 `--notes-file` 共存，正文来源要可预测）。
-- `.github/workflows/publish.yml` 链：装依赖 → `pnpm build` → **`git diff --exit-code -- lib`**（入库产物必须与重建一致）→ `pnpm verify` → `pnpm test` → tag 与版本一致性 → `pnpm publish`（Trusted Publishing，OIDC 无令牌）→ 建 GitHub Release（刻意排 npm 后：宣告的是「已发出去」；可重入；`fetch-depth: 0`）。
+- `.github/workflows/publish.yml` 链：装依赖 → `pnpm build`（现编 `lib/`，`package.json#prepack` 与 `files` 确保随 npm 包发布）→ `pnpm verify` → `pnpm test` → tag 与版本一致性 → `pnpm publish`（Trusted Publishing，OIDC 无令牌）→ 建 GitHub Release（刻意排 npm 后：宣告的是「已发出去」；可重入；`fetch-depth: 0`）。
 - 人工配置仅一处：npmjs 包设置登记可信发布者 `KyoMio/dsh-zen-remote` + 文件名 `.github/workflows/publish.yml`；Release 用自带 `GITHUB_TOKEN`，job `permissions` 的 `contents` 须 `write`。
 - `scripts/sync-doc-version.mjs` 挂在 `build` 与 `version` 生命周期：改写根 `package.json#gatewayVersion` 与两份 README 的依赖示例版本（不负责重写版本徽章）；`pnpm test` 末尾的 `--check` 在漏同步时挂掉，`npm version` 期间网关 tag 缺失或 `gateway-server/src` 有新提交时打黄字告警；锚点变了改脚本（找不到标记直接非零退出，不默默通过）。
-- **CI 矩阵**：`.github/workflows/ci.yml` 在 `ubuntu-latest`、`macos-latest`、`windows-latest` 三系统矩阵、Node 24 下执行 `pnpm install --frozen-lockfile`、`pnpm build`、`git diff --exit-code -- lib`、`pnpm verify`、`pnpm test`；`.github/workflows/gateway-ci.yml` 单独守护网关子包（含真实 PostgreSQL）。
+- **CI 矩阵**：`.github/workflows/ci.yml` 在 `ubuntu-latest`、`macos-latest`、`windows-latest` 三系统矩阵、Node 24 下执行 `pnpm install --frozen-lockfile`、`pnpm build`、`pnpm verify`、`pnpm test`；`.github/workflows/gateway-ci.yml` 单独守护网关子包（含真实 PostgreSQL）。
 
 ## 发版踩坑（2026-09~11 三次事故复盘）
 
 - `npm version` 要求完全干净树；未跟踪的本地草稿或临时目录挡道时写进 `.git/info/exclude`（本地忽略，不动仓库；`gateway-server/` 已纳入版本库，切勿整体忽略）。
-- 本地重建 `lib/` 提交前核对 `lib/types/client/nav-store.d.ts` 是否被翻转（类型引用随本地 node_modules 形态变化：软链解析为 dsh-client-ui-slots，CI 全新 install 解析为 dsh-client-store，CI-canonical 是后者）；核对产物用 git worktree 全新 frozen install，不拿主检出当基准。
-- 剥离功能 / 吸收 PR 后必查 `lib/` 残留：`git diff --exit-code -- lib` 对死产物全盲，用 `git ls-files lib/` 对照 `src/`（或逐标识符 grep）找 stale 产物显式 `git rm`。
+- `lib/` 编译产物现已移出 Git（手写网关服务端已迁至根 `lan-gate-server.cjs`，`pnpm build` 启动前经 `scripts/clean-build.mjs` 清空旧产物，本地仍由 `scripts/check-orphan-lib.mjs` 拦截手工 `tsc` 残留）；`npm publish` 始终在 CI 全新 frozen install 下现编打包，消除历史 `.d.ts` 路径翻转与死产物冲突。
 - 已推送未发布的 tag 可删远端重打（`git push origin :refs/tags/vX` 再在修复提交上重打重推；网关同理 `:refs/tags/gateway-vX`），流水线自动重跑；未曾发布的版本重指 tag 才干净。
 - `pnpm publish` 成功后 registry CDN 有几分钟传播延迟：`npm view`/tarball 404 是负缓存假象，用 dist-tags 端点 + cache-bust GET 判真伪，别急着重发。
 - 本地全绿 ≠ CI 绿（CI Node 24）：测试文件里 `await import()` ESM 时，所有 `require()` 放文件顶部且排在 import() 之前（Node 24 报 `ERR_REQUIRE_ESM_RACE_CONDITION`）；断言先 `waitFor` 再按 namespace/method 查。发版失败看 `gh run view --log-failed`。

@@ -16,14 +16,14 @@
 - Repository: https://github.com/zylzyqzz/dsh-mobile-pwa
 - License: MIT
 - Copyright (c) 2026 dsh-mobile-pwa contributors
-- Partial use in: PWA shell and assets (`pwa/sw.js`, `pwa/inject.js`, `pwa/touch-gestures.js`, `pwa/manifest.json`, `pwa/offline.html`, `pwa/app.css`), `lan-gate.mjs`, and PWA static serving and HTML injection in `lib/lan-gate-server.cjs`.
+- Partial use in: PWA shell and assets (`pwa/sw.js`, `pwa/inject.js`, `pwa/touch-gestures.js`, `pwa/manifest.json`, `pwa/offline.html`, `pwa/app.css`), `lan-gate.mjs`, and PWA static serving and HTML injection in `lan-gate-server.cjs`.
 
 ### `dsh-mobile-gate`
 
 - Repository: https://github.com/Bernardxu123/dsh-mobile-gate
 - License: MIT
 - Copyright (c) 2026 Bernardxu123
-- Partial use in: core HTTP and WebSocket proxy forwarding and helper routines inherited into `lib/lan-gate-server.cjs` via `dsh-mobile-pwa`.
+- Partial use in: core HTTP and WebSocket proxy forwarding and helper routines inherited into `lan-gate-server.cjs` via `dsh-mobile-pwa`.
 
 ---
 

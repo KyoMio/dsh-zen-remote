@@ -109,11 +109,12 @@ function tightInject(services, inheritedDeps = []) {
       get: (name) => services[name],
       reflect: { get: (name) => services[name] },
       inject: tightInject(services, mergedDeps),
-      effect: (fn) => {
+      effect: (fn, label) => {
         const out = trackEffect(fn)
         // When the fake provides an `effectReturns` array, disposer returns
         // land there — the T33a2 test drives the relay teardown from it.
         if (Array.isArray(services.effectReturns)) services.effectReturns.push(out)
+        if (Array.isArray(services.effectLabels)) services.effectLabels.push(label)
         return out
       },
     }
@@ -248,7 +249,7 @@ test("role 'client' mounts all three routes through a real inject and never call
   // well — the three phone routes plus the client prefix route.
   assert.deepEqual(
     routes.map((r) => r.path).sort(),
-    [index.UPLOAD_ROUTE, index.CLIENT_CONFIG_ROUTE, share.SHARE_EXPORT_ROUTE, '/_dsh/zen-remote/client'].sort(),
+    [index.UPLOAD_ROUTE, index.CLIENT_CONFIG_ROUTE, share.SHARE_EXPORT_ROUTE, '/_dsh/zen-remote/client', '/_dsh/zen-remote/file-ticket', '/_dsh/zen-remote/file-download'].sort(),
   )
 
   // Same wiring under the host role: the routes AND both sub-plugins. The
@@ -271,7 +272,7 @@ test("role 'client' mounts all three routes through a real inject and never call
   // T41a-fix2 that prefix serves remote-status ONLY (the dedicated T16 test
   // below drives the handler). GW-4 adds the wizard prefix under the admin
   // one, for 6.
-  assert.equal(hostRoutes.length, 6)
+  assert.equal(hostRoutes.length, 8)
 })
 
 test('admin routes register on the host role only', async () => {
@@ -510,8 +511,8 @@ test("T22a: role 'client' registers no relay route even with typertGateway avail
   // (T16) — the phone routes plus that prefix, still no relay anywhere.
   assert.deepEqual(
     record.routes.map((r) => r.path).sort(),
-    [index.UPLOAD_ROUTE, index.CLIENT_CONFIG_ROUTE, share.SHARE_EXPORT_ROUTE, '/_dsh/zen-remote/client'].sort(),
-    'exactly the phone routes and the client prefix — no relay prefix',
+    [index.UPLOAD_ROUTE, index.CLIENT_CONFIG_ROUTE, share.SHARE_EXPORT_ROUTE, '/_dsh/zen-remote/client', '/_dsh/zen-remote/file-ticket', '/_dsh/zen-remote/file-download'].sort(),
+    'exactly the phone routes, the client prefix and the file transfer routes — no relay prefix',
   )
   assert.ok(!record.routes.some((r) => r.path === '/_dsh/zen-remote/relay'), 'no relay route on the client role')
 })
@@ -932,6 +933,7 @@ test('T33a: the host role restores busy on startup, auto-shares fresh top-level 
   function makeFullCtx(routes, agentRoster) {
     const listeners = []
     const effectReturns = []
+    const effectLabels = []
     const services = {
       logger: { warn() {} },
       // The fake unregister is MARKED so the test can tell it apart from the
@@ -943,6 +945,7 @@ test('T33a: the host role restores busy on startup, auto-shares fresh top-level 
       typertGateway: { invoke: async () => ({ values: {} }) },
       agents: { list: () => agentRoster },
       effectReturns,
+      effectLabels,
     }
     const ctx = {
       plugin() {},
@@ -950,7 +953,7 @@ test('T33a: the host role restores busy on startup, auto-shares fresh top-level 
       effect: trackEffect,
       inject: tightInject(services),
     }
-    return { ctx, listeners, effectReturns }
+    return { ctx, listeners, effectReturns, effectLabels }
   }
 
   // A minimal async-iterable JSON request the route handlers can drain.
@@ -979,7 +982,7 @@ test('T33a: the host role restores busy on startup, auto-shares fresh top-level 
     },
   }))
   const routes = []
-  const { ctx, listeners, effectReturns } = makeFullCtx(routes, [{ id: 'live-1', status: 'running' }, { id: 'idle-1', status: 'idle' }])
+  const { ctx, listeners, effectReturns, effectLabels } = makeFullCtx(routes, [{ id: 'live-1', status: 'running' }, { id: 'idle-1', status: 'idle' }])
   index.apply(ctx, { autoShareNewSessions: true })
 
   const adminRoute = routes.find((r) => String(r.path).startsWith('/_dsh/zen-remote/admin'))
@@ -1034,10 +1037,11 @@ test('T33a: the host role restores busy on startup, auto-shares fresh top-level 
   // back to zero viewers instead of reading a dead handler. The disposer is
   // the effect callback's return, captured by the fake's effectReturns —
   // the only captured return that is not a fake webServer unregister.
-  // GW-fix-4: the wizard effect now returns a REAL disposer (it stops the
-  // managed children), so "first non-fake" no longer identifies the relay
-  // teardown — the relay registers LAST, so take the LAST non-fake one.
-  const relayTeardown = effectReturns.findLast((d) => typeof d === 'function' && !d.isFakeUnregister)
+  // GW-fix-4 and later route modules also return real disposers, so select
+  // the relay teardown by its registered effect label instead of by order.
+  const relayEffectIndex = effectLabels.lastIndexOf('dsh-zen-remote: relay route')
+  assert.ok(relayEffectIndex >= 0, 'the relay route effect label is recorded')
+  const relayTeardown = effectReturns[relayEffectIndex]
   assert.equal(typeof relayTeardown, 'function', 'the relay registration carries a teardown')
   relayTeardown()
   assert.equal((await fetchShares()).shares.find((s) => s.sessionId === 'live-1').viewers, 0, 'a disposed relay handler reads as zero viewers, not a crash')

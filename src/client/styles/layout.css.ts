@@ -148,8 +148,16 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
 
   /* Drag handles are useless on touch and would float over the drawer. */
   [data-side="sidebar"],
-  [data-side="details"] {
+  [data-side="details"],
+  [data-width-handle] {
     display: none !important;
+  }
+
+  /* The desktop conversation root uses overflow:hidden, which still creates
+     a programmatic scroll container on touch. Clip both axes so focus or a
+     right-edge tap can never shift the active conversation off-screen. */
+  [class$="_root"][data-phase="active"] {
+    overflow: clip !important;
   }
 
   /* --- Conversation text on mobile ---
@@ -175,8 +183,10 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
     height: 0 !important;
   }
   /* Message action rows (copy / run-time badges) can overflow the right
-     edge on narrow screens — keep them inside the message width. */
-  [data-phase] [class$="_actions"] {
+     edge on narrow screens — keep them inside the message width. Exclude the
+     presented-file subtree: its card owns an _actions slot inside
+     [data-presented-file] and must keep the host layout. */
+  [data-phase] [class$="_actions"]:not([data-presented-file] *) {
     overflow: hidden !important;
   }
   /* The 24h clock ("18:06" / "MM-DD 18:06") is a fixed-size item: it must
@@ -186,7 +196,7 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
      non-wrapping box and "18:06" broke into two lines. flex: none pins its
      width; the turn-tail rules in content.css.ts let _endInfo wrap as a
      whole instead. */
-  [data-phase] [class$="_actions"] [class$="_timeEnd"] {
+  [data-phase] [class$="_actions"]:not([data-presented-file] *) [class$="_timeEnd"] {
     flex: none !important;
     white-space: nowrap !important;
     overflow: hidden !important;

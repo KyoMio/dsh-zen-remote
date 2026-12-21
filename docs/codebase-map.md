@@ -10,6 +10,8 @@
 | `src/index.ts` → `lib/index.js` | 主入口（插件行 `dsh-zen-remote`）：读 `role`，host 就 `ctx.plugin()` 加载网关与推送子插件，并挂 host 路由（附件上传 / 客户端配置 / 分享导出 / 管理 / 子客户端 / 中继）；按规范化 `stateFile` 路径维护进程级引用计数共享 `PairingOAuthClient` 单例（覆盖重叠热重载）；也是 `src/adapters/` 的唯一接线点 |
 | `src/config.ts` | 配置模型：四层回退（env > 插件行 > `<DSH_HOME>/lan-gate.config.json` > 默认值）、loader 的 `Config` schema（全 volatile）、`resolveRole`（`host` / `client` / `peer`，非精确串降级 host）、`servesRole`（host+peer）/ `connectsRole`（client+peer）两个角色闸 |
 | `src/http.ts` | host 路由共用 JSON 响应封装与同源 POST 门（桌面端无 Origin 头的放行语义见 AGENTS.md 硬约束） |
+| `src/mime-types.ts` | 纯模块零 Node 依赖：文件名 MIME 精确登记表（`mimeTypeForFileName`）、剥离 Bidi/控制符/路径分隔符与首尾点空白的 `sanitizeFileName`、RFC 6266 `buildAttachmentDisposition`（ASCII fallback + RFC 5987 `filename*`）；host 下载路由与浏览器保存/分享共用 |
+| `src/file-download.ts` | host 流式文件交接路由：`POST /_dsh/zen-remote/file-ticket`（admit + sameOriginPost + 拒虚拟会话 + 活跃/持久化会话工作区解析 + `ctx.fs.contains`/realpath 边界校验 + 仅普通文件 + 2 分钟同会话可复用有界 ticket Map）与 `GET/HEAD /_dsh/zen-remote/file-download`（ticket 校验 + TOCTOU 二次边界/规范路径核验 + 安全响应头 + Range 206/416 + 背压流式输出） |
 | `src/admin-routes.ts` | 设置页管理后端 `/_dsh/zen-remote/admin/*`：代调网关本机 API（配对 / 设备 / 测试推送）+ 共享开关；`GET /admin/shares` 走单次冷安全 `session/list`（`{ _request: {} }`）摘要优先（保留显式 `null`）与处理器实例级两级单飞 + 上限 3 FIFO 回退池，`POST` 变更即时失效在飞列表 |
 | `src/client-routes.ts` | 子客户端路由 `/_dsh/zen-remote/client/*`：remote-status（三角色都挂，host 只应答这一条、其余 404）、配对代理、设置页诊断、plain-HTTP 转发 `client/http/*`（改动摘要 / diff）、`debug-report`（脱敏诊断报告，via 墙先于分派，CU-3） |
 | `src/client-pairing.ts` | 子客户端配对纯逻辑：服务端地址归一化（http 仅限内网段）、claim/探针结果分类 |
@@ -52,6 +54,7 @@
 | `src/fingerprint.ts` | DSH 接口指纹：规范化描述符 → 分组 JSON Schema 哈希，供握手比对 |
 | `src/catalog-compat.ts` | 模型目录 RPC 双端点兼容：按握手 `capabilities` 选择 `models/catalog` 或回退旧 `session/modelCatalog`，仅对明确缺端点错误回退 |
 | `src/fs-atomic.ts` | 跨平台原子写盘单源：`atomicWriteFileSync` 与 `renameWithRetrySync` 对 Windows 临时占用错误（EPERM/EACCES/EBUSY）重试；`src/` 其他文件禁止裸 `renameSync`（护栏 ⑱） |
+| `src/network-interfaces.ts` | 跨平台安全网卡枚举单源：`safeNetworkInterfaces()` 捕获 Windows `ERR_SYSTEM_ERROR` 等瞬态故障并返回 `null`（与真实空表 `{}` 区分）；`src/` 其他文件禁止直接或经别名调用 `networkInterfaces()`（护栏 ⑳） |
 | `src/invoke-binary.ts` | `v1/invoke` 二进制结果线上标记（`$zr-u8`）编解码，`INVOKE_BINARY_RESULT_METHODS` 两端共用单表 |
 | `src/official-pairing-origin.ts` | 官方配对源解析（`ZR_OFFICIAL_PAIRING_ORIGIN` 覆写，`none`/`off` 关闭）；公开仓文档不展开默认值 |
 | `src/owner-peer.ts` | DSH 0.2.1-alpha.3 起为插件自身网关调用解析 owner Peer（缓存 `createPeer`，回退 `browserPeer`） |
@@ -88,7 +91,7 @@
 | `src/wizard/` | 设置向导后端：`src/wizard/routes.ts`（经 via 网关拒止墙，护栏 ④ 行为测试）、`src/wizard/binary.ts`、`src/wizard/binary-io.ts`、`src/wizard/caddy.ts`、`src/wizard/caddy-process.ts`、`src/wizard/cloudflare.ts`、`src/wizard/cloudflared.ts`、`src/wizard/probe.ts`、`src/wizard/proxy-snippets.ts`、`src/wizard/source-detect.ts`、`src/wizard/status.ts`、`src/wizard/token-store.ts`、`src/wizard/tunnel-orchestrator.ts`、`src/wizard/verify.ts` |
 | `src/hosted-pwa/` | 托管 PWA 引擎：`src/hosted-pwa/csr.ts` 密钥材料与 CSR、`src/hosted-pwa/direct-bridge.ts` WebRTC 直连与 ICE 边界、`src/hosted-pwa/guidance.ts` ICE 规范化、`src/hosted-pwa/manager.ts` 分配与证书管理、`src/hosted-pwa/protocol.ts` 隧道帧协议、`src/hosted-pwa/splice-client.ts` 拼接客户端 |
 | `lan-gate.mjs` | 网关子插件入口（host 角色加载）：只 spawn + 生命周期，共享密钥与 `LAN_GATE_TARGET_PROTOCOL` 经它进子进程，并消费监听端口回调 |
-| `lib/lan-gate-server.cjs` | 网关本体（独立 Node 子进程，stdlib + `web-push`）：设备角色、标记头与共享密钥、desktop-client 只放行中继前缀、`0o600` 原子写盘与 `.corrupt.*` 备份、900s 上传超时放宽、`https:` 上游与 `<DSH_HOME>/lan-gate-runtime.json` 实际端口探测 |
+| `lan-gate-server.cjs` | 网关本体（独立 Node 子进程，stdlib + `web-push`）：设备角色、标记头与共享密钥、desktop-client 只放行中继前缀、`0o600` 原子写盘与 `.corrupt.*` 备份、900s 上传超时放宽、`https:` 上游与 `<DSH_HOME>/lan-gate-runtime.json` 实际端口探测 |
 | `dsh-push.mjs` | 推送子插件（与网关一起加载）：回合结束推送 + `push_notify` 工具；动态从 `<DSH_HOME>/lan-gate-runtime.json` 读实际端口并校验 `pid` 存活；`onTurnEnd` 前置短路资格/去抖，`resolveSessionName` 优先经 `ctx.reflect.get('sessionProjections')` 直读并支持 `''` 负缓存（仅非空 `session/title` 覆写），开摘要时与 `turnSummary` 复用单次 `evs` |
 | `bin/zen-remote.mjs` + `src/cli/**` → `lib/cli/` | CLI `dsh-zen-remote`：插件进程内 0600 IPC socket 服务端与客户端、防遮蔽配置写入（`src/cli/config-writer.ts`）、双语 i18n（`src/cli/args.ts` / `src/cli/i18n.ts`）、`src/cli/peer-oauth.ts`（经宿主 IPC 复用水合与静默续签并区分瞬态网络错）、`status`/`host *`/`client *`/`peer *` 子命令、`setup` 三步向导与角色切换联动（`src/cli/command-setup.ts`）、多 profile 安装与 DSH 自动拉起（`src/cli/bootstrap.ts`）；全部经 IPC 驱动插件进程，CLI 绝不 spawn caddy / cloudflared |
 | `gateway-server/` | 独立中继网关与 Web 控制台子包——不进发布包、独立三件套与流水线，细则见 AGENTS.md 硬约束与 `gateway-server/README.md`：虚拟网络管理、五态成员准入（`pending`/`authorized`/`paused`/`mismatch`/`revoked`）、双端口 UDP STUN 协调、零知识 E2EE 中转（网关无私钥只路由密文帧）、PID-1 热更新守护（`gateway-server/src/bootstrap.ts`）与版本检查/校验解包/空闲调度模块（`gateway-server/src/update/archive.ts`、`gateway-server/src/update/version.ts`、`gateway-server/src/update/update-manager.ts`）、Docker 交付 |
@@ -105,7 +108,8 @@
 | `pwa/manifest.json`、`pwa/sw.js`、`pwa/inject.js`、`pwa/direct-client.js`、`pwa/offline.html`、`pwa/touch-gestures.js`、`pwa/app.css`、`pwa/icons/` | 壳级 PWA 资产：manifest / service worker / 注入脚本 / 直连客户端 / 离线页 / 手势 / 壳级 CSS / 图标（CSS 分工铁律见 AGENTS.md） |
 | `test/*.test.cjs` + `test/*.test.mjs` + `test/helpers/*.cjs` | 主仓统一 `node:test` 测试集（分层归属与铁律见 AGENTS.md 测试规范） |
 | `scripts/run-tests.mjs` | 自适应并发测试运行器：按 `ZR_TEST_CONCURRENCY`（默认 `CI` 下 `min(availableParallelism(), 4)`、本地 `min(availableParallelism(), 6)`）驱动 `node --test` |
-| `scripts/check-orphan-lib.mjs` | 死产物门禁：比对 `lib/` 与源码产物，报错附精确 `git rm` 命令（挂 `pnpm verify`） |
+| `scripts/clean-build.mjs` | 跨平台清理 `lib/` 与 `.client-build/`（`pnpm build` 入口步骤，防止本地残留过期编译产物） |
+| `scripts/check-orphan-lib.mjs` | 本地死产物门禁：比对 `lib/` 与源码产物，拦截未清理的过期产物（挂 `pnpm verify`） |
 | `scripts/check-excuse-comments.mjs` | 注释治理门禁：借口注释、生产站点词（支持仓外词表注入）、死 `eslint-disable`、TS 抑制注释与评审过程噪音棘轮（挂 `pnpm verify`） |
 | `scripts/comment-noise-baseline.json` | 生产代码存量工单/评审轮次标注上限基线（只降不升，归零移出） |
 | `scripts/sync-doc-version.mjs` | 同步根 `gatewayVersion` 与两份 README 依赖示例版本；`--check` 漏同步报错，`npm version` 期间告警网关 tag/提交 |

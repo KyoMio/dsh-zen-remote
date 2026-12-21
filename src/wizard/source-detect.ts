@@ -2,7 +2,7 @@
  * Reverse-proxy source detection (GW-5), pure logic — the browser-facing
  * half of the 「检测到反代从 {ip} 连过来，自动信任？」flow.
  *
- * The gateway (lib/lan-gate-server.cjs) records the last request that
+ * The gateway (lan-gate-server.cjs) records the last request that
  * carried proxy headers from a socket it does NOT trust — almost always
  * the user's own reverse proxy whose IP never made it into
  * `trustedProxies` — as `lastForwardedSource: { ip, at }` in its

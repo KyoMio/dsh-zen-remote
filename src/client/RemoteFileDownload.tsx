@@ -1,57 +1,58 @@
 /**
- * The "save this file to THIS machine" action for a REMOTE session (2.2.6).
+ * File save/share actions for the remote file surfaces.
  *
- * DSH's produced-file surfaces only ever OPEN a file: the deliverable card's
- * overlay previews it in the document panel, and open-in-app's split button
- * hands the path to the machine the DSH process runs on. On a paired desktop
- * sub-client both of those are the HOST's machine, which is why the
- * remote-session stylesheet hides the open controls — leaving a produced
- * Word/PDF/zip with no way to reach the client's disk at all. This action
- * fills exactly that gap: it reads the file through the relayed
- * `workspaceFiles/readBytes` channel (src/client/remote-file-save.ts) and
- * hands the bytes to the browser's download machinery, so the file lands on
- * the machine whose screen the user is looking at.
+ * Four session-scoped slots share one implementation:
  *
- * Two surfaces, one button:
+ * - `deliverables.file.actions` and `deliverables.review.file.actions` render a
+ *   single compact smart button. It shares small platform-allowed files by
+ *   Web Share when available and otherwise streams/downloads the file; a
+ *   `NotAllowedError` switches it to the ready "Tap to share" state for 60
+ *   seconds so the next click can invoke `navigator.share()` inside the
+ *   gesture.
+ * - `sidebar.right.tab.document.actions` and
+ *   `sidebar.right.tab.document.unpreviewable` render clear Share + Download
+ *   buttons when this browser/platform can share the file, otherwise the
+ *   Download button alone.
  *
- * - `deliverables.file.actions` — the file card of a closing turn. The slot
- *   deliberately hands its entries only the open-route coordinates
- *   (`actionUrl`), NOT the path; the card's own preview button carries the
- *   resolved absolute path in its `title` attribute (RT
- *   dsh-client-ui-deliverables PresentedFileCard: `title:
- *   resolveWorkspacePath(cwd, file.path)`), and the entry mounts INSIDE that
- *   card (`[data-presented-file]`), so the button reads the same host-rendered
- *   contract the plugin's stylesheets already anchor on. A card without the
- *   attribute (a future host) simply renders no path and the button reports
- *   the failure instead of guessing.
- * - `sidebar.right.tab.document.actions` — the document preview header, where
- *   the owner hands `absolutePath` directly (RT
- *   dsh-client-ui-sidebar-documentpreview TextPreview `fileOwner`), so the
- *   same file can be saved without hunting for the card again.
- *
- * Both registrations are unconditional; both COMPONENTS return null for a
- * local session (`isVirtual`), so a host-role deployment — and every local
- * session on a client deployment — renders exactly nothing.
+ * Every entry mounts only for a virtual Session or inside the Zen Remote PWA
+ * gateway context, so a local direct page stays untouched.
  */
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { SessionId } from './compat/types.ts'
-import { isVirtual } from '../virtual-id.js'
+import { isVirtual } from '../virtual-id.ts'
+import { isPwaGatewayContext, isViaGatewayContext } from './pwa-install-guide.ts'
 import { NS } from './locales.ts'
-import { downloadPathFromCard } from './remote-file-save.ts'
-import type { SaveRemoteFile } from './remote-file-save.ts'
+import {
+  WEB_SHARE_NOT_ALLOWED_TTL_MS,
+  canWebShareFileName,
+  createReviewPathResolver,
+  documentActionLayoutFor,
+  downloadFileNameOf,
+  downloadPathFromCard,
+  documentHeaderShareAvailable,
+} from './remote-file-save.ts'
+import type { RemoteFileActions, ReviewPathResolver, SaveRemoteFile, ShareNavigatorLike } from './remote-file-save.ts'
 
 /**
- * Structural mirrors of the two host slot contracts. This package does not
- * depend on dsh-client-ui-deliverables / dsh-client-ui-sidebar-documentpreview
- * (the owners' type-only merges would normally provide these), so the mirror
- * records ONLY what this action reads: both slots are session-scoped lists;
- * the card carries the open-route coordinates, the document header carries
- * the resolved absolute path.
+ * Structural mirrors of the four host slot contracts. Only the fields these
+ * entries read are declared; the document slots receive the resolved file
+ * path from their owner, while the card/review slots resolve it from the
+ * host-rendered DOM contract on click.
  */
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface SlotMap {
     'deliverables.file.actions': {
+      kind: 'list'
+      scope: 'session'
+      owner: {
+        actionUrl: string
+        available: boolean
+        pending: boolean
+        onAction: (action: string, application?: string) => unknown
+      }
+    }
+    'deliverables.review.file.actions': {
       kind: 'list'
       scope: 'session'
       owner: {
@@ -66,66 +67,197 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
       scope: 'session'
       owner: { absolutePath: string }
     }
+    'sidebar.right.tab.document.unpreviewable': {
+      kind: 'list'
+      scope: 'session'
+      owner: { absolutePath: string }
+    }
   }
 }
 
-type DownloadPhase = 'idle' | 'busy' | 'error'
-
 type Translate = PropsLocale<typeof NS>['t']
+type ActionMode = 'download' | 'share' | 'smart'
+type PathSource = 'absolute' | 'card' | 'review'
+type ActionPhase = 'idle' | 'busy' | 'ready' | 'error'
 
-/** The button's own inputs: the framework session id, the bound save
- * capability, the copy, and — only on the document header — the absolute
- * path; the card surface resolves its path from the card DOM. */
-interface DownloadButtonProps {
-  sessionId: SessionId
-  t: Translate
-  saveFile: SaveRemoteFile
-  absolutePath?: string | undefined
+interface FileActionInjected {
+  fileActions?: RemoteFileActions | undefined
+  saveFile?: SaveRemoteFile | undefined
 }
 
-/**
- * The save control. One download at a time; the label carries the three
- * states (idle / saving / failed) so a failure is visible on the card instead
- * of a silent no-op.
- * @param props - session, copy, save capability and (header only) the path.
- * @returns the button.
- */
-function DownloadButton({ sessionId, t, saveFile, absolutePath }: DownloadButtonProps) {
-  const [phase, setPhase] = useState<DownloadPhase>('idle')
+function fileSlotOpen(sessionId: SessionId): boolean {
+  if (isVirtual(sessionId)) return true
+  const win = typeof window === 'undefined' ? undefined : window
+  const doc = typeof document === 'undefined' ? undefined : document
+  return isPwaGatewayContext(win, doc) && isViaGatewayContext(win, doc)
+}
+
+function currentWindow(): Window | undefined {
+  return typeof window === 'undefined' ? undefined : window
+}
+
+function currentDocument(): Document | undefined {
+  return typeof document === 'undefined' ? undefined : document
+}
+
+function currentShareNavigator(): ShareNavigatorLike | undefined {
+  return typeof navigator === 'undefined' ? undefined : navigator as unknown as ShareNavigatorLike
+}
+
+function resolveActions(fileActions: RemoteFileActions | undefined, saveFile: SaveRemoteFile | undefined): RemoteFileActions | undefined {
+  if (fileActions !== undefined) return fileActions
+  if (saveFile === undefined) return undefined
+  const download = async (sessionId: SessionId, path: string) => {
+    await saveFile(sessionId, path)
+    return 'downloaded' as const
+  }
+  return {
+    download,
+    share: download,
+    smart: download,
+    dispose: () => {},
+  }
+}
+
+/** Read the selected changed file path from the review tab's selector button. */
+function pathFromReviewTab(button: HTMLButtonElement | null): string | undefined {
+  const root = button?.closest('[data-changes-review]')
+  const selector = root?.querySelector('button[data-review-file]')
+  const raw = selector?.getAttribute('data-review-file')?.trim()
+  return raw === undefined || raw === '' ? undefined : raw
+}
+
+interface FileActionButtonProps {
+  sessionId: SessionId
+  t: Translate
+  actions: RemoteFileActions
+  mode: ActionMode
+  source: PathSource
+  absolutePath?: string | undefined
+  actionUrl?: string | undefined
+  ownerKey?: string | undefined
+  idleLabelOverride?: string | undefined
+  compact?: boolean
+}
+
+function FileActionButton({
+  sessionId, t, actions, mode, source, absolutePath, actionUrl, ownerKey, idleLabelOverride, compact,
+}: FileActionButtonProps) {
+  const [phase, setPhase] = useState<ActionPhase>('idle')
   const [failure, setFailure] = useState<string | undefined>(undefined)
+  const [resolvedPath, setResolvedPath] = useState<string | undefined>(absolutePath)
   const buttonRef = useRef<HTMLButtonElement | null>(null)
+  const actionUrlRef = useRef<string | undefined>(actionUrl)
+  actionUrlRef.current = actionUrl
+  const reviewResolverRef = useRef<ReviewPathResolver | null>(null)
+  if (source === 'review' && reviewResolverRef.current === null) {
+    reviewResolverRef.current = createReviewPathResolver({
+      readRawPath: () => pathFromReviewTab(buttonRef.current),
+      readActionUrl: () => actionUrlRef.current,
+    })
+  }
+
+  const resolvePathSync = (): string | undefined => {
+    if (source === 'absolute') return absolutePath
+    if (source === 'card') return downloadPathFromCard(buttonRef.current)
+    return reviewResolverRef.current?.sync()
+  }
+
+  const resolvePathAsync = async (): Promise<string | undefined> => {
+    if (source === 'absolute') return absolutePath
+    if (source === 'card') return downloadPathFromCard(buttonRef.current)
+    return reviewResolverRef.current?.resolve()
+  }
+
+  useEffect(() => {
+    setFailure(undefined)
+    setPhase((current) => (current === 'busy' ? current : 'idle'))
+    if (source === 'absolute') {
+      setResolvedPath(absolutePath)
+      return
+    }
+    if (source === 'review') {
+      setResolvedPath(pathFromReviewTab(buttonRef.current))
+      void reviewResolverRef.current?.prefetch().catch(() => {})
+      return
+    }
+    setResolvedPath(resolvePathSync())
+  }, [source, absolutePath, ownerKey])
+
+  useEffect(() => {
+    if (phase !== 'ready') return
+    const timer = setTimeout(() => {
+      setPhase((current) => (current === 'ready' ? 'idle' : current))
+    }, WEB_SHARE_NOT_ALLOWED_TTL_MS)
+    return () => {
+      clearTimeout(timer)
+    }
+  }, [phase])
+
   const onClick = async (): Promise<void> => {
     if (phase === 'busy') return
-    const path = absolutePath ?? downloadPathFromCard(buttonRef.current)
     setFailure(undefined)
+    let path = resolvePathSync()
     if (path === undefined) {
+      setPhase('busy')
+      try {
+        path = await resolvePathAsync()
+      } catch (error) {
+        const reason = (error instanceof Error ? error.message : String(error)).trim()
+        setFailure((reason === '' ? 'review-turn-cwd-unavailable' : reason).slice(0, 22))
+        setPhase('error')
+        return
+      }
+    }
+    if (path === undefined || path === '') {
       setFailure('no-path')
       setPhase('error')
       return
     }
     setPhase('busy')
     try {
-      await saveFile(sessionId, path)
-      setPhase('idle')
+      const outcome = mode === 'download'
+        ? await actions.download(sessionId, path)
+        : mode === 'share'
+          ? await actions.share(sessionId, path)
+          : await actions.smart(sessionId, path)
+      setPhase(outcome === 'ready' ? 'ready' : 'idle')
     } catch (error) {
-      // The reason is rendered INSIDE the button (short) and logged for the
-      // console: without it a failed download on a client we cannot debug is
-      // a dead end.
       const reason = (error instanceof Error ? error.message : String(error)).trim()
-      console.error('[dsh-zen-remote] remote download failed:', path, error)
+      console.error('[dsh-zen-remote] remote file action failed:', path, error)
       setFailure(reason === '' ? 'unknown' : reason.slice(0, 22))
       setPhase('error')
     }
   }
-  const label = phase === 'busy' ? t('downloadBusy') : phase === 'error' ? (failure === undefined ? t('downloadFailed') : `${t('downloadFailed')} (${failure})`) : t('downloadToLocal')
+
+  const labelPath = source === 'absolute' ? absolutePath : resolvedPath
+  const shareAvailable = labelPath !== undefined
+    && labelPath !== ''
+    && canWebShareFileName(downloadFileNameOf(labelPath), currentShareNavigator())
+  const idleLabel = idleLabelOverride !== undefined
+    ? idleLabelOverride
+    : mode === 'download'
+      ? t('fileActionDownload')
+      : mode === 'share'
+        ? t('fileActionShare')
+        : shareAvailable ? t('fileActionShare') : t('fileActionDownload')
+  const label = phase === 'busy'
+    ? t('fileActionBusy')
+    : phase === 'ready'
+      ? t('fileActionShareReady')
+      : phase === 'error'
+        ? `${t('fileActionFailed')}${failure === undefined ? '' : ` (${failure})`}`
+        : idleLabel
+  const className = `zr-download-action zr-file-action${compact === true ? ' zr-file-action-compact' : ''}`
   return (
     <button
       ref={buttonRef}
       type="button"
-      className="zr-download-action"
+      className={className}
       data-phase={phase}
-      aria-label={t('downloadToLocal')}
-      title={failure === undefined ? t('downloadToLocal') : `${t('downloadToLocal')} — ${failure}`}
+      data-zr-file-action={mode}
+      aria-label={label}
+      title={failure === undefined ? label : `${label} — ${failure}`}
       onClick={() => {
         void onClick()
       }}
@@ -135,34 +267,88 @@ function DownloadButton({ sessionId, t, saveFile, absolutePath }: DownloadButton
   )
 }
 
-export interface DeliverableDownloadProps
-  extends PropsRuntime<'deliverables.file.actions'>, PropsLocale<typeof NS> {
-  saveFile: SaveRemoteFile
+interface DocumentActionsProps {
+  sessionId: SessionId
+  t: Translate
+  actions: RemoteFileActions
+  absolutePath: string
 }
 
-/**
- * The deliverable card entry. Renders nothing on a local session.
- * @param props - the card slot's owner props plus the injected save
- * capability and copy.
- * @returns the save button, or null.
- */
-export function DeliverableDownload({ sessionId, t, saveFile }: DeliverableDownloadProps) {
-  if (!isVirtual(sessionId)) return null
-  return <DownloadButton sessionId={sessionId} t={t} saveFile={saveFile} />
+function DocumentFileActions({ sessionId, t, actions, absolutePath }: DocumentActionsProps) {
+  const [canShare, setCanShare] = useState(() => absolutePath !== ''
+    && canWebShareFileName(downloadFileNameOf(absolutePath), currentShareNavigator()))
+  useEffect(() => {
+    let active = true
+    void documentHeaderShareAvailable(actions, sessionId, absolutePath, currentShareNavigator())
+      .then((available) => {
+        if (active) setCanShare(available)
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [sessionId, absolutePath, actions])
+  const layout = documentActionLayoutFor(canShare, currentWindow(), currentDocument(), currentShareNavigator())
+  if (layout === 'download') {
+    return <FileActionButton sessionId={sessionId} t={t} actions={actions} mode="download" source="absolute" absolutePath={absolutePath} />
+  }
+  if (layout === 'share-save') {
+    return (
+      <FileActionButton
+        sessionId={sessionId}
+        t={t}
+        actions={actions}
+        mode="share"
+        idleLabelOverride={t('fileActionShareOrSave')}
+        source="absolute"
+        absolutePath={absolutePath}
+      />
+    )
+  }
+  return (
+    <span className="zr-file-actions" data-zr-file-actions="">
+      <FileActionButton sessionId={sessionId} t={t} actions={actions} mode="share" source="absolute" absolutePath={absolutePath} />
+      <FileActionButton sessionId={sessionId} t={t} actions={actions} mode="download" source="absolute" absolutePath={absolutePath} />
+    </span>
+  )
+}
+
+export interface DeliverableDownloadProps
+  extends PropsRuntime<'deliverables.file.actions'>, PropsLocale<typeof NS>, FileActionInjected {}
+
+/** Compact smart action on a produced-file card. */
+export function DeliverableDownload({ sessionId, t, fileActions, saveFile, actionUrl }: DeliverableDownloadProps) {
+  const actions = resolveActions(fileActions, saveFile)
+  if (!fileSlotOpen(sessionId) || actions === undefined) return null
+  return <FileActionButton sessionId={sessionId} t={t} actions={actions} mode="smart" source="card" ownerKey={actionUrl} compact />
+}
+
+export interface ReviewFileDownloadProps
+  extends PropsRuntime<'deliverables.review.file.actions'>, PropsLocale<typeof NS>, FileActionInjected {}
+
+/** Compact smart action in the changed-file review tab. */
+export function ReviewFileDownload({ sessionId, t, fileActions, saveFile, actionUrl }: ReviewFileDownloadProps) {
+  const actions = resolveActions(fileActions, saveFile)
+  if (!fileSlotOpen(sessionId) || actions === undefined) return null
+  return <FileActionButton sessionId={sessionId} t={t} actions={actions} mode="smart" source="review" actionUrl={actionUrl} ownerKey={actionUrl} compact />
 }
 
 export interface DocumentDownloadProps
-  extends PropsRuntime<'sidebar.right.tab.document.actions'>, PropsLocale<typeof NS> {
-  saveFile: SaveRemoteFile
+  extends PropsRuntime<'sidebar.right.tab.document.actions'>, PropsLocale<typeof NS>, FileActionInjected {}
+
+/** Share + Download (or Download alone) on the document preview header. */
+export function DocumentDownload({ sessionId, t, fileActions, saveFile, absolutePath }: DocumentDownloadProps) {
+  const actions = resolveActions(fileActions, saveFile)
+  if (!fileSlotOpen(sessionId) || actions === undefined) return null
+  return <DocumentFileActions sessionId={sessionId} t={t} actions={actions} absolutePath={absolutePath} />
 }
 
-/**
- * The document preview header entry. Renders nothing on a local session.
- * @param props - the document slot's owner props plus the injected save
- * capability and copy.
- * @returns the save button, or null.
- */
-export function DocumentDownload({ sessionId, t, saveFile, absolutePath }: DocumentDownloadProps) {
-  if (!isVirtual(sessionId)) return null
-  return <DownloadButton sessionId={sessionId} t={t} saveFile={saveFile} absolutePath={absolutePath} />
+export interface DocumentUnpreviewableDownloadProps
+  extends PropsRuntime<'sidebar.right.tab.document.unpreviewable'>, PropsLocale<typeof NS>, FileActionInjected {}
+
+/** Share + Download (or Download alone) in the unpreviewable document empty state. */
+export function DocumentUnpreviewableDownload({ sessionId, t, fileActions, saveFile, absolutePath }: DocumentUnpreviewableDownloadProps) {
+  const actions = resolveActions(fileActions, saveFile)
+  if (!fileSlotOpen(sessionId) || actions === undefined) return null
+  return <DocumentFileActions sessionId={sessionId} t={t} actions={actions} absolutePath={absolutePath} />
 }

@@ -126,6 +126,9 @@ function fakePool() {
     unmountVirtual(entryId) {
       this.mounted = this.mounted.filter((id) => id !== entryId)
     },
+    updateVirtualName() {
+      return true
+    },
   }
 }
 
@@ -1321,8 +1324,9 @@ test('T3: pure UDP rebind preserves MuxSession while connSeq/WS reconnect reset 
   assert.equal(isoEngine.status().directCapMs, 300)
 })
 
-async function startFakeWsGateway() {
+async function startFakeWsGateway({ challenge = false, onAuth } = {}) {
   const sockets = []
+  const clientMessages = []
   let welcome = null
   let upgrades = 0
   const server = http.createServer((_req, res) => {
@@ -1341,6 +1345,16 @@ async function startFakeWsGateway() {
         if (!parsed) break
         buf = parsed.rest
         if (parsed.opcode === 8) { socket.end(Buffer.from([0x88, 0])); return }
+        if (parsed.opcode === 1) {
+          try {
+            const message = JSON.parse(parsed.payload.toString('utf8'))
+            clientMessages.push(message)
+            if (challenge && message?.type === 'auth') {
+              onAuth?.(message)
+              if (welcome !== null && !socket.destroyed) socket.write(wsFrame(welcome))
+            }
+          } catch {}
+        }
         if (parsed.opcode === 9 && parsed.payload.length < 126) {
           socket.write(Buffer.concat([Buffer.from([0x8a, parsed.payload.length]), parsed.payload]))
         }
@@ -1348,7 +1362,11 @@ async function startFakeWsGateway() {
     })
     const accept = createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
-    if (welcome !== null) socket.write(wsFrame(welcome))
+    if (challenge) {
+      socket.write(wsFrame({ type: 'challenge', challengeHex: randomHex(16), peerReconnectVersion: 1 }))
+    } else if (welcome !== null) {
+      socket.write(wsFrame(welcome))
+    }
   })
   await new Promise((resolve, reject) => {
     server.once('error', reject)
@@ -1356,6 +1374,7 @@ async function startFakeWsGateway() {
   })
   return {
     port: server.address().port,
+    clientMessages,
     set welcome(value) { welcome = value },
     upgradeCount: () => upgrades,
     send(msg) { const s = sockets.at(-1); if (s && !s.destroyed) s.write(wsFrame(msg)) },
@@ -1386,7 +1405,7 @@ async function startProbeListener() {
   return { port: sock.address().port, packets, replyNonce, close: () => new Promise((resolve) => sock.close(resolve)) }
 }
 
-async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin } = {}) {
+async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin, networkInterfaces, relayPool } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-bare-node-'))
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   const stateFile = path.join(home, 'zen-remote-state.json')
@@ -1402,7 +1421,7 @@ async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin } = {}) {
   const engine = createPeerEngine({
     stateFile,
     identity,
-    relayPool: { maxServers: () => 8 },
+    relayPool: relayPool ?? { maxServers: () => 8 },
     relayHandler: () => undefined,
     relaySecret: () => 'test',
     serverName: () => 'bare',
@@ -1410,6 +1429,7 @@ async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin } = {}) {
     wsReconnectBaseMs: 40,
     ...(udpProbe === undefined ? {} : { udpProbe }),
     ...(edgeRelayOrigin === undefined ? {} : { edgeRelayOrigin }),
+    ...(networkInterfaces === undefined ? {} : { networkInterfaces }),
     log: (line) => logs.push(line),
   })
   t.after(() => engine.stop())
@@ -3933,4 +3953,249 @@ test('quota pause, auto-resume, relay-quota-status, and legacy paused deny prese
   engine.reprobePunch()
   await waitFor(() => engine.status().gatewayState === 'authorized', 'reprobe reconnected after quota pause')
   assert.equal(engine.status().pauseReason, undefined)
+})
+
+const CONTINUITY_ID = '0123456789abcdef0123456789abcdef'
+
+function transientSystemError() {
+  return Object.assign(
+    new Error('A system error occurred: undefined returned undefined (undefined)'),
+    { code: 'ERR_SYSTEM_ERROR' },
+  )
+}
+
+function netsWithLocal() {
+  return {
+    lo: [{ address: '127.0.0.1', family: 'IPv4', internal: true }],
+    en0: [{ address: '192.168.1.10', family: 'IPv4', internal: false }],
+  }
+}
+
+function netsWithoutLocal() {
+  return {
+    en0: [{ address: '192.168.1.10', family: 'IPv4', internal: false }],
+  }
+}
+
+test('500ms addressWatch survives transient networkInterfaces ERR_SYSTEM_ERROR without abandoning ws', async (t) => {
+  const uncaught = []
+  const onUncaught = (err) => { uncaught.push(err) }
+  let gateway
+  let node
+  process.on('uncaughtException', onUncaught)
+  try {
+    gateway = await startFakeWsGateway()
+    let mode = 'ok'
+    let calls = 0
+    let callsInTurn = 0
+    let maxCallsInTurn = 0
+    const readNets = () => {
+      calls += 1
+      callsInTurn += 1
+      if (callsInTurn > maxCallsInTurn) maxCallsInTurn = callsInTurn
+      if (callsInTurn === 1) queueMicrotask(() => { callsInTurn = 0 })
+      if (mode === 'fail') throw transientSystemError()
+      if (mode === 'without-local') return netsWithoutLocal()
+      return netsWithLocal()
+    }
+    gateway.welcome = authorizedWelcome({ continuityId: CONTINUITY_ID })
+    node = await startBareNode(t, gateway, { networkInterfaces: readNets })
+    await waitFor(() => node.engine.status().gatewayState === 'authorized', 'authorized')
+    maxCallsInTurn = 0
+
+    const callsBeforeNormal = calls
+    await waitFor(() => calls > callsBeforeNormal, 'first normal watch tick')
+    assert.equal(maxCallsInTurn, 1, 'normal tick reads network interfaces once')
+    assert.equal(gateway.upgradeCount(), 1, 'normal tick keeps the ws alive')
+
+    mode = 'fail'
+    const callsBeforeFailure = calls
+    await waitFor(() => calls - callsBeforeFailure >= 2, 'two failed watch ticks')
+    assert.equal(maxCallsInTurn, 1, 'each failed tick reads network interfaces once')
+    assert.equal(
+      node.logs.filter((line) => line.includes('networkInterfaces() failed transiently')).length,
+      1,
+      'continuous failures log once per failing edge',
+    )
+    assert.equal(node.engine.status().gatewayState, 'authorized')
+    assert.equal(gateway.upgradeCount(), 1, 'transient read failure must not abandon the ws')
+
+    mode = 'without-local'
+    await waitFor(
+      () => gateway.upgradeCount() >= 2 && node.engine.status().gatewayState === 'authorized',
+      'ws reconnects and re-authorizes after local address disappears',
+    )
+    assert.equal(node.engine.status().gatewayState, 'authorized')
+    assert.deepEqual(uncaught, [])
+  } finally {
+    try {
+      node?.engine.stop()
+      if (gateway !== undefined) await gateway.close()
+    } finally {
+      process.removeListener('uncaughtException', onUncaught)
+    }
+  }
+  assert.deepEqual(uncaught, [])
+})
+
+test('challenge/welcome transient networkInterfaces failure still authorizes, mounts addressWatch, and initializes lan key cleanly', async (t) => {
+  const uncaught = []
+  const onUncaught = (err) => { uncaught.push(err) }
+  let gateway
+  let node
+  process.on('uncaughtException', onUncaught)
+  try {
+    gateway = await startFakeWsGateway({ challenge: true })
+    let mode = 'fail'
+    let calls = 0
+    let callsInTurn = 0
+    let maxCallsInTurn = 0
+    const readNets = () => {
+      calls += 1
+      callsInTurn += 1
+      if (callsInTurn > maxCallsInTurn) maxCallsInTurn = callsInTurn
+      if (callsInTurn === 1) queueMicrotask(() => { callsInTurn = 0 })
+      if (mode === 'fail') throw transientSystemError()
+      if (mode === 'without-local') return netsWithoutLocal()
+      return netsWithLocal()
+    }
+    gateway.welcome = authorizedWelcome({ continuityId: CONTINUITY_ID })
+    node = await startBareNode(t, gateway, { networkInterfaces: readNets })
+    await waitFor(() => node.engine.status().gatewayState === 'authorized', 'authorized despite failing reads')
+    const authMessages = gateway.clientMessages.filter((message) => message.type === 'auth')
+    assert.equal(authMessages.length, 1, 'challenge/auth handshake completed before welcome')
+    assert.deepEqual(authMessages[0].lanEndpoints, [], 'challenge-stage read failure degrades lanEndpoints to []')
+    assert.ok(calls >= 3, 'punch ready, challenge auth, and welcome all attempted interface reads')
+    assert.equal(
+      node.logs.filter((line) => line.includes('networkInterfaces() failed transiently')).length,
+      1,
+      'welcome failure logs once',
+    )
+    assert.equal(gateway.upgradeCount(), 1)
+    maxCallsInTurn = 0
+
+    mode = 'ok'
+    const callsBeforeRecovery = calls
+    await waitFor(() => calls > callsBeforeRecovery, 'first recovery watch tick')
+    assert.equal(maxCallsInTurn, 1, 'recovery tick reads network interfaces once')
+    assert.equal(
+      gateway.clientMessages.filter((message) => message.type === 'relay-catalog').length,
+      0,
+      'recovered snapshot initializes lastSelfLanKey without a spurious re-anchor refresh',
+    )
+
+    const callsAfterRecovery = calls
+    await waitFor(() => calls > callsAfterRecovery, 'second recovery watch tick')
+    assert.equal(gateway.upgradeCount(), 1, 'address still present keeps ws alive')
+    assert.equal(node.engine.status().gatewayState, 'authorized')
+
+    mode = 'without-local'
+    await waitFor(
+      () => gateway.upgradeCount() >= 2 && node.engine.status().gatewayState === 'authorized',
+      'ws reconnects and re-authorizes after local address disappears',
+    )
+    assert.equal(node.engine.status().gatewayState, 'authorized')
+    assert.deepEqual(uncaught, [])
+  } finally {
+    try {
+      node?.engine.stop()
+      if (gateway !== undefined) await gateway.close()
+    } finally {
+      process.removeListener('uncaughtException', onUncaught)
+    }
+  }
+  assert.deepEqual(uncaught, [])
+})
+
+test('welcome with two peers reads networkInterfaces once when healthy and under forceRelay', async (t) => {
+  const uncaught = []
+  const onUncaught = (err) => { uncaught.push(err) }
+  let gateway
+  let node
+  process.on('uncaughtException', onUncaught)
+  try {
+    let calls = 0
+    let callsAtAuth = 0
+    const readNets = () => {
+      calls += 1
+      return netsWithLocal()
+    }
+    gateway = await startFakeWsGateway({ challenge: true, onAuth: () => { callsAtAuth = calls } })
+    const peerA = generatePeerIdentity()
+    const peerB = generatePeerIdentity()
+    const peers = [
+      { nodeId: peerA.nodeId, publicKeyHex: peerA.publicKeyHex, name: 'peer-a', lanEndpoints: [], reflexiveEndpoint: null, connSeq: 1 },
+      { nodeId: peerB.nodeId, publicKeyHex: peerB.publicKeyHex, name: 'peer-b', lanEndpoints: [], reflexiveEndpoint: null, connSeq: 1 },
+    ]
+    gateway.welcome = authorizedWelcome({ peers })
+    node = await startBareNode(t, gateway, { networkInterfaces: readNets, relayPool: fakePool() })
+    await waitFor(
+      () => node.engine.status().gatewayState === 'authorized' && node.engine.status().peers.length === 2,
+      'authorized with two peers',
+    )
+    assert.equal(gateway.clientMessages.filter((message) => message.type === 'auth').length, 1)
+    assert.equal(calls - callsAtAuth, 1, 'single welcome with two peers reads networkInterfaces exactly once')
+
+    const callsBeforeForceRelay = calls
+    gateway.send({ type: 'welcome', status: 'authorized', maxPeers: 8, forceRelay: true, peers })
+    await waitFor(() => node.engine.status().forceRelay === true, 'forceRelay welcome applied')
+    assert.equal(calls - callsBeforeForceRelay, 1, 'forceRelay welcome with two peers also reads networkInterfaces once')
+    assert.deepEqual(uncaught, [])
+  } finally {
+    try {
+      node?.engine.stop()
+      if (gateway !== undefined) await gateway.close()
+    } finally {
+      process.removeListener('uncaughtException', onUncaught)
+    }
+  }
+  assert.deepEqual(uncaught, [])
+})
+
+test('welcome with two peers reads networkInterfaces once when the first read fails', async (t) => {
+  const uncaught = []
+  const onUncaught = (err) => { uncaught.push(err) }
+  let gateway
+  let node
+  process.on('uncaughtException', onUncaught)
+  try {
+    let calls = 0
+    let callsAtAuth = 0
+    const readNets = () => {
+      calls += 1
+      throw transientSystemError()
+    }
+    gateway = await startFakeWsGateway({ challenge: true, onAuth: () => { callsAtAuth = calls } })
+    const peerA = generatePeerIdentity()
+    const peerB = generatePeerIdentity()
+    gateway.welcome = authorizedWelcome({
+      peers: [
+        { nodeId: peerA.nodeId, publicKeyHex: peerA.publicKeyHex, name: 'peer-a', lanEndpoints: [], reflexiveEndpoint: null, connSeq: 1 },
+        { nodeId: peerB.nodeId, publicKeyHex: peerB.publicKeyHex, name: 'peer-b', lanEndpoints: [], reflexiveEndpoint: null, connSeq: 1 },
+      ],
+    })
+    node = await startBareNode(t, gateway, { networkInterfaces: readNets, relayPool: fakePool() })
+    await waitFor(
+      () => node.engine.status().gatewayState === 'authorized' && node.engine.status().peers.length === 2,
+      'authorized with two peers despite failing reads',
+    )
+    const authMessages = gateway.clientMessages.filter((message) => message.type === 'auth')
+    assert.equal(authMessages.length, 1)
+    assert.deepEqual(authMessages[0].lanEndpoints, [])
+    assert.equal(calls - callsAtAuth, 1, 'single failing welcome with two peers reads networkInterfaces exactly once')
+    assert.equal(
+      node.logs.filter((line) => line.includes('networkInterfaces() failed transiently')).length,
+      1,
+      'welcome failure logs once without continuityId',
+    )
+    assert.deepEqual(uncaught, [])
+  } finally {
+    try {
+      node?.engine.stop()
+      if (gateway !== undefined) await gateway.close()
+    } finally {
+      process.removeListener('uncaughtException', onUncaught)
+    }
+  }
+  assert.deepEqual(uncaught, [])
 })

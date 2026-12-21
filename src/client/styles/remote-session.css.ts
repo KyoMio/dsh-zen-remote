@@ -32,6 +32,26 @@ html[data-zr-remote-session="1"] [data-open-target] {
   display: none !important;
 }
 
+/* ---------- via-gateway browser: hide host-machine actions ----------
+   A browser reaching DSH through the gateway sits on another device, so host
+   controls that open paths or the host settings document act on the wrong
+   machine even for a local session. The marker is written from
+   isPwaGatewayContext; local direct pages never carry it.
+   - [data-open-target]: the same open-in-app anchor as above.
+   - settings.action's general item: the "open settings document" button.
+   - marked context-menu rows: disabled open-in-app host items tagged by
+     syncViaGatewayMenuItems (reveal / open with application), leaving
+     sidebar, float, copy path and download enabled and visible. */
+html[data-zr-via-gateway="1"] [data-open-target] {
+  display: none !important;
+}
+html[data-zr-via-gateway="1"] [data-slot="settings.action"] [data-slot-item][data-plugin="@deepseek-ai/dsh-client-ui-settings-general"] {
+  display: none !important;
+}
+html[data-zr-via-gateway="1"] [data-context-menu] button[role="menuitem"][data-zr-via-gateway-host-item] {
+  display: none !important;
+}
+
 /* ---------- remote session: hide dsh-better-sidebar's file surfaces (T53, two regimes since PB-14) ----------
    dsh-better-sidebar 0.25.0 is the second big "open the machine's files" UI
    AND, since PB-12/13, the first ADAPTER-BRIDGED one: at exactly 0.25.0 its
@@ -353,7 +373,8 @@ html[data-zr-remote-session="1"] [data-context-menu] button[role="menuitem"][dat
    The palette variables are the host's own (label-secondary / border-l1 /
    interactive-bg-hover / state-error), which keeps light/dark identical to
    the cards around it without copying a theme. */
-html[data-zr-remote-session="1"] .zr-download-action {
+html[data-zr-remote-session="1"] .zr-download-action,
+html[data-zr-via-gateway="1"] .zr-download-action {
   box-sizing: border-box;
   flex: none;
   font: inherit;
@@ -367,17 +388,56 @@ html[data-zr-remote-session="1"] .zr-download-action {
   cursor: pointer;
   white-space: nowrap;
 }
-html[data-zr-remote-session="1"] .zr-download-action:hover {
-  color: var(--dsw-alias-label-primary, #111827);
-  background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, 0.05));
+html[data-zr-remote-session="1"] .zr-file-actions,
+html[data-zr-via-gateway="1"] .zr-file-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
-html[data-zr-remote-session="1"] .zr-download-action[data-phase="busy"] {
+html[data-zr-remote-session="1"] .zr-download-action.zr-file-action-compact,
+html[data-zr-via-gateway="1"] .zr-download-action.zr-file-action-compact {
+  padding: 1px 6px;
+  font-size: 11px;
+  line-height: 16px;
+}
+html[data-zr-remote-session="1"] .zr-download-action:focus:not(:focus-visible),
+html[data-zr-via-gateway="1"] .zr-download-action:focus:not(:focus-visible) {
+  outline: none;
+}
+html[data-zr-remote-session="1"] .zr-download-action:focus-visible,
+html[data-zr-via-gateway="1"] .zr-download-action:focus-visible {
+  outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, #4f6ef7));
+  outline-offset: 1px;
+}
+html[data-zr-remote-session="1"] .zr-download-action[data-phase="busy"],
+html[data-zr-via-gateway="1"] .zr-download-action[data-phase="busy"] {
   cursor: progress;
   opacity: 0.7;
 }
-html[data-zr-remote-session="1"] .zr-download-action[data-phase="error"] {
+html[data-zr-remote-session="1"] .zr-download-action[data-phase="error"],
+html[data-zr-via-gateway="1"] .zr-download-action[data-phase="error"] {
   color: var(--dsw-alias-state-error-primary, #dc2626);
   border-color: var(--dsw-alias-state-error-primary, #dc2626);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #dc2626) 8%, transparent);
+}
+html[data-zr-remote-session="1"] .zr-download-action[data-phase="ready"],
+html[data-zr-via-gateway="1"] .zr-download-action[data-phase="ready"] {
+  color: var(--dsw-alias-state-business-primary, #4f6ef7);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #4f6ef7) 10%, transparent);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary, #4f6ef7) 40%, transparent);
+  font-weight: 500;
+}
+@media (hover: hover) {
+  html[data-zr-remote-session="1"] .zr-download-action:hover,
+  html[data-zr-via-gateway="1"] .zr-download-action:hover {
+    color: var(--dsw-alias-label-primary, #111827);
+    background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, 0.05));
+  }
+  html[data-zr-remote-session="1"] .zr-download-action[data-phase="ready"]:hover,
+  html[data-zr-via-gateway="1"] .zr-download-action[data-phase="ready"]:hover {
+    color: var(--dsw-alias-state-business-primary, #4f6ef7);
+    background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #4f6ef7) 16%, transparent);
+  }
 }
 
 /* ---------- hide inactive remote workspaces in the sidebar tree ----------

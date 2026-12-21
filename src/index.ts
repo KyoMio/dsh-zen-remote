@@ -21,7 +21,7 @@ import { lstat, mkdir, open, realpath, rename, rm, writeFile } from 'node:fs/pro
 import type { FileHandle } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { homedir, networkInterfaces } from 'node:os'
+import { homedir } from 'node:os'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
@@ -41,11 +41,13 @@ declare module '@deepseek-ai/cordis' {
 }
 import { readFileConfig, resolveConfig, unwrapVolatile, servesRole, connectsRole, classifyVapidSubject, isRoutableVapidSubject, vapidSubjectFromEmail } from './config.js'
 import type { VapidSubjectStatus } from './config.js'
+import { safeNetworkInterfaces } from './network-interfaces.js'
 import { createActivityTracker, createParentIndex, seedParentIndexFromSnapshots, startSweeper, type PersistedSessionSnapshot } from './activity.js'
 import { ADMIN_ROUTE_PREFIX, admitRejectionCode, createAdminHandler } from './admin-routes.js'
 import type { AdminHandlerOptions, SessionQueryLike } from './admin-routes.js'
 import { CLIENT_ROUTE_PREFIX, createClientHandler } from './client-routes.js'
 import { guardRemoteConnection, responseJson, sameOriginPost } from './http.js'
+import { createFileDownloadBackend, FILE_DOWNLOAD_ROUTE, FILE_TICKET_ROUTE } from './file-download.js'
 import { createDeferredRewindTracker, isBlankSession, isFirstTurnStart, onSessionCreated, restoreBusy } from './share-ops.js'
 import type { AgentStatusLike, TurnBoundaryLike } from './share-ops.js'
 import type { AdminAdmission } from './admin-routes.js'
@@ -1545,7 +1547,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     const currentMode = (): string => getConfig().values.ingressMode
     const detectLanCandidates = (): { ip: string; kind: 'tailscale' | 'lan'; iface: string }[] => {
       try {
-        const nets = networkInterfaces()
+        const nets = safeNetworkInterfaces()
+        if (nets === null) return []
         const tailscale: { ip: string; kind: 'tailscale' | 'lan'; iface: string }[] = []
         const primaryLan: { ip: string; kind: 'tailscale' | 'lan'; iface: string }[] = []
         const bridgeLan: { ip: string; kind: 'tailscale' | 'lan'; iface: string }[] = []
@@ -3567,6 +3570,24 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         )
       },
     }), 'dsh-mobile-nav: upload route')
+  })
+  // Streaming workspace-file handoff for remote browsers: a short-lived,
+  // Session-bound ticket unlocks a GET/HEAD download route that re-verifies
+  // the workspace boundary and canonical path before streaming bytes.
+  ctx.inject(['webServer', 'sessions', 'connection'], (webCtx) => {
+    const admit = createAdmitFn(webCtx)
+    const fileDownloads = createFileDownloadBackend(webCtx, (req) => admit(req))
+    webCtx.effect(() => () => fileDownloads.dispose(), 'dsh-zen-remote: file downloads cleanup')
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: FILE_TICKET_ROUTE,
+      handler: (req, res) => fileDownloads.handleTicket(req, res),
+    }), 'dsh-zen-remote: file ticket route')
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: FILE_DOWNLOAD_ROUTE,
+      handler: (req, res) => fileDownloads.handleDownload(req, res),
+    }), 'dsh-zen-remote: file download route')
   })
   // Needs only the webServer: the client-config route must exist even in a
   // composition without live sessions — and it is the settings page's

@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability / 安全漏洞私密上报
+    url: https://github.com/KyoMio/dsh-zen-remote/security/advisories/new
+    about: Please report security issues privately instead of opening a public issue. / 安全漏洞请勿公开提交，请走 GitHub 私密通道。

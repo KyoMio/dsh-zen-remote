@@ -196,7 +196,9 @@
       if (!h) return
       h.started = true
       var status = msg.status || 200
-      if (status === 401 && h.path && h.path.indexOf('/api/') === 0) {
+      if (status === 401 && h.path && (h.path.indexOf('/api/') === 0 ||
+          h.path === '/_dsh/zen-remote/file-download' || h.path.indexOf('/_dsh/zen-remote/file-download/') === 0 ||
+          h.path === '/_dsh/zen-remote/file-ticket' || h.path.indexOf('/_dsh/zen-remote/file-ticket/') === 0)) {
         h.authRejected = true
       }
       var headers = new Headers(msg.headers || {})

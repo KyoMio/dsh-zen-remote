@@ -104,12 +104,24 @@ async function withTimeout(promise, ms, label) {
 async function openSocket(host = '127.0.0.1', port = 0) {
   const socket = dgram.createSocket('udp4')
   await new Promise((resolve, reject) => {
-    const onError = (err) => reject(err)
+    let settled = false
+    const onError = (err) => {
+      if (settled) return
+      settled = true
+      try { socket.close() } catch {}
+      reject(err)
+    }
     socket.once('error', onError)
-    socket.bind({ port, address: host }, () => {
-      socket.removeListener('error', onError)
-      resolve()
-    })
+    try {
+      socket.bind({ port, address: host }, () => {
+        if (settled) return
+        settled = true
+        socket.removeListener('error', onError)
+        resolve()
+      })
+    } catch (error) {
+      onError(error)
+    }
   })
   return socket
 }
@@ -203,8 +215,21 @@ async function establishPair(hooksA = {}, hooksB = {}, clockFactory = manualCloc
 }
 
 async function closeManager(pair) {
-  const closed = waitClose(pair.socket)
-  pair.mgr.close()
+  const socket = pair.socket
+  let socketOpen = false
+  if (socket !== undefined) {
+    try {
+      socket.address()
+      socketOpen = true
+    } catch {
+      socketOpen = false
+    }
+  }
+  const closed = socketOpen ? waitClose(socket) : Promise.resolve()
+  try {
+    if (pair.mgr !== undefined) pair.mgr.close()
+    else if (socketOpen) socket.close()
+  } catch {}
   await closed
 }
 
@@ -2610,4 +2635,228 @@ test('Perf: probeStunNatType retries unanswered slots under packet loss when tim
     await primary.close()
     await alt.close()
   }
+})
+
+function transientNetworkError() {
+  return Object.assign(
+    new Error('A system error occurred: undefined returned undefined (undefined)'),
+    { code: 'ERR_SYSTEM_ERROR' },
+  )
+}
+
+test('safeNetworkInterfaces returns null on transient failure and preserves a real empty interface map', () => {
+  const { safeNetworkInterfaces } = require('../lib/network-interfaces.js')
+  assert.equal(safeNetworkInterfaces(() => { throw transientNetworkError() }), null)
+  assert.equal(safeNetworkInterfaces(() => null), null)
+  assert.equal(safeNetworkInterfaces(() => []), null)
+  const empty = {}
+  assert.equal(safeNetworkInterfaces(() => empty), empty)
+  assert.deepEqual(safeNetworkInterfaces(() => ({})), {})
+})
+
+test('lanEndpoints() keeps last snapshot across transient networkInterfaces ERR_SYSTEM_ERROR and recovers live updates', async () => {
+  const uncaught = []
+  const onUncaught = (err) => { uncaught.push(err) }
+  let socket
+  let mgr
+  let failing = false
+  let ifaces = {
+    en0: [{ address: '10.0.0.5', family: 'IPv4', internal: false }],
+  }
+  process.on('uncaughtException', onUncaught)
+  try {
+    socket = await openSocket('127.0.0.1')
+    mgr = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: generatePeerIdentity(),
+      socket,
+      clock: manualClock(),
+      interfaces: () => {
+        if (failing) throw transientNetworkError()
+        return ifaces
+      },
+    })
+    await mgr.ready()
+    const port = socket.address().port
+    assert.deepEqual(mgr.lanEndpoints(), [`10.0.0.5:${port}`])
+    failing = true
+    assert.doesNotThrow(() => mgr.lanEndpoints())
+    assert.deepEqual(mgr.lanEndpoints(), [`10.0.0.5:${port}`], 'failed read preserves cached endpoints')
+    failing = false
+    ifaces = {
+      en0: [{ address: '10.0.0.5', family: 'IPv4', internal: false }],
+      en9: [{ address: '192.168.31.9', family: 'IPv4', internal: false }],
+    }
+    assert.deepEqual(
+      mgr.lanEndpoints(),
+      [`10.0.0.5:${port}`, `192.168.31.9:${port}`],
+      'recovered read reflects the latest interfaces',
+    )
+    assert.deepEqual(uncaught, [])
+  } finally {
+    try {
+      await closeManager({ mgr, socket })
+    } finally {
+      process.removeListener('uncaughtException', onUncaught)
+    }
+  }
+  assert.deepEqual(uncaught, [])
+})
+
+test('constructor refreshLanEndpoints transient error resolves ready() and later recovers endpoints', async () => {
+  const uncaught = []
+  const onUncaught = (err) => { uncaught.push(err) }
+  let socket
+  let mgr
+  let failing = true
+  const ifaces = {
+    en0: [{ address: '10.0.0.5', family: 'IPv4', internal: false }],
+  }
+  process.on('uncaughtException', onUncaught)
+  try {
+    socket = await openSocket('127.0.0.1')
+    mgr = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: generatePeerIdentity(),
+      socket,
+      clock: manualClock(),
+      interfaces: () => {
+        if (failing) throw transientNetworkError()
+        return ifaces
+      },
+    })
+    await mgr.ready()
+    assert.deepEqual(mgr.lanEndpoints(), [])
+    failing = false
+    const port = socket.address().port
+    assert.deepEqual(mgr.lanEndpoints(), [`10.0.0.5:${port}`])
+    assert.deepEqual(uncaught, [])
+  } finally {
+    try {
+      await closeManager({ mgr, socket })
+    } finally {
+      process.removeListener('uncaughtException', onUncaught)
+    }
+  }
+  assert.deepEqual(uncaught, [])
+})
+
+test('completeDirect transient interface failure reuses cached local IPs for lan classification and degrades to p2p without cache', () => {
+  const uncaught = []
+  const onUncaught = (err) => { uncaught.push(err) }
+  process.on('uncaughtException', onUncaught)
+  try {
+    const origin = { address: '192.168.1.77', port: 55556 }
+    const completeDirectWith = (interfaces) => {
+      const local = generatePeerIdentity()
+      const peer = generatePeerIdentity()
+      const socket = new FakeDatagram()
+      const ready = []
+      let mgr
+      try {
+        mgr = new PeerPunchManager({
+          networkId: SEC_NET,
+          identity: local,
+          socket,
+          clock: secClock,
+          interfaces,
+          onDirectReady: (_id, info) => ready.push(info),
+        })
+        mgr.beginPunch({
+          peerNodeId: peer.nodeId,
+          peerPublicKeyHex: peer.publicKeyHex,
+          lanEndpoints: [`${origin.address}:${origin.port}`],
+        })
+        const eph = generateEphemeralX25519()
+        socket.emit('message', secControl(peer, eph.publicKeyHex, local.nodeId), origin)
+        const challenge = secPackets(socket, 'zr-hello').at(-1)
+        const ack = secControl(peer, eph.publicKeyHex, local.nodeId, 'ack', challenge.nonce, challenge.ephPubHex)
+        socket.emit('message', ack, origin)
+        return { mgr, ready }
+      } catch (error) {
+        try { mgr?.close() } catch {}
+        throw error
+      }
+    }
+    let calls = 0
+    const cached = completeDirectWith(() => {
+      calls += 1
+      if (calls === 1) return { en0: [{ address: '192.168.1.10', family: 'IPv4', internal: false }] }
+      throw transientNetworkError()
+    })
+    try {
+      assert.equal(cached.ready.length, 1)
+      assert.equal(cached.ready[0].mode, 'lan', 'cached local IPs preserve lan classification during a transient failure')
+      assert.ok(calls >= 2, 'completeDirect attempted a fresh interfaces read')
+    } finally {
+      cached.mgr.close()
+    }
+
+    const uncached = completeDirectWith(() => {
+      throw transientNetworkError()
+    })
+    try {
+      assert.equal(uncached.ready.length, 1)
+      assert.equal(uncached.ready[0].mode, 'p2p', 'no cached local IPs safely degrades to p2p')
+    } finally {
+      uncached.mgr.close()
+    }
+    assert.deepEqual(uncaught, [])
+  } finally {
+    process.removeListener('uncaughtException', onUncaught)
+  }
+  assert.deepEqual(uncaught, [])
+})
+
+test('probeStunNatType resolves to cone when interfaces throws ERR_SYSTEM_ERROR', async () => {
+  const uncaught = []
+  const onUncaught = (err) => { uncaught.push(err) }
+  let primary
+  let alt
+  process.on('uncaughtException', onUncaught)
+  try {
+    primary = await startFakeStun()
+    alt = await startFakeStun()
+    primary.behavior = (_packet, rinfo) => ({ ip: '192.168.1.10', port: rinfo.port })
+    alt.behavior = (_packet, rinfo) => ({ ip: '192.168.1.10', port: rinfo.port })
+    const result = await probeStunNatType({
+      primaryHost: '127.0.0.1',
+      primaryPort: primary.port,
+      altPort: alt.port,
+      networkId: NET_ID,
+      identity: PROBE_IDENTITY,
+      timeoutMs: 400,
+      interfaces: () => { throw transientNetworkError() },
+    })
+    assert.equal(result.natType, 'cone')
+    assert.match(result.reflexiveEndpoint ?? '', /^192\.168\.1\.10:\d+$/)
+
+    primary.behavior = (_packet, rinfo) => ({ ip: '127.0.0.1', port: rinfo.port })
+    alt.behavior = (_packet, rinfo) => ({ ip: '127.0.0.1', port: rinfo.port })
+    let loopbackReads = 0
+    const loopback = await probeStunNatType({
+      primaryHost: '127.0.0.1',
+      primaryPort: primary.port,
+      altPort: alt.port,
+      networkId: NET_ID,
+      identity: PROBE_IDENTITY,
+      timeoutMs: 400,
+      interfaces: () => {
+        loopbackReads += 1
+        throw transientNetworkError()
+      },
+    })
+    assert.equal(loopback.natType, 'public')
+    assert.match(loopback.reflexiveEndpoint ?? '', /^127\.0\.0\.1:\d+$/)
+    assert.equal(loopbackReads, 0, 'loopback reflexive IP never consults the interface table')
+    assert.deepEqual(uncaught, [])
+  } finally {
+    try {
+      try { if (primary !== undefined) await primary.close() } catch {}
+      try { if (alt !== undefined) await alt.close() } catch {}
+    } finally {
+      process.removeListener('uncaughtException', onUncaught)
+    }
+  }
+  assert.deepEqual(uncaught, [])
 })
