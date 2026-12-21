@@ -371,6 +371,7 @@ export declare const zh: {
     readonly downloadBusy: "下载中…";
     readonly downloadFailed: "下载失败";
     readonly fileActionShare: "分享";
+    readonly fileActionShareOrSave: "分享 / 保存";
     readonly fileActionDownload: "下载";
     readonly fileActionShareReady: "点此分享";
     readonly fileActionBusy: "处理中…";

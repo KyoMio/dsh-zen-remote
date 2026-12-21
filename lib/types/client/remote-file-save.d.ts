@@ -24,6 +24,7 @@
  * is driven directly by test/remote-file-save.test.cjs.
  */
 import type { ClientContext, SessionId } from './compat/types.ts';
+import { type PwaContextDocument, type StandaloneCheckWindow } from './pwa-install-guide.ts';
 export { shareMimeTypeForFileName } from '../mime-types.ts';
 /** The byte window one relayed read asks for. Matches the host default
  * (`Config.maxBytes` 2 MiB) exactly: one round trip per window, and a host
@@ -57,6 +58,7 @@ export type RemoteByteRead = (range: {
 export interface ShareNavigatorLike {
     readonly userAgent?: string;
     readonly maxTouchPoints?: number;
+    readonly standalone?: boolean;
     readonly share?: (data: {
         readonly files: readonly File[];
     }) => Promise<void>;
@@ -91,6 +93,22 @@ export type FileActionOutcome = 'shared' | 'downloaded' | 'ready' | 'aborted';
 export declare function downloadFileNameOf(path: string): string;
 /** Whether the extension is in Blink's Android Web Share allowlist. */
 export declare function isBlinkShareAllowedFileName(fileName: string): boolean;
+/** Whether the User-Agent and touch capability identify iOS or iPadOS. */
+export declare function isIosUserAgent(userAgent: string, maxTouchPoints?: number): boolean;
+/**
+ * Detect an installed iOS or iPadOS standalone PWA where top-level anchor
+ * downloads replace the webview instead of invoking a background download manager.
+ */
+export declare function isIosStandalonePwa(win?: StandaloneCheckWindow, doc?: PwaContextDocument, nav?: ShareNavigatorLike): boolean;
+export type DocumentActionLayout = 'download' | 'share-save' | 'share-and-download';
+/**
+ * Choose the action button layout for document preview headers and unpreviewable
+ * empty states. On iOS standalone PWAs, share-eligible files collapse to one
+ * in-place Share / Save action so the user saves through the native sheet
+ * without navigating away from or reloading the PWA; oversized files still fall
+ * back to Download.
+ */
+export declare function documentActionLayoutFor(canShare: boolean, win?: StandaloneCheckWindow, doc?: PwaContextDocument, nav?: ShareNavigatorLike): DocumentActionLayout;
 /**
  * Platform-aware pre-filter: iOS (including iPadOS desktop-mode touch) shares
  * every format; Android Chromium and other platforms follow Blink's list.

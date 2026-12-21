@@ -1090,3 +1090,53 @@ test('16 KiB host windows at the 32 MiB ceiling prioritize the byte limit over t
   assert.deepEqual(sharedFiles, [{ name: 'ceiling.pdf', type: 'application/pdf', size: WEB_SHARE_MAX_BYTES }])
   exactActions.dispose()
 })
+
+test('iOS standalone PWAs collapse share-eligible document actions to a single Share / Save button', async () => {
+  const { documentActionLayoutFor, isIosStandalonePwa } = await import('../src/client/remote-file-save.ts')
+  const standaloneMedia = (query) => ({ matches: query === '(display-mode: standalone)' })
+  const browserMedia = () => ({ matches: false })
+  const ipadosDesktopUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15'
+  const macDesktopUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+  const androidUa = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36'
+
+  assert.equal(
+    isIosStandalonePwa({ matchMedia: standaloneMedia, navigator: { userAgent: IOS_UA, maxTouchPoints: 5, standalone: true } }, {}, { userAgent: IOS_UA, maxTouchPoints: 5, standalone: true }),
+    true,
+    'iPhone standalone PWA must be detected',
+  )
+  assert.equal(
+    isIosStandalonePwa({ matchMedia: standaloneMedia, navigator: { userAgent: ipadosDesktopUa, maxTouchPoints: 5 } }, {}, { userAgent: ipadosDesktopUa, maxTouchPoints: 5 }),
+    true,
+    'iPadOS desktop-UA standalone PWA must be detected via touch points',
+  )
+  assert.equal(
+    isIosStandalonePwa({ matchMedia: browserMedia, navigator: { userAgent: IOS_UA, maxTouchPoints: 5, standalone: false } }, {}, { userAgent: IOS_UA, maxTouchPoints: 5, standalone: false }),
+    false,
+    'regular iOS Safari tab must not collapse the Download button',
+  )
+  assert.equal(
+    isIosStandalonePwa({ matchMedia: standaloneMedia, navigator: { userAgent: androidUa, maxTouchPoints: 5 } }, {}, { userAgent: androidUa, maxTouchPoints: 5 }),
+    false,
+    'Android standalone PWA keeps native download manager support',
+  )
+  assert.equal(
+    isIosStandalonePwa({ matchMedia: standaloneMedia, navigator: { userAgent: macDesktopUa, maxTouchPoints: 0 } }, {}, { userAgent: macDesktopUa, maxTouchPoints: 0 }),
+    false,
+    'macOS desktop installed web app must not be misclassified as iOS',
+  )
+
+  const iosStandaloneWin = { matchMedia: standaloneMedia, navigator: { userAgent: IOS_UA, maxTouchPoints: 5, standalone: true } }
+  const iosStandaloneNav = { userAgent: IOS_UA, maxTouchPoints: 5, standalone: true }
+  assert.equal(documentActionLayoutFor(true, iosStandaloneWin, {}, iosStandaloneNav), 'share-save')
+  assert.equal(documentActionLayoutFor(false, iosStandaloneWin, {}, iosStandaloneNav), 'download')
+
+  const iosBrowserWin = { matchMedia: browserMedia, navigator: { userAgent: IOS_UA, maxTouchPoints: 5, standalone: false } }
+  const iosBrowserNav = { userAgent: IOS_UA, maxTouchPoints: 5, standalone: false }
+  assert.equal(documentActionLayoutFor(true, iosBrowserWin, {}, iosBrowserNav), 'share-and-download')
+  assert.equal(documentActionLayoutFor(false, iosBrowserWin, {}, iosBrowserNav), 'download')
+
+  const androidStandaloneWin = { matchMedia: standaloneMedia, navigator: { userAgent: androidUa, maxTouchPoints: 5 } }
+  const androidStandaloneNav = { userAgent: androidUa, maxTouchPoints: 5 }
+  assert.equal(documentActionLayoutFor(true, androidStandaloneWin, {}, androidStandaloneNav), 'share-and-download')
+  assert.equal(documentActionLayoutFor(false, androidStandaloneWin, {}, androidStandaloneNav), 'download')
+})

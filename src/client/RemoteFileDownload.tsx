@@ -27,6 +27,7 @@ import {
   WEB_SHARE_NOT_ALLOWED_TTL_MS,
   canWebShareFileName,
   createReviewPathResolver,
+  documentActionLayoutFor,
   downloadFileNameOf,
   downloadPathFromCard,
   documentHeaderShareAvailable,
@@ -91,6 +92,14 @@ function fileSlotOpen(sessionId: SessionId): boolean {
   return isPwaGatewayContext(win, doc) && isViaGatewayContext(win, doc)
 }
 
+function currentWindow(): Window | undefined {
+  return typeof window === 'undefined' ? undefined : window
+}
+
+function currentDocument(): Document | undefined {
+  return typeof document === 'undefined' ? undefined : document
+}
+
 function currentShareNavigator(): ShareNavigatorLike | undefined {
   return typeof navigator === 'undefined' ? undefined : navigator as unknown as ShareNavigatorLike
 }
@@ -127,11 +136,12 @@ interface FileActionButtonProps {
   absolutePath?: string | undefined
   actionUrl?: string | undefined
   ownerKey?: string | undefined
+  idleLabelOverride?: string | undefined
   compact?: boolean
 }
 
 function FileActionButton({
-  sessionId, t, actions, mode, source, absolutePath, actionUrl, ownerKey, compact,
+  sessionId, t, actions, mode, source, absolutePath, actionUrl, ownerKey, idleLabelOverride, compact,
 }: FileActionButtonProps) {
   const [phase, setPhase] = useState<ActionPhase>('idle')
   const [failure, setFailure] = useState<string | undefined>(undefined)
@@ -224,11 +234,13 @@ function FileActionButton({
   const shareAvailable = labelPath !== undefined
     && labelPath !== ''
     && canWebShareFileName(downloadFileNameOf(labelPath), currentShareNavigator())
-  const idleLabel = mode === 'download'
-    ? t('fileActionDownload')
-    : mode === 'share'
-      ? t('fileActionShare')
-      : shareAvailable ? t('fileActionShare') : t('fileActionDownload')
+  const idleLabel = idleLabelOverride !== undefined
+    ? idleLabelOverride
+    : mode === 'download'
+      ? t('fileActionDownload')
+      : mode === 'share'
+        ? t('fileActionShare')
+        : shareAvailable ? t('fileActionShare') : t('fileActionDownload')
   const label = phase === 'busy'
     ? t('fileActionBusy')
     : phase === 'ready'
@@ -276,8 +288,22 @@ function DocumentFileActions({ sessionId, t, actions, absolutePath }: DocumentAc
       active = false
     }
   }, [sessionId, absolutePath, actions])
-  if (!canShare) {
+  const layout = documentActionLayoutFor(canShare, currentWindow(), currentDocument(), currentShareNavigator())
+  if (layout === 'download') {
     return <FileActionButton sessionId={sessionId} t={t} actions={actions} mode="download" source="absolute" absolutePath={absolutePath} />
+  }
+  if (layout === 'share-save') {
+    return (
+      <FileActionButton
+        sessionId={sessionId}
+        t={t}
+        actions={actions}
+        mode="share"
+        idleLabelOverride={t('fileActionShareOrSave')}
+        source="absolute"
+        absolutePath={absolutePath}
+      />
+    )
   }
   return (
     <span className="zr-file-actions" data-zr-file-actions="">

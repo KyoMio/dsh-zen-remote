@@ -1745,6 +1745,7 @@ async function pairGatewayWebDevice(gatewayPort, name) {
 }
 
 const isShareLabel = (text) => /^(?:分享|Share)$/u.test(text.trim())
+const isShareOrSaveLabel = (text) => /^(?:分享 \/ 保存|Share \/ Save)$/u.test(text.trim())
 const isDownloadLabel = (text) => /^(?:下载|Download)$/u.test(text.trim())
 const isReadyLabel = (text) => /^(?:点此分享|Tap to share)$/u.test(text.trim())
 
@@ -2478,6 +2479,113 @@ async function runGatewayFlow(browser, gatewayPort, workspace, shotsDir) {
     });
   } finally {
     await darkContext.close().catch(() => {});
+  }
+
+  const iosStandaloneContext = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    screen: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+    deviceScaleFactor: 2,
+    colorScheme: 'light',
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1',
+    acceptDownloads: true,
+    serviceWorkers: 'block',
+    extraHTTPHeaders: { 'x-forwarded-for': '203.0.113.9' },
+  });
+  registerCleanup(() => iosStandaloneContext.close());
+  await iosStandaloneContext.addCookies([{ name: device.name, value: device.value, url: `http://127.0.0.1:${gatewayPort}/`, httpOnly: true, sameSite: 'Lax' }]);
+  await iosStandaloneContext.addInitScript(() => {
+    Object.defineProperty(navigator, 'standalone', { configurable: true, value: true });
+    Object.defineProperty(navigator, 'share', { configurable: true, value: async () => {} });
+    Object.defineProperty(navigator, 'canShare', {
+      configurable: true,
+      value: (data) => Array.isArray(data?.files) && data.files.length === 1,
+    });
+  });
+  const iosPage = await iosStandaloneContext.newPage();
+  const { shot: iosShot } = makePageHelpers(iosPage, shotsDir);
+  try {
+    await iosPage.goto(`http://127.0.0.1:${gatewayPort}/`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await iosPage.waitForFunction(() => (document.getElementById('root')?.children.length ?? 0) > 0, null, { timeout: 25000 });
+    await waitForTimeoutSafe(iosPage, 900);
+    await dismissBlockingUi(iosPage);
+    await recordCheck('gateway.ios-standalone-document-actions', async () => {
+      if (await iosPage.locator('[data-chat-flow]').count() === 0) await enterFixtureSession(iosPage);
+      await iosPage.waitForSelector('[data-presented-file]', { state: 'visible', timeout: 12000 });
+      await closeOverlays(iosPage);
+      const readDocButtons = async (expectUnpreviewable) => waitUntil(async () => iosPage.evaluate((needEmpty) => {
+        const panel = document.querySelector('[data-sidebar-right-session][data-sidebar-right-open]');
+        if (panel === null || panel.hasAttribute('data-sidebar-right-opening')) return null;
+        const buttons = [...document.querySelectorAll('[data-slot="sidebar.right.tab.document.actions"] [data-zr-file-action], [data-slot="sidebar.right.tab.document.unpreviewable"] [data-zr-file-action]')];
+        if (buttons.length === 0) return null;
+        if (needEmpty && document.querySelectorAll('[data-slot="sidebar.right.tab.document.unpreviewable"] [data-zr-file-action]').length === 0) return null;
+        const visible = buttons.every((button) => {
+          const rect = button.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0 && rect.left >= 0 && rect.right <= window.innerWidth;
+        });
+        if (!visible) return null;
+        return buttons.map((button) => ({
+          slot: button.closest('[data-slot]')?.getAttribute('data-slot') ?? '',
+          mode: button.getAttribute('data-zr-file-action') ?? '',
+          text: (button.textContent ?? '').trim(),
+        }));
+      }, expectUnpreviewable), 8000, 'iOS standalone document action buttons');
+      const collapseSidebar = async () => {
+        const toggle = iosPage.locator('[data-sidebar-right-toggle]').first();
+        if (await toggle.count() > 0) await toggle.click({ timeout: 2000 }).catch(() => {});
+        await waitUntil(async () => iosPage.evaluate(() => document.querySelector('[data-sidebar-right-session][data-sidebar-right-open]') === null), 2500, 'iOS sidebar collapsed').catch(() => {});
+        await waitForTimeoutSafe(iosPage, 250);
+      };
+      const openCard = async (fileName) => {
+        const card = iosPage.locator('[data-presented-file]').filter({ hasText: fileName }).first();
+        if (await card.count() === 0) {
+          const toggle = iosPage.locator('button').filter({ hasText: /All \d+ files|全部 \d+ 个文件/u }).first();
+          if (await toggle.count() > 0) await toggle.click({ timeout: 3000 });
+          await card.waitFor({ state: 'visible', timeout: 5000 });
+        }
+        await card.scrollIntoViewIfNeeded({ timeout: 4000 }).catch(() => {});
+        await card.locator(':scope > button').first().click({ timeout: 4000 });
+      };
+
+      await openCard(DELIVERABLE_SINGLE_NAME);
+      const docxButtons = await readDocButtons(false);
+      assert.equal(docxButtons.length, 1, `iOS standalone <=32 MiB docx must render only one header button: ${JSON.stringify(docxButtons)}`);
+      assert.equal(docxButtons[0].mode, 'share');
+      assert.ok(isShareOrSaveLabel(docxButtons[0].text), `expected Share / Save label, got ${JSON.stringify(docxButtons[0])}`);
+      await iosShot('gateway-ios-standalone-doc-header-390');
+      await collapseSidebar();
+
+      await openCard(DELIVERABLE_MULTI_NAMES[4]);
+      const mp3Buttons = await readDocButtons(true);
+      assert.equal(mp3Buttons.length, 2, `iOS standalone <=32 MiB unpreviewable must render one Share/Save per slot: ${JSON.stringify(mp3Buttons)}`);
+      assert.ok(mp3Buttons.every((button) => button.mode === 'share' && isShareOrSaveLabel(button.text)), `unexpected iOS standalone unpreviewable buttons: ${JSON.stringify(mp3Buttons)}`);
+      await iosShot('gateway-ios-standalone-unpreviewable-390');
+      await collapseSidebar();
+
+      const pdfPath = join(workspace, DELIVERABLE_MULTI_NAMES[0]);
+      const originalPdf = readFileSync(pdfPath);
+      try {
+        writeFileSync(pdfPath, Buffer.alloc(33 * 1024 * 1024));
+        await openCard(DELIVERABLE_MULTI_NAMES[0]);
+        let lastOversized = null;
+        const oversizedButtons = await waitUntil(async () => {
+          const buttons = await readDocButtons(false).catch(() => null);
+          lastOversized = buttons;
+          return buttons !== null && buttons.length >= 1 && buttons.every((b) => b.mode === 'download') ? buttons : null;
+        }, 6000, `iOS standalone oversized file degrades to Download (last=${JSON.stringify(lastOversized)})`).catch((err) => {
+          throw new Error(`${err.message}; actual=${JSON.stringify(lastOversized)}`);
+        });
+        assert.ok(oversizedButtons.every((button) => isDownloadLabel(button.text)), `oversized iOS standalone file must show Download, got ${JSON.stringify(oversizedButtons)}`);
+        await iosShot('gateway-ios-standalone-oversized-390');
+        await collapseSidebar();
+        return `docx=${docxButtons[0].text} mp3=${mp3Buttons.map((b) => b.text).join(',')} oversized=${oversizedButtons.map((b) => b.text).join(',')}`;
+      } finally {
+        writeFileSync(pdfPath, originalPdf);
+      }
+    });
+  } finally {
+    await iosStandaloneContext.close().catch(() => {});
   }
 
   const desktopContext = await browser.newContext({

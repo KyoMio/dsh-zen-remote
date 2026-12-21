@@ -25,7 +25,13 @@
  */
 import type { ClientContext, SessionId } from './compat/types.ts'
 import { isVirtual } from '../virtual-id.ts'
-import { isPwaGatewayContext, isViaGatewayContext } from './pwa-install-guide.ts'
+import {
+  isPwaGatewayContext,
+  isStandaloneDisplayMode,
+  isViaGatewayContext,
+  type PwaContextDocument,
+  type StandaloneCheckWindow,
+} from './pwa-install-guide.ts'
 import { mimeTypeForFileName, sanitizeFileName, shareMimeTypeForFileName } from '../mime-types.ts'
 import { isPlainObject as isRecord } from '../plain-object.ts'
 
@@ -76,6 +82,7 @@ export type RemoteByteRead = (range: { offset: number; length: number }) => Prom
 export interface ShareNavigatorLike {
   readonly userAgent?: string
   readonly maxTouchPoints?: number
+  readonly standalone?: boolean
   readonly share?: (data: { readonly files: readonly File[] }) => Promise<void>
   readonly canShare?: (data: { readonly files: readonly File[] }) => boolean
 }
@@ -129,14 +136,63 @@ export function isBlinkShareAllowedFileName(fileName: string): boolean {
   return extension !== '' && BLINK_SHARE_EXTENSIONS.has(extension)
 }
 
+/** Whether the User-Agent and touch capability identify iOS or iPadOS. */
+export function isIosUserAgent(userAgent: string, maxTouchPoints = 0): boolean {
+  return /iPhone|iPad|iPod/iu.test(userAgent)
+    || (/Macintosh/iu.test(userAgent) && maxTouchPoints > 1)
+}
+
+/**
+ * Detect an installed iOS or iPadOS standalone PWA where top-level anchor
+ * downloads replace the webview instead of invoking a background download manager.
+ */
+export function isIosStandalonePwa(
+  win?: StandaloneCheckWindow,
+  doc?: PwaContextDocument,
+  nav?: ShareNavigatorLike,
+): boolean {
+  const standalone = nav?.standalone === true || isStandaloneDisplayMode(win, doc)
+  if (!standalone) return false
+  if (nav?.standalone === true || win?.navigator?.standalone === true) return true
+  const userAgent = typeof nav?.userAgent === 'string'
+    ? nav.userAgent
+    : typeof win?.navigator?.userAgent === 'string'
+      ? win.navigator.userAgent
+      : ''
+  const maxTouchPoints = typeof nav?.maxTouchPoints === 'number'
+    ? nav.maxTouchPoints
+    : typeof win?.navigator?.maxTouchPoints === 'number'
+      ? win.navigator.maxTouchPoints
+      : 0
+  return isIosUserAgent(userAgent, maxTouchPoints)
+}
+
+export type DocumentActionLayout = 'download' | 'share-save' | 'share-and-download'
+
+/**
+ * Choose the action button layout for document preview headers and unpreviewable
+ * empty states. On iOS standalone PWAs, share-eligible files collapse to one
+ * in-place Share / Save action so the user saves through the native sheet
+ * without navigating away from or reloading the PWA; oversized files still fall
+ * back to Download.
+ */
+export function documentActionLayoutFor(
+  canShare: boolean,
+  win?: StandaloneCheckWindow,
+  doc?: PwaContextDocument,
+  nav?: ShareNavigatorLike,
+): DocumentActionLayout {
+  if (!canShare) return 'download'
+  if (isIosStandalonePwa(win, doc, nav)) return 'share-save'
+  return 'share-and-download'
+}
+
 /**
  * Platform-aware pre-filter: iOS (including iPadOS desktop-mode touch) shares
  * every format; Android Chromium and other platforms follow Blink's list.
  */
 export function isShareFileAllowedOnPlatform(fileName: string, userAgent: string, maxTouchPoints = 0): boolean {
-  const ios = /iPhone|iPad|iPod/iu.test(userAgent)
-    || (/Macintosh/iu.test(userAgent) && maxTouchPoints > 1)
-  if (ios) return true
+  if (isIosUserAgent(userAgent, maxTouchPoints)) return true
   return isBlinkShareAllowedFileName(fileName)
 }
 
