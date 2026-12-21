@@ -36,14 +36,6 @@
   </picture>
 </p>
 
-| 放心锁屏 · 提醒按需推送 | 多个远程工作区 · 尽在原生客户端 |
-| --- | --- |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/02-lockscreen-push-zh-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/02-lockscreen-push-zh-light.webp"><img src="docs/images/showcase/02-lockscreen-push-zh-light.webp" alt="系统级锁屏推送直达手机，点开独立 PWA 处理工具授权审批"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/03-native-remote-workspaces-zh-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/03-native-remote-workspaces-zh-light.webp"><img src="docs/images/showcase/03-native-remote-workspaces-zh-light.webp" alt="多台远端主机工作区直接挂入官方 DeepSeek Harness 原生客户端侧边栏"></picture> |
-
-| 连上远端 · 本地插件照常用 | 一扫即连 · 无需公网配置 |
-| --- | --- |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/04-remote-workspace-plugins-zh-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/04-remote-workspace-plugins-zh-light.webp"><img src="docs/images/showcase/04-remote-workspace-plugins-zh-light.webp" alt="切到远程工作区后本地终端、代码编辑与 Git 面板继续直接可用"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/05-scan-and-go-zh-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/05-scan-and-go-zh-light.webp"><img src="docs/images/showcase/05-scan-and-go-zh-light.webp" alt="扫码即连独立 PWA 工作区，免公网 IP，直连优先且受限时自动加密中转"></picture> |
-
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/arch-mesh-zh-dark.png">
@@ -215,6 +207,14 @@ cd ~/.dsh/profiles/desktop && pnpm install
 
 多台电脑跨局域网 / 家宽 / NAT 连成一张双向互通网：**成员电脑无需公网 IP，也无需两两输入配对码**；手机 PWA 访问与锁屏推送由所连网关统一承接，无需再在每台电脑另起 Host / Cloudflare Tunnel 或端口映射。
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/05-scan-and-go-zh-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/05-scan-and-go-zh-light.webp">
+    <img src="docs/images/showcase/05-scan-and-go-zh-light.webp" alt="扫码即连独立 PWA 工作区，免公网 IP，直连优先且受限时自动加密中转" width="920">
+  </picture>
+</p>
+
 > [!TIP]
 > 不想维护服务器？试试官方网关服务 → [zen-remote.com](https://zen-remote.com/)，支持一键登录入网、多边缘节点择优接入与免公网 IP 手机扫码即开 PWA，详见[5 步快速开始](https://zen-remote.com/docs/quickstart)。
 
@@ -320,6 +320,14 @@ dsh-zen-remote peer status         # 查看 nodeId、准入状态、网内设备
 
 ## 3. 跨端日常使用、已接入官方接口与插件兼容
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/03-native-remote-workspaces-zh-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/03-native-remote-workspaces-zh-light.webp">
+    <img src="docs/images/showcase/03-native-remote-workspaces-zh-light.webp" alt="多台远端主机工作区直接挂入官方 DeepSeek Harness 原生客户端侧边栏" width="920">
+  </picture>
+</p>
+
 | | **Web 应用端（手机 / 平板 / 浏览器）** | **节点端 / 桌面客户端（另一台 DSH 电脑）** |
 | --- | --- | --- |
 | 可见范围 | 本机上的**全部**会话 | **仅**共享方已开启「远程访问」的会话（服务端中继层强制隔离） |
@@ -374,6 +382,14 @@ DSH `0.3.0-rc.1` 移除了实验性消息回溯。只有仍提供 `rewind` 服�
 
 <p align="center">
   <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/04-remote-workspace-plugins-zh-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/04-remote-workspace-plugins-zh-light.webp">
+    <img src="docs/images/showcase/04-remote-workspace-plugins-zh-light.webp" alt="切到远程工作区后本地终端、代码编辑与 Git 面板继续直接可用" width="920">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/arch-bridge-zh-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/images/arch-bridge-zh-light.png">
     <img src="docs/images/arch-bridge-zh-light.png" alt="插件桥协议请求流转" width="920">
@@ -398,6 +414,14 @@ DSH `0.3.0-rc.1` 移除了实验性消息回溯。只有仍提供 `rewind` 服�
 ## 5. 手机 PWA 与锁屏推送
 
 `peer`（经所连网关）与 `host`（单机直连）两种角色各自提供完整的移动端 Web 界面与锁屏推送能力，互不混用配置：
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/02-lockscreen-push-zh-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/02-lockscreen-push-zh-light.webp">
+    <img src="docs/images/showcase/02-lockscreen-push-zh-light.webp" alt="系统级锁屏推送直达手机，点开独立 PWA 处理工具授权审批" width="920">
+  </picture>
+</p>
 
 - **移动端 PWA 界面与单次缓存秒开**：会话列表主屏 + 独立会话页两级页面栈（左缘右滑返回、安卓返回手势接管、内联统一启动页、800ms 短竞态非阻塞 SWR 启动与 12 秒慢加载重试态、跨 DSH 重启按内容哈希复用插件/分片缓存与活跃会话「发现新版本 / 刷新」提示条）。支持自动发现主屏全局面板 chips、顶栏齿轮直达设置与独立安装指南按钮、远程工作区胶囊与呼吸状态圆点、底部重排 composer（模型搜索弹层自动钉在软键盘上方）与附件上传、会话信息卡（六格统计含 `tok/s`、导出日志、重命名、Fork、归档、一键导出 PNG 分享长图、远程访问开关）。在手机浏览器访问网关首页时提供 7 类场景「添加到主屏幕」引导（在微信/QQ/飞书/钉钉/小红书/抖音/微博等应用内浏览器中展示防吞码提示页而不消耗一次性链接，支持一键复制与「继续在浏览器中使用」）。
 - **免公网 IP 手机扫码直登（`peer` 模式，官方网关 / 自建泛域名网关通用）**：在 DSH 或自建网关控制台「设备详情 → 手机快速访问」生成一次性扫码登录二维码或 `?grant=` 预授权链接，手机无需公网 IP、每机端口映射或每机自配反代即可打开；建连后优先尝试 WebRTC 点对点直连，直连受限或 DSH 自身监听 HTTPS 时走网关加密隧道，iOS 添加到主屏幕后 7 天内打开登录即可自动承接并长期保持登录状态，并支持关闭「允许同账号免确认直登」改为桌面端手动审批。若需完全不搭任何外部网关、只对单台主力机开启手机访问，可切为独立的 `host` 模式。

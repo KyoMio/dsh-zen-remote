@@ -36,14 +36,6 @@
   </picture>
 </p>
 
-| Lock-Screen Web Push | Multi-Machine Native Sidebar |
-| --- | --- |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/02-lockscreen-push-en-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/02-lockscreen-push-en-light.webp"><img src="docs/images/showcase/02-lockscreen-push-en-light.webp" alt="System lock-screen Web Push notification opening tool approval inside mobile PWA"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/03-native-remote-workspaces-en-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/03-native-remote-workspaces-en-light.webp"><img src="docs/images/showcase/03-native-remote-workspaces-en-light.webp" alt="Multiple remote workspaces mounted directly into the official DeepSeek Harness native sidebar"></picture> |
-
-| Local Plugins on Remote Workspaces | Scan to Open · Zero Port Setup |
-| --- | --- |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/04-remote-workspace-plugins-en-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/04-remote-workspace-plugins-en-light.webp"><img src="docs/images/showcase/04-remote-workspace-plugins-en-light.webp" alt="Local terminal, code editor, and Git panels working seamlessly on remote workspaces"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/05-scan-and-go-en-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/05-scan-and-go-en-light.webp"><img src="docs/images/showcase/05-scan-and-go-en-light.webp" alt="Scan-to-open mobile PWA with direct-first and encrypted relay fallback without public IP setup"></picture> |
-
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/arch-mesh-dark.png">
@@ -215,6 +207,14 @@ Open **Plugins → `dsh-zen-remote`** in DSH. The **Remote Access &amp; Device P
 
 Link multiple computers across LANs, home routers, and NATs into one bidirectional mesh — **zero public IPs on member computers** and **no per-machine pairing codes**, with Phone / Browser PWA and lock-screen push served cleanly through the connected gateway without configuring per-machine Host tunnels or port forwarding.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/05-scan-and-go-en-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/05-scan-and-go-en-light.webp">
+    <img src="docs/images/showcase/05-scan-and-go-en-light.webp" alt="Scan-to-open mobile PWA with direct-first and encrypted relay fallback without public IP setup" width="920">
+  </picture>
+</p>
+
 > [!TIP]
 > Don't want to maintain a server? Try the official gateway service -> [zen-remote.com](https://zen-remote.com/en) for one-click sign-in, automatic multi-edge selection, and scan-to-open phone PWA without a public IP. See the [5-step Quickstart](https://zen-remote.com/en/docs/quickstart).
 
@@ -320,6 +320,14 @@ Choose **Desktop Client (`client`)** on a secondary DSH computer (or run `dsh-ze
 
 ## 3. Cross-Device Usage, Official API Coverage &amp; Sidebar Compatibility
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/03-native-remote-workspaces-en-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/03-native-remote-workspaces-en-light.webp">
+    <img src="docs/images/showcase/03-native-remote-workspaces-en-light.webp" alt="Multiple remote workspaces mounted directly into the official DeepSeek Harness native sidebar" width="920">
+  </picture>
+</p>
+
 | | **Web App Device (Phone / Tablet / Browser)** | **Peer Node / Desktop Client (Another DSH Computer)** |
 | --- | --- | --- |
 | Visible sessions | **All** sessions on the host | **Only** sessions with remote access enabled on the serving machine (enforced server-side) |
@@ -374,6 +382,14 @@ Third-party DSH plugins whose session panels query their own backend routes on D
 
 <p align="center">
   <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/04-remote-workspace-plugins-en-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/04-remote-workspace-plugins-en-light.webp">
+    <img src="docs/images/showcase/04-remote-workspace-plugins-en-light.webp" alt="Local terminal, code editor, and Git panels working seamlessly on remote workspaces" width="920">
+  </picture>
+</p>
+
+<p align="center">
+  <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/arch-bridge-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/images/arch-bridge-light.png">
     <img src="docs/images/arch-bridge-light.png" alt="Plugin Bridge Protocol Request Flow" width="920">
@@ -398,6 +414,14 @@ See the full specification in [Plugin Bridge Guide](docs/plugin-bridge.md).
 ## 5. Mobile PWA &amp; Lock-Screen Push
 
 Both `peer` (gateway-backed) and `host` (standalone local `:3088`) provide the full mobile web experience and Web Push engine cleanly for their own topology:
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/02-lockscreen-push-en-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/02-lockscreen-push-en-light.webp">
+    <img src="docs/images/showcase/02-lockscreen-push-en-light.webp" alt="System lock-screen Web Push notification opening tool approval inside mobile PWA" width="920">
+  </picture>
+</p>
 
 - **Mobile App Shell &amp; Instant Cached Reopen**: two-level page stack (session list home + session page with edge swipe-back and Android back-gesture support, a unified launch screen with an 800ms race non-blocking SWR launch and 12s slow-load retry state, cross-restart content-hash plugin/chunk caching, and an in-session *"New version available / Refresh"* banner). Includes auto-discovered plugin home chips, direct top-bar Settings button with a standalone Install Guide button on eligible mobile browsers, remote-first workspace pills &amp; pulsing dots, compact mobile composer with the model search sheet pinned above the soft keyboard, camera/file attachment uploads, and a session info card (6-tile stats with `tok/s` output speed, log export, rename, fork, archive, one-tap full-conversation PNG share image, and remote access switch). Opening the gateway home page in a mobile browser shows a 7-scenario *"Add to Home Screen"* guide (with in-app WebView escape preserving one-time links in WeChat, QQ, Feishu, DingTalk, Xiaohongshu, Douyin, and Weibo, copy-link, and *"Continue in browser"*).
 - **Scan-to-Open PWA via Gateway (`peer`, Official or Self-Hosted Wildcard Gateway)**: generate a one-time QR code or pre-authorized `?grant=` link from DSH or the gateway console's **Device Detail → Mobile access** card to open the PWA on your phone with zero per-machine public IPs, port forwarding, or per-desktop reverse proxies. Uses peer-to-peer direct connections first with encrypted relay fallback when direct access is unavailable or DSH itself listens over HTTPS, transfers your login automatically for long-term persistence when you open the iOS home-screen PWA within 7 days of adding it, and lets you toggle auto-approve vs desktop manual confirmation. If you want zero dependency on any external gateway for one computer, switch to standalone `host` mode.
