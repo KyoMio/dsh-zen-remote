@@ -132,6 +132,9 @@ function isCacheEntryEligible(url, res) {
   if (!responseIsCacheable(res)) return false
   if (hasPartFramingHeaders(res)) return false
   const pathname = String(url.pathname || '')
+  if (pathname === '/pwa/direct/ice' ||
+      pathname === '/_dsh/zen-remote/file-download' || pathname.indexOf('/_dsh/zen-remote/file-download/') === 0 ||
+      pathname === '/_dsh/zen-remote/file-ticket' || pathname.indexOf('/_dsh/zen-remote/file-ticket/') === 0) return false
   const media = mediaTypeOf(responseContentType(res))
   if (media === '') return false
   if (pathname === OFFLINE_PATH) return media === 'text/html'
@@ -2038,6 +2041,9 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname === '/pwa/manifest.json' && url.search !== '') return
   // TURN credentials are no-store/private and must never touch CacheStorage.
   if (url.pathname === '/pwa/direct/ice') return
+  // Streaming downloads and ticket issuance bypass the cache for the same reason.
+  if (url.pathname === '/_dsh/zen-remote/file-download' || url.pathname.indexOf('/_dsh/zen-remote/file-download/') === 0 ||
+      url.pathname === '/_dsh/zen-remote/file-ticket' || url.pathname.indexOf('/_dsh/zen-remote/file-ticket/') === 0) return
 
   if (req.mode === 'navigate') {
     if (url.pathname === '/lan-gate/pwa-handoff' ||

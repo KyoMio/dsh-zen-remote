@@ -10,6 +10,8 @@
 | `src/index.ts` → `lib/index.js` | 主入口（插件行 `dsh-zen-remote`）：读 `role`，host 就 `ctx.plugin()` 加载网关与推送子插件，并挂 host 路由（附件上传 / 客户端配置 / 分享导出 / 管理 / 子客户端 / 中继）；按规范化 `stateFile` 路径维护进程级引用计数共享 `PairingOAuthClient` 单例（覆盖重叠热重载）；也是 `src/adapters/` 的唯一接线点 |
 | `src/config.ts` | 配置模型：四层回退（env > 插件行 > `<DSH_HOME>/lan-gate.config.json` > 默认值）、loader 的 `Config` schema（全 volatile）、`resolveRole`（`host` / `client` / `peer`，非精确串降级 host）、`servesRole`（host+peer）/ `connectsRole`（client+peer）两个角色闸 |
 | `src/http.ts` | host 路由共用 JSON 响应封装与同源 POST 门（桌面端无 Origin 头的放行语义见 AGENTS.md 硬约束） |
+| `src/mime-types.ts` | 纯模块零 Node 依赖：文件名 MIME 精确登记表（`mimeTypeForFileName`）、剥离 Bidi/控制符/路径分隔符与首尾点空白的 `sanitizeFileName`、RFC 6266 `buildAttachmentDisposition`（ASCII fallback + RFC 5987 `filename*`）；host 下载路由与浏览器保存/分享共用 |
+| `src/file-download.ts` | host 流式文件交接路由：`POST /_dsh/zen-remote/file-ticket`（admit + sameOriginPost + 拒虚拟会话 + 活跃/持久化会话工作区解析 + `ctx.fs.contains`/realpath 边界校验 + 仅普通文件 + 2 分钟同会话可复用有界 ticket Map）与 `GET/HEAD /_dsh/zen-remote/file-download`（ticket 校验 + TOCTOU 二次边界/规范路径核验 + 安全响应头 + Range 206/416 + 背压流式输出） |
 | `src/admin-routes.ts` | 设置页管理后端 `/_dsh/zen-remote/admin/*`：代调网关本机 API（配对 / 设备 / 测试推送）+ 共享开关；`GET /admin/shares` 走单次冷安全 `session/list`（`{ _request: {} }`）摘要优先（保留显式 `null`）与处理器实例级两级单飞 + 上限 3 FIFO 回退池，`POST` 变更即时失效在飞列表 |
 | `src/client-routes.ts` | 子客户端路由 `/_dsh/zen-remote/client/*`：remote-status（三角色都挂，host 只应答这一条、其余 404）、配对代理、设置页诊断、plain-HTTP 转发 `client/http/*`（改动摘要 / diff）、`debug-report`（脱敏诊断报告，via 墙先于分派，CU-3） |
 | `src/client-pairing.ts` | 子客户端配对纯逻辑：服务端地址归一化（http 仅限内网段）、claim/探针结果分类 |

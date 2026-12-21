@@ -49,8 +49,13 @@ import { installModelGroupSide } from './effects/model-group-side.ts'
 import { installRemoteWorkspaceVisibility } from './effects/remote-workspace-visibility.ts'
 import { installRemoteWorkspaceSidebar } from './effects/remote-workspace-sidebar.ts'
 import { mountLegacyGatewayUpgradePrompt } from './effects/legacy-gateway-prompt.ts'
-import { DeliverableDownload, DocumentDownload } from './RemoteFileDownload.tsx'
-import { createSaveRemoteFile } from './remote-file-save.ts'
+import {
+  DeliverableDownload,
+  DocumentDownload,
+  DocumentUnpreviewableDownload,
+  ReviewFileDownload,
+} from './RemoteFileDownload.tsx'
+import { createRemoteFileActions } from './remote-file-save.ts'
 import { DESKTOP_ONBOARDING_CSS, DesktopOnboardingPill } from './DesktopOnboardingPill.tsx'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 
@@ -242,7 +247,8 @@ export function apply(ctx: ClientContext): void {
   // 文档预览头的按钮直接拿 owner 给的 absolutePath；两者都只在虚拟会话渲染，
   // 主服务端与本地会话逐像素 no-op。同样在桌面门之前注册——client 角色的
   // 桌面端 App 正是远程会话所在。
-  const saveRemoteFileToLocal = createSaveRemoteFile(ctx)
+  const remoteFileActions = createRemoteFileActions(ctx)
+  ctx.effect(() => () => remoteFileActions.dispose(), 'dsh-zen-remote: remote file actions')
   ctx.slots.inject('deliverables.file.actions', () =>
     ctx.slots.register(
       {
@@ -250,9 +256,21 @@ export function apply(ctx: ClientContext): void {
         id: 'zr-download',
         order: 40,
         locale: NS,
-        inject: () => ({ saveFile: saveRemoteFileToLocal }),
+        inject: () => ({ fileActions: remoteFileActions }),
       },
       DeliverableDownload,
+    ),
+  )
+  ctx.slots.inject('deliverables.review.file.actions', () =>
+    ctx.slots.register(
+      {
+        name: 'deliverables.review.file.actions',
+        id: 'zr-download',
+        order: 40,
+        locale: NS,
+        inject: () => ({ fileActions: remoteFileActions }),
+      },
+      ReviewFileDownload,
     ),
   )
   ctx.slots.inject('sidebar.right.tab.document.actions', () =>
@@ -262,9 +280,21 @@ export function apply(ctx: ClientContext): void {
         id: 'zr-download',
         order: 40,
         locale: NS,
-        inject: () => ({ saveFile: saveRemoteFileToLocal }),
+        inject: () => ({ fileActions: remoteFileActions }),
       },
       DocumentDownload,
+    ),
+  )
+  ctx.slots.inject('sidebar.right.tab.document.unpreviewable', () =>
+    ctx.slots.register(
+      {
+        name: 'sidebar.right.tab.document.unpreviewable',
+        id: 'zr-download',
+        order: 40,
+        locale: NS,
+        inject: () => ({ fileActions: remoteFileActions }),
+      },
+      DocumentUnpreviewableDownload,
     ),
   )
 

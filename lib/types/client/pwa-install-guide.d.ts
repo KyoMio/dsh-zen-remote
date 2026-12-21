@@ -36,6 +36,8 @@ export interface PwaInstallVisibilityInput extends PwaInstallEligibilityInput {
 export declare function isStandaloneDisplayMode(win?: StandaloneCheckWindow, doc?: PwaContextDocument): boolean;
 /** Detect whether the current page is served by Zen Remote's PWA gateway rather than plain local web UI. */
 export declare function isPwaGatewayContext(win?: StandaloneCheckWindow, doc?: PwaContextDocument): boolean;
+/** Detect the Zen Remote gateway specifically, excluding DSH's own manifest link. */
+export declare function isViaGatewayContext(win?: StandaloneCheckWindow, doc?: PwaContextDocument): boolean;
 /** Classify mobile browser install flow from User-Agent and captured beforeinstallprompt state. */
 export declare function detectPwaInstallPlatform(ua: string, hasDeferredPrompt: boolean): PwaInstallPlatform;
 /** Branches that recommend switching to Safari / Chrome and therefore offer one-click copy. */

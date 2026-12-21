@@ -1,38 +1,66 @@
 /**
- * Saving one workspace file onto THIS machine (2.2.6, remote artifact
- * download).
+ * Saving and sharing one workspace file onto THIS machine.
  *
  * DSH has no download surface at all: a produced file's card only PREVIEWS it
  * through the document preview (`workspaceFiles/readBytes`), and the
- * native-open controls (`present.open`, `changes.open`,
- * `open-in-app`) act on the machine the DSH process runs on — which is why
- * the remote-session stylesheet hides them. So on a paired desktop
- * sub-client, a file the HOST produced in its workspace had no way to reach
- * the client's disk. This module is the missing read+save half:
+ * native-open controls (`present.open`, `changes.open`, `open-in-app`) act on
+ * the machine the DSH process runs on. This module is the client half of the
+ * file handoff:
  *
- * - bytes come from the SAME relayed `workspaceFiles/readBytes` the preview
- *   already uses (relay-access.ts registers the method; invoke-binary.ts
- *   carries its `data` Uint8Array across the JSON channel),
- * - they come in byte windows because the host's read window is capped
- *   (`dsh-api-workspace-files` Config.maxBytes, 2 MiB by default): a full
- *   read without a range is capped separately at `maxFileBytes` (32 MiB), so
- *   ranged reads are the only shape that works for ANY produced file. A
- *   `workspace-file/too-large` refusal carries the host's own limit in
- *   `details.limit`, so the window adapts down instead of failing,
- * - the assembled bytes become a Blob and a synthetic `<a download>` click,
- *   the one save path a browser/webview gives a page without asking the
- *   desktop shell for a native dialog.
+ * - bytes come from the relayed `workspaceFiles/readBytes` the preview
+ *   already uses (ranged windows because the host caps a full read), and are
+ *   saved through a Blob with the exact MIME type for the file name;
+ * - when the page is a DSH session opened through the Zen Remote gateway, a
+ *   non-virtual Session downloads through a short-lived host file ticket plus
+ *   a hidden `<a download rel="noopener">`; a missing ticket route on an
+ *   older host falls back to the relayed Blob;
+ * - a browser with the Web Share files API can hand small platform-allowed
+ *   files to the OS share sheet instead (32 MiB ceiling), falling back to the
+ *   streaming download when the platform, size or `canShare` check refuses.
+ *   A `NotAllowedError` caches the prepared File for 60 seconds so the next
+ *   click can call `navigator.share()` synchronously inside the gesture.
  *
- * The pure half (`collectRemoteFile`, `downloadFileNameOf`) takes an injected
- * reader and is driven directly by test/remote-file-save.test.cjs — no DOM,
- * no DSH imports.
+ * The pure half (`collectRemoteFile`, `downloadFileNameOf`, platform helpers)
+ * is driven directly by test/remote-file-save.test.cjs.
  */
 import type { ClientContext, SessionId } from './compat/types.ts'
+import { isVirtual } from '../virtual-id.ts'
+import { isPwaGatewayContext, isViaGatewayContext } from './pwa-install-guide.ts'
+import { mimeTypeForFileName, sanitizeFileName, shareMimeTypeForFileName } from '../mime-types.ts'
+import { isPlainObject as isRecord } from '../plain-object.ts'
+
+export { shareMimeTypeForFileName } from '../mime-types.ts'
 
 /** The byte window one relayed read asks for. Matches the host default
  * (`Config.maxBytes` 2 MiB) exactly: one round trip per window, and a host
  * configured smaller self-corrects through the too-large branch below. */
 export const DOWNLOAD_CHUNK_BYTES = 2 * 1024 * 1024
+
+/** Largest file offered to the Web Share sheet; bigger files stream instead. */
+export const WEB_SHARE_MAX_BYTES = 32 * 1024 * 1024
+
+/** How long a prepared File stays ready after a NotAllowedError. */
+export const WEB_SHARE_NOT_ALLOWED_TTL_MS = 60_000
+
+const WEB_SHARE_READY_CACHE_MAX = 8
+
+interface ReadyShareEntry {
+  readonly file: File
+  readonly expiresAt: number
+  timer: ReturnType<typeof setTimeout>
+}
+
+export const FILE_TICKET_ROUTE = '/_dsh/zen-remote/file-ticket'
+export const FILE_DOWNLOAD_ROUTE = '/_dsh/zen-remote/file-download'
+
+/** Blink's permitted Web Share extensions on Android Chromium (`FILE_TYPES.md`). */
+const BLINK_SHARE_EXTENSIONS: ReadonlySet<string> = new Set([
+  'avif', 'bmp', 'css', 'csv', 'ehtml', 'flac', 'gif', 'htm', 'html', 'ico',
+  'jfif', 'jpeg', 'jpg', 'm4a', 'm4v', 'mp3', 'mp4', 'mpeg', 'mpg', 'oga',
+  'ogg', 'ogm', 'ogv', 'opus', 'pdf', 'pjp', 'pjpeg', 'png', 'shtm', 'shtml',
+  'svg', 'svgz', 'text', 'tif', 'tiff', 'txt', 'wav', 'weba', 'webm', 'webp',
+  'xbm',
+])
 
 /** A hard ceiling on windows per file (4 GiB at the default size) — the
  * guard against a reader that never advances (a host ignoring `range` and
@@ -45,17 +73,91 @@ export type RemoteByteWindow =
 
 export type RemoteByteRead = (range: { offset: number; length: number }) => Promise<RemoteByteWindow>
 
+export interface ShareNavigatorLike {
+  readonly userAgent?: string
+  readonly maxTouchPoints?: number
+  readonly share?: (data: { readonly files: readonly File[] }) => Promise<void>
+  readonly canShare?: (data: { readonly files: readonly File[] }) => boolean
+}
+
+export interface RemoteFileActionEnv {
+  readonly window?: Window | undefined
+  readonly document?: Document | undefined
+  readonly navigator?: ShareNavigatorLike | undefined
+  readonly fetch?: ((input: string, init?: RequestInit) => Promise<Response>) | undefined
+  readonly createObjectURL?: ((blob: Blob) => string) | undefined
+  readonly revokeObjectURL?: ((url: string) => void) | undefined
+  readonly now?: (() => number) | undefined
+  readonly shareReadyTtlMs?: number | undefined
+}
+
+export class RemoteFileTooLargeError extends Error {
+  readonly code = 'workspace-file/too-large'
+  readonly limit: number
+
+  constructor(limit: number) {
+    super('workspace-file/too-large')
+    this.name = 'RemoteFileTooLargeError'
+    this.limit = limit
+  }
+}
+
+export type FileActionOutcome = 'shared' | 'downloaded' | 'ready' | 'aborted'
+
 /**
- * The last path segment, as the browser download name. Slash- and
- * backslash-separated paths both occur (the host may be Windows); an empty
- * tail falls back to a fixed name so `download` is never blank.
- * @param path - the file's absolute path on the host.
+ * The last path segment as the browser download name. Slash- and
+ * backslash-separated paths both occur (the host may be Windows); the name
+ * runs through the shared sanitizer and an empty tail falls back to a fixed
+ * name so `download` is never blank.
+ * @param path - the file's absolute or workspace-relative path.
  * @returns the name to save under.
  */
 export function downloadFileNameOf(path: string): string {
   const cut = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
-  const name = (cut === -1 ? path : path.slice(cut + 1)).trim()
+  const name = sanitizeFileName(cut === -1 ? path : path.slice(cut + 1))
   return name === '' ? 'download' : name
+}
+
+function extensionOf(fileName: string): string {
+  const dot = fileName.lastIndexOf('.')
+  return dot < 0 || dot === fileName.length - 1 ? '' : fileName.slice(dot + 1).toLowerCase()
+}
+
+/** Whether the extension is in Blink's Android Web Share allowlist. */
+export function isBlinkShareAllowedFileName(fileName: string): boolean {
+  const extension = extensionOf(sanitizeFileName(fileName))
+  return extension !== '' && BLINK_SHARE_EXTENSIONS.has(extension)
+}
+
+/**
+ * Platform-aware pre-filter: iOS (including iPadOS desktop-mode touch) shares
+ * every format; Android Chromium and other platforms follow Blink's list.
+ */
+export function isShareFileAllowedOnPlatform(fileName: string, userAgent: string, maxTouchPoints = 0): boolean {
+  const ios = /iPhone|iPad|iPod/iu.test(userAgent)
+    || (/Macintosh/iu.test(userAgent) && maxTouchPoints > 1)
+  if (ios) return true
+  return isBlinkShareAllowedFileName(fileName)
+}
+
+/**
+ * Whether this browser can offer Web Share for the named file right now.
+ * Uses `navigator.share`/`canShare` when present and the platform allowlist;
+ * a missing `canShare` leaves the platform answer to `navigator.share`.
+ */
+export function canWebShareFileName(fileName: string, nav: ShareNavigatorLike | undefined): boolean {
+  if (nav === undefined || typeof nav.share !== 'function') return false
+  const userAgent = typeof nav.userAgent === 'string' ? nav.userAgent : ''
+  if (!isShareFileAllowedOnPlatform(fileName, userAgent, typeof nav.maxTouchPoints === 'number' ? nav.maxTouchPoints : 0)) return false
+  if (typeof nav.canShare === 'function' && typeof File === 'function') {
+    try {
+      const probe = new File([new Uint8Array(0)], downloadFileNameOf(fileName), { type: shareMimeTypeForFileName(fileName) })
+      return nav.canShare({ files: [probe] }) !== false
+    } catch {
+      return false
+    }
+  }
+  return true
 }
 
 export interface DownloadCardNode {
@@ -71,18 +173,13 @@ export interface DownloadCardNode {
  * dsh-client-ui-deliverables PresentedFileCard: `title:
  * resolveWorkspacePath(cwd, file.path)`). The action button mounts inside
  * that card, so `closest` picks THIS card, never a neighbouring one.
- * @param button - the download action's own DOM node.
+ * @param button - the action's own DOM node.
  * @returns the path, or undefined when the card shape is not there (a future
  * host): the caller then reports failure instead of guessing a path.
  */
 export function downloadPathFromCard(button: DownloadCardNode | null): string | undefined {
   const card = button?.closest('[data-presented-file]')
   if (card === null || card === undefined) return undefined
-  // Prefer the DIRECT child: the card's preview overlay is the first child
-  // button, while this action (and open-in-app's control) live deeper in the
-  // actions cell — and this action carries a `title` of its own, so a broad
-  // `querySelector('button[title]')` could match ITSELF on a host whose card
-  // markup differs. `:scope` narrows the match to the card's own children.
   let preview: DownloadCardNode | null = null
   try {
     preview = card.querySelector(':scope > button[title]')
@@ -111,13 +208,31 @@ export function downloadPathFromCard(button: DownloadCardNode | null): string | 
 export async function collectRemoteFile(
   read: RemoteByteRead,
   chunkBytes = DOWNLOAD_CHUNK_BYTES,
+  maxBytes?: number,
 ): Promise<Uint8Array> {
+  const limit = typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes >= 0
+    ? Math.floor(maxBytes)
+    : undefined
   const chunks: Uint8Array[] = []
   let offset = 0
   let size = Math.max(1, Math.floor(chunkBytes))
+  let hasChunk = false
   for (;;) {
     if (chunks.length >= MAX_DOWNLOAD_CHUNKS) throw new Error('workspace-file/too-many-chunks')
-    const result = await read({ offset, length: size })
+    let length = size
+    if (limit !== undefined) {
+      const remaining = limit - offset
+      if (remaining <= 0) {
+        if (!hasChunk && limit === 0) {
+          length = 1
+        } else {
+          throw new RemoteFileTooLargeError(limit)
+        }
+      } else {
+        length = Math.min(size, remaining)
+      }
+    }
+    const result = await read({ offset, length })
     if (!result.ok) {
       const limit = result.error.details?.limit
       if (
@@ -125,19 +240,20 @@ export async function collectRemoteFile(
         typeof limit === 'number' &&
         Number.isSafeInteger(limit) &&
         limit > 0 &&
-        limit < size
+        limit < length
       ) {
-        // The host's own window cap is below ours: take its number and retry
-        // the SAME offset — nothing was read.
         size = limit
         continue
       }
       throw new Error(result.error.code === undefined ? 'workspace-file/read-failed' : result.error.code)
     }
     const data = result.value.data
+    if (limit !== undefined && offset + data.byteLength > limit) throw new RemoteFileTooLargeError(limit)
     chunks.push(data)
     offset += data.byteLength
+    hasChunk = true
     if (result.value.eof || data.byteLength === 0) break
+    if (limit !== undefined && offset >= limit) throw new RemoteFileTooLargeError(limit)
   }
   let total = 0
   for (const chunk of chunks) total += chunk.byteLength
@@ -150,9 +266,158 @@ export async function collectRemoteFile(
   return out
 }
 
+/** Whether a path is absolute in POSIX or Windows spelling. */
+export function isAbsoluteWorkspacePathLike(path: string): boolean {
+  return path.startsWith('/') || /^[A-Za-z]:[\\/]/u.test(path) || path.startsWith('\\\\')
+}
+
+/**
+ * Resolve a changed-file path against the directory its turn started in,
+ * keeping absolute paths untouched and falling back to the raw relative path
+ * when no turn directory is known.
+ */
+export function resolveReviewFilePath(rawPath: string, turnCwd: string | undefined): string {
+  const trimmed = rawPath.trim()
+  if (trimmed === '' || isAbsoluteWorkspacePathLike(trimmed)) return trimmed === '' ? rawPath : trimmed
+  if (turnCwd === undefined || turnCwd.trim() === '') return trimmed
+  const base = turnCwd.replace(/[/\\]+$/u, '')
+  const rel = trimmed.replace(/^(?:\.?[/\\])+/u, '')
+  const separator = /^[A-Za-z]:\\/u.test(base) || base.startsWith('\\\\') ? '\\' : '/'
+  return `${base}${separator}${rel}`
+}
+
+/**
+ * Derive the changes-summary URL for a review action URL.
+ * @param actionUrl - host `api/changes.open?...` owner action URL.
+ * @returns the summary route URL, or undefined when the coordinates are absent.
+ */
+export function reviewSummaryUrlForAction(actionUrl: string | undefined): string | undefined {
+  if (typeof actionUrl !== 'string' || actionUrl.trim() === '') return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(actionUrl, 'http://dsh.internal')
+  } catch {
+    return undefined
+  }
+  if (parsed.pathname !== '/api/changes.open') return undefined
+  const sessionId = parsed.searchParams.get('sessionId')
+  const seq = parsed.searchParams.get('seq')
+  if (sessionId === null || sessionId === '' || seq === null || !/^\d+$/u.test(seq)) return undefined
+  return `/api/changes.summary?${new URLSearchParams({ sessionId, seq }).toString()}`
+}
+
+/** Raised when a review file path is relative and its turn directory cannot be confirmed. */
+export class ReviewTurnCwdUnavailableError extends Error {
+  readonly code = 'review-turn-cwd-unavailable'
+
+  constructor() {
+    super('review-turn-cwd-unavailable')
+    this.name = 'ReviewTurnCwdUnavailableError'
+  }
+}
+
+/** Fetch the turn directory recorded by the changes summary for a review action URL. */
+export async function fetchReviewTurnCwd(
+  actionUrl: string | undefined,
+  fetchImpl?: (input: string, init?: RequestInit) => Promise<Response>,
+): Promise<string | undefined> {
+  const summaryUrl = reviewSummaryUrlForAction(actionUrl)
+  if (summaryUrl === undefined) return undefined
+  const doFetch = fetchImpl ?? ((input: string, init?: RequestInit) => fetch(input, init))
+  let response: Response
+  try {
+    response = await doFetch(summaryUrl, { headers: { accept: 'application/json' }, credentials: 'same-origin' })
+  } catch {
+    throw new ReviewTurnCwdUnavailableError()
+  }
+  if (!response.ok) throw new ReviewTurnCwdUnavailableError()
+  let body: unknown
+  try {
+    body = await response.json()
+  } catch {
+    throw new ReviewTurnCwdUnavailableError()
+  }
+  if (!isRecord(body) || typeof body.cwd !== 'string' || body.cwd.trim() === '') {
+    throw new ReviewTurnCwdUnavailableError()
+  }
+  return body.cwd
+}
+
+export interface ReviewPathResolver {
+  sync: () => string | undefined
+  prefetch: () => Promise<string | undefined>
+  resolve: () => Promise<string | undefined>
+}
+
+/**
+ * Resolve the review tab's currently selected file path from its DOM button
+ * plus the turn directory served by the actions summary. Results are cached
+ * for the same raw path and action URL so a synchronous retry can reuse the
+ * resolved absolute path.
+ */
+export function createReviewPathResolver(input: {
+  readonly readRawPath: () => string | undefined
+  readonly readActionUrl: () => string | undefined
+  readonly fetchImpl?: (input: string, init?: RequestInit) => Promise<Response>
+}): ReviewPathResolver {
+  let cached: { readonly rawPath: string; readonly actionUrl: string; readonly path: string } | undefined
+  let turnCwdCache: { readonly url: string; readonly cwd: string } | undefined
+  let pending: { readonly url: string; readonly promise: Promise<string | undefined> } | undefined
+  const current = (): { rawPath: string; actionUrl: string } | undefined => {
+    const raw = input.readRawPath()?.trim()
+    if (raw === undefined || raw === '') return undefined
+    return { rawPath: raw, actionUrl: input.readActionUrl() ?? '' }
+  }
+  const sync = (): string | undefined => {
+    const active = current()
+    if (active === undefined) return undefined
+    if (isAbsoluteWorkspacePathLike(active.rawPath)) return active.rawPath
+    if (cached !== undefined && cached.rawPath === active.rawPath && cached.actionUrl === active.actionUrl) return cached.path
+    return undefined
+  }
+  const load = async (): Promise<string | undefined> => {
+    const active = current()
+    if (active === undefined) return undefined
+    if (isAbsoluteWorkspacePathLike(active.rawPath)) {
+      cached = { ...active, path: active.rawPath }
+      return active.rawPath
+    }
+    const summaryUrl = reviewSummaryUrlForAction(active.actionUrl)
+    let turnCwd: string | undefined
+    if (summaryUrl !== undefined) {
+      if (turnCwdCache !== undefined && turnCwdCache.url === summaryUrl) {
+        turnCwd = turnCwdCache.cwd
+      } else {
+        let promise: Promise<string | undefined>
+        if (pending !== undefined && pending.url === summaryUrl) {
+          promise = pending.promise
+        } else {
+          promise = fetchReviewTurnCwd(active.actionUrl, input.fetchImpl)
+          pending = { url: summaryUrl, promise }
+        }
+        try {
+          const resolved = await promise
+          if (resolved === undefined) throw new ReviewTurnCwdUnavailableError()
+          turnCwd = resolved
+          turnCwdCache = { url: summaryUrl, cwd: resolved }
+        } finally {
+          if (pending !== undefined && pending.url === summaryUrl && pending.promise === promise) {
+            pending = undefined
+          }
+        }
+      }
+    }
+    const path = resolveReviewFilePath(active.rawPath, turnCwd)
+    cached = { ...active, path }
+    return path
+  }
+  return { sync, prefetch: load, resolve: async () => sync() ?? await load() }
+}
+
 export type SaveRemoteFile = (sessionId: SessionId, path: string) => Promise<void>
 
 interface RemoteFilesFace {
+  stat?(sessionId: SessionId, path: string, signal?: AbortSignal): Promise<RemoteStatWindow>
   readBytes(
     sessionId: SessionId,
     path: string,
@@ -161,52 +426,319 @@ interface RemoteFilesFace {
   ): Promise<RemoteByteWindow>
 }
 
-function saveBytes(data: Uint8Array, fileName: string): void {
-  // `new Uint8Array(length)` always owns a plain ArrayBuffer; the cast only
-  // satisfies the BlobPart union in DOM typings that predate generic views.
-  const blob = new Blob([data as unknown as BlobPart], { type: 'application/octet-stream' })
-  const url = URL.createObjectURL(blob)
-  const anchor = document.createElement('a')
-  anchor.href = url
-  anchor.download = downloadFileNameOf(fileName)
+type RemoteStatWindow =
+  | { ok: true; value: { absolutePath?: string; byteLength?: number; bytes?: number; size?: number } }
+  | { ok: false; error: { code?: string } }
+
+export interface RemoteFileActions {
+  readonly download: (sessionId: SessionId, path: string) => Promise<FileActionOutcome>
+  readonly share: (sessionId: SessionId, path: string) => Promise<FileActionOutcome>
+  readonly smart: (sessionId: SessionId, path: string) => Promise<FileActionOutcome>
+  readonly statSize?: (sessionId: SessionId, path: string) => Promise<number | undefined>
+  readonly dispose: () => void
+}
+
+function globalWindowOf(env: RemoteFileActionEnv): Window | undefined {
+  if (env.window !== undefined) return env.window
+  return typeof window === 'undefined' ? undefined : window
+}
+
+function globalDocumentOf(env: RemoteFileActionEnv): Document | undefined {
+  if (env.document !== undefined) return env.document
+  return typeof document === 'undefined' ? undefined : document
+}
+
+function globalNavigatorOf(env: RemoteFileActionEnv): ShareNavigatorLike | undefined {
+  if (env.navigator !== undefined) return env.navigator
+  return typeof navigator === 'undefined' ? undefined : navigator as unknown as ShareNavigatorLike
+}
+
+function anchorInto(doc: Document | undefined, href: string, fileName: string): void {
+  const anchor = doc?.createElement('a')
+  if (anchor === undefined) throw new Error('download-unavailable')
+  anchor.href = href
+  anchor.download = fileName
   anchor.rel = 'noopener'
   anchor.style.display = 'none'
-  document.body.append(anchor)
-  anchor.click()
-  anchor.remove()
-  setTimeout(() => {
-    URL.revokeObjectURL(url)
-  }, 60_000)
+  const body = doc?.body
+  if (body !== undefined && body !== null) {
+    if (typeof body.append === 'function') body.append(anchor)
+    else if (typeof body.appendChild === 'function') body.appendChild(anchor)
+  }
+  if (typeof anchor.click === 'function') anchor.click()
+  if (typeof anchor.remove === 'function') anchor.remove()
+}
+
+function saveBytes(data: Uint8Array, path: string, doc: Document | undefined, env: RemoteFileActionEnv): void {
+  const fileName = downloadFileNameOf(path)
+  const blob = new Blob([data as unknown as BlobPart], { type: mimeTypeForFileName(fileName) })
+  const createUrl = env.createObjectURL ?? ((value: Blob) => URL.createObjectURL(value))
+  const revokeUrl = env.revokeObjectURL ?? ((value: string) => URL.revokeObjectURL(value))
+  const url = createUrl(blob)
+  try {
+    anchorInto(doc, url, fileName)
+  } finally {
+    const revokeTimer = setTimeout(() => {
+      try {
+        revokeUrl(url)
+      } catch {
+        // Revocation failure does not affect the completed download.
+      }
+    }, 60_000)
+    const unref = (revokeTimer as unknown as { unref?: () => void }).unref
+    if (typeof unref === 'function') unref.call(revokeTimer)
+  }
+}
+
+function errorNameOf(error: unknown): string {
+  if (typeof error === 'object' && error !== null && 'name' in error) {
+    const name = (error as { name?: unknown }).name
+    if (typeof name === 'string') return name
+  }
+  return ''
+}
+
+function resolveFilesFace(ctx: ClientContext): RemoteFilesFace | undefined {
+  const direct = ctx.get('remote.workspaceFiles') as RemoteFilesFace | undefined
+  const remote = ctx.get('remote') as { workspaceFiles?: RemoteFilesFace } | undefined
+  return direct ?? remote?.workspaceFiles
+}
+
+function readWholeRemoteFile(
+  files: RemoteFilesFace,
+  sessionId: SessionId,
+  path: string,
+  maxBytes?: number,
+): Promise<Uint8Array> {
+  return collectRemoteFile((range) => files.readBytes(sessionId, path, { range }, undefined), DOWNLOAD_CHUNK_BYTES, maxBytes)
 }
 
 /**
- * Bind the save capability the download buttons share to the client context.
- *
- * The `remote.workspaceFiles` service is looked up at CLICK time, not at
- * registration time: a host without the service (an older DSH) must not
- * break the plugin's apply, and the buttons only ever mount for a virtual
- * session — where the service exists by construction.
- * @param ctx - client root context.
- * @returns the save function the injected `saveFile` prop carries.
+ * Decide whether a document header's Share button is usable for one file.
+ * Performs one lightweight stat when the injected actions expose one, and
+ * hides Share when the file is confirmed larger than the Web Share ceiling.
  */
-export function createSaveRemoteFile(ctx: ClientContext): SaveRemoteFile {
-  return async (sessionId, path) => {
-    // The namespace is BOTH a service of its own (`remote.workspaceFiles`) and
-    // reachable through the `remote` service's namespace proxy; ask for the
-    // exact service first and fall back to the proxy, so a composition that
-    // only provides one of the two still works.
-    const direct = ctx.get('remote.workspaceFiles') as RemoteFilesFace | undefined
-    const remote = ctx.get('remote') as { workspaceFiles?: RemoteFilesFace } | undefined
-    const files = direct ?? remote?.workspaceFiles
+export async function documentHeaderShareAvailable(
+  actions: Pick<RemoteFileActions, 'statSize'>,
+  sessionId: SessionId,
+  path: string,
+  nav: ShareNavigatorLike | undefined,
+): Promise<boolean> {
+  if (path === '' || !canWebShareFileName(downloadFileNameOf(path), nav)) return false
+  if (typeof actions.statSize !== 'function') return true
+  const size = await actions.statSize(sessionId, path).catch(() => undefined)
+  return !(typeof size === 'number' && Number.isFinite(size) && size > WEB_SHARE_MAX_BYTES)
+}
+
+function shareFileKey(sessionId: SessionId, path: string): string {
+  return `${sessionId}\0${path}`
+}
+
+/**
+ * Bind the file handoff capabilities shared by all four file-action slots.
+ * @param ctx - client root context; services are looked up lazily on click.
+ * @param env - optional platform seams for tests.
+ * @returns download/share/smart operations plus cache cleanup.
+ */
+export function createRemoteFileActions(ctx: ClientContext, env: RemoteFileActionEnv = {}): RemoteFileActions {
+  const readyCache = new Map<string, ReadyShareEntry>()
+  let disposed = false
+  const now = env.now ?? (() => Date.now())
+  const doFetch = env.fetch ?? ((input: string, init?: RequestInit) => fetch(input, init))
+  const readyTtlMs = Math.max(1, Math.floor(env.shareReadyTtlMs ?? WEB_SHARE_NOT_ALLOWED_TTL_MS))
+
+  const deleteReadyEntry = (key: string): void => {
+    const entry = readyCache.get(key)
+    if (entry === undefined) return
+    clearTimeout(entry.timer)
+    readyCache.delete(key)
+  }
+
+  const clearReadyCache = (): void => {
+    for (const entry of readyCache.values()) clearTimeout(entry.timer)
+    readyCache.clear()
+  }
+
+  const setReadyEntry = (key: string, file: File): void => {
+    deleteReadyEntry(key)
+    const entry = {
+      file,
+      expiresAt: now() + readyTtlMs,
+      timer: undefined as unknown as ReturnType<typeof setTimeout>,
+    }
+    const timer = setTimeout(() => {
+      const current = readyCache.get(key)
+      if (current === entry) readyCache.delete(key)
+    }, readyTtlMs)
+    const unref = (timer as unknown as { unref?: () => void }).unref
+    if (typeof unref === 'function') unref.call(timer)
+    entry.timer = timer
+    readyCache.set(key, entry)
+  }
+
+  const trimReadyCache = (): void => {
+    while (readyCache.size > WEB_SHARE_READY_CACHE_MAX) {
+      const oldest = readyCache.keys().next()
+      if (oldest.done === true) break
+      deleteReadyEntry(oldest.value)
+    }
+  }
+
+  const statSize = async (sessionId: SessionId, path: string): Promise<number | undefined> => {
+    const files = resolveFilesFace(ctx)
+    if (files === undefined || typeof files.stat !== 'function') return undefined
+    try {
+      const stated = await files.stat(sessionId, path, undefined)
+      if (!stated.ok) return undefined
+      const size = stated.value.bytes ?? stated.value.byteLength ?? stated.value.size
+      return typeof size === 'number' && Number.isFinite(size) ? size : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  const download = async (sessionId: SessionId, path: string): Promise<FileActionOutcome> => {
+    const doc = globalDocumentOf(env)
+    const win = globalWindowOf(env)
+    const viaGateway = win !== undefined && doc !== undefined
+      && isPwaGatewayContext(win, doc) && isViaGatewayContext(win, doc)
+    if (!isVirtual(sessionId) && viaGateway) {
+      const response = await doFetch(FILE_TICKET_ROUTE, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ sessionId, path }),
+      })
+      const payload: unknown = await response.json().catch(() => undefined)
+      const errorCode = isRecord(payload) && payload.ok === false && isRecord(payload.error) && typeof payload.error.code === 'string'
+        ? payload.error.code
+        : undefined
+      const structuredError = errorCode !== undefined
+      if (response.status === 404 && !structuredError) {
+        // Older hosts do not mount the ticket route; fall back to the relayed Blob below.
+      } else {
+        const ticket = isRecord(payload) && payload.ok === true && typeof payload.ticket === 'string'
+          ? payload.ticket
+          : undefined
+        if (!response.ok || ticket === undefined || ticket === '') {
+          throw new Error(errorCode ?? `file-ticket-failed:${response.status}`)
+        }
+        const url = `${FILE_DOWNLOAD_ROUTE}?ticket=${encodeURIComponent(ticket)}`
+        anchorInto(doc, url, downloadFileNameOf(path))
+        return 'downloaded'
+      }
+    }
+    const files = resolveFilesFace(ctx)
     if (files === undefined) throw new Error('remote-unavailable')
+    const data = await readWholeRemoteFile(files, sessionId, path)
+    saveBytes(data, path, doc, env)
+    return 'downloaded'
+  }
+
+  const performShare = async (nav: ShareNavigatorLike | undefined, file: File): Promise<FileActionOutcome> => {
+    if (nav === undefined || typeof nav.share !== 'function') throw new Error('share-unavailable')
+    try {
+      await nav.share({ files: [file] })
+      return 'shared'
+    } catch (error) {
+      const name = errorNameOf(error)
+      if (name === 'AbortError') return 'aborted'
+      if (name === 'NotAllowedError') return 'ready'
+      throw error
+    }
+  }
+
+  const share = async (sessionId: SessionId, path: string): Promise<FileActionOutcome> => {
+    if (disposed) return 'aborted'
+    const key = shareFileKey(sessionId, path)
+    const nav = globalNavigatorOf(env)
+    const cached = readyCache.get(key)
+    const at = now()
+    if (cached !== undefined && cached.expiresAt > at) {
+      let outcome: FileActionOutcome
+      try {
+        outcome = await performShare(nav, cached.file)
+      } finally {
+        deleteReadyEntry(key)
+      }
+      if (outcome === 'ready') {
+        if (disposed) return 'aborted'
+        return await download(sessionId, path)
+      }
+      return outcome
+    }
+    if (cached !== undefined) deleteReadyEntry(key)
+    const fileName = downloadFileNameOf(path)
+    if (!canWebShareFileName(fileName, nav)) return download(sessionId, path)
+    const files = resolveFilesFace(ctx)
+    if (files === undefined) throw new Error('remote-unavailable')
+    if (typeof files.stat === 'function') {
+      const stated = await files.stat(sessionId, path, undefined)
+      if (!stated.ok) throw new Error(stated.error.code ?? 'workspace-file/stat-failed')
+      const size = stated.value.bytes ?? stated.value.byteLength ?? stated.value.size
+      if (typeof size !== 'number' || !Number.isFinite(size) || size > WEB_SHARE_MAX_BYTES) {
+        return download(sessionId, path)
+      }
+    }
     let data: Uint8Array
     try {
-      data = await collectRemoteFile((range) => files.readBytes(sessionId, path, { range }, undefined))
+      data = await readWholeRemoteFile(files, sessionId, path, WEB_SHARE_MAX_BYTES)
     } catch (error) {
-      throw new Error(`read: ${describeError(error)}`, { cause: error })
+      if (error instanceof RemoteFileTooLargeError
+        || (error instanceof Error && error.message === 'workspace-file/too-large')) {
+        return download(sessionId, path)
+      }
+      throw error
     }
+    if (data.byteLength > WEB_SHARE_MAX_BYTES) return download(sessionId, path)
+    const file = new File([data as unknown as BlobPart], fileName, { type: shareMimeTypeForFileName(fileName) })
+    if (nav !== undefined && typeof nav.canShare === 'function') {
+      let allowed = false
+      try {
+        allowed = nav.canShare({ files: [file] }) !== false
+      } catch {
+        allowed = false
+      }
+      if (!allowed) return download(sessionId, path)
+    }
+    const outcome = await performShare(nav, file)
+    if (outcome === 'ready') {
+      if (disposed) return 'aborted'
+      setReadyEntry(key, file)
+      trimReadyCache()
+    }
+    return outcome
+  }
+
+  return {
+    download,
+    share,
+    statSize,
+    smart: async (sessionId, path) => {
+      const key = shareFileKey(sessionId, path)
+      const nav = globalNavigatorOf(env)
+      const cached = readyCache.get(key)
+      if (cached !== undefined && cached.expiresAt <= now()) deleteReadyEntry(key)
+      if ((cached !== undefined && cached.expiresAt > now()) || canWebShareFileName(downloadFileNameOf(path), nav)) {
+        return share(sessionId, path)
+      }
+      return download(sessionId, path)
+    },
+    dispose: () => {
+      disposed = true
+      clearReadyCache()
+    },
+  }
+}
+
+/**
+ * Legacy save binding: download-only wrapper over the shared actions, kept for
+ * callers that only need the Blob/ticket save operation.
+ */
+export function createSaveRemoteFile(ctx: ClientContext, env: RemoteFileActionEnv = {}): SaveRemoteFile {
+  const actions = createRemoteFileActions(ctx, env)
+  return async (sessionId, path) => {
     try {
-      saveBytes(data, path)
+      await actions.download(sessionId, path)
     } catch (error) {
       throw new Error(`save: ${describeError(error)}`, { cause: error })
     }

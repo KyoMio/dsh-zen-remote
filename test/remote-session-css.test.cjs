@@ -282,3 +282,148 @@ test('PB-27 / BS34-4: every clue rule keys on the remote-session attribute ALONE
   assert.ok(!sheet.includes('[class*="_clues"]'), 'no contains-match on the clues glyph class')
   assert.ok(!sheet.includes('[class$="_clue"]'), 'no singular clue suffix')
 })
+
+test('via-gateway marker hides host open targets, the settings document action, and marked context-menu items', () => {
+  assert.match(
+    sheet,
+    /html\[data-zr-via-gateway="1"\] \[data-open-target\] \{\s*display: none !important;/,
+  )
+  assert.match(
+    sheet,
+    /html\[data-zr-via-gateway="1"\] \[data-slot="settings\.action"\] \[data-slot-item\]\[data-plugin="@deepseek-ai\/dsh-client-ui-settings-general"\] \{\s*display: none !important;/,
+  )
+  assert.match(
+    sheet,
+    /html\[data-zr-via-gateway="1"\] \[data-context-menu\] button\[role="menuitem"\]\[data-zr-via-gateway-host-item\] \{\s*display: none !important;/,
+  )
+})
+
+test('syncViaGatewayMenuItems marks only disabled open-in-app host rows while the via-gateway marker is set', async () => {
+  const {
+    syncViaGatewayMenuItems,
+    VIA_GATEWAY_ATTR,
+    VIA_GATEWAY_HOST_ITEM_ATTR,
+    VIA_GATEWAY_OPEN_IN_APP_ICON_SELECTOR,
+  } = await import('../src/client/effects/remote-session.ts')
+  const makeButton = ({ hostIcon = false, disabled = false, ariaDisabled = false, marked = false } = {}) => {
+    const attrs = new Map()
+    if (ariaDisabled) attrs.set('aria-disabled', 'true')
+    if (marked) attrs.set(VIA_GATEWAY_HOST_ITEM_ATTR, '')
+    return {
+      disabled,
+      attrs,
+      querySelector: (sel) => (sel === VIA_GATEWAY_OPEN_IN_APP_ICON_SELECTOR && hostIcon ? {} : null),
+      getAttribute: (name) => (attrs.has(name) ? attrs.get(name) : null),
+      setAttribute: (name, value) => attrs.set(name, String(value)),
+      hasAttribute: (name) => attrs.has(name),
+      removeAttribute: (name) => attrs.delete(name),
+    }
+  }
+  const reveal = makeButton({ hostIcon: true, disabled: true })
+  const openWithApp = makeButton({ hostIcon: true, ariaDisabled: true })
+  const copyPath = makeButton({ hostIcon: true })
+  const sidebar = makeButton({ hostIcon: true })
+  const stale = makeButton({ hostIcon: true, marked: true })
+  const exportDisabled = makeButton({ hostIcon: false, disabled: true })
+  const menu = {
+    querySelectorAll: (sel) => (sel === 'button[role="menuitem"]'
+      ? [reveal, openWithApp, copyPath, sidebar, stale, exportDisabled]
+      : []),
+  }
+  let via = '1'
+  const doc = {
+    documentElement: { getAttribute: (name) => (name === VIA_GATEWAY_ATTR ? via : null) },
+    querySelectorAll: (sel) => (sel === '[data-context-menu]' ? [menu] : []),
+  }
+
+  syncViaGatewayMenuItems(doc)
+  assert.equal(reveal.hasAttribute(VIA_GATEWAY_HOST_ITEM_ATTR), true, 'disabled reveal row is marked')
+  assert.equal(openWithApp.hasAttribute(VIA_GATEWAY_HOST_ITEM_ATTR), true, 'aria-disabled host row is marked')
+  assert.equal(copyPath.hasAttribute(VIA_GATEWAY_HOST_ITEM_ATTR), false, 'enabled copy-path row stays visible')
+  assert.equal(sidebar.hasAttribute(VIA_GATEWAY_HOST_ITEM_ATTR), false, 'enabled sidebar/float rows stay visible')
+  assert.equal(stale.hasAttribute(VIA_GATEWAY_HOST_ITEM_ATTR), false, 'stale mark on an enabled row is cleared')
+  assert.equal(exportDisabled.hasAttribute(VIA_GATEWAY_HOST_ITEM_ATTR), false, 'non-open-in-app disabled rows stay untouched')
+
+  via = null
+  syncViaGatewayMenuItems(doc)
+  assert.equal(reveal.hasAttribute(VIA_GATEWAY_HOST_ITEM_ATTR), false, 'marks clear when the via-gateway marker is absent')
+  assert.equal(openWithApp.hasAttribute(VIA_GATEWAY_HOST_ITEM_ATTR), false, 'aria-disabled mark clears with the marker')
+})
+
+test('syncViaGatewayMenuItems keeps disabled sidebar/float rows visible while hiding only host actions in all languages', async () => {
+  const {
+    syncViaGatewayMenuItems,
+    VIA_GATEWAY_ATTR,
+    VIA_GATEWAY_HOST_ITEM_ATTR,
+    VIA_GATEWAY_OPEN_IN_APP_ICON_SELECTOR,
+  } = await import('../src/client/effects/remote-session.ts')
+  const labelsByLanguage = [
+    ['在侧边栏打开', '在浮窗中打开', '在文件夹显示', '使用默认应用打开'],
+    ['Open in sidebar', 'Open in floating panel', 'Show in folder', 'Open in default application'],
+    ['サイドバーで開く', 'フローティングパネルで開く', 'フォルダーに表示', '既定のアプリで開く'],
+    ['Abrir en la barra lateral', 'Abrir en un panel flotante', 'Mostrar en la carpeta', 'Abrir en la aplicación predeterminada'],
+    ['Ouvrir dans la barre latérale', 'Ouvrir dans un panneau flottant', 'Afficher dans le dossier', 'Ouvrir dans l’application par défaut'],
+    ['In der Seitenleiste öffnen', 'In schwebendem Panel öffnen', 'Im Ordner anzeigen', 'In der Standardanwendung öffnen'],
+    ['Открыть на боковой панели', 'Открыть на плавающей панели', 'Показать в папке', 'Открыть в приложении по умолчанию'],
+    ['Abrir na barra lateral', 'Abrir em painel flutuante', 'Mostrar na pasta', 'Abrir no aplicativo padrão'],
+  ]
+  const makeDisabledRow = (label) => {
+    const attrs = new Map([['disabled', '']])
+    return {
+      disabled: true,
+      textContent: label,
+      querySelector: (sel) => (sel === VIA_GATEWAY_OPEN_IN_APP_ICON_SELECTOR ? {} : null),
+      getAttribute: (name) => (attrs.has(name) ? attrs.get(name) : null),
+      setAttribute: (name, value) => attrs.set(name, String(value)),
+      hasAttribute: (name) => attrs.has(name),
+      removeAttribute: (name) => attrs.delete(name),
+    }
+  }
+  for (const [sidebarLabel, floatLabel, revealLabel, defaultAppLabel] of labelsByLanguage) {
+    const sidebar = makeDisabledRow(sidebarLabel)
+    const float = makeDisabledRow(floatLabel)
+    const reveal = makeDisabledRow(revealLabel)
+    const defaultApp = makeDisabledRow(defaultAppLabel)
+    const menu = {
+      querySelectorAll: (sel) => (sel === 'button[role="menuitem"]' ? [sidebar, float, reveal, defaultApp] : []),
+    }
+    const doc = {
+      documentElement: { getAttribute: (name) => (name === VIA_GATEWAY_ATTR ? '1' : null) },
+      querySelectorAll: (sel) => (sel === '[data-context-menu]' ? [menu] : []),
+    }
+    syncViaGatewayMenuItems(doc)
+    assert.equal(sidebar.hasAttribute(VIA_GATEWAY_HOST_ITEM_ATTR), false, `${sidebarLabel} must stay visible`)
+    assert.equal(float.hasAttribute(VIA_GATEWAY_HOST_ITEM_ATTR), false, `${floatLabel} must stay visible`)
+    assert.equal(reveal.hasAttribute(VIA_GATEWAY_HOST_ITEM_ATTR), true, `${revealLabel} must be hidden`)
+    assert.equal(defaultApp.hasAttribute(VIA_GATEWAY_HOST_ITEM_ATTR), true, `${defaultAppLabel} must be hidden`)
+  }
+})
+
+test('remote file action ready state uses business accent tokens and hover is gated on hover-capable pointers', () => {
+  const readyRule = /html\[data-zr-remote-session="1"\] \.zr-download-action\[data-phase="ready"\],\s*html\[data-zr-via-gateway="1"\] \.zr-download-action\[data-phase="ready"\] \{([^}]*)\}/.exec(sheet)
+  assert.ok(readyRule, 'ready-state rule is missing')
+  assert.match(readyRule[1], /color:\s*var\(--dsw-alias-state-business-primary, #4f6ef7\);/)
+  assert.match(readyRule[1], /background:\s*color-mix\(in srgb, var\(--dsw-alias-state-business-primary, #4f6ef7\) 10%, transparent\);/)
+  assert.match(readyRule[1], /border-color:\s*color-mix\(in srgb, var\(--dsw-alias-state-business-primary, #4f6ef7\) 40%, transparent\);/)
+  assert.match(readyRule[1], /font-weight:\s*500;/)
+
+  const hoverStart = sheet.indexOf('@media (hover: hover) {')
+  assert.ok(hoverStart > readyRule.index, 'the hover rules must follow the ready-state rule')
+  let depth = 0
+  let hoverEnd = -1
+  for (let i = hoverStart; i < sheet.length; i += 1) {
+    if (sheet[i] === '{') depth += 1
+    else if (sheet[i] === '}') {
+      depth -= 1
+      if (depth === 0) {
+        hoverEnd = i
+        break
+      }
+    }
+  }
+  assert.ok(hoverEnd > hoverStart, 'unterminated @media (hover: hover) block')
+  const hoverBlock = sheet.slice(hoverStart, hoverEnd + 1)
+  assert.match(hoverBlock, /\.zr-download-action:hover\b/)
+  assert.match(hoverBlock, /\.zr-download-action\[data-phase="ready"\]:hover\b/)
+  assert.ok(!/\.zr-download-action:hover\b/.test(sheet.slice(0, hoverStart)), 'base hover must not exist outside @media (hover: hover)')
+})

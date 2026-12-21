@@ -1394,6 +1394,30 @@ test('direct-client.js: falls back to road-b and schedules ICE restart when Data
   assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'road-b')
   assert.ok(fakeWindow.__DSH_PWA__.directStats().iceRestarts > restartsBefore)
   assert.ok(events.some((e) => e.type === 'dsh-pwa:connection-state' && e.detail.phase === 'road-b' && e.detail.reason === 'direct-auth-rejected'))
+
+  // Case 3: HTTP 401 on the file download/ticket routes over DataChannel also
+  // counts as direct-auth-rejected and falls back to road-b.
+  for (const [path, init] of [
+    ['/_dsh/zen-remote/file-download?ticket=abc', { method: 'GET' }],
+    ['/_dsh/zen-remote/file-ticket', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }],
+  ]) {
+    events.length = 0
+    for (const [id, t] of [...timeouts.entries()]) { timeouts.delete(id); t.fn() }
+    for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r))
+    assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'direct', path)
+    const restartsNow = fakeWindow.__DSH_PWA__.directStats().iceRestarts
+    const promise = fakeWindow.fetch(path, init)
+    for (let i = 0; i < 4 && activeDc.sent.length === 0; i++) await new Promise((r) => setImmediate(r))
+    const message = JSON.parse(activeDc.sent[activeDc.sent.length - 1])
+    assert.equal(message.t, 'req', path)
+    activeDc.onmessage({ data: JSON.stringify({ t: 'res', id: message.id, status: 401, headers: { 'content-type': 'application/json' } }) })
+    activeDc.onmessage({ data: JSON.stringify({ t: 'resEnd', id: message.id }) })
+    const rejected = await promise
+    assert.equal(rejected.status, 401, path)
+    assert.equal(fakeWindow.__DSH_PWA__.directStats().mode, 'road-b', path)
+    assert.ok(fakeWindow.__DSH_PWA__.directStats().iceRestarts > restartsNow, path)
+    assert.ok(events.some((e) => e.type === 'dsh-pwa:connection-state' && e.detail.phase === 'road-b' && e.detail.reason === 'direct-auth-rejected'), path)
+  }
 })
 
 test('toNdcIceServers maps TURN-TLS/TCP/UDP and STUN entries for node-datachannel', async () => {

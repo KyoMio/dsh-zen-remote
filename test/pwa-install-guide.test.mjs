@@ -10,6 +10,7 @@ import {
   isInAppWebViewUserAgent,
   isPwaInstallGuideEligible,
   isPwaGatewayContext,
+  isViaGatewayContext,
   isStandaloneDisplayMode,
   readPwaInstallSnooze,
   shouldOfferCopyLink,
@@ -141,6 +142,18 @@ test('isStandaloneDisplayMode & isPwaGatewayContext & snooze storage helpers han
   assert.equal(isPwaGatewayContext(undefined, undefined), false)
   assert.equal(isPwaGatewayContext({ __DSH_PWA__: { lang: 'zh' } }, undefined), true)
   assert.equal(isPwaGatewayContext(undefined, { querySelector: (s) => (s.includes('manifest') ? {} : null) }), true)
+  const manifestDoc = (href) => ({ querySelector: (s) => (s.includes('manifest') ? { getAttribute: (name) => (name === 'href' ? href : null) } : null) })
+  assert.equal(isViaGatewayContext(undefined, undefined), false)
+  assert.equal(isViaGatewayContext({ __DSH_PWA__: { lang: 'zh' } }, undefined), true, '__DSH_PWA__ identifies the gateway')
+  assert.equal(isViaGatewayContext(undefined, manifestDoc('./manifest.webmanifest')), false, 'local DSH manifest is not the gateway context')
+  assert.equal(isViaGatewayContext(undefined, manifestDoc('/manifest.webmanifest')), false, 'rooted local DSH manifest is not the gateway context')
+  assert.equal(isViaGatewayContext(undefined, manifestDoc('/pwa/manifest.json')), true, 'gateway manifest identifies the gateway context')
+  assert.equal(isViaGatewayContext(undefined, manifestDoc('/pwa/manifest.json?handoff=abc')), true, 'gateway handoff manifest identifies the gateway context')
+  assert.equal(isViaGatewayContext({ __DSH_PWA__: { viaGateway: false } }, undefined), false, 'explicit viaGateway=false is a local gateway loopback')
+  assert.equal(isViaGatewayContext({ __DSH_PWA__: { viaGateway: false } }, manifestDoc('/pwa/manifest.json')), false, 'explicit viaGateway=false wins over the gateway manifest')
+  assert.equal(isViaGatewayContext({ __DSH_PWA__: { viaGateway: true } }, undefined), true, 'explicit viaGateway=true marks a remote gateway browser')
+  assert.equal(isViaGatewayContext({ __DSH_PWA__: { viaGateway: true } }, { querySelector: () => null }), true, 'explicit viaGateway=true does not depend on the manifest')
+  assert.equal(isPwaGatewayContext({ __DSH_PWA__: { viaGateway: false } }, manifestDoc('/pwa/manifest.json')), true, 'isPwaGatewayContext stays unchanged for home-install behavior')
 
   const map = new Map()
   const storage = {

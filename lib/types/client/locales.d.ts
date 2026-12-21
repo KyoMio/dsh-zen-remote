@@ -370,6 +370,11 @@ export declare const zh: {
     readonly downloadToLocal: "下载到本机";
     readonly downloadBusy: "下载中…";
     readonly downloadFailed: "下载失败";
+    readonly fileActionShare: "分享";
+    readonly fileActionDownload: "下载";
+    readonly fileActionShareReady: "点此分享";
+    readonly fileActionBusy: "处理中…";
+    readonly fileActionFailed: "操作失败";
     readonly 'wizard.title': "远程访问与设备配对";
     readonly 'wizard.subtitle': "配置本机作为节点端加入网关设备网络，或独立运行服务端 / 桌面客户端";
     readonly 'wizard.off': "局域网模式 / 待配置";

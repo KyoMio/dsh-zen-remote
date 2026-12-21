@@ -4901,3 +4901,170 @@ test('gateway: /lan-gate/plugin-hashes returns stable content hashes across rest
   const revoked = await request(SHARED_PORT, { path: '/lan-gate/plugin-hashes?rev=g-hash-2', headers })
   assert.strictEqual(revoked.status, 401, 'revoked device is rejected')
 })
+
+test('file download/ticket routes pre-refresh upstream auth before forwarding to DSH', async (t) => {
+  const { target, stop, port } = await bootAuth()
+  try {
+    const { cookie } = await pairDevice(port, 'file-phone')
+    let sawTokenExchange = false
+    for (const [method, path] of [
+      ['GET', '/_dsh/zen-remote/file-download?ticket=abc'],
+      ['POST', '/_dsh/zen-remote/file-ticket'],
+    ]) {
+      target.seen.length = 0
+      const res = await request(port, {
+        method,
+        path,
+        headers: { ...REMOTE_HEADERS, cookie, accept: 'application/json' },
+        body: method === 'POST' ? {} : undefined,
+      })
+      assert.strictEqual(res.status, 200, `${method} ${path} must pre-refresh instead of 401ing`)
+      if (target.seen.some((hit) => hit.path.includes('token='))) sawTokenExchange = true
+      const forwarded = target.seen.find((hit) => hit.path.indexOf('/_dsh/zen-remote/file-') === 0)
+      assert.ok(forwarded, `${path} must reach upstream after refresh`)
+      assert.match(String(forwarded.headers.cookie || ''), /dsh-auth-x=v/, `${path} forwards the refreshed upstream auth cookie`)
+      assert.strictEqual(forwarded.headers['x-zen-remote-via'], 'gateway')
+    }
+    assert.ok(sawTokenExchange, 'the first file transfer request exchanges the upstream token')
+  } finally {
+    await stop()
+  }
+})
+
+test('file download/ticket are not HTML navigations: an upstream 401 passes through instead of exchange or tap-through', async (t) => {
+  const target = http.createServer((req, res) => {
+    if (String(req.url || '').includes('token=')) {
+      res.writeHead(303, { location: '/', 'set-cookie': 'dsh-auth-x=v; Path=/' })
+      res.end()
+      return
+    }
+    res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('401 Unauthorized')
+  })
+  await new Promise((resolve) => target.listen(0, '127.0.0.1', resolve))
+  const targetPort = target.address().port
+  const gw = startGateway(0, targetPort, {
+    LAN_GATE_UPSTREAM_TOKEN_URL: `http://127.0.0.1:${targetPort}/?token=SECRET`,
+  })
+  t.after(() => stopAll(target, gw.child))
+  const port = await gw.ready
+  const { cookie } = await pairDevice(port, 'html-phone')
+  for (const path of ['/_dsh/zen-remote/file-download?ticket=abc', '/_dsh/zen-remote/file-ticket']) {
+    const res = await request(port, {
+      method: path.includes('ticket') && !path.includes('download') ? 'POST' : 'GET',
+      path,
+      headers: { ...REMOTE_HEADERS, cookie, accept: 'text/html' },
+      body: path.includes('ticket') && !path.includes('download') ? {} : undefined,
+    })
+    assert.strictEqual(res.status, 401, `${path} must pass the 401 through, got ${res.status}`)
+    assert.ok(!res.body.includes('id="code"'), `${path} must not be answered with the pairing/tap-through page`)
+    assert.ok(!res.body.includes('<html'), `${path} must not be wrapped in an HTML exchange page`)
+  }
+})
+
+test('gateway: file transfer and attachment responses bypass HTML injection across GET, HEAD, and Range', async (t) => {
+  const fileBytes = Buffer.from('<!doctype html><html lang="en"><head><meta charset="utf-8"><title>download</title></head><body><div id="root">raw-file-body</div></body></html>')
+  const target = http.createServer((req, res) => {
+    const fileHeaders = {
+      'content-type': 'text/html; charset=utf-8',
+      'content-disposition': 'attachment; filename="download.html"',
+      'cache-control': 'no-store, private',
+    }
+    if (String(req.url || '').startsWith('/_dsh/zen-remote/file-download')) {
+      if (req.method === 'HEAD') {
+        res.writeHead(200, { ...fileHeaders, 'content-length': String(fileBytes.length) })
+        res.end()
+        return
+      }
+      if (req.headers.range === 'bytes=0-15') {
+        const slice = fileBytes.subarray(0, 16)
+        res.writeHead(206, {
+          ...fileHeaders,
+          'content-range': `bytes 0-15/${fileBytes.length}`,
+          'content-length': String(slice.length),
+        })
+        res.end(slice)
+        return
+      }
+      res.writeHead(200, { ...fileHeaders, 'content-length': String(fileBytes.length) })
+      res.end(fileBytes)
+      return
+    }
+    if (String(req.url || '') === '/attachment.html') {
+      res.writeHead(200, { ...fileHeaders, 'content-length': String(fileBytes.length) })
+      res.end(fileBytes)
+      return
+    }
+    res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('not found')
+  })
+  await new Promise((resolvePromise) => target.listen(0, '127.0.0.1', resolvePromise))
+  const targetPort = target.address().port
+  const gw = startGateway(0, targetPort)
+  t.after(() => stopAll(target, gw.child))
+  const port = await gw.ready
+
+  const getRes = await request(port, { path: '/_dsh/zen-remote/file-download?ticket=abc', headers: { accept: 'text/html' } })
+  assert.strictEqual(getRes.status, 200)
+  assert.deepStrictEqual(getRes.raw, fileBytes, 'GET body must pass through byte-for-byte')
+  assert.strictEqual(getRes.headers['cache-control'], 'no-store, private')
+  assert.ok(!getRes.body.includes('__DSH_PWA__'))
+  assert.ok(!getRes.body.includes('handoff='))
+
+  const headRes = await request(port, { method: 'HEAD', path: '/_dsh/zen-remote/file-download?ticket=abc', headers: { accept: 'text/html' } })
+  assert.strictEqual(headRes.status, 200)
+  assert.strictEqual(headRes.headers['content-length'], String(fileBytes.length), 'HEAD keeps upstream Content-Length')
+  assert.strictEqual(headRes.headers['cache-control'], 'no-store, private')
+  assert.strictEqual(headRes.raw.length, 0)
+
+  const rangeRes = await request(port, {
+    path: '/_dsh/zen-remote/file-download?ticket=abc',
+    headers: { accept: 'text/html', range: 'bytes=0-15' },
+  })
+  assert.strictEqual(rangeRes.status, 206)
+  assert.deepStrictEqual(rangeRes.raw, fileBytes.subarray(0, 16), '206 body must match the requested byte slice')
+  assert.strictEqual(rangeRes.headers['content-range'], `bytes 0-15/${fileBytes.length}`)
+  assert.strictEqual(rangeRes.headers['content-length'], '16')
+  assert.strictEqual(rangeRes.headers['cache-control'], 'no-store, private')
+
+  const attachment = await request(port, { path: '/attachment.html', headers: { accept: 'text/html' } })
+  assert.strictEqual(attachment.status, 200)
+  assert.deepStrictEqual(attachment.raw, fileBytes, 'attachment HTML must pass through untouched')
+  assert.ok(!attachment.body.includes('__DSH_PWA__'))
+  assert.strictEqual(attachment.headers['cache-control'], 'no-store, private')
+})
+
+test('gateway: pwaBoot viaGateway flag and ETag separate local direct pages from paired remote pages', async () => {
+  const graph = {
+    rev: 'via-flag-etag',
+    entries: [
+      { id: 'pkg-a', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111' },
+    ],
+    batches: [
+      { phase: 'application', url: 'plugins/??pkg-a/client.js&rev=e0e0f0f0', rev: 'e0e0f0f0', entries: ['pkg-a'] },
+    ],
+  }
+  const page = '<!doctype html><html><head><link rel="stylesheet" href="/assets/index-abc12345.css"><script>globalThis["__DSH_BOOT__"] = '
+    + JSON.stringify(graph)
+    + '</script><script type="module" src="/assets/index-HashOne1.js"></script></head><body><div id="root"></div></body></html>'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(page)
+  }
+  const local = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html' } })
+  assert.strictEqual(local.status, 200)
+  assert.match(local.body, /window\.__DSH_PWA__\.viaGateway=false/)
+  assert.ok(!local.body.includes('window.__DSH_PWA__.viaGateway=true'))
+  assert.match(local.headers.etag || '', /^W\/"[A-Za-z0-9_-]+"$/)
+
+  const paired = await pairDevice(SHARED_PORT, 'via-flag-phone')
+  const remoteHeaders = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html' }
+  const remote = await request(SHARED_PORT, { path: '/', headers: remoteHeaders })
+  assert.strictEqual(remote.status, 200)
+  assert.match(remote.body, /window\.__DSH_PWA__\.viaGateway=true/)
+  assert.match(remote.headers.etag || '', /^W\/"[A-Za-z0-9_-]+"$/)
+  assert.notStrictEqual(remote.headers.etag, local.headers.etag, 'viaGateway participates in the launch ETag')
+
+  const remoteAgain = await request(SHARED_PORT, { path: '/', headers: remoteHeaders })
+  assert.strictEqual(remoteAgain.headers.etag, remote.headers.etag, 'paired remote ETag stays stable')
+})

@@ -46,6 +46,7 @@ import { ADMIN_ROUTE_PREFIX, admitRejectionCode, createAdminHandler } from './ad
 import type { AdminHandlerOptions, SessionQueryLike } from './admin-routes.js'
 import { CLIENT_ROUTE_PREFIX, createClientHandler } from './client-routes.js'
 import { guardRemoteConnection, responseJson, sameOriginPost } from './http.js'
+import { createFileDownloadBackend, FILE_DOWNLOAD_ROUTE, FILE_TICKET_ROUTE } from './file-download.js'
 import { createDeferredRewindTracker, isBlankSession, isFirstTurnStart, onSessionCreated, restoreBusy } from './share-ops.js'
 import type { AgentStatusLike, TurnBoundaryLike } from './share-ops.js'
 import type { AdminAdmission } from './admin-routes.js'
@@ -3567,6 +3568,24 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         )
       },
     }), 'dsh-mobile-nav: upload route')
+  })
+  // Streaming workspace-file handoff for remote browsers: a short-lived,
+  // Session-bound ticket unlocks a GET/HEAD download route that re-verifies
+  // the workspace boundary and canonical path before streaming bytes.
+  ctx.inject(['webServer', 'sessions', 'connection'], (webCtx) => {
+    const admit = createAdmitFn(webCtx)
+    const fileDownloads = createFileDownloadBackend(webCtx, (req) => admit(req))
+    webCtx.effect(() => () => fileDownloads.dispose(), 'dsh-zen-remote: file downloads cleanup')
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: FILE_TICKET_ROUTE,
+      handler: (req, res) => fileDownloads.handleTicket(req, res),
+    }), 'dsh-zen-remote: file ticket route')
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: FILE_DOWNLOAD_ROUTE,
+      handler: (req, res) => fileDownloads.handleDownload(req, res),
+    }), 'dsh-zen-remote: file download route')
   })
   // Needs only the webServer: the client-config route must exist even in a
   // composition without live sessions — and it is the settings page's

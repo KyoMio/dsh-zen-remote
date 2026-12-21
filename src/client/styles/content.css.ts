@@ -108,9 +108,13 @@ export const CONTENT_CSS = `/* ---------- chat markdown content (< 768px) ------
      out-specifies both upstream and layout.css.ts. */
   /* Pin the tail row's width chain before allowing wrap: with wrap enabled
      the row's intrinsic (shrink-to-fit) width collapses to its widest
-     single icon, taking the whole tail down to ~16px. */
-  [data-chat-flow-kind="turn-tail"] [class$="_root"],
-  [data-chat-flow-kind="turn-tail"] [class$="_actions"] {
+     single icon, taking the whole tail down to ~16px. Anchor the root on the
+     turn-tail owner marker and keep every actions rule below out of delivery
+     cards: a presented file card owns its own _actions slot inside
+     [data-presented-file], where a full-width actions box starves
+     _details / _fileName to zero width. */
+  [data-chat-flow-kind="turn-tail"] [data-turn-tail][class$="_root"],
+  [data-chat-flow-kind="turn-tail"] [class$="_actions"]:not([data-presented-file] *) {
     width: 100%;
   }
   /* height: auto releases the upstream fixed height: calc(28px + …);
@@ -119,7 +123,7 @@ export const CONTENT_CSS = `/* ---------- chat markdown content (< 768px) ------
      wrapped second line must not be cut off vertically; min-height keeps
      the one-line case at the upstream height so nothing shifts when it
      fits. */
-  [data-chat-flow-kind="turn-tail"] [class$="_actions"] {
+  [data-chat-flow-kind="turn-tail"] [class$="_actions"]:not([data-presented-file] *) {
     flex-wrap: wrap;
     row-gap: 2px;
     height: auto !important;
@@ -130,7 +134,7 @@ export const CONTENT_CSS = `/* ---------- chat markdown content (< 768px) ------
      never asked to shrink — when the row is too narrow the entire group
      wraps to the next line instead of compressing the clock inside it.
      max-width keeps an unusually long usage label inside the column. */
-  [data-chat-flow-kind="turn-tail"] [class$="_actions"] [class$="_endInfo"] {
+  [data-chat-flow-kind="turn-tail"] [class$="_actions"]:not([data-presented-file] *) [class$="_endInfo"] {
     flex: none;
     max-width: 100%;
   }
@@ -151,7 +155,7 @@ export const CONTENT_CSS = `/* ---------- chat markdown content (< 768px) ------
   /* DSH 0.3.0 gates the whole actions row of earlier turn tails behind
      [data-actions-reveal="hover"] in hover-capable media; keep it visible on
      the phone width just like the legacy time-hover gate. */
-  [data-actions-reveal="hover"] [class$="_actions"] {
+  [data-actions-reveal="hover"] [class$="_actions"]:not([data-presented-file] *) {
     opacity: 1 !important;
     transition: none !important;
   }
@@ -159,7 +163,7 @@ export const CONTENT_CSS = `/* ---------- chat markdown content (< 768px) ------
      overflow-wrap: anywhere inherited from the top of this block — that is
      the rule that let "18:06" break between digits once its box was
      squeezed. */
-  [data-chat-flow-kind="turn-tail"] [class$="_actions"] [class$="_timeEnd"] {
+  [data-chat-flow-kind="turn-tail"] [class$="_actions"]:not([data-presented-file] *) [class$="_timeEnd"] {
     opacity: 1 !important;
     flex: none !important;
     white-space: nowrap !important;
