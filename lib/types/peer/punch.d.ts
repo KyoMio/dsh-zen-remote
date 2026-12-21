@@ -1,7 +1,7 @@
 /**
  * Peer-gateway UDP path establishment.
- * Three pieces, zero third-party deps (node:dgram / node:os / node:crypto
- * plus `./crypto.js` and `./wire.js` only):
+ * Three pieces, zero third-party deps (node:dgram / node:crypto
+ * plus `./crypto.js`, `./wire.js` and `../network-interfaces.js` only):
  *
  * 1. `collectLanEndpoints()` — enumerate this machine's non-loopback
  *    IPv4 interfaces (RFC1918 plus the 100.64.0.0/10 CGNAT range that
@@ -40,6 +40,7 @@
 import type { Socket as DgramSocket } from 'node:dgram';
 import type { PeerIdentityKeyPair, PeerSessionCiphers } from './crypto.js';
 import type { PeerFrameHeader } from './wire.js';
+import type { NetworkInterfacesDict } from '../network-interfaces.js';
 export declare const STUN_PROBE_DOMAIN = "zr-stun-probe-v1";
 /**
  * Stateless egress fingerprint: IPv4 /24 or IPv6 /48 prefix under the same
@@ -114,6 +115,7 @@ export declare function probeStunNatType(options: {
     timeoutMs?: number;
     socket?: DgramSocket;
     generation?: number;
+    interfaces?: () => NetworkInterfacesDict;
 }): Promise<StunProbeResult>;
 /** Sign a raw message with the node's long-term identity (64-byte sig → 128 hex). Shared with the mux's WS-relayed control envelopes. */
 export declare function ed25519Sign(message: Buffer, identity: PeerIdentityKeyPair): string;
@@ -182,7 +184,7 @@ export interface PeerPunchOptions {
     /** A keepalive PING stayed unanswered for a full `keepAliveMs` cycle —
      *  fires once per consecutive silent tick while a PING is outstanding. */
     onPingUnanswered?: (peerNodeId: string) => void;
-    interfaces?: () => Record<string, ReadonlyArray<LanInterfaceInfo> | undefined>;
+    interfaces?: () => NetworkInterfacesDict;
     onEncryptedFrame?: (header: PeerFrameHeader, plaintext: Uint8Array, rinfo: PunchRemoteInfo) => void;
 }
 type PunchState = 'punching' | 'direct' | 'idle';
@@ -209,6 +211,7 @@ export declare class PeerPunchManager {
     private readonly pingRetryDelayMs;
     private readonly sessions;
     private lanEndpointList;
+    private lastLocalIps;
     private closed;
     private readonly readyPromise;
     constructor(options: PeerPunchOptions);
@@ -216,8 +219,9 @@ export declare class PeerPunchManager {
     private attachPrimarySocket;
     private boundPorts;
     /** This machine's non-loopback IPv4 (and routable IPv6 when bound) addresses
-     *  with our bound ports, enumerated LIVE each call (T4). */
-    lanEndpoints(): string[];
+     *  with our bound ports. Without a prefetched snapshot it enumerates LIVE
+     *  each call; a failed read keeps the last cached list. */
+    lanEndpoints(prefetched?: NetworkInterfacesDict | null): string[];
     /**
      * Start (or restart) the 1000ms priority punch toward a peer: fresh
      * X25519 key, fresh nonce, HELLOs to every candidate endpoint —
@@ -266,6 +270,7 @@ export declare class PeerPunchManager {
     private clearDirectRetryTimer;
     private startDirectChallengeRetry;
     private addCandidate;
+    private safeReadInterfaces;
     private refreshLanEndpoints;
     private socketForFamily;
     private startPunchRounds;

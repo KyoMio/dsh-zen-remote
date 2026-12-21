@@ -21,7 +21,7 @@ import { lstat, mkdir, open, realpath, rename, rm, writeFile } from 'node:fs/pro
 import type { FileHandle } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { homedir, networkInterfaces } from 'node:os'
+import { homedir } from 'node:os'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
@@ -41,6 +41,7 @@ declare module '@deepseek-ai/cordis' {
 }
 import { readFileConfig, resolveConfig, unwrapVolatile, servesRole, connectsRole, classifyVapidSubject, isRoutableVapidSubject, vapidSubjectFromEmail } from './config.js'
 import type { VapidSubjectStatus } from './config.js'
+import { safeNetworkInterfaces } from './network-interfaces.js'
 import { createActivityTracker, createParentIndex, seedParentIndexFromSnapshots, startSweeper, type PersistedSessionSnapshot } from './activity.js'
 import { ADMIN_ROUTE_PREFIX, admitRejectionCode, createAdminHandler } from './admin-routes.js'
 import type { AdminHandlerOptions, SessionQueryLike } from './admin-routes.js'
@@ -1546,7 +1547,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     const currentMode = (): string => getConfig().values.ingressMode
     const detectLanCandidates = (): { ip: string; kind: 'tailscale' | 'lan'; iface: string }[] => {
       try {
-        const nets = networkInterfaces()
+        const nets = safeNetworkInterfaces()
+        if (nets === null) return []
         const tailscale: { ip: string; kind: 'tailscale' | 'lan'; iface: string }[] = []
         const primaryLan: { ip: string; kind: 'tailscale' | 'lan'; iface: string }[] = []
         const bridgeLan: { ip: string; kind: 'tailscale' | 'lan'; iface: string }[] = []

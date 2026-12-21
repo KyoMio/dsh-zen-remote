@@ -28,7 +28,7 @@
 import { randomBytes } from 'node:crypto'
 import { createSocket } from 'node:dgram'
 import type { Socket as DgramSocket } from 'node:dgram'
-import { hostname as osHostname, networkInterfaces } from 'node:os'
+import { hostname as osHostname } from 'node:os'
 
 import {
   computeJoinKeyProof,
@@ -69,6 +69,8 @@ import { PeerEdgeRelay, RelayLineReporter, relayLineKey } from './edge-relay.js'
 import type { RelayEdgeProbe } from './edge-relay.js'
 import { parseHostedPwaGuidance, type HostedPwaGuidance } from '../hosted-pwa/guidance.js'
 import { isHostedFrameBuffer } from '../hosted-pwa/protocol.js'
+import { safeNetworkInterfaces } from '../network-interfaces.js'
+import type { NetworkInterfacesDict } from '../network-interfaces.js'
 
 export type PeerGatewayState =
   | 'unconfigured'
@@ -152,6 +154,8 @@ export interface PeerEngineOptions {
   clock?: { now(): number; setTimeout(fn: () => void, ms: number): unknown; clearTimeout(handle: unknown): void }
   log?: (line: string) => void
   debug?: (line: string) => void
+  /** 测试注入的网卡读取器——生产不传，默认走 safeNetworkInterfaces()。 */
+  networkInterfaces?: () => NetworkInterfacesDict
   /** 直连 RTT 上限（ms）的测试注入通道——生产不接：上限的唯一来源是网关
    *  下发（welcome / network-updated 落 `peerNetwork.peerDirectMaxRttMsFromGateway`）。
    *  解析序 `capFromGateway ?? options.directMaxRttMs?.() ?? 300`；每次样本
@@ -422,6 +426,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   const clock = options.clock ?? realClock
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
   const log = options.log ?? (() => {})
+  const readNetworkInterfaces = (): NetworkInterfacesDict | null => safeNetworkInterfaces(options.networkInterfaces)
   const TRANSIENT_DENIED_REASONS = new Set([
     'gateway storage unavailable',
     'timestamp out of range',
@@ -641,19 +646,22 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: 'key_mismatch' }) } catch {}
   }
 
-  const selfLanIpSignature = (): string => {
+  const selfLanIpSignature = (prefetched?: NetworkInterfacesDict): string => {
     if (punch === null) return ''
     const ips = new Set<string>()
-    for (const ep of punch.lanEndpoints()) {
+    for (const ep of punch.lanEndpoints(prefetched)) {
       const colon = ep.lastIndexOf(':')
       if (colon > 0) ips.add(ep.slice(0, colon))
     }
     return [...ips].sort().join(' ')
   }
 
-  const syncSelfLanKey = (): boolean => {
+  const syncSelfLanKey = (prefetched?: NetworkInterfacesDict | null): boolean => {
     if (punch === null) return false
-    const cur = selfLanIpSignature()
+    if (prefetched === null) return false
+    const nets = prefetched !== undefined ? prefetched : readNetworkInterfaces()
+    if (nets === null) return false
+    const cur = selfLanIpSignature(nets)
     if (lastSelfLanKey === null) {
       lastSelfLanKey = cur
       return false
@@ -712,13 +720,15 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     pluginVersion?: string | null
     startPunch: boolean
     deferMount?: boolean
+    prefetchedNets?: NetworkInterfacesDict | null
   }): void => {
     if (stopped || networkId === null) return
     const nodeId = info.nodeId.toLowerCase()
     if (nodeId === identity.nodeId) return
     clearGoneGrace(nodeId)
     if (mux === null) return
-    const selfLanChanged = syncSelfLanKey()
+    const nets = info.prefetchedNets !== undefined ? info.prefetchedNets : readNetworkInterfaces()
+    const selfLanChanged = syncSelfLanKey(nets)
     const net = readPeerNetwork(stateFile)
     const disabled = net?.disabledNodes?.includes(nodeId) === true
     let member = members.get(nodeId)
@@ -866,7 +876,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
           lanEndpoints: member.lastLanEndpoints,
           ...(member.lastReflexive !== null ? { reflexiveEndpoint: member.lastReflexive } : {}),
         } satisfies PunchPeerInfo)
-        log(`peer engine: beginPunch(${nodeId}) candidates=${member.lastLanEndpoints.length + (member.lastReflexive !== null ? 1 : 0)} ours=${punch.lanEndpoints().length}`)
+        log(`peer engine: beginPunch(${nodeId}) candidates=${member.lastLanEndpoints.length + (member.lastReflexive !== null ? 1 : 0)} ours=${punch.lanEndpoints(nets).length}`)
       } catch (err) {
         log(`peer engine: beginPunch refused for ${nodeId}: ${err instanceof Error ? err.message : String(err)}`)
       }
@@ -1105,11 +1115,25 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         const activeWs = ws
         stopAddressWatch()
         const address = activeWs?.localAddress?.replace(/^::ffff:/, '')
-        const present = () => Object.values(networkInterfaces()).some(interfaces => interfaces?.some(entry => entry.address === address))
-        if (continuity !== null && activeWs !== null && address !== undefined && present()) {
+        const initialNets = readNetworkInterfaces()
+        const addressPresent = (nets: NetworkInterfacesDict): boolean =>
+          Object.values(nets).some((interfaces) => interfaces?.some((entry) => entry.address === address))
+        if (initialNets === null) log('peer engine: networkInterfaces() failed transiently; keeping gateway ws alive until readable')
+        if (continuity !== null && activeWs !== null && address !== undefined && (initialNets === null || addressPresent(initialNets))) {
+          let readFailed = initialNets === null
           addressWatch = setInterval(() => {
-            if (ws === activeWs && !present()) activeWs.abandon()
-            else if (ws === activeWs && gatewayState === 'authorized') syncSelfLanKey()
+            if (ws !== activeWs) return
+            const nets = readNetworkInterfaces()
+            if (nets === null) {
+              if (!readFailed) {
+                readFailed = true
+                log('peer engine: networkInterfaces() failed transiently; keeping gateway ws alive until readable')
+              }
+              return
+            }
+            readFailed = false
+            if (!addressPresent(nets)) activeWs.abandon()
+            else if (gatewayState === 'authorized') syncSelfLanKey(nets)
           }, 500)
           addressWatch.unref()
         }
@@ -1126,7 +1150,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         syncMuxRelayFrameLimit()
         lastWelcomeStun = message['stun'] ?? null
         applyGatewayPeerTuning(message['peerTuning'])
-        syncSelfLanKey()
+        syncSelfLanKey(initialNets)
         const livePeerIds = new Set<string>()
         for (const peer of Array.isArray(message['peers']) ? (message['peers'] as Array<Record<string, unknown>>) : []) {
           if (typeof peer?.nodeId !== 'string' || typeof peer?.publicKeyHex !== 'string') continue
@@ -1143,6 +1167,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
             pluginVersion: parseSemver(peer.pluginVersion)?.normalized ?? null,
             startPunch: !forceRelayFromGateway,
             deferMount: true,
+            prefetchedNets: initialNets,
           })
         }
         for (const existingId of [...members.keys()]) {
@@ -1489,6 +1514,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       // 一关，反射端口就成了黑洞，同机回环与真实 cone NAT 都打不通。
       ...(punchSocket !== undefined ? { socket: punchSocket } : {}),
       timeoutMs: options.stunProbeTimeoutMs ?? 2000,
+      ...(options.networkInterfaces !== undefined ? { interfaces: options.networkInterfaces } : {}),
     })
       .then((result) => {
         if (stopped || epoch !== connEpoch || edgeRelay.generation !== generation) return
@@ -1876,6 +1902,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         ? { pingRetryDelayMs: Math.min(1_500, Math.floor(keepAliveMs * 0.4)) }
         : {}),
       ...(options.punch ?? {}),
+      ...(options.networkInterfaces !== undefined ? { interfaces: options.networkInterfaces } : {}),
       onDirectReady,
       onPunchFallback,
       onDirectLost,

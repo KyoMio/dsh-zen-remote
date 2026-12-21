@@ -32,6 +32,7 @@ import type { PeerRevokedNotice } from '../state-store.js';
 import type { RelayPool } from '../relay-pool.js';
 import type { RelayEdgeProbe } from './edge-relay.js';
 import { type HostedPwaGuidance } from '../hosted-pwa/guidance.js';
+import type { NetworkInterfacesDict } from '../network-interfaces.js';
 export type PeerGatewayState = 'unconfigured' | 'connecting' | 'pending-approval' | 'authorized' | 'mismatch' | 'paused' | 'revoked' | 'incompatible' | 'offline';
 export type PeerMemberState = 'eligible' | 'identity-mismatch' | 'disabled';
 export type PeerMemberPath = 'lan' | 'p2p' | 'relay' | 'blocked' | 'none';
@@ -107,6 +108,8 @@ export interface PeerEngineOptions {
     };
     log?: (line: string) => void;
     debug?: (line: string) => void;
+    /** 测试注入的网卡读取器——生产不传，默认走 safeNetworkInterfaces()。 */
+    networkInterfaces?: () => NetworkInterfacesDict;
     /** 直连 RTT 上限（ms）的测试注入通道——生产不接：上限的唯一来源是网关
      *  下发（welcome / network-updated 落 `peerNetwork.peerDirectMaxRttMsFromGateway`）。
      *  解析序 `capFromGateway ?? options.directMaxRttMs?.() ?? 300`；每次样本

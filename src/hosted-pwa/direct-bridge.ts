@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import http from 'node:http'
 import type net from 'node:net'
-import { networkInterfaces } from 'node:os'
+import { safeNetworkInterfaces } from '../network-interfaces.js'
 import { normalizeIceServerList, normalizeStunServerList, parseIceUrl, type HostedIceServer } from './guidance.js'
 
 interface NdcDataChannel {
@@ -215,7 +215,8 @@ export function isExcludedVirtualInterface(name: string): boolean {
 export function listDesktopDirectHostIps(): string[] {
   const out: string[] = []
   try {
-    const ifaces = networkInterfaces()
+    const ifaces = safeNetworkInterfaces()
+    if (ifaces === null) return []
     for (const [name, entries] of Object.entries(ifaces)) {
       if (!Array.isArray(entries)) continue
       if (isExcludedVirtualInterface(name)) continue

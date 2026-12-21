@@ -1,7 +1,7 @@
 /**
  * Peer-gateway UDP path establishment.
- * Three pieces, zero third-party deps (node:dgram / node:os / node:crypto
- * plus `./crypto.js` and `./wire.js` only):
+ * Three pieces, zero third-party deps (node:dgram / node:crypto
+ * plus `./crypto.js`, `./wire.js` and `../network-interfaces.js` only):
  *
  * 1. `collectLanEndpoints()` — enumerate this machine's non-loopback
  *    IPv4 interfaces (RFC1918 plus the 100.64.0.0/10 CGNAT range that
@@ -40,7 +40,6 @@
 
 import dgram from 'node:dgram'
 import { isIP } from 'node:net'
-import os from 'node:os'
 import { createHash, createPrivateKey, createPublicKey, randomBytes, sign, verify } from 'node:crypto'
 import type { Socket as DgramSocket } from 'node:dgram'
 
@@ -54,6 +53,8 @@ import {
 import type { ParsedPeerHandshakeEnvelope, PeerEphemeralKeyPair, PeerIdentityKeyPair, PeerSessionCiphers } from './crypto.js'
 import { PeerFrameType, decodeFrameHeader, packEncryptedFrame, unpackEncryptedFrame } from './wire.js'
 import type { PeerFrameHeader } from './wire.js'
+import { safeNetworkInterfaces } from '../network-interfaces.js'
+import type { NetworkInterfacesDict } from '../network-interfaces.js'
 
 const NODE_ID_PATTERN = /^[0-9a-f]{8}$/
 const NETWORK_ID_PATTERN = /^[0-9a-fA-F]{16}$/
@@ -351,9 +352,11 @@ export interface StunProbeResult {
   natType: PeerNatType
 }
 
-function isReflexiveIpLocal(ip: string): boolean {
+function isReflexiveIpLocal(ip: string, interfacesReader?: () => NetworkInterfacesDict): boolean {
   if (ip.startsWith('127.')) return true
-  for (const list of Object.values(os.networkInterfaces())) {
+  const nets = safeNetworkInterfaces(interfacesReader)
+  if (nets === null) return false
+  for (const list of Object.values(nets)) {
     for (const entry of list ?? []) {
       if (isIPv4Family(entry.family) && !entry.internal && entry.address === ip) return true
     }
@@ -402,6 +405,7 @@ export async function probeStunNatType(options: {
   timeoutMs?: number
   socket?: DgramSocket
   generation?: number
+  interfaces?: () => NetworkInterfacesDict
 }): Promise<StunProbeResult> {
   const primaryHost = options.primaryHost
   if (typeof primaryHost !== 'string' || primaryHost.length === 0) {
@@ -552,7 +556,7 @@ export async function probeStunNatType(options: {
     const alt = replies.get('alt')
     if (!alt) return { reflexiveEndpoint, natType: 'unknown' }
     if (primary.port !== alt.port) return { reflexiveEndpoint, natType: 'symmetric' }
-    return { reflexiveEndpoint, natType: isReflexiveIpLocal(primary.ip) ? 'public' : 'cone' }
+    return { reflexiveEndpoint, natType: isReflexiveIpLocal(primary.ip, options.interfaces) ? 'public' : 'cone' }
   } finally {
     clearTimeout(timer)
     clearTimeout(retryTimer)
@@ -665,7 +669,7 @@ export interface PeerPunchOptions {
   /** A keepalive PING stayed unanswered for a full `keepAliveMs` cycle —
    *  fires once per consecutive silent tick while a PING is outstanding. */
   onPingUnanswered?: (peerNodeId: string) => void
-  interfaces?: () => Record<string, ReadonlyArray<LanInterfaceInfo> | undefined>
+  interfaces?: () => NetworkInterfacesDict
   onEncryptedFrame?: (header: PeerFrameHeader, plaintext: Uint8Array, rinfo: PunchRemoteInfo) => void
 }
 
@@ -723,10 +727,11 @@ export class PeerPunchManager {
   private recoveringSocket = false
   private socket6: DgramSocket | null = null
   private ownsSocket6 = false
-  private readonly readInterfaces: () => Record<string, ReadonlyArray<LanInterfaceInfo> | undefined>
+  private readonly readInterfaces: (() => NetworkInterfacesDict) | undefined
   private readonly pingRetryDelayMs: number
   private readonly sessions = new Map<string, PunchSession>()
   private lanEndpointList: string[] = []
+  private lastLocalIps: string[] = []
   private closed = false
   private readonly readyPromise: Promise<void>
 
@@ -764,7 +769,6 @@ export class PeerPunchManager {
     }
     this.clock = options.clock ?? realClock
     this.readInterfaces = options.interfaces
-      ?? (() => os.networkInterfaces() as unknown as Record<string, ReadonlyArray<LanInterfaceInfo> | undefined>)
 
     if (options.socket) {
       this.socket = options.socket
@@ -917,12 +921,10 @@ export class PeerPunchManager {
   }
 
   /** This machine's non-loopback IPv4 (and routable IPv6 when bound) addresses
-   *  with our bound ports, enumerated LIVE each call (T4). */
-  lanEndpoints(): string[] {
-    const { port4, port6 } = this.boundPorts()
-    if (port4 > 0) {
-      this.lanEndpointList = collectLanEndpoints(this.readInterfaces(), port4, port6 > 0 ? port6 : undefined)
-    }
+   *  with our bound ports. Without a prefetched snapshot it enumerates LIVE
+   *  each call; a failed read keeps the last cached list. */
+  lanEndpoints(prefetched?: NetworkInterfacesDict | null): string[] {
+    this.refreshLanEndpoints(prefetched)
     return [...this.lanEndpointList]
   }
 
@@ -1192,10 +1194,17 @@ export class PeerPunchManager {
     session.candidates.push(target)
   }
 
-  private refreshLanEndpoints(): void {
+  private safeReadInterfaces(): NetworkInterfacesDict | null {
+    return safeNetworkInterfaces(this.readInterfaces)
+  }
+
+  private refreshLanEndpoints(prefetched?: NetworkInterfacesDict | null): void {
+    const nets = prefetched !== undefined ? prefetched : this.safeReadInterfaces()
+    if (nets === null) return
+    this.lastLocalIps = collectLocalIps(nets)
     const { port4, port6 } = this.boundPorts()
     if (port4 > 0) {
-      this.lanEndpointList = collectLanEndpoints(this.readInterfaces(), port4, port6 > 0 ? port6 : undefined)
+      this.lanEndpointList = collectLanEndpoints(nets, port4, port6 > 0 ? port6 : undefined)
     }
   }
 
@@ -1531,8 +1540,10 @@ export class PeerPunchManager {
     this.clearSessionTimers(session)
     this.startKeepalive(session)
     const endpoint = session.endpoint ?? ''
+    const nets = this.safeReadInterfaces()
+    const localIps = nets !== null ? (this.lastLocalIps = collectLocalIps(nets)) : this.lastLocalIps
     this.options.onDirectReady?.(session.peerNodeId, {
-      mode: classifyPunchEndpoint(endpoint, collectLocalIps(this.readInterfaces())),
+      mode: classifyPunchEndpoint(endpoint, localIps),
       endpoint,
       rttMs: session.rttMs ?? 0,
       ciphers,

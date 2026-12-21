@@ -96,6 +96,7 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 | CI 测试健壮性：禁真实 `<100ms` 微期限、禁 `closeBudgetMs < 300`、POSIX 权限位断言须守卫 `win32`、CI 默认并发 ≤4 / 本地 ≤6 | `test/architecture-guardrails.test.cjs` ⑰ + `scripts/run-tests.mjs` + `docs/testing.md`（`pnpm test`） |
 | 跨平台原子写盘统一走 `src/fs-atomic.ts`，禁止在 `src/` 其他文件裸调 `renameSync` | `test/architecture-guardrails.test.cjs` ⑱（`pnpm test`） |
 | 活跃文档本地文件引用真实存在且未被 `.gitignore` 忽略，`docs/codebase-map.md` 覆盖全部非测试 `src/` 源码 | `test/architecture-guardrails.test.cjs` ⑲（`pnpm test`） |
+| 网卡枚举统一走 `src/network-interfaces.ts` 的 `safeNetworkInterfaces()`，禁止在 `src/` 其他文件直接或经别名调用 `node:os` 的 `networkInterfaces()`（Windows 瞬态 `ERR_SYSTEM_ERROR` 会从定时器逃逸终止宿主进程） | `test/architecture-guardrails.test.cjs` ⑳（`pnpm test`） |
 | 远程访问方法双表同步、插件适配器可插拔 | `test/intercept-core.test.cjs`、`test/adapters-pluggable.test.cjs`（`pnpm test`） |
 | 会话顶栏排版、标签和按钮查找共用 `src/client/compat/conversation-header.ts` 的 `CONVERSATION_HEADER`，提问卡片的 `header` 保留宿主样式 | `test/architecture-guardrails.test.cjs` ③、`test/native-trigger-overlay.test.cjs`（`pnpm test`） |
 | 消息顶部渐隐只由手机前台非空会话顶栏 `::after` 绘制，滚动区禁用遮罩，首页与 PWA 外壳不重复绘制 | `test/architecture-guardrails.test.cjs` ③ 扫描完整样式与 `pwa/app.css`，`test/mobile-css-contracts.test.mjs` 检查位置（`pnpm test`） |

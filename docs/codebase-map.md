@@ -54,6 +54,7 @@
 | `src/fingerprint.ts` | DSH 接口指纹：规范化描述符 → 分组 JSON Schema 哈希，供握手比对 |
 | `src/catalog-compat.ts` | 模型目录 RPC 双端点兼容：按握手 `capabilities` 选择 `models/catalog` 或回退旧 `session/modelCatalog`，仅对明确缺端点错误回退 |
 | `src/fs-atomic.ts` | 跨平台原子写盘单源：`atomicWriteFileSync` 与 `renameWithRetrySync` 对 Windows 临时占用错误（EPERM/EACCES/EBUSY）重试；`src/` 其他文件禁止裸 `renameSync`（护栏 ⑱） |
+| `src/network-interfaces.ts` | 跨平台安全网卡枚举单源：`safeNetworkInterfaces()` 捕获 Windows `ERR_SYSTEM_ERROR` 等瞬态故障并返回 `null`（与真实空表 `{}` 区分）；`src/` 其他文件禁止直接或经别名调用 `networkInterfaces()`（护栏 ⑳） |
 | `src/invoke-binary.ts` | `v1/invoke` 二进制结果线上标记（`$zr-u8`）编解码，`INVOKE_BINARY_RESULT_METHODS` 两端共用单表 |
 | `src/official-pairing-origin.ts` | 官方配对源解析（`ZR_OFFICIAL_PAIRING_ORIGIN` 覆写，`none`/`off` 关闭）；公开仓文档不展开默认值 |
 | `src/owner-peer.ts` | DSH 0.2.1-alpha.3 起为插件自身网关调用解析 owner Peer（缓存 `createPeer`，回退 `browserPeer`） |
