@@ -30,6 +30,22 @@
 
 <p align="center">
   <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/01-mobile-pwa-zh-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/01-mobile-pwa-zh-light.webp">
+    <img src="docs/images/showcase/01-mobile-pwa-zh-light.webp" alt="离开电脑，手机主屏独立 PWA 即开即用直连 DeepSeek Harness 工作区" width="920">
+  </picture>
+</p>
+
+| 放心锁屏 · 提醒按需推送 | 多个远程工作区 · 尽在原生客户端 |
+| --- | --- |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/02-lockscreen-push-zh-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/02-lockscreen-push-zh-light.webp"><img src="docs/images/showcase/02-lockscreen-push-zh-light.webp" alt="系统级锁屏推送直达手机，点开独立 PWA 处理工具授权审批"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/03-native-remote-workspaces-zh-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/03-native-remote-workspaces-zh-light.webp"><img src="docs/images/showcase/03-native-remote-workspaces-zh-light.webp" alt="多台远端主机工作区直接挂入官方 DeepSeek Harness 原生客户端侧边栏"></picture> |
+
+| 连上远端 · 本地插件照常用 | 一扫即连 · 无需公网配置 |
+| --- | --- |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/04-remote-workspace-plugins-zh-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/04-remote-workspace-plugins-zh-light.webp"><img src="docs/images/showcase/04-remote-workspace-plugins-zh-light.webp" alt="切到远程工作区后本地终端、代码编辑与 Git 面板继续直接可用"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/05-scan-and-go-zh-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/05-scan-and-go-zh-light.webp"><img src="docs/images/showcase/05-scan-and-go-zh-light.webp" alt="扫码即连独立 PWA 工作区，免公网 IP，直连优先且受限时自动加密中转"></picture> |
+
+<p align="center">
+  <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/arch-mesh-zh-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/images/arch-mesh-zh-light.png">
     <img src="docs/images/arch-mesh-zh-light.png" alt="dsh-zen-remote 节点虚拟组网与三角色架构" width="920">
@@ -63,11 +79,16 @@
 
 </details>
 
+<details>
+<summary>展开查看移动端原始界面截图（390×844 视口）</summary>
+
 | 手机会话列表 | 手机会话页 | 会话信息卡 | 配对页 |
 | --- | --- | --- | --- |
 | ![会话列表主屏](assets/home.png) | ![会话页](assets/session.png) | ![会话信息卡](assets/info.png) | ![配对页](assets/pairing.png) |
 
 > 手机端截图为 390×844 浅色视口；网关控制台、移动端界面与配对页均自适应深浅主题。
+
+</details>
 
 ---
 

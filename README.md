@@ -30,6 +30,22 @@
 
 <p align="center">
   <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/01-mobile-pwa-en-dark.webp">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/01-mobile-pwa-en-light.webp">
+    <img src="docs/images/showcase/01-mobile-pwa-en-light.webp" alt="dsh-zen-remote standalone mobile PWA connected to desktop DeepSeek Harness workspaces" width="920">
+  </picture>
+</p>
+
+| Lock-Screen Web Push | Multi-Machine Native Sidebar |
+| --- | --- |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/02-lockscreen-push-en-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/02-lockscreen-push-en-light.webp"><img src="docs/images/showcase/02-lockscreen-push-en-light.webp" alt="System lock-screen Web Push notification opening tool approval inside mobile PWA"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/03-native-remote-workspaces-en-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/03-native-remote-workspaces-en-light.webp"><img src="docs/images/showcase/03-native-remote-workspaces-en-light.webp" alt="Multiple remote workspaces mounted directly into the official DeepSeek Harness native sidebar"></picture> |
+
+| Local Plugins on Remote Workspaces | Scan to Open · Zero Port Setup |
+| --- | --- |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/04-remote-workspace-plugins-en-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/04-remote-workspace-plugins-en-light.webp"><img src="docs/images/showcase/04-remote-workspace-plugins-en-light.webp" alt="Local terminal, code editor, and Git panels working seamlessly on remote workspaces"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/showcase/05-scan-and-go-en-dark.webp"><source media="(prefers-color-scheme: light)" srcset="docs/images/showcase/05-scan-and-go-en-light.webp"><img src="docs/images/showcase/05-scan-and-go-en-light.webp" alt="Scan-to-open mobile PWA with direct-first and encrypted relay fallback without public IP setup"></picture> |
+
+<p align="center">
+  <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/arch-mesh-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/images/arch-mesh-light.png">
     <img src="docs/images/arch-mesh-light.png" alt="dsh-zen-remote Peer Mesh and Three-Role Architecture" width="920">
@@ -63,11 +79,16 @@
 
 </details>
 
+<details>
+<summary>Raw Mobile UI Screenshots (390×844 viewport)</summary>
+
 | Mobile session list | Mobile session view | Session info card | Pairing page |
 | --- | --- | --- | --- |
 | ![Session list home](assets/home.png) | ![Session page](assets/session.png) | ![Session info card](assets/info.png) | ![Pairing page](assets/pairing.png) |
 
 > Mobile screenshots show a 390×844 viewport in the light theme; both light and dark themes are supported across the gateway console, mobile UI, and pairing page.
+
+</details>
 
 ---
 
