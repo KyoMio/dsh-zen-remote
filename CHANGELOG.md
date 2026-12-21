@@ -3,6 +3,36 @@
 This file tracks user-visible changes (Compatibility / Added / Improved / Fixed), mirrored into each GitHub Release body (English first, Chinese second, from this release onward). Older releases are archived in [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases).
 本文件记录用户可感知的变化，自本版本起采用英文在前、中文在后的双语格式；更早归档见 [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases)。
 
+## 3.1.6（2026-12-21）
+
+### English
+
+#### Added
+
+- **Share and save remote files on mobile**: download remote files directly to your phone or use the system share sheet to send or open them in other apps.
+
+#### Fixed
+
+- Fixed DSH unexpectedly exiting on Windows when VPN or network connections briefly change ([#99](https://github.com/KyoMio/dsh-zen-remote/issues/99)).
+- Fixed occasional disconnects when the system clock changes.
+- Fixed missing file titles on mobile deliverable cards and sideways page shifts when tapping near the right edge.
+- Fixed remote browsers accidentally opening local desktop dialogs when tapping computer-only file or folder actions.
+
+---
+
+### 中文
+
+#### 新增
+
+- **手机端支持分享与保存远程文件**：可将远程文件直接下载到手机，或调起系统分享菜单转发、用其他应用打开。
+
+#### 修复
+
+- 修复 Windows 下切换 VPN 或网络变动瞬间可能导致 DSH 意外退出的问题（[#99](https://github.com/KyoMio/dsh-zen-remote/issues/99)）。
+- 修复系统时间变动时可能误判掉线的问题。
+- 修复手机端交付物卡片不显示文件名，以及点屏幕右侧时页面偶尔横向偏移的问题。
+- 修复远程浏览器点击「打开文件」「在文件夹中显示」等电脑端操作时，误在电脑上弹窗的问题。
+
 ## 3.1.5（2026-12-19）
 
 ### English
