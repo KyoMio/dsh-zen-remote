@@ -2,7 +2,7 @@
  * Loaded on every device that isn't explicitly marked "desktop"
  * (`html:not([data-lan-device="desktop"])`). A real phone paired through the
  * gateway defaults to kind "auto" — which never gets a `data-lan-device`
- * attribute at all (see lib/lan-gate-server.cjs) — so gating on the literal
+ * attribute at all (see lan-gate-server.cjs) — so gating on the literal
  * `[data-lan-device="phone"]` value (only set when an admin manually flips a
  * device to "phone") meant these patches never actually applied on a real
  * phone. `:not([data-lan-device="desktop"])` matches both "no attribute" and

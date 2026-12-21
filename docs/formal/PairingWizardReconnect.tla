@@ -10,7 +10,7 @@
 (*   - src/client-data/remote-status.ts (sendNetworkHint online gate)      *)
 (*   - src/client-routes.ts (CLIENT_NETWORK_HINT_ROUTE probe-before-rest.) *)
 (*   - src/relay-client.ts (probeHealth orthogonal to state, networkRest.) *)
-(*   - lib/lan-gate-server.cjs (server.on('upgrade') auth + TOCTOU recheck)*)
+(*   - lan-gate-server.cjs (server.on('upgrade') auth + TOCTOU recheck)    *)
 (***************************************************************************)
 EXTENDS Integers, TLC
 

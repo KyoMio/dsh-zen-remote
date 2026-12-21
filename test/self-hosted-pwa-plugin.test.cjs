@@ -26,7 +26,7 @@ async function waitForPort(port, host = '127.0.0.1', timeoutMs = 5000) {
   throw new Error(`port ${host}:${port} not listening within ${timeoutMs}ms`)
 }
 
-const GATEWAY_SCRIPT = path.join(__dirname, '..', 'lib', 'lan-gate-server.cjs')
+const GATEWAY_SCRIPT = path.join(__dirname, '..', 'lan-gate-server.cjs')
 const PROTOCOL_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'protocol.js')).href
 const SPLICE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'splice-client.js')).href
 const MANAGER_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'manager.js')).href

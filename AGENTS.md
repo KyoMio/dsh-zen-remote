@@ -6,7 +6,7 @@
 
 ```sh
 pnpm install
-pnpm build     # tsc host + tsc client + build-client.mjs → lib/（产物入库：改 src 必须重跑并提交 lib/）
+pnpm build     # 清理并编译 lib/（tsc host + tsc client + build-client.mjs → lib/；产物不入 Git，仅随 npm 发包构建）
 pnpm verify    # 两个 tsconfig 的 --noEmit + scripts/check-orphan-lib.mjs 死产物门禁 + scripts/check-excuse-comments.mjs 注释门禁
 pnpm test      # scripts/run-tests.mjs 全量 test/*.test.{cjs,mjs} + 文档版本一致性检查；ZR_TEST_CONCURRENCY=2 可低并发压测
 node --test test/<file>                                         # 主仓单文件
@@ -14,7 +14,7 @@ pnpm --dir gateway-server verify && pnpm --dir gateway-server build && pnpm --di
 node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文件
 ```
 
-完成判据：改动 src 后 build 产物已随提交入库、verify 与 test 全绿；动了 `gateway-server/` 就单独跑完它的三件套。
+完成判据：改动 src 后重跑 build、verify 与 test 全绿；动了 `gateway-server/` 就单独跑完它的三件套。
 
 ## 按任务找入口
 
@@ -37,7 +37,7 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 
 ### 产物与构建
 
-- **`lib/` 是产物，不手改**：改 `src/` → `pnpm build` → 提交 `lib/`。死产物门禁由 `scripts/check-orphan-lib.mjs` 强制（报错自带 `git rm` 精确命令）。
+- **`lib/` 是构建产物，不入 Git、不手改**：改 `src/` → 跑 `pnpm build`（先经 `scripts/clean-build.mjs` 清旧产物再重建 `lib/`，供本地 `pnpm test`、`link:` 联调与 `prepack` 发包使用，不纳入版本库）；手写维护的网关服务端脚本位于根目录 `lan-gate-server.cjs`。`scripts/check-orphan-lib.mjs` 仍挂在 `pnpm verify` 中拦截本地残留的过期产物。
 - **`gateway-server/` 不进发布包**：`package.json` 的 `files` 白名单刻意不含它，主仓 `pnpm build`/`pnpm verify` 不构建网关子包；但 `.github/workflows/gateway-ci.yml` 会先构建主仓 `lib/` 以供 `gateway-server/test/peer-client-e2e.test.mjs` 导入 `../../lib/`，主仓 `test/peer-edge-relay.test.mjs` 也会读取网关源码做协议一致性校验。严禁 `git add -f` 被 `.gitignore` 忽略的设计 / 原型 / 过程文档（网关子包下的设计稿、原型目录与产品/设计文档，以及本地规划笔记）。
 
 ### 进程与安全边界
@@ -71,7 +71,7 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 
 | 规则 | 机器执行位置（触发方式） |
 | --- | --- |
-| `lib/` 与源码严格一一对应，无孤儿产物 | `scripts/check-orphan-lib.mjs`（`pnpm verify`） |
+| `lib/` 与源码严格一一对应，无残留过期产物 | `scripts/check-orphan-lib.mjs`（`pnpm verify`） |
 | 禁止借口类注释、死 `eslint-disable`、`@ts-ignore`/`@ts-nocheck`/无理由 `@ts-expect-error` 与生产站点词汇（扫描覆盖 `.css`） | `scripts/check-excuse-comments.mjs`（`pnpm verify`）+ `test/architecture-guardrails.test.cjs` ⑥（`pnpm test`） |
 | 生产代码评审过程噪音零容忍，存量工单/轮次标注只降不升 | `scripts/check-excuse-comments.mjs` + `scripts/comment-noise-baseline.json`（`pnpm verify`） |
 | 非测试 `src/` 文件进入 `tsconfig` 编译闭包 | `test/architecture-guardrails.test.cjs` ①（`pnpm test`） |

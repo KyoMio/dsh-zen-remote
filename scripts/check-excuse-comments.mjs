@@ -2,7 +2,7 @@
 // 本文件负责：注释治理守卫——扫描仓内源码注释，禁止新增借口注释、死注释与站点词。
 // 挂在 npm run verify 末尾：任何违规非零退出，报错必带精确修复指引。
 // 检查项：
-//   1. 借口注释——治理范围内（src/ gateway-server/ pwa/ test/ scripts/ bin/ 根 *.mjs 及手写 lib/lan-gate-server.cjs）
+//   1. 借口注释——治理范围内（src/ gateway-server/ pwa/ test/ scripts/ bin/ 及根入口 *.mjs/*.cjs）
 //      的注释中禁止出现两族借口：
 //        族 A「临时/绕路」：hack / workaround / 权宜 / TODO / FIXME / XXX 关键词，
 //          以及中文「临时」按后续字符形态区分借口（跟标点/接续词）与定语（临时文件/临时 URL）；
@@ -16,7 +16,7 @@
 //   3. 死 ESLint 禁用注释——全扫描范围禁止 eslint-disable：本仓未安装 ESLint，任何这类注释都不生效。
 //   4. TS 抑制注释——禁止 @ts-ignore / @ts-nocheck；@ts-expect-error 必须同行写出理由。
 //   5. 评审过程噪音——仅生产代码文件（src/ pwa/ bin/ gateway-server/src/、根入口 lan-gate.mjs /
-//      dsh-push.mjs、.css.ts 与 *-css.ts 模板样式模块，以及手写 lib/lan-gate-server.cjs）：
+//      lan-gate-server.cjs / dsh-push.mjs、.css.ts 与 *-css.ts 模板样式模块）：
 //      零容忍外部评审与内部过程自白词；工单编号前缀与评审轮次标注走只降不升的棘轮基线
 //      （scripts/comment-noise-baseline.json），新文件必须为 0，既有文件只减不增。
 // 不负责：类型检查（tsc 的事）、运行行为（test/ 的事）、注释语义是否值得保留（评审的事）。
@@ -33,8 +33,6 @@ const SCANNED_EXTS = ['.ts', '.tsx', '.mts', '.mjs', '.cjs', '.js', '.css'];
 // dist 与 lib 同理是编译产物（gateway-server/dist 由子包 tsc 生成且被 .gitignore 排除），
 // 产物里的注释随源码裁决，不重复扫。
 const EXCLUDED_DIRS = new Set(['node_modules', 'lib', 'dist', 'assets', 'screenshots']);
-// 静态架构护栏扫描 scripts/ 下的连续网关文件名字符串，故此处拼接声明。
-const HAND_MAINTAINED_FILES = ['lib/' + 'lan-gate' + '-server.cjs'];
 const EXCLUDED_FILES = new Set([
   // 本守卫自身含关键词字面量，永远豁免
   'scripts/check-excuse-comments.mjs',
@@ -312,10 +310,10 @@ const TS_NOCHECK_RE = /@ts-nocheck\b/;
 const TS_EXPECT_ERROR_RE = /@ts-expect-error\b/;
 
 const PRODUCTION_NOISE_PREFIXES = ['src/', 'pwa/', 'bin/', 'gateway-server/src/'];
-const PRODUCTION_ROOT_ENTRIES = ['lan-gate.mjs', 'dsh-push.mjs'];
+// 静态架构护栏扫描 scripts/ 下的连续网关文件名字符串，故此处拼接声明。
+const PRODUCTION_ROOT_ENTRIES = ['lan-gate.mjs', 'lan-gate' + '-server.cjs', 'dsh-push.mjs'];
 function isProductionCodeFile(rel) {
-  return HAND_MAINTAINED_FILES.includes(rel)
-    || PRODUCTION_ROOT_ENTRIES.includes(rel)
+  return PRODUCTION_ROOT_ENTRIES.includes(rel)
     || PRODUCTION_NOISE_PREFIXES.some((prefix) => rel.startsWith(prefix));
 }
 
@@ -519,13 +517,6 @@ function main() {
     if (EXCLUDED_FILES.has(rel) || seen.has(rel)) continue;
     seen.add(rel);
     files.push([rel, full]);
-  }
-  for (const rel of HAND_MAINTAINED_FILES) {
-    const full = join(root, rel);
-    if (!EXCLUDED_FILES.has(rel) && !seen.has(rel) && existsSync(full)) {
-      seen.add(rel);
-      files.push([rel, full]);
-    }
   }
   files.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 

@@ -180,7 +180,7 @@ test('fs-atomic: atomicWriteFileSync writes bytes and enforces mode on POSIX', a
 })
 
 test('lan-gate-server.cjs defines inline renameWithRetrySync and uses it in writeRuntimePort and saveState', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'lib', 'lan-gate-server.cjs'), 'utf8')
+  const src = fs.readFileSync(path.join(__dirname, '..', 'lan-gate-server.cjs'), 'utf8')
   assert.match(src, /function renameWithRetrySync\(srcPath, destPath\)/u)
   assert.match(src, /renameWithRetrySync\(tmp, runtimePortFile\(\)\)/u)
   assert.match(src, /renameWithRetrySync\(tmp, sf\)/u)

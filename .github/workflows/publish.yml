@@ -35,10 +35,6 @@ jobs:
 
       - run: pnpm build
 
-      # lib/ 是入库产物：tag 里的产物必须与 src 重新构建的结果一致，
-      # 防止「改了 src 忘了重跑 build 就打 tag」发出旧代码。
-      - run: git diff --exit-code -- lib
-
       - run: pnpm verify
 
       - run: pnpm test

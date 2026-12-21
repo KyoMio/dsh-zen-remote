@@ -91,7 +91,7 @@
 | `src/wizard/` | 设置向导后端：`src/wizard/routes.ts`（经 via 网关拒止墙，护栏 ④ 行为测试）、`src/wizard/binary.ts`、`src/wizard/binary-io.ts`、`src/wizard/caddy.ts`、`src/wizard/caddy-process.ts`、`src/wizard/cloudflare.ts`、`src/wizard/cloudflared.ts`、`src/wizard/probe.ts`、`src/wizard/proxy-snippets.ts`、`src/wizard/source-detect.ts`、`src/wizard/status.ts`、`src/wizard/token-store.ts`、`src/wizard/tunnel-orchestrator.ts`、`src/wizard/verify.ts` |
 | `src/hosted-pwa/` | 托管 PWA 引擎：`src/hosted-pwa/csr.ts` 密钥材料与 CSR、`src/hosted-pwa/direct-bridge.ts` WebRTC 直连与 ICE 边界、`src/hosted-pwa/guidance.ts` ICE 规范化、`src/hosted-pwa/manager.ts` 分配与证书管理、`src/hosted-pwa/protocol.ts` 隧道帧协议、`src/hosted-pwa/splice-client.ts` 拼接客户端 |
 | `lan-gate.mjs` | 网关子插件入口（host 角色加载）：只 spawn + 生命周期，共享密钥与 `LAN_GATE_TARGET_PROTOCOL` 经它进子进程，并消费监听端口回调 |
-| `lib/lan-gate-server.cjs` | 网关本体（独立 Node 子进程，stdlib + `web-push`）：设备角色、标记头与共享密钥、desktop-client 只放行中继前缀、`0o600` 原子写盘与 `.corrupt.*` 备份、900s 上传超时放宽、`https:` 上游与 `<DSH_HOME>/lan-gate-runtime.json` 实际端口探测 |
+| `lan-gate-server.cjs` | 网关本体（独立 Node 子进程，stdlib + `web-push`）：设备角色、标记头与共享密钥、desktop-client 只放行中继前缀、`0o600` 原子写盘与 `.corrupt.*` 备份、900s 上传超时放宽、`https:` 上游与 `<DSH_HOME>/lan-gate-runtime.json` 实际端口探测 |
 | `dsh-push.mjs` | 推送子插件（与网关一起加载）：回合结束推送 + `push_notify` 工具；动态从 `<DSH_HOME>/lan-gate-runtime.json` 读实际端口并校验 `pid` 存活；`onTurnEnd` 前置短路资格/去抖，`resolveSessionName` 优先经 `ctx.reflect.get('sessionProjections')` 直读并支持 `''` 负缓存（仅非空 `session/title` 覆写），开摘要时与 `turnSummary` 复用单次 `evs` |
 | `bin/zen-remote.mjs` + `src/cli/**` → `lib/cli/` | CLI `dsh-zen-remote`：插件进程内 0600 IPC socket 服务端与客户端、防遮蔽配置写入（`src/cli/config-writer.ts`）、双语 i18n（`src/cli/args.ts` / `src/cli/i18n.ts`）、`src/cli/peer-oauth.ts`（经宿主 IPC 复用水合与静默续签并区分瞬态网络错）、`status`/`host *`/`client *`/`peer *` 子命令、`setup` 三步向导与角色切换联动（`src/cli/command-setup.ts`）、多 profile 安装与 DSH 自动拉起（`src/cli/bootstrap.ts`）；全部经 IPC 驱动插件进程，CLI 绝不 spawn caddy / cloudflared |
 | `gateway-server/` | 独立中继网关与 Web 控制台子包——不进发布包、独立三件套与流水线，细则见 AGENTS.md 硬约束与 `gateway-server/README.md`：虚拟网络管理、五态成员准入（`pending`/`authorized`/`paused`/`mismatch`/`revoked`）、双端口 UDP STUN 协调、零知识 E2EE 中转（网关无私钥只路由密文帧）、PID-1 热更新守护（`gateway-server/src/bootstrap.ts`）与版本检查/校验解包/空闲调度模块（`gateway-server/src/update/archive.ts`、`gateway-server/src/update/version.ts`、`gateway-server/src/update/update-manager.ts`）、Docker 交付 |
@@ -108,7 +108,8 @@
 | `pwa/manifest.json`、`pwa/sw.js`、`pwa/inject.js`、`pwa/direct-client.js`、`pwa/offline.html`、`pwa/touch-gestures.js`、`pwa/app.css`、`pwa/icons/` | 壳级 PWA 资产：manifest / service worker / 注入脚本 / 直连客户端 / 离线页 / 手势 / 壳级 CSS / 图标（CSS 分工铁律见 AGENTS.md） |
 | `test/*.test.cjs` + `test/*.test.mjs` + `test/helpers/*.cjs` | 主仓统一 `node:test` 测试集（分层归属与铁律见 AGENTS.md 测试规范） |
 | `scripts/run-tests.mjs` | 自适应并发测试运行器：按 `ZR_TEST_CONCURRENCY`（默认 `CI` 下 `min(availableParallelism(), 4)`、本地 `min(availableParallelism(), 6)`）驱动 `node --test` |
-| `scripts/check-orphan-lib.mjs` | 死产物门禁：比对 `lib/` 与源码产物，报错附精确 `git rm` 命令（挂 `pnpm verify`） |
+| `scripts/clean-build.mjs` | 跨平台清理 `lib/` 与 `.client-build/`（`pnpm build` 入口步骤，防止本地残留过期编译产物） |
+| `scripts/check-orphan-lib.mjs` | 本地死产物门禁：比对 `lib/` 与源码产物，拦截未清理的过期产物（挂 `pnpm verify`） |
 | `scripts/check-excuse-comments.mjs` | 注释治理门禁：借口注释、生产站点词（支持仓外词表注入）、死 `eslint-disable`、TS 抑制注释与评审过程噪音棘轮（挂 `pnpm verify`） |
 | `scripts/comment-noise-baseline.json` | 生产代码存量工单/评审轮次标注上限基线（只降不升，归零移出） |
 | `scripts/sync-doc-version.mjs` | 同步根 `gatewayVersion` 与两份 README 依赖示例版本；`--check` 漏同步报错，`npm version` 期间告警网关 tag/提交 |

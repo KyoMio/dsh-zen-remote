@@ -13,7 +13,7 @@ export const name = 'dsh-zen-remote-gateway'
 export const inject = ['subprocess', 'connection', 'webServer']
 
 const here = dirname(fileURLToPath(import.meta.url))
-const serverFile = join(here, 'lib', 'lan-gate-server.cjs')
+const serverFile = join(here, 'lan-gate-server.cjs')
 
 const CONFIG_ENV = {
   port: 'LAN_GATE_PORT',
@@ -226,7 +226,7 @@ export function apply(ctx, config) {
       })
       if (timer) {
         // 子进程输出读两拍（T17b-fix）：1.5s 的一拍是老习惯，但网关遇到端口
-        // 被占会在同端口重试最多约 3 秒（lib/lan-gate-server.cjs），最终的
+        // 被占会在同端口重试最多约 3 秒（lan-gate-server.cjs），最终的
         // `falling back to port N` / `listening on …:N` 都可能晚于它——桌面
         // 端不写日志文件，这条 console 是用户看到网关最终端口的唯一出口。
         // 所以 4.5s 再读一拍增量：用上一拍返回的 nextOffset 继续 readFrom

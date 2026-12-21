@@ -879,8 +879,7 @@ test('⑤ apply() must not snapshot-destructure volatile config (AST-level)', ()
 // ---------------------------------------------------------------------------
 // ⑥ 开源主仓脱敏守卫。敏感词表在下面的 SENSITIVE 里用拼接构造——本文件
 // 自己不含明文敏感词，因此也不需要路径豁免；按大小写不敏感扫描所有 git
-// 跟踪文件（含手工维护的 lib/lan-gate-server.cjs，仅跳过 tsc/esbuild
-// 再生产物）。
+// 跟踪文件（含根目录手写的 lan-gate-server.cjs，跳过 tsc/esbuild 再生产物）。
 // ---------------------------------------------------------------------------
 const OFFICIAL_ORIGIN_KW = 'console.' + 'zen-remote' + '.com'
 const OFFICIAL_ORIGIN_ALLOWLIST = new Set([
@@ -906,7 +905,7 @@ test('⑥ no production-site or ops-route vocabulary in the open-source repo', (
   const offenders = []
   const unreadable = []
   for (const f of tracked) {
-    if (f !== 'lib/lan-gate-server.cjs' && /^(lib|\.client-build)\//.test(f)) continue
+    if (/^(lib|\.client-build)\//.test(f)) continue
     let buf
     try {
       buf = fs.readFileSync(path.join(root, f))
@@ -982,7 +981,7 @@ function scanIosPwaMetaViolations(entries) {
       label: 'apple-mobile-web-app-status-bar-style / black-translucent',
       re: /(?:apple-mobile-web-app-status-bar-style|black-translucent)/i,
       allowChunk: (file, lineText, rawLine) =>
-        (file === 'lib/lan-gate-server.cjs' && /\bAPPLE_META_RE\b/.test(rawLine)) ||
+        (file === 'lan-gate-server.cjs' && /\bAPPLE_META_RE\b/.test(rawLine)) ||
         (file === 'src/client/debug.ts' && rawLine.includes("querySelector('meta[name=\"apple-mobile-web-app-status-bar-style\"]')")),
     },
     {
@@ -1011,7 +1010,7 @@ test('⑦ iOS standalone PWA meta invariants (no black-translucent or viewport-f
   // Negative proof: catch past regressions from commits 4227c027 and 3856dd05.
   const pastRegressions = [
     {
-      file: 'lib/lan-gate-server.cjs',
+      file: 'lan-gate-server.cjs',
       text: "const APPLE_META = '<meta name=\"apple-mobile-web-app-status-bar-style\" content=\"black-translucent\">'",
     },
     {
@@ -1019,7 +1018,7 @@ test('⑦ iOS standalone PWA meta invariants (no black-translucent or viewport-f
       text: "if (viewport !== null) viewport.content = 'width=device-width, initial-scale=1, viewport-fit=cover'",
     },
     {
-      file: 'lib/lan-gate-server.cjs',
+      file: 'lan-gate-server.cjs',
       text: "const VIEWPORT_META = '<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">'",
     },
     {
@@ -1031,7 +1030,7 @@ test('⑦ iOS standalone PWA meta invariants (no black-translucent or viewport-f
   assert.strictEqual(detected.length, 4, `expected scanner to catch all 4 past regressions, got: ${JSON.stringify(detected)}`)
 
   const runtimeFiles = [
-    'lib/lan-gate-server.cjs',
+    'lan-gate-server.cjs',
     ...walk(path.join(root, 'pwa'))
       .filter((f) => /\.(?:html|js)$/.test(f))
       .map((f) => `pwa/${f}`),
@@ -1465,7 +1464,7 @@ function scanPwaColdStartInvariants({ swText, lanGateText, injectText, iconFiles
 
   const bootScriptMatch = /function bootShellScript[\s\S]*?return '<script>[\s\S]*?\n\}/.exec(lanGateText)
   if (!bootScriptMatch || !bootScriptMatch[0].includes('data-dsh-boot')) {
-    offenders.push('lib/lan-gate-server.cjs bootShellScript 的 isUiReady 必须跳过 [data-dsh-boot] 过渡节点直到实界面挂载')
+    offenders.push('lan-gate-server.cjs bootShellScript 的 isUiReady 必须跳过 [data-dsh-boot] 过渡节点直到实界面挂载')
   }
 
   const bootCssMatch = /const BOOT_SHELL_CSS\s*=\s*\[([\s\S]*?)\]\.join/.exec(lanGateText)
@@ -1474,7 +1473,7 @@ function scanPwaColdStartInvariants({ swText, lanGateText, injectText, iconFiles
   const bootZ = bootZMatch ? Number(bootZMatch[1]) : NaN
   const hintZ = hintZMatch ? Number(hintZMatch[1]) : NaN
   if (!Number.isFinite(bootZ) || !Number.isFinite(hintZ) || bootZ <= hintZ) {
-    offenders.push(`lib/lan-gate-server.cjs #dsh-zen-boot z-index (${bootZ}) 必须严格高于 pwa/inject.js 通知卡 z-index (${hintZ})`)
+    offenders.push(`lan-gate-server.cjs #dsh-zen-boot z-index (${bootZ}) 必须严格高于 pwa/inject.js 通知卡 z-index (${hintZ})`)
   }
 
   return offenders
@@ -1519,7 +1518,7 @@ test('⑪ only the mobile home owns the launch list, with no placeholder rows', 
 
 test('⑪ PWA cold-start invariants (all pwa/icons precached, NAV_CACHE base/accept hygiene, boot splash gating)', () => {
   const realSw = read('pwa/sw.js')
-  const realLanGate = read('lib/lan-gate-server.cjs')
+  const realLanGate = read('lan-gate-server.cjs')
   const realInject = read('pwa/inject.js')
   const iconFiles = fs.readdirSync(path.join(root, 'pwa', 'icons')).filter((f) => !f.startsWith('.')).sort()
   assert.ok(iconFiles.includes('badge.svg') && iconFiles.includes('icon.svg'))
@@ -1950,7 +1949,7 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname are defined onl
 //    public line-scoped telemetry API.
 // ---------------------------------------------------------------------------
 test('⑮ KMN-39/41 VAPID hot IPC, hosted ICE isolation, and public mux telemetry wiring', () => {
-  const gatewaySrc = read('lib', 'lan-gate-server.cjs')
+  const gatewaySrc = read('lan-gate-server.cjs')
   for (const needle of [
     'function vapidSubjectStatus()',
     "if (pathname === '/lan-gate/vapid-subject')",
@@ -1972,7 +1971,7 @@ test('⑮ KMN-39/41 VAPID hot IPC, hosted ICE isolation, and public mux telemetr
     'LAN_GATE_VAPID_SUBJECT_EXPLICIT',
     'EXPLICIT_USER_VAPID',
   ]) {
-    assert.ok(gatewaySrc.includes(needle), `lib/lan-gate-server.cjs missing ${needle}`)
+    assert.ok(gatewaySrc.includes(needle), `lan-gate-server.cjs missing ${needle}`)
   }
   assert.ok(!gatewaySrc.includes('hostedObj.iceServers = HOSTED_ICE_SERVERS'), 'pwaBoot must never embed TURN credentials')
   const indexSrc = read('src', 'index.ts')
@@ -2032,7 +2031,7 @@ test('⑯ KMN-39/35 built-in VAPID default wiring and PWA reminder/WebView/iOS c
   assert.ok(localesSrc.includes('built-in default contact'))
   assert.equal(localesSrc.includes('Apple 可接受'), false, 'the missing-subject copy must describe the fallback, not claim Apple rejects it')
 
-  const gatewaySrc = read('lib', 'lan-gate-server.cjs')
+  const gatewaySrc = read('lan-gate-server.cjs')
   assert.ok(gatewaySrc.includes("webviewEscCopyHint: '如果无法自动复制，请长按上方链接手动复制：'"))
   assert.ok(gatewaySrc.includes("webviewEscCopyHint: 'If copying fails, long-press the link above to copy it manually:'"))
   assert.equal(gatewaySrc.includes('长按下方链接手动复制'), false, 'WebView hint must point at the link above it')

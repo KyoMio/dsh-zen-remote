@@ -354,7 +354,7 @@ test('评审过程噪音：生产文件的 Codex / Must-Fix / KMN 轮次标注�
     [FIXTURE_GATEWAY_TS, '// PC-01: legacy ticket\n'],
     [FIXTURE_GATEWAY_TS, '// PG-12: later\n'],
     [FIXTURE_BIN_MJS, '// MF-07: probe\n'],
-    ['lib/lan-gate-server.cjs', '// 总工 裁决\n'],
+    ['lan-gate-server.cjs', '// 总工 裁决\n'],
   ]) {
     const hits = scanSource(rel, src)
     assert.ok(
@@ -463,9 +463,9 @@ test('TSX 泛型箭头不遮蔽后续注释：真实 MobileHome / GatewayWizard 
   assert.ok(gwHits.some((h) => h.rule === 'review-process-noise' && h.line === 11))
 })
 
-test('生产入口 lan-gate.mjs 与 dsh-push.mjs 纳入评审过程噪音门禁', async () => {
+test('生产入口 lan-gate.mjs、lan-gate-server.cjs 与 dsh-push.mjs 纳入评审过程噪音门禁', async () => {
   const { scanSource } = await loadScanner()
-  for (const rel of ['lan-gate.mjs', 'dsh-push.mjs']) {
+  for (const rel of ['lan-gate.mjs', 'lan-gate-server.cjs', 'dsh-push.mjs']) {
     const hits = scanSource(rel, '#!/usr/bin/env node\n// Must-Fix #12\n// KMN-40: legacy\n')
     assert.ok(
       hits.some((h) => h.rule === 'review-process-noise' && h.line === 2),

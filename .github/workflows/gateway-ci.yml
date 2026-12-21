@@ -7,7 +7,7 @@ on:
     paths:
       - 'gateway-server/**'
       - 'src/**'
-      - 'lib/**'
+      - 'lan-gate-server.cjs'
       - '.github/workflows/gateway-ci.yml'
   workflow_dispatch:
 
@@ -42,11 +42,10 @@ jobs:
           node-version: 24
           cache: pnpm
 
-      - name: Install and verify root build artifacts
+      - name: Install and build root artifacts
         run: |
           pnpm install --frozen-lockfile
           pnpm build
-          git diff --exit-code -- lib
 
       - name: Install, verify, build, and test gateway-server
         env:
