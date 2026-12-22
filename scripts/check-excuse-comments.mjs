@@ -67,7 +67,7 @@ function scriptKindForPath(fileName, jsxFallback) {
 }
 
 function parseSourceFile(fileName, src, jsxFallback = false) {
-  return ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, true, scriptKindForPath(fileName, jsxFallback));
+  return ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, false, scriptKindForPath(fileName, jsxFallback));
 }
 
 function isCssTemplateModule(rel) {
@@ -84,46 +84,59 @@ function templateChunkBounds(node, sf, src) {
 }
 
 function extractJsCommentsFromSourceFile(sf, src) {
-  const ranges = new Map();
-  const protectedRanges = [];
-  const addRanges = (list) => {
-    if (!list) return;
-    for (const range of list) ranges.set(range.pos, range);
-  };
+  const opaqueRanges = [];
   const protect = (start, end) => {
-    if (start < end) protectedRanges.push([start, end]);
+    if (start < end) opaqueRanges.push([start, end]);
   };
   const visit = (node) => {
     if (ts.isJsxText(node)) {
-      protect(node.getStart(sf), node.end);
-    } else if (ts.isStringLiteral(node)) {
-      protect(node.getStart(sf) + 1, node.end - 1);
+      protect(node.pos, node.end);
     } else if (
-      ts.isNoSubstitutionTemplateLiteral(node)
+      ts.isStringLiteral(node)
+      || ts.isNoSubstitutionTemplateLiteral(node)
       || ts.isTemplateHead(node)
       || ts.isTemplateMiddle(node)
       || ts.isTemplateTail(node)
+      || node.kind === ts.SyntaxKind.RegularExpressionLiteral
     ) {
-      const bounds = templateChunkBounds(node, sf, src);
-      if (bounds) protect(bounds[0], bounds[1]);
-    } else if (node.kind === ts.SyntaxKind.RegularExpressionLiteral) {
-      protect(node.getStart(sf) + 1, node.end - 1);
+      // Protect the full literal token including delimiters so adjacent comments
+      // (such as `/foo//*\nTODO\n*/` or `/foo///TODO`) start cleanly at `node.end`.
+      protect(node.getStart(sf), node.end);
     }
-    addRanges(ts.getLeadingCommentRanges(src, node.pos));
-    addRanges(ts.getTrailingCommentRanges(src, node.end));
-    for (const child of node.getChildren(sf)) visit(child);
+    ts.forEachChild(node, visit);
   };
-  visit(sf);
-  const isProtected = (pos) => protectedRanges.some(([start, end]) => pos >= start && pos < end);
+  ts.forEachChild(sf, visit);
+  if (opaqueRanges.length > 1) opaqueRanges.sort((a, b) => a[0] - b[0]);
+
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, sf.languageVariant);
   const out = [];
-  for (const range of [...ranges.values()].sort((a, b) => a.pos - b.pos)) {
-    if (isProtected(range.pos)) continue;
-    const isBlock = range.kind === ts.SyntaxKind.MultiLineCommentTrivia;
-    const text = src.slice(range.pos + 2, isBlock ? range.end - 2 : range.end);
-    const startLine = sf.getLineAndCharacterOfPosition(range.pos).line + 1;
-    const endLine = sf.getLineAndCharacterOfPosition(Math.max(range.pos, range.end - 1)).line + 1;
-    out.push({ kind: isBlock ? 'block' : 'line', startLine, endLine, text });
+  const scanGap = (gapStart, gapEnd) => {
+    if (gapStart >= gapEnd) return;
+    const nextLine = src.indexOf('//', gapStart);
+    const nextBlock = src.indexOf('/*', gapStart);
+    if ((nextLine === -1 || nextLine >= gapEnd) && (nextBlock === -1 || nextBlock >= gapEnd)) return;
+    scanner.setText(src, gapStart, gapEnd - gapStart);
+    while (true) {
+      const token = scanner.scan();
+      if (token === ts.SyntaxKind.EndOfFileToken) break;
+      if (token === ts.SyntaxKind.SingleLineCommentTrivia || token === ts.SyntaxKind.MultiLineCommentTrivia) {
+        const pos = scanner.getTokenPos();
+        const end = scanner.getTextPos();
+        const isBlock = token === ts.SyntaxKind.MultiLineCommentTrivia;
+        const text = src.slice(pos + 2, isBlock ? end - 2 : end);
+        const startLine = sf.getLineAndCharacterOfPosition(pos).line + 1;
+        const endLine = sf.getLineAndCharacterOfPosition(Math.max(pos, end - 1)).line + 1;
+        out.push({ kind: isBlock ? 'block' : 'line', startLine, endLine, text });
+      }
+    }
+  };
+
+  let cursor = 0;
+  for (const [start, end] of opaqueRanges) {
+    if (start > cursor) scanGap(cursor, start);
+    if (end > cursor) cursor = end;
   }
+  if (cursor < src.length) scanGap(cursor, src.length);
   return out;
 }
 
@@ -135,6 +148,7 @@ function extractJsCommentsFromSourceFile(sf, src) {
  * @returns {Array<{ kind: 'line'|'block', startLine: number, endLine: number, text: string }>}
  */
 export function extractComments(src, { jsx = true } = {}) {
+  if (!src.includes('//') && !src.includes('/*')) return [];
   const fileName = jsx ? 'inline.tsx' : 'inline.ts';
   return extractJsCommentsFromSourceFile(parseSourceFile(fileName, src, jsx), src);
 }
@@ -171,14 +185,15 @@ function extractTemplateCssComments(sf, src) {
         }
       }
     }
-    for (const child of node.getChildren(sf)) visit(child);
+    ts.forEachChild(node, visit);
   };
-  visit(sf);
+  ts.forEachChild(sf, visit);
   return out;
 }
 
 function extractFileComments(rel, src) {
   if (rel.endsWith('.css')) return extractCssComments(src);
+  if (!src.includes('//') && !src.includes('/*')) return [];
   const jsx = rel.endsWith('.tsx') || rel.endsWith('.jsx');
   const sf = parseSourceFile(rel, src, jsx);
   const jsComments = extractJsCommentsFromSourceFile(sf, src);
@@ -438,17 +453,12 @@ export function loadCommentNoiseBaseline(root) {
   return baseline;
 }
 
-/**
- * 扫描一个文件的注释违规。返回违规数组。
- * @param {string} rel 相对仓根路径（仅用于报告）
- * @param {string} src 文件内容
- * @param {{ baseline?: Record<string, number> }} [options]
- */
-export function scanSource(rel, src, options = {}) {
+function scanSourceDetailed(rel, src, options = {}) {
   const baseline = options.baseline || {};
   const violations = [];
   const comments = extractFileComments(rel, src);
   const legacyNoise = [];
+  const isProd = isProductionCodeFile(rel);
   for (const c of comments) {
     if (ESLINT_DISABLE_RE.test(c.text)) {
       violations.push({
@@ -469,7 +479,7 @@ export function scanSource(rel, src, options = {}) {
         message: '注释里禁止点名生产部署的具体站点域名。站点/部署事实属于运维侧文档，不进源码注释。',
       });
     }
-    if (isProductionCodeFile(rel)) {
+    if (isProd) {
       const body = commentBodyForReview(c);
       if (ZERO_TOLERANCE_REVIEW_PATTERNS.some((re) => re.test(body))) {
         violations.push({
@@ -492,28 +502,31 @@ export function scanSource(rel, src, options = {}) {
       }
     }
   }
-  return violations;
+  return { violations, legacyNoiseCount: legacyNoise.length };
 }
 
-function parseRootArg(argv) {
-  const idx = argv.indexOf('--root');
-  if (idx !== -1 && argv[idx + 1]) return resolve(argv[idx + 1]);
-  return defaultRoot;
+/**
+ * 扫描一个文件的注释违规。返回违规数组。
+ * @param {string} rel 相对仓根路径（仅用于报告）
+ * @param {string} src 文件内容
+ * @param {{ baseline?: Record<string, number> }} [options]
+ */
+export function scanSource(rel, src, options = {}) {
+  return scanSourceDetailed(rel, src, options).violations;
 }
 
-function main() {
-  const root = parseRootArg(process.argv);
-  let baseline;
-  try {
-    baseline = loadCommentNoiseBaseline(root);
-  } catch (err) {
-    console.error(`✗ check-excuse-comments: ${err.message}`);
-    process.exit(1);
-  }
+/**
+ * 扫描整个目录并返回结构化结果（单次解析每个文件，含棘轮基线校验）。
+ * @param {{ root?: string }} [options]
+ * @returns {{ ok: boolean, filesScanned: number, violations: Array<{ file: string, line: number, rule: string, message: string }> }}
+ */
+export function runCheck({ root = defaultRoot } = {}) {
+  const resolvedRoot = resolve(root);
+  const baseline = loadCommentNoiseBaseline(resolvedRoot);
   const files = [];
   const seen = new Set();
-  for (const full of walk(root)) {
-    const rel = relative(root, full).split('\\').join('/');
+  for (const full of walk(resolvedRoot)) {
+    const rel = relative(resolvedRoot, full).split('\\').join('/');
     if (EXCLUDED_FILES.has(rel) || seen.has(rel)) continue;
     seen.add(rel);
     files.push([rel, full]);
@@ -526,14 +539,14 @@ function main() {
     let src;
     try { src = readFileSync(full, 'utf8'); } catch { continue; }
     scannedRels.add(rel);
-    violations.push(...scanSource(rel, src, { baseline }));
+    const { violations: fileViolations, legacyNoiseCount } = scanSourceDetailed(rel, src, { baseline });
+    violations.push(...fileViolations);
     if (isProductionCodeFile(rel) && Object.prototype.hasOwnProperty.call(baseline, rel)) {
-      const actual = countLegacyReviewNoise(rel, src);
       const cap = baseline[rel];
-      if (actual < cap) {
+      if (legacyNoiseCount < cap) {
         violations.push({
           file: rel, line: 1, rule: 'review-process-noise',
-          message: `存量基线高于当前实际（${actual} < ${cap}）：棘轮只降不升，请下调 scripts/comment-noise-baseline.json 中该文件的上限${actual === 0 ? '；已清理归 0 的文件直接移出基线' : ''}。`,
+          message: `存量基线高于当前实际（${legacyNoiseCount} < ${cap}）：棘轮只降不升，请下调 scripts/comment-noise-baseline.json 中该文件的上限${legacyNoiseCount === 0 ? '；已清理归 0 的文件直接移出基线' : ''}。`,
         });
       }
     }
@@ -547,14 +560,37 @@ function main() {
     }
   }
 
-  if (violations.length) {
-    console.error(`✗ check-excuse-comments: ${violations.length} 处违规`);
-    for (const v of violations) {
+  return {
+    ok: violations.length === 0,
+    filesScanned: files.length,
+    violations,
+  };
+}
+
+function parseRootArg(argv) {
+  const idx = argv.indexOf('--root');
+  if (idx !== -1 && argv[idx + 1]) return resolve(argv[idx + 1]);
+  return defaultRoot;
+}
+
+function main() {
+  const root = parseRootArg(process.argv);
+  let result;
+  try {
+    result = runCheck({ root });
+  } catch (err) {
+    console.error(`✗ check-excuse-comments: ${err.message}`);
+    process.exit(1);
+  }
+
+  if (!result.ok) {
+    console.error(`✗ check-excuse-comments: ${result.violations.length} 处违规`);
+    for (const v of result.violations) {
       console.error(`  ${v.file}:${v.line} [${v.rule}] ${v.message}`);
     }
     process.exit(1);
   }
-  console.log(`✓ check-excuse-comments: ${files.length} files scanned, 0 violations`);
+  console.log(`✓ check-excuse-comments: ${result.filesScanned} files scanned, 0 violations`);
 }
 
 if (process.argv[1] && process.argv[1].endsWith('check-excuse-comments.mjs') && !process.argv.includes('--lib-only')) {

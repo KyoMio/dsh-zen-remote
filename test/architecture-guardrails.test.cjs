@@ -36,6 +36,18 @@ function scriptKindFor(filePath) {
   return ts.ScriptKind.JS
 }
 
+// Cache only standalone read-only ts.createSourceFile parses; never share
+// SourceFile instances across distinct ts.createProgram compilations.
+const standaloneSourceFileCache = new Map()
+
+function getCachedSourceFile(filePath, text) {
+  const cached = standaloneSourceFileCache.get(filePath)
+  if (cached && cached.text === text) return cached.sf
+  const sf = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true, scriptKindFor(filePath))
+  standaloneSourceFileCache.set(filePath, { text, sf })
+  return sf
+}
+
 function lineOf(sourceFile, node) {
   return sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1
 }
@@ -50,20 +62,26 @@ function programClosure(configPath) {
   const configFile = ts.readConfigFile(configPath, ts.sys.readFile)
   assert.ok(!configFile.error, `无法读取 ${configPath}`)
   const parsed = ts.parseJsonConfigFileContent(configFile.config, ts.sys, path.dirname(configPath))
-  const prog = ts.createProgram(parsed.fileNames, parsed.options)
+  const prog = ts.createProgram(parsed.fileNames, {
+    ...parsed.options,
+    skipLibCheck: true,
+    skipDefaultLibCheck: true,
+    noLib: true,
+    types: [],
+  })
   const out = new Set()
+  const sourceFiles = new Map()
   for (const sf of prog.getSourceFiles()) {
     if (prog.isSourceFileFromExternalLibrary(sf) || prog.isSourceFileDefaultLibrary(sf)) continue
     const rel = path.relative(root, sf.fileName).split('\\').join('/')
     if (rel.startsWith('..') || rel.startsWith('node_modules/')) continue
     out.add(rel)
+    sourceFiles.set(rel, sf)
   }
-  return out
+  return { closure: out, sourceFiles }
 }
 
-function collectModuleSpecifiers(filePath) {
-  const text = read(filePath)
-  const sf = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true, scriptKindFor(filePath))
+function collectModuleSpecifiersFromSourceFile(sf) {
   const specifiers = []
   const visit = (node) => {
     if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
@@ -80,9 +98,14 @@ function collectModuleSpecifiers(filePath) {
   return specifiers
 }
 
+function collectModuleSpecifiers(filePath, existingSourceFile = null) {
+  const sf = existingSourceFile ?? getCachedSourceFile(filePath, read(filePath))
+  return collectModuleSpecifiersFromSourceFile(sf)
+}
+
 test('① every non-test src file is inside a tsconfig program closure', () => {
-  const hostClosure = programClosure(path.join(root, 'tsconfig.json'))
-  const clientClosure = programClosure(path.join(root, 'tsconfig.client.json'))
+  const { closure: hostClosure, sourceFiles: hostSourceFiles } = programClosure(path.join(root, 'tsconfig.json'))
+  const { closure: clientClosure } = programClosure(path.join(root, 'tsconfig.client.json'))
   const closure = new Set([...hostClosure, ...clientClosure])
   const uncovered = srcFiles.filter((f) => !closure.has(f))
   assert.deepEqual(
@@ -101,7 +124,7 @@ test('① every non-test src file is inside a tsconfig program closure', () => {
   const missingHostClientData = []
   for (const hostFile of hostEntryFiles) {
     if (!fs.existsSync(path.join(root, hostFile))) continue
-    for (const spec of collectModuleSpecifiers(hostFile)) {
+    for (const spec of collectModuleSpecifiers(hostFile, hostSourceFiles.get(hostFile) ?? null)) {
       const match = /(?:^|\/)(?:lib\/)?client-data\/([^/'"]+?)(?:\.(?:[cm]?js|ts))?$/.exec(spec)
       if (!match) continue
       const target = `src/client-data/${match[1]}.ts`
@@ -130,7 +153,9 @@ test('② only lan-gate.mjs may reference the lan-gate-server module', () => {
     .filter((f) => f !== 'lan-gate.mjs' && f !== 'scripts/lan-gate.mjs')
 
   for (const f of scanFiles) {
-    const sf = ts.createSourceFile(f, read(f), ts.ScriptTarget.Latest, true, scriptKindFor(f))
+    const raw = read(f)
+    if (!raw.includes('lan-gate-server')) continue
+    const sf = getCachedSourceFile(f, raw)
     const isCssFile = f.endsWith('.css.ts')
     const visit = (node) => {
       if (
@@ -1879,10 +1904,13 @@ const SHARED_HELPER_HOMES = {
 // 观察结束后把它也改为从 src/plain-object.ts 导入，并删掉这条豁免。
 const SHARED_HELPER_PENDING = new Set(['src/intercept.ts#isPlainObject'])
 
+const SHARED_HELPER_NAMES = Object.keys(SHARED_HELPER_HOMES)
+
 function scanSharedHelperDefinitions(files) {
   const offenders = []
   for (const { file, text } of files) {
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    if (!SHARED_HELPER_NAMES.some((name) => text.includes(name))) continue
+    const sf = getCachedSourceFile(file, text)
     const visit = (node) => {
       let name = null
       if (ts.isFunctionDeclaration(node) && node.name) name = node.name.text
@@ -2127,7 +2155,7 @@ function isMicroDeadlineContext(node) {
 }
 
 function parseTestHygieneSource(file, text) {
-  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+  const sf = getCachedSourceFile(file, text)
   return { file, text, lines: text.split('\n'), sf }
 }
 
@@ -2491,6 +2519,7 @@ function findDateNowSource(node, seen = new Set()) {
 function scanShortRealDeadlines(files) {
   const offenders = []
   for (const { file, text } of files) {
+    if (!/Date\s*\.\s*now\b/.test(text)) continue
     const { sf, lines } = parseTestHygieneSource(file, text)
     const reported = new Set()
     const visit = (node) => {
@@ -2531,6 +2560,7 @@ function scanShortRealDeadlines(files) {
 function scanNarrowCloseBudgets(files) {
   const offenders = []
   for (const { file, text } of files) {
+    if (!text.includes('closeBudgetMs')) continue
     const { sf } = parseTestHygieneSource(file, text)
     const visit = (node) => {
       if (ts.isPropertyAssignment(node)) {
@@ -2609,6 +2639,7 @@ function isAssertCallExpression(call) {
 function scanBarePosixModeAssertions(files) {
   const offenders = []
   for (const { file, text } of files) {
+    if (!/0[oO][0-7]+/.test(text)) continue
     const { sf } = parseTestHygieneSource(file, text)
     const modeVars = new Set()
     const collectModeVars = (node) => {
@@ -2974,7 +3005,8 @@ function scanBareRenameSyncViolations(files) {
   const offenders = []
   for (const { file, text } of files) {
     if (file === 'src/fs-atomic.ts') continue
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    if (!text.includes('renameSync')) continue
+    const sf = getCachedSourceFile(file, text)
     const { renameAliases } = collectFsRenameBindings(sf)
     const visit = (node) => {
       if (ts.isCallExpression(node)) {
@@ -3929,7 +3961,8 @@ function scanBareNetworkInterfacesViolations(files) {
   const offenders = []
   for (const { file, text } of files) {
     if (file === 'src/network-interfaces.ts') continue
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    if (!text.includes('networkInterfaces') && !text.includes('node:os')) continue
+    const sf = getCachedSourceFile(file, text)
     const rootScope = createNetworkScope(null)
     const ctx = {
       offenders,
