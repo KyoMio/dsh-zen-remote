@@ -90,6 +90,11 @@ export interface DownloadEntry {
   name: string
 }
 
+export interface ShareDeliveryOptions {
+  /** Checked before the share panel and at every download boundary. */
+  isCancelled?: () => boolean
+}
+
 /**
  * The `<a download>` fallback, as one paced sequence (review 07+08 cleanup —
  * previously tripled across this module and the debug preview's export):
@@ -97,21 +102,25 @@ export interface DownloadEntry {
  * consecutive clicks spaced 300ms apart so browsers do not coalesce or block
  * them. A single entry is simply one click with no pause.
  */
-export async function downloadBlobSequence(entries: readonly DownloadEntry[]): Promise<void> {
+export async function downloadBlobSequence(entries: readonly DownloadEntry[], options?: ShareDeliveryOptions): Promise<void> {
   for (const [index, entry] of entries.entries()) {
+    if (options?.isCancelled?.()) return
     const url = URL.createObjectURL(entry.blob)
     const anchor = document.createElement('a')
     anchor.href = url
     anchor.download = entry.name
     anchor.click()
     window.setTimeout(() => URL.revokeObjectURL(url), 10_000)
-    if (index < entries.length - 1) await new Promise((resolve) => window.setTimeout(resolve, 300))
+    if (index < entries.length - 1) {
+      await new Promise((resolve) => window.setTimeout(resolve, 300))
+      if (options?.isCancelled?.()) return
+    }
   }
 }
 
 /** The `<a download>` fallback: one paced click per file. */
-async function downloadFiles(files: readonly File[]): Promise<void> {
-  await downloadBlobSequence(files.map((file) => ({ blob: file, name: file.name })))
+async function downloadFiles(files: readonly File[], options?: ShareDeliveryOptions): Promise<void> {
+  await downloadBlobSequence(files.map((file) => ({ blob: file, name: file.name })), options)
 }
 
 /**
@@ -121,10 +130,14 @@ async function downloadFiles(files: readonly File[]): Promise<void> {
  * seconds of rasterizing spent the click's transient activation — falls
  * through to downloads rather than discarding the finished PNGs.
  */
-export async function deliverShareImages(slices: readonly RasterizedSlice[], title: string): Promise<ShareDeliveryMethod> {
+export async function deliverShareImages(
+  slices: readonly RasterizedSlice[],
+  title: string,
+  options?: ShareDeliveryOptions,
+): Promise<ShareDeliveryMethod> {
   const base = sanitizeShareFileName(title)
   const files = slices.map((slice, index) => new File([slice.blob], shareSliceFileName(base, index), { type: 'image/png' }))
-  return deliverFiles(files)
+  return deliverFiles(files, options)
 }
 
 /**
@@ -132,25 +145,32 @@ export async function deliverShareImages(slices: readonly RasterizedSlice[], tit
  * the system share panel, or a single download where the Web Share API is
  * missing/refusing — never a file sequence.
  */
-export async function deliverShareImage(png: Blob, title: string): Promise<ShareDeliveryMethod> {
+export async function deliverShareImage(
+  png: Blob,
+  title: string,
+  options?: ShareDeliveryOptions,
+): Promise<ShareDeliveryMethod> {
   const base = sanitizeShareFileName(title)
-  return deliverFiles([new File([png], shareImageFileName(base), { type: 'image/png' })])
+  return deliverFiles([new File([png], shareImageFileName(base), { type: 'image/png' })], options)
 }
 
 /** Shared delivery tail: share panel, else one paced download per file. */
-async function deliverFiles(input: readonly File[]): Promise<ShareDeliveryMethod> {
+async function deliverFiles(input: readonly File[], options?: ShareDeliveryOptions): Promise<ShareDeliveryMethod> {
   const files = [...input]
   const nav = typeof navigator === 'undefined' ? undefined : (navigator as NavigatorWithShare)
   if (typeof nav?.canShare === 'function' && typeof nav.share === 'function' && nav.canShare({ files })) {
+    if (options?.isCancelled?.()) return 'cancelled'
     try {
       await nav.share({ files })
       return 'shared'
     } catch (err) {
       if (isAbortError(err)) return 'cancelled'
-      await downloadFiles(files)
+      if (options?.isCancelled?.()) return 'cancelled'
+      await downloadFiles(files, options)
       return 'downloaded'
     }
   }
-  await downloadFiles(files)
+  if (options?.isCancelled?.()) return 'cancelled'
+  await downloadFiles(files, options)
   return 'downloaded'
 }

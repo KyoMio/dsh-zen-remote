@@ -16,7 +16,7 @@ export const FOCUSABLE_SELECTOR = [
 
 interface TrapEntry {
   readonly id: number
-  readonly container: HTMLElement | null
+  readonly containerRef: RefObject<HTMLElement | null>
 }
 
 let nextTrapId = 1
@@ -112,10 +112,13 @@ export function useFocusTrap(
   } = options
 
   const onEscapeRef = useRef(onEscape)
-  onEscapeRef.current = onEscape
 
   const escapeDisabledRef = useRef(escapeDisabled)
-  escapeDisabledRef.current = escapeDisabled
+
+  useEffect(() => {
+    onEscapeRef.current = onEscape
+    escapeDisabledRef.current = escapeDisabled
+  }, [onEscape, escapeDisabled])
 
   useEffect(() => {
     if (!active || typeof document === 'undefined') return
@@ -127,7 +130,7 @@ export function useFocusTrap(
         ? activeElOnMount
         : null
 
-    const entry: TrapEntry = { id: nextTrapId++, container }
+    const entry: TrapEntry = { id: nextTrapId++, containerRef }
     activeTraps.push(entry)
 
     if (container !== null) {
@@ -198,9 +201,23 @@ export function useFocusTrap(
       if (typeof document.removeEventListener === 'function') {
         document.removeEventListener('keydown', onKeyDown)
       }
+      const wasTopmost = isTopmostTrap(entry)
       removeTrap(entry)
-      if (restoreFocus && previousFocus !== null && previousFocus.isConnected !== false) {
+      if (!wasTopmost || !restoreFocus) return
+      if (previousFocus !== null && previousFocus.isConnected !== false && !isHiddenOrInert(previousFocus, document.body)) {
         safeFocus(previousFocus)
+        return
+      }
+      const nextTop = activeTraps[activeTraps.length - 1]
+      const nextContainer = nextTop?.containerRef.current ?? null
+      if (nextContainer === null || nextContainer.isConnected === false) return
+      const nextFocusables = getFocusableElements(nextContainer)
+      const first = nextFocusables[0]
+      if (first !== undefined) {
+        safeFocus(first)
+      } else {
+        if (!nextContainer.hasAttribute('tabindex')) nextContainer.setAttribute('tabindex', '-1')
+        safeFocus(nextContainer)
       }
     }
   }, [containerRef, active, restoreFocus, initialFocusRef])

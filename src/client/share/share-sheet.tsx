@@ -118,7 +118,9 @@ export function ShareRangeSheet({ busy, onConfirm, onClose, t }: ShareRangeSheet
   const [reduced] = useState(prefersReducedMotion)
   const sheetRef = useRef<HTMLDivElement>(null)
 
-  useFocusTrap(sheetRef, { active: true, onEscape: onClose })
+  // While an export runs every control is disabled, so Escape must not cancel
+  // it either: the sheet stays put until the pipeline settles.
+  useFocusTrap(sheetRef, { active: true, onEscape: onClose, escapeDisabled: busy })
 
   const enter = reduced ? undefined : 'dsh-mobile-nav-sheet-up .22s var(--ds-ease-out, ease-in-out)'
   const fade = reduced ? undefined : 'dsh-mobile-nav-fade .18s var(--ds-ease-out, ease-in-out)'

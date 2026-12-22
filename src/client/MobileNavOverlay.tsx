@@ -44,6 +44,17 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
   const [fabVisible, setFabVisible] = useState(false)
   const drawerPrevFocusRef = useRef<HTMLElement | null>(null)
   const drawerWasOpenRef = useRef(false)
+  const drawerTabIndexRef = useRef<HTMLElement | null>(null)
+
+  // Focus fallback: a drawer with nothing tabbable gets a tabindex="-1" so it
+  // can take focus. Take that attribute back the moment the drawer closes, the
+  // tablet range ends, or this component unmounts — widening past 1023px must
+  // leave the host sidebar exactly as it was found.
+  const releaseDrawerTabIndex = (): void => {
+    const node = drawerTabIndexRef.current
+    drawerTabIndexRef.current = null
+    if (node !== null) node.removeAttribute('tabindex')
+  }
 
   useLayoutEffect(() => {
     if (!mobile) {
@@ -104,6 +115,7 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
     if (!tablet) {
       drawerWasOpenRef.current = false
       drawerPrevFocusRef.current = null
+      releaseDrawerTabIndex()
       return
     }
     if (open) {
@@ -122,7 +134,10 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
           if (first !== undefined) {
             first.focus()
           } else {
-            if (!drawer.hasAttribute('tabindex')) drawer.setAttribute('tabindex', '-1')
+            if (!drawer.hasAttribute('tabindex')) {
+              drawer.setAttribute('tabindex', '-1')
+              drawerTabIndexRef.current = drawer
+            }
             drawer.focus()
           }
         }
@@ -137,6 +152,7 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
         document.querySelector<HTMLElement>('[data-mobile-nav="fab"]')?.focus()
       }
     }
+    return releaseDrawerTabIndex
   }, [tablet, open])
 
   useEffect(() => {

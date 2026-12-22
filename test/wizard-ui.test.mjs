@@ -1446,6 +1446,8 @@ function createComponentHarness(t, opts) {
   const dispose = () => {
     if (disposed) return
     disposed = true
+    if (childHooks !== null) cleanupHooks(childHooks)
+    cleanupHooks(mainHooks)
     for (const cleanup of cleanups) cleanup?.()
     globalThis.fetch = savedFetch
     globalThis.setInterval = savedSetInterval
@@ -1455,17 +1457,46 @@ function createComponentHarness(t, opts) {
   }
   t.after(dispose)
 
-  const states = []
-  const refs = []
-  const memos = []
-  const effects = []
-  const callbacks = []
-  let hookIdx = 0
+  const makeHooks = () => ({
+    states: [],
+    refs: [],
+    memos: [],
+    effects: [],
+    callbacks: [],
+    ids: [],
+    cleanups: [],
+    hookIdx: 0,
+  })
+  const mainHooks = makeHooks()
+  let childHooks = null
+  let activeHooks = mainHooks
   let dirty = false
   const depsChanged = (prev, next) => {
     if (prev === undefined || next === undefined) return true
     if (prev.length !== next.length) return true
     return next.some((v, i) => !Object.is(v, prev[i]))
+  }
+  const renderWithHooks = (hooks, render) => {
+    activeHooks = hooks
+    hooks.hookIdx = 0
+    const result = render()
+    activeHooks = mainHooks
+    return result
+  }
+  const flushHooks = (hooks) => {
+    for (let i = 0; i < hooks.effects.length; i++) {
+      if (!hooks.effects[i]?.shouldRun) continue
+      hooks.effects[i].shouldRun = false
+      hooks.cleanups[i]?.()
+      hooks.cleanups[i] = hooks.effects[i].fn()
+    }
+  }
+  const cleanupHooks = (hooks) => {
+    for (let i = 0; i < hooks.cleanups.length; i++) {
+      hooks.cleanups[i]?.()
+      hooks.cleanups[i] = null
+    }
+    for (const effect of hooks.effects) if (effect) effect.shouldRun = false
   }
   const SwitchStub = (props) => ({ type: 'SwitchStub', props })
   const ButtonStub = (props) => ({ type: 'ButtonStub', props })
@@ -1474,39 +1505,50 @@ function createComponentHarness(t, opts) {
   const stubs = {
     react: {
       useState(init) {
-        const i = hookIdx++
-        if (!(i in states)) states[i] = typeof init === 'function' ? init() : init
+        const hooks = activeHooks
+        const i = hooks.hookIdx++
+        if (!(i in hooks.states)) hooks.states[i] = typeof init === 'function' ? init() : init
         const setState = (next) => {
-          const val = typeof next === 'function' ? next(states[i]) : next
-          if (!Object.is(val, states[i])) {
-            states[i] = val
+          const val = typeof next === 'function' ? next(hooks.states[i]) : next
+          if (!Object.is(val, hooks.states[i])) {
+            hooks.states[i] = val
             dirty = true
           }
         }
-        return [states[i], setState]
+        return [hooks.states[i], setState]
       },
       useRef(init) {
-        const i = hookIdx++
-        if (!(i in refs)) refs[i] = { current: init }
-        return refs[i]
+        const hooks = activeHooks
+        const i = hooks.hookIdx++
+        if (!(i in hooks.refs)) hooks.refs[i] = { current: init }
+        return hooks.refs[i]
       },
       useCallback(fn, deps) {
-        const i = hookIdx++
-        const prev = callbacks[i]
-        if (prev === undefined || depsChanged(prev.deps, deps)) callbacks[i] = { fn, deps }
-        return callbacks[i].fn
+        const hooks = activeHooks
+        const i = hooks.hookIdx++
+        const prev = hooks.callbacks[i]
+        if (prev === undefined || depsChanged(prev.deps, deps)) hooks.callbacks[i] = { fn, deps }
+        return hooks.callbacks[i].fn
       },
       useMemo(fn, deps) {
-        const i = hookIdx++
-        const prev = memos[i]
-        if (prev === undefined || depsChanged(prev.deps, deps)) memos[i] = { value: fn(), deps }
-        return memos[i].value
+        const hooks = activeHooks
+        const i = hooks.hookIdx++
+        const prev = hooks.memos[i]
+        if (prev === undefined || depsChanged(prev.deps, deps)) hooks.memos[i] = { value: fn(), deps }
+        return hooks.memos[i].value
       },
       useEffect(fn, deps) {
-        const i = hookIdx++
-        const prev = effects[i]
+        const hooks = activeHooks
+        const i = hooks.hookIdx++
+        const prev = hooks.effects[i]
         const shouldRun = prev === undefined || depsChanged(prev.deps, deps)
-        effects[i] = { fn, deps, shouldRun }
+        hooks.effects[i] = { fn, deps, shouldRun }
+      },
+      useId() {
+        const hooks = activeHooks
+        const i = hooks.hookIdx++
+        if (!(i in hooks.ids)) hooks.ids[i] = `zr-wizard-${i}`
+        return hooks.ids[i]
       },
       useSyncExternalStore(_sub, getSnapshot) {
         return getSnapshot()
@@ -1526,15 +1568,21 @@ function createComponentHarness(t, opts) {
   }
 
   const bundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const extraEntries = (opts.extraEntries ?? []).map((entry) => JSON.stringify(entry)).join(', ')
   const patched = bundle.replace(
     '__modules["client/index.js"](__localRequire, module, module.exports);',
-    `return __localRequire(${JSON.stringify(opts.entry)});`,
+    `return { entry: __localRequire(${JSON.stringify(opts.entry)}), focusTrap: __localRequire("./client/a11y/useFocusTrap.js"), extras: [${extraEntries}].map((id) => __localRequire(id)) };`,
   )
   let mod
+  let focusTrapMod
+  let extraModules = []
   new Function('window', patched)({
     __ModuleLoader__: {
       load(reg) {
-        mod = reg.factory((id) => stubs[id] ?? {})
+        const loaded = reg.factory((id) => stubs[id] ?? {})
+        mod = loaded.entry
+        focusTrapMod = loaded.focusTrap
+        extraModules = loaded.extras
       },
     },
     setInterval: (...args) => globalThis.setInterval(...args),
@@ -1565,15 +1613,21 @@ function createComponentHarness(t, opts) {
   }
 
   let tree = null
+  let childTree = null
   const renderCycle = () => {
-    hookIdx = 0
     dirty = false
-    tree = opts.render(mod)
-    for (let i = 0; i < effects.length; i++) {
-      if (effects[i]?.shouldRun) {
-        effects[i].shouldRun = false
-        cleanups[i]?.()
-        cleanups[i] = effects[i].fn()
+    tree = renderWithHooks(mainHooks, () => opts.render(mod))
+    flushHooks(mainHooks)
+    if (opts.child) {
+      const childProps = opts.child.select(tree, { collectNodes, extraModules })
+      if (childProps !== null && childProps !== undefined) {
+        if (childHooks === null) childHooks = makeHooks()
+        childTree = renderWithHooks(childHooks, () => opts.child.render(childProps, { extraModules }))
+        flushHooks(childHooks)
+      } else if (childHooks !== null) {
+        cleanupHooks(childHooks)
+        childHooks = null
+        childTree = null
       }
     }
   }
@@ -1591,8 +1645,11 @@ function createComponentHarness(t, opts) {
     collectNodes,
     textOf,
     getTree: () => tree,
+    getChildTree: () => childTree,
+    getActiveFocusTrapCount: () => focusTrapMod?.getActiveFocusTrapCount?.() ?? -1,
     settle,
     renderCycle,
+    docListeners,
     runIntervals: () => {
       for (const entry of [...intervals]) {
         if (!entry.cleared) entry.fn()
@@ -6204,4 +6261,333 @@ test('E-P2-2: legacy hosted gateway omitting networkId works end-to-end across G
   assert.equal(getOAuthProps().hostedTicket, prevTicket, 'mismatched response networkId=net-B is rejected')
   hPeer.dispose()
   hGw.dispose()
+})
+
+test('MF-02A: same-commit Advanced options and live ticket keep DOM-top and focus-trap-top aligned', async (t) => {
+  const NOW = 1_700_000_000_000
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const ticketGates = []
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 12; i += 1) await Promise.resolve()
+  }
+  const releaseTicket = async () => {
+    const release = ticketGates.shift()
+    assert.ok(release, 'expected a pending hosted ticket request')
+    release()
+    await flushMicrotasks()
+  }
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          nodeId: 'aa11bb22',
+          gatewayState: 'authorized',
+          networkId: 'net-A',
+          gatewayOrigin: 'https://self.example.test',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: {
+            devices: [],
+            hosted: {
+              enabled: true,
+              ready: true,
+              networkId: 'net-A',
+              routeId: 'route-A',
+              fqdn: 'd-neta.example.test',
+            },
+          },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/hosted-ticket')) {
+        await new Promise((resolve) => ticketGates.push(resolve))
+        return new Response(JSON.stringify({
+          ok: true,
+          ticket: 'tk-live',
+          loginUrl: 'https://d-neta.example.test/lan-gate/hosted/redeem?ticket=tk-live',
+          expiresAt: Date.now() + 300_000,
+          networkId: 'net-A',
+          routeId: 'route-A',
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/remote-status')) {
+        return new Response(JSON.stringify({ ok: true, config: { values: { role: 'peer' } } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (field) => (field === 'role' ? 'peer' : undefined),
+      },
+      snapshot: () => ({ status: 'ready', value: { role: 'peer' }, base: {}, user: { role: 'peer' }, revision: 1, writable: true }),
+      roleSnapshot: { role: { effective: 'peer', fromEnv: false }, host: { effective: '127.0.0.1' }, port: { effective: 3088 }, deviceToken: { configured: false } },
+      saveRowFields: async () => true,
+      reconcileClientConfig: () => {},
+    }),
+  })
+
+  const isAdvancedOpen = () => h.collectNodes(
+    h.getTree(),
+    (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'wizard.advancedModal.title',
+  ).length === 1
+  const isTicketOpen = () => h.collectNodes(
+    h.getTree(),
+    (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'wizard.peer.pwaTicketTitle',
+  ).length === 1
+  const closeWithEscape = () => {
+    for (const listener of h.docListeners.get('keydown') ?? []) listener({ key: 'Escape' })
+  }
+
+  await h.settle()
+  const directQrBtn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'wizard.peer.pwaDirectQr')[0]
+  assert.ok(directQrBtn, 'expected Direct QR trigger in the overview')
+  directQrBtn.props.onClick()
+  assert.equal(ticketGates.length, 1, 'Direct QR request is pending before Advanced options opens')
+
+  // Open Advanced options while the ticket request is still pending, then
+  // release the response BEFORE the next render so both modals activate in
+  // the same commit.
+  const advancedBtn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'wizard.advancedOptions')[0]
+  assert.ok(advancedBtn, 'expected Advanced options trigger')
+  advancedBtn.props.onClick()
+  await releaseTicket()
+  await h.settle()
+
+  assert.equal(isAdvancedOpen(), true, 'Advanced options is open')
+  assert.equal(isTicketOpen(), true, 'the released ticket renders its dialog in the same commit')
+  assert.equal(h.getActiveFocusTrapCount(), 2, 'both overlays own an active focus trap')
+
+  const dialogs = h.collectNodes(h.getTree(), (n) => n.props?.role === 'dialog')
+  const labels = dialogs.map((n) => n.props?.['aria-label'])
+  const advancedIndex = labels.indexOf('wizard.advancedModal.title')
+  const ticketIndex = labels.indexOf('wizard.peer.pwaTicketTitle')
+  assert.ok(advancedIndex !== -1 && ticketIndex !== -1)
+  assert.ok(advancedIndex < ticketIndex, 'ticket dialog paints after Advanced options (visually on top)')
+
+  // Same-commit activation must put the ticket trap on top of Advanced
+  // options; if the hooks were ordered the other way around Escape would
+  // close Advanced options first.
+  closeWithEscape()
+  await h.settle()
+  assert.equal(isTicketOpen(), false, 'first Escape closes the topmost ticket modal')
+  assert.equal(isAdvancedOpen(), true, 'Advanced options survives the ticket Escape')
+  assert.equal(h.getActiveFocusTrapCount(), 1, 'closing the ticket pops only its trap')
+
+  // Reopen a valid ticket while Advanced options stays open, then let the
+  // controlled clock pass its real future expiresAt. The ticket DOM must
+  // unmount and its trap must pop before Escape reaches Advanced options.
+  const directQrAgain = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'wizard.peer.pwaDirectQr')[0]
+  assert.ok(directQrAgain, 'expected Direct QR trigger after closing the first ticket')
+  directQrAgain.props.onClick()
+  await releaseTicket()
+  await h.settle()
+  assert.equal(isTicketOpen(), true)
+  assert.equal(h.getActiveFocusTrapCount(), 2)
+
+  t.mock.timers.tick(300_001)
+  h.runIntervals()
+  await h.settle()
+  assert.equal(isTicketOpen(), false, 'expired ticket unmounts its dialog DOM')
+  assert.equal(isAdvancedOpen(), true, 'Advanced options still open after the ticket expires')
+  assert.equal(h.getActiveFocusTrapCount(), 1, 'expired ticket leaves the focus-trap stack')
+
+  closeWithEscape()
+  await h.settle()
+  assert.equal(isAdvancedOpen(), false, 'Escape reaches Advanced options after the expired ticket trap is gone')
+  assert.equal(h.getActiveFocusTrapCount(), 0)
+  h.dispose()
+})
+
+test('MF-02B: a late ticket cannot steal focus/Escape from a z-index 1000 self-hosted advanced card', async (t) => {
+  const NOW = 1_700_000_000_000
+  t.mock.timers.enable({ apis: ['Date'], now: NOW })
+  const ticketGates = []
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 12; i += 1) await Promise.resolve()
+  }
+  const releaseTicket = async () => {
+    const release = ticketGates.shift()
+    assert.ok(release, 'expected a pending hosted ticket request')
+    release()
+    await flushMicrotasks()
+  }
+  const h = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    extraEntries: ['./client/wizard/PeerAdvancedJoin.js', './client/wizard/WizardCard.js', './client/a11y/ModalDialog.js'],
+    child: {
+      select: (tree, { collectNodes }) => {
+        const node = collectNodes(
+          tree,
+          (n) => typeof n.type === 'function'
+            && typeof n.props?.onHostNameChange === 'function'
+            && typeof n.props?.onGatewayUrlChange === 'function'
+            && typeof n.props?.onClose === 'function',
+        )[0]
+        return node?.props ?? null
+      },
+      render: (props, { extraModules }) => {
+        const [peerMod, wizardCardMod, modalDialogMod] = extraModules
+        const expand = (node) => {
+          if (Array.isArray(node)) return node.map(expand)
+          if (node === null || node === undefined || typeof node !== 'object') return node
+          if (node.type === wizardCardMod.WizardCard) return expand(wizardCardMod.WizardCard(node.props))
+          if (node.type === modalDialogMod.ModalDialog) return expand(modalDialogMod.ModalDialog(node.props))
+          if (node.props?.children !== undefined) {
+            return { ...node, props: { ...node.props, children: expand(node.props.children) } }
+          }
+          return node
+        }
+        return expand(peerMod.PeerAdvancedModal(props))
+      },
+    },
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          nodeId: 'aa11bb22',
+          gatewayState: 'authorized',
+          networkId: 'net-A',
+          gatewayOrigin: 'https://self.example.test',
+          peers: [],
+        }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: {
+            devices: [],
+            hosted: {
+              enabled: true,
+              ready: true,
+              networkId: 'net-A',
+              routeId: 'route-A',
+              fqdn: 'd-neta.example.test',
+            },
+          },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/hosted-ticket')) {
+        await new Promise((resolve) => ticketGates.push(resolve))
+        return new Response(JSON.stringify({
+          ok: true,
+          ticket: 'tk-late',
+          loginUrl: 'https://d-neta.example.test/lan-gate/hosted/redeem?ticket=tk-late',
+          expiresAt: Date.now() + 300_000,
+          networkId: 'net-A',
+          routeId: 'route-A',
+        }), { status: 200 })
+      }
+      if (target.endsWith('/client/remote-status')) {
+        return new Response(JSON.stringify({ ok: true, config: { values: { role: 'peer' } } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true, value: { plugins: [] } }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => ({ scopeStatus: 'ready', deviceToken: { configured: false } }),
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => true,
+        rowRoleKnown: () => true,
+        rowValue: (field) => (field === 'role' ? 'peer' : undefined),
+      },
+      snapshot: () => ({ status: 'ready', value: { role: 'peer' }, base: {}, user: { role: 'peer' }, revision: 1, writable: true }),
+      roleSnapshot: { role: { effective: 'peer', fromEnv: false }, host: { effective: '127.0.0.1' }, port: { effective: 3088 }, deviceToken: { configured: false } },
+      saveRowFields: async () => true,
+      reconcileClientConfig: () => {},
+    }),
+  })
+
+  const findPeerAdvancedJoin = () => h.collectNodes(
+    h.getTree(),
+    (n) => typeof n.type === 'function' && typeof n.props?.onOpenAdvanced === 'function',
+  )[0]
+  const findPeerAdvancedModal = () => h.collectNodes(
+    h.getTree(),
+    (n) => typeof n.type === 'function'
+      && typeof n.props?.onHostNameChange === 'function'
+      && typeof n.props?.onGatewayUrlChange === 'function'
+      && typeof n.props?.onClose === 'function',
+  )[0]
+  const isTicketOpen = () => h.collectNodes(
+    h.getTree(),
+    (n) => n.props?.role === 'dialog' && n.props?.['aria-label'] === 'wizard.peer.pwaTicketTitle',
+  ).length === 1
+  const isWizardModalOpen = () => h.collectNodes(
+    h.getTree(),
+    (n) => n.props?.['data-zen-remote'] === 'wizard-modal' && n.props?.role !== 'dialog',
+  ).length > 0
+
+  await h.settle()
+  const directQrBtn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'wizard.peer.pwaDirectQr')[0]
+  assert.ok(directQrBtn, 'expected Direct QR trigger')
+  directQrBtn.props.onClick()
+  assert.equal(ticketGates.length, 1, 'Direct QR request is pending')
+
+  // While it hangs, open the peer configure modal and then the self-hosted
+  // advanced WizardCard (z-index 1000).
+  const rejoinBtn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'wizard.peer.rejoin')[0]
+  assert.ok(rejoinBtn, 'expected peer rejoin button')
+  rejoinBtn.props.onClick()
+  await h.settle()
+  const peerJoin = findPeerAdvancedJoin()
+  assert.ok(peerJoin, 'expected PeerAdvancedJoin in the peer configure modal')
+  peerJoin.props.onOpenAdvanced()
+  await h.settle()
+  assert.ok(findPeerAdvancedModal(), 'self-hosted advanced card element is present')
+  const cardTree = h.getChildTree()
+  assert.ok(cardTree, 'PeerAdvancedModal -> WizardCard -> ModalDialog actually rendered')
+  const cardDialogs = h.collectNodes(cardTree, (n) => n.props?.role === 'dialog' && n.props?.['aria-modal'] === 'true')
+  assert.equal(cardDialogs.length, 1, 'the real ModalDialog produced one modal dialog')
+  assert.equal(h.getActiveFocusTrapCount(), 2, 'parent wizard modal and child card each own a trap')
+
+  // The delayed ticket response must be dropped: no dialog, no third trap, no Escape hijack.
+  await releaseTicket()
+  await h.settle()
+  assert.ok(findPeerAdvancedModal(), 'advanced card stays open after the late ticket resolves')
+  assert.ok(h.getChildTree(), 'real child card stays mounted')
+  assert.equal(isTicketOpen(), false, 'late ticket renders no dialog over the advanced card')
+  assert.equal(h.textOf(h.getTree()).includes('ticket=tk-late'), false, 'late ticket URL is not rendered')
+  assert.equal(h.getActiveFocusTrapCount(), 2, 'late ticket does not push a third focus trap above the card')
+
+  // First Escape is handled by the child card's trap only: the child closes,
+  // the parent wizard modal remains open with its own trap.
+  for (const listener of h.docListeners.get('keydown') ?? []) listener({ key: 'Escape' })
+  await h.settle()
+  assert.equal(h.getChildTree(), null, 'first Escape unmounts the real child card')
+  assert.equal(findPeerAdvancedModal(), undefined, 'advanced card element is gone')
+  assert.equal(isWizardModalOpen(), true, 'parent wizard modal survives the child card Escape')
+  assert.equal(isTicketOpen(), false)
+  assert.equal(h.getActiveFocusTrapCount(), 1, 'parent wizard trap remains after the child closes')
+
+  // Second Escape now reaches the parent wizard.
+  for (const listener of h.docListeners.get('keydown') ?? []) listener({ key: 'Escape' })
+  await h.settle()
+  assert.equal(isWizardModalOpen(), false, 'second Escape closes the parent wizard modal')
+  assert.equal(h.getActiveFocusTrapCount(), 0)
+  h.dispose()
 })

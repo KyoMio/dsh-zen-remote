@@ -1095,6 +1095,37 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }
 
+  // Presence of the hosted ticket dialog is one condition, read by both the
+  // focus trap and the dialog's render gate. A ticket that expires, or whose
+  // ready URL no longer matches its network, unmounts the dialog, so the trap
+  // must leave the stack in the same commit instead of holding its top slot
+  // and swallowing Tab/Escape for the dialogs underneath.
+  const hostedStatusNetworkId = hostedStatus === null
+    ? null
+    : (hostedStatus.networkId === undefined ? undefined : hostedStatus.networkId)
+  const hostedPresentation = resolveHostedPwaPresentation({
+    role: effectivePeer ? 'peer' : 'host',
+    hostedStatus,
+    hostedGuidance,
+  })
+  const hostedOverviewReady = !effectivePeer
+    || hostedStatusNetworkId === undefined
+    || (peerView?.networkId !== undefined && peerView.networkId !== '' && hostedStatusNetworkId === peerView.networkId)
+  const overviewReadyUrl = hostedOverviewReady ? hostedPresentation.readyUrl : null
+  const higherOverlayOpen = card !== undefined || (modalOpen && selfHostedAdvancedOpen)
+  const activeHostedTicketModal = hostedTicketModal !== null
+    && !higherOverlayOpen
+    && hostedTicketModal.expiresAt > now
+    && overviewReadyUrl !== null
+    && ticketMatchesReadyUrl(
+      hostedTicketModal,
+      overviewReadyUrl,
+      effectivePeer ? peerView?.networkId : (hostedStatus?.networkId ?? undefined),
+      hostedStatus?.routeId ?? null,
+    )
+    ? hostedTicketModal
+    : null
+
   const advancedModalBusy = allowRemoteEnvsBusy || hostedAutoApproveBusy || bridgeBusyPlugin !== null
   const mainModalRef = useRef<HTMLDivElement>(null)
   const devicesModalRef = useRef<HTMLDivElement>(null)
@@ -1129,14 +1160,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     onEscape: () => setPeerDevicesModalOpen(false),
     escapeDisabled: peerBusyNode !== null,
   })
-  useFocusTrap(hostedTicketModalRef, {
-    active: hostedTicketModal !== null,
-    onEscape: () => setHostedTicketModal(null),
-  })
   useFocusTrap(advancedModalRef, {
     active: advancedModalOpen,
     onEscape: () => setAdvancedModalOpen(false),
     escapeDisabled: advancedModalBusy,
+  })
+  useFocusTrap(hostedTicketModalRef, {
+    active: activeHostedTicketModal !== null,
+    onEscape: () => setHostedTicketModal(null),
   })
 
   // Seed the entry step AND the configure forms from the FIRST ready
@@ -1916,9 +1947,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     servers: serverRows,
     ...(clientView !== undefined ? { maxServers: clientView.maxServers } : {}),
   })
-  const hostedStatusNetworkId = hostedStatus === null
-    ? null
-    : (hostedStatus.networkId === undefined ? undefined : hostedStatus.networkId)
   const requestHostedTicket = async (scope?: {
     networkId?: string | null
     routeId?: string | null
@@ -1968,6 +1996,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }
 
   const mintHostedTicket = async (): Promise<void> => {
+    if (higherOverlayOpen) return
     if (effectivePeer && hostedStatus === null) return
     const expectedNetId = effectivePeer ? (peerView?.networkId ?? null) : (hostedStatus?.networkId ?? null)
     if (effectivePeer && hostedStatus?.networkId !== undefined && (expectedNetId === null || expectedNetId === '' || hostedStatus.networkId !== expectedNetId)) return
@@ -2015,6 +2044,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     modalTicketSeqRef.current += 1
     setHostedTicketModal(null)
   }, [peerView?.networkId, hostedStatus?.networkId, hostedStatus?.routeId, hostedStatus?.ready])
+
+  useEffect(() => {
+    if (!higherOverlayOpen) return
+    modalTicketSeqRef.current += 1
+    setHostedTicketModal(null)
+  }, [higherOverlayOpen])
 
   const mintInlineHostedTicket = async (): Promise<void> => {
     if (hostedStatus === null) return
@@ -2079,27 +2114,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       setHostedAutoApproveBusy(false)
     }
   }
-
-  const hostedPresentation = resolveHostedPwaPresentation({
-    role: effectivePeer ? 'peer' : 'host',
-    hostedStatus,
-    hostedGuidance,
-  })
-  const hostedOverviewReady = !effectivePeer
-    || hostedStatusNetworkId === undefined
-    || (peerView?.networkId !== undefined && peerView.networkId !== '' && hostedStatusNetworkId === peerView.networkId)
-  const overviewReadyUrl = hostedOverviewReady ? hostedPresentation.readyUrl : null
-  const activeHostedTicketModal = hostedTicketModal !== null
-    && hostedTicketModal.expiresAt > now
-    && overviewReadyUrl !== null
-    && ticketMatchesReadyUrl(
-      hostedTicketModal,
-      overviewReadyUrl,
-      effectivePeer ? peerView?.networkId : (hostedStatus?.networkId ?? undefined),
-      hostedStatus?.routeId ?? null,
-    )
-    ? hostedTicketModal
-    : null
 
   const toggleAllowRemoteEnvironments = async (next: boolean): Promise<void> => {
     if (!showRemoteEnvironments || allowRemoteEnvsBusy || disabled) return
@@ -2573,6 +2587,22 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const idleHoursDirty = idleHoursDraft !== String(idleHoursState.value) && !idleHoursInvalid
   const pushDebounceDirty = pushDebounceDraft !== String(pushDebounceState.value) && !pushDebounceInvalid
 
+  // Opening Advanced options supersedes any lingering hosted ticket dialog so
+  // the old ticket never paints under the newer modal.
+  const openAdvancedModal = (): void => {
+    setHostedTicketModal(null)
+    setAdvancedModalOpen(true)
+  }
+
+  // WizardCard overlays render at z-index 1000; opening any of them must
+  // invalidate an in-flight overview ticket request so a late response cannot
+  // steal focus/Escape from the card on top.
+  const openWizardCard = (next: 'proxy' | 'token' | 'migrate' | 'portforward'): void => {
+    modalTicketSeqRef.current += 1
+    setHostedTicketModal(null)
+    setCard(next)
+  }
+
   const openWizardAt = (targetStep: WizardStep, options?: { role?: WizardRole; target?: 'web' | 'desktop-client'; keepPeerRole?: boolean; resumePeerSelect?: boolean }): void => {
     setFormError(null)
     setSelfHostedAdvancedOpen(false)
@@ -2739,7 +2769,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 <button
                   type="button"
                   className="zr-wizard-btn"
-                  onClick={() => setAdvancedModalOpen(true)}
+                  onClick={() => openAdvancedModal()}
                 >
                   {t('wizard.advancedOptions')}
                 </button>
@@ -3064,7 +3094,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 <button
                   type="button"
                   className="zr-wizard-btn"
-                  onClick={() => setAdvancedModalOpen(true)}
+                  onClick={() => openAdvancedModal()}
                 >
                   {t('wizard.advancedOptions')}
                 </button>
@@ -3365,7 +3395,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 <button
                   type="button"
                   className="zr-wizard-btn"
-                  onClick={() => setAdvancedModalOpen(true)}
+                  onClick={() => openAdvancedModal()}
                 >
                   {t('wizard.advancedOptions')}
                 </button>
@@ -3620,6 +3650,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                               setPeerOAuthGeneration((generation) => generation + 1)
                             } : undefined}
                             onOpenAdvanced={() => {
+                              modalTicketSeqRef.current += 1
+                              setHostedTicketModal(null)
                               setWizardRole('peer')
                               setPeerFail(null)
                               const inviteText = peerJoin.mode === 'invite' ? peerJoin.inviteUri : ''
@@ -3918,7 +3950,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           />
                           <p className="zr-wizard-hint">{t('wizard.serverUrlHint')}</p>
                           <div className="zr-wizard-row">
-                            <button type="button" className="zr-wizard-linkBtn" disabled={disabled} onClick={() => setCard('proxy')}>
+                            <button type="button" className="zr-wizard-linkBtn" disabled={disabled} onClick={() => openWizardCard('proxy')}>
                               {t('wizard.proxySnippet')}
                             </button>
                           </div>
@@ -3955,7 +3987,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
                           {path === 'caddy' && isValidPort(httpsPort.trim()) && httpsPort.trim() !== '443' ? (
                             <div className="zr-wizard-row">
-                              <button type="button" className="zr-wizard-linkBtn" disabled={disabled} onClick={() => setCard('portforward')}>
+                              <button type="button" className="zr-wizard-linkBtn" disabled={disabled} onClick={() => openWizardCard('portforward')}>
                                 {t('wizard.portForwardEntry')}
                               </button>
                             </div>
@@ -3977,11 +4009,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             />
                             <p className="zr-wizard-hint">{t('wizard.cfTokenHint')}</p>
                             <div className="zr-wizard-row">
-                              <button type="button" className="zr-wizard-linkBtn" disabled={disabled} onClick={() => setCard('token')}>
+                              <button type="button" className="zr-wizard-linkBtn" disabled={disabled} onClick={() => openWizardCard('token')}>
                                 {t('wizard.cfTokenHowTo')}
                               </button>
                               {path === 'cloudflared' ? (
-                                <button type="button" className="zr-wizard-linkBtn" disabled={disabled} onClick={() => setCard('migrate')}>
+                                <button type="button" className="zr-wizard-linkBtn" disabled={disabled} onClick={() => openWizardCard('migrate')}>
                                   {t('wizard.migrateEntry')}
                                 </button>
                               ) : null}
@@ -5215,73 +5247,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           errorCopy={(code) => peerJoinFailCopy(code, t)}
         />
       ) : null}
-      {activeHostedTicketModal !== null ? (
-        <div
-          data-zen-remote="wizard-modal"
-          onClick={() => setHostedTicketModal(null)}
-        >
-          <div
-            ref={hostedTicketModalRef}
-            className="zr-wizard-modalDialog"
-            role="dialog"
-            aria-modal="true"
-            aria-label={t('wizard.peer.pwaTicketTitle')}
-            tabIndex={-1}
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="zr-wizard-modalHeader">
-              <div className="zr-wizard-headerText">
-                <p className="zr-wizard-modalTitle">{t('wizard.peer.pwaTicketTitle')}</p>
-                <p className="zr-wizard-subtitle">{t('wizard.peer.pwaTicketSub')}</p>
-              </div>
-              <button
-                type="button"
-                className="zr-wizard-cardCloseIcon"
-                aria-label={t('wizard.card.close')}
-                onClick={() => setHostedTicketModal(null)}
-              >
-                ×
-              </button>
-            </div>
-            <div className="zr-wizard-modalBody">
-              <div className="zr-wizard-pairPanel">
-                {activeHostedTicketModal.qrDataUrl !== null ? (
-                  <img
-                    className="zr-wizard-qr"
-                    data-usable="true"
-                    src={activeHostedTicketModal.qrDataUrl}
-                    alt={t('wizard.peer.pwaTicketTitle')}
-                    width={176}
-                    height={176}
-                  />
-                ) : null}
-                <div className="zr-wizard-pairMeta">
-                  <p className="zr-wizard-countdown">
-                    {t('wizard.pairingSeconds', { seconds: String(pairingSecondsLeft(activeHostedTicketModal.expiresAt, now)) })}
-                  </p>
-                  <p className="zr-wizard-urlChip">{activeHostedTicketModal.loginUrl}</p>
-                  <div className="zr-wizard-row">
-                    <button
-                      type="button"
-                      className="zr-wizard-btn zr-wizard-btnPrimary"
-                      onClick={() => {
-                        void copyTextToClipboard(activeHostedTicketModal.loginUrl).then((ok) => {
-                          if (ok) {
-                            setHostedTicketCopied(true)
-                            setTimeout(() => setHostedTicketCopied(false), 1800)
-                          }
-                        })
-                      }}
-                    >
-                      {hostedTicketCopied ? t('wizard.card.copied') : t('wizard.peer.pwaTicketCopy')}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      ) : null}
       {advancedModalOpen ? (
         <div
           data-zen-remote="wizard-modal"
@@ -5649,6 +5614,73 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                 >
                   {t('wizard.card.close')}
                 </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      {activeHostedTicketModal !== null ? (
+        <div
+          data-zen-remote="wizard-modal"
+          onClick={() => setHostedTicketModal(null)}
+        >
+          <div
+            ref={hostedTicketModalRef}
+            className="zr-wizard-modalDialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('wizard.peer.pwaTicketTitle')}
+            tabIndex={-1}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="zr-wizard-modalHeader">
+              <div className="zr-wizard-headerText">
+                <p className="zr-wizard-modalTitle">{t('wizard.peer.pwaTicketTitle')}</p>
+                <p className="zr-wizard-subtitle">{t('wizard.peer.pwaTicketSub')}</p>
+              </div>
+              <button
+                type="button"
+                className="zr-wizard-cardCloseIcon"
+                aria-label={t('wizard.card.close')}
+                onClick={() => setHostedTicketModal(null)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="zr-wizard-modalBody">
+              <div className="zr-wizard-pairPanel">
+                {activeHostedTicketModal.qrDataUrl !== null ? (
+                  <img
+                    className="zr-wizard-qr"
+                    data-usable="true"
+                    src={activeHostedTicketModal.qrDataUrl}
+                    alt={t('wizard.peer.pwaTicketTitle')}
+                    width={176}
+                    height={176}
+                  />
+                ) : null}
+                <div className="zr-wizard-pairMeta">
+                  <p className="zr-wizard-countdown">
+                    {t('wizard.pairingSeconds', { seconds: String(pairingSecondsLeft(activeHostedTicketModal.expiresAt, now)) })}
+                  </p>
+                  <p className="zr-wizard-urlChip">{activeHostedTicketModal.loginUrl}</p>
+                  <div className="zr-wizard-row">
+                    <button
+                      type="button"
+                      className="zr-wizard-btn zr-wizard-btnPrimary"
+                      onClick={() => {
+                        void copyTextToClipboard(activeHostedTicketModal.loginUrl).then((ok) => {
+                          if (ok) {
+                            setHostedTicketCopied(true)
+                            setTimeout(() => setHostedTicketCopied(false), 1800)
+                          }
+                        })
+                      }}
+                    >
+                      {hostedTicketCopied ? t('wizard.card.copied') : t('wizard.peer.pwaTicketCopy')}
+                    </button>
+                  </div>
+                </div>
               </div>
             </div>
           </div>

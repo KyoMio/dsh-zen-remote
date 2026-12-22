@@ -9,6 +9,7 @@ import {
   shouldSubscribeRemoteWorkspaceStatus,
 } from '../src/client/mobile-workspace-list.ts'
 import { HOME_CSS } from '../src/client/styles/home.css.ts'
+import { LAYOUT_CSS } from '../src/client/styles/layout.css.ts'
 import { en, zh } from '../src/client/locales.ts'
 import { SESSION_LIST_CACHE_KEY } from '../src/client/session-list-cache.ts'
 
@@ -804,6 +805,7 @@ test('MobileHome local-only: no remote-status request, no remote section header,
     const wsSwitch = findOne(tree, byMobileNav('ws-switch'))
     const switchText = textOf(wsSwitch)
     assert.equal(switchText, '全部')
+    assert.equal(wsSwitch.props['aria-haspopup'], 'dialog', 'workspace switcher opens a dialog, not a menu')
     assert.equal(findAll(wsSwitch, byMobileNav('ws-remote-meta')).length, 0)
 
     // Opening the switcher drawer: all row + local rows only, no remote header.
@@ -817,6 +819,21 @@ test('MobileHome local-only: no remote-status request, no remote section header,
   } finally {
     harness.cleanup()
   }
+})
+
+test('MF-07: generic modal width clamp excludes the full-bleed phone sheets', () => {
+  const rule = /\[aria-modal="true"\]:not\(:has\(> :first-child > :last-child > button\)\)[^{]*\{[^}]*max-width:\s*calc\(100vw - 32px\) !important;[^}]*\}/.exec(LAYOUT_CSS)
+  assert.ok(rule, 'generic aria-modal width clamp rule exists in LAYOUT_CSS')
+  for (const nav of ['info-sheet', 'share-range-sheet', 'home-sheet', 'pwa-install-sheet']) {
+    assert.ok(
+      rule[0].includes(`:not([data-mobile-nav="${nav}"])`),
+      `width clamp must exclude data-mobile-nav="${nav}"`,
+    )
+  }
+  assert.ok(
+    rule[0].includes(':not([data-shortcut-modal="settings"])'),
+    'settings source dialog remains excluded from the generic clamp',
+  )
 })
 
 test('MobileHome mixed: subscribes to remote status, renders shared rows, header, capsule and pulse dot', () => {
@@ -927,6 +944,41 @@ test('MobileHome filter drawer: remote row keeps capsule/dot, selected state and
     items[1].props.onClick()
     assert.deepEqual(harness.actions.filters, [remoteId])
     assert.equal(harness.data.get(WORKSPACE_TITLE_STORAGE_KEY), 'mac-mini · 未知工作区')
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MobileHome workspace sheet items keep button semantics with aria-current and no orphan menuitem role', () => {
+  const remoteId = `zr~${SERVER_IDS.missing}~ws-2`
+  const harness = renderHarness({
+    selected: remoteId,
+    workspaces: [
+      WS_ITEM('local-1', '本地项目'),
+      WS_ITEM(remoteId, 'mac-mini · 未知工作区'),
+    ],
+    savedTitle: 'mac-mini · 未知工作区',
+    remoteStatusBody: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: 'mac-mini',
+      servers: {},
+    },
+  })
+  try {
+    const tree = harness.render()
+    findOne(tree, byMobileNav('ws-switch')).props.onClick()
+    const sheetTree = harness.render()
+    const items = findAll(sheetTree, byMobileNav('home-sheet-item'))
+    assert.ok(items.length >= 3)
+    for (const item of items) {
+      assert.equal(item.props.role, undefined, 'workspace sheet items must not carry orphan menuitem role')
+      assert.equal(item.type, 'button')
+    }
+    assert.equal(items[0].props['aria-current'], undefined, 'all-workspaces row is not current while a workspace is selected')
+    assert.equal(items[1].props['aria-current'], 'true', 'selected workspace row exposes aria-current')
+    assert.equal(items[2].props['aria-current'], undefined, 'unselected local workspace row has no aria-current')
+    assert.equal(items[1].props['data-selected'], '', 'selected row keeps its data-selected styling hook')
   } finally {
     harness.cleanup()
   }

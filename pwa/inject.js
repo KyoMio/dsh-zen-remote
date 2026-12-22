@@ -1383,10 +1383,7 @@
     window.__DSH_PWA__.pushFailure = null
     window.__DSH_PWA__.pushFallback = null
     try {
-      if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
-        var hint = document.getElementById('dsh-pwa-notif-hint')
-        if (hint && typeof hint.remove === 'function') hint.remove()
-      }
+      clearNotifCard()
     } catch (e) {}
   }
 
@@ -1639,6 +1636,9 @@
     }
     function onKeyDown(event) {
       if (!event || event.key !== 'Escape') return
+      // A modal dialog owns Escape while it is open; the non-modal hint below
+      // must not dismiss itself in the same keystroke.
+      if (typeof document.querySelector === 'function' && document.querySelector('[aria-modal="true"]')) return
       if (!el.parentNode || (typeof document.getElementById === 'function' && document.getElementById('dsh-pwa-notif-hint') !== el)) {
         cleanup()
         return

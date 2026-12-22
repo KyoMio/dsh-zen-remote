@@ -196,10 +196,10 @@ function MobileWorkspaceSheetRows({
     <button
       key={row.workspaceId}
       type="button"
-      role="menuitem"
       data-mobile-nav="home-sheet-item"
       data-zr-ws-state={row.display.state}
       data-selected={selected === row.workspaceId ? '' : undefined}
+      aria-current={selected === row.workspaceId ? 'true' : undefined}
       onClick={() => onSelect(row)}
     >
       <span data-mobile-nav="ws-item-name">{row.display.workspaceName}</span>
@@ -210,9 +210,9 @@ function MobileWorkspaceSheetRows({
     <button
       key={row.workspaceId}
       type="button"
-      role="menuitem"
       data-mobile-nav="home-sheet-item"
       data-selected={selected === row.workspaceId ? '' : undefined}
+      aria-current={selected === row.workspaceId ? 'true' : undefined}
       onClick={() => onSelect(row)}
     >
       {row.title}
@@ -1154,7 +1154,7 @@ export function MobileHome({
         <button
           type="button"
           data-mobile-nav="ws-switch"
-          aria-haspopup="menu"
+          aria-haspopup="dialog"
           onClick={() => setSheet('filter')}
         >
           {topBarWorkspace.remote !== undefined ? (
@@ -1299,9 +1299,9 @@ export function MobileHome({
                 <div data-mobile-nav="home-sheet-title">{t('switchWorkspace')}</div>
                 <button
                   type="button"
-                  role="menuitem"
                   data-mobile-nav="home-sheet-item"
                   data-selected={selected === 'all' ? '' : undefined}
+                  aria-current={selected === 'all' ? 'true' : undefined}
                   onClick={() => {
                     actions.filter('all')
                     setSheet(null)
